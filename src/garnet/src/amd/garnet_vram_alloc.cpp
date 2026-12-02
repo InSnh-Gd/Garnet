@@ -412,7 +412,7 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
         out[0] = handle;
         out[1] = p.size;
         out[2] = RDNA4N_GEM_DOMAIN_GTT;
-        out[3] = 0ull;
+        out[3] = RDNA4N_PLACED_CPU_MAPPABLE | RDNA4N_PLACED_ZEROED;
         IOLockUnlock(s->lock);
         return kIOReturnSuccess;
     }
@@ -505,10 +505,14 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
         }
     }
 
+    const uint32_t placementBits =
+        (allocatedHi ? RDNA4N_PLACED_HI_POOL
+                     : (useDcc ? 0u : RDNA4N_PLACED_CPU_MAPPABLE)) |
+        (needZero ? RDNA4N_PLACED_ZEROED : 0u);
     out[0] = handle;
     out[1] = p.size;
     out[2] = RDNA4N_GEM_DOMAIN_VRAM;
-    out[3] = allocatedHi ? 1ull : 0ull;
+    out[3] = placementBits;
     return kIOReturnSuccess;
 }
 
@@ -759,7 +763,8 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
     return kIOReturnSuccess;
 }
 
-IOReturn n1c_memory_for_handle(const N1cRef &ref, uint32_t handle, IOMemoryDescriptor **memory) {
+IOReturn n1c_memory_for_handle(const N1cRef &ref, uint32_t handle, IOOptionBits *options,
+                               IOMemoryDescriptor **memory) {
     if (!memory || handle == 0u || handle >= RDNA4N_MAX_BOS) return kIOReturnBadArgument;
     *memory = nullptr;
     ScopedPmAccess pm;
@@ -810,6 +815,7 @@ IOReturn n1c_memory_for_handle(const N1cRef &ref, uint32_t handle, IOMemoryDescr
     }
     b.vmd->retain();
     *memory = b.vmd;
+    if (options) *options |= kIOMapWriteCombineCache;
     IOLockUnlock(s->lock);
     return kIOReturnSuccess;
 }
@@ -1059,135 +1065,111 @@ IOReturn n1c_s3_restore_vram(BringupContext &ctx, uint64_t *outBytes) {
 }
 
 // ---- Scanout & DAL selector bridges (retired mode-trial returns Unsupported) -
-IOReturn n1c_scan_query(const N1cRef &ref, uint64_t out[6]) {
+IOReturn n1c_scan_query(const N1cRef &ref, rdna4n_scan_query *out) {
     if (!out) return kIOReturnBadArgument;
+    ScopedPmAccess pm;
+    if (!pm.entered) return pm.status;
     Session *s = session_acquire(ref);
     if (!s) return kIOReturnNotOpen;
-    rdna4n_scan_query q {};
-    const uint32_t rc = rdna4dcn::scanQuery(&q);
     IOLockUnlock(s->lock);
-    if (rc != 0u) return static_cast<IOReturn>(rc);
-    out[0] = q.h_active;
-    out[1] = q.v_active;
-    out[2] = static_cast<uint64_t>(q.pitch_px) * 4ull;
-    out[3] = q.hubp_format;
-    out[4] = q.flags;
-    out[5] = q.console_mc;
-    return kIOReturnSuccess;
+    return static_cast<IOReturn>(rdna4dcn::scanQuery(out));
 }
 
-IOReturn n1c_scan_acquire(const N1cRef &ref, uint64_t out[4]) {
-    if (!out) return kIOReturnBadArgument;
+IOReturn n1c_scan_acquire(const N1cRef &ref, uint64_t flags, uint64_t out[2]) {
+    if (!out || flags != 0ull) return kIOReturnBadArgument;
+    ScopedPmAccess pm;
+    if (!pm.entered) return pm.status;
     Session *s = session_acquire(ref);
     if (!s) return kIOReturnNotOpen;
-    uint64_t tmp[2] {};
-    const uint32_t rc = rdna4dcn::scanAcquire(tmp, s->id);
-    if (rc == 0u) {
-        s->hasScanout = true;
-        out[0] = tmp[0];
-        out[1] = tmp[1];
-        out[2] = rdna4dcn::scanGeneration();
-        out[3] = 0ull;
-    }
+    const uint32_t rc = rdna4dcn::scanAcquire(out, s->id);
+    if (rc == 0u) s->hasScanout = true;
     IOLockUnlock(s->lock);
     return static_cast<IOReturn>(rc);
 }
 
-IOReturn n1c_scan_register(const N1cRef &ref, uint32_t slotIdx, uint32_t handle,
-                           uint32_t width, uint32_t height, uint32_t stride,
-                           uint32_t format, uint64_t out[4]) {
-    if (!out || handle == 0u || handle >= RDNA4N_MAX_BOS) return kIOReturnBadArgument;
-    (void)slotIdx;
+IOReturn n1c_scan_register(const N1cRef &ref, const rdna4n_scan_reg *in, uint64_t out[2]) {
+    if (!in || !out || in->reserved0 != 0u ||
+        in->handle == 0u || in->handle >= RDNA4N_MAX_BOS) {
+        return kIOReturnBadArgument;
+    }
+    ScopedPmAccess pm;
+    if (!pm.entered) return pm.status;
     Session *s = session_acquire(ref);
     if (!s) return kIOReturnNotOpen;
-    if (!s->boUsed[handle]) { IOLockUnlock(s->lock); return kIOReturnNotFound; }
-    Bo &b = s->bo[handle];
+    if (!s->boUsed[in->handle]) {
+        IOLockUnlock(s->lock);
+        return kIOReturnNotFound;
+    }
+    Bo &b = s->bo[in->handle];
+    if (b.kind == kBoHost) {
+        IOLockUnlock(s->lock);
+        return kIOReturnNotPermitted;
+    }
+    const uint32_t gen = rdna4dcn::scanGeneration();
+    if (b.scanPinMask != 0u && b.scanPinGen != gen) b.scanPinMask = 0u;
     uint64_t tmp[2] {};
-    const uint32_t rc = rdna4dcn::scanRegister(b.kind == kBoVis, b.mc, b.size, 0ull,
-                                               stride, width, height, format, tmp, b.dcc != 0u);
+    const uint32_t rc = rdna4dcn::scanRegister(b.kind == kBoVis, b.mc, b.size, in->offset,
+                                               in->pitch_bytes, in->width, in->height,
+                                               in->format, tmp, b.dcc != 0u);
     if (rc == 0u) {
         b.scanPinMask |= (1u << (static_cast<uint32_t>(tmp[0]) & 31u));
-        b.scanPinGen = rdna4dcn::scanGeneration();
+        b.scanPinGen = gen;
         out[0] = tmp[0];
         out[1] = tmp[1];
-        out[2] = b.scanPinGen;
-        out[3] = 0ull;
     }
     IOLockUnlock(s->lock);
     return static_cast<IOReturn>(rc);
 }
 
-IOReturn n1c_scan_present(const N1cRef &ref, uint32_t slotIdx, uint64_t waitSeq,
-                          uint32_t flags, uint64_t out[4]) {
+IOReturn n1c_scan_present(const N1cRef &ref, uint64_t slotIdx, uint64_t flags, uint64_t out[3]) {
     if (!out) return kIOReturnBadArgument;
+    ScopedPmAccess pm;
+    if (!pm.entered) return pm.status;
     Session *s = session_acquire(ref);
     if (!s) return kIOReturnNotOpen;
-    if (waitSeq != 0ull) {
-        uint64_t retired = 0ull;
-        const IOReturn wrc = wait_gfx_seq(seq_raw(waitSeq), kWaitCapNs, &retired);
-        if (wrc != kIOReturnSuccess) { IOLockUnlock(s->lock); return wrc; }
-    }
-    uint64_t tmp[3] {};
-    const uint32_t rc = rdna4dcn::scanPresent(slotIdx, flags, tmp);
-    if (rc == 0u) {
-        out[0] = tmp[0];
-        out[1] = tmp[1];
-        out[2] = tmp[2];
-        out[3] = 0ull;
-    }
     IOLockUnlock(s->lock);
-    return static_cast<IOReturn>(rc);
+    return static_cast<IOReturn>(rdna4dcn::scanPresent(slotIdx, flags, out));
 }
 
-IOReturn n1c_scan_status(const N1cRef &ref, uint64_t out[6]) {
+IOReturn n1c_scan_status(const N1cRef &ref, rdna4n_scan_status *out) {
     if (!out) return kIOReturnBadArgument;
+    ScopedPmAccess pm;
+    if (!pm.entered) return pm.status;
     Session *s = session_acquire(ref);
     if (!s) return kIOReturnNotOpen;
-    rdna4n_scan_status st {};
-    const uint32_t rc = rdna4dcn::scanStatus(&st);
     IOLockUnlock(s->lock);
-    if (rc != 0u) return static_cast<IOReturn>(rc);
-    out[0] = st.acquired;
-    out[1] = st.front_slot;
-    out[2] = st.pending_slot;
-    out[3] = st.frame_count;
-    out[4] = st.presents;
-    out[5] = st.flags;
-    return kIOReturnSuccess;
+    return static_cast<IOReturn>(rdna4dcn::scanStatus(out));
 }
 
-IOReturn n1c_scan_release(const N1cRef &ref, uint64_t out[4]) {
+IOReturn n1c_scan_release(const N1cRef &ref, uint64_t out[2]) {
     if (!out) return kIOReturnBadArgument;
+    ScopedPmAccess pm;
+    if (!pm.entered) return pm.status;
     Session *s = session_acquire(ref);
     if (!s) return kIOReturnNotOpen;
-    uint64_t tmp[2] {};
-    const uint32_t rc = rdna4dcn::scanRelease("user-release", tmp);
+    const uint32_t rc = rdna4dcn::scanRelease("user-release", out);
     s->hasScanout = false;
     IOLockUnlock(s->lock);
-    out[0] = tmp[0];
-    out[1] = tmp[1];
-    out[2] = 0ull;
-    out[3] = 0ull;
     return static_cast<IOReturn>(rc);
 }
 
-IOReturn n1c_dal_step(const N1cRef &, uint64_t, uint64_t, uint64_t out[4]) {
-    if (out) out[0] = out[1] = out[2] = out[3] = 0ull;
+IOReturn n1c_dal_step(const N1cRef &, uint64_t, uint64_t, rdna4n_dal_result *out) {
+    if (out) bzero(out, sizeof(*out));
     return kIOReturnUnsupported;
 }
 
-IOReturn n1c_mode_trial(const N1cRef &, uint64_t, uint64_t, uint64_t, uint64_t out[4]) {
-    if (out) out[0] = out[1] = out[2] = out[3] = 0ull;
+IOReturn n1c_mode_trial(const N1cRef &, uint64_t, uint64_t, uint64_t, rdna4n_mode_result *out) {
+    if (out) bzero(out, sizeof(*out));
     return kIOReturnUnsupported;
 }
 
-IOReturn n1c_mode_hold(const N1cRef &, uint64_t, uint64_t out[4]) {
-    if (out) out[0] = out[1] = out[2] = out[3] = 0ull;
+IOReturn n1c_mode_hold(const N1cRef &, uint64_t, uint64_t, rdna4n_mode_result *out) {
+    if (out) bzero(out, sizeof(*out));
     return kIOReturnUnsupported;
 }
 
-IOReturn n1c_mode_release(const N1cRef &, uint64_t out[4]) {
-    if (out) out[0] = out[1] = out[2] = out[3] = 0ull;
+IOReturn n1c_mode_release(const N1cRef &, uint64_t, rdna4n_mode_result *out) {
+    if (out) bzero(out, sizeof(*out));
     return kIOReturnUnsupported;
 }
 

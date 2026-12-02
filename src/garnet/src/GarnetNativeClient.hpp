@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
 //
-// GarnetNativeClient.hpp: IOAccelGarnetNativeClient ('GRNT' native GPU client).
+// GarnetNativeClient.hpp: Wire-shape dispatch contract (selectors 0..45) and
+// IOAccelGarnetNativeClient ('GRNT' native GPU user client).
 // Class name MUST begin with "IOAccel" so macOS WindowServer and sandboxed
 // applications pass iokit-open profiles.
 
@@ -9,9 +10,145 @@
 #define GarnetNativeClient_hpp
 
 #include <stdint.h>
-#include <IOKit/IOUserClient.h>
 
 #include "GarnetNativeABI.h"
+
+namespace garnet {
+namespace native_abi {
+
+// Declarative wire-contract entry for one 'GRNT' externalMethod selector.
+// Shared directly between IOAccelGarnetNativeClient::externalMethod() and host
+// ABI-contract tests so the kernel dispatch table and tests cannot drift.
+struct SelectorWireSpec {
+    uint32_t selector;
+    uint32_t canonical;
+    bool     defined;          // false for unassigned gaps (33..38) and >= 46
+    bool     active;           // true for live handlers; false for retired/reserved
+    uint32_t scalarIn;
+    uint32_t scalarOut;
+    uint32_t scalarOutAlt;     // optional second valid scalarOut (e.g. QUERYINFO=8, SCANX_ACQUIRE=5)
+    uint32_t structInMin;
+    uint32_t structInMax;
+    uint32_t structOutMin;
+    uint32_t structOutMax;
+    bool     structOutSi1x4;   // READREGS: structOutSize == si[1] * 4 with 1 <= si[1] <= 16
+};
+
+constexpr SelectorWireSpec make_fixed(uint32_t sel, uint32_t canon, bool active,
+                                      uint32_t sic, uint32_t soc,
+                                      uint32_t sis, uint32_t sos) {
+    return SelectorWireSpec{ sel, canon, true, active, sic, soc, soc, sis, sis, sos, sos, false };
+}
+
+constexpr SelectorWireSpec make_opt_sout(uint32_t sel, uint32_t canon, bool active,
+                                         uint32_t sic, uint32_t soc, uint32_t socAlt,
+                                         uint32_t sis, uint32_t sos) {
+    return SelectorWireSpec{ sel, canon, true, active, sic, soc, socAlt, sis, sis, sos, sos, false };
+}
+
+constexpr SelectorWireSpec make_var_stin(uint32_t sel, uint32_t canon, bool active,
+                                         uint32_t sic, uint32_t soc,
+                                         uint32_t sisMin, uint32_t sisMax, uint32_t sos) {
+    return SelectorWireSpec{ sel, canon, true, active, sic, soc, soc, sisMin, sisMax, sos, sos, false };
+}
+
+constexpr SelectorWireSpec make_readregs(uint32_t sel) {
+    return SelectorWireSpec{ sel, sel, true, true, 3u, 0u, 0u, 0u, 0u, 4u, 64u, true };
+}
+
+constexpr SelectorWireSpec make_unassigned(uint32_t sel) {
+    return SelectorWireSpec{ sel, sel, false, false, 0u, 0u, 0u, 0u, 0u, 0u, 0u, false };
+}
+
+constexpr uint32_t kSubmitStructInMin =
+    static_cast<uint32_t>(sizeof(rdna4n_cs_in) + sizeof(rdna4n_cs_ib));
+constexpr uint32_t kSubmitStructInMax =
+    static_cast<uint32_t>(sizeof(rdna4n_cs_in) + RDNA4N_MAX_IBS * sizeof(rdna4n_cs_ib));
+constexpr uint32_t kSdmaSubmitStructInMin =
+    static_cast<uint32_t>(sizeof(rdna4n_sdma_submit_in) + sizeof(rdna4n_cs_ib));
+constexpr uint32_t kSdmaSubmitStructInMax =
+    static_cast<uint32_t>(sizeof(rdna4n_sdma_submit_in) + RDNA4N_MAX_IBS * sizeof(rdna4n_cs_ib));
+
+// Complete table for selectors 0..45 (RDNA4N_SEL_COUNT_1_17 == 46).
+constexpr SelectorWireSpec kSelectorWireTable[RDNA4N_SEL_COUNT_1_17] = {
+    /*  0 */ make_fixed(RDNA4N_SEL_HELLO, RDNA4N_SEL_HELLO, true, 2u, 4u, 0u, 0u),
+    /*  1 */ make_opt_sout(RDNA4N_SEL_QUERYINFO, RDNA4N_SEL_QUERYINFO, true, 0u, 0u, RDNA4N_CHIP_INFO_WORDS, 0u, sizeof(rdna4n_info)),
+    /*  2 */ make_readregs(RDNA4N_SEL_READREGS),
+    /*  3 */ make_fixed(RDNA4N_SEL_BOCREATE, RDNA4N_SEL_BOCREATE, true, 0u, 4u, sizeof(rdna4n_gem_create_in), 0u),
+    /*  4 */ make_fixed(RDNA4N_SEL_BOFREE, RDNA4N_SEL_BOFREE, true, 1u, 0u, 0u, 0u),
+    /*  5 */ make_fixed(RDNA4N_SEL_GEMVA, RDNA4N_SEL_GEMVA, true, 0u, 0u, sizeof(rdna4n_gem_va), 0u),
+    /*  6 */ make_fixed(RDNA4N_SEL_CTX, RDNA4N_SEL_CTX, true, 0u, 0u, sizeof(rdna4n_ctx), sizeof(rdna4n_ctx)),
+    /*  7 */ make_var_stin(RDNA4N_SEL_SUBMIT, RDNA4N_SEL_SUBMIT, true, 0u, 1u, kSubmitStructInMin, kSubmitStructInMax, 0u),
+    /*  8 */ make_fixed(RDNA4N_SEL_WAITSEQ, RDNA4N_SEL_WAITSEQ, true, 3u, 3u, 0u, 0u),
+    /*  9 */ make_fixed(RDNA4N_SEL_SCAN_QUERY, RDNA4N_SEL_SCAN_QUERY, true, 0u, 0u, 0u, sizeof(rdna4n_scan_query)),
+    /* 10 */ make_fixed(RDNA4N_SEL_SCAN_ACQUIRE, RDNA4N_SEL_SCAN_ACQUIRE, true, 1u, 2u, 0u, 0u),
+    /* 11 */ make_fixed(RDNA4N_SEL_SCAN_REGISTER, RDNA4N_SEL_SCAN_REGISTER, true, 0u, 2u, sizeof(rdna4n_scan_reg), 0u),
+    /* 12 */ make_fixed(RDNA4N_SEL_SCAN_PRESENT, RDNA4N_SEL_SCAN_PRESENT, true, 2u, 3u, 0u, 0u),
+    /* 13 */ make_fixed(RDNA4N_SEL_SCAN_STATUS, RDNA4N_SEL_SCAN_STATUS, true, 0u, 0u, 0u, sizeof(rdna4n_scan_status)),
+    /* 14 */ make_fixed(RDNA4N_SEL_SCAN_RELEASE, RDNA4N_SEL_SCAN_RELEASE, true, 0u, 2u, 0u, 0u),
+    /* 15 */ make_fixed(RDNA4N_SEL_DAL_STEP, RDNA4N_SEL_DAL_STEP, false, 2u, 0u, 0u, sizeof(rdna4n_dal_result)),
+    /* 16 */ make_fixed(RDNA4N_SEL_MODE_TRIAL, RDNA4N_SEL_MODE_TRIAL, false, 3u, 0u, 0u, sizeof(rdna4n_mode_result)),
+    /* 17 */ make_fixed(RDNA4N_SEL_MODE_HOLD, RDNA4N_SEL_MODE_HOLD, false, 2u, 0u, 0u, sizeof(rdna4n_mode_result)),
+    /* 18 */ make_fixed(RDNA4N_SEL_MODE_RELEASE, RDNA4N_SEL_MODE_RELEASE, false, 1u, 0u, 0u, sizeof(rdna4n_mode_result)),
+    /* 19 */ make_fixed(RDNA4N_SEL_METAL_NUB_PUBLISH, RDNA4N_SEL_METAL_NUB_PUBLISH, false, 0u, 0u, 0u, 0u),
+    /* 20 */ make_fixed(RDNA4N_SEL_METAL_NUB_WITHDRAW, RDNA4N_SEL_METAL_NUB_WITHDRAW, false, 0u, 0u, 0u, 0u),
+    /* 21 */ make_fixed(RDNA4N_SEL_BO_IMPORT_HOST, RDNA4N_SEL_BO_IMPORT_HOST, true, 4u, 4u, 0u, 0u),
+    /* 22 */ make_opt_sout(RDNA4N_SEL_SCANX_ACQUIRE, RDNA4N_SEL_SCANX_ACQUIRE, false, 2u, 4u, 5u, 0u, 0u),
+    /* 23 */ make_fixed(RDNA4N_SEL_SCANX_REGISTER, RDNA4N_SEL_SCANX_REGISTER, false, 1u, 2u, sizeof(rdna4n_scan_reg), 0u),
+    /* 24 */ make_fixed(RDNA4N_SEL_SCANX_PRESENT, RDNA4N_SEL_SCANX_PRESENT, false, 3u, 3u, 0u, 0u),
+    /* 25 */ make_fixed(RDNA4N_SEL_SCANX_STATUS, RDNA4N_SEL_SCANX_STATUS, false, 1u, 4u, 0u, sizeof(rdna4n_scan_status)),
+    /* 26 */ make_fixed(RDNA4N_SEL_SCANX_RELEASE, RDNA4N_SEL_SCANX_RELEASE, false, 1u, 2u, 0u, 0u),
+    /* 27 */ make_fixed(RDNA4N_SEL_BUFFER_COPY, RDNA4N_SEL_BUFFER_COPY, true, 0u, 1u, sizeof(rdna4n_buffer_op), 0u),
+    /* 28 */ make_fixed(RDNA4N_SEL_BUFFER_FILL, RDNA4N_SEL_BUFFER_FILL, true, 0u, 1u, sizeof(rdna4n_buffer_op), 0u),
+    /* 29 */ make_fixed(RDNA4N_SEL_QUERY_VIDEO, RDNA4N_SEL_QUERY_VIDEO, true, 0u, 0u, 0u, sizeof(rdna4n_video_info)),
+    /* 30 */ make_fixed(RDNA4N_SEL_BOCREATE_APP, RDNA4N_SEL_BOCREATE, true, 0u, 4u, sizeof(rdna4n_gem_create_in), 0u),
+    /* 31 */ make_fixed(RDNA4N_SEL_BO_IMPORT_HOST_APP, RDNA4N_SEL_BO_IMPORT_HOST, true, 4u, 4u, 0u, 0u),
+    /* 32 */ make_fixed(RDNA4N_SEL_QUERY_TIMESTAMP, RDNA4N_SEL_QUERY_TIMESTAMP, true, 0u, 1u, 0u, 0u),
+    /* 33 */ make_unassigned(33u),
+    /* 34 */ make_unassigned(34u),
+    /* 35 */ make_unassigned(35u),
+    /* 36 */ make_unassigned(36u),
+    /* 37 */ make_unassigned(37u),
+    /* 38 */ make_unassigned(38u),
+    /* 39 */ make_fixed(RDNA4N_SEL_BUFFER_COPY_APP, RDNA4N_SEL_BUFFER_COPY, true, 0u, 1u, sizeof(rdna4n_buffer_op), 0u),
+    /* 40 */ make_fixed(RDNA4N_SEL_SDMA_RING_ALLOC, RDNA4N_SEL_SDMA_RING_ALLOC, true, 0u, 0u, sizeof(rdna4n_sdma_ring_alloc_in), sizeof(rdna4n_sdma_ring_alloc_out)),
+    /* 41 */ make_fixed(RDNA4N_SEL_SDMA_RING_FREE, RDNA4N_SEL_SDMA_RING_FREE, true, 1u, 0u, 0u, 0u),
+    /* 42 */ make_var_stin(RDNA4N_SEL_SDMA_SUBMIT, RDNA4N_SEL_SDMA_SUBMIT, true, 0u, 0u, kSdmaSubmitStructInMin, kSdmaSubmitStructInMax, sizeof(rdna4n_sdma_submit_out)),
+    /* 43 */ make_fixed(RDNA4N_SEL_SDMA_QUERY, RDNA4N_SEL_SDMA_QUERY, true, 0u, 0u, 0u, sizeof(rdna4n_sdma_query_out)),
+    /* 44 */ make_fixed(RDNA4N_SEL_IOSURF_SHADOW_BIND, RDNA4N_SEL_IOSURF_SHADOW_BIND, true, 0u, 0u, sizeof(rdna4n_iosurf_shadow_bind_in), sizeof(rdna4n_iosurf_shadow_bind_out)),
+    /* 45 */ make_fixed(RDNA4N_SEL_IOSURF_SHADOW_SEED, RDNA4N_SEL_IOSURF_SHADOW_SEED, true, 0u, 0u, sizeof(rdna4n_iosurf_shadow_seed_in), sizeof(rdna4n_iosurf_shadow_seed_out)),
+};
+
+constexpr bool selector_wire_args_ok(uint32_t rawSel,
+                                     uint32_t sic, uint32_t soc,
+                                     uint32_t sis, uint32_t sos,
+                                     bool hasStIn, bool hasStOut,
+                                     bool hasScalarOut = true,
+                                     uint64_t si1 = 0ull) {
+    if (rawSel >= RDNA4N_SEL_COUNT_1_17) return false;
+    const SelectorWireSpec &sp = kSelectorWireTable[rawSel];
+    if (!sp.defined) return false;
+    if (sic != sp.scalarIn) return false;
+    if (soc != sp.scalarOut && soc != sp.scalarOutAlt) return false;
+    if (soc > 0u && !hasScalarOut) return false;
+    if (sis < sp.structInMin || sis > sp.structInMax) return false;
+    if (sis > 0u && !hasStIn) return false;
+    if (sp.structOutSi1x4) {
+        if (si1 < 1ull || si1 > 16ull) return false;
+        if (sos != static_cast<uint32_t>(si1) * 4u) return false;
+    } else {
+        if (sos < sp.structOutMin || sos > sp.structOutMax) return false;
+    }
+    if (sos > 0u && !hasStOut) return false;
+    return true;
+}
+
+} // namespace native_abi
+} // namespace garnet
+
+#ifndef GARNET_NATIVE_WIRE_SPEC_ONLY
+
+#include <IOKit/IOUserClient.h>
 #include "amd/native_s1c.h"
 
 class IOAccelGarnetNativeClient : public IOUserClient {
@@ -24,6 +161,7 @@ public:
     static IOAccelGarnetNativeClient *createDelegated(IOService *provider, task_t task,
                                                       void *securityID, UInt32 type,
                                                       IOUserClient *delegateClient);
+    static void latchBootArgs();
 
     bool     start(IOService *provider) APPLE_KEXT_OVERRIDE;
     void     stop(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -41,7 +179,7 @@ public:
                                  IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
 
 private:
-    bool openSession(IOService *provider, task_t task, uint32_t route);
+    bool openSession(IOService *provider, task_t task, void *securityID, uint32_t route);
     void closeSession(const char *how);
 
     task_t          fTask           { nullptr };
@@ -50,7 +188,10 @@ private:
     uint32_t        fRole           { 0u };
     bool            fOpen           { false };
     bool            fDelegated      { false };
+    bool            fHelloDone      { false };
     amdgpu::N1cRef  fRef            {};
 };
+
+#endif /* GARNET_NATIVE_WIRE_SPEC_ONLY */
 
 #endif /* GarnetNativeClient_hpp */

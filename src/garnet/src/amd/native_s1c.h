@@ -9,6 +9,7 @@
 
 #include <stdint.h>
 #include <IOKit/IOReturn.h>
+#include <IOKit/IOTypes.h>
 #include <mach/mach_types.h>
 
 #include "../GarnetNativeABI.h"
@@ -60,37 +61,34 @@ void     n1c_video_strike(uint64_t appKey);
 
 // ---- Native user-client selectors (ABI 1.x) --------------------------------
 IOReturn n1c_hello(const N1cRef &ref, uint64_t clientAbi, uint64_t clientFlags, uint64_t out[4]);
-IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *out);
-IOReturn n1c_read_regs(const N1cRef &ref, uint64_t off, uint64_t count, uint32_t out[4]);
+IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *out, uint64_t *chipInfo = nullptr);
+IOReturn n1c_read_regs(const N1cRef &ref, uint64_t off, uint64_t count, uint64_t instance, uint32_t *out);
 IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64_t out[4]);
 IOReturn n1c_bo_free(const N1cRef &ref, uint64_t handle);
 IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in);
-IOReturn n1c_ctx(const N1cRef &ref, const rdna4n_ctx *in, uint64_t out[4]);
-IOReturn n1c_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes, uint64_t out[4]);
-IOReturn n1c_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs, uint64_t out[4]);
-IOReturn n1c_memory_for_handle(const N1cRef &ref, uint32_t handle, IOMemoryDescriptor **memory);
+IOReturn n1c_ctx(const N1cRef &ref, const rdna4n_ctx *in, rdna4n_ctx *out);
+IOReturn n1c_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes, uint64_t *seqOut);
+IOReturn n1c_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs, uint64_t out[3]);
+IOReturn n1c_memory_for_handle(const N1cRef &ref, uint32_t handle, IOOptionBits *options, IOMemoryDescriptor **memory);
 
 // Scanout & display-control selectors (delegated through DCN).
-IOReturn n1c_scan_query(const N1cRef &ref, uint64_t out[6]);
-IOReturn n1c_scan_acquire(const N1cRef &ref, uint64_t out[4]);
-IOReturn n1c_scan_register(const N1cRef &ref, uint32_t slotIdx, uint32_t handle,
-                           uint32_t width, uint32_t height, uint32_t stride,
-                           uint32_t format, uint64_t out[4]);
-IOReturn n1c_scan_present(const N1cRef &ref, uint32_t slotIdx, uint64_t waitSeq,
-                          uint32_t flags, uint64_t out[4]);
-IOReturn n1c_scan_status(const N1cRef &ref, uint64_t out[6]);
-IOReturn n1c_scan_release(const N1cRef &ref, uint64_t out[4]);
-IOReturn n1c_dal_step(const N1cRef &ref, uint64_t step, uint64_t arg, uint64_t out[4]);
-IOReturn n1c_mode_trial(const N1cRef &ref, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t out[4]);
-IOReturn n1c_mode_hold(const N1cRef &ref, uint64_t a0, uint64_t out[4]);
-IOReturn n1c_mode_release(const N1cRef &ref, uint64_t out[4]);
+IOReturn n1c_scan_query(const N1cRef &ref, rdna4n_scan_query *out);
+IOReturn n1c_scan_acquire(const N1cRef &ref, uint64_t flags, uint64_t out[2]);
+IOReturn n1c_scan_register(const N1cRef &ref, const rdna4n_scan_reg *in, uint64_t out[2]);
+IOReturn n1c_scan_present(const N1cRef &ref, uint64_t slotIdx, uint64_t flags, uint64_t out[3]);
+IOReturn n1c_scan_status(const N1cRef &ref, rdna4n_scan_status *out);
+IOReturn n1c_scan_release(const N1cRef &ref, uint64_t out[2]);
+IOReturn n1c_dal_step(const N1cRef &ref, uint64_t step, uint64_t flags, rdna4n_dal_result *out);
+IOReturn n1c_mode_trial(const N1cRef &ref, uint64_t row, uint64_t dwellMs, uint64_t flags, rdna4n_mode_result *out);
+IOReturn n1c_mode_hold(const N1cRef &ref, uint64_t maxMs, uint64_t flags, rdna4n_mode_result *out);
+IOReturn n1c_mode_release(const N1cRef &ref, uint64_t flags, rdna4n_mode_result *out);
 
 // Host import, buffer copy/fill, video info, GPU timestamp.
 IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
                             uint64_t size, uint64_t flags, uint64_t gpuVa, uint64_t out[4]);
-IOReturn n1c_buffer_op(const N1cRef &ref, const rdna4n_buffer_op *in, bool fill, uint64_t out[2]);
+IOReturn n1c_buffer_op(const N1cRef &ref, const rdna4n_buffer_op *in, bool fill, uint64_t *seqOut);
 IOReturn n1c_query_video(const N1cRef &ref, rdna4n_video_info *out);
-IOReturn n1c_query_timestamp(const N1cRef &ref, uint64_t out[4]);
+IOReturn n1c_query_timestamp(const N1cRef &ref, uint64_t *ticksOut);
 
 // ---- Exclusive VRAM pool & SDMA0 helpers (used by VCN, vramstat, bartest) --
 bool     n1c_vram_alloc_excl(BringupContext &ctx, uint64_t bytes, uint64_t align, VRAMAllocation *out);

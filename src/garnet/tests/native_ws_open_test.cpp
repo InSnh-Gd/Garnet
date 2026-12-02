@@ -2,12 +2,18 @@
 // Copyright 2026 Garnet Contributors
 //
 // Behavioral host tests for user-client open admission, route/role selector
-// policy, WindowServer/app privilege separation, and video helper isolation.
+// policy, WindowServer/app privilege separation, video helper isolation, and
+// the complete 'GRNT' selector 0..45 wire-ABI dispatch contract.
 
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <string>
 
+#define GARNET_NATIVE_WIRE_SPEC_ONLY 1
 #include "GarnetNativeABI.h"
+#include "GarnetNativeClient.hpp"
 #include "amd/garnet_submit_pure.h"
 #include "amd/native_metal_pure.h"
 #include "amd/native_open_policy_pure.h"
@@ -15,6 +21,7 @@
 namespace {
 
 using namespace rdna4native::policy;
+using namespace garnet::native_abi;
 
 struct Suite {
     int passed = 0;
@@ -29,6 +36,14 @@ struct Suite {
         }
     }
 };
+
+std::string slurp_file(const std::string &path) {
+    std::ifstream in(path);
+    if (!in) return {};
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
 
 void test_open_and_selector_policy(Suite &s) {
     // Open admission for root, WindowServer (uid 88), and applications (uid >= 501)
@@ -68,14 +83,32 @@ void test_open_and_selector_policy(Suite &s) {
     s.check(!selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_SCAN_QUERY, false),
             "app blocked from scanout query");
 
-    // Video helper processes are further restricted from display-sync/buffer-copy selectors 27/28/39
+    // ABI 1.17 SDMA & IOSurface shadow selectors for WS, apps, and video helpers
+    for (uint32_t sel = RDNA4N_SEL_SDMA_RING_ALLOC; sel <= RDNA4N_SEL_IOSURF_SHADOW_SEED; ++sel) {
+        s.check(selector_permitted(kRouteBringup, true, false, sel, false),
+                "admin allowed ABI 1.17 selector on bringup route");
+        s.check(selector_permitted(kRouteBringup, false, false, sel, false),
+                "WS allowed ABI 1.17 selector on bringup route");
+        s.check(selector_permitted(kRouteAccelerator, false, true, sel, false),
+                "app allowed ABI 1.17 selector on accelerator route");
+    }
+    s.check(selector_permitted(kRouteBringup, false, false, RDNA4N_SEL_READREGS, false),
+            "WS allowed ReadRegs on bringup route");
+    s.check(!selector_permitted(kRouteBringup, false, false, RDNA4N_SEL_DAL_STEP, false),
+            "WS blocked from DAL_STEP");
+
+    // Video helper processes are further restricted from display-sync/buffer-copy/shadow selectors
     s.check(video_helper_name("VTDecoderXPCService") && video_helper_name("GarnetVideoDecoder") &&
             video_helper_name("replayd") && !video_helper_name("WindowServer"),
             "video helper process matching");
     s.check(!selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_BUFFER_COPY_APP, true),
             "video helper blocked from buffer copy");
+    s.check(!selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_IOSURF_SHADOW_BIND, true),
+            "video helper blocked from shadow bind");
     s.check(selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_BO_IMPORT_HOST_APP, true),
             "video helper allowed host import");
+    s.check(selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_SDMA_QUERY, true),
+            "video helper allowed SDMA query");
 
     // Canonical selector aliasing
     s.check(canonical_app_selector(RDNA4N_SEL_BOCREATE_APP) == RDNA4N_SEL_BOCREATE &&
@@ -89,13 +122,222 @@ void test_open_and_selector_policy(Suite &s) {
             !import_caller_ok(nullptr, &task_a), "import_caller_ok enforces exact task match");
 }
 
+void test_selector_wire_contract_0_to_45(Suite &s) {
+    // Every slot 0..45 must self-identify its exact selector index.
+    for (uint32_t i = 0u; i < RDNA4N_SEL_COUNT_1_17; ++i) {
+        s.check(kSelectorWireTable[i].selector == i, "wire table index matches selector number");
+    }
+
+    // 0: HELLO (2 scalar in, 4 scalar out, no structs)
+    s.check(selector_wire_args_ok(RDNA4N_SEL_HELLO, 2u, 4u, 0u, 0u, false, false),
+            "sel 0 HELLO exact (2,4,0,0)");
+    s.check(!selector_wire_args_ok(RDNA4N_SEL_HELLO, 2u, 3u, 0u, 0u, false, false) &&
+            !selector_wire_args_ok(RDNA4N_SEL_HELLO, 2u, 4u, 8u, 0u, true, false),
+            "sel 0 HELLO rejects mismatched shape");
+
+    // 1: QUERYINFO (0 scalar in, 0 or 8 scalar out, 0 struct in, 192 B struct out)
+    s.check(selector_wire_args_ok(RDNA4N_SEL_QUERYINFO, 0u, 0u, 0u, sizeof(rdna4n_info), false, true) &&
+            selector_wire_args_ok(RDNA4N_SEL_QUERYINFO, 0u, RDNA4N_CHIP_INFO_WORDS, 0u, sizeof(rdna4n_info), false, true),
+            "sel 1 QUERYINFO accepts 0 or 8 scalar out with 192 B rdna4n_info");
+    s.check(!selector_wire_args_ok(RDNA4N_SEL_QUERYINFO, 0u, 4u, 0u, sizeof(rdna4n_info), false, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_QUERYINFO, 0u, 0u, 0u, sizeof(rdna4n_info) - 4u, false, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_QUERYINFO, 0u, RDNA4N_CHIP_INFO_WORDS, 0u, sizeof(rdna4n_info), false, true, false),
+            "sel 1 QUERYINFO rejects bad scalarOutCount, short structOut, or null scalarOutput");
+
+    // 2: READREGS (3 scalar in, 0 scalar out, 0 struct in, si[1]*4 struct out for 1..16)
+    s.check(selector_wire_args_ok(RDNA4N_SEL_READREGS, 3u, 0u, 0u, 4u, false, true, false, 1ull) &&
+            selector_wire_args_ok(RDNA4N_SEL_READREGS, 3u, 0u, 0u, 64u, false, true, false, 16ull),
+            "sel 2 READREGS accepts 1..16 dwords via structureOutput");
+    s.check(!selector_wire_args_ok(RDNA4N_SEL_READREGS, 2u, 4u, 0u, 0u, false, false, true, 1ull) &&
+            !selector_wire_args_ok(RDNA4N_SEL_READREGS, 3u, 0u, 0u, 0u, false, false, false, 0ull) &&
+            !selector_wire_args_ok(RDNA4N_SEL_READREGS, 3u, 0u, 0u, 68u, false, true, false, 17ull) &&
+            !selector_wire_args_ok(RDNA4N_SEL_READREGS, 3u, 0u, 0u, 8u, false, true, false, 1ull),
+            "sel 2 READREGS rejects legacy scalar output or mismatched count*4");
+
+    // 3 & 30: BOCREATE / BOCREATE_APP (0, 4, 32, 0)
+    s.check(selector_wire_args_ok(RDNA4N_SEL_BOCREATE, 0u, 4u, sizeof(rdna4n_gem_create_in), 0u, true, false) &&
+            selector_wire_args_ok(RDNA4N_SEL_BOCREATE_APP, 0u, 4u, sizeof(rdna4n_gem_create_in), 0u, true, false) &&
+            kSelectorWireTable[RDNA4N_SEL_BOCREATE_APP].canonical == RDNA4N_SEL_BOCREATE,
+            "sel 3/30 BOCREATE exact (0,4,32,0)");
+    s.check(!selector_wire_args_ok(RDNA4N_SEL_BOCREATE, 0u, 3u, sizeof(rdna4n_gem_create_in), 0u, true, false),
+            "sel 3 BOCREATE rejects wrong scalarOut");
+
+    // 4: BOFREE (1, 0, 0, 0)
+    s.check(selector_wire_args_ok(RDNA4N_SEL_BOFREE, 1u, 0u, 0u, 0u, false, false) &&
+            !selector_wire_args_ok(RDNA4N_SEL_BOFREE, 2u, 0u, 0u, 0u, false, false),
+            "sel 4 BOFREE exact (1,0,0,0)");
+
+    // 5: GEMVA (0, 0, 64, 0)
+    s.check(selector_wire_args_ok(RDNA4N_SEL_GEMVA, 0u, 0u, sizeof(rdna4n_gem_va), 0u, true, false) &&
+            !selector_wire_args_ok(RDNA4N_SEL_GEMVA, 0u, 0u, sizeof(rdna4n_gem_va) - 8u, 0u, true, false),
+            "sel 5 GEMVA exact (0,0,64,0)");
+
+    // 6: CTX (0, 0, 16, 16) — critical regression check!
+    s.check(selector_wire_args_ok(RDNA4N_SEL_CTX, 0u, 0u, sizeof(rdna4n_ctx), sizeof(rdna4n_ctx), true, true),
+            "sel 6 CTX exact (0,0,16,16) structureOutput");
+    s.check(!selector_wire_args_ok(RDNA4N_SEL_CTX, 0u, 1u, sizeof(rdna4n_ctx), 0u, true, false) &&
+            !selector_wire_args_ok(RDNA4N_SEL_CTX, 0u, 0u, sizeof(rdna4n_ctx), 0u, true, false),
+            "sel 6 CTX rejects scalarOutput-only regression shape");
+
+    // 7: SUBMIT (0, 1, 64..2080, 0)
+    s.check(selector_wire_args_ok(RDNA4N_SEL_SUBMIT, 0u, 1u, kSubmitStructInMin, 0u, true, false) &&
+            selector_wire_args_ok(RDNA4N_SEL_SUBMIT, 0u, 1u, kSubmitStructInMax, 0u, true, false),
+            "sel 7 SUBMIT exact (0,1,64..2080,0)");
+    s.check(!selector_wire_args_ok(RDNA4N_SEL_SUBMIT, 0u, 1u, sizeof(rdna4n_cs_in), 0u, true, false) &&
+            !selector_wire_args_ok(RDNA4N_SEL_SUBMIT, 0u, 1u, kSubmitStructInMax + 32u, 0u, true, false) &&
+            !selector_wire_args_ok(RDNA4N_SEL_SUBMIT, 0u, 2u, kSubmitStructInMin, 0u, true, false),
+            "sel 7 SUBMIT rejects 0-IB, >64-IB, or extra scalarOut");
+
+    // 8: WAITSEQ (3, 3, 0, 0)
+    s.check(selector_wire_args_ok(RDNA4N_SEL_WAITSEQ, 3u, 3u, 0u, 0u, false, false),
+            "sel 8 WAITSEQ exact (3,3,0,0)");
+    s.check(!selector_wire_args_ok(RDNA4N_SEL_WAITSEQ, 2u, 1u, 0u, 0u, false, false) &&
+            !selector_wire_args_ok(RDNA4N_SEL_WAITSEQ, 3u, 4u, 0u, 0u, false, false),
+            "sel 8 WAITSEQ rejects mismatched scalar counts");
+
+    // 9..14: SCANOUT selectors (exact struct & scalar contract matching Mesa acd_kext_scan_*)
+    s.check(selector_wire_args_ok(RDNA4N_SEL_SCAN_QUERY, 0u, 0u, 0u, sizeof(rdna4n_scan_query), false, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_SCAN_QUERY, 0u, 6u, 0u, 0u, false, false),
+            "sel 9 SCAN_QUERY exact (0,0,0,96)");
+    s.check(selector_wire_args_ok(RDNA4N_SEL_SCAN_ACQUIRE, 1u, 2u, 0u, 0u, false, false) &&
+            !selector_wire_args_ok(RDNA4N_SEL_SCAN_ACQUIRE, 0u, 4u, 0u, 0u, false, false),
+            "sel 10 SCAN_ACQUIRE exact (1,2,0,0)");
+    s.check(selector_wire_args_ok(RDNA4N_SEL_SCAN_REGISTER, 0u, 2u, sizeof(rdna4n_scan_reg), 0u, true, false) &&
+            !selector_wire_args_ok(RDNA4N_SEL_SCAN_REGISTER, 6u, 4u, 0u, 0u, false, false),
+            "sel 11 SCAN_REGISTER exact (0,2,32,0)");
+    s.check(selector_wire_args_ok(RDNA4N_SEL_SCAN_PRESENT, 2u, 3u, 0u, 0u, false, false) &&
+            !selector_wire_args_ok(RDNA4N_SEL_SCAN_PRESENT, 3u, 4u, 0u, 0u, false, false),
+            "sel 12 SCAN_PRESENT exact (2,3,0,0)");
+    s.check(selector_wire_args_ok(RDNA4N_SEL_SCAN_STATUS, 0u, 0u, 0u, sizeof(rdna4n_scan_status), false, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_SCAN_STATUS, 0u, 6u, 0u, 0u, false, false),
+            "sel 13 SCAN_STATUS exact (0,0,0,256)");
+    s.check(selector_wire_args_ok(RDNA4N_SEL_SCAN_RELEASE, 0u, 2u, 0u, 0u, false, false) &&
+            !selector_wire_args_ok(RDNA4N_SEL_SCAN_RELEASE, 0u, 4u, 0u, 0u, false, false),
+            "sel 14 SCAN_RELEASE exact (0,2,0,0)");
+
+    // 15..20: Retired DAL/mode/nub slots retain exact ABI shapes and active==false
+    s.check(!kSelectorWireTable[RDNA4N_SEL_DAL_STEP].active &&
+            selector_wire_args_ok(RDNA4N_SEL_DAL_STEP, 2u, 0u, 0u, sizeof(rdna4n_dal_result), false, true) &&
+            !kSelectorWireTable[RDNA4N_SEL_MODE_TRIAL].active &&
+            selector_wire_args_ok(RDNA4N_SEL_MODE_TRIAL, 3u, 0u, 0u, sizeof(rdna4n_mode_result), false, true) &&
+            !kSelectorWireTable[RDNA4N_SEL_MODE_HOLD].active &&
+            selector_wire_args_ok(RDNA4N_SEL_MODE_HOLD, 2u, 0u, 0u, sizeof(rdna4n_mode_result), false, true) &&
+            !kSelectorWireTable[RDNA4N_SEL_MODE_RELEASE].active &&
+            selector_wire_args_ok(RDNA4N_SEL_MODE_RELEASE, 1u, 0u, 0u, sizeof(rdna4n_mode_result), false, true) &&
+            !kSelectorWireTable[RDNA4N_SEL_METAL_NUB_PUBLISH].active &&
+            !kSelectorWireTable[RDNA4N_SEL_METAL_NUB_WITHDRAW].active,
+            "sel 15..20 retired DAL/mode/nub specs match ABI sizes and are inactive");
+
+    // 21 & 31: BO_IMPORT_HOST / BO_IMPORT_HOST_APP (4, 4, 0, 0)
+    s.check(selector_wire_args_ok(RDNA4N_SEL_BO_IMPORT_HOST, 4u, 4u, 0u, 0u, false, false) &&
+            selector_wire_args_ok(RDNA4N_SEL_BO_IMPORT_HOST_APP, 4u, 4u, 0u, 0u, false, false) &&
+            kSelectorWireTable[RDNA4N_SEL_BO_IMPORT_HOST_APP].canonical == RDNA4N_SEL_BO_IMPORT_HOST,
+            "sel 21/31 BO_IMPORT_HOST exact (4,4,0,0)");
+
+    // 22..26: Retired SCANX selectors retain ABI 1.11/1.12 shapes and active==false
+    s.check(!kSelectorWireTable[RDNA4N_SEL_SCANX_ACQUIRE].active &&
+            selector_wire_args_ok(RDNA4N_SEL_SCANX_ACQUIRE, 2u, 4u, 0u, 0u, false, false) &&
+            selector_wire_args_ok(RDNA4N_SEL_SCANX_ACQUIRE, 2u, 5u, 0u, 0u, false, false) &&
+            selector_wire_args_ok(RDNA4N_SEL_SCANX_REGISTER, 1u, 2u, sizeof(rdna4n_scan_reg), 0u, true, false) &&
+            selector_wire_args_ok(RDNA4N_SEL_SCANX_PRESENT, 3u, 3u, 0u, 0u, false, false) &&
+            selector_wire_args_ok(RDNA4N_SEL_SCANX_STATUS, 1u, 4u, 0u, sizeof(rdna4n_scan_status), false, true) &&
+            selector_wire_args_ok(RDNA4N_SEL_SCANX_RELEASE, 1u, 2u, 0u, 0u, false, false),
+            "sel 22..26 retired SCANX specs match ABI 1.11/1.12");
+
+    // 27, 28, 39: BUFFER_COPY / BUFFER_FILL / BUFFER_COPY_APP (0, 1, 48, 0)
+    s.check(selector_wire_args_ok(RDNA4N_SEL_BUFFER_COPY, 0u, 1u, sizeof(rdna4n_buffer_op), 0u, true, false) &&
+            selector_wire_args_ok(RDNA4N_SEL_BUFFER_FILL, 0u, 1u, sizeof(rdna4n_buffer_op), 0u, true, false) &&
+            selector_wire_args_ok(RDNA4N_SEL_BUFFER_COPY_APP, 0u, 1u, sizeof(rdna4n_buffer_op), 0u, true, false) &&
+            kSelectorWireTable[RDNA4N_SEL_BUFFER_COPY_APP].canonical == RDNA4N_SEL_BUFFER_COPY,
+            "sel 27/28/39 BUFFER_OP exact (0,1,48,0)");
+    s.check(!selector_wire_args_ok(RDNA4N_SEL_BUFFER_COPY, 0u, 2u, sizeof(rdna4n_buffer_op), 0u, true, false),
+            "sel 27 BUFFER_COPY rejects soc=2 regression");
+
+    // 29: QUERY_VIDEO (0, 0, 0, 64)
+    s.check(selector_wire_args_ok(RDNA4N_SEL_QUERY_VIDEO, 0u, 0u, 0u, sizeof(rdna4n_video_info), false, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_QUERY_VIDEO, 0u, 0u, 0u, 32u, false, true),
+            "sel 29 QUERY_VIDEO exact (0,0,0,64)");
+
+    // 32: QUERY_TIMESTAMP (0, 1, 0, 0)
+    s.check(selector_wire_args_ok(RDNA4N_SEL_QUERY_TIMESTAMP, 0u, 1u, 0u, 0u, false, false) &&
+            !selector_wire_args_ok(RDNA4N_SEL_QUERY_TIMESTAMP, 0u, 4u, 0u, 0u, false, false),
+            "sel 32 QUERY_TIMESTAMP exact (0,1,0,0) and rejects soc=4 regression");
+
+    // 33..38: Unassigned selector gap rejected
+    for (uint32_t sel = 33u; sel <= 38u; ++sel) {
+        s.check(!kSelectorWireTable[sel].defined &&
+                !selector_wire_args_ok(sel, 0u, 0u, 0u, 0u, false, false),
+                "unassigned selector 33..38 rejected");
+    }
+
+    // 40..43: Async SDMA transfer ring selectors (ABI 1.17)
+    s.check(selector_wire_args_ok(RDNA4N_SEL_SDMA_RING_ALLOC, 0u, 0u,
+                                  sizeof(rdna4n_sdma_ring_alloc_in), sizeof(rdna4n_sdma_ring_alloc_out), true, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_SDMA_RING_ALLOC, 0u, 0u, 16u, sizeof(rdna4n_sdma_ring_alloc_out), true, true),
+            "sel 40 SDMA_RING_ALLOC exact (0,0,32,64)");
+    s.check(selector_wire_args_ok(RDNA4N_SEL_SDMA_RING_FREE, 1u, 0u, 0u, 0u, false, false) &&
+            !selector_wire_args_ok(RDNA4N_SEL_SDMA_RING_FREE, 0u, 0u, 0u, 0u, false, false),
+            "sel 41 SDMA_RING_FREE exact (1,0,0,0)");
+    s.check(selector_wire_args_ok(RDNA4N_SEL_SDMA_SUBMIT, 0u, 0u,
+                                  kSdmaSubmitStructInMin, sizeof(rdna4n_sdma_submit_out), true, true) &&
+            selector_wire_args_ok(RDNA4N_SEL_SDMA_SUBMIT, 0u, 0u,
+                                  kSdmaSubmitStructInMax, sizeof(rdna4n_sdma_submit_out), true, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_SDMA_SUBMIT, 0u, 0u,
+                                   sizeof(rdna4n_sdma_submit_in), sizeof(rdna4n_sdma_submit_out), true, true),
+            "sel 42 SDMA_SUBMIT exact (0,0,160..2176,32)");
+    s.check(selector_wire_args_ok(RDNA4N_SEL_SDMA_QUERY, 0u, 0u, 0u, sizeof(rdna4n_sdma_query_out), false, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_SDMA_QUERY, 0u, 1u, 0u, sizeof(rdna4n_sdma_query_out), false, true),
+            "sel 43 SDMA_QUERY exact (0,0,0,32)");
+
+    // 44..45: Tier 2 IOSurface shared VRAM shadow selectors (ABI 1.17)
+    s.check(selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u,
+                                  sizeof(rdna4n_iosurf_shadow_bind_in), sizeof(rdna4n_iosurf_shadow_bind_out), true, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u, 24u, sizeof(rdna4n_iosurf_shadow_bind_out), true, true),
+            "sel 44 IOSURF_SHADOW_BIND exact (0,0,48,32)");
+    s.check(selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_SEED, 0u, 0u,
+                                  sizeof(rdna4n_iosurf_shadow_seed_in), sizeof(rdna4n_iosurf_shadow_seed_out), true, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_SEED, 0u, 0u, sizeof(rdna4n_iosurf_shadow_seed_in), 16u, true, true),
+            "sel 45 IOSURF_SHADOW_SEED exact (0,0,24,24)");
+
+    // Bounds rejection >= 46
+    s.check(!selector_wire_args_ok(RDNA4N_SEL_COUNT_1_17, 0u, 0u, 0u, 0u, false, false) &&
+            !selector_wire_args_ok(0xFFFFFFFFu, 0u, 0u, 0u, 0u, false, false),
+            "selectors >= 46 rejected");
+}
+
+void test_kernel_abi_source_pins(Suite &s, const std::string &root) {
+    const std::string nc = slurp_file(root + "/src/garnet/src/GarnetNativeClient.cpp");
+    const std::string vm = slurp_file(root + "/src/garnet/src/amd/garnet_session_vm.cpp");
+    const std::string gfx = slurp_file(root + "/src/garnet/src/amd/garnet_ring_gfx.cpp");
+    const std::string vram = slurp_file(root + "/src/garnet/src/amd/garnet_vram_alloc.cpp");
+
+    s.check(!nc.empty() && !vm.empty() && !gfx.empty() && !vram.empty(),
+            "kernel client and native engine sources readable");
+    s.check(nc.find("selector_wire_args_ok(") != std::string::npos,
+            "GarnetNativeClient.cpp enforces declarative selector_wire_args_ok table");
+    s.check(nc.find("n1c_ctx(fRef, &in, &out)") != std::string::npos &&
+            vm.find("IOReturn n1c_ctx(const N1cRef &ref, const rdna4n_ctx *in, rdna4n_ctx *out)") != std::string::npos,
+            "RDNA4N_SEL_CTX returns rdna4n_ctx via structureOutput");
+    s.check(vm.find("IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo)") != std::string::npos &&
+            vm.find("asic_active_cus(") != std::string::npos,
+            "RDNA4N_SEL_QUERYINFO populates 8-word chipInfo scalarOutput");
+    s.check(gfx.find("out[0] = vout[0];") != std::string::npos &&
+            gfx.find("seq_with_vcn(vout[0])") == std::string::npos,
+            "RDNA4N_SEL_WAITSEQ preserves raw VCN busy boolean in out[0]");
+    s.check(vram.find("RDNA4N_PLACED_CPU_MAPPABLE") != std::string::npos &&
+            vram.find("RDNA4N_PLACED_HI_POOL") != std::string::npos &&
+            vram.find("if (options) *options |= kIOMapWriteCombineCache;") != std::string::npos,
+            "BO_CREATE placement_flags and VRAM-only WC mapping enforced");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
-    (void)argc;
-    (void)argv;
+    const std::string root = (argc > 1 && argv[1] && argv[1][0] != '\0') ? argv[1] : "../../..";
     Suite s;
     test_open_and_selector_policy(s);
+    test_selector_wire_contract_0_to_45(s);
+    test_kernel_abi_source_pins(s, root);
     std::printf("native_ws_open_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

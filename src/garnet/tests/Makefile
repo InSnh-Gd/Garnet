@@ -441,7 +441,7 @@ $(BUILD)/native_hostimport_test: native_hostimport_test.cpp | $(BUILD)
 $(BUILD)/native_agdc_test: native_agdc_test.cpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn $(CXXFLAGS) $< -o $@
 
-$(BUILD)/native_ws_open_test: native_ws_open_test.cpp | $(BUILD)
+$(BUILD)/native_ws_open_test: native_ws_open_test.cpp $(SRC)/GarnetNativeClient.hpp $(SRC)/GarnetNativeABI.h $(SRC)/amd/native_open_policy_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/fbname_scan_test: fbname_scan_test.cpp | $(BUILD)

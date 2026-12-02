@@ -701,7 +701,7 @@ IOReturn n1c_sdma_ring_free(const N1cRef &ref, uint32_t slotIndex);
 IOReturn n1c_sdma_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes,
                          rdna4n_sdma_submit_out *out);
 IOReturn n1c_sdma_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs,
-                       uint64_t out[4]);
+                       uint64_t out[3]);
 
 void     n1c_iosurf_shadow_init(BringupContext &ctx);
 void     n1c_iosurf_shadow_shutdown(BringupContext &ctx);

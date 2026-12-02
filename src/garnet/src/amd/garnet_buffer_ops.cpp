@@ -54,10 +54,9 @@ IOReturn ensure_buffer_ib_locked(Session *s) {
 
 } // namespace
 
-IOReturn n1c_buffer_op(const N1cRef &ref, const rdna4n_buffer_op *in, bool fill, uint64_t out[2]) {
-    if (!in || !out) return kIOReturnBadArgument;
-    out[0] = 0ull;
-    out[1] = 0ull;
+IOReturn n1c_buffer_op(const N1cRef &ref, const rdna4n_buffer_op *in, bool fill, uint64_t *seqOut) {
+    if (!in || !seqOut) return kIOReturnBadArgument;
+    *seqOut = 0ull;
 
     ScopedPmAccess pm;
     if (!pm.entered) return pm.status;
@@ -127,8 +126,7 @@ IOReturn n1c_buffer_op(const N1cRef &ref, const rdna4n_buffer_op *in, bool fill,
     const uint32_t rc = buffer_run(env, *in, fill, &seq);
     IOLockUnlock(s->lock);
     if (rc == kOk) {
-        out[0] = seq;
-        out[1] = 0ull;
+        *seqOut = seq;
     }
     return static_cast<IOReturn>(rc);
 }

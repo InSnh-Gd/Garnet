@@ -6,7 +6,9 @@
 // TLB invalidation, info/video/timestamp/reg queries, and S3/RunPM context hooks.
 
 #include "garnet_submit_internal.hpp"
+#include "../webkit_mmap_hook.hpp"
 #include "amdgpu_asic.h"
+#include "garnet_vcn_control_pure.h"
 #include "garnet_vcn_ring.h"
 
 namespace amdgpu {
@@ -1030,7 +1032,7 @@ IOReturn n1c_hello(const N1cRef &ref, uint64_t clientAbi, uint64_t clientFlags, 
     return kIOReturnSuccess;
 }
 
-IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o) {
+IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     if (!o) return kIOReturnBadArgument;
     ScopedPmAccess pm;
     if (!pm.entered) return pm.status;
@@ -1051,6 +1053,9 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o) {
     uint64_t visFree = 0ull, hiFree = 0ull;
     n1c_vram_free_bytes_excl(*gCtx, &visFree, &hiFree);
     const GttLimits gttLim = gtt_limits(host_physmem_bytes(), s->ws);
+
+    char callerProc[MAXCOMLEN + 1] {};
+    garnet_webkit::current_proc_name(callerProc, sizeof(callerProc));
 
     o->abi_version    = RDNA4N_ABI_VERSION;
     o->kext_build     = kN1cKextBuild;
@@ -1092,6 +1097,7 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o) {
     if (garnet_accel_link::ready() && !n1c_hung()) infoFlags |= RDNA4N_INFO_READY;
     if (rdna4disp_is_armed()) infoFlags |= RDNA4N_INFO_DISPLAY_ACTIVE;
     if (vcn5::vt_enabled()) infoFlags |= RDNA4N_INFO_VT_ENABLED;
+    if (vcn5::vt_proc_denied(callerProc, s->ws)) infoFlags |= RDNA4N_INFO_VT_DENIED;
     if (gSdmaUserRings.activeSlots() > 0u) infoFlags |= RDNA4N_CAP_ASYNC_SDMA;
     if (gIosurfaceShadow.isCapable()) infoFlags |= RDNA4N_CAP_IOSURF_SHADOW;
     o->flags = infoFlags;
@@ -1108,6 +1114,18 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o) {
         o->reserved[RDNA4N_INFO_R_BUDGET_CAP_HI]   = static_cast<uint32_t>(vramCap >> 32);
         o->reserved[RDNA4N_INFO_R_BUDGET_AVAIL_LO] = static_cast<uint32_t>(avail & 0xFFFFFFFFull);
         o->reserved[RDNA4N_INFO_R_BUDGET_AVAIL_HI] = static_cast<uint32_t>(avail >> 32);
+    }
+
+    if (chipInfo) {
+        const auto cuGeom = asic_active_cus(dev.pciDeviceId, dev.pciRevId,
+                                            gfx.num_active_cus, gfx.active_cu_bitmap);
+        chipInfo[0] = dev.pciDeviceId;
+        chipInfo[1] = dev.pciRevId;
+        chipInfo[2] = cuGeom.count;
+        chipInfo[3] = dev.vramSizeBytes;
+        for (uint32_t se = 0u; se < 4u; ++se) {
+            chipInfo[4u + se] = cuGeom.se_masks[se];
+        }
     }
 
     IOLockUnlock(s->lock);
@@ -1127,11 +1145,13 @@ IOReturn n1c_query_video(const N1cRef &ref, rdna4n_video_info *out) {
     }
 
     bzero(out, sizeof(*out));
+    const uint32_t probeSt = __atomic_load_n(&gCtx->vcn.probeStatus, __ATOMIC_ACQUIRE);
     const uint32_t mask = vcn5::submit_mask(*gCtx);
     const auto vcnVer = gCtx->dev->ip.getVersion(IPBlock::VCN);
     out->vcn_ip_version = (static_cast<uint32_t>(vcnVer.major) << 16) |
                           (static_cast<uint32_t>(vcnVer.minor) << 8) |
                           static_cast<uint32_t>(vcnVer.rev);
+    out->vcn_fw_version = gCtx->fw.vcnVersion;
     uint32_t numInst = 0u;
     uint32_t codecDis = 0u;
     for (uint32_t i = 0u; i < 4u; ++i) {
@@ -1142,13 +1162,14 @@ IOReturn n1c_query_video(const N1cRef &ref, rdna4n_video_info *out) {
     }
     out->vcn_num_instances      = numInst;
     out->vcn_codec_disable_mask = codecDis;
-    out->vcn_flags              = (mask != 0u ? (RDNA4N_VIDEO_DECODE | RDNA4N_VIDEO_ENCODE) : 0u);
+    out->vcn_flags              = ((probeSt & vcn5::kProbeDpg) != 0u ? RDNA4N_VIDEO_DPG : 0u) |
+                                  (mask != 0u ? (RDNA4N_VIDEO_DECODE | RDNA4N_VIDEO_ENCODE) : 0u);
     IOLockUnlock(s->lock);
-    return kIOReturnSuccess;
+    return mask != 0u ? kIOReturnSuccess : kIOReturnUnsupported;
 }
 
-IOReturn n1c_query_timestamp(const N1cRef &ref, uint64_t out[4]) {
-    if (!out) return kIOReturnBadArgument;
+IOReturn n1c_query_timestamp(const N1cRef &ref, uint64_t *ticksOut) {
+    if (!ticksOut) return kIOReturnBadArgument;
     ScopedPmAccess pm;
     if (!pm.entered) return pm.status;
 
@@ -1160,6 +1181,7 @@ IOReturn n1c_query_timestamp(const N1cRef &ref, uint64_t out[4]) {
     }
 
     const auto &dev = *gCtx->dev;
+    ScopedGfxOffGuard gfxGuard(dev);
     const uint32_t smuioSeg1 = dev.ip.isResolved(IPBlock::SMUIO, 1) ? dev.ip.getBase(IPBlock::SMUIO, 1) : 0u;
     const auto res = amdgpu::timestamp::read_gpu_timestamp_64(
         dev.rmmio != nullptr && !gCtx->hwSuspended,
@@ -1171,17 +1193,16 @@ IOReturn n1c_query_timestamp(const N1cRef &ref, uint64_t out[4]) {
     IOLockUnlock(s->lock);
 
     if (res.status != amdgpu::timestamp::Status::Ok) {
-        return (res.status == amdgpu::timestamp::Status::DeviceHung) ? kIOReturnAborted : kIOReturnNotReady;
+        return (res.status == amdgpu::timestamp::Status::DeviceHung) ? kIOReturnTimeout : kIOReturnNotReady;
     }
-    out[0] = res.ticks;
-    out[1] = 100000000ull; // 100 MHz Golden TSC
-    out[2] = res.attempts;
-    out[3] = 0ull;
+    *ticksOut = res.ticks;
     return kIOReturnSuccess;
 }
 
-IOReturn n1c_read_regs(const N1cRef &ref, uint64_t off, uint64_t count, uint32_t out[4]) {
-    if (!out || !regs_allowed(off, count)) return kIOReturnBadArgument;
+IOReturn n1c_read_regs(const N1cRef &ref, uint64_t off, uint64_t count, uint64_t instance, uint32_t *out) {
+    if (!out || count < 1ull || count > 16ull || instance != 0xFFFFFFFFull) {
+        return kIOReturnBadArgument;
+    }
     ScopedPmAccess pm;
     if (!pm.entered) return pm.status;
 
@@ -1192,36 +1213,52 @@ IOReturn n1c_read_regs(const N1cRef &ref, uint64_t off, uint64_t count, uint32_t
         return kIOReturnNotReady;
     }
 
-    const uint32_t gcBase = gCtx->dev->ip.getBase(IPBlock::GC, 0);
+    const auto &dev = *gCtx->dev;
+    const auto &mmhub = gCtx->gmc.mmhub;
+    const uint64_t mmhubBase = (mmhub.inited && dev.ip.isResolved(mmhub.ip))
+                                   ? dev.ip.getBase(mmhub.ip, mmhub.base_idx)
+                                   : 0ull;
+    const bool mmhubOk = garnet_mmhub_diag_regs_allowed(
+                             mmhubBase,
+                             mmhub.vm_invalidate_eng0_sem,
+                             mmhub.vm_invalidate_eng0_req,
+                             mmhub.vm_invalidate_eng0_ack,
+                             mmhub.eng_distance,
+                             off, count) != 0;
+    if ((!regs_allowed(off, count) && !mmhubOk) ||
+        off > 0xFFFFFFFFull ||
+        (off + count) * 4ull > static_cast<uint64_t>(dev.rmmioSize)) {
+        IOLockUnlock(s->lock);
+        return kIOReturnBadArgument;
+    }
+
+    ScopedGfxOffGuard gfxGuard(dev);
     for (uint64_t i = 0ull; i < count; ++i) {
-        out[i] = RREG32(*gCtx->dev, gcBase + static_cast<uint32_t>(off + i));
+        out[i] = RREG32(dev, static_cast<uint32_t>(off + i));
     }
     IOLockUnlock(s->lock);
     return kIOReturnSuccess;
 }
 
-IOReturn n1c_ctx(const N1cRef &ref, const rdna4n_ctx *in, uint64_t out[4]) {
+IOReturn n1c_ctx(const N1cRef &ref, const rdna4n_ctx *in, rdna4n_ctx *out) {
     if (!in || !out) return kIOReturnBadArgument;
+    bzero(out, sizeof(*out));
     ScopedPmAccess pm;
     if (!pm.entered) return pm.status;
 
     Session *s = session_acquire(ref);
     if (!s) return kIOReturnNotOpen;
-    out[0] = out[1] = out[2] = out[3] = 0ull;
 
     IOReturn rc = kIOReturnBadArgument;
     if (in->op == RDNA4N_CTX_OP_ALLOC) {
-        if (in->flags != 0u || in->ctx_id != 0u) {
-            rc = kIOReturnBadArgument;
+        const uint32_t id = lowest_free(s->ctxUsed, 1u, RDNA4N_MAX_CTX);
+        if (id == 0u) {
+            rc = kIOReturnNoResources;
         } else {
-            const uint32_t id = lowest_free(s->ctxUsed, 1u, RDNA4N_MAX_CTX);
-            if (id == 0u) {
-                rc = kIOReturnNoResources;
-            } else {
-                s->ctxUsed[id] = 1u;
-                out[0] = id;
-                rc = kIOReturnSuccess;
-            }
+            s->ctxUsed[id] = 1u;
+            out->op = id;
+            out->flags = 0u;
+            rc = kIOReturnSuccess;
         }
     } else if (in->op == RDNA4N_CTX_OP_FREE) {
         if (!id_live(s->ctxUsed, RDNA4N_MAX_CTX, in->ctx_id)) {
@@ -1236,14 +1273,13 @@ IOReturn n1c_ctx(const N1cRef &ref, const rdna4n_ctx *in, uint64_t out[4]) {
         } else {
             uint64_t st = 0ull;
             if (s->poisoned || n1c_hung()) {
-                st |= 1ull; // AMDGPU_CTX_QUERY2_FLAGS_RESET
-                if (s->guilty) st |= 4ull; // AMDGPU_CTX_QUERY2_FLAGS_GUILTY
+                st |= RDNA4N_CTX_QUERY2_RESET;
+                if (s->guilty) st |= RDNA4N_CTX_QUERY2_GUILTY;
             }
-            out[0] = st;
+            out->op    = static_cast<uint32_t>(st & 0xFFFFFFFFull);
+            out->flags = static_cast<uint32_t>(st >> 32);
             rc = kIOReturnSuccess;
         }
-    } else {
-        rc = kIOReturnUnsupported;
     }
 
     IOLockUnlock(s->lock);
@@ -2056,9 +2092,9 @@ IOReturn n1c_sdma_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes,
     return kr;
 }
 
-IOReturn n1c_sdma_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs, uint64_t out[4]) {
+IOReturn n1c_sdma_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs, uint64_t out[3]) {
     if (!out) return kIOReturnBadArgument;
-    out[0] = out[1] = out[2] = out[3] = 0ull;
+    out[0] = out[1] = out[2] = 0ull;
     ScopedPmAccess pm;
     if (!pm.entered) return pm.status;
 
@@ -2076,7 +2112,6 @@ IOReturn n1c_sdma_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs
     out[0] = busy ? 1ull : 0ull;
     out[1] = retired;
     out[2] = emitted;
-    out[3] = 0ull;
     return kr;
 }
 
