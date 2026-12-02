@@ -40,7 +40,17 @@ typedef struct {
     bool reset, ui_already_composited;
 } garnet_fsr3_frame;
 
+typedef struct {
+    garnet_fx_image_t normal;
+    garnet_fx_image_t denoise_strength_mask;
+    garnet_fx_image_t transparency_overlay;
+    float view_to_clip[16];
+    float world_to_view[16];
+    bool reversed_depth;
+} garnet_fsr3_denoise_inputs;
+
 typedef struct garnet_fsr3_upscaler garnet_fsr3_upscaler;
+typedef struct garnet_fsr3_denoised_upscaler garnet_fsr3_denoised_upscaler;
 typedef struct garnet_fsr3_framegen garnet_fsr3_framegen;
 
 garnet_fsr3_upscaler *garnet_fsr3_upscaler_create(const garnet_fx_vk_host_t *, const garnet_fsr3_shader_source *,
@@ -48,6 +58,14 @@ garnet_fsr3_upscaler *garnet_fsr3_upscaler_create(const garnet_fx_vk_host_t *, c
 void garnet_fsr3_upscaler_destroy(garnet_fsr3_upscaler *);
 VkResult garnet_fsr3_upscaler_encode(garnet_fsr3_upscaler *, const garnet_fsr3_encode_info *, const garnet_fsr3_frame *,
                                     const garnet_fx_image_t *reactive, const garnet_fx_image_t *exposure, float pre_exposure);
+
+garnet_fsr3_denoised_upscaler *garnet_fsr3_denoised_create(const garnet_fx_vk_host_t *, const garnet_fsr3_shader_source *,
+                                                           const garnet_fsr3_effect_config *);
+void garnet_fsr3_denoised_destroy(garnet_fsr3_denoised_upscaler *);
+VkResult garnet_fsr3_denoised_encode(garnet_fsr3_denoised_upscaler *, const garnet_fsr3_encode_info *,
+                                     const garnet_fsr3_frame *, const garnet_fx_image_t *reactive,
+                                     const garnet_fx_image_t *exposure, const garnet_fsr3_denoise_inputs *denoise,
+                                     float pre_exposure);
 
 garnet_fsr3_framegen *garnet_fsr3_framegen_create(const garnet_fx_vk_host_t *, const garnet_fsr3_shader_source *,
                                                  const garnet_fsr3_effect_config *, uint32_t search_wave, VkFormat color_format);

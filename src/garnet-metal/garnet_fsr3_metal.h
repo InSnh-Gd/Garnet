@@ -17,16 +17,24 @@ typedef struct {
     VkRect2D interpolation_rect;
 } GarnetFXFrameExtra;
 
+typedef enum {
+    GarnetFXEffectTemporalUpscaler = 0,
+    GarnetFXEffectFrameInterpolator = 1,
+    GarnetFXEffectTemporalDenoisedScaler = 2,
+} GarnetFXEffectKind;
+
 @interface GarnetFSR3Context : NSObject
 - (instancetype)initWithDevice:(id<MTLDevice>)device config:(garnet_fsr3_effect_config)config
-                     descriptor:(garnet_fx_effect_desc_t)descriptor interpolation:(BOOL)interpolation
+                     descriptor:(garnet_fx_effect_desc_t)descriptor kind:(GarnetFXEffectKind)kind
             pairedScalerContext:(GarnetFSR3Context *)pairedScalerContext;
 - (void *)rdna4ProvidedEffectForProvider:(const garnet_fx_provider_t **)providerOut;
 - (VkResult)encode:(RDNA4CommandBuffer *)commandBuffer bindings:(const GarnetFXImageBinding *)bindings
-             fence:(id<MTLFence>)fence frame:(garnet_fsr3_frame)frame extra:(const GarnetFXFrameExtra *)extra
-     reversedDepth:(BOOL)reversedDepth preExposure:(float)preExposure;
+             count:(NSUInteger)count fence:(id<MTLFence>)fence frame:(garnet_fsr3_frame)frame
+             extra:(const GarnetFXFrameExtra *)extra reversedDepth:(BOOL)reversedDepth
+       preExposure:(float)preExposure;
 @end
 
 GARNET_INTERNAL_EXTERN BOOL garnet_fx_available(BOOL interpolation);
+GARNET_INTERNAL_EXTERN BOOL garnet_fx_denoised_available(void);
 
 #endif

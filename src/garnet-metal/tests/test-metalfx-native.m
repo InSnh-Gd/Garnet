@@ -883,9 +883,29 @@ int main(int argc, const char **argv) {
         if (!reference) {
             for (NSInteger family = 1001; family <= 1010; ++family)
                 require(![device supportsFamily:(MTLGPUFamily)family], "Apple1..10 family must stay NO");
-            if (@available(macOS 26.0, *))
-                require(![MTLFXTemporalDenoisedScalerDescriptor supportsDevice:device],
-                        "MTLFXTemporalDenoisedScaler must remain NO without denoiser provider");
+            if (@available(macOS 26.0, *)) {
+                if (strcmp(backend, "apple") != 0) {
+                    require([MTLFXTemporalDenoisedScalerDescriptor supportsDevice:device],
+                            "MTLFXTemporalDenoisedScaler must be supported on Garnet FX backend");
+                    MTLFXTemporalDenoisedScalerDescriptor *dd = [MTLFXTemporalDenoisedScalerDescriptor new];
+                    dd.inputWidth = 128;
+                    dd.inputHeight = 128;
+                    dd.outputWidth = 256;
+                    dd.outputHeight = 256;
+                    dd.colorTextureFormat = MTLPixelFormatRGBA16Float;
+                    dd.depthTextureFormat = MTLPixelFormatR32Float;
+                    dd.motionTextureFormat = MTLPixelFormatRG16Float;
+                    dd.outputTextureFormat = MTLPixelFormatRGBA16Float;
+                    dd.normalTextureFormat = MTLPixelFormatRGBA16Float;
+                    dd.denoiseStrengthMaskTextureEnabled = YES;
+                    dd.denoiseStrengthMaskTextureFormat = MTLPixelFormatR8Unorm;
+                    id<MTLFXTemporalDenoisedScaler> ds = [dd newTemporalDenoisedScalerWithDevice:device];
+                    require(ds != nil, "MTLFXTemporalDenoisedScaler creation failed");
+                    dd.outputTextureFormat = MTLPixelFormatR8Uint;
+                    require([dd newTemporalDenoisedScalerWithDevice:device] == nil,
+                            "MTLFXTemporalDenoisedScaler must reject invalid output format");
+                }
+            }
         }
         require([MTLFXSpatialScalerDescriptor supportsDevice:device], "MTLFXSpatialScaler unsupported");
         require([MTLFXTemporalScalerDescriptor supportsDevice:device], "MTLFXTemporalScaler unsupported");

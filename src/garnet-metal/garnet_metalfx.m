@@ -1,10 +1,17 @@
 #include "garnet_metal_internal.h"
 #include "garnet_fsr3_metal.h"
+#include "../garnet-fx/garnet_fx_denoised.h"
 
 #include <mach/mach_time.h>
 #import <simd/simd.h>
 #import <MetalFX/MTLFXTemporalScaler.h>
 #import <MetalFX/MTLFXFrameInterpolator.h>
+#if __has_include(<MetalFX/MTLFXTemporalDenoisedScaler.h>)
+#import <MetalFX/MTLFXTemporalDenoisedScaler.h>
+#define GARNET_HAS_DENOISED_FX 1
+#else
+#define GARNET_HAS_DENOISED_FX 0
+#endif
 #if __has_include(<Metal/MTL4ArgumentTable.h>) && __has_include(<Metal/MTL4CommandBuffer.h>)
 #include "garnet_mtl4_enc.h"
 #endif
@@ -15,8 +22,15 @@
 #import <MetalFX/MTL4FXTemporalScaler.h>
 #import <MetalFX/MTL4FXFrameInterpolator.h>
 #define GARNET_HAS_MTL4FX 1
+#if GARNET_HAS_DENOISED_FX && __has_include(<MetalFX/MTL4FXTemporalDenoisedScaler.h>)
+#import <MetalFX/MTL4FXTemporalDenoisedScaler.h>
+#define GARNET_HAS_MTL4_DENOISED_FX 1
+#else
+#define GARNET_HAS_MTL4_DENOISED_FX 0
+#endif
 #else
 #define GARNET_HAS_MTL4FX 0
+#define GARNET_HAS_MTL4_DENOISED_FX 0
 #endif
 
 static VkFormat garnet_fx_vk_color_format(MTLPixelFormat format, BOOL *isHdrOut, uint32_t *transferOut) {
@@ -47,6 +61,47 @@ static VkFormat garnet_fx_vk_color_format(MTLPixelFormat format, BOOL *isHdrOut,
     if (transferOut) *transferOut = transfer;
     return vk;
 }
+
+#if GARNET_HAS_DENOISED_FX
+static VkFormat garnet_fx_vk_normal_format(MTLPixelFormat format) {
+    switch (format) {
+    case MTLPixelFormatRGBA16Float: return VK_FORMAT_R16G16B16A16_SFLOAT;
+    case MTLPixelFormatRGBA32Float: return VK_FORMAT_R32G32B32A32_SFLOAT;
+    case MTLPixelFormatRGBA8Snorm: return VK_FORMAT_R8G8B8A8_SNORM;
+    case MTLPixelFormatRGBA16Snorm: return VK_FORMAT_R16G16B16A16_SNORM;
+    case MTLPixelFormatRGBA8Unorm: return VK_FORMAT_R8G8B8A8_UNORM;
+    case MTLPixelFormatRGB10A2Unorm: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    case MTLPixelFormatRG11B10Float: return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    case MTLPixelFormatRG16Float: return VK_FORMAT_R16G16_SFLOAT;
+    case MTLPixelFormatRG16Snorm: return VK_FORMAT_R16G16_SNORM;
+    default: return VK_FORMAT_UNDEFINED;
+    }
+}
+
+static VkFormat garnet_fx_vk_scalar_format(MTLPixelFormat format) {
+    switch (format) {
+    case MTLPixelFormatR8Unorm: return VK_FORMAT_R8_UNORM;
+    case MTLPixelFormatR16Unorm: return VK_FORMAT_R16_UNORM;
+    case MTLPixelFormatR16Float: return VK_FORMAT_R16_SFLOAT;
+    case MTLPixelFormatR32Float: return VK_FORMAT_R32_SFLOAT;
+    default: return VK_FORMAT_UNDEFINED;
+    }
+}
+
+static VkFormat garnet_fx_vk_roughness_format(MTLPixelFormat format) {
+    const VkFormat scalar = garnet_fx_vk_scalar_format(format);
+    if (scalar != VK_FORMAT_UNDEFINED) return scalar;
+    if (format == MTLPixelFormatRGBA8Unorm) return VK_FORMAT_R8G8B8A8_UNORM;
+    if (format == MTLPixelFormatRGBA16Float) return VK_FORMAT_R16G16B16A16_SFLOAT;
+    return VK_FORMAT_UNDEFINED;
+}
+
+static VkFormat garnet_fx_vk_motion_format(MTLPixelFormat format) {
+    if (format == MTLPixelFormatRG16Float) return VK_FORMAT_R16G16_SFLOAT;
+    if (format == MTLPixelFormatRG32Float) return VK_FORMAT_R32G32_SFLOAT;
+    return VK_FORMAT_UNDEFINED;
+}
+#endif
 
 static uint32_t garnet_fx_quality_hint(NSUInteger inputW, NSUInteger inputH, NSUInteger outputW, NSUInteger outputH) {
     if (!inputW || !inputH || !outputW || !outputH) return GARNET_FX_QUALITY_AUTO;
@@ -221,7 +276,7 @@ API_AVAILABLE(macos(14.4))
         .max_input_scale = _inputContentMaxScale,
     };
     self.context = [[GarnetFSR3Context alloc] initWithDevice:device config:config descriptor:provider
-                                               interpolation:NO pairedScalerContext:nil];
+                                                        kind:GarnetFXEffectTemporalUpscaler pairedScalerContext:nil];
     return self.context ? self : nil;
 }
 - (MTLTextureUsage)reactiveTextureUsage { return MTLTextureUsageShaderRead; }
@@ -252,7 +307,7 @@ API_AVAILABLE(macos(14.4))
     const simd_float4x4 ident = matrix_identity_float4x4;
     memcpy(extra.view_to_clip, &ident, sizeof(extra.view_to_clip));
     memcpy(extra.world_to_view, &ident, sizeof(extra.world_to_view));
-    garnet_fx_record_result(command, [self.context encode:command bindings:bindings fence:self.fence frame:frame
+    garnet_fx_record_result(command, [self.context encode:command bindings:bindings count:6 fence:self.fence frame:frame
                                                     extra:&extra reversedDepth:self.isDepthReversed preExposure:self.preExposure]);
 }
 @end
@@ -297,7 +352,7 @@ API_AVAILABLE(macos(26.0))
     MTLPixelFormat _uiTextureFormat;
     VkFormat _outputVkFormat;
     uint32_t _colorTransfer;
-    GarnetFSR3TemporalScalerCore *_pairedScaler;
+    GarnetFSR3Base *_pairedScaler;
     uint64_t _frameId;
 }
 @synthesize uiTextureFormat = _uiTextureFormat;
@@ -312,10 +367,12 @@ API_AVAILABLE(macos(26.0))
         !garnet_fx_depth_motion(desc.depthTextureFormat, desc.motionTextureFormat) ||
         colorVk == VK_FORMAT_UNDEFINED || outputVk == VK_FORMAT_UNDEFINED ||
         (desc.uiTextureFormat != MTLPixelFormatInvalid && uiVk == VK_FORMAT_UNDEFINED)) return nil;
-    GarnetFSR3TemporalScalerCore *pairedScaler = nil;
+    GarnetFSR3Base *pairedScaler = nil;
     if (desc.scaler) {
-        if (![desc.scaler isKindOfClass:GarnetFSR3TemporalScalerCore.class]) return nil;
-        GarnetFSR3TemporalScalerCore *candidate = (GarnetFSR3TemporalScalerCore *)desc.scaler;
+        if (![desc.scaler isKindOfClass:GarnetFSR3Base.class] ||
+            [desc.scaler isKindOfClass:GarnetFSR3FrameInterpolatorCore.class])
+            return nil;
+        GarnetFSR3Base *candidate = (GarnetFSR3Base *)desc.scaler;
         if (candidate.device != device ||
             candidate.outputWidth != desc.outputWidth ||
             candidate.outputHeight != desc.outputHeight ||
@@ -367,7 +424,7 @@ API_AVAILABLE(macos(26.0))
         .max_input_scale = 1.0f,
     };
     self.context = [[GarnetFSR3Context alloc] initWithDevice:device config:config descriptor:provider
-                                               interpolation:YES pairedScalerContext:pairedScaler.context];
+                                                        kind:GarnetFXEffectFrameInterpolator pairedScalerContext:pairedScaler.context];
     return self.context ? self : nil;
 }
 - (MTLTextureUsage)uiTextureUsage { return MTLTextureUsageShaderRead; }
@@ -400,7 +457,7 @@ API_AVAILABLE(macos(26.0))
     const simd_float4x4 w2v = self.worldToViewMatrix;
     memcpy(extra.view_to_clip, &v2c, sizeof(extra.view_to_clip));
     memcpy(extra.world_to_view, &w2v, sizeof(extra.world_to_view));
-    garnet_fx_record_result(command, [self.context encode:command bindings:bindings fence:self.fence frame:frame
+    garnet_fx_record_result(command, [self.context encode:command bindings:bindings count:6 fence:self.fence frame:frame
                                                     extra:&extra reversedDepth:self.isDepthReversed preExposure:1.0f]);
 }
 @end
@@ -425,6 +482,261 @@ API_AVAILABLE(macos(26.0))
     [self rdna4EncodeCommand:commandBuffer];
 }
 @end
+#endif
+
+#if GARNET_HAS_DENOISED_FX
+API_AVAILABLE(macos(26.0))
+@interface GarnetFSR3TemporalDenoisedScalerCore : GarnetFSR3Base
+@property (nonatomic) NSUInteger inputContentWidth, inputContentHeight;
+@property (nonatomic, strong, nullable) id<MTLTexture> diffuseAlbedoTexture, specularAlbedoTexture, normalTexture, roughnessTexture;
+@property (nonatomic, strong, nullable) id<MTLTexture> specularHitDistanceTexture, denoiseStrengthMaskTexture, transparencyOverlayTexture;
+@property (nonatomic, strong, nullable) id<MTLTexture> reactiveMaskTexture, exposureTexture;
+@property (nonatomic) float preExposure;
+@property (nonatomic) BOOL shouldResetHistory;
+@property (nonatomic) simd_float4x4 viewToClipMatrix, worldToViewMatrix;
+@property (nonatomic, readonly) float inputContentMinScale, inputContentMaxScale;
+@property (nonatomic, readonly) MTLPixelFormat diffuseAlbedoTextureFormat, specularAlbedoTextureFormat, normalTextureFormat, roughnessTextureFormat;
+@property (nonatomic, readonly) MTLPixelFormat specularHitDistanceTextureFormat, denoiseStrengthMaskTextureFormat, transparencyOverlayTextureFormat;
+@property (nonatomic, readonly) MTLPixelFormat reactiveMaskTextureFormat;
+- (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTLFXTemporalDenoisedScalerDescriptor *)desc metal4:(BOOL)metal4;
+- (MTLTextureUsage)diffuseAlbedoTextureUsage;
+- (MTLTextureUsage)specularAlbedoTextureUsage;
+- (MTLTextureUsage)normalTextureUsage;
+- (MTLTextureUsage)roughnessTextureUsage;
+- (MTLTextureUsage)specularHitDistanceTextureUsage;
+- (MTLTextureUsage)denoiseStrengthMaskTextureUsage;
+- (MTLTextureUsage)transparencyOverlayTextureUsage;
+- (MTLTextureUsage)reactiveMaskTextureUsage;
+- (MTLTextureUsage)reactiveTextureUsage;
+- (void)rdna4EncodeCommand:(id)commandBuffer;
+@end
+
+@implementation GarnetFSR3TemporalDenoisedScalerCore {
+    BOOL _dynamicInput, _autoExposure;
+    float _inputContentMinScale, _inputContentMaxScale;
+    MTLPixelFormat _diffuseAlbedoTextureFormat, _specularAlbedoTextureFormat, _normalTextureFormat, _roughnessTextureFormat;
+    MTLPixelFormat _specularHitDistanceTextureFormat, _denoiseStrengthMaskTextureFormat, _transparencyOverlayTextureFormat;
+    MTLPixelFormat _reactiveMaskTextureFormat;
+    VkFormat _outputVkFormat;
+    uint32_t _colorTransfer;
+    uint64_t _lastTicks;
+    uint64_t _frameId;
+}
+@synthesize inputContentMinScale = _inputContentMinScale;
+@synthesize inputContentMaxScale = _inputContentMaxScale;
+@synthesize diffuseAlbedoTextureFormat = _diffuseAlbedoTextureFormat;
+@synthesize specularAlbedoTextureFormat = _specularAlbedoTextureFormat;
+@synthesize normalTextureFormat = _normalTextureFormat;
+@synthesize roughnessTextureFormat = _roughnessTextureFormat;
+@synthesize specularHitDistanceTextureFormat = _specularHitDistanceTextureFormat;
+@synthesize denoiseStrengthMaskTextureFormat = _denoiseStrengthMaskTextureFormat;
+@synthesize transparencyOverlayTextureFormat = _transparencyOverlayTextureFormat;
+@synthesize reactiveMaskTextureFormat = _reactiveMaskTextureFormat;
+
+- (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTLFXTemporalDenoisedScalerDescriptor *)desc metal4:(BOOL)metal4 {
+    BOOL colorHdr = NO;
+    uint32_t colorTransfer = GARNET_FX_TRANSFER_LINEAR_HDR;
+    const VkFormat colorVk = garnet_fx_vk_color_format(desc.colorTextureFormat, &colorHdr, &colorTransfer);
+    const VkFormat outputVk = garnet_fx_vk_color_format(desc.outputTextureFormat, NULL, NULL);
+    const VkFormat depthVk = desc.depthTextureFormat == MTLPixelFormatDepth32Float
+        ? VK_FORMAT_D32_SFLOAT : (desc.depthTextureFormat == MTLPixelFormatR32Float ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_UNDEFINED);
+    const VkFormat motionVk = garnet_fx_vk_motion_format(desc.motionTextureFormat);
+    const VkFormat diffuseVk = desc.diffuseAlbedoTextureFormat == MTLPixelFormatInvalid
+        ? VK_FORMAT_UNDEFINED : garnet_fx_vk_color_format(desc.diffuseAlbedoTextureFormat, NULL, NULL);
+    const VkFormat specularVk = desc.specularAlbedoTextureFormat == MTLPixelFormatInvalid
+        ? VK_FORMAT_UNDEFINED : garnet_fx_vk_color_format(desc.specularAlbedoTextureFormat, NULL, NULL);
+    const VkFormat normalVk = desc.normalTextureFormat == MTLPixelFormatInvalid
+        ? VK_FORMAT_UNDEFINED : garnet_fx_vk_normal_format(desc.normalTextureFormat);
+    const VkFormat roughVk = desc.roughnessTextureFormat == MTLPixelFormatInvalid
+        ? VK_FORMAT_UNDEFINED : garnet_fx_vk_roughness_format(desc.roughnessTextureFormat);
+    const VkFormat hitDistVk = desc.isSpecularHitDistanceTextureEnabled
+        ? garnet_fx_vk_scalar_format(desc.specularHitDistanceTextureFormat) : VK_FORMAT_UNDEFINED;
+    const VkFormat denoiseMaskVk = desc.isDenoiseStrengthMaskTextureEnabled
+        ? garnet_fx_vk_scalar_format(desc.denoiseStrengthMaskTextureFormat) : VK_FORMAT_UNDEFINED;
+    const VkFormat transpVk = desc.isTransparencyOverlayTextureEnabled
+        ? garnet_fx_vk_color_format(desc.transparencyOverlayTextureFormat, NULL, NULL) : VK_FORMAT_UNDEFINED;
+    const VkFormat reactiveVk = desc.isReactiveMaskTextureEnabled
+        ? garnet_fx_vk_scalar_format(desc.reactiveMaskTextureFormat) : VK_FORMAT_UNDEFINED;
+
+    if (!garnet_fx_dimensions(desc.inputWidth, desc.inputHeight, desc.outputWidth, desc.outputHeight) ||
+        colorVk == VK_FORMAT_UNDEFINED || outputVk == VK_FORMAT_UNDEFINED ||
+        depthVk == VK_FORMAT_UNDEFINED || motionVk == VK_FORMAT_UNDEFINED ||
+        (desc.diffuseAlbedoTextureFormat != MTLPixelFormatInvalid && diffuseVk == VK_FORMAT_UNDEFINED) ||
+        (desc.specularAlbedoTextureFormat != MTLPixelFormatInvalid && specularVk == VK_FORMAT_UNDEFINED) ||
+        (desc.normalTextureFormat != MTLPixelFormatInvalid && normalVk == VK_FORMAT_UNDEFINED) ||
+        (desc.roughnessTextureFormat != MTLPixelFormatInvalid && roughVk == VK_FORMAT_UNDEFINED) ||
+        (desc.isSpecularHitDistanceTextureEnabled && hitDistVk == VK_FORMAT_UNDEFINED) ||
+        (desc.isDenoiseStrengthMaskTextureEnabled && denoiseMaskVk == VK_FORMAT_UNDEFINED) ||
+        (desc.isTransparencyOverlayTextureEnabled && transpVk == VK_FORMAT_UNDEFINED) ||
+        (desc.isReactiveMaskTextureEnabled && reactiveVk == VK_FORMAT_UNDEFINED))
+        return nil;
+
+    uint32_t effectFlags = 0u;
+    if (desc.isInputContentPropertiesEnabled) effectFlags |= GARNET_FX_EFFECT_DYNAMIC_RESOLUTION;
+    if (colorTransfer == GARNET_FX_TRANSFER_SRGB) effectFlags |= GARNET_FX_EFFECT_NON_LINEAR_COLORSPACE;
+    if (metal4) effectFlags |= GARNET_FX_EFFECT_METAL4_TIMELINE;
+    const float minScale = desc.isInputContentPropertiesEnabled ? desc.inputContentMinScale : 1.0f;
+    const float maxScale = desc.isInputContentPropertiesEnabled ? desc.inputContentMaxScale : 1.0f;
+
+    const garnet_fsr3_effect_config config = {{(uint32_t)desc.inputWidth, (uint32_t)desc.inputHeight},
+        {(uint32_t)desc.outputWidth, (uint32_t)desc.outputHeight}, false, (bool)colorHdr, (bool)desc.isAutoExposureEnabled};
+    const garnet_fx_effect_desc_t provider = {
+        .input_extent = config.max_render,
+        .output_extent = config.display,
+        .color_format = colorVk,
+        .depth_format = depthVk,
+        .motion_format = motionVk,
+        .output_format = outputVk,
+        .reactive_mask_format = reactiveVk,
+        .diffuse_albedo_format = diffuseVk,
+        .specular_albedo_format = specularVk,
+        .normal_format = normalVk,
+        .roughness_format = roughVk,
+        .specular_hit_distance_format = hitDistVk,
+        .denoise_strength_mask_format = denoiseMaskVk,
+        .transparency_overlay_format = transpVk,
+        .hdr = config.hdr,
+        .auto_exposure = config.auto_exposure,
+        .struct_size = (uint32_t)sizeof(garnet_fx_effect_desc_t),
+        .effect_flags = effectFlags,
+        .color_transfer = colorTransfer,
+        .quality_hint = garnet_fx_quality_hint(desc.inputWidth, desc.inputHeight, desc.outputWidth, desc.outputHeight),
+        .exposure_format = desc.isAutoExposureEnabled ? VK_FORMAT_UNDEFINED : VK_FORMAT_R16_SFLOAT,
+        .min_input_scale = minScale,
+        .max_input_scale = maxScale,
+    };
+    if (!garnet_fx_denoised_validate_desc(&provider, RDNA4R.lim.maxImageDimension2D, false)) return nil;
+    if (!(self = [super init])) return nil;
+    self.device = device;
+    self.inputWidth = self.inputContentWidth = desc.inputWidth;
+    self.inputHeight = self.inputContentHeight = desc.inputHeight;
+    self.outputWidth = desc.outputWidth;
+    self.outputHeight = desc.outputHeight;
+    self.colorTextureFormat = desc.colorTextureFormat;
+    self.depthTextureFormat = desc.depthTextureFormat;
+    self.motionTextureFormat = desc.motionTextureFormat;
+    self.outputTextureFormat = desc.outputTextureFormat;
+    self.motionVectorScaleX = self.motionVectorScaleY = self.preExposure = 1.0f;
+    self.viewToClipMatrix = matrix_identity_float4x4;
+    self.worldToViewMatrix = matrix_identity_float4x4;
+    _diffuseAlbedoTextureFormat = desc.diffuseAlbedoTextureFormat;
+    _specularAlbedoTextureFormat = desc.specularAlbedoTextureFormat;
+    _normalTextureFormat = desc.normalTextureFormat;
+    _roughnessTextureFormat = desc.roughnessTextureFormat;
+    _specularHitDistanceTextureFormat = desc.isSpecularHitDistanceTextureEnabled ? desc.specularHitDistanceTextureFormat : MTLPixelFormatInvalid;
+    _denoiseStrengthMaskTextureFormat = desc.isDenoiseStrengthMaskTextureEnabled ? desc.denoiseStrengthMaskTextureFormat : MTLPixelFormatInvalid;
+    _transparencyOverlayTextureFormat = desc.isTransparencyOverlayTextureEnabled ? desc.transparencyOverlayTextureFormat : MTLPixelFormatInvalid;
+    _reactiveMaskTextureFormat = desc.isReactiveMaskTextureEnabled ? desc.reactiveMaskTextureFormat : MTLPixelFormatInvalid;
+    _dynamicInput = desc.isInputContentPropertiesEnabled;
+    _autoExposure = desc.isAutoExposureEnabled;
+    _inputContentMinScale = minScale;
+    _inputContentMaxScale = maxScale;
+    _outputVkFormat = outputVk;
+    _colorTransfer = colorTransfer;
+    self.context = [[GarnetFSR3Context alloc] initWithDevice:device config:config descriptor:provider
+                                                        kind:GarnetFXEffectTemporalDenoisedScaler pairedScalerContext:nil];
+    return self.context ? self : nil;
+}
+- (MTLTextureUsage)diffuseAlbedoTextureUsage { return MTLTextureUsageShaderRead; }
+- (MTLTextureUsage)specularAlbedoTextureUsage { return MTLTextureUsageShaderRead; }
+- (MTLTextureUsage)normalTextureUsage { return MTLTextureUsageShaderRead; }
+- (MTLTextureUsage)roughnessTextureUsage { return MTLTextureUsageShaderRead; }
+- (MTLTextureUsage)specularHitDistanceTextureUsage { return MTLTextureUsageShaderRead; }
+- (MTLTextureUsage)denoiseStrengthMaskTextureUsage { return MTLTextureUsageShaderRead; }
+- (MTLTextureUsage)transparencyOverlayTextureUsage { return MTLTextureUsageShaderRead; }
+- (MTLTextureUsage)reactiveMaskTextureUsage { return MTLTextureUsageShaderRead; }
+- (MTLTextureUsage)reactiveTextureUsage { return MTLTextureUsageShaderRead; }
+- (void)rdna4EncodeCommand:(id)commandBuffer {
+    RDNA4CommandBuffer *command = [self rdna4Command:commandBuffer];
+    id<MTLTexture> exposure = _autoExposure ? nil : self.exposureTexture;
+    if (![self rdna4TexturesMatch] ||
+        !garnet_fx_texture_matches(self.colorTexture, self.colorTextureFormat, self.inputWidth, self.inputHeight) ||
+        (self.reactiveMaskTexture && (_reactiveMaskTextureFormat == MTLPixelFormatInvalid ||
+            !garnet_fx_texture_matches(self.reactiveMaskTexture, _reactiveMaskTextureFormat, self.inputWidth, self.inputHeight))) ||
+        (exposure && !garnet_fx_texture_matches(exposure, MTLPixelFormatR16Float, 1, 1)) ||
+        (self.diffuseAlbedoTexture && (_diffuseAlbedoTextureFormat == MTLPixelFormatInvalid ||
+            !garnet_fx_texture_matches(self.diffuseAlbedoTexture, _diffuseAlbedoTextureFormat, self.inputWidth, self.inputHeight))) ||
+        (self.specularAlbedoTexture && (_specularAlbedoTextureFormat == MTLPixelFormatInvalid ||
+            !garnet_fx_texture_matches(self.specularAlbedoTexture, _specularAlbedoTextureFormat, self.inputWidth, self.inputHeight))) ||
+        (self.normalTexture && (_normalTextureFormat == MTLPixelFormatInvalid ||
+            !garnet_fx_texture_matches(self.normalTexture, _normalTextureFormat, self.inputWidth, self.inputHeight))) ||
+        (self.roughnessTexture && (_roughnessTextureFormat == MTLPixelFormatInvalid ||
+            !garnet_fx_texture_matches(self.roughnessTexture, _roughnessTextureFormat, self.inputWidth, self.inputHeight))) ||
+        (self.specularHitDistanceTexture && (_specularHitDistanceTextureFormat == MTLPixelFormatInvalid ||
+            !garnet_fx_texture_matches(self.specularHitDistanceTexture, _specularHitDistanceTextureFormat, self.inputWidth, self.inputHeight))) ||
+        (self.denoiseStrengthMaskTexture && (_denoiseStrengthMaskTextureFormat == MTLPixelFormatInvalid ||
+            !garnet_fx_texture_matches(self.denoiseStrengthMaskTexture, _denoiseStrengthMaskTextureFormat, self.inputWidth, self.inputHeight))) ||
+        (self.transparencyOverlayTexture && (_transparencyOverlayTextureFormat == MTLPixelFormatInvalid ||
+            !garnet_fx_texture_matches(self.transparencyOverlayTexture, _transparencyOverlayTextureFormat, self.inputWidth, self.inputHeight))) ||
+        !self.inputContentWidth || !self.inputContentHeight ||
+        self.inputContentWidth > self.inputWidth || self.inputContentHeight > self.inputHeight ||
+        (!_dynamicInput && (self.inputContentWidth != self.inputWidth || self.inputContentHeight != self.inputHeight))) {
+        [command rdna4Fail:@"Invalid FSR temporal denoised scaler inputs"];
+        return;
+    }
+    const GarnetFXImageBinding bindings[13] = {
+        {self.colorTexture, 0},
+        {self.depthTexture, 0},
+        {self.motionTexture, 0},
+        {self.outputTexture, _outputVkFormat},
+        {self.reactiveMaskTexture, 0},
+        {exposure, 0},
+        {self.diffuseAlbedoTexture, 0},
+        {self.specularAlbedoTexture, 0},
+        {self.normalTexture, 0},
+        {self.roughnessTexture, 0},
+        {self.specularHitDistanceTexture, 0},
+        {self.denoiseStrengthMaskTexture, 0},
+        {self.transparencyOverlayTexture, 0},
+    };
+    const float deltaMs = garnet_fx_measure_delta_ms(&_lastTicks, self.shouldResetHistory);
+    const garnet_fsr3_frame frame = {
+        .render_size = {(uint32_t)self.inputContentWidth, (uint32_t)self.inputContentHeight},
+        .jitter = {self.jitterOffsetX, self.jitterOffsetY},
+        .motion_scale = {self.motionVectorScaleX, self.motionVectorScaleY},
+        .time_delta_ms = deltaMs,
+        .near_plane = 0.1f,
+        .far_plane = 1000.0f,
+        .vertical_fov = 1.0f,
+        .reset = self.shouldResetHistory,
+    };
+    GarnetFXFrameExtra extra = {
+        .frame_id = _frameId++,
+        .dispatch_flags = (_colorTransfer == GARNET_FX_TRANSFER_SRGB) ? GARNET_FX_DISPATCH_NON_LINEAR_SRGB : 0u,
+        .aspect_ratio = (float)self.inputContentWidth / (float)self.inputContentHeight,
+        .view_space_to_meters = 1.0f,
+        .interpolation_rect = {{0, 0}, {(uint32_t)self.outputWidth, (uint32_t)self.outputHeight}},
+    };
+    const simd_float4x4 v2c = self.viewToClipMatrix;
+    const simd_float4x4 w2v = self.worldToViewMatrix;
+    memcpy(extra.view_to_clip, &v2c, sizeof(extra.view_to_clip));
+    memcpy(extra.world_to_view, &w2v, sizeof(extra.world_to_view));
+    garnet_fx_record_result(command, [self.context encode:command bindings:bindings count:13 fence:self.fence frame:frame
+                                                    extra:&extra reversedDepth:self.isDepthReversed preExposure:self.preExposure]);
+}
+@end
+
+API_AVAILABLE(macos(26.0))
+@interface GarnetFSR3TemporalDenoisedScaler : GarnetFSR3TemporalDenoisedScalerCore <MTLFXTemporalDenoisedScaler>
+@end
+
+@implementation GarnetFSR3TemporalDenoisedScaler
+- (void)encodeToCommandBuffer:(id<MTLCommandBuffer>)commandBuffer {
+    [self rdna4EncodeCommand:commandBuffer];
+}
+@end
+
+#if GARNET_HAS_MTL4_DENOISED_FX
+API_AVAILABLE(macos(26.0))
+@interface GarnetFSR3MTL4TemporalDenoisedScaler : GarnetFSR3TemporalDenoisedScalerCore <MTL4FXTemporalDenoisedScaler>
+@end
+
+@implementation GarnetFSR3MTL4TemporalDenoisedScaler
+- (void)encodeToCommandBuffer:(id<MTL4CommandBuffer>)commandBuffer {
+    [self rdna4EncodeCommand:commandBuffer];
+}
+@end
+#endif
 #endif
 
 typedef BOOL (*GarnetFXSupports)(id, SEL, id<MTLDevice>);
@@ -455,11 +767,22 @@ static id garnet_fx_interpolation_create(id descriptor, SEL selector, id<MTLDevi
     return nil;
 }
 static BOOL garnet_fx_denoised_support(id descriptor, SEL selector, id<MTLDevice> device) {
-    return [device isKindOfClass:GarnetDevice.class] ? NO : garnet_fx_denoised_supports(descriptor, selector, device);
+    if (![device isKindOfClass:GarnetDevice.class]) return garnet_fx_denoised_supports(descriptor, selector, device);
+#if GARNET_HAS_DENOISED_FX
+    if (@available(macOS 26.0, *)) return garnet_fx_denoised_available();
+#endif
+    return NO;
 }
 static id garnet_fx_denoised_create(id descriptor, SEL selector, id<MTLDevice> device) __attribute__((ns_returns_retained));
 static id garnet_fx_denoised_create(id descriptor, SEL selector, id<MTLDevice> device) {
-    return [device isKindOfClass:GarnetDevice.class] ? nil : garnet_fx_denoised_factory(descriptor, selector, device);
+    if (![device isKindOfClass:GarnetDevice.class]) return garnet_fx_denoised_factory(descriptor, selector, device);
+#if GARNET_HAS_DENOISED_FX
+    if (@available(macOS 26.0, *)) {
+        if (garnet_fx_denoised_available())
+            return [[GarnetFSR3TemporalDenoisedScaler alloc] initWithDevice:device descriptor:descriptor metal4:NO];
+    }
+#endif
+    return nil;
 }
 
 #if GARNET_HAS_MTL4FX
@@ -500,12 +823,28 @@ static id garnet_fx_mtl4_interpolation_create(id descriptor, SEL selector, id<MT
     }
     return nil;
 }
+#if GARNET_HAS_MTL4_DENOISED_FX
+static BOOL garnet_fx_mtl4_denoised_ready(id<MTLDevice> device) {
+    return [device supportsFamily:(MTLGPUFamily)RDNA4G_FAMILY_METAL4] && garnet_fx_denoised_available();
+}
+#endif
 static BOOL garnet_fx_mtl4_denoised_support(id descriptor, SEL selector, id<MTLDevice> device) {
-    return [device isKindOfClass:GarnetDevice.class] ? NO : garnet_fx_mtl4_denoised_supports(descriptor, selector, device);
+    if (![device isKindOfClass:GarnetDevice.class]) return garnet_fx_mtl4_denoised_supports(descriptor, selector, device);
+#if GARNET_HAS_MTL4_DENOISED_FX
+    if (@available(macOS 26.0, *)) return garnet_fx_mtl4_denoised_ready(device);
+#endif
+    return NO;
 }
 static id garnet_fx_mtl4_denoised_create(id descriptor, SEL selector, id<MTLDevice> device, id compiler) __attribute__((ns_returns_retained));
 static id garnet_fx_mtl4_denoised_create(id descriptor, SEL selector, id<MTLDevice> device, id compiler) {
-    return [device isKindOfClass:GarnetDevice.class] ? nil : garnet_fx_mtl4_denoised_factory(descriptor, selector, device, compiler);
+    if (![device isKindOfClass:GarnetDevice.class]) return garnet_fx_mtl4_denoised_factory(descriptor, selector, device, compiler);
+#if GARNET_HAS_MTL4_DENOISED_FX
+    if (@available(macOS 26.0, *)) {
+        if (garnet_fx_mtl4_denoised_ready(device) && garnet_fx_compiler_valid(device, compiler))
+            return [[GarnetFSR3MTL4TemporalDenoisedScaler alloc] initWithDevice:device descriptor:descriptor metal4:YES];
+    }
+#endif
+    return nil;
 }
 static void garnet_fx_hook_mtl4(const char *name, const char *factory, GarnetFXSupports support_hook, GarnetFXMTL4Factory factory_hook,
                                 GarnetFXSupports *support_original, GarnetFXMTL4Factory *factory_original) {

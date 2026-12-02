@@ -39,6 +39,7 @@ VkResult garnet_fx_provider_init(const garnet_fx_vk_host_t *host, garnet_fx_prov
 #else
 typedef struct {
     int is_interpolator;
+    int is_denoised;
     void *paired_upscaler;
     uint64_t last_frame_id;
     int has_frame;
@@ -81,6 +82,24 @@ static void *create_interp(const garnet_fx_vk_host_t *host, const garnet_fx_effe
 }
 #endif
 
+#ifdef FIXTURE_denoised
+static void *create_denoised(const garnet_fx_vk_host_t *host, const garnet_fx_effect_desc_t *desc) {
+    if (!host || !desc || desc->struct_size != sizeof(*desc) ||
+        desc->diffuse_albedo_format == VK_FORMAT_UNDEFINED ||
+        desc->specular_albedo_format == VK_FORMAT_UNDEFINED ||
+        desc->normal_format == VK_FORMAT_UNDEFINED ||
+        desc->roughness_format == VK_FORMAT_UNDEFINED ||
+        desc->specular_hit_distance_format == VK_FORMAT_UNDEFINED ||
+        desc->denoise_strength_mask_format == VK_FORMAT_UNDEFINED ||
+        desc->transparency_overlay_format == VK_FORMAT_UNDEFINED)
+        return NULL;
+    fixture_effect_t *fx = calloc(1, sizeof(*fx));
+    if (!fx) return NULL;
+    fx->is_denoised = 1;
+    return fx;
+}
+#endif
+
 static VkResult encode_common(void *effect, VkCommandBuffer command, const garnet_fx_frame_t *frame, garnet_fx_submission_t *submission) {
     fixture_effect_t *fx = (fixture_effect_t *)effect;
     if (!fx || !command || !frame || !frame->output.image || !submission || frame->struct_size != sizeof(*frame))
@@ -90,6 +109,15 @@ static VkResult encode_common(void *effect, VkCommandBuffer command, const garne
     if (fx->is_interpolator) {
         if (frame->near_plane <= 0.0f || frame->far_plane <= frame->near_plane ||
             frame->vertical_fov_radians <= 0.0f || frame->aspect_ratio <= 0.0f ||
+            frame->view_to_clip[0] == 0.0f || frame->world_to_view[0] == 0.0f)
+            return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (fx->is_denoised) {
+        if (!frame->color.image || !frame->depth.image || !frame->motion.image ||
+            !frame->diffuse_albedo.image || !frame->specular_albedo.image ||
+            !frame->normal.image || !frame->roughness.image ||
+            !frame->specular_hit_distance.image || !frame->denoise_strength_mask.image ||
+            !frame->transparency_overlay.image ||
             frame->view_to_clip[0] == 0.0f || frame->world_to_view[0] == 0.0f)
             return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -144,6 +172,12 @@ VkResult garnet_fx_provider_init(const garnet_fx_vk_host_t *host, garnet_fx_prov
         .create_temporal_upscaler = create_temporal,
 #ifdef FIXTURE_incomplete
         .encode_denoised_upscaler = encode_common,
+#elif defined(FIXTURE_denoised)
+        .encode_temporal_upscaler = encode_common,
+        .create_denoised_upscaler = create_denoised,
+        .encode_denoised_upscaler = encode_common,
+        .create_frame_interpolator = create_interp,
+        .encode_frame_interpolator = encode_common,
 #else
         .encode_temporal_upscaler = encode_common,
         .create_frame_interpolator = create_interp,

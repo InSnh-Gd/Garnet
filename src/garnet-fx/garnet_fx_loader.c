@@ -108,6 +108,10 @@ bool garnet_fx_provider_load(const garnet_fx_vk_host_t *host, garnet_fx_loaded_p
     return garnet_fx_provider_load_path(host, getenv("GARNET_FSR4_PROVIDER_PATH"), loaded);
 }
 
+bool garnet_fx_provider_has_denoised(const garnet_fx_provider_t *ops) {
+    return ops && ops->destroy && ops->create_denoised_upscaler && ops->encode_denoised_upscaler;
+}
+
 void garnet_fx_provider_unload(garnet_fx_loaded_provider_t *loaded) {
     if (loaded->handle) dlclose(loaded->handle);
     *loaded = (garnet_fx_loaded_provider_t){0};

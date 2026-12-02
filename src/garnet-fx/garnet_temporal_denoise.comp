@@ -1,0 +1,122 @@
+/*
+ * MIT License
+ *
+ * Lightweight temporal pre-blend denoiser pass for Garnet MetalFX
+ * temporal denoised scaler cascade (feeds into MIT FSR 3.1.4 upscaler).
+ *
+ * Reproducible SPIR-V compilation:
+ *   glslangValidator -V --target-env vulkan1.3 garnet_temporal_denoise.comp -o /tmp/garnet_temporal_denoise.raw.spv
+ *   spirv-opt --strip-debug -Os /tmp/garnet_temporal_denoise.raw.spv -o /tmp/garnet_temporal_denoise.spv
+ *   spirv-val --target-env vulkan1.3 /tmp/garnet_temporal_denoise.spv
+ */
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const uint FLAG_RESET           = 1u << 0;
+const uint FLAG_REVERSED_DEPTH  = 1u << 1;
+const uint FLAG_HAS_NORMAL      = 1u << 2;
+const uint FLAG_NORMAL_UNORM    = 1u << 3;
+const uint FLAG_HAS_MASK        = 1u << 4;
+const uint FLAG_HAS_PERSPECTIVE = 1u << 5;
+
+layout(set = 0, binding = 0, std140) uniform DenoiseParams {
+    uvec2 render_size;
+    uvec2 prev_render_size;
+    uvec2 history_extent;
+    uint  flags;
+    float pre_exposure;
+    vec2  motion_scale;
+    vec2  jitter_offset;
+    float blend_alpha_max;
+    float variance_gamma;
+    float depth_threshold;
+    float normal_threshold;
+    mat4  view_to_clip;
+    mat4  world_to_view;
+} params;
+
+layout(set = 0, binding = 1) uniform sampler u_linear_sampler;
+layout(set = 0, binding = 2) uniform texture2D u_cur_color;
+layout(set = 0, binding = 3) uniform texture2D u_prev_history;
+layout(set = 0, binding = 4) uniform texture2D u_cur_depth;
+layout(set = 0, binding = 5) uniform texture2D u_cur_motion;
+layout(set = 0, binding = 6) uniform texture2D u_prev_geom;
+layout(set = 0, binding = 7) uniform texture2D u_cur_normal;
+layout(set = 0, binding = 8) uniform texture2D u_denoise_mask;
+layout(set = 0, binding = 9, rgba16f) writeonly uniform image2D u_out_color;
+layout(set = 0, binding = 10, rgba32f) writeonly uniform image2D u_out_geom;
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 rsize = ivec2(params.render_size);
+    if (any(greaterThanEqual(gid, rsize))) return;
+
+    vec4 cur_sample = texelFetch(u_cur_color, gid, 0);
+    vec3 cur_rgb = clamp(cur_sample.rgb, vec3(0.0), vec3(65504.0));
+    uint flags = params.flags;
+    float cur_depth = clamp(texelFetch(u_cur_depth, gid, 0).r, 0.0, 1.0);
+
+    vec3 cur_normal = vec3(0.0);
+    if ((flags & FLAG_HAS_NORMAL) != 0u) {
+        vec3 n = texelFetch(u_cur_normal, gid, 0).xyz;
+        n = mix(n, n * 2.0 - 1.0, float((flags & FLAG_NORMAL_UNORM) != 0u));
+        float len = length(n);
+        cur_normal = (len > 1.0e-4) ? (n / max(len, 1.0e-4)) : vec3(0.0);
+    }
+
+    vec3 out_rgb = cur_rgb;
+    if ((flags & FLAG_RESET) == 0u) {
+        vec2 rsize_f = vec2(rsize);
+        vec2 prev_px = (vec2(gid) + 0.5) + texelFetch(u_cur_motion, gid, 0).xy * params.motion_scale;
+        vec2 norm_prev = prev_px / rsize_f;
+        vec2 prev_res = vec2(params.prev_render_size);
+        ivec2 prev_coord = clamp(ivec2(floor(norm_prev * prev_res)), ivec2(0), ivec2(params.prev_render_size) - 1);
+
+        vec4 prev_geom = texelFetch(u_prev_geom, prev_coord, 0);
+        vec2 depths = vec2(cur_depth, prev_geom.w);
+        vec2 sky_d = mix(depths, 1.0 - depths, float((flags & FLAG_REVERSED_DEPTH) != 0u));
+        vec2 sky = step(vec2(1.0 - 1.0e-6), sky_d);
+
+        float pl = length(prev_geom.xyz);
+        float nvalid = float((flags & FLAG_HAS_NORMAL) != 0u) * step(1.0e-4, length(cur_normal)) * step(1.0e-4, pl);
+        float ndot = dot(cur_normal, prev_geom.xyz / max(pl, 1.0e-4));
+        float normal_conf = mix(1.0, smoothstep(params.normal_threshold - 0.15, params.normal_threshold + 0.05, ndot), nvalid);
+        vec3 w2v_z = vec3(params.world_to_view[0][2], params.world_to_view[1][2], params.world_to_view[2][2]);
+        float grazing = mix(1.0, clamp(abs(dot(w2v_z, cur_normal)), 0.15, 1.0), nvalid);
+
+        vec2 denom = depths * params.view_to_clip[2][3] - params.view_to_clip[2][2];
+        vec2 safe_denom = mix(min(denom, vec2(-1.0e-6)), max(denom, vec2(1.0e-6)), greaterThanEqual(denom, vec2(0.0)));
+        vec2 z_lin = (params.view_to_clip[3][2] - depths * params.view_to_clip[3][3]) / safe_denom;
+        vec2 z = mix(depths, z_lin, float((flags & FLAG_HAS_PERSPECTIVE) != 0u));
+        float rel_err = abs(z.x - z.y) / max(max(abs(z.x), abs(z.y)), 1.0e-4);
+        float eff_thresh = params.depth_threshold / grazing;
+        float depth_conf = mix(1.0 - smoothstep(eff_thresh * 0.5, eff_thresh * 2.0, rel_err), 1.0, sky.x);
+
+        float mask_val = ((flags & FLAG_HAS_MASK) != 0u) ? clamp(texelFetch(u_denoise_mask, gid, 0).r, 0.0, 1.0) : 0.0;
+        float in_bounds = float(all(greaterThanEqual(prev_px, vec2(0.0)))) * float(all(lessThan(prev_px, rsize_f)));
+        float weight = params.blend_alpha_max * depth_conf * normal_conf * (1.0 - mask_val) * in_bounds * (1.0 - abs(sky.x - sky.y));
+
+        if (weight > 1.0e-4) {
+            vec3 sum = vec3(0.0);
+            vec3 sum_sq = vec3(0.0);
+            for (int i = 0; i < 9; ++i) {
+                ivec2 sc = clamp(gid + ivec2((i % 3) - 1, (i / 3) - 1), ivec2(0), rsize - 1);
+                vec3 s = clamp(texelFetch(u_cur_color, sc, 0).rgb, vec3(0.0), vec3(65504.0));
+                sum += s;
+                sum_sq += s * s;
+            }
+            vec3 mu = sum * (1.0 / 9.0);
+            vec3 sigma = sqrt(max(sum_sq * (1.0 / 9.0) - mu * mu, vec3(0.0))) * params.variance_gamma;
+
+            vec2 prev_uv = (clamp(norm_prev, vec2(0.0), vec2(1.0)) * prev_res) / vec2(params.history_extent);
+            vec3 prev_rgb = clamp(textureLod(sampler2D(u_prev_history, u_linear_sampler), prev_uv, 0.0).rgb,
+                                  vec3(0.0), vec3(65504.0));
+            out_rgb = mix(cur_rgb, clamp(prev_rgb, max(mu - sigma, vec3(0.0)), mu + sigma), weight);
+        }
+    }
+
+    imageStore(u_out_color, gid, vec4(out_rgb, cur_sample.a));
+    imageStore(u_out_geom, gid, vec4(cur_normal, cur_depth));
+}

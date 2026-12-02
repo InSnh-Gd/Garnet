@@ -8,6 +8,7 @@
 #import <Metal/MTL4Compiler.h>
 #import <MetalFX/MetalFX.h>
 #import <MetalFX/MTL4FXTemporalScaler.h>
+#import <MetalFX/MTL4FXTemporalDenoisedScaler.h>
 #import <MetalFX/MTL4FXFrameInterpolator.h>
 #import <QuartzCore/QuartzCore.h>
 #include <assert.h>
@@ -139,10 +140,29 @@ static void verify_metal4_fx(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     NSError *error = nil;
     id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
     assert(compiler && !error);
-    assert(![MTLFXTemporalDenoisedScalerDescriptor supportsMetal4FX:device]);
+    id<MTL4Compiler> nilCompiler = nil;
+    assert([MTLFXTemporalDenoisedScalerDescriptor supportsMetal4FX:device]);
     assert(![[MTLFXTemporalDenoisedScalerDescriptor new] newTemporalDenoisedScalerWithDevice:device compiler:compiler]);
 
-    id<MTL4Compiler> nilCompiler = nil;
+    MTLFXTemporalDenoisedScalerDescriptor *denoisedDesc = [MTLFXTemporalDenoisedScalerDescriptor new];
+    denoisedDesc.inputWidth = denoisedDesc.inputHeight = input;
+    denoisedDesc.outputWidth = denoisedDesc.outputHeight = output;
+    denoisedDesc.colorTextureFormat = denoisedDesc.outputTextureFormat = MTLPixelFormatRGBA16Float;
+    denoisedDesc.depthTextureFormat = MTLPixelFormatR32Float;
+    denoisedDesc.motionTextureFormat = MTLPixelFormatRG16Float;
+    denoisedDesc.diffuseAlbedoTextureFormat = MTLPixelFormatRGBA16Float;
+    denoisedDesc.specularAlbedoTextureFormat = MTLPixelFormatRGBA16Float;
+    denoisedDesc.normalTextureFormat = MTLPixelFormatRGBA16Float;
+    denoisedDesc.roughnessTextureFormat = MTLPixelFormatR8Unorm;
+    denoisedDesc.denoiseStrengthMaskTextureEnabled = YES;
+    denoisedDesc.denoiseStrengthMaskTextureFormat = MTLPixelFormatR8Unorm;
+    assert(![denoisedDesc newTemporalDenoisedScalerWithDevice:device compiler:nilCompiler]);
+    id<MTL4FXTemporalDenoisedScaler> m4Denoised = [denoisedDesc newTemporalDenoisedScalerWithDevice:device compiler:compiler];
+    assert(m4Denoised && [m4Denoised conformsToProtocol:@protocol(MTL4FXTemporalDenoisedScaler)] &&
+           m4Denoised.outputWidth == output && m4Denoised.outputHeight == output);
+    denoisedDesc.outputTextureFormat = MTLPixelFormatR8Uint;
+    assert(![denoisedDesc newTemporalDenoisedScalerWithDevice:device compiler:compiler]);
+
     MTLFXTemporalScalerDescriptor *temporal = [MTLFXTemporalScalerDescriptor new];
     temporal.inputWidth = temporal.inputHeight = input;
     temporal.outputWidth = temporal.outputHeight = output;
@@ -178,6 +198,9 @@ static void verify_metal4_fx(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     id<MTLTexture> depth = fx_texture(device, MTLPixelFormatR32Float, input, srcUsage);
     id<MTLTexture> motion = fx_texture(device, MTLPixelFormatRG16Float, input, srcUsage);
     id<MTLTexture> upscaled = fx_texture(device, MTLPixelFormatRGBA16Float, output, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    id<MTLTexture> denoisedOut = fx_texture(device, MTLPixelFormatRGBA16Float, output, MTLTextureUsageShaderWrite);
+    id<MTLTexture> normalTex = fx_texture(device, MTLPixelFormatRGBA16Float, input, srcUsage);
+    id<MTLTexture> denoiseMask = fx_texture(device, MTLPixelFormatR8Unorm, input, srcUsage);
     id<MTLTexture> prevColor = fx_texture(device, MTLPixelFormatRGBA16Float, output, srcUsage);
     id<MTLTexture> interpOut = fx_texture(device, MTLPixelFormatRGBA16Float, output, MTLTextureUsageShaderWrite);
 
@@ -186,8 +209,18 @@ static void verify_metal4_fx(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     fx_clear(initCmd, inColor, 0.3, 0.5, 0.7);
     fx_clear(initCmd, depth, 0.5, 0, 0);
     fx_clear(initCmd, motion, 0, 0, 0);
+    fx_clear(initCmd, normalTex, 0, 0, 1);
+    fx_clear(initCmd, denoiseMask, 0, 0, 0);
     fx_clear(initCmd, prevColor, 0.3, 0.5, 0.7);
     fx_finish(initCmd);
+
+    m4Denoised.colorTexture = inColor;
+    m4Denoised.depthTexture = depth;
+    m4Denoised.motionTexture = motion;
+    m4Denoised.normalTexture = normalTex;
+    m4Denoised.denoiseStrengthMaskTexture = denoiseMask;
+    m4Denoised.outputTexture = denoisedOut;
+    m4Denoised.shouldResetHistory = YES;
 
     scaler.colorTexture = inColor;
     scaler.depthTexture = depth;
@@ -213,6 +246,7 @@ static void verify_metal4_fx(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     id<MTL4CommandBuffer> m4Cmd = [device newCommandBuffer];
     assert(m4Queue && allocator && m4Cmd);
     [m4Cmd beginCommandBufferWithAllocator:allocator];
+    [m4Denoised encodeToCommandBuffer:m4Cmd];
     [scaler encodeToCommandBuffer:m4Cmd];
     [interpolator encodeToCommandBuffer:m4Cmd];
     [m4Cmd endCommandBuffer];
@@ -234,9 +268,29 @@ static void verify_factories(id<MTLDevice> device, BOOL metal4) API_AVAILABLE(ma
     assert([device supportsFamily:MTLGPUFamilyMetal4] == metal4);
     for (NSInteger family = 1001; family <= 1010; ++family)
         assert(![device supportsFamily:(MTLGPUFamily)family]);
-    assert(![MTLFXTemporalDenoisedScalerDescriptor supportsDevice:device]);
+    assert([MTLFXTemporalDenoisedScalerDescriptor supportsDevice:device]);
     assert(![[MTLFXTemporalDenoisedScalerDescriptor new] newTemporalDenoisedScalerWithDevice:device]);
-    assert(![MTLFXTemporalDenoisedScalerDescriptor supportsMetal4FX:device]);
+    if (!metal4) assert(![MTLFXTemporalDenoisedScalerDescriptor supportsMetal4FX:device]);
+    MTLFXTemporalDenoisedScalerDescriptor *denoisedDesc = [MTLFXTemporalDenoisedScalerDescriptor new];
+    denoisedDesc.inputWidth = denoisedDesc.inputHeight = 128;
+    denoisedDesc.outputWidth = denoisedDesc.outputHeight = 256;
+    denoisedDesc.colorTextureFormat = denoisedDesc.outputTextureFormat = MTLPixelFormatRGBA16Float;
+    denoisedDesc.depthTextureFormat = MTLPixelFormatDepth32Float;
+    denoisedDesc.motionTextureFormat = MTLPixelFormatRG16Float;
+    denoisedDesc.diffuseAlbedoTextureFormat = MTLPixelFormatRGBA16Float;
+    denoisedDesc.specularAlbedoTextureFormat = MTLPixelFormatRGBA16Float;
+    denoisedDesc.normalTextureFormat = MTLPixelFormatRGBA16Float;
+    denoisedDesc.roughnessTextureFormat = MTLPixelFormatR8Unorm;
+    denoisedDesc.denoiseStrengthMaskTextureEnabled = YES;
+    denoisedDesc.denoiseStrengthMaskTextureFormat = MTLPixelFormatR8Unorm;
+    id<MTLFXTemporalDenoisedScaler> denoised = [denoisedDesc newTemporalDenoisedScalerWithDevice:device];
+    assert(denoised && [denoised conformsToProtocol:@protocol(MTLFXTemporalDenoisedScaler)] && denoised.outputWidth == 256);
+    assert(denoised.colorTextureUsage == MTLTextureUsageShaderRead &&
+           denoised.normalTextureUsage == MTLTextureUsageShaderRead &&
+           denoised.denoiseStrengthMaskTextureUsage == MTLTextureUsageShaderRead &&
+           denoised.outputTextureUsage == MTLTextureUsageShaderWrite);
+    denoisedDesc.normalTextureFormat = MTLPixelFormatR8Uint;
+    assert(![denoisedDesc newTemporalDenoisedScalerWithDevice:device]);
 
     MTLFXTemporalScalerDescriptor *temporal = [MTLFXTemporalScalerDescriptor new];
     temporal.inputWidth = temporal.inputHeight = 128;

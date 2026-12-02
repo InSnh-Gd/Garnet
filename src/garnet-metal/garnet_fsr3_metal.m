@@ -1,5 +1,6 @@
 #include "garnet_metal_internal.h"
 #include "garnet_fsr3_metal.h"
+#include "../garnet-fx/garnet_fx_denoised.h"
 #include "../garnet-fx/garnet_fx_loader.h"
 #include "../garnet-fx/garnet_mlfg.h"
 
@@ -241,15 +242,31 @@ static const garnet_fx_provider_t *garnet_fx_select_provider(BOOL interpolation)
     return NULL;
 }
 
+static BOOL garnet_fsr3_denoised_available(void) {
+    const VkFormat extra[] = {VK_FORMAT_R32G32B32A32_SFLOAT};
+    return garnet_fsr3_available(NO) && garnet_fsr3_formats_available(extra, sizeof extra / sizeof *extra);
+}
+
 GARNET_INTERNAL BOOL garnet_fx_available(BOOL interpolation) {
     const garnet_fx_provider_t *provider = garnet_fx_select_provider(interpolation);
     return (provider && (interpolation ? provider->create_frame_interpolator : provider->create_temporal_upscaler)) ||
         garnet_fsr3_available(interpolation);
 }
 
+GARNET_INTERNAL BOOL garnet_fx_denoised_available(void) {
+    const garnet_fx_provider_t *provider = garnet_fsr4_provider();
+    const garnet_fx_denoised_route_t route = garnet_fx_denoised_select_route(
+        rdna4_is_ws(), getenv("GARNET_METALFX_BACKEND"),
+        garnet_fx_provider_has_denoised(provider),
+        (bool)garnet_fsr3_denoised_available());
+    return route == GARNET_FX_DENOISED_ROUTE_PROVIDER ||
+           route == GARNET_FX_DENOISED_ROUTE_BUILTIN_CASCADE;
+}
+
 @interface GarnetFSR3State : NSObject {
 @public
     garnet_fsr3_upscaler *scaler;
+    garnet_fsr3_denoised_upscaler *denoised;
     garnet_fsr3_framegen *interpolator;
     BOOL reversedDepth;
     int assetRoot;
@@ -271,6 +288,7 @@ GARNET_INTERNAL BOOL garnet_fx_available(BOOL interpolation) {
     if (providedEffect) destroyProvided(providedEffect);
     pairedOwner = nil;
     garnet_fsr3_upscaler_destroy(scaler);
+    garnet_fsr3_denoised_destroy(denoised);
     garnet_fsr3_framegen_destroy(interpolator);
     if (assetRoot >= 0) close(assetRoot);
 }
@@ -294,19 +312,19 @@ static VkResult garnet_fsr3_upload(void *context, const void *data, size_t bytes
     id<MTLDevice> _device;
     garnet_fsr3_effect_config _config;
     garnet_fx_effect_desc_t _descriptor;
-    BOOL _interpolation;
+    GarnetFXEffectKind _kind;
     GarnetFSR3Context *_pairedScalerContext;
     GarnetFSR3State *_state;
 }
 
 - (instancetype)initWithDevice:(id<MTLDevice>)device config:(garnet_fsr3_effect_config)config
-                     descriptor:(garnet_fx_effect_desc_t)descriptor interpolation:(BOOL)interpolation
+                     descriptor:(garnet_fx_effect_desc_t)descriptor kind:(GarnetFXEffectKind)kind
             pairedScalerContext:(GarnetFSR3Context *)pairedScalerContext {
     if (!(self = [super init])) return nil;
     _device = device;
     _config = config;
     _descriptor = descriptor;
-    _interpolation = interpolation;
+    _kind = kind;
     _pairedScalerContext = pairedScalerContext;
     _state = [self rdna4CreateState:config.reversed_depth];
     return _state ? self : nil;
@@ -327,7 +345,18 @@ static VkResult garnet_fsr3_upload(void *context, const void *data, size_t bytes
     state->reversedDepth = reversedDepth;
     const garnet_fx_provider_t *provider = garnet_fx_select_provider(_interpolation);
     if (provider) {
-        garnet_fx_create_fn create = _interpolation ? provider->create_frame_interpolator : provider->create_temporal_upscaler;
+        garnet_fx_create_fn create = NULL;
+        garnet_fx_encode_fn encodeFn = NULL;
+        if (_kind == GarnetFXEffectFrameInterpolator) {
+            create = provider->create_frame_interpolator;
+            encodeFn = provider->encode_frame_interpolator;
+        } else if (_kind == GarnetFXEffectTemporalDenoisedScaler) {
+            create = provider->create_denoised_upscaler;
+            encodeFn = provider->encode_denoised_upscaler;
+        } else {
+            create = provider->create_temporal_upscaler;
+            encodeFn = provider->encode_temporal_upscaler;
+        }
         garnet_fx_effect_desc_t desc = _descriptor;
         desc.reversed_depth = reversedDepth;
         desc.struct_size = provider->abi_version >= GARNET_FX_PROVIDER_ABI_VERSION_2
@@ -335,7 +364,7 @@ static VkResult garnet_fsr3_upload(void *context, const void *data, size_t bytes
         desc.paired_upscaler_effect = NULL;
         desc.effect_flags &= ~GARNET_FX_EFFECT_PAIRED_SCALER;
         id pairedOwner = nil;
-        if (_interpolation && _pairedScalerContext &&
+        if (_kind == GarnetFXEffectFrameInterpolator && _pairedScalerContext &&
             provider->abi_version >= GARNET_FX_PROVIDER_ABI_VERSION_2 &&
             (provider->provider_capabilities & GARNET_FX_PROV_CAP_PAIRED_SCALER)) {
             const garnet_fx_provider_t *pairedProv = NULL;
@@ -351,24 +380,35 @@ static VkResult garnet_fsr3_upload(void *context, const void *data, size_t bytes
             hostArg.abi_version = GARNET_FX_PROVIDER_ABI_VERSION_1;
             hostArg.struct_size = GARNET_FX_VK_HOST_V1_SIZE;
         }
-        if (create && (state->providedEffect = create(&hostArg, &desc))) {
+        if (create && encodeFn && (state->providedEffect = create(&hostArg, &desc))) {
             state->provider = provider;
-            state->encodeProvided = _interpolation ? provider->encode_frame_interpolator : provider->encode_temporal_upscaler;
+            state->encodeProvided = encodeFn;
             state->destroyProvided = provider->destroy;
             state->pairedOwner = pairedOwner;
             return state;
         }
     }
-    if (!garnet_fsr3_descriptor_supported(&_descriptor, _interpolation) || !garnet_fsr3_available(_interpolation)) return nil;
+    if (_kind == GarnetFXEffectTemporalDenoisedScaler) {
+        if (!garnet_fx_denoised_validate_desc(&_descriptor, RDNA4R.lim.maxImageDimension2D, true) ||
+            !garnet_fsr3_denoised_available())
+            return nil;
+    } else {
+        const BOOL interpolation = (_kind == GarnetFXEffectFrameInterpolator);
+        if (!garnet_fsr3_descriptor_supported(&_descriptor, interpolation) || !garnet_fsr3_available(interpolation))
+            return nil;
+    }
     state->assetRoot = open(garnet_fsr3_resource_path().fileSystemRepresentation, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY);
     if (state->assetRoot < 0) return nil;
     const garnet_fx_vk_host_t host = {.instance = RDNA4R.inst, .physical_device = RDNA4R.pd, .device = RDNA4R.dev,
         .get_instance_proc_addr = rdna4_gipa, .get_device_proc_addr = vkGetDeviceProcAddr};
     const garnet_fsr3_shader_source shaders = {&state->assetRoot, garnet_fsr3_load, rdna4_verbose_log() ? garnet_fsr3_recorded : NULL};
     _config.reversed_depth = reversedDepth;
-    if (_interpolation) {
+    if (_kind == GarnetFXEffectFrameInterpolator) {
         state->interpolator = garnet_fsr3_framegen_create(&host, &shaders, &_config, RDNA4R.fsrSearchWave, VK_FORMAT_R16G16B16A16_SFLOAT);
         if (!state->interpolator) return nil;
+    } else if (_kind == GarnetFXEffectTemporalDenoisedScaler) {
+        state->denoised = garnet_fsr3_denoised_create(&host, &shaders, &_config);
+        if (!state->denoised) return nil;
     } else {
         state->scaler = garnet_fsr3_upscaler_create(&host, &shaders, &_config);
         if (!state->scaler) return nil;
@@ -378,9 +418,12 @@ static VkResult garnet_fsr3_upload(void *context, const void *data, size_t bytes
 }
 
 - (VkResult)encode:(RDNA4CommandBuffer *)commandBuffer bindings:(const GarnetFXImageBinding *)bindings
-             fence:(id<MTLFence>)fence frame:(garnet_fsr3_frame)frame extra:(const GarnetFXFrameExtra *)extra
-     reversedDepth:(BOOL)reversedDepth preExposure:(float)preExposure {
+             count:(NSUInteger)count fence:(id<MTLFence>)fence frame:(garnet_fsr3_frame)frame
+             extra:(const GarnetFXFrameExtra *)extra reversedDepth:(BOOL)reversedDepth
+       preExposure:(float)preExposure {
     @synchronized (self) {
+        const NSUInteger expectedCount = (_kind == GarnetFXEffectTemporalDenoisedScaler) ? 13u : 6u;
+        if (count != expectedCount) return VK_ERROR_INITIALIZATION_FAILED;
         BOOL recreated = NO;
         RDNA4FenceCheckpoint *checkpoint = _state ? [_state->history rdna4WaitCheckpoint] : nil;
         if (checkpoint && atomic_load_explicit(&checkpoint->state, memory_order_acquire) == RDNA4FenceCheckpointFailed)
@@ -393,7 +436,7 @@ static VkResult garnet_fsr3_upload(void *context, const void *data, size_t bytes
         GarnetFSR3State *state = _state;
         const bool effectiveReset = frame.reset || recreated;
         const GarnetFXFrameExtra extraCopy = extra ? *extra : (GarnetFXFrameExtra){0};
-        VkResult result = [commandBuffer rdna4EncodeFX:bindings count:6 fence:fence history:state->history owner:state
+        VkResult result = [commandBuffer rdna4EncodeFX:bindings count:count fence:fence history:state->history owner:state
             record:^VkResult(VkCommandBuffer command, const garnet_fx_image_t *images, garnet_fx_submission_t *submission) {
                 if (state->providedEffect) {
                     const BOOL isV2 = state->provider && state->provider->abi_version >= GARNET_FX_PROVIDER_ABI_VERSION_2;
@@ -407,9 +450,19 @@ static VkResult garnet_fsr3_upload(void *context, const void *data, size_t bytes
                         .ui_already_composited = frame.ui_already_composited,
                         .reset = effectiveReset,
                     };
-                    if (_interpolation) {
+                    if (_kind == GarnetFXEffectFrameInterpolator) {
                         provided.previous_color = images[4];
                         provided.ui = images[5];
+                    } else if (_kind == GarnetFXEffectTemporalDenoisedScaler) {
+                        provided.reactive_mask = images[4];
+                        provided.exposure = images[5];
+                        provided.diffuse_albedo = images[6];
+                        provided.specular_albedo = images[7];
+                        provided.normal = images[8];
+                        provided.roughness = images[9];
+                        provided.specular_hit_distance = images[10];
+                        provided.denoise_strength_mask = images[11];
+                        provided.transparency_overlay = images[12];
                     } else {
                         provided.reactive_mask = images[4];
                         provided.exposure = images[5];
@@ -444,6 +497,18 @@ static VkResult garnet_fsr3_upload(void *context, const void *data, size_t bytes
                 if (state->interpolator) {
                     parameters.ui = images[5];
                     return garnet_fsr3_framegen_encode(state->interpolator, &info, &parameters, &images[4]);
+                }
+                if (state->denoised) {
+                    garnet_fsr3_denoise_inputs denoise = {
+                        .normal = images[8],
+                        .denoise_strength_mask = images[11],
+                        .transparency_overlay = images[12],
+                        .reversed_depth = (bool)reversedDepth,
+                    };
+                    memcpy(denoise.view_to_clip, extraCopy.view_to_clip, sizeof(denoise.view_to_clip));
+                    memcpy(denoise.world_to_view, extraCopy.world_to_view, sizeof(denoise.world_to_view));
+                    return garnet_fsr3_denoised_encode(state->denoised, &info, &parameters, &images[4], &images[5],
+                                                       &denoise, preExposure);
                 }
                 return garnet_fsr3_upscaler_encode(state->scaler, &info, &parameters, &images[4], &images[5], preExposure);
             }];

@@ -10,7 +10,7 @@ SHARED := -shared
 LDLIBS := -ldl
 endif
 
-FIXTURES := valid legacy-v1 wrong-version wrong-size incomplete no-symbol
+FIXTURES := valid denoised legacy-v1 wrong-version wrong-size incomplete no-symbol
 LIBRARIES := $(addprefix $(BUILD)/,$(addsuffix .provider,$(FIXTURES))) $(BUILD)/invalid.provider $(BUILD)/symlink.provider $(BUILD)/afmf-ext-mock.provider
 SOURCES := ../garnet_fx_loader.c ../garnet_fx_loader.h ../garnet_fx_provider.h
 MLFG_SOURCES := ../garnet_mlfg.cpp ../garnet_mlfg_weights.cpp ../garnet_fx_loader.c
@@ -25,12 +25,16 @@ FSR41_SHADERS := $(BUILD)/fsr41-mock-fp8.spv
 F16_FILTER := -e 's/8BitAccess/16BitAccess/' -e 's/Float8CooperativeMatrixEXT/CooperativeMatrixKHR/' \
 	-e '/SPV_EXT_float8/d' -e 's/OpTypeFloat 8 Float8E4M3EXT/OpTypeFloat 16/' -e 's/ArrayStride 1$$/ArrayStride 2/'
 
-test: $(BUILD)/test-provider $(LIBRARIES) $(BUILD)/test-image-plan $(BUILD)/test-fsr3-shaders $(BUILD)/test-frame-pacing $(BUILD)/test-mlfg
+test: $(BUILD)/test-provider $(LIBRARIES) $(BUILD)/test-image-plan $(BUILD)/test-fsr3-shaders $(BUILD)/test-frame-pacing $(BUILD)/test-mlfg $(BUILD)/test-denoised
 	"$(BUILD)/test-provider" "$(abspath $(BUILD))"
 	"$(BUILD)/test-image-plan"
 	"$(BUILD)/test-fsr3-shaders"
 	"$(BUILD)/test-frame-pacing"
 	"$(BUILD)/test-mlfg" "$(abspath $(BUILD))"
+	"$(BUILD)/test-denoised" "$(abspath $(BUILD))" "$(BUILD)/garnet_temporal_denoise.embedded.spv"
+	@if command -v spirv-val >/dev/null 2>&1; then \
+		spirv-val --target-env vulkan1.3 "$(BUILD)/garnet_temporal_denoise.embedded.spv"; \
+	fi
 
 mlfg-shaders: $(MLFG_SPV_OUTS) $(BUILD)/test-mlfg $(LIBRARIES)
 	"$(BUILD)/test-mlfg" "$(abspath $(BUILD))" "$(abspath $(BUILD)/mlfg-spv)"
@@ -171,6 +175,9 @@ $(BUILD):
 
 $(BUILD)/test-provider: test-provider.c $(SOURCES) | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I.. $< ../garnet_fx_loader.c $(LDLIBS) -o "$@"
+
+$(BUILD)/test-denoised: test-denoised.c $(SOURCES) ../garnet_fx_denoised.h ../garnet_temporal_denoise_spv.h | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -I.. $< ../garnet_fx_loader.c $(LDLIBS) -lm -o "$@"
 
 $(BUILD)/test-image-plan: test-image-plan.c ../garnet_fx_image_plan.h ../garnet_fx_provider.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I.. $< -o "$@"

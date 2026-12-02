@@ -1,0 +1,390 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "garnet_fx_denoised.h"
+#include "garnet_fx_loader.h"
+#include "garnet_temporal_denoise_spv.h"
+
+#include <assert.h>
+#include <math.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+_Static_assert(sizeof(garnet_fx_temporal_denoise_ubo_t) == 192u, "std140 UBO size mismatch");
+_Static_assert(offsetof(garnet_fx_temporal_denoise_ubo_t, flags) == 24u, "flags offset mismatch");
+_Static_assert(offsetof(garnet_fx_temporal_denoise_ubo_t, motion_scale) == 32u, "motion_scale offset mismatch");
+_Static_assert(offsetof(garnet_fx_temporal_denoise_ubo_t, view_to_clip) == 64u, "view_to_clip offset mismatch");
+_Static_assert(offsetof(garnet_fx_temporal_denoise_ubo_t, world_to_view) == 128u, "world_to_view offset mismatch");
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL stub_gipa(VkInstance instance, const char *name) {
+    (void)instance;
+    (void)name;
+    return NULL;
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL stub_gdpa(VkDevice device, const char *name) {
+    (void)device;
+    (void)name;
+    return NULL;
+}
+
+static bool near_f(float a, float b, float eps) {
+    return fabsf(a - b) <= eps;
+}
+
+static void test_priority_negotiation(void) {
+    /* WindowServer is always excluded. */
+    assert(garnet_fx_denoised_select_route(1, NULL, true, true) == GARNET_FX_DENOISED_ROUTE_NONE);
+    assert(garnet_fx_denoised_select_route(1, "auto", true, true) == GARNET_FX_DENOISED_ROUTE_NONE);
+    assert(garnet_fx_denoised_select_route(1, "fsr4", true, true) == GARNET_FX_DENOISED_ROUTE_NONE);
+    assert(garnet_fx_denoised_select_route(1, "fsr3", false, true) == GARNET_FX_DENOISED_ROUTE_NONE);
+    assert(garnet_fx_denoised_select_route(1, "apple", true, true) == GARNET_FX_DENOISED_ROUTE_NONE);
+
+    /* Explicit apple override routes to Apple fallback. */
+    assert(garnet_fx_denoised_select_route(0, "apple", true, true) == GARNET_FX_DENOISED_ROUTE_APPLE);
+    assert(garnet_fx_denoised_select_route(0, "apple", false, false) == GARNET_FX_DENOISED_ROUTE_APPLE);
+
+    /* Priority 1: external denoised provider wins under unset/"auto"/"fsr4". */
+    assert(garnet_fx_denoised_select_route(0, NULL, true, true) == GARNET_FX_DENOISED_ROUTE_PROVIDER);
+    assert(garnet_fx_denoised_select_route(0, "", true, true) == GARNET_FX_DENOISED_ROUTE_PROVIDER);
+    assert(garnet_fx_denoised_select_route(0, "auto", true, true) == GARNET_FX_DENOISED_ROUTE_PROVIDER);
+    assert(garnet_fx_denoised_select_route(0, "fsr4", true, true) == GARNET_FX_DENOISED_ROUTE_PROVIDER);
+    assert(garnet_fx_denoised_select_route(0, "auto", true, false) == GARNET_FX_DENOISED_ROUTE_PROVIDER);
+
+    /* Priority 2: built-in temporal pre-blend -> FSR 3.1.4 cascade when provider lacks denoised. */
+    assert(garnet_fx_denoised_select_route(0, NULL, false, true) == GARNET_FX_DENOISED_ROUTE_BUILTIN_CASCADE);
+    assert(garnet_fx_denoised_select_route(0, "auto", false, true) == GARNET_FX_DENOISED_ROUTE_BUILTIN_CASCADE);
+    assert(garnet_fx_denoised_select_route(0, "fsr4", false, true) == GARNET_FX_DENOISED_ROUTE_BUILTIN_CASCADE);
+    assert(garnet_fx_denoised_select_route(0, "fsr3", true, true) == GARNET_FX_DENOISED_ROUTE_BUILTIN_CASCADE);
+    assert(garnet_fx_denoised_select_route(0, "fsr3", false, true) == GARNET_FX_DENOISED_ROUTE_BUILTIN_CASCADE);
+    assert(garnet_fx_denoised_select_route(0, "fsr3", true, false) == GARNET_FX_DENOISED_ROUTE_NONE);
+
+    /* Fail-closed when neither tier is available or backend string is unknown. */
+    assert(garnet_fx_denoised_select_route(0, "auto", false, false) == GARNET_FX_DENOISED_ROUTE_NONE);
+    assert(garnet_fx_denoised_select_route(0, "unknown", true, true) == GARNET_FX_DENOISED_ROUTE_NONE);
+}
+
+static void test_provider_passthrough(const char *fixture_dir) {
+    const VkCooperativeMatrixPropertiesKHR matrix = {
+        .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
+        .MSize = 16, .NSize = 16, .KSize = 16,
+        .AType = VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT,
+        .BType = VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT,
+        .CType = VK_COMPONENT_TYPE_FLOAT32_KHR,
+        .ResultType = VK_COMPONENT_TYPE_FLOAT32_KHR,
+        .scope = VK_SCOPE_SUBGROUP_KHR,
+    };
+    const garnet_fx_vk_host_t host = {
+        .abi_version = GARNET_FX_PROVIDER_ABI_VERSION_2,
+        .struct_size = (uint32_t)sizeof(host),
+        .instance = (VkInstance)(uintptr_t)1,
+        .physical_device = (VkPhysicalDevice)(uintptr_t)2,
+        .device = (VkDevice)(uintptr_t)3,
+        .queue = (VkQueue)(uintptr_t)4,
+        .queue_family = 7,
+        .get_instance_proc_addr = stub_gipa,
+        .get_device_proc_addr = stub_gdpa,
+        .matrix_count = 1,
+        .matrix_rows = &matrix,
+        .vk_api_version = VK_API_VERSION_1_4,
+        .subgroup_size = 32u,
+        .min_subgroup_size = 32u,
+        .max_subgroup_size = 64u,
+        .host_features = GARNET_FX_HOST_PROFILE_RDNA4_FSR41_FP8,
+    };
+
+    char path[4096];
+    garnet_fx_loaded_provider_t loaded = {0};
+
+    /* Provider without denoised entrypoints falls back to Priority 2. */
+    assert(snprintf(path, sizeof(path), "%s/valid.provider", fixture_dir) > 0);
+    assert(setenv("GARNET_FSR4_PROVIDER_PATH", path, 1) == 0);
+    assert(garnet_fx_provider_load(&host, &loaded));
+    assert(!garnet_fx_provider_has_denoised(&loaded.ops));
+    assert(garnet_fx_denoised_select_route(0, "auto", garnet_fx_provider_has_denoised(&loaded.ops), true) ==
+           GARNET_FX_DENOISED_ROUTE_BUILTIN_CASCADE);
+    garnet_fx_provider_unload(&loaded);
+
+    /* Provider with denoised entrypoints wins at Priority 1 and receives full G-buffer zero-copy. */
+    assert(snprintf(path, sizeof(path), "%s/denoised.provider", fixture_dir) > 0);
+    assert(setenv("GARNET_FSR4_PROVIDER_PATH", path, 1) == 0);
+    assert(garnet_fx_provider_load(&host, &loaded));
+    assert(garnet_fx_provider_has_denoised(&loaded.ops));
+    assert(garnet_fx_denoised_select_route(0, "auto", garnet_fx_provider_has_denoised(&loaded.ops), true) ==
+           GARNET_FX_DENOISED_ROUTE_PROVIDER);
+
+    garnet_fx_effect_desc_t desc = {
+        .input_extent = {960, 540},
+        .output_extent = {1920, 1080},
+        .color_format = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .depth_format = VK_FORMAT_D32_SFLOAT,
+        .motion_format = VK_FORMAT_R16G16_SFLOAT,
+        .output_format = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .reactive_mask_format = VK_FORMAT_R8_UNORM,
+        .diffuse_albedo_format = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .specular_albedo_format = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .normal_format = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .roughness_format = VK_FORMAT_R8_UNORM,
+        .specular_hit_distance_format = VK_FORMAT_R16_SFLOAT,
+        .denoise_strength_mask_format = VK_FORMAT_R8_UNORM,
+        .transparency_overlay_format = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .hdr = VK_TRUE,
+        .reversed_depth = VK_TRUE,
+        .struct_size = (uint32_t)sizeof(desc),
+        .effect_flags = GARNET_FX_EFFECT_METAL4_TIMELINE,
+        .min_input_scale = 1.0f,
+        .max_input_scale = 1.0f,
+    };
+    void *fx = loaded.ops.create_denoised_upscaler(&host, &desc);
+    assert(fx != NULL);
+
+    garnet_fx_frame_t frame = {
+        .color = {.image = (VkImage)(uintptr_t)10, .extent = {960, 540}},
+        .depth = {.image = (VkImage)(uintptr_t)11, .extent = {960, 540}},
+        .motion = {.image = (VkImage)(uintptr_t)12, .extent = {960, 540}},
+        .diffuse_albedo = {.image = (VkImage)(uintptr_t)13, .extent = {960, 540}},
+        .specular_albedo = {.image = (VkImage)(uintptr_t)14, .extent = {960, 540}},
+        .normal = {.image = (VkImage)(uintptr_t)15, .extent = {960, 540}},
+        .roughness = {.image = (VkImage)(uintptr_t)16, .extent = {960, 540}},
+        .specular_hit_distance = {.image = (VkImage)(uintptr_t)17, .extent = {960, 540}},
+        .denoise_strength_mask = {.image = (VkImage)(uintptr_t)18, .extent = {960, 540}},
+        .transparency_overlay = {.image = (VkImage)(uintptr_t)19, .extent = {960, 540}},
+        .output = {.image = (VkImage)(uintptr_t)20, .extent = {1920, 1080}},
+        .input_content_extent = {960, 540},
+        .jitter_x = 0.25f,
+        .jitter_y = -0.25f,
+        .motion_scale_x = 960.0f,
+        .motion_scale_y = 540.0f,
+        .pre_exposure = 1.0f,
+        .delta_time_seconds = 1.0f / 60.0f,
+        .reset = VK_TRUE,
+        .struct_size = (uint32_t)sizeof(frame),
+        .frame_id = 0u,
+    };
+    frame.view_to_clip[0] = frame.view_to_clip[5] = frame.view_to_clip[10] = frame.view_to_clip[15] = 1.0f;
+    frame.world_to_view[0] = frame.world_to_view[5] = frame.world_to_view[10] = frame.world_to_view[15] = 1.0f;
+
+    garnet_fx_submission_t sub = {0};
+    assert(loaded.ops.encode_denoised_upscaler(fx, (VkCommandBuffer)(uintptr_t)1, &frame, &sub) == VK_SUCCESS);
+    assert(sub.release != NULL);
+    sub.release(sub.context);
+
+    /* Missing G-buffer image must fail closed in denoised provider fixture. */
+    frame.normal.image = VK_NULL_HANDLE;
+    frame.frame_id = 1u;
+    assert(loaded.ops.encode_denoised_upscaler(fx, (VkCommandBuffer)(uintptr_t)1, &frame, &sub) != VK_SUCCESS);
+
+    loaded.ops.destroy(fx);
+    garnet_fx_provider_unload(&loaded);
+    assert(!garnet_fx_provider_has_denoised(&loaded.ops));
+}
+
+static void test_descriptor_validation(void) {
+    garnet_fx_effect_desc_t desc = {
+        .input_extent = {1280, 720},
+        .output_extent = {2560, 1440},
+        .color_format = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .depth_format = VK_FORMAT_D32_SFLOAT,
+        .motion_format = VK_FORMAT_R16G16_SFLOAT,
+        .output_format = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .reactive_mask_format = VK_FORMAT_R8_UNORM,
+        .diffuse_albedo_format = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .specular_albedo_format = VK_FORMAT_R8G8B8A8_UNORM,
+        .normal_format = VK_FORMAT_R8G8B8A8_SNORM,
+        .roughness_format = VK_FORMAT_R8_UNORM,
+        .specular_hit_distance_format = VK_FORMAT_R16_SFLOAT,
+        .denoise_strength_mask_format = VK_FORMAT_R8_UNORM,
+        .transparency_overlay_format = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .effect_flags = GARNET_FX_EFFECT_DYNAMIC_RESOLUTION,
+        .min_input_scale = 0.5f,
+        .max_input_scale = 1.0f,
+    };
+
+    assert(garnet_fx_denoised_validate_desc(&desc, 16384u, false));
+    assert(garnet_fx_denoised_validate_desc(&desc, 16384u, true));
+
+    /* Built-in cascade accepts sRGB/11-11-10 color inputs as long as output is RGBA16F. */
+    desc.color_format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    assert(garnet_fx_denoised_validate_desc(&desc, 16384u, true));
+    desc.color_format = VK_FORMAT_B8G8R8A8_SRGB;
+    assert(garnet_fx_denoised_validate_desc(&desc, 16384u, true));
+    desc.color_format = VK_FORMAT_R16G16B16A16_SFLOAT;
+
+    /* Built-in cascade requires RGBA16F output; provider allows RGBA8 output. */
+    desc.output_format = VK_FORMAT_R8G8B8A8_UNORM;
+    assert(garnet_fx_denoised_validate_desc(&desc, 16384u, false));
+    assert(!garnet_fx_denoised_validate_desc(&desc, 16384u, true));
+    desc.output_format = VK_FORMAT_R16G16B16A16_SFLOAT;
+
+    /* Fail-closed checks on bad dimensions, formats, and dynamic scales. */
+    assert(!garnet_fx_denoised_validate_desc(NULL, 16384u, true));
+    assert(!garnet_fx_denoised_validate_desc(&desc, 0u, true));
+
+    desc.input_extent.width = 0u;
+    assert(!garnet_fx_denoised_validate_desc(&desc, 16384u, false));
+    desc.input_extent.width = 3000u;
+    assert(!garnet_fx_denoised_validate_desc(&desc, 16384u, false));
+    desc.input_extent.width = 1280u;
+
+    assert(!garnet_fx_denoised_validate_desc(&desc, 2048u, false));
+
+    desc.depth_format = VK_FORMAT_R8_UINT;
+    assert(!garnet_fx_denoised_validate_desc(&desc, 16384u, false));
+    desc.depth_format = VK_FORMAT_D32_SFLOAT;
+
+    desc.normal_format = VK_FORMAT_R8_UINT;
+    assert(!garnet_fx_denoised_validate_desc(&desc, 16384u, false));
+    desc.normal_format = VK_FORMAT_R16G16B16A16_SFLOAT;
+
+    desc.denoise_strength_mask_format = VK_FORMAT_R8G8B8A8_UNORM;
+    assert(!garnet_fx_denoised_validate_desc(&desc, 16384u, false));
+    desc.denoise_strength_mask_format = VK_FORMAT_R8_UNORM;
+
+    desc.min_input_scale = 1.5f;
+    assert(!garnet_fx_denoised_validate_desc(&desc, 16384u, false));
+    desc.min_input_scale = 0.0f;
+    assert(!garnet_fx_denoised_validate_desc(&desc, 16384u, false));
+    desc.min_input_scale = NAN;
+    assert(!garnet_fx_denoised_validate_desc(&desc, 16384u, false));
+}
+
+static void test_spv_header_invariants(const char *dump_path) {
+    assert(garnet_temporal_denoise_spv_bytes > 0u);
+    assert(garnet_temporal_denoise_spv_bytes < 8192u);
+    assert((garnet_temporal_denoise_spv_bytes % 4u) == 0u);
+    assert(garnet_temporal_denoise_spv_bytes == sizeof(garnet_temporal_denoise_spv));
+    /* SPIR-V magic number and header invariants. */
+    assert(garnet_temporal_denoise_spv[0] == 0x07230203u);
+    assert(garnet_temporal_denoise_spv[1] >= 0x00010300u);
+    assert(garnet_temporal_denoise_spv[3] > 0u); /* bound */
+    assert(garnet_temporal_denoise_spv[4] == 0u); /* reserved schema */
+
+    if (dump_path && dump_path[0]) {
+        FILE *f = fopen(dump_path, "wb");
+        assert(f != NULL);
+        assert(fwrite(garnet_temporal_denoise_spv, 1u, garnet_temporal_denoise_spv_bytes, f) ==
+               garnet_temporal_denoise_spv_bytes);
+        assert(fclose(f) == 0);
+    }
+}
+
+static void test_temporal_denoise_math_oracle(void) {
+    /* Right-handed reversed-Z infinite perspective projection (near = 0.1). */
+    const float proj_rev_z[16] = {
+        1.0f, 0.0f, 0.0f,  0.0f,
+        0.0f, 1.0f, 0.0f,  0.0f,
+        0.0f, 0.0f, 0.0f, -1.0f,
+        0.0f, 0.0f, 0.1f,  0.0f,
+    };
+    const float identity[16] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    assert(garnet_fx_denoised_matrix_is_perspective(proj_rev_z));
+    assert(!garnet_fx_denoised_matrix_is_perspective(identity));
+    assert(near_f(garnet_fx_denoised_linear_depth(1.0f, proj_rev_z, true), -0.1f, 1.0e-5f));
+    assert(near_f(garnet_fx_denoised_linear_depth(0.01f, proj_rev_z, true), -10.0f, 1.0e-4f));
+
+    garnet_fx_temporal_denoise_ubo_t ubo;
+    garnet_fx_denoised_fill_ubo(&ubo, (VkExtent2D){1280, 720}, (VkExtent2D){1280, 720}, (VkExtent2D){1280, 720},
+                                1.0f, 1.0f, 0.25f, -0.25f, 1.0f, proj_rev_z, identity,
+                                false, true, true, VK_FORMAT_R16G16B16A16_SFLOAT, true);
+    assert((ubo.flags & GARNET_FX_DENOISE_FLAG_REVERSED_DEPTH) != 0u);
+    assert((ubo.flags & GARNET_FX_DENOISE_FLAG_HAS_NORMAL) != 0u);
+    assert((ubo.flags & GARNET_FX_DENOISE_FLAG_NORMAL_UNORM) == 0u);
+    assert((ubo.flags & GARNET_FX_DENOISE_FLAG_HAS_MASK) != 0u);
+    assert((ubo.flags & GARNET_FX_DENOISE_FLAG_HAS_PERSPECTIVE) != 0u);
+
+    const float n_front[3] = {0.0f, 0.0f, 1.0f};
+    const float n_side[3] = {1.0f, 0.0f, 0.0f};
+    const float n_grazing[3] = {0.98f, 0.0f, 0.199f};
+
+    /* Matching depth, matching normal, mask = 0.0 -> full mild temporal accumulation (0.80). */
+    float w = garnet_fx_denoised_compute_weight(&ubo, 640.0f, 360.0f, 0.0f, 0.0f,
+                                                0.01f, 0.01f, n_front, n_front, 0.0f);
+    assert(near_f(w, 0.80f, 1.0e-5f));
+
+    /* Denoise strength mask opt-out: 0.5 -> half weight, 1.0 -> complete bypass (0.0). */
+    w = garnet_fx_denoised_compute_weight(&ubo, 640.0f, 360.0f, 0.0f, 0.0f,
+                                          0.01f, 0.01f, n_front, n_front, 0.5f);
+    assert(near_f(w, 0.40f, 1.0e-5f));
+    w = garnet_fx_denoised_compute_weight(&ubo, 640.0f, 360.0f, 0.0f, 0.0f,
+                                          0.01f, 0.01f, n_front, n_front, 1.0f);
+    assert(near_f(w, 0.0f, 1.0e-6f));
+
+    /* Depth disocclusion jump (10m vs 20m -> 50% relative error) -> rejected (0.0). */
+    w = garnet_fx_denoised_compute_weight(&ubo, 640.0f, 360.0f, 0.0f, 0.0f,
+                                          0.01f, 0.005f, n_front, n_front, 0.0f);
+    assert(near_f(w, 0.0f, 1.0e-6f));
+
+    /* Sky <-> foreground mismatch -> rejected (0.0). */
+    w = garnet_fx_denoised_compute_weight(&ubo, 640.0f, 360.0f, 0.0f, 0.0f,
+                                          0.0f, 0.01f, n_front, n_front, 0.0f);
+    assert(near_f(w, 0.0f, 1.0e-6f));
+
+    /* Normal disocclusion (perpendicular normals) -> rejected (0.0). */
+    w = garnet_fx_denoised_compute_weight(&ubo, 640.0f, 360.0f, 0.0f, 0.0f,
+                                          0.01f, 0.01f, n_front, n_side, 0.0f);
+    assert(near_f(w, 0.0f, 1.0e-6f));
+
+    /* Grazing angle widens effective depth threshold so moderate depth delta survives. */
+    float w_front_delta = garnet_fx_denoised_compute_weight(&ubo, 640.0f, 360.0f, 0.0f, 0.0f,
+                                                            0.01f, 0.009f, n_front, n_front, 0.0f);
+    float w_graze_delta = garnet_fx_denoised_compute_weight(&ubo, 640.0f, 360.0f, 0.0f, 0.0f,
+                                                            0.01f, 0.009f, n_grazing, n_grazing, 0.0f);
+    assert(w_graze_delta > w_front_delta);
+    assert(w_graze_delta > 0.75f);
+
+    /* Out-of-bounds motion vector -> rejected (0.0). */
+    w = garnet_fx_denoised_compute_weight(&ubo, 1.0f, 1.0f, -10.0f, 0.0f,
+                                          0.01f, 0.01f, n_front, n_front, 0.0f);
+    assert(near_f(w, 0.0f, 1.0e-6f));
+
+    /* Reset flag bypasses history completely regardless of matching geometry. */
+    ubo.flags |= GARNET_FX_DENOISE_FLAG_RESET;
+    w = garnet_fx_denoised_compute_weight(&ubo, 640.0f, 360.0f, 0.0f, 0.0f,
+                                          0.01f, 0.01f, n_front, n_front, 0.0f);
+    assert(near_f(w, 0.0f, 1.0e-6f));
+
+    /* Nil mask & UNORM normal format UBO handling + NaN sanitization. */
+    garnet_fx_denoised_fill_ubo(&ubo, (VkExtent2D){640, 360}, (VkExtent2D){0, 0}, (VkExtent2D){1280, 720},
+                                NAN, 1.0f, NAN, 0.0f, -1.0f, NULL, NULL,
+                                false, false, true, VK_FORMAT_R8G8B8A8_UNORM, false);
+    assert(ubo.prev_render_size[0] == 640u && ubo.prev_render_size[1] == 360u);
+    assert(near_f(ubo.motion_scale[0], 1.0f, 1.0e-6f));
+    assert(near_f(ubo.pre_exposure, 1.0f, 1.0e-6f));
+    assert((ubo.flags & GARNET_FX_DENOISE_FLAG_NORMAL_UNORM) != 0u);
+    assert((ubo.flags & GARNET_FX_DENOISE_FLAG_HAS_MASK) == 0u);
+    w = garnet_fx_denoised_compute_weight(&ubo, 100.0f, 100.0f, 0.0f, 0.0f,
+                                          0.5f, 0.5f, n_front, n_front, 1.0f);
+    assert(near_f(w, 0.80f, 1.0e-5f)); /* Mask value ignored when HAS_MASK == 0 */
+
+    /* 3x3 neighborhood variance clamp removes outlier ghosting while preserving valid history. */
+    float samples[9][3];
+    for (int i = 0; i < 9; ++i) {
+        float v = 0.5f + ((i % 3) - 1) * 0.05f;
+        samples[i][0] = v;
+        samples[i][1] = 0.25f;
+        samples[i][2] = 0.75f;
+    }
+    const float ghost[3] = {5.0f, -1.0f, 0.76f};
+    float clamped[3] = {0};
+    garnet_fx_denoised_variance_clamp(samples, ghost, 1.25f, clamped);
+    assert(clamped[0] < 0.60f && clamped[0] > 0.50f);
+    assert(near_f(clamped[1], 0.25f, 1.0e-5f));
+    assert(near_f(clamped[2], 0.75f, 1.0e-5f));
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2 || argc == 3);
+    test_priority_negotiation();
+    test_provider_passthrough(argv[1]);
+    test_descriptor_validation();
+    test_spv_header_invariants(argc == 3 ? argv[2] : NULL);
+    test_temporal_denoise_math_oracle();
+    puts("MetalFX denoised routing, provider passthrough, SPIR-V header, validation, and math oracle passed");
+    return 0;
+}

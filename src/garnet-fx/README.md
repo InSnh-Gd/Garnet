@@ -8,27 +8,28 @@ an absolute regular-file path in `GARNET_FSR4_PROVIDER_PATH` and rejects root
 and set-ID processes. MetalFX routing is responsible for skipping WindowServer
 and non-Garnet devices before calling it.
 
-With `GARNET_METALFX_BACKEND=auto` (default), Garnet routes frame interpolation
-in order:
+With `GARNET_METALFX_BACKEND=auto` (default), Garnet routes temporal upscaling,
+temporal denoised upscaling, and frame interpolation in order:
 
 1. User-supplied external ABI v2 provider (`GARNET_FSR4_PROVIDER_PATH`) on
    devices with enabled FP8 matrix support.
 2. Built-in WMMA ML Frame Generation (`garnet_mlfg`, FP8 E4M3 fast path or FP16
-   default) when the device exposes `VK_KHR_cooperative_matrix` **and** either
-   verified trained weights are loaded via `GARNET_MLFG_WEIGHTS_PATH` or
-   `GARNET_MLFG_ENABLE=1` is set. Without trained weights or explicit opt-in,
-   `auto` falls through so baseline analytical weights do not replace FSR 3.1.6.
-3. Built-in MIT FSR 3.1.6 fallback when its Vulkan requirements are met.
+   default) for frame interpolation when the device exposes
+   `VK_KHR_cooperative_matrix` **and** either verified trained weights are
+   loaded via `GARNET_MLFG_WEIGHTS_PATH` or `GARNET_MLFG_ENABLE=1` is set.
+   Without trained weights or explicit opt-in, `auto` falls through so baseline
+   analytical weights do not replace FSR 3.1.6.
+3. Built-in MIT FSR 3.1.6 fallback (with a lightweight MIT temporal pre-blend
+   pass ahead of FSR 3.1.6 for denoised scaling) when its Vulkan requirements
+   are met.
 
 Explicit routing overrides:
 - `GARNET_METALFX_BACKEND=mlfg` requests built-in `garnet_mlfg` for frame
   interpolation (falling back to FSR 3.1.6 if the device lacks WMMA); temporal
-  upscaling continues to use FSR 3.1.6.
+  upscaling and temporal denoised upscaling continue to use FSR 3.1.6.
 - `GARNET_METALFX_BACKEND=fsr3` forces built-in MIT FSR 3.1.6 unconditionally.
 - `GARNET_METALFX_BACKEND=fsr4` tries the external provider first and falls
   back to FSR 3.1.6.
-
-The denoised scaler remains unavailable.
 
 ### ABI v2 & Backwards-Compatible v2 -> v1 Handshake
 
