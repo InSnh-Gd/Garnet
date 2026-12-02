@@ -72,6 +72,9 @@ static void test_commands(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     MTLSizeAndAlign size = [device tensorSizeAndAlignWithDescriptor:tensor];
     assert(size.size >= 2002 && size.align >= 2);
     tensor.usage = MTLTensorUsageMachineLearning;
+    MTLSizeAndAlign mlSize = [device tensorSizeAndAlignWithDescriptor:tensor];
+    assert(mlSize.size >= 2002 && mlSize.align >= 2);
+    tensor.usage = (MTLTensorUsage)(1u << 16);
     assert([device tensorSizeAndAlignWithDescriptor:tensor].size == 0);
     tensor.usage = MTLTensorUsageCompute;
     id<MTLTensor> owned = [device newTensorWithDescriptor:tensor error:&error];

@@ -28,6 +28,7 @@
 #include "garnet_pipelines_internal.h"
 #include "garnet_shaders_internal.h"
 #include "garnet_mtl4_enc.h"
+#include "garnet_mtl4_ml.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -692,8 +693,12 @@ static NSArray<id<MTLBinaryArchive>> * _Nullable rdna4_mtl4_lookup_archives(
 }
 - (nullable id<MTL4MachineLearningPipelineState>)newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor *)descriptor
     error:(NSError **)error {
+#if __has_include(<Metal/MTL4MachineLearningPipeline.h>) && __has_include(<Metal/MTL4MachineLearningCommandEncoder.h>)
+    return rdna4_mtl4_ml_pipeline_new(_device, descriptor, error);
+#else
     (void)descriptor;
     return rdna4_mtl4_compile_error(error, @"Metal 4 machine learning pipelines are unavailable");
+#endif
 }
 
 #define RDNA4_MTL4_BUILD(expression) \
@@ -743,7 +748,8 @@ static NSArray<id<MTLBinaryArchive>> * _Nullable rdna4_mtl4_lookup_archives(
 }
 - (id<MTL4CompilerTask>)newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor *)descriptor
     completionHandler:(MTL4NewMachineLearningPipelineStateCompletionHandler)completion {
-    RDNA4_MTL4_BUILD([self newMachineLearningPipelineStateWithDescriptor:descriptor error:error]);
+    MTL4MachineLearningPipelineDescriptor *snapshot = [descriptor copy];
+    RDNA4_MTL4_BUILD([self newMachineLearningPipelineStateWithDescriptor:snapshot error:error]);
 }
 #undef RDNA4_MTL4_BUILD
 @end
@@ -784,7 +790,7 @@ static BOOL rdna4_mtl4_tensor_layout(MTLTensorDescriptor *descriptor, rdna4_tens
     MTLTensorExtents *shape = descriptor.dimensions, *strides = descriptor.strides;
     const NSUInteger rank = shape.rank;
     if (!shape || rank > RDNA4_TENSOR_MAX_RANK || (strides && strides.rank != rank) ||
-        (descriptor.usage & ~(MTLTensorUsageCompute | MTLTensorUsageRender))) return NO;
+        (descriptor.usage & ~(MTLTensorUsageCompute | MTLTensorUsageRender | MTLTensorUsageMachineLearning))) return NO;
     unsigned elementBits = 0;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
@@ -815,6 +821,7 @@ API_AVAILABLE(macos(26.0))
 
 static char rdna4_tensor_backing_key;
 static char rdna4_tensor_matrix_key;
+static char rdna4_tensor_ml_info_key;
 
 typedef struct { uint64_t address, size; NSUInteger type; } RDNA4TensorMatrixRange;
 
@@ -840,6 +847,22 @@ GARNET_INTERNAL RDNA4Buffer * _Nullable rdna4_mtl4_lookup_tensor(id device, uint
     RDNA4Buffer *metadata = rdna4_mtl4_lookup_buffer(device, resource, sizeof(rdna4_tensor_gpu_descriptor), &offset);
     if (!metadata || offset) return nil;
     return rdna4_mtl4_tensor_backing(metadata) ? metadata : nil;
+}
+
+GARNET_INTERNAL BOOL rdna4_mtl4_lookup_tensor_ml_info(
+    id device, uint64_t resource,
+    RDNA4Buffer * _Nullable * _Nonnull backingOut,
+    garnet_mtl4_ml_tensor_info_t * _Nonnull infoOut) API_AVAILABLE(macos(26.0)) {
+    *backingOut = nil;
+    RDNA4Buffer *metadata = rdna4_mtl4_lookup_tensor(device, resource);
+    if (!metadata) return NO;
+    RDNA4Buffer *backing = rdna4_mtl4_tensor_backing(metadata);
+    if (!backing || [backing device] != device) return NO;
+    NSData *data = objc_getAssociatedObject(metadata, &rdna4_tensor_ml_info_key);
+    if (!data || data.length != sizeof(*infoOut)) return NO;
+    memcpy(infoOut, data.bytes, sizeof(*infoOut));
+    *backingOut = backing;
+    return YES;
 }
 
 @implementation RDNA4Tensor {
@@ -870,6 +893,15 @@ GARNET_INTERNAL RDNA4Buffer * _Nullable rdna4_mtl4_lookup_tensor(id device, uint
             length:sizeof(gpu) options:MTLResourceStorageModeShared];
         if (![_gpuDescriptor gpuAddress]) return nil;
         objc_setAssociatedObject(_gpuDescriptor, &rdna4_tensor_backing_key, backing, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        garnet_mtl4_ml_tensor_info_t mlInfo;
+        memset(&mlInfo, 0, sizeof(mlInfo));
+        mlInfo.rank = (uint32_t)rank;
+        mlInfo.mtl_data_type = (uint32_t)_descriptor.dataType;
+        mlInfo.buffer_offset = (uint64_t)offset;
+        for (NSUInteger dimension = 0; dimension < rank; ++dimension) mlInfo.extents[dimension] = extents[dimension];
+        mlInfo.layout = layout;
+        objc_setAssociatedObject(_gpuDescriptor, &rdna4_tensor_ml_info_key,
+            [NSData dataWithBytes:&mlInfo length:sizeof(mlInfo)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if (rank == 2) {
             const RDNA4TensorMatrixRange range = {.address = gpu.address, .size = layout.bytes, .type = _descriptor.dataType};
             objc_setAssociatedObject(_gpuDescriptor, &rdna4_tensor_matrix_key,

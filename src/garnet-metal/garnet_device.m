@@ -18,10 +18,14 @@
 #include "garnet_system_profile.h"
 #include "garnet_gl_surface_pure.h"
 #include "garnet_msl_cache.h"
+#if __has_include(<Metal/MTL4MachineLearningPipeline.h>) && __has_include(<Metal/MTL4MachineLearningCommandEncoder.h>)
+#include "garnet_mtl4_ml.h"
+#endif
 
 @interface MTLIOAccelDevice (GarnetLibrarySuper)
 - (nullable id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(nullable MTLCompileOptions *)options error:(NSError **)error;
 - (nullable id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error;
+- (nullable id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error;
 @end
 
 @interface GarnetGLDrawable : NSObject {
@@ -673,6 +677,20 @@ static void rdna4_speculative_prewarm_library(id<MTLLibrary> lib) {
             completionHandler(lib, err);
         }
     });
+}
+
+- (nullable id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error {
+#if __has_include(<Metal/MTL4MachineLearningPipeline.h>) && __has_include(<Metal/MTL4MachineLearningCommandEncoder.h>)
+    if (@available(macOS 26.0, *)) {
+        BOOL handled = NO;
+        id<MTLLibrary> mlLib = rdna4_mtl4_ml_load_library_url((id<MTLDevice>)self, url,
+            ^id<MTLLibrary> _Nullable(NSError * _Nullable * _Nullable superErr) {
+                return [super newLibraryWithURL:url error:superErr];
+            }, &handled, error);
+        if (handled) return mlLib;
+    }
+#endif
+    return [super newLibraryWithURL:url error:error];
 }
 
 #ifdef GARNET_BUILTIN_FSR3

@@ -90,6 +90,7 @@ GARNET_UNITS=(
   garnet_mtl4_cmd
   garnet_mtl4_enc
   garnet_mtl4_compiler
+  garnet_mtl4_ml
 )
 FSR_SDK="${GARNET_FFX_SDK:-}"
 FSR_SHADERS="${GARNET_FSR3_SHADERS:-}"

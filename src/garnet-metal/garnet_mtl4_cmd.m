@@ -13,6 +13,7 @@
 #include "garnet_mtl4_pool.h"
 #include "garnet_mtl4_counter.h"
 #include "garnet_mtl4_enc.h"
+#include "garnet_mtl4_ml.h"
 #include "garnet_arguments_internal.h"
 #include "garnet_sparse_internal.h"
 #include <math.h>
@@ -620,7 +621,25 @@ static uint64_t rdna4_mtl4_render_pass_sig(MTL4RenderPassDescriptor *descriptor)
     }
 }
 
-- (nullable id<MTL4MachineLearningCommandEncoder>)machineLearningCommandEncoder { return nil; }
+- (nullable id<MTL4MachineLearningCommandEncoder>)machineLearningCommandEncoder {
+#if __has_include(<Metal/MTL4MachineLearningPipeline.h>) && __has_include(<Metal/MTL4MachineLearningCommandEncoder.h>)
+    @synchronized (self) {
+        if (_recording.state != RDNA4MTL4_RECORDING || _encoder)
+            [NSException raise:NSInternalInconsistencyException format:@"Metal 4 requires an active recording with no open encoder"];
+        rdna4mtl4_render_chain_entry nextChain = _renderChain;
+        if (!rdna4mtl4_render_chain_record_encoder(&nextChain, false, 0u, 0u))
+            [NSException raise:NSInternalInconsistencyException format:@"Cannot encode machine learning after a Suspending render pass in the same command buffer"];
+        if (![self rdna4EnsureSegmentForFamily:RDNA4MTL4_FAM_GFX withRecording:YES]) return nil;
+        id<MTL4MachineLearningCommandEncoder> encoder = rdna4_mtl4_ml_encoder(self, _activeRecording);
+        if (!encoder) return nil;
+        _renderChain = nextChain;
+        _encoder = encoder;
+        return encoder;
+    }
+#else
+    return nil;
+#endif
+}
 
 - (RDNA4MTL4CounterHeap *)rdna4CounterHeap:(id<MTL4CounterHeap>)counterHeap {
     if (_recording.state != RDNA4MTL4_RECORDING || ![counterHeap isKindOfClass:RDNA4MTL4CounterHeap.class] ||

@@ -36,6 +36,7 @@ NOARG_TESTS := \
   test-io-residency \
   test-mesh-runtime \
   test-mps-wmma \
+  test-mtl4-ml \
   test-mtl4-pure \
   test-mtl4-tensor \
   test-null-remap \
@@ -133,6 +134,7 @@ metal4-tensor: $(BUILD)/test-mtl4-tensor
 $(BUILD)/test-metal4-pool-vulkan $(BUILD)/test-rt-sbt-vulkan: LDFLAGS += -lvulkan
 $(BUILD)/test-metal4-pool-vulkan: ../garnet_mtl4_pool.h ../garnet_mtl4_pure.h ../garnet_mtl4_counter.h
 $(BUILD)/test-rt-sbt-vulkan: ../garnet_rt_sbt.h ../garnet_rt_triangle_pipeline.h ../garnet_rt_triangle_spv.h
+$(BUILD)/test-mtl4-ml: ../garnet_mtl4_ml_pure.h ../garnet_mtl4_pure.h ../garnet_tensor_pure.h
 $(BUILD)/test-mtl4-tensor: ../garnet_tensor_pure.h
 $(BUILD)/test-tensor-matrix-pure: ../garnet_tensor_matrix_pure.h ../garnet_devcaps.h
 

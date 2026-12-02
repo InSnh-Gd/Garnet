@@ -830,6 +830,40 @@ static inline void rdna4_emit_seg_barrier_plan(VkCommandBuffer cmd, const garnet
         if (surface) [surfaceIDs addObject:@((uint32_t)IOSurfaceGetID(surface))];
     }
 }
+- (void)addScheduledHandler:(MTLCommandBufferHandler)block {
+    if (!block) return;
+    if (!_mtl4Device) {
+        [super addScheduledHandler:block];
+        return;
+    }
+    pthread_mutex_lock(&_smu);
+    if (!_mtl4ScheduledHandlers) _mtl4ScheduledHandlers = [NSMutableArray array];
+    [_mtl4ScheduledHandlers addObject:[block copy]];
+    pthread_mutex_unlock(&_smu);
+}
+- (void)addCompletedHandler:(MTLCommandBufferHandler)block {
+    if (!block) return;
+    if (!_mtl4Device) {
+        [super addCompletedHandler:block];
+        return;
+    }
+    pthread_mutex_lock(&_smu);
+    if (!_mtl4CompletedHandlers) _mtl4CompletedHandlers = [NSMutableArray array];
+    [_mtl4CompletedHandlers addObject:[block copy]];
+    pthread_mutex_unlock(&_smu);
+}
+- (void)rdna4DrainMetal4Handlers:(BOOL)completed {
+    NSArray<MTLCommandBufferHandler> *handlers = nil;
+    pthread_mutex_lock(&_smu);
+    NSMutableArray<MTLCommandBufferHandler> *list = completed ? _mtl4CompletedHandlers : _mtl4ScheduledHandlers;
+    if (list.count) {
+        handlers = [list copy];
+        [list removeAllObjects];
+    }
+    pthread_mutex_unlock(&_smu);
+    for (MTLCommandBufferHandler handler in handlers)
+        handler((id<MTLCommandBuffer>)self);
+}
 - (void)rdna4PublishMetal4Submission:(uint64_t)epoch {
     [self rdna4CommitStampResources];
     _submitAttempted = YES;
@@ -840,11 +874,13 @@ static inline void rdna4_emit_seg_barrier_plan(VkCommandBuffer cmd, const garnet
             if ([texture rdna4IOSLinearNeedsInit]) [texture rdna4IOSLinearDidSubmit];
     }
     for (id intent in _curSegment->argumentIntents) rdna4_argument_sampler_submit(intent, epoch);
+    [self rdna4DrainMetal4Handlers:NO];
 }
 - (void)rdna4RetireMetal4Recording {
     _curSegment->vk = _vk = VK_NULL_HANDLE;
     _curSegment->linearInit = VK_NULL_HANDLE;
     _curSegment->done = YES;
+    [self rdna4DrainMetal4Handlers:YES];
     [self rdna4SignalSegment:_curSegment];
     [self rdna4PoolDone];
 }
@@ -855,9 +891,12 @@ static inline void rdna4_emit_seg_barrier_plan(VkCommandBuffer cmd, const garnet
     return _curSegment ? [_curSegment->fenceWaits copy] : @[];
 }
 - (void)rdna4FailMetal4FenceUpdates:(VkResult)fault {
+    [self rdna4DrainMetal4Handlers:YES];
     [self rdna4FailPendingFenceUpdates:fault];
 }
 - (void)dealloc {
+    [_mtl4ScheduledHandlers removeAllObjects];
+    [_mtl4CompletedHandlers removeAllObjects];
     [self rdna4CommitComplete];
     [self rdna4DisplayUncommit];
     [self rdna4ClearHostActions];

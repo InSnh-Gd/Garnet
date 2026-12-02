@@ -120,6 +120,8 @@
 - (instancetype)initWithQueue:(id)q retainedReferences:(BOOL)r;
 - (void)didScheduleWithStartTime:(uint64_t)st endTime:(uint64_t)et error:(NSError *)err;
 - (void)setCurrentCommandEncoder:(id)e;
+- (void)addScheduledHandler:(MTLCommandBufferHandler)block;
+- (void)addCompletedHandler:(MTLCommandBufferHandler)block;
 - (void)commit;
 - (BOOL)commitAndWaitUntilSubmitted;
 - (void)waitUntilScheduled;
@@ -1244,6 +1246,7 @@ typedef VkResult (^GarnetFXRecord)(VkCommandBuffer, const garnet_fx_image_t *, g
     RDNA4ResourceBindings *_reusableBindings;
     BOOL _renderScratchInUse, _reusableBindingsInUse;
     __weak id<MTLCommandEncoder> _fxEncoder;
+    NSMutableArray<MTLCommandBufferHandler> *_mtl4ScheduledHandlers, *_mtl4CompletedHandlers;
 @public
     BOOL _launchedAsBarrier, _fifoDoneFailed;
     void (^_fifoDoneBlock)(void);

@@ -91,11 +91,13 @@ static void test_execution_barrier_and_unavailable_stages(void) {
     const VkPipelineStageFlags2 mesh = VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
     const VkPipelineStageFlags2 task = VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT;
     const VkPipelineStageFlags2 accel = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
-    // MTLStageResourceState (1<<26) is now supported; MTLStageTile (1<<2, M4EX01) and ML (1<<30) stay rejected.
+    // MTLStageResourceState (1<<26) and MTLStageMachineLearning (1<<30) are supported; MTLStageTile (1<<2) and unknown bits stay rejected.
     assert(rdna4mtl4_barrier(RDNA4MTL4_STAGE_RESOURCE_STATE, RDNA4MTL4_STAGE_DISPATCH, 1, 0, &barrier));
     assert(barrier.srcStageMask == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+    assert(rdna4mtl4_barrier(RDNA4MTL4_STAGE_MACHINE_LEARNING, RDNA4MTL4_STAGE_DISPATCH, 1, 0, &barrier));
+    assert(barrier.srcStageMask == (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT));
     assert(!rdna4mtl4_barrier(1ull << 2, 1ull << 27, 1, 0, &barrier));
-    assert(!rdna4mtl4_barrier(1ull << 30, 1ull << 27, 1, 0, &barrier));
+    assert(!rdna4mtl4_barrier(1ull << 31, 1ull << 27, 1, 0, &barrier));
     assert(!rdna4mtl4_barrier(1ull << 27, 1ull << 29, 1, mesh | task, &barrier));
     assert(!rdna4mtl4_barrier(1ull << 27, (1ull << 3) | (1ull << 4), 1, mesh, &barrier));
     assert(!rdna4mtl4_barrier(1ull << 27, 1ull << 28, 4, 0, &barrier));
