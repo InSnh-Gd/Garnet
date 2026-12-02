@@ -61,6 +61,7 @@ typedef struct {
     bool descriptor_indexing;
     bool timeline_semaphore;
     bool scalar_block_layout;
+    bool shader_int64;
     bool shader_float16;
     bool shader_int8;
     bool storage_buffer_16bit;

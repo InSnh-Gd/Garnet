@@ -224,6 +224,8 @@ typedef struct gm_vk_dispatch {
     PFN_vkCmdSetCullMode                             cmd_set_cull_mode;
     PFN_vkCmdSetFrontFace                            cmd_set_front_face;
     PFN_vkCmdSetDepthBias                            cmd_set_depth_bias;
+    PFN_vkCmdSetStencilCompareMask                   cmd_set_stencil_compare_mask;
+    PFN_vkCmdSetStencilWriteMask                     cmd_set_stencil_write_mask;
     PFN_vkCmdSetStencilReference                     cmd_set_stencil_reference;
     PFN_vkCmdSetBlendConstants                       cmd_set_blend_constants;
     PFN_vkCmdBindVertexBuffers                       cmd_bind_vertex_buffers;

@@ -219,6 +219,7 @@ typedef struct {
     PFN_vkCmdPushDescriptorSetKHR cmdPushDescSet;
     BOOL vulkanMemoryModel;
     BOOL vulkanMemoryModelDeviceScope;
+    BOOL shaderInt64;
     BOOL shaderFloat16;
     BOOL shaderInt8;
     BOOL shaderIntegerDotProduct;
@@ -299,6 +300,9 @@ typedef struct {
     gm_sampler_mgr_t      samplerMgr;
     gm_shader_xlate_ctx_t xlateCtx;
     gm_bindless_heap_t    bindlessHeap;
+    gm_cache_tier_plan_t  cachePlan;
+    char                  osVersion[64];
+    char                  radvUuid8[16];
 } RDNA4RuntimeFacade;
 
 GARNET_INTERNAL_EXTERN RDNA4RuntimeFacade RDNA4R;
@@ -455,6 +459,10 @@ GARNET_INTERNAL_EXTERN NSString *rdna4x_file_uuid(NSString *path);
     BOOL _hostReadOnly;
     BOOL _isImported;
     BOOL _hasManaged;
+    BOOL _aliasable;
+    NSUInteger _heapOff;
+    uint64_t _heapAllocId;
+    void (^_deallocator)(void *pointer, NSUInteger length);
     gm_managed_buf_t _managed;
     RDNA4_RES_IVARS
 }
@@ -464,6 +472,7 @@ GARNET_INTERNAL_EXTERN NSString *rdna4x_file_uuid(NSString *path);
 - (uint64_t)gpuAddress;
 - (uint64_t)rdna4InternalGpuAddress;
 - (VkBuffer)vkBuffer;
+- (VkDeviceSize)rdna4VkOffset;
 - (uint32_t)rdna4BackingGen;
 - (BOOL)rdna4HostReadOnly;
 - (BOOL)rdna4ManagedDual;
@@ -484,10 +493,24 @@ GARNET_INTERNAL_EXTERN NSString *rdna4x_file_uuid(NSString *path);
     RDNA4Mem _mem;
     IOSurfaceRef _ios;
     uint32_t _iosId;
+    NSUInteger _iosPlane;
+    NSUInteger _iosBpr;
     BOOL _iosLinear;
     BOOL _hostReadOnly;
+    BOOL _isView;
+    BOOL _aliasable;
+    BOOL _framebufferOnly;
+    NSUInteger _parentLevel;
+    NSUInteger _parentSlice;
+    NSUInteger _bufOff;
+    NSUInteger _bufBpr;
+    RDNA4Texture *_parentTex;
+    RDNA4Buffer *_parentBuf;
+    RDNA4Buffer *_iosStaging;
+    uint32_t _swizzlePacked;
     uint64_t _vsId;
     uint64_t _v4ResId;
+    uint64_t _heapAllocId;
     RDNA4_RES_IVARS
 }
 - (id)device;
@@ -611,6 +634,8 @@ GARNET_INTERNAL_EXTERN NSString *rdna4x_file_uuid(NSString *path);
     BOOL _gpuReady;
     garnet_msl_cache_t _mslCache;
     pthread_mutex_t _mslMu;
+    char _mslDeviceTag[96];
+    char _mslCacheDir[GM_XLATE_PATH_MAX];
 }
 + (instancetype)sharedGarnetDevice;
 @end

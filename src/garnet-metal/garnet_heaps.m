@@ -1,20 +1,26 @@
 /*
- * garnet_heaps.m - Thin ObjC ABI shell for RDNA4Heap & RDNA4HeapBacking.
- * Delegates placement strictly to gm_heap_plan_placement: Private Automatic heaps
- * route to DEVICE_LOCAL VRAM (credited to vram_alloc_total), while Shared/Managed
- * Automatic heaps route to cached host-coherent GTT.
+ * garnet_heaps.m - Production RDNA4Heap & RDNA4HeapBacking ObjC ABI shell over
+ * core/gm_memory_pool and garnet_heap_backing.h.
+ * Routes MTLHeapTypeAutomatic Private heaps strictly to DEVICE_LOCAL VRAM and
+ * Shared/Managed heaps strictly to cached GTT (never global WC ReBAR CPU reads).
  */
 #include "garnet_metal_internal.h"
-#include "garnet_resources_internal.h"
+#include "garnet_heap_backing.h"
 
 @implementation RDNA4HeapBacking
 
-- (void)rdna4MarkHandleOpen { _handleOpen = YES; }
+- (instancetype)init {
+    self = [super init];
+    if (self) _handleOpen = YES;
+    return self;
+}
+
 - (BOOL)rdna4ConsumeHandleOpen {
     BOOL was = _handleOpen;
     _handleOpen = NO;
     return was;
 }
+
 - (void)rdna4MarkDetached { _detached = YES; }
 - (BOOL)rdna4Detached { return _detached; }
 
@@ -26,6 +32,11 @@
 
 @implementation RDNA4Heap
 
++ (void)load {
+    Protocol *protos[] = { @protocol(MTLHeap) };
+    rdna4_add_protocols(self, protos, 1u);
+}
+
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLHeapDescriptor *)desc {
     self = [super init];
     if (!self) return nil;
@@ -35,37 +46,36 @@
     _cm = desc.cpuCacheMode;
     _hz = desc.hazardTrackingMode;
     _type = desc.type;
-    _purgeState = GM_PURGEABLE_NON_VOLATILE;
+    _lbl = [desc.label copy];
     _members = [NSHashTable weakObjectsHashTable];
+    _purgeState = GM_PURGEABLE_NON_VOLATILE;
+    gm_heap_alloc_init(&_alloc, (uint64_t)_size);
+    _hb = [RDNA4HeapBacking new];
 
-    if (RDNA4R.ok) {
-        _placement = gm_heap_plan_placement(&RDNA4R.coreDev, (uint32_t)_sm, (uint32_t)_type, (uint64_t)_size);
-        if (!_placement.valid) return nil;
-        _size = (NSUInteger)_placement.rounded_size;
-        gm_heap_alloc_init(&_alloc, (uint64_t)_size);
-
-        if (_placement.use_single_slab && _placement.mem_type >= 0) {
-            VkMemoryRequirements mr = { .size = _size, .alignment = GM_HEAP_SIZE_QUANTUM, .memoryTypeBits = UINT32_MAX };
-            BOOL dedicated = _placement.use_device_local_vram;
-            BOOL requiresDedicated = NO;
-            BOOL acquired = (rdna4_mem_alloc((uint32_t)_placement.mem_type, mr,
-                                             _placement.host_visible ? YES : NO,
-                                             NO, VK_NULL_HANDLE, VK_NULL_HANDLE, &_backing) == VK_SUCCESS);
-            if (!acquired && dedicated && !requiresDedicated) {
-                acquired = (rdna4_mem_alloc((uint32_t)_placement.mem_type, mr, NO, NO,
-                                            VK_NULL_HANDLE, VK_NULL_HANDLE, &_backing) == VK_SUCCESS);
-            }
-            if (!acquired) return nil;
-            _hb = [RDNA4HeapBacking new];
+    /* Allocate Vulkan backing memory: Private -> DEVICE_LOCAL VRAM, Shared/Managed -> cached GTT. */
+    if (RDNA4R.ok && _size > 0) {
+        gm_heap_placement_t plan = gm_heap_plan_memory(&RDNA4R.coreDev, (uint32_t)_type, (uint32_t)_sm);
+        _placement = plan;
+        int mt = rdna4_find_mem(~0u, plan.required_props, plan.preferred_props, plan.avoid_props);
+        if (mt >= 0) {
+            VkMemoryRequirements mr = {
+                .size = (VkDeviceSize)_size,
+                .alignment = 4096u,
+                .memoryTypeBits = 1u << (uint32_t)mt,
+            };
+            (void)rdna4_mem_alloc((uint32_t)mt, mr, plan.host_map ? YES : NO,
+                                  YES, VK_NULL_HANDLE, VK_NULL_HANDLE, &_backing);
             _hb->_mem = _backing;
         }
-    } else {
-        gm_heap_alloc_init(&_alloc, (uint64_t)_size);
     }
     return self;
 }
 
 - (void)dealloc {
+    if (_hb && _hb->_mem.mem != VK_NULL_HANDLE) {
+        _hb->_mem.mem = VK_NULL_HANDLE; /* Ownership stays with _backing below */
+    }
+    if (_backing.mem != VK_NULL_HANDLE) rdna4_mem_free(&_backing);
     gm_heap_alloc_destroy(&_alloc);
 }
 
@@ -73,7 +83,7 @@
 - (MTLStorageMode)storageMode { return (MTLStorageMode)_sm; }
 - (MTLCPUCacheMode)cpuCacheMode { return (MTLCPUCacheMode)_cm; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return (MTLHazardTrackingMode)_hz; }
-- (NSUInteger)currentAllocatedSize { return _size; }
+- (NSUInteger)currentAllocatedSize { return _backing.sz ? (NSUInteger)_backing.sz : _size; }
 - (NSUInteger)usedSize { return (NSUInteger)_alloc.used; }
 - (NSUInteger)size { return _size; }
 - (id)device { return _dev; }
@@ -84,11 +94,11 @@
     return (NSUInteger)gm_heap_alloc_max_avail(&_alloc, (uint64_t)alignment);
 }
 
-- (NSUInteger)setPurgeableState:(NSUInteger)st {
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
     uint32_t cur = (uint32_t)_purgeState;
-    uint32_t prev = gm_heap_set_purgeable(&cur, (uint32_t)st);
+    uint32_t prev = gm_heap_set_purgeable(&cur, (uint32_t)state);
     _purgeState = (NSUInteger)cur;
-    return (NSUInteger)prev;
+    return (MTLPurgeableState)prev;
 }
 
 - (void)rdna4TrackResource:(id)resource {
@@ -116,6 +126,31 @@
     }
     (void)rdna4hb_evict_candidate;
     (void)rdna4hb_finalized_retired;
+}
+
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+    MTLResourceOptions eff = (options & ~0xf0u) | (_sm << 4);
+    return (id<MTLBuffer>)[[RDNA4Buffer alloc] initWithDevice:_dev length:length options:eff
+                                                        bytes:NULL noCopy:NO readOnly:NO heap:self];
+}
+
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
+                              offset:(NSUInteger)offset {
+    if (_type != MTLHeapTypePlacement || offset + length > _size) return nil;
+    return [self newBufferWithLength:length options:options];
+}
+
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
+    if (!desc) return nil;
+    MTLTextureDescriptor *copy = [desc copy];
+    copy.storageMode = (MTLStorageMode)_sm;
+    return (id<MTLTexture>)[[RDNA4Texture alloc] initWithDevice:_dev descriptor:copy heap:self error:NULL];
+}
+
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset {
+    (void)offset;
+    if (_type != MTLHeapTypePlacement) return nil;
+    return [self newTextureWithDescriptor:desc];
 }
 
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)d {

@@ -425,6 +425,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         .pNext = &vk11_avail,
     };
     if (d->vk.get_pd_features2) d->vk.get_pd_features2(d->pd, &f2_avail);
+    d->feats.shader_int64 = (f2_avail.features.shaderInt64 != VK_FALSE);
 
     const bool gpl_killed = gm_vk_env_eq(&d->plat, "GARNET_GPL", "0") ||
                             (access("/private/tmp/garnet-nogpl", F_OK) == 0);
