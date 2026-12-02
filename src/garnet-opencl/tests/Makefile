@@ -1,0 +1,73 @@
+# ASan+UBSan offline verification suite for libgarnetopencl over a mock Vulkan 1.4 ICD.
+CC := clang
+SPIRV_AS := spirv-as
+BUILD ?= ../build-host-opencl-tests
+VK_INCLUDE ?=
+
+VK_INC_FLAG := $(if $(strip $(VK_INCLUDE)),-I"$(VK_INCLUDE)",)
+SANITIZE := -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+CFLAGS := -std=c11 -O1 -g -fPIC -Wall -Wextra -Werror $(SANITIZE) $(VK_INC_FLAG) -I..
+
+LIB_SRCS := \
+	../garnet_cl_icd.c \
+	../garnet_cl_vk.c \
+	../garnet_cl_compiler.c \
+	../garnet_cl_runtime.c \
+	../garnet_cl_mem.c \
+	../garnet_cl_program.c
+
+LIB_HEADERS := \
+	../garnet_cl_types.h \
+	../garnet_cl_spv_pure.h \
+	../garnet_cl_vk.h \
+	../garnet_cl_compiler.h \
+	../garnet_cl_internal.h
+
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+SHLIB_EXT := dylib
+SHLIB_FLAGS := -dynamiclib -lpthread
+TEST_LINK := -L"$(BUILD)" -Wl,-rpath,"$(BUILD)" -lgarnetopencl -lm -lpthread
+else
+SHLIB_EXT := so
+SHLIB_FLAGS := -shared -ldl -lpthread
+TEST_LINK := -L"$(BUILD)" -Wl,-rpath,"$(BUILD)" -lgarnetopencl -ldl -lm -lpthread
+endif
+
+LIB_OPENCL := $(BUILD)/libgarnetopencl.$(SHLIB_EXT)
+MOCK_VK := $(BUILD)/libmock_radv_vk.$(SHLIB_EXT)
+SPV_BIN := $(BUILD)/vec_add_scale.spv
+MOCK_CLSPV := $(BUILD)/mock_clspv.sh
+TEST_BIN := $(BUILD)/test-opencl-icd
+
+.PHONY: all test clean
+
+all: test
+
+$(BUILD):
+	mkdir -p "$(BUILD)"
+
+$(LIB_OPENCL): $(LIB_SRCS) $(LIB_HEADERS) Makefile | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -fvisibility=hidden $(LIB_SRCS) $(SHLIB_FLAGS) -o "$@"
+
+$(MOCK_VK): mock_vulkan_icd.c Makefile | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -fvisibility=hidden mock_vulkan_icd.c $(SHLIB_FLAGS) -o "$@"
+
+$(SPV_BIN): vec_add_scale.spvasm Makefile | $(BUILD)
+	$(SPIRV_AS) --target-env vulkan1.2 vec_add_scale.spvasm -o "$@"
+
+$(MOCK_CLSPV): $(SPV_BIN) Makefile | $(BUILD)
+	printf '#!/usr/bin/env bash\nset -euo pipefail\nout=""\nwhile [ $$# -gt 0 ]; do\n  if [ "$$1" = "-o" ]; then out="$$2"; shift 2; else shift; fi\ndone\ncp "%s" "$$out"\n' "$(SPV_BIN)" > "$@"
+	chmod 755 "$@"
+
+$(TEST_BIN): test-opencl-icd.c $(LIB_OPENCL) ../garnet_cl_types.h ../garnet_cl_spv_pure.h Makefile | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) test-opencl-icd.c $(TEST_LINK) -o "$@"
+
+test: $(TEST_BIN) $(MOCK_VK) $(SPV_BIN) $(MOCK_CLSPV)
+	GARNET_OPENCL_VK_ICD="$(MOCK_VK)" \
+	GARNET_MOCK_VK_NAME="Garnet Simulated Compute GPU" \
+	GARNET_MOCK_VK_CUS="48" \
+	"$(TEST_BIN)" "$(SPV_BIN)" "$(MOCK_CLSPV)"
+
+clean:
+	rm -rf "$(BUILD)"

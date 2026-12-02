@@ -1,0 +1,60 @@
+# Builds libgarnetopencl (standalone OpenCL 3.0 ICD over RADV Vulkan 1.4).
+# Supports macOS (.dylib + garnet.icd) and Linux (.so) offline host builds.
+CC := clang
+UNAME_S := $(shell uname -s)
+TARGET ?= x86_64-apple-macos14.0
+BUILD ?= $(or $(TMPDIR),/tmp)/garnet-opencl
+VK_INCLUDE ?=
+INSTALL_NAME ?= /usr/local/lib/libgarnetopencl.dylib
+SIGN_ID ?= -
+
+SRCS := \
+	garnet_cl_icd.c \
+	garnet_cl_vk.c \
+	garnet_cl_compiler.c \
+	garnet_cl_runtime.c \
+	garnet_cl_mem.c \
+	garnet_cl_program.c
+
+HEADERS := \
+	garnet_cl_types.h \
+	garnet_cl_spv_pure.h \
+	garnet_cl_vk.h \
+	garnet_cl_compiler.h \
+	garnet_cl_internal.h
+
+VK_INC_FLAG := $(if $(strip $(VK_INCLUDE)),-I"$(VK_INCLUDE)",)
+COMMON_FLAGS := $(CPPFLAGS) $(VK_INC_FLAG) -I. $(CFLAGS) \
+	-std=c11 -O2 -fPIC -Wall -Wextra -Werror -fvisibility=hidden
+
+ifeq ($(UNAME_S),Darwin)
+LIB_OUT := $(BUILD)/libgarnetopencl.dylib
+TARGET_FLAGS := -target $(TARGET)
+LINK_FLAGS := -dynamiclib -install_name "$(INSTALL_NAME)" -Wl,-dead_strip -lpthread
+else
+LIB_OUT := $(BUILD)/libgarnetopencl.so
+TARGET_FLAGS :=
+LINK_FLAGS := -shared -ldl -lpthread
+endif
+
+.PHONY: all lib test clean
+
+all: lib
+
+lib: $(LIB_OUT)
+
+$(BUILD):
+	mkdir -p "$(BUILD)"
+
+$(LIB_OUT): $(SRCS) $(HEADERS) garnet.icd Makefile | $(BUILD)
+	$(CC) $(TARGET_FLAGS) $(COMMON_FLAGS) $(SRCS) $(LDFLAGS) $(LINK_FLAGS) -o "$@"
+	cp garnet.icd "$(BUILD)/garnet.icd"
+ifeq ($(UNAME_S),Darwin)
+	codesign --force --sign "$(SIGN_ID)" "$@"
+endif
+
+test:
+	$(MAKE) -C tests BUILD="$(BUILD)/tests" VK_INCLUDE="$(VK_INCLUDE)" test
+
+clean:
+	rm -rf "$(BUILD)"

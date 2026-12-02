@@ -1,0 +1,772 @@
+#ifndef GARNET_CL_SPV_PURE_H
+#define GARNET_CL_SPV_PURE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Pure-C SPIR-V compute module validator and descriptor/push-constant reflector. */
+
+#define GARNET_SPV_MAGIC 0x07230203u
+#define GARNET_SPV_MAX_KERNELS 64u
+#define GARNET_SPV_MAX_ARGS 64u
+#define GARNET_SPV_MAX_SPEC_CONSTANTS 64u
+#define GARNET_SPV_MAX_NAME 128u
+#define GARNET_SPV_MAX_BOUND 1048576u
+
+/* SPIR-V opcodes used for compute reflection */
+#define GARNET_SPV_OP_ENTRY_POINT 15u
+#define GARNET_SPV_OP_EXECUTION_MODE 16u
+#define GARNET_SPV_OP_TYPE_VOID 19u
+#define GARNET_SPV_OP_TYPE_BOOL 20u
+#define GARNET_SPV_OP_TYPE_INT 21u
+#define GARNET_SPV_OP_TYPE_FLOAT 22u
+#define GARNET_SPV_OP_TYPE_VECTOR 23u
+#define GARNET_SPV_OP_TYPE_MATRIX 24u
+#define GARNET_SPV_OP_TYPE_IMAGE 25u
+#define GARNET_SPV_OP_TYPE_SAMPLER 26u
+#define GARNET_SPV_OP_TYPE_SAMPLED_IMAGE 27u
+#define GARNET_SPV_OP_TYPE_ARRAY 28u
+#define GARNET_SPV_OP_TYPE_RUNTIME_ARRAY 29u
+#define GARNET_SPV_OP_TYPE_STRUCT 30u
+#define GARNET_SPV_OP_TYPE_POINTER 32u
+#define GARNET_SPV_OP_CONSTANT 43u
+#define GARNET_SPV_OP_SPEC_CONSTANT_TRUE 48u
+#define GARNET_SPV_OP_SPEC_CONSTANT_FALSE 49u
+#define GARNET_SPV_OP_SPEC_CONSTANT 50u
+#define GARNET_SPV_OP_VARIABLE 59u
+#define GARNET_SPV_OP_DECORATE 71u
+#define GARNET_SPV_OP_MEMBER_DECORATE 72u
+#define GARNET_SPV_OP_NAME 5u
+#define GARNET_SPV_OP_MEMBER_NAME 6u
+
+/* SPIR-V execution models & modes */
+#define GARNET_SPV_EXEC_MODEL_GL_COMPUTE 5u
+#define GARNET_SPV_EXEC_MODEL_KERNEL 6u
+#define GARNET_SPV_EXEC_MODE_LOCAL_SIZE 17u
+#define GARNET_SPV_EXEC_MODE_LOCAL_SIZE_ID 38u
+
+/* SPIR-V storage classes */
+#define GARNET_SPV_STORAGE_UNIFORM_CONSTANT 0u
+#define GARNET_SPV_STORAGE_UNIFORM 2u
+#define GARNET_SPV_STORAGE_WORKGROUP 4u
+#define GARNET_SPV_STORAGE_PUSH_CONSTANT 9u
+#define GARNET_SPV_STORAGE_STORAGE_BUFFER 12u
+
+/* SPIR-V decorations */
+#define GARNET_SPV_DEC_SPEC_ID 1u
+#define GARNET_SPV_DEC_BLOCK 2u
+#define GARNET_SPV_DEC_BUFFER_BLOCK 3u
+#define GARNET_SPV_DEC_BINDING 33u
+#define GARNET_SPV_DEC_DESCRIPTOR_SET 34u
+#define GARNET_SPV_DEC_OFFSET 35u
+
+typedef enum garnet_spv_status {
+    GARNET_SPV_OK = 0,
+    GARNET_SPV_ERR_NULL_INPUT = -1,
+    GARNET_SPV_ERR_TRUNCATED = -2,
+    GARNET_SPV_ERR_BAD_ALIGNMENT = -3,
+    GARNET_SPV_ERR_BAD_MAGIC = -4,
+    GARNET_SPV_ERR_BAD_BOUND = -5,
+    GARNET_SPV_ERR_BAD_WORD_COUNT = -6,
+    GARNET_SPV_ERR_BAD_STRING = -7,
+    GARNET_SPV_ERR_INVALID_ID = -8,
+    GARNET_SPV_ERR_NO_ENTRY_POINT = -9,
+    GARNET_SPV_ERR_TOO_MANY_KERNELS = -10,
+    GARNET_SPV_ERR_TOO_MANY_ARGS = -11,
+    GARNET_SPV_ERR_DUPLICATE_BINDING = -12,
+    GARNET_SPV_ERR_OVERFLOW = -13,
+    GARNET_SPV_ERR_OUT_OF_MEMORY = -14
+} garnet_spv_status;
+
+typedef enum garnet_spv_arg_kind {
+    GARNET_SPV_ARG_BUFFER = 0,
+    GARNET_SPV_ARG_UNIFORM_BUFFER = 1,
+    GARNET_SPV_ARG_IMAGE = 2,
+    GARNET_SPV_ARG_SAMPLER = 3,
+    GARNET_SPV_ARG_SCALAR = 4,
+    GARNET_SPV_ARG_LOCAL_MEM = 5
+} garnet_spv_arg_kind;
+
+typedef struct garnet_spv_arg {
+    garnet_spv_arg_kind kind;
+    uint32_t descriptor_set;
+    uint32_t binding;
+    uint32_t push_offset;
+    uint32_t size_bytes;
+    uint32_t spec_id;
+    bool has_spec_id;
+    char name[GARNET_SPV_MAX_NAME];
+} garnet_spv_arg;
+
+typedef struct garnet_spv_spec_const {
+    uint32_t id;
+    uint32_t spec_id;
+    uint32_t size_bytes;
+    uint32_t default_value;
+} garnet_spv_spec_const;
+
+typedef struct garnet_spv_kernel {
+    uint32_t entry_id;
+    uint32_t exec_model;
+    char name[GARNET_SPV_MAX_NAME];
+    uint32_t local_size[3];
+    bool has_local_size;
+    uint32_t arg_count;
+    garnet_spv_arg args[GARNET_SPV_MAX_ARGS];
+    uint32_t push_constant_size;
+    uint32_t descriptor_count;
+    uint32_t max_descriptor_set;
+} garnet_spv_kernel;
+
+typedef struct garnet_spv_module {
+    uint32_t version_major;
+    uint32_t version_minor;
+    uint32_t bound;
+    uint32_t kernel_count;
+    garnet_spv_kernel kernels[GARNET_SPV_MAX_KERNELS];
+    uint32_t spec_const_count;
+    garnet_spv_spec_const spec_consts[GARNET_SPV_MAX_SPEC_CONSTANTS];
+} garnet_spv_module;
+
+typedef struct garnet_spv_type_info {
+    uint32_t opcode;
+    uint32_t elem_type_id;
+    uint32_t width_bits;
+    uint32_t count;
+    uint32_t storage_class;
+    uint32_t member_count;
+    uint32_t member_types[GARNET_SPV_MAX_ARGS];
+    uint32_t member_offsets[GARNET_SPV_MAX_ARGS];
+    bool member_has_offset[GARNET_SPV_MAX_ARGS];
+    bool is_buffer_block;
+} garnet_spv_type_info;
+
+typedef struct garnet_spv_var_info {
+    bool present;
+    uint32_t type_id;
+    uint32_t storage_class;
+    bool has_set;
+    uint32_t descriptor_set;
+    bool has_binding;
+    uint32_t binding;
+    bool has_spec_id;
+    uint32_t spec_id;
+    char name[GARNET_SPV_MAX_NAME];
+} garnet_spv_var_info;
+
+typedef struct garnet_spv_member_name {
+    uint32_t struct_id;
+    uint32_t member_index;
+    char name[GARNET_SPV_MAX_NAME];
+} garnet_spv_member_name;
+
+static inline uint32_t garnet_spv_read_u32(const uint8_t *bytes, size_t word_index) {
+    const uint8_t *p = bytes + word_index * 4u;
+    return ((uint32_t)p[0]) | ((uint32_t)p[1] << 8u) | ((uint32_t)p[2] << 16u) | ((uint32_t)p[3] << 24u);
+}
+
+static inline bool garnet_spv_read_string(const uint8_t *bytes, size_t start_word, size_t end_word,
+                                          char *out, size_t out_cap, size_t *words_consumed) {
+    if (start_word >= end_word || !out || out_cap == 0u) return false;
+    size_t out_len = 0u;
+    for (size_t w = start_word; w < end_word; ++w) {
+        const uint32_t word = garnet_spv_read_u32(bytes, w);
+        for (unsigned b = 0u; b < 4u; ++b) {
+            const char c = (char)((word >> (b * 8u)) & 0xFFu);
+            if (c == '\0') {
+                out[out_len] = '\0';
+                if (words_consumed) *words_consumed = (w - start_word) + 1u;
+                return out_len > 0u;
+            }
+            if (out_len + 1u >= out_cap) return false;
+            out[out_len++] = c;
+        }
+    }
+    return false;
+}
+
+static inline uint32_t garnet_spv_type_size_bytes(const garnet_spv_type_info *types, uint32_t bound,
+                                                  uint32_t type_id, unsigned depth) {
+    if (depth > 16u || type_id == 0u || type_id >= bound) return 0u;
+    const garnet_spv_type_info *t = &types[type_id];
+    switch (t->opcode) {
+        case GARNET_SPV_OP_TYPE_BOOL:
+            return 4u;
+        case GARNET_SPV_OP_TYPE_INT:
+        case GARNET_SPV_OP_TYPE_FLOAT:
+            if (t->width_bits == 0u || (t->width_bits % 8u) != 0u) return 0u;
+            return t->width_bits / 8u;
+        case GARNET_SPV_OP_TYPE_VECTOR: {
+            const uint32_t elem = garnet_spv_type_size_bytes(types, bound, t->elem_type_id, depth + 1u);
+            if (elem == 0u || t->count == 0u || t->count > 16u) return 0u;
+            return elem * t->count;
+        }
+        case GARNET_SPV_OP_TYPE_MATRIX: {
+            const uint32_t col = garnet_spv_type_size_bytes(types, bound, t->elem_type_id, depth + 1u);
+            if (col == 0u || t->count == 0u || t->count > 16u) return 0u;
+            return col * t->count;
+        }
+        case GARNET_SPV_OP_TYPE_STRUCT: {
+            uint32_t total = 0u;
+            for (uint32_t i = 0u; i < t->member_count; ++i) {
+                const uint32_t msz = garnet_spv_type_size_bytes(types, bound, t->member_types[i], depth + 1u);
+                if (msz == 0u) continue;
+                const uint32_t off = t->member_has_offset[i] ? t->member_offsets[i] : total;
+                if (off > UINT32_MAX - msz) return 0u;
+                if (off + msz > total) total = off + msz;
+            }
+            return total;
+        }
+        default:
+            return 0u;
+    }
+}
+
+static inline int garnet_spv_arg_compare(const garnet_spv_arg *a, const garnet_spv_arg *b) {
+    const int a_cat = (a->kind == GARNET_SPV_ARG_SCALAR) ? 1 : ((a->kind == GARNET_SPV_ARG_LOCAL_MEM) ? 2 : 0);
+    const int b_cat = (b->kind == GARNET_SPV_ARG_SCALAR) ? 1 : ((b->kind == GARNET_SPV_ARG_LOCAL_MEM) ? 2 : 0);
+    if (a_cat != b_cat) return a_cat - b_cat;
+    if (a_cat == 0) {
+        if (a->descriptor_set != b->descriptor_set) return (a->descriptor_set < b->descriptor_set) ? -1 : 1;
+        if (a->binding != b->binding) return (a->binding < b->binding) ? -1 : 1;
+        return 0;
+    }
+    if (a_cat == 1) {
+        if (a->push_offset != b->push_offset) return (a->push_offset < b->push_offset) ? -1 : 1;
+        return 0;
+    }
+    if (a->has_spec_id != b->has_spec_id) return a->has_spec_id ? -1 : 1;
+    if (a->spec_id != b->spec_id) return (a->spec_id < b->spec_id) ? -1 : 1;
+    return 0;
+}
+
+static inline garnet_spv_status garnet_spv_parse(const void *data, size_t byte_len, garnet_spv_module *out) {
+    if (!data || !out) return GARNET_SPV_ERR_NULL_INPUT;
+    memset(out, 0, sizeof(*out));
+    if (byte_len < 20u) return GARNET_SPV_ERR_TRUNCATED;
+    if ((byte_len & 3u) != 0u) return GARNET_SPV_ERR_BAD_ALIGNMENT;
+
+    const uint8_t *bytes = (const uint8_t *)data;
+    const size_t word_count = byte_len / 4u;
+    if (garnet_spv_read_u32(bytes, 0u) != GARNET_SPV_MAGIC) return GARNET_SPV_ERR_BAD_MAGIC;
+
+    const uint32_t version = garnet_spv_read_u32(bytes, 1u);
+    const uint32_t bound = garnet_spv_read_u32(bytes, 3u);
+    if (bound == 0u || bound > GARNET_SPV_MAX_BOUND) return GARNET_SPV_ERR_BAD_BOUND;
+
+    out->version_major = (version >> 16u) & 0xFFu;
+    out->version_minor = (version >> 8u) & 0xFFu;
+    out->bound = bound;
+
+    /* Pass 1: validate instruction stream framing strictly before allocating */
+    size_t pos = 5u;
+    while (pos < word_count) {
+        const uint32_t inst = garnet_spv_read_u32(bytes, pos);
+        const uint32_t wc = inst >> 16u;
+        if (wc == 0u || wc > word_count - pos) return GARNET_SPV_ERR_BAD_WORD_COUNT;
+        pos += wc;
+    }
+
+    garnet_spv_type_info *types = (garnet_spv_type_info *)calloc(bound, sizeof(*types));
+    garnet_spv_var_info *vars = (garnet_spv_var_info *)calloc(bound, sizeof(*vars));
+    uint32_t *const_u32 = (uint32_t *)calloc(bound, sizeof(*const_u32));
+    bool *has_const_u32 = (bool *)calloc(bound, sizeof(*has_const_u32));
+    garnet_spv_member_name *member_names =
+        (garnet_spv_member_name *)calloc(GARNET_SPV_MAX_ARGS * 4u, sizeof(*member_names));
+    uint32_t member_name_count = 0u;
+    if (!types || !vars || !const_u32 || !has_const_u32 || !member_names) {
+        free(types);
+        free(vars);
+        free(const_u32);
+        free(has_const_u32);
+        free(member_names);
+        return GARNET_SPV_ERR_OUT_OF_MEMORY;
+    }
+
+    garnet_spv_status status = GARNET_SPV_OK;
+
+    /* Pass 2: collect entry points, execution modes, decorations, names, types, variables, spec constants */
+    pos = 5u;
+    while (pos < word_count && status == GARNET_SPV_OK) {
+        const uint32_t inst = garnet_spv_read_u32(bytes, pos);
+        const uint32_t wc = inst >> 16u;
+        const uint32_t op = inst & 0xFFFFu;
+
+        switch (op) {
+            case GARNET_SPV_OP_ENTRY_POINT: {
+                if (wc < 4u) {
+                    status = GARNET_SPV_ERR_BAD_WORD_COUNT;
+                    break;
+                }
+                const uint32_t exec_model = garnet_spv_read_u32(bytes, pos + 1u);
+                const uint32_t entry_id = garnet_spv_read_u32(bytes, pos + 2u);
+                if (entry_id == 0u || entry_id >= bound) {
+                    status = GARNET_SPV_ERR_INVALID_ID;
+                    break;
+                }
+                char ep_name[GARNET_SPV_MAX_NAME];
+                size_t name_words = 0u;
+                if (!garnet_spv_read_string(bytes, pos + 3u, pos + wc, ep_name, sizeof(ep_name), &name_words)) {
+                    status = GARNET_SPV_ERR_BAD_STRING;
+                    break;
+                }
+                if (exec_model == GARNET_SPV_EXEC_MODEL_GL_COMPUTE || exec_model == GARNET_SPV_EXEC_MODEL_KERNEL) {
+                    if (out->kernel_count >= GARNET_SPV_MAX_KERNELS) {
+                        status = GARNET_SPV_ERR_TOO_MANY_KERNELS;
+                        break;
+                    }
+                    garnet_spv_kernel *k = &out->kernels[out->kernel_count++];
+                    k->entry_id = entry_id;
+                    k->exec_model = exec_model;
+                    memcpy(k->name, ep_name, sizeof(k->name));
+                }
+                break;
+            }
+            case GARNET_SPV_OP_EXECUTION_MODE: {
+                if (wc < 3u) {
+                    status = GARNET_SPV_ERR_BAD_WORD_COUNT;
+                    break;
+                }
+                const uint32_t ep_id = garnet_spv_read_u32(bytes, pos + 1u);
+                const uint32_t mode = garnet_spv_read_u32(bytes, pos + 2u);
+                if (mode == GARNET_SPV_EXEC_MODE_LOCAL_SIZE) {
+                    if (wc < 6u) {
+                        status = GARNET_SPV_ERR_BAD_WORD_COUNT;
+                        break;
+                    }
+                    const uint32_t lx = garnet_spv_read_u32(bytes, pos + 3u);
+                    const uint32_t ly = garnet_spv_read_u32(bytes, pos + 4u);
+                    const uint32_t lz = garnet_spv_read_u32(bytes, pos + 5u);
+                    for (uint32_t i = 0u; i < out->kernel_count; ++i) {
+                        if (out->kernels[i].entry_id == ep_id) {
+                            out->kernels[i].local_size[0] = lx;
+                            out->kernels[i].local_size[1] = ly;
+                            out->kernels[i].local_size[2] = lz;
+                            out->kernels[i].has_local_size = true;
+                        }
+                    }
+                }
+                break;
+            }
+            case GARNET_SPV_OP_NAME: {
+                if (wc >= 3u) {
+                    const uint32_t target = garnet_spv_read_u32(bytes, pos + 1u);
+                    if (target > 0u && target < bound) {
+                        char tmp[GARNET_SPV_MAX_NAME];
+                        if (garnet_spv_read_string(bytes, pos + 2u, pos + wc, tmp, sizeof(tmp), NULL)) {
+                            memcpy(vars[target].name, tmp, sizeof(vars[target].name));
+                        }
+                    }
+                }
+                break;
+            }
+            case GARNET_SPV_OP_MEMBER_NAME: {
+                if (wc >= 4u && member_name_count < GARNET_SPV_MAX_ARGS * 4u) {
+                    const uint32_t st_id = garnet_spv_read_u32(bytes, pos + 1u);
+                    const uint32_t midx = garnet_spv_read_u32(bytes, pos + 2u);
+                    char tmp[GARNET_SPV_MAX_NAME];
+                    if (st_id > 0u && st_id < bound &&
+                        garnet_spv_read_string(bytes, pos + 3u, pos + wc, tmp, sizeof(tmp), NULL)) {
+                        member_names[member_name_count].struct_id = st_id;
+                        member_names[member_name_count].member_index = midx;
+                        memcpy(member_names[member_name_count].name, tmp, sizeof(tmp));
+                        member_name_count++;
+                    }
+                }
+                break;
+            }
+            case GARNET_SPV_OP_DECORATE: {
+                if (wc < 3u) {
+                    status = GARNET_SPV_ERR_BAD_WORD_COUNT;
+                    break;
+                }
+                const uint32_t target = garnet_spv_read_u32(bytes, pos + 1u);
+                const uint32_t dec = garnet_spv_read_u32(bytes, pos + 2u);
+                if (target == 0u || target >= bound) {
+                    status = GARNET_SPV_ERR_INVALID_ID;
+                    break;
+                }
+                if (dec == GARNET_SPV_DEC_DESCRIPTOR_SET) {
+                    if (wc < 4u) {
+                        status = GARNET_SPV_ERR_BAD_WORD_COUNT;
+                        break;
+                    }
+                    vars[target].has_set = true;
+                    vars[target].descriptor_set = garnet_spv_read_u32(bytes, pos + 3u);
+                } else if (dec == GARNET_SPV_DEC_BINDING) {
+                    if (wc < 4u) {
+                        status = GARNET_SPV_ERR_BAD_WORD_COUNT;
+                        break;
+                    }
+                    vars[target].has_binding = true;
+                    vars[target].binding = garnet_spv_read_u32(bytes, pos + 3u);
+                } else if (dec == GARNET_SPV_DEC_SPEC_ID) {
+                    if (wc < 4u) {
+                        status = GARNET_SPV_ERR_BAD_WORD_COUNT;
+                        break;
+                    }
+                    vars[target].has_spec_id = true;
+                    vars[target].spec_id = garnet_spv_read_u32(bytes, pos + 3u);
+                } else if (dec == GARNET_SPV_DEC_BUFFER_BLOCK) {
+                    types[target].is_buffer_block = true;
+                }
+                break;
+            }
+            case GARNET_SPV_OP_MEMBER_DECORATE: {
+                if (wc < 4u) {
+                    status = GARNET_SPV_ERR_BAD_WORD_COUNT;
+                    break;
+                }
+                const uint32_t st_id = garnet_spv_read_u32(bytes, pos + 1u);
+                const uint32_t member = garnet_spv_read_u32(bytes, pos + 2u);
+                const uint32_t dec = garnet_spv_read_u32(bytes, pos + 3u);
+                if (st_id == 0u || st_id >= bound) {
+                    status = GARNET_SPV_ERR_INVALID_ID;
+                    break;
+                }
+                if (dec == GARNET_SPV_DEC_OFFSET) {
+                    if (wc < 5u) {
+                        status = GARNET_SPV_ERR_BAD_WORD_COUNT;
+                        break;
+                    }
+                    if (member < GARNET_SPV_MAX_ARGS) {
+                        types[st_id].member_offsets[member] = garnet_spv_read_u32(bytes, pos + 4u);
+                        types[st_id].member_has_offset[member] = true;
+                    }
+                }
+                break;
+            }
+            case GARNET_SPV_OP_TYPE_VOID:
+            case GARNET_SPV_OP_TYPE_BOOL:
+            case GARNET_SPV_OP_TYPE_SAMPLER: {
+                if (wc < 2u) {
+                    status = GARNET_SPV_ERR_BAD_WORD_COUNT;
+                    break;
+                }
+                const uint32_t id = garnet_spv_read_u32(bytes, pos + 1u);
+                if (id == 0u || id >= bound) {
+                    status = GARNET_SPV_ERR_INVALID_ID;
+                    break;
+                }
+                types[id].opcode = op;
+                break;
+            }
+            case GARNET_SPV_OP_TYPE_INT:
+            case GARNET_SPV_OP_TYPE_FLOAT: {
+                if (wc < 3u) {
+                    status = GARNET_SPV_ERR_BAD_WORD_COUNT;
+                    break;
+                }
+                const uint32_t id = garnet_spv_read_u32(bytes, pos + 1u);
+                if (id == 0u || id >= bound) {
+                    status = GARNET_SPV_ERR_INVALID_ID;
+                    break;
+                }
+                types[id].opcode = op;
+                types[id].width_bits = garnet_spv_read_u32(bytes, pos + 2u);
+                break;
+            }
+            case GARNET_SPV_OP_TYPE_VECTOR:
+            case GARNET_SPV_OP_TYPE_MATRIX: {
+                if (wc < 4u) {
+                    status = GARNET_SPV_ERR_BAD_WORD_COUNT;
+                    break;
+                }
+                const uint32_t id = garnet_spv_read_u32(bytes, pos + 1u);
+                if (id == 0u || id >= bound) {
+                    status = GARNET_SPV_ERR_INVALID_ID;
+                    break;
+                }
+                types[id].opcode = op;
+                types[id].elem_type_id = garnet_spv_read_u32(bytes, pos + 2u);
+                types[id].count = garnet_spv_read_u32(bytes, pos + 3u);
+                break;
+            }
+            case GARNET_SPV_OP_TYPE_IMAGE:
+            case GARNET_SPV_OP_TYPE_SAMPLED_IMAGE:
+            case GARNET_SPV_OP_TYPE_RUNTIME_ARRAY: {
+                if (wc < 3u) {
+                    status = GARNET_SPV_ERR_BAD_WORD_COUNT;
+                    break;
+                }
+                const uint32_t id = garnet_spv_read_u32(bytes, pos + 1u);
+                if (id == 0u || id >= bound) {
+                    status = GARNET_SPV_ERR_INVALID_ID;
+                    break;
+                }
+                types[id].opcode = op;
+                types[id].elem_type_id = garnet_spv_read_u32(bytes, pos + 2u);
+                break;
+            }
+            case GARNET_SPV_OP_TYPE_ARRAY: {
+                if (wc < 4u) {
+                    status = GARNET_SPV_ERR_BAD_WORD_COUNT;
+                    break;
+                }
+                const uint32_t id = garnet_spv_read_u32(bytes, pos + 1u);
+                if (id == 0u || id >= bound) {
+                    status = GARNET_SPV_ERR_INVALID_ID;
+                    break;
+                }
+                types[id].opcode = op;
+                types[id].elem_type_id = garnet_spv_read_u32(bytes, pos + 2u);
+                types[id].count = garnet_spv_read_u32(bytes, pos + 3u); /* length constant ID */
+                break;
+            }
+            case GARNET_SPV_OP_TYPE_STRUCT: {
+                if (wc < 2u) {
+                    status = GARNET_SPV_ERR_BAD_WORD_COUNT;
+                    break;
+                }
+                const uint32_t id = garnet_spv_read_u32(bytes, pos + 1u);
+                if (id == 0u || id >= bound) {
+                    status = GARNET_SPV_ERR_INVALID_ID;
+                    break;
+                }
+                types[id].opcode = op;
+                const uint32_t n = wc - 2u;
+                types[id].member_count = (n < GARNET_SPV_MAX_ARGS) ? n : GARNET_SPV_MAX_ARGS;
+                for (uint32_t i = 0u; i < types[id].member_count; ++i) {
+                    types[id].member_types[i] = garnet_spv_read_u32(bytes, pos + 2u + i);
+                }
+                break;
+            }
+            case GARNET_SPV_OP_TYPE_POINTER: {
+                if (wc < 4u) {
+                    status = GARNET_SPV_ERR_BAD_WORD_COUNT;
+                    break;
+                }
+                const uint32_t id = garnet_spv_read_u32(bytes, pos + 1u);
+                if (id == 0u || id >= bound) {
+                    status = GARNET_SPV_ERR_INVALID_ID;
+                    break;
+                }
+                types[id].opcode = op;
+                types[id].storage_class = garnet_spv_read_u32(bytes, pos + 2u);
+                types[id].elem_type_id = garnet_spv_read_u32(bytes, pos + 3u);
+                break;
+            }
+            case GARNET_SPV_OP_CONSTANT:
+            case GARNET_SPV_OP_SPEC_CONSTANT:
+            case GARNET_SPV_OP_SPEC_CONSTANT_TRUE:
+            case GARNET_SPV_OP_SPEC_CONSTANT_FALSE: {
+                if (wc < 3u) {
+                    status = GARNET_SPV_ERR_BAD_WORD_COUNT;
+                    break;
+                }
+                const uint32_t type_id = garnet_spv_read_u32(bytes, pos + 1u);
+                const uint32_t id = garnet_spv_read_u32(bytes, pos + 2u);
+                if (id == 0u || id >= bound || type_id == 0u || type_id >= bound) {
+                    status = GARNET_SPV_ERR_INVALID_ID;
+                    break;
+                }
+                uint32_t val = 0u;
+                if (op == GARNET_SPV_OP_SPEC_CONSTANT_TRUE) {
+                    val = 1u;
+                } else if (op == GARNET_SPV_OP_SPEC_CONSTANT_FALSE) {
+                    val = 0u;
+                } else if (wc >= 4u) {
+                    val = garnet_spv_read_u32(bytes, pos + 3u);
+                }
+                const_u32[id] = val;
+                has_const_u32[id] = true;
+                if (op != GARNET_SPV_OP_CONSTANT && vars[id].has_spec_id &&
+                    out->spec_const_count < GARNET_SPV_MAX_SPEC_CONSTANTS) {
+                    garnet_spv_spec_const *sc = &out->spec_consts[out->spec_const_count++];
+                    sc->id = id;
+                    sc->spec_id = vars[id].spec_id;
+                    sc->size_bytes = garnet_spv_type_size_bytes(types, bound, type_id, 0u);
+                    if (sc->size_bytes == 0u) sc->size_bytes = 4u;
+                    sc->default_value = val;
+                }
+                break;
+            }
+            case GARNET_SPV_OP_VARIABLE: {
+                if (wc < 4u) {
+                    status = GARNET_SPV_ERR_BAD_WORD_COUNT;
+                    break;
+                }
+                const uint32_t ptr_type = garnet_spv_read_u32(bytes, pos + 1u);
+                const uint32_t id = garnet_spv_read_u32(bytes, pos + 2u);
+                const uint32_t sc = garnet_spv_read_u32(bytes, pos + 3u);
+                if (id == 0u || id >= bound || ptr_type == 0u || ptr_type >= bound) {
+                    status = GARNET_SPV_ERR_INVALID_ID;
+                    break;
+                }
+                vars[id].present = true;
+                vars[id].type_id = ptr_type;
+                vars[id].storage_class = sc;
+                break;
+            }
+            default:
+                break;
+        }
+        pos += wc;
+    }
+
+    if (status == GARNET_SPV_OK && out->kernel_count == 0u) {
+        status = GARNET_SPV_ERR_NO_ENTRY_POINT;
+    }
+
+    /* Pass 3: synthesize reflected argument table for every compute entry point */
+    if (status == GARNET_SPV_OK) {
+        garnet_spv_arg collected[GARNET_SPV_MAX_ARGS];
+        uint32_t collected_count = 0u;
+        uint32_t max_push_end = 0u;
+        uint32_t desc_count = 0u;
+        uint32_t max_set = 0u;
+
+        for (uint32_t id = 1u; id < bound && status == GARNET_SPV_OK; ++id) {
+            if (!vars[id].present) continue;
+            const uint32_t sc = vars[id].storage_class;
+            const uint32_t ptr_id = vars[id].type_id;
+            const uint32_t pointee_id = (ptr_id < bound && types[ptr_id].opcode == GARNET_SPV_OP_TYPE_POINTER)
+                                            ? types[ptr_id].elem_type_id
+                                            : 0u;
+
+            if (sc == GARNET_SPV_STORAGE_STORAGE_BUFFER || sc == GARNET_SPV_STORAGE_UNIFORM ||
+                sc == GARNET_SPV_STORAGE_UNIFORM_CONSTANT) {
+                if (!vars[id].has_binding) continue;
+                const uint32_t dset = vars[id].has_set ? vars[id].descriptor_set : 0u;
+                const uint32_t dbind = vars[id].binding;
+
+                /* Reject duplicate (set, binding) pairs */
+                for (uint32_t j = 0u; j < collected_count; ++j) {
+                    if (collected[j].kind != GARNET_SPV_ARG_SCALAR &&
+                        collected[j].kind != GARNET_SPV_ARG_LOCAL_MEM &&
+                        collected[j].descriptor_set == dset && collected[j].binding == dbind) {
+                        status = GARNET_SPV_ERR_DUPLICATE_BINDING;
+                        break;
+                    }
+                }
+                if (status != GARNET_SPV_OK) break;
+                if (collected_count >= GARNET_SPV_MAX_ARGS) {
+                    status = GARNET_SPV_ERR_TOO_MANY_ARGS;
+                    break;
+                }
+
+                garnet_spv_arg *a = &collected[collected_count++];
+                memset(a, 0, sizeof(*a));
+                a->descriptor_set = dset;
+                a->binding = dbind;
+                a->size_bytes = (uint32_t)sizeof(void *);
+                memcpy(a->name, vars[id].name, sizeof(a->name));
+
+                if (sc == GARNET_SPV_STORAGE_UNIFORM_CONSTANT && pointee_id < bound) {
+                    if (types[pointee_id].opcode == GARNET_SPV_OP_TYPE_SAMPLER) {
+                        a->kind = GARNET_SPV_ARG_SAMPLER;
+                    } else {
+                        a->kind = GARNET_SPV_ARG_IMAGE;
+                    }
+                } else if (sc == GARNET_SPV_STORAGE_UNIFORM && pointee_id < bound &&
+                           !types[pointee_id].is_buffer_block) {
+                    a->kind = GARNET_SPV_ARG_UNIFORM_BUFFER;
+                } else {
+                    a->kind = GARNET_SPV_ARG_BUFFER;
+                }
+                desc_count++;
+                if (dset > max_set) max_set = dset;
+            } else if (sc == GARNET_SPV_STORAGE_PUSH_CONSTANT && pointee_id > 0u && pointee_id < bound &&
+                       types[pointee_id].opcode == GARNET_SPV_OP_TYPE_STRUCT) {
+                const garnet_spv_type_info *st = &types[pointee_id];
+                uint32_t running_off = 0u;
+                for (uint32_t m = 0u; m < st->member_count; ++m) {
+                    const uint32_t msz = garnet_spv_type_size_bytes(types, bound, st->member_types[m], 0u);
+                    if (msz == 0u) continue;
+                    const uint32_t off = st->member_has_offset[m] ? st->member_offsets[m] : running_off;
+                    if (off > UINT32_MAX - msz) {
+                        status = GARNET_SPV_ERR_OVERFLOW;
+                        break;
+                    }
+                    if (collected_count >= GARNET_SPV_MAX_ARGS) {
+                        status = GARNET_SPV_ERR_TOO_MANY_ARGS;
+                        break;
+                    }
+                    garnet_spv_arg *a = &collected[collected_count++];
+                    memset(a, 0, sizeof(*a));
+                    a->kind = GARNET_SPV_ARG_SCALAR;
+                    a->push_offset = off;
+                    a->size_bytes = msz;
+                    for (uint32_t mn = 0u; mn < member_name_count; ++mn) {
+                        if (member_names[mn].struct_id == pointee_id && member_names[mn].member_index == m) {
+                            memcpy(a->name, member_names[mn].name, sizeof(a->name));
+                            break;
+                        }
+                    }
+                    running_off = off + msz;
+                    if (running_off > max_push_end) max_push_end = running_off;
+                }
+            } else if (sc == GARNET_SPV_STORAGE_WORKGROUP) {
+                if (collected_count >= GARNET_SPV_MAX_ARGS) {
+                    status = GARNET_SPV_ERR_TOO_MANY_ARGS;
+                    break;
+                }
+                garnet_spv_arg *a = &collected[collected_count++];
+                memset(a, 0, sizeof(*a));
+                a->kind = GARNET_SPV_ARG_LOCAL_MEM;
+                memcpy(a->name, vars[id].name, sizeof(a->name));
+                if (pointee_id > 0u && pointee_id < bound && types[pointee_id].opcode == GARNET_SPV_OP_TYPE_ARRAY) {
+                    const uint32_t elem_sz =
+                        garnet_spv_type_size_bytes(types, bound, types[pointee_id].elem_type_id, 0u);
+                    const uint32_t len_id = types[pointee_id].count;
+                    if (len_id > 0u && len_id < bound) {
+                        if (vars[len_id].has_spec_id) {
+                            a->has_spec_id = true;
+                            a->spec_id = vars[len_id].spec_id;
+                        }
+                        if (has_const_u32[len_id] && elem_sz > 0u) {
+                            if (const_u32[len_id] > UINT32_MAX / elem_sz) {
+                                status = GARNET_SPV_ERR_OVERFLOW;
+                                break;
+                            }
+                            a->size_bytes = elem_sz * const_u32[len_id];
+                        }
+                    }
+                } else if (pointee_id > 0u && pointee_id < bound) {
+                    a->size_bytes = garnet_spv_type_size_bytes(types, bound, pointee_id, 0u);
+                }
+            }
+        }
+
+        if (status == GARNET_SPV_OK) {
+            /* Deterministic insertion sort: descriptors (set, binding), push scalars (offset), local mem */
+            for (uint32_t i = 1u; i < collected_count; ++i) {
+                garnet_spv_arg key = collected[i];
+                uint32_t j = i;
+                while (j > 0u && garnet_spv_arg_compare(&collected[j - 1u], &key) > 0) {
+                    collected[j] = collected[j - 1u];
+                    j--;
+                }
+                collected[j] = key;
+            }
+
+            /* Align push constant range up to 4 bytes per Vulkan spec */
+            if (max_push_end > UINT32_MAX - 3u) {
+                status = GARNET_SPV_ERR_OVERFLOW;
+            } else {
+                const uint32_t aligned_push = (max_push_end + 3u) & ~3u;
+                for (uint32_t k = 0u; k < out->kernel_count; ++k) {
+                    out->kernels[k].arg_count = collected_count;
+                    if (collected_count > 0u) {
+                        memcpy(out->kernels[k].args, collected, collected_count * sizeof(garnet_spv_arg));
+                    }
+                    out->kernels[k].push_constant_size = aligned_push;
+                    out->kernels[k].descriptor_count = desc_count;
+                    out->kernels[k].max_descriptor_set = max_set;
+                }
+            }
+        }
+    }
+
+    free(types);
+    free(vars);
+    free(const_u32);
+    free(has_const_u32);
+    free(member_names);
+    return status;
+}
+
+#endif /* GARNET_CL_SPV_PURE_H */

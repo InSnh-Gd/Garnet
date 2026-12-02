@@ -1,0 +1,108 @@
+#include "garnet_cl_internal.h"
+
+/* Khronos cl_khr_icd dispatch table matching exact Khronos cl_icd.h slot order. */
+const cl_icd_dispatch garnet_cl_icd_dispatch_table = {
+    /* OpenCL 1.0 */
+    .clGetPlatformIDs = (void *)&clGetPlatformIDs,
+    .clGetPlatformInfo = (void *)&clGetPlatformInfo,
+    .clGetDeviceIDs = (void *)&clGetDeviceIDs,
+    .clGetDeviceInfo = (void *)&clGetDeviceInfo,
+    .clCreateContext = (void *)&clCreateContext,
+    .clCreateContextFromType = (void *)&clCreateContextFromType,
+    .clRetainContext = (void *)&clRetainContext,
+    .clReleaseContext = (void *)&clReleaseContext,
+    .clGetContextInfo = (void *)&clGetContextInfo,
+    .clCreateCommandQueue = (void *)&clCreateCommandQueue,
+    .clRetainCommandQueue = (void *)&clRetainCommandQueue,
+    .clReleaseCommandQueue = (void *)&clReleaseCommandQueue,
+    .clGetCommandQueueInfo = (void *)&clGetCommandQueueInfo,
+    .clCreateBuffer = (void *)&clCreateBuffer,
+    .clRetainMemObject = (void *)&clRetainMemObject,
+    .clReleaseMemObject = (void *)&clReleaseMemObject,
+    .clGetSupportedImageFormats = (void *)&clGetSupportedImageFormats,
+    .clGetMemObjectInfo = (void *)&clGetMemObjectInfo,
+    .clGetImageInfo = (void *)&clGetImageInfo,
+    .clCreateSampler = (void *)&clCreateSampler,
+    .clRetainSampler = (void *)&clRetainSampler,
+    .clReleaseSampler = (void *)&clReleaseSampler,
+    .clGetSamplerInfo = (void *)&clGetSamplerInfo,
+    .clCreateProgramWithSource = (void *)&clCreateProgramWithSource,
+    .clCreateProgramWithBinary = (void *)&clCreateProgramWithBinary,
+    .clRetainProgram = (void *)&clRetainProgram,
+    .clReleaseProgram = (void *)&clReleaseProgram,
+    .clBuildProgram = (void *)&clBuildProgram,
+    .clUnloadCompiler = (void *)&clUnloadCompiler,
+    .clGetProgramInfo = (void *)&clGetProgramInfo,
+    .clGetProgramBuildInfo = (void *)&clGetProgramBuildInfo,
+    .clCreateKernel = (void *)&clCreateKernel,
+    .clCreateKernelsInProgram = (void *)&clCreateKernelsInProgram,
+    .clRetainKernel = (void *)&clRetainKernel,
+    .clReleaseKernel = (void *)&clReleaseKernel,
+    .clSetKernelArg = (void *)&clSetKernelArg,
+    .clGetKernelInfo = (void *)&clGetKernelInfo,
+    .clGetKernelWorkGroupInfo = (void *)&clGetKernelWorkGroupInfo,
+    .clWaitForEvents = (void *)&clWaitForEvents,
+    .clGetEventInfo = (void *)&clGetEventInfo,
+    .clRetainEvent = (void *)&clRetainEvent,
+    .clReleaseEvent = (void *)&clReleaseEvent,
+    .clGetEventProfilingInfo = (void *)&clGetEventProfilingInfo,
+    .clFlush = (void *)&clFlush,
+    .clFinish = (void *)&clFinish,
+    .clEnqueueReadBuffer = (void *)&clEnqueueReadBuffer,
+    .clEnqueueWriteBuffer = (void *)&clEnqueueWriteBuffer,
+    .clEnqueueCopyBuffer = (void *)&clEnqueueCopyBuffer,
+    .clEnqueueReadImage = (void *)&clEnqueueReadImage,
+    .clEnqueueWriteImage = (void *)&clEnqueueWriteImage,
+    .clEnqueueCopyImage = (void *)&clEnqueueCopyImage,
+    .clEnqueueMapBuffer = (void *)&clEnqueueMapBuffer,
+    .clEnqueueUnmapMemObject = (void *)&clEnqueueUnmapMemObject,
+    .clEnqueueNDRangeKernel = (void *)&clEnqueueNDRangeKernel,
+    .clEnqueueTask = (void *)&clEnqueueTask,
+    .clGetExtensionFunctionAddress = (void *)&clGetExtensionFunctionAddress,
+
+    /* OpenCL 1.1 */
+    .clSetEventCallback = (void *)&clSetEventCallback,
+    .clCreateSubBuffer = (void *)&clCreateSubBuffer,
+    .clSetMemObjectDestructorCallback = (void *)&clSetMemObjectDestructorCallback,
+    .clCreateUserEvent = (void *)&clCreateUserEvent,
+    .clSetUserEventStatus = (void *)&clSetUserEventStatus,
+    .clEnqueueReadBufferRect = (void *)&clEnqueueReadBufferRect,
+    .clEnqueueWriteBufferRect = (void *)&clEnqueueWriteBufferRect,
+    .clEnqueueCopyBufferRect = (void *)&clEnqueueCopyBufferRect,
+
+    /* OpenCL 1.2 */
+    .clRetainDevice = (void *)&clRetainDevice,
+    .clReleaseDevice = (void *)&clReleaseDevice,
+    .clCreateImage = (void *)&clCreateImage,
+    .clCompileProgram = (void *)&clCompileProgram,
+    .clLinkProgram = (void *)&clLinkProgram,
+    .clUnloadPlatformCompiler = (void *)&clUnloadPlatformCompiler,
+    .clGetKernelArgInfo = (void *)&clGetKernelArgInfo,
+    .clEnqueueFillBuffer = (void *)&clEnqueueFillBuffer,
+    .clEnqueueMigrateMemObjects = (void *)&clEnqueueMigrateMemObjects,
+    .clEnqueueMarkerWithWaitList = (void *)&clEnqueueMarkerWithWaitList,
+    .clEnqueueBarrierWithWaitList = (void *)&clEnqueueBarrierWithWaitList,
+    .clGetExtensionFunctionAddressForPlatform = (void *)&clGetExtensionFunctionAddressForPlatform,
+
+    /* OpenCL 2.0 */
+    .clCreateCommandQueueWithProperties = (void *)&clCreateCommandQueueWithProperties,
+    .clCreateSamplerWithProperties = (void *)&clCreateSamplerWithProperties,
+
+    /* cl_khr_sub_groups */
+    .clGetKernelSubGroupInfoKHR = (void *)&clGetKernelSubGroupInfo,
+
+    /* OpenCL 2.1 */
+    .clCloneKernel = (void *)&clCloneKernel,
+    .clCreateProgramWithIL = (void *)&clCreateProgramWithIL,
+    .clGetDeviceAndHostTimer = (void *)&clGetDeviceAndHostTimer,
+    .clGetHostTimer = (void *)&clGetHostTimer,
+    .clGetKernelSubGroupInfo = (void *)&clGetKernelSubGroupInfo,
+
+    /* OpenCL 2.2 */
+    .clSetProgramSpecializationConstant = (void *)&clSetProgramSpecializationConstant,
+
+    /* OpenCL 3.0 */
+    .clCreateBufferWithProperties = (void *)&clCreateBufferWithProperties,
+    .clCreateImageWithProperties = (void *)&clCreateImageWithProperties,
+    .clSetContextDestructorCallback = (void *)&clSetContextDestructorCallback,
+};

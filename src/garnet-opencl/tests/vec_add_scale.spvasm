@@ -1,0 +1,58 @@
+; SPIR-V compute shader used by Garnet OpenCL ICD offline verification.
+; Reflects 3 storage buffers (bindings 0..2), 2 push-constant scalars (count, scale),
+; 1 workgroup local array, and 1 specialization constant (SpecId 0).
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %vec_add_scale "vec_add_scale" %gl_GlobalInvocationID
+               OpExecutionMode %vec_add_scale LocalSize 64 1 1
+               OpName %vec_add_scale "vec_add_scale"
+               OpName %buf_a "src_a"
+               OpName %buf_b "src_b"
+               OpName %buf_c "dst"
+               OpName %pc_var "params"
+               OpMemberName %pc_struct 0 "count"
+               OpMemberName %pc_struct 1 "scale"
+               OpName %local_tile "tile"
+
+               OpDecorate %gl_GlobalInvocationID BuiltIn GlobalInvocationId
+               OpDecorate %arr_f32 ArrayStride 4
+               OpDecorate %buf_struct Block
+               OpMemberDecorate %buf_struct 0 Offset 0
+               OpDecorate %buf_a DescriptorSet 0
+               OpDecorate %buf_a Binding 0
+               OpDecorate %buf_b DescriptorSet 0
+               OpDecorate %buf_b Binding 1
+               OpDecorate %buf_c DescriptorSet 0
+               OpDecorate %buf_c Binding 2
+
+               OpDecorate %pc_struct Block
+               OpMemberDecorate %pc_struct 0 Offset 0
+               OpMemberDecorate %pc_struct 1 Offset 4
+               OpDecorate %tile_len SpecId 0
+
+       %void = OpTypeVoid
+    %fn_type = OpTypeFunction %void
+        %u32 = OpTypeInt 32 0
+        %f32 = OpTypeFloat 32
+      %v3u32 = OpTypeVector %u32 3
+    %p_in_v3 = OpTypePointer Input %v3u32
+    %arr_f32 = OpTypeRuntimeArray %f32
+ %buf_struct = OpTypeStruct %arr_f32
+  %p_ssbo_st = OpTypePointer StorageBuffer %buf_struct
+  %pc_struct = OpTypeStruct %u32 %f32
+    %p_pc_st = OpTypePointer PushConstant %pc_struct
+   %tile_len = OpSpecConstant %u32 64
+  %tile_type = OpTypeArray %f32 %tile_len
+  %p_wg_tile = OpTypePointer Workgroup %tile_type
+
+%gl_GlobalInvocationID = OpVariable %p_in_v3 Input
+      %buf_a = OpVariable %p_ssbo_st StorageBuffer
+      %buf_b = OpVariable %p_ssbo_st StorageBuffer
+      %buf_c = OpVariable %p_ssbo_st StorageBuffer
+     %pc_var = OpVariable %p_pc_st PushConstant
+ %local_tile = OpVariable %p_wg_tile Workgroup
+
+%vec_add_scale = OpFunction %void None %fn_type
+      %entry = OpLabel
+               OpReturn
+               OpFunctionEnd

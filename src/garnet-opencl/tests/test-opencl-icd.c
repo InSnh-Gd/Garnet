@@ -1,0 +1,621 @@
+#define _POSIX_C_SOURCE 200809L
+#include "garnet_cl_spv_pure.h"
+#include "garnet_cl_types.h"
+
+#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_cb_count = 0;
+static cl_int g_cb_last_status = 999;
+static int g_dtor_count = 0;
+
+static void on_event_cb(cl_event ev, cl_int status, void *user_data) {
+    (void)ev;
+    int *tag = (int *)user_data;
+    if (tag) *tag = 42;
+    g_cb_count++;
+    g_cb_last_status = status;
+}
+
+static void on_mem_dtor(cl_mem m, void *user_data) {
+    (void)m;
+    int *tag = (int *)user_data;
+    if (tag) (*tag)++;
+    g_dtor_count++;
+}
+
+static void on_ctx_dtor(cl_context c, void *user_data) {
+    (void)c;
+    int *tag = (int *)user_data;
+    if (tag) (*tag)++;
+}
+
+static uint8_t *read_file_all(const char *path, size_t *len_out) {
+    FILE *fp = fopen(path, "rb");
+    assert(fp != NULL);
+    assert(fseek(fp, 0, SEEK_END) == 0);
+    const long sz = ftell(fp);
+    assert(sz > 0);
+    assert(fseek(fp, 0, SEEK_SET) == 0);
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    assert(buf != NULL);
+    assert(fread(buf, 1u, (size_t)sz, fp) == (size_t)sz);
+    fclose(fp);
+    *len_out = (size_t)sz;
+    return buf;
+}
+
+/* 1. Platform/device enumeration, ICD dispatch table, dynamic properties */
+static void test_platform_and_device(cl_platform_id *plat_out, cl_device_id *dev_out) {
+    cl_uint nplat = 0u;
+    assert(clIcdGetPlatformIDsKHR(0u, NULL, NULL) == CL_INVALID_VALUE);
+    assert(clIcdGetPlatformIDsKHR(0u, NULL, &nplat) == CL_SUCCESS);
+    assert(nplat == 1u);
+
+    cl_platform_id plat = NULL;
+    assert(clIcdGetPlatformIDsKHR(1u, &plat, NULL) == CL_SUCCESS);
+    assert(plat != NULL);
+
+    /* Verify Khronos ICD dispatch table at offset 0 of every dispatchable handle */
+    const cl_icd_dispatch *const *disp_slot = (const cl_icd_dispatch *const *)plat;
+    assert(*disp_slot != NULL);
+    assert((*disp_slot)->clGetPlatformInfo == (void *)&clGetPlatformInfo);
+    assert((*disp_slot)->clCreateProgramWithIL == (void *)&clCreateProgramWithIL);
+    assert((*disp_slot)->clCreateBufferWithProperties == (void *)&clCreateBufferWithProperties);
+    assert((*disp_slot)->clGetExtensionFunctionAddressForPlatform == (void *)&clGetExtensionFunctionAddressForPlatform);
+
+    assert(clGetExtensionFunctionAddressForPlatform(plat, "clIcdGetPlatformIDsKHR") == (void *)&clIcdGetPlatformIDsKHR);
+    assert(clGetExtensionFunctionAddressForPlatform(plat, "clCreateProgramWithILKHR") == (void *)&clCreateProgramWithIL);
+    assert(clGetExtensionFunctionAddressForPlatform(plat, "clNoSuchExt") == NULL);
+
+    char buf[512];
+    size_t ret_sz = 0u;
+    assert(clGetPlatformInfo(plat, CL_PLATFORM_VERSION, sizeof(buf), buf, &ret_sz) == CL_SUCCESS);
+    assert(strstr(buf, "OpenCL 3.0") != NULL);
+    assert(clGetPlatformInfo(plat, CL_PLATFORM_EXTENSIONS, sizeof(buf), buf, NULL) == CL_SUCCESS);
+    assert(strstr(buf, "cl_khr_icd") != NULL);
+    assert(strstr(buf, "cl_khr_il_program") != NULL);
+    assert(clGetPlatformInfo(plat, CL_PLATFORM_ICD_SUFFIX_KHR, sizeof(buf), buf, NULL) == CL_SUCCESS);
+    assert(strcmp(buf, "GARNET") == 0);
+    assert(clGetPlatformInfo(plat, 0xFFFFu, sizeof(buf), buf, NULL) == CL_INVALID_VALUE);
+
+    cl_uint ndev = 0u;
+    assert(clGetDeviceIDs(plat, CL_DEVICE_TYPE_CPU, 0u, NULL, &ndev) == CL_DEVICE_NOT_FOUND);
+    assert(clGetDeviceIDs(plat, 0u, 0u, NULL, &ndev) == CL_INVALID_DEVICE_TYPE);
+    assert(clGetDeviceIDs(plat, CL_DEVICE_TYPE_GPU, 0u, NULL, &ndev) == CL_SUCCESS);
+    assert(ndev == 1u);
+
+    cl_device_id dev = NULL;
+    assert(clGetDeviceIDs(plat, CL_DEVICE_TYPE_GPU, 1u, &dev, NULL) == CL_SUCCESS);
+    assert(dev != NULL);
+
+    /* Dynamic device name & CU count propagated from mock Vulkan ICD (never hardcoded) */
+    const char *expected_name = getenv("GARNET_MOCK_VK_NAME");
+    assert(clGetDeviceInfo(dev, CL_DEVICE_NAME, sizeof(buf), buf, NULL) == CL_SUCCESS);
+    if (expected_name && expected_name[0]) {
+        assert(strcmp(buf, expected_name) == 0);
+    }
+
+    cl_uint cus = 0u;
+    assert(clGetDeviceInfo(dev, CL_DEVICE_MAX_COMPUTE_UNITS, sizeof(cus), &cus, NULL) == CL_SUCCESS);
+    const char *expected_cus = getenv("GARNET_MOCK_VK_CUS");
+    if (expected_cus && expected_cus[0]) {
+        assert(cus == (cl_uint)atoi(expected_cus));
+    }
+
+    cl_version dver = 0u;
+    assert(clGetDeviceInfo(dev, CL_DEVICE_NUMERIC_VERSION, sizeof(dver), &dver, NULL) == CL_SUCCESS);
+    assert(dver == CL_MAKE_VERSION(3, 0, 0));
+
+    assert(clGetDeviceInfo(dev, CL_DEVICE_EXTENSIONS, sizeof(buf), buf, NULL) == CL_SUCCESS);
+    assert(strstr(buf, "cl_khr_icd") != NULL);
+    assert(strstr(buf, "cl_khr_il_program") != NULL);
+    assert(strstr(buf, "cl_khr_fp16") != NULL);
+    assert(strstr(buf, "cl_khr_int64_base_atomics") != NULL);
+    assert(strstr(buf, "cl_khr_subgroups") != NULL);
+
+    assert(clGetDeviceInfo(dev, CL_DEVICE_IL_VERSION, sizeof(buf), buf, NULL) == CL_SUCCESS);
+    assert(strstr(buf, "SPIR-V") != NULL);
+
+    cl_ulong gmem = 0u, lmem = 0u;
+    assert(clGetDeviceInfo(dev, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(gmem), &gmem, NULL) == CL_SUCCESS);
+    assert(clGetDeviceInfo(dev, CL_DEVICE_LOCAL_MEM_SIZE, sizeof(lmem), &lmem, NULL) == CL_SUCCESS);
+    assert(gmem >= 1024ull * 1024ull * 1024ull);
+    assert(lmem >= 32768ull);
+    assert(clGetDeviceInfo(NULL, CL_DEVICE_NAME, sizeof(buf), buf, NULL) == CL_INVALID_DEVICE);
+
+    *plat_out = plat;
+    *dev_out = dev;
+    printf("[PASS] test_platform_and_device (%s, %u CUs)\n", expected_name ? expected_name : "default", cus);
+}
+
+/* 2. Context, command queue, event lifecycle & error handling */
+static void test_context_queue_events(cl_platform_id plat, cl_device_id dev) {
+    cl_int err = 0;
+    assert(clCreateContext(NULL, 0u, &dev, NULL, NULL, &err) == NULL && err == CL_INVALID_VALUE);
+    assert(clCreateContext(NULL, 1u, NULL, NULL, NULL, &err) == NULL && err == CL_INVALID_VALUE);
+
+    const cl_context_properties bad_props[] = { 0xDEAD, 1, 0 };
+    assert(clCreateContext(bad_props, 1u, &dev, NULL, NULL, &err) == NULL && err == CL_INVALID_PROPERTY);
+
+    const cl_context_properties props[] = { CL_CONTEXT_PLATFORM, (cl_context_properties)(intptr_t)plat, 0 };
+    cl_context ctx = clCreateContext(props, 1u, &dev, NULL, NULL, &err);
+    assert(ctx != NULL && err == CL_SUCCESS);
+
+    int ctx_dtor_hit = 0;
+    assert(clSetContextDestructorCallback(ctx, on_ctx_dtor, &ctx_dtor_hit) == CL_SUCCESS);
+
+    cl_uint rc = 0u;
+    assert(clRetainContext(ctx) == CL_SUCCESS);
+    assert(clGetContextInfo(ctx, CL_CONTEXT_REFERENCE_COUNT, sizeof(rc), &rc, NULL) == CL_SUCCESS && rc == 2u);
+    assert(clReleaseContext(ctx) == CL_SUCCESS);
+    assert(clGetContextInfo(ctx, CL_CONTEXT_REFERENCE_COUNT, sizeof(rc), &rc, NULL) == CL_SUCCESS && rc == 1u);
+
+    /* Queue creation: in-order, out-of-order + profiling, invalid props */
+    const cl_queue_properties bad_qprops[] = { CL_QUEUE_PROPERTIES, 0xFFFFu, 0u };
+    assert(clCreateCommandQueueWithProperties(ctx, dev, bad_qprops, &err) == NULL && err == CL_INVALID_QUEUE_PROPERTIES);
+
+    const cl_queue_properties qprops[] = {
+        CL_QUEUE_PROPERTIES, CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE | CL_QUEUE_PROFILING_ENABLE, 0u
+    };
+    cl_command_queue q = clCreateCommandQueueWithProperties(ctx, dev, qprops, &err);
+    assert(q != NULL && err == CL_SUCCESS);
+    assert(clRetainCommandQueue(q) == CL_SUCCESS);
+    assert(clGetCommandQueueInfo(q, CL_QUEUE_REFERENCE_COUNT, sizeof(rc), &rc, NULL) == CL_SUCCESS && rc == 2u);
+    assert(clReleaseCommandQueue(q) == CL_SUCCESS);
+
+    /* User events & callbacks */
+    cl_event uev = clCreateUserEvent(ctx, &err);
+    assert(uev != NULL && err == CL_SUCCESS);
+    int cb_tag = 0;
+    g_cb_count = 0;
+    assert(clSetEventCallback(uev, CL_COMPLETE, on_event_cb, &cb_tag) == CL_SUCCESS);
+    assert(g_cb_count == 0);
+    assert(clSetUserEventStatus(uev, CL_COMPLETE) == CL_SUCCESS);
+    assert(g_cb_count == 1 && cb_tag == 42 && g_cb_last_status == CL_COMPLETE);
+    assert(clSetUserEventStatus(uev, CL_COMPLETE) == CL_INVALID_OPERATION);
+    assert(clWaitForEvents(1u, &uev) == CL_SUCCESS);
+
+    /* Callback on already-completed event fires immediately */
+    assert(clSetEventCallback(uev, CL_COMPLETE, on_event_cb, &cb_tag) == CL_SUCCESS);
+    assert(g_cb_count == 2);
+
+    /* Marker & barrier with wait list */
+    cl_event mev = NULL;
+    assert(clEnqueueMarkerWithWaitList(q, 1u, &uev, &mev) == CL_SUCCESS && mev != NULL);
+    assert(clEnqueueBarrierWithWaitList(q, 1u, &mev, NULL) == CL_SUCCESS);
+    assert(clFlush(q) == CL_SUCCESS);
+    assert(clFinish(q) == CL_SUCCESS);
+
+    /* Failed user event propagates CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST */
+    cl_event fail_ev = clCreateUserEvent(ctx, &err);
+    assert(fail_ev != NULL && err == CL_SUCCESS);
+    assert(clSetUserEventStatus(fail_ev, -1) == CL_SUCCESS);
+    assert(clWaitForEvents(1u, &fail_ev) == CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST);
+    assert(clEnqueueMarkerWithWaitList(q, 1u, &fail_ev, NULL) == CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST);
+
+    assert(clReleaseEvent(fail_ev) == CL_SUCCESS);
+    assert(clReleaseEvent(mev) == CL_SUCCESS);
+    assert(clReleaseEvent(uev) == CL_SUCCESS);
+    assert(clReleaseCommandQueue(q) == CL_SUCCESS);
+    assert(clReleaseContext(ctx) == CL_SUCCESS);
+    assert(ctx_dtor_hit == 1);
+    printf("[PASS] test_context_queue_events\n");
+}
+
+/* 3. Buffers, sub-buffers, images, map/unmap, fill/copy, bounds/overflow checks */
+static void test_memory_objects(cl_platform_id plat, cl_device_id dev) {
+    cl_int err = 0;
+    const cl_context_properties props[] = { CL_CONTEXT_PLATFORM, (cl_context_properties)(intptr_t)plat, 0 };
+    cl_context ctx = clCreateContext(props, 1u, &dev, NULL, NULL, &err);
+    assert(ctx != NULL);
+    cl_command_queue q = clCreateCommandQueue(ctx, dev, CL_QUEUE_PROFILING_ENABLE, &err);
+    assert(q != NULL);
+
+    /* Negative buffer creation checks */
+    assert(clCreateBuffer(ctx, CL_MEM_READ_WRITE, 0u, NULL, &err) == NULL && err == CL_INVALID_BUFFER_SIZE);
+    assert(clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_WRITE_ONLY, 64u, NULL, &err) == NULL &&
+           err == CL_INVALID_VALUE);
+    assert(clCreateBuffer(ctx, CL_MEM_COPY_HOST_PTR, 64u, NULL, &err) == NULL && err == CL_INVALID_HOST_PTR);
+    uint8_t host_init[512];
+    for (size_t i = 0u; i < sizeof(host_init); ++i) host_init[i] = (uint8_t)(i & 0xFFu);
+    assert(clCreateBuffer(ctx, CL_MEM_READ_WRITE, 64u, host_init, &err) == NULL && err == CL_INVALID_HOST_PTR);
+
+    /* COPY_HOST_PTR + read/write/copy/fill roundtrip */
+    cl_mem buf_a = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, sizeof(host_init), host_init, &err);
+    assert(buf_a != NULL && err == CL_SUCCESS);
+    int dtor_tag = 0;
+    assert(clSetMemObjectDestructorCallback(buf_a, on_mem_dtor, &dtor_tag) == CL_SUCCESS);
+
+    uint8_t readback[512];
+    memset(readback, 0, sizeof(readback));
+    assert(clEnqueueReadBuffer(q, buf_a, CL_TRUE, 0u, sizeof(readback), readback, 0u, NULL, NULL) == CL_SUCCESS);
+    assert(memcmp(host_init, readback, sizeof(host_init)) == 0);
+
+    /* Bounds & overflow rejections */
+    assert(clEnqueueReadBuffer(q, buf_a, CL_TRUE, sizeof(host_init), 1u, readback, 0u, NULL, NULL) == CL_INVALID_VALUE);
+    assert(clEnqueueReadBuffer(q, buf_a, CL_TRUE, SIZE_MAX - 8u, 16u, readback, 0u, NULL, NULL) == CL_INVALID_VALUE);
+
+    /* Copy + overlap rejection */
+    cl_mem buf_b = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, sizeof(host_init), NULL, &err);
+    assert(buf_b != NULL && err == CL_SUCCESS);
+    assert(clEnqueueCopyBuffer(q, buf_a, buf_b, 0u, 0u, sizeof(host_init), 0u, NULL, NULL) == CL_SUCCESS);
+    assert(clEnqueueCopyBuffer(q, buf_a, buf_a, 16u, 32u, 64u, 0u, NULL, NULL) == CL_MEM_COPY_OVERLAP);
+    memset(readback, 0, sizeof(readback));
+    assert(clEnqueueReadBuffer(q, buf_b, CL_TRUE, 0u, sizeof(readback), readback, 0u, NULL, NULL) == CL_SUCCESS);
+    assert(memcmp(host_init, readback, sizeof(host_init)) == 0);
+
+    /* Fill buffer (4-byte and 16-byte patterns) */
+    const uint32_t pat4 = 0xDEADBEEFu;
+    assert(clEnqueueFillBuffer(q, buf_b, &pat4, sizeof(pat4), 0u, 128u, 0u, NULL, NULL) == CL_SUCCESS);
+    uint32_t words[32];
+    assert(clEnqueueReadBuffer(q, buf_b, CL_TRUE, 0u, sizeof(words), words, 0u, NULL, NULL) == CL_SUCCESS);
+    for (size_t i = 0u; i < 32u; ++i) assert(words[i] == pat4);
+
+    /* Map & unmap with USE_HOST_PTR */
+    uint8_t use_host[256];
+    memset(use_host, 0x33, sizeof(use_host));
+    cl_mem buf_u = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_USE_HOST_PTR, sizeof(use_host), use_host, &err);
+    assert(buf_u != NULL && err == CL_SUCCESS);
+    void *mapped = clEnqueueMapBuffer(q, buf_u, CL_TRUE, CL_MAP_READ | CL_MAP_WRITE, 0u, sizeof(use_host), 0u, NULL,
+                                      NULL, &err);
+    assert(mapped == use_host && err == CL_SUCCESS);
+    cl_uint map_cnt = 0u;
+    assert(clGetMemObjectInfo(buf_u, CL_MEM_MAP_COUNT, sizeof(map_cnt), &map_cnt, NULL) == CL_SUCCESS && map_cnt == 1u);
+    ((uint8_t *)mapped)[17] = 0x99u;
+    assert(clEnqueueUnmapMemObject(q, buf_u, mapped, 0u, NULL, NULL) == CL_SUCCESS);
+    assert(clEnqueueUnmapMemObject(q, buf_u, mapped, 0u, NULL, NULL) == CL_INVALID_VALUE);
+    uint8_t check_u[256];
+    assert(clEnqueueReadBuffer(q, buf_u, CL_TRUE, 0u, sizeof(check_u), check_u, 0u, NULL, NULL) == CL_SUCCESS);
+    assert(check_u[17] == 0x99u);
+
+    /* Sub-buffer creation, alignment, bounds/overflow & nested rejection */
+    cl_buffer_region bad_align = { 4u, 64u };
+    assert(clCreateSubBuffer(buf_a, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &bad_align, &err) == NULL &&
+           err == CL_MISALIGNED_SUB_BUFFER_OFFSET);
+    cl_buffer_region bad_ovf = { SIZE_MAX - 127u, 256u };
+    assert(clCreateSubBuffer(buf_a, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &bad_ovf, &err) == NULL &&
+           err == CL_INVALID_VALUE);
+
+    cl_buffer_region sub_reg = { 256u, 256u };
+    cl_mem sub = clCreateSubBuffer(buf_a, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &sub_reg, &err);
+    assert(sub != NULL && err == CL_SUCCESS);
+    assert(clCreateSubBuffer(sub, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &sub_reg, &err) == NULL &&
+           err == CL_INVALID_MEM_OBJECT);
+    uint8_t sub_out[256];
+    assert(clEnqueueReadBuffer(q, sub, CL_TRUE, 0u, sizeof(sub_out), sub_out, 0u, NULL, NULL) == CL_SUCCESS);
+    assert(memcmp(sub_out, host_init + 256u, 256u) == 0);
+
+    /* 2D & 3D images */
+    cl_uint nfmt = 0u;
+    assert(clGetSupportedImageFormats(ctx, CL_MEM_READ_WRITE, CL_MEM_OBJECT_IMAGE2D, 0u, NULL, &nfmt) == CL_SUCCESS);
+    assert(nfmt > 0u);
+
+    const cl_image_format rgba8 = { CL_RGBA, CL_UNORM_INT8 };
+    cl_image_desc desc2d;
+    memset(&desc2d, 0, sizeof(desc2d));
+    desc2d.image_type = CL_MEM_OBJECT_IMAGE2D;
+    desc2d.image_width = 8u;
+    desc2d.image_height = 4u;
+    uint8_t img_src[8u * 4u * 4u];
+    for (size_t i = 0u; i < sizeof(img_src); ++i) img_src[i] = (uint8_t)((i * 7u) & 0xFFu);
+    cl_mem img1 = clCreateImage(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, &rgba8, &desc2d, img_src, &err);
+    assert(img1 != NULL && err == CL_SUCCESS);
+    cl_mem img2 = clCreateImage(ctx, CL_MEM_READ_WRITE, &rgba8, &desc2d, NULL, &err);
+    assert(img2 != NULL && err == CL_SUCCESS);
+
+    const size_t origin[3] = { 0u, 0u, 0u };
+    const size_t region[3] = { 8u, 4u, 1u };
+    assert(clEnqueueCopyImage(q, img1, img2, origin, origin, region, 0u, NULL, NULL) == CL_SUCCESS);
+    uint8_t img_dst[sizeof(img_src)];
+    memset(img_dst, 0, sizeof(img_dst));
+    assert(clEnqueueReadImage(q, img2, CL_TRUE, origin, region, 0u, 0u, img_dst, 0u, NULL, NULL) == CL_SUCCESS);
+    assert(memcmp(img_src, img_dst, sizeof(img_src)) == 0);
+
+    /* 3D image creation */
+    cl_image_desc desc3d;
+    memset(&desc3d, 0, sizeof(desc3d));
+    desc3d.image_type = CL_MEM_OBJECT_IMAGE3D;
+    desc3d.image_width = 4u;
+    desc3d.image_height = 4u;
+    desc3d.image_depth = 2u;
+    cl_mem img3d = clCreateImage(ctx, CL_MEM_READ_WRITE, &rgba8, &desc3d, NULL, &err);
+    assert(img3d != NULL && err == CL_SUCCESS);
+    size_t img_d = 0u;
+    assert(clGetImageInfo(img3d, CL_IMAGE_DEPTH, sizeof(img_d), &img_d, NULL) == CL_SUCCESS && img_d == 2u);
+
+    /* 1D image write/read roundtrip */
+    cl_image_desc desc1d;
+    memset(&desc1d, 0, sizeof(desc1d));
+    desc1d.image_type = CL_MEM_OBJECT_IMAGE1D;
+    desc1d.image_width = 16u;
+    cl_mem img1d = clCreateImage(ctx, CL_MEM_READ_WRITE, &rgba8, &desc1d, NULL, &err);
+    assert(img1d != NULL && err == CL_SUCCESS);
+    uint8_t row1d_in[16u * 4u], row1d_out[16u * 4u];
+    for (size_t i = 0u; i < sizeof(row1d_in); ++i) row1d_in[i] = (uint8_t)(0xA0u + (i & 0x3Fu));
+    const size_t reg1d[3] = { 16u, 1u, 1u };
+    assert(clEnqueueWriteImage(q, img1d, CL_TRUE, origin, reg1d, 0u, 0u, row1d_in, 0u, NULL, NULL) == CL_SUCCESS);
+    assert(clEnqueueReadImage(q, img1d, CL_TRUE, origin, reg1d, 0u, 0u, row1d_out, 0u, NULL, NULL) == CL_SUCCESS);
+    assert(memcmp(row1d_in, row1d_out, sizeof(row1d_in)) == 0);
+
+    /* Buffer rect write/read roundtrip */
+    uint8_t rect_in[64], rect_out[64];
+    for (size_t i = 0u; i < sizeof(rect_in); ++i) rect_in[i] = (uint8_t)(i ^ 0x5Au);
+    memset(rect_out, 0, sizeof(rect_out));
+    const size_t r_orig[3] = { 0u, 0u, 0u };
+    const size_t r_reg[3] = { 16u, 4u, 1u };
+    assert(clEnqueueWriteBufferRect(q, buf_b, CL_TRUE, r_orig, r_orig, r_reg, 16u, 0u, 16u, 0u, rect_in, 0u, NULL,
+                                    NULL) == CL_SUCCESS);
+    assert(clEnqueueReadBufferRect(q, buf_b, CL_TRUE, r_orig, r_orig, r_reg, 16u, 0u, 16u, 0u, rect_out, 0u, NULL,
+                                   NULL) == CL_SUCCESS);
+    assert(memcmp(rect_in, rect_out, sizeof(rect_in)) == 0);
+
+    /* Sampler */
+    cl_sampler samp = clCreateSampler(ctx, CL_TRUE, CL_ADDRESS_CLAMP_TO_EDGE, CL_FILTER_LINEAR, &err);
+    assert(samp != NULL && err == CL_SUCCESS);
+    assert(clReleaseSampler(samp) == CL_SUCCESS);
+
+    assert(clReleaseMemObject(img1d) == CL_SUCCESS);
+    assert(clReleaseMemObject(img3d) == CL_SUCCESS);
+    assert(clReleaseMemObject(img2) == CL_SUCCESS);
+    assert(clReleaseMemObject(img1) == CL_SUCCESS);
+    assert(clReleaseMemObject(sub) == CL_SUCCESS);
+    assert(clReleaseMemObject(buf_u) == CL_SUCCESS);
+    assert(clReleaseMemObject(buf_b) == CL_SUCCESS);
+    assert(clReleaseMemObject(buf_a) == CL_SUCCESS);
+    assert(dtor_tag == 1);
+    assert(clReleaseCommandQueue(q) == CL_SUCCESS);
+    assert(clReleaseContext(ctx) == CL_SUCCESS);
+    printf("[PASS] test_memory_objects\n");
+}
+
+/* 4. Pure-C SPIR-V reflection & fuzz/corruption resilience */
+static void test_spv_reflection_and_fuzz(const uint8_t *spv_bytes, size_t spv_len) {
+    garnet_spv_module mod;
+    assert(garnet_spv_parse(spv_bytes, spv_len, &mod) == GARNET_SPV_OK);
+    assert(mod.kernel_count == 1u);
+    const garnet_spv_kernel *k = &mod.kernels[0];
+    assert(strcmp(k->name, "vec_add_scale") == 0);
+    assert(k->has_local_size && k->local_size[0] == 64u && k->local_size[1] == 1u && k->local_size[2] == 1u);
+    /* 3 storage buffers + 2 push-constant scalars + 1 workgroup local array = 6 args */
+    assert(k->arg_count == 6u);
+    assert(k->args[0].kind == GARNET_SPV_ARG_BUFFER && k->args[0].binding == 0u);
+    assert(k->args[1].kind == GARNET_SPV_ARG_BUFFER && k->args[1].binding == 1u);
+    assert(k->args[2].kind == GARNET_SPV_ARG_BUFFER && k->args[2].binding == 2u);
+    assert(k->args[3].kind == GARNET_SPV_ARG_SCALAR && k->args[3].push_offset == 0u && k->args[3].size_bytes == 4u);
+    assert(k->args[4].kind == GARNET_SPV_ARG_SCALAR && k->args[4].push_offset == 4u && k->args[4].size_bytes == 4u);
+    assert(k->args[5].kind == GARNET_SPV_ARG_LOCAL_MEM && k->args[5].has_spec_id && k->args[5].spec_id == 0u);
+    assert(k->push_constant_size == 8u);
+    assert(mod.spec_const_count == 1u && mod.spec_consts[0].spec_id == 0u);
+
+    /* Explicit malformed cases */
+    assert(garnet_spv_parse(NULL, 20u, &mod) == GARNET_SPV_ERR_NULL_INPUT);
+    assert(garnet_spv_parse(spv_bytes, 16u, &mod) == GARNET_SPV_ERR_TRUNCATED);
+    assert(garnet_spv_parse(spv_bytes, 22u, &mod) == GARNET_SPV_ERR_BAD_ALIGNMENT);
+
+    uint32_t bad_magic[6] = { 0x12345678u, 0x00010500u, 0u, 8u, 0u, 0x00010000u };
+    assert(garnet_spv_parse(bad_magic, sizeof(bad_magic), &mod) == GARNET_SPV_ERR_BAD_MAGIC);
+
+    uint32_t zero_wc[6] = { GARNET_SPV_MAGIC, 0x00010500u, 0u, 8u, 0u, 0x00000000u };
+    assert(garnet_spv_parse(zero_wc, sizeof(zero_wc), &mod) == GARNET_SPV_ERR_BAD_WORD_COUNT);
+
+    uint32_t ovf_wc[6] = { GARNET_SPV_MAGIC, 0x00010500u, 0u, 8u, 0u, 0xFFFF000Fu };
+    assert(garnet_spv_parse(ovf_wc, sizeof(ovf_wc), &mod) == GARNET_SPV_ERR_BAD_WORD_COUNT);
+
+    uint32_t no_ep[5] = { GARNET_SPV_MAGIC, 0x00010500u, 0u, 8u, 0u };
+    assert(garnet_spv_parse(no_ep, sizeof(no_ep), &mod) == GARNET_SPV_ERR_NO_ENTRY_POINT);
+
+    /* Deterministic PRNG fuzz loop: 512 mutated SPIR-V blobs must never crash under ASan+UBSan */
+    uint8_t *mut = (uint8_t *)malloc(spv_len);
+    assert(mut != NULL);
+    uint32_t rng = 0xC0FFEE11u;
+    for (int iter = 0; iter < 512; ++iter) {
+        memcpy(mut, spv_bytes, spv_len);
+        const int flips = 1 + (iter % 8);
+        for (int f = 0; f < flips; ++f) {
+            rng = rng * 1664525u + 1013904223u;
+            const size_t idx = rng % spv_len;
+            rng = rng * 1664525u + 1013904223u;
+            mut[idx] ^= (uint8_t)(rng >> 24u);
+        }
+        const size_t cut_len = (iter % 7 == 0) ? (rng % spv_len) : spv_len;
+        (void)garnet_spv_parse(mut, cut_len, &mod);
+    }
+    free(mut);
+    printf("[PASS] test_spv_reflection_and_fuzz (512 fuzz mutations clean)\n");
+}
+
+/* 5. End-to-end SPIR-V program -> kernel -> dispatch -> profiling timestamps -> verified data */
+static void test_end_to_end_dispatch(cl_platform_id plat, cl_device_id dev, const uint8_t *spv_bytes, size_t spv_len) {
+    cl_int err = 0;
+    const cl_context_properties props[] = { CL_CONTEXT_PLATFORM, (cl_context_properties)(intptr_t)plat, 0 };
+    cl_context ctx = clCreateContext(props, 1u, &dev, NULL, NULL, &err);
+    assert(ctx != NULL);
+    cl_command_queue q = clCreateCommandQueue(ctx, dev, CL_QUEUE_PROFILING_ENABLE, &err);
+    assert(q != NULL);
+
+    /* Malformed SPIR-V fails closed in clCreateProgramWithIL */
+    const uint32_t bad_il[6] = { 0xBAD0BEEFu, 0u, 0u, 1u, 0u, 0u };
+    assert(clCreateProgramWithIL(ctx, bad_il, sizeof(bad_il), &err) == NULL && err == CL_INVALID_VALUE);
+
+    cl_program prog = clCreateProgramWithIL(ctx, spv_bytes, spv_len, &err);
+    assert(prog != NULL && err == CL_SUCCESS);
+
+    const uint32_t tile_spec = 128u;
+    assert(clSetProgramSpecializationConstant(prog, 99u, sizeof(tile_spec), &tile_spec) == CL_INVALID_SPEC_ID);
+    assert(clSetProgramSpecializationConstant(prog, 0u, sizeof(tile_spec), &tile_spec) == CL_SUCCESS);
+
+    assert(clBuildProgram(prog, 1u, &dev, "", NULL, NULL) == CL_SUCCESS);
+
+    cl_build_status bstat = CL_BUILD_NONE;
+    assert(clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_STATUS, sizeof(bstat), &bstat, NULL) == CL_SUCCESS);
+    assert(bstat == CL_BUILD_SUCCESS);
+
+    assert(clCreateKernel(prog, "nonexistent", &err) == NULL && err == CL_INVALID_KERNEL_NAME);
+    cl_kernel kern = clCreateKernel(prog, "vec_add_scale", &err);
+    assert(kern != NULL && err == CL_SUCCESS);
+
+    cl_uint nargs = 0u;
+    assert(clGetKernelInfo(kern, CL_KERNEL_NUM_ARGS, sizeof(nargs), &nargs, NULL) == CL_SUCCESS && nargs == 6u);
+    cl_kernel_arg_address_qualifier aq = 0u;
+    assert(clGetKernelArgInfo(kern, 0u, CL_KERNEL_ARG_ADDRESS_QUALIFIER, sizeof(aq), &aq, NULL) == CL_SUCCESS &&
+           aq == CL_KERNEL_ARG_ADDRESS_GLOBAL);
+    assert(clGetKernelArgInfo(kern, 5u, CL_KERNEL_ARG_ADDRESS_QUALIFIER, sizeof(aq), &aq, NULL) == CL_SUCCESS &&
+           aq == CL_KERNEL_ARG_ADDRESS_LOCAL);
+    size_t cwg[3] = { 0u, 0u, 0u };
+    assert(clGetKernelWorkGroupInfo(kern, dev, CL_KERNEL_COMPILE_WORK_GROUP_SIZE, sizeof(cwg), cwg, NULL) ==
+           CL_SUCCESS);
+    assert(cwg[0] == 64u && cwg[1] == 1u && cwg[2] == 1u);
+    char knames[128];
+    assert(clGetProgramInfo(prog, CL_PROGRAM_KERNEL_NAMES, sizeof(knames), knames, NULL) == CL_SUCCESS);
+    assert(strcmp(knames, "vec_add_scale") == 0);
+
+    const size_t n = 256u;
+    float a[256], b[256], c[256];
+    for (size_t i = 0u; i < n; ++i) {
+        a[i] = (float)i * 1.5f;
+        b[i] = (float)(n - i) * 0.25f;
+        c[i] = -1.0f;
+    }
+
+    cl_mem ma = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(a), a, &err);
+    cl_mem mb = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(b), b, &err);
+    cl_mem mc = clCreateBuffer(ctx, CL_MEM_WRITE_ONLY, sizeof(c), NULL, &err);
+    assert(ma && mb && mc);
+
+    const uint32_t count_arg = (uint32_t)n;
+    const float scale_arg = 2.5f;
+
+    /* Dispatch before setting all args must fail closed */
+    const size_t gws = n;
+    const size_t lws = 64u;
+    assert(clEnqueueNDRangeKernel(q, kern, 1u, NULL, &gws, &lws, 0u, NULL, NULL) == CL_INVALID_KERNEL_ARGS);
+
+    /* Arg validation negative tests */
+    assert(clSetKernelArg(kern, 3u, 2u, &count_arg) == CL_INVALID_ARG_SIZE);
+    assert(clSetKernelArg(kern, 5u, 256u, &count_arg) == CL_INVALID_ARG_VALUE);
+    assert(clSetKernelArg(kern, 5u, 0u, NULL) == CL_INVALID_ARG_SIZE);
+    assert(clSetKernelArg(kern, 99u, sizeof(cl_mem), &ma) == CL_INVALID_ARG_INDEX);
+
+    assert(clSetKernelArg(kern, 0u, sizeof(cl_mem), &ma) == CL_SUCCESS);
+    assert(clSetKernelArg(kern, 1u, sizeof(cl_mem), &mb) == CL_SUCCESS);
+    assert(clSetKernelArg(kern, 2u, sizeof(cl_mem), &mc) == CL_SUCCESS);
+    assert(clSetKernelArg(kern, 3u, sizeof(count_arg), &count_arg) == CL_SUCCESS);
+    assert(clSetKernelArg(kern, 4u, sizeof(scale_arg), &scale_arg) == CL_SUCCESS);
+    assert(clSetKernelArg(kern, 5u, 256u, NULL) == CL_SUCCESS);
+
+    /* Work-dim / work-group-size negative tests */
+    assert(clEnqueueNDRangeKernel(q, kern, 0u, NULL, &gws, &lws, 0u, NULL, NULL) == CL_INVALID_WORK_DIMENSION);
+    assert(clEnqueueNDRangeKernel(q, kern, 4u, NULL, &gws, &lws, 0u, NULL, NULL) == CL_INVALID_WORK_DIMENSION);
+    const size_t bad_lws = 4096u;
+    assert(clEnqueueNDRangeKernel(q, kern, 1u, NULL, &gws, &bad_lws, 0u, NULL, NULL) == CL_INVALID_WORK_ITEM_SIZE);
+
+    /* Execute kernel with profiling event */
+    cl_event ev = NULL;
+    const size_t offset = 0u;
+    assert(clEnqueueNDRangeKernel(q, kern, 1u, &offset, &gws, &lws, 0u, NULL, &ev) == CL_SUCCESS);
+    assert(ev != NULL);
+    assert(clFinish(q) == CL_SUCCESS);
+
+    /* Verify Vulkan timestamp-backed profiling info */
+    cl_ulong ts_q = 0u, ts_sub = 0u, ts_start = 0u, ts_end = 0u;
+    assert(clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_QUEUED, sizeof(ts_q), &ts_q, NULL) == CL_SUCCESS);
+    assert(clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_SUBMIT, sizeof(ts_sub), &ts_sub, NULL) == CL_SUCCESS);
+    assert(clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START, sizeof(ts_start), &ts_start, NULL) == CL_SUCCESS);
+    assert(clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_END, sizeof(ts_end), &ts_end, NULL) == CL_SUCCESS);
+    assert(ts_q <= ts_sub);
+    assert(ts_start > 0u && ts_end > ts_start);
+
+    /* Read back and verify computed vector results */
+    assert(clEnqueueReadBuffer(q, mc, CL_TRUE, 0u, sizeof(c), c, 1u, &ev, NULL) == CL_SUCCESS);
+    for (size_t i = 0u; i < n; ++i) {
+        const float expected = (a[i] + b[i]) * scale_arg;
+        assert(fabsf(c[i] - expected) < 1e-4f);
+    }
+
+    /* Also test cloned kernel with NULL local_work_size & 2D dispatch */
+    cl_kernel clone = clCloneKernel(kern, &err);
+    assert(clone != NULL && err == CL_SUCCESS);
+    const size_t gws2[2] = { 16u, 16u };
+    assert(clEnqueueNDRangeKernel(q, clone, 2u, NULL, gws2, NULL, 0u, NULL, NULL) == CL_SUCCESS);
+
+    size_t sg_max = 0u;
+    assert(clGetKernelSubGroupInfo(kern, dev, CL_KERNEL_MAX_SUB_GROUP_SIZE_FOR_NDRANGE, sizeof(lws), &lws,
+                                   sizeof(sg_max), &sg_max, NULL) == CL_SUCCESS);
+    assert(sg_max == 32u);
+
+    assert(clReleaseKernel(clone) == CL_SUCCESS);
+    assert(clReleaseEvent(ev) == CL_SUCCESS);
+    assert(clReleaseMemObject(mc) == CL_SUCCESS);
+    assert(clReleaseMemObject(mb) == CL_SUCCESS);
+    assert(clReleaseMemObject(ma) == CL_SUCCESS);
+    assert(clReleaseKernel(kern) == CL_SUCCESS);
+    assert(clReleaseProgram(prog) == CL_SUCCESS);
+    assert(clReleaseCommandQueue(q) == CL_SUCCESS);
+    assert(clReleaseContext(ctx) == CL_SUCCESS);
+    printf("[PASS] test_end_to_end_dispatch (gpu_delta_ns=%llu)\n", (unsigned long long)(ts_end - ts_start));
+}
+
+/* 6. Optional clCreateProgramWithSource & external clspv compiler hook */
+static void test_source_compiler_hook(cl_platform_id plat, cl_device_id dev, const char *mock_clspv_path) {
+    cl_int err = 0;
+    const cl_context_properties props[] = { CL_CONTEXT_PLATFORM, (cl_context_properties)(intptr_t)plat, 0 };
+    cl_context ctx = clCreateContext(props, 1u, &dev, NULL, NULL, &err);
+    assert(ctx != NULL);
+
+    const char *src = "__kernel void vec_add_scale(__global float *a, __global float *b, __global float *c) {}";
+    cl_program prog = clCreateProgramWithSource(ctx, 1u, &src, NULL, &err);
+    assert(prog != NULL && err == CL_SUCCESS);
+
+    /* Reject shell metacharacters in build options unconditionally */
+    assert(clBuildProgram(prog, 1u, &dev, "-DTEST=1; rm -rf /", NULL, NULL) == CL_INVALID_BUILD_OPTIONS);
+    assert(clBuildProgram(prog, 1u, &dev, "$(id)", NULL, NULL) == CL_INVALID_BUILD_OPTIONS);
+    assert(clBuildProgram(prog, 1u, &dev, "-I../../etc", NULL, NULL) == CL_INVALID_BUILD_OPTIONS);
+
+    /* Unavailable compiler fails closed with CL_COMPILER_NOT_AVAILABLE + build log */
+    setenv("GARNET_OPENCL_CLSPV", "/nonexistent/clspv", 1);
+    assert(clBuildProgram(prog, 1u, &dev, "-cl-std=CL3.0 -DGAIN=2", NULL, NULL) == CL_COMPILER_NOT_AVAILABLE);
+    char log[512];
+    assert(clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_LOG, sizeof(log), log, NULL) == CL_SUCCESS);
+    assert(strstr(log, "clspv") != NULL);
+
+    /* Valid external clspv script succeeds cleanly with whitelisted flags */
+    setenv("GARNET_OPENCL_CLSPV", mock_clspv_path, 1);
+    assert(clBuildProgram(prog, 1u, &dev, "-cl-std=CL3.0 -cl-mad-enable -DFACTOR=2", NULL, NULL) == CL_SUCCESS);
+    cl_kernel k = clCreateKernel(prog, "vec_add_scale", &err);
+    assert(k != NULL && err == CL_SUCCESS);
+    assert(clReleaseKernel(k) == CL_SUCCESS);
+
+    unsetenv("GARNET_OPENCL_CLSPV");
+    assert(clReleaseProgram(prog) == CL_SUCCESS);
+    assert(clReleaseContext(ctx) == CL_SUCCESS);
+    printf("[PASS] test_source_compiler_hook\n");
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "Usage: %s <vec_add_scale.spv> <mock_clspv.sh>\n", argv[0]);
+        return 2;
+    }
+
+    size_t spv_len = 0u;
+    uint8_t *spv_bytes = read_file_all(argv[1], &spv_len);
+
+    cl_platform_id plat = NULL;
+    cl_device_id dev = NULL;
+    test_platform_and_device(&plat, &dev);
+    test_context_queue_events(plat, dev);
+    test_memory_objects(plat, dev);
+    test_spv_reflection_and_fuzz(spv_bytes, spv_len);
+    test_end_to_end_dispatch(plat, dev, spv_bytes, spv_len);
+    test_source_compiler_hook(plat, dev, argv[2]);
+
+    free(spv_bytes);
+    printf("ALL OPENCL 3.0 ICD TESTS PASSED\n");
+    return 0;
+}
