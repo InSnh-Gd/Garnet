@@ -4,7 +4,7 @@
 
 ## Architecture
 
-- **Public ExtensionKit surface**: Declares `com.apple.mediaextension.videodecoder` with `CFBundleExecutable = GarnetVideoDec`, matching `Garnet.kext`'s existing video helper allow-list under `GarnetAccelerator` (`'GRNT'`, ABI 1.15).
+- **Public ExtensionKit surface**: Declares `com.apple.mediaextension.videodecoder` with `CFBundleExecutable = GarnetVideoDec`, matching `Garnet.kext`'s existing video helper allow-list under `GarnetAccelerator` (`'GRNT'`, ABI 1.16).
 - **Single VCN 5.0 codec engine**: Compiles and links the shared RADV Vulkan Video decoder core from `src/garnet-vt/` (`garnet_vt_av1*`, `garnet_vt_vp9`, `garnet_vt_session`, `garnet_vt_images`, `garnet_vt_import`, `garnet_vt_iosurface`, `garnet_vt_sample`, `garnet_vt_device`) directly into the extension binary, avoiding any duplicate bitstream or kernel VCN protocol.
 - **Sandbox-compatible bundling**: `media-extension-video-decoder.sb` permits `(system-graphics)` (`IOAccelerator` / `IOSurfaceRoot`) and executable mapping inside the extension's own bundle. `GarnetVideoDec` loads `Contents/Resources/libvulkan_radeon.dylib` via `garnet_me_radv_path()`, binds it to `GarnetAccelerator`, and allocates output `CVPixelBuffer` frames exclusively through `MEVideoDecoderPixelBufferManager` with 256-byte row alignment.
 - **Fail-closed safety gates**: Enforces `euid >= 501`, `GARNET_NO_VT=1`, kill-file and kernel `RDNA4N_INFO_KILL_SWITCH` / `RDNA4N_INFO_HUNG` / `RDNA4N_INFO_VT_DENIED` checks, `RDNA4N_CAP_VCN_UNIFIED`, and GPU fence retirement quarantine on timeout.

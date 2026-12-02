@@ -14,11 +14,11 @@ intermediate layers only.
 | Item | Definition |
 | --- | --- |
 | Physical target | AMD Radeon RX 9060 XT (Navi 44, `gfx1200`, GC 12.0.0, PCI `1002:7590`), x86_64 macOS 26.x (`25G332` verified baseline), SDK 26.5 |
-| Standalone stack | `Garnet.kext` (`'GRNT'` native ABI `1.14`), `GarnetAccel.kext`, `GarnetPCIBarCompat.kext`, `GarnetMetal.bundle` with the Mesa RADV and metal2vulkan forks pinned in [`deps/deps.lock`](../../deps/deps.lock) |
+| Standalone stack | `Garnet.kext` (`'GRNT'` native ABI `1.16`), `GarnetAccel.kext`, `GarnetPCIBarCompat.kext`, `GarnetMetal.bundle` with the Mesa RADV and metal2vulkan forks pinned in [`deps/deps.lock`](../../deps/deps.lock) |
 | Feature anchor | Apple *Metal Feature Set Tables* (`AMD 6000-series` = `Mac2` + `Metal3`), MSL 2.2 to 3.2 |
 | Preserved Metal 2 gates | All rows of [metal2-matrix.md](metal2-matrix.md) (`C01..C07`, `K01..K07`, `T01..T07`, `R01..R09`, `A01..A05`, `P01..P04`, `I01..I04`, `H01..H05`, `L01..L23`, `F01..F33`, `M01..M08`) remain non-regression gates |
 | Standalone boundary | No reuse or substitution of Apple `AMDRadeonX6000` binaries, no `Lilu` or `AppleParavirtGPU` dependency, and no private `MetalFX` protocols |
-| Public family gate | Application and WindowServer `supportsFamily:` return `YES` for `Mac1..2`, `Common1..3`, `MacCatalyst1..2` (`4001..4002`, deprecated `Mac2` aliases), and `Metal3` (`5001`); `EX01..EX08` (`Apple1..10` incl. `Apple6`, `Metal4`, unknown family enums, TBDR/`simdgroup_matrix`) remain strictly `NO` |
+| Public family gate | Application and WindowServer `supportsFamily:` return `YES` for `Mac1..2`, `Common1..3`, `MacCatalyst1..2` (`4001..4002`, deprecated `Mac2` aliases), and `Metal3` (`5001`); `WindowServer` stays on Metal 3 (`Metal4` is `NO`), `EX01..EX08` (`Apple1..10` incl. `Apple6`, unknown family enums, TBDR/`simdgroup_matrix`) remain strictly `NO`, and non-`WindowServer` applications enable `Metal4` by default per [metal4-matrix.md](metal4-matrix.md) (`GARNET_METAL4=0` disables) |
 
 ## Capability matrix
 

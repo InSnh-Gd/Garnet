@@ -23,12 +23,12 @@ core and Metal 4 units in dependency order so mock fixtures that `#include
 | Responsibility | Compilation unit |
 | --- | --- |
 | Admission gates, immutable limits, lazy RADV open, Vulkan dispatch, pipeline cache | `garnet_backend.m` |
-| Memory pool, draw/import caches, `RDNA4HeapBacking`, `RDNA4Buffer` | `garnet_resources.m` |
+| Memory pool, draw/import caches, async import drain, `RDNA4HeapBacking`, `RDNA4Buffer` | `garnet_resources.m` |
 | `RDNA4Texture`, linear/IOSurface-backed textures, vram surface binding | `garnet_textures.m` |
 | `RDNA4Heap` automatic and placement heaps, retired-block eviction | `garnet_heaps.m` |
 | `RDNA4Sampler*`, `RDNA4DepthStencilState`, `RDNA4Fence*`, `RDNA4ResidencySet` | `garnet_states_residency.m` |
 | IOSurface ledger, scanout D-copy/HDMI routing, late-present, surface/present capture | `garnet_surface.m` |
-| Atomic AIR dumps, in-process shader translation, linked functions | `garnet_shaders.m` |
+| Atomic AIR dumps, in-process shader translation, GLIR bridge, synthetic reflection, linked functions | `garnet_shaders.m` |
 | `spvcache` sidecar lookup, reflection metadata, hot-swap watcher (`RDNA4HSEntry`) | `garnet_spvcache.m` |
 | `MTLBinaryArchive` (`RDNA4BinaryArchive`) and Vulkan pipeline cache persistence | `garnet_binary_archive.m` |
 | `MTLDynamicLibrary` (`RDNA4DynamicLibrary`), `RDNA4FunctionHandle`, `RDNA4VisibleFunctionTable` | `garnet_dynlib_vft.m` |
@@ -57,7 +57,7 @@ core and Metal 4 units in dependency order so mock fixtures that `#include
 | Metal 4 allocator, command buffers, queues, argument tables, counter heaps, and commit feedback | `garnet_mtl4_cmd.m` |
 | Metal 4 compute, blit, acceleration structure, and render command adapters | `garnet_mtl4_enc.m` |
 | Metal 4 library and pipeline compiler, tensor storage and buffer views | `garnet_mtl4_compiler.m` |
-| Opt-in MetalFX routing, HLSL asset verification, FSR command recording | `garnet_metalfx.m`, `garnet_fsr3_metal.m` |
+| MetalFX routing (default-on FSR 3.1.4 and external provider interface), HLSL asset verification, FSR command recording | `garnet_metalfx.m`, `garnet_fsr3_metal.m` |
 
 Single-TU headers with process-local compatibility state remain included only by
 the compilation unit that owns them (`garnet_ca_sw_compat.h`,

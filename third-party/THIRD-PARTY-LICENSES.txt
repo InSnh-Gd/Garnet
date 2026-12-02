@@ -190,7 +190,7 @@ THE SOFTWARE.
 
 ==========================================================================
 Mesa RADV Darwin (MIT)  https://github.com/InSnh-Gd/mesa
-Branch: garnet-radv-darwin-vcn5. Based on https://gitlab.freedesktop.org/mesa/mesa.
+Branch: garnet-radv-darwin-v27-hardened. Based on https://gitlab.freedesktop.org/mesa/mesa.
 The build revision is listed in deps/deps.lock. Garnet includes MIT-licensed
 host tests in tests/radv/ and builds RADV from the external checkout.
 ==========================================================================
