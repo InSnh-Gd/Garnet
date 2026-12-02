@@ -7,6 +7,15 @@ Garnet is an open-source macOS 26 graphics and display driver for AMD Radeon RX 
 > [!WARNING]
 > Garnet drives GPU hardware directly. A mismatched macOS version, unsupported card, or faulty build can freeze the machine, trigger a reboot, or produce blank or corrupted video. Use it only on a dedicated machine you can recover, at your own risk; see [LICENSE](LICENSE).
 
+## Highlights
+
+- **Metal 3 and Metal 4 GPU acceleration**: Full desktop and app acceleration with Metal 4 enabled by default for apps (while `WindowServer` stays on Metal 3), hardware ray tracing with motion blur, and RDNA 4 matrix compute (WMMA).
+- **Built-in AMD FSR 3.1.4 for MetalFX**: Automatically backs MetalFX spatial scaling, temporal upscaling, and frame generation out of the box, with optional plugin support for external FSR 4 providers.
+- **OpenGL 4.1 and Vulkan 1.4 acceleration**: Hardware OpenGL for macOS apps and games (verified on Minecraft across OpenGL, Vulkan, and MoltenVK), plus optional RADV Vulkan support.
+- **Hardware video decode and encode**: H.264, HEVC, AV1, and VP9 decode and H.264, HEVC, and AV1 encode, with an embedded macOS MediaExtension for system-wide AV1/VP9 playback and VideoToolbox acceleration.
+- **High-refresh displays, 10-bit color, HDR10, and dual monitors**: 10-bit SDR and DSC for high-resolution/high-refresh displays, optional DisplayPort HDR10, experimental DisplayPort + HDMI dual display, GPU temperature/fan telemetry, and sleep safeguards.
+- **Simple setup and safe recovery**: No `Lilu.kext` or extra boot arguments required, guided `Garnet.app` installer that keeps your OpenCore `SecureBootModel`, optional AMFI-enabled signing via `AMFIAnchor`, `garnetctl verify` health check, automatic boot watchdog, and one-key `GarnetRecover.efi` recovery in OpenCore.
+
 ## Supported GPUs
 
 | Graphics card | PCI ID | Status |
@@ -17,16 +26,6 @@ Garnet is an open-source macOS 26 graphics and display driver for AMD Radeon RX 
 | Radeon AI PRO R9700 (32 GB) | `1002:7551` | Not supported by the installer |
 
 The release installer bundles firmware for both Navi 44 and Navi 48 and picks the right set at boot. Current macOS 26.x support is verified on build `25G332`.
-
-## What works in v0.2.0
-
-- **Zero-config startup**: Core features are on by default—a normal boot needs no extra `garnet-*` boot arguments. Run `garnetctl verify` after rebooting to check driver health, display output, and Metal acceleration in one step.
-- **Metal 3 and Metal 4 acceleration**: Full desktop and app acceleration, with Metal 4 enabled by default for apps (while `WindowServer` stays on the proven Metal 3 path), hardware ray tracing with motion blur, and GPU matrix compute.
-- **MetalFX upscaling and frame generation**: Built-in AMD FidelityFX FSR 3.1.4 backs MetalFX spatial scaling, temporal scaling, and frame interpolation automatically, with optional support for external FSR 4 provider plugins.
-- **OpenGL 4.1 and Vulkan 1.4**: Hardware OpenGL acceleration for macOS apps and games (verified on Minecraft across OpenGL, Vulkan, and MoltenVK), plus optional RADV Vulkan ICD support.
-- **Hardware video decode and encode**: Video decode for H.264, HEVC, AV1, and VP9 and encode for H.264, HEVC, and AV1, with an embedded macOS MediaExtension for system-wide AV1/VP9 playback and in-process VideoToolbox acceleration.
-- **High-refresh display and power**: 10-bit color, Display Stream Compression (DSC) for high-resolution/high-refresh monitors, optional HDR10 over DisplayPort, experimental DisplayPort + HDMI dual display, GPU temperature and fan telemetry, and sleep safeguards.
-- **Safer installation and recovery**: Guided `Garnet.app` setup that preserves your OpenCore `SecureBootModel`, optional AMFI-enabled signing via `AMFIAnchor`, an automatic boot watchdog, and a one-key `GarnetRecover.efi` recovery menu in OpenCore.
 
 ## Known limits
 

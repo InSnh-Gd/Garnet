@@ -7,6 +7,15 @@ Garnet 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon RX 9000 系列（
 > [!WARNING]
 > Garnet 会直接控制显卡硬件。系统版本不匹配、型号不受支持或构建异常，都可能导致死机、重启或黑屏花屏。请只在可随时恢复的机器上自担风险使用，详见 [LICENSE](LICENSE)。
 
+## 核心亮点
+
+- **完整 Metal 3 与 Metal 4 加速**：桌面与应用全面硬件加速，普通应用默认开启 Metal 4（`WindowServer` 保持稳妥的 Metal 3），支持硬件光线追踪（含动态模糊）与 RDNA 4 硬件矩阵计算（WMMA）。
+- **内置 AMD FSR 3.1.4 超分与帧生成**：开箱自动接管 macOS MetalFX 空间缩放、时域超分与帧插值，也支持通过外部插件接入 FSR 4。
+- **OpenGL 4.1 与 Vulkan 1.4 硬件加速**：同时提供硬件 OpenGL 与可选 RADV Vulkan 支持，已在 Minecraft 的 OpenGL、Vulkan、MoltenVK 三种渲染模式下实机验证。
+- **全格式硬件视频编解码**：支持 H.264、HEVC、AV1、VP9 硬件解码与 H.264、HEVC、AV1 硬件编码，内置系统级 AV1/VP9 媒体扩展与 VideoToolbox 加速。
+- **高分高刷、10 位色、HDR10 与双屏**：支持 10 位色彩与高分高刷 DSC 显示器，提供可选 DisplayPort HDR10、实验性 DP + HDMI 双屏、显卡温度/风扇读取及防休眠黑屏保护。
+- **开箱即用与一键恢复**：无需 `Lilu.kext`、正常开机无需额外启动参数，图形化 `Garnet.app` 引导安装并保留原有的 OpenCore `SecureBootModel`，可选搭配 `AMFIAnchor` 保持 AMFI 开启，附带 `garnetctl verify` 一键自检、自动启动看门狗与 OpenCore 菜单恢复工具 `GarnetRecover.efi`。
+
 ## 支持的显卡
 
 | 显卡型号 | PCI 设备 ID | 当前状态 |
@@ -17,16 +26,6 @@ Garnet 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon RX 9000 系列（
 | Radeon AI PRO R9700（32 GB） | `1002:7551` | 暂不在安装器支持范围内 |
 
 发行版安装包内置了 Navi 44 与 Navi 48 两套固件，开机时会自动匹配对应显卡。当前 macOS 26.x 验证基线为 `25G332`。
-
-## v0.2.0 主要功能
-
-- **零参数开机与一键自检**：核心功能默认开启，正常使用不需要额外填写 `garnet-*` 启动参数；装完重启后执行 `garnetctl verify` 即可一次检查驱动、显示输出与 Metal 加速状态。
-- **Metal 3 与 Metal 4 图形加速**：完整支持桌面与各类应用加速，普通应用默认启用 Metal 4（桌面合成器 `WindowServer` 保持更稳妥的 Metal 3），同时支持硬件光线追踪（含动态模糊）与 GPU 矩阵计算加速。
-- **MetalFX 超分辨率与帧生成**：内置 AMD FidelityFX FSR 3.1.4，自动接管 MetalFX 空间缩放、时域超分与帧插值，也预留了外置 FSR 4 插件接口。
-- **OpenGL 4.1 与 Vulkan 1.4**：为 macOS 应用与游戏提供硬件 OpenGL 加速（已在 Minecraft 的 OpenGL、Vulkan、MoltenVK 三种渲染模式下实机验证），并可选安装 RADV Vulkan 驱动。
-- **硬件视频解码与编码**：支持 H.264、HEVC、AV1、VP9 硬件解码与 H.264、HEVC、AV1 硬件编码；应用内嵌 macOS 媒体扩展，可直接在系统层面开启 AV1/VP9 硬解，并提供进程内 VideoToolbox 加速。
-- **高刷显示与电源管理**：支持 10 位色彩、高分辨率高刷新率 DSC 压缩输出、可选 DisplayPort HDR10、实验性 DP + HDMI 双屏、显卡温度与风扇转速读取，以及防休眠黑屏保护。
-- **更安全的安装与一键恢复**：图形化 `Garnet.app` 引导安装，配置 OpenCore 时默认保留你原有的 `SecureBootModel`；支持搭配 `AMFIAnchor` 在保持 AMFI 开启的状态下运行；内置自动启动看门狗，并在 OpenCore 引导菜单提供一键恢复工具 `GarnetRecover.efi`。
 
 ## 已知限制
 
