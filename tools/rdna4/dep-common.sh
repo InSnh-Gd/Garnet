@@ -12,30 +12,44 @@ dep_reject_retired() {
 }
 
 dep_load_lock() {
-    local LC_ALL=C lock=$1 line key value seen=' ' count=0
+    local LC_ALL=C lock=$1 line key value seen=' ' req_count=0 vk_count=0
     [ -f "$lock" ] || dep_fail "missing lockfile: $lock"
     while IFS= read -r line || [ -n "$line" ]; do
         case "$line" in *=*) ;; *) dep_fail "expected KEY=VALUE in $lock" ;; esac
         key=${line%%=*}; value=${line#*=}
         case "$key" in
-            SCHEMA) [ "$value" = garnet-deps-lock-v1 ] || dep_fail 'invalid lockfile schema' ;;
+            SCHEMA)
+                [ "$value" = garnet-deps-lock-v1 ] || dep_fail 'invalid lockfile schema'
+                req_count=$((req_count + 1)) ;;
             MESA_REPO|M2V_REPO)
                 case "$key:$value" in
                     MESA_REPO:https://github.com/InSnh-Gd/mesa.git|M2V_REPO:https://github.com/InSnh-Gd/metal2vulkan.git) ;;
                     *) dep_fail "invalid lockfile URL: $key" ;;
-                esac ;;
+                esac
+                req_count=$((req_count + 1)) ;;
             MESA_BRANCH|M2V_BRANCH)
-                git check-ref-format "refs/heads/$value" || dep_fail "invalid lockfile branch: $key" ;;
+                git check-ref-format "refs/heads/$value" || dep_fail "invalid lockfile branch: $key"
+                req_count=$((req_count + 1)) ;;
             MESA_UPSTREAM_BASE|MESA_COMMIT|M2V_UPSTREAM_BASE|M2V_COMMIT)
-                [[ "$value" =~ ^[0-9a-f]{40}$ ]] || dep_fail "invalid lockfile SHA: $key" ;;
+                [[ "$value" =~ ^[0-9a-f]{40}$ ]] || dep_fail "invalid lockfile SHA: $key"
+                req_count=$((req_count + 1)) ;;
+            VULKAN_LOADER_REPO)
+                [ "$value" = https://github.com/KhronosGroup/Vulkan-Loader.git ] || dep_fail "invalid lockfile URL: $key"
+                vk_count=$((vk_count + 1)) ;;
+            VULKAN_LOADER_TAG)
+                git check-ref-format "refs/tags/$value" || dep_fail "invalid lockfile tag: $key"
+                vk_count=$((vk_count + 1)) ;;
+            VULKAN_LOADER_COMMIT)
+                [[ "$value" =~ ^[0-9a-f]{40}$ ]] || dep_fail "invalid lockfile SHA: $key"
+                vk_count=$((vk_count + 1)) ;;
             *) dep_fail "unknown lockfile key: $key" ;;
         esac
         case "$seen" in *" $key "*) dep_fail "duplicate lockfile key: $key" ;; esac
         seen="$seen$key "
-        count=$((count + 1))
         printf -v "$key" '%s' "$value"
     done < "$lock"
-    [ "$count" -eq 9 ] || dep_fail "missing lockfile keys: $lock"
+    [ "$req_count" -eq 9 ] || dep_fail "missing lockfile keys: $lock"
+    [ "$vk_count" -eq 0 ] || [ "$vk_count" -eq 3 ] || dep_fail "incomplete Vulkan-Loader lockfile keys: $lock"
 }
 
 dep_checkout() {

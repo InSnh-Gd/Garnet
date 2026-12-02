@@ -469,8 +469,21 @@ public enum SystemDiskInstaller {
         if !denylistExists {
             planned.append(DenylistManager.denylistPath)
         }
+        let payloadVulkanLoaderSrc = payloadRootResolved.appendingPathComponent("optional/vulkan/libvulkan.1.dylib")
+        let payloadVulkanBridgeSrc = payloadRootResolved.appendingPathComponent("optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib")
+        let hasPayloadVulkanLoader = FileManager.default.fileExists(atPath: payloadVulkanLoaderSrc.path)
+        let hasPayloadVulkanBridge = FileManager.default.fileExists(atPath: payloadVulkanBridgeSrc.path)
+
         if options.installVulkanICD {
             planned.append(vulkanICDPath)
+            if hasPayloadVulkanLoader {
+                planned.append(GarnetPaths.vulkanLoaderDylibPath)
+            }
+            if hasPayloadVulkanBridge {
+                planned.append(GarnetPaths.vulkanMvkBridgeDylibPath)
+            }
+            planned.append(GarnetPaths.vulkanEnvAgentPath)
+            planned.append(GarnetPaths.vulkanRoutingConfigPath)
             planned.append(radvAppBinPath)
         }
         if !isBootKC {
@@ -514,7 +527,12 @@ public enum SystemDiskInstaller {
             try assertNotSymlink(url: env.url(forSystemPath: abs))
         }
         if options.installVulkanICD {
-            for abs in ["/Library/Vulkan", vulkanICDDir, "/usr/local", "/usr/local/bin"] {
+            for abs in [
+                GarnetPaths.vulkanRootDir, vulkanICDDir, GarnetPaths.vulkanLibDir,
+                GarnetPaths.vulkanMvkBridgeDir, GarnetPaths.launchAgentsDir,
+                "/usr/local", "/usr/local/bin", "/usr/local/lib",
+                "/usr/local/share", "/usr/local/share/vulkan", GarnetPaths.usrLocalVulkanICDDir
+            ] {
                 try assertNotSymlink(url: env.url(forSystemPath: abs))
             }
         }
@@ -622,7 +640,10 @@ public enum SystemDiskInstaller {
                 try fm.createDirectory(at: env.url(forSystemPath: dirAbs), withIntermediateDirectories: true)
             }
             if options.installVulkanICD {
-                for dirAbs in [vulkanICDDir, "/usr/local/bin"] {
+                var vkDirs = [vulkanICDDir, GarnetPaths.launchAgentsDir, "/usr/local/bin"]
+                if hasPayloadVulkanLoader { vkDirs.append(GarnetPaths.vulkanLibDir) }
+                if hasPayloadVulkanBridge { vkDirs.append(GarnetPaths.vulkanMvkBridgeDir) }
+                for dirAbs in vkDirs {
                     try fm.createDirectory(at: env.url(forSystemPath: dirAbs), withIntermediateDirectories: true)
                 }
             }
@@ -716,12 +737,48 @@ public enum SystemDiskInstaller {
                 try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cliDst.path)
             }
 
-            // Copy optional Vulkan ICD & radv-app ONLY if explicitly enabled
+            // Copy optional Vulkan ICD, loader, MoltenVK re-export bridge, LaunchAgent, and safe /usr/local symlinks
             if options.installVulkanICD {
+                let icdDst = env.url(forSystemPath: vulkanICDPath)
                 try replaceItem(
                     from: payloadRoot.appendingPathComponent("optional/vulkan/radeon_icd.x86_64.json"),
-                    to: env.url(forSystemPath: vulkanICDPath)
+                    to: icdDst
                 )
+                try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: icdDst.path)
+
+                if hasPayloadVulkanLoader {
+                    let loaderDst = env.url(forSystemPath: GarnetPaths.vulkanLoaderDylibPath)
+                    try replaceItem(from: payloadVulkanLoaderSrc, to: loaderDst)
+                    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: loaderDst.path)
+                    _ = try VulkanRoutingManager.installManagedSymlinkIfSafe(
+                        linkURL: env.url(forSystemPath: GarnetPaths.usrLocalLibVulkan1Path),
+                        targetPath: GarnetPaths.vulkanLoaderDylibPath
+                    )
+                    _ = try VulkanRoutingManager.installManagedSymlinkIfSafe(
+                        linkURL: env.url(forSystemPath: GarnetPaths.usrLocalLibVulkanPath),
+                        targetPath: GarnetPaths.vulkanLoaderDylibPath
+                    )
+                }
+                if hasPayloadVulkanBridge {
+                    let bridgeDst = env.url(forSystemPath: GarnetPaths.vulkanMvkBridgeDylibPath)
+                    try replaceItem(from: payloadVulkanBridgeSrc, to: bridgeDst)
+                    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bridgeDst.path)
+                }
+
+                _ = try VulkanRoutingManager.installManagedSymlinkIfSafe(
+                    linkURL: env.url(forSystemPath: GarnetPaths.usrLocalVulkanICDPath),
+                    targetPath: GarnetPaths.vulkanICDPath
+                )
+
+                let agentData = try VulkanRoutingManager.generateLaunchAgentPlist()
+                let agentDst = env.url(forSystemPath: GarnetPaths.vulkanEnvAgentPath)
+                try writeDataReplacingItem(agentData, to: agentDst)
+                try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: agentDst.path)
+
+                var vkCfg = VulkanRoutingManager.loadConfig(env: env)
+                vkCfg.globalRoutingEnabled = true
+                try VulkanRoutingManager.saveConfig(vkCfg, env: env, scope: .system)
+
                 let radvDst = env.url(forSystemPath: radvAppBinPath)
                 try replaceItem(
                     from: payloadRoot.appendingPathComponent("optional/vulkan/radv-app.sh"),
@@ -750,7 +807,8 @@ public enum SystemDiskInstaller {
                     chownPaths.append(vaDriverDstURL.path)
                 }
                 if options.installVulkanICD {
-                    chownPaths.append(env.url(forSystemPath: vulkanICDPath).path)
+                    chownPaths.append(env.url(forSystemPath: GarnetPaths.vulkanRootDir).path)
+                    chownPaths.append(env.url(forSystemPath: GarnetPaths.vulkanEnvAgentPath).path)
                     chownPaths.append(env.url(forSystemPath: radvAppBinPath).path)
                 }
                 for p in chownPaths {
@@ -888,8 +946,13 @@ public enum SystemDiskInstaller {
             GarnetPaths.vaDriverBundlePath,
             "\(launchDaemonsDir)/com.garnet.native-translate.plist",
             GarnetPaths.recoveryDaemonPath,
+            GarnetPaths.vulkanEnvAgentPath,
+            GarnetPaths.vulkanRoutingConfigPath,
             GarnetPaths.selfContainedCLIPath,
-            vulkanICDPath,
+            GarnetPaths.vulkanICDDir,
+            GarnetPaths.vulkanLibDir,
+            GarnetPaths.vulkanMvkBridgeDir,
+            GarnetPaths.vulkanCXRootMirrorDir,
             radvAppBinPath
         ]
         for rel in nativeSupportFiles {
@@ -902,6 +965,7 @@ public enum SystemDiskInstaller {
         managedPaths.append(GarnetPaths.spvCacheDir)
         if options.removeDenylist {
             managedPaths.append(DenylistManager.denylistPath)
+            managedPaths.append(GarnetPaths.vulkanDenylistPath)
         }
         managedPaths.append(contentsOf: retiredSystemPaths)
         managedPaths.append(contentsOf: GarnetPaths.legacyRuntimeCleanupPaths)
@@ -1055,7 +1119,13 @@ public enum SystemDiskInstaller {
         }
 
         let clearedIconCaches = clearIconCachesBestEffort(env: env)
+        let vulkanCleanupActions = VulkanRoutingManager.performUninstallCleanup(env: env, dryRun: false)
+        let vulkanRootURL = env.url(forSystemPath: GarnetPaths.vulkanRootDir)
+        if let remaining = try? fm.contentsOfDirectory(atPath: vulkanRootURL.path), remaining.isEmpty {
+            try? fm.removeItem(at: vulkanRootURL)
+        }
         let cacheNote = clearedIconCaches.isEmpty ? "" : "; cleared \(clearedIconCaches.count) macOS icon cache path(s)"
+        let vkNote = vulkanCleanupActions.isEmpty ? "" : "; cleaned \(vulkanCleanupActions.count) Vulkan routing action(s)"
 
         return UninstallPlanResult(
             executed: true,
@@ -1065,7 +1135,7 @@ public enum SystemDiskInstaller {
             preservedForeignAuxKexts: foreignKexts,
             auxKCRemoved: auxRemoved,
             backupDirectory: backupDir.path,
-            message: "Uninstalled Garnet system-disk components (\(foreignKexts.count) foreign AuxKC kext(s) preserved)\(cacheNote); reboot required. Remember to disable GarnetPCIBarCompat.kext / garnet* boot-args in OpenCore if reverting completely."
+            message: "Uninstalled Garnet system-disk components (\(foreignKexts.count) foreign AuxKC kext(s) preserved)\(cacheNote)\(vkNote); reboot required. Remember to disable GarnetPCIBarCompat.kext / garnet* boot-args in OpenCore if reverting completely."
         )
     }
 

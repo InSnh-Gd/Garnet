@@ -155,6 +155,8 @@ struct DetailView: View {
                 StatusTroubleshootView(model: model)
             case .apps:
                 AppsTuningView(model: model)
+            case .vulkan:
+                VulkanRoutingView(model: model)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -166,6 +168,7 @@ enum GarnetSection: String, CaseIterable, Identifiable {
     case opencore
     case status
     case apps
+    case vulkan
 
     var id: String { rawValue }
 
@@ -175,6 +178,7 @@ enum GarnetSection: String, CaseIterable, Identifiable {
         case .opencore: return "OpenCore Assistant"
         case .status: return "Status & Denylist"
         case .apps: return "Apps & Tuning"
+        case .vulkan: return "Vulkan"
         }
     }
 
@@ -184,6 +188,7 @@ enum GarnetSection: String, CaseIterable, Identifiable {
         case .opencore: return "checklist"
         case .status: return "stethoscope"
         case .apps: return "speedometer"
+        case .vulkan: return "cube.transparent"
         }
     }
 }
@@ -202,6 +207,13 @@ final class GarnetAppModel: ObservableObject {
     @Published var appProfiles: [AppPerformanceProfile] = []
     @Published var appProfileMessage: String = ""
     @Published var appProfileFailed: Bool = false
+
+    @Published var vulkanStatus: VulkanRoutingStatus?
+    @Published var vulkanScanReport: VulkanScanReport?
+    @Published var isScanningVulkanApps: Bool = false
+    @Published var selectedVulkanWSIMode: VulkanWSIPresentMode = .auto
+    @Published var vulkanActionMessage: String = ""
+    @Published var vulkanActionFailed: Bool = false
 
     @Published var installVulkanICD: Bool = false
     @Published var selectedInstallMode: OpenCoreInstallMode = .auxkc
@@ -286,7 +298,7 @@ final class GarnetAppModel: ObservableObject {
         let currentEnv = env
         let pURL = payloadURL
         Task { [weak self] in
-            let snap: (vInfo: VerifiedPayloadInfo?, pErr: String?, pf: PreflightReport?, st: RuntimeStatusReport, dl: [DenylistEntry], ap: [AppPerformanceProfile]) = await Task.detached {
+            let snap: (vInfo: VerifiedPayloadInfo?, pErr: String?, pf: PreflightReport?, st: RuntimeStatusReport, dl: [DenylistEntry], ap: [AppPerformanceProfile], vk: VulkanRoutingStatus) = await Task.detached {
                 var vInfo: VerifiedPayloadInfo?
                 var pErr: String?
                 var pf: PreflightReport?
@@ -303,7 +315,8 @@ final class GarnetAppModel: ObservableObject {
                 let st = DiagnosticsManager.collectStatus(env: currentEnv)
                 let dl = (try? DenylistManager.load(env: currentEnv)) ?? []
                 let ap = (try? AppColdCacheConfig.load()) ?? []
-                return (vInfo, pErr, pf, st, dl, ap)
+                let vk = VulkanRoutingManager.collectStatus(env: currentEnv)
+                return (vInfo, pErr, pf, st, dl, ap, vk)
             }.value
 
             guard let self else { return }
@@ -314,6 +327,8 @@ final class GarnetAppModel: ObservableObject {
             self.videoSelfcheckReport = nil
             self.denylistEntries = snap.dl
             self.appProfiles = snap.ap
+            self.vulkanStatus = snap.vk
+            self.selectedVulkanWSIMode = snap.vk.wsiPresentMode
             if let pf = snap.pf {
                 self.selectedOCMode = (pf.barRecommendation == .fullBar) ? .full : .modeSmall
             }
@@ -506,6 +521,185 @@ final class GarnetAppModel: ObservableObject {
 
     func clearDenylist() {
         runCLI(args: ["denylist", "clear"], requiresAdmin: true, title: "Clear Denylist")
+    }
+
+    func setVulkanGlobalRoutingEnabled(_ enabled: Bool) {
+        let sub = enabled ? "enable" : "disable"
+        var args = ["vulkan", sub]
+        if enabled {
+            args.append(contentsOf: ["--wsi-mode", selectedVulkanWSIMode.rawValue])
+        }
+        guard let cliURL = Self.locateBundledCLI() else {
+            vulkanActionFailed = true
+            vulkanActionMessage = "Bundled garnetctl executable not found."
+            appendLog("ERROR [Vulkan]: \(vulkanActionMessage)")
+            return
+        }
+        isBusy = true
+        vulkanActionFailed = false
+        let currentEnv = env
+        let title = enabled ? "Enable Global Native Vulkan Routing" : "Disable Global Native Vulkan Routing"
+        appendLog("Starting \(title): garnetctl \(args.joined(separator: " "))")
+
+        Task { [weak self] in
+            let outcome: (cmd: CommandResult, session: VulkanToggleResult?) = await Task.detached {
+                let runner = ProcessCommandRunner()
+                let cmdLine = ([cliURL.path] + args).map(Self.shellQuote).joined(separator: " ")
+                let appleScript = "do shell script \(Self.appleScriptQuote(cmdLine)) with administrator privileges"
+                let res = runner.run("/usr/bin/osascript", ["-e", appleScript])
+                // Also apply or unset directly inside the current GUI user session.
+                let sess = (res.exitCode == 0) ? VulkanRoutingManager.applySessionEnv(env: currentEnv) : nil
+                return (res, sess)
+            }.value
+
+            guard let self else { return }
+            self.isBusy = false
+            if outcome.cmd.exitCode != 0 {
+                self.vulkanActionFailed = true
+                let detail = outcome.cmd.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.vulkanActionMessage = detail.isEmpty ? "\(title) failed (exit \(outcome.cmd.exitCode))" : detail
+                self.appendLog("ERROR [Vulkan]: \(self.vulkanActionMessage)")
+            } else {
+                self.vulkanActionFailed = false
+                let baseMsg = outcome.session?.message ?? "\(title) succeeded."
+                if let adv = outcome.session?.steamRestartAdvisory {
+                    self.vulkanActionMessage = "\(baseMsg) \(adv)"
+                } else {
+                    self.vulkanActionMessage = baseMsg
+                }
+                self.appendLog(self.vulkanActionMessage)
+            }
+            self.refreshAll()
+        }
+    }
+
+    func applyVulkanWSIMode(_ mode: VulkanWSIPresentMode) {
+        selectedVulkanWSIMode = mode
+        do {
+            let res = try VulkanRoutingManager.setWSIPresentMode(mode, env: env)
+            vulkanActionFailed = false
+            vulkanActionMessage = res.steamRestartAdvisory.map { "\(res.message) \($0)" } ?? res.message
+            appendLog(vulkanActionMessage)
+            refreshAll()
+        } catch {
+            vulkanActionFailed = true
+            vulkanActionMessage = "Failed to update WSI mode: \(error)"
+            appendLog("ERROR [Vulkan WSI]: \(error)")
+        }
+    }
+
+    func addVulkanDenylistTarget(_ target: String) {
+        let clean = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        do {
+            let res = try VulkanRoutingManager.addDenylistTarget(clean, env: env)
+            vulkanActionFailed = false
+            vulkanActionMessage = "Added \(res.entry.displayLabel) to Vulkan MoltenVK opt-out list."
+            appendLog(vulkanActionMessage)
+            refreshAll()
+            if vulkanScanReport != nil {
+                scanVulkanApps()
+            }
+        } catch {
+            vulkanActionFailed = true
+            vulkanActionMessage = "Failed to add Vulkan denylist target: \(error)"
+            appendLog("ERROR [Vulkan Denylist]: \(error)")
+        }
+    }
+
+    func removeVulkanDenylistEntry(_ entry: VulkanDenylistEntry) {
+        do {
+            let target = !entry.bundleId.isEmpty ? entry.bundleId : (!entry.executablePath.isEmpty ? entry.executablePath : entry.basename)
+            var totalRemoved = 0
+            if let userRes = try? VulkanRoutingManager.removeDenylistTarget(target, scope: .user, env: env) {
+                totalRemoved += userRes.removed
+            }
+            if totalRemoved == 0 {
+                let sysRes = try VulkanRoutingManager.removeDenylistTarget(target, scope: .system, env: env)
+                totalRemoved += sysRes.removed
+            }
+            vulkanActionFailed = false
+            vulkanActionMessage = "Removed \(entry.displayLabel) from Vulkan opt-out list (\(totalRemoved) entry removed)."
+            appendLog(vulkanActionMessage)
+            refreshAll()
+            if vulkanScanReport != nil {
+                scanVulkanApps()
+            }
+        } catch {
+            vulkanActionFailed = true
+            vulkanActionMessage = "Failed to remove Vulkan denylist entry (system entries may require sudo garnetctl vulkan deny remove): \(error)"
+            appendLog("ERROR [Vulkan Denylist]: \(error)")
+        }
+    }
+
+    func scanVulkanApps() {
+        guard !isScanningVulkanApps else { return }
+        isScanningVulkanApps = true
+        let currentEnv = env
+        Task { [weak self] in
+            let report = await Task.detached {
+                VulkanRoutingManager.scanInstalledApps(env: currentEnv)
+            }.value
+            guard let self else { return }
+            self.isScanningVulkanApps = false
+            self.vulkanScanReport = report
+            self.vulkanStatus = VulkanRoutingManager.collectStatus(env: currentEnv)
+            self.appendLog("Vulkan read-only scan found \(report.apps.count) app(s) and \(report.bottles.count) bottle(s).")
+        }
+    }
+
+    func enableVulkanBottle(_ bottle: VulkanBottleInfo) {
+        let currentEnv = env
+        isBusy = true
+        Task { [weak self] in
+            let outcome: Result<BottleActionResult, Error> = await Task.detached {
+                do {
+                    return .success(try VulkanRoutingManager.enableBottle(nameOrPath: bottle.bottlePath, env: currentEnv))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            guard let self else { return }
+            self.isBusy = false
+            switch outcome {
+            case .success(let res):
+                self.vulkanActionFailed = false
+                self.vulkanActionMessage = res.message
+                self.appendLog(res.message)
+            case .failure(let err):
+                self.vulkanActionFailed = true
+                self.vulkanActionMessage = "Failed to enable direct RADV for \(bottle.name): \(err)"
+                self.appendLog("ERROR [Vulkan Bottle]: \(err)")
+            }
+            self.refreshAll()
+        }
+    }
+
+    func undoVulkanBottle(_ bottle: VulkanBottleInfo) {
+        let currentEnv = env
+        isBusy = true
+        Task { [weak self] in
+            let outcome: Result<BottleActionResult, Error> = await Task.detached {
+                do {
+                    return .success(try VulkanRoutingManager.undoBottle(nameOrPath: bottle.bottlePath, env: currentEnv))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            guard let self else { return }
+            self.isBusy = false
+            switch outcome {
+            case .success(let res):
+                self.vulkanActionFailed = false
+                self.vulkanActionMessage = res.message
+                self.appendLog(res.message)
+            case .failure(let err):
+                self.vulkanActionFailed = true
+                self.vulkanActionMessage = "Failed to undo bottle \(bottle.name): \(err)"
+                self.appendLog("ERROR [Vulkan Bottle]: \(err)")
+            }
+            self.refreshAll()
+        }
     }
 
     func addAppPerformanceProfile(at appURL: URL) {

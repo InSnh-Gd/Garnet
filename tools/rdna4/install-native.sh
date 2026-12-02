@@ -386,6 +386,60 @@ if [ -e "$vadriver_src" ] || [ -L "$vadriver_src" ]; then
     has_vadriver=1
 fi
 
+has_vulkan_icd=0
+has_vulkan_loader=0
+has_vulkan_bridge=0
+vulkan_icd_src="$work/optional/vulkan/radeon_icd.x86_64.json"
+vulkan_loader_src="$work/optional/vulkan/libvulkan.1.dylib"
+vulkan_bridge_src="$work/optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib"
+if [ -f "$vulkan_icd_src" ] && [ ! -L "$vulkan_icd_src" ]; then
+    has_vulkan_icd=1
+fi
+if [ -f "$vulkan_loader_src" ] && [ ! -L "$vulkan_loader_src" ]; then
+    codesign --verify --strict "$vulkan_loader_src" \
+        || fail 'optional/vulkan/libvulkan.1.dylib signature failed'
+    has_vulkan_loader=1
+fi
+if [ -f "$vulkan_bridge_src" ] && [ ! -L "$vulkan_bridge_src" ]; then
+    codesign --verify --strict "$vulkan_bridge_src" \
+        || fail 'optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib signature failed'
+    has_vulkan_bridge=1
+fi
+
+write_vulkan_env_agent_plist() {  # dest_path
+    cat > "$1" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.garnet.vulkan-env</string>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Library/Application Support/Garnet/native/garnetctl</string>
+		<string>vulkan</string>
+		<string>apply-session-env</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+</dict>
+</plist>
+PLIST
+    plutil -lint "$1" >/dev/null
+}
+
+is_garnet_vulkan_symlink() {  # path
+    local p=$1 target
+    [ -L "$p" ] || return 1
+    target=$(readlink "$p" 2>/dev/null || :)
+    case "$target" in
+        /Library/Vulkan|/Library/Vulkan/*) return 0;;
+        *) return 1;;
+    esac
+}
+
 if [ "$check" -eq 1 ]; then
     printf 'PREFLIGHT PASS profile=%s ESP=%s\n' "$profile" "$esp"
     printf 'INSTALL_MODE=%s\n' "$install_mode"
@@ -408,6 +462,11 @@ if [ "$check" -eq 1 ]; then
         printf 'AUX_REBUILD=remove-retired preserve-foreign add-%s add-%s\n' "$GARNET_BUNDLE" "$ACCEL_BUNDLE"
     fi
     [ "$has_vadriver" -eq 0 ] || printf 'VADRIVER_INSTALL=%s\n' "$R/Library/GPUBundles/$VADRIVER_BUNDLE"
+    [ "$has_vulkan_icd" -eq 0 ] || printf 'VULKAN_ICD_INSTALL=%s\nVULKAN_AGENT_INSTALL=%s\n' \
+        "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json" \
+        "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist"
+    [ "$has_vulkan_loader" -eq 0 ] || printf 'VULKAN_LOADER_INSTALL=%s\n' "$R/Library/Vulkan/lib/libvulkan.1.dylib"
+    [ "$has_vulkan_bridge" -eq 0 ] || printf 'VULKAN_BRIDGE_INSTALL=%s\n' "$R/Library/Vulkan/garnet-mvk-bridge/libMoltenVK.dylib"
     [ -z "$aux_residual" ] || printf '%s' "$aux_residual" | while IFS= read -r line; do
         [ -z "$line" ] || printf 'AUX_REMOVE=%s\n' "$line"
     done
@@ -445,6 +504,8 @@ cp "$manifest" "$backup/build-manifest.txt"
 rollback_targets=()
 rollback_backups=()
 rollback_dirs=()
+rollback_symlink_paths=()
+rollback_symlink_prev=()
 record_path() {  # path
     local path=$1 n
     [ ! -L "$path" ] || fail "Refusing symbolic-link managed path: $path"
@@ -457,6 +518,28 @@ record_path() {  # path
     else
         rollback_backups+=("")
     fi
+}
+install_garnet_vulkan_symlink() {  # link_path target
+    local link_path=$1 target=$2 prev=
+    if [ -L "$link_path" ]; then
+        if ! is_garnet_vulkan_symlink "$link_path"; then
+            note "vulkan: preserving existing foreign symlink at $link_path"
+            return 0
+        fi
+        prev=$(readlink "$link_path")
+        rollback_symlink_paths+=("$link_path")
+        rollback_symlink_prev+=("$prev")
+        rm -f "$link_path"
+        ln -s "$target" "$link_path"
+        return 0
+    elif [ -e "$link_path" ]; then
+        note "vulkan: preserving existing non-Garnet file at $link_path"
+        return 0
+    fi
+    ensure_dir "$(dirname "$link_path")"
+    rollback_symlink_paths+=("$link_path")
+    rollback_symlink_prev+=("")
+    ln -s "$target" "$link_path"
 }
 ensure_dir() {  # path
     local path=$1 p
@@ -501,6 +584,16 @@ for name in native-bundle-check mtlprobe-direct garnettest native-translate prof
     record_path "$support/$name"
 done
 record_path "$R/Library/LaunchDaemons/com.garnet.native-translate.plist"
+if [ "$has_vulkan_icd" -eq 1 ]; then
+    record_path "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json"
+    record_path "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist"
+fi
+if [ "$has_vulkan_loader" -eq 1 ]; then
+    record_path "$R/Library/Vulkan/lib/libvulkan.1.dylib"
+fi
+if [ "$has_vulkan_bridge" -eq 1 ]; then
+    record_path "$R/Library/Vulkan/garnet-mvk-bridge/libMoltenVK.dylib"
+fi
 for path in "$GARNET_XLATE_DUMP_DIR" "$GARNET_SPV_CACHE_DIR" \
     "$GARNET_TRANSLATE_LOGS_DIR/translate.stdout" "$GARNET_TRANSLATE_LOGS_DIR/translate.stderr"; do
     record_path "$path"
@@ -516,6 +609,14 @@ rollback() {
             rm -rf "${rollback_targets[j]}"
             [ -z "${rollback_backups[j]}" ] || cp -pR "${rollback_backups[j]}" "${rollback_targets[j]}"
         done
+        if [ "${#rollback_symlink_paths[@]}" -gt 0 ]; then
+            for ((j=${#rollback_symlink_paths[@]}-1; j>=0; j--)); do
+                rm -f "${rollback_symlink_paths[j]}"
+                if [ -n "${rollback_symlink_prev[j]}" ]; then
+                    ln -s "${rollback_symlink_prev[j]}" "${rollback_symlink_paths[j]}"
+                fi
+            done
+        fi
         if [ -f "$backup/legacy-map.tsv" ]; then
             while IFS=$'\t' read -r original saved; do
                 [ -n "$original" ] || continue
@@ -541,9 +642,16 @@ rollback() {
                 fi
             done
         fi
-        # ensure_dir records deepest-first; remove in that same order.
-        for ((j=0; j<${#rollback_dirs[@]}; j++)); do
-            rmdir "${rollback_dirs[j]}" >/dev/null 2>&1 || :
+        # Repeat rmdir passes so sibling subdirs (e.g. Library/Vulkan/{icd.d,lib,garnet-mvk-bridge})
+        # are removed before their newly created parent (Library/Vulkan).
+        local removed_any=1
+        while [ "$removed_any" -eq 1 ]; do
+            removed_any=0
+            for ((j=0; j<${#rollback_dirs[@]}; j++)); do
+                if [ -d "${rollback_dirs[j]}" ] && rmdir "${rollback_dirs[j]}" >/dev/null 2>&1; then
+                    removed_any=1
+                fi
+            done
         done
         printf 'Installation failed (exit %s). ESP, config, boot-args, Aux KC and userspace restored. Backup: %s\n' \
             "$result" "$backup" >&2
@@ -639,6 +747,38 @@ fi
 install_item "$work/com.garnet.native-translate.plist" \
     "$R/Library/LaunchDaemons/com.garnet.native-translate.plist"
 chmod 644 "$R/Library/LaunchDaemons/com.garnet.native-translate.plist"
+
+if [ "$has_vulkan_icd" -eq 1 ]; then
+    ensure_dir "$R/Library/Vulkan/icd.d"
+    ensure_dir "$R/Library/LaunchAgents"
+    chmod 755 "$R/Library/Vulkan" "$R/Library/Vulkan/icd.d" "$R/Library/LaunchAgents"
+    install_item "$vulkan_icd_src" "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json"
+    chmod 644 "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json"
+    install_garnet_vulkan_symlink "$R/usr/local/share/vulkan/icd.d/radeon_icd.x86_64.json" \
+        /Library/Vulkan/icd.d/radeon_icd.x86_64.json
+    chmod 755 "$R/usr/local" "$R/usr/local/share" "$R/usr/local/share/vulkan" "$R/usr/local/share/vulkan/icd.d" 2>/dev/null || :
+    write_vulkan_env_agent_plist "$stage/com.garnet.vulkan-env.plist"
+    install_item "$stage/com.garnet.vulkan-env.plist" \
+        "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist"
+    chmod 644 "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist"
+fi
+if [ "$has_vulkan_loader" -eq 1 ]; then
+    ensure_dir "$R/Library/Vulkan/lib"
+    chmod 755 "$R/Library/Vulkan" "$R/Library/Vulkan/lib"
+    install_item "$vulkan_loader_src" "$R/Library/Vulkan/lib/libvulkan.1.dylib"
+    chmod 755 "$R/Library/Vulkan/lib/libvulkan.1.dylib"
+    install_garnet_vulkan_symlink "$R/usr/local/lib/libvulkan.1.dylib" \
+        /Library/Vulkan/lib/libvulkan.1.dylib
+    install_garnet_vulkan_symlink "$R/usr/local/lib/libvulkan.dylib" \
+        /Library/Vulkan/lib/libvulkan.1.dylib
+    chmod 755 "$R/usr/local" "$R/usr/local/lib" 2>/dev/null || :
+fi
+if [ "$has_vulkan_bridge" -eq 1 ]; then
+    ensure_dir "$R/Library/Vulkan/garnet-mvk-bridge"
+    chmod 755 "$R/Library/Vulkan" "$R/Library/Vulkan/garnet-mvk-bridge"
+    install_item "$vulkan_bridge_src" "$R/Library/Vulkan/garnet-mvk-bridge/libMoltenVK.dylib"
+    chmod 755 "$R/Library/Vulkan/garnet-mvk-bridge/libMoltenVK.dylib"
+fi
 
 if [ "$install_mode" = auxkc ]; then
     # The Aux KC is rebuilt only after Garnet and GarnetAccel exist at their final paths.

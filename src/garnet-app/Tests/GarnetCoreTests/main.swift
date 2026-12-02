@@ -3897,6 +3897,7 @@ struct GarnetCoreTestsRunner {
             try runVideoToolboxLaunchTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runHardwareVideoSelfcheckTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runAppColdCacheTests(tempRoot: tempRoot) { name, result in check(name, result) }
+            try runVulkanRoutingTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runOptionalReal25G332Checks()
         } catch {
             failed += 1

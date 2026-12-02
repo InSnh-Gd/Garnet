@@ -80,9 +80,32 @@ current_paths() {
         "$support/native-bundle-check" \
         "$support/mtlprobe-direct" "$support/garnettest" "$support/native-translate" "$support/profile" \
         "$R/Library/LaunchDaemons/com.garnet.native-translate.plist" \
+        "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist" \
+        "$GARNET_SUPPORT_ROOT/vulkan-routing.json" \
+        "$R/Library/Vulkan/icd.d" \
+        "$R/Library/Vulkan/lib" \
+        "$R/Library/Vulkan/garnet-mvk-bridge" \
+        "$R/Library/Vulkan/garnet-cxroot" \
         "$oc/Kexts/$GARNET_BUNDLE" \
         "$oc/Kexts/RDNA4Bringup.kext" \
         "$oc/Kexts/RDNA4FB.kext" "$oc/Kexts/Navi48Bringup.kext"
+}
+
+is_garnet_vulkan_symlink() {  # path
+    local p=$1 target
+    [ -L "$p" ] || return 1
+    target=$(readlink "$p" 2>/dev/null || :)
+    case "$target" in
+        /Library/Vulkan|/Library/Vulkan/*) return 0;;
+        *) return 1;;
+    esac
+}
+
+vulkan_usr_local_links() {
+    printf '%s\n' \
+        "$R/usr/local/share/vulkan/icd.d/radeon_icd.x86_64.json" \
+        "$R/usr/local/lib/libvulkan.1.dylib" \
+        "$R/usr/local/lib/libvulkan.dylib"
 }
 
 next="$stage/config-next.plist"
@@ -132,6 +155,18 @@ if [ "$check" -eq 1 ]; then
         p="$R/Library/LaunchDaemons/$d.plist"
         [ ! -e "$p" ] || printf 'STOP=%s\n' "$d"
     done
+    if [ "$legacy_only" -eq 0 ]; then
+        if [ -e "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist" ]; then
+            printf 'STOP_AGENT=com.garnet.vulkan-env\n'
+        fi
+        while IFS= read -r vlink; do
+            if is_garnet_vulkan_symlink "$vlink"; then
+                printf 'REMOVE_VULKAN_SYMLINK=%s\n' "$vlink"
+            elif [ -e "$vlink" ] || [ -L "$vlink" ]; then
+                printf 'PRESERVE_FOREIGN_VULKAN=%s\n' "$vlink"
+            fi
+        done < <(vulkan_usr_local_links)
+    fi
     [ "$legacy_only" -eq 1 ] || printf 'KERNEL_REMOVE=%s\nKERNEL_DISABLE=%s\n' "$GARNET_BUNDLE" "$ACCEL_BUNDLE"
     if [ "${#oc_extra_kexts[@]}" -gt 0 ]; then
         printf 'OC_REMAINING_KEXTS=%s\n' "${oc_extra_kexts[*]}"
@@ -200,6 +235,14 @@ rollback() {
                 mv "$saved" "$original"
             done < "$removed_map"
         fi
+        if [ -f "$backup/vulkan-symlinks.tsv" ]; then
+            while IFS=$'\t' read -r link_path link_target; do
+                [ -n "$link_path" ] || continue
+                mkdir -p "${link_path%/*}"
+                rm -f "$link_path"
+                ln -s "$link_target" "$link_path"
+            done < "$backup/vulkan-symlinks.tsv"
+        fi
         if [ -f "$backup/legacy-map.tsv" ]; then
             while IFS=$'\t' read -r original saved; do
                 [ -n "$original" ] || continue
@@ -248,12 +291,29 @@ if [ "$legacy_only" -eq 0 ]; then
     for d in com.garnet.native-translate; do
         launch_job_loaded "$d" && launchctl bootout "system/$d" >/dev/null 2>&1 || :
     done
+    gui_uid=${SUDO_UID:-}
+    if [ -n "$gui_uid" ] && [ "$gui_uid" != 0 ]; then
+        launchctl bootout "gui/$gui_uid/com.garnet.vulkan-env" >/dev/null 2>&1 || :
+    fi
+    for vvar in VK_DRIVER_FILES VK_ICD_FILENAMES LIBVULKAN_PATH GARNET_WSI_PRESENT_MODE; do
+        launchctl unsetenv "$vvar" >/dev/null 2>&1 || :
+    done
 fi
 
 while IFS= read -r p; do
     remove_item "$p"
 done < <(current_paths)
 if [ "$legacy_only" -eq 0 ]; then
+    while IFS= read -r vlink; do
+        if is_garnet_vulkan_symlink "$vlink"; then
+            vtarget=$(readlink "$vlink")
+            printf '%s\t%s\n' "$vlink" "$vtarget" >> "$backup/vulkan-symlinks.tsv"
+            rm -f "$vlink"
+            note "removed Garnet Vulkan symlink: $vlink -> $vtarget"
+        elif [ -e "$vlink" ] || [ -L "$vlink" ]; then
+            note "preserved non-Garnet Vulkan path: $vlink"
+        fi
+    done < <(vulkan_usr_local_links)
     for p in "$R"/private/tmp/garnet-* "$R"/private/var/tmp/garnet-* \
         "$LEGACY_RDNA4_XLATE_DUMP_DIR" \
         "$R"/private/tmp/rdna4m-* "$R"/private/var/tmp/rdna4m-*; do
@@ -268,6 +328,7 @@ remove_legacy "$backup"
 sync
 committed=1
 trap - EXIT
+[ "$legacy_only" -eq 1 ] || rmdir "$R/Library/Vulkan" >/dev/null 2>&1 || :
 rm -rf "$stage"
 if [ "${#oc_extra_kexts[@]}" -gt 0 ]; then
     printf 'WARN: OpenCore config still references %s; run `garnetctl restore-oc --config %s` before rebooting.\n' \

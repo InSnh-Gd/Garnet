@@ -19,7 +19,8 @@ let package = Package(
         .executableTarget(
             name: "GarnetCLI",
             dependencies: ["GarnetCore"],
-            path: "Sources/GarnetCLI"
+            path: "Sources/GarnetCLI",
+            swiftSettings: [.unsafeFlags(["-parse-as-library"])]
         ),
         .executableTarget(
             name: "GarnetApp",

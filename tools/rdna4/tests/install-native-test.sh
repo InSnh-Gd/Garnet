@@ -650,6 +650,59 @@ elif mode == "check-bootkc-installed":
     assert protected_signature() == (base_arg / "protected-before").read_text()
     trace = (base_arg / "trace").read_text()
     assert "kmutil " not in trace, trace
+elif mode == "add-vulkan-payload":
+    vk_dir = payload / "optional/vulkan"
+    bridge_dir = vk_dir / "garnet-mvk-bridge"
+    bridge_dir.mkdir(parents=True, exist_ok=True)
+    (vk_dir / "radeon_icd.x86_64.json").write_text(
+        '{"file_format_version":"1.0.1","ICD":{"library_path":"/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib","api_version":"1.4.305","is_portability_driver":false}}\n'
+    )
+    (vk_dir / "libvulkan.1.dylib").write_bytes(b"khronos-loader-fixture\n")
+    (bridge_dir / "libMoltenVK.dylib").write_bytes(b"reexport-bridge-fixture\n")
+    write_checksums(payload)
+elif mode == "check-vulkan-installed":
+    assert (root / "Library/Vulkan/icd.d/radeon_icd.x86_64.json").is_file()
+    assert (root / "Library/Vulkan/lib/libvulkan.1.dylib").is_file()
+    assert (root / "Library/Vulkan/garnet-mvk-bridge/libMoltenVK.dylib").is_file()
+    agent = root / "Library/LaunchAgents/com.garnet.vulkan-env.plist"
+    assert agent.is_file()
+    agent_plist = load(agent)
+    assert agent_plist["Label"] == "com.garnet.vulkan-env", agent_plist
+    assert agent_plist["ProgramArguments"] == [
+        "/Library/Application Support/Garnet/native/garnetctl",
+        "vulkan",
+        "apply-session-env",
+    ], agent_plist
+    icd_link = root / "usr/local/share/vulkan/icd.d/radeon_icd.x86_64.json"
+    assert icd_link.is_symlink() and os.readlink(icd_link) == "/Library/Vulkan/icd.d/radeon_icd.x86_64.json"
+    if sys.argv[3] == "all-owned":
+        l1 = root / "usr/local/lib/libvulkan.1.dylib"
+        l0 = root / "usr/local/lib/libvulkan.dylib"
+        assert l1.is_symlink() and os.readlink(l1) == "/Library/Vulkan/lib/libvulkan.1.dylib"
+        assert l0.is_symlink() and os.readlink(l0) == "/Library/Vulkan/lib/libvulkan.1.dylib"
+elif mode == "check-vulkan-uninstalled":
+    for rel in (
+        "Library/Vulkan/icd.d",
+        "Library/Vulkan/lib",
+        "Library/Vulkan/garnet-mvk-bridge",
+        "Library/Vulkan/garnet-cxroot",
+        "Library/LaunchAgents/com.garnet.vulkan-env.plist",
+        "usr/local/share/vulkan/icd.d/radeon_icd.x86_64.json",
+    ):
+        p = root / rel
+        assert not p.exists() and not p.is_symlink(), ("still present after uninstall", rel)
+    if sys.argv[3] == "all-owned":
+        for rel in ("usr/local/lib/libvulkan.1.dylib", "usr/local/lib/libvulkan.dylib"):
+            p = root / rel
+            assert not p.exists() and not p.is_symlink(), ("owned symlink left behind", rel)
+    else:
+        f1 = root / "usr/local/lib/libvulkan.1.dylib"
+        f0 = root / "usr/local/lib/libvulkan.dylib"
+        assert f1.is_file() and not f1.is_symlink() and f1.read_bytes() == b"user-lunarg-sdk-loader\n"
+        assert f0.is_symlink() and os.readlink(f0) == "/usr/local/Cellar/vulkan-loader/libvulkan.1.dylib"
+    trace = (base_arg / "trace").read_text()
+    for vvar in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES", "LIBVULKAN_PATH", "GARNET_WSI_PRESENT_MODE"):
+        assert f"launchctl unsetenv {vvar}" in trace, (vvar, trace)
 else:
     sys.exit("unknown assertion mode: " + mode)
 PY
@@ -1174,6 +1227,76 @@ case_bootkc_rollback() {
     unset RDNA4_DEPLOY_STUB_FAIL
     check rollback 'Library/Application Support/Garnet/backups'
 }
+case_vulkan_install_and_uninstall() {
+    fresh vulkan-install-uninstall
+    check add-vulkan-payload
+    before_check
+    deploy install --check
+    assert_check_unchanged
+    grep -Fq 'VULKAN_ICD_INSTALL=' "$base/output"
+    grep -Fq 'VULKAN_LOADER_INSTALL=' "$base/output"
+    grep -Fq 'VULKAN_BRIDGE_INSTALL=' "$base/output"
+    grep -Fq 'VULKAN_AGENT_INSTALL=' "$base/output"
+
+    deploy install
+    check check-vulkan-installed all-owned
+    # Seed a T4b CX_ROOT mirror directory to verify uninstall cleans it too.
+    mkdir -p "$base/root/Library/Vulkan/garnet-cxroot"
+    printf 'mirror\n' > "$base/root/Library/Vulkan/garnet-cxroot/marker"
+
+    before_check
+    deploy uninstall --check
+    assert_check_unchanged
+    grep -Fq 'STOP_AGENT=com.garnet.vulkan-env' "$base/output"
+    grep -Fq 'REMOVE_VULKAN_SYMLINK=' "$base/output"
+
+    : > "$base/trace"
+    deploy uninstall
+    check check-vulkan-uninstalled all-owned
+}
+case_vulkan_preserve_foreign_usr_local() {
+    fresh vulkan-preserve-foreign
+    check add-vulkan-payload
+    mkdir -p "$base/root/usr/local/lib"
+    printf 'user-lunarg-sdk-loader\n' > "$base/root/usr/local/lib/libvulkan.1.dylib"
+    ln -s /usr/local/Cellar/vulkan-loader/libvulkan.1.dylib "$base/root/usr/local/lib/libvulkan.dylib"
+
+    deploy install
+    check check-vulkan-installed foreign-preserved
+    [ -f "$base/root/usr/local/lib/libvulkan.1.dylib" ] && [ ! -L "$base/root/usr/local/lib/libvulkan.1.dylib" ]
+    [ "$(readlink "$base/root/usr/local/lib/libvulkan.dylib")" = /usr/local/Cellar/vulkan-loader/libvulkan.1.dylib ]
+
+    before_check
+    deploy uninstall --check
+    assert_check_unchanged
+    grep -Fq 'PRESERVE_FOREIGN_VULKAN=' "$base/output"
+
+    : > "$base/trace"
+    deploy uninstall
+    check check-vulkan-uninstalled foreign-preserved
+}
+case_vulkan_rollback() {
+    fresh vulkan-install-rollback
+    check add-vulkan-payload
+    before
+    export RDNA4_DEPLOY_STUB_FAIL=sync
+    expect_failure 'Installation failed (exit 9)' deploy install
+    unset RDNA4_DEPLOY_STUB_FAIL
+    check rollback 'Library/Application Support/Garnet/backups'
+    [ ! -e "$base/root/Library/Vulkan/icd.d/radeon_icd.x86_64.json" ]
+    [ ! -L "$base/root/usr/local/share/vulkan/icd.d/radeon_icd.x86_64.json" ]
+    [ ! -L "$base/root/usr/local/lib/libvulkan.1.dylib" ]
+
+    fresh vulkan-uninstall-rollback
+    check add-vulkan-payload
+    deploy install
+    before
+    export RDNA4_DEPLOY_STUB_FAIL=sync
+    expect_failure 'Uninstall failed (exit 9)' deploy uninstall
+    unset RDNA4_DEPLOY_STUB_FAIL
+    check rollback 'Library/Application Support/Garnet/backups/uninstall.*'
+    check check-vulkan-installed all-owned
+}
 
 base=
 failures=0
@@ -1227,5 +1350,8 @@ run_case x1-bootkc-check case_bootkc_check
 run_case x2-bootkc-install-full-sip case_bootkc_install_full_sip
 run_case x3-bootkc-rejections case_bootkc_rejections
 run_case x4-bootkc-rollback case_bootkc_rollback
-printf 'DEPLOY_SUITE cases=32 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
+run_case y1-vulkan-install-and-uninstall case_vulkan_install_and_uninstall
+run_case y2-vulkan-preserve-foreign-usr-local case_vulkan_preserve_foreign_usr_local
+run_case y3-vulkan-install-uninstall-rollback case_vulkan_rollback
+printf 'DEPLOY_SUITE cases=35 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
 [ "$failures" -eq 0 ]

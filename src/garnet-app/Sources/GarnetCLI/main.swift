@@ -58,6 +58,8 @@ struct GarnetCLI {
                 return try cmdLaunch(rest)
             case "denylist":
                 return try cmdDenylist(rest)
+            case "vulkan":
+                return try cmdVulkan(rest)
             case "export-pcibarcompat":
                 return try cmdExportPCIBarCompat(rest)
             case "export-recovery-tool":
@@ -79,13 +81,13 @@ struct GarnetCLI {
 
     // MARK: - Option Parsing Helpers
 
-    private struct ParsedArgs {
+    struct ParsedArgs {
         var flags: Set<String> = []
         var options: [String: String] = [:]
         var positional: [String] = []
     }
 
-    private static func parse(_ args: [String], valueFlags: Set<String>, boolFlags: Set<String>) throws -> ParsedArgs {
+    static func parse(_ args: [String], valueFlags: Set<String>, boolFlags: Set<String>) throws -> ParsedArgs {
         var out = ParsedArgs()
         var i = 0
         while i < args.count {
@@ -134,7 +136,7 @@ struct GarnetCLI {
         throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "Cannot locate embedded Payload; pass --payload <dir>"])
     }
 
-    private static func buildEnv(sysRoot: String?, runner: CommandRunning = ProcessCommandRunner()) -> HostEnvironment {
+    static func buildEnv(sysRoot: String?, runner: CommandRunning = ProcessCommandRunner()) -> HostEnvironment {
         let rootURL = URL(fileURLWithPath: (sysRoot?.isEmpty == false ? sysRoot! : "/")).standardizedFileURL
         return HostEnvironment(sysRoot: rootURL, runner: runner)
     }
@@ -159,7 +161,7 @@ struct GarnetCLI {
         return false
     }
 
-    private static func emitJSON<T: Encodable>(_ value: T) throws {
+    static func emitJSON<T: Encodable>(_ value: T) throws {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         let data = try enc.encode(value)
@@ -967,6 +969,15 @@ struct GarnetCLI {
           app-profile remove <app-or-id> [--store <path>] [--json]
           launch [--async-pso] [--store <path>] [--dry-run] [--json] <app-or-bundle-id> [-- args...]
           denylist <list|add-app|add-bundle|add-proc|remove-bundle|remove-proc|clear|sync> [...]
+          vulkan status [--sysroot <dir>] [--json]
+          vulkan enable [--wsi-mode auto|metal|iosurface|vram-shadow] [--sysroot <dir>] [--json]
+          vulkan disable [--sysroot <dir>] [--json]
+          vulkan apply-session-env [--sysroot <dir>] [--json]
+          vulkan wsi-mode <auto|metal|iosurface|vram-shadow> [--sysroot <dir>] [--json]
+          vulkan deny <add|remove|list> [target] [--scope system|user|merged] [--sysroot <dir>] [--json]
+          vulkan scan [--sysroot <dir>] [--json]
+          vulkan steam <override|clear> <appid> [--vdf <path>] [--wsi-mode auto|metal|iosurface|vram-shadow] [--sysroot <dir>] [--json]
+          vulkan bottle <list|enable|undo|run> [name] [--crossover-app <path>] [--dry-run] [--sysroot <dir>] [--json] [-- args...]
           export-pcibarcompat [--payload <dir>] --out <dest-dir> [--json]
           export-recovery-tool [--payload <dir>] --out <dest-dir> [--json]
           export-anchor-injector [--payload <dir>] --out <dest-dir> [--json]
