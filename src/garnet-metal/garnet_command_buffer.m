@@ -419,7 +419,7 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
         gm_mutex_lock(qmu);
         BOOL inFifo = NO;
         for (uint32_t i = 0u; i < _q->_sched.fifo_count; ++i) {
-            uint32_t idx = (_q->_sched.fifo_head + i) % GM_CMD_FIFO_CAP;
+            uint32_t idx = (_q->_sched.fifo_head + i) % GM_QPIPE_MAX_DEPTH;
             if (_q->_sched.fifo[idx] == &_core) { inFifo = YES; break; }
         }
         while (inFifo && _q->_sched.fifo_count > 0u) {
