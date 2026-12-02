@@ -1,15 +1,47 @@
 /*
- * garnet_commands.m - Thin ObjC ABI shell over core/gm_command_sched for
- * RDNA4CommandQueue, RDNA4CommandSegment, RDNA4TimelineWaitEntry, and
- * cross-queue fence/event synchronization helpers.
+ * garnet_commands.m - Production RDNA4CommandQueue, RDNA4CommandSegment,
+ * RDNA4TimelineWaitEntry, and cross-queue fence/event synchronization helpers
+ * over core/gm_command_sched.
  */
 #include "garnet_metal_internal.h"
 #include "garnet_commands_internal.h"
 #include "garnet_pipelines_internal.h"
+#include <time.h>
 
 GARNET_INTERNAL void rdna4_dp_prewarm(unsigned depth) {
-    (void)depth;
-    /* Pre-warms depth-stencil / render pass pool entries via gm_pipeline_core. */
+    if (!RDNA4R.ok || !RDNA4R.coreDev.vk.create_descriptor_pool) return;
+    if (depth == 0u) depth = 1u;
+    if (depth > 4u) depth = 4u;
+    static const VkDescriptorPoolSize poolSizes[] = {
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64u },
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  64u },
+        { VK_DESCRIPTOR_TYPE_SAMPLER,        32u },
+    };
+    for (unsigned i = 0u; i < depth; ++i) {
+        VkDescriptorPoolCreateInfo pci = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+            .maxSets = 32u,
+            .poolSizeCount = (uint32_t)(sizeof(poolSizes) / sizeof(poolSizes[0])),
+            .pPoolSizes = poolSizes,
+        };
+        VkDescriptorPool dp = VK_NULL_HANDLE;
+        if (RDNA4R.coreDev.vk.create_descriptor_pool(RDNA4R.dev, &pci, NULL, &dp) == VK_SUCCESS &&
+            dp != VK_NULL_HANDLE && RDNA4R.coreDev.vk.destroy_descriptor_pool) {
+            RDNA4R.coreDev.vk.destroy_descriptor_pool(RDNA4R.dev, dp, NULL);
+        }
+    }
+    /* Pre-warm common WindowServer render pass formats. */
+    static const VkFormat wsFmts[] = {
+        VK_FORMAT_B8G8R8A8_UNORM,
+        VK_FORMAT_R16G16B16A16_SFLOAT,
+    };
+    for (unsigned i = 0u; i < 2u; ++i) {
+        VkRenderPass rp = rdna4_mk_rp(&wsFmts[i], 1u, VK_FORMAT_UNDEFINED, 1u);
+        if (rp != VK_NULL_HANDLE && RDNA4R.coreDev.vk.destroy_render_pass) {
+            RDNA4R.coreDev.vk.destroy_render_pass(RDNA4R.dev, rp, NULL);
+        }
+    }
 }
 
 GARNET_INTERNAL uint64_t rdna4_fence_take(RDNA4Fence *f) {
@@ -21,12 +53,19 @@ GARNET_INTERNAL void rdna4_fence_give(RDNA4Fence *f, uint64_t serial) {
 }
 
 GARNET_INTERNAL BOOL rdna4_fence_wait_serial(uint64_t serial, uint64_t timeoutNs) {
-    (void)timeoutNs;
     if (!serial) return YES;
-    return atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire) >= serial;
+    uint64_t start = rdna4_now();
+    for (;;) {
+        if (atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire) >= serial)
+            return YES;
+        if (gm_vk_is_quarantined(&RDNA4R.coreDev)) return NO;
+        if (timeoutNs == 0ull || (rdna4_now() - start) >= timeoutNs) return NO;
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 250000L };
+        nanosleep(&ts, NULL);
+    }
 }
 
-static void rdna4_fence_close(uint64_t serial) {
+GARNET_INTERNAL void rdna4_fence_close(uint64_t serial) {
     if (serial) gm_memory_pool_complete_serial(&RDNA4P.core, serial);
 }
 
@@ -43,8 +82,20 @@ GARNET_INTERNAL void rdna4_event_set_value(id ev, uint64_t val) {
     if (rdna4_event_is_shared(ev)) [(id<MTLSharedEvent>)ev setSignaledValue:val];
 }
 
-GARNET_INTERNAL BOOL rdna4_event_failed(id ev) { (void)ev; return NO; }
-GARNET_INTERNAL void rdna4_event_fail_signals(id ev, NSError *err) { (void)ev; (void)err; }
+GARNET_INTERNAL BOOL rdna4_event_failed(id ev) {
+    if (!ev) return NO;
+    if ([ev respondsToSelector:@selector(rdna4Failed)]) {
+        return ((BOOL (*)(id, SEL))objc_msgSend)(ev, @selector(rdna4Failed));
+    }
+    return NO;
+}
+
+GARNET_INTERNAL void rdna4_event_fail_signals(id ev, NSError *err) {
+    if (!ev) return;
+    if ([ev respondsToSelector:@selector(rdna4FailWithError:)]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(ev, @selector(rdna4FailWithError:), err);
+    }
+}
 
 GARNET_INTERNAL NSArray<RDNA4ResidencySnapshot *> *rdna4_mtl4_queue_residency_snapshots(id queue) {
     if ([queue isKindOfClass:RDNA4CommandQueue.class])
@@ -60,28 +111,96 @@ GARNET_INTERNAL NSArray<RDNA4ResidencySnapshot *> *rdna4_mtl4_queue_residency_sn
 
 @implementation RDNA4CommandQueue
 
++ (void)load {
+    Protocol *protos[] = { @protocol(MTLCommandQueue) };
+    rdna4_add_protocols(self, protos, 1u);
+}
+
 - (instancetype)initWithDevice:(id)dev {
     self = [super init];
     if (!self) return nil;
     _dev = dev;
     _residencySets = [NSMutableArray array];
     pthread_mutex_init(&_resMu, NULL);
-    bool forceSerial = (access("/private/tmp/garnet-serial-queue", F_OK) == 0);
+    pthread_mutex_init(&_poolMu, NULL);
+    bool forceSerial = (access(GM_SERIAL_QUEUE_KILL, F_OK) == 0);
     if (RDNA4R.ok) {
         gm_cmd_sched_init(&_sched, &RDNA4R.coreDev, &RDNA4R.managedMgr, &RDNA4P.core, forceSerial);
+        if (RDNA4R.coreDev.vk.create_command_pool) {
+            VkCommandPoolCreateInfo gci = {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT |
+                         VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
+                .queueFamilyIndex = RDNA4R.qfi,
+            };
+            (void)RDNA4R.coreDev.vk.create_command_pool(RDNA4R.dev, &gci, NULL, &_gfxPool);
+            if (RDNA4R.asyncComputeOn && RDNA4R.computeQfi != RDNA4R.qfi) {
+                VkCommandPoolCreateInfo cci = {
+                    .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                    .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT |
+                             VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
+                    .queueFamilyIndex = RDNA4R.computeQfi,
+                };
+                (void)RDNA4R.coreDev.vk.create_command_pool(RDNA4R.dev, &cci, NULL, &_compPool);
+            }
+        }
         if (rdna4_is_ws()) rdna4_dp_prewarm(2u);
     }
     return self;
 }
 
 - (void)dealloc {
+    pthread_mutex_lock(&_poolMu);
+    if (RDNA4R.ok && RDNA4R.coreDev.vk.destroy_command_pool) {
+        if (_compPool != VK_NULL_HANDLE) {
+            RDNA4R.coreDev.vk.destroy_command_pool(RDNA4R.dev, _compPool, NULL);
+            _compPool = VK_NULL_HANDLE;
+        }
+        if (_gfxPool != VK_NULL_HANDLE) {
+            RDNA4R.coreDev.vk.destroy_command_pool(RDNA4R.dev, _gfxPool, NULL);
+            _gfxPool = VK_NULL_HANDLE;
+        }
+    }
+    pthread_mutex_unlock(&_poolMu);
     gm_cmd_sched_destroy(&_sched);
+    pthread_mutex_destroy(&_poolMu);
     pthread_mutex_destroy(&_resMu);
 }
 
 - (id)device { return _dev; }
 - (NSString *)label { return _lbl; }
 - (void)setLabel:(NSString *)l { _lbl = [l copy]; }
+- (void)insertDebugCaptureBoundary {}
+
+- (VkCommandBuffer)rdna4AllocCmdFromPool:(VkCommandPool *)outPool {
+    if (outPool) *outPool = VK_NULL_HANDLE;
+    if (!RDNA4R.ok || !RDNA4R.coreDev.vk.allocate_command_buffers) return VK_NULL_HANDLE;
+    pthread_mutex_lock(&_poolMu);
+    VkCommandPool pool = _gfxPool != VK_NULL_HANDLE ? _gfxPool : RDNA4R.opool;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (pool != VK_NULL_HANDLE) {
+        VkCommandBufferAllocateInfo ai = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = pool,
+            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = 1u,
+        };
+        if (RDNA4R.coreDev.vk.allocate_command_buffers(RDNA4R.dev, &ai, &cmd) != VK_SUCCESS) {
+            cmd = VK_NULL_HANDLE;
+        }
+    }
+    pthread_mutex_unlock(&_poolMu);
+    if (cmd != VK_NULL_HANDLE && outPool) *outPool = pool;
+    return cmd;
+}
+
+- (void)rdna4FreeCmd:(VkCommandBuffer)cmd pool:(VkCommandPool)pool {
+    if (cmd == VK_NULL_HANDLE || pool == VK_NULL_HANDLE || !RDNA4R.ok) return;
+    if (!RDNA4R.coreDev.vk.free_command_buffers) return;
+    pthread_mutex_lock(&_poolMu);
+    RDNA4R.coreDev.vk.free_command_buffers(RDNA4R.dev, pool, 1u, &cmd);
+    pthread_mutex_unlock(&_poolMu);
+}
 
 - (void)addResidencySet:(id<MTLResidencySet>)residencySet {
     if (![residencySet isKindOfClass:RDNA4ResidencySet.class]) return;
@@ -91,11 +210,19 @@ GARNET_INTERNAL NSArray<RDNA4ResidencySnapshot *> *rdna4_mtl4_queue_residency_sn
     pthread_mutex_unlock(&_resMu);
 }
 
+- (void)addResidencySets:(const id<MTLResidencySet> *)residencySets count:(NSUInteger)count {
+    for (NSUInteger i = 0; i < count; ++i) [self addResidencySet:residencySets[i]];
+}
+
 - (void)removeResidencySet:(id<MTLResidencySet>)residencySet {
     if (![residencySet isKindOfClass:RDNA4ResidencySet.class]) return;
     pthread_mutex_lock(&_resMu);
     [_residencySets removeObject:(RDNA4ResidencySet *)residencySet];
     pthread_mutex_unlock(&_resMu);
+}
+
+- (void)removeResidencySets:(const id<MTLResidencySet> *)residencySets count:(NSUInteger)count {
+    for (NSUInteger i = 0; i < count; ++i) [self removeResidencySet:residencySets[i]];
 }
 
 - (NSArray<RDNA4ResidencySnapshot *> *)rdna4ResidencySnapshots {
@@ -110,11 +237,16 @@ GARNET_INTERNAL NSArray<RDNA4ResidencySnapshot *> *rdna4_mtl4_queue_residency_sn
 }
 
 - (id<MTLCommandBuffer>)commandBuffer {
-    return [[RDNA4CommandBuffer alloc] initWithQueue:self];
+    return (id<MTLCommandBuffer>)[[RDNA4CommandBuffer alloc] initWithQueue:self];
 }
 
 - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences {
-    return [[RDNA4CommandBuffer alloc] initWithQueue:self];
+    return (id<MTLCommandBuffer>)[[RDNA4CommandBuffer alloc] initWithQueue:self];
+}
+
+- (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)desc {
+    (void)desc;
+    return [self commandBuffer];
 }
 
 @end

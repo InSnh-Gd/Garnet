@@ -152,6 +152,11 @@ build_arch() {
     done
 
     local link_libs=(-framework Foundation -framework Metal -framework IOKit -framework IOSurface)
+    if [[ "${arch}" == "x86_64" && -n "${RADV_DYLIB}" && -f "${RADV_DYLIB}" ]]; then
+        link_libs+=("${RADV_DYLIB}" -Wl,-rpath,@loader_path/../Frameworks)
+    else
+        link_libs+=(-Wl,-undefined,dynamic_lookup)
+    fi
     if [[ -n "${GARNET_FFX_SDK:-}" && -n "${GARNET_FSR3_SHADERS:-}" ]]; then
         link_libs+=(-lc++)
     fi
