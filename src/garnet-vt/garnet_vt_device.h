@@ -36,6 +36,7 @@ VkResult garnet_vt_acquire_shared_device(VkQueueFlagBits direction, bool needTra
                                          PFN_vkGetInstanceProcAddr proc,
                                          struct garnet_vt_shared_device **outShared);
 void garnet_vt_retain_shared_device(struct garnet_vt_shared_device *shared);
+struct garnet_vt_shared_device *garnet_vt_retain_shared_for_device(struct garnet_vt_device *device);
 void garnet_vt_release_shared_device(struct garnet_vt_shared_device *shared);
 struct garnet_vt_device *garnet_vt_shared_device_get(struct garnet_vt_shared_device *shared);
 uint32_t garnet_vt_shared_device_refcount(const struct garnet_vt_shared_device *shared);

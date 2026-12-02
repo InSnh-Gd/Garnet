@@ -17,6 +17,7 @@
 /* ---------- Shared Decode Engine (H.264 / HEVC) ---------- */
 
 struct garnet_vt_decode_engine {
+    struct garnet_vt_shared_device *sharedOwner;
     struct garnet_video_device handles;
     uint32_t fourcc;
     uint32_t bitDepth;
@@ -109,7 +110,9 @@ static void decode_engine_free_now(void *session) {
         pthread_mutex_destroy(&eng->imports.lock);
     }
     if (eng->lockInit) pthread_mutex_destroy(&eng->lock);
+    struct garnet_vt_shared_device *owner = eng->sharedOwner;
     free(eng);
+    garnet_vt_release_shared_device(owner);
 }
 
 static VkResult setup_h264_decode_session(struct garnet_vt_decode_engine *eng,
@@ -320,6 +323,7 @@ VkResult garnet_vt_decode_engine_create(struct garnet_vt_device *device,
 
     struct garnet_vt_decode_engine *eng = calloc(1, sizeof(*eng));
     if (!eng) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    eng->sharedOwner = garnet_vt_retain_shared_for_device(device);
     eng->handles = device->handles;
     eng->fourcc = config->fourcc;
     eng->bitDepth = config->bitDepth;
@@ -375,7 +379,7 @@ VkResult garnet_vt_decode_engine_submit(struct garnet_vt_decode_engine *engine,
     }
 
     struct nal_scan_result scan;
-    const bool preSplit = req->sliceOffsets && req->sliceCount;
+    const bool preSplit = engine->sessionReady && req->sliceOffsets && req->sliceCount;
     VkResult res = VK_SUCCESS;
     if (!preSplit) {
         res = scan_nals(engine->fourcc, req->bitstream, req->bitstreamBytes, req->nalLengthSize, &scan);
@@ -405,9 +409,6 @@ VkResult garnet_vt_decode_engine_submit(struct garnet_vt_decode_engine *engine,
                 return res;
             }
         }
-    } else if (!engine->sessionReady) {
-        pthread_mutex_unlock(&engine->lock);
-        return VK_ERROR_INITIALIZATION_FAILED;
     }
 
     /* Serialize if a prior in-flight frame fell back to shared CPU staging. */
@@ -591,6 +592,7 @@ struct encode_slot_record {
 #define GARNET_VT_ENC_HISTORY 16u
 
 struct garnet_vt_encode_engine {
+    struct garnet_vt_shared_device *sharedOwner;
     struct garnet_video_device handles;
     uint32_t fourcc;
     uint32_t bitDepth;
@@ -669,7 +671,9 @@ static void encode_engine_free_now(void *session) {
         pthread_mutex_destroy(&eng->imports.lock);
     }
     if (eng->lockInit) pthread_mutex_destroy(&eng->lock);
+    struct garnet_vt_shared_device *owner = eng->sharedOwner;
     free(eng);
+    garnet_vt_release_shared_device(owner);
 }
 
 VkResult garnet_vt_encode_engine_create(struct garnet_vt_device *device,
@@ -694,6 +698,7 @@ VkResult garnet_vt_encode_engine_create(struct garnet_vt_device *device,
 
     struct garnet_vt_encode_engine *eng = calloc(1, sizeof(*eng));
     if (!eng) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    eng->sharedOwner = garnet_vt_retain_shared_for_device(device);
     eng->handles = device->handles;
     eng->fourcc = config->fourcc;
     eng->bitDepth = depth;

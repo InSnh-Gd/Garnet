@@ -1660,6 +1660,116 @@ static void test_shared_va_gva_engine(void) {
     free(encBacking);
     garnet_vt_release_shared_device(sharedEnc);
 
+    /* Frame-0 Annex-B decode with non-NULL sliceOffsets hints must still auto-init VPS/SPS/PPS. */
+    struct garnet_vt_shared_device *sharedHint = NULL;
+    assert(garnet_vt_acquire_shared_device(VK_QUEUE_VIDEO_DECODE_BIT_KHR, true, NULL, mk_inst_proc, &sharedHint) ==
+           VK_SUCCESS);
+    struct garnet_vt_device *hintDev = garnet_vt_shared_device_get(sharedHint);
+    struct garnet_vt_decode_engine *hintDec = NULL;
+    assert(garnet_vt_decode_engine_create(hintDev, &decCfg, &hintDec) == VK_SUCCESS);
+    assert(garnet_vt_shared_device_refcount(sharedHint) == 2);
+    void *hintBacking = NULL;
+    assert(posix_memalign(&hintBacking, 4096, 512u * 300u) == 0);
+    const struct garnet_vt_surface hintSurf = {
+        .id = 4001, .base = (uintptr_t)hintBacking, .owner = hintBacking,
+        .layout = { .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .width = 320, .height = 180,
+                    .bytes = 512u * 270u, .offset = {0, 512u * 180u}, .pitch = {512, 512} },
+    };
+    const uint32_t hintSliceOffs[1] = {0};
+    const struct garnet_vt_decode_submit hintReq = {
+        .bitstream = annexB, .bitstreamBytes = len, .nalLengthSize = 0,
+        .sliceOffsets = hintSliceOffs, .sliceCount = 1,
+        .outputSurface = &hintSurf,
+    };
+    uint64_t fHint = 0;
+    assert(garnet_vt_decode_engine_submit(hintDec, &hintReq, &fHint) == VK_SUCCESS && fHint > 0);
+    assert(garnet_vt_decode_engine_flush(hintDec, GARNET_VT_DEFAULT_TIMEOUT_NS) == VK_SUCCESS);
+    garnet_vt_decode_engine_destroy(hintDec);
+    assert(garnet_vt_shared_device_refcount(sharedHint) == 1);
+    garnet_vt_release_shared_device(sharedHint);
+    free(hintBacking);
+
+    /* Wedged decode engine teardown: caller releases shared device immediately, VkDevice stays alive
+     * until background retire queue finishes retiring the wedged frame (zero UAF). */
+    struct garnet_vt_shared_device *sharedWedgeDec = NULL;
+    assert(garnet_vt_acquire_shared_device(VK_QUEUE_VIDEO_DECODE_BIT_KHR, true, NULL, mk_inst_proc,
+                                           &sharedWedgeDec) == VK_SUCCESS);
+    struct garnet_vt_device *wDecDev = garnet_vt_shared_device_get(sharedWedgeDec);
+    struct garnet_vt_decode_engine *wDec = NULL;
+    assert(garnet_vt_decode_engine_create(wDecDev, &decCfg, &wDec) == VK_SUCCESS);
+    assert(garnet_vt_shared_device_refcount(sharedWedgeDec) == 2);
+    void *wDecBacking = NULL;
+    assert(posix_memalign(&wDecBacking, 4096, 512u * 300u) == 0);
+    const struct garnet_vt_surface wDecSurf = {
+        .id = 4002, .base = (uintptr_t)wDecBacking, .owner = wDecBacking,
+        .layout = { .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .width = 320, .height = 180,
+                    .bytes = 512u * 270u, .offset = {0, 512u * 180u}, .pitch = {512, 512} },
+    };
+    const struct garnet_vt_decode_submit wDecReq = {
+        .bitstream = annexB, .bitstreamBytes = len, .outputSurface = &wDecSurf,
+    };
+    atomic_store(&m.manualTimeline, true);
+    atomic_store(&m.completedTimeline, 0);
+    atomic_store(&m.completedSingleSem, 0);
+    atomic_store(&m.completedSingleVal, 0);
+    uint64_t fWedge = 0;
+    assert(garnet_vt_decode_engine_submit(wDec, &wDecReq, &fWedge) == VK_SUCCESS && fWedge > 0);
+    const unsigned devDestBeforeDec = atomic_load(&m.destroyedDevices);
+    const unsigned instDestBeforeDec = atomic_load(&m.destroyedInstances);
+    garnet_vt_decode_engine_destroy(wDec);
+    garnet_vt_release_shared_device(sharedWedgeDec);
+    /* Shared device must stay alive while wedged engine is still in background retirement queue. */
+    assert(garnet_vt_retire_queue_pending(garnet_vt_global_retire_queue()) >= 1);
+    assert(atomic_load(&m.destroyedDevices) == devDestBeforeDec);
+    assert(atomic_load(&m.destroyedInstances) == instDestBeforeDec);
+    /* Unblock wedged semaphore and wait for async retire worker to complete cleanup & release device. */
+    atomic_store(&m.completedTimeline, UINT64_MAX);
+    for (unsigned i = 0; i < 400 && garnet_vt_retire_queue_pending(garnet_vt_global_retire_queue()) > 0; ++i)
+        usleep(5000);
+    assert(garnet_vt_retire_queue_pending(garnet_vt_global_retire_queue()) == 0);
+    assert(atomic_load(&m.destroyedDevices) == devDestBeforeDec + 1);
+    assert(atomic_load(&m.destroyedInstances) == instDestBeforeDec + 1);
+    free(wDecBacking);
+
+    /* Same wedged-teardown lifetime guarantee for encode engine. */
+    struct garnet_vt_shared_device *sharedWedgeEnc = NULL;
+    assert(garnet_vt_acquire_shared_device(VK_QUEUE_VIDEO_ENCODE_BIT_KHR, true, NULL, mk_inst_proc,
+                                           &sharedWedgeEnc) == VK_SUCCESS);
+    struct garnet_vt_device *wEncDev = garnet_vt_shared_device_get(sharedWedgeEnc);
+    struct garnet_vt_encode_engine *wEnc = NULL;
+    assert(garnet_vt_encode_engine_create(wEncDev, &encCfg, &wEnc) == VK_SUCCESS);
+    assert(garnet_vt_shared_device_refcount(sharedWedgeEnc) == 2);
+    void *wEncBacking = NULL;
+    assert(posix_memalign(&wEncBacking, 4096, 512u * 300u) == 0);
+    const struct garnet_vt_surface wEncSurf = {
+        .id = 4003, .base = (uintptr_t)wEncBacking, .owner = wEncBacking,
+        .layout = { .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .width = 320, .height = 180,
+                    .bytes = 512u * 270u, .offset = {0, 512u * 180u}, .pitch = {512, 512} },
+    };
+    uint8_t wOutBs[128];
+    const struct garnet_vt_encode_submit wEncSub = {
+        .inputSurface = &wEncSurf, .forceKeyframe = true,
+        .outBitstream = wOutBs, .outBitstreamCapacity = sizeof(wOutBs),
+    };
+    atomic_store(&m.completedTimeline, 0);
+    uint64_t fWedgeEnc = 0;
+    assert(garnet_vt_encode_engine_submit(wEnc, &wEncSub, &fWedgeEnc) == VK_SUCCESS && fWedgeEnc > 0);
+    const unsigned devDestBeforeEnc = atomic_load(&m.destroyedDevices);
+    const unsigned instDestBeforeEnc = atomic_load(&m.destroyedInstances);
+    garnet_vt_encode_engine_destroy(wEnc);
+    garnet_vt_release_shared_device(sharedWedgeEnc);
+    assert(garnet_vt_retire_queue_pending(garnet_vt_global_retire_queue()) >= 1);
+    assert(atomic_load(&m.destroyedDevices) == devDestBeforeEnc);
+    assert(atomic_load(&m.destroyedInstances) == instDestBeforeEnc);
+    atomic_store(&m.completedTimeline, UINT64_MAX);
+    for (unsigned i = 0; i < 400 && garnet_vt_retire_queue_pending(garnet_vt_global_retire_queue()) > 0; ++i)
+        usleep(5000);
+    assert(garnet_vt_retire_queue_pending(garnet_vt_global_retire_queue()) == 0);
+    assert(atomic_load(&m.destroyedDevices) == devDestBeforeEnc + 1);
+    assert(atomic_load(&m.destroyedInstances) == instDestBeforeEnc + 1);
+    atomic_store(&m.manualTimeline, false);
+    free(wEncBacking);
+
     assert(atomic_load(&mockOwnerRefs) == 0);
     assert(atomic_load(&m.liveSessions) == 0 && atomic_load(&m.liveParams) == 0 &&
            atomic_load(&m.liveImages) == 0 && atomic_load(&m.liveViews) == 0 &&

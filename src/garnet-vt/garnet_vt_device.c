@@ -236,6 +236,22 @@ void garnet_vt_retain_shared_device(struct garnet_vt_shared_device *shared) {
     pthread_mutex_unlock(&shared_devices_lock);
 }
 
+struct garnet_vt_shared_device *garnet_vt_retain_shared_for_device(struct garnet_vt_device *device) {
+    if (!device) return NULL;
+    struct garnet_vt_shared_device *found = NULL;
+    pthread_mutex_lock(&shared_devices_lock);
+    for (uint32_t i = 0; i < GARNET_VT_MAX_SHARED_DEVICES; ++i) {
+        struct garnet_vt_shared_device *cur = shared_devices[i];
+        if (cur && &cur->device == device) {
+            ++cur->refCount;
+            found = cur;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&shared_devices_lock);
+    return found;
+}
+
 void garnet_vt_release_shared_device(struct garnet_vt_shared_device *shared) {
     if (!shared) return;
     bool destroy = false;
