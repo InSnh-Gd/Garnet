@@ -707,7 +707,13 @@ struct GarnetCLI {
     }
 
     private static func formatProfileSummary(_ p: AppPerformanceProfile) -> String {
-        var flags: [String] = ["async-pso=\(p.asyncPSO ? "on" : "off")"]
+        var flags: [String] = [
+            "async-pso=\(p.asyncPSO ? "on" : "off")",
+            "afmf=\(p.experimentalAFMF ? "on" : "off")"
+        ]
+        if p.experimentalAFMF || !p.afmfStrict {
+            flags.append("afmf-strict=\(p.afmfStrict ? "on" : "off")")
+        }
         if p.disableAsyncPrewarm { flags.append("no-async-prewarm=on") }
         if p.disableGPL { flags.append("no-gpl=on") }
         if p.disableDiskCache { flags.append("no-disk-cache=on") }
@@ -728,6 +734,26 @@ struct GarnetCLI {
             } else {
                 for p in profiles {
                     print(formatProfileSummary(p))
+                }
+            }
+            return 0
+        case .show(let target, let storePath, let json):
+            let storeURL = resolveProfileStoreURL(storePath)
+            guard let profile = try AppColdCacheConfig.find(target: target, in: storeURL) else {
+                throw AppColdCacheError.targetNotFound("No profile matched '\(target)'")
+            }
+            if json {
+                try emitJSON(profile)
+            } else {
+                print("Profile: \(formatProfileSummary(profile))")
+                print("  Display Name: \(profile.displayName)")
+                print("  Experimental AFMF: \(profile.experimentalAFMF ? "on" : "off") (adaptive guard: \(profile.afmfStrict ? "on" : "off"))")
+                let overrides = AppColdCacheConfig.profileEnvironmentOverrides(for: profile, baseEnv: [:])
+                if overrides.isEmpty {
+                    print("  Scoped overrides: none (default synchronous rendering)")
+                } else {
+                    let rendered = overrides.keys.sorted().map { "\($0)=\(overrides[$0] ?? "")" }.joined(separator: " ")
+                    print("  Scoped overrides: \(rendered)")
                 }
             }
             return 0
@@ -920,7 +946,8 @@ struct GarnetCLI {
           watchdog reset
           vt-run -- <command> [args...]
           app-profile list [--store <path>] [--json]
-          app-profile set <app-or-id> [--async-pso=on|off] [--no-async-prewarm=on|off] [--no-gpl=on|off] [--no-disk-cache=on|off] [--store <path>] [--json]
+          app-profile show <app-or-id> [--store <path>] [--json]
+          app-profile set <app-or-id> [--async-pso=on|off] [--afmf=on|off] [--afmf-strict=on|off] [--no-async-prewarm=on|off] [--no-gpl=on|off] [--no-disk-cache=on|off] [--store <path>] [--json]
           app-profile remove <app-or-id> [--store <path>] [--json]
           launch [--async-pso] [--store <path>] [--dry-run] [--json] <app-or-bundle-id> [-- args...]
           denylist <list|add-app|add-bundle|add-proc|remove-bundle|remove-proc|clear|sync> [...]

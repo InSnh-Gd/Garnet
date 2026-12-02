@@ -1,0 +1,41 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSrc;
+layout(set = 0, binding = 1, r16f) writeonly uniform image2D uDstLuma;
+
+layout(push_constant) uniform DownscaleParams {
+    uvec2 dstSize;
+    uint isFirstLevel;
+    uint _pad;
+} pc;
+
+float lumaOf(vec3 rgb) {
+    return dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.dstSize.x || gid.y >= pc.dstSize.y) {
+        return;
+    }
+
+    vec2 invDst = 1.0 / vec2(pc.dstSize);
+    vec2 center = (vec2(gid) + 0.5) * invDst;
+    vec2 q = 0.25 * invDst;
+
+    vec4 s0 = texture(uSrc, center + vec2(-q.x, -q.y));
+    vec4 s1 = texture(uSrc, center + vec2( q.x, -q.y));
+    vec4 s2 = texture(uSrc, center + vec2(-q.x,  q.y));
+    vec4 s3 = texture(uSrc, center + vec2( q.x,  q.y));
+
+    float y;
+    if (pc.isFirstLevel != 0u) {
+        y = 0.25 * (lumaOf(s0.rgb) + lumaOf(s1.rgb) + lumaOf(s2.rgb) + lumaOf(s3.rgb));
+    } else {
+        y = 0.25 * (s0.r + s1.r + s2.r + s3.r);
+    }
+
+    imageStore(uDstLuma, ivec2(gid), vec4(y, 0.0, 0.0, 1.0));
+}

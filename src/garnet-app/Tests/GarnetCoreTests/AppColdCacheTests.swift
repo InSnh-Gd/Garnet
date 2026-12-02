@@ -58,14 +58,16 @@ func runAppColdCacheTests(tempRoot: URL, check: (String, Bool) -> Void) throws {
     """
     try Data(minimalJSON.utf8).write(to: minimalURL)
     let minimalLoaded = try AppColdCacheConfig.load(from: minimalURL)
-    check("minimal profile JSON defaults displayName to id and all booleans to false",
+    check("minimal profile JSON defaults displayName to id, experimentalAFMF to false, and afmfStrict to true",
           minimalLoaded.count == 1
           && minimalLoaded[0].id == "com.example.Minimal"
           && minimalLoaded[0].displayName == "com.example.Minimal"
           && !minimalLoaded[0].asyncPSO
           && !minimalLoaded[0].disableAsyncPrewarm
           && !minimalLoaded[0].disableGPL
-          && !minimalLoaded[0].disableDiskCache)
+          && !minimalLoaded[0].disableDiskCache
+          && !minimalLoaded[0].experimentalAFMF
+          && minimalLoaded[0].afmfStrict)
 
     // 3. O_NOFOLLOW symlink rejection on both target file and parent directory.
     let realTargetFile = workDir.appendingPathComponent("real-secret.json")
@@ -184,7 +186,9 @@ func runAppColdCacheTests(tempRoot: URL, check: (String, Bool) -> Void) throws {
           && defaultEnv["GARNET_APP_ASYNC_PSO"] == nil
           && defaultEnv["GARNET_ASYNC_PREWARM"] == nil
           && defaultEnv["GARNET_GPL"] == nil
-          && defaultEnv["GARNET_NO_DISK_CACHE"] == nil)
+          && defaultEnv["GARNET_NO_DISK_CACHE"] == nil
+          && defaultEnv["GARNET_AFMF"] == nil
+          && defaultEnv["GARNET_AFMF_STRICT"] == nil)
 
     let optInProfile = AppPerformanceProfile(
         id: "com.example.Game",
@@ -375,4 +379,73 @@ func runAppColdCacheTests(tempRoot: URL, check: (String, Bool) -> Void) throws {
     let preservedData = SystemDiskInstaller.enforceOnDemandNativeTranslatePlist(alreadyOnDemandData)
     check("enforceOnDemandNativeTranslatePlist leaves already on-demand plist bytes unchanged",
           preservedData == alreadyOnDemandData)
+
+    // 9. Experimental per-app AFMF allowlist: backward-compatible JSON, default-off, manual add/remove, env & CLI.
+    let afmfStoreURL = workDir.appendingPathComponent("afmf/app-profiles.json")
+    try fm.createDirectory(at: afmfStoreURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let legacyJSON = """
+    {"schemaVersion":1,"profiles":[{"id":"com.example.Legacy","displayName":"Legacy","asyncPSO":true,"disableAsyncPrewarm":false,"disableGPL":false,"disableDiskCache":false}]}
+    """
+    try Data(legacyJSON.utf8).write(to: afmfStoreURL)
+    let legacyProfiles = try AppColdCacheConfig.load(from: afmfStoreURL)
+    check("legacy app-profiles.json decodes with experimentalAFMF=false and afmfStrict=true",
+          legacyProfiles.count == 1
+          && legacyProfiles[0].asyncPSO
+          && !legacyProfiles[0].experimentalAFMF
+          && legacyProfiles[0].afmfStrict)
+
+    let afmfAdded = try AppColdCacheConfig.upsertTarget(
+        "com.example.ManualAFMF",
+        patch: AppProfilePatch(experimentalAFMF: true),
+        in: afmfStoreURL
+    )
+    let afmfFound = try AppColdCacheConfig.find(target: "com.example.ManualAFMF", in: afmfStoreURL)
+    check("manual AFMF upsert persists experimentalAFMF=true with afmfStrict=true and find locates it",
+          afmfAdded.profile.experimentalAFMF
+          && afmfAdded.profile.afmfStrict
+          && afmfFound == afmfAdded.profile)
+
+    let afmfStrictEnv = AppColdCacheConfig.profileEnvironmentOverrides(for: afmfAdded.profile, baseEnv: baseClean)
+    var afmfRelaxedProfile = afmfAdded.profile
+    afmfRelaxedProfile.afmfStrict = false
+    let afmfRelaxedEnv = AppColdCacheConfig.profileEnvironmentOverrides(for: afmfRelaxedProfile, baseEnv: baseClean)
+    var afmfKillBase = baseClean
+    afmfKillBase["GARNET_AFMF"] = "0"
+    let afmfKilledEnv = AppColdCacheConfig.profileEnvironmentOverrides(for: afmfRelaxedProfile, baseEnv: afmfKillBase)
+    var afmfDisabledProfile = afmfRelaxedProfile
+    afmfDisabledProfile.experimentalAFMF = false
+    let afmfDisabledEnv = AppColdCacheConfig.profileEnvironmentOverrides(for: afmfDisabledProfile, baseEnv: baseClean)
+    check("AFMF env injection sets GARNET_AFMF=1, GARNET_AFMF_STRICT=0 only when strict=false, and respects GARNET_AFMF=0 kill-switch",
+          afmfStrictEnv["GARNET_AFMF"] == "1"
+          && afmfStrictEnv["GARNET_AFMF_STRICT"] == nil
+          && afmfRelaxedEnv["GARNET_AFMF"] == "1"
+          && afmfRelaxedEnv["GARNET_AFMF_STRICT"] == "0"
+          && afmfKilledEnv["GARNET_AFMF"] == "0"
+          && afmfKilledEnv["GARNET_AFMF_STRICT"] == nil
+          && afmfDisabledEnv.isEmpty)
+
+    let afmfRemoved = try AppColdCacheConfig.remove(target: "com.example.ManualAFMF", in: afmfStoreURL)
+    let afmfMissing = try AppColdCacheConfig.find(target: "com.example.ManualAFMF", in: afmfStoreURL)
+    check("AFMF manual remove deletes only the target profile",
+          afmfRemoved.removed && afmfMissing == nil && afmfRemoved.profiles.count == 1
+          && afmfRemoved.profiles[0].id == "com.example.Legacy")
+
+    let parsedAFMFSet = try AppColdCacheConfig.parseAppProfileCLIArgs([
+        "set", "com.example.Game", "--afmf=on", "--afmf-strict=off"
+    ])
+    let parsedAFMFShow = try AppColdCacheConfig.parseAppProfileCLIArgs([
+        "show", "com.example.Game", "--store", "/tmp/p.json", "--json"
+    ])
+    let invalidAFMFRejected = (try? AppColdCacheConfig.parseAppProfileCLIArgs(["set", "com.example.Game", "--afmf=maybe"])) == nil
+    let afmfOnShowRejected = (try? AppColdCacheConfig.parseAppProfileCLIArgs(["show", "com.example.Game", "--afmf=on"])) == nil
+    check("CLI parser supports --afmf, --afmf-strict, and show subcommand while rejecting invalid values",
+          parsedAFMFSet == .set(
+              target: "com.example.Game",
+              patch: AppProfilePatch(experimentalAFMF: true, afmfStrict: false),
+              storePath: nil,
+              json: false
+          )
+          && parsedAFMFShow == .show(target: "com.example.Game", storePath: "/tmp/p.json", json: true)
+          && invalidAFMFRejected
+          && afmfOnShowRejected)
 }

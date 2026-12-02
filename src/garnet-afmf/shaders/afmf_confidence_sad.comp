@@ -1,0 +1,124 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uPrevLuma;
+layout(set = 0, binding = 1) uniform sampler2D uCurrLuma;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D uFlowOut;
+
+layout(std430, set = 0, binding = 3) buffer AfmfStatsBuffer {
+    uint sumSadFixed;
+    uint sumConfFixed;
+    uint highVelBlocks;
+    uint totalBlocks;
+    uint scdFlag;
+} uStats;
+
+layout(push_constant) uniform ConfidenceParams {
+    uvec2 blockGrid;
+    vec2 invLumaSize;
+    float rapidVelThreshPx;
+    float scdSadThresh;
+} pc;
+
+shared uint sSad[64];
+shared uint sConf[64];
+shared uint sHighVel[64];
+shared uint sCount[64];
+
+float blockSad(vec2 baseUv, vec2 offsetUv) {
+    float acc = 0.0;
+    for (int j = -1; j <= 1; ++j) {
+        for (int i = -1; i <= 1; ++i) {
+            vec2 tap = vec2(float(i), float(j)) * pc.invLumaSize;
+            float c = texture(uCurrLuma, baseUv + tap).r;
+            float p = texture(uPrevLuma, clamp(baseUv + tap + offsetUv, vec2(0.0), vec2(1.0))).r;
+            acc += abs(c - p);
+        }
+    }
+    return acc * (1.0 / 9.0);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    uvec2 gid = gl_GlobalInvocationID.xy;
+
+    uint sadFixed = 0u;
+    uint confFixed = 0u;
+    uint highVel = 0u;
+    uint valid = 0u;
+
+    if (gid.x < pc.blockGrid.x && gid.y < pc.blockGrid.y) {
+        vec2 baseUv = (vec2(gid) + 0.5) / vec2(pc.blockGrid);
+        float sadZero = blockSad(baseUv, vec2(0.0));
+        float bestSad = sadZero;
+        vec2 bestMvPx = vec2(0.0);
+
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                if (dx == 0 && dy == 0) {
+                    continue;
+                }
+                vec2 candPx = vec2(float(dx * 2), float(dy * 2));
+                float s = blockSad(baseUv, candPx * pc.invLumaSize);
+                if (s + 0.004 < bestSad) {
+                    bestSad = s;
+                    bestMvPx = candPx;
+                }
+            }
+        }
+
+        // Local +-1 refinement around the winning coarse candidate.
+        vec2 coarsePx = bestMvPx;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) {
+                    continue;
+                }
+                vec2 candPx = coarsePx + vec2(float(dx), float(dy));
+                float s = blockSad(baseUv, candPx * pc.invLumaSize);
+                if (s + 0.002 < bestSad) {
+                    bestSad = s;
+                    bestMvPx = candPx;
+                }
+            }
+        }
+
+        float confidence = clamp(1.0 - bestSad * 2.5, 0.0, 1.0);
+        float sadNorm = clamp(bestSad, 0.0, 1.0);
+
+        imageStore(uFlowOut, ivec2(gid), vec4(bestMvPx, confidence, sadNorm));
+
+        sadFixed = uint(round(sadNorm * 1024.0));
+        confFixed = uint(round(confidence * 1024.0));
+        highVel = (length(bestMvPx) > pc.rapidVelThreshPx) ? 1u : 0u;
+        valid = 1u;
+    }
+
+    sSad[lid] = sadFixed;
+    sConf[lid] = confFixed;
+    sHighVel[lid] = highVel;
+    sCount[lid] = valid;
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            sSad[lid] += sSad[lid + stride];
+            sConf[lid] += sConf[lid + stride];
+            sHighVel[lid] += sHighVel[lid + stride];
+            sCount[lid] += sCount[lid + stride];
+        }
+        barrier();
+    }
+
+    if (lid == 0u && sCount[0] > 0u) {
+        atomicAdd(uStats.sumSadFixed, sSad[0]);
+        atomicAdd(uStats.sumConfFixed, sConf[0]);
+        atomicAdd(uStats.highVelBlocks, sHighVel[0]);
+        atomicAdd(uStats.totalBlocks, sCount[0]);
+        float meanSad = float(sSad[0]) / (1024.0 * float(sCount[0]));
+        if (meanSad > pc.scdSadThresh) {
+            atomicMax(uStats.scdFlag, 1u);
+        }
+    }
+}

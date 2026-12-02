@@ -1,0 +1,73 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uPrevColor;
+layout(set = 0, binding = 1) uniform sampler2D uCurrColor;
+layout(set = 0, binding = 2) uniform sampler2D uFlowConf;
+layout(set = 0, binding = 3, rgba8) writeonly uniform image2D uOutColor;
+
+layout(push_constant) uniform InterpParams {
+    uvec2 outSize;
+    vec2 invOutSize;
+    float minConfidence;
+    float hudDiffThresh;
+} pc;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.outSize.x || gid.y >= pc.outSize.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) * pc.invOutSize;
+    vec2 halfTexel = 0.5 * pc.invOutSize;
+
+    vec4 curr0 = texture(uCurrColor, uv);
+    vec4 prev0 = texture(uPrevColor, uv);
+    vec4 flow = texture(uFlowConf, uv);
+
+    vec2 mvPx = flow.xy;
+    float conf = flow.z;
+
+    if (conf < pc.minConfidence) {
+        imageStore(uOutColor, ivec2(gid), curr0);
+        return;
+    }
+
+    // Preserve static high-contrast HUD elements when background motion is active.
+    vec3 cL = texture(uCurrColor, clamp(uv - vec2(pc.invOutSize.x, 0.0), halfTexel, 1.0 - halfTexel)).rgb;
+    vec3 cR = texture(uCurrColor, clamp(uv + vec2(pc.invOutSize.x, 0.0), halfTexel, 1.0 - halfTexel)).rgb;
+    vec3 cU = texture(uCurrColor, clamp(uv - vec2(0.0, pc.invOutSize.y), halfTexel, 1.0 - halfTexel)).rgb;
+    vec3 cD = texture(uCurrColor, clamp(uv + vec2(0.0, pc.invOutSize.y), halfTexel, 1.0 - halfTexel)).rgb;
+
+    float localGrad = length(cR - cL) + length(cD - cU);
+    float staticDiff = length(curr0.rgb - prev0.rgb);
+    if (staticDiff < pc.hudDiffThresh && localGrad > 0.06 && length(mvPx) > 2.0) {
+        imageStore(uOutColor, ivec2(gid), curr0);
+        return;
+    }
+
+    vec2 mvUv = mvPx * pc.invOutSize;
+    vec2 uvPrev = clamp(uv + 0.5 * mvUv, halfTexel, 1.0 - halfTexel);
+    vec2 uvCurr = clamp(uv - 0.5 * mvUv, halfTexel, 1.0 - halfTexel);
+
+    vec4 cPrev = texture(uPrevColor, uvPrev);
+    vec4 cCurr = texture(uCurrColor, uvCurr);
+
+    // Disocclusion weighting: bias away from samples outside local neighborhood gamut.
+    vec3 nbMin = min(min(min(curr0.rgb, cL), min(cR, cU)), cD);
+    vec3 nbMax = max(max(max(curr0.rgb, cL), max(cR, cU)), cD);
+
+    vec3 errPrevVec = max(nbMin - cPrev.rgb, vec3(0.0)) + max(cPrev.rgb - nbMax, vec3(0.0));
+    vec3 errCurrVec = max(nbMin - cCurr.rgb, vec3(0.0)) + max(cCurr.rgb - nbMax, vec3(0.0));
+    float errPrev = dot(errPrevVec, vec3(1.0));
+    float errCurr = dot(errCurrVec, vec3(1.0));
+
+    float wCurr = clamp(0.5 + (errPrev - errCurr) * 2.0, 0.1, 0.9);
+    vec3 blended = mix(cPrev.rgb, cCurr.rgb, wCurr);
+
+    float fade = smoothstep(pc.minConfidence, min(pc.minConfidence + 0.2, 1.0), conf);
+    vec3 finalRgb = mix(curr0.rgb, blended, fade);
+    imageStore(uOutColor, ivec2(gid), vec4(finalRgb, curr0.a));
+}

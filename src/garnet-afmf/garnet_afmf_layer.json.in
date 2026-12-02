@@ -1,0 +1,19 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_GARNET_afmf",
+    "type": "GLOBAL",
+    "library_path": "@GARNET_AFMF_LIBRARY_PATH@",
+    "api_version": "1.4.304",
+    "implementation_version": "1",
+    "description": "Garnet experimental optical-flow frame generation layer (manual per-app opt-in)",
+    "functions": {
+      "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion",
+      "vkGetInstanceProcAddr": "vkGetInstanceProcAddr",
+      "vkGetDeviceProcAddr": "vkGetDeviceProcAddr"
+    },
+    "disable_environment": {
+      "GARNET_AFMF": "0"
+    }
+  }
+}

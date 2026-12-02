@@ -15,6 +15,8 @@ public struct AppPerformanceProfile: Codable, Equatable, Identifiable, Sendable 
     public var disableAsyncPrewarm: Bool
     public var disableGPL: Bool
     public var disableDiskCache: Bool
+    public var experimentalAFMF: Bool
+    public var afmfStrict: Bool
 
     public init(
         id: String,
@@ -25,7 +27,9 @@ public struct AppPerformanceProfile: Codable, Equatable, Identifiable, Sendable 
         asyncPSO: Bool = false,
         disableAsyncPrewarm: Bool = false,
         disableGPL: Bool = false,
-        disableDiskCache: Bool = false
+        disableDiskCache: Bool = false,
+        experimentalAFMF: Bool = false,
+        afmfStrict: Bool = true
     ) {
         self.id = id
         self.displayName = displayName
@@ -36,6 +40,8 @@ public struct AppPerformanceProfile: Codable, Equatable, Identifiable, Sendable 
         self.disableAsyncPrewarm = disableAsyncPrewarm
         self.disableGPL = disableGPL
         self.disableDiskCache = disableDiskCache
+        self.experimentalAFMF = experimentalAFMF
+        self.afmfStrict = afmfStrict
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -48,6 +54,8 @@ public struct AppPerformanceProfile: Codable, Equatable, Identifiable, Sendable 
         case disableAsyncPrewarm
         case disableGPL
         case disableDiskCache
+        case experimentalAFMF
+        case afmfStrict
     }
 
     public init(from decoder: Decoder) throws {
@@ -62,6 +70,8 @@ public struct AppPerformanceProfile: Codable, Equatable, Identifiable, Sendable 
         self.disableAsyncPrewarm = try c.decodeIfPresent(Bool.self, forKey: .disableAsyncPrewarm) ?? false
         self.disableGPL = try c.decodeIfPresent(Bool.self, forKey: .disableGPL) ?? false
         self.disableDiskCache = try c.decodeIfPresent(Bool.self, forKey: .disableDiskCache) ?? false
+        self.experimentalAFMF = try c.decodeIfPresent(Bool.self, forKey: .experimentalAFMF) ?? false
+        self.afmfStrict = try c.decodeIfPresent(Bool.self, forKey: .afmfStrict) ?? true
     }
 }
 
@@ -70,17 +80,23 @@ public struct AppProfilePatch: Equatable, Sendable {
     public var disableAsyncPrewarm: Bool?
     public var disableGPL: Bool?
     public var disableDiskCache: Bool?
+    public var experimentalAFMF: Bool?
+    public var afmfStrict: Bool?
 
     public init(
         asyncPSO: Bool? = nil,
         disableAsyncPrewarm: Bool? = nil,
         disableGPL: Bool? = nil,
-        disableDiskCache: Bool? = nil
+        disableDiskCache: Bool? = nil,
+        experimentalAFMF: Bool? = nil,
+        afmfStrict: Bool? = nil
     ) {
         self.asyncPSO = asyncPSO
         self.disableAsyncPrewarm = disableAsyncPrewarm
         self.disableGPL = disableGPL
         self.disableDiskCache = disableDiskCache
+        self.experimentalAFMF = experimentalAFMF
+        self.afmfStrict = afmfStrict
     }
 }
 
@@ -140,6 +156,7 @@ public enum AppColdCacheError: Error, CustomStringConvertible, Equatable, Sendab
 
 public enum AppProfileCLICommand: Equatable, Sendable {
     case list(storePath: String?, json: Bool)
+    case show(target: String, storePath: String?, json: Bool)
     case set(target: String, patch: AppProfilePatch, storePath: String?, json: Bool)
     case remove(target: String, storePath: String?, json: Bool)
 }
@@ -175,6 +192,8 @@ public enum AppColdCacheConfig {
     public static let envAsyncPrewarm = "GARNET_ASYNC_PREWARM"
     public static let envGPL = "GARNET_GPL"
     public static let envNoDiskCache = "GARNET_NO_DISK_CACHE"
+    public static let envAFMF = "GARNET_AFMF"
+    public static let envAFMFStrict = "GARNET_AFMF_STRICT"
 
     private static let maxStoreFileBytes: Int64 = 4 * 1024 * 1024
 
@@ -508,9 +527,42 @@ public enum AppColdCacheConfig {
         return (removed, profiles)
     }
 
+    public static func find(
+        target: String,
+        in storeURL: URL = defaultStoreURL()
+    ) throws -> AppPerformanceProfile? {
+        let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw AppColdCacheError.invalidIdentifier("Target cannot be empty")
+        }
+        let profiles = try load(from: storeURL)
+        var bundleId: String?
+        var execName: String?
+        var appPath: String?
+        if isExistingAppBundle(atPath: trimmed),
+           let meta = try? DenylistManager.inspectAppBundle(at: URL(fileURLWithPath: trimmed)) {
+            bundleId = meta.bundleIdentifier
+            execName = meta.executableName
+            appPath = meta.appPath
+        } else if trimmed.contains("/") {
+            let resolved = URL(fileURLWithPath: trimmed).standardizedFileURL.resolvingSymlinksInPath()
+            execName = resolved.lastPathComponent
+            appPath = resolved.path
+        } else {
+            bundleId = trimmed
+            execName = trimmed
+        }
+        return findMatchingProfile(
+            in: profiles,
+            target: trimmed,
+            bundleIdentifier: bundleId,
+            executableName: execName,
+            appPath: appPath
+        )
+    }
+
     /// Computes only the scoped Garnet environment variables to inject for a single launch.
-    /// An explicit `GARNET_APP_ASYNC_PSO=0` in `baseEnv` always takes precedence over
-    /// both `profile.asyncPSO` and `forceAsyncPSO`.
+    /// Explicit `GARNET_APP_ASYNC_PSO=0` and `GARNET_AFMF=0` in `baseEnv` always take precedence.
     public static func profileEnvironmentOverrides(
         for profile: AppPerformanceProfile?,
         baseEnv: [String: String] = ProcessInfo.processInfo.environment,
@@ -532,6 +584,15 @@ public enum AppColdCacheConfig {
         }
         if profile?.disableDiskCache == true {
             overrides[envNoDiskCache] = "1"
+        }
+
+        if baseEnv[envAFMF] == "0" {
+            overrides[envAFMF] = "0"
+        } else if profile?.experimentalAFMF == true {
+            overrides[envAFMF] = "1"
+            if profile?.afmfStrict == false {
+                overrides[envAFMFStrict] = "0"
+            }
         }
         return overrides
     }
@@ -688,7 +749,7 @@ public enum AppColdCacheConfig {
 
     public static func parseAppProfileCLIArgs(_ args: [String]) throws -> AppProfileCLICommand {
         guard let sub = args.first else {
-            throw AppColdCacheError.invalidArgument("app-profile requires a subcommand: list | set | remove")
+            throw AppColdCacheError.invalidArgument("app-profile requires a subcommand: list | show | set | remove")
         }
         let rest = Array(args.dropFirst())
         var storePath: String?
@@ -721,6 +782,8 @@ public enum AppColdCacheConfig {
                 case "--no-async-prewarm": patch.disableAsyncPrewarm = parsed
                 case "--no-gpl": patch.disableGPL = parsed
                 case "--no-disk-cache": patch.disableDiskCache = parsed
+                case "--afmf": patch.experimentalAFMF = parsed
+                case "--afmf-strict": patch.afmfStrict = parsed
                 default:
                     throw AppColdCacheError.invalidArgument("Unknown flag \(flagName)")
                 }
@@ -739,6 +802,11 @@ public enum AppColdCacheConfig {
                 throw AppColdCacheError.invalidArgument("Unexpected argument for app-profile list: \(positional[0])")
             }
             return .list(storePath: storePath, json: json)
+        case "show":
+            guard let target = positional.first, positional.count == 1 else {
+                throw AppColdCacheError.invalidArgument("app-profile show requires <app-or-id>")
+            }
+            return .show(target: target, storePath: storePath, json: json)
         case "set":
             guard let target = positional.first, positional.count == 1 else {
                 throw AppColdCacheError.invalidArgument("app-profile set requires <app-or-id>")
@@ -750,7 +818,7 @@ public enum AppColdCacheConfig {
             }
             return .remove(target: target, storePath: storePath, json: json)
         default:
-            throw AppColdCacheError.invalidArgument("Unknown app-profile subcommand '\(sub)' (expected list, set, or remove)")
+            throw AppColdCacheError.invalidArgument("Unknown app-profile subcommand '\(sub)' (expected list, show, set, or remove)")
         }
     }
 
@@ -814,7 +882,9 @@ public enum AppColdCacheConfig {
         "--async-pso",
         "--no-async-prewarm",
         "--no-gpl",
-        "--no-disk-cache"
+        "--no-disk-cache",
+        "--afmf",
+        "--afmf-strict"
     ]
 
     private static func splitBoolOption(
@@ -851,6 +921,8 @@ public enum AppColdCacheConfig {
         if let v = patch.disableAsyncPrewarm { profile.disableAsyncPrewarm = v }
         if let v = patch.disableGPL { profile.disableGPL = v }
         if let v = patch.disableDiskCache { profile.disableDiskCache = v }
+        if let v = patch.experimentalAFMF { profile.experimentalAFMF = v }
+        if let v = patch.afmfStrict { profile.afmfStrict = v }
     }
 
     private static func nonEmpty(_ s: String?) -> String? {
