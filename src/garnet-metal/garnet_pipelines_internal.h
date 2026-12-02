@@ -65,6 +65,7 @@
     rdna4x_v4_bind_plan_t _v4Plan;
     VkSampler _v4ConstexprSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
     uint32_t _v4ConstexprIdx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
+    RDNA4LogDictionary *_v4LogDict;
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)err;
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d noFallback:(BOOL)nofb error:(NSError **)err;
@@ -119,6 +120,7 @@
 - (BOOL)rdna4IsV4;
 - (const rdna4x_v4_bind_plan_t *)rdna4V4Plan;
 - (const uint32_t *)rdna4V4ConstexprIndices;
+- (RDNA4LogDictionary *)rdna4V4LogDict;
 @end
 
 @interface RDNA4ComputePipelineState : NSObject {
@@ -171,6 +173,7 @@
     VkSampler _v4ConstexprSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
     uint32_t _v4ConstexprIdx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
     garnet_mps_wmma_kernel_info_t _mpsWmma;
+    RDNA4LogDictionary *_v4LogDict;
 }
 - (instancetype)initWithDevice:(id)dev function:(id)fn error:(NSError **)err;
 - (instancetype)initWithDevice:(id)dev function:(id)fn spv:(NSData *)spv meta:(NSDictionary *)meta fname:(NSString *)fname error:(NSError **)err;
@@ -214,6 +217,7 @@
 - (BOOL)rdna4IsV4;
 - (const rdna4x_v4_bind_plan_t *)rdna4V4Plan;
 - (const uint32_t *)rdna4V4ConstexprIndices;
+- (RDNA4LogDictionary *)rdna4V4LogDict;
 - (const garnet_mps_wmma_kernel_info_t *)rdna4MpsWmmaInfo;
 - (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t *)l multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLens tgCount:(uint32_t)tgCount;
 - (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t *)l multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLens tgCount:(uint32_t)tgCount sparseLo:(uint64_t)sparseLo sparseHi:(uint64_t)sparseHi;

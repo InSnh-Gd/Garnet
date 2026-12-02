@@ -894,9 +894,53 @@ static inline void rdna4_emit_seg_barrier_plan(VkCommandBuffer cmd, const garnet
     [self rdna4DrainMetal4Handlers:YES];
     [self rdna4FailPendingFenceUpdates:fault];
 }
+- (void)rdna4AttachLogState:(RDNA4LogState *)logState {
+    if (!logState || _logState) return;
+    _logState = logState;
+    _logRingBuf = [logState rdna4AcquireRingBuffer];
+    _logRingOwned = (_logRingBuf != nil);
+    if (_logRingBuf) _logDicts = [NSMutableArray array];
+}
+- (void)rdna4AttachSharedLogState:(RDNA4LogState *)logState
+                       ringBuffer:(RDNA4Buffer *)ringBuf
+                     dictionaries:(NSMutableArray<RDNA4LogDictionary *> *)dicts {
+    _logState = logState;
+    _logRingBuf = ringBuf;
+    _logRingOwned = NO;
+    _logDicts = dicts;
+}
+- (uint64_t)rdna4LogBufferAddress {
+    if (!_logRingBuf) return 0ull;
+    [self rdna4RetainEncoded:_logRingBuf];
+    return [_logRingBuf gpuAddress];
+}
+- (void)rdna4RecordLogDictionary:(RDNA4LogDictionary *)dict {
+    if (!dict || !_logDicts) return;
+    if (![_logDicts containsObject:dict]) [_logDicts addObject:dict];
+}
+- (void)rdna4DrainLogState {
+    if (!_logRingOwned || !_logState || !_logRingBuf) return;
+    RDNA4LogState *ls = _logState;
+    RDNA4Buffer *ring = _logRingBuf;
+    NSArray<RDNA4LogDictionary *> *dicts = _logDicts;
+    _logRingOwned = NO;
+    _logRingBuf = nil;
+    _logDicts = nil;
+    [ls rdna4FinishRingBuffer:ring drain:YES dictionaries:dicts];
+}
+- (void)rdna4ReleaseLogState {
+    if (!_logRingOwned || !_logState || !_logRingBuf) return;
+    RDNA4LogState *ls = _logState;
+    RDNA4Buffer *ring = _logRingBuf;
+    _logRingOwned = NO;
+    _logRingBuf = nil;
+    _logDicts = nil;
+    [ls rdna4FinishRingBuffer:ring drain:NO dictionaries:nil];
+}
 - (void)dealloc {
     [_mtl4ScheduledHandlers removeAllObjects];
     [_mtl4CompletedHandlers removeAllObjects];
+    [self rdna4ReleaseLogState];
     [self rdna4CommitComplete];
     [self rdna4DisplayUncommit];
     [self rdna4ClearHostActions];
@@ -2538,6 +2582,7 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
 - (void)rdna4ReleaseCompletionRefs {
     // Release retained resources AFTER commandBufferDidComplete: so Metal
     // completion handlers still observe live resources during callback execution.
+    [self rdna4ReleaseLogState];
     [_refs removeAllObjects];
     [_residencySnapshots removeAllObjects];
     [_residencyHeapResources removeAllObjects];
@@ -2578,6 +2623,7 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
         [self rdna4CBFence:VK_SUCCESS];
         [self rdna4DispDone:VK_SUCCESS];
         [self rdna4PoolDone];
+        [self rdna4DrainLogState];
         [queue commandBufferDidComplete:self startTime:self->_startTime completionTime:rdna4_now() error:self->_encErr];
         [self rdna4ReleaseCompletionRefs];
         rdna4_mark_clean();

@@ -358,6 +358,8 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
         if (err) *err = rdna4_err(62, [NSString stringWithFormat:@"v4 compute '%@': bind_plan parse failed: %s", fname, perr[0] ? perr : "invalid"]);
         return nil;
     }
+    if (_v4Plan.uses_shader_log)
+        _v4LogDict = [[RDNA4LogDictionary alloc] initWithMetadataJSON:metaJson];
     const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(&_v4Plan, RDNA4X_V4_STAGE_KERNEL);
     if (!sp) {
         if (err) *err = rdna4_err(64, [NSString stringWithFormat:@"v4 compute '%@': bind_plan lacks kernel stage", fname]);
@@ -851,6 +853,7 @@ RDNA4_DNR(RDNA4ComputePipelineState)
 - (NSString *)rdna4MatmulPath { return _wmmaFastPath ? @"wmma" : (_tensorMatrix ? @"v010" : @"canon"); }
 - (const rdna4x_v4_bind_plan_t *)rdna4V4Plan { return &_v4Plan; }
 - (const uint32_t *)rdna4V4ConstexprIndices { return _v4ConstexprIdx; }
+- (RDNA4LogDictionary *)rdna4V4LogDict { return _v4LogDict; }
 - (const garnet_mps_wmma_kernel_info_t *)rdna4MpsWmmaInfo { return &_mpsWmma; }
 - (const uint32_t *)nominalLocal { return _local; } - (int)mode { return _mode; } - (uint32_t)pcOffset { return _pcOff; } - (uint32_t)pcSize { return _pcSize; }
 - (id)reflection { return _reflection; }

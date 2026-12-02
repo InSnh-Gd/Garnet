@@ -71,6 +71,7 @@ GARNET_UNITS=(
   garnet_commands
   garnet_command_buffer
   garnet_counters
+  garnet_logstate
   garnet_render_encoder
   garnet_compute_blit_encoder
   garnet_arguments

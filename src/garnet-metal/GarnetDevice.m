@@ -19,6 +19,7 @@
 #include "garnet_commands.m"
 #include "garnet_command_buffer.m"
 #include "garnet_counters.m"
+#include "garnet_logstate.m"
 #include "garnet_render_encoder.m"
 #include "garnet_compute_blit_encoder.m"
 #include "garnet_arguments.m"

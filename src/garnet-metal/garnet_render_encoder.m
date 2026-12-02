@@ -1469,6 +1469,14 @@ RDNA4_ENCODER_SHARED
 
     if (vsp->npush > 0u || vsp->has_tail_word || vsp->argument_table_size > 0u) {
         rdna4_v4_fill_stage_inputs(vsp, &sc->sv, cidx, zeroAddr, &sc->v4In);
+        if (plan->uses_shader_log) {
+            const uint64_t logAddr = [_cb rdna4LogBufferAddress];
+            sc->v4In.log_buffer_addr = logAddr;
+            if (logAddr != 0ull) {
+                [_cb rdna4RecordLogDictionary:[_pso rdna4V4LogDict]];
+                [_cb rdna4NotePendingBarrier:GARNET_SEG_DIRTY_FULL];
+            }
+        }
         sc->v4In.viewport_count = vpCount;
         sc->v4In.rt_array_len = _layers ? _layers : 1u;
         sc->v4In.amp_layer_off = _ampLayerOff;
@@ -1490,6 +1498,14 @@ RDNA4_ENCODER_SHARED
     }
     if (fsp && (fsp->npush > 0u || fsp->has_tail_word || fsp->argument_table_size > 0u)) {
         rdna4_v4_fill_stage_inputs(fsp, &sc->sf, cidx, zeroAddr, &sc->v4In);
+        if (plan->uses_shader_log) {
+            const uint64_t logAddr = [_cb rdna4LogBufferAddress];
+            sc->v4In.log_buffer_addr = logAddr;
+            if (logAddr != 0ull) {
+                [_cb rdna4RecordLogDictionary:[_pso rdna4V4LogDict]];
+                [_cb rdna4NotePendingBarrier:GARNET_SEG_DIRTY_FULL];
+            }
+        }
         sc->v4In.viewport_count = vpCount;
         sc->v4In.rt_array_len = _layers ? _layers : 1u;
         sc->v4In.amp_layer_off = _ampLayerOff;

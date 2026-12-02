@@ -794,6 +794,14 @@ RDNA4_ENCODER_SHARED
     }
     rdna4x_v4_stage_inputs_t *const sinp = _v4In;
     rdna4_v4_fill_stage_inputs(sp, &_st, [_pso rdna4V4ConstexprIndices], zeroAddr, sinp);
+    if (plan->uses_shader_log) {
+        const uint64_t logAddr = [_cb rdna4LogBufferAddress];
+        sinp->log_buffer_addr = logAddr;
+        if (logAddr != 0ull) {
+            [_cb rdna4RecordLogDictionary:[_pso rdna4V4LogDict]];
+            [_cb rdna4NotePendingBarrier:GARNET_SEG_DIRTY_COMPUTE];
+        }
+    }
     if (_hasStageInRegion) {
         rdna4x_v4_pack_stage_in_region(sinp->stage_in_region,
             (uint32_t)_stageInRegion.origin.x, (uint32_t)_stageInRegion.origin.y, (uint32_t)_stageInRegion.origin.z,

@@ -404,13 +404,31 @@ GARNET_INTERNAL void rdna4_schedule_kick(void) {
 
 @implementation RDNA4CommandQueue
 - (instancetype)initWithDevice:(id)dev descriptor:(id)desc error:(NSError **)err {
+    RDNA4LogState *queueLogState = nil;
     id qd = desc ? [desc copy] : [[NSClassFromString(@"MTLCommandQueueDescriptor") alloc] init];
+#if __has_include(<Metal/MTLLogState.h>)
+    if (@available(macOS 15.0, *)) {
+        if ([desc respondsToSelector:@selector(logState)]) {
+            id ls = [(MTLCommandQueueDescriptor *)desc logState];
+            if (ls) {
+                if (![ls isKindOfClass:[RDNA4LogState class]] || [(RDNA4LogState *)ls device] != dev) {
+                    if (err) *err = rdna4_err(50, @"Command queue logState belongs to a different device");
+                    return nil;
+                }
+                queueLogState = (RDNA4LogState *)ls;
+            }
+        }
+        if ([qd respondsToSelector:@selector(setLogState:)])
+            [(MTLCommandQueueDescriptor *)qd setLogState:nil];
+    }
+#endif
     if ([[qd valueForKey:@"maxCommandBufferCount"] unsignedIntegerValue] == 0) [qd setValue:@64 forKey:@"maxCommandBufferCount"];   // base asserts on 0
     if (!desc && [qd respondsToSelector:NSSelectorFromString(@"setCommitSynchronously:")] &&
         !rdna4_sb_access_exists("/private/tmp/garnet-async-commit"))
         [qd setValue:@YES forKey:@"commitSynchronously"];
     self = [super initWithDevice:dev descriptor:qd];
     if (!self) { if (err) *err = rdna4_err(50, @"_MTLCommandQueue initWithDevice:descriptor: returned nil"); return nil; }
+    _logState = queueLogState;
     pthread_mutex_init(&_qmu, NULL);
     garnet_vkpool_init(&_cmdPool, GARNET_VKPOOL_CMD_CAP);
     garnet_vkpool_init(&_computeCmdPool, GARNET_VKPOOL_CMD_CAP);
@@ -1018,18 +1036,37 @@ RDNA4_DNR(RDNA4CommandQueue)
     RDNA4LOGR("queue commandBuffer");
     RDNA4CommandBuffer *cb = [[RDNA4CommandBuffer alloc] initWithQueue:self retainedReferences:YES];
     [cb rdna4AttachQueueResidencySnapshots];
+    if (_logState) [cb rdna4AttachLogState:_logState];
     return cb;
 }
 - (id)commandBufferWithUnretainedReferences {
     RDNA4LOGR("queue commandBufferWithUnretainedReferences");
     RDNA4CommandBuffer *cb = [[RDNA4CommandBuffer alloc] initWithQueue:self retainedReferences:NO];
     [cb rdna4AttachQueueResidencySnapshots];
+    if (_logState) [cb rdna4AttachLogState:_logState];
     return cb;
 }
 - (id)commandBufferWithDescriptor:(id)d {
-    (void)d; RDNA4LOGR("queue commandBufferWithDescriptor:");
-    RDNA4CommandBuffer *cb = [[RDNA4CommandBuffer alloc] initWithQueue:self retainedReferences:YES];
+    RDNA4LOGR("queue commandBufferWithDescriptor:");
+    BOOL retained = YES;
+    if ([d respondsToSelector:@selector(retainedReferences)])
+        retained = [(MTLCommandBufferDescriptor *)d retainedReferences];
+    RDNA4LogState *ls = _logState;
+#if __has_include(<Metal/MTLLogState.h>)
+    if (@available(macOS 15.0, *)) {
+        if ([d respondsToSelector:@selector(logState)]) {
+            id descLs = [(MTLCommandBufferDescriptor *)d logState];
+            if (descLs) {
+                if (![descLs isKindOfClass:[RDNA4LogState class]] || [(RDNA4LogState *)descLs device] != _ndev)
+                    [NSException raise:NSInvalidArgumentException format:@"Command buffer logState belongs to a different device"];
+                ls = (RDNA4LogState *)descLs;
+            }
+        }
+    }
+#endif
+    RDNA4CommandBuffer *cb = [[RDNA4CommandBuffer alloc] initWithQueue:self retainedReferences:retained];
     [cb rdna4AttachQueueResidencySnapshots];
+    if (ls) [cb rdna4AttachLogState:ls];
     return cb;
 }
 - (void)submitCommandBuffers:(id __unsafe_unretained const *)cbs count:(NSUInteger)n {

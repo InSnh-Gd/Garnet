@@ -95,6 +95,7 @@
 #include "garnet_swizzle.h"
 #include "garnet_rt_runtime.h"
 #include "garnet_sampler.h"
+#include "garnet_logstate.h"
 
 // ---- Metal private superclass forward declarations (non-fragile ABI, no ivars) ----
 @interface MTLIOAccelDevice : NSObject
@@ -1165,6 +1166,7 @@ typedef struct {
     NSUInteger _launchedCount;
     BOOL _submitting, _scheduleKickNeeded, _deferTimerArmed;
     _Atomic uint32_t _residencySetCount;
+    RDNA4LogState *_logState;
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(id)desc error:(NSError **)err;
 - (VkCommandPool)pool;
@@ -1247,6 +1249,10 @@ typedef VkResult (^GarnetFXRecord)(VkCommandBuffer, const garnet_fx_image_t *, g
     BOOL _renderScratchInUse, _reusableBindingsInUse;
     __weak id<MTLCommandEncoder> _fxEncoder;
     NSMutableArray<MTLCommandBufferHandler> *_mtl4ScheduledHandlers, *_mtl4CompletedHandlers;
+    RDNA4LogState *_logState;
+    RDNA4Buffer *_logRingBuf;
+    BOOL _logRingOwned;
+    NSMutableArray<RDNA4LogDictionary *> *_logDicts;
 @public
     BOOL _launchedAsBarrier, _fifoDoneFailed;
     void (^_fifoDoneBlock)(void);
@@ -1363,6 +1369,12 @@ typedef VkResult (^GarnetFXRecord)(VkCommandBuffer, const garnet_fx_image_t *, g
 - (void)rdna4ReleaseRenderScratch:(RDNA4RenderScratch *)sc owned:(BOOL)owned;
 - (RDNA4ResourceBindings *)rdna4AcquireResourceBindings:(BOOL *)borrowedOut;
 - (void)rdna4ReleaseResourceBindings:(RDNA4ResourceBindings *)rb borrowed:(BOOL)borrowed;
+- (void)rdna4AttachLogState:(RDNA4LogState *)logState;
+- (void)rdna4AttachSharedLogState:(RDNA4LogState *)logState ringBuffer:(RDNA4Buffer *)ringBuf dictionaries:(NSMutableArray<RDNA4LogDictionary *> *)dicts;
+- (uint64_t)rdna4LogBufferAddress;
+- (void)rdna4RecordLogDictionary:(RDNA4LogDictionary *)dict;
+- (void)rdna4DrainLogState;
+- (void)rdna4ReleaseLogState;
 @end
 
 @interface RDNA4CommandBuffer (Encoders)

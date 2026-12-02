@@ -933,6 +933,8 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
             if (err) *err = rdna4_err(42, [NSString stringWithFormat:@"v4 render bind_plan parse failed: %s", perr[0] ? perr : "invalid"]);
             return nil;
         }
+        if (_v4Plan.uses_shader_log)
+            _v4LogDict = [[RDNA4LogDictionary alloc] initWithMetadataJSON:metaData];
         const rdna4x_v4_stage_plan_t *vsp = rdna4x_v4_find_stage(&_v4Plan, RDNA4X_V4_STAGE_VERTEX);
         const rdna4x_v4_stage_plan_t *fsp = hasFrag ? rdna4x_v4_find_stage(&_v4Plan, RDNA4X_V4_STAGE_FRAGMENT) : NULL;
         if (!vsp || (hasFrag && (!fsp || !fSpv.length))) {
@@ -1919,6 +1921,7 @@ RDNA4_DNR(RDNA4RenderPipelineState)
 - (BOOL)rdna4IsV4 { return _isV4; }
 - (const rdna4x_v4_bind_plan_t *)rdna4V4Plan { return &_v4Plan; }
 - (const uint32_t *)rdna4V4ConstexprIndices { return _v4ConstexprIdx; }
+- (RDNA4LogDictionary *)rdna4V4LogDict { return _v4LogDict; }
 - (uint64_t)rdna4ICBToken { return _icbToken; }
 - (BOOL)rdna4ICBHasVsParams { return _icbHasVsParams; }
 - (VkPipelineLayout)icbLayout { return _icbPl; }

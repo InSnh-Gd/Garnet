@@ -825,6 +825,10 @@ static void rdna4_speculative_prewarm_library(id<MTLLibrary> lib) {
     { const char *n[] = { "MTLAccelerationStructureCommandEncoder", "MTLCommandEncoder" }; rdna4_add_protocols([GarnetAccelerationStructureCommandEncoder class], n, 2, "GarnetAccelerationStructureCommandEncoder"); }
     { const char *n[] = { "MTLIntersectionFunctionTable", "MTLResource" }; rdna4_add_protocols([RDNA4IntersectionFunctionTable class], n, 2, "RDNA4IntersectionFunctionTable"); }
     { const char *n[] = { "MTLRenderPipelineState" }; rdna4_add_protocols([RDNA4MeshRenderPipelineState class], n, 1, "RDNA4MeshRenderPipelineState"); }
+    if (objc_getProtocol("MTLLogState")) {
+        const char *n[] = { "MTLLogState" };
+        rdna4_add_protocols([RDNA4LogState class], n, 1, "RDNA4LogState");
+    }
     {   // build 18: the census (garnet_census.h): which instance methods of the running system's Metal protocols do our classes lack? Computed here, logged by a process that gets a device (or printed with RDNA4M_CENSUS=1).
         const rdna4cen_pair pairs[] = { { [RDNA4RenderEncoder class], "RDNA4RenderEncoder", "MTLRenderCommandEncoder" }, { [RDNA4ComputeEncoder class], "RDNA4ComputeEncoder", "MTLComputeCommandEncoder" },
             { [RDNA4BlitEncoder class], "RDNA4BlitEncoder", "MTLBlitCommandEncoder" }, { [RDNA4CommandBuffer class], "RDNA4CommandBuffer", "MTLCommandBuffer" }, { self, "GarnetDevice", "MTLDevice" },
@@ -1350,6 +1354,18 @@ static BOOL rdna4_heap_image_size_align(MTLTextureDescriptor *d,
                                                              error:(NSError **)error {
     return rdna4_device_new_counter_sample_buffer(self, descriptor, error);
 }
+#if __has_include(<Metal/MTLLogState.h>)
+- (nullable id<MTLLogState>)newLogStateWithDescriptor:(MTLLogStateDescriptor *)descriptor
+                                                error:(NSError **)error API_AVAILABLE(macos(15.0)) {
+    RDNA4LOG("newLogStateWithDescriptor:error:");
+    return rdna4_device_new_log_state(self, descriptor, error);
+}
+#else
+- (id)newLogStateWithDescriptor:(id)descriptor error:(NSError **)error {
+    RDNA4LOG("newLogStateWithDescriptor:error:");
+    return rdna4_device_new_log_state(self, descriptor, error);
+}
+#endif
 - (void)sampleTimestamps:(MTLTimestamp *)cpuTimestamp gpuTimestamp:(MTLTimestamp *)gpuTimestamp {
     rdna4_device_sample_timestamps(cpuTimestamp, gpuTimestamp);
 }

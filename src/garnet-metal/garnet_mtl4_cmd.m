@@ -253,6 +253,7 @@ API_AVAILABLE(macos(26.0))
 @property (copy, atomic, nullable) NSString *label;
 - (nonnull instancetype)initWithDevice:(nonnull id<MTLDevice>)device;
 - (void)rdna4BeginWithAllocator:(id<MTL4CommandAllocator>)allocator;
+- (void)rdna4BeginWithAllocator:(id<MTL4CommandAllocator>)allocator logState:(nullable RDNA4LogState *)logState;
 - (uint32_t)rdna4PrepareSegments:(nonnull rdna4mtl4_segment *)outSegments
                         maxCount:(uint32_t)maxCount
                         retained:(nonnull NSMutableArray *)retained;
@@ -282,6 +283,9 @@ API_AVAILABLE(macos(26.0))
     id<MTL4CommandEncoder> _encoder;
     NSUInteger _lastSegmentCount;
     BOOL _lastUsedCompute;
+    RDNA4LogState *_logState;
+    RDNA4Buffer *_logRingBuf;
+    NSMutableArray<RDNA4LogDictionary *> *_logDicts;
 }
 
 - (instancetype)initWithDevice:(id<MTLDevice>)device {
@@ -290,6 +294,12 @@ API_AVAILABLE(macos(26.0))
 }
 
 - (void)dealloc {
+    if (_logState && _logRingBuf) {
+        [_logState rdna4FinishRingBuffer:_logRingBuf drain:NO dictionaries:nil];
+        _logRingBuf = nil;
+        _logState = nil;
+        _logDicts = nil;
+    }
     [_allocator rdna4Discard:&_recording];
 }
 
@@ -365,6 +375,8 @@ API_AVAILABLE(macos(26.0))
         if (!_activeRecording) {
             _activeRecording = [[RDNA4CommandBuffer alloc] initWithMetal4Device:_device command:[self rdna4CurrentVk]];
             if (!_activeRecording) return NO;
+            if (_logState && _logRingBuf)
+                [_activeRecording rdna4AttachSharedLogState:_logState ringBuffer:_logRingBuf dictionaries:_logDicts];
             [_encoderRecordings addObject:_activeRecording];
         }
         for (RDNA4ResidencySet *set in _residency)
@@ -374,17 +386,29 @@ API_AVAILABLE(macos(26.0))
 }
 
 - (void)beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)allocator {
-    [self rdna4BeginWithAllocator:allocator];
+    [self rdna4BeginWithAllocator:allocator logState:nil];
 }
 
 - (void)beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)allocator options:(MTL4CommandBufferOptions *)options {
-    if (options.logState) [NSException raise:NSInvalidArgumentException format:@"Metal 4 shader logging is unavailable"];
-    [self rdna4BeginWithAllocator:allocator];
+    RDNA4LogState *ls = nil;
+    if (options && options.logState) {
+        id raw = options.logState;
+        if (![raw isKindOfClass:[RDNA4LogState class]] || [(RDNA4LogState *)raw device] != _device)
+            [NSException raise:NSInvalidArgumentException format:@"Metal 4 logState belongs to a different device"];
+        ls = (RDNA4LogState *)raw;
+    }
+    [self rdna4BeginWithAllocator:allocator logState:ls];
 }
 
 - (void)rdna4BeginWithAllocator:(id<MTL4CommandAllocator>)allocator {
+    [self rdna4BeginWithAllocator:allocator logState:nil];
+}
+
+- (void)rdna4BeginWithAllocator:(id<MTL4CommandAllocator>)allocator logState:(nullable RDNA4LogState *)logState {
     if (![allocator isKindOfClass:RDNA4MTL4CommandAllocator.class] || allocator.device != _device)
         [NSException raise:NSInvalidArgumentException format:@"Incompatible Metal 4 command allocator"];
+    RDNA4LogState *prevLs = nil;
+    RDNA4Buffer *prevRing = nil;
     @synchronized (self) {
         RDNA4MTL4CommandAllocator *owner = (RDNA4MTL4CommandAllocator *)allocator;
         if (_recording.state != RDNA4MTL4_IDLE && _allocator != owner)
@@ -392,6 +416,11 @@ API_AVAILABLE(macos(26.0))
         VkResult result = [owner rdna4BeginCommand:&_recording];
         if (result != VK_SUCCESS)
             [NSException raise:NSInternalInconsistencyException format:@"Cannot begin Metal 4 command buffer (%d)", result];
+        prevLs = _logState;
+        prevRing = _logRingBuf;
+        _logState = nil;
+        _logRingBuf = nil;
+        _logDicts = nil;
         _allocator = owner;
         _renderChain = (rdna4mtl4_render_chain_entry){0};
         [_residency removeAllObjects];
@@ -400,7 +429,13 @@ API_AVAILABLE(macos(26.0))
         _encoderRecordings = [NSMutableArray array];
         _activeRecording = nil;
         _encoder = nil;
+        if (logState) {
+            _logState = logState;
+            _logRingBuf = [logState rdna4AcquireRingBuffer];
+            if (_logRingBuf) _logDicts = [NSMutableArray array];
+        }
     }
+    if (prevLs && prevRing) [prevLs rdna4FinishRingBuffer:prevRing drain:NO dictionaries:nil];
 }
 
 - (void)endCommandBuffer {
@@ -489,10 +524,19 @@ API_AVAILABLE(macos(26.0))
 }
 
 - (void)rdna4Retire:(BOOL)submitted {
+    RDNA4LogState *ls = nil;
+    RDNA4Buffer *ring = nil;
+    NSArray<RDNA4LogDictionary *> *dicts = nil;
     @synchronized (self) {
         if (submitted) {
             for (RDNA4CommandBuffer *rec in _encoderRecordings) [rec rdna4RetireMetal4Recording];
         }
+        ls = _logState;
+        ring = _logRingBuf;
+        dicts = _logDicts;
+        _logState = nil;
+        _logRingBuf = nil;
+        _logDicts = nil;
         [_allocator rdna4Retire:&_recording];
         _allocator = nil;
         [_residency removeAllObjects];
@@ -500,6 +544,7 @@ API_AVAILABLE(macos(26.0))
         _encoderRecordings = nil;
         _activeRecording = nil;
     }
+    if (ls && ring) [ls rdna4FinishRingBuffer:ring drain:submitted dictionaries:dicts];
 }
 
 - (void)useResidencySet:(id<MTLResidencySet>)residencySet {

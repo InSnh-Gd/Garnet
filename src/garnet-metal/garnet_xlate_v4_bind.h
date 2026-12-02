@@ -103,6 +103,7 @@ static inline int rdna4x_v4_arg_bump_alloc(
 #define RDNA4X_V4_PF_HALF_BLEND_COLOR   30u
 #define RDNA4X_V4_PF_TAIL_WORD          31u
 #define RDNA4X_V4_PF_RT_SIDECAR_ADDR    32u
+#define RDNA4X_V4_PF_LOG_BUFFER_ADDR    33u
 
 /* RADV Rev 1 VK_AMDX_multi_level_acceleration_structure pipeline create flags2 constants. */
 #define RDNA4X_VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO 1000470005u
@@ -175,6 +176,7 @@ typedef struct {
     uint32_t tail_word;
     uint32_t push_offset;
     uint32_t push_size;
+    uint32_t has_log_dict;
     rdna4x_v4_stage_spec_t spec[RDNA4X_V4_MAX_SPEC];
     uint32_t nspec;
     rdna4x_v4_push_entry_t push[RDNA4X_V4_MAX_PUSH_FIELDS];
@@ -208,6 +210,7 @@ typedef struct {
     uint32_t needs_zero_address;
     uint32_t uses_multi_level_rt;
     uint32_t max_rt_levels;
+    uint32_t uses_shader_log;
     rdna4x_v4_set0_binding_t set0[RDNA4X_V4_MAX_SET0];
     uint32_t nset0;
     rdna4x_v4_constexpr_sampler_t constexpr_samplers[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
@@ -496,6 +499,9 @@ static inline int rdna4x_v4_parse_stage_item(rdna4x_v4_jcur_t *c, rdna4x_v4_stag
                     break;
                 }
             }
+        } else if (strcmp(k, "log_dict") == 0) {
+            o->has_log_dict = 1u;
+            if (!rdna4x_v4_jskip(c, 0)) return 0;
         } else if (!rdna4x_v4_jskip(c, 0)) return 0;
         if (rdna4x_v4_jch(c, ',')) continue;
         return rdna4x_v4_jch(c, '}');
@@ -608,6 +614,9 @@ static inline int rdna4x_v4_parse_bind_plan_obj(rdna4x_v4_jcur_t *c, rdna4x_v4_b
                     break;
                 }
             }
+        } else if (strcmp(k, "log_dict") == 0 || strcmp(k, "log_dicts") == 0) {
+            out->uses_shader_log = 1u;
+            if (!rdna4x_v4_jskip(c, 0)) return 0;
         } else if (!rdna4x_v4_jskip(c, 0)) return 0;
         if (rdna4x_v4_jch(c, ',')) continue;
         return rdna4x_v4_jch(c, '}');
@@ -650,6 +659,12 @@ static inline int rdna4x_v4_bind_plan_parse(
                     return -1;
                 }
                 sawPlan = 1;
+            } else if (strcmp(key, "log_dict") == 0 || strcmp(key, "log_dicts") == 0) {
+                out->uses_shader_log = 1u;
+                if (!rdna4x_v4_jskip(&cur, 0)) {
+                    if (err && errn) snprintf(err, errn, "malformed field '%s' in v4 metadata", key);
+                    return -1;
+                }
             } else if (!rdna4x_v4_jskip(&cur, 0)) {
                 if (err && errn) snprintf(err, errn, "malformed field '%s' in v4 metadata", key);
                 return -1;
@@ -669,6 +684,18 @@ static inline int rdna4x_v4_bind_plan_parse(
     if (out->push_window == 0u || out->push_window > RDNA4X_V4_MAX_PUSH_BYTES) {
         if (err && errn) snprintf(err, errn, "v4 push_window %u out of range", out->push_window);
         return -1;
+    }
+    for (uint32_t s = 0u; s < out->nstages && !out->uses_shader_log; s++) {
+        if (out->stages[s].has_log_dict) {
+            out->uses_shader_log = 1u;
+            break;
+        }
+        for (uint32_t p = 0u; p < out->stages[s].npush; p++) {
+            if (out->stages[s].push[p].kind == RDNA4X_V4_PF_LOG_BUFFER_ADDR) {
+                out->uses_shader_log = 1u;
+                break;
+            }
+        }
     }
     return 0;
 }
@@ -948,6 +975,7 @@ typedef struct {
     uint64_t zero_addr;            /* 16-byte aligned immutable zero BDA */
     uint64_t private_arena_addr;   /* 16-byte aligned PrivateArena scratch BDA */
     uint64_t arg_table_addr;       /* 16-byte aligned ArgumentTable spill BDA */
+    uint64_t log_buffer_addr;      /* 32-byte aligned MTLLogState ring BDA (0 = off) */
     uint8_t dispatch_region[32];
     uint8_t stage_in_region[32];
     uint32_t viewport_count;
@@ -1171,6 +1199,11 @@ static inline int rdna4x_v4_pack_stage_push(
             }
             break;
         }
+        case RDNA4X_V4_PF_LOG_BUFFER_ADDR:
+            if (f->size != 8u) return -1;
+            if (in->log_buffer_addr != 0ull && (in->log_buffer_addr & 31ull) != 0ull) return -1;
+            memcpy(tmp, &in->log_buffer_addr, 8u);
+            break;
         default:
             return -1;
         }
