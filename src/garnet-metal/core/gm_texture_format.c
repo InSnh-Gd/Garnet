@@ -1,0 +1,407 @@
+/*
+ * gm_texture_format.c - Pure C11 implementation of format tables, integer clear
+ * saturation, depth/stencil/MSAA validation, plane bounds, layout transitions, and HIC.
+ */
+#include "gm_texture_format.h"
+
+#include <math.h>
+
+#define GM_ASP_C  VK_IMAGE_ASPECT_COLOR_BIT
+#define GM_ASP_D  VK_IMAGE_ASPECT_DEPTH_BIT
+#define GM_ASP_S  VK_IMAGE_ASPECT_STENCIL_BIT
+#define GM_ASP_DS (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+
+static const gm_fmt_info_t k_fmt_table[] = {
+    { GM_PF_A8Unorm,               VK_FORMAT_R8_UNORM,                 VK_FORMAT_UNDEFINED,         VK_FORMAT_R8_UNORM,            1, 1, 1,  8, GM_FMT_KIND_UNORM,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_R8Unorm,               VK_FORMAT_R8_UNORM,                 VK_FORMAT_R8_SRGB,           VK_FORMAT_R8_UNORM,            1, 1, 1,  8, GM_FMT_KIND_UNORM,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_R8Unorm_sRGB,          VK_FORMAT_R8_SRGB,                  VK_FORMAT_R8_UNORM,          VK_FORMAT_R8_UNORM,            1, 1, 1,  8, GM_FMT_KIND_UNORM,   true,  GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_R8Snorm,               VK_FORMAT_R8_SNORM,                 VK_FORMAT_UNDEFINED,         VK_FORMAT_R8_SNORM,            1, 1, 1,  8, GM_FMT_KIND_SNORM,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_R8Uint,                VK_FORMAT_R8_UINT,                  VK_FORMAT_UNDEFINED,         VK_FORMAT_R8_UINT,             1, 1, 1,  8, GM_FMT_KIND_UINT,    false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_R8Sint,                VK_FORMAT_R8_SINT,                  VK_FORMAT_UNDEFINED,         VK_FORMAT_R8_SINT,             1, 1, 1,  8, GM_FMT_KIND_SINT,    false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_R16Unorm,              VK_FORMAT_R16_UNORM,                VK_FORMAT_UNDEFINED,         VK_FORMAT_R16_UNORM,           2, 1, 1, 16, GM_FMT_KIND_UNORM,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_R16Snorm,              VK_FORMAT_R16_SNORM,                VK_FORMAT_UNDEFINED,         VK_FORMAT_R16_SNORM,           2, 1, 1, 16, GM_FMT_KIND_SNORM,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_R16Uint,               VK_FORMAT_R16_UINT,                 VK_FORMAT_UNDEFINED,         VK_FORMAT_R16_UINT,            2, 1, 1, 16, GM_FMT_KIND_UINT,    false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_R16Sint,               VK_FORMAT_R16_SINT,                 VK_FORMAT_UNDEFINED,         VK_FORMAT_R16_SINT,            2, 1, 1, 16, GM_FMT_KIND_SINT,    false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_R16Float,              VK_FORMAT_R16_SFLOAT,               VK_FORMAT_UNDEFINED,         VK_FORMAT_R16_SFLOAT,          2, 1, 1, 16, GM_FMT_KIND_FLOAT,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RG8Unorm,              VK_FORMAT_R8G8_UNORM,               VK_FORMAT_R8G8_SRGB,         VK_FORMAT_R8G8_UNORM,          2, 1, 2,  8, GM_FMT_KIND_UNORM,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RG8Unorm_sRGB,         VK_FORMAT_R8G8_SRGB,                VK_FORMAT_R8G8_UNORM,        VK_FORMAT_R8G8_UNORM,          2, 1, 2,  8, GM_FMT_KIND_UNORM,   true,  GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RG8Snorm,              VK_FORMAT_R8G8_SNORM,               VK_FORMAT_UNDEFINED,         VK_FORMAT_R8G8_SNORM,          2, 1, 2,  8, GM_FMT_KIND_SNORM,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RG8Uint,               VK_FORMAT_R8G8_UINT,                VK_FORMAT_UNDEFINED,         VK_FORMAT_R8G8_UINT,           2, 1, 2,  8, GM_FMT_KIND_UINT,    false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RG8Sint,               VK_FORMAT_R8G8_SINT,                VK_FORMAT_UNDEFINED,         VK_FORMAT_R8G8_SINT,           2, 1, 2,  8, GM_FMT_KIND_SINT,    false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_R32Uint,               VK_FORMAT_R32_UINT,                 VK_FORMAT_UNDEFINED,         VK_FORMAT_R32_UINT,            4, 1, 1, 32, GM_FMT_KIND_UINT,    false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_R32Sint,               VK_FORMAT_R32_SINT,                 VK_FORMAT_UNDEFINED,         VK_FORMAT_R32_SINT,            4, 1, 1, 32, GM_FMT_KIND_SINT,    false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_R32Float,              VK_FORMAT_R32_SFLOAT,               VK_FORMAT_UNDEFINED,         VK_FORMAT_R32_SFLOAT,          4, 1, 1, 32, GM_FMT_KIND_FLOAT,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RG16Unorm,             VK_FORMAT_R16G16_UNORM,             VK_FORMAT_UNDEFINED,         VK_FORMAT_R16G16_UNORM,        4, 1, 2, 16, GM_FMT_KIND_UNORM,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RG16Snorm,             VK_FORMAT_R16G16_SNORM,             VK_FORMAT_UNDEFINED,         VK_FORMAT_R16G16_SNORM,        4, 1, 2, 16, GM_FMT_KIND_SNORM,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RG16Uint,              VK_FORMAT_R16G16_UINT,              VK_FORMAT_UNDEFINED,         VK_FORMAT_R16G16_UINT,         4, 1, 2, 16, GM_FMT_KIND_UINT,    false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RG16Sint,              VK_FORMAT_R16G16_SINT,              VK_FORMAT_UNDEFINED,         VK_FORMAT_R16G16_SINT,         4, 1, 2, 16, GM_FMT_KIND_SINT,    false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RG16Float,             VK_FORMAT_R16G16_SFLOAT,            VK_FORMAT_UNDEFINED,         VK_FORMAT_R16G16_SFLOAT,       4, 1, 2, 16, GM_FMT_KIND_FLOAT,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RGBA8Unorm,            VK_FORMAT_R8G8B8A8_UNORM,           VK_FORMAT_R8G8B8A8_SRGB,     VK_FORMAT_R8G8B8A8_UNORM,      4, 1, 4,  8, GM_FMT_KIND_UNORM,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RGBA8Unorm_sRGB,       VK_FORMAT_R8G8B8A8_SRGB,            VK_FORMAT_R8G8B8A8_UNORM,    VK_FORMAT_R8G8B8A8_UNORM,      4, 1, 4,  8, GM_FMT_KIND_UNORM,   true,  GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RGBA8Snorm,            VK_FORMAT_R8G8B8A8_SNORM,           VK_FORMAT_UNDEFINED,         VK_FORMAT_R8G8B8A8_SNORM,      4, 1, 4,  8, GM_FMT_KIND_SNORM,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RGBA8Uint,             VK_FORMAT_R8G8B8A8_UINT,            VK_FORMAT_UNDEFINED,         VK_FORMAT_R8G8B8A8_UINT,       4, 1, 4,  8, GM_FMT_KIND_UINT,    false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RGBA8Sint,             VK_FORMAT_R8G8B8A8_SINT,            VK_FORMAT_UNDEFINED,         VK_FORMAT_R8G8B8A8_SINT,       4, 1, 4,  8, GM_FMT_KIND_SINT,    false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_BGRA8Unorm,            VK_FORMAT_B8G8R8A8_UNORM,           VK_FORMAT_B8G8R8A8_SRGB,     VK_FORMAT_B8G8R8A8_UNORM,      4, 1, 4,  8, GM_FMT_KIND_UNORM,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_BGRA8Unorm_sRGB,       VK_FORMAT_B8G8R8A8_SRGB,            VK_FORMAT_B8G8R8A8_UNORM,    VK_FORMAT_B8G8R8A8_UNORM,      4, 1, 4,  8, GM_FMT_KIND_UNORM,   true,  GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RGB10A2Unorm,          VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_UNDEFINED,         VK_FORMAT_A2B10G10R10_UNORM_PACK32, 4, 1, 4, 10, GM_FMT_KIND_UNORM, false, GM_ASP_C, GM_ASP_C, GM_ASP_C  },
+    { GM_PF_RGB10A2Uint,           VK_FORMAT_A2B10G10R10_UINT_PACK32,  VK_FORMAT_UNDEFINED,         VK_FORMAT_A2B10G10R10_UINT_PACK32,  4, 1, 4, 10, GM_FMT_KIND_UINT,  false, GM_ASP_C, GM_ASP_C, GM_ASP_C  },
+    { GM_PF_RG11B10Float,          VK_FORMAT_B10G11R11_UFLOAT_PACK32,  VK_FORMAT_UNDEFINED,         VK_FORMAT_B10G11R11_UFLOAT_PACK32,  4, 1, 3, 11, GM_FMT_KIND_FLOAT, false, GM_ASP_C, GM_ASP_C, GM_ASP_C  },
+    { GM_PF_RGB9E5Float,           VK_FORMAT_E5B9G9R9_UFLOAT_PACK32,   VK_FORMAT_UNDEFINED,         VK_FORMAT_R32_UINT,            4, 1, 3,  9, GM_FMT_KIND_FLOAT,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_BGR10A2Unorm,          VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_FORMAT_UNDEFINED,         VK_FORMAT_A2R10G10B10_UNORM_PACK32, 4, 1, 4, 10, GM_FMT_KIND_UNORM, false, GM_ASP_C, GM_ASP_C, GM_ASP_C  },
+    { GM_PF_RG32Uint,              VK_FORMAT_R32G32_UINT,              VK_FORMAT_UNDEFINED,         VK_FORMAT_R32G32_UINT,         8, 1, 2, 32, GM_FMT_KIND_UINT,    false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RG32Sint,              VK_FORMAT_R32G32_SINT,              VK_FORMAT_UNDEFINED,         VK_FORMAT_R32G32_SINT,         8, 1, 2, 32, GM_FMT_KIND_SINT,    false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RG32Float,             VK_FORMAT_R32G32_SFLOAT,            VK_FORMAT_UNDEFINED,         VK_FORMAT_R32G32_SFLOAT,       8, 1, 2, 32, GM_FMT_KIND_FLOAT,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RGBA16Unorm,           VK_FORMAT_R16G16B16A16_UNORM,       VK_FORMAT_UNDEFINED,         VK_FORMAT_R16G16B16A16_UNORM,  8, 1, 4, 16, GM_FMT_KIND_UNORM,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RGBA16Snorm,           VK_FORMAT_R16G16B16A16_SNORM,       VK_FORMAT_UNDEFINED,         VK_FORMAT_R16G16B16A16_SNORM,  8, 1, 4, 16, GM_FMT_KIND_SNORM,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RGBA16Uint,            VK_FORMAT_R16G16B16A16_UINT,        VK_FORMAT_UNDEFINED,         VK_FORMAT_R16G16B16A16_UINT,   8, 1, 4, 16, GM_FMT_KIND_UINT,    false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RGBA16Sint,            VK_FORMAT_R16G16B16A16_SINT,        VK_FORMAT_UNDEFINED,         VK_FORMAT_R16G16B16A16_SINT,   8, 1, 4, 16, GM_FMT_KIND_SINT,    false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RGBA16Float,           VK_FORMAT_R16G16B16A16_SFLOAT,      VK_FORMAT_UNDEFINED,         VK_FORMAT_R16G16B16A16_SFLOAT, 8, 1, 4, 16, GM_FMT_KIND_FLOAT,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RGBA32Uint,            VK_FORMAT_R32G32B32A32_UINT,        VK_FORMAT_UNDEFINED,         VK_FORMAT_R32G32B32A32_UINT,  16, 1, 4, 32, GM_FMT_KIND_UINT,    false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RGBA32Sint,            VK_FORMAT_R32G32B32A32_SINT,        VK_FORMAT_UNDEFINED,         VK_FORMAT_R32G32B32A32_SINT,  16, 1, 4, 32, GM_FMT_KIND_SINT,    false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_RGBA32Float,           VK_FORMAT_R32G32B32A32_SFLOAT,      VK_FORMAT_UNDEFINED,         VK_FORMAT_R32G32B32A32_SFLOAT,16, 1, 4, 32, GM_FMT_KIND_FLOAT,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_BC1_RGBA,              VK_FORMAT_BC1_RGBA_UNORM_BLOCK,     VK_FORMAT_BC1_RGBA_SRGB_BLOCK, VK_FORMAT_UNDEFINED,         8, 4, 4,  0, GM_FMT_KIND_BC,      false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_BC1_RGBA_sRGB,         VK_FORMAT_BC1_RGBA_SRGB_BLOCK,      VK_FORMAT_BC1_RGBA_UNORM_BLOCK,VK_FORMAT_UNDEFINED,         8, 4, 4,  0, GM_FMT_KIND_BC,      true,  GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_BC2_RGBA,              VK_FORMAT_BC2_UNORM_BLOCK,          VK_FORMAT_BC2_SRGB_BLOCK,    VK_FORMAT_UNDEFINED,          16, 4, 4,  0, GM_FMT_KIND_BC,      false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_BC2_RGBA_sRGB,         VK_FORMAT_BC2_SRGB_BLOCK,           VK_FORMAT_BC2_UNORM_BLOCK,   VK_FORMAT_UNDEFINED,          16, 4, 4,  0, GM_FMT_KIND_BC,      true,  GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_BC3_RGBA,              VK_FORMAT_BC3_UNORM_BLOCK,          VK_FORMAT_BC3_SRGB_BLOCK,    VK_FORMAT_UNDEFINED,          16, 4, 4,  0, GM_FMT_KIND_BC,      false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_BC3_RGBA_sRGB,         VK_FORMAT_BC3_SRGB_BLOCK,           VK_FORMAT_BC3_UNORM_BLOCK,   VK_FORMAT_UNDEFINED,          16, 4, 4,  0, GM_FMT_KIND_BC,      true,  GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_BC4_RUnorm,            VK_FORMAT_BC4_UNORM_BLOCK,          VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           8, 4, 1,  0, GM_FMT_KIND_BC,      false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_BC4_RSnorm,            VK_FORMAT_BC4_SNORM_BLOCK,          VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           8, 4, 1,  0, GM_FMT_KIND_BC,      false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_BC5_RGUnorm,           VK_FORMAT_BC5_UNORM_BLOCK,          VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,          16, 4, 2,  0, GM_FMT_KIND_BC,      false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_BC5_RGSnorm,           VK_FORMAT_BC5_SNORM_BLOCK,          VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,          16, 4, 2,  0, GM_FMT_KIND_BC,      false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_BC6H_RGBFloat,         VK_FORMAT_BC6H_SFLOAT_BLOCK,        VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,          16, 4, 3,  0, GM_FMT_KIND_BC,      false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_BC6H_RGBUfloat,        VK_FORMAT_BC6H_UFLOAT_BLOCK,        VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,          16, 4, 3,  0, GM_FMT_KIND_BC,      false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_BC7_RGBAUnorm,         VK_FORMAT_BC7_UNORM_BLOCK,          VK_FORMAT_BC7_SRGB_BLOCK,    VK_FORMAT_UNDEFINED,          16, 4, 4,  0, GM_FMT_KIND_BC,      false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_BC7_RGBAUnorm_sRGB,    VK_FORMAT_BC7_SRGB_BLOCK,           VK_FORMAT_BC7_UNORM_BLOCK,   VK_FORMAT_UNDEFINED,          16, 4, 4,  0, GM_FMT_KIND_BC,      true,  GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_Depth16Unorm,          VK_FORMAT_D16_UNORM,                VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           2, 1, 1, 16, GM_FMT_KIND_DEPTH,   false, GM_ASP_D,  GM_ASP_D,  GM_ASP_D  },
+    { GM_PF_Depth32Float,          VK_FORMAT_D32_SFLOAT,               VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           4, 1, 1, 32, GM_FMT_KIND_DEPTH,   false, GM_ASP_D,  GM_ASP_D,  GM_ASP_D  },
+    { GM_PF_Stencil8,              VK_FORMAT_S8_UINT,                  VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           1, 1, 1,  8, GM_FMT_KIND_STENCIL, false, GM_ASP_S,  GM_ASP_S,  GM_ASP_S  },
+    { GM_PF_Depth24Unorm_Stencil8, VK_FORMAT_D24_UNORM_S8_UINT,        VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           4, 1, 2, 24, GM_FMT_KIND_DS,      false, GM_ASP_D,  GM_ASP_DS, GM_ASP_DS },
+    { GM_PF_Depth32Float_Stencil8, VK_FORMAT_D32_SFLOAT_S8_UINT,       VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           8, 1, 2, 32, GM_FMT_KIND_DS,      false, GM_ASP_D,  GM_ASP_DS, GM_ASP_DS },
+};
+
+const gm_fmt_info_t *gm_fmt_lookup(uint32_t mtl_pixel_format) {
+    for (size_t i = 0u; i < sizeof(k_fmt_table) / sizeof(k_fmt_table[0]); ++i) {
+        if (k_fmt_table[i].mtl_fmt == mtl_pixel_format) return &k_fmt_table[i];
+    }
+    return NULL;
+}
+
+bool gm_fmt_is_depth(uint32_t mtl_pixel_format) {
+    const gm_fmt_info_t *f = gm_fmt_lookup(mtl_pixel_format);
+    return f && (f->kind == GM_FMT_KIND_DEPTH || f->kind == GM_FMT_KIND_DS);
+}
+
+bool gm_fmt_is_stencil(uint32_t mtl_pixel_format) {
+    const gm_fmt_info_t *f = gm_fmt_lookup(mtl_pixel_format);
+    return f && (f->kind == GM_FMT_KIND_STENCIL || f->kind == GM_FMT_KIND_DS);
+}
+
+bool gm_fmt_is_depth_stencil(uint32_t mtl_pixel_format) {
+    return gm_fmt_is_depth(mtl_pixel_format) || gm_fmt_is_stencil(mtl_pixel_format);
+}
+
+bool gm_fmt_is_integer(uint32_t mtl_pixel_format) {
+    const gm_fmt_info_t *f = gm_fmt_lookup(mtl_pixel_format);
+    return f && (f->kind == GM_FMT_KIND_UINT || f->kind == GM_FMT_KIND_SINT);
+}
+
+bool gm_fmt_view_compatible(uint32_t base_fmt, uint32_t view_fmt) {
+    if (base_fmt == view_fmt) return gm_fmt_lookup(base_fmt) != NULL;
+    const gm_fmt_info_t *a = gm_fmt_lookup(base_fmt);
+    const gm_fmt_info_t *b = gm_fmt_lookup(view_fmt);
+    if (!a || !b) return false;
+    if (a->kind == GM_FMT_KIND_DEPTH || a->kind == GM_FMT_KIND_STENCIL || a->kind == GM_FMT_KIND_DS ||
+        b->kind == GM_FMT_KIND_DEPTH || b->kind == GM_FMT_KIND_STENCIL || b->kind == GM_FMT_KIND_DS) {
+        return false;
+    }
+    if (a->block_dim != b->block_dim) return false;
+    if (a->block_dim > 1u) {
+        /* Compressed formats: only UNORM <-> sRGB partner views. */
+        return a->srgb_partner == b->vk_fmt;
+    }
+    return a->bytes_per_block == b->bytes_per_block;
+}
+
+static uint32_t gm_clamp_u32_from_double(double v, uint32_t hi) {
+    if (isnan(v) || v <= 0.0) return 0u;
+    if (v >= (double)hi) return hi;
+    return (uint32_t)v;
+}
+
+static int32_t gm_clamp_i32_from_double(double v, int32_t lo, int32_t hi) {
+    if (isnan(v)) return 0;
+    if (v <= (double)lo) return lo;
+    if (v >= (double)hi) return hi;
+    return (int32_t)v;
+}
+
+bool gm_intfmt_clear_value(uint32_t mtl_pixel_format, const double rgba[4], VkClearColorValue *out) {
+    if (!rgba || !out) return false;
+    const gm_fmt_info_t *f = gm_fmt_lookup(mtl_pixel_format);
+    if (!f || (f->kind != GM_FMT_KIND_UINT && f->kind != GM_FMT_KIND_SINT)) return false;
+    memset(out, 0, sizeof(*out));
+
+    if (f->kind == GM_FMT_KIND_UINT) {
+        uint32_t hi = UINT32_MAX;
+        if (f->bits_per_channel == 8u) hi = 255u;
+        else if (f->bits_per_channel == 10u) hi = 1023u;
+        else if (f->bits_per_channel == 16u) hi = 65535u;
+        for (int i = 0; i < 4; ++i) {
+            uint32_t ch_hi = (f->bits_per_channel == 10u && i == 3) ? 3u : hi;
+            out->uint32[i] = gm_clamp_u32_from_double(rgba[i], ch_hi);
+        }
+    } else {
+        int32_t lo = INT32_MIN, hi = INT32_MAX;
+        if (f->bits_per_channel == 8u) { lo = -128; hi = 127; }
+        else if (f->bits_per_channel == 16u) { lo = -32768; hi = 32767; }
+        for (int i = 0; i < 4; ++i) {
+            out->int32[i] = gm_clamp_i32_from_double(rgba[i], lo, hi);
+        }
+    }
+    return true;
+}
+
+uint32_t gm_intfmt_write_mask(uint32_t mtl_write_mask, uint8_t channels) {
+    /* Metal MTLColorWriteMask: Red=8, Green=4, Blue=2, Alpha=1 -> Vulkan RGBA bits 0..3. */
+    uint32_t vk = 0u;
+    if ((mtl_write_mask & 8u) && channels >= 1u) vk |= VK_COLOR_COMPONENT_R_BIT;
+    if ((mtl_write_mask & 4u) && channels >= 2u) vk |= VK_COLOR_COMPONENT_G_BIT;
+    if ((mtl_write_mask & 2u) && channels >= 3u) vk |= VK_COLOR_COMPONENT_B_BIT;
+    if ((mtl_write_mask & 1u) && channels >= 4u) vk |= VK_COLOR_COMPONENT_A_BIT;
+    return vk;
+}
+
+VkCompareOp gm_depth_compare_op(uint32_t mtl_compare_fn) {
+    switch (mtl_compare_fn) {
+    case 0u: return VK_COMPARE_OP_NEVER;
+    case 1u: return VK_COMPARE_OP_LESS;
+    case 2u: return VK_COMPARE_OP_EQUAL;
+    case 3u: return VK_COMPARE_OP_LESS_OR_EQUAL;
+    case 4u: return VK_COMPARE_OP_GREATER;
+    case 5u: return VK_COMPARE_OP_NOT_EQUAL;
+    case 6u: return VK_COMPARE_OP_GREATER_OR_EQUAL;
+    case 7u: return VK_COMPARE_OP_ALWAYS;
+    default: return VK_COMPARE_OP_ALWAYS;
+    }
+}
+
+VkStencilOp gm_stencil_op(uint32_t mtl_stencil_op) {
+    switch (mtl_stencil_op) {
+    case 0u: return VK_STENCIL_OP_KEEP;
+    case 1u: return VK_STENCIL_OP_ZERO;
+    case 2u: return VK_STENCIL_OP_REPLACE;
+    case 3u: return VK_STENCIL_OP_INCREMENT_AND_CLAMP;
+    case 4u: return VK_STENCIL_OP_DECREMENT_AND_CLAMP;
+    case 5u: return VK_STENCIL_OP_INVERT;
+    case 6u: return VK_STENCIL_OP_INCREMENT_AND_WRAP;
+    case 7u: return VK_STENCIL_OP_DECREMENT_AND_WRAP;
+    default: return VK_STENCIL_OP_KEEP;
+    }
+}
+
+bool gm_msaa_sample_count_valid(uint32_t samples, uint32_t device_sample_mask, uint32_t tex_type) {
+    if (samples != 1u && samples != 2u && samples != 4u && samples != 8u) return false;
+    if ((device_sample_mask & samples) == 0u) return false;
+    if (tex_type == GM_TEX_2D_MS || tex_type == GM_TEX_2D_MS_ARR)
+        return samples > 1u;
+    return samples == 1u;
+}
+
+VkAttachmentStoreOp gm_store_action_vk(uint32_t mtl_store_action, bool has_resolve) {
+    /* Metal: 0=DontCare, 1=Store, 2=MultisampleResolve, 3=StoreAndMultisampleResolve */
+    switch (mtl_store_action) {
+    case 0u: return VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    case 1u: return VK_ATTACHMENT_STORE_OP_STORE;
+    case 2u: return has_resolve ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
+    case 3u: return VK_ATTACHMENT_STORE_OP_STORE;
+    default: return VK_ATTACHMENT_STORE_OP_STORE;
+    }
+}
+
+uint32_t gm_tex_max_mip_levels(uint32_t w, uint32_t h, uint32_t d) {
+    uint32_t m = w > h ? w : h;
+    if (d > m) m = d;
+    if (m == 0u) return 0u;
+    uint32_t lv = 1u;
+    while (m > 1u) { m >>= 1u; lv++; }
+    return lv;
+}
+
+bool gm_tex_validate_desc(const gm_tex_desc_t *desc, uint32_t max_dim_2d,
+                          uint32_t max_dim_3d, uint32_t max_layers,
+                          uint32_t device_sample_mask) {
+    if (!desc) return false;
+    if (!gm_fmt_lookup(desc->pixel_format)) return false;
+    if (desc->width == 0u || desc->height == 0u || desc->depth == 0u) return false;
+    if (desc->mipmap_level_count == 0u || desc->array_length == 0u) return false;
+
+    if (!gm_msaa_sample_count_valid(desc->sample_count, device_sample_mask, desc->texture_type))
+        return false;
+
+    switch (desc->texture_type) {
+    case GM_TEX_1D:
+    case GM_TEX_1D_ARRAY:
+        if (desc->width > max_dim_2d || desc->height != 1u || desc->depth != 1u) return false;
+        if (desc->texture_type == GM_TEX_1D && desc->array_length != 1u) return false;
+        if (desc->array_length > max_layers) return false;
+        break;
+    case GM_TEX_2D:
+    case GM_TEX_2D_ARRAY:
+    case GM_TEX_2D_MS:
+    case GM_TEX_2D_MS_ARR:
+        if (desc->width > max_dim_2d || desc->height > max_dim_2d || desc->depth != 1u) return false;
+        if ((desc->texture_type == GM_TEX_2D || desc->texture_type == GM_TEX_2D_MS) &&
+            desc->array_length != 1u) return false;
+        if ((desc->texture_type == GM_TEX_2D_MS || desc->texture_type == GM_TEX_2D_MS_ARR) &&
+            desc->mipmap_level_count != 1u) return false;
+        if (desc->array_length > max_layers) return false;
+        break;
+    case GM_TEX_CUBE:
+    case GM_TEX_CUBE_ARRAY:
+        if (desc->width != desc->height || desc->width > max_dim_2d || desc->depth != 1u) return false;
+        if (desc->texture_type == GM_TEX_CUBE && desc->array_length != 1u) return false;
+        if ((uint64_t)desc->array_length * 6ull > (uint64_t)max_layers) return false;
+        break;
+    case GM_TEX_3D:
+        if (desc->width > max_dim_3d || desc->height > max_dim_3d || desc->depth > max_dim_3d) return false;
+        if (desc->array_length != 1u) return false;
+        break;
+    case GM_TEX_BUFFER:
+        if (desc->height != 1u || desc->depth != 1u || desc->mipmap_level_count != 1u ||
+            desc->array_length != 1u) return false;
+        break;
+    default:
+        return false;
+    }
+
+    uint32_t max_mips = gm_tex_max_mip_levels(desc->width, desc->height, desc->depth);
+    if (desc->mipmap_level_count > max_mips) return false;
+    return true;
+}
+
+bool gm_tex_validate_view(const gm_tex_desc_t *parent,
+                          uint32_t view_fmt, uint32_t view_type,
+                          uint32_t base_mip, uint32_t mip_count,
+                          uint32_t base_slice, uint32_t slice_count,
+                          uint32_t restricted_usage) {
+    if (!parent || mip_count == 0u || slice_count == 0u) return false;
+    if (!gm_fmt_view_compatible(parent->pixel_format, view_fmt)) return false;
+    if (base_mip >= parent->mipmap_level_count ||
+        mip_count > parent->mipmap_level_count - base_mip) return false;
+
+    uint32_t total_slices = parent->array_length;
+    if (parent->texture_type == GM_TEX_CUBE || parent->texture_type == GM_TEX_CUBE_ARRAY)
+        total_slices *= 6u;
+    if (base_slice >= total_slices || slice_count > total_slices - base_slice) return false;
+
+    if (view_type == GM_TEX_CUBE && slice_count != 6u) return false;
+    if (view_type == GM_TEX_CUBE_ARRAY && (slice_count % 6u) != 0u) return false;
+    if ((view_type == GM_TEX_1D || view_type == GM_TEX_2D || view_type == GM_TEX_2D_MS) &&
+        slice_count != 1u) return false;
+
+    if (restricted_usage != 0u && parent->usage != 0u &&
+        (restricted_usage & ~parent->usage) != 0u) return false;
+    return true;
+}
+
+bool gm_tex_swizzle_valid(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    /* Metal MTLTextureSwizzle values 0..5 (Zero, One, Red, Green, Blue, Alpha). */
+    return r <= 5u && g <= 5u && b <= 5u && a <= 5u;
+}
+
+bool gm_tex_linear_over_buffer_ok(uint32_t tex_type, uint32_t mtl_fmt,
+                                  uint32_t mip_levels, uint32_t array_len,
+                                  uint64_t bytes_per_row, uint64_t pitch_align,
+                                  bool disable_env, bool imported_env, bool is_imported) {
+    if (disable_env) return false;
+    if (is_imported && !imported_env) return false;
+    if (tex_type != GM_TEX_2D || mip_levels != 1u || array_len != 1u) return false;
+    const gm_fmt_info_t *f = gm_fmt_lookup(mtl_fmt);
+    if (!f || f->block_dim != 1u || gm_fmt_is_depth_stencil(mtl_fmt)) return false;
+    if (bytes_per_row == 0u) return false;
+    if (pitch_align > 1ull && (bytes_per_row % pitch_align) != 0ull) return false;
+    return true;
+}
+
+bool gm_plane_validate(const gm_plane_geom_t *g, uint32_t bpp, uint64_t *req_bytes_out) {
+    if (!g || bpp == 0u || g->width == 0u || g->height == 0u || g->bytes_per_row == 0ull)
+        return false;
+    uint64_t min_row = (uint64_t)g->width * (uint64_t)bpp;
+    if (g->bytes_per_row < min_row) return false;
+    if ((uint64_t)g->height > UINT64_MAX / g->bytes_per_row) return false;
+    uint64_t span = (uint64_t)g->height * g->bytes_per_row;
+    if (g->offset > g->total_bytes || span > g->total_bytes - g->offset) return false;
+    if (req_bytes_out) *req_bytes_out = span;
+    return true;
+}
+
+static void gm_layout_stage_access(VkImageLayout layout, bool is_src,
+                                   VkPipelineStageFlags *stage, VkAccessFlags *access) {
+    switch (layout) {
+    case VK_IMAGE_LAYOUT_UNDEFINED:
+        *stage = is_src ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        *access = 0u;
+        break;
+    case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+        *stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        *access = VK_ACCESS_TRANSFER_READ_BIT;
+        break;
+    case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+        *stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        *access = VK_ACCESS_TRANSFER_WRITE_BIT;
+        break;
+    case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+        *stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        *access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        break;
+    case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+        *stage = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        *access = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        break;
+    case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+        *stage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        *access = VK_ACCESS_SHADER_READ_BIT;
+        break;
+    case VK_IMAGE_LAYOUT_GENERAL:
+    default:
+        *stage = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                 VK_PIPELINE_STAGE_TRANSFER_BIT;
+        *access = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        break;
+    }
+}
+
+gm_layout_barrier_t gm_tex_layout_barrier(VkImageLayout old_layout, VkImageLayout new_layout,
+                                          bool unified_layouts) {
+    gm_layout_barrier_t b;
+    memset(&b, 0, sizeof(b));
+    if (unified_layouts && old_layout == VK_IMAGE_LAYOUT_GENERAL && new_layout == VK_IMAGE_LAYOUT_GENERAL) {
+        b.src_stage  = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        b.src_access = VK_ACCESS_MEMORY_WRITE_BIT;
+        b.dst_stage  = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        b.dst_access = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        return b;
+    }
+    gm_layout_stage_access(old_layout, true, &b.src_stage, &b.src_access);
+    gm_layout_stage_access(new_layout, false, &b.dst_stage, &b.dst_access);
+    return b;
+}
+
+bool gm_hic_can_transfer(bool hic_supported, bool no_hic_env, bool is_optimal,
+                         bool is_read, uint64_t transfer_bytes, uint64_t read_max_kb,
+                         uint32_t ox, uint32_t oy, uint32_t oz,
+                         uint32_t rw, uint32_t rh, uint32_t rd,
+                         uint32_t mip_w, uint32_t mip_h, uint32_t mip_d) {
+    if (!hic_supported || no_hic_env || !is_optimal) return false;
+    if (rw == 0u || rh == 0u || rd == 0u || transfer_bytes == 0ull) return false;
+    if (ox > mip_w || rw > mip_w - ox) return false;
+    if (oy > mip_h || rh > mip_h - oy) return false;
+    if (oz > mip_d || rd > mip_d - oz) return false;
+    if (is_read && read_max_kb > 0ull && transfer_bytes > read_max_kb * 1024ull)
+        return false;
+    return true;
+}

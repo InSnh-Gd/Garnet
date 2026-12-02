@@ -1,0 +1,276 @@
+/*
+ * gm_binding_encode.c - Pure C11 implementation of ABI v4 stage packing, Set-1
+ * fence-gated bindless heap recycling, draw-state & backing_gen dedupe cache,
+ * continuation LOAD_OP suppression, and read-only NoCopy checks.
+ */
+#include "gm_binding_encode.h"
+
+void gm_draw_cache_reset(gm_draw_cache_t *dc) {
+    if (!dc) return;
+    memset(dc, 0, sizeof(*dc));
+    dc->dirty = GM_DIRTY_ALL;
+}
+
+bool gm_draw_cache_bind_pipeline(gm_draw_cache_t *dc, VkPipeline pipe) {
+    if (!dc) return true;
+    if (!(dc->dirty & GM_DIRTY_PIPE) && dc->bound_pipe == pipe) return false;
+    dc->bound_pipe = pipe;
+    dc->dirty &= ~GM_DIRTY_PIPE;
+    dc->push_valid = false;
+    return true;
+}
+
+bool gm_draw_cache_bind_vb(gm_draw_cache_t *dc, uint32_t slot, uintptr_t id,
+                           uint64_t off, uint32_t backing_gen) {
+    if (!dc || slot >= GM_STAGE_MAX_BUFS) return true;
+    if (dc->dirty & GM_DIRTY_VB) {
+        dc->vb_mask = 0u;
+        dc->dirty &= ~GM_DIRTY_VB;
+    }
+    uint32_t bit = (1u << slot);
+    if ((dc->vb_mask & bit) &&
+        dc->vb_id[slot] == id && dc->vb_off[slot] == off &&
+        dc->vb_gen[slot] == backing_gen) {
+        return false;
+    }
+    dc->vb_id[slot] = id;
+    dc->vb_off[slot] = off;
+    dc->vb_gen[slot] = backing_gen;
+    dc->vb_mask |= bit;
+    return true;
+}
+
+bool gm_draw_cache_bind_ib(gm_draw_cache_t *dc, VkBuffer ib, uint64_t off,
+                           uint32_t backing_gen, VkIndexType itype) {
+    if (!dc) return true;
+    if (!(dc->dirty & GM_DIRTY_IB) && dc->bound_ib == ib &&
+        dc->bound_ib_off == off && dc->bound_ib_gen == backing_gen &&
+        dc->bound_ib_type == itype) {
+        return false;
+    }
+    dc->bound_ib = ib;
+    dc->bound_ib_off = off;
+    dc->bound_ib_gen = backing_gen;
+    dc->bound_ib_type = itype;
+    dc->dirty &= ~GM_DIRTY_IB;
+    return true;
+}
+
+bool gm_draw_cache_push_constants_changed(gm_draw_cache_t *dc,
+                                          VkShaderStageFlags stages,
+                                          const void *data, uint32_t size) {
+    if (!dc || !data || size == 0u || size > GM_MAX_PUSH_BYTES) return true;
+    if (dc->push_valid && dc->last_push_stages == stages &&
+        dc->last_push_size == size &&
+        memcmp(dc->last_push, data, size) == 0) {
+        return false;
+    }
+    memcpy(dc->last_push, data, size);
+    dc->last_push_size = size;
+    dc->last_push_stages = stages;
+    dc->push_valid = true;
+    return true;
+}
+
+bool gm_stage_sync_backing_gen(gm_stage_slots_t *st, gm_draw_cache_t *dc, uint32_t dirty_bit) {
+    if (!st) return false;
+    bool changed = false;
+    uint32_t mask = st->buf_mask;
+    while (mask) {
+        uint32_t slot = (uint32_t)__builtin_ctz(mask);
+        mask &= (mask - 1u);
+        gm_buf_slot_t *s = &st->bufs[slot];
+        if (!s->managed) continue;
+        uint32_t live_gen = atomic_load_explicit(&s->managed->backing_gen, memory_order_acquire);
+        if (s->backing_gen != live_gen) {
+            s->backing_gen = live_gen;
+            s->vk_buf = s->managed->active_buf;
+            s->gpu_va = gm_managed_internal_va(s->managed);
+            changed = true;
+            if (dc) {
+                dc->dirty |= dirty_bit | GM_DIRTY_VB | GM_DIRTY_IB;
+                dc->push_valid = false;
+            }
+        }
+    }
+    return changed;
+}
+
+bool gm_stage_has_readonly_write(const gm_stage_slots_t *st, uint32_t write_slot_mask) {
+    if (!st) return false;
+    uint32_t mask = st->buf_mask & write_slot_mask;
+    while (mask) {
+        uint32_t slot = (uint32_t)__builtin_ctz(mask);
+        mask &= (mask - 1u);
+        if (st->bufs[slot].read_only) return true;
+    }
+    return false;
+}
+
+VkAttachmentLoadOp gm_continuation_load_op(bool has_aspect, VkAttachmentLoadOp requested) {
+    if (!has_aspect) return VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    return requested;
+}
+
+void gm_pack_v4_stage_inputs(const gm_stage_slots_t *st,
+                             uint64_t zero_addr,
+                             uint64_t arg_table_addr,
+                             uint64_t private_arena_addr,
+                             rdna4x_v4_stage_inputs_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->zero_addr = zero_addr;
+    out->arg_table_addr = arg_table_addr;
+    out->private_arena_addr = private_arena_addr;
+    if (!st) return;
+
+    uint32_t bmask = st->buf_mask;
+    while (bmask) {
+        uint32_t i = (uint32_t)__builtin_ctz(bmask);
+        bmask &= (bmask - 1u);
+        const gm_buf_slot_t *s = &st->bufs[i];
+        /* Use internal non-pinning VA accessor for managed buffers. */
+        out->buf_gpu_addr[i] = s->managed ? gm_managed_internal_va(s->managed) : s->gpu_va;
+        out->buf_bind_offset[i] = s->offset;
+        out->buf_length[i] = s->length;
+        out->buf_desc_residual[i] = (uint32_t)(s->offset & 0xFFFFFFFFu);
+    }
+
+    uint64_t tlo = st->tex_mask_lo;
+    while (tlo) {
+        uint32_t i = (uint32_t)__builtin_ctzll(tlo);
+        tlo &= (tlo - 1ull);
+        out->tex_res_id[i] = st->tex_res_ids[i];
+    }
+    uint64_t thi = st->tex_mask_hi;
+    while (thi) {
+        uint32_t i = (uint32_t)__builtin_ctzll(thi);
+        thi &= (thi - 1ull);
+        out->tex_res_id[64u + i] = st->tex_res_ids[64u + i];
+    }
+
+    uint32_t smask = st->samp_mask;
+    while (smask) {
+        uint32_t i = (uint32_t)__builtin_ctz(smask);
+        smask &= (smask - 1u);
+        out->samp_res_id[i] = st->samp_res_ids[i];
+    }
+}
+
+void gm_res_track_init(gm_res_track_list_t *l) {
+    if (!l) return;
+    memset(l, 0, sizeof(*l));
+}
+
+void gm_res_track_destroy(gm_res_track_list_t *l) {
+    if (!l) return;
+    free(l->heap_ids);
+    memset(l, 0, sizeof(*l));
+}
+
+bool gm_res_track_contains(const gm_res_track_list_t *l, uintptr_t id) {
+    if (!l || !id) return false;
+    const uintptr_t *arr = l->heap_ids ? l->heap_ids : l->inline_ids;
+    for (uint32_t i = 0u; i < l->count; ++i) {
+        if (arr[i] == id) return true;
+    }
+    return false;
+}
+
+bool gm_res_track_add(gm_res_track_list_t *l, uintptr_t id) {
+    if (!l || !id) return false;
+    if (gm_res_track_contains(l, id)) return true;
+    if (!l->heap_ids && l->count < GM_INLINE_TRACK_CAP) {
+        l->inline_ids[l->count++] = id;
+        return true;
+    }
+    if (!l->heap_ids) {
+        uint32_t cap = GM_INLINE_TRACK_CAP * 2u;
+        uintptr_t *h = (uintptr_t *)malloc(cap * sizeof(*h));
+        if (!h) return false;
+        memcpy(h, l->inline_ids, l->count * sizeof(*h));
+        l->heap_ids = h;
+        l->heap_cap = cap;
+    } else if (l->count == l->heap_cap) {
+        uint32_t cap = l->heap_cap * 2u;
+        uintptr_t *h = (uintptr_t *)realloc(l->heap_ids, cap * sizeof(*h));
+        if (!h) return false;
+        l->heap_ids = h;
+        l->heap_cap = cap;
+    }
+    l->heap_ids[l->count++] = id;
+    return true;
+}
+
+/* ---- Fence-Gated Set-1 Bindless Heap Table ---- */
+
+int gm_bindless_heap_init(gm_bindless_heap_t *h, uint32_t capacity) {
+    if (!h) return -EINVAL;
+    memset(h, 0, sizeof(*h));
+    gm_mutex_init(&h->mu, GM_LOCK_RANK_POOL, "bindless_mu");
+    return rdna4x_v4_slot_alloc_init(&h->alloc, capacity);
+}
+
+void gm_bindless_heap_destroy(gm_bindless_heap_t *h) {
+    if (!h) return;
+    gm_mutex_lock(&h->mu);
+    free(h->retired);
+    h->retired = NULL;
+    h->nretired = 0u;
+    h->retire_cap = 0u;
+    rdna4x_v4_slot_alloc_destroy(&h->alloc);
+    gm_mutex_unlock(&h->mu);
+    gm_mutex_destroy(&h->mu);
+}
+
+static uint32_t gm_bindless_reap_locked(gm_bindless_heap_t *h, uint64_t completed_serial) {
+    uint32_t reaped = 0u;
+    size_t keep = 0u;
+    for (size_t i = 0u; i < h->nretired; ++i) {
+        if (h->retired[i].retire_serial <= completed_serial) {
+            rdna4x_v4_slot_alloc_give(&h->alloc, h->retired[i].slot);
+            reaped++;
+        } else {
+            h->retired[keep++] = h->retired[i];
+        }
+    }
+    h->nretired = keep;
+    return reaped;
+}
+
+uint32_t gm_bindless_heap_reap(gm_bindless_heap_t *h, uint64_t completed_serial) {
+    if (!h) return 0u;
+    gm_mutex_lock(&h->mu);
+    uint32_t r = gm_bindless_reap_locked(h, completed_serial);
+    gm_mutex_unlock(&h->mu);
+    return r;
+}
+
+uint32_t gm_bindless_heap_alloc(gm_bindless_heap_t *h, uint64_t completed_serial) {
+    if (!h) return 0u;
+    gm_mutex_lock(&h->mu);
+    (void)gm_bindless_reap_locked(h, completed_serial);
+    uint32_t slot = rdna4x_v4_slot_alloc_take(&h->alloc);
+    gm_mutex_unlock(&h->mu);
+    return slot;
+}
+
+void gm_bindless_heap_retire(gm_bindless_heap_t *h, uint32_t slot, uint64_t retire_serial) {
+    if (!h || slot == 0u) return;
+    gm_mutex_lock(&h->mu);
+    if (h->nretired == h->retire_cap) {
+        size_t nc = h->retire_cap ? h->retire_cap * 2u : 64u;
+        gm_bindless_retire_t *nr = (gm_bindless_retire_t *)realloc(h->retired, nc * sizeof(*nr));
+        if (!nr) {
+            gm_mutex_unlock(&h->mu);
+            return;
+        }
+        h->retired = nr;
+        h->retire_cap = nc;
+    }
+    h->retired[h->nretired++] = (gm_bindless_retire_t){
+        .slot = slot,
+        .retire_serial = retire_serial,
+    };
+    gm_mutex_unlock(&h->mu);
+}

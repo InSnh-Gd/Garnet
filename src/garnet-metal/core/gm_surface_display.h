@@ -1,0 +1,226 @@
+/*
+ * gm_surface_display.h - Pure C11 IOSurface import cache, linear VkImage reuse cache,
+ * WindowServer OPTIMAL hi-pool VRAM surface cache (GFX12 DCC format lists, Class 2
+ * admission, capture exclusion, 50 ms idle flush), alias detector, ledger, CRC32,
+ * multi-slot scanout flip state machine, and adaptive condvar Present Hold.
+ */
+#ifndef GARNET_METAL_CORE_GM_SURFACE_DISPLAY_H
+#define GARNET_METAL_CORE_GM_SURFACE_DISPLAY_H
+
+#include "gm_memory_pool.h"
+#include "gm_texture_format.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define GM_IMPCACHE_WS_CAP          128u
+#define GM_IMPCACHE_APP_CAP         32u
+#define GM_IMPCACHE_IDLE_NS         UINT64_C(2000000000)
+
+#define GM_VS_CACHE_CAP             64u
+#define GM_VS_CLASS2_MIN_DIM        256u
+#define GM_VS_CLASS2_WRITES_ADMIT   2u
+#define GM_VS_IDLE_FLUSH_NS         UINT64_C(50000000)   /* 50 ms idle writeback */
+
+#define GM_DF_MAX_SLOTS             8u
+#define GM_DF_HOLD_ADAPT_DECAY      8u
+#define GM_DF_HOLD_WINDOW_NS        UINT64_C(3000000)    /* 3.0 ms adaptive hold window */
+#define GM_DF_RETRY_CAP             4u
+
+#define GM_LEDGER_MAX_ENTRIES       256u
+#define GM_ALIAS_MAX_ENTRIES        128u
+
+/* ---- CRC32 (IEEE 802.3 polynomial 0xEDB88320) ---- */
+uint32_t gm_crc32_update(uint32_t crc, const void *data, size_t len);
+uint32_t gm_crc32(const void *data, size_t len);
+
+/* Row-sampled frame CRC signature for scanout diff telemetry. */
+uint32_t gm_surface_row_crc(const uint8_t *base, uint32_t width, uint32_t height,
+                            uint32_t bpp, size_t bytes_per_row, uint32_t sample_rows);
+
+/* ---- IOSurface Import & Linear VkImage Reuse Cache ---- */
+typedef struct {
+    uint32_t iosurface_id;
+    uint32_t width;
+    uint32_t height;
+    uint32_t mtl_fmt;
+    uint32_t bytes_per_row;
+    uint32_t plane;
+} gm_imp_key_t;
+
+typedef struct {
+    gm_imp_key_t    key;
+    VkDeviceMemory  mem;
+    VkImage         linear_img;
+    bool            inited;
+    uint32_t        refcnt;
+    uint64_t        last_used_ns;
+    bool            occupied;
+} gm_imp_entry_t;
+
+typedef struct {
+    gm_vk_device_t *vkd;
+    gm_mutex_t      mu;       /* Rank 3 */
+    uint32_t        cap;
+    uint32_t        count;
+    uint64_t        hits;
+    uint64_t        misses;
+    uint64_t        evictions;
+    uint32_t        fault_inject_every;
+    uint32_t        import_calls;
+    gm_imp_entry_t *entries;
+} gm_impcache_t;
+
+void gm_impcache_init(gm_impcache_t *c, gm_vk_device_t *vkd, bool is_ws, uint32_t fault_every);
+void gm_impcache_destroy(gm_impcache_t *c);
+bool gm_impcache_lookup(gm_impcache_t *c, const gm_imp_key_t *key, uint64_t now_ns,
+                        VkDeviceMemory *out_mem, VkImage *out_img, bool *out_inited);
+bool gm_impcache_insert(gm_impcache_t *c, const gm_imp_key_t *key,
+                        VkDeviceMemory mem, VkImage linear_img, uint64_t now_ns);
+void gm_impcache_unref(gm_impcache_t *c, VkDeviceMemory mem, uint64_t now_ns);
+uint32_t gm_impcache_evict_idle(gm_impcache_t *c, uint64_t now_ns);
+
+/* ---- WindowServer OPTIMAL Hi-Pool VRAM Surface Cache ---- */
+typedef struct {
+    uint64_t        vs_id;
+    uint32_t        iosurface_id;
+    uint32_t        width;
+    uint32_t        height;
+    uint32_t        mtl_fmt;
+    VkImage         opt_img;
+    gm_mem_alloc_t  vram_mem;
+    uint32_t        observed_writes;
+    bool            admitted;
+    bool            dirty_for_ios;
+    uint64_t        last_write_ns;
+    uint32_t        refcnt;
+    bool            occupied;
+} gm_vram_surf_entry_t;
+
+typedef struct {
+    gm_vk_device_t      *vkd;
+    gm_memory_pool_t    *pool;
+    gm_mutex_t           surface_mu; /* Rank 3 (always acquired BEFORE pool_mu Rank 5) */
+    bool                 enabled;
+    uint64_t             next_id;
+    gm_vram_surf_entry_t entries[GM_VS_CACHE_CAP];
+    uint64_t             flushes_completed;
+    uint64_t             capture_exclusions;
+} gm_vram_surf_cache_t;
+
+void gm_vs_cache_init(gm_vram_surf_cache_t *vc, gm_vk_device_t *vkd,
+                      gm_memory_pool_t *pool, bool is_ws, bool kill_flag);
+void gm_vs_cache_destroy(gm_vram_surf_cache_t *vc);
+
+/* Exclude screen-capture / readback callers from staying resident in OPTIMAL VRAM. */
+bool gm_vs_caller_is_capture(const char *caller_sym);
+
+/* Observe write & promote recurring Class 2 WindowServer surfaces with GFX12 DCC format list. */
+VkResult gm_vs_cache_observe_and_bind(gm_vram_surf_cache_t *vc,
+                                      uint32_t iosurface_id,
+                                      uint32_t width, uint32_t height,
+                                      uint32_t mtl_fmt,
+                                      const char *caller_sym,
+                                      uint64_t now_ns,
+                                      VkImage *out_img,
+                                      uint64_t *out_vs_id);
+
+void gm_vs_cache_mark_dirty(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint64_t now_ns);
+uint32_t gm_vs_cache_flush_idle(gm_vram_surf_cache_t *vc, uint64_t now_ns,
+                                void (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
+                                void *ctx);
+
+/* ---- IOSurface Byte-Range Alias Detector ---- */
+typedef struct {
+    uintptr_t tex_handle;
+    uint32_t  iosurface_id;
+    uint64_t  offset;
+    uint64_t  length;
+    bool      dirty;
+    bool      active;
+} gm_alias_binding_t;
+
+typedef struct {
+    bool               enabled;
+    gm_alias_binding_t items[GM_ALIAS_MAX_ENTRIES];
+    uint32_t           count;
+} gm_ioalias_t;
+
+void     gm_ioalias_init(gm_ioalias_t *a, bool enabled);
+bool     gm_ioalias_register(gm_ioalias_t *a, uintptr_t tex, uint32_t sid,
+                             uint64_t offset, uint64_t length);
+void     gm_ioalias_unregister(gm_ioalias_t *a, uintptr_t tex);
+bool     gm_ioalias_overlaps(const gm_ioalias_t *a, uintptr_t tex_a, uintptr_t tex_b);
+uint32_t gm_ioalias_mark_overlapping_dirty(gm_ioalias_t *a, uintptr_t writer_tex);
+
+/* ---- Resource Ledger ---- */
+typedef struct {
+    uint64_t resource_id;
+    uint32_t kind;
+    uint64_t bytes;
+    uint32_t active_uses;
+    uint64_t touch_count;
+    bool     occupied;
+} gm_ledger_entry_t;
+
+typedef struct {
+    gm_ledger_entry_t entries[GM_LEDGER_MAX_ENTRIES];
+    uint32_t          count;
+    uint64_t          total_releases;
+} gm_ledger_t;
+
+void gm_ledger_init(gm_ledger_t *l);
+bool gm_ledger_insert(gm_ledger_t *l, uint64_t id, uint32_t kind, uint64_t bytes);
+bool gm_ledger_touch(gm_ledger_t *l, uint64_t id);
+bool gm_ledger_untouch(gm_ledger_t *l, uint64_t id);
+bool gm_ledger_remove(gm_ledger_t *l, uint64_t id);
+const gm_ledger_entry_t *gm_ledger_find(const gm_ledger_t *l, uint64_t id);
+
+/* ---- Multi-Slot Scanout Flip & Adaptive Condvar Present Hold ---- */
+typedef struct {
+    int32_t x, y, w, h;
+} gm_rect_t;
+
+typedef struct {
+    gm_mutex_t      surface_mu; /* Rank 3 */
+    pthread_cond_t  hold_cond;
+    bool            active;
+    uint32_t        num_slots;
+    bool            inflight[GM_DF_MAX_SLOTS];
+    bool            superseded[GM_DF_MAX_SLOTS];
+    uint32_t        slot_sid[GM_DF_MAX_SLOTS];
+    uint64_t        slot_commit[GM_DF_MAX_SLOTS];
+    uint32_t        slot_retries[GM_DF_MAX_SLOTS];
+    gm_rect_t       slot_damage[GM_DF_MAX_SLOTS];
+
+    /* Adaptive Present Hold state. */
+    uint32_t        single_pass_streak;
+    bool            hold_armed;
+    uint64_t        hold_window_ns;
+    uint64_t        last_single_submit_ns;
+    uint64_t        wake_comp_count;
+    uint64_t        wake_superseded_count;
+    uint64_t        wake_timeout_count;
+} gm_dispflip_t;
+
+void gm_dispflip_init(gm_dispflip_t *df, uint32_t num_slots);
+void gm_dispflip_destroy(gm_dispflip_t *df);
+int  gm_dispflip_acquire_slot(gm_dispflip_t *df, uint32_t sid, uint64_t commit_order,
+                              const gm_rect_t *damage);
+bool gm_dispflip_retry_slot(gm_dispflip_t *df, int slot);
+void gm_dispflip_complete_slot(gm_dispflip_t *df, int slot);
+void gm_dispflip_supersede_older(gm_dispflip_t *df, uint32_t sid, uint64_t newer_commit);
+void gm_dispflip_note_frame(gm_dispflip_t *df, bool is_comp_commit, uint64_t now_ns);
+
+/* Blocks on hold_cond under surface_mu (never nanosleep); returns 1 if woken by COMP/supersede, 0 on timeout. */
+int  gm_dispflip_present_hold_wait(gm_dispflip_t *df, int slot, uint64_t wait_ns);
+
+gm_rect_t gm_rect_union(gm_rect_t a, gm_rect_t b);
+gm_rect_t gm_rect_clamp(gm_rect_t r, int32_t max_w, int32_t max_h);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GARNET_METAL_CORE_GM_SURFACE_DISPLAY_H */

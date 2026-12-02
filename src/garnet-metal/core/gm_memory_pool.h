@@ -1,0 +1,269 @@
+/*
+ * gm_memory_pool.h - Pure C11 sub-allocation slab pool, dedicated DEVICE_LOCAL VRAM
+ * accounting, fence-ordered deferred retirement, logical heap allocator, MTLHeapTypeAutomatic
+ * VRAM vs cached-GTT separation, MTLHeapTypePlacement, and NoCopy host import.
+ */
+#ifndef GARNET_METAL_CORE_GM_MEMORY_POOL_H
+#define GARNET_METAL_CORE_GM_MEMORY_POOL_H
+
+#include "gm_vk_device.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Sub-allocator geometry constants. */
+#define GM_POOL_VRAM_SLAB_BYTES      (4ull << 20)
+#define GM_POOL_GTT_SLAB_BYTES       (1ull << 20)
+#define GM_POOL_MIN_SLAB_BYTES       (512ull << 10)
+#define GM_POOL_SUBALLOC_MAX_BYTES   (256ull << 10)
+#define GM_POOL_RECYCLE_BLOCK_MAX    (128ull << 20)
+#define GM_POOL_RECYCLE_CAP_DEFAULT  (256ull << 20)
+#define GM_POOL_IDLE_RELEASE_NS      UINT64_C(2000000000)
+#define GM_POOL_GROW_BACKOFF_NS      UINT64_C(5000000000)
+#define GM_POOL_MAX_KEYS             64u
+#define GM_POOL_RETIRE_BACKLOG_CAP   (512ull << 20)
+#define GM_HEAP_SIZE_QUANTUM         (16ull << 10)
+
+/* Metal storage modes (matching MTLStorageMode). */
+enum {
+    GM_STORAGE_SHARED     = 0u,
+    GM_STORAGE_MANAGED    = 1u,
+    GM_STORAGE_PRIVATE    = 2u,
+    GM_STORAGE_MEMORYLESS = 3u,
+};
+
+/* Metal heap types (matching MTLHeapType). */
+enum {
+    GM_HEAP_AUTOMATIC = 0u,
+    GM_HEAP_PLACEMENT = 1u,
+};
+
+/* Metal purgeable states (matching MTLPurgeableState). */
+enum {
+    GM_PURGEABLE_KEEP_CURRENT = 1u,
+    GM_PURGEABLE_NON_VOLATILE = 2u,
+    GM_PURGEABLE_VOLATILE     = 3u,
+    GM_PURGEABLE_EMPTY        = 4u,
+};
+
+/* Logical first-fit heap allocator (also backs rdna4ha_* shim). */
+typedef struct {
+    uint64_t offset;
+    uint64_t size;
+    uint64_t req_size;
+    uint64_t id;
+} gm_heap_span_t;
+
+typedef struct {
+    uint64_t        size;
+    uint64_t        used;
+    uint64_t        next_id;
+    gm_heap_span_t *spans;
+    union {
+        size_t      count;
+        size_t      nblk;
+    };
+    size_t          cap;
+} gm_heap_alloc_t;
+
+/* Sub-allocated or standalone Vulkan memory handle. */
+typedef struct {
+    VkDeviceMemory mem;
+    VkDeviceSize   offset;
+    VkDeviceSize   size;
+    uint32_t       mem_type;
+    bool           is_device_local;
+    bool           is_host_imported;
+    bool           is_read_only;
+    bool           pooled;
+    uint32_t       slab_idx;
+    void          *mapped;
+} gm_mem_alloc_t;
+
+typedef struct {
+    VkBuffer        buf;
+    VkDeviceMemory  mem;
+    uint64_t        size;
+    uint32_t        mem_type;
+    bool            is_device_local;
+    uint64_t        retire_serial;
+} gm_retire_item_t;
+
+typedef struct {
+    VkDeviceMemory  mem;
+    void           *mapped;
+    uint64_t        size;
+    uint32_t        mem_type;
+    bool            is_device_local;
+    uint64_t        last_used_ns;
+    uint64_t        ready_serial;
+    gm_heap_alloc_t suballoc;
+    uint32_t        live_subs;
+    bool            active;
+} gm_slab_t;
+
+typedef struct {
+    VkDeviceMemory  mem;
+    void           *mapped;
+    uint64_t        size;
+    uint32_t        mem_type;
+    bool            is_device_local;
+    uint64_t        freed_ns;
+    uint64_t        ready_serial;
+} gm_recycle_block_t;
+
+typedef struct {
+    gm_vk_device_t      *vkd;
+    gm_mutex_t           pool_mu;          /* Rank 5 */
+
+    /* Lock-free global accounting counters (Rank infinity). */
+    _Atomic uint64_t     alloc_total;      /* All live logical Metal resource + heap bytes */
+    _Atomic uint64_t     vram_alloc_total; /* Strictly DEVICE_LOCAL VRAM bytes */
+    _Atomic uint64_t     heap_reserved;
+
+    _Atomic uint64_t     submitted_serial;
+    _Atomic uint64_t     completed_serial;
+
+    uint64_t             recycle_cap_bytes;
+    uint64_t             recycle_bytes;
+    uint64_t             retire_backlog_bytes;
+    uint64_t             last_grow_fail_ns[GM_POOL_MAX_KEYS];
+
+    gm_slab_t           *slabs;
+    size_t               nslabs;
+    size_t               slab_cap;
+
+    gm_recycle_block_t  *recycled;
+    size_t               nrecycled;
+    size_t               recycle_arr_cap;
+
+    gm_retire_item_t    *retired;
+    size_t               nretired;
+    size_t               retire_cap;
+} gm_memory_pool_t;
+
+/* Heap placement policy decision for MTLHeapTypeAutomatic / Placement. */
+typedef struct {
+    bool     valid;
+    bool     use_device_local_vram;
+    bool     use_single_slab;
+    bool     host_visible;
+    int      mem_type;
+    uint64_t rounded_size;
+} gm_heap_placement_t;
+
+/* Alignment utilities (overflow-safe). */
+static inline bool gm_is_pow2_u64(uint64_t v) {
+    return v != 0ull && (v & (v - 1ull)) == 0ull;
+}
+
+static inline uint64_t gm_align_up_u64(uint64_t value, uint64_t align) {
+    if (align <= 1ull) return value;
+    uint64_t rem = value % align;
+    if (rem == 0ull) return value;
+    uint64_t add = align - rem;
+    if (value > UINT64_MAX - add) return 0ull;
+    return value + add;
+}
+
+/* Logical heap allocator API (used by Placement/Automatic heaps and rdna4ha_* shim). */
+void     gm_heap_alloc_init(gm_heap_alloc_t *ha, uint64_t size);
+void     gm_heap_alloc_destroy(gm_heap_alloc_t *ha);
+bool     gm_heap_alloc_ext(gm_heap_alloc_t *ha, uint64_t req_size, uint64_t extent,
+                           uint64_t align, uint64_t *offset_out, uint64_t *id_out);
+bool     gm_heap_alloc_at(gm_heap_alloc_t *ha, uint64_t offset, uint64_t req_size,
+                          uint64_t extent, uint64_t align, uint64_t *id_out);
+bool     gm_heap_alloc_free(gm_heap_alloc_t *ha, uint64_t id);
+uint64_t gm_heap_alloc_max_avail(const gm_heap_alloc_t *ha, uint64_t align);
+bool     gm_heap_query_extent(uint64_t mr_size, uint64_t mr_align, uint64_t gran,
+                              int host_import, uint64_t host_align,
+                              uint64_t *size_out, uint64_t *align_out);
+bool     gm_heap_buffer_query_fast(uint64_t length, uint64_t min_align, uint64_t gran,
+                                   uint64_t *size_out, uint64_t *align_out);
+
+/* Memory pool lifecycle & accounting. */
+void     gm_memory_pool_init(gm_memory_pool_t *p, gm_vk_device_t *vkd, uint64_t recycle_cap);
+void     gm_memory_pool_destroy(gm_memory_pool_t *p);
+
+uint64_t gm_memory_pool_next_serial(gm_memory_pool_t *p);
+void     gm_memory_pool_complete_serial(gm_memory_pool_t *p, uint64_t completed);
+
+/* Allocate / free / defer-retire Vulkan device memory with strict VRAM counter isolation. */
+VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
+                              uint32_t mem_type,
+                              uint64_t size,
+                              uint64_t align,
+                              bool map_host,
+                              bool zero_fill,
+                              bool allow_suballoc,
+                              gm_mem_alloc_t *out);
+
+void     gm_memory_pool_free(gm_memory_pool_t *p, gm_mem_alloc_t *alloc, uint64_t retire_serial);
+void     gm_memory_pool_defer_buffer(gm_memory_pool_t *p, VkBuffer buf, VkDeviceMemory mem,
+                                     uint64_t size, uint32_t mem_type, bool is_device_local,
+                                     uint64_t retire_serial);
+void     gm_memory_pool_reap(gm_memory_pool_t *p, uint64_t completed_serial, uint64_t now_ns);
+
+/* Logical Metal resource size tracking (independent of vram_alloc_total). */
+void     gm_memory_pool_account_logical(gm_memory_pool_t *p, int64_t delta_bytes);
+void     gm_memory_pool_account_vram(gm_memory_pool_t *p, int64_t delta_bytes);
+
+/* Heap placement policy: enforces Private -> DEVICE_LOCAL VRAM, Shared/Managed -> cached GTT. */
+gm_heap_placement_t gm_heap_plan_placement(const gm_vk_device_t *vkd,
+                                           uint32_t storage_mode,
+                                           uint32_t heap_type,
+                                           uint64_t requested_size);
+
+/* Validate placement-vs-automatic offset rules and cross-storage-mode matching. */
+bool     gm_heap_validate_subresource(uint32_t heap_type, uint32_t heap_storage,
+                                      uint32_t res_storage, bool has_explicit_offset,
+                                      bool is_optimal_texture);
+
+/* Purgeable state transition (initial NonVolatile). */
+uint32_t gm_heap_set_purgeable(uint32_t *cur_state, uint32_t req_state);
+
+/* NoCopy external host memory import validation (alignment + read-only flag). */
+bool     gm_nocopy_validate_import(const void *host_ptr, uint64_t length,
+                                   uint64_t min_host_align, bool read_only,
+                                   uint64_t *aligned_bytes_out);
+
+/* Full-BAR GARNET_SHARED_VRAM=1 buffer placement policy (>64 MiB single-buffer support
+ * with bounded <=4 GiB / VRAM headroom check and OOM fallback to cached GTT). */
+#define GM_SHARED_HOST_IMPORT_THRESHOLD (64ull << 20)
+#define GM_SHARED_VRAM_SINGLE_BUF_CAP   (4ull << 30)
+
+typedef enum {
+    GM_BUF_PLACE_HOST_IMPORT_GTT = 0,
+    GM_BUF_PLACE_VRAM_HOST_FIRST = 1,
+    GM_BUF_PLACE_POOL_GTT        = 2,
+} gm_shared_buf_strategy_t;
+
+typedef struct {
+    gm_shared_buf_strategy_t strategy;
+    int                      vram_host_mem_type;
+    int                      fallback_gtt_mem_type;
+    bool                     allow_oom_fallback;
+} gm_shared_buf_plan_t;
+
+gm_shared_buf_plan_t gm_buffer_plan_shared_placement(const gm_vk_device_t *vkd,
+                                                     uint64_t vram_used_bytes,
+                                                     bool in_heap,
+                                                     uint32_t storage_mode,
+                                                     uint64_t length,
+                                                     bool force_shared_vram);
+
+VkResult gm_memory_pool_alloc_shared_buffer(gm_memory_pool_t *p,
+                                            bool in_heap,
+                                            uint32_t storage_mode,
+                                            uint64_t length,
+                                            uint64_t align,
+                                            bool force_shared_vram,
+                                            gm_mem_alloc_t *out,
+                                            bool *fell_back_to_gtt_out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GARNET_METAL_CORE_GM_MEMORY_POOL_H */

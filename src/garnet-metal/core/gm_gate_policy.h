@@ -1,0 +1,177 @@
+/*
+ * gm_gate_policy.h - Pure C11 process admission, Seatbelt latch, denylist/kill-file
+ * evaluation, WindowServer M4EX06 isolation, 'GRNT' handshake probe, CoreImage env,
+ * and shader dump ACL policy.
+ */
+#ifndef GARNET_METAL_CORE_GM_GATE_POLICY_H
+#define GARNET_METAL_CORE_GM_GATE_POLICY_H
+
+#include "gm_common.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Process classes for device admission and isolation policy. */
+typedef enum {
+    GM_PROC_WS    = 0,
+    GM_PROC_ROOT  = 1,
+    GM_PROC_OTHER = 2,
+} gm_proc_class_t;
+
+/* Denylist match provenance. */
+typedef enum {
+    GM_DENY_NONE    = 0,
+    GM_DENY_BUILTIN = 1,
+    GM_DENY_BUNDLE  = 2,
+    GM_DENY_PROC    = 3,
+} gm_deny_kind_t;
+
+/* Kill-file probe status. */
+typedef enum {
+    GM_KILL_ABSENT     = 0,
+    GM_KILL_PRESENT    = 1,
+    GM_KILL_UNREADABLE = 2,
+} gm_kill_state_t;
+
+/* MetalFX backend routing modes (shared with garnet_metalfx.m / garnet_fsr3_metal.m). */
+typedef enum {
+    GM_METALFX_OFF  = 0,
+    GM_METALFX_AUTO = 1,
+    GM_METALFX_FSR3 = 2,
+    GM_METALFX_FSR4 = 3,
+    GM_METALFX_MLFG = 4,
+} gm_metalfx_mode_t;
+
+/* Frame-generation backend selection. */
+typedef enum {
+    GM_FG_BACKEND_NONE     = 0,
+    GM_FG_BACKEND_FSR3     = 1,
+    GM_FG_BACKEND_MLFG     = 2,
+    GM_FG_BACKEND_EXTERNAL = 3,
+} gm_fg_backend_t;
+
+/* Vulkan 1.4 request mask returned by gm_gate_vulkan14_requests(). */
+enum {
+    GM_VK14_REQ_METAL4 = (1u << 0),
+    GM_VK14_REQ_FSR    = (1u << 1),
+};
+
+/* Primary and legacy compatibility paths. */
+#define GM_PATH_KILL_PRIMARY     "/private/tmp/garnet-off"
+#define GM_PATH_KILL_LEGACY      "/private/tmp/rdna4m-off"
+#define GM_PATH_DENY_DIR_PRIMARY "/Library/Application Support/Garnet/native"
+#define GM_PATH_DENY_DIR_LEGACY  "/Library/Application Support/RDNA4/native"
+#define GM_PATH_DENY_FILENAME    "app-denylist.txt"
+
+/* 'GRNT' user-client handshake constants. */
+#define GM_GRNT_MAGIC            0x47524E54u
+#define GM_GRNT_SEL_HELLO        0u
+#define GM_GRNT_SEL_QUERYINFO    1u
+#define GM_GRNT_HELLO_MINOR_CAP  (1ull << 8)
+#define GM_GRNT_QUERYINFO_BYTES  192u
+#define GM_GRNT_INFO_FLAG_HUNG   (1u << 0)
+#define GM_GRNT_INFO_FLAG_VIDEO  (1u << 7)
+#define GM_GRNT_INFO_FLAG_READY  (1u << 8)
+
+/* Process-scoped Seatbelt latch state. */
+typedef struct {
+    _Atomic int probed;
+    _Atomic int stat_denied;
+    _Atomic int read_denied;
+    _Atomic int write_denied;
+} gm_seatbelt_latch_t;
+
+/* Result of probing the 'GRNT' kernel user-client handshake. */
+typedef struct {
+    bool     ok;
+    bool     gpu_hung;
+    bool     gpu_ready;
+    bool     video_capable;
+    uint32_t abi_major;
+    uint32_t abi_minor;
+    uint32_t info_flags;
+} gm_grnt_probe_t;
+
+/* Full evaluated admission decision for the current process. */
+typedef struct {
+    gm_proc_class_t proc_class;
+    bool            admitted;
+    bool            allow_metal4;
+    bool            allow_metalfx;
+    bool            allow_mps_wmma;
+    bool            used_legacy_path;
+    gm_deny_kind_t  deny_kind;
+    gm_kill_state_t kill_state;
+    char            reason[96];
+} gm_admission_t;
+
+/* Classify process from executable basename and effective UID. */
+gm_proc_class_t gm_gate_classify_process(const char *exec_basename, uint32_t euid);
+
+/* Probe Seatbelt once and latch stat/read/write denials. */
+void gm_gate_probe_seatbelt(gm_seatbelt_latch_t *latch, const gm_platform_ops_t *plat);
+
+/* Probe primary kill file with legacy fallback. */
+gm_kill_state_t gm_gate_check_kill_file(const char *primary_path,
+                                        const char *legacy_path,
+                                        bool sandbox_stat_denied,
+                                        bool *used_legacy_out);
+
+/* Evaluate built-in denylist + file denylist (primary dir with legacy fallback). */
+gm_deny_kind_t gm_gate_check_denylist(const char *exec_basename,
+                                      const char *bundle_id,
+                                      const char *primary_file,
+                                      const char *legacy_file,
+                                      bool sandbox_read_denied,
+                                      bool *used_legacy_out);
+
+/* Evaluate full process admission and M4EX06 / M4EX05 isolation policy. */
+void gm_gate_evaluate_admission(const gm_platform_ops_t *plat,
+                                gm_seatbelt_latch_t *latch,
+                                const char *exec_basename,
+                                const char *bundle_id,
+                                uint32_t euid,
+                                const char *kill_primary,
+                                const char *kill_legacy,
+                                const char *deny_primary,
+                                const char *deny_legacy,
+                                gm_admission_t *out);
+
+/* Metal GPU family policy: never advertise Apple1..10 (M4EX05); WS excludes Metal4 (M4EX06). */
+bool gm_gate_supports_family(gm_proc_class_t proc_class,
+                             uint32_t mtl_gpu_family,
+                             const char *metal4_env);
+
+/* MetalFX & Frame Generation routing (WS always returns OFF). */
+gm_metalfx_mode_t gm_gate_metalfx_route(bool is_ws,
+                                        const char *backend_env,
+                                        const char *framegen_env);
+
+gm_fg_backend_t gm_gate_fg_select(gm_metalfx_mode_t mode,
+                                  int has_external,
+                                  int has_mlfg,
+                                  int has_trained_weights,
+                                  const char *mlfg_enable_env,
+                                  int has_fsr3);
+
+/* Vulkan 1.4 feature request mask (WindowServer strictly returns 0 per M4EX06). */
+unsigned gm_gate_vulkan14_requests(bool is_ws,
+                                   const char *metalfx_backend_env,
+                                   const char *metalfx_framegen_env,
+                                   const char *metal4_env);
+
+/* Probe 'GRNT' kernel handshake (HELLO + QUERYINFO 192-byte info struct). */
+bool gm_gate_probe_grnt(const gm_platform_ops_t *plat, gm_grnt_probe_t *out);
+
+/* CoreImage GPU environment policy helper. */
+int gm_cienv_apply(const gm_platform_ops_t *plat, bool gpu_active);
+
+/* Shader dump directory ACL validation: rejects symlinks, validates owner, clamps mode. */
+int gm_dumpacl_prepare_dir(const char *path, uint32_t expected_uid, uint32_t mode_mask);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GARNET_METAL_CORE_GM_GATE_POLICY_H */

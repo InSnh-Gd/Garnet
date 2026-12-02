@@ -1,0 +1,301 @@
+/*
+ * gm_states_residency.c - Pure C11 implementation of hardware sampler deduplication,
+ * budget accounting, depth-stencil Vulkan state conversion, and residency snapshots.
+ */
+#include "gm_states_residency.h"
+
+#include <math.h>
+
+static VkSamplerAddressMode gm_vk_addr_mode(uint8_t m) {
+    switch (m) {
+    case 0u: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    case 1u: return VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+    case 2u: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    case 3u: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+    case 4u: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+    default: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    }
+}
+
+void gm_sampler_mgr_init(gm_sampler_mgr_t *mgr, gm_vk_device_t *vkd, uint32_t max_budget) {
+    if (!mgr) return;
+    memset(mgr, 0, sizeof(*mgr));
+    mgr->vkd = vkd;
+    mgr->max_budget = max_budget ? max_budget : 4096u;
+    gm_mutex_init(&mgr->sampler_mu, GM_LOCK_RANK_CACHE, "sampler_mu");
+}
+
+void gm_sampler_mgr_destroy(gm_sampler_mgr_t *mgr) {
+    if (!mgr) return;
+    gm_mutex_lock(&mgr->sampler_mu);
+    for (uint32_t i = 0u; i < GM_SAMPLER_CACHE_CAP; ++i) {
+        if (mgr->entries[i].occupied && mgr->entries[i].vk_sampler != VK_NULL_HANDLE) {
+            if (mgr->vkd && mgr->vkd->vk.destroy_sampler)
+                mgr->vkd->vk.destroy_sampler(mgr->vkd->dev, mgr->entries[i].vk_sampler, NULL);
+        }
+    }
+    memset(mgr->entries, 0, sizeof(mgr->entries));
+    mgr->actual_count = 0u;
+    gm_mutex_unlock(&mgr->sampler_mu);
+    gm_mutex_destroy(&mgr->sampler_mu);
+}
+
+bool gm_sampler_key_valid(const gm_sampler_key_t *k) {
+    if (!k) return false;
+    if (isnan(k->lod_min_clamp) || isnan(k->lod_max_clamp)) return false;
+    if (k->lod_min_clamp < 0.0f || k->lod_max_clamp < k->lod_min_clamp) return false;
+    if (k->max_anisotropy == 0u || k->max_anisotropy > 16u) return false;
+    if (k->min_filter > 1u || k->mag_filter > 1u || k->mip_filter > 2u) return false;
+    return true;
+}
+
+static bool gm_sampler_key_eq(const gm_sampler_key_t *a, const gm_sampler_key_t *b) {
+    return a->min_filter == b->min_filter &&
+           a->mag_filter == b->mag_filter &&
+           a->mip_filter == b->mip_filter &&
+           a->s_addr == b->s_addr &&
+           a->t_addr == b->t_addr &&
+           a->r_addr == b->r_addr &&
+           a->border_color == b->border_color &&
+           a->normalized_coords == b->normalized_coords &&
+           a->compare_func == b->compare_func &&
+           a->max_anisotropy == b->max_anisotropy &&
+           a->is_compare_variant == b->is_compare_variant &&
+           a->is_integer_variant == b->is_integer_variant &&
+           a->lod_min_clamp == b->lod_min_clamp &&
+           a->lod_max_clamp == b->lod_max_clamp;
+}
+
+VkResult gm_sampler_acquire(gm_sampler_mgr_t *mgr, const gm_sampler_key_t *k, VkSampler *out) {
+    if (out) *out = VK_NULL_HANDLE;
+    if (!mgr || !mgr->vkd || !gm_sampler_key_valid(k) || !out)
+        return VK_ERROR_INITIALIZATION_FAILED;
+
+    gm_mutex_lock(&mgr->sampler_mu);
+    int empty = -1;
+    for (uint32_t i = 0u; i < GM_SAMPLER_CACHE_CAP; ++i) {
+        if (!mgr->entries[i].occupied) {
+            if (empty < 0) empty = (int)i;
+            continue;
+        }
+        if (gm_sampler_key_eq(&mgr->entries[i].key, k)) {
+            mgr->entries[i].refcnt++;
+            *out = mgr->entries[i].vk_sampler;
+            gm_mutex_unlock(&mgr->sampler_mu);
+            return VK_SUCCESS;
+        }
+    }
+    uint32_t committed = mgr->actual_count + mgr->reserved_count - mgr->reserved_actual;
+    if (empty < 0 || committed >= mgr->max_budget) {
+        gm_mutex_unlock(&mgr->sampler_mu);
+        return VK_ERROR_TOO_MANY_OBJECTS;
+    }
+
+    VkSamplerCreateInfo sci = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = k->mag_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+        .minFilter = k->min_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+        .mipmapMode = (k->mip_filter == 2u) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = gm_vk_addr_mode(k->s_addr),
+        .addressModeV = gm_vk_addr_mode(k->t_addr),
+        .addressModeW = gm_vk_addr_mode(k->r_addr),
+        .anisotropyEnable = (k->max_anisotropy > 1u) ? VK_TRUE : VK_FALSE,
+        .maxAnisotropy = (float)k->max_anisotropy,
+        .compareEnable = k->is_compare_variant ? VK_TRUE : VK_FALSE,
+        .compareOp = gm_depth_compare_op(k->compare_func),
+        .minLod = k->lod_min_clamp,
+        .maxLod = (k->mip_filter == 0u) ? 0.0f : k->lod_max_clamp,
+        .unnormalizedCoordinates = k->normalized_coords ? VK_FALSE : VK_TRUE,
+    };
+    VkSampler smp = VK_NULL_HANDLE;
+    VkResult r = mgr->vkd->vk.create_sampler
+        ? mgr->vkd->vk.create_sampler(mgr->vkd->dev, &sci, NULL, &smp)
+        : VK_ERROR_INITIALIZATION_FAILED;
+    if (r != VK_SUCCESS) {
+        gm_mutex_unlock(&mgr->sampler_mu);
+        return r;
+    }
+
+    mgr->entries[empty] = (gm_sampler_entry_t){
+        .key = *k,
+        .vk_sampler = smp,
+        .refcnt = 1u,
+        .occupied = true,
+    };
+    mgr->actual_count++;
+    *out = smp;
+    gm_mutex_unlock(&mgr->sampler_mu);
+    return VK_SUCCESS;
+}
+
+void gm_sampler_release(gm_sampler_mgr_t *mgr, VkSampler sampler) {
+    if (!mgr || sampler == VK_NULL_HANDLE) return;
+    gm_mutex_lock(&mgr->sampler_mu);
+    for (uint32_t i = 0u; i < GM_SAMPLER_CACHE_CAP; ++i) {
+        if (mgr->entries[i].occupied && mgr->entries[i].vk_sampler == sampler) {
+            if (mgr->entries[i].refcnt > 0u) mgr->entries[i].refcnt--;
+            if (mgr->entries[i].refcnt == 0u) {
+                if (mgr->vkd && mgr->vkd->vk.destroy_sampler)
+                    mgr->vkd->vk.destroy_sampler(mgr->vkd->dev, sampler, NULL);
+                memset(&mgr->entries[i], 0, sizeof(mgr->entries[i]));
+                if (mgr->actual_count > 0u) mgr->actual_count--;
+            }
+            break;
+        }
+    }
+    gm_mutex_unlock(&mgr->sampler_mu);
+}
+
+static VkStencilOpState gm_build_stencil_face(const gm_stencil_desc_t *d) {
+    VkStencilOpState s;
+    memset(&s, 0, sizeof(s));
+    if (!d) {
+        s.failOp = VK_STENCIL_OP_KEEP;
+        s.passOp = VK_STENCIL_OP_KEEP;
+        s.depthFailOp = VK_STENCIL_OP_KEEP;
+        s.compareOp = VK_COMPARE_OP_ALWAYS;
+        return s;
+    }
+    s.failOp      = gm_stencil_op(d->stencil_fail_op);
+    s.passOp      = gm_stencil_op(d->depth_stencil_pass_op);
+    s.depthFailOp = gm_stencil_op(d->depth_fail_op);
+    s.compareOp   = gm_depth_compare_op(d->compare_fn);
+    s.compareMask = d->read_mask;
+    s.writeMask   = d->write_mask;
+    return s;
+}
+
+void gm_depth_stencil_build(uint32_t depth_compare_fn, bool depth_write,
+                            const gm_stencil_desc_t *front,
+                            const gm_stencil_desc_t *back,
+                            gm_depth_stencil_state_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->depth_compare_op   = gm_depth_compare_op(depth_compare_fn);
+    out->depth_write_enable = depth_write;
+    out->depth_test_enable  = depth_write || (out->depth_compare_op != VK_COMPARE_OP_ALWAYS);
+    out->stencil_test_enable = (front != NULL || back != NULL);
+    out->front = gm_build_stencil_face(front);
+    out->back  = gm_build_stencil_face(back);
+}
+
+void gm_residency_init(gm_residency_snapshot_t *rs) {
+    if (rs) memset(rs, 0, sizeof(*rs));
+}
+
+void gm_residency_destroy(gm_residency_snapshot_t *rs) {
+    if (!rs) return;
+    free(rs->allocations);
+    free(rs->kinds);
+    free(rs->non_async_textures);
+    free(rs->heaps);
+    memset(rs, 0, sizeof(*rs));
+}
+
+static bool gm_residency_side_push(uintptr_t **arr, uint32_t *count, uint32_t *cap, uintptr_t id) {
+    for (uint32_t i = 0u; i < *count; ++i) {
+        if ((*arr)[i] == id) return true;
+    }
+    if (*count == *cap) {
+        uint32_t nc = *cap ? (*cap * 2u) : 8u;
+        uintptr_t *na = (uintptr_t *)realloc(*arr, nc * sizeof(*na));
+        if (!na) return false;
+        *arr = na;
+        *cap = nc;
+    }
+    (*arr)[(*count)++] = id;
+    return true;
+}
+
+static void gm_residency_side_remove(uintptr_t *arr, uint32_t *count, uintptr_t id) {
+    for (uint32_t i = 0u; i < *count; ++i) {
+        if (arr[i] == id) {
+            arr[i] = arr[*count - 1u];
+            (*count)--;
+            return;
+        }
+    }
+}
+
+bool gm_residency_add_typed(gm_residency_snapshot_t *rs, uintptr_t alloc_id, gm_res_alloc_kind_t kind) {
+    if (!rs || !alloc_id) return false;
+    for (uint32_t i = 0u; i < rs->count; ++i) {
+        if (rs->allocations[i] == alloc_id) return true;
+    }
+    if (rs->count == rs->cap) {
+        uint32_t nc = rs->cap ? rs->cap * 2u : 16u;
+        uintptr_t *na = (uintptr_t *)realloc(rs->allocations, nc * sizeof(*na));
+        if (!na) return false;
+        rs->allocations = na;
+        uint8_t *nk = (uint8_t *)realloc(rs->kinds, nc * sizeof(*nk));
+        if (!nk) return false;
+        rs->kinds = nk;
+        rs->cap = nc;
+    }
+    if (kind == GM_RES_KIND_TEXTURE_NON_ASYNC) {
+        if (!gm_residency_side_push(&rs->non_async_textures, &rs->non_async_tex_count,
+                                    &rs->non_async_tex_cap, alloc_id))
+            return false;
+        rs->has_non_async_textures = true;
+    } else if (kind == GM_RES_KIND_HEAP) {
+        if (!gm_residency_side_push(&rs->heaps, &rs->heap_count, &rs->heap_cap, alloc_id))
+            return false;
+        rs->has_heaps = true;
+    } else if (kind == GM_RES_KIND_BUFFER) {
+        rs->buffer_count++;
+    }
+    rs->allocations[rs->count] = alloc_id;
+    rs->kinds[rs->count] = (uint8_t)kind;
+    rs->count++;
+    rs->generation++;
+    return true;
+}
+
+bool gm_residency_add(gm_residency_snapshot_t *rs, uintptr_t alloc_id) {
+    return gm_residency_add_typed(rs, alloc_id, GM_RES_KIND_BUFFER);
+}
+
+bool gm_residency_remove(gm_residency_snapshot_t *rs, uintptr_t alloc_id) {
+    if (!rs || !alloc_id) return false;
+    for (uint32_t i = 0u; i < rs->count; ++i) {
+        if (rs->allocations[i] == alloc_id) {
+            gm_res_alloc_kind_t k = (gm_res_alloc_kind_t)rs->kinds[i];
+            if (k == GM_RES_KIND_TEXTURE_NON_ASYNC) {
+                gm_residency_side_remove(rs->non_async_textures, &rs->non_async_tex_count, alloc_id);
+                rs->has_non_async_textures = (rs->non_async_tex_count > 0u);
+            } else if (k == GM_RES_KIND_HEAP) {
+                gm_residency_side_remove(rs->heaps, &rs->heap_count, alloc_id);
+                rs->has_heaps = (rs->heap_count > 0u);
+            } else if (k == GM_RES_KIND_BUFFER && rs->buffer_count > 0u) {
+                rs->buffer_count--;
+            }
+            rs->allocations[i] = rs->allocations[rs->count - 1u];
+            rs->kinds[i] = rs->kinds[rs->count - 1u];
+            rs->count--;
+            rs->generation++;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool gm_residency_needs_per_dispatch_scan(const gm_residency_snapshot_t *rs) {
+    if (!rs) return false;
+    return rs->has_non_async_textures || rs->has_heaps;
+}
+
+bool gm_residency_list_needs_per_dispatch_scan(const gm_residency_snapshot_t *const *sets,
+                                               uint32_t set_count) {
+    if (!sets || set_count == 0u) return false;
+    for (uint32_t i = 0u; i < set_count; ++i) {
+        if (gm_residency_needs_per_dispatch_scan(sets[i]))
+            return true;
+    }
+    return false;
+}
+
+void gm_residency_attach_to_cb(const gm_residency_snapshot_t *rs, gm_cb_state_t *cb) {
+    if (!rs || !cb || rs->count == 0u) return;
+    /* Residency sets allow indirect GPU resource access; fail-closed Managed dirty filtering. */
+    gm_cb_mark_indirect_addressing(cb);
+}

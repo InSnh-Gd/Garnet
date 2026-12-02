@@ -1,0 +1,280 @@
+/*
+ * gm_shader_xlate.h - Pure C11 ABI v4 libgarnetxlate loader, cached opaque module
+ * handles, 64 MiB-stack worker pool & 64-slot coalescer, Seatbelt-safe atomic disk
+ * cache & Tier-2 memcache, SPIR-V binary reflection, and WindowServer hot-swap state machine.
+ */
+#ifndef GARNET_METAL_CORE_GM_SHADER_XLATE_H
+#define GARNET_METAL_CORE_GM_SHADER_XLATE_H
+
+#include "gm_common.h"
+#include "../garnet_xlate_pool.h"
+#include "../garnet_xlate_inflight.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ABI v4 contract constants (synced with m2v-v02-v021 crates/garnetxlate/garnetxlate.h). */
+#define GM_XLATE_V4_ABI_VERSION          4u
+#define GM_XLATE_WMMA_VERSION            2u
+#define GM_XLATE_V4_KEY_TAG              "rdna4x-v4-m2v02-bindless"
+#define GM_XLATE_V4_LIB_NAME             "libgarnetxlate.dylib"
+#define GM_XLATE_V4_CACHE_SUB            "org.garnet.xlate-v4"
+#define GM_XLATE_PATH_MAX                1024u
+#define GM_XLATE_MAX_AIR                 (16u * 1024u * 1024u)
+#define GM_XLATE_MAX_SPV                 (64u * 1024u * 1024u)
+#define GM_XLATE_MAX_META                (8u * 1024u * 1024u)
+#define GM_XLATE_MEMCACHE_CAP            (64u * 1024u * 1024u)
+#define GM_XLATE_MEMCACHE_DIR            ":mem:"
+#define GM_XLATE_V4_DEEP_TG_THRESHOLD    64u
+#define GM_XLATE_V4_SLOT_GUEST_BIAS      (UINT64_C(1) << 31)
+
+/* SPIR-V reflection bounds (shared with garnet_spvrefl.h). */
+#define GM_SPV_MAGIC                     0x07230203u
+#define GM_SPV_MAX_ID_BOUND              (1u << 22)
+#define GM_SPV_MAXSET                    8u
+#define GM_SPV_MAXBIND                   128u
+
+/* Nonuniform / capability flags extracted by SPIR-V reflector. */
+enum {
+    GM_SPV_NONUNIFORM_SAMPLED        = (1u << 0),
+    GM_SPV_NONUNIFORM_STORAGE        = (1u << 1),
+    GM_SPV_NONUNIFORM_BUFFERS        = (1u << 2),
+    GM_SPV_NONUNIFORM_UNIFORM_TEXEL  = (1u << 3),
+    GM_SPV_NONUNIFORM_STORAGE_TEXEL  = (1u << 4),
+    GM_SPV_NONUNIFORM_OTHER          = (1u << 5),
+    GM_SPV_RUNTIME_ARRAY             = (1u << 6),
+    GM_SPV_IMAGE_GATHER_EXTENDED     = (1u << 7),
+};
+
+/* SPIR-V parsed ID record (exact layout reused by garnet_spvrefl.h shim). */
+typedef struct {
+    uint32_t  op;
+    uint32_t  width;
+    uint32_t  signedness;
+    uint32_t  n;
+    uint32_t  elem;
+    uint32_t  sc;
+    int32_t   builtin;
+    int32_t   loc;
+    int32_t   set;
+    union {
+        int32_t binding;
+        int32_t bind;
+    };
+    uint32_t  stride;
+    uint32_t  cval;
+    uint32_t  dim;
+    uint32_t  arrayed;
+    uint32_t  ms;
+    uint32_t  sampled;
+    uint8_t   nonwritable;
+    uint8_t   nonreadable;
+    uint8_t   block;
+    uint8_t   nonuniform;
+    uint32_t *mem;
+    uint32_t *moff;
+    uint32_t *mstride;
+} gm_spv_id_t;
+
+typedef struct {
+    uint32_t     bound;
+    gm_spv_id_t *id;
+    int          has_ep;
+    uint32_t     ep_model;
+    uint32_t     ep_id;
+    char         ep_name[128];
+    int          uses_subgroup;
+    int          uses_mlas;
+    uint32_t     cap_flags;
+} gm_spv_mod_t;
+
+typedef struct {
+    uint8_t          used;
+    uint8_t          runtime;
+    uint8_t          writable;
+    uint8_t          nonuniform;
+    uint32_t         count;
+#ifdef GM_HAS_VULKAN
+    VkDescriptorType type;
+#else
+    uint32_t         type;
+#endif
+} gm_spv_bind_t;
+
+typedef struct {
+    gm_spv_bind_t bind[GM_SPV_MAXSET][GM_SPV_MAXBIND];
+    uint32_t      outmask;
+    uint32_t      nout;
+    uint32_t      push_size;
+    uint32_t      cap_flags;
+    int           uses_subgroup;
+    int           uses_mlas;
+} gm_spv_refl_t;
+
+/* SPIR-V parser & reflector API. */
+int  gm_spv_parse(const uint32_t *words, size_t count, gm_spv_mod_t *mod,
+                  char *why, size_t why_cap);
+void gm_spv_free(gm_spv_mod_t *mod);
+int  gm_spv_reflect(const gm_spv_mod_t *mod, uint32_t stage_slot, gm_spv_refl_t *out);
+
+/* ---- Tier-2 In-Memory Shader Cache ---- */
+typedef struct gm_mc_node {
+    char               sha[65];
+    uint8_t           *spv;
+    size_t             spv_len;
+    uint8_t           *meta;
+    size_t             meta_len;
+    uint64_t           lru;
+    struct gm_mc_node *next;
+} gm_mc_node_t;
+
+typedef struct {
+    gm_mutex_t    mu; /* Rank 4 */
+    size_t        cap_bytes;
+    size_t        used_bytes;
+    uint64_t      seq;
+    gm_mc_node_t *head;
+} gm_xlate_memcache_t;
+
+void gm_xlate_memcache_init(gm_xlate_memcache_t *mc, size_t cap_bytes);
+void gm_xlate_memcache_destroy(gm_xlate_memcache_t *mc);
+int  gm_xlate_memcache_put(gm_xlate_memcache_t *mc, const char *sha,
+                           const uint8_t *spv, size_t spv_len,
+                           const uint8_t *meta, size_t meta_len);
+int  gm_xlate_memcache_get(gm_xlate_memcache_t *mc, const char *sha,
+                           uint8_t **out_spv, size_t *out_spv_len,
+                           uint8_t **out_meta, size_t *out_meta_len,
+                           char *err, size_t err_cap);
+
+/* ---- Seatbelt-Safe Atomic Disk Cache & Directory Selection ---- */
+bool gm_xlate_sha_valid(const char *sha);
+bool gm_xlate_key_valid(const char *key);
+int  gm_xlate_write_atomic(const char *path, const void *data, size_t len);
+int  gm_xlate_select_disk_cache(const char *user_cache_dir, const char *tmp_dir,
+                                const char *sub_dir, const char *key,
+                                char *out_dir, size_t out_cap);
+uint32_t gm_xlate_trim_dir(const char *dir, size_t max_bytes, uint64_t max_age_sec);
+bool gm_xlate_meta_needs_full_json(const char *meta, size_t len);
+bool gm_xlate_meta_is_v4_compatible(const char *meta, size_t len, bool allow_wmma);
+
+/* ---- WindowServer Hot-Swap Fallback State Machine ---- */
+typedef enum {
+    GM_HS_FALLBACK = 0,
+    GM_HS_BUILDING = 1,
+    GM_HS_SWAPPED  = 2,
+    GM_HS_GAVEUP   = 3,
+} gm_hs_state_t;
+
+#define GM_HS_MAX_ATTEMPTS 3u
+
+typedef struct {
+    gm_hs_state_t      st;
+    uint32_t           attempts;
+    uint64_t           created_ns;
+    uint64_t           last_poll_ns;
+    uint64_t           poll_interval_ns;
+    uint64_t           min_age_ns;
+    uint64_t           meta_grace_ns;
+    _Atomic uint32_t   refcnt;
+    _Atomic uintptr_t  active_handle;
+    uintptr_t          old_handle;
+    bool               old_retired;
+} gm_hotswap_entry_t;
+
+void      gm_hs_init(gm_hotswap_entry_t *e, uintptr_t fallback_handle, uint64_t now_ns);
+bool      gm_hs_tick(gm_hotswap_entry_t *e, uint64_t now_ns, bool spv_ready, bool meta_ready);
+bool      gm_hs_build_done(gm_hotswap_entry_t *e, bool ok, uintptr_t real_handle, uint64_t now_ns);
+uintptr_t gm_hs_acquire(gm_hotswap_entry_t *e);
+bool      gm_hs_release(gm_hotswap_entry_t *e, uintptr_t *retired_old_out);
+
+/* ---- Translator Coordinator (Worker Pool + 64-Slot Coalescer + Cache) ---- */
+typedef struct {
+    garnet_xlate_pool_t     pool;
+    garnet_xlate_inflight_t inflight;
+    gm_xlate_memcache_t     memcache;
+    bool                    pool_ready;
+    bool                    hide_bundle_spv;
+    char                    disk_dir[GM_XLATE_PATH_MAX];
+    char                    bundle_seed_dir[GM_XLATE_PATH_MAX];
+} gm_shader_xlate_ctx_t;
+
+int  gm_shader_xlate_ctx_init(gm_shader_xlate_ctx_t *ctx, long ncpu, size_t stack_bytes,
+                              const char *disk_dir, const char *bundle_seed_dir,
+                              bool hide_bundle_spv);
+void gm_shader_xlate_ctx_destroy(gm_shader_xlate_ctx_t *ctx);
+
+/* ---- Persistent 3-Tier Disk Cache, UUID-Aware Pruning & Timely Eviction ---- */
+#define GM_CACHE_BUDGET_APP_BYTES      (4ull << 30)
+#define GM_CACHE_BUDGET_WS_BYTES       (512ull << 20)
+#define GM_CACHE_PRESSURE_LOW_FREE     (4ull << 30)
+#define GM_CACHE_PRESSURE_CRIT_FREE    (1ull << 30)
+#define GM_CACHE_CLAMP_APP_BYTES       (256ull << 20)
+#define GM_CACHE_CLAMP_WS_BYTES        (128ull << 20)
+#define GM_CACHE_TTL_SEC               (60ull * 86400ull)
+#define GM_CACHE_N1_GRACE_SEC          (7ull * 86400ull)
+#define GM_CACHE_TOUCH_INTERVAL_SEC    86400ull
+#define GM_CACHE_ACTIVE_SKIP_SEC       60ull
+#define GM_CACHE_TMP_REAP_SEC          3600ull
+
+typedef struct {
+    char     cache_root[GM_XLATE_PATH_MAX];
+    char     xlate_parent[GM_XLATE_PATH_MAX];
+    char     xlate_dir[GM_XLATE_PATH_MAX];
+    char     msl_dir[GM_XLATE_PATH_MAX];
+    char     pipecache_path[GM_XLATE_PATH_MAX];
+    char     pipecache_ro_seed[GM_XLATE_PATH_MAX];
+    char     radv_parent[GM_XLATE_PATH_MAX];
+    char     radv_dir[GM_XLATE_PATH_MAX];
+    char     mesa_max_size[16];
+    uint64_t effective_budget_bytes;
+    bool     disk_writes_allowed;
+    bool     drop_n1_grace;
+    bool     mesa_cache_disable;
+    bool     use_memcache_only;
+} gm_cache_tier_plan_t;
+
+typedef struct {
+    uint32_t reaped_tmp;
+    uint32_t ttl_evicted;
+    uint32_t lru_evicted;
+    uint32_t skipped_active;
+    uint64_t bytes_before;
+    uint64_t bytes_after;
+    bool     lock_busy;
+} gm_cache_trim_stats_t;
+
+uint64_t gm_cache_effective_budget(bool is_ws, uint64_t free_bytes,
+                                   bool *disk_writes_ok, bool *drop_n1_grace);
+int      gm_cache_plan_tiers(bool is_ws, bool sandboxed, bool no_disk_cache,
+                             const char *home_dir, const char *user_cache_dir,
+                             const char *pcache_dir_override, const char *prog_name,
+                             const char *xlate_key, const char *radv_uuid8,
+                             const char *user_mesa_max_override, uint64_t free_bytes,
+                             gm_cache_tier_plan_t *out);
+int      gm_cache_mark_dir_hygiene(const char *dir);
+bool     gm_cache_touch_on_hit(const char *path, uint64_t now_sec);
+uint32_t gm_cache_touch_render_pair(const char *dir, const char *sha, uint64_t now_sec);
+int      gm_cache_write_keymeta(const char *key_dir, const char *xl_uuid, const char *os_ver);
+uint32_t gm_cache_prune_stale_keys(const char *xlate_parent_dir, const char *active_key,
+                                   const char *active_xl_uuid, const char *active_os_ver,
+                                   uint64_t now_sec, uint64_t free_bytes);
+uint32_t gm_cache_prune_radv_dirs(const char *radv_parent_dir, const char *active_radv_uuid8,
+                                  uint64_t now_sec, uint64_t free_bytes);
+int      gm_cache_trim_tier(const char *cache_root, uint64_t budget_bytes,
+                            uint64_t now_sec, const char *skip_abs_prefix,
+                            gm_cache_trim_stats_t *stats_out);
+int      gm_pipecache_loading_begin(const char *pc_path, int pid,
+                                    char *out_sentinel, size_t cap);
+void     gm_pipecache_loading_end(const char *sentinel_path);
+bool     gm_pipecache_reap_crashed_loading(const char *pc_path, int self_pid,
+                                           bool (*pid_alive_fn)(int));
+uint64_t gm_pipecache_save_debounce_ns(size_t blob_bytes);
+int      gm_msl_cache_device_tag(uint32_t vendor_id, uint32_t device_id, uint32_t revision_id,
+                                 const char *os_ver, char *out, size_t cap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GARNET_METAL_CORE_GM_SHADER_XLATE_H */

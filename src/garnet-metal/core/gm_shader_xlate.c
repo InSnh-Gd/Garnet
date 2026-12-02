@@ -1,0 +1,1396 @@
+/*
+ * gm_shader_xlate.c - Pure C11 implementation of SPIR-V reflection, Tier-2 memcache,
+ * Seatbelt-safe atomic disk cache, WindowServer hot-swap state machine, and
+ * persistent worker-pool + 64-slot coalescer coordinator.
+ */
+#include "gm_shader_xlate.h"
+
+#include <ctype.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <sys/xattr.h>
+#endif
+
+/* ---- SPIR-V Binary Parser & Reflector ---- */
+
+static int gm_spv_ensure_struct_arrays(gm_spv_id_t *slot, uint32_t n) {
+    if (n == 0u) return 0;
+    if (!slot->mem) {
+        slot->mem = (uint32_t *)calloc(n, sizeof(uint32_t));
+        slot->moff = (uint32_t *)malloc(n * sizeof(uint32_t));
+        slot->mstride = (uint32_t *)malloc(n * sizeof(uint32_t));
+        if (!slot->mem || !slot->moff || !slot->mstride) return -1;
+        for (uint32_t i = 0u; i < n; ++i) {
+            slot->moff[i] = 0xffffffffu;
+            slot->mstride[i] = 0xffffffffu;
+        }
+    }
+    return 0;
+}
+
+void gm_spv_free(gm_spv_mod_t *mod) {
+    if (!mod) return;
+    if (mod->id) {
+        for (uint32_t i = 0u; i < mod->bound; ++i) {
+            free(mod->id[i].mem);
+            free(mod->id[i].moff);
+            free(mod->id[i].mstride);
+        }
+        free(mod->id);
+    }
+    memset(mod, 0, sizeof(*mod));
+}
+
+int gm_spv_parse(const uint32_t *words, size_t count, gm_spv_mod_t *mod,
+                 char *why, size_t why_cap) {
+    if (mod) memset(mod, 0, sizeof(*mod));
+    if (why && why_cap) why[0] = '\0';
+    if (!words || !mod || count < 5u) {
+        if (why && why_cap) snprintf(why, why_cap, "truncated SPIR-V header");
+        return -1;
+    }
+    if (words[0] != GM_SPV_MAGIC) {
+        if (why && why_cap) snprintf(why, why_cap, "bad SPIR-V magic");
+        return -1;
+    }
+    uint32_t bound = words[3];
+    if (bound == 0u || bound > GM_SPV_MAX_ID_BOUND) {
+        if (why && why_cap) snprintf(why, why_cap, "SPIR-V id bound out of range");
+        return -1;
+    }
+
+    mod->id = (gm_spv_id_t *)calloc(bound, sizeof(gm_spv_id_t));
+    if (!mod->id) {
+        if (why && why_cap) snprintf(why, why_cap, "out of memory");
+        return -1;
+    }
+    mod->bound = bound;
+    for (uint32_t i = 0u; i < bound; ++i) {
+        mod->id[i].builtin = -1;
+        mod->id[i].loc = -1;
+        mod->id[i].set = -1;
+        mod->id[i].binding = -1;
+    }
+
+    /* Two-pass decode: Pass 0 collects OpTypeStruct member counts & types/vars/caps;
+     * Pass 1 attaches decorations (which precede types in SPIR-V!). */
+    for (size_t pos = 5u; pos < count;) {
+        uint32_t wc = words[pos] >> 16u;
+        uint32_t op = words[pos] & 0xffffu;
+        if (wc == 0u || pos + wc > count) {
+            if (why && why_cap) snprintf(why, why_cap, "malformed SPIR-V instruction");
+            gm_spv_free(mod);
+            return -1;
+        }
+        const uint32_t *ins = words + pos;
+        pos += wc;
+
+        switch (op) {
+        case 17u: /* OpCapability */
+            if (wc >= 2u) {
+                uint32_t cap = ins[1];
+                if (cap == 45u) mod->cap_flags |= GM_SPV_IMAGE_GATHER_EXTENDED;
+                else if (cap == 5301u) mod->cap_flags |= GM_SPV_RUNTIME_ARRAY;
+                else if (cap == 5302u) mod->cap_flags |= GM_SPV_NONUNIFORM_BUFFERS;
+                else if (cap == 5303u) mod->cap_flags |= GM_SPV_NONUNIFORM_SAMPLED;
+                else if (cap == 5304u) mod->cap_flags |= GM_SPV_NONUNIFORM_STORAGE;
+                else if (cap == 5305u) mod->cap_flags |= GM_SPV_NONUNIFORM_UNIFORM_TEXEL;
+                else if (cap == 5306u) mod->cap_flags |= GM_SPV_NONUNIFORM_STORAGE_TEXEL;
+                else if (cap == 5307u || cap == 5308u || cap == 5309u) mod->cap_flags |= GM_SPV_NONUNIFORM_OTHER;
+                else if (cap >= 61u && cap <= 69u) mod->uses_subgroup = 1; /* GroupNonUniform* */
+                else if (cap == 4471u || cap == 5192u || cap == 5364u) mod->uses_mlas = 1;
+            }
+            break;
+        case 10u: /* OpExtension */
+            if (wc >= 2u) {
+                const char *ext = (const char *)&ins[1];
+                if (strstr(ext, "multi_level_acceleration_structure") != NULL ||
+                    strstr(ext, "AMDX_shader_enqueue") != NULL)
+                    mod->uses_mlas = 1;
+            }
+            break;
+        case 15u: /* OpEntryPoint */
+            if (wc >= 4u && !mod->has_ep) {
+                mod->has_ep = 1;
+                mod->ep_model = ins[1];
+                mod->ep_id = ins[2];
+                const char *nm = (const char *)&ins[3];
+                size_t max_chars = (wc - 3u) * 4u;
+                size_t len = 0u;
+                while (len < max_chars && len + 1u < sizeof(mod->ep_name) && nm[len] != '\0')
+                    len++;
+                memcpy(mod->ep_name, nm, len);
+                mod->ep_name[len] = '\0';
+            }
+            break;
+        case 20u: /* OpTypeBool */
+            if (wc >= 2u && ins[1] < bound) mod->id[ins[1]].op = op;
+            break;
+        case 21u: /* OpTypeInt */
+            if (wc >= 4u && ins[1] < bound) {
+                mod->id[ins[1]].op = op;
+                mod->id[ins[1]].width = ins[2];
+                mod->id[ins[1]].signedness = ins[3];
+            }
+            break;
+        case 22u: /* OpTypeFloat */
+            if (wc >= 3u && ins[1] < bound) {
+                mod->id[ins[1]].op = op;
+                mod->id[ins[1]].width = ins[2];
+            }
+            break;
+        case 23u: /* OpTypeVector */
+        case 24u: /* OpTypeMatrix */
+            if (wc >= 4u && ins[1] < bound) {
+                mod->id[ins[1]].op = op;
+                mod->id[ins[1]].elem = ins[2];
+                mod->id[ins[1]].n = ins[3];
+            }
+            break;
+        case 25u: /* OpTypeImage */
+            if (wc >= 8u && ins[1] < bound) {
+                mod->id[ins[1]].op = op;
+                mod->id[ins[1]].elem = ins[2];
+                mod->id[ins[1]].dim = ins[3];
+                mod->id[ins[1]].arrayed = ins[5];
+                mod->id[ins[1]].ms = ins[6];
+                mod->id[ins[1]].sampled = ins[7];
+            }
+            break;
+        case 26u: /* OpTypeSampler */
+            if (wc >= 2u && ins[1] < bound) mod->id[ins[1]].op = op;
+            break;
+        case 27u: /* OpTypeSampledImage */
+            if (wc >= 3u && ins[1] < bound) {
+                mod->id[ins[1]].op = op;
+                mod->id[ins[1]].elem = ins[2];
+            }
+            break;
+        case 28u: /* OpTypeArray */
+            if (wc >= 4u && ins[1] < bound) {
+                mod->id[ins[1]].op = op;
+                mod->id[ins[1]].elem = ins[2];
+                mod->id[ins[1]].n = ins[3];
+            }
+            break;
+        case 29u: /* OpTypeRuntimeArray */
+            if (wc >= 3u && ins[1] < bound) {
+                mod->id[ins[1]].op = op;
+                mod->id[ins[1]].elem = ins[2];
+            }
+            break;
+        case 30u: /* OpTypeStruct */
+            if (wc >= 2u && ins[1] < bound) {
+                uint32_t nm = wc - 2u;
+                mod->id[ins[1]].op = op;
+                mod->id[ins[1]].n = nm;
+                if (nm > 0u) {
+                    if (gm_spv_ensure_struct_arrays(&mod->id[ins[1]], nm) != 0) {
+                        gm_spv_free(mod);
+                        return -1;
+                    }
+                    for (uint32_t k = 0u; k < nm; ++k)
+                        mod->id[ins[1]].mem[k] = ins[2u + k];
+                }
+            }
+            break;
+        case 32u: /* OpTypePointer */
+            if (wc >= 4u && ins[1] < bound) {
+                mod->id[ins[1]].op = op;
+                mod->id[ins[1]].sc = ins[2];
+                mod->id[ins[1]].elem = ins[3];
+            }
+            break;
+        case 43u: /* OpConstant */
+            if (wc >= 4u && ins[2] < bound) {
+                mod->id[ins[2]].op = op;
+                mod->id[ins[2]].elem = ins[1];
+                mod->id[ins[2]].cval = ins[3];
+            }
+            break;
+        case 59u: /* OpVariable */
+            if (wc >= 4u && ins[2] < bound) {
+                mod->id[ins[2]].op = op;
+                mod->id[ins[2]].elem = ins[1];
+                mod->id[ins[2]].sc = ins[3];
+            }
+            break;
+        case 5341u: /* OpTypeAccelerationStructureKHR */
+            if (wc >= 2u && ins[1] < bound) mod->id[ins[1]].op = op;
+            break;
+        default:
+            break;
+        }
+    }
+
+    /* Second pass: apply OpDecorate and OpMemberDecorate cleanly. */
+    for (size_t pos = 5u; pos < count;) {
+        uint32_t wc = words[pos] >> 16u;
+        uint32_t op = words[pos] & 0xffffu;
+        const uint32_t *ins = words + pos;
+        pos += wc;
+
+        if (op == 71u && wc >= 3u && ins[1] < bound) {
+            gm_spv_id_t *t = &mod->id[ins[1]];
+            uint32_t dec = ins[2];
+            if (dec == 2u) t->block = 1u; /* Block */
+            else if (dec == 3u) t->block = 2u; /* BufferBlock */
+            else if (dec == 6u && wc >= 4u) t->stride = ins[3]; /* ArrayStride */
+            else if (dec == 11u && wc >= 4u) t->builtin = (int32_t)ins[3]; /* BuiltIn */
+            else if (dec == 24u) t->nonwritable = 1u;
+            else if (dec == 25u) t->nonreadable = 1u;
+            else if (dec == 30u && wc >= 4u) t->loc = (int32_t)ins[3]; /* Location */
+            else if (dec == 33u && wc >= 4u) t->binding = (int32_t)ins[3]; /* Binding */
+            else if (dec == 34u && wc >= 4u) t->set = (int32_t)ins[3]; /* DescriptorSet */
+            else if (dec == 5300u) t->nonuniform = 1u; /* NonUniform */
+        } else if (op == 72u && wc >= 4u && ins[1] < bound) {
+            gm_spv_id_t *t = &mod->id[ins[1]];
+            uint32_t m_idx = ins[2];
+            uint32_t dec = ins[3];
+            if (m_idx < t->n && t->moff && t->mstride) {
+                if (dec == 35u && wc >= 5u) t->moff[m_idx] = ins[4]; /* Offset */
+                else if (dec == 7u && wc >= 5u) t->mstride[m_idx] = ins[4]; /* MatrixStride */
+            }
+        }
+    }
+    return 0;
+}
+
+int gm_spv_reflect(const gm_spv_mod_t *mod, uint32_t stage_slot, gm_spv_refl_t *out) {
+    (void)stage_slot;
+    if (!mod || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    out->cap_flags = mod->cap_flags;
+    out->uses_subgroup = mod->uses_subgroup;
+    out->uses_mlas = mod->uses_mlas;
+
+    for (uint32_t id = 1u; id < mod->bound; ++id) {
+        const gm_spv_id_t *v = &mod->id[id];
+        if (v->op != 59u) continue; /* OpVariable only */
+
+        /* Fragment outputs (StorageClass Output = 3, Location >= 0, not BuiltIn). */
+        if (v->sc == 3u && v->loc >= 0 && v->loc < 32 && v->builtin < 0) {
+            out->outmask |= (1u << (uint32_t)v->loc);
+            if ((uint32_t)v->loc + 1u > out->nout)
+                out->nout = (uint32_t)v->loc + 1u;
+            continue;
+        }
+        /* PushConstant block size estimate. */
+        if (v->sc == 9u && v->elem < mod->bound) {
+            const gm_spv_id_t *pt = &mod->id[v->elem];
+            if (pt->op == 32u && pt->elem < mod->bound) {
+                const gm_spv_id_t *st = &mod->id[pt->elem];
+                if (st->op == 30u && st->n > 0u && st->moff) {
+                    uint32_t last = st->moff[st->n - 1u];
+                    if (last != 0xffffffffu && last + 16u > out->push_size)
+                        out->push_size = last + 16u;
+                }
+            }
+            continue;
+        }
+        if (v->set < 0 || v->binding < 0) continue;
+        if ((uint32_t)v->set >= GM_SPV_MAXSET || (uint32_t)v->binding >= GM_SPV_MAXBIND) continue;
+        if (v->elem >= mod->bound) continue;
+        const gm_spv_id_t *ptr = &mod->id[v->elem];
+        if (ptr->op != 32u || ptr->elem >= mod->bound) continue;
+
+        uint32_t tid = ptr->elem;
+        uint32_t arr_count = 1u;
+        uint8_t is_runtime = 0u;
+        if (mod->id[tid].op == 28u) {
+            if (mod->id[tid].n < mod->bound && mod->id[mod->id[tid].n].op == 43u)
+                arr_count = mod->id[mod->id[tid].n].cval;
+            tid = mod->id[tid].elem;
+        } else if (mod->id[tid].op == 29u) {
+            is_runtime = 1u;
+            arr_count = 0u;
+            tid = mod->id[tid].elem;
+        }
+        if (tid >= mod->bound) continue;
+        const gm_spv_id_t *t = &mod->id[tid];
+
+        VkDescriptorType dtype = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        if (t->op == 26u) {
+            dtype = VK_DESCRIPTOR_TYPE_SAMPLER;
+        } else if (t->op == 27u) {
+            dtype = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        } else if (t->op == 25u) {
+            if (t->dim == 5u) { /* DimBuffer */
+                dtype = (t->sampled == 2u) ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
+                                           : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+            } else if (t->dim == 6u) { /* DimSubpassData */
+                dtype = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+            } else {
+                dtype = (t->sampled == 2u) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                           : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            }
+        } else if (t->op == 5341u) {
+            dtype = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        } else if (t->op == 30u) {
+            if (v->sc == 12u || t->block == 2u) dtype = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            else dtype = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        }
+
+        gm_spv_bind_t *b = &out->bind[v->set][v->binding];
+        b->used = 1u;
+        b->runtime = is_runtime;
+        b->count = arr_count;
+        b->type = dtype;
+        b->writable = v->nonwritable ? 0u : 1u;
+        b->nonuniform = v->nonuniform;
+    }
+    return 0;
+}
+
+/* ---- Tier-2 In-Memory Shader Cache ---- */
+
+void gm_xlate_memcache_init(gm_xlate_memcache_t *mc, size_t cap_bytes) {
+    if (!mc) return;
+    memset(mc, 0, sizeof(*mc));
+    mc->cap_bytes = cap_bytes ? cap_bytes : GM_XLATE_MEMCACHE_CAP;
+    gm_mutex_init(&mc->mu, GM_LOCK_RANK_CACHE, "xlate_memcache_mu");
+}
+
+void gm_xlate_memcache_destroy(gm_xlate_memcache_t *mc) {
+    if (!mc) return;
+    gm_mutex_lock(&mc->mu);
+    gm_mc_node_t *cur = mc->head;
+    while (cur) {
+        gm_mc_node_t *nxt = cur->next;
+        free(cur->spv);
+        free(cur->meta);
+        free(cur);
+        cur = nxt;
+    }
+    mc->head = NULL;
+    mc->used_bytes = 0u;
+    gm_mutex_unlock(&mc->mu);
+    gm_mutex_destroy(&mc->mu);
+}
+
+static void gm_mc_evict_lru_locked(gm_xlate_memcache_t *mc, size_t need) {
+    while (mc->head && mc->used_bytes + need > mc->cap_bytes) {
+        gm_mc_node_t **victim_pp = &mc->head;
+        uint64_t oldest = mc->head->lru;
+        for (gm_mc_node_t **pp = &mc->head; *pp; pp = &(*pp)->next) {
+            if ((*pp)->lru < oldest) {
+                oldest = (*pp)->lru;
+                victim_pp = pp;
+            }
+        }
+        gm_mc_node_t *v = *victim_pp;
+        *victim_pp = v->next;
+        size_t sz = v->spv_len + v->meta_len;
+        mc->used_bytes = (mc->used_bytes >= sz) ? (mc->used_bytes - sz) : 0u;
+        free(v->spv);
+        free(v->meta);
+        free(v);
+    }
+}
+
+int gm_xlate_memcache_put(gm_xlate_memcache_t *mc, const char *sha,
+                          const uint8_t *spv, size_t spv_len,
+                          const uint8_t *meta, size_t meta_len) {
+    if (!mc || !gm_xlate_sha_valid(sha) || !spv || spv_len == 0u ||
+        spv_len > GM_XLATE_MAX_SPV || meta_len > GM_XLATE_MAX_META)
+        return -EINVAL;
+    size_t total = spv_len + meta_len;
+    if (total > mc->cap_bytes) return -EFBIG;
+
+    uint8_t *spv_copy = (uint8_t *)malloc(spv_len);
+    uint8_t *meta_copy = meta_len ? (uint8_t *)malloc(meta_len) : NULL;
+    if (!spv_copy || (meta_len && !meta_copy)) {
+        free(spv_copy);
+        free(meta_copy);
+        return -ENOMEM;
+    }
+    memcpy(spv_copy, spv, spv_len);
+    if (meta_len && meta) memcpy(meta_copy, meta, meta_len);
+
+    gm_mutex_lock(&mc->mu);
+    for (gm_mc_node_t *n = mc->head; n; n = n->next) {
+        if (strcmp(n->sha, sha) == 0) {
+            size_t old_sz = n->spv_len + n->meta_len;
+            mc->used_bytes = (mc->used_bytes >= old_sz) ? (mc->used_bytes - old_sz) : 0u;
+            free(n->spv);
+            free(n->meta);
+            n->spv = spv_copy;
+            n->spv_len = spv_len;
+            n->meta = meta_copy;
+            n->meta_len = meta_len;
+            n->lru = ++mc->seq;
+            mc->used_bytes += total;
+            gm_mutex_unlock(&mc->mu);
+            return 0;
+        }
+    }
+    gm_mc_evict_lru_locked(mc, total);
+    gm_mc_node_t *node = (gm_mc_node_t *)calloc(1u, sizeof(*node));
+    if (!node) {
+        free(spv_copy);
+        free(meta_copy);
+        gm_mutex_unlock(&mc->mu);
+        return -ENOMEM;
+    }
+    memcpy(node->sha, sha, 65u);
+    node->spv = spv_copy;
+    node->spv_len = spv_len;
+    node->meta = meta_copy;
+    node->meta_len = meta_len;
+    node->lru = ++mc->seq;
+    node->next = mc->head;
+    mc->head = node;
+    mc->used_bytes += total;
+    gm_mutex_unlock(&mc->mu);
+    return 0;
+}
+
+int gm_xlate_memcache_get(gm_xlate_memcache_t *mc, const char *sha,
+                          uint8_t **out_spv, size_t *out_spv_len,
+                          uint8_t **out_meta, size_t *out_meta_len,
+                          char *err, size_t err_cap) {
+    if (out_spv) *out_spv = NULL;
+    if (out_spv_len) *out_spv_len = 0u;
+    if (out_meta) *out_meta = NULL;
+    if (out_meta_len) *out_meta_len = 0u;
+    if (err && err_cap) err[0] = '\0';
+    if (!mc || !gm_xlate_sha_valid(sha)) return 0;
+
+    gm_mutex_lock(&mc->mu);
+    for (gm_mc_node_t *n = mc->head; n; n = n->next) {
+        if (strcmp(n->sha, sha) == 0) {
+            n->lru = ++mc->seq;
+            uint8_t *sc = (uint8_t *)malloc(n->spv_len);
+            uint8_t *mc_b = n->meta_len ? (uint8_t *)malloc(n->meta_len + 1u) : NULL;
+            if (!sc || (n->meta_len && !mc_b)) {
+                free(sc);
+                free(mc_b);
+                gm_mutex_unlock(&mc->mu);
+                return -ENOMEM;
+            }
+            memcpy(sc, n->spv, n->spv_len);
+            if (n->meta_len) {
+                memcpy(mc_b, n->meta, n->meta_len);
+                mc_b[n->meta_len] = '\0';
+            }
+            if (out_spv) *out_spv = sc; else free(sc);
+            if (out_spv_len) *out_spv_len = n->spv_len;
+            if (out_meta) *out_meta = mc_b; else free(mc_b);
+            if (out_meta_len) *out_meta_len = n->meta_len;
+            gm_mutex_unlock(&mc->mu);
+            return 1;
+        }
+    }
+    gm_mutex_unlock(&mc->mu);
+    return 0;
+}
+
+/* ---- Disk Cache Helpers ---- */
+
+bool gm_xlate_sha_valid(const char *sha) {
+    if (!sha) return false;
+    for (int i = 0; i < 64; ++i) {
+        if (!isxdigit((unsigned char)sha[i])) return false;
+    }
+    return sha[64] == '\0';
+}
+
+bool gm_xlate_key_valid(const char *key) {
+    if (!key) return false;
+    size_t n = strlen(key);
+    if (n != 16u && n != 64u) return false;
+    for (size_t i = 0u; i < n; ++i) {
+        if (!isxdigit((unsigned char)key[i])) return false;
+    }
+    return true;
+}
+
+static int gm_mkdir_p(const char *path, mode_t mode) {
+    char tmp[GM_XLATE_PATH_MAX];
+    size_t len = strlen(path);
+    if (len == 0u || len >= sizeof(tmp)) return -ENAMETOOLONG;
+    memcpy(tmp, path, len + 1u);
+    for (size_t i = 1u; i < len; ++i) {
+        if (tmp[i] == '/') {
+            tmp[i] = '\0';
+            if (mkdir(tmp, mode) != 0 && errno != EEXIST) return -errno;
+            tmp[i] = '/';
+        }
+    }
+    if (mkdir(tmp, mode) != 0 && errno != EEXIST) return -errno;
+    struct stat st;
+    if (lstat(tmp, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode))
+        return -ENOTDIR;
+    return 0;
+}
+
+int gm_xlate_write_atomic(const char *path, const void *data, size_t len) {
+    if (!path || !path[0] || (!data && len > 0u)) return -EINVAL;
+    char tmp[GM_XLATE_PATH_MAX + 64u];
+    static _Atomic uint32_t seq = 0u;
+    uint32_t s = atomic_fetch_add_explicit(&seq, 1u, memory_order_relaxed);
+    int wn = snprintf(tmp, sizeof(tmp), "%s.tmp.%u.%u", path, (unsigned)getpid(), s);
+    if (wn <= 0 || (size_t)wn >= sizeof(tmp)) return -ENAMETOOLONG;
+
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return -errno;
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t n = write(fd, (const uint8_t *)data + off, len - off);
+        if (n <= 0) {
+            int e = errno ? errno : EIO;
+            close(fd);
+            (void)unlink(tmp);
+            return -e;
+        }
+        off += (size_t)n;
+    }
+    close(fd);
+    if (rename(tmp, path) != 0) {
+        int e = errno ? errno : EIO;
+        (void)unlink(tmp);
+        return -e;
+    }
+    return 0;
+}
+
+static bool gm_dir_writable(const char *dir) {
+    if (gm_mkdir_p(dir, 0700) != 0) return false;
+    char probe[GM_XLATE_PATH_MAX + 48u];
+    int n = snprintf(probe, sizeof(probe), "%s/.probe.%u", dir, (unsigned)getpid());
+    if (n <= 0 || (size_t)n >= sizeof(probe)) return false;
+    int fd = open(probe, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    close(fd);
+    (void)unlink(probe);
+    return true;
+}
+
+int gm_xlate_select_disk_cache(const char *user_cache_dir, const char *tmp_dir,
+                               const char *sub_dir, const char *key,
+                               char *out_dir, size_t out_cap) {
+    if (!out_dir || out_cap == 0u || !gm_xlate_key_valid(key)) return 0;
+    const char *sub = (sub_dir && sub_dir[0]) ? sub_dir : GM_XLATE_V4_CACHE_SUB;
+
+    if (user_cache_dir && user_cache_dir[0]) {
+        int n = snprintf(out_dir, out_cap, "%s/%s/%s", user_cache_dir, sub, key);
+        if (n > 0 && (size_t)n < out_cap && gm_dir_writable(out_dir))
+            return 1;
+    }
+    if (tmp_dir && tmp_dir[0]) {
+        int n = snprintf(out_dir, out_cap, "%s/TemporaryItems/%s/%s", tmp_dir, sub, key);
+        if (n > 0 && (size_t)n < out_cap && gm_dir_writable(out_dir))
+            return 2;
+    }
+    snprintf(out_dir, out_cap, "%s", GM_XLATE_MEMCACHE_DIR);
+    return 0;
+}
+
+typedef struct {
+    char   name[256];
+    size_t size;
+    time_t mtime;
+} gm_trim_file_t;
+
+static int gm_trim_cmp_oldest(const void *a, const void *b) {
+    const gm_trim_file_t *fa = (const gm_trim_file_t *)a;
+    const gm_trim_file_t *fb = (const gm_trim_file_t *)b;
+    if (fa->mtime < fb->mtime) return -1;
+    if (fa->mtime > fb->mtime) return 1;
+    return strcmp(fa->name, fb->name);
+}
+
+uint32_t gm_xlate_trim_dir(const char *dir, size_t max_bytes, uint64_t max_age_sec) {
+    if (!dir || !dir[0] || strcmp(dir, GM_XLATE_MEMCACHE_DIR) == 0) return 0u;
+    DIR *dp = opendir(dir);
+    if (!dp) return 0u;
+
+    gm_trim_file_t *files = NULL;
+    size_t count = 0u, cap = 0u, total_bytes = 0u;
+    time_t now_s = time(NULL);
+    uint32_t removed = 0u;
+
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char full[GM_XLATE_PATH_MAX + 300u];
+        int n = snprintf(full, sizeof(full), "%s/%s", dir, de->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(full)) continue;
+        struct stat st;
+        if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (max_age_sec > 0ull && now_s > st.st_mtime &&
+            (uint64_t)(now_s - st.st_mtime) > max_age_sec) {
+            if (unlink(full) == 0) removed++;
+            continue;
+        }
+        if (count == cap) {
+            size_t nc = cap ? cap * 2u : 64u;
+            gm_trim_file_t *nf = (gm_trim_file_t *)realloc(files, nc * sizeof(*nf));
+            if (!nf) break;
+            files = nf;
+            cap = nc;
+        }
+        snprintf(files[count].name, sizeof(files[count].name), "%s", de->d_name);
+        files[count].size = (size_t)st.st_size;
+        files[count].mtime = st.st_mtime;
+        total_bytes += (size_t)st.st_size;
+        count++;
+    }
+    closedir(dp);
+
+    if (max_bytes > 0u && total_bytes > max_bytes && count > 0u) {
+        qsort(files, count, sizeof(*files), gm_trim_cmp_oldest);
+        for (size_t i = 0u; i < count && total_bytes > max_bytes; ++i) {
+            char full[GM_XLATE_PATH_MAX + 300u];
+            if (snprintf(full, sizeof(full), "%s/%s", dir, files[i].name) < (int)sizeof(full)) {
+                if (unlink(full) == 0) {
+                    total_bytes = (total_bytes >= files[i].size) ? (total_bytes - files[i].size) : 0u;
+                    removed++;
+                }
+            }
+        }
+    }
+    free(files);
+    return removed;
+}
+
+bool gm_xlate_meta_needs_full_json(const char *meta, size_t len) {
+    if (!meta || len == 0u) return false;
+    /* Fast substring check skips heavy JSON dictionary materialization in steady state. */
+    char *copy = (char *)malloc(len + 1u);
+    if (!copy) return true;
+    memcpy(copy, meta, len);
+    copy[len] = '\0';
+    bool need = strstr(copy, "\"visible_function_tables\"") != NULL ||
+                strstr(copy, "\"intersection_function_tables\"") != NULL ||
+                strstr(copy, "\"ray_tracing\"") != NULL ||
+                strstr(copy, "\"linked_symbols\"") != NULL;
+    free(copy);
+    return need;
+}
+
+bool gm_xlate_meta_is_v4_compatible(const char *meta, size_t len, bool allow_wmma) {
+    if (!meta || len < 2u) return false;
+    char *copy = (char *)malloc(len + 1u);
+    if (!copy) return false;
+    memcpy(copy, meta, len);
+    copy[len] = '\0';
+    bool ok = false;
+    if (strstr(copy, "\"abi_version\":4") != NULL || strstr(copy, "\"abi_version\": 4") != NULL) {
+        ok = true;
+    } else if (allow_wmma && strstr(copy, "\"wmma\"") != NULL) {
+        ok = true;
+    }
+    free(copy);
+    return ok;
+}
+
+/* ---- WindowServer Hot-Swap Fallback State Machine ---- */
+
+void gm_hs_init(gm_hotswap_entry_t *e, uintptr_t fallback_handle, uint64_t now_ns) {
+    if (!e) return;
+    memset(e, 0, sizeof(*e));
+    e->st = GM_HS_FALLBACK;
+    e->created_ns = now_ns;
+    e->last_poll_ns = now_ns;
+    e->poll_interval_ns = UINT64_C(250000000);  /* 250 ms */
+    e->min_age_ns       = UINT64_C(100000000);  /* 100 ms */
+    e->meta_grace_ns    = UINT64_C(2000000000); /* 2.0 s */
+    atomic_init(&e->refcnt, 0u);
+    atomic_init(&e->active_handle, fallback_handle);
+    e->old_handle = fallback_handle;
+}
+
+bool gm_hs_tick(gm_hotswap_entry_t *e, uint64_t now_ns, bool spv_ready, bool meta_ready) {
+    if (!e || e->st != GM_HS_FALLBACK) return false;
+    if (now_ns < e->created_ns || (now_ns - e->created_ns) < e->min_age_ns) return false;
+    if (now_ns >= e->last_poll_ns && (now_ns - e->last_poll_ns) < e->poll_interval_ns) return false;
+    e->last_poll_ns = now_ns;
+
+    if (!spv_ready) return false;
+    if (!meta_ready && (now_ns - e->created_ns) < e->meta_grace_ns) return false;
+    if (e->attempts >= GM_HS_MAX_ATTEMPTS) {
+        e->st = GM_HS_GAVEUP;
+        return false;
+    }
+    e->attempts++;
+    e->st = GM_HS_BUILDING;
+    return true;
+}
+
+bool gm_hs_build_done(gm_hotswap_entry_t *e, bool ok, uintptr_t real_handle, uint64_t now_ns) {
+    if (!e || e->st != GM_HS_BUILDING) return false;
+    e->last_poll_ns = now_ns;
+    if (ok && real_handle != 0u) {
+        e->old_handle = atomic_exchange_explicit(&e->active_handle, real_handle, memory_order_acq_rel);
+        e->st = GM_HS_SWAPPED;
+        return true;
+    }
+    if (e->attempts >= GM_HS_MAX_ATTEMPTS) e->st = GM_HS_GAVEUP;
+    else e->st = GM_HS_FALLBACK;
+    return false;
+}
+
+uintptr_t gm_hs_acquire(gm_hotswap_entry_t *e) {
+    if (!e) return 0u;
+    atomic_fetch_add_explicit(&e->refcnt, 1u, memory_order_acq_rel);
+    return atomic_load_explicit(&e->active_handle, memory_order_acquire);
+}
+
+bool gm_hs_release(gm_hotswap_entry_t *e, uintptr_t *retired_old_out) {
+    if (retired_old_out) *retired_old_out = 0u;
+    if (!e) return false;
+    uint32_t prev = atomic_fetch_sub_explicit(&e->refcnt, 1u, memory_order_acq_rel);
+    if (prev == 1u && e->st == GM_HS_SWAPPED && !e->old_retired && e->old_handle != 0u) {
+        e->old_retired = true;
+        if (retired_old_out) *retired_old_out = e->old_handle;
+        return true;
+    }
+    return false;
+}
+
+/* ---- Coordinator Lifecycle ---- */
+
+int gm_shader_xlate_ctx_init(gm_shader_xlate_ctx_t *ctx, long ncpu, size_t stack_bytes,
+                             const char *disk_dir, const char *bundle_seed_dir,
+                             bool hide_bundle_spv) {
+    if (!ctx) return -EINVAL;
+    memset(ctx, 0, sizeof(*ctx));
+    uint32_t workers = garnet_xlate_pool_worker_count(ncpu);
+    if (garnet_xlate_pool_init(&ctx->pool, workers, stack_bytes) != 0)
+        return -ENOMEM;
+    ctx->pool_ready = true;
+    garnet_xlate_inflight_init(&ctx->inflight);
+    gm_xlate_memcache_init(&ctx->memcache, GM_XLATE_MEMCACHE_CAP);
+    ctx->hide_bundle_spv = hide_bundle_spv;
+    if (disk_dir) snprintf(ctx->disk_dir, sizeof(ctx->disk_dir), "%s", disk_dir);
+    if (bundle_seed_dir) snprintf(ctx->bundle_seed_dir, sizeof(ctx->bundle_seed_dir), "%s", bundle_seed_dir);
+    return 0;
+}
+
+void gm_shader_xlate_ctx_destroy(gm_shader_xlate_ctx_t *ctx) {
+    if (!ctx) return;
+    if (ctx->pool_ready) {
+        garnet_xlate_pool_shutdown(&ctx->pool);
+        ctx->pool_ready = false;
+    }
+    garnet_xlate_inflight_destroy(&ctx->inflight);
+    gm_xlate_memcache_destroy(&ctx->memcache);
+}
+
+/* ---- Persistent 3-Tier Disk Cache, UUID-Aware Pruning & Timely Eviction ---- */
+
+static bool gm_cache_mkdir_p_nosym(const char *path, mode_t mode) {
+    if (!path || path[0] != '/') return false;
+    char tmp[GM_XLATE_PATH_MAX];
+    size_t len = strlen(path);
+    if (len == 0u || len >= sizeof(tmp)) return false;
+    memcpy(tmp, path, len + 1u);
+    for (size_t i = 1u; i < len; ++i) {
+        if (tmp[i] == '/') {
+            tmp[i] = '\0';
+            struct stat st;
+            if (lstat(tmp, &st) == 0) {
+                if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return false;
+            } else if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
+                return false;
+            }
+            tmp[i] = '/';
+        }
+    }
+    struct stat st;
+    if (lstat(tmp, &st) == 0) {
+        if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return false;
+        return access(tmp, W_OK | X_OK) == 0;
+    }
+    if (mkdir(tmp, mode) != 0 && errno != EEXIST) return false;
+    if (lstat(tmp, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return false;
+    return access(tmp, W_OK | X_OK) == 0;
+}
+
+static void gm_cache_rm_tree_nosym(const char *path) {
+    struct stat st;
+    if (!path || lstat(path, &st) != 0) return;
+    if (S_ISLNK(st.st_mode)) return; /* Never follow or traverse symlinks. */
+    if (!S_ISDIR(st.st_mode)) {
+        (void)unlink(path);
+        return;
+    }
+    DIR *dp = opendir(path);
+    if (!dp) return;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        char child[GM_XLATE_PATH_MAX];
+        if (snprintf(child, sizeof(child), "%s/%s", path, de->d_name) >= (int)sizeof(child))
+            continue;
+        struct stat cst;
+        if (lstat(child, &cst) != 0 || S_ISLNK(cst.st_mode)) continue;
+        if (S_ISDIR(cst.st_mode)) gm_cache_rm_tree_nosym(child);
+        else (void)unlink(child);
+    }
+    closedir(dp);
+    (void)rmdir(path);
+}
+
+uint64_t gm_cache_effective_budget(bool is_ws, uint64_t free_bytes,
+                                   bool *disk_writes_ok, bool *drop_n1_grace) {
+    bool writes = true;
+    bool drop_n1 = false;
+    uint64_t budget = is_ws ? GM_CACHE_BUDGET_WS_BYTES : GM_CACHE_BUDGET_APP_BYTES;
+    if (free_bytes < GM_CACHE_PRESSURE_CRIT_FREE) {
+        writes = false;
+        drop_n1 = true;
+        budget = is_ws ? GM_CACHE_CLAMP_WS_BYTES : GM_CACHE_CLAMP_APP_BYTES;
+    } else if (free_bytes < GM_CACHE_PRESSURE_LOW_FREE) {
+        drop_n1 = true;
+        budget = is_ws ? GM_CACHE_CLAMP_WS_BYTES : GM_CACHE_CLAMP_APP_BYTES;
+    }
+    if (disk_writes_ok) *disk_writes_ok = writes;
+    if (drop_n1_grace) *drop_n1_grace = drop_n1;
+    return budget;
+}
+
+int gm_cache_mark_dir_hygiene(const char *dir) {
+    if (!dir || dir[0] != '/') return -EINVAL;
+    struct stat st;
+    if (lstat(dir, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return -ENOTDIR;
+    char marker[GM_XLATE_PATH_MAX];
+    if (snprintf(marker, sizeof(marker), "%s/.metadata_never_index", dir) >= (int)sizeof(marker))
+        return -ENAMETOOLONG;
+    int fd = open(marker, O_WRONLY | O_CREAT | O_NOFOLLOW, 0600);
+    if (fd >= 0) close(fd);
+#ifdef __APPLE__
+    static const uint8_t kTmExcludePlist[] = "bplist00_\x10\x11com.apple.backupd\x08\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c";
+    (void)setxattr(dir, "com.apple.metadata:com_apple_backup_excludeItem",
+                   kTmExcludePlist, sizeof(kTmExcludePlist) - 1u, 0, XATTR_NOFOLLOW);
+#endif
+    return 0;
+}
+
+int gm_cache_plan_tiers(bool is_ws, bool sandboxed, bool no_disk_cache,
+                        const char *home_dir, const char *user_cache_dir,
+                        const char *pcache_dir_override, const char *prog_name,
+                        const char *xlate_key, const char *radv_uuid8,
+                        const char *user_mesa_max_override, uint64_t free_bytes,
+                        gm_cache_tier_plan_t *out) {
+    if (!out) return -EINVAL;
+    memset(out, 0, sizeof(*out));
+    out->effective_budget_bytes = gm_cache_effective_budget(
+        is_ws, free_bytes, &out->disk_writes_allowed, &out->drop_n1_grace);
+    if (no_disk_cache) out->disk_writes_allowed = false;
+
+    const char *prog = (prog_name && prog_name[0]) ? prog_name : "app";
+    const char *ruuid = (radv_uuid8 && radv_uuid8[0]) ? radv_uuid8 : "default0";
+    snprintf(out->pipecache_ro_seed, sizeof(out->pipecache_ro_seed),
+             "/private/var/tmp/garnet-pipecache.bin");
+
+    /* WindowServer MUST keep MESA_SHADER_CACHE_DISABLE=true (SIGBUS/ENOSPC safety). */
+    if (is_ws) {
+        out->mesa_cache_disable = true;
+        snprintf(out->mesa_max_size, sizeof(out->mesa_max_size), "0");
+    } else if (!out->disk_writes_allowed) {
+        out->mesa_cache_disable = true;
+        snprintf(out->mesa_max_size, sizeof(out->mesa_max_size), "0");
+    } else {
+        out->mesa_cache_disable = false;
+        if (user_mesa_max_override && user_mesa_max_override[0]) {
+            snprintf(out->mesa_max_size, sizeof(out->mesa_max_size), "%s", user_mesa_max_override);
+        } else {
+            snprintf(out->mesa_max_size, sizeof(out->mesa_max_size), "%s",
+                     out->drop_n1_grace ? "128M" : "2G");
+        }
+    }
+
+    if (!out->disk_writes_allowed) {
+        out->use_memcache_only = true;
+        snprintf(out->xlate_dir, sizeof(out->xlate_dir), "%s", GM_XLATE_MEMCACHE_DIR);
+        return 0;
+    }
+
+    char root[GM_XLATE_PATH_MAX] = { 0 };
+    bool have_root = false;
+    if (is_ws) {
+        /* WindowServer keeps xlate-v4 and msl-cache in _CS_DARWIN_USER_CACHE_DIR. */
+        if (user_cache_dir && user_cache_dir[0] == '/') {
+            if (snprintf(root, sizeof(root), "%s/org.garnet", user_cache_dir) < (int)sizeof(root) &&
+                gm_cache_mkdir_p_nosym(root, 0700)) {
+                have_root = true;
+            }
+        }
+    } else if (!sandboxed) {
+        /* Non-sandboxed apps share persistent $HOME/Library/Caches/org.garnet, fallback user_cache_dir. */
+        if (home_dir && home_dir[0] == '/') {
+            if (snprintf(root, sizeof(root), "%s/Library/Caches/org.garnet", home_dir) < (int)sizeof(root) &&
+                gm_cache_mkdir_p_nosym(root, 0700)) {
+                have_root = true;
+            }
+        }
+        if (!have_root && user_cache_dir && user_cache_dir[0] == '/') {
+            if (snprintf(root, sizeof(root), "%s/org.garnet", user_cache_dir) < (int)sizeof(root) &&
+                gm_cache_mkdir_p_nosym(root, 0700)) {
+                have_root = true;
+            }
+        }
+    } else {
+        /* Sandboxed apps stay inside per-container _CS_DARWIN_USER_CACHE_DIR/org.garnet. */
+        if (user_cache_dir && user_cache_dir[0] == '/') {
+            if (snprintf(root, sizeof(root), "%s/org.garnet", user_cache_dir) < (int)sizeof(root) &&
+                gm_cache_mkdir_p_nosym(root, 0700)) {
+                have_root = true;
+            }
+        }
+    }
+
+    if (!have_root) {
+        out->use_memcache_only = true;
+        out->disk_writes_allowed = false;
+        out->mesa_cache_disable = true;
+        snprintf(out->xlate_dir, sizeof(out->xlate_dir), "%s", GM_XLATE_MEMCACHE_DIR);
+        return -1;
+    }
+
+    snprintf(out->cache_root, sizeof(out->cache_root), "%s", root);
+    (void)gm_cache_mark_dir_hygiene(out->cache_root);
+
+    snprintf(out->xlate_parent, sizeof(out->xlate_parent), "%s/xlate-v4", root);
+    if (gm_xlate_key_valid(xlate_key)) {
+        snprintf(out->xlate_dir, sizeof(out->xlate_dir), "%s/%s", out->xlate_parent, xlate_key);
+        (void)gm_cache_mkdir_p_nosym(out->xlate_dir, 0700);
+    } else {
+        snprintf(out->xlate_dir, sizeof(out->xlate_dir), "%s", GM_XLATE_MEMCACHE_DIR);
+    }
+
+    snprintf(out->msl_dir, sizeof(out->msl_dir), "%s/msl-cache", root);
+    (void)gm_cache_mkdir_p_nosym(out->msl_dir, 0700);
+
+    if (pcache_dir_override && pcache_dir_override[0] == '/') {
+        snprintf(out->pipecache_path, sizeof(out->pipecache_path), "%s/garnet-pipecache.%s.bin",
+                 pcache_dir_override, prog);
+    } else if (is_ws) {
+        snprintf(out->pipecache_path, sizeof(out->pipecache_path),
+                 "/private/var/tmp/garnet-pipecache.bin");
+    } else {
+        char pc_dir[GM_XLATE_PATH_MAX];
+        snprintf(pc_dir, sizeof(pc_dir), "%s/pipecache", root);
+        (void)gm_cache_mkdir_p_nosym(pc_dir, 0700);
+        snprintf(out->pipecache_path, sizeof(out->pipecache_path), "%s/%s.bin", pc_dir, prog);
+    }
+
+    if (!out->mesa_cache_disable) {
+        snprintf(out->radv_parent, sizeof(out->radv_parent), "%s/radv-cache", root);
+        snprintf(out->radv_dir, sizeof(out->radv_dir), "%s/%s", out->radv_parent, ruuid);
+        (void)gm_cache_mkdir_p_nosym(out->radv_dir, 0700);
+    }
+    return 0;
+}
+
+bool gm_cache_touch_on_hit(const char *path, uint64_t now_sec) {
+    if (!path || path[0] != '/') return false;
+    struct stat st;
+    if (lstat(path, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode))
+        return false;
+    uint64_t mt = (st.st_mtime > 0) ? (uint64_t)st.st_mtime : 0ull;
+    if (now_sec <= mt || (now_sec - mt) <= GM_CACHE_TOUCH_INTERVAL_SEC)
+        return false;
+    struct timespec ts[2];
+    ts[0].tv_sec = (time_t)now_sec;
+    ts[0].tv_nsec = 0;
+    ts[1].tv_sec = (time_t)now_sec;
+    ts[1].tv_nsec = 0;
+    return utimensat(AT_FDCWD, path, ts, AT_SYMLINK_NOFOLLOW) == 0;
+}
+
+uint32_t gm_cache_touch_render_pair(const char *dir, const char *sha, uint64_t now_sec) {
+    if (!dir || !gm_xlate_sha_valid(sha)) return 0u;
+    static const char *const kExts[] = { ".spv", ".meta.json", ".v.spv", ".f.spv", ".v.meta.json", ".f.meta.json" };
+    uint32_t touched = 0u;
+    for (size_t i = 0u; i < sizeof(kExts) / sizeof(kExts[0]); ++i) {
+        char p[GM_XLATE_PATH_MAX];
+        if (snprintf(p, sizeof(p), "%s/%s%s", dir, sha, kExts[i]) < (int)sizeof(p)) {
+            if (gm_cache_touch_on_hit(p, now_sec)) touched++;
+        }
+    }
+    return touched;
+}
+
+int gm_cache_write_keymeta(const char *key_dir, const char *xl_uuid, const char *os_ver) {
+    if (!key_dir || !xl_uuid || !os_ver) return -EINVAL;
+    char p[GM_XLATE_PATH_MAX];
+    if (snprintf(p, sizeof(p), "%s/.keymeta", key_dir) >= (int)sizeof(p)) return -ENAMETOOLONG;
+    char body[256];
+    int n = snprintf(body, sizeof(body), "xl_uuid=%s\nos_ver=%s\n", xl_uuid, os_ver);
+    if (n <= 0 || (size_t)n >= sizeof(body)) return -EINVAL;
+    return gm_xlate_write_atomic(p, body, (size_t)n);
+}
+
+static bool gm_cache_read_keymeta(const char *key_dir, char *xl_out, size_t xl_cap,
+                                  char *os_out, size_t os_cap) {
+    if (!key_dir || !xl_out || !os_out) return false;
+    xl_out[0] = '\0';
+    os_out[0] = '\0';
+    char p[GM_XLATE_PATH_MAX];
+    if (snprintf(p, sizeof(p), "%s/.keymeta", key_dir) >= (int)sizeof(p)) return false;
+    int fd = open(p, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return false;
+    char buf[256];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    char *line = buf;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        if (strncmp(line, "xl_uuid=", 8u) == 0) snprintf(xl_out, xl_cap, "%s", line + 8u);
+        else if (strncmp(line, "os_ver=", 7u) == 0) snprintf(os_out, os_cap, "%s", line + 7u);
+        line = nl ? (nl + 1) : NULL;
+    }
+    return xl_out[0] != '\0';
+}
+
+typedef struct {
+    char     path[GM_XLATE_PATH_MAX];
+    char     gen_id[160];
+    uint64_t mtime;
+} gm_stale_dir_t;
+
+static int gm_stale_dir_cmp_desc(const void *a, const void *b) {
+    const gm_stale_dir_t *da = (const gm_stale_dir_t *)a;
+    const gm_stale_dir_t *db = (const gm_stale_dir_t *)b;
+    if (da->mtime > db->mtime) return -1;
+    if (da->mtime < db->mtime) return 1;
+    return strcmp(da->path, db->path);
+}
+
+uint32_t gm_cache_prune_stale_keys(const char *xlate_parent_dir, const char *active_key,
+                                   const char *active_xl_uuid, const char *active_os_ver,
+                                   uint64_t now_sec, uint64_t free_bytes) {
+    if (!xlate_parent_dir || !active_key || !active_xl_uuid || !active_os_ver) return 0u;
+    DIR *dp = opendir(xlate_parent_dir);
+    if (!dp) return 0u;
+
+    bool drop_n1 = false;
+    (void)gm_cache_effective_budget(false, free_bytes, NULL, &drop_n1);
+
+    gm_stale_dir_t *cands = NULL;
+    size_t ncands = 0u, cap = 0u;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        if (strcmp(de->d_name, active_key) == 0) continue;
+        char sub[GM_XLATE_PATH_MAX];
+        if (snprintf(sub, sizeof(sub), "%s/%s", xlate_parent_dir, de->d_name) >= (int)sizeof(sub))
+            continue;
+        struct stat st;
+        if (lstat(sub, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) continue;
+
+        char xl[96], ov[64];
+        bool has_meta = gm_cache_read_keymeta(sub, xl, sizeof(xl), ov, sizeof(ov));
+        /* NEVER purge sibling profileFp dirs sharing the same (xl_uuid, os_ver)! */
+        if (has_meta && strcmp(xl, active_xl_uuid) == 0 && strcmp(ov, active_os_ver) == 0)
+            continue;
+
+        if (ncands == cap) {
+            size_t ncap = cap ? cap * 2u : 16u;
+            gm_stale_dir_t *nc = (gm_stale_dir_t *)realloc(cands, ncap * sizeof(*cands));
+            if (!nc) break;
+            cands = nc;
+            cap = ncap;
+        }
+        snprintf(cands[ncands].path, sizeof(cands[ncands].path), "%s", sub);
+        if (has_meta) snprintf(cands[ncands].gen_id, sizeof(cands[ncands].gen_id), "%s|%s", xl, ov);
+        else snprintf(cands[ncands].gen_id, sizeof(cands[ncands].gen_id), "legacy|%s", de->d_name);
+        cands[ncands].mtime = (st.st_mtime > 0) ? (uint64_t)st.st_mtime : 0ull;
+        ncands++;
+    }
+    closedir(dp);
+
+    if (ncands > 1u) qsort(cands, ncands, sizeof(*cands), gm_stale_dir_cmp_desc);
+
+    /* Retain newest N-1 previous (xl_uuid, os_ver) generation for 7d unless < 4 GiB free. */
+    char kept_gen[160] = { 0 };
+    uint32_t removed = 0u;
+    for (size_t i = 0u; i < ncands; ++i) {
+        bool within_grace = (!drop_n1) && (now_sec >= cands[i].mtime) &&
+                            ((now_sec - cands[i].mtime) <= GM_CACHE_N1_GRACE_SEC);
+        if (within_grace && kept_gen[0] == '\0') {
+            snprintf(kept_gen, sizeof(kept_gen), "%s", cands[i].gen_id);
+            continue;
+        }
+        if (within_grace && kept_gen[0] != '\0' && strcmp(kept_gen, cands[i].gen_id) == 0) {
+            continue; /* Same N-1 generation sibling profileFp dir stays within 7d grace. */
+        }
+        gm_cache_rm_tree_nosym(cands[i].path);
+        removed++;
+    }
+    free(cands);
+    return removed;
+}
+
+uint32_t gm_cache_prune_radv_dirs(const char *radv_parent_dir, const char *active_radv_uuid8,
+                                  uint64_t now_sec, uint64_t free_bytes) {
+    if (!radv_parent_dir || !active_radv_uuid8 || !active_radv_uuid8[0]) return 0u;
+    DIR *dp = opendir(radv_parent_dir);
+    if (!dp) return 0u;
+
+    bool drop_n1 = false;
+    (void)gm_cache_effective_budget(false, free_bytes, NULL, &drop_n1);
+
+    gm_stale_dir_t *cands = NULL;
+    size_t ncands = 0u, cap = 0u;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        /* NEVER touch active radv-cache/<active_radv_uuid8> directory! */
+        if (strcmp(de->d_name, active_radv_uuid8) == 0) continue;
+        char sub[GM_XLATE_PATH_MAX];
+        if (snprintf(sub, sizeof(sub), "%s/%s", radv_parent_dir, de->d_name) >= (int)sizeof(sub))
+            continue;
+        struct stat st;
+        if (lstat(sub, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) continue;
+        if (ncands == cap) {
+            size_t ncap = cap ? cap * 2u : 8u;
+            gm_stale_dir_t *nc = (gm_stale_dir_t *)realloc(cands, ncap * sizeof(*cands));
+            if (!nc) break;
+            cands = nc;
+            cap = ncap;
+        }
+        snprintf(cands[ncands].path, sizeof(cands[ncands].path), "%s", sub);
+        cands[ncands].gen_id[0] = '\0';
+        cands[ncands].mtime = (st.st_mtime > 0) ? (uint64_t)st.st_mtime : 0ull;
+        ncands++;
+    }
+    closedir(dp);
+
+    if (ncands > 1u) qsort(cands, ncands, sizeof(*cands), gm_stale_dir_cmp_desc);
+
+    uint32_t removed = 0u;
+    for (size_t i = 0u; i < ncands; ++i) {
+        bool keep_n1 = (i == 0u) && (!drop_n1) && (now_sec >= cands[i].mtime) &&
+                       ((now_sec - cands[i].mtime) <= GM_CACHE_N1_GRACE_SEC);
+        if (keep_n1) continue;
+        gm_cache_rm_tree_nosym(cands[i].path);
+        removed++;
+    }
+    free(cands);
+    return removed;
+}
+
+typedef struct {
+    char     path[GM_XLATE_PATH_MAX];
+    uint64_t size;
+    uint64_t mtime;
+    bool     is_tmp;
+} gm_tier_file_t;
+
+static int gm_tier_file_cmp_asc(const void *a, const void *b) {
+    const gm_tier_file_t *fa = (const gm_tier_file_t *)a;
+    const gm_tier_file_t *fb = (const gm_tier_file_t *)b;
+    if (fa->mtime < fb->mtime) return -1;
+    if (fa->mtime > fb->mtime) return 1;
+    return strcmp(fa->path, fb->path);
+}
+
+static void gm_cache_collect_files(const char *dir, const char *skip_prefix,
+                                   gm_tier_file_t **arr, size_t *n, size_t *cap) {
+    if (skip_prefix && skip_prefix[0]) {
+        size_t sl = strlen(skip_prefix);
+        if (strncmp(dir, skip_prefix, sl) == 0 && (dir[sl] == '\0' || dir[sl] == '/'))
+            return;
+    }
+    DIR *dp = opendir(dir);
+    if (!dp) return;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (strcmp(de->d_name, ".trim.lock") == 0 ||
+            strcmp(de->d_name, ".metadata_never_index") == 0 ||
+            strcmp(de->d_name, ".keymeta") == 0)
+            continue;
+        char child[GM_XLATE_PATH_MAX];
+        if (snprintf(child, sizeof(child), "%s/%s", dir, de->d_name) >= (int)sizeof(child))
+            continue;
+        struct stat st;
+        if (lstat(child, &st) != 0 || S_ISLNK(st.st_mode)) continue;
+        if (S_ISDIR(st.st_mode)) {
+            gm_cache_collect_files(child, skip_prefix, arr, n, cap);
+            continue;
+        }
+        if (!S_ISREG(st.st_mode)) continue;
+        if (*n == *cap) {
+            size_t ncap = *cap ? (*cap * 2u) : 64u;
+            gm_tier_file_t *na = (gm_tier_file_t *)realloc(*arr, ncap * sizeof(**arr));
+            if (!na) break;
+            *arr = na;
+            *cap = ncap;
+        }
+        gm_tier_file_t *e = &(*arr)[(*n)++];
+        snprintf(e->path, sizeof(e->path), "%s", child);
+        e->size = (st.st_size > 0) ? (uint64_t)st.st_size : 0ull;
+        e->mtime = (st.st_mtime > 0) ? (uint64_t)st.st_mtime : 0ull;
+        e->is_tmp = (strstr(de->d_name, ".tmp") != NULL);
+    }
+    closedir(dp);
+}
+
+int gm_cache_trim_tier(const char *cache_root, uint64_t budget_bytes,
+                       uint64_t now_sec, const char *skip_abs_prefix,
+                       gm_cache_trim_stats_t *stats_out) {
+    gm_cache_trim_stats_t st;
+    memset(&st, 0, sizeof(st));
+    if (!cache_root || cache_root[0] != '/') return -EINVAL;
+
+    char lock_path[GM_XLATE_PATH_MAX];
+    if (snprintf(lock_path, sizeof(lock_path), "%s/.trim.lock", cache_root) >= (int)sizeof(lock_path))
+        return -ENAMETOOLONG;
+    int lfd = open(lock_path, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
+    if (lfd < 0) return -errno;
+    if (flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+        st.lock_busy = true;
+        close(lfd);
+        if (stats_out) *stats_out = st;
+        return 0;
+    }
+
+    gm_tier_file_t *files = NULL;
+    size_t nfiles = 0u, cap = 0u;
+    gm_cache_collect_files(cache_root, skip_abs_prefix, &files, &nfiles, &cap);
+
+    uint64_t total = 0u;
+    for (size_t i = 0u; i < nfiles; ++i) total += files[i].size;
+    st.bytes_before = total;
+
+    /* Pass 0: reap orphaned .tmp* files > 1h; Pass 1: prune entries > 60d TTL. */
+    size_t remain = 0u;
+    for (size_t i = 0u; i < nfiles; ++i) {
+        uint64_t age = (now_sec >= files[i].mtime) ? (now_sec - files[i].mtime) : 0ull;
+        if (files[i].is_tmp) {
+            if (age > GM_CACHE_TMP_REAP_SEC) {
+                if (unlink(files[i].path) == 0) {
+                    st.reaped_tmp++;
+                    total -= files[i].size;
+                }
+            }
+            continue;
+        }
+        if (age < GM_CACHE_ACTIVE_SKIP_SEC) {
+            st.skipped_active++;
+            continue; /* Skip recently written active entries. */
+        }
+        if (age > GM_CACHE_TTL_SEC) {
+            if (unlink(files[i].path) == 0) {
+                st.ttl_evicted++;
+                total -= files[i].size;
+                continue;
+            }
+        }
+        files[remain++] = files[i];
+    }
+
+    /* Pass 2: 90% -> 70% hysteresis LRU based on mtime (APFS-safe). */
+    uint64_t high_water = (budget_bytes / 10u) * 9u;
+    uint64_t low_water  = (budget_bytes / 10u) * 7u;
+    if (budget_bytes > 0u && total > high_water && remain > 0u) {
+        qsort(files, remain, sizeof(*files), gm_tier_file_cmp_asc);
+        for (size_t i = 0u; i < remain && total > low_water; ++i) {
+            if (unlink(files[i].path) == 0) {
+                st.lru_evicted++;
+                total -= files[i].size;
+            }
+        }
+    }
+
+    st.bytes_after = total;
+    free(files);
+    (void)flock(lfd, LOCK_UN);
+    close(lfd);
+    if (stats_out) *stats_out = st;
+    return 0;
+}
+
+int gm_pipecache_loading_begin(const char *pc_path, int pid,
+                               char *out_sentinel, size_t cap) {
+    if (!pc_path || pid <= 0 || !out_sentinel || cap < 32u) return -EINVAL;
+    if (snprintf(out_sentinel, cap, "%s.loading.%d", pc_path, pid) >= (int)cap)
+        return -ENAMETOOLONG;
+    int fd = open(out_sentinel, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return -errno;
+    close(fd);
+    return 0;
+}
+
+void gm_pipecache_loading_end(const char *sentinel_path) {
+    if (sentinel_path && sentinel_path[0]) (void)unlink(sentinel_path);
+}
+
+static bool gm_default_pid_alive(int pid) {
+    if (pid <= 0) return false;
+    if (kill((pid_t)pid, 0) == 0) return true;
+    return errno != ESRCH;
+}
+
+bool gm_pipecache_reap_crashed_loading(const char *pc_path, int self_pid,
+                                       bool (*pid_alive_fn)(int)) {
+    if (!pc_path || pc_path[0] != '/') return false;
+    const char *slash = strrchr(pc_path, '/');
+    if (!slash) return false;
+    char dir[GM_XLATE_PATH_MAX];
+    size_t dlen = (size_t)(slash - pc_path);
+    if (dlen == 0u || dlen >= sizeof(dir)) return false;
+    memcpy(dir, pc_path, dlen);
+    dir[dlen] = '\0';
+
+    char prefix[256];
+    if (snprintf(prefix, sizeof(prefix), "%s.loading.", slash + 1) >= (int)sizeof(prefix))
+        return false;
+    size_t plen = strlen(prefix);
+    bool (*alive_fn)(int) = pid_alive_fn ? pid_alive_fn : gm_default_pid_alive;
+
+    DIR *dp = opendir(dir);
+    if (!dp) return false;
+    bool dead_crash_found = false;
+    bool live_loader_present = false;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (strncmp(de->d_name, prefix, plen) != 0) continue;
+        int other_pid = atoi(de->d_name + plen);
+        if (other_pid <= 0 || other_pid == self_pid) continue;
+        char sp[GM_XLATE_PATH_MAX];
+        if (snprintf(sp, sizeof(sp), "%s/%s", dir, de->d_name) >= (int)sizeof(sp)) continue;
+        if (alive_fn(other_pid)) {
+            live_loader_present = true;
+        } else {
+            (void)unlink(sp);
+            dead_crash_found = true;
+        }
+    }
+    closedir(dp);
+
+    /* Never unlink shared pipecache while a live concurrent process is loading it! */
+    if (dead_crash_found && !live_loader_present) {
+        (void)unlink(pc_path);
+        return true;
+    }
+    return false;
+}
+
+uint64_t gm_pipecache_save_debounce_ns(size_t blob_bytes) {
+    if (blob_bytes < (8u << 20))  return UINT64_C(5000000000);   /* 5 s */
+    if (blob_bytes <= (32u << 20)) return UINT64_C(30000000000); /* 30 s */
+    return UINT64_C(60000000000);                                /* 60 s */
+}
+
+int gm_msl_cache_device_tag(uint32_t vendor_id, uint32_t device_id, uint32_t revision_id,
+                            const char *os_ver, char *out, size_t cap) {
+    if (!out || cap < 32u) return -EINVAL;
+    const char *ov = (os_ver && os_ver[0]) ? os_ver : "unknown";
+    int n = snprintf(out, cap, "v%04x-d%04x-r%02x-%s",
+                     vendor_id & 0xffffu, device_id & 0xffffu, revision_id & 0xffu, ov);
+    return (n > 0 && (size_t)n < cap) ? 0 : -ENAMETOOLONG;
+}

@@ -1,0 +1,188 @@
+/*
+ * gm_vk_device.h - Pure C11 Vulkan 1.3/1.4 device lifecycle, FSR 4.1 feature negotiation,
+ * Dual-BAR VRAM policy, Seatbelt-safe async VkPipelineCache persistence, T1 + feedback
+ * telemetry, and device-lost quarantine.
+ */
+#ifndef GARNET_METAL_CORE_GM_VK_DEVICE_H
+#define GARNET_METAL_CORE_GM_VK_DEVICE_H
+
+#include "gm_common.h"
+#include "gm_gate_policy.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define GM_PIPECACHE_MAGIC        0x474D5043u /* 'GMPC' */
+#define GM_PIPECACHE_VERSION      1u
+#define GM_PIPECACHE_CAP_WS       (64u * 1024u * 1024u)
+#define GM_PIPECACHE_CAP_APP      (256u * 1024u * 1024u)
+#define GM_PIPECACHE_BATCH_TRIG   8u
+#define GM_PIPECACHE_SLOW_NS      UINT64_C(500000000)
+#define GM_PIPECACHE_DEBOUNCE_NS  UINT64_C(5000000000)
+
+#define GM_BAR_SMALL_CAP_BYTES    (512ull << 20)
+#define GM_BAR_FULL_MIN_BYTES     (512ull << 20)
+#define GM_BAR_FULL_MAX_BYTES     (2048ull << 20)
+
+#define GM_T1_BUCKETS 8u
+
+typedef struct {
+    _Atomic uint64_t bucket_count[GM_T1_BUCKETS];
+    _Atomic uint64_t total_count;
+    _Atomic uint64_t total_ns;
+    _Atomic uint64_t fb_valid;
+    _Atomic uint64_t fb_cache_hit;
+    _Atomic uint64_t fb_base_accel;
+    _Atomic uint64_t fb_stage_ns;
+} gm_t1_telemetry_t;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t vendor_id;
+    uint32_t device_id;
+    uint8_t  cache_uuid[VK_UUID_SIZE];
+    uint32_t payload_len;
+    uint32_t reserved;
+    uint64_t fnv1a64;
+} gm_pipecache_hdr_t;
+
+typedef struct {
+    bool     full_bar;
+    uint64_t bar0_bytes;
+    uint64_t vram_bytes;
+    uint64_t vram_surf_cap;
+    bool     shared_vram_opt_in;
+} gm_bar_policy_t;
+
+typedef struct {
+    bool buffer_device_address;
+    bool descriptor_indexing;
+    bool timeline_semaphore;
+    bool scalar_block_layout;
+    bool shader_float16;
+    bool shader_int8;
+    bool storage_buffer_16bit;
+    bool storage_buffer_8bit;
+    bool variable_pointers;
+    bool maintenance4;
+    bool subgroup_size_control;
+    bool compute_full_subgroups;
+    bool pipeline_cache_control;
+    bool vulkan_memory_model;
+    bool vulkan_memory_model_device_scope;
+    bool shader_integer_dot_product;
+    bool synchronization2;
+    bool compute_derivatives_linear;
+    bool compute_derivatives_quads;
+    bool gpl;
+    bool push_descriptor;
+    bool external_memory_host;
+    bool host_image_copy;
+    bool unified_image_layouts;
+    bool mesh_shader;
+    bool accel_struct;
+    bool ray_tracing_pipeline;
+    bool ray_query;
+    bool dgc_compute_ies;
+    bool calibrated_timestamps;
+    bool cooperative_matrix;
+    bool shader_bfloat16;
+    bool shader_float8;
+    bool garnet_swmmac;
+    bool null_descriptor;
+} gm_vk_features_t;
+
+typedef struct {
+    gm_vk_dispatch_t     vk;
+    gm_platform_ops_t    plat;
+    gm_mutex_t           init_mu;       /* Rank 1 */
+    gm_mutex_t           queue_mu;      /* Rank 2 */
+    gm_mutex_t           compute_q_mu;  /* Rank 2 (independent compute queue) */
+
+    bool                 ok;
+    bool                 is_ws;
+    unsigned             vulkan14_paths;
+    uint32_t             vk_api_version;
+
+    VkInstance           inst;
+    VkPhysicalDevice     pd;
+    VkDevice             dev;
+    VkQueue              gfx_q;
+    uint32_t             gfx_qfi;
+    VkQueue              compute_q;
+    uint32_t             compute_qfi;
+    bool                 async_compute_on;
+    VkPipelineCache      pc;
+
+    VkPhysicalDeviceProperties        props;
+    VkPhysicalDeviceMemoryProperties  mem_props;
+    gm_vk_features_t     feats;
+    gm_bar_policy_t      bar;
+    gm_t1_telemetry_t    t1;
+
+    /* Device-lost quarantine latch (Rank infinity: atomic only). */
+    _Atomic int          submit_fault; /* VkResult stored as int */
+
+    /* Async VkPipelineCache save coalescing state. */
+    _Atomic int          save_pending;
+    _Atomic uint32_t     compiles_since_save;
+    _Atomic uint64_t     last_save_ns;
+    char                 cache_path[512];
+    char                 seed_path[512];
+    bool                 disk_cache_enabled;
+    uint32_t             cache_max_bytes;
+} gm_vk_device_t;
+
+/* Derive Dual-BAR policy from IORegistry BAR0/VRAM discovery (fails closed to Small-BAR). */
+gm_bar_policy_t gm_vk_derive_bar_policy(uint64_t bar0_bytes,
+                                        uint64_t vram_bytes,
+                                        bool shared_vram_env);
+
+/* Initialize Vulkan 1.3/1.4 device through injected dispatch table (RADV or Mock VkDevice). */
+VkResult gm_vk_device_open(gm_vk_device_t *d,
+                           const gm_vk_dispatch_t *vk_in,
+                           const gm_platform_ops_t *plat_in,
+                           bool is_ws);
+
+/* Tear down device cleanly (flushing final synchronous pipeline cache save if enabled). */
+void gm_vk_device_close(gm_vk_device_t *d);
+
+/* Latch VK_ERROR_DEVICE_LOST quarantine; returns true if device is currently quarantined. */
+void gm_vk_quarantine(gm_vk_device_t *d, VkResult fault);
+bool gm_vk_is_quarantined(const gm_vk_device_t *d);
+VkResult gm_vk_fault_code(const gm_vk_device_t *d);
+
+/* Pipeline cache framing: load/validate and Seatbelt-safe atomic save (non-fatal fsync). */
+int gm_pipecache_load_blob(const gm_vk_device_t *d,
+                           const char *path,
+                           uint8_t **out_data,
+                           size_t *out_len);
+
+int gm_pipecache_save_blob(const gm_vk_device_t *d,
+                           const char *path,
+                           const uint8_t *data,
+                           size_t len);
+
+/* Request debounced async pipeline cache save after compile batch or slow compile. */
+void gm_pipecache_note_compile(gm_vk_device_t *d, uint64_t elapsed_ns);
+int  gm_pipecache_flush_sync(gm_vk_device_t *d);
+
+/* T1 latency histogram & Vulkan 1.3 pipeline feedback recording. */
+void gm_t1_record(gm_t1_telemetry_t *t1, uint64_t duration_ns,
+                  const VkPipelineCreationFeedback *fb);
+uint32_t gm_t1_bucket_for_ns(uint64_t duration_ns);
+
+/* Helper: select Vulkan memory type index matching type_bits and required/preferred/avoid flags. */
+int gm_vk_find_mem_type(const VkPhysicalDeviceMemoryProperties *mp,
+                        uint32_t type_bits,
+                        VkMemoryPropertyFlags required,
+                        VkMemoryPropertyFlags preferred,
+                        VkMemoryPropertyFlags avoid);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GARNET_METAL_CORE_GM_VK_DEVICE_H */

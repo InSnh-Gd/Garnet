@@ -1,0 +1,208 @@
+/*
+ * gm_texture_format.h - Pure C11 Metal-to-Vulkan pixel/depth/stencil format table,
+ * integer clear clamping, texture descriptor/view/swizzle validation, plane geometry,
+ * image layout transition masks, and Host Image Copy (HIC) bounds guards.
+ */
+#ifndef GARNET_METAL_CORE_GM_TEXTURE_FORMAT_H
+#define GARNET_METAL_CORE_GM_TEXTURE_FORMAT_H
+
+#include "gm_common.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Metal texture types (matching MTLTextureType). */
+enum {
+    GM_TEX_1D         = 0u,
+    GM_TEX_1D_ARRAY   = 1u,
+    GM_TEX_2D         = 2u,
+    GM_TEX_2D_ARRAY   = 3u,
+    GM_TEX_2D_MS      = 4u,
+    GM_TEX_CUBE       = 5u,
+    GM_TEX_CUBE_ARRAY = 6u,
+    GM_TEX_3D         = 7u,
+    GM_TEX_2D_MS_ARR  = 8u,
+    GM_TEX_BUFFER     = 9u,
+};
+
+/* Metal pixel format numeric values (subset + full RDNA4 supported set). */
+enum {
+    GM_PF_INVALID               = 0u,
+    GM_PF_A8Unorm               = 1u,
+    GM_PF_R8Unorm               = 10u,
+    GM_PF_R8Unorm_sRGB          = 11u,
+    GM_PF_R8Snorm               = 12u,
+    GM_PF_R8Uint                = 13u,
+    GM_PF_R8Sint                = 14u,
+    GM_PF_R16Unorm              = 20u,
+    GM_PF_R16Snorm              = 22u,
+    GM_PF_R16Uint               = 23u,
+    GM_PF_R16Sint               = 24u,
+    GM_PF_R16Float              = 25u,
+    GM_PF_RG8Unorm              = 30u,
+    GM_PF_RG8Unorm_sRGB         = 31u,
+    GM_PF_RG8Snorm              = 32u,
+    GM_PF_RG8Uint               = 33u,
+    GM_PF_RG8Sint               = 34u,
+    GM_PF_R32Uint               = 53u,
+    GM_PF_R32Sint               = 54u,
+    GM_PF_R32Float              = 55u,
+    GM_PF_RG16Unorm             = 60u,
+    GM_PF_RG16Snorm             = 62u,
+    GM_PF_RG16Uint              = 63u,
+    GM_PF_RG16Sint              = 64u,
+    GM_PF_RG16Float             = 65u,
+    GM_PF_RGBA8Unorm            = 70u,
+    GM_PF_RGBA8Unorm_sRGB       = 71u,
+    GM_PF_RGBA8Snorm            = 72u,
+    GM_PF_RGBA8Uint             = 73u,
+    GM_PF_RGBA8Sint             = 74u,
+    GM_PF_BGRA8Unorm            = 80u,
+    GM_PF_BGRA8Unorm_sRGB       = 81u,
+    GM_PF_RGB10A2Unorm          = 90u,
+    GM_PF_RGB10A2Uint           = 91u,
+    GM_PF_RG11B10Float          = 92u,
+    GM_PF_RGB9E5Float           = 93u,
+    GM_PF_BGR10A2Unorm          = 94u,
+    GM_PF_RG32Uint              = 103u,
+    GM_PF_RG32Sint              = 104u,
+    GM_PF_RG32Float             = 105u,
+    GM_PF_RGBA16Unorm           = 110u,
+    GM_PF_RGBA16Snorm           = 112u,
+    GM_PF_RGBA16Uint            = 113u,
+    GM_PF_RGBA16Sint            = 114u,
+    GM_PF_RGBA16Float           = 115u,
+    GM_PF_RGBA32Uint            = 123u,
+    GM_PF_RGBA32Sint            = 124u,
+    GM_PF_RGBA32Float           = 125u,
+    GM_PF_BC1_RGBA              = 130u,
+    GM_PF_BC1_RGBA_sRGB         = 131u,
+    GM_PF_BC2_RGBA              = 132u,
+    GM_PF_BC2_RGBA_sRGB         = 133u,
+    GM_PF_BC3_RGBA              = 134u,
+    GM_PF_BC3_RGBA_sRGB         = 135u,
+    GM_PF_BC4_RUnorm            = 140u,
+    GM_PF_BC4_RSnorm            = 141u,
+    GM_PF_BC5_RGUnorm           = 142u,
+    GM_PF_BC5_RGSnorm           = 143u,
+    GM_PF_BC6H_RGBFloat         = 150u,
+    GM_PF_BC6H_RGBUfloat        = 151u,
+    GM_PF_BC7_RGBAUnorm         = 152u,
+    GM_PF_BC7_RGBAUnorm_sRGB    = 153u,
+    GM_PF_Depth16Unorm          = 250u,
+    GM_PF_Depth32Float          = 252u,
+    GM_PF_Stencil8              = 253u,
+    GM_PF_Depth24Unorm_Stencil8 = 255u,
+    GM_PF_Depth32Float_Stencil8 = 260u,
+};
+
+typedef enum {
+    GM_FMT_KIND_NONE    = 0,
+    GM_FMT_KIND_UNORM   = 1,
+    GM_FMT_KIND_SNORM   = 2,
+    GM_FMT_KIND_FLOAT   = 3,
+    GM_FMT_KIND_UINT    = 4,
+    GM_FMT_KIND_SINT    = 5,
+    GM_FMT_KIND_DEPTH   = 6,
+    GM_FMT_KIND_STENCIL = 7,
+    GM_FMT_KIND_DS      = 8,
+    GM_FMT_KIND_BC      = 9,
+} gm_fmt_kind_t;
+
+typedef struct {
+    uint32_t           mtl_fmt;
+    VkFormat           vk_fmt;
+    VkFormat           srgb_partner;    /* Partner UNORM/sRGB format for DCC format lists, or UNDEFINED */
+    VkFormat           storage_vk_fmt;  /* Compatible storage format */
+    uint8_t            bytes_per_block; /* Bytes per pixel (or per 4x4 BC block) */
+    uint8_t            block_dim;       /* 1 for uncompressed, 4 for BC */
+    uint8_t            channels;
+    uint8_t            bits_per_channel;
+    gm_fmt_kind_t      kind;
+    bool               is_srgb;
+    VkImageAspectFlags view_aspect;
+    VkImageAspectFlags barrier_aspect;
+    VkImageAspectFlags copy_aspect;
+} gm_fmt_info_t;
+
+typedef struct {
+    uint32_t texture_type;
+    uint32_t pixel_format;
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;
+    uint32_t mipmap_level_count;
+    uint32_t sample_count;
+    uint32_t array_length;
+    uint32_t usage;
+} gm_tex_desc_t;
+
+typedef struct {
+    VkPipelineStageFlags src_stage;
+    VkAccessFlags        src_access;
+    VkPipelineStageFlags dst_stage;
+    VkAccessFlags        dst_access;
+} gm_layout_barrier_t;
+
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint64_t bytes_per_row;
+    uint64_t offset;
+    uint64_t total_bytes;
+} gm_plane_geom_t;
+
+/* Format lookup and classification. */
+const gm_fmt_info_t *gm_fmt_lookup(uint32_t mtl_pixel_format);
+bool                 gm_fmt_is_depth(uint32_t mtl_pixel_format);
+bool                 gm_fmt_is_stencil(uint32_t mtl_pixel_format);
+bool                 gm_fmt_is_depth_stencil(uint32_t mtl_pixel_format);
+bool                 gm_fmt_is_integer(uint32_t mtl_pixel_format);
+bool                 gm_fmt_view_compatible(uint32_t base_fmt, uint32_t view_fmt);
+
+/* Integer render target clear saturation & color write-mask mapping. */
+bool     gm_intfmt_clear_value(uint32_t mtl_pixel_format, const double rgba[4], VkClearColorValue *out);
+uint32_t gm_intfmt_write_mask(uint32_t mtl_write_mask, uint8_t channels);
+
+/* Depth/stencil enum conversions and MSAA sample validation. */
+VkCompareOp   gm_depth_compare_op(uint32_t mtl_compare_fn);
+VkStencilOp   gm_stencil_op(uint32_t mtl_stencil_op);
+bool          gm_msaa_sample_count_valid(uint32_t samples, uint32_t device_sample_mask, uint32_t tex_type);
+VkAttachmentStoreOp gm_store_action_vk(uint32_t mtl_store_action, bool has_resolve);
+
+/* Texture descriptor, view, swizzle, and linear-over-buffer validation. */
+uint32_t gm_tex_max_mip_levels(uint32_t w, uint32_t h, uint32_t d);
+bool     gm_tex_validate_desc(const gm_tex_desc_t *desc, uint32_t max_dim_2d,
+                              uint32_t max_dim_3d, uint32_t max_layers,
+                              uint32_t device_sample_mask);
+bool     gm_tex_validate_view(const gm_tex_desc_t *parent,
+                              uint32_t view_fmt, uint32_t view_type,
+                              uint32_t base_mip, uint32_t mip_count,
+                              uint32_t base_slice, uint32_t slice_count,
+                              uint32_t restricted_usage);
+bool     gm_tex_swizzle_valid(uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+bool     gm_tex_linear_over_buffer_ok(uint32_t tex_type, uint32_t mtl_fmt,
+                                      uint32_t mip_levels, uint32_t array_len,
+                                      uint64_t bytes_per_row, uint64_t pitch_align,
+                                      bool disable_env, bool imported_env, bool is_imported);
+
+/* Plane geometry overflow & bounds validation. */
+bool     gm_plane_validate(const gm_plane_geom_t *g, uint32_t bpp, uint64_t *req_bytes_out);
+
+/* Image layout transition barrier masks (supports VK_KHR_unified_image_layouts). */
+gm_layout_barrier_t gm_tex_layout_barrier(VkImageLayout old_layout, VkImageLayout new_layout,
+                                          bool unified_layouts);
+
+/* Host Image Copy (HIC) eligibility & region bounds guard. */
+bool     gm_hic_can_transfer(bool hic_supported, bool no_hic_env, bool is_optimal,
+                             bool is_read, uint64_t transfer_bytes, uint64_t read_max_kb,
+                             uint32_t ox, uint32_t oy, uint32_t oz,
+                             uint32_t rw, uint32_t rh, uint32_t rd,
+                             uint32_t mip_w, uint32_t mip_h, uint32_t mip_d);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GARNET_METAL_CORE_GM_TEXTURE_FORMAT_H */

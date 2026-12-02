@@ -1,0 +1,387 @@
+/*
+ * gm_command_sched.c - Pure C11 implementation of 4-deep bounded multi-CB pipelining,
+ * superseded dispCopyVk elision, strict FIFO completion, timeline semaphores,
+ * CB-scoped Managed dirty filtering, narrowed GFX12 dstStage barriers, and cblog.
+ */
+#include "gm_command_sched.h"
+
+#include <unistd.h>
+
+void gm_cb_state_init(gm_cb_state_t *cb, uint64_t cb_id, VkCommandBuffer vk_cmd) {
+    if (!cb) return;
+    memset(cb, 0, sizeof(*cb));
+    cb->cb_id = cb_id;
+    cb->vk_cmd = vk_cmd;
+    cb->status = GM_CB_STATUS_ENQUEUED;
+}
+
+void gm_cb_state_destroy(gm_cb_state_t *cb) {
+    if (!cb) return;
+    free(cb->touched_heap);
+    memset(cb, 0, sizeof(*cb));
+}
+
+void gm_cb_fail(gm_cb_state_t *cb, int err_code) {
+    if (!cb) return;
+    cb->status = GM_CB_STATUS_ERROR;
+    if (cb->error_code == 0) cb->error_code = err_code ? err_code : -EACCES;
+}
+
+bool gm_cb_touch_managed(gm_cb_state_t *cb, gm_managed_buf_t *buf) {
+    if (!cb || !buf) return false;
+    gm_managed_buf_t **arr = cb->touched_heap ? cb->touched_heap : cb->touched_inline;
+    for (uint32_t i = 0u; i < cb->touched_count; ++i) {
+        if (arr[i] == buf) return true;
+    }
+    if (!cb->touched_heap && cb->touched_count < GM_CB_MAX_TOUCHED_INLINE) {
+        cb->touched_inline[cb->touched_count++] = buf;
+        return true;
+    }
+    if (!cb->touched_heap) {
+        uint32_t cap = GM_CB_MAX_TOUCHED_INLINE * 2u;
+        gm_managed_buf_t **h = (gm_managed_buf_t **)malloc(cap * sizeof(*h));
+        if (!h) {
+            /* Fail closed to global drain if we cannot track touched buffers. */
+            cb->uses_indirect_addressing = true;
+            return false;
+        }
+        memcpy(h, cb->touched_inline, cb->touched_count * sizeof(*h));
+        cb->touched_heap = h;
+        cb->touched_heap_cap = cap;
+    } else if (cb->touched_count == cb->touched_heap_cap) {
+        uint32_t cap = cb->touched_heap_cap * 2u;
+        gm_managed_buf_t **h = (gm_managed_buf_t **)realloc(cb->touched_heap, cap * sizeof(*h));
+        if (!h) {
+            cb->uses_indirect_addressing = true;
+            return false;
+        }
+        cb->touched_heap = h;
+        cb->touched_heap_cap = cap;
+    }
+    cb->touched_heap[cb->touched_count++] = buf;
+    return true;
+}
+
+void gm_cb_mark_indirect_addressing(gm_cb_state_t *cb) {
+    if (cb) cb->uses_indirect_addressing = true;
+}
+
+void gm_cb_note_iosurface_write(gm_cb_state_t *cb, bool is_linear) {
+    (void)is_linear;
+    /* Both linear-backed and copy-back-backed IOSurface writes defer scheduled publication. */
+    if (cb) cb->schedule_after_publish = true;
+}
+
+bool gm_cb_check_writeback_writable(gm_cb_state_t *cb, bool is_host_readonly) {
+    if (is_host_readonly) {
+        gm_cb_fail(cb, -EACCES);
+        return false;
+    }
+    return true;
+}
+
+VkPipelineStageFlags gm_sched_narrow_dst_stage(uint32_t segment_work_mask) {
+    VkPipelineStageFlags dst = 0u;
+    if (segment_work_mask & GM_SEG_WORK_COMPUTE)
+        dst |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    if (segment_work_mask & GM_SEG_WORK_BLIT)
+        dst |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+    if (segment_work_mask & GM_SEG_WORK_RENDER_DRAW) {
+        dst |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+               VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    }
+    if (segment_work_mask & GM_SEG_WORK_RENDER_INDEX)
+        dst |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+    if (segment_work_mask & GM_SEG_WORK_RENDER_INDIRECT)
+        dst |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+    if (segment_work_mask & GM_SEG_WORK_RT)
+        dst |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+               VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+    if (dst == 0u)
+        dst = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    return dst;
+}
+
+static VkSemaphore gm_create_timeline_sem(gm_vk_device_t *vkd) {
+    if (!vkd || !vkd->vk.create_semaphore) return VK_NULL_HANDLE;
+    VkSemaphoreTypeCreateInfo tci = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+        .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+        .initialValue = 0ull,
+    };
+    VkSemaphoreCreateInfo sci = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        .pNext = vkd->feats.timeline_semaphore ? &tci : NULL,
+    };
+    VkSemaphore sem = VK_NULL_HANDLE;
+    if (vkd->vk.create_semaphore(vkd->dev, &sci, NULL, &sem) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    return sem;
+}
+
+VkResult gm_cmd_sched_init(gm_cmd_sched_t *s, gm_vk_device_t *vkd,
+                           gm_managed_mgr_t *mmgr, gm_memory_pool_t *pool,
+                           bool force_serial_queue) {
+    if (!s || !vkd) return VK_ERROR_INITIALIZATION_FAILED;
+    memset(s, 0, sizeof(*s));
+    s->vkd = vkd;
+    s->managed_mgr = mmgr;
+    s->pool = pool;
+    bool serial_kill = force_serial_queue || (access(GM_SERIAL_QUEUE_KILL, F_OK) == 0);
+    s->max_inflight = serial_kill ? 1u : GM_QPIPE_MAX_DEPTH;
+    s->next_cb_id = 1ull;
+    atomic_init(&s->gfx_signal_seq, 0ull);
+    atomic_init(&s->compute_signal_seq, 0ull);
+    atomic_init(&s->managed_signal_seq, 0ull);
+
+    s->gfx_timeline     = gm_create_timeline_sem(vkd);
+    s->compute_timeline = gm_create_timeline_sem(vkd);
+    s->managed_timeline = gm_create_timeline_sem(vkd);
+    gm_cblog_init(&s->cblog);
+    return VK_SUCCESS;
+}
+
+void gm_cmd_sched_destroy(gm_cmd_sched_t *s) {
+    if (!s) return;
+    if (s->vkd && s->vkd->vk.destroy_semaphore) {
+        if (s->gfx_timeline != VK_NULL_HANDLE)
+            s->vkd->vk.destroy_semaphore(s->vkd->dev, s->gfx_timeline, NULL);
+        if (s->compute_timeline != VK_NULL_HANDLE)
+            s->vkd->vk.destroy_semaphore(s->vkd->dev, s->compute_timeline, NULL);
+        if (s->managed_timeline != VK_NULL_HANDLE)
+            s->vkd->vk.destroy_semaphore(s->vkd->dev, s->managed_timeline, NULL);
+    }
+    memset(s, 0, sizeof(*s));
+}
+
+uint32_t gm_cmd_sched_elide_superseded_disp(gm_cmd_sched_t *s, uint32_t sid, uint64_t newer_order) {
+    if (!s || sid == 0u) return 0u;
+    uint32_t elided = 0u;
+    for (uint32_t i = 0u; i < s->fifo_count; ++i) {
+        uint32_t idx = (s->fifo_head + i) % GM_QPIPE_MAX_DEPTH;
+        gm_cb_state_t *cb = s->fifo[idx];
+        if (cb && cb->has_disp_copy && !cb->disp_copy_superseded &&
+            cb->disp_sid == sid && cb->disp_commit_order < newer_order) {
+            cb->disp_copy_superseded = true;
+            s->disp_copies_elided++;
+            s->cblog.cur.skipped_copies++;
+            elided++;
+        }
+    }
+    return elided;
+}
+
+static uint32_t gm_emit_buf_dirty_copies(gm_cmd_sched_t *s, gm_managed_buf_t *b,
+                                         VkCommandBuffer upload_cmd) {
+    if (!s || !s->managed_mgr || !b || !b->managed_dual) return 0u;
+    garnet_managed_range_t ranges[GARNET_MANAGED_MAX_RANGES];
+    uint32_t n = gm_managed_drain_buf_dirty(s->managed_mgr, b, ranges, GARNET_MANAGED_MAX_RANGES);
+    if (n == 0u) return 0u;
+
+    if (upload_cmd != VK_NULL_HANDLE && s->vkd && s->vkd->vk.cmd_copy_buffer) {
+        VkBufferCopy copies[GARNET_MANAGED_MAX_RANGES];
+        for (uint32_t i = 0u; i < n; ++i) {
+            copies[i] = (VkBufferCopy){
+                .srcOffset = ranges[i].offset,
+                .dstOffset = ranges[i].offset,
+                .size      = ranges[i].length,
+            };
+        }
+        s->vkd->vk.cmd_copy_buffer(upload_cmd, b->shadow_buf, b->vram_buf, n, copies);
+    }
+    s->managed_ranges_uploaded += n;
+    return n;
+}
+
+uint32_t gm_cmd_sched_prepare_managed_uploads(gm_cmd_sched_t *s, gm_cb_state_t *cb,
+                                              VkCommandBuffer upload_cmd) {
+    if (!s || !s->managed_mgr || !cb) return 0u;
+    if (atomic_load_explicit(&s->managed_mgr->any_dirty_count, memory_order_acquire) == 0u)
+        return 0u;
+
+    uint32_t total_ranges = 0u;
+    if (cb->uses_indirect_addressing) {
+        /* Fail closed: drain ALL dirty dual-copy Managed buffers globally. */
+        s->managed_global_flushes++;
+        /* Snapshot pointers under Rank 5 managed_dirty_mu, then drain cleanly. */
+        gm_managed_buf_t *list[256];
+        uint32_t nlist = 0u;
+        gm_mutex_lock(&s->managed_mgr->mu);
+        for (gm_managed_buf_t *b = s->managed_mgr->head; b && nlist < 256u; b = b->next) {
+            if (b->managed_dual && b->dirty.count > 0u) list[nlist++] = b;
+        }
+        gm_mutex_unlock(&s->managed_mgr->mu);
+        for (uint32_t i = 0u; i < nlist; ++i)
+            total_ranges += gm_emit_buf_dirty_copies(s, list[i], upload_cmd);
+    } else {
+        /* CB-scoped dirty upload filtering: only buffers touched by this CB. */
+        s->managed_cb_scoped_flushes++;
+        gm_managed_buf_t **arr = cb->touched_heap ? cb->touched_heap : cb->touched_inline;
+        for (uint32_t i = 0u; i < cb->touched_count; ++i) {
+            total_ranges += gm_emit_buf_dirty_copies(s, arr[i], upload_cmd);
+        }
+    }
+
+    if (total_ranges > 0u) {
+        VkPipelineStageFlags dst_stage = gm_sched_narrow_dst_stage(cb->segment_work_mask);
+        s->last_barrier_dst_stage = dst_stage;
+        if (upload_cmd != VK_NULL_HANDLE && s->vkd && s->vkd->vk.cmd_pipeline_barrier) {
+            VkMemoryBarrier mb = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+            };
+            s->vkd->vk.cmd_pipeline_barrier(upload_cmd,
+                                            VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                            dst_stage,
+                                            0u, 1u, &mb, 0u, NULL, 0u, NULL);
+        }
+        cb->managed_init_cmd = upload_cmd;
+    }
+    return total_ranges;
+}
+
+VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
+    if (!s || !s->vkd || !cb) return VK_ERROR_INITIALIZATION_FAILED;
+    if (gm_vk_is_quarantined(s->vkd)) {
+        gm_cb_fail(cb, -EIO);
+        return gm_vk_fault_code(s->vkd);
+    }
+    if (cb->status == GM_CB_STATUS_ERROR)
+        return VK_ERROR_NOT_PERMITTED_KHR;
+    if (s->fifo_count >= s->max_inflight)
+        return VK_NOT_READY;
+
+    gm_mutex_t *qmu = cb->uses_compute_queue ? &s->vkd->compute_q_mu : &s->vkd->queue_mu;
+    VkQueue q = cb->uses_compute_queue ? s->vkd->compute_q : s->vkd->gfx_q;
+
+    gm_mutex_lock(qmu);
+    if (cb->has_disp_copy && !cb->disp_copy_superseded) {
+        (void)gm_cmd_sched_elide_superseded_disp(s, cb->disp_sid, cb->disp_commit_order);
+    }
+
+    VkCommandBuffer cmds[3];
+    uint32_t ncmds = 0u;
+    if (cb->managed_init_cmd != VK_NULL_HANDLE) cmds[ncmds++] = cb->managed_init_cmd;
+    if (cb->vk_cmd != VK_NULL_HANDLE) cmds[ncmds++] = cb->vk_cmd;
+    if (cb->has_disp_copy && !cb->disp_copy_superseded && cb->disp_copy_cmd != VK_NULL_HANDLE)
+        cmds[ncmds++] = cb->disp_copy_cmd;
+
+    uint64_t sig_val = cb->uses_compute_queue
+        ? (atomic_fetch_add_explicit(&s->compute_signal_seq, 1ull, memory_order_acq_rel) + 1ull)
+        : (atomic_fetch_add_explicit(&s->gfx_signal_seq, 1ull, memory_order_acq_rel) + 1ull);
+    cb->signal_val = sig_val;
+    cb->submit_serial = s->pool ? gm_memory_pool_next_serial(s->pool) : sig_val;
+
+    /* Stamp managed buffers touched by this CB with submit_serial so demotion skips in-flight. */
+    gm_managed_buf_t **arr = cb->touched_heap ? cb->touched_heap : cb->touched_inline;
+    for (uint32_t i = 0u; i < cb->touched_count; ++i) {
+        if (arr[i])
+            atomic_store_explicit(&arr[i]->last_use_serial, cb->submit_serial, memory_order_release);
+    }
+
+    VkSemaphore wait_sems[2];
+    uint64_t wait_vals[2];
+    VkPipelineStageFlags wait_stages[2];
+    uint32_t nwaits = 0u;
+    if (cb->wait_gfx_val > 0ull && s->gfx_timeline != VK_NULL_HANDLE) {
+        wait_sems[nwaits] = s->gfx_timeline;
+        wait_vals[nwaits] = cb->wait_gfx_val;
+        wait_stages[nwaits] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        nwaits++;
+    }
+    if (cb->wait_managed_val > 0ull && s->managed_timeline != VK_NULL_HANDLE) {
+        wait_sems[nwaits] = s->managed_timeline;
+        wait_vals[nwaits] = cb->wait_managed_val;
+        wait_stages[nwaits] = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        nwaits++;
+    }
+
+    VkSemaphore sig_sems[2];
+    uint64_t sig_vals[2];
+    uint32_t nsigs = 0u;
+    VkSemaphore main_sem = cb->uses_compute_queue ? s->compute_timeline : s->gfx_timeline;
+    if (main_sem != VK_NULL_HANDLE) {
+        sig_sems[nsigs] = main_sem;
+        sig_vals[nsigs] = sig_val;
+        nsigs++;
+    }
+    if (cb->managed_init_cmd != VK_NULL_HANDLE && s->managed_timeline != VK_NULL_HANDLE) {
+        uint64_t mseq = atomic_fetch_add_explicit(&s->managed_signal_seq, 1ull, memory_order_acq_rel) + 1ull;
+        sig_sems[nsigs] = s->managed_timeline;
+        sig_vals[nsigs] = mseq;
+        nsigs++;
+    }
+
+    VkTimelineSemaphoreSubmitInfo tsi = {
+        .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .waitSemaphoreValueCount = nwaits,
+        .pWaitSemaphoreValues = nwaits ? wait_vals : NULL,
+        .signalSemaphoreValueCount = nsigs,
+        .pSignalSemaphoreValues = nsigs ? sig_vals : NULL,
+    };
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .pNext = (s->vkd->feats.timeline_semaphore && (nwaits || nsigs)) ? &tsi : NULL,
+        .waitSemaphoreCount = nwaits,
+        .pWaitSemaphores = nwaits ? wait_sems : NULL,
+        .pWaitDstStageMask = nwaits ? wait_stages : NULL,
+        .commandBufferCount = ncmds,
+        .pCommandBuffers = ncmds ? cmds : NULL,
+        .signalSemaphoreCount = nsigs,
+        .pSignalSemaphores = nsigs ? sig_sems : NULL,
+    };
+
+    VkResult r = VK_SUCCESS;
+    if (s->vkd->vk.queue_submit)
+        r = s->vkd->vk.queue_submit(q, 1u, &si, VK_NULL_HANDLE);
+    if (r == VK_ERROR_DEVICE_LOST) {
+        gm_vk_quarantine(s->vkd, r);
+        gm_cb_fail(cb, -EIO);
+        gm_mutex_unlock(qmu);
+        return r;
+    }
+    if (r != VK_SUCCESS) {
+        gm_cb_fail(cb, -EIO);
+        gm_mutex_unlock(qmu);
+        return r;
+    }
+
+    uint32_t tail_idx = (s->fifo_head + s->fifo_count) % GM_QPIPE_MAX_DEPTH;
+    s->fifo[tail_idx] = cb;
+    s->fifo_count++;
+    s->cur_inflight = s->fifo_count;
+    cb->status = GM_CB_STATUS_SCHEDULED;
+    s->cblog.cur.submitted++;
+    gm_mutex_unlock(qmu);
+    return VK_SUCCESS;
+}
+
+gm_cb_state_t *gm_cmd_sched_complete_next_fifo(gm_cmd_sched_t *s) {
+    if (!s || s->fifo_count == 0u) return NULL;
+    gm_cb_state_t *cb = s->fifo[s->fifo_head];
+    s->fifo[s->fifo_head] = NULL;
+    s->fifo_head = (s->fifo_head + 1u) % GM_QPIPE_MAX_DEPTH;
+    s->fifo_count--;
+    s->cur_inflight = s->fifo_count;
+    if (cb) {
+        if (cb->status != GM_CB_STATUS_ERROR) cb->status = GM_CB_STATUS_COMPLETED;
+        if (s->pool) gm_memory_pool_complete_serial(s->pool, cb->submit_serial);
+        s->cblog.cur.completed++;
+    }
+    return cb;
+}
+
+void gm_cblog_init(gm_cblog_t *log) {
+    if (log) memset(log, 0, sizeof(*log));
+}
+
+void gm_cblog_flush_interval(gm_cblog_t *log, uint64_t now_ns) {
+    if (!log) return;
+    log->cur.interval_ns = now_ns;
+    log->ring[log->head] = log->cur;
+    log->head = (log->head + 1u) % GM_CBLOG_RING_CAP;
+    if (log->count < GM_CBLOG_RING_CAP) log->count++;
+    memset(&log->cur, 0, sizeof(log->cur));
+}
