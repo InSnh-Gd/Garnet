@@ -73,6 +73,8 @@ int main(int argc, char **argv) {
     // ---- 3. the F3 use-count policy --------------------------------------------------------------------------------------------------------------
     CHECK("policy: default is in-flight only", rdna4uc_mode(0) == RDNA4UC_INFLIGHT, "mode %d", rdna4uc_mode(0));
     CHECK("policy: the kill file means never", rdna4uc_mode(1) == RDNA4UC_NONE, "mode %d", rdna4uc_mode(1));
+    CHECK("policy: WindowServer defaults to in-flight and honors kill file", rdna4uc_mode_for(1, 0) == RDNA4UC_INFLIGHT && rdna4uc_mode_for(1, 1) == RDNA4UC_NONE, "ws %d/%d", rdna4uc_mode_for(1, 0), rdna4uc_mode_for(1, 1));
+    CHECK("policy: client apps stay NONE (Apple-identical, avoids pre-commit IOSurfaceIsInUse deadlock)", rdna4uc_mode_for(0, 0) == RDNA4UC_NONE && rdna4uc_mode_for(0, 1) == RDNA4UC_NONE, "app %d/%d", rdna4uc_mode_for(0, 0), rdna4uc_mode_for(0, 1));
     {
         rdna4uc_list l; memset(&l, 0, sizeof l); memset(perSurface, 0, sizeof perSurface); incs = decs = 0;
         int a = rdna4uc_take(&l, RDNA4UC_INFLIGHT, (void *)5, tinc, NULL), b = rdna4uc_take(&l, RDNA4UC_INFLIGHT, (void *)5, tinc, NULL), c = rdna4uc_take(&l, RDNA4UC_INFLIGHT, (void *)6, tinc, NULL);

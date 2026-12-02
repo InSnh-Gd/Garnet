@@ -102,6 +102,11 @@ static inline int rdna4l_fmt(const rdna4l_snap *s, uint64_t impTotal, const rdna
 #define RDNA4UC_NONE     0   // kill file /private/tmp/garnet-nousecount: Apple-identical, never use-counted (diagnosis)
 // killedStat: 1 when the kill file exists. Anything else is the default.
 static inline int rdna4uc_mode(int killedStat) { return killedStat ? RDNA4UC_NONE : RDNA4UC_INFLIGHT; }
+// Client processes match Apple Metal (IOSurfaceUseCount stays 0 so callers like
+// AppleMetalOpenGLRenderer::GLDContextRec::flushContext checking IOSurfaceIsInUse
+// before [cb commit] never self-deadlock on their own command buffer). WindowServer
+// keeps in-flight use-counting unless disabled by /private/tmp/garnet-nousecount.
+static inline int rdna4uc_mode_for(int isWs, int killedStat) { return isWs ? rdna4uc_mode(killedStat) : RDNA4UC_NONE; }
 typedef struct { void **s; size_t n, c; } rdna4uc_list;
 typedef void (*rdna4uc_fn)(void *surface, void *ctx);
 // The command buffer touched a texture of `surface`. 1 = newly held (inc was called), 0 = already held by this command buffer or the policy is NONE.

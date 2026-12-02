@@ -27,7 +27,7 @@ GARNET_INTERNAL void rdna4_led_latch(void) {
     static dispatch_once_t o;
     dispatch_once(&o, ^{
         rdna4l_init(&RDNA4LED.L);
-        RDNA4LED.ucMode = rdna4uc_mode(rdna4_sb_access_exists(RDNA4_NOUSECOUNT_FILE) ? 1 : 0);
+        RDNA4LED.ucMode = rdna4uc_mode_for(rdna4_is_ws() ? 1 : 0, rdna4_sb_access_exists(RDNA4_NOUSECOUNT_FILE) ? 1 : 0);
         RDNA4LED.iaActs = rdna4ia_enabled(rdna4_is_ws() ? 1 : 0, rdna4_sb_access_exists(RDNA4_NOIOALIAS_FILE) ? 1 : 0);
         RDNA4LOG("build 16: use-count policy %s (kill file " RDNA4_NOUSECOUNT_FILE " %s); IOSurface wrapper aliasing (P1) %s (%s%s)", RDNA4LED.ucMode == RDNA4UC_INFLIGHT ? "IN-FLIGHT ONLY (a surface is use-counted while a command buffer that touched a texture of it is in flight)" : "NONE (Apple-identical)",
                RDNA4LED.ucMode == RDNA4UC_INFLIGHT ? "absent" : "PRESENT", RDNA4LED.iaActs ? "ACTS" : "OFF", rdna4_is_ws() ? "WindowServer: counted only" : "application", rdna4_is_ws() ? "" : RDNA4LED.iaActs ? "" : ", kill file " RDNA4_NOIOALIAS_FILE " present");
