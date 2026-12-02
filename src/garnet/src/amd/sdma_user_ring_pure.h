@@ -140,12 +140,13 @@ struct garnet_sdma_ring_alloc_in {
     uint32_t abi;             /* 0: = 1 */
     uint32_t ring_size_bytes; /* 4: power-of-2 in [16 KiB, 256 KiB] */
     uint32_t preferred_slot;  /* 8: 0..3 or GARNET_SDMA_SLOT_ANY */
-    uint32_t flags;           /* 12: GARNET_SDMA_RING_F_DIRECT_USER or KERNEL_ASYNC */
-    uint64_t ring_gpu_va;     /* 16: optional caller ring VA (0 = kernel allocates VRAM ring) */
-    uint64_t reserved;        /* 24: must be 0 */
+    uint32_t flags;           /* 12: exactly one of DIRECT_USER or KERNEL_ASYNC */
+    uint64_t ring_gpu_va;     /* 16: required user-VMID ring VA for DIRECT_USER; must be 0 for KERNEL_ASYNC */
+    uint64_t wb_gpu_va;       /* 24: required 4 KiB-aligned user-VMID WB page VA for DIRECT_USER; 0 for KERNEL_ASYNC */
 };
 GARNET_SDMA_STATIC_ASSERT(sizeof(struct garnet_sdma_ring_alloc_in) == 32u, "garnet_sdma_ring_alloc_in is 32 B");
 GARNET_SDMA_STATIC_ASSERT(offsetof(struct garnet_sdma_ring_alloc_in, ring_gpu_va) == 16u, "ring_alloc_in.ring_gpu_va at 16");
+GARNET_SDMA_STATIC_ASSERT(offsetof(struct garnet_sdma_ring_alloc_in, wb_gpu_va) == 24u, "ring_alloc_in.wb_gpu_va at 24");
 
 struct garnet_sdma_ring_alloc_out {
     uint32_t slot_index;                /* 0: 0..3 */
@@ -199,6 +200,7 @@ GARNET_SDMA_STATIC_ASSERT(sizeof(struct garnet_sdma_submit_out) == 32u, "garnet_
 
 struct GarnetSdmaUserRingDesc {
     uint64_t ring_gpu_va;
+    uint64_t wb_gpu_va;
     uint32_t ring_size_bytes;
     uint32_t wb_rptr_offset;
     uint32_t wb_wptr_offset;
@@ -359,6 +361,23 @@ static inline bool garnet_sdma_wb_layout_valid(uint32_t rptr_off, uint32_t wptr_
     return true;
 }
 
+static inline bool garnet_sdma_wb_va_valid(uint64_t wb_gpu_va) {
+    if (wb_gpu_va == 0ull) return false;
+    if ((wb_gpu_va & ((uint64_t)GARNET_SDMA_PAGE_BYTES - 1ull)) != 0ull) return false;
+    if (wb_gpu_va > UINT64_MAX - (uint64_t)GARNET_SDMA_PAGE_BYTES) return false;
+    if (!garnet_sdma_va_canonical(wb_gpu_va)) return false;
+    if (!garnet_sdma_va_canonical(wb_gpu_va + (uint64_t)GARNET_SDMA_PAGE_BYTES - 1ull)) return false;
+    if (((wb_gpu_va >> 47) & 1ull) != (((wb_gpu_va + (uint64_t)GARNET_SDMA_PAGE_BYTES - 1ull) >> 47) & 1ull)) {
+        return false;
+    }
+    return true;
+}
+
+static inline bool garnet_sdma_mode_flags_valid(uint32_t mode_flags) {
+    return mode_flags == GARNET_SDMA_RING_F_DIRECT_USER ||
+           mode_flags == GARNET_SDMA_RING_F_KERNEL_ASYNC;
+}
+
 static inline uint32_t garnet_sdma_validate_desc(const struct GarnetSdmaUserRingDesc *d,
                                                  uint32_t active_slots,
                                                  uint32_t nbif_win_start_dw,
@@ -370,7 +389,11 @@ static inline uint32_t garnet_sdma_validate_desc(const struct GarnetSdmaUserRing
     }
     if (d->session_token == 0ull) return GARNET_SDMA_ERR_NOT_PERM;
     if (!garnet_sdma_vmid_valid_user(d->vmid)) return GARNET_SDMA_ERR_NOT_PRIV;
+    if (!garnet_sdma_mode_flags_valid(d->flags)) return GARNET_SDMA_ERR_BAD_ARG;
     if (!garnet_sdma_ring_va_valid(d->ring_gpu_va, d->ring_size_bytes)) {
+        return GARNET_SDMA_ERR_BAD_ARG;
+    }
+    if (d->flags == GARNET_SDMA_RING_F_DIRECT_USER && !garnet_sdma_wb_va_valid(d->wb_gpu_va)) {
         return GARNET_SDMA_ERR_BAD_ARG;
     }
     if (!garnet_sdma_wb_layout_valid(d->wb_rptr_offset, d->wb_wptr_offset,
@@ -392,9 +415,6 @@ static inline uint32_t garnet_sdma_validate_desc(const struct GarnetSdmaUserRing
         return GARNET_SDMA_ERR_BAD_ARG;
     }
     if (d->doorbell_page_in_offset != (uint32_t)(expected_off & ((uint64_t)GARNET_SDMA_PAGE_BYTES - 1ull))) {
-        return GARNET_SDMA_ERR_BAD_ARG;
-    }
-    if ((d->flags & ~GARNET_SDMA_RING_F_MASK) != 0u || d->flags == 0u) {
         return GARNET_SDMA_ERR_BAD_ARG;
     }
     return GARNET_SDMA_OK;
@@ -425,6 +445,8 @@ static inline bool garnet_sdma_ring_can_fit(uint64_t wptr_dw, uint64_t rptr_dw,
 
 /* ---- Pure slot pool state machine ---- */
 
+#define GARNET_SDMA_SLOT_INFLIGHT_CAP    512u
+
 struct GarnetSdmaSlotState {
     bool     leased;
     bool     hw_armed;
@@ -433,10 +455,14 @@ struct GarnetSdmaSlotState {
     uint32_t vmid;
     uint64_t session_token;
     uint64_t ring_gpu_va;
+    uint64_t wb_gpu_va;
     uint32_t ring_size_bytes;
     uint64_t wptr_dw;
     uint64_t emitted_seq;
     uint64_t retired_seq;
+    uint32_t inflight_head;
+    uint32_t inflight_count;
+    uint64_t inflight_seqs[GARNET_SDMA_SLOT_INFLIGHT_CAP];
 };
 
 struct GarnetSdmaSlotPool {
@@ -472,11 +498,76 @@ static inline void garnet_sdma_pool_init(struct GarnetSdmaSlotPool *pool,
         pool->slots[i].vmid = 0u;
         pool->slots[i].session_token = 0ull;
         pool->slots[i].ring_gpu_va = 0ull;
+        pool->slots[i].wb_gpu_va = 0ull;
         pool->slots[i].ring_size_bytes = 0u;
         pool->slots[i].wptr_dw = 0ull;
         pool->slots[i].emitted_seq = 0ull;
         pool->slots[i].retired_seq = 0ull;
+        pool->slots[i].inflight_head = 0u;
+        pool->slots[i].inflight_count = 0u;
     }
+}
+
+static inline bool garnet_sdma_slot_record_emit(struct GarnetSdmaSlotState *slot, uint64_t seq) {
+    if (!slot || seq == 0ull || slot->inflight_count >= GARNET_SDMA_SLOT_INFLIGHT_CAP) return false;
+    const uint32_t tail = (slot->inflight_head + slot->inflight_count) % GARNET_SDMA_SLOT_INFLIGHT_CAP;
+    slot->inflight_seqs[tail] = seq;
+    slot->inflight_count++;
+    slot->emitted_seq = seq;
+    return true;
+}
+
+static inline void garnet_sdma_slot_retire_up_to(struct GarnetSdmaSlotState *slot, uint64_t retired_seq) {
+    if (!slot) return;
+    if (retired_seq > slot->retired_seq) slot->retired_seq = retired_seq;
+    while (slot->inflight_count > 0u && slot->inflight_seqs[slot->inflight_head] <= slot->retired_seq) {
+        slot->inflight_head = (slot->inflight_head + 1u) % GARNET_SDMA_SLOT_INFLIGHT_CAP;
+        slot->inflight_count--;
+    }
+}
+
+/*
+ * Computes the contiguous global retired seqno across all active slots.
+ * Never advances past (min_unretired_seq - 1) of any busy slot so out-of-order
+ * completion on Slot 1 never falsely marks an older in-flight DMA on Slot 0 retired.
+ */
+static inline uint64_t garnet_sdma_pool_contiguous_retired(const struct GarnetSdmaSlotPool *pool,
+                                                           uint64_t global_emitted) {
+    if (!pool || global_emitted == 0ull) return 0ull;
+    bool any_pending = false;
+    uint64_t min_pending = UINT64_MAX;
+    for (uint32_t i = 0u; i < pool->active_slots && i < GARNET_SDMA_MAX_SLOTS; ++i) {
+        const struct GarnetSdmaSlotState *s = &pool->slots[i];
+        if (s->inflight_count > 0u) {
+            const uint64_t oldest = s->inflight_seqs[s->inflight_head];
+            if (!any_pending || oldest < min_pending) {
+                min_pending = oldest;
+                any_pending = true;
+            }
+        }
+    }
+    if (!any_pending) return global_emitted;
+    return (min_pending > 0ull) ? (min_pending - 1ull) : 0ull;
+}
+
+/* Returns the slot index currently tracking raw_seq in-flight, or GARNET_SDMA_SLOT_ANY if retired/unknown. */
+static inline uint32_t garnet_sdma_pool_find_inflight_slot(const struct GarnetSdmaSlotPool *pool,
+                                                           uint64_t raw_seq) {
+    if (!pool || raw_seq == 0ull) return GARNET_SDMA_SLOT_ANY;
+    for (uint32_t i = 0u; i < pool->active_slots && i < GARNET_SDMA_MAX_SLOTS; ++i) {
+        const struct GarnetSdmaSlotState *s = &pool->slots[i];
+        for (uint32_t k = 0u; k < s->inflight_count; ++k) {
+            const uint32_t idx = (s->inflight_head + k) % GARNET_SDMA_SLOT_INFLIGHT_CAP;
+            if (s->inflight_seqs[idx] == raw_seq) return i;
+        }
+    }
+    return GARNET_SDMA_SLOT_ANY;
+}
+
+/* Returns true if raw_seq is still unretired in any slot's in-flight queue. */
+static inline bool garnet_sdma_pool_seq_is_inflight(const struct GarnetSdmaSlotPool *pool,
+                                                    uint64_t raw_seq) {
+    return garnet_sdma_pool_find_inflight_slot(pool, raw_seq) != GARNET_SDMA_SLOT_ANY;
 }
 
 static inline uint32_t garnet_sdma_pool_lease(struct GarnetSdmaSlotPool *pool,
@@ -484,6 +575,7 @@ static inline uint32_t garnet_sdma_pool_lease(struct GarnetSdmaSlotPool *pool,
                                               uint32_t vmid,
                                               uint32_t ring_size_bytes,
                                               uint64_t ring_gpu_va,
+                                              uint64_t wb_gpu_va,
                                               uint32_t mode_flags,
                                               uint32_t preferred_slot,
                                               struct GarnetSdmaUserRingDesc *out_desc) {
@@ -493,8 +585,9 @@ static inline uint32_t garnet_sdma_pool_lease(struct GarnetSdmaSlotPool *pool,
     if (pool->active_slots == 0u) return GARNET_SDMA_ERR_UNSUPP;
     if (session_token == 0ull) return GARNET_SDMA_ERR_NOT_PERM;
     if (!garnet_sdma_vmid_valid_user(vmid)) return GARNET_SDMA_ERR_NOT_PRIV;
+    if (!garnet_sdma_mode_flags_valid(mode_flags)) return GARNET_SDMA_ERR_BAD_ARG;
     if (!garnet_sdma_ring_va_valid(ring_gpu_va, ring_size_bytes)) return GARNET_SDMA_ERR_BAD_ARG;
-    if ((mode_flags & ~GARNET_SDMA_RING_F_MASK) != 0u || mode_flags == 0u) {
+    if (mode_flags == GARNET_SDMA_RING_F_DIRECT_USER && !garnet_sdma_wb_va_valid(wb_gpu_va)) {
         return GARNET_SDMA_ERR_BAD_ARG;
     }
 
@@ -524,6 +617,7 @@ static inline uint32_t garnet_sdma_pool_lease(struct GarnetSdmaSlotPool *pool,
     const uint64_t db_byte = (uint64_t)hw.doorbell_dword * 4ull;
     struct GarnetSdmaUserRingDesc desc;
     desc.ring_gpu_va = ring_gpu_va;
+    desc.wb_gpu_va = wb_gpu_va;
     desc.ring_size_bytes = ring_size_bytes;
     desc.wb_rptr_offset = GARNET_SDMA_WB_RPTR_OFFSET;
     desc.wb_wptr_offset = GARNET_SDMA_WB_WPTR_OFFSET;
@@ -552,8 +646,11 @@ static inline uint32_t garnet_sdma_pool_lease(struct GarnetSdmaSlotPool *pool,
     pool->slots[chosen].vmid = vmid;
     pool->slots[chosen].session_token = session_token;
     pool->slots[chosen].ring_gpu_va = ring_gpu_va;
+    pool->slots[chosen].wb_gpu_va = wb_gpu_va;
     pool->slots[chosen].ring_size_bytes = ring_size_bytes;
     pool->slots[chosen].wptr_dw = 0ull;
+    pool->slots[chosen].inflight_head = 0u;
+    pool->slots[chosen].inflight_count = 0u;
     *out_desc = desc;
     return GARNET_SDMA_OK;
 }
@@ -590,8 +687,11 @@ static inline uint32_t garnet_sdma_pool_release(struct GarnetSdmaSlotPool *pool,
     pool->slots[slot_index].vmid = 0u;
     pool->slots[slot_index].session_token = 0ull;
     pool->slots[slot_index].ring_gpu_va = 0ull;
+    pool->slots[slot_index].wb_gpu_va = 0ull;
     pool->slots[slot_index].ring_size_bytes = 0u;
     pool->slots[slot_index].wptr_dw = 0ull;
+    pool->slots[slot_index].inflight_head = 0u;
+    pool->slots[slot_index].inflight_count = 0u;
     return GARNET_SDMA_OK;
 }
 
@@ -713,6 +813,11 @@ static inline uint32_t garnet_sdma_pkt_gcr_req_vmid(uint32_t out[GARNET_SDMA_PKT
     return GARNET_SDMA_PKT_GCR_REQ_DW;
 }
 
+/* Number of NOP dwords before a 6-DW SDMA_OP_INDIRECT so its tail lands on an 8-DW boundary. */
+static inline uint32_t garnet_sdma_ib_align_nops(uint64_t cur_wptr_dw) {
+    return (uint32_t)((2u - (uint32_t)cur_wptr_dw) & 7u);
+}
+
 static inline uint32_t garnet_sdma_pkt_indirect(uint32_t out[GARNET_SDMA_PKT_INDIRECT_DW],
                                                 uint64_t ib_gpu_va,
                                                 uint32_t ib_dwords,
@@ -720,9 +825,9 @@ static inline uint32_t garnet_sdma_pkt_indirect(uint32_t out[GARNET_SDMA_PKT_IND
     out[0] = GARNET_SDMA_OP_INDIRECT | ((vmid & 0xFu) << 16);
     out[1] = (uint32_t)(ib_gpu_va & 0xFFFFFFE0ull);
     out[2] = (uint32_t)(ib_gpu_va >> 32);
-    out[3] = (ib_dwords > 0u) ? (ib_dwords - 1u) : 0u;
-    out[4] = 0u; /* CSA address lo */
-    out[5] = 0u; /* CSA address hi */
+    out[3] = ib_dwords; /* SDMA v6/v7 exact IB dword count (matches sdma_v7_0_ring_emit_ib). */
+    out[4] = 0u;        /* CSA address lo */
+    out[5] = 0u;        /* CSA address hi */
     return GARNET_SDMA_PKT_INDIRECT_DW;
 }
 

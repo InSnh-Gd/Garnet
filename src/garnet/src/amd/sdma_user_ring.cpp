@@ -188,46 +188,64 @@ kern_return_t SdmaUserRingManager::queryCaps(const DeviceContext &dev,
 }
 
 kern_return_t SdmaUserRingManager::allocSlotBacking(DeviceContext &dev, GMCContext &gmc,
-                                                    uint32_t slotIdx, uint32_t ringBytes,
+                                                    uint32_t slotIdx, uint32_t modeFlags,
+                                                    uint32_t ringBytes,
                                                     uint64_t callerRingGpuVa,
+                                                    uint64_t callerWbGpuVa,
                                                     SdmaSlotRuntime &rt,
-                                                    uint64_t *outRingGpuVa) {
+                                                    uint64_t *outRingGpuVa,
+                                                    uint64_t *outWbGpuVa) {
     (void)slotIdx;
     rt = SdmaSlotRuntime{};
 
-    VRAMAllocation ringAlloc{};
-    bool ownRing = false;
-    uint64_t ringVa = callerRingGpuVa;
-    uint64_t ringOff = 0ull;
-
-    if (callerRingGpuVa == 0ull) {
-        if (!gmc.vram_alloc.is_inited()) return kIOReturnNotReady;
-        if (!gmc.vram_alloc.alloc(ringBytes, kASPageSize, &ringAlloc)) {
-            return kIOReturnNoMemory;
-        }
-        if (ringAlloc.gpu_va < gmc.vram_start ||
-            !bar0_range_ok(dev, ringAlloc.gpu_va - gmc.vram_start, ringBytes)) {
-            gmc.vram_alloc.free(ringAlloc);
+    if (modeFlags == GARNET_SDMA_RING_F_DIRECT_USER) {
+        // Direct user-space queues run with RB_PRIV=0, RB_VMID=user_vmid; both ring
+        // and writeback pages MUST reside in caller's user-VMID address space (never VMID-0).
+        if (!garnet_sdma_ring_va_valid(callerRingGpuVa, ringBytes) ||
+            !garnet_sdma_wb_va_valid(callerWbGpuVa)) {
             return kIOReturnBadArgument;
         }
-        ringVa = ringAlloc.gpu_va;
-        ringOff = ringAlloc.gpu_va - gmc.vram_start;
-        bar0_memset_vram(dev, ringOff, 0u, ringBytes);
-        amdgpu_hdp_flush(dev);
-        ownRing = true;
+        rt.ring_owned_by_kernel = false;
+        rt.wb_bus               = callerWbGpuVa;
+        rt.wb_cpu               = nullptr;
+        rt.ring_size_dwords     = ringBytes / 4u;
+        rt.ring_ptr_mask        = rt.ring_size_dwords - 1u;
+        rt.last_known_rptr_dw   = 0ull;
+        *outRingGpuVa           = callerRingGpuVa;
+        *outWbGpuVa             = callerWbGpuVa;
+        return kIOReturnSuccess;
     }
+
+    if (modeFlags != GARNET_SDMA_RING_F_KERNEL_ASYNC ||
+        callerRingGpuVa != 0ull || callerWbGpuVa != 0ull) {
+        return kIOReturnBadArgument;
+    }
+
+    if (!gmc.vram_alloc.is_inited()) return kIOReturnNotReady;
+    VRAMAllocation ringAlloc{};
+    if (!gmc.vram_alloc.alloc(ringBytes, kASPageSize, &ringAlloc)) {
+        return kIOReturnNoMemory;
+    }
+    if (ringAlloc.gpu_va < gmc.vram_start ||
+        !bar0_range_ok(dev, ringAlloc.gpu_va - gmc.vram_start, ringBytes)) {
+        gmc.vram_alloc.free(ringAlloc);
+        return kIOReturnBadArgument;
+    }
+    const uint64_t ringOff = ringAlloc.gpu_va - gmc.vram_start;
+    bar0_memset_vram(dev, ringOff, 0u, ringBytes);
+    amdgpu_hdp_flush(dev);
 
     SysMem wbMem{};
     kern_return_t r = sysmem_alloc(wbMem, GARNET_SDMA_PAGE_BYTES, kASPageSize);
     if (r != kIOReturnSuccess) {
-        if (ownRing) gmc.vram_alloc.free(ringAlloc);
+        gmc.vram_alloc.free(ringAlloc);
         return r;
     }
     uint64_t wbBus = 0ull;
     r = gmc_bind_existing(dev, gmc, wbMem.bus, wbMem.size, &wbBus);
     if (r != kIOReturnSuccess) {
         sysmem_free(wbMem);
-        if (ownRing) gmc.vram_alloc.free(ringAlloc);
+        gmc.vram_alloc.free(ringAlloc);
         return r;
     }
 
@@ -237,13 +255,14 @@ kern_return_t SdmaUserRingManager::allocSlotBacking(DeviceContext &dev, GMCConte
     rt.ring_vram            = ringAlloc;
     rt.wb_mem               = wbMem;
     rt.ring_vram_off        = ringOff;
-    rt.ring_owned_by_kernel = ownRing;
+    rt.ring_owned_by_kernel = true;
     rt.wb_bus               = wbBus;
     rt.wb_cpu               = wbMem.cpu;
     rt.ring_size_dwords     = ringBytes / 4u;
     rt.ring_ptr_mask        = rt.ring_size_dwords - 1u;
     rt.last_known_rptr_dw   = 0ull;
-    *outRingGpuVa           = ringVa;
+    *outRingGpuVa           = ringAlloc.gpu_va;
+    *outWbGpuVa             = wbBus;
     return kIOReturnSuccess;
 }
 
@@ -267,14 +286,19 @@ kern_return_t SdmaUserRingManager::programSlotHw(const DeviceContext &dev, uint3
     const SdmaSlotRuntime &rt = rt_[slotIdx];
     const GarnetSdmaSlotHw hw = garnet_sdma_slot_hw(slotIdx);
 
+    const bool isKernelAsync = (st.mode_flags == GARNET_SDMA_RING_F_KERNEL_ASYNC);
+    const uint64_t wbBase = isKernelAsync ? rt.wb_bus : st.wb_gpu_va;
+
     SDMAExtQueueConfig cfg{};
     cfg.ring_gpu_va        = st.ring_gpu_va;
     cfg.ring_size_dwords   = rt.ring_size_dwords;
-    cfg.rptr_gpu_addr      = rt.wb_bus + GARNET_SDMA_WB_RPTR_OFFSET;
-    cfg.wptr_poll_gpu_addr = rt.wb_bus + GARNET_SDMA_WB_WPTR_OFFSET;
+    cfg.rptr_gpu_addr      = wbBase + GARNET_SDMA_WB_RPTR_OFFSET;
+    cfg.wptr_poll_gpu_addr = wbBase + GARNET_SDMA_WB_WPTR_OFFSET;
     cfg.doorbell_dword     = hw.doorbell_dword;
-    cfg.vmid               = st.vmid;
-    cfg.privileged         = false; // Always RB_PRIV=0 for user-VMID isolation.
+    // Path (a) KERNEL_ASYNC: privileged VMID-0 ring fetches kernel VRAM/GART & switches to user VMID
+    // via SDMA_OP_INDIRECT. Path (b) DIRECT_USER: unprivileged RB_PRIV=0 locked to user VMID 1..15.
+    cfg.privileged         = isKernelAsync;
+    cfg.vmid               = isKernelAsync ? 0u : st.vmid;
     cfg.enable_ib          = true;
 
     const kern_return_t kr = sdma_ext_queue_program(dev, hw.instance, hw.queue, cfg);
@@ -306,20 +330,16 @@ uint64_t SdmaUserRingManager::readSlotFenceSeq(uint32_t slotIdx) const {
 }
 
 void SdmaUserRingManager::refreshGlobalRetired() {
-    uint64_t maxRet = __atomic_load_n(&globalRetired_, __ATOMIC_RELAXED);
     for (uint32_t i = 0u; i < pool_.active_slots; ++i) {
         if (!pool_.slots[i].leased || !rt_[i].wb_cpu) continue;
         const uint64_t r = readSlotFenceSeq(i);
-        if (r > pool_.slots[i].retired_seq) {
-            pool_.slots[i].retired_seq = r;
-        }
-        if (pool_.slots[i].retired_seq > maxRet) {
-            maxRet = pool_.slots[i].retired_seq;
-        }
+        garnet_sdma_slot_retire_up_to(&pool_.slots[i], r);
     }
+    const uint64_t emitted = __atomic_load_n(&globalEmitted_, __ATOMIC_ACQUIRE);
+    const uint64_t contig = garnet_sdma_pool_contiguous_retired(&pool_, emitted);
     uint64_t cur = __atomic_load_n(&globalRetired_, __ATOMIC_RELAXED);
-    while (maxRet > cur) {
-        if (__atomic_compare_exchange_n(&globalRetired_, &cur, maxRet, true,
+    while (contig > cur) {
+        if (__atomic_compare_exchange_n(&globalRetired_, &cur, contig, true,
                                         __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
             break;
         }
@@ -331,7 +351,8 @@ kern_return_t SdmaUserRingManager::allocUserRing(DeviceContext &dev, GMCContext 
                                                  const garnet_sdma_ring_alloc_in &in,
                                                  garnet_sdma_ring_alloc_out *out) {
     if (!inited_ || !out) return kIOReturnBadArgument;
-    if (in.abi != RDNA4N_ABI_VERSION || in.reserved != 0ull) return kIOReturnBadArgument;
+    if (in.abi != RDNA4N_ABI_VERSION) return kIOReturnBadArgument;
+    if (!garnet_sdma_mode_flags_valid(in.flags)) return kIOReturnBadArgument;
     if (dev.graphicsPowerQuarantined() || pool_.quarantined) return kSdmaKrAborted;
     if (!enterActiveOp()) return pool_.quarantined ? kSdmaKrAborted : kIOReturnNotReady;
 
@@ -344,27 +365,37 @@ kern_return_t SdmaUserRingManager::allocUserRing(DeviceContext &dev, GMCContext 
         rc = kIOReturnNotReady;
     } else if (!garnet_sdma_ring_size_valid(in.ring_size_bytes)) {
         rc = kIOReturnBadArgument;
-    } else if (in.ring_gpu_va != 0ull && !garnet_sdma_ring_va_valid(in.ring_gpu_va, in.ring_size_bytes)) {
+    } else if (in.flags == GARNET_SDMA_RING_F_DIRECT_USER &&
+               (!garnet_sdma_ring_va_valid(in.ring_gpu_va, in.ring_size_bytes) ||
+                !garnet_sdma_wb_va_valid(in.wb_gpu_va))) {
+        rc = kIOReturnBadArgument;
+    } else if (in.flags == GARNET_SDMA_RING_F_KERNEL_ASYNC &&
+               (in.ring_gpu_va != 0ull || in.wb_gpu_va != 0ull)) {
         rc = kIOReturnBadArgument;
     } else {
-        // Pre-validate lease availability using a placeholder aligned VA if kernel allocates VRAM.
-        const uint64_t probeVa = (in.ring_gpu_va != 0ull) ? in.ring_gpu_va : 0x10000ull;
+        // Pre-validate lease availability using placeholder aligned VAs when kernel allocates VMID-0 backing.
+        const uint64_t probeRingVa = (in.flags == GARNET_SDMA_RING_F_DIRECT_USER) ? in.ring_gpu_va : 0x10000ull;
+        const uint64_t probeWbVa   = (in.flags == GARNET_SDMA_RING_F_DIRECT_USER) ? in.wb_gpu_va : 0x20000ull;
         GarnetSdmaUserRingDesc desc{};
         const uint32_t lrc = garnet_sdma_pool_lease(&pool_, sessionToken, vmid,
-                                                    in.ring_size_bytes, probeVa,
+                                                    in.ring_size_bytes, probeRingVa, probeWbVa,
                                                     in.flags, in.preferred_slot, &desc);
         if (lrc != GARNET_SDMA_OK) {
             rc = pure_rc_to_kr(lrc);
         } else {
             uint64_t actualRingVa = 0ull;
+            uint64_t actualWbVa = 0ull;
             SdmaSlotRuntime newRt{};
-            rc = allocSlotBacking(dev, gmc, desc.slot_index, in.ring_size_bytes,
-                                  in.ring_gpu_va, newRt, &actualRingVa);
+            rc = allocSlotBacking(dev, gmc, desc.slot_index, in.flags, in.ring_size_bytes,
+                                  in.ring_gpu_va, in.wb_gpu_va, newRt,
+                                  &actualRingVa, &actualWbVa);
             if (rc != kIOReturnSuccess) {
                 (void)garnet_sdma_pool_release(&pool_, desc.slot_index, sessionToken, true);
             } else {
                 pool_.slots[desc.slot_index].ring_gpu_va = actualRingVa;
+                pool_.slots[desc.slot_index].wb_gpu_va = actualWbVa;
                 desc.ring_gpu_va = actualRingVa;
+                desc.wb_gpu_va = actualWbVa;
                 rt_[desc.slot_index] = newRt;
 
                 rc = programSlotHw(dev, desc.slot_index);
@@ -487,20 +518,23 @@ kern_return_t SdmaUserRingManager::submitAsyncIb(DeviceContext &dev, GMCContext 
             if (slotIdx == GARNET_SDMA_SLOT_ANY) {
                 GarnetSdmaUserRingDesc desc{};
                 const uint32_t lrc = garnet_sdma_pool_lease(&pool_, sessionToken, vmid,
-                                                            kSDMARingDefaultBytes, 0x10000ull,
+                                                            kSDMARingDefaultBytes, 0x10000ull, 0x20000ull,
                                                             GARNET_SDMA_RING_F_KERNEL_ASYNC,
                                                             GARNET_SDMA_SLOT_ANY, &desc);
                 if (lrc != GARNET_SDMA_OK) {
                     rc = pure_rc_to_kr(lrc);
                 } else {
                     uint64_t actualRingVa = 0ull;
+                    uint64_t actualWbVa = 0ull;
                     SdmaSlotRuntime newRt{};
-                    rc = allocSlotBacking(dev, gmc, desc.slot_index, kSDMARingDefaultBytes,
-                                          0ull, newRt, &actualRingVa);
+                    rc = allocSlotBacking(dev, gmc, desc.slot_index, GARNET_SDMA_RING_F_KERNEL_ASYNC,
+                                          kSDMARingDefaultBytes, 0ull, 0ull, newRt,
+                                          &actualRingVa, &actualWbVa);
                     if (rc != kIOReturnSuccess) {
                         (void)garnet_sdma_pool_release(&pool_, desc.slot_index, sessionToken, true);
                     } else {
                         pool_.slots[desc.slot_index].ring_gpu_va = actualRingVa;
+                        pool_.slots[desc.slot_index].wb_gpu_va = actualWbVa;
                         rt_[desc.slot_index] = newRt;
                         rc = programSlotHw(dev, desc.slot_index);
                         if (rc != kIOReturnSuccess) {
@@ -556,101 +590,133 @@ kern_return_t SdmaUserRingManager::submitAsyncIb(DeviceContext &dev, GMCContext 
                 uint32_t pendingMask = 0u;
                 (void)garnet_sdma_eval_deps_ready(&deps, retiredArr, &pendingMask);
 
-                // Count how many GPU-side SDMA_OP_POLL_REGMEM packets will be emitted.
+                // Resolve per-dependency GPU fence addresses; fail closed if any pending
+                // cross-queue dependency has no GPU fence address before touching the ring.
+                uint64_t pollAddr[GARNET_SDMA_MAX_WAIT_DEPS] = {};
                 uint32_t pollCount = 0u;
                 for (uint32_t i = 0u; i < req.num_waits; ++i) {
                     if ((pendingMask & (1u << i)) == 0u) continue;
                     const uint32_t kind = garnet_seq_ring_kind(req.wait_seqnos[i]);
-                    if (kind < GARNET_RING_KIND_COUNT && fenceMap.fence_gpu_addr[kind] != 0ull) {
-                        ++pollCount;
+                    if (kind >= GARNET_RING_KIND_COUNT) {
+                        rc = kIOReturnNotReady;
+                        break;
                     }
-                }
-
-                const bool emitGcr = (req.flags & GARNET_SDMA_SUBMIT_F_GCR_SYNC) != 0u;
-                const uint32_t needDw =
-                    pollCount * GARNET_SDMA_PKT_POLL_REGMEM_DW +
-                    (emitGcr ? GARNET_SDMA_PKT_GCR_REQ_DW : 0u) +
-                    req.num_ibs * GARNET_SDMA_PKT_INDIRECT_DW +
-                    (hasUserFence ? GARNET_SDMA_PKT_FENCE_DW : 0u) +
-                    GARNET_SDMA_PKT_FENCE_DW +
-                    GARNET_SDMA_PKT_TRAP_DW;
-
-                GarnetSdmaSlotState &slot = pool_.slots[slotIdx];
-                SdmaSlotRuntime &rt = rt_[slotIdx];
-                const uint64_t rptrDw = readSlotRptrDwords(slotIdx);
-                rt.last_known_rptr_dw = rptrDw;
-
-                if (!garnet_sdma_ring_can_fit(slot.wptr_dw, rptrDw, rt.ring_size_dwords, needDw)) {
-                    rc = kIOReturnNoSpace;
-                } else {
-                    const GarnetSdmaSlotHw hw = garnet_sdma_slot_hw(slotIdx);
-                    uint64_t wptrDw = slot.wptr_dw;
-                    uint32_t emittedPolls = 0u;
-
-                    // 1. Cross-queue GPU-side waits (zero CPU stall).
-                    for (uint32_t i = 0u; i < req.num_waits; ++i) {
-                        if ((pendingMask & (1u << i)) == 0u) continue;
-                        const uint32_t kind = garnet_seq_ring_kind(req.wait_seqnos[i]);
-                        if (kind >= GARNET_RING_KIND_COUNT || fenceMap.fence_gpu_addr[kind] == 0ull) {
+                    uint64_t addr = 0ull;
+                    if (kind == GARNET_RING_KIND_SDMA) {
+                        const uint64_t waitRaw = garnet_seq_raw(req.wait_seqnos[i]);
+                        const uint32_t depSlot = garnet_sdma_pool_find_inflight_slot(&pool_, waitRaw);
+                        if (depSlot == GARNET_SDMA_SLOT_ANY) {
+                            // Already retired out-of-order on its slot -> no GPU poll needed.
                             continue;
                         }
-                        uint32_t pkt[GARNET_SDMA_PKT_POLL_REGMEM_DW];
-                        const uint32_t refLo = static_cast<uint32_t>(garnet_seq_raw(req.wait_seqnos[i]));
-                        garnet_sdma_pkt_poll_regmem(pkt, fenceMap.fence_gpu_addr[kind],
-                                                    refLo, 0xFFFFFFFFu, 10u, 0xFFFu);
-                        ring_emit_dwords(dev, rt, wptrDw, pkt, GARNET_SDMA_PKT_POLL_REGMEM_DW);
-                        ++emittedPolls;
+                        if (depSlot == slotIdx) {
+                            // Same SDMA hardware queue is strictly FIFO -> no GPU poll needed.
+                            continue;
+                        }
+                        addr = (rt_[depSlot].wb_bus != 0ull)
+                                   ? (rt_[depSlot].wb_bus + GARNET_SDMA_WB_FENCE_OFFSET)
+                                   : fenceMap.fence_gpu_addr[GARNET_RING_KIND_SDMA];
+                    } else {
+                        addr = fenceMap.fence_gpu_addr[kind];
                     }
-
-                    // 2. Optional GL2 WB+INV cache rinse for user VMID.
-                    if (emitGcr) {
-                        uint32_t pkt[GARNET_SDMA_PKT_GCR_REQ_DW];
-                        garnet_sdma_pkt_gcr_req_vmid(pkt, vmid);
-                        ring_emit_dwords(dev, rt, wptrDw, pkt, GARNET_SDMA_PKT_GCR_REQ_DW);
+                    if (addr == 0ull) {
+                        rc = kIOReturnNotReady;
+                        break;
                     }
+                    pollAddr[i] = addr;
+                    ++pollCount;
+                }
 
-                    // 3. User SDMA indirect buffers.
-                    for (uint32_t i = 0u; i < req.num_ibs; ++i) {
-                        uint32_t pkt[GARNET_SDMA_PKT_INDIRECT_DW];
-                        garnet_sdma_pkt_indirect(pkt, ibs[i].va_start, ibs[i].ib_bytes / 4u, vmid);
-                        ring_emit_dwords(dev, rt, wptrDw, pkt, GARNET_SDMA_PKT_INDIRECT_DW);
-                    }
+                if (rc == kIOReturnSuccess) {
+                    const bool emitGcr = (req.flags & GARNET_SDMA_SUBMIT_F_GCR_SYNC) != 0u;
+                    // Account for up to 7 alignment NOPs before each 6-DW SDMA_OP_INDIRECT.
+                    const uint32_t needDw =
+                        pollCount * GARNET_SDMA_PKT_POLL_REGMEM_DW +
+                        (emitGcr ? GARNET_SDMA_PKT_GCR_REQ_DW : 0u) +
+                        req.num_ibs * (7u + GARNET_SDMA_PKT_INDIRECT_DW) +
+                        (hasUserFence ? GARNET_SDMA_PKT_FENCE_DW : 0u) +
+                        GARNET_SDMA_PKT_FENCE_DW +
+                        GARNET_SDMA_PKT_TRAP_DW;
 
-                    // 4. Optional user fence before kernel seqno.
-                    if (hasUserFence) {
-                        uint32_t pkt[GARNET_SDMA_PKT_FENCE_DW];
-                        garnet_sdma_pkt_fence(pkt, fenceMap.user_fence_gpu_va,
-                                              static_cast<uint32_t>(nextRawSeq));
-                        ring_emit_dwords(dev, rt, wptrDw, pkt, GARNET_SDMA_PKT_FENCE_DW);
-                    }
+                    GarnetSdmaSlotState &slot = pool_.slots[slotIdx];
+                    SdmaSlotRuntime &rt = rt_[slotIdx];
+                    const uint64_t rptrDw = readSlotRptrDwords(slotIdx);
+                    rt.last_known_rptr_dw = rptrDw;
 
-                    // 5. Kernel monotonic seqno fence + interrupt trap.
-                    {
-                        uint32_t fpkt[GARNET_SDMA_PKT_FENCE_DW];
-                        garnet_sdma_pkt_fence(fpkt, rt.wb_bus + GARNET_SDMA_WB_FENCE_OFFSET,
-                                              static_cast<uint32_t>(nextRawSeq));
-                        ring_emit_dwords(dev, rt, wptrDw, fpkt, GARNET_SDMA_PKT_FENCE_DW);
+                    if (slot.inflight_count >= GARNET_SDMA_SLOT_INFLIGHT_CAP ||
+                        !garnet_sdma_ring_can_fit(slot.wptr_dw, rptrDw, rt.ring_size_dwords, needDw)) {
+                        rc = kIOReturnNoSpace;
+                    } else {
+                        const GarnetSdmaSlotHw hw = garnet_sdma_slot_hw(slotIdx);
+                        uint64_t wptrDw = slot.wptr_dw;
+                        uint32_t emittedPolls = 0u;
 
-                        uint32_t tpkt[GARNET_SDMA_PKT_TRAP_DW];
-                        garnet_sdma_pkt_trap(tpkt, (slotIdx << 24) | (req.ctx_id & 0xFFFFu));
-                        ring_emit_dwords(dev, rt, wptrDw, tpkt, GARNET_SDMA_PKT_TRAP_DW);
-                    }
+                        // 1. Cross-queue GPU-side waits (zero CPU stall).
+                        for (uint32_t i = 0u; i < req.num_waits; ++i) {
+                            if (pollAddr[i] == 0ull) continue;
+                            uint32_t pkt[GARNET_SDMA_PKT_POLL_REGMEM_DW];
+                            const uint32_t refLo = static_cast<uint32_t>(garnet_seq_raw(req.wait_seqnos[i]));
+                            garnet_sdma_pkt_poll_regmem(pkt, pollAddr[i],
+                                                        refLo, 0xFFFFFFFFu, 10u, 0xFFFu);
+                            ring_emit_dwords(dev, rt, wptrDw, pkt, GARNET_SDMA_PKT_POLL_REGMEM_DW);
+                            ++emittedPolls;
+                        }
 
-                    const uint64_t wptrBytes = wptrDw << 2;
-                    wb_write64(rt.wb_cpu, GARNET_SDMA_WB_WPTR_OFFSET, wptrBytes);
-                    rc = sdma_ext_queue_kick_doorbell(dev, hw.doorbell_dword, wptrBytes);
-                    if (rc == kIOReturnSuccess) {
-                        slot.wptr_dw = wptrDw;
-                        slot.emitted_seq = nextRawSeq;
-                        pool_.next_sdma_seq = nextRawSeq + 1ull;
-                        rt.last_poll_regmem_count = emittedPolls;
-                        __atomic_store_n(&globalEmitted_, nextRawSeq, __ATOMIC_RELEASE);
+                        // 2. Optional GL2 WB+INV cache rinse for user VMID.
+                        if (emitGcr) {
+                            uint32_t pkt[GARNET_SDMA_PKT_GCR_REQ_DW];
+                            garnet_sdma_pkt_gcr_req_vmid(pkt, vmid);
+                            ring_emit_dwords(dev, rt, wptrDw, pkt, GARNET_SDMA_PKT_GCR_REQ_DW);
+                        }
 
-                        memset(out, 0, sizeof(*out));
-                        out->seqno      = garnet_seq_make_sdma(nextRawSeq);
-                        out->wptr_bytes = wptrBytes;
-                        out->slot_index = slotIdx;
-                        out->flags      = (emittedPolls > 0u) ? GARNET_SDMA_SUBMIT_OUT_GPU_WAIT : 0u;
+                        // 3. User SDMA indirect buffers (pad with NOPs so packet tail lands on 8-DW boundary).
+                        static const uint32_t kZeroNops[7] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+                        for (uint32_t i = 0u; i < req.num_ibs; ++i) {
+                            const uint32_t pad = garnet_sdma_ib_align_nops(wptrDw);
+                            if (pad > 0u) {
+                                ring_emit_dwords(dev, rt, wptrDw, kZeroNops, pad);
+                            }
+                            uint32_t pkt[GARNET_SDMA_PKT_INDIRECT_DW];
+                            garnet_sdma_pkt_indirect(pkt, ibs[i].va_start, ibs[i].ib_bytes / 4u, vmid);
+                            ring_emit_dwords(dev, rt, wptrDw, pkt, GARNET_SDMA_PKT_INDIRECT_DW);
+                        }
+
+                        // 4. Optional user fence before kernel seqno.
+                        if (hasUserFence) {
+                            uint32_t pkt[GARNET_SDMA_PKT_FENCE_DW];
+                            garnet_sdma_pkt_fence(pkt, fenceMap.user_fence_gpu_va,
+                                                  static_cast<uint32_t>(nextRawSeq));
+                            ring_emit_dwords(dev, rt, wptrDw, pkt, GARNET_SDMA_PKT_FENCE_DW);
+                        }
+
+                        // 5. Kernel monotonic seqno fence + interrupt trap.
+                        {
+                            uint32_t fpkt[GARNET_SDMA_PKT_FENCE_DW];
+                            garnet_sdma_pkt_fence(fpkt, rt.wb_bus + GARNET_SDMA_WB_FENCE_OFFSET,
+                                                  static_cast<uint32_t>(nextRawSeq));
+                            ring_emit_dwords(dev, rt, wptrDw, fpkt, GARNET_SDMA_PKT_FENCE_DW);
+
+                            uint32_t tpkt[GARNET_SDMA_PKT_TRAP_DW];
+                            garnet_sdma_pkt_trap(tpkt, (slotIdx << 24) | (req.ctx_id & 0xFFFFu));
+                            ring_emit_dwords(dev, rt, wptrDw, tpkt, GARNET_SDMA_PKT_TRAP_DW);
+                        }
+
+                        const uint64_t wptrBytes = wptrDw << 2;
+                        wb_write64(rt.wb_cpu, GARNET_SDMA_WB_WPTR_OFFSET, wptrBytes);
+                        rc = sdma_ext_queue_kick_doorbell(dev, hw.doorbell_dword, wptrBytes);
+                        if (rc == kIOReturnSuccess) {
+                            slot.wptr_dw = wptrDw;
+                            (void)garnet_sdma_slot_record_emit(&slot, nextRawSeq);
+                            pool_.next_sdma_seq = nextRawSeq + 1ull;
+                            rt.last_poll_regmem_count = emittedPolls;
+                            __atomic_store_n(&globalEmitted_, nextRawSeq, __ATOMIC_RELEASE);
+
+                            memset(out, 0, sizeof(*out));
+                            out->seqno      = garnet_seq_make_sdma(nextRawSeq);
+                            out->wptr_bytes = wptrBytes;
+                            out->slot_index = slotIdx;
+                            out->flags      = (emittedPolls > 0u) ? GARNET_SDMA_SUBMIT_OUT_GPU_WAIT : 0u;
+                        }
                     }
                 }
             }
@@ -678,13 +744,16 @@ kern_return_t SdmaUserRingManager::waitSeq(const DeviceContext &dev, uint64_t ta
         const uint64_t ret = __atomic_load_n(&globalRetired_, __ATOMIC_ACQUIRE);
         const uint64_t emit = __atomic_load_n(&globalEmitted_, __ATOMIC_ACQUIRE);
         const bool hung = pool_.quarantined || dev.graphicsPowerQuarantined();
+        const bool done = (targetRaw == 0ull) ||
+                          (targetRaw <= ret) ||
+                          (targetRaw <= emit && !garnet_sdma_pool_seq_is_inflight(&pool_, targetRaw));
         IOLockUnlock(lock_);
 
         if (outRetired) *outRetired = garnet_seq_make_sdma(ret);
         if (outEmitted) *outEmitted = garnet_seq_make_sdma(emit);
 
         if (hung) return kSdmaKrAborted;
-        if (targetRaw == 0ull || targetRaw <= ret) {
+        if (done) {
             *outBusy = false;
             return kIOReturnSuccess;
         }

@@ -52,13 +52,13 @@ inline constexpr kern_return_t kSdmaKrBusy          = static_cast<kern_return_t>
 inline constexpr kern_return_t kSdmaKrAborted       = static_cast<kern_return_t>(GARNET_SDMA_ERR_ABORTED);
 #endif
 
-// GPU-accessible 32-bit fence writeback addresses for cross-queue SDMA_OP_POLL_REGMEM waits.
-// Setting an address to 0 falls back to checking retired_by_ring[] without emitting a GPU poll.
+// GPU-accessible 32-bit VMID-0 fence writeback addresses for cross-queue SDMA_OP_POLL_REGMEM waits.
+// A pending cross-queue dependency whose fence_gpu_addr[kind] == 0 fails closed (kIOReturnNotReady).
 struct CrossQueueFenceMap {
     uint64_t fence_gpu_addr[GARNET_RING_KIND_COUNT];
     uint64_t emitted_by_ring[GARNET_RING_KIND_COUNT];
     uint64_t retired_by_ring[GARNET_RING_KIND_COUNT];
-    uint64_t user_fence_gpu_va; // Optional user fence GPU VA when GARNET_SDMA_SUBMIT_F_HAS_FENCE is set.
+    uint64_t user_fence_gpu_va; // Kernel-mapped VMID-0 GPU address of user fence BO when HAS_FENCE is set.
 };
 
 struct SdmaSlotRuntime {
@@ -129,9 +129,10 @@ private:
     void leaveActiveOp();
 
     kern_return_t allocSlotBacking(DeviceContext &dev, GMCContext &gmc,
-                                   uint32_t slotIdx, uint32_t ringBytes,
-                                   uint64_t callerRingGpuVa, SdmaSlotRuntime &rt,
-                                   uint64_t *outRingGpuVa);
+                                   uint32_t slotIdx, uint32_t modeFlags,
+                                   uint32_t ringBytes, uint64_t callerRingGpuVa,
+                                   uint64_t callerWbGpuVa, SdmaSlotRuntime &rt,
+                                   uint64_t *outRingGpuVa, uint64_t *outWbGpuVa);
     void freeSlotBacking(GMCContext &gmc, SdmaSlotRuntime &rt, bool retainDma);
     kern_return_t programSlotHw(const DeviceContext &dev, uint32_t slotIdx);
     uint64_t readSlotRptrDwords(uint32_t slotIdx) const;
