@@ -186,11 +186,13 @@ VkResult gm_vs_cache_try_bind_shadow(gm_vram_surf_cache_t *vc,
                                      uint64_t *out_seed);
 
 /* Guardrail #4: Background DRAM writeback strictly gated by lastSubmitNs + 50 ms quiescence
- * (unless capture_active or force_dram_sync requires immediate DRAM coherence). */
+ * (unless capture_active or force_dram_sync requires immediate DRAM coherence).
+ * `flush_cb` must return true ONLY when VRAM->DRAM writeback actually completed; a NULL or
+ * false-returning callback never sends DRAM_SYNCED or marks shadow_dram_coherent. */
 uint32_t gm_vs_cache_flush_shadow_idle(gm_vram_surf_cache_t *vc,
                                        uint64_t now_ns,
                                        bool capture_active,
-                                       void (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
+                                       bool (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
                                        void *ctx);
 
 /* Observe write & promote recurring Class 2 WindowServer surfaces with GFX12 DCC format list. */

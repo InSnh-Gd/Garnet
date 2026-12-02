@@ -545,11 +545,13 @@ VkResult gm_vs_cache_try_bind_shadow(gm_vram_surf_cache_t *vc,
 uint32_t gm_vs_cache_flush_shadow_idle(gm_vram_surf_cache_t *vc,
                                        uint64_t now_ns,
                                        bool capture_active,
-                                       void (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
+                                       bool (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
                                        void *ctx) {
-    if (!vc) return 0u;
+    /* Never lie to the kernel with DRAM_SYNCED when no real writeback callback is provided. */
+    if (!vc || !flush_cb) return 0u;
 
     gm_vram_surf_entry_t snaps[GM_VS_CACHE_CAP];
+    bool synced[GM_VS_CACHE_CAP];
     uint32_t snap_count = 0u;
     gm_vs_shadow_ops_t ops_copy;
 
@@ -577,15 +579,20 @@ uint32_t gm_vs_cache_flush_shadow_idle(gm_vram_surf_cache_t *vc,
                 continue;
             }
         }
+        synced[snap_count] = false;
         snaps[snap_count++] = *e;
     }
     gm_mutex_unlock(&vc->surface_mu);
 
     if (snap_count == 0u) return 0u;
 
-    /* Perform DRAM writeback & kernel DRAM_SYNCED notification outside surface_mu. */
+    /* Perform DRAM writeback & kernel DRAM_SYNCED notification outside surface_mu.
+     * Only send DRAM_SYNCED and mark coherent when flush_cb confirms actual writeback. */
+    uint32_t ok_count = 0u;
     for (uint32_t i = 0u; i < snap_count; ++i) {
-        if (flush_cb) flush_cb(ctx, &snaps[i]);
+        if (!flush_cb(ctx, &snaps[i])) continue;
+        synced[i] = true;
+        ok_count++;
         if (ops_copy.shadow_seed) {
             struct garnet_iosurf_shadow_seed_in sync_in;
             struct garnet_iosurf_shadow_seed_out sync_out;
@@ -598,9 +605,12 @@ uint32_t gm_vs_cache_flush_shadow_idle(gm_vram_surf_cache_t *vc,
         }
     }
 
+    if (ok_count == 0u) return 0u;
+
     uint32_t flushed = 0u;
     gm_mutex_lock(&vc->surface_mu);
     for (uint32_t i = 0u; i < snap_count; ++i) {
+        if (!synced[i]) continue;
         for (uint32_t j = 0u; j < GM_VS_CACHE_CAP; ++j) {
             gm_vram_surf_entry_t *e = &vc->entries[j];
             if (e->occupied && e->is_shadow_ro && e->vs_id == snaps[i].vs_id &&

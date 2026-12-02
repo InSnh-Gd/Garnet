@@ -51,6 +51,7 @@ struct TestEnv {
     bool     sawLockHeldInVerify { false };
     bool     sawLockHeldInDrain { false };
     uint32_t verifyCalls { 0u };
+    void   (*onDrainHook)(TestEnv *env) { nullptr };
 
     // Per-(task, hostVa) physical page table for zero-trust ownership verification.
     std::unordered_map<uint64_t, MockPageMapping> mappings;
@@ -79,6 +80,11 @@ struct TestEnv {
         }
         env->drainCalls++;
         env->lastDrainedSeqno = seqno;
+        if (env->onDrainHook) {
+            auto hook = env->onDrainHook;
+            env->onDrainHook = nullptr;
+            hook(env);
+        }
         return env->drainShouldFail ? kIOReturnTimeout : kIOReturnSuccess;
     }
 
@@ -375,6 +381,30 @@ static void test_windowserver_only_enforcement_and_seeds() {
           "WindowServer CONSUMER_WS bind succeeds");
     check(bout.bo_handle != 0u && bout.bo_handle != prodHandle && bout.bo_size == szA,
           "WindowServer gets distinct read-only consumer handle");
+    const uint32_t wsHandle = bout.bo_handle;
+
+    /* Idempotent same-session WS rebind (e.g. per-frame seed update) never leaks consumer_refcnt. */
+    for (int k = 0; k < 5; ++k) {
+        garnet_iosurf_shadow_bind_out reOut{};
+        check(env.mgr.bindShadow(env.dev, env.gmc, ws, cIn, &reOut) == kIOReturnSuccess,
+              "repeated same-session CONSUMER_WS rebind succeeds");
+        check(reOut.bo_handle == wsHandle, "same-session CONSUMER_WS preserves consumer_bo_handle");
+    }
+    const uint32_t slot77 = garnet_shadow_find_by_iosurface(&env.mgr.tableState(), 77u);
+    check(slot77 != GARNET_SHADOW_SLOT_NONE &&
+          env.mgr.tableState().entries[slot77].consumer_refcnt == 1u &&
+          env.mgr.tableState().entries[slot77].consumer_session == ws.session_token,
+          "consumer_refcnt stays pinned at 1 across same-session rebinds");
+
+    /* Conflicting distinct 2nd WindowServer consumer session must be refused (kShadowKrBusy),
+     * never overwriting the active consumer_session token. */
+    ShadowCaller ws2 = makeWsCaller(89ull, 0x8900u);
+    garnet_iosurf_shadow_bind_out conflictOut{};
+    check(env.mgr.bindShadow(env.dev, env.gmc, ws2, cIn, &conflictOut) == kShadowKrBusy,
+          "conflicting 2nd WS consumer session refused with kShadowKrBusy");
+    check(env.mgr.tableState().entries[slot77].consumer_session == ws.session_token &&
+          env.mgr.tableState().entries[slot77].consumer_refcnt == 1u,
+          "original WS consumer_session and refcnt preserved after conflict");
 
     /* WindowServer cannot BUMP producer's seed. */
     sIn.flags = GARNET_SHADOW_SEED_F_BUMP;
@@ -414,10 +444,17 @@ static void test_windowserver_only_enforcement_and_seeds() {
     check(env.mgr.handleSeed(env.dev, appA, sIn, &sOut) == kIOReturnSuccess, "producer BUMP #3 succeeds");
     check(sOut.shadow_seed == 4ull && sOut.dram_coherent == 0u, "BUMP resets dram_coherent to 0");
 
-    /* WindowServer UNBIND detaches consumer without removing producer shadow. */
+    /* WindowServer UNBIND detaches consumer cleanly with a single call, allowing ws2 to bind next. */
     check(env.mgr.bindShadow(env.dev, env.gmc, ws, uIn, &bout) == kIOReturnSuccess,
           "WindowServer consumer UNBIND succeeds");
-    check(env.mgr.activeCount() == 1u, "producer shadow stays active after WS consumer unbind");
+    check(env.mgr.activeCount() == 1u &&
+          env.mgr.tableState().entries[slot77].consumer_refcnt == 0u &&
+          env.mgr.tableState().entries[slot77].consumer_session == 0ull,
+          "producer shadow stays active and consumer state cleanly cleared after single WS unbind");
+    check(env.mgr.bindShadow(env.dev, env.gmc, ws2, cIn, &bout) == kIOReturnSuccess,
+          "2nd WS consumer can bind after 1st WS consumer unbound");
+    check(env.mgr.bindShadow(env.dev, env.gmc, ws2, uIn, &bout) == kIOReturnSuccess,
+          "2nd WS consumer UNBIND succeeds");
 
     /* Producer UNBIND removes shadow and frees VRAM. */
     check(env.mgr.bindShadow(env.dev, env.gmc, appA, uIn, &bout) == kIOReturnSuccess,
@@ -631,6 +668,110 @@ static void test_drain_failure_leaks_bo_safely() {
     env.teardown();
 }
 
+static void test_verifier_concurrency_and_resize_headroom_regressions() {
+    /* 1. Producer resize headroom floor: must NOT dip below 512 MiB during old+new BO overlap. */
+    {
+        TestEnv env;
+        /* 528 MiB pool -> 8 MiB shadow leaves 520 MiB free (>= 512 MiB). */
+        env.setup(/*fullBar=*/true, 528ull << 20);
+        ShadowCaller app = makeAppCaller(70ull, 0x7000u);
+        const uint64_t va8  = 0x100000000ull;
+        const uint64_t va12 = 0x110000000ull;
+        const uint64_t va6  = 0x120000000ull;
+        env.mapRange(app.owning_task, va8,  8ull << 20,  0x10000000ull, 0x10400000ull, 0x107FF000ull);
+        env.mapRange(app.owning_task, va12, 12ull << 20, 0x20000000ull, 0x20600000ull, 0x20BFF000ull);
+        env.mapRange(app.owning_task, va6,  6ull << 20,  0x30000000ull, 0x30300000ull, 0x305FF000ull);
+
+        garnet_iosurf_shadow_bind_out out{};
+        check(env.mgr.bindShadow(env.dev, env.gmc, app,
+                                 makeProdBind(700u, va8, 1920u, 1080u, 7680u, 8ull << 20), &out) == kIOReturnSuccess,
+              "initial 8 MiB shadow succeeds leaving 520 MiB free");
+        const uint32_t origHandle = out.bo_handle;
+
+        /* Resizing to 12 MiB would dip free VRAM to 508 MiB < 512 MiB before old 8 MiB frees -> refused! */
+        check(env.mgr.bindShadow(env.dev, env.gmc, app,
+                                 makeProdBind(700u, va12, 2048u, 1536u, 8192u, 12ull << 20), &out) == kIOReturnNoMemory,
+              "resize dipping below 512 MiB headroom during dual-alloc refused with NoMemory");
+        check(env.gmc.vram_alloc.bytes_free() == (520ull << 20),
+              "failed resize preserved existing 8 MiB shadow and free VRAM");
+
+        /* Resizing to 6 MiB keeps 514 MiB >= 512 MiB during transition -> succeeds! */
+        check(env.mgr.bindShadow(env.dev, env.gmc, app,
+                                 makeProdBind(700u, va6, 1280u, 1024u, 5120u, 6ull << 20), &out) == kIOReturnSuccess,
+              "resize keeping >= 512 MiB headroom during transition succeeds");
+        check(out.bo_handle != origHandle && out.bo_size == (6ull << 20) &&
+              env.gmc.vram_alloc.bytes_free() == (522ull << 20),
+              "successful resize swapped BO and freed old 8 MiB backing");
+        env.teardown();
+    }
+
+    /* 2. Per-session cap (8) re-check after victim-eviction lock drop. */
+    {
+        TestEnv env;
+        env.setup(/*fullBar=*/true, 2ull << 30);
+        ShadowCaller app = makeAppCaller(80ull, 0x8000u);
+        const uint64_t boSz = 4ull << 20;
+        garnet_iosurf_shadow_bind_out out{};
+        for (uint32_t i = 1u; i <= 8u; ++i) {
+            const uint64_t va = 0x100000000ull + (uint64_t)i * 0x1000000ull;
+            const uint64_t pa = 0x10000000ull + (uint64_t)i * 0x1000000ull;
+            env.mapRange(app.owning_task, va, boSz, pa, pa + (2ull << 20), pa + boSz - 4096ull);
+            check(env.mgr.bindShadow(env.dev, env.gmc, app,
+                                     makeProdBind(i, va, 1024u, 1024u, 4096u, boSz), &out) == kIOReturnSuccess,
+                  "cap-race setup bind 1..8 succeeds");
+        }
+        /* During the 9th bind's victim drain (lock dropped), simulate a concurrent same-session
+         * bind sneaking into the vacated 8th slot -> outer bind MUST return kShadowKrBusy! */
+        const uint64_t vaRace = 0x199000000ull;
+        const uint64_t va9    = 0x109000000ull;
+        env.mapRange(app.owning_task, vaRace, boSz, 0x99000000ull, 0x99200000ull, 0x993FF000ull);
+        env.mapRange(app.owning_task, va9,    boSz, 0x19000000ull, 0x19200000ull, 0x193FF000ull);
+        env.onDrainHook = [](TestEnv *e) {
+            ShadowCaller racer = makeAppCaller(80ull, 0x8000u);
+            garnet_iosurf_shadow_bind_out rOut{};
+            const kern_return_t rkr = e->mgr.bindShadow(
+                e->dev, e->gmc, racer,
+                makeProdBind(99u, 0x199000000ull, 1024u, 1024u, 4096u, 4ull << 20), &rOut);
+            check(rkr == kIOReturnSuccess, "concurrent same-session bind filled vacated slot");
+        };
+        check(env.mgr.bindShadow(env.dev, env.gmc, app,
+                                 makeProdBind(9u, va9, 1024u, 1024u, 4096u, boSz), &out) == kShadowKrBusy,
+              "outer 9th bind refused with kShadowKrBusy when cap refilled during lock drop");
+        check(garnet_shadow_session_count(&env.mgr.tableState(), app.session_token) == GARNET_SHADOW_MAX_PER_SESSION,
+              "per-session shadow count never exceeds 8");
+        env.teardown();
+    }
+
+    /* 3. releaseSession() participates in Dekker inFlight_ barrier against s3Quiesce(). */
+    {
+        TestEnv env;
+        env.setup(/*fullBar=*/true, 2ull << 30);
+        ShadowCaller app = makeAppCaller(90ull, 0x9000u);
+        const uint64_t va = 0x100000000ull;
+        const uint64_t boSz = 4ull << 20;
+        env.mapRange(app.owning_task, va, boSz, 0x10000000ull, 0x10200000ull, 0x103FF000ull);
+        garnet_iosurf_shadow_bind_out out{};
+        check(env.mgr.bindShadow(env.dev, env.gmc, app,
+                                 makeProdBind(900u, va, 1024u, 1024u, 4096u, boSz), &out) == kIOReturnSuccess,
+              "bind before releaseSession Dekker check succeeds");
+
+        /* Inside releaseSession's drain callback, s3Quiesce(timeout=0) MUST observe inFlight_ > 0
+         * and return kIOReturnTimeout instead of freeing lock_ / tearing down under active releaseSession. */
+        static bool s3BlockedByRelease = false;
+        s3BlockedByRelease = false;
+        env.onDrainHook = [](TestEnv *e) {
+            const kern_return_t qkr = e->mgr.s3Quiesce(e->dev, e->gmc, 0u);
+            s3BlockedByRelease = (qkr == kIOReturnTimeout);
+        };
+        env.mgr.releaseSession(env.gmc, app.session_token);
+        check(s3BlockedByRelease, "s3Quiesce observed releaseSession inFlight_ Dekker barrier");
+        /* After releaseSession exits, inFlight_ == 0 and s3Quiesce completes cleanly. */
+        check(env.mgr.s3Quiesce(env.dev, env.gmc, 0u) == kIOReturnSuccess,
+              "s3Quiesce succeeds immediately after releaseSession completes");
+        env.teardown();
+    }
+}
+
 int main() {
     test_abi_contract_and_pure_helpers();
     test_zero_trust_page_ownership_and_validation();
@@ -639,6 +780,7 @@ int main() {
     test_lru_bounds_per_session_and_global();
     test_s3_quiesce_resume_and_hang_quarantine();
     test_drain_failure_leaks_bo_safely();
+    test_verifier_concurrency_and_resize_headroom_regressions();
 
     std::printf("iosurface_shadow_test: %d checks, %d failures\n", gChecks, gFailures);
     return gFailures == 0 ? 0 : 1;

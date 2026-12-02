@@ -26,6 +26,19 @@ static void on_vs_flush(void *ctx, const gm_vram_surf_entry_t *e) {
     fc->last_sid = e->iosurface_id;
 }
 
+static bool on_vs_shadow_flush_ok(void *ctx, const gm_vram_surf_entry_t *e) {
+    flush_ctx_t *fc = (flush_ctx_t *)ctx;
+    fc->flushed_count++;
+    fc->last_sid = e->iosurface_id;
+    return true;
+}
+
+static bool on_vs_shadow_flush_noop(void *ctx, const gm_vram_surf_entry_t *e) {
+    (void)ctx;
+    (void)e;
+    return false;
+}
+
 static void test_ws_vram_surface_cache_and_dcc(void) {
     mock_vk_state_t mock;
     mock_vk_init(&mock);
@@ -375,12 +388,21 @@ static void test_ws_shadow_consumer_quiescence_and_capture(void) {
     gm_vs_cache_note_submit(&vc, 140000000ull);
     flush_ctx_t fc = { 0 };
     assert(gm_vs_cache_flush_shadow_idle(&vc, 140000000ull + 49999999ull,
-                                         false, on_vs_flush, &fc) == 0u);
+                                         false, on_vs_shadow_flush_ok, &fc) == 0u);
     assert(fc.flushed_count == 0u && vc.shadow_quiesce_deferrals >= 1u && sctx.dram_sync_calls == 0u);
 
-    /* Once lastSubmitNs + 50 ms elapses, background DRAM flush runs and signals DRAM_SYNCED. */
+    /* Honest coherence guard: NULL or false-returning no-op flush_cb NEVER sends DRAM_SYNCED
+     * or falsely marks shadow_dram_coherent = true. */
     assert(gm_vs_cache_flush_shadow_idle(&vc, 140000000ull + GM_VS_IDLE_FLUSH_NS,
-                                         false, on_vs_flush, &fc) == 1u);
+                                         false, NULL, NULL) == 0u);
+    assert(sctx.dram_sync_calls == 0u && sctx.dram_coherent == 0u);
+    assert(gm_vs_cache_flush_shadow_idle(&vc, 140000000ull + GM_VS_IDLE_FLUSH_NS,
+                                         false, on_vs_shadow_flush_noop, &fc) == 0u);
+    assert(fc.flushed_count == 0u && sctx.dram_sync_calls == 0u && sctx.dram_coherent == 0u);
+
+    /* Once lastSubmitNs + 50 ms elapses and real writeback succeeds, DRAM_SYNCED is signaled. */
+    assert(gm_vs_cache_flush_shadow_idle(&vc, 140000000ull + GM_VS_IDLE_FLUSH_NS,
+                                         false, on_vs_shadow_flush_ok, &fc) == 1u);
     assert(fc.flushed_count == 1u && fc.last_sid == 501u && sctx.dram_sync_calls == 1u &&
            sctx.dram_coherent == 1u);
 
@@ -392,7 +414,7 @@ static void test_ws_shadow_consumer_quiescence_and_capture(void) {
                                        "WindowServerComposite", 251000000ull,
                                        &img, &vs_id, &seed) == VK_SUCCESS);
     gm_vs_cache_note_submit(&vc, 252000000ull);
-    assert(gm_vs_cache_flush_shadow_idle(&vc, 253000000ull, true, on_vs_flush, &fc) == 1u);
+    assert(gm_vs_cache_flush_shadow_idle(&vc, 253000000ull, true, on_vs_shadow_flush_ok, &fc) == 1u);
     assert(fc.flushed_count == 2u && sctx.dram_sync_calls == 2u);
 
     /* Capture caller trying to bind shadow is immediately excluded & unbound -> DRAM IOSurface path. */

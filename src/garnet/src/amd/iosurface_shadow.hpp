@@ -43,14 +43,18 @@ namespace iosurf_shadow {
 
 #ifdef KERNEL
 using ShadowTask = task_t;
-inline constexpr kern_return_t kShadowKrNotPermitted = kIOReturnNotPermitted;
-inline constexpr kern_return_t kShadowKrAborted      = kIOReturnAborted;
-inline constexpr kern_return_t kShadowKrBusy         = kIOReturnBusy;
+inline constexpr kern_return_t kShadowKrNoResources   = kIOReturnNoResources;
+inline constexpr kern_return_t kShadowKrNotPrivileged = kIOReturnNotPrivileged;
+inline constexpr kern_return_t kShadowKrNotPermitted  = kIOReturnNotPermitted;
+inline constexpr kern_return_t kShadowKrAborted       = kIOReturnAborted;
+inline constexpr kern_return_t kShadowKrBusy          = kIOReturnBusy;
 #else
 using ShadowTask = void *;
-inline constexpr kern_return_t kShadowKrNotPermitted = static_cast<kern_return_t>(GARNET_SHADOW_ERR_NOT_PERM);
-inline constexpr kern_return_t kShadowKrAborted      = static_cast<kern_return_t>(GARNET_SHADOW_ERR_ABORTED);
-inline constexpr kern_return_t kShadowKrBusy         = static_cast<kern_return_t>(GARNET_SHADOW_ERR_BUSY);
+inline constexpr kern_return_t kShadowKrNoResources   = static_cast<kern_return_t>(GARNET_SHADOW_ERR_NO_RES);
+inline constexpr kern_return_t kShadowKrNotPrivileged = static_cast<kern_return_t>(GARNET_SHADOW_ERR_NOT_PRIV);
+inline constexpr kern_return_t kShadowKrNotPermitted  = static_cast<kern_return_t>(GARNET_SHADOW_ERR_NOT_PERM);
+inline constexpr kern_return_t kShadowKrAborted       = static_cast<kern_return_t>(GARNET_SHADOW_ERR_ABORTED);
+inline constexpr kern_return_t kShadowKrBusy          = static_cast<kern_return_t>(GARNET_SHADOW_ERR_BUSY);
 #endif
 
 // Caller identity & route context supplied by GarnetNativeClient.

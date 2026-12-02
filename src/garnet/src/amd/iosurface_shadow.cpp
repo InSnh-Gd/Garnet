@@ -25,9 +25,9 @@ inline kern_return_t pure_rc_to_kr(uint32_t rc) {
     switch (rc) {
     case GARNET_SHADOW_OK:            return kIOReturnSuccess;
     case GARNET_SHADOW_ERR_NO_MEMORY: return kIOReturnNoMemory;
-    case GARNET_SHADOW_ERR_NO_RES:    return kIOReturnNoResources;
+    case GARNET_SHADOW_ERR_NO_RES:    return kShadowKrNoResources;
     case GARNET_SHADOW_ERR_NO_SPACE:  return kIOReturnNoSpace;
-    case GARNET_SHADOW_ERR_NOT_PRIV:  return kIOReturnNotPrivileged;
+    case GARNET_SHADOW_ERR_NOT_PRIV:  return kShadowKrNotPrivileged;
     case GARNET_SHADOW_ERR_BAD_ARG:   return kIOReturnBadArgument;
     case GARNET_SHADOW_ERR_UNSUPP:    return kIOReturnUnsupported;
     case GARNET_SHADOW_ERR_BUSY:      return kShadowKrBusy;
@@ -44,6 +44,8 @@ inline kern_return_t pure_rc_to_kr(uint32_t rc) {
 inline uint32_t kr_to_pure_rc(kern_return_t kr) {
     if (kr == kIOReturnSuccess)       return GARNET_SHADOW_OK;
     if (kr == kIOReturnNoMemory)      return GARNET_SHADOW_ERR_NO_MEMORY;
+    if (kr == kShadowKrNoResources)   return GARNET_SHADOW_ERR_NO_RES;
+    if (kr == kShadowKrNotPrivileged) return GARNET_SHADOW_ERR_NOT_PRIV;
     if (kr == kIOReturnBadArgument)   return GARNET_SHADOW_ERR_BAD_ARG;
     if (kr == kIOReturnUnsupported)   return GARNET_SHADOW_ERR_UNSUPP;
     if (kr == kShadowKrNotPermitted)  return GARNET_SHADOW_ERR_NOT_PERM;
@@ -420,19 +422,26 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
                 rc = kIOReturnNotFound;
             } else {
                 GarnetShadowEntry &e = table_.entries[idx];
-                if (e.consumer_bo_handle == 0u) {
-                    e.consumer_bo_handle = garnet_shadow_alloc_handle(&table_);
-                }
-                e.consumer_session = caller.session_token;
-                e.consumer_refcnt++;
-                e.lru_tick = ++table_.lru_clock;
+                if (e.consumer_refcnt > 0u && e.consumer_session != caller.session_token) {
+                    // Do not overwrite an active consumer's session token.
+                    rc = kShadowKrBusy;
+                } else {
+                    if (e.consumer_bo_handle == 0u) {
+                        e.consumer_bo_handle = garnet_shadow_alloc_handle(&table_);
+                    }
+                    // Idempotent same-session rebind: keep consumer_refcnt == 1 so per-frame
+                    // shadow_seed updates never leak consumer references.
+                    e.consumer_session = caller.session_token;
+                    e.consumer_refcnt  = 1u;
+                    e.lru_tick = ++table_.lru_clock;
 
-                out->bo_handle   = e.consumer_bo_handle;
-                out->status      = GARNET_SHADOW_OK;
-                out->shadow_seed = e.shadow_seed;
-                out->bo_size     = e.bo_size;
-                out->reserved    = 0ull;
-                rc = kIOReturnSuccess;
+                    out->bo_handle   = e.consumer_bo_handle;
+                    out->status      = GARNET_SHADOW_OK;
+                    out->shadow_seed = e.shadow_seed;
+                    out->bo_size     = e.bo_size;
+                    out->reserved    = 0ull;
+                    rc = kIOReturnSuccess;
+                }
             }
         }
     } else if (in.flags == GARNET_SHADOW_F_UNBIND) {
@@ -491,9 +500,11 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
                     rc = kIOReturnSuccess;
                 }
             } else {
-                // Same session resized the IOSurface: check Full-BAR & headroom before replacing.
+                // Same session resized the IOSurface: require full 512 MiB headroom BEFORE
+                // allocating the replacement BO (reclaimable_bytes = 0) so free VRAM never
+                // dips below the 512 MiB floor while old + new BOs coexist prior to drain.
                 const uint32_t adm = garnet_shadow_check_admission(
-                    &table_, freeVramBytes(gmc), boSize, e.bo_size);
+                    &table_, freeVramBytes(gmc), boSize, 0ull);
                 if (adm != GARNET_SHADOW_OK) {
                     if (adm == GARNET_SHADOW_ERR_NO_MEMORY) table_.total_refusals_headroom++;
                     rc = pure_rc_to_kr(adm);
@@ -571,12 +582,14 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
                     detachedCount = 0u;
                     lock_acquire(lock_, &lockHeldDiag_);
 
-                    // Re-check state after lock drop.
+                    // Re-check state, per-session/global caps, and headroom after lock drop.
                     if (table_.quarantined) {
                         rc = kShadowKrAborted;
                     } else if (table_.s3_quiesced) {
                         rc = kIOReturnNotReady;
-                    } else if (garnet_shadow_find_by_iosurface(&table_, in.iosurface_id) != GARNET_SHADOW_SLOT_NONE) {
+                    } else if (garnet_shadow_find_by_iosurface(&table_, in.iosurface_id) != GARNET_SHADOW_SLOT_NONE ||
+                               garnet_shadow_session_count(&table_, caller.session_token) >= GARNET_SHADOW_MAX_PER_SESSION ||
+                               table_.active_count >= GARNET_SHADOW_MAX_GLOBAL) {
                         rc = kShadowKrBusy;
                     } else {
                         const uint32_t postAdm = garnet_shadow_check_admission(
@@ -591,7 +604,7 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
                 if (rc == kIOReturnSuccess) {
                     const uint32_t slot = garnet_shadow_find_free_slot(&table_);
                     if (slot == GARNET_SHADOW_SLOT_NONE) {
-                        rc = kIOReturnNoResources;
+                        rc = kShadowKrNoResources;
                     } else {
                         VRAMAllocation newVram{};
                         bool newHi = false;
@@ -757,7 +770,11 @@ kern_return_t IosurfaceShadowManager::handleSeed(const DeviceContext &dev,
 }
 
 void IosurfaceShadowManager::releaseSession(GMCContext &gmc, uint64_t sessionToken) {
-    if (!inited_ || !lock_ || sessionToken == 0ull) return;
+    if (!inited_ || sessionToken == 0ull) return;
+    // Participate in the Dekker quiesce barrier so s3Quiesce() / shutdown() wait
+    // for active session teardown before tearing down GMC or freeing lock_.
+    // If quiescing_ is already latched, s3Quiesce()/quarantineOnHang() owns cleanup.
+    if (!enterActiveOp()) return;
 
     DetachedBacking detached[GARNET_SHADOW_MAX_GLOBAL] {};
     uint32_t detachedCount = 0u;
@@ -788,6 +805,7 @@ void IosurfaceShadowManager::releaseSession(GMCContext &gmc, uint64_t sessionTok
     if (detachedCount > 0u) {
         drainAndFreeDetached(gmc, detached, detachedCount);
     }
+    leaveActiveOp();
 }
 
 void IosurfaceShadowManager::quarantineOnHang() {

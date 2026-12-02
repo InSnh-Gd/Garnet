@@ -79,7 +79,8 @@ static int gm_shadow_io_seed(void *ctx,
     kern_return_t kr = IOConnectCallStructMethod(conn, RDNA4N_SEL_IOSURF_SHADOW_SEED,
                                                  in, sizeof(*in), out, &outSz);
     pthread_mutex_unlock(&g_shadowIoMu);
-    return (kr == KERN_SUCCESS && outSz == sizeof(*out)) ? 0 : (int)kr;
+    if (kr != KERN_SUCCESS) return (int)kr;
+    return (outSz == sizeof(*out)) ? 0 : (int)kIOReturnIPCError;
 }
 
 static int gm_shadow_io_bind(void *ctx,
@@ -97,7 +98,8 @@ static int gm_shadow_io_bind(void *ctx,
     kern_return_t kr = IOConnectCallStructMethod(conn, RDNA4N_SEL_IOSURF_SHADOW_BIND,
                                                  in, sizeof(*in), out, &outSz);
     pthread_mutex_unlock(&g_shadowIoMu);
-    return (kr == KERN_SUCCESS && outSz == sizeof(*out)) ? 0 : (int)kr;
+    if (kr != KERN_SUCCESS) return (int)kr;
+    return (outSz == sizeof(*out)) ? 0 : (int)kIOReturnIPCError;
 }
 
 static VkResult gm_shadow_import_bo(void *ctx,
@@ -248,6 +250,14 @@ static void gm_surface_flush_cb(void *ctx, const gm_vram_surf_entry_t *e) {
     (void)e;
 }
 
+/* Honest shadow writeback callback: returns false when no GPU->DRAM copy was executed
+ * so gm_vs_cache_flush_shadow_idle() never falsely reports DRAM_SYNCED to the kernel. */
+static bool gm_surface_shadow_flush_cb(void *ctx, const gm_vram_surf_entry_t *e) {
+    (void)ctx;
+    (void)e;
+    return false;
+}
+
 static void gm_surface_attach_opt_img(RDNA4Texture *tex, VkImage optImg, uint64_t vsId) {
     tex->_vsId = vsId;
     if (optImg == VK_NULL_HANDLE) return;
@@ -279,17 +289,23 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
     pthread_once(&g_surfOnce, gm_surface_init_once);
 
     const uint64_t nowNs = rdna4_now();
+    VkImage optImg = VK_NULL_HANDLE;
+    uint64_t vsId = 0ull;
+
     if (gm_vs_caller_is_capture(callerSym)) {
-        /* Guardrail #4: Capture/SCStream callers force immediate DRAM coherence & DRAM fallback. */
+        /* Guardrail #4: Evict & UNBIND any cached read-only shadow for this IOSurface
+         * before falling back to the DRAM IOSurface path for capture/SCStream callers. */
+        uint64_t unusedSeed = 0ull;
+        (void)gm_vs_cache_try_bind_shadow(&g_vsCache, tex->_iosId,
+                                          (uint32_t)tex->_w, (uint32_t)tex->_h,
+                                          (uint32_t)tex->_pf, callerSym, nowNs,
+                                          &optImg, &vsId, &unusedSeed);
         if (g_vsCache.shadow_consumer_enabled) {
             (void)gm_vs_cache_flush_shadow_idle(&g_vsCache, nowNs, true,
-                                                gm_surface_flush_cb, NULL);
+                                                gm_surface_shadow_flush_cb, NULL);
         }
         return NO;
     }
-
-    VkImage optImg = VK_NULL_HANDLE;
-    uint64_t vsId = 0ull;
 
     /* Opt-in Tier 2 WindowServer read-only VRAM shadow path (default OFF unless enabled). */
     if (g_vsCache.shadow_consumer_enabled && !g_vsCache.shadow_force_dram_sync) {
@@ -326,7 +342,7 @@ GARNET_INTERNAL void rdna4_vs_wait_flush_done(uint64_t vsId) {
     const uint64_t nowNs = rdna4_now();
     /* Guardrail #4: Respect live lastSubmitNs + 50 ms quiescence for background shadow flush. */
     (void)gm_vs_cache_flush_shadow_idle(&g_vsCache, nowNs, false,
-                                        gm_surface_flush_cb, NULL);
+                                        gm_surface_shadow_flush_cb, NULL);
     (void)gm_vs_cache_flush_idle(&g_vsCache, nowNs + GM_VS_IDLE_FLUSH_NS,
                                  gm_surface_flush_cb, NULL);
 }
