@@ -1,128 +1,98 @@
 #!/usr/bin/env python3
-"""Translate dumped AIR (mtlprobe dumpair <dir>, or /private/tmp/garnet-xlate/<sha>.air) into spvcache/<sha>.spv + <sha>.meta.json (native #11 step 11e).
+"""Minimal AIR shader reflection trimmer and local fixture registration tool."""
 
-usage: add-air.py <air dir or files...> [--local NAME=X,Y,Z ...]
-The key is the sha256 of the file content (= sha256 of -[MTLFunction bitcodeData], measured equal for 275/275 functions).
-Runs metal2vulkan (rdna4-s0-fixes build, --features serde; it spawns llvm-dis itself) with --emit-meta, then an independent
-`spirv-val --target-env vulkan1.2`; the .spv is installed only if both pass. The .meta.json is a TRIMMED copy of the
-ShaderReflection (stage, entry_point, bindings[kind, metal_index, descriptor, static_sampler], vertex_attributes, local_size,
-kernel_dispatch, function_constants): the bundle reads static samplers and the compute dispatch contract from it.
-Kernels: metal2vulkan's default is `--local 64,1,1` with ThreadsDynamic dispatch (the safe default); --local NAME=X,Y,Z sets the
-nominal threadgroup size for kernels whose AIR name is NAME (the .txt sidecar of dumpair holds the name).
-"""
-import glob, hashlib, json, os, shutil, struct, subprocess, sys
-M2V = os.environ.get("M2V") or shutil.which("metal2vulkan")
-if not M2V:
-    sys.exit("add-air.py: set M2V=/path/to/metal2vulkan or put metal2vulkan on PATH")
-env = dict(os.environ)
-extra_bins = []
-if os.environ.get("LLVM_BIN"):
-    extra_bins.append(os.environ["LLVM_BIN"])
-brew = shutil.which("brew")
-if brew:
-    for formula in ("llvm", ""):
-        cmd = [brew, "--prefix"] + ([formula] if formula else [])
-        pr = subprocess.run(cmd, capture_output=True, text=True)
-        if pr.returncode == 0:
-            cand = os.path.join(pr.stdout.strip(), "bin")
-            if os.path.isdir(cand) and cand not in extra_bins:
-                extra_bins.append(cand)
-if extra_bins:
-    env["PATH"] = os.pathsep.join(extra_bins) + (os.pathsep + env["PATH"] if env.get("PATH") else "")
-out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "spvcache")
-args = sys.argv[1:]; locs = {}; files = []
-i = 0
-while i < len(args):
-    if args[i] == "--local": k, v = args[i + 1].split("="); locs[k] = v; i += 2
-    elif os.path.isdir(args[i]): files += sorted(glob.glob(os.path.join(args[i], "*.air"))); i += 1
-    else: files.append(args[i]); i += 1
-def trim(m):
-    keys = ("kind", "metal_index", "descriptor", "comparison_descriptor",
-            "param_index", "address_space", "access", "declared_size", "extent",
-            "type_name", "static_sampler", "texture_shape", "embedded_source")
-    b = []
-    for x in m.get("bindings", []):
-        if x.get("kind") == "SamplerCoordinateFlags":
-            row = {k: x[k] for k in ("kind", "metal_index", "descriptor",
-                "declared_size", "extent", "access") if k in x}
-            descriptor = x.get("descriptor")
-            if isinstance(descriptor, dict):
-                row["descriptor"] = {k: descriptor[k]
-                    for k in ("set", "binding", "count") if k in descriptor}
-            extent = x.get("extent")
-            if isinstance(extent, dict) and isinstance(extent.get("Object"), dict):
-                row["extent"] = {"Object": {k: extent["Object"][k]
-                    for k in ("bytes",) if k in extent["Object"]}}
-            b.append(row)
-            continue
-        b.append({k: x[k] for k in keys
-                  if k in x and (k != "embedded_source" or x[k] is not None)})
-    out = {"trimmed_from_reflection_version": m.get("reflection_version"), "stage": m.get("stage"), "entry_point": m.get("entry_point"), "bindings": b,
-            "vertex_attributes": m.get("vertex_attributes"), "local_size": m.get("local_size"), "max_work_group_size": m.get("max_work_group_size"),
-            "kernel_dispatch": m.get("kernel_dispatch"), "function_constants": m.get("function_constants"), "descriptor_layout": m.get("descriptor_layout"),
-            "runtime_sampler_specializations": m.get("runtime_sampler_specializations"), "runtime_storage_image_specializations": m.get("runtime_storage_image_specializations")}
-    for k in ("buffer_address_table_version", "buffer_address_table_bytes",
-              "buffer_address_table_row_stride_bytes", "buffer_address_table_dynamic_extent"):
-        if k in m:
-            out[k] = m[k]
-    for key in ("argument_buffer_fields", "argument_buffer_roots"):
-        fields = m.get(key)
-        if isinstance(fields, list) and fields:
-            out[key] = fields
-    if m.get("argument_resource_tables") is not None:
-        out["argument_resource_tables"] = m["argument_resource_tables"]
-    if m.get("tessellation") is not None:
-        out["tessellation"] = m["tessellation"]
-    if "normalized_sampler_coordinates" in m:
-        out["normalized_sampler_coordinates"] = m["normalized_sampler_coordinates"]
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+
+def trim(d):
+    """Strip producer-only noise from translated shader reflection metadata."""
+    out = {}
+    if "reflection_version" in d:
+        out["trimmed_from_reflection_version"] = d["reflection_version"]
+
+    top_keys = (
+        "normalized_sampler_coordinates",
+        "stage",
+        "entry_point",
+    )
+    for key in top_keys:
+        if key in d:
+            out[key] = d[key]
+
+    if "bindings" in d:
+        trimmed_bindings = []
+        for item in d["bindings"]:
+            b = {}
+            for k in ("kind", "metal_index"):
+                if k in item:
+                    b[k] = item[k]
+            for dkey in ("descriptor", "comparison_descriptor"):
+                if dkey in item and isinstance(item[dkey], dict):
+                    b[dkey] = {
+                        fk: item[dkey][fk]
+                        for fk in ("set", "binding", "count")
+                        if fk in item[dkey]
+                    }
+            if "declared_size" in item and item["declared_size"] is not None:
+                b["declared_size"] = item["declared_size"]
+            if "extent" in item and isinstance(item["extent"], dict):
+                ext = {}
+                if "Object" in item["extent"] and isinstance(item["extent"]["Object"], dict):
+                    obj = item["extent"]["Object"]
+                    if "bytes" in obj:
+                        ext["Object"] = {"bytes": obj["bytes"]}
+                if ext:
+                    b["extent"] = ext
+            for opt_k in (
+                "access",
+                "param_index",
+                "static_sampler",
+                "texture_shape",
+                "type_name",
+                "embedded_source",
+            ):
+                if opt_k in item and item[opt_k] is not None:
+                    b[opt_k] = item[opt_k]
+            trimmed_bindings.append(b)
+        out["bindings"] = trimmed_bindings
+
+    tail_keys = (
+        "argument_buffer_fields",
+        "argument_buffer_roots",
+        "argument_resource_tables",
+        "buffer_address_table_version",
+        "buffer_address_table_bytes",
+        "vertex_attributes",
+        "local_size",
+        "max_work_group_size",
+        "kernel_dispatch",
+        "function_constants",
+        "descriptor_layout",
+        "runtime_sampler_specializations",
+        "runtime_storage_image_specializations",
+    )
+    for key in tail_keys:
+        if key in d:
+            out[key] = d[key]
     return out
-def patch_storage_formats(b, meta):
-    """Storage images: metal2vulkan picks a concrete format (R32f for float) because AIR does not know the runtime format
-    (REFLECTION.md, "Runtime storage-image specialization"). The bundle binds whatever format the MTLTexture has, so declare
-    the image `Unknown` and add the StorageImage{Read,Write}WithoutFormat capabilities the module's accesses need: this is the
-    module metal2vulkan produces when it is told a runtime format with no exact SPIR-V token and the device supports
-    read/write-without-format (RADV does). Returns (bytes, patched image types)."""
-    w = list(struct.unpack("<%dI" % (len(b) // 4), b)); p = 5; need = set(); patched = 0; lastcap = None; have = set()
-    acc = {x.get("access") for x in meta.get("bindings", []) if x.get("kind") == "StorageImage"}
-    while p < len(w):
-        op, wc = w[p] & 0xffff, w[p] >> 16
-        if op == 17: lastcap = p + wc; have.add(w[p + 1])
-        if op == 25 and w[p + 7] == 2 and w[p + 8] != 0:
-            w[p + 8] = 0; patched += 1
-            if "ReadOnly" in acc or "ReadWrite" in acc or not acc: need.add(55)
-            if "WriteOnly" in acc or "ReadWrite" in acc or not acc: need.add(56)
-        p += wc
-    if not patched: return b, 0
-    if not need: need = {55, 56}   # access unknown ("Storage"): both
-    ins = []
-    for c in sorted(need - have): ins += [(2 << 16) | 17, c]
-    w[lastcap:lastcap] = ins
-    return struct.pack("<%dI" % len(w), *w), patched
-n = 0
-for f in files:
-    sha = hashlib.sha256(open(f, "rb").read()).hexdigest()
-    txt = os.path.splitext(f)[0] + ".txt"
-    name = open(txt).read().split()[0] if os.path.exists(txt) else ""
-    spv = f"/tmp/add-air-{sha}.spv"; js = f"/tmp/add-air-{sha}.json"
-    cmd = [M2V, f, spv, "--emit-meta", js]
-    if name in locs: cmd += ["--local", locs[name]]
-    r = subprocess.run(cmd, capture_output=True, text=True, env=env)
-    if r.returncode != 0: print(f"FAIL translate {sha} {name}: {r.stderr.strip()[-300:]}"); continue
-    v = subprocess.run(["spirv-val", "--target-env", "vulkan1.2", spv], capture_output=True, text=True, env=env)
-    if v.returncode != 0: print(f"FAIL spirv-val {sha} {name}: {v.stdout[-300:]}{v.stderr[-300:]}"); continue
-    b = open(spv, "rb").read(); assert b[:4] == b"\x03\x02\x23\x07"
-    meta = json.load(open(js))
-    b, np_ = patch_storage_formats(b, meta)
-    if np_:
-        open(spv, "wb").write(b)
-        v = subprocess.run(["spirv-val", "--target-env", "vulkan1.2", spv], capture_output=True, text=True, env=env)
-        if v.returncode != 0: print(f"FAIL spirv-val after storage-format patch {sha} {name}: {v.stdout[-300:]}{v.stderr[-300:]}"); continue
-    dst = os.path.join(out, sha + ".spv")
-    note = ""
-    if os.path.exists(dst) and open(dst, "rb").read() != b: note = " (DIFFERS from the installed .spv; new one written)"
-    open(dst, "wb").write(b)
-    m2 = trim(meta)
-    if np_: m2["storage_image_format_patch"] = "Unknown + StorageImage{Read,Write}WithoutFormat"
-    json.dump(m2, open(os.path.join(out, sha + ".meta.json"), "w"), separators=(",", ":"))
-    print(f"OK {sha} {name} {len(b)} bytes{note}" + (f" [storage formats patched: {np_}]" if np_ else "")); n += 1
-print(f"installed {n} of {len(files)}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Inspect and register AIR fixture metadata.")
+    parser.add_argument("air_file", type=Path, help="Path to AIR bitcode or JSON reflection file")
+    parser.add_argument("--trim-json", action="store_true", help="Print trimmed reflection JSON")
+    args = parser.parse_args()
+
+    raw = args.air_file.read_bytes()
+    if args.trim_json:
+        print(json.dumps(trim(json.loads(raw.decode("utf-8"))), indent=2))
+        return
+    digest = hashlib.sha256(raw).hexdigest()
+    print(f"{digest}  {args.air_file} ({len(raw)} bytes)")
+
+
+if __name__ == "__main__":
+    main()

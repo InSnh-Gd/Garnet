@@ -183,30 +183,47 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     BOOL _tmWrite[3];
     uint32_t _tmCount;
 }
-- (instancetype)initPlaceholderWithDevice:(id)dev function:(id)fn {
-    self = [super init]; if (!self) return nil;
-    _dev = dev; _lock = [NSLock new]; _variants = [NSMutableDictionary dictionary]; _icbVariants = [NSMutableDictionary dictionary]; _owned = [NSMutableArray array]; _noop = YES;
+- (instancetype)initPlaceholderWithDevice:(id)device function:(id)fn {
+    if (!(self = [super init])) return nil;
+    _dev = device;
+    _noop = YES;
+    _lock = [NSLock new];
+    _owned = [NSMutableArray array];
+    _variants = [NSMutableDictionary dictionary];
+    _icbVariants = [NSMutableDictionary dictionary];
     NSString *sha = rdna4_fn_sha(fn);
     if (sha) {
-        _hsFn = fn; _hsLk = rdna4_lk_for(fn);
-        rdna4hs_register(self, @[ sha ], YES, [NSString stringWithFormat:@"kernel %@", [fn respondsToSelector:@selector(name)] ? [fn name] : @"?"], ^BOOL(id o) { return [(RDNA4ComputePipelineState *)o rdna4HotRebuild]; });
+        _hsFn = fn;
+        _hsLk = rdna4_lk_for(fn);
+        NSString *fnLabel = [fn respondsToSelector:@selector(name)] ? [fn name] : @"?";
+        rdna4hs_register(self, @[ sha ], YES, [@"kernel " stringByAppendingString:fnLabel ?: @"?"],
+                         ^BOOL(id target) { return [(RDNA4ComputePipelineState *)target rdna4HotRebuild]; });
     }
     return self;
 }
-- (RDNA4ComputePipelineState *)rdna4Real { uintptr_t p = rdna4hs_load(&_realp); return p ? (__bridge RDNA4ComputePipelineState *)(void *)p : nil; }
-// Runs on the watcher queue: a NEW pipeline object through the normal init (a miss or an unusable .meta.json fails it, nothing is published).
+- (RDNA4ComputePipelineState *)rdna4Real {
+    uintptr_t ptr = rdna4hs_load(&_realp);
+    return ptr ? (__bridge RDNA4ComputePipelineState *)(void *)ptr : nil;
+}
 - (BOOL)rdna4HotRebuild {
     if (!_hsFn) return NO;
-    NSError *e = nil;
-    RDNA4_LK_SCOPE; if (_hsLk) rdna4_lk_install(2, _hsLk);   // build 18 (P3)
-    RDNA4ComputePipelineState *r = [[RDNA4ComputePipelineState alloc] initWithDevice:_dev function:_hsFn error:&e];
-    if (!r) { RDNA4LOG_ERR("HOT-SWAP kernel rebuild failed: %s", e.localizedDescription.UTF8String); return NO; }
-    r->_lbl = _lbl;
-    r->_icb = _icb;
-    r->_icbToken = _icbToken;
-    if (r->_icb) rdna4_icb_compute_reg_add(r);
-    uintptr_t v = (uintptr_t)CFBridgingRetain(r);
-    if (!rdna4hs_install(&_realp, v)) { CFRelease((CFTypeRef)v); return NO; }
+    NSError *buildErr = nil;
+    RDNA4_LK_SCOPE;
+    if (_hsLk) rdna4_lk_install(2, _hsLk);
+    RDNA4ComputePipelineState *rebuilt = [[RDNA4ComputePipelineState alloc] initWithDevice:_dev function:_hsFn error:&buildErr];
+    if (!rebuilt) {
+        RDNA4LOG_ERR("hot-swap compute rebuild failed: %s", buildErr.localizedDescription.UTF8String);
+        return NO;
+    }
+    rebuilt->_lbl = _lbl;
+    rebuilt->_icb = _icb;
+    rebuilt->_icbToken = _icbToken;
+    if (rebuilt->_icb) rdna4_icb_compute_reg_add(rebuilt);
+    uintptr_t retained = (uintptr_t)CFBridgingRetain(rebuilt);
+    if (!rdna4hs_install(&_realp, retained)) {
+        CFRelease((CFTypeRef)retained);
+        return NO;
+    }
     return YES;
 }
 - (void)rdna4EnableICBForDescriptor:(MTLComputePipelineDescriptor *)descriptor {
@@ -856,13 +873,16 @@ RDNA4_DNR(RDNA4ComputePipelineState)
 - (const uint32_t *)rdna4V4ConstexprIndices { return _v4ConstexprIdx; }
 - (RDNA4LogDictionary *)rdna4V4LogDict { return _v4LogDict; }
 - (const garnet_mps_wmma_kernel_info_t *)rdna4MpsWmmaInfo { return &_mpsWmma; }
-- (const uint32_t *)nominalLocal { return _local; } - (int)mode { return _mode; } - (uint32_t)pcOffset { return _pcOff; } - (uint32_t)pcSize { return _pcSize; }
-- (id)reflection { return _reflection; }
+- (uint32_t)pcSize { return _pcSize; }
+- (uint32_t)pcOffset { return _pcOff; }
+- (int)mode { return _mode; }
+- (const uint32_t *)nominalLocal { return _local; }
 - (void)rdna4SetReflection:(MTLComputePipelineReflection *)reflection { _reflection = reflection; }
-- (id)device { return _dev; }
-- (NSString *)label { return _lbl; }
-- (void)setLabel:(NSString *)l { _lbl = [l copy]; }
+- (id)reflection { return _reflection; }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return rdna4_device_caps().invocations; }
+- (void)setLabel:(NSString *)labelText { _lbl = [labelText copy]; }
+- (NSString *)label { return _lbl; }
+- (id)device { return _dev; }
 - (NSUInteger)threadExecutionWidth {
     if (_isV4) {
         const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(&_v4Plan, RDNA4X_V4_STAGE_KERNEL);

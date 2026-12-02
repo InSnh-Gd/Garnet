@@ -851,23 +851,32 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
         .alphaToCoverageEnable = _pc.alphaToCoverage ? VK_TRUE : VK_FALSE,
         .alphaToOneEnable = _alphaToOne ? VK_TRUE : VK_FALSE,
     };
-    rdna4ds_vk_t dv; rdna4ds_decode(dk, &dv);
-    VkPipelineDepthStencilStateCreateInfo dss = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
-        .depthTestEnable = dv.depthTest ? VK_TRUE : VK_FALSE,
-        .depthWriteEnable = dv.depthWrite ? VK_TRUE : VK_FALSE,
-        .depthCompareOp = (VkCompareOp)dv.depthCompareOp,
-        .stencilTestEnable = dv.stencilTest ? VK_TRUE : VK_FALSE,
-        .front = { (VkStencilOp)dv.front.failOp, (VkStencilOp)dv.front.passOp, (VkStencilOp)dv.front.depthFailOp, (VkCompareOp)dv.front.compareOp, 0, 0, 0 },
-        .back  = { (VkStencilOp)dv.back.failOp,  (VkStencilOp)dv.back.passOp,  (VkStencilOp)dv.back.depthFailOp,  (VkCompareOp)dv.back.compareOp,  0, 0, 0 },
-    };
-    VkPipelineColorBlendStateCreateInfo cb = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .flags = _fetch && RDNA4R.orderedColorAccess
-            ? VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT : 0,
-        .attachmentCount = _na,
-        .pAttachments = _cba,
-    };
+    rdna4ds_vk_t dv;
+    rdna4ds_decode(dk, &dv);
+    VkPipelineDepthStencilStateCreateInfo dss;
+    memset(&dss, 0, sizeof(dss));
+    dss.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    dss.depthTestEnable = dv.depthTest ? VK_TRUE : VK_FALSE;
+    dss.depthWriteEnable = dv.depthWrite ? VK_TRUE : VK_FALSE;
+    dss.depthCompareOp = (VkCompareOp)dv.depthCompareOp;
+    dss.stencilTestEnable = dv.stencilTest ? VK_TRUE : VK_FALSE;
+    dss.front.failOp = (VkStencilOp)dv.front.failOp;
+    dss.front.passOp = (VkStencilOp)dv.front.passOp;
+    dss.front.depthFailOp = (VkStencilOp)dv.front.depthFailOp;
+    dss.front.compareOp = (VkCompareOp)dv.front.compareOp;
+    dss.back.failOp = (VkStencilOp)dv.back.failOp;
+    dss.back.passOp = (VkStencilOp)dv.back.passOp;
+    dss.back.depthFailOp = (VkStencilOp)dv.back.depthFailOp;
+    dss.back.compareOp = (VkCompareOp)dv.back.compareOp;
+
+    VkPipelineColorBlendStateCreateInfo cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cb.flags = (_fetch && RDNA4R.orderedColorAccess)
+        ? VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT : 0u;
+    cb.attachmentCount = _na;
+    cb.pAttachments = _cba;
+
     VkDynamicState dyn[9]; uint32_t ndyn = 0u;
     for (unsigned i = 0; i < _pc.ndyn && i < 8; i++) dyn[ndyn++] = (VkDynamicState)_pc.dyn[i];
     if (sampleLoc) dyn[ndyn++] = VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT;
@@ -877,22 +886,19 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
         .pDynamicStates = dyn,
     };
     // VK_EXT_mesh_shader VUIDs: pVertexInputState, pInputAssemblyState, and pTessellationState MUST be NULL.
-    VkGraphicsPipelineCreateInfo gpc = {
-        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-        .stageCount = stCount,
-        .pStages = st,
-        .pVertexInputState = NULL,
-        .pInputAssemblyState = NULL,
-        .pTessellationState = NULL,
-        .pViewportState = &vps,
-        .pRasterizationState = &rs,
-        .pMultisampleState = &ms,
-        .pDepthStencilState = _pc.hasDS ? &dss : NULL,
-        .pColorBlendState = &cb,
-        .pDynamicState = &ds,
-        .layout = _pl,
-        .renderPass = _rp,
-    };
+    VkGraphicsPipelineCreateInfo gpc;
+    memset(&gpc, 0, sizeof(gpc));
+    gpc.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gpc.stageCount = stCount;
+    gpc.pStages = st;
+    gpc.pViewportState = &vps;
+    gpc.pRasterizationState = &rs;
+    gpc.pMultisampleState = &ms;
+    gpc.pDepthStencilState = _pc.hasDS ? &dss : NULL;
+    gpc.pColorBlendState = &cb;
+    gpc.pDynamicState = &ds;
+    gpc.layout = _pl;
+    gpc.renderPass = _rp;
     VkPipelineCache pc = RDNA4R.pc;
 #ifdef RDNA4_BINARY_ARCHIVE_IMPL_INC
     pc = rdna4_ba_vkcache();
@@ -1219,22 +1225,11 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
             if (err) *err = rdna4_err(43, [NSString stringWithFormat:@"unsupported colour attachment format %lu (RADV lacks attachment/blend support)", (unsigned long)ca.pixelFormat]);
             free(ro); free(rm); free(rf); return nil;
         }
-        ads[na] = (VkAttachmentDescription){
-            .format = f->vk, .samples = (VkSampleCountFlagBits)_pc.samples,
-            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-            .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-            .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        };
+        ads[na] = gm_make_color_attachment_desc(f->vk, _pc.samples);
         refs[na] = (VkAttachmentReference){ na, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
-        VkColorComponentFlags wm = 0;
-        MTLColorWriteMask m = ca.writeMask;
-        if (m & MTLColorWriteMaskRed)   wm |= VK_COLOR_COMPONENT_R_BIT;
-        if (m & MTLColorWriteMaskGreen) wm |= VK_COLOR_COMPONENT_G_BIT;
-        if (m & MTLColorWriteMaskBlue)  wm |= VK_COLOR_COMPONENT_B_BIT;
-        if (m & MTLColorWriteMaskAlpha) wm |= VK_COLOR_COMPONENT_A_BIT;
-        if (!_hasFrag) wm = 0;
-        else if (rf && !(rf->outmask & (1u << na))) wm = 0;
+        VkColorComponentFlags wm = gm_mtl_write_mask_to_vk(ca.writeMask);
+        if (!_hasFrag) wm = 0u;
+        else if (rf && !(rf->outmask & (1u << na))) wm = 0u;
         _cba[na] = (VkPipelineColorBlendAttachmentState){ .colorWriteMask = wm };
         if (ca.isBlendingEnabled) {
             BOOL blendBad = NO;
@@ -1291,15 +1286,9 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
             free(ro); free(rm); free(rf); return nil;
         }
         _dsVk = dsf->vk; _dsAsp = df.aspects; nd = 1u; dref.attachment = na;
-        ads[na] = (VkAttachmentDescription){
-            .format = dsf->vk, .samples = (VkSampleCountFlagBits)_pc.samples,
-            .loadOp = (df.aspects & RDNA4DP_ASP_DEPTH) ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-            .storeOp = (df.aspects & RDNA4DP_ASP_DEPTH) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
-            .stencilLoadOp = (df.aspects & RDNA4DP_ASP_STENCIL) ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-            .stencilStoreOp = (df.aspects & RDNA4DP_ASP_STENCIL) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
-            .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-            .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-        };
+        ads[na] = gm_make_ds_attachment_desc(dsf->vk, _pc.samples,
+                                             (df.aspects & RDNA4DP_ASP_DEPTH) != 0,
+                                             (df.aspects & RDNA4DP_ASP_STENCIL) != 0);
     }
 
     for (int b = 192; rf && b < 200; b++) {
@@ -1316,16 +1305,19 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
         _rp = rdna4_mk_rp(ads, na, nd, YES);
         if (!_rp) { if (err) *err = rdna4_err(45, @"vkCreateRenderPass(mesh fetch)"); free(ro); free(rm); free(rf); return nil; }
     } else {
-        VkSubpassDescription sp = {
-            .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
-            .colorAttachmentCount = na, .pColorAttachments = na ? refs : NULL,
-            .pDepthStencilAttachment = nd ? &dref : NULL,
-        };
-        VkRenderPassCreateInfo rpc = {
-            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-            .attachmentCount = na + nd, .pAttachments = (na + nd) ? ads : NULL,
-            .subpassCount = 1, .pSubpasses = &sp,
-        };
+        VkSubpassDescription sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sp.colorAttachmentCount = na;
+        sp.pColorAttachments = na ? refs : NULL;
+        sp.pDepthStencilAttachment = nd ? &dref : NULL;
+        VkRenderPassCreateInfo rpc;
+        memset(&rpc, 0, sizeof(rpc));
+        rpc.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rpc.attachmentCount = na + nd;
+        rpc.pAttachments = (na + nd) ? ads : NULL;
+        rpc.subpassCount = 1u;
+        rpc.pSubpasses = &sp;
         VkResult rpr = vkCreateRenderPass(RDNA4R.dev, &rpc, NULL, &_rp);
         if (rpr != VK_SUCCESS) {
             if (err) *err = rdna4_err(45, [NSString stringWithFormat:@"vkCreateRenderPass(mesh) = %d", rpr]);
@@ -2089,14 +2081,7 @@ static BOOL rdna4_mesh_update_emul_descriptors(VkDescriptorSet ds, uint32_t emul
     if ([_cb rdna4Error]) return;
     [self rdna4OccDraw];
     if (_fetch) {
-        VkMemoryBarrier mb = {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-        };
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                             VK_DEPENDENCY_BY_REGION_BIT, 1u, &mb, 0u, NULL, 0u, NULL);
+        gm_emit_fetch_barrier(cmd);
     }
 
     if (_dcOn) rdna4dc_enc_reset_bound(&encSc->dc);
@@ -2129,13 +2114,8 @@ static BOOL rdna4_mesh_update_emul_descriptors(VkDescriptorSet ds, uint32_t emul
         rdna4_vkCmdSetSampleLocationsEXT(cmd, &slInfo);
     }
     if ([mpso rdna4HasDS]) {
-        vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_BIT, _dsi.fRead);
-        vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_BACK_BIT, _dsi.bRead);
-        vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_BIT, _dsi.fWrite);
-        vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_BACK_BIT, _dsi.bWrite);
-        vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_BIT, _sref[0]);
-        vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_BACK_BIT, _sref[1]);
-        if ([mpso rdna4HasDepth]) vkCmdSetDepthBias(cmd, _bias[0], _bias[1], _bias[2]);
+        gm_emit_dynamic_ds_state(cmd, _dsi.fRead, _dsi.bRead, _dsi.fWrite, _dsi.bWrite,
+                                 _sref[0], _sref[1], [mpso rdna4HasDepth], _bias);
     }
 
     [_cb rdna4BindArguments:[mpso argumentTables] point:VK_PIPELINE_BIND_POINT_GRAPHICS layout:[mpso layout]];

@@ -524,31 +524,27 @@
     [self rdna4BeginPass];
     if ([_cb rdna4Error]) return;
     [self rdna4OccDraw];
-    VkViewport vp = { (float)_vp.originX, (float)(_vp.originY + _vp.height), (float)_vp.width, -(float)_vp.height, (float)_vp.znear, (float)_vp.zfar };
+    VkViewport vp;
+    vp.x = (float)_vp.originX;
+    vp.y = (float)(_vp.originY + _vp.height);
+    vp.width = (float)_vp.width;
+    vp.height = -(float)_vp.height;
+    vp.minDepth = (float)_vp.znear;
+    vp.maxDepth = (float)_vp.zfar;
     VkRect2D sc = { { (int32_t)_sr.x, (int32_t)_sr.y }, { (uint32_t)_sr.width, (uint32_t)_sr.height } };
-    vkCmdSetViewport(cmd, 0, 1, &vp);
-    vkCmdSetScissor(cmd, 0, 1, &sc);
+    vkCmdSetViewport(cmd, 0u, 1u, &vp);
+    vkCmdSetScissor(cmd, 0u, 1u, &sc);
     vkCmdSetBlendConstants(cmd, _blend);
     if ([cands[0] rdna4HasDS]) {
-        vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_BIT, _dsi.fRead);
-        vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_BACK_BIT, _dsi.bRead);
-        vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_BIT, _dsi.fWrite);
-        vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_BACK_BIT, _dsi.bWrite);
-        vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_BIT, _sref[0]);
-        vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_BACK_BIT, _sref[1]);
-        if ([cands[0] rdna4HasDepth]) vkCmdSetDepthBias(cmd, _bias[0], _bias[1], _bias[2]);
+        gm_emit_dynamic_ds_state(cmd, _dsi.fRead, _dsi.bRead, _dsi.fWrite, _dsi.bWrite,
+                                 _sref[0], _sref[1], [cands[0] rdna4HasDepth], _bias);
     }
 
     VkPipeline curPipe = VK_NULL_HANDLE;
     uint32_t curArgCand = UINT32_MAX;
     for (uint32_t k = 0; k < maxOutSlots; k++) {
         if (_fetch) {
-            VkMemoryBarrier fmb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT };
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                 VK_DEPENDENCY_BY_REGION_BIT, 1, &fmb, 0, NULL, 0, NULL);
+            gm_emit_fetch_barrier(cmd);
         }
         for (uint32_t b = 0; b < nb; b++) {
             uint32_t ci = bucketCand[b];

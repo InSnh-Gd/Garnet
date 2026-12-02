@@ -769,12 +769,14 @@ static inline int garnet_mps_wmma_prepare_dispatch(
         if (((oc + tile_n - 1u) / tile_n) != in->orig_grid_y) return 0;
     }
 
-    /* Enforce batch size N == 1 via buf26 fastdiv_tiles (+144 / +160). */
+    /* Enforce batch size N == 1 via buf26 fastdiv_tiles (+144 / +160).
+     * For 2D-tiled dispatches, fail closed whenever tiles_1 != 1 or orig_grid_z > tiles_0
+     * because the embedded Conv2D shader dispatches grid_z = 1 and cannot step batch strides. */
     const uint32_t tiles_0 = garnet_mps_read_u32_le(in->buf26, 144u);
     if (tiles_0 == 0u) return 0;
     if (kinfo->uses_2d_tiles) {
         const uint32_t tiles_1 = garnet_mps_read_u32_le(in->buf26, 160u);
-        if (tiles_1 == 0u || (uint64_t)in->orig_grid_z > (uint64_t)tiles_0 * (uint64_t)tiles_1)
+        if (tiles_1 != 1u || in->orig_grid_z > tiles_0)
             return 0;
     } else {
         if (in->orig_grid_z > tiles_0) return 0;

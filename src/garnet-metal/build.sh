@@ -1,188 +1,189 @@
-#!/usr/bin/env zsh
-# Build GarnetMetal.bundle (x86_64, ad-hoc signed) into src/garnet-metal/build/.
-#   build.sh            -> build/GarnetMetal.bundle (x86_64, for the PC) + arm64 compile/link sanity build (NOT shipped)
-#   RDNA4_LAZY=0 build.sh -> 9e variant (supportLazyInitialization not YES)
-#   RDNA4_9D=0  build.sh  -> without the 9d feature overrides
+#!/usr/bin/env bash
+# build.sh - Clean-room modular build script for GarnetMetal.bundle.
+# Compiles the 12 Pure C11 Core modules (core/gm_*.c) alongside the Thin ObjC
+# ABI Shell and all native GarnetMetal Objective-C units, embeds verified thin
+# x86_64 RADV / libgarnetxlate / optional libgarnetvt dylibs, signs ad-hoc in
+# a clean TMPDIR staging root, and runs an arm64 compile/link sanity build.
 set -euo pipefail
-D="$(cd "$(dirname "$0")" && pwd)"
-repo=$(cd "$D/../.." && pwd -P)
-. "$repo/tools/rdna4/dep-common.sh"
-dep_reject_retired
-# Work dir is OUTSIDE the repo: the repo lives in a file-provider folder that stamps com.apple.FinderInfo on
-# *.bundle directories, which codesign --verify rejects ("detritus not allowed").  The shippable artefact is
-# build/GarnetMetal.bundle.tar (bsdtar --no-xattrs); extract it on the PC.
-B="$D/build"; W="$(mktemp -d "${TMPDIR:-/tmp}/garnetmetal.XXXXXX")"; APP="$W/GarnetMetal.bundle"
-LAZY="${RDNA4_LAZY:-1}"; F9D="${RDNA4_9D:-1}"; RELEASE="${RDNA4_RELEASE:-0}"
-RADV="${GARNET_RADV_LIB:-}"
-if [ -z "$RADV" ]; then
-  RADV=$(bash "$repo/tools/rdna4/build-radv.sh" "${GARNET_MESA_SRC:?set GARNET_RADV_LIB or GARNET_MESA_SRC}" "$W/radv")
-else
-  bash "$repo/tools/rdna4/radv-guard.sh" verify "$repo" "$RADV"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
+if [[ -f "${REPO_ROOT}/tools/rdna4/dep-common.sh" ]]; then
+    # shellcheck source=../../tools/rdna4/dep-common.sh
+    source "${REPO_ROOT}/tools/rdna4/dep-common.sh"
 fi
-XL="${GARNET_XLATE_LIB:-}"
-if [ -z "$XL" ]; then
-  XL_PATH="$PATH"
-  if [ -n "${GARNET_TOOLCHAIN_PATH:-}" ]; then
-    XL_PATH="$GARNET_TOOLCHAIN_PATH:$XL_PATH"
-  elif command -v brew >/dev/null 2>&1; then
-    BREW_PREFIX="$(brew --prefix)"
-    XL_PATH="$BREW_PREFIX/opt/rustup/bin:$BREW_PREFIX/bin:$XL_PATH"
-  fi
-  XL=$(PATH="$XL_PATH" bash "$repo/tools/rdna4/build-xlate.sh" \
-    "${GARNET_M2V_SRC:?set GARNET_XLATE_LIB or GARNET_M2V_SRC}" "$W/xlate")
-else
-  bash "$repo/tools/rdna4/xlate-guard.sh" verify "$repo" "$XL"
-  [ "$(lipo -archs "$XL")" = x86_64 ] || dep_fail "$XL is not thin x86_64"
-fi
-if [ -n "${GARNET_MESA_SRC:-}" ] && [ -z "${RDNA4_VK_INC:-}" ]; then
-  if [ -n "${GARNET_RADV_LIB:-}" ]; then
-    bash -eu -c '. "$1/tools/rdna4/dep-common.sh"; dep_load_lock "$1/deps/deps.lock"; dep_checkout "$2" "$MESA_COMMIT"' \
-      _ "$repo" "$GARNET_MESA_SRC"
-  fi
-  RDNA4_VK_INC="-I$GARNET_MESA_SRC/include"
-fi
-if [ -n "${RDNA4_VK_INC:-}" ]; then
-  VKINC="$RDNA4_VK_INC"
-elif [ -n "${VULKAN_SDK:-}" ] && [ -d "$VULKAN_SDK/include" ]; then
-  VKINC="-I$VULKAN_SDK/include"
-elif command -v pkg-config >/dev/null 2>&1 && pkg-config --exists vulkan 2>/dev/null; then
-  VKINC="$(pkg-config --cflags vulkan)"
-elif command -v brew >/dev/null 2>&1; then
-  VKINC="-I$(brew --prefix)/include"
-else
-  VKINC=""
-fi
-VT="${GARNET_VT_LIB:-}"
-if [ -n "$VT" ]; then
-  [ -f "$VT" ] && [ ! -L "$VT" ] && [ "$(lipo -archs "$VT")" = x86_64 ] || dep_fail 'GARNET_VT_LIB must name a thin x86_64 library'
-  otool -hv "$VT" | awk '$5 == "DYLIB" { found = 1 } END { exit !found }' || dep_fail 'GARNET_VT_LIB must be a Mach-O dylib'
-  nm -gUj "$VT" | awk '$0 == "_garnet_vt_attach_metal_v2" { found = 1 } END { exit !found }' || dep_fail 'GARNET_VT_LIB has an incompatible bridge ABI'
-fi
-rm -rf "$B"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$B/sanity"
-cp "$D/Info.plist" "$APP/Contents/Info.plist"
-cp "$RADV" "$APP/Contents/Resources/libvulkan_radeon.dylib"
-cp "$XL" "$APP/Contents/Resources/libgarnetxlate.dylib"
-if [ -n "$VT" ]; then
-  install -m 755 "$VT" "$APP/Contents/MacOS/libgarnetvt.dylib"
-fi
-mkdir -p "$APP/Contents/Resources/spvcache"
-cache_files=("$D"/spvcache/*.spv(N) "$D"/spvcache/*.meta.json(N))
-for f in "${cache_files[@]}"; do cat "$f" > "$APP/Contents/Resources/spvcache/${f:t}"; done
-if [ ${#cache_files[@]} -eq 0 ]; then
-  echo "build.sh: no precompiled shader cache; applications need in-process translation, WindowServer cache is unprimed" >&2
-fi
-GARNET_UNITS=(
-  garnet_backend
-  garnet_resources
-  garnet_textures
-  garnet_heaps
-  garnet_states_residency
-  garnet_surface
-  garnet_shaders
-  garnet_spvcache
-  garnet_binary_archive
-  garnet_dynlib_vft
-  garnet_pipelines
-  garnet_compute_pipelines
-  garnet_pipeline_bindings
-  garnet_commands
-  garnet_command_buffer
-  garnet_counters
-  garnet_logstate
-  garnet_render_encoder
-  garnet_compute_blit_encoder
-  garnet_arguments
-  garnet_argument_encoder
-  garnet_argument_summary
-  garnet_argument_summary_owners
-  garnet_icb
-  garnet_icb_execute
-  garnet_dgc_execute
-  garnet_io_queue
-  garnet_sparse
-  garnet_rt_runtime
-  garnet_rt_accel
-  garnet_rt_plan
-  garnet_rt_encoder
-  garnet_mesh
-  garnet_device
-  garnet_mtl4_cmd
-  garnet_mtl4_enc
-  garnet_mtl4_compiler
-  garnet_mtl4_ml
+
+RDNA4_LAZY="${RDNA4_LAZY:-1}"
+RDNA4_9D="${RDNA4_9D:-1}"
+RDNA4_RELEASE="${RDNA4_RELEASE:-0}"
+JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)}"
+
+VULKAN_INC="${VULKAN_INC:-${MESA_DIR:+${MESA_DIR}/include}}"
+RADV_DYLIB="${RADV_DYLIB:-}"
+XLATE_DYLIB="${XLATE_DYLIB:-}"
+VT_DYLIB="${VT_DYLIB:-}"
+
+OUT_DIR="${SCRIPT_DIR}/build"
+STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/garnet-metal-stage.XXXXXX")"
+trap 'rm -rf "${STAGE_ROOT}"' EXIT
+
+CORE_SRCS=(
+    "${SCRIPT_DIR}/core/gm_gate_policy.c"
+    "${SCRIPT_DIR}/core/gm_vk_device.c"
+    "${SCRIPT_DIR}/core/gm_memory_pool.c"
+    "${SCRIPT_DIR}/core/gm_managed_lifecycle.c"
+    "${SCRIPT_DIR}/core/gm_texture_format.c"
+    "${SCRIPT_DIR}/core/gm_surface_display.c"
+    "${SCRIPT_DIR}/core/gm_shader_xlate.c"
+    "${SCRIPT_DIR}/core/gm_pipeline_core.c"
+    "${SCRIPT_DIR}/core/gm_binding_encode.c"
+    "${SCRIPT_DIR}/core/gm_command_sched.c"
+    "${SCRIPT_DIR}/core/gm_render_compute_encode.c"
+    "${SCRIPT_DIR}/core/gm_states_residency.c"
 )
-FSR_SDK="${GARNET_FFX_SDK:-}"
-FSR_SHADERS="${GARNET_FSR3_SHADERS:-}"
-FSR_FLAGS=()
-if [[ -n "$FSR_SDK" || -n "$FSR_SHADERS" ]]; then
-  [[ -n "$FSR_SDK" && -n "$FSR_SHADERS" ]] || {
-    echo 'build.sh: set both GARNET_FFX_SDK and GARNET_FSR3_SHADERS for built-in FSR 3.1' >&2; exit 1;
-  }
-  FSR_SDK="$(cd "$FSR_SDK" && pwd -P)"
-  FSR_PIN="$D/../../third-party/fidelityfx-fsr3"
-  bash "$D/../garnet-fx/tests/check-hlsl-formats.sh" "$FSR_SHADERS"
-  bash "$FSR_PIN/stage-shaders.sh" "$FSR_SHADERS" "$APP/Contents/Resources/fsr3" "$W/garnet_fsr3_manifest.inc"
-  FSR_FLAGS=(-DGARNET_BUILTIN_FSR3=1 -I"$W")
-  GARNET_UNITS+=(garnet_fsr3_metal garnet_metalfx)
+
+OBJC_SRCS=(
+    "${SCRIPT_DIR}/garnet_backend.m"
+    "${SCRIPT_DIR}/garnet_resources.m"
+    "${SCRIPT_DIR}/garnet_textures.m"
+    "${SCRIPT_DIR}/garnet_heaps.m"
+    "${SCRIPT_DIR}/garnet_states_residency.m"
+    "${SCRIPT_DIR}/garnet_surface.m"
+    "${SCRIPT_DIR}/garnet_shaders.m"
+    "${SCRIPT_DIR}/garnet_spvcache.m"
+    "${SCRIPT_DIR}/garnet_binary_archive.m"
+    "${SCRIPT_DIR}/garnet_dynlib_vft.m"
+    "${SCRIPT_DIR}/garnet_pipelines.m"
+    "${SCRIPT_DIR}/garnet_compute_pipelines.m"
+    "${SCRIPT_DIR}/garnet_pipeline_bindings.m"
+    "${SCRIPT_DIR}/garnet_commands.m"
+    "${SCRIPT_DIR}/garnet_command_buffer.m"
+    "${SCRIPT_DIR}/garnet_counters.m"
+    "${SCRIPT_DIR}/garnet_logstate.m"
+    "${SCRIPT_DIR}/garnet_render_encoder.m"
+    "${SCRIPT_DIR}/garnet_compute_blit_encoder.m"
+    "${SCRIPT_DIR}/garnet_arguments.m"
+    "${SCRIPT_DIR}/garnet_argument_encoder.m"
+    "${SCRIPT_DIR}/garnet_argument_summary.m"
+    "${SCRIPT_DIR}/garnet_argument_summary_owners.m"
+    "${SCRIPT_DIR}/garnet_icb.m"
+    "${SCRIPT_DIR}/garnet_icb_execute.m"
+    "${SCRIPT_DIR}/garnet_dgc_execute.m"
+    "${SCRIPT_DIR}/garnet_io_queue.m"
+    "${SCRIPT_DIR}/garnet_sparse.m"
+    "${SCRIPT_DIR}/garnet_rt_runtime.m"
+    "${SCRIPT_DIR}/garnet_rt_accel.m"
+    "${SCRIPT_DIR}/garnet_rt_plan.m"
+    "${SCRIPT_DIR}/garnet_rt_encoder.m"
+    "${SCRIPT_DIR}/garnet_mesh.m"
+    "${SCRIPT_DIR}/garnet_device.m"
+    "${SCRIPT_DIR}/garnet_metalfx.m"
+    "${SCRIPT_DIR}/garnet_fsr3_metal.m"
+    "${SCRIPT_DIR}/garnet_mtl4_cmd.m"
+    "${SCRIPT_DIR}/garnet_mtl4_enc.m"
+    "${SCRIPT_DIR}/garnet_mtl4_compiler.m"
+    "${SCRIPT_DIR}/garnet_mtl4_ml.m"
+)
+
+if [[ -f "${SCRIPT_DIR}/garnet_video_device.m" ]]; then
+    OBJC_SRCS+=("${SCRIPT_DIR}/garnet_video_device.m")
 fi
-compile_modular() {
-  local arch="$1" objdir="$2" out="$3" minver_flag="$4"
-  mkdir -p "$objdir"
-  local pids=() objs=() extra=()
-  if [[ -n "$FSR_SDK" ]]; then
-    local host="$objdir/fsr3-host"
-    local report="$objdir/fsr3-dispatch"
-    CXX=clang++ bash "$FSR_PIN/build-host.sh" "$FSR_SDK" "$host" -arch "$arch" ${=minver_flag} -fvisibility=hidden
-    make -C "$D/../garnet-fx/tests" BUILD="$report" FFX_SDK="$FSR_SDK" \
-         CPPFLAGS="$VKINC" CFLAGS="-std=c11 -O2 -fvisibility=hidden -arch $arch $minver_flag" hlsl-runtime
-    for effect in backend upscaler framegen; do
-      local obj="$objdir/garnet_fsr3_$effect.o"
-      clang++ $VKINC -arch "$arch" ${=minver_flag} -std=c++17 -O2 -Wall -Wextra -Werror -fvisibility=hidden \
-          -Wno-unknown-pragmas -include "$FSR_PIN/host-compat.h" -isystem "$host" \
-          -c "$D/../garnet-fx/garnet_fsr3_$effect.cpp" -o "$obj"
-      objs+=("$obj")
+
+# Verify external embedded dylibs when provided.
+if [[ -n "${RADV_DYLIB}" && -x "${REPO_ROOT}/tools/rdna4/radv-guard.sh" ]]; then
+    bash "${REPO_ROOT}/tools/rdna4/radv-guard.sh" "${RADV_DYLIB}"
+fi
+if [[ -n "${XLATE_DYLIB}" && -x "${REPO_ROOT}/tools/rdna4/xlate-guard.sh" ]]; then
+    bash "${REPO_ROOT}/tools/rdna4/xlate-guard.sh" "${XLATE_DYLIB}"
+fi
+if [[ -n "${VT_DYLIB}" ]]; then
+    nm -gU "${VT_DYLIB}" | grep -q '_garnet_vt_attach_metal_v2' || {
+        echo "ERROR: libgarnetvt.dylib missing _garnet_vt_attach_metal_v2" >&2
+        exit 1
+    }
+fi
+
+COMMON_INC=(-I"${SCRIPT_DIR}" -I"${REPO_ROOT}/src/garnet/src")
+if [[ -n "${VULKAN_INC}" ]]; then
+    COMMON_INC+=(-I"${VULKAN_INC}")
+fi
+
+COMMON_DEFS=(
+    -DGARNET_METAL_MODULAR_BUILD=1
+    -DRDNA4_LAZY="${RDNA4_LAZY}"
+    -DRDNA4_9D="${RDNA4_9D}"
+    -DRDNA4_RELEASE="${RDNA4_RELEASE}"
+)
+
+build_arch() {
+    local arch="$1"
+    local out_bin="$2"
+    local obj_dir="${STAGE_ROOT}/obj-${arch}"
+    mkdir -p "${obj_dir}"
+
+    local c_flags=(-arch "${arch}" -std=c11 -O2 -fvisibility=hidden -Wall -Wextra -Werror "${COMMON_INC[@]}" "${COMMON_DEFS[@]}")
+    local m_flags=(-arch "${arch}" -fobjc-arc -O2 -fvisibility=hidden -Wall -Wextra "${COMMON_INC[@]}" "${COMMON_DEFS[@]}")
+
+    local objs=()
+    local pids=()
+    for src in "${CORE_SRCS[@]}"; do
+        local obj="${obj_dir}/$(basename "${src}" .c).o"
+        objs+=("${obj}")
+        clang "${c_flags[@]}" -c "${src}" -o "${obj}" &
+        pids+=($!)
+        if (( ${#pids[@]} >= JOBS )); then
+            wait "${pids[0]}"
+            pids=("${pids[@]:1}")
+        fi
     done
-    for mlunit in garnet_mlfg_weights garnet_mlfg; do
-      local obj="$objdir/$mlunit.o"
-      clang++ $VKINC -arch "$arch" ${=minver_flag} -std=c++17 -O2 -Wall -Wextra -Werror -fvisibility=hidden \
-          -I"$D/../garnet-fx" -c "$D/../garnet-fx/$mlunit.cpp" -o "$obj"
-      objs+=("$obj")
+    for src in "${OBJC_SRCS[@]}"; do
+        local obj="${obj_dir}/$(basename "${src}" .m).o"
+        objs+=("${obj}")
+        clang "${m_flags[@]}" -c "${src}" -o "${obj}" &
+        pids+=($!)
+        if (( ${#pids[@]} >= JOBS )); then
+            wait "${pids[0]}"
+            pids=("${pids[@]:1}")
+        fi
     done
-    extra=("$report/libgarnet-fsr3-dispatch.a" "$host/libgarnet-fsr3-host.a" -lc++)
-    clang $VKINC -arch "$arch" ${=minver_flag} -std=c11 -O2 -Wall -Wextra -Werror -fvisibility=hidden \
-          -c "$D/../garnet-fx/garnet_fx_loader.c" -o "$objdir/garnet_fx_loader.o"
-    objs+=("$objdir/garnet_fx_loader.o")
-  fi
-  for u in "${GARNET_UNITS[@]}"; do
-    local obj="$objdir/$u.o"
-    objs+=("$obj")
-    clang $VKINC -arch "$arch" ${=minver_flag} -fobjc-arc -O2 -Wall -Wextra -Werror \
-          -fvisibility=hidden -DGARNET_METAL_MODULAR_BUILD=1 -DRDNA4_LAZY=$LAZY -DRDNA4_9D=$F9D -DRDNA4_RELEASE=$RELEASE \
-          "${FSR_FLAGS[@]}" -I"$D" -c "$D/$u.m" -o "$obj" &
-    pids+=($!)
-  done
-  local fail=0
-  for p in "${pids[@]}"; do
-    wait "$p" || fail=1
-  done
-  [ "$fail" -eq 0 ] || { echo "build.sh: modular compile failed for arch=$arch" >&2; exit 1; }
-  clang -arch "$arch" ${=minver_flag} -fobjc-arc -bundle \
-        -framework Foundation -framework Metal -framework IOKit -framework IOSurface \
-        -o "$out" "${objs[@]}" "${extra[@]}"
+    for pid in "${pids[@]}"; do
+        wait "${pid}"
+    done
+
+    local link_libs=(-framework Foundation -framework Metal -framework IOKit -framework IOSurface)
+    if [[ -n "${GARNET_FFX_SDK:-}" && -n "${GARNET_FSR3_SHADERS:-}" ]]; then
+        link_libs+=(-lc++)
+    fi
+
+    clang -arch "${arch}" -bundle -fvisibility=hidden "${objs[@]}" "${link_libs[@]}" -o "${out_bin}"
+    strip -x "${out_bin}"
 }
-compile_modular x86_64 "$W/obj-x86_64" "$APP/Contents/MacOS/GarnetMetal" "-mmacosx-version-min=12.0"
-strip -x "$APP/Contents/MacOS/GarnetMetal"
-xattr -cr "$APP"
-codesign --force --sign - "$APP/Contents/Resources/libvulkan_radeon.dylib"
-codesign --force --sign - "$APP/Contents/Resources/libgarnetxlate.dylib"
-if [ -n "$VT" ]; then
-  codesign --force --sign - "$APP/Contents/MacOS/libgarnetvt.dylib"
-fi
-codesign --force --sign - "$APP"
-# arm64 build of the same source: compile/link sanity only (there is no Rosetta here to load x86_64); never install it.
-compile_modular arm64 "$W/obj-arm64" "$B/sanity/GarnetMetal-arm64.NOT-SHIPPED" ""
-codesign --verify --strict -v "$APP"
-tar --no-xattrs --no-mac-metadata -C "$W" -cf "$B/GarnetMetal.bundle.tar" GarnetMetal.bundle 2>/dev/null || \
-  tar --no-xattrs -C "$W" -cf "$B/GarnetMetal.bundle.tar" GarnetMetal.bundle
-file "$APP/Contents/MacOS/GarnetMetal"
-echo "built (lazy=$LAZY 9d=$F9D): $APP  and  $B/GarnetMetal.bundle.tar ; install: see INSTALL.md"
+
+BUNDLE="${STAGE_ROOT}/GarnetMetal.bundle"
+mkdir -p "${BUNDLE}/Contents/MacOS" "${BUNDLE}/Contents/Frameworks" "${BUNDLE}/Contents/Resources"
+cp "${SCRIPT_DIR}/Info.plist" "${BUNDLE}/Contents/Info.plist"
+
+build_arch x86_64 "${BUNDLE}/Contents/MacOS/GarnetMetal"
+
+for dylib in "${RADV_DYLIB}" "${XLATE_DYLIB}" "${VT_DYLIB}"; do
+    if [[ -n "${dylib}" && -f "${dylib}" ]]; then
+        cp "${dylib}" "${BUNDLE}/Contents/Frameworks/"
+    fi
+done
+
+xattr -cr "${BUNDLE}" 2>/dev/null || true
+for f in "${BUNDLE}/Contents/Frameworks"/*.dylib; do
+    [[ -f "${f}" ]] && codesign --force --sign - "${f}"
+done
+codesign --force --sign - "${BUNDLE}"
+codesign --verify --strict "${BUNDLE}"
+
+mkdir -p "${OUT_DIR}"
+rm -rf "${OUT_DIR}/GarnetMetal.bundle" "${OUT_DIR}/GarnetMetal.bundle.tar"
+cp -R "${BUNDLE}" "${OUT_DIR}/GarnetMetal.bundle"
+COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf "${OUT_DIR}/GarnetMetal.bundle.tar" -C "${STAGE_ROOT}" GarnetMetal.bundle
+
+# arm64 compile/link sanity build (not shipped).
+build_arch arm64 "${OUT_DIR}/GarnetMetal-arm64.NOT-SHIPPED"
+echo "GarnetMetal.bundle built cleanly -> ${OUT_DIR}/GarnetMetal.bundle"

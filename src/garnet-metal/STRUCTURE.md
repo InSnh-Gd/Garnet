@@ -1,93 +1,34 @@
-# Native Metal implementation
+# GarnetMetal Architecture & File Layout
 
-`GarnetMetal.bundle` builds 33 core Objective-C units and 4 Metal 4 units (37 units total).
-Built-in MetalFX adds 2 more Objective-C units and the FSR 3.1.6 backend. The
-Objective-C units compile in parallel with `-DGARNET_METAL_MODULAR_BUILD=1 -fvisibility=hidden
--Wall -Wextra -Werror` (see `build.sh`). Shared internal declarations live in
-`garnet_metal_internal.h`, with subsystem-private declarations in
-`garnet_resources_internal.h`, `garnet_shaders_internal.h`,
-`garnet_pipelines_internal.h`, `garnet_commands_internal.h`,
-`garnet_arguments_internal.h`, `garnet_icb_internal.h`, `garnet_io_internal.h`,
-`garnet_sparse_internal.h`, `garnet_rt_internal.h`, and `garnet_mesh_internal.h`.
+`GarnetMetal.bundle` is split into two distinct architectural layers:
 
-`build.sh` packages RADV and the `garnetxlate` translator from the forks pinned in
-[`deps/deps.lock`](../../deps/deps.lock). The translator is loaded dynamically;
-its LGPL source and replay fixtures stay in the metal2vulkan fork. Set
-`GARNET_MESA_SRC` and `GARNET_M2V_SRC` to use those checkouts.
+1. **Pure C11 Core (`core/gm_*.{h,c}`)** — Platform-independent runtime logic compiled with `-std=c11 -Wall -Wextra -Werror -fvisibility=hidden` and zero Objective-C or Cocoa/Foundation dependencies. Every C11 core module compiles and runs offline on Linux under AddressSanitizer and UndefinedBehaviorSanitizer against the deterministic mock Vulkan driver (`tests/mock_vk_device.{h,c}`).
+2. **Thin Objective-C ABI Shell (`garnet_*.m`) + Native Metal 3/4/RT/MetalFX Units** — Slim Cocoa/Metal selector dispatchers translating Apple's Objective-C Metal protocol calls directly into flat C11 core structs and preserving the `RDNA4R` runtime facade consumed by the native Metal 3/4, Ray Tracing, MetalFX/FSR3, ICB, IOQueue, Dynamic Library/VFT, and Argument Buffer modules.
 
-`GarnetDevice.m` is a thin single-TU compatibility bridge (`#ifndef
-GARNET_METAL_MODULAR_BUILD`) that includes `garnet_metal_internal.h` and the
-core and Metal 4 units in dependency order so mock fixtures that `#include
-"GarnetDevice.m"` continue to compile without exporting a new runtime ABI.
+## Pure C11 Core Modules (`core/`)
 
-| Responsibility | Compilation unit |
+| Module | Responsibilities |
 | --- | --- |
-| Admission gates, immutable limits, lazy RADV open, Vulkan dispatch, pipeline cache | `garnet_backend.m` |
-| Memory pool, draw/import caches, async import drain, `RDNA4HeapBacking`, `RDNA4Buffer` | `garnet_resources.m` |
-| `RDNA4Texture`, linear/IOSurface-backed textures, vram surface binding | `garnet_textures.m` |
-| `RDNA4Heap` automatic and placement heaps, retired-block eviction | `garnet_heaps.m` |
-| `RDNA4Sampler*`, `RDNA4DepthStencilState`, `RDNA4Fence*`, `RDNA4ResidencySet` | `garnet_states_residency.m` |
-| IOSurface ledger, scanout D-copy/HDMI routing, late-present, surface/present capture | `garnet_surface.m` |
-| Atomic AIR dumps, in-process shader translation, GLIR bridge, synthetic reflection, linked functions | `garnet_shaders.m` |
-| `spvcache` sidecar lookup, reflection metadata, hot-swap watcher (`RDNA4HSEntry`) | `garnet_spvcache.m` |
-| `MTLBinaryArchive` (`RDNA4BinaryArchive`) and Vulkan pipeline cache persistence | `garnet_binary_archive.m` |
-| `MTLDynamicLibrary` (`RDNA4DynamicLibrary`), `RDNA4FunctionHandle`, `RDNA4VisibleFunctionTable` | `garnet_dynlib_vft.m` |
-| Render pipeline state (`RDNA4RenderPipelineState`), GPL fast-link, pre-warm | `garnet_pipelines.m` |
-| Compute pipeline state (`RDNA4ComputePipelineState`), heavy compile guard, ICB variants | `garnet_compute_pipelines.m` |
-| Shared encoder resource bindings (`RDNA4ResourceBindings`), descriptor filling, dummy resources | `garnet_pipeline_bindings.m` |
-| Format table, `RDNA4CommandSegment`, `RDNA4CommandQueue` | `garnet_commands.m` |
-| `RDNA4CommandBuffer`, fence wait, submission, IOSurface write-back, resource tracking | `garnet_command_buffer.m` |
-| `RDNA4Counter`, `RDNA4CounterSet`, `RDNA4CounterSampleBuffer`, timestamp sampling | `garnet_counters.m` |
-| `MTLLogState` host runtime, GPU ring-buffer lease pool, and completion-time log drain | `garnet_logstate.m` |
-| `RDNA4RenderEncoder`, dynamic state emission, render passes and draw paths | `garnet_render_encoder.m` |
-| `RDNA4ComputeEncoder`, `RDNA4BlitEncoder`, dispatch and copy/blit operations | `garnet_compute_blit_encoder.m` |
-| `RDNA4ArgumentPool` and `RDNA4CommandBuffer` argument preparation | `garnet_arguments.m` |
-| Argument table layouts, reflection stitching, incremental scanning, `RDNA4ArgumentEncoder` | `garnet_argument_encoder.m` |
-| GPU argument summary task/attempt runtime and Vulkan compute encode bridge | `garnet_argument_summary.m` |
-| Argument summary sampler-owner capture and epoch-ordered publication | `garnet_argument_summary_owners.m` |
-| Indirect command buffers (render & compute CPU/GPU paths, reset/copy transactions) | `garnet_icb.m` |
-| Indirect command execution on render, compute, and blit encoders | `garnet_icb_execute.m` |
-| Metal 3 Fast Resource Loading (`RDNA4IOFileHandle`, `RDNA4IOCommandQueue`, `RDNA4IOCommandBuffer`) | `garnet_io_queue.m` |
-| Metal 3 sparse/PRT backing pools, heaps, textures, and `RDNA4ResourceStateEncoder` | `garnet_sparse.m` |
-| Ray tracing IFT, argument-buffer BDA, pipeline handles, and capability gates | `garnet_rt_runtime.m` |
-| Ray tracing VK dispatch, compute pipes, staging/query pools, AS storage/handles, unit-box proxy | `garnet_rt_accel.m` |
-| Ray tracing AS descriptor validation, build/refit plans, and BLAS/TLAS sidecars | `garnet_rt_plan.m` |
-| Ray tracing acceleration structure command encoder and device/heap AS factories | `garnet_rt_encoder.m` |
-| Mesh and object shader pipelines, encoder bindings, and emulated/native draw paths | `garnet_mesh.m` |
-| `GarnetDevice` facade, System Profiler registration, GL-on-Metal drawable bridge | `garnet_device.m` |
-| Metal 4 allocator, command buffers, queues, argument tables, counter heaps, and commit feedback | `garnet_mtl4_cmd.m` |
-| Metal 4 compute, blit, acceleration structure, and render command adapters | `garnet_mtl4_enc.m` |
-| Metal 4 library and pipeline compiler, tensor storage and buffer views | `garnet_mtl4_compiler.m` |
-| Metal 4 machine learning pipeline and command encoder bridge (`MPSGraph` runtime loader) | `garnet_mtl4_ml.m` |
-| MetalFX routing (default-on FSR 3.1.6 and external provider interface), HLSL asset verification, FSR command recording | `garnet_metalfx.m`, `garnet_fsr3_metal.m` |
+| `core/gm_common.h` | Acyclic lock-rank validator (Ranks 1–5), injectable `gm_vk_dispatch_t` Vulkan vtable, `gm_platform_ops_t` OS hooks, SHA-256, and FNV-1a 64. |
+| `core/gm_gate_policy.{h,c}` | Process classification, Seatbelt probe latch, primary + legacy denylist/kill-file checks, WindowServer feature isolation, MetalFX/FG routing, Vulkan 1.4 request mask, `'GRNT'` probe, CoreImage env helper, and dump directory ACL guard. |
+| `core/gm_vk_device.{h,c}` | Vulkan 1.3/1.4 device lifecycle and feature negotiation, Dual-BAR Small-BAR/Full-BAR policy, Seatbelt-safe non-fatal `fsync` `VkPipelineCache` framing and async coalesced persistence, T1 + pipeline feedback telemetry, and `VK_ERROR_DEVICE_LOST` quarantine latch. |
+| `core/gm_memory_pool.{h,c}` | Slab sub-allocator, dedicated `_Atomic uint64_t` `vram_alloc_total` accounting isolated from host GTT allocations, fence-ordered deferred retirement, logical first-fit heap allocator, `MTLHeapTypeAutomatic` Private VRAM vs Shared/Managed cached-GTT routing, opt-in Full-BAR `GARNET_SHARED_VRAM=1` large-buffer BAR0 placement with OOM GTT fallback, `MTLHeapTypePlacement` validation, and `NoCopy` alignment checks. |
+| `core/gm_managed_lifecycle.{h,c}` | Dedicated VRAM headroom calculation, internal vs external 6-site BDA pinning split, monotonic `backing_gen`, immutable `contents` + full-usage cached-GTT shadow, hybrid adaptive lazy promotion triggers, and 85%/70% hysteresis idle VRAM shadow-demotion with anti-thrash cooldown. |
+| `core/gm_texture_format.{h,c}` | Metal-to-Vulkan pixel format table, depth/stencil/MSAA validation, integer render-target clear saturation and write-mask mapping, descriptor/view/swizzle checks, layout transition barriers (including unified image layouts), and Host Image Copy bounds guards. |
+| `core/gm_surface_display.{h,c}` | CRC32 and row-sampled diff signatures, IOSurface import and linear `VkImage` reuse cache, WindowServer `OPTIMAL` VRAM surface cache (GFX12 DCC format lists, capture exclusion, Class 2 write-observed admission, 50 ms idle flush), byte-range alias detector, resource ledger, multi-slot scanout flip, and adaptive condvar Present Hold. |
+| `core/gm_shader_xlate.{h,c}` | ABI v4 `libgarnetxlate` coordinator, persistent 64 MiB-stack worker pool and 64-slot coalescer, Tier-2 memcache, `O_NOFOLLOW` atomic disk cache and LRU trim, SPIR-V binary reflection, and WindowServer hot-swap state machine. |
+| `core/gm_pipeline_core.{h,c}` | Flat C11 PSO state structs, 256-entry Render PSO LRU, C11 open-addressing compute specialization hash table, GPL cache + `"GRBA"` archive merge, graphics-only opt-in async PSO, WindowServer pre-warm planner, and CoreML/MPS/MPSGraph WMMA dispatch hook (`gm_wmma_dispatch_hook`). |
+| `core/gm_binding_encode.{h,c}` | ABI v4 Set-0 packing using non-pinning internal VAs, fence-gated Set-1 bindless heap slot recycling, draw-state dirty-mask and `backing_gen` deduplication cache, push-constant deduplication, continuation `LOAD_OP_LOAD` suppression, and read-only `NoCopy` stage checks. |
+| `core/gm_command_sched.{h,c}` | 4-deep bounded multi-CB pipelining (plus serial-queue kill-switch), superseded display-copy elision, strict FIFO completion, timeline semaphores, CB-scoped `Managed` dirty upload filtering with fail-closed indirect-addressing fallback, narrowed GFX12 barrier `dstStage`, read-only `NoCopy` writeback refusal, deferred IOSurface publication, and per-CB telemetry ring. |
+| `core/gm_render_compute_encode.{h,c}` | Occlusion query pool state machine, Metal 4 `Suspending`/`Resuming` pass-chain lowering, render/compute/blit recording with read-only `NoCopy` command-buffer failure, integrated WMMA compute hook, `copyFromTensor:`, and `Private` indirect dispatch support. |
+| `core/gm_states_residency.{h,c}` | Hardware sampler deduplication and budget tracking, depth-stencil Vulkan state builder, and generation-stamped residency snapshots with O(1) buffer-only per-dispatch skip and dedicated non-async texture/heap side arrays. |
 
-Single-TU headers with process-local compatibility state remain included only by
-the compilation unit that owns them (`garnet_ca_sw_compat.h`,
-`garnet_coredisplay_compat.h`, `garnet_census.h` in `garnet_device.m`;
-`garnet_stitch_reflection.h` in `garnet_argument_encoder.m`;
-`garnet_icb_expand.h` in `garnet_icb.m`;
-`garnet_heap_backing.h` in `garnet_heaps.m`; `garnet_residency_set.h` in
-`garnet_states_residency.m`; `garnet_sparse.h` in `garnet_sparse.m`;
-`garnet_mesh.h` in `garnet_mesh.m`).
+## Portable Metal Shader Headers
 
-Sampler callers acquire and release canonical storage through
-`rdna4_sampler_storage_acquire` and `rdna4_sampler_storage_release`. Those two
-operations own map membership, reference counts, argument admission, reservation
-rollback and last-public-owner release. Callers adapt Metal descriptors or LOD
-overrides; they do not update storage counters. Handle creation retains the
-existing budget rule `committed = actual + reserved - reservedActual`.
+- `garnet_wmma_ext.h` — Portable MSL dense FP8 WMMA helper targeting GFX12 cooperative matrix lowering.
+- `garnet_sparse_wmma.h` — Portable MSL 2:4 structured-sparse WMMA helper targeting GFX12 `v_swmmac` lowering.
 
-Tests, fixtures, and runners live under `src/garnet-metal/tests/`:
-- `make -C src/garnet-metal/tests all` builds and runs the offline C11 host
-  suites (ASan + UBSan), assembled-device source-pin tests, and Python/shell
-  checks without a GPU.
-- `make -C src/garnet-metal/tests vulkan` runs the RT shader binding table
-  and Metal 4 allocator replays on a Vulkan device. The `rt-air-raygen` and
-  `rt-air-triangle` targets take the fork's `rt_raygen` test output as `AIR_RAYGEN`.
-- `run-metal-test.sh` builds and runs standalone macOS `.m` mock/VM fixtures.
-- `run-compatibility.py` drives the Tier 2 compatibility manifest
-  (`tier2-cases.json`).
-- Tests that include `GarnetDevice.m` compile normally via the single-TU bridge;
-  tests that extract or inspect full production source use `assemble-device.py`
-  to expand `garnet_*_internal.h` and `garnet_*.m` (plus legacy `*_impl.inc`
-  fixtures in `tests/test-validation-runner.py`).
+## Building & Offline Testing
+
+- **Linux host ASan+UBSan regression suite**: `make -C src/garnet-metal/tests CC=clang all`
+- **macOS modular bundle build**: `src/garnet-metal/build.sh`

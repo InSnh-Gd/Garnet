@@ -658,29 +658,46 @@ RDNA4_DNR(RDNA4SparseHeap)
     RDNA4_ONCE("sparseHeap newBufferWithLength:options: sparse heaps back sparse textures only; nil");
     return nil;
 }
-- (id)newBufferWithLength:(NSUInteger)l options:(MTLResourceOptions)o offset:(NSUInteger)off {
-    (void)l; (void)o; (void)off; return nil;
+- (id)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opts offset:(NSUInteger)off {
+    (void)len; (void)opts; (void)off;
+    return nil;
 }
-- (id)newBufferWithLength:(NSUInteger)l options:(MTLResourceOptions)o atOffset:(NSUInteger)off {
-    (void)l; (void)o; (void)off; return nil;
+- (id)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opts atOffset:(NSUInteger)off {
+    (void)len; (void)opts; (void)off;
+    return nil;
 }
-- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)off { (void)d; (void)off; return nil; }
-- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d atOffset:(NSUInteger)off { (void)d; (void)off; return nil; }
-- (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)al { (void)al; return [_pool availableBytes]; }
-- (NSUInteger)setPurgeableState:(NSUInteger)st { NSUInteger p = _purge; if (st >= 2 && st <= 4) _purge = st; return p; }
-- (id)device { return _dev; }
-- (NSString *)label { return _lbl; }
-- (void)setLabel:(NSString *)l { _lbl = [l copy]; }
-- (NSUInteger)size { return _size; }
-- (NSUInteger)usedSize { return [_pool usedBytes]; }
-- (NSUInteger)currentAllocatedSize { return _size; }
-- (NSUInteger)allocatedSize { return _size; }
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)off {
+    (void)desc; (void)off;
+    return nil;
+}
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)desc atOffset:(NSUInteger)off {
+    (void)desc; (void)off;
+    return nil;
+}
+- (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignBytes {
+    (void)alignBytes;
+    return [_pool availableBytes];
+}
+- (NSUInteger)setPurgeableState:(NSUInteger)nextState {
+    NSUInteger prev = _purge;
+    if (nextState >= 2 && nextState <= 4) _purge = nextState;
+    return prev;
+}
+- (MTLHeapType)type { return (MTLHeapType)RDNA4SP_HEAP_SPARSE; }
 - (MTLStorageMode)storageMode { return MTLStorageModePrivate; }
 - (MTLCPUCacheMode)cpuCacheMode { return (MTLCPUCacheMode)_cc; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return (MTLHazardTrackingMode)_hz; }
-- (NSUInteger)resourceOptions { return ((NSUInteger)MTLStorageModePrivate << 4) | _cc | ((NSUInteger)_hz << 8); }
+- (NSUInteger)allocatedSize { return _size; }
+- (NSUInteger)currentAllocatedSize { return _size; }
+- (NSUInteger)usedSize { return [_pool usedBytes]; }
+- (NSUInteger)size { return _size; }
+- (id)device { return _dev; }
+- (NSString *)label { return _lbl; }
+- (void)setLabel:(NSString *)labelText { _lbl = [labelText copy]; }
+- (NSUInteger)resourceOptions {
+    return ((NSUInteger)MTLStorageModePrivate << 4) | _cc | ((NSUInteger)_hz << 8);
+}
 - (NSUInteger)unfilteredResourceOptions { return [self resourceOptions]; }
-- (MTLHeapType)type { return (MTLHeapType)RDNA4SP_HEAP_SPARSE; }
 - (NSUInteger)protectionOptions { return 0; }
 - (uint64_t)gpuAddress { return 0; }
 - (uint64_t)memoryPoolId { return 0; }
@@ -1972,13 +1989,7 @@ RDNA4_DNR(RDNA4ResourceStateEncoder)
                         .size = sizeof(rawArgs),
                     };
                     vkCmdCopyBuffer(cmd, [op->indirectBuf vkBuffer], [stg vkBuffer], 1u, &bc);
-                    VkMemoryBarrier mb = {
-                        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
-                    };
-                    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                                         0u, 1u, &mb, 0u, NULL, 0u, NULL);
+                    gm_emit_transfer_to_host_barrier(cmd);
                 }, &unresolved);
                 if (!copyOk) {
                     if (unresolved) {

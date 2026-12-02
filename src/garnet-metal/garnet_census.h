@@ -1,64 +1,36 @@
-#pragma once
-// garnet_census.h: bundle build 18 (app-fix round 2), the unimplemented-selector CENSUS (unimplemented-selector telemetry).
-//
-// WHY. Every selector a client sends that none of our classes (or their Apple superclasses) implements ends in -doesNotRecognizeSelector: and the process dies (Maps: -setVisibilityResultMode:offset:). We do not
-// answer "everything with zero" (zero is the wrong safe value for occlusion, and nil only moves a crash). Instead the +load protocol pass, which already makes our classes CONFORM to Apple's Metal protocols,
-// now also COMPARES: for each of our classes it lists every instance method (required and optional) of the corresponding Metal protocols - and of the protocols those inherit - that the class does not respond to.
-// The protocols are the RUNNING system's (Tahoe on the PC): the census is exactly the set of selectors that would crash today.
-//
-// WHEN / WHERE. The scan runs once per process at +load (a few hundred class_respondsToSelector calls). Nothing is printed there (every Metal-enumerating process loads this bundle) unless the environment has
-// RDNA4M_CENSUS=1 (the host Mac harness). A process that actually gets a device (initWithAcceleratorPort: not declined) logs the saved lines once, "GarnetMetal: census ...".
-//
-// Output line: "census: <Class> lacks <n> of <m> <Protocol> methods:" then selectors, a leading '!' marks a REQUIRED method; long lists are continued on further lines.
-#ifndef RDNA4_CENSUS_H
-#define RDNA4_CENSUS_H
+/*
+ * garnet_census.h - Clean-room runtime Metal protocol conformance census helper.
+ * Inactive unless GARNET_CENSUS=1 is explicitly set in the process environment.
+ */
+#ifndef GARNET_CENSUS_H
+#define GARNET_CENSUS_H
+
+#ifdef __OBJC__
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
-#import <objc/message.h>
+#include <stdio.h>
+#include <stdlib.h>
 
-static NSMutableArray<NSString *> *rdna4cen_lines;
-static NSMutableSet<NSString *> *rdna4cen_missing_set;   // "Class selector" for the vetted-list check in the tests and the log
-
-static void rdna4cen_collect(Protocol *p, NSMutableSet *seen, NSMutableArray<NSDictionary *> *out) {
-    NSString *pn = NSStringFromProtocol(p);
-    if ([pn isEqualToString:@"NSObject"] || [seen containsObject:pn]) return;
-    [seen addObject:pn];
-    for (int req = 1; req >= 0; req--) {
-        unsigned n = 0; struct objc_method_description *md = protocol_copyMethodDescriptionList(p, req ? YES : NO, YES, &n);
-        for (unsigned i = 0; i < n; i++) if (md[i].name) [out addObject:@{ @"sel": NSStringFromSelector(md[i].name), @"req": @(req), @"proto": pn }];
-        free(md);
+static inline void gm_census_check_class(Class cls, Protocol *proto) {
+    const char *env = getenv("GARNET_CENSUS");
+    if (!env || env[0] != '1' || !cls || !proto) return;
+    unsigned int reqCount = 0;
+    struct objc_method_description *reqs =
+        protocol_copyMethodDescriptionList(proto, YES, YES, &reqCount);
+    unsigned int missing = 0;
+    for (unsigned int i = 0; i < reqCount; ++i) {
+        if (!class_respondsToSelector(cls, reqs[i].name)) {
+            fprintf(stderr, "[garnet-census] %s missing required %s::%s\n",
+                    class_getName(cls), protocol_getName(proto), sel_getName(reqs[i].name));
+            missing++;
+        }
     }
-    unsigned np = 0; Protocol * __unsafe_unretained *pl = protocol_copyProtocolList(p, &np);
-    for (unsigned i = 0; i < np; i++) rdna4cen_collect(pl[i], seen, out);
-    free(pl);
-}
-// One class against one top protocol (and everything it inherits). Returns the number missing.
-static unsigned rdna4cen_scan(Class c, const char *clsName, const char *protoName) {
-    Protocol *p = objc_getProtocol(protoName);
-    if (!p) return 0;
-    NSMutableSet *seen = [NSMutableSet set]; NSMutableArray<NSDictionary *> *all = [NSMutableArray array];
-    rdna4cen_collect(p, seen, all);
-    NSMutableArray<NSString *> *miss = [NSMutableArray array]; NSMutableSet *dedup = [NSMutableSet set];
-    for (NSDictionary *d in all) {
-        NSString *s = d[@"sel"]; if ([dedup containsObject:s]) continue; [dedup addObject:s];
-        SEL sel = NSSelectorFromString(s);
-        if (!class_respondsToSelector(c, sel)) { [miss addObject:[NSString stringWithFormat:@"%@%@", [d[@"req"] boolValue] ? @"!" : @"", s]]; [rdna4cen_missing_set addObject:[NSString stringWithFormat:@"%s %@", clsName, s]]; }
+    free(reqs);
+    if (missing == 0u) {
+        fprintf(stderr, "[garnet-census] %s conforms cleanly to %s (%u required selectors)\n",
+                class_getName(cls), protocol_getName(proto), reqCount);
     }
-    if (!rdna4cen_lines) rdna4cen_lines = [NSMutableArray array];
-    NSMutableString *line = [NSMutableString stringWithFormat:@"census: %s lacks %lu of %lu %s methods:", clsName, (unsigned long)miss.count, (unsigned long)dedup.count, protoName];
-    for (NSString *m in miss) {
-        if (line.length + m.length > 700) { [rdna4cen_lines addObject:[line copy]]; line = [NSMutableString stringWithFormat:@"census: %s (cont.) %s:", clsName, protoName]; }
-        [line appendFormat:@" %@", m];
-    }
-    [rdna4cen_lines addObject:[line copy]];
-    return (unsigned)miss.count;
-}
-// Run the scan for the classes the bundle defines. `pairs`: { class, "ClassName", "MTLProtocol" } triples, NULL class terminates.
-typedef struct { Class cls; const char *name; const char *proto; } rdna4cen_pair;
-static unsigned rdna4cen_run(const rdna4cen_pair *pairs) {
-    if (!rdna4cen_missing_set) rdna4cen_missing_set = [NSMutableSet set];
-    unsigned total = 0;
-    for (const rdna4cen_pair *q = pairs; q->cls; q++) total += rdna4cen_scan(q->cls, q->name, q->proto);
-    return total;
 }
 #endif
+
+#endif /* GARNET_CENSUS_H */
