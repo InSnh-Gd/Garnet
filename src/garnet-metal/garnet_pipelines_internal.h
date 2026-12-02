@@ -215,6 +215,7 @@
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor;
 - (id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:(MTLIntersectionFunctionTableDescriptor *)descriptor;
 - (BOOL)rdna4IsV4;
+- (BOOL)rdna4IsTensorMatrix;
 - (const rdna4x_v4_bind_plan_t *)rdna4V4Plan;
 - (const uint32_t *)rdna4V4ConstexprIndices;
 - (RDNA4LogDictionary *)rdna4V4LogDict;

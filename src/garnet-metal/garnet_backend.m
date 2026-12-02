@@ -2203,6 +2203,18 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT dgcProps = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_PROPERTIES_EXT };
 #endif
+        BOOL hasUnifiedLayouts = NO, hasCoopMatrixMaint1 = NO, hasShaderSplitBarrier = NO;
+        VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR unifiedLayoutsFeat = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR };
+        VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT coopMatrixMaint1Feat = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT };
+        VkPhysicalDeviceShaderSplitBarrierFeaturesEXT shaderSplitBarrierFeat = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SPLIT_BARRIER_FEATURES_EXT };
+#ifdef VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME
+        BOOL hasHostImageCopy = NO;
+        VkPhysicalDeviceHostImageCopyFeaturesEXT hostImageCopyFeat = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT };
+#endif
         const rdna4rtr_pipeline_mode_t traceMode =
             rdna4rtr_parse_pipeline_mode(rdna4_is_ws(), getenv("GARNET_RT_PIPELINE"));
         const BOOL requestTrace = (traceMode == RDNA4RTR_PIPELINE_FORCE);
@@ -2255,10 +2267,16 @@ static BOOL rdna4_radv_open_once(NSError **err) {
 #ifdef VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME
                 hasDgc |= !strcmp(ex[i].extensionName, VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME);
 #endif
+                hasUnifiedLayouts |= !strcmp(ex[i].extensionName, VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME);
+                hasShaderSplitBarrier |= !strcmp(ex[i].extensionName, VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME);
+#ifdef VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME
+                hasHostImageCopy |= !strcmp(ex[i].extensionName, VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME);
+#endif
                 if (probeMatrixExtensions) {
                     hasMatrix |= !strcmp(ex[i].extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
                     hasFloat8 |= !strcmp(ex[i].extensionName, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
                     hasBfloat16 |= !strcmp(ex[i].extensionName, VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME);
+                    hasCoopMatrixMaint1 |= !strcmp(ex[i].extensionName, VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME);
                 }
                 if (extCountResult == VK_SUCCESS && extListResult == VK_SUCCESS && (eligible14 & RDNA4G_VK14_FSR3))
                     hasComputeDerivatives |= !strcmp(ex[i].extensionName, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
@@ -2308,6 +2326,12 @@ static BOOL rdna4_radv_open_once(NSError **err) {
 #ifdef VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME
             if (hasDgc) { dgcFeat.pNext = f2Next; f2Next = &dgcFeat; }
 #endif
+            if (hasUnifiedLayouts) { unifiedLayoutsFeat.pNext = f2Next; f2Next = &unifiedLayoutsFeat; }
+            if (hasMatrix && hasCoopMatrixMaint1) { coopMatrixMaint1Feat.pNext = f2Next; f2Next = &coopMatrixMaint1Feat; }
+            if (hasShaderSplitBarrier) { shaderSplitBarrierFeat.pNext = f2Next; f2Next = &shaderSplitBarrierFeat; }
+#ifdef VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME
+            if (hasHostImageCopy) { hostImageCopyFeat.pNext = f2Next; f2Next = &hostImageCopyFeat; }
+#endif
             VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = f2Next };
             if (vkGetPhysicalDeviceFeatures2) vkGetPhysicalDeviceFeatures2(RDNA4R.pd, &f2);
             RDNA4LOG("radv: framebuffer-fetch support: rasterization_order_attachment_access ext %d (color feature %d, depth %d, stencil %d); dynamic_rendering_local_read ext %d (feature %d); attachment_feedback_loop_layout ext %d; dynamic_rendering ext %d; classic render-pass input attachments: core 1.0",
@@ -2331,6 +2355,12 @@ static BOOL rdna4_radv_open_once(NSError **err) {
 #endif
 #ifdef VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME
             dgcFeat.pNext = NULL;
+#endif
+            unifiedLayoutsFeat.pNext = NULL;
+            coopMatrixMaint1Feat.pNext = NULL;
+            shaderSplitBarrierFeat.pNext = NULL;
+#ifdef VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME
+            hostImageCopyFeat.pNext = NULL;
 #endif
             if (vkGetPhysicalDeviceProperties2 && pp.apiVersion >= VK_API_VERSION_1_2) {
                 VkPhysicalDeviceSampleLocationsPropertiesEXT slp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT };
@@ -2370,7 +2400,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
                 }
             }
         }
-        const char *devExts[48]; uint32_t devExtCount = 0;
+        const char *devExts[64]; uint32_t devExtCount = 0;
         const VkSubgroupFeatureFlags fsrSubgroupOps = VK_SUBGROUP_FEATURE_BASIC_BIT |
             VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT;
         unsigned fsrSearchWave = rdna4g_fsr3_search_wave(waveRange.minSubgroupSize, waveRange.maxSubgroupSize,
@@ -2640,12 +2670,70 @@ static BOOL rdna4_radv_open_once(NSError **err) {
                 devExts[devExtCount++] = VK_EXT_SHADER_FLOAT8_EXTENSION_NAME;
             }
             if (matrixCaps.types & RDNA4DC_MATRIX_BF16) {
-                bfloat16Feat.shaderBFloat16DotProduct = VK_FALSE;
                 bfloat16Feat.pNext = enabled13.pNext;
                 enabled13.pNext = &bfloat16Feat;
                 devExts[devExtCount++] = VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME;
             }
         }
+        BOOL enableCoopMatrixMaint1 = NO;
+        VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT enabledCoopMatrixMaint1 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT,
+            .cooperativeMatrixProperties2 = (matrixCaps.count && hasCoopMatrixMaint1) ? coopMatrixMaint1Feat.cooperativeMatrixProperties2 : VK_FALSE,
+            .cooperativeMatrixReductions = (matrixCaps.count && hasCoopMatrixMaint1) ? coopMatrixMaint1Feat.cooperativeMatrixReductions : VK_FALSE,
+            .cooperativeMatrixConversions = (matrixCaps.count && hasCoopMatrixMaint1) ? coopMatrixMaint1Feat.cooperativeMatrixConversions : VK_FALSE,
+            .cooperativeMatrixPerElementOperations = (matrixCaps.count && hasCoopMatrixMaint1) ? coopMatrixMaint1Feat.cooperativeMatrixPerElementOperations : VK_FALSE,
+            .cooperativeMatrixGetCoordinate = (matrixCaps.count && hasCoopMatrixMaint1) ? coopMatrixMaint1Feat.cooperativeMatrixGetCoordinate : VK_FALSE,
+        };
+        if (enabledCoopMatrixMaint1.cooperativeMatrixProperties2 ||
+            enabledCoopMatrixMaint1.cooperativeMatrixReductions ||
+            enabledCoopMatrixMaint1.cooperativeMatrixConversions ||
+            enabledCoopMatrixMaint1.cooperativeMatrixPerElementOperations ||
+            enabledCoopMatrixMaint1.cooperativeMatrixGetCoordinate) {
+            enableCoopMatrixMaint1 = YES;
+            enabledCoopMatrixMaint1.pNext = enabled13.pNext;
+            enabled13.pNext = &enabledCoopMatrixMaint1;
+            devExts[devExtCount++] = VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME;
+        }
+        BOOL enableShaderSplitBarrier = NO;
+        VkPhysicalDeviceShaderSplitBarrierFeaturesEXT enabledShaderSplitBarrier = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SPLIT_BARRIER_FEATURES_EXT,
+            .shaderSplitBarrier = (hasShaderSplitBarrier && shaderSplitBarrierFeat.shaderSplitBarrier) ? VK_TRUE : VK_FALSE,
+        };
+        if (enabledShaderSplitBarrier.shaderSplitBarrier) {
+            enableShaderSplitBarrier = YES;
+            enabledShaderSplitBarrier.pNext = enabled13.pNext;
+            enabled13.pNext = &enabledShaderSplitBarrier;
+            devExts[devExtCount++] = VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME;
+        }
+        BOOL enableUnifiedLayouts = garnet_radv_v021_unified_layouts_enabled(
+            (hasUnifiedLayouts && unifiedLayoutsFeat.unifiedImageLayouts) ? 1 : 0,
+            getenv("GARNET_NO_UNIFIED_LAYOUT")) != 0;
+        VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR enabledUnifiedLayouts = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR,
+            .unifiedImageLayouts = enableUnifiedLayouts ? VK_TRUE : VK_FALSE,
+            .unifiedImageLayoutsVideo = VK_FALSE,
+        };
+        if (enableUnifiedLayouts) {
+            enabledUnifiedLayouts.pNext = enabled13.pNext;
+            enabled13.pNext = &enabledUnifiedLayouts;
+            devExts[devExtCount++] = VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME;
+        }
+        BOOL enableHostImageCopy = NO;
+#ifdef VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME
+        enableHostImageCopy = garnet_radv_v021_hic_enabled(
+            (hasHostImageCopy && hostImageCopyFeat.hostImageCopy) ? 1 : 0,
+            RDNA4R.barPolicy.full_bar,
+            getenv("GARNET_NO_HIC")) != 0;
+        VkPhysicalDeviceHostImageCopyFeaturesEXT enabledHostImageCopy = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT,
+            .hostImageCopy = enableHostImageCopy ? VK_TRUE : VK_FALSE,
+        };
+        if (enableHostImageCopy) {
+            enabledHostImageCopy.pNext = enabled13.pNext;
+            enabled13.pNext = &enabledHostImageCopy;
+            devExts[devExtCount++] = VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME;
+        }
+#endif
         RDNA4LOG("radv: VK_EXT_image_drm_format_modifier %s (VK_KHR_image_format_list is core at API 1.2)", RDNA4R.drmModExt ? "enabled" : "unavailable");
         const int killAsyncCompute = rdna4_sb_access_exists(GARNET_NO_ASYNC_COMPUTE_FILE) ? 1 : 0;
         const int wantAsyncCompute = garnet_async_compute_device_enable(
@@ -2685,7 +2773,8 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         r = vkCreateDevice(RDNA4R.pd, &dci, NULL, &RDNA4R.dev);
         if ((fsr3Compute || enabled13.subgroupSizeControl || enabled13.synchronization2 || matrixCaps.count ||
              enabledTrace.rayTracingPipeline || enabledMlas.multiLevelAccelerationStructure ||
-             enableCalibratedTimestamps || enablePipeRobust || enableMaint5 || enableDgc) &&
+             enableCalibratedTimestamps || enablePipeRobust || enableMaint5 || enableDgc ||
+             enableCoopMatrixMaint1 || enableShaderSplitBarrier || enableUnifiedLayouts || enableHostImageCopy) &&
             (r == VK_ERROR_FEATURE_NOT_PRESENT || r == VK_ERROR_EXTENSION_NOT_PRESENT)) {
             RDNA4LOG_WARN("radv: device rejected opt-in Vulkan features (%d); keeping the existing Metal paths", r);
             dci.enabledExtensionCount = baseExtensionCount;
@@ -2701,6 +2790,10 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             enablePipeRobust = NO;
             enableMaint5 = NO;
             enableDgc = NO;
+            enableCoopMatrixMaint1 = NO;
+            enableShaderSplitBarrier = NO;
+            enableUnifiedLayouts = NO;
+            enableHostImageCopy = NO;
             fsr3Compute = NO;
             matrixCaps = (rdna4dc_matrix_caps){0};
             r = vkCreateDevice(RDNA4R.pd, &dci, NULL, &RDNA4R.dev);
@@ -2719,6 +2812,38 @@ static BOOL rdna4_radv_open_once(NSError **err) {
                      a8fp.optimalTilingFeatures, RDNA4R.a8UnormNative ? "enabled" : "unavailable (R8 swizzle fallback)");
         }
 #endif
+        RDNA4R.getFormatProps2 = (PFN_vkGetPhysicalDeviceFormatProperties2)rdna4_gipa(RDNA4R.inst, "vkGetPhysicalDeviceFormatProperties2");
+        if (!RDNA4R.getFormatProps2)
+            RDNA4R.getFormatProps2 = (PFN_vkGetPhysicalDeviceFormatProperties2)rdna4_gipa(RDNA4R.inst, "vkGetPhysicalDeviceFormatProperties2KHR");
+        RDNA4R.unifiedLayouts = enableUnifiedLayouts;
+        RDNA4R.coopMatrixMaint1 = enableCoopMatrixMaint1;
+        RDNA4R.shaderSplitBarrier = enableShaderSplitBarrier;
+        RDNA4R.shaderBFloat16DotProduct = ((matrixCaps.types & RDNA4DC_MATRIX_BF16) && bfloat16Feat.shaderBFloat16DotProduct) ? YES : NO;
+        RDNA4R.hicReadMaxBytes = garnet_radv_v021_hic_read_max_bytes(getenv("GARNET_HIC_READ_MAX_KB"));
+        RDNA4R.hostImageCopy = NO;
+#ifdef VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME
+        if (enableHostImageCopy && RDNA4R.barPolicy.full_bar == 1 && vkGetDeviceProcAddr) {
+            RDNA4R.copyMemoryToImage = (PFN_vkCopyMemoryToImageEXT)vkGetDeviceProcAddr(RDNA4R.dev, "vkCopyMemoryToImageEXT");
+            if (!RDNA4R.copyMemoryToImage)
+                RDNA4R.copyMemoryToImage = (PFN_vkCopyMemoryToImageEXT)vkGetDeviceProcAddr(RDNA4R.dev, "vkCopyMemoryToImage");
+            RDNA4R.copyImageToMemory = (PFN_vkCopyImageToMemoryEXT)vkGetDeviceProcAddr(RDNA4R.dev, "vkCopyImageToMemoryEXT");
+            if (!RDNA4R.copyImageToMemory)
+                RDNA4R.copyImageToMemory = (PFN_vkCopyImageToMemoryEXT)vkGetDeviceProcAddr(RDNA4R.dev, "vkCopyImageToMemory");
+            RDNA4R.transitionImageLayout = (PFN_vkTransitionImageLayoutEXT)vkGetDeviceProcAddr(RDNA4R.dev, "vkTransitionImageLayoutEXT");
+            if (!RDNA4R.transitionImageLayout)
+                RDNA4R.transitionImageLayout = (PFN_vkTransitionImageLayoutEXT)vkGetDeviceProcAddr(RDNA4R.dev, "vkTransitionImageLayout");
+            RDNA4R.hostImageCopy = (RDNA4R.getFormatProps2 && RDNA4R.copyMemoryToImage &&
+                                    RDNA4R.copyImageToMemory && RDNA4R.transitionImageLayout) ? YES : NO;
+        }
+#endif
+        RDNA4LOG("radv: unified_image_layouts %s, host_image_copy %s (fullBar=%d readMaxKiB=%llu), bfloat16Dot=%d, coopMatrixMaint1=%d, splitBarrier=%d",
+                 RDNA4R.unifiedLayouts ? "enabled" : "disabled",
+                 RDNA4R.hostImageCopy ? "enabled" : "disabled",
+                 RDNA4R.barPolicy.full_bar,
+                 (unsigned long long)(RDNA4R.hicReadMaxBytes >> 10),
+                 RDNA4R.shaderBFloat16DotProduct ? 1 : 0,
+                 RDNA4R.coopMatrixMaint1 ? 1 : 0,
+                 RDNA4R.shaderSplitBarrier ? 1 : 0);
         if (enableCalibratedTimestamps && vkGetDeviceProcAddr)
             RDNA4R.calibratedTimestamps = (PFN_vkGetCalibratedTimestampsKHR)vkGetDeviceProcAddr(RDNA4R.dev, "vkGetCalibratedTimestampsKHR");
         if (enabled13.synchronization2 && vkGetDeviceProcAddr)

@@ -384,13 +384,15 @@ static inline garnet_seg_barrier_plan_t garnet_managed_post_transfer_barrier_pla
     VkShaderStageFlags _boundPushStageMask;
     uint32_t _boundPushOff, _boundPushSize;
     uint8_t _boundPush[RDNA4X_V4_MAX_PUSH_BYTES];
+    rdna4mtl4_arguments _v4DirectArgsV, _v4DirectArgsF;
+    BOOL _v4DirectArgsVActive, _v4DirectArgsFActive;
 }
 - (instancetype)initWithCommandBuffer:(id)cb descriptor:(MTLRenderPassDescriptor *)d;
 - (RDNA4RenderScratch *)rdna4EnsureScratch;
 - (void)rdna4ReleaseRenderHandles;
 @end
 
-@interface RDNA4ComputeEncoder : _MTLCommandEncoder { RDNA4CommandBuffer *_cb; BOOL _ended; NSString *_lbl; RDNA4ComputePipelineState *_pso; MTLComputePipelineReflection *_roReflection; RDNA4StageState _st; uint32_t _roWarn; NSMutableSet *_argumentResources, *_argumentWritable, *_samplerBindings; RDNA4ResourceBindings *_resourceBindings; BOOL _rbBorrowed, _resSnapDirty, _hasDispatched; uint64_t _texSyncedLo, _texSyncedHi; rdna4x_v4_stage_inputs_t *_v4In; NSUInteger _threadgroupBytes; NSUInteger _tgMemLengths[RDNA4_ICB_MAX_TG_MEM_INDICES]; uint32_t _tgLens32[RDNA4_ICB_MAX_TG_MEM_INDICES]; MTLRegion _stageInRegion; BOOL _hasStageInRegion; id<RDNA4CounterSampleBufferInternal> _csbEnd[RDNA4CNT_MAX_PASS_ATTACHMENTS]; NSUInteger _csbEndIdx[RDNA4CNT_MAX_PASS_ATTACHMENTS]; uint32_t _nCsbEnd; VkPipeline _boundPipe; VkPipelineLayout _boundLayout; VkDescriptorSet _boundSet; uint32_t _boundLocal[3]; BOOL _boundIndirect, _boundMultiRegion; uint32_t _boundTgElems[RDNA4_WG_MAX_SLOTS]; uint32_t _boundTgCount; uint64_t _boundSparseLo, _boundSparseHi; uint32_t _boundPC[12]; BOOL _boundPCValid; uint64_t _compSegSerial; BOOL _compStateDirty; BOOL _boundPushValid; VkPipelineLayout _boundPushLayout; VkShaderStageFlags _boundPushStageMask; uint32_t _boundPushOff, _boundPushSize; uint8_t _boundPush[RDNA4X_V4_MAX_PUSH_BYTES]; NSUInteger _dispatchType; BOOL _pendingSerialBarrier; VkPipelineLayout _v4CompBindlessLayout, _v4CompSet0Layout; }
+@interface RDNA4ComputeEncoder : _MTLCommandEncoder { RDNA4CommandBuffer *_cb; BOOL _ended; NSString *_lbl; RDNA4ComputePipelineState *_pso; MTLComputePipelineReflection *_roReflection; RDNA4StageState _st; uint32_t _roWarn; NSMutableSet *_argumentResources, *_argumentWritable, *_samplerBindings; RDNA4ResourceBindings *_resourceBindings; BOOL _rbBorrowed, _resSnapDirty, _hasDispatched; uint64_t _texSyncedLo, _texSyncedHi; rdna4x_v4_stage_inputs_t *_v4In; NSUInteger _threadgroupBytes; NSUInteger _tgMemLengths[RDNA4_ICB_MAX_TG_MEM_INDICES]; uint32_t _tgLens32[RDNA4_ICB_MAX_TG_MEM_INDICES]; MTLRegion _stageInRegion; BOOL _hasStageInRegion; id<RDNA4CounterSampleBufferInternal> _csbEnd[RDNA4CNT_MAX_PASS_ATTACHMENTS]; NSUInteger _csbEndIdx[RDNA4CNT_MAX_PASS_ATTACHMENTS]; uint32_t _nCsbEnd; VkPipeline _boundPipe; VkPipelineLayout _boundLayout; VkDescriptorSet _boundSet; uint32_t _boundLocal[3]; BOOL _boundIndirect, _boundMultiRegion; uint32_t _boundTgElems[RDNA4_WG_MAX_SLOTS]; uint32_t _boundTgCount; uint64_t _boundSparseLo, _boundSparseHi; uint32_t _boundPC[12]; BOOL _boundPCValid; uint64_t _compSegSerial; BOOL _compStateDirty; BOOL _boundPushValid; VkPipelineLayout _boundPushLayout; VkShaderStageFlags _boundPushStageMask; uint32_t _boundPushOff, _boundPushSize; uint8_t _boundPush[RDNA4X_V4_MAX_PUSH_BYTES]; NSUInteger _dispatchType; BOOL _pendingSerialBarrier; VkPipelineLayout _v4CompBindlessLayout, _v4CompSet0Layout; rdna4mtl4_arguments _v4DirectArgs; BOOL _v4DirectArgsActive; }
 - (instancetype)initWithCommandBuffer:(id)cb dispatchType:(NSUInteger)dispatchType;
 - (instancetype)initWithCommandBuffer:(id)cb compute:(int)dummy;
 - (instancetype)initWithCommandBuffer:(id)cb descriptor:(MTLComputePassDescriptor *)d;
@@ -409,6 +411,7 @@ static inline garnet_seg_barrier_plan_t garnet_managed_post_transfer_barrier_pla
 - (void)rdna4BeginPass;
 - (void)rdna4OccDraw;
 - (void)rdna4Need:(RDNA4Texture *)t layout:(VkImageLayout)l;
+- (void)rdna4SetV4DirectArguments:(const rdna4mtl4_arguments *)args fragment:(BOOL)frag;
 - (void)setTessellationFactorBuffer:(id)b offset:(NSUInteger)off instanceStride:(NSUInteger)st;
 - (void)drawPatches:(NSUInteger)cp patchStart:(NSUInteger)ps patchCount:(NSUInteger)pc patchIndexBuffer:(id)pib patchIndexBufferOffset:(NSUInteger)pio instanceCount:(NSUInteger)ic baseInstance:(NSUInteger)bi;
 - (void)drawIndexedPatches:(NSUInteger)cp patchStart:(NSUInteger)ps patchCount:(NSUInteger)pc patchIndexBuffer:(id)pib patchIndexBufferOffset:(NSUInteger)pio controlPointIndexBuffer:(id)cpib controlPointIndexBufferOffset:(NSUInteger)cpio instanceCount:(NSUInteger)ic baseInstance:(NSUInteger)bi;
@@ -419,6 +422,7 @@ static inline garnet_seg_barrier_plan_t garnet_managed_post_transfer_barrier_pla
 - (void)rdna4OwnResource:(id)object kind:(uint32_t)kind fragment:(BOOL)fragment index:(NSUInteger)index;
 - (void)rdna4ICBComputeBarrier;
 - (void)rdna4ResetComputeCache;
+- (void)rdna4SetV4DirectArguments:(const rdna4mtl4_arguments *)args;
 @end
 
 @interface RDNA4BlitEncoder (GarnetInternalMethods)

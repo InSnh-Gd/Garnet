@@ -137,10 +137,12 @@ static void rdna4_ios_upload(RDNA4CommandBuffer *cb, RDNA4Texture *t) {
         const uint32_t seed = ios ? IOSurfaceGetSeed(ios) : 0u;
         if (!rdna4_vs_needs_upload([t rdna4VramSurfId], seed, YES, NO, NO)) return;
         rdna4_full_barrier(cmd);
-        rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        const VkImageLayout dstLay = rdna4_use_layout(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        rdna4_tex_to(cmd, t, dstLay);
         VkBufferImageCopy bic = { .bufferOffset = [t rdna4IOSOffset], .bufferRowLength = (uint32_t)([t rdna4IOSBytesPerRow] / [t bytesPerPixel]), .bufferImageHeight = 0,
             .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { (uint32_t)[t width], (uint32_t)[t height], 1 } };
-        vkCmdCopyBufferToImage(cmd, [t rdna4IOSBuffer], [t vkImage], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+        vkCmdCopyBufferToImage(cmd, [t rdna4IOSBuffer], [t vkImage], dstLay, 1, &bic);
+        [t rdna4SetLastWriterWasGfxAttachment:NO];
         rdna4_full_barrier(cmd);
         [cb rdna4NoteFullBarrier];
         return;
@@ -149,10 +151,12 @@ static void rdna4_ios_upload(RDNA4CommandBuffer *cb, RDNA4Texture *t) {
     if ([t rdna4IOSLinear]) { [cb rdna4NoteFullBarrier]; return; }
     IOSurfaceRef pathBIos = rdna4_vs_enabled() ? [t rdna4IOSRef] : NULL;
     const uint32_t pathBSeed = pathBIos ? IOSurfaceGetSeed(pathBIos) : 0u;
-    rdna4_image_transition(cmd, t, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    const VkImageLayout dstLay = rdna4_use_layout(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    rdna4_image_transition(cmd, t, VK_IMAGE_LAYOUT_UNDEFINED, dstLay);
     VkBufferImageCopy bic = { .bufferOffset = [t rdna4IOSOffset], .bufferRowLength = (uint32_t)([t rdna4IOSBytesPerRow] / [t bytesPerPixel]), .bufferImageHeight = 0,
         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { (uint32_t)[t width], (uint32_t)[t height], 1 } };
-    vkCmdCopyBufferToImage(cmd, [t rdna4IOSBuffer], [t vkImage], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+    vkCmdCopyBufferToImage(cmd, [t rdna4IOSBuffer], [t vkImage], dstLay, 1, &bic);
+    [t rdna4SetLastWriterWasGfxAttachment:NO];
     rdna4_full_barrier(cmd);
     [cb rdna4NoteFullBarrier];
     if (pathBIos) {
@@ -171,10 +175,16 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t
             rdna4_vs_note_write([t rdna4VramSurfId], seed, NO);
             return YES;   // Phase B: stays resident in 320 GB/s OPTIMAL VRAM; 50 ms idle timer handles host quiescence
         }
-        rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        const VkImageLayout srcLay = rdna4_use_layout(t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        if ([t layout] == srcLay) {
+            VkMemoryBarrier pre = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT };
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0, NULL, 0, NULL);
+        }
+        rdna4_tex_to(cmd, t, srcLay);
         VkBufferImageCopy bic = { .bufferOffset = [t rdna4IOSOffset], .bufferRowLength = (uint32_t)([t rdna4IOSBytesPerRow] / [t bytesPerPixel]), .bufferImageHeight = 0,
             .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { (uint32_t)[t width], (uint32_t)[t height], 1 } };
-        vkCmdCopyImageToBuffer(cmd, [t vkImage], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, [t rdna4IOSBuffer], 1, &bic);
+        vkCmdCopyImageToBuffer(cmd, [t vkImage], srcLay, [t rdna4IOSBuffer], 1, &bic);
+        [t rdna4SetLastWriterWasGfxAttachment:NO];
         VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT };
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
         rdna4_vs_note_write([t rdna4VramSurfId], seed, YES);
@@ -183,10 +193,16 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t
     id tb = [t buffer];
     const BOOL isManagedDual = ([tb isKindOfClass:[RDNA4Buffer class]] && [(RDNA4Buffer *)tb rdna4ManagedDual]) ? YES : NO;
     if (![t rdna4IOSLinear]) {
-        rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        const VkImageLayout srcLay = rdna4_use_layout(t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        if ([t layout] == srcLay) {
+            VkMemoryBarrier pre = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT };
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0, NULL, 0, NULL);
+        }
+        rdna4_tex_to(cmd, t, srcLay);
         VkBufferImageCopy bic = { .bufferOffset = [t rdna4IOSOffset], .bufferRowLength = (uint32_t)([t rdna4IOSBytesPerRow] / [t bytesPerPixel]), .bufferImageHeight = 0,
             .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { (uint32_t)[t width], (uint32_t)[t height], 1 } };
-        vkCmdCopyImageToBuffer(cmd, [t vkImage], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, [t rdna4IOSBuffer], 1, &bic);
+        vkCmdCopyImageToBuffer(cmd, [t vkImage], srcLay, [t rdna4IOSBuffer], 1, &bic);
+        [t rdna4SetLastWriterWasGfxAttachment:NO];
     }
     if (garnet_ios_writeback_needs_host_sync(isManagedDual ? 1 : 0)) {
         VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT };
@@ -209,7 +225,8 @@ static void rdna4s_record_copy_img(VkCommandBuffer cmd, RDNA4Texture *t, const r
     const uint32_t gw = xd ? xd->w : RDNA4S.pw, gh = xd ? xd->h : RDNA4S.ph, gp = xd ? xd->pitch_bytes : RDNA4S.pitch;
     VkDeviceSize all = (VkDeviceSize)gp * gh;
     rdna4df_rect_t full = { 0, 0, (int32_t)gw, (int32_t)gh };
-    rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    const VkImageLayout srcLay = rdna4_use_layout(t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    rdna4_tex_to(cmd, t, srcLay);
     if (pl->base >= 0) {
         VkBufferCopy bc = { .srcOffset = 0, .dstOffset = 0, .size = all }; vkCmdCopyBuffer(cmd, RDNA4S.buf[pl->base], RDNA4S.buf[slot], 1, &bc);
         VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT };
@@ -218,7 +235,8 @@ static void rdna4s_record_copy_img(VkCommandBuffer cmd, RDNA4Texture *t, const r
     if (!rdna4df_img_region(pl->base >= 0 ? pl->rect : full, gw, gh, gp, 4, &g)) return;   // empty partial rectangle: only the base copy (same as the buffer path); full frames were validated by rdna4df_img_ok
     VkBufferImageCopy bic = { .bufferOffset = g.buf_off, .bufferRowLength = g.row_len, .bufferImageHeight = 0, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
         .imageOffset = { (int32_t)g.x, (int32_t)g.y, 0 }, .imageExtent = { g.w, g.h, 1 } };
-    vkCmdCopyImageToBuffer(cmd, [t vkImage], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, xd ? RDNA4XI(pl->inst).buf[slot] : RDNA4S.buf[slot], 1, &bic);   // the planned instance's slot buffer
+    vkCmdCopyImageToBuffer(cmd, [t vkImage], srcLay, xd ? RDNA4XI(pl->inst).buf[slot] : RDNA4S.buf[slot], 1, &bic);   // the planned instance's slot buffer
+    [t rdna4SetLastWriterWasGfxAttachment:NO];
     atomic_fetch_add(&rdna4s_imgcopies, 1);
 }
 // Build 16 (P1): the touch of an IOSurface texture `t` by command buffer `cb`: retains it, takes the F3 use count, and does what the aliasing rules (garnet_ioalias.h) demand before the caller's own commands:
@@ -2062,14 +2080,17 @@ static BOOL rdna4_record_managed_buf_upload(VkCommandBuffer cmd, RDNA4Buffer *bu
         rdna4_ios_usek(self, texture, !writable, writable, RDNA4DF_W_COMPUTE);
         if (_encErr) { result = VK_ERROR_INITIALIZATION_FAILED; break; }
         images[index].layout = [texture layout];
-        result = garnet_fx_image_plan(&images[index], [texture rdna4IOSLinear], bindings[index].storageFormat, &after[index]);
+        result = garnet_fx_image_plan(&images[index], [texture rdna4IOSLinear] || RDNA4R.unifiedLayouts, bindings[index].storageFormat, &after[index]);
         if (result != VK_SUCCESS) break;
     }
     if (result == VK_SUCCESS) {
         VkCommandBuffer command = [self vk];
         rdna4_full_barrier(command);
         for (NSUInteger index = 0; index < count; ++index)
-            if (textures[index]) rdna4_tex_to(command, textures[index], images[index].layout);
+            if (textures[index]) {
+                rdna4_tex_to(command, textures[index], images[index].layout);
+                [textures[index] rdna4SetLastWriterWasGfxAttachment:NO];
+            }
         [self rdna4RetainEncoded:retirement];
         result = record(command, images, &retirement->submission);
         if (result == VK_SUCCESS) {
@@ -2449,15 +2470,21 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
     const VkDeviceSize all = (VkDeviceSize)gp * gh;
     const rdna4df_rect_t full = { 0, 0, (int32_t)gw, (int32_t)gh };
     const VkImage img = [t vkImage];
-    if (savedLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+    const VkImageLayout srcLay = rdna4_use_layout(t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    if (savedLayout != srcLay) {
         VkImageMemoryBarrier toSrc = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
             .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-            .oldLayout = savedLayout, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .oldLayout = savedLayout, .newLayout = srcLay,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .image = img, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              0, 0, NULL, 0, NULL, 1, &toSrc);
+    } else {
+        VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT };
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 1, &mb, 0, NULL, 0, NULL);
     }
     if (pl->base >= 0) {
         VkBufferCopy bc = { .srcOffset = 0, .dstOffset = 0, .size = all };
@@ -2471,18 +2498,24 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
         VkBufferImageCopy bic = { .bufferOffset = g.buf_off, .bufferRowLength = g.row_len, .bufferImageHeight = 0,
             .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
             .imageOffset = { (int32_t)g.x, (int32_t)g.y, 0 }, .imageExtent = { g.w, g.h, 1 } };
-        vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, slotBufs[slot], 1, &bic);
+        vkCmdCopyImageToBuffer(cmd, img, srcLay, slotBufs[slot], 1, &bic);
         atomic_fetch_add(&rdna4s_imgcopies, 1);
     }
-    if (savedLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+    if (savedLayout != srcLay) {
         VkImageMemoryBarrier back = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
             .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .newLayout = savedLayout,
+            .oldLayout = srcLay, .newLayout = savedLayout,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .image = img, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                              0, 0, NULL, 0, NULL, 1, &back);
+    } else {
+        VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0, 1, &mb, 0, NULL, 0, NULL);
     }
 }
 

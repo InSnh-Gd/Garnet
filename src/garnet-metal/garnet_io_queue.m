@@ -1043,10 +1043,12 @@ RDNA4_DNR(RDNA4IOCommandBuffer)
     pthread_mutex_lock(&rdna4_io_gpu_mu);
     BOOL gpuOK = rdna4_oneshot(&gpuErr, ^(VkCommandBuffer cmd) {
         (void)custom;
-        rdna4_tex_to(cmd, tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        vkCmdCopyBufferToImage(cmd, [stg vkBuffer], [tex vkImage],
-                               rdna4_use_layout(tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), 1, &bic);
+        const VkImageLayout dstLay = rdna4_use_layout(tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        if ([tex layout] == dstLay) rdna4_full_barrier(cmd);
+        rdna4_tex_to(cmd, tex, dstLay);
+        vkCmdCopyBufferToImage(cmd, [stg vkBuffer], [tex vkImage], dstLay, 1, &bic);
         rdna4_tex_to(cmd, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        [tex rdna4SetLastWriterWasGfxAttachment:NO];
         rdna4_full_barrier(cmd);
     }, &unresolved);
     pthread_mutex_unlock(&rdna4_io_gpu_mu);

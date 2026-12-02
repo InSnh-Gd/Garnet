@@ -850,6 +850,7 @@ RDNA4_DNR(RDNA4ComputePipelineState)
 - (const rdna4_argument_scan_reflection_plan *)scanPlan { return &_scan; }
 - (BOOL)rdna4HasAddressRegistry { return _hasAddressRegistry; }
 - (BOOL)rdna4IsV4 { return _isV4; }
+- (BOOL)rdna4IsTensorMatrix { return _tensorMatrix; }
 - (NSString *)rdna4MatmulPath { return _wmmaFastPath ? @"wmma" : (_tensorMatrix ? @"v010" : @"canon"); }
 - (const rdna4x_v4_bind_plan_t *)rdna4V4Plan { return &_v4Plan; }
 - (const uint32_t *)rdna4V4ConstexprIndices { return _v4ConstexprIdx; }

@@ -61,7 +61,7 @@ GARNET_INTERNAL VkPrimitiveTopology rdna4_topo(MTLPrimitiveType t) {
 // Without ordered attachment access, the encoder emits one primitive per draw
 // and uses the self-dependency to make each primitive's writes visible.
 GARNET_INTERNAL VkRenderPass rdna4_mk_rp(const VkAttachmentDescription *ads, uint32_t na, uint32_t nd, BOOL fetch) {
-    VkAttachmentReference refs[8], ins[8], dref = { na, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };   // bundle 10: nd = 1: ads[na] is the depth/stencil attachment
+    VkAttachmentReference refs[8], ins[8], dref = { na, nd ? ads[na].finalLayout : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };   // bundle 10: nd = 1: ads[na] is the depth/stencil attachment
     for (uint32_t i = 0; i < na; i++) { refs[i] = (VkAttachmentReference){ i, fetch ? VK_IMAGE_LAYOUT_GENERAL : ads[i].finalLayout }; ins[i] = (VkAttachmentReference){ i, VK_IMAGE_LAYOUT_GENERAL }; }
     VkSubpassDescription sp = { .flags = fetch && RDNA4R.orderedColorAccess ? VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT : 0,
         .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = na, .pColorAttachments = refs,
@@ -261,8 +261,10 @@ static VkRenderPass rdna4_mk_rp_c(const VkAttachmentDescription *ads, uint32_t n
             .loadOp = ca.loadAction == MTLLoadActionClear ? VK_ATTACHMENT_LOAD_OP_CLEAR : load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
             .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
             .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-            .initialLayout = wholeImg || attachmentLayout == VK_IMAGE_LAYOUT_GENERAL ? attachmentLayout :
-                (load || preserveOutsideClear ? [t layout] : VK_IMAGE_LAYOUT_UNDEFINED),
+            .initialLayout = garnet_radv_v021_attachment_initial_layout(
+                RDNA4R.unifiedLayouts ? 1 : 0, [t rdna4IOSLinear] ? 1 : 0,
+                wholeImg ? 1 : 0, !(load || preserveOutsideClear) ? 1 : 0,
+                [t layout], attachmentLayout),
             .finalLayout = attachmentLayout };
         if (ca.loadAction == MTLLoadActionClear) _clrm |= 1u << na;
         if (is3D) {
@@ -287,6 +289,7 @@ static VkRenderPass rdna4_mk_rp_c(const VkAttachmentDescription *ads, uint32_t n
         } else
         _sc->cvs[na] = (VkClearValue){ .color = { .float32 = { (float)c.red, (float)c.green, (float)c.blue, (float)c.alpha } } };
         [t setLayout:attachmentLayout];
+        [t rdna4SetLastWriterWasGfxAttachment:YES];
         // bundle 10: store action / multisample resolve.  The attachment itself is always stored; a resolve texture receives vkCmdResolveImage at endEncoding (a pass may be split, so never inside it).
         _sc->slvl[na] = (uint32_t)lvl; _sc->sslice[na] = (uint32_t)ca.slice; _sc->sact[na] = (NSUInteger)ca.storeAction; _rtex[na] = ca.resolveTexture; _sc->rlvl[na] = (uint32_t)ca.resolveLevel; _sc->rslice[na] = (uint32_t)ca.resolveSlice;
         if (ca.resolveTexture)
@@ -319,10 +322,14 @@ static VkRenderPass rdna4_mk_rp_c(const VkAttachmentDescription *ads, uint32_t n
         else if (dw < _w || dh < _h) { RDNA4LOG_WARN("render pass: the depth/stencil attachment (%ux%u) is smaller than the colour attachments (%ux%u); refused", dw, dh, _w, _h); RFAIL(); }
         rdna4rp_ds_t ops; rdna4rp_ds(asp, dtI != nil, (unsigned)da.loadAction, stI != nil, (unsigned)sa.loadAction, [dt layout] == VK_IMAGE_LAYOUT_UNDEFINED, &ops);
         BOOL wholeImg = [dt rdna4Levels] > 1 || [dt rdna4ImageLayers] > 1 || ds3D;
-        if (wholeImg) rdna4_tex_to([_cb vk], dt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        VkImageLayout dsAttachmentLayout = rdna4_use_layout(dt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        if (wholeImg) rdna4_tex_to([_cb vk], dt, dsAttachmentLayout);
         _sc->ads[na] = (VkAttachmentDescription){ .format = [dt vkFormat], .samples = (VkSampleCountFlagBits)tsm,
             .loadOp = (VkAttachmentLoadOp)ops.depthLoad, .storeOp = (VkAttachmentStoreOp)ops.depthStore, .stencilLoadOp = (VkAttachmentLoadOp)ops.stencilLoad, .stencilStoreOp = (VkAttachmentStoreOp)ops.stencilStore,
-            .initialLayout = wholeImg ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : ops.undefinedInitial ? VK_IMAGE_LAYOUT_UNDEFINED : [dt layout], .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+            .initialLayout = garnet_radv_v021_attachment_initial_layout(
+                RDNA4R.unifiedLayouts ? 1 : 0, 0, wholeImg ? 1 : 0,
+                ops.undefinedInitial ? 1 : 0, [dt layout], dsAttachmentLayout),
+            .finalLayout = dsAttachmentLayout };
         _sc->cvs[na] = (VkClearValue){ .depthStencil = { (float)da.clearDepth, (uint32_t)sa.clearStencil } };
         if (ds3D) {
             views[na] = [dt rdna4AttView3DLevel:(uint32_t)lvl depthPlane:(uint32_t)dpl layerCount:_layers];
@@ -351,7 +358,8 @@ static VkRenderPass rdna4_mk_rp_c(const VkAttachmentDescription *ads, uint32_t n
           if (stI && sat.resolve && ![self rdna4CheckDSResolve:NO]) RFAIL(); }
         [self rdna4OwnResource:dt kind:RDNA4_RESOURCE_ATTACHMENT
                       fragment:NO index:na];
-        [dt setLayout:VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL];
+        [dt setLayout:dsAttachmentLayout];
+        [dt rdna4SetLastWriterWasGfxAttachment:YES];
         RDNA4LOGR("render pass: depth/stencil attachment %p pixel format %lu (vk %d) aspects 0x%x level %lu slice %lu, %lu sample(s), depth load %u store %u, stencil load %u store %u", (__bridge void *)dt, (unsigned long)dt.pixelFormat, [dt vkFormat], asp,
                 (unsigned long)lvl, (unsigned long)slc, (unsigned long)tsm, ops.depthLoad, ops.depthStore, ops.stencilLoad, ops.stencilStore);
     }
@@ -590,8 +598,10 @@ RDNA4_DNR(RDNA4RenderEncoder)
     [_cb rdna4RetainEncoded:src];
     [_cb rdna4RetainEncoded:dst];
     rdna4_ios_usek(_cb, dst, NO, YES, RDNA4DF_W_BLIT);
-    rdna4_tex_to(cmd, src, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-    rdna4_tex_to(cmd, dst, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    const VkImageLayout srcLay = rdna4_use_layout(src, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    const VkImageLayout dstLay = rdna4_use_layout(dst, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    rdna4_tex_to(cmd, src, srcLay);
+    rdna4_tex_to(cmd, dst, dstLay);
     uint32_t sw = (uint32_t)MAX((NSUInteger)1, src.width >> _dlvl), sh = (uint32_t)MAX((NSUInteger)1, src.height >> _dlvl);
     VkImageView srcView = _layers > 1 ? [src rdna4AttViewLevel:_dlvl layer:_dslice layerCount:_layers] : [src rdna4AttViewLevel:_dlvl layer:_dslice];
     VkImageView dstView = _layers > 1 ? [dst rdna4AttViewLevel:dlvl layer:dslice layerCount:_layers] : [dst rdna4AttViewLevel:dlvl layer:dslice];
@@ -603,16 +613,16 @@ RDNA4_DNR(RDNA4RenderEncoder)
           .storeOp = (srcAsp & RDNA4DP_ASP_DEPTH) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
           .stencilLoadOp = (srcAsp & RDNA4DP_ASP_STENCIL) ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
           .stencilStoreOp = (srcAsp & RDNA4DP_ASP_STENCIL) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
-          .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL },
+          .initialLayout = srcLay, .finalLayout = srcLay },
         { .sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2, .format = [dst vkFormat], .samples = VK_SAMPLE_COUNT_1_BIT,
           .loadOp = !dstHasD ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : dMode ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD,
           .storeOp = dstHasD ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
           .stencilLoadOp = !dstHasS ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : sMode ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD,
           .stencilStoreOp = dstHasS ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
-          .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL }
+          .initialLayout = dstLay, .finalLayout = dstLay }
     };
-    VkAttachmentReference2 refSrc = { .sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, .attachment = 0, .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .aspectMask = (VkImageAspectFlags)srcAsp };
-    VkAttachmentReference2 refDst = { .sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, .attachment = 1, .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .aspectMask = (VkImageAspectFlags)dstAsp };
+    VkAttachmentReference2 refSrc = { .sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, .attachment = 0, .layout = srcLay, .aspectMask = (VkImageAspectFlags)srcAsp };
+    VkAttachmentReference2 refDst = { .sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, .attachment = 1, .layout = dstLay, .aspectMask = (VkImageAspectFlags)dstAsp };
     VkSubpassDescriptionDepthStencilResolve dsRes = { .sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE,
         .depthResolveMode = dMode, .stencilResolveMode = sMode, .pDepthStencilResolveAttachment = &refDst };
     VkSubpassDescription2 sp = { .sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2, .pNext = &dsRes,
@@ -641,8 +651,10 @@ RDNA4_DNR(RDNA4RenderEncoder)
     VkSubpassEndInfo sei = { .sType = VK_STRUCTURE_TYPE_SUBPASS_END_INFO };
     vkCmdBeginRenderPass2(cmd, &rbi, &sbi);
     vkCmdEndRenderPass2(cmd, &sei);
-    [dst setLayout:VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL];
-    [src setLayout:VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL];
+    [dst setLayout:dstLay];
+    [dst rdna4SetLastWriterWasGfxAttachment:YES];
+    [src setLayout:srcLay];
+    [src rdna4SetLastWriterWasGfxAttachment:YES];
 }
 // At endEncoding (after the last vkCmdEndRenderPass): every colour and depth/stencil attachment whose FINAL store action resolves is resolved into its resolve texture.
 - (BOOL)rdna4ResolveAll {
@@ -725,7 +737,7 @@ RDNA4_DNR(RDNA4RenderEncoder)
             a2[i].finalLayout = _fetch ? VK_IMAGE_LAYOUT_GENERAL : sc->ads[i].finalLayout;
         }
         if (_nd) {   // bundle 10: the depth/stencil attachment continues with what the first part stored
-            a2[_na] = sc->ads[_na]; a2[_na].initialLayout = sc->curLay[_na]; a2[_na].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            a2[_na] = sc->ads[_na]; a2[_na].initialLayout = sc->curLay[_na]; a2[_na].finalLayout = sc->ads[_na].finalLayout;
             if (_begun) {
                 if (a2[_na].storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) a2[_na].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
                 if (a2[_na].stencilStoreOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) a2[_na].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -781,8 +793,16 @@ RDNA4_DNR(RDNA4RenderEncoder)
         } else if (!rpc) continuationHandles = [[RDNA4RenderHandles alloc]
             initWithRenderPass:rp framebuffer:VK_NULL_HANDLE];
     }
-    for (uint32_t i = 0; i < _na; i++) { sc->curLay[i] = _fetch ? VK_IMAGE_LAYOUT_GENERAL : sc->ads[i].finalLayout; [_tex[i] setLayout:sc->curLay[i]]; }
-    if (_nd) { sc->curLay[_na] = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL; [_tex[_na] setLayout:sc->curLay[_na]]; }
+    for (uint32_t i = 0; i < _na; i++) {
+        sc->curLay[i] = _fetch ? VK_IMAGE_LAYOUT_GENERAL : sc->ads[i].finalLayout;
+        [_tex[i] setLayout:sc->curLay[i]];
+        [_tex[i] rdna4SetLastWriterWasGfxAttachment:YES];
+    }
+    if (_nd) {
+        sc->curLay[_na] = sc->ads[_na].finalLayout;
+        [_tex[_na] setLayout:sc->curLay[_na]];
+        [_tex[_na] rdna4SetLastWriterWasGfxAttachment:YES];
+    }
     VkSampleLocationEXT vkSL[8];
     if (_hasSamplePos) for (uint32_t s = 0; s < _samplePosCount && s < 8; s++) vkSL[s] = (VkSampleLocationEXT){ _samplePos[s].x, _samplePos[s].y };
     VkSampleLocationsInfoEXT slInfo = { .sType = VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT,
@@ -812,6 +832,18 @@ RDNA4_DNR(RDNA4RenderEncoder)
     if ([t layout] == l) return;
     if (_inPass) { [self rdna4EndPass]; RDNA4LOGR("render pass split: texture %p needs layout %d (was %d)", (__bridge void *)t, l, [t layout]); }
     rdna4_tex_to([_cb vk], t, l);
+}
+- (void)rdna4SetV4DirectArguments:(const rdna4mtl4_arguments *)args fragment:(BOOL)frag {
+    if (frag) {
+        if (args) { _v4DirectArgsF = *args; _v4DirectArgsFActive = YES; }
+        else _v4DirectArgsFActive = NO;
+        _drawDirty |= GARNET_DRAW_DIRTY_FSTAGE;
+    } else {
+        if (args) { _v4DirectArgsV = *args; _v4DirectArgsVActive = YES; }
+        else _v4DirectArgsVActive = NO;
+        _drawDirty |= GARNET_DRAW_DIRTY_VSTAGE;
+    }
+    _cleanFastOk = NO;
 }
 
 // ---- state ----
@@ -1374,6 +1406,7 @@ RDNA4_ENCODER_SHARED
 
 // ---- P5b helpers (only reached when the garnet-drawopt switch is ON) ----
 - (void)rdna4NeedTex:(RDNA4Texture *)t layout:(VkImageLayout)l writable:(BOOL)writable {   // the body of needTex in rdna4PrepareDraw, verbatim
+    l = rdna4_use_layout(t, l);
     const BOOL isIOS = [t rdna4IsIOS];
     if (!isIOS && ![t rdna4DispImgOnly]) {
         if (rdna4cbl_on()) [_cb rdna4CBRead:t];
@@ -1468,7 +1501,14 @@ RDNA4_ENCODER_SHARED
     const uint32_t *cidx = [_pso rdna4V4ConstexprIndices];
 
     if (vsp->npush > 0u || vsp->has_tail_word || vsp->argument_table_size > 0u) {
-        rdna4_v4_fill_stage_inputs(vsp, &sc->sv, cidx, zeroAddr, &sc->v4In);
+        if (_v4DirectArgsVActive) {
+            if (!garnet_radv_v021_mtl4_fill_v4_stage_inputs(
+                    vsp, &_v4DirectArgsV, cidx, plan->nconstexpr, zeroAddr, 1, &sc->v4In)) {
+                [_cb rdna4Fail:@"v4 Metal 4 vertex direct argument packing failed"]; return NO;
+            }
+        } else {
+            rdna4_v4_fill_stage_inputs(vsp, &sc->sv, cidx, zeroAddr, &sc->v4In);
+        }
         if (plan->uses_shader_log) {
             const uint64_t logAddr = [_cb rdna4LogBufferAddress];
             sc->v4In.log_buffer_addr = logAddr;
@@ -1497,7 +1537,14 @@ RDNA4_ENCODER_SHARED
         if (useStack) memcpy(vArgPtr, stackArg, vsp->argument_table_size);
     }
     if (fsp && (fsp->npush > 0u || fsp->has_tail_word || fsp->argument_table_size > 0u)) {
-        rdna4_v4_fill_stage_inputs(fsp, &sc->sf, cidx, zeroAddr, &sc->v4In);
+        if (_v4DirectArgsFActive) {
+            if (!garnet_radv_v021_mtl4_fill_v4_stage_inputs(
+                    fsp, &_v4DirectArgsF, cidx, plan->nconstexpr, zeroAddr, 0, &sc->v4In)) {
+                [_cb rdna4Fail:@"v4 Metal 4 fragment direct argument packing failed"]; return NO;
+            }
+        } else {
+            rdna4_v4_fill_stage_inputs(fsp, &sc->sf, cidx, zeroAddr, &sc->v4In);
+        }
         if (plan->uses_shader_log) {
             const uint64_t logAddr = [_cb rdna4LogBufferAddress];
             sc->v4In.log_buffer_addr = logAddr;
@@ -1758,7 +1805,7 @@ RDNA4_ENCODER_SHARED
             }
             if ([_cb rdna4Error]) return NO;
         }
-        if (!_dcOn || rdna4dc_stage_needs_tex(_drawDirty, GARNET_DRAW_DIRTY_VTEX, GARNET_DRAW_DIRTY_VSTAGE, 0)) {
+        if (!_v4DirectArgsVActive && (!_dcOn || rdna4dc_stage_needs_tex(_drawDirty, GARNET_DRAW_DIRTY_VTEX, GARNET_DRAW_DIRTY_VSTAGE, 0))) {
             uint64_t m = sc->sv.texMaskLo;
             while (m) {
                 unsigned i = (unsigned)__builtin_ctzll(m); m &= m - 1ull;
@@ -1772,7 +1819,7 @@ RDNA4_ENCODER_SHARED
                     [self rdna4NeedTex:sc->sv.tex[i] layout:VK_IMAGE_LAYOUT_GENERAL writable:[sc->sv.tex[i] rdna4IsWritableUsage]];
             }
         }
-        if (hasFrag && (!_dcOn || rdna4dc_stage_needs_tex(_drawDirty, GARNET_DRAW_DIRTY_FTEX, GARNET_DRAW_DIRTY_FSTAGE, 0))) {
+        if (!_v4DirectArgsFActive && hasFrag && (!_dcOn || rdna4dc_stage_needs_tex(_drawDirty, GARNET_DRAW_DIRTY_FTEX, GARNET_DRAW_DIRTY_FSTAGE, 0))) {
             uint64_t m = sc->sf.texMaskLo;
             while (m) {
                 unsigned i = (unsigned)__builtin_ctzll(m); m &= m - 1ull;

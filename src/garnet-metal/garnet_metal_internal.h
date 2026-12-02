@@ -82,6 +82,7 @@
 #include "garnet_crc.h"
 #include "garnet_xlate_v4.h"
 #include "garnet_xlate_v4_bind.h"
+#include "garnet_radv_v021_pure.h"
 #include "garnet_glir_bridge.h"
 #include "garnet_cblog.h"
 #include "garnet_t1.h"
@@ -654,6 +655,14 @@ typedef struct {
     BOOL synchronization2, computeDerivativesLinear, computeDerivativesQuads;
     BOOL storageImageReadWithoutFormat, storageImageWriteWithoutFormat, fragmentStoresAndAtomics, vertexStoresAndAtomics;
     BOOL a8UnormNative;   // VK_FORMAT_A8_UNORM_KHR supports color attachment + sampled + transfer on this RADV device
+    BOOL unifiedLayouts, hostImageCopy, shaderBFloat16DotProduct, coopMatrixMaint1, shaderSplitBarrier;
+    uint64_t hicReadMaxBytes;
+    PFN_vkGetPhysicalDeviceFormatProperties2 getFormatProps2;
+#ifdef VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME
+    PFN_vkCopyMemoryToImageEXT copyMemoryToImage;
+    PFN_vkCopyImageToMemoryEXT copyImageToMemory;
+    PFN_vkTransitionImageLayoutEXT transitionImageLayout;
+#endif
     uint32_t vkApiVersion, subgroupSize, minSubgroupSize, maxSubgroupSize;
     BOOL dgcOn, dgcComputeIesOn;
     uint32_t dgcMaxSequences, dgcMaxPipelines, dgcMaxTokens, dgcMaxStride, dgcMaxTokenOffset;
@@ -965,6 +974,8 @@ typedef struct {
     _Atomic uint64_t _v4ResId;
     _Atomic uint32_t _v4LevelBase;
     uint32_t _v4LevelRunId;
+    _Atomic uint8_t _lastWriterWasGfxAttachment;
+    BOOL _hostTransferEnabled;
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d error:(NSError **)err;
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d heap:(RDNA4Heap *)heap error:(NSError **)err;
@@ -1039,6 +1050,9 @@ typedef struct {
 - (uint32_t)bytesPerPixel;
 - (VkImageLayout)layout;
 - (void)setLayout:(VkImageLayout)l;
+- (BOOL)rdna4LastWriterWasGfxAttachment;
+- (void)rdna4SetLastWriterWasGfxAttachment:(BOOL)written;
+- (BOOL)rdna4HostTransferEnabled;
 - (NSUInteger)width;
 - (NSUInteger)height;
 - (NSUInteger)depth;

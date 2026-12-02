@@ -110,6 +110,22 @@ static id<MTLBuffer> rdna4_mtl4_indirect_buffer(id device, uint64_t address, siz
 
 typedef struct { uint32_t buffers, textures, samplers; } RDNA4MTL4BindingCounts;
 
+static BOOL rdna4_mtl4_v4_slots_ok(const rdna4mtl4_arguments *args, int allowStrided) {
+    if (!args) return NO;
+    for (uint32_t i = 0u; i < args->buffers && i < RDNA4MTL4_MAX_BUFFERS; ++i) {
+        rdna4mtl4_binding b = {0};
+        if (!rdna4mtl4_argument_read(args, RDNA4MTL4_ADDRESS, i, &b)) return NO;
+        if (b.kind == RDNA4MTL4_BUFFER_RESOURCE) return NO;
+        if (b.kind == RDNA4MTL4_ADDRESS_STRIDED && b.value && !allowStrided) return NO;
+    }
+    for (uint32_t i = 0u; i < args->samplers && i < RDNA4MTL4_MAX_SAMPLERS; ++i) {
+        rdna4mtl4_binding b = {0};
+        if (!rdna4mtl4_argument_read(args, RDNA4MTL4_SAMPLER, i, &b)) return NO;
+        if (b.value && (uint32_t)(b.value & 0xffffffffull) == 0u) return NO;
+    }
+    return YES;
+}
+
 API_AVAILABLE(macos(26.0))
 static uint64_t rdna4_mtl4_bind(id encoder, id device, RDNA4MTL4ArgumentTable * _Nullable table, RDNA4MTL4BindingCounts *bound,
     SEL setBuffer, SEL _Nullable setStridedBuffer, SEL setTexture, SEL setSampler) {
@@ -165,8 +181,10 @@ API_AVAILABLE(macos(26.0))
     RDNA4MTL4ArgumentTable *_boundTable;
     uint64_t _boundGeneration;
     BOOL _hasBound;
+    BOOL _boundDirect;
     RDNA4MTL4BindingCounts _bound;
     id<MTLComputePipelineState> _pipeline;
+    id<MTLComputePipelineState> _boundPipeline;
     NSUInteger _tgMemLengths[RDNA4_ICB_MAX_TG_MEM_INDICES];
     uint32_t _tgMemMask;
     id<MTLBlitCommandEncoder> _blit;
@@ -207,6 +225,8 @@ API_AVAILABLE(macos(26.0))
     _bound = (RDNA4MTL4BindingCounts){0};
     _boundTable = nil;
     _boundGeneration = 0;
+    _boundPipeline = nil;
+    _boundDirect = NO;
     _hasBound = NO;
     if (_pipeline) [(id<MTLComputeCommandEncoder>)_legacy setComputePipelineState:_pipeline];
     for (uint32_t i = 0; i < RDNA4_ICB_MAX_TG_MEM_INDICES; ++i) {
@@ -236,9 +256,10 @@ API_AVAILABLE(macos(26.0))
             RDNA4Texture *t = (RDNA4Texture *)resource;
             const int isIos = ([t rdna4IsIOS] || [t rdna4IsDisp]) ? 1 : 0;
             const int isDs = ([t rdna4Aspects] & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) ? 1 : 0;
-            const VkImageLayout curL = [t layout];
-            const int inAtt = (curL == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
-                               curL == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) ? 1 : 0;
+            const int inAtt = garnet_radv_v021_tex_has_gfx_attachment_hazard(
+                RDNA4R.unifiedLayouts ? 1 : 0,
+                [t layout],
+                [t rdna4LastWriterWasGfxAttachment] ? 1 : 0);
             if (!garnet_async_compute_texture_ok(isIos, isDs, inAtt)) {
                 incompatTex = 1;
                 break;
@@ -263,19 +284,94 @@ API_AVAILABLE(macos(26.0))
         }
     }
 }
-- (void)rdna4Bind {
+- (BOOL)rdna4TryBindV4Direct:(const rdna4mtl4_arguments *)args isIcb:(BOOL)isIcb {
+    if (!_table || !args || ![_legacy isKindOfClass:RDNA4ComputeEncoder.class]) return NO;
+    if (![_pipeline isKindOfClass:RDNA4ComputePipelineState.class]) return NO;
+    RDNA4ComputePipelineState *pso = (RDNA4ComputePipelineState *)_pipeline;
+    pso = [pso rdna4Real] ?: pso;
+    const rdna4x_v4_bind_plan_t *plan = [pso rdna4IsV4] ? [pso rdna4V4Plan] : NULL;
+    const rdna4x_v4_stage_plan_t *sp = plan ? rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_KERNEL) : NULL;
+    const RDNA4ArgumentTables *argTables = [pso argumentTables];
+    const garnet_mps_wmma_kernel_info_t *wmmaInfo = [pso rdna4MpsWmmaInfo];
+    const garnet_mtl4_v4_fast_gate_t gate = {
+        .has_table = 1,
+        .is_v4_bindless = (plan && plan->abi_version == RDNA4X_V4_ABI_VERSION) ? 1 : 0,
+        .is_noop = [pso noop] ? 1 : 0,
+        .is_tensor_matrix = [pso rdna4IsTensorMatrix] ? 1 : 0,
+        .is_mps_wmma = (wmmaInfo && wmmaInfo->eligible) ? 1 : 0,
+        .has_arg_tables = (argTables && argTables->active) ? 1 : 0,
+        .has_addr_reg = [pso rdna4HasAddressRegistry] ? 1 : 0,
+        .has_dirty_managed = rdna4_managed_any_dirty_count() != 0u ? 1 : 0,
+        .has_io_touches = [_recording rdna4HasIOTouches] ? 1 : 0,
+        .has_ro_bufs = 0,
+        .has_icb_or_rt = (rdna4_icb_any_arg_owners() || rdna4_rt_any_arg_owners()) ? 1 : 0,
+        .is_icb = isIcb ? 1 : 0,
+        .nset0 = plan ? plan->nset0 : 1u,
+        .nvtx_bindings = plan ? plan->nvtx_bindings : 0u,
+        .private_arena_slot_bytes = plan ? plan->private_arena_slot_bytes : 0u,
+    };
+    if (!garnet_radv_v021_mtl4_v4_fast_eligible(&gate, sp)) return NO;
+    if (!rdna4_mtl4_v4_slots_ok(args, 1)) return NO;
+    if (args->textures > 0u) {
+        RDNA4Texture * __unsafe_unretained texes[RDNA4MTL4_MAX_TEXTURES];
+        uint32_t ntex = 0u;
+        for (uint32_t i = 0u; i < args->textures && i < RDNA4MTL4_MAX_TEXTURES; ++i) {
+            rdna4mtl4_binding b = {0};
+            if (!rdna4mtl4_argument_read(args, RDNA4MTL4_TEXTURE, i, &b) || !b.value) continue;
+            RDNA4Texture *t = rdna4_v4_lookup_texture(b.value, _recording.device);
+            if (!t || [t rdna4IsIOS] || [t rdna4DispImgOnly] || [t rdna4IsTexel] || [t rdna4BufLinear])
+                return NO;
+            texes[ntex++] = t;
+        }
+        if (ntex > 0u) {
+            const BOOL compSeg = [_recording rdna4CurrentSegmentIsCompute];
+            VkCommandBuffer cmd = [_recording rdna4TrackedVK];
+            for (uint32_t k = 0u; k < ntex; ++k) {
+                RDNA4Texture *t = texes[k];
+                if (compSeg) rdna4_tex_to_compute(cmd, t, VK_IMAGE_LAYOUT_GENERAL);
+                else {
+                    rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_GENERAL);
+                    [t rdna4SetLastWriterWasGfxAttachment:NO];
+                }
+            }
+        }
+    }
+    [(RDNA4ComputeEncoder *)_legacy rdna4SetV4DirectArguments:args];
+    return YES;
+}
+- (void)rdna4BindForIcb:(BOOL)isIcb {
     [self rdna4CheckEncoding];
     const uint64_t gen = _table ? [_table rdna4Generation] : 0;
-    if (_hasBound && _table == _boundTable && gen == _boundGeneration) return;
+    const BOOL canReuse = _hasBound && _table == _boundTable && gen == _boundGeneration &&
+        _pipeline == _boundPipeline && !isIcb &&
+        (!_boundDirect || (rdna4_managed_any_dirty_count() == 0u && ![_recording rdna4HasIOTouches]));
+    if (canReuse) return;
     _hasBound = NO;
+    if (_table) {
+        const rdna4mtl4_arguments snapshot = [_table rdna4Snapshot];
+        if ([self rdna4TryBindV4Direct:&snapshot isIcb:isIcb]) {
+            _boundTable = _table;
+            _boundGeneration = snapshot.generation;
+            _boundPipeline = _pipeline;
+            _boundDirect = YES;
+            _hasBound = YES;
+            return;
+        }
+    }
+    if (_boundDirect && [_legacy isKindOfClass:RDNA4ComputeEncoder.class]) {
+        [(RDNA4ComputeEncoder *)_legacy rdna4SetV4DirectArguments:NULL];
+        _boundDirect = NO;
+    }
     const uint64_t applied = rdna4_mtl4_bind(_legacy, _recording.device, _table, &_bound,
         @selector(setBuffer:offset:atIndex:),
         @selector(setBuffer:offset:attributeStride:atIndex:),
         @selector(setTexture:atIndex:), @selector(setSamplerState:atIndex:));
     _boundTable = _table;
     _boundGeneration = applied;
+    _boundPipeline = _pipeline;
     _hasBound = YES;
 }
+- (void)rdna4Bind { [self rdna4BindForIcb:NO]; }
 - (void)barrierAfterEncoderStages:(MTLStages)after beforeEncoderStages:(MTLStages)before
                 visibilityOptions:(MTL4VisibilityOptions)visibility {
     [self rdna4CheckEncoding];
@@ -506,13 +602,13 @@ static bool rdna4_mtl4_tensor_copy_emit(uint64_t src_off, uint64_t dst_off, uint
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
     [self rdna4CheckEncoding];
     [self rdna4PrepareComputeQueueForDispatch:YES];
-    [self rdna4Bind];
+    [self rdna4BindForIcb:YES];
     [(id<MTLComputeCommandEncoder>)_legacy executeCommandsInBuffer:buffer withRange:range];
 }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer indirectBuffer:(MTLGPUAddress)address {
     [self rdna4CheckEncoding];
     [self rdna4PrepareComputeQueueForDispatch:YES];
-    [self rdna4Bind];
+    [self rdna4BindForIcb:YES];
     VkDeviceSize offset;
     id<MTLBuffer> range = rdna4_mtl4_indirect_buffer(_recording.device, address, sizeof(MTLIndirectCommandBufferExecutionRange), &offset);
     [(id<MTLComputeCommandEncoder>)_legacy executeCommandsInBuffer:buffer indirectBuffer:range indirectBufferOffset:offset];
@@ -602,7 +698,9 @@ static BOOL rdna4_mtl4_compute_is_gfx_blit_sel(SEL selector) {
     _table = nil;
     _boundTable = nil;
     _pipeline = nil;
+    _boundPipeline = nil;
     _boundGeneration = 0;
+    _boundDirect = NO;
     _hasBound = NO;
     [super endEncoding];
 }
@@ -614,10 +712,21 @@ API_AVAILABLE(macos(26.0))
 
 @implementation RDNA4MTL4RenderCommandEncoder {
     RDNA4MTL4ArgumentTable *_tables[4];
+    RDNA4MTL4ArgumentTable *_boundTables[4];
+    uint64_t _boundGeneration[4];
+    id<MTLRenderPipelineState> _pipeline;
+    id<MTLRenderPipelineState> _boundPipe[4];
+    BOOL _hasBound[4];
+    BOOL _boundDirect[4];
     RDNA4MTL4BindingCounts _bound[4];
 }
 - (NSUInteger)tileWidth { return 0; }
 - (NSUInteger)tileHeight { return 0; }
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline {
+    [self rdna4CheckEncoding];
+    _pipeline = pipeline;
+    [(id<MTLRenderCommandEncoder>)_legacy setRenderPipelineState:pipeline];
+}
 static const MTLRenderStages rdna4_mtl4_render_stages[] API_AVAILABLE(macos(26.0)) = {
     MTLRenderStageVertex, MTLRenderStageFragment, MTLRenderStageObject, MTLRenderStageMesh,
 };
@@ -629,7 +738,55 @@ static const MTLRenderStages rdna4_mtl4_render_stages[] API_AVAILABLE(macos(26.0
     for (NSUInteger stage = 0; stage < 4; ++stage)
         if (stages & rdna4_mtl4_render_stages[stage]) _tables[stage] = arguments;
 }
-- (void)rdna4Bind {
+- (BOOL)rdna4TryBindV4DirectStage:(NSUInteger)stage args:(const rdna4mtl4_arguments *)args isIcb:(BOOL)isIcb {
+    if (stage > 1u || !_tables[stage] || !args || ![_legacy isKindOfClass:RDNA4RenderEncoder.class]) return NO;
+    if (![_pipeline isKindOfClass:RDNA4RenderPipelineState.class]) return NO;
+    RDNA4RenderPipelineState *pso = (RDNA4RenderPipelineState *)_pipeline;
+    pso = [pso rdna4Real] ?: pso;
+    if ([pso rdna4IsRenderFallback] || [pso rdna4IsMeshPipeline] || [pso rdna4IsTessellation] || [pso fetch])
+        return NO;
+    const rdna4x_v4_bind_plan_t *plan = [pso rdna4IsV4] ? [pso rdna4V4Plan] : NULL;
+    const uint32_t v4Stage = (stage == 0u) ? RDNA4X_V4_STAGE_VERTEX : RDNA4X_V4_STAGE_FRAGMENT;
+    const rdna4x_v4_stage_plan_t *sp = plan ? rdna4x_v4_find_stage(plan, v4Stage) : NULL;
+    const RDNA4ArgumentTables *argTables = [pso argumentTables];
+    const garnet_mtl4_v4_fast_gate_t gate = {
+        .has_table = 1,
+        .is_v4_bindless = (plan && plan->abi_version == RDNA4X_V4_ABI_VERSION) ? 1 : 0,
+        .is_noop = 0,
+        .is_tensor_matrix = 0,
+        .is_mps_wmma = 0,
+        .has_arg_tables = (argTables && argTables->active) ? 1 : 0,
+        .has_addr_reg = [pso rdna4HasAddressRegistry] ? 1 : 0,
+        .has_dirty_managed = rdna4_managed_any_dirty_count() != 0u ? 1 : 0,
+        .has_io_touches = [_recording rdna4HasIOTouches] ? 1 : 0,
+        .has_ro_bufs = 0,
+        .has_icb_or_rt = (rdna4_icb_any_arg_owners() || rdna4_rt_any_arg_owners()) ? 1 : 0,
+        .is_icb = isIcb ? 1 : 0,
+        .nset0 = plan ? plan->nset0 : 1u,
+        .nvtx_bindings = plan ? plan->nvtx_bindings : 1u,
+        .private_arena_slot_bytes = plan ? plan->private_arena_slot_bytes : 0u,
+    };
+    if (!garnet_radv_v021_mtl4_v4_fast_eligible(&gate, sp)) return NO;
+    if (!rdna4_mtl4_v4_slots_ok(args, stage == 0u ? 1 : 0)) return NO;
+    if (args->textures > 0u) {
+        RDNA4Texture * __unsafe_unretained texes[RDNA4MTL4_MAX_TEXTURES];
+        uint32_t ntex = 0u;
+        for (uint32_t i = 0u; i < args->textures && i < RDNA4MTL4_MAX_TEXTURES; ++i) {
+            rdna4mtl4_binding b = {0};
+            if (!rdna4mtl4_argument_read(args, RDNA4MTL4_TEXTURE, i, &b) || !b.value) continue;
+            RDNA4Texture *t = rdna4_v4_lookup_texture(b.value, _recording.device);
+            if (!t || [t rdna4IsIOS] || [t rdna4DispImgOnly] || [t rdna4IsTexel] || [t rdna4BufLinear])
+                return NO;
+            texes[ntex++] = t;
+        }
+        RDNA4RenderEncoder *re = (RDNA4RenderEncoder *)_legacy;
+        for (uint32_t k = 0u; k < ntex; ++k)
+            [re rdna4NeedTex:texes[k] layout:VK_IMAGE_LAYOUT_GENERAL writable:[texes[k] rdna4IsWritableUsage]];
+    }
+    [(RDNA4RenderEncoder *)_legacy rdna4SetV4DirectArguments:args fragment:(stage == 1u)];
+    return YES;
+}
+- (void)rdna4BindForIcb:(BOOL)isIcb {
     [self rdna4CheckEncoding];
     const SEL buffer[] = {@selector(setVertexBuffer:offset:atIndex:), @selector(setFragmentBuffer:offset:atIndex:),
         @selector(setObjectBuffer:offset:atIndex:), @selector(setMeshBuffer:offset:atIndex:)};
@@ -637,10 +794,50 @@ static const MTLRenderStages rdna4_mtl4_render_stages[] API_AVAILABLE(macos(26.0
         @selector(setObjectTexture:atIndex:), @selector(setMeshTexture:atIndex:)};
     const SEL sampler[] = {@selector(setVertexSamplerState:atIndex:), @selector(setFragmentSamplerState:atIndex:),
         @selector(setObjectSamplerState:atIndex:), @selector(setMeshSamplerState:atIndex:)};
+    const BOOL dirtyDynamic = (rdna4_managed_any_dirty_count() != 0u || [_recording rdna4HasIOTouches]);
     for (NSUInteger stage = 0; stage < 4; ++stage) {
+        RDNA4MTL4ArgumentTable *tbl = _tables[stage];
+        const uint64_t gen = tbl ? [tbl rdna4Generation] : 0;
+        const BOOL canReuse = _hasBound[stage] && tbl == _boundTables[stage] && gen == _boundGeneration[stage] &&
+            _pipeline == _boundPipe[stage] && !isIcb && (!_boundDirect[stage] || !dirtyDynamic);
+        if (canReuse) continue;
+        _hasBound[stage] = NO;
+        if (stage <= 1u && tbl) {
+            const rdna4mtl4_arguments snapshot = [tbl rdna4Snapshot];
+            if ([self rdna4TryBindV4DirectStage:stage args:&snapshot isIcb:isIcb]) {
+                _boundTables[stage] = tbl;
+                _boundGeneration[stage] = snapshot.generation;
+                _boundPipe[stage] = _pipeline;
+                _boundDirect[stage] = YES;
+                _hasBound[stage] = YES;
+                continue;
+            }
+        }
+        if (stage <= 1u && _boundDirect[stage] && [_legacy isKindOfClass:RDNA4RenderEncoder.class]) {
+            [(RDNA4RenderEncoder *)_legacy rdna4SetV4DirectArguments:NULL fragment:(stage == 1u)];
+            _boundDirect[stage] = NO;
+        }
         const SEL stride = stage == 0 ? @selector(setVertexBuffer:offset:attributeStride:atIndex:) : NULL;
-        rdna4_mtl4_bind(_legacy, _recording.device, _tables[stage], &_bound[stage], buffer[stage], stride, texture[stage], sampler[stage]);
+        const uint64_t applied = rdna4_mtl4_bind(_legacy, _recording.device, tbl, &_bound[stage],
+            buffer[stage], stride, texture[stage], sampler[stage]);
+        _boundTables[stage] = tbl;
+        _boundGeneration[stage] = applied;
+        _boundPipe[stage] = _pipeline;
+        _hasBound[stage] = YES;
     }
+}
+- (void)rdna4Bind { [self rdna4BindForIcb:NO]; }
+- (void)endEncoding {
+    _pipeline = nil;
+    for (NSUInteger stage = 0; stage < 4; ++stage) {
+        _tables[stage] = nil;
+        _boundTables[stage] = nil;
+        _boundPipe[stage] = nil;
+        _boundGeneration[stage] = 0;
+        _boundDirect[stage] = NO;
+        _hasBound[stage] = NO;
+    }
+    [super endEncoding];
 }
 - (void)setColorAttachmentMap:(nullable MTLLogicalToPhysicalColorAttachmentMap *)mapping {
     [self rdna4CheckEncoding];
@@ -661,7 +858,8 @@ static const MTLRenderStages rdna4_mtl4_render_stages[] API_AVAILABLE(macos(26.0
 - (void)forwardInvocation:(NSInvocation *)invocation {
     [self rdna4CheckEncoding];
     const char *name = sel_getName(invocation.selector);
-    if (!strncmp(name, "draw", 4) || !strncmp(name, "executeCommands", 15)) [self rdna4Bind];
+    if (!strncmp(name, "executeCommands", 15)) [self rdna4BindForIcb:YES];
+    else if (!strncmp(name, "draw", 4)) [self rdna4Bind];
     [invocation invokeWithTarget:_legacy];
 }
 - (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(MTLGPUAddress)address {
@@ -679,7 +877,7 @@ static const MTLRenderStages rdna4_mtl4_render_stages[] API_AVAILABLE(macos(26.0
         threadsPerObjectThreadgroup:object threadsPerMeshThreadgroup:mesh];
 }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)commands indirectBuffer:(MTLGPUAddress)address {
-    [self rdna4Bind];
+    [self rdna4BindForIcb:YES];
     VkDeviceSize offset;
     id<MTLBuffer> range = rdna4_mtl4_indirect_buffer(_recording.device, address, sizeof(MTLIndirectCommandBufferExecutionRange), &offset);
     [(id<MTLRenderCommandEncoder>)_legacy executeCommandsInBuffer:commands indirectBuffer:range indirectBufferOffset:offset];

@@ -35,9 +35,10 @@ static inline void rdna4_comp_v4in_give(rdna4x_v4_stage_inputs_t *p) {
 
 static inline BOOL rdna4_comp_tex_async_ok(RDNA4Texture *t) {
     if (!t) return YES;
-    const VkImageLayout lay = [t layout];
-    const int inAtt = (lay == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
-                       lay == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) ? 1 : 0;
+    const int inAtt = garnet_radv_v021_tex_has_gfx_attachment_hazard(
+        RDNA4R.unifiedLayouts ? 1 : 0,
+        [t layout],
+        [t rdna4LastWriterWasGfxAttachment] ? 1 : 0);
     return garnet_async_compute_texture_ok([t rdna4IsIOS] ? 1 : 0, [t rdna4IsDS] ? 1 : 0, inAtt) != 0;
 }
 
@@ -46,7 +47,11 @@ static inline void rdna4_comp_transition_tex(RDNA4CommandBuffer *cb, VkCommandBu
     if (!t) return;
     rdna4_ios_usek(cb, t, YES, writable, RDNA4DF_W_COMPUTE);
     if (compSeg) rdna4_tex_to_compute(cmd, t, VK_IMAGE_LAYOUT_GENERAL);
-    else rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_GENERAL);
+    else {
+        rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_GENERAL);
+        // GFX-queue sync orders after any prior render-pass attachment write.
+        [t rdna4SetLastWriterWasGfxAttachment:NO];
+    }
 }
 
 @implementation RDNA4ComputeEncoder
@@ -64,6 +69,15 @@ static inline void rdna4_comp_transition_tex(RDNA4CommandBuffer *cb, VkCommandBu
     _compStateDirty = YES;
     RDNA4LOGR("RDNA4ComputeEncoder %p (dispatchType %lu)", (__bridge void *)self, (unsigned long)_dispatchType);
     return self;
+}
+- (void)rdna4SetV4DirectArguments:(const rdna4mtl4_arguments *)args {
+    if (args) {
+        _v4DirectArgs = *args;
+        _v4DirectArgsActive = YES;
+    } else {
+        _v4DirectArgsActive = NO;
+    }
+    _compStateDirty = YES;
 }
 - (void)rdna4ReleaseComputeScratch {
     if (_v4In) {
@@ -725,23 +739,25 @@ RDNA4_ENCODER_SHARED
     }
     VkCommandBuffer cmd = [_cb rdna4TrackedVK];
     const BOOL compSeg = [_cb rdna4CurrentSegmentIsCompute];
-    for (uint64_t m = _st.texMaskLo & ~_texSyncedLo; m; ) {
-        unsigned i = (unsigned)__builtin_ctzll(m); m &= m - 1ull;
-        RDNA4Texture *t = _st.tex[i];
-        if (!t) continue;
-        rdna4_comp_transition_tex(_cb, cmd, compSeg, t, [t rdna4IsWritableUsage]);
-        if (![t rdna4IsIOS] && ![t rdna4DispImgOnly] && ![t rdna4IsTexel] &&
-            [t layout] == VK_IMAGE_LAYOUT_GENERAL)
-            _texSyncedLo |= (1ull << i);
-    }
-    for (uint64_t m = _st.texMaskHi & ~_texSyncedHi; m; ) {
-        unsigned i = (unsigned)__builtin_ctzll(m); m &= m - 1ull;
-        RDNA4Texture *t = _st.tex[i + 64u];
-        if (!t) continue;
-        rdna4_comp_transition_tex(_cb, cmd, compSeg, t, [t rdna4IsWritableUsage]);
-        if (![t rdna4IsIOS] && ![t rdna4DispImgOnly] && ![t rdna4IsTexel] &&
-            [t layout] == VK_IMAGE_LAYOUT_GENERAL)
-            _texSyncedHi |= (1ull << i);
+    if (!_v4DirectArgsActive) {
+        for (uint64_t m = _st.texMaskLo & ~_texSyncedLo; m; ) {
+            unsigned i = (unsigned)__builtin_ctzll(m); m &= m - 1ull;
+            RDNA4Texture *t = _st.tex[i];
+            if (!t) continue;
+            rdna4_comp_transition_tex(_cb, cmd, compSeg, t, [t rdna4IsWritableUsage]);
+            if (![t rdna4IsIOS] && ![t rdna4DispImgOnly] && ![t rdna4IsTexel] &&
+                [t layout] == VK_IMAGE_LAYOUT_GENERAL)
+                _texSyncedLo |= (1ull << i);
+        }
+        for (uint64_t m = _st.texMaskHi & ~_texSyncedHi; m; ) {
+            unsigned i = (unsigned)__builtin_ctzll(m); m &= m - 1ull;
+            RDNA4Texture *t = _st.tex[i + 64u];
+            if (!t) continue;
+            rdna4_comp_transition_tex(_cb, cmd, compSeg, t, [t rdna4IsWritableUsage]);
+            if (![t rdna4IsIOS] && ![t rdna4DispImgOnly] && ![t rdna4IsTexel] &&
+                [t layout] == VK_IMAGE_LAYOUT_GENERAL)
+                _texSyncedHi |= (1ull << i);
+        }
     }
     for (id res in _argumentResources) {
         if ([res isKindOfClass:[RDNA4Texture class]]) {
@@ -793,7 +809,16 @@ RDNA4_ENCODER_SHARED
         if (!_v4In) { [_cb rdna4Fail:@"v4 compute stage inputs allocation failed"]; return; }
     }
     rdna4x_v4_stage_inputs_t *const sinp = _v4In;
-    rdna4_v4_fill_stage_inputs(sp, &_st, [_pso rdna4V4ConstexprIndices], zeroAddr, sinp);
+    if (_v4DirectArgsActive) {
+        if (!garnet_radv_v021_mtl4_fill_v4_stage_inputs(
+                sp, &_v4DirectArgs, [_pso rdna4V4ConstexprIndices],
+                plan->nconstexpr, zeroAddr, 1, sinp)) {
+            [_cb rdna4Fail:@"v4 Metal 4 direct compute argument packing failed"];
+            return;
+        }
+    } else {
+        rdna4_v4_fill_stage_inputs(sp, &_st, [_pso rdna4V4ConstexprIndices], zeroAddr, sinp);
+    }
     if (plan->uses_shader_log) {
         const uint64_t logAddr = [_cb rdna4LogBufferAddress];
         sinp->log_buffer_addr = logAddr;
@@ -1323,6 +1348,7 @@ RDNA4_DNR(RDNA4BlitEncoder)
     rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy bic = rdna4_bic(t, vkoff, bpr, bpi, sl, ss, so, sz);
     vkCmdCopyImageToBuffer(cmd, [t vkImage], rdna4_use_layout(t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), [b vkBuffer], 1, &bic);
+    [t rdna4SetLastWriterWasGfxAttachment:NO];
     [_cb rdna4NotePendingBarrier:GARNET_SEG_DIRTY_TRANSFER];
 }
 - (void)copyFromBuffer:(id)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)bpr sourceBytesPerImage:(NSUInteger)bpi sourceSize:(MTLSize)sz
@@ -1373,6 +1399,7 @@ RDNA4_DNR(RDNA4BlitEncoder)
     rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy bic = rdna4_bic(t, vkoff, bpr, bpi, dl, ds, dorg, sz);
     vkCmdCopyBufferToImage(cmd, [(RDNA4Buffer *)src vkBuffer], [t vkImage], rdna4_use_layout(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), 1, &bic);
+    [t rdna4SetLastWriterWasGfxAttachment:NO];
     [_cb rdna4NotePendingBarrier:GARNET_SEG_DIRTY_TRANSFER];
 }
 - (void)copyFromTexture:(id)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)sz
@@ -1455,6 +1482,8 @@ RDNA4_DNR(RDNA4BlitEncoder)
         .dstSubresource = { [b rdna4Aspects], destinationMip, destinationSlice, dstLayerCount }, .dstOffset = { (int32_t)dorg.x, (int32_t)dorg.y, b3 ? (int32_t)dorg.z : 0 },
         .extent = { (uint32_t)sz.width, (uint32_t)sz.height, (a3 || b3) ? (uint32_t)sz.depth : 1u } };
     vkCmdCopyImage(cmd, [a vkImage], sourceLayout, [b vkImage], destinationLayout, 1, &ic);
+    [a rdna4SetLastWriterWasGfxAttachment:NO];
+    [b rdna4SetLastWriterWasGfxAttachment:NO];
     [_cb rdna4NotePendingBarrier:GARNET_SEG_DIRTY_TRANSFER];
 }
 - (void)copyFromBuffer:(id)src sourceOffset:(NSUInteger)so toBuffer:(id)dst destinationOffset:(NSUInteger)doff size:(NSUInteger)size {
@@ -1669,6 +1698,7 @@ RDNA4_ENCODER_SHARED
     VkCommandBuffer cmd = [_cb rdna4TrackedVK];
     [_cb rdna4FlushPendingBarrierForTransferPreserveNative:NO];
     rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_GENERAL);
+    [t rdna4SetLastWriterWasGfxAttachment:NO];
     for (uint32_t L = 1; L < nl; L++) {
         if (L > 1) rdna4_transfer_barrier(cmd);
         int32_t sw = (int32_t)MAX((NSUInteger)1, [t width] >> (L - 1)), sh = (int32_t)MAX((NSUInteger)1, [t height] >> (L - 1)), sd = (int32_t)MAX((NSUInteger)1, [t depth] >> (L - 1));
