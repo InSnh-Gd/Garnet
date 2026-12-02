@@ -154,6 +154,8 @@ typedef struct {
 - (instancetype)initWithQueue:(RDNA4CommandQueue *)q;
 - (instancetype)initWithQueue:(RDNA4CommandQueue *)q retainedReferences:(BOOL)retained;
 - (instancetype)initWithMetal4Device:(id)dev command:(VkCommandBuffer)cmd;
+- (void)commit;
+- (void)waitUntilCompleted;
 - (id)device;
 - (VkCommandBuffer)vk;
 - (VkCommandBuffer)rdna4TrackedVK;

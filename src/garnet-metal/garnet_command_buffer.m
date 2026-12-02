@@ -56,9 +56,14 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
         if (!t || !t->_ios || [t rdna4IOSLinear]) continue;
         if (!t->_iosStaging || !t->_iosStaging->_ptr) continue;
         if (IOSurfaceLock(t->_ios, 0, NULL) == kIOReturnSuccess) {
-            void *dst = IOSurfaceGetBaseAddressOfPlane(t->_ios, t->_iosPlane);
-            size_t bpr = IOSurfaceGetBytesPerRowOfPlane(t->_ios, t->_iosPlane);
-            size_t h = IOSurfaceGetHeightOfPlane(t->_ios, t->_iosPlane);
+            size_t np = IOSurfaceGetPlaneCount(t->_ios);
+            BOOL multi = (np > 0u && t->_iosPlane < np);
+            void *dst = multi ? IOSurfaceGetBaseAddressOfPlane(t->_ios, t->_iosPlane)
+                              : IOSurfaceGetBaseAddress(t->_ios);
+            size_t bpr = multi ? IOSurfaceGetBytesPerRowOfPlane(t->_ios, t->_iosPlane)
+                               : IOSurfaceGetBytesPerRow(t->_ios);
+            size_t h = multi ? IOSurfaceGetHeightOfPlane(t->_ios, t->_iosPlane)
+                             : IOSurfaceGetHeight(t->_ios);
             size_t copyBytes = bpr * h;
             if (dst && copyBytes && copyBytes <= t->_iosStaging->_len) {
                 memcpy(dst, t->_iosStaging->_ptr, copyBytes);

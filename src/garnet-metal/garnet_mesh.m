@@ -1303,9 +1303,44 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
         free(ro); free(rm); free(rf); return nil;
     }
     if (_fetch) {
-        for (uint32_t i = 0; i < na; i++) ads[i].initialLayout = ads[i].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
-        _rp = rdna4_mk_rp(ads, na, nd, YES);
-        if (!_rp) { if (err) *err = rdna4_err(45, @"vkCreateRenderPass(mesh fetch)"); free(ro); free(rm); free(rf); return nil; }
+        VkAttachmentReference irefs[8];
+        for (uint32_t i = 0; i < na; i++) {
+            ads[i].initialLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ads[i].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+            refs[i].layout = VK_IMAGE_LAYOUT_GENERAL;
+            irefs[i] = (VkAttachmentReference){ i, VK_IMAGE_LAYOUT_GENERAL };
+        }
+        VkSubpassDescription sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sp.colorAttachmentCount = na;
+        sp.pColorAttachments = na ? refs : NULL;
+        sp.inputAttachmentCount = na;
+        sp.pInputAttachments = na ? irefs : NULL;
+        sp.pDepthStencilAttachment = nd ? &dref : NULL;
+        VkSubpassDependency dep = {
+            .srcSubpass = 0u,
+            .dstSubpass = 0u,
+            .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+            .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+        };
+        VkRenderPassCreateInfo rpc;
+        memset(&rpc, 0, sizeof(rpc));
+        rpc.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rpc.attachmentCount = na + nd;
+        rpc.pAttachments = (na + nd) ? ads : NULL;
+        rpc.subpassCount = 1u;
+        rpc.pSubpasses = &sp;
+        rpc.dependencyCount = 1u;
+        rpc.pDependencies = &dep;
+        VkResult rpr = vkCreateRenderPass(RDNA4R.dev, &rpc, NULL, &_rp);
+        if (rpr != VK_SUCCESS || !_rp) {
+            if (err) *err = rdna4_err(45, [NSString stringWithFormat:@"vkCreateRenderPass(mesh fetch) = %d", rpr]);
+            free(ro); free(rm); free(rf); return nil;
+        }
     } else {
         VkSubpassDescription sp;
         memset(&sp, 0, sizeof(sp));
@@ -1578,7 +1613,23 @@ static BOOL rdna4_mesh_update_emul_descriptors(VkDescriptorSet ds, uint32_t emul
     }
     RDNA4MeshEncoderState *ms = [self rdna4MeshState];
     RDNA4StageState *s = isMesh ? &ms->meshState : &ms->objState;
-    rdna4_stage_set_buf(s, i, buf, off);
+    RDNA4Buffer *rb = (RDNA4Buffer *)buf;
+    s->buf[i].b = rb;
+    s->buf[i].buf = rb ? rb->_buf : VK_NULL_HANDLE;
+    s->buf[i].vkBuf = rb ? rb->_buf : VK_NULL_HANDLE;
+    s->buf[i].off = (uint64_t)off;
+    s->buf[i].len = rb ? (uint64_t)rb->_len : 0ull;
+    s->buf[i].va = rb ? rb->_bda : 0ull;
+    s->buf[i].gen = 0u;
+    s->buf[i].ro = rb ? [rb rdna4HostReadOnly] : NO;
+    if (rb) {
+        s->bufMask |= (1u << i);
+        if (s->buf[i].ro) s->roBufMask |= (1u << i);
+        else s->roBufMask &= ~(1u << i);
+    } else {
+        s->bufMask &= ~(1u << i);
+        s->roBufMask &= ~(1u << i);
+    }
     [self rdna4OwnResource:buf kind:(isMesh ? RDNA4_RESOURCE_MESH_BUFFER : RDNA4_RESOURCE_OBJECT_BUFFER)
                   fragment:NO index:i];
 }

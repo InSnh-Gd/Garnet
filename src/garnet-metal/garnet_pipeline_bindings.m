@@ -160,8 +160,8 @@ static void gm_ensure_bindless_locked(void) {
     uint32_t maxSampled = dl->maxDescriptorSetUpdateAfterBindSampledImages ?: 4096u;
     uint32_t maxStorage = dl->maxDescriptorSetUpdateAfterBindStorageImages ?: 4096u;
     uint32_t maxSamps   = dl->maxDescriptorSetUpdateAfterBindSamplers      ?: 3072u;
-    uint32_t maxUTexel  = dl->maxDescriptorSetUpdateAfterBindUniformTexelBuffers ?: 4096u;
-    uint32_t maxSTexel  = dl->maxDescriptorSetUpdateAfterBindStorageTexelBuffers ?: 4096u;
+    uint32_t maxUTexel  = dl->maxDescriptorSetUpdateAfterBindSampledImages ?: 4096u;
+    uint32_t maxSTexel  = dl->maxDescriptorSetUpdateAfterBindStorageImages ?: 4096u;
     g_bindlessCaps = rdna4x_v4_clamp_heap_caps(maxSampled, maxStorage, maxSamps, maxUTexel, maxSTexel);
 
     VkDescriptorSetLayoutBinding bindings[RDNA4X_V4_HEAP_BINDING_COUNT];
@@ -225,7 +225,8 @@ GARNET_INTERNAL VkDescriptorSet rdna4_v4_bindless_set(void) {
     return s;
 }
 
-GARNET_INTERNAL void rdna4_v4_bindless_write_texture(uint32_t slot, VkImageView view, VkImageLayout layout) {
+GARNET_INTERNAL void rdna4_v4_bindless_write_texture(uint32_t slot, VkImageView view,
+                                                     VkImageLayout layout, BOOL hasStorage) {
     if (!RDNA4R.ok || view == VK_NULL_HANDLE) return;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     if (!vk->update_descriptor_sets) return;
@@ -254,7 +255,7 @@ GARNET_INTERNAL void rdna4_v4_bindless_write_texture(uint32_t slot, VkImageView 
                 .pImageInfo = &imgSampled,
             };
         }
-        if (layout == VK_IMAGE_LAYOUT_GENERAL && slot < g_bindlessCaps.storage_images) {
+        if (hasStorage && slot < g_bindlessCaps.storage_images) {
             writes[nw++] = (VkWriteDescriptorSet){
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 .dstSet = g_bindlessSet,
