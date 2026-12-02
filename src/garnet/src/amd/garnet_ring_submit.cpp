@@ -1833,23 +1833,47 @@ uint32_t n1c_pm_barrier_phase() {
     return static_cast<uint32_t>(gPmBarrier.phase());
 }
 
-uint32_t n1c_in_flight_submits(const BringupContext *ctx) {
-    uint32_t n = gPmBarrier.in_flight();
-    if (n1c_rings_busy()) ++n;
+void n1c_pm_activity_snapshot(const BringupContext *ctx,
+                              uint32_t *outComputeInFlight,
+                              uint32_t *outVcnActive,
+                              uint32_t *outOtherSubmits) {
+    uint32_t computeBusy = 0u;
+    uint32_t vcnBusy = 0u;
+    uint32_t otherBusy = gPmBarrier.in_flight();
+
     const BringupContext *c = ctx != nullptr ? ctx : gCtx;
     if (c != nullptr) {
-        if (c->vcn.userEmitted != c->vcn.userRetired) ++n;
+        if (c->kcq.inited && c->kcq.wb_cpu != nullptr) {
+            const uint64_t kem = kcq_emitted_now();
+            if (kcq_retired_now(kem) < kem) ++computeBusy;
+        }
+        if (c->cp.inited && c->cp.wb_cpu != nullptr) {
+            const uint64_t em = emitted_now();
+            if (retired_now(em) < em) ++otherBusy;
+        }
+        if (c->vcn.userEmitted != c->vcn.userRetired) ++vcnBusy;
         for (uint32_t i = 0; i < kSDMAInstanceCount; ++i) {
             const SDMAInstance &inst = c->sdma.instance[i];
             if (!inst.inited || !inst.enabled || c->dev == nullptr) continue;
             const uint32_t wb = sdma_wb_read32(*c->dev, inst, kSDMAWBRptrOffset);
             if (((wb >> 2) & inst.ring_ptr_mask) != (inst.wptr & inst.ring_ptr_mask)) {
-                ++n;
+                ++otherBusy;
                 break;
             }
         }
+    } else if (n1c_rings_busy()) {
+        ++otherBusy;
     }
-    return n;
+
+    if (outComputeInFlight) *outComputeInFlight = computeBusy;
+    if (outVcnActive) *outVcnActive = vcnBusy;
+    if (outOtherSubmits) *outOtherSubmits = otherBusy;
+}
+
+uint32_t n1c_in_flight_submits(const BringupContext *ctx) {
+    uint32_t computeBusy = 0u, vcnBusy = 0u, otherBusy = 0u;
+    n1c_pm_activity_snapshot(ctx, &computeBusy, &vcnBusy, &otherBusy);
+    return computeBusy + vcnBusy + otherBusy;
 }
 
 IOReturn n1c_drain_all_queues(BringupContext &ctx, uint64_t timeoutMs) {

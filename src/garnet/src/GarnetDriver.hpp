@@ -212,6 +212,7 @@ private:
 	bool                    s3Suspended { false };
 	bool                    s3WakeQuarantined { false };
 	uint32_t                s3CycleCount { 0u };
+	garnets3::S3CycleTelemetry s3Telemetry {};
 	uint32_t                patRestoreCount { 0u };
 	garnets3::PciConfigSnapshot s3PciSnapshot {};
 	amdgpu::RuntimePmController runPmCtl {};

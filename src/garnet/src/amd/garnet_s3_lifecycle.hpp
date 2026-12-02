@@ -50,15 +50,17 @@ struct RuntimePmController {
     garnets3::PciConfigSnapshot pciSnap        {};
     garnets3::RunPmMode       mode             { garnets3::RunPmMode::None };
     uint32_t                  platformCaps     { 0u };
-    uint64_t                  idleSinceNs      { 0ull };
+    garnets3::RunPmHysteresis hysteresis       {};
     uint32_t                  enterCount       { 0u };
     uint32_t                  wakeCount        { 0u };
     volatile uint32_t         activeDisplays   { 1u };
+    volatile uint32_t         s3Inhibited      { 0u };
     volatile uint32_t         stopping         { 1u };
     bool                      optIn            { false };
     bool                      suspended        { false };
     bool                      quarantined      { false };
     bool                      audioPresent     { false };
+    bool                      audioInD3        { true };
     bool                      usedArmD3        { false };
 };
 
@@ -73,6 +75,8 @@ void     runpm_start(RuntimePmController &ctl,
                      bool optInEnabled);
 void     runpm_stop(RuntimePmController &ctl);
 IOReturn runpm_ensure_awake(RuntimePmController &ctl);
+void     runpm_set_s3_inhibit(RuntimePmController &ctl, bool inhibit);
+void     runpm_refresh_pci_snapshot(RuntimePmController &ctl, const garnets3::PciConfigSnapshot &snap);
 void     runpm_note_active_displays(RuntimePmController &ctl, uint32_t activeCount);
 void     runpm_publish_status(RuntimePmController &ctl, const char *detail);
 

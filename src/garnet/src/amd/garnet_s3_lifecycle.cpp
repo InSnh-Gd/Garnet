@@ -254,12 +254,13 @@ static constexpr uint64_t kRunPmIdleNs  = 5000ull * 1000000ull; // 5 s quiet win
 
 void runpm_publish_status(RuntimePmController &ctl, const char *detail) {
     if (!ctl.owner) return;
-    char buf[128];
-    snprintf(buf, sizeof(buf), "%s:mode=%s,caps=0x%x,enters=%u,wakes=%u,audio=%u",
+    char buf[160];
+    snprintf(buf, sizeof(buf), "%s:mode=%s,caps=0x%x,enters=%u,wakes=%u,audio=%u,audio_d3=%u",
              detail ? detail : "unknown",
              garnets3::runpm_mode_name(ctl.mode),
              ctl.platformCaps, ctl.enterCount, ctl.wakeCount,
-             ctl.audioPresent ? 1u : 0u);
+             ctl.audioPresent ? 1u : 0u,
+             ctl.audioInD3 ? 1u : 0u);
     ctl.owner->setProperty("Garnet,RunPmStatus", buf);
 }
 
@@ -276,13 +277,14 @@ static bool pci_set_d_state(IOPCIDevice *pci, uint16_t dState) {
     return rb != 0xFFFFu && (rb & 0x0003u) == (dState & 0x0003u);
 }
 
-static IOReturn runpm_wake_locked(RuntimePmController &ctl) {
+static IOReturn runpm_wake_locked(RuntimePmController &ctl, bool skipBacoExit = false) {
     if (!ctl.suspended) return kIOReturnSuccess;
     if (ctl.quarantined || !ctl.pci || !ctl.bringup || !ctl.bringup->dev) {
         return kIOReturnNotReady;
     }
 
-    S3_LOG("runpm: waking GPU from %s", garnets3::runpm_mode_name(ctl.mode));
+    S3_LOG("runpm: waking GPU from %s (skipBacoExit=%u)",
+           garnets3::runpm_mode_name(ctl.mode), skipBacoExit ? 1u : 0u);
     if (!pci_set_d_state(ctl.pci, 0u)) {
         ctl.quarantined = true;
         n1c_pm_quarantine();
@@ -299,10 +301,12 @@ static IOReturn runpm_wake_locked(RuntimePmController &ctl) {
     }
 
     // Exit BACO/BAMACO via SMU before resuming IP blocks.
-    ctl.bringup->dev->smuOnline = true;
-    const kern_return_t bkr = smu_baco_exit(*ctl.bringup->dev, ctl.usedArmD3);
-    if (bkr != kIOReturnSuccess) {
-        S3_LOG("runpm: smu_baco_exit failed (%#x); falling back to full cold resume", bkr);
+    if (!skipBacoExit) {
+        ctl.bringup->dev->smuOnline = true;
+        const kern_return_t bkr = smu_baco_exit(*ctl.bringup->dev, ctl.usedArmD3);
+        if (bkr != kIOReturnSuccess) {
+            S3_LOG("runpm: smu_baco_exit failed (%#x); falling back to full cold resume", bkr);
+        }
     }
 
     const bool sosAlive = psp_is_sos_alive(*ctl.bringup->dev);
@@ -339,7 +343,7 @@ static IOReturn runpm_wake_locked(RuntimePmController &ctl) {
     }
 
     ctl.suspended = false;
-    ctl.idleSinceNs = 0ull;
+    ctl.hysteresis.reset();
     ++ctl.wakeCount;
     n1c_pm_resume_open();
     runpm_publish_status(ctl, "active");
@@ -359,44 +363,59 @@ static void runpm_try_enter_locked(RuntimePmController &ctl) {
     bool audioInD3 = true;
     s3_inspect_companion_audio(ctl.pci, &audioPresent, &audioInD3);
     ctl.audioPresent = audioPresent;
+    ctl.audioInD3 = audioInD3;
+
+    uint32_t computeBusy = 0u;
+    uint32_t vcnBusy = 0u;
+    uint32_t otherBusy = 0u;
+    n1c_pm_activity_snapshot(ctl.bringup, &computeBusy, &vcnBusy, &otherBusy);
 
     garnets3::RunPmGateInput in {};
     in.optInEnabled          = ctl.optIn;
     in.quarantined           = ctl.quarantined;
+    in.s3InProgress          = __atomic_load_n(&ctl.s3Inhibited, __ATOMIC_ACQUIRE) != 0u;
     in.mode                  = ctl.mode;
     in.activeDisplayCount    = __atomic_load_n(&ctl.activeDisplays, __ATOMIC_ACQUIRE);
     in.liveUserBar0MmapCount = n1c_live_user_bar0_mmap_count();
-    in.inFlightSubmits       = n1c_in_flight_submits(ctl.bringup);
+    in.vcnActiveSubmits      = vcnBusy;
+    in.computeInFlight       = computeBusy;
+    in.inFlightSubmits       = otherBusy;
     in.audioFuncPresent      = audioPresent;
     in.audioFuncInD3         = audioInD3;
 
     const garnets3::RunPmGateReason reason = garnets3::evaluate_runpm_gate(in);
     if (reason != garnets3::RunPmGateReason::Allow) {
-        ctl.idleSinceNs = 0ull;
+        ctl.hysteresis.reset();
         runpm_publish_status(ctl, garnets3::runpm_gate_name(reason));
         return;
     }
 
     const uint64_t nowNs = s3_now_ns();
-    if (ctl.idleSinceNs == 0ull) {
-        ctl.idleSinceNs = nowNs;
+    if (!ctl.hysteresis.ready(nowNs, true, kRunPmIdleNs)) {
+        runpm_publish_status(ctl, garnets3::runpm_gate_name(garnets3::RunPmGateReason::IdleHysteresis));
         return;
     }
-    if (nowNs - ctl.idleSinceNs < kRunPmIdleNs) return;
 
     // Close the user-client barrier and drain queues.
     const IOReturn brc = n1c_pm_begin_suspend(*ctl.bringup, 2000u);
     if (brc != kIOReturnSuccess) {
-        ctl.idleSinceNs = 0ull;
+        ctl.hysteresis.reset();
         return;
     }
 
-    // Re-verify zero BAR0 mmaps and zero active displays after the barrier is closed
-    // so no racing clientMemoryForType could have acquired a live BAR0 mapping.
-    if (__atomic_load_n(&ctl.activeDisplays, __ATOMIC_ACQUIRE) != 0u ||
-        n1c_live_user_bar0_mmap_count() != 0u) {
+    // Re-verify all four invariants + S3 inhibit after the barrier is closed so no
+    // racing clientMemoryForType, display wake, S3 start, or Func 1 audio wake slips in.
+    bool recheckAudioPresent = false;
+    bool recheckAudioInD3 = true;
+    s3_inspect_companion_audio(ctl.pci, &recheckAudioPresent, &recheckAudioInD3);
+    ctl.audioPresent = recheckAudioPresent;
+    ctl.audioInD3 = recheckAudioInD3;
+    if (__atomic_load_n(&ctl.s3Inhibited, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&ctl.activeDisplays, __ATOMIC_ACQUIRE) != 0u ||
+        n1c_live_user_bar0_mmap_count() != 0u ||
+        (recheckAudioPresent && !recheckAudioInD3)) {
         n1c_pm_abort_suspend(*ctl.bringup);
-        ctl.idleSinceNs = 0ull;
+        ctl.hysteresis.reset();
         return;
     }
 
@@ -408,7 +427,7 @@ static void runpm_try_enter_locked(RuntimePmController &ctl) {
         if (erc != kIOReturnSuccess) {
             S3_LOG("runpm: BACO eviction refused (%#x) — staying awake", erc);
             n1c_pm_abort_suspend(*ctl.bringup);
-            ctl.idleSinceNs = 0ull;
+            ctl.hysteresis.reset();
             runpm_publish_status(ctl, "refused:evict-oom");
             return;
         }
@@ -419,34 +438,45 @@ static void runpm_try_enter_locked(RuntimePmController &ctl) {
     if (hkr != kIOReturnSuccess) {
         n1c_s3_discard_evicted();
         n1c_pm_abort_suspend(*ctl.bringup);
-        ctl.idleSinceNs = 0ull;
+        ctl.hysteresis.reset();
         return;
     }
 
     ctl.bringup->dev->smuOnline = true; // MP1 mailbox stays alive until EnterBaco/ArmD3
     const bool isBamaco = (ctl.mode == garnets3::RunPmMode::Bamaco);
-    if (audioPresent) {
+    if (recheckAudioPresent) {
         (void)smu_baco_audio_d3_pme(*ctl.bringup->dev);
     }
-    const kern_return_t bkr = smu_baco_enter(*ctl.bringup->dev, isBamaco, audioPresent);
+    const kern_return_t bkr = smu_baco_enter(*ctl.bringup->dev, isBamaco, recheckAudioPresent);
     ctl.bringup->dev->smuOnline = false;
     if (bkr != kIOReturnSuccess) {
         S3_LOG("runpm: SMU %s entry failed (%#x) — resuming GPU",
                garnets3::runpm_mode_name(ctl.mode), bkr);
+        // Commit barrier to Suspended first so runpm_wake_locked -> n1c_pm_resume_open()
+        // transitions Suspended -> Open cleanly instead of leaving barrier stuck in Draining.
+        n1c_pm_finish_suspend();
         ctl.suspended = true;
-        ctl.usedArmD3 = audioPresent;
-        (void)runpm_wake_locked(ctl);
+        ctl.usedArmD3 = recheckAudioPresent;
+        (void)runpm_wake_locked(ctl, /*skipBacoExit=*/true);
         return;
     }
 
-    (void)pci_set_d_state(ctl.pci, 3u);
-    ctl.usedArmD3 = audioPresent;
+    if (!pci_set_d_state(ctl.pci, 3u)) {
+        S3_LOG("runpm: PCIe D3hot transition failed — waking GPU cleanly");
+        n1c_pm_finish_suspend();
+        ctl.suspended = true;
+        ctl.usedArmD3 = recheckAudioPresent;
+        (void)runpm_wake_locked(ctl, /*skipBacoExit=*/false);
+        return;
+    }
+
+    ctl.usedArmD3 = recheckAudioPresent;
     ctl.suspended = true;
     ++ctl.enterCount;
     n1c_pm_finish_suspend();
     runpm_publish_status(ctl, isBamaco ? "suspended-bamaco" : "suspended-baco");
     S3_LOG("runpm: entered D3hot + %s (enter #%u, audioFunc=%u)",
-           garnets3::runpm_mode_name(ctl.mode), ctl.enterCount, audioPresent ? 1u : 0u);
+           garnets3::runpm_mode_name(ctl.mode), ctl.enterCount, recheckAudioPresent ? 1u : 0u);
 }
 
 static RuntimePmController *gActiveRunPm = nullptr;
@@ -485,7 +515,8 @@ void runpm_start(RuntimePmController &ctl,
     ctl.optIn       = optInEnabled;
     ctl.suspended   = false;
     ctl.quarantined = false;
-    ctl.idleSinceNs = 0ull;
+    ctl.hysteresis.reset();
+    __atomic_store_n(&ctl.s3Inhibited, 0u, __ATOMIC_RELEASE);
 
     if (!optInEnabled) {
         runpm_publish_status(ctl, "disabled");
@@ -511,6 +542,7 @@ void runpm_start(RuntimePmController &ctl,
     bool audioPresent = false, audioInD3 = true;
     s3_inspect_companion_audio(pci, &audioPresent, &audioInD3);
     ctl.audioPresent = audioPresent;
+    ctl.audioInD3 = audioInD3;
 
     if (ctl.mode == garnets3::RunPmMode::None) {
         runpm_publish_status(ctl, "unsupported:no-baco-cap");
@@ -546,9 +578,29 @@ IOReturn runpm_ensure_awake(RuntimePmController &ctl) {
     if (!ctl.optIn || !ctl.lock) return kIOReturnSuccess;
     IOLockLock(ctl.lock);
     const IOReturn rc = runpm_wake_locked(ctl);
-    ctl.idleSinceNs = 0ull;
+    ctl.hysteresis.reset();
     IOLockUnlock(ctl.lock);
     return rc;
+}
+
+void runpm_set_s3_inhibit(RuntimePmController &ctl, bool inhibit) {
+    __atomic_store_n(&ctl.s3Inhibited, inhibit ? 1u : 0u, __ATOMIC_RELEASE);
+    if (ctl.lock) {
+        IOLockLock(ctl.lock);
+        ctl.hysteresis.reset();
+        IOLockUnlock(ctl.lock);
+    }
+}
+
+void runpm_refresh_pci_snapshot(RuntimePmController &ctl, const garnets3::PciConfigSnapshot &snap) {
+    if (!snap.valid) return;
+    if (ctl.lock) {
+        IOLockLock(ctl.lock);
+        ctl.pciSnap = snap;
+        IOLockUnlock(ctl.lock);
+    } else {
+        ctl.pciSnap = snap;
+    }
 }
 
 void runpm_note_active_displays(RuntimePmController &ctl, uint32_t activeCount) {

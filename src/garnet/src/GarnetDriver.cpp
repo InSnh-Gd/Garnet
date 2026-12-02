@@ -2452,12 +2452,23 @@ IOReturn GarnetDriver::sleepWakeCallback(void *target, void *, UInt32 messageTyp
 // Opt-in ACPI S3 Deep Sleep (garnet-s3=1) and Runtime PM (garnet-runpm=1)
 // ---------------------------------------------------------------------------
 
+static uint64_t s3_uptime_ms() {
+	uint64_t t = 0u, ns = 0u;
+	clock_get_uptime(&t);
+	absolutetime_to_nanoseconds(t, &ns);
+	return ns / 1000000ull;
+}
+
 void GarnetDriver::publishS3Status(const char *detail) {
-	char buf[160];
-	snprintf(buf, sizeof(buf), "%s:opt_in=%u,cycles=%u,suspended=%u,quarantined=%u",
+	char buf[224];
+	snprintf(buf, sizeof(buf),
+	         "%s:opt_in=%u,cycles=%u,suspended=%u,quarantined=%u,evict_mib=%u,susp_ms=%u,res_ms=%u,rebar=%s,oom=%u,aborted=%u",
 	         detail ? detail : "unknown",
 	         s3OptIn ? 1u : 0u, s3CycleCount,
-	         s3Suspended ? 1u : 0u, s3WakeQuarantined ? 1u : 0u);
+	         s3Suspended ? 1u : 0u, s3WakeQuarantined ? 1u : 0u,
+	         s3Telemetry.lastEvictedMiB, s3Telemetry.lastSuspendMs, s3Telemetry.lastResumeMs,
+	         s3Telemetry.lastRebarReset ? "restored" : "preserved",
+	         s3Telemetry.oomRefusals, s3Telemetry.abortedCycles);
 	setProperty("Garnet,S3Status", buf);
 }
 
@@ -2532,6 +2543,7 @@ IOReturn GarnetDriver::s3SleepInterestCallback(void *target, void *, UInt32 mess
 	if (messageType == kIOMessageCanSystemSleep) {
 		uint64_t reqBytes = 0ull, limitBytes = 0ull;
 		if (self->s3WakeQuarantined || !amdgpu::n1c_s3_evict_budget_ok(&reqBytes, &limitBytes)) {
+			if (!self->s3WakeQuarantined) ++self->s3Telemetry.oomRefusals;
 			RDNA4LOG("s3: vetoing sleep (quarantined=%u, liveVRAM=%llu MiB, hostBudget=%llu MiB)",
 			         self->s3WakeQuarantined ? 1u : 0u,
 			         (unsigned long long)(reqBytes >> 20), (unsigned long long)(limitBytes >> 20));
@@ -2540,6 +2552,17 @@ IOReturn GarnetDriver::s3SleepInterestCallback(void *target, void *, UInt32 mess
 			return kIOReturnNoMemory;
 		}
 		if (messageArgument) (void)acknowledgeSleepWakeNotification(messageArgument);
+		return kIOReturnSuccess;
+	}
+
+	if (messageType == kIOMessageSystemWillNotSleep) {
+		if (self->sleepLock) IOLockLock(self->sleepLock);
+		++self->s3Telemetry.abortedCycles;
+		if (!self->s3Suspended) {
+			amdgpu::runpm_set_s3_inhibit(self->runPmCtl, false);
+			self->publishS3Status("aborted-will-not-sleep");
+		}
+		if (self->sleepLock) IOLockUnlock(self->sleepLock);
 		return kIOReturnSuccess;
 	}
 
@@ -2576,6 +2599,7 @@ IOReturn GarnetDriver::powerStateWillChangeTo(IOPMPowerFlags capabilities,
 	(void)capabilities;
 	(void)whatDevice;
 	if (s3OptIn && stateNumber == 0 && !s3Suspended && !s3WakeQuarantined) {
+		amdgpu::runpm_set_s3_inhibit(runPmCtl, true);
 		RDNA4LOG("s3: powerStateWillChangeTo(0) — preparing for S3 suspend");
 	}
 	return kIOPMAckImplied;
@@ -2583,6 +2607,9 @@ IOReturn GarnetDriver::powerStateWillChangeTo(IOPMPowerFlags capabilities,
 
 void GarnetDriver::handleS3Suspend() {
 	if (s3Suspended || s3WakeQuarantined) return;
+
+	const uint64_t tStartMs = s3_uptime_ms();
+	amdgpu::runpm_set_s3_inhibit(runPmCtl, true);
 
 	if (amdgpu::runpm_ensure_awake(runPmCtl) != kIOReturnSuccess) {
 		s3WakeQuarantined = true;
@@ -2597,7 +2624,9 @@ void GarnetDriver::handleS3Suspend() {
 	const IOReturn brc = amdgpu::n1c_pm_begin_suspend(gBringup, 5000u);
 	if (brc != kIOReturnSuccess) {
 		RDNA4LOG("s3-suspend: queue/barrier drain failed (%#x) — aborting cleanly", brc);
+		++s3Telemetry.abortedCycles;
 		s3RestoreDisplayHook();
+		amdgpu::runpm_set_s3_inhibit(runPmCtl, false);
 		publishS3Status("aborted-drain");
 		return;
 	}
@@ -2607,8 +2636,11 @@ void GarnetDriver::handleS3Suspend() {
 	const IOReturn erc = amdgpu::n1c_s3_evict_vram(gBringup, &evictedBytes, &evictedChunks);
 	if (erc != kIOReturnSuccess) {
 		RDNA4LOG("s3-suspend: VRAM eviction refused/failed (%#x) — leaving GPU running", erc);
+		if (erc == kIOReturnNoMemory) ++s3Telemetry.oomRefusals;
+		else ++s3Telemetry.abortedCycles;
 		amdgpu::n1c_pm_abort_suspend(gBringup);
 		s3RestoreDisplayHook();
+		amdgpu::runpm_set_s3_inhibit(runPmCtl, false);
 		publishS3Status(erc == kIOReturnNoMemory ? "refused-evict-oom" : "aborted-evict-io");
 		return;
 	}
@@ -2616,9 +2648,11 @@ void GarnetDriver::handleS3Suspend() {
 	const kern_return_t hkr = amdgpu::bringup_hw_suspend(gBringup, /*sendPrepareUnload=*/true);
 	if (hkr != kIOReturnSuccess) {
 		RDNA4LOG("s3-suspend: hw_suspend failed (%#x) — aborting cleanly", hkr);
+		++s3Telemetry.abortedCycles;
 		amdgpu::n1c_s3_discard_evicted();
 		amdgpu::n1c_pm_abort_suspend(gBringup);
 		s3RestoreDisplayHook();
+		amdgpu::runpm_set_s3_inhibit(runPmCtl, false);
 		publishS3Status("aborted-hw-suspend");
 		return;
 	}
@@ -2626,13 +2660,21 @@ void GarnetDriver::handleS3Suspend() {
 	if (intSource) intSource->disable();
 	amdgpu::n1c_pm_finish_suspend();
 	s3Suspended = true;
-	RDNA4LOG("s3-suspend: complete (evicted=%llu MiB, chunks=%u)",
-	         (unsigned long long)(evictedBytes >> 20), evictedChunks);
+	const uint64_t elapsedMs = s3_uptime_ms() - tStartMs;
+	s3Telemetry.lastEvictedMiB = static_cast<uint32_t>(evictedBytes >> 20);
+	s3Telemetry.lastSuspendMs  = elapsedMs > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(elapsedMs);
+	RDNA4LOG("s3-suspend: complete (evicted=%llu MiB, chunks=%u, elapsed=%u ms)",
+	         (unsigned long long)(evictedBytes >> 20), evictedChunks, s3Telemetry.lastSuspendMs);
 	publishS3Status("suspended");
 }
 
 void GarnetDriver::handleS3Resume() {
-	if (!s3Suspended) return;
+	if (!s3Suspended) {
+		amdgpu::runpm_set_s3_inhibit(runPmCtl, false);
+		return;
+	}
+
+	const uint64_t tStartMs = s3_uptime_ms();
 
 	// Step 1: BEFORE any MMIO or BAR0 access, restore and verify PCIe ReBAR (0x15),
 	// BAR0..5, DEVCTL2.ATOMIC_REQ, and upstream bridge PFM64 window.
@@ -2659,16 +2701,27 @@ void GarnetDriver::handleS3Resume() {
 		sol2 = regReadIp(IpDiscovery::HwMp0, 0, 0, rdna4::kPspC2PMsg81);
 	}
 	if (garnets3::need_mode1_reset_on_resume(sol1, sol2)) {
+		++s3Telemetry.abortedCycles;
 		RDNA4LOG("s3-resume: aborted S3 detected (C2PMSG_81 0x%08x -> 0x%08x) — running Mode 1 reset",
 		         sol1, sol2);
-		(void)amdgpu::smu_mode1_reset(dev);
-		if (!amdgpu::s3_restore_and_verify_pci(pciDevice, s3PciSnapshot, &verifyRes, &rebarRestored)) {
+		const kern_return_t m1kr = amdgpu::smu_mode1_reset(dev);
+		if (m1kr != kIOReturnSuccess) {
+			s3WakeQuarantined = true;
+			amdgpu::n1c_pm_quarantine();
+			amdgpu::n1c_s3_discard_evicted();
+			publishS3Status("quarantined-mode1-reset");
+			RDNA4LOG("s3-resume: QUARANTINED — Mode 1 reset failed (%#x)", m1kr);
+			return;
+		}
+		bool postMode1Rebar = false;
+		if (!amdgpu::s3_restore_and_verify_pci(pciDevice, s3PciSnapshot, &verifyRes, &postMode1Rebar)) {
 			s3WakeQuarantined = true;
 			amdgpu::n1c_pm_quarantine();
 			amdgpu::n1c_s3_discard_evicted();
 			publishS3Status("quarantined-post-mode1");
 			return;
 		}
+		rebarRestored = rebarRestored || postMode1Rebar;
 	}
 
 	// Step 4: Cold AtomBIOS asic_init when GPU is un-POSTed, then PSP SOS chain.
@@ -2718,10 +2771,17 @@ void GarnetDriver::handleS3Resume() {
 
 	s3Suspended = false;
 	++s3CycleCount;
+	const uint64_t elapsedMs = s3_uptime_ms() - tStartMs;
+	s3Telemetry.lastResumeMs   = elapsedMs > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(elapsedMs);
+	s3Telemetry.lastRebarReset = rebarRestored;
+	(void)amdgpu::s3_snapshot_pci(pciDevice, bar0Size, &s3PciSnapshot);
+	amdgpu::runpm_refresh_pci_snapshot(runPmCtl, s3PciSnapshot);
 	amdgpu::n1c_pm_resume_open();
 	s3RestoreDisplayHook();
-	RDNA4LOG("s3-resume: complete (cycle #%u, restored=%llu MiB, rebarRestored=%u)",
-	         s3CycleCount, (unsigned long long)(restoredBytes >> 20), rebarRestored ? 1u : 0u);
+	amdgpu::runpm_set_s3_inhibit(runPmCtl, false);
+	RDNA4LOG("s3-resume: complete (cycle #%u, restored=%llu MiB, elapsed=%u ms, rebarRestored=%u)",
+	         s3CycleCount, (unsigned long long)(restoredBytes >> 20),
+	         s3Telemetry.lastResumeMs, rebarRestored ? 1u : 0u);
 	publishS3Status(rebarRestored ? "ok-rebar-restored" : "ok");
 }
 

@@ -385,16 +385,19 @@ constexpr bool pmcsr_is_d3(uint16_t pmcsr) {
     return (pmcsr & 0x0003u) == 0x0003u;
 }
 
-// Four-way runtime PM entry gate.
+// Four-way runtime PM entry gate (plus S3 inhibit, VCN, and compute interlocks).
 struct RunPmGateInput {
-    bool      optInEnabled;
-    bool      quarantined;
-    RunPmMode mode;
-    uint32_t  activeDisplayCount;
-    uint32_t  liveUserBar0MmapCount;
-    uint32_t  inFlightSubmits;
-    bool      audioFuncPresent;
-    bool      audioFuncInD3;
+    bool      optInEnabled          = false;
+    bool      quarantined           = false;
+    RunPmMode mode                  = RunPmMode::None;
+    uint32_t  activeDisplayCount    = 0u;
+    uint32_t  liveUserBar0MmapCount = 0u;
+    uint32_t  inFlightSubmits       = 0u;
+    bool      audioFuncPresent      = false;
+    bool      audioFuncInD3         = false;
+    bool      s3InProgress          = false;
+    uint32_t  vcnActiveSubmits      = 0u;
+    uint32_t  computeInFlight       = 0u;
 };
 
 enum class RunPmGateReason : uint8_t {
@@ -406,14 +409,21 @@ enum class RunPmGateReason : uint8_t {
     UserBar0Mapped  = 5u,
     SubmitsInFlight = 6u,
     AudioInD0       = 7u,
+    S3InProgress    = 8u,
+    VcnActive       = 9u,
+    ComputeInFlight = 10u,
+    IdleHysteresis  = 11u,
 };
 
 constexpr RunPmGateReason evaluate_runpm_gate(const RunPmGateInput &in) {
     if (!in.optInEnabled) return RunPmGateReason::Disabled;
     if (in.quarantined) return RunPmGateReason::Quarantined;
+    if (in.s3InProgress) return RunPmGateReason::S3InProgress;
     if (in.mode == RunPmMode::None) return RunPmGateReason::NoBacoCap;
     if (in.activeDisplayCount != 0u) return RunPmGateReason::DisplayActive;
     if (in.liveUserBar0MmapCount != 0u) return RunPmGateReason::UserBar0Mapped;
+    if (in.vcnActiveSubmits != 0u) return RunPmGateReason::VcnActive;
+    if (in.computeInFlight != 0u) return RunPmGateReason::ComputeInFlight;
     if (in.inFlightSubmits != 0u) return RunPmGateReason::SubmitsInFlight;
     if (in.audioFuncPresent && !in.audioFuncInD3) return RunPmGateReason::AudioInD0;
     return RunPmGateReason::Allow;
@@ -429,8 +439,119 @@ constexpr const char *runpm_gate_name(RunPmGateReason r) {
     case RunPmGateReason::UserBar0Mapped:  return "user-bar0-mapped";
     case RunPmGateReason::SubmitsInFlight: return "submits-in-flight";
     case RunPmGateReason::AudioInD0:       return "audio-func1-d0";
+    case RunPmGateReason::S3InProgress:    return "s3-in-progress";
+    case RunPmGateReason::VcnActive:       return "vcn-active";
+    case RunPmGateReason::ComputeInFlight: return "compute-in-flight";
+    case RunPmGateReason::IdleHysteresis:  return "idle-hysteresis";
     default:                               return "unknown";
     }
 }
+
+// Monotonic idle-hysteresis tracker for Runtime PM BAMACO/BACO entry.
+struct RunPmHysteresis {
+    uint64_t idleSinceNs = 0ull;
+
+    void reset() { idleSinceNs = 0ull; }
+
+    bool ready(uint64_t nowNs, bool gateAllowed, uint64_t thresholdNs) {
+        if (!gateAllowed) {
+            idleSinceNs = 0ull;
+            return false;
+        }
+        if (idleSinceNs == 0ull || nowNs < idleSinceNs) {
+            idleSinceNs = nowNs;
+            return thresholdNs == 0ull;
+        }
+        return (nowNs - idleSinceNs) >= thresholdNs;
+    }
+};
+
+// Multi-display DPMS UCLK unpin & active-output accounting policy:
+// UCLK may drop to minimum DPM floor only when ALL outputs on the GPU are blanked.
+constexpr uint32_t gpu_active_display_count(bool primaryActive, bool secondaryActive) {
+    return (primaryActive ? 1u : 0u) + (secondaryActive ? 1u : 0u);
+}
+
+constexpr bool dpms_may_unpin_uclk(bool primaryBlanked, bool secondaryActive) {
+    return primaryBlanked && !secondaryActive;
+}
+
+// Ordered S3 teardown / wake step verification (DCN -> VCN -> SDMA -> RLC -> MES/CP -> IH/PSP -> SMU/PCIe).
+enum class S3SuspendStage : uint8_t {
+    None         = 0u,
+    Display      = 1u,
+    BarrierDrain = 2u,
+    VramEvict    = 3u,
+    VcnQuiesce   = 4u,
+    SdmaQuiesce  = 5u,
+    RlcCgOff     = 6u,
+    MesCpStop    = 7u,
+    IhPspStop    = 8u,
+    SmuUnload    = 9u,
+    IrqDisabled  = 10u,
+};
+
+enum class S3ResumeStage : uint8_t {
+    None           = 0u,
+    PciRebarVerify = 1u,
+    Mode1Check     = 2u,
+    ColdPost       = 3u,
+    PspBoot        = 4u,
+    HwResume       = 5u,
+    VramRestore    = 6u,
+    ContextRestore = 7u,
+    DisplayRestore = 8u,
+};
+
+struct S3OrderValidator {
+    S3SuspendStage lastSuspend = S3SuspendStage::None;
+    S3ResumeStage  lastResume  = S3ResumeStage::None;
+    bool           violated    = false;
+
+    void begin_suspend() {
+        lastSuspend = S3SuspendStage::None;
+        violated = false;
+    }
+
+    bool record_suspend(S3SuspendStage next) {
+        if (violated || static_cast<uint8_t>(next) != static_cast<uint8_t>(lastSuspend) + 1u) {
+            violated = true;
+            return false;
+        }
+        lastSuspend = next;
+        return true;
+    }
+
+    bool suspend_complete() const {
+        return !violated && lastSuspend == S3SuspendStage::IrqDisabled;
+    }
+
+    void begin_resume() {
+        lastResume = S3ResumeStage::None;
+        violated = false;
+    }
+
+    bool record_resume(S3ResumeStage next) {
+        if (violated || static_cast<uint8_t>(next) != static_cast<uint8_t>(lastResume) + 1u) {
+            violated = true;
+            return false;
+        }
+        lastResume = next;
+        return true;
+    }
+
+    bool resume_complete() const {
+        return !violated && lastResume == S3ResumeStage::DisplayRestore;
+    }
+};
+
+struct S3CycleTelemetry {
+    uint32_t lastEvictedMiB  = 0u;
+    uint32_t lastSuspendMs   = 0u;
+    uint32_t lastResumeMs    = 0u;
+    uint32_t oomRefusals     = 0u;
+    uint32_t abortedCycles   = 0u;
+    bool     lastRebarReset  = false;
+};
 
 } // namespace garnets3

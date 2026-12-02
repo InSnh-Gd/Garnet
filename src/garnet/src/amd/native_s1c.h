@@ -173,6 +173,10 @@ void     n1c_pm_quarantine();
 uint32_t n1c_pm_barrier_phase();
 uint32_t n1c_live_user_bar0_mmap_count();
 uint32_t n1c_in_flight_submits(const BringupContext *ctx);
+void     n1c_pm_activity_snapshot(const BringupContext *ctx,
+                                  uint32_t *outComputeInFlight,
+                                  uint32_t *outVcnActive,
+                                  uint32_t *outOtherSubmits);
 IOReturn n1c_drain_all_queues(BringupContext &ctx, uint64_t timeoutMs);
 bool     n1c_s3_evict_budget_ok(uint64_t *outRequiredBytes, uint64_t *outMaxAllowedBytes);
 IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *outChunks);

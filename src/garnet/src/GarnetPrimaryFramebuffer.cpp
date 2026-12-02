@@ -10,6 +10,7 @@
 #include "amd/amdgpu_init.h"
 #include "amd/amdgpu_smu.h"
 #include "amd/garnet_power_policy_pure.h"
+#include "amd/garnet_s3_driver_pure.h"
 #include "amd/garnet_s3_pm_pure.h"
 #include "amd/native_disp.h"
 #include "amd/rdna4_log.h"
@@ -1618,9 +1619,16 @@ bool AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool wantOn, GarnetDriver *kno
 		}
 		if (ok) {
 			__atomic_store_n(&fDpmsOff, true, __ATOMIC_RELEASE);
+			const bool secActive = rdna4dcn::autoSecondaryIsActive();
 			if (driver) {
-				(void)driver->dpmsReleaseUclkPin(true);
-				driver->noteDisplayActiveCount(0u);
+				if (garnets3::dpms_may_unpin_uclk(/*primaryBlanked=*/true, secActive)) {
+					if (driver->dpmsReleaseUclkPin(true) == kIOReturnSuccess &&
+					    fUclkFloor == UclkFloor::Pinned) {
+						fUclkFloor = UclkFloor::MayBeLowered;
+					}
+				}
+				driver->noteDisplayActiveCount(
+				    garnets3::gpu_active_display_count(/*primaryActive=*/false, secActive));
 			}
 		} else {
 			if (fHpdLock) {
@@ -1635,9 +1643,21 @@ bool AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool wantOn, GarnetDriver *kno
 		return ok;
 	}
 
-	// DPMS ON: pin UCLK -> restore DP or HDMI TMDS link -> restore cursor & VBL.
+	// DPMS ON: wake GPU from runtime PM before MMIO -> re-pin UCLK before retrain -> restore link, cursor & VBL.
+	const bool secActiveWake = rdna4dcn::autoSecondaryIsActive();
+	if (driver) {
+		driver->noteDisplayActiveCount(
+		    garnets3::gpu_active_display_count(/*primaryActive=*/true, secActiveWake));
+	}
 	if (!pinUclkForModesetLocked(driver, systemWake)) {
+		if (driver) {
+			driver->noteDisplayActiveCount(
+			    garnets3::gpu_active_display_count(/*primaryActive=*/false, secActiveWake));
+		}
 		return false;
+	}
+	if (fUclkFloor == UclkFloor::Unmanaged && !fUclkForcePin && driver) {
+		(void)driver->dpmsReleaseUclkPin(false);
 	}
 	bool woke = false;
 	if (kind == rdna4dpms::OutputKind::Dp) {
@@ -1713,10 +1733,6 @@ bool AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool wantOn, GarnetDriver *kno
 
 	if (woke) {
 		__atomic_store_n(&fDpmsOff, false, __ATOMIC_RELEASE);
-		if (driver) {
-			driver->noteDisplayActiveCount(1u);
-			(void)driver->dpmsReleaseUclkPin(false);
-		}
 		if (fHpdLock) {
 			IOLockLock(fHpdLock);
 			(void)fHpdState.setDpmsOff(false, hpdNowMs());
@@ -1732,6 +1748,10 @@ bool AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool wantOn, GarnetDriver *kno
 		}
 	} else {
 		// Keep fDpmsOff == true so subsequent wake/power retries can recover; still resume timer VBL below.
+		if (driver) {
+			driver->noteDisplayActiveCount(
+			    garnets3::gpu_active_display_count(/*primaryActive=*/false, rdna4dcn::autoSecondaryIsActive()));
+		}
 		RDNA4LOG("primaryfb: DPMS ON failed (kind=%u modeId=%d; keeping DPMS off for retry)",
 		         static_cast<unsigned>(kind), static_cast<int>(fCurrentMode));
 	}

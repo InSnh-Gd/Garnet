@@ -203,6 +203,7 @@ void autoBringupSecondary(GarnetDriver *owner);
 void autoSecondaryOnHpd(GarnetDriver *owner, uint32_t hpd, bool senseHigh);
 void autoSecondarySuspendForS3(GarnetDriver *owner);
 void autoSecondaryResumeFromS3(GarnetDriver *owner);
+bool autoSecondaryIsActive();
 void autoSecondaryShutdown();
 // build 0.0.652 (M5): what `fbpublish 2` (GarnetDisplayNub.cpp) reads from the display layer. disp2Held: the plane is HELD (stage HELD or the pair pinned): atomic loads only. fbView: the software facts (NO register is read).
 // fbLive: the plane's live gates, READS ONLY (the busy flag of disp2): returns RDNA4D2_OK / RDNA4D2_BUSY / RDNA4D2_NO_DEVICE; *holdBad = rdna4d2_hold_verdict over them (0 = buffer A is the front buffer and the plane is healthy), gates = the RDNA4D2_GATES dwords.

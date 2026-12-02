@@ -504,6 +504,18 @@ void autoSecondaryResumeFromS3(GarnetDriver *owner) {
 	}
 }
 
+bool autoSecondaryIsActive() {
+	if (!dualDisplayLatchedOn() || !gAutoLock) return false;
+	bool active = false;
+	IOLockLock(gAutoLock);
+	if (gAutoSmInited && !gAutoSm.s3Suspended) {
+		active = (gAutoSm.state == rdna4hdmiauto::DualDisplayState::Active ||
+		          gAutoSm.state == rdna4hdmiauto::DualDisplayState::Probing);
+	}
+	IOLockUnlock(gAutoLock);
+	return active;
+}
+
 void autoSecondaryShutdown() {
 	__atomic_store_n(&gAutoStopReq, 1u, __ATOMIC_RELEASE);
 	while (__atomic_load_n(&gAutoThreadsAlive, __ATOMIC_ACQUIRE) != 0u) {
