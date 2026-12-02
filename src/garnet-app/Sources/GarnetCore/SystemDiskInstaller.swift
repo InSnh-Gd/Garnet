@@ -63,6 +63,7 @@ public struct InstallPlanResult: Codable, Equatable, Sendable {
     public let preservedForeignAuxKexts: [AuxKCForeignKext]
     public let plannedPaths: [String]
     public let vulkanICDInstalled: Bool
+    public let vaDriverInstalled: Bool
     public let denylistPreservedOnUpgrade: Bool
     public let firmwareStagedCount: Int
     public let backupDirectory: String?
@@ -79,6 +80,7 @@ public struct InstallPlanResult: Codable, Equatable, Sendable {
         preservedForeignAuxKexts: [AuxKCForeignKext],
         plannedPaths: [String],
         vulkanICDInstalled: Bool,
+        vaDriverInstalled: Bool = false,
         denylistPreservedOnUpgrade: Bool,
         firmwareStagedCount: Int = 0,
         backupDirectory: String?,
@@ -94,6 +96,7 @@ public struct InstallPlanResult: Codable, Equatable, Sendable {
         self.preservedForeignAuxKexts = preservedForeignAuxKexts
         self.plannedPaths = plannedPaths
         self.vulkanICDInstalled = vulkanICDInstalled
+        self.vaDriverInstalled = vaDriverInstalled
         self.denylistPreservedOnUpgrade = denylistPreservedOnUpgrade
         self.firmwareStagedCount = firmwareStagedCount
         self.backupDirectory = backupDirectory
@@ -417,6 +420,14 @@ public enum SystemDiskInstaller {
             return nil
         }()
 
+        let hasVADriver = verified.vaDriverBundled
+        let vaDriverDstURL = env.url(forSystemPath: GarnetPaths.vaDriverBundlePath)
+        try assertNotSymlink(url: vaDriverDstURL)
+        let existingVADriver = FileManager.default.fileExists(atPath: vaDriverDstURL.path)
+        if existingVADriver {
+            try verifyManagedVADriverIdentity(at: vaDriverDstURL)
+        }
+
         var planned: [String] = []
         if !isBootKC {
             planned.append("\(extensionsDir)/Garnet.kext")
@@ -430,6 +441,9 @@ public enum SystemDiskInstaller {
             "\(nativeSupportDir)/profile",
             "\(nativeSupportDir)/variants/index.json"
         ])
+        if hasVADriver {
+            planned.append(GarnetPaths.vaDriverBundlePath)
+        }
         for fwName in payloadFwFiles {
             planned.append("\(GarnetPaths.firmwareDir)/\(fwName)")
         }
@@ -462,6 +476,7 @@ public enum SystemDiskInstaller {
                 preservedForeignAuxKexts: foreignKexts,
                 plannedPaths: planned,
                 vulkanICDInstalled: options.installVulkanICD,
+                vaDriverInstalled: hasVADriver,
                 denylistPreservedOnUpgrade: willPreserveOrMigrateDenylist,
                 firmwareStagedCount: payloadFwFiles.count,
                 backupDirectory: nil,
@@ -559,6 +574,9 @@ public enum SystemDiskInstaller {
         do {
             // Backup targets that will be written or cleaned
             var targetsToTrack = planned.filter { $0 != DenylistManager.denylistPath }
+            if !hasVADriver && existingVADriver {
+                targetsToTrack.append(GarnetPaths.vaDriverBundlePath)
+            }
             if !denylistExists {
                 targetsToTrack.append(DenylistManager.denylistPath)
             }
@@ -625,9 +643,16 @@ public enum SystemDiskInstaller {
                 }
             }
 
-            // Copy GarnetMetal.bundle
+            // Copy GarnetMetal.bundle and (when bundled) GarnetVADriver.bundle
             let metalDst = env.url(forSystemPath: "\(gpuBundlesDir)/GarnetMetal.bundle")
             try replaceItem(from: stagedMetal, to: metalDst)
+            if hasVADriver {
+                let vaSrc = payloadRoot.appendingPathComponent(GarnetPaths.vaDriverPayloadRelPath)
+                try PayloadVerifier.verifyVADriverBundle(at: vaSrc)
+                try replaceItem(from: vaSrc, to: vaDriverDstURL)
+            } else if fm.fileExists(atPath: vaDriverDstURL.path) {
+                try fm.removeItem(at: vaDriverDstURL)
+            }
 
             // Copy native support tools & metadata
             for rel in nativeSupportFiles {
@@ -707,6 +732,9 @@ public enum SystemDiskInstaller {
                     chownPaths.insert(accelDst.path, at: 0)
                     chownPaths.insert(garnetDst.path, at: 0)
                 }
+                if hasVADriver {
+                    chownPaths.append(vaDriverDstURL.path)
+                }
                 if options.installVulkanICD {
                     chownPaths.append(env.url(forSystemPath: vulkanICDPath).path)
                     chownPaths.append(env.url(forSystemPath: radvAppBinPath).path)
@@ -737,6 +765,14 @@ public enum SystemDiskInstaller {
             let cm = env.runner.run("/bin/chmod", ["-R", "go-w,a+rX"] + chmodTargets)
             if cm.exitCode != 0 {
                 throw SystemInstallError.transactionFailed("chmod go-w,a+rX failed: \(cm.stderr)")
+            }
+            if hasVADriver {
+                // Enforce root-owned, non-group/world-writable 0755/0644 modes for kernel MACF checks.
+                let vaChmod = env.runner.run("/bin/chmod", ["-R", "go-w,a+rX", vaDriverDstURL.path])
+                if vaChmod.exitCode != 0 {
+                    throw SystemInstallError.transactionFailed("chmod go-w,a+rX \(vaDriverDstURL.path) failed: \(vaChmod.stderr)")
+                }
+                try enforceVADriverPermissions(at: vaDriverDstURL)
             }
             try fm.setAttributes([.posixPermissions: 0o1777], ofItemAtPath: env.url(forSystemPath: GarnetPaths.xlateDumpDir).path)
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: env.url(forSystemPath: GarnetPaths.spvCacheDir).path)
@@ -811,6 +847,7 @@ public enum SystemDiskInstaller {
             preservedForeignAuxKexts: foreignKexts,
             plannedPaths: planned,
             vulkanICDInstalled: options.installVulkanICD,
+            vaDriverInstalled: hasVADriver,
             denylistPreservedOnUpgrade: willPreserveOrMigrateDenylist,
             firmwareStagedCount: payloadFwFiles.count,
             backupDirectory: backupDir.path,
@@ -837,6 +874,7 @@ public enum SystemDiskInstaller {
             "\(extensionsDir)/Garnet.kext",
             "\(extensionsDir)/GarnetAccel.kext",
             "\(gpuBundlesDir)/GarnetMetal.bundle",
+            GarnetPaths.vaDriverBundlePath,
             "\(launchDaemonsDir)/com.garnet.native-translate.plist",
             GarnetPaths.recoveryDaemonPath,
             GarnetPaths.selfContainedCLIPath,
@@ -883,7 +921,12 @@ public enum SystemDiskInstaller {
             && !fm.fileExists(atPath: newDenylistURL.path)
             && fm.fileExists(atPath: legacyDenylistURL.path)
 
+        let vaUninstallURL = env.url(forSystemPath: GarnetPaths.vaDriverBundlePath)
+        try assertNotSymlink(url: vaUninstallURL)
         let existingTargets = managedPaths.filter { fm.fileExists(atPath: env.url(forSystemPath: $0).path) }
+        if existingTargets.contains(GarnetPaths.vaDriverBundlePath) {
+            try verifyManagedVADriverIdentity(at: vaUninstallURL)
+        }
         let auxRemoved = foreignKexts.isEmpty
 
         if options.dryRun {
@@ -1328,6 +1371,59 @@ public enum SystemDiskInstaller {
             }
         }
         return env.url(forSystemPath: bundlePath)
+    }
+
+    private static func verifyManagedVADriverIdentity(at bundleURL: URL) throws {
+        let plistURL = bundleURL.appendingPathComponent("Contents/Info.plist")
+        try assertNotSymlink(url: bundleURL.appendingPathComponent("Contents"))
+        try assertNotSymlink(url: plistURL)
+        guard let data = try? Data(contentsOf: plistURL),
+              let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              (dict["CFBundleIdentifier"] as? String) == GarnetPaths.vaDriverBundleID,
+              (dict["CFBundleExecutable"] as? String) == GarnetPaths.vaDriverExecutableName else {
+            throw SystemInstallError.preflightFailed(
+                "Refusing unmanaged bundle at \(bundleURL.path) (expected \(GarnetPaths.vaDriverBundleID))"
+            )
+        }
+    }
+
+    private static func enforceVADriverPermissions(at bundleURL: URL) throws {
+        let fm = FileManager.default
+        let dirPaths = [
+            bundleURL.path,
+            bundleURL.appendingPathComponent("Contents").path,
+            bundleURL.appendingPathComponent("Contents/MacOS").path
+        ]
+        for dirPath in dirPaths {
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dirPath)
+        }
+        let resPath = bundleURL.appendingPathComponent("Contents/Resources").path
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: resPath, isDirectory: &isDir), isDir.boolValue {
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: resPath)
+        }
+        try fm.setAttributes(
+            [.posixPermissions: 0o755],
+            ofItemAtPath: bundleURL.appendingPathComponent("Contents/MacOS/\(GarnetPaths.vaDriverExecutableName)").path
+        )
+        try fm.setAttributes(
+            [.posixPermissions: 0o644],
+            ofItemAtPath: bundleURL.appendingPathComponent("Contents/Info.plist").path
+        )
+        if let enumr = fm.enumerator(atPath: bundleURL.path) {
+            while let rel = enumr.nextObject() as? String {
+                let itemURL = bundleURL.appendingPathComponent(rel)
+                var st = stat()
+                guard lstat(itemURL.path, &st) == 0 else { continue }
+                let ftype = st.st_mode & S_IFMT
+                if ftype == S_IFDIR {
+                    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: itemURL.path)
+                } else if ftype == S_IFREG {
+                    let isExec = (rel == "Contents/MacOS/\(GarnetPaths.vaDriverExecutableName)")
+                    try fm.setAttributes([.posixPermissions: isExec ? 0o755 : 0o644], ofItemAtPath: itemURL.path)
+                }
+            }
+        }
     }
 
     private static func assertNotSymlink(url: URL) throws {

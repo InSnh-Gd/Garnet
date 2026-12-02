@@ -479,4 +479,95 @@ GARNET_WATCHDOG_WAIT_SEC=4 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=
     bash "$SCRIPT"
 assert_absent "$STATE16/$WATCHDOG_KEY"
 
-printf 'PASS recover-uninstall-test (16/16 cases)\n'
+# Case 17: Residual managed GarnetVADriver.bundle left after garnetctl uninstall is backed up & removed.
+STATE17="$WORK/state17"
+LOGS17="$WORK/logs17"
+SYS17="$WORK/sysroot17"
+VA17="$SYS17/Library/GPUBundles/GarnetVADriver.bundle"
+mkdir -p "$VA17/Contents/MacOS"
+cat > "$VA17/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>org.garnet.GarnetVADriver</string>
+<key>CFBundleExecutable</key><string>GarnetVADriver</string>
+</dict></plist>
+EOF
+printf 'vadriver-bin\n' > "$VA17/Contents/MacOS/GarnetVADriver"
+chmod 755 "$VA17/Contents/MacOS/GarnetVADriver"
+seed "$STATE17" "$ACTION_KEY" 'uninstall' "$STATUS_KEY" 'restored'
+: > "$WORK/nvram17.log"
+: > "$WORK/ctl17.log"
+printf 'com.apple.kpi.bsd\n' > "$WORK/km17.out"
+: > "$WORK/ioreg17.out"
+MOCK_NVRAM_STATE="$STATE17" MOCK_NVRAM_LOG="$WORK/nvram17.log" \
+MOCK_KMUTIL_OUT="$WORK/km17.out" MOCK_IOREG_OUT="$WORK/ioreg17.out" MOCK_CTL_LOG="$WORK/ctl17.log" \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_PLISTBUDDY_BIN="$REPO_ROOT/tools/rdna4/tests/plistbuddy-stub.py" \
+GARNET_LOGS_DIR="$LOGS17" GARNET_SYSROOT="$SYS17" \
+    bash "$SCRIPT"
+[ ! -e "$VA17" ] && [ ! -L "$VA17" ] || fail "Case 17 residual GarnetVADriver.bundle was not removed"
+VA17_BAK=$(find "$SYS17/Library/Application Support/Garnet/backups" -name 'GarnetVADriver.bundle' -type d 2>/dev/null || true)
+[ -n "$VA17_BAK" ] || fail "Case 17 residual GarnetVADriver.bundle was not backed up"
+grep -Fqx 'status=UNINSTALLED' "$LOGS17/recovery-complete.txt" || fail "Case 17 missing completion marker"
+
+# Case 18: Symlinked residual GarnetVADriver.bundle is refused fail-closed.
+STATE18="$WORK/state18"
+LOGS18="$WORK/logs18"
+SYS18="$WORK/sysroot18"
+mkdir -p "$SYS18/Library/GPUBundles" "$WORK/outside18"
+printf 'protected\n' > "$WORK/outside18/keep.txt"
+ln -s "$WORK/outside18" "$SYS18/Library/GPUBundles/GarnetVADriver.bundle"
+seed "$STATE18" "$ACTION_KEY" 'uninstall' "$STATUS_KEY" 'restored'
+: > "$WORK/nvram18.log"
+: > "$WORK/ctl18.log"
+printf 'com.apple.kpi.bsd\n' > "$WORK/km18.out"
+: > "$WORK/ioreg18.out"
+rc=0
+MOCK_NVRAM_STATE="$STATE18" MOCK_NVRAM_LOG="$WORK/nvram18.log" \
+MOCK_KMUTIL_OUT="$WORK/km18.out" MOCK_IOREG_OUT="$WORK/ioreg18.out" MOCK_CTL_LOG="$WORK/ctl18.log" \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_PLISTBUDDY_BIN="$REPO_ROOT/tools/rdna4/tests/plistbuddy-stub.py" \
+GARNET_LOGS_DIR="$LOGS18" GARNET_SYSROOT="$SYS18" \
+    bash "$SCRIPT" || rc=$?
+[ "$rc" -ne 0 ] || fail "Case 18 symlinked GarnetVADriver.bundle should fail closed"
+[ -f "$WORK/outside18/keep.txt" ] || fail "Case 18 touched symlink target"
+[ ! -e "$LOGS18/recovery-complete.txt" ] || fail "Case 18 must not write recovery-complete.txt on failure"
+
+# Case 19: Foreign residual GarnetVADriver.bundle (wrong CFBundleIdentifier) is refused and preserved.
+STATE19="$WORK/state19"
+LOGS19="$WORK/logs19"
+SYS19="$WORK/sysroot19"
+VA19="$SYS19/Library/GPUBundles/GarnetVADriver.bundle"
+mkdir -p "$VA19/Contents/MacOS"
+cat > "$VA19/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.example.foreign.va</string>
+<key>CFBundleExecutable</key><string>GarnetVADriver</string>
+</dict></plist>
+EOF
+printf 'foreign\n' > "$VA19/Contents/MacOS/GarnetVADriver"
+seed "$STATE19" "$ACTION_KEY" 'uninstall' "$STATUS_KEY" 'restored'
+: > "$WORK/nvram19.log"
+: > "$WORK/ctl19.log"
+printf 'com.apple.kpi.bsd\n' > "$WORK/km19.out"
+: > "$WORK/ioreg19.out"
+rc=0
+MOCK_NVRAM_STATE="$STATE19" MOCK_NVRAM_LOG="$WORK/nvram19.log" \
+MOCK_KMUTIL_OUT="$WORK/km19.out" MOCK_IOREG_OUT="$WORK/ioreg19.out" MOCK_CTL_LOG="$WORK/ctl19.log" \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_PLISTBUDDY_BIN="$REPO_ROOT/tools/rdna4/tests/plistbuddy-stub.py" \
+GARNET_LOGS_DIR="$LOGS19" GARNET_SYSROOT="$SYS19" \
+    bash "$SCRIPT" || rc=$?
+[ "$rc" -ne 0 ] || fail "Case 19 foreign GarnetVADriver.bundle should fail closed"
+[ -f "$VA19/Contents/MacOS/GarnetVADriver" ] || fail "Case 19 deleted foreign bundle"
+
+printf 'PASS recover-uninstall-test (19/19 cases)\n'

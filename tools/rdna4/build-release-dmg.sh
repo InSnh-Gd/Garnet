@@ -179,7 +179,7 @@ ${QUICKSTART_HEADER}
        garnet-vcn=0           Disable VCN hardware video initialization while keeping graphics enabled
        garnet-vcn-dpg=0       Use static VCN power gating (diagnose dynamic power gating)
        garnet-vt=0            Disable kernel VideoToolbox VCN routing (default ON)
-       garnet-gva=1 / =0      Opt-in AppleGVA IORegistry advertisement for GarnetVADriver.bundle (default OFF)
+       garnet-gva=0           Disable AppleGVA IORegistry advertisement and VT/replayd MACF allowlist for GarnetVADriver.bundle (default ON)
        garnet-s3=1 / =0       Opt-in ACPI S3 deep sleep (default OFF; default prevents idle sleep and S3)
        garnet-dual-display=1  Opt-in experimental automatic DP + HDMI dual display
    - Optional VideoToolbox bridge launcher (when libgarnetvt.dylib is bundled):
@@ -208,7 +208,7 @@ ${SUPPORTED_GPU_ZH}
 - 若镜像内的 Garnet.app 已内嵌 GarnetVideoDecoder.appex，拖入 /Applications 后打开一次应用，并在“系统设置 -> 通用 -> 登录项与扩展 -> 媒体扩展”中启用即可获得系统级 AV1/VP9 硬件解码。
 - 应急恢复与看门狗：连续两次启动未完成时，第三次启动会自动停用加速进入安全桌面，可在“Status & Denylist”点击重置或执行 sudo garnetctl watchdog reset 后重启；
   也可在 OpenCore 启动菜单选择“Garnet: Safe Boot & Recovery”：[1] 单次安全启动（仅写 NVRAM，保留 Full-BAR 兼容，不改 ESP），[2] 安全启动并卸载（在启动 ESP 校验后恢复基线并先备份，再卸载系统盘文件）。
-- 常用启动参数开关：garnet=0、garnet-aux=0、garnet-rebar-compat=0、garnet-watchdog=0、garnet-apps-allowlist=1、garnet-apps=0、garnet-vcn=0、garnet-vcn-dpg=0、garnet-vt=0、garnet-gva=1、garnet-s3=1、garnet-dual-display=1；若载荷包含 libgarnetvt.dylib，可通过 garnetctl vt-run -- <command> 启用 VideoToolbox 桥接。
+- 常用启动参数开关：garnet=0、garnet-aux=0、garnet-rebar-compat=0、garnet-watchdog=0、garnet-apps-allowlist=1、garnet-apps=0、garnet-vcn=0、garnet-vcn-dpg=0、garnet-vt=0、garnet-gva=0、garnet-s3=1、garnet-dual-display=1；若载荷包含 libgarnetvt.dylib，可通过 garnetctl vt-run -- <command> 启用 VideoToolbox 桥接。
 - 许可证与 LGPL-3.0 第 4 条声明：Garnet 主体采用 MIT 许可（见 LICENSE），AMD 固件见 LICENSE.amdgpu，第三方声明见 THIRD-PARTY-LICENSES.txt。GarnetMetal.bundle 动态加载基于 LGPL-3.0-or-later 许可的 libgarnetxlate.dylib，本镜像随附完整 LICENSE-LGPL-3.0 与 LICENSE-GPL-3.0 文本；对应源码位于 https://github.com/InSnh-Gd/metal2vulkan（garnet-v02 分支，具体提交记录于 deps/deps.lock 与 MANIFEST.txt），可按 LGPL-3.0 §4(d)(1) 自行编译并替换接口兼容版本。
 EOF
 

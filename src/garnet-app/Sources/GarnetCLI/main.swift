@@ -433,6 +433,7 @@ struct GarnetCLI {
             if res.firmwareStagedCount > 0 {
                 print("  Externalized Firmware Files: \(res.firmwareStagedCount) (\(GarnetPaths.firmwareDir))")
             }
+            print("  VA-GVA Driver: \(res.vaDriverInstalled ? "installed (\(GarnetPaths.vaDriverBundlePath))" : "not bundled")")
             print("  Vulkan ICD: \(res.vulkanICDInstalled ? "enabled" : "disabled (default)")")
             print("  Foreign AuxKC kexts preserved: \(res.preservedForeignAuxKexts.count)")
             for fk in res.preservedForeignAuxKexts {
@@ -514,8 +515,9 @@ struct GarnetCLI {
             print("BAR0 Size: \(rep.bar0CurrentMB.map { "\($0) MB" } ?? "unknown") | Display: \(rep.displayPrimaryStatus ?? "unknown")")
             print("Dual Display (DP + HDMI): \(rep.dualDisplay.summary)")
             print("GarnetPCIBarCompat: mode=\(rep.iopciCompatMatchMode ?? "none"), IOPCIFamilyUUID=\(rep.iopciCompatUUID ?? "unknown")")
-            print("SIP Ready For AuxKC: \(rep.sipReadyForAuxKC) | Vulkan ICD: \(rep.vulkanInstalled ? "installed" : "not installed") | VideoToolbox Bridge: \(rep.videoToolboxBridgeInstalled ? "installed" : "not installed") | Denylist Entries: \(rep.denylistCount)")
+            print("SIP Ready For AuxKC: \(rep.sipReadyForAuxKC) | Vulkan ICD: \(rep.vulkanInstalled ? "installed" : "not installed") | VideoToolbox Bridge: \(rep.videoToolboxBridgeInstalled ? "installed" : "not installed") | VA-GVA Driver: \(rep.vaDriverInstalled ? "installed" : "not installed") | Denylist Entries: \(rep.denylistCount)")
             print("MediaExtension: \(rep.mediaExtension.summary)")
+            print("Hardware Video: \(rep.hardwareVideo.summary)")
             if let s3 = rep.s3Status {
                 print("S3 Deep Sleep: \(s3)")
             }
@@ -562,9 +564,13 @@ struct GarnetCLI {
     }
 
     private static func cmdVerify(_ args: [String]) throws -> Int32 {
-        let parsed = try parse(args, valueFlags: ["--sysroot"], boolFlags: ["--vm-load-only", "--json"])
+        let parsed = try parse(args, valueFlags: ["--sysroot"], boolFlags: ["--vm-load-only", "--video", "--json"])
         let env = buildEnv(sysRoot: parsed.options["--sysroot"])
-        let rep = VerifyManager.run(vmLoadOnly: parsed.flags.contains("--vm-load-only"), env: env)
+        let rep = VerifyManager.run(
+            vmLoadOnly: parsed.flags.contains("--vm-load-only"),
+            videoOnly: parsed.flags.contains("--video"),
+            env: env
+        )
         if parsed.flags.contains("--json") {
             try emitJSON(rep)
         } else {
@@ -576,6 +582,11 @@ struct GarnetCLI {
             }
             for c in rep.checks {
                 print("  [\(c.passed ? "PASS" : "FAIL")] \(c.name): \(c.detail)")
+            }
+            if rep.mode == "native", let video = rep.videoSelfcheck {
+                for item in video.checks {
+                    print("    [\(item.status.rawValue.uppercased())] \(item.name): \(item.detail)")
+                }
             }
             for r in rep.remedies {
                 print("  Remedy: \(r)")
@@ -941,7 +952,7 @@ struct GarnetCLI {
             Re-verify installed kexts & host KC layout and atomically rebuild AuxiliaryKernelExtensions.kc after macOS point updates.
           uninstall [--remove-denylist] [--dry-run] [--json]
           status [--json]
-          verify [--vm-load-only] [--sysroot <dir>] [--json]
+          verify [--vm-load-only] [--video] [--sysroot <dir>] [--json]
           watchdog status [--json]
           watchdog reset
           vt-run -- <command> [args...]

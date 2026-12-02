@@ -33,6 +33,9 @@ ACCEL_BUNDLE_ID=org.garnet.accel
 ACCEL_EXECUTABLE=GarnetAccel
 METAL_BUNDLE=GarnetMetal.bundle
 METAL_BUNDLE_ID=org.garnet.metal
+VADRIVER_BUNDLE=GarnetVADriver.bundle
+VADRIVER_BUNDLE_ID=org.garnet.GarnetVADriver
+VADRIVER_EXECUTABLE=GarnetVADriver
 DELIVERY_MANIFEST_FORMAT=garnet-delivery-v1
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -272,6 +275,14 @@ verify_bundle_identity() {  # $1 bundle, $2 id, $3 executable, $4 label
     [ "$actual" = "$expected_id" ] || fail "$label CFBundleIdentifier is $actual, expected $expected_id"
     actual=$(bundle_value "$bundle" CFBundleExecutable) || fail "$label has no CFBundleExecutable"
     [ "$actual" = "$expected_executable" ] || fail "$label CFBundleExecutable is $actual, expected $expected_executable"
+}
+verify_vadriver_layout() {  # $1 bundle, $2 label
+    local bundle=$1 label=$2 links dup
+    verify_bundle_identity "$bundle" "$VADRIVER_BUNDLE_ID" "$VADRIVER_EXECUTABLE" "$label"
+    links=$(find "$bundle" -type l -print)
+    [ -z "$links" ] || fail "$label must not contain symbolic links: $links"
+    dup=$(find "$bundle" \( -name 'libvulkan_radeon.dylib' -o -name 'libgarnetxlate.dylib' \) -print)
+    [ -z "$dup" ] || fail "$label must load shared GarnetMetal.bundle RADV instead of bundling duplicate dylib: $dup"
 }
 verify_legacy_bundles() {
     local path

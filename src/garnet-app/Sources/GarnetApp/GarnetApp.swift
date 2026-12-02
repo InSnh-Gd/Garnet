@@ -196,6 +196,8 @@ final class GarnetAppModel: ObservableObject {
     @Published var payloadError: String?
     @Published var preflight: PreflightReport?
     @Published var runtimeStatus: RuntimeStatusReport?
+    @Published var videoSelfcheckReport: HardwareVideoSelfcheckReport?
+    @Published var isRunningVideoSelfcheck: Bool = false
     @Published var denylistEntries: [DenylistEntry] = []
     @Published var appProfiles: [AppPerformanceProfile] = []
     @Published var appProfileMessage: String = ""
@@ -303,6 +305,7 @@ final class GarnetAppModel: ObservableObject {
             self.payloadError = snap.pErr
             self.preflight = snap.pf
             self.runtimeStatus = snap.st
+            self.videoSelfcheckReport = nil
             self.denylistEntries = snap.dl
             self.appProfiles = snap.ap
             if let pf = snap.pf {
@@ -629,6 +632,25 @@ final class GarnetAppModel: ObservableObject {
 
     func resetBootWatchdog() {
         runCLI(args: ["watchdog", "reset"], requiresAdmin: true, title: "Reset Boot Watchdog")
+    }
+
+    func runHardwareVideoSelfcheck() {
+        guard !isRunningVideoSelfcheck else { return }
+        isRunningVideoSelfcheck = true
+        let currentEnv = env
+        appendLog("Starting Hardware Video Selfcheck...")
+        Task { [weak self] in
+            let report = await Task.detached {
+                HardwareVideoSelfcheck.run(env: currentEnv, runLiveSmoke: true, requireFullStack: true)
+            }.value
+            guard let self else { return }
+            self.isRunningVideoSelfcheck = false
+            self.videoSelfcheckReport = report
+            self.appendLog("Hardware Video Selfcheck: \(report.summary)")
+            for item in report.checks {
+                self.appendLog("  [\(item.status.rawValue.uppercased())] \(item.name): \(item.detail)")
+            }
+        }
     }
 
     func markPowerOptionsEdited() {

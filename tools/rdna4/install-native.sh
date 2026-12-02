@@ -113,6 +113,8 @@ managed_bundle "$R/Library/Extensions/$ACCEL_BUNDLE" "$ACCEL_BUNDLE_ID" "$ACCEL_
     'existing Library GarnetAccel'
 managed_bundle "$R/Library/GPUBundles/$METAL_BUNDLE" "$METAL_BUNDLE_ID" GarnetMetal \
     'existing Library GarnetMetal'
+managed_bundle "$R/Library/GPUBundles/$VADRIVER_BUNDLE" "$VADRIVER_BUNDLE_ID" "$VADRIVER_EXECUTABLE" \
+    'existing Library GarnetVADriver'
 managed_bundle "$oc/Kexts/RDNA4Bringup.kext" com.rdna4.bringup RDNA4Bringup \
     'legacy ESP RDNA4Bringup'
 managed_bundle "$oc/Kexts/RDNA4FB.kext" com.hackintosh.RDNA4FB RDNA4FB \
@@ -181,6 +183,15 @@ codesign --verify --deep --strict "$extracted/$METAL_BUNDLE" \
 "$work/native-bundle-check" "$extracted/$METAL_BUNDLE" >/dev/null \
     || fail "$METAL_BUNDLE load-only check failed"
 
+has_vadriver=0
+vadriver_src="$work/optional/$VADRIVER_BUNDLE"
+if [ -e "$vadriver_src" ] || [ -L "$vadriver_src" ]; then
+    verify_vadriver_layout "$vadriver_src" "payload $VADRIVER_BUNDLE"
+    codesign --verify --deep --strict "$vadriver_src" \
+        || fail "$VADRIVER_BUNDLE signature failed"
+    has_vadriver=1
+fi
+
 if [ "$check" -eq 1 ]; then
     printf 'PREFLIGHT PASS profile=%s ESP=%s\n' "$profile" "$esp"
     printf 'MANIFEST=%s\n' "$manifest"
@@ -192,6 +203,7 @@ if [ "$check" -eq 1 ]; then
     printf 'KERNEL_REMOVE=%s\n' "$GARNET_BUNDLE"
     printf 'AUX_KEEP=%s %s\n' "$GARNET_BUNDLE" "$ACCEL_BUNDLE"
     printf 'AUX_REBUILD=remove-retired preserve-foreign add-%s add-%s\n' "$GARNET_BUNDLE" "$ACCEL_BUNDLE"
+    [ "$has_vadriver" -eq 0 ] || printf 'VADRIVER_INSTALL=%s\n' "$R/Library/GPUBundles/$VADRIVER_BUNDLE"
     [ -z "$aux_residual" ] || printf '%s' "$aux_residual" | while IFS= read -r line; do
         [ -z "$line" ] || printf 'AUX_REMOVE=%s\n' "$line"
     done
@@ -266,6 +278,7 @@ record_path "$oc/Kexts/Navi48Bringup.kext"
 record_path "$R/Library/Extensions/$GARNET_BUNDLE"
 record_path "$R/Library/Extensions/$ACCEL_BUNDLE"
 record_path "$R/Library/GPUBundles/$METAL_BUNDLE"
+record_path "$R/Library/GPUBundles/$VADRIVER_BUNDLE"
 for name in native-bundle-check mtlprobe-direct garnettest native-translate profile app-denylist.txt; do
     record_path "$support/$name"
 done
@@ -333,6 +346,18 @@ ensure_dir "$oc/Kexts"
 install_item "$work/$GARNET_BUNDLE" "$R/Library/Extensions/$GARNET_BUNDLE"
 install_item "$work/$ACCEL_BUNDLE" "$R/Library/Extensions/$ACCEL_BUNDLE"
 install_item "$extracted/$METAL_BUNDLE" "$R/Library/GPUBundles/$METAL_BUNDLE"
+chmod 755 "$R/Library/GPUBundles"
+if [ "$has_vadriver" -eq 1 ]; then
+    va_dst="$R/Library/GPUBundles/$VADRIVER_BUNDLE"
+    install_item "$vadriver_src" "$va_dst"
+    # Enforce root:wheel and non-group/world-writable 0755/0644 modes for kernel MACF allowlist checks.
+    chmod -R u=rwX,go=rX "$va_dst"
+    chmod 755 "$va_dst" "$va_dst/Contents" "$va_dst/Contents/MacOS" "$va_dst/Contents/MacOS/$VADRIVER_EXECUTABLE"
+    [ ! -d "$va_dst/Contents/Resources" ] || chmod 755 "$va_dst/Contents/Resources"
+    chmod 644 "$va_dst/Contents/Info.plist"
+elif [ -e "$R/Library/GPUBundles/$VADRIVER_BUNDLE" ]; then
+    rm -rf "$R/Library/GPUBundles/$VADRIVER_BUNDLE"
+fi
 chmod -R a+rX "$R/Library/Extensions/$GARNET_BUNDLE" "$R/Library/Extensions/$ACCEL_BUNDLE"
 for name in native-bundle-check mtlprobe-direct garnettest native-translate; do
     install_item "$work/$name" "$support/$name"

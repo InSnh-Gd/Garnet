@@ -17,6 +17,43 @@ public struct VerifiedPayloadInfo: Codable, Equatable, Sendable {
     public let trustAnchorSKID: String?
     public let amfiAnchorBundled: Bool
     public let recoverEFIPresent: Bool
+    public let vaDriverBundled: Bool
+
+    public init(
+        payloadPath: String,
+        fileCount: Int,
+        defaultLayoutId: String,
+        defaultShortId: String,
+        targetSilicon: String,
+        targetPCIIDs: String,
+        releaseMode: String,
+        garnetVersion: String,
+        accelVersion: String,
+        pcibarCompatVersion: String,
+        trustAnchorEnabled: Bool,
+        trustAnchorID: String?,
+        trustAnchorSKID: String?,
+        amfiAnchorBundled: Bool,
+        recoverEFIPresent: Bool,
+        vaDriverBundled: Bool = false
+    ) {
+        self.payloadPath = payloadPath
+        self.fileCount = fileCount
+        self.defaultLayoutId = defaultLayoutId
+        self.defaultShortId = defaultShortId
+        self.targetSilicon = targetSilicon
+        self.targetPCIIDs = targetPCIIDs
+        self.releaseMode = releaseMode
+        self.garnetVersion = garnetVersion
+        self.accelVersion = accelVersion
+        self.pcibarCompatVersion = pcibarCompatVersion
+        self.trustAnchorEnabled = trustAnchorEnabled
+        self.trustAnchorID = trustAnchorID
+        self.trustAnchorSKID = trustAnchorSKID
+        self.amfiAnchorBundled = amfiAnchorBundled
+        self.recoverEFIPresent = recoverEFIPresent
+        self.vaDriverBundled = vaDriverBundled
+    }
 }
 
 public enum PayloadVerifyError: Error, CustomStringConvertible {
@@ -227,6 +264,40 @@ public enum PayloadVerifier {
             throw PayloadVerifyError.failed("Invalid TRUST_ANCHOR_ENABLED value: '\(trustAnchorFlag)'")
         }
 
+        let vaPrefix = GarnetPaths.vaDriverPayloadRelPath + "/"
+        let vaFiles = coveredFiles.filter { $0.hasPrefix(vaPrefix) }
+        let vaDriverFlag = manifest["VA_GVA_BUNDLED"]
+        let vaDriverBundled: Bool
+        if vaDriverFlag == "1" {
+            guard !vaFiles.isEmpty else {
+                throw PayloadVerifyError.failed("VA_GVA_BUNDLED=1 requires \(GarnetPaths.vaDriverPayloadRelPath)")
+            }
+            try verifyVADriverPayload(
+                root: root,
+                vaFiles: vaFiles,
+                manifest: manifest
+            )
+            vaDriverBundled = true
+        } else if vaDriverFlag == "0" {
+            if !vaFiles.isEmpty {
+                throw PayloadVerifyError.failed("Unexpected \(GarnetPaths.vaDriverPayloadRelPath) when VA_GVA_BUNDLED=0")
+            }
+            vaDriverBundled = false
+        } else if vaDriverFlag == nil {
+            if !vaFiles.isEmpty {
+                try verifyVADriverPayload(
+                    root: root,
+                    vaFiles: vaFiles,
+                    manifest: manifest
+                )
+                vaDriverBundled = true
+            } else {
+                vaDriverBundled = false
+            }
+        } else {
+            throw PayloadVerifyError.failed("Invalid VA_GVA_BUNDLED value: '\(vaDriverFlag ?? "")'")
+        }
+
         let idxData = try Data(contentsOf: root.appendingPathComponent("variants/index.json"))
         let index = try JSONDecoder().decode(VariantsIndex.self, from: idxData)
         guard index.schema == "garnet-accel-variants-v2", index.defaultVariant == lid, !index.variants.isEmpty else {
@@ -246,6 +317,9 @@ public enum PayloadVerifier {
                 root.appendingPathComponent("Garnet.kext").path,
                 root.appendingPathComponent("optional/GarnetPCIBarCompat.kext").path
             ]
+            if vaDriverBundled {
+                bundlesToCheck.append(root.appendingPathComponent(GarnetPaths.vaDriverPayloadRelPath).path)
+            }
             for variant in index.variants {
                 bundlesToCheck.append(root.appendingPathComponent(variant.accelBundleRelPath).path)
             }
@@ -272,8 +346,86 @@ public enum PayloadVerifier {
             trustAnchorID: trustAnchorID,
             trustAnchorSKID: trustAnchorSKID,
             amfiAnchorBundled: amfiAnchorBundled,
-            recoverEFIPresent: recoverEFIPresent
+            recoverEFIPresent: recoverEFIPresent,
+            vaDriverBundled: vaDriverBundled
         )
+    }
+
+    public static func verifyVADriverBundle(at bundleURL: URL) throws {
+        var rootSt = stat()
+        guard lstat(bundleURL.path, &rootSt) == 0 else {
+            throw PayloadVerifyError.failed("Missing \(GarnetPaths.vaDriverBundleName) at \(bundleURL.path)")
+        }
+        guard (rootSt.st_mode & S_IFMT) != S_IFLNK else {
+            throw PayloadVerifyError.failed("Refusing symlink for \(GarnetPaths.vaDriverBundleName) at \(bundleURL.path)")
+        }
+        guard (rootSt.st_mode & S_IFMT) == S_IFDIR else {
+            throw PayloadVerifyError.failed("\(GarnetPaths.vaDriverBundleName) is not a directory: \(bundleURL.path)")
+        }
+        let plistURL = bundleURL.appendingPathComponent("Contents/Info.plist")
+        let exeURL = bundleURL.appendingPathComponent("Contents/MacOS/\(GarnetPaths.vaDriverExecutableName)")
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: plistURL.path), fm.fileExists(atPath: exeURL.path) else {
+            throw PayloadVerifyError.failed("\(GarnetPaths.vaDriverBundleName) missing Contents/Info.plist or Contents/MacOS/\(GarnetPaths.vaDriverExecutableName)")
+        }
+        let data = try Data(contentsOf: plistURL)
+        let obj = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+        guard let info = obj as? [String: Any],
+              (info["CFBundleIdentifier"] as? String) == GarnetPaths.vaDriverBundleID,
+              (info["CFBundleExecutable"] as? String) == GarnetPaths.vaDriverExecutableName else {
+            throw PayloadVerifyError.failed("Invalid \(GarnetPaths.vaDriverBundleName) Info.plist identity")
+        }
+        if let enumr = fm.enumerator(atPath: bundleURL.path) {
+            while let rel = enumr.nextObject() as? String {
+                let itemURL = bundleURL.appendingPathComponent(rel)
+                var st = stat()
+                guard lstat(itemURL.path, &st) == 0 else {
+                    throw PayloadVerifyError.failed("Cannot stat \(GarnetPaths.vaDriverBundleName) item: \(rel)")
+                }
+                if (st.st_mode & S_IFMT) == S_IFLNK {
+                    throw PayloadVerifyError.failed("Refusing symlink inside \(GarnetPaths.vaDriverBundleName): \(rel)")
+                }
+                let name = itemURL.lastPathComponent
+                if name == "libvulkan_radeon.dylib" || name == "libgarnetxlate.dylib" {
+                    throw PayloadVerifyError.failed("\(GarnetPaths.vaDriverBundleName) must load shared \(GarnetPaths.sharedRadvDylibPath) instead of bundling duplicate \(rel)")
+                }
+            }
+        }
+    }
+
+    private static func verifyVADriverPayload(
+        root: URL,
+        vaFiles: Set<String>,
+        manifest: [String: String]
+    ) throws {
+        let plistRel = "\(GarnetPaths.vaDriverPayloadRelPath)/Contents/Info.plist"
+        let exeRel = "\(GarnetPaths.vaDriverPayloadRelPath)/Contents/MacOS/\(GarnetPaths.vaDriverExecutableName)"
+        guard vaFiles.contains(plistRel), vaFiles.contains(exeRel) else {
+            throw PayloadVerifyError.failed("\(GarnetPaths.vaDriverPayloadRelPath) missing Info.plist or executable")
+        }
+        for rel in vaFiles {
+            let name = URL(fileURLWithPath: rel).lastPathComponent
+            if name == "libvulkan_radeon.dylib" || name == "libgarnetxlate.dylib" {
+                throw PayloadVerifyError.failed("\(GarnetPaths.vaDriverPayloadRelPath) must not bundle duplicate \(name)")
+            }
+        }
+        let bundleURL = root.appendingPathComponent(GarnetPaths.vaDriverPayloadRelPath)
+        try verifyVADriverBundle(at: bundleURL)
+        if let expectedID = manifest["VA_GVA_BUNDLE_ID"], expectedID != GarnetPaths.vaDriverBundleID {
+            throw PayloadVerifyError.failed("MANIFEST.txt VA_GVA_BUNDLE_ID mismatch: \(expectedID)")
+        }
+        if let expectedExeSHA = manifest["VA_GVA_EXECUTABLE_SHA256"] {
+            let actualExeSHA = try sha256Hex(fileURL: root.appendingPathComponent(exeRel))
+            guard actualExeSHA == expectedExeSHA else {
+                throw PayloadVerifyError.failed("MANIFEST.txt VA_GVA_EXECUTABLE_SHA256 mismatch")
+            }
+        }
+        if let expectedInfoSHA = manifest["VA_GVA_INFO_SHA256"] {
+            let actualInfoSHA = try sha256Hex(fileURL: root.appendingPathComponent(plistRel))
+            guard actualInfoSHA == expectedInfoSHA else {
+                throw PayloadVerifyError.failed("MANIFEST.txt VA_GVA_INFO_SHA256 mismatch")
+            }
+        }
     }
 
     public static func verifyPE32PlusEFI(at url: URL) throws {

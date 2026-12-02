@@ -112,6 +112,14 @@ struct StatusTroubleshootView: View {
                                     .font(.system(.caption, design: .monospaced))
                             }
                             GridRow {
+                                Text("VA-GVA Driver:").bold()
+                                Text(st.vaDriverInstalled ? "Installed" : "Not installed")
+                                    .foregroundColor(st.vaDriverInstalled ? .green : .secondary)
+                                Text("Hardware Video:").bold()
+                                Text((model.videoSelfcheckReport ?? st.hardwareVideo).summary)
+                                    .foregroundColor(videoSummaryColor(model.videoSelfcheckReport ?? st.hardwareVideo))
+                            }
+                            GridRow {
                                 Text("MediaExtension (AV1/VP9):").bold()
                                 Text(mediaExtBadge(st.mediaExtension))
                                     .foregroundColor(mediaExtColor(st.mediaExtension))
@@ -199,6 +207,8 @@ struct StatusTroubleshootView: View {
                 }
 
                 if let st = model.runtimeStatus {
+                    hardwareVideoSection(model.videoSelfcheckReport ?? st.hardwareVideo)
+
                     Section("Power Saving Features") {
                         Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
                             GridRow {
@@ -475,6 +485,77 @@ struct StatusTroubleshootView: View {
         if status.enabled { return .green }
         if status.registered || status.embedded { return .orange }
         return .secondary
+    }
+
+    @ViewBuilder
+    private func hardwareVideoSection(_ videoRep: HardwareVideoSelfcheckReport) -> some View {
+        Section("Hardware Video Selfcheck") {
+            HStack(spacing: 10) {
+                Text(videoRep.summary)
+                    .font(.caption).bold()
+                    .foregroundColor(videoSummaryColor(videoRep))
+                Spacer()
+                if model.isRunningVideoSelfcheck {
+                    ProgressView().controlSize(.small)
+                }
+                Button {
+                    model.runHardwareVideoSelfcheck()
+                } label: {
+                    Label("Run Video Selfcheck", systemImage: "play.rectangle")
+                }
+                .disabled(model.isBusy || model.isRunningVideoSelfcheck)
+            }
+
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
+                ForEach(videoRep.checks) { item in
+                    GridRow {
+                        Text(videoStatusBadge(item.status))
+                            .font(.system(.caption2, design: .monospaced)).bold()
+                            .foregroundColor(videoStatusColor(item.status))
+                        Text(item.name).bold()
+                        Text(item.detail)
+                            .foregroundColor(.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            .font(.caption)
+
+            if !videoRep.remedies.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(videoRep.remedies, id: \.self) { remedy in
+                        Text("Remedy: \(remedy)")
+                            .font(.caption2)
+                            .foregroundColor(.orange)
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+    }
+
+    private func videoStatusBadge(_ status: VideoCheckStatus) -> String {
+        switch status {
+        case .pass: return "PASS"
+        case .warn: return "WARN"
+        case .fail: return "FAIL"
+        case .skipped: return "SKIP"
+        }
+    }
+
+    private func videoStatusColor(_ status: VideoCheckStatus) -> Color {
+        switch status {
+        case .pass: return .green
+        case .warn: return .orange
+        case .fail: return .red
+        case .skipped: return .secondary
+        }
+    }
+
+    private func videoSummaryColor(_ report: HardwareVideoSelfcheckReport) -> Color {
+        if !report.passed { return .red }
+        if report.degraded { return .orange }
+        return .green
     }
 
     private func dualDisplayColor(_ badge: String) -> Color {

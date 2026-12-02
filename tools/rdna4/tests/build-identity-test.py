@@ -463,6 +463,161 @@ class BuildIdentityTests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertIn("build-all label self-check passed", res.stdout)
+        self.assertIn("build-all va-gva policy self-check passed", res.stdout)
+
+    def test_anchor_signs_thin_vadriver_bundle_without_inner_dylibs(self):
+        bundle = self.root / "GarnetVADriver.bundle"
+        exe = bundle / "Contents/MacOS/GarnetVADriver"
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"candidate vadriver")
+        (bundle / "Contents/Resources").mkdir(parents=True)
+        for name in ("leaf.key.pem", "leaf.cert.pem", "intermediate.cert.pem", "root.cert.pem"):
+            (self.root / name).touch()
+        signer = self.root / "signer-va"
+        signer.write_text(
+            '#!/usr/bin/env bash\n'
+            'set -euo pipefail\n'
+            'if [[ $1 == sign ]]; then\n'
+            '    source=${@: -2:1}\n'
+            '    if [[ -d $source ]]; then\n'
+            '        cp -R "$source" "${@: -1}"\n'
+            '        mkdir -p "${@: -1}/Contents/_CodeSignature"\n'
+            '        printf seal > "${@: -1}/Contents/_CodeSignature/CodeResources"\n'
+            '        printf signed > "${@: -1}/Contents/MacOS/GarnetVADriver"\n'
+            '    else\n'
+            '        printf signed > "${@: -1}"\n'
+            '    fi\n'
+            'else\n'
+            '    [[ $1 == verify && -f $2 && $(cat "$2") == signed ]]\n'
+            'fi\n'
+        )
+        signer.chmod(0o755)
+        command = ["bash", str(SCRIPT_DIR / "sign-with-anchor.sh"), str(self.root), str(bundle)]
+        env = {**os.environ, "RCODESIGN": str(signer), "TMPDIR": str(self.root)}
+        result = subprocess.run(command, env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(exe.read_bytes(), b"signed")
+        self.assertFalse((bundle / "Contents/Resources/libvulkan_radeon.dylib").exists())
+
+    def test_vadriver_identity_manifest_and_release_payload(self):
+        garnet_kext = self.root / "va-case" / "Garnet.kext"
+        make_kext(garnet_kext, "org.garnet.driver", "Garnet", "0.2.1")
+        accel_kext = self.root / "va-case" / "GarnetAccel.kext"
+        make_kext(accel_kext, "org.garnet.accel", "GarnetAccel", "0.2.1")
+        va_bundle = self.root / "va-case" / "GarnetVADriver.bundle"
+        va_plist, va_exe = make_kext(
+            va_bundle,
+            "org.garnet.GarnetVADriver",
+            "GarnetVADriver",
+            "0.2.1",
+        )
+        (va_bundle / "Contents/Resources").mkdir(parents=True, exist_ok=True)
+
+        v_res = self.run_cli("vadriver", str(va_bundle))
+        self.assertEqual(v_res.returncode, 0, v_res.stderr)
+        v_kv = parse_kv(v_res.stdout)
+        self.assertEqual(v_kv["vadriver.bundle"], "GarnetVADriver.bundle")
+        self.assertEqual(v_kv["vadriver.identifier"], "org.garnet.GarnetVADriver")
+        self.assertEqual(v_kv["vadriver.executable"], "GarnetVADriver")
+        self.assertEqual(v_kv["vadriver.version"], "0.2.1")
+        self.assertEqual(v_kv["vadriver.shared_radv"], "true")
+        self.assertEqual(v_kv["vadriver.info_plist_sha256"], sha256_bytes(va_plist.read_bytes()))
+        self.assertEqual(v_kv["vadriver.executable_sha256"], sha256_bytes(va_exe.read_bytes()))
+
+        # Duplicate bundled libvulkan_radeon.dylib must be rejected fail-closed.
+        dup_radv = va_bundle / "Contents/Resources/libvulkan_radeon.dylib"
+        dup_radv.write_bytes(b"duplicate-14mb-radv")
+        dup_res = self.run_cli("vadriver", str(va_bundle))
+        self.assertNotEqual(dup_res.returncode, 0)
+        self.assertIn("libvulkan_radeon.dylib", dup_res.stderr)
+        dup_radv.unlink()
+
+        # Wrong bundle ID and symlink inside bundle must be rejected.
+        bad_id = self.root / "va-bad-id" / "GarnetVADriver.bundle"
+        make_kext(bad_id, "com.example.wrong", "GarnetVADriver", "0.2.1")
+        self.assertNotEqual(self.run_cli("vadriver", str(bad_id)).returncode, 0)
+
+        sym_res_link = va_bundle / "Contents/Resources/link.dylib"
+        sym_res_link.symlink_to("/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib")
+        self.assertNotEqual(self.run_cli("vadriver", str(va_bundle)).returncode, 0)
+        sym_res_link.unlink()
+
+        # Manifest records VA_GVA_BUNDLED=1 with hashes when --vadriver-identity is supplied, and 0 when omitted.
+        g_file = self.root / "va-case" / "g.id"
+        a_file = self.root / "va-case" / "a.id"
+        v_file = self.root / "va-case" / "v.id"
+        g_file.write_text(self.run_cli("garnet", str(garnet_kext)).stdout)
+        a_file.write_text(self.run_cli("accel", str(accel_kext)).stdout)
+        v_file.write_text(v_res.stdout)
+
+        m_with = self.run_cli(
+            "manifest",
+            "--garnet-identity", str(g_file),
+            "--accel-identity", str(a_file),
+            "--vadriver-identity", str(v_file),
+        )
+        self.assertEqual(m_with.returncode, 0, m_with.stderr)
+        m_with_kv = parse_kv(m_with.stdout)
+        self.assertEqual(m_with_kv["VA_GVA_BUNDLED"], "1")
+        self.assertEqual(m_with_kv["VA_GVA_BUNDLE_ID"], "org.garnet.GarnetVADriver")
+        self.assertEqual(m_with_kv["VA_GVA_EXECUTABLE_SHA256"], v_kv["vadriver.executable_sha256"])
+        self.assertEqual(m_with_kv["VA_GVA_INFO_SHA256"], v_kv["vadriver.info_plist_sha256"])
+
+        m_without = self.run_cli(
+            "manifest",
+            "--garnet-identity", str(g_file),
+            "--accel-identity", str(a_file),
+        )
+        self.assertEqual(m_without.returncode, 0, m_without.stderr)
+        self.assertEqual(parse_kv(m_without.stdout)["VA_GVA_BUNDLED"], "0")
+
+        # Release payload verification with VA_GVA_BUNDLED=1, duplicate RADV refusal, and VA_GVA_BUNDLED=0 opt-out.
+        payload = self._make_release_payload(self.root / "va-rel")
+        staged_va = payload / "optional" / "GarnetVADriver.bundle"
+        shutil.copytree(va_bundle, staged_va)
+        m_base = (payload / "MANIFEST.txt").read_text()
+        m_va_on = m_base.replace(
+            "PCIBARCOMPAT_BUNDLE_ID=org.garnet.pcibarcompat\n",
+            "PCIBARCOMPAT_BUNDLE_ID=org.garnet.pcibarcompat\n"
+            "VA_GVA_BUNDLED=1\n"
+            "VA_GVA_BUNDLE_ID=org.garnet.GarnetVADriver\n"
+            "VA_GVA_VERSION=0.2.1\n"
+            f"VA_GVA_EXECUTABLE_SHA256={v_kv['vadriver.executable_sha256']}\n"
+            f"VA_GVA_INFO_SHA256={v_kv['vadriver.info_plist_sha256']}\n",
+        )
+        (payload / "MANIFEST.txt").write_text(m_va_on)
+        self._write_sha256sums(payload)
+        ok_va = self.run_cli("verify-release-payload", str(payload))
+        self.assertEqual(ok_va.returncode, 0, ok_va.stderr)
+        self.assertIn("release_payload.va_gva_bundled=1", ok_va.stdout)
+
+        # Duplicate RADV inside staged GarnetVADriver.bundle must fail verify-release-payload.
+        (staged_va / "Contents/Resources/libvulkan_radeon.dylib").write_bytes(b"dup")
+        self._write_sha256sums(payload)
+        self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
+        (staged_va / "Contents/Resources/libvulkan_radeon.dylib").unlink()
+        self._write_sha256sums(payload)
+
+        # Stray GarnetVADriver.bundle when VA_GVA_BUNDLED=0 must fail.
+        m_va_off = m_base.replace(
+            "PCIBARCOMPAT_BUNDLE_ID=org.garnet.pcibarcompat\n",
+            "PCIBARCOMPAT_BUNDLE_ID=org.garnet.pcibarcompat\nVA_GVA_BUNDLED=0\n",
+        )
+        (payload / "MANIFEST.txt").write_text(m_va_off)
+        self._write_sha256sums(payload)
+        self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
+
+        # Clean VA_GVA_BUNDLED=0 opt-out without bundle passes.
+        shutil.rmtree(staged_va)
+        self._write_sha256sums(payload)
+        ok_optout = self.run_cli("verify-release-payload", str(payload))
+        self.assertEqual(ok_optout.returncode, 0, ok_optout.stderr)
+        self.assertIn("release_payload.va_gva_bundled=0", ok_optout.stdout)
+
+        # Missing bundle while VA_GVA_BUNDLED=1 must fail.
+        (payload / "MANIFEST.txt").write_text(m_va_on)
+        self._write_sha256sums(payload)
+        self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
 
     def test_anchor_signs_video_library_before_sealing_bundle(self):
         bundle = self.root / "Candidate.bundle"

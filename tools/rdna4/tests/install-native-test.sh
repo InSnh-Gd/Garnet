@@ -498,6 +498,7 @@ elif mode == "foreign-current":
         "residual-garnet": (root / "Library/Extensions/Garnet.kext", "Garnet"),
         "accel": (root / "Library/Extensions/GarnetAccel.kext", "GarnetAccel"),
         "metal": (root / "Library/GPUBundles/GarnetMetal.bundle", "GarnetMetal"),
+        "vadriver": (root / "Library/GPUBundles/GarnetVADriver.bundle", "GarnetVADriver"),
         "esp-old-bringup": (esp / "Kexts/RDNA4Bringup.kext", "RDNA4Bringup"),
         "esp-old-fb": (esp / "Kexts/RDNA4FB.kext", "RDNA4FB"),
         "esp-navi48-bringup": (esp / "Kexts/Navi48Bringup.kext", "Navi48Bringup"),
@@ -505,6 +506,44 @@ elif mode == "foreign-current":
     bundle, executable = targets[component]
     shutil.rmtree(bundle, ignore_errors=True)
     kext(bundle, "com.example.foreign", executable)
+elif mode == "add-payload-vadriver":
+    ver = sys.argv[3] if len(sys.argv) > 3 else "0.2.1"
+    va = payload / "optional/GarnetVADriver.bundle"
+    shutil.rmtree(va, ignore_errors=True)
+    exe = kext(va, "org.garnet.GarnetVADriver", "GarnetVADriver", ver)
+    (va / "Contents/Resources").mkdir(parents=True, exist_ok=True)
+    # Seed deliberately loose group/world-writable modes to verify installer hardening to 0755/0644.
+    va.chmod(0o777)
+    (va / "Contents").chmod(0o777)
+    (va / "Contents/MacOS").chmod(0o777)
+    (va / "Contents/Resources").chmod(0o777)
+    (va / "Contents/Info.plist").chmod(0o666)
+    exe.chmod(0o777)
+    if len(sys.argv) > 4 and sys.argv[4] == "dup-radv":
+        (va / "Contents/Resources/libvulkan_radeon.dylib").write_text("duplicate radv\n")
+    write_checksums(payload)
+elif mode == "check-vadriver-installed":
+    va = root / "Library/GPUBundles/GarnetVADriver.bundle"
+    exe = va / "Contents/MacOS/GarnetVADriver"
+    plist = va / "Contents/Info.plist"
+    assert va.is_dir() and not va.is_symlink(), "GarnetVADriver.bundle missing"
+    assert exe.is_file() and not exe.is_symlink(), "GarnetVADriver executable missing"
+    assert plist.is_file() and not plist.is_symlink(), "GarnetVADriver Info.plist missing"
+    assert not (va / "Contents/Resources/libvulkan_radeon.dylib").exists(), "duplicate RADV must not be installed"
+    for d in (va, va / "Contents", va / "Contents/MacOS"):
+        m = d.lstat().st_mode & 0o777
+        assert m == 0o755, (d, oct(m))
+    assert (exe.lstat().st_mode & 0o777) == 0o755, oct(exe.lstat().st_mode & 0o777)
+    assert (plist.lstat().st_mode & 0o777) == 0o644, oct(plist.lstat().st_mode & 0o777)
+    assert (root / "Library/GPUBundles").lstat().st_mode & 0o777 == 0o755
+    trace = (base_arg / "trace").read_text()
+    assert f"chown -R root:wheel {va}" in trace, trace
+    assert f"codesign --verify --deep --strict {payload / 'optional/GarnetVADriver.bundle'}" in trace, trace
+elif mode == "check-vadriver-uninstalled":
+    va = root / "Library/GPUBundles/GarnetVADriver.bundle"
+    assert not va.exists() and not va.is_symlink(), "GarnetVADriver.bundle remained after uninstall"
+    backup, = backups_root.glob("uninstall.*")
+    assert any(path.name.endswith("-GarnetVADriver.bundle") for path in backup.rglob("*")), "GarnetVADriver.bundle not backed up"
 elif mode == "foreign-payload-garnet":
     target = payload / garnet
     shutil.rmtree(target)
@@ -934,6 +973,72 @@ case_macos_version_gate() {
     unset RDNA4_DEPLOY_TEST_PRODUCT RDNA4_DEPLOY_TEST_BUILD
     assert_check_unchanged
 }
+case_vadriver_install_uninstall() {
+    fresh vadriver-install-uninstall
+    check add-payload-vadriver 0.2.1
+    before_check
+    deploy install --check
+    assert_check_unchanged
+    grep -Fq "VADRIVER_INSTALL=$base/root/Library/GPUBundles/GarnetVADriver.bundle" "$base/output"
+    deploy install
+    check installed with-lilu
+    check check-vadriver-installed
+    before_check
+    deploy uninstall --check
+    assert_check_unchanged
+    grep -Fq "REMOVE=$base/root/Library/GPUBundles/GarnetVADriver.bundle" "$base/output"
+    deploy uninstall
+    check uninstalled
+    check check-vadriver-uninstalled
+}
+case_vadriver_rejections() {
+    fresh vadriver-dup-radv
+    check add-payload-vadriver 0.2.1 dup-radv
+    before_check
+    expect_failure 'libvulkan_radeon.dylib' deploy install --check
+    assert_check_unchanged
+
+    fresh vadriver-foreign-install
+    check add-payload-vadriver 0.2.1
+    check foreign-current vadriver
+    before
+    expect_failure 'existing Library GarnetVADriver CFBundleIdentifier is com.example.foreign, expected org.garnet.GarnetVADriver' \
+        deploy install
+    check snapshot > "$base/after"
+    cmp "$base/before" "$base/after"
+
+    fresh vadriver-foreign-uninstall
+    check add-payload-vadriver 0.2.1
+    deploy install
+    check foreign-current vadriver
+    before
+    expect_failure 'Library GarnetVADriver CFBundleIdentifier is com.example.foreign, expected org.garnet.GarnetVADriver' \
+        deploy uninstall
+    check snapshot > "$base/after"
+    cmp "$base/before" "$base/after"
+}
+case_vadriver_rollback() {
+    fresh vadriver-install-rollback
+    check add-payload-vadriver 0.2.0
+    deploy install
+    check check-vadriver-installed
+    rm -rf "$base/root/Library/Application Support/Garnet/backups"
+    check add-payload-vadriver 0.2.1
+    before
+    export RDNA4_DEPLOY_STUB_FAIL=sync
+    expect_failure 'Installation failed (exit 9)' deploy install
+    unset RDNA4_DEPLOY_STUB_FAIL
+    check rollback 'Library/Application Support/Garnet/backups'
+
+    fresh vadriver-uninstall-rollback
+    check add-payload-vadriver 0.2.1
+    deploy install
+    before
+    export RDNA4_DEPLOY_STUB_FAIL=sync
+    expect_failure 'Uninstall failed (exit 9)' deploy uninstall
+    unset RDNA4_DEPLOY_STUB_FAIL
+    check rollback 'Library/Application Support/Garnet/backups/uninstall.*'
+}
 
 base=
 failures=0
@@ -980,5 +1085,8 @@ run_case s-aux-preservation case_aux_preservation
 run_case t-v010-migration-idempotent case_v010_migration_idempotent
 run_case u-controlled-rejected case_controlled_rejected
 run_case v-macos-version-gate case_macos_version_gate
-printf 'DEPLOY_SUITE cases=25 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
+run_case w-vadriver-install-uninstall case_vadriver_install_uninstall
+run_case w2-vadriver-rejections case_vadriver_rejections
+run_case w3-vadriver-rollback case_vadriver_rollback
+printf 'DEPLOY_SUITE cases=28 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
 [ "$failures" -eq 0 ]

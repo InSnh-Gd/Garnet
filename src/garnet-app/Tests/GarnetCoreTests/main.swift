@@ -505,6 +505,7 @@ struct GarnetCoreTestsRunner {
         includeRecoverEFI: Bool = true,
         trustAnchorSKID: String? = nil,
         includeAMFIAnchor: Bool = false,
+        includeVADriver: Bool = false,
         version: String = "0.2.0"
     ) throws {
         let fm = FileManager.default
@@ -591,6 +592,21 @@ struct GarnetCoreTestsRunner {
                 try writeDummyBundle(at: payload.appendingPathComponent("optional/AMFIAnchor.kext"), bid: "org.b00t0x.AMFIAnchor", exec: "AMFIAnchor", ver: "0.1.0")
             }
         }
+        var vaManifestLines = "VA_GVA_BUNDLED=0"
+        if includeVADriver {
+            let vaDir = payload.appendingPathComponent("optional/GarnetVADriver.bundle")
+            try writeDummyBundle(at: vaDir, bid: "org.garnet.GarnetVADriver", exec: "GarnetVADriver", ver: version)
+            try fm.createDirectory(at: vaDir.appendingPathComponent("Contents/Resources"), withIntermediateDirectories: true)
+            let vaExeSha = try PayloadVerifier.sha256Hex(fileURL: vaDir.appendingPathComponent("Contents/MacOS/GarnetVADriver"))
+            let vaInfoSha = try PayloadVerifier.sha256Hex(fileURL: vaDir.appendingPathComponent("Contents/Info.plist"))
+            vaManifestLines = """
+            VA_GVA_BUNDLED=1
+            VA_GVA_BUNDLE_ID=org.garnet.GarnetVADriver
+            VA_GVA_VERSION=\(version)
+            VA_GVA_EXECUTABLE_SHA256=\(vaExeSha)
+            VA_GVA_INFO_SHA256=\(vaInfoSha)
+            """
+        }
 
         try fm.createDirectory(at: payload.appendingPathComponent("optional/vulkan"), withIntermediateDirectories: true)
         try Data("{\"file_format_version\":\"1.0.0\"}\n".utf8).write(to: payload.appendingPathComponent("optional/vulkan/radeon_icd.x86_64.json"))
@@ -636,6 +652,7 @@ struct GarnetCoreTestsRunner {
         PCIBARCOMPAT_BUNDLE_ID=org.garnet.pcibarcompat
         PCIBARCOMPAT_VERSION=1.0.0
         \(trustLines)
+        \(vaManifestLines)
         #
         # Payload files
 
@@ -1132,6 +1149,76 @@ struct GarnetCoreTestsRunner {
         check("Preflight recommends 256M fallback when RefusedBridgeCount > 0",
               smallRec.barRecommendation == .small256M && smallRec.barReason.contains("RefusedBridgeCount = 2"))
         mock.pciCompatIoreg = "\"GarnetPCIBarCompat,MatchMode\" = \"exact-uuid\""
+
+        // PayloadVerifier + SystemDiskInstaller GarnetVADriver.bundle packaging, staging, mode hardening & uninstall
+        let vaFM = FileManager.default
+        let vaRoot = tempRoot.appendingPathComponent("vadriver-packaging")
+        try vaFM.createDirectory(at: vaRoot, withIntermediateDirectories: true)
+        let vaPayload = vaRoot.appendingPathComponent("payload-va")
+        let vaFPData = try Data(contentsOf: fix.payloadDir.appendingPathComponent("layout-fingerprint.json"))
+        let vaFP = try JSONDecoder().decode(LayoutFingerprint.self, from: vaFPData)
+        try makeCompleteReleasePayload(at: vaPayload, fingerprint: vaFP, includeVADriver: true, version: "0.2.1")
+        let pvVA = try PayloadVerifier.verify(payloadURL: vaPayload, runner: mock, verifyCodeSignatures: false)
+        check("PayloadVerifier accepts valid thin GarnetVADriver.bundle payload", pvVA.vaDriverBundled)
+
+        // Duplicate bundled libvulkan_radeon.dylib inside GarnetVADriver.bundle must be rejected.
+        let dupPayload = vaRoot.appendingPathComponent("payload-va-dup")
+        try vaFM.copyItem(at: vaPayload, to: dupPayload)
+        try Data("dup-radv".utf8).write(
+            to: dupPayload.appendingPathComponent("optional/GarnetVADriver.bundle/Contents/Resources/libvulkan_radeon.dylib")
+        )
+        try regenerateSHA256SUMS(at: dupPayload)
+        var threwDupVA = false
+        do { _ = try PayloadVerifier.verify(payloadURL: dupPayload, runner: mock, verifyCodeSignatures: false) } catch { threwDupVA = true }
+        check("PayloadVerifier rejects duplicate libvulkan_radeon.dylib inside GarnetVADriver.bundle", threwDupVA)
+
+        // Stray GarnetVADriver.bundle when VA_GVA_BUNDLED=0 must be rejected.
+        let strayVAPayload = vaRoot.appendingPathComponent("payload-va-stray")
+        try vaFM.copyItem(at: vaPayload, to: strayVAPayload)
+        let strayManifest = try String(contentsOf: strayVAPayload.appendingPathComponent("MANIFEST.txt"), encoding: .utf8)
+            .replacingOccurrences(of: "VA_GVA_BUNDLED=1", with: "VA_GVA_BUNDLED=0")
+        try strayManifest.write(to: strayVAPayload.appendingPathComponent("MANIFEST.txt"), atomically: true, encoding: .utf8)
+        try regenerateSHA256SUMS(at: strayVAPayload)
+        var threwStrayVA = false
+        do { _ = try PayloadVerifier.verify(payloadURL: strayVAPayload, runner: mock, verifyCodeSignatures: false) } catch { threwStrayVA = true }
+        check("PayloadVerifier rejects stray GarnetVADriver.bundle when VA_GVA_BUNDLED=0", threwStrayVA)
+
+        // SystemDiskInstaller stages GarnetVADriver.bundle with 0755/0644 non-group/world-writable modes and removes it on uninstall.
+        let vaSysRoot = vaRoot.appendingPathComponent("sysroot-va")
+        try vaFM.createDirectory(at: vaSysRoot, withIntermediateDirectories: true)
+        let vaKCFix = try buildSyntheticKCsAndPayload(root: vaSysRoot, iopciData: iopci)
+        let vaEnv = HostEnvironment(
+            sysRoot: vaSysRoot,
+            bootKCPath: "/kcs/BootKernelExtensions.kc",
+            systemKCPath: "/kcs/SystemKernelExtensions.kc",
+            runner: mock,
+            effectiveUID: 501
+        )
+        let vaInstFPData = try Data(contentsOf: vaKCFix.payloadDir.appendingPathComponent("layout-fingerprint.json"))
+        let vaInstFP = try JSONDecoder().decode(LayoutFingerprint.self, from: vaInstFPData)
+        let vaInstPayload = vaRoot.appendingPathComponent("payload-va-install")
+        try makeCompleteReleasePayload(at: vaInstPayload, fingerprint: vaInstFP, includeVADriver: true, version: "0.2.1")
+        let vaInstRes = try SystemDiskInstaller.install(
+            payloadURL: vaInstPayload,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
+            env: vaEnv
+        )
+        let installedVABundle = vaSysRoot.appendingPathComponent("Library/GPUBundles/GarnetVADriver.bundle")
+        let installedVAExe = installedVABundle.appendingPathComponent("Contents/MacOS/GarnetVADriver")
+        let installedVAPlist = installedVABundle.appendingPathComponent("Contents/Info.plist")
+        let vaExeMode = (try? vaFM.attributesOfItem(atPath: installedVAExe.path)[.posixPermissions] as? NSNumber)?.intValue
+        let vaPlistMode = (try? vaFM.attributesOfItem(atPath: installedVAPlist.path)[.posixPermissions] as? NSNumber)?.intValue
+        check("SystemDiskInstaller stages GarnetVADriver.bundle with 0755/0644 modes and no duplicate RADV",
+              vaInstRes.vaDriverInstalled
+              && vaFM.fileExists(atPath: installedVAExe.path)
+              && !vaFM.fileExists(atPath: installedVABundle.appendingPathComponent("Contents/Resources/libvulkan_radeon.dylib").path)
+              && vaExeMode == 0o755 && vaPlistMode == 0o644)
+        let vaUnRes = try SystemDiskInstaller.uninstall(
+            options: UninstallOptions(removeDenylist: false, dryRun: false, allowNonRootSandbox: true),
+            env: vaEnv
+        )
+        check("SystemDiskInstaller uninstall removes GarnetVADriver.bundle cleanly",
+              vaUnRes.executed && !vaFM.fileExists(atPath: installedVABundle.path))
 
         // PayloadVerifier tests (valid, tamper, extra file, symlink, missing license, navi48 manifest, EFI, variants v2 & trust anchor)
         let pv = try PayloadVerifier.verify(payloadURL: fix.payloadDir, runner: mock, verifyCodeSignatures: false)
@@ -1735,6 +1822,21 @@ struct GarnetCoreTestsRunner {
               && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-pcie-atomic]" })
               && syncedRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-gva]" })
               && syncedRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-cold-post]" }))
+        if var nv = seededRoot["NVRAM"] as? [String: Any],
+           var nvAdd = nv["Add"] as? [String: Any],
+           var boot = nvAdd[OpenCoreValidator.nvramBootGUID] as? [String: Any],
+           let curArgs = boot["boot-args"] as? String {
+            boot["boot-args"] = curArgs.replacingOccurrences(of: "garnet-gva=1", with: "garnet-gva=0")
+            nvAdd[OpenCoreValidator.nvramBootGUID] = boot
+            nv["Add"] = nvAdd
+            var gvaOffRoot = seededRoot
+            gvaOffRoot["NVRAM"] = nv
+            try writePlist(gvaOffRoot, to: cfgURL)
+            let gvaOffRep = try OpenCoreValidator.validate(configURL: cfgURL, mode: .full)
+            check("OC validate warns when garnet-gva=0 disables default-ON AppleGVA",
+                  gvaOffRep.valid && gvaOffRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-gva]" }))
+            try writePlist(seededRoot, to: cfgURL)
+        }
         let killText = OpenCoreValidator.emergencyKillSwitchesText()
         let requiredKillTokens = [
             "garnet-vt=0", "garnet-gva=1", "garnet-cold-post=1", "garnet-pcie-atomic=0",
@@ -3695,6 +3797,7 @@ struct GarnetCoreTestsRunner {
             try runDualDisplayTests(tempRoot: tempRoot)
             runWatchdogTests(tempRoot: tempRoot)
             try runVideoToolboxLaunchTests(tempRoot: tempRoot) { name, result in check(name, result) }
+            try runHardwareVideoSelfcheckTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runAppColdCacheTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runOptionalReal25G332Checks()
         } catch {

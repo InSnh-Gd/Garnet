@@ -56,6 +56,8 @@ managed_bundle "$R/Library/Extensions/$ACCEL_BUNDLE" "$ACCEL_BUNDLE_ID" "$ACCEL_
     'Library GarnetAccel'
 managed_bundle "$R/Library/GPUBundles/$METAL_BUNDLE" "$METAL_BUNDLE_ID" GarnetMetal \
     'Library GarnetMetal'
+managed_bundle "$R/Library/GPUBundles/$VADRIVER_BUNDLE" "$VADRIVER_BUNDLE_ID" "$VADRIVER_EXECUTABLE" \
+    'Library GarnetVADriver'
 managed_bundle "$oc/Kexts/RDNA4Bringup.kext" com.rdna4.bringup RDNA4Bringup \
     'legacy ESP RDNA4Bringup'
 managed_bundle "$oc/Kexts/RDNA4FB.kext" com.hackintosh.RDNA4FB RDNA4FB \
@@ -74,6 +76,7 @@ current_paths() {
         "$R/Library/Extensions/$ACCEL_BUNDLE" \
         "$R/Library/Extensions/$GARNET_BUNDLE" \
         "$R/Library/GPUBundles/$METAL_BUNDLE" \
+        "$R/Library/GPUBundles/$VADRIVER_BUNDLE" \
         "$support/native-bundle-check" \
         "$support/mtlprobe-direct" "$support/garnettest" "$support/native-translate" "$support/profile" \
         "$R/Library/LaunchDaemons/com.garnet.native-translate.plist" \

@@ -55,6 +55,33 @@ resolve_vk_include_dir() {
     done
     return 1
 }
+resolve_build_va_gva() {
+    local release_mode=$1 requested=${2:-}
+    case "$requested" in
+        0|1) printf '%s\n' "$requested" ;;
+        '')
+            if [ "$release_mode" = 1 ]; then
+                printf '1\n'
+            else
+                printf '0\n'
+            fi
+            ;;
+        *) return 1 ;;
+    esac
+}
+verify_va_gva_bundle_layout() {
+    local bundle_dir=$1 dup links
+    [ -d "$bundle_dir" ] && [ ! -L "$bundle_dir" ] \
+        || fail "GarnetVADriver.bundle missing or symlink: $bundle_dir"
+    [ -f "$bundle_dir/Contents/Info.plist" ] && [ ! -L "$bundle_dir/Contents/Info.plist" ] \
+        || fail "GarnetVADriver.bundle missing regular Contents/Info.plist: $bundle_dir"
+    [ -f "$bundle_dir/Contents/MacOS/GarnetVADriver" ] && [ ! -L "$bundle_dir/Contents/MacOS/GarnetVADriver" ] \
+        || fail "GarnetVADriver.bundle missing regular executable: $bundle_dir"
+    links=$(find "$bundle_dir" -type l -print)
+    [ -z "$links" ] || fail "GarnetVADriver.bundle must not contain symlinks: $links"
+    dup=$(find "$bundle_dir" \( -name 'libvulkan_radeon.dylib' -o -name 'libgarnetxlate.dylib' \) -print)
+    [ -z "$dup" ] || fail "GarnetVADriver.bundle must load shared GarnetMetal.bundle RADV instead of bundling duplicate dylib: $dup"
+}
 if [ "$1" = --label-self-check ]; then
     command -v python3 >/dev/null 2>&1 || fail 'Required tool not found: python3'
     command -v tr >/dev/null 2>&1 || fail 'Required tool not found: tr'
@@ -79,7 +106,8 @@ if [ "$1" = --label-self-check ]; then
         OUTPUT_METAL_BUNDLE OUTPUT_METAL_EXECUTABLE OUTPUT_METAL_INFO \
         OUTPUT_METAL_RADV OUTPUT_METAL_XLATE OUTPUT_METAL_VT OUTPUT_METAL_SPVCACHE \
         OUTPUT_METAL_UNSIGNED_EXECUTABLE PAYLOAD_COLLECTOR \
-        OUTPUT_RECOVER_EFI OUTPUT_ANCHOR_INJECTOR_INFO_PLIST OUTPUT_MEDIA_EXT_APPEX; do
+        OUTPUT_RECOVER_EFI OUTPUT_ANCHOR_INJECTOR_INFO_PLIST OUTPUT_MEDIA_EXT_APPEX \
+        OUTPUT_VA_GVA_BUNDLE OUTPUT_VA_GVA_EXECUTABLE OUTPUT_VA_GVA_INFO_PLIST; do
         record_input "$label" "$work/fixture"
     done
     if grep -Ev '^[A-Z][A-Z0-9_]*\.' "$input_identities" >/dev/null; then
@@ -99,6 +127,27 @@ if [ "$1" = --label-self-check ]; then
     if resolve_vk_include_dir "" -I"$work/empty" >/dev/null; then
         fail 'resolve_vk_include_dir accepted directory without vulkan/vulkan.h'
     fi
+    [ "$(resolve_build_va_gva 1 "")" = 1 ] \
+        || fail 'GARNET_BUILD_VA_GVA must default to 1 under RDNA4_RELEASE=1'
+    [ "$(resolve_build_va_gva 1 0)" = 0 ] \
+        || fail 'GARNET_BUILD_VA_GVA=0 opt-out must be honored under RDNA4_RELEASE=1'
+    [ "$(resolve_build_va_gva 0 "")" = 0 ] \
+        || fail 'GARNET_BUILD_VA_GVA must default to 0 under RDNA4_RELEASE=0'
+    [ "$(resolve_build_va_gva 0 1)" = 1 ] \
+        || fail 'GARNET_BUILD_VA_GVA=1 opt-in must be honored under RDNA4_RELEASE=0'
+    if resolve_build_va_gva 1 invalid >/dev/null 2>&1; then
+        fail 'resolve_build_va_gva accepted invalid value'
+    fi
+    mkdir -p "$work/va-ok/Contents/MacOS" "$work/va-ok/Contents/Resources"
+    printf 'plist\n' > "$work/va-ok/Contents/Info.plist"
+    printf 'bin\n' > "$work/va-ok/Contents/MacOS/GarnetVADriver"
+    verify_va_gva_bundle_layout "$work/va-ok"
+    printf 'dup\n' > "$work/va-ok/Contents/Resources/libvulkan_radeon.dylib"
+    if (verify_va_gva_bundle_layout "$work/va-ok") >/dev/null 2>&1; then
+        fail 'verify_va_gva_bundle_layout accepted duplicate libvulkan_radeon.dylib'
+    fi
+    rm -f "$work/va-ok/Contents/Resources/libvulkan_radeon.dylib"
+    printf 'build-all va-gva policy self-check passed\n'
     printf 'build-all label self-check passed\n'
     exit 0
 fi
@@ -178,6 +227,8 @@ case "$GARNET_BUILD_VT" in
     ''|0|1) ;;
     *) fail "GARNET_BUILD_VT must be empty, 0, or 1: $GARNET_BUILD_VT";;
 esac
+GARNET_BUILD_VA_GVA=$(resolve_build_va_gva "$RDNA4_RELEASE" "${GARNET_BUILD_VA_GVA:-}") \
+    || fail "GARNET_BUILD_VA_GVA must be empty, 0, or 1: ${GARNET_BUILD_VA_GVA:-}"
 if [ -n "${GARNET_VT_LIB:-}" ]; then
     require_file GARNET_VT_LIB "$GARNET_VT_LIB"
     GARNET_VT_LIB=$(absolute_file "$GARNET_VT_LIB")
@@ -315,11 +366,15 @@ if [ "${GARNET_BUILD_MEDIA_EXT:-0}" = 1 ] && [ -f "$repo/src/garnet-media-ext/Ma
     media_ext_appex="$work/media-ext/GarnetVideoDecoder.appex"
 fi
 va_gva_bundle=
-if [ "${GARNET_BUILD_VA_GVA:-0}" = 1 ] && [ -f "$repo/src/garnet-va-gva/Makefile" ]; then
-    gva_vk_include=$(resolve_vk_include_dir "${GARNET_MESA_SRC:-}" "${vk_flags[@]}" || true)
+if [ "$GARNET_BUILD_VA_GVA" = 1 ]; then
+    require_file 'VA-GVA Makefile' "$repo/src/garnet-va-gva/Makefile"
+    gva_vk_include=$(resolve_vk_include_dir "${GARNET_MESA_SRC:-}" "${vk_flags[@]}") \
+        || fail 'GARNET_BUILD_VA_GVA=1 requires GARNET_MESA_SRC or a Vulkan include directory in RDNA4_VK_INC'
+    # Omit RADV_LIB so GarnetVADriver.bundle loads the shared GarnetMetal.bundle copy.
     make -C "$repo/src/garnet-va-gva" all "BUILD=$work/va-gva" \
-        "VK_INCLUDE=$gva_vk_include" "RADV_LIB=$GARNET_RADV_LIB" >&2
+        "VK_INCLUDE=$gva_vk_include" "RADV_LIB=" >&2
     va_gva_bundle="$work/va-gva/GarnetVADriver.bundle"
+    verify_va_gva_bundle_layout "$va_gva_bundle"
 fi
 mesa_rev=unknown; mesa_dirty=unknown
 m2v_rev=unknown; m2v_dirty=unknown
@@ -443,6 +498,7 @@ if [ -n "$staged_media_ext" ]; then
 fi
 if [ -n "$va_gva_bundle" ]; then
     check_identity "$payload/optional/GarnetVADriver.bundle" org.garnet.GarnetVADriver GarnetVADriver
+    verify_va_gva_bundle_layout "$payload/optional/GarnetVADriver.bundle"
 fi
 ensure_signed() {
     local kext=$1
@@ -571,6 +627,15 @@ if [ "$recover_efi_staged" = 1 ]; then
     record_input OUTPUT_RECOVER_EFI "$payload/optional/GarnetRecover.efi"
 fi
 codesign --verify --deep --strict "$bundle"
+if [ -n "$va_gva_bundle" ]; then
+    ensure_signed "$payload/optional/GarnetVADriver.bundle" \
+        || fail 'Cannot sign payload bundle: GarnetVADriver.bundle'
+    codesign --verify --deep --strict "$payload/optional/GarnetVADriver.bundle"
+    verify_va_gva_bundle_layout "$payload/optional/GarnetVADriver.bundle"
+    python3 "$helper" vadriver "$payload/optional/GarnetVADriver.bundle" \
+        > "$work/payload-vadriver-identity.txt" \
+        || fail 'payload GarnetVADriver.bundle has the wrong identity'
+fi
 if [ -n "${GARNET_VT_LIB:-}" ]; then
     record_input OUTPUT_METAL_VT "$video_bridge"
 fi
@@ -610,6 +675,8 @@ fi
 if [ -n "$va_gva_bundle" ]; then
     check_legacy "$payload/optional/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver"
     record_input OUTPUT_VA_GVA_BUNDLE "$payload/optional/GarnetVADriver.bundle"
+    record_input OUTPUT_VA_GVA_EXECUTABLE "$payload/optional/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver"
+    record_input OUTPUT_VA_GVA_INFO_PLIST "$payload/optional/GarnetVADriver.bundle/Contents/Info.plist"
 fi
 check_legacy "$bundle/Contents/MacOS/GarnetMetal"
 check_legacy "$GARNET_RADV_LIB"
@@ -659,6 +726,9 @@ if command -v meson >/dev/null 2>&1; then meson_version=$(meson --version); fi
 manifest_extra=()
 if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
     manifest_extra+=(--trust-anchor-identity "$work/payload-anchor-identity.txt" --amfianchor-bundled "$amfianchor_bundled")
+fi
+if [ -n "$va_gva_bundle" ]; then
+    manifest_extra+=(--vadriver-identity "$work/payload-vadriver-identity.txt")
 fi
 if [ "$RDNA4_RELEASE" = 1 ]; then
     python3 "$helper" manifest \
@@ -740,12 +810,20 @@ fi
         [ -n "$version" ] || fail 'Missing CFBundleVersion: GarnetPCIBarCompat'
         printf 'GarnetPCIBarCompat_CFBUNDLEVERSION=%s\n' "$version"
     fi
+    if [ -n "$va_gva_bundle" ]; then
+        printf 'BUILD_VA_GVA=1\nVA_GVA_RADV_PATH=/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib\n'
+    else
+        printf 'BUILD_VA_GVA=0\n'
+    fi
     printf '#\n# Input and output build identities\n'
     cat "$input_identities"
     cat "$work/payload-garnet-identity.txt"
     cat "$work/payload-accel-identity.txt"
     if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
         cat "$work/payload-pcibarcompat-identity.txt"
+    fi
+    if [ -n "$va_gva_bundle" ]; then
+        cat "$work/payload-vadriver-identity.txt"
     fi
     printf '#\n# Payload files\n'
     printf '\nSHA256 content files (SHA256SUMS also covers MANIFEST.txt):\n'

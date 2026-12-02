@@ -796,11 +796,17 @@ public enum OpenCoreValidator {
                 message: "garnet-vt=0 disables kernel VideoToolbox VCN routing (default ON)."
             ))
         }
-        if argSet.contains("garnet-gva=1") {
+        if argSet.contains("garnet-gva=0") {
+            findings.append(OpenCoreFinding(
+                severity: .warn,
+                keyPath: "NVRAM.boot-args[garnet-gva]",
+                message: "garnet-gva=0 disables default-ON AppleGVA IORegistry advertisement and VT/replayd MACF allowlist for GarnetVADriver.bundle."
+            ))
+        } else if argSet.contains("garnet-gva=1") {
             findings.append(OpenCoreFinding(
                 severity: .info,
                 keyPath: "NVRAM.boot-args[garnet-gva]",
-                message: "garnet-gva=1 enables optional AppleGVA IORegistry advertisement for GarnetVADriver.bundle (remove or set garnet-gva=0 to revert)."
+                message: "garnet-gva=1 explicitly enables AppleGVA IORegistry advertisement for GarnetVADriver.bundle (default ON; remove as redundant or set garnet-gva=0 to disable)."
             ))
         }
         if argSet.contains("garnet-cold-post=1") {
@@ -1976,7 +1982,7 @@ public enum OpenCoreValidator {
           - garnet-vcn=0          Skips VCN initialization while keeping the graphics driver enabled.
           - garnet-vcn-dpg=0      Uses static power gating when VCN is enabled. Use this to diagnose dynamic power gating.
           - garnet-vt=0           Disables kernel VideoToolbox VCN routing (default ON).
-          - garnet-gva=1 / =0     Opt-in AppleGVA IORegistry advertisement for GarnetVADriver.bundle (default OFF; =0 disables).
+          - garnet-gva=0 / garnet-gva=1 Disables (or explicitly forces) default-ON AppleGVA IORegistry advertisement and VT/replayd MACF allowlist for GarnetVADriver.bundle.
           - garnet-cold-post=1    Enables cold VBIOS POST when firmware did not initialize the GPU (default OFF).
           - garnet-pcie-atomic=0  Disables PCIe AtomicOps requester enablement on root ports and GPU endpoint.
           - garnet-synth-modes=0  Disables synthetic scaled display modes (keeps raw EDID/GOP modes only).

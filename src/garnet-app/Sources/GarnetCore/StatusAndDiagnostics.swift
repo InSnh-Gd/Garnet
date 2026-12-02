@@ -284,7 +284,9 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let installedVersion: String?
     public let vulkanInstalled: Bool
     public let videoToolboxBridgeInstalled: Bool
+    public let vaDriverInstalled: Bool
     public let mediaExtension: MediaExtensionStatus
+    public let hardwareVideo: HardwareVideoSelfcheckReport
     public let sipReadyForAuxKC: Bool
     public let bootArgs: String?
     public let iopciCompatMatchMode: String?
@@ -434,37 +436,18 @@ public enum DiagnosticsManager {
         let videoToolboxBridgeInstalled =
             lstat(vtBridgeURL.path, &vtStat) == 0 && (vtStat.st_mode & S_IFMT) == S_IFREG
 
-        var candidateAppBundles: [URL] = []
-        if let explicitApp = appBundleURL {
-            candidateAppBundles.append(explicitApp)
-        } else if env.sysRoot.path == "/" {
-            candidateAppBundles.append(Bundle.main.bundleURL)
-        }
-        candidateAppBundles.append(env.url(forSystemPath: GarnetPaths.appInstallPath))
-
-        var embeddedMediaExtPath: String?
-        for appURL in candidateAppBundles {
-            let extURL = appURL.appendingPathComponent(GarnetPaths.mediaExtensionBundleRelPath)
-            var extStat = stat()
-            if lstat(extURL.path, &extStat) == 0 && (extStat.st_mode & S_IFMT) == S_IFDIR {
-                embeddedMediaExtPath = extURL.path
-                break
-            }
-        }
-        let pkOut = env.runner.run("/usr/bin/pluginkit", ["-m", "-p", GarnetPaths.mediaExtensionPointID, "-v"]).stdout
-        let pkParsed = MediaExtensionStatus.parsePluginkitOutput(pkOut)
-        let electionEnabled = pkParsed.registered ? readLaunchServicesMediaExtensionElection(env: env) : nil
-        let mediaExtEnabled = pkParsed.registered
-            ? MediaExtensionStatus.resolveEnabled(pluginkitEnabled: pkParsed.enabled, electionEnabled: electionEnabled)
-            : false
-        let mediaExtStatus = MediaExtensionStatus(
-            embedded: embeddedMediaExtPath != nil,
-            registered: pkParsed.registered,
-            enabled: mediaExtEnabled,
-            bundlePath: embeddedMediaExtPath
-        )
+        let mediaExtStatus = collectMediaExtensionStatus(env: env, appBundleURL: appBundleURL)
 
         let sip = env.readSIPStatus()
+        let hardwareVideoStatus = HardwareVideoSelfcheck.run(
+            env: env,
+            appBundleURL: appBundleURL,
+            runLiveSmoke: false,
+            requireFullStack: false,
+            prefetchedBootArgs: sip.bootArgs,
+            prefetchedDriverIoreg: drvIoreg,
+            prefetchedMediaExtension: mediaExtStatus
+        )
         var vramSummary: String?
         let primaryTest = env.url(forSystemPath: GarnetPaths.garnetTestPath)
         let legacyTest = env.url(forSystemPath: GarnetPaths.legacyGarnetTestPath)
@@ -554,7 +537,9 @@ public enum DiagnosticsManager {
             installedVersion: instVer,
             vulkanInstalled: vulkanInstalled,
             videoToolboxBridgeInstalled: videoToolboxBridgeInstalled,
+            vaDriverInstalled: hardwareVideoStatus.vaDriverInstalled,
             mediaExtension: mediaExtStatus,
+            hardwareVideo: hardwareVideoStatus,
             sipReadyForAuxKC: sip.readyForAuxKC,
             bootArgs: sip.bootArgs,
             iopciCompatMatchMode: matchMode,
@@ -583,6 +568,41 @@ public enum DiagnosticsManager {
             patStatus: patStatus,
             thermalStatus: thermalStatus,
             bootWatchdog: watchdogStatus
+        )
+    }
+
+    public static func collectMediaExtensionStatus(
+        env: HostEnvironment,
+        appBundleURL: URL? = nil
+    ) -> MediaExtensionStatus {
+        var candidateAppBundles: [URL] = []
+        if let explicitApp = appBundleURL {
+            candidateAppBundles.append(explicitApp)
+        } else if env.sysRoot.path == "/" {
+            candidateAppBundles.append(Bundle.main.bundleURL)
+        }
+        candidateAppBundles.append(env.url(forSystemPath: GarnetPaths.appInstallPath))
+
+        var embeddedMediaExtPath: String?
+        for appURL in candidateAppBundles {
+            let extURL = appURL.appendingPathComponent(GarnetPaths.mediaExtensionBundleRelPath)
+            var extStat = stat()
+            if lstat(extURL.path, &extStat) == 0 && (extStat.st_mode & S_IFMT) == S_IFDIR {
+                embeddedMediaExtPath = extURL.path
+                break
+            }
+        }
+        let pkOut = env.runner.run("/usr/bin/pluginkit", ["-m", "-p", GarnetPaths.mediaExtensionPointID, "-v"]).stdout
+        let pkParsed = MediaExtensionStatus.parsePluginkitOutput(pkOut)
+        let electionEnabled = pkParsed.registered ? readLaunchServicesMediaExtensionElection(env: env) : nil
+        let mediaExtEnabled = pkParsed.registered
+            ? MediaExtensionStatus.resolveEnabled(pluginkitEnabled: pkParsed.enabled, electionEnabled: electionEnabled)
+            : false
+        return MediaExtensionStatus(
+            embedded: embeddedMediaExtPath != nil,
+            registered: pkParsed.registered,
+            enabled: mediaExtEnabled,
+            bundlePath: embeddedMediaExtPath
         )
     }
 
@@ -896,6 +916,8 @@ public enum DiagnosticsManager {
             "\(GarnetPaths.extensionsDir)/Garnet.kext",
             "\(GarnetPaths.extensionsDir)/GarnetAccel.kext",
             "\(GarnetPaths.gpuBundlesDir)/GarnetMetal.bundle",
+            GarnetPaths.vaDriverBundlePath,
+            GarnetPaths.vaDriverExecutablePath,
             GarnetPaths.videoToolboxBridgePath,
             "\(GarnetPaths.appInstallPath)/\(GarnetPaths.mediaExtensionBundleRelPath)",
             "\(GarnetPaths.launchDaemonsDir)/com.garnet.native-translate.plist",
@@ -1056,6 +1078,27 @@ public struct VerifyReport: Codable, Equatable, Sendable {
     public let bootTimings: String?
     public let checks: [VerifyCheckItem]
     public let remedies: [String]
+    public let videoSelfcheck: HardwareVideoSelfcheckReport?
+
+    public init(
+        mode: String,
+        passed: Bool,
+        bootState: String?,
+        bootReason: String?,
+        bootTimings: String?,
+        checks: [VerifyCheckItem],
+        remedies: [String],
+        videoSelfcheck: HardwareVideoSelfcheckReport? = nil
+    ) {
+        self.mode = mode
+        self.passed = passed
+        self.bootState = bootState
+        self.bootReason = bootReason
+        self.bootTimings = bootTimings
+        self.checks = checks
+        self.remedies = remedies
+        self.videoSelfcheck = videoSelfcheck
+    }
 }
 
 public enum VerifyManager {
@@ -1124,7 +1167,13 @@ public enum VerifyManager {
         return (false, details.joined(separator: "; "))
     }
 
-    public static func run(vmLoadOnly: Bool = false, env: HostEnvironment) -> VerifyReport {
+    public static func run(
+        vmLoadOnly: Bool = false,
+        videoOnly: Bool = false,
+        env: HostEnvironment,
+        appBundleURL: URL? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> VerifyReport {
         var checks: [VerifyCheckItem] = []
         var remedies: [String] = []
         func add(_ item: VerifyCheckItem) {
@@ -1132,6 +1181,37 @@ public enum VerifyManager {
             if let r = item.remedy, !remedies.contains(r) {
                 remedies.append(r)
             }
+        }
+
+        if videoOnly && !vmLoadOnly {
+            let videoReport = HardwareVideoSelfcheck.run(
+                env: env,
+                appBundleURL: appBundleURL,
+                runLiveSmoke: true,
+                requireFullStack: true,
+                environment: environment
+            )
+            for item in videoReport.checks {
+                add(VerifyCheckItem(
+                    name: item.name,
+                    passed: item.status != .fail,
+                    detail: "[\(item.status.rawValue.uppercased())] \(item.detail)",
+                    remedy: item.status == .fail ? item.remedy : nil
+                ))
+            }
+            for r in videoReport.remedies where !remedies.contains(r) {
+                remedies.append(r)
+            }
+            return VerifyReport(
+                mode: "video",
+                passed: videoReport.passed,
+                bootState: nil,
+                bootReason: nil,
+                bootTimings: nil,
+                checks: checks,
+                remedies: remedies,
+                videoSelfcheck: videoReport
+            )
         }
 
         let bundleURL = env.url(forSystemPath: "\(GarnetPaths.gpuBundlesDir)/GarnetMetal.bundle")
@@ -1274,6 +1354,31 @@ public enum VerifyManager {
             remedy: probeOk ? nil : "Run mtlprobe-direct selfcheck directly and inspect shader translation / RADV logs."
         ))
 
+        // 4. Hardware Video Selfcheck (enforced fail-closed whenever GarnetVADriver.bundle is installed)
+        var vaSt = stat()
+        let vaPresentOnDisk = lstat(env.url(forSystemPath: GarnetPaths.vaDriverBundlePath).path, &vaSt) == 0
+        let videoReport = HardwareVideoSelfcheck.run(
+            env: env,
+            appBundleURL: appBundleURL,
+            runLiveSmoke: true,
+            requireFullStack: vaPresentOnDisk,
+            environment: environment,
+            prefetchedBootArgs: bootArgsOut,
+            prefetchedDriverIoreg: drvIoreg,
+            prefetchedAccelIoreg: accelIoreg
+        )
+        add(VerifyCheckItem(
+            name: "Hardware Video Selfcheck",
+            passed: videoReport.passed,
+            detail: videoReport.summary,
+            remedy: videoReport.passed ? nil : videoReport.remedies.first
+        ))
+        if !videoReport.passed {
+            for r in videoReport.remedies where !remedies.contains(r) {
+                remedies.append(r)
+            }
+        }
+
         return VerifyReport(
             mode: "native",
             passed: checks.allSatisfy(\.passed),
@@ -1281,7 +1386,8 @@ public enum VerifyManager {
             bootReason: bootReason,
             bootTimings: bootTimings,
             checks: checks,
-            remedies: remedies
+            remedies: remedies,
+            videoSelfcheck: videoReport
         )
     }
 

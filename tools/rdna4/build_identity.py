@@ -46,6 +46,14 @@ ANCHOR_ID = "org.garnet.code-signing"
 AMFIANCHOR_KEXT = "AMFIAnchor.kext"
 AMFIANCHOR_ID = "org.b00t0x.AMFIAnchor"
 AMFIANCHOR_EXECUTABLE = "AMFIAnchor"
+VADRIVER_BUNDLE = "GarnetVADriver.bundle"
+VADRIVER_ID = "org.garnet.GarnetVADriver"
+VADRIVER_EXECUTABLE = "GarnetVADriver"
+VADRIVER_REL = "optional/GarnetVADriver.bundle"
+FORBIDDEN_VADRIVER_DYLIBS = (
+    "libvulkan_radeon.dylib",
+    "libgarnetxlate.dylib",
+)
 RECOVER_EFI_REL = "optional/GarnetRecover.efi"
 DELIVERY_FORMAT = "garnet-delivery-v1"
 LEGACY_IDENTITY_TOKENS = (
@@ -464,6 +472,73 @@ def command_amfianchor(args):
         print("{}={}".format(key, value))
 
 
+def verify_vadriver_bundle(bundle_path):
+    raw_path = Path(bundle_path)
+    if raw_path.is_symlink() or not raw_path.is_dir():
+        raise IdentityError("vadriver bundle missing or symlink: {}".format(bundle_path))
+    bundle = raw_path.resolve()
+    if bundle.name != VADRIVER_BUNDLE:
+        raise IdentityError(
+            "vadriver bundle must be {}, got {}".format(VADRIVER_BUNDLE, bundle.name)
+        )
+    for root_dir, dirnames, filenames in os.walk(bundle, followlinks=False):
+        for name in dirnames + filenames:
+            item = Path(root_dir) / name
+            if item.is_symlink():
+                raise IdentityError("vadriver bundle must not contain symlinks: {}".format(item))
+            if name in FORBIDDEN_VADRIVER_DYLIBS:
+                raise IdentityError(
+                    "GarnetVADriver.bundle must load shared {} instead of bundling duplicate {}".format(
+                        RELEASE_VULKAN_LIB, item.relative_to(bundle).as_posix()
+                    )
+                )
+    plist = bundle / "Contents/Info.plist"
+    try:
+        data = plist.read_bytes()
+        info = plistlib.loads(data)
+    except (OSError, plistlib.InvalidFileException) as error:
+        raise IdentityError("cannot read {}: {}".format(plist, error)) from error
+    if info.get("CFBundleIdentifier") != VADRIVER_ID:
+        raise IdentityError(
+            "wrong GarnetVADriver CFBundleIdentifier: {!r}".format(info.get("CFBundleIdentifier"))
+        )
+    executable = info.get("CFBundleExecutable")
+    if executable != VADRIVER_EXECUTABLE:
+        raise IdentityError(
+            "wrong GarnetVADriver CFBundleExecutable: {!r}".format(executable)
+        )
+    binary = bundle / "Contents/MacOS" / executable
+    if not binary.is_file():
+        raise IdentityError("missing GarnetVADriver executable: {}".format(binary))
+    binary_data = binary.read_bytes()
+    for label, blob in (("Info.plist", data), ("executable", binary_data)):
+        for token in LEGACY_IDENTITY_TOKENS:
+            if token in blob:
+                raise IdentityError(
+                    "legacy {} identity remains in vadriver {}".format(
+                        token.decode("ascii"), label
+                    )
+                )
+    version = info.get("CFBundleVersion")
+    if not version:
+        raise IdentityError("GarnetVADriver bundle has no CFBundleVersion")
+    return {
+        "vadriver.bundle": bundle.name,
+        "vadriver.identifier": info["CFBundleIdentifier"],
+        "vadriver.executable": executable,
+        "vadriver.version": str(version),
+        "vadriver.shared_radv": "true",
+        "vadriver.legacy_identity": "absent",
+        "vadriver.info_plist_sha256": sha256_bytes(data),
+        "vadriver.executable_sha256": sha256_bytes(binary_data),
+    }
+
+
+def command_vadriver(args):
+    for key, value in verify_vadriver_bundle(args.bundle).items():
+        print("{}={}".format(key, value))
+
+
 def verify_pe32plus_efi(efi_path):
     data = efi_path.read_bytes()
     if len(data) < 0x100 or data[:2] != b"MZ":
@@ -644,6 +719,21 @@ def command_manifest(args):
     else:
         values["TRUST_ANCHOR_ENABLED"] = "0"
         values["AMFIANCHOR_BUNDLED"] = "0"
+    if args.vadriver_identity is not None:
+        if not args.vadriver_identity:
+            raise IdentityError("delivery manifest vadriver identity path is empty")
+        va = read_identity_values(Path(args.vadriver_identity).resolve())
+        values["VA_GVA_BUNDLED"] = "1"
+        values["VA_GVA_BUNDLE_ID"] = va.get("vadriver.identifier", "")
+        values["VA_GVA_VERSION"] = va.get("vadriver.version", "")
+        values["VA_GVA_EXECUTABLE_SHA256"] = va.get("vadriver.executable_sha256", "")
+        values["VA_GVA_INFO_SHA256"] = va.get("vadriver.info_plist_sha256", "")
+        expected_ids["VA_GVA_BUNDLE_ID"] = VADRIVER_ID
+        sha_keys.extend(["VA_GVA_EXECUTABLE_SHA256", "VA_GVA_INFO_SHA256"])
+        if va.get("vadriver.shared_radv") != "true":
+            raise IdentityError("delivery manifest requires shared RADV for GarnetVADriver.bundle")
+    else:
+        values["VA_GVA_BUNDLED"] = "0"
     for key, value in values.items():
         if not value:
             raise IdentityError("delivery manifest is missing {}".format(key))
@@ -926,11 +1016,44 @@ def command_verify_release_payload(args):
     else:
         raise IdentityError("invalid TRUST_ANCHOR_ENABLED value: {!r}".format(trust_enabled))
 
+    va_flag = manifest_kv.get("VA_GVA_BUNDLED")
+    va_bundle = payload / VADRIVER_REL
+    if va_flag == "1":
+        if not va_bundle.is_dir():
+            raise IdentityError("VA_GVA_BUNDLED=1 requires {}".format(VADRIVER_REL))
+        va_kv = verify_vadriver_bundle(va_bundle)
+        if manifest_kv.get("VA_GVA_BUNDLE_ID") != VADRIVER_ID:
+            raise IdentityError("MANIFEST.txt VA_GVA_BUNDLE_ID mismatch")
+        if (
+            "VA_GVA_EXECUTABLE_SHA256" in manifest_kv
+            and manifest_kv["VA_GVA_EXECUTABLE_SHA256"] != va_kv["vadriver.executable_sha256"]
+        ):
+            raise IdentityError("MANIFEST.txt VA_GVA_EXECUTABLE_SHA256 disagrees with GarnetVADriver.bundle")
+        if (
+            "VA_GVA_INFO_SHA256" in manifest_kv
+            and manifest_kv["VA_GVA_INFO_SHA256"] != va_kv["vadriver.info_plist_sha256"]
+        ):
+            raise IdentityError("MANIFEST.txt VA_GVA_INFO_SHA256 disagrees with GarnetVADriver.bundle")
+        va_bundled_out = "1"
+    elif va_flag == "0":
+        if va_bundle.exists():
+            raise IdentityError("GarnetVADriver.bundle present while VA_GVA_BUNDLED=0")
+        va_bundled_out = "0"
+    elif va_flag is None:
+        if va_bundle.exists():
+            verify_vadriver_bundle(va_bundle)
+            va_bundled_out = "1"
+        else:
+            va_bundled_out = "0"
+    else:
+        raise IdentityError("invalid VA_GVA_BUNDLED value: {!r}".format(va_flag))
+
     print("release_payload.verified=true")
     print("release_payload.file_count={}".format(len(recorded)))
     print("release_payload.variant_count={}".format(len(variants)))
     print("release_payload.default_layout_id={}".format(default_lid))
     print("release_payload.trust_anchor_enabled={}".format(trust_enabled))
+    print("release_payload.va_gva_bundled={}".format(va_bundled_out))
 
 
 def command_merge_variants(args):
@@ -1200,6 +1323,10 @@ def build_parser():
     amfianchor.add_argument("kext")
     amfianchor.set_defaults(func=command_amfianchor)
 
+    vadriver = subparsers.add_parser("vadriver")
+    vadriver.add_argument("bundle")
+    vadriver.set_defaults(func=command_vadriver)
+
     input_identity = subparsers.add_parser("input")
     input_identity.add_argument("label")
     input_identity.add_argument("path")
@@ -1212,6 +1339,7 @@ def build_parser():
     manifest.add_argument("--pcibarcompat-identity")
     manifest.add_argument("--trust-anchor-identity")
     manifest.add_argument("--amfianchor-bundled", default="0")
+    manifest.add_argument("--vadriver-identity")
     manifest.add_argument("--release-mode", default="0")
     manifest.add_argument("--target-silicon", default="")
     manifest.add_argument("--target-pci-ids", default="")

@@ -19,6 +19,7 @@ LOGS_DIR=${GARNET_LOGS_DIR:-/Library/Logs/Garnet}
 SYSROOT=${GARNET_SYSROOT:-/}
 PGREP_BIN=${GARNET_PGREP_BIN:-/usr/bin/pgrep}
 IOREG_BIN=${GARNET_IOREG_BIN:-/usr/sbin/ioreg}
+PLISTBUDDY_BIN=${GARNET_PLISTBUDDY_BIN:-/usr/libexec/PlistBuddy}
 WATCHDOG_WAIT_SEC=${GARNET_WATCHDOG_WAIT_SEC:-60}
 WATCHDOG_POLL_SEC=${GARNET_WATCHDOG_POLL_SEC:-2}
 WATCHDOG_DWELL_SEC=${GARNET_WATCHDOG_DWELL_SEC:-15}
@@ -134,6 +135,42 @@ run_denylist_sync_phase() {
     return 0
 }
 
+cleanup_residual_vadriver() {
+    local sys_prefix="" va_path plist_path bid exec_name backups_root bak_dir
+    if [ "$SYSROOT" != "/" ]; then
+        sys_prefix="${SYSROOT%/}"
+    fi
+    va_path="${sys_prefix}/Library/GPUBundles/GarnetVADriver.bundle"
+    if [ ! -e "$va_path" ] && [ ! -L "$va_path" ]; then
+        return 0
+    fi
+    if [ -L "$va_path" ] || [ ! -d "$va_path" ]; then
+        log_line "ERROR: Refusing symbolic-link or non-directory $va_path during recovery uninstall"
+        return 1
+    fi
+    plist_path="$va_path/Contents/Info.plist"
+    if [ -L "$va_path/Contents" ] || [ -L "$plist_path" ] || [ ! -f "$plist_path" ]; then
+        log_line "ERROR: Invalid GarnetVADriver.bundle plist at $va_path"
+        return 1
+    fi
+    bid=$("$PLISTBUDDY_BIN" -c 'Print :CFBundleIdentifier' "$plist_path" 2>/dev/null || true)
+    exec_name=$("$PLISTBUDDY_BIN" -c 'Print :CFBundleExecutable' "$plist_path" 2>/dev/null || true)
+    if [ "$bid" != "org.garnet.GarnetVADriver" ] || [ "$exec_name" != "GarnetVADriver" ]; then
+        log_line "ERROR: Refusing foreign bundle at $va_path (CFBundleIdentifier=${bid:-<none>}, CFBundleExecutable=${exec_name:-<none>})"
+        return 1
+    fi
+    backups_root="${sys_prefix}/Library/Application Support/Garnet/backups"
+    if [ -L "${sys_prefix}/Library/Application Support/Garnet" ] || [ -L "$backups_root" ]; then
+        log_line "ERROR: Refusing symbolic-link backups directory: $backups_root"
+        return 1
+    fi
+    mkdir -p "$backups_root"
+    bak_dir=$(mktemp -d "$backups_root/recovery-vadriver.XXXXXXXX") || return 1
+    mv "$va_path" "$bak_dir/GarnetVADriver.bundle" || return 1
+    log_line "Backed up and removed residual $va_path -> $bak_dir/GarnetVADriver.bundle"
+    return 0
+}
+
 run_uninstall_phase() {
     local esp_status
     prepare_logs || exit 1
@@ -174,6 +211,11 @@ run_uninstall_phase() {
     if [ "$uninstall_rc" -ne 0 ]; then
         log_line "ERROR: garnetctl uninstall exited $uninstall_rc"
         exit "$uninstall_rc"
+    fi
+
+    if ! cleanup_residual_vadriver; then
+        log_line "ERROR: residual GarnetVADriver.bundle cleanup failed"
+        exit 1
     fi
 
     local now esp_modified next_step
