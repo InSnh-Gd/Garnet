@@ -140,6 +140,8 @@ DCN41_C_SRCS := \
 
 KMOD_C_SRC := src/kmod_info.c
 
+SHADER_FW_SRCS := $(FW_GEN)/fw_shader_store_magic.c $(FW_GEN)/fw_shader_store_magic_hsa.c
+
 ifeq ($(GARNET_EMBED_FW),1)
 FW_C_SRCS := $(patsubst %,$(FW_GEN)/fw_%.c,$(ALL_EMBED_FW))
 else
@@ -150,7 +152,7 @@ endif
 KERNEL_CPP_OBJS := $(patsubst src/%.cpp,$(OBJ_DIR)/%.o,$(KERNEL_CPP_SRCS))
 DCN41_C_OBJS    := $(patsubst $(DCN41_DIR)/%.c,$(OBJ_DIR)/dcn41/%.o,$(DCN41_C_SRCS))
 KMOD_OBJ        := $(OBJ_DIR)/kmod_info.o
-FW_OBJS         := $(patsubst $(FW_GEN)/%.c,$(OBJ_DIR)/fw/%.o,$(FW_C_SRCS))
+FW_OBJS         := $(patsubst $(FW_GEN)/%.c,$(OBJ_DIR)/fw/%.o,$(FW_C_SRCS) $(SHADER_FW_SRCS))
 
 DML21_OBJS      := $(patsubst $(DML21_DIR)/src/%.c,$(OBJ_DIR)/dml21/%.o,$(DML21_C_SRCS))
 DML21_ADAPT_OBJ := $(OBJ_DIR)/dml21_adapter/dcn41_dml21_adapter.o
@@ -253,6 +255,10 @@ $(FW_GEN) $(OBJ_DIR) $(MACOS_DIR):
 	@mkdir -p $@
 
 # ---- Firmware generation rules ----
+$(SHADER_FW_SRCS): $(FW_GEN)/fw_shader_%.c: shaders/%.bin tools/embed-firmware.py | $(FW_GEN)
+	python3 tools/embed-firmware.py "$<" "$@" "fw_shader_$*"
+	python3 tools/embed-firmware.py --verify "$<" "$@"
+
 ifeq ($(GARNET_EMBED_FW),1)
 $(FW_C_SRCS): $(FW_GEN)/fw_%.c: $(EMBED_STAMP) tools/embed-firmware.py | $(FW_GEN)
 	@base="$*"; \
