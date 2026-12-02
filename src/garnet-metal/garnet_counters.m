@@ -63,7 +63,7 @@ _Static_assert(sizeof(MTLVertexAmplificationViewMapping) == sizeof(rdna4amp_mapp
 #define RDNA4_COUNTER_INTERNAL_PROTO
 #endif
 
-static NSError *rdna4_counter_err(MTLCounterSampleBufferError code, NSString *msg) {
+GARNET_INTERNAL NSError *rdna4_counter_err(MTLCounterSampleBufferError code, NSString *msg) {
     return [NSError errorWithDomain:MTLCounterErrorDomain
                                code:code
                            userInfo:@{ NSLocalizedDescriptionKey: msg ?: @"counter sample buffer error" }];

@@ -26,6 +26,49 @@
     return self;
 }
 
+- (instancetype)initWithCommandBuffer:(RDNA4CommandBuffer *)cb dispatchType:(MTLDispatchType)dispatchType {
+    (void)dispatchType;
+    return [self initWithCB:cb];
+}
+
+- (void)rdna4OwnResource:(id)object kind:(uint32_t)kind fragment:(BOOL)fragment index:(NSUInteger)index {
+    (void)kind; (void)fragment; (void)index;
+    if (object) [_cb rdna4Retain:object];
+}
+
+- (void)rdna4SnapshotResources {}
+- (void)rdna4ResetComputeCache { _set0Dirty = YES; }
+
+- (void)rdna4SetV4DirectArguments:(const rdna4mtl4_arguments *)args {
+    if (!args) return;
+    for (uint32_t i = 0; i < args->buffers && i < GM_STAGE_MAX_BUFS; ++i) {
+        rdna4mtl4_binding bnd = {0};
+        if (rdna4mtl4_argument_read(args, RDNA4MTL4_ADDRESS, i, &bnd) && bnd.value != 0ull &&
+            (bnd.kind == RDNA4MTL4_ADDRESS || bnd.kind == RDNA4MTL4_ADDRESS_STRIDED || bnd.kind == RDNA4MTL4_BUFFER_RESOURCE)) {
+            _slots.bufs[i].gpu_va = bnd.value;
+            _slots.bufs[i].offset = 0ull;
+            _slots.buf_mask |= (1u << i);
+            _set0Dirty = YES;
+        }
+    }
+    for (uint32_t i = 0; i < args->textures && i < GM_STAGE_MAX_TEXS; ++i) {
+        rdna4mtl4_binding bnd = {0};
+        if (rdna4mtl4_argument_read(args, RDNA4MTL4_TEXTURE, i, &bnd) &&
+            bnd.kind == RDNA4MTL4_TEXTURE && bnd.value != 0ull) {
+            RDNA4Texture *t = rdna4_v4_lookup_texture(bnd.value, _dev);
+            if (t) [self setTexture:(id<MTLTexture>)t atIndex:i];
+        }
+    }
+    for (uint32_t i = 0; i < args->samplers && i < GM_STAGE_MAX_SAMPS; ++i) {
+        rdna4mtl4_binding bnd = {0};
+        if (rdna4mtl4_argument_read(args, RDNA4MTL4_SAMPLER, i, &bnd) &&
+            bnd.kind == RDNA4MTL4_SAMPLER && bnd.value != 0ull) {
+            RDNA4SamplerState *s = rdna4_v4_lookup_sampler(bnd.value, _dev);
+            if (s) [self setSamplerState:(id<MTLSamplerState>)s atIndex:i];
+        }
+    }
+}
+
 - (id)device { return _dev; }
 
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)pso {
@@ -214,7 +257,7 @@
     [_cb rdna4Retain:ib];
     [_cb rdna4TouchManaged:ib];
     uint32_t l[3] = { (uint32_t)(local.width ?: 1), (uint32_t)(local.height ?: 1), (uint32_t)(local.depth ?: 1) };
-    VkPipeline pipe = [_pso rdna4V4PipelineForLocal:l multiRegion:0u];
+    VkPipeline pipe = [_pso rdna4V4PipelineForLocal:l multiRegion:NO tgLengths:_tgMemLen tgCount:32u];
     if (pipe != VK_NULL_HANDLE && RDNA4R.coreDev.vk.cmd_bind_pipeline) {
         RDNA4R.coreDev.vk.cmd_bind_pipeline(_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     }
@@ -240,7 +283,7 @@
 }
 
 - (void)waitForFence:(id<MTLFence>)fence {
-    if ([fence isKindOfClass:RDNA4Fence.class]) (void)rdna4_fence_take((RDNA4Fence *)fence);
+    if ([fence isKindOfClass:RDNA4Fence.class]) (void)rdna4_mtl_fence_take((RDNA4Fence *)fence);
 }
 
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
@@ -312,6 +355,11 @@
     _dev = cb ? [cb device] : nil;
     if (cb && [cb rdna4EnsureRecording]) _cmd = [cb vk];
     return self;
+}
+
+- (instancetype)initWithCommandBuffer:(RDNA4CommandBuffer *)cb blit:(BOOL)blit {
+    (void)blit;
+    return [self initWithCB:cb];
 }
 
 - (id)device { return _dev; }
@@ -648,7 +696,7 @@
 }
 
 - (void)waitForFence:(id<MTLFence>)fence {
-    if ([fence isKindOfClass:RDNA4Fence.class]) (void)rdna4_fence_take((RDNA4Fence *)fence);
+    if ([fence isKindOfClass:RDNA4Fence.class]) (void)rdna4_mtl_fence_take((RDNA4Fence *)fence);
 }
 
 - (void)pushDebugGroup:(NSString *)string { (void)string; }

@@ -5,6 +5,7 @@
  * lookup/store with APFS mtime touch throttling, and dynamic-library/VFT linkage.
  */
 #include "garnet_metal_internal.h"
+#include "garnet_pipelines_internal.h"
 #include "garnet_shaders_internal.h"
 #include <dlfcn.h>
 #include <time.h>
@@ -67,15 +68,31 @@ GARNET_INTERNAL BOOL rdna4x_sandboxed(void) {
     return (appContainer && appContainer[0]) ? YES : NO;
 }
 
+GARNET_INTERNAL BOOL rdna4x_stage2_link_collect(id linkedFns, id preloadedLibs,
+                                                NSArray<NSDictionary *> **depsOut,
+                                                NSArray<NSDictionary *> **visOut,
+                                                NSArray<NSDictionary *> **libsOut,
+                                                NSString **whyOut) {
+    (void)linkedFns; (void)preloadedLibs;
+    if (depsOut) *depsOut = @[];
+    if (visOut) *visOut = @[];
+    if (libsOut) *libsOut = @[];
+    if (whyOut) *whyOut = nil;
+    return YES;
+}
+
 GARNET_INTERNAL NSString *rdna4x_xlib_path(void) {
     const char *envPath = garnet_getenv("GARNET_XLATE_LIB", NULL);
     if (envPath && envPath[0]) return [NSString stringWithUTF8String:envPath];
     NSBundle *b = [NSBundle bundleForClass:GarnetDevice.class];
-    NSString *p = [b.privateFrameworksPath stringByAppendingPathComponent:@GM_XLATE_V4_LIB_NAME];
-    return p ?: @GM_XLATE_V4_LIB_NAME;
+    NSString *rp = b.resourcePath ? [b.resourcePath stringByAppendingPathComponent:@GM_XLATE_V4_LIB_NAME] : nil;
+    if (rp.length && access(rp.fileSystemRepresentation, R_OK) == 0) return rp;
+    NSString *fp = b.privateFrameworksPath ? [b.privateFrameworksPath stringByAppendingPathComponent:@GM_XLATE_V4_LIB_NAME] : nil;
+    if (fp.length && access(fp.fileSystemRepresentation, R_OK) == 0) return fp;
+    return rp ?: (fp ?: @GM_XLATE_V4_LIB_NAME);
 }
 
-GARNET_INTERNAL BOOL rdna4x_v4_ensure_xlib(NSError **err) {
+GARNET_INTERNAL const rdna4x_v4_xlib *rdna4x_v4_ensure_xlib(NSError **err) {
     pthread_mutex_lock(&g_xlibMu);
     if (!g_xlib.dl) {
         NSString *p = rdna4x_xlib_path();
@@ -92,15 +109,18 @@ GARNET_INTERNAL BOOL rdna4x_v4_ensure_xlib(NSError **err) {
     }
     BOOL ok = (g_xlib.dl != NULL && g_xlib.translate_stage != NULL && g_xlib.freep != NULL);
     pthread_mutex_unlock(&g_xlibMu);
-    if (!ok) rdna4x_translation_error(err, @"libgarnetxlate.dylib unavailable");
-    return ok;
+    if (!ok) {
+        rdna4x_translation_error(err, @"libgarnetxlate.dylib unavailable");
+        return NULL;
+    }
+    return &g_xlib;
 }
 
 GARNET_INTERNAL BOOL rdna4x_active(void) {
-    return rdna4x_v4_ensure_xlib(NULL);
+    return rdna4x_v4_ensure_xlib(NULL) != NULL;
 }
 
-GARNET_INTERNAL uint64_t rdna4_v4_device_profile(void) {
+GARNET_INTERNAL rdna4x_v4_device_profile_t rdna4_v4_device_profile(void) {
     uint64_t f = RDNA4X_V4_FEAT_BUFFER_DEVICE_ADDRESS |
                  RDNA4X_V4_FEAT_SHADER_INT64 |
                  RDNA4X_V4_FEAT_SUBGROUP_SIZE_CONTROL;
@@ -110,7 +130,13 @@ GARNET_INTERNAL uint64_t rdna4_v4_device_profile(void) {
     if (RDNA4R.coreDev.feats.garnet_swmmac) f |= RDNA4X_V4_FEAT_GARNET_SWMMAC;
     if (RDNA4R.meshShader) f |= RDNA4X_V4_FEAT_MESH_SHADER;
     if (RDNA4R.accelStruct) f |= RDNA4X_V4_FEAT_ACCEL_STRUCT;
-    return f;
+    rdna4x_v4_device_profile_t prof;
+    memset(&prof, 0, sizeof(prof));
+    prof.struct_size = (uint32_t)sizeof(prof);
+    prof.version = RDNA4X_V4_ABI_VERSION;
+    prof.api_version = RDNA4R.vkApiVersion ? RDNA4R.vkApiVersion : VK_API_VERSION_1_3;
+    prof.feature_flags = f;
+    return prof;
 }
 
 GARNET_INTERNAL uint64_t rdna4_v4_rt_option_flags(id<MTLFunction> fn) {
@@ -129,7 +155,7 @@ GARNET_INTERNAL BOOL rdna4x_v4_profile_fingerprint(uint8_t out32[32]) {
     char buf[128];
     int n = snprintf(buf, sizeof(buf), "%s-v%u-w%u-%016llx",
                      GM_XLATE_V4_KEY_TAG, RDNA4X_V4_ABI_VERSION, RDNA4X_V4_WMMA_VERSION,
-                     (unsigned long long)rdna4_v4_device_profile());
+                     (unsigned long long)rdna4_v4_device_profile().feature_flags);
     gm_sha256_ctx_t ctx;
     gm_sha256_init(&ctx);
     gm_sha256_update(&ctx, buf, n > 0 ? (size_t)n : 0u);
@@ -333,12 +359,7 @@ static BOOL rdna4x_v4_translate_worker(NSData *air, NSString *entry, NSString *s
         linkedArr[i].air_len = b.length;
     }
 
-    rdna4x_v4_device_profile_t prof;
-    memset(&prof, 0, sizeof(prof));
-    prof.struct_size = (uint32_t)sizeof(prof);
-    prof.version = RDNA4X_V4_ABI_VERSION;
-    prof.api_version = RDNA4R.vkApiVersion ? RDNA4R.vkApiVersion : VK_API_VERSION_1_3;
-    prof.feature_flags = rdna4_v4_device_profile();
+    rdna4x_v4_device_profile_t prof = rdna4_v4_device_profile();
 
     rdna4x_v4_compile_options_t copts;
     memset(&copts, 0, sizeof(copts));

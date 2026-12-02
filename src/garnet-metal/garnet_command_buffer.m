@@ -9,6 +9,7 @@
 #include "garnet_metal_internal.h"
 #include "garnet_commands_internal.h"
 #include "garnet_pipelines_internal.h"
+#include "garnet_rt_internal.h"
 #include <IOSurface/IOSurface.h>
 
 GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t, BOOL forceSync) {
@@ -186,7 +187,7 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
     (void)rdna4_rt_fill_stage_prim_table;
 }
 
-- (BOOL)rdna4Bytes:(const void *)bytes length:(NSUInteger)len buffer:(RDNA4Buffer **)bufOut offset:(NSUInteger *)offOut {
+- (BOOL)rdna4Bytes:(const void *)bytes length:(NSUInteger)len buffer:(RDNA4Buffer * __strong *)bufOut offset:(NSUInteger *)offOut {
     if (bufOut) *bufOut = nil;
     if (offOut) *offOut = 0;
     if (!bytes || !len || !_dev) return NO;
@@ -564,6 +565,171 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
 - (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)desc {
     (void)desc;
     return [self blitCommandEncoder];
+}
+
+- (instancetype)initWithMetal4Device:(id)dev command:(VkCommandBuffer)cmd {
+    self = [super init];
+    if (!self) return nil;
+    _dev = dev;
+    _vk = cmd;
+    _recording = (cmd != VK_NULL_HANDLE);
+    _retained = [NSMutableArray array];
+    _iow = [NSMutableSet set];
+    _scheduledHandlers = [NSMutableArray array];
+    _completedHandlers = [NSMutableArray array];
+    _presentDrawables = [NSMutableArray array];
+    _pendingEventSignals = [NSMutableArray array];
+    _pendingEventWaits = [NSMutableArray array];
+    _pendingSyncDemote = [NSMutableArray array];
+    _deferredFbs = [NSMutableArray array];
+    _deferredRps = [NSMutableArray array];
+    _deferredQueryPools = [NSMutableArray array];
+    _residencySnaps = [NSMutableArray array];
+    pthread_mutex_init(&_retireMu, NULL);
+    return self;
+}
+
+- (VkCommandBuffer)rdna4TrackedVK { return _vk; }
+- (NSError *)rdna4Error { return _encErr; }
+- (void)rdna4RetainEncoded:(id)obj { if (obj) [_retained addObject:obj]; }
+- (void)rdna4RetainArgument:(id)obj { if (obj) [_retained addObject:obj]; }
+- (void)rdna4UseHeap:(id)heap { if (heap) { [_retained addObject:heap]; [self rdna4MarkIndirectAddressing]; } }
+- (void)rdna4UpdateFence:(id<MTLFence>)fence {
+    if ([fence isKindOfClass:RDNA4Fence.class]) {
+        atomic_store_explicit(&((RDNA4Fence *)fence)->_serial, _core.cb_id ?: 1ull, memory_order_release);
+    }
+}
+- (void)rdna4WaitForFence:(id<MTLFence>)fence {
+    if ([fence isKindOfClass:RDNA4Fence.class]) (void)rdna4_mtl_fence_take((RDNA4Fence *)fence);
+}
+- (BOOL)rdna4HasArgumentWrites { return _argumentTable != nil; }
+- (void)rdna4ArgumentCheckpoint {}
+- (void)rdna4ArgumentWriteRanges:(id)buf ranges:(NSArray<NSValue *> *)ranges candidates:(NSSet *)cands {
+    (void)ranges; (void)cands;
+    if (buf) [self rdna4RetainEncoded:buf];
+}
+- (VkDescriptorSet)rdna4AllocSet:(VkDescriptorSetLayout)l {
+    if (!RDNA4R.ok || l == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    if (_dp == VK_NULL_HANDLE) {
+        VkDescriptorPoolSize sizes[] = {
+            { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512u },
+            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 128u },
+            { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 512u },
+            { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128u },
+            { VK_DESCRIPTOR_TYPE_SAMPLER, 128u },
+            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 128u },
+            { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 64u },
+            { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 64u },
+            { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 32u },
+        };
+        VkDescriptorPoolCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .maxSets = 256u,
+            .poolSizeCount = (uint32_t)(sizeof(sizes) / sizeof(sizes[0])),
+            .pPoolSizes = sizes,
+        };
+        if (vkCreateDescriptorPool(RDNA4R.dev, &ci, NULL, &_dp) != VK_SUCCESS) return VK_NULL_HANDLE;
+    }
+    VkDescriptorSetAllocateInfo ai = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = _dp,
+        .descriptorSetCount = 1u,
+        .pSetLayouts = &l,
+    };
+    VkDescriptorSet ds = VK_NULL_HANDLE;
+    if (vkAllocateDescriptorSets(RDNA4R.dev, &ai, &ds) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return ds;
+}
+- (void)rdna4CBRead:(id)res { if (res) [self rdna4RetainEncoded:res]; }
+- (BOOL)rdna4IOFirstTouch:(RDNA4Texture *)tex { (void)tex; return NO; }
+- (void)rdna4DispNote:(RDNA4Texture *)tex bits:(uint32_t)bits pso:(id)pso { (void)tex; (void)bits; (void)pso; }
+- (BOOL)rdna4EncodeOrderedHostAction:(BOOL (^)(NSError **))action error:(NSError **)error {
+    if (!action) return YES;
+    return action(error);
+}
+- (BOOL)rdna4NeedsMetal4LinearInit { return NO; }
+- (BOOL)rdna4FinishMetal4RecordingWithLinearInit:(VkCommandBuffer)linearInit { (void)linearInit; return _encErr == nil; }
+- (void)rdna4AttachSharedLogState:(id)logState ringBuffer:(id)ringBuf dictionaries:(NSArray *)dicts {
+    if (logState) [_retained addObject:logState];
+    if (ringBuf) [_retained addObject:ringBuf];
+    if (dicts) [_retained addObject:dicts];
+}
+- (void)rdna4AttachResidencySnapshot:(RDNA4ResidencySnapshot *)snap {
+    if (snap) [_residencySnaps addObject:snap];
+}
+- (void)rdna4CollectMetal4SurfaceIDs:(NSMutableSet *)outIds {
+    if (!outIds) return;
+    for (RDNA4Texture *t in _iow) {
+        if (t->_iosId) [outIds addObject:@(t->_iosId)];
+    }
+}
+- (void)rdna4PublishMetal4Submission:(BOOL)succeeded { (void)succeeded; }
+- (NSArray *)rdna4Metal4FenceUpdates { return @[]; }
+- (NSArray *)rdna4Metal4FenceWaits { return @[]; }
+- (void)rdna4FailMetal4FenceUpdates:(VkResult)fault { (void)fault; }
+- (void)rdna4RetireMetal4Recording { [self rdna4PoolDone]; }
+- (BOOL)rdna4HasResidency { return _residencySnaps.count > 0; }
+- (BOOL)rdna4HasIOTouches { return _iow.count > 0; }
+- (BOOL)rdna4CurrentSegmentIsCompute { return _core.uses_compute_queue ? YES : NO; }
+- (void)rdna4FlushManagedBuffer:(RDNA4Buffer *)buf endPass:(void (^)(void))endPass {
+    if (buf && buf->_hasManaged && [buf rdna4ManagedHasDirty]) {
+        if (endPass) endPass();
+        [self rdna4TouchManaged:buf];
+    }
+}
+- (void)rdna4FlushPendingBarrierForTransferPreserveNative:(BOOL)preserveNative { (void)preserveNative; }
+- (void)rdna4NotePendingBarrier:(uint32_t)dirtyMask { (void)dirtyMask; }
+- (BOOL)rdna4FillSet:(VkDescriptorSet)set bindings:(const RDNA4PB *)pb count:(uint32_t)n state:(const RDNA4StageState *)st stage:(const char *)nm {
+    (void)nm;
+    if (!RDNA4R.ok || set == VK_NULL_HANDLE || !pb || !n || !st) return YES;
+    VkWriteDescriptorSet writes[64];
+    VkDescriptorBufferInfo binfo[64];
+    VkDescriptorImageInfo iinfo[64];
+    uint32_t nw = 0u;
+    for (uint32_t i = 0u; i < n && nw < 64u; ++i) {
+        const RDNA4PB *b = &pb[i];
+        if (b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+            uint32_t slot = b->binding < 31u ? b->binding : 0u;
+            RDNA4Buffer *rb = st->buf[slot].b;
+            RDNA4Buffer *useBuf = rb ?: rdna4_dummy_buffer(_dev);
+            VkBuffer vkb = useBuf ? [useBuf vkBuffer] : VK_NULL_HANDLE;
+            VkDeviceSize off = rb ? (VkDeviceSize)st->buf[slot].off : 0u;
+            VkDeviceSize rng = rb ? VK_WHOLE_SIZE : 256u;
+            binfo[nw] = (VkDescriptorBufferInfo){ .buffer = vkb, .offset = off, .range = rng };
+            writes[nw] = (VkWriteDescriptorSet){
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = set, .dstBinding = b->binding, .descriptorCount = 1u,
+                .descriptorType = b->type, .pBufferInfo = &binfo[nw],
+            };
+            nw++;
+        } else if (b->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || b->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                   b->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+            uint32_t slot = (b->binding >= 32u && b->binding < 160u) ? (b->binding - 32u) : (b->binding < 128u ? b->binding : 0u);
+            RDNA4Texture *rt = st->tex[slot] ?: rdna4_dummy_texture(_dev);
+            VkImageView iv = rt ? [rt vkView] : VK_NULL_HANDLE;
+            VkImageLayout lay = (b->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            iinfo[nw] = (VkDescriptorImageInfo){ .imageView = iv, .imageLayout = lay };
+            writes[nw] = (VkWriteDescriptorSet){
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = set, .dstBinding = b->binding, .descriptorCount = 1u,
+                .descriptorType = b->type, .pImageInfo = &iinfo[nw],
+            };
+            nw++;
+        } else if (b->type == VK_DESCRIPTOR_TYPE_SAMPLER) {
+            uint32_t slot = (b->binding >= 160u && b->binding < 176u) ? (b->binding - 160u) : (b->binding < 16u ? b->binding : 0u);
+            RDNA4SamplerState *rs = st->smp[slot] ?: rdna4_dummy_sampler(_dev);
+            iinfo[nw] = (VkDescriptorImageInfo){ .sampler = rs ? [rs vkSampler] : VK_NULL_HANDLE };
+            writes[nw] = (VkWriteDescriptorSet){
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = set, .dstBinding = b->binding, .descriptorCount = 1u,
+                .descriptorType = b->type, .pImageInfo = &iinfo[nw],
+            };
+            nw++;
+        }
+    }
+    if (nw > 0u) vkUpdateDescriptorSets(RDNA4R.dev, nw, writes, 0u, NULL);
+    return YES;
 }
 
 @end

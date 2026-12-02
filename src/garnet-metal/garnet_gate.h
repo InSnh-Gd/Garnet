@@ -22,6 +22,8 @@ typedef gm_fg_backend_t   rdna4g_fg_backend;
 
 #define RDNA4G_VK14_METAL4       GM_VK14_REQ_METAL4
 #define RDNA4G_VK14_FSR          GM_VK14_REQ_FSR
+#define RDNA4G_VK14_FSR3         GM_VK14_REQ_FSR
+#define RDNA4G_FAMILY_METAL4     5001u
 #define RDNA4G_SYNC_WAIT_APP_MS  15000u
 
 static inline rdna4g_metalfx_mode rdna4g_metalfx_route(int is_ws, const char *backend, const char *fg) {

@@ -106,7 +106,7 @@ GARNET_INTERNAL BOOL rdna4_gpl_prewarm_v4_one(NSString *sha) {
     NSData *json = [NSJSONSerialization dataWithJSONObject:meta options:0 error:NULL];
     if (!json) return NO;
     rdna4x_v4_bind_plan_t plan;
-    if (rdna4x_v4_bind_plan_parse((const char *)json.bytes, json.length, &plan) != 0)
+    if (rdna4x_v4_bind_plan_parse((const char *)json.bytes, json.length, &plan, NULL, 0) != 0)
         return NO;
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -293,12 +293,12 @@ GARNET_INTERNAL void rdna4_gpl_prewarm_start(void) {
             _vbind = [RDNA4ResourceBindings new];
             if (vsMeta) {
                 NSData *jd = [NSJSONSerialization dataWithJSONObject:vsMeta options:0 error:NULL];
-                if (jd) (void)rdna4x_v4_bind_plan_parse((const char *)jd.bytes, jd.length, &_vbind->_plan);
+                if (jd) (void)rdna4x_v4_bind_plan_parse((const char *)jd.bytes, jd.length, &_vbind->_plan, NULL, 0);
             }
             if (fsMeta) {
                 _fbind = [RDNA4ResourceBindings new];
                 NSData *fjd = [NSJSONSerialization dataWithJSONObject:fsMeta options:0 error:NULL];
-                if (fjd) (void)rdna4x_v4_bind_plan_parse((const char *)fjd.bytes, fjd.length, &_fbind->_plan);
+                if (fjd) (void)rdna4x_v4_bind_plan_parse((const char *)fjd.bytes, fjd.length, &_fbind->_plan, NULL, 0);
             }
             rdna4x_v4_bind_plan_t merged = _vbind->_plan;
             if (_fbind) {
@@ -429,7 +429,29 @@ GARNET_INTERNAL void rdna4_gpl_prewarm_start(void) {
 - (id)device { return _dev; }
 - (NSString *)label { return _lbl; }
 - (VkPipeline)vkPipeline { return (VkPipeline)atomic_load_explicit(&_fast.vk_pipeline, memory_order_acquire); }
-- (VkPipelineLayout)vkLayout { return _fast.layout; }
-- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (VkPipelineLayout)vkLayout { return _pl ?: _fast.layout; }
+- (VkPipelineLayout)layout { return _pl ?: _fast.layout; }
+- (VkDescriptorSetLayout)dsl:(uint32_t)stage { return stage < 2u ? _dsl[stage] : VK_NULL_HANDLE; }
+- (void)rdna4FillFast:(gm_render_pso_fast_t *)out { if (out) *out = _fast; }
+- (BOOL)supportIndirectCommandBuffers { return _icb; }
+- (BOOL)rdna4HasFragment { return _hasFrag; }
+- (BOOL)rdna4HasDS { return _dsVk != VK_FORMAT_UNDEFINED; }
+- (BOOL)rdna4HasDepth { return (_dsAsp & VK_IMAGE_ASPECT_DEPTH_BIT) != 0; }
+- (BOOL)rdna4IsRenderFallback { return NO; }
+- (const RDNA4PB *)pbF { return _pbF; }
+- (uint32_t)npbF { return _npbF; }
+- (const RDNA4ArgumentTables *)argumentTables { return &_argumentTables; }
+- (BOOL)fetch { return _fetch; }
+- (uint32_t)fetchMax { return _fetchMax; }
+- (VkFormat)rdna4DSVk { return _dsVk; }
+- (uint32_t)rdna4SampleCount { return _pc.samples ? _pc.samples : 1u; }
+- (BOOL)rdna4IsV4 { return (_vbind != nil || _fbind != nil); }
+- (const rdna4x_v4_bind_plan_t *)rdna4V4Plan { return _vbind ? &_vbind->_plan : (_fbind ? &_fbind->_plan : NULL); }
+- (RDNA4RenderPipelineState *)rdna4Real { return self; }
+- (uint32_t)rdna4DSKey:(const RDNA4DSInfo *)dsi {
+    if (!dsi) return 0u;
+    uint32_t k = (dsi->write ? 1u : 0u) | ((uint32_t)dsi->cmp << 1);
+    return k;
+}
 
 @end

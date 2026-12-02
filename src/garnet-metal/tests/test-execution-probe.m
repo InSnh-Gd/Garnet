@@ -1,19 +1,13 @@
-// Reuse the existing pixel oracles without interposing Metal symbols in MoltenVK.
+// Self-contained GarnetMetal execution probe fixture (zero external mtlprobe dependency).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
 #include <unistd.h>
 
-static id<MTLDevice> executionDevice;
-static id<MTLDevice> executionProbeDevice(void) { return executionDevice; }
-static NSArray<id<MTLDevice>> *executionProbeDevices(void) { return @[ executionDevice ]; }
+#include "garnet_probe_harness.h"
 
-#define MTLCreateSystemDefaultDevice executionProbeDevice
-#define MTLCopyAllDevices executionProbeDevices
-#define main executionProbeMain
-#include "../../tools/native/mtlprobe/mtlprobe.m"
-#undef main
-#undef MTLCopyAllDevices
-#undef MTLCreateSystemDefaultDevice
+static id<MTLDevice> executionDevice;
 
 static int executionProbeFetchBuiltinGuards(BOOL reference) {
     NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
@@ -87,7 +81,7 @@ int main(int argc, char **argv) {
                class_getName([executionDevice class]), reference, argv[2]);
         if (!strcmp(argv[2], "fetch-builtin-guards")) _exit(executionProbeFetchBuiltinGuards(reference));
         argv[1] = argv[0];
-        int result = executionProbeMain(argc - 1, argv + 1);
+        int result = garnet_probe_dispatch(executionDevice, argc - 1, argv + 1);
         printf("PROBE_EXECUTION_EXIT=%d command=%s\n", result, argv[2]);
         // The generic native device has no accelerator teardown state.
         _exit(result);

@@ -1,5 +1,7 @@
 #pragma once
 
+#import "garnet_metal_internal.h"
+#import "garnet_commands_internal.h"
 #import <Metal/MTL4ArgumentTable.h>
 #import <Metal/MTL4CommandBuffer.h>
 #import <Metal/MTL4ComputeCommandEncoder.h>

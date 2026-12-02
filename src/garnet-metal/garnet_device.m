@@ -195,7 +195,7 @@ static BOOL rdna4gl_surface_set_shape(uint64_t conn, const void *region, size_t 
     _caps = rdna4_device_caps();
     _name = [NSString stringWithUTF8String:_caps.name];
     pthread_mutex_init(&_mslMu, NULL);
-    garnet_msl_cache_init(&_mslCache);
+    garnet_msl_cache_init(&_mslCache, 0u, NULL, NULL, NULL);
 
     /* Key msl-cache on stable PCI (vendorID, deviceID, revisionID) + live kern.osversion
      * instead of boot-ephemeral registryID so MSL caches survive reboot cleanly. */
@@ -462,9 +462,7 @@ static BOOL rdna4gl_surface_set_shape(uint64_t conn, const void *region, size_t 
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)err {
     const uint64_t computeDeadline = rdna4_is_ws() ? (rdna4_now() + UINT64_C(2000000000)) : UINT64_MAX;
-    NSData *spv = nil;
-    NSDictionary *meta = nil;
-    (void)rdna4x_translate_fn_with_samples_out(fn, "kernel", computeDeadline, &spv, &meta, err);
+    (void)rdna4x_translate_fn_with_samples_out(fn, "kernel", computeDeadline, NULL, NULL, err);
     MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
     d.computeFunction = fn;
     return [self newComputePipelineStateWithDescriptor:d options:0 reflection:NULL error:err];
@@ -507,6 +505,14 @@ static BOOL rdna4gl_surface_set_shape(uint64_t conn, const void *region, size_t 
         id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:d options:options reflection:&refl error:&err];
         if (handler) handler(pso, refl, err);
     });
+}
+
+- (rdna4dc_caps)rdna4MemoryCaps {
+    return rdna4_device_caps();
+}
+
+- (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
+    return rdna4_rt_device_sizes(self, descriptor);
 }
 
 @end

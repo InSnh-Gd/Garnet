@@ -5,6 +5,7 @@
  * Shared/Managed heaps strictly to cached GTT (never global WC ReBAR CPU reads).
  */
 #include "garnet_metal_internal.h"
+#include "garnet_resources_internal.h"
 #include "garnet_heap_backing.h"
 
 @implementation RDNA4HeapBacking
@@ -24,7 +25,26 @@
 - (void)rdna4MarkDetached { _detached = YES; }
 - (BOOL)rdna4Detached { return _detached; }
 
+- (instancetype)initWithBuffer:(VkBuffer)buf image:(VkImage)img view:(VkImageView)view {
+    self = [super init];
+    if (self) {
+        _handleOpen = YES;
+        _buf = buf;
+        _img = img;
+        _view = view;
+    }
+    return self;
+}
+
+- (void)destroyHandles {
+    if (!RDNA4R.ok) return;
+    if (_view != VK_NULL_HANDLE) { vkDestroyImageView(RDNA4R.dev, _view, NULL); _view = VK_NULL_HANDLE; }
+    if (_img != VK_NULL_HANDLE) { vkDestroyImage(RDNA4R.dev, _img, NULL); _img = VK_NULL_HANDLE; }
+    if (_buf != VK_NULL_HANDLE) { vkDestroyBuffer(RDNA4R.dev, _buf, NULL); _buf = VK_NULL_HANDLE; }
+}
+
 - (void)dealloc {
+    [self destroyHandles];
     if (_mem.mem != VK_NULL_HANDLE) rdna4_mem_free(&_mem);
 }
 
@@ -46,7 +66,7 @@
     _cm = desc.cpuCacheMode;
     _hz = desc.hazardTrackingMode;
     _type = desc.type;
-    _lbl = [desc.label copy];
+    _lbl = nil;
     _members = [NSHashTable weakObjectsHashTable];
     _purgeState = GM_PURGEABLE_NON_VOLATILE;
     gm_heap_alloc_init(&_alloc, (uint64_t)_size);

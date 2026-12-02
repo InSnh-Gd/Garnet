@@ -24,6 +24,9 @@
 #ifndef RDNA4_RELEASE
 #define RDNA4_RELEASE 0
 #endif
+#ifndef RDNA4_BINARY_ARCHIVE_IMPL_INC
+#define RDNA4_BINARY_ARCHIVE_IMPL_INC 1
+#endif
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -41,7 +44,121 @@
 #import <objc/message.h>
 #endif
 
+#ifndef VK_NO_PROTOTYPES
+#define VK_NO_PROTOTYPES 1
+#endif
 #include <vulkan/vulkan.h>
+
+/* Vulkan ICD function pointers resolved dynamically from libvulkan_radeon.dylib
+ * when GarnetDevice opens the RADV instance/device (no direct ICD global imports). */
+#define GARNET_VK_PROC_LIST(X) \
+    X(vkGetDeviceProcAddr) \
+    X(vkGetPhysicalDeviceProperties) \
+    X(vkGetPhysicalDeviceFormatProperties) \
+    X(vkGetPhysicalDeviceImageFormatProperties) \
+    X(vkDeviceWaitIdle) \
+    X(vkQueueSubmit) \
+    X(vkQueueWaitIdle) \
+    X(vkQueueBindSparse) \
+    X(vkAllocateMemory) \
+    X(vkFreeMemory) \
+    X(vkMapMemory) \
+    X(vkUnmapMemory) \
+    X(vkFlushMappedMemoryRanges) \
+    X(vkInvalidateMappedMemoryRanges) \
+    X(vkCreateBuffer) \
+    X(vkDestroyBuffer) \
+    X(vkBindBufferMemory) \
+    X(vkGetBufferMemoryRequirements) \
+    X(vkGetBufferMemoryRequirements2) \
+    X(vkGetBufferDeviceAddress) \
+    X(vkCreateImage) \
+    X(vkDestroyImage) \
+    X(vkBindImageMemory) \
+    X(vkGetImageMemoryRequirements) \
+    X(vkGetImageMemoryRequirements2) \
+    X(vkCreateImageView) \
+    X(vkDestroyImageView) \
+    X(vkCreateSampler) \
+    X(vkDestroySampler) \
+    X(vkCreateShaderModule) \
+    X(vkDestroyShaderModule) \
+    X(vkCreatePipelineCache) \
+    X(vkDestroyPipelineCache) \
+    X(vkGetPipelineCacheData) \
+    X(vkMergePipelineCaches) \
+    X(vkCreateDescriptorSetLayout) \
+    X(vkDestroyDescriptorSetLayout) \
+    X(vkGetDescriptorSetLayoutSupport) \
+    X(vkCreatePipelineLayout) \
+    X(vkDestroyPipelineLayout) \
+    X(vkCreateRenderPass) \
+    X(vkDestroyRenderPass) \
+    X(vkCreateFramebuffer) \
+    X(vkDestroyFramebuffer) \
+    X(vkCreateGraphicsPipelines) \
+    X(vkCreateComputePipelines) \
+    X(vkDestroyPipeline) \
+    X(vkCreateDescriptorPool) \
+    X(vkDestroyDescriptorPool) \
+    X(vkAllocateDescriptorSets) \
+    X(vkUpdateDescriptorSets) \
+    X(vkCreateCommandPool) \
+    X(vkDestroyCommandPool) \
+    X(vkResetCommandPool) \
+    X(vkAllocateCommandBuffers) \
+    X(vkFreeCommandBuffers) \
+    X(vkResetCommandBuffer) \
+    X(vkBeginCommandBuffer) \
+    X(vkEndCommandBuffer) \
+    X(vkCreateFence) \
+    X(vkDestroyFence) \
+    X(vkWaitForFences) \
+    X(vkResetFences) \
+    X(vkGetFenceStatus) \
+    X(vkCreateSemaphore) \
+    X(vkDestroySemaphore) \
+    X(vkWaitSemaphores) \
+    X(vkSignalSemaphore) \
+    X(vkGetSemaphoreCounterValue) \
+    X(vkCreateQueryPool) \
+    X(vkDestroyQueryPool) \
+    X(vkGetQueryPoolResults) \
+    X(vkCmdBindPipeline) \
+    X(vkCmdBindDescriptorSets) \
+    X(vkCmdPushConstants) \
+    X(vkCmdPipelineBarrier) \
+    X(vkCmdCopyBuffer) \
+    X(vkCmdCopyImage) \
+    X(vkCmdCopyBufferToImage) \
+    X(vkCmdCopyImageToBuffer) \
+    X(vkCmdFillBuffer) \
+    X(vkCmdBlitImage) \
+    X(vkCmdBeginRenderPass) \
+    X(vkCmdEndRenderPass) \
+    X(vkCmdSetViewport) \
+    X(vkCmdSetScissor) \
+    X(vkCmdSetDepthBias) \
+    X(vkCmdSetStencilCompareMask) \
+    X(vkCmdSetStencilWriteMask) \
+    X(vkCmdSetStencilReference) \
+    X(vkCmdSetBlendConstants) \
+    X(vkCmdBindVertexBuffers) \
+    X(vkCmdBindIndexBuffer) \
+    X(vkCmdDraw) \
+    X(vkCmdDrawIndexed) \
+    X(vkCmdDrawIndirect) \
+    X(vkCmdDrawIndexedIndirect) \
+    X(vkCmdDispatch) \
+    X(vkCmdDispatchIndirect) \
+    X(vkCmdResetQueryPool) \
+    X(vkCmdBeginQuery) \
+    X(vkCmdEndQuery) \
+    X(vkCmdCopyQueryPoolResults)
+
+#define GARNET_DECL_VK_PROC(name) GARNET_INTERNAL_EXTERN PFN_##name name;
+GARNET_VK_PROC_LIST(GARNET_DECL_VK_PROC)
+#undef GARNET_DECL_VK_PROC
 
 #include "core/gm_common.h"
 #include "core/gm_gate_policy.h"
@@ -84,13 +201,52 @@
 #include "garnet_scanabi.h"
 #include "garnet_msl_cache.h"
 #include "garnet_census.h"
+#include "garnet_residency_set.h"
+#include "garnet_spvrefl.h"
+#include "garnet_argument_capacity.h"
+#include "garnet_null_shape.h"
+#include "garnet_fencewait.h"
+#include "garnet_res_complete.h"
+#include "garnet_tessellation.h"
+#include "garnet_dgc_pure.h"
+#include "garnet_icb_abi.h"
+#include "garnet_workgroup_spec.h"
+#include "garnet_mps_wmma.h"
+#include "garnet_xlate.h"
+#include "garnet_radv_v021_pure.h"
+#include "garnet_rt_sbt.h"
+#include "garnet_rt_runtime.h"
+#include "garnet_dynlib_vft.h"
 
-/* Shared logging macro (quiet in release builds). */
+/* Shared logging macros (verbose logs quiet in release builds; errors always logged). */
 #if RDNA4_RELEASE
 #define RDNA4LOG(...) ((void)0)
 #else
 #define RDNA4LOG(...) rdna4_verbose_log(__VA_ARGS__)
 #endif
+#define RDNA4LOGR(...) RDNA4LOG(__VA_ARGS__)
+#define RDNA4LOG_WARN(...) RDNA4LOG(__VA_ARGS__)
+#define RDNA4LOG_ERR(...) rdna4_verbose_log(__VA_ARGS__)
+#define RDNA4_ONCE(...) do { \
+    static _Atomic int _rdna4_once_flag = 0; \
+    if (!atomic_exchange_explicit(&_rdna4_once_flag, 1, memory_order_relaxed)) { \
+        RDNA4LOG(__VA_ARGS__); \
+    } \
+} while (0)
+
+#define RDNA4_OPT_NOZERO ((MTLResourceOptions)(1u << 24))
+#define RDNA4_PIPELINE_OPT_FAIL_ON_ARCHIVE_MISS ((NSUInteger)(1u << 2))
+#define RDNA4_ARGUMENT_NULL_IMAGES 48u
+#ifndef RDNA4X_MAX_SPV
+#define RDNA4X_MAX_SPV GM_XLATE_MAX_SPV
+#endif
+
+/* Unrecognized-selector diagnostic hook for Metal protocol classes. */
+#define RDNA4_DNR(cls) \
+    - (void)doesNotRecognizeSelector:(SEL)sel { \
+        RDNA4LOG("%s: unrecognized selector -%s", #cls, sel_getName(sel)); \
+        [super doesNotRecognizeSelector:sel]; \
+    }
 
 /* Shared resource ivars macro used by native Metal 3/4/RT/VFT resource subclasses. */
 #define RDNA4_RES_IVARS \
@@ -101,13 +257,17 @@
     NSUInteger _hpPhysSize; \
     uint64_t _hpId; \
     uint64_t _hpLease; \
-    id _hpBlk; \
+    uint64_t _hpBlk; \
     BOOL _hpDedicated; \
+    BOOL _hpAl; \
     BOOL _aliasable; \
     NSUInteger _purgeState; \
-    uint64_t _resUid;
+    uint64_t _resUid; \
+    _Atomic uint64_t _uid;
 
-#define RDNA4_RESOURCE_SPI \
+#define RDNA4_HEAP_RETIRE do { _hpAl = YES; _aliasable = YES; } while (0)
+
+#define RDNA4_RESOURCE_SPI_CUSTOM_UID(uidExpr) \
     - (id)heap { return _hpHeap; } \
     - (NSUInteger)heapOffset { return _hpOff; } \
     - (BOOL)isAliasable { return _aliasable; } \
@@ -134,7 +294,10 @@
     - (int)responsibleProcess { return 0; } \
     - (void)setResponsibleProcess:(int)p { (void)p; } \
     - (NSUInteger)unfilteredResourceOptions { return 0; } \
-    - (uint64_t)uniqueIdentifier { return _resUid; }
+    - (uint64_t)uniqueIdentifier { return (uidExpr); } \
+    - (MTLResourceID)gpuResourceID API_AVAILABLE(macos(13.0)) { return (MTLResourceID){ ._impl = (uidExpr) }; }
+
+#define RDNA4_RESOURCE_SPI RDNA4_RESOURCE_SPI_CUSTOM_UID(rdna4_resource_uid(&_uid))
 
 /* Compact memory allocation handle bridged to gm_mem_alloc_t. */
 typedef struct {
@@ -205,7 +368,7 @@ typedef struct {
     unsigned vulkan14Paths;
     BOOL asyncComputeOn;
     BOOL bufferAddress;
-    uint32_t descriptorLimits;
+    VkPhysicalDeviceVulkan12Properties descriptorLimits;
     uint32_t maxPerSetDescriptors;
     BOOL pushDescExt;
     uint32_t maxPushDesc;
@@ -250,7 +413,7 @@ typedef struct {
     uint32_t dgcMaxStride;
     uint32_t dgcMaxTokenOffset;
     uint32_t dgcMaxTokens;
-    BOOL calibratedTimestamps;
+    PFN_vkGetCalibratedTimestampsKHR calibratedTimestamps;
     BOOL timestampComputeAndGraphics;
     float timestampPeriod;
     uint32_t timestampValidBits;
@@ -282,7 +445,7 @@ typedef struct {
     PFN_vkCreateRayTracingPipelinesKHR createTracePipeline;
     PFN_vkGetRayTracingShaderGroupHandlesKHR traceGroupHandles;
     VkPhysicalDeviceRayTracingPipelinePropertiesKHR traceProperties;
-    uint32_t traceLimits;
+    VkPhysicalDeviceLimits traceLimits;
 
     PFN_vkCmdExecuteGeneratedCommandsEXT vkCmdExecuteGeneratedCommandsEXT;
     PFN_vkCmdPreprocessGeneratedCommandsEXT vkCmdPreprocessGeneratedCommandsEXT;
@@ -305,15 +468,68 @@ typedef struct {
     char                  radvUuid8[16];
 } RDNA4RuntimeFacade;
 
+/* Per-stage Vulkan descriptor binding record populated from SPIR-V reflection. */
+typedef struct {
+    uint32_t binding;
+    VkDescriptorType type;
+    uint32_t count;
+    uint8_t addressTable;
+    uint8_t stageResourceMetadata;
+    uint8_t nullShapeAccess[RDNA4NS_MAX_SHAPES];
+    uint16_t nullShapeCount;
+    uint32_t nullShapeRemap[RDNA4NS_MAX_SHAPES];
+} RDNA4PB;
+
+/* Pipeline-wide GPU argument table state shared across render/compute/mesh pipelines. */
+typedef struct {
+    VkDescriptorSetLayout dsl[3];
+    uint32_t capacity[3];
+    BOOL variable[3];
+    BOOL active;
+    BOOL imageQueries;
+    BOOL comparisonSamplers;
+    BOOL samplerCoordinates;
+    BOOL tokenTableSeen;
+    BOOL tokenTableNormalized;
+    uint64_t nullImages;
+    BOOL shapeRegistry;
+    BOOL abi10;
+    BOOL texel[2];
+    uint32_t texelComponents[2];
+    BOOL dynamicTexel[2];
+    BOOL texelVariable[2];
+    uint32_t texelCapacity[2];
+    BOOL imageTable[3];
+    uint32_t tableStages[3];
+    uint32_t texelStages[2];
+    rdna4ns_registry nullShapes;
+    rdna4_argument_descriptor_usage ordinaryUsage;
+    uint32_t fragmentColorAttachments;
+    BOOL descriptorBudgetReady;
+} RDNA4ArgumentTables;
+
+/* Context for bounded-slice Vulkan fence waits (garnet_fencewait.h). */
+typedef struct {
+    VkFence fence;
+    uint64_t cbid;
+    uint64_t t1;
+} rdna4_fence_wait_ctx;
+
+GARNET_INTERNAL_EXTERN int rdna4_fence_wait_slice(void *ctx, uint64_t sliceNs);
+GARNET_INTERNAL_EXTERN void rdna4_fence_wait_pending(void *ctx, int slices);
+
 GARNET_INTERNAL_EXTERN RDNA4RuntimeFacade RDNA4R;
 GARNET_INTERNAL_EXTERN RDNA4PoolFacade RDNA4P;
-GARNET_INTERNAL_EXTERN RDNA4PoolFacade RDNA4PB;
 
 GARNET_INTERNAL_EXTERN _Atomic uint64_t rdna4_alloc_total;
 GARNET_INTERNAL_EXTERN _Atomic uint64_t rdna4_vram_alloc_total;
+GARNET_INTERNAL_EXTERN _Atomic uint64_t rdna4_heap_reserved;
+GARNET_INTERNAL_EXTERN _Atomic uint64_t rdna4_pipes_new;
 GARNET_INTERNAL_EXTERN _Atomic int      rdna4_submit_fault;
+GARNET_INTERNAL_EXTERN garnet_res_waiter_t RDNA4ResWait;
 GARNET_INTERNAL_EXTERN PFN_vkCmdSetSampleLocationsEXT rdna4_vkCmdSetSampleLocationsEXT;
 GARNET_INTERNAL_EXTERN struct rdna4t1_global T1;
+GARNET_INTERNAL_EXTERN BOOL rdna4_heap_reserve_capacity(uint64_t bytes, uint64_t budget);
 
 /* Core runtime helpers (GARNET_INTERNAL_EXTERN). */
 GARNET_INTERNAL_EXTERN const char *garnet_getenv(const char *primary, const char *fallback);
@@ -328,7 +544,7 @@ GARNET_INTERNAL_EXTERN uint64_t rdna4_resource_uid(_Atomic uint64_t *slot);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_managed_any_dirty_count(void);
 GARNET_INTERNAL_EXTERN void rdna4_verbose_log(const char *fmt, ...);
 GARNET_INTERNAL_EXTERN int  rdna4_find_mem(uint32_t bits, VkMemoryPropertyFlags req);
-GARNET_INTERNAL_EXTERN void rdna4_requirements2(VkBuffer buf, VkImage img,
+GARNET_INTERNAL_EXTERN BOOL rdna4_requirements2(VkBuffer buf, VkImage img,
                                                 VkMemoryRequirements *mrOut,
                                                 BOOL *prefersDed, BOOL *requiresDed,
                                                 BOOL isImage);
@@ -358,6 +574,39 @@ static inline int rdna4pc_over_cap(size_t bytes, size_t cap) {
     return (cap > 0u && bytes > cap) ? 1 : 0;
 }
 
+static inline int rdna4pc_vk_header_ok(const void *data, size_t len,
+                                       const uint8_t uuid[16],
+                                       uint32_t vendor_id, uint32_t device_id) {
+    if (!data || len < 32u || !uuid) return 0;
+    const uint8_t *b = (const uint8_t *)data;
+    uint32_t hdr_size = 0, hdr_ver = 0, vid = 0, did = 0;
+    memcpy(&hdr_size, b + 0, 4);
+    memcpy(&hdr_ver,  b + 4, 4);
+    memcpy(&vid,      b + 8, 4);
+    memcpy(&did,      b + 12, 4);
+    if (hdr_size < 32u || hdr_ver != 1u || vid != vendor_id || did != device_id) return 0;
+    return memcmp(b + 16, uuid, 16) == 0 ? 1 : 0;
+}
+
+/* Depth/stencil dynamic snapshot shared across render/mesh/ICB/DGC encoders. */
+typedef struct {
+    uint32_t fail;
+    uint32_t dfail;
+    uint32_t pass;
+    uint32_t cmp;
+} RDNA4StencilFace;
+
+typedef struct {
+    BOOL write;
+    uint32_t cmp;
+    uint32_t fRead;
+    uint32_t bRead;
+    uint32_t fWrite;
+    uint32_t bWrite;
+    RDNA4StencilFace f;
+    RDNA4StencilFace b;
+} RDNA4DSInfo;
+
 static inline void rdna4pc_derive_key_v3(uint32_t vendor_id, uint32_t device_id,
                                          const uint8_t *uuid, size_t uuid_len,
                                          char *out, size_t out_cap) {
@@ -373,6 +622,46 @@ static inline void rdna4pc_derive_key_v3(uint32_t vendor_id, uint32_t device_id,
 }
 
 #ifdef __OBJC__
+/* Apple Metal framework runtime base classes (pure forward ABI declarations). */
+@interface _MTLObjectWithLabel : NSObject
+@property (copy) NSString *label;
+@end
+
+@interface _MTLResource : _MTLObjectWithLabel
+@end
+
+@interface _MTLHeap : _MTLObjectWithLabel
+@end
+
+@interface _MTLCommandQueue : _MTLObjectWithLabel
+- (instancetype)initWithDevice:(id<MTLDevice>)device;
+- (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(id)descriptor;
+@end
+
+@interface _MTLCommandBuffer : _MTLObjectWithLabel
+- (instancetype)initWithQueue:(id)queue retainedReferences:(BOOL)retainedReferences;
+@end
+
+@interface _MTLCommandEncoder : _MTLObjectWithLabel
+- (instancetype)initWithCommandBuffer:(id)commandBuffer;
+- (void)endEncoding;
+@end
+
+@interface _MTLRenderPipelineState : NSObject
+@end
+
+@interface _MTLDevice : NSObject
+- (id<MTLLibrary>)newLibraryWithSource:(NSString *)source
+                               options:(MTLCompileOptions *)options
+                                 error:(NSError **)error;
+- (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url
+                              error:(NSError **)error;
+@end
+
+@interface MTLIOAccelDevice : _MTLDevice
+- (instancetype)initWithAcceleratorPort:(unsigned int)port;
+@end
+
 @class GarnetDevice;
 @class RDNA4Buffer;
 @class RDNA4Texture;
@@ -404,15 +693,16 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_number_u64(CFTypeRef value, uint64_t *out);
 
 /* Resource & sync cross-TU helpers. */
 GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_mtl4_lookup_buffer(id dev, uint64_t gpuAddr, uint64_t reqBytes, VkDeviceSize *outOff);
-GARNET_INTERNAL_EXTERN id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t reqBytes, VkDeviceSize *outOff);
+GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_mtl4_tensor_matrix_range(RDNA4Buffer *descriptor, NSUInteger type, uint64_t *address, uint64_t *size);
 GARNET_INTERNAL_EXTERN RDNA4Texture *rdna4_v4_lookup_texture(uint64_t resId, id dev);
 GARNET_INTERNAL_EXTERN RDNA4SamplerState *rdna4_v4_lookup_sampler(uint64_t resId, id dev);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *tex);
-GARNET_INTERNAL_EXTERN void rdna4_v4_texture_release(RDNA4Texture *tex);
+GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_texture_release(RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_register_sampler_state(RDNA4SamplerState *smp, uint64_t token);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_sampler_storage_resource_id(RDNA4SamplerStorage *st);
 GARNET_INTERNAL_EXTERN void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler samp);
-GARNET_INTERNAL_EXTERN uint64_t rdna4_fence_take(RDNA4Fence *f);
+GARNET_INTERNAL_EXTERN VkResult rdna4_fence_take(VkFence *out);
+GARNET_INTERNAL_EXTERN uint64_t rdna4_mtl_fence_take(RDNA4Fence *f);
 GARNET_INTERNAL_EXTERN void rdna4_fence_give(VkFence f);
 GARNET_INTERNAL_EXTERN BOOL rdna4_fence_wait_serial(uint64_t serial, uint64_t timeoutNs);
 GARNET_INTERNAL_EXTERN BOOL rdna4_event_is_shared(id ev);
@@ -422,6 +712,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_event_failed(id ev, uint64_t val);
 GARNET_INTERNAL_EXTERN void rdna4_event_fail_signals(NSArray *unsignaled);
 GARNET_INTERNAL_EXTERN void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImageLayout layout);
 GARNET_INTERNAL_EXTERN void rdna4_tex_to_compute(VkCommandBuffer cmd, RDNA4Texture *tex, VkImageLayout layout);
+GARNET_INTERNAL_EXTERN MTLAccelerationStructureSizes rdna4_rt_device_sizes(id dev, MTLAccelerationStructureDescriptor *descriptor);
 GARNET_INTERNAL_EXTERN VkImageLayout rdna4_use_layout(RDNA4Texture *tex, VkImageLayout wanted);
 GARNET_INTERNAL_EXTERN BOOL rdna4_is_identity_map(const VkComponentMapping *cm);
 GARNET_INTERNAL_EXTERN VkComponentMapping rdna4_view_map(const RDNA4Fmt *f, MTLTextureSwizzleChannels swz);
@@ -440,19 +731,45 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_region_ok(RDNA4Texture *tex, MTLRegion r, NSUI
 GARNET_INTERNAL_EXTERN void rdna4_argument_note_dirty_range(id buffer, NSRange range);
 
 typedef struct {
+    uint32_t kind;
+    uint32_t layers;
+    uint32_t layersIvar;
+    uint32_t samples;
+    uint32_t viewType;
+} rdna4td_plan_t;
+
+typedef struct {
     VkImageCreateInfo create;
     const RDNA4Fmt *fmt;
+    rdna4td_plan_t td;
+    BOOL canRT;
+    BOOL isDS;
+    BOOL wantSt;
+    BOOL is1D;
+    BOOL arr1D;
+    BOOL is3D;
+    NSUInteger levels;
+    NSUInteger depth;
+    NSUInteger samples;
+    VkImageAspectFlags aspects;
 } RDNA4HeapImagePlan;
+typedef RDNA4HeapImagePlan rdna4_heap_image_plan;
 GARNET_INTERNAL_EXTERN BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL forHeap,
                                                        RDNA4HeapImagePlan *plan, NSError **err);
 
 /* Shader translation cross-TU helpers (implemented in garnet_shaders.m). */
 GARNET_INTERNAL_EXTERN BOOL rdna4x_active(void);
-GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_device_profile(void);
+GARNET_INTERNAL_EXTERN rdna4x_v4_device_profile_t rdna4_v4_device_profile(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_v4_profile_fingerprint(uint8_t out32[32]);
 GARNET_INTERNAL_EXTERN NSString *rdna4x_v4_user_dir(void);
-GARNET_INTERNAL_EXTERN BOOL rdna4x_v4_ensure_xlib(NSError **err);
+GARNET_INTERNAL_EXTERN NSArray<NSString *> *rdna4_spv_dirs(void);
+GARNET_INTERNAL_EXTERN const rdna4x_v4_xlib *rdna4x_v4_ensure_xlib(NSError **err);
+GARNET_INTERNAL_EXTERN void rdna4hs_register(id target, NSArray<NSString *> *shas, BOOL isCompute,
+                                             NSString *label, BOOL (^rebuild)(id target));
 GARNET_INTERNAL_EXTERN int rdna4x_run_on_worker_stack(void *(*fn)(void *), void *arg);
+GARNET_INTERNAL_EXTERN BOOL rdna4x_translate_fn_with_samples_out(id<MTLFunction> fn, const char *stageKind,
+                                                                  uint64_t deadlineNs, NSData **spvOut,
+                                                                  NSDictionary **metaOut, NSError **err);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_translate_fn_with_error(id<MTLFunction> fn, const char *role,
                                                            uint64_t deadlineNs, NSError **err);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_v4_translate_render_pair(id descriptor,
@@ -489,9 +806,13 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     NSUInteger _sm;
     NSUInteger _cm;
     NSUInteger _hz;
+    MTLResourceOptions _opts;
+    BOOL _noacct;
     VkBuffer _buf;
+    VkBuffer _vkbuf;
     RDNA4Mem _mem;
     VkDeviceAddress _va;
+    VkDeviceAddress _gpuAddress;
     void *_ptr;
     void *_origHostPtr;
     BOOL _hostReadOnly;
@@ -510,6 +831,21 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
                           heap:(RDNA4Heap *)heap placementOffset:(NSUInteger)offset;
 - (id)device;
 - (NSUInteger)length;
+- (NSUInteger)allocatedSize;
+- (MTLStorageMode)storageMode;
+- (MTLCPUCacheMode)cpuCacheMode;
+- (MTLHazardTrackingMode)hazardTrackingMode;
+- (MTLResourceOptions)resourceOptions;
+- (id)heap;
+- (NSUInteger)heapOffset;
+- (BOOL)isAliasable;
+- (void)makeAliasable;
+- (BOOL)rdna4ResourceAliasable;
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)st;
+- (int)setOwnerWithIdentity:(uint32_t)o;
+- (BOOL)isComplete;
+- (BOOL)isWriteComplete;
+- (void)waitUntilComplete;
 - (instancetype)initWithDevice:(id)dev length:(NSUInteger)len options:(MTLResourceOptions)opts error:(NSError **)err;
 - (void *)contents;
 - (uint64_t)gpuAddress;
@@ -519,6 +855,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
 - (uint32_t)rdna4BackingGen;
 - (BOOL)rdna4HostReadOnly;
 - (BOOL)rdna4ManagedDual;
+- (BOOL)rdna4ManagedHasDirty;
 - (void)didModifyRange:(NSRange)range;
 - (void)rdna4NotePreEncodeWrite:(BOOL)isWrite optimalTex:(BOOL)isOptTex;
 @end
@@ -529,7 +866,25 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     NSString *_lbl;
     MTLTextureType _tt;
     MTLPixelFormat _pf;
+    const RDNA4Fmt *_fmt;
     NSUInteger _w, _h, _d, _mips, _arr, _samples, _usage, _sm;
+    MTLTextureSwizzleChannels _swz;
+    MTLResourceOptions _opts;
+    BOOL _is1D;
+    BOOL _arr1D;
+    BOOL _is3D;
+    uint32_t _layers;
+    uint32_t _tdk;
+    NSUInteger _levels;
+    NSUInteger _depth;
+    VkImageAspectFlags _aspects;
+    VkImageCreateFlags _imageFlags;
+    VkImageUsageFlags _vkUsage;
+    BOOL _hasStorageUsage;
+    BOOL _viewSwz;
+    _Atomic uint32_t _v4HeapIdx;
+    _Atomic uint32_t _v4LevelBase;
+    NSMutableDictionary *_lvViews;
     VkImage _img;
     VkImageView _view;
     VkImageLayout _layout;
@@ -542,6 +897,8 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     BOOL _hostReadOnly;
     BOOL _isView;
     BOOL _framebufferOnly;
+    BOOL _lastWriterWasGfxAttachment;
+    BOOL _dispImgOnly;
     NSUInteger _parentLevel;
     NSUInteger _parentSlice;
     NSUInteger _bufOff;
@@ -558,6 +915,10 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d heap:(RDNA4Heap *)heap error:(NSError **)err;
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d heap:(RDNA4Heap *)heap
                placementOffset:(NSUInteger)offset error:(NSError **)err;
+- (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d
+                     iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
+- (instancetype)initWithBuffer:(RDNA4Buffer *)buf descriptor:(MTLTextureDescriptor *)d
+                        offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bpr;
 - (id)device;
 - (MTLTextureType)textureType;
 - (MTLPixelFormat)pixelFormat;
@@ -568,11 +929,39 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
 - (NSUInteger)arrayLength;
 - (NSUInteger)sampleCount;
 - (MTLTextureUsage)usage;
+- (MTLStorageMode)storageMode;
+- (NSUInteger)bufferOffset;
+- (NSUInteger)bufferBytesPerRow;
 - (VkImage)vkImage;
 - (VkImageView)vkView;
 - (BOOL)rdna4IsIOS;
 - (BOOL)rdna4IOSLinear;
 - (BOOL)rdna4HostReadOnly;
+- (BOOL)rdna4IsDS;
+- (BOOL)rdna4IsUInt;
+- (BOOL)rdna4IsSInt;
+- (BOOL)rdna4IsTexel;
+- (BOOL)rdna4TexelWritable;
+- (RDNA4Buffer *)rdna4TexelBuffer;
+- (NSUInteger)rdna4Samples;
+- (NSUInteger)rdna4Layers;
+- (BOOL)isCompressed;
+- (NSUInteger)bytesPerPixel;
+- (VkImageAspectFlags)rdna4CopyAspect;
+- (void *)rdna4IBase;
+- (NSUInteger)rdna4IOSBytesPerRow;
+- (NSUInteger)rdna4MipLevel:(NSUInteger)l;
+- (NSUInteger)rdna4Slice:(NSUInteger)s;
+- (VkImageLayout)layout;
+- (void)rdna4SetLastWriterWasGfxAttachment:(BOOL)v;
+- (BOOL)rdna4IsDisp;
+- (BOOL)rdna4DispImgOnly;
+- (VkBufferView)rdna4TexelView;
+- (IOSurfaceRef)rdna4UCSurface;
+- (VkImageAspectFlags)rdna4Aspects;
+- (BOOL)rdna4LastWriterWasGfxAttachment;
+- (BOOL)rdna4BufLinear;
+- (BOOL)rdna4IsWritableUsage;
 @end
 
 @interface RDNA4Heap : _MTLHeap {
@@ -591,6 +980,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     RDNA4HeapBacking *_hb;
     NSUInteger _purgeState;
 }
+- (instancetype)initWithDevice:(id)dev descriptor:(MTLHeapDescriptor *)desc;
 - (id)device;
 - (NSUInteger)size;
 - (NSUInteger)usedSize;
@@ -599,6 +989,25 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
 - (MTLHeapType)type;
 - (void)rdna4TrackResource:(id)resource;
 - (void)rdna4EvictRetiredBlocksLocked;
+- (NSArray *)rdna4LiveResources;
+- (BOOL)rdna4Block:(uint64_t)block offset:(NSUInteger)off size:(NSUInteger)sz aliases:(id)other;
+- (void)rdna4CloseBackingHandle:(uint64_t)block;
+- (void)rdna4AbandonBacking:(uint64_t)lease;
+- (void)rdna4Free:(uint64_t)allocId;
+- (BOOL)rdna4ReserveRequirements:(VkMemoryRequirements)mr offset:(NSUInteger *)offOut id:(uint64_t *)idOut;
+- (BOOL)rdna4AcquireBackingForBuffer:(VkBuffer)buf image:(VkImage)img requirements:(VkMemoryRequirements)mr
+                           dedicated:(BOOL)dedicated hostImport:(BOOL)hostImport
+                                 mem:(VkDeviceMemory *)memOut offset:(uint64_t *)offOut
+                                 map:(uint8_t **)mapOut block:(uint64_t *)blockOut
+                               lease:(uint64_t *)leaseOut rangeSize:(uint64_t *)rangeOut error:(NSError **)err;
+- (BOOL)rdna4AcquirePlacementBackingForBuffer:(VkBuffer)buf image:(VkImage)img requirements:(VkMemoryRequirements)mr
+                                       offset:(NSUInteger)offset hostImport:(BOOL)hostImport
+                            requiresDedicated:(BOOL)requiresDedicated
+                                          mem:(VkDeviceMemory *)memOut offset:(uint64_t *)offOut
+                                          map:(uint8_t **)mapOut block:(uint64_t *)blockOut
+                                        lease:(uint64_t *)leaseOut rangeSize:(uint64_t *)rangeOut error:(NSError **)err;
+- (BOOL)rdna4BindSucceeded:(uint64_t)block lease:(uint64_t)lease owner:(id)owner;
+- (void)rdna4DetachBacking:(id)backing block:(uint64_t)block lease:(uint64_t)lease;
 @end
 
 @interface RDNA4HeapBacking : NSObject {
@@ -606,7 +1015,12 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     BOOL _handleOpen;
     BOOL _detached;
     RDNA4Mem _mem;
+    VkBuffer _buf;
+    VkImage _img;
+    VkImageView _view;
 }
+- (instancetype)initWithBuffer:(VkBuffer)buf image:(VkImage)img view:(VkImageView)view;
+- (void)destroyHandles;
 @end
 
 @interface RDNA4SamplerState : NSObject {
@@ -616,10 +1030,20 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     VkSampler _smp;
     gm_sampler_key_t _key;
     uint64_t _v4ResId;
+    RDNA4SamplerStorage *_storage;
 }
+- (instancetype)initWithDevice:(id)dev descriptor:(MTLSamplerDescriptor *)d;
 - (VkSampler)vkSampler;
 - (uint64_t)rdna4ResourceId;
+- (id)rdna4ArgumentIdentity;
+- (BOOL)rdna4PixelCoordinates;
+- (VkSampler)rdna4SamplerComparison:(BOOL)cmp normalizedCoordinates:(BOOL)norm error:(NSError **)err;
+- (VkSampler)rdna4SamplerComparison:(BOOL)cmp error:(NSError **)err;
+- (RDNA4SamplerState *)rdna4Binding:(NSError **)err;
+- (RDNA4SamplerState *)rdna4BindingWithLODMinClamp:(float)a lodMaxClamp:(float)b error:(NSError **)err;
 @end
+
+typedef RDNA4SamplerState RDNA4SamplerBinding;
 
 @interface RDNA4DepthStencilState : NSObject {
 @public
@@ -627,6 +1051,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     NSString *_lbl;
     gm_depth_stencil_state_t _state;
 }
+- (instancetype)initWithDevice:(id)dev descriptor:(MTLDepthStencilDescriptor *)d;
 - (const gm_depth_stencil_state_t *)rdna4State;
 @end
 
@@ -636,6 +1061,8 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     NSString *_lbl;
     _Atomic uint64_t _serial;
 }
+- (instancetype)initWithDevice:(id)dev;
+- (RDNA4FenceCheckpoint *)rdna4WaitCheckpoint;
 @end
 
 @interface RDNA4FenceCheckpoint : NSObject {
@@ -643,8 +1070,17 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     uint64_t _serial;
     BOOL _ready;
     BOOL _failed;
+    _Atomic int state;
+    _Atomic int fault;
 }
 @end
+
+enum {
+    RDNA4FenceCheckpointPending = 0,
+    RDNA4FenceCheckpointReady = 1,
+    RDNA4FenceCheckpointSignaled = 1,
+    RDNA4FenceCheckpointFailed = 2,
+};
 
 @interface RDNA4ResidencySnapshot : NSObject {
 @public
@@ -667,7 +1103,9 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     NSMutableDictionary<NSNumber *, id> *_committedObjs;
     RDNA4ResidencySnapshot *_snapshot;
 }
+- (instancetype)initWithDevice:(id)dev descriptor:(MTLResidencySetDescriptor *)desc error:(NSError **)err;
 - (RDNA4ResidencySnapshot *)rdna4Snapshot;
+- (RDNA4ResidencySnapshot *)rdna4CommittedSnapshot;
 @end
 
 @interface GarnetDevice : MTLIOAccelDevice {
@@ -683,13 +1121,11 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     char _mslCacheDir[GM_XLATE_PATH_MAX];
 }
 + (instancetype)sharedGarnetDevice;
+- (rdna4dc_caps)rdna4MemoryCaps;
+- (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor;
 @end
 #define RDNA4_COMPUTE_ICB_ENABLED 1
-
-@interface RDNA4ComputePipelineState (RDNA4ComputeICBInternal)
-- (BOOL)rdna4PrepareICBGPUVariant:(NSError **)err;
-- (uint64_t)rdna4ICBToken;
-@end
+@protocol RDNA4ComputeICBInternal;
 
 #endif /* __OBJC__ */
 

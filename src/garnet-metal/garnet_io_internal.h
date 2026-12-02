@@ -2,7 +2,23 @@
 #ifndef GARNET_IO_INTERNAL_H
 #define GARNET_IO_INTERNAL_H
 
+#ifdef __OBJC__
+#import "garnet_metal_internal.h"
+#endif
+
 #include "garnet_io_queue.h"
+
+typedef NS_ENUM(NSUInteger, RDNA4IOCommandKind) {
+    RDNA4IOCMD_LOAD_BYTES = 0,
+    RDNA4IOCMD_LOAD_BUFFER,
+    RDNA4IOCMD_LOAD_TEXTURE,
+    RDNA4IOCMD_COPY_STATUS,
+    RDNA4IOCMD_BARRIER,
+    RDNA4IOCMD_WAIT_EVENT,
+    RDNA4IOCMD_SIGNAL_EVENT,
+};
+
+@class RDNA4IOCommandBuffer;
 
 @interface RDNA4IOFileHandle : NSObject {
     id _dev;

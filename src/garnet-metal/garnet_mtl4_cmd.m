@@ -1,5 +1,7 @@
 #ifdef GARNET_METAL_MODULAR_BUILD
 #include "garnet_metal_internal.h"
+#include "garnet_commands_internal.h"
+#include "garnet_logstate.h"
 #endif
 
 #if __has_include(<Metal/MTL4ArgumentTable.h>)

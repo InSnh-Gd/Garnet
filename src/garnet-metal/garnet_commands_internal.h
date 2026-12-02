@@ -7,14 +7,63 @@
 
 #include "garnet_metal_internal.h"
 #include "garnet_counters.h"
+#include "garnet_argument_scan.h"
+#include "garnet_mtl4_pure.h"
 
 #ifdef __OBJC__
+
+typedef struct {
+    __unsafe_unretained RDNA4Buffer *b;
+    VkBuffer buf;
+    VkBuffer vkBuf;
+    uint64_t off;
+    uint64_t len;
+    uint64_t va;
+    uint32_t gen;
+    BOOL     ro;
+} RDNA4BufSlot;
+
+typedef struct {
+    RDNA4BufSlot buf[31];
+    uint32_t     bufMask;
+    uint32_t     roBufMask;
+    __unsafe_unretained RDNA4Texture *tex[128];
+    uint64_t     texMaskLo;
+    uint64_t     texMaskHi;
+    __unsafe_unretained RDNA4SamplerState *smp[16];
+    uint32_t     smpMask;
+    const rdna4_argument_scan_reflection_plan *scanPlan;
+} RDNA4StageState;
+
+enum {
+    RDNA4_RESOURCE_PIPELINE = 0u,
+    RDNA4_RESOURCE_BUFFER   = 1u,
+    RDNA4_RESOURCE_TEXTURE  = 2u,
+    RDNA4_RESOURCE_SAMPLER  = 3u,
+    RDNA4_RESOURCE_ACCEL    = 7u,
+};
+
+typedef struct {
+    const RDNA4StageState *state;
+    rdna4_as_work *works;
+    size_t count;
+} RDNA4ArgumentScanStage;
+
+typedef struct {
+    RDNA4ArgumentScanStage *stages;
+    size_t count;
+} RDNA4ArgumentScanPrepared;
+
+#define GARNET_DRAW_DIRTY_ALL 0xFFFFFFFFu
 
 @interface RDNA4CommandSegment : NSObject {
 @public
     VkCommandBuffer _vk;
     BOOL _isCompute;
     uint32_t _workMask;
+    BOOL ended;
+    NSMutableSet *argumentRefs;
+    NSMutableArray *argumentPools;
 }
 @end
 
@@ -78,15 +127,61 @@
     NSMutableArray<NSValue *> *_deferredQueryPools;
     NSMutableArray<RDNA4ResidencySnapshot *> *_residencySnaps;
     BOOL _scheduleAfterPublish;
+    RDNA4CommandSegment *_curSegment;
+    NSSet *_bufferAddressResources;
+    RDNA4Buffer *_argumentTable;
+    NSUInteger _argumentTableOffset;
+    NSUInteger _argumentTableBytes;
+    VkDescriptorSet _argumentSets[3];
+    uint32_t _argumentTokenCounts[3];
+    VkDescriptorPool _dp;
 }
+- (instancetype)initWithQueue:(RDNA4CommandQueue *)q;
+- (instancetype)initWithMetal4Device:(id)dev command:(VkCommandBuffer)cmd;
 - (id)device;
 - (VkCommandBuffer)vk;
+- (VkCommandBuffer)rdna4TrackedVK;
 - (BOOL)rdna4EnsureRecording;
 - (void)rdna4DeferFramebuffer:(VkFramebuffer)fb renderPass:(VkRenderPass)rp;
 - (void)rdna4DeferQueryPool:(VkQueryPool)qp;
-- (void)rdna4Fail:(NSError *)err;
+- (void)rdna4Fail:(id)err;
+- (NSError *)rdna4Error;
 - (void)rdna4Retain:(id)obj;
-- (BOOL)rdna4Bytes:(const void *)bytes length:(NSUInteger)len buffer:(RDNA4Buffer **)bufOut offset:(NSUInteger *)offOut;
+- (void)rdna4RetainEncoded:(id)obj;
+- (void)rdna4RetainArgument:(id)obj;
+- (void)rdna4UseResource:(id)resource usage:(MTLResourceUsage)usage;
+- (void)rdna4UseHeap:(id)heap;
+- (void)rdna4UpdateFence:(id<MTLFence>)fence;
+- (void)rdna4WaitForFence:(id<MTLFence>)fence;
+- (BOOL)rdna4HasArgumentWrites;
+- (void)rdna4ArgumentCheckpoint;
+- (void)rdna4ArgumentWriteRanges:(id)buf ranges:(NSArray<NSValue *> *)ranges candidates:(NSSet *)cands;
+- (VkDescriptorSet)rdna4AllocSet:(VkDescriptorSetLayout)l;
+- (void)rdna4CBRead:(id)res;
+- (BOOL)rdna4IOFirstTouch:(RDNA4Texture *)tex;
+- (void)rdna4DispNote:(RDNA4Texture *)tex bits:(uint32_t)bits pso:(id)pso;
+- (BOOL)rdna4EncodeOrderedHostAction:(BOOL (^)(NSError **))action error:(NSError **)error;
+- (BOOL)rdna4NeedsMetal4LinearInit;
+- (BOOL)rdna4FinishMetal4RecordingWithLinearInit:(VkCommandBuffer)linearInit;
+- (void)rdna4AttachSharedLogState:(id)logState ringBuffer:(id)ringBuf dictionaries:(NSArray *)dicts;
+- (void)rdna4AttachResidencySnapshot:(RDNA4ResidencySnapshot *)snap;
+- (void)rdna4CollectMetal4SurfaceIDs:(NSMutableSet *)outIds;
+- (void)rdna4PublishMetal4Submission:(BOOL)succeeded;
+- (NSArray *)rdna4Metal4FenceUpdates;
+- (NSArray *)rdna4Metal4FenceWaits;
+- (void)rdna4FailMetal4FenceUpdates:(VkResult)fault;
+- (void)rdna4RetireMetal4Recording;
+- (BOOL)rdna4HasResidency;
+- (BOOL)rdna4HasIOTouches;
+- (BOOL)rdna4CurrentSegmentIsCompute;
+- (void)rdna4FlushManagedBuffer:(RDNA4Buffer *)buf endPass:(void (^)(void))endPass;
+- (void)rdna4FlushPendingBarrierForTransferPreserveNative:(BOOL)preserveNative;
+- (void)rdna4NotePendingBarrier:(uint32_t)dirtyMask;
+- (BOOL)rdna4PrepareArguments:(const RDNA4ArgumentTables *)tables resources:(NSSet *)resources writable:(NSSet *)writable scan:(const RDNA4ArgumentScanPrepared *)scan textures:(void (^)(RDNA4Texture *, VkImageLayout, BOOL))prepare;
+- (void)rdna4BindArguments:(const RDNA4ArgumentTables *)tables point:(VkPipelineBindPoint)point layout:(VkPipelineLayout)layout;
+- (void)rdna4CopyArgumentSets:(VkDescriptorSet [3])outSets;
+- (BOOL)rdna4FillSet:(VkDescriptorSet)set bindings:(const RDNA4PB *)pb count:(uint32_t)n state:(const RDNA4StageState *)st stage:(const char *)nm;
+- (BOOL)rdna4Bytes:(const void *)bytes length:(NSUInteger)len buffer:(RDNA4Buffer * __strong *)bufOut offset:(NSUInteger *)offOut;
 - (void)rdna4IOWritten:(RDNA4Texture *)t;
 - (void)rdna4FlushEventWrites:(VkCommandBuffer)cmd;
 - (BOOL)rdna4Finish:(NSError **)err;
@@ -109,6 +204,33 @@
     RDNA4Buffer *_visBuf;
     RDNA4RenderPipelineState *_pso;
     RDNA4DepthStencilState *_dsState;
+    RDNA4DSInfo _dsi;
+    VkFormat _dsVkFmt;
+    uint32_t _encSamples;
+    uint32_t _na;
+    MTLWinding _wind;
+    MTLTriangleFillMode _fillMode;
+    MTLDepthClipMode _depthClipMode;
+    float _tessFactorScale;
+    id _tessFactorBuf;
+    NSUInteger _tessFactorOff;
+    NSUInteger _tessFactorStride;
+    id _roReflection;
+    BOOL _ended;
+    BOOL _dcOn;
+    BOOL _drawDirty;
+    BOOL _hasSamplePos;
+    BOOL _fetch;
+    BOOL _cleanFastOk;
+    uint32_t _vbDirtyMask;
+    uint32_t _nvp;
+    uint32_t _nsr;
+    MTLViewport _extraVps[16];
+    MTLScissorRect _extraSrs[16];
+    BOOL _ampHasMappings;
+    rdna4amp_mapping _ampMappings[RDNA4AMP_MAX_SUPPORTED_COUNT];
+    NSMutableSet *_argumentResources;
+    NSMutableSet *_argumentWritable;
     gm_draw_cache_t _dc;
     gm_stage_slots_t _vslots;
     gm_stage_slots_t _fslots;
@@ -124,11 +246,30 @@
     BOOL _depthClamp;
     uint32_t _rtW;
     uint32_t _rtH;
+    uint32_t _w;
+    uint32_t _h;
     uint32_t _rtLayers;
     uint32_t _dynDirty;
     BOOL _hostWriteDropped;
     BOOL _inPass;
+    gm_render_pso_fast_t _psoFast;
+    uint32_t _samplePosCount;
+    MTLSamplePosition _samplePos[8];
 }
+- (instancetype)initWithCB:(RDNA4CommandBuffer *)cb descriptor:(MTLRenderPassDescriptor *)d;
+- (instancetype)initWithCommandBuffer:(RDNA4CommandBuffer *)cb descriptor:(MTLRenderPassDescriptor *)d;
+- (void)rdna4SetV4DirectArguments:(const rdna4mtl4_arguments *)args fragment:(BOOL)fragment;
+- (void)rdna4EndPass;
+- (void)rdna4BeginPass;
+- (void)rdna4SyncResourceSegment;
+- (void)rdna4SnapshotResources;
+- (void)rdna4OccDraw;
+- (void)rdna4Need:(RDNA4Texture *)t layout:(VkImageLayout)l;
+- (void)rdna4NeedTex:(RDNA4Texture *)t layout:(VkImageLayout)l writable:(BOOL)writable;
+- (void)rdna4OwnResource:(id)object kind:(uint32_t)kind fragment:(BOOL)fragment index:(NSUInteger)index;
+- (void)setTessellationFactorBuffer:(id)b offset:(NSUInteger)off instanceStride:(NSUInteger)st;
+- (void)drawPatches:(NSUInteger)cp patchStart:(NSUInteger)ps patchCount:(NSUInteger)pc patchIndexBuffer:(id)pib patchIndexBufferOffset:(NSUInteger)pio instanceCount:(NSUInteger)ic baseInstance:(NSUInteger)bi;
+- (void)drawIndexedPatches:(NSUInteger)cp patchStart:(NSUInteger)ps patchCount:(NSUInteger)pc patchIndexBuffer:(id)pib patchIndexBufferOffset:(NSUInteger)pio controlPointIndexBuffer:(id)cpib controlPointIndexBufferOffset:(NSUInteger)cpio instanceCount:(NSUInteger)ic baseInstance:(NSUInteger)bi;
 @end
 
 @interface RDNA4ComputeEncoder : _MTLCommandEncoder {
@@ -137,11 +278,26 @@
     id _dev;
     VkCommandBuffer _cmd;
     gm_stage_slots_t _slots;
+    RDNA4StageState _st;
+    id _roReflection;
     RDNA4ComputePipelineState *_pso;
     uint32_t _local[3];
     uint32_t _tgMemLen[32];
+    NSUInteger _tgMemLengths[32];
+    NSUInteger _threadgroupBytes;
+    MTLRegion _stageInRegion;
+    BOOL _hasStageInRegion;
+    NSMutableSet *_argumentResources;
+    NSMutableSet *_argumentWritable;
     BOOL _set0Dirty;
 }
+- (instancetype)initWithCB:(RDNA4CommandBuffer *)cb;
+- (instancetype)initWithCommandBuffer:(RDNA4CommandBuffer *)cb dispatchType:(MTLDispatchType)dispatchType;
+- (void)rdna4SnapshotResources;
+- (void)rdna4OwnResource:(id)object kind:(uint32_t)kind fragment:(BOOL)fragment index:(NSUInteger)index;
+- (void)rdna4ICBComputeBarrier;
+- (void)rdna4SetV4DirectArguments:(const rdna4mtl4_arguments *)args;
+- (void)rdna4ResetComputeCache;
 @end
 
 @interface RDNA4BlitEncoder : _MTLCommandEncoder {
@@ -150,10 +306,50 @@
     id _dev;
     VkCommandBuffer _cmd;
     BOOL _hasDirtyManagedSync;
+    BOOL _ended;
 }
+- (instancetype)initWithCB:(RDNA4CommandBuffer *)cb;
+- (instancetype)initWithCommandBuffer:(RDNA4CommandBuffer *)cb blit:(BOOL)blit;
 @end
 
-/* Segment flag for coalesced pre-transfer Managed VRAM->GTT synchronization barriers. */
+@interface RDNA4Counter : NSObject {
+@public
+    NSString *_name;
+}
+- (instancetype)initWithName:(NSString *)name;
+@end
+
+@interface RDNA4CounterSet : NSObject {
+@public
+    NSString *_name;
+    NSArray<id<MTLCounter>> *_counters;
+}
+- (instancetype)initTimestampSet;
+@end
+
+@interface RDNA4CounterSampleBuffer : NSObject {
+@public
+    id _dev;
+    NSString *_lbl;
+    VkQueryPool _qp;
+    rdna4cnt_pool_state _state;
+    pthread_mutex_t _mu;
+    BOOL _muInit;
+}
+- (instancetype)initWithDevice:(id)dev
+                    descriptor:(MTLCounterSampleBufferDescriptor *)d
+                         error:(NSError **)err;
+- (MTLStorageMode)rdna4StorageMode;
+- (BOOL)rdna4SampleOnCommandBuffer:(RDNA4CommandBuffer *)cb
+                   vkCommandBuffer:(VkCommandBuffer)cmd
+                       sampleIndex:(NSUInteger)sampleIndex
+                           barrier:(BOOL)barrier
+                        stageFlags:(VkPipelineStageFlagBits)stage
+                               who:(const char *)who;
+@end
+
+/* Segment flags for coalesced barriers. */
+#define GARNET_SEG_DIRTY_TRANSFER     (1u << 2)
 #define GARNET_SEG_DIRTY_MANAGED_SYNC (1u << 6)
 
 /* Cross-TU command/surface/counter entry points. */
@@ -164,7 +360,7 @@ GARNET_INTERNAL_EXTERN id<MTLCounterSampleBuffer> rdna4_device_new_counter_sampl
 GARNET_INTERNAL_EXTERN void rdna4_device_sample_timestamps(MTLTimestamp *cpuOut, MTLTimestamp *gpuOut);
 GARNET_INTERNAL_EXTERN BOOL rdna4_device_supports_counter_sampling(MTLCounterSamplingPoint point);
 GARNET_INTERNAL_EXTERN NSArray *rdna4_mtl4_queue_residency_snapshots(id device);
-GARNET_INTERNAL_EXTERN NSError *rdna4_counter_err(NSInteger code, NSString *msg);
+GARNET_INTERNAL_EXTERN NSError *rdna4_counter_err(MTLCounterSampleBufferError code, NSString *msg);
 
 static inline void gm_emit_dynamic_ds_state(VkCommandBuffer cmd,
                                             uint32_t fRead, uint32_t bRead,

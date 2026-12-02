@@ -7,6 +7,7 @@
 #endif
 #include "garnet_pipelines_internal.h"
 #include "garnet_rt_internal.h"
+#include "garnet_icb_internal.h"
 #include "garnet_argument_epochs.h"
 #define RDNA4S_TRACE(...) ((void)0)
 #include "garnet_stitch_reflection.h"

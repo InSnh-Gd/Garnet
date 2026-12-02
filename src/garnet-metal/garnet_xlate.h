@@ -61,7 +61,7 @@ static inline int rdna4x_select_disk_cache(const char *user_dir, const char *tmp
 static inline uint32_t rdna4x_trim_dir(const char *dir, size_t max_bytes) {
     return gm_xlate_trim_dir(dir, max_bytes, 30ull * 86400ull);
 }
-static inline void rdna4x_hex(const uint8_t *in, size_t n, char *out) {
+static inline void rdna4x_hex(char *out, const uint8_t *in, size_t n) {
     gm_hex_encode(in, n, out);
 }
 

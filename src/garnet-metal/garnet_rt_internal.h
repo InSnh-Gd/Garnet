@@ -3,8 +3,22 @@
 #ifndef GARNET_RT_INTERNAL_H
 #define GARNET_RT_INTERNAL_H
 
+#include "garnet_commands_internal.h"
+#include "garnet_pipelines_internal.h"
 #include "garnet_rt_accel.h"
+#include "garnet_rt_runtime.h"
 #include "garnet_rt_spv_abi.h"
+
+typedef struct {
+    __unsafe_unretained id as[31];
+    __unsafe_unretained id ift[31];
+    uint32_t iftMask;
+} RDNA4RTStageSlots;
+
+GARNET_INTERNAL_EXTERN char rdna4_rt_arg_owners_key;
+GARNET_INTERNAL_EXTERN BOOL rdna4_rt_any_arg_owners(void);
+GARNET_INTERNAL_EXTERN BOOL rdna4_rt_curves_enabled(void);
+GARNET_INTERNAL_EXTERN BOOL rdna4_rt_motion_enabled(void);
 
 @protocol GarnetAccelerationStructureRuntimeInternal <NSObject>
 - (id)device;

@@ -5,7 +5,9 @@
 #ifdef GARNET_METAL_MODULAR_BUILD
 #include "garnet_metal_internal.h"
 #endif
+#import <os/lock.h>
 #include "garnet_arguments_internal.h"
+#include "garnet_shaders_internal.h"
 #include "garnet_rt_internal.h"
 #include "garnet_buffer_registry.h"
 #include "garnet_hotswap.h"
@@ -843,6 +845,8 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     uintptr_t rp = rdna4hs_load(&_realp); if (rp) CFRelease((CFTypeRef)rp);
 }
 RDNA4_DNR(RDNA4ComputePipelineState)
+- (VkPipeline)vkPipeline { return [self pipelineForLocal:_local]; }
+- (VkPipelineLayout)vkLayout { return _pl; }
 - (VkPipelineLayout)layout { return _pl; } - (VkDescriptorSetLayout)dsl { return _dsl; } - (const RDNA4PB *)pb { return _pb; } - (uint32_t)npb { return _npb; }
 - (uint64_t)rdna4ICBToken { return _icbToken; }
 - (BOOL)rdna4ICBAllowFallback { return _icbAllowFallback; }

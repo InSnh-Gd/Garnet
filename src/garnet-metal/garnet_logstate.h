@@ -7,6 +7,7 @@
 #ifdef __OBJC__
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import "garnet_metal_internal.h"
 
 @class RDNA4Buffer;
 

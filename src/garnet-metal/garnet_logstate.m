@@ -6,6 +6,8 @@
 #ifdef GARNET_METAL_MODULAR_BUILD
 #include "garnet_metal_internal.h"
 #endif
+#import <os/log.h>
+#include "garnet_logstate.h"
 
 #if __has_include(<Metal/MTLLogState.h>)
 #import <Metal/MTLLogState.h>

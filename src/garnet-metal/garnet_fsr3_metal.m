@@ -1,15 +1,28 @@
 #include "garnet_metal_internal.h"
+#include "garnet_commands_internal.h"
 #include "garnet_fsr3_metal.h"
+#import <CommonCrypto/CommonDigest.h>
 #include "../garnet-fx/garnet_fx_denoised.h"
 #include "../garnet-fx/garnet_fx_loader.h"
 #include "../garnet-fx/garnet_mlfg.h"
 
 typedef struct { const char *path; const char *sha; } GarnetFSR3Module;
+#if __has_include("garnet_fsr3_manifest.inc")
 #include "garnet_fsr3_manifest.inc"
+#else
+#ifndef GARNET_FSR3_SDK
+#define GARNET_FSR3_SDK "disabled"
+#endif
+#ifndef GARNET_FSR3_DXC
+#define GARNET_FSR3_DXC "none"
+#endif
+static const GarnetFSR3Module garnet_fsr3_modules[] = { { NULL, NULL } };
+#endif
 
 static const GarnetFSR3Module *garnet_fsr3_module(const char *path) {
     for (NSUInteger index = 0; index < sizeof garnet_fsr3_modules / sizeof *garnet_fsr3_modules; ++index)
-        if (!strcmp(garnet_fsr3_modules[index].path, path)) return &garnet_fsr3_modules[index];
+        if (garnet_fsr3_modules[index].path && !strcmp(garnet_fsr3_modules[index].path, path))
+            return &garnet_fsr3_modules[index];
     return NULL;
 }
 
@@ -343,7 +356,7 @@ static VkResult garnet_fsr3_upload(void *context, const void *data, size_t bytes
     state->history = [[RDNA4Fence alloc] initWithDevice:_device];
     if (!state->history) return nil;
     state->reversedDepth = reversedDepth;
-    const garnet_fx_provider_t *provider = garnet_fx_select_provider(_interpolation);
+    const garnet_fx_provider_t *provider = garnet_fx_select_provider(_kind == GarnetFXEffectFrameInterpolator);
     if (provider) {
         garnet_fx_create_fn create = NULL;
         garnet_fx_encode_fn encodeFn = NULL;
@@ -401,7 +414,7 @@ static VkResult garnet_fsr3_upload(void *context, const void *data, size_t bytes
     if (state->assetRoot < 0) return nil;
     const garnet_fx_vk_host_t host = {.instance = RDNA4R.inst, .physical_device = RDNA4R.pd, .device = RDNA4R.dev,
         .get_instance_proc_addr = rdna4_gipa, .get_device_proc_addr = vkGetDeviceProcAddr};
-    const garnet_fsr3_shader_source shaders = {&state->assetRoot, garnet_fsr3_load, rdna4_verbose_log() ? garnet_fsr3_recorded : NULL};
+    const garnet_fsr3_shader_source shaders = {&state->assetRoot, garnet_fsr3_load, getenv("GARNET_VERBOSE") ? garnet_fsr3_recorded : NULL};
     _config.reversed_depth = reversedDepth;
     if (_kind == GarnetFXEffectFrameInterpolator) {
         state->interpolator = garnet_fsr3_framegen_create(&host, &shaders, &_config, RDNA4R.fsrSearchWave, VK_FORMAT_R16G16B16A16_SFLOAT);

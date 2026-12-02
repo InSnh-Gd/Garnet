@@ -100,6 +100,52 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
 - (VkSampler)vkSampler { return _smp; }
 - (uint64_t)rdna4ResourceId { return _storage ? rdna4_v4_sampler_storage_resource_id(_storage) : rdna4_v4_register_sampler_state(self, 0ull); }
 - (MTLResourceID)gpuResourceID { return (MTLResourceID){ ._impl = [self rdna4ResourceId] }; }
+- (id)rdna4ArgumentIdentity { return _storage ?: (id)self; }
+- (BOOL)rdna4PixelCoordinates { return _key.normalized_coords == 0u; }
+
+- (VkSampler)rdna4SamplerComparison:(BOOL)cmp normalizedCoordinates:(BOOL)norm error:(NSError **)err {
+    (void)err;
+    if ((_key.compare_func != 0u) == (cmp ? 1 : 0) &&
+        (_key.normalized_coords != 0u) == (norm ? 1 : 0) && _smp != VK_NULL_HANDLE) {
+        return _smp;
+    }
+    gm_sampler_key_t k = _key;
+    k.normalized_coords = norm ? 1u : 0u;
+    if (cmp && k.compare_func == 0u) k.compare_func = 2u; /* MTLCompareFunctionLess */
+    VkSampler out = VK_NULL_HANDLE;
+    if (RDNA4R.ok && gm_sampler_acquire(&RDNA4R.samplerMgr, &k, &out) == VK_SUCCESS) return out;
+    return _smp;
+}
+
+- (VkSampler)rdna4SamplerComparison:(BOOL)cmp error:(NSError **)err {
+    return [self rdna4SamplerComparison:cmp normalizedCoordinates:(_key.normalized_coords != 0u) error:err];
+}
+
+- (RDNA4SamplerState *)rdna4Binding:(NSError **)err {
+    (void)err;
+    return self;
+}
+
+- (RDNA4SamplerState *)rdna4BindingWithLODMinClamp:(float)a lodMaxClamp:(float)b error:(NSError **)err {
+    if (a == _key.lod_min_clamp && b == _key.lod_max_clamp) return self;
+    RDNA4SamplerState *v = [[RDNA4SamplerState alloc] init];
+    if (!v) {
+        if (err) *err = rdna4_err(70, @"out of memory allocating sampler LOD variant");
+        return nil;
+    }
+    v->_dev = _dev;
+    v->_lbl = _lbl;
+    v->_key = _key;
+    v->_key.lod_min_clamp = a;
+    v->_key.lod_max_clamp = b;
+    if (RDNA4R.ok) {
+        if (gm_sampler_acquire(&RDNA4R.samplerMgr, &v->_key, &v->_smp) != VK_SUCCESS) {
+            if (err) *err = rdna4_err(70, @"failed to create LOD-clamped Vulkan sampler");
+            return nil;
+        }
+    }
+    return v;
+}
 
 @end
 
@@ -168,6 +214,11 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
 - (id)device { return _dev; }
 - (NSString *)label { return _lbl; }
 - (void)setLabel:(NSString *)l { _lbl = [l copy]; }
+- (RDNA4FenceCheckpoint *)rdna4WaitCheckpoint {
+    RDNA4FenceCheckpoint *cp = [RDNA4FenceCheckpoint new];
+    if (cp) cp->_serial = atomic_load_explicit(&_serial, memory_order_acquire);
+    return cp;
+}
 
 @end
 
@@ -310,7 +361,7 @@ static gm_res_alloc_kind_t gm_classify_alloc(id obj) {
 
 - (uint64_t)allocatedSize {
     pthread_mutex_lock(&_mu);
-    uint64_t sz = _set.committed_bytes;
+    uint64_t sz = _set.committed_size;
     pthread_mutex_unlock(&_mu);
     return sz;
 }
@@ -336,6 +387,10 @@ static gm_res_alloc_kind_t gm_classify_alloc(id obj) {
     RDNA4ResidencySnapshot *s = _snapshot;
     pthread_mutex_unlock(&_mu);
     return s;
+}
+
+- (RDNA4ResidencySnapshot *)rdna4CommittedSnapshot {
+    return [self rdna4Snapshot];
 }
 
 @end

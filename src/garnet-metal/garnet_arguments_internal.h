@@ -10,7 +10,9 @@
 #define GARNET_INTERNAL_EXTERN static
 #endif
 
+#include "garnet_pipelines_internal.h"
 #include "garnet_argument_summary.h"
+#include "garnet_argument_scan.h"
 
 @interface RDNA4ArgumentPool : NSObject {
 @public
@@ -29,6 +31,8 @@
 
 @interface RDNA4ReflectionCompiler : NSObject
 @end
+
+@class RDNA4ArgumentLayout;
 
 @interface RDNA4ArgumentField : NSObject
 @property NSUInteger offset, size;
@@ -198,6 +202,7 @@ GARNET_INTERNAL_EXTERN void rdna4_argument_tables_destroy(RDNA4ArgumentTables *t
 GARNET_INTERNAL_EXTERN BOOL rdna4_argument_stage_remap(const RDNA4ArgumentTables *tables,
     RDNA4PB *bindings, uint32_t count, NSError **error);
 GARNET_INTERNAL_EXTERN void rdna4_argbuf_icb_snapshot(RDNA4Buffer *buf, NSMutableSet *icbs, NSMutableSet *psos);
+GARNET_INTERNAL_EXTERN BOOL rdna4_icb_any_arg_owners(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4_argument_scalar(MTLDataType type, NSUInteger *size, NSUInteger *alignment);
 GARNET_INTERNAL_EXTERN id rdna4_argument_resource_for_token(uint64_t token, BOOL texture, id device);
 GARNET_INTERNAL_EXTERN NSArray *rdna4_argument_resource_snapshot(id device, NSSet *declared, NSSet *samplers);

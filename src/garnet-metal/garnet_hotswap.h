@@ -37,12 +37,15 @@ static inline int rdna4hs_build_done(rdna4hs_entry *e, int ok, int64_t now_ns) {
     return 0;
 }
 
-static inline uintptr_t rdna4hs_load(rdna4hs_entry *e) {
-    return e ? atomic_load_explicit(&e->active_handle, memory_order_acquire) : 0u;
+static inline uintptr_t rdna4hs_load(const _Atomic uintptr_t *slot) {
+    return slot ? atomic_load_explicit(slot, memory_order_acquire) : 0u;
 }
 
-static inline void rdna4hs_install(rdna4hs_entry *e, uintptr_t h) {
-    if (e) atomic_store_explicit(&e->active_handle, h, memory_order_release);
+static inline int rdna4hs_install(_Atomic uintptr_t *slot, uintptr_t h) {
+    if (!slot) return 0;
+    uintptr_t expected = 0u;
+    return atomic_compare_exchange_strong_explicit(slot, &expected, h,
+                                                   memory_order_acq_rel, memory_order_acquire) ? 1 : 0;
 }
 
 #endif /* GARNET_HOTSWAP_H */

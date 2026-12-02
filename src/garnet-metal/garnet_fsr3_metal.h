@@ -6,6 +6,11 @@
 @class RDNA4CommandBuffer;
 
 typedef struct {
+    __unsafe_unretained id<MTLTexture> texture;
+    VkFormat formatOverride;
+} GarnetFXImageBinding;
+
+typedef struct {
     uint64_t frame_id;
     uint32_t dispatch_flags;
     float view_to_clip[16];
@@ -36,5 +41,14 @@ typedef enum {
 
 GARNET_INTERNAL_EXTERN BOOL garnet_fx_available(BOOL interpolation);
 GARNET_INTERNAL_EXTERN BOOL garnet_fx_denoised_available(void);
+
+@interface RDNA4CommandBuffer (GarnetFXEncode)
+- (VkResult)rdna4EncodeFX:(const GarnetFXImageBinding *)bindings
+                    count:(NSUInteger)count
+                    fence:(id<MTLFence>)fence
+                  history:(RDNA4Fence *)history
+                    owner:(id)owner
+                   record:(VkResult (^)(VkCommandBuffer, const garnet_fx_image_t *, garnet_fx_submission_t *))record;
+@end
 
 #endif

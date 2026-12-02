@@ -505,7 +505,7 @@ GARNET_INTERNAL BOOL rdna4_argument_scan_plan_build(rdna4_argument_scan_reflecti
         return NO;
     }
     memset(out, 0, sizeof(*out));
-    rdna4_as_status st = rdna4_argument_scan_reflection_plan_build(out, NULL, 0u, 0u);
+    rdna4_as_status st = rdna4_argument_scan_reflection_plan_build(out, NULL, 0u, NULL, 0u);
     if (st != RDNA4_AS_OK) {
         if (err) *err = rdna4_err(49, [NSString stringWithFormat:@"argument scan plan build failed: %s",
                                        rdna4_argument_scan_status_name(st)]);
@@ -561,7 +561,7 @@ GARNET_INTERNAL BOOL rdna4_argument_scan_prepare(RDNA4ArgumentScanPrepared *out,
                 return NO;
             }
             size_t wc = 0u;
-            rdna4_as_materialize_stats mstats;
+            rdna4_as_work_stats mstats;
             memset(&mstats, 0, sizeof(mstats));
             rdna4_as_status st = rdna4_argument_scan_reflection_plan_materialize(
                 s->scanPlan, roots, NULL, 0u, works, cap, &wc, &mstats);

@@ -33,7 +33,7 @@ extern "C" {
 #define GM_SPV_MAGIC                     0x07230203u
 #define GM_SPV_MAX_ID_BOUND              (1u << 22)
 #define GM_SPV_MAXSET                    8u
-#define GM_SPV_MAXBIND                   128u
+#define GM_SPV_MAXBIND                   768u
 
 /* Nonuniform / capability flags extracted by SPIR-V reflector. */
 enum {
@@ -72,6 +72,7 @@ typedef struct {
     uint8_t   nonreadable;
     uint8_t   block;
     uint8_t   nonuniform;
+    uint8_t   patch;
     uint32_t *mem;
     uint32_t *moff;
     uint32_t *mstride;
@@ -87,6 +88,7 @@ typedef struct {
     int          uses_subgroup;
     int          uses_mlas;
     uint32_t     cap_flags;
+    uint32_t     tess_domain;
 } gm_spv_mod_t;
 
 typedef struct {
@@ -95,6 +97,7 @@ typedef struct {
     uint8_t          writable;
     uint8_t          nonuniform;
     uint32_t         count;
+    uint32_t         texelComponentKinds;
 #ifdef GM_HAS_VULKAN
     VkDescriptorType type;
 #else
@@ -104,12 +107,21 @@ typedef struct {
 
 typedef struct {
     gm_spv_bind_t bind[GM_SPV_MAXSET][GM_SPV_MAXBIND];
+    uint32_t      maxset;
     uint32_t      outmask;
     uint32_t      nout;
-    uint32_t      push_size;
+    union {
+        uint32_t  push_size;
+        uint32_t  pc_size;
+    };
     uint32_t      cap_flags;
     int           uses_subgroup;
     int           uses_mlas;
+    uint64_t      argumentNullImages;
+    uint8_t       argumentNullShapesInvalid;
+    uint32_t      argumentNullShapeCount;
+    uint32_t      argumentNullShapes[64];
+    char          why[128];
 } gm_spv_refl_t;
 
 /* SPIR-V parser & reflector API. */

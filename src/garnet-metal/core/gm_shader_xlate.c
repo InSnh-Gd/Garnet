@@ -866,7 +866,10 @@ int gm_cache_mark_dir_hygiene(const char *dir) {
     int fd = open(marker, O_WRONLY | O_CREAT | O_NOFOLLOW, 0600);
     if (fd >= 0) close(fd);
 #ifdef __APPLE__
-    static const uint8_t kTmExcludePlist[] = "bplist00_\x10\x11com.apple.backupd\x08\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c";
+    static const uint8_t kTmExcludePlist[] =
+        "bplist00_\x10\x11" "com.apple.backupd\x08\x00\x00\x00\x00\x00\x00\x01\x01"
+        "\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        "\x00\x00\x00\x00\x00\x1c";
     (void)setxattr(dir, "com.apple.metadata:com_apple_backup_excludeItem",
                    kTmExcludePlist, sizeof(kTmExcludePlist) - 1u, 0, XATTR_NOFOLLOW);
 #endif

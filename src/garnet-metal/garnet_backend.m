@@ -26,13 +26,42 @@
 
 GARNET_INTERNAL RDNA4RuntimeFacade RDNA4R;
 GARNET_INTERNAL RDNA4PoolFacade RDNA4P;
-GARNET_INTERNAL RDNA4PoolFacade RDNA4PB;
 
 GARNET_INTERNAL _Atomic uint64_t rdna4_alloc_total = 0;
 GARNET_INTERNAL _Atomic uint64_t rdna4_vram_alloc_total = 0;
+GARNET_INTERNAL _Atomic uint64_t rdna4_heap_reserved = 0;
+GARNET_INTERNAL _Atomic uint64_t rdna4_pipes_new = 0;
 GARNET_INTERNAL _Atomic int      rdna4_submit_fault = VK_SUCCESS;
+GARNET_INTERNAL garnet_res_waiter_t RDNA4ResWait = GARNET_RES_WAITER_INIT;
 GARNET_INTERNAL PFN_vkCmdSetSampleLocationsEXT rdna4_vkCmdSetSampleLocationsEXT = NULL;
 GARNET_INTERNAL struct rdna4t1_global T1;
+
+#define GARNET_DEF_VK_PROC(name) GARNET_INTERNAL PFN_##name name = NULL;
+GARNET_VK_PROC_LIST(GARNET_DEF_VK_PROC)
+#undef GARNET_DEF_VK_PROC
+
+GARNET_INTERNAL BOOL rdna4_heap_reserve_capacity(uint64_t bytes, uint64_t budget) {
+    uint64_t cur = atomic_load_explicit(&rdna4_heap_reserved, memory_order_relaxed);
+    for (;;) {
+        if (bytes > budget || cur > budget - bytes) return NO;
+        if (atomic_compare_exchange_weak_explicit(&rdna4_heap_reserved, &cur, cur + bytes,
+                                                  memory_order_acq_rel, memory_order_relaxed)) {
+            return YES;
+        }
+    }
+}
+
+GARNET_INTERNAL int rdna4_fence_wait_slice(void *ctx, uint64_t sliceNs) {
+    rdna4_fence_wait_ctx *w = (rdna4_fence_wait_ctx *)ctx;
+    if (!w || !RDNA4R.ok || !RDNA4R.coreDev.vk.wait_for_fences) return (int)VK_ERROR_DEVICE_LOST;
+    return (int)RDNA4R.coreDev.vk.wait_for_fences(RDNA4R.dev, 1u, &w->fence, VK_TRUE, sliceNs);
+}
+
+GARNET_INTERNAL void rdna4_fence_wait_pending(void *ctx, int slices) {
+    rdna4_fence_wait_ctx *w = (rdna4_fence_wait_ctx *)ctx;
+    RDNA4LOG_WARN("fence wait pending: cbid=%llu slices=%d",
+                  w ? (unsigned long long)w->cbid : 0ull, slices);
+}
 
 static gm_seatbelt_latch_t g_seatbeltLatch = { 0 };
 static gm_admission_t      g_admission;
@@ -243,15 +272,15 @@ GARNET_INTERNAL int rdna4_find_mem(uint32_t bits, VkMemoryPropertyFlags req) {
     return gm_vk_find_mem_type(&RDNA4R.mp, bits, req, 0u, 0u);
 }
 
-GARNET_INTERNAL void rdna4_requirements2(VkBuffer buf, VkImage img,
+GARNET_INTERNAL BOOL rdna4_requirements2(VkBuffer buf, VkImage img,
                                          VkMemoryRequirements *mrOut,
                                          BOOL *prefersDed, BOOL *requiresDed,
-                                         BOOL isImage) {
-    if (!mrOut) return;
+                                         BOOL requireDedicatedQuery) {
+    if (!mrOut) return NO;
     memset(mrOut, 0, sizeof(*mrOut));
     if (prefersDed) *prefersDed = NO;
     if (requiresDed) *requiresDed = NO;
-    if (!RDNA4R.ok) return;
+    if (!RDNA4R.ok) return NO;
 
     VkMemoryDedicatedRequirements ded = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS,
@@ -260,7 +289,7 @@ GARNET_INTERNAL void rdna4_requirements2(VkBuffer buf, VkImage img,
         .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
         .pNext = &ded,
     };
-    if (isImage && img != VK_NULL_HANDLE) {
+    if (img != VK_NULL_HANDLE) {
         if (RDNA4R.coreDev.vk.get_image_memory_requirements2) {
             VkImageMemoryRequirementsInfo2 info = {
                 .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
@@ -270,10 +299,15 @@ GARNET_INTERNAL void rdna4_requirements2(VkBuffer buf, VkImage img,
             *mrOut = mr2.memoryRequirements;
             if (prefersDed) *prefersDed = (ded.prefersDedicatedAllocation != VK_FALSE);
             if (requiresDed) *requiresDed = (ded.requiresDedicatedAllocation != VK_FALSE);
-        } else if (RDNA4R.coreDev.vk.get_image_memory_requirements) {
-            RDNA4R.coreDev.vk.get_image_memory_requirements(RDNA4R.dev, img, mrOut);
+            return YES;
         }
-    } else if (!isImage && buf != VK_NULL_HANDLE) {
+        if (!requireDedicatedQuery && RDNA4R.coreDev.vk.get_image_memory_requirements) {
+            RDNA4R.coreDev.vk.get_image_memory_requirements(RDNA4R.dev, img, mrOut);
+            return YES;
+        }
+        return NO;
+    }
+    if (buf != VK_NULL_HANDLE) {
         if (RDNA4R.coreDev.vk.get_buffer_memory_requirements2) {
             VkBufferMemoryRequirementsInfo2 info = {
                 .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
@@ -283,10 +317,15 @@ GARNET_INTERNAL void rdna4_requirements2(VkBuffer buf, VkImage img,
             *mrOut = mr2.memoryRequirements;
             if (prefersDed) *prefersDed = (ded.prefersDedicatedAllocation != VK_FALSE);
             if (requiresDed) *requiresDed = (ded.requiresDedicatedAllocation != VK_FALSE);
-        } else if (RDNA4R.coreDev.vk.get_buffer_memory_requirements) {
-            RDNA4R.coreDev.vk.get_buffer_memory_requirements(RDNA4R.dev, buf, mrOut);
+            return YES;
         }
+        if (!requireDedicatedQuery && RDNA4R.coreDev.vk.get_buffer_memory_requirements) {
+            RDNA4R.coreDev.vk.get_buffer_memory_requirements(RDNA4R.dev, buf, mrOut);
+            return YES;
+        }
+        return NO;
     }
+    return NO;
 }
 
 GARNET_INTERNAL VkDeviceAddress rdna4_vkGetBufferAddress(VkDevice dev,
@@ -468,6 +507,11 @@ static void *gm_open_radv_dylib(void) {
         if (h) return h;
     }
     NSBundle *b = [NSBundle bundleForClass:GarnetDevice.class];
+    if (b.resourcePath.length) {
+        NSString *p = [b.resourcePath stringByAppendingPathComponent:@"libvulkan_radeon.dylib"];
+        void *h = dlopen(p.UTF8String, RTLD_NOW | RTLD_LOCAL);
+        if (h) return h;
+    }
     if (b.privateFrameworksPath.length) {
         NSString *p = [b.privateFrameworksPath stringByAppendingPathComponent:@"libvulkan_radeon.dylib"];
         void *h = dlopen(p.UTF8String, RTLD_NOW | RTLD_LOCAL);
@@ -663,6 +707,23 @@ static void gm_resolve_device_ext_procs(gm_vk_device_t *d) {
     GM_GDPA_FIELD(RDNA4R.vkUpdateIndirectExecutionSetPipelineEXT, "vkUpdateIndirectExecutionSetPipelineEXT");
     GM_GDPA_FIELD(rdna4_vkCmdSetSampleLocationsEXT, "vkCmdSetSampleLocationsEXT");
 #undef GM_GDPA_FIELD
+
+    /* Populate shared hidden Vulkan ICD function pointers for all ObjC TUs. */
+    PFN_vkGetInstanceProcAddr gipa = d->vk.get_instance_proc_addr;
+    VkInstance inst = d->inst;
+#define GARNET_LOAD_VK_PROC(name) do { \
+    void *fn_ = NULL; \
+    if (strcmp(#name, "vkGetDeviceProcAddr") != 0 && \
+        strncmp(#name, "vkGetPhysicalDevice", 19) != 0 && dev != VK_NULL_HANDLE) { \
+        fn_ = (void *)gdpa(dev, #name); \
+    } \
+    if (!fn_ && gipa && inst != VK_NULL_HANDLE) fn_ = (void *)gipa(inst, #name); \
+    if (!fn_ && gipa) fn_ = (void *)gipa(VK_NULL_HANDLE, #name); \
+    if (!fn_ && g_radvHandle) fn_ = dlsym(g_radvHandle, #name); \
+    name = (PFN_##name)fn_; \
+} while (0);
+    GARNET_VK_PROC_LIST(GARNET_LOAD_VK_PROC)
+#undef GARNET_LOAD_VK_PROC
 }
 
 static void gm_sync_radv_facade_from_core(void) {
@@ -710,7 +771,9 @@ static void gm_sync_radv_facade_from_core(void) {
     RDNA4R.accelStruct = d->feats.accel_struct ? YES : NO;
     RDNA4R.tracePipeline = d->feats.ray_tracing_pipeline ? YES : NO;
     RDNA4R.dgcComputeIesOn = d->feats.dgc_compute_ies ? YES : NO;
-    RDNA4R.calibratedTimestamps = d->feats.calibrated_timestamps ? YES : NO;
+    RDNA4R.calibratedTimestamps = (d->feats.calibrated_timestamps && d->vk.get_device_proc_addr)
+        ? (PFN_vkGetCalibratedTimestampsKHR)d->vk.get_device_proc_addr(d->dev, "vkGetCalibratedTimestampsKHR")
+        : NULL;
     RDNA4R.timestampPeriod = d->props.limits.timestampPeriod;
     RDNA4R.timestampValidBits = 64u;
     RDNA4R.timestampComputeAndGraphics = YES;
@@ -754,9 +817,12 @@ static void gm_open_radv_once(void) {
     /* Derive provisional radv binary hash so MESA_SHADER_CACHE_DIR is namespaced per RADV build. */
     char radvUuid8[16] = { 0 };
     NSBundle *b = [NSBundle bundleForClass:GarnetDevice.class];
-    NSString *radvPath = b.privateFrameworksPath.length
-        ? [b.privateFrameworksPath stringByAppendingPathComponent:@"libvulkan_radeon.dylib"]
-        : @"libvulkan_radeon.dylib";
+    NSString *resRadv = b.resourcePath.length
+        ? [b.resourcePath stringByAppendingPathComponent:@"libvulkan_radeon.dylib"] : nil;
+    NSString *fwRadv = b.privateFrameworksPath.length
+        ? [b.privateFrameworksPath stringByAppendingPathComponent:@"libvulkan_radeon.dylib"] : nil;
+    NSString *radvPath = (resRadv.length && access(resRadv.fileSystemRepresentation, R_OK) == 0)
+        ? resRadv : (fwRadv ?: @"libvulkan_radeon.dylib");
     uint8_t radvUuidBytes[16] = { 0 };
     char radvUuidHex[33] = { 0 };
     if (rdna4x_file_uuid(radvPath.fileSystemRepresentation, radvUuidBytes))

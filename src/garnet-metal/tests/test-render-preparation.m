@@ -12,19 +12,11 @@ extern unsigned rdna4_audit_graphics_pipelines(void);
 extern unsigned rdna4_audit_draws(void);
 extern unsigned rdna4_audit_invalid_attachments(void);
 
+#include "garnet_probe_harness.h"
+
 static id<MTLDevice> preparationDevice;
 static NSString *preparationCommand;
 static unsigned minimumPipelines;
-static id<MTLDevice> preparationProbeDevice(void) { return preparationDevice; }
-static NSArray<id<MTLDevice>> *preparationProbeDevices(void) { return @[ preparationDevice ]; }
-
-#define MTLCreateSystemDefaultDevice preparationProbeDevice
-#define MTLCopyAllDevices preparationProbeDevices
-#define main preparationProbeMain
-#include "../mtlprobe/mtlprobe.m"
-#undef main
-#undef MTLCopyAllDevices
-#undef MTLCreateSystemDefaultDevice
 
 @interface NSObject (RDNA4RenderPreparation)
 - (BOOL)rdna4Finish:(NSError **)error;
@@ -85,7 +77,7 @@ int main(int argc, char **argv) {
         if (!preparationDevice) return 1;
         ((void (*)(id, SEL))objc_msgSend)(preparationDevice, sel_registerName("initLimits"));
         argv[1] = argv[0];
-        int result = preparationProbeMain(argc - 1, argv + 1);
+        int result = garnet_probe_dispatch(preparationDevice, argc - 1, argv + 1);
         fprintf(stderr, "RENDER_PREPARATION_FAIL command=%s returned=%d without reaching commit\n",
                 preparationCommand.UTF8String, result);
         _exit(1);

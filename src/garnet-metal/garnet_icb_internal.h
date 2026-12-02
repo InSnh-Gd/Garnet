@@ -3,6 +3,10 @@
 #ifndef GARNET_ICB_INTERNAL_H
 #define GARNET_ICB_INTERNAL_H
 
+#ifdef __OBJC__
+#import "garnet_metal_internal.h"
+#endif
+
 #ifndef GARNET_INTERNAL_EXTERN
 #define GARNET_INTERNAL_EXTERN static
 #endif
@@ -13,7 +17,10 @@
 // https://developer.apple.com/documentation/metal/mtlrendercommandencoder/executecommandsinbuffer(_:range:)
 #ifdef GARNET_METAL_INTERNAL_H
 #include "garnet_commands_internal.h"
+#include "garnet_pipelines_internal.h"
 #endif
+#include "garnet_icb_expand.h"
+#include "garnet_luma_workgroup.h"
 
 #define RDNA4ICB_MAX_EXECUTION_RANGE ((NSUInteger)0x4000)
 #define RDNA4ICB_MAX_BUFFER_BINDINGS ((NSUInteger)31)
@@ -41,6 +48,18 @@ typedef NS_ENUM(NSUInteger, RDNA4ICBCommandKind) {
 @class RDNA4IndirectRenderCommand;
 @class RDNA4IndirectComputeCommand;
 @class RDNA4CommandBuffer;
+
+#ifdef VK_VERSION_1_0
+@protocol RDNA4ICBInternal <NSObject>
+- (uint64_t)rdna4EnsureGPUBackingAddress;
+@end
+
+@protocol RDNA4ComputeICBInternal <NSObject>
+- (BOOL)rdna4IsComputeICB;
+- (BOOL)rdna4SyncCPUWritesToGPU:(NSError **)err;
+- (uint64_t)rdna4ICBCPUReadbackCount;
+@end
+#endif
 
 #ifndef GARNET_METAL_INTERNAL_H
 @interface RDNA4CommandBuffer (RDNA4OrderedHostAction)
@@ -204,7 +223,10 @@ typedef NS_ENUM(NSUInteger, RDNA4ICBCommandKind) {
               maxCommandCount:(NSUInteger)maxCommandCount
                        options:(MTLResourceOptions)options
                          error:(NSError **)error;
+- (id)device;
 - (NSUInteger)size;
+- (RDNA4Buffer *)rdna4GPUBacking;
+- (uint64_t)rdna4EnsureGPUBackingAddress;
 - (BOOL)rdna4IsComputeICB;
 - (RDNA4ICBRecord *)rdna4LockedRecordAtIndex:(NSUInteger)index;
 - (void)rdna4SetPipelineState:(id)pipeline atIndex:(NSUInteger)index;

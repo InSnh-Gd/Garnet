@@ -739,7 +739,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 
 - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {
     (void)stages;
-    if ([fence isKindOfClass:RDNA4Fence.class]) (void)rdna4_fence_take((RDNA4Fence *)fence);
+    if ([fence isKindOfClass:RDNA4Fence.class]) (void)rdna4_mtl_fence_take((RDNA4Fence *)fence);
 }
 
 - (void)textureBarrier {
@@ -769,6 +769,86 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup {}
 - (void)insertDebugSignpost:(NSString *)string { (void)string; }
+
+- (void)rdna4OwnResource:(id)object kind:(uint32_t)kind fragment:(BOOL)fragment index:(NSUInteger)index {
+    (void)kind; (void)fragment; (void)index;
+    if (object) [_cb rdna4Retain:object];
+}
+
+- (void)rdna4NeedTex:(RDNA4Texture *)t layout:(VkImageLayout)l writable:(BOOL)writable {
+    if (!t) return;
+    [self rdna4Need:t layout:l];
+    if (writable) [_cb rdna4IOWritten:t];
+}
+
+- (void)rdna4Need:(RDNA4Texture *)t layout:(VkImageLayout)l {
+    if (!t) return;
+    [_cb rdna4Retain:t];
+    if (_cmd != VK_NULL_HANDLE && t->_img != VK_NULL_HANDLE) {
+        rdna4_tex_to_compute(_cmd, t, l);
+    }
+}
+
+- (void)rdna4EndPass {
+    if (_inPass && _cmd != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.cmd_end_render_pass) {
+        RDNA4R.coreDev.vk.cmd_end_render_pass(_cmd);
+    }
+    _inPass = NO;
+}
+
+- (void)rdna4BeginPass {
+    if (!_inPass && _cmd != VK_NULL_HANDLE && _rp != VK_NULL_HANDLE && _fb != VK_NULL_HANDLE &&
+        RDNA4R.ok && RDNA4R.coreDev.vk.cmd_begin_render_pass) {
+        VkRenderPassBeginInfo bi = {
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            .renderPass = _rp,
+            .framebuffer = _fb,
+            .renderArea = { { 0, 0 }, { _rtW ?: 1u, _rtH ?: 1u } },
+        };
+        RDNA4R.coreDev.vk.cmd_begin_render_pass(_cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
+        _inPass = YES;
+    }
+}
+
+- (void)rdna4SyncResourceSegment {}
+- (void)rdna4SnapshotResources {}
+- (void)rdna4OccDraw {}
+
+- (void)rdna4SetV4DirectArguments:(const rdna4mtl4_arguments *)args fragment:(BOOL)fragment {
+    if (!args) return;
+    gm_stage_slots_t *sl = fragment ? &_fslots : &_vslots;
+    for (uint32_t i = 0; i < args->buffers && i < GM_STAGE_MAX_BUFS; ++i) {
+        rdna4mtl4_binding bnd = {0};
+        if (rdna4mtl4_argument_read(args, RDNA4MTL4_ADDRESS, i, &bnd) && bnd.value != 0ull &&
+            (bnd.kind == RDNA4MTL4_ADDRESS || bnd.kind == RDNA4MTL4_ADDRESS_STRIDED || bnd.kind == RDNA4MTL4_BUFFER_RESOURCE)) {
+            sl->bufs[i].gpu_va = bnd.value;
+            sl->bufs[i].offset = 0ull;
+            sl->buf_mask |= (1u << i);
+        }
+    }
+    for (uint32_t i = 0; i < args->textures && i < GM_STAGE_MAX_TEXS; ++i) {
+        rdna4mtl4_binding bnd = {0};
+        if (rdna4mtl4_argument_read(args, RDNA4MTL4_TEXTURE, i, &bnd) &&
+            bnd.kind == RDNA4MTL4_TEXTURE && bnd.value != 0ull) {
+            RDNA4Texture *t = rdna4_v4_lookup_texture(bnd.value, _dev);
+            if (t) {
+                if (fragment) [self setFragmentTexture:(id<MTLTexture>)t atIndex:i];
+                else [self setVertexTexture:(id<MTLTexture>)t atIndex:i];
+            }
+        }
+    }
+    for (uint32_t i = 0; i < args->samplers && i < GM_STAGE_MAX_SAMPS; ++i) {
+        rdna4mtl4_binding bnd = {0};
+        if (rdna4mtl4_argument_read(args, RDNA4MTL4_SAMPLER, i, &bnd) &&
+            bnd.kind == RDNA4MTL4_SAMPLER && bnd.value != 0ull) {
+            RDNA4SamplerState *s = rdna4_v4_lookup_sampler(bnd.value, _dev);
+            if (s) {
+                if (fragment) [self setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:i];
+                else [self setVertexSamplerState:(id<MTLSamplerState>)s atIndex:i];
+            }
+        }
+    }
+}
 
 - (void)endEncoding {
     if (_occPool != VK_NULL_HANDLE) {

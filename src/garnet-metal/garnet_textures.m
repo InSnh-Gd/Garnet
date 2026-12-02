@@ -6,7 +6,8 @@
  * and CPU replaceRegion:/getBytes: via staging + rdna4_oneshot.
  */
 #include "garnet_metal_internal.h"
-#include "garnet_swizzle_placement.h"
+#include "garnet_resources_internal.h"
+#include "garnet_swizzle.h"
 #include <IOSurface/IOSurface.h>
 #include <string.h>
 
@@ -214,12 +215,13 @@ GARNET_INTERNAL uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *tex) {
     return tex->_v4ResId;
 }
 
-GARNET_INTERNAL void rdna4_v4_texture_release(RDNA4Texture *tex) {
-    if (!tex || !tex->_v4ResId) return;
+GARNET_INTERNAL uint64_t rdna4_v4_texture_release(RDNA4Texture *tex) {
+    if (!tex || !tex->_v4ResId) return 0ull;
     uint32_t slot = (uint32_t)(tex->_v4ResId - 1u);
     uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
     gm_bindless_heap_retire(&RDNA4R.bindlessHeap, slot, ser);
     tex->_v4ResId = 0ull;
+    return ser;
 }
 
 GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL forHeap,
@@ -430,7 +432,7 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
                                                       options:MTLResourceStorageModeShared
                                                         bytes:NULL noCopy:NO readOnly:NO heap:nil];
         }
-        rdna4_baseless_note(self);
+        rdna4_baseless_note(_iosId);
     }
     return self;
 }
@@ -614,7 +616,7 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
             RDNA4R.coreDev.vk.destroy_image(RDNA4R.dev, _img, NULL);
         }
         if (_hpHeap && _heapAllocId) {
-            gm_heap_alloc_free(&_hpHeap->_alloc, _heapAllocId);
+            gm_heap_alloc_free(&((RDNA4Heap *)_hpHeap)->_alloc, _heapAllocId);
         } else if (!_hpHeap && _mem.mem != VK_NULL_HANDLE) {
             rdna4_mem_free(&_mem);
         }
@@ -635,7 +637,6 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
 - (NSUInteger)sampleCount { return _samples; }
 - (MTLTextureUsage)usage { return _usage; }
 - (MTLStorageMode)storageMode { return (MTLStorageMode)_sm; }
-- (id<MTLHeap>)heap { return (id<MTLHeap>)_hpHeap; }
 - (id<MTLTexture>)parentTexture { return (id<MTLTexture>)_parentTex; }
 - (NSUInteger)parentRelativeLevel { return _parentLevel; }
 - (NSUInteger)parentRelativeSlice { return _parentSlice; }
@@ -645,14 +646,35 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
 - (IOSurfaceRef)iosurface { return _ios; }
 - (NSUInteger)iosurfacePlane { return _iosPlane; }
 - (BOOL)isFramebufferOnly { return _framebufferOnly; }
-- (void)makeAliasable { _aliasable = YES; }
-- (BOOL)isAliasable { return _aliasable; }
 - (VkImage)vkImage { return _img; }
 - (VkImageView)vkView { return _view; }
 - (BOOL)rdna4IsIOS { return _ios != NULL; }
 - (BOOL)rdna4IOSLinear { return _iosLinear; }
 - (BOOL)rdna4HostReadOnly { return _hostReadOnly; }
-- (MTLResourceID)gpuResourceID { return (MTLResourceID){ ._impl = rdna4_v4_texture_resource_id(self) }; }
-
-RDNA4_RESOURCE_SPI
+- (BOOL)rdna4IsDS { return rdna4_fmt_ds(_pf) != NULL; }
+- (BOOL)rdna4IsUInt { const gm_fmt_info_t *fi = gm_fmt_lookup((uint32_t)_pf); return fi && fi->kind == GM_FMT_KIND_UINT; }
+- (BOOL)rdna4IsSInt { const gm_fmt_info_t *fi = gm_fmt_lookup((uint32_t)_pf); return fi && fi->kind == GM_FMT_KIND_SINT; }
+- (BOOL)rdna4IsTexel { return _tt == MTLTextureTypeTextureBuffer && _parentBuf != nil; }
+- (BOOL)rdna4TexelWritable { return [self rdna4IsTexel] && ((_usage & MTLTextureUsageShaderWrite) != 0); }
+- (RDNA4Buffer *)rdna4TexelBuffer { return [self rdna4IsTexel] ? _parentBuf : nil; }
+- (VkBufferView)rdna4TexelView { return VK_NULL_HANDLE; }
+- (uint32_t)rdna4Samples { return _samples ? _samples : 1u; }
+- (uint32_t)rdna4Layers { return _layers ? _layers : (_arr ? _arr : 1u); }
+- (BOOL)isCompressed { const RDNA4Fmt *f = rdna4_fmt(_pf); return f && (f->flags & RDNA4F_BC) != 0; }
+- (NSUInteger)bytesPerPixel { const RDNA4Fmt *f = rdna4_fmt(_pf); return f ? (NSUInteger)f->bpp : 4u; }
+- (VkImageAspectFlags)rdna4Aspects { return _aspects ? _aspects : VK_IMAGE_ASPECT_COLOR_BIT; }
+- (VkImageAspectFlags)rdna4CopyAspect { return [self rdna4Aspects]; }
+- (void *)rdna4IBase { return _ios ? IOSurfaceGetBaseAddressOfPlane(_ios, _iosPlane) : NULL; }
+- (NSUInteger)rdna4IOSBytesPerRow { return _ios ? IOSurfaceGetBytesPerRowOfPlane(_ios, _iosPlane) : _bufBpr; }
+- (NSUInteger)rdna4MipLevel:(NSUInteger)l { return _parentLevel + l; }
+- (NSUInteger)rdna4Slice:(NSUInteger)s { return _parentSlice + s; }
+- (VkImageLayout)layout { return _layout; }
+- (BOOL)rdna4LastWriterWasGfxAttachment { return _lastWriterWasGfxAttachment; }
+- (void)rdna4SetLastWriterWasGfxAttachment:(BOOL)v { _lastWriterWasGfxAttachment = v; }
+- (BOOL)rdna4IsDisp { return _dispImgOnly; }
+- (BOOL)rdna4DispImgOnly { return _dispImgOnly; }
+- (IOSurfaceRef)rdna4UCSurface { return _ios; }
+- (BOOL)rdna4BufLinear { return _parentBuf != nil; }
+- (BOOL)rdna4IsWritableUsage { return (_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) != 0; }
+RDNA4_RESOURCE_SPI_CUSTOM_UID(rdna4_v4_texture_resource_id(self))
 @end

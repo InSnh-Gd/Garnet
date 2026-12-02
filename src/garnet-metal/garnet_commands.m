@@ -44,8 +44,16 @@ GARNET_INTERNAL void rdna4_dp_prewarm(unsigned depth) {
     }
 }
 
-GARNET_INTERNAL uint64_t rdna4_fence_take(RDNA4Fence *f) {
+GARNET_INTERNAL uint64_t rdna4_mtl_fence_take(RDNA4Fence *f) {
     return f ? atomic_load_explicit(&f->_serial, memory_order_acquire) : 0ull;
+}
+
+GARNET_INTERNAL VkResult rdna4_fence_take(VkFence *out) {
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    *out = VK_NULL_HANDLE;
+    if (!RDNA4R.ok || !RDNA4R.coreDev.vk.create_fence) return VK_ERROR_DEVICE_LOST;
+    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    return RDNA4R.coreDev.vk.create_fence(RDNA4R.dev, &fci, NULL, out);
 }
 
 GARNET_INTERNAL void rdna4_fence_give(VkFence f) {

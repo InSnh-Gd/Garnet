@@ -1,5 +1,6 @@
 #ifdef GARNET_METAL_MODULAR_BUILD
 #include "garnet_metal_internal.h"
+#include "garnet_commands_internal.h"
 #endif
 
 #if __has_include(<Metal/MTL4MachineLearningPipeline.h>) && \
@@ -635,7 +636,7 @@ API_AVAILABLE(macos(26.0))
     _pipeline = (RDNA4MTL4MachineLearningPipelineState *)pipelineState;
 }
 
-- (void)setArgumentTable:(id<MTL4ArgumentTable>)argumentTable {
+- (void)setArgumentTable:(nullable id<MTL4ArgumentTable>)argumentTable {
     [self rdna4CheckEncoding];
     if (argumentTable && (![argumentTable isKindOfClass:RDNA4MTL4ArgumentTable.class] ||
                           argumentTable.device != _recording.device))

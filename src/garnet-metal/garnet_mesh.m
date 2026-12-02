@@ -5,8 +5,10 @@
 #ifdef GARNET_METAL_MODULAR_BUILD
 #include "garnet_metal_internal.h"
 #endif
+#import <CommonCrypto/CommonDigest.h>
 #include "garnet_arguments_internal.h"
 #include "garnet_commands_internal.h"
+#include "garnet_shaders_internal.h"
 #include "garnet_mesh_internal.h"
 #include "garnet_argument_descriptor_scan.h"
 #include "garnet_fragment_output.h"

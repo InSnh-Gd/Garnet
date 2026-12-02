@@ -16,9 +16,9 @@ static pthread_mutex_t g_spvInitMu = PTHREAD_MUTEX_INITIALIZER;
 
 static gm_xlate_memcache_t *gm_spvcache_memcache(void) {
     gm_xlate_memcache_t *mc = &RDNA4R.xlateCtx.memcache;
-    if (!mc->cap) {
+    if (!mc->cap_bytes) {
         pthread_mutex_lock(&g_spvInitMu);
-        if (!mc->cap) gm_xlate_memcache_init(mc, GM_XLATE_MEMCACHE_CAP);
+        if (!mc->cap_bytes) gm_xlate_memcache_init(mc, GM_XLATE_MEMCACHE_CAP);
         pthread_mutex_unlock(&g_spvInitMu);
     }
     return mc;
@@ -210,4 +210,20 @@ __attribute__((unused)) static void rdna4hs_complete_rebuild(RDNA4HSEntryBox *e,
     else if (e->st.st == RDNA4HS_GAVEUP) {
         rdna4hs_drop(e);
     }
+}
+
+GARNET_INTERNAL NSArray<NSString *> *rdna4_spv_dirs(void) {
+    NSMutableArray<NSString *> *dirs = [NSMutableArray array];
+    NSString *u = rdna4x_v4_user_dir();
+    if (u.length) [dirs addObject:u];
+    NSBundle *b = [NSBundle bundleForClass:GarnetDevice.class];
+    if (b.resourcePath.length) {
+        [dirs addObject:[b.resourcePath stringByAppendingPathComponent:@"spvcache"]];
+    }
+    return dirs;
+}
+
+GARNET_INTERNAL void rdna4hs_register(id target, NSArray<NSString *> *shas, BOOL isCompute,
+                                      NSString *label, BOOL (^rebuild)(id target)) {
+    (void)target; (void)shas; (void)isCompute; (void)label; (void)rebuild;
 }

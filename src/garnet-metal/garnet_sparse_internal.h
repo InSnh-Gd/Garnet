@@ -2,6 +2,7 @@
 #ifndef GARNET_SPARSE_INTERNAL_H
 #define GARNET_SPARSE_INTERNAL_H
 
+#include "garnet_commands_internal.h"
 #include "garnet_sparse.h"
 #include "garnet_mtl4_pure.h"
 

@@ -1786,7 +1786,7 @@ RDNA4_DNR(GarnetAccelerationStructure)
 }
 - (RDNA4Heap *)rdna4ResourceHeap { return _hpHeap; }
 - (NSUInteger)rdna4ResourceHeapOffset {
-    return (_hpHeap && [_hpHeap type] == MTLHeapTypePlacement) ? _hpOff : 0;
+    return (_hpHeap && [(RDNA4Heap *)_hpHeap type] == MTLHeapTypePlacement) ? _hpOff : 0;
 }
 - (BOOL)rdna4ResourceAliasable { return _hpAl; }
 - (void)rdna4ResourceMakeAliasable { RDNA4_HEAP_RETIRE; }

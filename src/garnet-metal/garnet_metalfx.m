@@ -1,4 +1,5 @@
 #include "garnet_metal_internal.h"
+#include "garnet_commands_internal.h"
 #include "garnet_fsr3_metal.h"
 #include "../garnet-fx/garnet_fx_denoised.h"
 
@@ -572,11 +573,15 @@ API_AVAILABLE(macos(26.0))
         return nil;
 
     uint32_t effectFlags = 0u;
-    if (desc.isInputContentPropertiesEnabled) effectFlags |= GARNET_FX_EFFECT_DYNAMIC_RESOLUTION;
+    const BOOL dynInput = [desc respondsToSelector:@selector(isInputContentPropertiesEnabled)] &&
+                          ((BOOL (*)(id, SEL))objc_msgSend)(desc, @selector(isInputContentPropertiesEnabled));
+    if (dynInput) effectFlags |= GARNET_FX_EFFECT_DYNAMIC_RESOLUTION;
     if (colorTransfer == GARNET_FX_TRANSFER_SRGB) effectFlags |= GARNET_FX_EFFECT_NON_LINEAR_COLORSPACE;
     if (metal4) effectFlags |= GARNET_FX_EFFECT_METAL4_TIMELINE;
-    const float minScale = desc.isInputContentPropertiesEnabled ? desc.inputContentMinScale : 1.0f;
-    const float maxScale = desc.isInputContentPropertiesEnabled ? desc.inputContentMaxScale : 1.0f;
+    const float minScale = (dynInput && [desc respondsToSelector:@selector(inputContentMinScale)])
+        ? ((float (*)(id, SEL))objc_msgSend)(desc, @selector(inputContentMinScale)) : 1.0f;
+    const float maxScale = (dynInput && [desc respondsToSelector:@selector(inputContentMaxScale)])
+        ? ((float (*)(id, SEL))objc_msgSend)(desc, @selector(inputContentMaxScale)) : 1.0f;
 
     const garnet_fsr3_effect_config config = {{(uint32_t)desc.inputWidth, (uint32_t)desc.inputHeight},
         {(uint32_t)desc.outputWidth, (uint32_t)desc.outputHeight}, false, (bool)colorHdr, (bool)desc.isAutoExposureEnabled};
@@ -627,7 +632,7 @@ API_AVAILABLE(macos(26.0))
     _denoiseStrengthMaskTextureFormat = desc.isDenoiseStrengthMaskTextureEnabled ? desc.denoiseStrengthMaskTextureFormat : MTLPixelFormatInvalid;
     _transparencyOverlayTextureFormat = desc.isTransparencyOverlayTextureEnabled ? desc.transparencyOverlayTextureFormat : MTLPixelFormatInvalid;
     _reactiveMaskTextureFormat = desc.isReactiveMaskTextureEnabled ? desc.reactiveMaskTextureFormat : MTLPixelFormatInvalid;
-    _dynamicInput = desc.isInputContentPropertiesEnabled;
+    _dynamicInput = dynInput;
     _autoExposure = desc.isAutoExposureEnabled;
     _inputContentMinScale = minScale;
     _inputContentMaxScale = maxScale;

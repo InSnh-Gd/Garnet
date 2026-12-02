@@ -9,41 +9,9 @@
 #include "garnet_commands_internal.h"
 #include "garnet_null_shape.h"
 #include "garnet_argument_scan.h"
+#include "garnet_logstate.h"
 
 #ifdef __OBJC__
-
-typedef struct {
-    __unsafe_unretained RDNA4Buffer *b;
-    VkBuffer buf;
-    VkBuffer vkBuf;
-    uint64_t off;
-    uint64_t len;
-    uint64_t va;
-    uint32_t gen;
-    BOOL     ro;
-} RDNA4BufSlot;
-
-typedef struct {
-    RDNA4BufSlot buf[31];
-    uint32_t     bufMask;
-    __unsafe_unretained RDNA4Texture *tex[128];
-    uint64_t     texMaskLo;
-    uint64_t     texMaskHi;
-    __unsafe_unretained RDNA4SamplerState *smp[16];
-    uint32_t     smpMask;
-    const rdna4_argument_scan_reflection_plan *scanPlan;
-} RDNA4StageState;
-
-typedef struct {
-    const RDNA4StageState *state;
-    rdna4_as_work *works;
-    size_t count;
-} RDNA4ArgumentScanStage;
-
-typedef struct {
-    RDNA4ArgumentScanStage *stages;
-    size_t count;
-} RDNA4ArgumentScanPrepared;
 
 typedef struct {
     VkPipeline pipe;
@@ -51,30 +19,154 @@ typedef struct {
 } RDNA4RenderHandles;
 
 typedef struct {
-    uint64_t hash;
-    void *pso;
-} RDNA4CompPSOCacheSlot;
+    RDNA4StageState sv;
+    RDNA4StageState sf;
+    rdna4dc_enc dc;
+} RDNA4RenderScratch;
+
+@interface RDNA4RenderEncoder (RDNA4RenderScratchAccess)
+- (RDNA4RenderScratch *)rdna4EnsureScratch;
+@end
 
 @interface RDNA4ResourceBindings : NSObject {
 @public
     VkDescriptorSetLayout _set0Layout;
     VkPipelineLayout _pipeLayout;
     rdna4x_v4_bind_plan_t _plan;
+    BOOL rtPrimDataTable;
 }
 @end
+
+typedef struct {
+    uint32_t samples;
+    BOOL depthBias;
+    BOOL alphaToCoverage;
+    BOOL hasDS;
+    uint32_t ndyn;
+    VkDynamicState dyn[9];
+    uint32_t nca;
+    VkFormat caFmt[8];
+    VkPipelineColorBlendAttachmentState blends[8];
+} RDNA4RenderPipeCfg;
+
+static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
+                                  unsigned long sampleCount, int alphaToCov,
+                                  uint32_t msMask, RDNA4RenderPipeCfg *out,
+                                  const char **whyOut) {
+    if (whyOut) *whyOut = NULL;
+    if (!out) return NO;
+    memset(out, 0, sizeof(*out));
+    uint32_t sc = (uint32_t)(sampleCount ? sampleCount : 1ul);
+    if (sc != 1u && sc != 2u && sc != 4u && sc != 8u) {
+        if (whyOut) *whyOut = "unsupported raster sample count";
+        return NO;
+    }
+    if (msMask && !(msMask & sc)) {
+        if (whyOut) *whyOut = "sample count unsupported by device mask";
+        return NO;
+    }
+    out->samples = sc;
+    out->hasDS = (hasDepth || hasStencil) ? YES : NO;
+    out->depthBias = hasDepth ? YES : NO;
+    out->alphaToCoverage = alphaToCov ? YES : NO;
+    uint32_t n = 0u;
+    out->dyn[n++] = VK_DYNAMIC_STATE_VIEWPORT;
+    out->dyn[n++] = VK_DYNAMIC_STATE_SCISSOR;
+    out->dyn[n++] = VK_DYNAMIC_STATE_BLEND_CONSTANTS;
+    if (hasDepth) out->dyn[n++] = VK_DYNAMIC_STATE_DEPTH_BIAS;
+    if (hasStencil) {
+        out->dyn[n++] = VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK;
+        out->dyn[n++] = VK_DYNAMIC_STATE_STENCIL_WRITE_MASK;
+        out->dyn[n++] = VK_DYNAMIC_STATE_STENCIL_REFERENCE;
+    }
+    out->ndyn = n;
+    return YES;
+}
 
 @interface RDNA4RenderPipelineState : _MTLRenderPipelineState {
 @public
     id _dev;
     NSString *_lbl;
+    NSLock *_lock;
     gm_render_pso_fast_t _fast;
     RDNA4ResourceBindings *_vbind;
     RDNA4ResourceBindings *_fbind;
     VkRenderPass _rp;
+    VkPipelineLayout _pl;
     uint64_t _ownerToken;
+    RDNA4RenderPipeCfg _pc;
+    uint32_t _na;
+    VkPipelineColorBlendAttachmentState _cba[8];
+    NSMutableDictionary *_variants;
+    NSMutableArray *_owned;
+    BOOL _hasFrag;
+    VkShaderModule _fs;
+    char _fep[128];
+    BOOL _rastOff;
+    BOOL _alphaToOne;
+    BOOL _fetch;
+    uint32_t _fetchMax;
+    BOOL _icb;
+    NSMutableDictionary *_icbVariants;
+    RDNA4ArgumentTables _argumentTables;
+    VkFormat _dsVk;
+    MTLPixelFormat _dpf;
+    MTLPixelFormat _spf;
+    VkImageAspectFlags _dsAsp;
+    uint32_t _maxAmp;
+    VkDescriptorSetLayout _dsl[2];
+    RDNA4PB *_pbF;
+    uint32_t _npbF;
+    rdna4_argument_scan_reflection_plan _scanF;
+    uint32_t _pcs;
+    VkShaderStageFlags _pcf;
 }
+- (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d
+                    noFallback:(BOOL)nofb error:(NSError **)err;
+- (id)device;
 - (VkPipeline)vkPipeline;
 - (VkPipelineLayout)vkLayout;
+- (VkPipelineLayout)layout;
+- (VkDescriptorSetLayout)dsl:(uint32_t)stage;
+- (void)rdna4FillFast:(gm_render_pso_fast_t *)out;
+- (VkPipelineLayout)icbLayout;
+- (VkDescriptorSetLayout)icbDsl:(uint32_t)stage;
+- (VkDescriptorSetLayout)icbTessDsl;
+- (uint32_t)tessSet;
+- (BOOL)rdna4HasFragment;
+- (BOOL)rdna4HasDS;
+- (BOOL)rdna4HasDepth;
+- (BOOL)rdna4IsRenderFallback;
+- (BOOL)rdna4IsMeshPipeline;
+- (BOOL)rdna4HasAddressRegistry;
+- (const RDNA4PB *)pbV;
+- (uint32_t)npbV;
+- (const RDNA4PB *)pbF;
+- (uint32_t)npbF;
+- (const RDNA4PB *)icbPbV;
+- (uint32_t)icbNpbV;
+- (const RDNA4PB *)icbPbF;
+- (uint32_t)icbNpbF;
+- (const RDNA4ArgumentTables *)argumentTables;
+- (id)reflection;
+- (BOOL)fetch;
+- (uint32_t)fetchMax;
+- (BOOL)rdna4PrepareICBGPUVariant:(NSError **)err;
+- (VkPipeline)icbPipelineForTopology:(VkPrimitiveTopology)topo cull:(VkCullModeFlags)cull front:(VkFrontFace)front ds:(uint32_t)ds;
+- (MTLRenderPipelineDescriptor *)rdna4BaseDescriptor;
+- (uint64_t)rdna4ICBToken;
+- (BOOL)rdna4ICBHasVsParams;
+- (BOOL)rdna4IsV4;
+- (const rdna4x_v4_bind_plan_t *)rdna4V4Plan;
+- (RDNA4RenderPipelineState *)rdna4Real;
+- (VkFormat)rdna4DSVk;
+- (uint32_t)rdna4SampleCount;
+- (BOOL)rdna4IsTessellation;
+- (const rdna4_tess_cfg_t *)tessCfg;
+- (const uint32_t *)needBindings;
+- (uint32_t)nNeed;
+- (BOOL)supportIndirectCommandBuffers;
+- (uint32_t)rdna4DSKey:(const RDNA4DSInfo *)dsi;
 @end
 
 @interface RDNA4ComputePipelineState : NSObject {
@@ -84,14 +176,129 @@ typedef struct {
     gm_compute_pso_fast_t _fast;
     RDNA4ResourceBindings *_bind;
     uint32_t _nominalLocal[3];
+    uint32_t _local[3];
     BOOL _noop;
     uint64_t _ownerToken;
+    NSLock *_lock;
+    NSMutableArray *_owned;
+    NSMutableDictionary *_variants;
+    NSMutableDictionary *_icbVariants;
+    id _hsFn;
+    RDNA4LinkCtx *_hsLk;
+    _Atomic uintptr_t _realp;
+    BOOL _icb;
+    uint64_t _icbToken;
+    BOOL _icbAllowFallback;
+    BOOL _icbGpuReady;
+    VkPipelineLayout _icbPl;
+    VkDescriptorSetLayout _icbDsl;
+    RDNA4PB *_icbPb;
+    uint32_t _icbNpb;
+    NSData *_icbSpv;
+    BOOL _lumaWorkgroup;
+    RDNA4WorkgroupSpec _wgSpec;
+    NSData *_spv;
+    char _ep[128];
+    VkShaderModule _sm;
+    VkPipelineLayout _pl;
+    VkDescriptorSetLayout _dsl;
+    VkDescriptorSetLayout _emptySet;
+    RDNA4PB *_pb;
+    uint32_t _npb;
+    uint32_t _pcSize;
+    uint32_t _pcOff;
+    int _mode;
+    BOOL _pushDesc;
+    BOOL _hasAddressRegistry;
+    BOOL _isV4;
+    BOOL _tensorMatrix;
+    BOOL _usesSubgroup;
+    rdna4x_v4_bind_plan_t _v4Plan;
+    uint32_t _v4ConstexprIdx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
+    VkSampler _v4ConstexprSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
+    RDNA4LogDictionary *_v4LogDict;
+    garnet_mps_wmma_kernel_info_t _mpsWmma;
+    RDNA4ArgumentTables _argumentTables;
+    rdna4_argument_scan_reflection_plan _scan;
+    rdna4vft_reflection_t _vft;
+    uint64_t _vftOwnerToken;
+    rdna4rtr_reflection_t _rt;
+    uint64_t _iftOwnerToken;
+    VkPipeline _tracePipeline;
+    VkPipelineLayout _traceLayout;
+    VkDescriptorSetLayout _traceDsl;
+    BOOL _tracePushDesc;
+    BOOL _traceUsesIFT;
+    uint32_t _traceProfile;
+    uint32_t _traceHitGroupCount;
+    RDNA4Buffer *_traceSBT;
+    VkStridedDeviceAddressRegionKHR _traceRegions[4];
+    MTLComputePipelineReflection *_reflection;
+    uint32_t _compiledLocals[32][3];
+    uint32_t _nCompiledLocals;
+    _Atomic uint64_t _uid;
 }
+- (instancetype)initWithDevice:(id)dev descriptor:(MTLComputePipelineDescriptor *)d
+                       options:(NSUInteger)options error:(NSError **)err;
+- (instancetype)initWithDevice:(id)dev function:(id)fn error:(NSError **)err;
+- (instancetype)initWithDevice:(id)dev function:(id)fn spv:(NSData *)spv meta:(NSDictionary *)meta fname:(NSString *)fname error:(NSError **)err;
+- (instancetype)initWithDevice:(id)dev function:(id)fn spv:(NSData *)spv metaData:(NSData *)metaData meta:(NSDictionary *)meta fname:(NSString *)fname error:(NSError **)err;
+- (instancetype)initPlaceholderWithDevice:(id)device function:(id)fn;
+- (id)device;
+- (NSString *)label;
+- (void)setLabel:(NSString *)labelText;
+- (BOOL)supportIndirectCommandBuffers;
 - (VkPipeline)vkPipeline;
 - (VkPipelineLayout)vkLayout;
+- (VkPipelineLayout)layout;
+- (VkDescriptorSetLayout)dsl;
+- (const RDNA4PB *)pb;
+- (uint32_t)npb;
+- (VkPipelineLayout)icbLayout;
+- (VkDescriptorSetLayout)icbDsl;
+- (VkPipeline)icbPipelineForLocal:(const uint32_t *)l;
+- (const RDNA4PB *)icbPb;
+- (uint32_t)icbNpb;
+- (BOOL)rdna4ICBAllowFallback;
+- (uint32_t)rdna4CopyCompiledLocals:(uint32_t (*)[3])outLocals maxCount:(uint32_t)maxCount;
 - (const uint32_t *)nominalLocal;
 - (BOOL)noop;
-- (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t[3])local multiRegion:(uint32_t)flags;
+- (BOOL)pushDesc;
+- (const rdna4_argument_scan_reflection_plan *)scanPlan;
+- (BOOL)rdna4HasAddressRegistry;
+- (BOOL)rdna4IsV4;
+- (BOOL)rdna4IsTensorMatrix;
+- (NSString *)rdna4MatmulPath;
+- (const rdna4x_v4_bind_plan_t *)rdna4V4Plan;
+- (const uint32_t *)rdna4V4ConstexprIndices;
+- (RDNA4LogDictionary *)rdna4V4LogDict;
+- (const garnet_mps_wmma_kernel_info_t *)rdna4MpsWmmaInfo;
+- (uint32_t)pcSize;
+- (uint32_t)pcOffset;
+- (int)mode;
+- (const RDNA4WorkgroupSpec *)rdna4WorkgroupSpec;
+- (BOOL)rdna4LumaWorkgroup;
+- (BOOL)rdna4IsCacheable;
+- (RDNA4ComputePipelineState *)rdna4Real;
+- (BOOL)rdna4HotRebuild;
+- (void)rdna4EnableICBForDescriptor:(MTLComputePipelineDescriptor *)descriptor;
+- (BOOL)rdna4ValidateTensorMatrixBindings:(const RDNA4StageState *)st cb:(RDNA4CommandBuffer *)cb dev:(id)dev;
+- (void)rdna4SetReflection:(MTLComputePipelineReflection *)reflection;
+- (id)reflection;
+- (BOOL)rdna4TraceExtent:(const uint32_t *)grid local:(const uint32_t *)local exact:(BOOL)exact extent:(uint32_t *)extent;
+- (BOOL)rdna4TraceUsesIFT;
+- (BOOL)rdna4V4TraceCommand:(VkCommandBuffer)cmd cb:(RDNA4CommandBuffer *)cb dev:(id)dev stageState:(const RDNA4StageState *)st pushBuf:(const uint8_t *)pushBuf extent:(const uint32_t *)extent;
+- (VkPipeline)pipelineForLocal:(const uint32_t *)l;
+- (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect;
+- (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect threadgroupBytes:(NSUInteger)bytes;
+- (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect threadgroupElems:(const uint32_t *)elems elemCount:(uint32_t)elemCount;
+- (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t[3])local multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLengths tgCount:(uint32_t)tgCount;
+- (const RDNA4ArgumentTables *)argumentTables;
+@end
+
+@interface RDNA4ComputePipelineState (RDNA4ComputeICBInternal)
+- (BOOL)rdna4PrepareICBGPUVariant:(NSError **)err;
+- (uint64_t)rdna4ICBToken;
 @end
 
 /* Cross-TU pipeline, SPIR-V cache, dummy resource, and binding entry points. */
@@ -112,6 +319,7 @@ GARNET_INTERNAL_EXTERN RDNA4Texture *rdna4_dummy_texture_write(id dev);
 GARNET_INTERNAL_EXTERN RDNA4Texture *rdna4_dummy_null_texture(id dev, uint32_t shape);
 GARNET_INTERNAL_EXTERN RDNA4Texture *rdna4_dummy_null_image(id dev, const rdna4ns_shape *shape);
 GARNET_INTERNAL_EXTERN VkBufferView rdna4_dummy_null_texel(id dev, const rdna4ns_shape *shape, const char **whyOut);
+GARNET_INTERNAL_EXTERN NSArray *rdna4_icb_compute_reg_for_device(id dev);
 GARNET_INTERNAL_EXTERN RDNA4SamplerState *rdna4_dummy_sampler(id dev);
 
 GARNET_INTERNAL_EXTERN VkDescriptorSetLayout rdna4_v4_bindless_layout(void);

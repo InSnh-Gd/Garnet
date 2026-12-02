@@ -4,6 +4,10 @@
 #ifndef GARNET_RESOURCES_INTERNAL_H
 #define GARNET_RESOURCES_INTERNAL_H
 
+#ifdef __OBJC__
+#import "garnet_metal_internal.h"
+#endif
+
 #include "garnet_vram_surf.h"
 
 #ifndef GARNET_INTERNAL_EXTERN

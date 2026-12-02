@@ -4,6 +4,10 @@
 #ifndef GARNET_SHADERS_INTERNAL_H
 #define GARNET_SHADERS_INTERNAL_H
 
+#ifdef __OBJC__
+#import "garnet_metal_internal.h"
+#endif
+
 #include "garnet_binary_archive.h"
 #include "garnet_dynlib_vft.h"
 
@@ -199,6 +203,11 @@
 - (MTLResourceID)gpuResourceID API_AVAILABLE(macos(13.0));
 @end
 
+typedef struct {
+    VkPipelineCache owned;
+    VkPipelineCache prev;
+} rdna4_ba_vkcache_scope_t;
+
 GARNET_INTERNAL_EXTERN VkPipelineCache rdna4_ba_vkcache(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_parse_vft_from_meta(NSDictionary *meta, rdna4vft_reflection_t *outVft, NSError **err);
 GARNET_INTERNAL_EXTERN void rdna4_ba_vkcache_scope_begin(rdna4_ba_vkcache_scope_t *sc, NSData *initialData,
@@ -231,5 +240,10 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_list_exported_symbols_for_module(
 
 GARNET_INTERNAL_EXTERN BOOL rdna4x_sandboxed(void);
 GARNET_INTERNAL_EXTERN void rdna4_sync_note_async_success(void);
+GARNET_INTERNAL_EXTERN BOOL rdna4x_stage2_link_collect(id linkedFns, id preloadedLibs,
+                                                       NSArray<NSDictionary *> **depsOut,
+                                                       NSArray<NSDictionary *> **visOut,
+                                                       NSArray<NSDictionary *> **libsOut,
+                                                       NSString **whyOut);
 
 #endif /* GARNET_SHADERS_INTERNAL_H */

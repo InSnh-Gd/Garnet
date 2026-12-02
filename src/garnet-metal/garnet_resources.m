@@ -396,7 +396,7 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
             _buf = VK_NULL_HANDLE;
         }
         if (_hpHeap && _heapAllocId) {
-            gm_heap_alloc_free(&_hpHeap->_alloc, _heapAllocId);
+            gm_heap_alloc_free(&((RDNA4Heap *)_hpHeap)->_alloc, _heapAllocId);
         } else if (!_hpHeap && _mem.mem != VK_NULL_HANDLE) {
             if (_isImported && RDNA4R.ok && RDNA4R.coreDev.vk.free_memory) {
                 RDNA4R.coreDev.vk.free_memory(RDNA4R.dev, _mem.mem, NULL);
@@ -429,7 +429,7 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
 - (VkDeviceSize)rdna4VkOffset { return (VkDeviceSize)0u; }
 
 - (VkBuffer)vkBuffer {
-    return _hasManaged ? _managed.active_buf : _buf;
+    return _hasManaged ? _managed.active_buf : (_buf ?: _vkbuf);
 }
 
 - (uint32_t)rdna4BackingGen {
@@ -440,11 +440,11 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     if (_hasManaged) {
         return (uint64_t)gm_managed_pin_bda(&RDNA4R.managedMgr, &_managed, GM_BDA_PIN_GPU_ADDRESS);
     }
-    return (uint64_t)_va;
+    return (uint64_t)(_va ?: _gpuAddress);
 }
 
 - (uint64_t)rdna4InternalGpuAddress {
-    return _hasManaged ? (uint64_t)gm_managed_internal_va(&_managed) : (uint64_t)_va;
+    return _hasManaged ? (uint64_t)gm_managed_internal_va(&_managed) : (uint64_t)(_va ?: _gpuAddress);
 }
 
 - (void)didModifyRange:(NSRange)r {
@@ -469,6 +469,11 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     return (id<MTLTexture>)[[RDNA4Texture alloc] initWithBuffer:self descriptor:desc
                                                         offset:offset bytesPerRow:bytesPerRow];
 }
+
+- (BOOL)rdna4ManagedHasDirty {
+    return _hasManaged && (_managed.dirty.count > 0u);
+}
+- (BOOL)rdna4ResourceAliasable { return _aliasable; }
 
 - (void)addDebugMarker:(NSString *)marker range:(NSRange)range { (void)marker; (void)range; }
 - (void)removeAllDebugMarkers {}
