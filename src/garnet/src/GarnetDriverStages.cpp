@@ -16,6 +16,7 @@
 #include "amd/garnet_power_policy_pure.h"
 #include "amd/native_s1b.h"
 #include "amd/thm_telemetry_pure.h"
+#include "amd/garnet_telemetry.hpp"
 #include "amd/vbios_rom.h"
 #include "fw/fw_table.h"
 #include "psp.hpp"
@@ -878,6 +879,8 @@ void GarnetDriver::runStages(uint32_t target) {
 			                                           amdgpu::smu_version_from_device(*ctx.dev)));
 		}
 	}
+	amdgpu::telemetry_v2_init(dev, ctx.smu, thmBaseDword, rmmioSize);
+	amdgpu::telemetry_v2_sync_vram(&ctx);
 	if (ctx.gfx.num_active_cus != 0u)
 		setProperty("ASIC,ActiveCUs", static_cast<uint64_t>(ctx.gfx.num_active_cus), 32);
 	if (ctx.mesFailed) setProperty("Garnet,MESFailed", true);

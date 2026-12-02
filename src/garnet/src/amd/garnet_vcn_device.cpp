@@ -1,4 +1,5 @@
 #include "garnet_vcn_device.h"
+#include "garnet_telemetry_pure.h"
 #include "amdgpu_init.h"
 #include "amdgpu_log.h"
 #include "garnet_native_boot_pure.h"
@@ -380,6 +381,9 @@ void poll_user(BringupContext &ctx, uint64_t now) {
             video.pendingVmid = 0;
             video.pendingFlushed = false;
             video.pendingFlushedTlbSeq = 0;
+            video.pendingSessSlot = 0;
+            video.pendingSessId = 0;
+            video.pendingSubmitNs = 0;
             if (reset == kIOReturnSuccess && !video.suspended && (status & (1u << video.pendingIndex))) {
                 reset = start_instance(ctx, video.pendingIndex, (status & kProbeDpg) != 0);
                 if (reset == kIOReturnSuccess) reset = probe_fence(ctx, video.pendingIndex);
@@ -389,8 +393,18 @@ void poll_user(BringupContext &ctx, uint64_t now) {
         AMDGPU_LOG("vcn", "instance %u timeout reset: %#x", video.pendingIndex, reset);
         n1c_irq_notify();
         if (instance.retired != instance.emitted) return;
-    } else if (video.pendingFlushed && video.pendingOwner && video.pendingVmid) {
-        (void)video.vmids.flushComplete(video.pendingOwner, video.pendingVmid, video.pendingFlushedTlbSeq);
+    } else {
+        if (video.pendingFlushed && video.pendingOwner && video.pendingVmid) {
+            (void)video.vmids.flushComplete(video.pendingOwner, video.pendingVmid, video.pendingFlushedTlbSeq);
+        }
+        if (video.pendingSessId != 0u && video.pendingSubmitNs != 0ull) {
+            uint64_t nowNs = 0ull;
+            absolutetime_to_nanoseconds(now, &nowNs);
+            const uint64_t deltaNs = garnet_telem::vcn_elapsed_ns(video.pendingSubmitNs, nowNs);
+            if (deltaNs > 0ull) {
+                n1c_credit_session_gpu_time(video.pendingSessSlot, video.pendingSessId, deltaNs);
+            }
+        }
     }
     video.userRetired = video.userEmitted;
     video.jobDeadline = 0;
@@ -399,6 +413,9 @@ void poll_user(BringupContext &ctx, uint64_t now) {
     video.pendingVmid = 0;
     video.pendingFlushed = false;
     video.pendingFlushedTlbSeq = 0;
+    video.pendingSessSlot = 0;
+    video.pendingSessId = 0;
+    video.pendingSubmitNs = 0;
     if (video.rebindAllAfterDrain) detach_idle_vmids_for_powerdown(ctx);
     if (!video.suspended && instance.ringEnabled) {
         uint64_t idleDeadline = 0;
@@ -679,7 +696,8 @@ uint32_t submit_mask(const BringupContext &ctx) {
 }
 
 kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey, uint64_t root, uint64_t tlbSeq,
-                          const UserIb &ib, BatchUsage usage, uint32_t &instanceMask, uint64_t &sequence, uint64_t &fault) {
+                          const UserIb &ib, BatchUsage usage, uint32_t &instanceMask, uint64_t &sequence, uint64_t &fault,
+                          uint32_t sessSlot, uint32_t sessId) {
     auto &video = ctx.vcn;
     if (!submit_mask(ctx)) return kIOReturnNotReady;
     IOLockLock(video.lock);
@@ -774,6 +792,12 @@ kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey,
         video.pendingVmid = grant.vmid;
         video.pendingFlushed = grant.flush && (prefixWords != 0);
         video.pendingFlushedTlbSeq = video.pendingFlushed ? grant.flushSeq : 0;
+        video.pendingSessSlot = sessSlot;
+        video.pendingSessId = sessId;
+        uint64_t submitNs = 0ull;
+        absolutetime_to_nanoseconds(now, &submitNs);
+        video.pendingSubmitNs = submitNs;
+        if (sessId != 0u) n1c_note_session_submit(sessSlot, sessId, now);
         clock_interval_to_deadline(static_cast<uint32_t>(kJobTimeoutNs / 1000000), kMillisecondScale, &video.jobDeadline);
         sequence = ++video.userEmitted;
         return kIOReturnSuccess;

@@ -231,6 +231,8 @@ static IOReturn smu_repin_uclk_after_wake(DeviceContext &dev, SMUContext &smu, u
 	dev.pinned = true;
 	return kIOReturnSuccess;
 }
+static void telemetry_v2_arm(bool) {}
+static void telemetry_v2_sync_vram(const BringupContext *) {}
 }
 struct GarnetDriver : OSObject {
 	amdgpu::DeviceContext dev;

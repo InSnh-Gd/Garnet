@@ -18,6 +18,7 @@ LEAVES = [
     ('GarnetCommandQueue',  'IOAccelCommandQueue',      []),
     ('GarnetDisplayPipe',   'IOAccelDisplayPipe',       [277]),            # aux 0.0.3: performTransaction, hand-written (its generated declaration is a placeholder)
     ('GarnetStatistics',    'IOAccelStatistics2',       [36]),             # ABI 5: writePerformanceStats, hand-written (its generated declaration is a placeholder)
+    ('IOAccelGarnetSubmitter', 'IOAccelSubmitter2',     [18, 95, 184, 185, 266, 286, 292]), # ABI 6: free, serializeProperties, start, stop, externalMethod, clientClose, clientMemoryForType
     # aux 0.0.4 (M5, GarnetFramebuffer): the monitor B framebuffer. IOFramebuffer (IOGraphicsFamily, 350 slots, size 0x1d0, 8 pure: 309 and 312-318) is the SDK's class; the slots the leaf overrides besides
     # the OSDefine three and the pure ones: 184 start, 310 getVRAMRange, 311 enableController, 319 setDisplayMode, 322 getStartupDisplayMode, 325 / 326 set / getAttribute, 330 getConnectionCount, 331 / 332 set / getAttributeForConnection,
     # 344 hasDDCConnect, 345 getDDCBlock. Everything else (305 isConsoleDevice, 346-348 the interrupts, ...) is the family's own. The whole vtable (slots 0-349, so 305-348 included) is gated.
@@ -42,9 +43,9 @@ TRAMP = {
 # slots overridden by hand in GarnetAccel.cpp (not generated), per tramp leaf
 HAND = {'GarnetEventMachine': [35], 'GarnetDisplayPipe': [277]}
 
-# The managed subclass count is fixed at 14; total vtable slots are summed dynamically from model.json
+# The managed subclass count is fixed at 15; total vtable slots are summed dynamically from model.json
 # via expected_slots(classes_map), with an optional GARNET_EXPECT_SLOTS override for pinned checks.
-EXPECT_CLASSES = 14
+EXPECT_CLASSES = 15
 
 
 def expected_slots(classes_map):

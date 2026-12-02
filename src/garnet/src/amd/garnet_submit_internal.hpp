@@ -35,6 +35,8 @@
 #include "amdgpu_sysmem.h"
 #include "garnet_app_policy_pure.h"   // 0.0.640 (G4): the APP role, the allow-list, the budget report, the close-path mapping rule (boot-arg garnet-apps=1, default OFF)
 #include "garnet_s3_driver_pure.h"
+#include "garnet_telemetry.hpp"
+#include "garnet_telemetry_pure.h"
 #include <pexpert/pexpert.h>  // 0.0.623: PE_parse_boot_argn (rdna4-g1)
 
 #define N1C_LOG(fmt, ...) AMDGPU_LOG("native-s1c", fmt, ##__VA_ARGS__)
@@ -137,6 +139,8 @@ struct Session {
     uint64_t  emittedKcq;      // raw monotonic seqno of THIS session's last KCQ compute Submit. Written under gKcqRingLock; atomics
     uint64_t  emittedVcn;
     uint64_t  failedVcn;
+    uint64_t  lastSubmittedAbsTime; // mach_absolute_time() ticks of last GFX/KCQ/VCN submit (atomic)
+    uint64_t  accumulatedGpuTimeNs; // cumulative retired GFX/KCQ/VCN execution time in ns (atomic)
     uint32_t  videoInstanceMask;
     // 0.0.627 (G2): identity. lock / slot / vmid never change once the slot exists; id / open / ws are written under gCliLock at open and close.
     IOLock   *lock;            // THIS session's lock: its tables and counters (the old client lock's job for one session). Allocated with the slot, never freed
@@ -230,6 +234,7 @@ uint32_t bo_gpu_gl2_inv(Session *s);
 uint32_t bo_gpu_gl2_inv_async(uint64_t *seqOut);
 uint32_t wait_kernel_seq(uint64_t targetSeq);
 void n1c_drain_deferred_vram_locked(bool waitAll = false);
+void n1c_reset_ring_accounting(uint64_t nowNs);
 void n1c_s3_reinit_clear_helpers(BringupContext &ctx);
 void n1c_s3_rezero_sdma_src(BringupContext &ctx);
 uintptr_t clear_pt_owner();
@@ -327,6 +332,7 @@ struct PtMem {
                 if (a.size < kArenaBlockBytes || a.gpu_va < gCtx->gmc.vram_start || !bar0_range_ok(*gCtx->dev, off, a.size)) { gCtx->gmc.vram_alloc.free(a); return 0ull; }
                 gPt[gPtN] = a;
                 idx = gPtN++;
+                telemetry_v2_sync_vram(gCtx);
             }
             bar0_memset_vram(*gCtx->dev, gPt[idx].gpu_va - gCtx->gmc.vram_start, 0, kArenaBlockBytes);   // a reused block is zeroed again
             s->blk[s->nblk++] = (uint16_t)idx;

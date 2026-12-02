@@ -18,6 +18,7 @@
 #include "amd/amdgpu_log.h"
 #include "amd/amdgpu_asic.h"
 #include "amd/garnet_vcn_device.h"
+#include "amd/garnet_telemetry.hpp"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -424,6 +425,93 @@ int32_t op_get_telemetry(void *ctx, int32_t *temp_c, uint32_t *fan_rpm, uint32_t
 	return rc;
 }
 
+int32_t op_get_telemetry_v2(void *ctx, struct GarnetTelemetryV2 *out) {
+	if (!out) return (int32_t)kIOReturnBadArgument;
+	Dev *d = (Dev *)ctx;
+	if (!d || d != __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&d->magic, __ATOMIC_ACQUIRE) != kDevMagic ||
+	    __atomic_load_n(&gLinked, __ATOMIC_ACQUIRE) == 0u) {
+		*out = GarnetTelemetryV2 {};
+		return (int32_t)kIOReturnNotReady;
+	}
+	return amdgpu::telemetry_v2_read(out);
+}
+
+int32_t op_get_client_gpu_time(void *ctx, void *token, uint64_t *last_submitted_abs_time, uint64_t *accumulated_gpu_time_ns) {
+	(void)ctx;
+	if (!token || !last_submitted_abs_time || !accumulated_gpu_time_ns) return (int32_t)kIOReturnBadArgument;
+	auto *uc = static_cast<IOAccelGarnetNativeClient *>(token);
+	uc->readGpuTime(last_submitted_abs_time, accumulated_gpu_time_ns);
+	return (int32_t)kIOReturnSuccess;
+}
+
+int32_t op_submitter_open(void *ctx, void *accel, void *task, void *securityID, uint32_t type, void *userClient, void **tokenOut) {
+	if (!userClient || !tokenOut) return (int32_t)kIOReturnBadArgument;
+	*tokenOut = nullptr;
+	Dev *d = (Dev *)ctx;
+	bool live = false;
+	bool isAccel = false;
+	GarnetDriver *owner = nullptr;
+	bool linkLive = false;
+	if (gLock) {
+		IOLockLock(gLock);
+		live = d != nullptr && d == __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) && d->magic == kDevMagic;
+		isAccel = live && accel != nullptr && accel == d->accel;
+		linkLive = __atomic_load_n(&gLinked, __ATOMIC_ACQUIRE) != 0u;
+		owner = gOwner;
+		if (owner) owner->retain();
+		IOLockUnlock(gLock);
+	}
+	const uint32_t v = garnetmetal::native_open_verdict(type == GARNET_METAL_UC_GARNETN, live, isAccel, linkLive && owner != nullptr);
+	if (v != garnetmetal::kOk) {
+		if (owner) owner->release();
+		return (int32_t)v;
+	}
+	IOAccelGarnetNativeClient *uc = nullptr;
+	const IOReturn rc = IOAccelGarnetNativeClient::createDelegated(
+	    owner, static_cast<IOService *>(accel), (task_t)task, securityID, type,
+	    static_cast<IOUserClient *>(userClient), &uc);
+	if (rc == kIOReturnSuccess) {
+		if (uc) *tokenOut = uc;
+		else { owner->release(); return (int32_t)kIOReturnInternalError; }
+	}
+	owner->release();
+	return (int32_t)rc;
+}
+
+void op_submitter_close(void *ctx, void *token, uint32_t flags) {
+	(void)ctx;
+	if (!token) return;
+	auto *uc = static_cast<IOAccelGarnetNativeClient *>(token);
+	uc->closeDelegated((flags & GARNET_SUBMITTER_CLOSE_RELEASE) != 0u ? "submitter-free" : "submitter-close");
+	if ((flags & GARNET_SUBMITTER_CLOSE_RELEASE) != 0u) {
+		uc->release();
+	}
+}
+
+int32_t op_submitter_external_method(void *ctx, void *token, uint32_t selector, void *args, void *dispatch, void *target, void *reference) {
+	(void)ctx;
+	if (!token || !args) return (int32_t)kIOReturnBadArgument;
+	auto *uc = static_cast<IOAccelGarnetNativeClient *>(token);
+	return (int32_t)uc->externalMethod(selector,
+	                                   static_cast<IOExternalMethodArguments *>(args),
+	                                   static_cast<IOExternalMethodDispatch *>(dispatch),
+	                                   static_cast<OSObject *>(target),
+	                                   reference);
+}
+
+int32_t op_submitter_client_memory(void *ctx, void *token, uint32_t type, uint32_t *options, void **memoryOut) {
+	(void)ctx;
+	if (!token || !memoryOut) return (int32_t)kIOReturnBadArgument;
+	auto *uc = static_cast<IOAccelGarnetNativeClient *>(token);
+	IOOptionBits opts = options ? static_cast<IOOptionBits>(*options) : 0u;
+	IOMemoryDescriptor *md = nullptr;
+	const IOReturn rc = uc->clientMemoryForType(type, options ? &opts : nullptr, &md);
+	if (options) *options = static_cast<uint32_t>(opts);
+	*memoryOut = md;
+	return (int32_t)rc;
+}
+
 // Called by GarnetAccelerator::start after IOGraphicsAccelerator2::start and BEFORE registerService().
 // Non-zero causes the aux kext to unwind family start and never register the accelerator.
 int32_t op_pre_register(void *ctx, void *accelPtr) {
@@ -508,7 +596,7 @@ int32_t op_pre_register(void *ctx, void *accelPtr) {
 	return (int32_t)kIOReturnSuccess;
 }
 
-// ABI 5 tables: pci_device is NULL (direct IOPCIDevice provider); pre_register and get_telemetry are populated in both.
+// ABI 6 tables: pci_device is NULL (direct IOPCIDevice provider); pre_register, get_telemetry, telemetry v2, and submitter hooks are populated in both.
 const GarnetMetalOps gOps = {
 	GARNET_METAL_OPS_MAGIC, GARNET_METAL_ABI, (uint32_t)sizeof(GarnetMetalOps), GARNET_KEXT_BUILD, garnetmetal::kOpsFlags, 0u,
 	op_device_open, op_device_close, op_populate_config, op_stamp_memory, op_stamp_va, op_task_window,
@@ -518,6 +606,12 @@ const GarnetMetalOps gOps = {
 	op_native_open,
 	op_pre_register,
 	op_get_telemetry,
+	op_get_telemetry_v2,
+	op_get_client_gpu_time,
+	op_submitter_open,
+	op_submitter_close,
+	op_submitter_external_method,
+	op_submitter_client_memory,
 };
 
 const GarnetMetalOps gOpsOff = {
@@ -529,6 +623,12 @@ const GarnetMetalOps gOpsOff = {
 	op_native_open,
 	op_pre_register,
 	op_get_telemetry,
+	op_get_telemetry_v2,
+	op_get_client_gpu_time,
+	op_submitter_open,
+	op_submitter_close,
+	op_submitter_external_method,
+	op_submitter_client_memory,
 };
 
 } // namespace

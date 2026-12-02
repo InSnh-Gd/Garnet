@@ -14,7 +14,7 @@
 
 namespace garnetaccel_latebind {
 
-constexpr uint32_t kAccelClassCount        = 14u;
+constexpr uint32_t kAccelClassCount        = 15u;
 constexpr uint32_t kVtableHeaderPtrs       = 2u;
 constexpr uint32_t kMaxClassSlots          = 512u;
 constexpr uint32_t kMinClassSlots          = 32u;
@@ -63,8 +63,8 @@ struct AccelClassSpec {
     AccelOwnerFamily owner;
 };
 
-// 14-class manifest matching src/garnet-accel/gates/leaves.py (25G332 reference baseline).
-constexpr AccelClassSpec kAccel14ClassSpecs[kAccelClassCount] = {
+// 15-class manifest matching src/garnet-accel/gates/leaves.py (25G332 reference baseline).
+constexpr AccelClassSpec kAccel15ClassSpecs[kAccelClassCount] = {
     { "GarnetAccelerator",      "IOGraphicsAccelerator2",
       "__ZN22IOGraphicsAccelerator210gMetaClassE", "__ZTV22IOGraphicsAccelerator2",
       "__ZN22IOGraphicsAccelerator2C2EPK11OSMetaClass", "__ZN22IOGraphicsAccelerator2D2Ev",
@@ -117,6 +117,10 @@ constexpr AccelClassSpec kAccel14ClassSpecs[kAccelClassCount] = {
       "__ZN18IOAccelStatistics210gMetaClassE", "__ZTV18IOAccelStatistics2",
       "__ZN18IOAccelStatistics2C2EPK11OSMetaClass", "__ZN18IOAccelStatistics2D2Ev",
       0x0068u, 48u, 0u, kOwnerIOAccel2 },
+    { "IOAccelGarnetSubmitter", "IOAccelSubmitter2",
+      "__ZN17IOAccelSubmitter210gMetaClassE", "__ZTV17IOAccelSubmitter2",
+      "__ZN17IOAccelSubmitter2C2EPK11OSMetaClass", "__ZN17IOAccelSubmitter2D2Ev",
+      0x0568u, 316u, 5u, kOwnerIOAccel2 },
     { "GarnetFramebuffer",      "IOFramebuffer",
       "__ZN13IOFramebuffer10gMetaClassE", "__ZTV13IOFramebuffer",
       "__ZN13IOFramebufferC2EPK11OSMetaClass", "__ZN13IOFramebufferD2Ev",
@@ -168,11 +172,11 @@ struct AccelBuildLayout {
     AccelBuildClassLayout classes[kAccelClassCount];
 };
 
-// Verified macOS 26.x multi-build fallback table (25G83 = 2,744 slots, 25G332 = 2,768 slots).
+// Verified macOS 26.x multi-build fallback table (25G83 = 3,056 slots, 25G332 = 3,084 slots).
 constexpr AccelBuildLayout kVerifiedBuildLayouts[] = {
     {
         { 25u, 'G', 83u },
-        2744u,
+        3056u,
         {
             { 0x0dd8u, 344u, 17u }, // IOGraphicsAccelerator2
             { 0x0d30u,  95u,  4u }, // IOAccelEventMachineFast2
@@ -187,12 +191,13 @@ constexpr AccelBuildLayout kVerifiedBuildLayouts[] = {
             { 0x06a8u, 333u,  0u }, // IOAccelCommandQueue
             { 0x0318u, 304u,  0u }, // IOAccelDisplayPipe
             { 0x0068u,  48u,  0u }, // IOAccelStatistics2
+            { 0x0568u, 312u,  5u }, // IOAccelSubmitter2
             { 0x01d0u, 350u,  8u }, // IOFramebuffer
         },
     },
     {
         { 25u, 'G', 332u },
-        2768u,
+        3084u,
         {
             { 0x0dd8u, 350u, 17u },
             { 0x0d30u,  95u,  4u },
@@ -207,6 +212,7 @@ constexpr AccelBuildLayout kVerifiedBuildLayouts[] = {
             { 0x06a8u, 337u,  0u },
             { 0x0318u, 306u,  0u },
             { 0x0068u,  48u,  0u },
+            { 0x0568u, 316u,  5u },
             { 0x01d0u, 350u,  8u },
         },
     },
@@ -586,7 +592,7 @@ inline AccelLateBindVerdict measure_live_vtable_slots(const uintptr_t *liveVtWit
 // multi-build table (25G83, 25G332); when allowDynamicDiscovery is true (backed by
 // SystemKernelExtensions.kc LC_SYMTAB + slide/UUID proof), accept any structurally
 // valid macOS 26.x layout dynamically. Fails closed otherwise.
-inline AccelLateBindVerdict resolve_14_class_layout(const ObservedClassBinding bindings[kAccelClassCount],
+inline AccelLateBindVerdict resolve_15_class_layout(const ObservedClassBinding bindings[kAccelClassCount],
                                                     bool allowDynamicDiscovery,
                                                     AccelResolvedLayout &out) {
     out = AccelResolvedLayout {};
@@ -638,14 +644,14 @@ inline AccelLateBindVerdict resolve_14_class_layout(const ObservedClassBinding b
     for (uint32_t c = 0u; c < kAccelClassCount; ++c) {
         out.classes[c].parentSize = bindings[c].liveClassSize;
         out.classes[c].nSlots = measuredSlots[c];
-        out.classes[c].pureSlots = kAccel14ClassSpecs[c].expectedPureSlots;
+        out.classes[c].pureSlots = kAccel15ClassSpecs[c].expectedPureSlots;
     }
     return AccelLateBindVerdict::kOk;
 }
 
-// Fail-closed 14-class structural verification + runtime vtable synthesis +
+// Fail-closed 15-class structural verification + runtime vtable synthesis +
 // garnetaccel::gate_compare() parity check against a resolved layout.
-inline AccelLateBindReport verify_and_synthesize_all_14_classes_for_layout(
+inline AccelLateBindReport verify_and_synthesize_all_15_classes_for_layout(
     bool slideVerified,
     bool uuidVerified,
     uint64_t accTextLo, uint64_t accTextHi,
@@ -677,7 +683,7 @@ inline AccelLateBindReport verify_and_synthesize_all_14_classes_for_layout(
 
     uint32_t expectedTotal = 0u;
     for (uint32_t c = 0u; c < kAccelClassCount; ++c) {
-        const AccelClassSpec &spec = kAccel14ClassSpecs[c];
+        const AccelClassSpec &spec = kAccel15ClassSpecs[c];
         const AccelBuildClassLayout &clsLay = layout.classes[c];
         const ObservedClassBinding &obs = bindings[c];
         const uint64_t textLo = (spec.owner == kOwnerIOAccel2) ? accTextLo : gfxTextLo;
@@ -787,7 +793,7 @@ inline AccelLateBindReport verify_and_synthesize_all_14_classes_for_layout(
 }
 
 // Convenience wrapper verifying against the latest verified fallback layout in the table.
-inline AccelLateBindReport verify_and_synthesize_all_14_classes(
+inline AccelLateBindReport verify_and_synthesize_all_15_classes(
     bool slideVerified,
     bool uuidVerified,
     uint64_t accTextLo, uint64_t accTextHi,
@@ -805,7 +811,7 @@ inline AccelLateBindReport verify_and_synthesize_all_14_classes(
     refLayout.matchedBuild = lay.build;
     refLayout.totalSlots = lay.totalSlots;
     for (uint32_t c = 0u; c < kAccelClassCount; ++c) refLayout.classes[c] = lay.classes[c];
-    return verify_and_synthesize_all_14_classes_for_layout(
+    return verify_and_synthesize_all_15_classes_for_layout(
         slideVerified, uuidVerified,
         accTextLo, accTextHi,
         gfxTextLo, gfxTextHi,
@@ -815,7 +821,7 @@ inline AccelLateBindReport verify_and_synthesize_all_14_classes(
 }
 
 // Fail-closed arming gate: runtime late-binding may ONLY transition to armed == true
-// after verify_and_synthesize_all_14_classes_for_layout() returns kOk + readyToRegister.
+// after verify_and_synthesize_all_15_classes_for_layout() returns kOk + readyToRegister.
 inline bool arm_latebind_from_report(const AccelLateBindReport &rep,
                                      bool &armedOut,
                                      AccelLateBindVerdict &verdictOut) {

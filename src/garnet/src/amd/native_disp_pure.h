@@ -109,7 +109,7 @@ constexpr bool fb_interlock_refuses(uint32_t action, uint64_t arg, bool displayN
 // ---- the ops table shape (ABI 5 / 168 bytes in both display-on and display-off modes) -------------------------------------
 struct OpsShape { uint32_t abi, size, dispFlags; };
 constexpr OpsShape ops_shape(bool latchOn) {
-    return latchOn ? OpsShape{ GARNET_METAL_ABI, GARNET_METAL_OPS_V5, GARNET_DISP_F_ON } : OpsShape{ GARNET_METAL_ABI, GARNET_METAL_OPS_V5, 0u };
+    return latchOn ? OpsShape{ GARNET_METAL_ABI, GARNET_METAL_OPS_V6, GARNET_DISP_F_ON } : OpsShape{ GARNET_METAL_ABI, GARNET_METAL_OPS_V6, 0u };
 }
 
 // ---- the factory mask -------------------------------------------------------------------------------------------------------------------------------------

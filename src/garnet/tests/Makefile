@@ -84,7 +84,7 @@ EXTENDED_ROOT_TESTS := $(BUILD)/native_s1c_test $(BUILD)/native_hostimport_test 
   $(BUILD)/native_g1_test $(BUILD)/native_g2_test $(BUILD)/native_g4_test \
   $(BUILD)/native_g5_test $(BUILD)/native_g6_test $(BUILD)/native_rebar_test \
   $(BUILD)/native_sdmaorder_test $(BUILD)/native_metal_test \
-  $(BUILD)/pat_diag_test $(BUILD)/thm_telemetry_test $(BUILD)/garnet_s3_kernel_test \
+  $(BUILD)/pat_diag_test $(BUILD)/thm_telemetry_test $(BUILD)/garnet_telemetry_test $(BUILD)/garnet_s3_kernel_test \
   $(BUILD)/s3_baco_test $(BUILD)/cold_post_test
 LIVERASTER_TEST := $(BUILD)/dcn_liveraster_test
 LIVERASTER_ARGS := $(SRC)/dcn/dcn.cpp $(SRC)/GarnetDriver.cpp $(SRC)/dcn/agdc_service.cpp
@@ -423,6 +423,9 @@ $(BUILD)/pat_diag_test: pat_diag_test.cpp $(SRC)/amd/pat_diag_pure.h | $(BUILD)
 
 $(BUILD)/thm_telemetry_test: thm_telemetry_test.cpp $(SRC)/amd/thm_telemetry_pure.h $(SRC)/amd/amdgpu_ip.h $(SRC)/GarnetMetalOps.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
+
+$(BUILD)/garnet_telemetry_test: garnet_telemetry_test.cpp $(SRC)/amd/garnet_telemetry_pure.h $(SRC)/amd/thm_telemetry_pure.h $(SRC)/amd/garnet_multisession_pure.h $(SRC)/GarnetMetalOps.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread $< -o $@
 
 $(BUILD)/garnet_boot_seq_test: garnet_boot_seq_test.cpp $(SRC)/amd/garnet_boot_seq_pure.h $(SRC)/amd/garnet_boot_default_pure.h $(SRC)/amd/garnet_boot_watchdog_pure.h $(SRC)/amd/native_disp_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread $< -o $@

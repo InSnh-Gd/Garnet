@@ -55,6 +55,7 @@ void n1c_drain_deferred_vram_locked(bool waitAll) {
         }
     }
     gDeferVramN = wr;
+    telemetry_v2_sync_vram(gCtx);
 }
 
 static bool defer_vram_push_locked(const VRAMAllocation &a, uint64_t retireSeq,
@@ -292,6 +293,8 @@ void bo_release(Session *s, uint32_t h, RelMode mode, DetachedSysMem *defer) {
     if (b.kind == kBoGtt) s->gttUsed -= b.size;
     else if (b.kind == kBoHost) s->importedBytes = import_after_free(s->importedBytes, b.size);   // 0.0.612 (a leaked host BO: its pages stay wired, only the software record goes)
     else s->vramBytes -= b.size;
+    if (b.kind == kBoGtt || b.kind == kBoHost) telemetry_v2_sub_sys(b.size);
+    else telemetry_v2_sync_vram(gCtx);
     s->nBos--;
     s->boUsed[h] = 0;
     if (h < s->boFreeHint || s->boFreeHint == 0u) s->boFreeHint = h;
@@ -460,6 +463,7 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
             if (isVis) gCtx->gmc.vram_alloc.free(a); else gCtx->gmc.vram_alloc_hi.free(a);
             if (budgeted) gVramOthers = gVramOthers >= a.size ? gVramOthers - a.size : 0ull;
             if (visCounted) gVisOthers = gVisOthers >= a.size ? gVisOthers - a.size : 0ull;
+            telemetry_v2_sync_vram(gCtx);
         };
 
         if (zeroRc != kOk) {
@@ -499,6 +503,7 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
             s->vramBytes += p.size;
             s->bo[h] = b;
             bo_note_allocated(s, h);
+            telemetry_v2_sync_vram(gCtx);
             const uint32_t bits = (isVis ? (isDcc ? 0u : RDNA4N_PLACED_CPU_MAPPABLE) : RDNA4N_PLACED_HI_POOL) | RDNA4N_PLACED_ZEROED;
             out[0] = h; out[1] = p.size; out[2] = RDNA4N_GEM_DOMAIN_VRAM; out[3] = bits;
             rc = kIOReturnSuccess;
@@ -518,6 +523,7 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
         if (p.size > s->gttMaxBo || would_exceed(s->gttUsed, p.size, s->gttCap)) { rc = kIOReturnNoMemory; break; }
         b.kind = kBoGtt; b.gmd = gmd; b.hpages = gpages; b.hpageCount = gpageCount;
         s->gttUsed += p.size;
+        telemetry_v2_add_sys(p.size);
         if (multi) {
             if (s->ws) { b.sysCounted = 1u; gSysHeld = rdna4native::g2::sat_add(gSysHeld, p.size); }
             else {
@@ -586,6 +592,7 @@ bool n1c_vram_alloc_excl(BringupContext &ctx, uint64_t bytes, uint64_t align, VR
         else
             ctx.gmc.vram_alloc.free(*out);
     }
+    if (ok) telemetry_v2_sync_vram(&ctx);
     IOLockUnlock(gCliLock);
     return ok;
 }
@@ -597,6 +604,7 @@ bool n1c_vram_alloc_excl_at(BringupContext &ctx, uint64_t gpuVa, uint64_t bytes,
         rdna4rebar::vis_vram_range_ok(gpuVa, bytes, ctx.gmc.vram_start, ctx.dev->vramLimit, ctx.dev->bar0Size, ctx.dev->vramSizeBytes) &&
         ctx.gmc.vram_alloc.alloc_at(gpuVa, bytes, out)) {
         ok = true;
+        telemetry_v2_sync_vram(&ctx);
     }
     IOLockUnlock(gCliLock);
     return ok;
@@ -604,7 +612,10 @@ bool n1c_vram_alloc_excl_at(BringupContext &ctx, uint64_t gpuVa, uint64_t bytes,
 void n1c_vram_free_excl(BringupContext &ctx, const VRAMAllocation &a) {
     if (a.size == 0 || lazy_lock(&gCliLock) == nullptr) return;
     IOLockLock(gCliLock);
-    if (ctx.gmc.vram_alloc.is_inited()) ctx.gmc.vram_alloc.free(a);
+    if (ctx.gmc.vram_alloc.is_inited()) {
+        ctx.gmc.vram_alloc.free(a);
+        telemetry_v2_sync_vram(&ctx);
+    }
     IOLockUnlock(gCliLock);
 }
 bool n1c_vram_alloc_hi_excl(BringupContext &ctx, uint64_t bytes, uint64_t align, VRAMAllocation *out) {
@@ -613,6 +624,7 @@ bool n1c_vram_alloc_hi_excl(BringupContext &ctx, uint64_t bytes, uint64_t align,
     IOLockLock(gCliLock);
     if (ctx.gmc.vram_alloc_hi.is_inited() && ctx.gmc.vram_alloc_hi.alloc(bytes, align, out)) {
         ok = true;
+        telemetry_v2_sync_vram(&ctx);
     }
     IOLockUnlock(gCliLock);
     return ok;
@@ -620,7 +632,10 @@ bool n1c_vram_alloc_hi_excl(BringupContext &ctx, uint64_t bytes, uint64_t align,
 void n1c_vram_free_hi_excl(BringupContext &ctx, const VRAMAllocation &a) {
     if (a.size == 0 || lazy_lock(&gCliLock) == nullptr) return;
     IOLockLock(gCliLock);
-    if (ctx.gmc.vram_alloc_hi.is_inited()) ctx.gmc.vram_alloc_hi.free(a);
+    if (ctx.gmc.vram_alloc_hi.is_inited()) {
+        ctx.gmc.vram_alloc_hi.free(a);
+        telemetry_v2_sync_vram(&ctx);
+    }
     IOLockUnlock(gCliLock);
 }
 void n1c_vram_free_bytes_excl(BringupContext &ctx, uint64_t *visFree, uint64_t *hiFree) {
@@ -645,10 +660,12 @@ void n1c_d2_free(uint32_t inst) {
         return;
     }
     if (rdna4d2pin::free_action(gD2Held[sl] && gD2Ctx[sl] != nullptr, gD2Pinned[sl]) == rdna4d2pin::kFreeDo) {
+        BringupContext *d2c = gD2Ctx[sl];
         gD2Ctx[sl]->gmc.vram_alloc.free(gD2Buf[sl][0]);
         gD2Ctx[sl]->gmc.vram_alloc.free(gD2Buf[sl][1]);
         gD2Buf[sl][0] = VRAMAllocation {}; gD2Buf[sl][1] = VRAMAllocation {};
         gD2Held[sl] = false; gD2Ctx[sl] = nullptr;
+        telemetry_v2_sync_vram(d2c);
     }
     IOLockUnlock(gCliLock);
 }
@@ -986,6 +1003,7 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa, uin
         s->bo[h] = b;
         bo_note_allocated(s, h);
         s->importedBytes += size;
+        telemetry_v2_add_sys(size);
         taken = true;                                             // md and pages now belong to the BO record
         if (mapped) {
             va_idx_insert_at(s->maps, s->vaOrder, s->vaCount, s->mapHighWater, slot, VaEnt{ c.gpuStripped, size, 0, h, (uint32_t)flags });

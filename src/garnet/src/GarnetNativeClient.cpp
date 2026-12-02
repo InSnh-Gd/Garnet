@@ -61,6 +61,65 @@ IOReturn IOAccelGarnetNativeClient::create(GarnetDriver *owner, IOService *attac
 	return kIOReturnSuccess;
 }
 
+IOReturn IOAccelGarnetNativeClient::createDelegated(GarnetDriver *owner, IOService *accel, task_t owningTask, void *securityID, UInt32 type,
+                                                    IOUserClient *outerClient, IOAccelGarnetNativeClient **out) {
+	if (!owner || !accel || !outerClient || !out) return kIOReturnBadArgument;
+	if (static_cast<IOService *>(owner) == accel) return kIOReturnBadArgument;
+	auto *uc = OSTypeAlloc(IOAccelGarnetNativeClient);
+	if (!uc) return kIOReturnNoMemory;
+	if (!uc->initWithTask(owningTask, securityID, type, nullptr)) {
+		uc->release();
+		return kIOReturnNotPrivileged;
+	}
+	uc->owner = owner;
+	uc->route = rdna4native::policy::kRouteAccelerator;
+	uc->delegateClient = outerClient;
+	amdgpu::N1cRef ref { 0u, 0u };
+	const IOReturn rc = amdgpu::n1c_open(*owner->bringupContext(), uc->wsSession, &ref);
+	if (rc != kIOReturnSuccess) { uc->release(); return rc; }
+	uc->sessSlot = ref.slot; uc->sessId = ref.id;
+	if (uc->appSession) {
+		const IOReturn mrc = amdgpu::n1c_mark_app(ref, uc->appKey);
+		if (mrc != kIOReturnSuccess) { amdgpu::n1c_close(ref, "app mark refused"); uc->release(); return mrc; }
+	}
+	__atomic_store_n(&uc->opened, true, __ATOMIC_RELEASE);
+	const int pid = proc_selfpid();
+	char comm[32] {};
+	proc_name(pid, comm, (int)sizeof(comm));
+	NCLOG("session owner: slot %u session %u pid %d process \"%s\" route %u (submitter)",
+	      ref.slot, ref.id, pid, comm, (uint32_t)rdna4native::policy::kRouteAccelerator);
+	*out = uc;
+	return kIOReturnSuccess;
+}
+
+void IOAccelGarnetNativeClient::closeDelegated(const char *how) {
+	if (__atomic_exchange_n(&opened, false, __ATOMIC_ACQ_REL)) {
+		uint64_t lastSub = 0ull, accumNs = 0ull;
+		if (amdgpu::n1c_session_gpu_time(amdgpu::N1cRef{ sessSlot, sessId }, &lastSub, &accumNs)) {
+			__atomic_store_n(&cachedLastSubAbs, lastSub, __ATOMIC_RELEASE);
+			__atomic_store_n(&cachedAccumGpuNs, accumNs, __ATOMIC_RELEASE);
+		}
+		rdna4disp_on_ws_client_closed(wsSession);
+		IOUserClient *mapOwner = delegateClient ? delegateClient : static_cast<IOUserClient *>(this);
+		amdgpu::n1c_unmap_for_close(amdgpu::N1cRef{ sessSlot, sessId }, mapOwner);
+		amdgpu::n1c_close(amdgpu::N1cRef{ sessSlot, sessId }, how ? how : "submitter-close");
+	}
+}
+
+void IOAccelGarnetNativeClient::readGpuTime(uint64_t *lastSubmittedAbsTime, uint64_t *accumulatedGpuTimeNs) const {
+	if (!lastSubmittedAbsTime || !accumulatedGpuTimeNs) return;
+	if (__atomic_load_n(&opened, __ATOMIC_ACQUIRE)) {
+		uint64_t lastSub = 0ull, accumNs = 0ull;
+		if (amdgpu::n1c_session_gpu_time(amdgpu::N1cRef{ sessSlot, sessId }, &lastSub, &accumNs)) {
+			*lastSubmittedAbsTime = lastSub;
+			*accumulatedGpuTimeNs = accumNs;
+			return;
+		}
+	}
+	*lastSubmittedAbsTime = __atomic_load_n(&cachedLastSubAbs, __ATOMIC_ACQUIRE);
+	*accumulatedGpuTimeNs = __atomic_load_n(&cachedAccumGpuNs, __ATOMIC_ACQUIRE);
+}
+
 // Boot-arg garnet-metal-ws, latched once (0 unset, 1 off, 2 on; rdna4native::policy::kLatch*). Default ON; garnet-metal-ws=0 disables uid-88 admission.
 static volatile UInt32 gMetalWsLatch = rdna4native::policy::kLatchUnset;
 void IOAccelGarnetNativeClient::latchBootArgs() {

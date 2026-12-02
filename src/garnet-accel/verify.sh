@@ -81,7 +81,7 @@ if [ -n "$layout_pass_line" ]; then
     lhs=${layout_ratio%% *}
     rhs=${layout_ratio#* }
     if [ "$lhs" -gt 0 ] && [ "$lhs" -eq "$rhs" ]; then
-      ok "[GATE] aux 0.2.0: 14 classes / $lhs slots compared (GarnetFramebuffer included)"
+      ok "[GATE] aux 0.2.0: 15 classes / $lhs slots compared (GarnetFramebuffer included)"
     else
       no "[GATE] unexpected layout PASS slot ratio: ${lhs}/${rhs}"
     fi

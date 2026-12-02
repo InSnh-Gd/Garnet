@@ -187,13 +187,13 @@ bool init_latebind_bootkc() {
     (void)OSKextLoadKextWithIdentifier(kIOGraphicsBundleID);
     (void)OSKextLoadKextWithIdentifier(kIOAccel2BundleID);
 
-    // Every one of the 14 parent OSMetaClass singletons must be resident.
+    // Every one of the 15 parent OSMetaClass singletons must be resident.
     for (uint32_t i = 0u; i < kAccelClassCount; ++i) {
-        const OSMetaClass *mc = lookup_metaclass(kAccel14ClassSpecs[i].parentName);
+        const OSMetaClass *mc = lookup_metaclass(kAccel15ClassSpecs[i].parentName);
         if (!mc) {
             gLate.verdict = AccelLateBindVerdict::kSymbolResolutionFailed;
             IOLog("garnetaccel: bootkc-latebind FAIL-CLOSED missing parent OSMetaClass %s\n",
-                  kAccel14ClassSpecs[i].parentName);
+                  kAccel15ClassSpecs[i].parentName);
             return false;
         }
         gLate.classes[i].parentMeta = mc;
@@ -255,13 +255,13 @@ bool init_latebind_bootkc() {
         return false;
     }
 
-    // Resolve all 14 parent classes' gMetaClass, __ZTV, C2, D2 plus the 2 required non-virtuals.
-    SymbolQuery accQ[13u * 4u + 2u] {};
+    // Resolve all 15 parent classes' gMetaClass, __ZTV, C2, D2 plus the 2 required non-virtuals.
+    SymbolQuery accQ[(kAccelClassCount - 1u) * 4u + 2u] {};
     uint32_t accQCount = 0u;
     SymbolQuery gfxQ[4u] {};
     uint32_t gfxQCount = 0u;
     for (uint32_t c = 0u; c < kAccelClassCount; ++c) {
-        const AccelClassSpec &sp = kAccel14ClassSpecs[c];
+        const AccelClassSpec &sp = kAccel15ClassSpecs[c];
         SymbolQuery *dst = (sp.owner == kOwnerIOAccel2) ? (accQ + accQCount) : (gfxQ + gfxQCount);
         dst[0] = { sp.parentMetaSym,   0ULL, false };
         dst[1] = { sp.parentVtableSym, 0ULL, false };
@@ -286,7 +286,7 @@ bool init_latebind_bootkc() {
 
     // Gate 1A: Dual-anchor KASLR slide proof across IOAcceleratorFamily2 and IOGraphicsFamily.
     const uint64_t liveAccAnchor = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(gLate.classes[0].parentMeta));
-    const uint64_t liveGfxAnchor = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(gLate.classes[13].parentMeta));
+    const uint64_t liveGfxAnchor = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(gLate.classes[kAccelClassCount - 1u].parentMeta));
     uint64_t slide = 0ULL;
     const bool slideOk = verify_dual_anchor_slide(liveGfxAnchor, gfxQ[0].diskAddr,
                                                   liveAccAnchor, accQ[0].diskAddr, slide);
@@ -325,7 +325,7 @@ bool init_latebind_bootkc() {
     uint32_t accCursor = 0u;
     uint32_t gfxCursor = 0u;
     for (uint32_t c = 0u; c < kAccelClassCount; ++c) {
-        const AccelClassSpec &sp = kAccel14ClassSpecs[c];
+        const AccelClassSpec &sp = kAccel15ClassSpecs[c];
         const SymbolQuery *sq = (sp.owner == kOwnerIOAccel2) ? (accQ + accCursor) : (gfxQ + gfxCursor);
         if (sp.owner == kOwnerIOAccel2) accCursor += 4u;
         else gfxCursor += 4u;
@@ -351,7 +351,7 @@ bool init_latebind_bootkc() {
     }
 
     AccelResolvedLayout resolvedLayout {};
-    const AccelLateBindVerdict layV = resolve_14_class_layout(bindings, /*allowDynamicDiscovery=*/(slideOk && uuidOk), resolvedLayout);
+    const AccelLateBindVerdict layV = resolve_15_class_layout(bindings, /*allowDynamicDiscovery=*/(slideOk && uuidOk), resolvedLayout);
     if (layV != AccelLateBindVerdict::kOk) {
         gLate.verdict = layV;
         gLate.armed = false;
@@ -365,7 +365,7 @@ bool init_latebind_bootkc() {
                                    static_cast<uintptr_t>(kmod_info.size),
                                    &ownLo, &ownHi);
 
-    const AccelLateBindReport rep = verify_and_synthesize_all_14_classes_for_layout(
+    const AccelLateBindReport rep = verify_and_synthesize_all_15_classes_for_layout(
         slideOk, uuidOk,
         accTextLo, accTextHi,
         gfxTextLo, gfxTextHi,

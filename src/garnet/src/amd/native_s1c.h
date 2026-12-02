@@ -48,6 +48,10 @@ bool n1c_hello_done();
 bool n1c_hung();
 // Lock-free busy probe for the activity-driven SMU GFXCLK idle governor (true if GFX or KCQ has unretired work).
 bool n1c_rings_busy();
+// Lock-free per-session GPU execution time accounting (ABI 6 IOAccelSubmitter2 properties).
+void n1c_note_session_submit(uint32_t slot, uint32_t sessId, uint64_t absTicks);
+void n1c_credit_session_gpu_time(uint32_t slot, uint32_t sessId, uint64_t deltaNs);
+bool n1c_session_gpu_time(const N1cRef &ref, uint64_t *lastSubmittedAbsTime, uint64_t *accumulatedGpuTimeNs);
 // ABI 1.14: kernel-authoritative kill switch (synced with /private/tmp/garnet-off via root-only accel action 115).
 bool n1c_kill_switch();
 void n1c_set_kill_switch(bool on);

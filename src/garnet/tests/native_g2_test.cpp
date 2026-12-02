@@ -599,7 +599,7 @@ static void t11_pins(const std::string &root) {
     // the client: the session reference and the WindowServer flag
     expect(ncl.find("wsSession = d.reason == rdna4native::policy::kReasonWindowServer;") != std::string::npos && ncl.find("const amdgpu::N1cRef r { sessSlot, sessId };") != std::string::npos, "the client keeps its session reference and the WindowServer flag");
     expect(count_of(ncl, "(r, ") >= 20 && ncl.find("amdgpu::n1c_hello(si[0]") == std::string::npos, "every selector carries the client's own session");
-    expect(count_of(ncl, "rdna4disp_on_ws_client_closed(wsSession)") == 2 && count_of(ncl, "rdna4disp_on_ws_client_closed(adminClient)") == 0 && count_of(ncl, "rdna4disp_on_ws_client_closed(!") == 0,
+    expect(count_of(ncl, "rdna4disp_on_ws_client_closed(wsSession)") == 3 && count_of(ncl, "rdna4disp_on_ws_client_closed(adminClient)") == 0 && count_of(ncl, "rdna4disp_on_ws_client_closed(!") == 0,
            "the close-disarm hook is keyed on THIS session being WindowServer's, never on the admin flag");
     expect(dpure.find("constexpr bool ws_close_disarms(bool latchOn, bool closingIsWsSession) { return latchOn && closingIsWsSession; }") != std::string::npos, "the rule itself");
     expect(nclh.find("bool           wsSession { false };") != std::string::npos, "wsSession defaults to false (an unknown client never disarms)");

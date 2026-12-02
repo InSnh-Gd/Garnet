@@ -49,7 +49,7 @@ struct Fixture14 {
         memcpy(taskInit.prologue, goodPrologue, 4u);
 
         for (uint32_t c = 0u; c < kAccelClassCount; ++c) {
-            const AccelClassSpec &spec = kAccel14ClassSpecs[c];
+            const AccelClassSpec &spec = kAccel15ClassSpecs[c];
             const uint64_t tLo = (spec.owner == kOwnerIOAccel2) ? kAccTextLo : kGfxTextLo;
             famVt[c].assign(spec.expectedNSlots + kVtableHeaderPtrs + 1u, 0u);
             synthVt[c].assign(spec.expectedNSlots + kVtableHeaderPtrs + 1u, 0xDEADBEEFu);
@@ -85,7 +85,7 @@ struct Fixture14 {
     }
 
     garnetaccel_latebind::AccelLateBindReport run(bool slideOk = true, bool uuidOk = true) {
-        return garnetaccel_latebind::verify_and_synthesize_all_14_classes(
+        return garnetaccel_latebind::verify_and_synthesize_all_15_classes(
             slideOk, uuidOk,
             kAccTextLo, kAccTextHi,
             kGfxTextLo, kGfxTextHi,
@@ -112,15 +112,15 @@ int main() {
     check("compiled=0 + auxOn=true + garnet-bootkc=1 opts into diagnostic check",
           bootkc_accel_enabled(false, true, true, 1u));
 
-    // 2. Happy path: all 14 classes / 2,768 slots verified & synthesized
+    // 2. Happy path: all 15 classes / 3,084 slots verified & synthesized
     {
         Fixture14 fx;
         const AccelLateBindReport rep = fx.run();
-        check("all 14 classes / 2,768 slots pass gate_compare and set readyToRegister=true",
+        check("all 15 classes / 3,084 slots pass gate_compare and set readyToRegister=true",
               rep.verdict == AccelLateBindVerdict::kOk
               && rep.readyToRegister
-              && rep.classesVerified == 14u
-              && rep.totalSlotsChecked == 2768u);
+              && rep.classesVerified == 15u
+              && rep.totalSlotsChecked == 3084u);
     }
 
     // 3. Planted negative controls (every single one must fail closed with readyToRegister=false)
@@ -146,11 +146,19 @@ int main() {
     }
     {
         Fixture14 fx;
-        fx.bindings[13].liveClassSize -= 8u; // GarnetFramebuffer size shifted
+        fx.bindings[13].liveClassSize += 8u; // IOAccelGarnetSubmitter size shifted
+        const AccelLateBindReport rep = fx.run();
+        check("planted negative: IOAccelGarnetSubmitter +8 byte class size shift fails closed",
+              rep.verdict == AccelLateBindVerdict::kClassSizeMismatch
+              && rep.failingClassIdx == 13u && !rep.readyToRegister);
+    }
+    {
+        Fixture14 fx;
+        fx.bindings[14].liveClassSize -= 8u; // GarnetFramebuffer size shifted
         const AccelLateBindReport rep = fx.run();
         check("planted negative: GarnetFramebuffer -8 byte class size shift fails closed",
               rep.verdict == AccelLateBindVerdict::kClassSizeMismatch
-              && rep.failingClassIdx == 13u && !rep.readyToRegister);
+              && rep.failingClassIdx == 14u && !rep.readyToRegister);
     }
     {
         Fixture14 fx;
@@ -212,15 +220,15 @@ int main() {
               && !rep.readyToRegister);
     }
 
-    // 4. Multi-build verified layouts (25G332=2768 slots, 25G83=2744 slots) + synthetic shifted macOS 26.x build
+    // 4. Multi-build verified layouts (25G332=3084 slots, 25G83=3056 slots) + synthetic shifted macOS 26.x build
     {
         const AccelBuildLayout *lay332 = find_verified_build_layout("25G332");
         const AccelBuildLayout *lay83  = find_verified_build_layout("25G83");
-        check("multi-build table contains verified 25G332 (2768 slots) and 25G83 (2744 slots)",
-              lay332 != nullptr && lay332->totalSlots == 2768u
-              && lay83 != nullptr && lay83->totalSlots == 2744u);
+        check("multi-build table contains verified 25G332 (3084 slots) and 25G83 (3056 slots)",
+              lay332 != nullptr && lay332->totalSlots == 3084u
+              && lay83 != nullptr && lay83->totalSlots == 3056u);
 
-        // Verify 25G83 layout passes full 14-class gate with 2,744 slots.
+        // Verify 25G83 layout passes full 15-class gate with 3,056 slots.
         if (lay83) {
             std::vector<uintptr_t> fam83[kAccelClassCount];
             std::vector<uintptr_t> synth83[kAccelClassCount];
@@ -232,7 +240,7 @@ int main() {
             NonVirtualFnCheck ti { Fixture14::kAccTextLo + 0x1800ULL, { 0x55u, 0x48u, 0x89u, 0xE5u } };
             for (uint32_t c = 0u; c < kAccelClassCount; ++c) {
                 const uint32_t ns = lay83->classes[c].nSlots;
-                const uint64_t tLo = (kAccel14ClassSpecs[c].owner == kOwnerIOAccel2)
+                const uint64_t tLo = (kAccel15ClassSpecs[c].owner == kOwnerIOAccel2)
                                          ? Fixture14::kAccTextLo : Fixture14::kGfxTextLo;
                 fam83[c].assign(ns + kVtableHeaderPtrs + 1u, 0u);
                 synth83[c].assign(ns + kVtableHeaderPtrs + 1u, 0u);
@@ -257,22 +265,22 @@ int main() {
                 b83[c].numOverrides = 3u;
             }
             AccelResolvedLayout res83 {};
-            const AccelLateBindVerdict lv = resolve_14_class_layout(b83, /*allowDynamic=*/false, res83);
-            const AccelLateBindReport rep83 = verify_and_synthesize_all_14_classes_for_layout(
+            const AccelLateBindVerdict lv = resolve_15_class_layout(b83, /*allowDynamic=*/false, res83);
+            const AccelLateBindReport rep83 = verify_and_synthesize_all_15_classes_for_layout(
                 true, true,
                 Fixture14::kAccTextLo, Fixture14::kAccTextHi,
                 Fixture14::kGfxTextLo, Fixture14::kGfxTextHi,
                 ic, ti, b83, res83, Fixture14::kOwnLo, Fixture14::kOwnHi);
-            check("25G83 multi-build layout (2,744 slots) resolves and passes 14-class gate",
+            check("25G83 multi-build layout (3,056 slots) resolves and passes 15-class gate",
                   lv == AccelLateBindVerdict::kOk
                   && !res83.fromDynamicDiscovery
-                  && res83.totalSlots == 2744u
+                  && res83.totalSlots == 3056u
                   && rep83.verdict == AccelLateBindVerdict::kOk
                   && rep83.readyToRegister
-                  && rep83.totalSlotsChecked == 2744u);
+                  && rep83.totalSlotsChecked == 3056u);
         }
 
-        // Synthetic shifted-slot macOS 26.x build (+2 slots on all 14 classes = 2,796 slots)
+        // Synthetic shifted-slot macOS 26.x build (+2 slots on all 15 classes = 3,114 slots)
         // resolved dynamically via live vtable measurement + symbol-to-slot resolution.
         {
             std::vector<uintptr_t> famDyn[kAccelClassCount];
@@ -285,9 +293,9 @@ int main() {
             NonVirtualFnCheck ti { Fixture14::kAccTextLo + 0x1800ULL, { 0x55u, 0x48u, 0x89u, 0xE5u } };
             uint32_t expectedTotal = 0u;
             for (uint32_t c = 0u; c < kAccelClassCount; ++c) {
-                const uint32_t ns = kAccel14ClassSpecs[c].expectedNSlots + 2u;
+                const uint32_t ns = kAccel15ClassSpecs[c].expectedNSlots + 2u;
                 expectedTotal += ns;
-                const uint64_t tLo = (kAccel14ClassSpecs[c].owner == kOwnerIOAccel2)
+                const uint64_t tLo = (kAccel15ClassSpecs[c].owner == kOwnerIOAccel2)
                                          ? Fixture14::kAccTextLo : Fixture14::kGfxTextLo;
                 famDyn[c].assign(ns + kVtableHeaderPtrs + 1u, 0u);
                 synthDyn[c].assign(ns + kVtableHeaderPtrs + 1u, 0u);
@@ -299,7 +307,7 @@ int main() {
                 ovrF[c][0] = Fixture14::kOwnLo + 0x100u + c * 0x40u;
                 ovrF[c][1] = Fixture14::kOwnLo + 0x110u + c * 0x40u;
                 ovrF[c][2] = Fixture14::kOwnLo + 0x120u + c * 0x40u;
-                bDyn[c].liveClassSize = kAccel14ClassSpecs[c].expectedParentSize + 8u;
+                bDyn[c].liveClassSize = kAccel15ClassSpecs[c].expectedParentSize + 8u;
                 bDyn[c].liveVtWithHdr = famDyn[c].data();
                 bDyn[c].c2Addr = tLo + 0x2000ULL + c * 0x40ULL;
                 memcpy(bDyn[c].c2Prologue, goodPrologue, 4u);
@@ -314,12 +322,12 @@ int main() {
             // Without dynamic discovery enabled, unknown shifted build must fail closed.
             AccelResolvedLayout failRes {};
             check("planted negative: unknown shifted build fails closed when dynamic discovery disabled",
-                  resolve_14_class_layout(bDyn, /*allowDynamic=*/false, failRes) != AccelLateBindVerdict::kOk);
+                  resolve_15_class_layout(bDyn, /*allowDynamic=*/false, failRes) != AccelLateBindVerdict::kOk);
 
-            // With dynamic KC symbol resolution enabled, shifted 2,796-slot build resolves & passes gate.
+            // With dynamic KC symbol resolution enabled, shifted 3,114-slot build resolves & passes gate.
             AccelResolvedLayout dynRes {};
-            const AccelLateBindVerdict dynV = resolve_14_class_layout(bDyn, /*allowDynamic=*/true, dynRes);
-            const AccelLateBindReport repDyn = verify_and_synthesize_all_14_classes_for_layout(
+            const AccelLateBindVerdict dynV = resolve_15_class_layout(bDyn, /*allowDynamic=*/true, dynRes);
+            const AccelLateBindReport repDyn = verify_and_synthesize_all_15_classes_for_layout(
                 true, true,
                 Fixture14::kAccTextLo, Fixture14::kAccTextHi,
                 Fixture14::kGfxTextLo, Fixture14::kGfxTextHi,

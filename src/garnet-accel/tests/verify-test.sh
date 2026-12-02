@@ -126,9 +126,9 @@ export STUB_PRODUCT=26.6.2 STUB_BUILD=""
 run_verify 1
 grep -Fq 'FAIL  unsupported macOS (expected 26.x with build version, got 26.6.2 / unknown)' "$work/output"
 
-export STUB_PRODUCT=26.6.2 STUB_BUILD=25G83 STUB_LOG='garnetaccel: layout PASS 2744/2744'
+export STUB_PRODUCT=26.6.2 STUB_BUILD=25G83 STUB_LOG='garnetaccel: layout PASS 3056/3056'
 run_verify 0
-grep -Fq 'PASS  [GATE] aux 0.2.0: 14 classes / 2744 slots compared (GarnetFramebuffer included)' "$work/output"
+grep -Fq 'PASS  [GATE] aux 0.2.0: 15 classes / 3056 slots compared (GarnetFramebuffer included)' "$work/output"
 ! grep -Fq 'FAIL  ' "$work/output"
 
 export STUB_LOG='garnetaccel: layout PASS 2700/2744'

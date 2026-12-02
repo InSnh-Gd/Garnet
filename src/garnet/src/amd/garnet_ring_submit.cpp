@@ -119,7 +119,77 @@ uint64_t n1c_irq_epoch() {
     return __atomic_load_n(&gIrqEpoch, __ATOMIC_ACQUIRE);
 }
 
+static rdna4native::g2::OwnerLog gOwners;
+static rdna4native::g2::OwnerLog gKcqOwners;
+static garnet_telem::RingAcctState gGfxAcct;
+static garnet_telem::RingAcctState gKcqAcct;
+
+static inline uint64_t now_abs_time() {
+    uint64_t t = 0ull;
+    clock_get_uptime(&t);
+    return t;
+}
+
+void n1c_note_session_submit(uint32_t slot, uint32_t sessId, uint64_t absTicks) {
+    Session *s = slot_ptr(slot);
+    if (s == nullptr || sessId == 0u) return;
+    if (!__atomic_load_n(&s->open, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&s->id, __ATOMIC_ACQUIRE) != sessId) {
+        return;
+    }
+    __atomic_store_n(&s->lastSubmittedAbsTime, absTicks, __ATOMIC_RELEASE);
+}
+
+void n1c_credit_session_gpu_time(uint32_t slot, uint32_t sessId, uint64_t deltaNs) {
+    if (deltaNs == 0ull || sessId == 0u) return;
+    Session *s = slot_ptr(slot);
+    if (s == nullptr) return;
+    if (!__atomic_load_n(&s->open, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&s->id, __ATOMIC_ACQUIRE) != sessId) {
+        return;
+    }
+    __atomic_add_fetch(&s->accumulatedGpuTimeNs, deltaNs, __ATOMIC_RELAXED);
+}
+
+static void account_retired_rings_now() {
+    BringupContext *ctx = __atomic_load_n(&gCtx, __ATOMIC_ACQUIRE);
+    if (ctx == nullptr) return;
+    const uint64_t tNow = now_ns();
+    if (ctx->cp.wb_cpu != nullptr) {
+        const uint64_t em = emitted_now();
+        const uint64_t re = retired_now(em);
+        if (re > __atomic_load_n(&gGfxAcct.accountedSeq, __ATOMIC_RELAXED)) {
+            (void)garnet_telem::account_retired_ring(gGfxAcct, gOwners, re, tNow,
+                                                     n1c_credit_session_gpu_time);
+        }
+    }
+    if (kcq_seq_slot() != nullptr) {
+        const uint64_t kem = kcq_emitted_now();
+        const uint64_t kre = kcq_retired_now(kem);
+        if (kre > __atomic_load_n(&gKcqAcct.accountedSeq, __ATOMIC_RELAXED)) {
+            (void)garnet_telem::account_retired_ring(gKcqAcct, gKcqOwners, kre, tNow,
+                                                     n1c_credit_session_gpu_time);
+        }
+    }
+}
+
+void n1c_reset_ring_accounting(uint64_t nowNs) {
+    garnet_telem::ring_acct_reset(gGfxAcct, 0ull, nowNs);
+    garnet_telem::ring_acct_reset(gKcqAcct, 0ull, nowNs);
+}
+
+bool n1c_session_gpu_time(const N1cRef &ref, uint64_t *lastSubmittedAbsTime, uint64_t *accumulatedGpuTimeNs) {
+    if (!lastSubmittedAbsTime || !accumulatedGpuTimeNs) return false;
+    account_retired_rings_now();
+    Session *s = sess_peek(ref);
+    if (s == nullptr) return false;
+    *lastSubmittedAbsTime = __atomic_load_n(&s->lastSubmittedAbsTime, __ATOMIC_ACQUIRE);
+    *accumulatedGpuTimeNs = __atomic_load_n(&s->accumulatedGpuTimeNs, __ATOMIC_ACQUIRE);
+    return true;
+}
+
 void n1c_irq_notify() {
+    account_retired_rings_now();
     IOLock *wl = __atomic_load_n(&gWaitLock, __ATOMIC_ACQUIRE);
     if (wl == nullptr) {
         __atomic_fetch_add(&gIrqEpoch, 1ull, __ATOMIC_ACQ_REL);
@@ -172,8 +242,6 @@ volatile UInt32 gSessWs;
 static bool gLegacyLogged[8];
 static uint32_t gSubmitBuf[280];
 static uint32_t gKcqSubmitBuf[280];
-static rdna4native::g2::OwnerLog gOwners;
-static rdna4native::g2::OwnerLog gKcqOwners;
 static BufferFlight gBufferFlights[kMaxSessions];
 static volatile UInt32 gRecovering;
 uint64_t gVramOthers;
@@ -425,12 +493,17 @@ static uint32_t ring_put_locked(const uint32_t *dw, uint32_t n, uint64_t seq, ui
     // be observed above emitted. 0.0.627: the owner is recorded before the seqno is published.
     const uint64_t emBefore = emitted_now();
     const uint64_t reNow = retired_now(emBefore);
+    const uint64_t submitAbs = now_abs_time();
+    uint64_t submitNs = 0ull;
+    absolutetime_to_nanoseconds(submitAbs, &submitNs);
     IOLockLock(gHangLock);
-    hang_kick(gHang, reNow, emBefore, now_ns());
+    hang_kick(gHang, reNow, emBefore, submitNs);
     IOLockUnlock(gHangLock);
     const uint8_t ownerVmid = owner != nullptr ? (uint8_t)__atomic_load_n(&owner->vmid, __ATOMIC_ACQUIRE) : 0u;
     rdna4native::g2::owner_note(gOwners, seq, ownerSlot, ownerId, startWc, ownerVmid);
+    rdna4native::g2::owner_note_submit_ns(gOwners, seq, submitNs);
     if (owner != nullptr && owner->bufferSubmitting) gBufferFlights[ownerSlot] = BufferFlight{seq, ownerId};
+    if (owner != nullptr) __atomic_store_n(&owner->lastSubmittedAbsTime, submitAbs, __ATOMIC_RELEASE);
     if (owner != nullptr) __atomic_store_n(&owner->emitted, seq, __ATOMIC_RELEASE);
     __atomic_store_n(&gEmitted, seq, __ATOMIC_RELEASE);
     amdgpu_hdp_flush(dev);
@@ -657,12 +730,18 @@ static uint32_t kcq_put_locked(const uint32_t *dw, uint32_t n, uint64_t rawSeq, 
     cq.wptr = wc;
     const uint64_t emBefore = kcq_emitted_now();
     const uint64_t reNow = kcq_retired_now(emBefore);
+    const uint64_t submitAbs = now_abs_time();
+    uint64_t submitNs = 0ull;
+    absolutetime_to_nanoseconds(submitAbs, &submitNs);
     IOLockLock(gHangLock);
-    hang_kick(gKcqHang, reNow, emBefore, now_ns());
+    hang_kick(gKcqHang, reNow, emBefore, submitNs);
     IOLockUnlock(gHangLock);
     const uint8_t ownerVmid = owner != nullptr ? (uint8_t)__atomic_load_n(&owner->vmid, __ATOMIC_ACQUIRE) : 0u;
-    rdna4native::g2::owner_note(gKcqOwners, rawSeq, ownerSlot, ownerId, startWc, ownerVmid);
-    if (owner != nullptr) __atomic_store_n(&owner->emittedKcq, rawSeq, __ATOMIC_RELEASE);
+    rdna4native::g2::owner_note(gKcqOwners, rawSeq, ownerSlot, ownerId, startWc, ownerVmid, submitNs);
+    if (owner != nullptr) {
+        __atomic_store_n(&owner->lastSubmittedAbsTime, submitAbs, __ATOMIC_RELEASE);
+        __atomic_store_n(&owner->emittedKcq, rawSeq, __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&gKcqEmitted, rawSeq, __ATOMIC_RELEASE);
     amdgpu_hdp_flush(dev);
     const uint64_t wptr64 = wc;
@@ -1234,7 +1313,8 @@ static IOReturn submit_video(Session &session, const uint8_t *input, uint32_t ib
         const uint64_t tlbSeq = __atomic_load_n(&session.tlbSeq, __ATOMIC_ACQUIRE);
         uint64_t seq = 0;
         result = vcn5::submit_user(*gCtx, reinterpret_cast<uintptr_t>(&session), session.appKey, session.rootPa, tlbSeq,
-                                   ib, usage, session.videoInstanceMask, seq, session.failedVcn);
+                                   ib, usage, session.videoInstanceMask, seq, session.failedVcn,
+                                   session.slot, session.id);
         if (result == kIOReturnSuccess) {
             __atomic_store_n(&session.emittedVcn, seq, __ATOMIC_RELEASE);
             *sequence = seq_with_vcn(seq);
@@ -1736,6 +1816,10 @@ static IOReturn n1c_wait_kcq(const N1cRef &ref, Session *s, uint64_t target, uin
         re = kcq_retired_now(em);
         if (sess_poisoned(s)) return kIOReturnAborted;
         if (rawTarget == 0ull || re >= rawTarget) {
+            if (re > __atomic_load_n(&gKcqAcct.accountedSeq, __ATOMIC_RELAXED)) {
+                (void)garnet_telem::account_retired_ring(gKcqAcct, gKcqOwners, re, now_ns(),
+                                                         n1c_credit_session_gpu_time);
+            }
             out[0] = 0;
             out[1] = seq_with_ring(re, true);
             out[2] = seq_with_ring(em, true);
@@ -1797,7 +1881,13 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t target, uint64_t timeoutNs, uint64
         em = emitted_now();
         re = retired_now(em);
         if (sess_poisoned(s)) return kIOReturnAborted;
-        if (res == 0ull || re >= res) { out[0] = 0; out[1] = re; out[2] = em; return kIOReturnSuccess; }
+        if (res == 0ull || re >= res) {
+            if (re > __atomic_load_n(&gGfxAcct.accountedSeq, __ATOMIC_RELAXED)) {
+                (void)garnet_telem::account_retired_ring(gGfxAcct, gOwners, re, now_ns(),
+                                                         n1c_credit_session_gpu_time);
+            }
+            out[0] = 0; out[1] = re; out[2] = em; return kIOReturnSuccess;
+        }
         if (hung_now()) return kIOReturnAborted;
         const uint64_t el = now_ns() - start;
         if (el >= to) break;
@@ -2015,6 +2105,8 @@ IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
     gHang.tProgress = tNow;
     gKcqHang.lastRetired = kcq_emitted_now();
     gKcqHang.tProgress = tNow;
+    garnet_telem::ring_acct_reset(gGfxAcct, gHang.lastRetired, tNow);
+    garnet_telem::ring_acct_reset(gKcqAcct, gKcqHang.lastRetired, tNow);
     IOLockUnlock(gHangLock);
 
     // Reprogram CONTEXT8..15 page-table roots & control registers, reset pooled VMID bindings,

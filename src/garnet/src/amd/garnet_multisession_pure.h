@@ -88,9 +88,10 @@ inline uint32_t own_wait_resolve(uint64_t target, uint64_t globalEmitted, uint64
 // ---- seqno ownership and the guilty session -----------------------------------------------------------------------------------------------------------
 constexpr uint32_t kOwnerN = 1024u;          // > the most submissions the 4096-dword ring can hold (each is >= 15 dwords: <= 273 in flight)
 constexpr uint8_t kOwnerKernel = 0xFEu;      // a kernel-only probe fence (the recovery's), never a session
-struct OwnerEnt { uint64_t seq; uint64_t startWc; uint32_t sessId; uint8_t slot; uint8_t vmid; };
+struct OwnerEnt { uint64_t seq; uint64_t startWc; uint64_t submitNs; uint32_t sessId; uint8_t slot; uint8_t vmid; };
 struct OwnerLog { OwnerEnt e[kOwnerN]; };
-inline void owner_note(OwnerLog &l, uint64_t seq, uint8_t slot, uint32_t sessId, uint64_t startWc, uint8_t vmid = (uint8_t)kNativeVmid) { l.e[seq % kOwnerN] = OwnerEnt{ seq, startWc, sessId, slot, vmid }; }
+inline void owner_note(OwnerLog &l, uint64_t seq, uint8_t slot, uint32_t sessId, uint64_t startWc, uint8_t vmid = (uint8_t)kNativeVmid, uint64_t submitNs = 0ull) { l.e[seq % kOwnerN] = OwnerEnt{ seq, startWc, submitNs, sessId, slot, vmid }; }
+inline void owner_note_submit_ns(OwnerLog &l, uint64_t seq, uint64_t submitNs) { OwnerEnt &e = l.e[seq % kOwnerN]; if (e.seq == seq) e.submitNs = submitNs; }
 struct Guilty { bool known; uint8_t slot; uint8_t vmid; uint32_t sessId; uint64_t seq; uint64_t startWc; };
 // The owner of the OLDEST unretired seqno (retired + 1). Unknown when nothing is outstanding, when more than kOwnerN are outstanding (the entry was
 // overwritten), or when the entry does not carry that very seqno.

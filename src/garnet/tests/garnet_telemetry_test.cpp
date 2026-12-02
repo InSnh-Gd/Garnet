@@ -1,0 +1,295 @@
+#include "garnet_telemetry_pure.h"
+#include <atomic>
+#include <cstdio>
+#include <cstdint>
+#include <thread>
+#include <vector>
+
+static unsigned gRun = 0, gFail = 0;
+
+static void expect(bool ok, const char *what) {
+    ++gRun;
+    if (!ok) {
+        ++gFail;
+        std::printf("FAIL: %s\n", what);
+    }
+}
+
+static void expect_u(const char *what, uint64_t got, uint64_t want) {
+    ++gRun;
+    if (got != want) {
+        ++gFail;
+        std::printf("FAIL: %s: got %llu want %llu\n",
+                    what, (unsigned long long)got, (unsigned long long)want);
+    }
+}
+
+static void test_smu_decode_and_fallbacks() {
+    using namespace garnet_telem;
+
+    // Unverified layout or implausible values fail closed.
+    SmuTelemetryInput bad {};
+    bad.layoutVerified = false;
+    bad.valuesPlausible = true;
+    bad.avgGfxActivity = 42u;
+    GarnetTelemetryV2 out {};
+    expect(!decode_smu_sample(bad, &out) && out.valid_mask == 0u,
+           "unverified SMU layout fails closed");
+
+    bad.layoutVerified = true;
+    bad.valuesPlausible = false;
+    expect(!decode_smu_sample(bad, &out) && out.valid_mask == 0u,
+           "implausible SMU sample fails closed");
+
+    // Valid multi-SKU SMU metrics populate all 8 SMU fields.
+    SmuTelemetryInput good {};
+    good.layoutVerified = true;
+    good.valuesPlausible = true;
+    good.avgGfxActivity = 67u;
+    good.effGfxClkMhz = 2450u;
+    good.memClkMhz = 1250u;
+    good.edgeTempC = 58;
+    good.totalBoardPowerW = 145u;
+    good.socketPowerW = 130u;
+    good.fanRpm = 1650u;
+    good.fanPwmPct = 44u;
+    expect(decode_smu_sample(good, &out), "valid SMU sample decodes");
+    const uint32_t wantSmuMask =
+        GARNET_TELEM2_DEVICE_UTIL | GARNET_TELEM2_GPU_ACTIVITY |
+        GARNET_TELEM2_CORE_CLOCK | GARNET_TELEM2_MEM_CLOCK |
+        GARNET_TELEM2_TEMP | GARNET_TELEM2_TOTAL_POWER |
+        GARNET_TELEM2_FAN_RPM | GARNET_TELEM2_FAN_PCT;
+    expect_u("all 8 SMU bits set", out.valid_mask, wantSmuMask);
+    expect_u("device util pct", out.device_util_pct, 67u);
+    expect_u("gpu activity pct", out.gpu_activity_pct, 67u);
+    expect_u("core clock mhz", out.core_clock_mhz, 2450u);
+    expect_u("mem clock mhz", out.mem_clock_mhz, 1250u);
+    expect_u("temp c", static_cast<uint64_t>(out.temp_c), 58u);
+    expect_u("total power prefers board power", out.total_power_w, 145u);
+    expect_u("fan rpm", out.fan_rpm, 1650u);
+    expect_u("fan pct", out.fan_pct, 44u);
+
+    // Per-field fail-closed: out-of-range fan/temp/power omitted while valid fields survive.
+    SmuTelemetryInput partial = good;
+    partial.totalBoardPowerW = 0u;
+    partial.socketPowerW = 112u; // fallback to socket power
+    partial.fanRpm = 99999u;     // implausible
+    partial.fanPwmPct = 105u;    // > 100
+    partial.edgeTempC = 200;     // > 150
+    expect(decode_smu_sample(partial, &out), "partial SMU sample preserves valid fields");
+    expect((out.valid_mask & GARNET_TELEM2_TEMP) == 0u, "out-of-range temp omitted");
+    expect((out.valid_mask & GARNET_TELEM2_FAN_RPM) == 0u, "out-of-range fan rpm omitted");
+    expect((out.valid_mask & GARNET_TELEM2_FAN_PCT) == 0u, "out-of-range fan pct omitted");
+    expect_u("socket power fallback used when board power is 0", out.total_power_w, 112u);
+
+    // THM fallback fills only missing TEMP/FAN_RPM without overwriting valid SMU fields.
+    apply_thm_fallback(&out, true, 52, true, 1400u);
+    expect((out.valid_mask & GARNET_TELEM2_TEMP) != 0u && out.temp_c == 52,
+           "THM fallback supplies missing temp");
+    expect((out.valid_mask & GARNET_TELEM2_FAN_RPM) != 0u && out.fan_rpm == 1400u,
+           "THM fallback supplies missing fan rpm");
+    apply_thm_fallback(&out, true, 99, true, 9999u);
+    expect(out.temp_c == 52 && out.fan_rpm == 1400u,
+           "THM fallback never overwrites already-valid temp/fan");
+
+    // Ring-busy fallback fills device util only when SMU failed.
+    GarnetTelemetryV2 empty {};
+    apply_ring_busy_fallback(&empty, true);
+    expect((empty.valid_mask & GARNET_TELEM2_DEVICE_UTIL) != 0u && empty.device_util_pct == 100u,
+           "ring-busy fallback sets 100% when busy");
+    apply_ring_busy_fallback(&empty, false);
+    expect(empty.device_util_pct == 100u,
+           "ring-busy fallback does not overwrite already-valid utilization");
+
+    // Atomic VRAM + sysmem snapshot across both 16 GiB and 32 GiB topologies.
+    for (uint64_t totalVram : { 16ull << 30, 32ull << 30 }) {
+        GarnetTelemetryV2 mem {};
+        const uint64_t freeB = totalVram - (3ull << 30);
+        apply_memory_snapshot(&mem, true, totalVram, freeB, 2ull << 30, true, 512ull << 20);
+        expect_u("vram_free_bytes", mem.vram_free_bytes, freeB);
+        expect_u("vram_used_bytes == real - free", mem.vram_used_bytes, 3ull << 30);
+        expect_u("vram_used + vram_free == real", mem.vram_used_bytes + mem.vram_free_bytes, totalVram);
+        expect_u("sys_used_bytes", mem.sys_used_bytes, 512ull << 20);
+        expect((mem.valid_mask & (GARNET_TELEM2_VRAM_FREE | GARNET_TELEM2_VRAM_USED | GARNET_TELEM2_SYS_USED)) ==
+               (GARNET_TELEM2_VRAM_FREE | GARNET_TELEM2_VRAM_USED | GARNET_TELEM2_SYS_USED),
+               "memory valid bits set");
+    }
+}
+
+static void test_demand_refresh_and_s3_quiesce() {
+    using namespace garnet_telem;
+
+    // 0 Hz when no reader calls, ~1 Hz when polled.
+    expect(needs_refresh(false, 0ull, 100ull), "no sample -> refresh needed");
+    expect(!needs_refresh(true, 1000ull, 1000ull + kRefreshIntervalNs - 1ull),
+           "sub-1s age stays cached");
+    expect(needs_refresh(true, 1000ull, 1000ull + kRefreshIntervalNs),
+           "1s age triggers demand refresh");
+    expect(needs_refresh(true, 5000ull, 4000ull), "clock rollback triggers refresh");
+
+    // Scheduling and SMU polling gate fail-closed on S3 sleep, quarantine, unverified wake, hang.
+    expect(should_schedule_refresh(true, false, false, 0ull, 1000ull),
+           "ready & healthy & stale -> schedule refresh");
+    expect(!should_schedule_refresh(false, false, false, 0ull, 1000ull),
+           "S3 quiesced (!ready) -> never schedule refresh");
+    expect(!should_schedule_refresh(true, true, false, 0ull, 1000ull),
+           "GPU hung -> never schedule refresh");
+
+    expect(can_poll_smu(true, true, false, false, false, false), "healthy online -> can poll SMU");
+    expect(!can_poll_smu(false, true, false, false, false, false), "quiesced -> no SMU poll");
+    expect(!can_poll_smu(true, false, false, false, false, false), "SMU offline -> no SMU poll");
+    expect(!can_poll_smu(true, true, true, false, false, false), "sleepPending -> no SMU poll");
+    expect(!can_poll_smu(true, true, false, true, false, false), "wakeUnverified -> no SMU poll");
+    expect(!can_poll_smu(true, true, false, false, true, false), "powerQuarantined -> no SMU poll");
+    expect(!can_poll_smu(true, true, false, false, false, true), "hung -> no SMU poll");
+}
+
+static void test_seqlock_concurrency() {
+    using namespace garnet_telem;
+
+    TelemetryV2Cache cache {};
+    bool has = true;
+    uint64_t ts = 99ull;
+    GarnetTelemetryV2 snap {};
+    expect(cache_read(cache, &has, &ts, &snap) && !has && ts == 0ull && snap.valid_mask == 0u,
+           "empty seqlock cache reads cleanly");
+
+    // Odd sequence fails closed.
+    __atomic_store_n(&cache.seq, 1u, __ATOMIC_RELAXED);
+    expect(!cache_read(cache, &has, &ts, &snap), "odd seqlock seq refuses torn read");
+    __atomic_store_n(&cache.seq, 0u, __ATOMIC_RELAXED);
+
+    // Concurrent multi-thread writer + readers: every observed snapshot must be internally coherent.
+    std::atomic<bool> stop { false };
+    std::atomic<uint64_t> readsOk { 0 };
+    std::atomic<uint64_t> torn { 0 };
+
+    std::thread writer([&]() {
+        for (uint32_t i = 1u; i <= 40000u; ++i) {
+            GarnetTelemetryV2 s {};
+            s.valid_mask = GARNET_TELEM2_DEVICE_UTIL | GARNET_TELEM2_CORE_CLOCK | GARNET_TELEM2_TEMP;
+            s.device_util_pct = i % 101u;
+            s.core_clock_mhz = 1000u + (i % 2000u);
+            s.temp_c = 30 + static_cast<int32_t>(i % 70u);
+            s.fan_rpm = i; // correlation tag
+            cache_write(cache, static_cast<uint64_t>(i) * 1000ull, s);
+        }
+        stop.store(true, std::memory_order_release);
+    });
+
+    auto readerFn = [&]() {
+        while (!stop.load(std::memory_order_acquire)) {
+            bool h = false;
+            uint64_t t = 0ull;
+            GarnetTelemetryV2 s {};
+            if (cache_read(cache, &h, &t, &s) && h) {
+                const uint32_t tag = s.fan_rpm;
+                if (t != static_cast<uint64_t>(tag) * 1000ull ||
+                    s.device_util_pct != (tag % 101u) ||
+                    s.core_clock_mhz != 1000u + (tag % 2000u) ||
+                    s.temp_c != 30 + static_cast<int32_t>(tag % 70u)) {
+                    torn.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    readsOk.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+    };
+
+    std::thread r1(readerFn);
+    std::thread r2(readerFn);
+    writer.join();
+    r1.join();
+    r2.join();
+
+    expect(torn.load() == 0ull, "concurrent seqlock readers observe zero torn snapshots");
+    expect(readsOk.load() > 0ull, "concurrent seqlock readers observed live snapshots");
+}
+
+static void test_per_session_gpu_time_accounting() {
+    using namespace garnet_telem;
+    using namespace rdna4native::g2;
+
+    OwnerLog log {};
+    RingAcctState acct {};
+    uint64_t sessAccum[kMaxSessions] {};
+    uint32_t sessLiveId[kMaxSessions] {};
+    sessLiveId[0] = 10u; // WindowServer
+    sessLiveId[1] = 11u; // App A
+    sessLiveId[2] = 12u; // App B
+
+    auto credit = [&](uint32_t slot, uint32_t sessId, uint64_t deltaNs) {
+        if (slot < kMaxSessions && sessLiveId[slot] == sessId) {
+            sessAccum[slot] += deltaNs;
+        }
+    };
+
+    // 1. Single submission retired cleanly: credit = endNs - submitNs.
+    owner_note(log, 1ull, 0u, 10u, 0ull, 8u, 1000ull);
+    const uint64_t c1 = account_retired_ring(acct, log, 1ull, 1350ull, credit);
+    expect_u("single submit credited 350 ns", c1, 350ull);
+    expect_u("slot 0 accum == 350 ns", sessAccum[0], 350ull);
+
+    // 2. Duplicate poll at same retired seq credits 0 ns (no double count).
+    const uint64_t cDup = account_retired_ring(acct, log, 1ull, 2000ull, credit);
+    expect_u("duplicate retire seq credits 0", cDup, 0ull);
+    expect_u("slot 0 unchanged after duplicate poll", sessAccum[0], 350ull);
+
+    // 3. Overlapping / coalesced multi-session batch: seq 2 (slot 1 @ 1200) and seq 3 (slot 2 @ 1300)
+    //    both retire together at t=1750 (prevRetireNs=1350). Total wall delta = 1750 - 1350 = 400 ns.
+    owner_note(log, 2ull, 1u, 11u, 16ull, 9u, 1200ull);
+    owner_note(log, 3ull, 2u, 12u, 32ull, 10u, 1300ull);
+    const uint64_t cBatch = account_retired_ring(acct, log, 3ull, 1750ull, credit);
+    expect_u("coalesced batch total never exceeds wall delta (400 ns)", cBatch, 400ull);
+    expect_u("slot 1 gets 200 ns share", sessAccum[1], 200ull);
+    expect_u("slot 2 gets 200 ns share", sessAccum[2], 200ull);
+
+    // 4. Kernel probe fence (kOwnerKernel, sessId=0) skipped without crediting any session.
+    owner_note(log, 4ull, kOwnerKernel, 0u, 48ull, 0u, 1800ull);
+    const uint64_t cKern = account_retired_ring(acct, log, 4ull, 1950ull, credit);
+    expect_u("kernel probe fence credits 0", cKern, 0ull);
+
+    // 5. Closed / reopened session: slot 1 closes and reopens as sessId=99 before seq 5 retires.
+    owner_note(log, 5ull, 1u, 11u, 64ull, 9u, 2000ull);
+    sessLiveId[1] = 99u; // old session 11 is gone, slot 1 now belongs to session 99
+    sessAccum[1] = 0ull;
+    (void)account_retired_ring(acct, log, 5ull, 2500ull, credit);
+    expect_u("reopened session never inherits old session's GPU time", sessAccum[1], 0ull);
+
+    // 6. Out-of-order / backward clock skew clamps cleanly to 0 without underflow.
+    owner_note(log, 6ull, 0u, 10u, 80ull, 8u, 2600ull);
+    const uint64_t cSkew = account_retired_ring(acct, log, 6ull, 2400ull, credit);
+    expect_u("backward clock skew clamps to 0", cSkew, 0ull);
+    expect_u("slot 0 monotonic under clock skew", sessAccum[0], 350ull);
+
+    // 7. Ring wrap (> kOwnerN gap) skips overwritten entries cleanly without UB or wrap.
+    const uint64_t bigSeq = 6ull + static_cast<uint64_t>(kOwnerN) + 50ull;
+    owner_note(log, bigSeq, 2u, 12u, 96ull, 10u, 3000ull);
+    const uint64_t cWrap = account_retired_ring(acct, log, bigSeq, 3250ull, credit);
+    expect_u("large seq jump credits only surviving live entry", cWrap, 250ull);
+    expect_u("slot 2 accumulated 200 + 250 = 450 ns", sessAccum[2], 450ull);
+
+    // 8. Non-blocking try-CAS busy guard: concurrent caller returns 0 immediately without blocking.
+    __atomic_store_n(&acct.busy, 1u, __ATOMIC_RELEASE);
+    owner_note(log, bigSeq + 1ull, 0u, 10u, 112ull, 8u, 3300ull);
+    expect_u("busy ring accounting returns 0 immediately",
+             account_retired_ring(acct, log, bigSeq + 1ull, 3500ull, credit), 0ull);
+    __atomic_store_n(&acct.busy, 0u, __ATOMIC_RELEASE);
+    expect_u("subsequent uncontended call credits deferred seq",
+             account_retired_ring(acct, log, bigSeq + 1ull, 3500ull, credit), 200ull);
+    expect_u("slot 0 now 550 ns", sessAccum[0], 550ull);
+
+    // 9. VCN elapsed ns accounting helper.
+    expect_u("vcn normal elapsed", vcn_elapsed_ns(1000ull, 2750ull), 1750ull);
+    expect_u("vcn zero submit clamps to 0", vcn_elapsed_ns(0ull, 2750ull), 0ull);
+    expect_u("vcn backward clock clamps to 0", vcn_elapsed_ns(3000ull, 2750ull), 0ull);
+}
+
+int main() {
+    test_smu_decode_and_fallbacks();
+    test_demand_refresh_and_s3_quiesce();
+    test_seqlock_concurrency();
+    test_per_session_gpu_time_accounting();
+    std::printf("garnet_telemetry_test: %u checks, %u failed\n", gRun, gFail);
+    return gFail ? 1 : 0;
+}

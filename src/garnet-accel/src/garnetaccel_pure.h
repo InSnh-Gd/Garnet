@@ -136,11 +136,19 @@ inline StartPlan start_plan(bool familyOk, int32_t preRegRc) {
     return { false, true };
 }
 
-// ---- hardware telemetry in PerformanceStatistics (ABI 5) -------------------------------------------------------------------
-// Enabled only when the ops table is ABI >= 5, carries at least GARNET_METAL_OPS_V5 bytes, sets GARNET_CAP_TELEMETRY,
-// and provides a non-NULL get_telemetry hook. Older tables (<= 160 bytes) are never read past their declared size.
+// ---- hardware telemetry in PerformanceStatistics (ABI 5 / ABI 6) -----------------------------------------------------------
+// Enabled only when the ops table carries at least the declared ABI/size, sets the matching capability bit,
+// and provides non-NULL hooks. Older tables are never read past their declared size.
 inline bool telemetry_enabled(const GarnetMetalOps *o) {
     return o && o->abi >= 5u && o->size >= GARNET_METAL_OPS_V5 && cap_has(o, GARNET_CAP_TELEMETRY) && o->get_telemetry != nullptr;
+}
+inline bool telemetry_v2_enabled(const GarnetMetalOps *o) {
+    return o && o->abi >= 6u && o->size >= GARNET_METAL_OPS_V6 && cap_has(o, GARNET_CAP_TELEMETRY_V2) && o->get_telemetry_v2 != nullptr;
+}
+inline bool submitter_enabled(const GarnetMetalOps *o) {
+    return o && o->abi >= 6u && o->size >= GARNET_METAL_OPS_V6 && cap_has(o, GARNET_CAP_TELEMETRY_V2) &&
+           o->get_client_gpu_time != nullptr && o->submitter_open != nullptr && o->submitter_close != nullptr &&
+           o->submitter_external_method != nullptr && o->submitter_client_memory != nullptr;
 }
 enum StatsChoice : uint32_t { kStatsOurs = 1, kStatsFamily = 2 };
 inline StatsChoice stats_choice(bool telemOn, bool allocated) { return (telemOn && allocated) ? kStatsOurs : kStatsFamily; }

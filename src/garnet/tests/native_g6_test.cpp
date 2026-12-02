@@ -107,15 +107,16 @@ static void r2_verdict() {
 
 // ---- R3 ------------------------------------------------------------------------------------------------------------------------------------------------
 static void r3_ops(const std::string &root) {
-    expect_u("ops ABI is 5", GARNET_METAL_ABI, 5); expect_u("the oldest accepted ABI stays 1", GARNET_METAL_ABI_MIN, 1);
-    expect_u("ABI 1 is 120 bytes", GARNET_METAL_OPS_MIN, 120); expect_u("ABI 2 is 144 bytes", GARNET_METAL_OPS_V2, 144); expect_u("ABI 3 is 152 bytes", GARNET_METAL_OPS_V3, 152); expect_u("ABI 4 is 160 bytes", GARNET_METAL_OPS_V4, 160); expect_u("ABI 5 is 168 bytes", GARNET_METAL_OPS_V5, 168);
-    expect_u("sizeof(GarnetMetalOps)", sizeof(GarnetMetalOps), 168);
+    expect_u("ops ABI is 6", GARNET_METAL_ABI, 6); expect_u("the oldest accepted ABI stays 1", GARNET_METAL_ABI_MIN, 1);
+    expect_u("ABI 1 is 120 bytes", GARNET_METAL_OPS_MIN, 120); expect_u("ABI 2 is 144 bytes", GARNET_METAL_OPS_V2, 144); expect_u("ABI 3 is 152 bytes", GARNET_METAL_OPS_V3, 152); expect_u("ABI 4 is 160 bytes", GARNET_METAL_OPS_V4, 160); expect_u("ABI 5 is 168 bytes", GARNET_METAL_OPS_V5, 168); expect_u("ABI 6 is 216 bytes", GARNET_METAL_OPS_V6, 216);
+    expect_u("sizeof(GarnetMetalOps)", sizeof(GarnetMetalOps), 216);
     expect_u("native_open sits right after the ABI-2 members", offsetof(GarnetMetalOps, native_open), 144);
     expect_u("pre_register sits right after native_open", offsetof(GarnetMetalOps, pre_register), 152);
     expect_u("get_telemetry sits right after pre_register", offsetof(GarnetMetalOps, get_telemetry), 160);
+    expect_u("get_telemetry_v2 sits right after get_telemetry", offsetof(GarnetMetalOps, get_telemetry_v2), 168);
     expect_u("disp_flags still at 120", offsetof(GarnetMetalOps, disp_flags), 120);
-    expect_u("the capability bit is 1 << 1 (VHOOK stays 1 << 0)", GARNET_CAP_NATIVE_OPEN, 2); expect_u("VHOOK is bit 0", GARNET_CAP_VHOOK, 1); expect_u("PRE_REGISTER is bit 2", GARNET_CAP_PRE_REGISTER, 4); expect_u("TELEMETRY is bit 3", GARNET_CAP_TELEMETRY, 8);
-    expect_u("kOpsCaps carries all four", garnetmetal::kOpsCaps, GARNET_CAP_VHOOK | GARNET_CAP_NATIVE_OPEN | GARNET_CAP_PRE_REGISTER | GARNET_CAP_TELEMETRY);
+    expect_u("the capability bit is 1 << 1 (VHOOK stays 1 << 0)", GARNET_CAP_NATIVE_OPEN, 2); expect_u("VHOOK is bit 0", GARNET_CAP_VHOOK, 1); expect_u("PRE_REGISTER is bit 2", GARNET_CAP_PRE_REGISTER, 4); expect_u("TELEMETRY is bit 3", GARNET_CAP_TELEMETRY, 8); expect_u("TELEMETRY_V2 is bit 4", GARNET_CAP_TELEMETRY_V2, 16);
+    expect_u("kOpsCaps carries all five", garnetmetal::kOpsCaps, GARNET_CAP_VHOOK | GARNET_CAP_NATIVE_OPEN | GARNET_CAP_PRE_REGISTER | GARNET_CAP_TELEMETRY | GARNET_CAP_TELEMETRY_V2);
     expect_u("the user-client type constant equals the ABI's 'GRNT'", GARNET_METAL_UC_GARNETN, GARNETN_UC_TYPE);
     expect_u("the type is the four bytes 'GRNT'", GARNET_METAL_UC_GARNETN, 0x47524E54u);
     expect_u("trace event 15 is the native open", GARNET_TR_NATIVE_OPEN, 15);
@@ -177,8 +178,9 @@ static void r4_pins(const std::string &root) {
     expect(lnkh.find("IOService *accelerator();") != std::string::npos, "the accessor is declared");
     expect(fn_body(lnk, "IOService *accelerator() {").find("d->magic == kDevMagic") != std::string::npos, "accelerator() checks the live device");
     // both tables
-    expect_u("both tables end with op_pre_register and op_get_telemetry", count_of(lnk, "\top_pre_register,\n\top_get_telemetry,\n};"), 2u);
-    expect(lnk.find("const GarnetMetalOps gOps = {") != std::string::npos && lnk.find("const GarnetMetalOps gOpsOff = {") != std::string::npos && lnk.find("gOpsV1") == std::string::npos, "the tables are gOps (display on) and gOpsOff (display off): both ABI 5");
+    expect_u("both tables end with ABI 6 telemetry v2 and submitter hooks",
+             count_of(lnk, "\top_pre_register,\n\top_get_telemetry,\n\top_get_telemetry_v2,\n\top_get_client_gpu_time,\n\top_submitter_open,\n\top_submitter_close,\n\top_submitter_external_method,\n\top_submitter_client_memory,\n};"), 2u);
+    expect(lnk.find("const GarnetMetalOps gOps = {") != std::string::npos && lnk.find("const GarnetMetalOps gOpsOff = {") != std::string::npos && lnk.find("gOpsV1") == std::string::npos, "the tables are gOps (display on) and gOpsOff (display off): both ABI 6");
     expect_u("both tables use GARNET_KEXT_BUILD", count_of(lnk, "(uint32_t)sizeof(GarnetMetalOps), GARNET_KEXT_BUILD,"), 2u);
     expect(lnk.find("return rdna4disp::ops_shape(rdna4disp_latched_on()).dispFlags != 0u ? &gOps : &gOpsOff;") != std::string::npos, "ops() hands out gOps only with the display latch ON");
     expect(lnk.find("static_assert(GARNET_METAL_UC_GARNETN == GARNETN_UC_TYPE,") != std::string::npos, "the type constants are tied at compile time");

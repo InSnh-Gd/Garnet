@@ -41,6 +41,7 @@
 #include "amd/garnet_pcie_atomic_pure.h"
 #include "amd/pat_diag_pure.h"
 #include "amd/thm_telemetry_pure.h"
+#include "amd/garnet_telemetry.hpp"
 #include "GarnetMetalOps.h"
 #include "dcn/fbname.hpp"
 #include <IOKit/IOLib.h>
@@ -362,6 +363,7 @@ void GarnetDriver::quiesceThermalTelemetry() {
 			IOSleep(1);
 		}
 	}
+	amdgpu::telemetry_v2_quiesce();
 }
 
 int32_t GarnetDriver::readThermalTelemetry(int32_t *tempC, uint32_t *fanRpm, uint32_t *validMask) {
@@ -2099,6 +2101,7 @@ IOReturn GarnetDriver::callPlatformFunction(const OSSymbol *functionName, bool w
 
 void GarnetDriver::stop(IOService *provider) {
 	quiesceThermalTelemetry();
+	amdgpu::telemetry_v2_teardown();
 	garnet_boot_cancel(this);
 	garnet_accel_link::shutdown(this);
 	garnet_latebind::on_driver_stop();
@@ -2426,6 +2429,8 @@ IOReturn GarnetDriver::sleepWakeCallback(void *target, void *, UInt32 messageTyp
 		if (self->thmBaseDword != 0u && !self->dev.graphicsPowerQuarantined()) {
 			__atomic_store_n(&self->thmTelemetryReady, 1u, __ATOMIC_RELEASE);
 		}
+		amdgpu::telemetry_v2_arm(!self->dev.graphicsPowerQuarantined());
+		amdgpu::telemetry_v2_sync_vram(&gBringup);
 	}
 	if (act.logPci) self->logPciSleepState(tag);
 	IOLockUnlock(self->sleepLock);
@@ -2442,11 +2447,15 @@ IOReturn GarnetDriver::sleepWakeCallback(void *target, void *, UInt32 messageTyp
 		if (self->thmBaseDword != 0u && !self->dev.graphicsPowerQuarantined()) {
 			__atomic_store_n(&self->thmTelemetryReady, 1u, __ATOMIC_RELEASE);
 		}
+		amdgpu::telemetry_v2_arm(!self->dev.graphicsPowerQuarantined());
+		amdgpu::telemetry_v2_sync_vram(&gBringup);
 	} else if (act.resumeEngines && powerResult == kIOReturnSuccess) {
 		garnet_primary_fb_notify_sleep(self, false);
 		if (self->thmBaseDword != 0u && !self->dev.graphicsPowerQuarantined()) {
 			__atomic_store_n(&self->thmTelemetryReady, 1u, __ATOMIC_RELEASE);
 		}
+		amdgpu::telemetry_v2_arm(!self->dev.graphicsPowerQuarantined());
+		amdgpu::telemetry_v2_sync_vram(&gBringup);
 	}
 	ackIfNeeded();
 	return kIOReturnSuccess;
@@ -2523,6 +2532,8 @@ void GarnetDriver::s3RestoreDisplayHook() {
 	if (thmBaseDword != 0u && !s3WakeQuarantined && !dev.graphicsPowerQuarantined()) {
 		__atomic_store_n(&thmTelemetryReady, 1u, __ATOMIC_RELEASE);
 	}
+	amdgpu::telemetry_v2_arm(!s3WakeQuarantined && !dev.graphicsPowerQuarantined());
+	amdgpu::telemetry_v2_sync_vram(&gBringup);
 }
 
 IOReturn GarnetDriver::dpmsReleaseUclkPin(bool blanked) {

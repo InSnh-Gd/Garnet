@@ -128,6 +128,7 @@ static inline void bar0_memset_vram(const DeviceContext &ctx, uint64_t vram_byte
     uint64_t pat64 = ((uint64_t)pattern << 32) | pattern;
     for (uint64_t o = 0; o < size_bytes; o += 8) gBarMem[vram_byte_offset + o] = pat64;
 }
+static inline void telemetry_v2_sync_vram(const BringupContext *) {}
 
 using namespace rdna4native;
 using namespace rdna4native::s1c;

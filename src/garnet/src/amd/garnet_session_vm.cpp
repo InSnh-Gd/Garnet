@@ -360,6 +360,7 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
             const uint64_t tNow = now_ns();
             gHang.lastRetired = 0; gHang.tProgress = tNow;
             gKcqHang.lastRetired = 0; gKcqHang.tProgress = tNow;
+            n1c_reset_ring_accounting(tNow);
         }
         if (pinnedVmid && program_root(vmid, s->rootPa) != kOk) { rc = kIOReturnNotReady; break; }
         __atomic_store_n(&s->id, ++gSessSeqCounter, __ATOMIC_SEQ_CST);   // 0.0.609

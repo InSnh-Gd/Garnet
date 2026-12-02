@@ -53,6 +53,9 @@ struct Device {
     bool rebindAllAfterDrain = false;
     uint64_t jobDeadline = 0;
     uint64_t pendingAppKey = 0;
+    uint32_t pendingSessSlot = 0;
+    uint32_t pendingSessId = 0;
+    uint64_t pendingSubmitNs = 0;
     garnet_vcn_workload_state_t workload { GARNET_SMU_WORKLOAD_DEFAULT, 0u };
     garnet_vcn_perf_hint_state_t perfHint { 0u, 0u, 0u, 0u };
     uint64_t prefixFullCount = 0;
@@ -69,7 +72,8 @@ struct BatchUsage;
 struct UserIb { uint64_t va; uint32_t dwords; };
 uint32_t submit_mask(const BringupContext &ctx);
 kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey, uint64_t root, uint64_t tlbSeq,
-                          const UserIb &ib, BatchUsage usage, uint32_t &instanceMask, uint64_t &sequence, uint64_t &fault);
+                          const UserIb &ib, BatchUsage usage, uint32_t &instanceMask, uint64_t &sequence, uint64_t &fault,
+                          uint32_t sessSlot = 0u, uint32_t sessId = 0u);
 kern_return_t wait_user(BringupContext &ctx, uint64_t seq, const uint64_t &fault, uint64_t timeoutNs, uint64_t out[3],
                         bool (*aliveFn)(void *) = nullptr, void *aliveCtx = nullptr);
 kern_return_t release_user_vmid(BringupContext &ctx, uintptr_t owner);

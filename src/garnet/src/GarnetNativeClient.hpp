@@ -32,6 +32,11 @@ public:
 	// ops table's native_open hands in (kRouteAccelerator). `owner` keeps ALL engine state either way.
 	static IOReturn create(GarnetDriver *owner, IOService *attachTo, rdna4native::policy::Route route, task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
 	                       IOUserClient **handler);
+	// ABI 6: unattached backend owned by GarnetAccel's IOAccelGarnetSubmitter (IOAccelSubmitter2 subclass).
+	static IOReturn createDelegated(GarnetDriver *owner, IOService *accel, task_t owningTask, void *securityID, UInt32 type,
+	                                IOUserClient *outerClient, IOAccelGarnetNativeClient **out);
+	void     closeDelegated(const char *how);
+	void     readGpuTime(uint64_t *lastSubmittedAbsTime, uint64_t *accumulatedGpuTimeNs) const;
 
 	bool     initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) override;
 	bool     start(IOService *provider) override;   // 0.0.656: accepts only the provider the route names (rdna4native::policy::start_provider_ok)
@@ -55,6 +60,9 @@ private:
 	uint64_t       appKey { 0 };            // 0.0.641: the opener's executable-name key (GarnetAppKey.h) when admitted as an APP; the strike count's key
 	uint32_t       sessSlot { 0 };          // 0.0.627 (G2): this client's session (amdgpu::N1cRef): slot 0..7 = VMID 8..15 ...
 	uint32_t       sessId { 0 };            // ... and the id of its open (0 = none). Every engine call carries both; a stale pair is refused.
+	IOUserClient  *delegateClient { nullptr }; // ABI 6: outer IOAccelGarnetSubmitter owning user mappings (not retained)
+	uint64_t       cachedLastSubAbs { 0 };  // final snapshot preserved after close until free()
+	uint64_t       cachedAccumGpuNs { 0 };
 };
 
 #endif /* GarnetNativeClient_hpp */
