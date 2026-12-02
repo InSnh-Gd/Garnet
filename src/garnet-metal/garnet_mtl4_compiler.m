@@ -785,21 +785,25 @@ static BOOL rdna4_mtl4_tensor_layout(MTLTensorDescriptor *descriptor, rdna4_tens
     const NSUInteger rank = shape.rank;
     if (!shape || rank > RDNA4_TENSOR_MAX_RANK || (strides && strides.rank != rank) ||
         (descriptor.usage & ~(MTLTensorUsageCompute | MTLTensorUsageRender))) return NO;
-    unsigned elementBytes;
+    unsigned elementBits = 0;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
     switch (descriptor.dataType) {
-    case MTLTensorDataTypeInt8: case MTLTensorDataTypeUInt8: elementBytes = 1; break;
+    case MTLTensorDataTypeInt4: case MTLTensorDataTypeUInt4: elementBits = 4; break;
+    case MTLTensorDataTypeInt8: case MTLTensorDataTypeUInt8: elementBits = 8; break;
     case MTLTensorDataTypeFloat16: case MTLTensorDataTypeBFloat16:
-    case MTLTensorDataTypeInt16: case MTLTensorDataTypeUInt16: elementBytes = 2; break;
+    case MTLTensorDataTypeInt16: case MTLTensorDataTypeUInt16: elementBits = 16; break;
     case MTLTensorDataTypeFloat32:
-    case MTLTensorDataTypeInt32: case MTLTensorDataTypeUInt32: elementBytes = 4; break;
+    case MTLTensorDataTypeInt32: case MTLTensorDataTypeUInt32: elementBits = 32; break;
     default: return NO;
     }
+#pragma clang diagnostic pop
     int64_t extents[RDNA4_TENSOR_MAX_RANK], elementStrides[RDNA4_TENSOR_MAX_RANK];
     for (NSUInteger dimension = 0; dimension < rank; ++dimension) {
         extents[dimension] = [shape extentAtDimensionIndex:dimension];
         if (strides) elementStrides[dimension] = [strides extentAtDimensionIndex:dimension];
     }
-    return rdna4_tensor_plan(rank, extents, strides ? elementStrides : NULL, elementBytes, layout);
+    return rdna4_tensor_plan_bits(rank, extents, strides ? elementStrides : NULL, elementBits, layout);
 }
 
 API_AVAILABLE(macos(26.0))
@@ -873,8 +877,13 @@ GARNET_INTERNAL RDNA4Buffer * _Nullable rdna4_mtl4_lookup_tensor(id device, uint
         }
         if (view && !_descriptor.strides) {
             NSInteger strides[RDNA4_TENSOR_MAX_RANK];
-            for (NSUInteger dimension = 0; dimension < rank; ++dimension)
-                strides[dimension] = layout.byte_strides[dimension] / layout.alignment;
+            for (NSUInteger dimension = 0; dimension < rank; ++dimension) {
+                if (layout.element_bits == 4u) {
+                    strides[dimension] = dimension == 0 ? 1 : (NSInteger)(layout.byte_strides[dimension] * 2u);
+                } else {
+                    strides[dimension] = (NSInteger)(layout.byte_strides[dimension] / (layout.element_bits / 8u));
+                }
+            }
             _descriptor.strides = [[MTLTensorExtents alloc] initWithRank:rank values:rank ? strides : NULL];
         }
     }
@@ -939,7 +948,7 @@ GARNET_INTERNAL RDNA4Buffer * _Nullable rdna4_mtl4_lookup_tensor(id device, uint
                        backing:(RDNA4Buffer * _Nullable * _Nonnull)backingOut
                         offset:(NSUInteger *)offsetOut
                           rank:(size_t *)rankOut
-                     elemBytes:(unsigned *)elemBytesOut
+                      elemBits:(unsigned *)elemBitsOut
                        extents:(int64_t *)extentsOut
                         layout:(rdna4_tensor_layout *)layoutOut {
     if ([_backing device] != device || [_backing isAliasable]) return NO;
@@ -950,7 +959,7 @@ GARNET_INTERNAL RDNA4Buffer * _Nullable rdna4_mtl4_lookup_tensor(id device, uint
     *backingOut = _backing;
     *offsetOut = _offset;
     *rankOut = (size_t)rank;
-    *elemBytesOut = _layout.alignment;
+    *elemBitsOut = _layout.element_bits;
     *layoutOut = _layout;
     return YES;
 }
@@ -959,11 +968,11 @@ GARNET_INTERNAL RDNA4Buffer * _Nullable rdna4_mtl4_lookup_tensor(id device, uint
 GARNET_INTERNAL BOOL rdna4_mtl4_tensor_copy_info(
     id<MTLTensor> tensor, id<MTLDevice> device,
     RDNA4Buffer * _Nullable * _Nonnull backingOut, NSUInteger *offsetOut,
-    size_t *rankOut, unsigned *elemBytesOut,
+    size_t *rankOut, unsigned *elemBitsOut,
     int64_t *extentsOut, rdna4_tensor_layout *layoutOut) API_AVAILABLE(macos(26.0)) {
     if (![tensor isKindOfClass:RDNA4Tensor.class]) return NO;
     return [(RDNA4Tensor *)tensor rdna4CopyInfoForDevice:device backing:backingOut offset:offsetOut
-                                                    rank:rankOut elemBytes:elemBytesOut
+                                                    rank:rankOut elemBits:elemBitsOut
                                                  extents:extentsOut layout:layoutOut];
 }
 

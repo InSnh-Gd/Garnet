@@ -34,7 +34,7 @@ GARNET_INTERNAL_EXTERN RDNA4Buffer * _Nullable rdna4_mtl4_lookup_tensor(id devic
 GARNET_INTERNAL_EXTERN BOOL rdna4_mtl4_tensor_copy_info(
     id<MTLTensor> tensor, id<MTLDevice> device,
     RDNA4Buffer * _Nullable * _Nonnull backingOut, NSUInteger *offsetOut,
-    size_t *rankOut, unsigned *elemBytesOut,
+    size_t *rankOut, unsigned *elemBitsOut,
     int64_t *extentsOut, rdna4_tensor_layout *layoutOut) API_AVAILABLE(macos(26.0));
 
 NS_ASSUME_NONNULL_END

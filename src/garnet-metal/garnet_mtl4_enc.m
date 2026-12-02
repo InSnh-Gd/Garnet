@@ -467,11 +467,11 @@ static bool rdna4_mtl4_tensor_copy_emit(uint64_t src_off, uint64_t dst_off, uint
     RDNA4Buffer *srcBuf = nil, *dstBuf = nil;
     NSUInteger srcBase = 0, dstBase = 0;
     size_t srcRank = 0, dstRank = 0;
-    unsigned srcElem = 0, dstElem = 0;
+    unsigned srcElemBits = 0, dstElemBits = 0;
     int64_t srcShape[RDNA4_TENSOR_MAX_RANK] = {0}, dstShape[RDNA4_TENSOR_MAX_RANK] = {0};
     rdna4_tensor_layout srcLay = {0}, dstLay = {0};
-    if (!rdna4_mtl4_tensor_copy_info(sourceTensor, _recording.device, &srcBuf, &srcBase, &srcRank, &srcElem, srcShape, &srcLay) ||
-        !rdna4_mtl4_tensor_copy_info(destinationTensor, _recording.device, &dstBuf, &dstBase, &dstRank, &dstElem, dstShape, &dstLay) ||
+    if (!rdna4_mtl4_tensor_copy_info(sourceTensor, _recording.device, &srcBuf, &srcBase, &srcRank, &srcElemBits, srcShape, &srcLay) ||
+        !rdna4_mtl4_tensor_copy_info(destinationTensor, _recording.device, &dstBuf, &dstBase, &dstRank, &dstElemBits, dstShape, &dstLay) ||
         srcRank != dstRank || [dstBuf rdna4HostReadOnly])
         [NSException raise:NSInvalidArgumentException format:@"Invalid Metal 4 copyFromTensor source or destination tensor"];
     if (srcRank && (!sourceOrigin || !sourceDimensions || !destinationOrigin || !destinationDimensions ||
@@ -494,10 +494,10 @@ static bool rdna4_mtl4_tensor_copy_emit(uint64_t src_off, uint64_t dst_off, uint
     if ([_recording rdna4Error]) return;
     [_recording rdna4FlushPendingBarrierForTransferPreserveNative:YES];
     RDNA4MTL4TensorCopyCtx ctx = { .cmd = [_recording vk], .src = [srcBuf vkBuffer], .dst = [dstBuf vkBuffer] };
-    if (!rdna4_tensor_copy_plan(srcRank, srcElem, dstElem,
-                                srcShape, &srcLay, vkSrcBase, sOrig, sExt,
-                                dstShape, &dstLay, vkDstBase, dOrig, dExt,
-                                sameVk, rdna4_mtl4_tensor_copy_emit, &ctx))
+    if (!rdna4_tensor_copy_plan_bits(srcRank, srcElemBits, dstElemBits,
+                                     srcShape, &srcLay, vkSrcBase, sOrig, sExt,
+                                     dstShape, &dstLay, vkDstBase, dOrig, dExt,
+                                     sameVk, rdna4_mtl4_tensor_copy_emit, &ctx))
         [NSException raise:NSInvalidArgumentException format:@"Metal 4 copyFromTensor slice out of bounds, mismatched, or overlapping"];
     [_recording rdna4NotePendingBarrier:GARNET_SEG_DIRTY_TRANSFER];
     [_recording rdna4RetainEncoded:srcBuf];
