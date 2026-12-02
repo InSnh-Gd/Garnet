@@ -1428,9 +1428,9 @@ static void suite_managed_dualcopy(void) {
           garnet_ios_writeback_needs_host_sync(0) == 1 &&
           garnet_ios_writeback_needs_host_sync(1) == 0);
 
-    // Zero-copy linear VRAM image alias eligibility for buffer-backed Managed textures.
-    // Positive cases matching Geekbench 7 RAW (4208x3120), Photo Filter (3884x5616), Background Blur (1920x1080).
-    CHECK("buf_tex_linear accepts RAW / Photo Filter / Background Blur dual-copy Managed views",
+    // Linear VRAM image alias eligibility for buffer-backed Managed textures across
+    // representative high-resolution landscape, portrait, and 1080p dimensions.
+    CHECK("buf_tex_linear accepts representative high-res and 1080p dual-copy Managed views",
           garnet_buf_tex_linear_eligible(1, 0, 0, 0, 1, 1u, 1u, 1u,
                                          16896ULL, 16896ULL, 0ULL, 0, 0x1u,
                                          65536ULL, 52715520ULL, 0ULL, 256ULL, 1ULL, 52715520ULL) == 1 &&

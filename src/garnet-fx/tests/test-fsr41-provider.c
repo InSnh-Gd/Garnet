@@ -1,4 +1,4 @@
-/* Clean-room Layer 2 Vulkan RX 9060 XT target test for ABI v2 + FSR 4.1.2 FP8 capability envelope.
+/* Vulkan RDNA 4 target test for provider ABI v2 and FP8 capability envelope.
  * Usage: test-fsr41-provider <ICD_PATH> <BUILD_DIR>
  */
 #define _POSIX_C_SOURCE 200809L

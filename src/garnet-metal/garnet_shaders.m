@@ -31,8 +31,7 @@ GARNET_INTERNAL NSString *rdna4_sha256hex(NSData *d) {
 
 // ---------------------------------------------------------------------------------------------------------------
 // Function AIR extraction with lazy, thread-safe OpenGL GLCoreIR / GLESIR -> LLVM AIR bridge.
-// Normal Metal functions (standard LLVM BC / wrapper / MTLB magic, or bitcodeType == 0) take a
-// lock-free fast path with zero dlopen and zero associated-object overhead.
+// Standard Metal bitcode (LLVM BC / wrapper / MTLB magic, or bitcodeType == 0) returns immediately.
 // ---------------------------------------------------------------------------------------------------------------
 typedef struct {
     int attempted;

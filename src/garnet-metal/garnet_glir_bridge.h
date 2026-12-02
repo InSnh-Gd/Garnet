@@ -1,4 +1,4 @@
-// garnet_glir_bridge.h - Pure-C11 OpenGL GLCoreIR / GLESIR -> LLVM AIR bridge logic.
+// garnet_glir_bridge.h - OpenGL GLCoreIR / GLESIR -> LLVM AIR bridge helpers.
 // Shared by GarnetMetal (garnet_shaders.m) and host Linux/macOS unit tests (test-glir-bridge.c).
 // Zero macOS-only headers so Linux ASan/UBSan tests exercise the exact production classification,
 // path formatting, matched-pair dylib loading, and LLVM-C lowering lifecycle directly.

@@ -5,10 +5,6 @@
  * garnet_mps_wmma.h - RDNA 4 (GFX12) native WMMA implicit-GEMM fast path for
  * Apple MPSGraph / MPSNDArrayConvolution (`AMDConvolution::ndArrayConvolution2DAMD_NHWC`).
  *
- * Pure-C11, zero Obj-C/Vulkan runtime dependencies so every matcher, parameter
- * validator, and FP32 BF16-split accuracy invariant is host-testable under
- * Linux ASan/UBSan.
- *
  * Fail-closed contract:
  *  - Default OFF (`0`): opt-in via `GARNET_MPS_WMMA=1` or `GARNET_MPS_WMMA=2`.
  *  - Opt-in (`1`): 3-term BF16-split FP32-accurate WMMA (`A_hi*B_hi + A_hi*B_lo + A_lo*B_hi`).
@@ -397,8 +393,7 @@ static inline int garnet_mps_wmma_match_spv(
     const uint32_t bound = words[3];
     if (bound < 8u || bound > 16384u) return 0;
 
-    /* Small fixed-size SSA metadata tables (stack-safe: ~96 KiB max -> use minimal compact tables). */
-    /* Actually bound for all 32 GB7 shaders is 670..1600; cap at 4096 to keep stack tiny (~24 KiB). */
+    /* Cap SSA ID bound at 4096 to keep stack metadata tables small (~24 KiB). */
     enum { GMPS_MAX_BOUND = 4096u };
     if (bound > GMPS_MAX_BOUND) return 0;
 

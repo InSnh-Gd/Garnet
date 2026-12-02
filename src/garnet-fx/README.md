@@ -12,7 +12,7 @@ With `GARNET_METALFX_BACKEND=auto` (default) or `fsr4`, Garnet tries the
 provider for temporal upscaling and frame interpolation on devices with enabled
 FP8 matrix support. An absent provider or a refused effect falls back to built-in
 MIT FSR 3.1.4 when its Vulkan requirements are met. The denoised scaler remains
-unavailable (G3).
+unavailable.
 
 ### ABI v2 & Backwards-Compatible v2 -> v1 Handshake
 

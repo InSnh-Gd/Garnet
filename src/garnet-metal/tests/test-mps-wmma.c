@@ -1,5 +1,5 @@
 /*
- * test-mps-wmma.c - Pure-C ASan/UBSan host tests for RDNA 4 GFX12 WMMA
+ * test-mps-wmma.c - Host tests for RDNA 4 GFX12 WMMA
  * implicit-GEMM Conv2D fast path (`garnet_mps_wmma.h` + `garnet_mps_wmma_spv.h`).
  *
  * Covers:
