@@ -28,6 +28,7 @@ typedef struct garnet_afmf_ml_backend {
                          const garnet_fx_image_t *out_color,
                          uint32_t width, uint32_t height,
                          float phase_t,
+                         float delta_time_seconds,
                          garnet_afmf_ml_confidence_t *confidence_out);
 } garnet_afmf_ml_backend_t;
 

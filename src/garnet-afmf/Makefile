@@ -32,7 +32,7 @@ $(BUILD) $(BUILD)/spv:
 
 layer: $(LAYER_LIB)
 
-$(LAYER_LIB): garnet_afmf_layer.c garnet_afmf_layer.h garnet_afmf_policy_pure.h garnet_afmf_shaders.h | $(BUILD)
+$(LAYER_LIB): garnet_afmf_layer.c garnet_afmf_layer.h garnet_afmf_policy_pure.h garnet_afmf_shaders.h ../garnet-fx/garnet_mlfg.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS_COMMON) $(SHARED_FLAGS) $< $(LDFLAGS) $(LDLIBS) -o $@
 
 manifest: $(LAYER_JSON)

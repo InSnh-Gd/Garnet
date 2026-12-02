@@ -52,7 +52,7 @@ static void test_priority_negotiation(void) {
     assert(garnet_fx_denoised_select_route(0, "fsr4", true, true) == GARNET_FX_DENOISED_ROUTE_PROVIDER);
     assert(garnet_fx_denoised_select_route(0, "auto", true, false) == GARNET_FX_DENOISED_ROUTE_PROVIDER);
 
-    /* Priority 2: built-in temporal pre-blend -> FSR 3.1.4 cascade when provider lacks denoised. */
+    /* Priority 2: built-in temporal pre-blend -> FSR 3.1.6 cascade when provider lacks denoised. */
     assert(garnet_fx_denoised_select_route(0, NULL, false, true) == GARNET_FX_DENOISED_ROUTE_BUILTIN_CASCADE);
     assert(garnet_fx_denoised_select_route(0, "auto", false, true) == GARNET_FX_DENOISED_ROUTE_BUILTIN_CASCADE);
     assert(garnet_fx_denoised_select_route(0, "fsr4", false, true) == GARNET_FX_DENOISED_ROUTE_BUILTIN_CASCADE);

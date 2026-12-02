@@ -712,7 +712,7 @@ void test_afmf_external_provider_and_fallback(const char *build_dir) {
         g_vk.reset_recording();
         garnet_afmf_ml_confidence_t conf{};
         assert(backend->dispatch(ctx, (VkCommandBuffer)(uintptr_t)55,
-                                 &prev_img, &curr_img, &out_img, 320, 180, phases[i], &conf) == VK_SUCCESS);
+                                 &prev_img, &curr_img, &out_img, 320, 180, phases[i], 1.0f / 120.0f, &conf) == VK_SUCCESS);
         assert(g_vk.dispatches.size() == 1u);
         assert(g_vk.dispatches[0].x == 777u && g_vk.dispatches[0].y == 4u);
         assert(g_vk.dispatches[0].z == (uint32_t)(phases[i] * 1000.0f + 0.5f));
@@ -724,7 +724,7 @@ void test_afmf_external_provider_and_fallback(const char *build_dir) {
     g_vk.reset_recording();
     garnet_afmf_ml_confidence_t conf{};
     assert(backend->dispatch(ctx, (VkCommandBuffer)(uintptr_t)55,
-                             &prev_img, &curr_img, &out_img, 320, 180, 0.5f, &conf) == VK_SUCCESS);
+                             &prev_img, &curr_img, &out_img, 320, 180, 0.5f, 1.0f / 60.0f, &conf) == VK_SUCCESS);
     assert(g_vk.dispatches.size() == 4u); /* fell back to built-in 4-pass WMMA ML-FG */
     assert(unsetenv("GARNET_MOCK_EXT_FAIL_ENCODE") == 0);
 
@@ -740,17 +740,60 @@ void test_afmf_external_provider_and_fallback(const char *build_dir) {
     backend->destroy(ctx);
     assert(g_vk.all_clean());
 
-    /* 4. External provider lacking GARNET_FX_PROV_CAP_COLOR_ONLY_FG is ignored -> built-in WMMA active. */
+    /* 4. External provider lacking GARNET_FX_PROV_CAP_COLOR_ONLY_FG is ignored -> built-in WMMA active.
+     *    Verify measured non-60 Hz delta_time_seconds (120 Hz, 48 Hz) and safe clamping propagate to inv_delta_s. */
     g_vk.reset_all();
     assert(setenv("GARNET_AFMF_PROVIDER_PATH", non_afmf_path, 1) == 0);
     assert(unsetenv("GARNET_FSR4_PROVIDER_PATH") == 0);
     ctx = backend->create(&host, 320, 180, VK_FORMAT_R16G16B16A16_SFLOAT, 2u);
     assert(ctx && !garnet_mlfg_afmf_using_external(ctx) && garnet_mlfg_afmf_using_fp8(ctx));
     assert(backend->dispatch(ctx, (VkCommandBuffer)(uintptr_t)55,
-                             &prev_img, &curr_img, &out_img, 320, 180, 0.0f, &conf) != VK_SUCCESS);
+                             &prev_img, &curr_img, &out_img, 320, 180, 0.0f, 1.0f / 60.0f, &conf) != VK_SUCCESS);
+
+    auto read_inv_delta_s = [&]() -> float {
+        assert(!g_vk.pushes.empty() && g_vk.pushes[0].size >= 32u);
+        float inv_dt = 0.0f;
+        std::memcpy(&inv_dt, g_vk.pushes[0].bytes + 28u, sizeof(inv_dt));
+        return inv_dt;
+    };
+
+    g_vk.reset_recording();
     assert(backend->dispatch(ctx, (VkCommandBuffer)(uintptr_t)55,
-                             &prev_img, &curr_img, &out_img, 320, 180, 0.5f, &conf) == VK_SUCCESS);
+                             &prev_img, &curr_img, &out_img, 320, 180, 0.5f, 1.0f / 120.0f, &conf) == VK_SUCCESS);
     assert(g_vk.dispatches.size() == 4u);
+    assert(std::fabs(read_inv_delta_s() - 120.0f) < 1e-2f);
+
+    g_vk.reset_recording();
+    assert(backend->dispatch(ctx, (VkCommandBuffer)(uintptr_t)55,
+                             &prev_img, &curr_img, &out_img, 320, 180, 0.5f, 1.0f / 48.0f, &conf) == VK_SUCCESS);
+    assert(std::fabs(read_inv_delta_s() - 48.0f) < 1e-2f);
+
+    /* Degenerate <= 0 / NaN falls back to 60 Hz; huge stall clamps to 0.25 s (4 Hz); tiny dt clamps to 1 ms (1000 Hz). */
+    g_vk.reset_recording();
+    assert(backend->dispatch(ctx, (VkCommandBuffer)(uintptr_t)55,
+                             &prev_img, &curr_img, &out_img, 320, 180, 0.5f, 0.0f, &conf) == VK_SUCCESS);
+    assert(std::fabs(read_inv_delta_s() - 60.0f) < 1e-2f);
+
+    g_vk.reset_recording();
+    assert(backend->dispatch(ctx, (VkCommandBuffer)(uintptr_t)55,
+                             &prev_img, &curr_img, &out_img, 320, 180, 0.5f, -0.02f, &conf) == VK_SUCCESS);
+    assert(std::fabs(read_inv_delta_s() - 60.0f) < 1e-2f);
+
+    g_vk.reset_recording();
+    assert(backend->dispatch(ctx, (VkCommandBuffer)(uintptr_t)55,
+                             &prev_img, &curr_img, &out_img, 320, 180, 0.5f, std::nanf(""), &conf) == VK_SUCCESS);
+    assert(std::fabs(read_inv_delta_s() - 60.0f) < 1e-2f);
+
+    g_vk.reset_recording();
+    assert(backend->dispatch(ctx, (VkCommandBuffer)(uintptr_t)55,
+                             &prev_img, &curr_img, &out_img, 320, 180, 0.5f, 5.0f, &conf) == VK_SUCCESS);
+    assert(std::fabs(read_inv_delta_s() - 4.0f) < 1e-2f);
+
+    g_vk.reset_recording();
+    assert(backend->dispatch(ctx, (VkCommandBuffer)(uintptr_t)55,
+                             &prev_img, &curr_img, &out_img, 320, 180, 0.5f, 1e-6f, &conf) == VK_SUCCESS);
+    assert(std::fabs(read_inv_delta_s() - 1000.0f) < 1e-1f);
+
     backend->destroy(ctx);
     assert(g_vk.all_clean());
 
@@ -767,7 +810,7 @@ void test_afmf_external_provider_and_fallback(const char *build_dir) {
     ctx = backend->create(&no_wmma, 320, 180, VK_FORMAT_B8G8R8A8_UNORM, 2u);
     assert(ctx && garnet_mlfg_afmf_using_external(ctx));
     assert(backend->dispatch(ctx, (VkCommandBuffer)(uintptr_t)55,
-                             &prev_img, &curr_img, &out_img, 320, 180, 0.5f, &conf) == VK_ERROR_DEVICE_LOST);
+                             &prev_img, &curr_img, &out_img, 320, 180, 0.5f, 1.0f / 60.0f, &conf) == VK_ERROR_DEVICE_LOST);
     backend->destroy(ctx);
     assert(unsetenv("GARNET_MOCK_EXT_FAIL_ENCODE") == 0);
     assert(unsetenv("GARNET_AFMF_PROVIDER_PATH") == 0);

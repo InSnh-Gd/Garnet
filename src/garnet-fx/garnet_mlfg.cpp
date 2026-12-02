@@ -66,6 +66,14 @@ static_assert(sizeof(ExtractPushConstants) == 32u, "ExtractPushConstants layout 
 static_assert(sizeof(WmmaPushConstants) == 32u, "WmmaPushConstants layout mismatch");
 static_assert(sizeof(FusePushConstants) == 40u, "FusePushConstants layout mismatch");
 
+/* Clamp measured frame delta to [1 ms, 250 ms] (4..1000 FPS); fall back to 1/60 s on non-finite or <= 0. */
+static float sanitize_delta_time_seconds(float dt_s) {
+    if (!std::isfinite(dt_s) || dt_s <= 0.0f) return 1.0f / 60.0f;
+    if (dt_s < 1e-3f) return 1e-3f;
+    if (dt_s > 0.25f) return 0.25f;
+    return dt_s;
+}
+
 struct VkDispatch {
     PFN_vkGetPhysicalDeviceMemoryProperties get_mem_props = nullptr;
     PFN_vkCreateShaderModule create_shader = nullptr;
@@ -786,8 +794,7 @@ struct MlfgEffect {
         epc.mv_scale_y = (std::isfinite(frame.motion_scale_y) && frame.motion_scale_y != 0.0f)
             ? (frame.motion_scale_y / (float)out_h) : (1.0f / (float)out_h);
         epc.phase_t = phase_t;
-        epc.inv_delta_s = (std::isfinite(frame.delta_time_seconds) && frame.delta_time_seconds > 1e-4f)
-            ? (1.0f / frame.delta_time_seconds) : 60.0f;
+        epc.inv_delta_s = 1.0f / sanitize_delta_time_seconds(frame.delta_time_seconds);
 
         vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_extract);
         vk.cmd_bind_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl_extract, 0u, 1u, &set_extract[slot], 0u, nullptr);
@@ -1023,6 +1030,7 @@ VkResult afmf_backend_dispatch(void *opaque,
                                const garnet_fx_image_t *out_color,
                                uint32_t width, uint32_t height,
                                float phase_t,
+                               float delta_time_seconds,
                                garnet_afmf_ml_confidence_t *confidence_out) {
     if (!opaque || !command_buffer || !prev_color || !curr_color || !out_color || !valid_phase(phase_t))
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -1037,7 +1045,7 @@ VkResult afmf_backend_dispatch(void *opaque,
     frame.motion_scale_x = 1.0f;
     frame.motion_scale_y = 1.0f;
     frame.pre_exposure = 1.0f;
-    frame.delta_time_seconds = 1.0f / 60.0f;
+    frame.delta_time_seconds = sanitize_delta_time_seconds(delta_time_seconds);
     frame.view_to_clip[0] = frame.view_to_clip[5] = frame.view_to_clip[10] = frame.view_to_clip[15] = 1.0f;
     frame.world_to_view[0] = frame.world_to_view[5] = frame.world_to_view[10] = frame.world_to_view[15] = 1.0f;
     frame.struct_size = (uint32_t)sizeof(frame);

@@ -813,6 +813,107 @@ static void test_fallback_without_optional_extensions(const char *profiles_path)
     mock_assert_zero_leaks();
 }
 
+#include <math.h>
+#include "../garnet-fx/garnet_mlfg.h"
+
+typedef struct {
+    int create_calls;
+    int destroy_calls;
+    int dispatch_calls;
+    float last_dt_seconds;
+    float last_phase_t;
+} mock_ml_backend_state_t;
+
+static mock_ml_backend_state_t g_mock_ml;
+
+static void *mock_ml_create(const garnet_fx_vk_host_t *host, uint32_t w, uint32_t h,
+                            VkFormat fmt, uint32_t mult) {
+    assert(host && host->device && w > 0u && h > 0u && fmt != VK_FORMAT_UNDEFINED && mult >= 2u);
+    g_mock_ml.create_calls++;
+    return &g_mock_ml;
+}
+
+static void mock_ml_destroy(void *ctx) {
+    assert(ctx == &g_mock_ml);
+    g_mock_ml.destroy_calls++;
+}
+
+static VkResult mock_ml_dispatch(void *ctx, VkCommandBuffer cmd,
+                                 const garnet_fx_image_t *prev_color,
+                                 const garnet_fx_image_t *curr_color,
+                                 const garnet_fx_image_t *out_color,
+                                 uint32_t w, uint32_t h,
+                                 float phase_t, float delta_time_seconds,
+                                 garnet_afmf_ml_confidence_t *conf_out) {
+    assert(ctx == &g_mock_ml && cmd && prev_color && curr_color && out_color && w > 0u && h > 0u);
+    g_mock_ml.dispatch_calls++;
+    g_mock_ml.last_phase_t = phase_t;
+    g_mock_ml.last_dt_seconds = delta_time_seconds;
+    if (conf_out) {
+        conf_out->confidence = 1.0f;
+        conf_out->mean_motion_px = 0.0f;
+        conf_out->scene_cut_score = 0.0f;
+        conf_out->scene_cut = 0u;
+    }
+    return VK_SUCCESS;
+}
+
+static void test_ml_backend_receives_measured_dt_seconds(const char *profiles_path) {
+    const garnet_afmf_ml_backend_t ml_backend = {
+        mock_ml_create, mock_ml_destroy, mock_ml_dispatch
+    };
+    const uint64_t rates_dt_ns[2] = { UINT64_C(8333333), UINT64_C(20833333) }; /* 120 Hz, 48 Hz */
+    const float expected_dt_s[2] = { 8333333.0f * 1e-9f, 20833333.0f * 1e-9f };
+
+    for (int r = 0; r < 2; ++r) {
+        mock_reset(UINT64_C(4166667), true, false); /* 240 Hz display so both 120 & 48 Hz interpolate */
+        memset(&g_mock_ml, 0, sizeof(g_mock_ml));
+
+        garnet_afmf_runtime_overrides_t ov = {0};
+        ov.env_afmf = "";
+        ov.profiles_path = profiles_path;
+        ov.bundle_id = "com.example.AllowedGame";
+        ov.exec_path = "/Applications/AllowedGame.app/Contents/MacOS/AllowedGame";
+        ov.clock_fn = mock_clock_now;
+        ov.recover_stable_frames_override = 3u;
+        ov.ml_backend = &ml_backend;
+        garnet_afmf_set_runtime_overrides(&ov);
+
+        test_session_t s;
+        session_begin(&s, true, false);
+
+        VkSwapchainCreateInfoKHR sci = {0};
+        sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+        sci.minImageCount = 3u;
+        sci.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
+        sci.imageExtent = (VkExtent2D){ 1280u, 720u };
+        VkSwapchainKHR sc = VK_NULL_HANDLE;
+        assert(s.create_sc(s.dev, &sci, NULL, &sc) == VK_SUCCESS);
+
+        uint32_t img_idx = 0u;
+        VkPresentInfoKHR pi = {0};
+        pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+        pi.swapchainCount = 1u;
+        pi.pSwapchains = &sc;
+        pi.pImageIndices = &img_idx;
+
+        g_mock_clock_ns = UINT64_C(3000000000);
+        g_mock.next_acquire_idx = 2u;
+        for (int f = 0; f < 4; ++f) {
+            assert(s.present((VkQueue)&g_mock.gfx_q, &pi) == VK_SUCCESS);
+            g_mock_clock_ns += rates_dt_ns[r];
+        }
+        assert(g_mock_ml.create_calls == 1);
+        assert(g_mock_ml.dispatch_calls == 1);
+        assert(fabsf(g_mock_ml.last_dt_seconds - expected_dt_s[r]) < 1e-6f);
+
+        s.destroy_sc(s.dev, sc, NULL);
+        assert(g_mock_ml.destroy_calls == 1);
+        session_end(&s);
+        mock_assert_zero_leaks();
+    }
+}
+
 int main(void) {
     char tmp_dir[] = "/tmp/garnet-afmf-test-XXXXXX";
     const char *tmpdir_env = getenv("TMPDIR");
@@ -852,6 +953,7 @@ int main(void) {
     test_symlink_profiles_refused(profiles_path, sym_path);
     test_allowlisted_steady_cut_and_resize(profiles_path);
     test_fallback_without_optional_extensions(profiles_path);
+    test_ml_backend_receives_measured_dt_seconds(profiles_path);
 
     garnet_afmf_set_runtime_overrides(NULL);
     unlink(profiles_path);

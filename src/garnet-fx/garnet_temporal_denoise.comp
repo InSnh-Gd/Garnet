@@ -2,7 +2,7 @@
  * MIT License
  *
  * Lightweight temporal pre-blend denoiser pass for Garnet MetalFX
- * temporal denoised scaler cascade (feeds into MIT FSR 3.1.4 upscaler).
+ * temporal denoised scaler cascade (feeds into MIT FSR 3.1.6 upscaler).
  *
  * Reproducible SPIR-V compilation:
  *   glslangValidator -V --target-env vulkan1.3 garnet_temporal_denoise.comp -o /tmp/garnet_temporal_denoise.raw.spv

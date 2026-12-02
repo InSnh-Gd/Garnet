@@ -8,6 +8,7 @@
 #include "garnet_afmf_layer.h"
 #include "garnet_afmf_policy_pure.h"
 #include "garnet_afmf_shaders.h"
+#include "../garnet-fx/garnet_mlfg.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -83,13 +84,18 @@ typedef struct afmf_swapchain {
     VkSemaphore interp_done_sem;
     VkSemaphore real_done_sem;
 
+    const garnet_afmf_ml_backend_t *ml_backend;
+    void *ml_ctx;
+
     struct afmf_swapchain *next;
 } afmf_swapchain_t;
 
 typedef struct afmf_device {
     void *key;
+    VkInstance instance;
     VkDevice device;
     VkPhysicalDevice physical_device;
+    PFN_vkGetInstanceProcAddr next_gipa;
     bool active;
     bool strict;
     bool compute_ready;
@@ -702,6 +708,12 @@ static void afmf_destroy_swapchain_resources(afmf_swapchain_t *sc) {
         dev->next_free_mem(dev->device, sc->stats_mem, NULL);
     }
 
+    if (sc->ml_ctx && sc->ml_backend && sc->ml_backend->destroy) {
+        sc->ml_backend->destroy(sc->ml_ctx);
+    }
+    sc->ml_ctx = NULL;
+    sc->ml_backend = NULL;
+
     afmf_destroy_image_slot(dev, &sc->prev_color);
     afmf_destroy_image_slot(dev, &sc->curr_color);
     afmf_destroy_image_slot(dev, &sc->prev_luma);
@@ -876,6 +888,21 @@ static bool afmf_init_swapchain_resources(afmf_swapchain_t *sc) {
         dev->next_create_sem(dev->device, &smci, NULL, &sc->interp_done_sem) != VK_SUCCESS ||
         dev->next_create_sem(dev->device, &smci, NULL, &sc->real_done_sem) != VK_SUCCESS) {
         goto fail;
+    }
+
+    sc->ml_backend = g_overrides.ml_backend;
+    if (sc->ml_backend && sc->ml_backend->create && sc->ml_backend->dispatch && sc->ml_backend->destroy) {
+        garnet_fx_vk_host_t ml_host = {0};
+        ml_host.abi_version = GARNET_FX_PROVIDER_ABI_VERSION;
+        ml_host.struct_size = (uint32_t)sizeof(ml_host);
+        ml_host.instance = dev->instance;
+        ml_host.physical_device = dev->physical_device;
+        ml_host.device = dev->device;
+        ml_host.queue = dev->compute_queue;
+        ml_host.queue_family = dev->compute_queue_family;
+        ml_host.get_instance_proc_addr = dev->next_gipa;
+        ml_host.get_device_proc_addr = dev->next_gdpa;
+        sc->ml_ctx = sc->ml_backend->create(&ml_host, sc->extent.width, sc->extent.height, sc->format, 2u);
     }
 
     sc->resources_ready = true;
@@ -1134,6 +1161,7 @@ static bool afmf_submit_finalize_frame(
     afmf_swapchain_t *sc,
     VkQueue fallback_queue,
     bool do_interp,
+    uint64_t dt_ns,
     VkImage interp_swap_img
 ) {
     VkQueue submit_q = dev->compute_queue ? dev->compute_queue : fallback_queue;
@@ -1156,18 +1184,42 @@ static bool afmf_submit_finalize_frame(
                             0u, VK_ACCESS_SHADER_WRITE_BIT,
                             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
-        garnet_afmf_interp_pc_t ipc = {
-            sc->extent.width,
-            sc->extent.height,
-            1.0f / (float)sc->extent.width,
-            1.0f / (float)sc->extent.height,
-            sc->guard_cfg.min_flow_confidence,
-            0.012f
-        };
-        dev->next_cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dev->pipe_interp);
-        dev->next_cmd_bind_ds(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dev->pl_interp, 0u, 1u, &sc->ds_interp, 0u, NULL);
-        dev->next_cmd_push_const(cmd, dev->pl_interp, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(ipc), &ipc);
-        dev->next_cmd_dispatch(cmd, (sc->extent.width + 7u) / 8u, (sc->extent.height + 7u) / 8u, 1u);
+        bool ml_dispatched = false;
+        if (sc->ml_backend && sc->ml_ctx && sc->ml_backend->dispatch) {
+            const garnet_fx_image_t prev_img = {
+                sc->prev_color.image, sc->prev_color.view, sc->prev_color.format,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, sc->prev_color.extent
+            };
+            const garnet_fx_image_t curr_img = {
+                sc->curr_color.image, sc->curr_color.view, sc->curr_color.format,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, sc->curr_color.extent
+            };
+            const garnet_fx_image_t out_img = {
+                sc->interp_color.image, sc->interp_color.view, sc->interp_color.format,
+                VK_IMAGE_LAYOUT_GENERAL, sc->interp_color.extent
+            };
+            const float delta_time_seconds = (float)((double)dt_ns * 1e-9);
+            garnet_afmf_ml_confidence_t ml_conf = {0};
+            if (sc->ml_backend->dispatch(sc->ml_ctx, cmd, &prev_img, &curr_img, &out_img,
+                                         sc->extent.width, sc->extent.height,
+                                         0.5f, delta_time_seconds, &ml_conf) == VK_SUCCESS) {
+                ml_dispatched = true;
+            }
+        }
+        if (!ml_dispatched) {
+            garnet_afmf_interp_pc_t ipc = {
+                sc->extent.width,
+                sc->extent.height,
+                1.0f / (float)sc->extent.width,
+                1.0f / (float)sc->extent.height,
+                sc->guard_cfg.min_flow_confidence,
+                0.012f
+            };
+            dev->next_cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dev->pipe_interp);
+            dev->next_cmd_bind_ds(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dev->pl_interp, 0u, 1u, &sc->ds_interp, 0u, NULL);
+            dev->next_cmd_push_const(cmd, dev->pl_interp, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(ipc), &ipc);
+            dev->next_cmd_dispatch(cmd, (sc->extent.width + 7u) / 8u, (sc->extent.height + 7u) / 8u, 1u);
+        }
 
         afmf_cmd_transition(dev, cmd, sc->interp_color.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
@@ -1397,7 +1449,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL afmf_QueuePresentKHR(
         VkResult ar = dev->next_acquire_next_image(
             dev->device, sc->handle, UINT64_C(2000000), sc->acquire_sem, VK_NULL_HANDLE, &interp_idx);
         if (ar == VK_SUCCESS && interp_idx < sc->image_count && interp_idx != curr_idx &&
-            afmf_submit_finalize_frame(dev, sc, queue, true, sc->images[interp_idx])) {
+            afmf_submit_finalize_frame(dev, sc, queue, true, dec.dt_ns, sc->images[interp_idx])) {
 
             VkPresentTimingInfoEXT interp_ti = {0};
             interp_ti.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT;
@@ -1439,7 +1491,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL afmf_QueuePresentKHR(
     }
 
     if (analysis_ran && sc->resources_ready) {
-        if (!afmf_submit_finalize_frame(dev, sc, queue, false, VK_NULL_HANDLE)) {
+        if (!afmf_submit_finalize_frame(dev, sc, queue, false, dec.dt_ns, VK_NULL_HANDLE)) {
             /* Analysis already consumed wait semaphores; fall back to unsignaled present. */
             VkPresentInfoKHR fallback_pi = *pPresentInfo;
             fallback_pi.waitSemaphoreCount = 0u;
@@ -1602,8 +1654,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL afmf_CreateDevice(
     if (!dev) return VK_SUCCESS;
 
     dev->key = dispatch_key(*pDevice);
+    dev->instance = vk_inst;
     dev->device = *pDevice;
     dev->physical_device = physicalDevice;
+    dev->next_gipa = next_gipa;
     dev->active = inst_active;
     dev->strict = inst_strict;
     dev->next_gdpa = next_gdpa;
