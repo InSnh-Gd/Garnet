@@ -222,8 +222,8 @@ GARNET_INTERNAL uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *tex) {
     if (tex->_v4ResId) return tex->_v4ResId;
     uint32_t slot = gm_bindless_heap_alloc(&RDNA4R.bindlessHeap,
                                            atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire));
-    if (slot == UINT32_MAX) return 0ull;
-    tex->_v4ResId = (uint64_t)(slot + 1u);
+    if (slot == 0u || slot == UINT32_MAX) return 0ull;
+    tex->_v4ResId = (uint64_t)slot;
     if (tex->_view != VK_NULL_HANDLE) {
         VkImageLayout lay = rdna4_use_layout(tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         BOOL hasStorage = ((tex->_usage & MTLTextureUsageShaderWrite) != 0 && !rdna4_fmt_ds(tex->_pf)) ? YES : NO;
@@ -238,7 +238,7 @@ GARNET_INTERNAL uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *tex) {
 
 GARNET_INTERNAL uint64_t rdna4_v4_texture_release(RDNA4Texture *tex) {
     if (!tex || !tex->_v4ResId) return 0ull;
-    uint32_t slot = (uint32_t)(tex->_v4ResId - 1u);
+    uint32_t slot = (uint32_t)tex->_v4ResId;
     uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
     gm_bindless_heap_retire(&RDNA4R.bindlessHeap, slot, ser);
     tex->_v4ResId = 0ull;

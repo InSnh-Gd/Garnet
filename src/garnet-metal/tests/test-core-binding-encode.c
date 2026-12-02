@@ -21,7 +21,7 @@ static void test_bindless_fence_gated_recycling(void) {
 
     uint32_t s0 = gm_bindless_heap_alloc(&h, 0u);
     uint32_t s1 = gm_bindless_heap_alloc(&h, 0u);
-    assert(s0 != UINT32_MAX && s1 != UINT32_MAX && s0 != s1);
+    assert(s0 >= 1u && s1 >= 1u && s0 != UINT32_MAX && s1 != UINT32_MAX && s0 != s1);
 
     /* Retire s0 at serial 5: must NOT be reused while completed_serial < 5. */
     gm_bindless_heap_retire(&h, s0, 5u);
