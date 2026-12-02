@@ -243,7 +243,12 @@ uint64_t fault_snap(const char *when, uint32_t slot);
 bool scan_unpin(uint32_t h, Bo &b, RelMode mode);
 bool scan_unpin1(uint32_t h, Bo &b, RelMode mode);
 bool scan_unpin2(uint32_t h, Bo &b, RelMode mode);
-void bo_release(Session *s, uint32_t h, RelMode mode);
+struct DetachedSysMem {
+    IOMemoryDescriptor *md = nullptr;
+    uint64_t *pages = nullptr;
+    uint32_t pageCount = 0u;
+};
+void bo_release(Session *s, uint32_t h, RelMode mode, DetachedSysMem *defer = nullptr);
 
 static inline uint64_t pa_of_mc(uint64_t mc) { return gCtx->gmc.vram_base_offset + mc - gCtx->gmc.vram_start; }
 static inline volatile uint64_t *seq_slot() { return reinterpret_cast<volatile uint64_t *>(static_cast<uint8_t *>(gCtx->cp.wb_cpu) + kWbOffsetNativeSeq); }
@@ -298,8 +303,9 @@ struct PtSnap { uint32_t nblk; uint32_t pagesInBlk; uint32_t ptPages; };
 struct PtMem {
     Session *s;   // 0.0.627: the session whose tree (and page-table cap) this is
     uint32_t rollbackReserveBegin = 0;
+    ~PtMem() { storeFence(); }
     uint64_t rd(uint64_t pa, uint32_t idx) { return RBAR0_64(*gCtx->dev, pa - gCtx->gmc.vram_base_offset + (uint64_t)idx * 8u); }
-    void wr(uint64_t pa, uint32_t idx, uint64_t v) { WBAR0_64(*gCtx->dev, pa - gCtx->gmc.vram_base_offset + (uint64_t)idx * 8u, v); }
+    void wr(uint64_t pa, uint32_t idx, uint64_t v) { WBAR0_64_WC(*gCtx->dev, pa - gCtx->gmc.vram_base_offset + (uint64_t)idx * 8u, v); }
     // A zeroed 4 KiB table page from the session's arena (16 KiB blocks of the visible pool: the pool's minimum allocation), or 0 at the cap.
     // 0.0.627: the reserve and vram_alloc are shared: the caller holds gCliLock. 3.1: a new reserve
     // block additionally respects the global PT cap (min 64 MiB, visible/4) and true visible free;

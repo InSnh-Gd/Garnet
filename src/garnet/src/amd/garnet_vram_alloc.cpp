@@ -155,14 +155,28 @@ uint64_t host_physmem_bytes() {
 static uint64_t host_cap_now() { return rdna4native::g2::host_effective_cap(host_physmem_bytes()); }
 
 // ---- BOs ------------------------------------------------------------------------------------------------------------------------
+static void detached_sys_release(DetachedSysMem &d) {
+    if (d.md != nullptr) { d.md->complete(); d.md->release(); d.md = nullptr; }
+    if (d.pages != nullptr) { IOFree(d.pages, (vm_size_t)d.pageCount * sizeof(uint64_t)); d.pages = nullptr; d.pageCount = 0u; }
+}
 // 0.0.612: the memory of a host-import BO. Called ONLY where the PTEs are already gone and the TLB flushed (kRelNormal: after pt_unmap + flush_vmid; kRelClosing: after program_root(park)),
 // and NEVER in kRelLeak (bo_release's leak branch does not reach it: host_may_release). complete() before release(); the page list goes last.
-static void host_release(Bo &b) {
+static void host_release(Bo &b, DetachedSysMem *defer = nullptr) {
+    if (defer != nullptr) {
+        defer->md = b.hmd; defer->pages = b.hpages; defer->pageCount = b.hpageCount;
+        b.hmd = nullptr; b.hpages = nullptr; b.hpageCount = 0u;
+        return;
+    }
     if (b.hmd != nullptr) { b.hmd->complete(); b.hmd->release(); b.hmd = nullptr; }
     if (b.hpages != nullptr) { IOFree(b.hpages, (vm_size_t)b.hpageCount * sizeof(uint64_t)); b.hpages = nullptr; }
 }
 // Fix A: release a non-contiguous kBoGtt buffer (same complete/release/IOFree lifecycle as host_release).
-static void gtt_release(Bo &b) {
+static void gtt_release(Bo &b, DetachedSysMem *defer = nullptr) {
+    if (defer != nullptr) {
+        defer->md = b.gmd; defer->pages = b.hpages; defer->pageCount = b.hpageCount;
+        b.gmd = nullptr; b.hpages = nullptr; b.hpageCount = 0u;
+        return;
+    }
     if (b.gmd != nullptr) { b.gmd->complete(); b.gmd->release(); b.gmd = nullptr; }
     if (b.hpages != nullptr) { IOFree(b.hpages, (vm_size_t)b.hpageCount * sizeof(uint64_t)); b.hpages = nullptr; b.hpageCount = 0; }
 }
@@ -216,7 +230,7 @@ static inline void sys_pending_rollback(bool &reserved, uint64_t size) {
 }
 // Drop every mapping, fence slot and the memory of handle h of session s. leak = HUNG: forget the handle and the software state, touch nothing else.
 // Caller holds the session's lock AND gCliLock (the pools, the budget and the fence window are shared).
-void bo_release(Session *s, uint32_t h, RelMode mode) {
+void bo_release(Session *s, uint32_t h, RelMode mode, DetachedSysMem *defer) {
     Bo &b = s->bo[h];
     if (b.pinMask != 0u && scan_unpin(h, b, mode)) b.pinLeak = 1u;   // 0.0.603: the console before the memory, in every mode
     if (b.pinMask1 != 0u && scan_unpin1(h, b, mode)) b.pinLeak = 1u; // 0.0.662: and the monitor A's (instance 1) A before ITS slots' memory
@@ -265,10 +279,10 @@ void bo_release(Session *s, uint32_t h, RelMode mode) {
         }
         if (slotCleared) { amdgpu_hdp_flush(*gCtx->dev); memOk = memory_may_free_after_flush(flush_vmid(0)) && memOk; }
         if (b.vmd != nullptr) { b.vmd->release(); b.vmd = nullptr; }   // the descriptor is released once, before the range it names is freed
-        if (b.kind == kBoGtt) { if (memOk) { gtt_release(b); sys_release(b); } }   // review item D: a flush that did not acknowledge leaks the GTT pages (they stay counted, R4)
+        if (b.kind == kBoGtt) { if (memOk) { gtt_release(b, defer); sys_release(b); } }   // review item D: a flush that did not acknowledge leaks the GTT pages (they stay counted, R4)
         else if (b.kind == kBoHi) { gCtx->gmc.vram_alloc_hi.free(b.a); budget_release(b); }
         else if (b.kind == kBoVis) { gCtx->gmc.vram_alloc.free(b.a); budget_release(b); }
-        else if (b.kind == kBoHost && host_may_release(kHostRelNormal) && memOk) { host_release(b); sys_release(b); }   // 0.0.612: AFTER pt_unmap and flush_vmid above (unmap before complete)
+        else if (b.kind == kBoHost && host_may_release(kHostRelNormal) && memOk) { host_release(b, defer); sys_release(b); }   // 0.0.612: AFTER pt_unmap and flush_vmid above (unmap before complete)
     } else {
         // Leak: the memory, the PTEs and any fence-slot PTE stay; only the software records go.
         for (uint32_t i = 0; i < RDNA4N_FENCE_SLOTS; i++) if (s->fslot[i].used && s->fslot[i].handle == h) s->fslot[i].used = 0;
@@ -659,6 +673,7 @@ IOReturn n1c_bo_free(const N1cRef &ref, uint64_t handle) {
     Session *s = sess_lock(ref, true);
     if (s == nullptr) return kIOReturnNotReady;   // closed while we waited for the lock
     IOReturn rc = kIOReturnSuccess;
+    DetachedSysMem detached {};
     if (handle > 0xFFFFFFFFull || !id_live(s->boUsed, RDNA4N_MAX_BOS - 1, (uint32_t)handle)) rc = kIOReturnNotFound;
     else {
         const uint32_t h = (uint32_t)handle;
@@ -703,12 +718,13 @@ IOReturn n1c_bo_free(const N1cRef &ref, uint64_t handle) {
                         IOLockLock(gCliLock);
                     }
                 }
-                bo_release(s, h, m);
+                bo_release(s, h, m, &detached);
                 IOLockUnlock(gCliLock);
             }
         }
     }
     sess_unlock(s);
+    detached_sys_release(detached);
     return rc;
 }
 

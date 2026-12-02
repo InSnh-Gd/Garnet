@@ -759,13 +759,18 @@ GARNET_INTERNAL void rdna4_drawopt_report(unsigned tick) {
 //  * An import given up is vkFreeMemory'd only once the P1 fence has cleared the serial taken when it was given up (stamp 0 / completed 0 when the pool is OFF = as today).
 // ---------------------------------------------------------------------------------------------------------------
 #define RDNA4_IMPCACHE_KILL_FILE "/private/tmp/garnet-noimpcache"   // build 16 (F2): the cache is ON by default; this file switches it OFF (latched once per process).
-GARNET_INTERNAL RDNA4ImpCacheState RDNA4IC = { .mu = PTHREAD_MUTEX_INITIALIZER };
+GARNET_INTERNAL RDNA4ImpCacheState RDNA4IC = {
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+    .drainMu = PTHREAD_MUTEX_INITIALIZER
+};
 GARNET_INTERNAL void rdna4_imp_latch(void) {
     static int done; if (done) return; done = 1;
     RDNA4IC.on = rdna4ic_default_on(rdna4_sb_access_exists(RDNA4_IMPCACHE_KILL_FILE) ? 1 : 0) ? YES : NO;   // build 16 (F2): default ON
     rdna4ic_init(&RDNA4IC.c, RDNA4IC.on);
     rdna4ic_set_cap(&RDNA4IC.c, rdna4ic_cap_for_process(rdna4_is_ws() ? 1 : 0));
     rdna4li_init(&RDNA4IC.li, RDNA4IC.on ? 1 : 0, rdna4_is_ws() ? 128 : 64);
+    if (RDNA4IC.on && !RDNA4IC.drainQ)
+        RDNA4IC.drainQ = dispatch_queue_create("garnet.imp-drain", DISPATCH_QUEUE_SERIAL);
     if (RDNA4IC.on) RDNA4LOG("P4 impcache: ON (default since build 16; kill file %s absent at device creation; latched for the life of this process): one shared import per IOSurface, kept %llu ms after its last texture, <= %llu MiB unused, linear VkImage reuse <= %zu unused, frees fence-gated (%s)",
         RDNA4_IMPCACHE_KILL_FILE, (unsigned long long)(RDNA4IC_IDLE_NS / 1000000ULL), (unsigned long long)(RDNA4IC.c.capBytes >> 20), RDNA4IC.li.maxUnused, RDNA4P.on ? "P1 fence" : "pool OFF: kernel idle wait as today");
     else RDNA4LOG("P4 impcache: OFF (kill file %s present at device creation; latched for the life of this process)", RDNA4_IMPCACHE_KILL_FILE);
@@ -777,7 +782,9 @@ static void rdna4_imp_fence(uint64_t *stamp, uint64_t *completed) {
 }
 // Frees every released linear VkImage FIRST, then released import memory, that the fence allows (no mutex held across Vulkan calls).
 static BOOL rdna4_imp_drain(void) {
-    if (!RDNA4IC.on) return NO;
+    if (!RDNA4IC.on || !RDNA4R.ok || !RDNA4R.dev) return NO;
+    const uint64_t beforeFreed = atomic_load_explicit(&RDNA4IC.freedCount, memory_order_acquire);
+    pthread_mutex_lock(&RDNA4IC.drainMu);
     uint64_t st, comp; rdna4_imp_fence(&st, &comp);
     for (;;) {
         void *relImg = NULL;
@@ -790,12 +797,26 @@ static BOOL rdna4_imp_drain(void) {
     BOOL reclaimed = NO;
     for (;;) {
         rdna4ic_rel o; pthread_mutex_lock(&RDNA4IC.mu); int got = rdna4ic_pop(&RDNA4IC.c, comp, &o); pthread_mutex_unlock(&RDNA4IC.mu);
-        if (!got) return reclaimed;
+        if (!got) break;
         vkFreeMemory(RDNA4R.dev, (VkDeviceMemory)o.mem, NULL);
         @synchronized ([GarnetDevice class]) { RDNA4R.impTotal -= o.size; }
         if (o.owner) CFRelease((IOSurfaceRef)o.owner);
+        atomic_fetch_add_explicit(&RDNA4IC.freedCount, 1, memory_order_release);
         reclaimed = YES;
     }
+    const uint64_t afterFreed = atomic_load_explicit(&RDNA4IC.freedCount, memory_order_acquire);
+    pthread_mutex_unlock(&RDNA4IC.drainMu);
+    return reclaimed || (afterFreed != beforeFreed);
+}
+// Offload retired import teardown (VA_OP_UNMAP + BO_CLOSE + CFRelease) from CA::CG::Queue / main-thread dealloc.
+static void rdna4_imp_drain_async(void) {
+    if (!RDNA4IC.on) return;
+    if (!RDNA4IC.drainQ) { (void)rdna4_imp_drain(); return; }
+    if (atomic_exchange_explicit(&RDNA4IC.drainQueued, 1, memory_order_acq_rel) != 0) return;
+    dispatch_async(RDNA4IC.drainQ, ^{
+        atomic_exchange_explicit(&RDNA4IC.drainQueued, 0, memory_order_acq_rel);
+        (void)rdna4_imp_drain();
+    });
 }
 GARNET_INTERNAL void rdna4_imp_tick(void) {
     if (!RDNA4IC.on) return;
@@ -849,8 +870,9 @@ GARNET_INTERNAL void rdna4_imp_put(VkDeviceMemory mem) {
     pthread_mutex_lock(&RDNA4IC.mu);
     rdna4ic_unref(&RDNA4IC.c, (void *)mem, rdna4_now(), st);
     rdna4li_retire_orphans(&RDNA4IC.li, &RDNA4IC.c, st);
+    const BOOL hasPending = (RDNA4IC.c.nrl > 0 || RDNA4IC.li.nrl > 0);
     pthread_mutex_unlock(&RDNA4IC.mu);
-    rdna4_imp_drain();
+    if (hasPending) rdna4_imp_drain_async();
 }
 GARNET_INTERNAL BOOL rdna4_linimg_get(const rdna4li_key *k, VkImage *outImg, int *outInited) {
     if (!RDNA4IC.on) return NO;
@@ -898,9 +920,10 @@ GARNET_INTERNAL void rdna4_linimg_put(VkImage img) {
     uint64_t st, comp; rdna4_imp_fence(&st, &comp);
     pthread_mutex_lock(&RDNA4IC.mu);
     int found = rdna4li_unref(&RDNA4IC.li, (void *)img, rdna4_now(), st);
+    const BOOL hasPending = found && (RDNA4IC.c.nrl > 0 || RDNA4IC.li.nrl > 0);
     pthread_mutex_unlock(&RDNA4IC.mu);
     if (!found) vkDestroyImage(RDNA4R.dev, img, NULL);
-    else rdna4_imp_drain();
+    else if (hasPending) rdna4_imp_drain_async();
 }
 // Base-less (protected) IOSurfaces: log once per id (a ring of the last 64 ids), count every texture.
 GARNET_INTERNAL void rdna4_baseless_note(uint32_t id) {

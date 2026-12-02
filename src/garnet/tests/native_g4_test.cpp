@@ -423,7 +423,7 @@ static void t8_pins(const std::string &root) {
       expect(sh.find("const bool ws = user && __atomic_load_n(&gs->ws, __ATOMIC_ACQUIRE);") != std::string::npos && count_of(sh, "&gs->app,") == 1 &&
              in_order(sh, { "const uint32_t act = stall_action_budgeted(", "if (act == kStallRecover && __atomic_load_n(&gs->app, __ATOMIC_ACQUIRE)) {", "rdna4native::g4::strike_add(gStrikes, gs->appKey)", "if (act == kStallRecover && g2_recover(g, gs)) {" }),
              "T8: the recovery decision keys on WindowServer's flag only (an APP session is recovered like any other non-WindowServer user session); the APP flag is read once, only to COUNT the strike, after the decision and before the recovery runs"); }
-    const std::string rl = fn_body(eng, "void bo_release(Session *s, uint32_t h, RelMode mode) {");
+    const std::string rl = fn_body(eng, "void bo_release(Session *s, uint32_t h, RelMode mode, DetachedSysMem *defer) {");
     const size_t ck = rl.find("if (mode == kRelClosing) {"), nk = rl.find("} else if (mode == kRelNormal) {");
     expect(ck != std::string::npos && nk != std::string::npos, "T8: bo_release's closing branch is found");
     if (ck != std::string::npos && nk != std::string::npos) {

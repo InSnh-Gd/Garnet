@@ -760,7 +760,7 @@ static void t12_pins(const std::string &root) {
            "R2: own_wait returns Timeout (not idle, no blame) when the bound blamed nobody");
     expect(fn_body(eng, "static uint32_t ring_submit(").find("if (er == kTimeout) { (void)stall_from_wait(); return kTimeout; }") != std::string::npos, "R2: the ring-space wait goes through the same check");
     const std::string bf = fn_body(eng, "IOReturn n1c_bo_free(const N1cRef &ref, uint64_t handle) {");
-    expect(in_order(bf, { "else if (needWait && !own_wait(s, &noBlame)) { m = kRelLeak; rc = kIOReturnTimeout; }", "if (noBlame) {", "} else {", "IOLockLock(gCliLock);", "bo_release(s, h, m);" }),
+    expect(in_order(bf, { "else if (needWait && !own_wait(s, &noBlame)) { m = kRelLeak; rc = kIOReturnTimeout; }", "if (noBlame) {", "} else {", "IOLockLock(gCliLock);", "bo_release(s, h, m, &detached);" }),
            "R2: BoFree after a no-blame Timeout keeps the BO (no release, no leak)");
     // R3
     const std::string sh = fn_body(eng, "static bool stall_handle(uint64_t em, uint64_t re) {");
@@ -784,7 +784,7 @@ static void t12_pins(const std::string &root) {
     expect(im.find("sys_pending_rollback(reserved, size)") != std::string::npos &&
            pendingRollback.find("host_pending_release(gSysPending, size)") != std::string::npos,
            "R4: every wiring/authoritative failure rolls the reservation back through the idempotent helper (pending -= size, held untouched)");
-    const std::string rl = fn_body(eng, "void bo_release(Session *s, uint32_t h, RelMode mode) {");
+    const std::string rl = fn_body(eng, "void bo_release(Session *s, uint32_t h, RelMode mode, DetachedSysMem *defer) {");
     const size_t lk = rl.find("} else {\n        // Leak:");
     expect_u("R4: the total drops in exactly the four places memory is really freed", count_of(rl, "sys_release(b)"), 4);
     expect(lk != std::string::npos && rl.substr(lk).find("sys_release") == std::string::npos, "R4: a leak keeps its bytes counted");
@@ -802,7 +802,7 @@ static void t12_pins(const std::string &root) {
     expect(cli.find("gcvm fault now / prev") != std::string::npos && cli.find("gcvm fault at open") != std::string::npos, "R5: rdna4test prints them");
     // R6
     expect(in_order(bf, { "const uint32_t mrc = hung_now() ? kOk : rdna4native::g2::bofree_mapping_rc(multi_on(), b0.kind == kBoVis, b0.vmd != nullptr, b0.vmd != nullptr ? (uint32_t)b0.vmd->getRetainCount() : 0u);",
-                          "if (mrc != kOk) {", "rc = (IOReturn)mrc;", "} else {", "own_wait(s, &noBlame)", "bo_release(s, h, m);" }),
+                          "if (mrc != kOk) {", "rc = (IOReturn)mrc;", "} else {", "own_wait(s, &noBlame)", "bo_release(s, h, m, &detached);" }),
            "R6: BoFree refuses a CPU-mapped visible-VRAM BO (switch ON) BEFORE any wait or release");
     { const size_t a = bf.find("if (mrc != kOk) {"), b = bf.find("} else {", a);
       expect(a != std::string::npos && b != std::string::npos && bf.substr(a, b - a).find("bo_release") == std::string::npos && bf.substr(a, b - a).find("own_wait") == std::string::npos, "R6: the refusal touches nothing"); }

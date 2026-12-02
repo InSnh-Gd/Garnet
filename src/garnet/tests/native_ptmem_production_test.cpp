@@ -115,7 +115,9 @@ static inline uint64_t RBAR0_64(const DeviceContext &ctx, uint64_t byte_offset) 
     auto it = gBarMem.find(byte_offset);
     return it == gBarMem.end() ? 0ull : it->second;
 }
-static inline void WBAR0_64(const DeviceContext &ctx, uint64_t byte_offset, uint64_t value) {
+static uint64_t gStoreFences = 0;
+static inline void storeFence() { gStoreFences++; }
+static inline void WBAR0_64_WC(const DeviceContext &ctx, uint64_t byte_offset, uint64_t value) {
     if (!bar0_range_ok(ctx, byte_offset, 8)) return;
     gBarMem[byte_offset] = value;
 }
@@ -455,6 +457,21 @@ static void gre_12g_in_16g_bar0_clamps_pt_arena() {
     expect(m.alloc_page() != 0ull, "GRE 12 GiB in 16 GiB BAR0 accepts PT block below vramLimit");
 }
 
+static void ptmem_wc_batches_pte_writes() {
+    amdgpu::test_reset(256ull << 20, 256ull << 20);
+    amdgpu::Session s;
+    const uint64_t f0 = amdgpu::gStoreFences;
+    {
+        amdgpu::PtMem m{ &s };
+        s.rootPa = m.alloc_page();
+        const uint64_t ptb = m.alloc_page();
+        const uint64_t fBeforeWr = amdgpu::gStoreFences;
+        for (uint32_t i = 0; i < 512u; i++) m.wr(ptb, i, 0x1000ull * (i + 1u));
+        expect_u("PtMem::wr emits zero per-PTE storeFences across 512 writes", amdgpu::gStoreFences, fBeforeWr);
+    }
+    expect_u("PtMem destructor drains WC writes with one storeFence", amdgpu::gStoreFences, f0 + 1u);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         std::fprintf(stderr, "usage: %s <repo> <generated-include>\n", argv[0]);
@@ -464,6 +481,7 @@ int main(int argc, char **argv) {
     l0_generated(root, argv[2]); l1_partial_retry(); l2_global_reserve(); l3_sibling(); l4_huge_2m_rollback();
     mmhub_session_leaves();
     gre_12g_in_16g_bar0_clamps_pt_arena();
+    ptmem_wc_batches_pte_writes();
     std::printf("native_ptmem_production_test: %d checks, %d failed\n", gRun, gFail);
     return gFail ? 1 : 0;
 }

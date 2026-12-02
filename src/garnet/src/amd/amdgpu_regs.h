@@ -133,6 +133,11 @@ static inline void WBAR0_64(const DeviceContext &ctx, uint64_t byte_offset, uint
     *reinterpret_cast<volatile uint64_t *>(ctx.bar0 + byte_offset) = value;
     storeFence();
 }
+// Unfenced write-combining BAR0 store for bulk PTE updates; callers drain with storeFence() / amdgpu_hdp_flush().
+static inline void WBAR0_64_WC(const DeviceContext &ctx, uint64_t byte_offset, uint64_t value) {
+    if (!bar0_range_ok(ctx, byte_offset, 8ull)) return;
+    *reinterpret_cast<volatile uint64_t *>(ctx.bar0 + byte_offset) = value;
+}
 
 static inline void bar0_memcpy_to_vram(const DeviceContext &ctx, uint64_t vram_byte_offset,
                                        const void *src, uint64_t size_bytes) {
@@ -258,6 +263,7 @@ static inline void amdgpu_hdp_flush(const DeviceContext &ctx) {
             }
         }
     }
+    storeFence();
     if (cached != 0xFFFFFFFFu && ctx.rmmio && (size_t)cached + 4 <= ctx.rmmioSize) {
         ctx.rmmio[cached / 4] = 0;
     }

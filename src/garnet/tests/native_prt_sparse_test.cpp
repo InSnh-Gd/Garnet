@@ -118,7 +118,8 @@ static inline uint64_t RBAR0_64(const DeviceContext &ctx, uint64_t byte_offset) 
     auto it = gBarMem.find(byte_offset);
     return it == gBarMem.end() ? 0ull : it->second;
 }
-static inline void WBAR0_64(const DeviceContext &ctx, uint64_t byte_offset, uint64_t value) {
+static inline void storeFence() {}
+static inline void WBAR0_64_WC(const DeviceContext &ctx, uint64_t byte_offset, uint64_t value) {
     if (!bar0_range_ok(ctx, byte_offset, 8)) return;
     gBarMem[byte_offset] = value;
 }

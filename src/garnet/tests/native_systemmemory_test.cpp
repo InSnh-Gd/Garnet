@@ -325,7 +325,7 @@ static void s5_source_pins(const std::string &root) {
     expect(!release.empty() && release.find("gSysHeld = gSysHeld >= b.size ? gSysHeld - b.size : 0ull") != std::string::npos &&
            release.find("b.sysCounted = 0u") != std::string::npos,
            "sys_release decrements the real held total and clears the per-BO count");
-    const std::string bo = fn_body(eng, "void bo_release(Session *s, uint32_t h, RelMode mode) {");
+    const std::string bo = fn_body(eng, "void bo_release(Session *s, uint32_t h, RelMode mode, DetachedSysMem *defer) {");
     const size_t pNormal = at(bo, "} else if (mode == kRelNormal) {");
     const size_t pLeak = at(bo, "} else {\n        // Leak:");
     expect(pNormal != std::string::npos && pLeak != std::string::npos, "bo_release has Normal and Leak branches");
@@ -334,7 +334,7 @@ static void s5_source_pins(const std::string &root) {
     const std::string leak = bo.substr(pLeak);
     expect(closing.find("host_release(b); sys_release(b);") != std::string::npos,
            "a clean close releases only through the host release path and decrements");
-    expect(normal.find("host_release(b); sys_release(b);") != std::string::npos,
+    expect(normal.find("host_release(b, defer); sys_release(b);") != std::string::npos,
            "a normal BoFree releases only after unmap/flush and decrements");
     expect(leak.find("host_release") == std::string::npos && leak.find("sys_release") == std::string::npos,
            "a HUNG quarantine keeps the descriptor, UPL pages and gSysHeld counted");

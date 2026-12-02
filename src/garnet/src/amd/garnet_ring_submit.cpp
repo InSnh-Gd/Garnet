@@ -1455,8 +1455,9 @@ struct ClearPtMem {
     uint64_t scratchBasePa;
     uint32_t scratchUsed;
     uint32_t scratchCap;
+    ~ClearPtMem() { storeFence(); }
     uint64_t rd(uint64_t pa, uint32_t idx) { return RBAR0_64(*gCtx->dev, pa - gCtx->gmc.vram_base_offset + (uint64_t)idx * 8u); }
-    void wr(uint64_t pa, uint32_t idx, uint64_t v) { WBAR0_64(*gCtx->dev, pa - gCtx->gmc.vram_base_offset + (uint64_t)idx * 8u, v); }
+    void wr(uint64_t pa, uint32_t idx, uint64_t v) { WBAR0_64_WC(*gCtx->dev, pa - gCtx->gmc.vram_base_offset + (uint64_t)idx * 8u, v); }
     uint64_t alloc_page() {
         if (scratchUsed >= scratchCap) return 0ull;
         const uint64_t pa = scratchBasePa + (uint64_t)scratchUsed * kPage;

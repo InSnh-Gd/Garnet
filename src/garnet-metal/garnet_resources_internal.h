@@ -11,7 +11,18 @@
 #endif
 
 typedef struct { rdna4p_pool p; BOOL ready; } RDNA4HeapTimelineState;
-typedef struct { BOOL on; pthread_mutex_t mu; rdna4ic_cache c; rdna4li_cache li; _Atomic uint64_t baseless; uint64_t lastSig; } RDNA4ImpCacheState;
+typedef struct {
+    BOOL on;
+    pthread_mutex_t mu;
+    pthread_mutex_t drainMu;
+    dispatch_queue_t drainQ;
+    _Atomic int drainQueued;
+    _Atomic uint64_t freedCount;
+    rdna4ic_cache c;
+    rdna4li_cache li;
+    _Atomic uint64_t baseless;
+    uint64_t lastSig;
+} RDNA4ImpCacheState;
 typedef struct {
     BOOL on;
     BOOL canStatSyncWb;

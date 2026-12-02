@@ -378,21 +378,23 @@ static void h5_pins(const std::string &root) {
     expect(count_of(imp, "IOFree(pages") >= 2, "the page list is freed on the failure paths");
     expect(imp.find("RDNA4N_PLACED_HOST_IMPORT") != std::string::npos && imp.find("va_canonicalize(c.gpuStripped)") != std::string::npos, "the outputs: handle, size, canonical GPU VA, placed bit");
     // release: bo_release
-    const std::string rel = fn_body(eng, "void bo_release(Session *s, uint32_t h, RelMode mode) {");
+    const std::string rel = fn_body(eng, "void bo_release(Session *s, uint32_t h, RelMode mode, DetachedSysMem *defer) {");
     expect(!rel.empty(), "bo_release is found");
     {
         const size_t nrm = at(rel, "} else if (mode == kRelNormal) {"), lk = at(rel, "} else {\n        // Leak:");
         expect(nrm != std::string::npos && lk != std::string::npos, "bo_release has Closing / Normal / Leak branches");
         const std::string normal = rel.substr(nrm, lk - nrm), closing = rel.substr(0, nrm), leak = rel.substr(lk);
-        expect(at(normal, "pt_unmap(s->rootPa") < at(normal, "session_flush_if_bound_locked(s)") && at(normal, "session_flush_if_bound_locked(s)") < at(normal, "host_release(b)"), "BoFree (Normal): unmap the PTEs, flush the TLB, THEN complete + release");
-        expect(normal.find("else if (b.kind == kBoHost && host_may_release(kHostRelNormal) && memOk) { host_release(b); sys_release(b); }") != std::string::npos, "Normal releases through host_may_release (not negated) and only when the flushes acknowledged (0.0.612 review item D)");
+        expect(at(normal, "pt_unmap(s->rootPa") < at(normal, "session_flush_if_bound_locked(s)") && at(normal, "session_flush_if_bound_locked(s)") < at(normal, "host_release(b, defer)"), "BoFree (Normal): unmap the PTEs, flush the TLB, THEN complete + release");
+        expect(normal.find("else if (b.kind == kBoHost && host_may_release(kHostRelNormal) && memOk) { host_release(b, defer); sys_release(b); }") != std::string::npos, "Normal releases through host_may_release (not negated) and only when the flushes acknowledged (0.0.612 review item D)");
         expect(closing.find("else if (b.kind == kBoHost && host_may_release(kHostRelClosing)) { host_release(b); sys_release(b); }") != std::string::npos, "Closing releases through host_may_release (not negated)");
         expect(leak.find("host_release") == std::string::npos && leak.find("complete") == std::string::npos && leak.find("release()") == std::string::npos, "the HUNG leak branch never completes or releases");
         expect(rel.find("else if (b.kind == kBoHost) s->importedBytes = import_after_free(s->importedBytes, b.size);") != std::string::npos, "a freed (or leaked) host BO leaves the cap accounting");
         expect(rel.find("if (b.pinLeak != 0u) mode = kRelLeak;") != std::string::npos, "unchanged: an unverified console restore turns any release into a leak");
     }
-    const std::string hr = fn_body(eng, "static void host_release(Bo &b) {");
+    const std::string hr = fn_body(eng, "static void host_release(Bo &b, DetachedSysMem *defer = nullptr) {");
     expect(!hr.empty() && at(hr, "b.hmd->complete();") < at(hr, "b.hmd->release();") && at(hr, "b.hmd->release();") < at(hr, "IOFree(b.hpages"), "host_release: complete() before release(), the page list last");
+    const std::string dsr = fn_body(eng, "static void detached_sys_release(DetachedSysMem &d) {");
+    expect(!dsr.empty() && at(dsr, "d.md->complete();") < at(dsr, "d.md->release();") && at(dsr, "d.md->release();") < at(dsr, "IOFree(d.pages"), "detached_sys_release: complete() before release(), the page list last");
     // close
     const std::string cl = fn_body(eng, "void n1c_close(const N1cRef &ref, const char *how) {");
     expect(!cl.empty(), "n1c_close is found");
@@ -402,8 +404,8 @@ static void h5_pins(const std::string &root) {
     expect_u("close releases BOs in exactly one place", count_of(cl, "bo_release(s, h, kRelClosing)"), 1);
     // free
     const std::string fr = fn_body(eng, "IOReturn n1c_bo_free(const N1cRef &ref, uint64_t handle) {");
-    expect(fr.find("RelMode m = kRelNormal;") != std::string::npos && fr.find("if (hung_now()) m = kRelLeak;") != std::string::npos && fr.find("else if (needWait && !own_wait(s, &noBlame)) { m = kRelLeak; rc = kIOReturnTimeout; }") != std::string::npos && in_order(fr, { "own_wait(s, &noBlame)", "IOLockLock(gCliLock);", "bo_release(s, h, m);", "IOLockUnlock(gCliLock);" }),
-           "BoFree: HUNG and a timed-out own wait leak; otherwise Normal (after THIS session's work retired when still GPU-referenced); the release runs under gCliLock AFTER the wait");
+    expect(fr.find("RelMode m = kRelNormal;") != std::string::npos && fr.find("if (hung_now()) m = kRelLeak;") != std::string::npos && fr.find("else if (needWait && !own_wait(s, &noBlame)) { m = kRelLeak; rc = kIOReturnTimeout; }") != std::string::npos && in_order(fr, { "own_wait(s, &noBlame)", "IOLockLock(gCliLock);", "bo_release(s, h, m, &detached);", "IOLockUnlock(gCliLock);", "sess_unlock(s);", "detached_sys_release(detached);" }),
+           "BoFree: HUNG and a timed-out own wait leak; otherwise Normal (after THIS session's work retired when still GPU-referenced); detached host/GTT complete() runs after gCliLock and session lock are released");
     // the other consumers of a BO refuse a host BO
     expect(fn_body(eng, "static uint32_t resolve_fence(").find("if (b.kind == kBoHost) return kNotPermitted;") != std::string::npos, "a host BO is never a user-fence target");
     expect(fn_body(eng, "IOReturn n1c_scan_register(").find("if (b.kind == kBoHost) { rc = kIOReturnNotPermitted; break; }") != std::string::npos, "a host BO is never a scanout slot");
@@ -607,16 +609,16 @@ static void h5_pins2(const std::string &root) {
     }
     expect(hook.find("uint64_t sysmem_ramtop_derived_or_zero() {\n    return (gRamTopDone != 0u && gRamTopRes.reason == RDNA4_RT_OK) ? gRamTopDerived : 0ull;\n}") != std::string::npos, "A: the accessor returns the derived top only when the map was read cleanly, else 0");
     // D: bo_release Normal
-    const std::string rel = fn_body(eng, "void bo_release(Session *s, uint32_t h, RelMode mode) {");
+    const std::string rel = fn_body(eng, "void bo_release(Session *s, uint32_t h, RelMode mode, DetachedSysMem *defer) {");
     {
         const size_t nrm = at(rel, "} else if (mode == kRelNormal) {"), lk = at(rel, "} else {\n        // Leak:");
         expect(nrm != std::string::npos && lk != std::string::npos, "D: bo_release branches are found");
         const std::string normal = rel.substr(nrm, lk - nrm);
         expect(normal.find("bool memOk = true;") != std::string::npos, "D: a memOk flag starts true");
         expect(normal.find("memOk = memory_may_free_after_flush(session_flush_if_bound_locked(s)) && memOk;") != std::string::npos && normal.find("memOk = memory_may_free_after_flush(flush_vmid(0)) && memOk;") != std::string::npos, "D: both flushes (the bound VMID TLB after the unmap, the GART TLB after a fence slot) feed memOk");
-        expect(normal.find("else if (b.kind == kBoHost && host_may_release(kHostRelNormal) && memOk) { host_release(b); sys_release(b); }") != std::string::npos, "D: the host pages are completed and released only when memOk");
-        expect(normal.find("if (b.kind == kBoGtt) { if (memOk) { gtt_release(b); sys_release(b); } }") != std::string::npos, "D: the GTT pages are freed only when memOk");
-        expect(at(normal, "memOk = memory_may_free_after_flush(session_flush_if_bound_locked(s))") < at(normal, "host_release(b)") && at(normal, "memOk = memory_may_free_after_flush(flush_vmid(0))") < at(normal, "host_release(b)"), "D: the flush verdicts are taken BEFORE the memory is released");
+        expect(normal.find("else if (b.kind == kBoHost && host_may_release(kHostRelNormal) && memOk) { host_release(b, defer); sys_release(b); }") != std::string::npos, "D: the host pages are completed and released only when memOk");
+        expect(normal.find("if (b.kind == kBoGtt) { if (memOk) { gtt_release(b, defer); sys_release(b); } }") != std::string::npos, "D: the GTT pages are freed only when memOk");
+        expect(at(normal, "memOk = memory_may_free_after_flush(session_flush_if_bound_locked(s))") < at(normal, "host_release(b, defer)") && at(normal, "memOk = memory_may_free_after_flush(flush_vmid(0))") < at(normal, "host_release(b, defer)"), "D: the flush verdicts are taken BEFORE the memory is released");
         expect(normal.find("(void)flush_vmid") == std::string::npos, "D: no flush result is ignored in the Normal branch");
     }
 }
