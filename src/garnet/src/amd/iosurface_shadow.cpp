@@ -95,6 +95,7 @@ uint64_t IosurfaceShadowManager::nowNs() const {
 }
 
 uint64_t IosurfaceShadowManager::freeVramBytes(const GMCContext &gmc) const {
+    if (vramHooks_.lock) vramHooks_.lock(vramHooks_.ctx);
     uint64_t total = 0ull;
     if (gmc.vram_alloc.is_inited()) {
         total += gmc.vram_alloc.bytes_free();
@@ -103,6 +104,7 @@ uint64_t IosurfaceShadowManager::freeVramBytes(const GMCContext &gmc) const {
         const uint64_t hiFree = gmc.vram_alloc_hi.bytes_free();
         total = (hiFree > UINT64_MAX - total) ? UINT64_MAX : (total + hiFree);
     }
+    if (vramHooks_.unlock) vramHooks_.unlock(vramHooks_.ctx);
     return total;
 }
 
@@ -129,6 +131,9 @@ kern_return_t IosurfaceShadowManager::init(const DeviceContext &dev,
     garnet_shadow_table_init(&table_, fullBar);
     for (uint32_t i = 0u; i < GARNET_SHADOW_MAX_GLOBAL; ++i) {
         rt_[i] = ShadowSlotRuntime{};
+    }
+    for (uint32_t i = 0u; i < kMaxRetiredShadows; ++i) {
+        retired_[i] = RetiredShadow{};
     }
     drainFn_ = drainFn;
     drainCtx_ = drainCtx;
@@ -303,17 +308,86 @@ bool IosurfaceShadowManager::allocVramBoLocked(GMCContext &gmc, uint64_t boSize,
     *outAlloc = VRAMAllocation{};
     *outFromHi = false;
 
+    if (vramHooks_.lock) vramHooks_.lock(vramHooks_.ctx);
+    bool ok = false;
     if (gmc.vram_alloc.is_inited() &&
         gmc.vram_alloc.alloc(boSize, GARNET_SHADOW_VRAM_ALIGN, outAlloc)) {
         *outFromHi = false;
-        return true;
-    }
-    if (gmc.vram_alloc_hi.is_inited() &&
-        gmc.vram_alloc_hi.alloc(boSize, GARNET_SHADOW_VRAM_ALIGN, outAlloc)) {
+        ok = true;
+    } else if (gmc.vram_alloc_hi.is_inited() &&
+               gmc.vram_alloc_hi.alloc(boSize, GARNET_SHADOW_VRAM_ALIGN, outAlloc)) {
         *outFromHi = true;
-        return true;
+        ok = true;
     }
-    return false;
+    if (ok && vramHooks_.on_change) vramHooks_.on_change(vramHooks_.ctx);
+    if (vramHooks_.unlock) vramHooks_.unlock(vramHooks_.ctx);
+    return ok;
+}
+
+uint32_t IosurfaceShadowManager::selectUnpinnedVictimLocked(uint64_t sessionToken,
+                                                            bool *outNeedEvict) const {
+    if (outNeedEvict) *outNeedEvict = false;
+    const bool sessFull = (garnet_shadow_session_count(&table_, sessionToken) >= GARNET_SHADOW_MAX_PER_SESSION);
+    const bool globFull = (table_.active_count >= GARNET_SHADOW_MAX_GLOBAL);
+    if (!sessFull && !globFull) return GARNET_SHADOW_SLOT_NONE;
+    if (outNeedEvict) *outNeedEvict = true;
+
+    uint32_t bestNoConsumer = GARNET_SHADOW_SLOT_NONE;
+    uint64_t bestNoConsumerTick = UINT64_MAX;
+    uint32_t bestAny = GARNET_SHADOW_SLOT_NONE;
+    uint64_t bestAnyTick = UINT64_MAX;
+
+    for (uint32_t i = 0u; i < GARNET_SHADOW_MAX_GLOBAL; ++i) {
+        const GarnetShadowEntry &e = table_.entries[i];
+        if (!e.occupied) continue;
+        if (sessFull && e.owner_session != sessionToken) continue;
+        // Never evict a shadow BO with live GPU-VM page-table mappings.
+        if (rt_[i].gpu_vm_pins > 0u) continue;
+        if (e.consumer_refcnt == 0u && e.lru_tick < bestNoConsumerTick) {
+            bestNoConsumerTick = e.lru_tick;
+            bestNoConsumer = i;
+        }
+        if (e.lru_tick < bestAnyTick) {
+            bestAnyTick = e.lru_tick;
+            bestAny = i;
+        }
+    }
+    return (bestNoConsumer != GARNET_SHADOW_SLOT_NONE) ? bestNoConsumer : bestAny;
+}
+
+void IosurfaceShadowManager::detachSlotLocked(uint32_t idx, bool forceLeak,
+                                              DetachedBacking *detached,
+                                              uint32_t *detachedCount,
+                                              uint32_t detachedCap) {
+    if (idx >= GARNET_SHADOW_MAX_GLOBAL) return;
+    const GarnetShadowEntry &e = table_.entries[idx];
+    const ShadowSlotRuntime &rt = rt_[idx];
+
+    if (!forceLeak && !table_.quarantined && rt.vram.size != 0ull) {
+        if (rt.gpu_vm_pins > 0u) {
+            // Keep VRAM owned and un-reallocated until every GPU-VM PTE is unmapped + TLB-flushed.
+            for (uint32_t r = 0u; r < kMaxRetiredShadows; ++r) {
+                if (!retired_[r].active) {
+                    retired_[r].vram               = rt.vram;
+                    retired_[r].from_hi_pool       = rt.from_hi_pool;
+                    retired_[r].active             = true;
+                    retired_[r].producer_bo_handle = e.producer_bo_handle;
+                    retired_[r].consumer_bo_handle = e.consumer_bo_handle;
+                    retired_[r].gpu_vm_pins        = rt.gpu_vm_pins;
+                    retired_[r].last_seqno         = e.last_seqno;
+                    break;
+                }
+            }
+            // If retired_[] is full, fail-closed: leak VRAM rather than ever causing GPU UAF.
+        } else if (detached && detachedCount && *detachedCount < detachedCap) {
+            DetachedBacking &d = detached[(*detachedCount)++];
+            d.vram         = rt.vram;
+            d.from_hi_pool = rt.from_hi_pool;
+            d.last_seqno   = e.last_seqno;
+            d.valid        = true;
+        }
+    }
+    rt_[idx] = ShadowSlotRuntime{};
 }
 
 void IosurfaceShadowManager::drainAndFreeDetached(GMCContext &gmc,
@@ -337,6 +411,8 @@ void IosurfaceShadowManager::drainAndFreeDetached(GMCContext &gmc,
     lock_acquire(lock_, &lockHeldDiag_);
     const bool hung = table_.quarantined;
     if (!hung) {
+        if (vramHooks_.lock) vramHooks_.lock(vramHooks_.ctx);
+        bool freedAny = false;
         for (uint32_t i = 0u; i < count && i < GARNET_SHADOW_MAX_GLOBAL; ++i) {
             if (!safeToFree[i]) continue;
             if (items[i].from_hi_pool) {
@@ -344,7 +420,10 @@ void IosurfaceShadowManager::drainAndFreeDetached(GMCContext &gmc,
             } else {
                 gmc.vram_alloc.free(items[i].vram);
             }
+            freedAny = true;
         }
+        if (freedAny && vramHooks_.on_change) vramHooks_.on_change(vramHooks_.ctx);
+        if (vramHooks_.unlock) vramHooks_.unlock(vramHooks_.ctx);
     }
     lock_release(lock_, &lockHeldDiag_);
 }
@@ -451,12 +530,7 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
         } else {
             GarnetShadowEntry &e = table_.entries[idx];
             if (e.owner_session == caller.session_token) {
-                detached[detachedCount].vram         = rt_[idx].vram;
-                detached[detachedCount].from_hi_pool = rt_[idx].from_hi_pool;
-                detached[detachedCount].last_seqno   = e.last_seqno;
-                detached[detachedCount].valid        = true;
-                detachedCount++;
-                rt_[idx] = ShadowSlotRuntime{};
+                detachSlotLocked(idx, /*forceLeak=*/false, detached, &detachedCount, 2u);
                 garnet_shadow_clear_slot(&table_, idx);
                 out->status = GARNET_SHADOW_OK;
                 rc = kIOReturnSuccess;
@@ -515,14 +589,11 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
                         table_.total_refusals_headroom++;
                         rc = kIOReturnNoMemory;
                     } else {
-                        detached[detachedCount].vram         = rt_[existingIdx].vram;
-                        detached[detachedCount].from_hi_pool = rt_[existingIdx].from_hi_pool;
-                        detached[detachedCount].last_seqno   = e.last_seqno;
-                        detached[detachedCount].valid        = true;
-                        detachedCount++;
+                        detachSlotLocked(existingIdx, /*forceLeak=*/false, detached, &detachedCount, 2u);
 
                         rt_[existingIdx].vram         = newVram;
                         rt_[existingIdx].from_hi_pool = newHi;
+                        rt_[existingIdx].gpu_vm_pins  = 0u;
 
                         e.width              = in.width;
                         e.height             = in.height;
@@ -551,8 +622,13 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
                 }
             }
         } else {
-            // New shadow entry: select LRU victim if per-session (8) or global (32) cap is full.
-            const uint32_t victimIdx = garnet_shadow_select_victim(&table_, caller.session_token);
+            // New shadow entry: select an UNPINNED LRU victim if per-session (8) or global (32) cap is full.
+            bool needEvict = false;
+            const uint32_t victimIdx = selectUnpinnedVictimLocked(caller.session_token, &needEvict);
+            if (needEvict && victimIdx == GARNET_SHADOW_SLOT_NONE) {
+                // Every candidate shadow has active GPU-VM page-table mappings -> refuse rather than UAF.
+                rc = kShadowKrBusy;
+            } else {
             const uint64_t reclaimBytes = (victimIdx != GARNET_SHADOW_SLOT_NONE)
                                               ? table_.entries[victimIdx].bo_size
                                               : 0ull;
@@ -566,13 +642,7 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
                 // If an eviction is required to stay within bounds (or make VRAM room),
                 // detach victim first and drain+free it before allocating the replacement BO.
                 if (victimIdx != GARNET_SHADOW_SLOT_NONE) {
-                    detached[detachedCount].vram         = rt_[victimIdx].vram;
-                    detached[detachedCount].from_hi_pool = rt_[victimIdx].from_hi_pool;
-                    detached[detachedCount].last_seqno   = table_.entries[victimIdx].last_seqno;
-                    detached[detachedCount].valid        = true;
-                    detachedCount++;
-
-                    rt_[victimIdx] = ShadowSlotRuntime{};
+                    detachSlotLocked(victimIdx, /*forceLeak=*/false, detached, &detachedCount, 2u);
                     garnet_shadow_clear_slot(&table_, victimIdx);
                     table_.total_evictions++;
 
@@ -647,6 +717,7 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -769,7 +840,115 @@ kern_return_t IosurfaceShadowManager::handleSeed(const DeviceContext &dev,
     return rc;
 }
 
-void IosurfaceShadowManager::releaseSession(GMCContext &gmc, uint64_t sessionToken) {
+bool IosurfaceShadowManager::pinBoForVm(uint64_t sessionToken, uint32_t boHandle,
+                                        uint64_t *outVramGpuVa, uint64_t *outBoSize,
+                                        bool *outReadOnly) {
+    if (!inited_ || !lock_ || sessionToken == 0ull || boHandle < kShadowHandleBase ||
+        !outVramGpuVa || !outBoSize || !outReadOnly) {
+        return false;
+    }
+    if (__atomic_load_n(&quiescing_, __ATOMIC_ACQUIRE) != 0u) return false;
+
+    bool found = false;
+    lock_acquire(lock_, &lockHeldDiag_);
+    if (!table_.quarantined && !table_.s3_quiesced) {
+        for (uint32_t i = 0u; i < GARNET_SHADOW_MAX_GLOBAL; ++i) {
+            const GarnetShadowEntry &e = table_.entries[i];
+            if (!e.occupied || e.vram_gpu_va == 0ull) continue;
+            if (e.owner_session == sessionToken && e.producer_bo_handle == boHandle) {
+                if (rt_[i].gpu_vm_pins < UINT32_MAX) {
+                    rt_[i].gpu_vm_pins++;
+                    *outVramGpuVa = e.vram_gpu_va;
+                    *outBoSize    = e.bo_size;
+                    *outReadOnly  = false;
+                    found         = true;
+                }
+                break;
+            }
+            if (e.consumer_refcnt > 0u && e.consumer_session == sessionToken &&
+                e.consumer_bo_handle == boHandle) {
+                if (rt_[i].gpu_vm_pins < UINT32_MAX) {
+                    rt_[i].gpu_vm_pins++;
+                    *outVramGpuVa = e.vram_gpu_va;
+                    *outBoSize    = e.bo_size;
+                    *outReadOnly  = true;
+                    found         = true;
+                }
+                break;
+            }
+        }
+    }
+    lock_release(lock_, &lockHeldDiag_);
+    return found;
+}
+
+void IosurfaceShadowManager::bumpVmPin(uint32_t boHandle) {
+    if (!inited_ || !lock_ || boHandle < kShadowHandleBase) return;
+    lock_acquire(lock_, &lockHeldDiag_);
+    for (uint32_t i = 0u; i < GARNET_SHADOW_MAX_GLOBAL; ++i) {
+        const GarnetShadowEntry &e = table_.entries[i];
+        if (!e.occupied) continue;
+        if (e.producer_bo_handle == boHandle || e.consumer_bo_handle == boHandle) {
+            if (rt_[i].gpu_vm_pins < UINT32_MAX) rt_[i].gpu_vm_pins++;
+            lock_release(lock_, &lockHeldDiag_);
+            return;
+        }
+    }
+    for (uint32_t r = 0u; r < kMaxRetiredShadows; ++r) {
+        if (!retired_[r].active) continue;
+        if (retired_[r].producer_bo_handle == boHandle ||
+            retired_[r].consumer_bo_handle == boHandle) {
+            if (retired_[r].gpu_vm_pins < UINT32_MAX) retired_[r].gpu_vm_pins++;
+            break;
+        }
+    }
+    lock_release(lock_, &lockHeldDiag_);
+}
+
+void IosurfaceShadowManager::unpinBoForVm(GMCContext &gmc, uint32_t boHandle, uint32_t count) {
+    if (!inited_ || !lock_ || boHandle < kShadowHandleBase || count == 0u) return;
+
+    DetachedBacking db{};
+    lock_acquire(lock_, &lockHeldDiag_);
+    bool handled = false;
+    for (uint32_t i = 0u; i < GARNET_SHADOW_MAX_GLOBAL; ++i) {
+        const GarnetShadowEntry &e = table_.entries[i];
+        if (!e.occupied) continue;
+        if (e.producer_bo_handle == boHandle || e.consumer_bo_handle == boHandle) {
+            rt_[i].gpu_vm_pins = (rt_[i].gpu_vm_pins > count) ? (rt_[i].gpu_vm_pins - count) : 0u;
+            handled = true;
+            break;
+        }
+    }
+    if (!handled) {
+        for (uint32_t r = 0u; r < kMaxRetiredShadows; ++r) {
+            if (!retired_[r].active) continue;
+            if (retired_[r].producer_bo_handle == boHandle ||
+                retired_[r].consumer_bo_handle == boHandle) {
+                retired_[r].gpu_vm_pins = (retired_[r].gpu_vm_pins > count)
+                                              ? (retired_[r].gpu_vm_pins - count)
+                                              : 0u;
+                if (retired_[r].gpu_vm_pins == 0u) {
+                    if (!table_.quarantined && retired_[r].vram.size != 0ull) {
+                        db.vram         = retired_[r].vram;
+                        db.from_hi_pool = retired_[r].from_hi_pool;
+                        db.last_seqno   = retired_[r].last_seqno;
+                        db.valid        = true;
+                    }
+                    retired_[r] = RetiredShadow{};
+                }
+                break;
+            }
+        }
+    }
+    lock_release(lock_, &lockHeldDiag_);
+
+    if (db.valid) {
+        drainAndFreeDetached(gmc, &db, 1u);
+    }
+}
+
+void IosurfaceShadowManager::releaseSession(GMCContext &gmc, uint64_t sessionToken, bool forceLeak) {
     if (!inited_ || sessionToken == 0ull) return;
     // Participate in the Dekker quiesce barrier so s3Quiesce() / shutdown() wait
     // for active session teardown before tearing down GMC or freeing lock_.
@@ -780,20 +959,12 @@ void IosurfaceShadowManager::releaseSession(GMCContext &gmc, uint64_t sessionTok
     uint32_t detachedCount = 0u;
 
     lock_acquire(lock_, &lockHeldDiag_);
-    const bool hung = table_.quarantined;
     for (uint32_t i = 0u; i < GARNET_SHADOW_MAX_GLOBAL; ++i) {
         GarnetShadowEntry &e = table_.entries[i];
         if (!e.occupied) continue;
 
         if (e.owner_session == sessionToken) {
-            if (!hung && detachedCount < GARNET_SHADOW_MAX_GLOBAL) {
-                detached[detachedCount].vram         = rt_[i].vram;
-                detached[detachedCount].from_hi_pool = rt_[i].from_hi_pool;
-                detached[detachedCount].last_seqno   = e.last_seqno;
-                detached[detachedCount].valid        = true;
-                detachedCount++;
-            }
-            rt_[i] = ShadowSlotRuntime{};
+            detachSlotLocked(i, forceLeak, detached, &detachedCount, GARNET_SHADOW_MAX_GLOBAL);
             garnet_shadow_clear_slot(&table_, i);
         } else if (e.consumer_session == sessionToken) {
             e.consumer_session = 0u;
@@ -822,6 +993,9 @@ void IosurfaceShadowManager::quarantineOnHang() {
             garnet_shadow_clear_slot(&table_, i);
         }
     }
+    for (uint32_t r = 0u; r < kMaxRetiredShadows; ++r) {
+        retired_[r] = RetiredShadow{};
+    }
     lock_release(lock_, &lockHeldDiag_);
     SHADOW_LOG("quarantined on GPU hang (active shadows leaked safely)");
 }
@@ -848,17 +1022,9 @@ kern_return_t IosurfaceShadowManager::s3Quiesce(const DeviceContext &dev,
 
     lock_acquire(lock_, &lockHeldDiag_);
     table_.s3_quiesced = true;
-    const bool hung = table_.quarantined;
     for (uint32_t i = 0u; i < GARNET_SHADOW_MAX_GLOBAL; ++i) {
         if (!table_.entries[i].occupied) continue;
-        if (!hung && detachedCount < GARNET_SHADOW_MAX_GLOBAL) {
-            detached[detachedCount].vram         = rt_[i].vram;
-            detached[detachedCount].from_hi_pool = rt_[i].from_hi_pool;
-            detached[detachedCount].last_seqno   = table_.entries[i].last_seqno;
-            detached[detachedCount].valid        = true;
-            detachedCount++;
-        }
-        rt_[i] = ShadowSlotRuntime{};
+        detachSlotLocked(i, /*forceLeak=*/false, detached, &detachedCount, GARNET_SHADOW_MAX_GLOBAL);
         garnet_shadow_clear_slot(&table_, i);
     }
     lock_release(lock_, &lockHeldDiag_);

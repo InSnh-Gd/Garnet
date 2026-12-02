@@ -221,14 +221,25 @@ kern_return_t SdmaUserRingManager::allocSlotBacking(DeviceContext &dev, GMCConte
         return kIOReturnBadArgument;
     }
 
-    if (!gmc.vram_alloc.is_inited()) return kIOReturnNotReady;
     VRAMAllocation ringAlloc{};
-    if (!gmc.vram_alloc.alloc(ringBytes, kASPageSize, &ringAlloc)) {
-        return kIOReturnNoMemory;
+    {
+        if (vramHooks_.lock) vramHooks_.lock(vramHooks_.ctx);
+        const bool vramReady = gmc.vram_alloc.is_inited();
+        const bool allocOk = vramReady && gmc.vram_alloc.alloc(ringBytes, kASPageSize, &ringAlloc);
+        if (allocOk && vramHooks_.on_change) vramHooks_.on_change(vramHooks_.ctx);
+        if (vramHooks_.unlock) vramHooks_.unlock(vramHooks_.ctx);
+        if (!vramReady) return kIOReturnNotReady;
+        if (!allocOk) return kIOReturnNoMemory;
     }
+    auto freeRingAlloc = [&]() {
+        if (vramHooks_.lock) vramHooks_.lock(vramHooks_.ctx);
+        gmc.vram_alloc.free(ringAlloc);
+        if (vramHooks_.on_change) vramHooks_.on_change(vramHooks_.ctx);
+        if (vramHooks_.unlock) vramHooks_.unlock(vramHooks_.ctx);
+    };
     if (ringAlloc.gpu_va < gmc.vram_start ||
         !bar0_range_ok(dev, ringAlloc.gpu_va - gmc.vram_start, ringBytes)) {
-        gmc.vram_alloc.free(ringAlloc);
+        freeRingAlloc();
         return kIOReturnBadArgument;
     }
     const uint64_t ringOff = ringAlloc.gpu_va - gmc.vram_start;
@@ -238,14 +249,14 @@ kern_return_t SdmaUserRingManager::allocSlotBacking(DeviceContext &dev, GMCConte
     SysMem wbMem{};
     kern_return_t r = sysmem_alloc(wbMem, GARNET_SDMA_PAGE_BYTES, kASPageSize);
     if (r != kIOReturnSuccess) {
-        gmc.vram_alloc.free(ringAlloc);
+        freeRingAlloc();
         return r;
     }
     uint64_t wbBus = 0ull;
     r = gmc_bind_existing(dev, gmc, wbMem.bus, wbMem.size, &wbBus);
     if (r != kIOReturnSuccess) {
         sysmem_free(wbMem);
-        gmc.vram_alloc.free(ringAlloc);
+        freeRingAlloc();
         return r;
     }
 
@@ -270,7 +281,10 @@ void SdmaUserRingManager::freeSlotBacking(GMCContext &gmc, SdmaSlotRuntime &rt, 
     // Fail-closed: never release DMA backing while the GPU may still read the ring or write WB.
     if (retainDma) return;
     if (rt.ring_owned_by_kernel && rt.ring_vram.size != 0u) {
+        if (vramHooks_.lock) vramHooks_.lock(vramHooks_.ctx);
         gmc.vram_alloc.free(rt.ring_vram);
+        if (vramHooks_.on_change) vramHooks_.on_change(vramHooks_.ctx);
+        if (vramHooks_.unlock) vramHooks_.unlock(vramHooks_.ctx);
     }
     if (rt.wb_cpu != nullptr) {
         sysmem_free(rt.wb_mem);
@@ -554,7 +568,12 @@ kern_return_t SdmaUserRingManager::submitAsyncIb(DeviceContext &dev, GMCContext 
                        !rt_[slotIdx].ring_owned_by_kernel) {
                 rc = kSdmaKrNotPermitted;
             } else if (pool_.slots[slotIdx].vmid != vmid) {
-                rc = kSdmaKrNotPrivileged;
+                refreshGlobalRetired();
+                if (pool_.slots[slotIdx].inflight_count == 0u) {
+                    pool_.slots[slotIdx].vmid = vmid;
+                } else {
+                    rc = kSdmaKrNotPrivileged;
+                }
             }
         }
 
@@ -766,9 +785,25 @@ kern_return_t SdmaUserRingManager::waitSeq(const DeviceContext &dev, uint64_t ta
     }
 }
 
-void SdmaUserRingManager::releaseSession(DeviceContext &dev, GMCContext &gmc, uint64_t sessionToken) {
-    if (!inited_ || sessionToken == 0ull) return;
+bool SdmaUserRingManager::isSeqRetired(uint64_t rawSeq) {
+    if (rawSeq == 0ull || !inited_ || !lock_) return true;
+    if (__atomic_load_n(&globalRetired_, __ATOMIC_ACQUIRE) >= rawSeq) return true;
     IOLockLock(lock_);
+    refreshGlobalRetired();
+    const bool hung = pool_.quarantined;
+    const uint64_t ret = __atomic_load_n(&globalRetired_, __ATOMIC_ACQUIRE);
+    const uint64_t emit = __atomic_load_n(&globalEmitted_, __ATOMIC_ACQUIRE);
+    const bool done = !hung && ((rawSeq <= ret) ||
+                                (rawSeq <= emit && !garnet_sdma_pool_seq_is_inflight(&pool_, rawSeq)));
+    IOLockUnlock(lock_);
+    return done;
+}
+
+bool SdmaUserRingManager::releaseSession(DeviceContext &dev, GMCContext &gmc, uint64_t sessionToken) {
+    if (!inited_ || sessionToken == 0ull) return true;
+    bool allClean = true;
+    IOLockLock(lock_);
+    if (pool_.quarantined) allClean = false;
     for (uint32_t i = 0u; i < GARNET_SDMA_MAX_SLOTS; ++i) {
         if (!pool_.slots[i].leased || pool_.slots[i].session_token != sessionToken) continue;
         const GarnetSdmaSlotHw hw = garnet_sdma_slot_hw(i);
@@ -776,13 +811,16 @@ void SdmaUserRingManager::releaseSession(DeviceContext &dev, GMCContext &gmc, ui
             const kern_return_t qrc = sdma_ext_queue_quiesce(dev, hw.instance, hw.queue, 100000u);
             if (qrc != kIOReturnSuccess) {
                 pool_.slots[i].unresolved_fence = true;
+                allClean = false;
             }
         }
         const bool retain = pool_.quarantined || pool_.slots[i].unresolved_fence;
+        if (retain) allClean = false;
         freeSlotBacking(gmc, rt_[i], retain);
         (void)garnet_sdma_pool_release(&pool_, i, sessionToken, /*force_teardown=*/true);
     }
     IOLockUnlock(lock_);
+    return allClean;
 }
 
 void SdmaUserRingManager::quarantineOnHang(const DeviceContext &dev) {

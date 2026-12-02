@@ -8,11 +8,12 @@ namespace rdna4vmid {
 constexpr uint32_t kFirst = 1u;
 constexpr uint32_t kLast = 15u;
 constexpr uint32_t kSlots = 16u;
-constexpr uint32_t kMaxDomains = 4u;
+constexpr uint32_t kMaxDomains = 5u;
 constexpr uint32_t kDomainVcn0 = 0u;
 constexpr uint32_t kDomainVcn1 = 1u;
 constexpr uint32_t kDomainGfx = 2u;
 constexpr uint32_t kDomainCompute = 3u;
+constexpr uint32_t kDomainSdma = 4u;
 constexpr uint32_t kMmhubReserved = 0xffu;
 
 using FenceReached = bool (*)(void *, uint32_t, uint64_t);

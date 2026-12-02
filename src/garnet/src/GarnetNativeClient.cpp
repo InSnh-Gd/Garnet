@@ -167,7 +167,6 @@ void IOAccelGarnetNativeClient::closeSession(const char *how) {
     if (!fOpen) return;
     fOpen = false;
     IOUserClient *ownerUc = fDelegateClient ? fDelegateClient : this;
-    amdgpu::n1c_release_session_aux(fRef);
     amdgpu::n1c_unmap_for_close(fRef, ownerUc);
     amdgpu::n1c_close(fRef, how);
     fRef = amdgpu::N1cRef{};

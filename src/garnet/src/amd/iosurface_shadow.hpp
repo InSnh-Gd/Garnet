@@ -41,6 +41,8 @@
 namespace amdgpu {
 namespace iosurf_shadow {
 
+inline constexpr uint32_t kShadowHandleBase = 0x40000001u;
+
 #ifdef KERNEL
 using ShadowTask = task_t;
 inline constexpr kern_return_t kShadowKrNoResources   = kIOReturnNoResources;
@@ -81,14 +83,26 @@ using ShadowPageVerifyFn = kern_return_t (*)(void *ctx,
                                              uint64_t allocSize,
                                              GarnetShadowPageFingerprint *outFp);
 
+// Optional VRAM pool serialization hooks (lock order: IosurfaceShadowManager::lock_ -> vramLock).
+// Never held across blocking GPU drainFn_ calls; on_change runs while vramLock is held.
+struct ShadowVramLockHooks {
+    void (*lock)(void *ctx) { nullptr };
+    void (*unlock)(void *ctx) { nullptr };
+    void (*on_change)(void *ctx) { nullptr };
+    void *ctx { nullptr };
+};
+
 struct ShadowSlotRuntime {
     VRAMAllocation vram {};
     bool           from_hi_pool { false };
+    uint32_t       gpu_vm_pins { 0u };
 };
 
 class IosurfaceShadowManager {
 public:
     IosurfaceShadowManager() = default;
+
+    void setVramLockHooks(const ShadowVramLockHooks &hooks) { vramHooks_ = hooks; }
 
     kern_return_t init(const DeviceContext &dev,
                        const GMCContext &gmc,
@@ -125,8 +139,19 @@ public:
                              const garnet_iosurf_shadow_seed_in &in,
                              garnet_iosurf_shadow_seed_out *out);
 
+    // Locked GPU-VM page-table pin lifecycle (lock order: Session::lock -> shadow.lock_).
+    // pinBoForVm() atomically resolves a shadow BO handle and pins its VRAM against
+    // eviction/free until every session unmaps its PTEs, flushes TLB, and calls unpinBoForVm().
+    bool pinBoForVm(uint64_t sessionToken, uint32_t boHandle,
+                    uint64_t *outVramGpuVa, uint64_t *outBoSize, bool *outReadOnly);
+    void bumpVmPin(uint32_t boHandle);
+    // Must be called OUTSIDE Session::lock (and AFTER TLB flush) because draining the last pin
+    // on a retired shadow invokes drainFn_ outside lock_ before freeing VRAM under vramHooks_.
+    void unpinBoForVm(GMCContext &gmc, uint32_t boHandle, uint32_t count = 1u);
+
     // Session teardown on clientClose: drops all shadows owned by sessionToken and detaches WS consumer.
-    void releaseSession(GMCContext &gmc, uint64_t sessionToken);
+    // When forceLeak is true (hung/unclean close), shadow VRAM is quarantined/leaked rather than freed.
+    void releaseSession(GMCContext &gmc, uint64_t sessionToken, bool forceLeak = false);
 
     // GPU-hang quarantine: latches fail-closed and leaks active VRAM allocations without UAF.
     void quarantineOnHang();
@@ -141,11 +166,23 @@ public:
     bool isLockHeldForDiagnostics() const;
 
 private:
+    static constexpr uint32_t kMaxRetiredShadows = 128u;
+
     struct DetachedBacking {
         VRAMAllocation vram {};
         bool           from_hi_pool { false };
         uint64_t       last_seqno { 0ull };
         bool           valid { false };
+    };
+
+    struct RetiredShadow {
+        VRAMAllocation vram {};
+        bool           from_hi_pool { false };
+        bool           active { false };
+        uint32_t       producer_bo_handle { 0u };
+        uint32_t       consumer_bo_handle { 0u };
+        uint32_t       gpu_vm_pins { 0u };
+        uint64_t       last_seqno { 0ull };
     };
 
     bool enterActiveOp();
@@ -160,12 +197,17 @@ private:
 
     bool allocVramBoLocked(GMCContext &gmc, uint64_t boSize,
                            VRAMAllocation *outAlloc, bool *outFromHi);
+    uint32_t selectUnpinnedVictimLocked(uint64_t sessionToken, bool *outNeedEvict) const;
+    void detachSlotLocked(uint32_t idx, bool forceLeak,
+                          DetachedBacking *detached, uint32_t *detachedCount, uint32_t detachedCap);
     void drainAndFreeDetached(GMCContext &gmc, const DetachedBacking *items, uint32_t count);
 
     IOLock              *lock_ { nullptr };
+    ShadowVramLockHooks  vramHooks_ {};
     bool                 inited_ { false };
     GarnetShadowTable    table_ {};
     ShadowSlotRuntime    rt_[GARNET_SHADOW_MAX_GLOBAL] {};
+    RetiredShadow        retired_[kMaxRetiredShadows] {};
 
     ShadowDrainFn        drainFn_ { nullptr };
     void                *drainCtx_ { nullptr };

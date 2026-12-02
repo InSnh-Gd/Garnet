@@ -74,9 +74,20 @@ struct SdmaSlotRuntime {
     uint32_t       last_poll_regmem_count { 0u };
 };
 
+// Optional VRAM pool serialization hooks (lock order: SdmaUserRingManager::lock_ -> vramLock).
+// Never held across blocking GPU waits; on_change runs while vramLock is held.
+struct SdmaVramLockHooks {
+    void (*lock)(void *ctx) { nullptr };
+    void (*unlock)(void *ctx) { nullptr };
+    void (*on_change)(void *ctx) { nullptr };
+    void *ctx { nullptr };
+};
+
 class SdmaUserRingManager {
 public:
     SdmaUserRingManager() = default;
+
+    void setVramLockHooks(const SdmaVramLockHooks &hooks) { vramHooks_ = hooks; }
 
     kern_return_t init(DeviceContext &dev, const SDMAContext &sdma);
     void shutdown(DeviceContext &dev, GMCContext &gmc);
@@ -84,6 +95,7 @@ public:
     uint32_t activeSlots() const;
     bool isQuarantined() const;
     bool isS3Quiesced() const;
+    bool isSeqRetired(uint64_t rawSeq);
 
     kern_return_t queryCaps(const DeviceContext &dev, garnet_sdma_query_out *out) const;
 
@@ -109,7 +121,8 @@ public:
                           uint64_t *outRetired, uint64_t *outEmitted);
 
     // Strict per-session cleanup on client close or process exit.
-    void releaseSession(DeviceContext &dev, GMCContext &gmc, uint64_t sessionToken);
+    // Returns true if all session slots quiesced cleanly; false if any slot timed out or hung.
+    bool releaseSession(DeviceContext &dev, GMCContext &gmc, uint64_t sessionToken);
 
     // GPU-hang quarantine: disables all ext-queues fail-closed and retains DMA backing.
     void quarantineOnHang(const DeviceContext &dev);
@@ -140,6 +153,7 @@ private:
     void refreshGlobalRetired();
 
     IOLock              *lock_ { nullptr };
+    SdmaVramLockHooks    vramHooks_ {};
     bool                 inited_ { false };
     uint32_t             gcVersion_ { 0u };
     uint32_t             sdmaInstances_ { 0u };

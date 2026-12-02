@@ -204,9 +204,12 @@ struct Session {
     FenceSlot fSlots[RDNA4N_FENCE_SLOTS] {};
     uint64_t  fWindowMc   { 0ull };
 
-    // Per-session ring progress, VCN state, and buffer-op IB page.
+    // Per-session ring progress, VCN/SDMA state, and buffer-op IB page.
     uint64_t  lastGfxSeq  { 0ull };
     uint64_t  lastKcqSeq  { 0ull };
+    uint64_t  lastSdmaSeq { 0ull };
+    uint32_t  sdmaDirectSlotMask { 0u };
+    uint32_t  sdmaDirectVmid     { 0u };
     uint64_t  lastVcnSeq  { 0ull };
     uint64_t  emittedVcn  { 0ull };
     uint64_t  vcnFaultSeq { 0ull };
@@ -710,6 +713,5 @@ IOReturn n1c_iosurf_shadow_bind(const N1cRef &ref, task_t owningTask, uint32_t r
 IOReturn n1c_iosurf_shadow_seed(const N1cRef &ref, task_t owningTask, uint32_t route,
                                 bool isWsOrAdmin, const rdna4n_iosurf_shadow_seed_in *in,
                                 rdna4n_iosurf_shadow_seed_out *out);
-void     n1c_release_session_aux(const N1cRef &ref);
 
 } // namespace amdgpu

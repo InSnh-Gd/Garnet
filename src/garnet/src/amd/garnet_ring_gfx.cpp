@@ -344,6 +344,15 @@ IOReturn own_wait(Session *s, uint64_t timeoutNs) {
         const IOReturn rc = kcq_wait(s->lastKcqSeq, timeoutNs, &r);
         if (rc != kIOReturnSuccess) return rc;
     }
+    if (s->lastSdmaSeq != 0ull && gCtx && gCtx->dev &&
+        !gSdmaUserRings.isSeqRetired(s->lastSdmaSeq)) {
+        const uint64_t timeoutUs = (timeoutNs + 999ull) / 1000ull;
+        bool busy = false;
+        const IOReturn rc = gSdmaUserRings.waitSeq(
+            *gCtx->dev, garnet_seq_make_sdma(s->lastSdmaSeq), timeoutUs, &busy, nullptr, nullptr);
+        if (rc != kIOReturnSuccess) return rc;
+        if (busy) return kIOReturnTimeout;
+    }
     return kIOReturnSuccess;
 }
 
