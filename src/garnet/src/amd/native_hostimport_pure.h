@@ -37,6 +37,8 @@ struct PciBar {
     uint64_t size;
 };
 
+constexpr uint32_t kMaxPciBars = 128u;
+
 struct ImportChk {
     uint32_t rc;
     uint64_t pages;

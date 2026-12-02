@@ -60,6 +60,7 @@
 #include "garnet_telemetry_pure.h"
 #include "garnet_timestamp_pure.h"
 #include "garnet_vcn_device.h"
+#include "iosurface_shadow.hpp"
 #include "native_buffer_pure.h"
 #include "native_disp.h"
 #include "native_hostimport_pure.h"
@@ -72,6 +73,7 @@
 #include "rebar_pure.h"
 #include "sdma_dcc.h"
 #include "sdma_gcr.h"
+#include "sdma_user_ring.hpp"
 
 namespace amdgpu {
 
@@ -84,7 +86,6 @@ constexpr uint32_t kArenaReserve     = kArenaBlocks * rdna4native::g2::kHwVmids;
 constexpr uint32_t kMaxSessions      = rdna4native::g2::kMaxSessions;
 constexpr uint32_t kExecHintEntries  = 4u;
 constexpr uint32_t kMaxDeferredFrees = 256u;
-constexpr uint32_t kMaxPciBars       = 128u;
 constexpr uint32_t kSubmitStampRing  = 256u;
 constexpr uint32_t kMaxS3EvictChunks = 1024u;
 
@@ -681,5 +682,34 @@ void     app_budget_drop(Session *s, uint64_t bytes, bool vis);
 bool     g5_on();
 bool     g5_credit_check(Session *s, uint64_t nowNs);
 void     g5_note_ws_submit(uint64_t nowNs);
+
+// User-space SDMA transfer ring & Tier 2 IOSurface VRAM shadow engines
+extern sdma_user::SdmaUserRingManager        gSdmaUserRings;
+extern iosurf_shadow::IosurfaceShadowManager gIosurfaceShadow;
+
+void     n1c_sdma_user_init(BringupContext &ctx);
+void     n1c_sdma_user_shutdown(BringupContext &ctx);
+IOReturn n1c_sdma_user_s3_quiesce(BringupContext &ctx, uint64_t timeoutUs);
+IOReturn n1c_sdma_user_s3_resume(BringupContext &ctx);
+IOReturn n1c_sdma_query(const N1cRef &ref, rdna4n_sdma_query_out *out);
+IOReturn n1c_sdma_ring_alloc(const N1cRef &ref, const rdna4n_sdma_ring_alloc_in *in,
+                             rdna4n_sdma_ring_alloc_out *out);
+IOReturn n1c_sdma_ring_free(const N1cRef &ref, uint32_t slotIndex);
+IOReturn n1c_sdma_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes,
+                         rdna4n_sdma_submit_out *out);
+IOReturn n1c_sdma_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs,
+                       uint64_t out[4]);
+
+void     n1c_iosurf_shadow_init(BringupContext &ctx);
+void     n1c_iosurf_shadow_shutdown(BringupContext &ctx);
+IOReturn n1c_iosurf_shadow_s3_quiesce(BringupContext &ctx, uint64_t timeoutUs);
+IOReturn n1c_iosurf_shadow_s3_resume(BringupContext &ctx);
+IOReturn n1c_iosurf_shadow_bind(const N1cRef &ref, task_t owningTask, uint32_t route,
+                                bool isWsOrAdmin, const rdna4n_iosurf_shadow_bind_in *in,
+                                rdna4n_iosurf_shadow_bind_out *out);
+IOReturn n1c_iosurf_shadow_seed(const N1cRef &ref, task_t owningTask, uint32_t route,
+                                bool isWsOrAdmin, const rdna4n_iosurf_shadow_seed_in *in,
+                                rdna4n_iosurf_shadow_seed_out *out);
+void     n1c_release_session_aux(const N1cRef &ref);
 
 } // namespace amdgpu

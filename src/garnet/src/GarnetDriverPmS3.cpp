@@ -14,6 +14,7 @@
 
 #include "GarnetPrimaryFramebuffer.hpp"
 #include "amd/amdgpu_log.h"
+#include "amd/garnet_submit_internal.hpp"
 #include "amd/garnet_telemetry.hpp"
 #include "amd/garnet_vcn_device.h"
 #include "amd/native_s1c.h"
@@ -146,6 +147,8 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
         if (s3Machine.state == garnet_s3::S3State::Suspending ||
             s3Machine.state == garnet_s3::S3State::Evicted) {
             amdgpu::n1c_s3_discard_evicted();
+            (void)amdgpu::n1c_sdma_user_s3_resume(bringup);
+            (void)amdgpu::n1c_iosurf_shadow_s3_resume(bringup);
             amdgpu::n1c_pm_abort_suspend(bringup);
             (void)s3Machine.abort_suspend_early();
             (void)s3Machine.on_fb_power_on();
@@ -193,10 +196,26 @@ IOReturn GarnetDriver::performS3Suspend() {
         return brc;
     }
 
+    const IOReturn sqrc = amdgpu::n1c_sdma_user_s3_quiesce(bringup, 200000u);
+    const IOReturn shrc = (sqrc == kIOReturnSuccess)
+                              ? amdgpu::n1c_iosurf_shadow_s3_quiesce(bringup, 200000u)
+                              : sqrc;
+    if (shrc != kIOReturnSuccess) {
+        (void)amdgpu::n1c_sdma_user_s3_resume(bringup);
+        (void)amdgpu::n1c_iosurf_shadow_s3_resume(bringup);
+        amdgpu::n1c_pm_abort_suspend(bringup);
+        (void)s3Machine.refuse_suspend_oom();
+        amdgpu::telemetry_v2_arm(true);
+        IOLockUnlock(pmLock);
+        return shrc;
+    }
+
     uint64_t evBytes = 0ull;
     uint32_t evChunks = 0u;
     const IOReturn erc = amdgpu::n1c_s3_evict_vram(bringup, &evBytes, &evChunks);
     if (erc != kIOReturnSuccess) {
+        (void)amdgpu::n1c_sdma_user_s3_resume(bringup);
+        (void)amdgpu::n1c_iosurf_shadow_s3_resume(bringup);
         amdgpu::n1c_pm_abort_suspend(bringup);
         (void)s3Machine.refuse_suspend_oom();
         amdgpu::telemetry_v2_arm(true);
@@ -282,6 +301,8 @@ IOReturn GarnetDriver::performS3Resume() {
 
     if (irqSource) irqSource->enable();
     amdgpu::vcn5::resume(bringup);
+    (void)amdgpu::n1c_sdma_user_s3_resume(bringup);
+    (void)amdgpu::n1c_iosurf_shadow_s3_resume(bringup);
     (void)s3Machine.mark_restored();
     (void)s3Machine.finish_wake();
     (void)s3Machine.on_fb_power_on();

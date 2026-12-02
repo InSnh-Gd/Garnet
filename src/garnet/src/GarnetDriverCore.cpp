@@ -27,6 +27,7 @@
 #include "webkit_mmap_hook.hpp"
 #include "amd/amdgpu_gmc.h"
 #include "amd/amdgpu_log.h"
+#include "amd/garnet_submit_internal.hpp"
 #include "amd/garnet_telemetry.hpp"
 #include "amd/gmc_tlb83_pure.h"
 #include "amd/native_disp.h"
@@ -320,6 +321,8 @@ void GarnetDriver::stop(IOService *provider) {
     teardownPowerManagement();
 
     garnet_accel_link::shutdown(this);
+    amdgpu::n1c_sdma_user_shutdown(bringup);
+    amdgpu::n1c_iosurf_shadow_shutdown(bringup);
     amdgpu::n1c_shutdown();
     (void)amdgpu::vcn5::teardown(bringup);
     rdna4dcn::scanShutdown();

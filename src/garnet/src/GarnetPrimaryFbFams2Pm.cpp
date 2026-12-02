@@ -314,8 +314,9 @@ void AMDGarnetPrimaryFramebuffer::onSystemSleep(GarnetDriver *driver, bool enter
     drainSystemTransitions();
     disarmFams2ForSleep(driver);
 
-    // Notify GarnetDisplayDdc strictly OUTSIDE fFbLock!
+    // Notify GarnetDisplayDdc and DisplayGammaController strictly OUTSIDE fFbLock!
     garnet_ddc_on_s3_suspend(0u);
+    garnet::dcn::sharedDisplayGammaController().quiesceAllForS3();
 
     if (fFbLock) {
         IOLockLock(fFbLock);
@@ -345,8 +346,14 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
         armHardwareHpdIfReady(driver);
         reprogramCursorAfterModeset();
     }
-    // Notify GarnetDisplayDdc strictly OUTSIDE fFbLock!
+    // Notify GarnetDisplayDdc and restore DCN 4.1 hardware gamma strictly OUTSIDE fFbLock!
     garnet_ddc_on_s3_resume(0u);
+    if (driver && rdna4dcn::bind(driver) == 0u) {
+        rdna4_display_txn gammaTxn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+        if (gammaTxn.ok) {
+            (void)garnet::dcn::sharedDisplayGammaController().restorePipeAfterResume(activeOtg());
+        }
+    }
     syncUclkWatchdog();
 }
 

@@ -21,6 +21,7 @@
 #include "GarnetDriver.hpp"
 #include "webkit_mmap_hook.hpp"
 #include "amd/amdgpu_log.h"
+#include "amd/garnet_submit_internal.hpp"
 #include "amd/garnet_vcn_device.h"
 #include "amd/native_open_policy_pure.h"
 #include "amd/native_s1c.h"
@@ -106,6 +107,12 @@ bool selector_allowed_for_role(uint32_t role, uint32_t sel) {
         case RDNA4N_SEL_BUFFER_FILL:
         case RDNA4N_SEL_QUERY_VIDEO:
         case RDNA4N_SEL_QUERY_TIMESTAMP:
+        case RDNA4N_SEL_SDMA_RING_ALLOC:
+        case RDNA4N_SEL_SDMA_RING_FREE:
+        case RDNA4N_SEL_SDMA_SUBMIT:
+        case RDNA4N_SEL_SDMA_QUERY:
+        case RDNA4N_SEL_IOSURF_SHADOW_BIND:
+        case RDNA4N_SEL_IOSURF_SHADOW_SEED:
             return true;
         default:
             return false;
@@ -160,6 +167,7 @@ void IOAccelGarnetNativeClient::closeSession(const char *how) {
     if (!fOpen) return;
     fOpen = false;
     IOUserClient *ownerUc = fDelegateClient ? fDelegateClient : this;
+    amdgpu::n1c_release_session_aux(fRef);
     amdgpu::n1c_unmap_for_close(fRef, ownerUc);
     amdgpu::n1c_close(fRef, how);
     fRef = amdgpu::N1cRef{};
@@ -274,6 +282,10 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         sel = RDNA4N_SEL_BUFFER_COPY;
     }
 
+    if (sel >= RDNA4N_SEL_COUNT_1_17) {
+        return kIOReturnUnsupported;
+    }
+
     if (!selector_allowed_for_role(fRole, sel)) {
         return kIOReturnNotPrivileged;
     }
@@ -364,7 +376,10 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
     case RDNA4N_SEL_WAITSEQ: {
         if (args->scalarInputCount < 2u || args->scalarOutputCount < 1u) return kIOReturnBadArgument;
         uint64_t out[4] {};
-        const IOReturn rc = amdgpu::n1c_wait(fRef, args->scalarInput[0], args->scalarInput[1], out);
+        const uint64_t seq = args->scalarInput[0];
+        const IOReturn rc = (garnet_seq_ring_kind(seq) == GARNET_RING_KIND_SDMA)
+                                ? amdgpu::n1c_sdma_wait(fRef, seq, args->scalarInput[1], out)
+                                : amdgpu::n1c_wait(fRef, seq, args->scalarInput[1], out);
         const uint32_t n = args->scalarOutputCount < 4u ? args->scalarOutputCount : 4u;
         for (uint32_t i = 0u; i < n; ++i) args->scalarOutput[i] = out[i];
         return rc;
@@ -454,6 +469,86 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
     case RDNA4N_SEL_QUERY_TIMESTAMP: {
         if (args->scalarOutputCount < 4u) return kIOReturnBadArgument;
         return amdgpu::n1c_query_timestamp(fRef, args->scalarOutput);
+    }
+
+    case RDNA4N_SEL_SDMA_RING_ALLOC: {
+        if (!args->structureInput || args->structureInputSize != sizeof(rdna4n_sdma_ring_alloc_in) ||
+            !args->structureOutput || args->structureOutputSize < sizeof(rdna4n_sdma_ring_alloc_out)) {
+            return kIOReturnBadArgument;
+        }
+        rdna4n_sdma_ring_alloc_in in {};
+        rdna4n_sdma_ring_alloc_out out {};
+        memcpy(&in, args->structureInput, sizeof(in));
+        const IOReturn rc = amdgpu::n1c_sdma_ring_alloc(fRef, &in, &out);
+        if (rc == kIOReturnSuccess) {
+            memcpy(args->structureOutput, &out, sizeof(out));
+            args->structureOutputSize = sizeof(out);
+        }
+        return rc;
+    }
+
+    case RDNA4N_SEL_SDMA_RING_FREE: {
+        if (args->scalarInputCount < 1u) return kIOReturnBadArgument;
+        return amdgpu::n1c_sdma_ring_free(fRef, static_cast<uint32_t>(args->scalarInput[0]));
+    }
+
+    case RDNA4N_SEL_SDMA_SUBMIT: {
+        if (!args->structureInput || args->structureInputSize < sizeof(rdna4n_sdma_submit_in) ||
+            args->structureInputSize > 4096u ||
+            !args->structureOutput || args->structureOutputSize < sizeof(rdna4n_sdma_submit_out)) {
+            return kIOReturnBadArgument;
+        }
+        rdna4n_sdma_submit_out out {};
+        const IOReturn rc = amdgpu::n1c_sdma_submit(
+            fRef, args->structureInput, static_cast<uint32_t>(args->structureInputSize), &out);
+        if (rc == kIOReturnSuccess) {
+            memcpy(args->structureOutput, &out, sizeof(out));
+            args->structureOutputSize = sizeof(out);
+        }
+        return rc;
+    }
+
+    case RDNA4N_SEL_SDMA_QUERY: {
+        if (!args->structureOutput || args->structureOutputSize < sizeof(rdna4n_sdma_query_out)) {
+            return kIOReturnBadArgument;
+        }
+        rdna4n_sdma_query_out out {};
+        const IOReturn rc = amdgpu::n1c_sdma_query(fRef, &out);
+        if (rc == kIOReturnSuccess) {
+            memcpy(args->structureOutput, &out, sizeof(out));
+            args->structureOutputSize = sizeof(out);
+        }
+        return rc;
+    }
+
+    case RDNA4N_SEL_IOSURF_SHADOW_BIND: {
+        if (!args->structureInput || args->structureInputSize != sizeof(rdna4n_iosurf_shadow_bind_in) ||
+            !args->structureOutput || args->structureOutputSize < sizeof(rdna4n_iosurf_shadow_bind_out)) {
+            return kIOReturnBadArgument;
+        }
+        rdna4n_iosurf_shadow_bind_in in {};
+        rdna4n_iosurf_shadow_bind_out out {};
+        memcpy(&in, args->structureInput, sizeof(in));
+        const bool isWsOrAdmin = (fRole == kRoleWindowServer || fRole == kRoleAdmin);
+        const IOReturn rc = amdgpu::n1c_iosurf_shadow_bind(fRef, fTask, fRoute, isWsOrAdmin, &in, &out);
+        memcpy(args->structureOutput, &out, sizeof(out));
+        args->structureOutputSize = sizeof(out);
+        return rc;
+    }
+
+    case RDNA4N_SEL_IOSURF_SHADOW_SEED: {
+        if (!args->structureInput || args->structureInputSize != sizeof(rdna4n_iosurf_shadow_seed_in) ||
+            !args->structureOutput || args->structureOutputSize < sizeof(rdna4n_iosurf_shadow_seed_out)) {
+            return kIOReturnBadArgument;
+        }
+        rdna4n_iosurf_shadow_seed_in in {};
+        rdna4n_iosurf_shadow_seed_out out {};
+        memcpy(&in, args->structureInput, sizeof(in));
+        const bool isWsOrAdmin = (fRole == kRoleWindowServer || fRole == kRoleAdmin);
+        const IOReturn rc = amdgpu::n1c_iosurf_shadow_seed(fRef, fTask, fRoute, isWsOrAdmin, &in, &out);
+        memcpy(args->structureOutput, &out, sizeof(out));
+        args->structureOutputSize = sizeof(out);
+        return rc;
     }
 
     case RDNA4N_SEL_METAL_NUB_PUBLISH:

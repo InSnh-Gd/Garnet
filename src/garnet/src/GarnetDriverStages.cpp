@@ -17,6 +17,7 @@
 #include "amd/amdgpu_log.h"
 #include "amd/cold_post.h"
 #include "amd/fw_loader.h"
+#include "amd/garnet_submit_internal.hpp"
 #include "amd/garnet_vcn_device.h"
 #include "amd/native_s1b.h"
 #include "amd/vbios_rom.h"
@@ -158,8 +159,13 @@ void GarnetDriver::runStages() {
              amdgpu::stage_name(target), kr,
              amdgpu::stage_name(bringup.reached), amdgpu::stage_name(bringup.failedAt));
 
+    if (bringup.gmc.vram_alloc.is_inited()) {
+        amdgpu::n1c_iosurf_shadow_init(bringup);
+    }
+
     if (bringup.reached >= amdgpu::BringupStage::SDMAInit) {
         rdna4_sdmadcc_default();
+        amdgpu::n1c_sdma_user_init(bringup);
     }
 
     if (kr == kIOReturnSuccess && bringup.reached >= amdgpu::BringupStage::ComputeDispatch) {

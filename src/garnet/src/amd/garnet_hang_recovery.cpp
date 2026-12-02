@@ -50,6 +50,10 @@ void hang_announce(const char *why) {
         }
         hang_log(why ? why : "HUNG-LATCHED",
                  __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE), gfx_seq_read());
+        if (gCtx && gCtx->dev) {
+            gSdmaUserRings.quarantineOnHang(*gCtx->dev);
+        }
+        gIosurfaceShadow.quarantineOnHang();
         garnet_accel_link::hung_latched();
         rdna4disp_on_hung_latched();
         n1c_irq_notify();

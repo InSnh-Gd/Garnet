@@ -45,6 +45,7 @@ void     garnet_primary_fb_notify_hpd(uint32_t hpd, bool isShortPulse, bool sens
 #include "dcn/dcn41_cursor_pure.h"
 #include "dcn/dcn41_dpms_pure.h"
 #include "dcn/dcn41_fams2_runtime.h"
+#include "dcn/dcn41_gamma_hw.hpp"
 #include "dcn/dcn41_hdmi_auto_pure.h"
 #include "dcn/dcn41_hpd_pure.h"
 #include "dcn/dcn41_modeset.h"
@@ -99,8 +100,12 @@ public:
     IOReturn        getDDCBlock(IOIndex connectIndex, UInt32 blockNumber,
                                 IOSelect blockType, IOOptionBits options,
                                 UInt8 *data, IOByteCount *length) APPLE_KEXT_OVERRIDE;
+    IOReturn        setCLUTWithEntries(IOColorEntry *colors, UInt32 index,
+                                       UInt32 numEntries, IOOptionBits options) APPLE_KEXT_OVERRIDE;
     IOReturn        setGammaTable(UInt32 channelCount, UInt32 dataCount,
                                   UInt32 dataWidth, void *data) APPLE_KEXT_OVERRIDE;
+    IOReturn        setGammaTable(UInt32 channelCount, UInt32 dataCount,
+                                  UInt32 dataWidth, void *data, bool syncToVBL) APPLE_KEXT_OVERRIDE;
     IOReturn        setCursorImage(void *cursorImage) APPLE_KEXT_OVERRIDE;
     IOReturn        setCursorState(SInt32 x, SInt32 y, bool visible) APPLE_KEXT_OVERRIDE;
     IOReturn        setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;

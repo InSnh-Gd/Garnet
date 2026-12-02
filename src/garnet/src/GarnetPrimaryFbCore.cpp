@@ -605,25 +605,171 @@ IOReturn AMDGarnetPrimaryFramebuffer::getAttributeForConnection(IOIndex connectI
     return super::getAttributeForConnection(connectIndex, attribute, value);
 }
 
+static IOReturn gamma_status_to_ioreturn(dcn41_gamma_status_t st) {
+    switch (st) {
+    case DCN41_GAMMA_OK:
+        return kIOReturnSuccess;
+    case DCN41_GAMMA_ERR_NULL:
+    case DCN41_GAMMA_ERR_BAD_PIPE:
+    case DCN41_GAMMA_ERR_BAD_CHANNELS:
+    case DCN41_GAMMA_ERR_BAD_COUNT:
+    case DCN41_GAMMA_ERR_BAD_WIDTH:
+        return kIOReturnBadArgument;
+    case DCN41_GAMMA_ERR_HDR10_LOCKED:
+        return kIOReturnNotPermitted;
+    case DCN41_GAMMA_ERR_QUIESCED:
+    case DCN41_GAMMA_ERR_HW_UNAVAILABLE:
+        return kIOReturnNotReady;
+    case DCN41_GAMMA_ERR_HW_WRITE_FAILED:
+    default:
+        return kIOReturnIOError;
+    }
+}
+
 IOReturn AMDGarnetPrimaryFramebuffer::setGammaTable(UInt32 channelCount, UInt32 dataCount,
                                                     UInt32 dataWidth, void *data) {
+    return setGammaTable(channelCount, dataCount, dataWidth, data, true);
+}
+
+IOReturn AMDGarnetPrimaryFramebuffer::setGammaTable(UInt32 channelCount, UInt32 dataCount,
+                                                    UInt32 dataWidth, void *data, bool syncToVBL) {
     if (!fFbLock) return kIOReturnNotReady;
-    uint32_t first = 0u, last = 0u;
-    if (data && dataCount > 0u) {
-        if (dataWidth <= 8u) {
-            const uint8_t *p = static_cast<const uint8_t *>(data);
-            first = p[0];
-            last = p[dataCount - 1u];
-        } else {
-            const uint16_t *p = static_cast<const uint16_t *>(data);
-            first = p[0];
-            last = p[dataCount - 1u];
-        }
+    if (dcn41_gamma_validate_table(channelCount, dataCount, dataWidth, data) != DCN41_GAMMA_OK) {
+        return kIOReturnBadArgument;
     }
+
+    uint32_t first = 0u, last = 0u;
+    if (dataWidth <= 8u) {
+        const uint8_t *p = static_cast<const uint8_t *>(data);
+        first = p[0];
+        last = p[dataCount - 1u];
+    } else {
+        const uint16_t *p = static_cast<const uint16_t *>(data);
+        first = p[0];
+        last = p[dataCount - 1u];
+    }
+
+    uint32_t pipe = 0u;
+    bool hdrActive = false;
     IOLockLock(fFbLock);
-    rdna4fbprimary::fbTelemetryRecordGamma(fTelem, channelCount, dataCount, dataWidth, false, first, last);
+    rdna4fbprimary::fbTelemetryRecordGamma(fTelem, channelCount, dataCount, dataWidth, syncToVBL, first, last);
+    pipe = activeOtg();
+    hdrActive = fHdrActive;
     IOLockUnlock(fFbLock);
-    return kIOReturnSuccess;
+
+    if (hdrActive) {
+        return kIOReturnNotPermitted;
+    }
+
+    // Program MPCC_OGAM strictly outside fFbLock and any I2C lock.
+    dcn41_gamma_status_t st = DCN41_GAMMA_ERR_HW_UNAVAILABLE;
+    if (IOService *svc = garnet_driver_service_retained()) {
+        GarnetDriver *drv = static_cast<GarnetDriver *>(svc);
+        if (rdna4dcn::bind(drv) == 0u) {
+            rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+            if (txn.ok) {
+                st = garnet::dcn::sharedDisplayGammaController().applyGammaTable(
+                    pipe, channelCount, dataCount, dataWidth, data, syncToVBL);
+            }
+        }
+        svc->release();
+    } else {
+        st = garnet::dcn::sharedDisplayGammaController().applyGammaTable(
+            pipe, channelCount, dataCount, dataWidth, data, syncToVBL);
+    }
+
+    if (st == DCN41_GAMMA_ERR_HW_UNAVAILABLE) {
+        // Preserve early-boot IOFramebuffer::setGammaTable semantics before GarnetDriver binds.
+        return kIOReturnSuccess;
+    }
+    return gamma_status_to_ioreturn(st);
+}
+
+IOReturn AMDGarnetPrimaryFramebuffer::setCLUTWithEntries(IOColorEntry *colors, UInt32 index,
+                                                         UInt32 numEntries, IOOptionBits options) {
+    if (!fFbLock) return kIOReturnNotReady;
+    if (!colors || numEntries == 0u || numEntries > DCN41_GAMMA_CLUT_ENTRIES) {
+        return kIOReturnBadArgument;
+    }
+    const bool byValue = (options & kSetCLUTByValue) != 0u;
+    const bool withLuma = (options & kSetCLUTWithLuminance) != 0u;
+    if (!byValue && (index >= DCN41_GAMMA_CLUT_ENTRIES || numEntries > (DCN41_GAMMA_CLUT_ENTRIES - index))) {
+        return kIOReturnBadArgument;
+    }
+
+    static_assert(sizeof(IOColorEntry) == sizeof(dcn41_clut_entry_t), "IOColorEntry layout match");
+    static_assert(__builtin_offsetof(IOColorEntry, red) == __builtin_offsetof(dcn41_clut_entry_t, red), "red offset");
+    static_assert(__builtin_offsetof(IOColorEntry, green) == __builtin_offsetof(dcn41_clut_entry_t, green), "green offset");
+    static_assert(__builtin_offsetof(IOColorEntry, blue) == __builtin_offsetof(dcn41_clut_entry_t, blue), "blue offset");
+
+    uint32_t pipe = 0u;
+    bool hdrActive = false;
+    IOLockLock(fFbLock);
+    pipe = activeOtg();
+    hdrActive = fHdrActive;
+    IOLockUnlock(fFbLock);
+
+    if (hdrActive) {
+        return kIOReturnNotPermitted;
+    }
+
+    const dcn41_clut_entry_t *clutPtr = nullptr;
+    dcn41_clut_entry_t *staging = nullptr;
+    constexpr size_t kStagingBytes = sizeof(dcn41_clut_entry_t) * DCN41_GAMMA_CLUT_ENTRIES;
+
+    if (!byValue && !withLuma && index == 0u && numEntries == DCN41_GAMMA_CLUT_ENTRIES) {
+        clutPtr = reinterpret_cast<const dcn41_clut_entry_t *>(colors);
+    } else {
+        staging = static_cast<dcn41_clut_entry_t *>(IOMalloc(kStagingBytes));
+        if (!staging) return kIOReturnNoMemory;
+        for (uint32_t i = 0u; i < DCN41_GAMMA_CLUT_ENTRIES; ++i) {
+            const uint16_t ramp = static_cast<uint16_t>((i * 65535u) / (DCN41_GAMMA_CLUT_ENTRIES - 1u));
+            staging[i].index = static_cast<uint16_t>(i);
+            staging[i].red   = ramp;
+            staging[i].green = ramp;
+            staging[i].blue  = ramp;
+        }
+        for (uint32_t i = 0u; i < numEntries; ++i) {
+            const uint32_t dstIdx = byValue ? static_cast<uint32_t>(colors[i].index) : (index + i);
+            if (dstIdx >= DCN41_GAMMA_CLUT_ENTRIES) continue;
+            uint16_t r = colors[i].red;
+            uint16_t g = colors[i].green;
+            uint16_t b = colors[i].blue;
+            if (withLuma) {
+                const uint16_t y = static_cast<uint16_t>((54u * r + 183u * g + 19u * b + 128u) >> 8);
+                r = g = b = y;
+            }
+            staging[dstIdx].index = static_cast<uint16_t>(dstIdx);
+            staging[dstIdx].red   = r;
+            staging[dstIdx].green = g;
+            staging[dstIdx].blue  = b;
+        }
+        clutPtr = staging;
+    }
+
+    dcn41_gamma_status_t st = DCN41_GAMMA_ERR_HW_UNAVAILABLE;
+    if (IOService *svc = garnet_driver_service_retained()) {
+        GarnetDriver *drv = static_cast<GarnetDriver *>(svc);
+        if (rdna4dcn::bind(drv) == 0u) {
+            rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+            if (txn.ok) {
+                st = garnet::dcn::sharedDisplayGammaController().applyClut(
+                    pipe, clutPtr, DCN41_GAMMA_CLUT_ENTRIES);
+            }
+        }
+        svc->release();
+    } else {
+        st = garnet::dcn::sharedDisplayGammaController().applyClut(
+            pipe, clutPtr, DCN41_GAMMA_CLUT_ENTRIES);
+    }
+
+    if (staging) {
+        IOFree(staging, kStagingBytes);
+    }
+    if (st == DCN41_GAMMA_ERR_HW_UNAVAILABLE) {
+        return kIOReturnSuccess;
+    }
+    return gamma_status_to_ioreturn(st);
 }
 
 IOReturn AMDGarnetPrimaryFramebuffer::setProperties(OSObject *properties) {

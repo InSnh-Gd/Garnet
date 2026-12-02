@@ -569,6 +569,20 @@ void AMDGarnetPrimaryFramebuffer::syncHdr10SignalingLocked(bool *outHdrChanged, 
         if (outHdrChanged) *outHdrChanged = true;
     }
     if (outHdrActive) *outHdrActive = fHdrActive;
+
+    // Enforce HDR10 PQ lock guard on MPCC_OGAM / CM_POST_CSC so SDR gamma never corrupts HDR10 PQ.
+    if (IOService *gSvc = garnet_driver_service_retained()) {
+        GarnetDriver *gDrv = static_cast<GarnetDriver *>(gSvc);
+        if (rdna4dcn::bind(gDrv) == 0u) {
+            rdna4_display_txn gTxn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+            if (gTxn.ok) {
+                (void)garnet::dcn::sharedDisplayGammaController().setHdr10Active(activeOtg(), fHdrActive);
+            }
+        }
+        gSvc->release();
+    } else {
+        (void)garnet::dcn::sharedDisplayGammaController().setHdr10Active(activeOtg(), fHdrActive);
+    }
 }
 
 #endif /* !GARNET_BOOTKC_LATEBIND */
