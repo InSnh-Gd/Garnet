@@ -20,6 +20,8 @@
 //
 #include "dcn_internal.hpp"
 #include "dcn41_hdmi_auto_pure.h"
+#include "dcn_hdmi_modeset.h"
+#include "dcn_multihead.h"
 #include "dcn41_regs.h"
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSDictionary.h>
@@ -453,6 +455,9 @@ void attach(GarnetDriver *owner) {
 	(void)dm_latched_on();                                   // 0.0.625: latch garnet-dmubcmd at start (no register, no memory touched)
 	(void)d2_latched_on();                                   // 0.0.631: latch garnet-disp2 at start (no register, no memory touched)
 	(void)dualDisplayLatchedOn();                            // latch garnet-dual-display at start (default OFF, zero hw access)
+	(void)odmCombineLatchedOn();                             // latch garnet-odm at start (default OFF, zero hw access)
+	(void)dpMstLatchedOn();                                  // latch garnet-mst at start (default OFF, zero hw access)
+	(void)hdmiFrlLatchedOn();                                // latch garnet-hdmi-frl at start (default OFF, zero hw access)
 	if (!owner || gLr.state != RDNA4LR_NONE) return;
 	amdgpu::DeviceContext *dev = owner->deviceContext();
 	if (!dev || !dev->rmmio || dev->rmmioSize == 0) {

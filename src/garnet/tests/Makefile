@@ -28,6 +28,8 @@ TESTS += $(BUILD)/garnet_irq_wait_test
 TESTS += $(BUILD)/dcn41_vbl_irq_test
 TESTS += $(BUILD)/dcn41_dpms_test
 TESTS += $(BUILD)/dcn_hdmi_auto_test
+TESTS += $(BUILD)/dcn_odm_mst_test
+TESTS += $(BUILD)/dcn_hdmi_modeset_test
 TESTS += $(BUILD)/garnet_s3_pm_test
 TESTS += $(BUILD)/garnet_baco_test
 TESTS += $(BUILD)/garnet_power_policy_test
@@ -448,6 +450,12 @@ $(BUILD)/garnet_s3_kernel_test: garnet_s3_kernel_test.cpp $(SRC)/amd/garnet_s3_d
 
 $(BUILD)/dcn_hdmi_auto_test: dcn_hdmi_auto_test.cpp $(SRC)/dcn/dcn41_hdmi_auto_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_dpms_pure.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) dcn_hdmi_auto_test.cpp -o $@
+
+$(BUILD)/dcn_odm_mst_test: dcn_odm_mst_test.cpp $(SRC)/dcn/dcn_odm_mst_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_mall_pure.h $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/amd/amdgpu_asic.cpp $(SRC)/amd/amdgpu_asic.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) dcn_odm_mst_test.cpp $(SRC)/amd/amdgpu_asic.cpp -o $@
+
+$(BUILD)/dcn_hdmi_modeset_test: dcn_hdmi_modeset_test.cpp $(SRC)/dcn/dcn_hdmi_modeset_pure.h $(SRC)/dcn/dcn41_hdmi_auto_pure.h $(SRC)/dcn/dcn41_dpms_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) dcn_hdmi_modeset_test.cpp -o $@
 
 $(BUILD)/garnet_s3_pm_test: garnet_s3_pm_test.cpp $(SRC)/amd/garnet_s3_pm_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@

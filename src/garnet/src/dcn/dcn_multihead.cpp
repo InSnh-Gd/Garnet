@@ -1,0 +1,173 @@
+// dcn_multihead.cpp: Kernel glue for DCN 4.01 dynamic 4-head SST pipe allocation,
+// 2:1 ODM combine register programming (garnet-odm=1), and DP MST planning (garnet-mst=1).
+// Pure integer kernel code: zero floating-point/SIMD instructions.
+#include "dcn_multihead.h"
+#include "dcn_internal.hpp"
+#include "amd/amdgpu_asic.h"
+
+namespace rdna4dcn {
+namespace {
+
+volatile uint32_t gOdmLatch = rdna4multi::kLatchUnset;
+volatile uint32_t gMstLatch = rdna4multi::kLatchUnset;
+
+struct MultiHeadHwCookie {
+	const char *tag;
+};
+
+uint32_t mh_rd_seg(void *, uint32_t segIdx, uint32_t off) {
+	if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) || !gDcn.dev || segIdx >= DCN41_NUM_SEGS) {
+		return 0xFFFFFFFFu;
+	}
+	if (segIdx == 2u && off == rdna4multi::kSeg2OdmMemPwrCtrl2Hazard) {
+		return 0xFFFFFFFFu;
+	}
+	const uint32_t absAddr = dcn41_abs_rd(&gDcn.d, off, segIdx);
+	if (absAddr == DCN41_BAD_OFFSET) return 0xFFFFFFFFu;
+	return dcn_rreg(&gDcn, absAddr);
+}
+
+bool mh_wr_seg(void *cookie, uint32_t segIdx, uint32_t off, uint32_t val) {
+	const auto *c = static_cast<const MultiHeadHwCookie *>(cookie);
+	if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) || !gDcn.dev || segIdx >= DCN41_NUM_SEGS) {
+		return false;
+	}
+	if (segIdx == 2u && off == rdna4multi::kSeg2OdmMemPwrCtrl2Hazard) {
+		return false;
+	}
+	if (!dcn_display_txn_ok("multihead register write")) return false;
+	const uint32_t absAddr = dcn41_abs(&gDcn.d, off, segIdx);
+	if (absAddr == DCN41_BAD_OFFSET) return false;
+	const char *tag = (c && c->tag) ? c->tag : "multihead";
+	if (!dcn41_allow_write(&gDcn.allow, absAddr, val, tag)) {
+		RDNA4LOG("multihead: REFUSED write seg%u+%#x (abs %#010x) = %#010x", segIdx, off, absAddr, val);
+		return false;
+	}
+	amdgpu::WREG32(*gDcn.dev, absAddr, val);
+	return true;
+}
+
+uint32_t mh_rd_seg2(void *cookie, uint32_t seg2Off) {
+	return mh_rd_seg(cookie, 2u, seg2Off);
+}
+
+bool mh_wr_seg2(void *cookie, uint32_t seg2Off, uint32_t val) {
+	return mh_wr_seg(cookie, 2u, seg2Off, val);
+}
+
+void mh_delay_us(void *, uint32_t us) {
+	dcn_udelay(nullptr, us);
+}
+
+} // namespace
+
+bool odmCombineLatchedOn() {
+	uint32_t l = __atomic_load_n(&gOdmLatch, __ATOMIC_ACQUIRE);
+	if (l == rdna4multi::kLatchUnset) {
+		uint32_t v = 0u;
+		const bool present = PE_parse_boot_argn("garnet-odm", &v, sizeof(v));
+		uint32_t unset = rdna4multi::kLatchUnset;
+		__atomic_compare_exchange_n(&gOdmLatch, &unset,
+		                            rdna4multi::odm_latch_value(present, v),
+		                            false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+		l = __atomic_load_n(&gOdmLatch, __ATOMIC_ACQUIRE);
+		if (rdna4multi::odm_latch_is_on(l)) {
+			RDNA4LOG("multihead: boot-arg garnet-odm=1: 2:1 ODM combine is ENABLED for this boot");
+		}
+	}
+	return rdna4multi::odm_latch_is_on(l);
+}
+
+bool dpMstLatchedOn() {
+	uint32_t l = __atomic_load_n(&gMstLatch, __ATOMIC_ACQUIRE);
+	if (l == rdna4multi::kLatchUnset) {
+		uint32_t v = 0u;
+		const bool present = PE_parse_boot_argn("garnet-mst", &v, sizeof(v));
+		uint32_t unset = rdna4multi::kLatchUnset;
+		__atomic_compare_exchange_n(&gMstLatch, &unset,
+		                            rdna4multi::mst_latch_value(present, v),
+		                            false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+		l = __atomic_load_n(&gMstLatch, __ATOMIC_ACQUIRE);
+		if (rdna4multi::mst_latch_is_on(l)) {
+			RDNA4LOG("multihead: boot-arg garnet-mst=1: DP MST topology/VCPI allocation is ENABLED for this boot");
+		}
+	}
+	return rdna4multi::mst_latch_is_on(l);
+}
+
+rdna4multi::MallProfile activeMallProfile(GarnetDriver *owner) {
+	const amdgpu::AsicInfo *asic = amdgpu::asic_current();
+	if (!asic) return rdna4multi::MallProfile {};
+
+	uint32_t channels = 0u;
+	rdna4dal::ClockSnapshot snap {};
+	if (dcn_dal_clock_snapshot(&snap) && snap.umcChannels >= 2u) {
+		channels = snap.umcChannels;
+	} else if (owner && owner->deviceContext()) {
+		// Fall back to chip family channel geometry when DAL clock snapshot has not populated UMC channels yet.
+		channels = (asic->id == amdgpu::AsicId::Navi48) ? 32u : 16u;
+	} else {
+		channels = (asic->id == amdgpu::AsicId::Navi48) ? 32u : 16u;
+	}
+	return rdna4multi::query_mall_profile(asic->id, channels);
+}
+
+rdna4multi::MultiHeadPlan planMultiHeadTopology(GarnetDriver *owner,
+                                                const rdna4multi::DisplayRequest requests[rdna4multi::kMaxDisplays],
+                                                uint32_t requestCount,
+                                                uint32_t maxDispClkKhz,
+                                                uint32_t maxDppClkKhz,
+                                                uint32_t compbufSegs) {
+	rdna4multi::AllocatorConfig cfg {};
+	cfg.maxDispClkKhz = maxDispClkKhz;
+	cfg.maxDppClkKhz = maxDppClkKhz ? maxDppClkKhz : rdna4multi::kSingleDppDefaultMaxClkKhz;
+	cfg.allowOdmCombine = odmCombineLatchedOn();
+	cfg.allowMst = dpMstLatchedOn();
+	cfg.compbufSegs = compbufSegs;
+	cfg.mall = activeMallProfile(owner);
+	return rdna4multi::allocate_pipes(requests, requestCount, cfg);
+}
+
+bool applyOdmCombine(GarnetDriver *owner, const rdna4multi::OdmCombineRegs &regs) {
+	if (!owner || !regs.valid) return false;
+	if (regs.enableCombine && !odmCombineLatchedOn()) {
+		RDNA4LOG("multihead: refused 2:1 ODM combine on OTG%u (garnet-odm != 1)", regs.otg);
+		return false;
+	}
+	if (bind(owner) != 0u) return false;
+
+	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+	if (!txn.ok) return false;
+
+	MultiHeadHwCookie cookie { regs.enableCombine ? "odm-combine-on" : "odm-combine-off" };
+	rdna4multi::OdmHw hw {};
+	hw.cookie = &cookie;
+	hw.rdSeg = mh_rd_seg;
+	hw.wrSeg = mh_wr_seg;
+	hw.delayUs = mh_delay_us;
+	const bool ok = rdna4multi::program_odm_combine(hw, regs);
+	RDNA4LOG("multihead: ODM %s OTG%u pipe %u+%u -> %s",
+	         regs.enableCombine ? "2:1 combine" : "1:1 bypass",
+	         regs.otg, regs.primaryPipe, regs.partnerPipe, ok ? "OK" : "FAILED (rolled back)");
+	return ok;
+}
+
+rdna4det::Status applyMultiHeadCrbPlan(GarnetDriver *owner, const rdna4multi::MultiHeadPlan &plan) {
+	if (!owner || plan.status != rdna4multi::AllocStatus::Ok || plan.crbPlan.status != rdna4det::kOk) {
+		return rdna4det::kSkippedBudget;
+	}
+	if (bind(owner) != 0u) return rdna4det::kIoError;
+
+	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+	if (!txn.ok) return rdna4det::kIoError;
+
+	MultiHeadHwCookie cookie { "multihead-crb" };
+	rdna4det::Hw hw {};
+	hw.cookie = &cookie;
+	hw.rdSeg2 = mh_rd_seg2;
+	hw.wrSeg2 = mh_wr_seg2;
+	hw.delayUs = mh_delay_us;
+	return rdna4det::program_multi_pipe_det(hw, plan.crbPlan);
+}
+
+} // namespace rdna4dcn
