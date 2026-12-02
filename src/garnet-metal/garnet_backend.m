@@ -34,6 +34,9 @@ GARNET_INTERNAL _Atomic uint64_t rdna4_pipes_new = 0;
 GARNET_INTERNAL _Atomic int      rdna4_submit_fault = VK_SUCCESS;
 GARNET_INTERNAL garnet_res_waiter_t RDNA4ResWait = GARNET_RES_WAITER_INIT;
 GARNET_INTERNAL PFN_vkCmdSetSampleLocationsEXT rdna4_vkCmdSetSampleLocationsEXT = NULL;
+GARNET_INTERNAL PFN_vkCmdSetDepthWriteEnable  rdna4_vkCmdSetDepthWriteEnable  = NULL;
+GARNET_INTERNAL PFN_vkCmdSetDepthCompareOp    rdna4_vkCmdSetDepthCompareOp    = NULL;
+GARNET_INTERNAL PFN_vkCmdSetStencilTestEnable rdna4_vkCmdSetStencilTestEnable = NULL;
 GARNET_INTERNAL struct rdna4t1_global T1;
 
 #define GARNET_DEF_VK_PROC(name) GARNET_INTERNAL PFN_##name name = NULL;
@@ -691,14 +694,28 @@ static void gm_resolve_device_ext_procs(gm_vk_device_t *d) {
     GM_GDPA_FIELD(d->vk.transition_image_layout, "vkTransitionImageLayoutEXT");
 
     GM_GDPA_FIELD(RDNA4R.cmdPushDescSet, "vkCmdPushDescriptorSetKHR");
+    GM_GDPA_FIELD(RDNA4R.cmdPipelineBarrier2, "vkCmdPipelineBarrier2");
+    if (!RDNA4R.cmdPipelineBarrier2) GM_GDPA_FIELD(RDNA4R.cmdPipelineBarrier2, "vkCmdPipelineBarrier2KHR");
     GM_GDPA_FIELD(RDNA4R.cmdSetCullMode, "vkCmdSetCullMode");
+    if (!RDNA4R.cmdSetCullMode) GM_GDPA_FIELD(RDNA4R.cmdSetCullMode, "vkCmdSetCullModeEXT");
     GM_GDPA_FIELD(RDNA4R.cmdSetFrontFace, "vkCmdSetFrontFace");
+    if (!RDNA4R.cmdSetFrontFace) GM_GDPA_FIELD(RDNA4R.cmdSetFrontFace, "vkCmdSetFrontFaceEXT");
     GM_GDPA_FIELD(RDNA4R.cmdSetPrimitiveTopology, "vkCmdSetPrimitiveTopology");
+    if (!RDNA4R.cmdSetPrimitiveTopology) GM_GDPA_FIELD(RDNA4R.cmdSetPrimitiveTopology, "vkCmdSetPrimitiveTopologyEXT");
     GM_GDPA_FIELD(RDNA4R.cmdSetPrimitiveRestartEnable, "vkCmdSetPrimitiveRestartEnable");
+    if (!RDNA4R.cmdSetPrimitiveRestartEnable) GM_GDPA_FIELD(RDNA4R.cmdSetPrimitiveRestartEnable, "vkCmdSetPrimitiveRestartEnableEXT");
     GM_GDPA_FIELD(RDNA4R.cmdSetPolygonMode, "vkCmdSetPolygonModeEXT");
     GM_GDPA_FIELD(RDNA4R.cmdSetDepthClampEnable, "vkCmdSetDepthClampEnableEXT");
     GM_GDPA_FIELD(RDNA4R.cmdSetDepthTestEnable, "vkCmdSetDepthTestEnable");
+    if (!RDNA4R.cmdSetDepthTestEnable) GM_GDPA_FIELD(RDNA4R.cmdSetDepthTestEnable, "vkCmdSetDepthTestEnableEXT");
+    GM_GDPA_FIELD(rdna4_vkCmdSetDepthWriteEnable, "vkCmdSetDepthWriteEnable");
+    if (!rdna4_vkCmdSetDepthWriteEnable) GM_GDPA_FIELD(rdna4_vkCmdSetDepthWriteEnable, "vkCmdSetDepthWriteEnableEXT");
+    GM_GDPA_FIELD(rdna4_vkCmdSetDepthCompareOp, "vkCmdSetDepthCompareOp");
+    if (!rdna4_vkCmdSetDepthCompareOp) GM_GDPA_FIELD(rdna4_vkCmdSetDepthCompareOp, "vkCmdSetDepthCompareOpEXT");
+    GM_GDPA_FIELD(rdna4_vkCmdSetStencilTestEnable, "vkCmdSetStencilTestEnable");
+    if (!rdna4_vkCmdSetStencilTestEnable) GM_GDPA_FIELD(rdna4_vkCmdSetStencilTestEnable, "vkCmdSetStencilTestEnableEXT");
     GM_GDPA_FIELD(RDNA4R.cmdSetStencilOp, "vkCmdSetStencilOp");
+    if (!RDNA4R.cmdSetStencilOp) GM_GDPA_FIELD(RDNA4R.cmdSetStencilOp, "vkCmdSetStencilOpEXT");
     GM_GDPA_FIELD(RDNA4R.cmdTraceRays, "vkCmdTraceRaysKHR");
     GM_GDPA_FIELD(RDNA4R.createTracePipeline, "vkCreateRayTracingPipelinesKHR");
     GM_GDPA_FIELD(RDNA4R.traceGroupHandles, "vkGetRayTracingShaderGroupHandlesKHR");
@@ -749,6 +766,26 @@ static void gm_sync_radv_facade_from_core(void) {
     RDNA4R.asyncComputeOn = d->async_compute_on ? YES : NO;
     RDNA4R.bufferAddress = d->feats.buffer_device_address ? YES : NO;
     RDNA4R.pushDescExt = d->feats.push_descriptor ? YES : NO;
+    RDNA4R.maxPushDesc = RDNA4R.pushDescExt ? 32u : 0u;
+    if (d->vk.get_pd_properties2 && d->pd != VK_NULL_HANDLE) {
+        VkPhysicalDevicePushDescriptorPropertiesKHR pdp = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR,
+        };
+        VkPhysicalDeviceVulkan12Properties v12p = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES,
+            .pNext = &pdp,
+        };
+        VkPhysicalDeviceProperties2 p2 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &v12p,
+        };
+        d->vk.get_pd_properties2(d->pd, &p2);
+        RDNA4R.descriptorLimits = v12p;
+        if (pdp.maxPushDescriptors > 0u) RDNA4R.maxPushDesc = pdp.maxPushDescriptors;
+    }
+    RDNA4R.maxViewports = d->props.limits.maxViewports ? d->props.limits.maxViewports : 16u;
+    RDNA4R.fillModeNonSolid = YES;
+    RDNA4R.depthClamp = YES;
     RDNA4R.nullDescriptors = d->feats.null_descriptor ? YES : NO;
     RDNA4R.unifiedLayouts = d->feats.unified_image_layouts ? YES : NO;
     RDNA4R.variablePointers = d->feats.variable_pointers ? YES : NO;

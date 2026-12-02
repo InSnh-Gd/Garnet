@@ -105,7 +105,8 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
     if (!unsignaled) return;
     NSError *err = rdna4_err(70, @"event signal producer failed");
     for (id item in unsignaled) {
-        id ev = [item isKindOfClass:[NSDictionary class]] ? item[@"event"] : item;
+        id ev = [item isKindOfClass:[NSDictionary class]] ? item[@"event"] :
+                ([item isKindOfClass:[NSArray class]] && [(NSArray *)item count] > 0) ? ((NSArray *)item)[0] : item;
         if (ev && [ev respondsToSelector:@selector(rdna4FailWithError:)]) {
             ((void (*)(id, SEL, id))objc_msgSend)(ev, @selector(rdna4FailWithError:), err);
         }
@@ -121,14 +122,16 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
 @implementation RDNA4CommandQueue
 
 + (void)load {
-    const char *n[] = { "MTLCommandQueue" };
-    rdna4_add_protocols(self, n, 1u, "RDNA4CommandQueue");
+    const char *n[] = { "MTLCommandQueue", "MTLCommandQueueSPI" };
+    rdna4_add_protocols(self, n, 2u, "RDNA4CommandQueue");
 }
 
 - (instancetype)initWithDevice:(id)dev {
     self = [super init];
     if (!self) return nil;
     _dev = dev;
+    _gpuPriority = 2u; /* MTLGPUPriorityNormal */
+    _bgPriority = 4u;  /* MTLGPUPriorityLow */
     _residencySets = [NSMutableArray array];
     pthread_mutex_init(&_resMu, NULL);
     pthread_mutex_init(&_poolMu, NULL);
@@ -158,6 +161,21 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
     return self;
 }
 
+- (instancetype)initWithDevice:(id)dev descriptor:(id)desc error:(NSError **)err {
+    (void)err;
+    self = [self initWithDevice:dev];
+    if (!self || !desc) return self;
+    if ([desc respondsToSelector:@selector(label)]) {
+        id lbl = ((id (*)(id, SEL))objc_msgSend)(desc, @selector(label));
+        if ([lbl isKindOfClass:NSString.class]) _lbl = [(NSString *)lbl copy];
+    }
+    return self;
+}
+
+- (instancetype)initWithDevice:(id)dev descriptor:(id)desc {
+    return [self initWithDevice:dev descriptor:desc error:NULL];
+}
+
 - (void)dealloc {
     pthread_mutex_lock(&_poolMu);
     if (RDNA4R.ok && RDNA4R.coreDev.vk.destroy_command_pool) {
@@ -180,6 +198,70 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
 - (NSString *)label { return _lbl; }
 - (void)setLabel:(NSString *)l { _lbl = [l copy]; }
 - (void)insertDebugCaptureBoundary {}
+
+/* ---- MTLCommandQueueSPI priority, queue, and lifecycle selectors ---- */
+- (BOOL)setGPUPriority:(NSUInteger)priority {
+    return [self setGPUPriority:priority offset:0];
+}
+
+- (BOOL)setGPUPriority:(NSUInteger)priority offset:(unsigned short)offset {
+    _gpuPriority = priority;
+    _gpuPriorityOffset = offset;
+    return YES;
+}
+
+- (NSUInteger)getGPUPriority { return _gpuPriority; }
+
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority {
+    return [self setBackgroundGPUPriority:priority offset:0];
+}
+
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority offset:(unsigned short)offset {
+    _bgPriority = priority;
+    _bgPriorityOffset = offset;
+    return YES;
+}
+
+- (NSUInteger)getBackgroundGPUPriority { return _bgPriority; }
+
+- (BOOL)_setGPUPriority:(NSUInteger)priority backgroundPriority:(NSUInteger)bgPriority {
+    _gpuPriority = priority;
+    _bgPriority = bgPriority;
+    return YES;
+}
+
+- (void)setCompletionQueue:(dispatch_queue_t)queue { _completionQueue = queue; }
+- (void)setSubmissionQueue:(dispatch_queue_t)queue { _submissionQueue = queue; }
+- (BOOL)skipRender { return _skipRender; }
+- (void)setSkipRender:(BOOL)skip { _skipRender = skip; }
+- (BOOL)isProfilingEnabled { return _profilingEnabled; }
+- (void)setProfilingEnabled:(BOOL)e { _profilingEnabled = e; }
+
+- (void)submitCommandBuffers:(const id<MTLCommandBuffer> *)cbs count:(NSUInteger)count {
+    if (!cbs) return;
+    for (NSUInteger i = 0; i < count; ++i) {
+        if ([cbs[i] isKindOfClass:RDNA4CommandBuffer.class]) {
+            [(RDNA4CommandBuffer *)cbs[i] commit];
+        }
+    }
+}
+
+- (void)completeCommandBuffers:(const id<MTLCommandBuffer> *)cbs count:(NSUInteger)count {
+    if (!cbs) return;
+    for (NSUInteger i = 0; i < count; ++i) {
+        if ([cbs[i] isKindOfClass:RDNA4CommandBuffer.class]) {
+            [(RDNA4CommandBuffer *)cbs[i] waitUntilCompleted];
+        }
+    }
+}
+
+- (void)finish {
+    if (RDNA4R.ok && RDNA4R.coreDev.vk.queue_wait_idle) {
+        rdna4_qlock();
+        RDNA4R.coreDev.vk.queue_wait_idle(RDNA4R.q);
+        rdna4_qunlock();
+    }
+}
 
 - (VkCommandBuffer)rdna4AllocCmdFromPool:(VkCommandPool *)outPool {
     if (outPool) *outPool = VK_NULL_HANDLE;
@@ -246,16 +328,16 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
 }
 
 - (id<MTLCommandBuffer>)commandBuffer {
-    return (id<MTLCommandBuffer>)[[RDNA4CommandBuffer alloc] initWithQueue:self];
+    return (id<MTLCommandBuffer>)[[RDNA4CommandBuffer alloc] initWithQueue:self retainedReferences:YES];
 }
 
 - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences {
-    return (id<MTLCommandBuffer>)[[RDNA4CommandBuffer alloc] initWithQueue:self];
+    return (id<MTLCommandBuffer>)[[RDNA4CommandBuffer alloc] initWithQueue:self retainedReferences:NO];
 }
 
 - (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)desc {
-    (void)desc;
-    return [self commandBuffer];
+    BOOL retained = (desc && [desc respondsToSelector:@selector(retainedReferences)]) ? desc.retainedReferences : YES;
+    return (id<MTLCommandBuffer>)[[RDNA4CommandBuffer alloc] initWithQueue:self retainedReferences:retained];
 }
 
 @end

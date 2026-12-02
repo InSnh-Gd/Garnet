@@ -33,6 +33,7 @@ typedef struct {
     VkDescriptorSetLayout _set0Layout;
     VkPipelineLayout _pipeLayout;
     rdna4x_v4_bind_plan_t _plan;
+    BOOL _pushDesc;
     BOOL rtPrimDataTable;
 }
 @end
@@ -120,15 +121,24 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     rdna4_argument_scan_reflection_plan _scanF;
     uint32_t _pcs;
     VkShaderStageFlags _pcf;
+    id _reflection;
+    BOOL _pushDesc;
+    VkSampler _v4ConstexprSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
+    uint32_t _v4ConstexprIdx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d
                     noFallback:(BOOL)nofb error:(NSError **)err;
 - (id)device;
+- (NSString *)label;
+- (void)setLabel:(NSString *)l;
 - (VkPipeline)vkPipeline;
 - (VkPipelineLayout)vkLayout;
 - (VkPipelineLayout)layout;
 - (VkDescriptorSetLayout)dsl:(uint32_t)stage;
+- (BOOL)pushDesc;
 - (void)rdna4FillFast:(gm_render_pso_fast_t *)out;
+- (void)rdna4SetReflection:(id)reflection;
+- (const uint32_t *)rdna4V4ConstexprIndices;
 - (VkPipelineLayout)icbLayout;
 - (VkDescriptorSetLayout)icbDsl:(uint32_t)stage;
 - (VkDescriptorSetLayout)icbTessDsl;
@@ -324,6 +334,11 @@ GARNET_INTERNAL_EXTERN RDNA4SamplerState *rdna4_dummy_sampler(id dev);
 
 GARNET_INTERNAL_EXTERN VkDescriptorSetLayout rdna4_v4_bindless_layout(void);
 GARNET_INTERNAL_EXTERN VkDescriptorSet rdna4_v4_bindless_set(void);
+GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_texture(uint32_t slot, VkImageView view, VkImageLayout layout);
+GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_sampler(uint32_t slot, VkSampler sampler);
+GARNET_INTERNAL_EXTERN PFN_vkCmdSetDepthWriteEnable  rdna4_vkCmdSetDepthWriteEnable;
+GARNET_INTERNAL_EXTERN PFN_vkCmdSetDepthCompareOp    rdna4_vkCmdSetDepthCompareOp;
+GARNET_INTERNAL_EXTERN PFN_vkCmdSetStencilTestEnable rdna4_vkCmdSetStencilTestEnable;
 GARNET_INTERNAL_EXTERN BOOL rdna4_v4_create_set0_and_layout(const rdna4x_v4_bind_plan_t *plan,
                                                             VkDescriptorSetLayout *dslOut,
                                                             VkPipelineLayout *layoutOut,
@@ -342,6 +357,24 @@ GARNET_INTERNAL_EXTERN void gm_v4_bind_stage_set0(VkCommandBuffer cmd, VkPipelin
                                                   const rdna4x_v4_bind_plan_t *plan,
                                                   const gm_stage_slots_t *slots,
                                                   const rdna4x_v4_stage_inputs_t *in);
+GARNET_INTERNAL_EXTERN void gm_v4_bind_stage_set0_ex(RDNA4CommandBuffer *cb, id dev,
+                                                     VkCommandBuffer cmd, VkPipelineBindPoint bp,
+                                                     uint32_t stageKind, VkPipelineLayout layout,
+                                                     VkDescriptorSetLayout dsl, BOOL usePush,
+                                                     const rdna4x_v4_bind_plan_t *plan,
+                                                     const gm_stage_slots_t *slots,
+                                                     const rdna4x_v4_stage_inputs_t *in,
+                                                     const id __unsafe_unretained *accelSlots);
+GARNET_INTERNAL_EXTERN void gm_v4_bind_render_set0(RDNA4CommandBuffer *cb, id dev,
+                                                   VkCommandBuffer cmd, VkPipelineLayout layout,
+                                                   VkDescriptorSetLayout dsl, BOOL usePush,
+                                                   const rdna4x_v4_bind_plan_t *plan,
+                                                   const gm_stage_slots_t *vSlots,
+                                                   const gm_stage_slots_t *fSlots,
+                                                   const rdna4x_v4_stage_inputs_t *vIn,
+                                                   const rdna4x_v4_stage_inputs_t *fIn,
+                                                   const id __unsafe_unretained *vAccelSlots,
+                                                   const id __unsafe_unretained *fAccelSlots);
 GARNET_INTERNAL_EXTERN BOOL rdna4_stage_dsl(const void *refl, uint32_t set, VkShaderStageFlags stage,
                                             NSDictionary *meta, VkDescriptorSetLayout *dslOut,
                                             void *pbOut, uint32_t *npbOut,

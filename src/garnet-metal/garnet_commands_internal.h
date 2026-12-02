@@ -56,6 +56,10 @@ typedef struct {
 
 #define GARNET_DRAW_DIRTY_ALL 0xFFFFFFFFu
 
+typedef struct {
+    rdna4dc_enc dc;
+} RDNA4RenderEncCache;
+
 @interface RDNA4CommandSegment : NSObject {
 @public
     VkCommandBuffer _vk;
@@ -85,7 +89,16 @@ typedef struct {
     pthread_mutex_t _poolMu;
     NSMutableArray<RDNA4ResidencySet *> *_residencySets;
     pthread_mutex_t _resMu;
+    NSUInteger _gpuPriority;
+    unsigned short _gpuPriorityOffset;
+    NSUInteger _bgPriority;
+    unsigned short _bgPriorityOffset;
+    dispatch_queue_t _completionQueue;
+    dispatch_queue_t _submissionQueue;
+    BOOL _skipRender;
+    BOOL _profilingEnabled;
 }
+- (instancetype)initWithDevice:(id)dev descriptor:(id)desc error:(NSError **)err;
 - (id)device;
 - (NSArray<RDNA4ResidencySnapshot *> *)rdna4ResidencySnapshots;
 - (VkCommandBuffer)rdna4AllocCmdFromPool:(VkCommandPool *)outPool;
@@ -97,6 +110,8 @@ typedef struct {
     RDNA4CommandQueue *_q;
     id _dev;
     NSString *_lbl;
+    BOOL _retainedRefs;
+    NSUInteger _protectionOptions;
     VkCommandBuffer _vk;
     VkCommandPool _pool;
     VkCommandBuffer _uploadVk;
@@ -137,6 +152,7 @@ typedef struct {
     VkDescriptorPool _dp;
 }
 - (instancetype)initWithQueue:(RDNA4CommandQueue *)q;
+- (instancetype)initWithQueue:(RDNA4CommandQueue *)q retainedReferences:(BOOL)retained;
 - (instancetype)initWithMetal4Device:(id)dev command:(VkCommandBuffer)cmd;
 - (id)device;
 - (VkCommandBuffer)vk;
@@ -255,6 +271,30 @@ typedef struct {
     gm_render_pso_fast_t _psoFast;
     uint32_t _samplePosCount;
     MTLSamplePosition _samplePos[8];
+    NSString *_lbl;
+    RDNA4RenderEncCache _encCache;
+    VkAttachmentDescription _attDescs[17];
+    VkAttachmentReference _colorRefs[8];
+    VkAttachmentReference _resolveRefs[8];
+    VkAttachmentReference _dsRef;
+    VkClearValue _clears[17];
+    uint32_t _attCount;
+    uint32_t _colorCount;
+    BOOL _hasResolve;
+    BOOL _hasDepthAtt;
+    BOOL _hasStencilAtt;
+    BOOL _passStartedOnce;
+    VkRenderPass _contRp;
+    NSMutableArray<RDNA4Texture *> *_passAtts;
+    uint32_t _vbufStrides[31];
+    NSUInteger _ampCount;
+    __unsafe_unretained id _vAccel[31];
+    __unsafe_unretained id _fAccel[31];
+    __unsafe_unretained id _vIft[31];
+    __unsafe_unretained id _fIft[31];
+    uint32_t _vIftMask;
+    uint32_t _fIftMask;
+    BOOL _dsStateEmitted;
 }
 - (instancetype)initWithCB:(RDNA4CommandBuffer *)cb descriptor:(MTLRenderPassDescriptor *)d;
 - (instancetype)initWithCommandBuffer:(RDNA4CommandBuffer *)cb descriptor:(MTLRenderPassDescriptor *)d;
@@ -276,6 +316,7 @@ typedef struct {
 @public
     RDNA4CommandBuffer *_cb;
     id _dev;
+    NSString *_lbl;
     VkCommandBuffer _cmd;
     gm_stage_slots_t _slots;
     RDNA4StageState _st;
@@ -290,9 +331,17 @@ typedef struct {
     NSMutableSet *_argumentResources;
     NSMutableSet *_argumentWritable;
     BOOL _set0Dirty;
+    MTLDispatchType _dispatchType;
+    BOOL _pendingSerialBarrier;
+    uint32_t _bufStrides[31];
+    __unsafe_unretained id _accel[31];
+    __unsafe_unretained id _ift[31];
+    uint32_t _iftMask;
+    VkPipeline _boundPipe;
 }
 - (instancetype)initWithCB:(RDNA4CommandBuffer *)cb;
 - (instancetype)initWithCommandBuffer:(RDNA4CommandBuffer *)cb dispatchType:(MTLDispatchType)dispatchType;
+- (instancetype)initWithCommandBuffer:(RDNA4CommandBuffer *)cb descriptor:(MTLComputePassDescriptor *)d;
 - (void)rdna4SnapshotResources;
 - (void)rdna4OwnResource:(id)object kind:(uint32_t)kind fragment:(BOOL)fragment index:(NSUInteger)index;
 - (void)rdna4ICBComputeBarrier;
@@ -304,12 +353,14 @@ typedef struct {
 @public
     RDNA4CommandBuffer *_cb;
     id _dev;
+    NSString *_lbl;
     VkCommandBuffer _cmd;
     BOOL _hasDirtyManagedSync;
     BOOL _ended;
 }
 - (instancetype)initWithCB:(RDNA4CommandBuffer *)cb;
 - (instancetype)initWithCommandBuffer:(RDNA4CommandBuffer *)cb blit:(BOOL)blit;
+- (instancetype)initWithCommandBuffer:(RDNA4CommandBuffer *)cb descriptor:(MTLBlitPassDescriptor *)d;
 @end
 
 @interface RDNA4Counter : NSObject {
