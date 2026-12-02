@@ -675,7 +675,8 @@ struct GarnetCoreTestsRunner {
         var arch = "x86_64"
         var cpuFeatures = "FPU VME DE PSE"
         var csrutilStatus = "System Integrity Protection status: unknown (Custom Configuration).\n\tKext Signing: disabled\n\tFilesystem Protections: disabled"
-        var optionsIoreg = "\"csr-active-config\" = <03080000>\n\"boot-args\" = \"garnet=1\""
+        var csrutilAuthRootStatus = "Authenticated Root status: enabled\n"
+        var optionsIoreg = "\"csr-active-config\" = <03000000>\n\"boot-args\" = \"garnet=1\""
         var pciGPUsIoreg = """
         +-o PEG0@1  <class IOPCIDevice>
             "vendor-id" = <02100000>
@@ -754,6 +755,9 @@ struct GarnetCoreTestsRunner {
                 return CommandResult(exitCode: 0, stdout: cpuFeatures, stderr: "")
             }
             if executable == "/usr/bin/csrutil" {
+                if arguments == ["authenticated-root", "status"] {
+                    return CommandResult(exitCode: 0, stdout: csrutilAuthRootStatus, stderr: "")
+                }
                 return CommandResult(exitCode: 0, stdout: csrutilStatus, stderr: "")
             }
             if executable == "/usr/sbin/ioreg" {
@@ -1425,9 +1429,14 @@ struct GarnetCoreTestsRunner {
         check("OC warns on production kill-switch", killSwitchRep.findings.contains { $0.severity == .warn && $0.message.contains("disabled") })
         let retiredAppsAllRep = try verifyCase("warn-retired-apps-all", makeOCPlist(bootArgs: "-v keepsyms=1 garnet-apps-all=1 amfi=0x80"), mode: .full, expectValid: true, expectWarn: true)
         check("OC warns on retired garnet-apps-all", retiredAppsAllRep.findings.contains { $0.severity == .warn && $0.message.contains("garnet-apps-allowlist=1") })
+        try verifyCase("valid-csr-0003-ssv-sealed", makeOCPlist(csrHex: "03000000"), mode: .full, expectValid: true, expectWarn: false)
+        let csr0803Rep = try verifyCase("valid-csr-0803-with-ssv-info", makeOCPlist(csrHex: "03080000"), mode: .full, expectValid: true, expectWarn: false)
+        check("OC validate emits INFO advisory when legacy 0x0800 bit is still set",
+              csr0803Rep.findings.contains { $0.severity == .info && $0.keyPath.hasSuffix("csr-active-config[ssv]") })
         try verifyCase("valid-csr-0807", makeOCPlist(csrHex: "07080000"), mode: .full, expectValid: true, expectWarn: false)
         try verifyCase("valid-csr-087f", makeOCPlist(csrHex: "7f080000"), mode: .full, expectValid: true, expectWarn: false)
-        try verifyCase("bad-csr-missing-0800", makeOCPlist(csrHex: "03000000"), mode: .full, expectValid: false)
+        try verifyCase("bad-csr-missing-0002", makeOCPlist(csrHex: "01000000"), mode: .full, expectValid: false)
+        try verifyCase("bad-csr-missing-0001", makeOCPlist(csrHex: "02000000"), mode: .full, expectValid: false)
         try verifyCase("valid-uefi-resolution-max", makeOCPlist(uefiResolution: "Max"), mode: .full, expectValid: true, expectWarn: false)
         let warnRes = try verifyCase("warn-uefi-resolution-1080p", makeOCPlist(uefiResolution: "1920x1080"), mode: .full, expectValid: true, expectWarn: true)
         check("OC warns when UEFI.Output.Resolution is not Max",
@@ -1617,7 +1626,7 @@ struct GarnetCoreTestsRunner {
                 && !smallArgs.contains("npci=0x2000") && smallResizeApple == 0 && smallResizeUefi == -1
         )
 
-        // 3b. Configure bitwise-ORs 0x0803 into csr-active-config, preserving extra user SIP bits
+        // 3b. Configure bitwise-ORs 0x0003 into csr-active-config, preserving extra user SIP bits (and keeping SSV sealed from 0x0000)
         let csrDir = tempRoot.appendingPathComponent("efi-csr/EFI/OC")
         try fm.createDirectory(at: csrDir, withIntermediateDirectories: true)
         let csrCfgURL = csrDir.appendingPathComponent("config.plist")
@@ -1625,8 +1634,23 @@ struct GarnetCoreTestsRunner {
         let csrRes = try OpenCoreValidator.configure(targetURL: csrCfgURL, mode: .modeSmall, payloadURL: nil)
         let csrRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: csrCfgURL), options: [], format: nil) as? [String: Any] ?? [:]
         let csrOut = ((((csrRoot["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String: Any])?["csr-active-config"] as? Data)
-        check("OC configure preserves existing user CSR bits via bitwise OR 0x0803",
-              csrRes.report.valid && csrOut == Data([0x67, 0x08, 0x00, 0x00]))
+        check("OC configure preserves existing user CSR bits via bitwise OR 0x0003 (keeps SSV sealed)",
+              csrRes.report.valid && csrOut == Data([0x67, 0x00, 0x00, 0x00]))
+
+        // 3c. Existing 0x0803 stays preserved by default, and --seal-ssv clears bit 0x0800 back to 0x0003
+        let csrLegacyURL = csrDir.appendingPathComponent("config-legacy-csr.plist")
+        try writePlist(makeOCPlist(resizeApple: 0, resizeUefi: -1, csrHex: "67080000"), to: csrLegacyURL)
+        let csrLegacyRes = try OpenCoreValidator.configure(targetURL: csrLegacyURL, mode: .modeSmall, payloadURL: nil)
+        let csrLegacyRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: csrLegacyURL), options: [], format: nil) as? [String: Any] ?? [:]
+        let csrLegacyOut = ((((csrLegacyRoot["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String: Any])?["csr-active-config"] as? Data)
+        check("OC configure preserves existing 0x0867 user bits when sealSSV=false",
+              csrLegacyRes.report.valid && csrLegacyOut == Data([0x67, 0x08, 0x00, 0x00]))
+
+        let csrSealRes = try OpenCoreValidator.configure(targetURL: csrLegacyURL, mode: .modeSmall, payloadURL: nil, sealSSV: true)
+        let csrSealRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: csrLegacyURL), options: [], format: nil) as? [String: Any] ?? [:]
+        let csrSealOut = ((((csrSealRoot["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String: Any])?["csr-active-config"] as? Data)
+        check("OC configure with sealSSV=true clears 0x0800 while preserving remaining user SIP bits",
+              csrSealRes.report.valid && csrSealOut == Data([0x67, 0x00, 0x00, 0x00]))
 
         // 4. Symlink refusal
         let symTarget = tempRoot.appendingPathComponent("real-target.plist")
@@ -3256,6 +3280,204 @@ struct GarnetCoreTestsRunner {
               && absentRep.dualDisplay.badge == "Off")
     }
 
+    static func runSIP0003AndRebuildAuxTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+
+        // 1. AMFIAnchor auto-recommendation: CA payload + Lilu.kext (+ AMFIAnchor.kext) -> .anchor; missing Lilu or ad-hoc -> .legacy
+        let recRoot = tempRoot.appendingPathComponent("amfi-rec")
+        let ocDir = recRoot.appendingPathComponent("EFI/OC")
+        let kextsDir = ocDir.appendingPathComponent("Kexts")
+        try fm.createDirectory(at: kextsDir, withIntermediateDirectories: true)
+        let cfgURL = ocDir.appendingPathComponent("config.plist")
+        try writePlist(makeOCPlist(csrHex: "03000000"), to: cfgURL)
+
+        let caPayload = recRoot.appendingPathComponent("ca-payload")
+        try fm.createDirectory(at: caPayload.appendingPathComponent("optional/GarnetAnchorInjector.kext/Contents"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: caPayload.appendingPathComponent("optional/AMFIAnchor.kext/Contents"), withIntermediateDirectories: true)
+
+        let recNoLilu = OpenCoreValidator.recommendedAMFIMode(configURL: cfgURL, payloadURL: caPayload, trustAnchorEnabled: true)
+        check("AMFIAnchor auto-rec falls back to legacy when Lilu.kext is absent", recNoLilu.mode == .legacy)
+
+        try fm.createDirectory(at: kextsDir.appendingPathComponent("Lilu.kext/Contents"), withIntermediateDirectories: true)
+        let recWithLilu = OpenCoreValidator.recommendedAMFIMode(configURL: cfgURL, payloadURL: caPayload, trustAnchorEnabled: true)
+        check("AMFIAnchor auto-rec selects .anchor when CA payload + Lilu.kext + AMFIAnchor.kext are present", recWithLilu.mode == .anchor)
+
+        let recAdHoc = OpenCoreValidator.recommendedAMFIMode(configURL: cfgURL, payloadURL: nil, trustAnchorEnabled: false)
+        check("AMFIAnchor auto-rec selects .legacy for ad-hoc payload even when Lilu.kext is present", recAdHoc.mode == .legacy)
+
+        // 2. Three-axis SecurityPostureInfo evaluation across all states
+        let sip0003 = SIPStatusInfo(csrActiveConfigHex: "0x0003", csrValue: 0x0003, kextSigningDisabled: true, fsProtectionsDisabled: true, readyForAuxKC: true, authenticatedRootSealed: true, bootArgs: "-v", detail: "ok")
+        let sip0803 = SIPStatusInfo(csrActiveConfigHex: "0x0803", csrValue: 0x0803, kextSigningDisabled: true, fsProtectionsDisabled: true, readyForAuxKC: true, authenticatedRootSealed: false, bootArgs: "-v amfi=0x80", detail: "ok")
+        let sip0000 = SIPStatusInfo(csrActiveConfigHex: "0x0000", csrValue: 0x0000, kextSigningDisabled: false, fsProtectionsDisabled: false, readyForAuxKC: false, authenticatedRootSealed: true, bootArgs: "-v", detail: "full sip")
+        let sip0067 = SIPStatusInfo(csrActiveConfigHex: "0x0067", csrValue: 0x0067, kextSigningDisabled: true, fsProtectionsDisabled: true, readyForAuxKC: true, authenticatedRootSealed: true, bootArgs: "-v", detail: "custom")
+
+        let amfiAnchorOn = AMFIAnchorStatusInfo(servicePresent: true, installStatus: 1, anchorReady: true, loadedAnchors: ["org.garnet.code-signing"], garnetAnchorLoaded: true, amfiDisabledByBootArg: false, detail: "anchor")
+        let amfiLegacy = AMFIAnchorStatusInfo(servicePresent: false, installStatus: nil, anchorReady: false, loadedAnchors: [], garnetAnchorLoaded: false, amfiDisabledByBootArg: true, detail: "legacy")
+        let amfiNoAnchor = AMFIAnchorStatusInfo(servicePresent: false, installStatus: nil, anchorReady: false, loadedAnchors: [], garnetAnchorLoaded: false, amfiDisabledByBootArg: false, detail: "none")
+
+        let pMinAnchor = SecurityPostureInfo.evaluate(sip: sip0003, amfi: amfiAnchorOn, authenticatedRootOutput: "Authenticated Root status: enabled\n")
+        check("3-axis posture: AMFIAnchor + SSV Sealed + 0x0003 Minimal AuxKC",
+              pMinAnchor.amfiState == .enabledViaAMFIAnchor
+              && pMinAnchor.authenticatedRootState == .sealed
+              && pMinAnchor.sipKextFsState == .minimalAuxKC)
+
+        let pLeg = SecurityPostureInfo.evaluate(sip: sip0803, amfi: amfiLegacy, authenticatedRootOutput: "Authenticated Root status: disabled\n")
+        check("3-axis posture: Legacy amfi=0x80 + Unauthenticated Root + 0x0803 Legacy AuxKC",
+              pLeg.amfiState == .disabledViaBootArg
+              && pLeg.authenticatedRootState == .unauthenticated
+              && pLeg.sipKextFsState == .legacyAuxKC)
+
+        let pFull = SecurityPostureInfo.evaluate(sip: sip0000, amfi: amfiAnchorOn, authenticatedRootOutput: "Authenticated Root status: enabled\n")
+        check("3-axis posture: AMFIAnchor + SSV Sealed + 0x0000 Full SIP",
+              pFull.amfiState == .enabledViaAMFIAnchor
+              && pFull.authenticatedRootState == .sealed
+              && pFull.sipKextFsState == .fullSIP)
+
+        let pCustom = SecurityPostureInfo.evaluate(sip: sip0067, amfi: amfiNoAnchor, authenticatedRootOutput: nil)
+        check("3-axis posture: Enabled without anchor + custom SIP mask",
+              pCustom.amfiState == .enabledWithoutAnchor
+              && pCustom.authenticatedRootState == .sealed
+              && pCustom.sipKextFsState == .custom)
+
+        // 3. SystemDiskInstaller.rebuildAuxKC: dry-run, real rebuild, layout-mismatch refusal, symlink refusal, rollback
+        let rebuildRoot = tempRoot.appendingPathComponent("rebuild-aux-sysroot")
+        try fm.createDirectory(at: rebuildRoot, withIntermediateDirectories: true)
+        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.expected25G332UUID) { body, rel in
+            populateValidIOPCIFunc(bytes: &body, textRel: rel, entryHdrOff: 0x3712E)
+        }
+        let fix = try buildSyntheticKCsAndPayload(root: rebuildRoot, iopciData: iopci)
+        let mock = MockCommandRunner()
+        mock.optionsIoreg = "\"csr-active-config\" = <03000000>\n\"boot-args\" = \"-v\""
+        mock.csrutilAuthRootStatus = "Authenticated Root status: enabled\n"
+
+        let foreignPath = "/Library/Extensions/VirtualSMC.kext"
+        try fm.createDirectory(at: rebuildRoot.appendingPathComponent("Library/Extensions/VirtualSMC.kext"), withIntermediateDirectories: true)
+        mock.foreignAuxKexts = [("as.vit9696.VirtualSMC", foreignPath)]
+        try fm.createDirectory(at: rebuildRoot.appendingPathComponent("Library/KernelCollections"), withIntermediateDirectories: true)
+        let origAuxData = Data("preexisting-auxkc-bytes".utf8)
+        let auxFileURL = rebuildRoot.appendingPathComponent("Library/KernelCollections/AuxiliaryKernelExtensions.kc")
+        try origAuxData.write(to: auxFileURL)
+
+        let env = HostEnvironment(sysRoot: rebuildRoot, bootKCPath: "/kcs/BootKernelExtensions.kc", systemKCPath: "/kcs/SystemKernelExtensions.kc", runner: mock, effectiveUID: 501)
+
+        // First install cleanly so /Library/Extensions/Garnet*.kext + layout-fingerprint.json exist
+        _ = try SystemDiskInstaller.install(
+            payloadURL: fix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
+            env: env
+        )
+        let metalMarkerURL = rebuildRoot.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle/marker.txt")
+        try Data("untouched".utf8).write(to: metalMarkerURL)
+
+        // 3a. Dry-run rebuild-aux succeeds and reports verified layout + preserved foreign kext
+        let dryRebuild = try SystemDiskInstaller.rebuildAuxKC(
+            options: RebuildAuxOptions(dryRun: true, allowNonRootSandbox: true),
+            env: env
+        )
+        check("rebuild-aux dry-run passes with matching KC layout and preserves foreign kexts",
+              dryRebuild.dryRun && !dryRebuild.executed
+              && dryRebuild.verifiedShortId != nil
+              && dryRebuild.preservedForeignAuxKexts.count == 1)
+
+        // 3b. Real rebuild-aux executes atomically, backs up previous AuxKC, leaves userspace bundles untouched
+        let realRebuild = try SystemDiskInstaller.rebuildAuxKC(
+            options: RebuildAuxOptions(dryRun: false, allowNonRootSandbox: true),
+            env: env
+        )
+        check("rebuild-aux executes atomically, creates backup, and leaves GarnetMetal.bundle untouched",
+              realRebuild.executed && !realRebuild.dryRun
+              && realRebuild.backupDirectory != nil
+              && fm.fileExists(atPath: metalMarkerURL.path)
+              && realRebuild.preservedForeignAuxKexts.count == 1)
+
+        // 3c. Rollback on kmutil create failure restores previous AuxKC byte-for-byte
+        let preFailAux = try Data(contentsOf: auxFileURL)
+        mock.failKmutilCreate = true
+        var rebuildFailed = false
+        do {
+            _ = try SystemDiskInstaller.rebuildAuxKC(options: RebuildAuxOptions(dryRun: false, allowNonRootSandbox: true), env: env)
+        } catch {
+            rebuildFailed = true
+        }
+        mock.failKmutilCreate = false
+        let postFailAux = try Data(contentsOf: auxFileURL)
+        check("rebuild-aux rolls back AuxKC on kmutil create failure",
+              rebuildFailed && preFailAux == postFailAux)
+
+        // 3d. SIP-blocked refusal under 0x00000000
+        mock.optionsIoreg = "\"csr-active-config\" = <00000000>\n\"boot-args\" = \"-v\""
+        mock.csrutilStatus = "System Integrity Protection status: enabled."
+        var sipRefused = false
+        do {
+            _ = try SystemDiskInstaller.rebuildAuxKC(options: RebuildAuxOptions(dryRun: true, allowNonRootSandbox: true), env: env)
+        } catch {
+            sipRefused = true
+        }
+        mock.optionsIoreg = "\"csr-active-config\" = <03000000>\n\"boot-args\" = \"-v\""
+        mock.csrutilStatus = "System Integrity Protection status: unknown (Custom Configuration).\n\tKext Signing: disabled\n\tFilesystem Protections: disabled"
+        check("rebuild-aux refuses when SIP blocks AuxKC writes (0x00000000)", sipRefused)
+
+        // 3e. Layout-mismatch fail-closed refusal (tamper installed layout-fingerprint.json class size)
+        let installedFP = rebuildRoot.appendingPathComponent("Library/Application Support/Garnet/native/layout-fingerprint.json")
+        let origFPData = try Data(contentsOf: installedFP)
+        var badFP = try JSONDecoder().decode(LayoutFingerprint.self, from: origFPData)
+        if let first = badFP.classes.first {
+            let shifted = FPClassEntry(
+                leaf: first.leaf,
+                parent: first.parent,
+                instanceSize: first.instanceSize + 8,
+                nslots: first.nslots,
+                overrideSlots: first.overrideSlots,
+                inheritedBindings: first.inheritedBindings
+            )
+            var shiftedClasses = badFP.classes
+            shiftedClasses[0] = shifted
+            let tmpFP = LayoutFingerprint(
+                schema: badFP.schema,
+                arch: badFP.arch,
+                expectClasses: badFP.expectClasses,
+                expectSlots: badFP.expectSlots,
+                layoutId: badFP.layoutId,
+                shortId: badFP.shortId,
+                classes: shiftedClasses
+            )
+            let newID = try MachOKCVerifier.canonicalLayoutID(for: tmpFP)
+            badFP = LayoutFingerprint(
+                schema: tmpFP.schema,
+                arch: tmpFP.arch,
+                expectClasses: tmpFP.expectClasses,
+                expectSlots: tmpFP.expectSlots,
+                layoutId: newID,
+                shortId: String(newID.prefix(16)),
+                classes: shiftedClasses
+            )
+            try JSONEncoder().encode(badFP).write(to: installedFP)
+        }
+        var layoutRefused = false
+        do {
+            _ = try SystemDiskInstaller.rebuildAuxKC(options: RebuildAuxOptions(dryRun: true, allowNonRootSandbox: true), env: env)
+        } catch {
+            layoutRefused = true
+        }
+        try origFPData.write(to: installedFP)
+        check("rebuild-aux fails closed on host KC layout mismatch", layoutRefused)
+
+        // 3f. Symlink rejection on /Library/Extensions/Garnet.kext
+        let garnetKextURL = rebuildRoot.appendingPathComponent("Library/Extensions/Garnet.kext")
+        let movedKext = tempRoot.appendingPathComponent("Garnet-real.kext")
+        try fm.moveItem(at: garnetKextURL, to: movedKext)
+        try fm.createSymbolicLink(at: garnetKextURL, withDestinationURL: movedKext)
+        var symRefused = false
+        do {
+            _ = try SystemDiskInstaller.rebuildAuxKC(options: RebuildAuxOptions(dryRun: true, allowNonRootSandbox: true), env: env)
+        } catch {
+            symRefused = true
+        }
+        try fm.removeItem(at: garnetKextURL)
+        try fm.moveItem(at: movedKext, to: garnetKextURL)
+        check("rebuild-aux refuses symbolic link at /Library/Extensions/Garnet.kext", symRefused)
+    }
+
     static func runProcessCommandRunnerTests() {
         // Writing >64 KiB to stderr before stdout deadlocks sequential pipe draining.
         let res = ProcessCommandRunner().run(
@@ -3281,6 +3503,7 @@ struct GarnetCoreTestsRunner {
             try runOpenCoreValidatorTests(tempRoot: tempRoot)
             try runOpenCoreConfigureTests(tempRoot: tempRoot)
             try runDenylistInstallerDiagTests(tempRoot: tempRoot)
+            try runSIP0003AndRebuildAuxTests(tempRoot: tempRoot)
             try runPowerFeatureTests(tempRoot: tempRoot)
             try runDualDisplayTests(tempRoot: tempRoot)
             runWatchdogTests(tempRoot: tempRoot)

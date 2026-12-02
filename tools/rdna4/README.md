@@ -80,7 +80,7 @@ below matches the scripts directly.
   refuses to overwrite mismatched same-name bundles, backs up and retires legacy
   `RDNA4*`/`Navi48*` components (plus retired `com.garnet.native`, `activate-native.sh`, and
   `publish-metal`) after verifying their identities, sets
-  `boot-args` and `csr-active-config` (`AwgAAA==` = 0x803), and keeps both in `NVRAM.Delete`.
+  `boot-args` and `csr-active-config` (`AwAAAA==` = 0x0003, SSV sealed), and keeps both in `NVRAM.Delete`.
   The default `native` profile installs `com.garnet.native-translate`; GPU acceleration comes up
   directly via IOKit without a boot-activation LaunchDaemon. `--vm-load-only` is preflight-only
   in a VM (refuses bare metal); use `garnetctl verify --vm-load-only` for VM load verification.

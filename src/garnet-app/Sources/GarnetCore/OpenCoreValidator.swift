@@ -94,7 +94,80 @@ public enum OpenCoreValidator {
     public static let baselineBackupFilename = "config.plist.garnet-pre-garnet"
     public static let recoverToolFilename = "GarnetRecover.efi"
     public static let recoverToolDisplayName = "Garnet: Safe Boot & Recovery"
-    private static let requiredCSRMask: UInt32 = 0x0803
+    public static let requiredCSRMask: UInt32 = 0x0003
+    public static let unauthenticatedRootCSRBit: UInt32 = 0x0800
+
+    public struct AMFIModeRecommendation: Equatable, Sendable {
+        public let mode: OpenCoreAMFIMode
+        public let reason: String
+
+        public init(mode: OpenCoreAMFIMode, reason: String) {
+            self.mode = mode
+            self.reason = reason
+        }
+    }
+
+    /// Recommend AMFIAnchor mode when the payload is CA-signed (carries GarnetAnchorInjector.kext),
+    /// user-supplied Lilu.kext is present in EFI/OC/Kexts/ (or enabled in config.plist), and
+    /// AMFIAnchor.kext is present either in EFI/OC/Kexts/ or bundled inside the payload.
+    /// Strictly inspects only the user-selected configURL without auto-mounting any ESP.
+    public static func recommendedAMFIMode(
+        configURL: URL?,
+        payloadURL: URL?,
+        trustAnchorEnabled: Bool
+    ) -> AMFIModeRecommendation {
+        let injectorInPayload = payloadURL?.appendingPathComponent("optional/GarnetAnchorInjector.kext")
+        let amfiInPayload = payloadURL?.appendingPathComponent("optional/AMFIAnchor.kext")
+        let hasInjectorInPayload = injectorInPayload.map { isRegularDir(at: $0) } ?? false
+        let hasAmfiInPayload = amfiInPayload.map { isRegularDir(at: $0) } ?? false
+
+        guard trustAnchorEnabled || hasInjectorInPayload else {
+            return AMFIModeRecommendation(
+                mode: .legacy,
+                reason: "Embedded payload is ad-hoc signed; Legacy (amfi=0x80) is required unless rebuilt with a Garnet signing CA."
+            )
+        }
+
+        var hasLilu = false
+        var hasAmfiInEFI = false
+        var hasInjectorInEFI = false
+
+        if let targetURL = configURL, let resolvedConfig = try? resolveConfigURL(from: targetURL) {
+            let kextsDir = resolvedConfig.deletingLastPathComponent().appendingPathComponent("Kexts")
+            hasLilu = isRegularDir(at: kextsDir.appendingPathComponent("Lilu.kext"))
+            hasAmfiInEFI = isRegularDir(at: kextsDir.appendingPathComponent("AMFIAnchor.kext"))
+            hasInjectorInEFI = isRegularDir(at: kextsDir.appendingPathComponent("GarnetAnchorInjector.kext"))
+
+            if !hasLilu,
+               let data = try? Data(contentsOf: resolvedConfig, options: .mappedIfSafe),
+               let root = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+               let kernelAdd = (root["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]] {
+                hasLilu = kernelAdd.contains { entry in
+                    let base = (((entry["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
+                    return base == "Lilu.kext" && ((entry["Enabled"] as? Bool) ?? false)
+                }
+            }
+        }
+
+        if hasLilu && (hasAmfiInPayload || hasAmfiInEFI) && (hasInjectorInPayload || hasInjectorInEFI) {
+            return AMFIModeRecommendation(
+                mode: .anchor,
+                reason: "CA-signed payload and Lilu.kext detected: AMFIAnchor (AMFI Enabled) is selected by default without amfi=0x80."
+            )
+        }
+
+        if configURL == nil {
+            return AMFIModeRecommendation(
+                mode: .legacy,
+                reason: "Mount or select your EFI/OC/config.plist containing Lilu.kext to auto-select AMFIAnchor (AMFI Enabled); otherwise Legacy (amfi=0x80) fallback is used."
+            )
+        }
+
+        return AMFIModeRecommendation(
+            mode: .legacy,
+            reason: "Lilu.kext (or AMFIAnchor.kext) not found in the selected EFI/OC/Kexts/; using Legacy (amfi=0x80) fallback. Place Lilu.kext in EFI/OC/Kexts/ to unlock AMFIAnchor."
+        )
+    }
 
     private static func decodeCSRConfig(_ data: Data?) -> UInt32? {
         guard let data, data.count == 4 else { return nil }
@@ -769,19 +842,27 @@ public enum OpenCoreValidator {
             }
         }
 
-        // csr-active-config must have bits 0x0803 set (LE <03080000>); preserve any extra user SIP bits.
+        // csr-active-config must have bits 0x0003 set (LE <03000000>, SSV sealed); preserve any extra user SIP bits.
         if let csrVal = decodeCSRConfig(nvramAdd["csr-active-config"] as? Data),
            (csrVal & requiredCSRMask) == requiredCSRMask {
+            let ssvLabel = (csrVal & unauthenticatedRootCSRBit) == 0 ? "SSV sealed" : "SSV unauthenticated"
             findings.append(OpenCoreFinding(
                 severity: .pass,
                 keyPath: "NVRAM.Add.\(nvramBootGUID).csr-active-config",
-                message: String(format: "csr-active-config = 0x%04X (includes required 0x0803 bits)", csrVal)
+                message: String(format: "csr-active-config = 0x%04X (includes required 0x0003 bits; %@)", csrVal, ssvLabel)
             ))
+            if (csrVal & unauthenticatedRootCSRBit) != 0 {
+                findings.append(OpenCoreFinding(
+                    severity: .info,
+                    keyPath: "NVRAM.Add.\(nvramBootGUID).csr-active-config[ssv]",
+                    message: "Bit 0x0800 (CSR_ALLOW_UNAUTHENTICATED_ROOT) is no longer required by Garnet; clearing it to <03000000> (0x0003) restores sealed Authenticated Root (SSV)."
+                ))
+            }
         } else {
             findings.append(OpenCoreFinding(
                 severity: .error,
                 keyPath: "NVRAM.Add.\(nvramBootGUID).csr-active-config",
-                message: "csr-active-config must be 4-byte Data with bits 0x0803 set (e.g. <03080000>)"
+                message: "csr-active-config must be 4-byte Data with bits 0x0003 set (e.g. <03000000> for SSV-sealed AuxKC)"
             ))
         }
 
@@ -931,7 +1012,8 @@ public enum OpenCoreValidator {
         mode: OpenCoreMode,
         amfiMode: OpenCoreAMFIMode? = nil,
         payloadURL: URL?,
-        powerOptions: PowerFeatureOptions = PowerFeatureOptions()
+        powerOptions: PowerFeatureOptions = PowerFeatureOptions(),
+        sealSSV: Bool = false
     ) throws -> OpenCoreConfigureResult {
         let fm = FileManager.default
         let configURL = try resolveConfigURL(from: targetURL)
@@ -1036,7 +1118,7 @@ public enum OpenCoreValidator {
 
         applyKernelSettings(to: &root, mode: mode, amfiMode: resolvedAmfiMode)
         applyQuirks(to: &root, mode: mode)
-        applySecurityAndNVRAM(to: &root, mode: mode, amfiMode: resolvedAmfiMode, powerOptions: powerOptions)
+        applySecurityAndNVRAM(to: &root, mode: mode, amfiMode: resolvedAmfiMode, powerOptions: powerOptions, sealSSV: sealSSV)
 
         let newData = try PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)
         try newData.write(to: configURL, options: .atomic)
@@ -1462,14 +1544,19 @@ public enum OpenCoreValidator {
         to root: inout [String: Any],
         mode: OpenCoreMode,
         amfiMode: OpenCoreAMFIMode,
-        powerOptions: PowerFeatureOptions = PowerFeatureOptions()
+        powerOptions: PowerFeatureOptions = PowerFeatureOptions(),
+        sealSSV: Bool = false
     ) {
         var nvram = (root["NVRAM"] as? [String: Any]) ?? [:]
         var nvramAdd = (nvram["Add"] as? [String: Any]) ?? [:]
         var bootDict = (nvramAdd[nvramBootGUID] as? [String: Any]) ?? [:]
 
         let existingCSR = decodeCSRConfig(bootDict["csr-active-config"] as? Data) ?? 0
-        bootDict["csr-active-config"] = encodeCSRConfig(existingCSR | requiredCSRMask)
+        var updatedCSR = existingCSR | requiredCSRMask
+        if sealSSV {
+            updatedCSR &= ~unauthenticatedRootCSRBit
+        }
+        bootDict["csr-active-config"] = encodeCSRConfig(updatedCSR)
         let existingArgs = (bootDict["boot-args"] as? String) ?? ""
         bootDict["boot-args"] = updatedBootArgs(from: existingArgs, mode: mode, amfiMode: amfiMode, powerOptions: powerOptions)
         nvramAdd[nvramBootGUID] = bootDict
@@ -1547,7 +1634,7 @@ public enum OpenCoreValidator {
                `UEFI -> Quirks -> ResizeGpuBars` = -1
                `Kernel -> Quirks -> IncreasePciBarSize` = False
             5. `NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`:
-               csr-active-config = <03080000>  (0x0803)
+               csr-active-config = <03000000>  (0x0003, SSV sealed)
                boot-args = -v keepsyms=1\(amfiArg)
                (No Garnet boot-args required; DO NOT include npci=0x2000 or -radvesa)
             6. `NVRAM -> Delete -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`: add `boot-args` and `csr-active-config`.
@@ -1562,7 +1649,7 @@ public enum OpenCoreValidator {
                `UEFI -> Quirks -> ResizeGpuBars` = -1 (leave untouched to preserve Windows/Linux ReBAR)
                `Kernel -> Quirks -> IncreasePciBarSize` = False
             4. `NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`:
-               csr-active-config = <03080000>  (0x0803, or bitwise-OR 0x0803 with existing SIP bits)
+               csr-active-config = <03000000>  (0x0003, SSV sealed, or bitwise-OR 0x0003 with existing SIP bits)
                boot-args = -v keepsyms=1\(amfiArg)
                (No Garnet boot-args required; DO NOT include garnet-full-bar=1 or -radvesa; only add npci=0x2000 if BIOS Above 4G Decoding is unavailable)
             5. `NVRAM -> Delete -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`: add `boot-args` and `csr-active-config`.

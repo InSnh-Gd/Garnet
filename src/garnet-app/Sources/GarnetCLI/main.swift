@@ -40,6 +40,8 @@ struct GarnetCLI {
                 return try cmdDualDisplay(rest)
             case "install":
                 return try cmdInstall(rest)
+            case "rebuild-aux":
+                return try cmdRebuildAux(rest)
             case "uninstall":
                 return try cmdUninstall(rest)
             case "status":
@@ -227,7 +229,7 @@ struct GarnetCLI {
     }
 
     private static func cmdConfigureOC(_ args: [String]) throws -> Int32 {
-        let parsed = try parse(args, valueFlags: ["--config", "--mode", "--amfi", "--payload"], boolFlags: ["--json"])
+        let parsed = try parse(args, valueFlags: ["--config", "--mode", "--amfi", "--payload"], boolFlags: ["--seal-ssv", "--json"])
         guard let targetPath = parsed.options["--config"] ?? parsed.positional.first else {
             throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "configure-oc requires --config <EFI-or-config.plist>"])
         }
@@ -250,7 +252,8 @@ struct GarnetCLI {
             targetURL: URL(fileURLWithPath: targetPath),
             mode: mode,
             amfiMode: amfiMode,
-            payloadURL: payloadURL
+            payloadURL: payloadURL,
+            sealSSV: parsed.flags.contains("--seal-ssv")
         )
         if parsed.flags.contains("--json") {
             try emitJSON(result)
@@ -400,6 +403,33 @@ struct GarnetCLI {
         return 0
     }
 
+    private static func cmdRebuildAux(_ args: [String]) throws -> Int32 {
+        let parsed = try parse(
+            args,
+            valueFlags: ["--sysroot"],
+            boolFlags: ["--dry-run", "--json", "--allow-nonroot-sandbox"]
+        )
+        let env = buildEnv(sysRoot: parsed.options["--sysroot"])
+        let allowSandbox = try resolveAllowNonRootSandbox(parsed.flags.contains("--allow-nonroot-sandbox"), env: env)
+        let opts = RebuildAuxOptions(
+            dryRun: parsed.flags.contains("--dry-run"),
+            allowNonRootSandbox: allowSandbox
+        )
+        let res = try SystemDiskInstaller.rebuildAuxKC(options: opts, env: env)
+        if parsed.flags.contains("--json") {
+            try emitJSON(res)
+        } else {
+            print(res.message)
+            for line in res.diagnostics {
+                print("  - \(line)")
+            }
+            if let bak = res.backupDirectory {
+                print("  Backup: \(bak)")
+            }
+        }
+        return 0
+    }
+
     private static func cmdUninstall(_ args: [String]) throws -> Int32 {
         let parsed = try parse(
             args,
@@ -467,6 +497,7 @@ struct GarnetCLI {
                 amfiSummary = "Not configured"
             }
             print("AMFI Trust Mode: \(amfiSummary)")
+            print("Security Posture: \(rep.securityPosture.summary)")
             print("Watchdog: \(rep.bootWatchdog.summary)")
             if let notice = rep.recoveryCompleteNotice {
                 print("Recovery Notice: \(notice.replacingOccurrences(of: "\n", with: " | "))")
@@ -832,12 +863,14 @@ struct GarnetCLI {
         Usage: garnetctl <command> [options]
           preflight [--payload <dir>] [--sysroot <dir>] [--json]
           validate-oc --config <config.plist> [--mode full|small] [--amfi anchor|legacy] [--json]
-          configure-oc --config <EFI-or-config.plist> [--mode full|small] [--amfi anchor|legacy] [--payload <dir>] [--json]
+          configure-oc --config <EFI-or-config.plist> [--mode full|small] [--amfi anchor|legacy] [--seal-ssv] [--payload <dir>] [--json]
           restore-oc --config <EFI-or-config.plist> [--backup <path>] [--strip-only] [--json]
           dual-display <status|enable|disable> [--config <EFI-or-config.plist>] [--json]
             One-click experimental automatic DP + HDMI dual display toggle (garnet-dual-display=1, reboot required).
           install [--payload <dir>] [--with-vulkan] [--experimental-navi48] [--dry-run] [--json]
             Use --experimental-navi48 to install on PCI 1002:7550 / 1002:7551.
+          rebuild-aux [--dry-run] [--sysroot <dir>] [--json]
+            Re-verify installed kexts & host KC layout and atomically rebuild AuxiliaryKernelExtensions.kc after macOS point updates.
           uninstall [--remove-denylist] [--dry-run] [--json]
           status [--json]
           verify [--vm-load-only] [--sysroot <dir>] [--json]

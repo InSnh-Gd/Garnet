@@ -104,11 +104,27 @@ struct OpenCoreAssistantView: View {
                     }
                     .pickerStyle(.segmented)
 
-                    Picker("AMFI Mode", selection: $model.selectedAMFIMode) {
+                    Picker("AMFI Mode", selection: Binding(
+                        get: { model.selectedAMFIMode },
+                        set: { newValue in
+                            model.selectedAMFIMode = newValue
+                            model.markAMFIModeEditedByUser()
+                        }
+                    )) {
                         Text(OpenCoreAMFIMode.anchor.displayName).tag(OpenCoreAMFIMode.anchor)
                         Text(OpenCoreAMFIMode.legacy.displayName).tag(OpenCoreAMFIMode.legacy)
                     }
                     .pickerStyle(.segmented)
+
+                    if !model.amfiRecommendationNote.isEmpty {
+                        Text(model.amfiRecommendationNote)
+                            .font(.caption2)
+                            .foregroundColor(model.selectedAMFIMode == .anchor ? .green : .secondary)
+                    }
+
+                    Text("3-Axis Security Posture: SSV Sealed (0x0003 clears 0x0800) / \(model.selectedAMFIMode == .anchor ? "AMFI Enabled (AMFIAnchor)" : "AMFI Disabled (amfi=0x80)") / SecureBootModel Preserved.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
 
                     HStack(spacing: 10) {
                         Button {

@@ -413,7 +413,7 @@ elif mode == "installed":
     assert "amfi=0x80" in tokens, tokens
     for forbidden in ("garnet", "navi48", "rdna4"):
         assert not any(token.startswith(forbidden) for token in tokens), (forbidden, tokens)
-    assert config["NVRAM"]["Add"][guid]["csr-active-config"] == b"\x03\x08\x00\x00"
+    assert config["NVRAM"]["Add"][guid]["csr-active-config"] == b"\x03\x00\x00\x00"
     assert {"boot-args", "csr-active-config"} <= set(config["NVRAM"]["Delete"][guid])
     for rel in installed_paths:
         assert (root / rel).exists(), ("missing installed path", rel)

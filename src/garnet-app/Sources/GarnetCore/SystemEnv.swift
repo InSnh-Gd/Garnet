@@ -141,8 +141,163 @@ public struct SIPStatusInfo: Codable, Equatable, Sendable {
     public let kextSigningDisabled: Bool
     public let fsProtectionsDisabled: Bool
     public let readyForAuxKC: Bool
+    public let authenticatedRootSealed: Bool?
     public let bootArgs: String?
     public let detail: String
+
+    public init(
+        csrActiveConfigHex: String?,
+        csrValue: UInt32?,
+        kextSigningDisabled: Bool,
+        fsProtectionsDisabled: Bool,
+        readyForAuxKC: Bool,
+        authenticatedRootSealed: Bool? = nil,
+        bootArgs: String?,
+        detail: String
+    ) {
+        self.csrActiveConfigHex = csrActiveConfigHex
+        self.csrValue = csrValue
+        self.kextSigningDisabled = kextSigningDisabled
+        self.fsProtectionsDisabled = fsProtectionsDisabled
+        self.readyForAuxKC = readyForAuxKC
+        self.authenticatedRootSealed = authenticatedRootSealed
+        self.bootArgs = bootArgs
+        self.detail = detail
+    }
+}
+
+public enum AMFISecurityState: String, Codable, Equatable, Sendable {
+    case enabledViaAMFIAnchor = "enabled-via-amfianchor"
+    case disabledViaBootArg = "disabled-via-boot-arg"
+    case enabledWithoutAnchor = "enabled-without-anchor"
+
+    public var displayName: String {
+        switch self {
+        case .enabledViaAMFIAnchor: return "Enabled (AMFIAnchor)"
+        case .disabledViaBootArg: return "Disabled (amfi=0x80)"
+        case .enabledWithoutAnchor: return "Enabled (No Anchor)"
+        }
+    }
+}
+
+public enum AuthenticatedRootState: String, Codable, Equatable, Sendable {
+    case sealed = "sealed"
+    case unauthenticated = "unauthenticated"
+    case unknown = "unknown"
+
+    public var displayName: String {
+        switch self {
+        case .sealed: return "Sealed (SSV Enabled)"
+        case .unauthenticated: return "Unauthenticated (0x0800 set)"
+        case .unknown: return "Unknown"
+        }
+    }
+}
+
+public enum SIPKextFsState: String, Codable, Equatable, Sendable {
+    case fullSIP = "full-sip"
+    case minimalAuxKC = "minimal-auxkc"
+    case legacyAuxKC = "legacy-auxkc"
+    case custom = "custom"
+    case unknown = "unknown"
+
+    public func displayName(csrHex: String?) -> String {
+        switch self {
+        case .fullSIP: return "0x0000 Full SIP"
+        case .minimalAuxKC: return "0x0003 Minimal AuxKC"
+        case .legacyAuxKC: return "0x0803 Legacy AuxKC"
+        case .custom: return "\(csrHex ?? "custom") Custom SIP"
+        case .unknown: return "Unknown"
+        }
+    }
+}
+
+public struct SecurityPostureInfo: Codable, Equatable, Sendable {
+    public let amfiState: AMFISecurityState
+    public let authenticatedRootState: AuthenticatedRootState
+    public let sipKextFsState: SIPKextFsState
+    public let csrActiveConfigHex: String?
+    public let csrValue: UInt32?
+    public let summary: String
+
+    public init(
+        amfiState: AMFISecurityState,
+        authenticatedRootState: AuthenticatedRootState,
+        sipKextFsState: SIPKextFsState,
+        csrActiveConfigHex: String?,
+        csrValue: UInt32?,
+        summary: String
+    ) {
+        self.amfiState = amfiState
+        self.authenticatedRootState = authenticatedRootState
+        self.sipKextFsState = sipKextFsState
+        self.csrActiveConfigHex = csrActiveConfigHex
+        self.csrValue = csrValue
+        self.summary = summary
+    }
+
+    public static func parseAuthenticatedRootOutput(_ stdout: String?) -> AuthenticatedRootState {
+        guard let stdout else { return .unknown }
+        let lower = stdout.lowercased()
+        if lower.contains("authenticated root status: enabled") {
+            return .sealed
+        }
+        if lower.contains("authenticated root status: disabled") {
+            return .unauthenticated
+        }
+        return .unknown
+    }
+
+    public static func evaluate(
+        sip: SIPStatusInfo,
+        amfi: AMFIAnchorStatusInfo,
+        authenticatedRootOutput: String? = nil
+    ) -> SecurityPostureInfo {
+        let amfiState: AMFISecurityState
+        if amfi.garnetAnchorLoaded {
+            amfiState = .enabledViaAMFIAnchor
+        } else if amfi.amfiDisabledByBootArg {
+            amfiState = .disabledViaBootArg
+        } else {
+            amfiState = .enabledWithoutAnchor
+        }
+
+        let parsedAR = parseAuthenticatedRootOutput(authenticatedRootOutput)
+        let authRootState: AuthenticatedRootState
+        if parsedAR != .unknown {
+            authRootState = parsedAR
+        } else if let sealed = sip.authenticatedRootSealed {
+            authRootState = sealed ? .sealed : .unauthenticated
+        } else if let val = sip.csrValue {
+            authRootState = ((val & 0x0800) == 0) ? .sealed : .unauthenticated
+        } else {
+            authRootState = .unknown
+        }
+
+        let sipState: SIPKextFsState
+        if let val = sip.csrValue {
+            switch val {
+            case 0x0000: sipState = .fullSIP
+            case 0x0003: sipState = .minimalAuxKC
+            case 0x0803: sipState = .legacyAuxKC
+            default: sipState = .custom
+            }
+        } else if sip.readyForAuxKC {
+            sipState = .custom
+        } else {
+            sipState = .unknown
+        }
+
+        let summary = "AMFI: \(amfiState.displayName) | Authenticated Root (SSV): \(authRootState.displayName) | SIP: \(sipState.displayName(csrHex: sip.csrActiveConfigHex))"
+        return SecurityPostureInfo(
+            amfiState: amfiState,
+            authenticatedRootState: authRootState,
+            sipKextFsState: sipState,
+            csrActiveConfigHex: sip.csrActiveConfigHex,
+            csrValue: sip.csrValue,
+            summary: summary
+        )
+    }
 }
 
 public struct AMFIAnchorStatusInfo: Codable, Equatable, Sendable {
@@ -364,11 +519,23 @@ public struct HostEnvironment: Sendable {
         let kextOff = kextOffByUtil || csrBitsOk
         let fsOff = fsOffByUtil || csrBitsOk
         let ready = kextOff && fsOff
+        let authRootOut = runner.run("/usr/bin/csrutil", ["authenticated-root", "status"]).stdout
+        let parsedAR = SecurityPostureInfo.parseAuthenticatedRootOutput(authRootOut)
+        let authRootSealed: Bool?
+        switch parsedAR {
+        case .sealed:
+            authRootSealed = true
+        case .unauthenticated:
+            authRootSealed = false
+        case .unknown:
+            authRootSealed = csrVal.map { ($0 & 0x0800) == 0 }
+        }
         let detail: String
         if ready {
-            detail = "Kext Signing & Filesystem Protections disabled (csr-active-config \(csrHex ?? "custom"))"
+            let ssvNote = authRootSealed.map { $0 ? ", SSV sealed" : ", SSV unauthenticated" } ?? ""
+            detail = "Kext Signing & Filesystem Protections disabled (csr-active-config \(csrHex ?? "custom")\(ssvNote))"
         } else {
-            detail = "SIP blocks /Library/Extensions & AuxKC rebuild (need OpenCore csr-active-config = 03080000)"
+            detail = "SIP blocks /Library/Extensions & AuxKC rebuild (need OpenCore csr-active-config = 03000000)"
         }
         return SIPStatusInfo(
             csrActiveConfigHex: csrHex,
@@ -376,8 +543,23 @@ public struct HostEnvironment: Sendable {
             kextSigningDisabled: kextOff,
             fsProtectionsDisabled: fsOff,
             readyForAuxKC: ready,
+            authenticatedRootSealed: authRootSealed,
             bootArgs: bootArgs,
             detail: detail
+        )
+    }
+
+    public func readSecurityPosture(
+        sip: SIPStatusInfo? = nil,
+        amfi: AMFIAnchorStatusInfo? = nil
+    ) -> SecurityPostureInfo {
+        let effectiveSIP = sip ?? readSIPStatus()
+        let effectiveAMFI = amfi ?? readAMFIAnchorStatus(bootArgs: effectiveSIP.bootArgs)
+        let authRootOut = runner.run("/usr/bin/csrutil", ["authenticated-root", "status"]).stdout
+        return SecurityPostureInfo.evaluate(
+            sip: effectiveSIP,
+            amfi: effectiveAMFI,
+            authenticatedRootOutput: authRootOut
         )
     }
 

@@ -208,6 +208,8 @@ final class GarnetAppModel: ObservableObject {
 
     @Published var selectedOCMode: OpenCoreMode = .full
     @Published var selectedAMFIMode: OpenCoreAMFIMode = .legacy
+    @Published var amfiRecommendationNote: String = ""
+    private var amfiModeEditedByUser: Bool = false
     @Published var efiPartitions: [EFIPartitionInfo] = []
     @Published var selectedEFIDeviceID: String = ""
     @Published var isMountingEFI: Bool = false
@@ -301,7 +303,7 @@ final class GarnetAppModel: ObservableObject {
                 self.selectedOCMode = (pf.barRecommendation == .fullBar) ? .full : .modeSmall
             }
             if let v = snap.vInfo {
-                self.selectedAMFIMode = v.trustAnchorEnabled ? .anchor : .legacy
+                self.updateRecommendedAMFIMode(configURL: self.activeOpenCoreConfigURL, trustAnchorEnabled: v.trustAnchorEnabled)
             }
             if !self.powerOptionsEditedByUser && !self.powerOptionsInitializedFromConfig,
                let bootArgs = snap.st.bootArgs {
@@ -338,6 +340,7 @@ final class GarnetAppModel: ObservableObject {
                    ?? parts.first(where: { $0.openCoreConfigPath != nil })?.openCoreConfigPath {
                 let cfgURL = URL(fileURLWithPath: detected)
                 self.activeOpenCoreConfigURL = cfgURL
+                self.updateRecommendedAMFIMode(configURL: cfgURL, trustAnchorEnabled: self.verifiedPayload?.trustAnchorEnabled ?? false)
                 if !self.powerOptionsEditedByUser {
                     if let opts = try? OpenCoreValidator.readPowerOptions(configURL: cfgURL) {
                         self.powerOptions = opts
@@ -397,6 +400,7 @@ final class GarnetAppModel: ObservableObject {
                 if let ocPath = mounted.openCoreConfigPath {
                     let cfgURL = URL(fileURLWithPath: ocPath)
                     self.activeOpenCoreConfigURL = cfgURL
+                    self.updateRecommendedAMFIMode(configURL: cfgURL, trustAnchorEnabled: self.verifiedPayload?.trustAnchorEnabled ?? false)
                     if !self.powerOptionsEditedByUser {
                         if let opts = try? OpenCoreValidator.readPowerOptions(configURL: cfgURL) {
                             self.powerOptions = opts
@@ -445,6 +449,28 @@ final class GarnetAppModel: ObservableObject {
         if removeDenylistOnUninstall { args.append("--remove-denylist") }
         if dryRun { args.append("--dry-run") }
         runCLI(args: args, requiresAdmin: !dryRun, title: dryRun ? "Uninstall Dry-Run" : "Uninstall Driver")
+    }
+
+    func runRebuildAux(dryRun: Bool) {
+        var args = ["rebuild-aux"]
+        if dryRun { args.append("--dry-run") }
+        runCLI(args: args, requiresAdmin: !dryRun, title: dryRun ? "Rebuild AuxKC Dry-Run" : "Rebuild AuxKC")
+    }
+
+    func markAMFIModeEditedByUser() {
+        amfiModeEditedByUser = true
+    }
+
+    func updateRecommendedAMFIMode(configURL: URL?, trustAnchorEnabled: Bool) {
+        let rec = OpenCoreValidator.recommendedAMFIMode(
+            configURL: configURL,
+            payloadURL: payloadURL,
+            trustAnchorEnabled: trustAnchorEnabled
+        )
+        amfiRecommendationNote = rec.reason
+        if !amfiModeEditedByUser {
+            selectedAMFIMode = rec.mode
+        }
     }
 
     func addDenylistApp(at appURL: URL) {

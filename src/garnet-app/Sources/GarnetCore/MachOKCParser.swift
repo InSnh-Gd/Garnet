@@ -539,6 +539,141 @@ public enum MachOKCVerifier {
             observations: bestObservations
         )
     }
+
+    /// Verify a single installed `layout-fingerprint.json` against the host's live BootKC and SystemKC.
+    /// Used by `garnetctl rebuild-aux` after macOS 26.x point updates to fail closed if Apple shifted
+    /// IOAcceleratorFamily2 or IOFramebuffer vtables/sizes.
+    public static func verifyInstalledLayout(
+        fingerprintURL: URL,
+        bootKCPath: String,
+        systemKCPath: String
+    ) throws -> LayoutMatchResult {
+        let fpData = try Data(contentsOf: fingerprintURL)
+        let fp = try JSONDecoder().decode(LayoutFingerprint.self, from: fpData)
+        guard fp.schema == "garnet-layout-fingerprint-v1",
+              (fp.expectClasses == 13 || fp.expectClasses == 14),
+              fp.classes.count == fp.expectClasses,
+              fp.expectSlots > 0,
+              fp.classes.allSatisfy({ $0.nslots > 0 }),
+              fp.classes.reduce(0, { $0 + $1.nslots }) == fp.expectSlots else {
+            return LayoutMatchResult(
+                matched: false,
+                matchedLayoutId: nil,
+                matchedShortId: nil,
+                matchedVariantRelPath: nil,
+                summary: "Installed layout-fingerprint.json failed schema validation",
+                observations: []
+            )
+        }
+        let computed = try canonicalLayoutID(for: fp)
+        guard computed == fp.layoutId else {
+            return LayoutMatchResult(
+                matched: false,
+                matchedLayoutId: nil,
+                matchedShortId: nil,
+                matchedVariantRelPath: nil,
+                summary: "Installed layout-fingerprint.json layoutId hash mismatch",
+                observations: []
+            )
+        }
+
+        let bootKC = try StreamingKCImage(path: bootKCPath)
+        try bootKC.ensureSymtabsLoaded()
+        let bootChainedBase = bootKC.chainedFixupBase
+        let systemKC = try StreamingKCImage(path: systemKCPath)
+        try systemKC.ensureSymtabsLoaded()
+
+        let pureVA = bootKC.symbolAddress("___cxa_pure_virtual")
+        var observations: [LocalClassObservation] = []
+        var layoutOk = true
+
+        for clsSpec in fp.classes {
+            let actualSize = extractClassInstanceSize(parent: clsSpec.parent, systemKC: systemKC, bootKC: bootKC)
+            if actualSize != clsSpec.instanceSize {
+                layoutOk = false
+            }
+            let vtName = "__ZTV\(mangleClass(clsSpec.parent))"
+            guard let vtVA = systemKC.symbolAddress(vtName) else {
+                layoutOk = false
+                observations.append(LocalClassObservation(
+                    leaf: clsSpec.leaf, parent: clsSpec.parent,
+                    expectedSize: clsSpec.instanceSize, actualSize: actualSize,
+                    expectedSlots: clsSpec.nslots, actualSlots: nil,
+                    mismatchedSlots: ["missing vtable \(vtName)"]
+                ))
+                continue
+            }
+            let endVA = systemKC.nextSymbolAddress(after: vtVA) ?? (vtVA + UInt64(clsSpec.nslots * 8 + 64))
+            let maxPossible = Int((endVA > vtVA + 16 ? (endVA - vtVA - 16) / 8 : 0))
+            var actualSlots = 0
+            if maxPossible > 0, let rawTable = systemKC.readBytes(atVMAddr: vtVA + 16, count: maxPossible * 8) {
+                while actualSlots < maxPossible {
+                    if rawTable.leUInt64(actualSlots * 8) == 0 { break }
+                    actualSlots += 1
+                }
+                if actualSlots != clsSpec.nslots { layoutOk = false }
+
+                var badSlots: [String] = []
+                for binding in clsSpec.inheritedBindings {
+                    if binding.slot >= actualSlots {
+                        layoutOk = false
+                        badSlots.append("slot \(binding.slot) out of range (\(actualSlots))")
+                        continue
+                    }
+                    let rawSlot = rawTable.leUInt64(binding.slot * 8)
+                    let (lvl, targetVA) = decodeChainedFixup(rawSlot, bootKernelBase: bootChainedBase)
+                    if lvl == 0 && pureVA != nil && targetVA == pureVA {
+                        layoutOk = false
+                        badSlots.append("slot \(binding.slot) unexpectedly pure virtual")
+                        continue
+                    }
+                    let targetSyms = (lvl == 0 ? bootKC : systemKC).symbols(at: targetVA)
+                    let expectedSet = Set(binding.syms)
+                    if expectedSet.isDisjoint(with: targetSyms) {
+                        layoutOk = false
+                        if badSlots.count < 8 {
+                            let got = targetSyms.isEmpty ? [String(format: "@%#llx", targetVA)] : targetSyms
+                            badSlots.append("slot \(binding.slot): want \(binding.syms.first ?? "?") got \(got.joined(separator: ","))")
+                        }
+                    }
+                }
+                observations.append(LocalClassObservation(
+                    leaf: clsSpec.leaf, parent: clsSpec.parent,
+                    expectedSize: clsSpec.instanceSize, actualSize: actualSize,
+                    expectedSlots: clsSpec.nslots, actualSlots: actualSlots,
+                    mismatchedSlots: badSlots
+                ))
+            } else {
+                layoutOk = false
+                observations.append(LocalClassObservation(
+                    leaf: clsSpec.leaf, parent: clsSpec.parent,
+                    expectedSize: clsSpec.instanceSize, actualSize: actualSize,
+                    expectedSlots: clsSpec.nslots, actualSlots: nil,
+                    mismatchedSlots: ["unreadable vtable memory"]
+                ))
+            }
+        }
+
+        if layoutOk {
+            return LayoutMatchResult(
+                matched: true,
+                matchedLayoutId: fp.layoutId,
+                matchedShortId: fp.shortId,
+                matchedVariantRelPath: nil,
+                summary: "Installed layout \(fp.shortId) matches current host KernelCollection (\(fp.expectClasses) classes / \(fp.expectSlots) slots)",
+                observations: observations
+            )
+        }
+        let badCount = observations.filter { $0.actualSize != $0.expectedSize || $0.actualSlots != $0.expectedSlots || !$0.mismatchedSlots.isEmpty }.count
+        return LayoutMatchResult(
+            matched: false,
+            matchedLayoutId: fp.layoutId,
+            matchedShortId: fp.shortId,
+            matchedVariantRelPath: nil,
+            summary: "Installed layout \(fp.shortId) mismatch: \(badCount) class(es) shifted in host KernelCollection",
+            observations: observations
+        )
+    }
 }
 
 public extension Data {

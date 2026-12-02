@@ -299,6 +299,7 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let amfiAnchorReady: Bool
     public let garnetAnchorLoaded: Bool
     public let amfiDisabledByBootArg: Bool
+    public let securityPosture: SecurityPostureInfo
     public let recoveryCompleteNotice: String?
     public let powerFeatures: PowerFeatureStatus
     public let dualDisplay: DualDisplayStatus
@@ -494,6 +495,7 @@ public enum DiagnosticsManager {
         let denyCount = (try? DenylistManager.load(env: env).count) ?? 0
         let amfiStatus = env.readAMFIAnchorStatus(bootArgs: sip.bootArgs)
         let amfiAnchorKextLoaded = tokens.contains("org.b00t0x.AMFIAnchor") || amfiStatus.servicePresent
+        let securityPosture = env.readSecurityPosture(sip: sip, amfi: amfiStatus)
 
         var recoveryNotice: String?
         let recURL = env.url(forSystemPath: GarnetPaths.recoveryCompletePath)
@@ -567,6 +569,7 @@ public enum DiagnosticsManager {
             amfiAnchorReady: amfiStatus.anchorReady,
             garnetAnchorLoaded: amfiStatus.garnetAnchorLoaded,
             amfiDisabledByBootArg: amfiStatus.amfiDisabledByBootArg,
+            securityPosture: securityPosture,
             recoveryCompleteNotice: recoveryNotice,
             powerFeatures: powerStatus,
             dualDisplay: DualDisplayStatus(

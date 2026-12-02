@@ -157,7 +157,7 @@ old_args=$($buddy -c "Print :NVRAM:Add:$guid:boot-args" "$next" 2>/dev/null) || 
 args=$(profile_args "$old_args" "$profile")
 $buddy -c "Set :NVRAM:Add:$guid:boot-args $args" "$next"
 $buddy -c "Delete :NVRAM:Add:$guid:csr-active-config" "$next" 2>/dev/null || :
-plutil -insert "NVRAM.Add.$guid.csr-active-config" -data AwgAAA== "$next"
+plutil -insert "NVRAM.Add.$guid.csr-active-config" -data AwAAAA== "$next"
 $buddy -c 'Print :NVRAM:Delete' "$next" >/dev/null 2>&1 || $buddy -c 'Add :NVRAM:Delete dict' "$next"
 $buddy -c "Print :NVRAM:Delete:$guid" "$next" >/dev/null 2>&1 || $buddy -c "Add :NVRAM:Delete:$guid array" "$next"
 for key in boot-args csr-active-config; do

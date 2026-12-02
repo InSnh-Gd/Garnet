@@ -202,7 +202,7 @@ struct InstallView: View {
             Label("SIP Setup Required Before AuxKC Install", systemImage: "lock.shield")
                 .fontWeight(.semibold)
                 .foregroundColor(.orange)
-            Text("In OpenCore config.plist set NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82 -> csr-active-config = <03080000> (0x0803), add csr-active-config to NVRAM -> Delete, then reboot and re-open Garnet.app.")
+            Text("In OpenCore config.plist set NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82 -> csr-active-config = <03000000> (0x0003, SSV sealed), add csr-active-config to NVRAM -> Delete, then reboot and re-open Garnet.app.")
                 .font(.caption)
         }
         .padding(8)

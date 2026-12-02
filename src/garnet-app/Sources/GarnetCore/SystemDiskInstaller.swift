@@ -75,6 +75,31 @@ public struct UninstallPlanResult: Codable, Equatable, Sendable {
     public let message: String
 }
 
+public struct RebuildAuxOptions: Sendable {
+    public let dryRun: Bool
+    public let allowNonRootSandbox: Bool
+
+    public init(
+        dryRun: Bool = false,
+        allowNonRootSandbox: Bool = false
+    ) {
+        self.dryRun = dryRun
+        self.allowNonRootSandbox = allowNonRootSandbox
+    }
+}
+
+public struct RebuildAuxResult: Codable, Equatable, Sendable {
+    public let executed: Bool
+    public let dryRun: Bool
+    public let verifiedLayoutId: String?
+    public let verifiedShortId: String?
+    public let preservedForeignAuxKexts: [AuxKCForeignKext]
+    public let backupDirectory: String?
+    public let auxKCPath: String
+    public let diagnostics: [String]
+    public let message: String
+}
+
 public enum SystemInstallError: Error, CustomStringConvertible {
     case preflightFailed(String)
     case payloadInvalid(String)
@@ -869,6 +894,201 @@ public enum SystemDiskInstaller {
             auxKCRemoved: auxRemoved,
             backupDirectory: backupDir.path,
             message: "Uninstalled Garnet system-disk components (\(foreignKexts.count) foreign AuxKC kext(s) preserved)\(cacheNote); reboot required. Remember to disable GarnetPCIBarCompat.kext / garnet* boot-args in OpenCore if reverting completely."
+        )
+    }
+
+    public static func rebuildAuxKC(options: RebuildAuxOptions = RebuildAuxOptions(), env: HostEnvironment) throws -> RebuildAuxResult {
+        let isSandbox = env.sysRoot.path != "/"
+        let fm = FileManager.default
+        var diagnostics: [String] = []
+
+        // 1. Verify SIP policy allows AuxKC rebuild (bits 0x003; SSV 0x0800 not required).
+        let sip = env.readSIPStatus()
+        guard sip.readyForAuxKC else {
+            throw SystemInstallError.preflightFailed(
+                "SIP blocks AuxKC rebuild (\(sip.detail)). Set OpenCore csr-active-config = <03000000> (0x0003) and reboot."
+            )
+        }
+        diagnostics.append("SIP verified for AuxKC rebuild (\(sip.csrActiveConfigHex ?? "custom"))")
+
+        if !options.dryRun {
+            if !isSandbox && env.effectiveUID != 0 {
+                throw SystemInstallError.permissionDenied("Real system disk AuxKC rebuild requires root privileges (use Garnet.app elevation or sudo garnetctl rebuild-aux)")
+            }
+            if isSandbox && env.effectiveUID != 0 && !options.allowNonRootSandbox {
+                throw SystemInstallError.permissionDenied("Sandbox AuxKC rebuild requires allowNonRootSandbox=true when non-root")
+            }
+        }
+
+        // 2. Reject symlinks and verify installed Garnet.kext & GarnetAccel.kext identity + ownership.
+        let extDirURL = env.url(forSystemPath: extensionsDir)
+        let kcDirURL = env.url(forSystemPath: "/Library/KernelCollections")
+        let auxURL = env.url(forSystemPath: auxKCPath)
+        let garnetURL = env.url(forSystemPath: "\(extensionsDir)/Garnet.kext")
+        let accelURL = env.url(forSystemPath: "\(extensionsDir)/GarnetAccel.kext")
+
+        for u in [extDirURL, kcDirURL, auxURL, garnetURL, accelURL, env.url(forSystemPath: GarnetPaths.backupsDir)] {
+            try assertNotSymlink(url: u)
+        }
+
+        func verifyInstalledKext(_ kextURL: URL, expectedBundleID: String) throws {
+            var st = stat()
+            guard lstat(kextURL.path, &st) == 0 else {
+                throw SystemInstallError.preflightFailed("Missing installed kext: \(kextURL.path)")
+            }
+            if (st.st_mode & S_IFMT) == S_IFLNK {
+                throw SystemInstallError.symlinkRefused(kextURL.path)
+            }
+            guard (st.st_mode & S_IFMT) == S_IFDIR else {
+                throw SystemInstallError.preflightFailed("Expected regular kext bundle directory at \(kextURL.path)")
+            }
+            if !isSandbox && st.st_uid != 0 {
+                throw SystemInstallError.preflightFailed("Refusing non-root-owned kext at \(kextURL.path) (uid=\(st.st_uid))")
+            }
+            let plistURL = kextURL.appendingPathComponent("Contents/Info.plist")
+            try assertNotSymlink(url: plistURL)
+            guard let data = try? Data(contentsOf: plistURL),
+                  let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+                  let bid = dict["CFBundleIdentifier"] as? String,
+                  bid == expectedBundleID else {
+                throw SystemInstallError.preflightFailed(
+                    "Installed kext at \(kextURL.path) failed CFBundleIdentifier check (expected \(expectedBundleID))"
+                )
+            }
+        }
+
+        try verifyInstalledKext(garnetURL, expectedBundleID: garnetBundleID)
+        try verifyInstalledKext(accelURL, expectedBundleID: accelBundleID)
+        diagnostics.append("Verified installed Garnet.kext (\(garnetBundleID)) and GarnetAccel.kext (\(accelBundleID))")
+
+        // 3. Fail-closed host KernelCollection layout verification against installed layout-fingerprint.json.
+        let fpURL = env.url(forSystemPath: "\(nativeSupportDir)/layout-fingerprint.json")
+        try assertNotSymlink(url: fpURL)
+        guard fm.fileExists(atPath: fpURL.path) else {
+            throw SystemInstallError.preflightFailed(
+                "Missing installed layout fingerprint at \(fpURL.path); reinstall Garnet to restore layout metadata before rebuilding AuxKC."
+            )
+        }
+        let layoutRes: LayoutMatchResult
+        do {
+            layoutRes = try MachOKCVerifier.verifyInstalledLayout(
+                fingerprintURL: fpURL,
+                bootKCPath: env.url(forSystemPath: env.bootKCPath).path,
+                systemKCPath: env.url(forSystemPath: env.systemKCPath).path
+            )
+        } catch {
+            throw SystemInstallError.preflightFailed("Host KernelCollection layout verification failed: \(error)")
+        }
+        guard layoutRes.matched else {
+            throw SystemInstallError.preflightFailed(
+                "Installed GarnetAccel layout (\(layoutRes.matchedShortId ?? "unknown")) is incompatible with the current host KernelCollection: \(layoutRes.summary). Install an updated Garnet release before rebuilding AuxKC."
+            )
+        }
+        diagnostics.append(layoutRes.summary)
+
+        // 4. Preserve all existing third-party AuxKC extensions (and never touch userspace bundles or ESP).
+        let foreignKexts = try inspectAuxKCForeignKexts(env: env, allowUnreadableInDryRun: options.dryRun)
+        diagnostics.append("Preserving \(foreignKexts.count) third-party AuxKC extension(s); userspace bundles and ESP untouched")
+
+        if options.dryRun {
+            return RebuildAuxResult(
+                executed: false,
+                dryRun: true,
+                verifiedLayoutId: layoutRes.matchedLayoutId,
+                verifiedShortId: layoutRes.matchedShortId,
+                preservedForeignAuxKexts: foreignKexts,
+                backupDirectory: nil,
+                auxKCPath: auxKCPath,
+                diagnostics: diagnostics,
+                message: "Dry-run passed: installed kexts and layout \(layoutRes.matchedShortId ?? "?") match host KC; would rebuild \(auxKCPath) preserving \(foreignKexts.count) foreign kext(s) (ESP & userspace untouched)."
+            )
+        }
+
+        // 5. Atomic backup + kmutil create -n aux + verify + replace with automatic rollback on failure.
+        let backupsRoot = env.url(forSystemPath: GarnetPaths.backupsDir)
+        let timestamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "")
+        let backupDir = backupsRoot.appendingPathComponent("rebuild-aux-\(timestamp)-\(UUID().uuidString.prefix(6))")
+        try fm.createDirectory(at: backupDir, withIntermediateDirectories: true)
+
+        let hadExistingAux = fm.fileExists(atPath: auxURL.path)
+        let auxBackupURL = backupDir.appendingPathComponent("AuxiliaryKernelExtensions.kc")
+        if hadExistingAux {
+            try fm.copyItem(at: auxURL, to: auxBackupURL)
+            diagnostics.append("Backed up existing AuxKC to \(auxBackupURL.path)")
+        }
+
+        let stageDir = fm.temporaryDirectory.appendingPathComponent("garnet-rebuild-aux-\(UUID().uuidString)")
+        try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: stageDir) }
+
+        func rollbackAux() {
+            if hadExistingAux && fm.fileExists(atPath: auxBackupURL.path) {
+                try? fm.removeItem(at: auxURL)
+                try? fm.createDirectory(at: auxURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? fm.copyItem(at: auxBackupURL, to: auxURL)
+            }
+        }
+
+        do {
+            try fm.createDirectory(at: kcDirURL, withIntermediateDirectories: true)
+            let tmpAuxURL = stageDir.appendingPathComponent("AuxiliaryKernelExtensions.kc")
+            var kmArgs = [
+                "create", "-n", "aux", "-x", "-z", "--force", "--allow-missing-kdk",
+                "-B", env.url(forSystemPath: env.bootKCPath).path,
+                "-S", env.url(forSystemPath: env.systemKCPath).path,
+                "-A", tmpAuxURL.path
+            ]
+            for fk in foreignKexts {
+                kmArgs.append("-p")
+                kmArgs.append(resolveForeignKextURL(fk.bundlePath, env: env).path)
+            }
+            kmArgs.append("-p")
+            kmArgs.append(garnetURL.path)
+            kmArgs.append("-p")
+            kmArgs.append(accelURL.path)
+
+            let kmCreate = env.runner.run("/usr/bin/kmutil", kmArgs)
+            if kmCreate.exitCode != 0 {
+                throw SystemInstallError.kmutilFailed("kmutil create aux failed (\(kmCreate.exitCode)): \(kmCreate.stderr)")
+            }
+
+            let kmVerify = env.runner.run("/usr/bin/kmutil", ["inspect", "-A", tmpAuxURL.path, "--show-prelink-info", "--no-header"])
+            if kmVerify.exitCode != 0 {
+                throw SystemInstallError.kmutilFailed("kmutil verify rebuilt AuxKC failed: \(kmVerify.stderr)")
+            }
+            let verifiedEntries = try parsePrelinkInfoEntries(from: kmVerify.stdout)
+            let verifiedIDs = Set(verifiedEntries.map { $0.bundleID })
+            guard verifiedIDs.contains(garnetBundleID), verifiedIDs.contains(accelBundleID) else {
+                throw SystemInstallError.kmutilFailed("Rebuilt AuxKC missing \(garnetBundleID) or \(accelBundleID)")
+            }
+            for fk in foreignKexts where !verifiedIDs.contains(fk.bundleID) {
+                throw SystemInstallError.kmutilFailed("Rebuilt AuxKC dropped foreign kext \(fk.bundleID)")
+            }
+
+            try replaceItem(from: tmpAuxURL, to: auxURL)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: auxURL.path)
+            if !isSandbox && env.effectiveUID == 0 {
+                _ = env.runner.run("/usr/sbin/chown", ["root:wheel", auxURL.path])
+            }
+            diagnostics.append("Atomically installed verified AuxKC at \(auxKCPath)")
+        } catch let err as SystemInstallError {
+            rollbackAux()
+            throw err
+        } catch {
+            rollbackAux()
+            throw SystemInstallError.transactionFailed("\(error)")
+        }
+
+        return RebuildAuxResult(
+            executed: true,
+            dryRun: false,
+            verifiedLayoutId: layoutRes.matchedLayoutId,
+            verifiedShortId: layoutRes.matchedShortId,
+            preservedForeignAuxKexts: foreignKexts,
+            backupDirectory: backupDir.path,
+            auxKCPath: auxKCPath,
+            diagnostics: diagnostics,
+            message: "Rebuilt \(auxKCPath) (layout \(layoutRes.matchedShortId ?? "?"), \(foreignKexts.count) foreign AuxKC kext(s) preserved; userspace bundles and ESP untouched). Reboot required to activate."
         )
     }
 

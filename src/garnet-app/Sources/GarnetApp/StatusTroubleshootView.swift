@@ -145,6 +145,14 @@ struct StatusTroubleshootView: View {
                                     .font(.system(.caption, design: .monospaced))
                             }
                             GridRow {
+                                Text("Authenticated Root (SSV):").bold()
+                                Text(st.securityPosture.authenticatedRootState.displayName)
+                                    .foregroundColor(authRootColor(st.securityPosture.authenticatedRootState))
+                                Text("SIP Kext / FS Policy:").bold()
+                                Text(st.securityPosture.sipKextFsState.displayName(csrHex: st.securityPosture.csrActiveConfigHex))
+                                    .font(.system(.caption, design: .monospaced))
+                            }
+                            GridRow {
                                 Text("Boot Watchdog:").bold()
                                 Text(watchdogLabel(st.bootWatchdog))
                                     .foregroundColor(watchdogColor(st.bootWatchdog))
@@ -302,6 +310,34 @@ struct StatusTroubleshootView: View {
                     }
                 }
 
+                Section("Post-Update AuxKC Recovery") {
+                    Text("After a macOS 26.x point update invalidates AuxiliaryKernelExtensions.kc, rebuild it in one step without reinstalling userspace bundles or touching the EFI partition. Verifies kext identity and host KernelCollection layout compatibility before touching disk.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    HStack(spacing: 12) {
+                        Button {
+                            model.runRebuildAux(dryRun: true)
+                        } label: {
+                            Label("Check AuxKC Layout", systemImage: "checkmark.shield")
+                        }
+                        .disabled(model.isBusy)
+
+                        Button {
+                            model.runRebuildAux(dryRun: false)
+                        } label: {
+                            Label("Rebuild AuxKC…", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.isBusy)
+
+                        if model.isBusy {
+                            ProgressView().controlSize(.small)
+                        }
+                        Spacer()
+                    }
+                }
+
                 Section("Troubleshooting Diagnostics") {
                     Text("Exports a .tar.gz archive with activation & translator logs, LaunchDaemon status, preflight JSON, driver/accelerator/display IORegistry dumps, system_profiler displays, kmutil showloaded output, and unified logs (username, home paths, serial number, and hardware UUID scrubbed).")
                         .font(.caption)
@@ -355,13 +391,15 @@ struct StatusTroubleshootView: View {
     }
 
     private func amfiStatusLabel(_ st: RuntimeStatusReport) -> String {
-        if st.garnetAnchorLoaded {
-            return "AMFIAnchor (org.garnet.code-signing)"
+        st.securityPosture.amfiState.displayName
+    }
+
+    private func authRootColor(_ state: AuthenticatedRootState) -> Color {
+        switch state {
+        case .sealed: return .green
+        case .unauthenticated: return .orange
+        case .unknown: return .secondary
         }
-        if st.amfiDisabledByBootArg {
-            return "Legacy (amfi=0x80)"
-        }
-        return st.amfiAnchorLoaded ? "AMFIAnchor (Anchor Missing)" : "Not Configured"
     }
 
     private func smuTelemetryLabel(_ st: RuntimeStatusReport) -> String {
