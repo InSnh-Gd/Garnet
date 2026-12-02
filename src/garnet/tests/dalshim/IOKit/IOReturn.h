@@ -1,27 +1,38 @@
-//  tests/dalshim/IOKit/IOReturn.h - the REAL kIOReturn values (sys_iokit | sub_iokit_common | code), so a host build of smu_dal.cpp / smu_v14_0.cpp
-//  returns exactly what the kernel build returns. Used only by tests/native_s2_dal_test.cpp (a host clang++ build); never by the kext.
-#pragma once
-#include <stdint.h>
-typedef int kern_return_t;
-typedef kern_return_t IOReturn;
-#define iokit_common_err(code) ((kern_return_t)(0xe0000000u | 0x00000000u | (uint32_t)(code)))
-#define KERN_SUCCESS 0
-#define kIOReturnSuccess         KERN_SUCCESS
-#define kIOReturnError           iokit_common_err(0x2bc)
-#define kIOReturnNoMemory        iokit_common_err(0x2bd)
-#define kIOReturnNoResources     iokit_common_err(0x2be)
-#define kIOReturnNoDevice        iokit_common_err(0x2c0)
-#define kIOReturnNotPrivileged   iokit_common_err(0x2c1)
-#define kIOReturnBadArgument     iokit_common_err(0x2c2)
-#define kIOReturnExclusiveAccess iokit_common_err(0x2c5)
-#define kIOReturnUnsupported     iokit_common_err(0x2c7)
-#define kIOReturnIOError         iokit_common_err(0x2ca)
-#define kIOReturnNoSpace         iokit_common_err(0x2db)
-#define kIOReturnBusy            iokit_common_err(0x2d5)
-#define kIOReturnTimeout         iokit_common_err(0x2d6)
-#define kIOReturnNotReady        iokit_common_err(0x2d8)
-#define kIOReturnUnderrun        iokit_common_err(0x2e7)
-#define kIOReturnAborted         iokit_common_err(0x2eb)
-#define kIOReturnNotPermitted    iokit_common_err(0x2e2)
-#define kIOReturnNotFound        iokit_common_err(0x2f0)
-#define kIOReturnInternalError   iokit_common_err(0x2c9)
+// SPDX-License-Identifier: MIT
+// Copyright 2026 Garnet Contributors
+#ifndef GARNET_DALSHIM_IOKIT_IORETURN_H
+#define GARNET_DALSHIM_IOKIT_IORETURN_H
+
+#include <cstdint>
+
+using kern_return_t = int;
+using IOReturn = kern_return_t;
+
+namespace garnet_dalshim {
+constexpr kern_return_t make_common_err(uint32_t code) noexcept {
+    return static_cast<kern_return_t>(0xe0000000u | code);
+}
+}  // namespace garnet_dalshim
+
+constexpr kern_return_t KERN_SUCCESS = 0;
+constexpr IOReturn kIOReturnSuccess = KERN_SUCCESS;
+constexpr IOReturn kIOReturnError = garnet_dalshim::make_common_err(0x2bc);
+constexpr IOReturn kIOReturnNoMemory = garnet_dalshim::make_common_err(0x2bd);
+constexpr IOReturn kIOReturnNoResources = garnet_dalshim::make_common_err(0x2be);
+constexpr IOReturn kIOReturnNoDevice = garnet_dalshim::make_common_err(0x2c0);
+constexpr IOReturn kIOReturnNotPrivileged = garnet_dalshim::make_common_err(0x2c1);
+constexpr IOReturn kIOReturnBadArgument = garnet_dalshim::make_common_err(0x2c2);
+constexpr IOReturn kIOReturnExclusiveAccess = garnet_dalshim::make_common_err(0x2c5);
+constexpr IOReturn kIOReturnUnsupported = garnet_dalshim::make_common_err(0x2c7);
+constexpr IOReturn kIOReturnInternalError = garnet_dalshim::make_common_err(0x2c9);
+constexpr IOReturn kIOReturnIOError = garnet_dalshim::make_common_err(0x2ca);
+constexpr IOReturn kIOReturnBusy = garnet_dalshim::make_common_err(0x2d5);
+constexpr IOReturn kIOReturnTimeout = garnet_dalshim::make_common_err(0x2d6);
+constexpr IOReturn kIOReturnNotReady = garnet_dalshim::make_common_err(0x2d8);
+constexpr IOReturn kIOReturnNoSpace = garnet_dalshim::make_common_err(0x2db);
+constexpr IOReturn kIOReturnNotPermitted = garnet_dalshim::make_common_err(0x2e2);
+constexpr IOReturn kIOReturnUnderrun = garnet_dalshim::make_common_err(0x2e7);
+constexpr IOReturn kIOReturnAborted = garnet_dalshim::make_common_err(0x2eb);
+constexpr IOReturn kIOReturnNotFound = garnet_dalshim::make_common_err(0x2f0);
+
+#endif

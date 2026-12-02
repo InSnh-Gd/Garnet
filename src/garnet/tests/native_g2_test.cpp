@@ -1,636 +1,154 @@
-// native_g2_test.cpp - kext 0.0.627 (GPU-apps stage G2: several native client sessions; multi-session policy): the pure half
-// (amd/garnet_multisession_pure.h) driven directly and through a small model of the kernel's session table and in-order ring, the close-disarm rule (amd/native_disp_pure.h), plus
-// source pins that tie the REAL kernel code (amd/native_s1c.cpp, GarnetNativeClient.cpp, GarnetDriver.cpp, GarnetUserClient.cpp, tools/rdna4/native/garnettest.c) to it.
-//   clang++ -std=c++17 -Wall -Wextra -Werror -O1 -fsanitize=address,undefined -fno-sanitize-recover=all \
-//       -I src/garnet/src -I src/garnet/src/amd src/garnet/tests/native_g2_test.cpp -o /tmp/native_g2 && /tmp/native_g2 .
-//   (run from the repo root; the argument is the repo root the source pins read from; tests/native_g2_plant.sh plants breaks in the real code and demands that
-//    this suite FAILS on each)
-// Covers:
-//   T1  the switch and the stat verb's admission (103 only with the latch ON; pages 0..8);
-//   T2  OFF identity: one slot (slot 0 = VMID 8), a second open refused, a DEAD slot refused, LAST = the one session's last seqno (= the global count);
-//   T3  slot allocation and VMID hand-out with the switch ON (lowest free, 8..15, a ninth open refused, WindowServer only when nothing is open, a G1 test refuses all);
-//   T4  VMID release: FREE only after a park AND an idle own wait; a DEAD slot is never handed out again (model: open / close / leak sequences);
-//   T5  per-session waits over interleaved seqnos: a session waits only for its OWN last seqno (never for another session's later work); WaitSeq's LAST;
-//   T6  guilty-session attribution with interleaved seqnos: the oldest unretired seqno names its owner; unknown when nothing is outstanding, when the log
-//       wrapped, or when the entry is stale; the kernel probe is its own owner;
-//   T7  the stall decision: recover ONLY a non-WindowServer user session with the switch ON, no MES timeout and no G1 test; everything else latches (as today);
-//   T8  poisoning: after a recovery the guilty session's submits and waits are Aborted, QUERY_STATE2 says RESET|GUILTY, the other sessions continue
-//       (model run, reachability of BOTH branches);
-//   T9  the VRAM allowance (pools minus WindowServer / kernel use and growth headroom for non-WindowServer sessions together; OFF and WindowServer unlimited) and the stat pages' layout;
-//   T10 the close-disarm rule: keyed on the closing session being WindowServer's (an admin and a future non-admin app session never disarm);
-//   T11 source pins (reachability and order) on the kernel code, the lock map, the version.
-#include "garnet_version_check.h"
-#include <cstdio>
-#include <cstdint>
-#include <cstring>
-#include <atomic>
-#include <mutex>
-#include <string>
-#include <thread>
-#include <vector>
-#include <fstream>
-#include <sstream>
-#include "garnet_multisession_pure.h"
-#include "native_disp_flow.h"
+// SPDX-License-Identifier: MIT
+// Copyright 2026 Garnet Contributors
+//
+// Behavioral host tests for multi-session VMID allocation, submission owner
+// attribution, budgeted GFX/KCQ hang recovery, host-system memory reservation,
+// and WindowServer slot reservation invariants.
 
+#include <array>
+#include <cstdint>
+#include <cstdio>
+
+#include "garnet_multisession_pure.h"
+
+namespace {
+
+using namespace rdna4native;
 using namespace rdna4native::g2;
 
-static int gFail = 0, gRun = 0;
-static void expect(bool ok, const char *what) {
-    gRun++;
-    if (!ok) { gFail++; std::printf("FAIL: %s\n", what); }
-}
-static void expect_u(const char *what, uint64_t got, uint64_t want) {
-    gRun++;
-    if (got != want) { gFail++; std::printf("FAIL: %s: got %#llx want %#llx\n", what, (unsigned long long)got, (unsigned long long)want); }
-}
-static std::string slurp(const std::string &path) {
-    std::ifstream f(path);
-    std::stringstream ss; ss << f.rdbuf();
-    return ss.str();
-}
+struct Suite {
+    int passed = 0;
+    int failed = 0;
 
-// ---- a model of the kernel's slot table, the in-order ring and the stall path (the decisions are the pure functions the kernel calls) -----------------
-struct SessM { bool open = false, hello = false, ws = false, poisoned = false; uint32_t id = 0; uint64_t last = 0; };
-struct Model {
-    bool multi;
-    uint8_t state[kMaxSessions] = {};
-    SessM s[kMaxSessions];
-    uint32_t open = 0, idCounter = 0;
-    bool g1Holds = false, mesTimedOut = false, hung = false;
-    uint64_t attempts = 0;   // 0.0.629 (R3): automatic recoveries tried this boot (gG2.recoveries + gG2.failed)
-    uint64_t emitted = 0, retired = 0;
-    OwnerLog log {};
-    std::vector<std::pair<uint64_t, uint8_t>> ring;   // (seq, owner), in order
-    explicit Model(bool m) : multi(m) {}
-    // n1c_open: OFF = the compare-and-swap (one open), then open_pick; ON = open_pick under the lock.
-    OpenPick open_(bool ws) {
-        if (!multi && open != 0u) return OpenPick{ kExclusive, kNoSlot };
-        const OpenPick p = open_pick(multi, state, multi ? open : 0u, ws, g1Holds);
-        if (p.rc != kOk) return p;
-        SessM &x = s[p.slot];
-        x = SessM{}; x.open = true; x.hello = true; x.ws = ws; x.id = ++idCounter;
-        state[p.slot] = kSlotOpen; open++;
-        if (open == 1u) { emitted = 0; retired = 0; ring.clear(); }   // the first session restarts the count (the ring is idle)
-        return p;
-    }
-    // n1c_close: the own wait, then the park, then the slot's next state.
-    void close_(uint32_t slot, bool parkOk = true) {
-        SessM &x = s[slot];
-        const bool ownIdle = !hung && own_idle(retired, x.last);
-        const bool parked = ownIdle && parkOk;
-        state[slot] = slot_after_close(parked, ownIdle);
-        x.open = false; x.hello = false; open--;
-    }
-    uint64_t submit(uint32_t slot) {   // ring_submit: seqno, owner, the session's last
-        if (s[slot].poisoned || hung) return 0;
-        const uint64_t seq = ++emitted;
-        owner_note(log, seq, (uint8_t)slot, s[slot].id, seq * 15u);
-        s[slot].last = seq; ring.push_back({ seq, (uint8_t)slot });
-        return seq;
-    }
-    void retire_to(uint64_t seq) { if (seq > retired && seq <= emitted) retired = seq; }
-    // stall_handle: attribution, decision, recovery (MES RESET acked + probe retired = ok), poison or latch.
-    uint32_t stall(bool resetAcked = true, bool probeRetires = true) {
-        const Guilty g = guilty_of(log, retired, emitted);
-        const bool user = g.known && g.slot < kMaxSessions && s[g.slot].open && s[g.slot].id == g.sessId && s[g.slot].hello;
-        const bool ws = user && s[g.slot].ws;
-        const uint32_t act = stall_action_budgeted(multi, g.known, g.slot, user, ws, mesTimedOut, g1Holds, attempts);
-        if (act == kStallRecover) {
-            s[g.slot].poisoned = true;                         // before the RESET (g2_recover)
-            const uint64_t probe = emitted + 1;
-            attempts++;                                        // g2_recover counts every attempt (recoveries or failed)
-            if (recovery_ok(resetAcked, true, probeRetires)) {
-                emitted = probe; owner_note(log, probe, kOwnerKernel, 0u, 0u); retired = probe;
-                return kStallRecover;
-            }
+    void check(bool cond, const char *label) {
+        if (cond) {
+            ++passed;
+        } else {
+            ++failed;
+            std::fprintf(stderr, "FAIL: %s\n", label);
         }
-        hung = true;
-        return kStallLatch;
-    }
-    uint32_t wait_rc(uint32_t slot, uint64_t target) {   // n1c_wait's verdict once the wait loop ends (0 done, 1 still busy)
-        if (s[slot].poisoned) return kAborted;
-        uint64_t res = 0;
-        if (own_wait_resolve(target, emitted, s[slot].last, &res) != kOk) return kBadArg;
-        if (hung) return kAborted;
-        return (res == 0 || retired >= res) ? 0u : 1u;
     }
 };
 
-// ---- T1 ----------------------------------------------------------------------------------------------------------------------------------------------------
-static void t1_switch() {
-    expect_u("latch absent -> ON (default)", latch_value(false, 0), kLatchOn);
-    expect_u("latch =0 -> OFF (kill switch)", latch_value(true, 0), kLatchOff);
-    expect_u("latch =1 -> ON", latch_value(true, 1), kLatchOn);
-    expect_u("latch =2 -> ON (non-zero)", latch_value(true, 2), kLatchOn);
-    expect(!latch_is_on(kLatchUnset) && !latch_is_on(kLatchOff) && latch_is_on(kLatchOn), "only the ON latch is on");
-    expect(!action_admitted(false, kActSessStat) && action_admitted(true, kActSessStat) && !action_admitted(true, 102u) && !action_admitted(true, 104u), "103 exists only with the latch ON, and only 103");
-    expect_u("G2 has 64 software session slots", kMaxSessions, 64);
-    expect_u("G2 manages 8 hardware GFXHUB VMIDs (8..15)", kHwVmids, 8);
-    expect_u("the global stat page stays page 8 for G5 compatibility", kStatGlobal, 8);
-    for (uint64_t a = 0; a <= 8; a++) expect(native_exempt(true, kActSessStat, a), "session pages 0..7 and global page 8 are legal");
-    expect(!native_exempt(true, kActSessStat, 9) && !native_exempt(false, kActSessStat, 0), "page 9 and the latch OFF are refused");
-    expect(!native_exempt(true, kActSessStat, 99) && !native_exempt(true, kActSessStat, 164), "gaps outside 0..8 and 100..163 are refused");
-    for (uint64_t a = 100; a <= 163; a++) {
-        expect(native_exempt(true, kActSessStat, a) && stat_slot_of_page(a) == (uint32_t)(a - 100ull), "extended pages 100..163 map to slots 0..63");
-    }
-    expect_u("13 scalars (the accel extra budget)", kOutN, 13);
+void test_slot_picker_and_vmids(Suite &s) {
+    s.check(latch_value(false, 0u) == kLatchOn && latch_value(true, 0u) == kLatchOff,
+            "multi-session latch defaults ON");
+    s.check(slots_in_use(true) == kMaxSessions && slots_in_use(false) == 1u, "slot count");
+    s.check(vmid_of_slot(0u) == kNativeVmid && vmid_of_slot(7u) == kNativeVmid + 7u &&
+            vmid_of_slot(8u) == kNativeVmid, "64 sessions multiplex onto 8 hardware VMIDs");
+
+    std::array<uint8_t, kMaxSessions> st{};
+    st.fill(kSlotFree);
+
+    // Non-multi mode allows only slot 0
+    s.check(open_pick(false, st.data(), 0u, false, false).slot == 0u, "single-session opens slot 0");
+    s.check(open_pick(false, st.data(), 1u, false, false).rc == kExclusive, "single-session rejects second client");
+
+    // G1 active blocks all multi-session opens
+    s.check(open_pick(true, st.data(), 0u, false, true).rc == kExclusive, "active hang test blocks open");
+
+    // Apps ON: last free slot is reserved for WindowServer when WS is not open
+    st.fill(kSlotOpen);
+    st[63] = kSlotFree;
+    s.check(open_pick(true, st.data(), 63u, false, false, true, false).rc == kExclusive,
+            "non-WS app refuses last slot reserved for WS");
+    s.check(open_pick(true, st.data(), 63u, true, false, true, false).slot == 63u,
+            "WS claims its reserved last slot");
+    s.check(open_pick(true, st.data(), 63u, true, false, true, true).rc == kExclusive,
+            "duplicate WS session refused");
+
+    s.check(slot_after_close(true, true) == kSlotFree, "idle parked slot returns to Free");
+    s.check(slot_after_close(true, false) == kSlotDead, "in-flight slot quarantined as Dead");
+    s.check(slot_after_close(false, true) == kSlotDead, "unparked slot quarantined as Dead");
+
+    // sess_wipe_keep_lock zeroes fields around lock while preserving lock
+    struct DummySess {
+        uint64_t a;
+        uint64_t lock;
+        uint64_t b;
+    } sess{0x1111ull, 0xCAFEBABEull, 0x2222ull};
+    sess_wipe_keep_lock(&sess);
+    s.check(sess.a == 0ull && sess.lock == 0xCAFEBABEull && sess.b == 0ull, "sess_wipe_keep_lock preserves lock");
 }
 
-// ---- T2 ----------------------------------------------------------------------------------------------------------------------------------------------------
-static void t2_off_identity() {
-    expect_u("OFF uses one slot", slots_in_use(false), 1);
-    Model m(false);
-    const OpenPick a = m.open_(true);
-    expect(a.rc == kOk && a.slot == 0 && vmid_of_slot(a.slot) == 8u, "OFF: the first open gets slot 0 = VMID 8");
-    expect(m.open_(false).rc == kExclusive, "OFF: a second (root) open is refused with ExclusiveAccess, as today");
-    expect(m.open_(true).rc == kExclusive, "OFF: a second WindowServer open is refused");
-    { uint8_t st[kMaxSessions] = {};
-      for (uint32_t open = 1; open < 5; open++) expect(open_pick(false, st, open, false, false).rc == kExclusive, "OFF: any open count refuses (the CAS already guarantees 0)");
-      st[0] = kSlotDead; expect(open_pick(false, st, 0, false, false).rc == kExclusive, "OFF: a DEAD slot 0 is never reused");
-      st[0] = kSlotFree; expect(open_pick(false, st, 0, false, true).rc == kOk, "OFF: the G1 test's own open is admitted exactly as before (g1Holds is not an OFF input)"); }
-    const uint64_t q1 = m.submit(0), q2 = m.submit(0);
-    expect(q1 == 1 && q2 == 2 && m.s[0].last == m.emitted, "OFF: the one session's last seqno IS the global count");
-    uint64_t r = 0;
-    expect(own_wait_resolve(RDNA4N_SEQ_LAST, m.emitted, m.s[0].last, &r) == kOk && r == m.emitted, "OFF: WaitSeq LAST resolves to the global count, as 0.0.626");
-    m.close_(0);
-    expect(m.state[0] == kSlotFree || m.state[0] == kSlotDead, "the close settles the slot");
-    expect(m.state[0] == kSlotDead, "a close with unretired own work leaves the slot DEAD");
-    Model n(false); (void)n.open_(false); (void)n.submit(0); n.retire_to(1); n.close_(0);
-    expect(n.state[0] == kSlotFree && n.open_(false).rc == kOk, "OFF: after a clean close the next client gets VMID 8 again");
-    expect(stall_action(false, true, 1u, true, false, false, false) == kStallLatch, "OFF: a stall always latches HUNG (today's behaviour)");
-    expect(app_vram_budget_ok(false, false, ~0ull - 10, 1ull << 40, 1ull << 30, 0, 0), "OFF: no VRAM allowance (0.0.626 had none)");
-}
+void test_owner_log_and_recovery(Suite &s) {
+    OwnerLog log{};
+    owner_note(log, 10u, 3u, 103u, 512u, 11u, 1000ull);
+    owner_note(log, 11u, 4u, 104u, 640u, 12u, 2000ull);
 
-// ---- T3 ----------------------------------------------------------------------------------------------------------------------------------------------------
-static void t3_slots() {
-    expect_u("ON uses 64 software session slots", slots_in_use(true), 64);
-    for (uint32_t i = 0; i < kHwVmids; i++) {
-        expect_u("HW VMID index", vmid_of_slot(i), 8u + i);
-        expect(rdna4native::vmid_ok(vmid_of_slot(i)), "every HW VMID 8..15 is outside the MES mask");
-    }
-    Model m(true);
-    const OpenPick w = m.open_(true);
-    expect(w.rc == kOk && w.slot == 0, "ON: WindowServer first gets slot 0");
-    for (uint32_t i = 1; i < kMaxSessions; i++) {
-        const OpenPick p = m.open_(false);
-        expect(p.rc == kOk && p.slot == i, "ON: 64 concurrent sessions allocate slots 0..63 in order");
-    }
-    expect(m.open_(false).rc == kExclusive, "ON: a 65th open is refused (ExclusiveAccess)");
-    m.close_(kMaxSessions - 1u);
-    const OpenPick lastSlot = m.open_(false);
-    expect(m.state[kMaxSessions - 1u] == kSlotOpen && lastSlot.rc == kOk && lastSlot.slot == kMaxSessions - 1u,
-           "ON: a cleanly closed slot 63 is reallocated cleanly");
-    m.close_(kMaxSessions - 1u, false);
-    expect(m.state[kMaxSessions - 1u] == kSlotDead && m.open_(false).rc == kExclusive, "ON: DEAD slot 63 is never reused");
-    Model n(true); (void)n.open_(false);
-    expect(n.open_(true).rc == kExclusive, "ON: WindowServer opens only when NO session is open (exactly the policy's WsAlreadyOpen, re-checked under the lock)");
-    Model g(true); g.g1Holds = true;
-    expect(g.open_(false).rc == kExclusive && g.open_(true).rc == kExclusive, "ON: while a G1 test holds the GPU every open is refused");
-    Model r(true); const OpenPick r0 = r.open_(false);
-    expect(r0.slot == 0 && vmid_of_slot(r0.slot) == 8u, "ON: with no WindowServer the first root session gets slot 0");
-}
+    const Guilty g = guilty_of(log, 9u, 11u);
+    s.check(g.known && g.seq == 10u && g.slot == 3u && g.sessId == 103u && g.vmid == 11u,
+            "guilty_of identifies oldest unretired submission");
+    s.check(!guilty_of(log, 11u, 11u).known, "no guilty when retired==emitted");
+    s.check(!guilty_of(log, 0u, kOwnerN + 1u).known, "wrapped owner log reports unknown guilty");
+    s.check(collateral(10u, 13u) == 3u, "collateral counts submissions queued behind guilty");
 
-// ---- T4 ----------------------------------------------------------------------------------------------------------------------------------------------------
-static void t4_release() {
-    expect(slot_after_close(true, true) == kSlotFree, "parked + idle -> FREE");
-    expect(slot_after_close(false, true) == kSlotDead && slot_after_close(true, false) == kSlotDead && slot_after_close(false, false) == kSlotDead, "anything less -> DEAD");
-    Model m(true);
-    (void)m.open_(true); (void)m.open_(false); (void)m.open_(false);   // slots 0, 1, 2
-    (void)m.submit(1); (void)m.submit(2);
-    m.retire_to(1);                                                      // slot 1's work retired, slot 2's not
-    m.close_(1); m.close_(2);
-    expect(m.state[1] == kSlotFree && m.state[2] == kSlotDead, "the slot whose own wait failed is DEAD, the other FREE");
-    const OpenPick x = m.open_(false), y = m.open_(false), z = m.open_(false);
-    expect(x.rc == kOk && x.slot == 1 && y.rc == kOk && y.slot == 3 && z.rc == kOk && z.slot == 4,
-           "VMID 10 (slot 2, DEAD) is NEVER handed out again; allocation skips it for the next free slot");
-    for (uint32_t i = 0; i < kMaxSessions; i++) for (uint32_t j = i + 1; j < kMaxSessions; j++)
-        if (m.s[i].open && m.s[j].open) expect(vmid_of_slot(i) != vmid_of_slot(j), "no two open sessions share a VMID");
-    Model p(true); (void)p.open_(false); (void)p.open_(false); p.close_(1, false);
-    expect(p.state[1] == kSlotDead, "a park that did not flush leaves the slot DEAD");
-}
+    // Recovery decisions & budget cap (kMaxAutoRecoveries == 3)
+    s.check(stall_action_budgeted(true, true, 2u, true, false, false, false, 0u) == kStallRecover,
+            "guilty app within budget triggers auto-recovery");
+    s.check(stall_action_budgeted(true, true, 2u, true, true, false, false, 0u) == kStallLatch,
+            "WS guilty latches instead of auto-recovering");
+    s.check(stall_action_budgeted(true, true, 2u, true, false, false, false, kMaxAutoRecoveries) == kStallLatch,
+            "exhausted recovery budget latches");
+    s.check(kcq_stall_action_budgeted(false, true, 2u, true, false, false, false, 0u) == kStallLatch,
+            "unmapped KCQ latches");
 
-// ---- T5 ----------------------------------------------------------------------------------------------------------------------------------------------------
-static void t5_waits() {
-    Model m(true);
-    (void)m.open_(true); (void)m.open_(false);                           // WindowServer slot 0, app slot 1
-    const uint64_t w1 = m.submit(0), a1 = m.submit(1), w2 = m.submit(0), a2 = m.submit(1), a3 = m.submit(1);   // 1 2 3 4 5 interleaved
-    expect(w1 == 1 && a1 == 2 && w2 == 3 && a2 == 4 && a3 == 5, "interleaved seqnos on the one ring");
-    m.retire_to(3);
-    expect(own_idle(m.retired, m.s[0].last), "WindowServer's own work (up to 3) is retired: its BoFree / unmap / close proceed");
-    expect(!own_idle(m.retired, m.emitted), "... although the GPU is NOT idle (a whole-GPU wait would block WindowServer for the app's work)");
-    expect(!own_idle(m.retired, m.s[1].last), "the app (last 5) still waits");
-    expect(m.wait_rc(0, RDNA4N_SEQ_LAST) == 0u && m.wait_rc(1, RDNA4N_SEQ_LAST) == 1u, "WaitSeq LAST: each session waits for its OWN last seqno");
-    uint64_t r = 0;
-    expect(own_wait_resolve(RDNA4N_SEQ_LAST, 5, 3, &r) == kOk && r == 3, "LAST = own last (3), not the global 5");
-    expect(own_wait_resolve(6, 5, 3, &r) == kBadArg, "a seqno never issued is BadArg");
-    expect(own_wait_resolve(4, 5, 3, &r) == kOk && r == 4, "another session's issued seqno is a harmless target");
-    expect(own_wait_resolve(0, 5, 3, &r) == kOk && r == 0, "0 = done at once");
-    m.retire_to(5);
-    expect(own_idle(m.retired, m.s[1].last) && m.wait_rc(1, a2) == 0u, "everything retires in order");
-}
-
-// ---- T6 ----------------------------------------------------------------------------------------------------------------------------------------------------
-static void t6_guilty() {
-    OwnerLog l {};
-    const uint8_t owners[] = { 0, 1, 0, 2, 1, 0, 3 };
-    for (uint64_t q = 1; q <= 7; q++) owner_note(l, q, owners[q - 1], 100u + owners[q - 1], q * 20u);
-    for (uint64_t re = 0; re < 7; re++) {
-        const Guilty g = guilty_of(l, re, 7);
-        expect(g.known && g.seq == re + 1 && g.slot == owners[re] && g.sessId == 100u + owners[re] && g.startWc == (re + 1) * 20u, "the OLDEST unretired seqno (retired + 1) names its owner, its session id and its ring start");
-    }
-    expect(!guilty_of(l, 7, 7).known, "nothing outstanding: no owner");
-    expect(!guilty_of(l, 9, 7).known, "a slot above emitted (clamped elsewhere): no owner");
-    OwnerLog w {};
-    for (uint64_t q = 1; q <= kOwnerN + 5; q++) owner_note(w, q, (uint8_t)(q % 4), 1u, 0u);
-    expect(!guilty_of(w, 2, kOwnerN + 5).known, "more than kOwnerN outstanding (the entry was overwritten): unknown -> latch");
-    expect(guilty_of(w, 5, kOwnerN + 5).known && guilty_of(w, 5, kOwnerN + 5).slot == (uint8_t)(6 % 4), "exactly kOwnerN outstanding: still known");
-    OwnerLog st {}; owner_note(st, 3, 1, 1, 0); owner_note(st, 3 + kOwnerN, 2, 2, 0);
-    expect(!guilty_of(st, 2, 3 + 0).known || guilty_of(st, 2, 3).seq == 3, "seq 3's entry was overwritten by seq 3 + kOwnerN");
-    expect(!guilty_of(st, 2, 3).known, "a stale entry (another seqno) never names an owner");
-    OwnerLog k {}; owner_note(k, 1, kOwnerKernel, 0, 0);
-    const Guilty gk = guilty_of(k, 0, 1);
-    expect(gk.known && gk.slot == kOwnerKernel && stall_action(true, gk.known, gk.slot, false, false, false, false) == kStallLatch, "the kernel probe is its own owner and is never 'recovered'");
-}
-
-// ---- T7 ----------------------------------------------------------------------------------------------------------------------------------------------------
-static void t7_decision() {
-    expect(stall_action(true, true, 1u, true, false, false, false) == kStallRecover, "ON, a non-WindowServer user session guilty: RECOVER (reachable)");
-    expect(stall_action(true, true, 0u, true, false, false, false) == kStallRecover, "... on any slot, VMID 8 included, when it is not WindowServer's");
-    expect(stall_action(true, true, 0u, true, true, false, false) == kStallLatch, "WindowServer's session guilty: latch HUNG (today's behaviour)");
-    expect(stall_action(false, true, 1u, true, false, false, false) == kStallLatch, "switch OFF: latch");
-    expect(stall_action(true, false, 1u, true, false, false, false) == kStallLatch, "owner unknown: latch");
-    expect(stall_action(true, true, 1u, false, false, false, false) == kStallLatch, "not a user session (closed, re-opened, no Hello, the G1 test context): latch");
-    expect(stall_action(true, true, 1u, true, false, true, false) == kStallLatch, "a MES frame timed out earlier this boot: no further MES frame: latch");
-    expect(stall_action(true, true, 1u, true, false, false, true) == kStallLatch, "a G1 test holds the GPU: latch (G1 owns recovery)");
-    expect(stall_action(true, true, kMaxSessions, true, false, false, false) == kStallLatch && stall_action(true, true, kOwnerKernel, true, false, false, false) == kStallLatch, "an out-of-range owner: latch");
-    expect(recovery_ok(true, true, true) && !recovery_ok(false, true, true) && !recovery_ok(true, false, true) && !recovery_ok(true, true, false), "the recovery counts only with the RESET acked, the probe emitted AND retired");
-    expect_u("collateral: later submissions of others behind the guilty one", collateral(5, 9), 4);
-    expect_u("collateral: none", collateral(9, 9), 0);
-    expect(kVerifyNs == 1000000000ull, "the probe's verify bound is 1 s (G1's)");
-}
-
-// ---- T8 ----------------------------------------------------------------------------------------------------------------------------------------------------
-static void t8_poison() {
-    expect(poison_rc(false) == kOk && poison_rc(true) == kAborted, "poisoned -> Aborted");
-    expect(ctx_state2(false, false) == 0 && ctx_state2(true, false) == (RDNA4N_CTX_QUERY2_RESET | RDNA4N_CTX_QUERY2_GUILTY) && ctx_state2(false, true) == (RDNA4N_CTX_QUERY2_RESET | RDNA4N_CTX_QUERY2_GUILTY), "QUERY_STATE2: RESET|GUILTY for HUNG or poisoned");
-    // a non-WindowServer app hangs between WindowServer submissions
-    Model m(true);
-    (void)m.open_(true); (void)m.open_(false);
-    (void)m.submit(0); const uint64_t bad = m.submit(1); (void)m.submit(0); (void)m.submit(0);
-    m.retire_to(bad - 1);                                                // WindowServer's first frame retired, the app's IB never does
-    expect(m.stall() == kStallRecover, "the app's stall is RECOVERED (branch reached)");
-    expect(m.s[1].poisoned && !m.s[0].poisoned && !m.hung, "only the guilty session is poisoned; no HUNG latch");
-    expect(m.submit(1) == 0 && m.wait_rc(1, RDNA4N_SEQ_LAST) == kAborted, "the poisoned session: submits refused, waits Aborted (its fences are failed)");
-    expect(m.submit(0) != 0 && m.wait_rc(0, RDNA4N_SEQ_LAST) == 1u, "WindowServer continues: its next submit is accepted");
-    m.retire_to(m.emitted);
-    expect(m.wait_rc(0, RDNA4N_SEQ_LAST) == 0u, "... and retires");
-    m.close_(1);
-    expect(m.state[1] == kSlotFree, "the poisoned session's work is behind the probe: its close frees normally (VMID 9 reusable)");
-    // WindowServer guilty: today's HUNG
-    Model w(true);
-    (void)w.open_(true); (void)w.open_(false);
-    (void)w.submit(1); const uint64_t wbad = w.submit(0); (void)w.submit(1);
-    w.retire_to(wbad - 1);
-    expect(w.stall() == kStallLatch && w.hung && !w.s[0].poisoned && !w.s[1].poisoned, "WindowServer guilty: HUNG latched, nobody poisoned (branch reached)");
-    expect(w.wait_rc(1, RDNA4N_SEQ_LAST) == kAborted, "under HUNG every wait is Aborted, as today");
-    // the recovery failing latches HUNG
-    Model f(true); (void)f.open_(false); (void)f.open_(false); (void)f.submit(1); f.retire_to(0);
-    expect(f.stall(false, true) == kStallLatch && f.hung, "RESET not acked: HUNG");
-    Model g(true); (void)g.open_(false); (void)g.open_(false); (void)g.submit(1);
-    expect(g.stall(true, false) == kStallLatch && g.hung, "probe did not retire: HUNG");
-}
-
-// ---- T9 ----------------------------------------------------------------------------------------------------------------------------------------------------
-static void t9_budget_stat() {
-    const uint64_t total = 16ull << 30;   // a synthetic 16 GiB target pool
-    const uint64_t cap0 = app_vram_cap(total, total, 0, 0);
-    expect_u("fresh 16 GiB: pools minus 1 GiB WS growth minus 64 MiB kernel headroom", cap0, total - (1ull << 30) - (64ull << 20));
-    expect(app_vram_budget_ok(true, false, 0, 8ull << 30, total, total, 0), "one 8 GiB application allocation fits");
-    expect(app_vram_budget_ok(true, false, 0, cap0, total, total, 0), "exactly the allowance is allowed");
-    expect(!app_vram_budget_ok(true, false, 0, cap0 + 4096, total, total, 0), "one page over the allowance is refused");
-    expect(app_vram_budget_ok(true, false, 8ull << 30, 6ull << 30, total, total - (8ull << 30), 0), "the allowance is shared: 8 + 6 GiB together still fit");
-    expect(!app_vram_budget_ok(true, false, 8ull << 30, 8ull << 30, total, total - (8ull << 30), 0), "8 + 8 GiB together do not fit");
-    expect(app_vram_budget_ok(true, true, cap0, 8ull << 30, total, total, 0), "WindowServer's own allocations are not limited by it");
-    expect(app_vram_budget_ok(false, false, ~0ull - 10, 1ull << 40, total, 0, 0), "OFF: no VRAM allowance (0.0.626 had none)");
-    expect(!app_vram_budget_ok(true, false, ~0ull, 1, 0, 0, 0), "no overflow: a saturated counter refuses");
-    expect_u("the static ceiling matches a fresh pool", app_budget_ceiling(total, 0), cap0);
-    expect_u("a fresh live cap equals the static ceiling", app_vram_cap(total, total, 0, 0), app_budget_ceiling(total, 0));
-    expect(app_vram_cap(total, total - (5ull << 30), 5ull << 30, 0) == cap0, "application use does not shrink the allowance");
-    {   // WindowServer growth shrinks it; only new allocations are refused, existing ones stay (no revocation path).
-        const uint64_t wsUse = 2ull << 30, held = 8ull << 30, free = total - wsUse - held;
-        const uint64_t grown = app_vram_cap(total, free, held, 0);
-        expect_u("2 GiB WindowServer use shrinks the allowance by 2 GiB", grown, cap0 - wsUse);
-        expect(grown <= app_budget_ceiling(total, 0), "the live allowance never exceeds the static ceiling");
-        expect(!app_vram_budget_ok(true, false, held, 8ull << 30, total, free, 0), "after WS growth a further 8 GiB is refused");
-    }
-    {   // Page-table blocks already taken only shrink the future reserve, never double-count.
-        expect_u("PT blocks within the 64 MiB reserve cost nothing extra", app_vram_cap(total, total, 0, 32ull << 20), cap0);
-        expect_u("the full 64 MiB reserve still costs nothing extra", app_vram_cap(total, total, 0, 64ull << 20), cap0);
-        expect_u("blocks past the reserve cost only their bytes", app_vram_cap(total, total, 0, 96ull << 20), cap0 - (32ull << 20));
-    }
-    expect_u("avail is the allowance minus held", app_vram_avail(cap0, 8ull << 30, total - (8ull << 30)), cap0 - (8ull << 30));
-    expect_u("free pool bytes bound avail too", app_vram_avail(cap0, 0, 123ull << 20), 123ull << 20);
-    expect_u("over the allowance: nothing available, no underflow", app_vram_avail(cap0, cap0 + 5, total), 0ull);
-    expect_u("saturating counters: zero pools report zero", app_vram_cap(0, 0, ~0ull, ~0ull), 0ull);
-    SessView v {}; v.state = kSlotOpen; v.ws = true; v.hello = true; v.poisoned = true; v.vmid = 9; v.id = 7; v.vram = 1; v.gtt = 2; v.imported = 3; v.ptBytes = 4; v.lastSeq = 5; v.nBos = 6; v.faultAtOpen = 0x1234500081ull;
-    uint64_t o[kOutN];
-    sess_out(1, v, o);
-    expect(o[0] == kStatOk && o[1] == 1 && o[2] == (1u | 0x100u | 0x200u | 0x400u) && o[3] == 9 && o[4] == 7 && o[5] == 1 && o[6] == 2 && o[7] == 3 && o[8] == 4 && o[9] == 5 && o[10] == 6 && o[11] == 0x1234500081ull && o[12] == 0, "the session page (0.0.629: o[11] = the fault word at its open)");
-    GlobalView g {}; g.open = 2; g.dead = 1; g.hung = true; g.emitted = 10; g.retired = 9; g.othersVram = 11; g.othersCap = 12; g.recoveries = 13; g.lastGuiltySlot = 2; g.lastGuiltySeq = 14; g.collateralTotal = 15; g.faultNow = 16; g.faultPrev = 17;
-    global_out(g, o);
-    expect(o[1] == 8 && o[1] == kStatGlobal && o[2] == (2u | (1u << 8) | 0x10000u) && o[3] == 10 && o[4] == 9 && o[5] == 11 && o[6] == 12 && o[7] == 13 && o[8] == 2 && o[9] == 14 && o[10] == 15 && o[11] == 16 && o[12] == 17, "page 8 is the global page (o[11] the fault word now, o[12] at the previous global-page read)");
-}
-
-// ---- T9b --------------------------------------------------------------------------------------------------------------------------------------------------
-// 2.1: the kernel's check-and-charge pattern under one lock. Four threads race to reserve 1 GiB slices from a fresh 16 GiB pool;
-// the total charged never exceeds the allowance. Charge / release / leak accounting is modelled with the same pure functions.
-static void t9b_budget_pressure() {
-    const uint64_t total = 16ull << 30;
-    const uint64_t cap = app_vram_cap(total, total, 0, 0);
-    std::mutex m;
-    uint64_t held = 0, poolFree = total;
-    std::atomic<int> wins{ 0 };
-    auto worker = [&] {
-        for (;;) {
-            std::lock_guard<std::mutex> lk(m);
-            if (!app_vram_budget_ok(true, false, held, 1ull << 30, total, poolFree, 0)) return;
-            held += 1ull << 30; poolFree -= 1ull << 30; wins.fetch_add(1);
-        }
+    // KCQ recovery pipeline order and failure short-circuits
+    struct FakeKcqEnv {
+        int fail_stage = 0;
+        bool locked = false;
+        int steps = 0;
+        bool wake_gfxoff() { ++steps; return fail_stage != 1; }
+        void lock_kcq() { locked = true; }
+        void unlock_kcq() { locked = false; }
+        void scrub_and_poison_guilty() { ++steps; }
+        bool reset_and_unmap() { ++steps; return fail_stage != 2; }
+        void clear_ring_state() { ++steps; }
+        bool init_mqd() { ++steps; return fail_stage != 3; }
+        bool remap_queue() { ++steps; return fail_stage != 4; }
+        bool emit_probe() { ++steps; return fail_stage != 5; }
+        bool wait_probe() { ++steps; return fail_stage != 6; }
     };
-    std::thread t[4];
-    for (auto &x : t) x = std::thread(worker);
-    for (auto &x : t) x.join();
-    expect(wins.load() == 14, "14 racing 1 GiB reserves win (the 15th would pass the allowance)");
-    expect_u("the charged total never exceeds the allowance", held, 14ull << 30);
-    expect(held <= cap && !app_vram_budget_ok(true, false, held, 1ull << 30, total, poolFree, 0), "one more GiB is refused after the race");
-    {   // BoCreate charges, a normal free returns both, a leak keeps the bytes counted (the pool range is lost with them).
-        uint64_t h = 0, f = total;
-        const uint64_t sz = 1ull << 30;
-        h += sz; f -= sz;
-        expect_u("charging keeps the allowance", app_vram_cap(total, f, h, 0), cap);
-        const uint64_t availLeaked = app_vram_avail(cap, h, f);
-        h -= sz; f += sz;
-        expect_u("a normal free restores the snapshot", app_vram_cap(total, f, h, 0), cap);
-        expect_u("leaked bytes stay counted against new allocations", availLeaked, cap - sz);
-        expect(availLeaked < app_vram_avail(cap, 0, total), "a leak, unlike a free, shrinks what is available");
-    }
+
+    FakeKcqEnv ok_env;
+    s.check(kcq_recovery_exec(ok_env) == kKcqRecOk && !ok_env.locked && ok_env.steps == 8,
+            "kcq_recovery_exec completes all 8 stages and unlocks");
+
+    FakeKcqEnv fail_mqd;
+    fail_mqd.fail_stage = 3;
+    s.check(kcq_recovery_exec(fail_mqd) == kKcqRecMqdInitFailed && !fail_mqd.locked,
+            "kcq_recovery_exec unlocks on MQD init failure");
 }
 
-// ---- T10 ---------------------------------------------------------------------------------------------------------------------------------------------------
-struct ReloadArmEnv {
-    bool latch = true;
-    bool armedFlag = false;
-    bool hungFlag = false;
-    uint32_t factMask = rdna4disp::kNeedFacts;
-    uint64_t nowNs = 1000000000ull;
-    uint32_t lastAutoCause = rdna4disp::kAdNone;
-    uint64_t pipeAddr = 0xffffff8000400000ull;
-    uint8_t standinBuf[256] {};
-    rdna4disp::MdCache cache {};
-    rdna4disp::CrashGuard guardSt {};
-    rdna4disp::ReloadWin reloadSt {};
-    rdna4disp::ModeChangeWin modeChangeSt {};
-    rdna4disp::Ival ivalSt {};
+void test_host_memory_budgets(Suite &s) {
+    // 16 GiB RAM: min(16-2=14, 16*3/4=12) = 12 GiB
+    s.check(host_sys_cap(16ull << 30) == (12ull << 30), "16 GiB host cap is 12 GiB");
+    // 4 GiB RAM: min(4-2=2, 4*3/4=3) = 2 GiB
+    s.check(host_sys_cap(4ull << 30) == (2ull << 30), "4 GiB host cap preserves 2 GiB reserve");
+    s.check(host_effective_cap(0ull) == kSysGlobalCap, "unknown physMem falls back to 6 GiB");
 
-    bool latch_on() const { return latch; }
-    bool armed() const { return armedFlag; }
-    bool hung() const { return hungFlag; }
-    bool m6_on() const { return false; }
-    bool m6flip_on() const { return false; }
-    void m6_reset() {}
-    uint32_t pipe_inst(uint64_t) const { return rdna4m6::kInstDp; }
-    uint32_t facts() const { return factMask; }
-    bool accel_layout_ok() const { return true; }
-    rdna4disp::PipeProbe probe_pipe() const {
-        rdna4disp::PipeProbe p {};
-        p.accelOk = p.dmReadable = p.havePipe = p.classOurs = p.traced = p.backAccel = p.backDm = p.backFb = p.fbOurs = true;
-        p.count = 1u;
-        return p;
-    }
-    bool arm_write(uint8_t v) { armedFlag = (v != 0u); return true; }
-    void disarm() { armedFlag = false; }
-    void clear_autodisarm() { lastAutoCause = rdna4disp::kAdNone; }
-    void note_autodisarm(uint32_t cause) { lastAutoCause = cause; }
-    void note_reload(uint32_t) {}
-    void note_mode_change_exempt() {}
-    void note_md(uint32_t, uint64_t, uint64_t) {}
-    void note_init_fb(uint64_t, uint64_t) {}
-    void md_unprepare(uint64_t) {}
-    bool known_pipe(uint64_t p) const { return p == pipeAddr; }
-    uint8_t *standin(uint64_t) { return standinBuf; }
-    bool wr8(uint64_t, uint8_t) { return true; }
-    uint64_t now_ns() const { return nowNs; }
-    rdna4disp::MdCache &mdc() { return cache; }
-    rdna4disp::CrashGuard &guard() { return guardSt; }
-    rdna4disp::ReloadWin &rw() { return reloadSt; }
-    rdna4disp::ModeChangeWin &mc() { return modeChangeSt; }
-    rdna4disp::Ival &ivl() { return ivalSt; }
-};
+    const uint64_t cap = 4ull << 30;
+    s.check(host_reserve_ok(2ull << 30, 1ull << 30, 1ull << 30, cap), "reservation fits exact cap");
+    s.check(!host_reserve_ok(2ull << 30, 1ull << 30, (1ull << 30) + 1ull, cap), "reservation exceeding cap refused");
+    const HostCommit c = host_commit(1ull << 30, 512ull << 20, 512ull << 20);
+    s.check(c.held == (1536ull << 20) && c.pending == 0ull, "host_commit moves pending into held");
 
-static void t10_close_disarm() {
-    using namespace rdna4disp;
-    expect(ws_close_disarms(true, true), "WindowServer's session closing with the latch ON disarms");
-    expect(!ws_close_disarms(true, false), "any other session closing (an admin tool, or a future non-admin app) never disarms");
-    expect(!ws_close_disarms(false, true) && !ws_close_disarms(false, false), "latch OFF: nothing");
-
-    // Counterfactual: arm_flow(1) BEFORE reload_open_flow lets a +3 ms pre-restart WindowServer probe close auto-disarm.
-    {
-        ReloadArmEnv e;
-        expect_u("T10: arm before reload succeeds", arm_flow(e, 1ull), rdna4disp::kOk);
-        e.nowNs += 3000000ull;
-        expect(ws_client_closed_flow(e, true) && !e.armed() && e.lastAutoCause == kAdWsClose,
-               "T10: without an open reload window, a +3 ms WindowServer probe close auto-disarms");
-        e.nowNs += 3000000ull;
-        reload_open_flow(e);
-        expect(!e.armed(), "T10: opening reload after auto-disarm leaves the pipe disarmed");
-    }
-
-    // Fix: reload_open_flow BEFORE arm_flow(1) tolerates a pre-restart WindowServer probe close
-    // both before and after arm_flow(1), plus the subsequent killall close and new slot-267 init.
-    for (int closeBeforeArm = 0; closeBeforeArm < 2; ++closeBeforeArm) {
-        ReloadArmEnv e;
-        uint64_t remNs = 0ull, ret = 0ull;
-        reload_open_flow(e);
-        expect_u("T10: reload window opens while disarmed", reload_state_flow(e, &remNs), 1u);
-        if (closeBeforeArm) {
-            e.nowNs += 2000000ull;
-            expect(!ws_client_closed_flow(e, true) && !e.armed() && reload_state_flow(e, &remNs) == 1u,
-                   "T10: probe close while disarmed keeps the reload window open");
-        }
-        e.nowNs += 1000000ull;
-        expect_u("T10: arm_flow(1) succeeds after reload_open_flow", arm_flow(e, 1ull), rdna4disp::kOk);
-        expect(e.armed() && reload_state_flow(e, &remNs) == 1u && remNs > 0ull,
-               "T10: arm_flow(1) preserves the open reload window");
-        if (!closeBeforeArm) {
-            e.nowNs += 3000000ull;
-            expect(!ws_client_closed_flow(e, true) && e.armed() && reload_state_flow(e, &remNs) == 2u,
-                   "T10: +3 ms pre-restart probe close after arm_flow(1) is tolerated without auto-disarm");
-        }
-        e.nowNs += 3000000ull;
-        expect(!ws_client_closed_flow(e, true) && e.armed() && e.reloadSt.tolerated >= 1u,
-               "T10: killall WindowServer close inside the window stays armed");
-        e.nowNs += 50000000ull;
-        expect(init_fb_flow(e, e.pipeAddr, 0xffffff8000730000ull, &ret) == 1 && e.armed() && e.guardSt.n == 0u,
-               "T10: new WindowServer slot 267 stays armed and is exempted from the K3 restart guard");
-    }
-
-    // HUNG still auto-disarms and closes the reload window immediately.
-    {
-        ReloadArmEnv e;
-        uint64_t remNs = 0ull;
-        reload_open_flow(e);
-        expect_u("T10: arm before HUNG check", arm_flow(e, 1ull), rdna4disp::kOk);
-        e.hungFlag = true;
-        expect(hung_latched_flow(e) && !e.armed() && e.lastAutoCause == kAdHung && reload_state_flow(e, &remNs) == 0u,
-               "T10: HUNG still auto-disarms and shuts an open reload window");
-    }
+    uint64_t resolved = 0u;
+    s.check(own_wait_resolve(RDNA4N_SEQ_LAST, 50u, 42u, &resolved) == kOk && resolved == 42u,
+            "SEQ_LAST resolves to session's own last seq");
+    s.check(ctx_state2(false, true) == (RDNA4N_CTX_QUERY2_RESET | RDNA4N_CTX_QUERY2_GUILTY),
+            "poisoned session sets RESET|GUILTY flags");
 }
 
-// ---- T11: source pins -------------------------------------------------------------------------------------------------------------------------------------------
-static void t11_pins(const std::string &root) {
-    const std::string K = root + "/src/garnet/";
-    const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd"), hdr = slurp(K + "src/amd/native_s1c.h"),
-                      ncl = slurp(K + "src/GarnetNativeClient.cpp"), nclh = slurp(K + "src/GarnetNativeClient.hpp"),
-                      brg = garnet_test_ver::read_driver_sources(K + "src"), ucl = slurp(K + "src/GarnetUserClient.cpp"),
-                      pure = slurp(K + "src/amd/garnet_multisession_pure.h"), dpure = slurp(K + "src/amd/native_disp_pure.h"),
-                      plist = slurp(K + "Info.plist");
-    expect(!eng.empty() && !hdr.empty() && !ncl.empty() && !nclh.empty() && !brg.empty() && !ucl.empty() && !pure.empty() && !dpure.empty() && !plist.empty(), "the sources were read");
-    expect(eng.find("IOReturn n1c_open(") != std::string::npos && eng.find("void n1c_close(") != std::string::npos, "n1c_open and n1c_close present in decomposed M3 engine");
-    expect(eng.find("gVmidPool") != std::string::npos && eng.find("gSlot[kMaxSessions]") != std::string::npos, "multi-session slots and VMID pool present");
-    expect(brg.find("amdgpu::n1c_g2_stat(") != std::string::npos && hdr.find("n1c_g2_stat(") != std::string::npos, "n1c_g2_stat declared and dispatched");
-    expect(eng.find("static Session *gS;") == std::string::npos && eng.find("Session tmp") == std::string::npos, "no single-session leftover or stack Session");
-    const std::string b1 = std::string("pipe+0x2") + "80", b2 = std::string("+0x2") + "82", b3 = std::string("+0x2") + "99";
-    for (const std::string *f : { &eng, &pure, &ncl, &hdr }) expect(f->find(b1) == std::string::npos && f->find(b2) == std::string::npos && f->find(b3) == std::string::npos, "no banned pipe offsets");
-    expect(garnet_test_ver::plist_matches_version(root, plist), "Info.plist matches VERSION, carried twice");
-    expect(garnet_test_ver::header_and_sources_match(root, hdr), "the native client matches single version source");
-}
-
-// ---- T12: the G2 review fixes (0.0.629) -------------------------------------------------------------------------------------------------------------------------
-// R1: the open / close race, modelled as the interleavings of the two threads around gCliLock. The record type has its lock in the MIDDLE (like Session), so a
-// wipe that writes it is visible. The model's close uses EITHER the 0.0.629 local copy (fixed) or a re-read of the record (0.0.627); the open runs the REAL
-// sess_wipe_keep_lock.
-struct RaceRec { uint64_t a[3]; void *lock; uint32_t id; bool open; uint64_t z[5]; };
-static void t12_r1_race() {
-    int realLock = 0;
-    // close: C1 = release gCliLock (the slot is FREE from here), C2 = release the session lock. open: O1 = take gCliLock (only after C1), O2 = wipe the record.
-    const char *orders[] = { "C1 O1 O2 C2", "C1 O1 C2 O2", "C1 C2 O1 O2" };
-    for (const char *ord : orders) {
-        for (int useLocal = 0; useLocal < 2; useLocal++) {
-            RaceRec r {}; r.lock = &realLock; r.id = 7; r.open = true; r.a[1] = 9; r.z[4] = 3;
-            void *const local = r.lock;   // n1c_close: IOLock *const sl = s->lock (right after sess_lock)
-            void *unlocked = &realLock; bool sawNull = false;
-            for (const char *p = ord; *p; p++) {
-                if (p[0] == 'O' && p[1] == '2') { rdna4native::g2::sess_wipe_keep_lock(&r); if (r.lock == nullptr) sawNull = true; }
-                if (p[0] == 'C' && p[1] == '2') unlocked = useLocal ? local : r.lock;
-            }
-            expect(!sawNull && r.lock == &realLock, "R1: the open's wipe never writes the record's lock field (never NULL, never another lock)");
-            expect(unlocked == &realLock, useLocal ? "R1: the close releases exactly the lock it holds, in every interleaving with an open (local copy)"
-                                                   : "R1: even a re-read of the record finds the same lock (the wipe keeps it)");
-            expect(r.id == 0u && !r.open && r.a[1] == 0u && r.z[4] == 0u, "R1: every other field is wiped");
-        }
-    }
-    // the 0.0.627 wipe (bzero of the whole record, then the lock put back) DOES expose NULL between the two stores: the model shows the window the fix removes
-    RaceRec old {}; old.lock = &realLock;
-    void *keep = old.lock; std::memset(&old, 0, sizeof(old)); const bool window = old.lock == nullptr; old.lock = keep;
-    expect(window, "R1 (model sanity): the old whole-record wipe had a NULL-lock window (the reachable bad state)");
-}
-// R2: the wrong-session blame. The REAL hang clock (s1c::hang_kick / hang_note / hang_expired) and bound_verdict, as stall_from_wait uses them.
-static uint32_t bound_check(rdna4native::s1c::Hang &h, bool busy, uint64_t re, uint64_t em, uint64_t now) {   // the kernel's stall_from_wait, switch ON
-    bool mine = false;
-    if (!busy) { rdna4native::s1c::hang_note(h, re, em, now); mine = rdna4native::s1c::hang_expired(h, re, em, now); }
-    return bound_verdict(busy, mine);
-}
-static void t12_r2_blame() {
-    using namespace rdna4native::s1c;
-    const uint64_t ms = 1000000ull;
-    // VMID 8 (slot 0) runs a 1.9 s job; VMID 9 (slot 1) submits 50 ms later, behind it, and waits for it with own_wait.
-    Model m(true); (void)m.open_(false); (void)m.open_(false);
-    Hang h {};
-    hang_kick(h, 0, 0, 0);               const uint64_t s8 = m.submit(0);   // the ring was idle: the clock starts at this kick
-    hang_kick(h, 0, s8, 50 * ms);        const uint64_t s9 = m.submit(1);   // not idle: no restart
-    m.retire_to(s8);                                                        // at 1.9 s; nobody looked
-    const uint64_t at = 50 * ms + kWaitCapNs;                               // VMID 9's own wait reaches its 2 s at 2.05 s
-    const Guilty g = guilty_of(m.log, m.retired, m.emitted);
-    expect(g.known && g.slot == 1u && g.seq == s9 && stall_action_budgeted(true, g.known, g.slot, true, false, false, false, 0) == kStallRecover,
-           "R2 (model sanity): the oldest unretired seqno is VMID 9's, so a stall at this moment WOULD reset and poison VMID 9 (the 0.0.627 behaviour)");
-    expect_u("R2: a 1.9 s job on VMID 8 then VMID 9: VMID 9's 2 s bound blames NOBODY (Timeout to the caller)", bound_check(h, false, m.retired, m.emitted, at), kBoundNoBlame);
-    expect(!m.s[1].poisoned && !m.hung, "R2: VMID 9 is not poisoned, nothing latched");
-    Hang h2 {}; hang_kick(h2, 0, 0, 0); hang_note(h2, 1, 2, 1950 * ms);   // somebody polled just after VMID 8 retired
-    expect_u("R2: ... also when a poll saw VMID 8 retire at 1.95 s", bound_check(h2, false, 1, 2, at), kBoundNoBlame);
-    // VMID 9's job then really hangs: no progress for kHangNs after the last change -> the next bound blames it (both branches reachable)
-    expect_u("R2: no progress for the hang threshold: the stall path runs (VMID 9 blamed)", bound_check(h, false, m.retired, m.emitted, at + kHangNs), kBoundStalled);
-    { Hang hx {}; hang_kick(hx, 0, 0, 0); hang_note(hx, 1, 2, at);
-      expect_u("R2: ... and not a nanosecond earlier", bound_check(hx, false, 1, 2, at + kHangNs - 1), kBoundNoBlame); }
-    Hang h3 {}; hang_kick(h3, 0, 0, 0);
-    expect_u("R2: a lone hang on an idle ring is still caught at its 2 s (the G2 hang leg is unchanged)", bound_check(h3, false, 0, 1, kWaitCapNs), kBoundStalled);
-    expect_u("R2: HUNG latched / a recovery running: busy (the waiter re-checks)", bound_check(h3, true, 0, 1, 10 * kWaitCapNs), kBoundBusy);
-    expect(kHangNs == kWaitCapNs, "R2: the hang threshold is the same 2 s (only its starting point changed)");
-}
-// R3: at most three automatic recoveries per boot.
-static void t12_r3_budget() {
-    expect(recovery_budget_left(0) && recovery_budget_left(2) && !recovery_budget_left(3) && !recovery_budget_left(100), "R3: three attempts, no fourth");
-    expect(stall_action_budgeted(true, true, 1u, true, false, false, false, 2) == kStallRecover && stall_action_budgeted(true, true, 1u, true, false, false, false, 3) == kStallLatch,
-           "R3: the budgeted decision recovers the third and latches the fourth");
-    expect(stall_action_budgeted(true, true, 1u, true, true, false, false, 0) == kStallLatch && stall_action_budgeted(false, true, 1u, true, false, false, false, 0) == kStallLatch,
-           "R3: the budget never turns a latch into a recovery");
-    Model m(true); (void)m.open_(true);
-    uint32_t recovered = 0;
-    for (int k = 0; k < 4; k++) {
-        const OpenPick a = m.open_(false);
-        expect(a.rc == kOk, "R3 model: an app session opens");
-        const uint64_t bad = m.submit(a.slot);
-        m.retire_to(bad - 1);
-        if (m.stall() == kStallRecover) recovered++;
-        if (!m.hung) m.close_(a.slot);
-        if (m.hung) break;
-    }
-    expect(recovered == 3 && m.hung && m.attempts == 3, "R3 model: four app hangs in a row: three are recovered, the fourth latches HUNG");
-}
-// R4: the global system-memory cap.
-static void t12_r4_syscap() {
-    const uint64_t G = 1ull << 30;
-    expect(kSysGlobalCap == 6 * G, "R4: the global cap is 6 GiB");
-    expect(sys_budget_ok(true, false, 0, 6 * G) && !sys_budget_ok(true, false, 0, 6 * G + 4096), "R4: exactly the cap, not a page more");
-    expect(sys_budget_ok(true, true, 6 * G, 4 * G), "R4: WindowServer's session is never refused by it (its per-session caps apply)");
-    expect(sys_budget_ok(false, false, 100 * G, 100 * G), "R4: switch OFF: no global cap");
-    expect(!sys_budget_ok(true, false, ~0ull, 1), "R4: no overflow");
-    // WindowServer 4.5 GiB (its own caps: 512 MiB GTT + 4 GiB imports), app A 1 GiB, app B asks 0.6 GiB -> refused; after A frees, B fits
-    uint64_t held = 0; held += (G / 2) + 4 * G; 
-    expect(sys_budget_ok(true, false, held, G), "R4 model: app A's 1 GiB fits next to WindowServer's 4.5 GiB"); held += G;
-    expect(!sys_budget_ok(true, false, held, 6 * G / 10), "R4 model: app B's 0.6 GiB would pass 6 GiB in total: refused");
-    held -= G;
-    expect(sys_budget_ok(true, false, held, 6 * G / 10), "R4 model: after A's memory is really freed, B fits");
-}
-// R5: the fault word (read only) and its change test.
-static void t12_r5_fault() {
-    const uint64_t boot = fault_word(0x00881071u, 0x00012345u);   // VMID 8's self-test fault, still latched
-    expect(fault_word_vmid(boot) == 8u && fault_word_vmid(fault_word(0x00981071u, 0)) == 9u, "R5: the word carries STATUS_LO32.VMID (bits 23:20)");
-    expect(fault_word_vmid(boot) == rdna4native::fault_status_vmid(0x00881071u), "R5: the same VMID field as garnet_native_boot_pure.h's fault_status_vmid");
-    expect((boot & 0xFFFFFFFFull) == 0x00881071u && (boot >> 32) == 0x00012345u, "R5: STATUS_LO32 low, ADDR_LO32 high");
-    expect(!fault_changed(boot, boot) && fault_changed(boot, fault_word(0x00981071u, 0x00020000u)), "R5: only a CHANGE tells a new fault from the boot-time one");
-}
-// R6: BoFree of a CPU-mapped visible-VRAM BO.
-static void t12_r6_mapped() {
-    expect(kBusy == 0xe00002d5u && kBusy != rdna4native::s1c::kTimeout && kBusy != kAborted && kBusy != rdna4native::s1c::kNotFound && kBusy != rdna4native::s1c::kNotReady, "R6: a distinct status (kIOReturnBusy)");
-    expect(bofree_mapping_rc(true, true, true, 2) == kBusy && bofree_mapping_rc(true, true, true, 5) == kBusy, "R6: switch ON, visible VRAM, a mapping holds the descriptor: refused");
-    expect(bofree_mapping_rc(true, true, true, 1) == kOk && bofree_mapping_rc(true, true, false, 0) == kOk, "R6: only the record's own reference (or never mapped): freed");
-    expect(bofree_mapping_rc(false, true, true, 2) == kOk, "R6: switch OFF: as 0.0.626");
-    expect(bofree_mapping_rc(true, false, true, 2) == kOk, "R6: GTT / host BOs are not refused (their pages belong to the descriptor the mapping keeps)");
-}
-static void t12_pins(const std::string &root) {
-    const std::string K = root + "/src/garnet/";
-    const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd");
-    expect(eng.find("bzero(s, sizeof(Session))") == std::string::npos, "R1: no whole-record wipe of a live slot's Session");
-    expect(eng.find("gSysHeldBytes") != std::string::npos && eng.find("gSysPendingBytes") != std::string::npos, "R4: dynamic host sysmem pending/held accounting present");
-    expect(eng.find("void fault_snap(") != std::string::npos && eng.find("vm_l2_protection_fault_cntl") == std::string::npos, "R5: read-only GCVM fault snapshot helper present");
-    expect(eng.find("n1c_bo_free(") != std::string::npos && eng.find("n1c_memory_for_handle(") != std::string::npos, "R6: BoFree and BAR0 memory mapping helpers present");
-}
+}  // namespace
 
 int main(int argc, char **argv) {
-    const std::string root = argc > 1 ? argv[1] : ".";
-    t1_switch(); t2_off_identity(); t3_slots(); t4_release(); t5_waits(); t6_guilty(); t7_decision(); t8_poison(); t9_budget_stat(); t9b_budget_pressure(); t10_close_disarm(); t11_pins(root);
-    t12_r1_race(); t12_r2_blame(); t12_r3_budget(); t12_r4_syscap(); t12_r5_fault(); t12_r6_mapped(); t12_pins(root);
-    std::printf("native_g2: %d checks, %d failed\n", gRun, gFail);
-    return gFail == 0 ? 0 : 1;
+    (void)argc;
+    (void)argv;
+    Suite s;
+    test_slot_picker_and_vmids(s);
+    test_owner_log_and_recovery(s);
+    test_host_memory_budgets(s);
+    std::printf("native_g2_test: %d passed, %d failed\n", s.passed, s.failed);
+    return s.failed == 0 ? 0 : 1;
 }

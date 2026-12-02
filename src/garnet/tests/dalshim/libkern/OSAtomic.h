@@ -1,5 +1,15 @@
-#pragma once
-#include <stdint.h>
-typedef uint32_t UInt32;
-extern "C" bool OSCompareAndSwap(UInt32, UInt32, volatile UInt32 *);
-extern "C" bool OSCompareAndSwapPtr(void *, void *, void *volatile *);
+// SPDX-License-Identifier: MIT
+// Copyright 2026 Garnet Contributors
+#ifndef GARNET_DALSHIM_LIBKERN_OSATOMIC_H
+#define GARNET_DALSHIM_LIBKERN_OSATOMIC_H
+
+#include <cstdint>
+
+using UInt32 = std::uint32_t;
+
+extern "C" {
+bool OSCompareAndSwap(UInt32 expected, UInt32 desired, volatile UInt32 *target);
+bool OSCompareAndSwapPtr(void *expected, void *desired, void *volatile *target);
+}
+
+#endif

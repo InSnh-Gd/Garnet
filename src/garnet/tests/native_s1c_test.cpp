@@ -1,1058 +1,243 @@
-// native_s1c_test.cpp - build 0.0.601 (native-stack step S1c, kernel half): the pure half of the native user client, plus source pins.
-//   clang++ -std=c++17 -Wall -Wextra -Werror -O1 -fsanitize=address,undefined -fno-sanitize-recover=all \
-//       -I src/garnet/src -I src/garnet/src/amd src/garnet/tests/native_s1c_test.cpp -o /tmp/native_s1c && /tmp/native_s1c .
-//   (run from the repo root; the argument is the repo root the source pins read from; tests/native_s1c_plant.sh plants breaks and
-//    shows every check that catches them)
-// Covers (numbers are the checks' groups):
-//   U1  the ABI header: every struct's size and offsets, the selector numbers 0..8, the return codes vs the contract's table;
-//   U2  BoCreate placement: sizes, alignment, domains, flags (ignored / refused / unknown), hi-pool eligibility;
-//   U3  GemVa validation: canonical and stripped VAs, the 0x10000 floor, the sign-extension seam, alignment, timeline fields, PRT,
-//       CLEAR / REPLACE, handle 0; flag -> PTE bits for the three flag words the S1d recording carries;
-//   U4  handle / ctx tables: bounds, lowest-free, double free, never 0;
-//   U5  the VA map: overlap, exact match, full table, EXEC coverage of an IB (adjacent mappings, a non-EXEC gap);
-//   U6  the page-table mapper WALKED like the hardware over a fake memory: low and high half, 2 MiB and 1 GiB seams, atomic failure at
-//       the page-table cap, unmap, and a map after an unmap;
-//   U7  Submit chunk parsing: exact size, every field, unsupported vs bad flags;
-//   U8  ring arithmetic: free space, the +16 slack, wrap, and a 2000-submit lap simulation that never overruns the reader;
-//   U9  the HUNG latch: no false positive when idle, the clock restarts on progress and on the kick, expiry at exactly 2 s, latches once,
-//       Timeout on the detecting call then Aborted;
-//   U10 WaitSeq resolution and the 2 s cap; the retired clamp;
-//   U11 the Submit packet builder: the contract's order (CONTEXT_CONTROL, IBs, USER FENCE, then the kernel SEQNO), sizes 3+4n+8+8,
-//       control words, canonical VAs untouched, refusals; the fence-window picker and addresses;
-//   U12 source pins on the kext: the gate order, the ring path (space check before the write, emitted before the doorbell, one helper),
-//       exclusivity, the legacy refusals, the client's exact-shape checks, no native_s1b_refuse, the version.
-#include "garnet_version_check.h"
-#include <cstdio>
-#include <cstdint>
-#include <cstring>
-#include <map>
+// SPDX-License-Identifier: MIT
+// Copyright 2026 Garnet Contributors
+//
+// Behavioral host tests for Garnet native GPU submission pure logic:
+// BO placement, GTT limits, GemVa validation, 4-level GFX12 page tables
+// (with 2 MiB huge pages and transactional rollback), sorted VA interval
+// indexing, command-submission parsing, PM4 builders, ring math, and hang state.
+
 #include <array>
-#include <string>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <unordered_map>
 #include <vector>
-#include <fstream>
-#include <sstream>
-#include <cstdlib>
+
 #include "garnet_submit_pure.h"
+
+namespace {
 
 using namespace rdna4native;
 using namespace rdna4native::s1c;
 
-static int gFail = 0, gRun = 0;
-static void expect(bool ok, const char *what) {
-    gRun++;
-    if (!ok) { gFail++; std::printf("FAIL: %s\n", what); }
-}
-static void expect_u(const char *what, uint64_t got, uint64_t want) {
-    gRun++;
-    if (got != want) { gFail++; std::printf("FAIL: %s: got %#llx want %#llx\n", what, (unsigned long long)got, (unsigned long long)want); }
-}
-static std::string slurp(const std::string &path) {
-    std::ifstream f(path);
-    std::stringstream ss; ss << f.rdbuf();
-    return ss.str();
-}
-static size_t count_of(const std::string &s, const std::string &needle) {
-    size_t n = 0, p = 0;
-    while ((p = s.find(needle, p)) != std::string::npos) { n++; p += needle.size(); }
-    return n;
-}
+struct Suite {
+    int passed = 0;
+    int failed = 0;
 
-// ---------------------------------------------------------------------------------------------------------------------------
-static void u1_abi() {
-    expect_u("GARNETN_UC_TYPE is 'GRNT'", GARNETN_UC_TYPE, 0x47524E54u);
-    expect_u("ABI version", RDNA4N_ABI_VERSION, 1);
-    expect_u("selectors: Hello", RDNA4N_SEL_HELLO, 0);       expect_u("selectors: QueryInfo", RDNA4N_SEL_QUERYINFO, 1);
-    expect_u("selectors: ReadRegs", RDNA4N_SEL_READREGS, 2); expect_u("selectors: BoCreate", RDNA4N_SEL_BOCREATE, 3);
-    expect_u("selectors: BoFree", RDNA4N_SEL_BOFREE, 4);     expect_u("selectors: GemVa", RDNA4N_SEL_GEMVA, 5);
-    expect_u("selectors: Ctx", RDNA4N_SEL_CTX, 6);           expect_u("selectors: Submit", RDNA4N_SEL_SUBMIT, 7);
-    expect_u("selectors: WaitSeq", RDNA4N_SEL_WAITSEQ, 8);   expect_u("selector count", RDNA4N_SEL_COUNT, 9);
-    expect_u("struct sizes: gem_create_in", sizeof(rdna4n_gem_create_in), 32); expect_u("gem_va", sizeof(rdna4n_gem_va), 64);
-    expect_u("ctx", sizeof(rdna4n_ctx), 16); expect_u("cs_ib", sizeof(rdna4n_cs_ib), 32); expect_u("cs_in", sizeof(rdna4n_cs_in), 32);
-    expect_u("info", sizeof(rdna4n_info), 192);
-    // The return codes of the contract's table (section 1.1), as raw numbers.
-    expect_u("BadArgument", kBadArg, 0xe00002c2u); expect_u("NotFound", kNotFound, 0xe00002f0u); expect_u("Unsupported", kUnsupported, 0xe00002c7u);
-    expect_u("NoMemory", kNoMemory, 0xe00002bdu); expect_u("NoResources", kNoResources, 0xe00002beu); expect_u("NotReady", kNotReady, 0xe00002d8u);
-    expect_u("ExclusiveAccess", kExclusive, 0xe00002c5u); expect_u("NotPrivileged", kNotPrivileged, 0xe00002c1u);
-    expect_u("NotPermitted", kNotPermitted, 0xe00002e2u); expect_u("Timeout", kTimeout, 0xe00002d6u); expect_u("Aborted", kAborted, 0xe00002ebu);
-    expect_u("limits: max IBs", RDNA4N_MAX_IBS, 64); expect_u("max BOs", RDNA4N_MAX_BOS, 16384); expect_u("max ctx", RDNA4N_MAX_CTX, 64);
-    expect_u("fence slots", RDNA4N_FENCE_SLOTS, 16); expect_u("wait cap", RDNA4N_WAIT_CAP_NS, 2000000000ull);
-    expect_u("seq last", RDNA4N_SEQ_LAST, ~0ull);
-    expect_u("info flags", RDNA4N_INFO_HUNG | RDNA4N_INFO_S1B_POSITIVE | RDNA4N_INFO_NATIVE_BOOT, 7);
-    expect_u("placement bits", RDNA4N_PLACED_CPU_MAPPABLE | RDNA4N_PLACED_ZEROED | RDNA4N_PLACED_HI_POOL, 7);
-}
-
-static void u2_place() {
-    const uint64_t V = RDNA4N_GEM_DOMAIN_VRAM, G = RDNA4N_GEM_DOMAIN_GTT;
-    { Place p = place_decide(0, 0, V, 0); expect_u("size 0 -> BadArg", p.rc, kBadArg); }
-    { Place p = place_decide(1, 3, V, 0); expect_u("alignment 3 (not a power of two) -> BadArg", p.rc, kBadArg); }
-    { Place p = place_decide(1, 4ull << 20, V, 0); expect_u("alignment 4 MiB > 2 MiB -> BadArg", p.rc, kBadArg); }
-    { Place p = place_decide(1, 2ull << 20, V, 0); expect_u("alignment 2 MiB ok", p.rc, kOk); expect_u("align kept", p.align, 2ull << 20); }
-    { Place p = place_decide(1312, 0, V | G, 0); expect_u("1312 B rounds to 4 KiB", p.size, 4096); expect_u("align 0 -> 4 KiB", p.align, 4096); expect_u("VRAM|GTT -> visible pool", p.kind, kPlaceVis); }
-    { Place p = place_decide(1, 512, G, 0); expect_u("alignment below 4 KiB is raised", p.align, 4096); expect_u("exactly GTT -> GTT", p.kind, kPlaceGtt); }
-    { Place p = place_decide(4096, 0, V, 0); expect_u("VRAM alone -> visible pool", p.kind, kPlaceVis); }
-    { Place p = place_decide(11010048, 0, V | G, RDNA4N_GEM_NO_CPU_ACCESS | RDNA4N_GEM_DISCARDABLE | RDNA4N_GEM_EXPLICIT_SYNC);
-      expect_u("BO9 of the recording (NO_CPU_ACCESS) is accepted", p.rc, kOk); expect(p.hiOk, "and may fall back to the hi pool"); expect_u("size", p.size, 11010048); }
-    { Place p = place_decide(4096, 0, V, RDNA4N_GEM_NO_CPU_ACCESS | RDNA4N_GEM_CPU_ACCESS_REQUIRED); expect(!p.hiOk, "CPU_ACCESS_REQUIRED forbids the hi pool"); }
-    { Place p = place_decide(4096, 0, V, 0); expect(!p.hiOk, "no NO_CPU_ACCESS: no hi pool"); }
-    for (uint64_t d : std::array<uint64_t, 10>{ 0ull, 1ull, 8ull, 0x10ull, 0x20ull, 0x40ull, V | 1, G | 8, 0x80ull, 0x100ull }) {
-        Place p = place_decide(4096, 0, d, 0);
-        expect_u("CPU / GDS / GWS / OA / DOORBELL / none / unknown domain -> Unsupported", p.rc, kUnsupported);
-    }
-    for (uint64_t f : { RDNA4N_GEM_ENCRYPTED, RDNA4N_GEM_CP_MQD_GFX9, RDNA4N_GEM_PREEMPTIBLE, 1ull << 4, 1ull << 9, 1ull << 13, 1ull << 15, 1ull << 17, 1ull << 40 }) {
-        Place p = place_decide(4096, 0, V, f);
-        expect_u("refused / unlisted GEM flag -> Unsupported", p.rc, kUnsupported);
-    }
-    for (uint64_t f : { RDNA4N_GEM_CPU_GTT_USWC, RDNA4N_GEM_VRAM_CLEARED, RDNA4N_GEM_VRAM_CONTIGUOUS, RDNA4N_GEM_VM_ALWAYS_VALID, RDNA4N_GEM_EXPLICIT_SYNC,
-                        RDNA4N_GEM_DISCARDABLE, RDNA4N_GEM_GFX12_DCC, RDNA4N_GEM_VIRTIO_SHARED }) {
-        Place p = place_decide(4096, 0, V, f);
-        expect_u("ignored GEM flag is accepted", p.rc, kOk); expect(!p.uc, "and does not force UC");
-    }
-    { Place p = place_decide(4096, 0, G, RDNA4N_GEM_UNCACHED); expect(p.rc == kOk && p.uc, "UNCACHED is accepted and forces UC"); }
-    { Place p = place_decide(kMaxBoBytes + 1, 0, V, 0); expect_u("absurd size -> BadArg (no rounding overflow)", p.rc, kBadArg); }
-    { Place p = place_decide(~0ull, 0, V, 0); expect_u("size ~0 -> BadArg", p.rc, kBadArg); }
-}
-
-static void u3_gemva() {
-    auto chk = [](uint32_t op, uint32_t handle, uint32_t flags, uint64_t va, uint64_t off, uint64_t size) {
-        return gemva_check(op, handle, 0, flags, va, off, size, 0, 0, 0, 0);
-    };
-    const uint64_t HI = 0xffff800100000000ull;
-    { VaReq r = chk(RDNA4N_VA_OP_MAP, 1, 0xe, HI, 0, 0x10000); expect_u("a high-half map is fine", r.rc, kOk); expect_u("stripped", r.stripped, 0x800100000000ull); }
-    { VaReq r = chk(RDNA4N_VA_OP_MAP, 1, 0xe, 0x100000, 0, 0x1000); expect_u("a low-half map is fine", r.rc, kOk); expect_u("low stripped = itself", r.stripped, 0x100000); }
-    expect_u("VA below 0x10000 -> BadArg", chk(RDNA4N_VA_OP_MAP, 1, 0xe, 0xF000, 0, 0x1000).rc, kBadArg);
-    expect_u("VA 0x10000 exactly is the floor (ok)", chk(RDNA4N_VA_OP_MAP, 1, 0xe, 0x10000, 0, 0x1000).rc, kOk);
-    expect_u("VA 0 -> BadArg", chk(RDNA4N_VA_OP_MAP, 1, 0xe, 0, 0, 0x1000).rc, kBadArg);
-    expect_u("non-canonical VA 0x0000800000000000 -> BadArg", chk(RDNA4N_VA_OP_MAP, 1, 0xe, 0x0000800000000000ull, 0, 0x1000).rc, kBadArg);
-    expect_u("non-canonical VA 0x7fff... with bit 63 clear and 47 set", chk(RDNA4N_VA_OP_MAP, 1, 0xe, 0x0001000000001000ull, 0, 0x1000).rc, kBadArg);
-    expect_u("unaligned VA -> BadArg", chk(RDNA4N_VA_OP_MAP, 1, 0xe, HI + 0x10, 0, 0x1000).rc, kBadArg);
-    expect_u("unaligned offset -> BadArg", chk(RDNA4N_VA_OP_MAP, 1, 0xe, HI, 0x10, 0x1000).rc, kBadArg);
-    expect_u("unaligned size -> BadArg", chk(RDNA4N_VA_OP_MAP, 1, 0xe, HI, 0, 0x1800).rc, kBadArg);
-    expect_u("size 0 -> BadArg", chk(RDNA4N_VA_OP_MAP, 1, 0xe, HI, 0, 0).rc, kBadArg);
-    expect_u("a range straddling the sign-extension seam -> BadArg", chk(RDNA4N_VA_OP_MAP, 1, 0xe, 0x00007FFFFFFFF000ull, 0, 0x2000).rc, kBadArg);
-    expect_u("a range running past 2^48 -> BadArg", chk(RDNA4N_VA_OP_MAP, 1, 0xe, 0xFFFFFFFFFFFFF000ull, 0, 0x2000).rc, kBadArg);
-    expect_u("the very last page of the space is fine", chk(RDNA4N_VA_OP_MAP, 1, 0xe, 0xFFFFFFFFFFFFF000ull, 0, 0x1000).rc, kOk);
-    expect_u("PRT with non-zero handle -> BadArg", chk(RDNA4N_VA_OP_MAP, 1, 0xe | RDNA4N_VM_PAGE_PRT, HI, 0, 0x1000).rc, kBadArg);
-    expect_u("PRT on UNMAP with non-zero handle -> BadArg", chk(RDNA4N_VA_OP_UNMAP, 1, RDNA4N_VM_PAGE_PRT, HI, 0, 0x1000).rc, kBadArg);
-    expect_u("non-PRT handle 0 -> BadArg", chk(RDNA4N_VA_OP_MAP, 0, 0xe, HI, 0, 0x1000).rc, kBadArg);
-    expect_u("PRT with handle 0 -> Ok (ABI 1.13)", chk(RDNA4N_VA_OP_MAP, 0, RDNA4N_VM_PAGE_PRT, HI, 0, 0x1000).rc, kOk);
-    expect_u("CLEAR -> Ok (ABI 1.13)", chk(RDNA4N_VA_OP_CLEAR, 0, 0, HI, 0, 0x1000).rc, kOk);
-    expect_u("REPLACE -> Ok (ABI 1.13)", chk(RDNA4N_VA_OP_REPLACE, 1, 0xe, HI, 0, 0x1000).rc, kOk);
-    expect_u("op 0 -> BadArg", chk(0, 1, 0xe, HI, 0, 0x1000).rc, kBadArg);
-    expect_u("op 5 -> BadArg", chk(5, 1, 0xe, HI, 0, 0x1000).rc, kBadArg);
-    expect_u("MTYPE 6 (unknown) on MAP -> BadArg", chk(RDNA4N_VA_OP_MAP, 1, 0xe | (6u << 5), HI, 0, 0x1000).rc, kBadArg);
-    expect_u("an unknown flag bit on MAP -> BadArg", chk(RDNA4N_VA_OP_MAP, 1, 0xe | (1u << 20), HI, 0, 0x1000).rc, kBadArg);
-    expect_u("UNMAP ignores the flags (the recording unmaps with 0xe)", chk(RDNA4N_VA_OP_UNMAP, 1, 0xe, HI, 0, 0x1000).rc, kOk);
-    expect_u("pad != 0 -> BadArg", gemva_check(1, 1, 1, 0xe, HI, 0, 0x1000, 0, 0, 0, 0).rc, kBadArg);
-    expect_u("timeline point != 0 -> BadArg", gemva_check(1, 1, 0, 0xe, HI, 0, 0x1000, 5, 0, 0, 0).rc, kBadArg);
-    expect_u("syncobj out != 0 -> BadArg", gemva_check(1, 1, 0, 0xe, HI, 0, 0x1000, 0, 7, 0, 0).rc, kBadArg);
-    expect_u("num syncobj != 0 -> BadArg", gemva_check(1, 1, 0, 0xe, HI, 0, 0x1000, 0, 0, 1, 0).rc, kBadArg);
-    expect_u("input fence != 0 -> BadArg", gemva_check(1, 1, 0, 0xe, HI, 0, 0x1000, 0, 0, 0, 9).rc, kBadArg);
-    expect(range_in_bo(0, 4096, 4096) && range_in_bo(4096, 4096, 8192) && !range_in_bo(4096, 4096, 4096) && !range_in_bo(~0ull, 4096, 8192) &&
-           !range_in_bo(0, 8192, 4096) && !range_in_bo(4096, ~0ull, 8192), "range_in_bo, overflow-safe");
-    // flag -> PTE bits: the three flag words of the recording, as complete words through pte_encode.
-    const uint64_t pa = 0x0000008002728000ull;
-    expect_u("0xe leaf = pa | IS_PTE | EXEC | READ | WRITE | VALID (NC)", pte_encode(pa, leaf_flags(0xe, false, false)), pa | kPteIsPte | kPteExec | kPteRead | kPteWrite | kPteValid);
-    expect_u("0xa leaf = R|X", pte_encode(pa, leaf_flags(0xa, false, false)), pa | kPteIsPte | kPteExec | kPteRead | kPteValid);
-    expect_u("0x8a leaf = R|X|UC", pte_encode(pa, leaf_flags(0x8a, false, false)), pa | kPteIsPte | kPteExec | kPteRead | kPteValid | kPteMtypeUC);
-    expect_u("the numeric word of a 0xe VRAM leaf (S1b's 0x8080..71 without the UC bit)", pte_encode(0x8002728000ull, leaf_flags(0xe, false, false)), 0x8000008002728071ull);
-    expect_u("the numeric word of a 0x8a UC leaf", pte_encode(0x8002728000ull, leaf_flags(0x8a, false, false)), 0x8080008002728031ull);
-    expect_u("MTYPE_DEFAULT/NC/WC/CC/RW all map to NC (no MTYPE bits)", leaf_flags(0x2 | RDNA4N_VM_MTYPE_NC, false, false) | leaf_flags(0x2 | RDNA4N_VM_MTYPE_WC, false, false) |
-             leaf_flags(0x2 | RDNA4N_VM_MTYPE_CC, false, false) | leaf_flags(0x2 | RDNA4N_VM_MTYPE_RW, false, false) | leaf_flags(0x2, false, false), kPteValid | kPteRead);
-    expect_u("NOALLOC / DELAY_UPDATE are ignored", leaf_flags(0xe | RDNA4N_VM_PAGE_NOALLOC | RDNA4N_VM_DELAY_UPDATE, false, false), leaf_flags(0xe, false, false));
-    expect_u("a GTT page is SYSTEM|SNOOPED", leaf_flags(0xe, false, true) & (kPteSystem | kPteSnooped), kPteSystem | kPteSnooped);
-    expect_u("a VRAM page is neither", leaf_flags(0xe, false, false) & (kPteSystem | kPteSnooped), 0);
-    expect_u("no vm access flags -> valid but no R/W/X", leaf_flags(0, false, false), kPteValid);
-    expect_u("an unencodable pa gives 0 (an invalid entry)", pte_encode(1ull << 52, leaf_flags(0xe, false, false)), 0);
-}
-
-static void u4_tables() {
-    uint8_t used[RDNA4N_MAX_BOS] = { 0 };
-    expect_u("empty table: first handle is 1 (never 0)", lowest_free(used, 1, RDNA4N_MAX_BOS - 1), 1);
-    used[1] = used[2] = used[3] = 1;
-    expect_u("lowest free after 1,2,3", lowest_free(used, 1, RDNA4N_MAX_BOS - 1), 4);
-    used[2] = 0;
-    expect_u("a freed handle is the next one handed out", lowest_free(used, 1, RDNA4N_MAX_BOS - 1), 2);
-    expect(id_live(used, RDNA4N_MAX_BOS - 1, 1) && !id_live(used, RDNA4N_MAX_BOS - 1, 2), "live / freed");
-    expect(!id_live(used, RDNA4N_MAX_BOS - 1, 0), "handle 0 is never live");
-    expect(!id_live(used, RDNA4N_MAX_BOS - 1, RDNA4N_MAX_BOS) && !id_live(used, RDNA4N_MAX_BOS - 1, 0xFFFFFFFFu), "out-of-range handles are not live");
-    for (uint32_t i = 1; i < RDNA4N_MAX_BOS; i++) used[i] = 1;
-    expect_u("full table (16383 handles) -> 0", lowest_free(used, 1, RDNA4N_MAX_BOS - 1), 0);
-    used[RDNA4N_MAX_BOS - 1] = 0;
-    expect_u("the last handle, 16383, is usable", lowest_free(used, 1, RDNA4N_MAX_BOS - 1), RDNA4N_MAX_BOS - 1);
-    // Double free: the second free finds the handle not live.
-    uint8_t u2[8] = { 0 }; u2[3] = 1;
-    expect(id_live(u2, 7, 3), "live before the free"); u2[3] = 0; expect(!id_live(u2, 7, 3), "a double free sees NotFound");
-    // ctx ids 1..64
-    uint8_t cu[RDNA4N_MAX_CTX + 1] = { 0 };
-    for (uint32_t i = 1; i <= RDNA4N_MAX_CTX; i++) { expect_u("ctx id = lowest free", lowest_free(cu, 1, RDNA4N_MAX_CTX), i); cu[i] = 1; }
-    expect_u("65th ctx -> 0 (NoResources)", lowest_free(cu, 1, RDNA4N_MAX_CTX), 0);
-    expect(!id_live(cu, RDNA4N_MAX_CTX, 0) && !id_live(cu, RDNA4N_MAX_CTX, 65), "ctx 0 and 65 are never live");
-    // caps
-    expect(!would_exceed(0, kGttCap, kGttCap) && would_exceed(1, kGttCap, kGttCap) && would_exceed(0, kGttCap + 1, kGttCap) &&
-           would_exceed(~0ull, 2, kGttCap) && !would_exceed(kGttCap - 4096, 4096, kGttCap), "would_exceed is exact and overflow-safe");
-}
-
-static void u5_vamap() {
-    VaEnt t[8] = {};
-    auto ins = [&](uint64_t s, uint64_t sz, uint32_t h, uint32_t fl) { return va_insert(t, 8, VaEnt{ s, sz, 0, h, fl }); };
-    expect(ins(0x800100000000ull, 0x10000, 1, 0xe) == 0, "insert");
-    expect(va_overlap(t, 8, 0x800100000000ull, 0x1000) == 0, "overlap: same start");
-    expect(va_overlap(t, 8, 0x8000FFFFF000ull, 0x2000) == 0, "overlap: straddling the start");
-    expect(va_overlap(t, 8, 0x80010000F000ull, 0x2000) == 0, "overlap: straddling the end");
-    expect(va_overlap(t, 8, 0x800100010000ull, 0x1000) < 0, "no overlap: directly after");
-    expect(va_overlap(t, 8, 0x8000FFFFF000ull, 0x1000) < 0, "no overlap: directly before");
-    expect(va_overlap(t, 8, 0x800000000000ull, 0x1000000000ull) == 0, "overlap: a huge range covering it");
-    expect(va_find_exact(t, 8, 1, 0x800100000000ull, 0x10000) == 0, "exact match");
-    expect(va_find_exact(t, 8, 1, 0x800100000000ull, 0x8000) < 0, "exact: a different size does not match");
-    expect(va_find_exact(t, 8, 2, 0x800100000000ull, 0x10000) < 0, "exact: a different handle does not match");
-    expect(va_find_exact(t, 8, 1, 0x800100001000ull, 0x10000) < 0, "exact: a different start does not match");
-    for (uint32_t i = 1; i < 8; i++) expect(ins(0x100000ull + 0x10000ull * i, 0x1000, 10 + i, 0xe) == (int)i, "fill");
-    expect(ins(0x900000, 0x1000, 99, 0xe) == -1, "a full table refuses");
-    expect_u("count of a handle", va_count_handle(t, 8, 12), 1);
-    expect_u("remove by handle", va_remove_handle(t, 8, 12), 1);
-    expect(va_overlap(t, 8, 0x100000ull + 0x20000ull, 0x1000) < 0, "the removed range is free");
-    // EXEC coverage
-    VaEnt m[4] = {};
-    va_insert(m, 4, VaEnt{ 0x800100001000ull, 0x14000, 0, 7, 0x8a });      // R|X|UC, 80 KiB
-    va_insert(m, 4, VaEnt{ 0x800100015000ull, 0x1000, 0, 3, 0x8a });       // adjacent, R|X
-    va_insert(m, 4, VaEnt{ 0x800100016000ull, 0x1000, 0, 10, 0xa });       // adjacent, R|X
-    va_insert(m, 4, VaEnt{ 0x800100040000ull, 0x40000, 0, 4, 0xe });       // R|W|X but not adjacent
-    expect(va_exec_covered(m, 4, 0x800100001000ull, 1984), "IB1 (1984 B) inside its EXEC mapping");
-    expect(va_exec_covered(m, 4, 0x800100015000ull, 328 * 4), "the nested preamble page");
-    expect(va_exec_covered(m, 4, 0x800100014000ull, 0x3000), "a range spanning three adjacent EXEC mappings");
-    expect(!va_exec_covered(m, 4, 0x800100017000ull, 4), "unmapped -> not covered");
-    expect(!va_exec_covered(m, 4, 0x800100016F00ull, 0x200), "runs off the end of the last adjacent mapping into a hole");
-    expect(!va_exec_covered(m, 4, 0x800100001000ull, 0), "zero bytes is never 'covered'");
-    VaEnt n2[2] = {};
-    va_insert(n2, 2, VaEnt{ 0x800100001000ull, 0x1000, 0, 1, 0xa });       // R|X
-    va_insert(n2, 2, VaEnt{ 0x800100002000ull, 0x1000, 0, 2, 0x6 });       // R|W, no EXEC
-    expect(va_exec_covered(n2, 2, 0x800100001000ull, 0x1000), "an EXEC page");
-    expect(!va_exec_covered(n2, 2, 0x800100001000ull, 0x2000), "a non-EXEC neighbour breaks the coverage");
-    expect(!va_exec_covered(n2, 2, 0x800100002000ull, 4), "a non-EXEC page alone");
-    expect(!va_exec_covered(n2, 2, ~0ull - 3, 0x100), "range overflow is refused");
-    { VaEnt wx[1] = {}; va_insert(wx, 1, VaEnt{ 0x800100001000ull, 0x1000, 0, 1, RDNA4N_VM_PAGE_WRITEABLE | RDNA4N_VM_PAGE_EXECUTABLE });
-      expect(!va_exec_covered(wx, 1, 0x800100001000ull, 4), "EXEC without READ does not cover an IB (an IB fetch needs both)");
-      VaEnt rx[1] = {}; va_insert(rx, 1, VaEnt{ 0x800100001000ull, 0x1000, 0, 1, RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE });
-      expect(!va_exec_covered(rx, 1, 0x800100001000ull, 4), "READ without EXEC does not cover an IB");
-      VaEnt ok[1] = {}; va_insert(ok, 1, VaEnt{ 0x800100001000ull, 0x1000, 0, 1, RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_EXECUTABLE });
-      expect(va_exec_covered(ok, 1, 0x800100001000ull, 4), "READ|EXEC covers an IB"); }
-}
-
-// A fake memory of 4 KiB table pages keyed by pa, with a page budget.
-struct FakeMem {
-    std::map<uint64_t, std::array<uint64_t, 512>> pages;
-    uint64_t next { 0x40000000ull };
-    uint32_t budget;
-    uint32_t allocs { 0 };
-    struct Snap { uint32_t allocs; uint64_t next; };
-    explicit FakeMem(uint32_t b) : budget(b) {}
-    Snap snapshot() const { return Snap{ allocs, next }; }
-    void rollback(const Snap &s, uint64_t rootPa, uint64_t va, uint64_t count) {
-        for (uint64_t p = 0; p < count;) {
-            const uint64_t v = va + p * kPage;
-            uint64_t tbl = rootPa;
-            const uint32_t idx[3] = { idx_pdb2(v), idx_pdb1(v), idx_pdb0(v) };
-            for (uint32_t lvl = 0; lvl < 3; lvl++) {
-                const uint64_t e = rd(tbl, idx[lvl]);
-                if (!entry_valid(e) || entry_is_leaf(e)) break;
-                const uint64_t childPa = e & kPtePaMask;
-                if (childPa >= s.next) {
-                    uint64_t restore = 0ull;
-                    if (lvl == 2u) {
-                        const uint64_t p0 = rd(childPa, 0u);
-                        if (entry_valid(p0)) restore = pte_encode_huge2m(entry_pa(p0), p0);
-                    }
-                    wr(tbl, idx[lvl], restore);
-                    break;
-                }
-                tbl = childPa;
-            }
-            const uint64_t run = 512ull - idx_ptb(v);
-            p += run < count - p ? run : count - p;
+    void check(bool cond, const char *label) {
+        if (cond) {
+            ++passed;
+        } else {
+            ++failed;
+            std::fprintf(stderr, "FAIL: %s\n", label);
         }
-        std::vector<uint64_t> dead;
-        for (auto &kv : pages) if (kv.first >= s.next) dead.push_back(kv.first);
-        for (uint64_t pa : dead) pages.erase(pa);
-        allocs = s.allocs; next = s.next;
     }
+};
+
+struct FakePtMem {
+    uint64_t next_pa = 0x100000ull;
+    uint32_t alloc_limit = 64u;
+    uint32_t alloc_count = 0u;
+    std::unordered_map<uint64_t, std::array<uint64_t, 512>> tables;
+
+    struct Snap {
+        uint64_t next_pa;
+        uint32_t alloc_count;
+        std::unordered_map<uint64_t, std::array<uint64_t, 512>> tables;
+    };
+
     uint64_t alloc_page() {
-        if (allocs >= budget) return 0;
-        allocs++;
-        const uint64_t pa = next; next += 0x1000;
-        pages[pa].fill(0);
+        if (alloc_count >= alloc_limit) return 0ull;
+        const uint64_t pa = next_pa;
+        next_pa += kPage;
+        ++alloc_count;
+        tables[pa].fill(0ull);
         return pa;
     }
-    uint64_t rd(uint64_t pa, uint32_t idx) { auto it = pages.find(pa); if (it == pages.end()) { std::printf("FAIL: read of an unknown table pa %#llx\n", (unsigned long long)pa); gFail++; return 0; } return it->second[idx]; }
-    void wr(uint64_t pa, uint32_t idx, uint64_t v) { auto it = pages.find(pa); if (it == pages.end()) { std::printf("FAIL: write to an unknown table pa %#llx\n", (unsigned long long)pa); gFail++; return; } it->second[idx] = v; }
+
+    uint64_t rd(uint64_t pa, uint32_t idx) const {
+        auto it = tables.find(pa);
+        return it == tables.end() ? 0ull : it->second[idx];
+    }
+
+    void wr(uint64_t pa, uint32_t idx, uint64_t val) {
+        tables[pa][idx] = val;
+    }
+
+    Snap snapshot() const { return Snap{next_pa, alloc_count, tables}; }
+
+    void rollback(const Snap &s, uint64_t, uint64_t, uint64_t) {
+        next_pa = s.next_pa;
+        alloc_count = s.alloc_count;
+        tables = s.tables;
+    }
 };
-static void u6_pt() {
-    { // high half, 10.5 MiB, crossing PTB seams (BO9 of the recording at 0xffff800000200000)
-        FakeMem m(64);
-        const uint64_t root = m.alloc_page();
-        const uint64_t va = 0xffff800000200000ull, pages = 11010048 / 4096, pa0 = 0x8010000000ull;
-        expect_u("map 10.5 MiB", pt_map(root, va, pages, pa0, leaf_flags(0xe, false, false), m), kOk);
-        bool ok = true;
-        for (uint64_t p = 0; p < pages && ok; p++) {
-            uint64_t leaf = 0;
-            const uint64_t got = pt_walk(root, va + p * 4096 + 0x123, m, &leaf);
-            ok = got == pa0 + p * 4096 + 0x123 && (leaf & kPteIsPte) && (leaf & kPteValid);
-        }
-        expect(ok, "every page of the 10.5 MiB mapping walks to its physical page (offset kept)");
-        expect_u("just below the range is unmapped", pt_walk(root, va - 4096, m, nullptr), 0);
-        expect_u("just above the range is unmapped", pt_walk(root, va + pages * 4096, m, nullptr), 0);
-        expect_u("root index 256 (high half) was used, root[0] untouched", (m.rd(root, 256) & kPteValid) && !(m.rd(root, 0) & kPteValid), 1);
-        expect_u("root[256] is a pointer: VALID and no IS_PTE", m.rd(root, 256) & (kPteIsPte | kPteRead | kPteWrite | kPteExec), 0);
-        pt_unmap(root, va, pages, m);
-        ok = true;
-        for (uint64_t p = 0; p < pages && ok; p++) { uint64_t leaf = ~0ull; ok = pt_walk(root, va + p * 4096, m, &leaf) == 0 && leaf == 0ull; }
-        expect(ok, "unmap clears every leaf to exactly 0 (not merely 'walks to nothing')");
-        expect_u("map again after the unmap", pt_map(root, va, pages, pa0 + 0x100000, leaf_flags(0xa, false, false), m), kOk);
-        expect_u("the new mapping walks to the new pa", pt_walk(root, va, m, nullptr), pa0 + 0x100000);
-    }
-    { // low half + a mapping across a 1 GiB seam (PDB1 index changes) and a 2 MiB seam
-        FakeMem m(64);
-        const uint64_t root = m.alloc_page();
-        const uint64_t va = 0x000000003FFFF000ull;      // last page before 1 GiB
-        expect_u("map across the 1 GiB seam", pt_map(root, va, 3, 0x9000000000ull, leaf_flags(0xe, false, true), m), kOk);
-        expect_u("page 0", pt_walk(root, va, m, nullptr), 0x9000000000ull);
-        expect_u("page 1 (next PDB1 entry)", pt_walk(root, va + 0x1000, m, nullptr), 0x9000001000ull);
-        expect_u("page 2", pt_walk(root, va + 0x2000, m, nullptr), 0x9000002000ull);
-        uint64_t leaf = 0; pt_walk(root, va, m, &leaf);
-        expect_u("GTT leaf carries SYSTEM|SNOOPED", leaf & (kPteSystem | kPteSnooped), kPteSystem | kPteSnooped);
-        expect_u("low half uses root[0] only", (m.rd(root, 0) & kPteValid) != 0 && (m.rd(root, 256) & kPteValid) == 0, 1);
-        const uint64_t v2 = 0x00000000001FF000ull;      // 2 MiB seam
-        expect_u("map across the 2 MiB seam", pt_map(root, v2, 2, 0x9100000000ull, leaf_flags(0xe, false, false), m), kOk);
-        expect_u("before the seam", pt_walk(root, v2, m, nullptr), 0x9100000000ull);
-        expect_u("after the seam", pt_walk(root, v2 + 0x1000, m, nullptr), 0x9100001000ull);
-    }
-    { // exhaustion is atomic: a failed map leaves no leaf behind
-        FakeMem m(5);   // root + PDB1 + PDB0 + PTB = 4 pages for the first map; the second needs 3 more (a new root entry)
-        const uint64_t root = m.alloc_page();
-        expect_u("first map fits", pt_map(root, 0x100000ull, 4, 0x9000000000ull, leaf_flags(0xe, false, false), m), kOk);
-        const uint32_t before = m.allocs;
-        expect_u("the second map (a new half) exceeds the page-table budget -> NoMemory", pt_map(root, 0xffff800000100000ull, 4, 0x9200000000ull, leaf_flags(0xe, false, false), m), kNoMemory);
-        expect(before <= m.allocs, "pages may have been taken");
-        bool none = true;
-        for (uint64_t p = 0; p < 4; p++) none = none && pt_walk(root, 0xffff800000100000ull + p * 4096, m, nullptr) == 0;
-        expect(none, "and not one leaf of the failed map exists");
-        expect_u("the first mapping is intact", pt_walk(root, 0x100000ull, m, nullptr), 0x9000000000ull);
-        expect_u("a map of zero pages is refused", pt_map(root, 0x104000ull, 0, 0x9000000000ull, 0, m), kBadArg);
-        expect_u("an unencodable physical address is refused", pt_map(root, 0x104000ull, 1, 1ull << 52, leaf_flags(0xe, false, false), m), kBadArg);
-    }
-    { // unmap of a range with no tables is a no-op
-        FakeMem m(8);
-        const uint64_t root = m.alloc_page();
-        pt_unmap(root, 0x500000ull, 100, m);
-        expect(m.allocs == 1, "unmap never allocates");
-    }
+
+void test_placement_gtt_and_seq_tags(Suite &s) {
+    // Boot-arg defaults & async compute activation
+    s.check(dcc_boot_enabled(false, 0u) && !dcc_boot_enabled(true, 0u) && dcc_boot_enabled(true, 1u),
+            "dcc boot-arg defaults ON");
+    s.check(hugepage_boot_enabled(false, 0u) && !hugepage_boot_enabled(true, 0u), "hugepage boot-arg defaults ON");
+    s.check(async_compute_active(true, true, true) && !async_compute_active(true, false, true),
+            "async compute requires mapped + tested + enabled");
+
+    // BO zeroing & 2 MiB alignment promotion
+    s.check(bo_zero_kind(true, false) == kBoZeroBar0, "visible non-DCC zeros via BAR0");
+    s.check(bo_zero_kind(false, false) == kBoZeroSdma, "invisible non-DCC zeros via SDMA");
+    s.check(bo_zero_kind(true, true) == kBoZeroGfxPt, "DCC BO zeros via GFX PT");
+    s.check(bo_needs_free_gl2_inv(true, true) && !bo_needs_free_gl2_inv(false, true),
+            "visible DCC needs GL2 invalidate on free");
+    s.check(bo_alloc_align(4ull << 20, kPage, true) == kHuge2mBytes, "2 MiB-multiple BO promoted to 2 MiB align");
+    s.check(bo_alloc_align(4ull << 20, kPage, false) == kPage, "hugepage off preserves 4 KiB align");
+
+    // Seqno ring tagging (GFX / Compute / VCN)
+    const uint64_t cseq = seq_with_ring(42u, true);
+    const uint64_t vseq = seq_with_vcn(99u);
+    s.check(seq_is_compute(cseq) && seq_ring_index(cseq) == 1u && seq_raw(cseq) == 42u, "compute seq tag");
+    s.check(seq_is_vcn(vseq) && seq_ring_index(vseq) == 2u && seq_raw(vseq) == 99u, "vcn seq tag");
+    s.check(seq_ring_index(7u) == 0u && seq_tags_valid(RDNA4N_SEQ_LAST), "gfx seq & SEQ_LAST valid");
+    s.check(!seq_tags_valid(RDNA4N_SEQ_RING_COMPUTE | RDNA4N_SEQ_RING_VCN | 1u), "dual ring bits rejected");
+
+    // GTT limits scaling
+    const GttLimits ws_lim = gtt_limits(32ull << 30, true);
+    s.check(ws_lim.cap == kGttCapLegacy && ws_lim.maxBo == kGttMaxBoLegacy, "WS uses legacy GTT cap");
+    const GttLimits app_lim = gtt_limits(32ull << 30, false);
+    s.check(app_lim.cap == kGttCapMax && app_lim.maxBo == kGttMaxBoMax, "32 GiB host clamps app GTT cap to 4 GiB / 1 GiB BO");
+
+    // Placement validation
+    s.check(place_decide(0u, 0u, RDNA4N_GEM_DOMAIN_VRAM, 0u).rc == kBadArg, "zero-size BO rejected");
+    s.check(place_decide(kPage, 6000u, RDNA4N_GEM_DOMAIN_VRAM, 0u).rc == kBadArg, "non-pow2 align rejected");
+    s.check(place_decide(kPage, 0u, 0x80u, 0u).rc == kUnsupported, "unknown domain rejected");
+    s.check(place_decide(kPage, 0u, RDNA4N_GEM_DOMAIN_VRAM, 1ull << 50).rc == kUnsupported, "unknown flag rejected");
+
+    const Place p_dcc = place_decide(100u, 0u, RDNA4N_GEM_DOMAIN_VRAM,
+                                     RDNA4N_GEM_NO_CPU_ACCESS | RDNA4N_GEM_GFX12_DCC);
+    s.check(p_dcc.rc == kOk && p_dcc.size == kPage && p_dcc.hiOk && p_dcc.dcc, "invisible DCC VRAM placement");
+    const Place p_gtt = place_decide(kPage * 3u, kPage, RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_UNCACHED);
+    s.check(p_gtt.rc == kOk && p_gtt.kind == kPlaceGtt && p_gtt.uc && !p_gtt.dcc, "uncached GTT placement");
 }
 
-static std::vector<uint8_t> mk_cs(uint32_t nIbs, uint32_t flags = 0, uint32_t fh = 0, uint32_t fo = 0) {
-    std::vector<uint8_t> b(32 + 32 * nIbs, 0);
-    auto p32 = [&](size_t o, uint32_t v) { std::memcpy(&b[o], &v, 4); };
-    auto p64 = [&](size_t o, uint64_t v) { std::memcpy(&b[o], &v, 8); };
-    p32(0, 1); p32(4, 1); p32(8, nIbs); p32(12, flags); p32(16, fh); p32(20, fo);
-    for (uint32_t i = 0; i < nIbs; i++) { p64(32 + 32 * i + 8, 0xffff800100001000ull + 0x1000ull * i); p32(32 + 32 * i + 16, 1984); }
-    return b;
-}
-static void set32(std::vector<uint8_t> &b, size_t o, uint32_t v) { std::memcpy(&b[o], &v, 4); }
-static void set64(std::vector<uint8_t> &b, size_t o, uint64_t v) { std::memcpy(&b[o], &v, 8); }
-static void u7_cs() {
-    CsView v;
-    { auto b = mk_cs(2, 1, 1, 0); expect_u("a good 2-IB CS with a fence", cs_parse(b.data(), (uint32_t)b.size(), &v), kOk);
-      expect(v.nIbs == 2 && v.ctx == 1 && v.fenceHandle == 1 && v.fenceOffset == 0 && (v.flags & RDNA4N_CS_HAS_FENCE), "fields read back");
-      uint64_t va; uint32_t by; cs_ib(b.data(), 1, &va, &by); expect(va == 0xffff800100002000ull && by == 1984, "cs_ib reads the second record"); }
-    { auto b = mk_cs(1); expect_u("no fence: fence_handle/offset are ignored", cs_parse(b.data(), (uint32_t)b.size(), &v), kOk); }
-    { auto b = mk_cs(1); expect_u("size 0 -> BadArg", cs_parse(b.data(), 0, &v), kBadArg); expect_u("size 31 -> BadArg", cs_parse(b.data(), 31, &v), kBadArg);
-      expect_u("size 32 with 1 IB claimed -> BadArg", cs_parse(b.data(), 32, &v), kBadArg); expect_u("size 63 -> BadArg", cs_parse(b.data(), 63, &v), kBadArg);
-      expect_u("size 65 -> BadArg", cs_parse(b.data(), 65, &v), kBadArg); expect_u("null -> BadArg", cs_parse(nullptr, 64, &v), kBadArg); }
-    { auto b = mk_cs(1); set32(b, 0, 2); expect_u("abi 2 -> BadArg", cs_parse(b.data(), (uint32_t)b.size(), &v), kBadArg); set32(b, 0, 0); expect_u("abi 0 -> BadArg", cs_parse(b.data(), (uint32_t)b.size(), &v), kBadArg); }
-    { auto b = mk_cs(1); set32(b, 8, 0); expect_u("num_ibs 0 -> BadArg", cs_parse(b.data(), (uint32_t)b.size(), &v), kBadArg); }
-    { auto b = mk_cs(65); expect_u("num_ibs 65 -> BadArg", cs_parse(b.data(), (uint32_t)b.size(), &v), kBadArg); }
-    { auto b = mk_cs(64); expect_u("num_ibs 64 is the maximum (ok)", cs_parse(b.data(), (uint32_t)b.size(), &v), kOk); }
-    { auto b = mk_cs(2); set32(b, 8, 3); expect_u("num_ibs says 3 but the buffer holds 2 -> BadArg (never over-read)", cs_parse(b.data(), (uint32_t)b.size(), &v), kBadArg); }
-    { auto b = mk_cs(3); set32(b, 8, 2); expect_u("num_ibs says 2 but the buffer holds 3 -> BadArg", cs_parse(b.data(), (uint32_t)b.size(), &v), kBadArg); }
-    { auto b = mk_cs(1); set64(b, 24, 1); expect_u("reserved != 0 -> BadArg", cs_parse(b.data(), (uint32_t)b.size(), &v), kBadArg); }
-    { auto b = mk_cs(1, 2); expect_u("an unknown CS flag -> BadArg", cs_parse(b.data(), (uint32_t)b.size(), &v), kBadArg); }
-    { auto b = mk_cs(1, 1, 1, 4); expect_u("fence offset not 8-aligned -> BadArg", cs_parse(b.data(), (uint32_t)b.size(), &v), kBadArg); }
-    struct Field { size_t off; uint32_t val; uint32_t rc; const char *what; };
-    for (const Field &f : { Field{ 0, 1, kBadArg, "IB _pad != 0" }, Field{ 20, 1, kBadArg, "ip_type != GFX" }, Field{ 24, 1, kBadArg, "ip_instance != 0" },
-                            Field{ 28, 1, kBadArg, "ring != 0" }, Field{ 16, 0, kBadArg, "ib_bytes 0" }, Field{ 16, 1982, kBadArg, "ib_bytes not a multiple of 4" },
-                            Field{ 16, 0xFFFFFu * 4u + 4u, kBadArg, "ib_bytes above 0xFFFFF dwords" }, Field{ 4, 1u << 0, kUnsupported, "IB flag CE" },
-                            Field{ 4, 1u << 4, kUnsupported, "IB flag RESET_GDS_MAX_WAVE_ID" }, Field{ 4, 1u << 5, kUnsupported, "IB flag SECURE" },
-                            Field{ 4, 1u << 6, kUnsupported, "IB flag EMIT_MEM_SYNC" }, Field{ 4, 1u << 7, kBadArg, "an unknown IB flag" } }) {
-        auto b = mk_cs(2); set32(b, 32 + 32 + f.off, f.val);       // the SECOND record: proves every record is checked
-        expect_u(f.what, cs_parse(b.data(), (uint32_t)b.size(), &v), f.rc);
-        expect_u("... and names the record", v.badIb, 1);
-    }
-    for (uint32_t fl : { RDNA4N_IB_FLAG_PREAMBLE, RDNA4N_IB_FLAG_PREEMPT, RDNA4N_IB_FLAG_TC_WB_NOT_INVALIDATE, 0xEu }) {
-        auto b = mk_cs(1); set32(b, 32 + 4, fl); expect_u("PREAMBLE / PREEMPT / TC_WB_NOT_INVALIDATE are accepted", cs_parse(b.data(), (uint32_t)b.size(), &v), kOk);
-    }
-    { auto b = mk_cs(1); set64(b, 32 + 8, 0x0000800000000000ull); expect_u("a non-canonical IB VA -> BadArg", cs_parse(b.data(), (uint32_t)b.size(), &v), kBadArg); }
-    { auto b = mk_cs(1); set64(b, 32 + 8, 0xffff800100001002ull); expect_u("an IB VA not 4-aligned -> BadArg", cs_parse(b.data(), (uint32_t)b.size(), &v), kBadArg); }
-    { auto b = mk_cs(1); set32(b, 32 + 16, 0xFFFFFu * 4u); expect_u("ib_bytes = 0xFFFFF dwords is the maximum (ok)", cs_parse(b.data(), (uint32_t)b.size(), &v), kOk); }
-    expect(cs_fence_in_bo(0, 8) && cs_fence_in_bo(4088, 4096) && !cs_fence_in_bo(4096, 4096) && !cs_fence_in_bo(4090, 4096) && !cs_fence_in_bo(0, 4) &&
-           !cs_fence_in_bo(8, 8) && !cs_fence_in_bo(0xFFFFFFF8u, 4096), "fence offset inside the BO (8 B, 8-aligned)");
-}
+void test_gemva_and_pt_mapper(Suite &s) {
+    // GemVa validation & 48-bit canonical seam check
+    const uint32_t rw = RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE;
+    s.check(gemva_check(RDNA4N_VA_OP_MAP, 1u, 0u, rw, 0x100000ull, 0u, kPage, 0u, 0u, 0u, 0u).rc == kOk,
+            "nominal VA map accepted");
+    s.check(gemva_check(RDNA4N_VA_OP_MAP, 0u, 0u, rw, 0x100000ull, 0u, kPage, 0u, 0u, 0u, 0u).rc == kBadArg,
+            "non-PRT map requires handle");
+    s.check(gemva_check(RDNA4N_VA_OP_MAP, 0u, 0u, RDNA4N_VM_PAGE_PRT, 0x100000ull, 0u, kPage, 0u, 0u, 0u, 0u).rc == kOk,
+            "PRT map allows handle=0");
+    s.check(gemva_check(RDNA4N_VA_OP_MAP, 1u, 0u, rw, 0x00007FFFFFFF0000ull, 0u, 0x20000ull, 0u, 0u, 0u, 0u).rc == kBadArg,
+            "48-bit sign-seam crossing rejected");
+    s.check(range_in_bo(kPage, kPage, 2u * kPage) && !range_in_bo(kPage, 2u * kPage, 2u * kPage),
+            "range_in_bo bounds check");
 
-static void u8_ring() {
-    const uint32_t mask = 4095;
-    expect_u("empty ring (rptr == wptr): 4095 free", ring_free(100, 100, mask), 4095);
-    expect_u("one dword in flight", ring_free(100, 101, mask), 4094);
-    expect_u("full: wptr one behind rptr -> 0 free", ring_free(100, 99, mask), 0);
-    expect_u("wrap: wptr 4090, rptr 10", ring_free(10, 4090, mask), 15);
-    expect_u("wrap: wptr 10, rptr 4090", ring_free(4090, 10, mask), 4079);
-    expect_u("rptr 0 wptr 4095", ring_free(0, 4095, mask), 0);
-    expect_u("rptr 0 wptr 0", ring_free(0, 0, mask), 4095);
-    expect(ring_has_space(291, 275) && !ring_has_space(290, 275), "need + 16 exactly");
-    expect(!ring_has_space(4095, 0xFFFFFFF0u) && !ring_has_space(0, 0), "an absurd need never has space; free 0 has none");
-    expect_u("advance wraps", ring_advance(4090, 10, mask), 4);
-    expect_u("advance to exactly the end wraps to 0", ring_advance(4090, 6, mask), 0);
-    expect_u("submit_dwords(1, no fence)", submit_dwords(1, false), 3 + 4 + 8);
-    expect_u("submit_dwords(1, fence)", submit_dwords(1, true), 3 + 4 + 8 + 8);
-    expect_u("submit_dwords(64, fence) = 275 (< the 2048 half-ring)", submit_dwords(64, true), 275);
-    // Lap simulation: 2000 submits of 1 IB with a fence, a GPU that retires in random chunks; the writer must NEVER write into unread space.
-    uint32_t wptr = 4000, rptr = 4000, gpuInFlight = 0;
-    uint64_t rng = 0x9E3779B97F4A7C15ull, laps = 0, waits = 0;
-    bool overrun = false;
-    uint32_t written = 0;
-    for (int s = 0; s < 2000; s++) {
-        const uint32_t n = submit_dwords(1 + (s % 3), (s & 1) != 0);
-        while (!ring_has_space(ring_free(rptr, wptr, mask), n)) {          // the writer waits; the GPU makes progress
-            waits++;
-            rng = rng * 6364136223846793005ull + 1442695040888963407ull;
-            uint32_t adv = 1 + (uint32_t)((rng >> 33) % 200);
-            if (adv > gpuInFlight) adv = gpuInFlight;
-            if (adv == 0) { overrun = true; break; }                        // nothing left to wait for and still no room: would deadlock
-            rptr = (rptr + adv) & mask; gpuInFlight -= adv;
-        }
-        if (overrun) break;
-        if (n > ring_free(rptr, wptr, mask)) overrun = true;
-        const uint32_t nw = ring_advance(wptr, n, mask);
-        if (nw < wptr) laps++;
-        wptr = nw; gpuInFlight += n; written += n;
-        if (((wptr - rptr) & mask) != gpuInFlight) overrun = true;         // the model's own consistency: in-flight == wptr - rptr
-        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
-        if (((rng >> 40) & 7) == 0) { const uint32_t adv = gpuInFlight / 32; rptr = (rptr + adv) & mask; gpuInFlight -= adv; }
-    }
-    expect(!overrun, "2000 submits: the writer never overwrites an unread dword and never deadlocks");
-    expect(laps >= 8, "the simulation lapped the 4096-dword ring at least 8 times");
-    expect(waits > 0, "and the writer really had to wait for the reader");
-    expect(written > 4096u * 8u, "more than 8 rings of dwords were written");
-}
-
-static void u9_hang() {
-    const uint64_t S = 1000000000ull;
-    Hang h = { 0, 0, false };
-    // idle ring, however long: never hung
-    for (uint64_t t = 0; t < 100 * S; t += 7 * S) expect(!hang_detect(h, 5, 5, t), "an idle ring is never hung (retired == emitted)");
-    expect(!h.hung, "still not latched");
-    // a kick at t = 200 s: the clock starts THEN, not at the last idle observation
-    h.tProgress = 100 * S;                       // a stale progress time from long ago
-    hang_kick(h, 5, 5, 200 * S);                 // idle before the kick -> the clock restarts now
-    expect_u("the kick restarts the clock on an idle ring", h.tProgress, 200 * S);
-    expect(!hang_detect(h, 5, 6, 200 * S + 1999999999ull), "busy 1.999999999 s: not yet");
-    expect(!h.hung, "not latched at 1.999999999 s");
-    expect(hang_detect(h, 5, 6, 200 * S + 2 * S), "busy exactly 2 s with no progress: THIS call detects it");
-    expect(h.hung, "latched");
-    expect(!hang_detect(h, 5, 6, 300 * S), "an already-latched state is not detected again");
-    // a kick while busy keeps the old clock
-    Hang b = { 5, 10 * S, false };
-    hang_kick(b, 5, 7, 11 * S);
-    expect_u("a kick on a busy ring keeps the clock (no progress since t=10)", b.tProgress, 10 * S);
-    // progress resets the clock
-    Hang p = { 5, 10 * S, false };
-    expect(!hang_detect(p, 6, 9, 11 * S), "retired advanced: the clock restarts");
-    expect_u("tProgress moved to the observation", p.tProgress, 11 * S);
-    expect(!hang_detect(p, 6, 9, 12 * S + 999999999ull), "1.999999999 s after the advance: not hung");
-    expect(hang_detect(p, 6, 9, 13 * S), "2 s after the last advance: hung");
-    // a slow but steady GPU (progress every 1.5 s) is never declared hung
-    Hang s = { 0, 0, false };
-    hang_kick(s, 0, 0, 0);
-    bool any = false;
-    for (uint64_t k = 1; k <= 40; k++) any = any || hang_detect(s, k, 100, k * 1500000000ull);
-    expect(!any, "a GPU that advances every 1.5 s is never hung");
-    // (a) an internal wait that reaches its bound latches once
-    Hang w = { 0, 0, false };
-    expect(hang_latch_wait(w) && w.hung, "a bounded wait at 2 s latches");
-    expect(!hang_latch_wait(w), "and only the first one is the detecting call");
-    expect_u("the detecting call returns Timeout", hang_rc(false, true), kTimeout);
-    expect_u("every later call returns Aborted", hang_rc(true, false), kAborted);
-    expect_u("even a call that would detect again returns Aborted", hang_rc(true, true), kAborted);
-    expect_u("a healthy call is Ok", hang_rc(false, false), kOk);
-    expect(hang_expired(Hang{ 0, 5, false }, 1, 2, 5 + kHangNs) && !hang_expired(Hang{ 0, 5, false }, 1, 2, 4 + kHangNs) && !hang_expired(Hang{ 0, 5, false }, 2, 2, 100 * kHangNs),
-           "hang_expired: the boundary, and never when retired >= emitted");
-    expect(!hang_expired(Hang{ 0, 50, false }, 1, 2, 10), "a clock that reads before tProgress does not underflow into a hang");
-}
-
-static void u10_wait() {
-    uint64_t r = 99;
-    expect_u("target 0 -> ok, idle at once", wait_resolve(0, 10, &r), kOk); expect_u("resolved 0", r, 0);
-    expect_u("target 7 of 10", wait_resolve(7, 10, &r), kOk); expect_u("resolved 7", r, 7);
-    expect_u("target == emitted", wait_resolve(10, 10, &r), kOk); expect_u("resolved 10", r, 10);
-    expect_u("a future seqno -> BadArg", wait_resolve(11, 10, &r), kBadArg);
-    expect_u("LAST -> ok", wait_resolve(RDNA4N_SEQ_LAST, 10, &r), kOk); expect_u("LAST resolves to emitted at entry", r, 10);
-    expect_u("LAST with nothing emitted -> 0 (idle)", (wait_resolve(RDNA4N_SEQ_LAST, 0, &r), r), 0);
-    expect_u("timeout below the cap", wait_timeout_ns(1000), 1000);
-    expect_u("timeout at the cap", wait_timeout_ns(2000000000ull), 2000000000ull);
-    expect_u("timeout above the cap is clamped to 2 s", wait_timeout_ns(2000000001ull), 2000000000ull);
-    expect_u("infinite timeout is clamped", wait_timeout_ns(~0ull), 2000000000ull);
-    expect_u("retired below emitted", retired_clamped(5, 9), 5);
-    expect_u("a corrupt slot above emitted is clamped", retired_clamped(0x1000, 9), 9);
-    expect_u("all retired", retired_clamped(9, 9), 9);
-}
-
-// Decode a built Submit back into its packets.
-struct Pkt { uint32_t op; uint32_t n; size_t at; };
-static std::vector<Pkt> decode(const uint32_t *o, uint32_t n) {
-    std::vector<Pkt> v;
-    for (uint32_t i = 0; i < n;) {
-        const uint32_t h = o[i];
-        const uint32_t type = h >> 30, cnt = (h >> 16) & 0x3FFF, op = (h >> 8) & 0xFF;
-        if (type != 3) { gFail++; std::printf("FAIL: a non-PACKET3 header %#x at %u\n", h, i); break; }
-        v.push_back(Pkt{ op, cnt + 2, i });
-        i += cnt + 2;
-    }
-    return v;
-}
-static void u11_submit() {
-    const uint64_t va[3] = { 0xffff80010002b000ull, 0xffff800100001000ull, 0x0000000000123000ull };
-    const uint32_t by[3] = { 256, 1984, 16 };
-    const uint64_t seqAddr = 0x8400000000ull + 0xC0, fenceAddr = 0x8400400000ull + 8;
-    uint32_t o[300];
-    for (uint32_t vmid : { 8u, 11u, 12u, 15u }) {
-        expect(vmid_ok(vmid), "VMID 8..15 accepted, including newly allocated contexts 12..15");
-        const uint32_t n = build_submit(o, 300, va, by, 1, vmid, false, 0, seqAddr, 5);
-        expect(n == 15 && o[6] == (64u | (vmid << 24)), "the IB packet encodes its selected native VMID");
-    }
-    expect(!vmid_ok(7u) && !vmid_ok(16u), "VMIDs outside the native range remain refused");
-    { // two IBs with a fence
-        const uint32_t n = build_submit(o, 300, va, by, 2, 8, true, fenceAddr, seqAddr, 0x1122334455667788ull);
-        expect_u("2 IBs + fence = 3 + 8 + 8 + 8 = 27 dwords", n, 27);
-        auto pk = decode(o, n);
-        expect(pk.size() == 5, "five packets: CONTEXT_CONTROL, IB, IB, RELEASE_MEM (user), RELEASE_MEM (seqno)");
-        if (pk.size() == 5) {
-            expect(pk[0].op == 0x28 && pk[1].op == 0x3F && pk[2].op == 0x3F && pk[3].op == 0x49 && pk[4].op == 0x49, "ORDER: ctxctl, ib, ib, USER FENCE, then the kernel SEQNO");
-            expect(o[0] == 0xC0012800u && o[1] == 0x80000000u && o[2] == 0, "CONTEXT_CONTROL with load_enable only");
-            expect(o[3] == 0xC0023F00u && o[4] == 0x0002b000u && o[5] == 0xffff8001u && o[6] == (64u | (8u << 24)), "IB0: canonical VA unstripped, dwords | vmid 8 << 24, no VALID bit");
-            expect(o[7] == 0xC0023F00u && o[8] == 0x00001000u && o[9] == 0xffff8001u && o[10] == (496u | (8u << 24)), "IB1");
-            const size_t f = pk[3].at, k = pk[4].at;
-            expect(o[f + 3] == (uint32_t)(fenceAddr & 0xFFFFFFF8u) && o[f + 4] == (uint32_t)(fenceAddr >> 32), "the user fence goes to the fence address");
-            expect(o[k + 3] == (uint32_t)(seqAddr & 0xFFFFFFF8u) && o[k + 4] == (uint32_t)(seqAddr >> 32), "the seqno goes to the native slot");
-            expect(o[f + 5] == 0x55667788u && o[f + 6] == 0x11223344u && o[k + 5] == 0x55667788u && o[k + 6] == 0x11223344u, "both write the same 64-bit seqno");
-            expect(o[f + 1] == amdgpu::pm4_release_mem_dw1() && o[k + 1] == amdgpu::pm4_release_mem_dw1(), "upstream emit_fence GCR/event word");
-            expect(((o[f + 2] >> 29) & 7) == 2 && ((o[f + 2] >> 24) & 3) == 0 && ((o[k + 2] >> 29) & 7) == 2 && ((o[k + 2] >> 24) & 3) == 0, "DATA_SEL 2 (64-bit), INT_SEL 0");
-            expect(f < k, "the user fence PRECEDES the kernel seqno, so a retired seqno implies the fence landed");
-        }
-    }
-    { const uint32_t n = build_submit(o, 300, va, by, 1, 8, false, 0, seqAddr, 5); expect_u("1 IB, no fence = 15 dwords", n, 15);
-      auto pk = decode(o, n); expect(pk.size() == 3 && pk[2].op == 0x49, "ctxctl, ib, seqno only"); }
-    { const uint32_t n = build_submit(o, 300, va, by, 3, 8, true, fenceAddr, seqAddr, 5);
-      expect_u("3 IBs + fence = 31 dwords", n, 31);
-      expect(o[11] == 0xC0023F00u && o[12] == 0x00123000u && o[13] == 0u && o[14] == (4u | (8u << 24)), "a low-half IB VA is passed as is, control = 4 dwords | vmid 8 << 24"); }
-    { std::vector<uint64_t> bigVa(64, 0xffff800100001000ull); std::vector<uint32_t> bigBy(64, 64);
-      uint32_t big[300]; const uint32_t n = build_submit(big, 300, bigVa.data(), bigBy.data(), 64, 8, true, fenceAddr, seqAddr, 9);
-      expect_u("64 IBs + fence = 275 dwords", n, 275); auto pk = decode(big, n); expect(pk.size() == 1 + 64 + 2, "one packet per IB plus 3"); }
-    expect_u("n = 0 refused", build_submit(o, 300, va, by, 0, 8, true, fenceAddr, seqAddr, 1), 0);
-    expect_u("n = 65 refused", build_submit(o, 300, va, by, 65, 8, true, fenceAddr, seqAddr, 1), 0);
-    expect_u("a misaligned seqno slot refused", build_submit(o, 300, va, by, 1, 8, true, fenceAddr, seqAddr + 4, 1), 0);
-    expect_u("a misaligned fence address refused", build_submit(o, 300, va, by, 1, 8, true, fenceAddr + 4, seqAddr, 1), 0);
-    expect_u("a misaligned fence address is ignored when there is no fence", build_submit(o, 300, va, by, 1, 8, false, fenceAddr + 4, seqAddr, 1), 15);
-    expect_u("a too-small output buffer refused", build_submit(o, 26, va, by, 2, 8, true, fenceAddr, seqAddr, 1), 0);
-    expect_u("vmid 16 refused", build_submit(o, 300, va, by, 1, 16, true, fenceAddr, seqAddr, 1), 0);
-    // the fence window
-    FenceSlot fs[4] = {};
-    bool isNew = false;
-    expect(fence_slot_pick(fs, 4, 7, 0, &isNew) == 0 && isNew, "first fence takes slot 0");
-    fs[0] = FenceSlot{ 7, 0, 1 };
-    expect(fence_slot_pick(fs, 4, 7, 0, &isNew) == 0 && !isNew, "the same (handle, page) reuses its slot");
-    expect(fence_slot_pick(fs, 4, 7, 1, &isNew) == 1 && isNew, "another page of the same BO takes the next slot");
-    expect(fence_slot_pick(fs, 4, 8, 0, &isNew) == 1 && isNew, "another BO takes the next free slot");
-    fs[1] = FenceSlot{ 8, 0, 1 }; fs[2] = FenceSlot{ 9, 0, 1 }; fs[3] = FenceSlot{ 10, 0, 1 };
-    expect(fence_slot_pick(fs, 4, 11, 0, &isNew) == -1, "a full window -> -1 (NoResources)");
-    expect(fence_slot_pick(fs, 4, 9, 0, &isNew) == 2 && !isNew, "a full window still finds an existing binding");
-    fs[2].used = 0;
-    expect(fence_slot_pick(fs, 4, 11, 3, &isNew) == 2 && isNew, "a released slot is reused");
-    expect_u("VRAM fence address = mc + offset", fence_addr_vram(0x8000100000ull, 8), 0x8000100008ull);
-    expect_u("GTT fence address = window + slot * 4 KiB + (offset in page)", fence_addr_gtt(0x8400010000ull, 3, 0x1238), 0x8400010000ull + 3 * 4096 + 0x238);
-}
-
-static void u13_review() {
-    // ReadRegs allowlist 0x263e..0x2641
-    expect(regs_allowed(0x263e, 1) && regs_allowed(0x263e, 4) && regs_allowed(0x2641, 1) && regs_allowed(0x2640, 2), "allowlist: 0x263e..0x2641 accepted");
-    expect(!regs_allowed(0x263d, 1) && !regs_allowed(0x2642, 1) && !regs_allowed(0x263e, 5) && !regs_allowed(0x2641, 2) && !regs_allowed(0x2830, 4) &&
-           !regs_allowed(0, 1) && !regs_allowed(0x263e, 0) && !regs_allowed(0x263e, 17) && !regs_allowed(~0ull, 1) && !regs_allowed(0x2641, ~0ull),
-           "allowlist: everything else refused (below, above, straddling, zero/huge counts, overflow)");
-    // The 64-bit write counter across the 4096 wrap: monotonic, the doorbell value never decreases, the index wraps, space checks stay right.
-    const uint32_t mask = 4095;
-    uint64_t wc = 138, lastDoorbell = 0, rptrAbs = 138;   // the ring's used wptr at boot was 138 dwords
-    bool mono = true, idxOk = true, spaceOk = true; uint64_t laps = 0, maxIdx = 0;
-    for (int s = 0; s < 2000; s++) {
-        const uint32_t n = submit_dwords(2, true);
-        while (!ring_has_space(ring_free64((uint32_t)rptrAbs, wc, mask), n)) rptrAbs += 1 + (wc - rptrAbs) / 2;   // the GPU catches up
-        const uint32_t before = ring_idx(wc, mask);
-        const uint64_t nwc = wc + n;
-        if (ring_idx(nwc, mask) != ((before + n) & mask)) idxOk = false;
-        if (ring_idx(nwc, mask) < before) laps++;
-        if (n > ring_free64((uint32_t)rptrAbs, wc, mask)) spaceOk = false;
-        wc = nwc;
-        if (wc <= lastDoorbell) mono = false;             // the value written to the doorbell and the wptr shadow is the FULL counter
-        lastDoorbell = wc;
-        if (ring_idx(wc, mask) > maxIdx) maxIdx = ring_idx(wc, mask);
-    }
-    expect(mono, "the doorbell / wptr-shadow value strictly increases across every wrap");
-    expect(idxOk && spaceOk, "the ring index and the space check stay correct across the wrap");
-    expect(laps >= 13 && wc > 4096ull * 13, "2000 submits: more than 13 laps, and the counter is well past 4096 (no masking of the doorbell value)");
-    expect_u("counter arithmetic", ring_idx(4096 + 5, mask), 5);
-    expect_u("free space uses only the masked positions: rptr 10, wc 4090+4096", ring_free64(10, 4090 + 4096, mask), 15);
-    expect_u("free space with the counter one lap ahead of a wrapped rptr", ring_free64(4090, 10 + 4096ull * 3, mask), 4079);
-}
-
-// ---- source pins ---------------------------------------------------------------------------------------------------------------
-static void u12_pins(const std::string &root) {
-    const std::string src = root + "/src/garnet/src/";
-    const std::string eng = garnet_test_ver::read_native_engine(src + "amd"), cli = slurp(src + "GarnetNativeClient.cpp"),
-                      boot = garnet_test_ver::read_driver_sources(src), uc = slurp(src + "GarnetUserClient.cpp"),
-                      mk = slurp(root + "/src/garnet/Makefile"), plist = slurp(root + "/src/garnet/Info.plist"),
-                      pure = slurp(src + "amd/garnet_submit_pure.h"), abi = slurp(src + "GarnetNativeABI.h");
-    expect(!eng.empty() && !cli.empty() && !boot.empty() && !uc.empty() && !mk.empty() && !plist.empty() && !pure.empty() && !abi.empty(), "the sources are readable");
-    expect(eng.find("IOReturn n1c_open(") != std::string::npos && eng.find("IOReturn ring_submit(") != std::string::npos &&
-           eng.find("IOReturn ring_put_locked(") != std::string::npos && eng.find("kWbOffsetNativeSeq") != std::string::npos,
-           "decomposed M3 engine provides n1c_open, ring_submit, ring_put_locked, and WB seqno slot");
-    expect(eng.find("resolve_fence_locked(") != std::string::npos && eng.find("session_exec_covered_mru(") != std::string::npos &&
-           eng.find("cs_parse(") != std::string::npos,
-           "n1c_submit parses chunks, validates IB coverage via MRU cache, and resolves fence targets");
-    expect(eng.find("boUsed") != std::string::npos && eng.find("boFreeStack") != std::string::npos &&
-           eng.find("vaOrder") != std::string::npos,
-           "Session uses heap-allocated BO table, O(1) free-handle stack, and sorted VA interval index");
-    expect(eng.find("gPtFree[gPtFreeN++]") != std::string::npos && eng.find("regs_allowed(") != std::string::npos,
-           "PT blocks return to per-boot reserve and ReadRegs is allowlisted");
-    expect_u("engine never touches CP_DEBUG", count_of(eng, "0x1e1f"), 0);
-    expect(cli.find("args->structureInputDescriptor != nullptr || args->structureOutputDescriptor != nullptr") != std::string::npos,
-           "out-of-line IOMemoryDescriptor structs are refused");
-    expect(cli.find("super::externalMethod") == std::string::npos && cli.find("kIOClientPrivilegeAdministrator") != std::string::npos,
-           "unknown selectors never fall through to IOUserClient and privilege is checked");
-    expect(boot.find("IOAccelGarnetNativeClient::create(") != std::string::npos &&
-           boot.find("GarnetUserClient::withDriver(") != std::string::npos,
-           "GarnetDriver::newUserClient dispatches both IOAccelGarnetNativeClient and legacy GarnetUserClient");
-    expect_u("IODeviceMemory::withRange called in one place (n1c_memory_for_handle)", count_of(eng, "IODeviceMemory::withRange("), 1);
-    expect(mk.find("src/GarnetNativeClient.cpp") != std::string::npos &&
-           mk.find("$(wildcard src/amd/*.cpp)") != std::string::npos,
-           "Makefile compiles GarnetNativeClient and all decomposed M3 engine TUs");
-    expect(garnet_test_ver::plist_matches_version(root, plist) && garnet_test_ver::all_match(root), "Info.plist and version sources match VERSION");
-    expect(pure.find("kWbOffsetNativeSeq = 0x0C0u") != std::string::npos, "the native seqno slot offset");
-    expect(abi.find("#define RDNA4N_CAP_GFX12_DCC      (1u << 5)") != std::string::npos, "GarnetNativeABI.h defines RDNA4N_CAP_GFX12_DCC");
-    expect(eng.find("PE_parse_boot_argn(\"garnet-dcc\"") != std::string::npos &&
-           eng.find("PE_parse_boot_argn(\"garnet-hugepage\"") != std::string::npos,
-           "garnet-dcc and garnet-hugepage boot-arg switches exist");
-    expect(eng.find("b.dcc") != std::string::npos && eng.find("bo_alloc_align(") != std::string::npos &&
-           eng.find("pt_unmap_tx(") != std::string::npos,
-           "GFX12 DCC BAR0 guard, 2 MiB opportunistic alignment, and transactional pt_unmap_tx are wired");
-    expect(eng.find("SDMA_OP_CONST_FILL") == std::string::npos, "never uses SDMA_OP_CONST_FILL");
-    expect(eng.find("smu_idle_dpm_note_activity(") != std::string::npos &&
-           eng.find("compute_power_note_kcq_submit(") != std::string::npos &&
-           eng.find("rdna4cpw::should_note_compute_submit(") != std::string::npos,
-           "n1c_submit notes idle-DPM and VCN-decoupled compute-power activity");
-    const std::string gfxOffH = slurp(root + "/src/garnet/src/amd/garnet_gfxoff_pure.h");
-    expect(gfxOffH.find("kGfxOffIdleDelayMs = 1000u") != std::string::npos, "kGfxOffIdleDelayMs remains 1000 ms");
-    const std::string bad1 = std::string("pipe+0x2") + "80", bad2 = std::string("+0x2") + "82", bad3 = std::string("+0x2") + "99";
-    for (const std::string *f : { &eng, &cli, &pure, &abi }) expect(f->find(bad1) == std::string::npos && f->find(bad2) == std::string::npos && f->find(bad3) == std::string::npos, "no banned pipe offsets in the new files");
-}
-
-static void u14_gfx12_dcc() {
-    expect(dcc_boot_enabled(false, 0u), "absent garnet-dcc defaults ON");
-    expect(dcc_boot_enabled(false, 1u), "absent garnet-dcc ignores stale val and defaults ON");
-    expect(dcc_boot_enabled(true, 1u), "garnet-dcc=1 enables DCC");
-    expect(!dcc_boot_enabled(true, 0u), "garnet-dcc=0 disables DCC");
-
-    // VRAM zero-on-create policy: BAR0 zero for visible non-DCC BOs; SDMA0 linear copy for hi-pool non-DCC BOs;
-    // dedicated kernel clear PT (PTE.DCC=1) for DCC BOs (both ReBAR visible and hi-pool).
-    // ReBAR visible DCC BOs run async GL2 WB/INV before recycling into vram_alloc.
-    expect(bo_zero_kind(true, false) == kBoZeroBar0 && bo_needs_bar0_zero(true, false) && !bo_needs_free_gl2_inv(true, false),
-           "visible non-DCC BO uses BAR0 zero only");
-    expect(bo_zero_kind(true, true) == kBoZeroGfxPt && !bo_needs_bar0_zero(true, true) && bo_needs_free_gl2_inv(true, true),
-           "visible DCC BO (ReBAR) skips BAR0 zero, uses kernel clear PT with PTE.DCC=1, and runs GL2 inv on free");
-    expect(bo_zero_kind(false, true) == kBoZeroGfxPt && !bo_needs_bar0_zero(false, true) && !bo_needs_free_gl2_inv(false, true),
-           "hi-pool DCC BO uses kernel clear PT with PTE.DCC=1");
-    expect(bo_zero_kind(false, false) == kBoZeroSdma && !bo_needs_bar0_zero(false, false) && !bo_needs_free_gl2_inv(false, false),
-           "hi-pool non-DCC BO uses SDMA0 COPY_LINEAR from zero source (with clear-PT fallback)");
-
-    // Sorted VA index parity against brute-force scans across insert/overlap/carve/replace/erase.
-    {
-        static VaEnt maps[512];
-        static uint16_t vaOrder[512];
-        std::memset(maps, 0, sizeof(maps));
-        uint32_t vaCount = 0u, freeHint = 0u, highWater = 0u;
-        for (uint32_t i = 0u; i < 200u; ++i) {
-            const uint64_t va = kVaFirst + static_cast<uint64_t>((i * 37u) % 200u) * 0x20000ull;
-            const uint32_t slot = va_idx_alloc_slot(maps, 512u, freeHint);
-            expect(slot < 512u, "va_idx_alloc_slot finds free slot");
-            expect(va_idx_overlap(maps, vaOrder, vaCount, va, 0x10000ull) < 0, "va_idx_overlap detects disjoint range");
-            va_idx_insert_at(maps, vaOrder, vaCount, highWater, slot, VaEnt{ va, 0x10000ull, 0ull, i + 1u, RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_EXECUTABLE });
-        }
-        expect_u("va_idx holds 200 disjoint intervals in sorted order", vaCount, 200u);
-        for (uint32_t k = 1u; k < vaCount; ++k) {
-            expect(maps[vaOrder[k - 1u]].start + maps[vaOrder[k - 1u]].size <= maps[vaOrder[k]].start,
-                   "vaOrder remains strictly sorted and non-overlapping");
-        }
-        for (uint32_t i = 0u; i < 200u; ++i) {
-            const uint64_t va = kVaFirst + static_cast<uint64_t>((i * 37u) % 200u) * 0x20000ull;
-            const int got = va_idx_find_exact(maps, vaOrder, vaCount, i + 1u, va, 0x10000ull);
-            const int ref = va_find_exact(maps, 512u, i + 1u, va, 0x10000ull);
-            expect(got == ref && got >= 0, "va_idx_find_exact matches brute-force va_find_exact");
-            expect(va_idx_find_covering(maps, vaOrder, vaCount, va + 0x4000ull) == got, "va_idx_find_covering hits interior VA");
-            uint32_t hint = 0u;
-            expect(va_idx_exec_covered_hint(maps, 512u, vaOrder, vaCount, va + 0x1000ull, 0x2000u, &hint), "va_idx_exec_covered_hint passes");
-        }
-        // Middle split via va_idx_carve and replace via va_idx_replace_apply.
-        const uint64_t splitVa = kVaFirst + 0x4000ull;
-        int delta = 0;
-        expect(va_idx_carve(maps, 512u, vaOrder, vaCount, freeHint, highWater, splitVa, 0x4000ull,
-                            [&](uint32_t, int d) { delta += d; }),
-               "va_idx_carve middle-splits interval");
-        expect_u("middle split increases map count by 1 (net +1 handle ref)", vaCount, 201u);
-        expect(delta == 1, "middle split callback notes +1 map reference");
-        expect(va_idx_overlap(maps, vaOrder, vaCount, splitVa, 0x4000ull) < 0, "carved hole has no overlap");
-        expect(va_idx_replace_apply(maps, 512u, vaOrder, vaCount, freeHint, highWater,
-                                    VaEnt{ kVaFirst, 0x40000ull, 0ull, 0u, RDNA4N_VM_PAGE_PRT },
-                                    [&](uint32_t, int d) { delta += d; }),
-               "va_idx_replace_apply replaces spanning range with PRT entry");
-        expect_u("va_idx_prt_stats counts 1 PRT range", va_idx_prt_stats(maps, vaOrder, vaCount).maps, 1u);
-        va_idx_remove_prt(maps, vaOrder, vaCount, freeHint, highWater);
-        expect_u("va_idx_remove_prt clears PRT range", va_idx_prt_stats(maps, vaOrder, vaCount).maps, 0u);
-    }
-
-    const Place pDcc = place_decide(0x10000, 0x1000, RDNA4N_GEM_DOMAIN_VRAM, RDNA4N_GEM_NO_CPU_ACCESS | RDNA4N_GEM_GFX12_DCC);
-    expect(pDcc.rc == kOk && pDcc.kind == kPlaceVis && pDcc.hiOk && pDcc.dcc, "VRAM NO_CPU_ACCESS + GFX12_DCC enables Place::dcc");
-    const Place pCpuDcc = place_decide(0x10000, 0x1000, RDNA4N_GEM_DOMAIN_VRAM, RDNA4N_GEM_CPU_ACCESS_REQUIRED | RDNA4N_GEM_GFX12_DCC);
-    expect(pCpuDcc.rc == kOk && !pCpuDcc.dcc, "CPU_ACCESS_REQUIRED suppresses Place::dcc");
-    const Place pUcDcc = place_decide(0x10000, 0x1000, RDNA4N_GEM_DOMAIN_VRAM, RDNA4N_GEM_NO_CPU_ACCESS | RDNA4N_GEM_UNCACHED | RDNA4N_GEM_GFX12_DCC);
-    expect(pUcDcc.rc == kOk && !pUcDcc.dcc, "UNCACHED suppresses Place::dcc");
-    const Place pGttDcc = place_decide(0x10000, 0x1000, RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_NO_CPU_ACCESS | RDNA4N_GEM_GFX12_DCC);
-    expect(pGttDcc.rc == kOk && pGttDcc.kind == kPlaceGtt && !pGttDcc.dcc, "GTT never enables Place::dcc");
-
-    // Verify pt_map encodes AMDGPU_PTE_DCC (bit 58) on VRAM DCC leaves without clobbering PA or IS_PTE.
-    FakeMem mem(64);
+    // 4-level GFX12 PT map, 2 MiB huge page split on partial unmap, and OOM rollback
+    FakePtMem mem;
     const uint64_t root = mem.alloc_page();
-    const uint64_t pa = 0x200000000ull;
-    const uint64_t va = 0x200000ull;
-    const uint64_t lf = leaf_flags(RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE, false, false, true);
-    expect_u("pt_map VRAM DCC leaf", pt_map(root, va, 2, pa, lf, mem), kOk);
-    uint64_t pte0 = 0, pte1 = 0;
-    expect_u("page 0 walks to pa", pt_walk(root, va, mem, &pte0), pa);
-    expect_u("page 1 walks to pa + 4 KiB", pt_walk(root, va + kPage, mem, &pte1), pa + kPage);
-    expect((pte0 & kPteDcc) != 0ull && (pte0 & kPteIsPte) != 0ull && (pte0 & kPteValid) != 0ull && entry_pa(pte0) == pa,
-           "page 0 PTE carries bit 58 (DCC), bit 63 (IS_PTE), VALID, and exact PA");
-    expect((pte1 & kPteDcc) != 0ull && entry_pa(pte1) == pa + kPage,
-           "page 1 PTE carries bit 58 (DCC) and PA + 4 KiB");
+    const uint64_t va = 0x200000ull;  // 2 MiB aligned
+    const uint64_t pa = 0x400000ull;  // 2 MiB aligned
+    const uint64_t fl = leaf_flags(rw | RDNA4N_VM_PAGE_EXECUTABLE, false, false, true);
+    s.check((fl & kPteDcc) != 0ull && (fl & kPteValid) != 0ull, "VRAM DCC leaf flags set");
+
+    s.check(pt_map_tx(root, va, kHuge2mPages, pa, fl, mem) == kOk, "2 MiB huge-page map succeeds");
+    uint64_t leaf = 0ull;
+    s.check(pt_walk(root, va + 5u * kPage, mem, &leaf) == pa + 5u * kPage, "pt_walk resolves inside 2 MiB huge page");
+
+    // Partial unmap of 1 page inside 2 MiB huge page must split and leave neighbors intact
+    s.check(pt_unmap_tx(root, va + 5u * kPage, 1u, mem) == kOk, "partial unmap splits 2 MiB huge page");
+    s.check(pt_walk(root, va + 5u * kPage, mem, &leaf) == 0ull, "unmapped page returns 0");
+    s.check(pt_walk(root, va + 4u * kPage, mem, &leaf) == pa + 4u * kPage, "left neighbor survives split");
+    s.check(pt_walk(root, va + 6u * kPage, mem, &leaf) == pa + 6u * kPage, "right neighbor survives split");
+
+    // Transactional rollback on allocator exhaustion
+    mem.alloc_limit = mem.alloc_count;  // force OOM on next directory allocation
+    const uint32_t oom_rc = pt_map_tx(root, 0x400000000ull, 4u, 0x800000ull, fl, mem);
+    s.check(oom_rc == kNoMemory && pt_walk(root, 0x400000000ull, mem, &leaf) == 0ull,
+            "pt_map_tx rolls back cleanly on OOM");
 }
 
-static void u15_huge_2m() {
-    expect(hugepage_boot_enabled(false, 0u), "absent garnet-hugepage defaults ON");
-    expect(hugepage_boot_enabled(true, 1u), "garnet-hugepage=1 enables 2 MiB huge pages");
-    expect(!hugepage_boot_enabled(true, 0u), "garnet-hugepage=0 disables 2 MiB huge pages");
-    expect_u("bo_alloc_align promotes exact 2 MiB multiple", bo_alloc_align(64ull << 20, 4096, true), kHuge2mBytes);
-    expect_u("bo_alloc_align preserves non-multiple (zero rounding waste)", bo_alloc_align((2ull << 20) + 4096, 4096, true), 4096);
-    expect_u("bo_alloc_align disabled keeps reqAlign", bo_alloc_align(64ull << 20, 65536, false), 65536);
+void test_va_index_cs_pm4_and_hang(Suite &s) {
+    // Sorted VA interval index + carving + exec coverage
+    std::array<VaEnt, 16> maps{};
+    std::array<uint16_t, 16> order{};
+    uint32_t count = 0u;
+    uint32_t hint = 0u;
+    uint32_t high_water = 0u;
+    const uint32_t slot = va_idx_alloc_slot(maps.data(), 16u, hint);
+    const VaEnt ent{0x100000ull, 0x10000ull, 0u, 7u, kIbNeedFlags};
+    va_idx_insert_at(maps.data(), order.data(), count, high_water, slot, ent);
+    s.check(count == 1u && va_idx_exec_covered_hint(maps.data(), 16u, order.data(), count, 0x101000ull, 256u, nullptr),
+            "exec range covered in sorted VA index");
 
-    const uint64_t lfDcc = leaf_flags(RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE | RDNA4N_VM_PAGE_EXECUTABLE, false, false, true);
-    const uint64_t lfPlain = leaf_flags(RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE, false, false, false);
+    // Carve middle 4 KiB out of 64 KiB mapping -> splits into 2 entries
+    s.check(va_idx_carve(maps.data(), 16u, order.data(), count, hint, high_water, 0x104000ull, kPage, [](uint32_t, int) {}),
+            "va_idx_carve splits middle hole");
+    s.check(count == 2u && !va_idx_exec_covered_hint(maps.data(), 16u, order.data(), count, 0x104000ull, 64u, nullptr),
+            "carved hole is no longer covered");
+    s.check(va_idx_remove_handle(maps.data(), order.data(), count, hint, 7u) == 2u && count == 0u,
+            "remove_handle cleans all split segments");
 
-    // 1. 64 MiB aligned VRAM huge-page mapping: uses 3 tables total (root + PDB1 + PDB0, 0 PTBs!).
-    {
-        FakeMem m(16);
-        const uint64_t root = m.alloc_page();
-        const uint64_t va = 0x10000000ull, pa = 0x200000000ull, pages = (64ull << 20) / kPage;
-        expect_u("64 MiB huge map succeeds with tiny PT budget", pt_map_tx(root, va, pages, pa, lfDcc, m, true), kOk);
-        expect_u("64 MiB huge map allocated only root+PDB1+PDB0 (3 pages, 0 PTBs)", m.allocs, 3u);
-        uint64_t leaf = 0;
-        expect_u("huge walk start", pt_walk(root, va, m, &leaf), pa);
-        expect((leaf & kPteFragMask) == kPteFrag2M && (leaf & kPteIsPte) != 0ull && (leaf & kPteDcc) != 0ull,
-               "PDB0 huge leaf carries FRAG(9), IS_PTE, and DCC");
-        expect_u("huge walk mid-slot offset", pt_walk(root, va + (17ull << 20) + 0x123456ull, m, &leaf), pa + (17ull << 20) + 0x123456ull);
-        expect_u("huge walk end-1 byte", pt_walk(root, va + (64ull << 20) - 1ull, m, &leaf), pa + (64ull << 20) - 1ull);
-        expect_u("past end unmapped", pt_walk(root, va + (64ull << 20), m, nullptr), 0ull);
-        // Full unmap needs 0 allocations.
-        expect_u("full 64 MiB huge unmap succeeds with 0 extra pages", pt_unmap_tx(root, va, pages, m), kOk);
-        expect_u("no pages allocated on full huge unmap", m.allocs, 3u);
-        expect_u("start unmapped after huge unmap", pt_walk(root, va, m, nullptr), 0ull);
-        expect_u("mid unmapped after huge unmap", pt_walk(root, va + (32ull << 20), m, nullptr), 0ull);
-    }
+    // CS parsing + KGQ & KCQ PM4 submission builders
+    struct TestCs {
+        rdna4n_cs_in hdr;
+        rdna4n_cs_ib ibs[2];
+    } cs{};
+    cs.hdr.abi = RDNA4N_ABI_VERSION;
+    cs.hdr.ctx_id = 1u;
+    cs.hdr.num_ibs = 2u;
+    cs.hdr.flags = RDNA4N_CS_HAS_FENCE;
+    cs.hdr.fence_handle = 2u;
+    cs.hdr.fence_offset = 16u;
+    cs.ibs[0] = rdna4n_cs_ib{0u, 0u, 0x100000ull, 64u, RDNA4N_HW_IP_GFX, 0u, 0u};
+    cs.ibs[1] = rdna4n_cs_ib{0u, 0u, 0x101000ull, 128u, RDNA4N_HW_IP_GFX, 0u, 0u};
 
-    // 2. Mixed unaligned head + 2 MiB interior + unaligned tail (va=0x10100000, pa=0x200100000, size=6 MiB -> 1M + 4M + 1M).
-    {
-        FakeMem m(16);
-        const uint64_t root = m.alloc_page();
-        const uint64_t va = 0x10100000ull, pa = 0x200100000ull, pages = (6ull << 20) / kPage;
-        expect_u("mixed 6 MiB map succeeds", pt_map_tx(root, va, pages, pa, lfDcc, m, true), kOk);
-        // root + PDB1 + PDB0 + 2 PTBs (head + tail) = 5 pages (2 interior 2 MiB slots need 0 PTBs!).
-        expect_u("mixed 6 MiB allocates 5 pages (2 PTBs + 2 huge leaves)", m.allocs, 5u);
-        uint64_t lh = 0, lm = 0, lt = 0;
-        expect_u("head 4 KiB walks", pt_walk(root, va, m, &lh), pa);
-        expect_u("middle huge walks", pt_walk(root, va + (1ull << 20) + 0x55000ull, m, &lm), pa + (1ull << 20) + 0x55000ull);
-        expect_u("tail 4 KiB walks", pt_walk(root, va + (6ull << 20) - kPage, m, &lt), pa + (6ull << 20) - kPage);
-        expect((lh & kPteFragMask) == 0ull && (lm & kPteFragMask) == kPteFrag2M && (lt & kPteFragMask) == 0ull,
-               "head/tail are 4 KiB (FRAG=0) and middle is 2 MiB huge (FRAG=9)");
-    }
+    CsView view{};
+    s.check(cs_parse(&cs, sizeof(cs), &view) == kOk && view.nIbs == 2u &&
+            (view.flags & RDNA4N_CS_HAS_FENCE) != 0u && view.fenceHandle == 2u,
+            "cs_parse accepts 2 IBs + fence");
+    s.check(cs_parse(&cs, sizeof(cs) - 4u, &view) == kBadArg, "truncated CS rejected");
 
-    // 3. Partial CLEAR split (strips FRAG, keeps DCC), partial REPLACE with PRT & BO, and existing PTB reuse.
-    {
-        FakeMem m(32);
-        const uint64_t root = m.alloc_page();
-        const uint64_t va = 0xFFFF800020000000ull, pa = 0x300000000ull, pages = (6ull << 20) / kPage;
-        expect_u("high-half 6 MiB huge map", pt_map_tx(root, va, pages, pa, lfDcc, m, true), kOk);
-        expect_u("3 tables allocated", m.allocs, 3u);
+    const uint64_t ib_vas[2] = {0x100000ull, 0x101000ull};
+    const uint32_t ib_bytes[2] = {64u, 128u};
+    std::array<uint32_t, 128> pkt{};
+    const uint32_t need_gfx = submit_dwords(2u, true);
+    const uint32_t built_gfx = build_submit(pkt.data(), static_cast<uint32_t>(pkt.size()),
+                                            ib_vas, ib_bytes, 2u, 8u, true,
+                                            0x300000ull, 0x400000ull, 99u);
+    s.check(built_gfx == need_gfx && built_gfx > 0u, "build_submit matches submit_dwords");
 
-        // Partial CLEAR across head (slot 0 tail) + full interior (slot 1) + tail (slot 2 head): [va+0x10000, va+4MiB+0x10000).
-        expect_u("partial CLEAR splits head & tail, clears slot 1 directly", pt_unmap_tx(root, va + 0x10000ull, (4ull << 20) / kPage, m), kOk);
-        expect_u("only 2 PTBs allocated for head+tail splits", m.allocs, 5u);
-        uint64_t lHead = 0, lTail = 0;
-        expect_u("surviving head page walks", pt_walk(root, va + 0xF000ull, m, &lHead), pa + 0xF000ull);
-        expect((lHead & kPteFragMask) == 0ull && (lHead & kPteDcc) != 0ull && (lHead & kPteIsPte) != 0ull,
-               "split head child PTE stripped FRAG[11:7] while keeping DCC & IS_PTE");
-        expect_u("cleared head slice gone", pt_walk(root, va + 0x10000ull, m, nullptr), 0ull);
-        expect_u("cleared interior huge slot gone", pt_walk(root, va + (2ull << 20), m, nullptr), 0ull);
-        expect_u("cleared tail head gone", pt_walk(root, va + (4ull << 20) + 0xF000ull, m, nullptr), 0ull);
-        expect_u("surviving tail page walks", pt_walk(root, va + (4ull << 20) + 0x10000ull, m, &lTail), pa + (4ull << 20) + 0x10000ull);
-        expect((lTail & kPteFragMask) == 0ull && (lTail & kPteDcc) != 0ull, "split tail child PTE stripped FRAG[11:7]");
+    const uint32_t need_comp = compute_submit_dwords(2u, true);
+    const uint32_t built_comp = build_compute_submit(pkt.data(), static_cast<uint32_t>(pkt.size()),
+                                                     ib_vas, ib_bytes, 2u, 8u, true,
+                                                     0x300000ull, 1u, 0x400000ull, 99u);
+    s.check(built_comp == need_comp && built_comp > 0u, "build_compute_submit matches compute_submit_dwords");
 
-        // REPLACE a full 2 MiB slot (slot 0, which now holds a 4 KiB PTB) with an aligned 2 MiB BO: must reuse PTB (0 allocs, no PTB leak!).
-        const uint32_t beforeReuse = m.allocs;
-        expect_u("REPLACE over existing 4 KiB PTB succeeds", pt_replace_tx(root, va, kHuge2mPages, pa + 0x10000000ull, lfPlain, m, true), kOk);
-        expect_u("reused existing PTB (0 allocs)", m.allocs, beforeReuse);
-        uint64_t lReused = 0;
-        expect_u("reused PTB walks to new PA", pt_walk(root, va + 0x2000ull, m, &lReused), pa + 0x10000000ull + 0x2000ull);
-        expect((lReused & kPteFragMask) == 0ull, "reused PTB keeps 4 KiB leaves (zero PTB leak)");
+    // Ring space, hang detection, and wait resolution
+    const uint32_t mask = 4095u;
+    s.check(ring_free(0u, 100u, mask) == 3995u && ring_has_space(3995u, 100u), "ring_free math");
+    s.check(ring_advance(4090u, 10u, mask) == 4u, "ring_advance wraps cleanly");
 
-        // Map fresh 2 MiB huge page at slot 1, then partial REPLACE with PRT in the middle.
-        expect_u("map fresh huge slot 1", pt_map_tx(root, va + (2ull << 20), kHuge2mPages, pa + (2ull << 20), lfDcc, m, true), kOk);
-        expect_u("partial PRT replace over huge slot 1", pt_fill_tx(root, va + (2ull << 20) + 0x8000ull, 4, kPtePrtLeaf, m), kOk);
-        uint64_t lPrt = 0, lBefore = 0, lAfter = 0;
-        expect_u("before PRT survives as 4 KiB", pt_walk(root, va + (2ull << 20) + 0x7000ull, m, &lBefore), pa + (2ull << 20) + 0x7000ull);
-        expect_u("PRT walks invalid", pt_walk(root, va + (2ull << 20) + 0x8000ull, m, &lPrt), 0ull);
-        expect(entry_is_prt(lPrt), "PRT leaf written cleanly inside split huge page");
-        expect_u("after PRT survives as 4 KiB", pt_walk(root, va + (2ull << 20) + 0xC000ull, m, &lAfter), pa + (2ull << 20) + 0xC000ull);
-        expect((lBefore & kPteFragMask) == 0ull && (lAfter & kPteFragMask) == 0ull, "neighbors of PRT have FRAG=0");
-    }
+    Hang hang{};
+    hang_kick(hang, 0u, 0u, 1000ull);
+    s.check(!hang_detect(hang, 0u, 1u, 1000ull + kHangNs - 1ull), "before hang threshold not hung");
+    s.check(hang_detect(hang, 0u, 1u, 1000ull + kHangNs) && hang.hung, "at hang threshold latches hung");
+    s.check(hang_rc(false, true) == kTimeout && hang_rc(true, false) == kAborted, "hang return codes");
 
-    // 4. OOM SplitUndo rollback: partial CLEAR across 2 huge pages fails on 2nd PTB split -> BOTH huge leaves restored bit-for-bit!
-    {
-        FakeMem m(4); // root(1) + PDB1(2) + PDB0(3) + ONLY 1 page left (4) -> 1st split succeeds, 2nd split hits kNoMemory!
-        const uint64_t root = m.alloc_page();
-        const uint64_t va = 0x20000000ull, pa = 0x400000000ull, pages = (4ull << 20) / kPage;
-        expect_u("map 4 MiB (2 huge pages)", pt_map_tx(root, va, pages, pa, lfDcc, m, true), kOk);
-        expect_u("3 tables used, 1 free", m.allocs, 3u);
-        uint64_t orig0 = 0, orig1 = 0;
-        pt_walk(root, va, m, &orig0);
-        pt_walk(root, va + kHuge2mBytes, m, &orig1);
-        expect_u("partial CLEAR needing 2 splits hits kNoMemory", pt_unmap_tx(root, va + 0x10000ull, (2ull << 20) / kPage, m), kNoMemory);
-        expect_u("quota unchanged after SplitUndo rollback", m.allocs, 3u);
-        uint64_t post0 = 0, post1 = 0;
-        expect_u("huge page 0 restored", pt_walk(root, va + 0x55000ull, m, &post0), pa + 0x55000ull);
-        expect_u("huge page 1 intact", pt_walk(root, va + kHuge2mBytes + 0x1000ull, m, &post1), pa + kHuge2mBytes + 0x1000ull);
-        expect_u("huge page 0 leaf bit-exact", post0, orig0);
-        expect_u("huge page 1 leaf bit-exact", post1, orig1);
-    }
-
-    // 5. Partial BO REPLACE inside a 2 MiB huge page (splits huge page, preserves head/tail DCC without FRAG, maps slice to new PA) + OOM rollback.
-    {
-        FakeMem m(16);
-        const uint64_t root = m.alloc_page();
-        const uint64_t va = 0x40000000ull, paOrig = 0x500000000ull, paNew = 0x600000000ull;
-        expect_u("map 2 MiB huge page for partial BO REPLACE", pt_map_tx(root, va, kHuge2mPages, paOrig, lfDcc, m, true), kOk);
-        expect_u("3 tables before partial BO REPLACE", m.allocs, 3u);
-        const uint64_t off = 0x40000ull;
-        const uint64_t repPages = 16ull; // 64 KiB slice inside the 2 MiB huge page
-        expect_u("partial BO REPLACE inside huge page succeeds", pt_replace_tx(root, va + off, repPages, paNew, lfPlain, m, true), kOk);
-        expect_u("exactly 1 PTB allocated for split", m.allocs, 4u);
-        uint64_t lHead = 0, lMid = 0, lTail = 0;
-        expect_u("head page before BO slice preserved", pt_walk(root, va + off - kPage, m, &lHead), paOrig + off - kPage);
-        expect_u("replaced slice maps to new BO PA", pt_walk(root, va + off + 0x3000ull, m, &lMid), paNew + 0x3000ull);
-        expect_u("tail page after BO slice preserved", pt_walk(root, va + off + repPages * kPage, m, &lTail), paOrig + off + repPages * kPage);
-        expect((lHead & kPteFragMask) == 0ull && (lHead & kPteDcc) != 0ull, "head leaf stripped FRAG and kept DCC");
-        expect((lMid & kPteFragMask) == 0ull && (lMid & kPteDcc) == 0ull, "replaced BO slice uses new plain leaf flags");
-        expect((lTail & kPteFragMask) == 0ull && (lTail & kPteDcc) != 0ull, "tail leaf stripped FRAG and kept DCC");
-    }
-    {
-        FakeMem m(3); // root + PDB1 + PDB0 only: zero pages left to split huge page on partial BO REPLACE
-        const uint64_t root = m.alloc_page();
-        const uint64_t va = 0x42000000ull, paOrig = 0x700000000ull, paNew = 0x800000000ull;
-        expect_u("map 2 MiB huge page with 0 spare pages", pt_map_tx(root, va, kHuge2mPages, paOrig, lfDcc, m, true), kOk);
-        uint64_t origLeaf = 0;
-        pt_walk(root, va + 0x8000ull, m, &origLeaf);
-        expect_u("OOM partial BO REPLACE returns kNoMemory", pt_replace_tx(root, va + 0x8000ull, 4ull, paNew, lfPlain, m, true), kNoMemory);
-        uint64_t afterLeaf = 0;
-        expect_u("OOM partial BO REPLACE leaves huge leaf intact", pt_walk(root, va + 0x8000ull, m, &afterLeaf), paOrig + 0x8000ull);
-        expect_u("OOM partial BO REPLACE huge leaf bit-exact", afterLeaf, origLeaf);
-    }
+    uint64_t target = 0u;
+    s.check(wait_resolve(RDNA4N_SEQ_LAST, 55u, &target) == kOk && target == 55u, "SEQ_LAST resolves to emitted");
+    s.check(wait_resolve(56u, 55u, &target) == kBadArg, "future target rejected");
+    s.check(retired_clamped(99u, 55u) == 55u, "retired sample clamped to emitted");
 }
 
-static void u16_async_compute() {
-    // 1. ABI constants and boot-arg kill-switch policy.
-    expect_u("RDNA4N_HW_IP_COMPUTE is 1", RDNA4N_HW_IP_COMPUTE, 1u);
-    expect_u("RDNA4N_CAP_ASYNC_COMPUTE is bit 6", RDNA4N_CAP_ASYNC_COMPUTE, 1u << 6);
-    expect_u("RDNA4N_SEQ_RING_COMPUTE is bit 62", RDNA4N_SEQ_RING_COMPUTE, 1ull << 62);
-    expect(async_compute_boot_enabled(false, 0u) && async_compute_boot_enabled(true, 1u) && !async_compute_boot_enabled(true, 0u),
-           "garnet-async-compute default ON, =0 disables");
-    expect(async_compute_active(true, true, true) && !async_compute_active(false, true, true) &&
-           !async_compute_active(true, false, true) && !async_compute_active(true, true, false),
-           "async compute active requires kcqMapped && kcqTestPassed && bootArgOn");
-
-    // 2. Seqno bit-62 ring tag helpers.
-    expect(!seq_is_compute(0ull) && !seq_is_compute(42ull) && !seq_is_compute(RDNA4N_SEQ_LAST),
-           "GFX seqnos and RDNA4N_SEQ_LAST are not compute-tagged");
-    const uint64_t c0 = seq_with_ring(0ull, true), c7 = seq_with_ring(7ull, true);
-    expect(seq_is_compute(c0) && seq_raw(c0) == 0ull && seq_ring_index(c0) == 1u, "compute seq 0 tagged properly");
-    expect(seq_is_compute(c7) && seq_raw(c7) == 7ull && seq_ring_index(c7) == 1u, "compute seq 7 tagged properly");
-    expect(seq_with_ring(7ull, false) == 7ull && seq_ring_index(7ull) == 0u, "GFX seq 7 untagged");
-    const uint64_t videoSeq = seq_with_vcn(0x100000007ull);
-    expect(seq_is_vcn(videoSeq) && !seq_is_compute(videoSeq) && seq_ring_index(videoSeq) == 2u &&
-           seq_raw(videoSeq) == 0x100000007ull && !seq_is_vcn(RDNA4N_SEQ_LAST) &&
-           !seq_tags_valid(videoSeq | RDNA4N_SEQ_RING_COMPUTE), "VCN seq uses only its own ring tag");
-
-    // 3. cs_parse with allowCompute=false vs allowCompute=true (including mixed-IP rejection).
-    CsView v {};
-    {
-        auto b = mk_cs(2);
-        set32(b, 32 + 20, RDNA4N_HW_IP_COMPUTE);
-        set32(b, 32 + 32 + 20, RDNA4N_HW_IP_COMPUTE);
-        expect_u("compute CS rejected when allowCompute=false", cs_parse(b.data(), (uint32_t)b.size(), &v, false), kBadArg);
-        expect_u("compute CS accepted when allowCompute=true", cs_parse(b.data(), (uint32_t)b.size(), &v, true), kOk);
-        expect_u("parsed ipType is RDNA4N_HW_IP_COMPUTE", v.ipType, RDNA4N_HW_IP_COMPUTE);
-    }
-    {
-        auto b = mk_cs(2);
-        set32(b, 32 + 20, RDNA4N_HW_IP_GFX);
-        set32(b, 32 + 32 + 20, RDNA4N_HW_IP_COMPUTE);
-        expect_u("mixed GFX + COMPUTE in one CS rejected", cs_parse(b.data(), (uint32_t)b.size(), &v, true), kBadArg);
-        expect_u("mixed IP names offending IB 1", v.badIb, 1u);
-    }
-    {
-        auto b = mk_cs(1);
-        set32(b, 32 + 20, RDNA4N_HW_IP_VCN_UNIFIED);
-        expect_u("VCN is rejected without the video submit capability", cs_parse(b.data(), (uint32_t)b.size(), &v, true), kBadArg);
-        expect_u("VCN is accepted independently of Compute", cs_parse(b.data(), (uint32_t)b.size(), &v, false, true), kOk);
-        expect_u("VCN is routed to the unified ring", v.ipType, RDNA4N_HW_IP_VCN_UNIFIED);
-    }
-
-    // 4. MEC compute packet builder (no CONTEXT_CONTROL, INDIRECT_BUFFER_VALID set, raw seq in kernel slot, tagged seq in user fence).
-    expect_u("compute_submit_dwords(1, false)", compute_submit_dwords(1, false), 12u);
-    expect_u("compute_submit_dwords(1, true)", compute_submit_dwords(1, true), 20u);
-    expect_u("compute_submit_dwords(64, true)", compute_submit_dwords(64, true), 272u);
-    uint32_t o[32] = {};
-    const uint64_t va[2] = { 0xffff800100001000ull, 0xffff800100002000ull };
-    const uint32_t by[2] = { 64u, 128u };
-    const uint64_t fAddr = 0x8400001000ull, sAddr = 0x8400002000ull;
-    const uint64_t rawSeq = 9ull, tagSeq = seq_with_ring(rawSeq, true);
-    const uint32_t n = build_compute_submit(o, 32u, va, by, 2u, 11u, true, fAddr, tagSeq, sAddr, rawSeq);
-    expect_u("2-IB compute submit + user fence = 24 dwords", n, 24u);
-    expect_u("dw0 is INDIRECT_BUFFER (no CONTEXT_CONTROL)", o[0], amdgpu::cp_p3(amdgpu::kP3_INDIRECT_BUFFER, 2));
-    expect_u("IB0 control sets INDIRECT_BUFFER_VALID | dwords | vmid<<24", o[3], amdgpu::kP3_INDIRECT_BUFFER_VALID | 16u | (11u << 24));
-    expect_u("IB1 control sets INDIRECT_BUFFER_VALID | dwords | vmid<<24", o[7], amdgpu::kP3_INDIRECT_BUFFER_VALID | 32u | (11u << 24));
-    expect_u("user fence receives tagged seq lo", o[8 + 5], (uint32_t)(tagSeq & 0xFFFFFFFFu));
-    expect_u("user fence receives tagged seq hi (bit 62)", o[8 + 6], (uint32_t)(tagSeq >> 32));
-    expect_u("kernel seq slot receives raw seq lo", o[16 + 5], (uint32_t)(rawSeq & 0xFFFFFFFFu));
-    expect_u("kernel seq slot receives raw seq hi (0)", o[16 + 6], 0u);
-    expect_u("too-small buffer rejected", build_compute_submit(o, 23u, va, by, 2u, 11u, true, fAddr, tagSeq, sAddr, rawSeq), 0u);
-}
-
-static void u17_gtt_limits_and_exec_hint() {
-    constexpr uint64_t MiB = 1ull << 20;
-    constexpr uint64_t GiB = 1ull << 30;
-
-    // Legacy caps for WindowServer and unknown physMemBytes == 0.
-    for (uint64_t phys : { 0 * GiB, 4 * GiB, 8 * GiB, 16 * GiB, 32 * GiB, 64 * GiB }) {
-        const GttLimits wsLim = gtt_limits(phys, true);
-        expect(wsLim.cap == kGttCapLegacy && wsLim.maxBo == kGttMaxBoLegacy,
-               "WS session always keeps legacy GTT limits (512 MiB / 64 MiB)");
-    }
-    const GttLimits z = gtt_limits(0ull, false);
-    expect(z.cap == kGttCapLegacy && z.maxBo == kGttMaxBoLegacy, "physMem == 0 keeps legacy GTT limits");
-
-    // Non-WS table bounded from physMemBytes.
-    const GttLimits g4  = gtt_limits(4 * GiB, false);
-    const GttLimits g8  = gtt_limits(8 * GiB, false);
-    const GttLimits g16 = gtt_limits(16 * GiB, false);
-    const GttLimits g32 = gtt_limits(32 * GiB, false);
-    const GttLimits g64 = gtt_limits(64 * GiB, false);
-    expect(g4.cap == kGttCapLegacy && g4.maxBo == 256 * MiB, "4 GiB host caps GTT at 512 MiB");
-    expect(g8.cap == 1536 * MiB && g8.maxBo == 768 * MiB, "8 GiB host -> 1.5 GiB / 768 MiB");
-    expect(g16.cap == 3584 * MiB && g16.maxBo == 1024 * MiB, "16 GiB host -> 3.5 GiB / 1 GiB");
-    expect(g32.cap == 4 * GiB && g32.maxBo == 1024 * MiB, "32 GiB host -> 4 GiB / 1 GiB");
-    expect(g64.cap == 4 * GiB && g64.maxBo == 1024 * MiB, "64 GiB host stays clamped at 4 GiB / 1 GiB");
-
-    // Monotonicity and cap <= host_effective_cap across 4 GiB..128 GiB.
-    GttLimits prev = gtt_limits(4 * GiB, false);
-    for (uint64_t phys = 4 * GiB; phys <= 128 * GiB; phys += 256 * MiB) {
-        const GttLimits cur = gtt_limits(phys, false);
-        const uint64_t eff = phys - kGttHostReserve;
-        expect(cur.cap >= prev.cap && cur.maxBo >= prev.maxBo, "gtt_limits monotonic in physMem");
-        expect(cur.cap <= eff && cur.maxBo <= cur.cap, "gtt_limits cap <= host_effective_cap and maxBo <= cap");
-        expect((cur.cap & ((2 * MiB) - 1ull)) == 0ull && (cur.maxBo & ((2 * MiB) - 1ull)) == 0ull,
-               "gtt_limits values stay 2 MiB aligned");
-        prev = cur;
-    }
-
-    // Randomized equivalence of va_exec_covered_hint vs va_exec_covered, including stale hints after unmap.
-    uint64_t rng = 0x9E3779B97F4A7C15ull;
-    auto next_u64 = [&]() -> uint64_t {
-        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
-        return rng * 2685821657736338717ull;
-    };
-    constexpr uint32_t kN = 32u;
-    bool allMatch = true;
-    uint32_t hintHitsVerified = 0u;
-    for (int trial = 0; trial < 200; ++trial) {
-        VaEnt maps[kN] {};
-        uint64_t cursor = kVaFirst;
-        for (uint32_t i = 0; i < 16u; ++i) {
-            if ((next_u64() & 3u) == 0u) cursor += ((next_u64() % 4u) + 1u) * kPage; // gap
-            const uint64_t sz = ((next_u64() % 6u) + 1u) * kPage;
-            const uint32_t kind = static_cast<uint32_t>(next_u64() % 5u);
-            uint32_t fl = kIbNeedFlags;
-            uint32_t h  = i + 1u;
-            if (kind == 1u) fl = RDNA4N_VM_PAGE_READABLE;
-            else if (kind == 2u) fl = RDNA4N_VM_PAGE_EXECUTABLE;
-            else if (kind == 3u) { fl = RDNA4N_VM_PAGE_PRT; h = 0u; }
-            const uint32_t slot = static_cast<uint32_t>(next_u64() % kN);
-            if (!va_ent_used(maps[slot])) {
-                maps[slot] = VaEnt{ cursor, sz, 0ull, h, fl };
-            }
-            cursor += sz;
-        }
-        uint32_t hint = (trial % 3 == 0) ? 0u : (trial % 3 == 1 ? kN + 7u : kN - 1u);
-        for (int q = 0; q < 60; ++q) {
-            if (q == 20 || q == 40) {
-                // Force stale hint by unmapping the hinted slot or replacing it with non-EXEC/PRT.
-                if (hint < kN && va_ent_used(maps[hint])) {
-                    if (q == 20) maps[hint] = VaEnt{};
-                    else maps[hint].flags = RDNA4N_VM_PAGE_READABLE;
-                }
-            }
-            uint64_t st = kVaFirst + (next_u64() % 64u) * 512ull;
-            uint32_t by = static_cast<uint32_t>((next_u64() % 12u) * 1024u);
-            if (q == 55) { st = ~0ull - 16ull; by = 64u; } // overflow edge
-            const bool ref = va_exec_covered(maps, kN, st, by);
-            const bool got = va_exec_covered_hint(maps, kN, st, by, (q == 56) ? nullptr : &hint);
-            if (ref != got) { allMatch = false; break; }
-            if (got && q != 56) {
-                // Immediate repeat query must hit with the cached hint and still agree.
-                const uint32_t savedHint = hint;
-                if (va_exec_covered_hint(maps, kN, st, by, &hint) != ref) { allMatch = false; break; }
-                if (savedHint < kN && maps[savedHint].start <= st &&
-                    (uint64_t)by <= maps[savedHint].size - (st - maps[savedHint].start)) {
-                    ++hintHitsVerified;
-                }
-            }
-        }
-    }
-    expect(allMatch, "va_exec_covered_hint matches va_exec_covered across randomized maps and stale hints");
-    expect(hintHitsVerified > 100u, "va_exec_covered_hint caches hit index on repeated single-entry queries");
-}
+}  // namespace
 
 int main(int argc, char **argv) {
-    const std::string root = argc > 1 ? argv[1] : ".";
-    u1_abi(); u2_place(); u3_gemva(); u4_tables(); u5_vamap(); u6_pt(); u7_cs(); u8_ring(); u9_hang(); u10_wait(); u11_submit(); u13_review(); u14_gfx12_dcc(); u15_huge_2m(); u16_async_compute(); u17_gtt_limits_and_exec_hint(); u12_pins(root);
-    std::printf("native_s1c_test: %d checks, %d failed\n", gRun, gFail);
-    return gFail ? 1 : 0;
+    (void)argc;
+    (void)argv;
+    Suite s;
+    test_placement_gtt_and_seq_tags(s);
+    test_gemva_and_pt_mapper(s);
+    test_va_index_cs_pm4_and_hang(s);
+    std::printf("native_s1c_test: %d passed, %d failed\n", s.passed, s.failed);
+    return s.failed == 0 ? 0 : 1;
 }

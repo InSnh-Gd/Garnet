@@ -1,16 +1,34 @@
-//  tests/dalshim/IOKit/IOLib.h - the kernel KPI bits smu_dal.cpp / smu_v14_0.cpp / amdgpu_regs.h use, for a HOST build. IOSleep does not sleep: it
-//  hands the milliseconds to the test's world model (dalshim_sleep), which advances a fake clock and lets the simulated PMFW answer.
-#pragma once
-#include <stddef.h>
-#include <stdint.h>
-#include <stdarg.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include "IOReturn.h"
+// SPDX-License-Identifier: MIT
+// Copyright 2026 Garnet Contributors
+#ifndef GARNET_DALSHIM_IOKIT_IOLIB_H
+#define GARNET_DALSHIM_IOKIT_IOLIB_H
+
+#include <cstdarg>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
 #include "IOLocks.h"
-extern "C" void dalshim_sleep(unsigned ms);
-static inline void IOLog(const char *format, ...) { va_list ap; va_start(ap, format); va_end(ap); (void)format; }
-static inline void IOSleep(unsigned ms) { dalshim_sleep(ms); }
-static inline void *IOMalloc(size_t size) { return malloc(size); }
-static inline void IOFree(void *address, size_t size) { (void)size; free(address); }
+#include "IOReturn.h"
+
+extern "C" void dalshim_sleep(unsigned duration_ms);
+
+inline void IOSleep(unsigned duration_ms) { dalshim_sleep(duration_ms); }
+
+inline void *IOMalloc(std::size_t bytes) { return std::malloc(bytes); }
+
+inline void IOFree(void *ptr, std::size_t bytes) {
+    (void)bytes;
+    std::free(ptr);
+}
+
+inline void IOLog(const char *fmt, ...) {
+    std::va_list args;
+    va_start(args, fmt);
+    va_end(args);
+    (void)fmt;
+}
+
+#endif

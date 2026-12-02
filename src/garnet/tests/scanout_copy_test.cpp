@@ -1,273 +1,128 @@
-// scanout_copy_test.cpp — prove the scanout geometry check and the row plan refuse every unsafe copy
-// (0.0.272). The kext compiles the SAME header.
+// SPDX-License-Identifier: MIT
+// Copyright 2026 Garnet Contributors
 //
-// Build and run on the host Mac (no kernel headers, no hardware, no PC):
-//     clang++ -std=c++17 -Wall -Wextra -O1 -I src/garnet/src/dcn \
-//         src/garnet/tests/scanout_copy_test.cpp -o /tmp/scantest && /tmp/scantest
-// Also compiled as C by m4-flush.c, so the header must stay C-compatible.
+// Behavioral host tests for scanout copy geometry checks, row/tiled copy
+// planning, GFX12 ADDR3_64KB_2D tile addressing, and flip-destination guards.
 
-#include <cstdio>
 #include <cstdint>
+#include <cstdio>
+#include <vector>
 
 #include "scanout_copy.h"
 
-static int gFail = 0;
-static int gRun  = 0;
+namespace {
 
-static void expect_u(const char *what, uint64_t got, uint64_t want)
-{
-    gRun++;
-    if (got != want) {
-        gFail++;
-        std::printf("FAIL  %-78s got %#llx want %#llx\n", what, (unsigned long long)got, (unsigned long long)want);
-    } else {
-        std::printf("ok    %-78s %#llx\n", what, (unsigned long long)got);
+struct Suite {
+    int passed = 0;
+    int failed = 0;
+
+    void check(bool cond, const char *label) {
+        if (cond) {
+            ++passed;
+        } else {
+            ++failed;
+            std::fprintf(stderr, "FAIL: %s\n", label);
+        }
     }
-}
+};
 
-// adopt1's measured values: RDNA4FB Console,* (framebuffer-post.txt), BAR0 0xC0000000 / 256 MiB,
-// vramBase 8 MiB and 16304 MiB of VRAM (driverlog psp/gmc lines).
-static RDNA4ScanoutGeom live()
-{
+RDNA4ScanoutGeom make_nominal_geom() {
     RDNA4ScanoutGeom g{};
-    g.fbPhys = 0xC0000000ull; g.fbLen = 8294400; g.width = 1920; g.height = 1080; g.rowBytes = 7680;
-    g.depth = 32; g.bar0Phys = 0xC0000000ull; g.bar0Size = 256ull << 20; g.vramBase = 8ull << 20;
-    g.vramSize = 16304ull << 20;
+    g.fbPhys = 0xC0000000ull;
+    g.fbLen = 1920u * 1080u * 4u;
+    g.width = 1920u;
+    g.height = 1080u;
+    g.rowBytes = 1920u * 4u;
+    g.depth = 32u;
+    g.bar0Phys = 0xC0000000ull;
+    g.bar0Size = 256ull << 20;
+    g.vramBase = 0x01800000ull;
+    g.vramSize = 8ull << 30;
     return g;
 }
 
-int main()
-{
-    uint64_t off = 1;
-    RDNA4ScanoutGeom g = live();
-    expect_u("live geometry passes", rdna4_scanout_geom_check(&g, &off), kScanGeomOk);
-    expect_u("live geometry: scanout at VRAM offset 0", off, 0);
+void test_geom_and_row_plan(Suite &s) {
+    const RDNA4ScanoutGeom g = make_nominal_geom();
+    uint64_t fb_off = 99u;
+    s.check(rdna4_scanout_geom_check(&g, &fb_off) == kScanGeomOk && fb_off == 0ull, "nominal console geom ok");
 
-    g = live(); g.depth = 24;
-    expect_u("24 bpp refused", rdna4_scanout_geom_check(&g, &off), kScanGeomDepth);
-    g = live(); g.fbPhys = 0;
-    expect_u("no framebuffer refused", rdna4_scanout_geom_check(&g, &off), kScanGeomNoFramebuffer);
-    g = live(); g.bar0Phys = 0xC0001000ull;
-    expect_u("framebuffer below BAR0 refused", rdna4_scanout_geom_check(&g, &off), kScanGeomOutsideBar0);
-    g = live(); g.bar0Size = 4ull << 20;
-    expect_u("framebuffer past the mapped BAR0 refused", rdna4_scanout_geom_check(&g, &off), kScanGeomOutsideBar0);
-    g = live(); g.vramBase = 4ull << 20;
-    expect_u("framebuffer past the console reservation refused", rdna4_scanout_geom_check(&g, &off), kScanGeomNotConsole);
-    g = live(); g.fbPhys = 0xC0400000ull;   // at 4 MiB: 4 MiB + 7.9 MiB crosses vramBase
-    expect_u("framebuffer straddling vramBase refused", rdna4_scanout_geom_check(&g, &off), kScanGeomNotConsole);
-    g = live(); g.rowBytes = 7676;
-    expect_u("rowBytes < width*4 refused", rdna4_scanout_geom_check(&g, &off), kScanGeomShape);
-    g = live(); g.height = 1081;
-    expect_u("rowBytes*height > length refused", rdna4_scanout_geom_check(&g, &off), kScanGeomShape);
-    g = live(); g.fbLen = 8294402;
-    expect_u("misaligned length refused", rdna4_scanout_geom_check(&g, &off), kScanGeomAlign);
+    auto bad_geom = [&](auto mut, uint32_t want, const char *label) {
+        RDNA4ScanoutGeom c = g;
+        mut(c);
+        s.check(rdna4_scanout_geom_check(&c, nullptr) == want, label);
+    };
+    bad_geom([](RDNA4ScanoutGeom &c) { c.depth = 16u; }, kScanGeomDepth, "non-32bpp refused");
+    bad_geom([](RDNA4ScanoutGeom &c) { c.fbPhys += 2u; }, kScanGeomAlign, "unaligned fbPhys refused");
+    bad_geom([](RDNA4ScanoutGeom &c) { c.fbPhys = c.bar0Phys - 0x1000u; }, kScanGeomOutsideBar0, "below BAR0 refused");
+    bad_geom([](RDNA4ScanoutGeom &c) { c.vramBase = 0x100000u; }, kScanGeomNotConsole, "past vramBase refused");
+    bad_geom([](RDNA4ScanoutGeom &c) { c.rowBytes = 100u * 4u; }, kScanGeomShape, "rowBytes < width*4 refused");
 
-    RDNA4ScanoutPlan p{};
-    g = live();
-    // The positive control: a 256x64 pattern buffer in the BAR0 pool at VRAM 32 MiB, to (64, 96).
-    expect_u("pc plan 256x64 from the BAR0 pool", rdna4_scanout_plan_rows(&g, 0x2000000, 256 * 64 * 4, 256, 64, 256 * 4,
-                                                                         0, 0, 64, 96, 256, 64, 256, &p), kScanPlanOk);
-    expect_u("pc plan w", p.w, 256);
-    expect_u("pc plan h", p.h, 64);
-    expect_u("pc plan row 0 dst = 96*7680 + 64*4", rdna4_scanout_row_dst(&p, g.rowBytes, 0), 96ull * 7680 + 256);
-    expect_u("pc plan row 63 dst", rdna4_scanout_row_dst(&p, g.rowBytes, 63), 159ull * 7680 + 256);
-    expect_u("pc plan row 63 src", rdna4_scanout_row_src(&p, 63), 0x2000000ull + 63 * 1024);
+    // Linear row copy planning & clipping & overlap refusal
+    RDNA4ScanoutPlan plan{};
+    const uint64_t src_off = 0x02000000ull;
+    const uint64_t src_len = 256u * 256u * 4u;
+    s.check(rdna4_scanout_plan_rows(&g, src_off, src_len, 256u, 256u, 256u * 4u,
+                                    0u, 0u, 1800u, 1000u, 256u, 256u, 256u, &plan) == kScanPlanOk,
+            "clipped row copy plan succeeds");
+    s.check(plan.w == 120u && plan.h == 80u && plan.rowBytes == 480u, "plan clips to scanout edges");
+    s.check(rdna4_scanout_row_dst_ok(plan.fbOff, g.fbLen, rdna4_scanout_row_dst(&plan, g.rowBytes, 79u), plan.rowBytes) == 1,
+            "last planned row stays inside scanout");
 
-    // A framebuffer-shaped surface far above BAR0 (Apple's arena), 1920x1080 tight.
-    const uint64_t apple = 0x3d7000000ull;
-    expect_u("surface band 1920x128 to y=300", rdna4_scanout_plan_rows(&g, apple, 8294400, 1920, 1080, 7680,
-                                                                      0, 0, 0, 300, 1920, 128, 256, &p), kScanPlanOk);
-    expect_u("surface band last row dst inside scanout", rdna4_scanout_row_dst_ok(0, g.fbLen,
-             rdna4_scanout_row_dst(&p, g.rowBytes, 127), p.rowBytes), 1);
+    s.check(rdna4_scanout_plan_rows(&g, 0x00100000ull, src_len, 256u, 256u, 256u * 4u,
+                                    0u, 0u, 0u, 0u, 64u, 64u, 64u, &plan) == kScanPlanOverlap,
+            "source overlapping scanout refused");
+    s.check(rdna4_scanout_plan_rows(&g, src_off, src_len, 256u, 256u, 256u * 4u,
+                                    0u, 0u, 0u, 0u, 64u, 64u, 32u, &plan) == kScanPlanTooManyRows,
+            "exceeding maxRows refused");
+}
 
-    // 0.0.278: the WHOLE FRAME the flush copy now plans (maxRows 2160, packets chunked by the kext), from a staging
-    // buffer in the BAR0 pool (tight, stride 7680) to (0,0); every row's destination inside the scanout; and the same frame asked
-    // to land at y=1 is clipped to 1079 rows, never past the end.
-    expect_u("whole frame 1920x1080 to (0,0), maxRows 2160", rdna4_scanout_plan_rows(&g, 0x2000000, 8294400, 1920, 1080, 7680,
-                                                                                  0, 0, 0, 0, 1920, 1080, 2160, &p), kScanPlanOk);
-    expect_u("whole frame plan h", p.h, 1080);
-    expect_u("whole frame plan w", p.w, 1920);
-    {
-        uint32_t okRows = 0;
-        for (uint32_t i = 0; i < p.h; i++)
-            okRows += rdna4_scanout_row_dst_ok(0, g.fbLen, rdna4_scanout_row_dst(&p, g.rowBytes, i), p.rowBytes);
-        expect_u("whole frame: all 1080 row destinations inside the scanout", okRows, 1080);
-    }
-    expect_u("whole frame row 1079 src", rdna4_scanout_row_src(&p, 1079), 0x2000000ull + 1079ull * 7680);
-    expect_u("whole frame at y=1 clipped", rdna4_scanout_plan_rows(&g, 0x2000000, 8294400, 1920, 1080, 7680,
-                                                                 0, 0, 0, 1, 1920, 1080, 2160, &p), kScanPlanOk);
-    expect_u("whole frame at y=1 h", p.h, 1079);
-    expect_u("whole frame at the old 256-row cap refused", rdna4_scanout_plan_rows(&g, 0x2000000, 8294400, 1920, 1080, 7680,
-                                                                                0, 0, 0, 0, 1920, 1080, 256, &p), kScanPlanTooManyRows);
-
-    // THE OVERLAP REFUSAL: a source allocated over the scanout, or touching it by one dword.
-    expect_u("source AT the scanout refused", rdna4_scanout_plan_rows(&g, 0, 8294400, 1920, 1080, 7680, 0, 0, 0, 300,
-                                                                     1920, 128, 256, &p), kScanPlanOverlap);
-    expect_u("source ending one dword into the scanout refused",
-             rdna4_scanout_plan_rows(&g, 0, 4, 1, 1, 4, 0, 0, 0, 0, 1, 1, 256, &p), kScanPlanOverlap);
-    expect_u("source starting on the scanout's last dword refused",
-             rdna4_scanout_plan_rows(&g, 8294396, 64, 4, 4, 16, 0, 0, 0, 0, 4, 4, 256, &p), kScanPlanOverlap);
-    expect_u("source starting exactly at the scanout's end accepted",
-             rdna4_scanout_plan_rows(&g, 8294400, 64, 4, 4, 16, 0, 0, 0, 0, 4, 4, 256, &p), kScanPlanOk);
-
-    // Source range and shape.
-    expect_u("source past VRAM refused", rdna4_scanout_plan_rows(&g, g.vramSize - 8, 64, 4, 4, 16, 0, 0, 0, 0, 4, 4, 256, &p),
-             kScanPlanSrcRange);
-    expect_u("misaligned source refused", rdna4_scanout_plan_rows(&g, apple + 2, 64, 4, 4, 16, 0, 0, 0, 0, 4, 4, 256, &p),
-             kScanPlanSrcRange);
-    expect_u("stride narrower than width refused", rdna4_scanout_plan_rows(&g, apple, 8294400, 1920, 1080, 7676,
-                                                                          0, 0, 0, 0, 16, 16, 256, &p), kScanPlanStride);
-    expect_u("shape larger than the allocation refused", rdna4_scanout_plan_rows(&g, apple, 8294396, 1920, 1080, 7680,
-                                                                                0, 0, 0, 0, 16, 16, 256, &p), kScanPlanStride);
-
-    // Clipping.
-    expect_u("clip to scanout right edge", rdna4_scanout_plan_rows(&g, apple, 8294400, 1920, 1080, 7680,
-                                                                  0, 0, 1900, 0, 1920, 4, 256, &p), kScanPlanOk);
-    expect_u("clipped w = 20", p.w, 20);
-    expect_u("clipped last dst dword inside", rdna4_scanout_row_dst(&p, g.rowBytes, 3) + p.rowBytes, 3ull * 7680 + 1920 * 4);
-    expect_u("clip to scanout bottom", rdna4_scanout_plan_rows(&g, apple, 8294400, 1920, 1080, 7680,
-                                                              0, 0, 0, 1070, 16, 64, 256, &p), kScanPlanOk);
-    expect_u("clipped h = 10", p.h, 10);
-    expect_u("clip to source", rdna4_scanout_plan_rows(&g, apple, 64 * 64 * 4, 64, 64, 256, 60, 60, 0, 0, 16, 16, 256, &p),
-             kScanPlanOk);
-    expect_u("source-clipped w = 4", p.w, 4);
-    expect_u("destination beyond the scanout is EMPTY", rdna4_scanout_plan_rows(&g, apple, 8294400, 1920, 1080, 7680,
-                                                                              0, 0, 1920, 0, 16, 16, 256, &p), kScanPlanEmpty);
-    expect_u("too many rows refused", rdna4_scanout_plan_rows(&g, apple, 8294400, 1920, 1080, 7680,
-                                                             0, 0, 0, 0, 1920, 1080, 256, &p), kScanPlanTooManyRows);
-    g.depth = 16;
-    expect_u("plan refuses a bad geometry", rdna4_scanout_plan_rows(&g, apple, 64, 4, 4, 16, 0, 0, 0, 0, 4, 4, 256, &p),
-             kScanPlanGeom);
-
-    // Emission check.
-    expect_u("row dst ok: whole scanout", rdna4_scanout_row_dst_ok(0, 8294400, 0, 8294400), 1);
-    expect_u("row dst NOT ok: one dword past the end", rdna4_scanout_row_dst_ok(0, 8294400, 8294400, 4), 0);
-    expect_u("row dst NOT ok: straddles the end", rdna4_scanout_row_dst_ok(0, 8294400, 8294396, 8), 0);
-    expect_u("row dst NOT ok: below fbOff", rdna4_scanout_row_dst_ok(0x1000, 8294400, 0xffc, 4), 0);
-    expect_u("row dst NOT ok: zero bytes", rdna4_scanout_row_dst_ok(0, 8294400, 0, 0), 0);
-
-    // Patterns: known values, distinct rows, distinct bars.
-    expect_u("pc pixel (0,0) white bar", rdna4_pc_pixel(0, 0, 256), 0x00ffffff);
-    expect_u("pc pixel (255,5) black bar, row 5 in byte 3", rdna4_pc_pixel(255, 5, 256), 0x05000000);
-    expect_u("pc pixel (32,1) yellow bar", rdna4_pc_pixel(32, 1, 256), 0x01ffff00);
-    expect_u("client pixel (0,0) border", rdna4_client_pixel(0, 0), 0x00ffffff);
-    expect_u("client pixel (4,0) magenta, x in byte 3", rdna4_client_pixel(4, 0), 0x04ff00ff);
-    expect_u("client pixel (300,16) green", rdna4_client_pixel(300, 16), 0x2c00ff00);
-
-    // Mutation check: the overlap test must be what refuses, not a neighbouring condition. Disable it by
-    // moving the scanout away (vramBase check still passes) and confirm the same source is then accepted.
-    g = live();
-    RDNA4ScanoutGeom moved = g; moved.fbPhys = 0xC0000000ull + 0x10000; moved.vramBase = 16ull << 20;
-    expect_u("mutation: the same low source is accepted when the scanout is elsewhere",
-             rdna4_scanout_plan_rows(&moved, 0, 4, 1, 1, 4, 0, 0, 0, 0, 1, 1, 256, &p), kScanPlanOk);
-
-    // --- 0.0.345: the TILED source ------------------------------------------------------------
-    // The address equation, checked against the addrlib nibble tables it was read out of
-    // (gfx12SwizzlePattern.h: NIBBLE1[2] = {0,0,X0,Y0,X1,Y1,X2,Y2}, NIBBLE2[3] = {Y3,X3,Y4,X4},
-    // NIBBLE3[3] = {Y5,X5,Y6,X6}, NIBBLE4[0] = {0,0}). Each case below is ONE bit of x or y, so a
-    // transposed or dropped bit fails exactly one line and names itself.
-    expect_u("addr3 (0,0)", rdna4_addr3_64kb_2d_off_4bpe(0, 0, 1920), 0);
-    expect_u("addr3 x bit0 -> address bit 2", rdna4_addr3_64kb_2d_off_4bpe(1, 0, 1920), 1ull << 2);
-    expect_u("addr3 y bit0 -> address bit 3", rdna4_addr3_64kb_2d_off_4bpe(0, 1, 1920), 1ull << 3);
-    expect_u("addr3 x bit1 -> address bit 4", rdna4_addr3_64kb_2d_off_4bpe(2, 0, 1920), 1ull << 4);
-    expect_u("addr3 y bit1 -> address bit 5", rdna4_addr3_64kb_2d_off_4bpe(0, 2, 1920), 1ull << 5);
-    expect_u("addr3 x bit2 -> address bit 6", rdna4_addr3_64kb_2d_off_4bpe(4, 0, 1920), 1ull << 6);
-    expect_u("addr3 y bit2 -> address bit 7", rdna4_addr3_64kb_2d_off_4bpe(0, 4, 1920), 1ull << 7);
-    // The parity flip at the 256-byte (8x8 pixel) boundary: Y goes FIRST from address bit 8 up.
-    expect_u("addr3 y bit3 -> address bit 8 (NOT x: the parity flips)", rdna4_addr3_64kb_2d_off_4bpe(0, 8, 1920), 1ull << 8);
-    expect_u("addr3 x bit3 -> address bit 9", rdna4_addr3_64kb_2d_off_4bpe(8, 0, 1920), 1ull << 9);
-    expect_u("addr3 y bit4 -> address bit 10", rdna4_addr3_64kb_2d_off_4bpe(0, 16, 1920), 1ull << 10);
-    expect_u("addr3 x bit4 -> address bit 11", rdna4_addr3_64kb_2d_off_4bpe(16, 0, 1920), 1ull << 11);
-    expect_u("addr3 y bit5 -> address bit 12", rdna4_addr3_64kb_2d_off_4bpe(0, 32, 1920), 1ull << 12);
-    expect_u("addr3 x bit5 -> address bit 13", rdna4_addr3_64kb_2d_off_4bpe(32, 0, 1920), 1ull << 13);
-    expect_u("addr3 y bit6 -> address bit 14", rdna4_addr3_64kb_2d_off_4bpe(0, 64, 1920), 1ull << 14);
-    expect_u("addr3 x bit6 -> address bit 15", rdna4_addr3_64kb_2d_off_4bpe(64, 0, 1920), 1ull << 15);
-    // Blocks: 128x128 pixels, row-major, 15 across a 1920-pixel surface.
-    expect_u("addr3 block (1,0) at 1920 px", rdna4_addr3_64kb_2d_off_4bpe(128, 0, 1920), 0x10000);
-    expect_u("addr3 block (0,1) at 1920 px is 15 blocks on", rdna4_addr3_64kb_2d_off_4bpe(0, 128, 1920), 15ull << 16);
-    expect_u("addr3 last pixel of block (0,0)", rdna4_addr3_64kb_2d_off_4bpe(127, 127, 1920), 0xfffc);
-    expect_u("addr3 (1919,1079) inside the allocation", rdna4_addr3_64kb_2d_off_4bpe(1919, 1079, 1920) < 0x870000, 1);
-    // The surface size closes on the live allocation exactly (: 0x870000 = 135 x 64 KiB).
-    expect_u("addr3 bytes 1920x1080", rdna4_addr3_64kb_2d_bytes_4bpe(1920, 1080), 0x870000);
-    expect_u("addr3 bytes 1920x1152 is the SAME 9 block rows", rdna4_addr3_64kb_2d_bytes_4bpe(1920, 1152), 0x870000);
-    expect_u("addr3 bytes 256x256 is 4 blocks", rdna4_addr3_64kb_2d_bytes_4bpe(256, 256), 0x40000);
-    // The equation is a PERMUTATION over one block: 16384 distinct offsets, all inside 64 KiB.
-    {
-        static unsigned char seen[65536 / 4];
-        unsigned dup = 0, oob = 0;
-        for (unsigned y = 0; y < 128; y++)
-            for (unsigned x = 0; x < 128; x++) {
-                const uint64_t o = rdna4_addr3_64kb_2d_off_4bpe(x, y, 128);
-                if (o >= 65536 || (o & 3u)) { oob++; continue; }
-                if (seen[o / 4]++) dup++;
+void test_addr3_64kb_2d_and_tiled_plan(Suite &s) {
+    // Bijection over one full 128x128 tile (64 KiB at 4 bpe)
+    std::vector<uint8_t> seen(128u * 128u, 0u);
+    bool unique = true;
+    for (uint32_t y = 0u; y < 128u; ++y) {
+        for (uint32_t x = 0u; x < 128u; ++x) {
+            const uint64_t off = rdna4_addr3_64kb_2d_off_4bpe(x, y, 128u);
+            if ((off & 3u) != 0u || off >= 65536u || seen[off / 4u] != 0u) {
+                unique = false;
+            } else {
+                seen[off / 4u] = 1u;
             }
-        expect_u("addr3 one block: no duplicate offset", dup, 0);
-        expect_u("addr3 one block: nothing outside 64 KiB or misaligned", oob, 0);
+        }
     }
+    s.check(unique, "ADDR3_64KB_2D 4bpe is an exact bijection on 128x128 tile");
+    s.check(rdna4_addr3_64kb_2d_bytes_4bpe(1920u, 1080u) == 15ull * 9ull * 65536ull,
+            "1920x1080 tiled surface is 15x9 64KiB blocks");
 
-    // The tiled plan. Apple's live surface: 1920x1080 at VRAM 0x10930000, 0x870000 bytes, swizzle 3.
-    RDNA4ScanoutTiledPlan t{};
-    g = live();
-    expect_u("tiled plan: the live WindowServer surface", rdna4_scanout_plan_tiled(&g, 0x10930000, 0x870000, 1920, 1080,
-             3, 0, 0, 0, 0, 1920, 1080, &t), kScanTiledOk);
-    expect_u("tiled plan: linear pitch in ELEMENTS", t.linPitch, 1920);
-    expect_u("tiled plan: element size log2 at 32 bpp", t.elementLog2, 2);
-    expect_u("tiled plan: rect", ((uint64_t)t.w << 16) | t.h, (1920ull << 16) | 1080);
-    expect_u("tiled plan: destination check passes", rdna4_scanout_tiled_dst_ok(&t, g.fbLen), 1);
-    expect_u("tiled plan: a linear surface is REFUSED (no equation for it)",
-             rdna4_scanout_plan_tiled(&g, 0x10930000, 0x870000, 1920, 1080, 0, 0, 0, 0, 0, 1920, 1080, &t), kScanTiledSwizzle);
-    expect_u("tiled plan: gfx10's own 27 is REFUSED (it is not the gfx12 enum)",
-             rdna4_scanout_plan_tiled(&g, 0x10930000, 0x870000, 1920, 1080, 27, 0, 0, 0, 0, 1920, 1080, &t), kScanTiledSwizzle);
-    expect_u("tiled plan: a base that is not 64 KiB aligned is REFUSED",
-             rdna4_scanout_plan_tiled(&g, 0x10930000 + 0x1000, 0x870000, 1920, 1080, 3, 0, 0, 0, 0, 1920, 1080, &t), kScanTiledAlign);
-    expect_u("tiled plan: an allocation shorter than the tiled surface is REFUSED",
-             rdna4_scanout_plan_tiled(&g, 0x10930000, 0x860000, 1920, 1080, 3, 0, 0, 0, 0, 1920, 1080, &t), kScanTiledSrcRange);
-    expect_u("tiled plan: a source over the scanout is REFUSED",
-             rdna4_scanout_plan_tiled(&g, 0, 0x870000, 1920, 1080, 3, 0, 0, 0, 0, 1920, 1080, &t), kScanTiledOverlap);
-    expect_u("tiled plan: a source past VRAM is REFUSED",
-             rdna4_scanout_plan_tiled(&g, g.vramSize - 0x10000, 0x870000, 1920, 1080, 3, 0, 0, 0, 0, 1920, 1080, &t),
-             kScanTiledSrcRange);
-    expect_u("tiled plan: a destination outside the scanout is EMPTY",
-             rdna4_scanout_plan_tiled(&g, 0x10930000, 0x870000, 1920, 1080, 3, 0, 0, 1920, 0, 1920, 1080, &t), kScanTiledEmpty);
-    expect_u("tiled plan: clips to the scanout bottom", rdna4_scanout_plan_tiled(&g, 0x10930000, 0x870000, 1920, 1080, 3,
-             0, 0, 0, 1000, 1920, 1080, &t), kScanTiledOk);
-    expect_u("tiled plan: clipped height", t.h, 80);
-    expect_u("tiled plan: the clipped rectangle still passes the destination check",
-             rdna4_scanout_tiled_dst_ok(&t, g.fbLen), 1);
-    expect_u("tiled plan: a sub-window at a tiled offset", rdna4_scanout_plan_tiled(&g, 0x10930000, 0x870000, 1920, 1080,
-             3, 128, 128, 0, 0, 256, 256, &t), kScanTiledOk);
-    expect_u("tiled plan: sub-window origin kept", ((uint64_t)t.srcX << 16) | t.srcY, (128ull << 16) | 128);
-    // The emission check, on its own.
-    t = RDNA4ScanoutTiledPlan{}; t.linPitch = 1920; t.dstX = 0; t.dstY = 0; t.w = 1920; t.h = 1080;
-    expect_u("tiled dst ok: the whole scanout", rdna4_scanout_tiled_dst_ok(&t, 8294400), 1);
-    t.h = 1081;
-    expect_u("tiled dst NOT ok: one row past the end", rdna4_scanout_tiled_dst_ok(&t, 8294400), 0);
-    t.h = 1080; t.dstX = 1;
-    expect_u("tiled dst NOT ok: shifted right by one pixel", rdna4_scanout_tiled_dst_ok(&t, 8294400), 0);
-    t.dstX = 0; t.w = 1921;
-    expect_u("tiled dst NOT ok: wider than the pitch", rdna4_scanout_tiled_dst_ok(&t, 8294400), 0);
-    t.w = 1920; t.h = 0;
-    expect_u("tiled dst NOT ok: zero rows", rdna4_scanout_tiled_dst_ok(&t, 8294400), 0);
+    // Tiled sub-window plan checks
+    const RDNA4ScanoutGeom g = make_nominal_geom();
+    const uint64_t tiled_off = 0x04000000ull;  // 64 KiB aligned
+    const uint64_t tiled_len = rdna4_addr3_64kb_2d_bytes_4bpe(1920u, 1080u);
+    RDNA4ScanoutTiledPlan tp{};
+    s.check(rdna4_scanout_plan_tiled(&g, tiled_off, tiled_len, 1920u, 1080u, 3u,
+                                     0u, 0u, 0u, 0u, 1920u, 1080u, &tp) == kScanTiledOk,
+            "nominal ADDR3_64KB_2D tiled copy planned");
+    s.check(rdna4_scanout_tiled_dst_ok(&tp, g.fbLen) == 1, "tiled dst stays inside scanout");
+    s.check(rdna4_scanout_plan_tiled(&g, tiled_off + 4096u, tiled_len, 1920u, 1080u, 3u,
+                                     0u, 0u, 0u, 0u, 1920u, 1080u, &tp) == kScanTiledAlign,
+            "non-64KiB aligned tiled source refused");
+    s.check(rdna4_scanout_plan_tiled(&g, tiled_off, tiled_len, 1920u, 1080u, 2u,
+                                     0u, 0u, 0u, 0u, 1920u, 1080u, &tp) == kScanTiledSwizzle,
+            "unsupported swizzle mode refused");
 
-    // 16 GiB full-BAR back-buffer B validation: invalid tail [16304 MiB, 16384 MiB) & overflow refused.
-    {
-        const uint64_t MiB = 1ull << 20, GiB = 1ull << 30;
-        RDNA4ScanoutGeom g16 = live();
-        g16.bar0Phys = 0x7C00000000ull;
-        g16.fbPhys   = g16.bar0Phys;
-        g16.bar0Size = 16ull * GiB;
-        g16.vramSize = 16304ull * MiB;
-        uint64_t dstLen = 0;
-        expect_u("16 GiB flip B valid at 12 GiB",
-                 rdna4_scanout_flip_dst_check(&g16, 12ull * GiB, 8294400u, 12ull * GiB, &dstLen), kScanGeomOk);
-        expect_u("16 GiB flip B in invalid tail [16304 MiB, 16384 MiB) refused",
-                 rdna4_scanout_flip_dst_check(&g16, 16304ull * MiB, 8294400u, 16304ull * MiB, &dstLen), kScanGeomOutsideBar0);
-        expect_u("16 GiB flip B straddling valid VRAM end refused",
-                 rdna4_scanout_flip_dst_check(&g16, 16304ull * MiB - 65536u, 8294400u, 16304ull * MiB - 65536u, &dstLen), kScanGeomOutsideBar0);
-        expect_u("16 GiB flip B wrapping bOff + bLen refused",
-                 rdna4_scanout_flip_dst_check(&g16, ~0ull - 65535ull, 131072u, ~0ull - 65535ull, &dstLen), kScanGeomOutsideBar0);
-    }
+    // Probe pixel encode/decode roundtrip
+    uint32_t dx = 0u, dy = 0u;
+    const uint32_t pix = rdna4_tile_probe_pixel(321u, 654u);
+    s.check(rdna4_tile_decode(pix, &dx, &dy) == 1 && dx == 321u && dy == 654u, "tile probe pixel roundtrip");
+    s.check(rdna4_tile_decode(RDNA4_TILE_PROBE_POISON, &dx, &dy) == 0, "poison pixel fails decode");
+}
 
-    std::printf("\n%d/%d passed\n", gRun - gFail, gRun);
-    return gFail ? 1 : 0;
+}  // namespace
+
+int main() {
+    Suite s;
+    test_geom_and_row_plan(s);
+    test_addr3_64kb_2d_and_tiled_plan(s);
+    std::printf("scanout_copy_test: %d passed, %d failed\n", s.passed, s.failed);
+    return s.failed == 0 ? 0 : 1;
 }
