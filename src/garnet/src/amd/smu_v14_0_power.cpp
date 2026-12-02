@@ -353,6 +353,13 @@ kern_return_t gfx_off_boot_init(const DeviceContext &dev, SMUContext &smu,
     if (rdna4gfxoff::gfxoff_hw_opt_in(bootArgPresent, bootArgValue)) {
         gfxoff_setup_timer();
         const bool armed = smu.gfxoff.arm_while_awake();
+        if (armed && dev.smuOnline) {
+            smu.gfxoff.pending_allow  = true;
+            smu.gfxoff.idle_timer_arms++;
+            smu.gfxoff.allow_deadline =
+                power_now_ns() + static_cast<uint64_t>(rdna4gfxoff::kGfxOffIdleDelayMs) * 1000000ull;
+            gfxoff_schedule_idle_timer_locked();
+        }
         if (outArmed) *outArmed = armed;
     }
     return kIOReturnSuccess;

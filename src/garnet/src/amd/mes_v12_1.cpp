@@ -273,6 +273,11 @@ kern_return_t mes_queue_init(const DeviceContext &dev, MESContext &mes, MESPipe 
     if (!inst.inited || !inst.enabled || !inst.mqd_cpu) return kIOReturnNotReady;
     if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) return kIOReturnNotReady;
 
+    inst.sw_wptr = 0ull;
+    if (inst.wb_cpu) {
+        memset(inst.wb_cpu, 0, kASPageSize);
+    }
+
     const uint64_t mqdAddr = inst.mqd_bus;
     const uint32_t mqdLo   = static_cast<uint32_t>(mqdAddr) & 0xfffffffcu;
     const uint32_t mqdHi   = static_cast<uint32_t>(mqdAddr >> 32);
@@ -699,6 +704,26 @@ kern_return_t mes_reset_legacy_compute_queue(const DeviceContext &dev, MESContex
     const uint32_t unmapFlags = mes_remove_after_reset_flags(true, mes.sched_version);
     return mes_remove_hw_queue_flags(dev, mes, kMESQueueType_COMPUTE, pipe_id, queue_id,
                                      doorbell_offset, unmapFlags);
+}
+
+kern_return_t mes_unmap_sched_queue(const DeviceContext &dev, MESContext &mes) {
+    if (!mes.uni_mes_active || !mes.pipe[0].inited || !mes.pipe[0].enabled ||
+        !mes.pipe[1].inited || !mes.pipe[1].enabled) {
+        return kIOReturnSuccess;
+    }
+    MES_RemoveQueue pkt{};
+    pkt.header.u32All  = mes_api_header(kMES_API_TYPE_SCHEDULER, MESSchOp::REMOVE_QUEUE,
+                                        kMES_API_FRAME_DWORDS);
+    pkt.doorbell_offset = mes.pipe[0].doorbell_index;
+    pkt.queue_type      = kMESQueueType_SCHQ;
+    pkt.pipe_id         = 0u;
+    pkt.queue_id        = 0u;
+    pkt.flags           = 0u;
+
+    return mes_submit_pkt(dev, mes, MESPipe::KIQ,
+                          reinterpret_cast<const uint32_t *>(&pkt),
+                          offsetof(MES_RemoveQueue, api_status) / 4u,
+                          /*timeout_us=*/2000000);
 }
 
 kern_return_t mes_init_full(DeviceContext &dev, PSPContext &psp,

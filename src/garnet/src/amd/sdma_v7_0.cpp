@@ -251,6 +251,7 @@ kern_return_t sdma_gfx_resume_instance(const DeviceContext &dev, SDMAInstance &i
 
     inst.enabled = true;
     inst.unresolved_fence = false;
+    inst.dma_unconfirmed  = false;
     return kIOReturnSuccess;
 }
 
@@ -491,33 +492,242 @@ kern_return_t sdma_vram_copy_sweep(DeviceContext &dev, GMCContext &gmc, SDMAInst
     return rc;
 }
 
+namespace {
+
+kern_return_t sdma_ext_queue_test_slot(DeviceContext &dev, GMCContext &gmc,
+                                       SDMAInstance &baseInst, uint32_t queueIdx,
+                                       uint32_t dbDword, SDMAQ1TestResult *out) {
+    if (out) *out = SDMAQ1TestResult{};
+    if (!baseInst.inited || !baseInst.enabled || !baseInst.wb_cpu ||
+        !gmc.vram_alloc.is_inited() || queueIdx == 0u || queueIdx > 7u) {
+        return kIOReturnNotReady;
+    }
+    if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) {
+        return kIOReturnNotReady;
+    }
+    if (!sdma_doorbell_ready(dev, dbDword, nullptr)) return kIOReturnNotReady;
+
+    VRAMAllocation ringAlloc{};
+    if (!gmc.vram_alloc.alloc(kSDMARingDefaultBytes, 4096u, &ringAlloc)) return kIOReturnNoMemory;
+    if (ringAlloc.gpu_va < gmc.vram_start ||
+        !bar0_range_ok(dev, ringAlloc.gpu_va - gmc.vram_start, kSDMARingDefaultBytes)) {
+        gmc.vram_alloc.free(ringAlloc);
+        return kIOReturnBadArgument;
+    }
+
+    const uint64_t ringOff   = ringAlloc.gpu_va - gmc.vram_start;
+    const uint32_t ringDw    = kSDMARingDefaultBytes / 4u;
+    const uint32_t ringMask  = ringDw - 1u;
+    const uint32_t instIdx   = baseInst.instance;
+    const uint32_t qStride   = queueIdx * kSDMA_QUEUE_STRIDE;
+    const SDMARegOffsets &t  = sdma_regs(dev);
+    auto qreg = [&](uint32_t r) { return sdma_reg_offset(dev, instIdx, r + qStride); };
+
+    bar0_memset_vram(dev, ringOff, 0u, kSDMARingDefaultBytes);
+    amdgpu_hdp_flush(dev);
+
+    const uint64_t wptrGpu  = baseInst.wb_bus + kSDMAWBExtWptrOffset;
+    const uint64_t fenceGpu = baseInst.wb_bus + kSDMAWBExtFenceOffset;
+
+    WREG32(dev, qreg(t.QUEUE0_RB_CNTL), 0u);
+    WREG32(dev, qreg(t.QUEUE0_IB_CNTL), 0u);
+    WREG32(dev, qreg(t.QUEUE0_RB_RPTR), 0u);
+    WREG32(dev, qreg(t.QUEUE0_RB_RPTR_HI), 0u);
+    WREG32(dev, qreg(t.QUEUE0_RB_WPTR), 0u);
+    WREG32(dev, qreg(t.QUEUE0_RB_WPTR_HI), 0u);
+    WREG32(dev, qreg(t.QUEUE0_RB_WPTR_POLL_ADDR_LO), static_cast<uint32_t>(wptrGpu));
+    WREG32(dev, qreg(t.QUEUE0_RB_WPTR_POLL_ADDR_HI), static_cast<uint32_t>(wptrGpu >> 32));
+    WREG32(dev, qreg(t.QUEUE0_RB_BASE),    static_cast<uint32_t>(ringAlloc.gpu_va >> 8));
+    WREG32(dev, qreg(t.QUEUE0_RB_BASE_HI), static_cast<uint32_t>(ringAlloc.gpu_va >> 40));
+
+    uint32_t db = 0u;
+    db = REG_SET_FIELD(db, SDMA0_SDMA_QUEUE0_DOORBELL, ENABLE, 1);
+    uint32_t dbOff = 0u;
+    dbOff = REG_SET_FIELD(dbOff, SDMA0_SDMA_QUEUE0_DOORBELL_OFFSET, OFFSET, dbDword);
+    WREG32(dev, qreg(t.QUEUE0_MINOR_PTR_UPDATE), 1u);
+    WREG32(dev, qreg(t.QUEUE0_DOORBELL), db);
+    WREG32(dev, qreg(t.QUEUE0_DOORBELL_OFFSET), dbOff);
+    WREG32(dev, qreg(t.QUEUE0_MINOR_PTR_UPDATE), 0u);
+
+    uint32_t rbCntl = 0u;
+    rbCntl = REG_SET_FIELD(rbCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_SIZE, order_base_2_u32(ringDw));
+    rbCntl = REG_SET_FIELD(rbCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_PRIV, 1);
+    rbCntl = REG_SET_FIELD(rbCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, MCU_WPTR_POLL_ENABLE, 1);
+    rbCntl = REG_SET_FIELD(rbCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_ENABLE, 1);
+    WREG32(dev, qreg(t.QUEUE0_RB_CNTL), rbCntl);
+
+    auto submit_and_wait = [&](uint64_t &wptrDw, uint32_t fenceVal, bool viaDoorbell,
+                               uint64_t *elapsedOut, uint32_t *lastOut) -> bool {
+        sdma_wb_write32(dev, baseInst, kSDMAWBExtFenceOffset, 0u);
+        const uint32_t pkt[4] = {
+            sdma_fence_header(),
+            static_cast<uint32_t>(fenceGpu),
+            static_cast<uint32_t>(fenceGpu >> 32),
+            fenceVal,
+        };
+        for (uint32_t k = 0; k < 4u; ++k) {
+            const uint32_t slot = static_cast<uint32_t>(wptrDw & ringMask);
+            WBAR0_32(dev, ringOff + static_cast<uint64_t>(slot) * 4ull, pkt[k]);
+            ++wptrDw;
+        }
+        amdgpu_hdp_flush(dev);
+        const uint64_t wptrBytes = wptrDw * 4ull;
+        if (viaDoorbell) {
+            sdma_wb_write32(dev, baseInst, kSDMAWBExtWptrOffset, static_cast<uint32_t>(wptrBytes));
+            sdma_wb_write32(dev, baseInst, kSDMAWBExtWptrOffset + 4u, static_cast<uint32_t>(wptrBytes >> 32));
+            WDOORBELL64(dev, sdma_doorbell_byte_offset(dbDword), wptrBytes);
+        } else {
+            WREG32(dev, qreg(t.QUEUE0_RB_WPTR), static_cast<uint32_t>(wptrBytes));
+            WREG32(dev, qreg(t.QUEUE0_RB_WPTR_HI), static_cast<uint32_t>(wptrBytes >> 32));
+        }
+
+        uint64_t elapsed = 0;
+        uint32_t obs = 0;
+        while (elapsed < 200000u) {
+            obs = sdma_wb_read32(dev, baseInst, kSDMAWBExtFenceOffset);
+            if (obs == fenceVal) {
+                if (elapsedOut) *elapsedOut = elapsed;
+                if (lastOut) *lastOut = obs;
+                return true;
+            }
+            if (elapsed < 2000u) { IODelay(20); elapsed += 20u; }
+            else                 { IOSleep(1);  elapsed += 1000u; }
+        }
+        if (elapsedOut) *elapsedOut = elapsed;
+        if (lastOut) *lastOut = obs;
+        return false;
+    };
+
+    uint64_t wptrDw = 0;
+    uint64_t dbUs = 0, mmioUs = 0;
+    uint32_t lastFence = 0;
+    const bool dbOk = submit_and_wait(wptrDw, 0x5D3A0001u, /*viaDoorbell=*/true, &dbUs, &lastFence);
+    bool mmioOk = false;
+    if (dbOk) {
+        mmioOk = submit_and_wait(wptrDw, 0x5D3A0002u, /*viaDoorbell=*/false, &mmioUs, &lastFence);
+    }
+
+    const uint32_t finalCntl = RREG32(dev, qreg(t.QUEUE0_RB_CNTL));
+    const uint32_t finalRptr = RREG32(dev, qreg(t.QUEUE0_RB_RPTR));
+    const uint32_t finalWptr = RREG32(dev, qreg(t.QUEUE0_RB_WPTR));
+
+    WREG32(dev, qreg(t.QUEUE0_RB_CNTL), 0u);
+    WREG32(dev, qreg(t.QUEUE0_DOORBELL), 0u);
+
+    // Retain ring backing if an ext-queue fence timed out to avoid DMA-after-free.
+    if (dbOk && mmioOk) {
+        gmc.vram_alloc.free(ringAlloc);
+    }
+
+    if (out) {
+        out->ran            = true;
+        out->doorbell_ok    = dbOk;
+        out->mmio_ok        = mmioOk;
+        out->doorbell_us    = dbUs;
+        out->mmio_us        = mmioUs;
+        out->ring_gpu_va    = ringAlloc.gpu_va;
+        out->ring_dwords    = ringDw;
+        out->doorbell_index = dbDword;
+        out->rb_cntl        = finalCntl;
+        out->rb_rptr        = finalRptr;
+        out->rb_wptr        = finalWptr;
+        out->fence_gpu      = fenceGpu;
+        out->fence_last     = lastFence;
+    }
+    return (dbOk && mmioOk) ? kIOReturnSuccess : kIOReturnTimeout;
+}
+
+} // namespace
+
 kern_return_t sdma_q1_self_test(DeviceContext &dev, GMCContext &gmc, SDMAInstance &inst,
                                 SDMAQ1TestResult *out) {
-    if (out) *out = SDMAQ1TestResult{};
-    if (!inst.inited || !inst.enabled || !gmc.vram_alloc.is_inited()) return kIOReturnNotReady;
-    const uint32_t dbDw = kSDMAExtSlots[0].doorbell_dword;
-    if (!sdma_doorbell_ready(dev, dbDw, nullptr)) return kIOReturnNotReady;
-    if (out) {
-        out->doorbell_index = dbDw;
-        out->fence_gpu      = inst.wb_bus + kSDMAWBExtFenceOffset;
-    }
-    return kIOReturnSuccess;
+    return sdma_ext_queue_test_slot(dev, gmc, inst, kSDMAExtSlots[0].queue,
+                                    kSDMAExtSlots[0].doorbell_dword, out);
 }
 
 kern_return_t sdma_qn_self_test(DeviceContext &dev, GMCContext &gmc, SDMAContext &sdma) {
-    (void)dev;
-    (void)gmc;
-    (void)sdma;
-    return kIOReturnSuccess;
+    kern_return_t firstErr = kIOReturnSuccess;
+    for (uint32_t s = 0; s < kSDMAExtSlotCount; ++s) {
+        const SDMAExtSlot &slot = kSDMAExtSlots[s];
+        if (slot.instance >= kSDMAInstanceCount || !sdma.instance_present[slot.instance]) continue;
+        SDMAInstance &inst = sdma.instance[slot.instance];
+        if (!inst.inited || !inst.enabled) continue;
+        SDMAQ1TestResult res{};
+        const kern_return_t kr =
+            sdma_ext_queue_test_slot(dev, gmc, inst, slot.queue, slot.doorbell_dword, &res);
+        SDMA_LOG("ext-queue SDMA%u Q%u db=%#x: db=%u(%llu us) mmio=%u(%llu us) rc=%#x",
+                 slot.instance, slot.queue, slot.doorbell_dword,
+                 res.doorbell_ok ? 1u : 0u, (unsigned long long)res.doorbell_us,
+                 res.mmio_ok ? 1u : 0u, (unsigned long long)res.mmio_us, kr);
+        if (kr != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = kr;
+    }
+    return firstErr;
 }
 
 kern_return_t sdma_srbm_self_test(DeviceContext &dev, GMCContext &gmc, SDMAInstance &inst,
                                   SDMASRBMTestResult *out) {
-    if (out) *out = SDMASRBMTestResult{};
-    (void)dev;
     (void)gmc;
-    (void)inst;
-    return kIOReturnSuccess;
+    if (out) *out = SDMASRBMTestResult{};
+    if (!inst.inited || !inst.enabled || !inst.wb_cpu) return kIOReturnNotReady;
+    if (!dev.ip.isResolved(IPBlock::GC, 1)) return kIOReturnNotReady;
+
+    // Exercise SDMA_OP_SRBM_WRITE against GC SCRATCH_REG0 (save and restore original value).
+    const uint32_t scratchReg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 1, 0x2040u);
+    const uint32_t savedVal   = RREG32(dev, scratchReg);
+    if (savedVal == UINT32_MAX) return kIOReturnIOError;
+
+    constexpr uint32_t kTestVal   = 0x5D3A52B4u;
+    constexpr uint32_t kFenceVal  = 0x52B4F001u;
+    const uint64_t     fenceGpu   = inst.wb_bus + kSDMAWBFenceOffset;
+
+    if (out) {
+        out->ran            = true;
+        out->scratch.reg_dw = scratchReg;
+        out->scratch.before = savedVal;
+        out->scratch.value  = kTestVal;
+        out->scratch.mmio_ok = true;
+    }
+
+    sdma_wb_write32(dev, inst, kSDMAWBFenceOffset, 0u);
+    const uint32_t pkt[7] = {
+        SDMA_PKT_HEADER_OP(SDMA_OP_SRBM_WRITE) | (0xFu << 28),
+        scratchReg,
+        kTestVal,
+        sdma_fence_header(),
+        static_cast<uint32_t>(fenceGpu),
+        static_cast<uint32_t>(fenceGpu >> 32),
+        kFenceVal,
+    };
+    if (sdma_ring_write(dev, inst, pkt, 7u) != 7u) return kIOReturnNoSpace;
+    const kern_return_t kickKr = sdma_kick_doorbell(dev, inst);
+    if (kickKr != kIOReturnSuccess) return kickKr;
+
+    bool fenced = false;
+    for (uint64_t elapsed = 0; elapsed < 200000u; ) {
+        if (sdma_wb_read32(dev, inst, kSDMAWBFenceOffset) == kFenceVal) {
+            fenced = true;
+            break;
+        }
+        if (elapsed < 2000u) { IODelay(20); elapsed += 20u; }
+        else                 { IOSleep(1);  elapsed += 1000u; }
+    }
+
+    const uint32_t afterVal = RREG32(dev, scratchReg);
+    WREG32(dev, scratchReg, savedVal);
+
+    const bool landed = fenced && (afterVal == kTestVal);
+    if (out) {
+        out->scratch.fenced[0]   = fenced;
+        out->scratch.landed[0]   = landed;
+        out->scratch.readback[0] = afterVal;
+    }
+    if (!fenced) {
+        inst.doorbell_test_passed = false;
+        inst.unresolved_fence     = true;
+        inst.dma_unconfirmed      = true;
+        return kIOReturnTimeout;
+    }
+    return landed ? kIOReturnSuccess : kIOReturnIOError;
 }
 
 void sdma_log_status(const DeviceContext &dev, uint32_t instance) {

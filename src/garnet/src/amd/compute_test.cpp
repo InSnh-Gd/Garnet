@@ -16,25 +16,16 @@
 
 #define COMP_LOG(fmt, ...) AMDGPU_LOG("compute", fmt, ##__VA_ARGS__)
 
+extern "C" {
+extern const uint8_t fw_shader_store_magic[];
+extern const size_t  fw_shader_store_magic_size;
+extern const uint8_t fw_shader_store_magic_hsa[];
+extern const size_t  fw_shader_store_magic_hsa_size;
+}
+
 namespace amdgpu {
 
 namespace {
-
-// Verified with `llvm-mc -triple=amdgcn-- -mcpu=gfx1201 -show-encoding` (identical on gfx1200):
-//   v_lshlrev_b32_e32 v1, 2, v0                      ; 0x30020082
-//   v_add_nc_u32_e32  v2, s2, v0                     ; 0x4a040002
-//   global_store_b32  v1, v2, s[0:1] scope:SCOPE_SYS ; 0xee068000, 0x010c0000, 0x00000001
-//   s_wait_storecnt   0x0                            ; 0xbfc10000
-//   s_endpgm                                         ; 0xbfb00000
-alignas(4) constexpr uint32_t kStoreMagicCodeDw[] = {
-    0x30020082u,
-    0x4a040002u,
-    0xee068000u,
-    0x010c0000u,
-    0x00000001u,
-    0xbfc10000u,
-    0xbfb00000u,
-};
 
 constexpr uint32_t kPM4OpDispatchDirect = 0x15u;
 constexpr uint32_t kPM4OpEventWrite     = 0x46u;
@@ -42,18 +33,23 @@ constexpr uint32_t kPM4OpAcquireMem     = 0x58u;
 constexpr uint32_t kPM4OpSetShReg       = 0x76u;
 constexpr uint32_t kShRegBaseByte       = 0xB000u;
 
+// GFX12 Wave32 COMPUTE_PGM_RSRC1: WGP_MODE (bit 29) | FWD_PROGRESS (bit 30) | FLOAT_MODE=0xF0.
+constexpr uint32_t kGfx12ComputePgmRsrc1 = 0x600F0000u;
+// USER_SGPR = 2 (s[0:1] = result buffer VA for direct ABI, kernarg VA for HSA ABI), TIDIG_COMP_CNT = 0.
+constexpr uint32_t kGfx12ComputePgmRsrc2 = (2u << 1);
+
 } // namespace
 
 const uint8_t *compute_store_magic_code(uint32_t *outBytes) {
-    if (outBytes) *outBytes = static_cast<uint32_t>(sizeof(kStoreMagicCodeDw));
-    return reinterpret_cast<const uint8_t *>(kStoreMagicCodeDw);
+    if (outBytes) *outBytes = static_cast<uint32_t>(fw_shader_store_magic_size);
+    return fw_shader_store_magic;
 }
 
 uint32_t compute_build_va_dispatch_ib(const DeviceContext &dev, uint32_t *out,
                                       uint32_t capacity, uint64_t codeVa,
-                                      uint64_t resultVa) {
+                                      uint64_t userDataPtr) {
     (void)dev;
-    if (!out || capacity < 56u || (codeVa & 255ull) != 0ull || (resultVa & 3ull) != 0ull) {
+    if (!out || capacity < 56u || (codeVa & 255ull) != 0ull || (userDataPtr & 3ull) != 0ull) {
         return 0u;
     }
 
@@ -79,8 +75,8 @@ uint32_t compute_build_va_dispatch_ib(const DeviceContext &dev, uint32_t *out,
 
     // Program address (shifted >> 8 per GFX12 COMPUTE_PGM_LO/HI).
     sh2(0xB830u, static_cast<uint32_t>(codeVa >> 8), static_cast<uint32_t>(codeVa >> 40));
-    // Resource descriptors: VGPRS=0 (8), SGPRS=0, FLOAT_MODE=0xC0; USER_SGPR=3, TIDIG_COMP_CNT=0.
-    sh2(0xB848u, 0x000C0000u, (3u << 1));
+    // Resource descriptors: WGP_MODE | FWD_PROGRESS | FLOAT_MODE=0xF0; USER_SGPR=2, TIDIG_COMP_CNT=0.
+    sh2(0xB848u, kGfx12ComputePgmRsrc1, kGfx12ComputePgmRsrc2);
     sh1(0xB8A0u, 0u);
     // Start and thread group dimensions (32x1x1).
     sh3(0xB810u, 0u, 0u, 0u);
@@ -88,11 +84,10 @@ uint32_t compute_build_va_dispatch_ib(const DeviceContext &dev, uint32_t *out,
     // Resource limits and active SE masks.
     sh3(0xB854u, (1u << 24), 0xFFFFFFFFu, 0xFFFFFFFFu);
     sh2(0xB864u, 0xFFFFFFFFu, 0xFFFFFFFFu);
-    // User SGPRs: s[0:1] = resultVa, s2 = kComputeMagic.
-    sh3(0xB900u,
-        static_cast<uint32_t>(resultVa & 0xFFFFFFFFull),
-        static_cast<uint32_t>(resultVa >> 32),
-        kComputeMagic);
+    // User SGPRs: s[0:1] = resultVa (direct) or kernargVa (HSA ABI).
+    sh2(0xB900u,
+        static_cast<uint32_t>(userDataPtr & 0xFFFFFFFFull),
+        static_cast<uint32_t>(userDataPtr >> 32));
 
     // DISPATCH_DIRECT (1x1x1 threadgroup, wave32).
     out[n++] = pm4_header(kPM4OpDispatchDirect, 3u) | 2u;
@@ -120,18 +115,21 @@ uint32_t compute_build_va_dispatch_ib(const DeviceContext &dev, uint32_t *out,
 kern_return_t compute_dispatch_test(DeviceContext &dev, GMCContext &gmc,
                                     CPContext &cp, ComputeTestResult *out,
                                     bool hsaAbi) {
-    (void)hsaAbi;
     if (out) *out = ComputeTestResult{};
     if (!cp.inited || !gmc.vram_alloc.is_inited()) return kIOReturnNotReady;
 
     const IPVersion gc = dev.ip.getVersion(IPBlock::GC);
     if (gc.major != 12u || gc.minor != 0u) return kIOReturnUnsupported;
 
+    const uint8_t *code = hsaAbi ? fw_shader_store_magic_hsa : fw_shader_store_magic;
+    const size_t codeSize = hsaAbi ? fw_shader_store_magic_hsa_size : fw_shader_store_magic_size;
+    if (!code || codeSize == 0u || codeSize > 4096u) return kIOReturnNotReady;
+
     ScopedGfxOffGuard gfxOffGuard(dev);
     if (!gfxOffGuard.ok()) return gfxOffGuard.status();
 
-    // Allocate 3 pages: page 0 = shader, page 1 = result, page 2 = dispatch IB.
-    constexpr uint64_t kTotalBytes = 3ull * 4096ull;
+    // Allocate 4 pages: page 0 = shader, page 1 = result, page 2 = dispatch IB, page 3 = HSA kernarg.
+    constexpr uint64_t kTotalBytes = 4ull * 4096ull;
     VRAMAllocation block{};
     if (!gmc.vram_alloc.alloc(kTotalBytes, 4096u, &block)) return kIOReturnNoMemory;
     if (block.gpu_va < gmc.vram_start ||
@@ -140,19 +138,23 @@ kern_return_t compute_dispatch_test(DeviceContext &dev, GMCContext &gmc,
         return kIOReturnBadArgument;
     }
 
-    const uint64_t codeVa = block.gpu_va;
-    const uint64_t resVa  = block.gpu_va + 4096ull;
-    const uint64_t ibVa   = block.gpu_va + 8192ull;
-    const uint64_t baseOff = block.gpu_va - gmc.vram_start;
+    const uint64_t codeVa    = block.gpu_va;
+    const uint64_t resVa     = block.gpu_va + 4096ull;
+    const uint64_t ibVa      = block.gpu_va + 8192ull;
+    const uint64_t kernargVa = block.gpu_va + 12288ull;
+    const uint64_t baseOff   = block.gpu_va - gmc.vram_start;
 
-    uint32_t codeBytes = 0;
-    const uint8_t *code = compute_store_magic_code(&codeBytes);
     bar0_memset_vram(dev, baseOff, 0xBFB00000u, 4096u);
-    bar0_memcpy_to_vram(dev, baseOff, code, codeBytes);
+    bar0_memcpy_to_vram(dev, baseOff, code, codeSize);
     bar0_memset_vram(dev, baseOff + 4096ull, 0xDEADBEEFu, 4096u);
+    if (hsaAbi) {
+        bar0_memset_vram(dev, baseOff + 12288ull, 0u, 4096u);
+        WBAR0_64(dev, baseOff + 12288ull, resVa);
+    }
 
+    const uint64_t userPtr = hsaAbi ? kernargVa : resVa;
     uint32_t ib[64] = {};
-    const uint32_t ibDw = compute_build_va_dispatch_ib(dev, ib, 64u, codeVa, resVa);
+    const uint32_t ibDw = compute_build_va_dispatch_ib(dev, ib, 64u, codeVa, userPtr);
     if (ibDw == 0u) {
         gmc.vram_alloc.free(block);
         return kIOReturnBadArgument;
@@ -170,11 +172,12 @@ kern_return_t compute_dispatch_test(DeviceContext &dev, GMCContext &gmc,
     uint64_t obs = 0, elapsedUs = 0;
     kr = cp_wait_fence(cp, fence, 2000000ull, &obs, &elapsedUs);
 
+    const uint32_t expectedMagic = hsaAbi ? kComputeHsaMagic : kComputeMagic;
     uint32_t wrong = 0;
     for (uint32_t i = 0; i < kComputeThreadsX; ++i) {
         const uint32_t val = RBAR0_32(dev, baseOff + 4096ull + static_cast<uint64_t>(i) * 4ull);
         if (out) out->observed[i] = val;
-        if (val != (kComputeMagic + i)) ++wrong;
+        if (val != (expectedMagic + i)) ++wrong;
     }
 
     gmc.vram_alloc.free(block);
@@ -189,11 +192,14 @@ kern_return_t compute_dispatch_test(DeviceContext &dev, GMCContext &gmc,
     }
 
     if (kr != kIOReturnSuccess) {
-        COMP_LOG("dispatch fence timeout (%#x, %llu us)", kr, (unsigned long long)elapsedUs);
+        COMP_LOG("dispatch(%s) fence timeout (%#x, %llu us)",
+                 hsaAbi ? "hsa" : "direct", kr, (unsigned long long)elapsedUs);
         return kr;
     }
     if (wrong != 0u) {
-        COMP_LOG("dispatch verify failed: %u/%u lanes mismatched", wrong, kComputeThreadsX);
+        COMP_LOG("dispatch(%s) verify failed: %u/%u lanes mismatched (want %#x got %#x)",
+                 hsaAbi ? "hsa" : "direct", wrong, kComputeThreadsX,
+                 expectedMagic, out ? out->observed[0] : 0u);
         return kIOReturnIOError;
     }
     return kIOReturnSuccess;

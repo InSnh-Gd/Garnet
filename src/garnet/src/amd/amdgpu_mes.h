@@ -538,6 +538,7 @@ kern_return_t mes_reset_legacy_gfx_queue(const DeviceContext &dev, MESContext &m
 kern_return_t mes_reset_legacy_compute_queue(const DeviceContext &dev, MESContext &mes,
                                              uint32_t pipe_id, uint32_t queue_id,
                                              uint32_t doorbell_offset);
+kern_return_t mes_unmap_sched_queue(const DeviceContext &dev, MESContext &mes);
 kern_return_t mes_init_full(DeviceContext &dev, PSPContext &psp,
                             GMCContext &gmc, MESContext &mes);
 

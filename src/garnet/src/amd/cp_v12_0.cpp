@@ -11,6 +11,8 @@
 #include "amdgpu_cp.h"
 #include "amdgpu_gmc.h"
 #include "amdgpu_log.h"
+#include "amdgpu_ucode_psp.h"
+#include "../fw/fw_table.h"
 
 #define CP_LOG(fmt, ...) AMDGPU_LOG("cp", fmt, ##__VA_ARGS__)
 
@@ -486,10 +488,35 @@ void cp_dump_gfx_hqd(const DeviceContext &dev, const CPContext &cp) {
            RREG32(dev, cp_reg(dev, CPRegs::CP_ME_CNTL)));
 }
 
+uint64_t cp_rs64_start_pc(FwId id) {
+    const FwBlob *blob = fw_get(id);
+    if (!blob || !blob->data || blob->size < sizeof(gfx_firmware_header_v2_0)) {
+        return 0ull;
+    }
+    gfx_firmware_header_v2_0 hdr{};
+    memcpy(&hdr, blob->data, sizeof(hdr));
+    if (hdr.header.header_version_major != 2u) return 0ull;
+    const uint64_t addr =
+        (static_cast<uint64_t>(hdr.ucode_start_addr_hi) << 32) |
+        static_cast<uint64_t>(hdr.ucode_start_addr_lo);
+    return ((addr & 3ull) == 0ull) ? addr : 0ull;
+}
+
 kern_return_t cp_init_full(DeviceContext &dev, GMCContext &gmc, CPContext &cp, bool legacyRb) {
     kern_return_t r = cp_alloc_storage(dev, gmc, cp);
     if (r != kIOReturnSuccess) return r;
     if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) return kIOReturnNotReady;
+
+    if (cp.uc_start_pfp == 0ull) cp.uc_start_pfp = cp_rs64_start_pc(FwId::GC_PFP);
+    if (cp.uc_start_me  == 0ull) cp.uc_start_me  = cp_rs64_start_pc(FwId::GC_ME);
+    if (cp.uc_start_mec == 0ull) cp.uc_start_mec = cp_rs64_start_pc(FwId::GC_MEC);
+    if (cp.uc_start_pfp == 0ull || cp.uc_start_me == 0ull || cp.uc_start_mec == 0ull) {
+        CP_LOG("init_full: missing RS64 start PC (pfp=%#llx me=%#llx mec=%#llx) — refusing unhalt",
+               (unsigned long long)cp.uc_start_pfp,
+               (unsigned long long)cp.uc_start_me,
+               (unsigned long long)cp.uc_start_mec);
+        return kIOReturnNotReady;
+    }
 
     r = cp_enable(dev, false);
     if (r != kIOReturnSuccess) return r;

@@ -17,7 +17,8 @@
 namespace amdgpu {
 
 constexpr uint32_t kComputeThreadsX = 32u;
-constexpr uint32_t kComputeMagic    = 0xC0DE4000u;
+constexpr uint32_t kComputeMagic    = 0xCA11ED47u;
+constexpr uint32_t kComputeHsaMagic = 0xCA6AED47u;
 
 struct ComputeTestResult {
     bool     ib_test_passed   = false;

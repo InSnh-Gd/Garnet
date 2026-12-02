@@ -123,8 +123,14 @@ struct BringupContext {
     bool            doorbellPathReady    = false;
     bool            gfxhubReady          = false;
     bool            gfxOffSleepObserved  = false;
+    bool            gfxOffBootDisallowed = false;
+    bool            gfxOffAllowed        = false;
+    bool            hwSuspended          = false;
     const char     *gfxOffStatus         = "off";
     uint32_t        smuVersion           = 0;
+
+    uint8_t        *s3SavedGartPt        = nullptr;
+    uint64_t        s3SavedGartPtSize    = 0;
 
     bool            kgqMapped            = false;
     bool            cpRingTestPassed     = false;
@@ -155,6 +161,7 @@ kern_return_t bringup_to(BringupContext &ctx, BringupStage target);
 kern_return_t bringup_teardown(BringupContext &ctx);
 
 // Non-destructive S3 / Runtime PM hardware suspend & resume (preserves DMA/VRAM arenas).
+void          bringup_s3_free_saved_gart(BringupContext &ctx);
 kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload);
 kern_return_t bringup_hw_resume(BringupContext &ctx, BringupStage target, bool skipPspStages);
 
