@@ -79,13 +79,19 @@ void garnet_va_gva_set_backend(const struct garnet_va_gva_backend *backend);
 struct garnet_va_gva_backend garnet_va_gva_apple_backend(void);
 #endif
 
-/* Bounded safe-read seam (vm_read_overwrite on macOS, injectable hook for tests). */
+/* Bounded safe-read/write seams (vm_read_overwrite/vm_write on macOS, injectable hooks for tests). */
 typedef bool (*garnet_avd_safe_read_fn)(void *userCtx,
                                         const void *src,
                                         void *dst,
                                         size_t len);
+typedef bool (*garnet_avd_safe_write_fn)(void *userCtx,
+                                         void *dst,
+                                         const void *src,
+                                         size_t len);
 void garnet_va_gva_set_safe_read_hook(garnet_avd_safe_read_fn fn, void *userCtx);
+void garnet_va_gva_set_safe_write_hook(garnet_avd_safe_write_fn fn, void *userCtx);
 bool garnet_avd_safe_read(const void *src, void *dst, size_t len);
+bool garnet_avd_safe_write(void *dst, const void *src, size_t len);
 bool garnet_avd_safe_read_at(const void *base, size_t offset, void *dst, size_t len);
 int32_t garnet_avd_safe_read_slice_table(const void *tablePtr,
                                          uint32_t sliceCount,

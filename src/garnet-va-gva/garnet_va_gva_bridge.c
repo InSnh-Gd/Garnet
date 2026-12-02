@@ -84,6 +84,8 @@ static struct garnet_va_gva_backend g_override_backend;
 static bool g_has_override_backend = false;
 static garnet_avd_safe_read_fn g_safe_read_hook = NULL;
 static void *g_safe_read_hook_ctx = NULL;
+static garnet_avd_safe_write_fn g_safe_write_hook = NULL;
+static void *g_safe_write_hook_ctx = NULL;
 
 void garnet_va_gva_set_backend(const struct garnet_va_gva_backend *backend) {
     if (backend) {
@@ -98,6 +100,11 @@ void garnet_va_gva_set_backend(const struct garnet_va_gva_backend *backend) {
 void garnet_va_gva_set_safe_read_hook(garnet_avd_safe_read_fn fn, void *userCtx) {
     g_safe_read_hook = fn;
     g_safe_read_hook_ctx = fn ? userCtx : NULL;
+}
+
+void garnet_va_gva_set_safe_write_hook(garnet_avd_safe_write_fn fn, void *userCtx) {
+    g_safe_write_hook = fn;
+    g_safe_write_hook_ctx = fn ? userCtx : NULL;
 }
 
 bool garnet_avd_safe_read(const void *src, void *dst, size_t len) {
@@ -131,6 +138,27 @@ bool garnet_avd_safe_read(const void *src, void *dst, size_t len) {
         return false;
     }
     return true;
+#else
+    memcpy(dst, src, len);
+    return true;
+#endif
+}
+
+bool garnet_avd_safe_write(void *dst, const void *src, size_t len) {
+    if (!src) return false;
+    if (len == 0u) return true;
+    if (!dst || len > GARNET_AVD_SAFE_READ_MAX_BYTES) return false;
+    const uintptr_t addr = (uintptr_t)dst;
+    if (addr < 4096u || len > (size_t)(UINTPTR_MAX - addr)) return false;
+    if (g_safe_write_hook) {
+        return g_safe_write_hook(g_safe_write_hook_ctx, dst, src, len);
+    }
+#ifdef __APPLE__
+    const kern_return_t kr = vm_write(mach_task_self(),
+                                      (vm_address_t)addr,
+                                      (vm_offset_t)(uintptr_t)src,
+                                      (mach_msg_type_number_t)len);
+    return (kr == KERN_SUCCESS);
 #else
     memcpy(dst, src, len);
     return true;

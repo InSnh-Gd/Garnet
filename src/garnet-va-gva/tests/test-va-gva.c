@@ -2065,6 +2065,47 @@ static void test_macos26_abi_and_live_roundtrip(void) {
     garnet_va_gva_set_backend(NULL);
 }
 
+struct safe_write_hook_state {
+    const void *blockedDst;
+    int calls;
+};
+
+static bool test_safe_write_hook(void *userCtx, void *dst, const void *src, size_t len) {
+    struct safe_write_hook_state *st = (struct safe_write_hook_state *)userCtx;
+    st->calls++;
+    if (dst == st->blockedDst) return false;
+    memcpy(dst, src, len);
+    return true;
+}
+
+static void test_safe_write_bad_pointers(void) {
+    uint32_t out = 0u;
+    const uint32_t val = 0x12345678u;
+
+    assert(garnet_avd_safe_write(&out, &val, sizeof(val)));
+    assert(out == val);
+    assert(garnet_avd_safe_write(&out, &val, 0u));
+
+    /* Reject null, low-page, address-wrap, and oversized writes cleanly. */
+    assert(!garnet_avd_safe_write(NULL, &val, sizeof(val)));
+    assert(!garnet_avd_safe_write(&out, NULL, sizeof(val)));
+    assert(!garnet_avd_safe_write((void *)(uintptr_t)0x100u, &val, sizeof(val)));
+    assert(!garnet_avd_safe_write((void *)(uintptr_t)(UINTPTR_MAX - 1u), &val, sizeof(val)));
+    assert(!garnet_avd_safe_write(&out, &val, (size_t)GARNET_AVD_SAFE_READ_MAX_BYTES + 1u));
+
+    /* Simulated dropped encode completion buffer: hook rejects write without corrupting memory. */
+    uint32_t staleTarget = 0xDEADBEEFu;
+    uint32_t liveTarget = 0u;
+    struct safe_write_hook_state hookState = { .blockedDst = &staleTarget, .calls = 0 };
+    garnet_va_gva_set_safe_write_hook(test_safe_write_hook, &hookState);
+    assert(!garnet_avd_safe_write(&staleTarget, &val, sizeof(val)));
+    assert(staleTarget == 0xDEADBEEFu);
+    assert(garnet_avd_safe_write(&liveTarget, &val, sizeof(val)));
+    assert(liveTarget == val);
+    assert(hookState.calls == 2);
+    garnet_va_gva_set_safe_write_hook(NULL, NULL);
+}
+
 int main(void) {
     test_abi_layouts();
     test_route_policy();
@@ -2073,6 +2114,7 @@ int main(void) {
     test_concurrent_heic_pool_isolation();
     test_explicit_per_context_buffer_pools();
     test_safe_read_bad_pointers();
+    test_safe_write_bad_pointers();
     test_macos26_abi_and_live_roundtrip();
     test_mock_session_lifecycle();
     test_iosurface_handoff_and_caps();

@@ -646,9 +646,15 @@ static int32_t garnet_apple_submit_command(void *userCtx,
         memset(&req, 0, sizeof(req));
         req.bitstream = (const uint8_t *)desc->bitstreamData;
         req.bitstreamBytes = desc->bitstreamBytes;
-        req.nalLengthSize = desc->nalLengthSize;
-        req.sliceOffsets = (desc->sliceCount > 0u) ? desc->sliceOffsets : NULL;
-        req.sliceCount = desc->sliceCount;
+        /*
+         * AppleGVA delivers Annex-B bitstreams with in-band VPS/SPS/PPS instead
+         * of out-of-band decode-engine configuration; pass nalLengthSize=0 and
+         * sliceOffsets=NULL so garnet-vt's Annex-B scanner auto-initializes the
+         * session on frame 0.
+         */
+        req.nalLengthSize = 0u;
+        req.sliceOffsets = NULL;
+        req.sliceCount = 0u;
         req.outputSurface = &vtSurf;
 
         uint64_t engineFence = 0ull;
@@ -812,10 +818,12 @@ static int32_t garnet_apple_query_fence(void *userCtx,
             avdStatus = GARNET_AVD_CMD_STATUS_COMPLETE;
             if (isEncode) {
                 if (encBytesDst && encodedBytes <= UINT32_MAX) {
-                    *encBytesDst = (uint32_t)encodedBytes;
+                    const uint32_t outBytes32 = (uint32_t)encodedBytes;
+                    (void)garnet_avd_safe_write(encBytesDst, &outBytes32, sizeof(outBytes32));
                 }
                 if (encFbBitsDst && encodedBytes <= (UINT32_MAX / 8u)) {
-                    *encFbBitsDst = (uint32_t)(encodedBytes * 8u);
+                    const uint32_t outBits32 = (uint32_t)(encodedBytes * 8u);
+                    (void)garnet_avd_safe_write(encFbBitsDst, &outBits32, sizeof(outBits32));
                 }
             }
         } else if (vtStatus == GARNET_VT_FENCE_PENDING) {
