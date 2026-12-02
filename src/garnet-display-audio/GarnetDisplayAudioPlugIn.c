@@ -13,6 +13,7 @@
 #include <IOKit/i2c/IOI2CInterface.h>
 #include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
+#include <math.h>
 #include <os/lock.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -141,7 +142,8 @@ static bool cf_dict_get_u32(CFDictionaryRef dict, CFStringRef key, uint32_t *out
 		return false;
 	}
 	SInt64 tmp = 0;
-	if (!CFNumberGetValue((CFNumberRef)ref, kCFNumberSInt64Type, &tmp) || tmp < 0) {
+	if (!CFNumberGetValue((CFNumberRef)ref, kCFNumberSInt64Type, &tmp) || tmp < 0 ||
+	    tmp > (SInt64)UINT32_MAX) {
 		return false;
 	}
 	*out_val = (uint32_t)tmp;
@@ -261,6 +263,25 @@ static void populate_framebuffer_metadata(io_service_t display_service,
 	IOObjectRelease(fb);
 }
 
+struct display_name_ctx {
+	char *dst;
+	size_t size;
+	bool found;
+};
+
+static void extract_first_name_applier(const void *key, const void *val, void *context) {
+	(void)key;
+	struct display_name_ctx *ctx = (struct display_name_ctx *)context;
+	if (ctx->found || val == NULL || CFGetTypeID(val) != CFStringGetTypeID()) {
+		return;
+	}
+	if (CFStringGetCString((CFStringRef)val, ctx->dst, (CFIndex)ctx->size,
+	                       kCFStringEncodingUTF8) &&
+	    ctx->dst[0] != '\0') {
+		ctx->found = true;
+	}
+}
+
 static void extract_display_name(io_service_t display_service, char *out_name, size_t out_size) {
 	out_name[0] = '\0';
 	CFDictionaryRef info =
@@ -270,15 +291,8 @@ static void extract_display_name(io_service_t display_service, char *out_name, s
 	}
 	CFDictionaryRef names = CFDictionaryGetValue(info, CFSTR(kDisplayProductName));
 	if (names != NULL && CFGetTypeID(names) == CFDictionaryGetTypeID()) {
-		CFIndex count = CFDictionaryGetCount(names);
-		if (count > 0) {
-			CFTypeRef val = NULL;
-			CFDictionaryGetKeysAndValues(names, NULL, &val);
-			if (val != NULL && CFGetTypeID(val) == CFStringGetTypeID()) {
-				CFStringGetCString((CFStringRef)val, out_name, (CFIndex)out_size,
-				                   kCFStringEncodingUTF8);
-			}
-		}
+		struct display_name_ctx ctx = { .dst = out_name, .size = out_size, .found = false };
+		CFDictionaryApplyFunction(names, extract_first_name_applier, &ctx);
 	}
 	CFRelease(info);
 }
@@ -1648,7 +1662,11 @@ static OSStatus GarnetAudio_SetPropertyData(AudioServerPlugInDriverRef inDriver,
 		if (inDataSize < sizeof(Float64)) {
 			return kAudioHardwareBadPropertySizeError;
 		}
-		const uint32_t rate_hz = (uint32_t)(*((const Float64 *)inData) + 0.5);
+		const Float64 raw_rate = *((const Float64 *)inData);
+		if (!isfinite(raw_rate) || raw_rate <= 0.0 || raw_rate > 1e7) {
+			return kAudioDeviceUnsupportedFormatError;
+		}
+		const uint32_t rate_hz = (uint32_t)(raw_rate + 0.5);
 		os_unfair_lock_lock(&g_state_lock);
 		const struct garnet_audio_device_state *dev =
 		    garnet_audio_find_device_by_slot(&g_core, slot);
