@@ -1133,7 +1133,7 @@ RDNA4_DNR(RDNA4Texture)
         }
     }
     if (!RDNA4R.hostExt || !rdna4_vkGetMHPP) IOSFAIL(78, @"VK_EXT_external_memory_host is not available on this RADV");
-    // Read-only lock to query base address without bumping IOSurfaceGetSeed (which would invalidate Phase B VRAM / Path (b) upload caches).
+    // Read-only lock to query base address without bumping IOSurfaceGetSeed (which would invalidate VRAM surface / Path (b) upload caches).
     IOSurfaceLock(s, kIOSurfaceLockReadOnly | kIOSurfaceLockAvoidSync, NULL);
     void *base = IOSurfaceGetBaseAddress(s);   // P2: the whole allocation is imported from the surface base; the plane is used at its offset
     void *pbase = pc ? IOSurfaceGetBaseAddressOfPlane(s, pidx) : base;
@@ -1242,7 +1242,7 @@ RDNA4_DNR(RDNA4Texture)
     if (impHit) { static _Atomic int nlog; if (atomic_fetch_add(&nlog, 1) < 8) RDNA4LOGR("newTexture(iosurface): id %u import REUSED from the cache (%zu B)", IOSurfaceGetID(s), ialloc); }
     else @synchronized ([GarnetDevice class]) { RDNA4R.impTotal += ialloc; RDNA4LOGR("newTexture(iosurface): imported %zu B (host memory type %d, bits 0x%x); running import total %llu B", ialloc, hmt, hp.memoryTypeBits, (unsigned long long)RDNA4R.impTotal); }
     _ialloc = ialloc; _ibase = (uint8_t *)base + poff; _ioff = poff; _ibpr = bpr; _ios = (IOSurfaceRef)CFRetain(s); rdna4_led_add(self, s, ialloc, spf, (uint32_t)pc, NO); _led = YES; _size = ialloc;   // F3: retained, not use-counted for its life; entered in the ledger
-    // S5.2a: classify display surfaces BEFORE Phase B VRAM cache lookup so Class 1 (_disp) promotes directly into hi-pool VRAM.
+    // Classify display surfaces BEFORE VRAM surface cache lookup so Class 1 (_disp) promotes directly into hi-pool VRAM.
     if (pc <= 1 && _w == sw && _h == sh && rdna4s_classify(sw, sh, spf, d.usage, bpr, alloc, IOSurfaceGetID(s), base)) {   // build 7: only an exact-size texture can be a display surface
         _disp = YES;
     }
@@ -1460,7 +1460,7 @@ RDNA4_DNR(RDNA4Texture)
         if (r != VK_SUCCESS) IOSFAIL(88, @"vkBindImageMemory = %d", r);
         }
     }
-    // Both paths (a) and (b) need a buffer alias; Phase B VRAM-cached entries already borrow entry->ibuf.
+    // Both paths (a) and (b) need a buffer alias; VRAM surface cache entries already borrow entry->ibuf.
     if (!_vramSurfCached) {
         VkExternalMemoryBufferCreateInfo emb = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
             .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT };

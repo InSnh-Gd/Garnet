@@ -960,8 +960,8 @@ typedef struct {
     BOOL _impShared, _iosNoBase;   // P4: _imem is a shared import-cache entry (give it back with rdna4_imp_put, never vkFreeMemory); _iosNoBase = a protected IOSurface with no CPU mapping: a GPU-only texture (no _imem/_ibuf/_ibase, rdna4IsIOS is NO)
     BOOL _disp;   // S5.2a: CoreDisplay display surface (D-copy source)
     BOOL _iosLinearSubmitted;
-    BOOL _iosLinearCached;   // Phase A4: _img is borrowed from RDNA4IC.li (release via rdna4_linimg_put, never vkDestroyImage)
-    BOOL _vramSurfCached;    // Phase B: _img/_ibuf are borrowed from RDNA4VS (320 GB/s OPTIMAL hi-pool VRAM)
+    BOOL _iosLinearCached;   // linear VkImage cache: _img is borrowed from RDNA4IC.li (release via rdna4_linimg_put, never vkDestroyImage)
+    BOOL _vramSurfCached;    // WindowServer VRAM surface cache: _img/_ibuf are borrowed from RDNA4VS (OPTIMAL hi-pool VRAM)
     uint64_t _vramSurfId;
     _Atomic uint64_t _pathBSeedState; // packed (1<<32)|seed for WindowServer Path (b) upload elision
     BOOL _led;   // build 16 (P5 Step 0): entered in the live-import ledger (removed in -dealloc)
@@ -1266,7 +1266,7 @@ typedef VkResult (^GarnetFXRecord)(VkCommandBuffer, const garnet_fx_image_t *, g
     os_unfair_lock _commitLock; _Atomic int _commitState; NSHashTable *_commitStamped;   // committed resources tracked for -isComplete / -waitUntilComplete
     struct rdna4ojob { rdna4occ *o; VkQueryPool qp; uint32_t base; } *_oj; uint32_t _noj, _coj; NSMutableArray *_ojb; NSMutableArray *_ojSegs; NSMutableArray *_qpools; uint32_t _qpUsed; VkQueryPool _qpCur;   // build 18 (P2): per-pass occlusion jobs (+ their visibility buffers and recording segments), the query pools of this command buffer, the chunk cursor of the newest one
     rdna4uc_list _uc; BOOL _ucLive; rdna4ia _ia;   // build 16: F3 the surfaces this command buffer use-counts while in flight (rdna4UCRelease gives them back, exactly once); P1 the per-range aliasing state
-    NSMutableArray<NSNumber *> *_vsActive;   // Phase B: active RDNA4VS entry IDs held by this CB until completion/dealloc
+    NSMutableArray<NSNumber *> *_vsActive;   // active RDNA4VS VRAM surface cache entry IDs held by this CB until completion/dealloc
     RDNA4NativeJournal _native;
     rdna4dc_cbcache _dcCache;
     NSMutableArray *_residencySnapshots;

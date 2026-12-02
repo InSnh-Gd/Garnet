@@ -21,7 +21,14 @@ else
 fi
 XL="${GARNET_XLATE_LIB:-}"
 if [ -z "$XL" ]; then
-  XL=$(PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:$PATH" bash "$repo/tools/rdna4/build-xlate.sh" \
+  XL_PATH="$PATH"
+  if [ -n "${GARNET_TOOLCHAIN_PATH:-}" ]; then
+    XL_PATH="$GARNET_TOOLCHAIN_PATH:$XL_PATH"
+  elif command -v brew >/dev/null 2>&1; then
+    BREW_PREFIX="$(brew --prefix)"
+    XL_PATH="$BREW_PREFIX/opt/rustup/bin:$BREW_PREFIX/bin:$XL_PATH"
+  fi
+  XL=$(PATH="$XL_PATH" bash "$repo/tools/rdna4/build-xlate.sh" \
     "${GARNET_M2V_SRC:?set GARNET_XLATE_LIB or GARNET_M2V_SRC}" "$W/xlate")
 else
   bash "$repo/tools/rdna4/xlate-guard.sh" verify "$repo" "$XL"
@@ -34,7 +41,17 @@ if [ -n "${GARNET_MESA_SRC:-}" ] && [ -z "${RDNA4_VK_INC:-}" ]; then
   fi
   RDNA4_VK_INC="-I$GARNET_MESA_SRC/include"
 fi
-VKINC="${RDNA4_VK_INC:--I/opt/homebrew/include}"
+if [ -n "${RDNA4_VK_INC:-}" ]; then
+  VKINC="$RDNA4_VK_INC"
+elif [ -n "${VULKAN_SDK:-}" ] && [ -d "$VULKAN_SDK/include" ]; then
+  VKINC="-I$VULKAN_SDK/include"
+elif command -v pkg-config >/dev/null 2>&1 && pkg-config --exists vulkan 2>/dev/null; then
+  VKINC="$(pkg-config --cflags vulkan)"
+elif command -v brew >/dev/null 2>&1; then
+  VKINC="-I$(brew --prefix)/include"
+else
+  VKINC=""
+fi
 VT="${GARNET_VT_LIB:-}"
 if [ -n "$VT" ]; then
   [ -f "$VT" ] && [ ! -L "$VT" ] && [ "$(lipo -archs "$VT")" = x86_64 ] || dep_fail 'GARNET_VT_LIB must name a thin x86_64 library'
@@ -80,6 +97,7 @@ GARNET_UNITS=(
   garnet_argument_summary_owners
   garnet_icb
   garnet_icb_execute
+  garnet_dgc_execute
   garnet_io_queue
   garnet_sparse
   garnet_rt_runtime

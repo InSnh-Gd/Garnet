@@ -318,7 +318,7 @@ int main(int argc, char **argv) {
         require(devCls != nil, @"GarnetDevice missing");
         id<MTLDevice> dev = createGarnetDevice(devCls);
         require(dev != nil, @"createGarnetDevice returned nil");
-        require([dev supportsRaytracing], @"supportsRaytracing must be YES on RX 9060 XT");
+        require([dev supportsRaytracing], @"supportsRaytracing must be YES on RDNA 4");
 
         id<MTLCommandQueue> q = [dev newCommandQueue];
         require(q != nil, @"newCommandQueue returned nil");

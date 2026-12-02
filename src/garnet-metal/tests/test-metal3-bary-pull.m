@@ -195,8 +195,8 @@ int main(int argc, char **argv) {
         BOOL hasPull = dev.supportsPullModelInterpolation;
         printf("METAL3_BARY_PULL_CAPS bary=%d pull=%d\n", (int)hasBary, (int)hasPull);
         if (!reference) {
-            require(hasBary, @"Garnet RX 9060 XT must report supportsShaderBarycentricCoordinates == YES");
-            require(hasPull, @"Garnet RX 9060 XT must report supportsPullModelInterpolation == YES");
+            require(hasBary, @"Garnet RDNA 4 device must report supportsShaderBarycentricCoordinates == YES");
+            require(hasPull, @"Garnet RDNA 4 device must report supportsPullModelInterpolation == YES");
             require(![dev supportsFamily:(MTLGPUFamily)1006], @"MTLGPUFamilyApple6 must stay NO");
         }
 

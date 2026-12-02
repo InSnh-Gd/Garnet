@@ -1,6 +1,6 @@
-// garnet_vram_surf.h — Pure C state machine for Phase B WindowServer 320 GB/s OPTIMAL VRAM surface cache.
-// Zero macOS/ObjC/Vulkan/locking dependencies; caller holds RDNA4VS.mu around calls and performs all
-// Vulkan/IOSurface operations outside RDNA4VS.mu. Host test: test-vram-surf.c.
+// garnet_vram_surf.h - State machine for WindowServer OPTIMAL VRAM surface cache.
+// Caller holds RDNA4VS.mu around calls and performs all Vulkan/IOSurface operations
+// outside RDNA4VS.mu. Host test: test-vram-surf.c.
 #ifndef GARNET_VRAM_SURF_H
 #define GARNET_VRAM_SURF_H
 

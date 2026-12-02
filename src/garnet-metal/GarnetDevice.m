@@ -28,6 +28,7 @@
 #include "garnet_argument_summary_owners.m"
 #include "garnet_icb.m"
 #include "garnet_icb_execute.m"
+#include "garnet_dgc_execute.m"
 #include "garnet_io_queue.m"
 #include "garnet_sparse.m"
 #include "garnet_rt_runtime.m"

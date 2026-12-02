@@ -139,7 +139,7 @@ static inline void rdna4cc_put(rdna4cc *c, uint32_t id, uint64_t base, uint64_t 
     c->e[v] = (rdna4cc_ent){ 1, verdict, id, base, w, h, bpr, alloc, ++c->tick };
 }
 
-// ---- (C) linear VkImage reuse cache (Phase A4) ---------------------------------------------------------------------------------
+// ---- (C) linear VkImage reuse cache --------------------------------------------------------------------------------------------
 // Reuses PATH (a) LINEAR VkImage handles bound to shared RDNA4IC imports across short-lived RDNA4Texture wrappers,
 // preserving `inited` (already transitioned UNDEFINED -> GENERAL) so re-wrapped surfaces skip the 66 MB rdna4_ios_linear_init
 // copy round-trip. Always locked under RDNA4IC.mu and drained BEFORE rdna4ic_pop so vkDestroyImage precedes vkFreeMemory.

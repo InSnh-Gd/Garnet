@@ -14,7 +14,21 @@ import glob, hashlib, json, os, shutil, struct, subprocess, sys
 M2V = os.environ.get("M2V") or shutil.which("metal2vulkan")
 if not M2V:
     sys.exit("add-air.py: set M2V=/path/to/metal2vulkan or put metal2vulkan on PATH")
-env = dict(os.environ); env["PATH"] = "/opt/homebrew/opt/llvm/bin:/opt/homebrew/bin:" + env.get("PATH", "")
+env = dict(os.environ)
+extra_bins = []
+if os.environ.get("LLVM_BIN"):
+    extra_bins.append(os.environ["LLVM_BIN"])
+brew = shutil.which("brew")
+if brew:
+    for formula in ("llvm", ""):
+        cmd = [brew, "--prefix"] + ([formula] if formula else [])
+        pr = subprocess.run(cmd, capture_output=True, text=True)
+        if pr.returncode == 0:
+            cand = os.path.join(pr.stdout.strip(), "bin")
+            if os.path.isdir(cand) and cand not in extra_bins:
+                extra_bins.append(cand)
+if extra_bins:
+    env["PATH"] = os.pathsep.join(extra_bins) + (os.pathsep + env["PATH"] if env.get("PATH") else "")
 out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "spvcache")
 args = sys.argv[1:]; locs = {}; files = []
 i = 0

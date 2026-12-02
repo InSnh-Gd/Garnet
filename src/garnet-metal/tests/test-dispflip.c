@@ -759,7 +759,7 @@ int main(void) {
     }
     CHECK("soak 200000 steps", bad == 0 && z.presents == presented && z.state == RDNA4DF_ACTIVE, "%llu violations, %llu presents, %llu drops, %llu gpu failures", (unsigned long long)bad, (unsigned long long)z.presents, (unsigned long long)z.drops, (unsigned long long)z.gpu_fail);
 
-    // ---- Phase A2: adaptive Present Hold with 3 ms dual-pass ceiling and post-hoc re-arm ----
+    // ---- Adaptive Present Hold with 3 ms dual-pass ceiling and post-hoc re-arm ----
     {
         rdna4df_hold_adapt_t ad;
         rdna4df_hold_adapt_init(&ad);

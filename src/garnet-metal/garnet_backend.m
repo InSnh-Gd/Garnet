@@ -1675,7 +1675,7 @@ static void rdna4_t1_report(void) {
         rdna4_drawopt_report(tick);   // P5b: one line when the drawopt switch is ON and something happened (nothing when OFF)
         rdna4_m6_report();   // bundle 11: one line when the kernel latch garnet-m6 is ON (nothing when OFF)
         rdna4_imp_report(tick);   // P4
-        rdna4_vs_report(tick);     // Phase B: WindowServer OPTIMAL VRAM surface cache
+        rdna4_vs_report(tick);     // WindowServer OPTIMAL VRAM surface cache
         rdna4_led_report(tick);   // build 16 (P5 Step 0): the live-import ledger, one line per tick while any surface texture is alive
     }
     rdna4_t1_emit_default = 0;
@@ -1828,7 +1828,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         const char *mlasEnv = getenv("GARNET_RT_MLAS");
         const BOOL allowMlas = !(mlasEnv && strcmp(mlasEnv, "0") == 0);
         VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai };
-        {   // Phase A4: auto-adapt nosam and Phase B VRAM cache budget to Small-BAR (256 MiB) vs Full-BAR (>= 4 GiB).
+        {   // Dual-BAR policy: auto-adapt nosam and VRAM surface cache budget to Small-BAR (256 MiB) vs Full-BAR (>= 4 GiB).
             // Probe GarnetDriver's IORegistry properties via port 0 (kIOMasterPortDefault / kIOMainPortDefault); fail-closed to Small-BAR.
             int bar0FullMode = 0;
             uint64_t bar0MB = 0;
@@ -3041,7 +3041,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         rdna4_pool_latch();   // P1: reads /private/tmp/garnet-pool ONCE
         if (rdna4_is_ws()) (void)rdna4_dp_prewarm(2u);
         rdna4_imp_latch();    // P4: reads the kill file /private/tmp/garnet-noimpcache ONCE (build 16: the cache is ON by default)
-        rdna4_vs_latch();     // Phase B: WindowServer OPTIMAL VRAM surface cache (kill file /private/tmp/garnet-no-vram-surf)
+        rdna4_vs_latch();     // WindowServer OPTIMAL VRAM surface cache (kill file /private/tmp/garnet-no-vram-surf)
         rdna4_drawopt_latch();   // P5b: reads /private/tmp/garnet-drawopt ONCE
         RDNA4R.ok = YES;
         rdna4dc_heap heaps[VK_MAX_MEMORY_HEAPS] = {0};

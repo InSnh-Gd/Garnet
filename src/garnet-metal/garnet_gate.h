@@ -415,13 +415,13 @@ static inline rdna4g_metalfx_mode rdna4g_metalfx_route(int isWs, const char *met
 
 typedef enum {
     RDNA4G_FG_BACKEND_NONE = 0,
-    RDNA4G_FG_BACKEND_FSR3,      // Built-in MIT FSR 3.1.4
+    RDNA4G_FG_BACKEND_FSR3,      // Built-in MIT FSR 3.1.6
     RDNA4G_FG_BACKEND_MLFG,      // Built-in clean-room WMMA ML-FG
     RDNA4G_FG_BACKEND_EXTERNAL,  // External ABI v2 provider (GARNET_FSR4_PROVIDER_PATH)
 } rdna4g_fg_backend;
 
 // Select active frame-generation backend from routing mode and live capabilities.
-// Under "auto", built-in ML-FG only supersedes FSR 3.1.4 when trained weights are loaded
+// Under "auto", built-in ML-FG only supersedes FSR 3.1.6 when trained weights are loaded
 // or GARNET_MLFG_ENABLE=1 is explicitly set, keeping analytical baseline weights opt-in.
 static inline rdna4g_fg_backend rdna4g_fg_select(
     rdna4g_metalfx_mode mode,

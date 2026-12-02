@@ -953,7 +953,7 @@ GARNET_INTERNAL void rdna4_imp_report(unsigned tick) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Phase B: WindowServer 320 GB/s OPTIMAL VRAM surface cache (garnet_vram_surf.h decides; this block owns
+// WindowServer OPTIMAL VRAM surface cache (garnet_vram_surf.h decides; this block owns
 // Vulkan hi-pool allocations, GFX12 DCC-preserving VkImageFormatListCreateInfo, 50 ms idle quiescence writeback,
 // synchronous flush fallbacks, and capture-stack exclusion). Kill file: /private/tmp/garnet-no-vram-surf.
 // Lock order: RDNA4Q._qmu -> RDNA4R.qlock -> RDNA4VS.mu (leaf O(1) lock; NEVER held across Vulkan/IOSurface/RDNA4IC calls).
@@ -999,12 +999,12 @@ GARNET_INTERNAL void rdna4_vs_latch(void) {
         dispatch_source_set_event_handler(RDNA4VS.timer, ^{ rdna4_vs_idle_timer_fire(); });
         dispatch_source_set_timer(RDNA4VS.timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
         dispatch_resume(RDNA4VS.timer);
-        RDNA4LOG("Phase B vram_surf: ON (%s, cap=%llu MiB, idle_flush=%llu ms, sync_wb=%d; kill file %s absent)",
+        RDNA4LOG("vram_surf: ON (%s, cap=%llu MiB, idle_flush=%llu ms, sync_wb=%d; kill file %s absent)",
                  RDNA4R.barPolicy.full_bar ? "FULL-BAR" : "SMALL-BAR", (unsigned long long)(cap >> 20),
                  (unsigned long long)(GARNET_VS_IDLE_FLUSH_NS / 1000000ULL),
                  atomic_load_explicit(&RDNA4VS.syncWb, memory_order_relaxed), GARNET_VS_KILL_FILE);
     } else {
-        RDNA4LOG("Phase B vram_surf: OFF (ws=%d kill=%d)", rdna4_is_ws() ? 1 : 0, killPresent);
+        RDNA4LOG("vram_surf: OFF (ws=%d kill=%d)", rdna4_is_ws() ? 1 : 0, killPresent);
     }
 }
 

@@ -1,7 +1,6 @@
-// garnet_radv_v021_pure.h - Pure-C11 decision and packing helpers for
+// garnet_radv_v021_pure.h - Decision and packing helpers for
 // VK_KHR_unified_image_layouts, VK_EXT_host_image_copy, and Metal 4 ABI v4
-// direct BDA argument-table binding. Zero macOS/ObjC headers so Linux offline
-// host tests exercise the exact production logic.
+// direct BDA argument-table binding.
 #ifndef GARNET_RADV_V021_PURE_H
 #define GARNET_RADV_V021_PURE_H
 

@@ -41,7 +41,7 @@ static void fail_at(int line, const char *expr) {
     if (!(cond)) fail_at(__LINE__, #cond); \
 } while (0)
 
-static rdna4dc_caps make_rx9060_gfx_caps(int native_task) {
+static rdna4dc_caps make_rdna4_gfx_caps(int native_task) {
     rdna4dc_caps c;
     memset(&c, 0, sizeof c);
     c.invocations = 1024u;
@@ -147,8 +147,8 @@ static void test_locked_abi_and_payload_strides(void) {
 }
 
 static void test_mode_selection_and_caps(void) {
-    rdna4dc_caps gfx_emul = make_rx9060_gfx_caps(0);
-    rdna4dc_caps native = make_rx9060_gfx_caps(1);
+    rdna4dc_caps gfx_emul = make_rdna4_gfx_caps(0);
+    rdna4dc_caps native = make_rdna4_gfx_caps(1);
     rdna4dc_caps none;
     memset(&none, 0, sizeof none);
 
@@ -156,7 +156,7 @@ static void test_mode_selection_and_caps(void) {
     CHECK(rdna4mesh_select_mode(&none.metal3, 1) == RDNA4MESH_MODE_UNSUPPORTED);
     CHECK(!rdna4mesh_device_supports_mesh(&none.metal3, 1));
 
-    // Live RX 9060 XT GFX ring 0 (meshShader=1, taskShader=0):
+    // RDNA 4 GFX ring 0 (meshShader=1, taskShader=0):
     CHECK(rdna4mesh_select_mode(&gfx_emul.metal3, 0) == RDNA4MESH_MODE_DIRECT_MESH_ONLY);
     CHECK(rdna4mesh_select_mode(&gfx_emul.metal3, 1) == RDNA4MESH_MODE_EMULATED_OBJECT_MESH);
     CHECK(rdna4mesh_device_supports_mesh(&gfx_emul.metal3, 1));
@@ -199,7 +199,7 @@ static void test_footnote10_and_descriptor_validation(void) {
     CHECK(rdna4mesh_check_footnote10(RDNA4MESH_FN10_PRIVATE_FUNCTIONS | RDNA4MESH_FN10_RAYTRACING, &why) ==
           RDNA4MESH_ERR_FOOTNOTE10_RT);
 
-    rdna4dc_caps caps = make_rx9060_gfx_caps(0);
+    rdna4dc_caps caps = make_rdna4_gfx_caps(0);
     rdna4mesh_exec_mode_t mode = RDNA4MESH_MODE_UNSUPPORTED;
     rdna4mesh_desc_t d;
     memset(&d, 0, sizeof d);
@@ -449,8 +449,8 @@ static void test_spv_inspector_and_stage_linkage(void) {
     CHECK(rdna4mesh_inspect_spv(spv, n_mesh, &info) == RDNA4MESH_ERR_SPIRV);
 
     // Cross-stage linkage checks.
-    rdna4dc_caps caps_emul = make_rx9060_gfx_caps(0);
-    rdna4dc_caps caps_nat = make_rx9060_gfx_caps(1);
+    rdna4dc_caps caps_emul = make_rdna4_gfx_caps(0);
+    rdna4dc_caps caps_nat = make_rdna4_gfx_caps(1);
     rdna4mesh_desc_t desc;
     memset(&desc, 0, sizeof desc);
     desc.has_object_function = 1;

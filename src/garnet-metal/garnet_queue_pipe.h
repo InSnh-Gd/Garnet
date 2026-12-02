@@ -1,6 +1,5 @@
-// garnet_queue_pipe.h — Pure Phase A3 state machine for bounded multi-CB
-// pipelining per RDNA4CommandQueue and submit-time superseded D-copy elision.
-// Zero ObjC, zero Vulkan, zero locking; host-tested in test-queue-pipe.c.
+// garnet_queue_pipe.h - Multi-CB pipeline state machine for bounded per-queue
+// concurrency and submit-time superseded D-copy elision (host-tested in test-queue-pipe.c).
 #ifndef GARNET_QUEUE_PIPE_H
 #define GARNET_QUEUE_PIPE_H
 

@@ -173,7 +173,7 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t
         const BOOL doSync = forceSync || rdna4_vs_sync_wb_on() || rdna4s_crc_on();
         if (!doSync) {
             rdna4_vs_note_write([t rdna4VramSurfId], seed, NO);
-            return YES;   // Phase B: stays resident in 320 GB/s OPTIMAL VRAM; 50 ms idle timer handles host quiescence
+            return YES;   // WindowServer VRAM surface cache: stays resident in OPTIMAL VRAM; 50 ms idle timer handles host quiescence
         }
         const VkImageLayout srcLay = rdna4_use_layout(t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         if ([t layout] == srcLay) {
@@ -495,7 +495,7 @@ static RDNA4CBKillFlags rdna4_cb_kill_flags(void) {
     // WindowServer, CA Whippet, or CPU capture consumer may read the surface as
     // soon as scheduled is visible. The /private/tmp/garnet-early-schedule kill
     // file restores early scheduling.
-    // WindowServer Class 1/2 surfaces resident in Phase B OPTIMAL VRAM stay on
+    // WindowServer Class 1/2 surfaces resident in OPTIMAL VRAM surface cache stay on
     // the single RDNA4R.q queue (scanout waits on the terminal fence in
     // rdna4DispDone, capture stacks are excluded by garnet_vs_symbol_is_capture,
     // and CPU getBytes/synchronizeResource waits on active_cbs). Skipping
@@ -2564,7 +2564,7 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
             int sl = take ? rdna4s_plan(dwr, pinst, ptent, &pl) : -1;
             // A mapped display copy reads the IOSurface pages (whether path (a) or (b)), so a CPU update
             // after the signal is visible without touching the texture. A protected display surface or a
-            // Phase B VRAM-resident display surface copies directly from its OPTIMAL VkImage into the scanout slot.
+            // VRAM-resident display surface copies directly from its OPTIMAL VkImage into the scanout slot.
             if (sl >= 0) {
                 const VkImageLayout savedDispLayout = useVramImg ? [dt layout] : VK_IMAGE_LAYOUT_UNDEFINED;
                 if (_nq && (!useVramImg || savedDispLayout != VK_IMAGE_LAYOUT_UNDEFINED)) {

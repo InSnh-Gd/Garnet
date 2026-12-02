@@ -291,7 +291,7 @@ int main(int argc, const char **argv) {
         Class devCls = NSClassFromString(@"GarnetDevice");
         require(devCls != nil, @"GarnetDevice missing");
         id<MTLDevice> dev = createGarnetDevice(devCls);
-        require(dev != nil && [dev supportsRaytracing], @"supportsRaytracing required on RX 9060 XT");
+        require(dev != nil && [dev supportsRaytracing], @"supportsRaytracing required on RDNA 4");
         id<MTLCommandQueue> q = [dev newCommandQueue];
         require(q != nil, @"newCommandQueue returned nil");
 

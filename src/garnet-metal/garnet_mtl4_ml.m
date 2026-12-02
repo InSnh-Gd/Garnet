@@ -28,7 +28,7 @@ _Static_assert((uint32_t)MTLTensorDataTypeUInt16   == GARNET_ML_MTL_DTYPE_UINT16
 _Static_assert((uint32_t)MTLTensorDataTypeInt32    == GARNET_ML_MTL_DTYPE_INT32,    "MTLTensorDataTypeInt32 ABI");
 _Static_assert((uint32_t)MTLTensorDataTypeUInt32   == GARNET_ML_MTL_DTYPE_UINT32,   "MTLTensorDataTypeUInt32 ABI");
 
-// ---- Weak/dynamic MPS & MPSGraph runtime loader (zero hard framework link) ----
+// Dynamic MPS & MPSGraph runtime loader (resolved via dlopen to avoid hard framework links).
 
 @protocol RDNA4MPSGraphProxy <NSObject>
 @optional

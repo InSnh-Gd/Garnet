@@ -13,7 +13,7 @@
 typedef struct {
     int full_bar;                 // 1 when BAR0,FullMode=true and BAR0 >= 4096 MiB
     int enable_nosam;             // 1 => set RADV_PERFTEST=nosam (Small-BAR default; Full-BAR off)
-    uint64_t vram_surf_cap_bytes; // Phase B OPTIMAL VRAM surface cache cap
+    uint64_t vram_surf_cap_bytes; // WindowServer OPTIMAL VRAM surface cache cap
 } garnet_bar_policy_t;
 
 // Scale Full-BAR surface cache to 10% of VRAM clamped to [512 MiB, 2048 MiB] so 8 GiB cards aren't starved.

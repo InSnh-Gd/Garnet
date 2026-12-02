@@ -1,5 +1,5 @@
 // garnet_icb_internal.h - Shared internal declarations across GarnetMetal's indirect
-// command buffer compilation units (garnet_icb.m, garnet_icb_execute.m).
+// command buffer compilation units (garnet_icb.m, garnet_icb_execute.m, garnet_dgc_execute.m).
 #ifndef GARNET_ICB_INTERNAL_H
 #define GARNET_ICB_INTERNAL_H
 
@@ -327,6 +327,48 @@ GARNET_INTERNAL_EXTERN BOOL rdna4icb_read_uint(id object, SEL selector, NSUInteg
 #ifdef VK_VERSION_1_0
 GARNET_INTERNAL_EXTERN BOOL rdna4_icb_get_compute_expander(VkDescriptorSetLayout *outDsl, VkPipelineLayout *outPl, VkPipeline *outPipe, NSError **err);
 GARNET_INTERNAL_EXTERN BOOL rdna4_icb_get_expander(VkDescriptorSetLayout *outDsl, VkPipelineLayout *outPl, VkPipeline *outPipe, NSError **err);
+#endif
+
+#if defined(VK_VERSION_1_0) && defined(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME) && defined(RDNA4_ICB_EXPAND_H)
+@interface RDNA4RenderEncoder (RDNA4DGCExecute)
+- (BOOL)rdna4TryExecuteRenderICBDGC:(RDNA4IndirectCommandBuffer *)icb
+                         icbBacking:(RDNA4Buffer *)icbBacking
+                        maxCommands:(NSUInteger)maxCommands
+                                cfg:(const rdna4_icb_expand_cfg_t *)cfg
+                         bucketCand:(const uint32_t *)bucketCand
+                       bucketVkPipe:(const VkPipeline *)bucketVkPipe
+                              cands:(NSArray<RDNA4RenderPipelineState *> *)cands
+                           icbFetch:(BOOL)icbFetch
+                            hasTess:(BOOL)hasTess
+                        inheritPipe:(BOOL)inheritPipe
+                        inheritBufs:(BOOL)inheritBufs
+                           cmdTypes:(MTLIndirectCommandType)cmdTypes
+                           rangeSrc:(RDNA4Buffer *)rangeSrc
+                        rangeSrcOff:(NSUInteger)rangeSrcOff;
+@end
+
+@interface RDNA4ComputeEncoder (RDNA4DGCExecute)
+- (BOOL)rdna4TryExecuteComputeICBDGC:(RDNA4IndirectCommandBuffer *)icb
+                          icbBacking:(RDNA4Buffer *)icbBacking
+                         maxCommands:(NSUInteger)maxCommands
+                             directLoc:(uint32_t)directLoc
+                             directLen:(uint32_t)directLen
+                           useIndirect:(BOOL)useIndirect
+                           maxOutSlots:(uint32_t)maxOutSlots
+                           inheritPipe:(BOOL)inheritPipe
+                           inheritBufs:(BOOL)inheritBufs
+                           parentToken:(uint64_t)parentToken
+                         parentKTable:(const rdna4_buffer_table *)parentKTable
+                              buckets:(const rdna4_icb_compute_bucket_t *)buckets
+                         bucketVkPipe:(const VkPipeline *)bucketVkPipe
+                           numBuckets:(uint32_t)nb
+                                cands:(NSArray<RDNA4ComputePipelineState *> *)cands
+                           hasBarrier:(BOOL)hasBarrier
+                           dynamicLds:(uint32_t)dynamicLds
+                               maxLds:(uint32_t)maxLds
+                             rangeSrc:(RDNA4Buffer *)rangeSrc
+                          rangeSrcOff:(NSUInteger)rangeSrcOff;
+@end
 #endif
 
 #endif /* GARNET_ICB_INTERNAL_H */
