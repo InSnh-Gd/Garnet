@@ -188,6 +188,9 @@ VkResult gm_managed_buf_create(gm_managed_mgr_t *mgr,
     atomic_init(&out->bda_pinned, false);
     atomic_init(&out->backing_gen, 1u);
     atomic_init(&out->gpu_touches, 0u);
+    atomic_init(&out->touches_since_modify, 0u);
+    atomic_init(&out->write_then_sync_count, 0u);
+    out->write_then_sync_demoted = false;
     atomic_init(&out->last_use_serial, 0ull);
     atomic_init(&out->last_use_ns, 0ull);
 
@@ -284,6 +287,7 @@ bool gm_managed_did_modify_range(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
     if (length > buf->length - offset) length = buf->length - offset;
 
     buf->host_modified = true;
+    atomic_store_explicit(&buf->touches_since_modify, 0u, memory_order_release);
     if (!buf->managed_dual) return true;
 
     gm_mutex_lock(&mgr->mu);
@@ -354,11 +358,12 @@ gm_promote_reason_t gm_managed_on_pre_encode_touch(gm_managed_mgr_t *mgr,
                                                    uint64_t now_ns) {
     if (!mgr || !buf) return GM_PROMOTE_NONE;
     uint32_t touches = atomic_fetch_add_explicit(&buf->gpu_touches, 1u, memory_order_acq_rel) + 1u;
+    uint32_t since_mod = atomic_fetch_add_explicit(&buf->touches_since_modify, 1u, memory_order_acq_rel) + 1u;
     atomic_store_explicit(&buf->last_use_ns, now_ns, memory_order_release);
     if (is_gpu_write && buf->managed_dual)
         buf->vram_dirty_for_host = true;
 
-    if (!mgr->dualcopy_enabled || buf->managed_dual || buf->in_encode_segment)
+    if (!mgr->dualcopy_enabled || buf->managed_dual || buf->in_encode_segment || buf->write_then_sync_demoted)
         return GM_PROMOTE_NONE;
     if (atomic_load_explicit(&buf->bda_pinned, memory_order_acquire))
         return GM_PROMOTE_NONE;
@@ -380,7 +385,7 @@ gm_promote_reason_t gm_managed_on_pre_encode_touch(gm_managed_mgr_t *mgr,
         reason = GM_PROMOTE_OPTIMAL_TEX_WRAP;
     } else if (!buf->init_bytes && !buf->host_modified) {
         reason = GM_PROMOTE_CLEAN_ZERO_DMA;
-    } else if (touches >= 2u || is_gpu_write) {
+    } else if (since_mod >= 2u || is_gpu_write) {
         reason = GM_PROMOTE_MULTI_OR_WRITE;
     }
 
@@ -390,6 +395,20 @@ gm_promote_reason_t gm_managed_on_pre_encode_touch(gm_managed_mgr_t *mgr,
         return reason;
     }
     return GM_PROMOTE_NONE;
+}
+
+bool gm_managed_note_write_then_sync(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
+                                     uint64_t retire_serial, uint64_t now_ns) {
+    if (!mgr || !buf) return false;
+    uint32_t c = atomic_fetch_add_explicit(&buf->write_then_sync_count, 1u, memory_order_acq_rel) + 1u;
+    if (c < 2u) return false;
+    buf->write_then_sync_demoted = true;
+    if (buf->managed_dual && !buf->in_encode_segment &&
+        !atomic_load_explicit(&buf->bda_pinned, memory_order_acquire)) {
+        buf->vram_dirty_for_host = false; /* Caller just synced VRAM -> shadow. */
+        return gm_managed_demote_to_gtt(mgr, buf, retire_serial, now_ns, NULL, NULL) == VK_SUCCESS;
+    }
+    return false;
 }
 
 VkResult gm_managed_demote_to_gtt(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,

@@ -58,8 +58,8 @@ static inline int rdna4x_select_disk_cache(const char *user_dir, const char *tmp
                                            const char *key, char *out_dir, size_t cap) {
     return gm_xlate_select_disk_cache(user_dir, tmp_dir, "org.garnet.xlate", key, out_dir, cap);
 }
-static inline uint32_t rdna4x_trim_dir(const char *dir, size_t max_bytes, uint64_t max_age_sec) {
-    return gm_xlate_trim_dir(dir, max_bytes, max_age_sec);
+static inline uint32_t rdna4x_trim_dir(const char *dir, size_t max_bytes) {
+    return gm_xlate_trim_dir(dir, max_bytes, 30ull * 86400ull);
 }
 static inline void rdna4x_hex(const uint8_t *in, size_t n, char *out) {
     gm_hex_encode(in, n, out);

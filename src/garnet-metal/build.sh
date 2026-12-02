@@ -92,10 +92,10 @@ fi
 
 # Verify external embedded dylibs when provided.
 if [[ -n "${RADV_DYLIB}" && -x "${REPO_ROOT}/tools/rdna4/radv-guard.sh" ]]; then
-    bash "${REPO_ROOT}/tools/rdna4/radv-guard.sh" "${RADV_DYLIB}"
+    bash "${REPO_ROOT}/tools/rdna4/radv-guard.sh" verify "${REPO_ROOT}" "${RADV_DYLIB}"
 fi
 if [[ -n "${XLATE_DYLIB}" && -x "${REPO_ROOT}/tools/rdna4/xlate-guard.sh" ]]; then
-    bash "${REPO_ROOT}/tools/rdna4/xlate-guard.sh" "${XLATE_DYLIB}"
+    bash "${REPO_ROOT}/tools/rdna4/xlate-guard.sh" verify --abi 4 "${REPO_ROOT}" "${XLATE_DYLIB}"
 fi
 if [[ -n "${VT_DYLIB}" ]]; then
     nm -gU "${VT_DYLIB}" | grep -q '_garnet_vt_attach_metal_v2' || {

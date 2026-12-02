@@ -69,8 +69,8 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
 @implementation RDNA4CommandBuffer
 
 + (void)load {
-    Protocol *protos[] = { @protocol(MTLCommandBuffer) };
-    rdna4_add_protocols(self, protos, 1u);
+    const char *n[] = { "MTLCommandBuffer" };
+    rdna4_add_protocols(self, n, 1u, "RDNA4CommandBuffer");
 }
 
 - (instancetype)initWithQueue:(RDNA4CommandQueue *)q {
@@ -83,11 +83,14 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
     _scheduledHandlers = [NSMutableArray array];
     _completedHandlers = [NSMutableArray array];
     _presentDrawables = [NSMutableArray array];
+    _pendingEventSignals = [NSMutableArray array];
+    _pendingEventWaits = [NSMutableArray array];
+    pthread_mutex_init(&_retireMu, NULL);
     _deferredFbs = [NSMutableArray array];
     _deferredRps = [NSMutableArray array];
     _deferredQueryPools = [NSMutableArray array];
     _residencySnaps = [NSMutableArray array];
-    gm_cb_state_init(&_core, rdna4_resource_uid(), VK_NULL_HANDLE);
+    gm_cb_state_init(&_core, rdna4_resource_uid(NULL), VK_NULL_HANDLE);
     if (q) {
         NSArray<RDNA4ResidencySnapshot *> *snaps = [q rdna4ResidencySnapshots];
         for (RDNA4ResidencySnapshot *s in snaps) {
@@ -101,6 +104,7 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
 - (void)dealloc {
     [self rdna4PoolDone];
     gm_cb_state_destroy(&_core);
+    pthread_mutex_destroy(&_retireMu);
 }
 
 - (id)device { return _dev; }
@@ -258,22 +262,27 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
     [self presentDrawable:drawable];
 }
 
+/* Non-blocking event signal/wait: recorded on the CB and executed at submission / GPU completion
+ * time instead of mutating CPU event values or stalling with vkQueueWaitIdle at encode time. */
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
     if (!event) return;
     [self rdna4Retain:event];
-    rdna4_event_set_value(event, value);
+    [_pendingEventSignals addObject:@[ event, @(value) ]];
 }
 
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
     if (!event) return;
     [self rdna4Retain:event];
-    if (rdna4_event_value(event) < value && _q && RDNA4R.ok) {
-        if (RDNA4R.coreDev.vk.queue_wait_idle) {
-            pthread_mutex_lock(&RDNA4R.qlock);
-            RDNA4R.coreDev.vk.queue_wait_idle(RDNA4R.q);
-            pthread_mutex_unlock(&RDNA4R.qlock);
-        }
-    }
+    [_pendingEventWaits addObject:@[ event, @(value) ]];
+}
+
+static dispatch_queue_t gm_cb_retire_queue(void) {
+    static dispatch_queue_t g_retireQ = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_retireQ = dispatch_queue_create("org.garnet.metal.cb-retire", DISPATCH_QUEUE_SERIAL);
+    });
+    return g_retireQ;
 }
 
 - (void)enqueue {
@@ -382,7 +391,72 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
         for (MTLCommandBufferHandler h in _scheduledHandlers) h((id<MTLCommandBuffer>)self);
         [_scheduledHandlers removeAllObjects];
     }
+
+    /* Schedule async completion retirement so commit-only callers (WindowServer, async Metal)
+     * always publish IOSurfaces, present drawables, signal events, fire handlers, and reclaim pools. */
+    dispatch_async(gm_cb_retire_queue(), ^{
+        [self rdna4RetireCompleted];
+    });
     return YES;
+}
+
+- (void)rdna4RetireCompleted {
+    if (_q && RDNA4R.ok && _core.signal_val) {
+        [self rdna4WaitTimelineVal:_core.signal_val];
+    }
+    pthread_mutex_lock(&_retireMu);
+    if (_completed) {
+        pthread_mutex_unlock(&_retireMu);
+        return;
+    }
+    _completed = YES;
+
+    /* Drain ONLY FIFO entries up to and including this CB — never pop newer in-flight CBs. */
+    if (_q && RDNA4R.ok) {
+        gm_mutex_t *qmu = _core.uses_compute_queue ? &RDNA4R.coreDev.compute_q_mu : &RDNA4R.coreDev.queue_mu;
+        gm_mutex_lock(qmu);
+        while (_q->_sched.fifo_count > 0u) {
+            gm_cb_state_t *head = _q->_sched.fifo[_q->_sched.fifo_head];
+            (void)gm_cmd_sched_complete_next_fifo(&_q->_sched);
+            if (head == &_core) break;
+        }
+        gm_mutex_unlock(qmu);
+    }
+
+    _gpuEnd = (double)rdna4_now() * 1e-9;
+    if (_iow.count) gm_cb_publish_iosurfaces(_iow);
+
+    for (NSArray *sig in _pendingEventSignals) {
+        if (sig.count == 2) rdna4_event_set_value(sig[0], [sig[1] unsignedLongLongValue]);
+    }
+    [_pendingEventSignals removeAllObjects];
+    [_pendingEventWaits removeAllObjects];
+
+    NSArray *drawables = [_presentDrawables copy];
+    [_presentDrawables removeAllObjects];
+    NSArray *schedH = _scheduleAfterPublish ? [_scheduledHandlers copy] : nil;
+    if (_scheduleAfterPublish) [_scheduledHandlers removeAllObjects];
+    NSArray *compH = [_completedHandlers copy];
+    [_completedHandlers removeAllObjects];
+    if (_core.status != GM_CB_STATUS_ERROR) _core.status = GM_CB_STATUS_COMPLETED;
+    uint64_t pser = _pser;
+    pthread_mutex_unlock(&_retireMu);
+
+    for (id drawable in drawables) {
+        if ([drawable respondsToSelector:@selector(texture)]) {
+            id tex = ((id (*)(id, SEL))objc_msgSend)(drawable, @selector(texture));
+            if ([tex isKindOfClass:RDNA4Texture.class] && ((RDNA4Texture *)tex)->_ios) {
+                rdna4_present_iosurface(((RDNA4Texture *)tex)->_ios, pser);
+            }
+        }
+        if ([drawable respondsToSelector:@selector(present)]) {
+            ((void (*)(id, SEL))objc_msgSend)(drawable, @selector(present));
+        }
+    }
+
+    for (MTLCommandBufferHandler h in schedH) h((id<MTLCommandBuffer>)self);
+    for (MTLCommandBufferHandler h in compH) h((id<MTLCommandBuffer>)self);
+    [self rdna4PoolDone];
 }
 
 - (void)rdna4PoolDone {
@@ -433,38 +507,8 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
 }
 
 - (void)waitUntilCompleted {
-    if (_completed) return;
     if (!_committed) [self commit];
-    if (_q && RDNA4R.ok && _core.signal_val) {
-        [self rdna4WaitTimelineVal:_core.signal_val];
-        while (gm_cmd_sched_complete_next_fifo(&_q->_sched) != NULL) {}
-    }
-    _gpuEnd = (double)rdna4_now() * 1e-9;
-    if (_iow.count) gm_cb_publish_iosurfaces(_iow);
-
-    for (id drawable in _presentDrawables) {
-        if ([drawable respondsToSelector:@selector(texture)]) {
-            id tex = ((id (*)(id, SEL))objc_msgSend)(drawable, @selector(texture));
-            if ([tex isKindOfClass:RDNA4Texture.class] && ((RDNA4Texture *)tex)->_ios) {
-                rdna4_present_iosurface(((RDNA4Texture *)tex)->_ios);
-            }
-        }
-        if ([drawable respondsToSelector:@selector(present)]) {
-            ((void (*)(id, SEL))objc_msgSend)(drawable, @selector(present));
-        }
-    }
-    [_presentDrawables removeAllObjects];
-
-    if (_scheduleAfterPublish && _scheduledHandlers.count) {
-        for (MTLCommandBufferHandler h in _scheduledHandlers) h((id<MTLCommandBuffer>)self);
-        [_scheduledHandlers removeAllObjects];
-    }
-    _completed = YES;
-    if (_core.status != GM_CB_STATUS_ERROR) _core.status = GM_CB_STATUS_COMPLETED;
-
-    for (MTLCommandBufferHandler h in _completedHandlers) h((id<MTLCommandBuffer>)self);
-    [_completedHandlers removeAllObjects];
-    [self rdna4PoolDone];
+    [self rdna4RetireCompleted];
 }
 
 - (void)pushDebugGroup:(NSString *)string { (void)string; }

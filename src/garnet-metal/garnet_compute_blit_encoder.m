@@ -12,8 +12,8 @@
 @implementation RDNA4ComputeEncoder
 
 + (void)load {
-    Protocol *protos[] = { @protocol(MTLComputeCommandEncoder), @protocol(MTLCommandEncoder) };
-    rdna4_add_protocols(self, protos, 2u);
+    const char *n[] = { "MTLComputeCommandEncoder", "MTLCommandEncoder" };
+    rdna4_add_protocols(self, n, 2u, "RDNA4ComputeEncoder");
 }
 
 - (instancetype)initWithCB:(RDNA4CommandBuffer *)cb {
@@ -21,6 +21,7 @@
     if (!self) return nil;
     _cb = cb;
     _dev = cb ? [cb device] : nil;
+    _set0Dirty = YES;
     if (cb && [cb rdna4EnsureRecording]) _cmd = [cb vk];
     return self;
 }
@@ -28,7 +29,10 @@
 - (id)device { return _dev; }
 
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)pso {
-    _pso = [pso isKindOfClass:RDNA4ComputePipelineState.class] ? (RDNA4ComputePipelineState *)pso : nil;
+    RDNA4ComputePipelineState *next = [pso isKindOfClass:RDNA4ComputePipelineState.class]
+                                    ? (RDNA4ComputePipelineState *)pso : nil;
+    if (next != _pso) _set0Dirty = YES;
+    _pso = next;
     if (_pso) [_cb rdna4Retain:_pso];
 }
 
@@ -40,6 +44,7 @@
         [_cb rdna4TouchManaged:b];
     }
     rdna4_stage_set_buf(&_slots, (uint32_t)idx, b, (uint64_t)off);
+    _set0Dirty = YES;
 }
 
 - (void)setBuffers:(const id<MTLBuffer> *)bufs offsets:(const NSUInteger *)offs withRange:(NSRange)range {
@@ -49,7 +54,12 @@
 }
 
 - (void)setBufferOffset:(NSUInteger)off atIndex:(NSUInteger)idx {
-    if (idx < GM_STAGE_MAX_BUFS) _slots.bufs[idx].offset = (uint64_t)off;
+    if (idx < GM_STAGE_MAX_BUFS) {
+        if (_slots.bufs[idx].offset != (uint64_t)off) {
+            _slots.bufs[idx].offset = (uint64_t)off;
+            _set0Dirty = YES;
+        }
+    }
 }
 
 - (void)setBytes:(const void *)bytes length:(NSUInteger)len atIndex:(NSUInteger)idx {
@@ -81,6 +91,7 @@
         if (rid) _slots.tex_mask_hi |= (1ull << (idx - 64u));
         else _slots.tex_mask_hi &= ~(1ull << (idx - 64u));
     }
+    _set0Dirty = YES;
 }
 
 - (void)setTextures:(const id<MTLTexture> *)texs withRange:(NSRange)range {
@@ -97,6 +108,7 @@
     _slots.samp_res_ids[idx] = rid;
     if (rid) _slots.samp_mask |= (1u << idx);
     else _slots.samp_mask &= ~(1u << idx);
+    _set0Dirty = YES;
 }
 
 - (void)setSamplerStates:(const id<MTLSamplerState> *)samps withRange:(NSRange)range {
@@ -128,18 +140,36 @@
         }
     }
 
-    uint32_t writeMask = _slots.buf_mask;
-    if (rdna4nc_stage_writes(writeMask, _slots.buf_mask)) {
+    /* Derive actual shader-writable storage slot mask so read-only NoCopy input buffers
+     * are allowed while read-only NoCopy storage-write targets fail closed. */
+    uint32_t writeMask = 0u;
+    if (_pso->_bind && _pso->_bind->_plan.nset0 > 0u) {
+        const rdna4x_v4_bind_plan_t *pl = &_pso->_bind->_plan;
+        for (uint32_t i = 0u; i < pl->nset0; ++i) {
+            if (pl->set0[i].vk_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+                pl->set0[i].slot_index < GM_STAGE_MAX_BUFS) {
+                writeMask |= (1u << pl->set0[i].slot_index);
+            }
+        }
+    }
+    uint32_t roMask = 0u;
+    for (uint32_t i = 0u; i < GM_STAGE_MAX_BUFS; ++i) {
+        if (((_slots.buf_mask >> i) & 1u) && _slots.bufs[i].read_only) roMask |= (1u << i);
+    }
+    if (rdna4nc_stage_writes(writeMask, roMask)) {
         if (gm_stage_has_readonly_write(&_slots, writeMask)) {
             [_cb rdna4Fail:rdna4_err(62, @"read-only NoCopy compute buffer write rejected")];
             return NO;
         }
     }
 
-    if (_pso->_bind && [_pso vkLayout] != VK_NULL_HANDLE) {
+    if (gm_stage_sync_backing_gen(&_slots, NULL, 0u)) _set0Dirty = YES;
+    if (_set0Dirty && _pso->_bind && [_pso vkLayout] != VK_NULL_HANDLE) {
         rdna4x_v4_stage_inputs_t cin;
         gm_pack_v4_stage_inputs(&_slots, 0ull, 0ull, 0ull, &cin);
-        rdna4_v4_bind_set0(_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, [_pso vkLayout], &_pso->_bind->_plan, &cin);
+        gm_v4_bind_stage_set0(_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, RDNA4X_V4_STAGE_KERNEL,
+                              [_pso vkLayout], &_pso->_bind->_plan, &_slots, &cin);
+        _set0Dirty = NO;
     }
     return YES;
 }
@@ -150,9 +180,19 @@
     uint32_t l[3] = { (uint32_t)(local.width ?: 1), (uint32_t)(local.height ?: 1), (uint32_t)(local.depth ?: 1) };
     _local[0] = l[0]; _local[1] = l[1]; _local[2] = l[2];
 
+    uint32_t writeMask = 0u;
+    if (_pso->_bind && _pso->_bind->_plan.nset0 > 0u) {
+        const rdna4x_v4_bind_plan_t *pl = &_pso->_bind->_plan;
+        for (uint32_t i = 0u; i < pl->nset0; ++i) {
+            if (pl->set0[i].vk_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+                pl->set0[i].slot_index < GM_STAGE_MAX_BUFS) {
+                writeMask |= (1u << pl->set0[i].slot_index);
+            }
+        }
+    }
     bool usedWmma = false;
     gm_compute_record_dispatch(&RDNA4R.coreDev, &RDNA4R.pipeMgr, &_cb->_core,
-                               &_pso->_fast, &_slots, _slots.buf_mask,
+                               &_pso->_fast, &_slots, writeMask,
                                NULL, VK_NULL_HANDLE, VK_NULL_HANDLE,
                                _cmd, g, l, 0u, &usedWmma);
 }
@@ -193,7 +233,8 @@
 }
 
 - (void)updateFence:(id<MTLFence>)fence {
-    if ([fence isKindOfClass:RDNA4Fence.class]) rdna4_fence_give((RDNA4Fence *)fence, _cb->_core.cb_id);
+    if ([fence isKindOfClass:RDNA4Fence.class])
+        atomic_store_explicit(&((RDNA4Fence *)fence)->_serial, _cb->_core.cb_id, memory_order_release);
 }
 
 - (void)waitForFence:(id<MTLFence>)fence {
@@ -258,8 +299,8 @@
 @implementation RDNA4BlitEncoder
 
 + (void)load {
-    Protocol *protos[] = { @protocol(MTLBlitCommandEncoder), @protocol(MTLCommandEncoder) };
-    rdna4_add_protocols(self, protos, 2u);
+    const char *n[] = { "MTLBlitCommandEncoder", "MTLCommandEncoder" };
+    rdna4_add_protocols(self, n, 2u, "RDNA4BlitEncoder");
 }
 
 - (instancetype)initWithCB:(RDNA4CommandBuffer *)cb {
@@ -538,12 +579,32 @@
             [_cb rdna4Retain:b];
             if (_cmd != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.cmd_copy_buffer &&
                 b->_managed.vram_buf != VK_NULL_HANDLE && b->_managed.shadow_buf != VK_NULL_HANDLE) {
+                /* Coalesced pre-transfer GPU-write -> TRANSFER_READ barrier (prevents stale L2 read). */
+                if (!(_cb->_core.segment_work_mask & GARNET_SEG_DIRTY_MANAGED_SYNC)) {
+                    if (RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
+                        VkMemoryBarrier preMb = {
+                            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                        };
+                        RDNA4R.coreDev.vk.cmd_pipeline_barrier(
+                            _cmd,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                            VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            0u, 1u, &preMb, 0u, NULL, 0u, NULL);
+                    }
+                    _cb->_core.segment_work_mask |= GARNET_SEG_DIRTY_MANAGED_SYNC;
+                    _hasDirtyManagedSync = YES;
+                }
                 VkBufferCopy region = { .srcOffset = 0u, .dstOffset = 0u, .size = b->_managed.length };
                 RDNA4R.coreDev.vk.cmd_copy_buffer(_cmd, b->_managed.vram_buf, b->_managed.shadow_buf, 1u, &region);
                 gm_emit_transfer_to_host_barrier(_cmd);
                 _cb->_core.segment_work_mask |= GM_SEG_WORK_BLIT;
             }
             b->_managed.vram_dirty_for_host = false;
+            uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
+            (void)gm_managed_note_write_then_sync(&RDNA4R.managedMgr, &b->_managed, ser, rdna4_now());
         }
     }
 }
@@ -578,7 +639,8 @@
 }
 
 - (void)updateFence:(id<MTLFence>)fence {
-    if ([fence isKindOfClass:RDNA4Fence.class]) rdna4_fence_give((RDNA4Fence *)fence, _cb->_core.cb_id);
+    if ([fence isKindOfClass:RDNA4Fence.class])
+        atomic_store_explicit(&((RDNA4Fence *)fence)->_serial, _cb->_core.cb_id, memory_order_release);
 }
 
 - (void)waitForFence:(id<MTLFence>)fence {

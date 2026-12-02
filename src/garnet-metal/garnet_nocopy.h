@@ -47,4 +47,25 @@ static inline void rdna4nc_protection_text(uint32_t flags, char out[4]) {
     out[3] = '\0';
 }
 
+enum {
+    RDNA4NC_VERTEX         = 0u,
+    RDNA4NC_FRAGMENT       = 1u,
+    RDNA4NC_COMPUTE        = 2u,
+    RDNA4NC_ALIGN_INDIRECT = 4u,
+};
+
+static inline int rdna4nc_drop_write(int host_readonly) {
+    return host_readonly != 0 ? 1 : 0;
+}
+
+static inline int rdna4nc_stage_writes(uint32_t write_mask, uint32_t ro_mask) {
+    return (write_mask & ro_mask) != 0u ? 1 : 0;
+}
+
+static inline int rdna4nc_vk_offset_ok(uint64_t off, uint64_t size, uint64_t align) {
+    if (!align || (align & (align - 1u)) != 0u) return 0;
+    if (size > UINT64_MAX - off) return 0;
+    return (off & (align - 1u)) == 0u ? 1 : 0;
+}
+
 #endif

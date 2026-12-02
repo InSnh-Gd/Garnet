@@ -48,8 +48,10 @@ GARNET_INTERNAL uint64_t rdna4_fence_take(RDNA4Fence *f) {
     return f ? atomic_load_explicit(&f->_serial, memory_order_acquire) : 0ull;
 }
 
-GARNET_INTERNAL void rdna4_fence_give(RDNA4Fence *f, uint64_t serial) {
-    if (f) atomic_store_explicit(&f->_serial, serial, memory_order_release);
+GARNET_INTERNAL void rdna4_fence_give(VkFence f) {
+    if (f != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.destroy_fence) {
+        RDNA4R.coreDev.vk.destroy_fence(RDNA4R.dev, f, NULL);
+    }
 }
 
 GARNET_INTERNAL BOOL rdna4_fence_wait_serial(uint64_t serial, uint64_t timeoutNs) {
@@ -82,7 +84,8 @@ GARNET_INTERNAL void rdna4_event_set_value(id ev, uint64_t val) {
     if (rdna4_event_is_shared(ev)) [(id<MTLSharedEvent>)ev setSignaledValue:val];
 }
 
-GARNET_INTERNAL BOOL rdna4_event_failed(id ev) {
+GARNET_INTERNAL BOOL rdna4_event_failed(id ev, uint64_t val) {
+    (void)val;
     if (!ev) return NO;
     if ([ev respondsToSelector:@selector(rdna4Failed)]) {
         return ((BOOL (*)(id, SEL))objc_msgSend)(ev, @selector(rdna4Failed));
@@ -90,17 +93,15 @@ GARNET_INTERNAL BOOL rdna4_event_failed(id ev) {
     return NO;
 }
 
-GARNET_INTERNAL void rdna4_event_fail_signals(id ev, NSError *err) {
-    if (!ev) return;
-    if ([ev respondsToSelector:@selector(rdna4FailWithError:)]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(ev, @selector(rdna4FailWithError:), err);
+GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
+    if (!unsignaled) return;
+    NSError *err = rdna4_err(70, @"event signal producer failed");
+    for (id item in unsignaled) {
+        id ev = [item isKindOfClass:[NSDictionary class]] ? item[@"event"] : item;
+        if (ev && [ev respondsToSelector:@selector(rdna4FailWithError:)]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(ev, @selector(rdna4FailWithError:), err);
+        }
     }
-}
-
-GARNET_INTERNAL NSArray<RDNA4ResidencySnapshot *> *rdna4_mtl4_queue_residency_snapshots(id queue) {
-    if ([queue isKindOfClass:RDNA4CommandQueue.class])
-        return [(RDNA4CommandQueue *)queue rdna4ResidencySnapshots];
-    return @[];
 }
 
 @implementation RDNA4CommandSegment
@@ -112,8 +113,8 @@ GARNET_INTERNAL NSArray<RDNA4ResidencySnapshot *> *rdna4_mtl4_queue_residency_sn
 @implementation RDNA4CommandQueue
 
 + (void)load {
-    Protocol *protos[] = { @protocol(MTLCommandQueue) };
-    rdna4_add_protocols(self, protos, 1u);
+    const char *n[] = { "MTLCommandQueue" };
+    rdna4_add_protocols(self, n, 1u, "RDNA4CommandQueue");
 }
 
 - (instancetype)initWithDevice:(id)dev {

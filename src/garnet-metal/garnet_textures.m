@@ -75,16 +75,16 @@ GARNET_INTERNAL const RDNA4Fmt *rdna4_fmt(NSUInteger pf) {
     return res;
 }
 
-GARNET_INTERNAL BOOL rdna4_fmt_ds(NSUInteger pf) {
-    return gm_fmt_is_depth_stencil((uint32_t)pf) ? YES : NO;
+GARNET_INTERNAL const RDNA4Fmt *rdna4_fmt_ds(NSUInteger pf) {
+    return gm_fmt_is_depth_stencil((uint32_t)pf) ? rdna4_fmt(pf) : NULL;
 }
 
-GARNET_INTERNAL VkFormatFeatureFlags rdna4_fmt_feats(VkFormat fmt, BOOL linear) {
-    if (!RDNA4R.ok || !RDNA4R.coreDev.vk.get_pd_format_properties) return 0u;
+GARNET_INTERNAL VkFormatFeatureFlags rdna4_fmt_feats(const RDNA4Fmt *f) {
+    if (!RDNA4R.ok || !f || !RDNA4R.coreDev.vk.get_pd_format_properties) return 0u;
     VkFormatProperties fp;
     memset(&fp, 0, sizeof(fp));
-    RDNA4R.coreDev.vk.get_pd_format_properties(RDNA4R.pd, fmt, &fp);
-    return linear ? fp.linearTilingFeatures : fp.optimalTilingFeatures;
+    RDNA4R.coreDev.vk.get_pd_format_properties(RDNA4R.pd, f->vk, &fp);
+    return fp.optimalTilingFeatures;
 }
 
 GARNET_INTERNAL VkPrimitiveTopology rdna4_topo(NSUInteger mtlPrim) {
@@ -104,28 +104,17 @@ GARNET_INTERNAL uint32_t rdna4_ms_mask(void) {
                       RDNA4R.lim.framebufferDepthSampleCounts);
 }
 
-GARNET_INTERNAL VkImageView rdna4_create_image_view(VkImage img, VkFormat fmt, VkImageViewType vt,
-                                                    VkImageAspectFlags asp, uint32_t baseMip, uint32_t mips,
-                                                    uint32_t baseLayer, uint32_t layers) {
-    if (!RDNA4R.ok || img == VK_NULL_HANDLE || !RDNA4R.coreDev.vk.create_image_view)
-        return VK_NULL_HANDLE;
-    VkImageViewCreateInfo ci = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        .image = img,
-        .viewType = vt,
-        .format = fmt,
-        .subresourceRange = {
-            .aspectMask = asp,
-            .baseMipLevel = baseMip,
-            .levelCount = mips ? mips : 1u,
-            .baseArrayLayer = baseLayer,
-            .layerCount = layers ? layers : 1u,
-        },
-    };
-    VkImageView view = VK_NULL_HANDLE;
-    if (RDNA4R.coreDev.vk.create_image_view(RDNA4R.dev, &ci, NULL, &view) != VK_SUCCESS)
-        return VK_NULL_HANDLE;
-    return view;
+GARNET_INTERNAL VkResult rdna4_create_image_view(const VkImageViewCreateInfo *ci,
+                                                 VkImageUsageFlags usage,
+                                                 VkImageCreateFlags flags,
+                                                 const RDNA4Fmt *fmt,
+                                                 VkImageView *out) {
+    (void)usage; (void)flags; (void)fmt;
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    *out = VK_NULL_HANDLE;
+    if (!RDNA4R.ok || !ci || ci->image == VK_NULL_HANDLE || !RDNA4R.coreDev.vk.create_image_view)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    return RDNA4R.coreDev.vk.create_image_view(RDNA4R.dev, ci, NULL, out);
 }
 
 GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImageLayout layout) {
@@ -155,11 +144,44 @@ GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImag
     tex->_layout = layout;
 }
 
+GARNET_INTERNAL BOOL rdna4_is_identity_map(const VkComponentMapping *cm) {
+    if (!cm) return YES;
+    BOOL rOk = (cm->r == VK_COMPONENT_SWIZZLE_IDENTITY || cm->r == VK_COMPONENT_SWIZZLE_R);
+    BOOL gOk = (cm->g == VK_COMPONENT_SWIZZLE_IDENTITY || cm->g == VK_COMPONENT_SWIZZLE_G);
+    BOOL bOk = (cm->b == VK_COMPONENT_SWIZZLE_IDENTITY || cm->b == VK_COMPONENT_SWIZZLE_B);
+    BOOL aOk = (cm->a == VK_COMPONENT_SWIZZLE_IDENTITY || cm->a == VK_COMPONENT_SWIZZLE_A);
+    return rOk && gOk && bOk && aOk;
+}
+
+GARNET_INTERNAL VkComponentMapping rdna4_view_map(const RDNA4Fmt *f, MTLTextureSwizzleChannels swz) {
+    VkComponentMapping cm = {
+        .r = gm_mtl_swizzle_ch(swz.red),
+        .g = gm_mtl_swizzle_ch(swz.green),
+        .b = gm_mtl_swizzle_ch(swz.blue),
+        .a = gm_mtl_swizzle_ch(swz.alpha),
+    };
+    if (f && (f->flags & RDNA4F_A8) && rdna4_is_identity_map(&cm)) {
+        cm.r = VK_COMPONENT_SWIZZLE_ZERO;
+        cm.g = VK_COMPONENT_SWIZZLE_ZERO;
+        cm.b = VK_COMPONENT_SWIZZLE_ZERO;
+        cm.a = VK_COMPONENT_SWIZZLE_R;
+    }
+    return cm;
+}
+
+GARNET_INTERNAL VkImageLayout rdna4_use_layout(RDNA4Texture *tex, VkImageLayout wanted) {
+    (void)tex;
+    if (RDNA4R.unifiedLayouts) return VK_IMAGE_LAYOUT_GENERAL;
+    return wanted;
+}
+
 GARNET_INTERNAL void rdna4_tex_to_compute(VkCommandBuffer cmd, RDNA4Texture *tex, VkImageLayout layout) {
     rdna4_tex_to(cmd, tex, layout);
 }
 
-GARNET_INTERNAL BOOL rdna4_region_ok(RDNA4Texture *tex, MTLRegion r, NSUInteger mip, NSUInteger slice) {
+GARNET_INTERNAL BOOL rdna4_region_ok(RDNA4Texture *tex, MTLRegion r, NSUInteger mip,
+                                     NSUInteger slice, const char *op) {
+    (void)op;
     if (!tex || mip >= tex->_mips || slice >= tex->_arr) return NO;
     NSUInteger mw = tex->_w >> mip; if (!mw) mw = 1;
     NSUInteger mh = tex->_h >> mip; if (!mh) mh = 1;
@@ -169,11 +191,12 @@ GARNET_INTERNAL BOOL rdna4_region_ok(RDNA4Texture *tex, MTLRegion r, NSUInteger 
            r.origin.z + r.size.depth <= md;
 }
 
-GARNET_INTERNAL RDNA4Texture *rdna4_v4_lookup_texture(uint64_t resId) {
+GARNET_INTERNAL RDNA4Texture *rdna4_v4_lookup_texture(uint64_t resId, id dev) {
     if (!resId) return nil;
     pthread_mutex_lock(&g_texRegMu);
     RDNA4Texture *t = [g_v4Textures objectForKey:@(resId)];
     pthread_mutex_unlock(&g_texRegMu);
+    if (t && dev && t->_dev && t->_dev != dev) return nil;
     return t;
 }
 
@@ -208,7 +231,7 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
         if (err) *err = rdna4_err(40, @"unsupported texture pixel format");
         return NO;
     }
-    BOOL isDS = rdna4_fmt_ds(d.pixelFormat);
+    BOOL isDS = (rdna4_fmt_ds(d.pixelFormat) != NULL);
     BOOL isCube = (d.textureType == MTLTextureTypeCube || d.textureType == MTLTextureTypeCubeArray);
     uint32_t layers = (uint32_t)(d.arrayLength ? d.arrayLength : 1u);
     if (isCube) layers *= 6u;
@@ -249,8 +272,8 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
 @implementation RDNA4Texture
 
 + (void)load {
-    Protocol *protos[] = { @protocol(MTLTexture), @protocol(MTLResource) };
-    rdna4_add_protocols(self, protos, 2u);
+    const char *n[] = { "MTLTexture", "MTLResource" };
+    rdna4_add_protocols(self, n, 2u, "RDNA4Texture");
 }
 
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d heap:(RDNA4Heap *)heap error:(NSError **)err {
@@ -267,7 +290,7 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
     _usage = d.usage;
     _sm = d.storageMode;
     _hpHeap = heap;
-    _resUid = rdna4_resource_uid();
+    _resUid = rdna4_resource_uid(NULL);
     _purgeState = GM_PURGEABLE_NON_VOLATILE;
     _layout = VK_IMAGE_LAYOUT_UNDEFINED;
     _swizzlePacked = 0x05040302u;
@@ -284,16 +307,19 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
 
         if (heap && heap->_backing.mem != VK_NULL_HANDLE) {
             uint64_t off = 0, aid = 0;
-            if (!gm_heap_alloc_take(&heap->_alloc, (uint64_t)mr.size, (uint64_t)(mr.alignment ?: 4096u), &off, &aid) ||
+            if (!gm_heap_alloc_ext(&heap->_alloc, (uint64_t)mr.size, (uint64_t)mr.size,
+                                   (uint64_t)(mr.alignment ?: 4096u), &off, &aid) ||
                 vk->bind_image_memory(RDNA4R.dev, image, heap->_backing.mem, (VkDeviceSize)off) != VK_SUCCESS) {
-                if (aid) gm_heap_alloc_release(&heap->_alloc, aid);
+                if (aid) gm_heap_alloc_free(&heap->_alloc, aid);
                 vk->destroy_image(RDNA4R.dev, image, NULL);
                 return nil;
             }
+            _hpOff = (NSUInteger)off;
+            _hpSize = (NSUInteger)mr.size;
             _heapAllocId = aid;
             [heap rdna4TrackResource:self];
         } else {
-            int mt = rdna4_find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0u, 0u);
+            int mt = rdna4_find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             BOOL dedicated = prefersDedicated || requiresDedicated;
             BOOL acquired = (mt >= 0 && rdna4_mem_alloc((uint32_t)mt, mr, NO, dedicated, VK_NULL_HANDLE, image, &_mem) == VK_SUCCESS);
             if (!acquired && dedicated && !requiresDedicated) {
@@ -306,8 +332,84 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
             }
         }
         _img = image;
-        _view = rdna4_create_image_view(_img, plan.fmt->vk, gm_mtl_to_vk_view_type(_tt),
-                                        plan.fmt->viewAspect, 0u, (uint32_t)_mips, 0u, (uint32_t)_arr);
+        {
+            VkImageViewCreateInfo vci = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                .image = _img,
+                .viewType = gm_mtl_to_vk_view_type(_tt),
+                .format = plan.fmt->vk,
+                .subresourceRange = {
+                    .aspectMask = plan.fmt->viewAspect,
+                    .baseMipLevel = 0u,
+                    .levelCount = (uint32_t)(_mips ? _mips : 1u),
+                    .baseArrayLayer = 0u,
+                    .layerCount = (uint32_t)(_arr ? _arr : 1u),
+                },
+            };
+            (void)rdna4_create_image_view(&vci, plan.create.usage, plan.create.flags, plan.fmt, &_view);
+        }
+    }
+    return self;
+}
+
+- (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d heap:(RDNA4Heap *)heap
+               placementOffset:(NSUInteger)offset error:(NSError **)err {
+    self = [super init];
+    if (!self || !heap) return nil;
+    _dev = dev;
+    _tt = d.textureType;
+    _pf = d.pixelFormat;
+    _w = d.width ?: 1; _h = d.height ?: 1; _d = d.depth ?: 1;
+    _mips = d.mipmapLevelCount ?: 1;
+    _arr = d.arrayLength ?: 1;
+    if (_tt == MTLTextureTypeCube || _tt == MTLTextureTypeCubeArray) _arr *= 6;
+    _samples = d.sampleCount ?: 1;
+    _usage = d.usage;
+    _sm = d.storageMode;
+    _hpHeap = heap;
+    _resUid = rdna4_resource_uid(NULL);
+    _purgeState = GM_PURGEABLE_NON_VOLATILE;
+    _layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    _swizzlePacked = 0x05040302u;
+
+    RDNA4HeapImagePlan plan;
+    if (!rdna4_heap_image_plan_make(d, YES, &plan, err)) return nil;
+    if (!RDNA4R.ok || !RDNA4R.coreDev.vk.create_image || heap->_backing.mem == VK_NULL_HANDLE)
+        return nil;
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    VkImage image = VK_NULL_HANDLE;
+    if (vk->create_image(RDNA4R.dev, &plan.create, NULL, &image) != VK_SUCCESS) return nil;
+    VkMemoryRequirements mr;
+    rdna4_requirements2(VK_NULL_HANDLE, image, &mr, NULL, NULL, YES);
+    uint64_t align = mr.alignment ? (uint64_t)mr.alignment : 4096ull;
+    if ((offset & (align - 1ull)) != 0ull || offset > heap->_size || (uint64_t)mr.size > heap->_size - offset) {
+        vk->destroy_image(RDNA4R.dev, image, NULL);
+        return nil;
+    }
+    if (vk->bind_image_memory(RDNA4R.dev, image, heap->_backing.mem, (VkDeviceSize)offset) != VK_SUCCESS) {
+        vk->destroy_image(RDNA4R.dev, image, NULL);
+        return nil;
+    }
+    _hpOff = offset;
+    _hpSize = (NSUInteger)mr.size;
+    _heapAllocId = 0ull; /* Placement-bound at explicit offset. */
+    [heap rdna4TrackResource:self];
+    _img = image;
+    {
+        VkImageViewCreateInfo vci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = _img,
+            .viewType = gm_mtl_to_vk_view_type(_tt),
+            .format = plan.fmt->vk,
+            .subresourceRange = {
+                .aspectMask = plan.fmt->viewAspect,
+                .baseMipLevel = 0u,
+                .levelCount = (uint32_t)(_mips ? _mips : 1u),
+                .baseArrayLayer = 0u,
+                .layerCount = (uint32_t)(_arr ? _arr : 1u),
+            },
+        };
+        (void)rdna4_create_image_view(&vci, plan.create.usage, plan.create.flags, plan.fmt, &_view);
     }
     return self;
 }
@@ -380,7 +482,7 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
     v->_parentTex = self;
     v->_parentLevel = levelRange.location;
     v->_parentSlice = sliceRange.location;
-    v->_resUid = rdna4_resource_uid();
+    v->_resUid = rdna4_resource_uid(NULL);
     v->_swizzlePacked = ((uint32_t)swizzle.red) | ((uint32_t)swizzle.green << 8) |
                         ((uint32_t)swizzle.blue << 16) | ((uint32_t)swizzle.alpha << 24);
     if (RDNA4R.ok && RDNA4R.coreDev.vk.create_image_view) {
@@ -411,7 +513,7 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
             withBytes:(const void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow
         bytesPerImage:(NSUInteger)bytesPerImage {
-    if (!pixelBytes || _img == VK_NULL_HANDLE || !RDNA4R.ok || !rdna4_region_ok(self, region, level, slice))
+    if (!pixelBytes || _img == VK_NULL_HANDLE || !RDNA4R.ok || !rdna4_region_ok(self, region, level, slice, "replaceRegion"))
         return;
     const RDNA4Fmt *f = rdna4_fmt(_pf);
     if (!f) return;
@@ -423,7 +525,7 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
                                                    options:MTLResourceStorageModeShared
                                                      bytes:pixelBytes noCopy:NO readOnly:NO heap:nil];
     if (!stg || stg->_buf == VK_NULL_HANDLE) return;
-    rdna4_oneshot(^(VkCommandBuffer cmd) {
+    (void)rdna4_oneshot(NULL, ^(VkCommandBuffer cmd) {
         rdna4_tex_to(cmd, self, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkBufferImageCopy bic = {
             .bufferOffset = 0u,
@@ -443,7 +545,7 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
                                                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &bic);
         }
         rdna4_tex_to(cmd, self, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    });
+    }, NULL);
 }
 
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level
@@ -455,7 +557,7 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
 - (void)getBytes:(void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow
    bytesPerImage:(NSUInteger)bytesPerImage fromRegion:(MTLRegion)region
      mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
-    if (!pixelBytes || _img == VK_NULL_HANDLE || !RDNA4R.ok || !rdna4_region_ok(self, region, level, slice))
+    if (!pixelBytes || _img == VK_NULL_HANDLE || !RDNA4R.ok || !rdna4_region_ok(self, region, level, slice, "getBytes"))
         return;
     const RDNA4Fmt *f = rdna4_fmt(_pf);
     if (!f) return;
@@ -467,7 +569,7 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
                                                    options:MTLResourceStorageModeShared
                                                      bytes:NULL noCopy:NO readOnly:NO heap:nil];
     if (!stg || stg->_buf == VK_NULL_HANDLE || !stg->_ptr) return;
-    BOOL ok = rdna4_oneshot(^(VkCommandBuffer cmd) {
+    BOOL ok = rdna4_oneshot(NULL, ^(VkCommandBuffer cmd) {
         VkImageLayout prev = _layout;
         rdna4_tex_to(cmd, self, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkBufferImageCopy bic = {
@@ -491,7 +593,7 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
         if (prev != VK_IMAGE_LAYOUT_UNDEFINED && prev != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
             rdna4_tex_to(cmd, self, prev);
         }
-    });
+    }, NULL);
     if (ok) memcpy(pixelBytes, stg->_ptr, total);
 }
 
@@ -512,8 +614,8 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
             RDNA4R.coreDev.vk.destroy_image(RDNA4R.dev, _img, NULL);
         }
         if (_hpHeap && _heapAllocId) {
-            gm_heap_alloc_release(&_hpHeap->_alloc, _heapAllocId);
-        } else if (_mem.mem != VK_NULL_HANDLE) {
+            gm_heap_alloc_free(&_hpHeap->_alloc, _heapAllocId);
+        } else if (!_hpHeap && _mem.mem != VK_NULL_HANDLE) {
             rdna4_mem_free(&_mem);
         }
     }

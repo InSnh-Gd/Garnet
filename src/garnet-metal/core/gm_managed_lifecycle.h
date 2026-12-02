@@ -72,6 +72,9 @@ typedef struct gm_managed_buf {
     _Atomic bool             bda_pinned;
     _Atomic uint32_t         backing_gen;
     _Atomic uint32_t         gpu_touches;
+    _Atomic uint32_t         touches_since_modify;
+    _Atomic uint32_t         write_then_sync_count;
+    bool                     write_then_sync_demoted;
     _Atomic uint64_t         last_use_serial;
     _Atomic uint64_t         last_use_ns;
     uint64_t                 last_demote_ns;
@@ -152,6 +155,8 @@ VkResult gm_managed_promote_vram(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf, u
 VkResult gm_managed_demote_to_gtt(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
                                   uint64_t retire_serial, uint64_t now_ns,
                                   gm_managed_sync_copy_fn sync_fn, void *sync_ctx);
+bool     gm_managed_note_write_then_sync(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
+                                         uint64_t retire_serial, uint64_t now_ns);
 
 /* 85%/70% hysteresis idle VRAM shadow-demotion sweep (two-pass LRU oldest-first). */
 uint32_t gm_managed_sweep_demote(gm_managed_mgr_t *mgr,

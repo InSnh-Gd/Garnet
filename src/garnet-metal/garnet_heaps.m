@@ -33,8 +33,8 @@
 @implementation RDNA4Heap
 
 + (void)load {
-    Protocol *protos[] = { @protocol(MTLHeap) };
-    rdna4_add_protocols(self, protos, 1u);
+    const char *n[] = { "MTLHeap" };
+    rdna4_add_protocols(self, n, 1u, "RDNA4Heap");
 }
 
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLHeapDescriptor *)desc {
@@ -54,16 +54,16 @@
 
     /* Allocate Vulkan backing memory: Private -> DEVICE_LOCAL VRAM, Shared/Managed -> cached GTT. */
     if (RDNA4R.ok && _size > 0) {
-        gm_heap_placement_t plan = gm_heap_plan_memory(&RDNA4R.coreDev, (uint32_t)_type, (uint32_t)_sm);
+        gm_heap_placement_t plan = gm_heap_plan_placement(&RDNA4R.coreDev, (uint32_t)_sm,
+                                                          (uint32_t)_type, (uint64_t)_size);
         _placement = plan;
-        int mt = rdna4_find_mem(~0u, plan.required_props, plan.preferred_props, plan.avoid_props);
-        if (mt >= 0) {
+        if (plan.valid && plan.mem_type >= 0) {
             VkMemoryRequirements mr = {
-                .size = (VkDeviceSize)_size,
+                .size = (VkDeviceSize)(plan.rounded_size ? plan.rounded_size : (uint64_t)_size),
                 .alignment = 4096u,
-                .memoryTypeBits = 1u << (uint32_t)mt,
+                .memoryTypeBits = 1u << (uint32_t)plan.mem_type,
             };
-            (void)rdna4_mem_alloc((uint32_t)mt, mr, plan.host_map ? YES : NO,
+            (void)rdna4_mem_alloc((uint32_t)plan.mem_type, mr, plan.host_visible ? YES : NO,
                                   YES, VK_NULL_HANDLE, VK_NULL_HANDLE, &_backing);
             _hb->_mem = _backing;
         }
@@ -136,8 +136,10 @@
 
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
                               offset:(NSUInteger)offset {
-    if (_type != MTLHeapTypePlacement || offset + length > _size) return nil;
-    return [self newBufferWithLength:length options:options];
+    if (_type != MTLHeapTypePlacement || offset > _size || length > _size - offset) return nil;
+    MTLResourceOptions eff = (options & ~0xf0u) | (_sm << 4);
+    return (id<MTLBuffer>)[[RDNA4Buffer alloc] initWithDevice:_dev length:length options:eff
+                                                         heap:self placementOffset:offset];
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
@@ -148,9 +150,11 @@
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset {
-    (void)offset;
-    if (_type != MTLHeapTypePlacement) return nil;
-    return [self newTextureWithDescriptor:desc];
+    if (_type != MTLHeapTypePlacement || !desc || offset >= _size) return nil;
+    MTLTextureDescriptor *copy = [desc copy];
+    copy.storageMode = (MTLStorageMode)_sm;
+    return (id<MTLTexture>)[[RDNA4Texture alloc] initWithDevice:_dev descriptor:copy heap:self
+                                                placementOffset:offset error:NULL];
 }
 
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)d {
@@ -160,11 +164,12 @@
     if (!rdna4_heap_image_plan_make(d, YES, &plan, &error))
         return (MTLSizeAndAlign){ 0, 1 };
     VkImage image = VK_NULL_HANDLE;
-    if (vkCreateImage(RDNA4R.dev, &plan.create, NULL, &image) != VK_SUCCESS)
+    if (!RDNA4R.coreDev.vk.create_image ||
+        RDNA4R.coreDev.vk.create_image(RDNA4R.dev, &plan.create, NULL, &image) != VK_SUCCESS)
         return (MTLSizeAndAlign){ 0, 1 };
     VkMemoryRequirements mr;
     rdna4_requirements2(VK_NULL_HANDLE, image, &mr, NULL, NULL, YES);
-    vkDestroyImage(RDNA4R.dev, image, NULL);
+    if (RDNA4R.coreDev.vk.destroy_image) RDNA4R.coreDev.vk.destroy_image(RDNA4R.dev, image, NULL);
     uint64_t sz = 0, al = 0;
     if (!rdna4ha_query_extent(mr.size, mr.alignment, RDNA4R.lim.bufferImageGranularity,
                               0, 1ull, &sz, &al))

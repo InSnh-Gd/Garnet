@@ -173,8 +173,8 @@ static BOOL rdna4gl_surface_set_shape(uint64_t conn, const void *region, size_t 
 @implementation GarnetDevice
 
 + (void)load {
-    Protocol *protos[] = { @protocol(MTLDevice) };
-    rdna4_add_protocols(self, protos, 1u);
+    const char *n[] = { "MTLDevice" };
+    rdna4_add_protocols(self, n, 1u, "GarnetDevice");
 }
 
 + (instancetype)sharedGarnetDevice {
@@ -191,7 +191,7 @@ static BOOL rdna4gl_surface_set_shape(uint64_t conn, const void *region, size_t 
     if (self && !rdna4_is_ws()) rdna4_gl_surfaces_install();
     if (!self) return nil;
     _ws = rdna4_is_ws();
-    _gpuReady = rdna4_radv_open();
+    _gpuReady = rdna4_radv_open(NULL);
     _caps = rdna4_device_caps();
     _name = [NSString stringWithUTF8String:_caps.name];
     pthread_mutex_init(&_mslMu, NULL);
@@ -255,7 +255,7 @@ static BOOL rdna4gl_surface_set_shape(uint64_t conn, const void *region, size_t 
 
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
     gm_proc_class_t pc = _ws ? GM_PROC_WS : GM_PROC_OTHER;
-    return gm_gate_supports_family(pc, (uint32_t)gpuFamily, garnet_getenv("GARNET_METAL4")) ? YES : NO;
+    return gm_gate_supports_family(pc, (uint32_t)gpuFamily, garnet_getenv("GARNET_METAL4", NULL)) ? YES : NO;
 }
 
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet {
@@ -278,23 +278,20 @@ static BOOL rdna4gl_surface_set_shape(uint64_t conn, const void *region, size_t 
 }
 
 - (NSArray<id<MTLCounterSet>> *)counterSets {
-    return rdna4_device_counter_sets(self);
+    return rdna4_device_counter_sets();
 }
 
 - (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint {
-    return rdna4_device_supports_counter_sampling(self, (NSUInteger)samplingPoint);
+    return rdna4_device_supports_counter_sampling(samplingPoint);
 }
 
 - (id<MTLCounterSampleBuffer>)newCounterSampleBufferWithDescriptor:(MTLCounterSampleBufferDescriptor *)descriptor
                                                              error:(NSError **)error {
-    return (id<MTLCounterSampleBuffer>)rdna4_device_new_counter_sample_buffer(self, descriptor, error);
+    return rdna4_device_new_counter_sample_buffer(self, descriptor, error);
 }
 
 - (void)sampleTimestamps:(MTLTimestamp *)cpuTimestamp gpuTimestamp:(MTLTimestamp *)gpuTimestamp {
-    uint64_t cpu = 0, gpu = 0;
-    rdna4_device_sample_timestamps(self, &cpu, &gpu);
-    if (cpuTimestamp) *cpuTimestamp = cpu;
-    if (gpuTimestamp) *gpuTimestamp = gpu;
+    rdna4_device_sample_timestamps(cpuTimestamp, gpuTimestamp);
 }
 
 - (id)newGLDrawable {
@@ -303,7 +300,7 @@ static BOOL rdna4gl_surface_set_shape(uint64_t conn, const void *region, size_t 
 
 /* ---- Command Queues ---- */
 - (id<MTLCommandQueue>)newCommandQueue {
-    rdna4_radv_open();
+    rdna4_radv_open(NULL);
     return (id<MTLCommandQueue>)[[RDNA4CommandQueue alloc] initWithDevice:self];
 }
 
@@ -314,13 +311,13 @@ static BOOL rdna4gl_surface_set_shape(uint64_t conn, const void *region, size_t 
 
 /* ---- Buffers & Textures ---- */
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opts {
-    rdna4_radv_open();
+    rdna4_radv_open(NULL);
     return (id<MTLBuffer>)[[RDNA4Buffer alloc] initWithDevice:self length:len options:opts
                                                         bytes:NULL noCopy:NO readOnly:NO heap:nil];
 }
 
 - (id<MTLBuffer>)newBufferWithBytes:(const void *)ptr length:(NSUInteger)len options:(MTLResourceOptions)opts {
-    rdna4_radv_open();
+    rdna4_radv_open(NULL);
     return (id<MTLBuffer>)[[RDNA4Buffer alloc] initWithDevice:self length:len options:opts
                                                         bytes:ptr noCopy:NO readOnly:NO heap:nil];
 }
@@ -328,7 +325,7 @@ static BOOL rdna4gl_surface_set_shape(uint64_t conn, const void *region, size_t 
 - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)ptr length:(NSUInteger)len
                                   options:(MTLResourceOptions)opts
                               deallocator:(void (^)(void *pointer, NSUInteger length))deallocator {
-    rdna4_radv_open();
+    rdna4_radv_open(NULL);
     RDNA4Buffer *b = [[RDNA4Buffer alloc] initWithDevice:self length:len options:opts
                                                    bytes:ptr noCopy:YES readOnly:NO heap:nil];
     if (b && deallocator) b->_deallocator = [deallocator copy];
@@ -336,21 +333,21 @@ static BOOL rdna4gl_surface_set_shape(uint64_t conn, const void *region, size_t 
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
-    rdna4_radv_open();
+    rdna4_radv_open(NULL);
     return (id<MTLTexture>)[[RDNA4Texture alloc] initWithDevice:self descriptor:desc heap:nil error:NULL];
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
                                  iosurface:(IOSurfaceRef)iosurface
                                      plane:(NSUInteger)plane {
-    rdna4_radv_open();
+    rdna4_radv_open(NULL);
     return (id<MTLTexture>)[[RDNA4Texture alloc] initWithDevice:self descriptor:desc
                                                       iosurface:iosurface plane:plane];
 }
 
 /* ---- Heaps & Size/Align Queries ---- */
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)desc {
-    rdna4_radv_open();
+    rdna4_radv_open(NULL);
     return (id<MTLHeap>)[[RDNA4Heap alloc] initWithDevice:self descriptor:desc];
 }
 
@@ -364,18 +361,19 @@ static BOOL rdna4gl_surface_set_shape(uint64_t conn, const void *region, size_t 
 }
 
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)d {
-    rdna4_radv_open();
+    rdna4_radv_open(NULL);
     if (!RDNA4R.ok) return (MTLSizeAndAlign){ 0, 1 };
     NSError *error = nil;
     RDNA4HeapImagePlan plan;
     if (!rdna4_heap_image_plan_make(d, YES, &plan, &error))
         return (MTLSizeAndAlign){ 0, 1 };
     VkImage image = VK_NULL_HANDLE;
-    if (vkCreateImage(RDNA4R.dev, &plan.create, NULL, &image) != VK_SUCCESS)
+    PFN_vkCreateImage vkCreateImage = RDNA4R.coreDev.vk.create_image;
+    if (!vkCreateImage || vkCreateImage(RDNA4R.dev, &plan.create, NULL, &image) != VK_SUCCESS)
         return (MTLSizeAndAlign){ 0, 1 };
     VkMemoryRequirements mr;
     rdna4_requirements2(VK_NULL_HANDLE, image, &mr, NULL, NULL, YES);
-    vkDestroyImage(RDNA4R.dev, image, NULL);
+    if (RDNA4R.coreDev.vk.destroy_image) RDNA4R.coreDev.vk.destroy_image(RDNA4R.dev, image, NULL);
     uint64_t sz = 0, al = 0;
     if (!rdna4ha_query_extent(mr.size, mr.alignment, RDNA4R.lim.bufferImageGranularity,
                               0, 1ull, &sz, &al))
@@ -395,7 +393,7 @@ static BOOL rdna4gl_surface_set_shape(uint64_t conn, const void *region, size_t 
 
 /* ---- States, Sync, & Residency ---- */
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)desc {
-    rdna4_radv_open();
+    rdna4_radv_open(NULL);
     return (id<MTLSamplerState>)[[RDNA4SamplerState alloc] initWithDevice:self descriptor:desc];
 }
 
@@ -430,7 +428,7 @@ static BOOL rdna4gl_surface_set_shape(uint64_t conn, const void *region, size_t 
 
 /* ---- Pipelines ---- */
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)err {
-    rdna4_radv_open();
+    rdna4_radv_open(NULL);
     return (id<MTLRenderPipelineState>)[[RDNA4RenderPipelineState alloc] initWithDevice:self descriptor:d noFallback:NO error:err];
 }
 
@@ -486,8 +484,9 @@ static BOOL rdna4gl_surface_set_shape(uint64_t conn, const void *region, size_t 
                                                           reflection:(MTLAutoreleasedComputePipelineReflection *)refl
                                                                error:(NSError **)err {
     (void)options; (void)refl;
-    rdna4_radv_open();
-    return rdna4_compute_pso_cache_get(self, d, err);
+    rdna4_radv_open(NULL);
+    return (id<MTLComputePipelineState>)[[RDNA4ComputePipelineState alloc]
+                                         initWithDevice:self descriptor:d options:(NSUInteger)options error:err];
 }
 
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)fn

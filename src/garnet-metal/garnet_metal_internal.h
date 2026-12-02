@@ -312,45 +312,65 @@ GARNET_INTERNAL_EXTERN RDNA4PoolFacade RDNA4PB;
 GARNET_INTERNAL_EXTERN _Atomic uint64_t rdna4_alloc_total;
 GARNET_INTERNAL_EXTERN _Atomic uint64_t rdna4_vram_alloc_total;
 GARNET_INTERNAL_EXTERN _Atomic int      rdna4_submit_fault;
+GARNET_INTERNAL_EXTERN PFN_vkCmdSetSampleLocationsEXT rdna4_vkCmdSetSampleLocationsEXT;
+GARNET_INTERNAL_EXTERN struct rdna4t1_global T1;
 
 /* Core runtime helpers (GARNET_INTERNAL_EXTERN). */
-GARNET_INTERNAL_EXTERN const char *garnet_getenv(const char *name);
+GARNET_INTERNAL_EXTERN const char *garnet_getenv(const char *primary, const char *fallback);
 GARNET_INTERNAL_EXTERN BOOL rdna4_is_ws(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4_allow(void);
 GARNET_INTERNAL_EXTERN rdna4dc_caps rdna4_device_caps(void);
 GARNET_INTERNAL_EXTERN rdna4dc_metal3_caps rdna4_metal3_caps(void);
-GARNET_INTERNAL_EXTERN BOOL rdna4_radv_open(void);
-GARNET_INTERNAL_EXTERN void rdna4_quarantine(VkResult fault);
+GARNET_INTERNAL_EXTERN BOOL rdna4_radv_open(NSError **err);
+GARNET_INTERNAL_EXTERN void rdna4_quarantine(id obj, VkResult fault);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_now(void);
-GARNET_INTERNAL_EXTERN uint64_t rdna4_resource_uid(void);
+GARNET_INTERNAL_EXTERN uint64_t rdna4_resource_uid(_Atomic uint64_t *slot);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_managed_any_dirty_count(void);
 GARNET_INTERNAL_EXTERN void rdna4_verbose_log(const char *fmt, ...);
-GARNET_INTERNAL_EXTERN int  rdna4_find_mem(uint32_t bits, VkMemoryPropertyFlags req,
-                                          VkMemoryPropertyFlags pref, VkMemoryPropertyFlags avoid);
+GARNET_INTERNAL_EXTERN int  rdna4_find_mem(uint32_t bits, VkMemoryPropertyFlags req);
 GARNET_INTERNAL_EXTERN void rdna4_requirements2(VkBuffer buf, VkImage img,
                                                 VkMemoryRequirements *mrOut,
                                                 BOOL *prefersDed, BOOL *requiresDed,
                                                 BOOL isImage);
-GARNET_INTERNAL_EXTERN VkDeviceAddress rdna4_vkGetBufferAddress(VkBuffer buf);
-GARNET_INTERNAL_EXTERN BOOL rdna4_oneshot(void (^block)(VkCommandBuffer cmd));
+GARNET_INTERNAL_EXTERN VkDeviceAddress rdna4_vkGetBufferAddress(VkDevice dev,
+                                                                const VkBufferDeviceAddressInfo *info);
+GARNET_INTERNAL_EXTERN BOOL rdna4_oneshot(NSError **err, void (^block)(VkCommandBuffer cmd), BOOL *unresolved);
 GARNET_INTERNAL_EXTERN void rdna4_full_barrier(VkCommandBuffer cmd);
 GARNET_INTERNAL_EXTERN void rdna4_host_visibility_barrier(VkCommandBuffer cmd);
 GARNET_INTERNAL_EXTERN void rdna4_qlock(void);
 GARNET_INTERNAL_EXTERN void rdna4_qunlock(void);
 GARNET_INTERNAL_EXTERN void rdna4_compute_qlock(void);
 GARNET_INTERNAL_EXTERN void rdna4_compute_qunlock(void);
-GARNET_INTERNAL_EXTERN void *rdna4_gipa(const char *name);
+GARNET_INTERNAL_EXTERN PFN_vkVoidFunction rdna4_gipa(VkInstance inst, const char *name);
 GARNET_INTERNAL_EXTERN void rdna4_pc_maybe_save_after_compile(uint64_t elapsedNs, const char *reason);
 GARNET_INTERNAL_EXTERN void rdna4_pc_save(const char *reason);
 GARNET_INTERNAL_EXTERN void rdna4_dp_prewarm(unsigned depth);
 GARNET_INTERNAL_EXTERN void rdna4_schedule_kick(void);
 GARNET_INTERNAL_EXTERN void rdna4_note_gfx_or_rt_encoded(void);
-GARNET_INTERNAL_EXTERN void rdna4_sha256hex(const void *data, size_t len, char out[65]);
+GARNET_INTERNAL_EXTERN NSString *rdna4_sha256hex(NSData *data);
 GARNET_INTERNAL_EXTERN const RDNA4Fmt *rdna4_fmt(NSUInteger pf);
-GARNET_INTERNAL_EXTERN BOOL rdna4_fmt_ds(NSUInteger pf);
-GARNET_INTERNAL_EXTERN VkFormatFeatureFlags rdna4_fmt_feats(VkFormat fmt, BOOL linear);
+GARNET_INTERNAL_EXTERN const RDNA4Fmt *rdna4_fmt_ds(NSUInteger pf);
+GARNET_INTERNAL_EXTERN VkFormatFeatureFlags rdna4_fmt_feats(const RDNA4Fmt *f);
 GARNET_INTERNAL_EXTERN VkPrimitiveTopology rdna4_topo(NSUInteger mtlPrim);
 GARNET_INTERNAL_EXTERN uint32_t rdna4_ms_mask(void);
+
+static inline int rdna4pc_over_cap(size_t bytes, size_t cap) {
+    return (cap > 0u && bytes > cap) ? 1 : 0;
+}
+
+static inline void rdna4pc_derive_key_v3(uint32_t vendor_id, uint32_t device_id,
+                                         const uint8_t *uuid, size_t uuid_len,
+                                         char *out, size_t out_cap) {
+    if (!out || out_cap < 65u) return;
+    gm_sha256_ctx_t ctx;
+    gm_sha256_init(&ctx);
+    gm_sha256_update(&ctx, &vendor_id, sizeof(vendor_id));
+    gm_sha256_update(&ctx, &device_id, sizeof(device_id));
+    if (uuid && uuid_len) gm_sha256_update(&ctx, uuid, uuid_len);
+    uint8_t dig[32];
+    gm_sha256_final(&ctx, dig);
+    gm_hex_encode(dig, 32u, out);
+}
 
 #ifdef __OBJC__
 @class GarnetDevice;
@@ -377,36 +397,46 @@ GARNET_INTERNAL_EXTERN uint32_t rdna4_ms_mask(void);
 @class RDNA4LinkCtx;
 
 GARNET_INTERNAL_EXTERN NSError *rdna4_err(NSInteger code, NSString *msg);
-GARNET_INTERNAL_EXTERN void rdna4_add_protocols(Class cls, Protocol * const *protos, size_t count);
+GARNET_INTERNAL_EXTERN void rdna4_add_protocols(Class cls, const char * const *names, size_t count, const char *tag);
 GARNET_INTERNAL_EXTERN NSString *rdna4_fn_sha(id<MTLFunction> fn);
 GARNET_INTERNAL_EXTERN NSData *rdna4_fn_bitcode_data(id<MTLFunction> fn);
-GARNET_INTERNAL_EXTERN NSNumber *rdna4_number_u64(uint64_t v);
+GARNET_INTERNAL_EXTERN BOOL rdna4_number_u64(CFTypeRef value, uint64_t *out);
 
 /* Resource & sync cross-TU helpers. */
-GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_mtl4_lookup_buffer(id dev, uint64_t gpuAddr, VkDeviceSize *outOff);
+GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_mtl4_lookup_buffer(id dev, uint64_t gpuAddr, uint64_t reqBytes, VkDeviceSize *outOff);
 GARNET_INTERNAL_EXTERN id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t reqBytes, VkDeviceSize *outOff);
-GARNET_INTERNAL_EXTERN RDNA4Texture *rdna4_v4_lookup_texture(uint64_t resId);
-GARNET_INTERNAL_EXTERN RDNA4SamplerState *rdna4_v4_lookup_sampler(uint64_t resId);
+GARNET_INTERNAL_EXTERN RDNA4Texture *rdna4_v4_lookup_texture(uint64_t resId, id dev);
+GARNET_INTERNAL_EXTERN RDNA4SamplerState *rdna4_v4_lookup_sampler(uint64_t resId, id dev);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN void rdna4_v4_texture_release(RDNA4Texture *tex);
-GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_register_sampler_state(RDNA4SamplerState *smp);
+GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_register_sampler_state(RDNA4SamplerState *smp, uint64_t token);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_sampler_storage_resource_id(RDNA4SamplerStorage *st);
-GARNET_INTERNAL_EXTERN void rdna4_v4_release_constexpr_sampler(uint64_t resId);
+GARNET_INTERNAL_EXTERN void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler samp);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_fence_take(RDNA4Fence *f);
-GARNET_INTERNAL_EXTERN void rdna4_fence_give(RDNA4Fence *f, uint64_t serial);
+GARNET_INTERNAL_EXTERN void rdna4_fence_give(VkFence f);
 GARNET_INTERNAL_EXTERN BOOL rdna4_fence_wait_serial(uint64_t serial, uint64_t timeoutNs);
 GARNET_INTERNAL_EXTERN BOOL rdna4_event_is_shared(id ev);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_event_value(id ev);
 GARNET_INTERNAL_EXTERN void rdna4_event_set_value(id ev, uint64_t val);
-GARNET_INTERNAL_EXTERN BOOL rdna4_event_failed(id ev);
-GARNET_INTERNAL_EXTERN void rdna4_event_fail_signals(id ev, NSError *err);
+GARNET_INTERNAL_EXTERN BOOL rdna4_event_failed(id ev, uint64_t val);
+GARNET_INTERNAL_EXTERN void rdna4_event_fail_signals(NSArray *unsignaled);
 GARNET_INTERNAL_EXTERN void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImageLayout layout);
 GARNET_INTERNAL_EXTERN void rdna4_tex_to_compute(VkCommandBuffer cmd, RDNA4Texture *tex, VkImageLayout layout);
-GARNET_INTERNAL_EXTERN VkImageView rdna4_create_image_view(VkImage img, VkFormat fmt, VkImageViewType vt,
-                                                           VkImageAspectFlags asp, uint32_t baseMip, uint32_t mips,
-                                                           uint32_t baseLayer, uint32_t layers);
-GARNET_INTERNAL_EXTERN void rdna4_destroy_sampler(VkSampler smp);
-GARNET_INTERNAL_EXTERN BOOL rdna4_region_ok(RDNA4Texture *tex, MTLRegion r, NSUInteger mip, NSUInteger slice);
+GARNET_INTERNAL_EXTERN VkImageLayout rdna4_use_layout(RDNA4Texture *tex, VkImageLayout wanted);
+GARNET_INTERNAL_EXTERN BOOL rdna4_is_identity_map(const VkComponentMapping *cm);
+GARNET_INTERNAL_EXTERN VkComponentMapping rdna4_view_map(const RDNA4Fmt *f, MTLTextureSwizzleChannels swz);
+GARNET_INTERNAL_EXTERN BOOL rdna4_ios_touch(RDNA4CommandBuffer *cb, RDNA4Texture *t,
+                                            BOOL inEnc, BOOL writable, void (^endPass)(void));
+GARNET_INTERNAL_EXTERN void rdna4_ios_usek(RDNA4CommandBuffer *cb, RDNA4Texture *t,
+                                           BOOL inEnc, BOOL writable, uint32_t workBits);
+GARNET_INTERNAL_EXTERN VkResult rdna4_create_image_view(const VkImageViewCreateInfo *ci,
+                                                        VkImageUsageFlags usage,
+                                                        VkImageCreateFlags flags,
+                                                        const RDNA4Fmt *fmt,
+                                                        VkImageView *out);
+GARNET_INTERNAL_EXTERN void rdna4_destroy_sampler(VkSampler smp, const VkAllocationCallbacks *alloc);
+GARNET_INTERNAL_EXTERN BOOL rdna4_region_ok(RDNA4Texture *tex, MTLRegion r, NSUInteger mip,
+                                            NSUInteger slice, const char *op);
 GARNET_INTERNAL_EXTERN void rdna4_argument_note_dirty_range(id buffer, NSRange range);
 
 typedef struct {
@@ -419,29 +449,36 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, 
 /* Shader translation cross-TU helpers (implemented in garnet_shaders.m). */
 GARNET_INTERNAL_EXTERN BOOL rdna4x_active(void);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_device_profile(void);
-GARNET_INTERNAL_EXTERN NSString *rdna4x_v4_profile_fingerprint(void);
+GARNET_INTERNAL_EXTERN BOOL rdna4x_v4_profile_fingerprint(uint8_t out32[32]);
 GARNET_INTERNAL_EXTERN NSString *rdna4x_v4_user_dir(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_v4_ensure_xlib(NSError **err);
-GARNET_INTERNAL_EXTERN BOOL rdna4x_run_on_worker_stack(void (^work)(void));
-GARNET_INTERNAL_EXTERN BOOL rdna4x_translate_fn_with_error(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
-                                                           NSData **spvOut, NSDictionary **metaOut,
-                                                           NSError **err);
-GARNET_INTERNAL_EXTERN BOOL rdna4x_v4_translate_render_pair(id<MTLFunction> vs, id<MTLFunction> fs,
-                                                            RDNA4LinkCtx *vctx, RDNA4LinkCtx *fctx,
-                                                            NSData **vsSpv, NSDictionary **vsMeta,
-                                                            NSData **fsSpv, NSDictionary **fsMeta,
+GARNET_INTERNAL_EXTERN int rdna4x_run_on_worker_stack(void *(*fn)(void *), void *arg);
+GARNET_INTERNAL_EXTERN BOOL rdna4x_translate_fn_with_error(id<MTLFunction> fn, const char *role,
+                                                           uint64_t deadlineNs, NSError **err);
+GARNET_INTERNAL_EXTERN BOOL rdna4x_v4_translate_render_pair(id descriptor,
+                                                            NSData **vsSpv, NSData **fsSpv,
+                                                            NSData **vsMetaData, NSData **fsMetaData,
                                                             NSError **err);
-GARNET_INTERNAL_EXTERN RDNA4LinkCtx *rdna4x_linkage_compute(id desc, id<MTLFunction> fn);
-GARNET_INTERNAL_EXTERN RDNA4LinkCtx *rdna4x_linkage_render(id desc, id<MTLFunction> fn, BOOL isFrag);
-GARNET_INTERNAL_EXTERN BOOL rdna4x_v4_find_stage(NSData *spv, NSDictionary *meta, uint32_t stage,
-                                                 rdna4x_v4_bind_plan_t *outPlan);
-GARNET_INTERNAL_EXTERN void rdna4x_v4_fill_mlas_create_flags2(VkPipelineCreateFlags2CreateInfo *out,
-                                                              uint64_t baseFlags, BOOL allowMlas);
+GARNET_INTERNAL_EXTERN void rdna4x_linkage_compute(id desc);
+GARNET_INTERNAL_EXTERN void rdna4x_linkage_render(id desc);
+GARNET_INTERNAL_EXTERN void rdna4_lk_install(uint32_t stage, RDNA4LinkCtx *ctx);
+GARNET_INTERNAL_EXTERN RDNA4LinkCtx *rdna4_lk_for(id<MTLFunction> fn);
+GARNET_INTERNAL_EXTERN NSError *rdna4_lk_error(id<MTLFunction> fn);
+static inline void rdna4_lk_scope_cleanup(int *unused) {
+    (void)unused;
+    rdna4_lk_install(0u, nil);
+    rdna4_lk_install(1u, nil);
+    rdna4_lk_install(2u, nil);
+}
+#define RDNA4_LK_SCOPE __attribute__((cleanup(rdna4_lk_scope_cleanup))) int _rdna4_lk_guard = 0
+GARNET_INTERNAL_EXTERN NSData *rdna4_function_reflection_data(id<MTLFunction> fn);
+GARNET_INTERNAL_EXTERN void rdna4_present_iosurface(IOSurfaceRef surf, uint64_t presentSerial);
 GARNET_INTERNAL_EXTERN id rdna4x_prop(id obj, const char *selName);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_bool_prop(id obj, const char *selName);
-GARNET_INTERNAL_EXTERN BOOL rdna4x_array_nonempty(id obj);
-GARNET_INTERNAL_EXTERN NSString *rdna4x_file_path(NSURL *url);
-GARNET_INTERNAL_EXTERN NSString *rdna4x_file_uuid(NSString *path);
+GARNET_INTERNAL_EXTERN BOOL rdna4x_array_nonempty(id obj, const char *key);
+GARNET_INTERNAL_EXTERN BOOL rdna4x_file_path(char *out, size_t cap, const char *dir,
+                                             const char *sha, const char *ext);
+GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[16]);
 
 /* Core ObjC Resource Interfaces (thin ABI shells over gm_* C11 state). */
 @interface RDNA4Buffer : _MTLResource {
@@ -456,18 +493,24 @@ GARNET_INTERNAL_EXTERN NSString *rdna4x_file_uuid(NSString *path);
     RDNA4Mem _mem;
     VkDeviceAddress _va;
     void *_ptr;
+    void *_origHostPtr;
     BOOL _hostReadOnly;
     BOOL _isImported;
     BOOL _hasManaged;
-    BOOL _aliasable;
     NSUInteger _heapOff;
     uint64_t _heapAllocId;
     void (^_deallocator)(void *pointer, NSUInteger length);
     gm_managed_buf_t _managed;
     RDNA4_RES_IVARS
 }
+- (instancetype)initWithDevice:(id)dev length:(NSUInteger)len options:(MTLResourceOptions)opts
+                         bytes:(const void *)bytes noCopy:(BOOL)noCopy readOnly:(BOOL)ro
+                          heap:(RDNA4Heap *)heap;
+- (instancetype)initWithDevice:(id)dev length:(NSUInteger)len options:(MTLResourceOptions)opts
+                          heap:(RDNA4Heap *)heap placementOffset:(NSUInteger)offset;
 - (id)device;
 - (NSUInteger)length;
+- (instancetype)initWithDevice:(id)dev length:(NSUInteger)len options:(MTLResourceOptions)opts error:(NSError **)err;
 - (void *)contents;
 - (uint64_t)gpuAddress;
 - (uint64_t)rdna4InternalGpuAddress;
@@ -498,7 +541,6 @@ GARNET_INTERNAL_EXTERN NSString *rdna4x_file_uuid(NSString *path);
     BOOL _iosLinear;
     BOOL _hostReadOnly;
     BOOL _isView;
-    BOOL _aliasable;
     BOOL _framebufferOnly;
     NSUInteger _parentLevel;
     NSUInteger _parentSlice;
@@ -513,6 +555,9 @@ GARNET_INTERNAL_EXTERN NSString *rdna4x_file_uuid(NSString *path);
     uint64_t _heapAllocId;
     RDNA4_RES_IVARS
 }
+- (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d heap:(RDNA4Heap *)heap error:(NSError **)err;
+- (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d heap:(RDNA4Heap *)heap
+               placementOffset:(NSUInteger)offset error:(NSError **)err;
 - (id)device;
 - (MTLTextureType)textureType;
 - (MTLPixelFormat)pixelFormat;

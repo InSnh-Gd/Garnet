@@ -68,7 +68,7 @@ GARNET_INTERNAL BOOL rdna4x_sandboxed(void) {
 }
 
 GARNET_INTERNAL NSString *rdna4x_xlib_path(void) {
-    const char *envPath = garnet_getenv("GARNET_XLATE_LIB");
+    const char *envPath = garnet_getenv("GARNET_XLATE_LIB", NULL);
     if (envPath && envPath[0]) return [NSString stringWithUTF8String:envPath];
     NSBundle *b = [NSBundle bundleForClass:GarnetDevice.class];
     NSString *p = [b.privateFrameworksPath stringByAppendingPathComponent:@GM_XLATE_V4_LIB_NAME];
@@ -124,10 +124,17 @@ GARNET_INTERNAL uint64_t rdna4_v4_rt_option_flags(id<MTLFunction> fn) {
     return opts;
 }
 
-GARNET_INTERNAL NSString *rdna4x_v4_profile_fingerprint(void) {
-    return [NSString stringWithFormat:@"%s-v%u-w%u-%016llx",
-            GM_XLATE_V4_KEY_TAG, RDNA4X_V4_ABI_VERSION, RDNA4X_V4_WMMA_VERSION,
-            (unsigned long long)rdna4_v4_device_profile()];
+GARNET_INTERNAL BOOL rdna4x_v4_profile_fingerprint(uint8_t out32[32]) {
+    if (!out32) return NO;
+    char buf[128];
+    int n = snprintf(buf, sizeof(buf), "%s-v%u-w%u-%016llx",
+                     GM_XLATE_V4_KEY_TAG, RDNA4X_V4_ABI_VERSION, RDNA4X_V4_WMMA_VERSION,
+                     (unsigned long long)rdna4_v4_device_profile());
+    gm_sha256_ctx_t ctx;
+    gm_sha256_init(&ctx);
+    gm_sha256_update(&ctx, buf, n > 0 ? (size_t)n : 0u);
+    gm_sha256_final(&ctx, out32);
+    return YES;
 }
 
 GARNET_INTERNAL NSString *rdna4x_v4_user_dir(void) {
@@ -135,35 +142,23 @@ GARNET_INTERNAL NSString *rdna4x_v4_user_dir(void) {
         return [NSString stringWithUTF8String:RDNA4R.cachePlan.xlate_dir];
     }
     char outDir[GM_XLATE_PATH_MAX];
+    uint8_t fpBytes[32];
     char fpSha[65];
-    NSString *fp = rdna4x_v4_profile_fingerprint();
-    gm_sha256_hex(fp.UTF8String, strlen(fp.UTF8String), fpSha);
+    (void)rdna4x_v4_profile_fingerprint(fpBytes);
+    gm_hex_encode(fpBytes, sizeof(fpBytes), fpSha);
     gm_xlate_select_disk_cache(getenv("TMPDIR") ?: "/tmp", "/tmp",
                                GM_XLATE_V4_CACHE_SUB, fpSha, outDir, sizeof(outDir));
     return [NSString stringWithUTF8String:outDir];
 }
 
-typedef struct {
-    void (^work)(void);
-} GMWorkerWorkCtx;
-
-static void gm_worker_trampoline(void *arg) {
-    GMWorkerWorkCtx *ctx = (GMWorkerWorkCtx *)arg;
-    @autoreleasepool {
-        if (ctx && ctx->work) ctx->work();
-    }
-}
-
-GARNET_INTERNAL BOOL rdna4x_run_on_worker_stack(void (^work)(void)) {
-    if (!work) return NO;
+GARNET_INTERNAL int rdna4x_run_on_worker_stack(void *(*fn)(void *), void *arg) {
+    if (!fn) return -1;
     if (RDNA4R.xlateCtx.pool_ready) {
-        GMWorkerWorkCtx ctx = { .work = work };
-        if (garnet_xlate_pool_run_sync(&RDNA4R.xlateCtx.pool, gm_worker_trampoline, &ctx) == 0) {
-            return YES;
-        }
+        (void)garnet_xlate_pool_run(&RDNA4R.xlateCtx.pool, fn, arg);
+        return 0;
     }
-    work();
-    return YES;
+    (void)fn(arg);
+    return 0;
 }
 
 GARNET_INTERNAL id rdna4x_prop(id obj, const char *selName) {
@@ -180,24 +175,36 @@ GARNET_INTERNAL BOOL rdna4x_bool_prop(id obj, const char *selName) {
     return ((BOOL (*)(id, SEL))objc_msgSend)(obj, s);
 }
 
-GARNET_INTERNAL BOOL rdna4x_array_nonempty(id obj) {
-    return [obj isKindOfClass:NSArray.class] && [(NSArray *)obj count] > 0;
+GARNET_INTERNAL BOOL rdna4x_array_nonempty(id obj, const char *key) {
+    if (!obj) return NO;
+    id arr = key ? rdna4x_prop(obj, key) : obj;
+    return [arr isKindOfClass:NSArray.class] && [(NSArray *)arr count] > 0;
 }
 
-GARNET_INTERNAL NSString *rdna4x_file_path(NSURL *url) {
-    return url.isFileURL ? url.path : nil;
+GARNET_INTERNAL BOOL rdna4x_file_path(char *out, size_t cap, const char *dir,
+                                      const char *sha, const char *ext) {
+    if (!out || cap < 8u || !dir || !dir[0] || !sha || !sha[0] || !ext) return NO;
+    int n = snprintf(out, cap, "%s/%s%s", dir, sha, ext);
+    return (n > 0 && (size_t)n < cap) ? YES : NO;
 }
 
-GARNET_INTERNAL NSString *rdna4x_file_uuid(NSString *path) {
-    if (!path.length) return @"";
-    char hex[65];
-    NSData *d = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:NULL];
+GARNET_INTERNAL BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[16]) {
+    if (!uuidOut) return NO;
+    memset(uuidOut, 0, 16u);
+    if (!path || !path[0]) return NO;
+    uint8_t dig[32];
+    gm_sha256_ctx_t ctx;
+    gm_sha256_init(&ctx);
+    NSData *d = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:path]
+                                       options:NSDataReadingMappedIfSafe error:NULL];
     if (d.length) {
-        gm_sha256_hex(d.bytes, d.length, hex);
+        gm_sha256_update(&ctx, d.bytes, d.length);
     } else {
-        gm_sha256_hex(path.UTF8String, strlen(path.UTF8String), hex);
+        gm_sha256_update(&ctx, path, strlen(path));
     }
-    return [NSString stringWithUTF8String:hex];
+    gm_sha256_final(&ctx, dig);
+    memcpy(uuidOut, dig, 16u);
+    return YES;
 }
 
 GARNET_INTERNAL NSData *rdna4_fn_bitcode_data(id<MTLFunction> fn) {
@@ -265,9 +272,34 @@ GARNET_INTERNAL BOOL rdna4x_parse_vft_from_meta(NSDictionary *meta, rdna4vft_ref
     return rdna4vft_parse_reflection_json((const char *)json.bytes, json.length, outVft) == 0;
 }
 
+typedef struct {
+    const rdna4x_v4_xlib *xl;
+    const char *cacheDir;
+    const char *sha;
+    const uint8_t *air;
+    size_t airLen;
+    const char *entry;
+    const rdna4x_v4_linked_t *linked;
+    size_t nlinked;
+    const rdna4x_v4_device_profile_t *prof;
+    const rdna4x_v4_compile_options_t *copts;
+    char ebuf[256];
+    int rc;
+} GMXlateStageJob;
+
+static void *gm_xlate_stage_job_fn(void *arg) {
+    GMXlateStageJob *j = (GMXlateStageJob *)arg;
+    j->rc = rdna4x_v4_translate_stage_to_cache(j->xl, j->cacheDir, &RDNA4R.xlateCtx.memcache,
+                                               j->sha, j->air, j->airLen, j->entry,
+                                               j->linked, j->nlinked, j->prof, j->copts,
+                                               j->ebuf, sizeof(j->ebuf));
+    return NULL;
+}
+
 static BOOL rdna4x_v4_translate_worker(NSData *air, NSString *entry, NSString *sha,
                                        NSArray<NSDictionary *> *linkedMods,
-                                       uint32_t optFlags, NSData **spvOut, NSDictionary **metaOut,
+                                       uint32_t optFlags, NSData **spvOut,
+                                       NSData **metaDataOut, NSDictionary **metaOut,
                                        NSError **err) {
     if (!air.length || !entry.length) return NO;
     if (!rdna4x_v4_ensure_xlib(err)) return NO;
@@ -315,24 +347,29 @@ static BOOL rdna4x_v4_translate_worker(NSData *air, NSString *entry, NSString *s
     copts.flags = optFlags;
 
     NSString *cacheDir = rdna4x_v4_user_dir();
-    __block int rc = -1;
-    __block char ebuf[256] = { 0 };
+    GMXlateStageJob job;
+    memset(&job, 0, sizeof(job));
+    job.xl = &g_xlib;
+    job.cacheDir = cacheDir.UTF8String;
+    job.sha = sha.UTF8String;
+    job.air = (const uint8_t *)air.bytes;
+    job.airLen = air.length;
+    job.entry = entry.UTF8String;
+    job.linked = linkedArr;
+    job.nlinked = linkedMods.count;
+    job.prof = &prof;
+    job.copts = &copts;
+    job.rc = -1;
 
-    rdna4x_run_on_worker_stack(^{
-        rc = rdna4x_v4_translate_stage_to_cache(&g_xlib, cacheDir.UTF8String, &RDNA4R.xlateCtx.memcache,
-                                                sha.UTF8String,
-                                                (const uint8_t *)air.bytes, air.length,
-                                                entry.UTF8String, linkedArr, linkedMods.count,
-                                                &prof, &copts, ebuf, sizeof(ebuf));
-    });
+    (void)rdna4x_run_on_worker_stack(gm_xlate_stage_job_fn, &job);
     free(linkedArr);
 
-    if (rc != 0) {
-        rdna4x_translation_error(err, [NSString stringWithUTF8String:ebuf[0] ? ebuf : "ABI v4 translation failed"]);
+    if (job.rc != 0) {
+        rdna4x_translation_error(err, [NSString stringWithUTF8String:job.ebuf[0] ? job.ebuf : "ABI v4 translation failed"]);
         return NO;
     }
 
-    NSData *spvData = rdna4_spv_lookup(sha, metaOut);
+    NSData *spvData = rdna4_spv_lookup_raw(sha, NULL, 0u, NULL, NULL, metaDataOut, metaOut);
     if (!spvData) {
         rdna4x_translation_error(err, @"ABI v4 translation output missing from cache");
         return NO;
@@ -342,38 +379,49 @@ static BOOL rdna4x_v4_translate_worker(NSData *air, NSString *entry, NSString *s
 }
 
 static BOOL gm_v4_translate_stage_cached(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
-                                         NSData **spvOut, NSDictionary **metaOut, NSError **err) {
+                                         NSData **spvOut, NSData **metaDataOut,
+                                         NSDictionary **metaOut, NSError **err) {
     if (lctx && lctx->linkageError) {
         if (err) *err = lctx->linkageError;
         return NO;
     }
     NSData *air = rdna4_fn_bitcode_data(fn);
     NSString *sha = (lctx && lctx->lsha.length) ? lctx->lsha : rdna4_fn_sha(fn);
-    NSData *cached = rdna4_spv_lookup(sha, metaOut);
+    NSData *cached = rdna4_spv_lookup_raw(sha, NULL, 0u, NULL, NULL, metaDataOut, metaOut);
     if (cached) {
         if (spvOut) *spvOut = cached;
         return YES;
     }
     uint32_t rtOpts = (uint32_t)rdna4_v4_rt_option_flags(fn);
     return rdna4x_v4_translate_worker(air, fn.name ?: @"", sha, lctx ? lctx->deps : nil,
-                                      rtOpts, spvOut, metaOut, err);
+                                      rtOpts, spvOut, metaDataOut, metaOut, err);
 }
 
 static BOOL rdna4x_v4_translate_stage_coalesced(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
-                                                NSData **spvOut, NSDictionary **metaOut, NSError **err) {
+                                                NSData **spvOut, NSData **metaDataOut,
+                                                NSDictionary **metaOut, NSError **err) {
     NSString *sha = (lctx && lctx->lsha.length) ? lctx->lsha : rdna4_fn_sha(fn);
-    garnet_xlate_inflight_res_t ir = garnet_xlate_inflight_enter(&RDNA4R.xlateCtx.inflight, sha.UTF8String);
-    if (ir == GARNET_XLATE_INFLIGHT_WAITED) {
-        NSData *cached = rdna4_spv_lookup(sha, metaOut);
+    char leaderErr[GARNET_XLATE_ERR_MAX] = { 0 };
+    uint32_t slot = UINT32_MAX;
+    int st = garnet_xlate_inflight_begin(&RDNA4R.xlateCtx.inflight, 'S', sha.UTF8String,
+                                         leaderErr, sizeof(leaderErr), &slot);
+    if (st == GARNET_XLATE_FOLLOWER_OK) {
+        NSData *cached = rdna4_spv_lookup_raw(sha, NULL, 0u, NULL, NULL, metaDataOut, metaOut);
         if (cached) {
             if (spvOut) *spvOut = cached;
             return YES;
         }
+    } else if (st == GARNET_XLATE_FOLLOWER_FAIL) {
+        rdna4x_translation_error(err, [NSString stringWithUTF8String:leaderErr[0] ? leaderErr : "coalesced translation failed"]);
+        return NO;
     }
-    BOOL ok = gm_v4_translate_stage_cached(fn, lctx, spvOut, metaOut, err);
-    if (ir == GARNET_XLATE_INFLIGHT_LEADER) {
-        garnet_xlate_inflight_leave(&RDNA4R.xlateCtx.inflight, sha.UTF8String);
+    NSError *localErr = nil;
+    BOOL ok = gm_v4_translate_stage_cached(fn, lctx, spvOut, metaDataOut, metaOut, &localErr);
+    if (st == GARNET_XLATE_LEADER) {
+        const char *em = (!ok && localErr.localizedDescription.length) ? localErr.localizedDescription.UTF8String : NULL;
+        garnet_xlate_inflight_finish(&RDNA4R.xlateCtx.inflight, slot, ok ? 1 : 0, em);
     }
+    if (!ok && err) *err = localErr;
     return ok;
 }
 
@@ -381,22 +429,30 @@ GARNET_INTERNAL BOOL rdna4x_translate_fn_with_samples_out(id<MTLFunction> fn, co
                                                           uint64_t deadlineNs, NSData **spvOut,
                                                           NSDictionary **metaOut, NSError **err) {
     (void)stageKind; (void)deadlineNs;
-    return rdna4x_v4_translate_stage_coalesced(fn, nil, spvOut, metaOut, err);
+    return rdna4x_v4_translate_stage_coalesced(fn, rdna4_lk_for(fn), spvOut, NULL, metaOut, err);
 }
 
-GARNET_INTERNAL BOOL rdna4x_translate_fn_with_error(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
-                                                    NSData **spvOut, NSDictionary **metaOut,
-                                                    NSError **err) {
-    return rdna4x_v4_translate_stage_coalesced(fn, lctx, spvOut, metaOut, err);
+GARNET_INTERNAL BOOL rdna4x_translate_fn_with_error(id<MTLFunction> fn, const char *role,
+                                                    uint64_t deadlineNs, NSError **err) {
+    (void)role; (void)deadlineNs;
+    return rdna4x_v4_translate_stage_coalesced(fn, rdna4_lk_for(fn), NULL, NULL, NULL, err);
 }
 
-GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id<MTLFunction> vs, id<MTLFunction> fs,
-                                                     RDNA4LinkCtx *vctx, RDNA4LinkCtx *fctx,
-                                                     NSData **vsSpv, NSDictionary **vsMeta,
-                                                     NSData **fsSpv, NSDictionary **fsMeta,
+GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id descriptor,
+                                                     NSData **vsSpv, NSData **fsSpv,
+                                                     NSData **vsMetaData, NSData **fsMetaData,
                                                      NSError **err) {
-    if (!rdna4x_v4_translate_stage_coalesced(vs, vctx, vsSpv, vsMeta, err)) return NO;
-    if (fs && !rdna4x_v4_translate_stage_coalesced(fs, fctx, fsSpv, fsMeta, err)) return NO;
+    if (!descriptor) return NO;
+    id<MTLFunction> vs = rdna4x_prop(descriptor, "vertexFunction");
+    id<MTLFunction> fs = rdna4x_prop(descriptor, "fragmentFunction");
+    if (!vs) {
+        if (err) *err = rdna4_err(41, @"render pipeline descriptor missing vertexFunction");
+        return NO;
+    }
+    if (!rdna4x_v4_translate_stage_coalesced(vs, rdna4_lk_for(vs), vsSpv, vsMetaData, NULL, err))
+        return NO;
+    if (fs && !rdna4x_v4_translate_stage_coalesced(fs, rdna4_lk_for(fs), fsSpv, fsMetaData, NULL, err))
+        return NO;
     return YES;
 }
 
@@ -407,12 +463,12 @@ static RDNA4LinkCtx *gm_build_linkage_ctx(id desc, id<MTLFunction> fn,
     if (!fn) return nil;
     id lf = desc ? rdna4x_prop(desc, linkedProp) : nil;
     id preloaded = desc ? rdna4x_prop(desc, preloadProp) : nil;
-    BOOL f = lf ? rdna4x_array_nonempty(rdna4x_prop(lf, "functions")) : NO;
-    BOOL bf = lf ? rdna4x_array_nonempty(rdna4x_prop(lf, "binaryFunctions")) : NO;
-    BOOL pf = lf ? rdna4x_array_nonempty(rdna4x_prop(lf, "privateFunctions")) : NO;
+    BOOL f = lf ? rdna4x_array_nonempty(lf, "functions") : NO;
+    BOOL bf = lf ? rdna4x_array_nonempty(lf, "binaryFunctions") : NO;
+    BOOL pf = lf ? rdna4x_array_nonempty(lf, "privateFunctions") : NO;
     id groupsObj = lf ? rdna4x_prop(lf, "groups") : nil;
     BOOL gg = ([groupsObj isKindOfClass:NSDictionary.class] && [(NSDictionary *)groupsObj count] > 0);
-    BOOL pl = rdna4x_array_nonempty(preloaded);
+    BOOL pl = preloaded ? rdna4x_array_nonempty(preloaded, NULL) : NO;
     BOOL addBin = desc ? rdna4x_bool_prop(desc, "supportAddingBinaryFunctions") : NO;
 
     NSMutableArray<NSDictionary *> *deps = [NSMutableArray array];
@@ -481,15 +537,60 @@ static RDNA4LinkCtx *gm_build_linkage_ctx(id desc, id<MTLFunction> fn,
     return ctx;
 }
 
-GARNET_INTERNAL RDNA4LinkCtx *rdna4x_linkage_compute(id desc, id<MTLFunction> fn) {
+GARNET_INTERNAL void rdna4x_linkage_compute(id desc) {
+    if (!desc) return;
+    id<MTLFunction> fn = rdna4x_prop(desc, "computeFunction");
+    if (!fn) return;
     NSError *err = nil;
-    return gm_build_linkage_ctx(desc, fn, "linkedFunctions", "preloadedLibraries", &err);
+    RDNA4LinkCtx *ctx = gm_build_linkage_ctx(desc, fn, "linkedFunctions", "preloadedLibraries", &err);
+    if (ctx && err) ctx->linkageError = err;
+    rdna4_lk_install(2u, ctx);
 }
 
-GARNET_INTERNAL RDNA4LinkCtx *rdna4x_linkage_render(id desc, id<MTLFunction> fn, BOOL isFrag) {
-    NSError *err = nil;
-    return gm_build_linkage_ctx(desc, fn,
-                                isFrag ? "fragmentLinkedFunctions" : "vertexLinkedFunctions",
-                                isFrag ? "fragmentPreloadedLibraries" : "vertexPreloadedLibraries",
-                                &err);
+GARNET_INTERNAL void rdna4x_linkage_render(id desc) {
+    if (!desc) return;
+    id<MTLFunction> vs = rdna4x_prop(desc, "vertexFunction");
+    id<MTLFunction> fs = rdna4x_prop(desc, "fragmentFunction");
+    if (vs) {
+        NSError *ve = nil;
+        RDNA4LinkCtx *vctx = gm_build_linkage_ctx(desc, vs, "vertexLinkedFunctions", "vertexPreloadedLibraries", &ve);
+        if (vctx && ve) vctx->linkageError = ve;
+        rdna4_lk_install(0u, vctx);
+    }
+    if (fs) {
+        NSError *fe = nil;
+        RDNA4LinkCtx *fctx = gm_build_linkage_ctx(desc, fs, "fragmentLinkedFunctions", "fragmentPreloadedLibraries", &fe);
+        if (fctx && fe) fctx->linkageError = fe;
+        rdna4_lk_install(1u, fctx);
+    }
+}
+
+/* Thread-local Stage-2 linkage context slots (0=vert, 1=frag, 2=compute) used by native compute/render pipelines. */
+static __thread __unsafe_unretained RDNA4LinkCtx *g_tlsLinkCtx[4] = { nil, nil, nil, nil };
+
+GARNET_INTERNAL void rdna4_lk_install(uint32_t stage, RDNA4LinkCtx *ctx) {
+    if (stage < 4u) g_tlsLinkCtx[stage] = ctx;
+}
+
+GARNET_INTERNAL RDNA4LinkCtx *rdna4_lk_for(id<MTLFunction> fn) {
+    if (!fn) return nil;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        RDNA4LinkCtx *c = g_tlsLinkCtx[i];
+        if (c && c->fn == fn) return c;
+    }
+    return nil;
+}
+
+GARNET_INTERNAL NSError *rdna4_lk_error(id<MTLFunction> fn) {
+    RDNA4LinkCtx *c = rdna4_lk_for(fn);
+    return c ? c->linkageError : nil;
+}
+
+GARNET_INTERNAL NSData *rdna4_function_reflection_data(id<MTLFunction> fn) {
+    if (!fn) return nil;
+    id d = rdna4x_prop(fn, "reflectionData");
+    if ([d isKindOfClass:NSData.class]) return (NSData *)d;
+    NSData *mb = nil;
+    (void)rdna4_spv_lookup_raw(fn, NULL, 0u, NULL, NULL, &mb, NULL);
+    return mb;
 }

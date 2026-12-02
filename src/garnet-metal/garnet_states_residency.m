@@ -10,25 +10,30 @@
 static NSMapTable<NSNumber *, RDNA4SamplerState *> *g_v4Samplers = nil;
 static pthread_mutex_t g_smpRegMu = PTHREAD_MUTEX_INITIALIZER;
 
-GARNET_INTERNAL void rdna4_destroy_sampler(VkSampler smp) {
+GARNET_INTERNAL void rdna4_destroy_sampler(VkSampler smp, const VkAllocationCallbacks *alloc) {
+    (void)alloc;
     if (smp != VK_NULL_HANDLE) gm_sampler_release(&RDNA4R.samplerMgr, smp);
 }
 
-GARNET_INTERNAL RDNA4SamplerState *rdna4_v4_lookup_sampler(uint64_t resId) {
+GARNET_INTERNAL RDNA4SamplerState *rdna4_v4_lookup_sampler(uint64_t resId, id dev) {
     if (!resId) return nil;
     pthread_mutex_lock(&g_smpRegMu);
     RDNA4SamplerState *s = [g_v4Samplers objectForKey:@(resId)];
     pthread_mutex_unlock(&g_smpRegMu);
+    if (s && dev && s->_dev && s->_dev != dev) return nil;
     return s;
 }
 
-GARNET_INTERNAL uint64_t rdna4_v4_register_sampler_state(RDNA4SamplerState *smp) {
+GARNET_INTERNAL uint64_t rdna4_v4_register_sampler_state(RDNA4SamplerState *smp, uint64_t token) {
     if (!smp) return 0ull;
-    if (smp->_v4ResId) return smp->_v4ResId;
-    uint32_t slot = gm_bindless_heap_alloc(&RDNA4R.bindlessHeap,
-                                           atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire));
-    if (slot == UINT32_MAX) return 0ull;
-    smp->_v4ResId = (uint64_t)(slot + 1u);
+    if (token != 0ull) {
+        smp->_v4ResId = token;
+    } else if (!smp->_v4ResId) {
+        uint32_t slot = gm_bindless_heap_alloc(&RDNA4R.bindlessHeap,
+                                               atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire));
+        if (slot == UINT32_MAX) return 0ull;
+        smp->_v4ResId = (uint64_t)(slot + 1u);
+    }
     pthread_mutex_lock(&g_smpRegMu);
     if (!g_v4Samplers) g_v4Samplers = [NSMapTable strongToWeakObjectsMapTable];
     [g_v4Samplers setObject:smp forKey:@(smp->_v4ResId)];
@@ -43,17 +48,21 @@ GARNET_INTERNAL uint64_t rdna4_v4_sampler_storage_resource_id(RDNA4SamplerStorag
     return (slot == UINT32_MAX) ? 0ull : (uint64_t)(slot + 1u);
 }
 
-GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint64_t resId) {
-    if (!resId) return;
-    uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
-    gm_bindless_heap_retire(&RDNA4R.bindlessHeap, (uint32_t)(resId - 1u), ser);
+GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler samp) {
+    if (idx != 0u) {
+        uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
+        gm_bindless_heap_retire(&RDNA4R.bindlessHeap, idx - 1u, ser);
+    }
+    if (samp != VK_NULL_HANDLE) {
+        gm_sampler_release(&RDNA4R.samplerMgr, samp);
+    }
 }
 
 @implementation RDNA4SamplerState
 
 + (void)load {
-    Protocol *protos[] = { @protocol(MTLSamplerState) };
-    rdna4_add_protocols(self, protos, 1u);
+    const char *n[] = { "MTLSamplerState" };
+    rdna4_add_protocols(self, n, 1u, "RDNA4SamplerState");
 }
 
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLSamplerDescriptor *)d {
@@ -82,14 +91,14 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint64_t resId) {
 }
 
 - (void)dealloc {
-    if (_v4ResId) rdna4_v4_release_constexpr_sampler(_v4ResId);
+    if (_v4ResId) rdna4_v4_release_constexpr_sampler((uint32_t)_v4ResId, VK_NULL_HANDLE);
     if (_smp != VK_NULL_HANDLE) gm_sampler_release(&RDNA4R.samplerMgr, _smp);
 }
 
 - (id)device { return _dev; }
 - (NSString *)label { return _lbl; }
 - (VkSampler)vkSampler { return _smp; }
-- (uint64_t)rdna4ResourceId { return _storage ? rdna4_v4_sampler_storage_resource_id(_storage) : rdna4_v4_register_sampler_state(self); }
+- (uint64_t)rdna4ResourceId { return _storage ? rdna4_v4_sampler_storage_resource_id(_storage) : rdna4_v4_register_sampler_state(self, 0ull); }
 - (MTLResourceID)gpuResourceID { return (MTLResourceID){ ._impl = [self rdna4ResourceId] }; }
 
 @end
@@ -97,8 +106,8 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint64_t resId) {
 @implementation RDNA4DepthStencilState
 
 + (void)load {
-    Protocol *protos[] = { @protocol(MTLDepthStencilState) };
-    rdna4_add_protocols(self, protos, 1u);
+    const char *n[] = { "MTLDepthStencilState" };
+    rdna4_add_protocols(self, n, 1u, "RDNA4DepthStencilState");
 }
 
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLDepthStencilDescriptor *)d {
@@ -144,8 +153,8 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint64_t resId) {
 @implementation RDNA4Fence
 
 + (void)load {
-    Protocol *protos[] = { @protocol(MTLFence) };
-    rdna4_add_protocols(self, protos, 1u);
+    const char *n[] = { "MTLFence" };
+    rdna4_add_protocols(self, n, 1u, "RDNA4Fence");
 }
 
 - (instancetype)initWithDevice:(id)dev {
@@ -165,38 +174,14 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint64_t resId) {
 @implementation RDNA4FenceCheckpoint
 @end
 
-GARNET_INTERNAL uint64_t rdna4_fence_take(RDNA4Fence *f) {
-    return f ? atomic_load_explicit(&f->_serial, memory_order_acquire) : 0ull;
-}
-
-GARNET_INTERNAL void rdna4_fence_give(RDNA4Fence *f, uint64_t serial) {
-    if (f) atomic_store_explicit(&f->_serial, serial, memory_order_release);
-}
-
-GARNET_INTERNAL BOOL rdna4_fence_wait_serial(uint64_t serial, uint64_t timeoutNs) {
-    uint64_t deadline = rdna4_now() + timeoutNs;
-    while (atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire) < serial) {
-        if (gm_vk_is_quarantined(&RDNA4R.coreDev)) return NO;
-        if (rdna4_now() >= deadline) return NO;
-        usleep(100);
-    }
-    return YES;
-}
-
-GARNET_INTERNAL BOOL rdna4_event_is_shared(id ev) { (void)ev; return NO; }
-GARNET_INTERNAL uint64_t rdna4_event_value(id ev) { (void)ev; return 0ull; }
-GARNET_INTERNAL void rdna4_event_set_value(id ev, uint64_t val) { (void)ev; (void)val; }
-GARNET_INTERNAL BOOL rdna4_event_failed(id ev) { (void)ev; return NO; }
-GARNET_INTERNAL void rdna4_event_fail_signals(id ev, NSError *err) { (void)ev; (void)err; }
-
 @implementation RDNA4ResidencySnapshot
 
 - (void)dealloc {
-    gm_residency_snapshot_destroy(&_core);
+    gm_residency_destroy(&_core);
 }
 
 - (BOOL)rdna4NeedsPerDispatchScan {
-    return gm_residency_snapshot_needs_per_dispatch_scan(&_core) ? YES : NO;
+    return gm_residency_needs_per_dispatch_scan(&_core) ? YES : NO;
 }
 
 - (uint64_t)rdna4Generation {
@@ -209,8 +194,8 @@ GARNET_INTERNAL void rdna4_event_fail_signals(id ev, NSError *err) { (void)ev; (
 
 + (void)load {
     if (@available(macOS 15.0, *)) {
-        Protocol *protos[] = { @protocol(MTLResidencySet) };
-        rdna4_add_protocols(self, protos, 1u);
+        const char *n[] = { "MTLResidencySet" };
+        rdna4_add_protocols(self, n, 1u, "RDNA4ResidencySet");
     }
 }
 
@@ -225,7 +210,7 @@ GARNET_INTERNAL void rdna4_event_fail_signals(id ev, NSError *err) { (void)ev; (
     _stagedObjs = [NSMutableDictionary dictionary];
     _committedObjs = [NSMutableDictionary dictionary];
     _snapshot = [RDNA4ResidencySnapshot new];
-    gm_residency_snapshot_init(&_snapshot->_core, 0ull);
+    gm_residency_init(&_snapshot->_core);
     return self;
 }
 
@@ -242,10 +227,10 @@ static uint64_t gm_alloc_key(id obj) {
 }
 
 static gm_res_alloc_kind_t gm_classify_alloc(id obj) {
-    if ([obj isKindOfClass:RDNA4Buffer.class]) return GM_RES_ALLOC_BUFFER;
-    if ([obj isKindOfClass:RDNA4Heap.class]) return GM_RES_ALLOC_HEAP;
-    if ([obj isKindOfClass:RDNA4Texture.class]) return GM_RES_ALLOC_TEXTURE_NON_ASYNC;
-    return GM_RES_ALLOC_OTHER;
+    if ([obj isKindOfClass:RDNA4Buffer.class]) return GM_RES_KIND_BUFFER;
+    if ([obj isKindOfClass:RDNA4Heap.class]) return GM_RES_KIND_HEAP;
+    if ([obj isKindOfClass:RDNA4Texture.class]) return GM_RES_KIND_TEXTURE_NON_ASYNC;
+    return GM_RES_KIND_BUFFER;
 }
 
 - (void)addAllocation:(id<MTLAllocation>)alloc {
@@ -253,7 +238,7 @@ static gm_res_alloc_kind_t gm_classify_alloc(id obj) {
     uint64_t k = gm_alloc_key(alloc);
     uint64_t sz = [alloc respondsToSelector:@selector(allocatedSize)] ? [alloc allocatedSize] : 0ull;
     pthread_mutex_lock(&_mu);
-    rdna4rs_stage_add(&_set, k, sz);
+    (void)rdna4rs_add(&_set, (uintptr_t)k, sz);
     _stagedObjs[@(k)] = alloc;
     pthread_mutex_unlock(&_mu);
 }
@@ -266,7 +251,7 @@ static gm_res_alloc_kind_t gm_classify_alloc(id obj) {
     if (!alloc) return;
     uint64_t k = gm_alloc_key(alloc);
     pthread_mutex_lock(&_mu);
-    rdna4rs_stage_remove(&_set, k);
+    (void)rdna4rs_remove(&_set, (uintptr_t)k, NULL);
     [_stagedObjs removeObjectForKey:@(k)];
     pthread_mutex_unlock(&_mu);
 }
@@ -277,31 +262,31 @@ static gm_res_alloc_kind_t gm_classify_alloc(id obj) {
 
 - (void)removeAllAllocations {
     pthread_mutex_lock(&_mu);
-    rdna4rs_stage_remove_all(&_set);
+    rdna4rs_remove_all(&_set);
     [_stagedObjs removeAllObjects];
     pthread_mutex_unlock(&_mu);
 }
 
 - (void)commit {
     pthread_mutex_lock(&_mu);
-    rdna4rs_commit(&_set);
+    (void)rdna4rs_commit(&_set, NULL);
     [_committedObjs removeAllObjects];
     [_committedObjs addEntriesFromDictionary:_stagedObjs];
 
     RDNA4ResidencySnapshot *snap = [RDNA4ResidencySnapshot new];
-    gm_residency_snapshot_init(&snap->_core, _set.generation);
+    gm_residency_init(&snap->_core);
+    snap->_core.generation = _set.generation;
 
     NSMutableArray *nonAsyncTex = nil;
     NSMutableArray *heaps = nil;
     for (NSNumber *k in _committedObjs) {
         id obj = _committedObjs[k];
         gm_res_alloc_kind_t kind = gm_classify_alloc(obj);
-        uint64_t sz = [obj respondsToSelector:@selector(allocatedSize)] ? [obj allocatedSize] : 0ull;
-        gm_residency_snapshot_add(&snap->_core, k.unsignedLongLongValue, sz, kind);
-        if (kind == GM_RES_ALLOC_TEXTURE_NON_ASYNC) {
+        gm_residency_add_typed(&snap->_core, (uintptr_t)k.unsignedLongLongValue, kind);
+        if (kind == GM_RES_KIND_TEXTURE_NON_ASYNC) {
             if (!nonAsyncTex) nonAsyncTex = [NSMutableArray array];
             [nonAsyncTex addObject:obj];
-        } else if (kind == GM_RES_ALLOC_HEAP) {
+        } else if (kind == GM_RES_KIND_HEAP) {
             if (!heaps) heaps = [NSMutableArray array];
             [heaps addObject:obj];
         }

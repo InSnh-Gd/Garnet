@@ -28,8 +28,8 @@ static VkAttachmentStoreOp gm_mtl_store_op(MTLStoreAction a, BOOL hasResolve) {
 @implementation RDNA4RenderEncoder
 
 + (void)load {
-    Protocol *protos[] = { @protocol(MTLRenderCommandEncoder), @protocol(MTLCommandEncoder) };
-    rdna4_add_protocols(self, protos, 2u);
+    const char *n[] = { "MTLRenderCommandEncoder", "MTLCommandEncoder" };
+    rdna4_add_protocols(self, n, 2u, "RDNA4RenderEncoder");
 }
 
 - (instancetype)initWithCB:(RDNA4CommandBuffer *)cb descriptor:(MTLRenderPassDescriptor *)d {
@@ -564,8 +564,10 @@ static VkAttachmentStoreOp gm_mtl_store_op(MTLStoreAction a, BOOL hasResolve) {
     if (RDNA4R.cmdSetPolygonMode) RDNA4R.cmdSetPolygonMode(cmd, _fillLine ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);
     if (RDNA4R.cmdSetDepthClampEnable) RDNA4R.cmdSetDepthClampEnable(cmd, _depthClamp ? VK_TRUE : VK_FALSE);
 
-    BOOL roV = gm_stage_has_readonly_write(&_vslots, 0u) ? YES : NO;
-    BOOL roF = gm_stage_has_readonly_write(&_fslots, 0u) ? YES : NO;
+    uint32_t vWriteMask = _vslots.buf_mask;
+    uint32_t fWriteMask = _fslots.buf_mask;
+    BOOL roV = gm_stage_has_readonly_write(&_vslots, vWriteMask) ? YES : NO;
+    BOOL roF = gm_stage_has_readonly_write(&_fslots, fWriteMask) ? YES : NO;
     if (roV || roF) {
         [_cb rdna4Fail:rdna4_err(61, @"read-only NoCopy render stage write rejected")];
         return NO;
@@ -576,12 +578,14 @@ static VkAttachmentStoreOp gm_mtl_store_op(MTLStoreAction a, BOOL hasResolve) {
     if (_pso && _pso->_vbind && [_pso vkLayout] != VK_NULL_HANDLE) {
         rdna4x_v4_stage_inputs_t vin;
         gm_pack_v4_stage_inputs(&_vslots, 0ull, 0ull, 0ull, &vin);
-        rdna4_v4_bind_set0(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, [_pso vkLayout], &_pso->_vbind->_plan, &vin);
+        gm_v4_bind_stage_set0(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, RDNA4X_V4_STAGE_VERTEX,
+                              [_pso vkLayout], &_pso->_vbind->_plan, &_vslots, &vin);
     }
     if (_pso && _pso->_fbind && [_pso vkLayout] != VK_NULL_HANDLE) {
         rdna4x_v4_stage_inputs_t fin;
         gm_pack_v4_stage_inputs(&_fslots, 0ull, 0ull, 0ull, &fin);
-        rdna4_v4_bind_set0(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, [_pso vkLayout], &_pso->_fbind->_plan, &fin);
+        gm_v4_bind_stage_set0(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, RDNA4X_V4_STAGE_FRAGMENT,
+                              [_pso vkLayout], &_pso->_fbind->_plan, &_fslots, &fin);
     }
     if (_occPool != VK_NULL_HANDLE) {
         uint32_t beginIdx = 0u;
@@ -606,7 +610,7 @@ static VkAttachmentStoreOp gm_mtl_store_op(MTLStoreAction a, BOOL hasResolve) {
            vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instCount baseInstance:(NSUInteger)baseInst {
     if (![self rdna4PrepareDrawTopology:rdna4_topo(type)]) return;
     gm_render_record_draw(&RDNA4R.coreDev, &_cb->_core, &_dc, &_vslots, &_fslots,
-                          0u, 0u, _dc.bound_pipe, _cmd,
+                          _vslots.buf_mask, _fslots.buf_mask, _dc.bound_pipe, _cmd,
                           (uint32_t)count, (uint32_t)instCount, (uint32_t)start, (uint32_t)baseInst);
 }
 
@@ -710,7 +714,7 @@ static VkAttachmentStoreOp gm_mtl_store_op(MTLStoreAction a, BOOL hasResolve) {
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {
     (void)stages;
     if ([fence isKindOfClass:RDNA4Fence.class]) {
-        rdna4_fence_give((RDNA4Fence *)fence, _cb->_core.cb_id);
+        atomic_store_explicit(&((RDNA4Fence *)fence)->_serial, _cb->_core.cb_id, memory_order_release);
     }
 }
 

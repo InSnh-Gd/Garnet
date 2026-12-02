@@ -69,6 +69,9 @@
     NSMutableArray *_scheduledHandlers;
     NSMutableArray *_completedHandlers;
     NSMutableArray *_presentDrawables;
+    NSMutableArray *_pendingEventSignals;
+    NSMutableArray *_pendingEventWaits;
+    pthread_mutex_t _retireMu;
     NSMutableArray<NSValue *> *_deferredFbs;
     NSMutableArray<NSValue *> *_deferredRps;
     NSMutableArray<NSValue *> *_deferredQueryPools;
@@ -135,6 +138,7 @@
     RDNA4ComputePipelineState *_pso;
     uint32_t _local[3];
     uint32_t _tgMemLen[32];
+    BOOL _set0Dirty;
 }
 @end
 
@@ -143,17 +147,21 @@
     RDNA4CommandBuffer *_cb;
     id _dev;
     VkCommandBuffer _cmd;
+    BOOL _hasDirtyManagedSync;
 }
 @end
+
+/* Segment flag for coalesced pre-transfer Managed VRAM->GTT synchronization barriers. */
+#define GARNET_SEG_DIRTY_MANAGED_SYNC (1u << 6)
 
 /* Cross-TU command/surface/counter entry points. */
 GARNET_INTERNAL_EXTERN void rdna4_fence_close(uint64_t serial);
 GARNET_INTERNAL_EXTERN BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t, BOOL forceSync);
-GARNET_INTERNAL_EXTERN NSArray *rdna4_device_counter_sets(id dev);
-GARNET_INTERNAL_EXTERN id rdna4_device_new_counter_sample_buffer(id dev, id desc, NSError **err);
-GARNET_INTERNAL_EXTERN void rdna4_device_sample_timestamps(id dev, uint64_t *cpuOut, uint64_t *gpuOut);
-GARNET_INTERNAL_EXTERN BOOL rdna4_device_supports_counter_sampling(id dev, NSUInteger point);
-GARNET_INTERNAL_EXTERN NSArray<RDNA4ResidencySnapshot *> *rdna4_mtl4_queue_residency_snapshots(id queue);
+GARNET_INTERNAL_EXTERN NSArray<id<MTLCounterSet>> *rdna4_device_counter_sets(void);
+GARNET_INTERNAL_EXTERN id<MTLCounterSampleBuffer> rdna4_device_new_counter_sample_buffer(id dev, MTLCounterSampleBufferDescriptor *desc, NSError **err);
+GARNET_INTERNAL_EXTERN void rdna4_device_sample_timestamps(MTLTimestamp *cpuOut, MTLTimestamp *gpuOut);
+GARNET_INTERNAL_EXTERN BOOL rdna4_device_supports_counter_sampling(MTLCounterSamplingPoint point);
+GARNET_INTERNAL_EXTERN NSArray *rdna4_mtl4_queue_residency_snapshots(id device);
 GARNET_INTERNAL_EXTERN NSError *rdna4_counter_err(NSInteger code, NSString *msg);
 
 static inline void gm_emit_dynamic_ds_state(VkCommandBuffer cmd,

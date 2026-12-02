@@ -31,6 +31,8 @@ GARNET_INTERNAL RDNA4PoolFacade RDNA4PB;
 GARNET_INTERNAL _Atomic uint64_t rdna4_alloc_total = 0;
 GARNET_INTERNAL _Atomic uint64_t rdna4_vram_alloc_total = 0;
 GARNET_INTERNAL _Atomic int      rdna4_submit_fault = VK_SUCCESS;
+GARNET_INTERNAL PFN_vkCmdSetSampleLocationsEXT rdna4_vkCmdSetSampleLocationsEXT = NULL;
+GARNET_INTERNAL struct rdna4t1_global T1;
 
 static gm_seatbelt_latch_t g_seatbeltLatch = { 0 };
 static gm_admission_t      g_admission;
@@ -111,11 +113,6 @@ static gm_platform_ops_t gm_default_platform(void) {
     return ops;
 }
 
-static int gm_darwin_sandbox_probe(void *ctx) {
-    (void)ctx;
-    return 0;
-}
-
 static void gm_init_gate_once(void) {
     const char *v = getenv("GARNET_VERBOSE");
     g_verboseOn = (v && v[0] && v[0] != '0') ? YES : NO;
@@ -125,21 +122,19 @@ static void gm_init_gate_once(void) {
     const char *prog = getprogname() ?: "";
     uid_t uid = geteuid();
 
-    gm_gate_input_t in;
-    memset(&in, 0, sizeof(in));
-    in.uid = (uint32_t)uid;
-    in.proc_name = prog;
-    in.bundle_id = bundleId;
-    in.allow_env = getenv("GARNET_ALLOW");
-    in.deny_env = getenv("GARNET_DENY");
-    in.metal4_env = getenv("GARNET_METAL4");
-
-    gm_gate_evaluate_admission(&in, &g_seatbeltLatch, gm_darwin_sandbox_probe, NULL, &g_admission);
+    gm_platform_ops_t plat = gm_default_platform();
+    gm_gate_evaluate_admission(&plat, &g_seatbeltLatch, prog, bundleId, (uint32_t)uid,
+                               GM_PATH_KILL_PRIMARY, GM_PATH_KILL_LEGACY,
+                               GM_PATH_DENY_DIR_PRIMARY "/" GM_PATH_DENY_FILENAME,
+                               GM_PATH_DENY_DIR_LEGACY "/" GM_PATH_DENY_FILENAME,
+                               &g_admission);
     gm_query_os_version(RDNA4R.osVersion, sizeof(RDNA4R.osVersion));
 }
 
-GARNET_INTERNAL const char *garnet_getenv(const char *name) {
-    return name ? getenv(name) : NULL;
+GARNET_INTERNAL const char *garnet_getenv(const char *primary, const char *fallback) {
+    const char *v = primary ? getenv(primary) : NULL;
+    if (v && v[0]) return v;
+    return fallback ? getenv(fallback) : NULL;
 }
 
 GARNET_INTERNAL BOOL rdna4_is_ws(void) {
@@ -156,8 +151,15 @@ GARNET_INTERNAL uint64_t rdna4_now(void) {
     return gm_posix_now_ns(NULL);
 }
 
-GARNET_INTERNAL uint64_t rdna4_resource_uid(void) {
-    return atomic_fetch_add_explicit(&g_nextResUid, 1ull, memory_order_relaxed);
+GARNET_INTERNAL uint64_t rdna4_resource_uid(_Atomic uint64_t *slot) {
+    if (!slot) return atomic_fetch_add_explicit(&g_nextResUid, 1ull, memory_order_relaxed);
+    uint64_t cur = atomic_load_explicit(slot, memory_order_relaxed);
+    if (cur != 0ull) return cur;
+    uint64_t fresh = atomic_fetch_add_explicit(&g_nextResUid, 1ull, memory_order_relaxed);
+    if (atomic_compare_exchange_strong_explicit(slot, &cur, fresh,
+                                                memory_order_acq_rel, memory_order_relaxed))
+        return fresh;
+    return cur;
 }
 
 GARNET_INTERNAL uint64_t rdna4_managed_any_dirty_count(void) {
@@ -179,31 +181,44 @@ GARNET_INTERNAL NSError *rdna4_err(NSInteger code, NSString *msg) {
                            userInfo:@{ NSLocalizedDescriptionKey: msg ?: @"GarnetMetal error" }];
 }
 
-GARNET_INTERNAL void rdna4_add_protocols(Class cls, Protocol * const *protos, size_t count) {
-    if (!cls || !protos) return;
+GARNET_INTERNAL void rdna4_add_protocols(Class cls, const char * const *names, size_t count, const char *tag) {
+    (void)tag;
+    if (!cls || !names) return;
     for (size_t i = 0; i < count; ++i) {
-        if (protos[i]) {
-            class_addProtocol(cls, protos[i]);
-            gm_census_check_class(cls, protos[i]);
+        if (!names[i]) continue;
+        Protocol *p = objc_getProtocol(names[i]);
+        if (p) {
+            class_addProtocol(cls, p);
+            gm_census_check_class(cls, p);
         }
     }
 }
 
-GARNET_INTERNAL void rdna4_sha256hex(const void *data, size_t len, char out[65]) {
-    gm_sha256_hex(data, len, out);
+GARNET_INTERNAL NSString *rdna4_sha256hex(NSData *data) {
+    char hex[65];
+    gm_sha256_hex(data ? data.bytes : "", data ? data.length : 0u, hex);
+    return [NSString stringWithUTF8String:hex];
 }
 
-GARNET_INTERNAL NSNumber *rdna4_number_u64(uint64_t v) {
-    return [NSNumber numberWithUnsignedLongLong:v];
+GARNET_INTERNAL BOOL rdna4_number_u64(CFTypeRef value, uint64_t *out) {
+    if (!value || !out) return NO;
+    id obj = (__bridge id)value;
+    if (![obj isKindOfClass:[NSNumber class]]) return NO;
+    NSNumber *num = (NSNumber *)obj;
+    long long sv = [num longLongValue];
+    if (sv < 0) return NO;
+    *out = [num unsignedLongLongValue];
+    return YES;
 }
 
-GARNET_INTERNAL void *rdna4_gipa(const char *name) {
+GARNET_INTERNAL PFN_vkVoidFunction rdna4_gipa(VkInstance inst, const char *name) {
     if (!name) return NULL;
-    if (RDNA4R.coreDev.vk.get_instance_proc_addr && RDNA4R.inst != VK_NULL_HANDLE) {
-        void *p = (void *)RDNA4R.coreDev.vk.get_instance_proc_addr(RDNA4R.inst, name);
+    VkInstance useInst = (inst != VK_NULL_HANDLE) ? inst : RDNA4R.inst;
+    if (RDNA4R.coreDev.vk.get_instance_proc_addr && useInst != VK_NULL_HANDLE) {
+        PFN_vkVoidFunction p = RDNA4R.coreDev.vk.get_instance_proc_addr(useInst, name);
         if (p) return p;
     }
-    return g_radvHandle ? dlsym(g_radvHandle, name) : NULL;
+    return g_radvHandle ? (PFN_vkVoidFunction)dlsym(g_radvHandle, name) : NULL;
 }
 
 GARNET_INTERNAL void rdna4_qlock(void) { pthread_mutex_lock(&RDNA4R.qlock); }
@@ -211,14 +226,21 @@ GARNET_INTERNAL void rdna4_qunlock(void) { pthread_mutex_unlock(&RDNA4R.qlock); 
 GARNET_INTERNAL void rdna4_compute_qlock(void) { pthread_mutex_lock(&RDNA4R.computeQlock); }
 GARNET_INTERNAL void rdna4_compute_qunlock(void) { pthread_mutex_unlock(&RDNA4R.computeQlock); }
 
-GARNET_INTERNAL void rdna4_quarantine(VkResult fault) {
+GARNET_INTERNAL void rdna4_quarantine(id obj, VkResult fault) {
+    static NSMutableArray *g_quarantined = nil;
+    static pthread_mutex_t g_qMu = PTHREAD_MUTEX_INITIALIZER;
+    if (obj) {
+        pthread_mutex_lock(&g_qMu);
+        if (!g_quarantined) g_quarantined = [NSMutableArray array];
+        [g_quarantined addObject:obj];
+        pthread_mutex_unlock(&g_qMu);
+    }
     gm_vk_quarantine(&RDNA4R.coreDev, fault);
     atomic_store_explicit(&rdna4_submit_fault, (int)fault, memory_order_release);
 }
 
-GARNET_INTERNAL int rdna4_find_mem(uint32_t bits, VkMemoryPropertyFlags req,
-                                   VkMemoryPropertyFlags pref, VkMemoryPropertyFlags avoid) {
-    return gm_vk_find_mem_type(&RDNA4R.mp, bits, req, pref, avoid);
+GARNET_INTERNAL int rdna4_find_mem(uint32_t bits, VkMemoryPropertyFlags req) {
+    return gm_vk_find_mem_type(&RDNA4R.mp, bits, req, 0u, 0u);
 }
 
 GARNET_INTERNAL void rdna4_requirements2(VkBuffer buf, VkImage img,
@@ -267,22 +289,26 @@ GARNET_INTERNAL void rdna4_requirements2(VkBuffer buf, VkImage img,
     }
 }
 
-GARNET_INTERNAL VkDeviceAddress rdna4_vkGetBufferAddress(VkBuffer buf) {
-    if (!RDNA4R.ok || buf == VK_NULL_HANDLE || !RDNA4R.coreDev.vk.get_buffer_device_address)
+GARNET_INTERNAL VkDeviceAddress rdna4_vkGetBufferAddress(VkDevice dev,
+                                                         const VkBufferDeviceAddressInfo *info) {
+    if (!RDNA4R.ok || !info || info->buffer == VK_NULL_HANDLE || !RDNA4R.coreDev.vk.get_buffer_device_address)
         return 0ull;
-    VkBufferDeviceAddressInfo info = {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
-        .buffer = buf,
-    };
-    return RDNA4R.coreDev.vk.get_buffer_device_address(RDNA4R.dev, &info);
+    VkDevice useDev = (dev != VK_NULL_HANDLE) ? dev : RDNA4R.dev;
+    return RDNA4R.coreDev.vk.get_buffer_device_address(useDev, info);
 }
 
-GARNET_INTERNAL BOOL rdna4_oneshot(void (^block)(VkCommandBuffer cmd)) {
-    if (!block || !RDNA4R.ok || gm_vk_is_quarantined(&RDNA4R.coreDev)) return NO;
+GARNET_INTERNAL BOOL rdna4_oneshot(NSError **err, void (^block)(VkCommandBuffer cmd), BOOL *unresolved) {
+    if (unresolved) *unresolved = NO;
+    if (!block || !RDNA4R.ok || gm_vk_is_quarantined(&RDNA4R.coreDev)) {
+        if (err) *err = rdna4_err(11, @"RADV device unavailable for one-shot submission");
+        return NO;
+    }
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     if (!vk->allocate_command_buffers || !vk->begin_command_buffer ||
-        !vk->end_command_buffer || !vk->queue_submit || !vk->create_fence)
+        !vk->end_command_buffer || !vk->queue_submit || !vk->create_fence) {
+        if (err) *err = rdna4_err(11, @"RADV command dispatch unavailable");
         return NO;
+    }
 
     pthread_mutex_lock(&g_oneshotMu);
     if (g_oneshotPool == VK_NULL_HANDLE && vk->create_command_pool) {
@@ -293,6 +319,7 @@ GARNET_INTERNAL BOOL rdna4_oneshot(void (^block)(VkCommandBuffer cmd)) {
         };
         if (vk->create_command_pool(RDNA4R.dev, &pci, NULL, &g_oneshotPool) != VK_SUCCESS) {
             pthread_mutex_unlock(&g_oneshotMu);
+            if (err) *err = rdna4_err(11, @"vkCreateCommandPool(oneshot) failed");
             return NO;
         }
     }
@@ -305,6 +332,7 @@ GARNET_INTERNAL BOOL rdna4_oneshot(void (^block)(VkCommandBuffer cmd)) {
     };
     if (vk->allocate_command_buffers(RDNA4R.dev, &ai, &cmd) != VK_SUCCESS) {
         pthread_mutex_unlock(&g_oneshotMu);
+        if (err) *err = rdna4_err(11, @"vkAllocateCommandBuffers(oneshot) failed");
         return NO;
     }
     VkCommandBufferBeginInfo bi = {
@@ -314,6 +342,7 @@ GARNET_INTERNAL BOOL rdna4_oneshot(void (^block)(VkCommandBuffer cmd)) {
     if (vk->begin_command_buffer(cmd, &bi) != VK_SUCCESS) {
         vk->free_command_buffers(RDNA4R.dev, g_oneshotPool, 1u, &cmd);
         pthread_mutex_unlock(&g_oneshotMu);
+        if (err) *err = rdna4_err(11, @"vkBeginCommandBuffer(oneshot) failed");
         return NO;
     }
 
@@ -323,6 +352,7 @@ GARNET_INTERNAL BOOL rdna4_oneshot(void (^block)(VkCommandBuffer cmd)) {
     VkFence fence = VK_NULL_HANDLE;
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     VkResult sr = (er == VK_SUCCESS) ? vk->create_fence(RDNA4R.dev, &fci, NULL, &fence) : er;
+    BOOL keepLeaked = NO;
     if (sr == VK_SUCCESS) {
         VkSubmitInfo si = {
             .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -334,13 +364,20 @@ GARNET_INTERNAL BOOL rdna4_oneshot(void (^block)(VkCommandBuffer cmd)) {
         rdna4_qunlock();
         if (sr == VK_SUCCESS) {
             sr = vk->wait_for_fences(RDNA4R.dev, 1u, &fence, VK_TRUE, UINT64_C(10000000000));
+            if (sr != VK_SUCCESS) {
+                keepLeaked = YES;
+                if (unresolved) *unresolved = YES;
+            }
         }
-        vk->destroy_fence(RDNA4R.dev, fence, NULL);
+        if (!keepLeaked) vk->destroy_fence(RDNA4R.dev, fence, NULL);
     }
-    vk->free_command_buffers(RDNA4R.dev, g_oneshotPool, 1u, &cmd);
+    if (!keepLeaked) vk->free_command_buffers(RDNA4R.dev, g_oneshotPool, 1u, &cmd);
     pthread_mutex_unlock(&g_oneshotMu);
 
-    if (sr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(sr);
+    if (sr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(nil, sr);
+    if (sr != VK_SUCCESS && err) {
+        *err = rdna4_err(11, [NSString stringWithFormat:@"one-shot GPU submit/wait failed (%d)", sr]);
+    }
     return sr == VK_SUCCESS;
 }
 
@@ -624,6 +661,7 @@ static void gm_resolve_device_ext_procs(gm_vk_device_t *d) {
     GM_GDPA_FIELD(RDNA4R.vkDestroyIndirectExecutionSetEXT, "vkDestroyIndirectExecutionSetEXT");
     GM_GDPA_FIELD(RDNA4R.vkGetGeneratedCommandsMemoryRequirementsEXT, "vkGetGeneratedCommandsMemoryRequirementsEXT");
     GM_GDPA_FIELD(RDNA4R.vkUpdateIndirectExecutionSetPipelineEXT, "vkUpdateIndirectExecutionSetPipelineEXT");
+    GM_GDPA_FIELD(rdna4_vkCmdSetSampleLocationsEXT, "vkCmdSetSampleLocationsEXT");
 #undef GM_GDPA_FIELD
 }
 
@@ -697,16 +735,20 @@ static void gm_open_radv_once(void) {
         freeBytes = (uint64_t)svfs.f_bavail * (uint64_t)svfs.f_frsize;
     }
 
-    const char *noDiskEnv = garnet_getenv("GARNET_NO_DISK_CACHE");
+    const char *noDiskEnv = garnet_getenv("GARNET_NO_DISK_CACHE", NULL);
     bool noDisk = (noDiskEnv && strcmp(noDiskEnv, "1") == 0);
 
     /* Pre-open cache tier plan: enforce WindowServer & low-space MESA_SHADER_CACHE_DISABLE=true
      * BEFORE vkCreateInstance(), deriving real xlate key from live translator/profile fingerprint. */
     char preXlateKey[65];
     NSString *xlLibPath = rdna4x_xlib_path();
-    NSString *xlUuid = rdna4x_file_uuid(xlLibPath);
+    uint8_t xlUuidBytes[16] = { 0 };
+    char xlUuidHex[33] = { 0 };
+    if (xlLibPath.length && rdna4x_file_uuid(xlLibPath.fileSystemRepresentation, xlUuidBytes))
+        gm_hex_encode(xlUuidBytes, sizeof(xlUuidBytes), xlUuidHex);
+    NSString *xlUuid = xlUuidHex[0] ? [NSString stringWithUTF8String:xlUuidHex] : @"";
     NSString *preFp = [NSString stringWithFormat:@"%s-%@-%s",
-                       GM_XLATE_V4_KEY_TAG, xlUuid ?: @"", RDNA4R.osVersion];
+                       GM_XLATE_V4_KEY_TAG, xlUuid, RDNA4R.osVersion];
     gm_sha256_hex(preFp.UTF8String, strlen(preFp.UTF8String), preXlateKey);
 
     /* Derive provisional radv binary hash so MESA_SHADER_CACHE_DIR is namespaced per RADV build. */
@@ -715,12 +757,15 @@ static void gm_open_radv_once(void) {
     NSString *radvPath = b.privateFrameworksPath.length
         ? [b.privateFrameworksPath stringByAppendingPathComponent:@"libvulkan_radeon.dylib"]
         : @"libvulkan_radeon.dylib";
-    NSString *radvSha = rdna4x_file_uuid(radvPath);
-    snprintf(radvUuid8, sizeof(radvUuid8), "%.8s", radvSha.length ? radvSha.UTF8String : "radv0000");
+    uint8_t radvUuidBytes[16] = { 0 };
+    char radvUuidHex[33] = { 0 };
+    if (rdna4x_file_uuid(radvPath.fileSystemRepresentation, radvUuidBytes))
+        gm_hex_encode(radvUuidBytes, sizeof(radvUuidBytes), radvUuidHex);
+    snprintf(radvUuid8, sizeof(radvUuid8), "%.8s", radvUuidHex[0] ? radvUuidHex : "radv0000");
 
     gm_cache_plan_tiers(rdna4_is_ws() ? true : false, rdna4x_sandboxed() ? true : false,
                         noDisk, getenv("HOME"), userCacheDir[0] ? userCacheDir : NULL,
-                        garnet_getenv("GARNET_PCACHE_DIR"), getprogname(),
+                        garnet_getenv("GARNET_PCACHE_DIR", NULL), getprogname(),
                         preXlateKey, radvUuid8, getenv("MESA_SHADER_CACHE_MAX_SIZE"),
                         freeBytes, &RDNA4R.cachePlan);
 
@@ -767,14 +812,16 @@ static void gm_open_radv_once(void) {
     rdna4pc_derive_key_v3(RDNA4R.coreDev.props.vendorID, RDNA4R.coreDev.props.deviceID,
                           RDNA4R.coreDev.props.pipelineCacheUUID, VK_UUID_SIZE,
                           pcKey, sizeof(pcKey));
+    (void)pcKey;
 
     /* Recompute xlate key with live device feature profile & write .keymeta for UUID-aware pruning. */
     char liveXlateKey[65];
-    NSString *liveFp = rdna4x_v4_profile_fingerprint();
-    gm_sha256_hex(liveFp.UTF8String, strlen(liveFp.UTF8String), liveXlateKey);
+    uint8_t profFp[32] = { 0 };
+    (void)rdna4x_v4_profile_fingerprint(profFp);
+    gm_hex_encode(profFp, sizeof(profFp), liveXlateKey);
     gm_cache_plan_tiers(rdna4_is_ws() ? true : false, rdna4x_sandboxed() ? true : false,
                         noDisk, getenv("HOME"), userCacheDir[0] ? userCacheDir : NULL,
-                        garnet_getenv("GARNET_PCACHE_DIR"), getprogname(),
+                        garnet_getenv("GARNET_PCACHE_DIR", NULL), getprogname(),
                         liveXlateKey, RDNA4R.radvUuid8[0] ? RDNA4R.radvUuid8 : radvUuid8,
                         getenv("MESA_SHADER_CACHE_MAX_SIZE"), freeBytes, &RDNA4R.cachePlan);
 
@@ -837,7 +884,7 @@ static void gm_open_radv_once(void) {
     gm_sampler_mgr_init(&RDNA4R.samplerMgr, &RDNA4R.coreDev, 4096u);
     gm_bindless_heap_init(&RDNA4R.bindlessHeap, 65536u);
     (void)gm_shader_xlate_ctx_init(&RDNA4R.xlateCtx, sysconf(_SC_NPROCESSORS_ONLN),
-                                   GM_XLATE_STACK_BYTES,
+                                   GARNET_XLATE_POOL_STACK_BYTES,
                                    RDNA4R.cachePlan.xlate_dir, NULL, false);
 
     /* Async background cache hygiene: stale-key UUID pruning + inactive RADV dir pruning + 90%->70% trim. */
@@ -872,8 +919,11 @@ static void gm_open_radv_once(void) {
     }
 }
 
-GARNET_INTERNAL BOOL rdna4_radv_open(void) {
+GARNET_INTERNAL BOOL rdna4_radv_open(NSError **err) {
     pthread_once(&g_radvOnce, gm_open_radv_once);
+    if (!RDNA4R.ok && err) {
+        *err = rdna4_err(1, @"RADV Vulkan backend failed to open");
+    }
     return RDNA4R.ok;
 }
 

@@ -45,6 +45,22 @@ static VkBlendOp gm_mtl_blend_op(MTLBlendOperation op) {
     return ((NSUInteger)op < 5u) ? kOp[(NSUInteger)op] : VK_BLEND_OP_ADD;
 }
 
+GARNET_INTERNAL VkBlendFactor rdna4_bf(MTLBlendFactor f, BOOL *bad) {
+    if ((NSUInteger)f >= 19u) {
+        if (bad) *bad = YES;
+        return VK_BLEND_FACTOR_ONE;
+    }
+    return gm_mtl_blend_factor(f);
+}
+
+GARNET_INTERNAL VkBlendOp rdna4_bo(MTLBlendOperation op, BOOL *bad) {
+    if ((NSUInteger)op >= 5u) {
+        if (bad) *bad = YES;
+        return VK_BLEND_OP_ADD;
+    }
+    return gm_mtl_blend_op(op);
+}
+
 GARNET_INTERNAL VkRenderPass rdna4_mk_rp(const VkFormat *colorFmts, uint32_t colorCount,
                                          VkFormat dsFmt, uint32_t samples) {
     if (!RDNA4R.ok || !RDNA4R.coreDev.vk.create_render_pass) return VK_NULL_HANDLE;
@@ -85,7 +101,7 @@ GARNET_INTERNAL VkRenderPass rdna4_mk_rp(const VkFormat *colorFmts, uint32_t col
 GARNET_INTERNAL BOOL rdna4_gpl_prewarm_v4_one(NSString *sha) {
     if (!sha.length || !RDNA4R.ok) return NO;
     NSDictionary *meta = nil;
-    NSData *spv = rdna4_spv_lookup(sha, &meta);
+    NSData *spv = rdna4_spv_lookup(sha, NULL, NULL, NULL, &meta);
     if (!spv || !meta) return NO;
     NSData *json = [NSJSONSerialization dataWithJSONObject:meta options:0 error:NULL];
     if (!json) return NO;
@@ -94,7 +110,7 @@ GARNET_INTERNAL BOOL rdna4_gpl_prewarm_v4_one(NSString *sha) {
         return NO;
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
-    if (!rdna4_v4_create_set0_and_layout(&plan, VK_SHADER_STAGE_ALL_GRAPHICS, &dsl, &layout, NULL))
+    if (!rdna4_v4_create_set0_and_layout(&plan, &dsl, &layout, NULL, NULL, NULL, NULL))
         return NO;
     /* GPL 3-library fast-link flags (independent sets, no LTO). */
     const VkPipelineLayoutCreateFlags layoutFlags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT;
@@ -139,8 +155,8 @@ GARNET_INTERNAL void rdna4_gpl_prewarm_start(void) {
 @implementation RDNA4RenderPipelineState
 
 + (void)load {
-    Protocol *protos[] = { @protocol(MTLRenderPipelineState) };
-    rdna4_add_protocols(self, protos, 1u);
+    const char *n[] = { "MTLRenderPipelineState" };
+    rdna4_add_protocols(self, n, 1u, "RDNA4RenderPipelineState");
 }
 
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d
@@ -152,19 +168,65 @@ GARNET_INTERNAL void rdna4_gpl_prewarm_start(void) {
     _lbl = [d.label copy];
     _ownerToken = rdna4_vft_next_owner_token();
 
-    /* Build 256-entry Render PSO LRU key and check cache before compiling. */
+    /* Build full-state 256-entry Render PSO LRU key (formats, blend, depth/stencil, vertex desc). */
     garnet_render_pso_key_t key;
     garnet_render_pso_key_init(&key, (uint64_t)(uintptr_t)(__bridge void *)dev);
     if (d.vertexFunction) {
         NSString *vsha = rdna4_fn_sha(d.vertexFunction);
-        strncpy(key.vsha, vsha.UTF8String, sizeof(key.vsha) - 1u);
+        strncpy(key.vsha, vsha.UTF8String, sizeof(key.vsha));
+        if (d.vertexFunction.name.length) strncpy(key.vname, d.vertexFunction.name.UTF8String, sizeof(key.vname) - 1u);
     }
     if (d.fragmentFunction) {
         key.has_frag = 1u;
         NSString *fsha = rdna4_fn_sha(d.fragmentFunction);
-        strncpy(key.fsha, fsha.UTF8String, sizeof(key.fsha) - 1u);
+        strncpy(key.fsha, fsha.UTF8String, sizeof(key.fsha));
+        if (d.fragmentFunction.name.length) strncpy(key.fname, d.fragmentFunction.name.UTF8String, sizeof(key.fname) - 1u);
+    }
+    if (d.label.length) {
+        key.has_label = 1u;
+        strncpy(key.label, d.label.UTF8String, sizeof(key.label) - 1u);
     }
     key.sample_count = (uint32_t)(d.rasterSampleCount ?: 1);
+    key.raster_enabled = d.isRasterizationEnabled ? 1u : 0u;
+    key.alpha_to_coverage = d.isAlphaToCoverageEnabled ? 1u : 0u;
+    key.alpha_to_one = d.isAlphaToOneEnabled ? 1u : 0u;
+    key.depth_pf = (uint32_t)d.depthAttachmentPixelFormat;
+    key.stencil_pf = (uint32_t)d.stencilAttachmentPixelFormat;
+    for (NSUInteger i = 0; i < GARNET_RPSO_MAX_COLORS; ++i) {
+        MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[i];
+        if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
+        key.color[i].pixel_format = (uint32_t)ca.pixelFormat;
+        key.color[i].write_mask = (uint8_t)ca.writeMask;
+        key.color[i].blend_enable = ca.isBlendingEnabled ? 1u : 0u;
+        key.color[i].src_rgb = (uint8_t)ca.sourceRGBBlendFactor;
+        key.color[i].dst_rgb = (uint8_t)ca.destinationRGBBlendFactor;
+        key.color[i].rgb_op = (uint8_t)ca.rgbBlendOperation;
+        key.color[i].src_alpha = (uint8_t)ca.sourceAlphaBlendFactor;
+        key.color[i].dst_alpha = (uint8_t)ca.destinationAlphaBlendFactor;
+        key.color[i].alpha_op = (uint8_t)ca.alphaBlendOperation;
+    }
+    if (d.vertexDescriptor) {
+        for (NSUInteger i = 0; i < GARNET_RPSO_MAX_VSLOTS; ++i) {
+            MTLVertexAttributeDescriptor *ad = d.vertexDescriptor.attributes[i];
+            if (ad && ad.format != MTLVertexFormatInvalid && key.nattrs < GARNET_RPSO_MAX_VSLOTS) {
+                key.attrs[key.nattrs++] = (garnet_rpso_vattr_t){
+                    .format = (uint32_t)ad.format,
+                    .offset = (uint32_t)ad.offset,
+                    .attribute_index = (uint8_t)i,
+                    .buffer_index = (uint8_t)ad.bufferIndex,
+                };
+            }
+            MTLVertexBufferLayoutDescriptor *ld = d.vertexDescriptor.layouts[i];
+            if (ld && ld.stride != 0 && key.nlayouts < GARNET_RPSO_MAX_VSLOTS) {
+                key.layouts[key.nlayouts++] = (garnet_rpso_vlayout_t){
+                    .stride = (uint32_t)ld.stride,
+                    .step_rate = (uint32_t)ld.stepRate,
+                    .buffer_index = (uint8_t)i,
+                    .step_function = (uint8_t)ld.stepFunction,
+                };
+            }
+        }
+    }
     garnet_render_pso_key_finalize(&key);
 
     void *hit = gm_render_pso_cache_lookup(&RDNA4R.pipeMgr, &key);
@@ -174,20 +236,28 @@ GARNET_INTERNAL void rdna4_gpl_prewarm_start(void) {
     }
 
     NSData *vsSpv = nil, *fsSpv = nil;
+    NSData *vsMetaData = nil, *fsMetaData = nil;
     NSDictionary *vsMeta = nil, *fsMeta = nil;
-    RDNA4LinkCtx *vctx = rdna4x_linkage_render(d, d.vertexFunction, NO);
-    RDNA4LinkCtx *fctx = d.fragmentFunction ? rdna4x_linkage_render(d, d.fragmentFunction, YES) : nil;
+    RDNA4_LK_SCOPE;
+    rdna4x_linkage_render(d);
     if (d.vertexFunction &&
-        !rdna4x_v4_translate_render_pair(d.vertexFunction, d.fragmentFunction, vctx, fctx,
-                                         &vsSpv, &vsMeta, &fsSpv, &fsMeta, err)) {
+        !rdna4x_v4_translate_render_pair(d, &vsSpv, &fsSpv, &vsMetaData, &fsMetaData, err)) {
         return nil;
+    }
+    if (vsMetaData.length) {
+        id p = [NSJSONSerialization JSONObjectWithData:vsMetaData options:0 error:NULL];
+        if ([p isKindOfClass:NSDictionary.class]) vsMeta = (NSDictionary *)p;
+    }
+    if (fsMetaData.length) {
+        id p = [NSJSONSerialization JSONObjectWithData:fsMetaData options:0 error:NULL];
+        if ([p isKindOfClass:NSDictionary.class]) fsMeta = (NSDictionary *)p;
     }
 
     uint64_t tInit = rdna4_now();
     if (RDNA4R.ok && vsSpv.length && RDNA4R.coreDev.vk.create_graphics_pipelines) {
         const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
-        VkShaderModule vsMod = rdna4_spv_module(vsSpv, err);
-        VkShaderModule fsMod = fsSpv.length ? rdna4_spv_module(fsSpv, err) : VK_NULL_HANDLE;
+        VkShaderModule vsMod = rdna4_spv_module(vsSpv.bytes, vsSpv.length, "vertex-v4", err);
+        VkShaderModule fsMod = fsSpv.length ? rdna4_spv_module(fsSpv.bytes, fsSpv.length, "fragment-v4", err) : VK_NULL_HANDLE;
         if (vsMod != VK_NULL_HANDLE) {
             VkFormat colorFmts[8];
             VkPipelineColorBlendAttachmentState blends[8];
@@ -220,15 +290,35 @@ GARNET_INTERNAL void rdna4_gpl_prewarm_start(void) {
             }
             _rp = rdna4_mk_rp(colorFmts, nColors, dsFmt, (uint32_t)(d.rasterSampleCount ?: 1));
 
-            rdna4x_v4_bind_plan_t plan;
-            memset(&plan, 0, sizeof(plan));
+            _vbind = [RDNA4ResourceBindings new];
             if (vsMeta) {
                 NSData *jd = [NSJSONSerialization dataWithJSONObject:vsMeta options:0 error:NULL];
-                if (jd) (void)rdna4x_v4_bind_plan_parse((const char *)jd.bytes, jd.length, &plan);
+                if (jd) (void)rdna4x_v4_bind_plan_parse((const char *)jd.bytes, jd.length, &_vbind->_plan);
+            }
+            if (fsMeta) {
+                _fbind = [RDNA4ResourceBindings new];
+                NSData *fjd = [NSJSONSerialization dataWithJSONObject:fsMeta options:0 error:NULL];
+                if (fjd) (void)rdna4x_v4_bind_plan_parse((const char *)fjd.bytes, fjd.length, &_fbind->_plan);
+            }
+            rdna4x_v4_bind_plan_t merged = _vbind->_plan;
+            if (_fbind) {
+                for (uint32_t i = 0u; i < _fbind->_plan.nset0 && merged.nset0 < RDNA4X_V4_MAX_SET0; ++i) {
+                    BOOL dup = NO;
+                    for (uint32_t j = 0u; j < merged.nset0; ++j) {
+                        if (merged.set0[j].binding == _fbind->_plan.set0[i].binding) { dup = YES; break; }
+                    }
+                    if (!dup) merged.set0[merged.nset0++] = _fbind->_plan.set0[i];
+                }
+                if (_fbind->_plan.push_range_size > merged.push_range_size) {
+                    merged.push_range_size = _fbind->_plan.push_range_size;
+                }
             }
             VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
             VkPipelineLayout layout = VK_NULL_HANDLE;
-            (void)rdna4_v4_create_set0_and_layout(&plan, VK_SHADER_STAGE_ALL_GRAPHICS, &dsl, &layout, NULL);
+            (void)rdna4_v4_create_set0_and_layout(&merged, &dsl, &layout, NULL, NULL, NULL, NULL);
+            _vbind->_set0Layout = dsl;
+            _vbind->_pipeLayout = layout;
+            if (_fbind) { _fbind->_set0Layout = dsl; _fbind->_pipeLayout = layout; }
             _fast.layout = layout;
 
             VkPipelineShaderStageCreateInfo stages[2];
