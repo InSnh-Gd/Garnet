@@ -19,6 +19,7 @@ LIB_SRCS := \
 LIB_HEADERS := \
 	../garnet_cl_types.h \
 	../garnet_cl_spv_pure.h \
+	../garnet_cl_probe_pure.h \
 	../garnet_cl_vk.h \
 	../garnet_cl_compiler.h \
 	../garnet_cl_internal.h
@@ -39,6 +40,7 @@ MOCK_VK := $(BUILD)/libmock_radv_vk.$(SHLIB_EXT)
 SPV_BIN := $(BUILD)/vec_add_scale.spv
 MOCK_CLSPV := $(BUILD)/mock_clspv.sh
 TEST_BIN := $(BUILD)/test-opencl-icd
+PROBE_TEST_BIN := $(BUILD)/test-opencl-probe
 
 .PHONY: all test clean
 
@@ -63,10 +65,15 @@ $(MOCK_CLSPV): $(SPV_BIN) Makefile | $(BUILD)
 $(TEST_BIN): test-opencl-icd.c $(LIB_OPENCL) ../garnet_cl_types.h ../garnet_cl_spv_pure.h Makefile | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) test-opencl-icd.c $(TEST_LINK) -o "$@"
 
-test: $(TEST_BIN) $(MOCK_VK) $(SPV_BIN) $(MOCK_CLSPV)
+$(PROBE_TEST_BIN): test-opencl-probe.c ../garnet_cl_probe_pure.h Makefile | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) test-opencl-probe.c -o "$@"
+
+test: $(TEST_BIN) $(PROBE_TEST_BIN) $(MOCK_VK) $(SPV_BIN) $(MOCK_CLSPV)
+	"$(PROBE_TEST_BIN)"
 	GARNET_OPENCL_VK_ICD="$(MOCK_VK)" \
 	GARNET_MOCK_VK_NAME="Garnet Simulated Compute GPU" \
 	GARNET_MOCK_VK_CUS="48" \
+	GARNET_MOCK_VK_TIMESTAMP_PERIOD_NS="0.4" \
 	"$(TEST_BIN)" "$(SPV_BIN)" "$(MOCK_CLSPV)"
 
 clean:

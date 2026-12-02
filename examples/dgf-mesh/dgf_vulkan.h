@@ -82,13 +82,16 @@ static inline uint32_t dgf_vk_find_mem(const VkPhysicalDeviceMemoryProperties *m
 
 static inline void *dgf_vk_open_loader(void) {
 #ifdef __APPLE__
-    const char *names[] = { "libvulkan.1.dylib", "/usr/local/lib/libvulkan.1.dylib",
-                            "/Library/Vulkan/lib/libvulkan.1.dylib", NULL };
+    const bool is_apple = true;
 #else
-    const char *names[] = { "libvulkan.so.1", "libvulkan.so", NULL };
+    const bool is_apple = false;
 #endif
-    for (int i = 0; names[i]; ++i) {
-        void *h = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+    char candidates[GDEMO_VK_MAX_CANDIDATES][GDEMO_VK_PATH_MAX];
+    size_t n = gdemo_vk_collect_loader_candidates(
+        is_apple, getenv("GARNET_VK_LOADER"), getenv("VK_ICD_FILENAMES"),
+        candidates, GDEMO_VK_MAX_CANDIDATES);
+    for (size_t i = 0u; i < n; ++i) {
+        void *h = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
         if (h) return h;
     }
     return NULL;

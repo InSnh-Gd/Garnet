@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "garnet_cl_compiler.h"
+#include "garnet_cl_probe_pure.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -115,22 +116,16 @@ bool garnet_cl_validate_build_options(const char *options) {
 }
 
 bool garnet_cl_compiler_available(char *path_out, size_t path_cap) {
-    const char *env = getenv("GARNET_OPENCL_CLSPV");
-    if (env && env[0] != '\0') {
-        if (access(env, X_OK) == 0) {
-            if (path_out && path_cap > 0u) snprintf(path_out, path_cap, "%s", env);
-            return true;
-        }
-        return false;
-    }
-
-    static const char *const defaults[] = {
-        "/usr/local/bin/clspv",
-        "/opt/garnet/bin/clspv",
-    };
-    for (size_t i = 0u; i < sizeof(defaults) / sizeof(defaults[0]); ++i) {
-        if (access(defaults[i], X_OK) == 0) {
-            if (path_out && path_cap > 0u) snprintf(path_out, path_cap, "%s", defaults[i]);
+    char candidates[GARNET_CL_PROBE_MAX_CANDIDATES][GARNET_CL_PROBE_PATH_MAX];
+    const size_t n = garnet_cl_collect_clspv_candidates(
+        getenv("GARNET_OPENCL_CLSPV"),
+        getenv("GARNET_CLSPV"),
+        getenv("PATH"),
+        candidates,
+        GARNET_CL_PROBE_MAX_CANDIDATES);
+    for (size_t i = 0u; i < n; ++i) {
+        if (access(candidates[i], X_OK) == 0) {
+            if (path_out && path_cap > 0u) snprintf(path_out, path_cap, "%s", candidates[i]);
             return true;
         }
     }
@@ -172,8 +167,8 @@ cl_int garnet_cl_compile_opencl_c(const char *source, size_t source_len, const c
     if (!garnet_cl_compiler_available(compiler_path, sizeof(compiler_path))) {
         if (log_out && log_cap > 0u) {
             snprintf(log_out, log_cap,
-                     "garnet-opencl: online OpenCL C compiler (clspv) unavailable; set GARNET_OPENCL_CLSPV or use "
-                     "clCreateProgramWithIL with SPIR-V");
+                     "garnet-opencl: online OpenCL C compiler (clspv) unavailable; set GARNET_CLSPV (or put clspv on "
+                     "PATH) or use clCreateProgramWithIL with SPIR-V");
         }
         return CL_COMPILER_NOT_AVAILABLE;
     }

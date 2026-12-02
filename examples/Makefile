@@ -125,7 +125,7 @@ macos: | $(BUILD)
 # ---------------------------------------------------------------------------
 # Offline unit tests (ASan + UBSan) + SPIR-V validation + headless CLI smoke
 # ---------------------------------------------------------------------------
-$(BUILD)/test_dgf_block: dgf-mesh/tests/test_dgf_block.c dgf-mesh/dgf_block_pure.h | $(BUILD)
+$(BUILD)/test_dgf_block: dgf-mesh/tests/test_dgf_block.c dgf-mesh/dgf_block_pure.h common/garnet_demo_common.h | $(BUILD)
 	$(CC) $(ASANFLAGS) $< -lm -o $@
 
 $(BUILD)/test_ntbc_codec: ntbc-decode/tests/test_ntbc_codec.c ntbc-decode/ntbc_codec_pure.h common/garnet_demo_common.h | $(BUILD)

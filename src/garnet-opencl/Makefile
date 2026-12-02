@@ -19,6 +19,7 @@ SRCS := \
 HEADERS := \
 	garnet_cl_types.h \
 	garnet_cl_spv_pure.h \
+	garnet_cl_probe_pure.h \
 	garnet_cl_vk.h \
 	garnet_cl_compiler.h \
 	garnet_cl_internal.h

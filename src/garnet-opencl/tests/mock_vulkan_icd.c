@@ -244,7 +244,13 @@ static void fill_phys_props(mock_instance *inst, VkPhysicalDeviceProperties *p) 
     p->limits.maxComputeWorkGroupSize[1] = 1024u;
     p->limits.maxComputeWorkGroupSize[2] = 1024u;
     p->limits.minStorageBufferOffsetAlignment = 256u;
-    p->limits.timestampPeriod = 10.0f;
+    const char *ts_env = getenv("GARNET_MOCK_VK_TIMESTAMP_PERIOD_NS");
+    float ts_period = 10.0f;
+    if (ts_env && ts_env[0] != '\0') {
+        const float parsed = strtof(ts_env, NULL);
+        if (parsed > 0.0f) ts_period = parsed;
+    }
+    p->limits.timestampPeriod = ts_period;
 }
 
 static VKAPI_ATTR void VKAPI_CALL mock_vkGetPhysicalDeviceProperties(VkPhysicalDevice phys,

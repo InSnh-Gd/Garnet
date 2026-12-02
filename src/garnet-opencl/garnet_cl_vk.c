@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "garnet_cl_probe_pure.h"
 #include "garnet_cl_vk.h"
 
 #include <dlfcn.h>
@@ -60,29 +61,54 @@ static uint32_t find_memory_type(const VkPhysicalDeviceMemoryProperties *props, 
 }
 
 static void *open_vk_icd_library(void) {
-    const char *env_path = getenv("GARNET_OPENCL_VK_ICD");
-    if (env_path && env_path[0] != '\0') {
-        return dlopen(env_path, RTLD_LOCAL | RTLD_NOW);
-    }
-
 #ifdef __APPLE__
-    static const char *const candidates[] = {
-        "/usr/local/lib/libvulkan_radeon.dylib",
-        "/Library/Application Support/Garnet/libvulkan_radeon.dylib",
-        "libvulkan_radeon.dylib",
-    };
+    const bool is_apple = true;
 #else
-    static const char *const candidates[] = {
-        "libvulkan_radeon.so",
-        "libvulkan.so.1",
-    };
+    const bool is_apple = false;
 #endif
+    char candidates[GARNET_CL_PROBE_MAX_CANDIDATES][GARNET_CL_PROBE_PATH_MAX];
+    const size_t n = garnet_cl_vk_collect_icd_candidates(
+        is_apple,
+        getenv("GARNET_OPENCL_VK_ICD"),
+        getenv("GARNET_VK_ICD"),
+        getenv("VK_ICD_FILENAMES"),
+        getenv("DYLD_LIBRARY_PATH"),
+        candidates,
+        GARNET_CL_PROBE_MAX_CANDIDATES);
 
-    for (size_t i = 0u; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
+    for (size_t i = 0u; i < n; ++i) {
         void *h = dlopen(candidates[i], RTLD_LOCAL | RTLD_NOW);
         if (h) return h;
     }
     return NULL;
+}
+
+static uint32_t probe_platform_max_clock_mhz(const VkPhysicalDevicePCIBusInfoPropertiesEXT *pci_info,
+                                             bool has_pci_info) {
+#ifdef __linux__
+    if (has_pci_info && pci_info) {
+        char path[256];
+        const int n = snprintf(path, sizeof(path),
+                               "/sys/bus/pci/devices/%04x:%02x:%02x.%u/pp_dpm_sclk",
+                               pci_info->pciDomain, pci_info->pciBus,
+                               pci_info->pciDevice, pci_info->pciFunction);
+        if (n > 0 && (size_t)n < sizeof(path)) {
+            FILE *fp = fopen(path, "rb");
+            if (fp) {
+                char buf[1024];
+                const size_t nr = fread(buf, 1u, sizeof(buf) - 1u, fp);
+                fclose(fp);
+                buf[nr] = '\0';
+                const uint32_t mhz = garnet_cl_parse_dpm_sclk_mhz(buf);
+                if (mhz > 0u) return mhz;
+            }
+        }
+    }
+#else
+    (void)pci_info;
+    (void)has_pci_info;
+#endif
+    return 0u;
 }
 
 static bool load_device_functions(garnet_vk_instance *vk, garnet_vk_device *dev) {
@@ -217,6 +243,8 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
 
     const bool has_amd_core_props =
         exts && has_vk_ext(exts, ext_count, VK_AMD_SHADER_CORE_PROPERTIES_EXTENSION_NAME);
+    const bool has_pci_bus_info =
+        exts && has_vk_ext(exts, ext_count, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME);
 
     VkPhysicalDeviceProperties base_props;
     memset(&base_props, 0, sizeof(base_props));
@@ -232,8 +260,18 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
     VkPhysicalDeviceShaderCorePropertiesAMD amd_core_props;
     memset(&amd_core_props, 0, sizeof(amd_core_props));
     amd_core_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_PROPERTIES_AMD;
+
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci_bus_props;
+    memset(&pci_bus_props, 0, sizeof(pci_bus_props));
+    pci_bus_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
+
+    void **tail_next = &maint3_props.pNext;
     if (has_amd_core_props) {
-        maint3_props.pNext = &amd_core_props;
+        *tail_next = &amd_core_props;
+        tail_next = &amd_core_props.pNext;
+    }
+    if (has_pci_bus_info) {
+        *tail_next = &pci_bus_props;
     }
 
     if (vk->disp.get_physical_device_properties2) {
@@ -298,7 +336,9 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
         const uint32_t est = (inv >= dev->subgroup_size && dev->subgroup_size > 0u) ? (inv / dev->subgroup_size) : 16u;
         dev->compute_units = est > 0u ? est : 1u;
     }
-    dev->max_clock_mhz = 1000u;
+    const uint32_t platform_mhz = probe_platform_max_clock_mhz(&pci_bus_props, has_pci_bus_info);
+    dev->max_clock_mhz = garnet_cl_derive_max_clock_mhz(
+        getenv("GARNET_OPENCL_MAX_CLOCK_MHZ"), platform_mhz, dev->timestamp_period_ns);
 
     dev->max_work_group_size =
         base_props.limits.maxComputeWorkGroupInvocations > 0u ? base_props.limits.maxComputeWorkGroupInvocations : 256u;

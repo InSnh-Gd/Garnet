@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int g_cb_count = 0;
 static cl_int g_cb_last_status = 999;
@@ -106,6 +107,19 @@ static void test_platform_and_device(cl_platform_id *plat_out, cl_device_id *dev
     const char *expected_cus = getenv("GARNET_MOCK_VK_CUS");
     if (expected_cus && expected_cus[0]) {
         assert(cus == (cl_uint)atoi(expected_cus));
+    }
+
+    cl_uint max_clk = 0u;
+    assert(clGetDeviceInfo(dev, CL_DEVICE_MAX_CLOCK_FREQUENCY, sizeof(max_clk), &max_clk, NULL) == CL_SUCCESS);
+    const char *ts_period_env = getenv("GARNET_MOCK_VK_TIMESTAMP_PERIOD_NS");
+    if (ts_period_env && ts_period_env[0]) {
+        const double p = strtod(ts_period_env, NULL);
+        if (p > 0.0 && p < 2.0) {
+            const cl_uint expected_mhz = (cl_uint)(1000.0 / p + 0.5);
+            assert(max_clk == expected_mhz);
+        }
+    } else {
+        assert(max_clk > 0u);
     }
 
     cl_version dver = 0u;
@@ -584,7 +598,7 @@ static void test_source_compiler_hook(cl_platform_id plat, cl_device_id dev, con
     assert(clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_LOG, sizeof(log), log, NULL) == CL_SUCCESS);
     assert(strstr(log, "clspv") != NULL);
 
-    /* Valid external clspv script succeeds cleanly with whitelisted flags */
+    /* Valid external clspv script succeeds cleanly via GARNET_OPENCL_CLSPV, GARNET_CLSPV, and PATH */
     setenv("GARNET_OPENCL_CLSPV", mock_clspv_path, 1);
     assert(clBuildProgram(prog, 1u, &dev, "-cl-std=CL3.0 -cl-mad-enable -DFACTOR=2", NULL, NULL) == CL_SUCCESS);
     cl_kernel k = clCreateKernel(prog, "vec_add_scale", &err);
@@ -592,6 +606,42 @@ static void test_source_compiler_hook(cl_platform_id plat, cl_device_id dev, con
     assert(clReleaseKernel(k) == CL_SUCCESS);
 
     unsetenv("GARNET_OPENCL_CLSPV");
+
+    /* GARNET_CLSPV explicit override (fail-closed on bad path, succeeds on valid path) */
+    cl_program prog_env = clCreateProgramWithSource(ctx, 1u, &src, NULL, &err);
+    assert(prog_env != NULL && err == CL_SUCCESS);
+    setenv("GARNET_CLSPV", "/nonexistent/clspv", 1);
+    assert(clBuildProgram(prog_env, 1u, &dev, "-cl-std=CL3.0", NULL, NULL) == CL_COMPILER_NOT_AVAILABLE);
+    setenv("GARNET_CLSPV", mock_clspv_path, 1);
+    assert(clBuildProgram(prog_env, 1u, &dev, "-cl-std=CL3.0 -DFACTOR=3", NULL, NULL) == CL_SUCCESS);
+    unsetenv("GARNET_CLSPV");
+    assert(clReleaseProgram(prog_env) == CL_SUCCESS);
+
+    /* PATH lookup resolves clspv without hardcoded /usr/local/bin/clspv */
+    cl_program prog_path = clCreateProgramWithSource(ctx, 1u, &src, NULL, &err);
+    assert(prog_path != NULL && err == CL_SUCCESS);
+    char path_dir[] = "/tmp/garnet_clspv_dir_XXXXXX";
+    assert(mkdtemp(path_dir) != NULL);
+    char link_path[512];
+    snprintf(link_path, sizeof(link_path), "%s/clspv", path_dir);
+    assert(symlink(mock_clspv_path, link_path) == 0);
+    const char *old_path = getenv("PATH");
+    char *saved_path = old_path ? strdup(old_path) : NULL;
+    char new_path[4096];
+    snprintf(new_path, sizeof(new_path), "%s%s%s", path_dir, (saved_path && saved_path[0]) ? ":" : "",
+             saved_path ? saved_path : "");
+    setenv("PATH", new_path, 1);
+    assert(clBuildProgram(prog_path, 1u, &dev, "-cl-std=CL3.0 -DFACTOR=4", NULL, NULL) == CL_SUCCESS);
+    if (saved_path) {
+        setenv("PATH", saved_path, 1);
+        free(saved_path);
+    } else {
+        unsetenv("PATH");
+    }
+    unlink(link_path);
+    rmdir(path_dir);
+    assert(clReleaseProgram(prog_path) == CL_SUCCESS);
+
     assert(clReleaseProgram(prog) == CL_SUCCESS);
     assert(clReleaseContext(ctx) == CL_SUCCESS);
     printf("[PASS] test_source_compiler_hook\n");

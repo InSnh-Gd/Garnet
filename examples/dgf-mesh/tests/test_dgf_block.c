@@ -1,11 +1,14 @@
+#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "../dgf_block_pure.h"
+#include "../../common/garnet_demo_common.h"
 
 static void test_single_block_1_to_64_tris(void) {
     // Verify round-trip bit-exact vertex coordinates and indices across 1..64 triangle blocks
@@ -182,9 +185,38 @@ static void test_obj_loader_and_negative_bounds(void) {
     printf("PASS: dgf_obj_loader_and_negative_bounds\n");
 }
 
+static void test_vk_loader_candidate_priority(void) {
+    char json_path[] = "/tmp/garnet_demo_icd_XXXXXX";
+    int fd = mkstemp(json_path);
+    assert(fd >= 0);
+    const char *manifest = "{\"ICD\":{\"library_path\":\"/opt/garnet/libvulkan_radeon.dylib\"}}\n";
+    assert(write(fd, manifest, strlen(manifest)) == (ssize_t)strlen(manifest));
+    close(fd);
+
+    char out[GDEMO_VK_MAX_CANDIDATES][GDEMO_VK_PATH_MAX];
+    size_t n = gdemo_vk_collect_loader_candidates(
+        true, "/custom/libvulkan.1.dylib", json_path, out, GDEMO_VK_MAX_CANDIDATES);
+    int idx_env = -1, idx_icd = -1, idx_bundle = -1, idx_vulkan = -1, idx_usr = -1;
+    for (size_t i = 0u; i < n; ++i) {
+        if (strcmp(out[i], "/custom/libvulkan.1.dylib") == 0) idx_env = (int)i;
+        if (strcmp(out[i], "/opt/garnet/libvulkan_radeon.dylib") == 0) idx_icd = (int)i;
+        if (strcmp(out[i], "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib") == 0) idx_bundle = (int)i;
+        if (strcmp(out[i], "/Library/Vulkan/lib/libvulkan.1.dylib") == 0) idx_vulkan = (int)i;
+        if (strcmp(out[i], "/usr/local/lib/libvulkan.1.dylib") == 0) idx_usr = (int)i;
+    }
+    assert(idx_env == 0);
+    assert(idx_icd > idx_env);
+    assert(idx_bundle > idx_icd);
+    assert(idx_vulkan > idx_bundle);
+    assert(idx_usr > idx_vulkan);
+    remove(json_path);
+    printf("PASS: dgf_vk_loader_candidate_priority\n");
+}
+
 int main(void) {
     test_single_block_1_to_64_tris();
     test_watertight_and_compression_ratio();
     test_obj_loader_and_negative_bounds();
+    test_vk_loader_candidate_priority();
     return 0;
 }

@@ -240,4 +240,99 @@ static inline uint32_t gdemo_arg_u32(int argc, char **argv, const char *flag, ui
     return s ? (uint32_t)strtoul(s, NULL, 10) : def;
 }
 
+#define GDEMO_VK_MAX_CANDIDATES 16u
+#define GDEMO_VK_PATH_MAX       512u
+
+static inline void gdemo_vk_push_unique(
+    char out[][GDEMO_VK_PATH_MAX], size_t max_out, size_t *count, const char *path) {
+    if (!path || path[0] == '\0' || *count >= max_out) return;
+    for (size_t i = 0u; i < *count; ++i) {
+        if (strcmp(out[i], path) == 0) return;
+    }
+    int n = snprintf(out[*count], GDEMO_VK_PATH_MAX, "%s", path);
+    if (n > 0 && (size_t)n < GDEMO_VK_PATH_MAX) (*count)++;
+}
+
+static inline bool gdemo_vk_parse_icd_json(const char *json_path, char *out, size_t cap) {
+    FILE *fp = fopen(json_path, "rb");
+    if (!fp) return false;
+    char buf[4096];
+    size_t nr = fread(buf, 1u, sizeof(buf) - 1u, fp);
+    fclose(fp);
+    buf[nr] = '\0';
+    const char *key = strstr(buf, "\"library_path\"");
+    if (!key) return false;
+    const char *p = key + strlen("\"library_path\"");
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p != ':') return false;
+    p++;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p != '"') return false;
+    p++;
+    char raw[GDEMO_VK_PATH_MAX];
+    size_t rlen = 0u;
+    while (*p && *p != '"') {
+        if (*p == '\\' && p[1] != '\0') p++;
+        if (rlen + 1u >= sizeof(raw)) return false;
+        raw[rlen++] = *p++;
+    }
+    if (*p != '"' || rlen == 0u) return false;
+    raw[rlen] = '\0';
+    if (raw[0] == '/') {
+        int n = snprintf(out, cap, "%s", raw);
+        return n > 0 && (size_t)n < cap;
+    }
+    const char *rel = (raw[0] == '.' && raw[1] == '/') ? (raw + 2) : raw;
+    const char *slash = strrchr(json_path, '/');
+    int n = slash ? snprintf(out, cap, "%.*s/%s", (int)(slash - json_path), json_path, rel)
+                  : snprintf(out, cap, "%s", rel);
+    return n > 0 && (size_t)n < cap;
+}
+
+static inline size_t gdemo_vk_collect_loader_candidates(
+    bool is_apple,
+    const char *garnet_vk_loader_env,
+    const char *vk_icd_filenames_env,
+    char out[][GDEMO_VK_PATH_MAX],
+    size_t max_out) {
+    size_t count = 0u;
+    if (!out || max_out == 0u) return 0u;
+
+    gdemo_vk_push_unique(out, max_out, &count, garnet_vk_loader_env);
+
+    if (vk_icd_filenames_env && vk_icd_filenames_env[0] != '\0') {
+        const char *p = vk_icd_filenames_env;
+        while (*p) {
+            const char *sep = strchr(p, ':');
+            size_t len = sep ? (size_t)(sep - p) : strlen(p);
+            if (len > 0u && len < GDEMO_VK_PATH_MAX) {
+                char entry[GDEMO_VK_PATH_MAX];
+                memcpy(entry, p, len);
+                entry[len] = '\0';
+                char resolved[GDEMO_VK_PATH_MAX];
+                if (gdemo_vk_parse_icd_json(entry, resolved, sizeof(resolved))) {
+                    gdemo_vk_push_unique(out, max_out, &count, resolved);
+                } else {
+                    gdemo_vk_push_unique(out, max_out, &count, entry);
+                }
+            }
+            if (!sep) break;
+            p = sep + 1;
+        }
+    }
+
+    if (is_apple) {
+        gdemo_vk_push_unique(
+            out, max_out, &count,
+            "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib");
+        gdemo_vk_push_unique(out, max_out, &count, "/Library/Vulkan/lib/libvulkan.1.dylib");
+        gdemo_vk_push_unique(out, max_out, &count, "libvulkan.1.dylib");
+        gdemo_vk_push_unique(out, max_out, &count, "/usr/local/lib/libvulkan.1.dylib");
+    } else {
+        gdemo_vk_push_unique(out, max_out, &count, "libvulkan.so.1");
+        gdemo_vk_push_unique(out, max_out, &count, "libvulkan.so");
+    }
+    return count;
+}
+
 #endif
