@@ -5,6 +5,7 @@
 
 #ifdef __APPLE__
 
+#include <Availability.h>
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -23,11 +24,8 @@
 #include <string.h>
 #include <sys/sysctl.h>
 
-#ifndef kAudioObjectPropertyElementMain
+#if !defined(__MAC_OS_X_VERSION_MAX_ALLOWED) || (__MAC_OS_X_VERSION_MAX_ALLOWED < 120000)
 #define kAudioObjectPropertyElementMain kAudioObjectPropertyElementMaster
-#endif
-
-#ifndef kIOMainPortDefault
 #define kIOMainPortDefault kIOMasterPortDefault
 #endif
 
@@ -317,8 +315,11 @@ static size_t discover_eligible_displays(struct garnet_audio_display_desc *out_d
 			continue;
 		}
 
-		CFDictionaryRef params = IODisplayCopyParameters(svc, kNilOptions);
-		if (params == NULL) {
+		CFDictionaryRef params = NULL;
+		if (IODisplayCopyParameters(svc, kNilOptions, &params) != KERN_SUCCESS || params == NULL) {
+			if (params != NULL) {
+				CFRelease(params);
+			}
 			IOObjectRelease(svc);
 			continue;
 		}

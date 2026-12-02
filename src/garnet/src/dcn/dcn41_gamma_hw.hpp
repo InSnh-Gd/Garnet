@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet contributors
+//
+// dcn41_gamma_hw.hpp: Narrow C++17 hardware facade for DCN 4.1 MPCC_OGAM
+// (1D PWL LUT) and CM_POST_CSC (3x4 S3.13 color matrix) programming.
+//
+// Design invariants:
+// - Fixed-point integer arithmetic only.
+// - Programs inactive RAM bank (RAMA vs RAMB) and flips MPCC_OGAM_SELECT /
+//   CM_POST_CSC_MODE atomically on hardware VUpdate (zero tearing, zero busy-wait).
+// - Zero fbLock acquisition; uses its own dedicated lock when in kernel.
+// - Strict HDR10 PQ lock guard: refuses SDR OGAM/CSC writes while HDR10 is active.
+// - Respects GARNET_BOOTKC_LATEBIND (safe no-op hardware backend when late-bound).
+
+#ifndef GARNET_DCN41_GAMMA_HW_HPP
+#define GARNET_DCN41_GAMMA_HW_HPP
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifndef GARNET_BOOTKC_LATEBIND
+#define GARNET_BOOTKC_LATEBIND 0
+#endif
+
+#include "dcn41_gamma_pure.h"
+
+#ifdef KERNEL
+struct _IOLock;
+typedef struct _IOLock IOLock;
+#endif
+
+namespace garnet {
+namespace dcn {
+
+struct GammaMmioOps {
+    uint32_t (*read32)(void *ctx, uint32_t segIdx, uint32_t regOff);
+    bool (*write32)(void *ctx, uint32_t segIdx, uint32_t regOff, uint32_t val);
+    void *ctx;
+};
+
+class DisplayGammaController {
+public:
+    DisplayGammaController() = default;
+
+    // Bind explicit MMIO callbacks (used by unit tests or custom hardware adapters).
+    // Passing nullptr for read32/write32 restores the default DCN 4.1 kernel MMIO backend.
+    void setMmioOps(const GammaMmioOps &ops);
+
+    // Program MPCC_OGAM from macOS IOFramebuffer::setGammaTable arguments.
+    // syncToVbl is honored natively via DCN double-buffered RAMA/RAMB VUpdate latching.
+    dcn41_gamma_status_t applyGammaTable(uint32_t pipe,
+                                         uint32_t channelCount,
+                                         uint32_t dataCount,
+                                         uint32_t dataWidth,
+                                         const void *data,
+                                         bool syncToVbl = true);
+
+    // Program MPCC_OGAM from macOS IOFramebuffer::setCLUTWithEntries (256 x 16-bit RGB).
+    dcn41_gamma_status_t applyClut(uint32_t pipe,
+                                   const dcn41_clut_entry_t *entries,
+                                   uint32_t entryCount);
+
+    // Program CM_POST_CSC 3x4 color matrix (Q16.16 signed input -> S3.13 hardware).
+    dcn41_gamma_status_t applyPostCsc(uint32_t pipe,
+                                      const dcn41_csc_matrix_q16_t *matrix);
+
+    // Toggle HDR10 PQ lock guard for a pipe.
+    // Entering HDR10 forces MPCC_OGAM / CM_POST_CSC to clean BYPASS while preserving
+    // the SDR snapshot; leaving HDR10 restores the preserved SDR LUT/CSC if valid.
+    dcn41_gamma_status_t setHdr10Active(uint32_t pipe, bool hdr10Active);
+
+    // S3 suspend / resume lifecycle: quiesce blocks MMIO without discarding snapshots;
+    // restorePipeAfterResume replays the last valid SDR LUT/CSC onto the inactive bank.
+    void quiesceForS3(uint32_t pipe);
+    void quiesceAllForS3();
+    dcn41_gamma_status_t restorePipeAfterResume(uint32_t pipe);
+
+    // Read a snapshot of pipe state (metadata + counters + active bank).
+    bool getPipeState(uint32_t pipe, dcn41_gamma_pipe_state_t *outState) const;
+
+    // Reset all software pipe snapshots (for clean test or unload teardown).
+    void resetState();
+
+private:
+    void lock() const;
+    void unlock() const;
+
+    bool hasMmioLocked() const;
+    uint32_t rd32Locked(uint32_t segIdx, uint32_t regOff) const;
+    bool wr32Locked(uint32_t segIdx, uint32_t regOff, uint32_t val) const;
+
+    dcn41_gamma_status_t programOgamLocked(uint32_t pipe, const dcn41_gamma_pwl_t &pwl);
+    dcn41_gamma_status_t programCscLocked(uint32_t pipe, const dcn41_csc_encoded_t &csc);
+    dcn41_gamma_status_t forceBypassLocked(uint32_t pipe);
+
+    GammaMmioOps fMmio { nullptr, nullptr, nullptr };
+    dcn41_gamma_pipe_state_t fPipes[DCN41_GAMMA_MAX_PIPES] {};
+    dcn41_gamma_pwl_t fScratchPwl {};
+    dcn41_csc_encoded_t fScratchCsc {};
+#ifdef KERNEL
+    mutable IOLock *fLock { nullptr };
+#endif
+};
+
+// Shared process/kext-wide singleton (trivially zero-initialized, zero static destructors).
+DisplayGammaController &sharedDisplayGammaController();
+
+}  // namespace dcn
+}  // namespace garnet
+
+#endif  // GARNET_DCN41_GAMMA_HW_HPP

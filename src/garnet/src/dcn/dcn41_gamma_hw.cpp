@@ -1,0 +1,582 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet contributors
+//
+// dcn41_gamma_hw.cpp: DCN 4.1 MPCC_OGAM and CM_POST_CSC hardware controller.
+//
+// All kernel MMIO writes pass through dcn41_allow_write() and the Navi 44
+// ODM_MEM_PWR_CTRL2 hazard guard. Does not acquire fbLock or busy-wait.
+
+#include "dcn41_gamma_hw.hpp"
+
+#ifdef KERNEL
+#include <IOKit/IOLocks.h>
+#if !GARNET_BOOTKC_LATEBIND
+#include "dcn41_hazard_pure.h"
+#include "dcn_internal.hpp"
+#endif
+#endif
+
+namespace garnet {
+namespace dcn {
+namespace {
+
+void copy_bytes(void *dst, const void *src, size_t len) {
+    uint8_t *d = static_cast<uint8_t *>(dst);
+    const uint8_t *s = static_cast<const uint8_t *>(src);
+    for (size_t i = 0u; i < len; ++i) {
+        d[i] = s[i];
+    }
+}
+
+#if defined(KERNEL) && !GARNET_BOOTKC_LATEBIND
+
+uint32_t kernel_dcn_rd32(void *, uint32_t segIdx, uint32_t regOff) {
+    if (!__atomic_load_n(&rdna4dcn::gDcn.armed, __ATOMIC_ACQUIRE) ||
+        rdna4dcn::gDcn.dev == nullptr || segIdx >= DCN41_NUM_SEGS) {
+        return 0xFFFFFFFFu;
+    }
+    if (rdna4dcn_hazard::is_odm_mem_pwr_ctrl2_seg(segIdx, regOff)) {
+        return 0xFFFFFFFFu;
+    }
+    const uint32_t absAddr = dcn41_abs_rd(&rdna4dcn::gDcn.d, regOff, segIdx);
+    if (absAddr == DCN41_BAD_OFFSET) {
+        return 0xFFFFFFFFu;
+    }
+    return rdna4dcn::dcn_rreg(&rdna4dcn::gDcn, absAddr);
+}
+
+bool kernel_dcn_wr32(void *, uint32_t segIdx, uint32_t regOff, uint32_t val) {
+    if (!__atomic_load_n(&rdna4dcn::gDcn.armed, __ATOMIC_ACQUIRE) ||
+        rdna4dcn::gDcn.dev == nullptr || segIdx >= DCN41_NUM_SEGS) {
+        return false;
+    }
+    if (rdna4dcn_hazard::is_odm_mem_pwr_ctrl2_seg(segIdx, regOff)) {
+        return false;
+    }
+    if (!rdna4dcn::dcn_display_txn_ok("dcn-gamma")) {
+        return false;
+    }
+    const uint32_t absAddr = dcn41_abs(&rdna4dcn::gDcn.d, regOff, segIdx);
+    if (absAddr == DCN41_BAD_OFFSET) {
+        return false;
+    }
+    if (!dcn41_allow_write(&rdna4dcn::gDcn.allow, absAddr, val, "dcn-gamma")) {
+        return false;
+    }
+    amdgpu::WREG32(*rdna4dcn::gDcn.dev, absAddr, val);
+    return true;
+}
+
+#endif  // defined(KERNEL) && !GARNET_BOOTKC_LATEBIND
+
+DisplayGammaController gSharedGammaController;
+
+}  // namespace
+
+DisplayGammaController &sharedDisplayGammaController() {
+    return gSharedGammaController;
+}
+
+void DisplayGammaController::lock() const {
+#ifdef KERNEL
+    IOLock *lk = __atomic_load_n(&fLock, __ATOMIC_ACQUIRE);
+    if (lk == nullptr) {
+        IOLock *fresh = IOLockAlloc();
+        if (fresh != nullptr) {
+            IOLock *expected = nullptr;
+            if (__atomic_compare_exchange_n(&fLock, &expected, fresh, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                lk = fresh;
+            } else {
+                IOLockFree(fresh);
+                lk = expected;
+            }
+        }
+    }
+    if (lk != nullptr) {
+        IOLockLock(lk);
+    }
+#endif
+}
+
+void DisplayGammaController::unlock() const {
+#ifdef KERNEL
+    IOLock *lk = __atomic_load_n(&fLock, __ATOMIC_ACQUIRE);
+    if (lk != nullptr) {
+        IOLockUnlock(lk);
+    }
+#endif
+}
+
+void DisplayGammaController::setMmioOps(const GammaMmioOps &ops) {
+    lock();
+    fMmio = ops;
+    unlock();
+}
+
+bool DisplayGammaController::hasMmioLocked() const {
+    if (fMmio.read32 != nullptr && fMmio.write32 != nullptr) {
+        return true;
+    }
+#if defined(KERNEL) && !GARNET_BOOTKC_LATEBIND
+    return __atomic_load_n(&rdna4dcn::gDcn.armed, __ATOMIC_ACQUIRE) &&
+           rdna4dcn::gDcn.dev != nullptr;
+#else
+    return false;
+#endif
+}
+
+uint32_t DisplayGammaController::rd32Locked(uint32_t segIdx, uint32_t regOff) const {
+    if (fMmio.read32 != nullptr) {
+        return fMmio.read32(fMmio.ctx, segIdx, regOff);
+    }
+#if defined(KERNEL) && !GARNET_BOOTKC_LATEBIND
+    return kernel_dcn_rd32(nullptr, segIdx, regOff);
+#else
+    (void)segIdx;
+    (void)regOff;
+    return 0xFFFFFFFFu;
+#endif
+}
+
+bool DisplayGammaController::wr32Locked(uint32_t segIdx, uint32_t regOff, uint32_t val) const {
+    if (fMmio.write32 != nullptr) {
+        return fMmio.write32(fMmio.ctx, segIdx, regOff, val);
+    }
+#if defined(KERNEL) && !GARNET_BOOTKC_LATEBIND
+    return kernel_dcn_wr32(nullptr, segIdx, regOff, val);
+#else
+    (void)segIdx;
+    (void)regOff;
+    (void)val;
+    return false;
+#endif
+}
+
+dcn41_gamma_status_t DisplayGammaController::programOgamLocked(uint32_t pipe,
+                                                               const dcn41_gamma_pwl_t &pwl) {
+    if (!hasMmioLocked()) {
+        return DCN41_GAMMA_ERR_HW_UNAVAILABLE;
+    }
+
+    dcn41_gamma_pipe_state_t &st = fPipes[pipe];
+    const uint32_t ctrlOff = dcn41_mpcc_ogam_off(pipe, DCN41_MPCC_OGAM_REL_CONTROL);
+
+    if (pwl.is_identity) {
+        const uint32_t bypassVal = dcn41_gamma_make_ogam_control(true, 0u);
+        if (!wr32Locked(DCN41_GAMMA_SEG3_IDX, ctrlOff, bypassVal)) {
+            return DCN41_GAMMA_ERR_HW_WRITE_FAILED;
+        }
+        st.bypass_switches++;
+        st.ogam_updates++;
+        return DCN41_GAMMA_OK;
+    }
+
+    // Ensure OGAM SRAM is powered on (clear PWR_FORCE, set PWR_DIS) without busy-waiting.
+    const uint32_t pwrOff = dcn41_mpcc_mem_pwr_ctrl_off(pipe);
+    uint32_t pwrVal = rd32Locked(DCN41_GAMMA_SEG3_IDX, pwrOff);
+    if (pwrVal == 0xFFFFFFFFu) {
+        pwrVal = 0u;
+    }
+    pwrVal &= ~DCN41_MPCC_OGAM_MEM_PWR_FORCE_MASK;
+    pwrVal |= DCN41_MPCC_OGAM_MEM_PWR_DIS_BIT;
+    if (!wr32Locked(DCN41_GAMMA_SEG3_IDX, pwrOff, pwrVal)) {
+        return DCN41_GAMMA_ERR_HW_WRITE_FAILED;
+    }
+
+    // Choose inactive bank (RAMA vs RAMB) from live hardware status for tear-free VUpdate flip.
+    const uint32_t curCtrl = rd32Locked(DCN41_GAMMA_SEG3_IDX, ctrlOff);
+    const uint8_t targetBank = dcn41_gamma_choose_inactive_ogam_bank(
+        (curCtrl == 0xFFFFFFFFu) ? 0u : curCtrl);
+
+    const uint32_t lutIdxOff = dcn41_mpcc_ogam_off(pipe, DCN41_MPCC_OGAM_REL_LUT_INDEX);
+    const uint32_t lutDataOff = dcn41_mpcc_ogam_off(pipe, DCN41_MPCC_OGAM_REL_LUT_DATA);
+    const uint32_t lutCtrlOff = dcn41_mpcc_ogam_off(pipe, DCN41_MPCC_OGAM_REL_LUT_CONTROL);
+
+    if (pwl.channels_identical) {
+        if (!wr32Locked(DCN41_GAMMA_SEG3_IDX, lutCtrlOff,
+                        dcn41_gamma_make_lut_control(targetBank, DCN41_MPCC_OGAM_LUT_WRITE_MASK_ALL)) ||
+            !wr32Locked(DCN41_GAMMA_SEG3_IDX, lutIdxOff, 0u)) {
+            return DCN41_GAMMA_ERR_HW_WRITE_FAILED;
+        }
+        for (uint32_t i = 0u; i < DCN41_GAMMA_PWL_ENTRIES; ++i) {
+            if (!wr32Locked(DCN41_GAMMA_SEG3_IDX, lutDataOff, pwl.lut_data[0][i])) {
+                return DCN41_GAMMA_ERR_HW_WRITE_FAILED;
+            }
+        }
+    } else {
+        static const uint32_t kChanMasks[3] = {
+            DCN41_MPCC_OGAM_LUT_WRITE_MASK_R,
+            DCN41_MPCC_OGAM_LUT_WRITE_MASK_G,
+            DCN41_MPCC_OGAM_LUT_WRITE_MASK_B,
+        };
+        for (uint32_t c = 0u; c < 3u; ++c) {
+            if (!wr32Locked(DCN41_GAMMA_SEG3_IDX, lutCtrlOff,
+                            dcn41_gamma_make_lut_control(targetBank, kChanMasks[c])) ||
+                !wr32Locked(DCN41_GAMMA_SEG3_IDX, lutIdxOff, 0u)) {
+                return DCN41_GAMMA_ERR_HW_WRITE_FAILED;
+            }
+            for (uint32_t i = 0u; i < DCN41_GAMMA_PWL_ENTRIES; ++i) {
+                if (!wr32Locked(DCN41_GAMMA_SEG3_IDX, lutDataOff, pwl.lut_data[c][i])) {
+                    return DCN41_GAMMA_ERR_HW_WRITE_FAILED;
+                }
+            }
+        }
+    }
+
+    // Program PWL start/end/offset/region descriptors for the inactive bank.
+    // Hardware channel order in register map is B, G, R; pwl array index is R=0, G=1, B=2.
+    if (!wr32Locked(DCN41_GAMMA_SEG3_IDX,
+                    dcn41_mpcc_ogam_bank_off(pipe, targetBank, DCN41_MPCC_OGAM_BANK_START_CNTL_B),
+                    pwl.start_cntl[2]) ||
+        !wr32Locked(DCN41_GAMMA_SEG3_IDX,
+                    dcn41_mpcc_ogam_bank_off(pipe, targetBank, DCN41_MPCC_OGAM_BANK_START_CNTL_G),
+                    pwl.start_cntl[1]) ||
+        !wr32Locked(DCN41_GAMMA_SEG3_IDX,
+                    dcn41_mpcc_ogam_bank_off(pipe, targetBank, DCN41_MPCC_OGAM_BANK_START_CNTL_R),
+                    pwl.start_cntl[0]) ||
+        !wr32Locked(DCN41_GAMMA_SEG3_IDX,
+                    dcn41_mpcc_ogam_bank_off(pipe, targetBank, DCN41_MPCC_OGAM_BANK_START_SLOPE_B),
+                    pwl.start_slope[2]) ||
+        !wr32Locked(DCN41_GAMMA_SEG3_IDX,
+                    dcn41_mpcc_ogam_bank_off(pipe, targetBank, DCN41_MPCC_OGAM_BANK_START_SLOPE_G),
+                    pwl.start_slope[1]) ||
+        !wr32Locked(DCN41_GAMMA_SEG3_IDX,
+                    dcn41_mpcc_ogam_bank_off(pipe, targetBank, DCN41_MPCC_OGAM_BANK_START_SLOPE_R),
+                    pwl.start_slope[0]) ||
+        !wr32Locked(DCN41_GAMMA_SEG3_IDX,
+                    dcn41_mpcc_ogam_bank_off(pipe, targetBank, DCN41_MPCC_OGAM_BANK_START_BASE_B),
+                    pwl.start_base[2]) ||
+        !wr32Locked(DCN41_GAMMA_SEG3_IDX,
+                    dcn41_mpcc_ogam_bank_off(pipe, targetBank, DCN41_MPCC_OGAM_BANK_START_BASE_G),
+                    pwl.start_base[1]) ||
+        !wr32Locked(DCN41_GAMMA_SEG3_IDX,
+                    dcn41_mpcc_ogam_bank_off(pipe, targetBank, DCN41_MPCC_OGAM_BANK_START_BASE_R),
+                    pwl.start_base[0]) ||
+        !wr32Locked(DCN41_GAMMA_SEG3_IDX,
+                    dcn41_mpcc_ogam_bank_off(pipe, targetBank, DCN41_MPCC_OGAM_BANK_END_CNTL1_B),
+                    pwl.end_cntl1[2]) ||
+        !wr32Locked(DCN41_GAMMA_SEG3_IDX,
+                    dcn41_mpcc_ogam_bank_off(pipe, targetBank, DCN41_MPCC_OGAM_BANK_END_CNTL2_B),
+                    pwl.end_cntl2[2]) ||
+        !wr32Locked(DCN41_GAMMA_SEG3_IDX,
+                    dcn41_mpcc_ogam_bank_off(pipe, targetBank, DCN41_MPCC_OGAM_BANK_END_CNTL1_G),
+                    pwl.end_cntl1[1]) ||
+        !wr32Locked(DCN41_GAMMA_SEG3_IDX,
+                    dcn41_mpcc_ogam_bank_off(pipe, targetBank, DCN41_MPCC_OGAM_BANK_END_CNTL2_G),
+                    pwl.end_cntl2[1]) ||
+        !wr32Locked(DCN41_GAMMA_SEG3_IDX,
+                    dcn41_mpcc_ogam_bank_off(pipe, targetBank, DCN41_MPCC_OGAM_BANK_END_CNTL1_R),
+                    pwl.end_cntl1[0]) ||
+        !wr32Locked(DCN41_GAMMA_SEG3_IDX,
+                    dcn41_mpcc_ogam_bank_off(pipe, targetBank, DCN41_MPCC_OGAM_BANK_END_CNTL2_R),
+                    pwl.end_cntl2[0]) ||
+        !wr32Locked(DCN41_GAMMA_SEG3_IDX,
+                    dcn41_mpcc_ogam_bank_off(pipe, targetBank, DCN41_MPCC_OGAM_BANK_OFFSET_B), 0u) ||
+        !wr32Locked(DCN41_GAMMA_SEG3_IDX,
+                    dcn41_mpcc_ogam_bank_off(pipe, targetBank, DCN41_MPCC_OGAM_BANK_OFFSET_G), 0u) ||
+        !wr32Locked(DCN41_GAMMA_SEG3_IDX,
+                    dcn41_mpcc_ogam_bank_off(pipe, targetBank, DCN41_MPCC_OGAM_BANK_OFFSET_R), 0u)) {
+        return DCN41_GAMMA_ERR_HW_WRITE_FAILED;
+    }
+
+    for (uint32_t r = 0u; r < DCN41_GAMMA_REGION_REG_COUNT; ++r) {
+        if (!wr32Locked(DCN41_GAMMA_SEG3_IDX,
+                        dcn41_mpcc_ogam_bank_off(pipe, targetBank,
+                                                 DCN41_MPCC_OGAM_BANK_REGION_0_1 + r),
+                        pwl.region_regs[r])) {
+            return DCN41_GAMMA_ERR_HW_WRITE_FAILED;
+        }
+    }
+
+    // Atomically flip MPCC_OGAM_SELECT to targetBank; hardware latches cleanly on VUpdate.
+    const uint32_t enableVal = dcn41_gamma_make_ogam_control(false, targetBank);
+    if (!wr32Locked(DCN41_GAMMA_SEG3_IDX, ctrlOff, enableVal)) {
+        return DCN41_GAMMA_ERR_HW_WRITE_FAILED;
+    }
+
+    st.active_ogam_bank = targetBank;
+    st.ogam_updates++;
+    return DCN41_GAMMA_OK;
+}
+
+dcn41_gamma_status_t DisplayGammaController::programCscLocked(uint32_t pipe,
+                                                              const dcn41_csc_encoded_t &csc) {
+    if (!hasMmioLocked()) {
+        return DCN41_GAMMA_ERR_HW_UNAVAILABLE;
+    }
+
+    dcn41_gamma_pipe_state_t &st = fPipes[pipe];
+    const uint32_t ctrlOff = dcn41_cm_post_csc_off(pipe, DCN41_CM_POST_CSC_REL_CONTROL);
+
+    if (csc.is_identity) {
+        if (!wr32Locked(DCN41_GAMMA_SEG2_IDX, ctrlOff, dcn41_gamma_make_csc_control(true, 0u))) {
+            return DCN41_GAMMA_ERR_HW_WRITE_FAILED;
+        }
+        st.bypass_switches++;
+        st.csc_updates++;
+        return DCN41_GAMMA_OK;
+    }
+
+    const uint32_t curCtrl = rd32Locked(DCN41_GAMMA_SEG2_IDX, ctrlOff);
+    const uint8_t targetBank = dcn41_gamma_choose_inactive_csc_bank(
+        (curCtrl == 0xFFFFFFFFu) ? 0u : curCtrl);
+
+    for (uint32_t k = 0u; k < DCN41_GAMMA_CSC_REG_COUNT; ++k) {
+        if (!wr32Locked(DCN41_GAMMA_SEG2_IDX,
+                        dcn41_cm_post_csc_bank_off(pipe, targetBank, k),
+                        csc.regs[k])) {
+            return DCN41_GAMMA_ERR_HW_WRITE_FAILED;
+        }
+    }
+
+    if (!wr32Locked(DCN41_GAMMA_SEG2_IDX, ctrlOff,
+                    dcn41_gamma_make_csc_control(false, targetBank))) {
+        return DCN41_GAMMA_ERR_HW_WRITE_FAILED;
+    }
+
+    st.active_csc_bank = targetBank;
+    st.csc_updates++;
+    return DCN41_GAMMA_OK;
+}
+
+dcn41_gamma_status_t DisplayGammaController::forceBypassLocked(uint32_t pipe) {
+    if (!hasMmioLocked()) {
+        return DCN41_GAMMA_OK;
+    }
+    const uint32_t ogamCtrlOff = dcn41_mpcc_ogam_off(pipe, DCN41_MPCC_OGAM_REL_CONTROL);
+    const uint32_t cscCtrlOff = dcn41_cm_post_csc_off(pipe, DCN41_CM_POST_CSC_REL_CONTROL);
+    bool ok = wr32Locked(DCN41_GAMMA_SEG3_IDX, ogamCtrlOff, dcn41_gamma_make_ogam_control(true, 0u));
+    if (fPipes[pipe].csc_valid) {
+        ok = wr32Locked(DCN41_GAMMA_SEG2_IDX, cscCtrlOff, dcn41_gamma_make_csc_control(true, 0u)) && ok;
+    }
+    if (!ok) {
+        return DCN41_GAMMA_ERR_HW_WRITE_FAILED;
+    }
+    fPipes[pipe].bypass_switches++;
+    return DCN41_GAMMA_OK;
+}
+
+dcn41_gamma_status_t DisplayGammaController::applyGammaTable(uint32_t pipe,
+                                                             uint32_t channelCount,
+                                                             uint32_t dataCount,
+                                                             uint32_t dataWidth,
+                                                             const void *data,
+                                                             bool syncToVbl) {
+    (void)syncToVbl;
+    if (pipe >= DCN41_GAMMA_MAX_PIPES) {
+        return DCN41_GAMMA_ERR_BAD_PIPE;
+    }
+
+    const dcn41_gamma_status_t valid =
+        dcn41_gamma_validate_table(channelCount, dataCount, dataWidth, data);
+    if (valid != DCN41_GAMMA_OK) {
+        return valid;
+    }
+
+    lock();
+    dcn41_gamma_pipe_state_t &st = fPipes[pipe];
+    if (st.hdr10_active) {
+        st.hdr10_refusals++;
+        unlock();
+        return DCN41_GAMMA_ERR_HDR10_LOCKED;
+    }
+
+    const dcn41_gamma_status_t enc =
+        dcn41_gamma_encode_table(channelCount, dataCount, dataWidth, data, &fScratchPwl);
+    if (enc != DCN41_GAMMA_OK) {
+        unlock();
+        return enc;
+    }
+
+    // Snapshot for atomic S3 resume restoration even if currently quiesced.
+    copy_bytes(&st.last_pwl, &fScratchPwl, sizeof(dcn41_gamma_pwl_t));
+    st.ogam_valid = true;
+
+    if (st.quiesced) {
+        unlock();
+        return DCN41_GAMMA_ERR_QUIESCED;
+    }
+
+    const dcn41_gamma_status_t hw = programOgamLocked(pipe, st.last_pwl);
+    unlock();
+    return hw;
+}
+
+dcn41_gamma_status_t DisplayGammaController::applyClut(uint32_t pipe,
+                                                       const dcn41_clut_entry_t *entries,
+                                                       uint32_t entryCount) {
+    if (pipe >= DCN41_GAMMA_MAX_PIPES) {
+        return DCN41_GAMMA_ERR_BAD_PIPE;
+    }
+
+    const dcn41_gamma_status_t valid = dcn41_gamma_validate_clut(entries, entryCount);
+    if (valid != DCN41_GAMMA_OK) {
+        return valid;
+    }
+
+    lock();
+    dcn41_gamma_pipe_state_t &st = fPipes[pipe];
+    if (st.hdr10_active) {
+        st.hdr10_refusals++;
+        unlock();
+        return DCN41_GAMMA_ERR_HDR10_LOCKED;
+    }
+
+    const dcn41_gamma_status_t enc = dcn41_gamma_encode_clut(entries, entryCount, &fScratchPwl);
+    if (enc != DCN41_GAMMA_OK) {
+        unlock();
+        return enc;
+    }
+
+    copy_bytes(&st.last_pwl, &fScratchPwl, sizeof(dcn41_gamma_pwl_t));
+    st.ogam_valid = true;
+
+    if (st.quiesced) {
+        unlock();
+        return DCN41_GAMMA_ERR_QUIESCED;
+    }
+
+    const dcn41_gamma_status_t hw = programOgamLocked(pipe, st.last_pwl);
+    unlock();
+    return hw;
+}
+
+dcn41_gamma_status_t DisplayGammaController::applyPostCsc(uint32_t pipe,
+                                                          const dcn41_csc_matrix_q16_t *matrix) {
+    if (pipe >= DCN41_GAMMA_MAX_PIPES) {
+        return DCN41_GAMMA_ERR_BAD_PIPE;
+    }
+    if (matrix == nullptr) {
+        return DCN41_GAMMA_ERR_NULL;
+    }
+
+    lock();
+    dcn41_gamma_pipe_state_t &st = fPipes[pipe];
+    if (st.hdr10_active) {
+        st.hdr10_refusals++;
+        unlock();
+        return DCN41_GAMMA_ERR_HDR10_LOCKED;
+    }
+
+    const dcn41_gamma_status_t enc = dcn41_csc_encode_s3_13(matrix, &fScratchCsc);
+    if (enc != DCN41_GAMMA_OK) {
+        unlock();
+        return enc;
+    }
+
+    copy_bytes(&st.last_csc, &fScratchCsc, sizeof(dcn41_csc_encoded_t));
+    st.csc_valid = true;
+
+    if (st.quiesced) {
+        unlock();
+        return DCN41_GAMMA_ERR_QUIESCED;
+    }
+
+    const dcn41_gamma_status_t hw = programCscLocked(pipe, st.last_csc);
+    unlock();
+    return hw;
+}
+
+dcn41_gamma_status_t DisplayGammaController::setHdr10Active(uint32_t pipe, bool hdr10Active) {
+    if (pipe >= DCN41_GAMMA_MAX_PIPES) {
+        return DCN41_GAMMA_ERR_BAD_PIPE;
+    }
+
+    lock();
+    dcn41_gamma_pipe_state_t &st = fPipes[pipe];
+    const bool wasHdr = st.hdr10_active;
+    st.hdr10_active = hdr10Active;
+
+    dcn41_gamma_status_t res = DCN41_GAMMA_OK;
+    if (!st.quiesced) {
+        if (hdr10Active && !wasHdr) {
+            // Entering HDR10: cleanly bypass SDR OGAM/CSC so PQ transfer is untouched.
+            res = forceBypassLocked(pipe);
+        } else if (!hdr10Active && wasHdr) {
+            // Returning to SDR: restore saved ColorSync/Night Shift LUT & CSC if present.
+            if (st.ogam_valid && hasMmioLocked()) {
+                res = programOgamLocked(pipe, st.last_pwl);
+            }
+            if (res == DCN41_GAMMA_OK && st.csc_valid && hasMmioLocked()) {
+                res = programCscLocked(pipe, st.last_csc);
+            }
+        }
+    }
+    unlock();
+    return res;
+}
+
+void DisplayGammaController::quiesceForS3(uint32_t pipe) {
+    if (pipe >= DCN41_GAMMA_MAX_PIPES) {
+        return;
+    }
+    lock();
+    fPipes[pipe].quiesced = true;
+    unlock();
+}
+
+void DisplayGammaController::quiesceAllForS3() {
+    lock();
+    for (uint32_t p = 0u; p < DCN41_GAMMA_MAX_PIPES; ++p) {
+        fPipes[p].quiesced = true;
+    }
+    unlock();
+}
+
+dcn41_gamma_status_t DisplayGammaController::restorePipeAfterResume(uint32_t pipe) {
+    if (pipe >= DCN41_GAMMA_MAX_PIPES) {
+        return DCN41_GAMMA_ERR_BAD_PIPE;
+    }
+
+    lock();
+    dcn41_gamma_pipe_state_t &st = fPipes[pipe];
+    st.quiesced = false;
+
+    if (st.hdr10_active) {
+        // Keep SDR OGAM bypassed across resume while HDR10 PQ is active.
+        const dcn41_gamma_status_t res = forceBypassLocked(pipe);
+        if (res == DCN41_GAMMA_OK) {
+            st.s3_restores++;
+        }
+        unlock();
+        return res;
+    }
+
+    dcn41_gamma_status_t res = DCN41_GAMMA_OK;
+    bool restoredAny = false;
+    if (st.ogam_valid) {
+        res = programOgamLocked(pipe, st.last_pwl);
+        restoredAny = (res == DCN41_GAMMA_OK);
+    }
+    if (res == DCN41_GAMMA_OK && st.csc_valid) {
+        res = programCscLocked(pipe, st.last_csc);
+        restoredAny = restoredAny || (res == DCN41_GAMMA_OK);
+    }
+    if (restoredAny && res == DCN41_GAMMA_OK) {
+        st.s3_restores++;
+    }
+    unlock();
+    return res;
+}
+
+bool DisplayGammaController::getPipeState(uint32_t pipe, dcn41_gamma_pipe_state_t *outState) const {
+    if (pipe >= DCN41_GAMMA_MAX_PIPES || outState == nullptr) {
+        return false;
+    }
+    lock();
+    copy_bytes(outState, &fPipes[pipe], sizeof(dcn41_gamma_pipe_state_t));
+    unlock();
+    return true;
+}
+
+void DisplayGammaController::resetState() {
+    lock();
+    for (uint32_t p = 0u; p < DCN41_GAMMA_MAX_PIPES; ++p) {
+        dcn41_gamma_pipe_state_init(&fPipes[p]);
+    }
+    unlock();
+}
+
+}  // namespace dcn
+}  // namespace garnet

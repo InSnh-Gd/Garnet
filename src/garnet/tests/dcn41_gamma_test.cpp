@@ -1,0 +1,525 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet contributors
+//
+// dcn41_gamma_test.cpp: Host ASan+UBSan verification suite for DCN 4.1
+// hardware gamma (MPCC_OGAM) and post-CSC (CM_POST_CSC) engine.
+
+#include "../src/dcn/dcn41_gamma_hw.hpp"
+#include "../src/dcn/dcn41_gamma_pure.h"
+
+extern "C" {
+#include "../../dcn41/dcn41_allow.h"
+#include "../../dcn41/dcn41_allow_ranges.h"
+}
+
+#include <climits>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+int gChecks = 0;
+int gFailures = 0;
+
+void check(bool cond, const char *msg, int line) {
+    gChecks++;
+    if (!cond) {
+        gFailures++;
+        std::fprintf(stderr, "FAIL [line %d]: %s\n", line, msg);
+    }
+}
+
+#define EXPECT(cond, msg) check((cond), (msg), __LINE__)
+
+struct WriteRecord {
+    uint32_t segIdx;
+    uint32_t regOff;
+    uint32_t absAddr;
+    uint32_t val;
+};
+
+struct MockDcnHw {
+    struct dcn41_allow_state allow {};
+    std::unordered_map<uint32_t, uint32_t> regs;
+    std::vector<WriteRecord> writes;
+    uint32_t allowRefusals { 0u };
+    bool failWrites { false };
+
+    // Captured LUT SRAM per pipe, bank (0=A, 1=B), channel (0=R, 1=G, 2=B), index (0..255)
+    uint32_t lutRam[4][2][3][256] {};
+    uint32_t lutIndex[4] {};
+    uint32_t lutCtrl[4] {};
+
+    MockDcnHw() {
+        dcn41_allow_init(&allow, dcn41_allow_expected_segs, DCN41_ALLOW_BAR5_DWORDS);
+    }
+
+    static uint32_t segBase(uint32_t segIdx) {
+        return (segIdx < 5u) ? dcn41_allow_expected_segs[segIdx] : 0u;
+    }
+
+    void resetHardwareRegs() {
+        regs.clear();
+        std::memset(lutRam, 0, sizeof(lutRam));
+        std::memset(lutIndex, 0, sizeof(lutIndex));
+        std::memset(lutCtrl, 0, sizeof(lutCtrl));
+    }
+
+    void clearWriteLog() {
+        writes.clear();
+    }
+
+    // Simulate hardware VUpdate latching pending MPCC_OGAM_MODE/SELECT and CM_POST_CSC_MODE
+    // into *_CURRENT status bits.
+    void latchVUpdate() {
+        for (uint32_t pipe = 0u; pipe < DCN41_GAMMA_MAX_PIPES; ++pipe) {
+            const uint32_t ogamAbs =
+                segBase(DCN41_GAMMA_SEG3_IDX) + dcn41_mpcc_ogam_off(pipe, DCN41_MPCC_OGAM_REL_CONTROL);
+            auto it = regs.find(ogamAbs);
+            if (it != regs.end()) {
+                const uint32_t v = it->second;
+                const uint32_t mode = (v & DCN41_MPCC_OGAM_MODE_MASK) >> DCN41_MPCC_OGAM_MODE_SHIFT;
+                const uint32_t sel = (v & DCN41_MPCC_OGAM_SELECT_MASK) >> DCN41_MPCC_OGAM_SELECT_SHIFT;
+                const uint32_t updated =
+                    (v & ~(DCN41_MPCC_OGAM_MODE_CURRENT_MASK | DCN41_MPCC_OGAM_SELECT_CURRENT_MASK)) |
+                    (mode << DCN41_MPCC_OGAM_MODE_CURRENT_SHIFT) |
+                    (sel << DCN41_MPCC_OGAM_SELECT_CURRENT_SHIFT);
+                it->second = updated;
+            }
+
+            const uint32_t cscAbs =
+                segBase(DCN41_GAMMA_SEG2_IDX) + dcn41_cm_post_csc_off(pipe, DCN41_CM_POST_CSC_REL_CONTROL);
+            auto cit = regs.find(cscAbs);
+            if (cit != regs.end()) {
+                const uint32_t v = cit->second;
+                const uint32_t mode = (v & DCN41_CM_POST_CSC_MODE_MASK) >> DCN41_CM_POST_CSC_MODE_SHIFT;
+                const uint32_t updated =
+                    (v & ~DCN41_CM_POST_CSC_MODE_CURRENT_MASK) |
+                    (mode << DCN41_CM_POST_CSC_MODE_CURRENT_SHIFT);
+                cit->second = updated;
+            }
+        }
+    }
+
+    static uint32_t cbRead32(void *ctx, uint32_t segIdx, uint32_t regOff) {
+        auto *self = static_cast<MockDcnHw *>(ctx);
+        const uint32_t absAddr = segBase(segIdx) + regOff;
+        auto it = self->regs.find(absAddr);
+        return (it != self->regs.end()) ? it->second : 0u;
+    }
+
+    static bool cbWrite32(void *ctx, uint32_t segIdx, uint32_t regOff, uint32_t val) {
+        auto *self = static_cast<MockDcnHw *>(ctx);
+        if (self->failWrites) {
+            return false;
+        }
+        const uint32_t absAddr = segBase(segIdx) + regOff;
+        if (!dcn41_allow_write(&self->allow, absAddr, val, "gamma-test")) {
+            self->allowRefusals++;
+            return false;
+        }
+        self->regs[absAddr] = val;
+        self->writes.push_back({ segIdx, regOff, absAddr, val });
+
+        // Track LUT SRAM auto-increment writes for verification.
+        if (segIdx == DCN41_GAMMA_SEG3_IDX) {
+            for (uint32_t pipe = 0u; pipe < DCN41_GAMMA_MAX_PIPES; ++pipe) {
+                const uint32_t idxOff = dcn41_mpcc_ogam_off(pipe, DCN41_MPCC_OGAM_REL_LUT_INDEX);
+                const uint32_t dataOff = dcn41_mpcc_ogam_off(pipe, DCN41_MPCC_OGAM_REL_LUT_DATA);
+                const uint32_t ctrlOff = dcn41_mpcc_ogam_off(pipe, DCN41_MPCC_OGAM_REL_LUT_CONTROL);
+                if (regOff == idxOff) {
+                    self->lutIndex[pipe] = val & DCN41_MPCC_OGAM_LUT_INDEX_MASK;
+                } else if (regOff == ctrlOff) {
+                    self->lutCtrl[pipe] = val;
+                } else if (regOff == dataOff) {
+                    const uint32_t bank = (self->lutCtrl[pipe] >> DCN41_MPCC_OGAM_LUT_HOST_SEL_SHIFT) & 1u;
+                    const uint32_t mask = self->lutCtrl[pipe] & DCN41_MPCC_OGAM_LUT_WRITE_MASK_ALL;
+                    const uint32_t idx = self->lutIndex[pipe];
+                    if (idx < 256u) {
+                        if (mask & DCN41_MPCC_OGAM_LUT_WRITE_MASK_R) self->lutRam[pipe][bank][0][idx] = val;
+                        if (mask & DCN41_MPCC_OGAM_LUT_WRITE_MASK_G) self->lutRam[pipe][bank][1][idx] = val;
+                        if (mask & DCN41_MPCC_OGAM_LUT_WRITE_MASK_B) self->lutRam[pipe][bank][2][idx] = val;
+                    }
+                    self->lutIndex[pipe] = (idx + 1u) & DCN41_MPCC_OGAM_LUT_INDEX_MASK;
+                }
+            }
+        }
+        return true;
+    }
+
+    garnet::dcn::GammaMmioOps ops() {
+        return { &cbRead32, &cbWrite32, this };
+    }
+};
+
+void testRegisterOffsetsAndAllowlist() {
+    // Pin exact DCN 4.1.0 hardware absolute addresses across all 4 pipes.
+    static const uint32_t kExpectedOgamCtrl[4] = { 0x907eu, 0x90dcu, 0x913au, 0x9198u };
+    static const uint32_t kExpectedMemPwr[4]   = { 0x900du, 0x9022u, 0x9037u, 0x904cu };
+    static const uint32_t kExpectedCscCtrl[4]  = { 0x4228u, 0x4393u, 0x44feu, 0x4669u };
+
+    struct dcn41_allow_state allow {};
+    dcn41_allow_init(&allow, dcn41_allow_expected_segs, DCN41_ALLOW_BAR5_DWORDS);
+
+    for (uint32_t p = 0u; p < DCN41_GAMMA_MAX_PIPES; ++p) {
+        const uint32_t ogamAbs = DCN41_GAMMA_SEG3_BASE + dcn41_mpcc_ogam_off(p, DCN41_MPCC_OGAM_REL_CONTROL);
+        const uint32_t pwrAbs  = DCN41_GAMMA_SEG3_BASE + dcn41_mpcc_mem_pwr_ctrl_off(p);
+        const uint32_t cscAbs  = DCN41_GAMMA_SEG2_BASE + dcn41_cm_post_csc_off(p, DCN41_CM_POST_CSC_REL_CONTROL);
+        EXPECT(ogamAbs == kExpectedOgamCtrl[p], "MPCC_OGAM_CONTROL abs offset matches DCN 4.1.0");
+        EXPECT(pwrAbs == kExpectedMemPwr[p], "MPCC_MEM_PWR_CTRL abs offset matches DCN 4.1.0");
+        EXPECT(cscAbs == kExpectedCscCtrl[p], "CM_POST_CSC_CONTROL abs offset matches DCN 4.1.0");
+
+        EXPECT(dcn41_allow_write(&allow, pwrAbs, 0u, "off-chk"), "MPCC_MEM_PWR_CTRL allowed");
+        // Verify full MPCC_OGAM span (CONTROL .. RAMB_REGION_32_33 = +0x49)
+        for (uint32_t rel = 0u; rel <= 0x49u; ++rel) {
+            const uint32_t a = DCN41_GAMMA_SEG3_BASE + dcn41_mpcc_ogam_off(p, rel);
+            EXPECT(dcn41_allow_write(&allow, a, 0u, "ogam-span"), "MPCC_OGAM register in allowlist");
+        }
+        // Verify full CM_POST_CSC span (CONTROL .. B_C33_C34 = +0x0c)
+        for (uint32_t rel = 0u; rel <= 0x0cu; ++rel) {
+            const uint32_t a = DCN41_GAMMA_SEG2_BASE + dcn41_cm_post_csc_off(p, rel);
+            EXPECT(dcn41_allow_write(&allow, a, 0u, "csc-span"), "CM_POST_CSC register in allowlist");
+        }
+    }
+}
+
+void testInvalidArgsFailClosed() {
+    MockDcnHw hw;
+    garnet::dcn::DisplayGammaController ctl;
+    ctl.setMmioOps(hw.ops());
+
+    uint16_t dummy[16] = {};
+    dcn41_clut_entry_t clut[256] = {};
+    dcn41_csc_matrix_q16_t mat = {};
+
+    EXPECT(ctl.applyGammaTable(4u, 3u, 16u, 16u, dummy) == DCN41_GAMMA_ERR_BAD_PIPE, "pipe 4 rejected");
+    EXPECT(ctl.applyGammaTable(0u, 3u, 16u, 16u, nullptr) == DCN41_GAMMA_ERR_NULL, "NULL data rejected");
+    EXPECT(ctl.applyGammaTable(0u, 0u, 16u, 16u, dummy) == DCN41_GAMMA_ERR_BAD_CHANNELS, "0 channels rejected");
+    EXPECT(ctl.applyGammaTable(0u, 2u, 16u, 16u, dummy) == DCN41_GAMMA_ERR_BAD_CHANNELS, "2 channels rejected");
+    EXPECT(ctl.applyGammaTable(0u, 4u, 16u, 16u, dummy) == DCN41_GAMMA_ERR_BAD_CHANNELS, "4 channels rejected");
+    EXPECT(ctl.applyGammaTable(0u, 1u, 1u, 16u, dummy) == DCN41_GAMMA_ERR_BAD_COUNT, "count 1 rejected");
+    EXPECT(ctl.applyGammaTable(0u, 1u, 1025u, 16u, dummy) == DCN41_GAMMA_ERR_BAD_COUNT, "count 1025 rejected");
+    EXPECT(ctl.applyGammaTable(0u, 1u, 16u, 0u, dummy) == DCN41_GAMMA_ERR_BAD_WIDTH, "width 0 rejected");
+    EXPECT(ctl.applyGammaTable(0u, 1u, 16u, 14u, dummy) == DCN41_GAMMA_ERR_BAD_WIDTH, "width 14 rejected");
+    EXPECT(ctl.applyGammaTable(0u, 1u, 16u, 32u, dummy) == DCN41_GAMMA_ERR_BAD_WIDTH, "width 32 rejected");
+
+    EXPECT(ctl.applyClut(4u, clut, 256u) == DCN41_GAMMA_ERR_BAD_PIPE, "CLUT pipe 4 rejected");
+    EXPECT(ctl.applyClut(0u, nullptr, 256u) == DCN41_GAMMA_ERR_NULL, "CLUT NULL rejected");
+    EXPECT(ctl.applyClut(0u, clut, 128u) == DCN41_GAMMA_ERR_BAD_COUNT, "CLUT count 128 rejected");
+    EXPECT(ctl.applyClut(0u, clut, 257u) == DCN41_GAMMA_ERR_BAD_COUNT, "CLUT count 257 rejected");
+
+    EXPECT(ctl.applyPostCsc(4u, &mat) == DCN41_GAMMA_ERR_BAD_PIPE, "CSC pipe 4 rejected");
+    EXPECT(ctl.applyPostCsc(0u, nullptr) == DCN41_GAMMA_ERR_NULL, "CSC NULL rejected");
+    EXPECT(ctl.setHdr10Active(4u, true) == DCN41_GAMMA_ERR_BAD_PIPE, "HDR10 pipe 4 rejected");
+    EXPECT(ctl.restorePipeAfterResume(4u) == DCN41_GAMMA_ERR_BAD_PIPE, "S3 restore pipe 4 rejected");
+
+    EXPECT(hw.writes.empty(), "zero MMIO writes on invalid arguments");
+}
+
+void testWidthsChannelsAndIdentityBypass() {
+    MockDcnHw hw;
+    garnet::dcn::DisplayGammaController ctl;
+    ctl.setMmioOps(hw.ops());
+
+    // 1) 8-bit 1-channel identity (256 entries) -> BYPASS in 1 MMIO write
+    uint8_t id8[256];
+    for (uint32_t i = 0u; i < 256u; ++i) id8[i] = static_cast<uint8_t>(i);
+    hw.clearWriteLog();
+    EXPECT(ctl.applyGammaTable(0u, 1u, 256u, 8u, id8) == DCN41_GAMMA_OK, "8-bit 1ch identity ok");
+    EXPECT(hw.writes.size() == 1u && hw.writes[0].val == DCN41_MPCC_OGAM_MODE_BYPASS,
+           "identity bypass emits exactly 1 MMIO write with MPCC_OGAM_MODE=BYPASS");
+
+    // 2) 10-bit 3-channel identity (1024 entries) -> BYPASS
+    std::vector<uint16_t> id10(3u * 1024u);
+    for (uint32_t c = 0u; c < 3u; ++c) {
+        for (uint32_t i = 0u; i < 1024u; ++i) {
+            id10[c * 1024u + i] = static_cast<uint16_t>(i);
+        }
+    }
+    hw.clearWriteLog();
+    EXPECT(ctl.applyGammaTable(1u, 3u, 1024u, 10u, id10.data()) == DCN41_GAMMA_OK, "10-bit 3ch 1024 identity ok");
+    EXPECT(hw.writes.size() == 1u && hw.writes[0].val == 0u, "10-bit 1024 identity uses BYPASS");
+
+    // 3) 12-bit 1-channel identity (512 entries) -> BYPASS
+    std::vector<uint16_t> id12(512u);
+    for (uint32_t i = 0u; i < 512u; ++i) {
+        id12[i] = static_cast<uint16_t>((i * 4095u + 255u) / 511u);
+    }
+    hw.clearWriteLog();
+    EXPECT(ctl.applyGammaTable(2u, 1u, 512u, 12u, id12.data()) == DCN41_GAMMA_OK, "12-bit 1ch 512 identity ok");
+    EXPECT(hw.writes.size() == 1u && hw.writes[0].val == 0u, "12-bit 512 identity uses BYPASS");
+
+    // 4) 16-bit 3-channel 2-entry linear ramp (min dataCount=2) -> BYPASS
+    uint16_t id16_2[6] = { 0u, 65535u, 0u, 65535u, 0u, 65535u };
+    hw.clearWriteLog();
+    EXPECT(ctl.applyGammaTable(3u, 3u, 2u, 16u, id16_2) == DCN41_GAMMA_OK, "16-bit 3ch 2-entry identity ok");
+    EXPECT(hw.writes.size() == 1u && hw.writes[0].val == 0u, "16-bit 2-entry identity uses BYPASS");
+
+    // 5) 16-bit 1-channel non-identity curve (half brightness curve) -> single-pass 256 LUT write
+    uint16_t dim16[256];
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        dim16[i] = static_cast<uint16_t>((i * 257u) / 2u);
+    }
+    hw.clearWriteLog();
+    EXPECT(ctl.applyGammaTable(0u, 1u, 256u, 16u, dim16) == DCN41_GAMMA_OK, "16-bit 1ch curve ok");
+    dcn41_gamma_pipe_state_t st {};
+    EXPECT(ctl.getPipeState(0u, &st), "getPipeState ok");
+    EXPECT(!st.last_pwl.is_identity && st.last_pwl.channels_identical, "1ch non-identity detected");
+    EXPECT(hw.lutRam[0][0][0][255] == 32767u && hw.lutRam[0][0][1][255] == 32767u &&
+               hw.lutRam[0][0][2][255] == 32767u,
+           "1ch write populates R=G=B in RAM A");
+
+    EXPECT(hw.allowRefusals == 0u, "zero allowlist refusals");
+}
+
+void testNightShiftAndPingPong() {
+    MockDcnHw hw;
+    garnet::dcn::DisplayGammaController ctl;
+    ctl.setMmioOps(hw.ops());
+
+    // Build 1024-entry 16-bit Night Shift warm tint curve: R=100%, G=85%, B=60%
+    std::vector<uint16_t> warm1(3u * 1024u);
+    std::vector<uint16_t> warm2(3u * 1024u);
+    for (uint32_t i = 0u; i < 1024u; ++i) {
+        const uint32_t lin = (i * 65535u + 511u) / 1023u;
+        warm1[0u * 1024u + i] = static_cast<uint16_t>(lin);
+        warm1[1u * 1024u + i] = static_cast<uint16_t>((lin * 85u) / 100u);
+        warm1[2u * 1024u + i] = static_cast<uint16_t>((lin * 60u) / 100u);
+
+        // Warmer step: R=100%, G=78%, B=48%
+        warm2[0u * 1024u + i] = static_cast<uint16_t>(lin);
+        warm2[1u * 1024u + i] = static_cast<uint16_t>((lin * 78u) / 100u);
+        warm2[2u * 1024u + i] = static_cast<uint16_t>((lin * 48u) / 100u);
+    }
+
+    // First Night Shift update: hardware starts in bypass -> targets RAM A (bank 0)
+    hw.clearWriteLog();
+    EXPECT(ctl.applyGammaTable(0u, 3u, 1024u, 16u, warm1.data()) == DCN41_GAMMA_OK, "Night Shift #1 ok");
+    dcn41_gamma_pipe_state_t st {};
+    EXPECT(ctl.getPipeState(0u, &st), "getPipeState pipe 0");
+    EXPECT(!st.last_pwl.is_identity, "Night Shift is not identity");
+    EXPECT(!st.last_pwl.channels_identical, "Night Shift channels differ");
+    EXPECT(st.active_ogam_bank == 0u, "First update selects RAM A (0)");
+    EXPECT(hw.lutRam[0][0][0][255] == 0x10000u, "RAM A R[255] = 1.0 (0x10000)");
+    EXPECT(hw.lutRam[0][0][1][255] == (65535u * 85u) / 100u, "RAM A G[255] = 0.85");
+    EXPECT(hw.lutRam[0][0][2][255] == (65535u * 60u) / 100u, "RAM A B[255] = 0.60");
+    const uint32_t ctrlAbs = DCN41_GAMMA_SEG3_BASE + dcn41_mpcc_ogam_off(0u, DCN41_MPCC_OGAM_REL_CONTROL);
+    EXPECT(hw.regs[ctrlAbs] == dcn41_gamma_make_ogam_control(false, 0u), "CONTROL selects RAM A");
+
+    // Latch VUpdate -> hardware reports MODE_CURRENT=2, SELECT_CURRENT=0
+    hw.latchVUpdate();
+
+    // Second Night Shift update -> MUST program inactive RAM B (bank 1) without touching RAM A!
+    hw.clearWriteLog();
+    EXPECT(ctl.applyGammaTable(0u, 3u, 1024u, 16u, warm2.data()) == DCN41_GAMMA_OK, "Night Shift #2 ok");
+    EXPECT(ctl.getPipeState(0u, &st), "getPipeState after #2");
+    EXPECT(st.active_ogam_bank == 1u, "Second update ping-pongs to RAM B (1)");
+    EXPECT(hw.lutRam[0][1][2][255] == (65535u * 48u) / 100u, "RAM B B[255] = 0.48");
+    EXPECT(hw.lutRam[0][0][2][255] == (65535u * 60u) / 100u, "Live RAM A untouched during RAM B write");
+
+    // Latch VUpdate -> hardware reports MODE_CURRENT=2, SELECT_CURRENT=1
+    hw.latchVUpdate();
+
+    // Third update -> ping-pongs back to RAM A (bank 0)
+    EXPECT(ctl.applyGammaTable(0u, 3u, 1024u, 16u, warm1.data()) == DCN41_GAMMA_OK, "Night Shift #3 ok");
+    EXPECT(ctl.getPipeState(0u, &st), "getPipeState after #3");
+    EXPECT(st.active_ogam_bank == 0u, "Third update ping-pongs back to RAM A (0)");
+    EXPECT(hw.allowRefusals == 0u, "zero allowlist refusals across ping-pong");
+}
+
+void testClutAndPostCsc() {
+    MockDcnHw hw;
+    garnet::dcn::DisplayGammaController ctl;
+    ctl.setMmioOps(hw.ops());
+
+    // 256-entry CLUT with slight cool tint
+    dcn41_clut_entry_t clut[256];
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        clut[i].index = static_cast<uint16_t>(i);
+        clut[i].red   = static_cast<uint16_t>((i * 257u * 90u) / 100u);
+        clut[i].green = static_cast<uint16_t>((i * 257u * 95u) / 100u);
+        clut[i].blue  = static_cast<uint16_t>(i * 257u);
+    }
+    EXPECT(ctl.applyClut(1u, clut, 256u) == DCN41_GAMMA_OK, "applyClut pipe 1 ok");
+    EXPECT(hw.lutRam[1][0][0][255] == (65535u * 90u) / 100u, "CLUT red endpoint programmed");
+    EXPECT(hw.lutRam[1][0][2][255] == 0x10000u, "CLUT blue endpoint = 1.0");
+
+    // CM_POST_CSC identity -> BYPASS
+    dcn41_csc_matrix_q16_t idMat = {};
+    idMat.coeff[0] = DCN41_CSC_Q16_ONE;
+    idMat.coeff[5] = DCN41_CSC_Q16_ONE;
+    idMat.coeff[10] = DCN41_CSC_Q16_ONE;
+    hw.clearWriteLog();
+    EXPECT(ctl.applyPostCsc(2u, &idMat) == DCN41_GAMMA_OK, "CSC identity ok");
+    EXPECT(hw.writes.size() == 1u && hw.writes[0].val == DCN41_CM_POST_CSC_MODE_BYPASS,
+           "CSC identity selects BYPASS");
+
+    // CM_POST_CSC warm tint + negative off-diagonal + ping-pong
+    dcn41_csc_matrix_q16_t warmMat = {};
+    warmMat.coeff[0] = DCN41_CSC_Q16_ONE;            // 1.0 -> 0x2000
+    warmMat.coeff[1] = -(DCN41_CSC_Q16_ONE / 2);     // -0.5 -> -4096 = 0xF000
+    warmMat.coeff[5] = (DCN41_CSC_Q16_ONE * 3) / 4;  // 0.75 -> 0x1800
+    warmMat.coeff[10] = DCN41_CSC_Q16_ONE / 2;       // 0.5 -> 0x1000
+    EXPECT(ctl.applyPostCsc(2u, &warmMat) == DCN41_GAMMA_OK, "CSC warm #1 ok");
+    dcn41_gamma_pipe_state_t st {};
+    EXPECT(ctl.getPipeState(2u, &st), "getPipeState pipe 2");
+    EXPECT(st.active_csc_bank == 0u, "CSC #1 selects RAM A");
+    EXPECT(st.last_csc.coeff_s3_13[0] == 0x2000, "S3.13 1.0 == 0x2000");
+    EXPECT(st.last_csc.coeff_s3_13[1] == -4096, "S3.13 -0.5 == -4096");
+    EXPECT(st.last_csc.coeff_s3_13[5] == 0x1800, "S3.13 0.75 == 0x1800");
+    EXPECT(st.last_csc.coeff_s3_13[10] == 0x1000, "S3.13 0.5 == 0x1000");
+    EXPECT(!st.last_csc.clamped, "in-range CSC not clamped");
+
+    hw.latchVUpdate();
+    warmMat.coeff[10] = DCN41_CSC_Q16_ONE / 4;
+    EXPECT(ctl.applyPostCsc(2u, &warmMat) == DCN41_GAMMA_OK, "CSC warm #2 ok");
+    EXPECT(ctl.getPipeState(2u, &st), "getPipeState pipe 2 after #2");
+    EXPECT(st.active_csc_bank == 1u, "CSC #2 ping-pongs to RAM B");
+
+    // Overflow & clamping safety under UBSan (INT32_MAX / INT32_MIN)
+    dcn41_csc_matrix_q16_t extremeMat = {};
+    extremeMat.coeff[0] = INT32_MAX;
+    extremeMat.coeff[1] = INT32_MIN;
+    extremeMat.coeff[5] = DCN41_CSC_Q16_ONE * 10;
+    extremeMat.coeff[10] = -DCN41_CSC_Q16_ONE * 10;
+    dcn41_csc_encoded_t enc {};
+    EXPECT(dcn41_csc_encode_s3_13(&extremeMat, &enc) == DCN41_GAMMA_OK, "extreme CSC encodes without UB");
+    EXPECT(enc.clamped, "extreme CSC marks clamped=true");
+    EXPECT(enc.coeff_s3_13[0] == 32767 && enc.coeff_s3_13[5] == 32767, "positive overflow clamps to +32767");
+    EXPECT(enc.coeff_s3_13[1] == -32768 && enc.coeff_s3_13[10] == -32768, "negative overflow clamps to -32768");
+    EXPECT(hw.allowRefusals == 0u, "zero allowlist refusals for CLUT+CSC");
+}
+
+void testHdr10GuardAndS3Restore() {
+    MockDcnHw hw;
+    garnet::dcn::DisplayGammaController ctl;
+    ctl.setMmioOps(hw.ops());
+
+    uint16_t warm[3u * 256u];
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        warm[0u * 256u + i] = static_cast<uint16_t>(i * 257u);
+        warm[1u * 256u + i] = static_cast<uint16_t>((i * 257u * 80u) / 100u);
+        warm[2u * 256u + i] = static_cast<uint16_t>((i * 257u * 55u) / 100u);
+    }
+    dcn41_csc_matrix_q16_t mat = {};
+    mat.coeff[0] = DCN41_CSC_Q16_ONE;
+    mat.coeff[5] = (DCN41_CSC_Q16_ONE * 9) / 10;
+    mat.coeff[10] = (DCN41_CSC_Q16_ONE * 8) / 10;
+
+    EXPECT(ctl.applyGammaTable(0u, 3u, 256u, 16u, warm) == DCN41_GAMMA_OK, "initial SDR LUT ok");
+    EXPECT(ctl.applyPostCsc(0u, &mat) == DCN41_GAMMA_OK, "initial SDR CSC ok");
+    hw.latchVUpdate();
+
+    // Activate HDR10 PQ lock guard -> hardware forced to BYPASS, subsequent SDR writes refused!
+    EXPECT(ctl.setHdr10Active(0u, true) == DCN41_GAMMA_OK, "entering HDR10 ok");
+    const uint32_t ogamCtrlAbs = DCN41_GAMMA_SEG3_BASE + dcn41_mpcc_ogam_off(0u, DCN41_MPCC_OGAM_REL_CONTROL);
+    const uint32_t cscCtrlAbs  = DCN41_GAMMA_SEG2_BASE + dcn41_cm_post_csc_off(0u, DCN41_CM_POST_CSC_REL_CONTROL);
+    EXPECT(hw.regs[ogamCtrlAbs] == DCN41_MPCC_OGAM_MODE_BYPASS, "HDR10 forces OGAM bypass");
+    EXPECT(hw.regs[cscCtrlAbs] == DCN41_CM_POST_CSC_MODE_BYPASS, "HDR10 forces CSC bypass");
+
+    hw.clearWriteLog();
+    dcn41_clut_entry_t clut[256] = {};
+    EXPECT(ctl.applyGammaTable(0u, 3u, 256u, 16u, warm) == DCN41_GAMMA_ERR_HDR10_LOCKED,
+           "HDR10 refuses setGammaTable");
+    EXPECT(ctl.applyClut(0u, clut, 256u) == DCN41_GAMMA_ERR_HDR10_LOCKED,
+           "HDR10 refuses setCLUT");
+    EXPECT(ctl.applyPostCsc(0u, &mat) == DCN41_GAMMA_ERR_HDR10_LOCKED,
+           "HDR10 refuses post-CSC");
+    EXPECT(hw.writes.empty(), "zero MMIO writes while HDR10 locked");
+
+    dcn41_gamma_pipe_state_t st {};
+    EXPECT(ctl.getPipeState(0u, &st), "getPipeState under HDR10");
+    EXPECT(st.hdr10_active && st.hdr10_refusals == 3u, "3 HDR10 refusals counted");
+
+    // S3 suspend & resume while HDR10 is active -> stays BYPASS!
+    ctl.quiesceForS3(0u);
+    hw.resetHardwareRegs();
+    EXPECT(ctl.restorePipeAfterResume(0u) == DCN41_GAMMA_OK, "S3 resume under HDR10 ok");
+    EXPECT(hw.regs[ogamCtrlAbs] == DCN41_MPCC_OGAM_MODE_BYPASS, "S3 resume keeps HDR10 OGAM bypass");
+
+    // Leave HDR10 -> preserved SDR Night Shift LUT & CSC cleanly restored!
+    EXPECT(ctl.setHdr10Active(0u, false) == DCN41_GAMMA_OK, "exiting HDR10 restores SDR");
+    EXPECT((hw.regs[ogamCtrlAbs] & DCN41_MPCC_OGAM_MODE_MASK) == DCN41_MPCC_OGAM_MODE_RAM,
+           "SDR OGAM re-enabled after leaving HDR10");
+    EXPECT(hw.lutRam[0][0][2][255] == (65535u * 55u) / 100u, "preserved Night Shift LUT restored");
+    EXPECT((hw.regs[cscCtrlAbs] & DCN41_CM_POST_CSC_MODE_MASK) != DCN41_CM_POST_CSC_MODE_BYPASS,
+           "SDR CSC re-enabled after leaving HDR10");
+
+    // S3 suspend in SDR: quiesce blocks MMIO, snapshots update, resume replays onto blank HW!
+    ctl.quiesceAllForS3();
+    hw.clearWriteLog();
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        warm[2u * 256u + i] = static_cast<uint16_t>((i * 257u * 40u) / 100u);
+    }
+    EXPECT(ctl.applyGammaTable(0u, 3u, 256u, 16u, warm) == DCN41_GAMMA_ERR_QUIESCED,
+           "quiesced S3 returns QUIESCED while snapshotting");
+    EXPECT(hw.writes.empty(), "zero MMIO writes while quiesced for S3");
+
+    hw.resetHardwareRegs();
+    EXPECT(ctl.restorePipeAfterResume(0u) == DCN41_GAMMA_OK, "S3 resume replays SDR snapshot");
+    EXPECT((hw.regs[ogamCtrlAbs] & DCN41_MPCC_OGAM_MODE_MASK) == DCN41_MPCC_OGAM_MODE_RAM,
+           "S3 resume re-enables MPCC_OGAM");
+    EXPECT(hw.lutRam[0][0][2][255] == (65535u * 40u) / 100u, "S3 resume restores latest snapshotted LUT");
+    EXPECT(hw.allowRefusals == 0u, "zero allowlist refusals across HDR10+S3");
+}
+
+void testMultiPipeIsolationAndEdgeCases() {
+    MockDcnHw hw;
+    garnet::dcn::DisplayGammaController ctl;
+    ctl.setMmioOps(hw.ops());
+
+    // Subtle 1% blue reduction (still visibly Night Shift) must NOT bypass as identity.
+    uint16_t subtle[3u * 256u];
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        const uint16_t v = static_cast<uint16_t>(i * 257u);
+        subtle[0u * 256u + i] = v;
+        subtle[1u * 256u + i] = v;
+        subtle[2u * 256u + i] = static_cast<uint16_t>((v * 99u) / 100u);
+    }
+    EXPECT(ctl.applyGammaTable(1u, 3u, 256u, 16u, subtle) == DCN41_GAMMA_OK, "subtle 1% tint ok");
+    dcn41_gamma_pipe_state_t st1 {};
+    EXPECT(ctl.getPipeState(1u, &st1) && !st1.last_pwl.is_identity, "subtle 1% tint not bypassed");
+
+    // Pipe 0 HDR10 lock does NOT affect Pipe 1 or Pipe 2 SDR updates.
+    EXPECT(ctl.setHdr10Active(0u, true) == DCN41_GAMMA_OK, "lock pipe 0 HDR10");
+    EXPECT(ctl.applyGammaTable(0u, 3u, 256u, 16u, subtle) == DCN41_GAMMA_ERR_HDR10_LOCKED, "pipe 0 locked");
+    EXPECT(ctl.applyGammaTable(2u, 3u, 256u, 16u, subtle) == DCN41_GAMMA_OK, "pipe 2 remains independent");
+
+    // Steep step curve saturates start_slope to 18-bit max without wrapping.
+    uint16_t steep[256];
+    steep[0] = 0u;
+    for (uint32_t i = 1u; i < 256u; ++i) steep[i] = 65535u;
+    dcn41_gamma_pwl_t pwl {};
+    EXPECT(dcn41_gamma_encode_table(1u, 256u, 16u, steep, &pwl) == DCN41_GAMMA_OK, "steep curve encodes");
+    EXPECT(pwl.start_slope[0] == DCN41_MPCC_OGAM_LUT_DATA_MASK, "steep start_slope saturates to 0x3FFFF");
+
+    // Hardware write failure propagates cleanly.
+    hw.failWrites = true;
+    EXPECT(ctl.applyGammaTable(3u, 3u, 256u, 16u, subtle) == DCN41_GAMMA_ERR_HW_WRITE_FAILED,
+           "HW write failure propagates cleanly");
+    hw.failWrites = false;
+    EXPECT(hw.allowRefusals == 0u, "zero allowlist refusals in edge cases");
+}
+
+}  // namespace
+
+int main() {
+    testRegisterOffsetsAndAllowlist();
+    testInvalidArgsFailClosed();
+    testWidthsChannelsAndIdentityBypass();
+    testNightShiftAndPingPong();
+    testClutAndPostCsc();
+    testHdr10GuardAndS3Restore();
+    testMultiPipeIsolationAndEdgeCases();
+
+    if (gFailures != 0) {
+        std::fprintf(stderr, "dcn41_gamma_test: FAILED (%d/%d checks failed)\n", gFailures, gChecks);
+        return 1;
+    }
+    std::printf("dcn41_gamma_test: PASS (%d/%d checks passed)\n", gChecks, gChecks);
+    return 0;
+}
