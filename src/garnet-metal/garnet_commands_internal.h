@@ -97,8 +97,10 @@ typedef struct {
     dispatch_queue_t _submissionQueue;
     BOOL _skipRender;
     BOOL _profilingEnabled;
+    BOOL _schedReady;
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(id)desc error:(NSError **)err;
+- (BOOL)rdna4EnsureQueueReady;
 - (id)device;
 - (NSArray<RDNA4ResidencySnapshot *> *)rdna4ResidencySnapshots;
 - (VkCommandBuffer)rdna4AllocCmdFromPool:(VkCommandPool *)outPool;
@@ -215,7 +217,7 @@ typedef struct {
 @public
     RDNA4CommandBuffer *_cb;
     id _dev;
-    VkCommandBuffer _cmd;
+    VkCommandBuffer _vkCmd;
     VkRenderPass _rp;
     VkFramebuffer _fb;
     VkQueryPool _occPool;
@@ -319,7 +321,7 @@ typedef struct {
     RDNA4CommandBuffer *_cb;
     id _dev;
     NSString *_lbl;
-    VkCommandBuffer _cmd;
+    VkCommandBuffer _vkCmd;
     gm_stage_slots_t _slots;
     RDNA4StageState _st;
     id _roReflection;
@@ -357,7 +359,7 @@ typedef struct {
     RDNA4CommandBuffer *_cb;
     id _dev;
     NSString *_lbl;
-    VkCommandBuffer _cmd;
+    VkCommandBuffer _vkCmd;
     BOOL _hasDirtyManagedSync;
     BOOL _ended;
 }

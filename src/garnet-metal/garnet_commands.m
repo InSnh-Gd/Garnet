@@ -155,8 +155,21 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
     _residencySets = [NSMutableArray array];
     pthread_mutex_init(&_resMu, NULL);
     pthread_mutex_init(&_poolMu, NULL);
-    bool forceSerial = (access(GM_SERIAL_QUEUE_KILL, F_OK) == 0);
-    if (RDNA4R.ok) {
+    (void)[self rdna4EnsureQueueReady];
+    if (desc && [desc respondsToSelector:@selector(label)]) {
+        id lbl = ((id (*)(id, SEL))objc_msgSend)(desc, @selector(label));
+        if ([lbl isKindOfClass:NSString.class]) _lbl = [(NSString *)lbl copy];
+    }
+    return self;
+}
+
+- (BOOL)rdna4EnsureQueueReady {
+    if (!RDNA4R.ok) (void)rdna4_radv_open(NULL);
+    if (!RDNA4R.ok) return NO;
+    BOOL doPrewarm = NO;
+    pthread_mutex_lock(&_poolMu);
+    if (!_schedReady) {
+        bool forceSerial = (access(GM_SERIAL_QUEUE_KILL, F_OK) == 0);
         gm_cmd_sched_init(&_sched, &RDNA4R.coreDev, &RDNA4R.managedMgr, &RDNA4P.core, forceSerial);
         if (RDNA4R.coreDev.vk.create_command_pool) {
             VkCommandPoolCreateInfo gci = {
@@ -176,13 +189,12 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
                 (void)RDNA4R.coreDev.vk.create_command_pool(RDNA4R.dev, &cci, NULL, &_compPool);
             }
         }
-        if (rdna4_is_ws()) rdna4_dp_prewarm(2u);
+        _schedReady = YES;
+        doPrewarm = rdna4_is_ws();
     }
-    if (desc && [desc respondsToSelector:@selector(label)]) {
-        id lbl = ((id (*)(id, SEL))objc_msgSend)(desc, @selector(label));
-        if ([lbl isKindOfClass:NSString.class]) _lbl = [(NSString *)lbl copy];
-    }
-    return self;
+    pthread_mutex_unlock(&_poolMu);
+    if (doPrewarm) rdna4_dp_prewarm(2u);
+    return YES;
 }
 
 - (instancetype)initWithDevice:(id)dev descriptor:(id)desc {
@@ -190,6 +202,7 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
 }
 
 - (void)dealloc {
+    BOOL destroySched = NO;
     pthread_mutex_lock(&_poolMu);
     if (RDNA4R.ok && RDNA4R.coreDev.vk.destroy_command_pool) {
         if (_compPool != VK_NULL_HANDLE) {
@@ -201,8 +214,10 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
             _gfxPool = VK_NULL_HANDLE;
         }
     }
+    destroySched = _schedReady;
+    _schedReady = NO;
     pthread_mutex_unlock(&_poolMu);
-    gm_cmd_sched_destroy(&_sched);
+    if (destroySched) gm_cmd_sched_destroy(&_sched);
     pthread_mutex_destroy(&_poolMu);
     pthread_mutex_destroy(&_resMu);
 }
@@ -278,7 +293,8 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
 
 - (VkCommandBuffer)rdna4AllocCmdFromPool:(VkCommandPool *)outPool {
     if (outPool) *outPool = VK_NULL_HANDLE;
-    if (!RDNA4R.ok || !RDNA4R.coreDev.vk.allocate_command_buffers) return VK_NULL_HANDLE;
+    if (![self rdna4EnsureQueueReady] || !RDNA4R.coreDev.vk.allocate_command_buffers)
+        return VK_NULL_HANDLE;
     pthread_mutex_lock(&_poolMu);
     VkCommandPool pool = _gfxPool != VK_NULL_HANDLE ? _gfxPool : RDNA4R.opool;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -341,14 +357,17 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
 }
 
 - (id<MTLCommandBuffer>)commandBuffer {
+    (void)[self rdna4EnsureQueueReady];
     return (id<MTLCommandBuffer>)[[RDNA4CommandBuffer alloc] initWithQueue:self retainedReferences:YES];
 }
 
 - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences {
+    (void)[self rdna4EnsureQueueReady];
     return (id<MTLCommandBuffer>)[[RDNA4CommandBuffer alloc] initWithQueue:self retainedReferences:NO];
 }
 
 - (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)desc {
+    (void)[self rdna4EnsureQueueReady];
     BOOL retained = (desc && [desc respondsToSelector:@selector(retainedReferences)]) ? desc.retainedReferences : YES;
     return (id<MTLCommandBuffer>)[[RDNA4CommandBuffer alloc] initWithQueue:self retainedReferences:retained];
 }
