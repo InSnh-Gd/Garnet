@@ -9,8 +9,14 @@
     </array>
     <key>UserName</key><string>nobody</string>
     <key>GroupName</key><string>nobody</string>
-    <key>RunAtLoad</key><true/>
-    <key>KeepAlive</key><true/>
+    <key>RunAtLoad</key><false/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>PathState</key>
+        <dict>
+            <key>/private/tmp/garnet-noinproc</key><true/>
+        </dict>
+    </dict>
     <key>ThrottleInterval</key><integer>5</integer>
     <key>ProcessType</key><string>Standard</string>
     <key>Nice</key><integer>0</integer>

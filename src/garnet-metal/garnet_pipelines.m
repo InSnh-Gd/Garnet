@@ -36,20 +36,102 @@ _Static_assert((uint32_t)VK_SHADER_STAGE_VERTEX_BIT == GARNET_VK_STAGE_VERTEX_BI
                (uint32_t)VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT == GARNET_VK_STAGE_TESS_EVAL_BIT &&
                (uint32_t)VK_SHADER_STAGE_FRAGMENT_BIT == GARNET_VK_STAGE_FRAGMENT_BIT,
                "garnet_gpl.h shader stage constants must match Vulkan");
+_Static_assert((uint32_t)VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT == RDNA4T_FB_VALID_BIT &&
+               (uint32_t)VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT == RDNA4T_FB_CACHE_HIT_BIT &&
+               (uint32_t)VK_PIPELINE_CREATION_FEEDBACK_BASE_PIPELINE_ACCELERATION_BIT == RDNA4T_FB_BASE_ACCEL_BIT,
+               "garnet_t1.h pipeline feedback bits must match Vulkan 1.3");
+_Static_assert((int)VK_PIPELINE_COMPILE_REQUIRED == GARNET_VK_PIPELINE_COMPILE_REQUIRED,
+               "garnet_async_pso.h VK_PIPELINE_COMPILE_REQUIRED must match Vulkan 1.3");
+
+// ---- Device-wide GPL library + canonical VkRenderPass / VkPipelineLayout cache ----
+static pthread_mutex_t rdna4_gpl_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+static garnet_gpl_cache_t rdna4_gpl_cache;
+
+static void rdna4_gpl_destroy_handle_cb(uint32_t kind, uintptr_t handle, uintptr_t aux_handle, void *ctx) {
+    (void)ctx;
+    if (!RDNA4R.ok || !handle) return;
+    if (kind == GARNET_GPL_HANDLE_PIPELINE) {
+        vkDestroyPipeline(RDNA4R.dev, (VkPipeline)handle, NULL);
+    } else if (kind == GARNET_GPL_HANDLE_RENDER_PASS) {
+        vkDestroyRenderPass(RDNA4R.dev, (VkRenderPass)handle, NULL);
+    } else if (kind == GARNET_GPL_HANDLE_PIPELINE_LAYOUT) {
+        vkDestroyPipelineLayout(RDNA4R.dev, (VkPipelineLayout)handle, NULL);
+        if (aux_handle) vkDestroyDescriptorSetLayout(RDNA4R.dev, (VkDescriptorSetLayout)aux_handle, NULL);
+    }
+}
+
+static uint64_t rdna4_gpl_completed_epoch(void) {
+    uint64_t comp = 0ull;
+    pthread_mutex_lock(&RDNA4P.mu);
+    if (RDNA4P.on) comp = RDNA4P.p.completed;
+    pthread_mutex_unlock(&RDNA4P.mu);
+    return comp;
+}
+
+static uint64_t rdna4_gpl_next_retire_epoch(void) {
+    uint64_t sub = UINT64_MAX;
+    pthread_mutex_lock(&RDNA4P.mu);
+    if (RDNA4P.on) sub = RDNA4P.p.submitted;
+    pthread_mutex_unlock(&RDNA4P.mu);
+    return sub;
+}
+
+static void rdna4_gpl_drain_retired_locked(void) {
+    if (!rdna4_gpl_cache.retired_count) return;
+    const uint64_t comp = rdna4_gpl_completed_epoch();
+    (void)garnet_gpl_cache_drain_retired(&rdna4_gpl_cache, comp, rdna4_gpl_destroy_handle_cb, NULL);
+}
+
+// Non-blocking Vulkan 1.3 cache-control probe: returns GARNET_PROBE_HIT with *outPipe populated
+// on an instant cache hit, GARNET_PROBE_COMPILE_REQUIRED when compilation would block, or GARNET_PROBE_ERROR.
+static garnet_vk_probe_result_t rdna4_gpl_probe_graphics_pipeline(
+    VkPipelineCache pc, const VkGraphicsPipelineCreateInfo *baseCi, VkPipeline *outPipe)
+{
+    if (outPipe) *outPipe = VK_NULL_HANDLE;
+    if (!RDNA4R.ok || !RDNA4R.pipelineCacheControl || !baseCi || !outPipe)
+        return GARNET_PROBE_COMPILE_REQUIRED;
+    VkGraphicsPipelineCreateInfo probeCi = *baseCi;
+    probeCi.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+    VkPipeline p = VK_NULL_HANDLE;
+    VkResult r = vkCreateGraphicsPipelines(RDNA4R.dev, pc, 1u, &probeCi, NULL, &p);
+    garnet_vk_probe_result_t res = garnet_vk_probe_classify((int)r);
+    if (res == GARNET_PROBE_HIT && p) {
+        *outPipe = p;
+        return GARNET_PROBE_HIT;
+    }
+    if (p) vkDestroyPipeline(RDNA4R.dev, p, NULL);
+    return res;
+}
+
+static void rdna4_record_gfx_feedback(const VkPipelineCreationFeedback *pipeFb,
+                                      const VkPipelineCreationFeedback *stageFbs,
+                                      uint32_t stageCount, int *outCacheHit) {
+    if (outCacheHit) *outCacheHit = -1;
+    if (!RDNA4R.pipelineCreationFeedback || !pipeFb) return;
+    uint64_t stageDur = 0ull;
+    for (uint32_t i = 0u; i < stageCount && stageFbs; i++) {
+        if (stageFbs[i].flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT)
+            stageDur += stageFbs[i].duration;
+    }
+    int hit = rdna4t_pipe_fb_record(&T1.gfxFb, (uint32_t)pipeFb->flags, pipeFb->duration, stageDur);
+    if (outCacheHit) *outCacheHit = hit;
+}
 
    // bundle 10: nd = 1 when ads[na] is the depth/stencil attachment
 
 // Returns the cached SPIR-V for fn, or nil with *err code 40 (no bitcodeData) / 41 (miss, or RDNA4M_FORCE_FALLBACK).
 // *fname gets the function name for logs; *meta the <sha>.meta.json sidecar when present. Reflection reads the entry-point name out of the SPIR-V itself.
-static NSData *rdna4_spv_lookup_impl(id fn, const char *role, uint32_t rasterSamples, NSError **err, NSString **fname, NSDictionary **meta) {
+static NSData *rdna4_spv_lookup_impl(id fn, const char *role, uint32_t rasterSamples, NSError **err, NSString **fname, NSData **metaDataOut, NSDictionary **meta) {
     (void)rasterSamples;
+    if (metaDataOut) *metaDataOut = nil;
+    if (meta) *meta = nil;
     NSData *bc = rdna4_fn_bitcode_data(fn);
     if (fname) *fname = (fn && [fn respondsToSelector:@selector(name)]) ? [fn name] : @"?";
     if (!bc.length) {
         RDNA4_ONCE("function '%s' (class %s) has no bitcodeData: a Core Image / stitched library function (or a binary archive function) the translator cannot see; no pipeline is built for it", (fn && [fn respondsToSelector:@selector(name)]) ? [[fn name] UTF8String] : "?", fn ? class_getName(object_getClass(fn)) : "nil");
         if (err) *err = rdna4_err(40, [NSString stringWithFormat:@"%s function has no bitcodeData", role]); return nil; }
     if (rdna4_force_fallback()) { if (err) *err = rdna4_err(41, [NSString stringWithFormat:@"RDNA4M_FORCE_FALLBACK: %s treated as a spvcache miss", role]); return nil; }
-    NSString *sha = rdna4_sha256hex(bc);
+    NSString *sha = rdna4_fn_air_sha(fn) ?: rdna4_sha256hex(bc);
     NSString *path = nil; NSData *spv = nil;
     RDNA4LinkCtx *lk = rdna4_lk_for(fn);
     if (lk && lk->linkageError) {
@@ -58,6 +140,7 @@ static NSData *rdna4_spv_lookup_impl(id fn, const char *role, uint32_t rasterSam
     }
     const BOOL linkedOnly = lk && lk->useStage2 && lk->requireStage2;
     NSArray<NSString *> *searchKeys = lk ? (linkedOnly ? @[ lk->lsha ] : @[ lk->lsha, sha ]) : @[ sha ];
+    NSData *foundMetaData = nil;
     NSDictionary *foundMeta = nil;
     BOOL fromMem = NO;
     for (NSString *cs in searchKeys) {
@@ -69,15 +152,20 @@ static NSData *rdna4_spv_lookup_impl(id fn, const char *role, uint32_t rasterSam
             NSData *mdata = [NSData dataWithContentsOfFile:mpath];
             if (!mdata.length || !rdna4x_v4_meta_is_compatible((const char *)mdata.bytes, mdata.length, 0))
                 continue;
-            id mobj = [NSJSONSerialization JSONObjectWithData:mdata options:0 error:NULL];
-            if (![mobj isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *mobj = nil;
+            if (meta && (!metaDataOut || rdna4x_v4_meta_needs_json_dict((const char *)mdata.bytes, mdata.length))) {
+                id parsed = [NSJSONSerialization JSONObjectWithData:mdata options:0 error:NULL];
+                if (![parsed isKindOfClass:[NSDictionary class]]) continue;
+                mobj = (NSDictionary *)parsed;
+            }
             spv = cand;
-            foundMeta = (NSDictionary *)mobj;
+            foundMetaData = mdata;
+            foundMeta = mobj;
             break;
         }
         if (!spv && rdna4x_v4_memcache_active()) {
             NSData *mspv = nil; NSDictionary *mmeta = nil;
-            if (rdna4x_v4_memcache_lookup(cs, &mspv, meta ? &mmeta : NULL, NULL) &&
+            if (rdna4x_v4_memcache_lookup(cs, &mspv, (meta || metaDataOut) ? &mmeta : NULL, NULL) &&
                 mspv.length >= 20 && !(mspv.length & 3)) {
                 spv = mspv; foundMeta = mmeta; fromMem = YES; path = @RDNA4X_MEMCACHE_DIR;
             }
@@ -85,18 +173,23 @@ static NSData *rdna4_spv_lookup_impl(id fn, const char *role, uint32_t rasterSam
         if (spv) { sha = cs; break; }
     }
     if (!spv) { if (err) *err = rdna4_err(41, [NSString stringWithFormat:@"spvcache miss for %s: %@", role, [[rdna4_spv_dirs().firstObject stringByAppendingPathComponent:sha] stringByAppendingString:@".spv"]]); return nil; }
+    if (metaDataOut) *metaDataOut = foundMetaData;
     if (meta) *meta = foundMeta;
     if (fromMem) {
-        RDNA4LOG("spvcache hit %s: :memory:/%s (%lu bytes%s)", role, sha.UTF8String, (unsigned long)spv.length, (meta && *meta) ? ", meta" : ", no meta");
+        RDNA4LOG("spvcache hit %s: :memory:/%s (%lu bytes%s)", role, sha.UTF8String, (unsigned long)spv.length, (foundMeta || foundMetaData) ? ", meta" : ", no meta");
         return spv;
     }
     rdna4x_touch_hit(path, sha);
-    RDNA4LOG("spvcache hit %s: %s (%lu bytes%s)", role, path.UTF8String, (unsigned long)spv.length, (meta && *meta) ? ", meta" : ", no meta");
+    RDNA4LOG("spvcache hit %s: %s (%lu bytes%s)", role, path.UTF8String, (unsigned long)spv.length, (foundMeta || foundMetaData) ? ", meta" : ", no meta");
     return spv;
 }
 
+GARNET_INTERNAL NSData *rdna4_spv_lookup_raw(id fn, const char *role, uint32_t rasterSamples, NSError **err, NSString **fname, NSData **metaData, NSDictionary **meta) {
+    uint64_t t_ = rdna4_now(); NSData *d = rdna4_spv_lookup_impl(fn, role, rasterSamples, err, fname, metaData, meta); rdna4t_add(&T1.spv, rdna4_now() - t_); return d;
+}
+
 GARNET_INTERNAL NSData *rdna4_spv_lookup_samples(id fn, const char *role, uint32_t rasterSamples, NSError **err, NSString **fname, NSDictionary **meta) {
-    uint64_t t_ = rdna4_now(); NSData *d = rdna4_spv_lookup_impl(fn, role, rasterSamples, err, fname, meta); rdna4t_add(&T1.spv, rdna4_now() - t_); return d;
+    return rdna4_spv_lookup_raw(fn, role, rasterSamples, err, fname, NULL, meta);
 }
 
 GARNET_INTERNAL NSData *rdna4_spv_lookup(id fn, const char *role, NSError **err, NSString **fname, NSDictionary **meta) {
@@ -475,9 +568,9 @@ static BOOL rdna4_render_pso_build_key(id dev, MTLRenderPipelineDescriptor *d,
     NSData *fbc = ffn ? rdna4_fn_bitcode_data(ffn) : nil;
     if (ffn && !fbc.length) return NO;
 
-    NSString *vsha = rdna4_sha256hex(vbc);
+    NSString *vsha = rdna4_fn_air_sha(vfn);
     if (vsha.length != 64u) return NO;
-    NSString *fsha = fbc ? rdna4_sha256hex(fbc) : nil;
+    NSString *fsha = fbc ? rdna4_fn_air_sha(ffn) : nil;
     if (ffn && fsha.length != 64u) return NO;
 
     garnet_render_pso_key_init(out, (uint64_t)(uintptr_t)(__bridge const void *)dev);
@@ -616,7 +709,83 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
     out->hasEmbeddedTex[0] = _hasEmbeddedTex[0];
     out->hasEmbeddedTex[1] = _hasEmbeddedTex[1];
 }
-- (RDNA4RenderPipelineState *)rdna4Real { uintptr_t p = rdna4hs_load(&_realp); return p ? (__bridge RDNA4RenderPipelineState *)(void *)p : nil; }
+- (RDNA4RenderPipelineState *)rdna4Real {
+    if (_asyncPlaceholder) {
+        uintptr_t ap = garnet_async_pso_load_real(&_asyncState);
+        if (ap) return (__bridge RDNA4RenderPipelineState *)(void *)ap;
+    }
+    uintptr_t p = rdna4hs_load(&_realp);
+    return p ? (__bridge RDNA4RenderPipelineState *)(void *)p : nil;
+}
+- (BOOL)rdna4ShouldSkipAsyncDraw {
+    return _asyncPlaceholder && garnet_async_pso_should_skip_draw(&_asyncState) ? YES : NO;
+}
+- (instancetype)initAsyncPlaceholderWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)err {
+    self = [super init];
+    if (!self) return nil;
+    _dev = dev; _lock = [NSLock new]; _variants = [NSMutableDictionary dictionary];
+    _icbVariants = [NSMutableDictionary dictionary]; _gplVsLibs = [NSMutableDictionary dictionary];
+    _gplVsShared = [NSMutableSet set]; _owned = [NSMutableArray array];
+    if (d.label) _lbl = [d.label copy];
+    _fallback = YES;
+    _asyncPlaceholder = YES;
+    garnet_async_pso_init_pending(&_asyncState);
+    _hasFrag = d.fragmentFunction != nil;
+    _rastOff = !d.isRasterizationEnabled;
+    if (!rdna4_radv_open(err)) return nil;
+    NSString *vname = (d.vertexFunction && [d.vertexFunction respondsToSelector:@selector(name)]) ? [d.vertexFunction name] : @"?";
+    NSString *fname = (_hasFrag && [d.fragmentFunction respondsToSelector:@selector(name)]) ? [d.fragmentFunction name] : @"(none)";
+    strlcpy(_vnm, vname.UTF8String ?: "?", sizeof _vnm);
+    strlcpy(_fnm, fname.UTF8String ?: "(none)", sizeof _fnm);
+    _drawBits = rdna4df_draw_bits(_fnm);
+    _maxAmp = (uint32_t)([d respondsToSelector:@selector(maxVertexAmplificationCount)] ? d.maxVertexAmplificationCount : 1u);
+    const char *pcwhy = NULL;
+    if (!rdna4pc_config(d.depthAttachmentPixelFormat != MTLPixelFormatInvalid,
+                        d.stencilAttachmentPixelFormat != MTLPixelFormatInvalid,
+                        (unsigned long)d.rasterSampleCount,
+                        d.alphaToCoverageEnabled ? 1 : 0, rdna4_ms_mask(), &_pc, &pcwhy)) {
+        if (err) *err = rdna4_err(44, [NSString stringWithFormat:@"async placeholder sampleCount: %s", pcwhy ?: "unsupported"]);
+        return nil;
+    }
+    _dpf = d.depthAttachmentPixelFormat; _spf = d.stencilAttachmentPixelFormat;
+    _dsVk = VK_FORMAT_UNDEFINED; _dsAsp = 0u;
+    if (_dpf != MTLPixelFormatInvalid || _spf != MTLPixelFormatInvalid) {
+        MTLPixelFormat dsp = _dpf != MTLPixelFormatInvalid ? _dpf : _spf;
+        rdna4dp_fmt_t df;
+        const RDNA4Fmt *dsf = rdna4dp_fmt((unsigned long)dsp, &df) ? rdna4_fmt_ds(dsp) : NULL;
+        if (dsf) { _dsVk = dsf->vk; _dsAsp = df.aspects; }
+    }
+    MTLRenderPipelineDescriptor *savedDesc = [d copy];
+    _hsDesc = savedDesc;
+    __weak RDNA4RenderPipelineState *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            RDNA4RenderPipelineState *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            NSError *be = nil;
+            RDNA4_LK_SCOPE;
+            rdna4x_linkage_render(savedDesc);
+            RDNA4RenderPipelineState *real = [[RDNA4RenderPipelineState alloc] initWithDevice:dev descriptor:savedDesc options:0 noFallback:YES error:&be];
+            if (!real) {
+                garnet_async_pso_mark_failed(&strongSelf->_asyncState);
+                RDNA4LOG_WARN("async render PSO build failed for %s/%s: %s",
+                              strongSelf->_vnm, strongSelf->_fnm, be.localizedDescription.UTF8String ?: "error");
+                return;
+            }
+            uintptr_t ptr = (uintptr_t)CFBridgingRetain(real);
+            if (!garnet_async_pso_publish_ready(&strongSelf->_asyncState, ptr))
+                CFRelease((CFTypeRef)ptr);
+            if ([real rdna4IsRenderCacheable] && !rdna4_render_pso_cache_disabled()) {
+                garnet_render_pso_key_t ckey;
+                RDNA4LinkCtx *vlk = rdna4_lk_for(savedDesc.vertexFunction);
+                RDNA4LinkCtx *flk = savedDesc.fragmentFunction ? rdna4_lk_for(savedDesc.fragmentFunction) : nil;
+                if (rdna4_render_pso_build_key(dev, savedDesc, vlk, flk, &ckey))
+                    rdna4_render_pso_cache_put(&ckey, real);
+            }
+        }
+    });
+    return self;
+}
 // Runs on the watcher queue. Builds a complete NEW pipeline object from the recorded descriptor (no fallback allowed, no AIR dump) and publishes it.
 - (BOOL)rdna4HotRebuild {
     if (!_hsDesc) return NO;
@@ -657,7 +826,8 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
             if (hit) return hit;
         }
     }
-    _dev = dev; _lock = [NSLock new]; _variants = [NSMutableDictionary dictionary]; _icbVariants = [NSMutableDictionary dictionary]; _gplVsLibs = [NSMutableDictionary dictionary]; _owned = [NSMutableArray array];
+    _dev = dev; _lock = [NSLock new]; _variants = [NSMutableDictionary dictionary]; _icbVariants = [NSMutableDictionary dictionary]; _gplVsLibs = [NSMutableDictionary dictionary]; _gplVsShared = [NSMutableSet set]; _owned = [NSMutableArray array];
+    garnet_async_pso_init_sync(&_asyncState);
     if (d.label) _lbl = [d.label copy];
     _icb = d.supportIndirectCommandBuffers;
     if (_icb) _icbToken = RDNA4_ICB_PSO_TOKEN_TAG | (atomic_fetch_add(&rdna4_icb_pso_seq, 1) + 1);
@@ -710,6 +880,15 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
 #endif
 
     BOOL fb = NO;
+    const BOOL isTessDesc = ([d respondsToSelector:@selector(maxTessellationFactor)] && d.maxTessellationFactor > 1) ||
+                            ([d respondsToSelector:@selector(tessellationPartitionMode)] && d.tessellationPartitionMode != MTLTessellationPartitionModePow2);
+    const BOOL hasBinaryArchives = ([d respondsToSelector:@selector(binaryArchives)] && d.binaryArchives.count > 0u);
+    if (!baHit && !hasBinaryArchives && !(options & ((NSUInteger)1u << 2)) && d.vertexFunction && rdna4x_active() &&
+        garnet_async_pso_enabled(rdna4_is_ws() ? 1 : 0, 0, nofb ? 1 : 0, (options & 3u) ? 1 : 0,
+                                 _icb ? 1 : 0, isTessDesc ? 1 : 0, getenv("GARNET_APP_ASYNC_PSO"))) {
+        RDNA4RenderPipelineState *placeholder = [[RDNA4RenderPipelineState alloc] initAsyncPlaceholderWithDevice:dev descriptor:d error:err];
+        if (placeholder) return placeholder;
+    }
     if (!baHit) {
         NSError *te = nil;
         if (!rdna4x_v4_translate_render_pair(d, &vSpv, &fSpv, &metaData, &renderSha, &te)) {
@@ -769,17 +948,31 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
             if (!_fs) return nil;
         }
         _isV4 = YES;
+        NSString *vShaTmp = rdna4_fn_sha(d.vertexFunction);
+        NSString *fShaTmp = hasFrag ? rdna4_fn_sha(d.fragmentFunction) : nil;
+        if (vShaTmp.length == 64u) memcpy(_vsha, vShaTmp.UTF8String, 65u);
+        if (fShaTmp.length == 64u) memcpy(_fsha, fShaTmp.UTF8String, 65u);
         NSDictionary *metaDict = nil;
-        if (metaData.length) {
+        if (metaData.length && rdna4x_v4_meta_needs_json_dict((const char *)metaData.bytes, metaData.length)) {
             id parsed = [NSJSONSerialization JSONObjectWithData:metaData options:0 error:NULL];
             if ([parsed isKindOfClass:[NSDictionary class]]) metaDict = parsed;
         }
         _vftOwnerToken = rdna4_vft_next_owner_token();
-        if (!rdna4x_parse_vft_from_meta(metaDict, &_vftV, err)) return nil;
-        if (hasFrag && !rdna4x_parse_vft_from_meta(metaDict, &_vftF, err)) return nil;
+        if (metaDict) {
+            if (!rdna4x_parse_vft_from_meta(metaDict, &_vftV, err)) return nil;
+            if (hasFrag && !rdna4x_parse_vft_from_meta(metaDict, &_vftF, err)) return nil;
+        } else {
+            rdna4vft_refl_init(&_vftV);
+            rdna4vft_refl_init(&_vftF);
+        }
         _iftOwnerToken = rdna4_vft_next_owner_token();
-        if (!rdna4_rt_parse_meta(metaDict, &_rtV, err)) return nil;
-        if (hasFrag && !rdna4_rt_parse_meta(metaDict, &_rtF, err)) return nil;
+        if (metaDict) {
+            if (!rdna4_rt_parse_meta(metaDict, &_rtV, err)) return nil;
+            if (hasFrag && !rdna4_rt_parse_meta(metaDict, &_rtF, err)) return nil;
+        } else {
+            rdna4rtr_refl_init(&_rtV);
+            rdna4rtr_refl_init(&_rtF);
+        }
         BOOL hasVftMeta = (_vftV.present || _vftF.present || _vftV.table_count > 0u || _vftF.table_count > 0u) ? YES : NO;
         BOOL hasRenderRT = (rdna4rtr_refl_uses_raytracing(&_rtV) || rdna4rtr_refl_uses_raytracing(&_rtF)) ? YES : NO;
         if ((hasVftMeta || hasRenderRT) &&
@@ -909,25 +1102,125 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
         }
     }
 
-    if (_fetch) {
-        for (uint32_t i = 0; i < na; i++) ads[i].initialLayout = ads[i].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
-        _rp = rdna4_mk_rp(ads, na, nd, YES);
-        if (!_rp) { if (err) *err = rdna4_err(45, @"vkCreateRenderPass (framebuffer fetch)"); return nil; }
+    // Acquire canonical shared VkRenderPass (enables cross-PSO GPL library reuse across blend/state variants).
+    garnet_gpl_rp_key_t rpKey;
+    memset(&rpKey, 0, sizeof rpKey);
+    rpKey.color_count = na;
+    for (uint32_t i = 0u; i < na && i < 8u; i++) rpKey.color_vk_fmt[i] = (uint32_t)ads[i].format;
+    rpKey.samples = _pc.samples;
+    rpKey.has_ds = nd ? 1u : 0u;
+    rpKey.ds_vk_fmt = (uint32_t)_dsVk;
+    rpKey.ds_aspects = (uint32_t)_dsAsp;
+    rpKey.fetch = _fetch ? 1u : 0u;
+
+    pthread_mutex_lock(&rdna4_gpl_cache_mu);
+    rdna4_gpl_drain_retired_locked();
+    _rp = (VkRenderPass)garnet_gpl_rp_get(&rdna4_gpl_cache, &rpKey, &_gplRpId);
+    pthread_mutex_unlock(&rdna4_gpl_cache_mu);
+    if (_rp) {
+        _rpShared = YES;
     } else {
-        VkSubpassDescription sp = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = na, .pColorAttachments = refs, .pDepthStencilAttachment = nd ? &dref : NULL };
-        VkRenderPassCreateInfo rpc = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = na + nd, .pAttachments = ads, .subpassCount = 1u, .pSubpasses = &sp };
-        VkResult r = vkCreateRenderPass(RDNA4R.dev, &rpc, NULL, &_rp);
-        if (r != VK_SUCCESS) { if (err) *err = rdna4_err(45, [NSString stringWithFormat:@"vkCreateRenderPass = %d", (int)r]); return nil; }
+        if (_fetch) {
+            for (uint32_t i = 0; i < na; i++) ads[i].initialLayout = ads[i].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+            _rp = rdna4_mk_rp(ads, na, nd, YES);
+            if (!_rp) { if (err) *err = rdna4_err(45, @"vkCreateRenderPass (framebuffer fetch)"); return nil; }
+        } else {
+            VkSubpassDescription sp = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = na, .pColorAttachments = refs, .pDepthStencilAttachment = nd ? &dref : NULL };
+            VkRenderPassCreateInfo rpc = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = na + nd, .pAttachments = ads, .subpassCount = 1u, .pSubpasses = &sp };
+            VkResult r = vkCreateRenderPass(RDNA4R.dev, &rpc, NULL, &_rp);
+            if (r != VK_SUCCESS) { if (err) *err = rdna4_err(45, [NSString stringWithFormat:@"vkCreateRenderPass = %d", (int)r]); return nil; }
+        }
+        pthread_mutex_lock(&rdna4_gpl_cache_mu);
+        int putRc = garnet_gpl_rp_put(&rdna4_gpl_cache, &rpKey, (uintptr_t)_rp, rdna4_gpl_next_retire_epoch(), &_gplRpId);
+        if (putRc == 1) {
+            _rpShared = YES;
+        } else if (putRc == -1) {
+            VkRenderPass existing = (VkRenderPass)garnet_gpl_rp_get(&rdna4_gpl_cache, &rpKey, &_gplRpId);
+            if (existing) {
+                garnet_gpl_rp_release(&rdna4_gpl_cache, (uintptr_t)existing); /* drop extra ref from putRc==-1 */
+                VkRenderPass dup = _rp;
+                _rp = existing;
+                _rpShared = YES;
+                pthread_mutex_unlock(&rdna4_gpl_cache_mu);
+                vkDestroyRenderPass(RDNA4R.dev, dup, NULL);
+                goto rp_ready;
+            }
+        }
+        pthread_mutex_unlock(&rdna4_gpl_cache_mu);
     }
+rp_ready:
 
     if (fb) {
         VkPipelineLayoutCreateInfo plc = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
         VkResult r = vkCreatePipelineLayout(RDNA4R.dev, &plc, NULL, &_pl);
         if (r != VK_SUCCESS) { if (err) *err = rdna4_err(46, [NSString stringWithFormat:@"vkCreatePipelineLayout(fallback) = %d", (int)r]); return nil; }
     } else {
-        BOOL usePush0 = NO;
-        if (!rdna4_v4_create_set0_and_layout(&_v4Plan, &_dsl[0], &_pl, _v4ConstexprSamps, _v4ConstexprIdx, &usePush0, err))
-            return nil;
+        BOOL usePush0 = rdna4x_v4_can_use_push_desc(
+            (RDNA4R.pushDescExt && RDNA4R.cmdPushDescSet) ? 1 : 0, RDNA4R.maxPushDesc, &_v4Plan) ? YES : NO;
+        garnet_gpl_layout_key_t lkey;
+        memset(&lkey, 0, sizeof lkey);
+        const BOOL canCacheLayout = (_v4Plan.nset0 <= GARNET_GPL_MAX_SET0);
+        if (canCacheLayout) {
+            lkey.nset0 = _v4Plan.nset0;
+            for (uint32_t i = 0u; i < _v4Plan.nset0; i++) {
+                lkey.set0[i] = (garnet_gpl_set0_sig_t){
+                    .binding = _v4Plan.set0[i].binding,
+                    .vk_type = _v4Plan.set0[i].vk_type,
+                    .count = _v4Plan.set0[i].count ? _v4Plan.set0[i].count : 1u,
+                    .stage_mask = _v4Plan.set0[i].stage_mask ? _v4Plan.set0[i].stage_mask : (uint32_t)VK_SHADER_STAGE_ALL,
+                };
+            }
+            lkey.uses_push_desc = usePush0 ? 1u : 0u;
+            lkey.uses_bindless_heap = _v4Plan.uses_bindless_heap ? 1u : 0u;
+            lkey.push_stage_mask = _v4Plan.push_stage_mask ? _v4Plan.push_stage_mask : (uint32_t)VK_SHADER_STAGE_ALL;
+            lkey.push_range_offset = _v4Plan.push_range_offset;
+            lkey.push_range_size = _v4Plan.push_range_size;
+            lkey.is_gfx = 1u;
+            uintptr_t cachedDsl = 0u;
+            pthread_mutex_lock(&rdna4_gpl_cache_mu);
+            _pl = (VkPipelineLayout)garnet_gpl_layout_get(&rdna4_gpl_cache, &lkey, &cachedDsl, &_gplLayoutId);
+            pthread_mutex_unlock(&rdna4_gpl_cache_mu);
+            if (_pl) {
+                _dsl[0] = (VkDescriptorSetLayout)cachedDsl;
+                _plShared = YES;
+                if (_v4Plan.uses_bindless_heap || _v4Plan.nconstexpr > 0u) {
+                    if (!rdna4_v4_bindless_ensure(err)) return nil;
+                }
+                for (uint32_t i = 0u; i < _v4Plan.nconstexpr && i < RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS; i++) {
+                    if (!rdna4_v4_register_constexpr_sampler(&_v4Plan.constexpr_samplers[i], &_v4ConstexprSamps[i], &_v4ConstexprIdx[i], err))
+                        return nil;
+                }
+            }
+        }
+        if (!_pl) {
+            if (!rdna4_v4_create_set0_and_layout(&_v4Plan, &_dsl[0], &_pl, _v4ConstexprSamps, _v4ConstexprIdx, &usePush0, err))
+                return nil;
+            if (canCacheLayout) {
+                pthread_mutex_lock(&rdna4_gpl_cache_mu);
+                int lrc = garnet_gpl_layout_put(&rdna4_gpl_cache, &lkey, (uintptr_t)_pl, (uintptr_t)_dsl[0],
+                                                rdna4_gpl_next_retire_epoch(), &_gplLayoutId);
+                if (lrc == 1) {
+                    _plShared = YES;
+                } else if (lrc == -1) {
+                    uintptr_t existingDsl = 0u;
+                    VkPipelineLayout existingPl = (VkPipelineLayout)garnet_gpl_layout_get(&rdna4_gpl_cache, &lkey, &existingDsl, &_gplLayoutId);
+                    if (existingPl) {
+                        garnet_gpl_layout_release(&rdna4_gpl_cache, (uintptr_t)existingPl);
+                        VkPipelineLayout dupPl = _pl;
+                        VkDescriptorSetLayout dupDsl = _dsl[0];
+                        _pl = existingPl;
+                        _dsl[0] = (VkDescriptorSetLayout)existingDsl;
+                        _plShared = YES;
+                        pthread_mutex_unlock(&rdna4_gpl_cache_mu);
+                        vkDestroyPipelineLayout(RDNA4R.dev, dupPl, NULL);
+                        if (dupDsl) vkDestroyDescriptorSetLayout(RDNA4R.dev, dupDsl, NULL);
+                        goto layout_ready;
+                    }
+                }
+                pthread_mutex_unlock(&rdna4_gpl_cache_mu);
+            }
+        }
+layout_ready:
         _pushStage[0] = usePush0 ? 1u : 0u;
         _pcs = _v4Plan.push_range_size;
         _pcf = (VkShaderStageFlags)_v4Plan.push_stage_mask;
@@ -971,9 +1264,10 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
 #else
     const BOOL useBaCache = NO;
 #endif
+    const int gplKill = garnet_gpl_disabled_env(getenv("GARNET_GPL"));
     _useGpl = garnet_gpl_eligible(RDNA4R.gplExt ? 1 : 0, hasFrag ? 1 : 0, 0, _icb ? 1 : 0,
                                   fb ? 1 : 0, _rastOff ? 1 : 0, 0,
-                                  useBaCache ? 1 : 0, 0) ? YES : NO;
+                                  useBaCache ? 1 : 0, gplKill) ? YES : NO;
     if (_useGpl && ![self rdna4InitGplLibraries]) _useGpl = NO;
 
     uint32_t dk0 = [self rdna4DSKey:NULL];
@@ -1054,62 +1348,165 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
         const rdna4x_v4_stage_plan_t *fsp = rdna4x_v4_find_stage(&_v4Plan, RDNA4X_V4_STAGE_FRAGMENT);
         if (fsp) (void)rdna4x_v4_build_vk_spec(fsp, &sctx, v4MeF, v4ValF, &v4SiF);
     }
-    VkGraphicsPipelineLibraryCreateInfoEXT fsInfo = {
-        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
-        .flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT };
-    VkPipelineShaderStageCreateInfo fsSt = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-        .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = _fs, .pName = _fep,
-        .pSpecializationInfo = v4SiF.mapEntryCount ? &v4SiF : NULL };
+
+    const BOOL canCacheFs = (_rpShared && _plShared && _fsha[0] != '\0');
+    garnet_gpl_fs_key_t fsKey;
+    memset(&fsKey, 0, sizeof fsKey);
+    if (canCacheFs) {
+        memcpy(fsKey.fsha, _fsha, 64u);
+        strlcpy(fsKey.entry, _fep, sizeof fsKey.entry);
+        uint64_t sh = 1469598103934665603ULL;
+        if (v4SiF.mapEntryCount) {
+            sh = garnet_gpl_fnv64_mix(sh, v4MeF, v4SiF.mapEntryCount * sizeof(v4MeF[0]));
+            sh = garnet_gpl_fnv64_mix(sh, v4ValF, v4SiF.mapEntryCount * sizeof(v4ValF[0]));
+        }
+        fsKey.spec_hash = sh;
+        fsKey.layout_id = _gplLayoutId;
+        fsKey.rp_id = _gplRpId;
+        fsKey.samples = _pc.samples;
+        fsKey.alpha_to_cov = _pc.alphaToCoverage ? 1u : 0u;
+        fsKey.has_ds = _pc.hasDS ? 1u : 0u;
+        pthread_mutex_lock(&rdna4_gpl_cache_mu);
+        _gplFsLib = (VkPipeline)garnet_gpl_fs_get(&rdna4_gpl_cache, &fsKey);
+        pthread_mutex_unlock(&rdna4_gpl_cache_mu);
+        if (_gplFsLib) _gplFsShared = YES;
+    }
+
     VkPipelineMultisampleStateCreateInfo ms = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
         .rasterizationSamples = (VkSampleCountFlagBits)_pc.samples,
         .alphaToCoverageEnable = _pc.alphaToCoverage ? VK_TRUE : VK_FALSE };
-    VkPipelineDepthStencilStateCreateInfo dss = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
-    VkDynamicState dynFs[8] = {
-        VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
-        VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,
-        VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE };
-    VkPipelineDynamicStateCreateInfo dsFs = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-        .dynamicStateCount = _pc.hasDS ? 8u : 0u, .pDynamicStates = _pc.hasDS ? dynFs : NULL };
-    VkGraphicsPipelineCreateInfo gpcFs = {
-        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &fsInfo,
-        .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
-        .stageCount = 1, .pStages = &fsSt, .pMultisampleState = &ms,
-        .pDepthStencilState = _pc.hasDS ? &dss : NULL, .pDynamicState = &dsFs,
-        .layout = _pl, .renderPass = _rp };
-    uint64_t t_ = rdna4_now();
-    VkResult r = vkCreateGraphicsPipelines(RDNA4R.dev, pc, 1, &gpcFs, NULL, &_gplFsLib);
-    rdna4t_add(&T1.gfx, rdna4_now() - t_);
-    if (r != VK_SUCCESS) {
-        RDNA4LOG_WARN("GPL: FS library failed (%d) for %s, falling back to monolithic", (int)r, _fnm);
-        _gplFsLib = VK_NULL_HANDLE;
-        return NO;
+
+    if (!_gplFsLib) {
+        VkGraphicsPipelineLibraryCreateInfoEXT fsInfo = {
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+            .flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT };
+        VkPipelineCreationFeedback pipeFb = {0}, stageFb = {0};
+        VkPipelineCreationFeedbackCreateInfo fbCi = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
+            .pNext = &fsInfo,
+            .pPipelineCreationFeedback = &pipeFb,
+            .pipelineStageCreationFeedbackCount = 1u,
+            .pPipelineStageCreationFeedbacks = &stageFb };
+        VkPipelineShaderStageCreateInfo fsSt = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = _fs, .pName = _fep,
+            .pSpecializationInfo = v4SiF.mapEntryCount ? &v4SiF : NULL };
+        VkPipelineDepthStencilStateCreateInfo dss = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+        VkDynamicState dynFs[8] = {
+            VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+            VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,
+            VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE };
+        VkPipelineDynamicStateCreateInfo dsFs = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+            .dynamicStateCount = _pc.hasDS ? 8u : 0u, .pDynamicStates = _pc.hasDS ? dynFs : NULL };
+        VkGraphicsPipelineCreateInfo gpcFs = {
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            .pNext = RDNA4R.pipelineCreationFeedback ? (const void *)&fbCi : (const void *)&fsInfo,
+            .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+            .stageCount = 1, .pStages = &fsSt, .pMultisampleState = &ms,
+            .pDepthStencilState = _pc.hasDS ? &dss : NULL, .pDynamicState = &dsFs,
+            .layout = _pl, .renderPass = _rp };
+        uint64_t t_ = rdna4_now();
+        VkResult r = vkCreateGraphicsPipelines(RDNA4R.dev, pc, 1, &gpcFs, NULL, &_gplFsLib);
+        rdna4t_add(&T1.gfx, rdna4_now() - t_);
+        if (r != VK_SUCCESS) {
+            RDNA4LOG_WARN("GPL: FS library failed (%d) for %s, falling back to monolithic", (int)r, _fnm);
+            _gplFsLib = VK_NULL_HANDLE;
+            return NO;
+        }
+        int fbHit = -1;
+        rdna4_record_gfx_feedback(&pipeFb, &stageFb, 1u, &fbHit);
+        if (fbHit != 1) atomic_fetch_add(&rdna4_pipes_new, 1);
+        if (canCacheFs) {
+            pthread_mutex_lock(&rdna4_gpl_cache_mu);
+            int prc = garnet_gpl_fs_put(&rdna4_gpl_cache, &fsKey, (uintptr_t)_gplFsLib, rdna4_gpl_next_retire_epoch());
+            if (prc == 1) {
+                _gplFsShared = YES;
+            } else if (prc == -1) {
+                VkPipeline existing = (VkPipeline)garnet_gpl_fs_get(&rdna4_gpl_cache, &fsKey);
+                if (existing) {
+                    garnet_gpl_fs_release(&rdna4_gpl_cache, (uintptr_t)existing);
+                    VkPipeline dup = _gplFsLib;
+                    _gplFsLib = existing;
+                    _gplFsShared = YES;
+                    pthread_mutex_unlock(&rdna4_gpl_cache_mu);
+                    vkDestroyPipeline(RDNA4R.dev, dup, NULL);
+                    goto fs_ready;
+                }
+            }
+            pthread_mutex_unlock(&rdna4_gpl_cache_mu);
+        }
     }
-    atomic_fetch_add(&rdna4_pipes_new, 1);
-    VkGraphicsPipelineLibraryCreateInfoEXT foInfo = {
-        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
-        .flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT };
-    VkPipelineColorBlendStateCreateInfo cb = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .flags = _fetch && RDNA4R.orderedColorAccess ? VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT : 0,
-        .attachmentCount = _na, .pAttachments = _cba };
-    VkDynamicState dynFo[1] = { VK_DYNAMIC_STATE_BLEND_CONSTANTS };
-    VkPipelineDynamicStateCreateInfo dsFo = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-        .dynamicStateCount = 1u, .pDynamicStates = dynFo };
-    VkGraphicsPipelineCreateInfo gpcFo = {
-        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &foInfo,
-        .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
-        .pMultisampleState = &ms, .pColorBlendState = &cb, .pDynamicState = &dsFo,
-        .renderPass = _rp };
-    r = vkCreateGraphicsPipelines(RDNA4R.dev, pc, 1, &gpcFo, NULL, &_gplFoLib);
-    if (r != VK_SUCCESS) {
-        RDNA4LOG_WARN("GPL: FO library failed (%d) for %s, falling back to monolithic", (int)r, _fnm);
-        vkDestroyPipeline(RDNA4R.dev, _gplFsLib, NULL); _gplFsLib = VK_NULL_HANDLE;
-        _gplFoLib = VK_NULL_HANDLE;
-        return NO;
+fs_ready:;
+
+    const BOOL canCacheFo = _rpShared;
+    garnet_gpl_fo_key_t foKey;
+    memset(&foKey, 0, sizeof foKey);
+    if (canCacheFo) {
+        foKey.na = _na;
+        foKey.cba_hash = _na ? garnet_gpl_fnv64(_cba, _na * sizeof(_cba[0])) : 0ull;
+        foKey.ordered_color_access = (_fetch && RDNA4R.orderedColorAccess) ? 1u : 0u;
+        foKey.samples = _pc.samples;
+        foKey.alpha_to_cov = _pc.alphaToCoverage ? 1u : 0u;
+        foKey.rp_id = _gplRpId;
+        pthread_mutex_lock(&rdna4_gpl_cache_mu);
+        _gplFoLib = (VkPipeline)garnet_gpl_fo_get(&rdna4_gpl_cache, &foKey);
+        pthread_mutex_unlock(&rdna4_gpl_cache_mu);
+        if (_gplFoLib) _gplFoShared = YES;
+    }
+
+    if (!_gplFoLib) {
+        VkGraphicsPipelineLibraryCreateInfoEXT foInfo = {
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+            .flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT };
+        VkPipelineColorBlendStateCreateInfo cb = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            .flags = _fetch && RDNA4R.orderedColorAccess ? VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT : 0,
+            .attachmentCount = _na, .pAttachments = _cba };
+        VkDynamicState dynFo[1] = { VK_DYNAMIC_STATE_BLEND_CONSTANTS };
+        VkPipelineDynamicStateCreateInfo dsFo = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+            .dynamicStateCount = 1u, .pDynamicStates = dynFo };
+        VkGraphicsPipelineCreateInfo gpcFo = {
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &foInfo,
+            .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+            .pMultisampleState = &ms, .pColorBlendState = &cb, .pDynamicState = &dsFo,
+            .renderPass = _rp };
+        VkResult r = vkCreateGraphicsPipelines(RDNA4R.dev, pc, 1, &gpcFo, NULL, &_gplFoLib);
+        if (r != VK_SUCCESS) {
+            RDNA4LOG_WARN("GPL: FO library failed (%d) for %s, falling back to monolithic", (int)r, _fnm);
+            if (_gplFsShared) {
+                pthread_mutex_lock(&rdna4_gpl_cache_mu);
+                garnet_gpl_fs_release(&rdna4_gpl_cache, (uintptr_t)_gplFsLib);
+                pthread_mutex_unlock(&rdna4_gpl_cache_mu);
+                _gplFsShared = NO;
+            } else {
+                vkDestroyPipeline(RDNA4R.dev, _gplFsLib, NULL);
+            }
+            _gplFsLib = VK_NULL_HANDLE;
+            _gplFoLib = VK_NULL_HANDLE;
+            return NO;
+        }
+        if (canCacheFo) {
+            pthread_mutex_lock(&rdna4_gpl_cache_mu);
+            int prc = garnet_gpl_fo_put(&rdna4_gpl_cache, &foKey, (uintptr_t)_gplFoLib, rdna4_gpl_next_retire_epoch());
+            if (prc == 1) {
+                _gplFoShared = YES;
+            } else if (prc == -1) {
+                VkPipeline existing = (VkPipeline)garnet_gpl_fo_get(&rdna4_gpl_cache, &foKey);
+                if (existing) {
+                    garnet_gpl_fo_release(&rdna4_gpl_cache, (uintptr_t)existing);
+                    VkPipeline dup = _gplFoLib;
+                    _gplFoLib = existing;
+                    _gplFoShared = YES;
+                    pthread_mutex_unlock(&rdna4_gpl_cache_mu);
+                    vkDestroyPipeline(RDNA4R.dev, dup, NULL);
+                    return YES;
+                }
+            }
+            pthread_mutex_unlock(&rdna4_gpl_cache_mu);
+        }
     }
     return YES;
 }
@@ -1135,73 +1532,148 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
             const rdna4x_v4_stage_plan_t *vsp = rdna4x_v4_find_stage(&_v4Plan, RDNA4X_V4_STAGE_VERTEX);
             if (vsp) (void)rdna4x_v4_build_vk_spec(vsp, &sctx, v4MeV, v4ValV, &v4SiV);
         }
-        VkGraphicsPipelineLibraryCreateInfoEXT vsInfo = {
-            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
-            .flags = VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT |
-                     VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT };
-        VkPipelineShaderStageCreateInfo vsSt = {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = _vs, .pName = _vep,
-            .pSpecializationInfo = v4SiV.mapEntryCount ? &v4SiV : NULL };
-        VkPipelineVertexInputDivisorStateCreateInfoEXT viDiv = {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT,
-            .vertexBindingDivisorCount = _nvibDiv, .pVertexBindingDivisors = _vibDiv };
-        VkPipelineVertexInputStateCreateInfo vi = {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-            .pNext = _nvibDiv ? &viDiv : NULL,
-            .vertexBindingDescriptionCount = _nvib, .pVertexBindingDescriptions = _vib,
-            .vertexAttributeDescriptionCount = _nvia, .pVertexAttributeDescriptions = _via };
-        VkPrimitiveTopology topoBase = (VkPrimitiveTopology)garnet_gpl_topo_class((uint32_t)topo);
-        VkPipelineInputAssemblyStateCreateInfo ia = {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-            .topology = topoBase, .primitiveRestartEnable = VK_FALSE };
-        VkPipelineViewportStateCreateInfo vps = {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
-            .viewportCount = vpCount, .scissorCount = vpCount };
-        VkPipelineRasterizationStateCreateInfo rs = {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-            .depthClampEnable = (!RDNA4R.eds3DepthClamp && depthClamp && RDNA4R.depthClamp) ? VK_TRUE : VK_FALSE,
-            .polygonMode = (!RDNA4R.eds3PolyMode && fillLine) ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL,
-            .rasterizerDiscardEnable = VK_FALSE,
-            .cullMode = VK_CULL_MODE_NONE, .frontFace = VK_FRONT_FACE_CLOCKWISE, .lineWidth = 1.0f,
-            .depthBiasEnable = _pc.depthBias ? VK_TRUE : VK_FALSE };
-        VkDynamicState dynVs[10]; uint32_t nd = 0;
-        dynVs[nd++] = VK_DYNAMIC_STATE_VIEWPORT;
-        dynVs[nd++] = VK_DYNAMIC_STATE_SCISSOR;
-        dynVs[nd++] = VK_DYNAMIC_STATE_CULL_MODE;
-        dynVs[nd++] = VK_DYNAMIC_STATE_FRONT_FACE;
-        dynVs[nd++] = VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY;
-        dynVs[nd++] = VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE;
-        if (_pc.depthBias) dynVs[nd++] = VK_DYNAMIC_STATE_DEPTH_BIAS;
-        if (RDNA4R.eds3PolyMode) dynVs[nd++] = VK_DYNAMIC_STATE_POLYGON_MODE_EXT;
-        if (RDNA4R.eds3DepthClamp) dynVs[nd++] = VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT;
-        VkPipelineDynamicStateCreateInfo dsVs = {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-            .dynamicStateCount = nd, .pDynamicStates = dynVs };
-        VkGraphicsPipelineCreateInfo gpcVs = {
-            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &vsInfo,
-            .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
-            .stageCount = 1, .pStages = &vsSt, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
-            .pViewportState = &vps, .pRasterizationState = &rs, .pDynamicState = &dsVs,
-            .layout = _pl, .renderPass = _rp };
-        VkResult vr = vkCreateGraphicsPipelines(RDNA4R.dev, pc, 1, &gpcVs, NULL, &vsLib);
-        if (vr != VK_SUCCESS) {
-            if (err) *err = rdna4_err(47, [NSString stringWithFormat:@"vkCreateGraphicsPipelines(gpl-vs) = %d", vr]);
-            return VK_NULL_HANDLE;
+        const BOOL canCacheVs = (_rpShared && _plShared && _vsha[0] != '\0');
+        garnet_gpl_vs_key_t vsKey;
+        memset(&vsKey, 0, sizeof vsKey);
+        if (canCacheVs) {
+            memcpy(vsKey.vsha, _vsha, 64u);
+            strlcpy(vsKey.entry, _vep, sizeof vsKey.entry);
+            uint64_t sh = 1469598103934665603ULL;
+            if (v4SiV.mapEntryCount) {
+                sh = garnet_gpl_fnv64_mix(sh, v4MeV, v4SiV.mapEntryCount * sizeof(v4MeV[0]));
+                sh = garnet_gpl_fnv64_mix(sh, v4ValV, v4SiV.mapEntryCount * sizeof(v4ValV[0]));
+            }
+            vsKey.spec_hash = sh;
+            uint64_t vh = 1469598103934665603ULL;
+            vh = garnet_gpl_fnv64_mix(vh, &_nvib, sizeof _nvib);
+            if (_nvib) vh = garnet_gpl_fnv64_mix(vh, _vib, _nvib * sizeof(_vib[0]));
+            vh = garnet_gpl_fnv64_mix(vh, &_nvia, sizeof _nvia);
+            if (_nvia) vh = garnet_gpl_fnv64_mix(vh, _via, _nvia * sizeof(_via[0]));
+            vh = garnet_gpl_fnv64_mix(vh, &_nvibDiv, sizeof _nvibDiv);
+            if (_nvibDiv) vh = garnet_gpl_fnv64_mix(vh, _vibDiv, _nvibDiv * sizeof(_vibDiv[0]));
+            vsKey.vinput_hash = vh;
+            vsKey.vslib_key = vkey;
+            vsKey.depth_bias = _pc.depthBias ? 1u : 0u;
+            vsKey.layout_id = _gplLayoutId;
+            vsKey.rp_id = _gplRpId;
+            pthread_mutex_lock(&rdna4_gpl_cache_mu);
+            vsLib = (VkPipeline)garnet_gpl_vs_get(&rdna4_gpl_cache, &vsKey);
+            pthread_mutex_unlock(&rdna4_gpl_cache_mu);
+            if (vsLib) {
+                NSValue *val = [NSValue valueWithPointer:(void *)vsLib];
+                _gplVsLibs[@(vkey)] = val;
+                [_gplVsShared addObject:val];
+            }
         }
-        _gplVsLibs[@(vkey)] = [NSValue valueWithPointer:(void *)vsLib];
+        if (!vsLib) {
+            VkGraphicsPipelineLibraryCreateInfoEXT vsInfo = {
+                .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+                .flags = VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT |
+                         VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT };
+            VkPipelineCreationFeedback vsPipeFb = {0}, vsStageFb = {0};
+            VkPipelineCreationFeedbackCreateInfo vsFbCi = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
+                .pNext = &vsInfo,
+                .pPipelineCreationFeedback = &vsPipeFb,
+                .pipelineStageCreationFeedbackCount = 1u,
+                .pPipelineStageCreationFeedbacks = &vsStageFb };
+            VkPipelineShaderStageCreateInfo vsSt = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = _vs, .pName = _vep,
+                .pSpecializationInfo = v4SiV.mapEntryCount ? &v4SiV : NULL };
+            VkPipelineVertexInputDivisorStateCreateInfoEXT viDiv = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT,
+                .vertexBindingDivisorCount = _nvibDiv, .pVertexBindingDivisors = _vibDiv };
+            VkPipelineVertexInputStateCreateInfo vi = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+                .pNext = _nvibDiv ? &viDiv : NULL,
+                .vertexBindingDescriptionCount = _nvib, .pVertexBindingDescriptions = _vib,
+                .vertexAttributeDescriptionCount = _nvia, .pVertexAttributeDescriptions = _via };
+            VkPrimitiveTopology topoBase = (VkPrimitiveTopology)garnet_gpl_topo_class((uint32_t)topo);
+            VkPipelineInputAssemblyStateCreateInfo ia = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                .topology = topoBase, .primitiveRestartEnable = VK_FALSE };
+            VkPipelineViewportStateCreateInfo vps = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+                .viewportCount = vpCount, .scissorCount = vpCount };
+            VkPipelineRasterizationStateCreateInfo rs = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                .depthClampEnable = (!RDNA4R.eds3DepthClamp && depthClamp && RDNA4R.depthClamp) ? VK_TRUE : VK_FALSE,
+                .polygonMode = (!RDNA4R.eds3PolyMode && fillLine) ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL,
+                .rasterizerDiscardEnable = VK_FALSE,
+                .cullMode = VK_CULL_MODE_NONE, .frontFace = VK_FRONT_FACE_CLOCKWISE, .lineWidth = 1.0f,
+                .depthBiasEnable = _pc.depthBias ? VK_TRUE : VK_FALSE };
+            VkDynamicState dynVs[10]; uint32_t nd = 0;
+            dynVs[nd++] = VK_DYNAMIC_STATE_VIEWPORT;
+            dynVs[nd++] = VK_DYNAMIC_STATE_SCISSOR;
+            dynVs[nd++] = VK_DYNAMIC_STATE_CULL_MODE;
+            dynVs[nd++] = VK_DYNAMIC_STATE_FRONT_FACE;
+            dynVs[nd++] = VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY;
+            dynVs[nd++] = VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE;
+            if (_pc.depthBias) dynVs[nd++] = VK_DYNAMIC_STATE_DEPTH_BIAS;
+            if (RDNA4R.eds3PolyMode) dynVs[nd++] = VK_DYNAMIC_STATE_POLYGON_MODE_EXT;
+            if (RDNA4R.eds3DepthClamp) dynVs[nd++] = VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT;
+            VkPipelineDynamicStateCreateInfo dsVs = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+                .dynamicStateCount = nd, .pDynamicStates = dynVs };
+            VkGraphicsPipelineCreateInfo gpcVs = {
+                .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                .pNext = RDNA4R.pipelineCreationFeedback ? (const void *)&vsFbCi : (const void *)&vsInfo,
+                .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+                .stageCount = 1, .pStages = &vsSt, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+                .pViewportState = &vps, .pRasterizationState = &rs, .pDynamicState = &dsVs,
+                .layout = _pl, .renderPass = _rp };
+            VkResult vr = vkCreateGraphicsPipelines(RDNA4R.dev, pc, 1, &gpcVs, NULL, &vsLib);
+            if (vr != VK_SUCCESS) {
+                if (err) *err = rdna4_err(47, [NSString stringWithFormat:@"vkCreateGraphicsPipelines(gpl-vs) = %d", vr]);
+                return VK_NULL_HANDLE;
+            }
+            rdna4_record_gfx_feedback(&vsPipeFb, &vsStageFb, 1u, NULL);
+            BOOL sharedVs = NO;
+            if (canCacheVs) {
+                pthread_mutex_lock(&rdna4_gpl_cache_mu);
+                int prc = garnet_gpl_vs_put(&rdna4_gpl_cache, &vsKey, (uintptr_t)vsLib, rdna4_gpl_next_retire_epoch());
+                if (prc == 1) {
+                    sharedVs = YES;
+                } else if (prc == -1) {
+                    VkPipeline existing = (VkPipeline)garnet_gpl_vs_get(&rdna4_gpl_cache, &vsKey);
+                    if (existing) {
+                        garnet_gpl_vs_release(&rdna4_gpl_cache, (uintptr_t)existing);
+                        VkPipeline dup = vsLib;
+                        vsLib = existing;
+                        sharedVs = YES;
+                        pthread_mutex_unlock(&rdna4_gpl_cache_mu);
+                        vkDestroyPipeline(RDNA4R.dev, dup, NULL);
+                        goto vs_ready;
+                    }
+                }
+                pthread_mutex_unlock(&rdna4_gpl_cache_mu);
+            }
+vs_ready:;
+            NSValue *val = [NSValue valueWithPointer:(void *)vsLib];
+            _gplVsLibs[@(vkey)] = val;
+            if (sharedVs) [_gplVsShared addObject:val];
+        }
     }
     VkPipeline libs[3] = { vsLib, _gplFsLib, _gplFoLib };
     VkPipelineLibraryCreateInfoKHR linkInfo = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
         .libraryCount = 3, .pLibraries = libs };
+    VkPipelineCreationFeedback linkFb = {0};
+    VkPipelineCreationFeedbackCreateInfo linkFbCi = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
+        .pNext = &linkInfo,
+        .pPipelineCreationFeedback = &linkFb };
     VkGraphicsPipelineCreateInfo gpcLink = {
-        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &linkInfo,
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .pNext = RDNA4R.pipelineCreationFeedback ? (const void *)&linkFbCi : (const void *)&linkInfo,
         .layout = _pl };
     VkPipeline p = VK_NULL_HANDLE;
     VkResult r = vkCreateGraphicsPipelines(RDNA4R.dev, pc, 1, &gpcLink, NULL, &p);
     rdna4t_add(&T1.gfx, rdna4_now() - t_);
-    atomic_fetch_add(&rdna4_pipes_new, 1);
+    int linkHit = -1;
+    if (r == VK_SUCCESS) rdna4_record_gfx_feedback(&linkFb, NULL, 0u, &linkHit);
+    if (linkHit != 1) atomic_fetch_add(&rdna4_pipes_new, 1);
     if (r != VK_SUCCESS) {
         if (err) *err = rdna4_err(47, [NSString stringWithFormat:@"vkCreateGraphicsPipelines(gpl-link) = %d", r]);
         return VK_NULL_HANDLE;
@@ -1304,14 +1776,26 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
     for (unsigned i = 0; i < _pc.ndyn && i < 8; i++) dyn[ndyn++] = (VkDynamicState)_pc.dyn[i];
     if (sampleLoc) dyn[ndyn++] = VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT;
     VkPipelineDynamicStateCreateInfo ds = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = ndyn, .pDynamicStates = dyn };
-    VkGraphicsPipelineCreateInfo gpc = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = stCount, .pStages = st, .pVertexInputState = &vi,
+    VkPipelineCreationFeedback monoFb = {0};
+    VkPipelineCreationFeedback monoStageFb[4] = {{0}};
+    VkPipelineCreationFeedbackCreateInfo monoFbCi = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
+        .pPipelineCreationFeedback = &monoFb,
+        .pipelineStageCreationFeedbackCount = stCount,
+        .pPipelineStageCreationFeedbacks = monoStageFb };
+    VkGraphicsPipelineCreateInfo gpc = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .pNext = RDNA4R.pipelineCreationFeedback ? &monoFbCi : NULL,
+        .stageCount = stCount, .pStages = st, .pVertexInputState = &vi,
         .pInputAssemblyState = &ia, .pTessellationState = _isTess ? &ts : NULL, .pViewportState = &vps, .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = _pc.hasDS ? &dss : NULL, .pColorBlendState = &cb,
         .pDynamicState = &ds, .layout = icb ? _icbPl : _pl, .renderPass = _rp };
     VkPipelineCache pc = RDNA4R.pc;
 #ifdef RDNA4_BINARY_ARCHIVE_IMPL_INC
     pc = rdna4_ba_vkcache();
 #endif
-    VkPipeline p = VK_NULL_HANDLE; uint64_t t_ = rdna4_now(); VkResult r = vkCreateGraphicsPipelines(RDNA4R.dev, pc, 1, &gpc, NULL, &p); rdna4t_add(&T1.gfx, rdna4_now() - t_); atomic_fetch_add(&rdna4_pipes_new, 1);
+    VkPipeline p = VK_NULL_HANDLE; uint64_t t_ = rdna4_now(); VkResult r = vkCreateGraphicsPipelines(RDNA4R.dev, pc, 1, &gpc, NULL, &p); rdna4t_add(&T1.gfx, rdna4_now() - t_);
+    int monoHit = -1;
+    if (r == VK_SUCCESS) rdna4_record_gfx_feedback(&monoFb, monoStageFb, stCount, &monoHit);
+    if (monoHit != 1) atomic_fetch_add(&rdna4_pipes_new, 1);
     if (r != VK_SUCCESS) { if (err) *err = rdna4_err(47, [NSString stringWithFormat:@"vkCreateGraphicsPipelines = %d", r]); return VK_NULL_HANDLE; }
     return p;
 }
@@ -1375,17 +1859,37 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
             }
         }
         for (NSValue *v in _variants.allValues) vkDestroyPipeline(RDNA4R.dev, (VkPipeline)v.pointerValue, NULL);
-        for (NSValue *v in _gplVsLibs.allValues) vkDestroyPipeline(RDNA4R.dev, (VkPipeline)v.pointerValue, NULL);
-        if (_gplFoLib) vkDestroyPipeline(RDNA4R.dev, _gplFoLib, NULL);
-        if (_gplFsLib) vkDestroyPipeline(RDNA4R.dev, _gplFsLib, NULL);
+        pthread_mutex_lock(&rdna4_gpl_cache_mu);
+        for (NSValue *v in _gplVsLibs.allValues) {
+            if ([_gplVsShared containsObject:v]) garnet_gpl_vs_release(&rdna4_gpl_cache, (uintptr_t)v.pointerValue);
+            else vkDestroyPipeline(RDNA4R.dev, (VkPipeline)v.pointerValue, NULL);
+        }
+        if (_gplFoLib) {
+            if (_gplFoShared) garnet_gpl_fo_release(&rdna4_gpl_cache, (uintptr_t)_gplFoLib);
+            else vkDestroyPipeline(RDNA4R.dev, _gplFoLib, NULL);
+        }
+        if (_gplFsLib) {
+            if (_gplFsShared) garnet_gpl_fs_release(&rdna4_gpl_cache, (uintptr_t)_gplFsLib);
+            else vkDestroyPipeline(RDNA4R.dev, _gplFsLib, NULL);
+        }
         if (_gplVsPl) vkDestroyPipelineLayout(RDNA4R.dev, _gplVsPl, NULL);
         if (_gplFsPl) vkDestroyPipelineLayout(RDNA4R.dev, _gplFsPl, NULL);
-        if (_pl) vkDestroyPipelineLayout(RDNA4R.dev, _pl, NULL);
-        for (int i = 0; i < 2; i++) if (_dsl[i]) vkDestroyDescriptorSetLayout(RDNA4R.dev, _dsl[i], NULL);
+        if (_pl) {
+            if (_plShared) garnet_gpl_layout_release(&rdna4_gpl_cache, (uintptr_t)_pl);
+            else vkDestroyPipelineLayout(RDNA4R.dev, _pl, NULL);
+        }
+        for (int i = 0; i < 2; i++) {
+            if (_dsl[i] && !(i == 0 && _plShared)) vkDestroyDescriptorSetLayout(RDNA4R.dev, _dsl[i], NULL);
+        }
         if (_tessDsl) vkDestroyDescriptorSetLayout(RDNA4R.dev, _tessDsl, NULL);
         rdna4_argument_tables_destroy(&_argumentTables);
         for (NSValue *v in _owned) rdna4_destroy_sampler((VkSampler)v.pointerValue, NULL);
-        if (_rp) vkDestroyRenderPass(RDNA4R.dev, _rp, NULL);
+        if (_rp) {
+            if (_rpShared) garnet_gpl_rp_release(&rdna4_gpl_cache, (uintptr_t)_rp);
+            else vkDestroyRenderPass(RDNA4R.dev, _rp, NULL);
+        }
+        rdna4_gpl_drain_retired_locked();
+        pthread_mutex_unlock(&rdna4_gpl_cache_mu);
         if (_vs) vkDestroyShaderModule(RDNA4R.dev, _vs, NULL);
         if (_tcs) vkDestroyShaderModule(RDNA4R.dev, _tcs, NULL);
         if (_tes) vkDestroyShaderModule(RDNA4R.dev, _tes, NULL);
@@ -1399,6 +1903,7 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
     rdna4rtr_refl_destroy(&_rtF);
     free(_pbV); free(_pbF);
     uintptr_t rp = rdna4hs_load(&_realp); if (rp) CFRelease((CFTypeRef)rp);   // the published real object
+    uintptr_t ap = garnet_async_pso_load_real(&_asyncState); if (ap) CFRelease((CFTypeRef)ap);
 }
 RDNA4_DNR(RDNA4RenderPipelineState)
 - (VkPipeline)vkPipeline { return [self pipelineForTopology:_isTess ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST cull:VK_CULL_MODE_NONE front:VK_FRONT_FACE_CLOCKWISE]; }
@@ -1480,7 +1985,115 @@ RDNA4_DNR(RDNA4RenderPipelineState)
 }
 @end
 
-static void rdna4_gpl_prewarm_v4_one(NSString *fspvPath, unsigned *done, unsigned *misses) {
+static void rdna4_gpl_prewarm_v4_one_fmt(
+    VkShaderModule fsMod, const rdna4x_v4_stage_plan_t *fsp, VkPipelineLayout pl,
+    uint32_t na, BOOL fetch, VkFormat colorFmt, BOOL withDepth,
+    _Atomic unsigned *done, _Atomic unsigned *misses)
+{
+    VkAttachmentDescription ads[9];
+    VkAttachmentReference refs[8];
+    for (uint32_t a = 0u; a < na; a++) {
+        VkImageLayout lay = fetch ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ads[a] = (VkAttachmentDescription){
+            .format = colorFmt, .samples = VK_SAMPLE_COUNT_1_BIT,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .initialLayout = lay, .finalLayout = lay };
+        refs[a] = (VkAttachmentReference){ a, lay };
+    }
+    uint32_t nd = 0u;
+    VkAttachmentReference dref = { na, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+    if (withDepth) {
+        nd = 1u;
+        ads[na] = (VkAttachmentDescription){
+            .format = VK_FORMAT_D32_SFLOAT, .samples = VK_SAMPLE_COUNT_1_BIT,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+    }
+    VkRenderPass rp = VK_NULL_HANDLE;
+    if (fetch) rp = rdna4_mk_rp(ads, na, nd, YES);
+    else {
+        VkSubpassDescription sp = {
+            .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+            .colorAttachmentCount = na, .pColorAttachments = refs,
+            .pDepthStencilAttachment = nd ? &dref : NULL };
+        VkRenderPassCreateInfo rpc = {
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+            .attachmentCount = na + nd, .pAttachments = ads, .subpassCount = 1u, .pSubpasses = &sp };
+        if (vkCreateRenderPass(RDNA4R.dev, &rpc, NULL, &rp) != VK_SUCCESS) rp = VK_NULL_HANDLE;
+    }
+    if (!rp) return;
+
+    rdna4x_v4_spec_ctx_t sctx;
+    memset(&sctx, 0, sizeof sctx);
+    sctx.local_xyz[0] = 1u; sctx.local_xyz[1] = 1u; sctx.local_xyz[2] = 1u;
+    sctx.sample_count = 1u; sctx.amp_count = 1u;
+    VkSpecializationMapEntry v4MeF[RDNA4X_V4_MAX_SPEC];
+    uint32_t v4ValF[RDNA4X_V4_MAX_SPEC];
+    VkSpecializationInfo v4SiF = {0};
+    (void)rdna4x_v4_build_vk_spec(fsp, &sctx, v4MeF, v4ValF, &v4SiF);
+
+    VkGraphicsPipelineLibraryCreateInfoEXT fsInfo = {
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+        .flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT };
+    VkPipelineCreationFeedback pipeFb = {0}, stageFb = {0};
+    VkPipelineCreationFeedbackCreateInfo fbCi = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
+        .pNext = &fsInfo,
+        .pPipelineCreationFeedback = &pipeFb,
+        .pipelineStageCreationFeedbackCount = 1u,
+        .pPipelineStageCreationFeedbacks = &stageFb };
+    VkPipelineShaderStageCreateInfo fsSt = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fsMod,
+        .pName = fsp->entry[0] ? fsp->entry : "main",
+        .pSpecializationInfo = v4SiF.mapEntryCount ? &v4SiF : NULL };
+    VkPipelineMultisampleStateCreateInfo ms = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
+    VkPipelineDepthStencilStateCreateInfo dss = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+    VkDynamicState dynFs[8] = {
+        VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+        VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,
+        VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE };
+    VkPipelineDynamicStateCreateInfo ds = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+        .dynamicStateCount = withDepth ? 8u : 0u, .pDynamicStates = withDepth ? dynFs : NULL };
+    VkGraphicsPipelineCreateInfo gpc = {
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .pNext = RDNA4R.pipelineCreationFeedback ? (const void *)&fbCi : (const void *)&fsInfo,
+        .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+        .stageCount = 1u, .pStages = &fsSt, .pMultisampleState = &ms,
+        .pDepthStencilState = withDepth ? &dss : NULL,
+        .pDynamicState = &ds, .layout = pl, .renderPass = rp };
+    VkPipeline lib = VK_NULL_HANDLE;
+    // Fast non-blocking cache probe avoids queuing redundant compiles on warm boots.
+    if (rdna4_gpl_probe_graphics_pipeline(RDNA4R.pc, &gpc, &lib) == GARNET_PROBE_HIT && lib) {
+        atomic_fetch_add_explicit(done, 1u, memory_order_relaxed);
+        vkDestroyPipeline(RDNA4R.dev, lib, NULL);
+        vkDestroyRenderPass(RDNA4R.dev, rp, NULL);
+        return;
+    }
+    uint64_t t0 = rdna4_now();
+    VkResult pr = vkCreateGraphicsPipelines(RDNA4R.dev, RDNA4R.pc, 1u, &gpc, NULL, &lib);
+    uint64_t dt = rdna4_now() - t0;
+    if (pr == VK_SUCCESS) {
+        atomic_fetch_add_explicit(done, 1u, memory_order_relaxed);
+        int fbHit = -1;
+        rdna4_record_gfx_feedback(&pipeFb, &stageFb, 1u, &fbHit);
+        const BOOL isMiss = (fbHit == 0) || (fbHit < 0 && dt >= 5000000ULL);
+        if (isMiss) {
+            atomic_fetch_add_explicit(misses, 1u, memory_order_relaxed);
+            atomic_fetch_add(&rdna4_pipes_new, 1);
+        }
+        vkDestroyPipeline(RDNA4R.dev, lib, NULL);
+    }
+    vkDestroyRenderPass(RDNA4R.dev, rp, NULL);
+}
+
+static void rdna4_gpl_prewarm_v4_one(NSString *fspvPath, _Atomic unsigned *done, _Atomic unsigned *misses) {
     if (!fspvPath.length || !RDNA4R.ok || !RDNA4R.pc) return;
     NSString *prefix = [fspvPath substringToIndex:fspvPath.length - 6u]; // strip ".f.spv"
     NSString *metaPath = [prefix stringByAppendingString:@".meta.json"];
@@ -1509,60 +2122,16 @@ static void rdna4_gpl_prewarm_v4_one(NSString *fspvPath, unsigned *done, unsigne
     VkSampler cSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS] = {0};
     uint32_t cIdx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS] = {0};
     if (rdna4_v4_create_set0_and_layout(&plan, &set0Dsl, &pl, cSamps, cIdx, NULL, NULL)) {
-        VkAttachmentDescription ads[8];
-        VkAttachmentReference refs[8];
-        for (uint32_t a = 0; a < na; a++) {
-            VkImageLayout lay = fetch ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-            ads[a] = (VkAttachmentDescription){
-                .format = VK_FORMAT_B8G8R8A8_UNORM, .samples = VK_SAMPLE_COUNT_1_BIT,
-                .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-                .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-                .initialLayout = lay, .finalLayout = lay };
-            refs[a] = (VkAttachmentReference){ a, lay };
-        }
-        VkRenderPass rp = VK_NULL_HANDLE;
-        if (fetch) rp = rdna4_mk_rp(ads, na, 0, YES);
-        else {
-            VkSubpassDescription sp = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = na, .pColorAttachments = refs };
-            VkRenderPassCreateInfo rpc = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = na, .pAttachments = ads, .subpassCount = 1, .pSubpasses = &sp };
-            if (vkCreateRenderPass(RDNA4R.dev, &rpc, NULL, &rp) != VK_SUCCESS) rp = VK_NULL_HANDLE;
-        }
-        if (rp) {
-            rdna4x_v4_spec_ctx_t sctx;
-            memset(&sctx, 0, sizeof sctx);
-            sctx.local_xyz[0] = 1u; sctx.local_xyz[1] = 1u; sctx.local_xyz[2] = 1u;
-            sctx.sample_count = 1u; sctx.amp_count = 1u;
-            VkSpecializationMapEntry v4MeF[RDNA4X_V4_MAX_SPEC];
-            uint32_t v4ValF[RDNA4X_V4_MAX_SPEC];
-            VkSpecializationInfo v4SiF = {0};
-            (void)rdna4x_v4_build_vk_spec(fsp, &sctx, v4MeF, v4ValF, &v4SiF);
-            VkGraphicsPipelineLibraryCreateInfoEXT fsInfo = {
-                .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
-                .flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT };
-            VkPipelineShaderStageCreateInfo fsSt = {
-                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fsMod,
-                .pName = fsp->entry[0] ? fsp->entry : "main",
-                .pSpecializationInfo = v4SiF.mapEntryCount ? &v4SiF : NULL };
-            VkPipelineMultisampleStateCreateInfo ms = {
-                .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-                .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
-            VkPipelineDynamicStateCreateInfo ds = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
-            VkGraphicsPipelineCreateInfo gpc = {
-                .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &fsInfo,
-                .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
-                .stageCount = 1, .pStages = &fsSt, .pMultisampleState = &ms,
-                .pDynamicState = &ds, .layout = pl, .renderPass = rp };
-            VkPipeline lib = VK_NULL_HANDLE;
-            uint64_t t0 = rdna4_now();
-            VkResult pr = vkCreateGraphicsPipelines(RDNA4R.dev, RDNA4R.pc, 1, &gpc, NULL, &lib);
-            uint64_t dt = rdna4_now() - t0;
-            if (pr == VK_SUCCESS) {
-                (*done)++;
-                if (dt >= 5000000ULL) { (*misses)++; atomic_fetch_add(&rdna4_pipes_new, 1); }
-                vkDestroyPipeline(RDNA4R.dev, lib, NULL);
-            }
-            vkDestroyRenderPass(RDNA4R.dev, rp, NULL);
+        // Pre-warm SDR (BGRA8Unorm), HDR (RGBA16Float, BGR10A2Unorm), and depth-enabled compositor variants.
+        static const struct { VkFormat fmt; BOOL depth; } kVariants[] = {
+            { VK_FORMAT_B8G8R8A8_UNORM, NO },
+            { VK_FORMAT_B8G8R8A8_UNORM, YES },
+            { VK_FORMAT_R16G16B16A16_SFLOAT, NO },
+            { VK_FORMAT_A2R10G10B10_UNORM_PACK32, NO },
+        };
+        for (size_t vi = 0u; vi < sizeof(kVariants) / sizeof(kVariants[0]); vi++) {
+            if (!RDNA4R.ok || !RDNA4R.pc) break;
+            rdna4_gpl_prewarm_v4_one_fmt(fsMod, fsp, pl, na, fetch, kVariants[vi].fmt, kVariants[vi].depth, done, misses);
         }
         vkDestroyPipelineLayout(RDNA4R.dev, pl, NULL);
         vkDestroyDescriptorSetLayout(RDNA4R.dev, set0Dsl, NULL);
@@ -1573,11 +2142,13 @@ static void rdna4_gpl_prewarm_v4_one(NSString *fspvPath, unsigned *done, unsigne
 }
 
 // Background pre-warm of bundled ABI v4 spvcache fragment libraries in WindowServer.
-// Runs at USER_INITIATED for up to 2 s wall time (largest shaders first), then demotes any remaining work to UTILITY.
+// Parallelized via dispatch_apply capped at min(ncpu/2, 4) workers; runs at USER_INITIATED for up to 2 s
+// wall time (largest shaders first), then demotes any remaining work to UTILITY.
 GARNET_INTERNAL void rdna4_gpl_prewarm_start(void) {
     if (!rdna4_is_ws() || !RDNA4R.ok || !RDNA4R.gplExt || !RDNA4R.pc) return;
-    if (rdna4_sb_access_exists(GARNET_NOPREWARM_FILE)) {
-        RDNA4LOG("GPL prewarm: disabled (%s)", GARNET_NOPREWARM_FILE);
+    if (garnet_async_prewarm_disabled_env(getenv("GARNET_ASYNC_PREWARM")) ||
+        rdna4_sb_access_exists(GARNET_NOPREWARM_FILE)) {
+        RDNA4LOG("GPL prewarm: disabled (GARNET_ASYNC_PREWARM=0 or %s)", GARNET_NOPREWARM_FILE);
         return;
     }
     static dispatch_once_t once;
@@ -1605,34 +2176,63 @@ GARNET_INTERNAL void rdna4_gpl_prewarm_start(void) {
                     RDNA4LOG("GPL prewarm: 0 ABI v4 fragment libraries found in spvcache");
                     return;
                 }
+                long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+                size_t workers = (ncpu > 2) ? (size_t)(ncpu / 2) : 1u;
+                if (workers > 4u) workers = 4u;
+                if (workers > total) workers = total;
+
                 uint64_t tStart = rdna4_now();
-                unsigned done = 0, misses = 0, idx = 0;
-                for (; idx < total; idx++) {
-                    if (!RDNA4R.ok || !RDNA4R.pc) break;
-                    if (idx > 0 && (rdna4_now() - tStart) >= 2000000000ULL) break;
-                    rdna4_gpl_prewarm_v4_one(items[idx][@"p"], &done, &misses);
-                }
-                if (idx < total && RDNA4R.ok && RDNA4R.pc) {
-                    const unsigned resumeIdx = idx;
-                    const unsigned initDone = done, initMisses = misses;
-                    NSArray<NSDictionary *> *remItems = [items copy];
+                __block _Atomic unsigned done = 0u, misses = 0u, nextIdx = 0u;
+                __block _Atomic int stopInit = 0;
+                NSArray<NSDictionary *> *snapItems = [items copy];
+                dispatch_apply(workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t wid) {
+                    (void)wid;
+                    @autoreleasepool {
+                        for (;;) {
+                            if (!RDNA4R.ok || !RDNA4R.pc) break;
+                            if (atomic_load_explicit(&stopInit, memory_order_relaxed)) break;
+                            unsigned i = atomic_fetch_add_explicit(&nextIdx, 1u, memory_order_relaxed);
+                            if (i >= total) break;
+                            rdna4_gpl_prewarm_v4_one(snapItems[i][@"p"], &done, &misses);
+                            if ((rdna4_now() - tStart) >= 2000000000ULL) {
+                                atomic_store_explicit(&stopInit, 1, memory_order_relaxed);
+                                break;
+                            }
+                        }
+                    }
+                });
+                const unsigned resumeIdx = atomic_load_explicit(&nextIdx, memory_order_acquire);
+                if (resumeIdx < total && RDNA4R.ok && RDNA4R.pc) {
+                    const unsigned initDone = atomic_load_explicit(&done, memory_order_relaxed);
+                    const unsigned initMisses = atomic_load_explicit(&misses, memory_order_relaxed);
                     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                         @autoreleasepool {
-                            unsigned uDone = initDone, uMisses = initMisses;
-                            for (unsigned j = resumeIdx; j < total; j++) {
-                                if (!RDNA4R.ok || !RDNA4R.pc) break;
-                                rdna4_gpl_prewarm_v4_one(remItems[j][@"p"], &uDone, &uMisses);
-                            }
-                            RDNA4LOG("GPL prewarm: %u/%u fragment libraries ready in %.2f ms (cache misses=%u)",
-                                     uDone, total, (double)(rdna4_now() - tStart) / 1e6, uMisses);
-                            if (uMisses > 0) rdna4_pc_save("prewarm");
+                            __block _Atomic unsigned uDone = initDone, uMisses = initMisses, uNext = resumeIdx;
+                            dispatch_apply(workers, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t wid) {
+                                (void)wid;
+                                @autoreleasepool {
+                                    for (;;) {
+                                        if (!RDNA4R.ok || !RDNA4R.pc) break;
+                                        unsigned j = atomic_fetch_add_explicit(&uNext, 1u, memory_order_relaxed);
+                                        if (j >= total) break;
+                                        rdna4_gpl_prewarm_v4_one(snapItems[j][@"p"], &uDone, &uMisses);
+                                    }
+                                }
+                            });
+                            unsigned fd = atomic_load_explicit(&uDone, memory_order_relaxed);
+                            unsigned fm2 = atomic_load_explicit(&uMisses, memory_order_relaxed);
+                            RDNA4LOG("GPL prewarm: %u/%u fragment variants ready in %.2f ms (cache misses=%u, workers=%zu)",
+                                     fd, total, (double)(rdna4_now() - tStart) / 1e6, fm2, workers);
+                            if (fm2 > 0u) rdna4_pc_save("prewarm");
                         }
                     });
                     return;
                 }
-                RDNA4LOG("GPL prewarm: %u/%u fragment libraries ready in %.2f ms (cache misses=%u)",
-                         done, total, (double)(rdna4_now() - tStart) / 1e6, misses);
-                if (misses > 0) rdna4_pc_save("prewarm");
+                unsigned fd = atomic_load_explicit(&done, memory_order_relaxed);
+                unsigned fm2 = atomic_load_explicit(&misses, memory_order_relaxed);
+                RDNA4LOG("GPL prewarm: %u/%u fragment variants ready in %.2f ms (cache misses=%u, workers=%zu)",
+                         fd, total, (double)(rdna4_now() - tStart) / 1e6, fm2, workers);
+                if (fm2 > 0u) rdna4_pc_save("prewarm");
             }
         });
     });

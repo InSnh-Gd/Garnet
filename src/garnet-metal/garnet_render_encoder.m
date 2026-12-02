@@ -1554,7 +1554,7 @@ RDNA4_ENCODER_SHARED
     }
     if (!_pso) { [_cb rdna4Fail:@"draw without a render pipeline state"]; return NO; }
     if (_psoFast.isFallback) {
-      RDNA4RenderPipelineState *r = [_pso rdna4Real];   // hot-swap: switch to the real pipeline BETWEEN draws; every accessor below then reads one coherent object
+      RDNA4RenderPipelineState *r = [_pso rdna4Real];   // hot-swap / async PSO: switch to the real pipeline BETWEEN draws
       if (r) {
           _pso = r;
           [_pso rdna4FillFast:&_psoFast];
@@ -1567,6 +1567,9 @@ RDNA4_ENCODER_SHARED
           [self rdna4OwnResource:r kind:RDNA4_RESOURCE_PIPELINE
                         fragment:NO index:0];
           RDNA4LOGR("HOT-SWAP: render encoder now uses the real pipeline %p", (__bridge void *)r);
+      } else if ([_pso rdna4ShouldSkipAsyncDraw]) {
+          // Opt-in GARNET_APP_ASYNC_PSO=1 placeholder still compiling on background worker: skip draw cleanly.
+          return NO;
       }
     }
     if (_psoFast.isMesh) {

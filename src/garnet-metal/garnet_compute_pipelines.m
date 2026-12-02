@@ -43,6 +43,8 @@ static NSHashTable *rdna4_icb_compute_reg;
 #define RDNA4_COMP_PSO_CACHE_CAP 256u
 typedef struct {
     char sha[65];
+    char label[128];
+    uint8_t hasLabel;
     const void *devPtr;
     CFTypeRef pso;   // retained (+1) via CFBridgingRetain; released outside lock via CFBridgingRelease
     uint64_t lru;
@@ -60,8 +62,24 @@ static BOOL rdna4_comp_pso_cache_disabled(void) {
     return (env && env[0] == '1' && env[1] == '\0') ? YES : NO;
 }
 
-GARNET_INTERNAL RDNA4ComputePipelineState *rdna4_compute_pso_cache_get(id dev, id fn) {
+static BOOL rdna4_comp_pso_label_key(NSString *label, char out[128], uint8_t *hasLabel) {
+    out[0] = '\0';
+    *hasLabel = 0u;
+    if (!label) return YES;
+    const char *utf8 = label.UTF8String;
+    if (!utf8) return NO;
+    const size_t n = strlen(utf8);
+    if (n >= 128u) return NO;
+    memcpy(out, utf8, n + 1u);
+    *hasLabel = 1u;
+    return YES;
+}
+
+GARNET_INTERNAL RDNA4ComputePipelineState *rdna4_compute_pso_cache_get_labeled(id dev, id fn, NSString *label) {
     if (!dev || !fn || rdna4_comp_pso_cache_disabled()) return nil;
+    char lblKey[128];
+    uint8_t hasLbl = 0u;
+    if (!rdna4_comp_pso_label_key(label, lblKey, &hasLbl)) return nil;
     NSString *sha = rdna4_fn_sha(fn);
     if (!sha || sha.length != 64u) return nil;
     const char *key = sha.UTF8String;
@@ -71,7 +89,8 @@ GARNET_INTERNAL RDNA4ComputePipelineState *rdna4_compute_pso_cache_get(id dev, i
     os_unfair_lock_lock(&rdna4_comp_pso_cache_lock);
     for (uint32_t i = 0; i < RDNA4_COMP_PSO_CACHE_CAP; i++) {
         RDNA4CompPSOCacheSlot *s = &rdna4_comp_pso_cache[i];
-        if (!s->pso || s->devPtr != devPtr) continue;
+        if (!s->pso || s->devPtr != devPtr || s->hasLabel != hasLbl) continue;
+        if (hasLbl && strcmp(s->label, lblKey) != 0) continue;
         RDNA4ComputePipelineState *cand = (__bridge RDNA4ComputePipelineState *)s->pso;
         if (memcmp(s->sha, key, 64u) == 0 && [cand device] == dev) {
             s->lru = ++rdna4_comp_pso_cache_seq;
@@ -83,8 +102,11 @@ GARNET_INTERNAL RDNA4ComputePipelineState *rdna4_compute_pso_cache_get(id dev, i
     return hit;
 }
 
-GARNET_INTERNAL void rdna4_compute_pso_cache_put(id dev, id fn, RDNA4ComputePipelineState *pso) {
+GARNET_INTERNAL void rdna4_compute_pso_cache_put_labeled(id dev, id fn, NSString *label, RDNA4ComputePipelineState *pso) {
     if (!dev || !fn || !pso || ![pso rdna4IsCacheable] || rdna4_comp_pso_cache_disabled()) return;
+    char lblKey[128];
+    uint8_t hasLbl = 0u;
+    if (!rdna4_comp_pso_label_key(label, lblKey, &hasLbl)) return;
     NSString *sha = rdna4_fn_sha(fn);
     if (!sha || sha.length != 64u) return;
     const char *key = sha.UTF8String;
@@ -99,7 +121,9 @@ GARNET_INTERNAL void rdna4_compute_pso_cache_put(id dev, id fn, RDNA4ComputePipe
         RDNA4CompPSOCacheSlot *s = &rdna4_comp_pso_cache[i];
         if (!s->pso) { victim = i; break; }
         RDNA4ComputePipelineState *cand = (__bridge RDNA4ComputePipelineState *)s->pso;
-        if (s->devPtr == devPtr && memcmp(s->sha, key, 64u) == 0 && [cand device] == dev) {
+        if (s->devPtr == devPtr && s->hasLabel == hasLbl &&
+            (!hasLbl || strcmp(s->label, lblKey) == 0) &&
+            memcmp(s->sha, key, 64u) == 0 && [cand device] == dev) {
             victim = i;
             break;
         }
@@ -109,11 +133,21 @@ GARNET_INTERNAL void rdna4_compute_pso_cache_put(id dev, id fn, RDNA4ComputePipe
     evicted = slot->pso;
     memcpy(slot->sha, key, 64u);
     slot->sha[64] = '\0';
+    memcpy(slot->label, lblKey, sizeof slot->label);
+    slot->hasLabel = hasLbl;
     slot->devPtr = devPtr;
     slot->pso = retained;
     slot->lru = ++rdna4_comp_pso_cache_seq;
     os_unfair_lock_unlock(&rdna4_comp_pso_cache_lock);
     if (evicted) (void)CFBridgingRelease(evicted);
+}
+
+GARNET_INTERNAL RDNA4ComputePipelineState *rdna4_compute_pso_cache_get(id dev, id fn) {
+    return rdna4_compute_pso_cache_get_labeled(dev, fn, nil);
+}
+
+GARNET_INTERNAL void rdna4_compute_pso_cache_put(id dev, id fn, RDNA4ComputePipelineState *pso) {
+    rdna4_compute_pso_cache_put_labeled(dev, fn, [pso label], pso);
 }
 
 static void rdna4_icb_compute_reg_add(id pso) {
@@ -189,18 +223,17 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
 }
 - (BOOL)noop { return _noop; }
 - (BOOL)rdna4IsCacheable {
-    return !_noop && !_icb && !_lbl &&
+    return !_noop && !_icb &&
            !_vft.present && !_rt.ift.table_count && !_rt.ift.handle_count &&
            !_tracePipeline && !_reflection;
 }
 - (BOOL)rdna4LumaWorkgroup { return _lumaWorkgroup; }
 - (const RDNA4WorkgroupSpec *)rdna4WorkgroupSpec { return &_wgSpec; }
 - (instancetype)initWithDevice:(id)dev function:(id)fn error:(NSError **)err {
-    // #12 R1: the cache lookup comes first, so a miss (placeholder case) needs no Vulkan device.
-    NSString *fname = nil; NSDictionary *meta = nil; NSError *e = nil;
-    NSData *spv = rdna4_spv_lookup(fn, "kernel", &e, &fname, &meta);
+    NSString *fname = nil; NSData *metaData = nil; NSDictionary *meta = nil; NSError *e = nil;
+    NSData *spv = rdna4_spv_lookup_raw(fn, "kernel", 0u, &e, &fname, &metaData, &meta);
     if (!spv) { if (err) *err = e; return nil; }
-    return [self initWithDevice:dev function:fn spv:spv meta:meta fname:fname error:err];
+    return [self initWithDevice:dev function:fn spv:spv metaData:metaData meta:meta fname:fname error:err];
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLComputePipelineDescriptor *)descriptor options:(NSUInteger)options error:(NSError **)err {
     if (!descriptor || !descriptor.computeFunction) {
@@ -298,21 +331,27 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     return YES;
 }
 - (instancetype)initWithDevice:(id)dev function:(id)fn spv:(NSData *)spv meta:(NSDictionary *)meta fname:(NSString *)fname error:(NSError **)err {
+    return [self initWithDevice:dev function:fn spv:spv metaData:nil meta:meta fname:fname error:err];
+}
+- (instancetype)initWithDevice:(id)dev function:(id)fn spv:(NSData *)spv metaData:(NSData *)metaData meta:(NSDictionary *)meta fname:(NSString *)fname error:(NSError **)err {
     self = [super init]; if (!self) return nil;
     _dev = dev; _lock = [NSLock new]; _variants = [NSMutableDictionary dictionary]; _icbVariants = [NSMutableDictionary dictionary]; _owned = [NSMutableArray array];
     if (!spv) { if (err) *err = rdna4_err(41, @"compute function SPIR-V is nil"); return nil; }
     if (!fname) fname = @"?";
     if (!rdna4_radv_open(err)) return nil;
 
-    if ([meta[@"abi_version"] unsignedIntValue] != RDNA4X_V4_ABI_VERSION) {
-        if (err) *err = rdna4_err(62, [NSString stringWithFormat:@"compute '%@': metadata is not ABI v4", fname]);
-        return nil;
-    }
-    NSError *jErr = nil;
-    NSData *metaJson = [NSJSONSerialization dataWithJSONObject:meta options:0 error:&jErr];
+    NSData *metaJson = metaData;
     if (!metaJson.length) {
-        if (err) *err = rdna4_err(62, [NSString stringWithFormat:@"v4 compute '%@': failed to serialize meta: %@", fname, jErr.localizedDescription ?: @"unknown"]);
-        return nil;
+        if ([meta[@"abi_version"] unsignedIntValue] != RDNA4X_V4_ABI_VERSION) {
+            if (err) *err = rdna4_err(62, [NSString stringWithFormat:@"compute '%@': metadata is not ABI v4", fname]);
+            return nil;
+        }
+        NSError *jErr = nil;
+        metaJson = [NSJSONSerialization dataWithJSONObject:meta options:0 error:&jErr];
+        if (!metaJson.length) {
+            if (err) *err = rdna4_err(62, [NSString stringWithFormat:@"v4 compute '%@': failed to serialize meta: %@", fname, jErr.localizedDescription ?: @"unknown"]);
+            return nil;
+        }
     }
     char perr[256] = "";
     if (rdna4x_v4_bind_plan_parse((const char *)metaJson.bytes, metaJson.length, &_v4Plan, perr, sizeof perr) != 0) {
@@ -325,7 +364,14 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
         return nil;
     }
 
-    const BOOL isWmma = [meta[@"wmma"] isKindOfClass:[NSDictionary class]] && [meta[@"tensor_matrix"] isKindOfClass:[NSString class]];
+    const BOOL needsDict = meta != nil ||
+        rdna4x_v4_meta_needs_json_dict((const char *)metaJson.bytes, metaJson.length) != 0;
+    if (!meta && needsDict) {
+        id parsed = [NSJSONSerialization JSONObjectWithData:metaJson options:0 error:NULL];
+        if ([parsed isKindOfClass:[NSDictionary class]]) meta = (NSDictionary *)parsed;
+    }
+
+    const BOOL isWmma = meta && [meta[@"wmma"] isKindOfClass:[NSDictionary class]] && [meta[@"tensor_matrix"] isKindOfClass:[NSString class]];
     if (isWmma) {
         rdna4_tm_type tm;
         const char *tag = [(NSString *)meta[@"tensor_matrix"] UTF8String];
@@ -645,9 +691,18 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
         rdna4x_v4_pipeline_flags2_t mlasFlags2;
         const void *pipeNext = rdna4x_v4_fill_mlas_create_flags2(
             &mlasFlags2, NULL, (_v4Plan.uses_multi_level_rt && RDNA4R.multiLevelRayTracing) ? 1 : 0);
+        VkPipelineCreationFeedback pipeFb = {0};
+        VkPipelineCreationFeedback stageFb = {0};
+        VkPipelineCreationFeedbackCreateInfo fbInfo = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
+            .pNext = pipeNext,
+            .pPipelineCreationFeedback = &pipeFb,
+            .pipelineStageCreationFeedbackCount = 1u,
+            .pPipelineStageCreationFeedbacks = &stageFb,
+        };
         VkComputePipelineCreateInfo ci = {
             .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-            .pNext = pipeNext,
+            .pNext = RDNA4R.pipelineCreationFeedback ? &fbInfo : pipeNext,
             .layout = _pl,
             .stage = {
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -668,7 +723,12 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
         VkResult r = rdna4_create_compute_pipeline_guarded(RDNA4R.dev, pc, &ci, _spv.length, &p);
         compileNs = rdna4_now() - t_;
         rdna4t_add(&T1.cmp, compileNs);
-        atomic_fetch_add(&rdna4_pipes_new, 1);
+        int fbHit = -1;
+        if (r == VK_SUCCESS && RDNA4R.pipelineCreationFeedback) {
+            uint64_t stageDur = (stageFb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) ? stageFb.duration : 0ull;
+            fbHit = rdna4t_pipe_fb_record(&T1.cmpFb, (uint32_t)pipeFb.flags, pipeFb.duration, stageDur);
+        }
+        if (fbHit != 1) atomic_fetch_add(&rdna4_pipes_new, 1);
         if (r != VK_SUCCESS) {
             RDNA4LOG_ERR("v4 vkCreateComputePipelines(local %u,%u,%u) = %d", l[0], l[1], l[2], (int)r);
         } else {

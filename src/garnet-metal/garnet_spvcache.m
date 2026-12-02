@@ -1023,10 +1023,9 @@ GARNET_INTERNAL VkBlendOp rdna4_bo(MTLBlendOperation o, BOOL *bad) {
 @implementation RDNA4HSEntry @end
 static NSMutableArray<RDNA4HSEntry *> *rdna4hs_reg; static NSLock *rdna4hs_lock; static dispatch_queue_t rdna4hs_q; static dispatch_source_t rdna4hs_timer;
 
-GARNET_INTERNAL NSString *rdna4_fn_sha(id fn) {   // sha256(bitcodeData) of a function, nil when it has none; build 18 (P3): the linked key when the function is a linked stage of the pipeline being created
+GARNET_INTERNAL NSString *rdna4_fn_sha(id fn) {
     RDNA4LinkCtx *lk_ = rdna4_lk_for(fn); if (lk_) return lk_->lsha;
-    NSData *bc = rdna4_fn_bitcode_data(fn);
-    return bc.length ? rdna4_sha256hex(bc) : nil;
+    return rdna4_fn_air_sha(fn);
 }
 static int64_t rdna4hs_wall_ns(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec; }
 // First lookup directory holding a usable file (same order and sanity as the creation-time lookup).

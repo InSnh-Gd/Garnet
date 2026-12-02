@@ -14,6 +14,8 @@
 #include "garnet_intfmt.h"
 #include "garnet_workgroup_spec.h"
 #include "garnet_mps_wmma.h"
+#include "garnet_gpl_cache.h"
+#include "garnet_async_pso.h"
 
 @interface RDNA4RenderPipelineState : _MTLRenderPipelineState {
     id _dev; NSString *_lbl; VkShaderModule _vs, _tcs, _tes, _fs; VkPipelineLayout _pl; VkRenderPass _rp; VkDescriptorSetLayout _dsl[2], _tessDsl;
@@ -53,6 +55,12 @@
     VkPipelineLayout _gplVsPl, _gplFsPl;
     VkPipeline _gplFsLib, _gplFoLib;
     NSMutableDictionary *_gplVsLibs;
+    NSMutableSet<NSValue *> *_gplVsShared;
+    char _vsha[65], _fsha[65];
+    uint64_t _gplRpId, _gplLayoutId;
+    BOOL _rpShared, _plShared, _gplFsShared, _gplFoShared;
+    BOOL _asyncPlaceholder;
+    garnet_async_pso_t _asyncState;
     BOOL _isV4;
     rdna4x_v4_bind_plan_t _v4Plan;
     VkSampler _v4ConstexprSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
@@ -64,6 +72,9 @@
 - (RDNA4RenderPipelineState *)rdna4Real;   // the hot-swapped real pipeline, or nil
 - (BOOL)rdna4HotRebuild;
 - (BOOL)rdna4IsRenderFallback;
+- (BOOL)rdna4IsRenderCacheable;
+- (BOOL)rdna4ShouldSkipAsyncDraw;
+- (instancetype)initAsyncPlaceholderWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)err;
 - (void)rdna4FillFast:(RDNA4RenderPSOFast *)out;
 - (VkPipeline)vkPipeline;
 - (VkPipeline)pipelineForTopology:(VkPrimitiveTopology)t cull:(VkCullModeFlags)c front:(VkFrontFace)f;
@@ -163,6 +174,7 @@
 }
 - (instancetype)initWithDevice:(id)dev function:(id)fn error:(NSError **)err;
 - (instancetype)initWithDevice:(id)dev function:(id)fn spv:(NSData *)spv meta:(NSDictionary *)meta fname:(NSString *)fname error:(NSError **)err;
+- (instancetype)initWithDevice:(id)dev function:(id)fn spv:(NSData *)spv metaData:(NSData *)metaData meta:(NSDictionary *)meta fname:(NSString *)fname error:(NSError **)err;
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLComputePipelineDescriptor *)descriptor options:(NSUInteger)options error:(NSError **)err;
 - (instancetype)initPlaceholderWithDevice:(id)dev function:(id)fn;   // #12 R1: valid state whose dispatches encode nothing (hot-swapped when the .spv + .meta.json appear)
 - (RDNA4ComputePipelineState *)rdna4Real;
@@ -284,6 +296,7 @@ typedef struct {
 
 GARNET_INTERNAL_EXTERN NSData *rdna4_spv_lookup(id fn, const char *role, NSError **err, NSString **fname, NSDictionary **meta);
 GARNET_INTERNAL_EXTERN NSData *rdna4_spv_lookup_samples(id fn, const char *role, uint32_t rasterSamples, NSError **err, NSString **fname, NSDictionary **meta);
+GARNET_INTERNAL_EXTERN NSData *rdna4_spv_lookup_raw(id fn, const char *role, uint32_t rasterSamples, NSError **err, NSString **fname, NSData **metaData, NSDictionary **meta);
 GARNET_INTERNAL_EXTERN VkShaderModule rdna4_spv_module(const void *code, size_t bytes, const char *role, NSError **err);
 GARNET_INTERNAL_EXTERN BOOL rdna4_v4_create_set0_and_layout(
     const rdna4x_v4_bind_plan_t *plan, VkDescriptorSetLayout *outSet0Dsl, VkPipelineLayout *outPl,

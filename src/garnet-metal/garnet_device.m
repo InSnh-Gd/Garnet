@@ -17,6 +17,12 @@
 #include "garnet_heapalloc.h"
 #include "garnet_system_profile.h"
 #include "garnet_gl_surface_pure.h"
+#include "garnet_msl_cache.h"
+
+@interface MTLIOAccelDevice (GarnetLibrarySuper)
+- (nullable id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(nullable MTLCompileOptions *)options error:(NSError **)error;
+- (nullable id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error;
+@end
 
 @interface GarnetGLDrawable : NSObject {
     uint32_t _sid;
@@ -401,7 +407,273 @@ GARNET_INTERNAL NSData *rdna4_function_reflection_data(id function) {
     return [data isKindOfClass:NSData.class] && [data length] ? data : nil;
 }
 
+static void rdna4_msl_retain_cb(uintptr_t handle, void *ctx) {
+    (void)ctx;
+    if (handle) CFRetain((CFTypeRef)(void *)handle);
+}
+
+static void rdna4_msl_release_cb(uintptr_t handle, void *ctx) {
+    (void)ctx;
+    if (handle) CFRelease((CFTypeRef)(void *)handle);
+}
+
+static garnet_msl_cache_t *rdna4_msl_cache(void) {
+    static garnet_msl_cache_t cache;
+    static int ready;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        ready = garnet_msl_cache_init(&cache, GARNET_MSL_MEM_CAP_DEFAULT,
+                                      rdna4_msl_retain_cb, rdna4_msl_release_cb, NULL);
+    });
+    return ready ? &cache : NULL;
+}
+
+static const char *rdna4_msl_os_version(void) {
+    static char buf[64];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        size_t len = sizeof(buf) - 1u;
+        if (sysctlbyname("kern.osversion", buf, &len, NULL, 0) != 0 || !buf[0]) {
+            strlcpy(buf, "unknown", sizeof(buf));
+        } else {
+            buf[sizeof(buf) - 1u] = '\0';
+        }
+    });
+    return buf;
+}
+
+static const char *rdna4_msl_user_cache_dir(void) {
+    static char buf[1024];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+#ifdef _CS_DARWIN_USER_CACHE_DIR
+        size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, buf, sizeof(buf));
+        if (n == 0u || n >= sizeof(buf)) buf[0] = '\0';
+#else
+        buf[0] = '\0';
+#endif
+    });
+    return buf;
+}
+
+static BOOL rdna4_msl_build_key(GarnetDevice *dev, NSString *source, MTLCompileOptions *options, char outKey[65]) {
+    if (!source || !outKey) return NO;
+    const char *srcUtf8 = source.UTF8String;
+    if (!srcUtf8) return NO;
+    const size_t srcLen = strlen(srcUtf8);
+
+    garnet_msl_options_t opt;
+    memset(&opt, 0, sizeof(opt));
+    opt.fast_math_enabled = 1u;
+    opt.os_version = rdna4_msl_os_version();
+#if defined(__x86_64__)
+    opt.arch_tag = "x86_64";
+#elif defined(__aarch64__)
+    opt.arch_tag = "arm64";
+#else
+    opt.arch_tag = "unknown";
+#endif
+    char devTag[64];
+    snprintf(devTag, sizeof(devTag), "reg:%llu", (unsigned long long)[dev registryID]);
+    opt.device_tag = devTag;
+
+    __attribute__((objc_precise_lifetime)) NSString *installName = nil;
+    __attribute__((objc_precise_lifetime)) NSMutableArray<NSString *> *macroStrings = nil;
+    garnet_msl_macro_t stackMacros[32];
+    garnet_msl_macro_t *macros = NULL;
+    size_t nmacros = 0u;
+
+    if (options) {
+        opt.language_version = (uint64_t)options.languageVersion;
+        SEL sFastMath = sel_registerName("fastMathEnabled");
+        if ([options respondsToSelector:sFastMath])
+            opt.fast_math_enabled = ((BOOL (*)(id, SEL))objc_msgSend)(options, sFastMath) ? 1u : 0u;
+        SEL sMathMode = sel_registerName("mathMode");
+        if ([options respondsToSelector:sMathMode])
+            opt.math_mode = (uint32_t)((NSInteger (*)(id, SEL))objc_msgSend)(options, sMathMode);
+        SEL sMathFp = sel_registerName("mathFloatingPointFunctions");
+        if ([options respondsToSelector:sMathFp])
+            opt.math_floating_point_functions = (uint32_t)((NSInteger (*)(id, SEL))objc_msgSend)(options, sMathFp);
+        SEL sPresInv = sel_registerName("preserveInvariance");
+        if ([options respondsToSelector:sPresInv])
+            opt.preserve_invariance = ((BOOL (*)(id, SEL))objc_msgSend)(options, sPresInv) ? 1u : 0u;
+        SEL sLibType = sel_registerName("libraryType");
+        if ([options respondsToSelector:sLibType])
+            opt.library_type = (uint32_t)((NSInteger (*)(id, SEL))objc_msgSend)(options, sLibType);
+        SEL sOptLevel = sel_registerName("optimizationLevel");
+        if ([options respondsToSelector:sOptLevel])
+            opt.optimization_level = (uint32_t)((NSInteger (*)(id, SEL))objc_msgSend)(options, sOptLevel);
+        SEL sAllowUndef = sel_registerName("allowReferencingUndefinedSymbols");
+        if ([options respondsToSelector:sAllowUndef])
+            opt.allow_referencing_undefined_symbols = ((BOOL (*)(id, SEL))objc_msgSend)(options, sAllowUndef) ? 1u : 0u;
+        SEL sEnableLog = sel_registerName("enableLogging");
+        if ([options respondsToSelector:sEnableLog])
+            opt.enable_logging = ((BOOL (*)(id, SEL))objc_msgSend)(options, sEnableLog) ? 1u : 0u;
+        SEL sMaxThreads = sel_registerName("maxTotalThreadsPerThreadgroup");
+        if ([options respondsToSelector:sMaxThreads])
+            opt.max_total_threads_per_threadgroup = (uint64_t)((NSUInteger (*)(id, SEL))objc_msgSend)(options, sMaxThreads);
+        SEL sInstallName = sel_registerName("installName");
+        if ([options respondsToSelector:sInstallName]) {
+            id val = ((id (*)(id, SEL))objc_msgSend)(options, sInstallName);
+            if ([val isKindOfClass:NSString.class]) {
+                installName = (NSString *)val;
+                opt.install_name = installName.UTF8String;
+            }
+        }
+        NSDictionary<NSString *, NSObject *> *pm = options.preprocessorMacros;
+        if (pm.count > 0u) {
+            nmacros = (size_t)pm.count;
+            macroStrings = [NSMutableArray arrayWithCapacity:pm.count * 2u];
+            macros = (nmacros <= 32u) ? stackMacros : (garnet_msl_macro_t *)calloc(nmacros, sizeof(*macros));
+            if (!macros) return NO;
+            size_t idx = 0u;
+            for (id k in pm) {
+                if (idx >= nmacros) break;
+                NSString *ks = [k description] ?: @"";
+                NSString *vs = [pm[k] description] ?: @"";
+                [macroStrings addObject:ks];
+                [macroStrings addObject:vs];
+                macros[idx].key = ks.UTF8String ?: "";
+                macros[idx].value = vs.UTF8String ?: "";
+                idx++;
+            }
+            nmacros = idx;
+        }
+    }
+
+    const int ok = garnet_msl_compute_key(srcUtf8, srcLen, &opt, macros, nmacros, outKey);
+    if (macros && macros != stackMacros) free(macros);
+    (void)macroStrings;
+    (void)installName;
+    return ok ? YES : NO;
+}
+
+static void rdna4_msl_try_disk_save(id<MTLLibrary> lib, const char keyHex[65]) {
+    if (!lib || !keyHex || garnet_msl_disk_cache_disabled(getenv("GARNET_NO_DISK_CACHE"))) return;
+    const char *baseDir = rdna4_msl_user_cache_dir();
+    if (!baseDir || !baseDir[0]) return;
+    SEL bitcodeSel = sel_registerName("bitcodeData");
+    if (![lib respondsToSelector:bitcodeSel]) return;
+    id raw = ((id (*)(id, SEL))objc_msgSend)(lib, bitcodeSel);
+    if (![raw isKindOfClass:NSData.class]) return;
+    NSData *data = (NSData *)raw;
+    if (data.length < 4u || data.length > GARNET_MSL_DISK_MAX_BYTES) return;
+    if (memcmp(data.bytes, "MTLB", 4u) != 0) return;
+    NSData *snap = [data copy];
+    NSString *keyStr = [NSString stringWithUTF8String:keyHex];
+    const char *osver = rdna4_msl_os_version();
+    static dispatch_queue_t diskQ;
+    static dispatch_once_t diskQOnce;
+    dispatch_once(&diskQOnce, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        diskQ = dispatch_queue_create("org.garnet.msl-air-disk", attr);
+    });
+    dispatch_async(diskQ, ^{
+        @autoreleasepool {
+            (void)garnet_msl_disk_write_entry(baseDir, osver, keyStr.UTF8String, snap.bytes, snap.length);
+        }
+    });
+}
+
+static void rdna4_speculative_prewarm_library(id<MTLLibrary> lib) {
+    if (!lib || rdna4_is_ws() || !rdna4x_active() || !RDNA4R.ok) return;
+    if (garnet_async_prewarm_disabled_env(getenv("GARNET_ASYNC_PREWARM"))) return;
+    static dispatch_queue_t prewarmQ;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        prewarmQ = dispatch_queue_create("org.garnet.library-prewarm", attr);
+    });
+    dispatch_async(prewarmQ, ^{
+        @autoreleasepool {
+            if (!RDNA4R.ok || !rdna4x_active()) return;
+            NSArray<NSString *> *names = [lib functionNames];
+            if (!names.count || names.count > 64u) return;
+            const NSUInteger limit = MIN(names.count, (NSUInteger)8u);
+            for (NSUInteger i = 0u; i < limit; i++) {
+                id<MTLFunction> fn = [lib newFunctionWithName:names[i]];
+                if (!fn) continue;
+                if ([fn respondsToSelector:@selector(functionConstantsDictionary)] &&
+                    fn.functionConstantsDictionary.count > 0u)
+                    continue;
+                const char *role = NULL;
+                switch (fn.functionType) {
+                case MTLFunctionTypeVertex: role = "vertex"; break;
+                case MTLFunctionTypeFragment: role = "fragment"; break;
+                case MTLFunctionTypeKernel: role = "kernel"; break;
+                default: break;
+                }
+                if (!role) continue;
+                if (rdna4_spv_lookup_raw(fn, role, 0u, NULL, NULL, NULL, NULL) != nil) continue;
+                (void)rdna4x_translate_fn_with_samples_out(fn, role, rdna4_now() + 250000000ull, 0u, NULL, NULL, NULL);
+            }
+        }
+    });
+}
+
 @implementation GarnetDevice
+
+- (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error {
+    if (!source) return [super newLibraryWithSource:source options:options error:error];
+    garnet_msl_cache_t *cache = rdna4_msl_cache();
+    char keyHex[65];
+    if (!cache || !rdna4_msl_build_key(self, source, options, keyHex))
+        return [super newLibraryWithSource:source options:options error:error];
+
+    uintptr_t hitHandle = 0;
+    const garnet_msl_acquire_t acq = garnet_msl_cache_acquire(cache, keyHex, &hitHandle);
+    if (acq == GARNET_MSL_ACQUIRE_HIT && hitHandle) {
+        if (error) *error = nil;
+        return (__bridge_transfer id<MTLLibrary>)(void *)hitHandle;
+    }
+    if (acq == GARNET_MSL_ACQUIRE_FAILED) {
+        return [super newLibraryWithSource:source options:options error:error];
+    }
+
+    id<MTLLibrary> lib = nil;
+    if (!garnet_msl_disk_cache_disabled(getenv("GARNET_NO_DISK_CACHE"))) {
+        const char *baseDir = rdna4_msl_user_cache_dir();
+        char dir[1024];
+        if (baseDir && baseDir[0] &&
+            garnet_msl_disk_dir(dir, sizeof(dir), baseDir, rdna4_msl_os_version())) {
+            uint8_t *buf = NULL;
+            size_t len = 0u;
+            if (garnet_msl_disk_read_entry(dir, keyHex, &buf, &len, GARNET_MSL_DISK_MAX_BYTES) && buf && len) {
+                dispatch_data_t dd = dispatch_data_create(buf, len, DISPATCH_TARGET_QUEUE_DEFAULT, DISPATCH_DATA_DESTRUCTOR_FREE);
+                NSError *diskErr = nil;
+                lib = [super newLibraryWithData:dd error:&diskErr];
+                if (lib && error) *error = nil;
+            }
+        }
+    }
+
+    BOOL freshlyCompiled = NO;
+    if (!lib) {
+        lib = [super newLibraryWithSource:source options:options error:error];
+        freshlyCompiled = (lib != nil);
+    }
+    if (lib) {
+        garnet_msl_cache_complete(cache, keyHex, (uintptr_t)(__bridge void *)lib, 1);
+        if (freshlyCompiled) rdna4_msl_try_disk_save(lib, keyHex);
+        rdna4_speculative_prewarm_library(lib);
+    } else {
+        garnet_msl_cache_complete(cache, keyHex, 0, 0);
+    }
+    return lib;
+}
+
+- (void)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
+    if (!completionHandler) return;
+    NSString *srcCopy = [source copy];
+    MTLCompileOptions *optCopy = [options copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            NSError *err = nil;
+            id<MTLLibrary> lib = [self newLibraryWithSource:srcCopy options:optCopy error:&err];
+            completionHandler(lib, err);
+        }
+    });
+}
 
 #ifdef GARNET_BUILTIN_FSR3
 + (void)initialize {
@@ -598,25 +870,40 @@ static void rdna4_census_log(void) {
     return s;
 }
 
+static BOOL rdna4_compute_desc_cacheable(MTLComputePipelineDescriptor *desc) {
+    if (!desc) return YES;
+    if ([desc respondsToSelector:@selector(supportIndirectCommandBuffers)] && desc.supportIndirectCommandBuffers) return NO;
+    if ([desc respondsToSelector:@selector(binaryArchives)] && desc.binaryArchives.count > 0u) return NO;
+    if ([desc respondsToSelector:@selector(linkedFunctions)] && desc.linkedFunctions) {
+        MTLLinkedFunctions *lf = desc.linkedFunctions;
+        if (lf.functions.count || lf.binaryFunctions.count || lf.privateFunctions.count || lf.groups.count) return NO;
+    }
+    if ([desc respondsToSelector:@selector(preloadedLibraries)] && desc.preloadedLibraries.count > 0u) return NO;
+    if ([desc respondsToSelector:@selector(supportAddingBinaryFunctions)] && desc.supportAddingBinaryFunctions) return NO;
+    return YES;
+}
+
 // Compute misses use bounded waits then temporary placeholders for WS/admitted
 // apps. The existing hot-swap registration replaces them when translation arrives.
 - (id)rdna4NewComputePipeline:(id)fn descriptor:(MTLComputePipelineDescriptor *)desc options:(NSUInteger)opts error:(NSError **)error {
     if (error) *error = nil;
-    const BOOL cacheEligible = (!desc && !opts && fn && !rdna4_force_fallback() && rdna4_lk_for(fn) == nil) ? YES : NO;
+    NSString *cacheLabel = desc ? desc.label : nil;
+    const BOOL cacheEligible = (!opts && fn && !rdna4_force_fallback() && rdna4_lk_for(fn) == nil &&
+                                rdna4_compute_desc_cacheable(desc)) ? YES : NO;
     if (cacheEligible) {
-        RDNA4ComputePipelineState *cached = rdna4_compute_pso_cache_get(self, fn);
+        RDNA4ComputePipelineState *cached = rdna4_compute_pso_cache_get_labeled(self, fn, cacheLabel);
         if (cached) return cached;
     }
     NSError *e = nil;
     NSError *inprocFailure = nil;
-    RDNA4_LK_SCOPE;   // build 18 (P3): the descriptor variants install the kernel's link context inside this scope; a plain function-based call must never see an old one
+    RDNA4_LK_SCOPE;   // descriptor variants install the kernel's link context inside this scope
     if (desc) rdna4x_linkage_compute(desc);
     else if (rdna4_lk_for(fn) == nil) rdna4_lk_install(2, nil);
     RDNA4ComputePipelineState *p = desc
         ? [[RDNA4ComputePipelineState alloc] initWithDevice:self descriptor:desc options:opts error:&e]
         : [[RDNA4ComputePipelineState alloc] initWithDevice:self function:fn error:&e];
     if (p) {
-        if (cacheEligible) rdna4_compute_pso_cache_put(self, fn, p);
+        if (cacheEligible) rdna4_compute_pso_cache_put_labeled(self, fn, cacheLabel, p);
         return p;
     }
     if ((opts & RDNA4_PIPELINE_OPT_FAIL_ON_ARCHIVE_MISS) || [e.domain isEqualToString:MTLBinaryArchiveDomain]) {
@@ -625,20 +912,28 @@ static void rdna4_census_log(void) {
         return nil;
     }
     const BOOL inproc = (e.code == 41 && rdna4x_active()) ? YES : NO;
-    // build 16 (P4): the first attempt of an application that translates in process is NOT a failure: it is a miss in the bundle's own cache, followed by "inproc OK" and a created pipeline (0 COMPUTE FALLBACK lines in the b14 trial).
     if (inproc) RDNA4LOG("compute pipeline: not in the bundle's spvcache (%s); trying the in-process translation", e.localizedDescription.UTF8String);
     else RDNA4LOG_ERR("compute pipeline creation failed: %s", e.localizedDescription.UTF8String);
     const BOOL backendReady = !inproc || rdna4_radv_open(&inprocFailure);
     const uint64_t computeDeadline = rdna4_is_ws()
         ? (rdna4_now() + (uint64_t)RDNA4G_SYNC_WAIT_WS_MS * 1000000ull)
         : UINT64_MAX;
-    if (inproc && backendReady && rdna4x_translate_fn_with_error(fn, "kernel", computeDeadline, &inprocFailure)) {   // translate in process first; skip the daemon wait
+    NSData *directSpv = nil, *directMeta = nil;
+    if (inproc && backendReady &&
+        rdna4x_translate_fn_with_samples_out(fn, "kernel", computeDeadline, 0u, &directSpv, &directMeta, &inprocFailure)) {
         NSError *e3 = nil;
-        RDNA4ComputePipelineState *p3 = desc
-            ? [[RDNA4ComputePipelineState alloc] initWithDevice:self descriptor:desc options:opts error:&e3]
-            : [[RDNA4ComputePipelineState alloc] initWithDevice:self function:fn error:&e3];
+        RDNA4ComputePipelineState *p3 = nil;
+        if (directSpv.length && directMeta.length && (!desc || rdna4_compute_desc_cacheable(desc))) {
+            NSString *fname = (fn && [fn respondsToSelector:@selector(name)]) ? [fn name] : @"?";
+            p3 = [[RDNA4ComputePipelineState alloc] initWithDevice:self function:fn spv:directSpv metaData:directMeta meta:nil fname:fname error:&e3];
+            if (p3 && desc.label) [p3 setLabel:desc.label];
+        } else {
+            p3 = desc
+                ? [[RDNA4ComputePipelineState alloc] initWithDevice:self descriptor:desc options:opts error:&e3]
+                : [[RDNA4ComputePipelineState alloc] initWithDevice:self function:fn error:&e3];
+        }
         if (p3) {
-            if (cacheEligible) rdna4_compute_pso_cache_put(self, fn, p3);
+            if (cacheEligible) rdna4_compute_pso_cache_put_labeled(self, fn, cacheLabel, p3);
             return p3;
         }
         inprocFailure = e3 ?: rdna4_err(100, @"pipeline initializer returned nil without an NSError after in-process translation");

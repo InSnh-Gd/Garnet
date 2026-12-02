@@ -98,6 +98,7 @@
 #define RDNA4X_V4_OPT_RT_CURVES         (1u << 3)
 #define RDNA4X_V4_OPT_RT_MOTION         (1u << 4)
 #define RDNA4X_V4_OPT_RT_IFT            (1u << 5)
+#define RDNA4X_V4_OPT_NO_FOLD_MATMUL2D  (1u << 6)
 
 #define RDNA4X_V4_RT_PROFILE_TRIANGLE_SINGLE    (1u << 0)
 #define RDNA4X_V4_RT_PROFILE_TRIANGLE_MULTI     (1u << 1)
@@ -145,6 +146,14 @@ typedef struct {
     const uint8_t *air;
     size_t air_len;
 } rdna4x_v4_linked_t;
+
+typedef struct GarnetxV4Module rdna4x_v4_module_t;
+
+typedef struct {
+    const uint8_t *symbol;
+    size_t symbol_len;
+    const rdna4x_v4_module_t *module;
+} rdna4x_v4_linked_handle_t;
 
 typedef struct {
     uint32_t struct_size;
@@ -204,6 +213,11 @@ typedef struct {
     uint32_t (*rt_pipeline_profile)(const uint8_t *, size_t);
     int (*lower_rt_raygen)(const uint8_t *, size_t, uint32_t, uint8_t **, size_t *, char *, size_t);
     int (*lower_rt_stage)(const uint8_t *, size_t, const uint8_t *, size_t, uint32_t, const rdna4x_v4_device_profile_t *, uint8_t **, size_t *, char *, size_t);
+    /* Optional additive cached-module handle entry points (NULL on older ABI v4 libraries). */
+    int (*module_create)(const uint8_t *, size_t, rdna4x_v4_module_t **, char *, size_t);
+    void (*module_destroy)(rdna4x_v4_module_t *);
+    int (*translate_stage_modules)(const rdna4x_v4_module_t *, const uint8_t *, size_t, const rdna4x_v4_linked_handle_t *, size_t, const rdna4x_v4_device_profile_t *, const rdna4x_v4_compile_options_t *, uint8_t **, size_t *, uint8_t **, size_t *, char *, size_t);
+    int (*translate_render_modules)(const rdna4x_v4_module_t *, const uint8_t *, size_t, const rdna4x_v4_linked_handle_t *, size_t, const rdna4x_v4_module_t *, const uint8_t *, size_t, const rdna4x_v4_linked_handle_t *, size_t, const rdna4x_v4_device_profile_t *, const rdna4x_v4_compile_options_t *, uint8_t **, size_t *, uint8_t **, size_t *, uint8_t **, size_t *, char *, size_t);
 } rdna4x_v4_xlib;
 
 static inline void rdna4x_v4_xlib_close(rdna4x_v4_xlib *x) {
@@ -240,6 +254,10 @@ static inline int rdna4x_v4_xlib_load(rdna4x_v4_xlib *x, const char *path, char 
     *(void **)&x->rt_pipeline_profile = dlsym(h, "garnetx_v4_rt_pipeline_profile");
     *(void **)&x->lower_rt_raygen = dlsym(h, "garnetx_v4_lower_rt_raygen");
     *(void **)&x->lower_rt_stage = dlsym(h, "garnetx_v4_lower_rt_stage");
+    *(void **)&x->module_create = dlsym(h, "garnetx_v4_module_create");
+    *(void **)&x->module_destroy = dlsym(h, "garnetx_v4_module_destroy");
+    *(void **)&x->translate_stage_modules = dlsym(h, "garnetx_v4_translate_stage_modules");
+    *(void **)&x->translate_render_modules = dlsym(h, "garnetx_v4_translate_render_modules");
     if (!x->abi_version || !x->freep || !x->profile_fingerprint || !x->inspect_air ||
         !x->translate_stage || !x->translate_render || !x->specialize_spirv ||
         !x->texture_word || !x->sampler_word) {
@@ -479,11 +497,28 @@ static inline int rdna4x_v4_store_cache_entry(
     return -1;
 }
 
+/* Fast byte check deciding whether ABI v4 metadata needs NSJSONSerialization into an NSDictionary
+ * for optional VFT, ray-tracing, or WMMA tensor-matrix fields; ordinary shaders bypass JSON DOM build. */
+static inline int rdna4x_v4_meta_needs_json_dict(const char *meta, size_t metaLen) {
+    if (!meta || metaLen < 6u) return 0;
+    static const char *const keys[] = {
+        "\"visible_function_tables\"",
+        "\"intersection_function_tables\"",
+        "\"acceleration_structures\"",
+        "\"wmma\"",
+        "\"tensor_matrix\"",
+    };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        const size_t klen = strlen(keys[i]);
+        if (metaLen >= klen && memmem(meta, metaLen, keys[i], klen) != NULL)
+            return 1;
+    }
+    return 0;
+}
+
 /* Pure-Rust ABI v4 stage translation directly from raw AIR/metallib bytes (zero libLLVM).
- * When dir is a disk directory, writes <sha>.meta.json first then <sha>.spv atomically
- * (re-creating dir or falling back to mc if disk persistence fails).
- * When dir is RDNA4X_MEMCACHE_DIR (":memory:"), inserts into mc instead. */
-static inline int rdna4x_v4_translate_stage_to_cache(
+ * Optionally returns malloc'd copies of (spv, meta) directly to the caller to avoid disk re-reads. */
+static inline int rdna4x_v4_translate_stage_to_cache_out(
     const rdna4x_v4_xlib *xlib,
     const char *dir,
     rdna4x_memcache_t *mc,
@@ -493,8 +528,14 @@ static inline int rdna4x_v4_translate_stage_to_cache(
     const rdna4x_v4_linked_t *linked, size_t nlinked,
     const rdna4x_v4_device_profile_t *profile,
     const rdna4x_v4_compile_options_t *opts,
+    uint8_t **outSpv, size_t *outSpvLen,
+    uint8_t **outMeta, size_t *outMetaLen,
     char *err, size_t errn)
 {
+    if (outSpv) *outSpv = NULL;
+    if (outSpvLen) *outSpvLen = 0u;
+    if (outMeta) *outMeta = NULL;
+    if (outMetaLen) *outMetaLen = 0u;
     if (err && errn) err[0] = 0;
     if (!xlib || !xlib->translate_stage || !xlib->freep || !profile) {
         if (err && errn) snprintf(err, errn, "ABI v4 translator unavailable");
@@ -537,10 +578,134 @@ static inline int rdna4x_v4_translate_stage_to_cache(
         return tr ? tr : -1;
     }
 
+    uint8_t *spvCopy = NULL, *metaCopy = NULL;
+    if (outSpv && outSpvLen) {
+        spvCopy = (uint8_t *)malloc(spvLen);
+        if (spvCopy) memcpy(spvCopy, spv, spvLen);
+    }
+    if (outMeta && outMetaLen) {
+        metaCopy = (uint8_t *)malloc(metaLen);
+        if (metaCopy) memcpy(metaCopy, meta, metaLen);
+    }
     const int rc = rdna4x_v4_store_cache_entry(dir, mc, sha, spv, spvLen, meta, metaLen, "ABI v4", err, errn);
     xlib->freep(spv, spvLen);
     xlib->freep(meta, metaLen);
+    if (rc == 0) {
+        if (outSpv && outSpvLen && spvCopy) { *outSpv = spvCopy; *outSpvLen = spvLen; }
+        else free(spvCopy);
+        if (outMeta && outMetaLen && metaCopy) { *outMeta = metaCopy; *outMetaLen = metaLen; }
+        else free(metaCopy);
+    } else {
+        free(spvCopy);
+        free(metaCopy);
+    }
     return rc;
+}
+
+static inline int rdna4x_v4_has_module_handles(const rdna4x_v4_xlib *xlib) {
+    return (xlib && xlib->module_create && xlib->module_destroy &&
+            xlib->translate_stage_modules && xlib->translate_render_modules) ? 1 : 0;
+}
+
+static inline int rdna4x_v4_translate_stage_modules_to_cache_out(
+    const rdna4x_v4_xlib *xlib,
+    const char *dir,
+    rdna4x_memcache_t *mc,
+    const char *sha,
+    const rdna4x_v4_module_t *mod,
+    const char *entryName,
+    const rdna4x_v4_linked_handle_t *linked, size_t nlinked,
+    const rdna4x_v4_device_profile_t *profile,
+    const rdna4x_v4_compile_options_t *opts,
+    uint8_t **outSpv, size_t *outSpvLen,
+    uint8_t **outMeta, size_t *outMetaLen,
+    char *err, size_t errn)
+{
+    if (outSpv) *outSpv = NULL;
+    if (outSpvLen) *outSpvLen = 0u;
+    if (outMeta) *outMeta = NULL;
+    if (outMetaLen) *outMetaLen = 0u;
+    if (err && errn) err[0] = 0;
+    if (!xlib || !xlib->translate_stage_modules || !xlib->freep || !profile || !mod) {
+        if (err && errn) snprintf(err, errn, "ABI v4 cached-module translator unavailable");
+        return -1;
+    }
+    if (!rdna4x_sha_ok(sha) || !dir || !dir[0]) {
+        if (err && errn) snprintf(err, errn, "ABI v4 translation bad sha/dir");
+        return -1;
+    }
+    const int memOnly = rdna4x_is_mem_dir(dir);
+    if (memOnly && !mc) {
+        if (err && errn) snprintf(err, errn, "ABI v4 memory cache unavailable");
+        return -1;
+    }
+
+    uint8_t *spv = NULL, *meta = NULL;
+    size_t spvLen = 0, metaLen = 0;
+    char why[512]; why[0] = 0;
+    const size_t nameLen = (entryName && entryName[0]) ? strlen(entryName) : 0u;
+    const int tr = xlib->translate_stage_modules(
+        mod,
+        nameLen ? (const uint8_t *)entryName : NULL, nameLen,
+        linked, nlinked,
+        profile, opts,
+        &spv, &spvLen, &meta, &metaLen,
+        why, sizeof why);
+    if (tr != 0 || !spv || !meta || spvLen < 20u || (spvLen & 3u) != 0u ||
+        spvLen > RDNA4X_V4_MAX_SPV || metaLen < 2u || metaLen > RDNA4X_V4_MAX_META) {
+        if (spv) xlib->freep(spv, spvLen);
+        if (meta) xlib->freep(meta, metaLen);
+        if (!why[0]) snprintf(why, sizeof why, "garnetx_v4_translate_stage_modules failed (rc=%d)", tr);
+        if (memOnly) {
+            (void)rdna4x_memcache_put_refusal(mc, sha, why);
+        } else {
+            char failPath[RDNA4X_PATH_MAX];
+            if (snprintf(failPath, sizeof failPath, "%s/%s.fail", dir, sha) < (int)sizeof failPath)
+                (void)rdna4x_v4_write_atomic(failPath, why, strlen(why));
+        }
+        if (err && errn) snprintf(err, errn, "%s", why);
+        return tr ? tr : -1;
+    }
+
+    uint8_t *spvCopy = NULL, *metaCopy = NULL;
+    if (outSpv && outSpvLen) {
+        spvCopy = (uint8_t *)malloc(spvLen);
+        if (spvCopy) memcpy(spvCopy, spv, spvLen);
+    }
+    if (outMeta && outMetaLen) {
+        metaCopy = (uint8_t *)malloc(metaLen);
+        if (metaCopy) memcpy(metaCopy, meta, metaLen);
+    }
+    const int rc = rdna4x_v4_store_cache_entry(dir, mc, sha, spv, spvLen, meta, metaLen, "ABI v4", err, errn);
+    xlib->freep(spv, spvLen);
+    xlib->freep(meta, metaLen);
+    if (rc == 0) {
+        if (outSpv && outSpvLen && spvCopy) { *outSpv = spvCopy; *outSpvLen = spvLen; }
+        else free(spvCopy);
+        if (outMeta && outMetaLen && metaCopy) { *outMeta = metaCopy; *outMetaLen = metaLen; }
+        else free(metaCopy);
+    } else {
+        free(spvCopy);
+        free(metaCopy);
+    }
+    return rc;
+}
+
+static inline int rdna4x_v4_translate_stage_to_cache(
+    const rdna4x_v4_xlib *xlib,
+    const char *dir,
+    rdna4x_memcache_t *mc,
+    const char *sha,
+    const uint8_t *air, size_t airLen,
+    const char *entryName,
+    const rdna4x_v4_linked_t *linked, size_t nlinked,
+    const rdna4x_v4_device_profile_t *profile,
+    const rdna4x_v4_compile_options_t *opts,
+    char *err, size_t errn)
+{
+    return rdna4x_v4_translate_stage_to_cache_out(
+        xlib, dir, mc, sha, air, airLen, entryName, linked, nlinked, profile, opts,
+        NULL, NULL, NULL, NULL, err, errn);
 }
 
 /* Optional pure-matmul2d WMMA pre-pass; refusal returns non-zero without poisoning cache with .fail. */

@@ -273,30 +273,36 @@ GARNET_INTERNAL void rdna4_argument_stage_resources(NSMutableSet *resources, NSM
 
 #pragma clang diagnostic pop
 
+static pthread_mutex_t rdna4_dummy_mu = PTHREAD_MUTEX_INITIALIZER;
+
 // Fallbacks for slots a shader reads but the client never bound. Metal reads zeros / a black texel there; a garbage descriptor could
 // fault the GPU, so a zero-filled buffer, a 1x1 texel and a default sampler stand in (each use is logged as a WARN).
 GARNET_INTERNAL RDNA4Buffer *rdna4_dummy_buffer(id dev) {
     static RDNA4Buffer *b;
-    @synchronized ([GarnetDevice class]) {
-        if (!b) { NSError *e = nil; b = [[RDNA4Buffer alloc] initWithDevice:dev length:65536 options:MTLResourceStorageModeShared error:&e];
-                  if (b) memset([b contents], 0, 65536); else RDNA4LOG_ERR("dummy buffer failed: %s", e.localizedDescription.UTF8String); }
-    }
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        b = [[RDNA4Buffer alloc] initWithDevice:dev length:65536 options:MTLResourceStorageModeShared error:&e];
+        if (b) memset([b contents], 0, 65536);
+        else RDNA4LOG_ERR("dummy buffer failed: %s", e.localizedDescription.UTF8String);
+    });
     return b;
 }
 GARNET_INTERNAL RDNA4Texture *rdna4_dummy_texture(id dev) {
     static RDNA4Texture *t;
     static id owner;
-    @synchronized ([GarnetDevice class]) {
-        if (!t || owner != dev) {
-            owner = dev;
-            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1 height:1 mipmapped:NO];
-            td.usage = MTLTextureUsageShaderRead; td.storageMode = MTLStorageModeShared;
-            NSError *e = nil; t = [[RDNA4Texture alloc] initWithDevice:dev descriptor:td error:&e];
-            if (t) { uint32_t z = 0; [t replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&z bytesPerRow:4]; }
-            else RDNA4LOG_ERR("dummy texture failed: %s", e.localizedDescription.UTF8String);
-        }
+    pthread_mutex_lock(&rdna4_dummy_mu);
+    if (!t || owner != dev) {
+        owner = dev;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1 height:1 mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead; td.storageMode = MTLStorageModeShared;
+        NSError *e = nil; t = [[RDNA4Texture alloc] initWithDevice:dev descriptor:td error:&e];
+        if (t) { uint32_t z = 0; [t replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&z bytesPerRow:4]; }
+        else RDNA4LOG_ERR("dummy texture failed: %s", e.localizedDescription.UTF8String);
     }
-    return t;
+    RDNA4Texture *ret = t;
+    pthread_mutex_unlock(&rdna4_dummy_mu);
+    return ret;
 }
 static const RDNA4Fmt *rdna4_dummy_storage_format(void) {
     static const MTLPixelFormat formats[] = {
@@ -311,22 +317,24 @@ static const RDNA4Fmt *rdna4_dummy_storage_format(void) {
 GARNET_INTERNAL RDNA4Texture *rdna4_dummy_texture_write(id dev) {
     static RDNA4Texture *t;
     static id owner;
-    @synchronized ([GarnetDevice class]) {
-        if (!t || owner != dev) {
-            owner = dev;
-            const RDNA4Fmt *f = rdna4_dummy_storage_format();
-            if (!f) {
-                RDNA4LOG_WARN("dummy shader-write texture unavailable: no storage-image format is supported");
-                t = nil;
-                return t;
-            }
-            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f->mtl width:1 height:1 mipmapped:NO];
-            td.usage = MTLTextureUsageShaderWrite; td.storageMode = MTLStorageModePrivate;
-            NSError *e = nil; t = [[RDNA4Texture alloc] initWithDevice:dev descriptor:td error:&e];
-            if (!t) RDNA4LOG_ERR("dummy shader-write texture failed: %s", e.localizedDescription.UTF8String);
+    pthread_mutex_lock(&rdna4_dummy_mu);
+    if (!t || owner != dev) {
+        owner = dev;
+        const RDNA4Fmt *f = rdna4_dummy_storage_format();
+        if (!f) {
+            RDNA4LOG_WARN("dummy shader-write texture unavailable: no storage-image format is supported");
+            t = nil;
+            pthread_mutex_unlock(&rdna4_dummy_mu);
+            return nil;
         }
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f->mtl width:1 height:1 mipmapped:NO];
+        td.usage = MTLTextureUsageShaderWrite; td.storageMode = MTLStorageModePrivate;
+        NSError *e = nil; t = [[RDNA4Texture alloc] initWithDevice:dev descriptor:td error:&e];
+        if (!t) RDNA4LOG_ERR("dummy shader-write texture failed: %s", e.localizedDescription.UTF8String);
     }
-    return t;
+    RDNA4Texture *ret = t;
+    pthread_mutex_unlock(&rdna4_dummy_mu);
+    return ret;
 }
 
 typedef struct {
@@ -442,9 +450,9 @@ static RDNA4Texture *rdna4_dummy_null_image_legacy(id dev, uint32_t shape, BOOL 
     }
     RDNA4DummyImageSlot *slot = writable ? &rdna4_dummy_null_write[shape] : &rdna4_dummy_null_read[shape][sampleSlot];
     uintptr_t owner = (uintptr_t)(__bridge void *)dev;
-    @synchronized ([GarnetDevice class]) {
-        if (slot->owner != owner) { slot->owner = owner; slot->texture = nil; }
-        if (slot->texture) return slot->texture;
+    pthread_mutex_lock(&rdna4_dummy_mu);
+    if (slot->owner != owner) { slot->owner = owner; slot->texture = nil; }
+    if (!slot->texture) {
         MTLTextureDescriptor *td = [MTLTextureDescriptor new];
         td.textureType = plan.textureType;
         td.pixelFormat = plan.pixelFormat;
@@ -460,7 +468,9 @@ static RDNA4Texture *rdna4_dummy_null_image_legacy(id dev, uint32_t shape, BOOL 
             rdna4_dummy_zero_texture(slot->texture);
         }
     }
-    return slot->texture;
+    RDNA4Texture *ret = slot->texture;
+    pthread_mutex_unlock(&rdna4_dummy_mu);
+    return ret;
 }
 
 // Legacy entry point: all 48 ABI-5 values retain their previous acceptance or
@@ -582,67 +592,78 @@ GARNET_INTERNAL VkBufferView rdna4_dummy_null_texel(id dev, const rdna4ns_shape 
     BOOL storage = shape->access == RDNA4NS_ACCESS_STORAGE_TEXEL;
     const VkFormat formats[] = {VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_UINT, VK_FORMAT_R32_SINT};
     RDNA4DummyTexelSlot *slot = &rdna4_dummy_texels[storage][shape->component];
-    @synchronized ([GarnetDevice class]) {
-        if (slot->view) return slot->view;
-        VkFormatProperties properties = {0};
-        vkGetPhysicalDeviceFormatProperties(RDNA4R.pd, formats[shape->component], &properties);
-        RDNA4DummyTexelPlan plan;
-        if (!rdna4_dummy_texel_plan(storage, formats[shape->component], properties.bufferFeatures,
-                storage ? RDNA4R.storageTexelBuffers : RDNA4R.uniformTexelBuffers,
-                0, 4, RDNA4R.lim.minTexelBufferOffsetAlignment,
-                RDNA4R.lim.maxTexelBufferElements, &plan, why)) return VK_NULL_HANDLE;
-        RDNA4DummyTexelSlot built = {0};
-        VkResult result = vkCreateBuffer(RDNA4R.dev, &plan.buffer, NULL, &built.buffer);
-        if (result == VK_SUCCESS) {
-            VkMemoryRequirements requirements = {0};
-            vkGetBufferMemoryRequirements(RDNA4R.dev, built.buffer, &requirements);
-            int hostMt = rdna4_find_mem(requirements.memoryTypeBits,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-            int vramHostMt = rdna4_find_mem(requirements.memoryTypeBits,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-            if (hostMt < 0 && vramHostMt < 0) result = VK_ERROR_FEATURE_NOT_PRESENT;
-            else {
-                VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                    .allocationSize = requirements.size,
-                    .memoryTypeIndex = (uint32_t)(hostMt >= 0 ? hostMt : vramHostMt)};
-                result = vkAllocateMemory(RDNA4R.dev, &info, NULL, &built.memory);
-                if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && vramHostMt >= 0 && vramHostMt != (int)info.memoryTypeIndex) {
-                    info.memoryTypeIndex = (uint32_t)vramHostMt;
-                    result = vkAllocateMemory(RDNA4R.dev, &info, NULL, &built.memory);
-                }
-            }
-        }
-        if (result == VK_SUCCESS)
-            result = vkBindBufferMemory(RDNA4R.dev, built.buffer, built.memory, 0);
-        if (result == VK_SUCCESS) {
-            void *bytes = NULL;
-            result = vkMapMemory(RDNA4R.dev, built.memory, 0, VK_WHOLE_SIZE, 0, &bytes);
-            if (result == VK_SUCCESS) {
-                memset(bytes, 0, 4);
-                vkUnmapMemory(RDNA4R.dev, built.memory);
-            }
-        }
-        if (result == VK_SUCCESS) {
-            plan.view.buffer = built.buffer;
-            result = vkCreateBufferView(RDNA4R.dev, &plan.view, NULL, &built.view);
-        }
-        if (result != VK_SUCCESS) {
-            if (built.buffer) vkDestroyBuffer(RDNA4R.dev, built.buffer, NULL);
-            if (built.memory) vkFreeMemory(RDNA4R.dev, built.memory, NULL);
-            if (why) *why = "null texel buffer allocation, zeroing or view creation failed";
-            return VK_NULL_HANDLE;
-        }
-        *slot = built;
-        return slot->view;
+    pthread_mutex_lock(&rdna4_dummy_mu);
+    if (slot->view) {
+        VkBufferView v = slot->view;
+        pthread_mutex_unlock(&rdna4_dummy_mu);
+        return v;
     }
+    VkFormatProperties properties = {0};
+    vkGetPhysicalDeviceFormatProperties(RDNA4R.pd, formats[shape->component], &properties);
+    RDNA4DummyTexelPlan plan;
+    if (!rdna4_dummy_texel_plan(storage, formats[shape->component], properties.bufferFeatures,
+            storage ? RDNA4R.storageTexelBuffers : RDNA4R.uniformTexelBuffers,
+            0, 4, RDNA4R.lim.minTexelBufferOffsetAlignment,
+            RDNA4R.lim.maxTexelBufferElements, &plan, why)) {
+        pthread_mutex_unlock(&rdna4_dummy_mu);
+        return VK_NULL_HANDLE;
+    }
+    RDNA4DummyTexelSlot built = {0};
+    VkResult result = vkCreateBuffer(RDNA4R.dev, &plan.buffer, NULL, &built.buffer);
+    if (result == VK_SUCCESS) {
+        VkMemoryRequirements requirements = {0};
+        vkGetBufferMemoryRequirements(RDNA4R.dev, built.buffer, &requirements);
+        int hostMt = rdna4_find_mem(requirements.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        int vramHostMt = rdna4_find_mem(requirements.memoryTypeBits,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (hostMt < 0 && vramHostMt < 0) result = VK_ERROR_FEATURE_NOT_PRESENT;
+        else {
+            VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .allocationSize = requirements.size,
+                .memoryTypeIndex = (uint32_t)(hostMt >= 0 ? hostMt : vramHostMt)};
+            result = vkAllocateMemory(RDNA4R.dev, &info, NULL, &built.memory);
+            if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && vramHostMt >= 0 && vramHostMt != (int)info.memoryTypeIndex) {
+                info.memoryTypeIndex = (uint32_t)vramHostMt;
+                result = vkAllocateMemory(RDNA4R.dev, &info, NULL, &built.memory);
+            }
+        }
+    }
+    if (result == VK_SUCCESS)
+        result = vkBindBufferMemory(RDNA4R.dev, built.buffer, built.memory, 0);
+    if (result == VK_SUCCESS) {
+        void *bytes = NULL;
+        result = vkMapMemory(RDNA4R.dev, built.memory, 0, VK_WHOLE_SIZE, 0, &bytes);
+        if (result == VK_SUCCESS) {
+            memset(bytes, 0, 4);
+            vkUnmapMemory(RDNA4R.dev, built.memory);
+        }
+    }
+    if (result == VK_SUCCESS) {
+        plan.view.buffer = built.buffer;
+        result = vkCreateBufferView(RDNA4R.dev, &plan.view, NULL, &built.view);
+    }
+    if (result != VK_SUCCESS) {
+        if (built.buffer) vkDestroyBuffer(RDNA4R.dev, built.buffer, NULL);
+        if (built.memory) vkFreeMemory(RDNA4R.dev, built.memory, NULL);
+        if (why) *why = "null texel buffer allocation, zeroing or view creation failed";
+        pthread_mutex_unlock(&rdna4_dummy_mu);
+        return VK_NULL_HANDLE;
+    }
+    *slot = built;
+    VkBufferView view = slot->view;
+    pthread_mutex_unlock(&rdna4_dummy_mu);
+    return view;
 }
 
 GARNET_INTERNAL RDNA4SamplerState *rdna4_dummy_sampler(id dev) {
     static RDNA4SamplerState *s;
-    @synchronized ([GarnetDevice class]) {
-        if (!s) { NSError *e = nil; s = [[RDNA4SamplerState alloc] initWithDevice:dev descriptor:[MTLSamplerDescriptor new] error:&e];
-                  if (!s) RDNA4LOG_ERR("dummy sampler failed: %s", e.localizedDescription.UTF8String); }
-    }
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        s = [[RDNA4SamplerState alloc] initWithDevice:dev descriptor:[MTLSamplerDescriptor new] error:&e];
+        if (!s) RDNA4LOG_ERR("dummy sampler failed: %s", e.localizedDescription.UTF8String);
+    });
     return s;
 }
 

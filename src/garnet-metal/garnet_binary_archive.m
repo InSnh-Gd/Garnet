@@ -152,6 +152,42 @@ static NSData *rdna4_ba_vkcache_scope_extract(const rdna4_ba_vkcache_scope_t *sc
     return data;
 }
 
+static BOOL rdna4_ba_merge_vkcache_blob(const void *bytes, size_t len, const rdna4ba_fingerprint_t *fp) {
+    if (!bytes || len < 32u || len > RDNA4BA_MAX_ENTRY_PAYLOAD || !fp ||
+        !RDNA4R.ok || !RDNA4R.pc || !vkCreatePipelineCache || !vkMergePipelineCaches)
+        return NO;
+    rdna4_ba_resolve_vk_procs();
+    if (!rdna4_ba_vkDestroyPipelineCache) return NO;
+    if (!rdna4pc_vk_header_ok(bytes, len, fp->pipeline_cache_uuid, fp->vendor_id, fp->device_id))
+        return NO;
+    VkPipelineCacheCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+        .initialDataSize = len,
+        .pInitialData = bytes,
+    };
+    VkPipelineCache src = VK_NULL_HANDLE;
+    if (vkCreatePipelineCache(RDNA4R.dev, &ci, NULL, &src) != VK_SUCCESS || !src)
+        return NO;
+    VkResult mr = vkMergePipelineCaches(RDNA4R.dev, RDNA4R.pc, 1u, &src);
+    rdna4_ba_vkDestroyPipelineCache(RDNA4R.dev, src, NULL);
+    return mr == VK_SUCCESS ? YES : NO;
+}
+
+static uint32_t rdna4_ba_merge_archive_into_device_pc(const rdna4ba_archive_t *ar, const rdna4ba_fingerprint_t *fp) {
+    if (!ar || !fp || !RDNA4R.ok || !RDNA4R.pc || !vkMergePipelineCaches) return 0u;
+    uint32_t merged = 0u;
+    if (ar->vk_cache && ar->vk_cache_size >= 32u) {
+        if (rdna4_ba_merge_vkcache_blob(ar->vk_cache, ar->vk_cache_size, fp)) merged++;
+    }
+    for (uint32_t i = 0u; i < ar->count; i++) {
+        rdna4ba_entry_view_t v = rdna4ba_entry_view(&ar->entries[i]);
+        if (v.vk_cache && v.vk_cache_size >= 32u) {
+            if (rdna4_ba_merge_vkcache_blob(v.vk_cache, v.vk_cache_size, fp)) merged++;
+        }
+    }
+    return merged;
+}
+
 GARNET_INTERNAL void rdna4_ba_vkcache_scope_end(rdna4_ba_vkcache_scope_t *sc) {
     rdna4_tl_ba_vkcache = sc->prev;
     if (sc->owned != VK_NULL_HANDLE && RDNA4R.ok && rdna4_ba_vkDestroyPipelineCache)
@@ -439,9 +475,10 @@ static BOOL rdna4_ba_decode_meta(NSData *raw, NSDictionary **outMeta, NSError **
         }
         rdna4ba_destroy(&_archive);
         _archive = loaded;
-        RDNA4LOG("RDNA4BinaryArchive %p loaded '%s': %u entries (vendor 0x%04x device 0x%04x)",
+        uint32_t mergedCaches = rdna4_ba_merge_archive_into_device_pc(&_archive, &_fp);
+        RDNA4LOG("RDNA4BinaryArchive %p loaded '%s': %u entries, merged %u VkPipelineCache blob(s) (vendor 0x%04x device 0x%04x)",
                  (__bridge void *)self, descriptor.url.fileSystemRepresentation,
-                 _archive.count, _fp.vendor_id, _fp.device_id);
+                 _archive.count, mergedCaches, _fp.vendor_id, _fp.device_id);
     }
     return self;
 }

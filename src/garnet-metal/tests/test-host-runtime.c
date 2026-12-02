@@ -22,6 +22,12 @@
 #include "garnet_managed_dirty.h"
 #include "garnet_render_pso_cache.h"
 #include "garnet_xlate_inflight.h"
+#include "garnet_xlate_pool.h"
+#include "garnet_xlate_v4.h"
+#include "garnet_gpl.h"
+#include "garnet_gpl_cache.h"
+#include "garnet_msl_cache.h"
+#include "garnet_async_pso.h"
 #define GARNET_COMMANDS_BARRIER_PURE_ONLY 1
 #include "garnet_commands_internal.h"
 
@@ -1815,6 +1821,512 @@ static void suite_xlate_inflight(void) {
     garnet_xlate_inflight_destroy(&tbl);
 }
 
+static void suite_t1_cache_controls(void) {
+    CHECK("fsync ok on success and sandbox denials",
+          rdna4pc_fsync_ok(0, 0) == 1 &&
+          rdna4pc_fsync_ok(-1, EPERM) == 1 &&
+          rdna4pc_fsync_ok(-1, EACCES) == 1 &&
+          rdna4pc_fsync_ok(-1, ENOTSUP) == 1 &&
+          rdna4pc_fsync_ok(-1, EIO) == 0 &&
+          rdna4pc_fsync_ok(-1, ENOSPC) == 0);
+
+    CHECK("disk cache disable env parsing",
+          rdna4pc_disk_cache_disabled(NULL) == 0 &&
+          rdna4pc_disk_cache_disabled("") == 0 &&
+          rdna4pc_disk_cache_disabled("0") == 0 &&
+          rdna4pc_disk_cache_disabled("1") == 1 &&
+          rdna4pc_disk_cache_disabled("10") == 0);
+
+    rdna4pc_async_save_t save = {0};
+    CHECK("async save schedules first and coalesces duplicates",
+          rdna4pc_async_save_try_schedule(&save) == 1 &&
+          rdna4pc_async_save_try_schedule(&save) == 0 &&
+          rdna4pc_async_save_try_schedule(&save) == 0 &&
+          atomic_load(&save.scheduled) == 1u &&
+          atomic_load(&save.coalesced) == 2u);
+    rdna4pc_async_save_begin_drain(&save);
+    CHECK("async save accepts new schedule once drain starts",
+          rdna4pc_async_save_try_schedule(&save) == 1 &&
+          atomic_load(&save.scheduled) == 2u);
+
+    rdna4t_pipe_fb_t fb = {0};
+    rdna4t_pipe_fb_snap_t snap;
+    rdna4t_pipe_fb_take(&fb, &snap);
+    char buf[256];
+    CHECK("pipe feedback empty formats zero",
+          snap.valid == 0u && rdna4t_pipe_fb_fmt("gfx", &snap, buf, sizeof buf) == 0);
+
+    CHECK("pipe feedback invalid flags ignored",
+          rdna4t_pipe_fb_record(&fb, 0u, 100ull, 50ull) == -1);
+    CHECK("pipe feedback records exact hit and miss",
+          rdna4t_pipe_fb_record(&fb, RDNA4T_FB_VALID_BIT | RDNA4T_FB_CACHE_HIT_BIT, 200000ull, 150000ull) == 1 &&
+          rdna4t_pipe_fb_record(&fb, RDNA4T_FB_VALID_BIT | RDNA4T_FB_BASE_ACCEL_BIT, 12500000ull, 12000000ull) == 0);
+    rdna4t_pipe_fb_take(&fb, &snap);
+    CHECK("pipe feedback aggregates hits misses and ns",
+          snap.valid == 2u && snap.hits == 1u && snap.misses == 1u && snap.base_hits == 1u &&
+          snap.pipe_ns == 12700000ull && snap.stage_ns == 12150000ull &&
+          rdna4t_pipe_fb_fmt("gfx", &snap, buf, sizeof buf) > 0 &&
+          strstr(buf, "hit=1") != NULL && strstr(buf, "miss=1") != NULL);
+    rdna4t_pipe_fb_take(&fb, &snap);
+    CHECK("pipe feedback drained after take", snap.valid == 0u);
+}
+
+typedef struct {
+    garnet_xlate_pool_t *pool;
+    _Atomic int *counter;
+    _Atomic int *order_pos;
+    int *order_out;
+    int id;
+    int nest;
+} xlate_pool_job_t;
+
+static void *xlate_pool_nested_leaf(void *arg) {
+    _Atomic int *c = (_Atomic int *)arg;
+    atomic_fetch_add_explicit(c, 10, memory_order_acq_rel);
+    return NULL;
+}
+
+static void *xlate_pool_job_fn(void *arg) {
+    xlate_pool_job_t *j = (xlate_pool_job_t *)arg;
+    atomic_fetch_add_explicit(j->counter, 1, memory_order_acq_rel);
+    if (j->order_out && j->order_pos) {
+        int pos = atomic_fetch_add_explicit(j->order_pos, 1, memory_order_acq_rel);
+        j->order_out[pos] = j->id;
+    }
+    if (j->nest) {
+        (void)garnet_xlate_pool_run(j->pool, xlate_pool_nested_leaf, j->counter);
+    }
+    return NULL;
+}
+
+typedef struct {
+    garnet_xlate_pool_t *pool;
+    _Atomic int *counter;
+    int count;
+} xlate_pool_caller_t;
+
+static void *xlate_pool_caller_thread(void *arg) {
+    xlate_pool_caller_t *c = (xlate_pool_caller_t *)arg;
+    for (int i = 0; i < c->count; i++) {
+        xlate_pool_job_t job = { c->pool, c->counter, NULL, NULL, i, (i == 0) };
+        (void)garnet_xlate_pool_run(c->pool, xlate_pool_job_fn, &job);
+    }
+    return NULL;
+}
+
+static void suite_xlate_pool(void) {
+    CHECK("xlate pool worker count clamping",
+          garnet_xlate_pool_worker_count(0) == 1u &&
+          garnet_xlate_pool_worker_count(1) == 1u &&
+          garnet_xlate_pool_worker_count(4) == 4u &&
+          garnet_xlate_pool_worker_count(6) == 6u &&
+          garnet_xlate_pool_worker_count(32) == 6u);
+
+    garnet_xlate_pool_t pool;
+    CHECK("xlate pool init lazy zero workers",
+          garnet_xlate_pool_init(&pool, 3u, 2u * 1024u * 1024u) == 0 &&
+          pool.spawned == 0u && pool.max_workers == 3u);
+
+    _Atomic int counter = 0;
+    pthread_t callers[4];
+    xlate_pool_caller_t cargs[4];
+    for (int i = 0; i < 4; i++) {
+        cargs[i] = (xlate_pool_caller_t){ &pool, &counter, 8 };
+        pthread_create(&callers[i], NULL, xlate_pool_caller_thread, &cargs[i]);
+    }
+    for (int i = 0; i < 4; i++) pthread_join(callers[i], NULL);
+    // 4 callers * 8 jobs = 32 + 4 nested leaf jobs * 10 = 72
+    CHECK("xlate pool concurrent execution and nested inline call",
+          atomic_load(&counter) == 72 && pool.spawned >= 1u && pool.spawned <= 3u);
+
+    garnet_xlate_pool_shutdown(&pool);
+    CHECK("xlate pool shutdown rejects new work",
+          pool.spawned == 0u && garnet_xlate_pool_run(&pool, xlate_pool_nested_leaf, &counter) != 0);
+}
+
+static void suite_xlate_v4_helpers(void) {
+    const char *plain = "{\"abi_version\":4,\"stages\":[{\"entry\":\"main0\"}]}";
+    const char *with_vft = "{\"abi_version\":4,\"visible_function_tables\":[{}]}";
+    const char *with_rt = "{\"abi_version\":4,\"acceleration_structures\":[{}]}";
+    CHECK("v4 meta json bypass skips plain bind_plan",
+          rdna4x_v4_meta_needs_json_dict(NULL, 0u) == 0 &&
+          rdna4x_v4_meta_needs_json_dict(plain, strlen(plain)) == 0 &&
+          rdna4x_v4_meta_needs_json_dict(with_vft, strlen(with_vft)) == 1 &&
+          rdna4x_v4_meta_needs_json_dict(with_rt, strlen(with_rt)) == 1);
+
+    rdna4x_v4_xlib lib;
+    memset(&lib, 0, sizeof lib);
+    CHECK("v4 module handles absent when symbols null", rdna4x_v4_has_module_handles(&lib) == 0);
+    *(void **)&lib.module_create = (void *)(uintptr_t)1;
+    *(void **)&lib.module_destroy = (void *)(uintptr_t)1;
+    *(void **)&lib.translate_stage_modules = (void *)(uintptr_t)1;
+    CHECK("v4 module handles partial symbols stay disabled", rdna4x_v4_has_module_handles(&lib) == 0);
+    *(void **)&lib.translate_render_modules = (void *)(uintptr_t)1;
+    CHECK("v4 module handles active when all symbols loaded", rdna4x_v4_has_module_handles(&lib) == 1);
+}
+
+typedef struct {
+    uint32_t destroyed;
+    uint32_t last_kind;
+    uintptr_t last_handle;
+    uintptr_t last_aux;
+} gpl_retire_log_t;
+
+static void gpl_test_destroy_cb(uint32_t kind, uintptr_t handle, uintptr_t aux_handle, void *ctx) {
+    gpl_retire_log_t *log = (gpl_retire_log_t *)ctx;
+    log->destroyed++;
+    log->last_kind = kind;
+    log->last_handle = handle;
+    log->last_aux = aux_handle;
+}
+
+static void suite_gpl_cache(void) {
+    CHECK("gpl disabled env kill-switch",
+          garnet_gpl_disabled_env(NULL) == 0 &&
+          garnet_gpl_disabled_env("1") == 0 &&
+          garnet_gpl_disabled_env("0") == 1);
+
+    CHECK("gpl eligibility includes binary archive pipelines",
+          garnet_gpl_eligible(1, 1, 0, 0, 0, 0, 0, 1, 0) == 1 &&
+          garnet_gpl_eligible(1, 1, 0, 0, 0, 0, 0, 1, 1) == 0 &&
+          garnet_gpl_eligible(1, 0, 0, 0, 0, 0, 0, 0, 0) == 0);
+
+    garnet_gpl_cache_t *c = (garnet_gpl_cache_t *)calloc(1u, sizeof(*c));
+    assert(c != NULL);
+    garnet_gpl_cache_init(c);
+
+    // Canonical render pass key uniqueness and ref-counted LRU eviction.
+    garnet_gpl_rp_key_t rpKey;
+    memset(&rpKey, 0, sizeof rpKey);
+    rpKey.color_count = 1u;
+    rpKey.color_vk_fmt[0] = 44u;
+    rpKey.samples = 1u;
+    uint64_t rpId1 = 0u, rpIdHit = 0u;
+    CHECK("gpl rp miss then put then hit",
+          garnet_gpl_rp_get(c, &rpKey, &rpId1) == 0u &&
+          garnet_gpl_rp_put(c, &rpKey, (uintptr_t)0x1001u, 10u, &rpId1) == 1 &&
+          garnet_gpl_rp_get(c, &rpKey, &rpIdHit) == (uintptr_t)0x1001u &&
+          rpIdHit == rpId1 && c->hits_rp == 1u && c->misses_rp == 1u);
+
+    // Fill all RP slots pinned -> next insert fails closed; release slot 0 -> evicts to retire ring.
+    for (uint32_t i = 1u; i < GARNET_GPL_RP_CAP; i++) {
+        garnet_gpl_rp_key_t k = rpKey;
+        k.color_vk_fmt[0] = 100u + i;
+        uint64_t id = 0u;
+        assert(garnet_gpl_rp_put(c, &k, (uintptr_t)(0x2000u + i), 10u, &id) == 1);
+    }
+    garnet_gpl_rp_key_t overflowKey = rpKey;
+    overflowKey.color_vk_fmt[0] = 999u;
+    uint64_t ovId = 0u;
+    CHECK("gpl rp refuses eviction while all entries pinned",
+          garnet_gpl_rp_put(c, &overflowKey, (uintptr_t)0x9999u, 20u, &ovId) == 0);
+
+    // Release 0x1001 twice (put ref + get ref) so refs == 0.
+    garnet_gpl_rp_release(c, (uintptr_t)0x1001u);
+    garnet_gpl_rp_release(c, (uintptr_t)0x1001u);
+    CHECK("gpl rp evicts unpinned entry into deferred retire ring",
+          garnet_gpl_rp_put(c, &overflowKey, (uintptr_t)0x9999u, 25u, &ovId) == 1 &&
+          c->evictions == 1u && c->retired_count == 1u);
+
+    gpl_retire_log_t rlog = {0};
+    CHECK("gpl retire ring holds handle until completed_epoch >= retire_epoch",
+          garnet_gpl_cache_drain_retired(c, 24u, gpl_test_destroy_cb, &rlog) == 0u &&
+          rlog.destroyed == 0u && c->retired_count == 1u);
+    CHECK("gpl retire ring destroys handle once epoch completes",
+          garnet_gpl_cache_drain_retired(c, 25u, gpl_test_destroy_cb, &rlog) == 1u &&
+          rlog.destroyed == 1u && rlog.last_kind == GARNET_GPL_HANDLE_RENDER_PASS &&
+          rlog.last_handle == (uintptr_t)0x1001u && c->retired_count == 0u);
+
+    // Canonical pipeline layout + paired set0 DSL.
+    garnet_gpl_layout_key_t lk;
+    memset(&lk, 0, sizeof lk);
+    lk.nset0 = 1u;
+    lk.set0[0] = (garnet_gpl_set0_sig_t){ 0u, 7u, 1u, 0x11u };
+    lk.push_range_size = 64u;
+    lk.uses_push_desc = 1u;
+    lk.is_gfx = 1u;
+    uint64_t lid = 0u, lidHit = 0u;
+    uintptr_t dslHit = 0u;
+    CHECK("gpl layout put and hit returns paired set0 dsl",
+          garnet_gpl_layout_put(c, &lk, (uintptr_t)0x3001u, (uintptr_t)0x4001u, 30u, &lid) == 1 &&
+          garnet_gpl_layout_get(c, &lk, &dslHit, &lidHit) == (uintptr_t)0x3001u &&
+          dslHit == (uintptr_t)0x4001u && lidHit == lid);
+
+    // FS, VS, FO library keys isolate layout_id and rp_id.
+    garnet_gpl_fs_key_t fsk;
+    memset(&fsk, 0, sizeof fsk);
+    memcpy(fsk.fsha, "abcdef", 6u);
+    memcpy(fsk.entry, "frag0", 5u);
+    fsk.layout_id = lid;
+    fsk.rp_id = rpId1;
+    fsk.samples = 1u;
+    garnet_gpl_fs_key_t fsk2 = fsk;
+    fsk2.rp_id = ovId;
+    CHECK("gpl fs lib cache keys isolate render pass id",
+          garnet_gpl_fs_put(c, &fsk, (uintptr_t)0x5001u, 30u) == 1 &&
+          garnet_gpl_fs_get(c, &fsk) == (uintptr_t)0x5001u &&
+          garnet_gpl_fs_get(c, &fsk2) == 0u);
+
+    garnet_gpl_vs_key_t vsk;
+    memset(&vsk, 0, sizeof vsk);
+    memcpy(vsk.vsha, "123456", 6u);
+    vsk.layout_id = lid;
+    vsk.rp_id = rpId1;
+    CHECK("gpl vs lib put and hit",
+          garnet_gpl_vs_put(c, &vsk, (uintptr_t)0x6001u, 30u) == 1 &&
+          garnet_gpl_vs_get(c, &vsk) == (uintptr_t)0x6001u);
+
+    garnet_gpl_fo_key_t fok;
+    memset(&fok, 0, sizeof fok);
+    fok.cba_hash = 0x12345678ULL;
+    fok.rp_id = rpId1;
+    fok.na = 1u;
+    fok.samples = 1u;
+    CHECK("gpl fo lib put and hit",
+          garnet_gpl_fo_put(c, &fok, (uintptr_t)0x7001u, 30u) == 1 &&
+          garnet_gpl_fo_get(c, &fok) == (uintptr_t)0x7001u);
+
+    free(c);
+}
+
+typedef struct {
+    _Atomic int retains;
+    _Atomic int releases;
+} msl_ref_stats_t;
+
+static void msl_test_retain(uintptr_t handle, void *ctx) {
+    (void)handle;
+    msl_ref_stats_t *st = (msl_ref_stats_t *)ctx;
+    atomic_fetch_add_explicit(&st->retains, 1, memory_order_relaxed);
+}
+
+static void msl_test_release(uintptr_t handle, void *ctx) {
+    (void)handle;
+    msl_ref_stats_t *st = (msl_ref_stats_t *)ctx;
+    atomic_fetch_add_explicit(&st->releases, 1, memory_order_relaxed);
+}
+
+typedef struct {
+    garnet_msl_cache_t *cache;
+    const char *key;
+    garnet_msl_acquire_t status;
+    uintptr_t handle;
+    _Atomic int *entered;
+} msl_follower_arg_t;
+
+static void *msl_follower_thread(void *arg) {
+    msl_follower_arg_t *a = (msl_follower_arg_t *)arg;
+    atomic_fetch_add_explicit(a->entered, 1, memory_order_release);
+    a->status = garnet_msl_cache_acquire(a->cache, a->key, &a->handle);
+    return NULL;
+}
+
+static void suite_msl_cache(void) {
+    const char *src = "kernel void k(device float *a [[buffer(0)]]) { a[0] = 1.0f; }";
+    garnet_msl_options_t base;
+    memset(&base, 0, sizeof base);
+    base.language_version = 0x30001u;
+    base.fast_math_enabled = 1u;
+    base.os_version = "25A354";
+    base.arch_tag = "x86_64";
+    base.device_tag = "reg:42";
+
+    garnet_msl_macro_t m1[2] = { { "B", "2" }, { "A", "1" } };
+    garnet_msl_macro_t m2[2] = { { "A", "1" }, { "B", "2" } };
+    garnet_msl_macro_t m3[2] = { { "A", "9" }, { "B", "2" } };
+    char k1[65], k2[65], k3[65], kOpt[65];
+
+    CHECK("msl key deterministic and macro-order invariant",
+          garnet_msl_compute_key(src, strlen(src), &base, m1, 2u, k1) &&
+          garnet_msl_compute_key(src, strlen(src), &base, m2, 2u, k2) &&
+          strcmp(k1, k2) == 0 &&
+          garnet_msl_compute_key(src, strlen(src), &base, m3, 2u, k3) &&
+          strcmp(k1, k3) != 0);
+
+    // Every behavior-affecting option field must perturb the cache key.
+    garnet_msl_options_t mod = base;
+    mod.fast_math_enabled = 0u;
+    garnet_msl_compute_key(src, strlen(src), &mod, m1, 2u, kOpt);
+    CHECK("msl key sensitive to fast_math_enabled", strcmp(k1, kOpt) != 0);
+
+    mod = base; mod.preserve_invariance = 1u;
+    garnet_msl_compute_key(src, strlen(src), &mod, m1, 2u, kOpt);
+    CHECK("msl key sensitive to preserve_invariance", strcmp(k1, kOpt) != 0);
+
+    mod = base; mod.optimization_level = 1u;
+    garnet_msl_compute_key(src, strlen(src), &mod, m1, 2u, kOpt);
+    CHECK("msl key sensitive to optimization_level", strcmp(k1, kOpt) != 0);
+
+    mod = base; mod.os_version = "25B100";
+    garnet_msl_compute_key(src, strlen(src), &mod, m1, 2u, kOpt);
+    CHECK("msl key sensitive to os_version", strcmp(k1, kOpt) != 0);
+
+    mod = base; mod.arch_tag = "arm64";
+    garnet_msl_compute_key(src, strlen(src), &mod, m1, 2u, kOpt);
+    CHECK("msl key sensitive to arch_tag", strcmp(k1, kOpt) != 0);
+
+    mod = base; mod.max_total_threads_per_threadgroup = 512u;
+    garnet_msl_compute_key(src, strlen(src), &mod, m1, 2u, kOpt);
+    CHECK("msl key sensitive to max_total_threads_per_threadgroup", strcmp(k1, kOpt) != 0);
+
+    // Bounded in-memory LRU eviction + refcount balance + leader/follower coalescing.
+    msl_ref_stats_t refs = {0};
+    garnet_msl_cache_t cache;
+    CHECK("msl cache init cap 2", garnet_msl_cache_init(&cache, 2u, msl_test_retain, msl_test_release, &refs) == 1);
+
+    uintptr_t h = 0u;
+    CHECK("msl acquire k1 leader", garnet_msl_cache_acquire(&cache, k1, &h) == GARNET_MSL_ACQUIRE_COMPILE_LEADER);
+
+    // Launch 4 concurrent followers while k1 is in-flight.
+    pthread_t fth[4];
+    msl_follower_arg_t fargs[4];
+    _Atomic int entered = 0;
+    for (int i = 0; i < 4; i++) {
+        fargs[i] = (msl_follower_arg_t){ &cache, k1, GARNET_MSL_ACQUIRE_FAILED, 0u, &entered };
+        pthread_create(&fth[i], NULL, msl_follower_thread, &fargs[i]);
+    }
+    while (atomic_load_explicit(&entered, memory_order_acquire) < 4) sched_yield();
+    // Brief yield to let followers enter pthread_cond_wait before leader completes.
+    for (int i = 0; i < 64; i++) sched_yield();
+    garnet_msl_cache_complete(&cache, k1, (uintptr_t)0xAA01u, 1);
+    for (int i = 0; i < 4; i++) pthread_join(fth[i], NULL);
+
+    int allCoalescedHit = 1;
+    for (int i = 0; i < 4; i++) {
+        if (fargs[i].status != GARNET_MSL_ACQUIRE_HIT || fargs[i].handle != (uintptr_t)0xAA01u)
+            allCoalescedHit = 0;
+        if (fargs[i].handle) msl_test_release(fargs[i].handle, &refs);
+    }
+    CHECK("msl 4 followers coalesce on leader compile", allCoalescedHit && cache.hits == 4u);
+
+    // Insert k3 and kOpt into capacity-2 LRU -> k1 evicted when k3 touched after k1.
+    CHECK("msl insert k3", garnet_msl_cache_acquire(&cache, k3, &h) == GARNET_MSL_ACQUIRE_COMPILE_LEADER);
+    garnet_msl_cache_complete(&cache, k3, (uintptr_t)0xAA02u, 1);
+    CHECK("msl insert kOpt evicts oldest",
+          garnet_msl_cache_acquire(&cache, kOpt, &h) == GARNET_MSL_ACQUIRE_COMPILE_LEADER &&
+          cache.evictions == 1u);
+    garnet_msl_cache_complete(&cache, kOpt, (uintptr_t)0xAA03u, 1);
+    CHECK("msl evicted k1 misses again", garnet_msl_cache_acquire(&cache, k1, &h) == GARNET_MSL_ACQUIRE_COMPILE_LEADER);
+    garnet_msl_cache_complete(&cache, k1, 0u, 0); // failure clears in-flight slot
+
+    garnet_msl_cache_destroy(&cache);
+    CHECK("msl retain/release balanced on destroy",
+          atomic_load(&refs.retains) == atomic_load(&refs.releases));
+
+    // Disk cache path validation, round-trip, and O_NOFOLLOW symlink rejection.
+    char dir[1024];
+    CHECK("msl disk cache disable env and path validation",
+          garnet_msl_disk_cache_disabled("1") == 1 &&
+          garnet_msl_disk_cache_disabled("0") == 0 &&
+          garnet_msl_disk_dir(dir, sizeof dir, "/tmp", "25A354") == 0 &&
+          garnet_msl_disk_dir(dir, sizeof dir, "/private/tmp/x", "25A354") == 0 &&
+          garnet_msl_disk_dir(dir, sizeof dir, "/var/tmp/x", "25A354") == 0 &&
+          garnet_msl_disk_dir(dir, sizeof dir, "relative/cache", "25A354") == 0 &&
+          garnet_msl_disk_dir(dir, sizeof dir, "/Users/test/../etc", "25A354") == 0 &&
+          garnet_msl_disk_dir(dir, sizeof dir, "/Users/test/Library/Caches", "25A354") == 1);
+
+    const char *tmpRoot = getenv("TMPDIR");
+    if (!tmpRoot || tmpRoot[0] != '/' || strncmp(tmpRoot, "/tmp", 4) == 0)
+        tmpRoot = ".";
+    char tmpl[512];
+    if (tmpRoot[0] == '/') {
+        snprintf(tmpl, sizeof tmpl, "%s/garnet-msl-test-XXXXXX", tmpRoot);
+        char *td = mkdtemp(tmpl);
+        if (td) {
+            const uint8_t sample[] = { 'M', 'T', 'L', 'B', 1, 2, 3, 4 };
+            uint8_t *rd = NULL;
+            size_t rdlen = 0u;
+            char cdir[1024];
+            CHECK("msl disk write and read round-trip",
+                  garnet_msl_disk_write_entry(td, "25A354", k1, sample, sizeof sample) == 1 &&
+                  garnet_msl_disk_dir(cdir, sizeof cdir, td, "25A354") == 1 &&
+                  garnet_msl_disk_read_entry(cdir, k1, &rd, &rdlen, 1024u) == 1 &&
+                  rdlen == sizeof sample && memcmp(rd, sample, sizeof sample) == 0);
+            free(rd);
+
+            // Symlink entry must be rejected by O_NOFOLLOW.
+            char target[1200], linkp[1200];
+            snprintf(target, sizeof target, "%s/%s.metallib", cdir, k1);
+            snprintf(linkp, sizeof linkp, "%s/%s.metallib", cdir, k3);
+            if (symlink(target, linkp) == 0) {
+                uint8_t *symRd = NULL;
+                size_t symLen = 0u;
+                CHECK("msl disk read rejects symlink via O_NOFOLLOW",
+                      garnet_msl_disk_read_entry(cdir, k3, &symRd, &symLen, 1024u) == 0 && symRd == NULL);
+                (void)unlink(linkp);
+            }
+            (void)unlink(target);
+            (void)rmdir(cdir);
+            char parent[1200];
+            snprintf(parent, sizeof parent, "%s/org.garnet.msl-air", td);
+            (void)rmdir(parent);
+            (void)rmdir(td);
+        }
+    }
+}
+
+static void suite_async_pso_and_killswitches(void) {
+    // Default is strictly synchronous exact rendering.
+    CHECK("async pso off by default",
+          garnet_async_pso_enabled(0, 0, 0, 0, 0, 0, NULL) == 0 &&
+          garnet_async_pso_enabled(0, 0, 0, 0, 0, 0, "") == 0 &&
+          garnet_async_pso_enabled(0, 0, 0, 0, 0, 0, "0") == 0);
+
+    // Opt-in graphics-only when GARNET_APP_ASYNC_PSO=1; compute/CoreML/MPS NEVER intercepted.
+    CHECK("async pso opt-in graphics-only and compute-sync invariant",
+          garnet_async_pso_enabled(0, 0, 0, 0, 0, 0, "1") == 1 &&
+          garnet_async_pso_enabled(0, 1, 0, 0, 0, 0, "1") == 0 &&
+          garnet_async_pso_enabled(1, 0, 0, 0, 0, 0, "1") == 0 &&
+          garnet_async_pso_enabled(0, 0, 1, 0, 0, 0, "1") == 0 &&
+          garnet_async_pso_enabled(0, 0, 0, 1, 0, 0, "1") == 0 &&
+          garnet_async_pso_enabled(0, 0, 0, 0, 1, 0, "1") == 0 &&
+          garnet_async_pso_enabled(0, 0, 0, 0, 0, 1, "1") == 0);
+
+    // Probe classification.
+    CHECK("vk probe classify hit compile_required error",
+          garnet_vk_probe_classify(0) == GARNET_PROBE_HIT &&
+          garnet_vk_probe_classify(GARNET_VK_PIPELINE_COMPILE_REQUIRED) == GARNET_PROBE_COMPILE_REQUIRED &&
+          garnet_vk_probe_classify(-1) == GARNET_PROBE_ERROR);
+
+    // Atomic state machine transitions.
+    garnet_async_pso_t st;
+    garnet_async_pso_init_sync(&st);
+    CHECK("async pso sync state",
+          garnet_async_pso_state(&st) == GARNET_ASYNC_PSO_SYNC &&
+          garnet_async_pso_should_skip_draw(&st) == 0 &&
+          garnet_async_pso_load_real(&st) == 0u);
+
+    garnet_async_pso_init_pending(&st);
+    CHECK("async pso pending skips draws until ready",
+          garnet_async_pso_state(&st) == GARNET_ASYNC_PSO_PENDING &&
+          garnet_async_pso_should_skip_draw(&st) == 1 &&
+          garnet_async_pso_load_real(&st) == 0u);
+
+    CHECK("async pso publish ready once and expose real ptr",
+          garnet_async_pso_publish_ready(&st, (uintptr_t)0xBEEFu) == 1 &&
+          garnet_async_pso_publish_ready(&st, (uintptr_t)0xCAFEu) == 0 &&
+          garnet_async_pso_state(&st) == GARNET_ASYNC_PSO_READY &&
+          garnet_async_pso_should_skip_draw(&st) == 0 &&
+          garnet_async_pso_load_real(&st) == (uintptr_t)0xBEEFu);
+
+    garnet_async_pso_t stFail;
+    garnet_async_pso_init_pending(&stFail);
+    garnet_async_pso_mark_failed(&stFail);
+    CHECK("async pso failed state stays skipped",
+          garnet_async_pso_state(&stFail) == GARNET_ASYNC_PSO_FAILED &&
+          garnet_async_pso_should_skip_draw(&stFail) == 1 &&
+          garnet_async_pso_load_real(&stFail) == 0u);
+
+    // All four kill-switches verified.
+    CHECK("all four cold-cache kill-switches",
+          garnet_async_prewarm_disabled_env("0") == 1 &&
+          garnet_async_prewarm_disabled_env("1") == 0 &&
+          garnet_gpl_disabled_env("0") == 1 &&
+          rdna4pc_disk_cache_disabled("1") == 1 &&
+          garnet_app_async_pso_disabled_env("0") == 1 &&
+          garnet_app_async_pso_disabled_env("1") == 0);
+}
+
 int main(void) {
     suite_query_caps();
     suite_t1();
@@ -1829,6 +2341,12 @@ int main(void) {
     suite_managed_dualcopy();
     suite_render_pso_cache();
     suite_xlate_inflight();
+    suite_t1_cache_controls();
+    suite_xlate_pool();
+    suite_xlate_v4_helpers();
+    suite_gpl_cache();
+    suite_msl_cache();
+    suite_async_pso_and_killswitches();
     printf("test-host-runtime: %s (%u checks, %u failed)\n", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
     return g_fails != 0;
 }

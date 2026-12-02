@@ -52,7 +52,7 @@ int main(void) {
     check(garnet_gpl_eligible(1, 1, 0, 0, 1, 0, 0, 0, 0) == 0, "fallback placeholder -> ineligible");
     check(garnet_gpl_eligible(1, 1, 0, 0, 0, 1, 0, 0, 0) == 0, "rasterizer discard -> ineligible");
     check(garnet_gpl_eligible(1, 1, 0, 0, 0, 0, 1, 0, 0) == 0, "GPU argument tables -> ineligible");
-    check(garnet_gpl_eligible(1, 1, 0, 0, 0, 0, 0, 1, 0) == 0, "binary archive cache scope -> ineligible");
+    check(garnet_gpl_eligible(1, 1, 0, 0, 0, 0, 0, 1, 0) == 1, "binary archive pipeline stays eligible for GPL");
     check(garnet_gpl_eligible(1, 1, 0, 0, 0, 0, 0, 0, 1) == 0, "kill switch -> ineligible");
 
     // 3. Variant key folding

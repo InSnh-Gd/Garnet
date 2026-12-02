@@ -49,7 +49,7 @@ GARNET_INTERNAL BOOL rdna4_ioalias_acts(void) { rdna4_led_latch(); return RDNA4L
 GARNET_INTERNAL void rdna4_led_report(unsigned tick) {
     rdna4_led_latch();
     rdna4l_snap sn; char line[1400]; uint64_t imp; unsigned long long tk = atomic_load(&RDNA4LED.ucTake), rl = atomic_load(&RDNA4LED.ucRelease);
-    @synchronized ([GarnetDevice class]) { imp = RDNA4R.impTotal; }
+    imp = atomic_load_explicit(&RDNA4R.impTotal, memory_order_relaxed);
     pthread_mutex_lock(&RDNA4LED.mu);
     rdna4l_snapshot(&RDNA4LED.L, rdna4_now(), &sn);
     const uint64_t sig = sn.live * 1000003ULL + RDNA4LED.L.added + RDNA4LED.L.removed * 31 + sn.texBytes + tk + rl + atomic_load(&RDNA4LED.f1Fallbacks);

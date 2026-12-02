@@ -48,6 +48,63 @@ static inline int rdna4t_fmt(const char *name, const rdna4t_snap *s, char *out, 
         (unsigned long long)s->b[4], (unsigned long long)s->b[5], (unsigned long long)s->b[6], (unsigned long long)s->b[7]);
 }
 
+/* Vulkan 1.3 VkPipelineCreationFeedbackFlagBits numeric constants (validated statically in garnet_pipelines.m). */
+#define RDNA4T_FB_VALID_BIT      0x00000001u
+#define RDNA4T_FB_CACHE_HIT_BIT  0x00000002u
+#define RDNA4T_FB_BASE_ACCEL_BIT 0x00000004u
+
+typedef struct {
+    _Atomic uint64_t valid;
+    _Atomic uint64_t hits;
+    _Atomic uint64_t misses;
+    _Atomic uint64_t base_hits;
+    _Atomic uint64_t pipe_ns;
+    _Atomic uint64_t stage_ns;
+} rdna4t_pipe_fb_t;
+
+typedef struct {
+    uint64_t valid;
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t base_hits;
+    uint64_t pipe_ns;
+    uint64_t stage_ns;
+} rdna4t_pipe_fb_snap_t;
+
+/* Records one pipeline creation feedback result; returns 1 on exact cache hit, 0 on miss, -1 if invalid. */
+static inline int rdna4t_pipe_fb_record(rdna4t_pipe_fb_t *fb, uint32_t flags, uint64_t pipe_ns, uint64_t stage_ns) {
+    if (!fb || !(flags & RDNA4T_FB_VALID_BIT)) return -1;
+    atomic_fetch_add_explicit(&fb->valid, 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&fb->pipe_ns, pipe_ns, memory_order_relaxed);
+    atomic_fetch_add_explicit(&fb->stage_ns, stage_ns, memory_order_relaxed);
+    if (flags & RDNA4T_FB_BASE_ACCEL_BIT)
+        atomic_fetch_add_explicit(&fb->base_hits, 1u, memory_order_relaxed);
+    if (flags & RDNA4T_FB_CACHE_HIT_BIT) {
+        atomic_fetch_add_explicit(&fb->hits, 1u, memory_order_relaxed);
+        return 1;
+    }
+    atomic_fetch_add_explicit(&fb->misses, 1u, memory_order_relaxed);
+    return 0;
+}
+
+static inline void rdna4t_pipe_fb_take(rdna4t_pipe_fb_t *fb, rdna4t_pipe_fb_snap_t *s) {
+    if (!fb || !s) return;
+    s->valid = atomic_exchange(&fb->valid, 0u);
+    s->hits = atomic_exchange(&fb->hits, 0u);
+    s->misses = atomic_exchange(&fb->misses, 0u);
+    s->base_hits = atomic_exchange(&fb->base_hits, 0u);
+    s->pipe_ns = atomic_exchange(&fb->pipe_ns, 0u);
+    s->stage_ns = atomic_exchange(&fb->stage_ns, 0u);
+}
+
+static inline int rdna4t_pipe_fb_fmt(const char *name, const rdna4t_pipe_fb_snap_t *s, char *out, size_t cap) {
+    if (!s || !s->valid) return 0;
+    return snprintf(out, cap,
+        "T1 %s_cache_fb valid=%llu hit=%llu miss=%llu base=%llu total=%.3fms stage=%.3fms",
+        name, (unsigned long long)s->valid, (unsigned long long)s->hits, (unsigned long long)s->misses,
+        (unsigned long long)s->base_hits, (double)s->pipe_ns / 1e6, (double)s->stage_ns / 1e6);
+}
+
 // ---- (b) pipeline-cache file ---------------------------------------------------------------------------------------
 #define RDNA4PC_VERSION 1u
 // NOTE: the 8-byte pipeline-cache magic below is the legacy wire signature
@@ -178,6 +235,27 @@ static inline int rdna4pc_should_incremental_save(uint64_t compile_ns, uint64_t 
 static inline int rdna4pc_fsync_ok(int fsync_rc, int err_no) {
     if (fsync_rc == 0) return 1;
     return (err_no == EPERM || err_no == EACCES || err_no == ENOTSUP) ? 1 : 0;
+}
+static inline int rdna4pc_disk_cache_disabled(const char *no_disk_cache_env) {
+    return (no_disk_cache_env && no_disk_cache_env[0] == '1' && no_disk_cache_env[1] == '\0') ? 1 : 0;
+}
+typedef struct {
+    _Atomic int pending;
+    _Atomic uint64_t scheduled;
+    _Atomic uint64_t coalesced;
+} rdna4pc_async_save_t;
+static inline int rdna4pc_async_save_try_schedule(rdna4pc_async_save_t *st) {
+    if (!st) return 0;
+    if (atomic_exchange_explicit(&st->pending, 1, memory_order_acq_rel) != 0) {
+        atomic_fetch_add_explicit(&st->coalesced, 1u, memory_order_relaxed);
+        return 0;
+    }
+    atomic_fetch_add_explicit(&st->scheduled, 1u, memory_order_relaxed);
+    return 1;
+}
+static inline void rdna4pc_async_save_begin_drain(rdna4pc_async_save_t *st) {
+    if (!st) return;
+    atomic_store_explicit(&st->pending, 0, memory_order_release);
 }
 static inline int rdna4pc_check_bounded(const void *file, size_t flen, const uint8_t key[32], const uint8_t uuid[16], uint32_t vendor, uint32_t device, uint64_t max_payload, const void **payload, size_t *plen) {
     rdna4pc_hdr h; if (flen < sizeof h) return RDNA4PC_SHORT;

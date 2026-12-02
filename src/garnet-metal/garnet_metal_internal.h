@@ -77,6 +77,7 @@
 #include "garnet_depth.h"
 #include "garnet_query_caps.h"
 #include "garnet_xlate.h"
+#include "garnet_xlate_pool.h"
 #include "garnet_gate.h"
 #include "garnet_crc.h"
 #include "garnet_xlate_v4.h"
@@ -278,7 +279,7 @@ GARNET_INTERNAL_EXTERN const char *garnet_getenv(const char *newName, const char
     X(vkEnumerateDeviceExtensionProperties) X(vkGetPhysicalDeviceFeatures2) \
     X(vkGetImageSubresourceLayout) X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceImageFormatProperties2) X(vkGetDeviceProcAddr) \
     X(vkGetPhysicalDeviceFormatProperties) X(vkGetPhysicalDeviceImageFormatProperties) \
-    X(vkCreatePipelineCache) X(vkGetPipelineCacheData) \
+    X(vkCreatePipelineCache) X(vkGetPipelineCacheData) X(vkMergePipelineCaches) \
     X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) X(vkCmdBeginQuery) X(vkCmdEndQuery) X(vkGetQueryPoolResults) X(vkGetFenceStatus) /* build 18 (P2) */ \
     X(vkCmdResolveImage) X(vkCmdSetStencilReference) X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) X(vkCmdSetDepthBias) \
     X(vkCreateRenderPass2) X(vkCmdBeginRenderPass2) X(vkCmdEndRenderPass2)
@@ -574,7 +575,7 @@ typedef struct {
     VkPhysicalDeviceMemoryProperties mp; pthread_mutex_t qlock; VkPhysicalDeviceLimits lim; VkCommandPool opool; VkPipelineCache pc;   // pc: T2 persisted pipeline cache (VK_NULL_HANDLE = none)
     BOOL occPrecise, occOK;   // build 18 (P2): occlusionQueryPrecise enabled on the device; every query entry point resolved
     BOOL dbClamp;   // bundle 10: depthBiasClamp enabled on the device (a non-zero clamp in setDepthBias is passed on only then)
-    BOOL hostExt, drmModExt; uint64_t hostAlign; uint64_t impTotal;   // host pointer import and explicit DRM-modifier linear images
+    BOOL hostExt, drmModExt; uint64_t hostAlign; _Atomic uint64_t impTotal;   // host pointer import and explicit DRM-modifier linear images
     BOOL orderedColorAccess, indirectFirstInstance, cubeArray, bufferAddress, shaderInt64;
     BOOL fragInterlock;
     BOOL dualSrcBlend, depthClamp, fillModeNonSolid, multiViewport, bcCompression, sampleRateShading;
@@ -625,8 +626,9 @@ typedef struct {
     PFN_vkWaitSemaphores waitSemaphores;
     PFN_vkGetSemaphoreCounterValue getSemaphoreCounterValue;
     VkSemaphore managedSem; uint64_t managedSeq; _Atomic uint64_t managedSeqPublished; _Atomic uint64_t managedSeqCompleted; _Atomic uint32_t managedPrepActive;
-    // GPL fast-link + Vulkan 1.3 / EDS3 dynamic states (zero Mesa changes).
+    // GPL fast-link + Vulkan 1.3 / EDS3 dynamic states.
     BOOL gplExt, eds3PolyMode, eds3DepthClamp;
+    BOOL pipelineCacheControl, pipelineCreationFeedback;
     BOOL vertexDivisorExt, vertexZeroDivisor;
     uint32_t maxVertexDivisor;
     PFN_vkCmdSetCullMode cmdSetCullMode;
@@ -650,7 +652,7 @@ typedef struct {
     BOOL a8UnormNative;   // VK_FORMAT_A8_UNORM_KHR supports color attachment + sampled + transfer on this RADV device
     uint32_t vkApiVersion, subgroupSize, minSubgroupSize, maxSubgroupSize;
 } RDNA4BackendState;
-typedef struct { rdna4t_hist spv, shm, gfx, cmp, imp, enc, gpu, wake, qlk, fgap, fgpu; } RDNA4T1State;
+typedef struct { rdna4t_hist spv, shm, gfx, cmp, imp, enc, gpu, wake, qlk, fgap, fgpu; rdna4t_pipe_fb_t gfxFb, cmpFb; } RDNA4T1State;
 typedef struct { BOOL on; BOOL auditSubmit; pthread_mutex_t mu; pthread_cond_t cond; rdna4p_pool p; BOOL reqOK; uint64_t lastTrim, lastSig; unsigned unchanged;
     PFN_vkGetBufferMemoryRequirements2 bmr2; PFN_vkGetImageMemoryRequirements2 imr2; PFN_vkResetDescriptorPool rdp;
     garnet_vkpool_t fences; garnet_vkpool_t oneshotCmds; } RDNA4PoolState;
@@ -1889,6 +1891,8 @@ GARNET_INTERNAL_EXTERN void rdna4_note_gfx_or_rt_encoded(void);
 GARNET_INTERNAL_EXTERN uint32_t rdna4_gfx_or_rt_ever_encoded_load(void);
 GARNET_INTERNAL_EXTERN RDNA4ComputePipelineState *rdna4_compute_pso_cache_get(id dev, id fn);
 GARNET_INTERNAL_EXTERN void rdna4_compute_pso_cache_put(id dev, id fn, RDNA4ComputePipelineState *pso);
+GARNET_INTERNAL_EXTERN RDNA4ComputePipelineState *rdna4_compute_pso_cache_get_labeled(id dev, id fn, NSString *label);
+GARNET_INTERNAL_EXTERN void rdna4_compute_pso_cache_put_labeled(id dev, id fn, NSString *label, RDNA4ComputePipelineState *pso);
 GARNET_INTERNAL_EXTERN BOOL rdna4_icb_any_arg_owners(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4_rt_any_arg_owners(void);
 GARNET_INTERNAL_EXTERN void rdna4_drawopt_latch(void);
@@ -1960,6 +1964,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4s_classify(size_t w, size_t h, uint32_t spf, NS
 GARNET_INTERNAL_EXTERN BOOL rdna4s_disp_account(uint32_t mask, uint32_t sid, const char *fns, uint64_t cbno, const rdna4df_wr_t *wr, int *pinst, int *ptent);
 GARNET_INTERNAL_EXTERN void rdna4s_prebind_on_radv_open(void);
 GARNET_INTERNAL_EXTERN void rdna4_pc_save(const char *why);
+GARNET_INTERNAL_EXTERN void rdna4_pc_save_sync(const char *why);
 GARNET_INTERNAL_EXTERN void rdna4_pc_maybe_save_after_compile(uint64_t compile_ns, const char *why);
 GARNET_INTERNAL_EXTERN int rdna4s_damage_on(void);
 GARNET_INTERNAL_EXTERN int rdna4s_plan(const rdna4df_wr_t *wr, int inst, int tent, rdna4df_plan_t *pl);
@@ -2018,6 +2023,7 @@ GARNET_INTERNAL_EXTERN NSString *rdna4x_cached_refusal(NSString *dir, NSString *
 GARNET_INTERNAL_EXTERN int rdna4x_run_on_worker_stack(void *(*fn)(void *), void *arg);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_translate_fn_with_error(id fn, const char *role, uint64_t deadlineNs, NSError **error);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_translate_fn_with_samples(id fn, const char *role, uint64_t deadlineNs, uint32_t rasterSamples, NSError **error);
+GARNET_INTERNAL_EXTERN BOOL rdna4x_translate_fn_with_samples_out(id fn, const char *role, uint64_t deadlineNs, uint32_t rasterSamples, NSData **outSpv, NSData **outMetaData, NSError **error);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_array_nonempty(id obj, const char *prop);
 GARNET_INTERNAL_EXTERN id rdna4x_prop(id obj, const char *prop);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_bool_prop(id obj, const char *prop);
@@ -2048,6 +2054,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_stage_dsl_ex(const RDNA4sRefl *r, int set, VkS
 GARNET_INTERNAL_EXTERN VkFormat rdna4_vkvfmt(MTLVertexFormat f);
 GARNET_INTERNAL_EXTERN VkBlendFactor rdna4_bf(MTLBlendFactor f, BOOL *bad);
 GARNET_INTERNAL_EXTERN VkBlendOp rdna4_bo(MTLBlendOperation o, BOOL *bad);
+GARNET_INTERNAL_EXTERN NSString *rdna4_fn_air_sha(id fn);
 GARNET_INTERNAL_EXTERN NSString *rdna4_fn_sha(id fn);
 GARNET_INTERNAL_EXTERN void rdna4hs_register(id obj, NSArray<NSString *> *shas, BOOL metaRequired, NSString *name, BOOL (^build)(id));
 GARNET_INTERNAL_EXTERN BOOL rdna4_sync_wait(const char *what, NSArray<NSString *> *shas, BOOL needMeta);

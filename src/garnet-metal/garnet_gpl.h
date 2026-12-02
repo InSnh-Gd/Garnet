@@ -41,12 +41,14 @@ static inline int garnet_gpl_is_strip_topo(uint32_t vk_topo) {
 
 /* Decide whether a render pipeline state qualifies for GPL 3-library fast-link.
  * Excludes tessellation, ICB, fallback placeholders, rasterizer-off / vertex-only,
- * GPU argument-buffer pipelines (sets 2..4), and explicit binary-archive cache scopes. */
+ * and GPU argument-buffer pipelines (sets 2..4). Binary-archive pipelines remain eligible
+ * because loaded GRBA VkPipelineCache blobs are merged into the device cache. */
 static inline int garnet_gpl_eligible(int gpl_enabled, int has_frag, int is_tess, int is_icb,
                                       int is_fallback, int rast_off, int arg_tables_active,
                                       int use_ba_cache, int kill_switch) {
+    (void)use_ba_cache;
     return (gpl_enabled && has_frag && !is_tess && !is_icb && !is_fallback &&
-            !rast_off && !arg_tables_active && !use_ba_cache && !kill_switch) ? 1 : 0;
+            !rast_off && !arg_tables_active && !kill_switch) ? 1 : 0;
 }
 
 /* Variant cache key for RDNA4RenderPipelineState._variants / _fastKey.

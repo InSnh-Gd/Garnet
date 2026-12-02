@@ -1154,7 +1154,7 @@ static void test_source_pins(void) {
               strstr(devm, "heapAccelerationStructureSizeAndAlignWithDescriptor:") != NULL,
               "GarnetDevice wires heapAccelerationStructureSizeAndAlignWithSize/Descriptor");
         CHECK(strstr(devm, "const uint64_t computeDeadline = rdna4_is_ws()") != NULL &&
-              strstr(devm, "rdna4x_translate_fn_with_error(fn, \"kernel\", computeDeadline, &inprocFailure)") != NULL,
+              strstr(devm, "rdna4x_translate_fn_with_samples_out(fn, \"kernel\", computeDeadline,") != NULL,
               "R4: compute pipeline translation passes UINT64_MAX sentinel for non-WS");
         free(devm);
     }
