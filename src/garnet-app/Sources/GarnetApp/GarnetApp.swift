@@ -197,6 +197,7 @@ final class GarnetAppModel: ObservableObject {
     @Published var appProfileFailed: Bool = false
 
     @Published var installVulkanICD: Bool = false
+    @Published var useBootKCExperimental: Bool = false
     @Published var allowExperimentalNavi48: Bool = false
     @Published var removeDenylistOnUninstall: Bool = false
     @Published var isBusy: Bool = false
@@ -438,6 +439,7 @@ final class GarnetAppModel: ObservableObject {
             return
         }
         var args = ["install", "--payload", pURL.path]
+        if useBootKCExperimental { args.append(contentsOf: ["--mode", OpenCoreInstallMode.bootkcExperimental.rawValue]) }
         if installVulkanICD { args.append("--with-vulkan") }
         if needsNavi48Ack { args.append("--experimental-navi48") }
         if dryRun { args.append("--dry-run") }
@@ -640,7 +642,8 @@ final class GarnetAppModel: ObservableObject {
             powerOptionsEditedByUser = false
             experimentalDualDisplayEnabled = (try? OpenCoreValidator.readExperimentalDualDisplay(configURL: configURL)) ?? false
             dualDisplayToggleError = nil
-            ocReport = try OpenCoreValidator.validate(configURL: configURL, mode: selectedOCMode, amfiMode: selectedAMFIMode)
+            let installMode: OpenCoreInstallMode = useBootKCExperimental ? .bootkcExperimental : .auxkc
+            ocReport = try OpenCoreValidator.validate(configURL: configURL, mode: selectedOCMode, amfiMode: selectedAMFIMode, installMode: installMode)
         } catch {
             ocReport = nil
             ocError = "Failed to inspect plist read-only: \(error)"
@@ -660,12 +663,14 @@ final class GarnetAppModel: ObservableObject {
                 powerOptions = (try? OpenCoreValidator.readPowerOptions(configURL: configURL)) ?? powerOptions
             }
             let effectivePower = powerOptions.resolved()
+            let installMode: OpenCoreInstallMode = useBootKCExperimental ? .bootkcExperimental : .auxkc
             let result = try OpenCoreValidator.configure(
                 targetURL: url,
                 mode: selectedOCMode,
                 amfiMode: selectedAMFIMode,
                 payloadURL: payloadURL,
-                powerOptions: effectivePower
+                powerOptions: effectivePower,
+                installMode: installMode
             )
             powerOptions = (try? OpenCoreValidator.readPowerOptions(configURL: configURL)) ?? effectivePower
             powerOptionsInitializedFromConfig = true

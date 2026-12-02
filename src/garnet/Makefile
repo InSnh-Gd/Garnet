@@ -42,10 +42,19 @@ endif
 CXX ?= clang++
 CC  ?= clang
 
+# GARNET_BOOTKC_LATEBIND=0 (default): standard AuxKC build statically linking IOGraphicsFamily.
+# GARNET_BOOTKC_LATEBIND=1: opt-in BootKC late-binding build with zero static IOGraphicsFamily links.
+GARNET_BOOTKC_LATEBIND ?= 0
+ifeq ($(filter $(GARNET_BOOTKC_LATEBIND),0 1),)
+$(error GARNET_BOOTKC_LATEBIND must be 0 or 1, got: $(GARNET_BOOTKC_LATEBIND))
+endif
+
 CXX_SRCS := src/GarnetDriver.cpp src/GarnetDriverStages.cpp src/GarnetDisplayGate.cpp \
-            src/GarnetPrimaryFramebuffer.cpp src/GarnetUserClient.cpp \
+            $(if $(filter 0,$(GARNET_BOOTKC_LATEBIND)),src/GarnetPrimaryFramebuffer.cpp) \
+            src/GarnetUserClient.cpp \
             src/GarnetNativeClient.cpp src/GarnetBootSequencer.cpp src/GarnetAccelLink.cpp \
-            src/GarnetDisplayNub.cpp src/webkit_mmap_hook.cpp src/ipdiscovery.cpp src/psp.cpp \
+            src/GarnetDisplayNub.cpp src/webkit_mmap_hook.cpp src/syskc_latebind.cpp \
+            src/ipdiscovery.cpp src/psp.cpp \
             $(wildcard src/amd/*.cpp) $(wildcard src/dcn/*.cpp) $(wildcard src/vcn/*.cpp)
 # Generated firmware belongs to this build, so concurrent chip builds cannot reuse stale stubs.
 # GARNET_EMBED_FW=1 (default): embed raw AMD firmware .bin blobs in __TEXT,__const.
@@ -136,7 +145,7 @@ OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(CXX_SRCS)) $(patsubst %.c,$(BUILD)/%.o,$
 COMMON := -arch $(ARCH) -target $(ARCH)-apple-macos$(DEPLOY) -isysroot $(SDK) \
   -I$(MKSDK)/Headers -Isrc -Isrc/amd -Isrc/vcn -I$(DCN41_DIR) -mmacosx-version-min=$(DEPLOY) \
   -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT \
-  -DGARNET_EMBED_FW=$(GARNET_EMBED_FW) \
+  -DGARNET_EMBED_FW=$(GARNET_EMBED_FW) -DGARNET_BOOTKC_LATEBIND=$(GARNET_BOOTKC_LATEBIND) \
   -D_FORTIFY_SOURCE=0 -nostdinc -fno-builtin -fno-common -fno-stack-protector \
   -mkernel -mno-sse -mno-mmx -mno-80387 -fno-jump-tables -fapple-kext -Wall -Os -g
 CXXFLAGS := $(COMMON) -std=c++17 -fno-exceptions -fno-rtti -fcheck-new -fno-c++-static-destructors \
@@ -238,7 +247,17 @@ $(KEXT): $(OBJS) Info.plist
 	  echo "$$bad" | sed 's/^/    /'; \
 	  rm -f $(EXEC); exit 1; \
 	fi
+ifeq ($(GARNET_BOOTKC_LATEBIND),1)
+	@syskc=$$($(CXXFILT) < $(BUILD)/undefined-symbols.txt | grep -E 'IOFramebuffer|IOGraphicsDevice|IOGraphicsAccelerator2|IOAccel(Task|EventMachine|DisplayMachine|DisplayPipe|SysMemory|VidMemory|MemoryMap|Resource|2DContext|Context|Submitter|SharedUserClient|CommandQueue|Statistics)' || true); \
+	if [ -n "$$syskc" ]; then \
+	  echo "LINK ERROR: GARNET_BOOTKC_LATEBIND=1 must have ZERO static SysKC imports:"; \
+	  echo "$$syskc" | sed 's/^/    /'; \
+	  rm -f $(EXEC); exit 1; \
+	fi
+	python3 -c 'import plistlib, pathlib; p = plistlib.loads(pathlib.Path("Info.plist").read_bytes()); p["GarnetBootKCLateBind"] = True; p.get("OSBundleLibraries", {}).pop("com.apple.iokit.IOGraphicsFamily", None); p.get("IOKitPersonalities", {}).pop("AMDGarnetPrimaryFramebuffer", None); pathlib.Path("$(KEXT)/Contents/Info.plist").write_bytes(plistlib.dumps(p))'
+else
 	cp Info.plist $(KEXT)/Contents/Info.plist
+endif
 	find $(KEXT) \( -name '.DS_Store' -o -name '._*' \) -delete
 ifeq ($(SIGN),1)
 	# xattr -cr does NOT remove com.apple.FinderInfo from the bundle ROOT, and

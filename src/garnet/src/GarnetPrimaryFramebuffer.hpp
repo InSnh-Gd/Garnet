@@ -3,8 +3,15 @@
 //
 #pragma once
 
+#ifndef GARNET_BOOTKC_LATEBIND
+#define GARNET_BOOTKC_LATEBIND 0
+#endif
+
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#if !GARNET_BOOTKC_LATEBIND
 #include <IOKit/graphics/IOFramebuffer.h>
+#endif
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/thread.h>
 
@@ -40,6 +47,7 @@ void garnet_primary_fb_notify_vbl(uint32_t otg);
 void garnet_primary_fb_notify_hpd(uint32_t hpd, bool isShortPulse, bool senseHigh);
 IOMemoryDescriptor *rdna4_scanout_descriptor(bool viaFramebuffer);
 
+#if !GARNET_BOOTKC_LATEBIND
 // Primary IOFramebuffer matched directly against the AMD RDNA4 PCI device (score 200000).
 // CoreDisplay::GetGPUVendorForFramebufferService uses the AMD class prefix to identify the vendor.
 // Declares ONLY overrides of existing IOService / IOFramebuffer virtual methods so the
@@ -306,3 +314,4 @@ private:
 	rdna4dcn::AudioRuntimeState fAudioState {};
 	rdna4dcn::VrrRuntimeState fVrrState {};
 };
+#endif // !GARNET_BOOTKC_LATEBIND

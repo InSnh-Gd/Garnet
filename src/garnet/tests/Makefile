@@ -58,6 +58,7 @@ TESTS += $(BUILD)/garnet_timestamp_test
 TESTS += $(BUILD)/dcn_audio_test
 TESTS += $(BUILD)/dcn_vrr_test
 TESTS += $(BUILD)/fw_vfs_loader_test
+TESTS += $(BUILD)/syskc_latebind_test
 HOST_ARCH := $(shell uname -m)
 DML21_DIR := $(SRC)/dcn/dml21
 include $(DML21_DIR)/sources.mk
@@ -488,6 +489,9 @@ $(BUILD)/dcn_audio_test: dcn_audio_test.cpp $(SRC)/dcn/dcn_audio_pure.h $(SRC)/d
 
 $(BUILD)/dcn_vrr_test: dcn_vrr_test.cpp $(SRC)/dcn/dcn_vrr_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn_vrr_test.cpp -o $@
+
+$(BUILD)/syskc_latebind_test: syskc_latebind_test.cpp $(SRC)/syskc_latebind_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
 $(LIVERASTER_TEST): dcn_liveraster_test.cpp ../../dcn41/dcn41_core.c ../../dcn41/dcn41_otg.c | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) -x c++ $< ../../dcn41/dcn41_core.c ../../dcn41/dcn41_otg.c -o $@

@@ -3478,6 +3478,143 @@ struct GarnetCoreTestsRunner {
         check("rebuild-aux refuses symbolic link at /Library/Extensions/Garnet.kext", symRefused)
     }
 
+    static func runBootKCFullSIPTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("bootkc-full-sip")
+        let ocDir = root.appendingPathComponent("EFI/OC")
+        let kextsDir = ocDir.appendingPathComponent("Kexts")
+        try fm.createDirectory(at: kextsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: kextsDir.appendingPathComponent("Lilu.kext/Contents/MacOS"), withIntermediateDirectories: true)
+        try Data("lilu".utf8).write(to: kextsDir.appendingPathComponent("Lilu.kext/Contents/MacOS/Lilu"))
+
+        let cfgURL = ocDir.appendingPathComponent("config.plist")
+        try writePlist(makeOCPlist(exts: [("Lilu.kext", true)], csrHex: "03000000", bootArgs: "-v keepsyms=1"), to: cfgURL)
+
+        let payload = root.appendingPathComponent("bootkc-payload")
+        let bootkcDir = payload.appendingPathComponent("optional/bootkc")
+        let compatDir = payload.appendingPathComponent("optional/GarnetPCIBarCompat.kext/Contents/MacOS")
+        let injDir = payload.appendingPathComponent("optional/GarnetAnchorInjector.kext/Contents")
+        let amfiDir = payload.appendingPathComponent("optional/AMFIAnchor.kext/Contents/MacOS")
+        try fm.createDirectory(at: compatDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: injDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: amfiDir, withIntermediateDirectories: true)
+        try writePlist(["CFBundleIdentifier": "org.garnet.pcibarcompat"], to: payload.appendingPathComponent("optional/GarnetPCIBarCompat.kext/Contents/Info.plist"))
+        try Data("compat".utf8).write(to: compatDir.appendingPathComponent("GarnetPCIBarCompat"))
+        try writePlist(["CFBundleIdentifier": "org.garnet.anchor-injector"], to: injDir.appendingPathComponent("Info.plist"))
+        try writePlist(["CFBundleIdentifier": "org.b00t0x.AMFIAnchor"], to: payload.appendingPathComponent("optional/AMFIAnchor.kext/Contents/Info.plist"))
+        try Data("amfi".utf8).write(to: amfiDir.appendingPathComponent("AMFIAnchor"))
+
+        // 1. Refuses AuxKC kext lacking GarnetBootKCLateBind=true or linking SysKC IOGraphicsFamily
+        let badAuxKext = root.appendingPathComponent("bad-aux/Garnet.kext")
+        try fm.createDirectory(at: badAuxKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+        try writePlist([
+            "CFBundleIdentifier": "org.garnet.driver",
+            "OSBundleLibraries": ["com.apple.iokit.IOGraphicsFamily": "1.0"]
+        ], to: badAuxKext.appendingPathComponent("Contents/Info.plist"))
+        var refusedAux = false
+        do { try OpenCoreValidator.verifyBootKCLateBindKext(at: badAuxKext, expectedBundleID: "org.garnet.driver") } catch { refusedAux = true }
+        check("BootKC gate refuses AuxKC kext lacking GarnetBootKCLateBind=true", refusedAux)
+
+        let badSysKCLinkKext = root.appendingPathComponent("bad-syskc/Garnet.kext")
+        try fm.createDirectory(at: badSysKCLinkKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+        try writePlist([
+            "CFBundleIdentifier": "org.garnet.driver",
+            "GarnetBootKCLateBind": true,
+            "OSBundleLibraries": ["com.apple.iokit.IOGraphicsFamily": "1.0"]
+        ], to: badSysKCLinkKext.appendingPathComponent("Contents/Info.plist"))
+        var refusedSysKC = false
+        do { try OpenCoreValidator.verifyBootKCLateBindKext(at: badSysKCLinkKext, expectedBundleID: "org.garnet.driver") } catch { refusedSysKC = true }
+        check("BootKC gate refuses kext still linking com.apple.iokit.IOGraphicsFamily", refusedSysKC)
+
+        // 2. Valid BootKC late-bind Garnet.kext + GarnetAccel.kext pass configure & validate with csr-active-config = 0x00000000
+        let gKext = bootkcDir.appendingPathComponent("Garnet.kext")
+        let aKext = bootkcDir.appendingPathComponent("GarnetAccel.kext")
+        try fm.createDirectory(at: gKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: aKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+        try writePlist([
+            "CFBundleIdentifier": "org.garnet.driver",
+            "GarnetBootKCLateBind": true,
+            "OSBundleLibraries": ["com.apple.iokit.IOPCIFamily": "1.0", "com.apple.kpi.iokit": "20.0.0"]
+        ], to: gKext.appendingPathComponent("Contents/Info.plist"))
+        try Data("garnet-bootkc".utf8).write(to: gKext.appendingPathComponent("Contents/MacOS/Garnet"))
+        try writePlist([
+            "CFBundleIdentifier": "org.garnet.accel",
+            "GarnetBootKCLateBind": true,
+            "OSBundleLibraries": ["com.apple.kpi.iokit": "20.0.0", "com.apple.kpi.libkern": "20.0.0"]
+        ], to: aKext.appendingPathComponent("Contents/Info.plist"))
+        try Data("accel-bootkc".utf8).write(to: aKext.appendingPathComponent("Contents/MacOS/GarnetAccel"))
+
+        let cfgRes = try OpenCoreValidator.configure(
+            targetURL: cfgURL,
+            mode: .full,
+            amfiMode: .anchor,
+            payloadURL: payload,
+            installMode: .bootkcExperimental
+        )
+        let cfgRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: cfgURL), options: [], format: nil) as? [String: Any] ?? [:]
+        let csrOut = ((((cfgRoot["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String: Any])?["csr-active-config"] as? Data)
+        let kAdd = ((cfgRoot["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []
+        let enabledNames = kAdd.filter { ($0["Enabled"] as? Bool) == true }.compactMap { $0["BundlePath"] as? String }
+        check("BootKC configure stages Garnet + GarnetAccel in strict order and sets csr-active-config = 0x00000000",
+              cfgRes.report.valid
+              && cfgRes.installMode == .bootkcExperimental
+              && cfgRes.bootKCGarnetInstalledPath != nil
+              && cfgRes.bootKCAccelInstalledPath != nil
+              && csrOut == Data([0x00, 0x00, 0x00, 0x00])
+              && enabledNames == [
+                  "Lilu.kext",
+                  "AMFIAnchor.kext",
+                  "GarnetAnchorInjector.kext",
+                  "GarnetPCIBarCompat.kext",
+                  "Garnet.kext",
+                  "GarnetAccel.kext"
+              ])
+
+        // 3. Restore removes verified BootKC Garnet.kext + GarnetAccel.kext while preserving Lilu + AMFIAnchor
+        let restRes = try OpenCoreValidator.restore(targetURL: cfgURL, stripOnly: true)
+        check("OC restore removes BootKC Garnet.kext & GarnetAccel.kext while preserving Lilu/AMFIAnchor",
+              restRes.stripOnly
+              && !fm.fileExists(atPath: kextsDir.appendingPathComponent("Garnet.kext").path)
+              && !fm.fileExists(atPath: kextsDir.appendingPathComponent("GarnetAccel.kext").path)
+              && fm.fileExists(atPath: kextsDir.appendingPathComponent("Lilu.kext").path)
+              && fm.fileExists(atPath: kextsDir.appendingPathComponent("AMFIAnchor.kext").path))
+
+        // 4. Data-volume BootKC install succeeds under Full SIP 0x00000000, stages firmware, and NEVER runs kmutil create
+        let sysRoot = root.appendingPathComponent("sysroot-fullsip")
+        try fm.createDirectory(at: sysRoot, withIntermediateDirectories: true)
+        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.expected25G332UUID) { body, rel in
+            populateValidIOPCIFunc(bytes: &body, textRel: rel, entryHdrOff: 0x3712E)
+        }
+        let fix = try buildSyntheticKCsAndPayload(root: sysRoot, iopciData: iopci)
+        let fwDir = fix.payloadDir.appendingPathComponent("firmware")
+        try fm.createDirectory(at: fwDir, withIntermediateDirectories: true)
+        try Data("fw-blob-bytes".utf8).write(to: fwDir.appendingPathComponent("psp_14_0_2_sos.bin"))
+        try Data("deadbeef  psp_14_0_2_sos.bin\n".utf8).write(to: fwDir.appendingPathComponent("manifest.sha256"))
+        try regenerateSHA256SUMS(in: fix.payloadDir)
+
+        let mock = MockCommandRunner()
+        mock.optionsIoreg = "\"csr-active-config\" = <00000000>\n\"boot-args\" = \"-v\""
+        mock.csrutilStatus = "System Integrity Protection status: enabled."
+        mock.csrutilAuthRootStatus = "Authenticated Root status: enabled\n"
+        let env = HostEnvironment(sysRoot: sysRoot, bootKCPath: "/kcs/BootKernelExtensions.kc", systemKCPath: "/kcs/SystemKernelExtensions.kc", runner: mock, effectiveUID: 501)
+
+        let res = try SystemDiskInstaller.install(
+            payloadURL: fix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .bootkcExperimental),
+            env: env
+        )
+        let kmCreateCalled = mock.calls.contains { $0.exe == "/usr/bin/kmutil" && $0.args.first == "create" }
+        check("BootKC Data-volume install succeeds under Full SIP 0x00000000, stages firmware, and never touches AuxKC or /Library/Extensions",
+              res.executed
+              && res.installMode == .bootkcExperimental
+              && res.firmwareStagedCount == 2
+              && !kmCreateCalled
+              && fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Application Support/Garnet/firmware/psp_14_0_2_sos.bin").path)
+              && fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Application Support/Garnet/firmware/manifest.sha256").path)
+              && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Extensions/Garnet.kext").path)
+              && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/KernelCollections/AuxiliaryKernelExtensions.kc").path))
+    }
+
     static func runProcessCommandRunnerTests() {
         // Writing >64 KiB to stderr before stdout deadlocks sequential pipe draining.
         let res = ProcessCommandRunner().run(
@@ -3504,6 +3641,7 @@ struct GarnetCoreTestsRunner {
             try runOpenCoreConfigureTests(tempRoot: tempRoot)
             try runDenylistInstallerDiagTests(tempRoot: tempRoot)
             try runSIP0003AndRebuildAuxTests(tempRoot: tempRoot)
+            try runBootKCFullSIPTests(tempRoot: tempRoot)
             try runPowerFeatureTests(tempRoot: tempRoot)
             try runDualDisplayTests(tempRoot: tempRoot)
             runWatchdogTests(tempRoot: tempRoot)

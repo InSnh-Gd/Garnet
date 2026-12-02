@@ -122,7 +122,12 @@ struct OpenCoreAssistantView: View {
                             .foregroundColor(model.selectedAMFIMode == .anchor ? .green : .secondary)
                     }
 
-                    Text("3-Axis Security Posture: SSV Sealed (0x0003 clears 0x0800) / \(model.selectedAMFIMode == .anchor ? "AMFI Enabled (AMFIAnchor)" : "AMFI Disabled (amfi=0x80)") / SecureBootModel Preserved.")
+                    Text("3-Axis Security Posture: \(model.useBootKCExperimental ? "Full SIP (0x00000000) / SSV Sealed" : "SSV Sealed (0x0003 clears 0x0800)") / \(model.selectedAMFIMode == .anchor ? "AMFI Enabled (AMFIAnchor)" : "AMFI Disabled (amfi=0x80)") / SecureBootModel Preserved.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+
+                    Toggle("Experimental Full SIP (0x00000000) BootKC Mode", isOn: $model.useBootKCExperimental)
+                    Text("Default OFF: stages verified late-binding Garnet.kext + GarnetAccel.kext into EFI/OC/Kexts/ and sets csr-active-config = <00000000> (zero AuxKC). Refuses AuxKC kexts lacking GarnetBootKCLateBind=true.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
 

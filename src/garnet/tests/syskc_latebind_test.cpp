@@ -1,0 +1,384 @@
+//
+//  syskc_latebind_test.cpp — Host ASan/UBSan tests for syskc_latebind_pure.h
+//  covering MH_FILESET parsing, dual-anchor KASLR slide & live LC_UUID proof,
+//  IOFramebuffer 350-slot vtable gate, x86_64 prologue checks, runtime vtable
+//  synthesis, and planted-defect fail-closed negative controls.
+//
+#include "syskc_latebind_pure.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <vector>
+
+namespace {
+
+int gPass = 0;
+int gFail = 0;
+
+void check(const char *name, bool cond) {
+    if (cond) {
+        ++gPass;
+    } else {
+        ++gFail;
+        fprintf(stderr, "FAIL: %s\n", name);
+    }
+}
+
+void push_le32(std::vector<uint8_t> &buf, uint32_t v) {
+    for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+}
+
+void push_le64(std::vector<uint8_t> &buf, uint64_t v) {
+    for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+}
+
+struct SyntheticSubimage {
+    std::vector<uint8_t> hdr;
+    std::vector<uint8_t> nlist;
+    std::vector<uint8_t> strtab;
+    uint8_t uuid[16];
+    uint64_t textVm;
+    uint64_t textSize;
+};
+
+SyntheticSubimage build_subimage(const uint8_t uuid[16],
+                                 uint64_t textVm, uint64_t textSize,
+                                 uint32_t symoff, uint32_t stroff,
+                                 const std::vector<std::pair<const char *, uint64_t>> &syms) {
+    SyntheticSubimage out {};
+    memcpy(out.uuid, uuid, 16u);
+    out.textVm = textVm;
+    out.textSize = textSize;
+
+    out.strtab.push_back(0u);
+    for (const auto &s : syms) {
+        const uint32_t strx = static_cast<uint32_t>(out.strtab.size());
+        const size_t slen = strlen(s.first);
+        for (size_t i = 0; i <= slen; ++i) {
+            out.strtab.push_back(static_cast<uint8_t>(s.first[i]));
+        }
+        // nlist_64: n_strx(4), n_type(1), n_sect(1), n_desc(2), n_value(8)
+        push_le32(out.nlist, strx);
+        out.nlist.push_back(0x0Fu); // N_EXT | N_SECT
+        out.nlist.push_back(1u);
+        out.nlist.push_back(0u);
+        out.nlist.push_back(0u);
+        push_le64(out.nlist, s.second);
+    }
+
+    // Build load commands: LC_UUID (24) + LC_SEGMENT_64 __TEXT (72) + LC_SYMTAB (24) = 120 bytes
+    const uint32_t sizeofcmds = 24u + 72u + 24u;
+    push_le32(out.hdr, garnet_latebind::kMachMagic64);
+    push_le32(out.hdr, garnet_latebind::kCpuTypeX86_64);
+    push_le32(out.hdr, 3u); // cpusubtype
+    push_le32(out.hdr, garnet_latebind::kFileTypeKextBundle);
+    push_le32(out.hdr, 3u); // ncmds
+    push_le32(out.hdr, sizeofcmds);
+    push_le32(out.hdr, 0u); // flags
+    push_le32(out.hdr, 0u); // reserved
+
+    // LC_UUID
+    push_le32(out.hdr, garnet_latebind::kLcUuid);
+    push_le32(out.hdr, 24u);
+    for (int i = 0; i < 16; ++i) out.hdr.push_back(uuid[i]);
+
+    // LC_SEGMENT_64 "__TEXT"
+    push_le32(out.hdr, garnet_latebind::kLcSegment64);
+    push_le32(out.hdr, 72u);
+    const char segName[16] = "__TEXT";
+    for (int i = 0; i < 16; ++i) out.hdr.push_back(static_cast<uint8_t>(segName[i]));
+    push_le64(out.hdr, textVm);
+    push_le64(out.hdr, textSize);
+    push_le64(out.hdr, 0ULL);
+    push_le64(out.hdr, 0ULL);
+    push_le32(out.hdr, 5u);
+    push_le32(out.hdr, 5u);
+    push_le32(out.hdr, 0u);
+    push_le32(out.hdr, 0u);
+
+    // LC_SYMTAB
+    push_le32(out.hdr, garnet_latebind::kLcSymtab);
+    push_le32(out.hdr, 24u);
+    push_le32(out.hdr, symoff);
+    push_le32(out.hdr, static_cast<uint32_t>(syms.size()));
+    push_le32(out.hdr, stroff);
+    push_le32(out.hdr, static_cast<uint32_t>(out.strtab.size()));
+
+    return out;
+}
+
+std::vector<uint8_t> build_fileset_header(
+    const std::vector<std::tuple<const char *, uint64_t, uint64_t>> &entries) {
+    std::vector<uint8_t> cmds;
+    for (const auto &e : entries) {
+        const char *name = std::get<0>(e);
+        const uint64_t vm = std::get<1>(e);
+        const uint64_t fo = std::get<2>(e);
+        const size_t nameLen = strlen(name) + 1u;
+        const uint32_t cmdSize = static_cast<uint32_t>((32u + nameLen + 7u) & ~size_t(7u));
+        push_le32(cmds, garnet_latebind::kLcFilesetEntry);
+        push_le32(cmds, cmdSize);
+        push_le64(cmds, vm);
+        push_le64(cmds, fo);
+        push_le32(cmds, 32u); // entry_id offset
+        push_le32(cmds, 0u);  // reserved
+        for (size_t i = 0; i < nameLen; ++i) cmds.push_back(static_cast<uint8_t>(name[i]));
+        while (cmds.size() % 8u != 0u) cmds.push_back(0u);
+    }
+
+    std::vector<uint8_t> hdr;
+    push_le32(hdr, garnet_latebind::kMachMagic64);
+    push_le32(hdr, garnet_latebind::kCpuTypeX86_64);
+    push_le32(hdr, 3u);
+    push_le32(hdr, garnet_latebind::kFileTypeFileset);
+    push_le32(hdr, static_cast<uint32_t>(entries.size()));
+    push_le32(hdr, static_cast<uint32_t>(cmds.size()));
+    push_le32(hdr, 0u);
+    push_le32(hdr, 0u);
+    hdr.insert(hdr.end(), cmds.begin(), cmds.end());
+    return hdr;
+}
+
+} // anonymous namespace
+
+int main() {
+    using namespace garnet_latebind;
+
+    // 1. Boot-arg & compile-flag activation matrix
+    check("default AuxKC (compiled=0, no boot-arg) stays disabled",
+          !bootkc_latebind_active(false, false, 0u));
+    check("default AuxKC with garnet-bootkc=1 enables diagnostic mode",
+          bootkc_latebind_active(false, true, 1u));
+    check("BootKC build (compiled=1, no boot-arg) is active",
+          bootkc_latebind_active(true, false, 0u));
+    check("BootKC build with garnet-bootkc=0 kill-switch disables cleanly",
+          !bootkc_latebind_active(true, true, 0u));
+
+    // 2. Build synthetic MH_FILESET containing IOGraphicsFamily + IOAcceleratorFamily2
+    constexpr uint64_t kGfxVm = 0xFFFFFF7F959CD000ULL;
+    constexpr uint64_t kAccVm = 0xFFFFFF7F9584E000ULL;
+    constexpr uint64_t kGfxFileOff = 0x1000ULL;
+    constexpr uint64_t kAccFileOff = 0x4000ULL;
+    constexpr uint64_t kFileSize   = 0x10000ULL;
+
+    const std::vector<uint8_t> fsHdr = build_fileset_header({
+        { kIOGraphicsBundleID, kGfxVm, kGfxFileOff },
+        { kIOAccel2BundleID,   kAccVm, kAccFileOff },
+    });
+
+    FilesetEntrySlice gfxSlice {};
+    check("parse_fileset_entry finds IOGraphicsFamily",
+          parse_fileset_entry(fsHdr.data(), fsHdr.size(), kFileSize, kIOGraphicsBundleID, gfxSlice) == LateBindStatus::kOk
+          && gfxSlice.vmaddr == kGfxVm && gfxSlice.fileoff == kGfxFileOff);
+
+    FilesetEntrySlice accSlice {};
+    check("parse_fileset_entry finds IOAcceleratorFamily2",
+          parse_fileset_entry(fsHdr.data(), fsHdr.size(), kFileSize, kIOAccel2BundleID, accSlice) == LateBindStatus::kOk
+          && accSlice.vmaddr == kAccVm && accSlice.fileoff == kAccFileOff);
+
+    FilesetEntrySlice missingSlice {};
+    check("parse_fileset_entry rejects missing bundle ID",
+          parse_fileset_entry(fsHdr.data(), fsHdr.size(), kFileSize, "com.apple.iokit.NonExistent", missingSlice) == LateBindStatus::kMissingFileset);
+
+    std::vector<uint8_t> badFs = fsHdr;
+    badFs[0] = 0x00u;
+    check("parse_fileset_entry rejects corrupted Mach-O magic",
+          parse_fileset_entry(badFs.data(), badFs.size(), kFileSize, kIOGraphicsBundleID, missingSlice) == LateBindStatus::kInvalidHeader);
+
+    // 3. Parse subimage LC_UUID + LC_SYMTAB + __TEXT and resolve symbols
+    const uint8_t gfxUuid[16] = {
+        0x74, 0xAA, 0x64, 0x83, 0x11, 0x22, 0x33, 0x44,
+        0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC
+    };
+    const uint64_t kDiskFbMeta = kGfxVm + 0x20000ULL;
+    const uint64_t kDiskFbVt   = kGfxVm + 0x21000ULL;
+    const uint64_t kDiskFbC2   = kGfxVm + 0x02000ULL;
+    const uint64_t kDiskFbD2   = kGfxVm + 0x02400ULL;
+    const uint64_t kDiskFbHe   = kGfxVm + 0x03100ULL;
+
+    const SyntheticSubimage gfxImg = build_subimage(
+        gfxUuid, kGfxVm, 0x18000ULL, 0x2000u, 0x2800u,
+        {
+            { kSymIOFramebufferMeta,        kDiskFbMeta },
+            { kSymIOFramebufferVtable,      kDiskFbVt   },
+            { kSymIOFramebufferC2,          kDiskFbC2   },
+            { kSymIOFramebufferD2,          kDiskFbD2   },
+            { kSymIOFramebufferHandleEvent, kDiskFbHe   },
+        });
+
+    SubimageMeta meta {};
+    check("parse_subimage_meta parses UUID, symtab, and __TEXT",
+          parse_subimage_meta(gfxImg.hdr.data(), gfxImg.hdr.size(), kFileSize, true, meta) == LateBindStatus::kOk
+          && meta.hasUuid && meta.hasSymtab && meta.hasTextSeg
+          && meta.nsyms == 5u && meta.textVmAddr == kGfxVm && meta.textVmSize == 0x18000ULL);
+
+    SymbolQuery queries[5] = {
+        { kSymIOFramebufferMeta,        0ULL, false },
+        { kSymIOFramebufferVtable,      0ULL, false },
+        { kSymIOFramebufferC2,          0ULL, false },
+        { kSymIOFramebufferD2,          0ULL, false },
+        { kSymIOFramebufferHandleEvent, 0ULL, false },
+    };
+    check("resolve_symtab_queries resolves all 5 IOFramebuffer symbols",
+          resolve_symtab_queries(gfxImg.nlist.data(), meta.nsyms, gfxImg.strtab.data(), meta.strsize, queries, 5u) == LateBindStatus::kOk
+          && queries[0].diskAddr == kDiskFbMeta
+          && queries[1].diskAddr == kDiskFbVt
+          && queries[2].diskAddr == kDiskFbC2
+          && queries[3].diskAddr == kDiskFbD2
+          && queries[4].diskAddr == kDiskFbHe);
+
+    SymbolQuery missingQ[1] = { { "__ZN13IOFramebuffer11missingFuncEv", 0ULL, false } };
+    check("resolve_symtab_queries fails closed on missing symbol",
+          resolve_symtab_queries(gfxImg.nlist.data(), meta.nsyms, gfxImg.strtab.data(), meta.strsize, missingQ, 1u) == LateBindStatus::kMissingSymbol);
+
+    // 4. Gate 1: Dual-anchor slide & live LC_UUID proof + planted negative controls
+    constexpr uint64_t kSlide = 0x1234000ULL;
+    const uint64_t kDiskAccMeta = kAccVm + 0x40000ULL;
+    uint64_t computedSlide = 0ULL;
+    check("verify_dual_anchor_slide succeeds when both families share page-aligned slide",
+          verify_dual_anchor_slide(kDiskFbMeta + kSlide, kDiskFbMeta,
+                                   kDiskAccMeta + kSlide, kDiskAccMeta,
+                                   computedSlide) == LateBindStatus::kOk
+          && computedSlide == kSlide);
+
+    check("planted negative: mismatched slideGfx != slideAcc fails closed",
+          verify_dual_anchor_slide(kDiskFbMeta + kSlide, kDiskFbMeta,
+                                   kDiskAccMeta + kSlide + 0x1000ULL, kDiskAccMeta,
+                                   computedSlide) == LateBindStatus::kSlideMismatch);
+
+    check("planted negative: non-page-aligned slide fails closed",
+          verify_dual_anchor_slide(kDiskFbMeta + kSlide + 0x10ULL, kDiskFbMeta,
+                                   kDiskAccMeta + kSlide + 0x10ULL, kDiskAccMeta,
+                                   computedSlide) == LateBindStatus::kSlideUnaligned);
+
+    check("planted negative: non-canonical kernel address fails closed",
+          verify_dual_anchor_slide(0x00007FFF00001000ULL, kDiskFbMeta,
+                                   kDiskAccMeta + kSlide, kDiskAccMeta,
+                                   computedSlide) == LateBindStatus::kNonCanonicalAddress);
+
+    uint8_t liveUuid[16];
+    memcpy(liveUuid, gfxUuid, 16u);
+    check("verify_live_uuid passes on exact 16-byte match",
+          verify_live_uuid(gfxUuid, liveUuid) == LateBindStatus::kOk);
+    liveUuid[7] ^= 0x01u;
+    check("planted negative: 1-bit LC_UUID flip fails closed",
+          verify_live_uuid(gfxUuid, liveUuid) == LateBindStatus::kUuidMismatch);
+
+    // 5. Gate 2A: x86_64 prologue & __TEXT range check
+    const uint8_t goodPrologue[4] = { 0x55u, 0x48u, 0x89u, 0xE5u };
+    const uint8_t badPrologue[4]  = { 0x90u, 0x90u, 0x90u, 0x90u };
+    const uint64_t slidTextLo = kGfxVm + kSlide;
+    const uint64_t slidTextHi = slidTextLo + 0x18000ULL;
+    check("verify_x86_64_prologue passes for push rbp; mov rbp, rsp inside __TEXT",
+          verify_x86_64_prologue(goodPrologue, kDiskFbHe + kSlide, slidTextLo, slidTextHi) == LateBindStatus::kOk);
+    check("planted negative: altered prologue bytes fail closed",
+          verify_x86_64_prologue(badPrologue, kDiskFbHe + kSlide, slidTextLo, slidTextHi) == LateBindStatus::kPrologueInvalid);
+    check("planted negative: address outside owning __TEXT fails closed",
+          verify_x86_64_prologue(goodPrologue, slidTextHi + 0x100ULL, slidTextLo, slidTextHi) == LateBindStatus::kPrologueOutsideText);
+
+    // 6. Gate 2B: 350-slot IOFramebuffer vtable structural check + planted defects
+    constexpr uintptr_t kPureAddr = static_cast<uintptr_t>(0xFFFFFF8000123450ULL);
+    std::vector<uintptr_t> parentVt(kIOFramebufferNSlots + kVtableHeaderPtrs + 1u, 0u);
+    parentVt[0] = 0u;
+    parentVt[1] = 0u;
+    for (uint32_t i = 0u; i < kIOFramebufferNSlots; ++i) {
+        parentVt[kVtableHeaderPtrs + i] = static_cast<uintptr_t>(slidTextLo + 0x1000ULL + i * 0x10ULL);
+    }
+    parentVt[kVtableHeaderPtrs + kPrimaryFbSlotGetApertureRange] = kPureAddr;
+    parentVt[kVtableHeaderPtrs + kIOFramebufferNSlots] = 0u; // exact terminator
+
+    const ParentClassSpec fbSpec = { "AMDGarnetPrimaryFramebuffer", "IOFramebuffer", kIOFramebufferClassSize, kIOFramebufferNSlots };
+    const VtableSlotCheck slotChecks[3] = {
+        { kPrimaryFbSlotStart,            static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + kPrimaryFbSlotStart]), false },
+        { kPrimaryFbSlotGetApertureRange, 0ULL, true },
+        { kPrimaryFbSlotSetInterruptState, static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + kPrimaryFbSlotSetInterruptState]), false },
+    };
+
+    VtableGateDetail det = verify_parent_vtable(parentVt.data(), kIOFramebufferClassSize, fbSpec, slotChecks, 3u, kPureAddr);
+    check("verify_parent_vtable passes for valid 464-byte / 350-slot IOFramebuffer",
+          det.status == LateBindStatus::kOk && det.checkedSlots == kIOFramebufferNSlots);
+
+    det = verify_parent_vtable(parentVt.data(), kIOFramebufferClassSize + 8u, fbSpec, slotChecks, 3u, kPureAddr);
+    check("planted negative: class size shifted +8 bytes fails closed",
+          det.status == LateBindStatus::kClassSizeMismatch);
+
+    {
+        auto bad = parentVt;
+        bad[0] = 1u;
+        det = verify_parent_vtable(bad.data(), kIOFramebufferClassSize, fbSpec, slotChecks, 3u, kPureAddr);
+        check("planted negative: non-zero Itanium header fails closed", det.status == LateBindStatus::kVtableBadHeader);
+    }
+    {
+        auto bad = parentVt;
+        bad[kVtableHeaderPtrs + kIOFramebufferNSlots] = static_cast<uintptr_t>(slidTextLo + 0x5000ULL);
+        det = verify_parent_vtable(bad.data(), kIOFramebufferClassSize, fbSpec, slotChecks, 3u, kPureAddr);
+        check("planted negative: extended vtable (missing zero terminator) fails closed",
+              det.status == LateBindStatus::kVtableNotTerminated);
+    }
+    {
+        auto bad = parentVt;
+        bad[kVtableHeaderPtrs + kIOFramebufferNSlots - 1u] = 0u;
+        det = verify_parent_vtable(bad.data(), kIOFramebufferClassSize, fbSpec, slotChecks, 3u, kPureAddr);
+        check("planted negative: truncated vtable fails closed",
+              det.status == LateBindStatus::kVtableSlotNull && det.failingSlot == kIOFramebufferNSlots - 1u);
+    }
+    {
+        auto bad = parentVt;
+        bad[kVtableHeaderPtrs + kPrimaryFbSlotStart] += 0x20u;
+        det = verify_parent_vtable(bad.data(), kIOFramebufferClassSize, fbSpec, slotChecks, 3u, kPureAddr);
+        check("planted negative: shifted slot address fails closed",
+              det.status == LateBindStatus::kVtableSlotMismatch && det.failingSlot == kPrimaryFbSlotStart);
+    }
+    {
+        auto bad = parentVt;
+        bad[kVtableHeaderPtrs + kPrimaryFbSlotGetApertureRange] = static_cast<uintptr_t>(slidTextLo + 0x9990ULL);
+        det = verify_parent_vtable(bad.data(), kIOFramebufferClassSize, fbSpec, slotChecks, 3u, kPureAddr);
+        check("planted negative: non-pure slot where pure virtual expected fails closed",
+              det.status == LateBindStatus::kVtablePureMismatch && det.failingSlot == kPrimaryFbSlotGetApertureRange);
+    }
+
+    // 7. Runtime vtable synthesis + parity check + planted defects
+    constexpr uintptr_t kOwnLo = static_cast<uintptr_t>(0xFFFFFF8005A00000ULL);
+    constexpr uintptr_t kOwnHi = static_cast<uintptr_t>(0xFFFFFF8005C00000ULL);
+    std::vector<uintptr_t> leafVt(kIOFramebufferNSlots + kVtableHeaderPtrs + 1u, 0xDEADBEEFu);
+    const SlotPatch patches[4] = {
+        { kPrimaryFbSlotD1,           kOwnLo + 0x100u },
+        { kPrimaryFbSlotD0,           kOwnLo + 0x140u },
+        { kPrimaryFbSlotGetMetaClass, kOwnLo + 0x180u },
+        { kPrimaryFbSlotStart,        kOwnLo + 0x200u },
+    };
+    uint32_t failSlot = 0u;
+    check("synthesize_vtable clones 350 slots, applies overrides, and passes parity verification",
+          synthesize_vtable(leafVt.data(), leafVt.size(), parentVt.data(), kIOFramebufferNSlots,
+                            patches, 4u, kOwnLo, kOwnHi, &failSlot) == LateBindStatus::kOk
+          && leafVt[kVtableHeaderPtrs + kPrimaryFbSlotStart] == kOwnLo + 0x200u
+          && leafVt[kVtableHeaderPtrs + kPrimaryFbSlotGetVRAMRange] == parentVt[kVtableHeaderPtrs + kPrimaryFbSlotGetVRAMRange]
+          && leafVt[kVtableHeaderPtrs + kIOFramebufferNSlots] == 0u);
+
+    const SlotPatch badOutside[1] = { { kPrimaryFbSlotStart, kOwnHi + 0x10u } };
+    check("planted negative: patch outside own kext text fails closed",
+          synthesize_vtable(leafVt.data(), leafVt.size(), parentVt.data(), kIOFramebufferNSlots,
+                            badOutside, 1u, kOwnLo, kOwnHi, &failSlot) == LateBindStatus::kSynthPatchOutsideOwnText);
+
+    const SlotPatch badDup[2] = {
+        { kPrimaryFbSlotStart, kOwnLo + 0x200u },
+        { kPrimaryFbSlotStart, kOwnLo + 0x240u },
+    };
+    check("planted negative: duplicate slot patch fails closed",
+          synthesize_vtable(leafVt.data(), leafVt.size(), parentVt.data(), kIOFramebufferNSlots,
+                            badDup, 2u, kOwnLo, kOwnHi, &failSlot) == LateBindStatus::kSynthDuplicatePatch);
+
+    const SlotPatch badOob[1] = { { static_cast<uint16_t>(kIOFramebufferNSlots), kOwnLo + 0x200u } };
+    check("planted negative: out-of-range slot patch fails closed",
+          synthesize_vtable(leafVt.data(), leafVt.size(), parentVt.data(), kIOFramebufferNSlots,
+                            badOob, 1u, kOwnLo, kOwnHi, &failSlot) == LateBindStatus::kSynthBadPatchSlot);
+
+    check("validate_late_instance_layout passes for valid 464-byte parent + extra",
+          validate_late_instance_layout(464u, 464u, 496u) == LateBindStatus::kOk);
+    check("planted negative: extra overlapping parent storage fails closed",
+          validate_late_instance_layout(464u, 456u, 496u) == LateBindStatus::kLayoutInvalid);
+
+    printf("syskc_latebind_test: %d passed, %d failed\n", gPass, gFail);
+    return gFail == 0 ? 0 : 1;
+}

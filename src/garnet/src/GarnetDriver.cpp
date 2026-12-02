@@ -18,6 +18,7 @@
 #include "amd/garnet_boot_default_pure.h"
 #include "GarnetDisplayNub.hpp"       // 0.0.652 (M5): fbpublish 2
 #include "webkit_mmap_hook.hpp"       // Version-independent _mac_file_check_mmap hook for Safari WebKit.GPU
+#include "syskc_latebind.hpp"         // Opt-in BootKC late-binding foundation (GARNET_BOOTKC_LATEBIND=1)
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSSymbol.h>
 #include "amd/native_s1b.h"   // 0.0.600 (native S1b): garnet-native=1, default OFF
@@ -1671,6 +1672,7 @@ bool GarnetDriver::start(IOService *provider) {
 	publishDisplayPeer(rdna4peer::kStateReady);
 	rdna4dcn::handoffDalDmub(this);
 	garnet_webkit::install(this);
+	(void)garnet_latebind::on_driver_ready(this);
 	initPowerManagement();
 	garnet_boot_hold(this);
 	registerService();
@@ -2099,6 +2101,7 @@ void GarnetDriver::stop(IOService *provider) {
 	quiesceThermalTelemetry();
 	garnet_boot_cancel(this);
 	garnet_accel_link::shutdown(this);
+	garnet_latebind::on_driver_stop();
 	garnet_webkit::uninstall();
 	garnet_primary_fb_disarm_fams2_for_sleep(this);
 	publishDisplayPeer(rdna4peer::kStateStopping);

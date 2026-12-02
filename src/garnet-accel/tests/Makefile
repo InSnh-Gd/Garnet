@@ -9,6 +9,8 @@ all: paths
 	mkdir -p $(BUILD)
 	clang++ -std=c++17 -Wall -Wextra -Werror -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -I $(ROOT)/src $(ROOT)/tests/host_test.cpp -o $(BUILD)/host-test
 	cd $(ROOT) && $(abspath $(BUILD))/host-test . $(BRING_ROOT)
+	clang++ -std=c++17 -Wall -Wextra -Werror -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -I $(ROOT)/src $(ROOT)/tests/accel_latebind_test.cpp -o $(BUILD)/accel-latebind-test
+	$(abspath $(BUILD))/accel-latebind-test
 plants:
 	BRING_ROOT=$(BRING_ROOT) zsh ./plant.sh
 gates:

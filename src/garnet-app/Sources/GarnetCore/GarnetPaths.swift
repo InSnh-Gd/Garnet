@@ -21,6 +21,8 @@ public enum GarnetPaths {
 
     public static let supportRoot = "/Library/Application Support/Garnet"
     public static let nativeSupportDir = "/Library/Application Support/Garnet/native"
+    public static let firmwareDir = "/Library/Application Support/Garnet/firmware"
+    public static let firmwareManifestPath = "/Library/Application Support/Garnet/firmware/manifest.sha256"
     public static let backupsDir = "/Library/Application Support/Garnet/backups"
     public static let denylistPath = "/Library/Application Support/Garnet/native/app-denylist.txt"
     public static let profilePath = "/Library/Application Support/Garnet/native/profile"

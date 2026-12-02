@@ -7,6 +7,7 @@ public struct InstallOptions: Sendable {
     public let allowNonRootSandbox: Bool
     public let selfContainedCLIURL: URL?
     public let allowExperimentalNavi48: Bool
+    public let installMode: OpenCoreInstallMode
 
     public init(
         installVulkanICD: Bool = false,
@@ -14,7 +15,8 @@ public struct InstallOptions: Sendable {
         verifyCodeSignatures: Bool = true,
         allowNonRootSandbox: Bool = false,
         selfContainedCLIURL: URL? = nil,
-        allowExperimentalNavi48: Bool = false
+        allowExperimentalNavi48: Bool = false,
+        installMode: OpenCoreInstallMode = .auxkc
     ) {
         self.installVulkanICD = installVulkanICD
         self.dryRun = dryRun
@@ -22,6 +24,7 @@ public struct InstallOptions: Sendable {
         self.allowNonRootSandbox = allowNonRootSandbox
         self.selfContainedCLIURL = selfContainedCLIURL
         self.allowExperimentalNavi48 = allowExperimentalNavi48
+        self.installMode = installMode
     }
 }
 
@@ -52,6 +55,7 @@ public struct AuxKCForeignKext: Codable, Equatable, Sendable {
 public struct InstallPlanResult: Codable, Equatable, Sendable {
     public let executed: Bool
     public let dryRun: Bool
+    public let installMode: OpenCoreInstallMode
     public let payloadVersion: String
     public let matchedLayoutId: String
     public let matchedShortId: String
@@ -60,8 +64,41 @@ public struct InstallPlanResult: Codable, Equatable, Sendable {
     public let plannedPaths: [String]
     public let vulkanICDInstalled: Bool
     public let denylistPreservedOnUpgrade: Bool
+    public let firmwareStagedCount: Int
     public let backupDirectory: String?
     public let message: String
+
+    public init(
+        executed: Bool,
+        dryRun: Bool,
+        installMode: OpenCoreInstallMode = .auxkc,
+        payloadVersion: String,
+        matchedLayoutId: String,
+        matchedShortId: String,
+        matchedVariantRelPath: String,
+        preservedForeignAuxKexts: [AuxKCForeignKext],
+        plannedPaths: [String],
+        vulkanICDInstalled: Bool,
+        denylistPreservedOnUpgrade: Bool,
+        firmwareStagedCount: Int = 0,
+        backupDirectory: String?,
+        message: String
+    ) {
+        self.executed = executed
+        self.dryRun = dryRun
+        self.installMode = installMode
+        self.payloadVersion = payloadVersion
+        self.matchedLayoutId = matchedLayoutId
+        self.matchedShortId = matchedShortId
+        self.matchedVariantRelPath = matchedVariantRelPath
+        self.preservedForeignAuxKexts = preservedForeignAuxKexts
+        self.plannedPaths = plannedPaths
+        self.vulkanICDInstalled = vulkanICDInstalled
+        self.denylistPreservedOnUpgrade = denylistPreservedOnUpgrade
+        self.firmwareStagedCount = firmwareStagedCount
+        self.backupDirectory = backupDirectory
+        self.message = message
+    }
 }
 
 public struct UninstallPlanResult: Codable, Equatable, Sendable {
@@ -303,10 +340,15 @@ public enum SystemDiskInstaller {
             throw SystemInstallError.payloadInvalid("\(error)")
         }
 
+        let isBootKC = (options.installMode == .bootkcExperimental)
         let preflight = PreflightChecker.run(env: env, payloadURL: payloadURL, targetSilicon: verified.targetSilicon)
-        if !preflight.canInstall {
-            // Even in sandbox mode, block hardware/OS/layout mismatches; only allow ready status
-            let reasons = preflight.checks.filter { !$0.passed }.map { "\($0.name): \($0.detail)" }.joined(separator: "; ")
+        let preflightReady = isBootKC ? (preflight.overallStatus != .blocked) : preflight.canInstall
+        if !preflightReady {
+            // Even in sandbox mode, block hardware/OS/layout mismatches; in BootKC mode Full SIP 0x0000 is allowed.
+            let reasons = preflight.checks
+                .filter { !$0.passed && !(isBootKC && $0.name == "SIP / AuxKC Policy") }
+                .map { "\($0.name): \($0.detail)" }
+                .joined(separator: "; ")
             throw SystemInstallError.preflightFailed(reasons.isEmpty ? "Preflight did not return ready" : reasons)
         }
         if preflight.requiresExperimentalNavi48Ack && !options.allowExperimentalNavi48 {
@@ -331,12 +373,35 @@ public enum SystemDiskInstaller {
             }
         }
 
-        let foreignKexts = try inspectAuxKCForeignKexts(env: env, allowUnreadableInDryRun: options.dryRun)
+        let foreignKexts = isBootKC ? [] : try inspectAuxKCForeignKexts(env: env, allowUnreadableInDryRun: options.dryRun)
         let denylistURL = env.url(forSystemPath: DenylistManager.denylistPath)
         let legacyDenylistURL = env.url(forSystemPath: GarnetPaths.legacyDenylistPath)
         let denylistExists = FileManager.default.fileExists(atPath: denylistURL.path)
         let legacyDenylistExists = FileManager.default.fileExists(atPath: legacyDenylistURL.path)
         let willPreserveOrMigrateDenylist = denylistExists || legacyDenylistExists
+
+        // Discover optional externalized firmware blobs + manifest.sha256 in payload/firmware/ (used by BootKC slim kexts).
+        let payloadRootResolved = payloadURL.standardizedFileURL.resolvingSymlinksInPath()
+        let payloadFwDir = payloadRootResolved.appendingPathComponent("firmware")
+        var payloadFwFiles: [String] = []
+        var fwDirIsDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: payloadFwDir.path, isDirectory: &fwDirIsDir), fwDirIsDir.boolValue {
+            try assertNotSymlink(url: payloadFwDir)
+            if let names = try? FileManager.default.contentsOfDirectory(atPath: payloadFwDir.path) {
+                for name in names.sorted() {
+                    guard !name.hasPrefix("."),
+                          (name.hasSuffix(".bin") || name == "manifest.sha256") else { continue }
+                    let srcItem = payloadFwDir.appendingPathComponent(name)
+                    try assertNotSymlink(url: srcItem)
+                    payloadFwFiles.append(name)
+                }
+            }
+        }
+        if isBootKC && payloadFwFiles.isEmpty {
+            throw SystemInstallError.payloadInvalid(
+                "Full SIP BootKC mode requires externalized firmware blobs and manifest.sha256 under payload/firmware/"
+            )
+        }
 
         let resolvedSelfCLIURL: URL? = {
             if let explicit = options.selfContainedCLIURL {
@@ -352,16 +417,22 @@ public enum SystemDiskInstaller {
             return nil
         }()
 
-        var planned = [
-            "\(extensionsDir)/Garnet.kext",
-            "\(extensionsDir)/GarnetAccel.kext",
+        var planned: [String] = []
+        if !isBootKC {
+            planned.append("\(extensionsDir)/Garnet.kext")
+            planned.append("\(extensionsDir)/GarnetAccel.kext")
+        }
+        planned.append(contentsOf: [
             "\(gpuBundlesDir)/GarnetMetal.bundle",
             "\(launchDaemonsDir)/com.garnet.native-translate.plist",
             GarnetPaths.recoveryDaemonPath,
             "\(nativeSupportDir)/MANIFEST.txt",
             "\(nativeSupportDir)/profile",
             "\(nativeSupportDir)/variants/index.json"
-        ]
+        ])
+        for fwName in payloadFwFiles {
+            planned.append("\(GarnetPaths.firmwareDir)/\(fwName)")
+        }
         if resolvedSelfCLIURL != nil {
             planned.append(GarnetPaths.selfContainedCLIPath)
         }
@@ -375,12 +446,15 @@ public enum SystemDiskInstaller {
             planned.append(vulkanICDPath)
             planned.append(radvAppBinPath)
         }
-        planned.append(auxKCPath)
+        if !isBootKC {
+            planned.append(auxKCPath)
+        }
 
         if options.dryRun {
             return InstallPlanResult(
                 executed: false,
                 dryRun: true,
+                installMode: options.installMode,
                 payloadVersion: verified.garnetVersion,
                 matchedLayoutId: matchedLayoutId,
                 matchedShortId: matchedShortId,
@@ -389,8 +463,11 @@ public enum SystemDiskInstaller {
                 plannedPaths: planned,
                 vulkanICDInstalled: options.installVulkanICD,
                 denylistPreservedOnUpgrade: willPreserveOrMigrateDenylist,
+                firmwareStagedCount: payloadFwFiles.count,
                 backupDirectory: nil,
-                message: "Dry-run verified payload \(verified.garnetVersion) and layout \(matchedShortId); ESP untouched; \(foreignKexts.count) foreign AuxKC kext(s) preserved"
+                message: isBootKC
+                    ? "Dry-run verified BootKC experimental payload \(verified.garnetVersion) (layout \(matchedShortId), \(payloadFwFiles.count) firmware file(s)); AuxKC and ESP untouched"
+                    : "Dry-run verified payload \(verified.garnetVersion) and layout \(matchedShortId); ESP untouched; \(foreignKexts.count) foreign AuxKC kext(s) preserved"
             )
         }
 
@@ -495,13 +572,21 @@ public enum SystemDiskInstaller {
             }
 
             // Ensure target directories exist
-            for dirAbs in [
-                extensionsDir, gpuBundlesDir, launchDaemonsDir,
+            var dirsToCreate = [
+                gpuBundlesDir, launchDaemonsDir,
                 nativeSupportDir, "\(nativeSupportDir)/variants",
-                "/Library/KernelCollections",
                 GarnetPaths.logsDir, GarnetPaths.translateLogsDir,
                 GarnetPaths.xlateDumpDir, GarnetPaths.spvCacheDir
-            ] {
+            ]
+            if !isBootKC {
+                dirsToCreate.append(extensionsDir)
+                dirsToCreate.append("/Library/KernelCollections")
+            }
+            if !payloadFwFiles.isEmpty {
+                dirsToCreate.append(GarnetPaths.firmwareDir)
+            }
+            for dirAbs in dirsToCreate {
+                try assertNotSymlink(url: env.url(forSystemPath: dirAbs))
                 try fm.createDirectory(at: env.url(forSystemPath: dirAbs), withIntermediateDirectories: true)
             }
             if options.installVulkanICD {
@@ -518,13 +603,27 @@ public enum SystemDiskInstaller {
                 }
             }
 
-            // Copy Garnet.kext & matched GarnetAccel.kext (NEVER copy GarnetPCIBarCompat.kext here!)
+            // In AuxKC mode, copy Garnet.kext & matched GarnetAccel.kext (NEVER copy GarnetPCIBarCompat.kext here!).
+            // In BootKC experimental mode, kexts live strictly in EFI/OC/Kexts/ and AuxKC is NEVER touched.
             let garnetDst = env.url(forSystemPath: "\(extensionsDir)/Garnet.kext")
-            try replaceItem(from: payloadRoot.appendingPathComponent("Garnet.kext"), to: garnetDst)
-
-            let accelSrc = payloadRoot.appendingPathComponent(matchedVariantRel)
             let accelDst = env.url(forSystemPath: "\(extensionsDir)/GarnetAccel.kext")
-            try replaceItem(from: accelSrc, to: accelDst)
+            if !isBootKC {
+                try replaceItem(from: payloadRoot.appendingPathComponent("Garnet.kext"), to: garnetDst)
+                let accelSrc = payloadRoot.appendingPathComponent(matchedVariantRel)
+                try replaceItem(from: accelSrc, to: accelDst)
+            }
+
+            // Stage externalized firmware blobs + manifest.sha256 into /Library/Application Support/Garnet/firmware/
+            if !payloadFwFiles.isEmpty {
+                let fwDstDir = env.url(forSystemPath: GarnetPaths.firmwareDir)
+                try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fwDstDir.path)
+                for fwName in payloadFwFiles {
+                    let fwSrc = payloadFwDir.appendingPathComponent(fwName)
+                    let fwDst = fwDstDir.appendingPathComponent(fwName)
+                    try replaceItem(from: fwSrc, to: fwDst)
+                    try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: fwDst.path)
+                }
+            }
 
             // Copy GarnetMetal.bundle
             let metalDst = env.url(forSystemPath: "\(gpuBundlesDir)/GarnetMetal.bundle")
@@ -599,11 +698,15 @@ public enum SystemDiskInstaller {
                 try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: p)
             }
             if !isSandbox && env.effectiveUID == 0 {
-                var chownPaths = [garnetDst.path, accelDst.path, metalDst.path,
+                var chownPaths = [metalDst.path,
                                   env.url(forSystemPath: "\(launchDaemonsDir)/com.garnet.native-translate.plist").path,
                                   env.url(forSystemPath: GarnetPaths.recoveryDaemonPath).path,
                                   env.url(forSystemPath: GarnetPaths.supportRoot).path,
                                   env.url(forSystemPath: GarnetPaths.xlateDumpDir).path]
+                if !isBootKC {
+                    chownPaths.insert(accelDst.path, at: 0)
+                    chownPaths.insert(garnetDst.path, at: 0)
+                }
                 if options.installVulkanICD {
                     chownPaths.append(env.url(forSystemPath: vulkanICDPath).path)
                     chownPaths.append(env.url(forSystemPath: radvAppBinPath).path)
@@ -627,54 +730,60 @@ public enum SystemDiskInstaller {
                 }
             }
             // Enforce world-readable o+rX (required by WebKit.GPUProcess.sb) and non-writable go-w on kexts & Metal bundle.
-            let cm = env.runner.run("/bin/chmod", ["-R", "go-w,a+rX", garnetDst.path, accelDst.path, metalDst.path])
+            var chmodTargets = [metalDst.path]
+            if !isBootKC {
+                chmodTargets = [garnetDst.path, accelDst.path, metalDst.path]
+            }
+            let cm = env.runner.run("/bin/chmod", ["-R", "go-w,a+rX"] + chmodTargets)
             if cm.exitCode != 0 {
                 throw SystemInstallError.transactionFailed("chmod go-w,a+rX failed: \(cm.stderr)")
             }
             try fm.setAttributes([.posixPermissions: 0o1777], ofItemAtPath: env.url(forSystemPath: GarnetPaths.xlateDumpDir).path)
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: env.url(forSystemPath: GarnetPaths.spvCacheDir).path)
 
-            // Build temporary AuxKC with preserved foreign kexts + Garnet.kext + GarnetAccel.kext
-            let tmpAuxURL = stageDir.appendingPathComponent("AuxiliaryKernelExtensions.kc")
-            var kmArgs = [
-                "create", "-n", "aux", "-x", "-z", "--force", "--allow-missing-kdk",
-                "-B", env.url(forSystemPath: env.bootKCPath).path,
-                "-S", env.url(forSystemPath: env.systemKCPath).path,
-                "-A", tmpAuxURL.path
-            ]
-            for fk in foreignKexts {
+            if !isBootKC {
+                // Build temporary AuxKC with preserved foreign kexts + Garnet.kext + GarnetAccel.kext
+                let tmpAuxURL = stageDir.appendingPathComponent("AuxiliaryKernelExtensions.kc")
+                var kmArgs = [
+                    "create", "-n", "aux", "-x", "-z", "--force", "--allow-missing-kdk",
+                    "-B", env.url(forSystemPath: env.bootKCPath).path,
+                    "-S", env.url(forSystemPath: env.systemKCPath).path,
+                    "-A", tmpAuxURL.path
+                ]
+                for fk in foreignKexts {
+                    kmArgs.append("-p")
+                    kmArgs.append(resolveForeignKextURL(fk.bundlePath, env: env).path)
+                }
                 kmArgs.append("-p")
-                kmArgs.append(resolveForeignKextURL(fk.bundlePath, env: env).path)
-            }
-            kmArgs.append("-p")
-            kmArgs.append(garnetDst.path)
-            kmArgs.append("-p")
-            kmArgs.append(accelDst.path)
+                kmArgs.append(garnetDst.path)
+                kmArgs.append("-p")
+                kmArgs.append(accelDst.path)
 
-            let kmCreate = env.runner.run("/usr/bin/kmutil", kmArgs)
-            if kmCreate.exitCode != 0 {
-                throw SystemInstallError.kmutilFailed("kmutil create aux failed (\(kmCreate.exitCode)): \(kmCreate.stderr)")
-            }
+                let kmCreate = env.runner.run("/usr/bin/kmutil", kmArgs)
+                if kmCreate.exitCode != 0 {
+                    throw SystemInstallError.kmutilFailed("kmutil create aux failed (\(kmCreate.exitCode)): \(kmCreate.stderr)")
+                }
 
-            // Verify newly built AuxKC includes our two kexts AND all preserved foreign kexts
-            let kmVerify = env.runner.run("/usr/bin/kmutil", ["inspect", "-A", tmpAuxURL.path, "--show-prelink-info", "--no-header"])
-            if kmVerify.exitCode != 0 {
-                throw SystemInstallError.kmutilFailed("kmutil verify new AuxKC failed: \(kmVerify.stderr)")
-            }
-            let verifiedEntries = try parsePrelinkInfoEntries(from: kmVerify.stdout)
-            let verifiedIDs = Set(verifiedEntries.map { $0.bundleID })
-            guard verifiedIDs.contains(garnetBundleID), verifiedIDs.contains(accelBundleID) else {
-                throw SystemInstallError.kmutilFailed("Rebuilt AuxKC missing \(garnetBundleID) or \(accelBundleID)")
-            }
-            for fk in foreignKexts where !verifiedIDs.contains(fk.bundleID) {
-                throw SystemInstallError.kmutilFailed("Rebuilt AuxKC dropped foreign kext \(fk.bundleID)")
-            }
+                // Verify newly built AuxKC includes our two kexts AND all preserved foreign kexts
+                let kmVerify = env.runner.run("/usr/bin/kmutil", ["inspect", "-A", tmpAuxURL.path, "--show-prelink-info", "--no-header"])
+                if kmVerify.exitCode != 0 {
+                    throw SystemInstallError.kmutilFailed("kmutil verify new AuxKC failed: \(kmVerify.stderr)")
+                }
+                let verifiedEntries = try parsePrelinkInfoEntries(from: kmVerify.stdout)
+                let verifiedIDs = Set(verifiedEntries.map { $0.bundleID })
+                guard verifiedIDs.contains(garnetBundleID), verifiedIDs.contains(accelBundleID) else {
+                    throw SystemInstallError.kmutilFailed("Rebuilt AuxKC missing \(garnetBundleID) or \(accelBundleID)")
+                }
+                for fk in foreignKexts where !verifiedIDs.contains(fk.bundleID) {
+                    throw SystemInstallError.kmutilFailed("Rebuilt AuxKC dropped foreign kext \(fk.bundleID)")
+                }
 
-            let auxDst = env.url(forSystemPath: auxKCPath)
-            try replaceItem(from: tmpAuxURL, to: auxDst)
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: auxDst.path)
-            if !isSandbox && env.effectiveUID == 0 {
-                _ = env.runner.run("/usr/sbin/chown", ["root:wheel", auxDst.path])
+                let auxDst = env.url(forSystemPath: auxKCPath)
+                try replaceItem(from: tmpAuxURL, to: auxDst)
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: auxDst.path)
+                if !isSandbox && env.effectiveUID == 0 {
+                    _ = env.runner.run("/usr/sbin/chown", ["root:wheel", auxDst.path])
+                }
             }
         } catch let err as SystemInstallError {
             rollback()
@@ -686,10 +795,15 @@ public enum SystemDiskInstaller {
 
         let clearedIconCaches = clearIconCachesBestEffort(env: env)
         let cacheNote = clearedIconCaches.isEmpty ? "" : "; cleared \(clearedIconCaches.count) macOS icon cache path(s)"
+        let legacyAuxWarning = isBootKC && (fm.fileExists(atPath: env.url(forSystemPath: "\(extensionsDir)/Garnet.kext").path)
+            || fm.fileExists(atPath: env.url(forSystemPath: "\(extensionsDir)/GarnetAccel.kext").path))
+            ? " Note: legacy /Library/Extensions/Garnet*.kext detected; remove old AuxKC install while 0x0003 is active before flipping to 0x00000000."
+            : ""
 
         return InstallPlanResult(
             executed: true,
             dryRun: false,
+            installMode: options.installMode,
             payloadVersion: verified.garnetVersion,
             matchedLayoutId: matchedLayoutId,
             matchedShortId: matchedShortId,
@@ -698,8 +812,11 @@ public enum SystemDiskInstaller {
             plannedPaths: planned,
             vulkanICDInstalled: options.installVulkanICD,
             denylistPreservedOnUpgrade: willPreserveOrMigrateDenylist,
+            firmwareStagedCount: payloadFwFiles.count,
             backupDirectory: backupDir.path,
-            message: "Installed Garnet \(verified.garnetVersion) (layout \(matchedShortId)) to system disk & AuxKC\(cacheNote); reboot required to activate. ESP was not modified."
+            message: isBootKC
+                ? "Installed Garnet \(verified.garnetVersion) Data-volume components and \(payloadFwFiles.count) externalized firmware file(s) (Full SIP BootKC experimental mode; AuxKC & ESP untouched)\(cacheNote). Configure EFI/OC/Kexts/ with --install-mode bootkc-experimental and reboot.\(legacyAuxWarning)"
+                : "Installed Garnet \(verified.garnetVersion) (layout \(matchedShortId)) to system disk & AuxKC\(cacheNote); reboot required to activate. ESP was not modified."
         )
     }
 
@@ -731,6 +848,7 @@ public enum SystemDiskInstaller {
         }
         managedPaths.append("\(nativeSupportDir)/profile")
         managedPaths.append("\(nativeSupportDir)/variants/index.json")
+        managedPaths.append(GarnetPaths.firmwareDir)
         managedPaths.append(GarnetPaths.xlateDumpDir)
         managedPaths.append(GarnetPaths.spvCacheDir)
         if options.removeDenylist {

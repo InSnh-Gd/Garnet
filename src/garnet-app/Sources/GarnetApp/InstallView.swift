@@ -111,10 +111,19 @@ struct InstallView: View {
                         .font(.caption2)
                         .foregroundColor(.secondary)
 
+                    Toggle("Full SIP (0x00000000) BootKC Late-Binding Mode (Experimental)", isOn: $model.useBootKCExperimental)
+                    Text("Default OFF: stages only Data-volume bundles and externalized firmware (\(GarnetPaths.firmwareDir)) without touching AuxKC or /Library/Extensions/. Requires BootKC late-binding kexts in EFI/OC/Kexts/.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+
                     let needsNavi48Ack = model.requiresExperimentalNavi48Ack && !model.allowExperimentalNavi48
                     if model.requiresExperimentalNavi48Ack {
                         Toggle("Enable experimental Navi 48 support", isOn: $model.allowExperimentalNavi48)
                     }
+
+                    let installReady = model.useBootKCExperimental
+                        ? (model.preflight?.overallStatus != .blocked && model.preflight != nil)
+                        : (model.preflight?.canInstall == true)
 
                     HStack(spacing: 12) {
                         Button {
@@ -122,7 +131,7 @@ struct InstallView: View {
                         } label: {
                             Label("Dry-Run Plan", systemImage: "doc.text.magnifyingglass")
                         }
-                        .disabled(model.isBusy || model.preflight?.canInstall != true || needsNavi48Ack)
+                        .disabled(model.isBusy || !installReady || needsNavi48Ack)
 
                         Button {
                             model.runInstall(dryRun: false)
@@ -130,7 +139,7 @@ struct InstallView: View {
                             Label("Install / Upgrade Driver…", systemImage: "square.and.arrow.down")
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(model.isBusy || model.preflight?.canInstall != true || needsNavi48Ack)
+                        .disabled(model.isBusy || !installReady || needsNavi48Ack)
 
                         Spacer()
                     }
