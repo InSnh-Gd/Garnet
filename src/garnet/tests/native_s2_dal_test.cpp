@@ -1966,6 +1966,75 @@ static void b11_compute_power_async() {
                "wakeUnverified blocks compute_power_tick SMU traffic until S3 reset");
         smu_idle_dpm_stop(/*unclampGfxclk=*/false);
     }
+
+    SCEN("VCN active decode (videoReq + DF C-state disallow + DCLK0 floor) stays decoupled from COMPUTE GFXCLK boost") {
+        setup(/*dsEnabled=*/true);
+        SMUContext smu;
+        smu_idle_dpm_start(gDev, smu, /*dpmEnabled=*/true, /*idleClamp=*/false,
+                           busyCb, nullptr, busyCb, nullptr);
+        W.ppsmcSeen.clear();
+        W.ppsmcParams.clear();
+
+        // VCN powers up: DF C-state disallow, DCLK0 soft-min floor, VIDEO workload mask 0x09.
+        expect(smu_set_external_client_df_cstate_allow(gDev, false) == 0, "DF C-state disallow accepted");
+        expect(smu_set_soft_freq_range(gDev, PPCLK::DCLK_0, 1600u, 0u) == 0, "DCLK0 floor accepted");
+        expect(smu_set_workload_mask(gDev, 0x09u) == 0, "VIDEO workload mask 0x09 accepted");
+        expect(W.ppsmcSeen == std::vector<uint32_t>{
+                   PPSMC::SetExternalClientDfCstateAllow, PPSMC::SetSoftMinByFreq, PPSMC::SetWorkloadMask} &&
+               W.ppsmcParams == std::vector<uint32_t>{0u, (PPCLK::DCLK_0 << 16) | 1600u, 0x09u},
+               "VCN active emits only DF C-state disallow, DCLK0 floor, and 0x09 mask (never GFXCLK or COMPUTE)");
+
+        // Even a stray COMPUTE bit in videoReq cannot enable COMPUTE while compute-power is inactive.
+        W.ppsmcSeen.clear();
+        W.ppsmcParams.clear();
+        expect(smu_set_workload_mask(gDev, 0x29u) == 0, "videoReq with stray COMPUTE bit stripped");
+        ComputePowerSnapshot snap {};
+        compute_power_snapshot(&snap);
+        expect(W.ppsmcSeen == std::vector<uint32_t>{PPSMC::SetWorkloadMask} &&
+               W.ppsmcParams == std::vector<uint32_t>{0x09u} &&
+               snap.active == 0u && snap.workloadApplied == 0x09u &&
+               snap.dsState == static_cast<uint32_t>(rdna4cpw::DsState::Enabled),
+               "videoReq strips COMPUTE bit (0x20) and keeps DS_GFXCLK enabled");
+
+        // Sustained 4K60 decode: continuous WindowServer ringBusy + VCN detile copies (filtered out)
+        // followed by sporadic completed UI redraws (gBusy=false).
+        W.ppsmcSeen.clear();
+        W.ppsmcParams.clear();
+        uint64_t t = gNowNs + 250000000ull;
+        gBusy = true;
+        for (int i = 0; i < 8; ++i) {
+            gNowNs = t;
+            if (rdna4cpw::should_note_compute_submit(RDNA4N_HW_IP_COMPUTE, false, /*videoSession=*/true)) {
+                compute_power_note_kcq_submit(/*directCompute=*/true);
+            }
+            if (rdna4cpw::should_note_compute_submit(RDNA4N_HW_IP_VCN_UNIFIED, false, /*videoSession=*/true)) {
+                compute_power_note_kcq_submit(/*directCompute=*/true);
+            }
+            t += 250000000ull;
+            compute_power_tick(t);
+        }
+        gBusy = false;
+        for (int i = 0; i < 6; ++i) {
+            gNowNs = t;
+            compute_power_note_kcq_submit(/*directCompute=*/false);
+            t += 250000000ull;
+            compute_power_tick(t);
+        }
+        compute_power_snapshot(&snap);
+        expect(W.ppsmcSeen.empty() && snap.active == 0u && snap.workloadApplied == 0x09u &&
+               snap.dsState == static_cast<uint32_t>(rdna4cpw::DsState::Enabled),
+               "4K60 VCN playback + WindowServer presentation never boosts to COMPUTE or suppresses DS_GFXCLK");
+
+        // VCN power-down cleanly restores DEFAULT 0x01, DCLK0=0, and DF C-state allow=1.
+        expect(smu_set_workload_mask(gDev, 0x01u) == 0, "restore DEFAULT 0x01");
+        expect(smu_set_soft_freq_range(gDev, PPCLK::DCLK_0, 0u, 0u) == 0, "release DCLK0 floor");
+        expect(smu_set_external_client_df_cstate_allow(gDev, true) == 0, "restore DF C-state allow=1");
+        expect(W.ppsmcSeen == std::vector<uint32_t>{
+                   PPSMC::SetWorkloadMask, PPSMC::SetSoftMinByFreq, PPSMC::SetExternalClientDfCstateAllow} &&
+               W.ppsmcParams == std::vector<uint32_t>{0x01u, (PPCLK::DCLK_0 << 16) | 0u, 1u},
+               "VCN power-down restores DEFAULT mask, releases DCLK0, and re-enables DF C-state");
+        smu_idle_dpm_stop(/*unclampGfxclk=*/false);
+    }
 }
 
 int main(int argc, char **argv) {

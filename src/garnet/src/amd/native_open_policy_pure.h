@@ -69,11 +69,18 @@ constexpr uint32_t canonical_app_selector(uint32_t sel) {
          : sel;
 }
 inline bool video_helper_name(const char *name) {
+    if (!name) return false;
     return __builtin_strcmp(name, "VTDecoderXPCSer") == 0 ||
            __builtin_strcmp(name, "VTDecoderXPCServ") == 0 ||
+           __builtin_strcmp(name, "VTDecoderXPCService") == 0 ||
+           __builtin_strcmp(name, "VTDecoderXPCServiceZonto") == 0 ||
            __builtin_strcmp(name, "VTEncoderXPCSer") == 0 ||
            __builtin_strcmp(name, "VTEncoderXPCServ") == 0 ||
-           __builtin_strcmp(name, "GarnetVideoDec") == 0;
+           __builtin_strcmp(name, "VTEncoderXPCService") == 0 ||
+           __builtin_strcmp(name, "VTEncoderXPCServiceZonto") == 0 ||
+           __builtin_strcmp(name, "GarnetVideoDec") == 0 ||
+           __builtin_strcmp(name, "GarnetVideoDecoder") == 0 ||
+           __builtin_strcmp(name, "replayd") == 0;
 }
 constexpr bool selector_allowed_for_app(uint32_t sel, bool videoHelper = false) {
     return sel == (uint32_t)RDNA4N_SEL_HELLO || sel == (uint32_t)RDNA4N_SEL_QUERYINFO ||

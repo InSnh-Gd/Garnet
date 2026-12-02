@@ -102,6 +102,18 @@ static void test_boot_arg() {
     check("boot-arg absent => default ON", enabled_by_boot_arg(false, 0u));
     check("boot-arg =1 => ON", enabled_by_boot_arg(true, 1u));
     check("boot-arg =0 => kill-switch OFF", !enabled_by_boot_arg(true, 0u));
+
+    // VT/replayd MACF allowance defaults ON unless garnet-webkitgpu=0 or garnet-gva=0 disables it.
+    check("vt/replayd MACF default ON when both boot-args absent",
+          vt_xpc_mmap_boot_enabled(false, 0u, false, 0u));
+    check("vt/replayd MACF ON when garnet-gva=1",
+          vt_xpc_mmap_boot_enabled(false, 0u, true, 1u));
+    check("vt/replayd MACF OFF when garnet-gva=0",
+          !vt_xpc_mmap_boot_enabled(false, 0u, true, 0u));
+    check("vt/replayd MACF OFF when garnet-webkitgpu=0 (even with garnet-gva=1)",
+          !vt_xpc_mmap_boot_enabled(true, 0u, true, 1u));
+    check("vt/replayd MACF OFF when garnet-webkitgpu=0 and garnet-gva absent",
+          !vt_xpc_mmap_boot_enabled(true, 0u, false, 0u));
 }
 
 static void test_macho_and_dual_anchor_slide() {
@@ -270,6 +282,8 @@ static void test_runtime_policy() {
     const char *goodRadv  = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib";
     const char *goodXlate = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnetxlate.dylib";
     const char *goodFx    = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnetfx.dylib";
+    const char *goodVaGva = "/Library/GPUBundles/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver";
+    const char *dupVaRadv = "/Library/GPUBundles/GarnetVADriver.bundle/Contents/Resources/libvulkan_radeon.dylib";
 
     // Positive cases: exact installed binaries, root-owned (uid 0), non-group/world-writable (0755)
     check("WebKit.GPU + GarnetMetal + root/0755 => ALLOW",
@@ -283,13 +297,62 @@ static void test_runtime_policy() {
     check("WebKit.GPU + libgarnetfx.dylib + root/0755 => ALLOW",
           should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", true, false, goodFx, true, 0u, 0755u, false));
 
-    // VTDecoderXPCService gated by runtime S_vt_xpc_mmap switch (default OFF)
-    check("VTDecoderXPCService refused when S_vt_xpc_mmap == OFF",
-          !should_allow_webkit_mmap(1, true, 0x5, "VTDecoderXPCService", true, false, goodVt, true, 0u, 0755u, false));
-    check("VTDecoderXPCService allowed when S_vt_xpc_mmap == ON",
-          should_allow_webkit_mmap(1, true, 0x5, "VTDecoderXPCService", true, false, goodVt, true, 0u, 0755u, true));
-    check("VTDecoderXPCService exact match only (prefix spoof refused)",
-          !should_allow_webkit_mmap(1, true, 0x5, "VTDecoderXPCServiceEvil", true, false, goodVt, true, 0u, 0755u, true));
+    // Video XPC helpers and replayd: canonical and 15/16-char BSD p_comm forms, gated by vtXpcEnabled
+    const char *const kAllowedVideoProcs[] = {
+        "VTDecoderXPCService",
+        "VTDecoderXPCServiceZonto",
+        "VTDecoderXPCSer",
+        "VTDecoderXPCServ",
+        "VTEncoderXPCService",
+        "VTEncoderXPCServiceZonto",
+        "VTEncoderXPCSer",
+        "VTEncoderXPCServ",
+        "replayd",
+    };
+    for (const char *proc : kAllowedVideoProcs) {
+        check("video proc refused when garnet-gva MACF switch OFF",
+              !should_allow_webkit_mmap(1, true, 0x5, proc, true, false, goodVaGva, true, 0u, 0755u, false));
+        check("video proc + GarnetVADriver + root/0755 allowed when ON",
+              should_allow_webkit_mmap(1, true, 0x5, proc, true, false, goodVaGva, true, 0u, 0755u, true));
+        check("video proc + shared GarnetMetal RADV allowed when ON",
+              should_allow_webkit_mmap(1, true, 0x5, proc, true, false, goodRadv, true, 0u, 0755u, true));
+        check("video proc + libgarnetvt.dylib allowed when ON",
+              should_allow_webkit_mmap(1, true, 0x5, proc, true, false, goodVt, true, 0u, 0755u, true));
+        check("video proc + GarnetMetal allowed when ON",
+              should_allow_webkit_mmap(1, true, 0x5, proc, true, false, goodMetal, true, 0u, 0755u, true));
+    }
+
+    // No duplicate RADV binary inside GarnetVADriver.bundle; must share GarnetMetal.bundle RADV.
+    check("duplicate GarnetVADriver libvulkan_radeon.dylib refused",
+          !should_allow_webkit_mmap(1, true, 0x5, "VTDecoderXPCService", true, false, dupVaRadv, true, 0u, 0755u, true));
+
+    // Writable or non-root GarnetVADriver refused even for allowed video helper
+    check("GarnetVADriver non-root (uid=501) refused",
+          !should_allow_webkit_mmap(1, true, 0x5, "VTDecoderXPCService", true, false, goodVaGva, true, 501u, 0755u, true));
+    check("GarnetVADriver group-writable (0775) refused",
+          !should_allow_webkit_mmap(1, true, 0x5, "VTEncoderXPCService", true, false, goodVaGva, true, 0u, 0775u, true));
+    check("GarnetVADriver world-writable (0757) refused",
+          !should_allow_webkit_mmap(1, true, 0x5, "replayd", true, false, goodVaGva, true, 0u, 0757u, true));
+
+    // Exact process matching only: reject truncations below 15 chars, prefix spoofs, and unrelated processes
+    const char *const kRejectedProcs[] = {
+        "VTDecoderXPCSe",
+        "VTDecoderXPCSer2",
+        "VTDecoderXPCServiceEvil",
+        "VTEncoderXPCSe",
+        "VTEncoderXPCSer2",
+        "VTEncoderXPCServiceEvil",
+        "replay",
+        "replayd2",
+        "replaydEvil",
+        "mediaanalysisd",
+        "com.apple.Safari",
+        "",
+    };
+    for (const char *proc : kRejectedProcs) {
+        check("untrusted/spoofed proc refused even when ON",
+              !should_allow_webkit_mmap(1, true, 0x5, proc, true, false, goodVaGva, true, 0u, 0755u, true));
+    }
     check("VTDecoderXPCService still rejects non-allowlisted bundle file when ON",
           !should_allow_webkit_mmap(1, true, 0x5, "VTDecoderXPCService", true, false,
                                     "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/other.dylib",

@@ -1,5 +1,6 @@
 #include "amd/garnet_power_policy_pure.h"
 #include "amd/garnet_compute_power_pure.h"
+#include "amd/garnet_vcn_control_pure.h"
 #include "GarnetUserClientABI.h"
 
 static_assert(kRDNA4SelComputeTelemetry == 19, "compute telemetry selector is 19");
@@ -479,21 +480,27 @@ int main() {
 	// SMU COMPUTE workload (0x20) + DS_GFXCLK guard state machine.
 	{
 		using namespace rdna4cpw;
-		constexpr auto no_vr_bit_ever = []() constexpr -> bool {
-			constexpr uint32_t reqs[] = {0u, 0x01u, 0x08u, 0x09u, 0x10u, 0x11u, 0x19u, 0xFFFFFFFFu};
+		constexpr auto no_vr_or_stray_compute = []() constexpr -> bool {
+			constexpr uint32_t reqs[] = {0u, 0x01u, 0x08u, 0x09u, 0x10u, 0x11u, 0x19u, 0x20u, 0x29u, 0x30u, 0xFFFFFFFFu};
 			for (uint32_t r : reqs) {
-				if ((compose(r, false) & 0x10u) != 0u) return false;
-				if ((compose(r, true) & 0x10u) != 0u) return false;
+				const uint32_t idle = compose(r, false);
+				const uint32_t comp = compose(r, true);
+				if ((idle & kWorkloadVr) != 0u || (comp & kWorkloadVr) != 0u) return false;
+				if ((idle & kWorkloadCompute) != 0u) return false;
+				if (idle == 0u || (comp & kWorkloadCompute) == 0u) return false;
 			}
 			return true;
 		};
-		static_assert(no_vr_bit_ever(), "compose() must never set bit 4 (VR = 0x10)");
+		static_assert(no_vr_or_stray_compute(),
+		              "compose() must never set VR (0x10), never leak COMPUTE (0x20) when inactive, and never emit 0");
 		static_assert(compose(0u, false) == 0x01u, "default idle mask is 0x01");
 		static_assert(compose(0u, true) == 0x21u, "default compute mask is 0x21");
 		static_assert(compose(0x01u, false) == 0x01u, "explicit default idle mask is 0x01");
 		static_assert(compose(0x01u, true) == 0x21u, "explicit default compute mask is 0x21");
 		static_assert(compose(0x09u, false) == 0x09u, "video idle mask is 0x09");
 		static_assert(compose(0x09u, true) == 0x29u, "video + compute mask is 0x29");
+		static_assert(compose(0x29u, false) == 0x09u, "video request cannot leak COMPUTE bit when inactive");
+		static_assert(compose(0x30u, false) == 0x01u, "VR+COMPUTE-only request falls back to DEFAULT when inactive");
 
 		// Lease expiry boundary (kLeaseNs = 5 s: kLeaseNs - 1 active, kLeaseNs expired) and force modes.
 		static_assert(kLeaseNs == 5000000000ull, "compute-power anti-thrash lease is 5 s");
@@ -649,6 +656,90 @@ int main() {
 			sFail.ds = DsState::CtlFailed;
 			on_resume(sFail);
 			expect(sFail.dirty && sFail.ds == DsState::CtlFailed, "on_resume preserves CtlFailed");
+		}
+
+		// VCN active decode lifecycle stays decoupled from COMPUTE workload and DS_GFXCLK suppression.
+		{
+			constexpr uint32_t kIpGfx = 0u, kIpCompute = 1u, kIpVcn = 2u;
+			static_assert(should_note_compute_submit(kIpCompute, false, false),
+			              "non-video COMPUTE submit triggers compute power");
+			static_assert(should_note_compute_submit(kIpCompute, true, false),
+			              "WindowServer COMPUTE submit triggers compute power");
+			static_assert(should_note_compute_submit(kIpGfx, false, false),
+			              "non-video app GFX submit feeds sustained-GFX compute gate");
+			static_assert(!should_note_compute_submit(kIpGfx, true, false),
+			              "WindowServer GFX composition never feeds compute gate");
+			static_assert(!should_note_compute_submit(kIpVcn, false, false),
+			              "VCN submit never triggers compute power");
+			static_assert(!should_note_compute_submit(kIpVcn, false, true),
+			              "active VCN session VCN submit never triggers compute power");
+			static_assert(!should_note_compute_submit(kIpCompute, false, true),
+			              "VCN session detile COMPUTE copy stays decoupled from COMPUTE GFXCLK boost");
+			static_assert(!should_note_compute_submit(kIpGfx, false, true),
+			              "VCN session GFX transfer stays decoupled from COMPUTE GFXCLK boost");
+
+			constexpr uint64_t kMs = 1000000ull;
+			State s {};
+			s.ds = DsState::Enabled;
+			garnet_vcn_perf_hint_state_t ph {};
+			garnet_vcn_perf_hint_init(&ph);
+			ph.queried_dclk0_mhz = 1600u;
+
+			// VCN powers up: disallow DF C-state, raise DCLK0 floor, request VIDEO workload mask.
+			const auto phUp = garnet_vcn_perf_hint_plan(&ph, /*anyActive=*/1, /*suspended=*/0, /*forceRestore=*/0);
+			expect(phUp.send_df_cstate == 1u && phUp.df_cstate_allow == 0u &&
+			       phUp.send_dclk0_min == 1u && phUp.dclk0_min_mhz == 1600u,
+			       "VCN active requests DF C-state disallow and DCLK0 floor");
+			garnet_vcn_perf_hint_commit(&ph, phUp, 1, 1);
+
+			s.videoReq = GARNET_SMU_WORKLOAD_VIDEO;
+			const Plan pVid = plan(s, want_active(s.mode, 1000ull * kMs, s.lastKcqNs, s.active, /*ringBusy=*/true));
+			expect(pVid.sendMask && pVid.mask == GARNET_SMU_WORKLOAD_VIDEO &&
+			       (pVid.mask & kWorkloadCompute) == 0u && pVid.ds == 0,
+			       "VCN active sets 0x09 without COMPUTE bit or DS_GFXCLK suppression");
+			commit(s, pVid, true, true);
+
+			// 1) Pure 4K60 VCN decode + continuous WindowServer presentation (ringBusy=true,
+			// 0 app-GFX submits since VCN and VCN-session detile blits are filtered out).
+			for (uint64_t tick = 1; tick <= 12; ++tick) {
+				const uint64_t now = (1000ull + tick * 250ull) * kMs;
+				observe_gfx(s, now, 0ull, 0u, /*ringBusy=*/true);
+				const bool want = want_active(s.mode, now, s.lastKcqNs, s.active, /*ringBusy=*/true);
+				const Plan p = plan(s, want);
+				expect(!want && !p.sendMask && p.ds == 0 &&
+				       s.applied == GARNET_SMU_WORKLOAD_VIDEO &&
+				       (s.applied & kWorkloadCompute) == 0u &&
+				       s.ds == DsState::Enabled,
+				       "active VCN decode with continuous WindowServer ringBusy never enters COMPUTE");
+			}
+
+			// 2) Sporadic player UI redraws (2 submits/window, short <1 ms frames -> ringBusy=false)
+			// during active 4K60 decode stay strictly in VIDEO 0x09 without COMPUTE boost.
+			for (uint64_t tick = 13; tick <= 20; ++tick) {
+				const uint64_t now = (1000ull + tick * 250ull) * kMs;
+				const uint32_t uiSubmits = (tick % 2u == 0u) ? 2u : 0u;
+				observe_gfx(s, now, uiSubmits ? now - 250ull * kMs : 0ull, uiSubmits, /*ringBusy=*/false);
+				const bool want = want_active(s.mode, now, s.lastKcqNs, s.active, /*ringBusy=*/false);
+				const Plan p = plan(s, want);
+				expect(!want && !p.sendMask && p.ds == 0 &&
+				       s.applied == GARNET_SMU_WORKLOAD_VIDEO &&
+				       (s.applied & kWorkloadCompute) == 0u &&
+				       s.ds == DsState::Enabled,
+				       "active VCN decode with sporadic UI redraws never enters COMPUTE or suppresses DS_GFXCLK");
+			}
+
+			// VCN power-down restores DCLK0=0, DF C-state allow=1, and DEFAULT workload mask 0x01.
+			const auto phDown = garnet_vcn_perf_hint_plan(&ph, /*anyActive=*/0, /*suspended=*/0, /*forceRestore=*/0);
+			expect(phDown.send_df_cstate == 1u && phDown.df_cstate_allow == 1u &&
+			       phDown.send_dclk0_min == 1u && phDown.dclk0_min_mhz == 0u,
+			       "VCN idle restores DF C-state allow=1 and releases DCLK0 floor");
+			garnet_vcn_perf_hint_commit(&ph, phDown, 1, 1);
+
+			s.videoReq = GARNET_SMU_WORKLOAD_DEFAULT;
+			const Plan pIdle = plan(s, want_active(s.mode, 7000ull * kMs, s.lastKcqNs, s.active, false));
+			expect(pIdle.sendMask && pIdle.mask == kWorkloadDefault && pIdle.ds == 0,
+			       "VCN idle restores DEFAULT 0x01 without touching DS_GFXCLK");
+			commit(s, pIdle, true, true);
 		}
 	}
 

@@ -274,15 +274,36 @@ static void m6_config_atomic_and_vhook() {
         expect_u("16 GiB SKU compositeMaxBuffer scales to 14 GiB", composite_max_buffer_bytes(15 * GiB, 14 * GiB), 14 * GiB);
         expect_u("32 GiB R9700 compositeMaxBuffer scales to 30 GiB", composite_max_buffer_bytes(31 * GiB, 30 * GiB), 30 * GiB);
     }
-    // (5) Opt-in AppleGVA IORegistry gate (default OFF, fails closed without VCN/VT or when hung)
+    // (5) AppleGVA IORegistry publication policy (default ON; garnet-gva=0 disables; fails closed without VCN/VT or when hung)
     {
         expect_u("GVA renderer ID matches AMD AppleGVA whitelist", kGvaRendererId, 0x01020000u);
         expect_u("GVA renderer sub-ID", kGvaRendererSubId, 3u);
-        expect(!gva_publish_enabled(false, 1u, true, false), "GVA keys withheld by default");
-        expect(!gva_publish_enabled(true, 0u, true, false), "GVA keys withheld when VCN submit mask is 0");
-        expect(!gva_publish_enabled(true, 1u, false, false), "GVA keys withheld when VT is disabled");
-        expect(!gva_publish_enabled(true, 1u, true, true), "GVA keys withheld when GPU is hung");
-        expect(gva_publish_enabled(true, 1u, true, false), "GVA keys published only when opted in and VCN+VT healthy");
+        expect(gva_boot_enabled(false, 0u), "garnet-gva absent defaults ON");
+        expect(gva_boot_enabled(true, 1u), "garnet-gva=1 remains accepted");
+        expect(!gva_boot_enabled(true, 0u), "garnet-gva=0 kill-switch disables AppleGVA keys");
+        expect(!gva_publish_enabled(gva_boot_enabled(true, 0u), 1u, true, false),
+               "GVA keys withheld when garnet-gva=0");
+        expect(!gva_publish_enabled(gva_boot_enabled(false, 0u), 0u, true, false),
+               "GVA keys withheld when VCN submit mask is 0");
+        expect(!gva_publish_enabled(gva_boot_enabled(false, 0u), 1u, false, false),
+               "GVA keys withheld when VT is disabled");
+        expect(!gva_publish_enabled(gva_boot_enabled(false, 0u), 1u, true, true),
+               "GVA keys withheld when GPU is hung");
+        expect(gva_publish_enabled(gva_boot_enabled(false, 0u), 1u, true, false),
+               "GVA keys published by default when VCN+VT healthy");
+        expect(gva_publish_enabled(gva_boot_enabled(true, 1u), 1u, true, false),
+               "GVA keys published with explicit garnet-gva=1 when VCN+VT healthy");
+        static_assert(sizeof(kGvaHevcDecodeProfiles) / sizeof(kGvaHevcDecodeProfiles[0]) == 3u &&
+                      kGvaHevcDecodeProfiles[0] == 1u && kGvaHevcDecodeProfiles[1] == 2u &&
+                      kGvaHevcDecodeProfiles[2] == 3u,
+                      "HEVC decode advertises Main, Main10, and MainStillPicture profiles");
+        static_assert(sizeof(kGvaHevcEncodeProfiles) / sizeof(kGvaHevcEncodeProfiles[0]) == 2u &&
+                      kGvaHevcEncodeProfiles[0] == 1u && kGvaHevcEncodeProfiles[1] == 2u,
+                      "HEVC encode advertises Main and Main10 profiles");
+        expect_u("HEVC max decode level (6.2)", kGvaHevcMaxDecodeLevel, 186u);
+        expect_u("HEVC max encode level (6.1)", kGvaHevcMaxEncodeLevel, 183u);
+        expect_u("GVA encode quality rating", kGvaEncodeQualityRating, 50u);
+        expect_u("GVA encode VTRating stays below libgarnetvt (1000)", kGvaEncodeVtRating, 350u);
     }
 }
 

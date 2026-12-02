@@ -24,6 +24,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include <kern/clock.h>
 #include <libkern/OSAtomic.h>
+#include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
@@ -83,6 +84,65 @@ void ensure_lock() {
 	if (l && !OSCompareAndSwapPtr(nullptr, l, &gLock)) IOLockFree(l);
 }
 
+OSDictionary *build_hevc_caps_dict(const uint32_t *profiles, uint32_t count,
+                                   const char *levelKey, uint32_t maxLevel,
+                                   bool includeRatings) {
+	OSDictionary *caps = OSDictionary::withCapacity(includeRatings ? 4 : 2);
+	OSDictionary *perProfile = OSDictionary::withCapacity(count);
+	OSArray *profileArr = OSArray::withCapacity(count);
+	bool ok = caps && perProfile && profileArr;
+	for (uint32_t i = 0; ok && i < count; ++i) {
+		char keyBuf[8];
+		snprintf(keyBuf, sizeof(keyBuf), "%u", profiles[i]);
+		OSDictionary *detail = OSDictionary::withCapacity(1);
+		OSNumber *lvl = OSNumber::withNumber((uint64_t)maxLevel, 32);
+		OSNumber *profNum = OSNumber::withNumber((uint64_t)profiles[i], 32);
+		ok = detail && lvl && profNum &&
+		     detail->setObject(levelKey, lvl) &&
+		     perProfile->setObject(keyBuf, detail) &&
+		     profileArr->setObject(profNum);
+		if (detail) detail->release();
+		if (lvl) lvl->release();
+		if (profNum) profNum->release();
+	}
+	if (ok) {
+		ok = caps->setObject("VTPerProfileDetails", perProfile) &&
+		     caps->setObject("VTSupportedProfileArray", profileArr);
+	}
+	if (ok && includeRatings) {
+		OSNumber *qual = OSNumber::withNumber((uint64_t)garnetmetal::kGvaEncodeQualityRating, 32);
+		OSNumber *rating = OSNumber::withNumber((uint64_t)garnetmetal::kGvaEncodeVtRating, 32);
+		ok = qual && rating &&
+		     caps->setObject("VTQualityRating", qual) &&
+		     caps->setObject("VTRating", rating);
+		if (qual) qual->release();
+		if (rating) rating->release();
+	}
+	if (perProfile) perProfile->release();
+	if (profileArr) profileArr->release();
+	if (!ok) {
+		if (caps) caps->release();
+		return nullptr;
+	}
+	return caps;
+}
+
+OSDictionary *build_h264_enc_caps_dict() {
+	OSDictionary *caps = OSDictionary::withCapacity(2);
+	OSNumber *qual = OSNumber::withNumber((uint64_t)garnetmetal::kGvaEncodeQualityRating, 32);
+	OSNumber *rating = OSNumber::withNumber((uint64_t)garnetmetal::kGvaEncodeVtRating, 32);
+	const bool ok = caps && qual && rating &&
+	                caps->setObject("VTQualityRating", qual) &&
+	                caps->setObject("VTRating", rating);
+	if (qual) qual->release();
+	if (rating) rating->release();
+	if (!ok) {
+		if (caps) caps->release();
+		return nullptr;
+	}
+	return caps;
+}
+
 bool publish_accel_properties(GarnetDriver *owner, IOService *accel) {
 	if (!owner || !accel) return false;
 	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, owner->getProvider());
@@ -128,33 +188,48 @@ bool publish_accel_properties(GarnetDriver *owner, IOService *accel) {
 	if (ready) ready->release();
 	if (memory) memory->release();
 	if (ok && ctx) {
-		uint32_t gvaArg = 0u;
-		const bool gvaOptIn = PE_parse_boot_argn("garnet-gva", &gvaArg, sizeof(gvaArg)) && gvaArg != 0u;
-		if (garnetmetal::gva_publish_enabled(gvaOptIn, amdgpu::vcn5::submit_mask(*ctx),
+		uint32_t gvaArg = 1u;
+		const bool gvaPresent = PE_parse_boot_argn("garnet-gva", &gvaArg, sizeof(gvaArg));
+		const bool gvaEnabled = garnetmetal::gva_boot_enabled(gvaPresent, gvaArg);
+		if (garnetmetal::gva_publish_enabled(gvaEnabled, amdgpu::vcn5::submit_mask(*ctx),
 		                                     amdgpu::vcn5::vt_enabled(), amdgpu::n1c_hung())) {
 			OSString *bundle = OSString::withCString("GarnetVADriver");
 			OSNumber *rendId = OSNumber::withNumber((uint64_t)garnetmetal::kGvaRendererId, 32);
 			OSNumber *rendSub = OSNumber::withNumber((uint64_t)garnetmetal::kGvaRendererSubId, 32);
 			OSString *codec = OSString::withCString("AMDVCN2");
 			OSString *hevcDec = OSString::withCString("1");
-			OSDictionary *hevcCaps = OSDictionary::withCapacity(1);
-			if (bundle && rendId && rendSub && codec && hevcDec && hevcCaps &&
+			OSDictionary *hevcDecCaps = build_hevc_caps_dict(
+			    garnetmetal::kGvaHevcDecodeProfiles, 3u, "VTMaxDecodeLevel",
+			    garnetmetal::kGvaHevcMaxDecodeLevel, false);
+			OSString *hevcEnc = OSString::withCString("1");
+			OSDictionary *hevcEncCaps = build_hevc_caps_dict(
+			    garnetmetal::kGvaHevcEncodeProfiles, 2u, "VTMaxEncodeLevel",
+			    garnetmetal::kGvaHevcMaxEncodeLevel, true);
+			OSDictionary *h264EncCaps = build_h264_enc_caps_dict();
+			if (bundle && rendId && rendSub && codec && hevcDec && hevcDecCaps &&
+			    hevcEnc && hevcEncCaps && h264EncCaps &&
 			    accel->setProperty("IODVDBundleName", bundle) &&
 			    accel->setProperty("IOVARendererID", rendId) &&
 			    accel->setProperty("IOVARendererSubID", rendSub) &&
 			    accel->setProperty("IOGVACodec", codec) &&
 			    accel->setProperty("IOGVAHEVCDecode", hevcDec) &&
-			    accel->setProperty("IOGVAHEVCDecodeCapabilities", hevcCaps)) {
-				MNLOG("pre_register: published optional AppleGVA keys (garnet-gva=1)");
+			    accel->setProperty("IOGVAHEVCDecodeCapabilities", hevcDecCaps) &&
+			    accel->setProperty("IOGVAHEVCEncode", hevcEnc) &&
+			    accel->setProperty("IOGVAHEVCEncodeCapabilities", hevcEncCaps) &&
+			    accel->setProperty("IOGVAH264EncodeCapabilities", h264EncCaps)) {
+				MNLOG("pre_register: published AppleGVA keys");
 			} else {
-				MNLOG("pre_register: optional AppleGVA property publish failed");
+				MNLOG("pre_register: AppleGVA property publish failed");
 			}
 			if (bundle) bundle->release();
 			if (rendId) rendId->release();
 			if (rendSub) rendSub->release();
 			if (codec) codec->release();
 			if (hevcDec) hevcDec->release();
-			if (hevcCaps) hevcCaps->release();
+			if (hevcDecCaps) hevcDecCaps->release();
+			if (hevcEnc) hevcEnc->release();
+			if (hevcEncCaps) hevcEncCaps->release();
+			if (h264EncCaps) h264EncCaps->release();
 		}
 	}
 	return ok;

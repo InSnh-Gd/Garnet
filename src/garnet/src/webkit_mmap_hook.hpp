@@ -24,7 +24,8 @@ void install(IOService *owner);
 // Safe to call unconditionally in stop().
 void uninstall();
 
-// Runtime switch for VTDecoderXPCService exact-binary executable mmap exemption (default OFF).
+// Runtime switch for VT XPC / replayd exact-binary executable mmap exemption
+// (defaults ON unless garnet-gva=0 or garnet-webkitgpu=0 disables it).
 void set_vt_xpc_mmap(bool enabled);
 bool vt_xpc_mmap_enabled();
 

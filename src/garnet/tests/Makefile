@@ -228,7 +228,7 @@ $(BUILD)/dcn41_vbl_irq_test: dcn41_vbl_irq_test.cpp $(SRC)/dcn/dcn41_vbl_irq_pur
 $(BUILD)/dcn41_dpms_test: dcn41_dpms_test.cpp $(SRC)/dcn/dcn41_dpms_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_ddc_pad_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) dcn41_dpms_test.cpp -o $@
 
-$(BUILD)/garnet_power_policy_test: garnet_power_policy_test.cpp $(SRC)/amd/garnet_power_policy_pure.h $(SRC)/amd/garnet_compute_power_pure.h | $(BUILD)
+$(BUILD)/garnet_power_policy_test: garnet_power_policy_test.cpp $(SRC)/amd/garnet_power_policy_pure.h $(SRC)/amd/garnet_compute_power_pure.h $(SRC)/amd/garnet_vcn_control_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) garnet_power_policy_test.cpp -o $@
 
 $(BUILD)/dcn41_det_test: dcn41_det_test.cpp $(SRC)/dcn/dcn41_det_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
@@ -415,7 +415,7 @@ $(BUILD)/native_rebar_test: native_rebar_test.cpp | $(BUILD)
 $(BUILD)/native_sdmaorder_test: native_sdmaorder_test.cpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
-$(BUILD)/native_metal_test: native_metal_test.cpp | $(BUILD)
+$(BUILD)/native_metal_test: native_metal_test.cpp $(SRC)/amd/native_metal_pure.h $(SRC)/amd/garnet_boot_default_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/pat_diag_test: pat_diag_test.cpp $(SRC)/amd/pat_diag_pure.h | $(BUILD)

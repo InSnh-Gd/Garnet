@@ -9,9 +9,10 @@
 //       a 14-byte absolute detour + executable trampoline.
 //    4. Enforces strict fail-closed Seatbelt exemption policy: only when
 //       Seatbelt already denied a VM_PROT_EXECUTE mmap from com.apple.WebKit*
-//       (or VTDecoderXPCService when runtime switch S_vt_xpc_mmap is ON)
-//       targeting an exact root-owned, non-group/world-writable installed
-//       binary under /Library/GPUBundles/GarnetMetal.bundle/ on an exec mount.
+//       (or VTDecoderXPCServ*/VTEncoderXPCServ*/replayd when enabled via
+//       garnet-gva / vcnctl) targeting an exact root-owned, non-group/world-
+//       writable installed binary under /Library/GPUBundles/{GarnetMetal,
+//       GarnetVADriver}.bundle/ on an exec mount.
 //
 #pragma once
 
@@ -70,6 +71,13 @@ inline const char *status_name(HookStatus s) {
 // Default ON; boot-arg garnet-webkitgpu=0 disables the hook cleanly.
 inline bool enabled_by_boot_arg(bool present, uint32_t value) {
     return !present || value != 0u;
+}
+
+// VT XPC / replayd MACF allowance defaults ON unless garnet-webkitgpu=0 or garnet-gva=0 disables it.
+inline bool vt_xpc_mmap_boot_enabled(bool webkitPresent, uint32_t webkitValue,
+                                     bool gvaPresent, uint32_t gvaValue) {
+    return enabled_by_boot_arg(webkitPresent, webkitValue) &&
+           (!gvaPresent || gvaValue != 0u);
 }
 
 inline bool is_kernel_text_addr(uint64_t addr) {
@@ -464,7 +472,22 @@ inline bool is_webkit_proc_name(const char *procName) {
 }
 
 inline bool is_vt_xpc_proc_name(const char *procName) {
-    return cstr_equals(procName, kVtXpcProcName);
+    if (!procName) return false;
+    static constexpr const char *kAllowedVideoProcs[] = {
+        "VTDecoderXPCService",
+        "VTDecoderXPCServiceZonto",
+        "VTDecoderXPCServ",
+        "VTDecoderXPCSer",
+        "VTEncoderXPCService",
+        "VTEncoderXPCServiceZonto",
+        "VTEncoderXPCServ",
+        "VTEncoderXPCSer",
+        "replayd",
+    };
+    for (const char *allowed : kAllowedVideoProcs) {
+        if (cstr_equals(procName, allowed)) return true;
+    }
+    return false;
 }
 
 inline bool is_allowed_mmap_proc(const char *procName, bool vtXpcEnabled) {
@@ -484,6 +507,7 @@ inline bool is_garnet_bundle_path(const char *path) {
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib",
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnetxlate.dylib",
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnetfx.dylib",
+        "/Library/GPUBundles/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver",
     };
     for (const char *allowed : kAllowedPaths) {
         if (cstr_equals(path, allowed)) return true;

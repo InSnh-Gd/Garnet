@@ -124,10 +124,21 @@ static void t3_selectors() {
     expect_u("T3: canonical alias 30 -> 3", canonical_app_selector(RDNA4N_SEL_BOCREATE_APP), RDNA4N_SEL_BOCREATE);
     expect_u("T3: canonical alias 31 -> 21", canonical_app_selector(RDNA4N_SEL_BO_IMPORT_HOST_APP), RDNA4N_SEL_BO_IMPORT_HOST);
     expect_u("T3: canonical alias 39 -> 27", canonical_app_selector(RDNA4N_SEL_BUFFER_COPY_APP), RDNA4N_SEL_BUFFER_COPY);
-    expect(video_helper_name("VTDecoderXPCSer") && video_helper_name("VTEncoderXPCSer") &&
-           video_helper_name("VTDecoderXPCServ") && video_helper_name("VTEncoderXPCServ") && video_helper_name("GarnetVideoDec") &&
-           !video_helper_name("VTDecoderXPCSe") && !video_helper_name("VTDecoderXPCSer2") && !video_helper_name("WindowServer"),
-           "T3: only exact video helper process names match");
+    expect(video_helper_name("VTDecoderXPCSer") && video_helper_name("VTDecoderXPCServ") &&
+           video_helper_name("VTDecoderXPCService") && video_helper_name("VTDecoderXPCServiceZonto") &&
+           video_helper_name("VTEncoderXPCSer") && video_helper_name("VTEncoderXPCServ") &&
+           video_helper_name("VTEncoderXPCService") && video_helper_name("VTEncoderXPCServiceZonto") &&
+           video_helper_name("GarnetVideoDec") && video_helper_name("GarnetVideoDecoder") &&
+           video_helper_name("replayd") &&
+           !video_helper_name(nullptr) && !video_helper_name("") &&
+           !video_helper_name("VTDecoderXPCSe") && !video_helper_name("VTDecoderXPCSer2") &&
+           !video_helper_name("VTDecoderXPCServiceEvil") &&
+           !video_helper_name("VTEncoderXPCSe") && !video_helper_name("VTEncoderXPCSer2") &&
+           !video_helper_name("VTEncoderXPCServiceEvil") &&
+           !video_helper_name("GarnetVideoDe") && !video_helper_name("GarnetVideoDec2") &&
+           !video_helper_name("replay") && !video_helper_name("replayd2") && !video_helper_name("replaydEvil") &&
+           !video_helper_name("WindowServer") && !video_helper_name("Safari"),
+           "T3: exact canonical and 15/16-char truncated video helper names (including replayd) match; others fail closed");
     expect(!selector_allowed_for_app(RDNA4N_SEL_READREGS), "T3: never ReadRegs");
     for (uint32_t sel = RDNA4N_SEL_SCAN_QUERY; sel <= RDNA4N_SEL_SCAN_RELEASE; sel++) expect(!selector_allowed_for_app(sel), "T3: never the scanout set 9..14");
     for (uint32_t sel = 15; sel <= 20; sel++) expect(!selector_allowed_for_app(sel), "T3: never DAL / mode trial / hold / release / nub publish / withdraw");

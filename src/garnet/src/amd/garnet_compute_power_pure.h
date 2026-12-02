@@ -89,6 +89,14 @@ inline void observe_gfx(State &s, uint64_t nowNs, uint64_t firstGfxNs,
 	s.gfxWinStartNs = sustained ? nowNs : 0ull;
 }
 
+// Exclude VCN-owning sessions from COMPUTE GFXCLK boost so per-frame NV12/P010
+// detile copies during video decode/encode do not pin GFXCLK to 3D/compute clocks.
+constexpr bool should_note_compute_submit(uint32_t ipType, bool wsSession, bool videoSession) {
+	if (videoSession) return false;
+	return ipType == 1u /* RDNA4N_HW_IP_COMPUTE */ ||
+	       (ipType == 0u /* RDNA4N_HW_IP_GFX */ && !wsSession);
+}
+
 // ringBusy only holds an already-active lease so stray WindowServer frames never enter COMPUTE.
 constexpr bool want_active(Mode m, uint64_t now, uint64_t lastKcq,
                            bool active, bool ringBusy) {
@@ -99,8 +107,8 @@ constexpr bool want_active(Mode m, uint64_t now, uint64_t lastKcq,
 }
 
 constexpr uint32_t compose(uint32_t videoReq, bool active) {
-	return ((videoReq ? videoReq : kWorkloadDefault) & ~kWorkloadVr) |
-	       (active ? kWorkloadCompute : 0u);
+	const uint32_t base = (videoReq ? videoReq : kWorkloadDefault) & ~(kWorkloadVr | kWorkloadCompute);
+	return (base ? base : kWorkloadDefault) | (active ? kWorkloadCompute : 0u);
 }
 
 struct Plan {

@@ -6,6 +6,7 @@
 #pragma once
 #include <stdint.h>
 #include "../GarnetMetalOps.h"
+#include "garnet_boot_default_pure.h"
 
 namespace garnetmetal {
 
@@ -147,12 +148,23 @@ constexpr uint64_t composite_max_buffer_bytes(uint64_t largestPool, uint64_t app
     return capped > single ? capped : single;
 }
 
-// Optional AppleGVA IORegistry advertisement (garnet-gva=1, default OFF).
-// Published only when explicitly opted in, VCN 5.0 is usable, VT is enabled, and GPU is healthy.
+// AppleGVA IORegistry advertisement: default ON unless garnet-gva=0 disables it
+// (garnet-gva=1 remains accepted). Published only when VCN 5.0 is usable, VT is enabled,
+// and the GPU is healthy.
 constexpr uint32_t kGvaRendererId = 0x01020000u;
 constexpr uint32_t kGvaRendererSubId = 3u;
-constexpr bool gva_publish_enabled(bool optIn, uint32_t vcnSubmitMask, bool vtEnabled, bool hungNow) {
-    return optIn && (vcnSubmitMask != 0u) && vtEnabled && !hungNow;
+// HEVC profile_idc (1=Main, 2=Main10, 3=MainStillPicture) and general_level_idc (30 * level).
+constexpr uint32_t kGvaHevcDecodeProfiles[3] = { 1u, 2u, 3u };
+constexpr uint32_t kGvaHevcEncodeProfiles[2] = { 1u, 2u };
+constexpr uint32_t kGvaHevcMaxDecodeLevel    = 186u; // Level 6.2
+constexpr uint32_t kGvaHevcMaxEncodeLevel    = 183u; // Level 6.1
+constexpr uint32_t kGvaEncodeQualityRating   = 50u;
+constexpr uint32_t kGvaEncodeVtRating        = 350u;
+constexpr bool gva_boot_enabled(bool present, uint32_t value) {
+    return garnetboot::on_unless_zero(present, value);
+}
+constexpr bool gva_publish_enabled(bool gvaEnabled, uint32_t vcnSubmitMask, bool vtEnabled, bool hungNow) {
+    return gvaEnabled && (vcnSubmitMask != 0u) && vtEnabled && !hungNow;
 }
 
 } // namespace garnetmetal

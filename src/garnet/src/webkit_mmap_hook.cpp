@@ -331,11 +331,16 @@ void install(IOService *owner) {
     uint32_t argVal = 1u;
     const bool present = PE_parse_boot_argn("garnet-webkitgpu", &argVal, sizeof(argVal)) != FALSE;
     if (!enabled_by_boot_arg(present, argVal)) {
+        __atomic_store_n(&gVtXpcMmapOn, 0u, __ATOMIC_RELEASE);
         gStatus = HookStatus::kDisabledByBootArg;
         amdgpu::rdna4_logf("Garnet: webkit-mmap: disabled by boot-arg garnet-webkitgpu=0\n");
         publish_telemetry(owner);
         return;
     }
+
+    uint32_t gvaVal = 1u;
+    const bool gvaPresent = PE_parse_boot_argn("garnet-gva", &gvaVal, sizeof(gvaVal)) != FALSE;
+    const bool vtMmapOn = vt_xpc_mmap_boot_enabled(present, argVal, gvaPresent, gvaVal);
 
     DiskSymbols disk {};
     const HookStatus symSt = read_disk_kernel_symbols(disk);
@@ -395,6 +400,7 @@ void install(IOService *owner) {
                             trampBytes, trampLen);
 
     // 2. Patch _mac_file_check_mmap entry atomically across CPUs.
+    __atomic_store_n(&gVtXpcMmapOn, vtMmapOn ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gUninstalling, 0u, __ATOMIC_RELEASE);
     patch_kernel_text_smp(static_cast<uintptr_t>(gTargets.macFileCheckMmap),
                           detourBytes, gPrologue.len);
@@ -402,16 +408,17 @@ void install(IOService *owner) {
     __atomic_store_n(&gInstalled, 1u, __ATOMIC_RELEASE);
     gStatus = HookStatus::kInstalled;
     amdgpu::rdna4_logf("Garnet: webkit-mmap: installed on _mac_file_check_mmap=%#llx "
-                       "(slide=%#llx, prologue=%zuB, smp_rendezvous=%u)\n",
+                       "(slide=%#llx, prologue=%zuB, smp_rendezvous=%u, vt_gva=%u)\n",
                        static_cast<unsigned long long>(gTargets.macFileCheckMmap),
                        static_cast<unsigned long long>(gTargets.slide),
-                       gPrologue.len, gMpRendezvous ? 1u : 0u);
+                       gPrologue.len, gMpRendezvous ? 1u : 0u, vtMmapOn ? 1u : 0u);
     publish_telemetry(owner);
 }
 
 void uninstall() {
     if (__atomic_load_n(&gInstalled, __ATOMIC_ACQUIRE) == 0u) return;
 
+    __atomic_store_n(&gVtXpcMmapOn, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gUninstalling, 1u, __ATOMIC_RELEASE);
     if (gTargets.macFileCheckMmap != 0ULL && gPrologue.len >= kMinDetourBytes) {
         patch_kernel_text_smp(static_cast<uintptr_t>(gTargets.macFileCheckMmap),
