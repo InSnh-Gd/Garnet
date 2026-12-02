@@ -96,6 +96,7 @@
 #include "garnet_rt_runtime.h"
 #include "garnet_sampler.h"
 #include "garnet_logstate.h"
+#include "garnet_dgc_pure.h"
 
 // ---- Metal private superclass forward declarations (non-fragile ABI, no ivars) ----
 @interface MTLIOAccelDevice : NSObject
@@ -654,6 +655,18 @@ typedef struct {
     BOOL storageImageReadWithoutFormat, storageImageWriteWithoutFormat, fragmentStoresAndAtomics, vertexStoresAndAtomics;
     BOOL a8UnormNative;   // VK_FORMAT_A8_UNORM_KHR supports color attachment + sampled + transfer on this RADV device
     uint32_t vkApiVersion, subgroupSize, minSubgroupSize, maxSubgroupSize;
+    BOOL dgcOn, dgcComputeIesOn;
+    uint32_t dgcMaxSequences, dgcMaxPipelines, dgcMaxTokens, dgcMaxStride, dgcMaxTokenOffset;
+#ifdef VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME
+    PFN_vkCreateIndirectCommandsLayoutEXT vkCreateIndirectCommandsLayoutEXT;
+    PFN_vkDestroyIndirectCommandsLayoutEXT vkDestroyIndirectCommandsLayoutEXT;
+    PFN_vkCreateIndirectExecutionSetEXT vkCreateIndirectExecutionSetEXT;
+    PFN_vkDestroyIndirectExecutionSetEXT vkDestroyIndirectExecutionSetEXT;
+    PFN_vkUpdateIndirectExecutionSetPipelineEXT vkUpdateIndirectExecutionSetPipelineEXT;
+    PFN_vkGetGeneratedCommandsMemoryRequirementsEXT vkGetGeneratedCommandsMemoryRequirementsEXT;
+    PFN_vkCmdPreprocessGeneratedCommandsEXT vkCmdPreprocessGeneratedCommandsEXT;
+    PFN_vkCmdExecuteGeneratedCommandsEXT vkCmdExecuteGeneratedCommandsEXT;
+#endif
 } RDNA4BackendState;
 typedef struct { rdna4t_hist spv, shm, gfx, cmp, imp, enc, gpu, wake, qlk, fgap, fgpu; rdna4t_pipe_fb_t gfxFb, cmpFb; } RDNA4T1State;
 typedef struct { BOOL on; BOOL auditSubmit; pthread_mutex_t mu; pthread_cond_t cond; rdna4p_pool p; BOOL reqOK; uint64_t lastTrim, lastSig; unsigned unchanged;

@@ -56,6 +56,53 @@ int main(void) {
     }
     rdna4s_free(&mod);
     free(words);
-    printf("ICB_SPV_TEST_PASS words=%zu bindings=8 local=64x1x1\n", nwords);
+
+    /* Validate Compute DGC compactor SPIR-V (7 SSBO bindings) */
+    words = NULL; nwords = 0;
+    assert(rdna4_icb_emit_compute_dgc_pack_spv(&words, &nwords) == 1);
+    assert(words != NULL && nwords > 100 && words[0] == 0x07230203u && words[1] == 0x00010500u);
+    assert(rdna4s_parse(words, nwords, &mod, why, sizeof why) == 0);
+    assert(mod.has_ep && mod.ep_model == 5);
+    assert(rdna4s_reflect(&mod, 0, &refl) == 0);
+    for (uint32_t b = 0; b < 7; b++) {
+        assert(refl.bind[0][b].used == 1);
+        assert(refl.bind[0][b].type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        assert(refl.bind[0][b].count == 1);
+    }
+    if (getenv("RDNA4_DUMP_DGC_SPV_DIR")) {
+        char path[512];
+        snprintf(path, sizeof path, "%s/compute_dgc_pack.spv", getenv("RDNA4_DUMP_DGC_SPV_DIR"));
+        FILE *f = fopen(path, "wb"); assert(f != NULL);
+        assert(fwrite(words, sizeof(uint32_t), nwords, f) == nwords);
+        fclose(f);
+    }
+    size_t c_dgc_words = nwords;
+    rdna4s_free(&mod);
+    free(words);
+
+    /* Validate Render DGC compactor SPIR-V (8 SSBO bindings) */
+    words = NULL; nwords = 0;
+    assert(rdna4_icb_emit_render_dgc_pack_spv(&words, &nwords) == 1);
+    assert(words != NULL && nwords > 100 && words[0] == 0x07230203u && words[1] == 0x00010500u);
+    assert(rdna4s_parse(words, nwords, &mod, why, sizeof why) == 0);
+    assert(mod.has_ep && mod.ep_model == 5);
+    assert(rdna4s_reflect(&mod, 0, &refl) == 0);
+    for (uint32_t b = 0; b < 8; b++) {
+        assert(refl.bind[0][b].used == 1);
+        assert(refl.bind[0][b].type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        assert(refl.bind[0][b].count == 1);
+    }
+    if (getenv("RDNA4_DUMP_DGC_SPV_DIR")) {
+        char path[512];
+        snprintf(path, sizeof path, "%s/render_dgc_pack.spv", getenv("RDNA4_DUMP_DGC_SPV_DIR"));
+        FILE *f = fopen(path, "wb"); assert(f != NULL);
+        assert(fwrite(words, sizeof(uint32_t), nwords, f) == nwords);
+        fclose(f);
+    }
+    size_t r_dgc_words = nwords;
+    rdna4s_free(&mod);
+    free(words);
+
+    printf("ICB_SPV_TEST_PASS compute_dgc_words=%zu render_dgc_words=%zu local=64x1x1\n", c_dgc_words, r_dgc_words);
     return 0;
 }

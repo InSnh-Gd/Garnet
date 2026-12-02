@@ -1617,7 +1617,18 @@ GARNET_INTERNAL BOOL rdna4_icb_get_expander(VkDescriptorSetLayout *outDsl, VkPip
     return b;
 }
 
+- (NSUInteger)rdna4MaxCandidatePipelines {
+    if (_isCompute && RDNA4R.dgcComputeIesOn &&
+        !garnet_dgc_kill_switch_active(getenv("GARNET_NO_DGC"))) {
+        uint32_t cap = RDNA4R.dgcMaxPipelines < GARNET_DGC_MAX_IES_PIPELINES
+            ? RDNA4R.dgcMaxPipelines : GARNET_DGC_MAX_IES_PIPELINES;
+        if (cap > RDNA4_ICB_MAX_CANDIDATE_PIPELINES) return (NSUInteger)cap;
+    }
+    return (NSUInteger)RDNA4_ICB_MAX_CANDIDATE_PIPELINES;
+}
+
 - (BOOL)rdna4RegisterCandidatePipelineLocked:(id)pipeline {
+    NSUInteger maxCands = [self rdna4MaxCandidatePipelines];
     if (_isCompute) {
         if (![pipeline isKindOfClass:[RDNA4ComputePipelineState class]]) return NO;
         RDNA4ComputePipelineState *pso = (RDNA4ComputePipelineState *)pipeline;
@@ -1627,7 +1638,7 @@ GARNET_INTERNAL BOOL rdna4_icb_get_expander(VkDescriptorSetLayout *outDsl, VkPip
         for (id existing in _candidatePipelines) {
             if ([existing rdna4ICBToken] == tok) return YES;
         }
-        if (_candidatePipelines.count >= RDNA4_ICB_MAX_CANDIDATE_PIPELINES) return NO;
+        if (_candidatePipelines.count >= maxCands) return NO;
         [_candidatePipelines addObject:pso];
         return YES;
     }
@@ -1639,7 +1650,7 @@ GARNET_INTERNAL BOOL rdna4_icb_get_expander(VkDescriptorSetLayout *outDsl, VkPip
     for (id existing in _candidatePipelines) {
         if ([existing rdna4ICBToken] == tok) return YES;
     }
-    if (_candidatePipelines.count >= RDNA4_ICB_MAX_CANDIDATE_PIPELINES) return NO;
+    if (_candidatePipelines.count >= maxCands) return NO;
     [_candidatePipelines addObject:pso];
     return YES;
 }
@@ -2005,6 +2016,7 @@ GARNET_INTERNAL BOOL rdna4_icb_get_expander(VkDescriptorSetLayout *outDsl, VkPip
         if (second != first) pthread_mutex_lock(&second->_mu);
         NSMutableArray *merged = [destination->_candidatePipelines mutableCopy];
         BOOL candFit = YES;
+        NSUInteger dstMaxCands = [destination rdna4MaxCandidatePipelines];
         for (id cand in source->_candidatePipelines) {
             uint64_t tok = [cand rdna4ICBToken];
             BOOL seen = NO;
@@ -2012,7 +2024,7 @@ GARNET_INTERNAL BOOL rdna4_icb_get_expander(VkDescriptorSetLayout *outDsl, VkPip
                 if ([ex rdna4ICBToken] == tok) { seen = YES; break; }
             }
             if (!seen) {
-                if (merged.count >= RDNA4_ICB_MAX_CANDIDATE_PIPELINES) { candFit = NO; break; }
+                if (merged.count >= dstMaxCands) { candFit = NO; break; }
                 [merged addObject:cand];
             }
         }

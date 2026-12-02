@@ -2196,6 +2196,13 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         VkPhysicalDeviceMaintenance5FeaturesKHR maint5Feat = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR };
 #endif
+#ifdef VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME
+        BOOL hasDgc = NO;
+        VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT dgcFeat = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT };
+        VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT dgcProps = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_PROPERTIES_EXT };
+#endif
         const rdna4rtr_pipeline_mode_t traceMode =
             rdna4rtr_parse_pipeline_mode(rdna4_is_ws(), getenv("GARNET_RT_PIPELINE"));
         const BOOL requestTrace = (traceMode == RDNA4RTR_PIPELINE_FORCE);
@@ -2244,6 +2251,9 @@ static BOOL rdna4_radv_open_once(NSError **err) {
 #endif
 #ifdef VK_KHR_MAINTENANCE_5_EXTENSION_NAME
                 hasMaint5 |= !strcmp(ex[i].extensionName, VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+#endif
+#ifdef VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME
+                hasDgc |= !strcmp(ex[i].extensionName, VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME);
 #endif
                 if (probeMatrixExtensions) {
                     hasMatrix |= !strcmp(ex[i].extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
@@ -2295,6 +2305,9 @@ static BOOL rdna4_radv_open_once(NSError **err) {
 #ifdef VK_KHR_MAINTENANCE_5_EXTENSION_NAME
             if (hasMaint5) { maint5Feat.pNext = f2Next; f2Next = &maint5Feat; }
 #endif
+#ifdef VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME
+            if (hasDgc) { dgcFeat.pNext = f2Next; f2Next = &dgcFeat; }
+#endif
             VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = f2Next };
             if (vkGetPhysicalDeviceFeatures2) vkGetPhysicalDeviceFeatures2(RDNA4R.pd, &f2);
             RDNA4LOG("radv: framebuffer-fetch support: rasterization_order_attachment_access ext %d (color feature %d, depth %d, stencil %d); dynamic_rendering_local_read ext %d (feature %d); attachment_feedback_loop_layout ext %d; dynamic_rendering ext %d; classic render-pass input attachments: core 1.0",
@@ -2316,6 +2329,9 @@ static BOOL rdna4_radv_open_once(NSError **err) {
 #ifdef VK_KHR_MAINTENANCE_5_EXTENSION_NAME
             maint5Feat.pNext = NULL;
 #endif
+#ifdef VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME
+            dgcFeat.pNext = NULL;
+#endif
             if (vkGetPhysicalDeviceProperties2 && pp.apiVersion >= VK_API_VERSION_1_2) {
                 VkPhysicalDeviceSampleLocationsPropertiesEXT slp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT };
                 VkPhysicalDeviceDepthStencilResolveProperties dsr = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES };
@@ -2327,6 +2343,9 @@ static BOOL rdna4_radv_open_once(NSError **err) {
                 if (hasGpl) { gplProps.pNext = p2bNext; p2bNext = &gplProps; }
                 if (hasVertexDivisor) { vdivProps.pNext = p2bNext; p2bNext = &vdivProps; }
                 if (matrixFeat.cooperativeMatrix) { matrixProps.pNext = p2bNext; p2bNext = &matrixProps; }
+#ifdef VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME
+                if (hasDgc) { dgcProps.pNext = p2bNext; p2bNext = &dgcProps; }
+#endif
                 VkPhysicalDeviceProperties2 p2b = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = p2bNext };
                 vkGetPhysicalDeviceProperties2(RDNA4R.pd, &p2b);
                 meshProps.pNext = NULL;
@@ -2334,6 +2353,9 @@ static BOOL rdna4_radv_open_once(NSError **err) {
                 pushDescProps.pNext = NULL;
                 gplProps.pNext = NULL;
                 vdivProps.pNext = NULL;
+#ifdef VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME
+                dgcProps.pNext = NULL;
+#endif
                 if (hasPushDesc) RDNA4R.maxPushDesc = pushDescProps.maxPushDescriptors;
                 RDNA4R.depthResolveModes = dsr.supportedDepthResolveModes;
                 RDNA4R.stencilResolveModes = dsr.supportedStencilResolveModes;
@@ -2567,6 +2589,22 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             devExts[devExtCount++] = VK_KHR_MAINTENANCE_5_EXTENSION_NAME;
         }
 #endif
+        BOOL enableDgc = NO;
+#ifdef VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME
+        const int killDgc = garnet_dgc_kill_switch_active(getenv("GARNET_NO_DGC"));
+        const BOOL dgcPrereq = (enableMaint5 || pp.apiVersion >= VK_MAKE_API_VERSION(0, 1, 4, 0)) && enabled12.bufferDeviceAddress;
+        VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT enabledDgc = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT,
+            .deviceGeneratedCommands = (!killDgc && hasDgc && dgcPrereq && dgcFeat.deviceGeneratedCommands) ? VK_TRUE : VK_FALSE,
+            .dynamicGeneratedPipelineLayout = (!killDgc && hasDgc && dgcPrereq && dgcFeat.deviceGeneratedCommands &&
+                dgcFeat.dynamicGeneratedPipelineLayout) ? VK_TRUE : VK_FALSE };
+        if (enabledDgc.deviceGeneratedCommands) {
+            enableDgc = YES;
+            enabledDgc.pNext = enabled13.pNext;
+            enabled13.pNext = &enabledDgc;
+            devExts[devExtCount++] = VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME;
+        }
+#endif
         BOOL enableCalibratedTimestamps = (eligible14 & RDNA4G_VK14_METAL4) && hasCalibratedTimestamps;
         if (enableCalibratedTimestamps) devExts[devExtCount++] = VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
         struct {
@@ -2647,7 +2685,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         r = vkCreateDevice(RDNA4R.pd, &dci, NULL, &RDNA4R.dev);
         if ((fsr3Compute || enabled13.subgroupSizeControl || enabled13.synchronization2 || matrixCaps.count ||
              enabledTrace.rayTracingPipeline || enabledMlas.multiLevelAccelerationStructure ||
-             enableCalibratedTimestamps || enablePipeRobust || enableMaint5) &&
+             enableCalibratedTimestamps || enablePipeRobust || enableMaint5 || enableDgc) &&
             (r == VK_ERROR_FEATURE_NOT_PRESENT || r == VK_ERROR_EXTENSION_NOT_PRESENT)) {
             RDNA4LOG_WARN("radv: device rejected opt-in Vulkan features (%d); keeping the existing Metal paths", r);
             dci.enabledExtensionCount = baseExtensionCount;
@@ -2662,6 +2700,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             enableCalibratedTimestamps = NO;
             enablePipeRobust = NO;
             enableMaint5 = NO;
+            enableDgc = NO;
             fsr3Compute = NO;
             matrixCaps = (rdna4dc_matrix_caps){0};
             r = vkCreateDevice(RDNA4R.pd, &dci, NULL, &RDNA4R.dev);
@@ -2718,6 +2757,34 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             rdna4_vkGetBufferAddress = (PFN_vkGetBufferDeviceAddress)vkGetDeviceProcAddr(RDNA4R.dev, "vkGetBufferDeviceAddress");
             RDNA4R.bufferAddress = rdna4_vkGetBufferAddress != NULL;
         }
+#ifdef VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME
+        if (enableDgc && RDNA4R.bufferAddress && vkGetDeviceProcAddr) {
+            RDNA4R.vkCreateIndirectCommandsLayoutEXT = (PFN_vkCreateIndirectCommandsLayoutEXT)vkGetDeviceProcAddr(RDNA4R.dev, "vkCreateIndirectCommandsLayoutEXT");
+            RDNA4R.vkDestroyIndirectCommandsLayoutEXT = (PFN_vkDestroyIndirectCommandsLayoutEXT)vkGetDeviceProcAddr(RDNA4R.dev, "vkDestroyIndirectCommandsLayoutEXT");
+            RDNA4R.vkCreateIndirectExecutionSetEXT = (PFN_vkCreateIndirectExecutionSetEXT)vkGetDeviceProcAddr(RDNA4R.dev, "vkCreateIndirectExecutionSetEXT");
+            RDNA4R.vkDestroyIndirectExecutionSetEXT = (PFN_vkDestroyIndirectExecutionSetEXT)vkGetDeviceProcAddr(RDNA4R.dev, "vkDestroyIndirectExecutionSetEXT");
+            RDNA4R.vkUpdateIndirectExecutionSetPipelineEXT = (PFN_vkUpdateIndirectExecutionSetPipelineEXT)vkGetDeviceProcAddr(RDNA4R.dev, "vkUpdateIndirectExecutionSetPipelineEXT");
+            RDNA4R.vkGetGeneratedCommandsMemoryRequirementsEXT = (PFN_vkGetGeneratedCommandsMemoryRequirementsEXT)vkGetDeviceProcAddr(RDNA4R.dev, "vkGetGeneratedCommandsMemoryRequirementsEXT");
+            RDNA4R.vkCmdPreprocessGeneratedCommandsEXT = (PFN_vkCmdPreprocessGeneratedCommandsEXT)vkGetDeviceProcAddr(RDNA4R.dev, "vkCmdPreprocessGeneratedCommandsEXT");
+            RDNA4R.vkCmdExecuteGeneratedCommandsEXT = (PFN_vkCmdExecuteGeneratedCommandsEXT)vkGetDeviceProcAddr(RDNA4R.dev, "vkCmdExecuteGeneratedCommandsEXT");
+            BOOL dgcFns = RDNA4R.vkCreateIndirectCommandsLayoutEXT && RDNA4R.vkDestroyIndirectCommandsLayoutEXT &&
+                          RDNA4R.vkCreateIndirectExecutionSetEXT && RDNA4R.vkDestroyIndirectExecutionSetEXT &&
+                          RDNA4R.vkUpdateIndirectExecutionSetPipelineEXT && RDNA4R.vkGetGeneratedCommandsMemoryRequirementsEXT &&
+                          RDNA4R.vkCmdPreprocessGeneratedCommandsEXT && RDNA4R.vkCmdExecuteGeneratedCommandsEXT;
+            RDNA4R.dgcOn = (dgcFns && dgcProps.maxIndirectSequenceCount > 0u) ? YES : NO;
+            if (RDNA4R.dgcOn) {
+                RDNA4R.dgcMaxSequences = dgcProps.maxIndirectSequenceCount;
+                RDNA4R.dgcMaxPipelines = dgcProps.maxIndirectPipelineCount;
+                RDNA4R.dgcMaxTokens = dgcProps.maxIndirectCommandsTokenCount;
+                RDNA4R.dgcMaxStride = dgcProps.maxIndirectCommandsIndirectStride;
+                RDNA4R.dgcMaxTokenOffset = dgcProps.maxIndirectCommandsTokenOffset;
+                RDNA4R.dgcComputeIesOn = ((dgcProps.supportedIndirectCommandsShaderStagesPipelineBinding & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
+                                          dgcProps.maxIndirectPipelineCount > 0u) ? YES : NO;
+            }
+            RDNA4LOG("radv: VK_EXT_device_generated_commands %s (maxSeq=%u maxPipe=%u computeIES=%d)",
+                     RDNA4R.dgcOn ? "enabled" : "unavailable", RDNA4R.dgcMaxSequences, RDNA4R.dgcMaxPipelines, RDNA4R.dgcComputeIesOn ? 1 : 0);
+        }
+#endif
         if (enabledTrace.rayTracingPipeline && RDNA4R.bufferAddress && vkGetPhysicalDeviceProperties2) {
             RDNA4R.traceProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR;
             VkPhysicalDeviceProperties2 properties = {

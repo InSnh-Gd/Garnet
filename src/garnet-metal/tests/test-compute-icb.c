@@ -27,6 +27,8 @@
 #include "garnet_spvrefl.h"
 #endif
 #include "garnet_icb_abi.h"
+#include "garnet_icb_expand.h"
+#include "garnet_dgc_pure.h"
 
 /* -------------------------------------------------------------------------
  * 1. Exact 640-byte ABI parity with translator patch 0072
@@ -1225,10 +1227,242 @@ static void test_lavapipe_gpu_compute_icb(void) {
 }
 #endif /* RDNA4_TEST_LAVAPIPE */
 
+static void test_dgc_pure_planner(void) {
+    /* Kill-switch parsing */
+    assert(garnet_dgc_kill_switch_active(NULL) == 0);
+    assert(garnet_dgc_kill_switch_active("") == 0);
+    assert(garnet_dgc_kill_switch_active("0") == 0);
+    assert(garnet_dgc_kill_switch_active("1") == 1);
+    assert(garnet_dgc_kill_switch_active("true") == 1);
+
+    /* Compute DGC eligibility and raised 4096 IES pipeline cap */
+    garnet_dgc_compute_input_t cin = {
+        .dgc_on = 1,
+        .compute_ies_on = 1,
+        .kill_switch = 0,
+        .has_barrier = 0,
+        .dynamic_lds_bytes = 16384u,
+        .max_lds_bytes = 65536u,
+        .unique_pipelines = 1u,
+        .max_ies_pipelines = 4096u,
+        .max_sequences = 16384u,
+        .device_max_sequences = 1048576u,
+    };
+    assert(garnet_dgc_compute_eligible(&cin) == GARNET_DGC_ELIGIBLE);
+    assert(garnet_dgc_compute_eligible(NULL) == GARNET_DGC_REJECT_DISABLED);
+
+    /* Raised ceiling: 257..4096 eligible; 4097 rejected */
+    cin.unique_pipelines = 257u;
+    assert(garnet_dgc_compute_eligible(&cin) == GARNET_DGC_ELIGIBLE);
+    cin.unique_pipelines = 4096u;
+    assert(garnet_dgc_compute_eligible(&cin) == GARNET_DGC_ELIGIBLE);
+    cin.unique_pipelines = 4097u;
+    assert(garnet_dgc_compute_eligible(&cin) == GARNET_DGC_REJECT_PIPELINE_LIMIT);
+    /* Even if hardware reports >4096, enforce Garnet's 4096 cap */
+    cin.max_ies_pipelines = 8192u;
+    assert(garnet_dgc_compute_eligible(&cin) == GARNET_DGC_REJECT_PIPELINE_LIMIT);
+    /* Lower hardware cap respected */
+    cin.max_ies_pipelines = 512u;
+    cin.unique_pipelines = 513u;
+    assert(garnet_dgc_compute_eligible(&cin) == GARNET_DGC_REJECT_PIPELINE_LIMIT);
+    cin.unique_pipelines = 512u;
+    assert(garnet_dgc_compute_eligible(&cin) == GARNET_DGC_ELIGIBLE);
+    cin.unique_pipelines = 0u;
+    assert(garnet_dgc_compute_eligible(&cin) == GARNET_DGC_REJECT_PIPELINE_LIMIT);
+
+    /* Compute fallback gates */
+    cin.unique_pipelines = 16u;
+    cin.max_ies_pipelines = 4096u;
+    cin.kill_switch = 1;
+    assert(garnet_dgc_compute_eligible(&cin) == GARNET_DGC_REJECT_KILL_SWITCH);
+    cin.kill_switch = 0;
+    cin.dgc_on = 0;
+    assert(garnet_dgc_compute_eligible(&cin) == GARNET_DGC_REJECT_DISABLED);
+    cin.dgc_on = 1;
+    cin.compute_ies_on = 0;
+    assert(garnet_dgc_compute_eligible(&cin) == GARNET_DGC_REJECT_NO_COMPUTE_IES);
+    cin.compute_ies_on = 1;
+    cin.has_barrier = 1;
+    assert(garnet_dgc_compute_eligible(&cin) == GARNET_DGC_REJECT_BARRIER);
+    cin.has_barrier = 0;
+    cin.dynamic_lds_bytes = 65552u;
+    assert(garnet_dgc_compute_eligible(&cin) == GARNET_DGC_REJECT_LDS_LIMIT);
+    cin.max_lds_bytes = 0u;
+    cin.dynamic_lds_bytes = 16u;
+    assert(garnet_dgc_compute_eligible(&cin) == GARNET_DGC_REJECT_LDS_LIMIT);
+    cin.dynamic_lds_bytes = 0u;
+    assert(garnet_dgc_compute_eligible(&cin) == GARNET_DGC_ELIGIBLE);
+    cin.max_lds_bytes = 65536u;
+    cin.max_sequences = 1048577u;
+    assert(garnet_dgc_compute_eligible(&cin) == GARNET_DGC_REJECT_SEQUENCE_LIMIT);
+    cin.max_sequences = 0u;
+    assert(garnet_dgc_compute_eligible(&cin) == GARNET_DGC_REJECT_SEQUENCE_LIMIT);
+
+    /* Opaque unordered helper */
+    assert(garnet_dgc_render_is_opaque_unordered(0, 1, 1u, 0) == 1); /* Less */
+    assert(garnet_dgc_render_is_opaque_unordered(0, 1, 4u, 0) == 1); /* Greater (reverse-Z) */
+    assert(garnet_dgc_render_is_opaque_unordered(1, 1, 1u, 0) == 0); /* blended */
+    assert(garnet_dgc_render_is_opaque_unordered(0, 0, 1u, 0) == 0); /* depth write off */
+    assert(garnet_dgc_render_is_opaque_unordered(0, 1, 3u, 0) == 0); /* LessEqual coplanar order-dependent */
+    assert(garnet_dgc_render_is_opaque_unordered(0, 1, 7u, 0) == 0); /* Always */
+    assert(garnet_dgc_render_is_opaque_unordered(0, 1, 1u, 1) == 0); /* stencil write */
+
+    /* Render DGC eligibility & fallback gates */
+    garnet_dgc_render_input_t rin = {
+        .dgc_on = 1,
+        .kill_switch = 0,
+        .has_framebuffer_fetch = 0,
+        .has_tessellation = 0,
+        .inherit_pipeline_state = 1,
+        .unique_pipelines = 1u,
+        .bucket_count = 1u,
+        .all_opaque_unordered = 0,
+        .max_sequences = 4096u,
+        .device_max_sequences = 1048576u,
+    };
+    assert(garnet_dgc_render_eligible(&rin) == GARNET_DGC_ELIGIBLE);
+    assert(garnet_dgc_render_eligible(NULL) == GARNET_DGC_REJECT_DISABLED);
+
+    /* Explicit single PSO, single bucket (even blended) */
+    rin.inherit_pipeline_state = 0;
+    assert(garnet_dgc_render_eligible(&rin) == GARNET_DGC_ELIGIBLE);
+
+    /* Multi-bucket transparent (both multi-topology and multi-PSO) rejected */
+    rin.bucket_count = 5u;
+    assert(garnet_dgc_render_eligible(&rin) == GARNET_DGC_REJECT_ORDERED_MULTI_PSO);
+    rin.unique_pipelines = 4u;
+    assert(garnet_dgc_render_eligible(&rin) == GARNET_DGC_REJECT_ORDERED_MULTI_PSO);
+
+    /* Opaque unordered multi-PSO eligible */
+    rin.all_opaque_unordered = 1;
+    assert(garnet_dgc_render_eligible(&rin) == GARNET_DGC_ELIGIBLE);
+
+    /* Framebuffer fetch, tessellation, kill-switch, disabled, sequence limit */
+    rin.has_framebuffer_fetch = 1;
+    assert(garnet_dgc_render_eligible(&rin) == GARNET_DGC_REJECT_FRAMEBUFFER_FETCH);
+    rin.has_framebuffer_fetch = 0;
+    rin.has_tessellation = 1;
+    assert(garnet_dgc_render_eligible(&rin) == GARNET_DGC_REJECT_TESSELLATION);
+    rin.has_tessellation = 0;
+    rin.kill_switch = 1;
+    assert(garnet_dgc_render_eligible(&rin) == GARNET_DGC_REJECT_KILL_SWITCH);
+    rin.kill_switch = 0;
+    rin.dgc_on = 0;
+    assert(garnet_dgc_render_eligible(&rin) == GARNET_DGC_REJECT_DISABLED);
+    rin.dgc_on = 1;
+    rin.bucket_count = 0u;
+    assert(garnet_dgc_render_eligible(&rin) == GARNET_DGC_REJECT_UNSUPPORTED_CMD);
+    rin.bucket_count = 2u;
+    rin.max_sequences = 2000000u;
+    assert(garnet_dgc_render_eligible(&rin) == GARNET_DGC_REJECT_SEQUENCE_LIMIT);
+
+    /* Compute token stride/offset layout */
+    garnet_dgc_compute_layout_t cl = {0};
+    assert(garnet_dgc_plan_compute_layout(1, 8u, 128u, 2048u, 2047u, &cl) == 1);
+    assert(cl.token_count == 3u && cl.has_ies == 1 && cl.has_push_const == 1);
+    assert(cl.ies_offset == 0u && cl.push_const_offset == 8u && cl.push_const_size == 8u);
+    assert(cl.dispatch_offset == 16u && cl.stride == 32u);
+
+    assert(garnet_dgc_plan_compute_layout(1, 0u, 128u, 2048u, 2047u, &cl) == 1);
+    assert(cl.token_count == 2u && cl.has_ies == 1 && cl.has_push_const == 0);
+    assert(cl.ies_offset == 0u && cl.dispatch_offset == 4u && cl.stride == 16u);
+
+    assert(garnet_dgc_plan_compute_layout(0, 16u, 128u, 2048u, 2047u, &cl) == 1);
+    assert(cl.token_count == 2u && cl.has_ies == 0 && cl.has_push_const == 1);
+    assert(cl.push_const_offset == 0u && cl.dispatch_offset == 16u && cl.stride == 32u);
+
+    /* Invalid compute layouts rejected */
+    assert(garnet_dgc_plan_compute_layout(1, 6u, 128u, 2048u, 2047u, &cl) == 0);   /* unaligned push const */
+    assert(garnet_dgc_plan_compute_layout(1, 8u, 2u, 2048u, 2047u, &cl) == 0);     /* too few max tokens */
+    assert(garnet_dgc_plan_compute_layout(1, 8u, 128u, 24u, 2047u, &cl) == 0);     /* stride > max */
+    assert(garnet_dgc_plan_compute_layout(1, 8u, 128u, 2048u, 12u, &cl) == 0);     /* offset > max */
+
+    /* Render token stride/offset layout: Direct, Indexed (+IB), Mesh */
+    garnet_dgc_render_layout_t rl = {0};
+    assert(garnet_dgc_plan_render_layout(GARNET_DGC_DRAW_DIRECT, 0, 0u, 128u, 2048u, 2047u, &rl) == 1);
+    assert(rl.token_count == 1u && rl.draw_offset == 0u && rl.stride == 16u);
+
+    assert(garnet_dgc_plan_render_layout(GARNET_DGC_DRAW_DIRECT, 0, 24u, 128u, 2048u, 2047u, &rl) == 1);
+    assert(rl.token_count == 2u && rl.push_const_offset == 0u && rl.draw_offset == 24u && rl.stride == 40u);
+
+    assert(garnet_dgc_plan_render_layout(GARNET_DGC_DRAW_INDEXED, 1, 24u, 128u, 2048u, 2047u, &rl) == 1);
+    assert(rl.token_count == 3u && rl.has_push_const == 1 && rl.has_index_buffer == 1);
+    assert(rl.push_const_offset == 0u && rl.index_buffer_offset == 24u && rl.draw_offset == 40u && rl.stride == 64u);
+
+    assert(garnet_dgc_plan_render_layout(GARNET_DGC_DRAW_INDEXED, 1, 0u, 128u, 2048u, 2047u, &rl) == 1);
+    assert(rl.token_count == 2u && rl.index_buffer_offset == 0u && rl.draw_offset == 16u && rl.stride == 40u);
+
+    assert(garnet_dgc_plan_render_layout(GARNET_DGC_DRAW_MESH_TASKS, 0, 16u, 128u, 2048u, 2047u, &rl) == 1);
+    assert(rl.token_count == 2u && rl.push_const_offset == 0u && rl.draw_offset == 16u && rl.stride == 32u);
+
+    /* Invalid render layouts rejected */
+    assert(garnet_dgc_plan_render_layout(GARNET_DGC_DRAW_DIRECT, 1, 0u, 128u, 2048u, 2047u, &rl) == 0);
+    assert(garnet_dgc_plan_render_layout(GARNET_DGC_DRAW_MESH_TASKS, 1, 0u, 128u, 2048u, 2047u, &rl) == 0);
+    assert(garnet_dgc_plan_render_layout((garnet_dgc_render_draw_kind_t)99, 0, 0u, 128u, 2048u, 2047u, &rl) == 0);
+    assert(garnet_dgc_plan_render_layout(GARNET_DGC_DRAW_INDEXED, 1, 24u, 2u, 2048u, 2047u, &rl) == 0);
+
+    /* Sequence clamping, scratch sizing, stream buffer sizing, pipeline hash */
+    assert(garnet_dgc_clamp_sequences(100u, 1048576u) == 100u);
+    assert(garnet_dgc_clamp_sequences(2000000u, 1048576u) == 1048576u);
+    assert(garnet_dgc_clamp_sequences(0u, 1048576u) == 0u);
+    assert(garnet_dgc_clamp_sequences(100u, 0u) == 0u);
+
+    assert(garnet_dgc_preprocess_scratch_size(0u, 256u, 256u) == 0u);
+    assert(garnet_dgc_preprocess_scratch_size(100u, 256u, 64u) == 256u);
+    assert(garnet_dgc_preprocess_scratch_size(4097u, 4096u, 256u) == 8192u);
+    assert(garnet_dgc_preprocess_scratch_size(UINT64_MAX - 10u, 256u, 256u) == 0u);
+    assert(garnet_dgc_preprocess_scratch_size(100u, 300u, 256u) == 0u); /* non-pow2 */
+
+    assert(garnet_dgc_stream_buffer_size(16384u, 32u) == 524288ull);
+    assert(garnet_dgc_stream_buffer_size(0u, 32u) == 0ull);
+    assert(garnet_dgc_stream_buffer_size(UINT32_MAX, 0u) == 0ull);
+
+    const uint64_t p0[3] = { 0x1001ull, 0x2002ull, 0x3003ull };
+    const uint64_t p1[3] = { 0x1001ull, 0x3003ull, 0x2002ull };
+    const uint64_t p2[2] = { 0x1001ull, 0x2002ull };
+    uint64_t h0 = garnet_dgc_pipeline_set_hash(p0, 3u);
+    assert(h0 == garnet_dgc_pipeline_set_hash(p0, 3u));
+    assert(h0 != garnet_dgc_pipeline_set_hash(p1, 3u));
+    assert(h0 != garnet_dgc_pipeline_set_hash(p2, 2u));
+
+    /* Verify Compute & Render DGC compactor SPIR-V emitters */
+    uint32_t *w_c = NULL, *w_r = NULL;
+    size_t n_c = 0u, n_r = 0u;
+    assert(rdna4_icb_emit_compute_dgc_pack_spv(&w_c, &n_c) == 1);
+    assert(w_c != NULL && n_c > 100u && w_c[0] == 0x07230203u && w_c[1] == 0x00010500u);
+    assert(rdna4_icb_emit_render_dgc_pack_spv(&w_r, &n_r) == 1);
+    assert(w_r != NULL && n_r > 100u && w_r[0] == 0x07230203u && w_r[1] == 0x00010500u);
+#ifdef RDNA4_TEST_HAS_VULKAN_H
+    {
+        RDNA4sMod mod;
+        RDNA4sRefl refl;
+        char why[256] = "";
+        assert(rdna4s_parse(w_c, n_c, &mod, why, sizeof why) == 0);
+        assert(mod.has_ep && mod.ep_model == 5);
+        assert(rdna4s_reflect(&mod, 0, &refl) == 0);
+        for (uint32_t b = 0; b < 7u; b++) {
+            assert(refl.bind[0][b].used == 1 && refl.bind[0][b].type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        }
+        rdna4s_free(&mod);
+
+        assert(rdna4s_parse(w_r, n_r, &mod, why, sizeof why) == 0);
+        assert(mod.has_ep && mod.ep_model == 5);
+        assert(rdna4s_reflect(&mod, 0, &refl) == 0);
+        for (uint32_t b = 0; b < 8u; b++) {
+            assert(refl.bind[0][b].used == 1 && refl.bind[0][b].type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        }
+        rdna4s_free(&mod);
+    }
+#endif
+    free(w_c);
+    free(w_r);
+}
+
 int main(void) {
     test_command_types_and_validators();
     test_compute_slot_mutators();
     test_compute_expand_spv();
+    test_dgc_pure_planner();
 #ifdef RDNA4_TEST_HAS_VULKAN_H
     test_compute_indirect_spv_transform();
 #endif

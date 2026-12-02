@@ -136,6 +136,7 @@ $(BUILD)/test-metal4-pool-vulkan $(BUILD)/test-rt-sbt-vulkan: LDFLAGS += -lvulka
 $(BUILD)/test-metal4-pool-vulkan: ../garnet_mtl4_pool.h ../garnet_mtl4_pure.h ../garnet_mtl4_counter.h
 $(BUILD)/test-rt-sbt-vulkan: ../garnet_rt_sbt.h ../garnet_rt_triangle_pipeline.h ../garnet_rt_triangle_spv.h
 $(BUILD)/test-mtl4-ml: ../garnet_mtl4_ml_pure.h ../garnet_mtl4_pure.h ../garnet_tensor_pure.h
+$(BUILD)/test-compute-icb: ../garnet_icb_abi.h ../garnet_icb_expand.h ../garnet_dgc_pure.h
 $(BUILD)/test-mtl4-tensor: ../garnet_tensor_pure.h
 $(BUILD)/test-logstate: ../garnet_logstate_pure.h ../garnet_xlate_v4_bind.h
 $(BUILD)/test-tensor-matrix-pure: ../garnet_tensor_matrix_pure.h ../garnet_devcaps.h
