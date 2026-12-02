@@ -970,8 +970,8 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
             if (!rdna4_rt_parse_meta(metaDict, &_rtV, err)) return nil;
             if (hasFrag && !rdna4_rt_parse_meta(metaDict, &_rtF, err)) return nil;
         } else {
-            rdna4rtr_refl_init(&_rtV);
-            rdna4rtr_refl_init(&_rtF);
+            memset(&_rtV, 0, sizeof(_rtV));
+            memset(&_rtF, 0, sizeof(_rtF));
         }
         BOOL hasVftMeta = (_vftV.present || _vftF.present || _vftV.table_count > 0u || _vftF.table_count > 0u) ? YES : NO;
         BOOL hasRenderRT = (rdna4rtr_refl_uses_raytracing(&_rtV) || rdna4rtr_refl_uses_raytracing(&_rtF)) ? YES : NO;
