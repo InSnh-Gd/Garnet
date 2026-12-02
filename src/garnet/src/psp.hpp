@@ -10,11 +10,20 @@
 namespace rdna4 {
 
 struct HwAccess {
-    virtual ~HwAccess() = default;
-    virtual uint32_t regReadIp(uint16_t hwId, uint8_t instance, uint8_t seg, uint32_t reg) = 0;
-    virtual bool     regWriteIp(uint16_t hwId, uint8_t instance, uint8_t seg, uint32_t reg, uint32_t val) = 0;
-    virtual bool     vramWrite(uint64_t vramOffset, const void *src, size_t len) = 0;
-    virtual bool     vramMemset(uint64_t vramOffset, uint8_t val, size_t len) = 0;
+    /* Non-virtual dtor + default methods avoid __ZdlPv / ___cxa_pure_virtual in XNU kexts. */
+    ~HwAccess() = default;
+    virtual uint32_t regReadIp(uint16_t hwId, uint8_t instance, uint8_t seg, uint32_t reg) {
+        (void)hwId; (void)instance; (void)seg; (void)reg; return 0u;
+    }
+    virtual bool     regWriteIp(uint16_t hwId, uint8_t instance, uint8_t seg, uint32_t reg, uint32_t val) {
+        (void)hwId; (void)instance; (void)seg; (void)reg; (void)val; return false;
+    }
+    virtual bool     vramWrite(uint64_t vramOffset, const void *src, size_t len) {
+        (void)vramOffset; (void)src; (void)len; return false;
+    }
+    virtual bool     vramMemset(uint64_t vramOffset, uint8_t val, size_t len) {
+        (void)vramOffset; (void)val; (void)len; return false;
+    }
     virtual void     delayUs(uint32_t us) { (void)us; }
     virtual void     log(const char *fmt, ...) { (void)fmt; }
 };

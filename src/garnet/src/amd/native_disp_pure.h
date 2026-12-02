@@ -84,14 +84,32 @@ constexpr bool native_exempt(bool latchOn, uint32_t action, uint64_t arg) {
 
 constexpr bool ws_close_disarms(bool latchOn, bool closingIsWsSession) { return latchOn && closingIsWsSession; }
 
-// ---- Vblank period & next-vblank delay arithmetic (pure integer) -----------
+// ---- Vblank period & next-vblank delay arithmetic (pure integer, no __udivti3) --
+constexpr uint64_t muldiv64_floor(uint64_t a, uint64_t b, uint64_t d) {
+    if (d == 0ull || a == 0ull || b == 0ull) return 0ull;
+    const unsigned __int128 prod = static_cast<unsigned __int128>(a) * static_cast<unsigned __int128>(b);
+    uint64_t hi = static_cast<uint64_t>(prod >> 64);
+    uint64_t lo = static_cast<uint64_t>(prod);
+    if (hi == 0ull) return lo / d;
+    if (hi >= d) return ~0ull;
+    uint64_t q = 0ull;
+    uint64_t r = hi;
+    for (int i = 63; i >= 0; --i) {
+        const bool msb = (r >> 63) != 0ull;
+        r = (r << 1) | ((lo >> i) & 1ull);
+        if (msb || r >= d) {
+            r -= d;
+            q |= (1ull << i);
+        }
+    }
+    return q;
+}
+
 constexpr uint64_t vbl_period_ns(uint32_t hTot, uint32_t vTot, uint64_t pixHz) {
     if (hTot == 0u || vTot == 0u || pixHz == 0ull) return 0ull;
     const uint64_t pixels = static_cast<uint64_t>(hTot) * static_cast<uint64_t>(vTot);
     if (pixels == 0ull) return 0ull;
-    // Compute floor(pixels * 1e9 / pixHz) using 128-bit arithmetic to avoid overflow.
-    const unsigned __int128 num = static_cast<unsigned __int128>(pixels) * 1000000000ull;
-    const uint64_t ns = static_cast<uint64_t>(num / pixHz);
+    const uint64_t ns = muldiv64_floor(pixels, 1000000000ull, pixHz);
     if (ns < 2000000ull || ns > 100000000ull) return 0ull; // Plausible 10 Hz..500 Hz
     return ns;
 }
@@ -105,8 +123,7 @@ constexpr bool vbl_delay_ns(uint32_t vPos, uint32_t hPos, uint32_t vBlankStart,
     const uint64_t curPx   = static_cast<uint64_t>(vPos) * static_cast<uint64_t>(hTot) + static_cast<uint64_t>(hPos);
     const uint64_t vbsPx   = static_cast<uint64_t>(vBlankStart) * static_cast<uint64_t>(hTot);
     const uint64_t remPx   = (curPx <= vbsPx) ? (vbsPx - curPx) : (totalPx - curPx + vbsPx);
-    const unsigned __int128 num = static_cast<unsigned __int128>(remPx) * periodNs;
-    *delayOut = static_cast<uint64_t>(num / totalPx);
+    *delayOut = muldiv64_floor(remPx, periodNs, totalPx);
     return true;
 }
 
