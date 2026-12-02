@@ -122,11 +122,11 @@ struct OpenCoreAssistantView: View {
                             .foregroundColor(model.selectedAMFIMode == .anchor ? .green : .secondary)
                     }
 
-                    Text("3-Axis Security Posture: \(model.useBootKCExperimental ? "Full SIP (0x00000000) / SSV Sealed" : "SSV Sealed (0x0003 clears 0x0800)") / \(model.selectedAMFIMode == .anchor ? "AMFI Enabled (AMFIAnchor)" : "AMFI Disabled (amfi=0x80)") / SecureBootModel Preserved.")
+                    Text("Security Posture: \(model.useBootKCExperimental ? "Full SIP (0x00000000), SSV Sealed" : "SSV Sealed (SIP 0x0003 clears 0x0800)") · \(model.selectedAMFIMode == .anchor ? "AMFI Enabled (AMFIAnchor)" : "AMFI Disabled (amfi=0x80)") · SecureBootModel Preserved.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
 
-                    Toggle("Experimental Full SIP (0x00000000) BootKC Mode", isOn: $model.useBootKCExperimental)
+                    Toggle(OpenCoreInstallMode.bootkcExperimental.displayName, isOn: $model.useBootKCExperimental)
                     Text("Default OFF: stages verified late-binding Garnet.kext + GarnetAccel.kext into EFI/OC/Kexts/ and sets csr-active-config = <00000000> (zero AuxKC). Refuses AuxKC kexts lacking GarnetBootKCLateBind=true.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
@@ -165,11 +165,11 @@ struct OpenCoreAssistantView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
 
-                    Text("Emergency recovery: two consecutive incomplete boots automatically park Garnet on the third boot and skip GPU bring-up so macOS can reach a safe desktop. Reset from the Status & Denylist tab or run `sudo garnetctl watchdog reset`, then reboot once. `garnet-watchdog=0` bypasses the watchdog for development.")
+                    Text("Emergency recovery: two consecutive incomplete boots automatically park Garnet on the third boot and skip GPU bring-up so macOS can reach a safe desktop. Reset from the Status & Denylist tab or run sudo garnetctl watchdog reset, then reboot once. garnet-watchdog=0 bypasses the watchdog for development.")
                         .font(.caption)
                         .foregroundColor(.secondary)
 
-                    Text("In the OpenCore Picker, `GarnetRecover.efi` `[2] Safe Boot & Uninstall Garnet` restores a validated `config.plist.garnet-pre-garnet` on the exact booted ESP after saving `config.plist.garnet-before-recover`. If no valid baseline exists, the ESP is left untouched and you can finish with `garnetctl restore-oc --strip-only` from the safe desktop.")
+                    Text("In the OpenCore Picker, GarnetRecover.efi [2] Safe Boot & Uninstall Garnet restores a validated config.plist.garnet-pre-garnet on the exact booted ESP after saving config.plist.garnet-before-recover. If no valid baseline exists, the ESP is left untouched and you can finish with garnetctl restore-oc --strip-only from the safe desktop.")
                         .font(.caption)
                         .foregroundColor(.secondary)
 
@@ -244,7 +244,7 @@ struct OpenCoreAssistantView: View {
                                     .foregroundColor(.orange)
                                     .cornerRadius(4)
                             }
-                            Text("Automatically discovers and brings up a secondary HDMI monitor alongside primary DisplayPort (`garnet-dual-display=1`), while cleaning up legacy manual dual-display boot-args. Primary DP stays isolated if HDMI is absent or unsupported.")
+                            Text("Automatically discovers and brings up a secondary HDMI monitor alongside primary DisplayPort (garnet-dual-display=1), while cleaning up legacy manual dual-display boot-args. Primary DP stays isolated if HDMI is absent or unsupported.")
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                         }
@@ -263,7 +263,7 @@ struct OpenCoreAssistantView: View {
                     if let res = model.dualDisplayToggleResult {
                         VStack(alignment: .leading, spacing: 4) {
                             Label(
-                                "Reboot required — Dual Display \(res.enabled ? "enabled (`garnet-dual-display=1`)" : "disabled") in \(URL(fileURLWithPath: res.configPath).lastPathComponent).",
+                                "Reboot required — Dual Display \(res.enabled ? "enabled (garnet-dual-display=1)" : "disabled") in \(URL(fileURLWithPath: res.configPath).lastPathComponent).",
                                 systemImage: "arrow.triangle.2.circlepath.circle.fill"
                             )
                             .font(.caption)
@@ -320,7 +320,7 @@ struct OpenCoreAssistantView: View {
                     )) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Display Power Firmware (DAL DMUB)")
-                            Text("Enables AMD's display power firmware for smarter display power management. Required for high-refresh memory power saving.")
+                            Text("Enables AMD's display power firmware (DMUB) for hardware-assisted display power management. Required for high-refresh memory power saving.")
                                 .font(.caption2).foregroundColor(.secondary)
                         }
                     }
@@ -382,7 +382,7 @@ struct OpenCoreAssistantView: View {
                             applyConfigurationToActiveOrPick()
                         } label: {
                             Label(
-                                model.activeOpenCoreConfigURL != nil ? "Apply Power Settings to config.plist" : "Apply Power Settings…",
+                                model.activeOpenCoreConfigURL != nil ? "Apply OpenCore & Power Settings" : "Apply OpenCore & Power Settings…",
                                 systemImage: "checkmark.circle.fill"
                             )
                         }
@@ -401,7 +401,7 @@ struct OpenCoreAssistantView: View {
                         Spacer()
                     }
 
-                    Text("All power features are off by default. Mount your EFI above (or pick config.plist), toggle the options here, click Apply Power Settings, and reboot. If anything behaves unexpectedly, uncheck and re-apply, or use GarnetRecover.efi from the OpenCore Picker.")
+                    Text("All power features are off by default. Mount your EFI above (or pick config.plist), toggle the options here, click Apply OpenCore & Power Settings, and reboot. If anything behaves unexpectedly, uncheck and re-apply, or use GarnetRecover.efi from the OpenCore Picker.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -436,10 +436,14 @@ struct OpenCoreAssistantView: View {
                         Button("Copy Snippet") {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(
-                                OpenCoreValidator.sampleConfigSnippet(mode: model.selectedOCMode, amfiMode: model.selectedAMFIMode),
+                                OpenCoreValidator.sampleConfigSnippet(
+                                    mode: model.selectedOCMode,
+                                    amfiMode: model.selectedAMFIMode,
+                                    installMode: selectedInstallMode
+                                ),
                                 forType: .string
                             )
-                            copiedBanner = "Copied \(model.selectedOCMode.displayName) (\(model.selectedAMFIMode.displayName)) snippet"
+                            copiedBanner = "Copied \(model.selectedOCMode.displayName) (\(model.selectedAMFIMode.displayName), \(selectedInstallMode.displayName)) snippet"
                         }
                         if let copiedBanner {
                             Text(copiedBanner).font(.caption).foregroundColor(.green)
@@ -447,7 +451,13 @@ struct OpenCoreAssistantView: View {
                     }
 
                     ScrollView {
-                        Text(OpenCoreValidator.sampleConfigSnippet(mode: model.selectedOCMode, amfiMode: model.selectedAMFIMode))
+                        Text(
+                            OpenCoreValidator.sampleConfigSnippet(
+                                mode: model.selectedOCMode,
+                                amfiMode: model.selectedAMFIMode,
+                                installMode: selectedInstallMode
+                            )
+                        )
                             .font(.system(.caption, design: .monospaced))
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -470,7 +480,14 @@ struct OpenCoreAssistantView: View {
             .onChange(of: model.selectedAMFIMode) {
                 copiedBanner = nil
             }
+            .onChange(of: model.useBootKCExperimental) {
+                copiedBanner = nil
+            }
         }
+    }
+
+    private var selectedInstallMode: OpenCoreInstallMode {
+        model.useBootKCExperimental ? .bootkcExperimental : .auxkc
     }
 
     @ViewBuilder

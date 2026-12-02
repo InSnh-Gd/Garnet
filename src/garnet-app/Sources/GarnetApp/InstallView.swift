@@ -90,7 +90,11 @@ struct InstallView: View {
                 }
 
                 Section("Install & Upgrade") {
-                    Text("Installs Garnet kexts into /Library/Extensions (rebuilding AuxKC), GarnetMetal.bundle, and translation services. Preserves third-party kexts and migrates v0.1.0 app-denylist.txt into \(GarnetPaths.nativeSupportDir).")
+                    Text(
+                        model.useBootKCExperimental
+                            ? "Stages GarnetMetal.bundle, translation services, and externalized firmware into \(GarnetPaths.firmwareDir) on the Data volume without modifying /Library/Extensions or rebuilding AuxKC. Requires late-binding Garnet.kext and GarnetAccel.kext in EFI/OC/Kexts/."
+                            : "Installs Garnet kexts into /Library/Extensions (rebuilding AuxKC), GarnetMetal.bundle, and translation services. Preserves third-party kexts and migrates v0.1.0 app-denylist.txt into \(GarnetPaths.nativeSupportDir)."
+                    )
                         .font(.caption)
                         .foregroundColor(.secondary)
 
@@ -111,7 +115,7 @@ struct InstallView: View {
                         .font(.caption2)
                         .foregroundColor(.secondary)
 
-                    Toggle("Full SIP (0x00000000) BootKC Late-Binding Mode (Experimental)", isOn: $model.useBootKCExperimental)
+                    Toggle(OpenCoreInstallMode.bootkcExperimental.displayName, isOn: $model.useBootKCExperimental)
                     Text("Default OFF: stages only Data-volume bundles and externalized firmware (\(GarnetPaths.firmwareDir)) without touching AuxKC or /Library/Extensions/. Requires BootKC late-binding kexts in EFI/OC/Kexts/.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
@@ -147,7 +151,11 @@ struct InstallView: View {
 
                 Section("Uninstall") {
                     Toggle("Also remove saved app-denylist.txt", isOn: $model.removeDenylistOnUninstall)
-                    Text("Removes Garnet components and legacy v0.1.0 runtime files from \(GarnetPaths.nativeSupportDir) and system directories, then rebuilds AuxKC. Use OpenCore Assistant -> Restore OpenCore… on your mounted EFI before rebooting to revert OpenCore entries.")
+                    Text(
+                        model.useBootKCExperimental
+                            ? "Removes Garnet Data-volume bundles, staged firmware, and legacy v0.1.0 runtime files from \(GarnetPaths.nativeSupportDir) and system directories (AuxKC is rebuilt only if Garnet AuxKC kexts are installed). Use OpenCore Assistant -> Restore OpenCore… on your mounted EFI before rebooting to remove BootKC kexts and revert OpenCore entries."
+                            : "Removes Garnet components and legacy v0.1.0 runtime files from \(GarnetPaths.nativeSupportDir) and system directories, then rebuilds AuxKC. Use OpenCore Assistant -> Restore OpenCore… on your mounted EFI before rebooting to revert OpenCore entries."
+                    )
                         .font(.caption)
                         .foregroundColor(.secondary)
 
@@ -180,7 +188,9 @@ struct InstallView: View {
             }
             .formStyle(.grouped)
             .confirmationDialog(
-                "Remove Garnet from macOS system disk and rebuild AuxKC?",
+                model.useBootKCExperimental
+                    ? "Remove Garnet bundles and staged firmware from this Mac? Use OpenCore Assistant -> Restore OpenCore… to remove BootKC kexts from EFI."
+                    : "Remove Garnet from macOS system disk and rebuild AuxKC?",
                 isPresented: $showUninstallConfirm
             ) {
                 Button("Uninstall Garnet", role: .destructive) {

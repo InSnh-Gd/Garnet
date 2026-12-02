@@ -153,6 +153,8 @@ struct DetailView: View {
                 OpenCoreAssistantView(model: model)
             case .status:
                 StatusTroubleshootView(model: model)
+            case .apps:
+                AppsTuningView(model: model)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -163,6 +165,7 @@ enum GarnetSection: String, CaseIterable, Identifiable {
     case install
     case opencore
     case status
+    case apps
 
     var id: String { rawValue }
 
@@ -171,6 +174,7 @@ enum GarnetSection: String, CaseIterable, Identifiable {
         case .install: return "Install / Uninstall"
         case .opencore: return "OpenCore Assistant"
         case .status: return "Status & Denylist"
+        case .apps: return "Apps & Tuning"
         }
     }
 
@@ -179,6 +183,7 @@ enum GarnetSection: String, CaseIterable, Identifiable {
         case .install: return "arrow.down.circle"
         case .opencore: return "checklist"
         case .status: return "stethoscope"
+        case .apps: return "speedometer"
         }
     }
 }
@@ -195,8 +200,6 @@ final class GarnetAppModel: ObservableObject {
     @Published var appProfiles: [AppPerformanceProfile] = []
     @Published var appProfileMessage: String = ""
     @Published var appProfileFailed: Bool = false
-    @Published var afmfProfileMessage: String = ""
-    @Published var afmfProfileFailed: Bool = false
 
     @Published var installVulkanICD: Bool = false
     @Published var useBootKCExperimental: Bool = false
@@ -522,7 +525,7 @@ final class GarnetAppModel: ObservableObject {
             appProfileFailed = false
             let overrides = AppColdCacheConfig.profileEnvironmentOverrides(for: profile, baseEnv: [:])
             let summary = overrides.isEmpty
-                ? "default synchronous rendering"
+                ? "default synchronous rendering, AFMF off"
                 : overrides.keys.sorted().map { "\($0)=\(overrides[$0] ?? "")" }.joined(separator: ", ")
             appProfileMessage = "Updated \(profile.displayName): \(summary)"
             appendLog(appProfileMessage)
@@ -538,65 +541,12 @@ final class GarnetAppModel: ObservableObject {
             let res = try AppColdCacheConfig.remove(target: profile.id)
             appProfiles = res.profiles
             appProfileFailed = false
-            appProfileMessage = "Removed profile for \(profile.displayName)."
+            appProfileMessage = "Deleted profile for \(profile.displayName)."
             appendLog(appProfileMessage)
         } catch {
             appProfileFailed = true
-            appProfileMessage = "Failed to remove app profile: \(error)"
+            appProfileMessage = "Failed to delete app profile: \(error)"
             appendLog("ERROR [App Profile]: \(error)")
-        }
-    }
-
-    func addAFMFAppProfile(at url: URL) {
-        addAFMFAppProfile(target: url.path)
-    }
-
-    func addAFMFAppProfile(target: String) {
-        let clean = target.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
-        do {
-            let res = try AppColdCacheConfig.upsertTarget(
-                clean,
-                patch: AppProfilePatch(experimentalAFMF: true, afmfStrict: true)
-            )
-            appProfiles = res.profiles
-            afmfProfileFailed = false
-            afmfProfileMessage = "Added \(res.profile.displayName) (\(res.profile.id)) with experimental AFMF enabled (Adaptive Guard on)."
-            appendLog(afmfProfileMessage)
-        } catch {
-            afmfProfileFailed = true
-            afmfProfileMessage = "Failed to add app to AFMF allowlist: \(error)"
-            appendLog("ERROR [AFMF]: \(error)")
-        }
-    }
-
-    func updateAFMFProfile(_ profile: AppPerformanceProfile) {
-        do {
-            appProfiles = try AppColdCacheConfig.upsert(profile)
-            afmfProfileFailed = false
-            let state = profile.experimentalAFMF
-                ? "AFMF on (Adaptive Guard \(profile.afmfStrict ? "on" : "off"))"
-                : "AFMF off"
-            afmfProfileMessage = "Updated \(profile.displayName): \(state)."
-            appendLog(afmfProfileMessage)
-        } catch {
-            afmfProfileFailed = true
-            afmfProfileMessage = "Failed to update AFMF setting: \(error)"
-            appendLog("ERROR [AFMF]: \(error)")
-        }
-    }
-
-    func removeAFMFProfile(_ profile: AppPerformanceProfile) {
-        do {
-            let res = try AppColdCacheConfig.remove(target: profile.id)
-            appProfiles = res.profiles
-            afmfProfileFailed = false
-            afmfProfileMessage = "Removed \(profile.displayName) from app profiles."
-            appendLog(afmfProfileMessage)
-        } catch {
-            afmfProfileFailed = true
-            afmfProfileMessage = "Failed to remove app profile: \(error)"
-            appendLog("ERROR [AFMF]: \(error)")
         }
     }
 

@@ -258,10 +258,6 @@ struct StatusTroubleshootView: View {
                     }
                 }
 
-                AppPerformanceSection(model: model)
-
-                ExperimentalAFMFSection(model: model)
-
                 Section("Metal Application Denylist") {
                     Text("Desktop Metal apps use Garnet GPU acceleration by default (pass garnet-apps-allowlist=1 for strict allow-list mode) with 3-strike timeout fallback. Add misbehaving apps below; WindowServer and GARNET_ALLOW=1 root tools are always immune. Stored in \(GarnetPaths.denylistPath).")
                         .font(.caption)
@@ -279,7 +275,7 @@ struct StatusTroubleshootView: View {
                     HStack {
                         TextField("Process name (e.g. AdobeIllustrator)", text: $manualProcName)
                             .textFieldStyle(.roundedBorder)
-                        Button("Add Process…") {
+                        Button("Add") {
                             let v = manualProcName
                             manualProcName = ""
                             model.addDenylistProc(v)
@@ -514,7 +510,7 @@ struct StatusTroubleshootView: View {
             switch badge {
             case "Active": return "Display power firmware active. Required for memory power saving."
             case "Fallback": return "Fell back to default VBIOS display firmware. Uncheck in OpenCore Assistant if unneeded."
-            default: return "Enable in the OpenCore Assistant tab for smarter display power management."
+            default: return "Enable in the OpenCore Assistant tab for hardware-assisted display power management."
             }
         case "subvp":
             switch badge {

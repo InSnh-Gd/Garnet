@@ -385,7 +385,7 @@ struct GarnetCLI {
             if parsed.flags.contains("--json") {
                 try emitJSON(res)
             } else {
-                print("Experimental Dual Display (DP + HDMI) \(res.enabled ? "ENABLED (`garnet-dual-display=1`)" : "DISABLED"): \(res.configPath)")
+                print("Experimental Dual Display (DP + HDMI) \(res.enabled ? "ENABLED (garnet-dual-display=1)" : "DISABLED"): \(res.configPath)")
                 print("  Backup: \(res.backupPath)")
                 if !res.removedLegacyTokens.isEmpty {
                     print("  Cleaned legacy boot-args: \(res.removedLegacyTokens.joined(separator: " "))")
