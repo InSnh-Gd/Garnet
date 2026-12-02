@@ -670,7 +670,7 @@ static void apply_color_attachments(const struct decoder *state, CMFormatDescrip
     } else if (state->codec == kCMVideoCodecType_HEVC && state->h265.colorDescriptionPresent) {
         apply_color_code_points(buffer, hasAttachment, (int32_t)state->h265.colourPrimaries,
                                 (int32_t)state->h265.transferCharacteristics, (int32_t)state->h265.matrixCoeffs);
-    } else if (state->codec == kCMVideoCodecType_H264 && state->h264.vui.flags.colour_description_present_flag) {
+    } else if (state->codec == kCMVideoCodecType_H264 && state->h264.vui.flags.color_description_present_flag) {
         apply_color_code_points(buffer, hasAttachment, (int32_t)state->h264.vui.colour_primaries,
                                 (int32_t)state->h264.vui.transfer_characteristics,
                                 (int32_t)state->h264.vui.matrix_coefficients);

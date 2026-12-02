@@ -12,7 +12,9 @@ all: test
 $(BUILD):
 	mkdir -p "$(BUILD)"
 
-$(BUILD)/test-media-ext: test-media-ext.c ../garnet_me_pure.h ../garnet_gva_guard_pure.h ../../garnet-metal/garnet_gate.h | $(BUILD)
+$(BUILD)/test-media-ext: test-media-ext.c ../garnet_me_pure.h ../garnet_gva_guard_pure.h \
+		../../garnet-vt/garnet_vt_gate.h ../../garnet-metal/core/gm_gate_policy.h \
+		../../garnet/src/GarnetNativeABI.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@
 
 test: $(BUILD)/test-media-ext

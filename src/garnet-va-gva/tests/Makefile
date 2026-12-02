@@ -14,7 +14,8 @@ $(BUILD):
 
 $(BUILD)/test-va-gva: test-va-gva.c ../garnet_va_gva_bridge.c ../garnet_va_gva_bridge.h \
 		../garnet_va_gva_abi.h ../../garnet-media-ext/garnet_gva_guard_pure.h \
-		../../garnet-metal/garnet_gate.h | $(BUILD)
+		../../garnet-vt/garnet_vt_gate.h ../../garnet-metal/core/gm_gate_policy.h \
+		../../garnet/src/GarnetNativeABI.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) test-va-gva.c ../garnet_va_gva_bridge.c -o $@
 
 test: $(BUILD)/test-va-gva

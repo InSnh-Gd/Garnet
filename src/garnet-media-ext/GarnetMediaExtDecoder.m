@@ -117,43 +117,42 @@ static NSError *make_me_error(int32_t code, NSString *reason) {
 
 static bool probe_kernel_gate(void) {
     struct stat st;
-    const int primary = stat(RDNA4_KILL_FILE, &st), primaryErr = errno;
+    const int primary = stat(GM_PATH_KILL_PRIMARY, &st), primaryErr = errno;
     int legacy = -1, legacyErr = ENOENT;
-    if (rdna4g_kill_state(primary, primaryErr) == RDNA4G_KILL_ABSENT) {
-        legacy = stat(RDNA4_LEGACY_KILL_FILE, &st);
+    if (garnet_vt_kill_state(primary, primaryErr) == GM_KILL_ABSENT) {
+        legacy = stat(GM_PATH_KILL_LEGACY, &st);
         legacyErr = errno;
     }
-    const int killState = rdna4g_kill_state_pair(primary, primaryErr, legacy, legacyErr, NULL);
-    const int killErr = rdna4g_kill_state(primary, primaryErr) == RDNA4G_KILL_ABSENT ? legacyErr : primaryErr;
+    const gm_kill_state_t killState = garnet_vt_kill_state_pair(primary, primaryErr, legacy, legacyErr, NULL);
+    const int killErr = garnet_vt_kill_state(primary, primaryErr) == GM_KILL_ABSENT ? legacyErr : primaryErr;
 
     bool haveProbe = false;
     uint32_t abiMinor = 0, infoFlags = 0, budgetFlags = 0;
 
-    io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching(RDNA4G_SVC_ACCEL));
+    io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching(GARNET_VT_SVC_ACCEL));
     if (svc) {
         io_connect_t conn = 0;
         kern_return_t kr = KERN_FAILURE;
         for (int tries = 0;; ++tries) {
-            kr = IOServiceOpen(svc, mach_task_self(), RDNA4G_UC_TYPE, &conn);
-            if (!rdna4g_probe_retry((uint32_t)kr, tries)) break;
+            kr = IOServiceOpen(svc, mach_task_self(), GM_GRNT_MAGIC, &conn);
+            if (!garnet_vt_probe_retry((uint32_t)kr, tries)) break;
             usleep(10000);
         }
         IOObjectRelease(svc);
         if (kr == KERN_SUCCESS) {
-            uint64_t in[2] = { 1ull, RDNA4G_HELLO_F_MINOR }, out[4] = { 0 };
+            uint64_t in[2] = { 1ull, GM_GRNT_HELLO_MINOR_CAP }, out[4] = { 0 };
             uint32_t outCnt = 4;
-            const kern_return_t hk = IOConnectCallScalarMethod(conn, RDNA4G_SEL_HELLO, in, 2, out, &outCnt);
+            const kern_return_t hk = IOConnectCallScalarMethod(conn, GM_GRNT_SEL_HELLO, in, 2, out, &outCnt);
             if (hk == KERN_SUCCESS) {
                 abiMinor = (uint32_t)(out[0] >> 16);
-                uint8_t info[RDNA4G_INFO_SIZE];
+                struct rdna4n_info info;
                 size_t isz = sizeof(info);
-                memset(info, 0, sizeof(info));
-                const kern_return_t ik = IOConnectCallStructMethod(conn, RDNA4G_SEL_QUERYINFO, NULL, 0, info, &isz);
+                memset(&info, 0, sizeof(info));
+                const kern_return_t ik = IOConnectCallStructMethod(conn, GM_GRNT_SEL_QUERYINFO, NULL, 0, &info, &isz);
                 if (ik == KERN_SUCCESS && isz == sizeof(info)) {
-                    memcpy(&infoFlags, info + RDNA4G_INFO_FLAGS_OFF, sizeof(infoFlags));
-                    memcpy(&budgetFlags, info + RDNA4G_INFO_BUDGET_OFF, sizeof(budgetFlags));
-                    uint32_t infoMinor = 0;
-                    memcpy(&infoMinor, info + RDNA4G_INFO_MINOR_OFF, sizeof(infoMinor));
+                    infoFlags = info.flags;
+                    budgetFlags = info.reserved[RDNA4N_INFO_R_BUDGET_FLAGS];
+                    const uint32_t infoMinor = info.reserved[2];
                     if (infoMinor > abiMinor) abiMinor = infoMinor;
                     haveProbe = true;
                 }
@@ -178,8 +177,8 @@ static PFN_vkGetInstanceProcAddr open_extension_radv(void **libOut) {
     void *lib = dlopen(path, RTLD_LOCAL | RTLD_NOW | RTLD_FIRST | RTLD_NODELETE);
     if (!lib) return NULL;
     PFN_vkGetInstanceProcAddr proc = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vk_icdGetInstanceProcAddr");
-    int (*setService)(const char *) = (int (*)(const char *))dlsym(lib, RDNA4G_MESA_SETTER);
-    if (!proc || !setService || setService(RDNA4G_SVC_ACCEL) != 0)
+    int (*setService)(const char *) = (int (*)(const char *))dlsym(lib, GARNET_VT_MESA_SETTER);
+    if (!proc || !setService || setService(GARNET_VT_SVC_ACCEL) != 0)
         return NULL;
     *libOut = lib;
     return proc;

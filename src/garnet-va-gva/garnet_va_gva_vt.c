@@ -224,39 +224,39 @@ static bool garnet_apple_read_u32_prop(io_service_t svc, CFStringRef key, uint32
 }
 
 static bool garnet_apple_probe_kernel(io_service_t svc, struct garnet_gva_probe_state *st) {
-    if (geteuid() < RDNA4G_APP_MIN_EUID) return false;
+    if (geteuid() < GARNET_VT_APP_MIN_EUID) return false;
 
     io_connect_t conn = IO_OBJECT_NULL;
     kern_return_t kr = KERN_FAILURE;
     for (int tries = 0;; ++tries) {
-        kr = IOServiceOpen(svc, mach_task_self(), RDNA4G_UC_TYPE, &conn);
-        if (!rdna4g_probe_retry((uint32_t)kr, tries)) break;
+        kr = IOServiceOpen(svc, mach_task_self(), GM_GRNT_MAGIC, &conn);
+        if (!garnet_vt_probe_retry((uint32_t)kr, tries)) break;
         usleep(10000);
     }
     if (kr != KERN_SUCCESS || conn == IO_OBJECT_NULL) {
         return false;
     }
 
-    uint64_t helloIn[2] = { 1ull, RDNA4G_HELLO_F_MINOR };
+    uint64_t helloIn[2] = { 1ull, GM_GRNT_HELLO_MINOR_CAP };
     uint64_t helloOut[4] = { 0, 0, 0, 0 };
     uint32_t helloOutCnt = 4u;
-    kr = IOConnectCallScalarMethod(conn, RDNA4G_SEL_HELLO,
+    kr = IOConnectCallScalarMethod(conn, GM_GRNT_SEL_HELLO,
                                    helloIn, 2u, helloOut, &helloOutCnt);
     if (kr != KERN_SUCCESS) {
         IOServiceClose(conn);
         return false;
     }
 
-    uint8_t info[RDNA4G_INFO_SIZE];
-    memset(info, 0, sizeof(info));
+    struct rdna4n_info info;
+    memset(&info, 0, sizeof(info));
     size_t infoLen = sizeof(info);
-    kr = IOConnectCallStructMethod(conn, RDNA4G_SEL_QUERYINFO, NULL, 0, info, &infoLen);
+    kr = IOConnectCallStructMethod(conn, GM_GRNT_SEL_QUERYINFO, NULL, 0, &info, &infoLen);
     IOServiceClose(conn);
-    if (kr != KERN_SUCCESS || infoLen < RDNA4G_INFO_SIZE) return false;
+    if (kr != KERN_SUCCESS || infoLen < sizeof(info)) return false;
 
-    memcpy(&st->infoFlags, info + RDNA4G_INFO_FLAGS_OFF, sizeof(st->infoFlags));
-    memcpy(&st->abiMinor, info + RDNA4G_INFO_MINOR_OFF, sizeof(st->abiMinor));
-    memcpy(&st->budgetFlags, info + RDNA4G_INFO_BUDGET_OFF, sizeof(st->budgetFlags));
+    st->infoFlags = info.flags;
+    st->abiMinor = info.reserved[2];
+    st->budgetFlags = info.reserved[RDNA4N_INFO_R_BUDGET_FLAGS];
     return true;
 }
 

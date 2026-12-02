@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "../garnet-metal/garnet_gate.h"
+#include "../garnet-vt/garnet_vt_gate.h"
 
 #define GARNET_ME_FOURCC(a, b, c, d) \
     (((uint32_t)(uint8_t)(a) << 24) | ((uint32_t)(uint8_t)(b) << 16) | \
@@ -152,20 +152,20 @@ static inline bool garnet_me_radv_path(const char *execPath, char *outPath, size
 
 /* Sandbox-safe kernel gate for the user-elected MediaExtension process.
  * Unlike passive in-process Metal hooking, user election in System Settings already expresses opt-in,
- * so RDNA4G_INFO_VT_ENABLED is not required, while every kill-switch, hang, VCN capability,
+ * so GARNET_VT_INFO_FLAG_VT_ENABLED is not required, while every kill-switch, hang, VCN capability,
  * kernel VT denylist, and APP budget boundary still fails closed. */
 static inline bool garnet_me_gate_allows(uint32_t euid, const char *disabledEnv,
-                                         int killState, int killErr,
+                                         gm_kill_state_t killState, int killErr,
                                          bool haveProbe, uint32_t abiMinor,
                                          uint32_t infoFlags, uint32_t budgetFlags) {
-    if (euid < RDNA4G_APP_MIN_EUID) return false;
+    if (euid < GARNET_VT_APP_MIN_EUID) return false;
     if (disabledEnv && strcmp(disabledEnv, "1") == 0) return false;
-    if (killState == RDNA4G_KILL_PRESENT) return false;
-    if (killState == RDNA4G_KILL_UNREADABLE && killErr != EPERM && killErr != EACCES) return false;
+    if (killState == GM_KILL_PRESENT) return false;
+    if (killState == GM_KILL_UNREADABLE && killErr != EPERM && killErr != EACCES) return false;
     if (!haveProbe || abiMinor < GARNET_ME_ABI_MINOR_MIN) return false;
-    if ((infoFlags & RDNA4G_INFO_VIDEO) == 0u) return false;
-    if ((infoFlags & (RDNA4G_INFO_HUNG | RDNA4G_INFO_KILL_SWITCH | RDNA4G_INFO_VT_DENIED)) != 0u) return false;
-    if ((budgetFlags & RDNA4G_BUDGET_APP) == 0u) return false;
+    if ((infoFlags & GM_GRNT_INFO_FLAG_VIDEO) == 0u) return false;
+    if ((infoFlags & (GM_GRNT_INFO_FLAG_HUNG | GARNET_VT_INFO_FLAG_KILL_SWITCH | GARNET_VT_INFO_FLAG_VT_DENIED)) != 0u) return false;
+    if ((budgetFlags & GARNET_VT_BUDGET_APP) == 0u) return false;
     return true;
 }
 

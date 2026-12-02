@@ -4,7 +4,7 @@ BUILD ?= $(or $(TMPDIR),/tmp)/garnet-vt-$(TARGET)
 VK_INCLUDE ?=
 
 SOURCES := $(wildcard *.c)
-HEADERS := $(wildcard *.h spi/*.h) ../garnet-metal/garnet_gate.h ../garnet-metal/garnet_video_device.h \
+HEADERS := $(wildcard *.h spi/*.h) ../garnet-metal/core/gm_gate_policy.h ../garnet-metal/garnet_video_device.h \
   ../garnet-metal/garnet_video_plan.h ../garnet/src/GarnetNativeABI.h
 
 all: $(BUILD)/libgarnetvt.dylib

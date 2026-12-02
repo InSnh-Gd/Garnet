@@ -1,5 +1,5 @@
 #include "garnet_vt_device.h"
-#include "garnet_gate.h"
+#include "garnet_vt_gate.h"
 #include "garnet_video_plan.h"
 
 #include <dlfcn.h>
@@ -325,14 +325,15 @@ static bool same_denylist(const struct stat *left, const struct stat *right) {
            left->st_mtimespec.tv_sec == right->st_mtimespec.tv_sec && left->st_mtimespec.tv_nsec == right->st_mtimespec.tv_nsec;
 }
 
-static void check_denylist(int cls, const char *identifier, const char *process, int *denyHitOut, int *denyErrOut) {
-    *denyHitOut = RDNA4G_DENY_NONE;
+static void check_denylist(gm_proc_class_t cls, const char *identifier, const char *process,
+                           gm_deny_kind_t *denyHitOut, int *denyErrOut) {
+    *denyHitOut = GM_DENY_NONE;
     *denyErrOut = 0;
-    if (rdna4g_denylist_builtin_match(identifier, process)) {
-        *denyHitOut = RDNA4G_DENY_BUILTIN;
+    if (garnet_vt_denylist_builtin_match(identifier, process)) {
+        *denyHitOut = GM_DENY_BUILTIN;
         return;
     }
-    const int descriptor = open(RDNA4G_DENYLIST_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    const int descriptor = open(GARNET_VT_DENYLIST_PRIMARY, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (descriptor < 0) {
         const int error = errno;
         if (error == EPERM || error == EACCES) {
@@ -340,12 +341,12 @@ static void check_denylist(int cls, const char *identifier, const char *process,
             pthread_mutex_lock(&denylist_lock);
             const bool matchedSnapshot = !strcmp(denylist_snapshot.identifier, identifier) &&
                                          !strcmp(denylist_snapshot.process, process) &&
-                                         !lstat(RDNA4G_DENYLIST_PATH, &current) &&
+                                         !lstat(GARNET_VT_DENYLIST_PRIMARY, &current) &&
                                          same_denylist(&denylist_snapshot.file, &current);
             const bool snapshotAllowed = denylist_snapshot.allowed;
             pthread_mutex_unlock(&denylist_lock);
             if (matchedSnapshot) {
-                if (!snapshotAllowed) *denyHitOut = RDNA4G_DENY_PROC;
+                if (!snapshotAllowed) *denyHitOut = GM_DENY_PROC;
                 return;
             }
             *denyErrOut = error;
@@ -356,7 +357,7 @@ static void check_denylist(int cls, const char *identifier, const char *process,
             return;
         }
         int legacyError = 0;
-        *denyHitOut = rdna4g_denylist_eval(cls, RDNA4G_LEGACY_DENYLIST_PATH, identifier, process, &legacyError);
+        *denyHitOut = garnet_vt_denylist_eval(cls, GARNET_VT_DENYLIST_LEGACY, identifier, process, &legacyError);
         *denyErrOut = legacyError;
         return;
     }
@@ -369,16 +370,16 @@ static void check_denylist(int cls, const char *identifier, const char *process,
     struct stat before, after, current;
     const bool validFile = !fstat(descriptor, &before) && S_ISREG(before.st_mode) && before.st_uid == 0 &&
                            !(before.st_mode & (S_IWGRP | S_IWOTH));
-    const int hit = validFile ? rdna4g_denylist_check_stream(stream, identifier, process) : RDNA4G_DENY_NONE;
+    const gm_deny_kind_t hit = validFile ? garnet_vt_denylist_check_stream(stream, identifier, process) : GM_DENY_NONE;
     const bool intact = validFile && !ferror(stream) && !fstat(descriptor, &after) &&
-                        same_denylist(&before, &after) && !lstat(RDNA4G_DENYLIST_PATH, &current) &&
+                        same_denylist(&before, &after) && !lstat(GARNET_VT_DENYLIST_PRIMARY, &current) &&
                         same_denylist(&after, &current);
     fclose(stream);
     if (!intact) {
         *denyErrOut = EBADF;
         return;
     }
-    const bool allowed = hit == RDNA4G_DENY_NONE;
+    const bool allowed = hit == GM_DENY_NONE;
     pthread_mutex_lock(&denylist_lock);
     if (strlcpy(denylist_snapshot.identifier, identifier, sizeof(denylist_snapshot.identifier)) < sizeof(denylist_snapshot.identifier) &&
         strlcpy(denylist_snapshot.process, process, sizeof(denylist_snapshot.process)) < sizeof(denylist_snapshot.process)) {
@@ -399,34 +400,33 @@ static struct {
 static bool probe_kernel_video_info(uint32_t *abiMinorOut, uint32_t *infoFlagsOut) {
     *abiMinorOut = 0;
     *infoFlagsOut = 0;
-    io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching(RDNA4G_SVC_ACCEL));
+    io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching(GARNET_VT_SVC_ACCEL));
     if (!svc) return false;
     io_connect_t conn = 0;
     kern_return_t kr = KERN_FAILURE;
     for (int tries = 0;; ++tries) {
-        kr = IOServiceOpen(svc, mach_task_self(), RDNA4G_UC_TYPE, &conn);
-        if (!rdna4g_probe_retry((uint32_t)kr, tries)) break;
+        kr = IOServiceOpen(svc, mach_task_self(), GM_GRNT_MAGIC, &conn);
+        if (!garnet_vt_probe_retry((uint32_t)kr, tries)) break;
         usleep(10000);
     }
     IOObjectRelease(svc);
     if (kr != KERN_SUCCESS) return false;
 
-    uint64_t in[2] = { 1ull, RDNA4G_HELLO_F_MINOR }, out[4] = { 0 };
+    uint64_t in[2] = { 1ull, GM_GRNT_HELLO_MINOR_CAP }, out[4] = { 0 };
     uint32_t outCnt = 4;
-    const kern_return_t hk = IOConnectCallScalarMethod(conn, RDNA4G_SEL_HELLO, in, 2, out, &outCnt);
+    const kern_return_t hk = IOConnectCallScalarMethod(conn, GM_GRNT_SEL_HELLO, in, 2, out, &outCnt);
     uint32_t abiMinor = 0, infoFlags = 0, budgetFlags = 0;
     kern_return_t ik = KERN_FAILURE;
     if (hk == KERN_SUCCESS) {
         abiMinor = (uint32_t)(out[0] >> 16);
-        uint8_t info[RDNA4G_INFO_SIZE];
+        struct rdna4n_info info;
         size_t isz = sizeof(info);
-        memset(info, 0, sizeof(info));
-        ik = IOConnectCallStructMethod(conn, RDNA4G_SEL_QUERYINFO, NULL, 0, info, &isz);
+        memset(&info, 0, sizeof(info));
+        ik = IOConnectCallStructMethod(conn, GM_GRNT_SEL_QUERYINFO, NULL, 0, &info, &isz);
         if (ik == KERN_SUCCESS && isz == sizeof(info)) {
-            memcpy(&infoFlags, info + RDNA4G_INFO_FLAGS_OFF, sizeof(infoFlags));
-            memcpy(&budgetFlags, info + RDNA4G_INFO_BUDGET_OFF, sizeof(budgetFlags));
-            uint32_t infoMinor = 0;
-            memcpy(&infoMinor, info + RDNA4G_INFO_MINOR_OFF, sizeof(infoMinor));
+            infoFlags = info.flags;
+            budgetFlags = info.reserved[RDNA4N_INFO_R_BUDGET_FLAGS];
+            const uint32_t infoMinor = info.reserved[2];
             if (infoMinor > abiMinor) abiMinor = infoMinor;
         } else if (ik == KERN_SUCCESS) {
             ik = KERN_FAILURE;
@@ -434,7 +434,7 @@ static bool probe_kernel_video_info(uint32_t *abiMinorOut, uint32_t *infoFlagsOu
     }
     IOServiceClose(conn);
     if (hk != KERN_SUCCESS || ik != KERN_SUCCESS) return false;
-    if ((infoFlags & RDNA4G_INFO_HUNG) != 0u || (budgetFlags & RDNA4G_BUDGET_APP) == 0u) return false;
+    if ((infoFlags & GM_GRNT_INFO_FLAG_HUNG) != 0u || (budgetFlags & GARNET_VT_BUDGET_APP) == 0u) return false;
     *abiMinorOut = abiMinor;
     *infoFlagsOut = infoFlags;
     return true;
@@ -442,31 +442,32 @@ static bool probe_kernel_video_info(uint32_t *abiMinorOut, uint32_t *infoFlagsOu
 
 static bool video_allowed_internal(bool forceRefresh) {
     const char *process = getprogname();
-    const int cls = rdna4g_class(process && !strcmp(process, "WindowServer"), 0);
+    const gm_proc_class_t cls = garnet_vt_classify_process(process, geteuid());
     const char *optIn = getenv("GARNET_VT");
     const char *disabled = getenv("GARNET_NO_VT");
-    if (!process || rdna4g_declined_by_class(cls, geteuid()) || (disabled && !strcmp(disabled, "1")))
+    if (!process || cls != GM_PROC_OTHER || (disabled && !strcmp(disabled, "1")))
         return false;
 
     struct stat status;
-    const int primary = stat(RDNA4_KILL_FILE, &status), primaryError = errno;
+    const int primary = stat(GM_PATH_KILL_PRIMARY, &status), primaryError = errno;
     int legacy = -1, legacyError = ENOENT;
-    if (rdna4g_kill_state(primary, primaryError) == RDNA4G_KILL_ABSENT) {
-        legacy = stat(RDNA4_LEGACY_KILL_FILE, &status);
+    if (garnet_vt_kill_state(primary, primaryError) == GM_KILL_ABSENT) {
+        legacy = stat(GM_PATH_KILL_LEGACY, &status);
         legacyError = errno;
     }
-    const int killState = rdna4g_kill_state_pair(primary, primaryError, legacy, legacyError, NULL);
-    const int killErr = rdna4g_kill_state(primary, primaryError) == RDNA4G_KILL_ABSENT ? legacyError : primaryError;
-    if (killState == RDNA4G_KILL_PRESENT) return false;
+    const gm_kill_state_t killState = garnet_vt_kill_state_pair(primary, primaryError, legacy, legacyError, NULL);
+    const int killErr = garnet_vt_kill_state(primary, primaryError) == GM_KILL_ABSENT ? legacyError : primaryError;
+    if (killState == GM_KILL_PRESENT) return false;
 
     char identifier[512] = {0};
     CFBundleRef main = CFBundleGetMainBundle();
     CFStringRef bundleID = main ? CFBundleGetIdentifier(main) : NULL;
     if (bundleID && !CFStringGetCString(bundleID, identifier, sizeof(identifier), kCFStringEncodingUTF8))
         return false;
-    int denyHit = RDNA4G_DENY_NONE, denyErr = 0;
+    gm_deny_kind_t denyHit = GM_DENY_NONE;
+    int denyErr = 0;
     check_denylist(cls, identifier, process, &denyHit, &denyErr);
-    if (denyHit != RDNA4G_DENY_NONE) return false;
+    if (denyHit != GM_DENY_NONE) return false;
 
     bool haveProbe = false;
     uint32_t abiMinor = 0, infoFlags = 0;
@@ -485,8 +486,8 @@ static bool video_allowed_internal(bool forceRefresh) {
         kernel_probe_cache.infoFlags = infoFlags;
         pthread_mutex_unlock(&kernel_probe_lock);
     }
-    return rdna4g_vt_gate_allows(cls, optIn, disabled, killState, killErr, denyHit, denyErr,
-                                 haveProbe ? 1 : 0, abiMinor, infoFlags) != 0;
+    return garnet_vt_gate_allows(cls, optIn, disabled, killState, killErr, denyHit, denyErr,
+                                 haveProbe, abiMinor, infoFlags);
 }
 
 bool garnet_vt_video_allowed(void) {
@@ -516,8 +517,8 @@ static PFN_vkGetInstanceProcAddr open_bundled_radv(struct garnet_vt_device *devi
     device->library = dlopen(path, RTLD_LOCAL | RTLD_NOW | RTLD_FIRST | RTLD_NODELETE);
     if (!device->library) return NULL;
     PFN_vkGetInstanceProcAddr proc = (PFN_vkGetInstanceProcAddr)dlsym(device->library, "vk_icdGetInstanceProcAddr");
-    int (*setService)(const char *) = (int (*)(const char *))dlsym(device->library, RDNA4G_MESA_SETTER);
-    if (!proc || !setService || setService(rdna4g_mesa_service_for_class(RDNA4G_CLASS_OTHER))) {
+    int (*setService)(const char *) = (int (*)(const char *))dlsym(device->library, GARNET_VT_MESA_SETTER);
+    if (!proc || !setService || setService(garnet_vt_mesa_service_for_class(GM_PROC_OTHER))) {
         garnet_vt_close_device(device);
         return NULL;
     }

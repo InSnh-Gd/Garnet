@@ -12,6 +12,7 @@
 #include "garnet_vt_av1_decode.h"
 #include "garnet_vt_device.h"
 #include "garnet_vt_engine.h"
+#include "garnet_vt_gate.h"
 #include "garnet_vt_h264.h"
 #include "garnet_vt_h265.h"
 #include "garnet_vt_images.h"
@@ -992,8 +993,18 @@ static void wedged_destroy_fn(void *s) {
 static void test_fault_recovery_and_async_teardown(void) {
     mock_init();
 
+    /* VideoToolbox VTErrors.h numeric parity (verified against macOS 26.7.2 SDK). */
+    assert(GARNET_VT_STATUS_OK == 0);
+    assert(GARNET_VT_STATUS_PARAMETER == -12902);
+    assert(GARNET_VT_STATUS_ALLOC_FAILED == -12904);
+    assert(GARNET_VT_STATUS_BAD_DATA == -12909);
+    assert(GARNET_VT_STATUS_MALFUNCTION == -12911);
+    assert(GARNET_VT_STATUS_ENC_MALFUNCTION == -12912);
+
     /* Error mapping: GPU/driver/unsupported-SVC errors map to MalfunctionErr (never BadDataErr). */
     assert(garnet_vt_decode_error_status(VK_SUCCESS, VK_SUCCESS, true, false) == GARNET_VT_STATUS_OK);
+    assert(garnet_vt_decode_error_status(VK_ERROR_OUT_OF_HOST_MEMORY, VK_SUCCESS, false, false) ==
+           GARNET_VT_STATUS_ALLOC_FAILED);
     assert(garnet_vt_decode_error_status(VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR, VK_SUCCESS, false, false) ==
            GARNET_VT_STATUS_BAD_DATA);
     assert(garnet_vt_decode_error_status(VK_INCOMPLETE, VK_SUCCESS, false, false) == GARNET_VT_STATUS_BAD_DATA);
@@ -1005,6 +1016,43 @@ static void test_fault_recovery_and_async_teardown(void) {
            GARNET_VT_STATUS_MALFUNCTION);
     assert(garnet_vt_decode_error_status(VK_ERROR_FORMAT_NOT_SUPPORTED, VK_SUCCESS, false, false) ==
            GARNET_VT_STATUS_MALFUNCTION);
+
+    /* M9 pure-Garnet video gate policy checks (process class, kill file, denylist, probe flags). */
+    assert(garnet_vt_classify_process("WindowServer", 88u) == GM_PROC_WS);
+    assert(garnet_vt_classify_process("launchd", 0u) == GM_PROC_ROOT);
+    assert(garnet_vt_classify_process("vtdecoder", 501u) == GM_PROC_OTHER);
+    assert(strcmp(garnet_vt_mesa_service_for_class(GM_PROC_OTHER), GARNET_VT_SVC_ACCEL) == 0);
+    assert(garnet_vt_mesa_service_for_class(GM_PROC_WS) == NULL);
+    assert(garnet_vt_probe_retry(GARNET_VT_KR_EXCLUSIVE, 0));
+    assert(!garnet_vt_probe_retry(GARNET_VT_KR_EXCLUSIVE, GARNET_VT_PROBE_RETRIES));
+    assert(!garnet_vt_probe_retry(0u, 0));
+    bool usedLegacy = false;
+    assert(garnet_vt_kill_state_pair(-1, ENOENT, -1, ENOENT, &usedLegacy) == GM_KILL_ABSENT && !usedLegacy);
+    assert(garnet_vt_kill_state_pair(-1, ENOENT, 0, 0, &usedLegacy) == GM_KILL_PRESENT && usedLegacy);
+    assert(garnet_vt_kill_state_pair(-1, EPERM, -1, ENOENT, &usedLegacy) == GM_KILL_UNREADABLE && !usedLegacy);
+    assert(garnet_vt_denylist_builtin_match("com.apple.MTLCompilerService", "foo"));
+    assert(garnet_vt_denylist_builtin_match(NULL, "MTLCompilerService"));
+    assert(!garnet_vt_denylist_builtin_match("com.example.player", "player"));
+    assert(garnet_vt_denylist_line_matches("bundle: com.example.bad\n", "com.example.bad", "p") == GM_DENY_BUNDLE);
+    assert(garnet_vt_denylist_line_matches("proc: badproc\n", "com.example.ok", "badproc") == GM_DENY_PROC);
+    assert(garnet_vt_denylist_line_matches("# comment\n", "com.example.bad", "badproc") == GM_DENY_NONE);
+    const uint32_t vtOkFlags = GM_GRNT_INFO_FLAG_VIDEO | GM_GRNT_INFO_FLAG_READY | GARNET_VT_INFO_FLAG_VT_ENABLED;
+    assert(garnet_vt_gate_allows(GM_PROC_OTHER, NULL, NULL, GM_KILL_ABSENT, ENOENT, GM_DENY_NONE, 0, true, 15u, vtOkFlags));
+    assert(garnet_vt_gate_allows(GM_PROC_OTHER, "1", "0", GM_KILL_UNREADABLE, EPERM, GM_DENY_NONE, EACCES, true, 15u,
+                                 GM_GRNT_INFO_FLAG_VIDEO | GM_GRNT_INFO_FLAG_READY));
+    assert(!garnet_vt_gate_allows(GM_PROC_WS, "1", NULL, GM_KILL_ABSENT, ENOENT, GM_DENY_NONE, 0, true, 15u, vtOkFlags));
+    assert(!garnet_vt_gate_allows(GM_PROC_ROOT, "1", NULL, GM_KILL_ABSENT, ENOENT, GM_DENY_NONE, 0, true, 15u, vtOkFlags));
+    assert(!garnet_vt_gate_allows(GM_PROC_OTHER, "1", "1", GM_KILL_ABSENT, ENOENT, GM_DENY_NONE, 0, true, 15u, vtOkFlags));
+    assert(!garnet_vt_gate_allows(GM_PROC_OTHER, "1", NULL, GM_KILL_PRESENT, 0, GM_DENY_NONE, 0, true, 15u, vtOkFlags));
+    assert(!garnet_vt_gate_allows(GM_PROC_OTHER, "1", NULL, GM_KILL_UNREADABLE, EIO, GM_DENY_NONE, 0, true, 15u, vtOkFlags));
+    assert(!garnet_vt_gate_allows(GM_PROC_OTHER, "1", NULL, GM_KILL_ABSENT, ENOENT, GM_DENY_PROC, 0, true, 15u, vtOkFlags));
+    assert(!garnet_vt_gate_allows(GM_PROC_OTHER, "1", NULL, GM_KILL_ABSENT, ENOENT, GM_DENY_NONE, EIO, true, 15u, vtOkFlags));
+    assert(!garnet_vt_gate_allows(GM_PROC_OTHER, "1", NULL, GM_KILL_ABSENT, ENOENT, GM_DENY_NONE, 0, false, 15u, vtOkFlags));
+    assert(!garnet_vt_gate_allows(GM_PROC_OTHER, "1", NULL, GM_KILL_ABSENT, ENOENT, GM_DENY_NONE, 0, true, 14u, vtOkFlags));
+    assert(!garnet_vt_gate_allows(GM_PROC_OTHER, "1", NULL, GM_KILL_ABSENT, ENOENT, GM_DENY_NONE, 0, true, 15u,
+                                  vtOkFlags | GARNET_VT_INFO_FLAG_KILL_SWITCH));
+    assert(!garnet_vt_gate_allows(GM_PROC_OTHER, "1", NULL, GM_KILL_ABSENT, ENOENT, GM_DENY_NONE, 0, true, 15u,
+                                  vtOkFlags | GARNET_VT_INFO_FLAG_VT_DENIED));
 
     /* DPB slot clearing removes target reference slots across H.264, H.265, AV1, VP9. */
     struct garnet_vt_h264_dpb h264Dpb = { .active = (1u << 0) | (1u << 2), .hasLastSetupSlot = true, .lastSetupSlot = 2 };

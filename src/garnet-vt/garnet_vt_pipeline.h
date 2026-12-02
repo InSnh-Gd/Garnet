@@ -15,11 +15,11 @@
 /* Cross-platform numeric values matching VideoToolbox VTErrors.h. */
 enum garnet_vt_status_code {
     GARNET_VT_STATUS_OK              = 0,
-    GARNET_VT_STATUS_PARAMETER       = -12900,
-    GARNET_VT_STATUS_ALLOC_FAILED    = -12902,
+    GARNET_VT_STATUS_PARAMETER       = -12902,
+    GARNET_VT_STATUS_ALLOC_FAILED    = -12904,
     GARNET_VT_STATUS_BAD_DATA        = -12909,
-    GARNET_VT_STATUS_ENC_MALFUNCTION = -12910,
     GARNET_VT_STATUS_MALFUNCTION     = -12911,
+    GARNET_VT_STATUS_ENC_MALFUNCTION = -12912,
 };
 
 enum garnet_vt_slot_state {

@@ -4,6 +4,7 @@ TARGET ?= x86_64-apple-macos14.0
 BUILD ?= $(or $(TMPDIR),/tmp)/garnet-media-ext-$(TARGET)
 VK_INCLUDE ?=
 RADV_LIB ?=
+SIGN ?= 1
 SIGN_ID ?= -
 
 VT_DIR := ../garnet-vt
@@ -25,7 +26,7 @@ VT_CORE_SRCS := \
 HEADERS := \
 	garnet_me_pure.h \
 	garnet_gva_guard_pure.h \
-	../garnet-metal/garnet_gate.h \
+	../garnet-metal/core/gm_gate_policy.h \
 	../garnet-metal/garnet_video_device.h \
 	../garnet-metal/garnet_video_plan.h \
 	../garnet/src/GarnetNativeABI.h \
@@ -71,11 +72,15 @@ $(APPEX): $(VT_OBJS) $(OBJ_DIR)/GarnetMediaExtDecoder.o Info.plist GarnetVideoDe
 	if [ -n "$(RADV_LIB)" ]; then \
 		[ -f "$(RADV_LIB)" ] || { printf 'RADV_LIB not found: %s\n' "$(RADV_LIB)" >&2; exit 1; }; \
 		install -m 755 "$(RADV_LIB)" "$(APPEX)/Contents/Resources/libvulkan_radeon.dylib"; \
-		codesign --force --sign "$(SIGN_ID)" "$(APPEX)/Contents/Resources/libvulkan_radeon.dylib"; \
+		if [ "$(SIGN)" != "0" ]; then \
+			codesign --force --sign "$(SIGN_ID)" "$(APPEX)/Contents/Resources/libvulkan_radeon.dylib"; \
+		fi; \
 	fi
 	xattr -cr "$(APPEX)" 2>/dev/null || true
-	codesign --force --sign "$(SIGN_ID)" --entitlements GarnetVideoDecoder.entitlements "$(APPEX)"
-	codesign --verify --deep --strict "$(APPEX)"
+	if [ "$(SIGN)" != "0" ]; then \
+		codesign --force --sign "$(SIGN_ID)" --entitlements GarnetVideoDecoder.entitlements "$(APPEX)"; \
+		codesign --verify --deep --strict "$(APPEX)"; \
+	fi
 
 test:
 	$(MAKE) -C tests BUILD="$(BUILD)/tests" test

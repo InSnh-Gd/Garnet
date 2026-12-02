@@ -87,27 +87,27 @@ static void test_me_radv_path(void) {
 }
 
 static void test_me_sandbox_gate(void) {
-    const uint32_t okFlags = RDNA4G_INFO_VIDEO | RDNA4G_INFO_READY;
+    const uint32_t okFlags = GM_GRNT_INFO_FLAG_VIDEO | GM_GRNT_INFO_FLAG_READY;
 
-    /* Normal user-elected extension works even when passive S_vt_enable (RDNA4G_INFO_VT_ENABLED) is 0. */
-    assert(garnet_me_gate_allows(501u, NULL, RDNA4G_KILL_ABSENT, ENOENT, true, 15u, okFlags, RDNA4G_BUDGET_APP));
+    /* Normal user-elected extension works even when passive S_vt_enable (GARNET_VT_INFO_FLAG_VT_ENABLED) is 0. */
+    assert(garnet_me_gate_allows(501u, NULL, GM_KILL_ABSENT, ENOENT, true, 15u, okFlags, GARNET_VT_BUDGET_APP));
     /* AppSandbox EPERM/EACCES on /private/tmp/garnet-off defers cleanly to ABI 1.15 kernel flags. */
-    assert(garnet_me_gate_allows(501u, "0", RDNA4G_KILL_UNREADABLE, EPERM, true, 15u, okFlags, RDNA4G_BUDGET_APP));
-    assert(garnet_me_gate_allows(501u, NULL, RDNA4G_KILL_UNREADABLE, EACCES, true, 16u, okFlags, RDNA4G_BUDGET_APP));
+    assert(garnet_me_gate_allows(501u, "0", GM_KILL_UNREADABLE, EPERM, true, 15u, okFlags, GARNET_VT_BUDGET_APP));
+    assert(garnet_me_gate_allows(501u, NULL, GM_KILL_UNREADABLE, EACCES, true, 16u, okFlags, GARNET_VT_BUDGET_APP));
 
     /* Every safety boundary must fail closed. */
-    assert(!garnet_me_gate_allows(0u, NULL, RDNA4G_KILL_ABSENT, ENOENT, true, 15u, okFlags, RDNA4G_BUDGET_APP));
-    assert(!garnet_me_gate_allows(88u, NULL, RDNA4G_KILL_ABSENT, ENOENT, true, 15u, okFlags, RDNA4G_BUDGET_APP));
-    assert(!garnet_me_gate_allows(501u, "1", RDNA4G_KILL_ABSENT, ENOENT, true, 15u, okFlags, RDNA4G_BUDGET_APP));
-    assert(!garnet_me_gate_allows(501u, NULL, RDNA4G_KILL_PRESENT, 0, true, 15u, okFlags, RDNA4G_BUDGET_APP));
-    assert(!garnet_me_gate_allows(501u, NULL, RDNA4G_KILL_UNREADABLE, EIO, true, 15u, okFlags, RDNA4G_BUDGET_APP));
-    assert(!garnet_me_gate_allows(501u, NULL, RDNA4G_KILL_ABSENT, ENOENT, false, 15u, okFlags, RDNA4G_BUDGET_APP));
-    assert(!garnet_me_gate_allows(501u, NULL, RDNA4G_KILL_ABSENT, ENOENT, true, 14u, okFlags, RDNA4G_BUDGET_APP));
-    assert(!garnet_me_gate_allows(501u, NULL, RDNA4G_KILL_ABSENT, ENOENT, true, 15u, RDNA4G_INFO_READY, RDNA4G_BUDGET_APP));
-    assert(!garnet_me_gate_allows(501u, NULL, RDNA4G_KILL_ABSENT, ENOENT, true, 15u, okFlags | RDNA4G_INFO_HUNG, RDNA4G_BUDGET_APP));
-    assert(!garnet_me_gate_allows(501u, NULL, RDNA4G_KILL_ABSENT, ENOENT, true, 15u, okFlags | RDNA4G_INFO_KILL_SWITCH, RDNA4G_BUDGET_APP));
-    assert(!garnet_me_gate_allows(501u, NULL, RDNA4G_KILL_ABSENT, ENOENT, true, 15u, okFlags | RDNA4G_INFO_VT_DENIED, RDNA4G_BUDGET_APP));
-    assert(!garnet_me_gate_allows(501u, NULL, RDNA4G_KILL_ABSENT, ENOENT, true, 15u, okFlags, 0u));
+    assert(!garnet_me_gate_allows(0u, NULL, GM_KILL_ABSENT, ENOENT, true, 15u, okFlags, GARNET_VT_BUDGET_APP));
+    assert(!garnet_me_gate_allows(88u, NULL, GM_KILL_ABSENT, ENOENT, true, 15u, okFlags, GARNET_VT_BUDGET_APP));
+    assert(!garnet_me_gate_allows(501u, "1", GM_KILL_ABSENT, ENOENT, true, 15u, okFlags, GARNET_VT_BUDGET_APP));
+    assert(!garnet_me_gate_allows(501u, NULL, GM_KILL_PRESENT, 0, true, 15u, okFlags, GARNET_VT_BUDGET_APP));
+    assert(!garnet_me_gate_allows(501u, NULL, GM_KILL_UNREADABLE, EIO, true, 15u, okFlags, GARNET_VT_BUDGET_APP));
+    assert(!garnet_me_gate_allows(501u, NULL, GM_KILL_ABSENT, ENOENT, false, 15u, okFlags, GARNET_VT_BUDGET_APP));
+    assert(!garnet_me_gate_allows(501u, NULL, GM_KILL_ABSENT, ENOENT, true, 14u, okFlags, GARNET_VT_BUDGET_APP));
+    assert(!garnet_me_gate_allows(501u, NULL, GM_KILL_ABSENT, ENOENT, true, 15u, GM_GRNT_INFO_FLAG_READY, GARNET_VT_BUDGET_APP));
+    assert(!garnet_me_gate_allows(501u, NULL, GM_KILL_ABSENT, ENOENT, true, 15u, okFlags | GM_GRNT_INFO_FLAG_HUNG, GARNET_VT_BUDGET_APP));
+    assert(!garnet_me_gate_allows(501u, NULL, GM_KILL_ABSENT, ENOENT, true, 15u, okFlags | GARNET_VT_INFO_FLAG_KILL_SWITCH, GARNET_VT_BUDGET_APP));
+    assert(!garnet_me_gate_allows(501u, NULL, GM_KILL_ABSENT, ENOENT, true, 15u, okFlags | GARNET_VT_INFO_FLAG_VT_DENIED, GARNET_VT_BUDGET_APP));
+    assert(!garnet_me_gate_allows(501u, NULL, GM_KILL_ABSENT, ENOENT, true, 15u, okFlags, 0u));
 }
 
 static void test_me_frame_outcomes(void) {
@@ -194,8 +194,8 @@ static void test_gva_version_and_abi_guard(void) {
     struct garnet_gva_probe_state st = {
         .os = v,
         .abiMinor = 15u,
-        .infoFlags = RDNA4G_INFO_VIDEO | RDNA4G_INFO_READY,
-        .budgetFlags = RDNA4G_BUDGET_APP,
+        .infoFlags = GM_GRNT_INFO_FLAG_VIDEO | GM_GRNT_INFO_FLAG_READY,
+        .budgetFlags = GARNET_VT_BUDGET_APP,
         .resolvedSymbols = GARNET_GVA_SYM_REQUIRED_DECODE,
         .expectedStructBytes = 128u,
         .observedStructBytes = 128u,
@@ -227,7 +227,7 @@ static void test_gva_version_and_abi_guard(void) {
     assert(!garnet_gva_abi_ready(&bad, 7u));
 
     bad = st;
-    bad.infoFlags |= RDNA4G_INFO_KILL_SWITCH;
+    bad.infoFlags |= GARNET_VT_INFO_FLAG_KILL_SWITCH;
     assert(!garnet_gva_abi_ready(&bad, 7u));
 
     bad = st;

@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "../garnet-metal/garnet_gate.h"
+#include "../garnet-vt/garnet_vt_gate.h"
 
 /* Fail-closed ABI and OS version guard for the thin AppleGVA -> Vulkan Video bridge
  * (GarnetVADriver.bundle). Prevents silent crashes or ABI drift when macOS changes
@@ -120,9 +120,9 @@ static inline bool garnet_gva_abi_ready(const struct garnet_gva_probe_state *st,
     if (!st || st->vtDisabled || !st->gvaOptIn || !st->bundleVerified) return false;
     if (!garnet_gva_os_version_ok(st->os, verifiedMinorMax)) return false;
     if (st->abiMinor < GARNET_GVA_ABI_MIN_KERNEL_MINOR) return false;
-    if ((st->infoFlags & RDNA4G_INFO_VIDEO) == 0u) return false;
-    if ((st->infoFlags & (RDNA4G_INFO_HUNG | RDNA4G_INFO_KILL_SWITCH | RDNA4G_INFO_VT_DENIED)) != 0u) return false;
-    if ((st->budgetFlags & RDNA4G_BUDGET_APP) == 0u) return false;
+    if ((st->infoFlags & GM_GRNT_INFO_FLAG_VIDEO) == 0u) return false;
+    if ((st->infoFlags & (GM_GRNT_INFO_FLAG_HUNG | GARNET_VT_INFO_FLAG_KILL_SWITCH | GARNET_VT_INFO_FLAG_VT_DENIED)) != 0u) return false;
+    if ((st->budgetFlags & GARNET_VT_BUDGET_APP) == 0u) return false;
     if ((st->resolvedSymbols & GARNET_GVA_SYM_REQUIRED_DECODE) != GARNET_GVA_SYM_REQUIRED_DECODE) return false;
     if (st->expectedStructBytes == 0u || st->observedStructBytes != st->expectedStructBytes) return false;
     return true;

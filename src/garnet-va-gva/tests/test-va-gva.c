@@ -60,8 +60,8 @@ static struct garnet_gva_probe_state make_valid_probe(void) {
     memset(&st, 0, sizeof(st));
     st.os = garnet_gva_parse_os_version("26.7.2");
     st.abiMinor = 15u;
-    st.infoFlags = RDNA4G_INFO_VIDEO | RDNA4G_INFO_READY;
-    st.budgetFlags = RDNA4G_BUDGET_APP;
+    st.infoFlags = GM_GRNT_INFO_FLAG_VIDEO | GM_GRNT_INFO_FLAG_READY;
+    st.budgetFlags = GARNET_VT_BUDGET_APP;
     st.resolvedSymbols = GARNET_GVA_SYM_REQUIRED_DECODE;
     st.expectedStructBytes = GARNET_AVD_ACCELERATOR_BYTES;
     st.observedStructBytes = sizeof(struct garnet_avd_accelerator);
@@ -439,9 +439,9 @@ static void test_fail_closed_guards(void) {
 
     /* 5. Kernel HUNG / KILL_SWITCH / VT_DENIED / missing VIDEO / missing BUDGET_APP */
     const uint32_t badInfoFlags[] = {
-        RDNA4G_INFO_VIDEO | RDNA4G_INFO_HUNG,
-        RDNA4G_INFO_VIDEO | RDNA4G_INFO_KILL_SWITCH,
-        RDNA4G_INFO_VIDEO | RDNA4G_INFO_VT_DENIED,
+        GM_GRNT_INFO_FLAG_VIDEO | GM_GRNT_INFO_FLAG_HUNG,
+        GM_GRNT_INFO_FLAG_VIDEO | GARNET_VT_INFO_FLAG_KILL_SWITCH,
+        GM_GRNT_INFO_FLAG_VIDEO | GARNET_VT_INFO_FLAG_VT_DENIED,
         0u,
     };
     for (size_t i = 0; i < sizeof(badInfoFlags) / sizeof(badInfoFlags[0]); ++i) {

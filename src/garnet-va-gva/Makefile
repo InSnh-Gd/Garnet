@@ -5,6 +5,7 @@ BUILD ?= $(or $(TMPDIR),/tmp)/garnet-va-gva-$(TARGET)
 VK_INCLUDE ?=
 RADV_LIB ?=
 EMBED_RADV ?= 0
+SIGN ?= 1
 SIGN_ID ?= -
 
 VT_DIR := ../garnet-vt
@@ -14,7 +15,9 @@ HEADERS := \
 	garnet_va_gva_abi.h \
 	garnet_va_gva_bridge.h \
 	../garnet-media-ext/garnet_gva_guard_pure.h \
-	../garnet-metal/garnet_gate.h
+	../garnet-vt/garnet_vt_gate.h \
+	../garnet-metal/core/gm_gate_policy.h \
+	../garnet/src/GarnetNativeABI.h
 
 BUNDLE := $(BUILD)/GarnetVADriver.bundle
 EXEC := $(BUNDLE)/Contents/MacOS/GarnetVADriver
@@ -50,11 +53,15 @@ $(BUNDLE): $(BUILD_SRCS) $(HEADERS) Info.plist Makefile
 	if [ "$(EMBED_RADV)" = "1" ] && [ -n "$(RADV_LIB)" ]; then \
 		[ -f "$(RADV_LIB)" ] || { printf 'RADV_LIB not found: %s\n' "$(RADV_LIB)" >&2; exit 1; }; \
 		install -m 755 "$(RADV_LIB)" "$(BUNDLE)/Contents/Resources/libvulkan_radeon.dylib"; \
-		codesign --force --sign "$(SIGN_ID)" "$(BUNDLE)/Contents/Resources/libvulkan_radeon.dylib"; \
+		if [ "$(SIGN)" != "0" ]; then \
+			codesign --force --sign "$(SIGN_ID)" "$(BUNDLE)/Contents/Resources/libvulkan_radeon.dylib"; \
+		fi; \
 	fi
 	xattr -cr "$(BUNDLE)" 2>/dev/null || true
-	codesign --force --sign "$(SIGN_ID)" "$(BUNDLE)"
-	codesign --verify --deep --strict "$(BUNDLE)"
+	if [ "$(SIGN)" != "0" ]; then \
+		codesign --force --sign "$(SIGN_ID)" "$(BUNDLE)"; \
+		codesign --verify --deep --strict "$(BUNDLE)"; \
+	fi
 
 test:
 	$(MAKE) -C tests BUILD="$(BUILD)/tests" test

@@ -1,0 +1,208 @@
+#pragma once
+
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#ifndef GM_NO_VULKAN
+#define GM_NO_VULKAN 1
+#define GARNET_VT_GATE_DEFINED_GM_NO_VULKAN 1
+#endif
+#include "../garnet-metal/core/gm_gate_policy.h"
+#ifdef GARNET_VT_GATE_DEFINED_GM_NO_VULKAN
+#undef GM_NO_VULKAN
+#undef GARNET_VT_GATE_DEFINED_GM_NO_VULKAN
+#endif
+#include "../garnet/src/GarnetNativeABI.h"
+
+_Static_assert(GM_GRNT_MAGIC == GARNETN_UC_TYPE, "GM_GRNT_MAGIC must match GARNETN_UC_TYPE");
+_Static_assert(GM_GRNT_SEL_HELLO == RDNA4N_SEL_HELLO, "GM_GRNT_SEL_HELLO must match RDNA4N_SEL_HELLO");
+_Static_assert(GM_GRNT_SEL_QUERYINFO == RDNA4N_SEL_QUERYINFO, "GM_GRNT_SEL_QUERYINFO must match RDNA4N_SEL_QUERYINFO");
+_Static_assert(GM_GRNT_HELLO_MINOR_CAP == (uint64_t)RDNA4N_HELLO_F_MINOR, "GM_GRNT_HELLO_MINOR_CAP mismatch");
+_Static_assert(GM_GRNT_QUERYINFO_BYTES == sizeof(struct rdna4n_info), "GM_GRNT_QUERYINFO_BYTES mismatch");
+_Static_assert(GM_GRNT_INFO_FLAG_HUNG == RDNA4N_INFO_HUNG, "GM_GRNT_INFO_FLAG_HUNG mismatch");
+_Static_assert(GM_GRNT_INFO_FLAG_VIDEO == RDNA4N_CAP_VCN_UNIFIED, "GM_GRNT_INFO_FLAG_VIDEO mismatch");
+_Static_assert(GM_GRNT_INFO_FLAG_READY == RDNA4N_INFO_READY, "GM_GRNT_INFO_FLAG_READY mismatch");
+
+#define GARNET_VT_APP_MIN_EUID        501u
+#define GARNET_VT_SVC_ACCEL           "GarnetAccelerator"
+#define GARNET_VT_MESA_SETTER         "radv_darwin_set_service_class"
+#define GARNET_VT_DENYLIST_PRIMARY    GM_PATH_DENY_DIR_PRIMARY "/" GM_PATH_DENY_FILENAME
+#define GARNET_VT_DENYLIST_LEGACY     GM_PATH_DENY_DIR_LEGACY "/" GM_PATH_DENY_FILENAME
+#define GARNET_VT_KR_EXCLUSIVE        0xe00002c5u /* kIOReturnExclusiveAccess */
+#define GARNET_VT_PROBE_RETRIES       50
+
+#define GARNET_VT_INFO_FLAG_KILL_SWITCH RDNA4N_INFO_KILL_SWITCH
+#define GARNET_VT_INFO_FLAG_VT_ENABLED  RDNA4N_INFO_VT_ENABLED
+#define GARNET_VT_INFO_FLAG_VT_DENIED   RDNA4N_INFO_VT_DENIED
+#define GARNET_VT_BUDGET_APP            RDNA4N_BUDGET_APP
+
+static inline gm_proc_class_t garnet_vt_classify_process(const char *execBasename, uint32_t euid) {
+    if (execBasename && strcmp(execBasename, "WindowServer") == 0)
+        return GM_PROC_WS;
+    if (euid < GARNET_VT_APP_MIN_EUID)
+        return GM_PROC_ROOT;
+    return GM_PROC_OTHER;
+}
+
+static inline const char *garnet_vt_mesa_service_for_class(gm_proc_class_t cls) {
+    return cls == GM_PROC_OTHER ? GARNET_VT_SVC_ACCEL : NULL;
+}
+
+static inline bool garnet_vt_probe_retry(uint32_t openRc, int tries) {
+    return openRc == GARNET_VT_KR_EXCLUSIVE && tries < GARNET_VT_PROBE_RETRIES;
+}
+
+static inline gm_kill_state_t garnet_vt_kill_state(int statRc, int err) {
+    if (statRc == 0) return GM_KILL_PRESENT;
+    return (err == ENOENT || err == ENOTDIR) ? GM_KILL_ABSENT : GM_KILL_UNREADABLE;
+}
+
+static inline gm_kill_state_t garnet_vt_kill_state_pair(int primaryRc, int primaryErr,
+                                                        int legacyRc, int legacyErr,
+                                                        bool *usedLegacyOut) {
+    if (usedLegacyOut) *usedLegacyOut = false;
+    const gm_kill_state_t ps = garnet_vt_kill_state(primaryRc, primaryErr);
+    if (ps != GM_KILL_ABSENT) return ps;
+    const gm_kill_state_t ls = garnet_vt_kill_state(legacyRc, legacyErr);
+    if (ls == GM_KILL_PRESENT && usedLegacyOut) *usedLegacyOut = true;
+    return ls;
+}
+
+static inline bool garnet_vt_denylist_builtin_match(const char *bundleId, const char *procName) {
+    static const char *const kBuiltinProcs[] = {
+        "MTLCompilerService",
+        "XPCCompilerService",
+        "softwareupdated",
+        "mdworker_shared",
+        "mds_stores",
+    };
+    if (procName && procName[0]) {
+        for (size_t i = 0u; i < sizeof(kBuiltinProcs) / sizeof(kBuiltinProcs[0]); ++i) {
+            if (strcmp(procName, kBuiltinProcs[i]) == 0) return true;
+        }
+    }
+    if (bundleId && bundleId[0] && strcmp(bundleId, "com.apple.MTLCompilerService") == 0)
+        return true;
+    return false;
+}
+
+static inline gm_deny_kind_t garnet_vt_denylist_line_matches(const char *line,
+                                                             const char *bundleId,
+                                                             const char *procName) {
+    if (!line) return GM_DENY_NONE;
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p == '\0' || *p == '\n' || *p == '\r' || *p == '#') return GM_DENY_NONE;
+    size_t len = strlen(p);
+    while (len > 0u && (p[len - 1u] == '\n' || p[len - 1u] == '\r' ||
+                        p[len - 1u] == ' ' || p[len - 1u] == '\t')) {
+        --len;
+    }
+    if (len == 0u) return GM_DENY_NONE;
+    if (len > 7u && strncmp(p, "bundle:", 7u) == 0) {
+        const char *val = p + 7u;
+        size_t vlen = len - 7u;
+        while (vlen > 0u && (*val == ' ' || *val == '\t')) { ++val; --vlen; }
+        if (vlen > 0u && bundleId && bundleId[0] &&
+            strlen(bundleId) == vlen && strncmp(bundleId, val, vlen) == 0) {
+            return GM_DENY_BUNDLE;
+        }
+    } else if (len > 5u && strncmp(p, "proc:", 5u) == 0) {
+        const char *val = p + 5u;
+        size_t vlen = len - 5u;
+        while (vlen > 0u && (*val == ' ' || *val == '\t')) { ++val; --vlen; }
+        if (vlen > 0u && procName && procName[0] &&
+            strlen(procName) == vlen && strncmp(procName, val, vlen) == 0) {
+            return GM_DENY_PROC;
+        }
+    } else if (memchr(p, '.', len) != NULL) {
+        if (bundleId && bundleId[0] &&
+            strlen(bundleId) == len && strncmp(bundleId, p, len) == 0) {
+            return GM_DENY_BUNDLE;
+        }
+    } else {
+        if (procName && procName[0] &&
+            strlen(procName) == len && strncmp(procName, p, len) == 0) {
+            return GM_DENY_PROC;
+        }
+    }
+    return GM_DENY_NONE;
+}
+
+static inline gm_deny_kind_t garnet_vt_denylist_check_stream(FILE *fp,
+                                                             const char *bundleId,
+                                                             const char *procName) {
+    if (!fp) return GM_DENY_NONE;
+    char buf[512];
+    while (fgets(buf, (int)sizeof(buf), fp) != NULL) {
+        const size_t blen = strlen(buf);
+        if (blen > 0u && buf[blen - 1u] != '\n') {
+            int ch;
+            while ((ch = fgetc(fp)) != EOF && ch != '\n') {}
+        }
+        const gm_deny_kind_t hit = garnet_vt_denylist_line_matches(buf, bundleId, procName);
+        if (hit != GM_DENY_NONE) return hit;
+    }
+    return GM_DENY_NONE;
+}
+
+static inline gm_deny_kind_t garnet_vt_denylist_eval(gm_proc_class_t cls,
+                                                     const char *path,
+                                                     const char *bundleId,
+                                                     const char *procName,
+                                                     int *openErrOut) {
+    if (openErrOut) *openErrOut = 0;
+    if (cls != GM_PROC_OTHER) return GM_DENY_NONE;
+    if (garnet_vt_denylist_builtin_match(bundleId, procName)) return GM_DENY_BUILTIN;
+    if (!path || !path[0]) return GM_DENY_NONE;
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        if (openErrOut) *openErrOut = errno;
+        return GM_DENY_NONE;
+    }
+    const gm_deny_kind_t hit = garnet_vt_denylist_check_stream(fp, bundleId, procName);
+    fclose(fp);
+    return hit;
+}
+
+static inline bool garnet_vt_video_sharing(gm_proc_class_t cls,
+                                           const char *optIn,
+                                           const char *disabled,
+                                           uint32_t abiMinor,
+                                           uint32_t infoFlags) {
+    return cls == GM_PROC_OTHER &&
+           (!disabled || strcmp(disabled, "1") != 0) &&
+           abiMinor >= 15u &&
+           (infoFlags & GM_GRNT_INFO_FLAG_VIDEO) != 0u &&
+           (infoFlags & GARNET_VT_INFO_FLAG_KILL_SWITCH) == 0u &&
+           (infoFlags & GARNET_VT_INFO_FLAG_VT_DENIED) == 0u &&
+           ((optIn && strcmp(optIn, "1") == 0) ||
+            (infoFlags & GARNET_VT_INFO_FLAG_VT_ENABLED) != 0u);
+}
+
+/* Sandbox-safe VT gate: readable kill-file and denylist checks remain enforced, while EPERM/EACCES
+ * from Seatbelt defers cleanly to the kernel Hello+QueryInfo flags (GM_GRNT_INFO_FLAG_* / GARNET_VT_INFO_FLAG_*). */
+static inline bool garnet_vt_gate_allows(gm_proc_class_t cls,
+                                         const char *optIn,
+                                         const char *disabled,
+                                         gm_kill_state_t killState,
+                                         int killErr,
+                                         gm_deny_kind_t denyHit,
+                                         int denyErr,
+                                         bool haveProbe,
+                                         uint32_t abiMinor,
+                                         uint32_t infoFlags) {
+    if (cls != GM_PROC_OTHER) return false;
+    if (disabled && strcmp(disabled, "1") == 0) return false;
+    if (killState == GM_KILL_PRESENT) return false;
+    if (killState == GM_KILL_UNREADABLE && killErr != EPERM && killErr != EACCES) return false;
+    if (denyHit != GM_DENY_NONE) return false;
+    if (denyErr != 0 && denyErr != ENOENT && denyErr != ENOTDIR && denyErr != EPERM && denyErr != EACCES)
+        return false;
+    if (!haveProbe) return false;
+    return garnet_vt_video_sharing(cls, optIn, disabled, abiMinor, infoFlags);
+}
