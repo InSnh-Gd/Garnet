@@ -535,12 +535,15 @@ public enum HardwareVideoSelfcheck {
                 detail: "Decode active (IODVDBundleName=GarnetVADriver, IOGVAHEVCDecode=\(hevcDecodeRaw ?? "1"), MACF=installed), IOGVAHEVCEncode absent",
                 remedy: "Verify Garnet.kext publishes IOGVAHEVCEncode or use libgarnetvt for hardware HEVC encode."
             )
-        } else if !requireFullStack && dvdBundle == nil && macfStatus == nil {
+        } else if !requireFullStack && dvdBundle == nil {
+            let detail = macfActive
+                ? "Garnet,WebKitMmapStatus=installed; AppleGVA IORegistry keys not published"
+                : "AppleGVA IORegistry keys and MACF status not published"
             gvaMacfCheck = VideoSelfcheckItem(
                 id: "kernel-gva-macf",
                 name: "AppleGVA & MACF Allowlist",
                 status: .warn,
-                detail: "AppleGVA IORegistry keys and MACF status not published"
+                detail: detail
             )
         } else {
             var missing: [String] = []

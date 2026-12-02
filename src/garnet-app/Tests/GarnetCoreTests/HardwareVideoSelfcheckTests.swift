@@ -226,6 +226,17 @@ func runHardwareVideoSelfcheckTests(tempRoot: URL, check: (String, Bool) -> Void
     check("evaluateKernelVideoPolicy fails closed when Garnet,WebKitMmapStatus is not installed",
           macfBrokenPolicy.gvaMacfCheck.status == .fail && !macfBrokenPolicy.macfActive)
 
+    let nonVaGvaMacfPolicy = HardwareVideoSelfcheck.evaluateKernelVideoPolicy(
+        bootArgs: "amfi=0x80",
+        driverIoreg: "\"Garnet,BootState\" = \"ARMED\"\n\"Garnet,WebKitMmapStatus\" = \"installed\"\n",
+        accelIoreg: "\"Garnet,DisplayActive\" = Yes\n",
+        vcnCtl: nil,
+        requireFullStack: false
+    )
+    check("evaluateKernelVideoPolicy warns (not fails) when requireFullStack is false with MACF installed and no IODVDBundleName",
+          nonVaGvaMacfPolicy.gvaMacfCheck.status == .warn && nonVaGvaMacfPolicy.macfActive && !nonVaGvaMacfPolicy.gvaActive
+          && nonVaGvaMacfPolicy.vcnCheck.status == .warn)
+
     // 5. Full selfcheck with smoke binary absent -> gracefully skips smoke, passes overall.
     let sysRoot = work.appendingPathComponent("sysroot")
     try seedVADriverAndSharedRadv(in: sysRoot)
@@ -292,4 +303,17 @@ func runHardwareVideoSelfcheckTests(tempRoot: URL, check: (String, Bool) -> Void
     let verVideo = VerifyManager.run(vmLoadOnly: false, videoOnly: true, env: env, environment: [:])
     check("VerifyManager videoOnly mode passes on healthy video stack",
           verVideo.passed && verVideo.mode == "video" && verVideo.videoSelfcheck?.passed == true)
+
+    // 11. Non-VA-GVA / v0.2.0 host (GarnetVADriver.bundle absent, MACF installed, no IODVDBundleName) warns and passes native verify.
+    let noVaSysRoot = work.appendingPathComponent("sysroot-no-vadriver")
+    try fm.createDirectory(at: noVaSysRoot, withIntermediateDirectories: true)
+    let noVaMock = VideoSelfcheckMockRunner()
+    noVaMock.accelIoreg = "+-o GarnetAccelerator  <class GarnetAccelerator>\n  \"Garnet,DisplayActive\" = Yes\n"
+    let noVaEnv = HostEnvironment(sysRoot: noVaSysRoot, runner: noVaMock, effectiveUID: 501)
+    let noVaVideoRep = HardwareVideoSelfcheck.run(env: noVaEnv, runLiveSmoke: false, requireFullStack: false, environment: [:])
+    let noVaVerify = VerifyManager.run(vmLoadOnly: false, videoOnly: false, env: noVaEnv, environment: [:])
+    let noVaGvaCheck = noVaVideoRep.checks.first(where: { $0.id == "kernel-gva-macf" })
+    check("VerifyManager native mode passes with degraded warning on non-VA-GVA host when MACF is installed",
+          noVaVideoRep.passed && noVaVideoRep.degraded && noVaGvaCheck?.status == .warn
+          && noVaVerify.passed && noVaVerify.videoSelfcheck?.passed == true)
 }
