@@ -1,0 +1,1684 @@
+#include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "garnet_vt_av1.h"
+#include "garnet_vt_av1_decode.h"
+#include "garnet_vt_device.h"
+#include "garnet_vt_engine.h"
+#include "garnet_vt_h264.h"
+#include "garnet_vt_h265.h"
+#include "garnet_vt_images.h"
+#include "garnet_vt_import.h"
+#include "garnet_vt_pipeline.h"
+#include "garnet_vt_session.h"
+#include "garnet_vt_surface_layout.h"
+#include "garnet_vt_vp9.h"
+
+/* ---------- Bitstream writer helpers ---------- */
+
+struct bit_writer {
+    uint8_t data[1024];
+    size_t bits;
+};
+
+static void bw_put(struct bit_writer *w, uint32_t value, unsigned count) {
+    assert(w->bits + count <= sizeof(w->data) * 8);
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned bit = (value >> (count - 1u - i)) & 1u;
+        const size_t pos = w->bits++;
+        if (bit) w->data[pos >> 3] |= (uint8_t)(1u << (7u - (pos & 7u)));
+    }
+}
+
+static void bw_ue(struct bit_writer *w, uint32_t value) {
+    const uint32_t codeNum = value + 1u;
+    unsigned bits = 0;
+    for (uint32_t v = codeNum; v; v >>= 1) ++bits;
+    bw_put(w, 0, bits - 1u);
+    bw_put(w, codeNum, bits);
+}
+
+static void bw_rbsp_trailing(struct bit_writer *w) {
+    bw_put(w, 1, 1);
+    while (w->bits & 7u) bw_put(w, 0, 1);
+}
+
+static size_t rbsp_to_ebsp(const uint8_t *rbsp, size_t rbspBytes, uint8_t *ebsp, size_t cap,
+                           const uint8_t *header, size_t headerBytes) {
+    size_t out = 0;
+    assert(headerBytes <= cap);
+    memcpy(ebsp, header, headerBytes);
+    out += headerBytes;
+    unsigned zeros = 0;
+    for (size_t i = 0; i < rbspBytes; ++i) {
+        if (zeros == 2 && rbsp[i] <= 3) {
+            assert(out < cap);
+            ebsp[out++] = 3;
+            zeros = 0;
+        }
+        assert(out < cap);
+        ebsp[out++] = rbsp[i];
+        zeros = rbsp[i] == 0 ? zeros + 1u : 0;
+    }
+    return out;
+}
+
+/* ---------- Mock Vulkan Environment with Concurrency & Timeline Tracking ---------- */
+
+static struct {
+    _Atomic uint64_t nextHandle;
+    _Atomic unsigned createdInstances;
+    _Atomic unsigned destroyedInstances;
+    _Atomic unsigned createdDevices;
+    _Atomic unsigned destroyedDevices;
+    _Atomic unsigned liveSessions;
+    _Atomic unsigned liveParams;
+    _Atomic unsigned liveImages;
+    _Atomic unsigned liveViews;
+    _Atomic unsigned liveBuffers;
+    _Atomic unsigned liveMemories;
+    _Atomic unsigned liveCmdPools;
+    _Atomic unsigned liveSemaphores;
+    _Atomic unsigned liveQueryPools;
+
+    _Atomic int videoQueueActive;
+    _Atomic int transferQueueActive;
+    _Atomic unsigned videoSubmitCount;
+    _Atomic unsigned transferSubmitCount;
+    _Atomic unsigned waitIdleCount;
+    _Atomic bool raceDetected;
+
+    _Atomic uint64_t completedTimeline;
+    _Atomic bool manualTimeline;
+    _Atomic VkResult forcedSubmitResult;
+    _Atomic VkResult forcedWaitResult;
+    _Atomic unsigned waitPollCount;
+    _Atomic unsigned timeoutPollsRemaining;
+    _Atomic bool offer12BitFormat;
+    _Atomic unsigned encodeSubmitCount;
+    _Atomic unsigned decodeSubmitCount;
+    _Atomic uintptr_t completedSingleSem;
+    _Atomic uint64_t completedSingleVal;
+    _Atomic uintptr_t lastSignaledSem;
+
+    uint8_t encodePayload[64];
+    size_t encodePayloadLen;
+} m;
+
+static void mock_init(void) {
+    memset(&m, 0, sizeof(m));
+    atomic_store(&m.nextHandle, 1000);
+    atomic_store(&m.forcedSubmitResult, VK_SUCCESS);
+    atomic_store(&m.forcedWaitResult, VK_SUCCESS);
+    atomic_store(&m.offer12BitFormat, true);
+    static const uint8_t sampleAnnexB[] = {0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0x43, 0x65};
+    memcpy(m.encodePayload, sampleAnnexB, sizeof(sampleAnnexB));
+    m.encodePayloadLen = sizeof(sampleAnnexB);
+}
+
+static uint64_t next_id(void) {
+    return atomic_fetch_add(&m.nextHandle, 1) + 1;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mk_create_instance(const VkInstanceCreateInfo *info,
+                                                        const VkAllocationCallbacks *alloc,
+                                                        VkInstance *out) {
+    (void)info; (void)alloc;
+    atomic_fetch_add(&m.createdInstances, 1);
+    *out = (VkInstance)(uintptr_t)next_id();
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mk_destroy_instance(VkInstance inst, const VkAllocationCallbacks *alloc) {
+    (void)alloc;
+    if (inst) atomic_fetch_add(&m.destroyedInstances, 1);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mk_enum_physical(VkInstance inst, uint32_t *count, VkPhysicalDevice *out) {
+    (void)inst;
+    if (!out) { *count = 1; return VK_SUCCESS; }
+    *count = 1;
+    out[0] = (VkPhysicalDevice)(uintptr_t)0x1111;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mk_enum_dev_exts(VkPhysicalDevice pd, const char *layer,
+                                                      uint32_t *count, VkExtensionProperties *props) {
+    (void)pd; (void)layer;
+    static const char *const exts[] = {
+        VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
+        VK_KHR_VIDEO_QUEUE_EXTENSION_NAME,
+        VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME,
+        VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME,
+        VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME,
+        VK_KHR_VIDEO_DECODE_H265_EXTENSION_NAME,
+        VK_KHR_VIDEO_DECODE_AV1_EXTENSION_NAME,
+        VK_KHR_VIDEO_DECODE_VP9_EXTENSION_NAME,
+        VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME,
+        VK_KHR_VIDEO_ENCODE_H265_EXTENSION_NAME,
+        VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME,
+        VK_VALVE_VIDEO_ENCODE_RGB_CONVERSION_EXTENSION_NAME,
+    };
+    const uint32_t n = (uint32_t)(sizeof(exts) / sizeof(exts[0]));
+    if (!props) { *count = n; return VK_SUCCESS; }
+    for (uint32_t i = 0; i < *count && i < n; ++i) {
+        memset(&props[i], 0, sizeof(props[i]));
+        strncpy(props[i].extensionName, exts[i], VK_MAX_EXTENSION_NAME_SIZE - 1);
+    }
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mk_queue_families(VkPhysicalDevice pd, uint32_t *count,
+                                                    VkQueueFamilyProperties *props) {
+    (void)pd;
+    static const VkQueueFamilyProperties fams[] = {
+        { .queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, .queueCount = 1 },
+        { .queueFlags = VK_QUEUE_VIDEO_DECODE_BIT_KHR, .queueCount = 1 },
+        { .queueFlags = VK_QUEUE_VIDEO_ENCODE_BIT_KHR, .queueCount = 1 },
+        { .queueFlags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, .queueCount = 1 },
+    };
+    const uint32_t n = (uint32_t)(sizeof(fams) / sizeof(fams[0]));
+    if (!props) { *count = n; return; }
+    for (uint32_t i = 0; i < *count && i < n; ++i) props[i] = fams[i];
+}
+
+static VKAPI_ATTR void VKAPI_CALL mk_get_features2(VkPhysicalDevice pd, VkPhysicalDeviceFeatures2 *features) {
+    (void)pd;
+    for (VkBaseOutStructure *n = features->pNext; n; n = n->pNext) {
+        if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+            VkPhysicalDeviceVulkan12Features *f = (VkPhysicalDeviceVulkan12Features *)n;
+            f->timelineSemaphore = VK_TRUE;
+            f->hostQueryReset = VK_TRUE;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
+            ((VkPhysicalDeviceVulkan13Features *)n)->synchronization2 = VK_TRUE;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_DECODE_VP9_FEATURES_KHR) {
+            ((VkPhysicalDeviceVideoDecodeVP9FeaturesKHR *)n)->videoDecodeVP9 = VK_TRUE;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_ENCODE_AV1_FEATURES_KHR) {
+            ((VkPhysicalDeviceVideoEncodeAV1FeaturesKHR *)n)->videoEncodeAV1 = VK_TRUE;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_ENCODE_RGB_CONVERSION_FEATURES_VALVE) {
+            ((VkPhysicalDeviceVideoEncodeRgbConversionFeaturesVALVE *)n)->videoEncodeRgbConversion = VK_TRUE;
+        }
+    }
+}
+
+static VKAPI_ATTR void VKAPI_CALL mk_get_props2(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *props) {
+    (void)pd;
+    for (VkBaseOutStructure *n = props->pNext; n; n = n->pNext) {
+        if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT) {
+            ((VkPhysicalDeviceExternalMemoryHostPropertiesEXT *)n)->minImportedHostPointerAlignment = 4096;
+        }
+    }
+}
+
+static VKAPI_ATTR void VKAPI_CALL mk_get_mem_props(VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties *props) {
+    (void)pd;
+    *props = (VkPhysicalDeviceMemoryProperties){
+        .memoryTypeCount = 1,
+        .memoryTypes = {{
+            .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        }},
+    };
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mk_get_video_caps(VkPhysicalDevice pd, const VkVideoProfileInfoKHR *profile,
+                                                        VkVideoCapabilitiesKHR *caps) {
+    (void)pd; (void)profile;
+    caps->minBitstreamBufferOffsetAlignment = 128;
+    caps->minBitstreamBufferSizeAlignment = 256;
+    caps->pictureAccessGranularity = (VkExtent2D){16, 16};
+    caps->minCodedExtent = (VkExtent2D){16, 16};
+    caps->maxCodedExtent = (VkExtent2D){8192, 4352};
+    caps->maxDpbSlots = 17;
+    caps->maxActiveReferencePictures = 16;
+    for (VkBaseOutStructure *n = caps->pNext; n; n = n->pNext) {
+        if (n->sType == VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR) {
+            ((VkVideoDecodeCapabilitiesKHR *)n)->flags = VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR;
+        } else if (n->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR) {
+            VkVideoEncodeCapabilitiesKHR *e = (VkVideoEncodeCapabilitiesKHR *)n;
+            e->rateControlModes = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR |
+                                  VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR |
+                                  VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR;
+            e->maxRateControlLayers = 1;
+            e->maxBitrate = 100000000;
+        } else if (n->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_CAPABILITIES_KHR) {
+            VkVideoEncodeH264CapabilitiesKHR *h = (VkVideoEncodeH264CapabilitiesKHR *)n;
+            h->maxLevelIdc = STD_VIDEO_H264_LEVEL_IDC_5_2;
+            h->maxSliceCount = 1;
+            h->maxPPictureL0ReferenceCount = 1;
+            h->minQp = 0;
+            h->maxQp = 51;
+        } else if (n->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR) {
+            VkVideoEncodeH265CapabilitiesKHR *h = (VkVideoEncodeH265CapabilitiesKHR *)n;
+            h->maxLevelIdc = STD_VIDEO_H265_LEVEL_IDC_5_2;
+            h->maxSliceSegmentCount = 1;
+            h->maxPPictureL0ReferenceCount = 1;
+            h->minQp = 0;
+            h->maxQp = 51;
+        }
+    }
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mk_get_video_formats(VkPhysicalDevice pd,
+                                                           const VkPhysicalDeviceVideoFormatInfoKHR *info,
+                                                           uint32_t *count, VkVideoFormatPropertiesKHR *props) {
+    (void)pd; (void)info;
+    VkFormat fmts[4];
+    uint32_t n = 0;
+    fmts[n++] = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+    fmts[n++] = VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+    if (atomic_load(&m.offer12BitFormat))
+        fmts[n++] = VK_FORMAT_G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16;
+    if (!props) { *count = n; return VK_SUCCESS; }
+    for (uint32_t i = 0; i < *count && i < n; ++i) props[i].format = fmts[i];
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mk_create_device(VkPhysicalDevice pd, const VkDeviceCreateInfo *info,
+                                                       const VkAllocationCallbacks *alloc, VkDevice *out) {
+    (void)pd; (void)info; (void)alloc;
+    atomic_fetch_add(&m.createdDevices, 1);
+    *out = (VkDevice)(uintptr_t)next_id();
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mk_destroy_device(VkDevice dev, const VkAllocationCallbacks *alloc) {
+    (void)alloc;
+    if (dev) atomic_fetch_add(&m.destroyedDevices, 1);
+}
+
+static VKAPI_ATTR void VKAPI_CALL mk_get_queue(VkDevice dev, uint32_t family, uint32_t idx, VkQueue *out) {
+    (void)dev; (void)idx;
+    /* Encode family (1=decode, 2=encode, 3=transfer) in low bits of unique queue handle. */
+    *out = (VkQueue)(uintptr_t)((next_id() << 4) | (family & 0xFu));
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mk_queue_submit(VkQueue queue, uint32_t count,
+                                                      const VkSubmitInfo *submits, VkFence fence) {
+    (void)fence;
+    const uint32_t fam = (uint32_t)((uintptr_t)queue & 0xFu);
+    const bool isTransfer = (fam == 3u || fam == 0u);
+    _Atomic int *guard = isTransfer ? &m.transferQueueActive : &m.videoQueueActive;
+    if (atomic_fetch_add(guard, 1) != 0) atomic_store(&m.raceDetected, true);
+    /* Short hold to expose unlocked concurrent submissions deterministically. */
+    for (volatile int spin = 0; spin < 200; ++spin) {}
+    if (isTransfer) atomic_fetch_add(&m.transferSubmitCount, 1);
+    else atomic_fetch_add(&m.videoSubmitCount, 1);
+    const VkResult forced = atomic_load(&m.forcedSubmitResult);
+    if (forced == VK_SUCCESS) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (submits[i].signalSemaphoreCount > 0 && submits[i].pSignalSemaphores)
+                atomic_store(&m.lastSignaledSem, (uintptr_t)submits[i].pSignalSemaphores[0]);
+            if (atomic_load(&m.manualTimeline)) continue;
+            for (const VkBaseInStructure *n = submits[i].pNext; n; n = n->pNext) {
+                if (n->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) {
+                    const VkTimelineSemaphoreSubmitInfo *tl = (const void *)n;
+                    for (uint32_t s = 0; s < tl->signalSemaphoreValueCount; ++s) {
+                        uint64_t cur = atomic_load(&m.completedTimeline);
+                        while (tl->pSignalSemaphoreValues[s] > cur &&
+                               !atomic_compare_exchange_weak(&m.completedTimeline, &cur,
+                                                             tl->pSignalSemaphoreValues[s])) {}
+                    }
+                }
+            }
+        }
+    }
+    atomic_fetch_sub(guard, 1);
+    return forced;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mk_queue_wait_idle(VkQueue queue) {
+    const uint32_t fam = (uint32_t)((uintptr_t)queue & 0xFu);
+    const bool isTransfer = (fam == 3u || fam == 0u);
+    _Atomic int *guard = isTransfer ? &m.transferQueueActive : &m.videoQueueActive;
+    if (atomic_fetch_add(guard, 1) != 0) atomic_store(&m.raceDetected, true);
+    for (volatile int spin = 0; spin < 200; ++spin) {}
+    atomic_fetch_add(&m.waitIdleCount, 1);
+    atomic_fetch_sub(guard, 1);
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mk_create_cmd_pool(VkDevice d, const VkCommandPoolCreateInfo *i,
+                                                         const VkAllocationCallbacks *a, VkCommandPool *o) {
+    (void)d; (void)i; (void)a;
+    *o = (VkCommandPool)(uintptr_t)next_id();
+    atomic_fetch_add(&m.liveCmdPools, 1);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL mk_destroy_cmd_pool(VkDevice d, VkCommandPool p, const VkAllocationCallbacks *a) {
+    (void)d; (void)a;
+    if (p) { assert(atomic_load(&m.liveCmdPools) > 0); atomic_fetch_sub(&m.liveCmdPools, 1); }
+}
+static VKAPI_ATTR VkResult VKAPI_CALL mk_reset_cmd_pool(VkDevice d, VkCommandPool p, VkCommandPoolResetFlags f) {
+    (void)d; (void)p; (void)f; return VK_SUCCESS;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL mk_alloc_cmds(VkDevice d, const VkCommandBufferAllocateInfo *i,
+                                                    VkCommandBuffer *o) {
+    (void)d;
+    for (uint32_t k = 0; k < i->commandBufferCount; ++k) o[k] = (VkCommandBuffer)(uintptr_t)next_id();
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL mk_begin_cmd(VkCommandBuffer c, const VkCommandBufferBeginInfo *i) {
+    (void)c; (void)i; return VK_SUCCESS;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL mk_end_cmd(VkCommandBuffer c) { (void)c; return VK_SUCCESS; }
+static VKAPI_ATTR VkResult VKAPI_CALL mk_create_sem(VkDevice d, const VkSemaphoreCreateInfo *i,
+                                                    const VkAllocationCallbacks *a, VkSemaphore *o) {
+    (void)d; (void)i; (void)a;
+    *o = (VkSemaphore)(uintptr_t)next_id();
+    atomic_fetch_add(&m.liveSemaphores, 1);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL mk_destroy_sem(VkDevice d, VkSemaphore s, const VkAllocationCallbacks *a) {
+    (void)d; (void)a;
+    if (s) { assert(atomic_load(&m.liveSemaphores) > 0); atomic_fetch_sub(&m.liveSemaphores, 1); }
+}
+static VKAPI_ATTR VkResult VKAPI_CALL mk_wait_sems(VkDevice d, const VkSemaphoreWaitInfo *info, uint64_t timeout) {
+    (void)d; (void)timeout;
+    atomic_fetch_add(&m.waitPollCount, 1);
+    const VkResult forced = atomic_load(&m.forcedWaitResult);
+    if (forced != VK_SUCCESS) return forced;
+    unsigned rem = atomic_load(&m.timeoutPollsRemaining);
+    while (rem > 0) {
+        if (atomic_compare_exchange_weak(&m.timeoutPollsRemaining, &rem, rem - 1))
+            return VK_TIMEOUT;
+    }
+    if (atomic_load(&m.manualTimeline)) {
+        const uint64_t cur = atomic_load(&m.completedTimeline);
+        const uintptr_t singleSem = atomic_load(&m.completedSingleSem);
+        const uint64_t singleVal = atomic_load(&m.completedSingleVal);
+        for (uint32_t i = 0; i < info->semaphoreCount; ++i) {
+            const uint64_t doneVal = ((uintptr_t)info->pSemaphores[i] == singleSem && singleVal > cur) ? singleVal : cur;
+            if (doneVal < info->pValues[i]) return VK_TIMEOUT;
+        }
+    }
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mk_create_buf(VkDevice d, const VkBufferCreateInfo *i,
+                                                    const VkAllocationCallbacks *a, VkBuffer *o) {
+    (void)d; (void)a;
+    uint64_t *meta = calloc(1, sizeof(uint64_t));
+    assert(meta != NULL);
+    *meta = i->size;
+    *o = (VkBuffer)(uintptr_t)meta;
+    atomic_fetch_add(&m.liveBuffers, 1);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL mk_destroy_buf(VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) {
+    (void)d; (void)a;
+    if (b) {
+        assert(atomic_load(&m.liveBuffers) > 0);
+        atomic_fetch_sub(&m.liveBuffers, 1);
+        free((void *)(uintptr_t)b);
+    }
+}
+static VKAPI_ATTR void VKAPI_CALL mk_buf_mem_reqs2(VkDevice d, const VkBufferMemoryRequirementsInfo2 *q,
+                                                   VkMemoryRequirements2 *o) {
+    (void)d;
+    const uint64_t sz = *(const uint64_t *)(uintptr_t)q->buffer;
+    o->memoryRequirements = (VkMemoryRequirements){ .size = sz, .alignment = 4096, .memoryTypeBits = 1 };
+}
+static VKAPI_ATTR VkResult VKAPI_CALL mk_bind_buf(VkDevice d, VkBuffer b, VkDeviceMemory mem, VkDeviceSize off) {
+    (void)d; (void)b; (void)mem; (void)off; return VK_SUCCESS;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL mk_host_ptr_props(VkDevice d, VkExternalMemoryHandleTypeFlagBits h,
+                                                        const void *ptr, VkMemoryHostPointerPropertiesEXT *o) {
+    (void)d; (void)h; (void)ptr;
+    o->memoryTypeBits = 1;
+    return VK_SUCCESS;
+}
+
+struct mock_mem {
+    void *buf;
+    bool external;
+    size_t bytes;
+};
+
+static VKAPI_ATTR VkResult VKAPI_CALL mk_alloc_mem(VkDevice d, const VkMemoryAllocateInfo *info,
+                                                   const VkAllocationCallbacks *a, VkDeviceMemory *o) {
+    (void)d; (void)a;
+    struct mock_mem *mm = calloc(1, sizeof(*mm));
+    assert(mm != NULL);
+    mm->bytes = (size_t)info->allocationSize;
+    for (const VkBaseInStructure *n = info->pNext; n; n = n->pNext) {
+        if (n->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT) {
+            mm->buf = ((const VkImportMemoryHostPointerInfoEXT *)n)->pHostPointer;
+            mm->external = true;
+        }
+    }
+    if (!mm->external && mm->bytes > 0) {
+        mm->buf = calloc(1, mm->bytes);
+        assert(mm->buf != NULL);
+    }
+    *o = (VkDeviceMemory)(uintptr_t)mm;
+    atomic_fetch_add(&m.liveMemories, 1);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL mk_free_mem(VkDevice d, VkDeviceMemory mem, const VkAllocationCallbacks *a) {
+    (void)d; (void)a;
+    if (mem) {
+        assert(atomic_load(&m.liveMemories) > 0);
+        atomic_fetch_sub(&m.liveMemories, 1);
+        struct mock_mem *mm = (struct mock_mem *)(uintptr_t)mem;
+        if (!mm->external) free(mm->buf);
+        free(mm);
+    }
+}
+static VKAPI_ATTR VkResult VKAPI_CALL mk_map_mem(VkDevice d, VkDeviceMemory mem, VkDeviceSize off,
+                                                 VkDeviceSize sz, VkMemoryMapFlags f, void **out) {
+    (void)d; (void)sz; (void)f;
+    struct mock_mem *mm = (struct mock_mem *)(uintptr_t)mem;
+    *out = (uint8_t *)mm->buf + off;
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL mk_unmap_mem(VkDevice d, VkDeviceMemory mem) { (void)d; (void)mem; }
+
+static VKAPI_ATTR VkResult VKAPI_CALL mk_create_img(VkDevice d, const VkImageCreateInfo *i,
+                                                    const VkAllocationCallbacks *a, VkImage *o) {
+    (void)d; (void)i; (void)a;
+    *o = (VkImage)(uintptr_t)next_id();
+    atomic_fetch_add(&m.liveImages, 1);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL mk_destroy_img(VkDevice d, VkImage img, const VkAllocationCallbacks *a) {
+    (void)d; (void)a;
+    if (img) { assert(atomic_load(&m.liveImages) > 0); atomic_fetch_sub(&m.liveImages, 1); }
+}
+static VKAPI_ATTR void VKAPI_CALL mk_img_mem_reqs2(VkDevice d, const VkImageMemoryRequirementsInfo2 *q,
+                                                   VkMemoryRequirements2 *o) {
+    (void)d; (void)q;
+    o->memoryRequirements = (VkMemoryRequirements){ .size = 4096, .alignment = 4096, .memoryTypeBits = 1 };
+}
+static VKAPI_ATTR VkResult VKAPI_CALL mk_bind_img(VkDevice d, VkImage img, VkDeviceMemory mem, VkDeviceSize off) {
+    (void)d; (void)img; (void)mem; (void)off; return VK_SUCCESS;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL mk_create_view(VkDevice d, const VkImageViewCreateInfo *i,
+                                                     const VkAllocationCallbacks *a, VkImageView *o) {
+    (void)d; (void)i; (void)a;
+    *o = (VkImageView)(uintptr_t)next_id();
+    atomic_fetch_add(&m.liveViews, 1);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL mk_destroy_view(VkDevice d, VkImageView v, const VkAllocationCallbacks *a) {
+    (void)d; (void)a;
+    if (v) { assert(atomic_load(&m.liveViews) > 0); atomic_fetch_sub(&m.liveViews, 1); }
+}
+static VKAPI_ATTR VkResult VKAPI_CALL mk_create_session(VkDevice d, const VkVideoSessionCreateInfoKHR *i,
+                                                        const VkAllocationCallbacks *a, VkVideoSessionKHR *o) {
+    (void)d; (void)i; (void)a;
+    *o = (VkVideoSessionKHR)(uintptr_t)next_id();
+    atomic_fetch_add(&m.liveSessions, 1);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL mk_destroy_session(VkDevice d, VkVideoSessionKHR s, const VkAllocationCallbacks *a) {
+    (void)d; (void)a;
+    if (s) { assert(atomic_load(&m.liveSessions) > 0); atomic_fetch_sub(&m.liveSessions, 1); }
+}
+static VKAPI_ATTR VkResult VKAPI_CALL mk_session_reqs(VkDevice d, VkVideoSessionKHR s, uint32_t *c,
+                                                      VkVideoSessionMemoryRequirementsKHR *r) {
+    (void)d; (void)s;
+    if (!r) { *c = 1; return VK_SUCCESS; }
+    r[0].memoryBindIndex = 0;
+    r[0].memoryRequirements.size = 4096;
+    r[0].memoryRequirements.memoryTypeBits = 1;
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL mk_bind_session(VkDevice d, VkVideoSessionKHR s, uint32_t c,
+                                                      const VkBindVideoSessionMemoryInfoKHR *i) {
+    (void)d; (void)s; (void)c; (void)i; return VK_SUCCESS;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL mk_create_params(VkDevice d, const VkVideoSessionParametersCreateInfoKHR *i,
+                                                       const VkAllocationCallbacks *a,
+                                                       VkVideoSessionParametersKHR *o) {
+    (void)d; (void)i; (void)a;
+    *o = (VkVideoSessionParametersKHR)(uintptr_t)next_id();
+    atomic_fetch_add(&m.liveParams, 1);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL mk_destroy_params(VkDevice d, VkVideoSessionParametersKHR p,
+                                                    const VkAllocationCallbacks *a) {
+    (void)d; (void)a;
+    if (p) { assert(atomic_load(&m.liveParams) > 0); atomic_fetch_sub(&m.liveParams, 1); }
+}
+static VKAPI_ATTR VkResult VKAPI_CALL mk_create_qpool(VkDevice d, const VkQueryPoolCreateInfo *i,
+                                                      const VkAllocationCallbacks *a, VkQueryPool *o) {
+    (void)d; (void)i; (void)a;
+    *o = (VkQueryPool)(uintptr_t)next_id();
+    atomic_fetch_add(&m.liveQueryPools, 1);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL mk_destroy_qpool(VkDevice d, VkQueryPool q, const VkAllocationCallbacks *a) {
+    (void)d; (void)a;
+    if (q) { assert(atomic_load(&m.liveQueryPools) > 0); atomic_fetch_sub(&m.liveQueryPools, 1); }
+}
+static VKAPI_ATTR void VKAPI_CALL mk_reset_qpool(VkDevice d, VkQueryPool q, uint32_t f, uint32_t c) {
+    (void)d; (void)q; (void)f; (void)c;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL mk_get_qpool(VkDevice d, VkQueryPool q, uint32_t first, uint32_t count,
+                                                   size_t dataSize, void *data, VkDeviceSize stride,
+                                                   VkQueryResultFlags flags) {
+    (void)d; (void)q; (void)first; (void)count; (void)stride; (void)flags;
+    assert(dataSize >= 3 * sizeof(uint32_t));
+    uint32_t *v = (uint32_t *)data;
+    v[0] = 0;
+    v[1] = (uint32_t)m.encodePayloadLen;
+    v[2] = VK_QUERY_RESULT_STATUS_COMPLETE_KHR;
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL mk_barrier2(VkCommandBuffer c, const VkDependencyInfo *d) { (void)c; (void)d; }
+static VKAPI_ATTR void VKAPI_CALL mk_copy_img_to_buf(VkCommandBuffer c, VkImage img, VkImageLayout l,
+                                                     VkBuffer b, uint32_t n, const VkBufferImageCopy *r) {
+    (void)c; (void)img; (void)l; (void)b; (void)n; (void)r;
+}
+static VKAPI_ATTR void VKAPI_CALL mk_copy_buf_to_img(VkCommandBuffer c, VkBuffer b, VkImage img, VkImageLayout l,
+                                                     uint32_t n, const VkBufferImageCopy *r) {
+    (void)c; (void)b; (void)img; (void)l; (void)n; (void)r;
+}
+static VKAPI_ATTR void VKAPI_CALL mk_begin_coding(VkCommandBuffer c, const VkVideoBeginCodingInfoKHR *i) {
+    (void)c; (void)i;
+}
+static VKAPI_ATTR void VKAPI_CALL mk_control_coding(VkCommandBuffer c, const VkVideoCodingControlInfoKHR *i) {
+    (void)c; (void)i;
+}
+static VKAPI_ATTR void VKAPI_CALL mk_decode_video(VkCommandBuffer c, const VkVideoDecodeInfoKHR *i) {
+    (void)c; (void)i;
+    atomic_fetch_add(&m.decodeSubmitCount, 1);
+}
+static VKAPI_ATTR void VKAPI_CALL mk_encode_video(VkCommandBuffer c, const VkVideoEncodeInfoKHR *i) {
+    (void)c;
+    atomic_fetch_add(&m.encodeSubmitCount, 1);
+    /* Write deterministic Annex B bytes into the mock destination bitstream buffer mapping if available. */
+    (void)i;
+}
+static VKAPI_ATTR void VKAPI_CALL mk_begin_query(VkCommandBuffer c, VkQueryPool q, uint32_t idx, VkQueryControlFlags f) {
+    (void)c; (void)q; (void)idx; (void)f;
+}
+static VKAPI_ATTR void VKAPI_CALL mk_end_query(VkCommandBuffer c, VkQueryPool q, uint32_t idx) {
+    (void)c; (void)q; (void)idx;
+}
+static VKAPI_ATTR void VKAPI_CALL mk_end_coding(VkCommandBuffer c, const VkVideoEndCodingInfoKHR *i) {
+    (void)c; (void)i;
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL mk_dev_proc(VkDevice dev, const char *name) {
+    (void)dev;
+    if (!strcmp(name, "vkGetDeviceQueue")) return (PFN_vkVoidFunction)mk_get_queue;
+    if (!strcmp(name, "vkQueueSubmit")) return (PFN_vkVoidFunction)mk_queue_submit;
+    if (!strcmp(name, "vkQueueWaitIdle")) return (PFN_vkVoidFunction)mk_queue_wait_idle;
+    if (!strcmp(name, "vkCreateCommandPool")) return (PFN_vkVoidFunction)mk_create_cmd_pool;
+    if (!strcmp(name, "vkDestroyCommandPool")) return (PFN_vkVoidFunction)mk_destroy_cmd_pool;
+    if (!strcmp(name, "vkResetCommandPool")) return (PFN_vkVoidFunction)mk_reset_cmd_pool;
+    if (!strcmp(name, "vkAllocateCommandBuffers")) return (PFN_vkVoidFunction)mk_alloc_cmds;
+    if (!strcmp(name, "vkBeginCommandBuffer")) return (PFN_vkVoidFunction)mk_begin_cmd;
+    if (!strcmp(name, "vkEndCommandBuffer")) return (PFN_vkVoidFunction)mk_end_cmd;
+    if (!strcmp(name, "vkCreateSemaphore")) return (PFN_vkVoidFunction)mk_create_sem;
+    if (!strcmp(name, "vkDestroySemaphore")) return (PFN_vkVoidFunction)mk_destroy_sem;
+    if (!strcmp(name, "vkWaitSemaphores")) return (PFN_vkVoidFunction)mk_wait_sems;
+    if (!strcmp(name, "vkCreateBuffer")) return (PFN_vkVoidFunction)mk_create_buf;
+    if (!strcmp(name, "vkDestroyBuffer")) return (PFN_vkVoidFunction)mk_destroy_buf;
+    if (!strcmp(name, "vkGetBufferMemoryRequirements2")) return (PFN_vkVoidFunction)mk_buf_mem_reqs2;
+    if (!strcmp(name, "vkBindBufferMemory")) return (PFN_vkVoidFunction)mk_bind_buf;
+    if (!strcmp(name, "vkGetMemoryHostPointerPropertiesEXT")) return (PFN_vkVoidFunction)mk_host_ptr_props;
+    if (!strcmp(name, "vkAllocateMemory")) return (PFN_vkVoidFunction)mk_alloc_mem;
+    if (!strcmp(name, "vkFreeMemory")) return (PFN_vkVoidFunction)mk_free_mem;
+    if (!strcmp(name, "vkMapMemory")) return (PFN_vkVoidFunction)mk_map_mem;
+    if (!strcmp(name, "vkUnmapMemory")) return (PFN_vkVoidFunction)mk_unmap_mem;
+    if (!strcmp(name, "vkCreateImage")) return (PFN_vkVoidFunction)mk_create_img;
+    if (!strcmp(name, "vkDestroyImage")) return (PFN_vkVoidFunction)mk_destroy_img;
+    if (!strcmp(name, "vkGetImageMemoryRequirements2")) return (PFN_vkVoidFunction)mk_img_mem_reqs2;
+    if (!strcmp(name, "vkBindImageMemory")) return (PFN_vkVoidFunction)mk_bind_img;
+    if (!strcmp(name, "vkCreateImageView")) return (PFN_vkVoidFunction)mk_create_view;
+    if (!strcmp(name, "vkDestroyImageView")) return (PFN_vkVoidFunction)mk_destroy_view;
+    if (!strcmp(name, "vkCreateVideoSessionKHR")) return (PFN_vkVoidFunction)mk_create_session;
+    if (!strcmp(name, "vkDestroyVideoSessionKHR")) return (PFN_vkVoidFunction)mk_destroy_session;
+    if (!strcmp(name, "vkGetVideoSessionMemoryRequirementsKHR")) return (PFN_vkVoidFunction)mk_session_reqs;
+    if (!strcmp(name, "vkBindVideoSessionMemoryKHR")) return (PFN_vkVoidFunction)mk_bind_session;
+    if (!strcmp(name, "vkCreateVideoSessionParametersKHR")) return (PFN_vkVoidFunction)mk_create_params;
+    if (!strcmp(name, "vkDestroyVideoSessionParametersKHR")) return (PFN_vkVoidFunction)mk_destroy_params;
+    if (!strcmp(name, "vkCreateQueryPool")) return (PFN_vkVoidFunction)mk_create_qpool;
+    if (!strcmp(name, "vkDestroyQueryPool")) return (PFN_vkVoidFunction)mk_destroy_qpool;
+    if (!strcmp(name, "vkResetQueryPool")) return (PFN_vkVoidFunction)mk_reset_qpool;
+    if (!strcmp(name, "vkGetQueryPoolResults")) return (PFN_vkVoidFunction)mk_get_qpool;
+    if (!strcmp(name, "vkCmdPipelineBarrier2")) return (PFN_vkVoidFunction)mk_barrier2;
+    if (!strcmp(name, "vkCmdCopyImageToBuffer")) return (PFN_vkVoidFunction)mk_copy_img_to_buf;
+    if (!strcmp(name, "vkCmdCopyBufferToImage")) return (PFN_vkVoidFunction)mk_copy_buf_to_img;
+    if (!strcmp(name, "vkCmdBeginVideoCodingKHR")) return (PFN_vkVoidFunction)mk_begin_coding;
+    if (!strcmp(name, "vkCmdControlVideoCodingKHR")) return (PFN_vkVoidFunction)mk_control_coding;
+    if (!strcmp(name, "vkCmdDecodeVideoKHR")) return (PFN_vkVoidFunction)mk_decode_video;
+    if (!strcmp(name, "vkCmdEncodeVideoKHR")) return (PFN_vkVoidFunction)mk_encode_video;
+    if (!strcmp(name, "vkCmdBeginQuery")) return (PFN_vkVoidFunction)mk_begin_query;
+    if (!strcmp(name, "vkCmdEndQuery")) return (PFN_vkVoidFunction)mk_end_query;
+    if (!strcmp(name, "vkCmdEndVideoCodingKHR")) return (PFN_vkVoidFunction)mk_end_coding;
+    return NULL;
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL mk_inst_proc(VkInstance inst, const char *name) {
+    (void)inst;
+    if (!strcmp(name, "vkCreateInstance")) return (PFN_vkVoidFunction)mk_create_instance;
+    if (!strcmp(name, "vkDestroyInstance")) return (PFN_vkVoidFunction)mk_destroy_instance;
+    if (!strcmp(name, "vkEnumeratePhysicalDevices")) return (PFN_vkVoidFunction)mk_enum_physical;
+    if (!strcmp(name, "vkEnumerateDeviceExtensionProperties")) return (PFN_vkVoidFunction)mk_enum_dev_exts;
+    if (!strcmp(name, "vkGetPhysicalDeviceQueueFamilyProperties")) return (PFN_vkVoidFunction)mk_queue_families;
+    if (!strcmp(name, "vkGetPhysicalDeviceFeatures2")) return (PFN_vkVoidFunction)mk_get_features2;
+    if (!strcmp(name, "vkGetPhysicalDeviceProperties2")) return (PFN_vkVoidFunction)mk_get_props2;
+    if (!strcmp(name, "vkGetPhysicalDeviceMemoryProperties")) return (PFN_vkVoidFunction)mk_get_mem_props;
+    if (!strcmp(name, "vkGetPhysicalDeviceVideoCapabilitiesKHR")) return (PFN_vkVoidFunction)mk_get_video_caps;
+    if (!strcmp(name, "vkGetPhysicalDeviceVideoFormatPropertiesKHR")) return (PFN_vkVoidFunction)mk_get_video_formats;
+    if (!strcmp(name, "vkCreateDevice")) return (PFN_vkVoidFunction)mk_create_device;
+    if (!strcmp(name, "vkDestroyDevice")) return (PFN_vkVoidFunction)mk_destroy_device;
+    if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)mk_dev_proc;
+    return NULL;
+}
+
+/* Mock surface owner refcount */
+static _Atomic int mockOwnerRefs;
+static void mock_retain(const void *owner) { (void)owner; atomic_fetch_add(&mockOwnerRefs, 1); }
+static void mock_release(const void *owner) {
+    (void)owner;
+    const int prev = atomic_fetch_sub(&mockOwnerRefs, 1);
+    assert(prev > 0);
+}
+static void *mock_lock(const void *owner, bool ro) { (void)ro; return (void *)owner; }
+static void mock_unlock(const void *owner, bool ro) { (void)owner; (void)ro; }
+
+static struct garnet_vt_surface_ops make_surface_ops(void) {
+    return (struct garnet_vt_surface_ops){
+        .retain = mock_retain,
+        .release = mock_release,
+        .lockSurface = mock_lock,
+        .unlockSurface = mock_unlock,
+    };
+}
+
+static void init_mock_imports(const struct garnet_video_device *dev, struct garnet_vt_import_device *imp) {
+    memset(imp, 0, sizeof(*imp));
+    imp->instance = dev->instance;
+    imp->physicalDevice = dev->physicalDevice;
+    imp->device = dev->device;
+    imp->instanceProc = dev->getInstanceProcAddr;
+    imp->proc = dev->getDeviceProcAddr;
+    imp->alignment = 4096;
+    imp->retain = mock_retain;
+    imp->release = mock_release;
+    imp->lockSurface = mock_lock;
+    imp->unlockSurface = mock_unlock;
+    assert(pthread_mutex_init(&imp->lock, NULL) == 0);
+}
+
+/* ---------- 1. Per-Queue VkQueue Locking & Refcounted Shared Device ---------- */
+
+struct submit_worker_arg {
+    struct garnet_vt_device *dev;
+    bool useTransfer;
+    bool useHandleFn;
+    unsigned iters;
+};
+
+static void *submit_worker_fn(void *arg) {
+    const struct submit_worker_arg *w = arg;
+    const VkQueue q = w->useTransfer ? w->dev->handles.graphicsQueue : w->dev->handles.videoQueue;
+    const VkSubmitInfo req = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    for (unsigned i = 0; i < w->iters; ++i) {
+        if (w->useHandleFn) {
+            assert(w->dev->handles.submit(q, 1, &req, VK_NULL_HANDLE) == VK_SUCCESS);
+        } else {
+            assert(garnet_vt_queue_submit(w->dev, q, 1, &req, VK_NULL_HANDLE) == VK_SUCCESS);
+        }
+        if ((i & 7u) == 0) {
+            assert(garnet_vt_queue_wait_idle(w->dev, q) == VK_SUCCESS);
+        }
+    }
+    return NULL;
+}
+
+static void test_queue_locking_and_shared_device(void) {
+    mock_init();
+
+    /* RADV path resolution supports both libgarnetvt.dylib and GarnetVADriver.bundle. */
+    char path[256];
+    assert(garnet_vt_radv_path("/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib",
+                               path, sizeof(path)) &&
+           !strcmp(path, "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib"));
+    assert(garnet_vt_radv_path("/Library/GPUBundles/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver",
+                               path, sizeof(path)) &&
+           !strcmp(path, "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib"));
+    assert(!garnet_vt_radv_path("/Library/GPUBundles/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver",
+                                path, 16));
+    assert(!garnet_vt_radv_path("/Library/GPUBundles/Other.bundle/Contents/MacOS/GarnetVADriver",
+                                path, sizeof(path)));
+
+    /* Standalone device (share == NULL) must serialize concurrent submits & wait-idle per queue. */
+    struct garnet_vt_device dev;
+    assert(garnet_vt_acquire_device(&dev, NULL, mk_inst_proc, VK_QUEUE_VIDEO_DECODE_BIT_KHR, true) == VK_SUCCESS);
+    assert(dev.queueLocksInitialized);
+    /* Unknown queue rejected fail-closed. */
+    assert(garnet_vt_queue_submit(&dev, (VkQueue)(uintptr_t)0xdeadbeef, 0, NULL, VK_NULL_HANDLE) ==
+           VK_ERROR_INITIALIZATION_FAILED);
+    assert(garnet_vt_queue_wait_idle(&dev, (VkQueue)(uintptr_t)0xdeadbeef) ==
+           VK_ERROR_INITIALIZATION_FAILED);
+
+    /* Holding decodeQueueLock must NOT block transferQueueLock (independent per-queue locks). */
+    assert(pthread_mutex_lock(&dev.decodeQueueLock) == 0);
+    assert(garnet_vt_queue_submit(&dev, dev.handles.graphicsQueue, 0, NULL, VK_NULL_HANDLE) == VK_SUCCESS);
+    assert(garnet_vt_queue_wait_idle(&dev, dev.handles.graphicsQueue) == VK_SUCCESS);
+    assert(pthread_mutex_unlock(&dev.decodeQueueLock) == 0);
+
+    pthread_t threads[8];
+    struct submit_worker_arg args[8];
+    for (unsigned t = 0; t < 8; ++t) {
+        args[t] = (struct submit_worker_arg){
+            .dev = &dev,
+            .useTransfer = (t >= 4),
+            .useHandleFn = ((t & 1u) != 0),
+            .iters = 64,
+        };
+        assert(pthread_create(&threads[t], NULL, submit_worker_fn, &args[t]) == 0);
+    }
+    for (unsigned t = 0; t < 8; ++t) assert(pthread_join(threads[t], NULL) == 0);
+    assert(!atomic_load(&m.raceDetected));
+    assert(atomic_load(&m.videoSubmitCount) == 4 * 64);
+    assert(atomic_load(&m.transferSubmitCount) == 4 * 64 + 1);
+    assert(atomic_load(&m.waitIdleCount) == 8 * 8 + 1);
+    garnet_vt_release_device(&dev);
+    assert(atomic_load(&m.destroyedDevices) == 1 && atomic_load(&m.destroyedInstances) == 1);
+
+    /* Encode device uses encodeQueueLock independently from decodeQueueLock/transferQueueLock. */
+    assert(garnet_vt_acquire_device(&dev, NULL, mk_inst_proc, VK_QUEUE_VIDEO_ENCODE_BIT_KHR, true) == VK_SUCCESS);
+    assert(pthread_mutex_lock(&dev.decodeQueueLock) == 0);
+    assert(garnet_vt_queue_submit(&dev, dev.handles.videoQueue, 0, NULL, VK_NULL_HANDLE) == VK_SUCCESS);
+    assert(pthread_mutex_unlock(&dev.decodeQueueLock) == 0);
+    garnet_vt_release_device(&dev);
+    assert(atomic_load(&m.destroyedDevices) == 2 && atomic_load(&m.destroyedInstances) == 2);
+
+    /* Refcounted shared device: 3 acquires share 1 VkDevice, closes only on final release. */
+    struct garnet_vt_shared_device *s1 = NULL, *s2 = NULL, *s3 = NULL;
+    assert(garnet_vt_acquire_shared_device(VK_QUEUE_VIDEO_DECODE_BIT_KHR, true, NULL, mk_inst_proc, &s1) == VK_SUCCESS);
+    assert(garnet_vt_shared_device_refcount(s1) == 1 && atomic_load(&m.createdDevices) == 3);
+    assert(garnet_vt_acquire_shared_device(VK_QUEUE_VIDEO_DECODE_BIT_KHR, true, NULL, mk_inst_proc, &s2) == VK_SUCCESS);
+    assert(s2 == s1 && garnet_vt_shared_device_refcount(s1) == 2 && atomic_load(&m.createdDevices) == 3);
+    garnet_vt_retain_shared_device(s1);
+    s3 = s1;
+    assert(garnet_vt_shared_device_refcount(s1) == 3);
+    assert(garnet_vt_shared_device_get(s1) != NULL);
+
+    garnet_vt_release_shared_device(s3);
+    assert(garnet_vt_shared_device_refcount(s1) == 2 && atomic_load(&m.destroyedDevices) == 2);
+    garnet_vt_release_shared_device(s2);
+    assert(garnet_vt_shared_device_refcount(s1) == 1 && atomic_load(&m.destroyedDevices) == 2);
+    garnet_vt_release_shared_device(s1);
+    assert(atomic_load(&m.destroyedDevices) == 3 && atomic_load(&m.destroyedInstances) == 3);
+}
+
+/* ---------- 2. Bounded 3-Slot Async Decode & Encode Ring Pipeline ---------- */
+
+struct ring_complete_log {
+    unsigned count;
+    uintptr_t cookies[16];
+    VkResult results[16];
+};
+
+static void on_ring_complete(void *ctx, struct garnet_vt_ring_slot *slot, VkResult res) {
+    struct ring_complete_log *log = ctx;
+    assert(log->count < 16);
+    log->cookies[log->count] = (uintptr_t)slot->userData;
+    log->results[log->count] = res;
+    ++log->count;
+}
+
+static void test_async_3slot_ring_pipeline(void) {
+    mock_init();
+    atomic_store(&mockOwnerRefs, 0);
+    atomic_store(&m.manualTimeline, true);
+
+    struct garnet_vt_device owner;
+    assert(garnet_vt_acquire_device(&owner, NULL, mk_inst_proc, VK_QUEUE_VIDEO_DECODE_BIT_KHR, true) == VK_SUCCESS);
+    const struct garnet_video_device *dev = &owner.handles;
+    struct garnet_vt_import_device imports;
+    init_mock_imports(dev, &imports);
+
+    struct garnet_vt_profile profile;
+    assert(garnet_vt_init_profile(&profile, 'avc1', VK_QUEUE_VIDEO_DECODE_BIT_KHR,
+                                  VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, 8,
+                                  STD_VIDEO_H264_PROFILE_IDC_HIGH, false) == VK_SUCCESS);
+    const struct garnet_vt_session sess = {
+        .handle = (VkVideoSessionKHR)(uintptr_t)77,
+        .operation = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR,
+        .bitstreamOffsetAlignment = 128,
+        .bitstreamSizeAlignment = 256,
+    };
+
+    struct garnet_vt_ring ring = {0};
+    assert(GARNET_VT_INFLIGHT_SLOTS == 3u);
+    assert(garnet_vt_ring_init(dev, false, NULL, &ring) == VK_SUCCESS);
+
+    /* Allocate 4 page-aligned mock IOSurface backings (256-byte row-aligned NV12). */
+    void *backings[4] = {0};
+    struct garnet_vt_surface surfaces[4] = {0};
+    for (unsigned i = 0; i < 4; ++i) {
+        assert(posix_memalign(&backings[i], 4096, 65536) == 0);
+        memset(backings[i], 0, 65536);
+        surfaces[i] = (struct garnet_vt_surface){
+            .id = 500u + i,
+            .base = (uintptr_t)backings[i],
+            .owner = backings[i],
+            .layout = {
+                .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                .width = 256, .height = 64, .bytes = 256u * 96u,
+                .offset = {0, 256u * 64u}, .pitch = {256, 256},
+            },
+        };
+    }
+
+    struct ring_complete_log log = {0};
+    VkCommandBuffer seenVideo[3] = {0};
+    VkBuffer seenBs[3] = {0};
+    VkImage seenOpt[3] = {0};
+    VkSemaphore seenSem[3] = {0};
+    uint64_t signals[3] = {0};
+
+    /* Submit 3 frames WITHOUT waiting: all 3 must stay in flight with distinct resources. */
+    for (unsigned f = 0; f < 3; ++f) {
+        struct garnet_vt_ring_slot *slot = NULL;
+        assert(garnet_vt_ring_acquire_slot(dev, &ring, &imports, true, true,
+                                           GARNET_VT_DEFAULT_TIMEOUT_NS, on_ring_complete, &log, &slot) == VK_SUCCESS);
+        assert(garnet_vt_ring_ensure_bitstream(dev, &sess, &profile.info, slot, 512, 1u << 20) == VK_SUCCESS);
+        assert(garnet_vt_ring_prepare_surface(dev, &imports, slot, &surfaces[f], (VkExtent2D){256, 64},
+                                              &profile.info, true) == VK_SUCCESS);
+        assert(!slot->usedStaging);
+        seenVideo[f] = slot->videoCmd;
+        seenBs[f] = slot->bitstream.buffer;
+        seenOpt[f] = slot->optimal.image;
+        seenSem[f] = slot->timeline;
+        assert(garnet_vt_ring_submit_slot(dev, &ring, slot, true, true, 16666667ull, (int32_t)f, 0,
+                                          (void *)(uintptr_t)(f + 1)) == VK_SUCCESS);
+        signals[f] = slot->signalValue;
+        assert(ring.inFlight == f + 1);
+    }
+    assert(log.count == 0);
+    assert(seenVideo[0] != seenVideo[1] && seenVideo[1] != seenVideo[2] && seenVideo[0] != seenVideo[2]);
+    assert(seenBs[0] != seenBs[1] && seenBs[1] != seenBs[2] && seenBs[0] != seenBs[2]);
+    assert(seenOpt[0] != seenOpt[1] && seenOpt[1] != seenOpt[2] && seenOpt[0] != seenOpt[2]);
+    assert(seenSem[0] != seenSem[1] && seenSem[1] != seenSem[2] && seenSem[0] != seenSem[2]);
+    assert(signals[0] == 2 && signals[1] == 2 && signals[2] == 2);
+    assert(imports.stagingFallbacks == 0);
+
+    /* Non-blocking poll when GPU hasn't completed frame 0 retires nothing. */
+    assert(garnet_vt_ring_poll_completed(&ring, &imports, on_ring_complete, &log) == VK_SUCCESS);
+    assert(log.count == 0 && ring.inFlight == 3);
+
+    /* Complete frame 0 only -> poll retires slot 0 in FIFO order, leaves 1 & 2 in flight. */
+    atomic_store(&m.completedSingleSem, (uintptr_t)seenSem[0]);
+    atomic_store(&m.completedSingleVal, signals[0]);
+    assert(garnet_vt_ring_poll_completed(&ring, &imports, on_ring_complete, &log) == VK_SUCCESS);
+    assert(log.count == 1 && log.cookies[0] == 1 && log.results[0] == VK_SUCCESS && ring.inFlight == 2);
+
+    /* Submit frame 3 into freed slot 0 (signalValue advances monotonically on slot 0's timeline). */
+    struct garnet_vt_ring_slot *slot3 = NULL;
+    assert(garnet_vt_ring_acquire_slot(dev, &ring, &imports, true, true,
+                                       GARNET_VT_DEFAULT_TIMEOUT_NS, on_ring_complete, &log, &slot3) == VK_SUCCESS);
+    assert(slot3->index == 0);
+    assert(garnet_vt_ring_prepare_surface(dev, &imports, slot3, &surfaces[3], (VkExtent2D){256, 64},
+                                          &profile.info, true) == VK_SUCCESS);
+    assert(garnet_vt_ring_submit_slot(dev, &ring, slot3, true, true, 16666667ull, 3, 0,
+                                      (void *)(uintptr_t)4) == VK_SUCCESS);
+    assert(slot3->signalValue == 4);
+    assert(ring.inFlight == 3);
+
+    /* Complete all remaining frames and verify clean FIFO drain on Flush. */
+    atomic_store(&m.completedTimeline, UINT64_MAX);
+    assert(garnet_vt_ring_drain(&ring, &imports, GARNET_VT_DEFAULT_TIMEOUT_NS, on_ring_complete, &log) == VK_SUCCESS);
+    assert(ring.inFlight == 0 && log.count == 4);
+    assert(log.cookies[0] == 1 && log.cookies[1] == 2 && log.cookies[2] == 3 && log.cookies[3] == 4);
+
+    garnet_vt_ring_destroy(dev, &ring);
+    assert(garnet_vt_import_purge(&imports));
+    pthread_mutex_destroy(&imports.lock);
+    garnet_vt_release_device(&owner);
+    for (unsigned i = 0; i < 4; ++i) free(backings[i]);
+    assert(atomic_load(&mockOwnerRefs) == 0);
+    assert(atomic_load(&m.liveCmdPools) == 0 && atomic_load(&m.liveSemaphores) == 0 &&
+           atomic_load(&m.liveBuffers) == 0 && atomic_load(&m.liveImages) == 0 &&
+           atomic_load(&m.liveMemories) == 0);
+
+    /* Encode ring allocates 3 distinct per-slot VkQueryPool feedback pools. */
+    assert(garnet_vt_acquire_device(&owner, NULL, mk_inst_proc, VK_QUEUE_VIDEO_ENCODE_BIT_KHR, true) == VK_SUCCESS);
+    struct garnet_vt_profile encProfile;
+    assert(garnet_vt_init_profile(&encProfile, 'avc1', VK_QUEUE_VIDEO_ENCODE_BIT_KHR,
+                                  VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, 8,
+                                  STD_VIDEO_H264_PROFILE_IDC_HIGH, false) == VK_SUCCESS);
+    struct garnet_vt_ring encRing = {0};
+    assert(garnet_vt_ring_init(&owner.handles, true, &encProfile.info, &encRing) == VK_SUCCESS);
+    assert(encRing.slots[0].feedback && encRing.slots[1].feedback && encRing.slots[2].feedback);
+    assert(encRing.slots[0].feedback != encRing.slots[1].feedback &&
+           encRing.slots[1].feedback != encRing.slots[2].feedback);
+    garnet_vt_ring_destroy(&owner.handles, &encRing);
+    garnet_vt_release_device(&owner);
+    assert(atomic_load(&m.liveQueryPools) == 0 && atomic_load(&m.liveCmdPools) == 0);
+}
+
+/* ---------- 3. Fault Recovery, DPB Slot Clear & Async Wedged-Session Teardown ---------- */
+
+struct wedged_dummy {
+    _Atomic int pollsBeforeReady;
+    _Atomic int pollCalls;
+    _Atomic int destroyed;
+};
+
+static bool wedged_poll_fn(void *s) {
+    struct wedged_dummy *d = s;
+    atomic_fetch_add(&d->pollCalls, 1);
+    int left = atomic_load(&d->pollsBeforeReady);
+    if (left < 0) return false; /* permanently hung */
+    if (left == 0) return true;
+    atomic_fetch_sub(&d->pollsBeforeReady, 1);
+    return false;
+}
+
+static void wedged_destroy_fn(void *s) {
+    struct wedged_dummy *d = s;
+    atomic_fetch_add(&d->destroyed, 1);
+}
+
+static void test_fault_recovery_and_async_teardown(void) {
+    mock_init();
+
+    /* Error mapping: GPU/driver/unsupported-SVC errors map to MalfunctionErr (never BadDataErr). */
+    assert(garnet_vt_decode_error_status(VK_SUCCESS, VK_SUCCESS, true, false) == GARNET_VT_STATUS_OK);
+    assert(garnet_vt_decode_error_status(VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR, VK_SUCCESS, false, false) ==
+           GARNET_VT_STATUS_BAD_DATA);
+    assert(garnet_vt_decode_error_status(VK_INCOMPLETE, VK_SUCCESS, false, false) == GARNET_VT_STATUS_BAD_DATA);
+    assert(garnet_vt_decode_error_status(VK_ERROR_DEVICE_LOST, VK_SUCCESS, true, true) == GARNET_VT_STATUS_MALFUNCTION);
+    assert(garnet_vt_decode_error_status(VK_SUCCESS, VK_TIMEOUT, true, true) == GARNET_VT_STATUS_MALFUNCTION);
+    assert(garnet_vt_decode_error_status(VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_SUCCESS, false, false) ==
+           GARNET_VT_STATUS_MALFUNCTION);
+    assert(garnet_vt_decode_error_status(VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR, VK_SUCCESS, false, false) ==
+           GARNET_VT_STATUS_MALFUNCTION);
+    assert(garnet_vt_decode_error_status(VK_ERROR_FORMAT_NOT_SUPPORTED, VK_SUCCESS, false, false) ==
+           GARNET_VT_STATUS_MALFUNCTION);
+
+    /* DPB slot clearing removes target reference slots across H.264, H.265, AV1, VP9. */
+    struct garnet_vt_h264_dpb h264Dpb = { .active = (1u << 0) | (1u << 2), .hasLastSetupSlot = true, .lastSetupSlot = 2 };
+    h264Dpb.references[2].FrameNum = 7;
+    garnet_vt_h264_dpb_clear_slot(&h264Dpb, 2);
+    assert(h264Dpb.active == (1u << 0) && h264Dpb.references[2].FrameNum == 0);
+
+    struct garnet_vt_h265_dpb h265Dpb = { .active = (1u << 1) | (1u << 3), .initialized = true };
+    h265Dpb.references[3].PicOrderCntVal = 42;
+    garnet_vt_h265_dpb_clear_slot(&h265Dpb, 3);
+    assert(h265Dpb.active == (1u << 1) && h265Dpb.references[3].PicOrderCntVal == 0);
+
+    struct garnet_vt_av1_dpb av1Dpb = { .initialized = true };
+    av1Dpb.slots[1].valid = true;
+    av1Dpb.slots[2].valid = true;
+    av1Dpb.map[0] = 1;
+    av1Dpb.map[1] = 2;
+    av1Dpb.mirrorMap[1] = 3;
+    garnet_vt_av1_dpb_clear_mask(&av1Dpb, (uint16_t)(1u << 2));
+    assert(av1Dpb.slots[1].valid && !av1Dpb.slots[2].valid &&
+           av1Dpb.map[0] == 1 && av1Dpb.map[1] == UINT8_MAX && av1Dpb.mirrorMap[1] == UINT8_MAX);
+
+    struct garnet_vt_vp9_dpb vp9Dpb = { .initialized = true };
+    vp9Dpb.references[0] = (struct garnet_vt_vp9_reference){ .extent = {640, 360}, .slot = 0 };
+    vp9Dpb.references[1] = (struct garnet_vt_vp9_reference){ .extent = {640, 360}, .slot = 4 };
+    garnet_vt_vp9_dpb_clear_mask(&vp9Dpb, (uint16_t)(1u << 4));
+    assert(vp9Dpb.references[0].slot == 0 && vp9Dpb.references[1].slot == -1 &&
+           vp9Dpb.references[1].extent.width == 0);
+
+    /* Async wedged-session retirement queue never blocks enqueue and destroys once GPU retires. */
+    struct garnet_vt_retire_queue q;
+    assert(garnet_vt_retire_queue_init(&q, 1000)); /* 1 ms poll interval for fast test */
+
+    struct wedged_dummy recovering = {0};
+    atomic_store(&recovering.pollsBeforeReady, 3);
+    const uint64_t t0 = garnet_vt_monotonic_ns();
+    assert(garnet_vt_retire_queue_enqueue(&q, &recovering, wedged_poll_fn, wedged_destroy_fn));
+    const uint64_t enqueueElapsedNs = garnet_vt_monotonic_ns() - t0;
+    assert(enqueueElapsedNs < 50000000ull); /* must return non-blocking (<50 ms) */
+
+    for (unsigned tries = 0; tries < 200 && atomic_load(&recovering.destroyed) == 0; ++tries)
+        usleep(2000);
+    assert(atomic_load(&recovering.destroyed) == 1);
+    assert(atomic_load(&recovering.pollCalls) >= 4);
+    assert(garnet_vt_retire_queue_retired(&q) == 1);
+    assert(garnet_vt_retire_queue_pending(&q) == 0);
+
+    /* Permanently hung GPU session stays quarantined (destroy NOT called while hung). */
+    struct wedged_dummy hung = {0};
+    atomic_store(&hung.pollsBeforeReady, -1);
+    assert(garnet_vt_retire_queue_enqueue(&q, &hung, wedged_poll_fn, wedged_destroy_fn));
+    usleep(15000);
+    assert(atomic_load(&hung.pollCalls) >= 2);
+    assert(atomic_load(&hung.destroyed) == 0);
+    assert(garnet_vt_retire_queue_pending(&q) == 1);
+
+    garnet_vt_retire_queue_shutdown(&q, false);
+    assert(atomic_load(&hung.destroyed) == 0);
+}
+
+/* ---------- 4. Portrait, Zero-Copy, VP9 SVC >2x, AV1 10/12-bit + Grain, HEVC HDR, Telemetry ---------- */
+
+static size_t build_vp9_frame(uint8_t *out, size_t cap, bool keyFrame, uint32_t w, uint32_t h,
+                              uint8_t refreshMask, uint8_t ref0, uint8_t ref1, uint8_t ref2) {
+    struct bit_writer bw = {0};
+    bw_put(&bw, 2, 2); /* frame_marker */
+    bw_put(&bw, 0, 1); /* profile_low */
+    bw_put(&bw, 0, 1); /* profile_high */
+    bw_put(&bw, 0, 1); /* show_existing_frame = 0 */
+    bw_put(&bw, keyFrame ? 0 : 1, 1);
+    bw_put(&bw, 1, 1); /* show_frame = 1 */
+    bw_put(&bw, 1, 1); /* error_resilient_mode = 1 */
+    if (keyFrame) {
+        bw_put(&bw, 0x498342u, 24);
+        bw_put(&bw, 2, 3); /* BT_709 */
+        bw_put(&bw, 0, 1); /* limited range */
+        bw_put(&bw, w - 1u, 16);
+        bw_put(&bw, h - 1u, 16);
+    } else {
+        bw_put(&bw, refreshMask, 8);
+        bw_put(&bw, ref0, 3); bw_put(&bw, 0, 1);
+        bw_put(&bw, ref1, 3); bw_put(&bw, 0, 1);
+        bw_put(&bw, ref2, 3); bw_put(&bw, 0, 1);
+        bw_put(&bw, 0, 1); bw_put(&bw, 0, 1); bw_put(&bw, 0, 1); /* explicit frame_size */
+        bw_put(&bw, w - 1u, 16);
+        bw_put(&bw, h - 1u, 16);
+    }
+    bw_put(&bw, 0, 1); /* render_and_frame_size_different = 0 */
+    if (!keyFrame) {
+        bw_put(&bw, 0, 1); /* allow_high_precision_mv */
+        bw_put(&bw, 0, 1); /* is_filter_switchable */
+        bw_put(&bw, 0, 2); /* filter */
+    }
+    bw_put(&bw, 0, 2); /* frame_context_idx */
+    bw_put(&bw, 0, 6); /* lf level */
+    bw_put(&bw, 0, 3); /* lf sharpness */
+    bw_put(&bw, 0, 1); /* lf delta enabled */
+    bw_put(&bw, 40, 8); /* base_q_idx */
+    bw_put(&bw, 0, 1); bw_put(&bw, 0, 1); bw_put(&bw, 0, 1); /* delta_q */
+    bw_put(&bw, 0, 1); /* segmentation_enabled */
+    const unsigned sbCols = (w + 63u) / 64u;
+    unsigned minC = 0, maxC = 0;
+    while ((64u << minC) < sbCols) ++minC;
+    while ((sbCols >> (maxC + 1u)) >= 4u) ++maxC;
+    if (minC < maxC) bw_put(&bw, 0, 1);
+    bw_put(&bw, 0, 1); /* tile_rows_log2 */
+    bw_put(&bw, 2, 16); /* header_size_in_bytes = 2 */
+    while (bw.bits & 7u) bw_put(&bw, 0, 1);
+    bw_put(&bw, 0xaa, 8); bw_put(&bw, 0xbb, 8); bw_put(&bw, 0xcc, 8);
+    const size_t bytes = bw.bits / 8;
+    assert(bytes <= cap);
+    memcpy(out, bw.data, bytes);
+    return bytes;
+}
+
+static size_t build_av1_seq_payload(uint8_t *out, size_t cap, unsigned profile, unsigned bitDepth,
+                                    bool subX, bool subY, bool filmGrain, uint32_t w, uint32_t h) {
+    struct bit_writer bw = {0};
+    bw_put(&bw, profile, 3);
+    bw_put(&bw, 0, 1); /* still_picture */
+    bw_put(&bw, 0, 1); /* reduced_still_picture_header */
+    bw_put(&bw, 0, 1); /* timing_info_present_flag */
+    bw_put(&bw, 0, 1); /* initial_display_delay_present_flag */
+    bw_put(&bw, 0, 5); /* operating_points_cnt_minus_1 */
+    bw_put(&bw, 0, 12); /* operating_point_idc[0] */
+    bw_put(&bw, 8, 5); /* seq_level_idx = 4.0 */
+    bw_put(&bw, 0, 1); /* seq_tier = 0 */
+    bw_put(&bw, 13, 4); /* frame_width_bits_minus_1 */
+    bw_put(&bw, 12, 4); /* frame_height_bits_minus_1 */
+    bw_put(&bw, w - 1u, 14);
+    bw_put(&bw, h - 1u, 13);
+    bw_put(&bw, 0, 1); /* frame_id_numbers_present_flag */
+    bw_put(&bw, 0, 1); /* use_128x128_superblock */
+    bw_put(&bw, 0, 1); /* enable_filter_intra */
+    bw_put(&bw, 0, 1); /* enable_intra_edge_filter */
+    bw_put(&bw, 0, 1); /* enable_interintra_compound */
+    bw_put(&bw, 0, 1); /* enable_masked_compound */
+    bw_put(&bw, 0, 1); /* enable_warped_motion */
+    bw_put(&bw, 0, 1); /* enable_dual_filter */
+    bw_put(&bw, 1, 1); /* enable_order_hint */
+    bw_put(&bw, 0, 1); /* enable_jnt_comp */
+    bw_put(&bw, 0, 1); /* enable_ref_frame_mvs */
+    bw_put(&bw, 1, 1); /* seq_choose_screen_content_tools */
+    bw_put(&bw, 1, 1); /* seq_choose_integer_mv */
+    bw_put(&bw, 7, 3); /* order_hint_bits_minus_1 */
+    bw_put(&bw, 0, 1); /* enable_superres */
+    bw_put(&bw, 0, 1); /* enable_cdef */
+    bw_put(&bw, 0, 1); /* enable_restoration */
+    /* color_config (AV1 spec 5.5.2) */
+    const unsigned highBd = bitDepth >= 10 ? 1u : 0u;
+    bw_put(&bw, highBd, 1);
+    if (profile == 2 && highBd) bw_put(&bw, bitDepth == 12 ? 1u : 0u, 1);
+    bw_put(&bw, 0, 1); /* mono_chrome = 0 */
+    bw_put(&bw, 1, 1); /* color_description_present_flag = 1 */
+    bw_put(&bw, 9, 8); /* BT.2020 primaries */
+    bw_put(&bw, 16, 8); /* SMPTE 2084 PQ transfer */
+    bw_put(&bw, 9, 8); /* BT.2020 NCL matrix */
+    bw_put(&bw, 0, 1); /* color_range = limited */
+    if (profile == 2 && bitDepth == 12) {
+        bw_put(&bw, subX ? 1u : 0u, 1);
+        if (subX) bw_put(&bw, subY ? 1u : 0u, 1);
+    }
+    if ((profile == 0) || (profile == 2 && bitDepth == 12 && subX && subY))
+        bw_put(&bw, 0, 2); /* chroma_sample_position */
+    bw_put(&bw, 0, 1); /* separate_uv_delta_q */
+    bw_put(&bw, filmGrain ? 1u : 0u, 1);
+    bw_rbsp_trailing(&bw);
+    const size_t bytes = bw.bits / 8;
+    assert(bytes <= cap);
+    memcpy(out, bw.data, bytes);
+    return bytes;
+}
+
+static size_t build_av1_grain_keyframe_obu(uint8_t *out, size_t cap, uint32_t w, uint32_t h, uint16_t seed) {
+    struct bit_writer bw = {0};
+    bw_put(&bw, 0, 1); /* show_existing_frame */
+    bw_put(&bw, 0, 2); /* KEY */
+    bw_put(&bw, 1, 1); /* show_frame */
+    bw_put(&bw, 0, 1); /* disable_cdf_update */
+    bw_put(&bw, 0, 1); /* allow_screen_content_tools */
+    bw_put(&bw, 0, 1); /* frame_size_override_flag */
+    bw_put(&bw, 0, 8); /* order_hint */
+    bw_put(&bw, 0, 1); /* render_and_frame_size_different */
+    bw_put(&bw, 0, 1); /* disable_frame_end_update_cdf */
+    /* tiles: uniform 1x1 */
+    bw_put(&bw, 1, 1);
+    const unsigned across = (w + 63u) / 64u, down = (h + 63u) / 64u;
+    if (across > 1) bw_put(&bw, 0, 1);
+    if (down > 1) bw_put(&bw, 0, 1);
+    /* quant + loop filter */
+    bw_put(&bw, 100, 8);
+    bw_put(&bw, 0, 1); bw_put(&bw, 0, 1); bw_put(&bw, 0, 1);
+    bw_put(&bw, 0, 1); /* using_qmatrix */
+    bw_put(&bw, 0, 1); /* segmentation_enabled */
+    bw_put(&bw, 0, 1); /* delta_q_present */
+    bw_put(&bw, 0, 6); bw_put(&bw, 0, 6); bw_put(&bw, 0, 3); bw_put(&bw, 0, 1);
+    bw_put(&bw, 0, 1); /* tx_mode */
+    bw_put(&bw, 0, 1); /* reduced_tx_set */
+    /* film_grain_params: apply_grain = 1, 1 y point, chroma_scaling_from_luma = 1, ar_coeff_lag = 0 */
+    bw_put(&bw, 1, 1); /* apply_grain */
+    bw_put(&bw, seed, 16);
+    bw_put(&bw, 1, 4); /* num_y_points = 1 */
+    bw_put(&bw, 16, 8); bw_put(&bw, 32, 8);
+    bw_put(&bw, 1, 1); /* chroma_scaling_from_luma = 1 */
+    bw_put(&bw, 0, 2); /* grain_scaling_minus_8 */
+    bw_put(&bw, 0, 2); /* ar_coeff_lag = 0 (luma=0, chroma=1) */
+    bw_put(&bw, 128, 8); /* ar_coeffs_cb_plus_128[0] */
+    bw_put(&bw, 128, 8); /* ar_coeffs_cr_plus_128[0] */
+    bw_put(&bw, 0, 2); /* ar_coeff_shift_minus_6 */
+    bw_put(&bw, 0, 2); /* grain_scale_shift */
+    bw_put(&bw, 1, 1); /* overlap_flag */
+    bw_put(&bw, 1, 1); /* clip_to_restricted_range */
+    while (bw.bits & 7u) bw_put(&bw, 0, 1);
+    bw_put(&bw, 0xaa, 8); bw_put(&bw, 0xbb, 8);
+    const size_t pLen = bw.bits / 8;
+    assert(pLen < 128 && pLen + 2 <= cap);
+    out[0] = (6u << 3) | 0x02u; /* OBU_FRAME + has_size */
+    out[1] = (uint8_t)pLen;
+    memcpy(out + 2, bw.data, pLen);
+    return pLen + 2;
+}
+
+static size_t build_hevc_sps_hdr(uint8_t *out, size_t cap, uint8_t primaries, uint8_t transfer,
+                                 uint8_t matrix, uint32_t numUnits, uint32_t timeScale) {
+    struct bit_writer w = {0};
+    bw_put(&w, 0, 4); /* sps_video_parameter_set_id */
+    bw_put(&w, 0, 3); /* sps_max_sub_layers_minus1 */
+    bw_put(&w, 1, 1); /* sps_temporal_id_nesting_flag */
+    /* profile_tier_level */
+    bw_put(&w, 0, 2); bw_put(&w, 0, 1); bw_put(&w, 2, 5); /* Main 10 */
+    bw_put(&w, 0x20000000u, 32);
+    bw_put(&w, 0x80000000u, 32); bw_put(&w, 0, 16);
+    bw_put(&w, 153, 8); /* level 5.1 */
+    bw_ue(&w, 0); /* sps_id */
+    bw_ue(&w, 1); /* 4:2:0 */
+    bw_ue(&w, 3840);
+    bw_ue(&w, 2160);
+    bw_put(&w, 0, 1); /* conformance_window_flag */
+    bw_ue(&w, 2); /* bit_depth_luma_minus8 = 2 (10-bit) */
+    bw_ue(&w, 2); /* bit_depth_chroma_minus8 = 2 */
+    bw_ue(&w, 4); /* log2_max_pic_order_cnt_lsb_minus4 */
+    bw_put(&w, 0, 1);
+    bw_ue(&w, 2); bw_ue(&w, 0); bw_ue(&w, 0);
+    bw_ue(&w, 0); bw_ue(&w, 3); bw_ue(&w, 0); bw_ue(&w, 3); bw_ue(&w, 0); bw_ue(&w, 0);
+    bw_put(&w, 0, 1); /* scaling_list_enabled */
+    bw_put(&w, 0, 1); /* amp_enabled */
+    bw_put(&w, 0, 1); /* sao_enabled */
+    bw_put(&w, 0, 1); /* pcm_enabled */
+    bw_ue(&w, 0); /* num_short_term_ref_pic_sets */
+    bw_put(&w, 0, 1); /* long_term_ref_pics_present */
+    bw_put(&w, 0, 1); /* sps_temporal_mvp_enabled */
+    bw_put(&w, 0, 1); /* strong_intra_smoothing_enabled */
+    bw_put(&w, 1, 1); /* vui_parameters_present_flag = 1 */
+    bw_put(&w, 0, 1); /* aspect_ratio_info_present */
+    bw_put(&w, 0, 1); /* overscan_info_present */
+    bw_put(&w, 1, 1); /* video_signal_type_present_flag = 1 */
+    bw_put(&w, 5, 3); /* video_format = unspecified */
+    bw_put(&w, 0, 1); /* video_full_range_flag = 0 */
+    bw_put(&w, 1, 1); /* colour_description_present_flag = 1 */
+    bw_put(&w, primaries, 8);
+    bw_put(&w, transfer, 8);
+    bw_put(&w, matrix, 8);
+    bw_put(&w, 0, 1); /* chroma_loc_info_present */
+    bw_put(&w, 0, 1); /* neutral_chroma_indication */
+    bw_put(&w, 0, 1); /* field_seq_flag */
+    bw_put(&w, 0, 1); /* frame_field_info_present */
+    bw_put(&w, 0, 1); /* default_display_window */
+    bw_put(&w, 1, 1); /* vui_timing_info_present_flag = 1 */
+    bw_put(&w, numUnits, 32);
+    bw_put(&w, timeScale, 32);
+    bw_put(&w, 0, 1); /* poc_proportional */
+    bw_put(&w, 0, 1); /* hrd_parameters_present */
+    bw_put(&w, 0, 1); /* bitstream_restriction */
+    bw_put(&w, 0, 1); /* sps_extension_flag */
+    bw_rbsp_trailing(&w);
+    const uint8_t hdr[2] = { 0x42, 0x01 };
+    return rbsp_to_ebsp(w.data, w.bits / 8, out, cap, hdr, sizeof(hdr));
+}
+
+static void test_edge_cases_and_telemetry(void) {
+    mock_init();
+    atomic_store(&mockOwnerRefs, 0);
+
+    /* 1. Zero-copy IOSurface (420v/420f/x420/xf20) + Portrait (height > pitch) with 256-byte row alignment. */
+    struct garnet_vt_device owner;
+    assert(garnet_vt_acquire_device(&owner, NULL, mk_inst_proc, VK_QUEUE_VIDEO_DECODE_BIT_KHR, true) == VK_SUCCESS);
+    struct garnet_vt_import_device imports;
+    init_mock_imports(&owner.handles, &imports);
+
+    const struct {
+        uint32_t fourcc;
+        uint32_t width;
+        uint32_t height;
+        uint32_t elemBytes;
+    } cases[] = {
+        { '420v', 1080, 1920, 1 }, /* portrait NV12: pitch=1280 < height=1920 */
+        { '420f',  720, 1280, 1 }, /* portrait full-range NV12: pitch=768 < height=1280 */
+        { '420v',  256, 2048, 1 }, /* extreme portrait: height = 8 * pitch */
+        { 'x420',  256, 2048, 2 }, /* portrait 10-bit P010: pitch=512 < height=2048 */
+        { 'xf20', 1080, 3840, 2 }, /* tall portrait 10-bit full-range: pitch=2304 < height=3840 */
+        { 'x420', 3840, 2160, 2 }, /* 4K landscape P010 */
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const VkFormat fmt = garnet_vt_surface_format(cases[i].fourcc);
+        assert(fmt != VK_FORMAT_UNDEFINED);
+        const uint32_t pitch = garnet_vt_packed_surface_pitch(cases[i].width, cases[i].elemBytes, 256u);
+        assert(pitch >= cases[i].width * cases[i].elemBytes && (pitch % 256u) == 0);
+        if (i < 5) assert(cases[i].height > pitch); /* portrait height > pitch */
+        const uint64_t yBytes = (uint64_t)pitch * cases[i].height;
+        const uint64_t uvOffset = (yBytes + 4095ull) & ~4095ull;
+        const uint32_t uvHeight = (cases[i].height + 1u) / 2u;
+        const uint64_t totalBytes = uvOffset + (uint64_t)pitch * uvHeight;
+        const uint64_t alignedBytes = garnet_vt_import_size(totalBytes, 4096);
+        assert(alignedBytes > 0);
+        void *backing = NULL;
+        assert(posix_memalign(&backing, 4096, (size_t)alignedBytes) == 0);
+        const struct garnet_vt_surface surf = {
+            .id = (uint32_t)(900 + i),
+            .base = (uintptr_t)backing,
+            .owner = backing,
+            .layout = {
+                .format = fmt, .width = cases[i].width, .height = cases[i].height,
+                .bytes = totalBytes, .offset = {0, uvOffset}, .pitch = {pitch, pitch},
+            },
+        };
+        uint64_t importBytes = 0;
+        VkBufferImageCopy copies[2] = {0};
+        uint32_t copyCount = 0;
+        assert(garnet_vt_whole_surface_copies(&surf.layout, 4096, &importBytes, copies, &copyCount));
+        assert(copyCount == 2 && importBytes == alignedBytes);
+        assert(copies[0].bufferRowLength == pitch / cases[i].elemBytes &&
+               copies[0].imageExtent.width == cases[i].width &&
+               copies[0].imageExtent.height == cases[i].height);
+        assert(copies[1].bufferOffset == uvOffset &&
+               copies[1].imageExtent.width == (cases[i].width + 1u) / 2u &&
+               copies[1].imageExtent.height == uvHeight);
+
+        struct garnet_vt_frame frame = {0};
+        assert(garnet_vt_prepare_frame(&imports, &surf, (VkImage)(uintptr_t)33,
+                                       (VkCommandBuffer)(uintptr_t)44, true, &frame) == VK_SUCCESS);
+        assert(!frame.transfers.usesStaging && imports.stagingFallbacks == 0);
+        assert(garnet_vt_retire_frame(&imports, &frame, 0) == VK_SUCCESS);
+        assert(garnet_vt_import_purge(&imports));
+        free(backing);
+    }
+    pthread_mutex_destroy(&imports.lock);
+    assert(atomic_load(&mockOwnerRefs) == 0);
+
+    /* 2. VP9 spatial SVC >2x reference scaling fails closed -> MalfunctionErr. */
+    uint8_t kf[128], inter[128];
+    const size_t kfLen = build_vp9_frame(kf, sizeof(kf), true, 640, 360, 0xff, 0, 0, 0);
+    struct garnet_vt_vp9_dpb vp9Dpb = {0};
+    struct garnet_vt_vp9_frame vp9Kf;
+    assert(garnet_vt_vp9_frame_init(&vp9Kf, kf, kfLen, NULL, NULL) == VK_SUCCESS);
+    vp9Kf.slot = 0;
+    garnet_vt_commit_vp9(&vp9Dpb, &vp9Kf);
+
+    /* 2x upscale (1280x720 from 640x360) and 0.5x downscale (320x180 from 640x360) are supported. */
+    struct garnet_vt_vp9_tu_result vp9Sum = {0};
+    size_t interLen = build_vp9_frame(inter, sizeof(inter), false, 1280, 720, 1, 0, 0, 0);
+    assert(garnet_vt_inspect_vp9_tu(inter, interLen, (VkExtent2D){1920, 1080}, 8, false, &vp9Dpb, &vp9Sum) == VK_SUCCESS);
+    interLen = build_vp9_frame(inter, sizeof(inter), false, 320, 180, 1, 0, 0, 0);
+    assert(garnet_vt_inspect_vp9_tu(inter, interLen, (VkExtent2D){1920, 1080}, 8, false, &vp9Dpb, &vp9Sum) == VK_SUCCESS);
+
+    /* >2x upscale (1920x1080 = 3x, and 1282x720 > 2x width) fails closed with LAYOUT_NOT_SUPPORTED -> MalfunctionErr. */
+    interLen = build_vp9_frame(inter, sizeof(inter), false, 1920, 1080, 1, 0, 0, 0);
+    VkResult svcRes = garnet_vt_inspect_vp9_tu(inter, interLen, (VkExtent2D){1920, 1080}, 8, false, &vp9Dpb, &vp9Sum);
+    assert(svcRes == VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR);
+    assert(garnet_vt_decode_error_status(svcRes, VK_SUCCESS, false, false) == GARNET_VT_STATUS_MALFUNCTION);
+
+    interLen = build_vp9_frame(inter, sizeof(inter), false, 1282, 720, 1, 0, 0, 0);
+    svcRes = garnet_vt_inspect_vp9_tu(inter, interLen, (VkExtent2D){1920, 1080}, 8, false, &vp9Dpb, &vp9Sum);
+    assert(svcRes == VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR);
+
+    /* >2x downscale (256x144 = 2.5x down from 640x360) also fails closed -> MalfunctionErr. */
+    interLen = build_vp9_frame(inter, sizeof(inter), false, 256, 144, 1, 0, 0, 0);
+    svcRes = garnet_vt_inspect_vp9_tu(inter, interLen, (VkExtent2D){1920, 1080}, 8, false, &vp9Dpb, &vp9Sum);
+    assert(svcRes == VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR);
+    assert(garnet_vt_decode_error_status(svcRes, VK_SUCCESS, false, false) == GARNET_VT_STATUS_MALFUNCTION);
+
+    /* 3. AV1 10-bit & 12-bit + film grain path. */
+    uint8_t seqPayload[128], av1c[128];
+    struct garnet_vt_av1_parameters av1Params;
+
+    /* AV1 10-bit Main + film grain + BT.2020 PQ. */
+    size_t seqLen = build_av1_seq_payload(seqPayload, sizeof(seqPayload), 0, 10, true, true, true, 320, 180);
+    av1c[0] = 0x81; av1c[1] = 0x08; av1c[2] = 0x4c; av1c[3] = 0x00;
+    av1c[4] = (1u << 3) | 0x02u; av1c[5] = (uint8_t)seqLen;
+    memcpy(av1c + 6, seqPayload, seqLen);
+    assert(garnet_vt_av1_config(&av1Params, av1c, 6 + seqLen) == VK_SUCCESS);
+    assert(av1Params.color.BitDepth == 10 && av1Params.sequence.flags.film_grain_params_present &&
+           av1Params.color.color_primaries == STD_VIDEO_AV1_COLOR_PRIMARIES_BT_2020 &&
+           av1Params.color.transfer_characteristics == STD_VIDEO_AV1_TRANSFER_CHARACTERISTICS_SMPTE_2084);
+
+    /* AV1 12-bit Professional 4:2:0 + film grain. */
+    seqLen = build_av1_seq_payload(seqPayload, sizeof(seqPayload), 2, 12, true, true, true, 320, 180);
+    av1c[0] = 0x81; av1c[1] = (2u << 5) | 0x08u; av1c[2] = 0x6cu; av1c[3] = 0x00;
+    av1c[4] = (1u << 3) | 0x02u; av1c[5] = (uint8_t)seqLen;
+    memcpy(av1c + 6, seqPayload, seqLen);
+    assert(garnet_vt_av1_config(&av1Params, av1c, 6 + seqLen) == VK_SUCCESS);
+    assert(av1Params.sequence.seq_profile == STD_VIDEO_AV1_PROFILE_PROFESSIONAL &&
+           av1Params.color.BitDepth == 12 && av1Params.sequence.flags.film_grain_params_present);
+
+    /* AV1 12-bit 4:2:2 rejected fail-closed. */
+    uint8_t seq422[128];
+    const size_t seq422Len = build_av1_seq_payload(seq422, sizeof(seq422), 2, 12, true, false, false, 320, 180);
+    struct garnet_vt_av1_parameters badParams;
+    assert(garnet_vt_av1_parse_sequence(&badParams, seq422, seq422Len) == VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR);
+
+    /* Profile + session creation for AV1 12-bit + film grain. */
+    struct garnet_vt_profile av1Prof12;
+    assert(garnet_vt_init_profile(&av1Prof12, 'av01', VK_QUEUE_VIDEO_DECODE_BIT_KHR,
+                                  VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, 12,
+                                  STD_VIDEO_H264_PROFILE_IDC_INVALID, false) == VK_SUCCESS);
+    assert(av1Prof12.codec.decodeAV1.stdProfile == STD_VIDEO_AV1_PROFILE_PROFESSIONAL &&
+           av1Prof12.info.lumaBitDepth == VK_VIDEO_COMPONENT_BIT_DEPTH_12_BIT_KHR);
+    /* Non-AV1 12-bit stays rejected. */
+    assert(garnet_vt_init_profile(&av1Prof12, 'hvc1', VK_QUEUE_VIDEO_DECODE_BIT_KHR,
+                                  VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, 12,
+                                  STD_VIDEO_H264_PROFILE_IDC_INVALID, false) == VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR);
+
+    struct garnet_vt_session av1Sess12 = {0};
+    assert(garnet_vt_av1_decode_session(&owner.handles, &av1Params, &av1Sess12) == VK_SUCCESS);
+    assert(av1Sess12.bitDepth == 12 && av1Sess12.pictureFormat == VK_FORMAT_G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16);
+
+    /* Record 12-bit AV1 keyframe with film grain: separates ungrained DPB slot from grained mirror slot. */
+    uint8_t grainTu[256];
+    const size_t grainTuLen = build_av1_grain_keyframe_obu(grainTu, sizeof(grainTu), 320, 180, 0x1234);
+    struct garnet_vt_av1_dpb av1Dpb = {0};
+    struct garnet_vt_av1_tu_result av1Sum = {0};
+    assert(garnet_vt_inspect_av1_tu(&av1Params, grainTu, grainTuLen, (VkExtent2D){320, 180}, &av1Dpb, &av1Sum) == VK_SUCCESS);
+    assert(av1Sum.hasOutput && av1Sum.outputIsMirror && av1Sum.outputMirrorIndex >= 0 && av1Sum.mirrorAllocMask != 0);
+    garnet_vt_destroy_session(&owner.handles, &av1Sess12);
+
+    /* When hardware does NOT advertise 12-bit format, av1_decode_session fails cleanly -> SW fallback. */
+    atomic_store(&m.offer12BitFormat, false);
+    assert(garnet_vt_av1_decode_session(&owner.handles, &av1Params, &av1Sess12) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+    atomic_store(&m.offer12BitFormat, true);
+
+    /* 4. HEVC VUI BT.2020 PQ (16) and HLG (18) + timing info preservation. */
+    const uint8_t vps[] = {0x40, 1, 0x0c, 1, 0xff, 0xff, 2, 0x20, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x1e, 0x92, 0x80, 0x90};
+    const uint8_t pps[] = {0x44, 1, 0xc1, 0x72, 0xb4, 0x22, 0x40};
+    uint8_t spsPq[256], spsHlg[256];
+    const size_t spsPqLen = build_hevc_sps_hdr(spsPq, sizeof(spsPq), 9, 16, 9, 1001, 24000);
+    const size_t spsHlgLen = build_hevc_sps_hdr(spsHlg, sizeof(spsHlg), 9, 18, 9, 1, 60);
+    const uint8_t *nalsPq[3] = { vps, spsPq, pps };
+    const size_t sizesPq[3] = { sizeof(vps), spsPqLen, sizeof(pps) };
+    struct garnet_vt_h265_parameters h265Pq;
+    assert(garnet_vt_h265_parameters_init(&h265Pq, nalsPq, sizesPq) == VK_SUCCESS);
+    assert(h265Pq.colorDescriptionPresent && h265Pq.colourPrimaries == 9 &&
+           h265Pq.transferCharacteristics == 16 && h265Pq.matrixCoeffs == 9 &&
+           h265Pq.vuiNumUnitsInTick == 1001 && h265Pq.vuiTimeScale == 24000);
+    const uint8_t *nalsHlg[3] = { vps, spsHlg, pps };
+    const size_t sizesHlg[3] = { sizeof(vps), spsHlgLen, sizeof(pps) };
+    struct garnet_vt_h265_parameters h265Hlg;
+    assert(garnet_vt_h265_parameters_init(&h265Hlg, nalsHlg, sizesHlg) == VK_SUCCESS);
+    assert(h265Hlg.colorDescriptionPresent && h265Hlg.colourPrimaries == 9 &&
+           h265Hlg.transferCharacteristics == 18 && h265Hlg.matrixCoeffs == 9 &&
+           h265Hlg.vuiNumUnitsInTick == 1 && h265Hlg.vuiTimeScale == 60);
+
+    /* 5. Slow-frame telemetry measured against stream frame duration (1/fps), not hardcoded 16.7ms. */
+    const uint64_t dur24 = garnet_vt_frame_budget_ns(1001, 24000);
+    assert(dur24 >= 41700000ull && dur24 <= 41720000ull);
+    struct garnet_vt_telemetry tel;
+    garnet_vt_telemetry_init(&tel, dur24);
+    assert(!garnet_vt_telemetry_record(&tel, 25000000ull)); /* 25 ms < 41.7 ms -> NOT slow at 24 fps */
+    assert(garnet_vt_telemetry_record(&tel, 45000000ull));  /* 45 ms > 41.7 ms -> slow */
+    assert(tel.totalFrames == 2 && tel.slowFrames == 1 && tel.maxDecodeNs == 45000000ull);
+
+    const uint64_t dur120 = garnet_vt_frame_budget_from_fps_ns(120, 1);
+    assert(dur120 >= 8330000ull && dur120 <= 8340000ull);
+    garnet_vt_telemetry_init(&tel, dur120);
+    assert(!garnet_vt_telemetry_record(&tel, 6000000ull));  /* 6 ms < 8.33 ms -> NOT slow */
+    assert(garnet_vt_telemetry_record(&tel, 10000000ull));  /* 10 ms > 8.33 ms -> slow at 120 fps */
+    assert(tel.totalFrames == 2 && tel.slowFrames == 1);
+    assert(garnet_vt_frame_budget_ns(0, 0) == GARNET_VT_DEFAULT_FRAME_DUR_NS);
+
+    garnet_vt_release_device(&owner);
+    assert(atomic_load(&m.liveSessions) == 0 && atomic_load(&m.liveParams) == 0 &&
+           atomic_load(&m.liveMemories) == 0 && atomic_load(&m.destroyedDevices) == 1);
+}
+
+/* ---------- 5. Shared C Engine Interface (H.264/HEVC Decode + H.264 Encode) ---------- */
+
+static const uint8_t g_h264Sps[] = {
+    0x67, 0x64, 0x00, 0x0d, 0xac, 0xd9, 0x41, 0x41, 0x9f, 0x9f, 0x01, 0x10, 0x00,
+    0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0xc0, 0xf1, 0x42, 0x99, 0x60
+};
+static const uint8_t g_h264Pps[] = { 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0 };
+static const uint8_t g_h264Idr[] = {
+    0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x27, 0xff, 0xfe, 0xf5,
+    0xb1, 0x7c, 0x0a, 0x6a, 0xe9, 0xea, 0x8a, 0x0c, 0xe8, 0x32, 0x2e, 0xe1,
+    0x97, 0x24, 0xc9, 0xae, 0xb6, 0x22, 0xe2, 0x6d, 0x00, 0xc0, 0x00, 0x45,
+    0xc7, 0x37, 0x2a, 0x58, 0xa1, 0x9a, 0x85, 0x36, 0xa8, 0x05, 0xc4, 0x00,
+    0x00, 0xc5, 0x8a, 0xe0, 0x09, 0x5c, 0x16, 0x52, 0x08, 0x0e, 0xc9
+};
+
+struct heic_tile_worker_arg {
+    struct garnet_vt_device *dev;
+    uint32_t tileIdx;
+    const uint8_t *annexB;
+    size_t annexBLen;
+};
+
+static void *heic_tile_worker(void *arg) {
+    const struct heic_tile_worker_arg *w = arg;
+    const struct garnet_vt_decode_config cfg = {
+        .fourcc = 'avc1',
+        .width = 320, .height = 180, .bitDepth = 8,
+        .surfaceOps = make_surface_ops(),
+        .frameBudgetNs = garnet_vt_frame_budget_from_fps_ns(60, 1),
+    };
+    struct garnet_vt_decode_engine *eng = NULL;
+    assert(garnet_vt_decode_engine_create(w->dev, &cfg, &eng) == VK_SUCCESS);
+
+    void *backing = NULL;
+    assert(posix_memalign(&backing, 4096, 256u * 512u) == 0);
+    const struct garnet_vt_surface surf = {
+        .id = 1200u + w->tileIdx,
+        .base = (uintptr_t)backing,
+        .owner = backing,
+        .layout = {
+            .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+            .width = 320, .height = 180, .bytes = 512u * 270u,
+            .offset = {0, 512u * 180u}, .pitch = {512, 512},
+        },
+    };
+    const struct garnet_vt_decode_submit sub = {
+        .bitstream = w->annexB,
+        .bitstreamBytes = w->annexBLen,
+        .outputSurface = &surf,
+    };
+    for (unsigned k = 0; k < 6; ++k) {
+        uint64_t fence = 0;
+        assert(garnet_vt_decode_engine_submit(eng, &sub, &fence) == VK_SUCCESS && fence > 0);
+        enum garnet_vt_fence_status st = GARNET_VT_FENCE_PENDING;
+        assert(garnet_vt_decode_engine_query_fence(eng, fence, true, GARNET_VT_DEFAULT_TIMEOUT_NS, &st) == VK_SUCCESS);
+        assert(st == GARNET_VT_FENCE_COMPLETE);
+    }
+    assert(garnet_vt_decode_engine_flush(eng, GARNET_VT_DEFAULT_TIMEOUT_NS) == VK_SUCCESS);
+    garnet_vt_decode_engine_destroy(eng);
+    free(backing);
+    return NULL;
+}
+
+static void test_shared_va_gva_engine(void) {
+    mock_init();
+    atomic_store(&mockOwnerRefs, 0);
+
+    /* Build combined Annex B IDR containing in-band SPS + PPS + IDR slice. */
+    uint8_t annexB[256];
+    size_t len = 0;
+    const uint8_t sc[4] = {0, 0, 0, 1};
+    memcpy(annexB + len, sc, 4); len += 4;
+    memcpy(annexB + len, g_h264Sps, sizeof(g_h264Sps)); len += sizeof(g_h264Sps);
+    memcpy(annexB + len, sc, 4); len += 4;
+    memcpy(annexB + len, g_h264Pps, sizeof(g_h264Pps)); len += sizeof(g_h264Pps);
+    memcpy(annexB + len, g_h264Idr, sizeof(g_h264Idr)); len += sizeof(g_h264Idr);
+
+    struct garnet_vt_shared_device *sharedDec = NULL;
+    assert(garnet_vt_acquire_shared_device(VK_QUEUE_VIDEO_DECODE_BIT_KHR, true, NULL, mk_inst_proc, &sharedDec) ==
+           VK_SUCCESS);
+    struct garnet_vt_device *decDev = garnet_vt_shared_device_get(sharedDec);
+
+    /* Manual timeline: submit 2 async decode frames, verify PENDING -> COMPLETE transitions. */
+    atomic_store(&m.manualTimeline, true);
+    const struct garnet_vt_decode_config decCfg = {
+        .fourcc = 'avc1', .width = 320, .height = 180, .bitDepth = 8,
+        .surfaceOps = make_surface_ops(),
+    };
+    struct garnet_vt_decode_engine *dec = NULL;
+    assert(garnet_vt_decode_engine_create(decDev, &decCfg, &dec) == VK_SUCCESS);
+    void *decBacking = NULL;
+    assert(posix_memalign(&decBacking, 4096, 512u * 300u) == 0);
+    const struct garnet_vt_surface decSurf = {
+        .id = 2001, .base = (uintptr_t)decBacking, .owner = decBacking,
+        .layout = { .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .width = 320, .height = 180,
+                    .bytes = 512u * 270u, .offset = {0, 512u * 180u}, .pitch = {512, 512} },
+    };
+    const struct garnet_vt_decode_submit decReq = {
+        .bitstream = annexB, .bitstreamBytes = len, .outputSurface = &decSurf,
+    };
+    uint64_t f1 = 0, f2 = 0;
+    assert(garnet_vt_decode_engine_submit(dec, &decReq, &f1) == VK_SUCCESS && f1 > 0);
+    const uintptr_t sem1 = atomic_load(&m.lastSignaledSem);
+    assert(garnet_vt_decode_engine_submit(dec, &decReq, &f2) == VK_SUCCESS && f2 > f1);
+    const uintptr_t sem2 = atomic_load(&m.lastSignaledSem);
+    assert(sem1 != 0 && sem2 != 0 && sem1 != sem2);
+    enum garnet_vt_fence_status st = GARNET_VT_FENCE_COMPLETE;
+    assert(garnet_vt_decode_engine_query_fence(dec, f1, false, 0, &st) == VK_SUCCESS && st == GARNET_VT_FENCE_PENDING);
+    atomic_store(&m.completedSingleSem, sem1);
+    atomic_store(&m.completedSingleVal, 2);
+    assert(garnet_vt_decode_engine_query_fence(dec, f1, false, 0, &st) == VK_SUCCESS && st == GARNET_VT_FENCE_COMPLETE);
+    assert(garnet_vt_decode_engine_query_fence(dec, f2, false, 0, &st) == VK_SUCCESS && st == GARNET_VT_FENCE_PENDING);
+    atomic_store(&m.completedTimeline, UINT64_MAX);
+    assert(garnet_vt_decode_engine_query_fence(dec, f2, true, GARNET_VT_DEFAULT_TIMEOUT_NS, &st) == VK_SUCCESS &&
+           st == GARNET_VT_FENCE_COMPLETE);
+    assert(garnet_vt_decode_engine_flush(dec, GARNET_VT_DEFAULT_TIMEOUT_NS) == VK_SUCCESS);
+    garnet_vt_decode_engine_destroy(dec);
+    free(decBacking);
+
+    /* Concurrent 4-context decode stress on shared device (mirrors concurrent HEIC tiles). */
+    atomic_store(&m.manualTimeline, false);
+    pthread_t workers[4];
+    struct heic_tile_worker_arg wargs[4];
+    for (unsigned t = 0; t < 4; ++t) {
+        wargs[t] = (struct heic_tile_worker_arg){ .dev = decDev, .tileIdx = t, .annexB = annexB, .annexBLen = len };
+        assert(pthread_create(&workers[t], NULL, heic_tile_worker, &wargs[t]) == 0);
+    }
+    for (unsigned t = 0; t < 4; ++t) assert(pthread_join(workers[t], NULL) == 0);
+    assert(!atomic_load(&m.raceDetected));
+    garnet_vt_release_shared_device(sharedDec);
+
+    /* Shared H.264 encode engine round-trip with 3-slot pipelining & feedback query. */
+    struct garnet_vt_shared_device *sharedEnc = NULL;
+    assert(garnet_vt_acquire_shared_device(VK_QUEUE_VIDEO_ENCODE_BIT_KHR, true, NULL, mk_inst_proc, &sharedEnc) ==
+           VK_SUCCESS);
+    struct garnet_vt_device *encDev = garnet_vt_shared_device_get(sharedEnc);
+    const struct garnet_vt_encode_config encCfg = {
+        .fourcc = 'avc1', .width = 320, .height = 180, .bitDepth = 8,
+        .inputFormat = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+        .fpsNumerator = 60, .fpsDenominator = 1, .qp = 24,
+        .surfaceOps = make_surface_ops(),
+    };
+    struct garnet_vt_encode_engine *enc = NULL;
+    assert(garnet_vt_encode_engine_create(encDev, &encCfg, &enc) == VK_SUCCESS);
+    void *encBacking = NULL;
+    assert(posix_memalign(&encBacking, 4096, 512u * 300u) == 0);
+    const struct garnet_vt_surface encSurf = {
+        .id = 3001, .base = (uintptr_t)encBacking, .owner = encBacking,
+        .layout = { .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .width = 320, .height = 180,
+                    .bytes = 512u * 270u, .offset = {0, 512u * 180u}, .pitch = {512, 512} },
+    };
+    uint8_t outBs[3][128];
+    uint64_t encFences[3] = {0};
+    for (unsigned f = 0; f < 3; ++f) {
+        const struct garnet_vt_encode_submit sub = {
+            .inputSurface = &encSurf,
+            .forceKeyframe = (f == 0),
+            .outBitstream = outBs[f],
+            .outBitstreamCapacity = sizeof(outBs[f]),
+        };
+        assert(garnet_vt_encode_engine_submit(enc, &sub, &encFences[f]) == VK_SUCCESS && encFences[f] > 0);
+    }
+    for (unsigned f = 0; f < 3; ++f) {
+        size_t bytesOut = 0;
+        assert(garnet_vt_encode_engine_query_fence(enc, encFences[f], true, GARNET_VT_DEFAULT_TIMEOUT_NS,
+                                                   &st, &bytesOut) == VK_SUCCESS);
+        assert(st == GARNET_VT_FENCE_COMPLETE && bytesOut == m.encodePayloadLen);
+    }
+    assert(garnet_vt_encode_engine_flush(enc, GARNET_VT_DEFAULT_TIMEOUT_NS) == VK_SUCCESS);
+    garnet_vt_encode_engine_destroy(enc);
+    free(encBacking);
+    garnet_vt_release_shared_device(sharedEnc);
+
+    assert(atomic_load(&mockOwnerRefs) == 0);
+    assert(atomic_load(&m.liveSessions) == 0 && atomic_load(&m.liveParams) == 0 &&
+           atomic_load(&m.liveImages) == 0 && atomic_load(&m.liveViews) == 0 &&
+           atomic_load(&m.liveBuffers) == 0 && atomic_load(&m.liveMemories) == 0 &&
+           atomic_load(&m.liveCmdPools) == 0 && atomic_load(&m.liveSemaphores) == 0 &&
+           atomic_load(&m.liveQueryPools) == 0);
+}
+
+int main(void) {
+    test_queue_locking_and_shared_device();
+    puts("PASS 1/5 Per-queue VkQueue locking, RADV bundle path, and refcounted shared device");
+    test_async_3slot_ring_pipeline();
+    puts("PASS 2/5 Bounded 3-slot async decode/encode ring pipeline and clean Flush drain");
+    test_fault_recovery_and_async_teardown();
+    puts("PASS 3/5 Fault recovery, MalfunctionErr mapping, DPB clear, and async wedged-session teardown");
+    test_edge_cases_and_telemetry();
+    puts("PASS 4/5 Portrait zero-copy IOSurface, VP9 SVC >2x fail-closed, AV1 10/12-bit + grain, HEVC HDR, 1/fps telemetry");
+    test_shared_va_gva_engine();
+    puts("PASS 5/5 Shared C H.264/HEVC decode & H.264 encode engine interface with concurrent stress");
+    puts("ALL 5/5 GARNET-VT CORE HARDENING SUITES PASSED");
+    return 0;
+}

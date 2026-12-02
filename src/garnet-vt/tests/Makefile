@@ -8,6 +8,8 @@ VT_SOURCES := \
 	../garnet_vt_import.c \
 	../garnet_vt_device.c \
 	../garnet_vt_session.c \
+	../garnet_vt_pipeline.c \
+	../garnet_vt_engine.c \
 	../garnet_vt_nal.c \
 	../garnet_vt_h264.c \
 	../garnet_vt_h265.c \
@@ -27,7 +29,12 @@ $(BUILD)/test-vt-codecs: test-vt-codecs.c $(VT_SOURCES) Makefile
 	mkdir -p "$(BUILD)"
 	$(CC) $(CFLAGS) $(INCLUDES) test-vt-codecs.c $(VT_SOURCES) $(LIBS) -o "$@"
 
-test: $(BUILD)/test-vt-codecs
+$(BUILD)/test-vt-hardening: test-vt-hardening.c $(VT_SOURCES) Makefile
+	mkdir -p "$(BUILD)"
+	$(CC) $(CFLAGS) $(INCLUDES) test-vt-hardening.c $(VT_SOURCES) $(LIBS) -o "$@"
+
+test: $(BUILD)/test-vt-codecs $(BUILD)/test-vt-hardening
 	"$(BUILD)/test-vt-codecs"
+	"$(BUILD)/test-vt-hardening"
 
 .PHONY: all test

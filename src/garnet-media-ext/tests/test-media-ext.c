@@ -18,6 +18,11 @@ static void test_me_codecs_and_formats(void) {
     assert(garnet_me_dimensions_valid(1920, 1080));
     assert(garnet_me_dimensions_valid(3840, 2160));
     assert(garnet_me_dimensions_valid(8192, 4352));
+    /* Portrait surfaces (height > width and height > 256B-aligned pitch). */
+    assert(garnet_me_dimensions_valid(1080, 1920));
+    assert(garnet_me_dimensions_valid(2160, 3840));
+    assert(garnet_me_dimensions_valid(256, 4096));
+    assert(garnet_me_dimensions_valid(2400, 4352));
     assert(!garnet_me_dimensions_valid(0, 1080));
     assert(!garnet_me_dimensions_valid(1920, 0));
     assert(!garnet_me_dimensions_valid(-16, 1080));
@@ -28,8 +33,12 @@ static void test_me_codecs_and_formats(void) {
     assert(garnet_me_pixel_format(8u, true) == GARNET_ME_PIXEL_NV12_FULL);
     assert(garnet_me_pixel_format(10u, false) == GARNET_ME_PIXEL_P010_VIDEO);
     assert(garnet_me_pixel_format(10u, true) == GARNET_ME_PIXEL_P010_FULL);
-    assert(garnet_me_pixel_format(12u, false) == 0u);
+    assert(garnet_me_pixel_format(12u, false) == GARNET_ME_PIXEL_P010_VIDEO);
+    assert(garnet_me_pixel_format(12u, true) == GARNET_ME_PIXEL_P010_FULL);
+    assert(garnet_me_pixel_format(9u, false) == 0u);
+    assert(garnet_me_pixel_format(16u, false) == 0u);
     assert(garnet_me_pixel_format(0u, false) == 0u);
+    assert(GARNET_ME_INFLIGHT_SLOTS == 3u);
 
     const struct garnet_me_format_key base = {
         .codec = GARNET_ME_CODEC_AV1, .width = 3840u, .height = 2160u, .bitDepth = 10u, .fullRange = false,
@@ -157,6 +166,17 @@ static void test_me_frame_outcomes(void) {
     /* GPU retire timeout / poisoned session -> MEErrorInternalFailure and never emit buffer. */
     o = garnet_me_decide_frame_outcome(0, -4 /* VK_ERROR_DEVICE_LOST */, true, false, true);
     assert(!o.emitBuffer && !o.dropped && o.meError == GARNET_ME_ERR_INTERNAL);
+
+    /* Stream frame-duration telemetry threshold (1/fps, not hardcoded 16.7ms). */
+    const uint64_t budget24 = garnet_me_frame_budget_ns(1001, 24000);
+    assert(budget24 >= 41700000ull && budget24 <= 41720000ull);
+    assert(!garnet_me_is_slow_frame(25000000ull, budget24));
+    assert(garnet_me_is_slow_frame(45000000ull, budget24));
+    const uint64_t budget120 = garnet_me_frame_budget_ns(1, 120);
+    assert(budget120 >= 8330000ull && budget120 <= 8340000ull);
+    assert(!garnet_me_is_slow_frame(7000000ull, budget120));
+    assert(garnet_me_is_slow_frame(10000000ull, budget120));
+    assert(garnet_me_frame_budget_ns(0, 0) == 16666667ull);
 }
 
 static void test_gva_version_and_abi_guard(void) {
