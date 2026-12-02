@@ -20,6 +20,115 @@
 
 static _Atomic(garnet_metal_video_device_fn) metal_device;
 
+#define GARNET_VT_MAX_ACTIVE_DEVICES 64u
+#define GARNET_VT_MAX_SHARED_DEVICES 16u
+
+static pthread_mutex_t active_devices_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct garnet_vt_device *active_devices[GARNET_VT_MAX_ACTIVE_DEVICES];
+
+struct garnet_vt_shared_device {
+    struct garnet_vt_device device;
+    VkQueueFlagBits direction;
+    bool needTransfer;
+    garnet_metal_video_device_fn share;
+    PFN_vkGetInstanceProcAddr proc;
+    uint32_t refCount;
+};
+
+static pthread_mutex_t shared_devices_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct garnet_vt_shared_device *shared_devices[GARNET_VT_MAX_SHARED_DEVICES];
+
+static pthread_mutex_t *select_queue_lock(struct garnet_vt_device *device, VkQueue queue) {
+    if (!device || !device->queueLocksInitialized || !queue) return NULL;
+    if (queue == device->handles.videoQueue) {
+        return device->direction == VK_QUEUE_VIDEO_ENCODE_BIT_KHR
+            ? &device->encodeQueueLock : &device->decodeQueueLock;
+    }
+    if (queue == device->handles.graphicsQueue) return &device->transferQueueLock;
+    return NULL;
+}
+
+VkResult garnet_vt_queue_submit(struct garnet_vt_device *device, VkQueue queue,
+                                uint32_t submitCount, const VkSubmitInfo *submits, VkFence fence) {
+    if (!device || !device->rawSubmit) return VK_ERROR_INITIALIZATION_FAILED;
+    pthread_mutex_t *lock = select_queue_lock(device, queue);
+    if (!lock) return VK_ERROR_INITIALIZATION_FAILED;
+    pthread_mutex_lock(lock);
+    const VkResult result = device->rawSubmit(queue, submitCount, submits, fence);
+    pthread_mutex_unlock(lock);
+    return result;
+}
+
+VkResult garnet_vt_queue_wait_idle(struct garnet_vt_device *device, VkQueue queue) {
+    if (!device || !queue) return VK_ERROR_INITIALIZATION_FAILED;
+    pthread_mutex_t *lock = select_queue_lock(device, queue);
+    if (!lock) return VK_ERROR_INITIALIZATION_FAILED;
+    PFN_vkQueueWaitIdle waitIdle = device->rawWaitIdle;
+    if (!waitIdle && device->handles.getDeviceProcAddr && device->handles.device)
+        waitIdle = (PFN_vkQueueWaitIdle)device->handles.getDeviceProcAddr(device->handles.device, "vkQueueWaitIdle");
+    if (!waitIdle) return VK_ERROR_FEATURE_NOT_PRESENT;
+    pthread_mutex_lock(lock);
+    const VkResult result = waitIdle(queue);
+    pthread_mutex_unlock(lock);
+    return result;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL locked_submit_trampoline(VkQueue queue, uint32_t submitCount,
+                                                               const VkSubmitInfo *submits, VkFence fence) {
+    struct garnet_vt_device *owner = NULL;
+    pthread_mutex_lock(&active_devices_lock);
+    for (uint32_t i = 0; i < GARNET_VT_MAX_ACTIVE_DEVICES; ++i) {
+        struct garnet_vt_device *cand = active_devices[i];
+        if (cand && (cand->handles.videoQueue == queue || cand->handles.graphicsQueue == queue)) {
+            owner = cand;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&active_devices_lock);
+    return owner ? garnet_vt_queue_submit(owner, queue, submitCount, submits, fence)
+                 : VK_ERROR_INITIALIZATION_FAILED;
+}
+
+static VkResult init_queue_locks(struct garnet_vt_device *device, VkQueueFlagBits direction,
+                                 PFN_vkQueueSubmit rawSubmit, PFN_vkQueueWaitIdle rawWaitIdle) {
+    if (!device || !rawSubmit) return VK_ERROR_INITIALIZATION_FAILED;
+    if (pthread_mutex_init(&device->decodeQueueLock, NULL) != 0) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (pthread_mutex_init(&device->encodeQueueLock, NULL) != 0) {
+        pthread_mutex_destroy(&device->decodeQueueLock);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    if (pthread_mutex_init(&device->transferQueueLock, NULL) != 0) {
+        pthread_mutex_destroy(&device->encodeQueueLock);
+        pthread_mutex_destroy(&device->decodeQueueLock);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    device->queueLocksInitialized = true;
+    device->direction = direction;
+    device->rawSubmit = rawSubmit;
+    device->rawWaitIdle = rawWaitIdle;
+
+    uint32_t assigned = 0;
+    pthread_mutex_lock(&active_devices_lock);
+    for (uint32_t i = 0; i < GARNET_VT_MAX_ACTIVE_DEVICES; ++i) {
+        if (!active_devices[i]) {
+            active_devices[i] = device;
+            assigned = i + 1u;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&active_devices_lock);
+    if (!assigned) {
+        pthread_mutex_destroy(&device->transferQueueLock);
+        pthread_mutex_destroy(&device->encodeQueueLock);
+        pthread_mutex_destroy(&device->decodeQueueLock);
+        device->queueLocksInitialized = false;
+        return VK_ERROR_TOO_MANY_OBJECTS;
+    }
+    device->registrySlot = assigned;
+    device->handles.submit = &locked_submit_trampoline;
+    return VK_SUCCESS;
+}
+
 void garnet_vt_attach_metal_v2(garnet_metal_video_device_fn share) {
     atomic_store_explicit(&metal_device, share, memory_order_release);
 #ifdef __APPLE__
@@ -31,17 +140,152 @@ void garnet_vt_attach_metal_v2(garnet_metal_video_device_fn share) {
 }
 
 void garnet_vt_close_device(struct garnet_vt_device *device) {
+    if (!device) return;
+    if (device->registrySlot && device->registrySlot <= GARNET_VT_MAX_ACTIVE_DEVICES) {
+        pthread_mutex_lock(&active_devices_lock);
+        if (active_devices[device->registrySlot - 1u] == device)
+            active_devices[device->registrySlot - 1u] = NULL;
+        pthread_mutex_unlock(&active_devices_lock);
+        device->registrySlot = 0;
+    }
     if (device->destroyDevice && device->handles.device) device->destroyDevice(device->handles.device, NULL);
     if (device->destroyInstance && device->handles.instance) device->destroyInstance(device->handles.instance, NULL);
+    if (device->queueLocksInitialized) {
+        pthread_mutex_destroy(&device->transferQueueLock);
+        pthread_mutex_destroy(&device->encodeQueueLock);
+        pthread_mutex_destroy(&device->decodeQueueLock);
+    }
     /* Keep RADV mapped for process lifetime so Mesa's atexit handlers never jump into unmapped text. */
     *device = (struct garnet_vt_device){0};
+}
+
+void garnet_vt_release_device(struct garnet_vt_device *device) {
+    garnet_vt_close_device(device);
+}
+
+VkResult garnet_vt_acquire_shared_device(VkQueueFlagBits direction, bool needTransfer,
+                                         garnet_metal_video_device_fn share,
+                                         PFN_vkGetInstanceProcAddr proc,
+                                         struct garnet_vt_shared_device **outShared) {
+    if (!outShared) return VK_ERROR_INITIALIZATION_FAILED;
+    *outShared = NULL;
+    if (direction != VK_QUEUE_VIDEO_DECODE_BIT_KHR && direction != VK_QUEUE_VIDEO_ENCODE_BIT_KHR)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+
+    pthread_mutex_lock(&shared_devices_lock);
+    for (uint32_t i = 0; i < GARNET_VT_MAX_SHARED_DEVICES; ++i) {
+        struct garnet_vt_shared_device *cur = shared_devices[i];
+        if (cur && cur->direction == direction && cur->share == share && cur->proc == proc &&
+            (!needTransfer || cur->needTransfer)) {
+            ++cur->refCount;
+            *outShared = cur;
+            pthread_mutex_unlock(&shared_devices_lock);
+            return VK_SUCCESS;
+        }
+    }
+    pthread_mutex_unlock(&shared_devices_lock);
+
+    struct garnet_vt_shared_device *created = calloc(1, sizeof(*created));
+    if (!created) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    const VkResult res = garnet_vt_acquire_device(&created->device, share, proc, direction, needTransfer);
+    if (res != VK_SUCCESS) {
+        free(created);
+        return res;
+    }
+    created->direction = direction;
+    created->needTransfer = needTransfer;
+    created->share = share;
+    created->proc = proc;
+    created->refCount = 1;
+
+    pthread_mutex_lock(&shared_devices_lock);
+    for (uint32_t i = 0; i < GARNET_VT_MAX_SHARED_DEVICES; ++i) {
+        struct garnet_vt_shared_device *cur = shared_devices[i];
+        if (cur && cur->direction == direction && cur->share == share && cur->proc == proc &&
+            (!needTransfer || cur->needTransfer)) {
+            ++cur->refCount;
+            *outShared = cur;
+            pthread_mutex_unlock(&shared_devices_lock);
+            garnet_vt_close_device(&created->device);
+            free(created);
+            return VK_SUCCESS;
+        }
+    }
+    bool placed = false;
+    for (uint32_t i = 0; i < GARNET_VT_MAX_SHARED_DEVICES; ++i) {
+        if (!shared_devices[i]) {
+            shared_devices[i] = created;
+            placed = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&shared_devices_lock);
+    if (!placed) {
+        garnet_vt_close_device(&created->device);
+        free(created);
+        return VK_ERROR_TOO_MANY_OBJECTS;
+    }
+    *outShared = created;
+    return VK_SUCCESS;
+}
+
+void garnet_vt_retain_shared_device(struct garnet_vt_shared_device *shared) {
+    if (!shared) return;
+    pthread_mutex_lock(&shared_devices_lock);
+    ++shared->refCount;
+    pthread_mutex_unlock(&shared_devices_lock);
+}
+
+void garnet_vt_release_shared_device(struct garnet_vt_shared_device *shared) {
+    if (!shared) return;
+    bool destroy = false;
+    pthread_mutex_lock(&shared_devices_lock);
+    if (shared->refCount > 0) --shared->refCount;
+    if (shared->refCount == 0) {
+        for (uint32_t i = 0; i < GARNET_VT_MAX_SHARED_DEVICES; ++i) {
+            if (shared_devices[i] == shared) {
+                shared_devices[i] = NULL;
+                break;
+            }
+        }
+        destroy = true;
+    }
+    pthread_mutex_unlock(&shared_devices_lock);
+    if (destroy) {
+        garnet_vt_close_device(&shared->device);
+        free(shared);
+    }
+}
+
+struct garnet_vt_device *garnet_vt_shared_device_get(struct garnet_vt_shared_device *shared) {
+    return shared ? &shared->device : NULL;
+}
+
+uint32_t garnet_vt_shared_device_refcount(const struct garnet_vt_shared_device *shared) {
+    if (!shared) return 0;
+    pthread_mutex_lock(&shared_devices_lock);
+    const uint32_t count = shared->refCount;
+    pthread_mutex_unlock(&shared_devices_lock);
+    return count;
 }
 
 bool garnet_vt_radv_path(const char *bridge, char *path, size_t capacity) {
     static const char bridgeSuffix[] = "/Contents/MacOS/libgarnetvt.dylib";
     static const char radvSuffix[] = "/Contents/Resources/libvulkan_radeon.dylib";
-    const size_t bytes = strlen(bridge), suffixBytes = sizeof(bridgeSuffix) - 1;
-    if (bridge[0] != '/' || bytes <= suffixBytes) return false;
+    static const char vaDriverSuffix[] = "/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver";
+    static const char metalRadvSuffix[] = "/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib";
+    if (!bridge || !path || !capacity || bridge[0] != '/') return false;
+    const size_t bytes = strlen(bridge);
+    const size_t vaSuffixBytes = sizeof(vaDriverSuffix) - 1;
+    if (bytes > vaSuffixBytes && !strcmp(bridge + bytes - vaSuffixBytes, vaDriverSuffix)) {
+        const size_t prefix = bytes - vaSuffixBytes;
+        if (prefix >= capacity || sizeof(metalRadvSuffix) > capacity - prefix) return false;
+        memcpy(path, bridge, prefix);
+        memcpy(path + prefix, metalRadvSuffix, sizeof(metalRadvSuffix));
+        return true;
+    }
+    const size_t suffixBytes = sizeof(bridgeSuffix) - 1;
+    if (bytes <= suffixBytes) return false;
     const size_t prefix = bytes - suffixBytes;
     if (strcmp(bridge + prefix, bridgeSuffix) || prefix >= capacity || sizeof(radvSuffix) > capacity - prefix) return false;
     memcpy(path, bridge, prefix);
@@ -359,13 +603,15 @@ static VkResult create_video_device_on_physical(struct garnet_vt_device *device,
     if (result != VK_SUCCESS) goto done;
     handles->encodeRgb = direction == VK_QUEUE_VIDEO_ENCODE_BIT_KHR && plan.rgbEncode.videoEncodeRgbConversion;
     PFN_vkGetDeviceQueue getQueue = (PFN_vkGetDeviceQueue)handles->getDeviceProcAddr(handles->device, "vkGetDeviceQueue");
-    handles->submit = (PFN_vkQueueSubmit)handles->getDeviceProcAddr(handles->device, "vkQueueSubmit");
-    if (!getQueue || !handles->submit) {
+    PFN_vkQueueSubmit rawSubmit = (PFN_vkQueueSubmit)handles->getDeviceProcAddr(handles->device, "vkQueueSubmit");
+    PFN_vkQueueWaitIdle rawWaitIdle = (PFN_vkQueueWaitIdle)handles->getDeviceProcAddr(handles->device, "vkQueueWaitIdle");
+    if (!getQueue || !rawSubmit) {
         result = VK_ERROR_INITIALIZATION_FAILED;
         goto done;
     }
     getQueue(handles->device, handles->videoFamily, 0, &handles->videoQueue);
     if (needTransfer) getQueue(handles->device, handles->graphicsFamily, 0, &handles->graphicsQueue);
+    result = init_queue_locks(device, direction, rawSubmit, rawWaitIdle);
 
 done:
     free(families);
@@ -386,6 +632,14 @@ VkResult garnet_vt_acquire_device(struct garnet_vt_device *device, garnet_metal_
             (needTransfer && !shared.graphicsQueue)) return VK_ERROR_FEATURE_NOT_PRESENT;
         if (!shared.instance || !shared.physicalDevice || !shared.getInstanceProcAddr) {
             device->handles = shared;
+            PFN_vkQueueWaitIdle rawWaitIdle = shared.getDeviceProcAddr
+                ? (PFN_vkQueueWaitIdle)shared.getDeviceProcAddr(shared.device, "vkQueueWaitIdle")
+                : NULL;
+            const VkResult lockRes = init_queue_locks(device, direction, shared.submit, rawWaitIdle);
+            if (lockRes != VK_SUCCESS) {
+                garnet_vt_close_device(device);
+                return lockRes;
+            }
             return VK_SUCCESS;
         }
         /* Isolate VideoToolbox onto a dedicated VkDevice on GarnetMetal's VkInstance /
