@@ -1,0 +1,323 @@
+#version 460
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_float_e4m3 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Fused 4x4-block (16-texel) NTBC decoder using Vulkan 1.4 FP8 E4M3 16x16x16 WMMA.
+// Decodes 4-level FP8 latent pyramid + 3x64 MLP (48->64->64->64->16) directly into
+// standard BC7-Mode6 (Albedo), BC5 (Normal), and BC7-Mode6 (ORM) hardware texture blocks.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer LatentBuf {
+    floate4m3_t latents[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer WeightsFP8Buf {
+    floate4m3_t w0[48 * 64];
+    floate4m3_t w1[64 * 64];
+    floate4m3_t w2[64 * 64];
+    floate4m3_t w3[64 * 16];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer BiasFP16Buf {
+    float16_t b0[64];
+    float16_t b1[64];
+    float16_t b2[64];
+    float16_t b3[16];
+};
+
+layout(set = 0, binding = 3, std430) writeonly buffer OutAlbedoBC7 { uvec4 bc7_albedo[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer OutNormalBC5 { uvec4 bc5_normal[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer OutOrmBC7    { uvec4 bc7_orm[];    };
+
+layout(push_constant) uniform PushConsts {
+    uint tex_w;
+    uint tex_h;
+    uint tile_x0;
+    uint tile_y0;
+    uint tile_bx;
+    uint tile_by;
+    uvec4 level_w;
+    uvec4 level_h;
+    uvec4 level_off;
+} pc;
+
+shared floate4m3_t s_in[16 * 48];
+shared floate4m3_t s_h0[16 * 64];
+shared floate4m3_t s_h1[16 * 64];
+shared float       s_tmp[16 * 64];
+shared float       s_out[16 * 16];
+
+float selu(float x) {
+    return (x > 0.0) ? (1.050700987 * x) : (1.758099341 * (exp(x) - 1.0));
+}
+
+float sigmoid(float x) {
+    return 1.0 / (1.0 + exp(-clamp(x, -16.0, 16.0)));
+}
+
+void write_bits_uvec4(inout uvec4 blk, uint bit_pos, uint width, uint val) {
+    uint idx = bit_pos >> 5u;
+    uint sh = bit_pos & 31u;
+    uint mask = (width == 32u) ? 0xffffffffu : ((1u << width) - 1u);
+    uint v = val & mask;
+    blk[idx] |= (v << sh);
+    if (sh + width > 32u) blk[idx + 1u] |= (v >> (32u - sh));
+}
+
+uvec2 pack_bc4(float ch[16]) {
+    float mn = ch[0], mx = ch[0];
+    for (int i = 1; i < 16; ++i) {
+        mn = min(mn, ch[i]);
+        mx = max(mx, ch[i]);
+    }
+    uint e0 = uint(clamp(mx, 0.0, 1.0) * 255.0 + 0.5);
+    uint e1 = uint(clamp(mn, 0.0, 1.0) * 255.0 + 0.5);
+    if (e0 <= e1) {
+        if (e0 < 255u) e0 = e1 + 1u;
+        else e1 = e0 - 1u;
+    }
+    float f0 = float(e0) / 255.0;
+    float f1 = float(e1) / 255.0;
+    float inv = (f0 > f1) ? (7.0 / (f0 - f1)) : 0.0;
+
+    uint lo = e0 | (e1 << 8u);
+    uint hi = 0u;
+    for (int i = 0; i < 16; ++i) {
+        int q = clamp(int(round((f0 - clamp(ch[i], 0.0, 1.0)) * inv)), 0, 7);
+        uint code = (q == 0) ? 0u : ((q == 7) ? 1u : uint(q + 1));
+        uint bit = 16u + uint(i) * 3u;
+        if (bit < 32u) {
+            lo |= (code << bit);
+            if (bit + 3u > 32u) hi |= (code >> (32u - bit));
+        } else {
+            hi |= (code << (bit - 32u));
+        }
+    }
+    return uvec2(lo, hi);
+}
+
+uvec4 pack_bc7_mode6(vec4 tex[16]) {
+    vec4 mu = vec4(0.0);
+    vec4 mn = tex[0], mx = tex[0];
+    for (int i = 0; i < 16; ++i) {
+        mu += tex[i];
+        mn = min(mn, tex[i]);
+        mx = max(mx, tex[i]);
+    }
+    mu *= (1.0 / 16.0);
+    vec4 span = mx - mn;
+    vec4 dir = span;
+    // Align signs with dominant axis covariance for anti-correlated color ramps.
+    int dom = 0;
+    float best_s = span.x;
+    if (span.y > best_s) { best_s = span.y; dom = 1; }
+    if (span.z > best_s) { best_s = span.z; dom = 2; }
+    vec4 cov = vec4(0.0);
+    for (int i = 0; i < 16; ++i) {
+        vec4 d = tex[i] - mu;
+        cov += d * d[dom];
+    }
+    dir.x = (cov.x < 0.0) ? -span.x : span.x;
+    dir.y = (cov.y < 0.0) ? -span.y : span.y;
+    dir.z = (cov.z < 0.0) ? -span.z : span.z;
+    dir.w = (cov.w < 0.0) ? -span.w : span.w;
+
+    float dlen = length(dir);
+    vec4 ep0 = mn, ep1 = mx;
+    if (dlen > 1e-6) {
+        dir /= dlen;
+        float tmin = 1e30, tmax = -1e30;
+        for (int i = 0; i < 16; ++i) {
+            float t = dot(tex[i] - mu, dir);
+            tmin = min(tmin, t);
+            tmax = max(tmax, t);
+        }
+        ep0 = clamp(mu + dir * tmin, 0.0, 1.0);
+        ep1 = clamp(mu + dir * tmax, 0.0, 1.0);
+    }
+
+    uvec4 e0 = uvec4(ep0 * 255.0 + 0.5);
+    uvec4 e1 = uvec4(ep1 * 255.0 + 0.5);
+    uint p0 = (((e0.x & 1u) + (e0.y & 1u) + (e0.z & 1u) + (e0.w & 1u)) >= 2u) ? 1u : 0u;
+    uint p1 = (((e1.x & 1u) + (e1.y & 1u) + (e1.z & 1u) + (e1.w & 1u)) >= 2u) ? 1u : 0u;
+    uvec4 q0 = ((e0 >> 1u) << 1u) | uvec4(p0);
+    uvec4 q1 = ((e1 >> 1u) << 1u) | uvec4(p1);
+
+    vec4 axis = vec4(q1) - vec4(q0);
+    float len2 = dot(axis, axis);
+    uint idx[16];
+    for (int i = 0; i < 16; ++i) {
+        if (len2 < 1e-4) {
+            idx[i] = 0u;
+        } else {
+            float t = dot(clamp(tex[i], 0.0, 1.0) * 255.0 - vec4(q0), axis) / len2;
+            idx[i] = uint(clamp(int(round(clamp(t, 0.0, 1.0) * 15.0)), 0, 15));
+        }
+    }
+    if (idx[0] >= 8u) {
+        uvec4 tq = q0; q0 = q1; q1 = tq;
+        uint tp = p0; p0 = p1; p1 = tp;
+        for (int i = 0; i < 16; ++i) idx[i] = 15u - idx[i];
+    }
+
+    uvec4 out_blk = uvec4(0u);
+    write_bits_uvec4(out_blk, 0u, 7u, 0x40u);
+    write_bits_uvec4(out_blk, 7u, 7u, q0.x >> 1u);
+    write_bits_uvec4(out_blk, 14u, 7u, q1.x >> 1u);
+    write_bits_uvec4(out_blk, 21u, 7u, q0.y >> 1u);
+    write_bits_uvec4(out_blk, 28u, 7u, q1.y >> 1u);
+    write_bits_uvec4(out_blk, 35u, 7u, q0.z >> 1u);
+    write_bits_uvec4(out_blk, 42u, 7u, q1.z >> 1u);
+    write_bits_uvec4(out_blk, 49u, 7u, q0.w >> 1u);
+    write_bits_uvec4(out_blk, 56u, 7u, q1.w >> 1u);
+    write_bits_uvec4(out_blk, 63u, 1u, p0);
+    write_bits_uvec4(out_blk, 64u, 1u, p1);
+    write_bits_uvec4(out_blk, 65u, 3u, idx[0] & 7u);
+    for (int i = 1; i < 16; ++i)
+        write_bits_uvec4(out_blk, 68u + uint(i - 1) * 4u, 4u, idx[i] & 15u);
+    return out_blk;
+}
+
+void main() {
+    uint bx = gl_WorkGroupID.x;
+    uint by = gl_WorkGroupID.y;
+    if (bx >= pc.tile_bx || by >= pc.tile_by) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    const uint ch_cnt[4] = uint[4](8u, 16u, 16u, 8u);
+    const uint ch_off[4] = uint[4](0u, 8u, 24u, 40u);
+
+    // 1. Bilinear latent pyramid gather for the 16 texels in this 4x4 BCn block.
+    if (tid < 16u) {
+        uint tx = tid & 3u;
+        uint ty = tid >> 2u;
+        uint px = pc.tile_x0 + bx * 4u + tx;
+        uint py = pc.tile_y0 + by * 4u + ty;
+        float u = (float(px) + 0.5) / float(pc.tex_w);
+        float v = (float(py) + 0.5) / float(pc.tex_h);
+
+        for (uint l = 0u; l < 4u; ++l) {
+            uint lw = pc.level_w[l];
+            uint lh = pc.level_h[l];
+            uint ch = ch_cnt[l];
+            uint base = pc.level_off[l];
+            float fx = clamp(u, 0.0, 1.0) * float(lw - 1u);
+            float fy = clamp(v, 0.0, 1.0) * float(lh - 1u);
+            uint x0 = uint(fx), y0 = uint(fy);
+            uint x1 = min(x0 + 1u, lw - 1u);
+            uint y1 = min(y0 + 1u, lh - 1u);
+            float wx = fx - float(x0), wy = fy - float(y0);
+            float w00 = (1.0 - wx) * (1.0 - wy), w10 = wx * (1.0 - wy);
+            float w01 = (1.0 - wx) * wy,         w11 = wx * wy;
+            uint p00 = base + (y0 * lw + x0) * ch;
+            uint p10 = base + (y0 * lw + x1) * ch;
+            uint p01 = base + (y1 * lw + x0) * ch;
+            uint p11 = base + (y1 * lw + x1) * ch;
+            for (uint c = 0u; c < ch; ++c) {
+                float val = w00 * float(latents[p00 + c]) + w10 * float(latents[p10 + c]) +
+                            w01 * float(latents[p01 + c]) + w11 * float(latents[p11 + c]);
+                s_in[tid * 48u + ch_off[l] + c] = floate4m3_t(val);
+            }
+        }
+    }
+    barrier();
+
+    // 2. Layer 0: [16, 48] x [48, 64] -> s_h0 (FP8 E4M3 WMMA + bias + SELU)
+    for (uint nt = 0u; nt < 4u; ++nt) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        for (uint kt = 0u; kt < 3u; ++kt) {
+            coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+            coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+            coopMatLoad(mA, s_in, kt * 16u, 48u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mB, w0, (kt * 16u) * 64u + nt * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(mA, mB, acc);
+        }
+        coopMatStore(acc, s_tmp, nt * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+    for (uint i = tid; i < 16u * 64u; i += 32u) {
+        s_h0[i] = floate4m3_t(selu(s_tmp[i] + float(b0[i & 63u])));
+    }
+    barrier();
+
+    // 3. Layer 1: [16, 64] x [64, 64] -> s_h1
+    for (uint nt = 0u; nt < 4u; ++nt) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        for (uint kt = 0u; kt < 4u; ++kt) {
+            coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+            coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+            coopMatLoad(mA, s_h0, kt * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mB, w1, (kt * 16u) * 64u + nt * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(mA, mB, acc);
+        }
+        coopMatStore(acc, s_tmp, nt * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+    for (uint i = tid; i < 16u * 64u; i += 32u) {
+        s_h1[i] = floate4m3_t(selu(s_tmp[i] + float(b1[i & 63u])));
+    }
+    barrier();
+
+    // 4. Layer 2: [16, 64] x [64, 64] -> s_h0
+    for (uint nt = 0u; nt < 4u; ++nt) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        for (uint kt = 0u; kt < 4u; ++kt) {
+            coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+            coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+            coopMatLoad(mA, s_h1, kt * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mB, w2, (kt * 16u) * 64u + nt * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(mA, mB, acc);
+        }
+        coopMatStore(acc, s_tmp, nt * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+    for (uint i = tid; i < 16u * 64u; i += 32u) {
+        s_h0[i] = floate4m3_t(selu(s_tmp[i] + float(b2[i & 63u])));
+    }
+    barrier();
+
+    // 5. Layer 3: [16, 64] x [64, 16] -> s_out (Sigmoid)
+    {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        for (uint kt = 0u; kt < 4u; ++kt) {
+            coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+            coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+            coopMatLoad(mA, s_h0, kt * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mB, w3, (kt * 16u) * 16u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(mA, mB, acc);
+        }
+        coopMatStore(acc, s_out, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+    for (uint i = tid; i < 16u * 16u; i += 32u) {
+        s_out[i] = sigmoid(s_out[i] + float(b3[i & 15u]));
+    }
+    barrier();
+
+    // 6. Analytical BC7-Mode6 (Albedo + ORM) and BC5 (Normal) block projection.
+    uint blk_id = by * pc.tile_bx + bx;
+    if (tid == 0u) {
+        vec4 alb[16];
+        for (int i = 0; i < 16; ++i)
+            alb[i] = vec4(s_out[i * 16 + 0], s_out[i * 16 + 1], s_out[i * 16 + 2], 1.0);
+        bc7_albedo[blk_id] = pack_bc7_mode6(alb);
+    } else if (tid == 1u) {
+        float nx[16], ny[16];
+        for (int i = 0; i < 16; ++i) {
+            nx[i] = s_out[i * 16 + 3];
+            ny[i] = s_out[i * 16 + 4];
+        }
+        bc5_normal[blk_id] = uvec4(pack_bc4(nx), pack_bc4(ny));
+    } else if (tid == 2u) {
+        vec4 orm[16];
+        for (int i = 0; i < 16; ++i)
+            orm[i] = vec4(s_out[i * 16 + 6], s_out[i * 16 + 7], s_out[i * 16 + 8], 1.0);
+        bc7_orm[blk_id] = pack_bc7_mode6(orm);
+    }
+}

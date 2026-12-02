@@ -1,0 +1,66 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Mode A (Capsaicin GI-1.2): Query spatial hash radiance cache at bounce-1 hit and write tonemapped frame.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct QueryHit {
+    vec4 pos_rough;
+    vec4 normal_hit;   // w > 0 if valid bounce-1 hit
+    vec4 direct_pad;   // direct radiance at primary hit
+    vec4 albedo_pad;   // primary surface albedo
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer QueryBuf { QueryHit queries[]; };
+layout(set = 0, binding = 1, std430) readonly buffer KeyBuf { uint64_t keys[]; };
+layout(set = 0, binding = 2, std430) readonly buffer ResolvedBuf { vec4 resolved[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer OutHdrBuf { vec4 out_hdr[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint  width;
+    uint  height;
+    uint  capacity_mask;
+    float cell_size;
+} pc;
+
+uint64_t spatial_hash_key(vec3 pos, vec3 normal, float cell_size) {
+    ivec3 q = ivec3(floor(pos / cell_size));
+    uint nb = 0u;
+    vec3 an = abs(normal);
+    if (an.x >= an.y && an.x >= an.z) nb = (normal.x >= 0.0) ? 0u : 1u;
+    else if (an.y >= an.z)            nb = (normal.y >= 0.0) ? 2u : 3u;
+    else                              nb = (normal.z >= 0.0) ? 4u : 5u;
+
+    uint64_t k = (uint64_t(uint(q.x + 4096)) << 36ul) ^
+                 (uint64_t(uint(q.y + 4096)) << 20ul) ^
+                 (uint64_t(uint(q.z + 4096)) << 4ul) ^
+                 uint64_t(nb);
+    k += 0x9e3779b97f4a7c15ul;
+    k = (k ^ (k >> 30ul)) * 0xbf58476d1ce4e5b9ul;
+    k = (k ^ (k >> 27ul)) * 0x94d049bb133111ebul;
+    k ^= (k >> 31ul);
+    return (k == 0ul) ? 1ul : k;
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.width || y >= pc.height) return;
+    uint idx = y * pc.width + x;
+    QueryHit q = queries[idx];
+    vec3 rad = q.direct_pad.rgb;
+    if (q.normal_hit.w > 0.5) {
+        uint64_t key = spatial_hash_key(q.pos_rough.xyz, q.normal_hit.xyz, pc.cell_size);
+        uint base = uint(key) & pc.capacity_mask;
+        for (uint p = 0u; p < 8u; ++p) {
+            uint slot = (base + p) & pc.capacity_mask;
+            uint64_t k = keys[slot];
+            if (k == key) {
+                rad += q.albedo_pad.rgb * resolved[slot].rgb;
+                break;
+            }
+            if (k == 0ul) break;
+        }
+    }
+    out_hdr[idx] = vec4(rad, 1.0);
+}

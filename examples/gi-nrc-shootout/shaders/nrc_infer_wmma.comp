@@ -1,0 +1,145 @@
+#version 460
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Mode B (Batched WMMA Online NRC): Fused 16-query Wave32 VK_KHR_cooperative_matrix inference.
+// Multi-res 4-level spatial hash-grid encoding (16 ch) + 16 surface/direction features -> 32->64->64->16 MLP.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+struct NrcQuery {
+    vec4 pos_rough;
+    vec4 normal_hit;
+    vec4 view_pad;
+    vec4 albedo_pad;
+    vec4 direct_pad;
+    vec4 pri_albedo_pad;
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer QueryBuf { NrcQuery queries[]; };
+layout(set = 0, binding = 1, std430) readonly buffer HashGridBuf { float hash_tbl[]; }; // 4 x 1024 x 4
+layout(set = 0, binding = 2, std430) readonly buffer WeightsFP16Buf {
+    float16_t w0[32 * 64];
+    float16_t w1[64 * 64];
+    float16_t w2[64 * 16];
+};
+layout(set = 0, binding = 3, std430) writeonly buffer OutHdrBuf { vec4 out_hdr[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint num_queries;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+shared float16_t s_in[16 * 32];
+shared float16_t s_h0[16 * 64];
+shared float16_t s_h1[16 * 64];
+shared float     s_tmp[16 * 64];
+shared float     s_out[16 * 16];
+
+uint nrc_hash_idx(ivec3 q, uint level) {
+    uint h = (uint(q.x) * 19349663u) ^ (uint(q.y) * 83492791u) ^ (uint(q.z) * 2654435761u) ^ (level * 0x9e3779b9u);
+    return h & 1023u;
+}
+
+float lrelu(float x) {
+    return (x > 0.0) ? x : (0.01 * x);
+}
+
+void main() {
+    uint batch_base = gl_WorkGroupID.x * 16u;
+    uint tid = gl_LocalInvocationID.x;
+    const float level_res[4] = float[4](4.0, 8.0, 16.0, 32.0);
+
+    // 1. Encode 16 queries into 32-dim FP16 input tile in LDS.
+    if (tid < 16u) {
+        uint qi = min(batch_base + tid, pc.num_queries - 1u);
+        NrcQuery q = queries[qi];
+        vec3 p = q.pos_rough.xyz;
+        for (uint l = 0u; l < 4u; ++l) {
+            ivec3 gp = ivec3(floor((p * 0.5 + 0.5) * level_res[l]));
+            uint slot = nrc_hash_idx(gp, l);
+            uint base = (l * 1024u + slot) * 4u;
+            for (uint c = 0u; c < 4u; ++c)
+                s_in[tid * 32u + l * 4u + c] = float16_t(hash_tbl[base + c]);
+        }
+        s_in[tid * 32u + 16u] = float16_t(p.x);
+        s_in[tid * 32u + 17u] = float16_t(p.y);
+        s_in[tid * 32u + 18u] = float16_t(p.z);
+        s_in[tid * 32u + 19u] = float16_t(q.normal_hit.x);
+        s_in[tid * 32u + 20u] = float16_t(q.normal_hit.y);
+        s_in[tid * 32u + 21u] = float16_t(q.normal_hit.z);
+        s_in[tid * 32u + 22u] = float16_t(q.view_pad.x);
+        s_in[tid * 32u + 23u] = float16_t(q.view_pad.y);
+        s_in[tid * 32u + 24u] = float16_t(q.view_pad.z);
+        s_in[tid * 32u + 25u] = float16_t(q.albedo_pad.x);
+        s_in[tid * 32u + 26u] = float16_t(q.albedo_pad.y);
+        s_in[tid * 32u + 27u] = float16_t(q.albedo_pad.z);
+        s_in[tid * 32u + 28u] = float16_t(q.pos_rough.w);
+        s_in[tid * 32u + 29u] = float16_t(sin(3.14159 * p.x));
+        s_in[tid * 32u + 30u] = float16_t(sin(3.14159 * p.y));
+        s_in[tid * 32u + 31u] = float16_t(1.0);
+    }
+    barrier();
+
+    // 2. Layer 0: [16, 32] x [32, 64] -> s_h0
+    for (uint nt = 0u; nt < 4u; ++nt) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        for (uint kt = 0u; kt < 2u; ++kt) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+            coopMatLoad(mA, s_in, kt * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mB, w0, (kt * 16u) * 64u + nt * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(mA, mB, acc);
+        }
+        coopMatStore(acc, s_tmp, nt * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+    for (uint i = tid; i < 16u * 64u; i += 32u) s_h0[i] = float16_t(lrelu(s_tmp[i]));
+    barrier();
+
+    // 3. Layer 1: [16, 64] x [64, 64] -> s_h1
+    for (uint nt = 0u; nt < 4u; ++nt) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        for (uint kt = 0u; kt < 4u; ++kt) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+            coopMatLoad(mA, s_h0, kt * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mB, w1, (kt * 16u) * 64u + nt * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(mA, mB, acc);
+        }
+        coopMatStore(acc, s_tmp, nt * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+    for (uint i = tid; i < 16u * 64u; i += 32u) s_h1[i] = float16_t(lrelu(s_tmp[i]));
+    barrier();
+
+    // 4. Layer 2: [16, 64] x [64, 16] -> s_out (clamped non-negative RGB radiance)
+    {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        for (uint kt = 0u; kt < 4u; ++kt) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+            coopMatLoad(mA, s_h1, kt * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mB, w2, (kt * 16u) * 16u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(mA, mB, acc);
+        }
+        coopMatStore(acc, s_out, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+
+    if (tid < 16u && batch_base + tid < pc.num_queries) {
+        uint qi = batch_base + tid;
+        NrcQuery q = queries[qi];
+        vec3 rad = q.direct_pad.rgb;
+        if (q.normal_hit.w > 0.5) {
+            vec3 pred = max(vec3(s_out[tid * 16u + 0u], s_out[tid * 16u + 1u], s_out[tid * 16u + 2u]), vec3(0.0));
+            rad += q.pri_albedo_pad.rgb * pred;
+        }
+        out_hdr[qi] = vec4(rad, 1.0);
+    }
+}
