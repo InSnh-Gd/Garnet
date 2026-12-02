@@ -85,9 +85,7 @@ else
     candidates="$script_root/icd/rdna4-production.json
 /Library/Vulkan/icd.d/radeon_icd.x86_64.json
 /Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/radeon_icd.x86_64.json
-/usr/local/share/vulkan/icd.d/radeon_icd.x86_64.json
-/opt/homebrew/share/vulkan/icd.d/radeon_icd.x86_64.json
-/Users/Shared/RDNA4HardwareTest/icd/rdna4-production.json"
+/usr/local/share/vulkan/icd.d/radeon_icd.x86_64.json"
     selected=
     while IFS= read -r candidate; do
         if [ -f "$candidate" ]; then

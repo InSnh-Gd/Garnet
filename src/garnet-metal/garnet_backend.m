@@ -527,7 +527,12 @@ static void *gm_open_radv_dylib(void) {
 static BOOL gm_populate_radv_dispatch_preopen(void *h, gm_vk_dispatch_t *vk) {
     memset(vk, 0, sizeof(*vk));
     if (!h) return NO;
-    GM_LOAD_SYM(h, get_instance_proc_addr, "vk_icdGetInstanceProcAddr");
+    /* Prefer the private non-delegating RADV entry point so a denylisted app
+     * running MoltenVK -> Metal -> GarnetMetal -> RADV can never recurse. */
+    GM_LOAD_SYM(h, get_instance_proc_addr, "radv_darwin_internal_get_instance_proc_addr");
+    if (!vk->get_instance_proc_addr) {
+        GM_LOAD_SYM(h, get_instance_proc_addr, "vk_icdGetInstanceProcAddr");
+    }
     if (!vk->get_instance_proc_addr) {
         GM_LOAD_SYM(h, get_instance_proc_addr, "vkGetInstanceProcAddr");
     }
