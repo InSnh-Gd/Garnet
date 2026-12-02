@@ -1615,11 +1615,11 @@ static BOOL rdna4_mesh_update_emul_descriptors(VkDescriptorSet ds, uint32_t emul
     RDNA4StageState *s = isMesh ? &ms->meshState : &ms->objState;
     RDNA4Buffer *rb = (RDNA4Buffer *)buf;
     s->buf[i].b = rb;
-    s->buf[i].buf = rb ? rb->_buf : VK_NULL_HANDLE;
-    s->buf[i].vkBuf = rb ? rb->_buf : VK_NULL_HANDLE;
+    s->buf[i].buf = rb ? [rb vkBuffer] : VK_NULL_HANDLE;
+    s->buf[i].vkBuf = rb ? [rb vkBuffer] : VK_NULL_HANDLE;
     s->buf[i].off = (uint64_t)off;
     s->buf[i].len = rb ? (uint64_t)rb->_len : 0ull;
-    s->buf[i].va = rb ? rb->_bda : 0ull;
+    s->buf[i].va = rb ? [rb rdna4InternalGpuAddress] : 0ull;
     s->buf[i].gen = 0u;
     s->buf[i].ro = rb ? [rb rdna4HostReadOnly] : NO;
     if (rb) {
