@@ -8,6 +8,7 @@
  */
 #include "garnet_metal_internal.h"
 #include "garnet_commands_internal.h"
+#include "garnet_resources_internal.h"
 #include "GarnetNativeABI.h"
 #include <IOSurface/IOSurface.h>
 #include <dlfcn.h>
@@ -245,17 +246,92 @@ static void gm_surface_init_once(void) {
     gm_dispflip_init(&g_dispFlip, 4u);
 }
 
-static void gm_surface_flush_cb(void *ctx, const gm_vram_surf_entry_t *e) {
-    (void)ctx;
-    (void)e;
+static bool gm_surface_readback_opt_to_ios(const gm_vram_surf_entry_t *e) {
+    if (!e || !e->iosurface_id || e->opt_img == VK_NULL_HANDLE || !RDNA4R.ok) return false;
+    IOSurfaceRef surf = IOSurfaceLookup(e->iosurface_id);
+    if (!surf) return false;
+    const RDNA4Fmt *f = rdna4_fmt(e->mtl_fmt);
+    if (!f) { CFRelease(surf); return false; }
+
+    const size_t bpr = IOSurfaceGetBytesPerRow(surf);
+    const size_t h = IOSurfaceGetHeight(surf);
+    const size_t total = bpr * h;
+    if (!total || !f->bpp) { CFRelease(surf); return false; }
+
+    RDNA4Buffer *stg = [[RDNA4Buffer alloc] initWithDevice:nil length:total
+                                                   options:MTLResourceStorageModeShared
+                                                     bytes:NULL noCopy:NO readOnly:NO heap:nil];
+    if (!stg || stg->_buf == VK_NULL_HANDLE || !stg->_ptr) {
+        CFRelease(surf);
+        return false;
+    }
+
+    const uint32_t rowPixels = (uint32_t)(bpr / f->bpp);
+    BOOL copied = rdna4_oneshot(NULL, ^(VkCommandBuffer cmd) {
+        VkImageMemoryBarrier toSrc = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = e->opt_img,
+            .subresourceRange = {
+                .aspectMask = f->barrierAspect,
+                .baseMipLevel = 0u, .levelCount = 1u,
+                .baseArrayLayer = 0u, .layerCount = 1u,
+            },
+        };
+        if (RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
+            RDNA4R.coreDev.vk.cmd_pipeline_barrier(cmd,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0u, 0u, NULL, 0u, NULL, 1u, &toSrc);
+        }
+        VkBufferImageCopy bic = {
+            .bufferOffset = 0u,
+            .bufferRowLength = rowPixels,
+            .bufferImageHeight = (uint32_t)e->height,
+            .imageSubresource = {
+                .aspectMask = f->barrierAspect,
+                .mipLevel = 0u, .baseArrayLayer = 0u, .layerCount = 1u,
+            },
+            .imageOffset = { 0, 0, 0 },
+            .imageExtent = { e->width ? e->width : 1u, e->height ? e->height : 1u, 1u },
+        };
+        if (RDNA4R.coreDev.vk.cmd_copy_image_to_buffer) {
+            RDNA4R.coreDev.vk.cmd_copy_image_to_buffer(cmd, e->opt_img,
+                                                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                                       stg->_buf, 1u, &bic);
+        }
+        rdna4_host_visibility_barrier(cmd);
+    }, NULL);
+
+    bool ok = false;
+    if (copied && IOSurfaceLock(surf, 0, NULL) == kIOReturnSuccess) {
+        void *dst = IOSurfaceGetBaseAddress(surf);
+        if (dst) {
+            memcpy(dst, stg->_ptr, total);
+            ok = true;
+        }
+        IOSurfaceUnlock(surf, 0, NULL);
+    }
+    CFRelease(surf);
+    return ok;
 }
 
-/* Honest shadow writeback callback: returns false when no GPU->DRAM copy was executed
+static void gm_surface_flush_cb(void *ctx, const gm_vram_surf_entry_t *e) {
+    (void)ctx;
+    if (e && e->dirty_for_ios) {
+        (void)gm_surface_readback_opt_to_ios(e);
+    }
+}
+
+/* Honest shadow writeback callback: returns true ONLY when VRAM->DRAM copy actually completed
  * so gm_vs_cache_flush_shadow_idle() never falsely reports DRAM_SYNCED to the kernel. */
 static bool gm_surface_shadow_flush_cb(void *ctx, const gm_vram_surf_entry_t *e) {
     (void)ctx;
-    (void)e;
-    return false;
+    return gm_surface_readback_opt_to_ios(e);
 }
 
 static void gm_surface_attach_opt_img(RDNA4Texture *tex, VkImage optImg, uint64_t vsId) {
@@ -265,14 +341,17 @@ static void gm_surface_attach_opt_img(RDNA4Texture *tex, VkImage optImg, uint64_
     if (!f) return;
 
     tex->_img = optImg;
+    tex->_vsOwned = YES;
     if (tex->_view != VK_NULL_HANDLE && RDNA4R.coreDev.vk.destroy_image_view) {
         RDNA4R.coreDev.vk.destroy_image_view(RDNA4R.dev, tex->_view, NULL);
+        tex->_view = VK_NULL_HANDLE;
     }
     VkImageViewCreateInfo vci = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .image = optImg,
         .viewType = VK_IMAGE_VIEW_TYPE_2D,
         .format = f->vk,
+        .components = rdna4_view_map(f, tex->_swz),
         .subresourceRange = {
             .aspectMask = f->viewAspect,
             .baseMipLevel = 0u,
@@ -324,7 +403,7 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
                                               (uint32_t)tex->_w, (uint32_t)tex->_h,
                                               (uint32_t)tex->_pf, callerSym,
                                               nowNs, &optImg, &vsId);
-    if (r != VK_SUCCESS || vsId == 0ull) return NO;
+    if (r != VK_SUCCESS || vsId == 0ull || optImg == VK_NULL_HANDLE) return NO;
 
     gm_surface_attach_opt_img(tex, optImg, vsId);
     return YES;
@@ -347,12 +426,124 @@ GARNET_INTERNAL void rdna4_vs_wait_flush_done(uint64_t vsId) {
                                  gm_surface_flush_cb, NULL);
 }
 
+GARNET_INTERNAL BOOL rdna4_linimg_acquire_hostptr(uint32_t sid, uint32_t plane,
+                                                  void *hostBase, size_t hostAllocBytes,
+                                                  uint32_t w, uint32_t h,
+                                                  uint32_t mtlFmt, uint32_t bpr,
+                                                  VkImage *imgOut, VkDeviceMemory *memOut) {
+    if (imgOut) *imgOut = VK_NULL_HANDLE;
+    if (memOut) *memOut = VK_NULL_HANDLE;
+    if (!RDNA4R.ok || !sid || !hostBase || (((uintptr_t)hostBase & 4095u) != 0u)) return NO;
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    if (!RDNA4R.coreDev.feats.external_memory_host || !vk->create_image ||
+        !vk->get_mem_host_ptr_props || !vk->allocate_memory || !vk->bind_image_memory) {
+        return NO;
+    }
+    pthread_once(&g_surfOnce, gm_surface_init_once);
+
+    gm_imp_key_t key = {
+        .iosurface_id = sid,
+        .width = w,
+        .height = h,
+        .mtl_fmt = mtlFmt,
+        .bytes_per_row = bpr,
+        .plane = plane,
+    };
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkImage img = VK_NULL_HANDLE;
+    bool inited = false;
+    if (gm_impcache_lookup(&g_impCache, &key, rdna4_now(), &mem, &img, &inited)) {
+        if (img != VK_NULL_HANDLE && mem != VK_NULL_HANDLE) {
+            if (imgOut) *imgOut = img;
+            if (memOut) *memOut = mem;
+            return YES;
+        }
+    }
+
+    const RDNA4Fmt *f = rdna4_fmt(mtlFmt);
+    if (!f) return NO;
+
+    VkExternalMemoryImageCreateInfo extImg = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+    };
+    VkImageCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .pNext = &extImg,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = f->vk,
+        .extent = { w ? w : 1u, h ? h : 1u, 1u },
+        .mipLevels = 1u,
+        .arrayLayers = 1u,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_LINEAR,
+        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                 VK_IMAGE_USAGE_SAMPLED_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED,
+    };
+    if (vk->create_image(RDNA4R.dev, &ici, NULL, &img) != VK_SUCCESS) return NO;
+
+    VkMemoryRequirements mr;
+    rdna4_requirements2(VK_NULL_HANDLE, img, &mr, NULL, NULL, YES);
+    const VkDeviceSize alignedAlloc = (VkDeviceSize)((mr.size + 4095u) & ~4095ull);
+    if (alignedAlloc == 0u || (hostAllocBytes > 0u && alignedAlloc > ((hostAllocBytes + 4095u) & ~4095ull))) {
+        if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
+        return NO;
+    }
+
+    VkMemoryHostPointerPropertiesEXT hp = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+    };
+    if (vk->get_mem_host_ptr_props(RDNA4R.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                                   hostBase, &hp) != VK_SUCCESS) {
+        if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
+        return NO;
+    }
+    int mt = gm_vk_find_mem_type(&RDNA4R.mp, mr.memoryTypeBits & hp.memoryTypeBits,
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                 VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0u);
+    if (mt < 0) {
+        if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
+        return NO;
+    }
+
+    VkImportMemoryHostPointerInfoEXT imp = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+        .pHostPointer = hostBase,
+    };
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &imp,
+        .allocationSize = alignedAlloc,
+        .memoryTypeIndex = (uint32_t)mt,
+    };
+    if (vk->allocate_memory(RDNA4R.dev, &mai, NULL, &mem) != VK_SUCCESS ||
+        vk->bind_image_memory(RDNA4R.dev, img, mem, 0u) != VK_SUCCESS) {
+        if (mem != VK_NULL_HANDLE && vk->free_memory) vk->free_memory(RDNA4R.dev, mem, NULL);
+        if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
+        return NO;
+    }
+
+    if (!gm_impcache_insert(&g_impCache, &key, mem, img, rdna4_now())) {
+        if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
+        if (vk->free_memory) vk->free_memory(RDNA4R.dev, mem, NULL);
+        return NO;
+    }
+    if (imgOut) *imgOut = img;
+    if (memOut) *memOut = mem;
+    return YES;
+}
+
 GARNET_INTERNAL BOOL rdna4_linimg_acquire(uint32_t sid, uint32_t w, uint32_t h,
                                           uint32_t mtlFmt, uint32_t bpr,
                                           VkImage *imgOut, VkDeviceMemory *memOut) {
     if (imgOut) *imgOut = VK_NULL_HANDLE;
     if (memOut) *memOut = VK_NULL_HANDLE;
     if (!RDNA4R.ok || !sid) return NO;
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    if (!vk->create_image || !vk->allocate_memory || !vk->bind_image_memory) return NO;
     pthread_once(&g_surfOnce, gm_surface_init_once);
 
     gm_imp_key_t key = {
@@ -367,13 +558,15 @@ GARNET_INTERNAL BOOL rdna4_linimg_acquire(uint32_t sid, uint32_t w, uint32_t h,
     VkImage img = VK_NULL_HANDLE;
     bool inited = false;
     if (gm_impcache_lookup(&g_impCache, &key, rdna4_now(), &mem, &img, &inited)) {
-        if (imgOut) *imgOut = img;
-        if (memOut) *memOut = mem;
-        return YES;
+        if (img != VK_NULL_HANDLE && mem != VK_NULL_HANDLE) {
+            if (imgOut) *imgOut = img;
+            if (memOut) *memOut = mem;
+            return YES;
+        }
     }
 
     const RDNA4Fmt *f = rdna4_fmt(mtlFmt);
-    if (!f || !RDNA4R.coreDev.vk.create_image) return NO;
+    if (!f) return NO;
     VkImageCreateInfo ici = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_2D,
@@ -388,10 +581,35 @@ GARNET_INTERNAL BOOL rdna4_linimg_acquire(uint32_t sid, uint32_t w, uint32_t h,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED,
     };
-    if (RDNA4R.coreDev.vk.create_image(RDNA4R.dev, &ici, NULL, &img) != VK_SUCCESS)
+    if (vk->create_image(RDNA4R.dev, &ici, NULL, &img) != VK_SUCCESS)
         return NO;
+
+    /* Always allocate and bind valid HOST_VISIBLE memory before caching or returning. */
+    VkMemoryRequirements mr;
+    rdna4_requirements2(VK_NULL_HANDLE, img, &mr, NULL, NULL, YES);
+    int mt = gm_vk_find_mem_type(&RDNA4R.mp, mr.memoryTypeBits,
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                 VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0u);
+    if (mt < 0) mt = rdna4_find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    if (mt < 0 || mr.size == 0u) {
+        if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
+        return NO;
+    }
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = mr.size,
+        .memoryTypeIndex = (uint32_t)mt,
+    };
+    if (vk->allocate_memory(RDNA4R.dev, &mai, NULL, &mem) != VK_SUCCESS ||
+        vk->bind_image_memory(RDNA4R.dev, img, mem, 0u) != VK_SUCCESS) {
+        if (mem != VK_NULL_HANDLE && vk->free_memory) vk->free_memory(RDNA4R.dev, mem, NULL);
+        if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
+        return NO;
+    }
+
     if (!gm_impcache_insert(&g_impCache, &key, mem, img, rdna4_now())) {
-        if (RDNA4R.coreDev.vk.destroy_image) RDNA4R.coreDev.vk.destroy_image(RDNA4R.dev, img, NULL);
+        if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
+        if (vk->free_memory) vk->free_memory(RDNA4R.dev, mem, NULL);
         return NO;
     }
     if (imgOut) *imgOut = img;

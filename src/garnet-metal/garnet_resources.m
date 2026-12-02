@@ -6,6 +6,7 @@
  * and linear buffer-backed texture views.
  */
 #include "garnet_metal_internal.h"
+#include "garnet_resources_internal.h"
 #include <string.h>
 
 static NSMutableArray<NSValue *> *g_bufReg = nil;
@@ -129,14 +130,38 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
 @implementation RDNA4Buffer
 
 + (void)load {
-    const char *n[] = { "MTLBuffer", "MTLResource" };
-    rdna4_add_protocols(self, n, 2u, "RDNA4Buffer");
+    const char *n[] = { "MTLBuffer", "MTLBufferSPI", "MTLResource", "MTLResourceSPI", "MTLAllocation" };
+    rdna4_add_protocols(self, n, sizeof(n) / sizeof(n[0]), "RDNA4Buffer");
 }
 
 - (instancetype)initWithDevice:(id)dev length:(NSUInteger)len options:(MTLResourceOptions)opts
                          error:(NSError **)err {
     self = [self initWithDevice:dev length:len options:opts bytes:NULL noCopy:NO readOnly:NO heap:nil];
     if (!self && err) *err = rdna4_err(20, @"failed to allocate RDNA4Buffer");
+    return self;
+}
+
+- (instancetype)initWithDevice:(id)dev bytesNoCopy:(void *)ptr length:(NSUInteger)len
+                       options:(MTLResourceOptions)opts
+                   deallocator:(void (^)(void *pointer, NSUInteger length))deallocator
+                         error:(NSError **)err {
+    if (!ptr || !len) {
+        if (err) *err = rdna4_err(21, @"newBufferWithBytesNoCopy requires non-null pointer and non-zero length");
+        return nil;
+    }
+    self = [self initWithDevice:dev length:len options:opts bytes:ptr noCopy:YES readOnly:NO heap:nil];
+    if (!self) {
+        if (err) *err = rdna4_err(21, @"failed to create NoCopy RDNA4Buffer");
+        return nil;
+    }
+    if (deallocator) _deallocator = [deallocator copy];
+    return self;
+}
+
+- (instancetype)initWithDevice:(id)dev length:(NSUInteger)len options:(MTLResourceOptions)opts
+                          heap:(RDNA4Heap *)heap offset:(NSUInteger)offset error:(NSError **)err {
+    self = [self initWithDevice:dev length:len options:opts heap:heap placementOffset:offset];
+    if (!self && err) *err = rdna4_err(22, @"failed to create placement heap RDNA4Buffer");
     return self;
 }
 
@@ -150,6 +175,7 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     _sm = (opts >> 4) & 0xfu;
     _cm = opts & 0xfu;
     _hz = (opts >> 8) & 0x3u;
+    _opts = opts;
     _hpHeap = heap;
     _resUid = rdna4_resource_uid(NULL);
     _hostReadOnly = ro;
@@ -339,6 +365,7 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     _sm = (opts >> 4) & 0xfu;
     _cm = opts & 0xfu;
     _hz = (opts >> 8) & 0x3u;
+    _opts = opts;
     _hpHeap = heap;
     _resUid = rdna4_resource_uid(NULL);
     _purgeState = GM_PURGEABLE_NON_VOLATILE;
@@ -406,6 +433,10 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
             }
         }
     }
+    if (_ios) {
+        CFRelease(_ios);
+        _ios = NULL;
+    }
     if (_deallocator) {
         void *orig = _origHostPtr ? _origHostPtr : _ptr;
         if (orig) _deallocator(orig, _len);
@@ -417,11 +448,13 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
 - (NSString *)label { return _lbl; }
 - (void)setLabel:(NSString *)l { _lbl = [l copy]; }
 - (NSUInteger)length { return _len; }
-- (NSUInteger)allocatedSize { return _mem.size ? (NSUInteger)_mem.size : _len; }
+- (NSUInteger)allocatedSize { return _mem.size ? (NSUInteger)_mem.size : (_hpSize ? _hpSize : _len); }
 - (MTLStorageMode)storageMode { return (MTLStorageMode)_sm; }
 - (MTLCPUCacheMode)cpuCacheMode { return (MTLCPUCacheMode)_cm; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return (MTLHazardTrackingMode)_hz; }
 - (MTLResourceOptions)resourceOptions { return (_sm << 4) | _cm | (_hz << 8); }
+- (IOSurfaceRef)iosurface { return _ios; }
+- (uint64_t)virtualAddress { return [self gpuAddress]; }
 - (void *)contents { return _hasManaged ? _managed.contents : _ptr; }
 - (BOOL)rdna4HostReadOnly { return _hostReadOnly; }
 - (BOOL)rdna4ManagedDual { return _hasManaged && _managed.managed_dual ? YES : NO; }
@@ -462,14 +495,6 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     }
 }
 
-- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
-                                    offset:(NSUInteger)offset
-                               bytesPerRow:(NSUInteger)bytesPerRow {
-    if (!desc) return nil;
-    return (id<MTLTexture>)[[RDNA4Texture alloc] initWithBuffer:self descriptor:desc
-                                                        offset:offset bytesPerRow:bytesPerRow];
-}
-
 - (BOOL)rdna4ManagedHasDirty {
     return _hasManaged && (_managed.dirty.count > 0u);
 }
@@ -479,4 +504,16 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
 - (void)removeAllDebugMarkers {}
 
 RDNA4_RESOURCE_SPI
+@end
+
+@implementation RDNA4Buffer (Textures)
+
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
+                                    offset:(NSUInteger)offset
+                               bytesPerRow:(NSUInteger)bytesPerRow {
+    if (!desc) return nil;
+    return (id<MTLTexture>)[[RDNA4Texture alloc] initWithBuffer:self descriptor:desc
+                                                        offset:offset bytesPerRow:bytesPerRow];
+}
+
 @end

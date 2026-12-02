@@ -60,19 +60,20 @@ GARNET_INTERNAL_EXTERN void rdna4_mem_free_deferred(RDNA4Mem *m, uint64_t deferS
 GARNET_INTERNAL_EXTERN VkResult rdna4_import_alloc(const VkMemoryAllocateInfo *ma, VkDeviceMemory *out);
 GARNET_INTERNAL_EXTERN VkResult rdna4_imp_get(IOSurfaceRef s, void *base, size_t ialloc, const VkMemoryAllocateInfo *ma, VkDeviceMemory *out, BOOL *hit);
 GARNET_INTERNAL_EXTERN void rdna4_imp_put(VkDeviceMemory mem);
-GARNET_INTERNAL_EXTERN BOOL rdna4_linimg_get(const rdna4li_key *k, VkImage *outImg, int *outInited);
-GARNET_INTERNAL_EXTERN VkImage rdna4_linimg_add(const rdna4li_key *k, VkImage freshImg, int *outInited);
-GARNET_INTERNAL_EXTERN void rdna4_linimg_mark_inited(VkImage img);
-GARNET_INTERNAL_EXTERN BOOL rdna4_linimg_is_inited(VkImage img);
-GARNET_INTERNAL_EXTERN void rdna4_linimg_put(VkImage img);
-GARNET_INTERNAL_EXTERN void rdna4_baseless_note(uint32_t id);
+GARNET_INTERNAL_EXTERN BOOL rdna4_linimg_acquire(uint32_t sid, uint32_t w, uint32_t h,
+                                                 uint32_t mtlFmt, uint32_t bpr,
+                                                 VkImage *imgOut, VkDeviceMemory *memOut);
+GARNET_INTERNAL_EXTERN BOOL rdna4_linimg_acquire_hostptr(uint32_t sid, uint32_t plane,
+                                                         void *hostBase, size_t hostAllocBytes,
+                                                         uint32_t w, uint32_t h,
+                                                         uint32_t mtlFmt, uint32_t bpr,
+                                                         VkImage *imgOut, VkDeviceMemory *memOut);
+GARNET_INTERNAL_EXTERN void rdna4_linimg_release(VkDeviceMemory mem);
+GARNET_INTERNAL_EXTERN void rdna4_linimg_flush(void);
+GARNET_INTERNAL_EXTERN void rdna4_baseless_note(RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN void rdna4_vs_wait_flush_done(uint64_t vsId);
 GARNET_INTERNAL_EXTERN void rdna4_vs_put(uint64_t vsId);
-GARNET_INTERNAL_EXTERN BOOL rdna4_vs_try_bind(IOSurfaceRef s, void *base, size_t ialloc, size_t alloc, NSUInteger poff,
-                                              NSUInteger w, NSUInteger h, size_t bpr, const RDNA4Fmt *fmt,
-                                              NSUInteger mtlUsage, VkImageUsageFlags reqUse, VkFormatFeatureFlags offs,
-                                              BOOL attOK, BOOL isDisp, BOOL hostReadOnly, const VkMemoryAllocateInfo *ma,
-                                              VkImage *outImg, VkBuffer *outIbuf, uint64_t *outId);
+GARNET_INTERNAL_EXTERN BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym);
 GARNET_INTERNAL_EXTERN int rdna4nc_host_readonly(const void *p, NSUInteger len);
 GARNET_INTERNAL_EXTERN void *rdna4nc_owned_allocate(uint64_t len, uint64_t hostAlign, uint64_t *span);
 

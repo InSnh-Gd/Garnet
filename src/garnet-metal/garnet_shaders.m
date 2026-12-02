@@ -1,12 +1,14 @@
 /*
  * garnet_shaders.m - Production ObjC ABI shell over core/gm_shader_xlate.
- * Bridges ABI v4 libgarnetxlate dynamic loading, persistent 64 MiB-stack worker
- * pool, 64-slot coalescer, WindowServer bounded sync-wait recovery, disk+memcache
- * lookup/store with APFS mtime touch throttling, and dynamic-library/VFT linkage.
+ * Bridges ABI v4 libgarnetxlate dynamic loading, GLCoreIR/GLESIR -> AIR lowering,
+ * persistent 64 MiB-stack worker pool, 64-slot coalescer, WindowServer bounded
+ * sync-wait recovery, render-pair & matmul2d translation, AIR reflection classes,
+ * and dynamic-library/VFT Stage-2 linkage.
  */
 #include "garnet_metal_internal.h"
 #include "garnet_pipelines_internal.h"
 #include "garnet_shaders_internal.h"
+#include "garnet_glir_bridge.h"
 #include <dlfcn.h>
 #include <time.h>
 #include <unistd.h>
@@ -58,7 +60,22 @@ static void rdna4x_translation_error(NSError **err, NSString *msg) {
 }
 
 static rdna4x_v4_xlib g_xlib = { 0 };
+static BOOL g_xlibLoaded = NO;
 static pthread_mutex_t g_xlibMu = PTHREAD_MUTEX_INITIALIZER;
+
+/* GLCoreIR / GLESIR -> LLVM AIR bridge runtime state (serialized under g_glirMu). */
+typedef struct {
+    BOOL tried;
+    BOOL ready;
+    void *llvmHandle;
+    void *pluginHandle;
+    garnet_glir_ops_t ops;
+} GMGlirRuntimeSlot;
+
+static pthread_mutex_t g_glirMu = PTHREAD_MUTEX_INITIALIZER;
+static GMGlirRuntimeSlot g_glirSlots[2];
+static char g_glirAirKey;
+static char g_glirReflKey;
 
 @implementation RDNA4LinkCtx
 @end
@@ -68,16 +85,62 @@ GARNET_INTERNAL BOOL rdna4x_sandboxed(void) {
     return (appContainer && appContainer[0]) ? YES : NO;
 }
 
+static BOOL gm_collect_fn_entries(NSArray *fns, NSMutableArray<NSDictionary *> *dst,
+                                  NSString **whyOut) {
+    for (id obj in fns) {
+        if (![obj respondsToSelector:@selector(name)]) continue;
+        id<MTLFunction> f = (id<MTLFunction>)obj;
+        NSData *bc = rdna4_fn_bitcode_data(f);
+        if (!bc.length) {
+            if (whyOut) *whyOut = @"linked function missing AIR bitcode";
+            return NO;
+        }
+        [dst addObject:@{
+            @"symbol": f.name ?: @"",
+            @"sha": rdna4_fn_sha(f),
+            @"bytes": bc,
+        }];
+    }
+    return YES;
+}
+
 GARNET_INTERNAL BOOL rdna4x_stage2_link_collect(id linkedFns, id preloadedLibs,
                                                 NSArray<NSDictionary *> **depsOut,
                                                 NSArray<NSDictionary *> **visOut,
                                                 NSArray<NSDictionary *> **libsOut,
                                                 NSString **whyOut) {
-    (void)linkedFns; (void)preloadedLibs;
-    if (depsOut) *depsOut = @[];
-    if (visOut) *visOut = @[];
-    if (libsOut) *libsOut = @[];
     if (whyOut) *whyOut = nil;
+    NSMutableArray<NSDictionary *> *deps = [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *vis = [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *libs = [NSMutableArray array];
+
+    if ([preloadedLibs isKindOfClass:NSArray.class]) {
+        for (id dl in (NSArray *)preloadedLibs) {
+            if ([dl respondsToSelector:@selector(rdna4PayloadModules)]) {
+                NSArray<NSDictionary *> *mods = [(id<RDNA4DynamicLibraryInternal>)dl rdna4PayloadModules];
+                if (mods.count) [libs addObjectsFromArray:mods];
+            }
+        }
+    }
+    if (linkedFns) {
+        id visArr = rdna4x_prop(linkedFns, "functions");
+        if ([visArr isKindOfClass:NSArray.class]) {
+            if (!gm_collect_fn_entries((NSArray *)visArr, vis, whyOut)) return NO;
+            [deps addObjectsFromArray:vis];
+        }
+        id binArr = rdna4x_prop(linkedFns, "binaryFunctions");
+        if ([binArr isKindOfClass:NSArray.class]) {
+            if (!gm_collect_fn_entries((NSArray *)binArr, deps, whyOut)) return NO;
+        }
+        id privArr = rdna4x_prop(linkedFns, "privateFunctions");
+        if ([privArr isKindOfClass:NSArray.class]) {
+            if (!gm_collect_fn_entries((NSArray *)privArr, deps, whyOut)) return NO;
+        }
+    }
+
+    if (depsOut) *depsOut = deps;
+    if (visOut) *visOut = vis;
+    if (libsOut) *libsOut = libs;
     return YES;
 }
 
@@ -93,24 +156,24 @@ GARNET_INTERNAL NSString *rdna4x_xlib_path(void) {
 }
 
 GARNET_INTERNAL const rdna4x_v4_xlib *rdna4x_v4_ensure_xlib(NSError **err) {
+    char loadErr[256] = { 0 };
     pthread_mutex_lock(&g_xlibMu);
-    if (!g_xlib.dl) {
+    if (!g_xlibLoaded) {
         NSString *p = rdna4x_xlib_path();
-        g_xlib.dl = dlopen(p.UTF8String, RTLD_NOW | RTLD_LOCAL);
-        if (g_xlib.dl) {
-            g_xlib.inspect_air = dlsym(g_xlib.dl, "garnetx_v4_inspect_air");
-            g_xlib.translate_stage = dlsym(g_xlib.dl, "garnetx_v4_translate_stage");
-            g_xlib.translate_render = dlsym(g_xlib.dl, "garnetx_v4_translate_render");
-            g_xlib.translate_matmul2d = dlsym(g_xlib.dl, "garnetx_v4_translate_matmul2d");
-            g_xlib.bicubic_texels = dlsym(g_xlib.dl, "garnetx_v4_bicubic_texels");
-            g_xlib.int_channels = dlsym(g_xlib.dl, "garnetx_v4_int_channels");
-            g_xlib.freep = dlsym(g_xlib.dl, "garnetx_v4_free");
+        if (rdna4x_v4_xlib_load(&g_xlib, p.UTF8String, loadErr, sizeof(loadErr)) == 0) {
+            g_xlibLoaded = YES;
+        } else {
+            if (g_xlib.dl) dlclose(g_xlib.dl);
+            memset(&g_xlib, 0, sizeof(g_xlib));
         }
     }
-    BOOL ok = (g_xlib.dl != NULL && g_xlib.translate_stage != NULL && g_xlib.freep != NULL);
+    BOOL ok = g_xlibLoaded && g_xlib.dl != NULL &&
+              g_xlib.translate_stage != NULL && g_xlib.freep != NULL;
     pthread_mutex_unlock(&g_xlibMu);
     if (!ok) {
-        rdna4x_translation_error(err, @"libgarnetxlate.dylib unavailable");
+        rdna4x_translation_error(err, loadErr[0]
+            ? [NSString stringWithUTF8String:loadErr]
+            : @"libgarnetxlate.dylib unavailable");
         return NULL;
     }
     return &g_xlib;
@@ -123,18 +186,51 @@ GARNET_INTERNAL BOOL rdna4x_active(void) {
 GARNET_INTERNAL rdna4x_v4_device_profile_t rdna4_v4_device_profile(void) {
     uint64_t f = RDNA4X_V4_FEAT_BUFFER_DEVICE_ADDRESS |
                  RDNA4X_V4_FEAT_SHADER_INT64 |
-                 RDNA4X_V4_FEAT_SUBGROUP_SIZE_CONTROL;
-    if (RDNA4R.shaderFloat16) f |= RDNA4X_V4_FEAT_SHADER_FLOAT16;
+                 RDNA4X_V4_FEAT_SUBGROUP_SIZE_CONTROL |
+                 RDNA4X_V4_FEAT_DESCRIPTOR_INDEXING;
+    if (RDNA4R.shaderFloat16) f |= RDNA4X_V4_FEAT_SHADER_FLOAT16 | RDNA4X_V4_FEAT_SHADER_INT16;
+    if (RDNA4R.shaderInt8) f |= RDNA4X_V4_FEAT_SHADER_INT8;
+    if (RDNA4R.nullDescriptors) f |= RDNA4X_V4_FEAT_NULL_DESCRIPTOR;
+    if (RDNA4R.scalarBlockLayout) f |= RDNA4X_V4_FEAT_SCALAR_BLOCK_LAYOUT;
+    if (RDNA4R.computeFullSubgroups) f |= RDNA4X_V4_FEAT_COMPUTE_FULL_SUBGROUPS;
+    if (RDNA4R.maintenance4) f |= RDNA4X_V4_FEAT_MAINTENANCE4;
+    if (RDNA4R.synchronization2) f |= RDNA4X_V4_FEAT_SYNCHRONIZATION2;
+    if (RDNA4R.vulkanMemoryModel) f |= RDNA4X_V4_FEAT_VULKAN_MEMORY_MODEL;
+    if (RDNA4R.storageBuffer16BitAccess) f |= RDNA4X_V4_FEAT_STORAGE_16BIT;
+    if (RDNA4R.storageBuffer8BitAccess) f |= RDNA4X_V4_FEAT_STORAGE_8BIT;
+    if (RDNA4R.storageImageReadWithoutFormat) f |= RDNA4X_V4_FEAT_STORAGE_IMAGE_READ_WO;
+    if (RDNA4R.storageImageWriteWithoutFormat) f |= RDNA4X_V4_FEAT_STORAGE_IMAGE_WRITE_WO;
+    if (RDNA4R.tessellation) f |= RDNA4X_V4_FEAT_TESSELLATION;
+    if (RDNA4R.meshShader) f |= RDNA4X_V4_FEAT_MESH_SHADER;
+    if (RDNA4R.accelStruct) {
+        f |= RDNA4X_V4_FEAT_ACCEL_STRUCT | RDNA4X_V4_FEAT_RAY_QUERY;
+        if (RDNA4R.multiLevelRayTracing) f |= RDNA4X_V4_FEAT_MULTI_LEVEL_RT;
+    }
+    if (RDNA4R.orderedColorAccess) f |= RDNA4X_V4_FEAT_FRAGMENT_SHADER_PIXEL_INTERLOCK;
     if (RDNA4R.coreDev.feats.cooperative_matrix) f |= RDNA4X_V4_FEAT_COOPERATIVE_MATRIX;
+    if (RDNA4R.coreDev.feats.shader_bfloat16) f |= RDNA4X_V4_FEAT_SHADER_BFLOAT16;
     if (RDNA4R.coreDev.feats.shader_float8) f |= RDNA4X_V4_FEAT_SHADER_FLOAT8;
     if (RDNA4R.coreDev.feats.garnet_swmmac) f |= RDNA4X_V4_FEAT_GARNET_SWMMAC;
-    if (RDNA4R.meshShader) f |= RDNA4X_V4_FEAT_MESH_SHADER;
-    if (RDNA4R.accelStruct) f |= RDNA4X_V4_FEAT_ACCEL_STRUCT;
+    f |= RDNA4X_V4_FEAT_FRAGMENT_SHADER_BARYCENTRIC |
+         RDNA4X_V4_FEAT_FRAGMENT_STORES_ATOMICS |
+         RDNA4X_V4_FEAT_VERTEX_STORES_ATOMICS;
+
     rdna4x_v4_device_profile_t prof;
     memset(&prof, 0, sizeof(prof));
     prof.struct_size = (uint32_t)sizeof(prof);
     prof.version = RDNA4X_V4_ABI_VERSION;
     prof.api_version = RDNA4R.vkApiVersion ? RDNA4R.vkApiVersion : VK_API_VERSION_1_3;
+    prof.max_push_constants_size = RDNA4R.lim.maxPushConstantsSize ? RDNA4R.lim.maxPushConstantsSize : 256u;
+    prof.subgroup_size = RDNA4R.subgroupSize ? RDNA4R.subgroupSize : 32u;
+    prof.min_subgroup_size = RDNA4R.minSubgroupSize ? RDNA4R.minSubgroupSize : 32u;
+    prof.max_subgroup_size = RDNA4R.maxSubgroupSize ? RDNA4R.maxSubgroupSize : 64u;
+    prof.max_compute_shared_memory_size = RDNA4R.lim.maxComputeSharedMemorySize ? RDNA4R.lim.maxComputeSharedMemorySize : 65536u;
+    prof.max_compute_workgroup_invocations = RDNA4R.lim.maxComputeWorkGroupInvocations ? RDNA4R.lim.maxComputeWorkGroupInvocations : 1024u;
+    prof.max_compute_workgroup_size_x = RDNA4R.lim.maxComputeWorkGroupSize[0] ? RDNA4R.lim.maxComputeWorkGroupSize[0] : 1024u;
+    prof.max_compute_workgroup_size_y = RDNA4R.lim.maxComputeWorkGroupSize[1] ? RDNA4R.lim.maxComputeWorkGroupSize[1] : 1024u;
+    prof.max_compute_workgroup_size_z = RDNA4R.lim.maxComputeWorkGroupSize[2] ? RDNA4R.lim.maxComputeWorkGroupSize[2] : 1024u;
+    prof.min_storage_buffer_offset_alignment = (uint32_t)(RDNA4R.lim.minStorageBufferOffsetAlignment ? RDNA4R.lim.minStorageBufferOffsetAlignment : 16u);
+    prof.max_storage_buffer_range = RDNA4R.lim.maxStorageBufferRange ? RDNA4R.lim.maxStorageBufferRange : UINT32_MAX;
     prof.feature_flags = f;
     return prof;
 }
@@ -152,10 +248,18 @@ GARNET_INTERNAL uint64_t rdna4_v4_rt_option_flags(id<MTLFunction> fn) {
 
 GARNET_INTERNAL BOOL rdna4x_v4_profile_fingerprint(uint8_t out32[32]) {
     if (!out32) return NO;
+    rdna4x_v4_device_profile_t prof = rdna4_v4_device_profile();
+    const rdna4x_v4_xlib *xl = rdna4x_v4_ensure_xlib(NULL);
+    if (xl && xl->profile_fingerprint) {
+        char ebuf[128] = { 0 };
+        if (xl->profile_fingerprint(&prof, out32, ebuf, sizeof(ebuf)) == 0) {
+            return YES;
+        }
+    }
     char buf[128];
     int n = snprintf(buf, sizeof(buf), "%s-v%u-w%u-%016llx",
                      GM_XLATE_V4_KEY_TAG, RDNA4X_V4_ABI_VERSION, RDNA4X_V4_WMMA_VERSION,
-                     (unsigned long long)rdna4_v4_device_profile().feature_flags);
+                     (unsigned long long)prof.feature_flags);
     gm_sha256_ctx_t ctx;
     gm_sha256_init(&ctx);
     gm_sha256_update(&ctx, buf, n > 0 ? (size_t)n : 0u);
@@ -233,10 +337,122 @@ GARNET_INTERNAL BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[16]) {
     return YES;
 }
 
+/* ---- GLCoreIR / GLESIR Bitcode Lowering (OpenGL-on-Metal) ---- */
+static uint32_t gm_fn_bitcode_type(id fn) {
+    if (!fn) return GARNET_BITCODE_TYPE_AIR;
+    SEL sel = sel_registerName("bitcodeType");
+    if (![fn respondsToSelector:sel]) return GARNET_BITCODE_TYPE_AIR;
+    Method m = class_getInstanceMethod(object_getClass(fn), sel);
+    if (!m) return GARNET_BITCODE_TYPE_AIR;
+    char enc[16] = { 0 };
+    method_getReturnType(m, enc, sizeof(enc));
+    const char *p = enc;
+    while (*p == 'r' || *p == 'n' || *p == 'N' || *p == 'o' || *p == 'O' || *p == 'R' || *p == 'V') ++p;
+    switch (*p) {
+    case 'C': return (uint32_t)((unsigned char (*)(id, SEL))objc_msgSend)(fn, sel);
+    case 'c': { signed char v = ((signed char (*)(id, SEL))objc_msgSend)(fn, sel); return v >= 0 ? (uint32_t)v : UINT32_MAX; }
+    case 'B': return ((BOOL (*)(id, SEL))objc_msgSend)(fn, sel) ? 1u : 0u;
+    case 'S': return (uint32_t)((unsigned short (*)(id, SEL))objc_msgSend)(fn, sel);
+    case 's': { short v = ((short (*)(id, SEL))objc_msgSend)(fn, sel); return v >= 0 ? (uint32_t)v : UINT32_MAX; }
+    case 'I': return ((unsigned int (*)(id, SEL))objc_msgSend)(fn, sel);
+    case 'i': { int v = ((int (*)(id, SEL))objc_msgSend)(fn, sel); return v >= 0 ? (uint32_t)v : UINT32_MAX; }
+    case 'Q': case 'L': {
+        unsigned long long v = ((unsigned long long (*)(id, SEL))objc_msgSend)(fn, sel);
+        return v <= UINT32_MAX ? (uint32_t)v : UINT32_MAX;
+    }
+    case 'q': case 'l': {
+        long long v = ((long long (*)(id, SEL))objc_msgSend)(fn, sel);
+        return (v >= 0 && v <= (long long)UINT32_MAX) ? (uint32_t)v : UINT32_MAX;
+    }
+    default:
+        return UINT32_MAX;
+    }
+}
+
+GARNET_INTERNAL BOOL rdna4_fn_is_glir(id fn) {
+    const uint32_t bt = gm_fn_bitcode_type(fn);
+    return (bt == GARNET_BITCODE_TYPE_GLCOREIR || bt == GARNET_BITCODE_TYPE_GLESIR) ? YES : NO;
+}
+
+static GMGlirRuntimeSlot *gm_glir_slot_ensure_locked(uint32_t bitcodeType) {
+    unsigned idx = (bitcodeType == GARNET_BITCODE_TYPE_GLESIR) ? 1u : 0u;
+    GMGlirRuntimeSlot *slot = &g_glirSlots[idx];
+    if (slot->tried) return slot->ready ? slot : NULL;
+    slot->tried = YES;
+
+    uint32_t vers[2] = { 0u, 0u };
+    size_t nvers = garnet_glir_candidate_versions((int)GARNET_GLIR_DEFAULT_LLVM_VER, vers);
+    for (size_t i = 0u; i < nvers; ++i) {
+        char llvmPath[GARNET_GLIR_PATH_MAX];
+        char plugPath[GARNET_GLIR_PATH_MAX];
+        char errBuf[256] = { 0 };
+        if (garnet_glir_format_paths(vers[i], bitcodeType,
+                                     llvmPath, sizeof(llvmPath),
+                                     plugPath, sizeof(plugPath)) != 0) {
+            continue;
+        }
+        if (garnet_glir_load_pair(llvmPath, plugPath,
+                                  &slot->llvmHandle, &slot->pluginHandle,
+                                  &slot->ops, errBuf, sizeof(errBuf)) == 0) {
+            slot->ops.ogl_init();
+            slot->ready = YES;
+            return slot;
+        }
+        RDNA4LOG_WARN("GLIR bridge load (%u) declined: %s", vers[i], errBuf);
+    }
+    return NULL;
+}
+
 GARNET_INTERNAL NSData *rdna4_fn_bitcode_data(id<MTLFunction> fn) {
     if (!fn) return nil;
-    id d = rdna4x_prop(fn, "bitcodeData");
-    return [d isKindOfClass:NSData.class] ? (NSData *)d : nil;
+    id rawObj = rdna4x_prop(fn, "bitcodeData");
+    if (![rawObj isKindOfClass:NSData.class]) return nil;
+    NSData *raw = (NSData *)rawObj;
+    if (!raw.length) return raw;
+
+    /* Standard Metal AIR / LLVM bitcode / MTLB fast path. */
+    if (garnet_glir_has_standard_air_magic(raw.bytes, raw.length)) return raw;
+
+    pthread_mutex_lock(&g_glirMu);
+    id cached = objc_getAssociatedObject(fn, &g_glirAirKey);
+    pthread_mutex_unlock(&g_glirMu);
+    if ([cached isKindOfClass:NSData.class]) return (NSData *)cached;
+
+    const uint32_t bt = gm_fn_bitcode_type(fn);
+    if (bt == GARNET_BITCODE_TYPE_AIR) return raw;
+
+    id plugObj = rdna4x_prop(fn, "pluginData");
+    NSData *plug = [plugObj isKindOfClass:NSData.class] ? (NSData *)plugObj : nil;
+    const int disabled = garnet_glir_is_disabled(garnet_getenv("GARNET_NO_GLIR_BRIDGE", NULL));
+    const garnet_glir_action_t act = garnet_glir_classify(
+        raw.bytes, raw.length, bt,
+        plug.length ? plug.bytes : NULL, plug.length, disabled);
+    if (act != GARNET_GLIR_ACTION_BRIDGE_GLCORE && act != GARNET_GLIR_ACTION_BRIDGE_GLES) {
+        return raw;
+    }
+
+    NSData *lowered = nil;
+    pthread_mutex_lock(&g_glirMu);
+    id again = objc_getAssociatedObject(fn, &g_glirAirKey);
+    if ([again isKindOfClass:NSData.class]) {
+        lowered = (NSData *)again;
+    } else {
+        GMGlirRuntimeSlot *slot = gm_glir_slot_ensure_locked(bt);
+        if (slot) {
+            uint8_t *outBytes = NULL;
+            size_t outLen = 0u;
+            garnet_glir_lower_rc_t lrc = garnet_glir_lower_with_ops(
+                &slot->ops, raw.bytes, raw.length, plug.bytes, plug.length, &outBytes, &outLen);
+            if (lrc == GARNET_GLIR_LOWER_OK && outBytes && outLen) {
+                lowered = [NSData dataWithBytesNoCopy:outBytes length:outLen freeWhenDone:YES];
+                objc_setAssociatedObject(fn, &g_glirAirKey, lowered, OBJC_ASSOCIATION_RETAIN);
+            } else {
+                RDNA4LOG_WARN("GLIR lower failed (%s)", garnet_glir_lower_rc_name(lrc));
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_glirMu);
+    return lowered ?: raw;
 }
 
 GARNET_INTERNAL NSString *rdna4_fn_sha(id<MTLFunction> fn) {
@@ -263,32 +479,332 @@ __attribute__((unused)) GARNET_INTERNAL NSString *rdna4x_cached_refusal(NSString
     return nil;
 }
 
+typedef struct {
+    const rdna4x_v4_xlib *xl;
+    const uint8_t *bytes;
+    size_t len;
+    uint8_t *jsonOut;
+    size_t jsonLen;
+    char ebuf[256];
+    int rc;
+} GMInspectAirJob;
+
+static void *gm_inspect_air_job_fn(void *arg) {
+    GMInspectAirJob *j = (GMInspectAirJob *)arg;
+    j->rc = j->xl->inspect_air(j->bytes, j->len, &j->jsonOut, &j->jsonLen, j->ebuf, sizeof(j->ebuf));
+    return NULL;
+}
+
 GARNET_INTERNAL BOOL rdna4x_list_exported_symbols_for_module(
     const uint8_t *bytes, size_t len, uint32_t payloadKind,
     NSArray<NSString *> **outSymbols, NSError **err) {
     (void)payloadKind;
     if (outSymbols) *outSymbols = @[];
     if (!bytes || !len) return NO;
-    if (!rdna4x_v4_ensure_xlib(err)) return NO;
-    const rdna4x_v4_xlib *xl = &g_xlib;
-    if (!xl->inspect_air) return NO;
-    uint8_t *json = NULL;
-    size_t jlen = 0u;
-    char ebuf[256] = { 0 };
-    if (xl->inspect_air(bytes, len, &json, &jlen, ebuf, sizeof(ebuf)) != 0) {
-        rdna4x_translation_error(err, [NSString stringWithUTF8String:ebuf[0] ? ebuf : "inspect_air failed"]);
+    const rdna4x_v4_xlib *xl = rdna4x_v4_ensure_xlib(err);
+    if (!xl || !xl->inspect_air) return NO;
+
+    GMInspectAirJob job;
+    memset(&job, 0, sizeof(job));
+    job.xl = xl;
+    job.bytes = bytes;
+    job.len = len;
+    job.rc = -1;
+    (void)rdna4x_run_on_worker_stack(gm_inspect_air_job_fn, &job);
+    if (job.rc != 0) {
+        if (job.jsonOut && xl->freep) xl->freep(job.jsonOut, job.jsonLen);
+        rdna4x_translation_error(err, [NSString stringWithUTF8String:job.ebuf[0] ? job.ebuf : "inspect_air failed"]);
         return NO;
     }
-    if (json && jlen && outSymbols) {
-        NSData *jd = [NSData dataWithBytes:json length:jlen];
+    if (job.jsonOut && job.jsonLen && outSymbols) {
+        NSData *jd = [NSData dataWithBytes:job.jsonOut length:job.jsonLen];
         id parsed = [NSJSONSerialization JSONObjectWithData:jd options:0 error:NULL];
-        if ([parsed isKindOfClass:NSDictionary.class] && [parsed[@"symbols"] isKindOfClass:NSArray.class]) {
-            *outSymbols = parsed[@"symbols"];
+        if ([parsed isKindOfClass:NSDictionary.class]) {
+            if ([parsed[@"symbols"] isKindOfClass:NSArray.class]) {
+                *outSymbols = parsed[@"symbols"];
+            } else if ([parsed[@"entries"] isKindOfClass:NSArray.class]) {
+                NSMutableArray<NSString *> *syms = [NSMutableArray array];
+                for (id e in (NSArray *)parsed[@"entries"]) {
+                    if ([e isKindOfClass:NSDictionary.class] && [e[@"name"] isKindOfClass:NSString.class]) {
+                        [syms addObject:e[@"name"]];
+                    }
+                }
+                *outSymbols = syms;
+            }
         }
     }
-    if (json && xl->freep) xl->freep(json, jlen);
+    if (job.jsonOut && xl->freep) xl->freep(job.jsonOut, job.jsonLen);
     return YES;
 }
+
+/* ---- Clean-Room ABI v4 AIR Reflection Classes ---- */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+
+@interface RDNA4AirArgument : MTLArgument {
+    NSString *_argName;
+    MTLArgumentType _argType;
+    MTLArgumentAccess _argAccess;
+    NSUInteger _argIndex;
+    BOOL _argActive;
+    NSUInteger _argArrayLen;
+    MTLDataType _argBufDataType;
+    NSUInteger _argBufAlign;
+    NSUInteger _argBufSize;
+    MTLTextureType _argTexType;
+    MTLDataType _argTexDataType;
+    BOOL _argIsDepth;
+}
+- (instancetype)initWithName:(NSString *)nm type:(MTLArgumentType)tp access:(MTLArgumentAccess)ac
+                       index:(NSUInteger)ix active:(BOOL)act arrayLength:(NSUInteger)alen
+                 bufDataType:(MTLDataType)bdt bufAlign:(NSUInteger)bal bufSize:(NSUInteger)bsz
+                     texType:(MTLTextureType)tt texDataType:(MTLDataType)tdt isDepth:(BOOL)dep;
+@end
+
+@implementation RDNA4AirArgument
+- (instancetype)initWithName:(NSString *)nm type:(MTLArgumentType)tp access:(MTLArgumentAccess)ac
+                       index:(NSUInteger)ix active:(BOOL)act arrayLength:(NSUInteger)alen
+                 bufDataType:(MTLDataType)bdt bufAlign:(NSUInteger)bal bufSize:(NSUInteger)bsz
+                     texType:(MTLTextureType)tt texDataType:(MTLDataType)tdt isDepth:(BOOL)dep {
+    self = [super init];
+    if (!self) return nil;
+    _argName = [nm copy] ?: @"";
+    _argType = tp;
+    _argAccess = ac;
+    _argIndex = ix;
+    _argActive = act;
+    _argArrayLen = alen ?: 1u;
+    _argBufDataType = bdt;
+    _argBufAlign = bal;
+    _argBufSize = bsz;
+    _argTexType = tt;
+    _argTexDataType = tdt;
+    _argIsDepth = dep;
+    return self;
+}
+- (NSString *)name { return _argName; }
+- (MTLArgumentType)type { return _argType; }
+- (MTLArgumentAccess)access { return _argAccess; }
+- (NSUInteger)index { return _argIndex; }
+- (BOOL)isActive { return _argActive; }
+- (BOOL)isUsed { return _argActive; }
+- (NSUInteger)arrayLength { return _argArrayLen; }
+- (MTLDataType)bufferDataType { return _argBufDataType; }
+- (NSUInteger)bufferAlignment { return _argBufAlign; }
+- (NSUInteger)bufferDataSize { return _argBufSize; }
+- (MTLStructType *)bufferStructType { return nil; }
+- (MTLPointerType *)bufferPointerType { return nil; }
+- (MTLTextureType)textureType { return _argTexType; }
+- (MTLDataType)textureDataType { return _argTexDataType; }
+- (BOOL)isDepthTexture { return _argIsDepth; }
+- (NSUInteger)threadgroupMemoryAlignment { return _argBufAlign; }
+- (NSUInteger)threadgroupMemoryDataSize { return _argBufSize; }
+@end
+
+@interface RDNA4AirRenderPipelineReflection : MTLRenderPipelineReflection {
+    NSArray<MTLArgument *> *_vArgs;
+    NSArray<MTLArgument *> *_fArgs;
+}
+- (instancetype)initWithVertexArguments:(NSArray<MTLArgument *> *)va
+                      fragmentArguments:(NSArray<MTLArgument *> *)fa;
+@end
+
+@implementation RDNA4AirRenderPipelineReflection
+- (instancetype)initWithVertexArguments:(NSArray<MTLArgument *> *)va
+                      fragmentArguments:(NSArray<MTLArgument *> *)fa {
+    self = [super init];
+    if (!self) return nil;
+    _vArgs = [va copy] ?: @[];
+    _fArgs = [fa copy] ?: @[];
+    return self;
+}
+- (NSArray<MTLArgument *> *)vertexArguments { return _vArgs; }
+- (NSArray<MTLArgument *> *)fragmentArguments { return _fArgs; }
+- (NSArray<id<MTLBinding>> *)vertexBindings API_AVAILABLE(macos(13.0)) { return (NSArray<id<MTLBinding>> *)_vArgs; }
+- (NSArray<id<MTLBinding>> *)fragmentBindings API_AVAILABLE(macos(13.0)) { return (NSArray<id<MTLBinding>> *)_fArgs; }
+- (NSDictionary *)performanceStatistics { return nil; }
+- (NSData *)vertexPluginReturnData { return nil; }
+- (NSData *)fragmentPluginReturnData { return nil; }
+@end
+
+@interface RDNA4AirComputePipelineReflection : MTLComputePipelineReflection {
+    NSArray<MTLArgument *> *_cArgs;
+}
+- (instancetype)initWithArguments:(NSArray<MTLArgument *> *)args;
+@end
+
+@implementation RDNA4AirComputePipelineReflection
+- (instancetype)initWithArguments:(NSArray<MTLArgument *> *)args {
+    self = [super init];
+    if (!self) return nil;
+    _cArgs = [args copy] ?: @[];
+    return self;
+}
+- (NSArray<MTLArgument *> *)arguments { return _cArgs; }
+- (NSArray<id<MTLBinding>> *)bindings API_AVAILABLE(macos(13.0)) { return (NSArray<id<MTLBinding>> *)_cArgs; }
+- (NSData *)pluginReturnData { return nil; }
+@end
+
+static MTLDataType gm_glir_to_mtl_dtype(garnet_glir_data_type_t dt) {
+    switch (dt) {
+    case GARNET_GLIR_DTYPE_STRUCT: return MTLDataTypeStruct;
+    case GARNET_GLIR_DTYPE_FLOAT:  return MTLDataTypeFloat;
+    case GARNET_GLIR_DTYPE_FLOAT2: return MTLDataTypeFloat2;
+    case GARNET_GLIR_DTYPE_FLOAT3: return MTLDataTypeFloat3;
+    case GARNET_GLIR_DTYPE_FLOAT4: return MTLDataTypeFloat4;
+    case GARNET_GLIR_DTYPE_HALF:   return MTLDataTypeHalf;
+    case GARNET_GLIR_DTYPE_HALF2:  return MTLDataTypeHalf2;
+    case GARNET_GLIR_DTYPE_HALF3:  return MTLDataTypeHalf3;
+    case GARNET_GLIR_DTYPE_HALF4:  return MTLDataTypeHalf4;
+    case GARNET_GLIR_DTYPE_INT:    return MTLDataTypeInt;
+    case GARNET_GLIR_DTYPE_INT2:   return MTLDataTypeInt2;
+    case GARNET_GLIR_DTYPE_INT3:   return MTLDataTypeInt3;
+    case GARNET_GLIR_DTYPE_INT4:   return MTLDataTypeInt4;
+    case GARNET_GLIR_DTYPE_UINT:   return MTLDataTypeUInt;
+    case GARNET_GLIR_DTYPE_UINT2:  return MTLDataTypeUInt2;
+    case GARNET_GLIR_DTYPE_UINT3:  return MTLDataTypeUInt3;
+    case GARNET_GLIR_DTYPE_UINT4:  return MTLDataTypeUInt4;
+    case GARNET_GLIR_DTYPE_SHORT:  return MTLDataTypeShort;
+    case GARNET_GLIR_DTYPE_USHORT: return MTLDataTypeUShort;
+    case GARNET_GLIR_DTYPE_CHAR:   return MTLDataTypeChar;
+    case GARNET_GLIR_DTYPE_UCHAR:  return MTLDataTypeUChar;
+    default:                       return MTLDataTypeNone;
+    }
+}
+
+static MTLTextureType gm_glir_to_mtl_textype(garnet_glir_tex_type_t tt) {
+    switch (tt) {
+    case GARNET_GLIR_TEX_1D:          return MTLTextureType1D;
+    case GARNET_GLIR_TEX_1D_ARRAY:    return MTLTextureType1DArray;
+    case GARNET_GLIR_TEX_2D_ARRAY:    return MTLTextureType2DArray;
+    case GARNET_GLIR_TEX_2D_MS:       return MTLTextureType2DMultisample;
+    case GARNET_GLIR_TEX_CUBE:        return MTLTextureTypeCube;
+    case GARNET_GLIR_TEX_CUBE_ARRAY:  return MTLTextureTypeCubeArray;
+    case GARNET_GLIR_TEX_3D:          return MTLTextureType3D;
+    case GARNET_GLIR_TEX_2D_MS_ARRAY: return MTLTextureType2DMultisampleArray;
+    case GARNET_GLIR_TEX_BUFFER:      return MTLTextureTypeTextureBuffer;
+    default:                          return MTLTextureType2D;
+    }
+}
+
+static MTLArgumentAccess gm_glir_to_mtl_access(garnet_glir_access_t a) {
+    switch (a) {
+    case GARNET_GLIR_ACCESS_READ_WRITE: return MTLArgumentAccessReadWrite;
+    case GARNET_GLIR_ACCESS_WRITE:      return MTLArgumentAccessWriteOnly;
+    default:                            return MTLArgumentAccessReadOnly;
+    }
+}
+
+static NSArray<MTLArgument *> *gm_air_inspect_arguments(id<MTLFunction> fn, NSError **err) {
+    if (!fn) return @[];
+    pthread_mutex_lock(&g_glirMu);
+    id cached = objc_getAssociatedObject(fn, &g_glirReflKey);
+    pthread_mutex_unlock(&g_glirMu);
+    if ([cached isKindOfClass:NSArray.class]) return (NSArray<MTLArgument *> *)cached;
+
+    NSData *air = rdna4_fn_bitcode_data(fn);
+    if (!air.length || !garnet_glir_has_standard_air_magic(air.bytes, air.length)) {
+        if (err) *err = rdna4_err(102, @"AIR bitcode unavailable for pipeline reflection");
+        return nil;
+    }
+    const rdna4x_v4_xlib *xl = rdna4x_v4_ensure_xlib(err);
+    if (!xl || !xl->inspect_air) return nil;
+
+    GMInspectAirJob job;
+    memset(&job, 0, sizeof(job));
+    job.xl = xl;
+    job.bytes = (const uint8_t *)air.bytes;
+    job.len = air.length;
+    job.rc = -1;
+    (void)rdna4x_run_on_worker_stack(gm_inspect_air_job_fn, &job);
+    if (job.rc != 0 || !job.jsonOut || !job.jsonLen) {
+        if (job.jsonOut && xl->freep) xl->freep(job.jsonOut, job.jsonLen);
+        if (err) *err = rdna4_err(102, [NSString stringWithUTF8String:job.ebuf[0] ? job.ebuf : "inspect_air reflection failed"]);
+        return nil;
+    }
+    NSData *jd = [NSData dataWithBytes:job.jsonOut length:job.jsonLen];
+    xl->freep(job.jsonOut, job.jsonLen);
+
+    id root = [NSJSONSerialization JSONObjectWithData:jd options:0 error:NULL];
+    if (![root isKindOfClass:NSDictionary.class] || ![root[@"entries"] isKindOfClass:NSArray.class]) {
+        if (err) *err = rdna4_err(102, @"malformed AIR reflection JSON");
+        return nil;
+    }
+
+    NSString *want = [fn respondsToSelector:@selector(name)] ? fn.name : nil;
+    NSArray *entries = (NSArray *)root[@"entries"];
+    NSDictionary *chosen = nil;
+    for (id item in entries) {
+        if (![item isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *ed = (NSDictionary *)item;
+        if (want.length && [ed[@"name"] isKindOfClass:NSString.class] && [ed[@"name"] isEqualToString:want]) {
+            chosen = ed;
+            break;
+        }
+        if (!chosen && entries.count == 1u) chosen = ed;
+    }
+    if (!chosen || ![chosen[@"arguments"] isKindOfClass:NSArray.class]) {
+        return @[];
+    }
+
+    NSMutableArray<MTLArgument *> *args = [NSMutableArray array];
+    for (id rawArg in (NSArray *)chosen[@"arguments"]) {
+        if (![rawArg isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *ad = (NSDictionary *)rawArg;
+        NSString *ks = [ad[@"kind"] isKindOfClass:NSString.class] ? ad[@"kind"] : nil;
+        MTLArgumentType mtlType;
+        switch (garnet_glir_parse_arg_kind(ks.UTF8String)) {
+        case GARNET_GLIR_ARG_BUFFER:      mtlType = MTLArgumentTypeBuffer; break;
+        case GARNET_GLIR_ARG_TEXTURE:     mtlType = MTLArgumentTypeTexture; break;
+        case GARNET_GLIR_ARG_SAMPLER:     mtlType = MTLArgumentTypeSampler; break;
+        case GARNET_GLIR_ARG_THREADGROUP: mtlType = MTLArgumentTypeThreadgroupMemory; break;
+        default: continue;
+        }
+        NSString *nm = [ad[@"name"] isKindOfClass:NSString.class] ? ad[@"name"] : @"";
+        NSString *accStr = [ad[@"access"] isKindOfClass:NSString.class] ? ad[@"access"] : nil;
+        NSString *bdtStr = [ad[@"buffer_data_type"] isKindOfClass:NSString.class] ? ad[@"buffer_data_type"] : nil;
+        NSString *ttStr  = [ad[@"texture_type"] isKindOfClass:NSString.class] ? ad[@"texture_type"] : nil;
+        NSString *tdtStr = [ad[@"texture_data_type"] isKindOfClass:NSString.class] ? ad[@"texture_data_type"] : nil;
+        NSUInteger ix   = [ad[@"index"] respondsToSelector:@selector(unsignedIntegerValue)] ? [ad[@"index"] unsignedIntegerValue] : 0u;
+        NSUInteger alen = [ad[@"array_length"] respondsToSelector:@selector(unsignedIntegerValue)] ? [ad[@"array_length"] unsignedIntegerValue] : 1u;
+        BOOL act        = [ad[@"active"] respondsToSelector:@selector(boolValue)] ? [ad[@"active"] boolValue] : YES;
+        NSUInteger bal  = [ad[@"buffer_alignment"] respondsToSelector:@selector(unsignedIntegerValue)] ? [ad[@"buffer_alignment"] unsignedIntegerValue] : 0u;
+        NSUInteger bsz  = [ad[@"buffer_data_size"] respondsToSelector:@selector(unsignedIntegerValue)] ? [ad[@"buffer_data_size"] unsignedIntegerValue] : 0u;
+        BOOL isDep      = [ad[@"is_depth_texture"] respondsToSelector:@selector(boolValue)] ? [ad[@"is_depth_texture"] boolValue] : NO;
+
+        RDNA4AirArgument *a = [[RDNA4AirArgument alloc]
+            initWithName:nm type:mtlType access:gm_glir_to_mtl_access(garnet_glir_parse_access(accStr.UTF8String))
+                   index:ix active:act arrayLength:alen
+             bufDataType:gm_glir_to_mtl_dtype(garnet_glir_parse_data_type(bdtStr.UTF8String))
+                bufAlign:bal bufSize:bsz
+                 texType:gm_glir_to_mtl_textype(garnet_glir_parse_tex_type(ttStr.UTF8String))
+             texDataType:gm_glir_to_mtl_dtype(garnet_glir_parse_data_type(tdtStr.UTF8String))
+                 isDepth:isDep];
+        if (a) [args addObject:a];
+    }
+
+    NSArray<MTLArgument *> *result = [args copy];
+    pthread_mutex_lock(&g_glirMu);
+    objc_setAssociatedObject(fn, &g_glirReflKey, result, OBJC_ASSOCIATION_RETAIN);
+    pthread_mutex_unlock(&g_glirMu);
+    return result;
+}
+
+GARNET_INTERNAL MTLRenderPipelineReflection *rdna4_glir_render_reflection(id vfn, id ffn, NSError **err) {
+    NSArray<MTLArgument *> *va = gm_air_inspect_arguments(vfn, err);
+    if (!va) return nil;
+    NSArray<MTLArgument *> *fa = ffn ? gm_air_inspect_arguments(ffn, err) : @[];
+    if (ffn && !fa) return nil;
+    return [[RDNA4AirRenderPipelineReflection alloc] initWithVertexArguments:va fragmentArguments:fa];
+}
+
+GARNET_INTERNAL MTLComputePipelineReflection *rdna4_glir_compute_reflection(id cfn, NSError **err) {
+    NSArray<MTLArgument *> *ca = gm_air_inspect_arguments(cfn, err);
+    if (!ca) return nil;
+    return [[RDNA4AirComputePipelineReflection alloc] initWithArguments:ca];
+}
+
+#pragma clang diagnostic pop
 
 GARNET_INTERNAL BOOL rdna4x_parse_vft_from_meta(NSDictionary *meta, rdna4vft_reflection_t *outVft, NSError **err) {
     if (outVft) memset(outVft, 0, sizeof(*outVft));
@@ -296,6 +812,51 @@ GARNET_INTERNAL BOOL rdna4x_parse_vft_from_meta(NSDictionary *meta, rdna4vft_ref
     NSData *json = [NSJSONSerialization dataWithJSONObject:meta options:0 error:err];
     if (!json) return NO;
     return rdna4vft_parse_reflection_json((const char *)json.bytes, json.length, outVft) == 0;
+}
+
+/* ---- Stage, Matmul2D, and Render-Pair ABI v4 Translation Workers ---- */
+static BOOL gm_pack_linked_array(RDNA4LinkCtx *lctx,
+                                 rdna4x_v4_linked_t **arrOut, size_t *countOut,
+                                 NSError **err) {
+    *arrOut = NULL;
+    *countOut = 0u;
+    if (!lctx) return YES;
+    NSUInteger totalMods = lctx->deps.count + lctx->dynlibs.count;
+    if (!totalMods) return YES;
+    if (totalMods > 256u) {
+        rdna4x_translation_error(err, @"binaryFunction modules or total size exceeds limit");
+        return NO;
+    }
+    rdna4x_v4_linked_t *arr = (rdna4x_v4_linked_t *)calloc(totalMods, sizeof(*arr));
+    if (!arr) {
+        rdna4x_translation_error(err, @"out of memory preparing ABI v4 linked modules");
+        return NO;
+    }
+    size_t pos = 0u;
+    size_t totalBytes = 0u;
+    NSArray *lists[2] = { lctx->deps, lctx->dynlibs };
+    for (int li = 0; li < 2; ++li) {
+        for (NSDictionary *m in lists[li]) {
+            NSData *b = m[@"bytes"];
+            if (![b isKindOfClass:NSData.class] || !b.length) continue;
+            totalBytes += b.length;
+            if (totalBytes > GM_XLATE_MAX_AIR) {
+                free(arr);
+                rdna4x_translation_error(err, @"binaryFunction modules or total size exceeds limit");
+                return NO;
+            }
+            NSString *sym = [m[@"symbol"] isKindOfClass:NSString.class] ? m[@"symbol"] :
+                            ([m[@"install_name"] isKindOfClass:NSString.class] ? m[@"install_name"] : @"");
+            arr[pos].symbol = (const uint8_t *)sym.UTF8String;
+            arr[pos].symbol_len = strlen(sym.UTF8String);
+            arr[pos].air = (const uint8_t *)b.bytes;
+            arr[pos].air_len = b.length;
+            pos++;
+        }
+    }
+    *arrOut = arr;
+    *countOut = pos;
+    return YES;
 }
 
 typedef struct {
@@ -322,45 +883,28 @@ static void *gm_xlate_stage_job_fn(void *arg) {
     return NULL;
 }
 
+static void *gm_xlate_matmul2d_job_fn(void *arg) {
+    GMXlateStageJob *j = (GMXlateStageJob *)arg;
+    j->rc = rdna4x_v4_translate_matmul2d_to_cache(j->xl, j->cacheDir, &RDNA4R.xlateCtx.memcache,
+                                                  j->sha, j->air, j->airLen, j->entry,
+                                                  j->prof, j->ebuf, sizeof(j->ebuf));
+    return NULL;
+}
+
 static BOOL rdna4x_v4_translate_worker(NSData *air, NSString *entry, NSString *sha,
-                                       NSArray<NSDictionary *> *linkedMods,
-                                       uint32_t optFlags, NSData **spvOut,
-                                       NSData **metaDataOut, NSDictionary **metaOut,
-                                       NSError **err) {
+                                       RDNA4LinkCtx *lctx, uint32_t optFlags,
+                                       BOOL tryMatmul2d,
+                                       NSData **spvOut, NSData **metaDataOut,
+                                       NSDictionary **metaOut, NSError **err) {
     if (!air.length || !entry.length) return NO;
-    if (!rdna4x_v4_ensure_xlib(err)) return NO;
+    const rdna4x_v4_xlib *xl = rdna4x_v4_ensure_xlib(err);
+    if (!xl) return NO;
 
-    size_t totalBytes = air.length;
-    if (linkedMods.count > 256u) {
-        rdna4x_translation_error(err, @"binaryFunction modules or total size exceeds limit");
-        return NO;
-    }
-    for (NSDictionary *m in linkedMods) {
-        NSData *b = m[@"bytes"];
-        totalBytes += b.length;
-        if (totalBytes > GM_XLATE_MAX_AIR) {
-            rdna4x_translation_error(err, @"binaryFunction modules or total size exceeds limit");
-            return NO;
-        }
-    }
-
-    rdna4x_v4_linked_t *linkedArr = linkedMods.count
-        ? (rdna4x_v4_linked_t *)calloc(linkedMods.count, sizeof(*linkedArr)) : NULL;
-    if (linkedMods.count && !linkedArr) {
-        rdna4x_translation_error(err, @"out of memory preparing ABI v4 linked modules");
-        return NO;
-    }
-    for (NSUInteger i = 0; i < linkedMods.count; ++i) {
-        NSString *sym = linkedMods[i][@"symbol"] ?: @"";
-        NSData *b = linkedMods[i][@"bytes"];
-        linkedArr[i].symbol = (const uint8_t *)sym.UTF8String;
-        linkedArr[i].symbol_len = strlen(sym.UTF8String);
-        linkedArr[i].air = (const uint8_t *)b.bytes;
-        linkedArr[i].air_len = b.length;
-    }
+    rdna4x_v4_linked_t *linkedArr = NULL;
+    size_t nlinked = 0u;
+    if (!gm_pack_linked_array(lctx, &linkedArr, &nlinked, err)) return NO;
 
     rdna4x_v4_device_profile_t prof = rdna4_v4_device_profile();
-
     rdna4x_v4_compile_options_t copts;
     memset(&copts, 0, sizeof(copts));
     copts.struct_size = (uint32_t)sizeof(copts);
@@ -370,19 +914,26 @@ static BOOL rdna4x_v4_translate_worker(NSData *air, NSString *entry, NSString *s
     NSString *cacheDir = rdna4x_v4_user_dir();
     GMXlateStageJob job;
     memset(&job, 0, sizeof(job));
-    job.xl = &g_xlib;
+    job.xl = xl;
     job.cacheDir = cacheDir.UTF8String;
     job.sha = sha.UTF8String;
     job.air = (const uint8_t *)air.bytes;
     job.airLen = air.length;
     job.entry = entry.UTF8String;
     job.linked = linkedArr;
-    job.nlinked = linkedMods.count;
+    job.nlinked = nlinked;
     job.prof = &prof;
     job.copts = &copts;
     job.rc = -1;
 
-    (void)rdna4x_run_on_worker_stack(gm_xlate_stage_job_fn, &job);
+    if (tryMatmul2d && nlinked == 0u && xl->translate_matmul2d &&
+        (prof.feature_flags & RDNA4X_V4_FEAT_COOPERATIVE_MATRIX) != 0ull) {
+        (void)rdna4x_run_on_worker_stack(gm_xlate_matmul2d_job_fn, &job);
+    }
+    if (job.rc != 0) {
+        job.ebuf[0] = '\0';
+        (void)rdna4x_run_on_worker_stack(gm_xlate_stage_job_fn, &job);
+    }
     free(linkedArr);
 
     if (job.rc != 0) {
@@ -396,6 +947,49 @@ static BOOL rdna4x_v4_translate_worker(NSData *air, NSString *entry, NSString *s
         return NO;
     }
     if (spvOut) *spvOut = spvData;
+    return YES;
+}
+
+GARNET_INTERNAL BOOL rdna4x_v4_translate_matmul2d(id<MTLFunction> fn,
+                                                  NSData **spvOut, NSData **metaDataOut,
+                                                  NSDictionary **metaOut, NSError **err) {
+    if (!fn) return NO;
+    NSData *air = rdna4_fn_bitcode_data(fn);
+    if (!air.length) {
+        rdna4x_translation_error(err, @"matmul2d kernel missing AIR bitcode");
+        return NO;
+    }
+    NSString *sha = rdna4_fn_sha(fn);
+    NSData *cached = rdna4_spv_lookup_raw(sha, NULL, 0u, NULL, NULL, metaDataOut, metaOut);
+    if (cached) {
+        if (spvOut) *spvOut = cached;
+        return YES;
+    }
+    const rdna4x_v4_xlib *xl = rdna4x_v4_ensure_xlib(err);
+    if (!xl || !xl->translate_matmul2d) {
+        rdna4x_translation_error(err, @"ABI v4 matmul2d translator entry point unavailable");
+        return NO;
+    }
+    rdna4x_v4_device_profile_t prof = rdna4_v4_device_profile();
+    NSString *cacheDir = rdna4x_v4_user_dir();
+    GMXlateStageJob job;
+    memset(&job, 0, sizeof(job));
+    job.xl = xl;
+    job.cacheDir = cacheDir.UTF8String;
+    job.sha = sha.UTF8String;
+    job.air = (const uint8_t *)air.bytes;
+    job.airLen = air.length;
+    job.entry = (fn.name ?: @"").UTF8String;
+    job.prof = &prof;
+    job.rc = -1;
+    (void)rdna4x_run_on_worker_stack(gm_xlate_matmul2d_job_fn, &job);
+    if (job.rc != 0) {
+        rdna4x_translation_error(err, [NSString stringWithUTF8String:job.ebuf[0] ? job.ebuf : "matmul2d translation failed"]);
+        return NO;
+    }
+    NSData *spv = rdna4_spv_lookup_raw(sha, NULL, 0u, NULL, NULL, metaDataOut, metaOut);
+    if (!spv) return NO;
+    if (spvOut) *spvOut = spv;
     return YES;
 }
 
@@ -414,8 +1008,13 @@ static BOOL gm_v4_translate_stage_cached(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
         return YES;
     }
     uint32_t rtOpts = (uint32_t)rdna4_v4_rt_option_flags(fn);
-    return rdna4x_v4_translate_worker(air, fn.name ?: @"", sha, lctx ? lctx->deps : nil,
-                                      rtOpts, spvOut, metaDataOut, metaOut, err);
+    const char *noFold = garnet_getenv("GARNET_NO_FOLD_MATMUL2D", NULL);
+    BOOL wantMatmul = (fn.functionType == MTLFunctionTypeKernel &&
+                       (!lctx || (!lctx->deps.count && !lctx->dynlibs.count)) &&
+                       !(noFold && strcmp(noFold, "1") == 0));
+    if (noFold && strcmp(noFold, "1") == 0) rtOpts |= RDNA4X_V4_OPT_NO_FOLD_MATMUL2D;
+    return rdna4x_v4_translate_worker(air, fn.name ?: @"", sha, lctx,
+                                      rtOpts, wantMatmul, spvOut, metaDataOut, metaOut, err);
 }
 
 static BOOL rdna4x_v4_translate_stage_coalesced(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
@@ -459,22 +1058,315 @@ GARNET_INTERNAL BOOL rdna4x_translate_fn_with_error(id<MTLFunction> fn, const ch
     return rdna4x_v4_translate_stage_coalesced(fn, rdna4_lk_for(fn), NULL, NULL, NULL, err);
 }
 
+/* ---- Unified Render-Pair Translation (VS + FS Interface Linking via ABI v4) ---- */
+typedef struct {
+    const rdna4x_v4_xlib *xl;
+    const uint8_t *vAir; size_t vAirLen;
+    const char *vName;
+    const rdna4x_v4_linked_t *vLinked; size_t nVLinked;
+    const uint8_t *fAir; size_t fAirLen;
+    const char *fName;
+    const rdna4x_v4_linked_t *fLinked; size_t nFLinked;
+    rdna4x_v4_device_profile_t prof;
+    rdna4x_v4_compile_options_t copts;
+    uint8_t *vSpv; size_t vSpvLen;
+    uint8_t *fSpv; size_t fSpvLen;
+    uint8_t *meta; size_t metaLen;
+    char ebuf[256];
+    int rc;
+} GMXlateRenderPairJob;
+
+static void *gm_xlate_render_pair_job_fn(void *arg) {
+    GMXlateRenderPairJob *j = (GMXlateRenderPairJob *)arg;
+    const uint8_t *vn = j->vName ? (const uint8_t *)j->vName : NULL;
+    const size_t vnLen = j->vName ? strlen(j->vName) : 0u;
+    const uint8_t *fn = j->fName ? (const uint8_t *)j->fName : NULL;
+    const size_t fnLen = j->fName ? strlen(j->fName) : 0u;
+    if ((j->nVLinked > 0u || j->nFLinked > 0u) && j->xl->translate_render_linked) {
+        j->rc = j->xl->translate_render_linked(
+            j->vAir, j->vAirLen, vn, vnLen, j->vLinked, j->nVLinked,
+            j->fAir, j->fAirLen, fn, fnLen, j->fLinked, j->nFLinked,
+            &j->prof, &j->copts,
+            &j->vSpv, &j->vSpvLen,
+            j->fAir ? &j->fSpv : NULL, j->fAir ? &j->fSpvLen : NULL,
+            &j->meta, &j->metaLen,
+            j->ebuf, sizeof(j->ebuf));
+    } else if (j->xl->translate_render) {
+        j->rc = j->xl->translate_render(
+            j->vAir, j->vAirLen, vn, vnLen,
+            j->fAir, j->fAirLen, fn, fnLen,
+            &j->prof, &j->copts,
+            &j->vSpv, &j->vSpvLen,
+            j->fAir ? &j->fSpv : NULL, j->fAir ? &j->fSpvLen : NULL,
+            &j->meta, &j->metaLen,
+            j->ebuf, sizeof(j->ebuf));
+    } else {
+        snprintf(j->ebuf, sizeof(j->ebuf), "garnetx_v4_translate_render unavailable");
+        j->rc = -1;
+    }
+    return NULL;
+}
+
+static void gm_render_pair_cache_keys(const char pairSha[65],
+                                      NSString **vKeyOut, NSString **fKeyOut) {
+    /* Derive distinct valid 64-hex keys for vertex and fragment SPIR-V slots
+     * in the shared memcache/disk cache so both stages cache cleanly. */
+    char vHex[65], fHex[65];
+    char tmp[80];
+    int n1 = snprintf(tmp, sizeof(tmp), "v:%s", pairSha);
+    gm_sha256_hex(tmp, n1 > 0 ? (size_t)n1 : 0u, vHex);
+    int n2 = snprintf(tmp, sizeof(tmp), "f:%s", pairSha);
+    gm_sha256_hex(tmp, n2 > 0 ? (size_t)n2 : 0u, fHex);
+    if (vKeyOut) *vKeyOut = [NSString stringWithUTF8String:vHex];
+    if (fKeyOut) *fKeyOut = [NSString stringWithUTF8String:fHex];
+}
+
 GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id descriptor,
                                                      NSData **vsSpv, NSData **fsSpv,
                                                      NSData **vsMetaData, NSData **fsMetaData,
                                                      NSError **err) {
+    if (vsSpv) *vsSpv = nil;
+    if (fsSpv) *fsSpv = nil;
+    if (vsMetaData) *vsMetaData = nil;
+    if (fsMetaData) *fsMetaData = nil;
     if (!descriptor) return NO;
+
     id<MTLFunction> vs = rdna4x_prop(descriptor, "vertexFunction");
     id<MTLFunction> fs = rdna4x_prop(descriptor, "fragmentFunction");
     if (!vs) {
         if (err) *err = rdna4_err(41, @"render pipeline descriptor missing vertexFunction");
         return NO;
     }
-    if (!rdna4x_v4_translate_stage_coalesced(vs, rdna4_lk_for(vs), vsSpv, vsMetaData, NULL, err))
+    RDNA4LinkCtx *vlk = rdna4_lk_for(vs);
+    RDNA4LinkCtx *flk = fs ? rdna4_lk_for(fs) : nil;
+    if (vlk && vlk->linkageError) { if (err) *err = vlk->linkageError; return NO; }
+    if (flk && flk->linkageError) { if (err) *err = flk->linkageError; return NO; }
+
+    NSData *vAir = rdna4_fn_bitcode_data(vs);
+    NSData *fAir = fs ? rdna4_fn_bitcode_data(fs) : nil;
+    if (!vAir.length) {
+        if (err) *err = rdna4_err(41, @"vertex function missing AIR bitcode");
         return NO;
-    if (fs && !rdna4x_v4_translate_stage_coalesced(fs, rdna4_lk_for(fs), fsSpv, fsMetaData, NULL, err))
+    }
+    if (fs && !fAir.length) {
+        if (err) *err = rdna4_err(41, @"fragment function missing AIR bitcode");
         return NO;
-    return YES;
+    }
+
+    /* Extract render pipeline attachment formats, sample count, and vertex descriptor
+     * so ABI v4 translate_render links VS->FS varyings and vertex fetch layouts accurately. */
+    MTLRenderPipelineDescriptor *rpd = (MTLRenderPipelineDescriptor *)descriptor;
+    uint32_t colorFmts[8] = { 0 };
+    uint32_t maxColors = 0u;
+    if ([rpd respondsToSelector:@selector(colorAttachments)]) {
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            MTLRenderPipelineColorAttachmentDescriptor *ca = rpd.colorAttachments[i];
+            if (ca && ca.pixelFormat != MTLPixelFormatInvalid) {
+                colorFmts[i] = (uint32_t)ca.pixelFormat;
+                maxColors = i + 1u;
+            }
+        }
+    }
+    uint32_t depthFmt = [rpd respondsToSelector:@selector(depthAttachmentPixelFormat)]
+        ? (uint32_t)rpd.depthAttachmentPixelFormat : 0u;
+    uint32_t stencilFmt = [rpd respondsToSelector:@selector(stencilAttachmentPixelFormat)]
+        ? (uint32_t)rpd.stencilAttachmentPixelFormat : 0u;
+    uint32_t samples = [rpd respondsToSelector:@selector(rasterSampleCount)] && rpd.rasterSampleCount
+        ? (uint32_t)rpd.rasterSampleCount : 1u;
+
+    rdna4x_v4_vertex_buffer_layout_t vlayouts[RDNA4X_V4_MAX_VERTEX_LAYOUTS];
+    rdna4x_v4_vertex_attribute_t vattrs[RDNA4X_V4_MAX_VERTEX_ATTRIBUTES];
+    rdna4x_v4_vertex_descriptor_t vdesc;
+    memset(&vdesc, 0, sizeof(vdesc));
+    vdesc.struct_size = (uint32_t)sizeof(vdesc);
+    MTLVertexDescriptor *mvd = [rpd respondsToSelector:@selector(vertexDescriptor)] ? rpd.vertexDescriptor : nil;
+    if (mvd) {
+        for (uint32_t i = 0u; i < RDNA4X_V4_MAX_VERTEX_LAYOUTS; ++i) {
+            MTLVertexBufferLayoutDescriptor *ld = mvd.layouts[i];
+            if (!ld || ld.stride == 0u) continue;
+            uint32_t stride = (ld.stride == MTLBufferLayoutStrideDynamic)
+                ? RDNA4X_V4_STRIDE_DYNAMIC : (uint32_t)ld.stride;
+            vlayouts[vdesc.layout_count++] = (rdna4x_v4_vertex_buffer_layout_t){
+                .buffer_index = i,
+                .stride = stride,
+                .step_function = (uint32_t)ld.stepFunction,
+                .step_rate = (uint32_t)ld.stepRate,
+            };
+        }
+        for (uint32_t i = 0u; i < RDNA4X_V4_MAX_VERTEX_ATTRIBUTES; ++i) {
+            MTLVertexAttributeDescriptor *ad = mvd.attributes[i];
+            if (!ad || ad.format == MTLVertexFormatInvalid) continue;
+            vattrs[vdesc.attribute_count++] = (rdna4x_v4_vertex_attribute_t){
+                .attribute_index = i,
+                .format = (uint32_t)ad.format,
+                .offset = (uint32_t)ad.offset,
+                .buffer_index = (uint32_t)ad.bufferIndex,
+            };
+        }
+        if (vdesc.layout_count) vdesc.layouts = vlayouts;
+        if (vdesc.attribute_count) vdesc.attributes = vattrs;
+    }
+
+    NSString *vSha = (vlk && vlk->lsha.length) ? vlk->lsha : rdna4_fn_sha(vs);
+    NSString *fSha = fs ? ((flk && flk->lsha.length) ? flk->lsha : rdna4_fn_sha(fs)) : nil;
+    char pairSha[65] = { 0 };
+    if (rdna4x_v4_render_cache_sha_v2(pairSha, vSha.UTF8String, fSha ? fSha.UTF8String : NULL,
+                                      colorFmts, maxColors, depthFmt, stencilFmt, samples,
+                                      (vdesc.layout_count || vdesc.attribute_count) ? &vdesc : NULL) != 0) {
+        if (err) *err = rdna4_err(41, @"failed to compute ABI v4 render pair cache key");
+        return NO;
+    }
+
+    NSString *vCacheKey = nil, *fCacheKey = nil;
+    gm_render_pair_cache_keys(pairSha, &vCacheKey, &fCacheKey);
+
+    /* Fast path: cache hit for both VS (+ unified render meta) and optional FS. */
+    NSData *hitMeta = nil;
+    NSData *hitV = rdna4_spv_lookup_raw(vCacheKey, NULL, 0u, NULL, NULL, &hitMeta, NULL);
+    NSData *hitF = fs ? rdna4_spv_lookup_raw(fCacheKey, NULL, 0u, NULL, NULL, NULL, NULL) : nil;
+    if (hitV.length && (!fs || hitF.length)) {
+        if (vsSpv) *vsSpv = hitV;
+        if (fsSpv) *fsSpv = hitF;
+        if (vsMetaData) *vsMetaData = hitMeta;
+        return YES;
+    }
+
+    /* Coalesce concurrent identical render-pair translations. */
+    char leaderErr[GARNET_XLATE_ERR_MAX] = { 0 };
+    uint32_t slot = UINT32_MAX;
+    int st = garnet_xlate_inflight_begin(&RDNA4R.xlateCtx.inflight, 'R', pairSha,
+                                         leaderErr, sizeof(leaderErr), &slot);
+    if (st == GARNET_XLATE_FOLLOWER_OK) {
+        hitMeta = nil;
+        hitV = rdna4_spv_lookup_raw(vCacheKey, NULL, 0u, NULL, NULL, &hitMeta, NULL);
+        hitF = fs ? rdna4_spv_lookup_raw(fCacheKey, NULL, 0u, NULL, NULL, NULL, NULL) : nil;
+        if (hitV.length && (!fs || hitF.length)) {
+            if (vsSpv) *vsSpv = hitV;
+            if (fsSpv) *fsSpv = hitF;
+            if (vsMetaData) *vsMetaData = hitMeta;
+            return YES;
+        }
+    } else if (st == GARNET_XLATE_FOLLOWER_FAIL) {
+        rdna4x_translation_error(err, [NSString stringWithUTF8String:leaderErr[0] ? leaderErr : "coalesced render pair translation failed"]);
+        return NO;
+    }
+
+    const rdna4x_v4_xlib *xl = rdna4x_v4_ensure_xlib(err);
+    if (!xl) {
+        if (st == GARNET_XLATE_LEADER) {
+            garnet_xlate_inflight_finish(&RDNA4R.xlateCtx.inflight, slot, 0, "libgarnetxlate unavailable");
+        }
+        return NO;
+    }
+
+    rdna4x_v4_linked_t *vLinked = NULL, *fLinked = NULL;
+    size_t nVLinked = 0u, nFLinked = 0u;
+    NSError *packErr = nil;
+    if (!gm_pack_linked_array(vlk, &vLinked, &nVLinked, &packErr) ||
+        !gm_pack_linked_array(flk, &fLinked, &nFLinked, &packErr)) {
+        free(vLinked);
+        free(fLinked);
+        if (st == GARNET_XLATE_LEADER) {
+            garnet_xlate_inflight_finish(&RDNA4R.xlateCtx.inflight, slot, 0,
+                                         packErr.localizedDescription.UTF8String);
+        }
+        if (err) *err = packErr;
+        return NO;
+    }
+
+    GMXlateRenderPairJob job;
+    memset(&job, 0, sizeof(job));
+    job.xl = xl;
+    job.vAir = (const uint8_t *)vAir.bytes;
+    job.vAirLen = vAir.length;
+    job.vName = (vs.name ?: @"").UTF8String;
+    job.vLinked = vLinked;
+    job.nVLinked = nVLinked;
+    job.fAir = fAir.length ? (const uint8_t *)fAir.bytes : NULL;
+    job.fAirLen = fAir.length;
+    job.fName = fs ? (fs.name ?: @"").UTF8String : NULL;
+    job.fLinked = fLinked;
+    job.nFLinked = nFLinked;
+    job.prof = rdna4_v4_device_profile();
+    job.copts.struct_size = (uint32_t)sizeof(job.copts);
+    job.copts.version = RDNA4X_V4_ABI_VERSION;
+    job.copts.flags = (uint32_t)(rdna4_v4_rt_option_flags(vs) | (fs ? rdna4_v4_rt_option_flags(fs) : 0ull));
+    const char *wideEnv = garnet_getenv("GARNET_XLATE_V4_WIDE_BUFFERS", NULL);
+    if (wideEnv && strcmp(wideEnv, "1") == 0) job.copts.flags |= RDNA4X_V4_OPT_WIDE_BUFFERS;
+    job.copts.raster_samples = samples;
+    job.copts.color_format_count = maxColors;
+    memcpy(job.copts.color_formats, colorFmts, sizeof(colorFmts));
+    job.copts.depth_format = depthFmt;
+    job.copts.stencil_format = stencilFmt;
+    if (vdesc.layout_count || vdesc.attribute_count) job.copts.vertex_descriptor = &vdesc;
+    job.rc = -1;
+
+    (void)rdna4x_run_on_worker_stack(gm_xlate_render_pair_job_fn, &job);
+    free(vLinked);
+    free(fLinked);
+
+    BOOL ok = (job.rc == 0 && job.vSpv != NULL && job.vSpvLen >= 20u && (!fs || (job.fSpv != NULL && job.fSpvLen >= 20u)));
+    if (ok) {
+        NSString *cacheDir = rdna4x_v4_user_dir();
+        (void)rdna4x_v4_store_cache_entry(cacheDir.UTF8String, &RDNA4R.xlateCtx.memcache,
+                                          vCacheKey.UTF8String, job.vSpv, job.vSpvLen,
+                                          job.meta, job.metaLen, "v4-rv", NULL, 0u);
+        if (fs && job.fSpv && job.fSpvLen) {
+            (void)rdna4x_v4_store_cache_entry(cacheDir.UTF8String, &RDNA4R.xlateCtx.memcache,
+                                              fCacheKey.UTF8String, job.fSpv, job.fSpvLen,
+                                              NULL, 0u, "v4-rf", NULL, 0u);
+        }
+        if (vsSpv) *vsSpv = [NSData dataWithBytes:job.vSpv length:job.vSpvLen];
+        if (fsSpv && fs && job.fSpv) *fsSpv = [NSData dataWithBytes:job.fSpv length:job.fSpvLen];
+        if (vsMetaData && job.meta && job.metaLen) *vsMetaData = [NSData dataWithBytes:job.meta length:job.metaLen];
+    } else {
+        rdna4x_translation_error(err, [NSString stringWithUTF8String:job.ebuf[0] ? job.ebuf : "ABI v4 render pair translation failed"]);
+    }
+
+    if (job.vSpv && xl->freep) xl->freep(job.vSpv, job.vSpvLen);
+    if (job.fSpv && xl->freep) xl->freep(job.fSpv, job.fSpvLen);
+    if (job.meta && xl->freep) xl->freep(job.meta, job.metaLen);
+
+    if (st == GARNET_XLATE_LEADER) {
+        garnet_xlate_inflight_finish(&RDNA4R.xlateCtx.inflight, slot, ok ? 1 : 0,
+                                     ok ? NULL : (job.ebuf[0] ? job.ebuf : "render pair failed"));
+    }
+    return ok;
+}
+
+/* ---- Stage 2 Dynamic-Library / Visible-Function Linkage Context ---- */
+static void gm_extract_name_sha_arrays(NSArray<NSDictionary *> *items,
+                                       const char ***namesOut, const char ***shasOut,
+                                       size_t *countOut, NSMutableArray<NSString *> *keepAlive) {
+    *namesOut = NULL;
+    *shasOut = NULL;
+    *countOut = 0u;
+    if (!items.count) return;
+    const char **names = (const char **)calloc(items.count, sizeof(const char *));
+    const char **shas = (const char **)calloc(items.count, sizeof(const char *));
+    if (!names || !shas) { free(names); free(shas); return; }
+    size_t n = 0u;
+    for (NSDictionary *d in items) {
+        NSString *nm = [d[@"symbol"] isKindOfClass:NSString.class] ? d[@"symbol"] :
+                       ([d[@"install_name"] isKindOfClass:NSString.class] ? d[@"install_name"] : nil);
+        NSString *sh = [d[@"sha"] isKindOfClass:NSString.class] ? d[@"sha"] : nil;
+        if (!sh.length && [d[@"bytes"] isKindOfClass:NSData.class]) {
+            sh = rdna4_sha256hex((NSData *)d[@"bytes"]);
+            if (sh) [keepAlive addObject:sh];
+        }
+        if (!nm.length) {
+            nm = [NSString stringWithFormat:@"mod_%zu", n];
+            [keepAlive addObject:nm];
+        }
+        if (nm.length && sh.length == 64u) {
+            names[n] = nm.UTF8String;
+            shas[n] = sh.UTF8String;
+            n++;
+        }
+    }
+    *namesOut = names;
+    *shasOut = shas;
+    *countOut = n;
 }
 
 static RDNA4LinkCtx *gm_build_linkage_ctx(id desc, id<MTLFunction> fn,
@@ -492,62 +1384,45 @@ static RDNA4LinkCtx *gm_build_linkage_ctx(id desc, id<MTLFunction> fn,
     BOOL pl = preloaded ? rdna4x_array_nonempty(preloaded, NULL) : NO;
     BOOL addBin = desc ? rdna4x_bool_prop(desc, "supportAddingBinaryFunctions") : NO;
 
-    NSMutableArray<NSDictionary *> *deps = [NSMutableArray array];
-    NSMutableArray<NSDictionary *> *dynlibs = [NSMutableArray array];
-    NSMutableArray<NSDictionary *> *visFns = [NSMutableArray array];
-
-    if (pl) {
-        for (id dl in (NSArray *)preloaded) {
-            if ([dl respondsToSelector:@selector(rdna4PayloadModules)]) {
-                NSArray<NSDictionary *> *mods = [(id<RDNA4DynamicLibraryInternal>)dl rdna4PayloadModules];
-                if (mods.count) [dynlibs addObjectsFromArray:mods];
-            }
-        }
-    }
-    if (f) {
-        for (id<MTLFunction> vf in (NSArray *)rdna4x_prop(lf, "functions")) {
-            NSData *bc = rdna4_fn_bitcode_data(vf);
-            if (bc.length) {
-                NSDictionary *entry = @{ @"symbol": vf.name ?: @"", @"sha": rdna4_fn_sha(vf), @"bytes": bc };
-                [visFns addObject:entry];
-                [deps addObject:entry];
-            }
-        }
-    }
-    if (bf) {
-        for (id<MTLFunction> bfn in (NSArray *)rdna4x_prop(lf, "binaryFunctions")) {
-            NSData *bc = rdna4_fn_bitcode_data(bfn);
-            if (bc.length) {
-                [deps addObject:@{ @"symbol": bfn.name ?: @"", @"sha": rdna4_fn_sha(bfn), @"bytes": bc }];
-            }
-        }
-    }
-    if (pf) {
-        for (id<MTLFunction> pfn in (NSArray *)rdna4x_prop(lf, "privateFunctions")) {
-            NSData *bc = rdna4_fn_bitcode_data(pfn);
-            if (bc.length) {
-                [deps addObject:@{ @"symbol": pfn.name ?: @"", @"sha": rdna4_fn_sha(pfn), @"bytes": bc }];
-            }
-        }
+    NSArray<NSDictionary *> *deps = nil;
+    NSArray<NSDictionary *> *visFns = nil;
+    NSArray<NSDictionary *> *dynlibs = nil;
+    NSString *collectWhy = nil;
+    if (!rdna4x_stage2_link_collect(lf, preloaded, &deps, &visFns, &dynlibs, &collectWhy)) {
+        if (why) *why = rdna4_err(45, collectWhy ?: @"failed collecting Stage 2 linked functions");
     }
 
     const BOOL requireStage2 = (dynlibs.count > 0 || visFns.count > 0 || deps.count > 0 || f || bf || pf || gg || pl || addBin);
     RDNA4LinkCtx *ctx = [RDNA4LinkCtx new];
     ctx->fn = fn;
-    ctx->deps = deps;
-    ctx->dynlibs = dynlibs;
-    ctx->visibleFns = visFns;
+    ctx->deps = deps ?: @[];
+    ctx->dynlibs = dynlibs ?: @[];
+    ctx->visibleFns = visFns ?: @[];
     ctx->requireStage2 = requireStage2;
     ctx->useStage2 = requireStage2;
 
     NSString *baseSha = rdna4_fn_sha(fn);
-    if (requireStage2 && baseSha.length == 64) {
+    if (requireStage2 && baseSha.length == 64u) {
+        NSMutableArray<NSString *> *keepAlive = [NSMutableArray array];
+        const char **depNames = NULL, **depShas = NULL; size_t nd = 0u;
+        const char **dlNames = NULL, **dlShas = NULL; size_t nl = 0u;
+        const char **visNames = NULL, **visShas = NULL; size_t nv = 0u;
+        gm_extract_name_sha_arrays(ctx->deps, &depNames, &depShas, &nd, keepAlive);
+        gm_extract_name_sha_arrays(ctx->dynlibs, &dlNames, &dlShas, &nl, keepAlive);
+        gm_extract_name_sha_arrays(ctx->visibleFns, &visNames, &visShas, &nv, keepAlive);
+
         char linkSha[65] = { 0 };
-        if (rdna4dl_stage2_link_sha(linkSha, baseSha.UTF8String, 0u, NULL, NULL, 0u, NULL, NULL, 0u, NULL, NULL) == 0) {
+        if (rdna4dl_stage2_link_sha(linkSha, baseSha.UTF8String,
+                                    nd, depNames, depShas,
+                                    nl, dlNames, dlShas,
+                                    nv, visNames, visShas) == 0) {
             ctx->lsha = [NSString stringWithUTF8String:linkSha];
         } else {
             ctx->lsha = baseSha;
         }
+        free(depNames); free(depShas);
+        free(dlNames); free(dlShas);
+        free(visNames); free(visShas);
     } else {
         ctx->lsha = baseSha;
     }
@@ -586,7 +1461,7 @@ GARNET_INTERNAL void rdna4x_linkage_render(id desc) {
     }
 }
 
-/* Thread-local Stage-2 linkage context slots (0=vert, 1=frag, 2=compute) used by native compute/render pipelines. */
+/* Thread-local Stage-2 linkage context slots (0=vert, 1=frag, 2=compute). */
 static __thread __unsafe_unretained RDNA4LinkCtx *g_tlsLinkCtx[4] = { nil, nil, nil, nil };
 
 GARNET_INTERNAL void rdna4_lk_install(uint32_t stage, RDNA4LinkCtx *ctx) {

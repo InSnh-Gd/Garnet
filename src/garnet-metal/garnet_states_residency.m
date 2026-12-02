@@ -28,11 +28,18 @@ GARNET_INTERNAL uint64_t rdna4_v4_register_sampler_state(RDNA4SamplerState *smp,
     if (!smp) return 0ull;
     if (token != 0ull) {
         smp->_v4ResId = token;
+        if (smp->_smp != VK_NULL_HANDLE) {
+            uint32_t slot = (uint32_t)(token - 1u);
+            rdna4_v4_bindless_write_sampler(slot, smp->_smp);
+        }
     } else if (!smp->_v4ResId) {
         uint32_t slot = gm_bindless_heap_alloc(&RDNA4R.bindlessHeap,
                                                atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire));
         if (slot == UINT32_MAX) return 0ull;
         smp->_v4ResId = (uint64_t)(slot + 1u);
+        if (smp->_smp != VK_NULL_HANDLE) {
+            rdna4_v4_bindless_write_sampler(slot, smp->_smp);
+        }
     }
     pthread_mutex_lock(&g_smpRegMu);
     if (!g_v4Samplers) g_v4Samplers = [NSMapTable strongToWeakObjectsMapTable];
@@ -61,8 +68,8 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
 @implementation RDNA4SamplerState
 
 + (void)load {
-    const char *n[] = { "MTLSamplerState" };
-    rdna4_add_protocols(self, n, 1u, "RDNA4SamplerState");
+    const char *n[] = { "MTLSamplerState", "MTLSamplerStateSPI" };
+    rdna4_add_protocols(self, n, sizeof(n) / sizeof(n[0]), "RDNA4SamplerState");
 }
 
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLSamplerDescriptor *)d {
@@ -70,6 +77,7 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
     if (!self) return nil;
     _dev = dev;
     _lbl = [d.label copy];
+    _supportArgumentBuffers = [d respondsToSelector:@selector(supportArgumentBuffers)] ? d.supportArgumentBuffers : NO;
     _key = (gm_sampler_key_t){
         .min_filter = (uint8_t)d.minFilter,
         .mag_filter = (uint8_t)d.magFilter,
@@ -97,6 +105,8 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
 
 - (id)device { return _dev; }
 - (NSString *)label { return _lbl; }
+- (void)setLabel:(NSString *)l { _lbl = [l copy]; }
+- (BOOL)supportArgumentBuffers { return _supportArgumentBuffers; }
 - (VkSampler)vkSampler { return _smp; }
 - (uint64_t)rdna4ResourceId { return _storage ? rdna4_v4_sampler_storage_resource_id(_storage) : rdna4_v4_register_sampler_state(self, 0ull); }
 - (MTLResourceID)gpuResourceID { return (MTLResourceID){ ._impl = [self rdna4ResourceId] }; }
@@ -135,6 +145,7 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
     }
     v->_dev = _dev;
     v->_lbl = _lbl;
+    v->_supportArgumentBuffers = _supportArgumentBuffers;
     v->_key = _key;
     v->_key.lod_min_clamp = a;
     v->_key.lod_max_clamp = b;
@@ -161,6 +172,10 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
     if (!self) return nil;
     _dev = dev;
     _lbl = [d.label copy];
+    memset(&_info, 0, sizeof(_info));
+    _info.write = d.isDepthWriteEnabled;
+    _info.cmp = (uint32_t)d.depthCompareFunction;
+
     gm_stencil_desc_t front, back;
     gm_stencil_desc_t *fp = NULL, *bp = NULL;
     if (d.frontFaceStencil) {
@@ -173,6 +188,14 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
             .write_mask = d.frontFaceStencil.writeMask,
         };
         fp = &front;
+        _info.fRead = front.read_mask;
+        _info.fWrite = front.write_mask;
+        _info.f = (RDNA4StencilFace){
+            .fail = front.stencil_fail_op,
+            .dfail = front.depth_fail_op,
+            .pass = front.depth_stencil_pass_op,
+            .cmp = front.compare_fn,
+        };
     }
     if (d.backFaceStencil) {
         back = (gm_stencil_desc_t){
@@ -184,6 +207,14 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
             .write_mask = d.backFaceStencil.writeMask,
         };
         bp = &back;
+        _info.bRead = back.read_mask;
+        _info.bWrite = back.write_mask;
+        _info.b = (RDNA4StencilFace){
+            .fail = back.stencil_fail_op,
+            .dfail = back.depth_fail_op,
+            .pass = back.depth_stencil_pass_op,
+            .cmp = back.compare_fn,
+        };
     }
     gm_depth_stencil_build((uint32_t)d.depthCompareFunction,
                            d.isDepthWriteEnabled ? true : false, fp, bp, &_state);
@@ -192,7 +223,9 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
 
 - (id)device { return _dev; }
 - (NSString *)label { return _lbl; }
+- (void)setLabel:(NSString *)l { _lbl = [l copy]; }
 - (const gm_depth_stencil_state_t *)rdna4State { return &_state; }
+- (const RDNA4DSInfo *)rdna4Info { return &_info; }
 
 @end
 

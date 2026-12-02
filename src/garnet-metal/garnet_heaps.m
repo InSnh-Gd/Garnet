@@ -53,8 +53,8 @@
 @implementation RDNA4Heap
 
 + (void)load {
-    const char *n[] = { "MTLHeap" };
-    rdna4_add_protocols(self, n, 1u, "RDNA4Heap");
+    const char *n[] = { "MTLHeap", "MTLHeapSPI", "MTLAllocation" };
+    rdna4_add_protocols(self, n, sizeof(n) / sizeof(n[0]), "RDNA4Heap");
 }
 
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLHeapDescriptor *)desc {
@@ -103,7 +103,11 @@
 - (MTLStorageMode)storageMode { return (MTLStorageMode)_sm; }
 - (MTLCPUCacheMode)cpuCacheMode { return (MTLCPUCacheMode)_cm; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return (MTLHazardTrackingMode)_hz; }
+- (MTLResourceOptions)resourceOptions { return (_sm << 4) | _cm | (_hz << 8); }
+- (NSUInteger)unfilteredResourceOptions { return [self resourceOptions]; }
+- (uint64_t)gpuAddress { return 0ull; }
 - (NSUInteger)currentAllocatedSize { return _backing.size ? (NSUInteger)_backing.size : _size; }
+- (NSUInteger)allocatedSize { return [self currentAllocatedSize]; }
 - (NSUInteger)usedSize { return (NSUInteger)_alloc.used; }
 - (NSUInteger)size { return _size; }
 - (id)device { return _dev; }
@@ -162,6 +166,11 @@
                                                          heap:self placementOffset:offset];
 }
 
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
+                            atOffset:(NSUInteger)offset {
+    return [self newBufferWithLength:length options:options offset:offset];
+}
+
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
     if (!desc) return nil;
     MTLTextureDescriptor *copy = [desc copy];
@@ -175,6 +184,10 @@
     copy.storageMode = (MTLStorageMode)_sm;
     return (id<MTLTexture>)[[RDNA4Texture alloc] initWithDevice:_dev descriptor:copy heap:self
                                                 placementOffset:offset error:NULL];
+}
+
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc atOffset:(NSUInteger)offset {
+    return [self newTextureWithDescriptor:desc offset:offset];
 }
 
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)d {

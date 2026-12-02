@@ -41,15 +41,46 @@ static NSData *gm_read_nosym_file(const char *path) {
     return buf;
 }
 
+static BOOL gm_spv_magic_ok(NSData *data) {
+    if (!data || data.length < 20u || (data.length & 3u) != 0u) return NO;
+    uint32_t magic = 0u;
+    memcpy(&magic, data.bytes, sizeof(magic));
+    return magic == GM_SPV_MAGIC;
+}
+
+static NSData *gm_spv_lookup_in_dir(const char *dir, const char *shaStr,
+                                    BOOL allowTouch, gm_xlate_memcache_t *mc,
+                                    NSData **metaBytesOut) {
+    if (!dir || dir[0] != '/' || !gm_xlate_sha_valid(shaStr)) return nil;
+    char spvPath[GM_XLATE_PATH_MAX], metaPath[GM_XLATE_PATH_MAX];
+    if (snprintf(spvPath, sizeof(spvPath), "%s/%s.spv", dir, shaStr) >= (int)sizeof(spvPath) ||
+        snprintf(metaPath, sizeof(metaPath), "%s/%s.meta.json", dir, shaStr) >= (int)sizeof(metaPath)) {
+        return nil;
+    }
+    NSData *diskSpv = gm_read_nosym_file(spvPath);
+    if (!gm_spv_magic_ok(diskSpv)) return nil;
+    NSData *diskMeta = gm_read_nosym_file(metaPath);
+    if (allowTouch && RDNA4R.cachePlan.disk_writes_allowed) {
+        (void)gm_cache_touch_render_pair(dir, shaStr, (uint64_t)time(NULL));
+    }
+    gm_xlate_memcache_put(mc, shaStr,
+                          (const uint8_t *)diskSpv.bytes, diskSpv.length,
+                          diskMeta ? (const uint8_t *)diskMeta.bytes : NULL,
+                          diskMeta ? diskMeta.length : 0u);
+    if (metaBytesOut) *metaBytesOut = diskMeta;
+    return diskSpv;
+}
+
 static NSData *gm_spv_lookup_by_sha(NSString *sha, NSData **metaBytesOut) {
     if (metaBytesOut) *metaBytesOut = nil;
     if (!sha.length) return nil;
+    const char *shaStr = sha.UTF8String;
     gm_xlate_memcache_t *mc = gm_spvcache_memcache();
 
     /* Tier-2 in-memory lookup first (shared with garnet_shaders.m xlateCtx.memcache). */
     uint8_t *spv = NULL, *meta = NULL;
     size_t spvLen = 0u, metaLen = 0u;
-    if (gm_xlate_memcache_get(mc, sha.UTF8String,
+    if (gm_xlate_memcache_get(mc, shaStr,
                               &spv, &spvLen, &meta, &metaLen, NULL, 0u) == 1) {
         NSData *s = [NSData dataWithBytesNoCopy:spv length:spvLen freeWhenDone:YES];
         if (metaBytesOut && meta && metaLen) {
@@ -60,25 +91,19 @@ static NSData *gm_spv_lookup_by_sha(NSString *sha, NSData **metaBytesOut) {
         return s;
     }
 
-    /* Tier-1 reboot-persistent disk lookup + 24h throttled APFS mtime touch on hit. */
-    if (RDNA4R.cachePlan.xlate_dir[0] == '/' && gm_xlate_sha_valid(sha.UTF8String)) {
-        char spvPath[GM_XLATE_PATH_MAX], metaPath[GM_XLATE_PATH_MAX];
-        snprintf(spvPath, sizeof(spvPath), "%s/%s.spv", RDNA4R.cachePlan.xlate_dir, sha.UTF8String);
-        snprintf(metaPath, sizeof(metaPath), "%s/%s.meta.json", RDNA4R.cachePlan.xlate_dir, sha.UTF8String);
-        NSData *diskSpv = gm_read_nosym_file(spvPath);
-        if (diskSpv.length >= 20u) {
-            NSData *diskMeta = gm_read_nosym_file(metaPath);
-            if (RDNA4R.cachePlan.disk_writes_allowed) {
-                (void)gm_cache_touch_render_pair(RDNA4R.cachePlan.xlate_dir,
-                                                 sha.UTF8String, (uint64_t)time(NULL));
-            }
-            gm_xlate_memcache_put(mc, sha.UTF8String,
-                                  (const uint8_t *)diskSpv.bytes, diskSpv.length,
-                                  diskMeta ? (const uint8_t *)diskMeta.bytes : NULL,
-                                  diskMeta ? diskMeta.length : 0u);
-            if (metaBytesOut) *metaBytesOut = diskMeta;
-            return diskSpv;
+    /* Tier-1 reboot-persistent disk lookup across active user dir and bundle seed dirs. */
+    if (RDNA4R.cachePlan.xlate_dir[0] == '/') {
+        NSData *hit = gm_spv_lookup_in_dir(RDNA4R.cachePlan.xlate_dir, shaStr, YES, mc, metaBytesOut);
+        if (hit) return hit;
+    }
+    for (NSString *dir in rdna4_spv_dirs()) {
+        if (!dir.length) continue;
+        if (RDNA4R.cachePlan.xlate_dir[0] == '/' &&
+            strcmp(dir.UTF8String, RDNA4R.cachePlan.xlate_dir) == 0) {
+            continue;
         }
+        NSData *hit = gm_spv_lookup_in_dir(dir.UTF8String, shaStr, NO, mc, metaBytesOut);
+        if (hit) return hit;
     }
     return nil;
 }
