@@ -30,7 +30,6 @@ extern "C" {
 extern kmod_info_t kmod_info;
 void *garnet_osobject_new(size_t size) __asm__("__ZN8OSObjectnwEm");
 void  garnet_osobject_delete(void *ptr, size_t size) __asm__("__ZN8OSObjectdlEPvm");
-void  garnet_cxa_pure_virtual() __asm__("___cxa_pure_virtual");
 }
 
 #ifndef FREAD
@@ -394,11 +393,38 @@ LateBindStatus resolve_and_verify_syskc(bool registerClasses) {
     if ((st = verify_x86_64_prologue(reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(liveD2)), liveD2, textLo, textHi)) != LateBindStatus::kOk) { freeGfxSymtab(); return st; }
     if ((st = verify_x86_64_prologue(reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(liveHe)), liveHe, textLo, textHi)) != LateBindStatus::kOk) { freeGfxSymtab(); return st; }
 
-    // Gate 2B: Dynamically resolve IOFramebuffer vtable slots from LC_SYMTAB + live vtable
-    // (falling back to the verified 25G83/25G332 table if method symbols are absent) and
-    // verify class size, canonical slots, zero terminator, and all 8 pure-virtual positions.
-    const uintptr_t pureVirtAddr = reinterpret_cast<uintptr_t>(&garnet_cxa_pure_virtual);
+    // Gate 2B: Identify the unique kernel pure-virtual trap target in liveVt (appearing
+    // exactly kIOFramebufferPureCount times outside IOGraphicsFamily __TEXT) without a
+    // static ___cxa_pure_virtual link dependency, then verify layout & patch all 8 slots.
     const uintptr_t *liveVt = reinterpret_cast<const uintptr_t *>(static_cast<uintptr_t>(queries[1].diskAddr + slide));
+    uint32_t probeSlots = 0u;
+    if ((st = measure_vtable_slots(liveVt, kIOFramebufferMinSlots, kMaxVtableSlots, probeSlots)) != LateBindStatus::kOk) {
+        freeGfxSymtab();
+        return st;
+    }
+    uintptr_t pureVirtAddr = 0u;
+    uint32_t uniquePureCandidates = 0u;
+    for (uint32_t i = 0u; i < probeSlots; ++i) {
+        const uintptr_t cand = liveVt[2u + i];
+        if (cand == 0u || (cand >= textLo && cand < textHi)) continue;
+        bool seenEarlier = false;
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (liveVt[2u + j] == cand) { seenEarlier = true; break; }
+        }
+        if (seenEarlier) continue;
+        uint32_t hits = 0u;
+        for (uint32_t j = i; j < probeSlots; ++j) {
+            if (liveVt[2u + j] == cand) ++hits;
+        }
+        if (hits == kIOFramebufferPureCount) {
+            pureVirtAddr = cand;
+            ++uniquePureCandidates;
+        }
+    }
+    if (uniquePureCandidates != 1u || pureVirtAddr == 0u) {
+        freeGfxSymtab();
+        return LateBindStatus::kVtablePureMismatch;
+    }
     PrimaryFbResolvedLayout fbLayout {};
     st = resolve_ioframebuffer_layout(nlistBuf, gfxMeta.nsyms, strBuf, gfxMeta.strsize,
                                       slide, liveVt, liveFbClassSize, pureVirtAddr, fbLayout);
