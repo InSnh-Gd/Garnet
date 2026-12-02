@@ -82,6 +82,25 @@ struct {
     uint32_t holdMs, holdFired, holdEntered, holdSkipped;
 } gAg {};
 
+struct {
+    bool valid;
+    bool active;
+    uint32_t minHz;
+    uint32_t maxHz;
+    char rangeText[32];
+    char stateText[112];
+} gAgVrr {};
+
+void agdc_apply_vrr_props(IOService *obj, const char *rangeText, const char *stateText,
+                          uint32_t minHz, uint32_t maxHz, bool active) {
+    if (!obj || !agdc_kptr(obj)) return;
+    obj->setProperty("Garnet,VrrRangeHz", rangeText ? rangeText : "none");
+    obj->setProperty("Garnet,VrrState", stateText ? stateText : "off");
+    obj->setProperty("Garnet,VrrMinHz", static_cast<unsigned long long>(minHz), 32u);
+    obj->setProperty("Garnet,VrrMaxHz", static_cast<unsigned long long>(maxHz), 32u);
+    obj->setProperty("Garnet,VrrActive", active);
+}
+
 __attribute__((noinline))
 void agdc_publish_unknown_seen(uint32_t cmd, const unsigned long *in, unsigned long inLen, size_t outLen) {
     const uint8_t *inBytes = (in && agdc_kptr(in) && inLen > 0u) ? reinterpret_cast<const uint8_t *>(in) : nullptr;
@@ -370,6 +389,10 @@ uint32_t agdc_build_locked(const OSMetaClass *mc, uintptr_t slide, const rdna4ag
     }
     obj->setName("GarnetAGDC");
     obj->setProperty("Garnet,AGDC", kAgdcToken);
+    if (gAgVrr.valid) {
+        agdc_apply_vrr_props(obj, gAgVrr.rangeText, gAgVrr.stateText,
+                             gAgVrr.minHz, gAgVrr.maxHz, gAgVrr.active);
+    }
     if (!obj->attach(provider)) {
         obj->release();
         return rdna4agdc::kStartFailed;
@@ -566,3 +589,28 @@ uint32_t rdna4_agdc_hold_control(uint64_t arg, uint64_t *out, unsigned count) {
     }
     return st;
 }
+
+namespace rdna4dcn {
+
+void agdcPublishVrrProperties(const char *rangeText, const char *stateText,
+                              uint32_t minHz, uint32_t maxHz, bool active) {
+    agdc_lock_init();
+    IOService *target = nullptr;
+    if (gAgdcLock) IOLockLock(gAgdcLock);
+    gAgVrr.valid = true;
+    gAgVrr.active = active;
+    gAgVrr.minHz = minHz;
+    gAgVrr.maxHz = maxHz;
+    strlcpy(gAgVrr.rangeText, rangeText ? rangeText : "none", sizeof(gAgVrr.rangeText));
+    strlcpy(gAgVrr.stateText, stateText ? stateText : "off", sizeof(gAgVrr.stateText));
+    target = gAg.obj;
+    if (target && agdc_kptr(target)) target->retain();
+    else target = nullptr;
+    if (gAgdcLock) IOLockUnlock(gAgdcLock);
+    if (target) {
+        agdc_apply_vrr_props(target, rangeText, stateText, minHz, maxHz, active);
+        target->release();
+    }
+}
+
+}  // namespace rdna4dcn

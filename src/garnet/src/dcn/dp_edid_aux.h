@@ -85,6 +85,7 @@ struct DpcdCaps {
 	uint8_t maxDownspread;      // 0x0003
 	bool tps4Supported;         // 0x0003 bit 7
 	uint8_t codingCap;          // 0x0006 (bit 1 = 128b/132b)
+	bool msaTimingParIgnore;    // 0x0007 bit 6 (DP Adaptive-Sync / MSA timing ignore)
 	uint8_t trainingAuxRdInt;   // 0x000e & 0x7f
 	uint8_t extCapPresent;      // 0x000e bit 7
 	uint8_t fecCap;             // 0x0090 (bit 0 = FEC_CAPABLE)
@@ -786,6 +787,7 @@ inline uint32_t readDpcdCaps(const Io &io, uint32_t auxInst, uint32_t hpdIdx, Dp
 	out->maxDownspread = rev[3];
 	out->tps4Supported = (rev[3] & 0x80u) != 0u;
 	out->codingCap = rev[6];
+	out->msaTimingParIgnore = (rev[7] & 0x40u) != 0u;
 	out->trainingAuxRdInt = rev[14] & 0x7fu;
 	out->extCapPresent = (rev[14] & 0x80u) != 0u ? 1u : 0u;
 

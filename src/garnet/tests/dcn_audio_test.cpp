@@ -1,0 +1,412 @@
+// Offline host tests for DCN 4.01 DP/HDMI display audio:
+// EDID CTA-861 SAD/SADB/monitor-name parsing, HDA ELD v2 builder, integer HDMI ACR (N/CTS)
+// and DP M_aud/N_aud accuracy across generic timings & sample rates, Audio InfoFrame/SDP
+// encoding, DCN 4.01 Azalia/AFMT/DIG/DP/HDMI register programming & teardown across DIG0..3,
+// and strict register allowlist enforcement.
+
+#include "dcn/dcn_audio_pure.h"
+#include "dcn41_allow_ranges.h"
+
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+bool absAllowed(uint32_t absDw) {
+	for (uint32_t i = 0u; i < DCN41_HARD_DENY_COUNT; ++i) {
+		if (absDw >= dcn41_hard_deny[i].abs_lo && absDw <= dcn41_hard_deny[i].abs_hi) return false;
+	}
+	for (uint32_t i = 0u; i < DCN41_DENY_BLOCK_COUNT; ++i) {
+		if (absDw >= dcn41_deny_blocks[i].abs_lo && absDw <= dcn41_deny_blocks[i].abs_hi) return false;
+	}
+	for (uint32_t i = 0u; i < DCN41_ALLOW_RANGE_COUNT; ++i) {
+		if (absDw >= dcn41_allow_ranges[i].abs_lo && absDw <= dcn41_allow_ranges[i].abs_hi) return true;
+	}
+	return false;
+}
+
+void fixChecksum(uint8_t block[128]) {
+	uint32_t sum = 0u;
+	for (size_t i = 0u; i < 127u; ++i) sum += block[i];
+	block[127] = static_cast<uint8_t>((256u - (sum & 0xffu)) & 0xffu);
+}
+
+void initBaseEdid(uint8_t edid[256], uint8_t extCount, const char *monName,
+                  uint8_t mfg0 = 0x10u, uint8_t mfg1 = 0xacu,
+                  uint8_t prod0 = 0x34u, uint8_t prod1 = 0x12u) {
+	memset(edid, 0, 256u);
+	static constexpr uint8_t kHdr[8] = { 0x00u, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0x00u };
+	memcpy(edid, kHdr, 8u);
+	edid[8] = mfg0;
+	edid[9] = mfg1;
+	edid[10] = prod0;
+	edid[11] = prod1;
+	edid[18] = 1u;
+	edid[19] = 4u;
+	edid[20] = 0xa5u;
+	edid[126] = extCount;
+	if (monName) {
+		uint8_t *d = edid + 54u;
+		d[0] = 0u; d[1] = 0u; d[2] = 0u; d[3] = 0xfcu; d[4] = 0u;
+		size_t n = strlen(monName);
+		if (n > 13u) n = 13u;
+		memcpy(d + 5u, monName, n);
+		if (n < 13u) {
+			d[5u + n] = 0x0au;
+			for (size_t i = n + 1u; i < 13u; ++i) d[5u + i] = 0x20u;
+		}
+	}
+	fixChecksum(edid);
+}
+
+void buildCtaAudioExt(uint8_t ext[128], bool basicAudio,
+                      const uint8_t *sads, size_t sadBytes,
+                      bool withSpeakerAlloc, uint8_t speakerAlloc) {
+	memset(ext, 0, 128u);
+	ext[0] = 0x02u;
+	ext[1] = 0x03u;
+	ext[3] = basicAudio ? 0x40u : 0x00u;
+	size_t pos = 4u;
+	if (sads && sadBytes > 0u) {
+		ext[pos++] = static_cast<uint8_t>((1u << 5) | (sadBytes & 0x1fu));
+		memcpy(ext + pos, sads, sadBytes);
+		pos += sadBytes;
+	}
+	if (withSpeakerAlloc) {
+		ext[pos++] = static_cast<uint8_t>((4u << 5) | 3u);
+		ext[pos++] = speakerAlloc;
+		ext[pos++] = 0u;
+		ext[pos++] = 0u;
+	}
+	ext[2] = static_cast<uint8_t>(pos);
+	fixChecksum(ext);
+}
+
+void testBootArgGate() {
+	assert(!rdna4audio::boot_arg_enabled(false, 0u));
+	assert(!rdna4audio::boot_arg_enabled(false, 1u));
+	assert(!rdna4audio::boot_arg_enabled(true, 0u));
+	assert(rdna4audio::boot_arg_enabled(true, 1u));
+	assert(rdna4audio::boot_arg_enabled(true, 2u));
+}
+
+void testMalformedEdidFailClosed() {
+	rdna4audio::EdidAudioCaps caps {};
+	rdna4audio::EldPacket eld {};
+	assert(!rdna4audio::parseEdidAudioCaps(nullptr, 256u, &caps));
+	assert(!caps.valid && !caps.audioSupported);
+
+	uint8_t bad[256] {};
+	assert(!rdna4audio::parseEdidAudioCaps(bad, 64u, &caps));
+	assert(!rdna4audio::parseEdidAudioCaps(bad, 256u, &caps));
+
+	// Valid header but corrupted base checksum.
+	initBaseEdid(bad, 1u, "TestDisp");
+	bad[127] ^= 0x01u;
+	assert(!rdna4audio::parseEdidAudioCaps(bad, 256u, &caps));
+	assert(!caps.valid);
+	assert(!rdna4audio::buildEld(caps, 1u, 0x1234ULL, &eld));
+	assert(!eld.valid);
+
+	// Valid base, corrupted CTA extension checksum -> base valid, audio unsupported.
+	initBaseEdid(bad, 1u, "NoAudio");
+	const uint8_t sad2ch[3] = { 0x09u, 0x07u, 0x07u };
+	buildCtaAudioExt(bad + 128u, true, sad2ch, sizeof(sad2ch), true, 0x01u);
+	bad[255] ^= 0xffu;
+	assert(rdna4audio::parseEdidAudioCaps(bad, 256u, &caps));
+	assert(caps.valid && !caps.audioSupported && caps.sadCount == 0u);
+	assert(!rdna4audio::buildEld(caps, 1u, 0x1234ULL, &eld));
+}
+
+void testEdidParsingAndEldBuilder() {
+	// 1. Stereo LPCM 32/44.1/48 kHz + 16/20/24-bit + FL/FR speaker alloc.
+	uint8_t edid[256] {};
+	initBaseEdid(edid, 1u, "GenericDP");
+	const uint8_t sadStereo[3] = { 0x09u, 0x07u, 0x07u }; // LPCM 2ch, 32/44.1/48k, 16/20/24b
+	buildCtaAudioExt(edid + 128u, true, sadStereo, sizeof(sadStereo), true, 0x01u);
+
+	rdna4audio::EdidAudioCaps caps {};
+	assert(rdna4audio::parseEdidAudioCaps(edid, sizeof(edid), &caps));
+	assert(caps.valid && caps.audioSupported && caps.basicAudio);
+	assert(caps.sadCount == 1u);
+	assert(caps.sads[0].format == rdna4audio::kFormatLpcm);
+	assert(caps.sads[0].maxChannels == 2u);
+	assert(caps.lpcmRateMask == 0x07u);
+	assert(caps.lpcmBitMask == 0x07u);
+	assert(caps.speakerAlloc == 0x01u);
+	assert(strcmp(caps.monitorName, "GenericDP") == 0);
+	assert(rdna4audio::choosePreferredSampleRate(caps) == 48000u);
+
+	rdna4audio::EldPacket eld {};
+	const uint64_t portId = 0x0102030405060708ULL;
+	assert(rdna4audio::buildEld(caps, /*connType=DP*/1u, portId, &eld));
+	assert(eld.valid);
+	assert((eld.length % 4u) == 0u);
+	assert(eld.bytes[0] == (2u << 3)); // ELD v2
+	assert(eld.bytes[2] == static_cast<uint8_t>((eld.length - 4u) / 4u));
+	assert((eld.bytes[4] >> 5) == 3u); // CEA v3
+	assert((eld.bytes[4] & 0x1fu) == 9u); // strlen("GenericDP")
+	assert((eld.bytes[5] >> 4) == 1u); // 1 SAD
+	assert(((eld.bytes[5] >> 2) & 3u) == 1u); // DisplayPort
+	assert(eld.bytes[7] == 0x01u); // Speaker alloc
+	assert(eld.bytes[8] == 0x08u && eld.bytes[15] == 0x01u); // Port ID LE64
+	assert(eld.bytes[16] == 0x10u && eld.bytes[17] == 0xacu);
+	assert(eld.bytes[18] == 0x34u && eld.bytes[19] == 0x12u);
+	assert(memcmp(eld.bytes + 20u, "GenericDP", 9u) == 0);
+	assert(memcmp(eld.bytes + 29u, sadStereo, 3u) == 0);
+
+	// 2. 7.1 surround LPCM (up to 192 kHz) + AC3 + DTS SADs on HDMI.
+	initBaseEdid(edid, 1u, "AvReceiver");
+	const uint8_t sadMulti[9] = {
+		0x0fu, 0x7fu, 0x07u, // LPCM 8ch, all 7 rates (32..192k), 16/20/24-bit
+		0x15u, 0x07u, 0x50u, // AC3 6ch, 32/44.1/48k
+		0x3du, 0x1fu, 0xc0u, // DTS 6ch, 32..96k
+	};
+	buildCtaAudioExt(edid + 128u, true, sadMulti, sizeof(sadMulti), true, 0x4fu);
+	assert(rdna4audio::parseEdidAudioCaps(edid, sizeof(edid), &caps));
+	assert(caps.sadCount == 3u && caps.maxChannels == 8u && caps.lpcmRateMask == 0x7fu);
+	assert(rdna4audio::buildEld(caps, /*connType=HDMI*/0u, 0x42ULL, &eld));
+	assert((eld.bytes[5] >> 4) == 3u && ((eld.bytes[5] >> 2) & 3u) == 0u);
+	assert(eld.bytes[7] == 0x4fu);
+
+	char rateStr[96] {};
+	rdna4audio::formatSampleRates(caps.lpcmRateMask, rateStr, sizeof(rateStr));
+	assert(strcmp(rateStr, "32000,44100,48000,88200,96000,176400,192000") == 0);
+
+	// 3. Basic audio flag without explicit SADs.
+	initBaseEdid(edid, 1u, "BasicSink");
+	buildCtaAudioExt(edid + 128u, true, nullptr, 0u, false, 0u);
+	assert(rdna4audio::parseEdidAudioCaps(edid, sizeof(edid), &caps));
+	assert(caps.audioSupported && caps.maxChannels == 2u && caps.speakerAlloc == 0x01u);
+	assert(caps.lpcmRateMask == (rdna4audio::kRateBit32k | rdna4audio::kRateBit44k1 | rdna4audio::kRateBit48k));
+}
+
+void testHdmiAcrAndDpMnIntegerAccuracy() {
+	// Test standard CEA/HDMI clocks + generic high-refresh clocks across 32..192 kHz.
+	static constexpr uint64_t kPixelClocks[] = {
+		25174825ULL,    // 480p59.94
+		74175824ULL,    // 720p59.94
+		74250000ULL,    // 720p60
+		148351648ULL,   // 1080p59.94
+		148500000ULL,   // 1080p60
+		296703297ULL,   // 1080p119.88 / 4K29.97
+		297000000ULL,   // 1080p120 / 4K30
+		586000000ULL,   // 1440p144 CVT-RB2
+		593406593ULL,   // 4K59.94
+		594000000ULL,   // 4K60
+		1188000000ULL,  // 4K120
+		1408000000ULL,  // 4K160 CVT-RB2
+	};
+	static constexpr uint32_t kRates[] = { 32000u, 44100u, 48000u, 88200u, 96000u, 176400u, 192000u };
+
+	for (uint64_t pclk : kPixelClocks) {
+		for (uint32_t fs : kRates) {
+			const rdna4audio::AcrParams acr = rdna4audio::computeHdmiAcr(pclk, fs);
+			assert(acr.valid);
+			assert(acr.n > 0u && acr.n <= rdna4audio::kHdmiAcrNMask);
+			assert(acr.cts > 0u && acr.cts <= rdna4audio::kHdmiAcrCtsMask);
+
+			// Verify integer accuracy: |pclk * N - 128 * fs * CTS| / (128 * fs * CTS) < 50 ppm.
+			// Split with 64-bit safe quotient/remainder check.
+			const uint64_t target128Fs = 128ULL * fs;
+			const uint64_t recovered = rdna4audio::mulDivRoundU64(pclk, acr.n, acr.cts);
+			const uint64_t err = (recovered >= target128Fs) ? (recovered - target128Fs) : (target128Fs - recovered);
+			// 50 ppm of target128Fs
+			assert(err * 1000000ULL <= target128Fs * 50ULL);
+		}
+	}
+
+	// Verify exact HDMI Table 7-1..7-3 canonical values for 148.5 MHz and 297 MHz at 48 kHz.
+	const auto acr1080p48 = rdna4audio::computeHdmiAcr(148500000ULL, 48000u);
+	assert(acr1080p48.n == 6144u && acr1080p48.cts == 148500u);
+	const auto acr4k30_44 = rdna4audio::computeHdmiAcr(297000000ULL, 44100u);
+	assert(acr4k30_44.n == 6272u && acr4k30_44.cts == 330000u);
+	const auto acrNtsc48 = rdna4audio::computeHdmiAcr(148351648ULL, 48000u);
+	assert(acrNtsc48.n == 5824u && acrNtsc48.cts == 140625u);
+
+	// Invalid rates / pixel clocks fail closed.
+	assert(!rdna4audio::computeHdmiAcr(0ULL, 48000u).valid);
+	assert(!rdna4audio::computeHdmiAcr(148500000ULL, 22050u).valid);
+
+	// DisplayPort M_aud / N_aud across RBR/HBR/HBR2/HBR3.
+	static constexpr uint8_t kDpCodes[] = { 0x06u, 0x0au, 0x14u, 0x1eu };
+	for (uint8_t code : kDpCodes) {
+		const uint64_t symClkHz = static_cast<uint64_t>(rdna4aux::linkCodeToRateKbps(code)) * 100ULL;
+		for (uint32_t fs : kRates) {
+			const auto mn = rdna4audio::computeDpAudioMN(symClkHz, fs);
+			assert(mn.valid && mn.nAud == rdna4audio::kDpSecAudNDefault && mn.mAud > 0u);
+			// Verify M_aud / N_aud matches (512 * fs) / symClkHz within 1 LSB.
+			const uint64_t expected = rdna4audio::mulDivRoundU64(512ULL * fs, mn.nAud, symClkHz);
+			assert(mn.mAud == expected);
+		}
+	}
+}
+
+void testPacketsAndIec60958() {
+	rdna4audio::AudioInfoFrame af {};
+	rdna4audio::packHdmiAudioInfoFrame(2u, 0x01u, &af);
+	assert(af.bytes[0] == 0x84u && af.bytes[1] == 0x01u && af.bytes[2] == 0x0au);
+	assert(af.bytes[4] == 1u && af.bytes[7] == 0x00u);
+	uint32_t sum = 0u;
+	for (uint8_t b : af.bytes) sum += b;
+	assert((sum & 0xffu) == 0u);
+
+	rdna4audio::packHdmiAudioInfoFrame(6u, 0x0fu, &af);
+	assert(af.bytes[4] == 5u && af.bytes[7] == 0x0bu);
+	sum = 0u;
+	for (uint8_t b : af.bytes) sum += b;
+	assert((sum & 0xffu) == 0u);
+
+	uint8_t dpSdp[36] {};
+	rdna4audio::packDpAudioInfoFrameSdp(8u, 0x4fu, dpSdp);
+	assert(dpSdp[0] == 0x00u && dpSdp[1] == 0x84u && dpSdp[2] == 0x1bu && dpSdp[3] == 0x44u);
+	assert(dpSdp[4] == 7u && dpSdp[7] == 0x13u);
+
+	uint32_t cs0 = 0u, cs1 = 0u;
+	rdna4audio::buildIec60958Status(48000u, 24u, &cs0, &cs1);
+	assert(((cs0 >> 24) & 0x0fu) == 0x02u && cs1 == 0x0bu);
+	rdna4audio::buildIec60958Status(192000u, 16u, &cs0, &cs1);
+	assert(((cs0 >> 24) & 0x0fu) == 0x0eu && cs1 == 0x02u);
+}
+
+void testAzaliaAllowlistBoundaries() {
+	// Accept all 12 valid DMU seg2 AZF0ENDPOINT0..5 INDEX/DATA registers.
+	for (uint32_t ep = 0u; ep < rdna4audio::kMaxAzaliaEndpoints; ++ep) {
+		assert(rdna4audio::isAzaliaEndpointSeg2(rdna4audio::azaliaEpIndexReg(ep)));
+		assert(rdna4audio::isAzaliaEndpointSeg2(rdna4audio::azaliaEpDataReg(ep)));
+		// Adjacent gaps inside stride 6 must be rejected.
+		assert(!rdna4audio::isAzaliaEndpointSeg2(rdna4audio::azaliaEpIndexReg(ep) + 2u));
+		assert(!rdna4audio::isAzaliaEndpointSeg2(rdna4audio::azaliaEpIndexReg(ep) + 5u));
+	}
+	// Reject endpoint 6+, seg0 low-page overlaps, ODM hazard, SMU, PSP.
+	assert(!rdna4audio::isAzaliaEndpointSeg2(rdna4audio::azaliaEpIndexReg(6u)));
+	assert(!rdna4audio::isAzaliaEndpointSeg2(0x0012u));
+	assert(!rdna4audio::isAzaliaEndpointSeg2(0x0014u));
+	assert(!rdna4audio::isAzaliaEndpointSeg2(0x0020u));
+	assert(!rdna4audio::isAzaliaEndpointSeg2(rdna4modeset::kSeg2OdmMemPwrCtrl2));
+	assert(!rdna4audio::isAzaliaEndpointSeg2(0x16282u));
+}
+
+struct MockAudioRegs {
+	std::unordered_map<uint32_t, uint32_t> regs;
+	std::vector<std::pair<uint32_t, uint32_t>> seg2Writes;
+	std::vector<std::pair<uint32_t, uint32_t>> azWrites;
+	bool denyUnlisted { true };
+};
+
+uint32_t mockRdSeg2(void *c, uint32_t off) {
+	auto *m = static_cast<MockAudioRegs *>(c);
+	assert(off != rdna4modeset::kSeg2OdmMemPwrCtrl2);
+	auto it = m->regs.find(off);
+	return (it != m->regs.end()) ? it->second : 0u;
+}
+
+bool mockWrSeg2(void *c, uint32_t off, uint32_t val) {
+	auto *m = static_cast<MockAudioRegs *>(c);
+	const uint32_t absDw = dcn41_allow_expected_segs[2] + off;
+	if (m->denyUnlisted && !absAllowed(absDw)) return false;
+	m->regs[off] = val;
+	m->seg2Writes.push_back({ off, val });
+	return true;
+}
+
+bool mockWrAzalia(void *c, uint32_t off, uint32_t val) {
+	auto *m = static_cast<MockAudioRegs *>(c);
+	if (!rdna4audio::isAzaliaEndpointSeg2(off)) return false;
+	const uint32_t absDw = dcn41_allow_expected_segs[2] + off;
+	// Verify Azalia seg2 offsets never collide with hard-deny or named deny blocks.
+	for (uint32_t i = 0u; i < DCN41_HARD_DENY_COUNT; ++i) {
+		assert(!(absDw >= dcn41_hard_deny[i].abs_lo && absDw <= dcn41_hard_deny[i].abs_hi));
+	}
+	for (uint32_t i = 0u; i < DCN41_DENY_BLOCK_COUNT; ++i) {
+		assert(!(absDw >= dcn41_deny_blocks[i].abs_lo && absDw <= dcn41_deny_blocks[i].abs_hi));
+	}
+	m->regs[off] = val;
+	m->azWrites.push_back({ off, val });
+	return true;
+}
+
+void testHardwareProgramAndTeardownMatrix() {
+	uint8_t edid[256] {};
+	initBaseEdid(edid, 1u, "MatrixSink");
+	const uint8_t sad[3] = { 0x09u, 0x07u, 0x07u };
+	buildCtaAudioExt(edid + 128u, true, sad, sizeof(sad), true, 0x01u);
+	rdna4audio::EdidAudioCaps caps {};
+	assert(rdna4audio::parseEdidAudioCaps(edid, sizeof(edid), &caps));
+
+	// Exercise EVERY DIG (0..3) in both DP (with existing HDR10+VRR+DSC bits!) and HDMI TMDS modes.
+	for (uint32_t dig = 0u; dig < 4u; ++dig) {
+		for (int isDp = 0; isDp <= 1; ++isDp) {
+			MockAudioRegs mock {};
+			const uint32_t db = dig * rdna4audio::kSeg2DigStride;
+			// Pre-populate DP_SEC_CNTL with HDR10 (GSP0/GSP3) + VRR (GSP4/GSP5) + STREAM_EN.
+			const uint32_t preSec = rdna4modeset::kDpSecStreamEnable |
+			                        rdna4modeset::kDpSecGsp0Enable |
+			                        rdna4modeset::kDpSecGsp3Enable |
+			                        (1u << 26) | (1u << 27);
+			mock.regs[rdna4audio::kSeg2Dp0SecCntl + db] = preSec;
+
+			rdna4aux::ActiveOutput out {};
+			out.found = true;
+			out.isDp = (isDp != 0);
+			out.otg = dig;
+			out.dig = dig;
+			out.link = dig;
+
+			const rdna4audio::AudioHw hw { &mock, mockRdSeg2, mockWrSeg2, mockWrAzalia };
+			const uint64_t pclk = isDp ? 1408000000ULL : 594000000ULL;
+			const auto res = rdna4audio::configureDisplayAudio(hw, out, caps, pclk, 0x1eu);
+			assert(res.ok);
+			assert(res.azaliaProgrammed && res.afmtProgrammed && res.transportProgrammed);
+			assert(res.dig == dig && res.endpoint == dig && res.sampleRateHz == 48000u);
+			assert(!mock.seg2Writes.empty() && !mock.azWrites.empty());
+
+			// Verify DIG_AFMT_CNTL clock bit + AFMT source binding.
+			assert((mock.regs[rdna4audio::kSeg2Dig0AfmtCntl + db] & rdna4audio::kDigAfmtAudioClockEn) != 0u);
+			assert((mock.regs[rdna4audio::kSeg2Afmt0SrcCtrl + db] & rdna4audio::kAfmtAudioSrcSelectMask) == dig);
+			assert((mock.regs[rdna4audio::kSeg2Afmt0PktCtrl + db] & rdna4audio::kAfmtAudioSampleSend) != 0u);
+
+			if (isDp) {
+				const uint32_t sec = mock.regs[rdna4audio::kSeg2Dp0SecCntl + db];
+				assert((sec & preSec) == preSec); // Preserved HDR/VRR/STREAM_EN
+				assert((sec & rdna4audio::kDpSecAspEnable) != 0u);
+				assert((sec & rdna4audio::kDpSecAtpEnable) != 0u);
+				assert((sec & rdna4audio::kDpSecAipEnable) != 0u);
+				assert(mock.regs[rdna4audio::kSeg2Dp0SecAudN + db] == rdna4audio::kDpSecAudNDefault);
+			} else {
+				assert(mock.regs[rdna4audio::kSeg2Dig0HdmiAcr48_1 + db] == 6144u);
+				assert(mock.regs[rdna4audio::kSeg2Dig0HdmiAcr48_0 + db] == 594000u);
+				assert((mock.regs[rdna4audio::kSeg2Dig0HdmiAcrPktCtrl + db] & rdna4audio::kHdmiAcrAutoSend) != 0u);
+				assert((mock.regs[rdna4audio::kSeg2Dig0HdmiInfoCtrl0 + db] & rdna4audio::kHdmiAudioInfoSend) != 0u);
+			}
+
+			// Teardown must clear audio bits while leaving preSec (HDR/VRR/DSC stream) untouched!
+			assert(rdna4audio::disableDisplayAudio(hw, out, res.endpoint));
+			assert((mock.regs[rdna4audio::kSeg2Afmt0PktCtrl + db] & rdna4audio::kAfmtAudioSampleSend) == 0u);
+			if (isDp) {
+				assert(mock.regs[rdna4audio::kSeg2Dp0SecCntl + db] == preSec);
+			} else {
+				assert((mock.regs[rdna4audio::kSeg2Dig0HdmiInfoCtrl0 + db] & rdna4audio::kHdmiAudioInfoSend) == 0u);
+				assert((mock.regs[rdna4audio::kSeg2Dig0HdmiAcrPktCtrl + db] & rdna4audio::kHdmiAcrAutoSend) == 0u);
+			}
+		}
+	}
+}
+
+}  // namespace
+
+int main() {
+	testBootArgGate();
+	testMalformedEdidFailClosed();
+	testEdidParsingAndEldBuilder();
+	testHdmiAcrAndDpMnIntegerAccuracy();
+	testPacketsAndIec60958();
+	testAzaliaAllowlistBoundaries();
+	testHardwareProgramAndTeardownMatrix();
+	printf("dcn_audio_test: ALL PASS\n");
+	return 0;
+}

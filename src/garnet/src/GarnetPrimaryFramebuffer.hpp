@@ -15,6 +15,8 @@
 #include "dcn/dcn41_fams2_runtime.h"
 #include "dcn/dcn41_hpd_pure.h"
 #include "dcn/dcn41_vbl_irq_pure.h"
+#include "dcn/dcn_audio.h"
+#include "dcn/dcn_vrr.h"
 #include "dcn/dp_edid_aux.h"
 #include "dcn/primary_fb_pure.h"
 
@@ -125,6 +127,12 @@ private:
 	void publishHdrAtomicStateLocked(bool active, uint32_t refWhiteNits);
 	void syncHdr10SignalingLocked(GarnetDriver *knownDriver, IOIndex effectiveDepth,
 	                              const void *existingModesetHw = nullptr);
+	void refreshAudioAndVrrCapsLocked();
+	void syncAudioAndVrrLocked(GarnetDriver *knownDriver,
+	                           const rdna4edidmodes::DetailedTiming *overrideTiming = nullptr,
+	                           const void *existingModesetHw = nullptr);
+	void teardownAudioAndVrrLocked(GarnetDriver *knownDriver, const char *reason,
+	                               const void *existingModesetHw = nullptr);
 	bool allow30Bit() const;
 	bool applyPlaneDepthOnlyLocked(IOIndex depth, GarnetDriver *driver);
 	void clearConsoleVram(uint32_t bytes);
@@ -295,4 +303,6 @@ private:
 	bool fHpdDestWriteFailed { false };
 	bool fSystemSleeping { false };
 	uint32_t fHpdPin { 0u };
+	rdna4dcn::AudioRuntimeState fAudioState {};
+	rdna4dcn::VrrRuntimeState fVrrState {};
 };

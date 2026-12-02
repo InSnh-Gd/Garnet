@@ -651,6 +651,22 @@ bool cursor_wr_seg2(void *cookie, uint32_t seg2Off, uint32_t val) {
 	return mmio_wr_seg(static_cast<const MmioAccess *>(cookie), 2u, seg2Off, val);
 }
 
+bool azalia_wr_seg2(void *cookie, uint32_t seg2Off, uint32_t val) {
+	const auto *m = static_cast<const MmioAccess *>(cookie);
+	if (!m || !m->rmmio || !rdna4audio::isAzaliaEndpointSeg2(seg2Off)) return false;
+	const uint64_t dw = static_cast<uint64_t>(m->seg2Base) + seg2Off;
+	if (dw >= m->rmmioDwords || dw > UINT32_MAX) return false;
+	const uint32_t absDw = static_cast<uint32_t>(dw);
+	for (uint32_t i = 0u; i < DCN41_HARD_DENY_COUNT; ++i) {
+		if (absDw >= dcn41_hard_deny[i].abs_lo && absDw <= dcn41_hard_deny[i].abs_hi) return false;
+	}
+	for (uint32_t i = 0u; i < DCN41_DENY_BLOCK_COUNT; ++i) {
+		if (absDw >= dcn41_deny_blocks[i].abs_lo && absDw <= dcn41_deny_blocks[i].abs_hi) return false;
+	}
+	m->rmmio[absDw] = val;
+	return true;
+}
+
 uint32_t det_mmio_read_seg1(void *cookie, uint32_t seg1Off) {
 	return mmio_rd_seg(static_cast<const MmioAccess *>(cookie), 1u, seg1Off);
 }
@@ -790,6 +806,7 @@ void AMDGarnetPrimaryFramebuffer::rebuildModeTable(uint32_t w, uint32_t h, uint3
 	                               maxPixClkHz, /*sameSizeOnly=*/true,
 	                               /*synthesizeRefreshSteps=*/synthModes);
 	publishTimingRangeProperty();
+	refreshAudioAndVrrCapsLocked();
 	RDNA4LOG("primaryfb: mode table built: %zu modes (maxPixClk=%llu Hz, canDpSwitch=%u, synth=%u, activeId=%u)",
 	         fModeTable.list.count, static_cast<unsigned long long>(maxPixClkHz),
 	         canDpSwitch ? 1u : 0u, synthModes ? 1u : 0u, fModeTable.activeModeId);
@@ -994,6 +1011,130 @@ void AMDGarnetPrimaryFramebuffer::syncHdr10SignalingLocked(GarnetDriver *knownDr
 			publishHdrAtomicStateLocked(false, 0u);
 			fHdr10Active = false;
 			fHdrRefWhiteNits = 0u;
+		}
+		IOFree(ctx, sizeof(ModesetCtx));
+	}
+	if (ownDriver) driver->release();
+}
+
+__attribute__((noinline))
+void AMDGarnetPrimaryFramebuffer::refreshAudioAndVrrCapsLocked() {
+	rdna4edidmodes::DetailedTiming curTiming {};
+	const bool haveTiming = rdna4fbprimary::modeForId(fModeTable, fCurrentMode, &curTiming);
+	rdna4dcn::audioRefreshCapabilities(this, fAudioState,
+	                                   fEdidLen ? fEdid : nullptr, fEdidLen, fActiveOutput);
+	rdna4dcn::vrrRefreshCapabilities(this, fVrrState,
+	                                 fEdidLen ? fEdid : nullptr, fEdidLen, fDpcdCaps,
+	                                 haveTiming ? &curTiming : nullptr);
+}
+
+__attribute__((noinline))
+void AMDGarnetPrimaryFramebuffer::syncAudioAndVrrLocked(
+    GarnetDriver *knownDriver,
+    const rdna4edidmodes::DetailedTiming *overrideTiming,
+    const void *existingModesetHw) {
+	if (!fAudioState.gateEnabled && !fVrrState.gateEnabled) return;
+	if (fStopping || __atomic_load_n(&fDpmsOff, __ATOMIC_ACQUIRE) ||
+	    system_display_transitions_blocked() || !fActiveOutput.found) {
+		return;
+	}
+	rdna4edidmodes::DetailedTiming timing {};
+	bool haveTiming = false;
+	if (overrideTiming) {
+		timing = *overrideTiming;
+		haveTiming = true;
+	} else {
+		haveTiming = rdna4fbprimary::modeForId(fModeTable, fCurrentMode, &timing);
+	}
+	const uint64_t pclkHz = haveTiming ? timing.pixelClockHz : 0ULL;
+	const uint8_t dpRate = fActiveLinkRate ? fActiveLinkRate
+	                                       : (fDpcdCaps.valid ? fDpcdCaps.curLinkBwSet : 0x1eu);
+
+	auto runWithHw = [&](const rdna4modeset::Hw &hw, MmioAccess *mmio) {
+		if (fAudioState.gateEnabled && mmio) {
+			const rdna4audio::AudioHw audHw { mmio, cursor_rd_seg2, cursor_wr_seg2, azalia_wr_seg2 };
+			(void)rdna4dcn::audioApply(this, fAudioState, audHw, fActiveOutput, pclkHz, dpRate);
+		}
+		if (fVrrState.gateEnabled && haveTiming) {
+			(void)rdna4dcn::vrrApply(this, fVrrState, hw, fActiveOutput, timing);
+		}
+	};
+
+	if (existingModesetHw) {
+		const auto &hw = *static_cast<const rdna4modeset::Hw *>(existingModesetHw);
+		auto *ctx = static_cast<ModesetCtx *>(hw.cookie);
+		runWithHw(hw, ctx ? &ctx->mmio : nullptr);
+		return;
+	}
+	if (!fPci) return;
+	GarnetDriver *driver = knownDriver ? knownDriver : retain_driver();
+	const bool ownDriver = (knownDriver == nullptr && driver != nullptr);
+	auto *ctx = static_cast<ModesetCtx *>(IOMalloc(sizeof(ModesetCtx)));
+	if (ctx) {
+		bzero(ctx, sizeof(*ctx));
+		if (acquire_mmio(fPci, driver, &ctx->mmio)) {
+			ctx->out = fActiveOutput;
+			rdna4modeset::Hw hw {};
+			hw.cookie = ctx;
+			hw.rdSeg = modeset_rd_seg;
+			hw.wrSeg = modeset_wr_seg;
+			hw.nowUs = aux_now_us;
+			hw.delayUs = aux_delay_us;
+			runWithHw(hw, &ctx->mmio);
+			release_mmio(ctx->mmio);
+		}
+		IOFree(ctx, sizeof(ModesetCtx));
+	}
+	if (ownDriver) driver->release();
+}
+
+__attribute__((noinline))
+void AMDGarnetPrimaryFramebuffer::teardownAudioAndVrrLocked(
+    GarnetDriver *knownDriver, const char *reason, const void *existingModesetHw) {
+	if (!fAudioState.active && !fVrrState.active) return;
+	rdna4edidmodes::DetailedTiming timing {};
+	const uint32_t nominalVTotal = rdna4fbprimary::modeForId(fModeTable, fCurrentMode, &timing)
+	                                   ? static_cast<uint32_t>(timing.vTotal()) : 0u;
+
+	auto runWithHw = [&](const rdna4modeset::Hw &hw, MmioAccess *mmio) {
+		if (fVrrState.active) {
+			rdna4dcn::vrrTeardown(this, fVrrState, hw, fActiveOutput, nominalVTotal, reason);
+		}
+		if (fAudioState.active && mmio) {
+			const rdna4audio::AudioHw audHw { mmio, cursor_rd_seg2, cursor_wr_seg2, azalia_wr_seg2 };
+			rdna4dcn::audioTeardown(this, fAudioState, audHw, fActiveOutput, reason);
+		}
+	};
+
+	if (existingModesetHw) {
+		const auto &hw = *static_cast<const rdna4modeset::Hw *>(existingModesetHw);
+		auto *ctx = static_cast<ModesetCtx *>(hw.cookie);
+		runWithHw(hw, ctx ? &ctx->mmio : nullptr);
+		return;
+	}
+	if (!fPci) {
+		fVrrState.active = false;
+		fAudioState.active = false;
+		return;
+	}
+	GarnetDriver *driver = knownDriver ? knownDriver : retain_driver();
+	const bool ownDriver = (knownDriver == nullptr && driver != nullptr);
+	auto *ctx = static_cast<ModesetCtx *>(IOMalloc(sizeof(ModesetCtx)));
+	if (ctx) {
+		bzero(ctx, sizeof(*ctx));
+		if (acquire_mmio(fPci, driver, &ctx->mmio)) {
+			ctx->out = fActiveOutput;
+			rdna4modeset::Hw hw {};
+			hw.cookie = ctx;
+			hw.rdSeg = modeset_rd_seg;
+			hw.wrSeg = modeset_wr_seg;
+			hw.nowUs = aux_now_us;
+			hw.delayUs = aux_delay_us;
+			runWithHw(hw, &ctx->mmio);
+			release_mmio(ctx->mmio);
+		} else {
+			fVrrState.active = false;
+			fAudioState.active = false;
 		}
 		IOFree(ctx, sizeof(ModesetCtx));
 	}
@@ -1231,6 +1372,7 @@ bool AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(const rdna4edidmodes::
 		const bool pinned = (fUclkFloor != UclkFloor::MayBeLowered) || pinUclkForModesetLocked(driver);
 		disarmFams2Locked(driver, &detHw, rdna4fams2rt::DisarmReason::Modeset, /*pinUclk=*/!pinned);
 	}
+	teardownAudioAndVrrLocked(driver, "modeset", &hw);
 
 	const rdna4modeset::ApplyResult r = rdna4modeset::applyMode(
 	    hw, fActiveOutput, fDpcdCaps, target, fMaxDispClkKhz, fMaxDppClkKhz,
@@ -1246,6 +1388,7 @@ bool AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(const rdna4edidmodes::
 		fActiveDscBppX16 = fActiveDscOn ? r.dscBppX16 : 0u;
 		const IOIndex effDepth = (targetDepth >= 0) ? static_cast<IOIndex>(targetDepth) : fCurrentDepth;
 		syncHdr10SignalingLocked(driver, effDepth, &hw);
+		syncAudioAndVrrLocked(driver, &target, &hw);
 		if (!deferPostModePolicy) {
 			configureDmlFams2AndDetLocked(driver, detHw, &target, fActiveDscOn);
 			updateUclkPolicyLocked(driver, detHw,
@@ -1442,6 +1585,7 @@ bool AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool wantOn, GarnetDriver *kno
 				hw.delayUs = aux_delay_us;
 				hw.auxIo = rdna4aux::Io { &ctx->mmio, aux_mmio_read, aux_mmio_write,
 				                          aux_now_us, aux_delay_us };
+				teardownAudioAndVrrLocked(driver, "dpms-off", &hw);
 				if (kind == rdna4dpms::OutputKind::Dp) {
 					if (fHdr10Active) {
 						publishHdrAtomicStateLocked(false, 0u);
@@ -1552,6 +1696,9 @@ bool AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool wantOn, GarnetDriver *kno
 				if (woke && fActiveOutput.hpd < rdna4hpd::kMaxHpdPins) {
 					const rdna4hpd::Seg2Hw seg2Hw { &ctx->mmio, cursor_rd_seg2, cursor_wr_seg2, nullptr };
 					(void)rdna4hpd::route_hpd_to_host(seg2Hw, fActiveOutput.hpd);
+				}
+				if (woke) {
+					syncAudioAndVrrLocked(driver, nullptr, &hw);
 				}
 				RDNA4LOG("primaryfb: HDMI TMDS DPMS ON (ok=%u pclk=%u enc=%u phy=%u stream=%u ufFree=%u pclkKhz=%u OTG%u DIG%u)",
 				         wake.ok ? 1u : 0u, wake.pixelClockSet ? 1u : 0u,
@@ -2065,6 +2212,9 @@ void AMDGarnetPrimaryFramebuffer::disarmFams2ForFault() {
 }
 
 void AMDGarnetPrimaryFramebuffer::disarmFams2ForSystemTransitionLocked() {
+	if (system_display_transitions_blocked()) {
+		teardownAudioAndVrrLocked(nullptr, "sleep");
+	}
 	if (system_display_transitions_blocked() &&
 	    (fFams2State.fams2Armed || fFams2State.subvpArmed ||
 	     fFams2State.mallTouched || fFams2State.dalsmcArmed)) {
@@ -2228,6 +2378,7 @@ void AMDGarnetPrimaryFramebuffer::optimizeDet0AndUclkLocked(GarnetDriver *driver
 	                       haveTs ? ts.pixelClockHz : 0ull,
 	                       dscEnabled);
 	release_mmio(mmio);
+	syncAudioAndVrrLocked(driver);
 }
 
 void AMDGarnetPrimaryFramebuffer::readProviderEdid(IOService *provider) {
@@ -2359,8 +2510,20 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
 		fHdr10Active = false;
 		fHdrRefWhiteNits = 0u;
 		bzero(fHdrMetaV1Raw, sizeof(fHdrMetaV1Raw));
+		fAudioState = {};
+		fVrrState = {};
+		uint32_t audioArg = 0u;
+		const bool audioPresent = PE_parse_boot_argn("garnet-audio", &audioArg, sizeof(audioArg));
+		fAudioState.gateEnabled = rdna4audio::boot_arg_enabled(audioPresent, audioArg);
+		uint32_t vrrArg = 0u;
+		const bool vrrPresent = PE_parse_boot_argn("garnet-vrr", &vrrArg, sizeof(vrrArg));
+		fVrrState.gateEnabled = rdna4vrr::boot_arg_enabled(vrrPresent, vrrArg);
 		rdna4edidmodes::parseCtaColorCaps(fEdidLen ? fEdid : nullptr, fEdidLen, &fCtaCaps);
 		publishTimingRangeProperty();
+		refreshAudioAndVrrCapsLocked();
+		RDNA4LOG("primaryfb: audio/vrr gates audio=%u vrr=%u range=%s",
+		         fAudioState.gateEnabled ? 1u : 0u, fVrrState.gateEnabled ? 1u : 0u,
+		         fVrrState.rangeText);
 		RDNA4LOG("primaryfb: color policy linkBpcCap=%u activeLinkBpc=%u edidMaxBpc=%u fb30Gate=%u allow30=%u hdrAdv=%u hdr10=%u cta(bt2020=%u eotf=0x%02x smd=0x%02x)",
 		         fLinkBpcCap, fActiveLinkBpc, rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen),
 		         fFb30Gate ? 1u : 0u, allow30Bit() ? 1u : 0u,
@@ -2619,6 +2782,7 @@ void AMDGarnetPrimaryFramebuffer::stop(IOService *provider) {
 		} else {
 			publishHdrAtomicStateLocked(false, 0u);
 		}
+		teardownAudioAndVrrLocked(nullptr, "stop");
 		IOLockUnlock(fDpmsLock);
 	}
 	teardownUclkWatchdog();

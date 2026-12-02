@@ -1,0 +1,47 @@
+// dcn_audio.h: Kernel runtime controller and IORegistry telemetry publisher for
+// DCN 4.01 DP/HDMI display audio (gated behind opt-in boot-arg `garnet-audio=1`).
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "dcn_audio_pure.h"
+
+class IOService;
+
+namespace rdna4dcn {
+
+struct AudioRuntimeState {
+	bool gateEnabled { false };
+	bool active { false };
+	bool azaliaProgrammed { false };
+	uint32_t endpoint { 0u };
+	uint32_t dig { 0u };
+	uint32_t sampleRateHz { 0u };
+	uint32_t acrN { 0u };
+	uint32_t acrCts { 0u };
+	uint32_t dpAudN { 0u };
+	rdna4audio::EdidAudioCaps caps {};
+	rdna4audio::EldPacket eld {};
+	char stateText[96] { "off" };
+};
+
+// Parse EDID audio capabilities, build HDA ELD v2 packet, and refresh IORegistry properties.
+void audioRefreshCapabilities(IOService *fb, AudioRuntimeState &st,
+                              const uint8_t *edid, size_t edidLen,
+                              const rdna4aux::ActiveOutput &out);
+
+// Program DCN 4.01 audio hardware when `garnet-audio=1` is opted in and output supports audio.
+bool audioApply(IOService *fb, AudioRuntimeState &st,
+                const rdna4audio::AudioHw &hw, const rdna4aux::ActiveOutput &out,
+                uint64_t pixelClockHz, uint8_t dpLinkRateCode);
+
+// Cleanly disable DCN 4.01 display audio on modeset, DPMS off, sleep, or driver stop.
+void audioTeardown(IOService *fb, AudioRuntimeState &st,
+                   const rdna4audio::AudioHw &hw, const rdna4aux::ActiveOutput &out,
+                   const char *reason);
+
+// Publish `Garnet,AudioState`, `Garnet,AudioEndpoint`, `Garnet,AudioEld`, and rate capabilities.
+void audioPublishProperties(IOService *fb, const AudioRuntimeState &st);
+
+}  // namespace rdna4dcn
