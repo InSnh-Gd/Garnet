@@ -934,7 +934,15 @@ struct GarnetCoreTestsRunner {
     // MARK: - Test Groups
 
     static func runPCIBarCompatTests() {
-        let exact = makeIOPCIMachO(uuid: PCIBarCompatCheck.expected25G332UUID) { body, rel in
+        let verifiedRecord = PCIBarCompatCheck.verifiedIOPCIFamilyUUIDs[0]
+        let unknownUUID: [UInt8] = [0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xAB, 0xCD]
+        check("PCIBar verifiedIOPCIFamilyUUIDs lookup matches known build and rejects unknown UUID",
+              !PCIBarCompatCheck.verifiedIOPCIFamilyUUIDs.isEmpty
+              && PCIBarCompatCheck.verifiedIOPCIFamilyRecord(forUUID: verifiedRecord.uuid)?.iopciVersion == "726.100.6"
+              && PCIBarCompatCheck.verifiedIOPCIFamilyRecord(forUUID: verifiedRecord.uuid)?.entryHdrOffset == 0x3712E
+              && PCIBarCompatCheck.verifiedIOPCIFamilyRecord(forUUID: unknownUUID) == nil)
+
+        let exact = makeIOPCIMachO(uuid: verifiedRecord.uuid) { body, rel in
             populateValidIOPCIFunc(bytes: &body, textRel: rel, entryHdrOff: 0x3712E)
         }
         let r1 = PCIBarCompatCheck.inspectMachOBytes(exact)
@@ -972,7 +980,7 @@ struct GarnetCoreTestsRunner {
     }
 
     static func runMachOAndPreflightTests(tempRoot: URL) throws {
-        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.expected25G332UUID) { body, rel in
+        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.verifiedIOPCIFamilyUUIDs[0].uuid) { body, rel in
             populateValidIOPCIFunc(bytes: &body, textRel: rel, entryHdrOff: 0x3712E)
         }
         let fix = try buildSyntheticKCsAndPayload(root: tempRoot, iopciData: iopci)
@@ -1358,7 +1366,18 @@ struct GarnetCoreTestsRunner {
         """
         let n44WithIntelIGPU = PreflightChecker.run(env: env, payloadURL: fix.payloadDir)
         check("Preflight allows single RDNA 4 GPU alongside Intel iGPU",
-              n44WithIntelIGPU.overallStatus == .ready && n44WithIntelIGPU.canInstall)
+              n44WithIntelIGPU.overallStatus == .ready
+              && n44WithIntelIGPU.canInstall
+              && n44WithIntelIGPU.barReason.contains("Full-BAR (8/16/32 GiB"))
+
+        // Missing Navi 44 GPU reports generic Navi 44 copy instead of single-SKU label
+        mock.pciGPUsIoreg = "\"vendor-id\" = <86800000>\n\"device-id\" = <80460000>\n\"class-code\" = <00000300>\n\"model\" = \"Intel UHD Graphics 770\""
+        let n44Missing = PreflightChecker.run(env: env, payloadURL: fix.payloadDir)
+        let n44MissingDetail = n44Missing.checks.first(where: { $0.name == "GPU Hardware" })?.detail ?? ""
+        check("Preflight missing Navi 44 detail uses generic Navi 44 wording",
+              n44Missing.overallStatus == .blocked
+              && n44MissingDetail.contains("No Navi 44 GPU (1002:7590) found")
+              && !n44MissingDetail.contains("RX 9060 XT"))
 
         // Navi 48 payload against RX 9070 XT (0x7550) -> ready + GPU WARN + requiresExperimentalNavi48Ack
         mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <50750000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon RX 9070 XT\""
@@ -1817,7 +1836,7 @@ struct GarnetCoreTestsRunner {
         try fm.createDirectory(at: sysRoot, withIntermediateDirectories: true)
 
         // Reuse already-created synthetic payload & kcs by linking or building fresh in subdir
-        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.expected25G332UUID) { body, rel in
+        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.verifiedIOPCIFamilyUUIDs[0].uuid) { body, rel in
             populateValidIOPCIFunc(bytes: &body, textRel: rel, entryHdrOff: 0x3712E)
         }
         let fix = try buildSyntheticKCsAndPayload(root: sysRoot, iopciData: iopci)
@@ -2422,13 +2441,40 @@ struct GarnetCoreTestsRunner {
               && (installedPathState?[GarnetPaths.nativeTranslateNoInprocPath] as? Bool) == true
               && !launchctlBootstrapCalled)
 
-        check("OpenCoreMode displayName uses human-readable labels",
-              OpenCoreMode.full.displayName == "Full-BAR (8/16 GiB)"
-              && OpenCoreMode.modeSmall.displayName == "256 MiB Small-BAR")
+        check("OpenCoreMode and OpenCoreInstallMode displayName use standardized human-readable labels",
+              OpenCoreMode.full.displayName == "Full-BAR (8/16/32 GiB)"
+              && OpenCoreMode.modeSmall.displayName == "256 MiB Small-BAR"
+              && OpenCoreInstallMode.bootkcExperimental.displayName == "Full SIP BootKC Mode (Experimental, 0x00000000)")
+
+        let auxSnippetFull = OpenCoreValidator.sampleConfigSnippet(mode: .full, amfiMode: .anchor, installMode: .auxkc)
+        let auxSnippetSmall = OpenCoreValidator.sampleConfigSnippet(mode: .modeSmall, amfiMode: .legacy, installMode: .auxkc)
+        let bootKCSnippetFull = OpenCoreValidator.sampleConfigSnippet(mode: .full, amfiMode: .anchor, installMode: .bootkcExperimental)
+        let bootKCSnippetSmall = OpenCoreValidator.sampleConfigSnippet(mode: .modeSmall, amfiMode: .legacy, installMode: .bootkcExperimental)
+        check("OpenCoreValidator.sampleConfigSnippet matches AuxKC vs BootKC modes with zero raw backticks",
+              auxSnippetFull.contains("Full-BAR (8/16/32 GiB)")
+              && auxSnippetFull.contains("csr-active-config = <03000000>")
+              && auxSnippetFull.contains("NEVER put Garnet.kext or GarnetAccel.kext inside EFI/OC/Kexts/")
+              && !auxSnippetFull.contains("<00000000>")
+              && !auxSnippetFull.contains("`")
+              && auxSnippetSmall.contains("csr-active-config = <03000000>")
+              && !auxSnippetSmall.contains("<00000000>")
+              && !auxSnippetSmall.contains("`")
+              && bootKCSnippetFull.contains("Full-BAR (8/16/32 GiB)")
+              && bootKCSnippetFull.contains("csr-active-config = <00000000>")
+              && bootKCSnippetFull.contains("GarnetBootKCLateBind=true")
+              && bootKCSnippetFull.contains("EFI/OC/Kexts/")
+              && !bootKCSnippetFull.contains("<03000000>")
+              && !bootKCSnippetFull.contains("NEVER put Garnet.kext")
+              && !bootKCSnippetFull.contains("`")
+              && bootKCSnippetSmall.contains("csr-active-config = <00000000>")
+              && bootKCSnippetSmall.contains("GarnetBootKCLateBind=true")
+              && !bootKCSnippetSmall.contains("<03000000>")
+              && !bootKCSnippetSmall.contains("`"))
 
         let killText = OpenCoreValidator.emergencyKillSwitchesText()
-        check("OpenCoreValidator documents all interrupt, display, recovery, and power kill-switches",
-              killText.contains("garnet-irq-wait=0")
+        check("OpenCoreValidator documents all interrupt, display, recovery, and power kill-switches with zero raw backticks",
+              !killText.contains("`")
+              && killText.contains("garnet-irq-wait=0")
               && killText.contains("garnet-vbl-irq=0")
               && killText.contains("garnet-dpms=0")
               && killText.contains("garnet-gfx-cg=0")
@@ -2450,6 +2496,9 @@ struct GarnetCoreTestsRunner {
               && killText.contains("garnet-fb30=")
               && killText.contains("garnet-hdradv=")
               && killText.contains("garnet-hdr10=")
+              && killText.contains("garnet-audio=1")
+              && killText.contains("garnet-vrr=1")
+              && killText.contains("garnet-hdmi-frl=1")
               && killText.contains("garnet-watchdog=0")
               && killText.contains("garnetctl watchdog reset")
               && killText.contains("config.plist.garnet-pre-garnet"))
@@ -3342,7 +3391,7 @@ struct GarnetCoreTestsRunner {
         // 3. SystemDiskInstaller.rebuildAuxKC: dry-run, real rebuild, layout-mismatch refusal, symlink refusal, rollback
         let rebuildRoot = tempRoot.appendingPathComponent("rebuild-aux-sysroot")
         try fm.createDirectory(at: rebuildRoot, withIntermediateDirectories: true)
-        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.expected25G332UUID) { body, rel in
+        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.verifiedIOPCIFamilyUUIDs[0].uuid) { body, rel in
             populateValidIOPCIFunc(bytes: &body, textRel: rel, entryHdrOff: 0x3712E)
         }
         let fix = try buildSyntheticKCsAndPayload(root: rebuildRoot, iopciData: iopci)
@@ -3582,7 +3631,7 @@ struct GarnetCoreTestsRunner {
         // 4. Data-volume BootKC install succeeds under Full SIP 0x00000000, stages firmware, and NEVER runs kmutil create
         let sysRoot = root.appendingPathComponent("sysroot-fullsip")
         try fm.createDirectory(at: sysRoot, withIntermediateDirectories: true)
-        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.expected25G332UUID) { body, rel in
+        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.verifiedIOPCIFamilyUUIDs[0].uuid) { body, rel in
             populateValidIOPCIFunc(bytes: &body, textRel: rel, entryHdrOff: 0x3712E)
         }
         let fix = try buildSyntheticKCsAndPayload(root: sysRoot, iopciData: iopci)

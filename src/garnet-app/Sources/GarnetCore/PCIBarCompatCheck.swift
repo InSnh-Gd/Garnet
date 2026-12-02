@@ -22,12 +22,53 @@ public struct PCIBarCompatResult: Codable, Equatable, Sendable {
     }
 }
 
+public struct VerifiedIOPCIFamilyCallSite: Equatable, Sendable {
+    public let site: Int
+    public let expectedHdr: UInt64
+
+    public init(site: Int, expectedHdr: UInt64) {
+        self.site = site
+        self.expectedHdr = expectedHdr
+    }
+}
+
+public struct VerifiedIOPCIFamilyRecord: Equatable, Sendable {
+    public let iopciVersion: String
+    public let uuid: [UInt8]
+    public let entryHdrOffset: UInt64
+    public let callSites: [VerifiedIOPCIFamilyCallSite]
+
+    public init(iopciVersion: String, uuid: [UInt8], entryHdrOffset: UInt64, callSites: [VerifiedIOPCIFamilyCallSite]) {
+        self.iopciVersion = iopciVersion
+        self.uuid = uuid
+        self.entryHdrOffset = entryHdrOffset
+        self.callSites = callSites
+    }
+}
+
 public enum PCIBarCompatCheck {
-    // Verified 25G332 IOPCIFamily UUID and signatures matching src/garnet-pci-compat/src/pci_bar_compat_pure.h
-    public static let expected25G332UUID: [UInt8] = [
-        0x22, 0x77, 0x71, 0xC6, 0xAD, 0xC2, 0x30, 0xC7,
-        0x84, 0x08, 0x26, 0x3F, 0x72, 0x3C, 0xF8, 0x1C
+    // Verified IOPCIFamily build UUIDs and signatures matching src/garnet-pci-compat/src/pci_bar_compat_pure.h
+    public static let verifiedIOPCIFamilyUUIDs: [VerifiedIOPCIFamilyRecord] = [
+        VerifiedIOPCIFamilyRecord(
+            iopciVersion: "726.100.6",
+            uuid: [
+                0x22, 0x77, 0x71, 0xC6, 0xAD, 0xC2, 0x30, 0xC7,
+                0x84, 0x08, 0x26, 0x3F, 0x72, 0x3C, 0xF8, 0x1C
+            ],
+            entryHdrOffset: 0x3712E,
+            callSites: [
+                VerifiedIOPCIFamilyCallSite(site: 0x24, expectedHdr: 0x306D8),
+                VerifiedIOPCIFamilyCallSite(site: 0x46, expectedHdr: 0x32AE6),
+                VerifiedIOPCIFamilyCallSite(site: 0x124, expectedHdr: 0x2F9E0),
+                VerifiedIOPCIFamilyCallSite(site: 0x13C, expectedHdr: 0x32B6A),
+                VerifiedIOPCIFamilyCallSite(site: 0x3E3, expectedHdr: 0x3EEBF),
+            ]
+        )
     ]
+
+    public static func verifiedIOPCIFamilyRecord(forUUID uuid: [UInt8]) -> VerifiedIOPCIFamilyRecord? {
+        verifiedIOPCIFamilyUUIDs.first(where: { $0.uuid == uuid })
+    }
 
     private static let prologueSig: [UInt8] = [
         0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56,
@@ -65,14 +106,7 @@ public enum PCIBarCompatCheck {
     private static let minProbeFuncLen = 0x41A
     private static let site1RelOffset = 0x2B2
     private static let site2RelOffset = 0x3B7
-    private static let expectedEntryHdrOff: UInt64 = 0x3712E
-    private static let callSites: [(site: Int, expectedHdr: UInt64)] = [
-        (0x24, 0x306D8),
-        (0x46, 0x32AE6),
-        (0x124, 0x2F9E0),
-        (0x13C, 0x32B6A),
-        (0x3E3, 0x3EEBF),
-    ]
+    private static let structuralCallSiteOffsets: [Int] = [0x24, 0x46, 0x124, 0x13C, 0x3E3]
 
     public static func formatUUID(_ bytes: [UInt8]) -> String {
         guard bytes.count == 16 else { return "00000000-0000-0000-0000-000000000000" }
@@ -225,11 +259,11 @@ public enum PCIBarCompatCheck {
         let entryHex = String(format: "%#llx", entryHdrOff)
         let textLen = UInt64(bytes.count)
 
-        if uuid == expected25G332UUID {
-            if entryHdrOff != expectedEntryHdrOff {
+        if let verified = verifiedIOPCIFamilyRecord(forUUID: uuid) {
+            if entryHdrOff != verified.entryHdrOffset {
                 return PCIBarCompatResult(compatible: false, mode: .none, status: "pattern-offset-mismatch", iopciFamilyUUID: uuidStr, entryHdrOffsetHex: entryHex)
             }
-            for spec in callSites {
+            for spec in verified.callSites {
                 guard let dstHdr = decodeE8CallHdrOff(bytes: bytes, entryTextOff: entryTextOff, site: spec.site, textHdrRel: textHdrRel),
                       dstHdr >= textHdrRel && dstHdr < textHdrRel + textLen && dstHdr == spec.expectedHdr else {
                     return PCIBarCompatResult(compatible: false, mode: .none, status: "helper-call-mismatch", iopciFamilyUUID: uuidStr, entryHdrOffsetHex: entryHex)
@@ -252,8 +286,8 @@ public enum PCIBarCompatCheck {
         }
 
         var targets: [UInt64] = []
-        for spec in callSites {
-            guard let dstHdr = decodeE8CallHdrOff(bytes: bytes, entryTextOff: entryTextOff, site: spec.site, textHdrRel: textHdrRel),
+        for site in structuralCallSiteOffsets {
+            guard let dstHdr = decodeE8CallHdrOff(bytes: bytes, entryTextOff: entryTextOff, site: site, textHdrRel: textHdrRel),
                   dstHdr >= textHdrRel,
                   dstHdr <= textHdrRel + textLen - UInt64(helperPrologue4.count),
                   !(dstHdr >= entryHdrOff && dstHdr < entryHdrOff + UInt64(minProbeFuncLen)),

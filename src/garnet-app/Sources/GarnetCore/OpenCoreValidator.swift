@@ -6,7 +6,7 @@ public enum OpenCoreMode: String, Codable, CaseIterable, Sendable {
 
     public var displayName: String {
         switch self {
-        case .full: return "Full-BAR (8/16 GiB)"
+        case .full: return "Full-BAR (8/16/32 GiB)"
         case .modeSmall: return "256 MiB Small-BAR"
         }
     }
@@ -31,7 +31,7 @@ public enum OpenCoreInstallMode: String, Codable, CaseIterable, Sendable {
     public var displayName: String {
         switch self {
         case .auxkc: return "AuxKC (Default, SIP 0x0003)"
-        case .bootkcExperimental: return "Full SIP BootKC (Experimental, 0x0000)"
+        case .bootkcExperimental: return "Full SIP BootKC Mode (Experimental, 0x00000000)"
         }
     }
 }
@@ -233,7 +233,7 @@ public enum OpenCoreValidator {
 
         return AMFIModeRecommendation(
             mode: .legacy,
-            reason: "Lilu.kext (or AMFIAnchor.kext) not found in the selected EFI/OC/Kexts/; using Legacy (amfi=0x80) fallback. Place Lilu.kext in EFI/OC/Kexts/ to unlock AMFIAnchor."
+            reason: "Lilu.kext (or AMFIAnchor.kext) not found in the selected EFI/OC/Kexts/; using Legacy (amfi=0x80) fallback. Place Lilu.kext in EFI/OC/Kexts/ to enable AMFIAnchor."
         )
     }
 
@@ -647,7 +647,7 @@ public enum OpenCoreValidator {
                     findings.append(OpenCoreFinding(
                         severity: .pass,
                         keyPath: "Kernel.Add[GarnetPCIBarCompat.kext]",
-                        message: "GarnetPCIBarCompat.kext present and enabled for Full-BAR (8/16 GiB)"
+                        message: "GarnetPCIBarCompat.kext present and enabled for Full-BAR (8/16/32 GiB)"
                     ))
                 } else {
                     findings.append(OpenCoreFinding(
@@ -660,7 +660,7 @@ public enum OpenCoreValidator {
                 findings.append(OpenCoreFinding(
                     severity: .error,
                     keyPath: "Kernel.Add[GarnetPCIBarCompat.kext]",
-                    message: "Full-BAR (8/16 GiB) mode requires GarnetPCIBarCompat.kext in EFI/OC/Kexts/ and Enabled = true"
+                    message: "Full-BAR (8/16/32 GiB) mode requires GarnetPCIBarCompat.kext in EFI/OC/Kexts/ and Enabled = true"
                 ))
             }
         case .modeSmall:
@@ -974,10 +974,10 @@ public enum OpenCoreValidator {
                 findings.append(OpenCoreFinding(severity: .pass, keyPath: "NVRAM.boot-args[garnet-full-bar]", message: "Full-BAR defaults ON without garnet-full-bar boot-arg"))
             }
             if argSet.contains("npci=0x2000") || argSet.contains("npci=0x3000") {
-                findings.append(OpenCoreFinding(severity: .error, keyPath: "NVRAM.boot-args[npci]", message: "Remove npci=0x2000/0x3000 in Full-BAR (8/16 GiB) mode (forces PCI resources below 4 GiB)"))
+                findings.append(OpenCoreFinding(severity: .error, keyPath: "NVRAM.boot-args[npci]", message: "Remove npci=0x2000/0x3000 in Full-BAR (8/16/32 GiB) mode (forces PCI resources below 4 GiB)"))
             }
             if argSet.contains("garnet-rebar-compat=0") {
-                findings.append(OpenCoreFinding(severity: .error, keyPath: "NVRAM.boot-args[garnet-rebar-compat]", message: "Remove kill-switch garnet-rebar-compat=0 for normal Full-BAR (8/16 GiB) operation"))
+                findings.append(OpenCoreFinding(severity: .error, keyPath: "NVRAM.boot-args[garnet-rebar-compat]", message: "Remove kill-switch garnet-rebar-compat=0 for normal Full-BAR (8/16/32 GiB) operation"))
             }
         case .modeSmall:
             if argSet.contains("garnet-full-bar=1") {
@@ -1211,7 +1211,7 @@ public enum OpenCoreValidator {
         }
 
         if mode == .full && payloadURL == nil {
-            throw OpenCoreConfigureError.failed("Full-BAR (8/16 GiB) mode requires a valid payload to copy GarnetPCIBarCompat.kext")
+            throw OpenCoreConfigureError.failed("Full-BAR (8/16/32 GiB) mode requires a valid payload to copy GarnetPCIBarCompat.kext")
         }
         if installMode == .bootkcExperimental && payloadURL == nil {
             throw OpenCoreConfigureError.failed("Full SIP BootKC experimental mode requires a valid payload containing late-binding Garnet.kext and GarnetAccel.kext")
@@ -1598,7 +1598,7 @@ public enum OpenCoreValidator {
             kernelAdd.append([
                 "Arch": "x86_64",
                 "BundlePath": "GarnetPCIBarCompat.kext",
-                "Comment": "Garnet Full-BAR (8/16 GiB) compatibility",
+                "Comment": "Garnet Full-BAR (8/16/32 GiB) compatibility",
                 "Enabled": true,
                 "ExecutablePath": "Contents/MacOS/GarnetPCIBarCompat",
                 "MaxKernel": "",
@@ -1758,6 +1758,7 @@ public enum OpenCoreValidator {
                 "garnet-vbl-irq=", "garnet-gfx-cg=", "garnet-det0=", "garnet-dcc=", "garnet-async-compute=",
                 "garnet-hwcursor=", "garnet-hugepage=", "garnet-pdb0=", "garnet-syssleep=", "garnet-row120=",
                 "garnet-pat-wc=", "garnet-linkbpc=", "garnet-fb30=", "garnet-hdradv=", "garnet-hdr10=",
+                "garnet-audio=", "garnet-vrr=", "garnet-hdmi-frl=",
                 "garnet-bootkc=",
                 dualDisplayBootArgPrefix,
                 "rdna4-", "rdna4bringup", "navi48-", "navi48bringup"
@@ -1875,7 +1876,11 @@ public enum OpenCoreValidator {
         return kept.joined(separator: " ")
     }
 
-    public static func sampleConfigSnippet(mode: OpenCoreMode, amfiMode: OpenCoreAMFIMode = .legacy) -> String {
+    public static func sampleConfigSnippet(
+        mode: OpenCoreMode,
+        amfiMode: OpenCoreAMFIMode = .legacy,
+        installMode: OpenCoreInstallMode = .auxkc
+    ) -> String {
         let amfiArg = (amfiMode == .legacy) ? " amfi=0x80" : ""
         let anchorNote: String
         if amfiMode == .anchor {
@@ -1889,38 +1894,53 @@ public enum OpenCoreValidator {
             anchorNote = "   - Legacy AMFI mode: uses amfi=0x80 in boot-args (no Lilu/AMFIAnchor required)."
         }
 
+        let kextPlacementStep: String
+        let csrLineFull: String
+        let csrLineSmall: String
+        switch installMode {
+        case .bootkcExperimental:
+            kextPlacementStep = "Copy verified late-binding Garnet.kext and GarnetAccel.kext (GarnetBootKCLateBind=true) to EFI/OC/Kexts/ and Enable in Kernel -> Add in order: Garnet.kext -> GarnetAccel.kext (zero AuxKC)."
+            csrLineFull = "csr-active-config = <00000000>  (0x0000, Full SIP ON, SSV sealed)"
+            csrLineSmall = "csr-active-config = <00000000>  (0x0000, Full SIP ON, SSV sealed)"
+        case .auxkc:
+            kextPlacementStep = "NEVER put Garnet.kext or GarnetAccel.kext inside EFI/OC/Kexts/."
+            csrLineFull = "csr-active-config = <03000000>  (0x0003, SSV sealed)"
+            csrLineSmall = "csr-active-config = <03000000>  (0x0003, SSV sealed, or bitwise-OR 0x0003 with existing SIP bits)"
+        }
+
         switch mode {
         case .full:
             return """
-            # Full-BAR (8/16 GiB) OpenCore Checklist [\(amfiMode.displayName)]
-            1. Copy `GarnetPCIBarCompat.kext` to `EFI/OC/Kexts/` and add & Enable in `Kernel -> Add`
+            # Full-BAR (8/16/32 GiB) OpenCore Checklist [\(amfiMode.displayName) | \(installMode.displayName)]
+            1. Copy GarnetPCIBarCompat.kext to EFI/OC/Kexts/ and add & Enable in Kernel -> Add
                (Place AFTER Lilu/WEG/VirtualSMC; set MaxKernel="" MinKernel="25.0.0").
             \(anchorNote)
-            2. NEVER put Garnet.kext or GarnetAccel.kext inside `EFI/OC/Kexts/`.
-            3. Optional Recovery Tool: copy `GarnetRecover.efi` to `EFI/OC/Tools/` and enable in `Misc -> Tools` (`FullNvramAccess = true`, `RealPath = true`, `TextMode = true`).
-            4. `Booter -> Quirks -> ResizeAppleGpuBars` = -1
-               `UEFI -> Quirks -> ResizeGpuBars` = -1
-               `Kernel -> Quirks -> IncreasePciBarSize` = False
-            5. `NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`:
-               csr-active-config = <03000000>  (0x0003, SSV sealed)
+            2. \(kextPlacementStep)
+            3. Optional Recovery Tool: copy GarnetRecover.efi to EFI/OC/Tools/ and enable in Misc -> Tools (FullNvramAccess = true, RealPath = true, TextMode = true).
+            4. Booter -> Quirks -> ResizeAppleGpuBars = -1
+               UEFI -> Quirks -> ResizeGpuBars = -1
+               Kernel -> Quirks -> IncreasePciBarSize = False
+            5. NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82:
+               \(csrLineFull)
                boot-args = -v keepsyms=1\(amfiArg)
                (No Garnet boot-args required; DO NOT include npci=0x2000 or -radvesa)
-            6. `NVRAM -> Delete -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`: add `boot-args` and `csr-active-config`.
+            6. NVRAM -> Delete -> 7C436110-AB2A-4BBB-A880-FE41995C9F82: add boot-args and csr-active-config.
             """
         case .modeSmall:
             return """
-            # 256 MiB Small-BAR OpenCore Checklist [\(amfiMode.displayName)]
-            1. Remove or Disable `GarnetPCIBarCompat.kext` in `Kernel -> Add`.
+            # 256 MiB Small-BAR OpenCore Checklist [\(amfiMode.displayName) | \(installMode.displayName)]
+            1. Remove or Disable GarnetPCIBarCompat.kext in Kernel -> Add.
             \(anchorNote)
-            2. Optional Recovery Tool: copy `GarnetRecover.efi` to `EFI/OC/Tools/` and enable in `Misc -> Tools` (`FullNvramAccess = true`, `RealPath = true`, `TextMode = true`).
-            3. `Booter -> Quirks -> ResizeAppleGpuBars` = 0
-               `UEFI -> Quirks -> ResizeGpuBars` = -1 (leave untouched to preserve Windows/Linux ReBAR)
-               `Kernel -> Quirks -> IncreasePciBarSize` = False
-            4. `NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`:
-               csr-active-config = <03000000>  (0x0003, SSV sealed, or bitwise-OR 0x0003 with existing SIP bits)
+            2. \(kextPlacementStep)
+            3. Optional Recovery Tool: copy GarnetRecover.efi to EFI/OC/Tools/ and enable in Misc -> Tools (FullNvramAccess = true, RealPath = true, TextMode = true).
+            4. Booter -> Quirks -> ResizeAppleGpuBars = 0
+               UEFI -> Quirks -> ResizeGpuBars = -1 (leave untouched to preserve Windows/Linux ReBAR)
+               Kernel -> Quirks -> IncreasePciBarSize = False
+            5. NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82:
+               \(csrLineSmall)
                boot-args = -v keepsyms=1\(amfiArg)
                (No Garnet boot-args required; DO NOT include garnet-full-bar=1 or -radvesa; only add npci=0x2000 if BIOS Above 4G Decoding is unavailable)
-            5. `NVRAM -> Delete -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`: add `boot-args` and `csr-active-config`.
+            6. NVRAM -> Delete -> 7C436110-AB2A-4BBB-A880-FE41995C9F82: add boot-args and csr-active-config.
             """
         }
     }
@@ -1928,51 +1948,54 @@ public enum OpenCoreValidator {
     public static func emergencyKillSwitchesText() -> String {
         """
         Emergency OpenCore Recovery & boot-arg Kill-Switches:
-          - OpenCore Picker -> `Garnet: Safe Boot & Recovery` (`GarnetRecover.efi`):
-              [1] Safe Boot Once (`garnet=0 garnet-aux=0`, keeps driver & Full-BAR compat active, zero ESP writes)
+          - OpenCore Picker -> Garnet: Safe Boot & Recovery (GarnetRecover.efi):
+              [1] Safe Boot Once (garnet=0 garnet-aux=0, keeps driver & Full-BAR compat active, zero ESP writes)
               [2] Safe Boot & Uninstall Garnet: on the exact booted ESP, restore the validated
-                  `config.plist.garnet-pre-garnet` baseline after saving the current file as
-                  `config.plist.garnet-before-recover`; then uninstall system-disk files on the next
-                  macOS boot. No valid baseline -> zero ESP writes and use `garnetctl restore-oc --strip-only`.
+                  config.plist.garnet-pre-garnet baseline after saving the current file as
+                  config.plist.garnet-before-recover; then uninstall system-disk files on the next
+                  macOS boot. No valid baseline -> zero ESP writes and use garnetctl restore-oc --strip-only.
           - Automatic boot watchdog: two consecutive incomplete boots auto-park Garnet on the third boot
-            (safe EFI/VESA desktop, zero GPU bring-up). Reset with `sudo garnetctl watchdog reset` or the
-            parked banner in Garnet.app; reboot once afterward. `garnet-watchdog=0` bypasses the watchdog.
-          - `garnet=0`              Disables Garnet.kext primary driver & GPU init completely (boots on VESA/fallback display).
-          - `garnet-aux=0`          Disables GarnetAccel.kext / GarnetFramebuffer while keeping bringup diagnostics accessible.
-          - `garnet-rebar-compat=0` Disables GarnetPCIBarCompat.kext Full-BAR hook without removing it from EFI/OC/Kexts/.
-          - `garnet-watchdog=0`     Bypasses boot-failure counting and auto-park (developer/CI escape hatch).
-          - `garnet-apps-allowlist=1` Restricts desktop app Metal access to the strict allow-list (7 desktop defaults seeded).
-          - `garnet-apps=0`         Restricts Metal acceleration to WindowServer only.
-          - `garnet-irq-wait=0`     Reverts kernel fence waits to legacy polling without disabling MSI interrupts.
-          - `garnet-vbl-irq=0`      Reverts primary framebuffer VBLANK delivery to software timer without disabling MSI.
-          - `garnet-dpms=0`         Disables hardware DisplayPort DPMS sleep/wake stream blanking and PHY power-down.
-          - `garnet-gfx-cg=0`       Disables GFX12 CGCG/CGLS/MGCG/FGCG clock gating (leaves hardware reset defaults).
-          - `garnet-det0=0`         Disables single-pipe DCN41 DET0 CRB expansion (keeps UEFI 192 KiB DET0).
-          - `garnet-uclk-pin=1`     Forces GDDR6 UCLK pinned at top DPM clock (disables DET0-guarded UCLK unpinning).
-          - `garnet-webkitgpu=0`    Disables Garnet.kext's version-independent _mac_file_check_mmap Safari WebKit.GPU hook.
-          - `garnet-hpd-recover=0`  Disables automatic DCN 4.0.1 DisplayPort HPD & link-loss recovery retraining.
-          - `garnet-idle-dpm=0`     Disables activity-driven SMU GFXCLK idle governor (keeps SMUPowerState::Auto).
-          - `garnet-gfxoff=0`       Disables SMU GFXOFF power-gating and keeps the graphics core awake.
-          - `garnet-vcn=0`         Skips VCN initialization while keeping the graphics driver enabled.
-          - `garnet-vcn-dpg=0`     Uses static power gating when VCN is enabled. Use this to diagnose dynamic power gating.
-          - `garnet-vt=0`          Disables kernel VideoToolbox VCN routing (default ON).
-          - `garnet-gva=1` / `=0`  Opt-in AppleGVA IORegistry advertisement for GarnetVADriver.bundle (default OFF; `=0` disables).
-          - `garnet-cold-post=1`   Enables cold VBIOS POST when firmware did not initialize the GPU (default OFF).
-          - `garnet-pcie-atomic=0` Disables PCIe AtomicOps requester enablement on root ports and GPU endpoint.
-          - `garnet-synth-modes=0` Disables synthetic scaled display modes (keeps raw EDID/GOP modes only).
-          - `garnet-dcc=0`         Disables GFX12 PTE.DCC VRAM delta color compression.
-          - `garnet-async-compute=0` Disables dedicated MEC async compute ring (`ctx.kcq`).
-          - `garnet-dmcub-fw=0`     Keeps the VBIOS display firmware and skips the experimental DAL firmware preflight.
-          - `garnet-fams2=0`        Keeps firmware-assisted display memory-clock switching off.
-          - `garnet-mall=0`         Keeps SubVP and static-screen display caching off.
-          - `garnet-s3=1` / `=0`    Opt-in ACPI S3 deep sleep (default OFF; `=0` or removing restores the default sleep veto).
-          - `garnet-runpm=1` / `=0` Opt-in runtime PCIe D3hot BAMACO/BACO for headless/secondary GPUs (default OFF; `=0` disables).
-          - `garnet-pat-wc=1` / `=0` Opt-in all-core x86_64 IA32_PAT PA6=WC write-combining (default OFF; `=0` disables).
-          - `garnet-linkbpc=<8|10>` Overrides DisplayPort link color depth in bits per channel (`0` = auto).
-          - `garnet-fb30=<0|1>`     Controls 10-bit RGB30 framebuffer mode (`=0` forces 8-bit).
-          - `garnet-hdradv=<0|1>`   Controls HDR capability advertisement (`=0` disables HDR advertisement).
-          - `garnet-hdr10=<0|1>`    Controls HDR10 ST2084/BT.2020 signaling (`=0` disables HDR10 output).
-          - `garnet-dual-display=1` / `=0` Experimental automatic DP + HDMI simultaneous dual display (default OFF; `=0` or removing reverts cleanly; primary DP stays isolated if HDMI is absent or unsupported).
+            (safe EFI/VESA desktop, zero GPU bring-up). Reset with sudo garnetctl watchdog reset or the
+            parked banner in Garnet.app; reboot once afterward. garnet-watchdog=0 bypasses the watchdog.
+          - garnet=0              Disables Garnet.kext primary driver & GPU init completely (boots on VESA/fallback display).
+          - garnet-aux=0          Disables GarnetAccel.kext / GarnetFramebuffer while keeping bringup diagnostics accessible.
+          - garnet-rebar-compat=0 Disables GarnetPCIBarCompat.kext Full-BAR hook without removing it from EFI/OC/Kexts/.
+          - garnet-watchdog=0     Bypasses boot-failure counting and auto-park (developer/CI escape hatch).
+          - garnet-apps-allowlist=1 Restricts desktop app Metal access to the strict allow-list (7 desktop defaults seeded).
+          - garnet-apps=0         Restricts Metal acceleration to WindowServer only.
+          - garnet-irq-wait=0     Reverts kernel fence waits to legacy polling without disabling MSI interrupts.
+          - garnet-vbl-irq=0      Reverts primary framebuffer VBLANK delivery to software timer without disabling MSI.
+          - garnet-dpms=0         Disables hardware DisplayPort DPMS sleep/wake stream blanking and PHY power-down.
+          - garnet-gfx-cg=0       Disables GFX12 CGCG/CGLS/MGCG/FGCG clock gating (leaves hardware reset defaults).
+          - garnet-det0=0         Disables single-pipe DCN41 DET0 CRB expansion (keeps UEFI 192 KiB DET0).
+          - garnet-uclk-pin=1     Forces GDDR6 UCLK pinned at top DPM clock (disables DET0-guarded UCLK unpinning).
+          - garnet-webkitgpu=0    Disables Garnet.kext's version-independent _mac_file_check_mmap Safari WebKit.GPU hook.
+          - garnet-hpd-recover=0  Disables automatic DCN 4.0.1 DisplayPort HPD & link-loss recovery retraining.
+          - garnet-idle-dpm=0     Disables activity-driven SMU GFXCLK idle governor (keeps SMUPowerState::Auto).
+          - garnet-gfxoff=0       Disables SMU GFXOFF power-gating and keeps the graphics core awake.
+          - garnet-vcn=0          Skips VCN initialization while keeping the graphics driver enabled.
+          - garnet-vcn-dpg=0      Uses static power gating when VCN is enabled. Use this to diagnose dynamic power gating.
+          - garnet-vt=0           Disables kernel VideoToolbox VCN routing (default ON).
+          - garnet-gva=1 / =0     Opt-in AppleGVA IORegistry advertisement for GarnetVADriver.bundle (default OFF; =0 disables).
+          - garnet-cold-post=1    Enables cold VBIOS POST when firmware did not initialize the GPU (default OFF).
+          - garnet-pcie-atomic=0  Disables PCIe AtomicOps requester enablement on root ports and GPU endpoint.
+          - garnet-synth-modes=0  Disables synthetic scaled display modes (keeps raw EDID/GOP modes only).
+          - garnet-dcc=0          Disables GFX12 PTE.DCC VRAM delta color compression.
+          - garnet-async-compute=0 Disables dedicated MEC async compute ring (ctx.kcq).
+          - garnet-dmcub-fw=0     Keeps the VBIOS display firmware and skips the experimental DAL firmware preflight.
+          - garnet-fams2=0        Keeps firmware-assisted display memory-clock switching off.
+          - garnet-mall=0         Keeps SubVP and static-screen display caching off.
+          - garnet-s3=1 / =0      Opt-in ACPI S3 deep sleep (default OFF; =0 or removing restores the default sleep veto).
+          - garnet-runpm=1 / =0   Opt-in runtime PCIe D3hot BAMACO/BACO for headless/secondary GPUs (default OFF; =0 disables).
+          - garnet-pat-wc=1 / =0  Opt-in all-core x86_64 IA32_PAT PA6=WC write-combining (default OFF; =0 disables).
+          - garnet-linkbpc=<8|10> Overrides DisplayPort link color depth in bits per channel (0 = auto).
+          - garnet-fb30=<0|1>     Controls 10-bit RGB30 framebuffer mode (=0 forces 8-bit).
+          - garnet-hdradv=<0|1>   Controls HDR capability advertisement (=0 disables HDR advertisement).
+          - garnet-hdr10=<0|1>    Controls HDR10 ST2084/BT.2020 signaling (=0 disables HDR10 output).
+          - garnet-audio=1 / =0   Opt-in DCN 4.0.1 DisplayPort/HDMI display audio output (default OFF; =0 disables).
+          - garnet-vrr=1 / =0     Opt-in DCN 4.0.1 Variable Refresh Rate / FreeSync (default OFF; =0 disables).
+          - garnet-hdmi-frl=1 / =0 Opt-in HDMI 2.1 Fixed Rate Link modeset (default OFF; =0 disables).
+          - garnet-dual-display=1 / =0 Experimental automatic DP + HDMI simultaneous dual display (default OFF; =0 or removing reverts cleanly; primary DP stays isolated if HDMI is absent or unsupported).
         """
     }
 }

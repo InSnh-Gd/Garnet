@@ -135,7 +135,7 @@ public enum PreflightChecker {
             } else {
                 gpuOk = false
                 gpuLevel = "ERROR"
-                gpuDetail = "No AMD Radeon RX 9060 XT (1002:7590) found (detected: \(detectedStr))"
+                gpuDetail = "No Navi 44 GPU (1002:7590) found (detected: \(detectedStr))"
             }
         case "navi48":
             if hasNavi48Kicker {
@@ -201,7 +201,7 @@ public enum PreflightChecker {
             ))
         }
 
-        // IOPCIFamily compatibility + PFM64 check -> Full-BAR (8/16 GiB) vs 256 MiB Small-BAR recommendation
+        // IOPCIFamily compatibility + PFM64 check -> Full-BAR (8/16/32 GiB) vs 256 MiB Small-BAR recommendation
         let bootKCFile = env.url(forSystemPath: env.bootKCPath).path
         let compat = PCIBarCompatCheck.checkBootKC(path: bootKCFile)
         checks.append(PreflightCheckItem(
@@ -222,7 +222,7 @@ public enum PreflightChecker {
         let barReason: String
         if compat.compatible && !pfm64Insufficient {
             barRec = .fullBar
-            barReason = "Recommended default: Full-BAR (8/16 GiB; IOPCIFamily verified via \(compat.mode.rawValue)); confirm BIOS Above 4G Decoding & Re-Size BAR are Enabled."
+            barReason = "Recommended default: Full-BAR (8/16/32 GiB; IOPCIFamily verified via \(compat.mode.rawValue)); confirm BIOS Above 4G Decoding & Re-Size BAR are Enabled."
         } else {
             barRec = .small256M
             if pfm64Insufficient {
