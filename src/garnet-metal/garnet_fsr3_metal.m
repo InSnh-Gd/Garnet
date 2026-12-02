@@ -1,6 +1,7 @@
 #include "garnet_metal_internal.h"
 #include "garnet_fsr3_metal.h"
 #include "../garnet-fx/garnet_fx_loader.h"
+#include "../garnet-fx/garnet_mlfg.h"
 
 typedef struct { const char *path; const char *sha; } GarnetFSR3Module;
 #include "garnet_fsr3_manifest.inc"
@@ -131,18 +132,14 @@ static uint64_t garnet_fsr4_host_features(const rdna4dc_matrix_caps *matrix) {
 
 static garnet_fx_vk_host_t garnet_fsr4_host;
 
-static const garnet_fx_provider_t *garnet_fsr4_provider(void) {
-    const rdna4g_metalfx_mode mode = rdna4g_metalfx_route(
-        rdna4_is_ws(), getenv("GARNET_METALFX_BACKEND"), getenv("GARNET_METALFX_FRAMEGEN"));
-    if (mode != RDNA4G_METALFX_AUTO && mode != RDNA4G_METALFX_FSR4) return NULL;
-    const char *path = getenv("GARNET_FSR4_PROVIDER_PATH");
-    if (!path || !path[0] || !rdna4_radv_open(NULL)) return NULL;
+static BOOL garnet_fx_ensure_vk_host(const rdna4dc_matrix_caps **matrixOut) {
+    if (!rdna4_radv_open(NULL)) return NO;
     const rdna4dc_matrix_caps *matrix = rdna4_metal3_caps().matrix;
-    if (!matrix || !(matrix->types & RDNA4DC_MATRIX_FP8)) return NULL;
-    static garnet_fx_loaded_provider_t loaded;
+    if (!matrix || !matrix->count) return NO;
+    if (matrixOut) *matrixOut = matrix;
     static VkCooperativeMatrixPropertiesKHR rows[RDNA4DC_MATRIX_MAX_ROWS];
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
+    static dispatch_once_t hostOnce;
+    dispatch_once(&hostOnce, ^{
         const VkComponentTypeKHR components[] = {VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR,
             VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT,
             VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_COMPONENT_TYPE_UINT32_KHR};
@@ -176,20 +173,76 @@ static const garnet_fx_provider_t *garnet_fsr4_provider(void) {
             .log_message = garnet_fsr4_provider_log,
             .log_context = NULL,
         };
+    });
+    return YES;
+}
+
+static const garnet_fx_provider_t *garnet_fsr4_provider(void) {
+    const rdna4g_metalfx_mode mode = rdna4g_metalfx_route(
+        rdna4_is_ws(), getenv("GARNET_METALFX_BACKEND"), getenv("GARNET_METALFX_FRAMEGEN"));
+    if (mode != RDNA4G_METALFX_AUTO && mode != RDNA4G_METALFX_FSR4) return NULL;
+    const char *path = getenv("GARNET_FSR4_PROVIDER_PATH");
+    if (!path || !path[0]) return NULL;
+    const rdna4dc_matrix_caps *matrix = NULL;
+    if (!garnet_fx_ensure_vk_host(&matrix) || !(matrix->types & RDNA4DC_MATRIX_FP8)) return NULL;
+    static garnet_fx_loaded_provider_t loaded;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         if (garnet_fx_provider_load(&garnet_fsr4_host, &loaded)) {
             RDNA4LOG("MetalFX external provider active: name=%s abi=v%u ver=0x%x caps=0x%x host_feats=0x%llx",
                 loaded.ops.provider_name ? loaded.ops.provider_name : "(unnamed)",
                 loaded.ops.abi_version, loaded.ops.provider_version_id, loaded.ops.provider_capabilities,
                 (unsigned long long)garnet_fsr4_host.host_features);
         } else {
-            RDNA4LOG("MetalFX external provider unavailable or rejected; falling back to built-in MIT FSR 3.1.6");
+            RDNA4LOG("MetalFX external provider unavailable or rejected; falling back to built-in backend (MIT FSR 3.1.6 / ML-FG)");
         }
     });
     return loaded.handle ? &loaded.ops : NULL;
 }
 
+static const garnet_fx_provider_t *garnet_mlfg_provider(void) {
+    if (!garnet_fx_ensure_vk_host(NULL)) return NULL;
+    static garnet_fx_provider_t ops;
+    static BOOL ready = NO;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        ops = (garnet_fx_provider_t){
+            .abi_version = GARNET_FX_PROVIDER_ABI_VERSION_2,
+            .struct_size = (uint32_t)sizeof(ops),
+        };
+        if (garnet_mlfg_provider_init(&garnet_fsr4_host, &ops) == VK_SUCCESS) {
+            ready = YES;
+            RDNA4LOG("MetalFX built-in WMMA ML-FG ready: name=%s fp8=%u caps=0x%x",
+                ops.provider_name ? ops.provider_name : "garnet-mlfg-wmma",
+                (ops.provider_capabilities & GARNET_FX_PROV_CAP_FP8_WMMA) ? 1u : 0u,
+                ops.provider_capabilities);
+        }
+    });
+    return ready ? &ops : NULL;
+}
+
+static const garnet_fx_provider_t *garnet_fx_select_provider(BOOL interpolation) {
+    const rdna4g_metalfx_mode mode = rdna4g_metalfx_route(
+        rdna4_is_ws(), getenv("GARNET_METALFX_BACKEND"), getenv("GARNET_METALFX_FRAMEGEN"));
+    if (!interpolation) {
+        const garnet_fx_provider_t *ext = garnet_fsr4_provider();
+        return (ext && ext->create_temporal_upscaler) ? ext : NULL;
+    }
+    const garnet_fx_provider_t *ext = garnet_fsr4_provider();
+    const BOOL hasExt = (ext && ext->create_frame_interpolator) ? YES : NO;
+    const garnet_fx_provider_t *mlfg = (mode == RDNA4G_METALFX_AUTO || mode == RDNA4G_METALFX_MLFG)
+        ? garnet_mlfg_provider() : NULL;
+    const rdna4g_fg_backend choice = rdna4g_fg_select(
+        mode, hasExt ? 1 : 0, mlfg ? 1 : 0,
+        mlfg ? (garnet_mlfg_has_trained_weights() ? 1 : 0) : 0,
+        getenv("GARNET_MLFG_ENABLE"), 1);
+    if (choice == RDNA4G_FG_BACKEND_EXTERNAL) return ext;
+    if (choice == RDNA4G_FG_BACKEND_MLFG) return mlfg;
+    return NULL;
+}
+
 GARNET_INTERNAL BOOL garnet_fx_available(BOOL interpolation) {
-    const garnet_fx_provider_t *provider = garnet_fsr4_provider();
+    const garnet_fx_provider_t *provider = garnet_fx_select_provider(interpolation);
     return (provider && (interpolation ? provider->create_frame_interpolator : provider->create_temporal_upscaler)) ||
         garnet_fsr3_available(interpolation);
 }
@@ -272,7 +325,7 @@ static VkResult garnet_fsr3_upload(void *context, const void *data, size_t bytes
     state->history = [[RDNA4Fence alloc] initWithDevice:_device];
     if (!state->history) return nil;
     state->reversedDepth = reversedDepth;
-    const garnet_fx_provider_t *provider = garnet_fsr4_provider();
+    const garnet_fx_provider_t *provider = garnet_fx_select_provider(_interpolation);
     if (provider) {
         garnet_fx_create_fn create = _interpolation ? provider->create_frame_interpolator : provider->create_temporal_upscaler;
         garnet_fx_effect_desc_t desc = _descriptor;

@@ -30,6 +30,8 @@ static VkFormat garnet_fx_vk_color_format(MTLPixelFormat format, BOOL *isHdrOut,
         vk = VK_FORMAT_B10G11R11_UFLOAT_PACK32; hdr = YES; transfer = GARNET_FX_TRANSFER_LINEAR_HDR; break;
     case MTLPixelFormatRGB10A2Unorm:
         vk = VK_FORMAT_A2B10G10R10_UNORM_PACK32; hdr = NO; transfer = GARNET_FX_TRANSFER_LINEAR_HDR; break;
+    case MTLPixelFormatBGR10A2Unorm:
+        vk = VK_FORMAT_A2R10G10B10_UNORM_PACK32; hdr = NO; transfer = GARNET_FX_TRANSFER_LINEAR_HDR; break;
     case MTLPixelFormatRGBA8Unorm:
         vk = VK_FORMAT_R8G8B8A8_UNORM; hdr = NO; transfer = GARNET_FX_TRANSFER_LINEAR_HDR; break;
     case MTLPixelFormatBGRA8Unorm:
@@ -538,7 +540,8 @@ GARNET_INTERNAL void garnet_metalfx_install(void) {
     const rdna4g_metalfx_mode mode = rdna4g_metalfx_route(
         rdna4_is_ws(), getenv("GARNET_METALFX_BACKEND"), getenv("GARNET_METALFX_FRAMEGEN"));
     if (mode == RDNA4G_METALFX_OFF) return;
-    const BOOL hookTemporal = mode == RDNA4G_METALFX_AUTO || mode == RDNA4G_METALFX_FSR3 || mode == RDNA4G_METALFX_FSR4;
+    const BOOL hookTemporal = mode == RDNA4G_METALFX_AUTO || mode == RDNA4G_METALFX_FSR3 ||
+        mode == RDNA4G_METALFX_FSR4 || mode == RDNA4G_METALFX_MLFG;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         if (!dlopen("/System/Library/Frameworks/MetalFX.framework/MetalFX", RTLD_LOCAL | RTLD_NOW)) return;

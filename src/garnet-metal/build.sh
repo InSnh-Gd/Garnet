@@ -122,6 +122,12 @@ compile_modular() {
           -c "$D/../garnet-fx/garnet_fsr3_$effect.cpp" -o "$obj"
       objs+=("$obj")
     done
+    for mlunit in garnet_mlfg_weights garnet_mlfg; do
+      local obj="$objdir/$mlunit.o"
+      clang++ $VKINC -arch "$arch" ${=minver_flag} -std=c++17 -O2 -Wall -Wextra -Werror -fvisibility=hidden \
+          -I"$D/../garnet-fx" -c "$D/../garnet-fx/$mlunit.cpp" -o "$obj"
+      objs+=("$obj")
+    done
     extra=("$report/libgarnet-fsr3-dispatch.a" "$host/libgarnet-fsr3-host.a" -lc++)
     clang $VKINC -arch "$arch" ${=minver_flag} -std=c11 -O2 -Wall -Wextra -Werror -fvisibility=hidden \
           -c "$D/../garnet-fx/garnet_fx_loader.c" -o "$objdir/garnet_fx_loader.o"

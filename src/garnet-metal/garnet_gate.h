@@ -395,10 +395,11 @@ static inline void rdna4g_sync_result(rdna4g_sync *s, int found) {
 
 typedef enum {
     RDNA4G_METALFX_OFF = 0,     // WindowServer, "apple" (without framegen=fsr3), or unknown value
-    RDNA4G_METALFX_AUTO,        // unset, "", or "auto": FSR 4 provider when configured, else MIT FSR 3.1.6
+    RDNA4G_METALFX_AUTO,        // unset, "", or "auto": external provider -> ML-FG (trained/opted-in) -> MIT FSR 3.1.6
     RDNA4G_METALFX_FSR3,        // "fsr3": built-in MIT FSR 3.1.6 only
-    RDNA4G_METALFX_FSR4,        // "fsr4": prefer FSR 4 provider, fallback to MIT FSR 3.1.6
+    RDNA4G_METALFX_FSR4,        // "fsr4": prefer external FSR 4 provider, fallback to MIT FSR 3.1.6
     RDNA4G_METALFX_APPLE_FG,    // "apple" + framegen="fsr3": Apple temporal, FSR 3.1.6 frame interpolation
+    RDNA4G_METALFX_MLFG,        // "mlfg": built-in WMMA ML-FG for frame interpolation (fallback to MIT FSR 3.1.6)
 } rdna4g_metalfx_mode;
 
 static inline rdna4g_metalfx_mode rdna4g_metalfx_route(int isWs, const char *metalfx, const char *framegen) {
@@ -406,9 +407,47 @@ static inline rdna4g_metalfx_mode rdna4g_metalfx_route(int isWs, const char *met
     if (!metalfx || !metalfx[0] || !strcmp(metalfx, "auto")) return RDNA4G_METALFX_AUTO;
     if (!strcmp(metalfx, "fsr3")) return RDNA4G_METALFX_FSR3;
     if (!strcmp(metalfx, "fsr4")) return RDNA4G_METALFX_FSR4;
+    if (!strcmp(metalfx, "mlfg")) return RDNA4G_METALFX_MLFG;
     if (!strcmp(metalfx, "apple"))
         return (framegen && !strcmp(framegen, "fsr3")) ? RDNA4G_METALFX_APPLE_FG : RDNA4G_METALFX_OFF;
     return RDNA4G_METALFX_OFF;
+}
+
+typedef enum {
+    RDNA4G_FG_BACKEND_NONE = 0,
+    RDNA4G_FG_BACKEND_FSR3,      // Built-in MIT FSR 3.1.4
+    RDNA4G_FG_BACKEND_MLFG,      // Built-in clean-room WMMA ML-FG
+    RDNA4G_FG_BACKEND_EXTERNAL,  // External ABI v2 provider (GARNET_FSR4_PROVIDER_PATH)
+} rdna4g_fg_backend;
+
+// Select active frame-generation backend from routing mode and live capabilities.
+// Under "auto", built-in ML-FG only supersedes FSR 3.1.4 when trained weights are loaded
+// or GARNET_MLFG_ENABLE=1 is explicitly set, keeping analytical baseline weights opt-in.
+static inline rdna4g_fg_backend rdna4g_fg_select(
+    rdna4g_metalfx_mode mode,
+    int hasExternalProvider,
+    int hasWmma,
+    int hasTrainedWeights,
+    const char *mlfgEnableEnv,
+    int hasFsr3) {
+    const int mlfgOptIn = (mlfgEnableEnv && strcmp(mlfgEnableEnv, "1") == 0);
+    switch (mode) {
+    case RDNA4G_METALFX_FSR3:
+    case RDNA4G_METALFX_APPLE_FG:
+        return hasFsr3 ? RDNA4G_FG_BACKEND_FSR3 : RDNA4G_FG_BACKEND_NONE;
+    case RDNA4G_METALFX_FSR4:
+        if (hasExternalProvider) return RDNA4G_FG_BACKEND_EXTERNAL;
+        return hasFsr3 ? RDNA4G_FG_BACKEND_FSR3 : RDNA4G_FG_BACKEND_NONE;
+    case RDNA4G_METALFX_MLFG:
+        if (hasWmma) return RDNA4G_FG_BACKEND_MLFG;
+        return hasFsr3 ? RDNA4G_FG_BACKEND_FSR3 : RDNA4G_FG_BACKEND_NONE;
+    case RDNA4G_METALFX_AUTO:
+        if (hasExternalProvider) return RDNA4G_FG_BACKEND_EXTERNAL;
+        if (hasWmma && (hasTrainedWeights || mlfgOptIn)) return RDNA4G_FG_BACKEND_MLFG;
+        return hasFsr3 ? RDNA4G_FG_BACKEND_FSR3 : RDNA4G_FG_BACKEND_NONE;
+    default:
+        return RDNA4G_FG_BACKEND_NONE;
+    }
 }
 
 enum { RDNA4G_VK14_FSR3 = 1u << 0, RDNA4G_VK14_METAL4 = 1u << 1 };

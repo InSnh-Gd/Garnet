@@ -14,6 +14,8 @@ typedef struct {
     garnet_fx_provider_t ops;
 } garnet_fx_loaded_provider_t;
 
+bool garnet_fx_provider_load_path(const garnet_fx_vk_host_t *host, const char *path,
+                                  garnet_fx_loaded_provider_t *loaded);
 bool garnet_fx_provider_load(const garnet_fx_vk_host_t *host, garnet_fx_loaded_provider_t *loaded);
 void garnet_fx_provider_unload(garnet_fx_loaded_provider_t *loaded);
 

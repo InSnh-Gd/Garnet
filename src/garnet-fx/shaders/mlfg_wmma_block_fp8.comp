@@ -1,0 +1,87 @@
+#version 460
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_float_e4m3 : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+
+// Wave32 16x16x16 FP8 E4M3 WMMA fast-path refinement layer with FP32 accumulation.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InFeat {
+    float16_t data[];
+} inFeat;
+
+layout(set = 0, binding = 1) readonly buffer Weights {
+    floate4m3_t data[];
+} weights;
+
+layout(set = 0, binding = 2) readonly buffer Bias {
+    float data[];
+} biasBuf;
+
+layout(set = 0, binding = 3) writeonly buffer OutFeat {
+    float16_t data[];
+} outFeat;
+
+layout(push_constant) uniform WmmaPC {
+    uint num_tiles;
+    uint weight_offset;
+    uint bias_offset;
+    uint layer_flags;
+    float inv_act_scale;
+    float dequant_scale;
+    uint _pad0;
+    uint _pad1;
+} pc;
+
+const uint LAYER_FLAG_RELU     = 1u << 0;
+const uint LAYER_FLAG_RESIDUAL = 1u << 1;
+
+shared floate4m3_t shA[256];
+shared float       shOut[256];
+
+void main() {
+    uint tile = gl_WorkGroupID.x;
+    if (tile >= pc.num_tiles) {
+        return;
+    }
+
+    uint base = tile * 256u;
+    uint lane = gl_LocalInvocationID.x;
+
+    for (uint i = lane; i < 256u; i += 32u) {
+        float x = clamp(float(inFeat.data[base + i]) * pc.inv_act_scale, -448.0, 448.0);
+        shA[i] = floate4m3_t(x);
+    }
+
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+    coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+    coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    coopMatLoad(matA, shA, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(matB, weights.data, pc.weight_offset, 16, gl_CooperativeMatrixLayoutRowMajor);
+    acc = coopMatMulAdd(matA, matB, acc);
+    coopMatStore(acc, shOut, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+    bool do_relu = (pc.layer_flags & LAYER_FLAG_RELU) != 0u;
+    bool do_res  = (pc.layer_flags & LAYER_FLAG_RESIDUAL) != 0u;
+
+    for (uint i = lane; i < 256u; i += 32u) {
+        uint col = i & 15u;
+        float v = shOut[i] * pc.dequant_scale + biasBuf.data[pc.bias_offset + col];
+        if (do_relu) {
+            v = max(v, 0.0);
+        }
+        if (do_res) {
+            v += float(inFeat.data[base + i]);
+        }
+        v = clamp(v, -65504.0, 65504.0);
+        outFeat.data[base + i] = float16_t(v);
+    }
+}

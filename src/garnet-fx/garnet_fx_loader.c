@@ -40,7 +40,8 @@ static bool garnet_fx_host_valid(const garnet_fx_vk_host_t *host) {
            (!host->matrix_count || host->matrix_rows);
 }
 
-bool garnet_fx_provider_load(const garnet_fx_vk_host_t *host, garnet_fx_loaded_provider_t *loaded) {
+bool garnet_fx_provider_load_path(const garnet_fx_vk_host_t *host, const char *path,
+                                  garnet_fx_loaded_provider_t *loaded) {
     if (!loaded || loaded->handle || !garnet_fx_host_valid(host) ||
         !geteuid() || getuid() != geteuid() || getgid() != getegid())
         return false;
@@ -48,7 +49,6 @@ bool garnet_fx_provider_load(const garnet_fx_vk_host_t *host, garnet_fx_loaded_p
     if (issetugid()) return false;
 #endif
 
-    const char *path = getenv("GARNET_FSR4_PROVIDER_PATH");
     struct stat file;
     if (!path || path[0] != '/' || lstat(path, &file) != 0 || !S_ISREG(file.st_mode)) return false;
     int flags = RTLD_NOW | RTLD_LOCAL;
@@ -102,6 +102,10 @@ bool garnet_fx_provider_load(const garnet_fx_vk_host_t *host, garnet_fx_loaded_p
     }
     *loaded = (garnet_fx_loaded_provider_t){.handle = handle, .ops = ops};
     return true;
+}
+
+bool garnet_fx_provider_load(const garnet_fx_vk_host_t *host, garnet_fx_loaded_provider_t *loaded) {
+    return garnet_fx_provider_load_path(host, getenv("GARNET_FSR4_PROVIDER_PATH"), loaded);
 }
 
 void garnet_fx_provider_unload(garnet_fx_loaded_provider_t *loaded) {

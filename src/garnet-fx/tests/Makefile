@@ -11,8 +11,12 @@ LDLIBS := -ldl
 endif
 
 FIXTURES := valid legacy-v1 wrong-version wrong-size incomplete no-symbol
-LIBRARIES := $(addprefix $(BUILD)/,$(addsuffix .provider,$(FIXTURES))) $(BUILD)/invalid.provider $(BUILD)/symlink.provider
+LIBRARIES := $(addprefix $(BUILD)/,$(addsuffix .provider,$(FIXTURES))) $(BUILD)/invalid.provider $(BUILD)/symlink.provider $(BUILD)/afmf-ext-mock.provider
 SOURCES := ../garnet_fx_loader.c ../garnet_fx_loader.h ../garnet_fx_provider.h
+MLFG_SOURCES := ../garnet_mlfg.cpp ../garnet_mlfg_weights.cpp ../garnet_fx_loader.c
+MLFG_HEADERS := ../garnet_mlfg.h ../garnet_mlfg_weights.h ../garnet_mlfg_spv.h ../garnet_fx_provider.h ../garnet_fx_loader.h
+MLFG_SHADERS := mlfg_extract mlfg_wmma_block_f16 mlfg_wmma_block_fp8 mlfg_fuse
+MLFG_SPV_OUTS := $(addprefix $(BUILD)/mlfg-spv/,$(addsuffix .spv,$(MLFG_SHADERS)))
 MATRICES := e4m3 e5m2 bf16 f16 host-f16
 MATRIX_SHADERS := $(addprefix $(BUILD)/wmma-,$(addsuffix .spv,$(MATRICES)))
 PEAK_MATRICES := i8 e4m3 e5m2 f16 f16_f16 bf16
@@ -21,11 +25,24 @@ FSR41_SHADERS := $(BUILD)/fsr41-mock-fp8.spv
 F16_FILTER := -e 's/8BitAccess/16BitAccess/' -e 's/Float8CooperativeMatrixEXT/CooperativeMatrixKHR/' \
 	-e '/SPV_EXT_float8/d' -e 's/OpTypeFloat 8 Float8E4M3EXT/OpTypeFloat 16/' -e 's/ArrayStride 1$$/ArrayStride 2/'
 
-test: $(BUILD)/test-provider $(LIBRARIES) $(BUILD)/test-image-plan $(BUILD)/test-fsr3-shaders $(BUILD)/test-frame-pacing
+test: $(BUILD)/test-provider $(LIBRARIES) $(BUILD)/test-image-plan $(BUILD)/test-fsr3-shaders $(BUILD)/test-frame-pacing $(BUILD)/test-mlfg
 	"$(BUILD)/test-provider" "$(abspath $(BUILD))"
 	"$(BUILD)/test-image-plan"
 	"$(BUILD)/test-fsr3-shaders"
 	"$(BUILD)/test-frame-pacing"
+	"$(BUILD)/test-mlfg" "$(abspath $(BUILD))"
+
+mlfg-shaders: $(MLFG_SPV_OUTS) $(BUILD)/test-mlfg $(LIBRARIES)
+	"$(BUILD)/test-mlfg" "$(abspath $(BUILD))" "$(abspath $(BUILD)/mlfg-spv)"
+
+$(BUILD)/mlfg-spv:
+	mkdir -p "$@"
+
+$(BUILD)/mlfg-spv/%.spv: ../shaders/%.comp | $(BUILD)/mlfg-spv
+	glslangValidator -V --target-env vulkan1.4 "$<" -o "$@.raw"
+	spirv-opt -O --strip-debug "$@.raw" -o "$@"
+	rm -f "$@.raw"
+	spirv-val --target-env vulkan1.4 "$@"
 
 $(BUILD)/test-frame-pacing: test-frame-pacing.c ../garnet_fx_pacing.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) "$<" -o "$@"
@@ -161,6 +178,14 @@ $(BUILD)/test-image-plan: test-image-plan.c ../garnet_fx_image_plan.h ../garnet_
 $(BUILD)/test-fsr3-shaders: test-fsr3-shaders.c ../garnet_fsr3_shaders.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I.. $< -o "$@"
 
+$(BUILD)/test-mlfg: test-mlfg.cpp $(MLFG_SOURCES) $(MLFG_HEADERS) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -I.. -c ../garnet_fx_loader.c -o "$(BUILD)/mlfg_loader.o"
+	$(CXX) $(CPPFLAGS) $(filter-out -std=c11,$(CFLAGS)) -std=c++17 -I.. \
+	  "$<" ../garnet_mlfg.cpp ../garnet_mlfg_weights.cpp "$(BUILD)/mlfg_loader.o" $(LDLIBS) -lm -o "$@"
+
+$(BUILD)/afmf-ext-mock.provider: afmf-ext-mock-provider.c ../garnet_fx_provider.h | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -I.. $(SHARED) -fPIC "$<" -lm -o "$@"
+
 $(BUILD)/%.provider: fixture.c ../garnet_fx_provider.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I.. $(SHARED) -fPIC -DFIXTURE_$(subst -,_,$*) $< -o "$@"
 
@@ -170,4 +195,4 @@ $(BUILD)/invalid.provider: fixture.c | $(BUILD)
 $(BUILD)/symlink.provider: $(BUILD)/valid.provider
 	ln -sf valid.provider "$@"
 
-.PHONY: test shaders wmma wmma-perf fsr41-provider hlsl-check hlsl-reflect hlsl-runtime hlsl-sdk-bindings hlsl-dispatch hlsl-effects
+.PHONY: test mlfg-shaders shaders wmma wmma-perf fsr41-provider hlsl-check hlsl-reflect hlsl-runtime hlsl-sdk-bindings hlsl-dispatch hlsl-effects

@@ -210,6 +210,19 @@ enum {
     GARNET_FX_PROV_CAP_PAIRED_SCALER      = 1u << 2,
     GARNET_FX_PROV_CAP_DYNAMIC_RESOLUTION = 1u << 3,
     GARNET_FX_PROV_CAP_METAL4_FX          = 1u << 4,
+    GARNET_FX_PROV_CAP_MULTI_FRAME_GEN    = 1u << 5, /* Arbitrary phase t in (0, 1) / 2x-4x MFG */
+    GARNET_FX_PROV_CAP_COLOR_ONLY_FG      = 1u << 6, /* Color-only AFMF without game MV or depth */
+};
+
+/* Standard configure(effect, key, u64, ptr) keys for ABI v2 providers:
+ * - GARNET_FX_CFG_KEY_INTERP_T_F32: interpolation phase t in (0.0f, 1.0f), passed as
+ *   IEEE-754 float32 bits in the low 32 bits of u64 (when ptr == NULL) or *(const float *)ptr.
+ *   Providers must validate (0.0f < t && t < 1.0f) and reject non-finite or out-of-range values.
+ * - GARNET_FX_CFG_KEY_MULTIPLIER_U32: frame generation multiplier (2, 3, or 4) in u64.
+ */
+enum {
+    GARNET_FX_CFG_KEY_INTERP_T_F32   = 1u,
+    GARNET_FX_CFG_KEY_MULTIPLIER_U32 = 2u,
 };
 
 typedef struct {
@@ -234,6 +247,26 @@ typedef struct {
 #define GARNET_FX_EFFECT_DESC_V1_SIZE ((uint32_t)offsetof(garnet_fx_effect_desc_t, struct_size))
 #define GARNET_FX_FRAME_V1_SIZE       ((uint32_t)offsetof(garnet_fx_frame_t, struct_size))
 #define GARNET_FX_PROVIDER_V1_SIZE    ((uint32_t)offsetof(garnet_fx_provider_t, provider_capabilities))
+
+#if defined(__LP64__) || defined(_WIN64)
+#if defined(__cplusplus)
+#define GARNET_FX_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define GARNET_FX_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#endif
+#ifdef GARNET_FX_STATIC_ASSERT
+GARNET_FX_STATIC_ASSERT(GARNET_FX_PROVIDER_ABI_VERSION == 2u, "ABI version must remain 2");
+GARNET_FX_STATIC_ASSERT(GARNET_FX_VK_HOST_V1_SIZE == 80u, "garnet_fx_vk_host_t v1 prefix drifted");
+GARNET_FX_STATIC_ASSERT(sizeof(garnet_fx_vk_host_t) == 128u, "garnet_fx_vk_host_t v2 size drifted");
+GARNET_FX_STATIC_ASSERT(GARNET_FX_EFFECT_DESC_V1_SIZE == 80u, "garnet_fx_effect_desc_t v1 prefix drifted");
+GARNET_FX_STATIC_ASSERT(sizeof(garnet_fx_effect_desc_t) == 120u, "garnet_fx_effect_desc_t v2 size drifted");
+GARNET_FX_STATIC_ASSERT(GARNET_FX_FRAME_V1_SIZE == 648u, "garnet_fx_frame_t v1 prefix drifted");
+GARNET_FX_STATIC_ASSERT(sizeof(garnet_fx_frame_t) == 712u, "garnet_fx_frame_t v2 size drifted");
+GARNET_FX_STATIC_ASSERT(GARNET_FX_PROVIDER_V1_SIZE == 64u, "garnet_fx_provider_t v1 prefix drifted");
+GARNET_FX_STATIC_ASSERT(sizeof(garnet_fx_provider_t) == 88u, "garnet_fx_provider_t v2 size drifted");
+#undef GARNET_FX_STATIC_ASSERT
+#endif
+#endif
 
 typedef VkResult (*garnet_fx_provider_init_fn)(const garnet_fx_vk_host_t *, garnet_fx_provider_t *);
 VkResult garnet_fx_provider_init(const garnet_fx_vk_host_t *host, garnet_fx_provider_t *out);

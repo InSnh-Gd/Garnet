@@ -102,13 +102,31 @@ int main(int argc, char **argv) {
           rdna4g_vulkan14_requests(0, NULL, NULL, "0") == RDNA4G_VK14_FSR3 &&
           rdna4g_vulkan14_requests(0, "apple", NULL, NULL) == RDNA4G_VK14_METAL4 &&
           rdna4g_vulkan14_requests(0, "apple", NULL, "0") == 0);
-    CHECK("Vulkan 1.4: explicit fsr3, fsr4, and apple framegen opt in",
+    CHECK("Vulkan 1.4: explicit fsr3, fsr4, mlfg, and apple framegen opt in",
           rdna4g_metalfx_route(0, "fsr3", NULL) == RDNA4G_METALFX_FSR3 &&
           rdna4g_metalfx_route(0, "fsr4", NULL) == RDNA4G_METALFX_FSR4 &&
+          rdna4g_metalfx_route(0, "mlfg", NULL) == RDNA4G_METALFX_MLFG &&
+          rdna4g_metalfx_route(1, "mlfg", NULL) == RDNA4G_METALFX_OFF &&
           rdna4g_metalfx_route(0, "apple", "fsr3") == RDNA4G_METALFX_APPLE_FG &&
           rdna4g_vulkan14_requests(0, "fsr3", NULL, "0") == RDNA4G_VK14_FSR3 &&
           rdna4g_vulkan14_requests(0, "fsr4", NULL, "0") == RDNA4G_VK14_FSR3 &&
+          rdna4g_vulkan14_requests(0, "mlfg", NULL, "0") == RDNA4G_VK14_FSR3 &&
+          rdna4g_vulkan14_requests(0, "mlfg", NULL, "1") == (RDNA4G_VK14_FSR3 | RDNA4G_VK14_METAL4) &&
           rdna4g_vulkan14_requests(0, "apple", "fsr3", "0") == RDNA4G_VK14_FSR3);
+    CHECK("MetalFX FG routing: fsr3 kill-switch, auto safe default, trained/opt-in mlfg, and WMMA fallback",
+          rdna4g_fg_select(RDNA4G_METALFX_FSR3, 1, 1, 1, "1", 1) == RDNA4G_FG_BACKEND_FSR3 &&
+          rdna4g_fg_select(RDNA4G_METALFX_APPLE_FG, 1, 1, 1, "1", 1) == RDNA4G_FG_BACKEND_FSR3 &&
+          rdna4g_fg_select(RDNA4G_METALFX_AUTO, 1, 1, 1, "1", 1) == RDNA4G_FG_BACKEND_EXTERNAL &&
+          rdna4g_fg_select(RDNA4G_METALFX_AUTO, 0, 1, 1, NULL, 1) == RDNA4G_FG_BACKEND_MLFG &&
+          rdna4g_fg_select(RDNA4G_METALFX_AUTO, 0, 1, 0, "1", 1) == RDNA4G_FG_BACKEND_MLFG &&
+          rdna4g_fg_select(RDNA4G_METALFX_AUTO, 0, 1, 0, NULL, 1) == RDNA4G_FG_BACKEND_FSR3 &&
+          rdna4g_fg_select(RDNA4G_METALFX_AUTO, 0, 1, 0, "0", 1) == RDNA4G_FG_BACKEND_FSR3 &&
+          rdna4g_fg_select(RDNA4G_METALFX_AUTO, 0, 0, 1, "1", 1) == RDNA4G_FG_BACKEND_FSR3 &&
+          rdna4g_fg_select(RDNA4G_METALFX_MLFG, 1, 1, 0, NULL, 1) == RDNA4G_FG_BACKEND_MLFG &&
+          rdna4g_fg_select(RDNA4G_METALFX_MLFG, 0, 0, 0, NULL, 1) == RDNA4G_FG_BACKEND_FSR3 &&
+          rdna4g_fg_select(RDNA4G_METALFX_FSR4, 1, 1, 1, "1", 1) == RDNA4G_FG_BACKEND_EXTERNAL &&
+          rdna4g_fg_select(RDNA4G_METALFX_FSR4, 0, 1, 1, "1", 1) == RDNA4G_FG_BACKEND_FSR3 &&
+          rdna4g_fg_select(RDNA4G_METALFX_OFF, 1, 1, 1, "1", 1) == RDNA4G_FG_BACKEND_NONE);
     CHECK("Vulkan 1.4: Metal 4 enables by default/1, disables on 0, and invalid values fail closed",
           rdna4g_metalfx_route(0, "fsr30", "fsr3") == RDNA4G_METALFX_OFF &&
           rdna4g_vulkan14_requests(0, "apple", NULL, "1") == RDNA4G_VK14_METAL4 &&

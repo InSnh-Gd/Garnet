@@ -1,0 +1,173 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D prevColor;
+layout(set = 0, binding = 1) uniform sampler2D currColor;
+layout(set = 0, binding = 2) uniform sampler2D motionTex;
+layout(set = 0, binding = 3) uniform sampler2D depthTex;
+
+layout(set = 0, binding = 4) writeonly buffer FeatOut {
+    float16_t data[];
+} featOut;
+
+layout(set = 0, binding = 5) buffer StatsBuf {
+    uint sum_abs_diff;
+    uint sum_flow_mag;
+    uint disocc_count;
+    uint sample_count;
+} statsBuf;
+
+layout(push_constant) uniform ExtractPC {
+    uint feat_w;
+    uint feat_h;
+    uint padded_pixels;
+    uint flags;
+    float mv_scale_x;
+    float mv_scale_y;
+    float phase_t;
+    float inv_delta_s;
+} pc;
+
+const uint FLAG_HAS_ENGINE_MV  = 1u << 0;
+const uint FLAG_HAS_DEPTH      = 1u << 1;
+const uint FLAG_REVERSED_DEPTH = 1u << 2;
+
+vec3 tonemap_in(vec3 c) {
+    vec3 cl = max(c, vec3(0.0));
+    return cl / (vec3(1.0) + cl);
+}
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.feat_w || gid.y >= pc.feat_h) {
+        return;
+    }
+
+    uint row = gid.y * pc.feat_w + gid.x;
+    vec2 inv_size = 1.0 / vec2(pc.feat_w, pc.feat_h);
+    vec2 uv = (vec2(gid) + 0.5) * inv_size;
+
+    vec3 c0 = tonemap_in(texture(prevColor, uv).rgb);
+    vec3 c1 = tonemap_in(texture(currColor, uv).rgb);
+    vec3 diff = c1 - c0;
+
+    float y1_c = luma(c1);
+    float y0_c = luma(c0);
+    float y1_r = luma(tonemap_in(texture(currColor, clamp(uv + vec2(inv_size.x, 0.0), 0.0, 1.0)).rgb));
+    float y1_l = luma(tonemap_in(texture(currColor, clamp(uv - vec2(inv_size.x, 0.0), 0.0, 1.0)).rgb));
+    float y1_d = luma(tonemap_in(texture(currColor, clamp(uv + vec2(0.0, inv_size.y), 0.0, 1.0)).rgb));
+    float y1_u = luma(tonemap_in(texture(currColor, clamp(uv - vec2(0.0, inv_size.y), 0.0, 1.0)).rgb));
+
+    float gx = 0.5 * (y1_r - y1_l);
+    float gy = 0.5 * (y1_d - y1_u);
+    float grad_mag = length(vec2(gx, gy));
+
+    vec2 flow = vec2(0.0);
+    float edge_signal = grad_mag;
+
+    if ((pc.flags & FLAG_HAS_ENGINE_MV) != 0u) {
+        vec2 best_uv = uv;
+        if ((pc.flags & FLAG_HAS_DEPTH) != 0u) {
+            bool rev = (pc.flags & FLAG_REVERSED_DEPTH) != 0u;
+            float best_d = texture(depthTex, uv).r;
+            float min_d = best_d;
+            float max_d = best_d;
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    vec2 suv = clamp(uv + vec2(dx, dy) * inv_size, 0.0, 1.0);
+                    float d = texture(depthTex, suv).r;
+                    min_d = min(min_d, d);
+                    max_d = max(max_d, d);
+                    if ((rev && d > best_d) || (!rev && d < best_d)) {
+                        best_d = d;
+                        best_uv = suv;
+                    }
+                }
+            }
+            edge_signal = clamp((max_d - min_d) * 4.0, 0.0, 1.0);
+        }
+        flow = texture(motionTex, best_uv).xy * vec2(pc.mv_scale_x, pc.mv_scale_y);
+        flow = clamp(flow, vec2(-0.25), vec2(0.25));
+    } else {
+        // Color-only coarse optical flow via regularized Lucas-Kanade gradient step + 5-tap refinement.
+        float dt = y1_c - y0_c;
+        float denom = gx * gx + gy * gy + 0.0025;
+        vec2 lk = clamp((-dt / denom) * vec2(gx, gy) * inv_size * 4.0, vec2(-0.08), vec2(0.08));
+
+        vec2 best_f = vec2(0.0);
+        float best_err = abs(y1_c - y0_c);
+        vec2 candidates[4] = vec2[4](
+            lk,
+            vec2(inv_size.x * 2.0, 0.0),
+            vec2(-inv_size.x * 2.0, 0.0),
+            vec2(0.0, inv_size.y * 2.0)
+        );
+        for (int i = 0; i < 4; ++i) {
+            vec2 cand = candidates[i];
+            float p = luma(tonemap_in(texture(prevColor, clamp(uv - cand, 0.0, 1.0)).rgb));
+            float err = abs(y1_c - p);
+            if (err + 0.005 < best_err) {
+                best_err = err;
+                best_f = cand;
+            }
+        }
+        flow = best_f;
+    }
+
+    float abs_diff = abs(y1_c - y0_c);
+    float energy = clamp(abs_diff, 0.0, 1.0);
+
+    uint base = row * 16u;
+    featOut.data[base + 0u]  = float16_t(c0.r);
+    featOut.data[base + 1u]  = float16_t(c0.g);
+    featOut.data[base + 2u]  = float16_t(c0.b);
+    featOut.data[base + 3u]  = float16_t(c1.r);
+    featOut.data[base + 4u]  = float16_t(c1.g);
+    featOut.data[base + 5u]  = float16_t(c1.b);
+    featOut.data[base + 6u]  = float16_t(diff.r);
+    featOut.data[base + 7u]  = float16_t(diff.g);
+    featOut.data[base + 8u]  = float16_t(diff.b);
+    featOut.data[base + 9u]  = float16_t(gx);
+    featOut.data[base + 10u] = float16_t(gy);
+    featOut.data[base + 11u] = float16_t(flow.x);
+    featOut.data[base + 12u] = float16_t(flow.y);
+    featOut.data[base + 13u] = float16_t(edge_signal);
+    featOut.data[base + 14u] = float16_t(pc.phase_t);
+    featOut.data[base + 15u] = float16_t(energy);
+
+    // Zero tail padding rows so every 16-row WMMA tile has deterministic inputs.
+    uint total_pixels = pc.feat_w * pc.feat_h;
+    if (row == total_pixels - 1u) {
+        for (uint pad_row = total_pixels; pad_row < pc.padded_pixels; ++pad_row) {
+            uint pbase = pad_row * 16u;
+            for (uint ch = 0u; ch < 16u; ++ch) {
+                featOut.data[pbase + ch] = float16_t(0.0);
+            }
+        }
+    }
+
+    uint diff_q = uint(clamp(abs_diff * 1024.0, 0.0, 4096.0));
+    float flow_px = length(flow * vec2(pc.feat_w, pc.feat_h) * 2.0);
+    uint flow_q = uint(clamp(flow_px * 64.0, 0.0, 4096.0));
+    uint disocc = (abs_diff > 0.25 && edge_signal > 0.12) ? 1u : 0u;
+
+    uint sg_diff = subgroupAdd(diff_q);
+    uint sg_flow = subgroupAdd(flow_q);
+    uint sg_disocc = subgroupAdd(disocc);
+    uint sg_cnt = subgroupAdd(1u);
+    if (subgroupElect()) {
+        atomicAdd(statsBuf.sum_abs_diff, sg_diff);
+        atomicAdd(statsBuf.sum_flow_mag, sg_flow);
+        atomicAdd(statsBuf.disocc_count, sg_disocc);
+        atomicAdd(statsBuf.sample_count, sg_cnt);
+    }
+}

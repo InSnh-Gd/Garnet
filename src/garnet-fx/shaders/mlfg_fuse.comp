@@ -1,0 +1,126 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+
+// Full-resolution bidirectional warp, neural disocclusion mask, residual fusion, and UI composite.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D prevColor;
+layout(set = 0, binding = 1) uniform sampler2D currColor;
+layout(set = 0, binding = 2) uniform sampler2D uiTex;
+
+layout(set = 0, binding = 3) readonly buffer PredFeat {
+    float16_t data[];
+} predFeat;
+
+layout(set = 0, binding = 4) readonly buffer StatsBuf {
+    uint sum_abs_diff;
+    uint sum_flow_mag;
+    uint disocc_count;
+    uint sample_count;
+} statsBuf;
+
+// Format-agnostic writeonly storage image supports BGRA8, BGR10A2, RGB10A2, RGBA8, and RGBA16F.
+layout(set = 0, binding = 5) writeonly uniform image2D outColor;
+
+layout(push_constant) uniform FusePC {
+    uint out_w;
+    uint out_h;
+    uint feat_w;
+    uint feat_h;
+    uint rect_x;
+    uint rect_y;
+    uint rect_w;
+    uint rect_h;
+    float phase_t;
+    uint flags;
+} pc;
+
+const uint FUSE_FLAG_RESET        = 1u << 0;
+const uint FUSE_FLAG_HAS_UI       = 1u << 1;
+const uint FUSE_FLAG_IS_HDR       = 1u << 2;
+const uint FUSE_FLAG_USE_RESIDUAL = 1u << 3;
+
+float sample_pred_ch(uvec2 p00, uvec2 p10, uvec2 p01, uvec2 p11, vec2 f, uint ch) {
+    float v00 = float(predFeat.data[(p00.y * pc.feat_w + p00.x) * 16u + ch]);
+    float v10 = float(predFeat.data[(p10.y * pc.feat_w + p10.x) * 16u + ch]);
+    float v01 = float(predFeat.data[(p01.y * pc.feat_w + p01.x) * 16u + ch]);
+    float v11 = float(predFeat.data[(p11.y * pc.feat_w + p11.x) * 16u + ch]);
+    return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
+}
+
+float sigmoid_clamped(float x) {
+    return 1.0 / (1.0 + exp(-clamp(x, -8.0, 8.0)));
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.out_w || gid.y >= pc.out_h) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(pc.out_w, pc.out_h);
+    bool in_rect = gid.x >= pc.rect_x && gid.x < (pc.rect_x + pc.rect_w) &&
+                   gid.y >= pc.rect_y && gid.y < (pc.rect_y + pc.rect_h);
+
+    float mean_diff = (statsBuf.sample_count > 0u)
+        ? (float(statsBuf.sum_abs_diff) / (1024.0 * float(statsBuf.sample_count)))
+        : 0.0;
+    bool scd = ((pc.flags & FUSE_FLAG_RESET) != 0u) || (mean_diff > 0.32);
+
+    vec4 out_val;
+    if (!in_rect || scd) {
+        out_val = texture(currColor, uv);
+    } else {
+        vec2 fp = uv * vec2(pc.feat_w, pc.feat_h) - 0.5;
+        vec2 fp_clamped = clamp(fp, vec2(0.0), vec2(max(float(pc.feat_w) - 1.0, 0.0), max(float(pc.feat_h) - 1.0, 0.0)));
+        uvec2 p0 = uvec2(floor(fp_clamped));
+        uvec2 p1 = min(p0 + uvec2(1u), uvec2(pc.feat_w - 1u, pc.feat_h - 1u));
+        vec2 frac = fp_clamped - vec2(p0);
+
+        uvec2 p00 = p0;
+        uvec2 p10 = uvec2(p1.x, p0.y);
+        uvec2 p01 = uvec2(p0.x, p1.y);
+        uvec2 p11 = p1;
+
+        vec2 flow0 = clamp(vec2(
+            sample_pred_ch(p00, p10, p01, p11, frac, 0u),
+            sample_pred_ch(p00, p10, p01, p11, frac, 1u)
+        ), vec2(-0.25), vec2(0.25));
+        vec2 flow1 = clamp(vec2(
+            sample_pred_ch(p00, p10, p01, p11, frac, 2u),
+            sample_pred_ch(p00, p10, p01, p11, frac, 3u)
+        ), vec2(-0.25), vec2(0.25));
+
+        float mask_w = sigmoid_clamped(sample_pred_ch(p00, p10, p01, p11, frac, 4u));
+        vec3 res_rgb = ((pc.flags & FUSE_FLAG_USE_RESIDUAL) != 0u)
+            ? clamp(vec3(
+                sample_pred_ch(p00, p10, p01, p11, frac, 5u),
+                sample_pred_ch(p00, p10, p01, p11, frac, 6u),
+                sample_pred_ch(p00, p10, p01, p11, frac, 7u)
+              ), vec3(-0.25), vec3(0.25))
+            : vec3(0.0);
+        float conf = sigmoid_clamped(sample_pred_ch(p00, p10, p01, p11, frac, 8u));
+
+        float t = pc.phase_t;
+        vec4 c0 = texture(prevColor, clamp(uv - flow0 * t, vec2(0.0), vec2(1.0)));
+        vec4 c1 = texture(currColor, clamp(uv + flow1 * (1.0 - t), vec2(0.0), vec2(1.0)));
+
+        float w_prev = clamp(mix(1.0 - t, mask_w, conf), 0.0, 1.0);
+        vec3 rgb = mix(c1.rgb, c0.rgb, w_prev) + res_rgb;
+        if ((pc.flags & FUSE_FLAG_IS_HDR) != 0u) {
+            rgb = max(rgb, vec3(0.0));
+        } else {
+            rgb = clamp(rgb, vec3(0.0), vec3(1.0));
+        }
+        float alpha = clamp(mix(c1.a, c0.a, w_prev), 0.0, 1.0);
+        out_val = vec4(rgb, alpha);
+    }
+
+    if ((pc.flags & FUSE_FLAG_HAS_UI) != 0u) {
+        vec4 ui = texture(uiTex, uv);
+        out_val.rgb = ui.rgb + out_val.rgb * (1.0 - clamp(ui.a, 0.0, 1.0));
+        out_val.a = clamp(ui.a + out_val.a * (1.0 - ui.a), 0.0, 1.0);
+    }
+
+    imageStore(outColor, ivec2(gid), out_val);
+}
