@@ -12,6 +12,7 @@
 #include <limits.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -24,6 +25,7 @@
 #include "../garnet-vt/garnet_vt_images.h"
 #include "../garnet-vt/garnet_vt_import.h"
 #include "../garnet-vt/garnet_vt_iosurface.h"
+#include "../garnet-vt/garnet_vt_pipeline.h"
 #include "../garnet-vt/garnet_vt_sample.h"
 #include "../garnet-vt/garnet_vt_session.h"
 #include "../garnet-vt/garnet_vt_vp9.h"
@@ -35,13 +37,35 @@ __attribute__((visibility("hidden"))) int32_t garnet_vt_register_encoders_v1(voi
 
 extern int NSExtensionMain(int argc, const char * _Nullable argv[]);
 
-/* Keep pure Vulkan status table locked to Vulkan headers at compile time. */
+typedef void (^GarnetMECompletionBlock)(CVImageBufferRef _Nullable, MEDecodeFrameStatus, NSError * _Nullable);
+
+/* Keep pure Vulkan status table and ring depth locked to shared core headers at compile time. */
 _Static_assert(GARNET_ME_VK_ERR_LAYOUT_KHR == (int32_t)VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR,
                "GARNET_ME_VK_ERR_LAYOUT_KHR must match Vulkan");
 _Static_assert(GARNET_ME_VK_ERR_PROFILE_FMT_KHR == (int32_t)VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR,
                "GARNET_ME_VK_ERR_PROFILE_FMT_KHR must match Vulkan");
 _Static_assert(GARNET_ME_VK_ERR_INVALID_STD_KHR == (int32_t)VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR,
                "GARNET_ME_VK_ERR_INVALID_STD_KHR must match Vulkan");
+_Static_assert(GARNET_ME_INFLIGHT_SLOTS == GARNET_VT_INFLIGHT_SLOTS,
+               "GARNET_ME_INFLIGHT_SLOTS must match GARNET_VT_INFLIGHT_SLOTS");
+
+struct pending_me_frame {
+    bool active;
+    CFTypeRef completionBlock; /* CFBridgingRetain(GarnetMECompletionBlock) */
+    CVPixelBufferRef buffer;
+    bool hasOutput;
+    bool doNotOutput;
+};
+
+struct me_emit_item {
+    bool valid;
+    CFTypeRef completionBlock;
+    CVPixelBufferRef buffer;
+    int32_t meError;
+    bool emitBuffer;
+    bool dropped;
+    bool releaseBuffer;
+};
 
 struct garnet_me_state {
     void *radvLib;
@@ -56,24 +80,34 @@ struct garnet_me_state {
     struct garnet_vt_optimal_image slotImages[STD_VIDEO_AV1_NUM_REF_FRAMES + 1];
     struct garnet_vt_optimal_image av1Mirrors[STD_VIDEO_AV1_NUM_REF_FRAMES];
     struct garnet_vt_import_device imports;
-    struct garnet_vt_surface_image picture;
+    struct garnet_vt_ring ring;
     struct garnet_vt_surface_image pendingStep;
-    struct garnet_vt_bitstream bitstream;
-    struct garnet_vt_commands commands;
+    struct garnet_vt_ring_slot *activeFlushSlot;
+    struct pending_me_frame pendingFrames[GARNET_VT_INFLIGHT_SLOTS];
+    CVPixelBufferRef quarantinedPixels[GARNET_VT_INFLIGHT_SLOTS];
     uint8_t *vp9Sample;
     size_t vp9SampleCapacity;
     CMVideoFormatDescriptionRef format;
-    CVPixelBufferRef quarantinedPixel;
     struct garnet_me_format_key formatKey;
     VkExtent2D coded;
     VkExtent2D pixelBufferExtent;
     VkFormat pixelFormat;
     OSType cvPixelFormat;
     pthread_mutex_t frameLock;
+    pthread_cond_t ringCond;
+    atomic_uint refs;
+    uint32_t pendingAsyncTasks;
     bool initializedFrameLock;
+    bool initializedRingCond;
     bool importLock;
     bool initializedDpb;
     bool poisoned;
+    bool invalidated;
+};
+
+struct me_retire_ctx {
+    struct garnet_me_state *state;
+    struct me_emit_item *emit;
 };
 
 static NSError *make_me_error(int32_t code, NSString *reason) {
@@ -151,45 +185,254 @@ static PFN_vkGetInstanceProcAddr open_extension_radv(void **libOut) {
     return proc;
 }
 
-static void destroy_me_state(struct garnet_me_state *state) {
-    if (!state) return;
-    const struct garnet_video_device *device = &state->owner.handles;
-    /* Keep in-flight Vulkan memory and quarantined IOSurface alive if GPU retire timed out. */
-    if ((state->pendingStep.frame.timeline &&
-         garnet_vt_retire_surface_image(&state->imports, &state->pendingStep, 0) != VK_SUCCESS) ||
-        (state->picture.frame.timeline &&
-         garnet_vt_retire_surface_image(&state->imports, &state->picture, 0) != VK_SUCCESS)) {
+static void clear_me_dpb_slot(struct garnet_me_state *state, int32_t slot, uint16_t mask) {
+    if (state->formatKey.codec == GARNET_ME_CODEC_AV1) {
+        if (mask) garnet_vt_av1_dpb_clear_mask(&state->av1, mask);
+        else if (slot >= 0) garnet_vt_av1_dpb_clear_slot(&state->av1, slot);
+    } else {
+        if (mask) garnet_vt_vp9_dpb_clear_mask(&state->vp9, mask);
+        else if (slot >= 0) garnet_vt_vp9_dpb_clear_slot(&state->vp9, slot);
+    }
+}
+
+static void quarantine_me_pixel(struct garnet_me_state *state, uint32_t slotIdx, CVPixelBufferRef buffer) {
+    if (!buffer || slotIdx >= GARNET_VT_INFLIGHT_SLOTS) return;
+    if (state->quarantinedPixels[slotIdx] && state->quarantinedPixels[slotIdx] != buffer)
+        CVPixelBufferRelease(state->quarantinedPixels[slotIdx]);
+    state->quarantinedPixels[slotIdx] = buffer;
+}
+
+static void release_me_completion(CFTypeRef blockPtr) {
+    if (!blockPtr) return;
+    GarnetMECompletionBlock cb = (GarnetMECompletionBlock)CFBridgingRelease(blockPtr);
+    (void)cb;
+}
+
+static void me_slot_complete(void *ctxPtr, struct garnet_vt_ring_slot *slot, VkResult retired) {
+    struct me_retire_ctx *ctx = ctxPtr;
+    struct garnet_me_state *state = ctx->state;
+    struct pending_me_frame *pf = &state->pendingFrames[slot->index];
+
+    if (retired != VK_SUCCESS) {
+        state->poisoned = true;
+        clear_me_dpb_slot(state, slot->targetDpbSlot, slot->targetDpbMask);
+        if (pf->active) {
+            quarantine_me_pixel(state, slot->index, pf->buffer);
+            if (ctx->emit) {
+                *ctx->emit = (struct me_emit_item){
+                    .valid = true,
+                    .completionBlock = pf->completionBlock,
+                    .buffer = NULL,
+                    .meError = GARNET_ME_ERR_INTERNAL,
+                    .emitBuffer = false,
+                    .dropped = false,
+                    .releaseBuffer = false,
+                };
+            } else {
+                release_me_completion(pf->completionBlock);
+            }
+            *pf = (struct pending_me_frame){0};
+        }
         return;
     }
-    if (state->quarantinedPixel) CVPixelBufferRelease(state->quarantinedPixel);
-    garnet_vt_destroy_commands(device, &state->commands);
+
+    if (pf->active) {
+        const struct garnet_me_frame_outcome outcome =
+            garnet_me_decide_frame_outcome((int32_t)VK_SUCCESS, (int32_t)VK_SUCCESS,
+                                           pf->hasOutput, pf->doNotOutput, state->poisoned);
+        if (ctx->emit) {
+            *ctx->emit = (struct me_emit_item){
+                .valid = true,
+                .completionBlock = pf->completionBlock,
+                .buffer = pf->buffer,
+                .meError = outcome.meError,
+                .emitBuffer = outcome.emitBuffer,
+                .dropped = outcome.dropped,
+                .releaseBuffer = pf->buffer != NULL,
+            };
+        } else {
+            release_me_completion(pf->completionBlock);
+            if (pf->buffer) CVPixelBufferRelease(pf->buffer);
+        }
+        *pf = (struct pending_me_frame){0};
+    }
+}
+
+static void destroy_me_state_now(void *session) {
+    struct garnet_me_state *state = session;
+    if (!state) return;
+    const struct garnet_video_device *device = &state->owner.handles;
+    for (uint32_t i = 0; i < GARNET_VT_INFLIGHT_SLOTS; ++i) {
+        if (state->pendingFrames[i].active) {
+            release_me_completion(state->pendingFrames[i].completionBlock);
+            if (state->pendingFrames[i].buffer) CVPixelBufferRelease(state->pendingFrames[i].buffer);
+            state->pendingFrames[i] = (struct pending_me_frame){0};
+        }
+        if (state->quarantinedPixels[i]) {
+            CVPixelBufferRelease(state->quarantinedPixels[i]);
+            state->quarantinedPixels[i] = NULL;
+        }
+    }
+    garnet_vt_ring_destroy(device, &state->ring);
     for (unsigned s = 0; s < STD_VIDEO_AV1_NUM_REF_FRAMES + 1; ++s)
         garnet_vt_destroy_optimal_image(device, &state->slotImages[s]);
     for (unsigned m = 0; m < STD_VIDEO_AV1_NUM_REF_FRAMES; ++m)
         garnet_vt_destroy_optimal_image(device, &state->av1Mirrors[m]);
     garnet_vt_destroy_output_pool(device, &state->outputPool);
     garnet_vt_destroy_dpb(device, &state->dpb);
-    garnet_vt_destroy_bitstream(device, &state->bitstream);
     garnet_vt_destroy_session(device, &state->video);
     free(state->vp9Sample);
     if (state->importLock) {
         garnet_vt_import_purge(&state->imports);
         pthread_mutex_destroy(&state->imports.lock);
     }
-    garnet_vt_close_device(&state->owner);
+    garnet_vt_release_device(&state->owner);
     if (state->format) CFRelease(state->format);
+    if (state->initializedRingCond) pthread_cond_destroy(&state->ringCond);
     if (state->initializedFrameLock) pthread_mutex_destroy(&state->frameLock);
     free(state);
 }
 
-static VkResult ensure_bitstream(struct garnet_me_state *state, size_t bytes) {
-    const struct garnet_video_device *device = &state->owner.handles;
-    if (!bytes || bytes > GARNET_ME_MAX_SAMPLE_BYTES) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-    if (bytes * 2 > state->bitstream.bytes) {
-        garnet_vt_destroy_bitstream(device, &state->bitstream);
-        return garnet_vt_create_bitstream(device, &state->video, &state->profile.info, bytes * 2, &state->bitstream);
+static bool me_poll_wedged(void *session) {
+    struct garnet_me_state *state = session;
+    if (state->pendingStep.frame.timeline &&
+        garnet_vt_retire_surface_image(&state->imports, &state->pendingStep, 0) != VK_SUCCESS)
+        return false;
+    struct me_retire_ctx ctx = { .state = state, .emit = NULL };
+    return garnet_vt_ring_try_retire_all(&state->ring, &state->imports, me_slot_complete, &ctx);
+}
+
+static void close_me_state_or_offload(struct garnet_me_state *state) {
+    if (!state) return;
+    if (me_poll_wedged(state)) {
+        destroy_me_state_now(state);
+        return;
     }
-    return VK_SUCCESS;
+    /* Offload wedged/timed-out Vulkan session to async retirement queue so dealloc never deadlocks. */
+    (void)garnet_vt_retire_queue_enqueue(garnet_vt_global_retire_queue(), state,
+                                         me_poll_wedged, destroy_me_state_now);
+}
+
+static void me_state_retain(struct garnet_me_state *state) {
+    atomic_fetch_add_explicit(&state->refs, 1u, memory_order_relaxed);
+}
+
+static void me_state_release(struct garnet_me_state *state) {
+    if (!state) return;
+    if (atomic_fetch_sub_explicit(&state->refs, 1u, memory_order_acq_rel) == 1u)
+        close_me_state_or_offload(state);
+}
+
+static void me_retire_one_async(struct garnet_me_state *state) {
+    pthread_mutex_lock(&state->frameLock);
+    if (state->ring.inFlight == 0) {
+        if (state->pendingAsyncTasks > 0) --state->pendingAsyncTasks;
+        pthread_cond_broadcast(&state->ringCond);
+        pthread_mutex_unlock(&state->frameLock);
+        me_state_release(state);
+        return;
+    }
+
+    struct garnet_vt_ring_slot *head = &state->ring.slots[state->ring.head];
+    const bool alreadyWedged = head->state == GARNET_VT_SLOT_WEDGED;
+    const VkSemaphore timeline = head->picture.frame.timeline;
+    const uint64_t waitVal = head->picture.frame.value;
+    const VkDevice vkDev = state->owner.handles.device;
+    PFN_vkWaitSemaphores waitFn = (PFN_vkWaitSemaphores)
+        state->owner.handles.getDeviceProcAddr(vkDev, "vkWaitSemaphores");
+    const bool fastFail = state->poisoned || state->invalidated;
+    pthread_mutex_unlock(&state->frameLock);
+
+    VkResult waitRes = VK_SUCCESS;
+    if (!alreadyWedged && timeline && waitFn) {
+        const VkSemaphoreWaitInfo waitInfo = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            .semaphoreCount = 1,
+            .pSemaphores = &timeline,
+            .pValues = &waitVal,
+        };
+        waitRes = waitFn(vkDev, &waitInfo, fastFail ? 0ull : GARNET_VT_DEFAULT_TIMEOUT_NS);
+    }
+
+    pthread_mutex_lock(&state->frameLock);
+    struct me_emit_item item = {0};
+    struct me_retire_ctx ctx = { .state = state, .emit = &item };
+    if (!alreadyWedged && state->ring.inFlight > 0) {
+        const uint64_t retireTimeout = waitRes == VK_SUCCESS ? GARNET_VT_DEFAULT_TIMEOUT_NS : 1ull;
+        (void)garnet_vt_ring_retire_oldest(&state->ring, &state->imports, retireTimeout,
+                                           me_slot_complete, &ctx);
+    }
+    if (!item.valid && state->poisoned) {
+        for (uint32_t step = 0; step < state->ring.inFlight; ++step) {
+            const uint32_t idx = (state->ring.head + step) % GARNET_VT_INFLIGHT_SLOTS;
+            struct pending_me_frame *pf = &state->pendingFrames[idx];
+            if (pf->active) {
+                clear_me_dpb_slot(state, state->ring.slots[idx].targetDpbSlot,
+                                  state->ring.slots[idx].targetDpbMask);
+                quarantine_me_pixel(state, idx, pf->buffer);
+                item = (struct me_emit_item){
+                    .valid = true,
+                    .completionBlock = pf->completionBlock,
+                    .buffer = NULL,
+                    .meError = GARNET_ME_ERR_INTERNAL,
+                    .emitBuffer = false,
+                    .dropped = false,
+                    .releaseBuffer = false,
+                };
+                *pf = (struct pending_me_frame){0};
+                break;
+            }
+        }
+    }
+
+    const bool isAv1 = state->formatKey.codec == GARNET_ME_CODEC_AV1;
+    pthread_cond_broadcast(&state->ringCond);
+    pthread_mutex_unlock(&state->frameLock);
+
+    if (item.valid && item.completionBlock) {
+        GarnetMECompletionBlock cb = (GarnetMECompletionBlock)CFBridgingRelease(item.completionBlock);
+        NSError *err = item.meError == GARNET_ME_OK
+            ? nil : make_me_error(item.meError, isAv1 ? @"AV1 decode failed" : @"VP9 decode failed");
+        const MEDecodeFrameStatus status = item.dropped ? MEDecodeFrameFrameDropped : MEDecodeFrameNoStatus;
+        cb(item.emitBuffer ? item.buffer : NULL, status, err);
+    }
+    if (item.buffer && item.releaseBuffer) CVPixelBufferRelease(item.buffer);
+
+    pthread_mutex_lock(&state->frameLock);
+    if (state->pendingAsyncTasks > 0) --state->pendingAsyncTasks;
+    pthread_cond_broadcast(&state->ringCond);
+    pthread_mutex_unlock(&state->frameLock);
+
+    me_state_release(state);
+}
+
+static bool wait_me_ring_slot_locked(struct garnet_me_state *state, bool requireEmpty) {
+    while (!state->poisoned && !state->invalidated) {
+        const bool ready = requireEmpty
+            ? (state->ring.inFlight == 0 && state->pendingAsyncTasks == 0)
+            : (state->ring.inFlight < GARNET_VT_INFLIGHT_SLOTS);
+        if (ready) return true;
+        if (state->pendingAsyncTasks == 0 && state->ring.inFlight > 0) {
+            struct me_retire_ctx ctx = { .state = state, .emit = NULL };
+            if (garnet_vt_ring_drain(&state->ring, &state->imports, GARNET_VT_DEFAULT_TIMEOUT_NS,
+                                     me_slot_complete, &ctx) != VK_SUCCESS) {
+                state->poisoned = true;
+                return false;
+            }
+            continue;
+        }
+        pthread_cond_wait(&state->ringCond, &state->frameLock);
+    }
+    return false;
+}
+
+static uint64_t me_sample_budget_ns(CMSampleBufferRef sampleBuffer) {
+    if (sampleBuffer) {
+        const CMTime dur = CMSampleBufferGetDuration(sampleBuffer);
+        if (CMTIME_IS_NUMERIC(dur) && dur.value > 0 && dur.timescale > 0)
+            return garnet_me_frame_budget_ns(dur.value, dur.timescale);
+    }
+    return GARNET_ME_DEFAULT_FRAME_NS;
 }
 
 static VkResult ensure_vp9_sample_buffer(struct garnet_me_state *state, size_t bytes) {
@@ -204,25 +447,28 @@ static VkResult ensure_vp9_sample_buffer(struct garnet_me_state *state, size_t b
 
 static VkResult flush_video_step(void *context) {
     struct garnet_me_state *state = context;
-    const struct garnet_video_device *device = &state->owner.handles;
-    VkResult result = garnet_vt_end_selected_commands(device, &state->commands, true, false);
-    if (result != VK_SUCCESS) return result;
-    state->pendingStep = (struct garnet_vt_surface_image){0};
-    result = garnet_vt_submit_frame(device, &state->pendingStep.frame, state->commands.video, state->commands.timeline,
-                                    state->commands.nextSignal);
-    state->commands.nextSignal += 1u;
-    if (result != VK_SUCCESS) {
-        state->poisoned = true;
-        return result;
+    if (!state || !state->activeFlushSlot) return VK_ERROR_INITIALIZATION_FAILED;
+    const VkResult res = garnet_vt_ring_flush_video_step(&state->owner.handles, &state->imports, &state->ring,
+                                                         state->activeFlushSlot, &state->pendingStep,
+                                                         GARNET_VT_DEFAULT_TIMEOUT_NS);
+    if (res != VK_SUCCESS) state->poisoned = true;
+    return res;
+}
+
+static void apply_color_code_points(CVPixelBufferRef buffer, const bool hasColor[3],
+                                    int32_t primariesCode, int32_t transferCode, int32_t matrixCode) {
+    if (!hasColor[0] && primariesCode > 0 && primariesCode != 2) {
+        CFStringRef p = CVColorPrimariesGetStringForIntegerCodePoint(primariesCode);
+        if (p) CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, p, kCVAttachmentMode_ShouldPropagate);
     }
-    const VkResult retired = garnet_vt_retire_surface_image(&state->imports, &state->pendingStep, 2000000000ull);
-    if (retired != VK_SUCCESS) {
-        state->poisoned = true;
-        return retired;
+    if (!hasColor[1] && transferCode > 0 && transferCode != 2) {
+        CFStringRef t = CVTransferFunctionGetStringForIntegerCodePoint(transferCode);
+        if (t) CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, t, kCVAttachmentMode_ShouldPropagate);
     }
-    result = garnet_vt_begin_selected_commands(device, &state->commands, true, false);
-    if (result != VK_SUCCESS) state->poisoned = true;
-    return result;
+    if (!hasColor[2] && matrixCode > 0 && matrixCode != 2) {
+        CFStringRef m = CVYCbCrMatrixGetStringForIntegerCodePoint(matrixCode);
+        if (m) CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, m, kCVAttachmentMode_ShouldPropagate);
+    }
 }
 
 static void apply_color_attachments(const struct garnet_me_state *state, CMFormatDescriptionRef format,
@@ -254,19 +500,55 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
     if (state->formatKey.codec == GARNET_ME_CODEC_AV1 &&
         state->av1Parameters.color.flags.color_description_present_flag) {
         const StdVideoAV1ColorConfig *color = &state->av1Parameters.color;
-        if (!hasColor[0] && color->color_primaries != STD_VIDEO_AV1_COLOR_PRIMARIES_UNSPECIFIED) {
-            CFStringRef p = CVColorPrimariesGetStringForIntegerCodePoint((int32_t)color->color_primaries);
-            if (p) CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, p, kCVAttachmentMode_ShouldPropagate);
-        }
-        if (!hasColor[1] && color->transfer_characteristics != STD_VIDEO_AV1_TRANSFER_CHARACTERISTICS_UNSPECIFIED) {
-            CFStringRef t = CVTransferFunctionGetStringForIntegerCodePoint((int32_t)color->transfer_characteristics);
-            if (t) CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, t, kCVAttachmentMode_ShouldPropagate);
-        }
-        if (!hasColor[2] && color->matrix_coefficients != STD_VIDEO_AV1_MATRIX_COEFFICIENTS_UNSPECIFIED) {
-            CFStringRef m = CVYCbCrMatrixGetStringForIntegerCodePoint((int32_t)color->matrix_coefficients);
-            if (m) CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, m, kCVAttachmentMode_ShouldPropagate);
-        }
+        apply_color_code_points(buffer, hasColor, (int32_t)color->color_primaries,
+                                (int32_t)color->transfer_characteristics, (int32_t)color->matrix_coefficients);
+    } else if (state->formatKey.codec == GARNET_ME_CODEC_VP9 && state->vp9.initialized) {
+        const StdVideoVP9ColorSpace cs = state->vp9.previous.color.color_space;
+        if (cs == STD_VIDEO_VP9_COLOR_SPACE_BT_709)
+            apply_color_code_points(buffer, hasColor, 1, 1, 1);
+        else if (cs == STD_VIDEO_VP9_COLOR_SPACE_BT_2020)
+            apply_color_code_points(buffer, hasColor, 9, 14, 9);
+        else if (cs == STD_VIDEO_VP9_COLOR_SPACE_BT_601)
+            apply_color_code_points(buffer, hasColor, 6, 6, 6);
     }
+}
+
+static bool me_has_inflight_av1_conflict(const struct garnet_me_state *state,
+                                         const struct garnet_vt_av1_tu_result *summary) {
+    if (state->ring.inFlight == 0) return false;
+    if (summary->requiresSessionResize || summary->sequenceBytes || summary->needsScratchOutput ||
+        summary->frameCount > 1u || garnet_vt_ring_has_inflight_staging(&state->ring))
+        return true;
+    for (unsigned s = 0; s < STD_VIDEO_AV1_NUM_REF_FRAMES + 1; ++s) {
+        if (!state->slotImages[s].image) continue;
+        if (((summary->dpbWrittenMask & (1u << s)) || state->av1.slots[s].valid) &&
+            garnet_vt_ring_has_inflight_image(&state->ring, state->slotImages[s].image))
+            return true;
+    }
+    for (unsigned m = 0; m < STD_VIDEO_AV1_NUM_REF_FRAMES; ++m) {
+        if (state->av1Mirrors[m].image && (summary->mirrorWrittenMask & (1u << m)) &&
+            garnet_vt_ring_has_inflight_image(&state->ring, state->av1Mirrors[m].image))
+            return true;
+    }
+    return false;
+}
+
+static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
+                                         const struct garnet_vt_vp9_tu_result *summary) {
+    if (state->ring.inFlight == 0) return false;
+    if (summary->requiresSessionResize || summary->needsScratchOutput ||
+        summary->frameCount > 1u || garnet_vt_ring_has_inflight_staging(&state->ring))
+        return true;
+    for (unsigned s = 0; s < STD_VIDEO_VP9_NUM_REF_FRAMES + 1; ++s) {
+        if (!state->slotImages[s].image) continue;
+        bool referenced = (summary->dpbWrittenMask & (1u << s)) != 0;
+        for (unsigned r = 0; !referenced && r < STD_VIDEO_VP9_NUM_REF_FRAMES; ++r) {
+            if (state->vp9.references[r].slot == (int32_t)s) referenced = true;
+        }
+        if (referenced && garnet_vt_ring_has_inflight_image(&state->ring, state->slotImages[s].image))
+            return true;
+    }
+    return false;
 }
 
 @interface GarnetMediaExtDecoder : NSObject <MEVideoDecoder>
@@ -279,6 +561,7 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
 
 @implementation GarnetMediaExtDecoder {
     struct garnet_me_state *_state;
+    dispatch_queue_t _retireQueue;
 }
 
 - (nullable instancetype)initWithCodecType:(CMVideoCodecType)codecType
@@ -310,17 +593,18 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
         if (error) *error = make_me_error(GARNET_ME_ERR_ALLOCATION, @"Out of host memory");
         return nil;
     }
+    atomic_init(&state->refs, 1u);
 
     PFN_vkGetInstanceProcAddr proc = open_extension_radv(&state->radvLib);
     if (!proc) {
-        destroy_me_state(state);
+        destroy_me_state_now(state);
         if (error) *error = make_me_error(GARNET_ME_ERR_INTERNAL, @"Failed to open bundled RADV ICD");
         return nil;
     }
 
     VkResult result = garnet_vt_acquire_device(&state->owner, NULL, proc, VK_QUEUE_VIDEO_DECODE_BIT_KHR, true);
     if (result != VK_SUCCESS) {
-        destroy_me_state(state);
+        destroy_me_state_now(state);
         if (error) *error = make_me_error(garnet_me_map_vk_error((int32_t)result, false), @"Failed to acquire VCN5 Vulkan device");
         return nil;
     }
@@ -351,7 +635,10 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
         }
         if (result == VK_SUCCESS) {
             state->profile.codec.decodeAV1.filmGrainSupport = state->av1Parameters.sequence.flags.film_grain_params_present;
-            if (state->video.bitDepth == 10u) pixel = VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+            if (state->video.pictureFormat != VK_FORMAT_UNDEFINED)
+                pixel = state->video.pictureFormat;
+            else if (state->video.bitDepth == 10u)
+                pixel = VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
             fullRange = state->video.fullRange;
         }
     } else {
@@ -416,10 +703,13 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
     if (result == VK_SUCCESS && pthread_mutex_init(&state->frameLock, NULL) == 0) state->initializedFrameLock = true;
     else if (result == VK_SUCCESS) result = VK_ERROR_OUT_OF_HOST_MEMORY;
 
+    if (result == VK_SUCCESS && pthread_cond_init(&state->ringCond, NULL) == 0) state->initializedRingCond = true;
+    else if (result == VK_SUCCESS) result = VK_ERROR_OUT_OF_HOST_MEMORY;
+
     if (result == VK_SUCCESS && pthread_mutex_init(&state->imports.lock, NULL) == 0) state->importLock = true;
     else if (result == VK_SUCCESS) result = VK_ERROR_OUT_OF_HOST_MEMORY;
 
-    if (result == VK_SUCCESS) result = garnet_vt_create_commands(device, &state->commands);
+    if (result == VK_SUCCESS) result = garnet_vt_ring_init(device, false, NULL, &state->ring);
     if (result == VK_SUCCESS) {
         if (codecType == kCMVideoCodecType_AV1) {
             for (unsigned s = 0; result == VK_SUCCESS && s < STD_VIDEO_AV1_NUM_REF_FRAMES + 1; ++s) {
@@ -431,8 +721,12 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
         }
     }
 
+    dispatch_queue_t retireQueue = result == VK_SUCCESS
+        ? dispatch_queue_create("org.garnet.mediaext.retire", DISPATCH_QUEUE_SERIAL) : nil;
+    if (result == VK_SUCCESS && !retireQueue) result = VK_ERROR_OUT_OF_HOST_MEMORY;
+
     if (result != VK_SUCCESS) {
-        destroy_me_state(state);
+        destroy_me_state_now(state);
         if (error) *error = make_me_error(garnet_me_map_vk_error((int32_t)result, false), @"Failed to initialize VCN5 decoder session");
         return nil;
     }
@@ -459,6 +753,7 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
     };
 
     _pixelBufferManager = pixelBufferManager;
+    _retireQueue = retireQueue;
     _state = state;
     return self;
 }
@@ -481,14 +776,20 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
 }
 
 - (void)dealloc {
-    destroy_me_state(_state);
+    struct garnet_me_state *state = _state;
     _state = NULL;
+    if (!state) return;
+    pthread_mutex_lock(&state->frameLock);
+    state->invalidated = true;
+    pthread_cond_broadcast(&state->ringCond);
+    pthread_mutex_unlock(&state->frameLock);
+    me_state_release(state);
 }
 
 - (BOOL)isReadyForMoreMediaData {
     if (!_state) return NO;
     pthread_mutex_lock(&_state->frameLock);
-    const BOOL ready = !_state->poisoned;
+    const BOOL ready = !_state->poisoned && !_state->invalidated;
     pthread_mutex_unlock(&_state->frameLock);
     return ready;
 }
@@ -516,18 +817,39 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
 - (void)decodeAV1Sample:(CMSampleBufferRef)sampleBuffer
                  format:(CMFormatDescriptionRef)format
             doNotOutput:(BOOL)doNotOutput
-      completionHandler:(void (^)(CVImageBufferRef _Nullable, MEDecodeFrameStatus, NSError * _Nullable))completionHandler {
+      completionHandler:(GarnetMECompletionBlock)completionHandler {
     struct garnet_me_state *state = _state;
     const struct garnet_video_device *device = &state->owner.handles;
-    state->picture = (struct garnet_vt_surface_image){0};
+    const uint64_t budgetNs = me_sample_budget_ns(sampleBuffer);
 
+    if (!wait_me_ring_slot_locked(state, false)) {
+        pthread_mutex_unlock(&state->frameLock);
+        completionHandler(NULL, MEDecodeFrameNoStatus, make_me_error(GARNET_ME_ERR_INTERNAL, @"Decoder session poisoned"));
+        return;
+    }
+
+    struct garnet_vt_ring_slot *slot = NULL;
+    struct me_retire_ctx pollCtx = { .state = state, .emit = NULL };
+    VkResult result = garnet_vt_ring_acquire_slot(device, &state->ring, &state->imports, true, true,
+                                                  GARNET_VT_DEFAULT_TIMEOUT_NS, me_slot_complete, &pollCtx, &slot);
     size_t sampleBytes = 0;
     struct garnet_vt_av1_tu_result summary = { .outputMirrorIndex = -1, .outputDpbSlot = -1 };
-    VkResult result = ensure_bitstream(state, garnet_vt_sample_length(sampleBuffer));
-    if (result == VK_SUCCESS) result = garnet_vt_copy_av1_sample(sampleBuffer, &state->bitstream, &sampleBytes);
     if (result == VK_SUCCESS) {
-        result = garnet_vt_inspect_av1_tu(&state->av1Parameters, state->bitstream.mapping, sampleBytes,
+        result = garnet_vt_ring_ensure_bitstream(device, &state->video, &state->profile.info, slot,
+                                                 garnet_vt_sample_length(sampleBuffer), GARNET_ME_MAX_SAMPLE_BYTES);
+    }
+    if (result == VK_SUCCESS) result = garnet_vt_copy_av1_sample(sampleBuffer, &slot->bitstream, &sampleBytes);
+    if (result == VK_SUCCESS) {
+        result = garnet_vt_inspect_av1_tu(&state->av1Parameters, slot->bitstream.mapping, sampleBytes,
                                           state->coded, &state->av1, &summary);
+    }
+    if (result == VK_SUCCESS && me_has_inflight_av1_conflict(state, &summary)) {
+        if (!wait_me_ring_slot_locked(state, true)) {
+            garnet_vt_ring_abort_slot(&state->ring, &state->imports, slot);
+            pthread_mutex_unlock(&state->frameLock);
+            completionHandler(NULL, MEDecodeFrameNoStatus, make_me_error(GARNET_ME_ERR_INTERNAL, @"Decoder session poisoned"));
+            return;
+        }
     }
     if (result == VK_SUCCESS && summary.requiresSessionResize) {
         if (!garnet_me_dimensions_valid((int32_t)summary.sequenceExtent.width,
@@ -570,6 +892,7 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
             NSError *allocErr = nil;
             buffer = [self.pixelBufferManager createPixelBufferAndReturnError:&allocErr];
             if (!buffer) {
+                garnet_vt_ring_abort_slot(&state->ring, &state->imports, slot);
                 pthread_mutex_unlock(&state->frameLock);
                 completionHandler(NULL, MEDecodeFrameNoStatus,
                                   allocErr ?: make_me_error(GARNET_ME_ERR_ALLOCATION, @"Pixel buffer allocation failed"));
@@ -584,17 +907,15 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
     struct garnet_vt_av1_dpb pendingAv1 = {0};
     struct garnet_vt_av1_tu_result tuResult = { .outputMirrorIndex = -1, .outputDpbSlot = -1 };
     struct garnet_vt_optimal_image *downloadImg = NULL;
-    bool submitted = false;
 
     if (result == VK_SUCCESS && (summary.decodeCount || needOutputBuffer)) {
-        result = garnet_vt_begin_commands(device, &state->commands);
-        if (result == VK_SUCCESS) {
-            const VkCommandBuffer videoCmd = summary.decodeCount ? state->commands.video : VK_NULL_HANDLE;
-            result = garnet_vt_record_av1_tu(device, &state->video, &state->av1Parameters, videoCmd,
-                                             &state->bitstream, sampleBytes, state->coded, scratchOutput,
-                                             state->av1Mirrors, state->slotImages, &state->av1,
-                                             &pendingAv1, flush_video_step, state, &tuResult);
-        }
+        state->activeFlushSlot = slot;
+        const VkCommandBuffer videoCmd = summary.decodeCount ? slot->videoCmd : VK_NULL_HANDLE;
+        result = garnet_vt_record_av1_tu(device, &state->video, &state->av1Parameters, videoCmd,
+                                         &slot->bitstream, sampleBytes, state->coded, scratchOutput,
+                                         state->av1Mirrors, state->slotImages, &state->av1,
+                                         &pendingAv1, flush_video_step, state, &tuResult);
+        state->activeFlushSlot = NULL;
         if (result == VK_SUCCESS && needOutputBuffer && tuResult.hasOutput) {
             VkExtent2D recordedExtent = {0};
             if (!garnet_me_resolve_output_extent(tuResult.outputExtent.width, tuResult.outputExtent.height,
@@ -607,56 +928,81 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
                             : tuResult.outputDpbSlot >= 0 ? &state->slotImages[tuResult.outputDpbSlot]
                             : scratchOutput;
                 result = garnet_vt_prepare_optimal_download(device, &state->imports, downloadImg, &surface,
-                                                            state->commands.transfer, downloadImg->layout, &state->picture);
+                                                            slot->transferCmd, downloadImg->layout, &slot->picture);
+                if (result == VK_SUCCESS) {
+                    slot->downloadImage = downloadImg->image;
+                    slot->usedStaging = slot->picture.frame.transfers.usesStaging;
+                }
             }
         }
-        if (result == VK_SUCCESS) result = garnet_vt_end_commands(device, &state->commands);
-        if (result == VK_SUCCESS && (tuResult.decodeCount || state->picture.frame.transfers.count)) {
-            const VkCommandBuffer videoCmd = tuResult.decodeCount ? state->commands.video : VK_NULL_HANDLE;
-            result = garnet_vt_submit_frame(device, &state->picture.frame, videoCmd, state->commands.timeline,
-                                            state->commands.nextSignal);
-            state->commands.nextSignal += (tuResult.decodeCount ? 1u : 0u) +
-                                          (state->picture.frame.transfers.count ? 1u : 0u);
-            submitted = true;
-            if (result != VK_SUCCESS) state->poisoned = true;
+        const bool hasTransfer = slot->picture.frame.transfers.count != 0;
+        if (result == VK_SUCCESS && (tuResult.decodeCount || hasTransfer)) {
+            if (tuResult.decodeCount) state->initializedDpb = true;
+            state->av1 = pendingAv1;
+            if (buffer) apply_color_attachments(state, format, buffer);
+            result = garnet_vt_ring_submit_slot(device, &state->ring, slot, tuResult.decodeCount != 0,
+                                                hasTransfer, budgetNs, tuResult.outputDpbSlot,
+                                                tuResult.dpbWrittenMask, NULL);
+            if (result == VK_SUCCESS) {
+                if (downloadImg) downloadImg->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                state->pendingFrames[slot->index] = (struct pending_me_frame){
+                    .active = true,
+                    .completionBlock = CFBridgingRetain([completionHandler copy]),
+                    .buffer = buffer,
+                    .hasOutput = tuResult.hasOutput,
+                    .doNotOutput = doNotOutput ? true : false,
+                };
+                ++state->pendingAsyncTasks;
+                me_state_retain(state);
+                dispatch_queue_t q = _retireQueue;
+                pthread_mutex_unlock(&state->frameLock);
+                dispatch_async(q, ^{ me_retire_one_async(state); });
+                return;
+            }
+            state->poisoned = true;
+            clear_me_dpb_slot(state, tuResult.outputDpbSlot, tuResult.dpbWrittenMask);
+            if (slot->state == GARNET_VT_SLOT_WEDGED) {
+                quarantine_me_pixel(state, slot->index, buffer);
+                buffer = NULL;
+            } else {
+                garnet_vt_ring_abort_slot(&state->ring, &state->imports, slot);
+            }
+        } else if (slot) {
+            garnet_vt_ring_abort_slot(&state->ring, &state->imports, slot);
         }
     } else if (result == VK_SUCCESS) {
+        garnet_vt_ring_abort_slot(&state->ring, &state->imports, slot);
         pendingAv1 = state->av1;
         tuResult = summary;
-    }
-
-    const VkResult retired = submitted
-        ? garnet_vt_retire_surface_image(&state->imports, &state->picture, 2000000000ull)
-        : VK_SUCCESS;
-    if (retired != VK_SUCCESS) {
-        state->poisoned = true;
-        state->quarantinedPixel = buffer;
+    } else if (slot) {
+        garnet_vt_ring_abort_slot(&state->ring, &state->imports, slot);
     }
 
     const struct garnet_me_frame_outcome outcome =
-        garnet_me_decide_frame_outcome((int32_t)result, (int32_t)retired, tuResult.hasOutput,
+        garnet_me_decide_frame_outcome((int32_t)result, (int32_t)VK_SUCCESS, tuResult.hasOutput,
                                        doNotOutput ? true : false, state->poisoned);
-    if (outcome.meError == GARNET_ME_OK) {
-        if (tuResult.decodeCount) state->initializedDpb = true;
-        state->av1 = pendingAv1;
-        if (downloadImg) downloadImg->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        if (outcome.emitBuffer && buffer) apply_color_attachments(state, format, buffer);
-    }
+    if (outcome.meError == GARNET_ME_OK) state->av1 = pendingAv1;
 
     pthread_mutex_unlock(&state->frameLock);
     NSError *err = outcome.meError == GARNET_ME_OK ? nil : make_me_error(outcome.meError, @"AV1 decode failed");
     const MEDecodeFrameStatus status = outcome.dropped ? MEDecodeFrameFrameDropped : MEDecodeFrameNoStatus;
     completionHandler(outcome.emitBuffer ? buffer : NULL, status, err);
-    if (buffer && retired == VK_SUCCESS) CVPixelBufferRelease(buffer);
+    if (buffer) CVPixelBufferRelease(buffer);
 }
 
 - (void)decodeVP9Sample:(CMSampleBufferRef)sampleBuffer
                  format:(CMFormatDescriptionRef)format
             doNotOutput:(BOOL)doNotOutput
-      completionHandler:(void (^)(CVImageBufferRef _Nullable, MEDecodeFrameStatus, NSError * _Nullable))completionHandler {
+      completionHandler:(GarnetMECompletionBlock)completionHandler {
     struct garnet_me_state *state = _state;
     const struct garnet_video_device *device = &state->owner.handles;
-    state->picture = (struct garnet_vt_surface_image){0};
+    const uint64_t budgetNs = me_sample_budget_ns(sampleBuffer);
+
+    if (!wait_me_ring_slot_locked(state, false)) {
+        pthread_mutex_unlock(&state->frameLock);
+        completionHandler(NULL, MEDecodeFrameNoStatus, make_me_error(GARNET_ME_ERR_INTERNAL, @"Decoder session poisoned"));
+        return;
+    }
 
     const size_t rawLength = garnet_vt_sample_length(sampleBuffer);
     size_t sampleBytes = 0;
@@ -667,6 +1013,13 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
     if (result == VK_SUCCESS) {
         result = garnet_vt_inspect_vp9_tu(state->vp9Sample, sampleBytes, state->coded, state->video.bitDepth,
                                           state->video.fullRange, &state->vp9, &summary);
+    }
+    if (result == VK_SUCCESS && me_has_inflight_vp9_conflict(state, &summary)) {
+        if (!wait_me_ring_slot_locked(state, true)) {
+            pthread_mutex_unlock(&state->frameLock);
+            completionHandler(NULL, MEDecodeFrameNoStatus, make_me_error(GARNET_ME_ERR_INTERNAL, @"Decoder session poisoned"));
+            return;
+        }
     }
     if (result == VK_SUCCESS && summary.requiresSessionResize) {
         if (!garnet_me_dimensions_valid((int32_t)summary.maxFrameExtent.width,
@@ -679,8 +1032,6 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
                                                   &state->coded, &state->initializedDpb);
         }
     }
-    if (result == VK_SUCCESS && summary.decodeCount)
-        result = ensure_bitstream(state, sampleBytes + state->video.bitstreamSizeAlignment);
     for (unsigned s = 0; result == VK_SUCCESS && s < STD_VIDEO_VP9_NUM_REF_FRAMES + 1; ++s) {
         if ((summary.slotAllocMask & (1u << s)) && !state->slotImages[s].image) {
             result = garnet_vt_create_optimal_image(device, &state->profile.info, state->coded,
@@ -718,21 +1069,31 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
         }
     }
 
+    struct garnet_vt_ring_slot *slot = NULL;
+    struct me_retire_ctx pollCtx = { .state = state, .emit = NULL };
     struct garnet_vt_vp9_dpb pendingVp9 = {0};
     struct garnet_vt_vp9_tu_result tuResult = { .outputSlot = -1 };
     struct garnet_vt_optimal_image *downloadImg = NULL;
-    bool submitted = false;
 
     if (result == VK_SUCCESS && (summary.decodeCount || needOutputBuffer)) {
-        result = garnet_vt_begin_commands(device, &state->commands);
+        result = garnet_vt_ring_acquire_slot(device, &state->ring, &state->imports,
+                                             summary.decodeCount != 0, needOutputBuffer,
+                                             GARNET_VT_DEFAULT_TIMEOUT_NS, me_slot_complete, &pollCtx, &slot);
+        if (result == VK_SUCCESS && summary.decodeCount) {
+            result = garnet_vt_ring_ensure_bitstream(device, &state->video, &state->profile.info, slot,
+                                                     sampleBytes + state->video.bitstreamSizeAlignment,
+                                                     GARNET_ME_MAX_SAMPLE_BYTES);
+        }
         if (result == VK_SUCCESS && summary.decodeCount && !state->initializedDpb)
-            result = garnet_vt_record_dpb(device, &state->dpb, state->commands.video);
+            result = garnet_vt_record_dpb(device, &state->dpb, slot->videoCmd);
         if (result == VK_SUCCESS) {
-            const VkCommandBuffer videoCmd = summary.decodeCount ? state->commands.video : VK_NULL_HANDLE;
-            result = garnet_vt_record_vp9_tu(device, &state->video, videoCmd, &state->bitstream, state->vp9Sample,
+            state->activeFlushSlot = slot;
+            const VkCommandBuffer videoCmd = summary.decodeCount ? slot->videoCmd : VK_NULL_HANDLE;
+            result = garnet_vt_record_vp9_tu(device, &state->video, videoCmd, &slot->bitstream, state->vp9Sample,
                                              sampleBytes, state->coded, scratchOutput, state->slotImages,
                                              state->dpb.pictures, &state->vp9, &pendingVp9, flush_video_step, state,
                                              &tuResult);
+            state->activeFlushSlot = NULL;
         }
         if (result == VK_SUCCESS && needOutputBuffer && tuResult.hasOutput) {
             VkExtent2D recordedExtent = {0};
@@ -744,47 +1105,63 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
             } else {
                 downloadImg = tuResult.outputSlot >= 0 ? &state->slotImages[tuResult.outputSlot] : scratchOutput;
                 result = garnet_vt_prepare_optimal_download(device, &state->imports, downloadImg, &surface,
-                                                            state->commands.transfer, downloadImg->layout, &state->picture);
+                                                            slot->transferCmd, downloadImg->layout, &slot->picture);
+                if (result == VK_SUCCESS) {
+                    slot->downloadImage = downloadImg->image;
+                    slot->usedStaging = slot->picture.frame.transfers.usesStaging;
+                }
             }
         }
-        if (result == VK_SUCCESS) result = garnet_vt_end_commands(device, &state->commands);
-        if (result == VK_SUCCESS && (tuResult.decodeCount || state->picture.frame.transfers.count)) {
-            const VkCommandBuffer videoCmd = tuResult.decodeCount ? state->commands.video : VK_NULL_HANDLE;
-            result = garnet_vt_submit_frame(device, &state->picture.frame, videoCmd, state->commands.timeline,
-                                            state->commands.nextSignal);
-            state->commands.nextSignal += (tuResult.decodeCount ? 1u : 0u) +
-                                          (state->picture.frame.transfers.count ? 1u : 0u);
-            submitted = true;
-            if (result != VK_SUCCESS) state->poisoned = true;
+        const bool hasTransfer = slot && slot->picture.frame.transfers.count != 0;
+        if (result == VK_SUCCESS && (tuResult.decodeCount || hasTransfer)) {
+            if (tuResult.decodeCount) state->initializedDpb = true;
+            garnet_vt_vp9_dpb_copy(&state->vp9, &pendingVp9);
+            if (buffer) apply_color_attachments(state, format, buffer);
+            result = garnet_vt_ring_submit_slot(device, &state->ring, slot, tuResult.decodeCount != 0,
+                                                hasTransfer, budgetNs, tuResult.outputSlot,
+                                                tuResult.dpbWrittenMask, NULL);
+            if (result == VK_SUCCESS) {
+                if (downloadImg) downloadImg->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                state->pendingFrames[slot->index] = (struct pending_me_frame){
+                    .active = true,
+                    .completionBlock = CFBridgingRetain([completionHandler copy]),
+                    .buffer = buffer,
+                    .hasOutput = tuResult.hasOutput,
+                    .doNotOutput = doNotOutput ? true : false,
+                };
+                ++state->pendingAsyncTasks;
+                me_state_retain(state);
+                dispatch_queue_t q = _retireQueue;
+                pthread_mutex_unlock(&state->frameLock);
+                dispatch_async(q, ^{ me_retire_one_async(state); });
+                return;
+            }
+            state->poisoned = true;
+            clear_me_dpb_slot(state, tuResult.outputSlot, tuResult.dpbWrittenMask);
+            if (slot->state == GARNET_VT_SLOT_WEDGED) {
+                quarantine_me_pixel(state, slot->index, buffer);
+                buffer = NULL;
+            } else {
+                garnet_vt_ring_abort_slot(&state->ring, &state->imports, slot);
+            }
+        } else if (slot) {
+            garnet_vt_ring_abort_slot(&state->ring, &state->imports, slot);
         }
     } else if (result == VK_SUCCESS) {
         garnet_vt_vp9_dpb_copy(&pendingVp9, &state->vp9);
         tuResult = summary;
     }
 
-    const VkResult retired = submitted
-        ? garnet_vt_retire_surface_image(&state->imports, &state->picture, 2000000000ull)
-        : VK_SUCCESS;
-    if (retired != VK_SUCCESS) {
-        state->poisoned = true;
-        state->quarantinedPixel = buffer;
-    }
-
     const struct garnet_me_frame_outcome outcome =
-        garnet_me_decide_frame_outcome((int32_t)result, (int32_t)retired, tuResult.hasOutput,
+        garnet_me_decide_frame_outcome((int32_t)result, (int32_t)VK_SUCCESS, tuResult.hasOutput,
                                        doNotOutput ? true : false, state->poisoned);
-    if (outcome.meError == GARNET_ME_OK) {
-        if (tuResult.decodeCount) state->initializedDpb = true;
-        garnet_vt_vp9_dpb_copy(&state->vp9, &pendingVp9);
-        if (downloadImg) downloadImg->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        if (outcome.emitBuffer && buffer) apply_color_attachments(state, format, buffer);
-    }
+    if (outcome.meError == GARNET_ME_OK) garnet_vt_vp9_dpb_copy(&state->vp9, &pendingVp9);
 
     pthread_mutex_unlock(&state->frameLock);
     NSError *err = outcome.meError == GARNET_ME_OK ? nil : make_me_error(outcome.meError, @"VP9 decode failed");
     const MEDecodeFrameStatus status = outcome.dropped ? MEDecodeFrameFrameDropped : MEDecodeFrameNoStatus;
     completionHandler(outcome.emitBuffer ? buffer : NULL, status, err);
-    if (buffer && retired == VK_SUCCESS) CVPixelBufferRelease(buffer);
+    if (buffer) CVPixelBufferRelease(buffer);
 }
 
 - (void)decodeFrameFromSampleBuffer:(CMSampleBufferRef)sampleBuffer
@@ -798,6 +1175,7 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
         completionHandler(NULL, MEDecodeFrameNoStatus, make_me_error(GARNET_ME_ERR_INVALID_PARAM, @"Invalid sample buffer or format"));
         return;
     }
+
     const char *disabled = getenv("GARNET_NO_VT");
     if (disabled && strcmp(disabled, "1") == 0) {
         completionHandler(NULL, MEDecodeFrameNoStatus, make_me_error(GARNET_ME_ERR_INTERNAL, @"Garnet video disabled"));
@@ -805,7 +1183,7 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
     }
 
     pthread_mutex_lock(&_state->frameLock);
-    if (_state->poisoned) {
+    if (_state->poisoned || _state->invalidated) {
         pthread_mutex_unlock(&_state->frameLock);
         completionHandler(NULL, MEDecodeFrameNoStatus, make_me_error(GARNET_ME_ERR_INTERNAL, @"Decoder session poisoned after GPU fault"));
         return;

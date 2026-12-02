@@ -1,19 +1,27 @@
 #include "garnet_vt_device.h"
 #include "garnet_vt_av1_encode.h"
+#include "garnet_vt_debug.h"
 #include "garnet_vt_h264_encode.h"
 #include "garnet_vt_h265_encode.h"
 #include "garnet_vt_images.h"
 #include "garnet_vt_iosurface.h"
+#include "garnet_vt_pipeline.h"
 #include "garnet_vt_rate.h"
 #include "garnet_vt_reorder.h"
 #include "garnet_vt_sample.h"
 #include "spi/CMBaseObjectSPI.h"
 
 #include <VideoToolbox/VideoToolbox.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+
+_Static_assert(GARNET_VT_STATUS_ENC_MALFUNCTION == kVTVideoEncoderMalfunctionErr, "Encoder malfunction status mismatch");
+
+#define GARNET_VT_ENCODE_SLOT_BITSTREAM_BYTES (16u << 20)
 
 typedef struct OpaqueVTEncoderSession *encoder_session;
 typedef struct OpaqueVTEncoderFrame *encoder_frame;
@@ -21,6 +29,24 @@ typedef OSStatus (*encoder_factory)(FourCharCode, CFAllocatorRef, CMBaseObjectRe
 static CMBaseClassID (*encoder_class_id)(void);
 static OSStatus (*emit_encoded)(encoder_session, encoder_frame, OSStatus, VTEncodeInfoFlags, CMSampleBufferRef);
 static OSStatus (*set_pixel_attributes)(encoder_session, CFDictionaryRef);
+
+struct pending_encode_slot {
+    bool active;
+    encoder_frame frame;
+    CVPixelBufferRef activePixel;
+    CMTime pts;
+    CMTime duration;
+    CMTime dts;
+    bool sync;
+    bool av1HiddenAltref;
+};
+
+struct encode_emit_item {
+    bool valid;
+    encoder_frame frame;
+    CMSampleBufferRef sample;
+    OSStatus status;
+};
 
 struct encoder {
     struct garnet_vt_device owner;
@@ -45,12 +71,10 @@ struct encoder {
     size_t av1AltrefObuSize;
     size_t av1AltrefObuCap;
     struct garnet_vt_dpb_image dpb;
-    struct garnet_vt_output_pool inputPool;
     struct garnet_vt_import_device imports;
-    struct garnet_vt_surface_image picture;
-    struct garnet_vt_bitstream bitstream;
-    struct garnet_vt_commands commands;
-    VkQueryPool feedback;
+    struct garnet_vt_ring ring;
+    struct pending_encode_slot pendingSlots[GARNET_VT_INFLIGHT_SLOTS];
+    CVPixelBufferRef quarantinedPixels[GARNET_VT_INFLIGHT_SLOTS];
     VkExtent2D extent;
     VkExtent2D codedExtent;
     VkFormat inputFormat;
@@ -70,15 +94,23 @@ struct encoder {
     bool fullRange;
     bool emitting;
     bool padded;
+    bool poisoned;
+    bool invalidated;
     encoder_session output;
     CMVideoFormatDescriptionRef format;
     CFMutableDictionaryRef properties;
     CVPixelBufferRef stagingPixel;
-    CVPixelBufferRef quarantinedPixel;
+    dispatch_queue_t retireQueue;
     pthread_mutex_t lock;
     pthread_cond_t emitCond;
     pthread_t emitThread;
-    bool poisoned;
+    atomic_uint refs;
+    uint32_t pendingAsyncTasks;
+};
+
+struct encode_retire_ctx {
+    struct encoder *state;
+    struct encode_emit_item *emit;
 };
 
 static bool query_encoder_capabilities(const struct garnet_video_device *device, FourCharCode codec,
@@ -112,6 +144,14 @@ static struct encoder **encoder_storage(CMBaseObjectRef object) {
 static CFStringRef encoder_identifier(FourCharCode codec) {
     if (codec == kCMVideoCodecType_AV1) return CFSTR("org.garnet.vt.encoder.av1");
     return codec == kCMVideoCodecType_HEVC ? CFSTR("org.garnet.vt.encoder.hevc") : CFSTR("org.garnet.vt.encoder.avc");
+}
+
+static uint64_t cmtime_frame_budget_ns(CMTime duration, CMTime fallback) {
+    const CMTime use = (CMTIME_IS_NUMERIC(duration) && duration.value > 0 && duration.timescale > 0)
+        ? duration : fallback;
+    if (CMTIME_IS_NUMERIC(use) && use.value > 0 && use.timescale > 0)
+        return garnet_vt_frame_budget_ns(use.value, use.timescale);
+    return GARNET_VT_DEFAULT_FRAME_DUR_NS;
 }
 
 static bool parse_expected_fps(CFTypeRef value, CMTime *out) {
@@ -151,6 +191,171 @@ static bool read_color_code_point(CFStringRef key, CFTypeRef value, uint8_t *cod
     return true;
 }
 
+static OSStatus encode_error_status(VkResult result, bool malfunction) {
+    if (malfunction) return kVTVideoEncoderMalfunctionErr;
+    switch (result) {
+    case VK_ERROR_FORMAT_NOT_SUPPORTED:
+    case VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR:
+    case VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR:
+    case VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR:
+    case VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR:
+    case VK_ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR:
+        return kVTParameterErr;
+    case VK_ERROR_OUT_OF_HOST_MEMORY:
+    case VK_ERROR_OUT_OF_DEVICE_MEMORY:
+        return kVTAllocationFailedErr;
+    default:
+        return kVTVideoEncoderMalfunctionErr;
+    }
+}
+
+static bool store_av1_altref_obu(struct encoder *state, const uint8_t *payload, size_t bytes) {
+    if (!payload || !bytes) return false;
+    if (bytes > state->av1AltrefObuCap) {
+        uint8_t *buf = realloc(state->av1AltrefObu, bytes);
+        if (!buf) return false;
+        state->av1AltrefObu = buf;
+        state->av1AltrefObuCap = bytes;
+    }
+    memcpy(state->av1AltrefObu, payload, bytes);
+    state->av1AltrefObuSize = bytes;
+    return true;
+}
+
+static void quarantine_encode_pixel(struct encoder *state, uint32_t slotIdx, CVPixelBufferRef pixel) {
+    if (!pixel || slotIdx >= GARNET_VT_INFLIGHT_SLOTS) return;
+    if (pixel == state->stagingPixel) {
+        CVPixelBufferRelease(state->stagingPixel);
+        state->stagingPixel = NULL;
+    }
+    if (state->quarantinedPixels[slotIdx] && state->quarantinedPixels[slotIdx] != pixel)
+        CVPixelBufferRelease(state->quarantinedPixels[slotIdx]);
+    state->quarantinedPixels[slotIdx] = pixel;
+}
+
+static void encoder_slot_complete(void *ctxPtr, struct garnet_vt_ring_slot *slot, VkResult retired) {
+    struct encode_retire_ctx *ctx = ctxPtr;
+    struct encoder *state = ctx->state;
+    struct pending_encode_slot *ps = &state->pendingSlots[slot->index];
+
+    if (retired != VK_SUCCESS) {
+        state->poisoned = true;
+        if (ps->active) {
+            quarantine_encode_pixel(state, slot->index, ps->activePixel);
+            if (ctx->emit && !ps->av1HiddenAltref && ps->frame) {
+                *ctx->emit = (struct encode_emit_item){
+                    .valid = true,
+                    .frame = ps->frame,
+                    .sample = NULL,
+                    .status = kVTVideoEncoderMalfunctionErr,
+                };
+            }
+            *ps = (struct pending_encode_slot){0};
+        }
+        return;
+    }
+
+    if (state->ring.telemetry.lastDecodeNs > state->ring.telemetry.frameBudgetNs) {
+        VT_LOG("GARNET_VT slow encode: %llu ns > budget %llu ns (slow=%llu/%llu)\n",
+               (unsigned long long)state->ring.telemetry.lastDecodeNs,
+               (unsigned long long)state->ring.telemetry.frameBudgetNs,
+               (unsigned long long)state->ring.telemetry.slowFrames,
+               (unsigned long long)state->ring.telemetry.totalFrames);
+    }
+
+    if (!ps->active) return;
+
+    struct pending_encode_slot cur = *ps;
+    *ps = (struct pending_encode_slot){0};
+    if (cur.activePixel) CVPixelBufferRelease(cur.activePixel);
+
+    if (!ctx->emit) return;
+
+    const struct garnet_video_device *device = &state->owner.handles;
+    const VkVideoEncodeInfoKHR region = {
+        .dstBuffer = slot->bitstream.buffer,
+        .dstBufferRange = slot->bitstream.bytes,
+    };
+    const uint8_t *payload = NULL;
+    size_t bytes = 0;
+    VkResult fb = garnet_vt_read_encode_feedback(device, slot->feedback, &region,
+                                                 &slot->bitstream, &payload, &bytes);
+    if (fb != VK_SUCCESS) {
+        state->poisoned = true;
+        if (!cur.av1HiddenAltref && cur.frame) {
+            *ctx->emit = (struct encode_emit_item){
+                .valid = true,
+                .frame = cur.frame,
+                .sample = NULL,
+                .status = encode_error_status(fb, true),
+            };
+        }
+        return;
+    }
+
+    if (cur.av1HiddenAltref) {
+        if (!store_av1_altref_obu(state, payload, bytes)) state->poisoned = true;
+        return;
+    }
+
+    const bool av1 = state->codec == kCMVideoCodecType_AV1;
+    uint8_t *combined = NULL;
+    const uint8_t *sampleBytesPtr = payload;
+    size_t sampleBytesLen = bytes;
+    if (av1 && state->av1AltrefObuSize > 0) {
+        const uint8_t *tail = payload;
+        size_t tailLen = bytes;
+        /* Avoid embedding a second OBU_TEMPORAL_DELIMITER inside the same Temporal Unit. */
+        if (tailLen >= 2 && tail[0] == 0x12u && tail[1] == 0x00u) {
+            tail += 2;
+            tailLen -= 2;
+        }
+        combined = malloc(state->av1AltrefObuSize + tailLen);
+        if (!combined) {
+            state->poisoned = true;
+            *ctx->emit = (struct encode_emit_item){
+                .valid = true,
+                .frame = cur.frame,
+                .sample = NULL,
+                .status = kVTAllocationFailedErr,
+            };
+            return;
+        }
+        memcpy(combined, state->av1AltrefObu, state->av1AltrefObuSize);
+        memcpy(combined + state->av1AltrefObuSize, tail, tailLen);
+        sampleBytesPtr = combined;
+        sampleBytesLen = state->av1AltrefObuSize + tailLen;
+        state->av1AltrefObuSize = 0;
+    }
+
+    const CMSampleTimingInfo timing = {
+        .duration = cur.duration,
+        .presentationTimeStamp = cur.pts,
+        .decodeTimeStamp = cur.dts,
+    };
+    CMSampleBufferRef sample = NULL;
+    const VkResult sres = garnet_vt_create_encoded_sample(state->format, sampleBytesPtr, sampleBytesLen,
+                                                          &timing, cur.sync, &sample);
+    free(combined);
+    if (sres != VK_SUCCESS || !sample) {
+        state->poisoned = true;
+        *ctx->emit = (struct encode_emit_item){
+            .valid = true,
+            .frame = cur.frame,
+            .sample = NULL,
+            .status = encode_error_status(sres, true),
+        };
+        return;
+    }
+
+    *ctx->emit = (struct encode_emit_item){
+        .valid = true,
+        .frame = cur.frame,
+        .sample = sample,
+        .status = noErr,
+    };
+}
+
 static void release_pending_reorder(struct encoder *state) {
     for (uint32_t i = 0; i < state->reorder.pendingCount; ++i) {
         if (state->reorder.pending[i].image) {
@@ -164,15 +369,17 @@ static void release_pending_reorder(struct encoder *state) {
 
 static void destroy_encode_resources(struct encoder *state) {
     const struct garnet_video_device *device = &state->owner.handles;
-    if (state->feedback) {
-        PFN_vkDestroyQueryPool destroy = (PFN_vkDestroyQueryPool)device->getDeviceProcAddr(device->device, "vkDestroyQueryPool");
-        destroy(device->device, state->feedback, NULL);
-        state->feedback = VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < GARNET_VT_INFLIGHT_SLOTS; ++i) {
+        if (state->pendingSlots[i].active && state->pendingSlots[i].activePixel)
+            CVPixelBufferRelease(state->pendingSlots[i].activePixel);
+        state->pendingSlots[i] = (struct pending_encode_slot){0};
+        if (state->quarantinedPixels[i]) {
+            CVPixelBufferRelease(state->quarantinedPixels[i]);
+            state->quarantinedPixels[i] = NULL;
+        }
     }
-    garnet_vt_destroy_commands(device, &state->commands);
-    garnet_vt_destroy_output_pool(device, &state->inputPool);
+    garnet_vt_ring_destroy(device, &state->ring);
     garnet_vt_destroy_dpb(device, &state->dpb);
-    garnet_vt_destroy_bitstream(device, &state->bitstream);
     garnet_vt_destroy_session(device, &state->video);
     if (state->format) CFRelease(state->format);
     state->format = NULL;
@@ -184,22 +391,174 @@ static void destroy_encode_resources(struct encoder *state) {
     state->sessionInitialized = false;
 }
 
-static void finalize_encoder(CMBaseObjectRef object) {
-    struct encoder *state = *encoder_storage(object);
-    *encoder_storage(object) = NULL;
-    if (!state || garnet_vt_retire_surface_image(&state->imports, &state->picture, 0) != VK_SUCCESS)
-        return;
+static void destroy_encoder_now(void *session) {
+    struct encoder *state = session;
+    if (!state) return;
     release_pending_reorder(state);
     destroy_encode_resources(state);
     garnet_vt_import_purge(&state->imports);
-    garnet_vt_close_device(&state->owner);
+    garnet_vt_release_device(&state->owner);
     if (state->stagingPixel) CVPixelBufferRelease(state->stagingPixel);
-    if (state->quarantinedPixel) CVPixelBufferRelease(state->quarantinedPixel);
-    CFRelease(state->properties);
+    if (state->properties) CFRelease(state->properties);
+    if (state->retireQueue) dispatch_release(state->retireQueue);
     pthread_mutex_destroy(&state->imports.lock);
     pthread_cond_destroy(&state->emitCond);
     pthread_mutex_destroy(&state->lock);
     free(state);
+}
+
+static bool encoder_poll_wedged(void *session) {
+    struct encoder *state = session;
+    struct encode_retire_ctx ctx = { .state = state, .emit = NULL };
+    return garnet_vt_ring_try_retire_all(&state->ring, &state->imports, encoder_slot_complete, &ctx);
+}
+
+static void close_encoder_or_offload(struct encoder *state) {
+    if (!state) return;
+    if (encoder_poll_wedged(state)) {
+        destroy_encoder_now(state);
+        return;
+    }
+    /* Offload wedged/timed-out Vulkan encoder session to async retirement queue so Invalidate/Finalize never deadlock. */
+    (void)garnet_vt_retire_queue_enqueue(garnet_vt_global_retire_queue(), state,
+                                         encoder_poll_wedged, destroy_encoder_now);
+}
+
+static void encoder_retain(struct encoder *state) {
+    atomic_fetch_add_explicit(&state->refs, 1u, memory_order_relaxed);
+}
+
+static void encoder_release(struct encoder *state) {
+    if (!state) return;
+    if (atomic_fetch_sub_explicit(&state->refs, 1u, memory_order_acq_rel) == 1u)
+        close_encoder_or_offload(state);
+}
+
+static void retire_one_encode_async(void *arg) {
+    struct encoder *state = arg;
+    pthread_mutex_lock(&state->lock);
+    if (state->ring.inFlight == 0) {
+        if (state->pendingAsyncTasks > 0) --state->pendingAsyncTasks;
+        pthread_cond_broadcast(&state->emitCond);
+        pthread_mutex_unlock(&state->lock);
+        encoder_release(state);
+        return;
+    }
+
+    struct garnet_vt_ring_slot *head = &state->ring.slots[state->ring.head];
+    const bool alreadyWedged = head->state == GARNET_VT_SLOT_WEDGED;
+    const VkSemaphore timeline = head->picture.frame.timeline;
+    const uint64_t waitVal = head->picture.frame.value;
+    const VkDevice vkDev = state->owner.handles.device;
+    PFN_vkWaitSemaphores waitFn = (PFN_vkWaitSemaphores)
+        state->owner.handles.getDeviceProcAddr(vkDev, "vkWaitSemaphores");
+    const bool fastFail = state->poisoned || state->invalidated;
+    pthread_mutex_unlock(&state->lock);
+
+    VkResult waitRes = VK_SUCCESS;
+    if (!alreadyWedged && timeline && waitFn) {
+        const VkSemaphoreWaitInfo waitInfo = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            .semaphoreCount = 1,
+            .pSemaphores = &timeline,
+            .pValues = &waitVal,
+        };
+        waitRes = waitFn(vkDev, &waitInfo, fastFail ? 0ull : GARNET_VT_DEFAULT_TIMEOUT_NS);
+    }
+
+    pthread_mutex_lock(&state->lock);
+    struct encode_emit_item item = {0};
+    struct encode_retire_ctx ctx = { .state = state, .emit = &item };
+    if (!alreadyWedged && state->ring.inFlight > 0) {
+        const uint64_t retireTimeout = waitRes == VK_SUCCESS ? GARNET_VT_DEFAULT_TIMEOUT_NS : 1ull;
+        (void)garnet_vt_ring_retire_oldest(&state->ring, &state->imports, retireTimeout,
+                                           encoder_slot_complete, &ctx);
+    }
+    if (!item.valid && state->poisoned) {
+        for (uint32_t step = 0; step < state->ring.inFlight; ++step) {
+            const uint32_t idx = (state->ring.head + step) % GARNET_VT_INFLIGHT_SLOTS;
+            struct pending_encode_slot *ps = &state->pendingSlots[idx];
+            if (ps->active) {
+                quarantine_encode_pixel(state, idx, ps->activePixel);
+                if (!ps->av1HiddenAltref && ps->frame) {
+                    item = (struct encode_emit_item){
+                        .valid = true,
+                        .frame = ps->frame,
+                        .sample = NULL,
+                        .status = kVTVideoEncoderMalfunctionErr,
+                    };
+                }
+                *ps = (struct pending_encode_slot){0};
+                if (item.valid) break;
+            }
+        }
+    }
+
+    const bool shouldEmit = item.valid && !state->invalidated && state->output != NULL;
+    const encoder_session output = state->output;
+    if (shouldEmit) {
+        state->emitting = true;
+        state->emitThread = pthread_self();
+    }
+    pthread_cond_broadcast(&state->emitCond);
+    pthread_mutex_unlock(&state->lock);
+
+    OSStatus emitStatus = noErr;
+    if (shouldEmit) {
+        emitStatus = emit_encoded(output, item.frame, item.status, 0, item.status ? NULL : item.sample);
+    }
+    if (item.sample) CFRelease(item.sample);
+
+    pthread_mutex_lock(&state->lock);
+    if (emitStatus) state->poisoned = true;
+    if (shouldEmit) state->emitting = false;
+    if (state->pendingAsyncTasks > 0) --state->pendingAsyncTasks;
+    pthread_cond_broadcast(&state->emitCond);
+    pthread_mutex_unlock(&state->lock);
+
+    encoder_release(state);
+}
+
+static bool wait_encode_ring_locked(struct encoder *state, bool requireEmpty) {
+    const bool onEmitThread = state->emitting && pthread_equal(state->emitThread, pthread_self());
+    while (!state->poisoned && !state->invalidated) {
+        const bool ready = requireEmpty
+            ? (state->ring.inFlight == 0 && (onEmitThread || state->pendingAsyncTasks == 0))
+            : (state->ring.inFlight < GARNET_VT_INFLIGHT_SLOTS);
+        if (ready) return true;
+        if (state->pendingAsyncTasks == 0 && state->ring.inFlight > 0) {
+            struct encode_retire_ctx ctx = { .state = state, .emit = NULL };
+            if (garnet_vt_ring_drain(&state->ring, &state->imports, GARNET_VT_DEFAULT_TIMEOUT_NS,
+                                     encoder_slot_complete, &ctx) != VK_SUCCESS) {
+                state->poisoned = true;
+                return false;
+            }
+            continue;
+        }
+        pthread_cond_wait(&state->emitCond, &state->lock);
+    }
+    return false;
+}
+
+static OSStatus invalidate_encoder(CMBaseObjectRef object) {
+    struct encoder *state = *encoder_storage(object);
+    if (!state) return noErr;
+    pthread_mutex_lock(&state->lock);
+    state->invalidated = true;
+    pthread_cond_broadcast(&state->emitCond);
+    pthread_mutex_unlock(&state->lock);
+    return noErr;
+}
+
+static void finalize_encoder(CMBaseObjectRef object) {
+    struct encoder *state = *encoder_storage(object);
+    *encoder_storage(object) = NULL;
+    if (!state) return;
+    pthread_mutex_lock(&state->lock);
+    state->invalidated = true;
+    pthread_cond_broadcast(&state->emitCond);
+    pthread_mutex_unlock(&state->lock);
+    encoder_release(state);
 }
 
 static OSStatus start_encoder(CMBaseObjectRef object, encoder_session output, CMVideoDimensions dimensions) {
@@ -374,6 +733,8 @@ static OSStatus set_encoder_property(CMBaseObjectRef object, CFStringRef key, CF
                 CFRelease(state->properties);
                 state->properties = candidate;
                 state->frameDuration = duration;
+                garnet_vt_telemetry_update_budget(&state->ring.telemetry,
+                                                  cmtime_frame_budget_ns(duration, state->frameDuration));
                 state->rate = nextRate;
                 garnet_vt_rate_control_rebind(&state->rate);
                 if (needsUpdate) {
@@ -617,11 +978,15 @@ static VkResult create_encode_session(struct encoder *state, VkFormat input, uin
         if (av1) result = garnet_vt_create_av1_encode_format(device, &state->video, state->extent, depth, av1Level, &state->format);
         else result = garnet_vt_create_h26x_encode_format(device, &state->video, 0, 0, 0, &state->format);
     }
-    if (result == VK_SUCCESS) result = garnet_vt_create_commands(device, &state->commands);
     if (result == VK_SUCCESS) result = garnet_vt_create_dpb(device, &state->profile.info, coded, dpb, dpbSlots, true, &state->dpb);
-    if (result == VK_SUCCESS)
-        result = garnet_vt_create_bitstream(device, &state->video, &state->profile.info, 32u << 20, &state->bitstream);
-    if (result == VK_SUCCESS) result = garnet_vt_create_encode_feedback(device, &state->profile.info, &state->feedback);
+    if (result == VK_SUCCESS) result = garnet_vt_ring_init(device, true, &state->profile.info, &state->ring);
+    if (result == VK_SUCCESS) {
+        garnet_vt_telemetry_init(&state->ring.telemetry, cmtime_frame_budget_ns(duration, duration));
+        for (uint32_t i = 0; result == VK_SUCCESS && i < GARNET_VT_INFLIGHT_SLOTS; ++i) {
+            result = garnet_vt_create_bitstream(device, &state->video, &state->profile.info,
+                                                GARNET_VT_ENCODE_SLOT_BITSTREAM_BYTES, &state->ring.slots[i].bitstream);
+        }
+    }
     if (result == VK_SUCCESS) {
         state->dpbSlots = dpbSlots;
         state->dpbInitialized = false;
@@ -634,26 +999,8 @@ static VkResult create_encode_session(struct encoder *state, VkFormat input, uin
     return result;
 }
 
-static OSStatus encode_error_status(VkResult result, bool malfunction) {
-    if (malfunction) return kVTVideoEncoderMalfunctionErr;
-    switch (result) {
-    case VK_ERROR_FORMAT_NOT_SUPPORTED:
-    case VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR:
-    case VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR:
-    case VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR:
-    case VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR:
-    case VK_ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR:
-        return kVTParameterErr;
-    case VK_ERROR_OUT_OF_HOST_MEMORY:
-    case VK_ERROR_OUT_OF_DEVICE_MEMORY:
-        return kVTAllocationFailedErr;
-    default:
-        return kVTVideoEncoderMalfunctionErr;
-    }
-}
-
-static bool describe_encode_pixel(struct encoder *state, CVPixelBufferRef image, OSType pixel, VkFormat input,
-                                  struct garnet_vt_surface *surface, CVPixelBufferRef *activePixelOut) {
+static bool describe_encode_pixel_locked(struct encoder *state, CVPixelBufferRef image, OSType pixel, VkFormat input,
+                                         struct garnet_vt_surface *surface, CVPixelBufferRef *activePixelOut) {
     CVPixelBufferRef activePixel = image;
     IOSurfaceRef io = CVPixelBufferGetIOSurface(image);
     bool described = false;
@@ -664,6 +1011,8 @@ static bool describe_encode_pixel(struct encoder *state, CVPixelBufferRef image,
                     surface->layout.format == input;
     }
     if (!described) {
+        /* Drain in-flight ring before overwriting shared CPU stagingPixel. */
+        if (!wait_encode_ring_locked(state, true)) return false;
         described = garnet_vt_stage_pixel_buffer(image, &state->stagingPixel, state->extent.width,
                                                  state->extent.height, pixel, surface);
         activePixel = state->stagingPixel;
@@ -672,28 +1021,13 @@ static bool describe_encode_pixel(struct encoder *state, CVPixelBufferRef image,
     return described;
 }
 
-static bool store_av1_altref_obu(struct encoder *state, const uint8_t *payload, size_t bytes) {
-    if (!payload || !bytes) return false;
-    if (bytes > state->av1AltrefObuCap) {
-        uint8_t *buf = realloc(state->av1AltrefObu, bytes);
-        if (!buf) return false;
-        state->av1AltrefObu = buf;
-        state->av1AltrefObuCap = bytes;
-    }
-    memcpy(state->av1AltrefObu, payload, bytes);
-    state->av1AltrefObuSize = bytes;
-    return true;
-}
-
-/* Called with state->lock held, !state->emitting, !state->poisoned; returns with state->lock unlocked. */
+/* Called with state->lock held, !state->poisoned; returns with state->lock unlocked. */
 static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
                                  struct garnet_vt_reorder_job *jobs, uint32_t jobCount) {
     const struct garnet_video_device *device = &state->owner.handles;
     const bool av1 = state->codec == kCMVideoCodecType_AV1;
     const bool hevc = state->codec == kCMVideoCodecType_HEVC;
     const encoder_session output = state->output;
-    state->emitting = true;
-    state->emitThread = pthread_self();
     CFRetain((CFTypeRef)object);
 
     OSStatus status = noErr;
@@ -703,8 +1037,14 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
         const CMTime jobDur = job->input.duration.timescale > 0
             ? CMTimeMake(job->input.duration.value, job->input.duration.timescale)
             : state->frameDuration;
+        const uint64_t budgetNs = cmtime_frame_budget_ns(jobDur, state->frameDuration);
 
         if (job->av1EmitShowExisting) {
+            /* Drain prior in-flight frames so show_existing OBU emits in strict FIFO order. */
+            if (!wait_encode_ring_locked(state, true)) {
+                status = kVTVideoEncoderMalfunctionErr;
+                break;
+            }
             uint8_t obu[3];
             const size_t obuBytes = garnet_vt_av1_write_show_existing_obu(job->showExistingMapIdx, obu);
             const CMSampleTimingInfo timing = {
@@ -719,10 +1059,14 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
                 status = encode_error_status(sampleRes, true);
                 break;
             }
+            state->emitting = true;
+            state->emitThread = pthread_self();
             pthread_mutex_unlock(&state->lock);
             const OSStatus emitStatus = emit_encoded(output, (encoder_frame)job->input.frame, noErr, 0, sample);
             CFRelease(sample);
             pthread_mutex_lock(&state->lock);
+            state->emitting = false;
+            pthread_cond_broadcast(&state->emitCond);
             if (emitStatus) {
                 state->poisoned = true;
                 status = emitStatus;
@@ -738,10 +1082,15 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
             status = kVTVideoEncoderMalfunctionErr;
             break;
         }
+        const bool needEmpty = garnet_vt_ring_has_inflight_staging(&state->ring);
+        if (!wait_encode_ring_locked(state, needEmpty)) {
+            status = kVTVideoEncoderMalfunctionErr;
+            break;
+        }
         const OSType pixel = CVPixelBufferGetPixelFormatType(jobPixel);
         struct garnet_vt_surface surface;
         CVPixelBufferRef activePixel = NULL;
-        if (!describe_encode_pixel(state, jobPixel, pixel, state->inputFormat, &surface, &activePixel)) {
+        if (!describe_encode_pixel_locked(state, jobPixel, pixel, state->inputFormat, &surface, &activePixel)) {
             CVPixelBufferRelease(jobPixel);
             job->input.image = NULL;
             state->poisoned = true;
@@ -749,14 +1098,16 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
             break;
         }
 
-        VkResult result = garnet_vt_begin_commands(device, &state->commands);
+        struct garnet_vt_ring_slot *slot = NULL;
+        struct encode_retire_ctx pollCtx = { .state = state, .emit = NULL };
+        VkResult result = garnet_vt_ring_acquire_slot(device, &state->ring, &state->imports, true, true,
+                                                      GARNET_VT_DEFAULT_TIMEOUT_NS, encoder_slot_complete,
+                                                      &pollCtx, &slot);
         if (result == VK_SUCCESS && !state->dpbInitialized)
-            result = garnet_vt_record_dpb(device, &state->dpb, state->commands.video);
+            result = garnet_vt_record_dpb(device, &state->dpb, slot->videoCmd);
         if (result == VK_SUCCESS)
-            result = garnet_vt_prepare_pooled_surface(device, &state->imports, &state->inputPool, &surface,
-                                                      state->codedExtent, &state->profile.info,
-                                                      state->commands.video, state->commands.transfer,
-                                                      false, &state->picture);
+            result = garnet_vt_ring_prepare_surface(device, &state->imports, slot, &surface,
+                                                    state->codedExtent, &state->profile.info, false);
 
         const bool pendingReset = state->rate.pendingUpdate &&
             (!state->rate.previousInfo ||
@@ -770,7 +1121,7 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
         StdVideoEncodeAV1ReferenceInfo av1Out = {0};
         if (result == VK_SUCCESS) {
             PFN_vkResetQueryPool reset = (PFN_vkResetQueryPool)device->getDeviceProcAddr(device->device, "vkResetQueryPool");
-            reset(device->device, state->feedback, 0, 1);
+            reset(device->device, slot->feedback, 0, 1);
             if (av1) {
                 const struct garnet_vt_av1_encode_pic pic = {
                     .dpbSlotCount = state->dpbSlots,
@@ -787,9 +1138,9 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
                     .initialized = state->sessionInitialized,
                     .dpbRefs = state->av1Slots,
                 };
-                result = garnet_vt_record_av1_encode_pic(device, &state->video, state->commands.video, &state->bitstream,
-                                                         &state->picture.resource, state->dpb.pictures, &pic,
-                                                         (uint32_t)state->qp, jobRate, state->feedback, &av1Out);
+                result = garnet_vt_record_av1_encode_pic(device, &state->video, slot->videoCmd, &slot->bitstream,
+                                                         &slot->picture.resource, state->dpb.pictures, &pic,
+                                                         (uint32_t)state->qp, jobRate, slot->feedback, &av1Out);
             } else if (hevc) {
                 const StdVideoH265PictureType picType =
                     job->picType == GARNET_VT_ENC_PIC_IDR ? STD_VIDEO_H265_PICTURE_TYPE_IDR :
@@ -807,9 +1158,9 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
                     .initialized = state->sessionInitialized,
                     .dpbRefs = state->hevcSlots,
                 };
-                result = garnet_vt_record_h265_encode_pic(device, &state->video, state->commands.video, &state->bitstream,
-                                                          &state->picture.resource, state->dpb.pictures, &pic,
-                                                          state->qp, jobRate, state->feedback, &hevcOut);
+                result = garnet_vt_record_h265_encode_pic(device, &state->video, slot->videoCmd, &slot->bitstream,
+                                                          &slot->picture.resource, state->dpb.pictures, &pic,
+                                                          state->qp, jobRate, slot->feedback, &hevcOut);
             } else {
                 const StdVideoH264PictureType picType =
                     job->picType == GARNET_VT_ENC_PIC_IDR ? STD_VIDEO_H264_PICTURE_TYPE_IDR :
@@ -828,126 +1179,74 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
                     .initialized = state->sessionInitialized,
                     .dpbRefs = state->h264Slots,
                 };
-                result = garnet_vt_record_h264_encode_pic(device, &state->video, state->commands.video, &state->bitstream,
-                                                          &state->picture.resource, state->dpb.pictures, &pic,
-                                                          state->qp, jobRate, state->feedback, &h264Out);
+                result = garnet_vt_record_h264_encode_pic(device, &state->video, slot->videoCmd, &slot->bitstream,
+                                                          &slot->picture.resource, state->dpb.pictures, &pic,
+                                                          state->qp, jobRate, slot->feedback, &h264Out);
             }
         }
-        if (result == VK_SUCCESS) result = garnet_vt_end_commands(device, &state->commands);
-        bool submitted = false;
+
         if (result == VK_SUCCESS) {
-            result = garnet_vt_submit_frame(device, &state->picture.frame, state->commands.video, state->commands.timeline,
-                                            state->commands.nextSignal);
-            state->commands.nextSignal += 2;
-            submitted = true;
-        }
-        const VkResult retired = garnet_vt_retire_surface_image(&state->imports, &state->picture, 2000000000ull);
-        if (retired != VK_SUCCESS) {
-            if (state->quarantinedPixel) CVPixelBufferRelease(state->quarantinedPixel);
-            state->quarantinedPixel = CVPixelBufferRetain(activePixel);
-            if (activePixel == state->stagingPixel) {
-                CVPixelBufferRelease(state->stagingPixel);
-                state->stagingPixel = NULL;
+            CVPixelBufferRef retainedActive = CVPixelBufferRetain(activePixel);
+            result = garnet_vt_ring_submit_slot(device, &state->ring, slot, true, true, budgetNs, -1, 0, NULL);
+            if (result == VK_SUCCESS) {
+                const bool sync = (job->picType == GARNET_VT_ENC_PIC_IDR);
+                state->dpbInitialized = true;
+                state->sessionInitialized = true;
+                if (av1) state->av1Slots[job->setupSlot] = av1Out;
+                else if (hevc) state->hevcSlots[job->setupSlot] = hevcOut;
+                else state->h264Slots[job->setupSlot] = h264Out;
+                if (jobRate == &state->rate) {
+                    state->appliedRate = state->rate;
+                    state->appliedRate.pendingUpdate = false;
+                    state->appliedRate.previousInfo = NULL;
+                    garnet_vt_rate_control_rebind(&state->appliedRate);
+                    state->rate.pendingUpdate = false;
+                    state->rate.previousInfo = NULL;
+                }
+                if (!job->av1HiddenAltref) {
+                    if (sync) {
+                        state->framesSinceKey = 1;
+                        state->lastKeyPts = jobPts;
+                        state->hasLastKeyPts = true;
+                    } else {
+                        ++state->framesSinceKey;
+                    }
+                }
+                state->pendingSlots[slot->index] = (struct pending_encode_slot){
+                    .active = true,
+                    .frame = (encoder_frame)job->input.frame,
+                    .activePixel = retainedActive,
+                    .pts = jobPts,
+                    .duration = jobDur,
+                    .dts = av1 ? kCMTimeInvalid : CMTimeMake(job->dts.value, job->dts.timescale),
+                    .sync = sync,
+                    .av1HiddenAltref = job->av1HiddenAltref,
+                };
+                ++state->pendingAsyncTasks;
+                encoder_retain(state);
+                CVPixelBufferRelease(jobPixel);
+                job->input.image = NULL;
+                dispatch_async_f(state->retireQueue, state, retire_one_encode_async);
+                continue;
             }
+            state->poisoned = true;
+            if (slot->state == GARNET_VT_SLOT_WEDGED) {
+                quarantine_encode_pixel(state, slot->index, retainedActive);
+            } else {
+                CVPixelBufferRelease(retainedActive);
+                garnet_vt_ring_abort_slot(&state->ring, &state->imports, slot);
+            }
+            CVPixelBufferRelease(jobPixel);
+            job->input.image = NULL;
+            status = encode_error_status(result, true);
+            break;
         }
+
+        if (slot) garnet_vt_ring_abort_slot(&state->ring, &state->imports, slot);
         CVPixelBufferRelease(jobPixel);
         job->input.image = NULL;
-
-        if (result != VK_SUCCESS || retired != VK_SUCCESS) {
-            if (submitted) state->poisoned = true;
-            status = encode_error_status(result, submitted || state->poisoned);
-            break;
-        }
-
-        state->dpbInitialized = true;
-        state->sessionInitialized = true;
-        if (av1) state->av1Slots[job->setupSlot] = av1Out;
-        else if (hevc) state->hevcSlots[job->setupSlot] = hevcOut;
-        else state->h264Slots[job->setupSlot] = h264Out;
-        if (jobRate == &state->rate) {
-            state->appliedRate = state->rate;
-            state->appliedRate.pendingUpdate = false;
-            state->appliedRate.previousInfo = NULL;
-            garnet_vt_rate_control_rebind(&state->appliedRate);
-            state->rate.pendingUpdate = false;
-            state->rate.previousInfo = NULL;
-        }
-
-        const VkVideoEncodeInfoKHR region = { .dstBuffer = state->bitstream.buffer, .dstBufferRange = state->bitstream.bytes };
-        const uint8_t *payload = NULL;
-        size_t bytes = 0;
-        result = garnet_vt_read_encode_feedback(device, state->feedback, &region, &state->bitstream, &payload, &bytes);
-        if (result != VK_SUCCESS) {
-            state->poisoned = true;
-            status = encode_error_status(result, true);
-            break;
-        }
-
-        if (job->av1HiddenAltref) {
-            if (!store_av1_altref_obu(state, payload, bytes)) {
-                state->poisoned = true;
-                status = kVTAllocationFailedErr;
-                break;
-            }
-            continue;
-        }
-
-        uint8_t *combined = NULL;
-        const uint8_t *sampleBytesPtr = payload;
-        size_t sampleBytesLen = bytes;
-        if (av1 && state->av1AltrefObuSize > 0) {
-            const uint8_t *tail = payload;
-            size_t tailLen = bytes;
-            /* Avoid embedding a second OBU_TEMPORAL_DELIMITER inside the same Temporal Unit. */
-            if (tailLen >= 2 && tail[0] == 0x12u && tail[1] == 0x00u) {
-                tail += 2;
-                tailLen -= 2;
-            }
-            combined = malloc(state->av1AltrefObuSize + tailLen);
-            if (!combined) {
-                state->poisoned = true;
-                status = kVTAllocationFailedErr;
-                break;
-            }
-            memcpy(combined, state->av1AltrefObu, state->av1AltrefObuSize);
-            memcpy(combined + state->av1AltrefObuSize, tail, tailLen);
-            sampleBytesPtr = combined;
-            sampleBytesLen = state->av1AltrefObuSize + tailLen;
-            state->av1AltrefObuSize = 0;
-        }
-
-        const CMTime jobDts = av1 ? kCMTimeInvalid : CMTimeMake(job->dts.value, job->dts.timescale);
-        const CMSampleTimingInfo timing = {
-            .duration = jobDur,
-            .presentationTimeStamp = jobPts,
-            .decodeTimeStamp = jobDts,
-        };
-        const bool sync = (job->picType == GARNET_VT_ENC_PIC_IDR);
-        CMSampleBufferRef sample = NULL;
-        result = garnet_vt_create_encoded_sample(state->format, sampleBytesPtr, sampleBytesLen, &timing, sync, &sample);
-        free(combined);
-        if (result != VK_SUCCESS || !sample) {
-            state->poisoned = true;
-            status = encode_error_status(result, true);
-            break;
-        }
-
-        pthread_mutex_unlock(&state->lock);
-        const OSStatus emitStatus = emit_encoded(output, (encoder_frame)job->input.frame, noErr, 0, sample);
-        CFRelease(sample);
-        pthread_mutex_lock(&state->lock);
-        if (emitStatus) {
-            state->poisoned = true;
-            status = emitStatus;
-            break;
-        }
-        if (sync) {
-            state->framesSinceKey = 1;
-            state->lastKeyPts = jobPts;
-            state->hasLastKeyPts = true;
-        } else {
-            ++state->framesSinceKey;
-        }
+        status = encode_error_status(result, state->poisoned);
+        break;
     }
 
     for (uint32_t j = 0; j < jobCount; ++j) {
@@ -957,8 +1256,6 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
         }
     }
     if (state->poisoned) release_pending_reorder(state);
-    state->emitting = false;
-    pthread_cond_broadcast(&state->emitCond);
     pthread_mutex_unlock(&state->lock);
     CFRelease((CFTypeRef)object);
     return status;
@@ -975,14 +1272,11 @@ static OSStatus encode_frame(CMBaseObjectRef object, encoder_frame frame, CVImag
     const VkFormat input = garnet_vt_encode_surface_format_range(pixel, &depth, &fullRange);
     if (input == VK_FORMAT_UNDEFINED) return kVTParameterErr;
     pthread_mutex_lock(&state->lock);
-    while (state->emitting) {
-        if (pthread_equal(state->emitThread, pthread_self())) {
-            pthread_mutex_unlock(&state->lock);
-            return kVTVideoEncoderMalfunctionErr;
-        }
-        pthread_cond_wait(&state->emitCond, &state->lock);
+    if (state->emitting && pthread_equal(state->emitThread, pthread_self())) {
+        pthread_mutex_unlock(&state->lock);
+        return kVTVideoEncoderMalfunctionErr;
     }
-    if (state->poisoned) {
+    if (state->poisoned || state->invalidated) {
         pthread_mutex_unlock(&state->lock);
         return kVTVideoEncoderMalfunctionErr;
     }
@@ -1031,32 +1325,40 @@ static OSStatus encode_frame(CMBaseObjectRef object, encoder_frame frame, CVImag
             pthread_mutex_unlock(&state->lock);
             return kVTParameterErr;
         }
+        if (info) *info = kVTEncodeInfo_Asynchronous;
         if (jobCount == 0) {
-            if (info) *info = kVTEncodeInfo_Asynchronous;
             pthread_mutex_unlock(&state->lock);
             return noErr;
         }
-        if (info) *info = 0;
         return run_reorder_jobs(object, state, jobs, jobCount);
+    }
+
+    const bool needEmpty = garnet_vt_ring_has_inflight_staging(&state->ring);
+    if (!wait_encode_ring_locked(state, needEmpty)) {
+        pthread_mutex_unlock(&state->lock);
+        return kVTVideoEncoderMalfunctionErr;
     }
 
     struct garnet_vt_surface surface;
     CVPixelBufferRef activePixel = NULL;
-    if (!describe_encode_pixel(state, image, pixel, input, &surface, &activePixel)) {
+    if (!describe_encode_pixel_locked(state, image, pixel, input, &surface, &activePixel)) {
         pthread_mutex_unlock(&state->lock);
-        return kVTParameterErr;
+        return state->poisoned ? kVTVideoEncoderMalfunctionErr : kVTParameterErr;
     }
-    result = garnet_vt_begin_commands(device, &state->commands);
+
+    struct garnet_vt_ring_slot *slot = NULL;
+    struct encode_retire_ctx pollCtx = { .state = state, .emit = NULL };
+    result = garnet_vt_ring_acquire_slot(device, &state->ring, &state->imports, true, true,
+                                         GARNET_VT_DEFAULT_TIMEOUT_NS, encoder_slot_complete,
+                                         &pollCtx, &slot);
     if (result == VK_SUCCESS && !state->dpbInitialized)
-        result = garnet_vt_record_dpb(device, &state->dpb, state->commands.video);
+        result = garnet_vt_record_dpb(device, &state->dpb, slot->videoCmd);
     if (result == VK_SUCCESS)
-        result = garnet_vt_prepare_pooled_surface(device, &state->imports, &state->inputPool, &surface,
-                                                  state->codedExtent,
-                                                  &state->profile.info, state->commands.video, state->commands.transfer,
-                                                  false, &state->picture);
-    struct garnet_vt_h264_encode_state pending;
-    struct garnet_vt_h265_encode_state hevcPending;
-    struct garnet_vt_av1_encode_state av1Pending;
+        result = garnet_vt_ring_prepare_surface(device, &state->imports, slot, &surface,
+                                                state->codedExtent, &state->profile.info, false);
+    struct garnet_vt_h264_encode_state pending = {0};
+    struct garnet_vt_h265_encode_state hevcPending = {0};
+    struct garnet_vt_av1_encode_state av1Pending = {0};
     const bool hasPrior = av1 ? state->av1Reference.valid : hevc ? state->hevcReference.valid : state->reference.valid;
     const double elapsedSec = state->hasLastKeyPts ? CMTimeGetSeconds(CMTimeSubtract(pts, state->lastKeyPts)) : 0.0;
     const bool keyframe = garnet_vt_encode_should_keyframe(
@@ -1064,92 +1366,78 @@ static OSStatus encode_frame(CMBaseObjectRef object, encoder_frame frame, CVImag
         elapsedSec, state->maxKeyInterval, state->maxKeyDurationSec);
     if (result == VK_SUCCESS) {
         PFN_vkResetQueryPool reset = (PFN_vkResetQueryPool)device->getDeviceProcAddr(device->device, "vkResetQueryPool");
-        reset(device->device, state->feedback, 0, 1);
+        reset(device->device, slot->feedback, 0, 1);
         if (av1)
-            result = garnet_vt_record_av1_encode(device, &state->video, state->commands.video, &state->bitstream,
-                &state->picture.resource, state->dpb.pictures, &state->av1Reference, keyframe,
-                state->padded, state->qp, &state->rate, state->feedback, &av1Pending);
+            result = garnet_vt_record_av1_encode(device, &state->video, slot->videoCmd, &slot->bitstream,
+                &slot->picture.resource, state->dpb.pictures, &state->av1Reference, keyframe,
+                state->padded, state->qp, &state->rate, slot->feedback, &av1Pending);
         else if (hevc)
-            result = garnet_vt_record_h265_encode(device, &state->video, state->commands.video, &state->bitstream,
-                &state->picture.resource, state->dpb.pictures, &state->hevcReference, keyframe,
-                state->qp, &state->rate, state->feedback, &hevcPending);
+            result = garnet_vt_record_h265_encode(device, &state->video, slot->videoCmd, &slot->bitstream,
+                &slot->picture.resource, state->dpb.pictures, &state->hevcReference, keyframe,
+                state->qp, &state->rate, slot->feedback, &hevcPending);
         else
-            result = garnet_vt_record_h264_encode(device, &state->video, state->commands.video, &state->bitstream,
-                &state->picture.resource, state->dpb.pictures, &state->reference, keyframe,
-                state->qp, &state->rate, state->feedback, &pending);
+            result = garnet_vt_record_h264_encode(device, &state->video, slot->videoCmd, &slot->bitstream,
+                &slot->picture.resource, state->dpb.pictures, &state->reference, keyframe,
+                state->qp, &state->rate, slot->feedback, &pending);
     }
-    if (result == VK_SUCCESS) result = garnet_vt_end_commands(device, &state->commands);
-    bool submitted = false;
+
     if (result == VK_SUCCESS) {
-        result = garnet_vt_submit_frame(device, &state->picture.frame, state->commands.video, state->commands.timeline,
-                                        state->commands.nextSignal);
-        state->commands.nextSignal += 2;
-        submitted = true;
-    }
-    const VkResult retired = garnet_vt_retire_surface_image(&state->imports, &state->picture, 2000000000ull);
-    if (retired != VK_SUCCESS) {
-        state->quarantinedPixel = CVPixelBufferRetain(activePixel);
-        if (activePixel == state->stagingPixel) {
-            CVPixelBufferRelease(state->stagingPixel);
-            state->stagingPixel = NULL;
-        }
-    }
-    CMSampleBufferRef sample = NULL;
-    bool sync = false;
-    if (result == VK_SUCCESS && retired == VK_SUCCESS) {
-        /* GPU command buffer retired: commit applied rate before unlocking for emit_encoded re-entrancy. */
-        state->dpbInitialized = true;
-        state->sessionInitialized = true;
-        state->appliedRate = state->rate;
-        state->appliedRate.pendingUpdate = false;
-        state->appliedRate.previousInfo = NULL;
-        garnet_vt_rate_control_rebind(&state->appliedRate);
-        state->rate.pendingUpdate = false;
-        state->rate.previousInfo = NULL;
-        const VkVideoEncodeInfoKHR region = { .dstBuffer = state->bitstream.buffer, .dstBufferRange = state->bitstream.bytes };
-        const uint8_t *payload;
-        size_t bytes;
-        result = garnet_vt_read_encode_feedback(device, state->feedback, &region, &state->bitstream, &payload, &bytes);
+        const uint64_t budgetNs = cmtime_frame_budget_ns(duration, state->frameDuration);
+        CVPixelBufferRef retainedActive = CVPixelBufferRetain(activePixel);
+        result = garnet_vt_ring_submit_slot(device, &state->ring, slot, true, true, budgetNs, -1, 0, NULL);
         if (result == VK_SUCCESS) {
-            const CMSampleTimingInfo timing = { .duration = duration, .presentationTimeStamp = pts, .decodeTimeStamp = kCMTimeInvalid };
-            sync = av1 ? av1Pending.reference.frame_type == STD_VIDEO_AV1_FRAME_TYPE_KEY :
+            const bool sync = av1 ? av1Pending.reference.frame_type == STD_VIDEO_AV1_FRAME_TYPE_KEY :
                 hevc ? hevcPending.reference.PicOrderCntVal == 0 : pending.reference.FrameNum == 0;
-            result = garnet_vt_create_encoded_sample(state->format, payload, bytes, &timing, sync, &sample);
+            state->dpbInitialized = true;
+            state->sessionInitialized = true;
+            state->appliedRate = state->rate;
+            state->appliedRate.pendingUpdate = false;
+            state->appliedRate.previousInfo = NULL;
+            garnet_vt_rate_control_rebind(&state->appliedRate);
+            state->rate.pendingUpdate = false;
+            state->rate.previousInfo = NULL;
+            if (av1) state->av1Reference = av1Pending;
+            else if (hevc) state->hevcReference = hevcPending;
+            else state->reference = pending;
+            if (sync) {
+                state->framesSinceKey = 1;
+                state->lastKeyPts = pts;
+                state->hasLastKeyPts = true;
+            } else {
+                ++state->framesSinceKey;
+            }
+            state->pendingSlots[slot->index] = (struct pending_encode_slot){
+                .active = true,
+                .frame = frame,
+                .activePixel = retainedActive,
+                .pts = pts,
+                .duration = duration,
+                .dts = kCMTimeInvalid,
+                .sync = sync,
+                .av1HiddenAltref = false,
+            };
+            ++state->pendingAsyncTasks;
+            encoder_retain(state);
+            pthread_mutex_unlock(&state->lock);
+            if (info) *info = kVTEncodeInfo_Asynchronous;
+            dispatch_async_f(state->retireQueue, state, retire_one_encode_async);
+            return noErr;
         }
-    }
-    if (submitted && (result != VK_SUCCESS || retired != VK_SUCCESS)) state->poisoned = true;
-    const bool poisoned = state->poisoned;
-    const encoder_session output = state->output;
-    state->emitting = sample != NULL;
-    if (sample) {
-        state->emitThread = pthread_self();
-        CFRetain((CFTypeRef)object);
-    }
-    pthread_mutex_unlock(&state->lock);
-    if (!sample) return encode_error_status(result, submitted || poisoned);
-    if (info) *info = 0;
-    const OSStatus status = emit_encoded(output, frame, noErr, 0, sample);
-    CFRelease(sample);
-    pthread_mutex_lock(&state->lock);
-    if (status) {
         state->poisoned = true;
-    } else {
-        if (av1) state->av1Reference = av1Pending;
-        else if (hevc) state->hevcReference = hevcPending;
-        else state->reference = pending;
-        if (sync) {
-            state->framesSinceKey = 1;
-            state->lastKeyPts = pts;
-            state->hasLastKeyPts = true;
+        if (slot->state == GARNET_VT_SLOT_WEDGED) {
+            quarantine_encode_pixel(state, slot->index, retainedActive);
         } else {
-            ++state->framesSinceKey;
+            CVPixelBufferRelease(retainedActive);
+            garnet_vt_ring_abort_slot(&state->ring, &state->imports, slot);
         }
+        pthread_mutex_unlock(&state->lock);
+        return encode_error_status(result, true);
     }
-    state->emitting = false;
-    pthread_cond_broadcast(&state->emitCond);
+
+    if (slot) garnet_vt_ring_abort_slot(&state->ring, &state->imports, slot);
+    const bool poisoned = state->poisoned;
     pthread_mutex_unlock(&state->lock);
-    CFRelease((CFTypeRef)object);
-    return status;
+    return encode_error_status(result, poisoned);
 }
 
 static OSStatus complete_encoder(CMBaseObjectRef object, CMTime time) {
@@ -1157,21 +1445,24 @@ static OSStatus complete_encoder(CMBaseObjectRef object, CMTime time) {
     struct encoder *state = *encoder_storage(object);
     if (!state) return kVTParameterErr;
     pthread_mutex_lock(&state->lock);
-    while (state->emitting && !pthread_equal(state->emitThread, pthread_self()))
-        pthread_cond_wait(&state->emitCond, &state->lock);
     if (state->poisoned) {
         pthread_mutex_unlock(&state->lock);
         return kVTVideoEncoderMalfunctionErr;
     }
-    if (state->reorder.enabled && state->reorder.pendingCount > 0 && !state->emitting) {
+    if (state->reorder.enabled && state->reorder.pendingCount > 0) {
         struct garnet_vt_reorder_job jobs[GARNET_VT_REORDER_MAX_EMIT];
         uint32_t jobCount = 0;
         garnet_vt_reorder_flush(&state->reorder, jobs, &jobCount);
-        if (jobCount > 0)
-            return run_reorder_jobs(object, state, jobs, jobCount);
+        if (jobCount > 0) {
+            const OSStatus rstatus = run_reorder_jobs(object, state, jobs, jobCount);
+            if (rstatus != noErr) return rstatus;
+            pthread_mutex_lock(&state->lock);
+        }
     }
+    const bool ok = wait_encode_ring_locked(state, true);
+    const OSStatus status = (ok && !state->poisoned) ? noErr : kVTVideoEncoderMalfunctionErr;
     pthread_mutex_unlock(&state->lock);
-    return noErr;
+    return status;
 }
 
 static OSStatus encoder_properties(CMBaseObjectRef object, CFDictionaryRef *properties) {
@@ -1249,7 +1540,8 @@ _Alignas(8) static const struct {
     uint32_t padding;
 #endif
     CMBaseClass value;
-} baseClass = { .value = { .version = 1, .derivedStorageSize = sizeof(struct encoder *), .finalize = finalize_encoder,
+} baseClass = { .value = { .version = 1, .derivedStorageSize = sizeof(struct encoder *),
+                          .invalidate = invalidate_encoder, .finalize = finalize_encoder,
                           .copyProperty = copy_encoder_property, .setProperty = set_encoder_property } };
 _Alignas(8) static const struct {
 #if !COREMEDIA_CMBASECLASS_VERSION_IS_POINTER_ALIGNED
@@ -1271,12 +1563,15 @@ static OSStatus create_encoder(FourCharCode codec, CFAllocatorRef allocator, CMB
     struct encoder *state = calloc(1, sizeof(*state));
     if (!state) return kVTAllocationFailedErr;
     state->codec = codec;
+    atomic_init(&state->refs, 1u);
     OSStatus status = kVTAllocationFailedErr;
     if (pthread_mutex_init(&state->lock, NULL)) goto release_state;
     if (pthread_cond_init(&state->emitCond, NULL)) goto release_lock;
     if (pthread_mutex_init(&state->imports.lock, NULL)) goto release_cond;
+    state->retireQueue = dispatch_queue_create("org.garnet.vt.encoder.retire", DISPATCH_QUEUE_SERIAL);
+    if (!state->retireQueue) goto release_import_lock;
     state->properties = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    if (!state->properties) goto release_import_lock;
+    if (!state->properties) goto release_queue;
     status = kVTVideoEncoderNotAvailableNowErr;
     if (garnet_vt_acquire_device(&state->owner, NULL, NULL, VK_QUEUE_VIDEO_ENCODE_BIT_KHR, true) != VK_SUCCESS) goto release_properties;
     const struct garnet_video_device *device = &state->owner.handles;
@@ -1303,9 +1598,11 @@ static OSStatus create_encoder(FourCharCode codec, CFAllocatorRef allocator, CMB
             return noErr;
         }
     }
-    garnet_vt_close_device(&state->owner);
+    garnet_vt_release_device(&state->owner);
 release_properties:
     CFRelease(state->properties);
+release_queue:
+    dispatch_release(state->retireQueue);
 release_import_lock:
     pthread_mutex_destroy(&state->imports.lock);
 release_cond:

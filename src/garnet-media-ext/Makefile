@@ -17,6 +17,7 @@ VT_CORE_SRCS := \
 	$(VT_DIR)/garnet_vt_import.c \
 	$(VT_DIR)/garnet_vt_iosurface.c \
 	$(VT_DIR)/garnet_vt_nal.c \
+	$(VT_DIR)/garnet_vt_pipeline.c \
 	$(VT_DIR)/garnet_vt_sample.c \
 	$(VT_DIR)/garnet_vt_session.c \
 	$(VT_DIR)/garnet_vt_vp9.c

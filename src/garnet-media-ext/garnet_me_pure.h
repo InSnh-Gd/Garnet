@@ -26,6 +26,8 @@
 #define GARNET_ME_MAX_HEIGHT       4352u
 #define GARNET_ME_MAX_SAMPLE_BYTES (32u << 20)
 #define GARNET_ME_ABI_MINOR_MIN    15u
+#define GARNET_ME_INFLIGHT_SLOTS   3u
+#define GARNET_ME_DEFAULT_FRAME_NS 16666667ull
 
 /* Numeric values match Apple MediaExtension MEError.h (MediaExtensionErrorDomain). */
 enum garnet_me_error {
@@ -93,8 +95,21 @@ static inline bool garnet_me_resolve_output_extent(uint32_t frameWidth, uint32_t
 
 static inline uint32_t garnet_me_pixel_format(uint8_t bitDepth, bool fullRange) {
     if (bitDepth == 8u) return fullRange ? GARNET_ME_PIXEL_NV12_FULL : GARNET_ME_PIXEL_NV12_VIDEO;
-    if (bitDepth == 10u) return fullRange ? GARNET_ME_PIXEL_P010_FULL : GARNET_ME_PIXEL_P010_VIDEO;
+    /* 10-bit and 12-bit 4:2:0 both deliver into 16-bit MSB-aligned P010/P012 CoreVideo IOSurfaces. */
+    if (bitDepth == 10u || bitDepth == 12u) return fullRange ? GARNET_ME_PIXEL_P010_FULL : GARNET_ME_PIXEL_P010_VIDEO;
     return 0u;
+}
+
+static inline uint64_t garnet_me_frame_budget_ns(int64_t durationValue, int32_t timescale) {
+    if (durationValue <= 0 || timescale <= 0) return GARNET_ME_DEFAULT_FRAME_NS;
+    const double ns = ((double)durationValue * 1e9) / (double)timescale;
+    if (!(ns >= 100000.0 && ns <= 10000000000.0)) return GARNET_ME_DEFAULT_FRAME_NS;
+    return (uint64_t)(ns + 0.5);
+}
+
+static inline bool garnet_me_is_slow_frame(uint64_t elapsedNs, uint64_t frameBudgetNs) {
+    const uint64_t budget = frameBudgetNs ? frameBudgetNs : GARNET_ME_DEFAULT_FRAME_NS;
+    return elapsedNs > budget;
 }
 
 static inline bool garnet_me_can_accept_format(const struct garnet_me_format_key *current,
