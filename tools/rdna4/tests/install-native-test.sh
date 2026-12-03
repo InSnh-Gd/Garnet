@@ -789,6 +789,8 @@ elif mode == "check-opengl-installed":
     ):
         p = gl_dir / lib
         assert p.is_file() and not p.is_symlink(), ("missing gl file", lib)
+    gallium_files = sorted(p.name for p in gl_dir.glob("libgallium-*.dylib"))
+    assert gallium_files == [gallium_name], ("expected exactly one libgallium-*.dylib", gallium_files, gallium_name)
     assert (gl_dir / "libEGL.dylib").is_symlink() and os.readlink(gl_dir / "libEGL.dylib") == "libEGL.1.dylib"
     assert (gl_dir / "libGLESv2.dylib").is_symlink() and os.readlink(gl_dir / "libGLESv2.dylib") == "libGLESv2.2.dylib"
     assert (gl_dir / "libglfw.dylib").is_symlink() and os.readlink(gl_dir / "libglfw.dylib") == "libglfw.3.dylib"
@@ -1446,11 +1448,15 @@ case_opengl_install_and_uninstall() {
     [ ! -e "$bottle/drive_c/windows/system32/opengl32.dll.garnet-orig" ]
     [ ! -e "$bottle/drive_c/windows/system32/libgallium_wgl.dll" ]
 
-    # Verify dynamic libgallium-*.dylib discovery across Mesa version bumps.
-    fresh opengl-alt-gallium
+    # Verify in-place Mesa version upgrade removes stale libgallium-*.dylib (no duplicate left behind).
+    fresh opengl-inplace-gallium-upgrade
+    check add-opengl-payload valid
+    deploy install
+    check check-opengl-installed libgallium-27.0.0-devel.dylib
     check add-opengl-payload alt-gallium-version
     deploy install
     check check-opengl-installed libgallium-27.1.0-devel.dylib
+    [ ! -e "$base/root/Library/Vulkan/gl/libgallium-27.0.0-devel.dylib" ]
 }
 case_opengl_java_tool_options_preservation() {
     fresh opengl-jto-preserve

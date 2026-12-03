@@ -12,11 +12,14 @@
 
 #include "garnet_gl_denylist.h"
 
-#include <dlfcn.h>
-#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#if !defined(GARNET_GLZINK_TEST_EXPORTS) && defined(__APPLE__)
+#include <dlfcn.h>
+#include <pthread.h>
+#endif
 
 typedef void (*garnet_gl_proc_fn)(void);
 typedef garnet_gl_proc_fn (*garnet_gl_proc_resolver_fn)(const char *funcName);
@@ -27,7 +30,40 @@ typedef garnet_gl_proc_fn (*garnet_gl_proc_resolver_fn)(const char *funcName);
 #define GARNET_GL_EXPORT
 #endif
 
-#ifdef __APPLE__
+garnet_gl_proc_fn
+garnet_glzink_resolve_with(const char *funcName,
+                           bool use_fallback,
+                           garnet_gl_proc_resolver_fn egl_resolver,
+                           garnet_gl_proc_resolver_fn fallback_resolver)
+{
+    if (!funcName || funcName[0] == '\0')
+        return NULL;
+    if (use_fallback)
+        return fallback_resolver ? fallback_resolver(funcName) : NULL;
+    return egl_resolver ? egl_resolver(funcName) : NULL;
+}
+
+#if defined(GARNET_GLZINK_TEST_EXPORTS)
+static garnet_gl_proc_resolver_fn g_test_egl_resolver = NULL;
+static garnet_gl_proc_resolver_fn g_test_fallback_resolver = NULL;
+
+void
+garnet_glzink_set_test_resolvers(garnet_gl_proc_resolver_fn egl_resolver,
+                                 garnet_gl_proc_resolver_fn fallback_resolver)
+{
+    g_test_egl_resolver = egl_resolver;
+    g_test_fallback_resolver = fallback_resolver;
+}
+
+GARNET_GL_EXPORT garnet_gl_proc_fn
+OSMesaGetProcAddress(const char *funcName)
+{
+    bool fallback = garnet_gl_should_fallback_current_process();
+    return garnet_glzink_resolve_with(funcName, fallback,
+                                      g_test_egl_resolver,
+                                      g_test_fallback_resolver);
+}
+#elif defined(__APPLE__)
 extern garnet_gl_proc_fn eglGetProcAddress(const char *procname);
 
 static pthread_once_t g_apple_gl_once = PTHREAD_ONCE_INIT;
@@ -55,22 +91,7 @@ resolve_zink_egl(const char *funcName)
 {
     return eglGetProcAddress(funcName);
 }
-#endif
 
-garnet_gl_proc_fn
-garnet_glzink_resolve_with(const char *funcName,
-                           bool use_fallback,
-                           garnet_gl_proc_resolver_fn egl_resolver,
-                           garnet_gl_proc_resolver_fn fallback_resolver)
-{
-    if (!funcName || funcName[0] == '\0')
-        return NULL;
-    if (use_fallback)
-        return fallback_resolver ? fallback_resolver(funcName) : NULL;
-    return egl_resolver ? egl_resolver(funcName) : NULL;
-}
-
-#ifdef __APPLE__
 static pthread_once_t g_fallback_once = PTHREAD_ONCE_INIT;
 static bool g_fallback_active = false;
 
@@ -86,25 +107,5 @@ OSMesaGetProcAddress(const char *funcName)
     pthread_once(&g_fallback_once, init_fallback_once);
     return garnet_glzink_resolve_with(funcName, g_fallback_active,
                                       resolve_zink_egl, resolve_apple_gl);
-}
-#elif defined(GARNET_GLZINK_TEST_EXPORTS)
-static garnet_gl_proc_resolver_fn g_test_egl_resolver = NULL;
-static garnet_gl_proc_resolver_fn g_test_fallback_resolver = NULL;
-
-void
-garnet_glzink_set_test_resolvers(garnet_gl_proc_resolver_fn egl_resolver,
-                                 garnet_gl_proc_resolver_fn fallback_resolver)
-{
-    g_test_egl_resolver = egl_resolver;
-    g_test_fallback_resolver = fallback_resolver;
-}
-
-GARNET_GL_EXPORT garnet_gl_proc_fn
-OSMesaGetProcAddress(const char *funcName)
-{
-    bool fallback = garnet_gl_should_fallback_current_process();
-    return garnet_glzink_resolve_with(funcName, fallback,
-                                      g_test_egl_resolver,
-                                      g_test_fallback_resolver);
 }
 #endif

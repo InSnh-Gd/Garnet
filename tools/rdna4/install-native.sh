@@ -898,8 +898,11 @@ if [ "$has_vulkan_bridge" -eq 1 ]; then
     chmod 755 "$R/Library/Vulkan/garnet-mvk-bridge/libMoltenVK.dylib"
 fi
 if [ "$has_opengl_gl" -eq 1 ]; then
-    ensure_dir "$R/Library/Vulkan/gl"
+    ensure_dir "$R/Library/Vulkan"
     ensure_dir "$R/Library/LaunchAgents"
+    [ ! -L "$R/Library/Vulkan/gl" ] || fail "Refusing symbolic-link OpenGL runtime directory: $R/Library/Vulkan/gl"
+    rm -rf "$R/Library/Vulkan/gl"
+    mkdir -p "$R/Library/Vulkan/gl"
     chmod 755 "$R/Library/Vulkan" "$R/Library/Vulkan/gl" "$R/Library/LaunchAgents"
     for gl_lib in libEGL.1.dylib "$opengl_gallium_lib" libGLESv2.2.dylib libGLzink.dylib libglfw.3.dylib; do
         install_item "$opengl_gl_src/$gl_lib" "$R/Library/Vulkan/gl/$gl_lib"
