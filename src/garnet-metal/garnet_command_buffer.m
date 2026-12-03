@@ -32,7 +32,6 @@ static inline void gm_cb_signal_available(id cb) {
 }
 
 GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t, BOOL forceSync) {
-    (void)forceSync;
     if (!t) return YES;
     RDNA4Texture *root = t;
     while (root && root->_parentTex) root = root->_parentTex;
@@ -40,20 +39,27 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t
         return NO;
     }
     if (![t rdna4IsIOS]) {
-        if (!t->_parentBuf || [t rdna4IsTexel] || cmd == VK_NULL_HANDLE ||
-            t->_img == VK_NULL_HANDLE || t->_parentBuf->_buf == VK_NULL_HANDLE ||
-            t->_bufOff >= t->_parentBuf->_len || !RDNA4R.ok) {
+        RDNA4Texture *bt = root ?: t;
+        if (!forceSync && !bt->_gpuDirty && !t->_gpuDirty) {
             return YES;
         }
-        const RDNA4Fmt *bf = rdna4_fmt(t->_pf);
+        VkBuffer parentVk = bt->_parentBuf ? [bt->_parentBuf vkBuffer] : VK_NULL_HANDLE;
+        if (!bt->_parentBuf || [bt rdna4IsTexel] || cmd == VK_NULL_HANDLE ||
+            bt->_img == VK_NULL_HANDLE || parentVk == VK_NULL_HANDLE ||
+            bt->_bufOff >= bt->_parentBuf->_len || !RDNA4R.ok) {
+            return YES;
+        }
+        [bt->_parentBuf rdna4NotePreEncodeWrite:YES optimalTex:NO];
+        parentVk = [bt->_parentBuf vkBuffer];
+        const RDNA4Fmt *bf = rdna4_fmt(bt->_pf);
         uint32_t bbpp = (bf && bf->bpp) ? bf->bpp : 4u;
-        uint32_t browPixels = (t->_bufBpr >= t->_w * bbpp) ? (uint32_t)(t->_bufBpr / bbpp) : (uint32_t)t->_w;
-        VkImageLayout srcLay = rdna4_use_layout(t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        rdna4_tex_to(cmd, t, srcLay);
+        uint32_t browPixels = (bt->_bufBpr >= bt->_w * bbpp) ? (uint32_t)(bt->_bufBpr / bbpp) : (uint32_t)bt->_w;
+        VkImageLayout srcLay = rdna4_use_layout(bt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        rdna4_tex_to(cmd, bt, srcLay);
         VkBufferImageCopy bbic = {
-            .bufferOffset = (VkDeviceSize)t->_bufOff,
+            .bufferOffset = (VkDeviceSize)bt->_bufOff,
             .bufferRowLength = browPixels,
-            .bufferImageHeight = (uint32_t)(t->_h ?: 1u),
+            .bufferImageHeight = (uint32_t)(bt->_h ?: 1u),
             .imageSubresource = {
                 .aspectMask = bf ? bf->barrierAspect : VK_IMAGE_ASPECT_COLOR_BIT,
                 .mipLevel = 0u,
@@ -61,15 +67,33 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t
                 .layerCount = 1u,
             },
             .imageOffset = { 0, 0, 0 },
-            .imageExtent = { (uint32_t)(t->_w ?: 1u), (uint32_t)(t->_h ?: 1u), 1u },
+            .imageExtent = { (uint32_t)(bt->_w ?: 1u), (uint32_t)(bt->_h ?: 1u), 1u },
         };
         if (RDNA4R.coreDev.vk.cmd_copy_image_to_buffer) {
-            RDNA4R.coreDev.vk.cmd_copy_image_to_buffer(cmd, t->_img, srcLay,
-                                                       t->_parentBuf->_buf, 1u, &bbic);
+            RDNA4R.coreDev.vk.cmd_copy_image_to_buffer(cmd, bt->_img, srcLay,
+                                                       parentVk, 1u, &bbic);
         }
-        gm_emit_transfer_to_host_barrier(cmd);
-        rdna4_tex_to(cmd, t, rdna4_use_layout(t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
-        if (root) root->_gpuDirty = NO;
+        if (RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
+            VkMemoryBarrier postMb = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                 VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                                 VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT |
+                                 VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
+                                 VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+            };
+            RDNA4R.coreDev.vk.cmd_pipeline_barrier(
+                cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
+                VK_PIPELINE_STAGE_HOST_BIT,
+                0u, 1u, &postMb, 0u, NULL, 0u, NULL);
+        } else {
+            gm_emit_transfer_to_host_barrier(cmd);
+        }
+        rdna4_tex_to(cmd, bt, rdna4_use_layout(bt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+        bt->_gpuDirty = NO;
         t->_gpuDirty = NO;
         return YES;
     }
@@ -867,7 +891,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
         return NO;
     }
     for (RDNA4Texture *t in _iow) {
-        if (!rdna4_ios_writeback_ex(_vk, t, YES)) {
+        if (!rdna4_ios_writeback_ex(_vk, t, [t rdna4IsIOS])) {
             [self rdna4Fail:rdna4_err(51, @"read-only NoCopy IOSurface writeback refused")];
         }
     }

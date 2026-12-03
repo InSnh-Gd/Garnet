@@ -466,6 +466,8 @@ GARNET_INTERNAL_EXTERN VkRenderPass rdna4_mk_rp_ex(const VkFormat *colorFmts, ui
 
 GARNET_INTERNAL_EXTERN RDNA4ComputePipelineState *rdna4_compute_pso_cache_get(id dev, id fn);
 GARNET_INTERNAL_EXTERN RDNA4ComputePipelineState *rdna4_compute_pso_cache_get_labeled(id dev, id fn, NSString *label);
+GARNET_INTERNAL_EXTERN void rdna4_compute_pso_cache_put(id dev, id fn, RDNA4ComputePipelineState *pso);
+GARNET_INTERNAL_EXTERN void rdna4_compute_pso_cache_put_labeled(id dev, id fn, NSString *label, RDNA4ComputePipelineState *pso);
 GARNET_INTERNAL_EXTERN id rdna4_ba_compile_compute_state(id dev, id fn, NSData *spv, NSDictionary *meta,
                                                          NSString *fname, NSError **err);
 GARNET_INTERNAL_EXTERN VkBlendFactor rdna4_bf(MTLBlendFactor f, BOOL *bad);

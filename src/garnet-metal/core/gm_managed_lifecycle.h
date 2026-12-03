@@ -66,8 +66,10 @@ typedef struct gm_managed_buf {
     bool                     managed_dual;
     bool                     init_bytes;
     bool                     host_modified;
+    bool                     shadow_gpu_written;
     bool                     vram_dirty_for_host;
     bool                     in_encode_segment;
+    _Atomic uint32_t         encode_refs;
     bool                     demoting;
     bool                     destroying;
 

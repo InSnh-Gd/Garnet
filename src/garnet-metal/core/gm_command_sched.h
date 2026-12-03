@@ -84,6 +84,7 @@ typedef struct gm_cb_state {
     gm_managed_buf_t **touched_heap;
     uint32_t           touched_count;
     uint32_t           touched_heap_cap;
+    bool               touched_encode_held;
 
     /* Timeline semaphore wait/signal values. */
     uint64_t           wait_gfx_val;

@@ -493,6 +493,63 @@ static void test_v021_defer_callback_fifo_ordering_on_completed_serial(void) {
     mock_vk_destroy(&mv);
 }
 
+static int g_oom_wait_idle_calls = 0;
+static VKAPI_ATTR VkResult VKAPI_CALL mock_oom_device_wait_idle(VkDevice d) {
+    (void)d;
+    g_oom_wait_idle_calls++;
+    return VK_SUCCESS;
+}
+
+static void test_v021_oom_flush_and_wait_idle_retry(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mock_vk_bind_current(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    vk.device_wait_idle = mock_oom_device_wait_idle;
+    g_oom_wait_idle_calls = 0;
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 64ull << 20);
+
+    /* 1. Ready recycled block of mismatched size (1 MiB) is flushed on OOM so 10 MiB retry succeeds. */
+    gm_mem_alloc_t r1;
+    assert(gm_memory_pool_alloc(&pool, 0u, 1ull << 20, 4096ull, false, false, false, &r1) == VK_SUCCESS);
+    gm_memory_pool_free(&pool, &r1, 0ull);
+    assert(pool.nrecycled == 1u);
+
+    mv.inject_oom_countdown = 1;
+    gm_mem_alloc_t big1;
+    assert(gm_memory_pool_alloc(&pool, 0u, 10ull << 20, 4096ull, false, false, false, &big1) == VK_SUCCESS);
+    assert(pool.nrecycled == 0u && g_oom_wait_idle_calls == 0);
+
+    /* 2. Pending retired block (retire_serial > completed_serial) triggers device_wait_idle + reap + retry. */
+    uint64_t ser = gm_memory_pool_next_serial(&pool);
+    gm_memory_pool_free(&pool, &big1, ser);
+    /* Still recycled or retired; force an 80 MiB block into retired by exceeding 64 MiB recycle cap. */
+    gm_mem_alloc_t big2;
+    assert(gm_memory_pool_alloc(&pool, 0u, 80ull << 20, 4096ull, false, false, false, &big2) == VK_SUCCESS);
+    gm_memory_pool_free(&pool, &big2, ser);
+    assert(pool.nretired >= 1u);
+
+    mv.inject_oom_countdown = 1;
+    gm_mem_alloc_t big3;
+    assert(gm_memory_pool_alloc(&pool, 0u, 10ull << 20, 4096ull, false, false, false, &big3) == VK_SUCCESS);
+    assert(g_oom_wait_idle_calls == 1);
+    assert(pool.nretired == 0u && pool.nrecycled == 0u);
+    assert(atomic_load(&pool.completed_serial) >= ser);
+
+    gm_memory_pool_free(&pool, &big3, 0ull);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_vram_counter_isolation_and_heap_placement();
     test_managed_adaptive_promotion_bda_and_hysteresis();
@@ -501,6 +558,7 @@ int main(void) {
     test_shared_vram_large_buffer_and_oom_fallback();
     test_v021_slab_bda_per_span_defer_zerofill_and_dirty_shift();
     test_v021_defer_callback_fifo_ordering_on_completed_serial();
+    test_v021_oom_flush_and_wait_idle_retry();
     puts("PASS test-core-memory-managed");
     return 0;
 }

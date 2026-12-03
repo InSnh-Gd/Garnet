@@ -430,6 +430,29 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
 - (void)setBuffer:(id<MTLBuffer>)buf offset:(NSUInteger)off atIndex:(NSUInteger)idx {
     RDNA4Buffer *b = [buf isKindOfClass:RDNA4Buffer.class] ? (RDNA4Buffer *)buf : nil;
     if (b && !b->_isRingChunk) {
+        /* If an earlier dispatch in this encoder wrote a buffer-backed 2D texture backed by b,
+         * flush image -> parentBuf before b is read/written directly as a compute buffer. */
+        if (_bufTexDirty.count && _vkCmd != VK_NULL_HANDLE) {
+            NSMutableArray *flushed = nil;
+            for (RDNA4Texture *bt in _bufTexDirty) {
+                if (bt && bt->_parentBuf == b && bt->_gpuDirty) {
+                    if (_dispatchedAny && RDNA4R.ok && RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
+                        VkMemoryBarrier pre = {
+                            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                        };
+                        RDNA4R.coreDev.vk.cmd_pipeline_barrier(
+                            _vkCmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 1u, &pre, 0u, NULL, 0u, NULL);
+                    }
+                    (void)rdna4_ios_writeback_ex(_vkCmd, bt, YES);
+                    if (!flushed) flushed = [NSMutableArray array];
+                    [flushed addObject:bt];
+                }
+            }
+            if (flushed) [_bufTexDirty removeObjectsInArray:flushed];
+        }
         [_cb rdna4Retain:b];
         [b rdna4NotePreEncodeWrite:YES optimalTex:NO];
         [_cb rdna4TouchManaged:b];
@@ -510,9 +533,18 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     RDNA4Texture *t = [tex isKindOfClass:RDNA4Texture.class] ? (RDNA4Texture *)tex : nil;
     if (t) {
         [_cb rdna4Retain:t];
+        RDNA4Texture *root = t;
+        while (root && root->_parentTex) root = root->_parentTex;
+        if (root && root->_parentBuf && ![root rdna4IsTexel]) {
+            [_cb rdna4TouchManaged:root->_parentBuf];
+        }
         rdna4_tex_sync_host_upload(_vkCmd, t);
         if (t->_usage & MTLTextureUsageShaderWrite) {
             [_cb rdna4IOWritten:t];
+            if (root && root->_parentBuf && ![root rdna4IsTexel] && !root->_hostReadOnly) {
+                if (!_bufTexDirty) _bufTexDirty = [NSMutableArray array];
+                if (![_bufTexDirty containsObject:root]) [_bufTexDirty addObject:root];
+            }
             rdna4_tex_to_compute(_vkCmd, t, VK_IMAGE_LAYOUT_GENERAL);
         } else {
             rdna4_tex_to_compute(_vkCmd, t, rdna4_use_layout(t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
@@ -1266,6 +1298,15 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
                 rdna4_tex_mark_written(t);
             }
         }
+        if (_bufTexDirty.count) {
+            for (RDNA4Texture *bt in _bufTexDirty) {
+                if (bt && bt->_parentBuf && ![bt rdna4IsTexel] && !bt->_hostReadOnly) {
+                    (void)rdna4_ios_writeback_ex(_vkCmd, bt, YES);
+                    [_cb rdna4TouchManaged:bt->_parentBuf];
+                }
+            }
+            [_bufTexDirty removeAllObjects];
+        }
     }
     [super endEncoding];
 }
@@ -1620,6 +1661,14 @@ static int gm_sdma_transfer_chunk_cb(void *ctx,
     [_cb rdna4Retain:dt];
     [_cb rdna4TouchManaged:sb];
     [_cb rdna4IOWritten:dt];
+    {
+        RDNA4Texture *droot = dt;
+        while (droot && droot->_parentTex) droot = droot->_parentTex;
+        if (droot && droot->_parentBuf && ![droot rdna4IsTexel] && !droot->_hostReadOnly) {
+            if (!_bufTexDirty) _bufTexDirty = [NSMutableArray array];
+            if (![_bufTexDirty containsObject:droot]) [_bufTexDirty addObject:droot];
+        }
+    }
     const RDNA4Fmt *f = rdna4_fmt(dt->_pf);
     uint32_t bpp = (f && f->bpp) ? f->bpp : 4u;
     uint32_t bd = (f && f->blockDim) ? f->blockDim : 1u;
@@ -1675,6 +1724,13 @@ static int gm_sdma_transfer_chunk_cb(void *ctx,
     const RDNA4Fmt *f = rdna4_fmt(st->_pf);
     uint32_t bpp = (f && f->bpp) ? f->bpp : 4u;
     uint32_t bd = (f && f->blockDim) ? f->blockDim : 1u;
+    {
+        RDNA4Texture *sroot = st;
+        while (sroot && sroot->_parentTex) sroot = sroot->_parentTex;
+        if (sroot && sroot->_parentBuf && ![sroot rdna4IsTexel]) {
+            [_cb rdna4TouchManaged:sroot->_parentBuf];
+        }
+    }
     rdna4_tex_sync_host_upload(_vkCmd, st);
     VkImageLayout srcLay = rdna4_use_layout(st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     rdna4_tex_to(_vkCmd, st, srcLay);
@@ -1722,6 +1778,19 @@ static int gm_sdma_transfer_chunk_cb(void *ctx,
     [_cb rdna4Retain:st];
     [_cb rdna4Retain:dt];
     [_cb rdna4IOWritten:dt];
+    {
+        RDNA4Texture *sroot = st;
+        while (sroot && sroot->_parentTex) sroot = sroot->_parentTex;
+        if (sroot && sroot->_parentBuf && ![sroot rdna4IsTexel]) {
+            [_cb rdna4TouchManaged:sroot->_parentBuf];
+        }
+        RDNA4Texture *droot = dt;
+        while (droot && droot->_parentTex) droot = droot->_parentTex;
+        if (droot && droot->_parentBuf && ![droot rdna4IsTexel] && !droot->_hostReadOnly) {
+            if (!_bufTexDirty) _bufTexDirty = [NSMutableArray array];
+            if (![_bufTexDirty containsObject:droot]) [_bufTexDirty addObject:droot];
+        }
+    }
     const RDNA4Fmt *sf = rdna4_fmt(st->_pf);
     const RDNA4Fmt *df = rdna4_fmt(dt->_pf);
     rdna4_tex_sync_host_upload(_vkCmd, st);
@@ -2015,6 +2084,15 @@ static int gm_sdma_transfer_chunk_cb(void *ctx,
             VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
             VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
             0u, 1u, &mb, 0u, NULL, 0u, NULL);
+        if (_bufTexDirty.count) {
+            for (RDNA4Texture *bt in _bufTexDirty) {
+                if (bt && bt->_parentBuf && ![bt rdna4IsTexel] && !bt->_hostReadOnly) {
+                    (void)rdna4_ios_writeback_ex(_vkCmd, bt, YES);
+                    [_cb rdna4TouchManaged:bt->_parentBuf];
+                }
+            }
+            [_bufTexDirty removeAllObjects];
+        }
     }
     [super endEncoding];
 }
