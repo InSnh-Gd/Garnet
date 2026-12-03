@@ -209,8 +209,10 @@ inline bool move_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg, 
     const uint32_t hubp = cursor_hubp_pipe(cfg);
     if (cfg.pipe >= kCursorMaxPipes || hubp >= kCursorMaxPipes || cfg.width < 1u || cfg.width > kCursorMaxDim ||
         cfg.height < 1u || cfg.height > kCursorMaxDim || !hw.wrSeg2 || (visibilityChanged && !hw.rdSeg2)) return false;
+    // Pure position updates write HUBP cursor regs directly (matches DCN 4.01 hubp401_cursor_set_position);
+    // locking OTG_MASTER_UPDATE_LOCK on every mouse move races VUPDATE and drops frame latches.
     const uint32_t lock = otg_reg(cfg.pipe, kSeg2OtgMasterUpdateLock);
-    if (!hw.wrSeg2(hw.cookie, lock, 1u)) return false;
+    if (visibilityChanged && !hw.wrSeg2(hw.cookie, lock, 1u)) return false;
     bool ok = true;
     if (visibilityChanged) ok = clear_cursor_mall(hw, hubp);
     EncodedPos pos {};
@@ -223,9 +225,10 @@ inline bool move_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg, 
         if (cfg.enabled && ok)
             ok = cursor_write_visibility(hw, hubp, true, cfg.width) && ok;
         if (!cfg.enabled) ok = cursor_write_visibility(hw, hubp, false, cfg.width) && ok;
+        const bool unlockOk = hw.wrSeg2(hw.cookie, lock, 0u);
+        return ok && unlockOk;
     }
-    const bool unlockOk = hw.wrSeg2(hw.cookie, lock, 0u);
-    return ok && unlockOk;
+    return ok;
 }
 
 inline bool disable_cursor_plane(const CursorHw &hw, uint32_t pipe) {

@@ -15,7 +15,7 @@ namespace rdna4pwr {
 //   garnet-det0=0       disables single-pipe DCN41 DET0 expansion (default ON)
 //   garnet-uclk-pin=1   forces UCLK pinned at top DPM (default AUTO after DET0 expand)
 //   garnet-gfxoff=0     kill-switch disabling GFXOFF guard/feature (default OFF; =1 opts into AllowGfxOff)
-//   garnet-idle-clamp=1 opt-in 200 MHz GFXCLK Low clamp at boot (default OFF: SMUPowerState::Auto)
+//   garnet-idle-clamp=1 opt-in Low GFXCLK clamp at boot (default OFF: SMUPowerState::Auto)
 //   garnet-idle-dpm=0   disables activity-driven SMU GFXCLK idle governor (default ON)
 //   garnet-subvp=1      opts into SubVP cold-phantom MALL bringup (default OFF; requires garnet-subvp-stage=1..4)
 //   garnet-subvp-stage=<0..4>
@@ -91,19 +91,20 @@ struct Fams2ModeProof {
 };
 
 // Activity-driven SMU GFXCLK idle governor:
-// Keeps SMUPowerState::Auto (3450 MHz boost) during sustained interactive/3D/compute
-// workloads, and drops to SMUPowerState::Low (200-500 MHz idle envelope) after 1000 ms
-// without heavy work or sustained frame rate. Low-rate desktop compositing frames
-// (4-15 submits/s, each ~0.4 ms) stay in Low; bursts (>= 32 Hz), heavy/compute submits,
-// or any single frame still running at the 50 ms hwBusy probe boost back to Auto.
-// Bypassed when garnet-idle-dpm=0, garnet-idle-clamp=1, or `garnettest power` is active.
-constexpr uint64_t kIdleDpmTimeoutNs       = 1000ULL * 1000ULL * 1000ULL; // 1000 ms
-constexpr uint32_t kIdleDpmBoostSubmits    = 8u;  // >= 8 submits / 250 ms (32 Hz) boosts Low -> Auto
-constexpr uint32_t kIdleDpmKeepAutoSubmits = 6u;  // >= 6 submits / 250 ms (24 Hz) keeps Auto alive
+// Keeps SMUPowerState::Auto during sustained interactive/3D/compute workloads and drops
+// to SMUPowerState::Low (kIdleDpmLowMaxMhz soft ceiling) after 4000 ms without heavy work
+// or sustained frame rate. Sparse idle desktop refreshes (< 12 Hz) settle in Low; bursts
+// (>= 16 Hz), heavy/compute submits, or any single frame still running at the 50 ms hwBusy
+// probe boost back to Auto. Bypassed when garnet-idle-dpm=0, garnet-idle-clamp=1, or
+// manual power state override is active.
+constexpr uint64_t kIdleDpmTimeoutNs       = 4000ULL * 1000ULL * 1000ULL; // 4000 ms
+constexpr uint32_t kIdleDpmLowMaxMhz       = 600u; // Low soft GFXCLK max (low idle power without high-Hz wake stalls)
+constexpr uint32_t kIdleDpmBoostSubmits    = 4u;  // >= 4 submits / 250 ms (16 Hz) boosts Low -> Auto
+constexpr uint32_t kIdleDpmKeepAutoSubmits = 3u;  // >= 3 submits / 250 ms (12 Hz) keeps Auto alive
 constexpr uint32_t kIdleDpmBusyProbeMs     = 50u; // quick hwBusy probe after a light submit while Low
 constexpr uint32_t kIdleDpmWindowRemainMs  = 200u; // remaining 250 ms rate window after 50 ms probe
 
-// App submits leave 200 MHz Low immediately; WindowServer GFX frames stay on the rate rule.
+// App submits leave Low immediately; WindowServer GFX frames stay on the rate rule.
 constexpr bool idle_dpm_submit_heavy(uint32_t ipType, bool wsSession) {
 	return ipType == 1u /* RDNA4N_HW_IP_COMPUTE */ || !wsSession;
 }
@@ -117,7 +118,7 @@ enum class IdleDpmAction : uint8_t {
 struct IdleDpmGovernor {
 	static constexpr uint32_t kStateAuto   = 0u; // matches SMUPowerState::Auto
 	static constexpr uint32_t kStateLow    = 1u; // matches SMUPowerState::Low
-	// Hold Auto during early boot and resume so desktop bring-up does not stall at 200 MHz.
+	// Hold Auto during early boot and resume so desktop bring-up does not stall in Low.
 	static constexpr uint64_t kBootGraceNs = 15ULL * 1000ULL * 1000ULL * 1000ULL;
 
 	bool     enabled         { false };

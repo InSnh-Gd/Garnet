@@ -443,7 +443,7 @@ kern_return_t smu_set_power_state(const DeviceContext &dev, uint32_t state) {
         break;
     case SMUPowerState::Low:
         minMhz = 0u;
-        maxMhz = 200u;
+        maxMhz = rdna4pwr::kIdleDpmLowMaxMhz;
         break;
     case SMUPowerState::High:
         minMhz = 1500u;

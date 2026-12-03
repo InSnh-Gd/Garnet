@@ -214,10 +214,15 @@ void test_allowlist_and_program_all_pipes() {
 		check(mock.regs[rdna4cursor::dpp_reg(pipe, rdna4cursor::kSeg2DppCursorCmControl)] == wantCmCtrl,
 		      "CM_CUR0_CONTROL fields match");
 
-		// Also verify disable path on same pipe passes allowlist.
+		// Also verify disable path on same pipe passes allowlist and brackets OTG lock.
 		mock.clearLog();
 		check(rdna4cursor::disable_cursor_plane(mock.hw(), pipe), "disable_cursor_plane succeeds");
 		check(mock.writes.size() == 4u, "disable locks, writes 2 controls, unlocks when MALL already clear");
+		check(mock.writes.front().offset == rdna4cursor::otg_reg(pipe, rdna4cursor::kSeg2OtgMasterUpdateLock) &&
+		          mock.writes.front().value == 1u &&
+		          mock.writes.back().offset == rdna4cursor::otg_reg(pipe, rdna4cursor::kSeg2OtgMasterUpdateLock) &&
+		          mock.writes.back().value == 0u,
+		      "disable brackets visibility writes with OTG master update lock");
 		check(mock.regs[rdna4cursor::hubp_reg(pipe, rdna4cursor::kSeg2HubpCursorControl)] ==
 		          rdna4cursor::cursor_control_word(false),
 		      "disable clears CURSOR_ENABLE");
@@ -261,43 +266,76 @@ void test_move_visibility_only_controls() {
 	cfg.pixClkKhz = 594000u;
 	cfg.enabled = true;
 
-	// Move without visibility change: lock, Pos, Hot, DstOff, unlock -> 5 writes, NO CursorControl/CmControl.
+	// Pure move (visibilityChanged=false): Pos, Hot, DstOff ONLY -> 3 writes, 0 OTG lock writes, 0 reads.
 	check(rdna4cursor::move_cursor_plane(mock.hw(), cfg, false), "move without visibility change");
-	check(mock.writes.size() == 5u, "5 writes on pure move");
+	check(mock.writes.size() == 3u, "3 writes on pure move");
+	check(mock.reads.empty(), "pure move performs zero MMIO reads");
+	check(mock.writes.size() == 3u &&
+	          mock.writes[0].offset == rdna4cursor::kSeg2HubpCursorPosition &&
+	          mock.writes[1].offset == rdna4cursor::kSeg2HubpCursorHotSpot &&
+	          mock.writes[2].offset == rdna4cursor::kSeg2HubpCursorDstOffset,
+	      "pure move writes Position, HotSpot, and DstOffset only");
+	uint32_t otgLockWrites = 0u;
 	bool wroteCtrl = false;
 	for (const auto &w : mock.writes) {
+		if (w.offset == rdna4cursor::kSeg2OtgMasterUpdateLock) ++otgLockWrites;
 		if (w.offset == rdna4cursor::kSeg2HubpCursorControl ||
 		    w.offset == rdna4cursor::kSeg2DppCursorCmControl) {
 			wroteCtrl = true;
 		}
 	}
+	check(otgLockWrites == 0u, "pure move emits 0 writes to OTG_MASTER_UPDATE_LOCK");
 	check(!wroteCtrl, "pure move never writes control registers");
+
+	// Pure move succeeds even without rdSeg2 and never touches OTG lock on write error.
+	mock.clearLog();
+	rdna4cursor::CursorHw writeOnlyHw = mock.hw();
+	writeOnlyHw.rdSeg2 = nullptr;
+	check(rdna4cursor::move_cursor_plane(writeOnlyHw, cfg, false), "pure move works with write-only CursorHw");
+	mock.clearLog();
+	mock.failOnWriteNum = 2u;
+	check(!rdna4cursor::move_cursor_plane(mock.hw(), cfg, false), "pure move fails on injected write error");
+	otgLockWrites = 0u;
+	for (const auto &w : mock.writes) {
+		if (w.offset == rdna4cursor::kSeg2OtgMasterUpdateLock) ++otgLockWrites;
+	}
+	check(otgLockWrites == 0u, "failed pure move still emits 0 writes to OTG_MASTER_UPDATE_LOCK");
 
 	// Move WITH visibility change: lock, Pos, Hot, DstOff, CursorCtrl, CmCtrl, unlock -> 7 writes.
 	mock.clearLog();
 	cfg.enabled = false;
 	check(rdna4cursor::move_cursor_plane(mock.hw(), cfg, true), "move with visibility change");
 	check(mock.writes.size() == 7u, "7 writes on visibility toggle");
+	check(mock.writes.front().offset == rdna4cursor::kSeg2OtgMasterUpdateLock &&
+	          mock.writes.front().value == 1u &&
+	          mock.writes.back().offset == rdna4cursor::kSeg2OtgMasterUpdateLock &&
+	          mock.writes.back().value == 0u,
+	      "visibility toggle brackets writes with OTG_MASTER_UPDATE_LOCK");
 	check(mock.regs[rdna4cursor::kSeg2HubpCursorControl] == rdna4cursor::cursor_control_word(false, 64u),
 	      "visibility off clears CURSOR_ENABLE while preserving 64-px pitch");
 	check(mock.regs[rdna4cursor::kSeg2DppCursorCmControl] == rdna4cursor::cursor_cm_control_word(false),
 	      "visibility off clears CUR0_EN");
 
-	// Re-show via move_cursor_plane must preserve 64-px pitch (never reset to 128 px).
+	// Re-show via move_cursor_plane must preserve 64-px pitch and bracket with OTG lock.
 	mock.clearLog();
 	cfg.enabled = true;
 	check(rdna4cursor::move_cursor_plane(mock.hw(), cfg, true), "re-show 64x64 cursor via move_cursor_plane");
+	check(mock.writes.front().offset == rdna4cursor::kSeg2OtgMasterUpdateLock &&
+	          mock.writes.front().value == 1u &&
+	          mock.writes.back().offset == rdna4cursor::kSeg2OtgMasterUpdateLock &&
+	          mock.writes.back().value == 0u,
+	      "re-show brackets writes with OTG_MASTER_UPDATE_LOCK");
 	check(mock.regs[rdna4cursor::kSeg2HubpCursorControl] == rdna4cursor::cursor_control_word(true, 64u) &&
 	      ((mock.regs[rdna4cursor::kSeg2HubpCursorControl] >> 16) & 3u) == 0u,
 	      "re-show preserves PITCH=0 (64 px) in CURSOR_CONTROL");
 
-	// Fail on intermediate write: lock must still be released.
+	// Fail on intermediate write during visibility change: OTG lock must still be released.
 	mock.clearLog();
 	mock.failOnWriteNum = 3u;
-	check(!rdna4cursor::move_cursor_plane(mock.hw(), cfg, false), "fails on injected write error");
+	check(!rdna4cursor::move_cursor_plane(mock.hw(), cfg, true), "visibility move fails on injected write error");
 	check(mock.writes.back().offset == rdna4cursor::kSeg2OtgMasterUpdateLock &&
 	          mock.writes.back().value == 0u,
-	      "OTG lock released after write failure");
+	      "OTG lock released after visibility move write failure");
 }
 
 void test_pack_64x128_hidpi_and_premult() {
@@ -414,9 +452,15 @@ void test_cross_mapped_otg_hubp_cursor() {
 	          mock.regs[rdna4cursor::dpp_reg(otg, rdna4cursor::kSeg2DppCursorCmControl)] == 0u,
 	      "cross-mapped cursor writes DPP1 CM control and does not touch DPP2");
 
+	mock.clearLog();
 	cfg.x = 400;
 	cfg.y = 200;
 	check(rdna4cursor::move_cursor_plane(mock.hw(), cfg, false), "cross-mapped move succeeds");
+	check(mock.writes.size() == 3u &&
+	          mock.writes[0].offset == rdna4cursor::hubp_reg(hubp, rdna4cursor::kSeg2HubpCursorPosition) &&
+	          mock.writes[1].offset == rdna4cursor::hubp_reg(hubp, rdna4cursor::kSeg2HubpCursorHotSpot) &&
+	          mock.writes[2].offset == rdna4cursor::hubp_reg(hubp, rdna4cursor::kSeg2HubpCursorDstOffset),
+	      "cross-mapped pure move writes HUBP1 position registers only without touching OTG2 lock");
 	check(mock.regs[rdna4cursor::hubp_reg(hubp, rdna4cursor::kSeg2HubpCursorPosition)] != 0u &&
 	          mock.regs[rdna4cursor::hubp_reg(otg, rdna4cursor::kSeg2HubpCursorPosition)] == 0u,
 	      "cross-mapped move updates HUBP1 position only");

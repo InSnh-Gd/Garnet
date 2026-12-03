@@ -48,7 +48,7 @@ int main() {
 	expect(!idle_clamp_enabled(false, 0u), "garnet-idle-clamp absent defaults OFF (SMUPowerState::Auto)");
 	expect(!idle_clamp_enabled(false, 1u), "garnet-idle-clamp absent ignores uninitialized value");
 	expect(!idle_clamp_enabled(true, 0u), "garnet-idle-clamp=0 stays OFF (Auto)");
-	expect(idle_clamp_enabled(true, 1u), "garnet-idle-clamp=1 clamps GFXCLK to 200 MHz Low");
+	expect(idle_clamp_enabled(true, 1u), "garnet-idle-clamp=1 clamps GFXCLK to Low");
 	expect(idle_clamp_enabled(true, 2u), "garnet-idle-clamp nonzero opts into Low clamp");
 	expect(fams2_enabled(false, 0u), "garnet-fams2 absent allows a verified DAL path");
 	expect(!fams2_enabled(true, 0u), "garnet-fams2=0 disallows FAMS2");
@@ -91,64 +91,73 @@ int main() {
 	// Activity-driven SMU GFXCLK idle governor state machine.
 	{
 		constexpr uint64_t kMs = 1000ULL * 1000ULL;
+		static_assert(kIdleDpmTimeoutNs == 4000ULL * kMs, "idle-DPM quiet window is 4000 ms");
+		static_assert(kIdleDpmLowMaxMhz == 600u, "idle-DPM Low soft GFXCLK ceiling is 600 MHz");
+		static_assert(kIdleDpmBoostSubmits == 4u, "idle-DPM Low -> Auto boost threshold is 4 submits / 250 ms");
+		static_assert(kIdleDpmKeepAutoSubmits == 3u, "idle-DPM Auto keep-alive threshold is 3 submits / 250 ms");
+
 		IdleDpmGovernor gov {};
 		gov.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, /*nowNs=*/1000ULL * kMs,
 		         kIdleDpmTimeoutNs, /*graceNs=*/0ULL);
 		expect(gov.active() && !gov.is_low(), "governor starts active in SMUPowerState::Auto");
 
-		// Not idle long enough yet (999 ms < 1000 ms).
-		expect(gov.on_tick(1999ULL * kMs, false) == IdleDpmAction::None,
-		       "999 ms idle stays in Auto");
+		// Not idle long enough yet (1000 ms and 3999 ms < 4000 ms).
+		expect(gov.on_tick(2000ULL * kMs, false) == IdleDpmAction::None,
+		       "1000 ms idle stays in Auto (anti-thrash)");
+		expect(gov.on_tick(4999ULL * kMs, false) == IdleDpmAction::None,
+		       "3999 ms idle stays in Auto");
 
-		// In-flight submission holds off Auto -> Low even well past 1000 ms.
-		expect(gov.on_submit_begin(1999ULL * kMs) == IdleDpmAction::None,
+		// In-flight submission holds off Auto -> Low even well past 4000 ms.
+		expect(gov.on_submit_begin(4999ULL * kMs) == IdleDpmAction::None,
 		       "submit_begin while Auto emits zero SMU traffic (deduplicated)");
-		expect(gov.on_tick(5000ULL * kMs, false) == IdleDpmAction::None,
-		       "in-flight submission holds off idle drop past 1000 ms");
-		gov.on_submit_end(5000ULL * kMs);
-		expect(gov.on_tick(5999ULL * kMs, false) == IdleDpmAction::None,
-		       "999 ms after submit_end stays in Auto");
+		expect(gov.on_tick(10000ULL * kMs, false) == IdleDpmAction::None,
+		       "in-flight submission holds off idle drop past 4000 ms");
+		gov.on_submit_end(10000ULL * kMs);
+		expect(gov.on_tick(13999ULL * kMs, false) == IdleDpmAction::None,
+		       "3999 ms after submit_end stays in Auto");
 
 		// Unretired ring work (hwBusy) also holds off idle drop.
-		expect(gov.on_tick(7500ULL * kMs, true) == IdleDpmAction::None,
+		expect(gov.on_tick(15000ULL * kMs, true) == IdleDpmAction::None,
 		       "hwBusy refreshes idle clock and holds off Low");
-		expect(gov.on_tick(8499ULL * kMs, false) == IdleDpmAction::None,
-		       "999 ms after hwBusy clears stays in Auto");
+		expect(gov.on_tick(18999ULL * kMs, false) == IdleDpmAction::None,
+		       "3999 ms after hwBusy clears stays in Auto");
 
-		// 1000 ms after last activity with zero in-flight work -> Auto -> Low.
-		const IdleDpmAction dropAct = gov.on_tick(8500ULL * kMs, false);
-		expect(dropAct == IdleDpmAction::SetLow, "1000 ms idle triggers Auto -> Low");
+		// 4000 ms after last activity with zero in-flight work -> Auto -> Low.
+		const IdleDpmAction dropAct = gov.on_tick(19000ULL * kMs, false);
+		expect(dropAct == IdleDpmAction::SetLow, "4000 ms idle triggers Auto -> Low");
 		// Failed SMU transition does not lie about state (allows clean retry).
 		gov.commit(dropAct, false);
 		expect(!gov.is_low() && gov.idleDropCount == 0u, "failed SetLow leaves state Auto for retry");
-		expect(gov.on_tick(8750ULL * kMs, false) == IdleDpmAction::SetLow, "retry emits SetLow");
+		expect(gov.on_tick(19250ULL * kMs, false) == IdleDpmAction::SetLow, "retry emits SetLow");
 		gov.commit(IdleDpmAction::SetLow, true);
 		expect(gov.is_low() && gov.idleDropCount == 1u, "committed SetLow enters Low state");
 
 		// Repeated idle ticks while Low emit zero SMU traffic.
-		expect(gov.on_tick(9500ULL * kMs, false) == IdleDpmAction::None,
-		       "already Low emits no duplicate SetLow");
 		expect(gov.on_tick(20000ULL * kMs, false) == IdleDpmAction::None,
+		       "already Low emits no duplicate SetLow");
+		expect(gov.on_tick(30000ULL * kMs, false) == IdleDpmAction::None,
 		       "long idle stays silent in Low");
 
 		// GPU submission while Low triggers Low -> Auto boost once (deduplicated).
-		const IdleDpmAction boostAct = gov.on_activity(21000ULL * kMs);
+		const IdleDpmAction boostAct = gov.on_activity(31000ULL * kMs);
 		expect(boostAct == IdleDpmAction::SetAuto, "activity while Low requests Low -> Auto");
 		gov.commit(boostAct, true);
 		expect(!gov.is_low() && gov.boostCount == 1u, "committed SetAuto restores Auto");
-		expect(gov.on_activity(21001ULL * kMs) == IdleDpmAction::None,
+		expect(gov.on_activity(31001ULL * kMs) == IdleDpmAction::None,
 		       "subsequent frames while Auto emit zero SMU spam");
-		expect(gov.on_activity(21002ULL * kMs) == IdleDpmAction::None,
+		expect(gov.on_activity(31002ULL * kMs) == IdleDpmAction::None,
 		       "continuous submissions emit zero SMU spam");
 
-		// Drop back to Low after another 1000 ms quiet window, then test submit_begin boost.
-		expect(gov.on_tick(22002ULL * kMs, false) == IdleDpmAction::SetLow,
-		       "second 1000 ms idle window triggers SetLow");
+		// Drop back to Low after another 4000 ms quiet window, then test submit_begin boost.
+		expect(gov.on_tick(35001ULL * kMs, false) == IdleDpmAction::None,
+		       "3999 ms in second quiet window still stays Auto");
+		expect(gov.on_tick(35002ULL * kMs, false) == IdleDpmAction::SetLow,
+		       "second 4000 ms idle window triggers SetLow");
 		gov.commit(IdleDpmAction::SetLow, true);
-		expect(gov.on_submit_begin(23000ULL * kMs) == IdleDpmAction::SetAuto,
+		expect(gov.on_submit_begin(36000ULL * kMs) == IdleDpmAction::SetAuto,
 		       "submit_begin while Low requests SetAuto");
 		gov.commit(IdleDpmAction::SetAuto, true);
-		gov.on_submit_end(23050ULL * kMs);
+		gov.on_submit_end(36050ULL * kMs);
 		expect(gov.inFlight == 0u && gov.boostCount == 2u && gov.idleDropCount == 2u,
 		       "paired submit_begin/end tracks counts accurately");
 
@@ -179,46 +188,48 @@ int main() {
 		expect(clampGov.on_tick(5000ULL * kMs, true) == IdleDpmAction::None,
 		       "garnet-idle-clamp=1 stays clamped even when hwBusy");
 
-		// Light desktop compositing hysteresis: 1..5 submits/250 ms (4..20 Hz) drops
-		// Auto -> Low and stays in Low; >= 8 submits/250 ms (32 Hz) or 50 ms hwBusy boosts.
+		// Light desktop compositing hysteresis: < 3 submits/250 ms (< 12 Hz) drops Auto -> Low
+		// after 4000 ms; >= 3 keeps Auto alive; >= 4 submits/250 ms (16 Hz) or 50 ms hwBusy boosts.
 		IdleDpmGovernor deskGov {};
 		deskGov.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, 1000ULL * kMs,
 		             kIdleDpmTimeoutNs, /*graceNs=*/0ULL);
-		// Sustained 24+ Hz (6 submits / 250 ms) keeps Auto alive indefinitely.
-		expect(deskGov.on_tick(1500ULL * kMs, false, kIdleDpmKeepAutoSubmits) == IdleDpmAction::None,
-		       "6 submits/250ms keeps Auto alive");
-		expect(deskGov.on_tick(2250ULL * kMs, false, kIdleDpmKeepAutoSubmits) == IdleDpmAction::None,
-		       "sustained 24 Hz keeps Auto alive past 1000 ms");
-		// Drop to light idle desktop rate (4 submits / 250 ms = 16 Hz) -> drops to Low after 1000 ms.
-		expect(deskGov.on_tick(2500ULL * kMs, false, 4u) == IdleDpmAction::None, "250 ms light desktop still Auto");
-		expect(deskGov.on_tick(3000ULL * kMs, false, 3u) == IdleDpmAction::None, "750 ms light desktop still Auto");
-		expect(deskGov.on_tick(3250ULL * kMs, false, 4u) == IdleDpmAction::SetLow,
-		       "1000 ms of light desktop frames (< 6/250ms) drops Auto -> Low");
+		// Sustained 12+ Hz (3 submits / 250 ms) keeps Auto alive indefinitely past 4000 ms.
+		expect(deskGov.on_tick(3000ULL * kMs, false, kIdleDpmKeepAutoSubmits) == IdleDpmAction::None,
+		       "3 submits/250ms keeps Auto alive");
+		expect(deskGov.on_tick(5500ULL * kMs, false, kIdleDpmKeepAutoSubmits) == IdleDpmAction::None,
+		       "sustained 12 Hz keeps Auto alive past 4000 ms");
+		// Drop to sparse idle rate (2 submits / 250 ms = 8 Hz) -> drops to Low after 4000 ms.
+		expect(deskGov.on_tick(6500ULL * kMs, false, 2u) == IdleDpmAction::None, "1000 ms light desktop still Auto");
+		expect(deskGov.on_tick(9250ULL * kMs, false, 2u) == IdleDpmAction::None, "3750 ms light desktop still Auto");
+		expect(deskGov.on_tick(9500ULL * kMs, false, 2u) == IdleDpmAction::SetLow,
+		       "4000 ms of sparse desktop frames (< 3/250ms) drops Auto -> Low");
 		deskGov.commit(IdleDpmAction::SetLow, true);
 		expect(deskGov.is_low(), "light desktop entered Low");
 
-		// While Low, 50 ms probe + 200 ms window with 4 submits and !hwBusy stays in Low.
+		// While Low, 50 ms probe + 200 ms window with 3 submits (< 4) and !hwBusy stays in Low.
 		uint32_t nextMs = 0u; bool resetWin = false;
-		expect(deskGov.on_low_probe(3300ULL * kMs, false, 1u, &nextMs, &resetWin) == IdleDpmAction::None &&
+		expect(deskGov.on_low_probe(9550ULL * kMs, false, 1u, &nextMs, &resetWin) == IdleDpmAction::None &&
 		       nextMs == kIdleDpmWindowRemainMs && !resetWin,
 		       "50 ms probe with 1 idle submit arms 200 ms window remainder");
-		expect(deskGov.on_low_probe(3500ULL * kMs, false, 4u, &nextMs, &resetWin) == IdleDpmAction::None &&
+		expect(deskGov.on_low_probe(9750ULL * kMs, false, 3u, &nextMs, &resetWin) == IdleDpmAction::None &&
 		       nextMs == 0u && resetWin && deskGov.is_low(),
-		       "250 ms window with 4 idle submits resets and stays in Low");
+		       "250 ms window with 3 idle submits (< 4) resets and stays in Low");
 
 		// Single heavy CB still running at 50 ms probe (hwBusy == true) boosts Low -> Auto.
-		expect(deskGov.on_low_probe(4050ULL * kMs, true, 1u, &nextMs, &resetWin) == IdleDpmAction::SetAuto &&
+		expect(deskGov.on_low_probe(10050ULL * kMs, true, 1u, &nextMs, &resetWin) == IdleDpmAction::SetAuto &&
 		       resetWin,
 		       "single heavy CB still busy at 50 ms probe boosts Low -> Auto");
 		deskGov.commit(IdleDpmAction::SetAuto, true);
-		expect(deskGov.on_tick(5050ULL * kMs, false, 2u) == IdleDpmAction::SetLow,
-		       "returns to Low 1000 ms after heavy CB finishes");
+		expect(deskGov.on_tick(14049ULL * kMs, false, 2u) == IdleDpmAction::None,
+		       "3999 ms after heavy CB finishes stays Auto");
+		expect(deskGov.on_tick(14050ULL * kMs, false, 2u) == IdleDpmAction::SetLow,
+		       "returns to Low 4000 ms after heavy CB finishes");
 		deskGov.commit(IdleDpmAction::SetLow, true);
 
-		// High-rate burst (>= 8 submits / 250 ms) boosts Low -> Auto.
-		expect(deskGov.on_low_probe(5100ULL * kMs, false, kIdleDpmBoostSubmits, &nextMs, &resetWin) == IdleDpmAction::SetAuto &&
+		// Interactive burst (>= 4 submits / 250 ms = 16 Hz) boosts Low -> Auto promptly.
+		expect(deskGov.on_low_probe(14100ULL * kMs, false, kIdleDpmBoostSubmits, &nextMs, &resetWin) == IdleDpmAction::SetAuto &&
 		       resetWin,
-		       "burst >= 8 submits/250ms boosts Low -> Auto");
+		       "burst >= 4 submits/250ms boosts Low -> Auto");
 		deskGov.commit(IdleDpmAction::SetAuto, true);
 		expect(!deskGov.is_low() && deskGov.boostCount == 2u && deskGov.idleDropCount == 2u,
 		       "hysteresis boost/drop counters match");
@@ -462,20 +473,21 @@ int main() {
 		IdleDpmGovernor gov {};
 		gov.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, 1000ULL * kMs,
 		         kIdleDpmTimeoutNs, /*graceNs=*/0ULL);
-		expect(gov.on_tick(2000ULL * kMs, false) == IdleDpmAction::SetLow, "idle enters Low");
+		expect(gov.on_tick(4999ULL * kMs, false) == IdleDpmAction::None, "3999 ms idle stays Auto");
+		expect(gov.on_tick(5000ULL * kMs, false) == IdleDpmAction::SetLow, "4000 ms idle enters Low");
 		gov.commit(IdleDpmAction::SetLow, true);
 
 		// Low -> single WS GFX submit stays Low with the 50 ms / 200 ms probe armed.
 		expect(!idle_dpm_submit_heavy(kIpGfx, true), "WS GFX takes light path");
 		uint32_t nextMs = 0u;
 		bool resetWin = false;
-		expect(gov.on_low_probe(2050ULL * kMs, false, 1u, &nextMs, &resetWin) == IdleDpmAction::None &&
+		expect(gov.on_low_probe(5050ULL * kMs, false, 1u, &nextMs, &resetWin) == IdleDpmAction::None &&
 		       nextMs == kIdleDpmWindowRemainMs && !resetWin && gov.is_low(),
 		       "Low -> single WS GFX submit stays Low with probe armed");
 
 		// Low -> single app GFX submit takes heavy path and requests SetAuto immediately.
 		expect(idle_dpm_submit_heavy(kIpGfx, false), "app GFX takes heavy path");
-		const IdleDpmAction appBoost = gov.on_activity(2100ULL * kMs);
+		const IdleDpmAction appBoost = gov.on_activity(5100ULL * kMs);
 		expect(appBoost == IdleDpmAction::SetAuto, "Low -> single app GFX submit requests SetAuto");
 		gov.commit(appBoost, true);
 		expect(!gov.is_low(), "committed app GFX boost leaves Low");
@@ -758,33 +770,33 @@ int main() {
 		gov.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, tStart);
 		expect(gov.active() && !gov.is_low() && gov.graceUntilNs == tStart + IdleDpmGovernor::kBootGraceNs,
 		       "default init arms 15 s boot grace in Auto");
-		expect(gov.on_tick(tStart + 1000ULL * kMs, false) == IdleDpmAction::None,
-		       "1 s idle during boot grace stays Auto");
-		expect(gov.on_tick(tStart + 14999ULL * kMs, false, 4u) == IdleDpmAction::None,
+		expect(gov.on_tick(tStart + 4000ULL * kMs, false) == IdleDpmAction::None,
+		       "4 s idle during boot grace stays Auto");
+		expect(gov.on_tick(tStart + 14999ULL * kMs, false, 2u) == IdleDpmAction::None,
 		       "14.999 s idle during boot grace stays Auto");
 		expect(gov.on_tick(tStart + 15000ULL * kMs, false) == IdleDpmAction::SetLow,
-		       "exact 15 s mark allows SetLow when idle >= 1 s");
+		       "exact 15 s mark allows SetLow when idle >= 4 s");
 		gov.commit(IdleDpmAction::SetLow, true);
 		expect(gov.is_low() && gov.idleDropCount == 1u, "post-grace SetLow commits normally");
 
-		// Activity near grace end delays SetLow to max(start + 15 s, lastActive + 1 s).
+		// Activity near grace end delays SetLow to max(start + 15 s, lastActive + 4 s).
 		IdleDpmGovernor lateAct {};
 		lateAct.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, tStart);
 		expect(lateAct.on_activity(tStart + 14500ULL * kMs) == IdleDpmAction::None,
 		       "activity during grace refreshes lastActive without SMU traffic");
 		expect(lateAct.on_tick(tStart + 15000ULL * kMs, false) == IdleDpmAction::None,
 		       "at start + 15 s, recent activity still holds Auto");
-		expect(lateAct.on_tick(tStart + 15499ULL * kMs, false) == IdleDpmAction::None,
-		       "at lastActive + 999 ms, Auto still held");
-		expect(lateAct.on_tick(tStart + 15500ULL * kMs, false) == IdleDpmAction::SetLow,
-		       "at max(start + 15 s, lastActive + 1 s), SetLow fires");
+		expect(lateAct.on_tick(tStart + 18499ULL * kMs, false) == IdleDpmAction::None,
+		       "at lastActive + 3999 ms, Auto still held");
+		expect(lateAct.on_tick(tStart + 18500ULL * kMs, false) == IdleDpmAction::SetLow,
+		       "at max(start + 15 s, lastActive + 4 s), SetLow fires");
 
 		// idleClamp starts in Low regardless of grace.
 		IdleDpmGovernor clampGov {};
 		clampGov.init(/*dpmEnabled=*/true, /*clampEnabled=*/true, tStart);
 		expect(!clampGov.active() && clampGov.is_low(),
 		       "idleClamp starts in Low regardless of default 15 s grace");
-		expect(clampGov.on_tick(tStart + 1000ULL * kMs, true) == IdleDpmAction::None,
+		expect(clampGov.on_tick(tStart + 4000ULL * kMs, true) == IdleDpmAction::None,
 		       "idleClamp stays clamped during grace window");
 
 		// manualOverride stays authoritative during and after grace.
@@ -798,13 +810,13 @@ int main() {
 		expect(manGov.on_tick(tStart + 30000ULL * kMs, false) == IdleDpmAction::None,
 		       "manual Auto override blocks SetLow past grace");
 
-		// graceNs = 0 reproduces pre-grace steady-state drop at start + 1 s.
+		// graceNs = 0 reproduces pre-grace steady-state drop at start + 4 s.
 		IdleDpmGovernor zeroGrace {};
 		zeroGrace.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, tStart, kIdleDpmTimeoutNs, 0ULL);
-		expect(zeroGrace.on_tick(tStart + 999ULL * kMs, false) == IdleDpmAction::None,
-		       "grace=0 holds Auto at 999 ms");
-		expect(zeroGrace.on_tick(tStart + 1000ULL * kMs, false) == IdleDpmAction::SetLow,
-		       "grace=0 allows SetLow at 1000 ms");
+		expect(zeroGrace.on_tick(tStart + 3999ULL * kMs, false) == IdleDpmAction::None,
+		       "grace=0 holds Auto at 3999 ms");
+		expect(zeroGrace.on_tick(tStart + 4000ULL * kMs, false) == IdleDpmAction::SetLow,
+		       "grace=0 allows SetLow at 4000 ms");
 
 		// Saturating addition avoids wrap-around near UINT64_MAX.
 		IdleDpmGovernor satGov {};
