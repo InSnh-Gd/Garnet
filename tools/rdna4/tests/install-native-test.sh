@@ -626,8 +626,12 @@ elif mode == "check-bootkc-installed":
     ], enabled_names
     g_ent = by_name(enabled, garnet)[0]
     a_ent = by_name(enabled, accel)[0]
-    assert g_ent["MinKernel"] == "25.0.0" and g_ent["MaxKernel"] == "25.99.99", g_ent
-    assert a_ent["MinKernel"] == "25.0.0" and a_ent["MaxKernel"] == "25.99.99", a_ent
+    c_ent = by_name(enabled, "GarnetPCIBarCompat.kext")[0]
+    i_ent = by_name(enabled, "GarnetAnchorInjector.kext")[0]
+    assert g_ent["MinKernel"] == "24.0.0" and g_ent["MaxKernel"] == "25.99.99", g_ent
+    assert a_ent["MinKernel"] == "24.0.0" and a_ent["MaxKernel"] == "25.99.99", a_ent
+    assert c_ent["MinKernel"] == "24.0.0" and c_ent["MaxKernel"] == "25.99.99", c_ent
+    assert i_ent["MinKernel"] == "24.0.0" and i_ent["MaxKernel"] == "25.99.99", i_ent
     assert config["NVRAM"]["Add"][guid]["csr-active-config"] == b"\x00\x00\x00\x00"
     tokens = config["NVRAM"]["Add"][guid]["boot-args"].split()
     assert "amfi=0x80" not in tokens, tokens

@@ -79,6 +79,15 @@ current_paths() {
         "$R/Library/Extensions/$GARNET_BUNDLE" \
         "$R/Library/GPUBundles/$METAL_BUNDLE" \
         "$R/Library/GPUBundles/$VADRIVER_BUNDLE" \
+        "$R/Library/GPUBundles/GarnetOpenCL.dylib" \
+        "$R/Library/GPUBundles/GarnetMediaExtension.appex" \
+        "$R/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudio.driver" \
+        "$R/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudioPlugIn.driver" \
+        "$R/usr/local/lib/libgarnetopencl.dylib" \
+        "$R/usr/local/lib/GarnetOpenCL.dylib" \
+        "$R/etc/OpenCL/vendors/garnet.icd" \
+        "$GARNET_SUPPORT_ROOT/GarnetMediaExtension.appex" \
+        "$GARNET_SUPPORT_ROOT/GarnetVideoDecoder.appex" \
         "$GARNET_SUPPORT_ROOT/firmware" \
         "$support/native-bundle-check" \
         "$support/mtlprobe-direct" "$support/garnettest" "$support/profile" \
@@ -87,6 +96,11 @@ current_paths() {
         "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist" \
         "$GARNET_SUPPORT_ROOT/vulkan-routing.json" \
         "$R/usr/local/bin/radv-app" \
+        "$R/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json" \
+        "$R/usr/local/share/vulkan/implicit_layer.d/VkLayer_garnet_afmf.json" \
+        "$R/usr/local/lib/libVkLayer_garnet_afmf.dylib" \
+        "$R/Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json" \
+        "$R/Library/Vulkan/implicit_layer.d/VkLayer_garnet_afmf.json" \
         "$R/Library/Vulkan/icd.d" \
         "$R/Library/Vulkan/lib" \
         "$R/Library/Vulkan/garnet-mvk-bridge" \

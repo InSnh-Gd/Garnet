@@ -153,7 +153,7 @@ ${QUICKSTART_HEADER}
        * Post-update AuxKC recovery: run sudo garnetctl rebuild-aux (or "Rebuild AuxKC..." in Garnet.app) after macOS 26.x point updates.
    - Full SIP Mode — BootKC (SIP 0x00000000 / <00000000>, SSV Sealed, zero AuxKC):
        * OpenCore EFI/OC/Kexts/ (exact load order): Lilu.kext -> AMFIAnchor.kext -> GarnetAnchorInjector.kext -> (user kexts) ->
-         GarnetPCIBarCompat.kext (Full-BAR only) -> Garnet.kext -> GarnetAccel.kext (MinKernel=25.0.0, MaxKernel=25.99.99).
+         GarnetPCIBarCompat.kext (Full-BAR only) -> Garnet.kext -> GarnetAccel.kext (MinKernel=24.0.0, MaxKernel=25.99.99).
          Requires late-binding kext bundles carrying GarnetBootKCLateBind=true (no IOGraphicsFamily / IOAcceleratorFamily2 links).
        * macOS Data volume only: GarnetMetal.bundle, externalized firmware under /Library/Application Support/Garnet/firmware/,
          native tools/LaunchDaemons, and optional Vulkan ICD. Never modifies /Library/Extensions/ or AuxiliaryKernelExtensions.kc.

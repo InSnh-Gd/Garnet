@@ -570,4 +570,88 @@ GARNET_LOGS_DIR="$LOGS19" GARNET_SYSROOT="$SYS19" \
 [ "$rc" -ne 0 ] || fail "Case 19 foreign GarnetVADriver.bundle should fail closed"
 [ -f "$VA19/Contents/MacOS/GarnetVADriver" ] || fail "Case 19 deleted foreign bundle"
 
-printf 'PASS recover-uninstall-test (19/19 cases)\n'
+# Case 20: uninstall-native.sh removes Display Audio HAL, OpenCL ICD, MediaExtension, and AFMF layer.
+UNINSTALL_SCRIPT="$REPO_ROOT/tools/rdna4/uninstall-native.sh"
+STUB_BIN20="$WORK/bin20"
+SYS20="$WORK/sysroot20"
+ESP20="$WORK/esp20"
+mkdir -p "$STUB_BIN20" "$ESP20/EFI/OC" \
+    "$SYS20/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudioPlugIn.driver/Contents/MacOS" \
+    "$SYS20/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudio.driver/Contents/MacOS" \
+    "$SYS20/usr/local/lib" \
+    "$SYS20/etc/OpenCL/vendors" \
+    "$SYS20/Library/GPUBundles/GarnetMediaExtension.appex/Contents/MacOS" \
+    "$SYS20/Library/Application Support/Garnet/GarnetMediaExtension.appex/Contents/MacOS" \
+    "$SYS20/usr/local/share/vulkan/implicit_layer.d" \
+    "$SYS20/Library/Vulkan/implicit_layer.d"
+cat > "$STUB_BIN20/uname" <<'EOF'
+#!/usr/bin/env bash
+printf 'Darwin\n'
+EOF
+cat > "$STUB_BIN20/id" <<'EOF'
+#!/usr/bin/env bash
+printf '0\n'
+EOF
+cat > "$STUB_BIN20/sysctl" <<'EOF'
+#!/usr/bin/env bash
+printf '\n'
+EOF
+cat > "$STUB_BIN20/plutil" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+cat > "$STUB_BIN20/launchctl" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+cat > "$STUB_BIN20/chown" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod 755 "$STUB_BIN20"/*
+cat > "$ESP20/EFI/OC/config.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Kernel</key><dict><key>Add</key><array/></dict>
+<key>NVRAM</key><dict><key>Add</key><dict><key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key><dict><key>boot-args</key><string>-v</string></dict></dict></dict>
+</dict></plist>
+EOF
+printf 'audio-plugin\n' > "$SYS20/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudioPlugIn.driver/Contents/MacOS/GarnetDisplayAudio"
+printf 'audio-driver\n' > "$SYS20/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudio.driver/Contents/MacOS/GarnetDisplayAudio"
+printf 'opencl-dylib\n' > "$SYS20/usr/local/lib/GarnetOpenCL.dylib"
+printf 'opencl-icd\n' > "$SYS20/etc/OpenCL/vendors/garnet.icd"
+printf 'media-appex\n' > "$SYS20/Library/GPUBundles/GarnetMediaExtension.appex/Contents/MacOS/GarnetMediaExtension"
+printf 'media-appex2\n' > "$SYS20/Library/Application Support/Garnet/GarnetMediaExtension.appex/Contents/MacOS/GarnetMediaExtension"
+printf '{"layer":"afmf"}\n' > "$SYS20/usr/local/share/vulkan/implicit_layer.d/VkLayer_garnet_afmf.json"
+printf '{"layer":"afmf"}\n' > "$SYS20/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json"
+printf 'afmf-dylib\n' > "$SYS20/usr/local/lib/libVkLayer_garnet_afmf.dylib"
+
+PATH="$STUB_BIN20:$PATH" RDNA4_DEPLOY_ROOT="$SYS20" \
+RDNA4_PLISTBUDDY="$REPO_ROOT/tools/rdna4/tests/plistbuddy-stub.py" \
+    bash "$UNINSTALL_SCRIPT" "$ESP20" >/dev/null
+for cleaned in \
+    "$SYS20/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudioPlugIn.driver" \
+    "$SYS20/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudio.driver" \
+    "$SYS20/usr/local/lib/GarnetOpenCL.dylib" \
+    "$SYS20/etc/OpenCL/vendors/garnet.icd" \
+    "$SYS20/Library/GPUBundles/GarnetMediaExtension.appex" \
+    "$SYS20/Library/Application Support/Garnet/GarnetMediaExtension.appex" \
+    "$SYS20/usr/local/share/vulkan/implicit_layer.d/VkLayer_garnet_afmf.json" \
+    "$SYS20/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json" \
+    "$SYS20/usr/local/lib/libVkLayer_garnet_afmf.dylib"; do
+    [ ! -e "$cleaned" ] && [ ! -L "$cleaned" ] || fail "Case 20 left residual artifact after uninstall: $cleaned"
+done
+
+# Case 21: uninstall-native.sh refuses symlinked OpenCL/Audio cleanup path fail-closed.
+mkdir -p "$WORK/outside21"
+printf 'keep\n' > "$WORK/outside21/keep.txt"
+ln -s "$WORK/outside21/keep.txt" "$SYS20/usr/local/lib/GarnetOpenCL.dylib"
+rc=0
+PATH="$STUB_BIN20:$PATH" RDNA4_DEPLOY_ROOT="$SYS20" \
+RDNA4_PLISTBUDDY="$REPO_ROOT/tools/rdna4/tests/plistbuddy-stub.py" \
+    bash "$UNINSTALL_SCRIPT" "$ESP20" >/dev/null 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || fail "Case 21 symlinked GarnetOpenCL.dylib must fail closed"
+[ -f "$WORK/outside21/keep.txt" ] || fail "Case 21 modified symlink target"
+
+printf 'PASS recover-uninstall-test (21/21 cases)\n'

@@ -723,11 +723,11 @@ public enum OpenCoreValidator {
                         message: "BootKC Garnet.kext has invalid ExecutablePath ('\(execPath)') or PlistPath ('\(plistPath)')"
                     ))
                 }
-                if minK != "25.0.0" || maxK != "25.99.99" {
+                if minK != "24.0.0" || maxK != "25.99.99" {
                     findings.append(OpenCoreFinding(
                         severity: .error,
                         keyPath: "Kernel.Add[Garnet.kext]",
-                        message: "BootKC Garnet.kext must use MinKernel='25.0.0' and MaxKernel='25.99.99' (found '\(minK)'..'\(maxK)')"
+                        message: "BootKC Garnet.kext must use MinKernel='24.0.0' and MaxKernel='25.99.99' (found '\(minK)'..'\(maxK)')"
                     ))
                 }
             } else {
@@ -749,11 +749,11 @@ public enum OpenCoreValidator {
                         message: "BootKC GarnetAccel.kext has invalid ExecutablePath ('\(execPath)') or PlistPath ('\(plistPath)')"
                     ))
                 }
-                if minK != "25.0.0" || maxK != "25.99.99" {
+                if minK != "24.0.0" || maxK != "25.99.99" {
                     findings.append(OpenCoreFinding(
                         severity: .error,
                         keyPath: "Kernel.Add[GarnetAccel.kext]",
-                        message: "BootKC GarnetAccel.kext must use MinKernel='25.0.0' and MaxKernel='25.99.99' (found '\(minK)'..'\(maxK)')"
+                        message: "BootKC GarnetAccel.kext must use MinKernel='24.0.0' and MaxKernel='25.99.99' (found '\(minK)'..'\(maxK)')"
                     ))
                 }
             } else {
@@ -1813,7 +1813,7 @@ public enum OpenCoreValidator {
                         kernelAdd[idx]["ExecutablePath"] = "Contents/MacOS/GarnetPCIBarCompat"
                         kernelAdd[idx]["PlistPath"] = "Contents/Info.plist"
                         if (kernelAdd[idx]["MinKernel"] as? String ?? "").isEmpty {
-                            kernelAdd[idx]["MinKernel"] = "25.0.0"
+                            kernelAdd[idx]["MinKernel"] = "24.0.0"
                         }
                         kernelAdd[idx]["MaxKernel"] = "25.99.99"
                         foundCompat = true
@@ -1838,7 +1838,7 @@ public enum OpenCoreValidator {
                 "Enabled": true,
                 "ExecutablePath": "Contents/MacOS/GarnetPCIBarCompat",
                 "MaxKernel": "25.99.99",
-                "MinKernel": "25.0.0",
+                "MinKernel": "24.0.0",
                 "PlistPath": "Contents/Info.plist"
             ])
         }
@@ -1878,7 +1878,7 @@ public enum OpenCoreValidator {
                 "Enabled": true,
                 "ExecutablePath": "Contents/MacOS/Garnet",
                 "MaxKernel": "25.99.99",
-                "MinKernel": "25.0.0",
+                "MinKernel": "24.0.0",
                 "PlistPath": "Contents/Info.plist"
             ])
             kernelAdd.append([
@@ -1888,7 +1888,7 @@ public enum OpenCoreValidator {
                 "Enabled": true,
                 "ExecutablePath": "Contents/MacOS/GarnetAccel",
                 "MaxKernel": "25.99.99",
-                "MinKernel": "25.0.0",
+                "MinKernel": "24.0.0",
                 "PlistPath": "Contents/Info.plist"
             ])
         }
@@ -1970,7 +1970,7 @@ public enum OpenCoreValidator {
                 e["Enabled"] = true
                 e["ExecutablePath"] = ""
                 e["PlistPath"] = "Contents/Info.plist"
-                e["MinKernel"] = "25.0.0"
+                e["MinKernel"] = "24.0.0"
                 e["MaxKernel"] = "25.99.99"
                 injEntry = e
             } else if base == "AMFIAnchor.kext" || base == "GarnetAnchorInjector.kext" {
@@ -2007,7 +2007,7 @@ public enum OpenCoreValidator {
             "Enabled": true,
             "ExecutablePath": "",
             "MaxKernel": "25.99.99",
-            "MinKernel": "25.0.0",
+            "MinKernel": "24.0.0",
             "PlistPath": "Contents/Info.plist"
         ]
 
@@ -2183,7 +2183,7 @@ public enum OpenCoreValidator {
                - AMFIAnchor mode (no amfi=0x80): place in EFI/OC/Kexts/ and Enable in exact order (before AMFIPass.kext if used):
                  1) Lilu.kext (1.7.2+, user-supplied)
                  2) AMFIAnchor.kext (MinKernel=20.0.0 MaxKernel=25.99.99)
-                 3) GarnetAnchorInjector.kext (codeless: ExecutablePath="", MinKernel=25.0.0 MaxKernel=25.99.99)
+                 3) GarnetAnchorInjector.kext (codeless: ExecutablePath="", MinKernel=24.0.0 MaxKernel=25.99.99)
             """
         } else {
             anchorNote = "   - Legacy AMFI mode: uses amfi=0x80 in boot-args (no Lilu/AMFIAnchor required)."
@@ -2194,7 +2194,7 @@ public enum OpenCoreValidator {
         let csrLineSmall: String
         switch installMode {
         case .bootkc:
-            kextPlacementStep = "Copy verified late-binding Garnet.kext and GarnetAccel.kext (GarnetBootKCLateBind=true) to EFI/OC/Kexts/ and Enable in Kernel -> Add after user kexts and GarnetPCIBarCompat in order: Garnet.kext -> GarnetAccel.kext (MinKernel=25.0.0 MaxKernel=25.99.99, zero AuxKC)."
+            kextPlacementStep = "Copy verified late-binding Garnet.kext and GarnetAccel.kext (GarnetBootKCLateBind=true) to EFI/OC/Kexts/ and Enable in Kernel -> Add after user kexts and GarnetPCIBarCompat in order: Garnet.kext -> GarnetAccel.kext (MinKernel=24.0.0 MaxKernel=25.99.99, zero AuxKC)."
             csrLineFull = "csr-active-config = <00000000>  (0x0000, Full SIP ON, SSV sealed)"
             csrLineSmall = "csr-active-config = <00000000>  (0x0000, Full SIP ON, SSV sealed)"
         case .auxkc:
@@ -2208,7 +2208,7 @@ public enum OpenCoreValidator {
             return """
             # Full-BAR (8/16/32 GiB) OpenCore Checklist [\(amfiMode.displayName) | \(installMode.displayName)]
             1. Copy GarnetPCIBarCompat.kext to EFI/OC/Kexts/ and add & Enable in Kernel -> Add
-               (Place AFTER Lilu/WEG/VirtualSMC; set MinKernel="25.0.0" MaxKernel="25.99.99").
+               (Place AFTER Lilu/WEG/VirtualSMC; set MinKernel="24.0.0" MaxKernel="25.99.99").
             \(anchorNote)
             2. \(kextPlacementStep)
             3. Optional Recovery Tool: copy GarnetRecover.efi to EFI/OC/Tools/ and enable in Misc -> Tools (FullNvramAccess = true, RealPath = true, TextMode = true).

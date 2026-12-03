@@ -178,16 +178,16 @@ validate_bootkc_kernel_config() {  # $1 config, $2 use_anchor (0|1)
     g_max=$(kernel_get "$cfg" "$garnet_i" MaxKernel 2>/dev/null || :)
     a_min=$(kernel_get "$cfg" "$accel_i" MinKernel 2>/dev/null || :)
     a_max=$(kernel_get "$cfg" "$accel_i" MaxKernel 2>/dev/null || :)
-    [ "$g_min" = 25.0.0 ] && [ "$g_max" = 25.99.99 ] \
-        || fail "BootKC $GARNET_BUNDLE must use MinKernel=25.0.0 MaxKernel=25.99.99"
-    [ "$a_min" = 25.0.0 ] && [ "$a_max" = 25.99.99 ] \
-        || fail "BootKC $ACCEL_BUNDLE must use MinKernel=25.0.0 MaxKernel=25.99.99"
+    [ "$g_min" = 24.0.0 ] && [ "$g_max" = 25.99.99 ] \
+        || fail "BootKC $GARNET_BUNDLE must use MinKernel=24.0.0 MaxKernel=25.99.99"
+    [ "$a_min" = 24.0.0 ] && [ "$a_max" = 25.99.99 ] \
+        || fail "BootKC $ACCEL_BUNDLE must use MinKernel=24.0.0 MaxKernel=25.99.99"
     if [ "$compat_i" -ge 0 ]; then
         local c_min c_max
         c_min=$(kernel_get "$cfg" "$compat_i" MinKernel 2>/dev/null || :)
         c_max=$(kernel_get "$cfg" "$compat_i" MaxKernel 2>/dev/null || :)
-        [ "$c_min" = 25.0.0 ] && [ "$c_max" = 25.99.99 ] \
-            || fail "BootKC GarnetPCIBarCompat.kext must use MinKernel=25.0.0 MaxKernel=25.99.99"
+        [ "$c_min" = 24.0.0 ] && [ "$c_max" = 25.99.99 ] \
+            || fail "BootKC GarnetPCIBarCompat.kext must use MinKernel=24.0.0 MaxKernel=25.99.99"
     fi
 }
 
@@ -328,14 +328,14 @@ if [ "$install_mode" = bootkc ]; then
         kernel_delete_bundle "$next" GarnetAnchorInjector.kext || fail 'Cannot reorder GarnetAnchorInjector.kext'
         kernel_insert_entry "$next" 0 Lilu.kext Contents/MacOS/Lilu "" "" "Lilu (required for AMFIAnchor)"
         kernel_insert_entry "$next" 1 AMFIAnchor.kext Contents/MacOS/AMFIAnchor 20.0.0 25.99.99 "AMFIAnchor trust-anchor engine"
-        kernel_insert_entry "$next" 2 GarnetAnchorInjector.kext "" 25.0.0 25.99.99 "Garnet Root CA trust anchor (codeless)"
+        kernel_insert_entry "$next" 2 GarnetAnchorInjector.kext "" 24.0.0 25.99.99 "Garnet Root CA trust anchor (codeless)"
     fi
     if [ "$had_compat_enabled" -eq 1 ]; then
         kernel_delete_bundle "$next" GarnetPCIBarCompat.kext || fail 'Cannot reorder GarnetPCIBarCompat.kext'
-        kernel_insert_entry "$next" "" GarnetPCIBarCompat.kext Contents/MacOS/GarnetPCIBarCompat 25.0.0 25.99.99 "Garnet Full-BAR compatibility"
+        kernel_insert_entry "$next" "" GarnetPCIBarCompat.kext Contents/MacOS/GarnetPCIBarCompat 24.0.0 25.99.99 "Garnet Full-BAR compatibility"
     fi
-    kernel_insert_entry "$next" "" "$GARNET_BUNDLE" "Contents/MacOS/$GARNET_EXECUTABLE" 25.0.0 25.99.99 "Garnet RDNA 4 driver (BootKC late-binding)"
-    kernel_insert_entry "$next" "" "$ACCEL_BUNDLE" "Contents/MacOS/$ACCEL_EXECUTABLE" 25.0.0 25.99.99 "GarnetAccel trampoline (BootKC late-binding)"
+    kernel_insert_entry "$next" "" "$GARNET_BUNDLE" "Contents/MacOS/$GARNET_EXECUTABLE" 24.0.0 25.99.99 "Garnet RDNA 4 driver (BootKC late-binding)"
+    kernel_insert_entry "$next" "" "$ACCEL_BUNDLE" "Contents/MacOS/$ACCEL_EXECUTABLE" 24.0.0 25.99.99 "GarnetAccel trampoline (BootKC late-binding)"
     note "config: BootKC Full SIP mode ($GARNET_BUNDLE -> $ACCEL_BUNDLE staged in Kernel.Add)"
 else
     kernel_delete_bundle "$next" "$GARNET_BUNDLE" || fail "Cannot remove $GARNET_BUNDLE from Kernel.Add"

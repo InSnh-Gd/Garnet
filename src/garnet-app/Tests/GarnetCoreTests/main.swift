@@ -3755,9 +3755,9 @@ struct GarnetCoreTestsRunner {
               && cfgRes.bootKCAccelInstalledPath != nil
               && csrOut == Data([0x00, 0x00, 0x00, 0x00])
               && !bootArgsOut.contains("amfi=0x80")
-              && (garnetEntry?["MinKernel"] as? String) == "25.0.0"
+              && (garnetEntry?["MinKernel"] as? String) == "24.0.0"
               && (garnetEntry?["MaxKernel"] as? String) == "25.99.99"
-              && (accelEntry?["MinKernel"] as? String) == "25.0.0"
+              && (accelEntry?["MinKernel"] as? String) == "24.0.0"
               && (accelEntry?["MaxKernel"] as? String) == "25.99.99"
               && enabledNames == [
                   "Lilu.kext",
