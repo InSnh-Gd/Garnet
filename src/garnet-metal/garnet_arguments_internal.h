@@ -123,13 +123,13 @@
 - (NSUInteger)alignment;
 - (void)setArgumentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset;
 - (void)setArgumentBuffer:(id<MTLBuffer>)buffer startOffset:(NSUInteger)startOffset arrayElement:(NSUInteger)element;
-- (void *)rdna4Destination:(NSUInteger)index type:(MTLDataType)type GM_OBJC_DIRECT;
-- (uint64_t)rdna4BufferAddress:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index GM_OBJC_DIRECT;
+- (void *)rdna4Destination:(NSUInteger)index type:(MTLDataType)type;
+- (uint64_t)rdna4BufferAddress:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
 - (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range;
-- (uint64_t)rdna4TextureToken:(id<MTLTexture>)texture GM_OBJC_DIRECT;
+- (uint64_t)rdna4TextureToken:(id<MTLTexture>)texture;
 - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index;
-- (uint64_t)rdna4SamplerToken:(id<MTLSamplerState>)sampler GM_OBJC_DIRECT;
+- (uint64_t)rdna4SamplerToken:(id<MTLSamplerState>)sampler;
 - (void)setSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index;
 - (void)setTextures:(const id<MTLTexture> __unsafe_unretained *)textures withRange:(NSRange)range;
 - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained *)samplers withRange:(NSRange)range;
