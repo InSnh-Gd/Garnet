@@ -554,6 +554,17 @@ static void gm_vk_resolve_device_procs(gm_vk_dispatch_t *vk, VkInstance inst, Vk
                "vkCmdBindDescriptorBuffersEXT");
     GM_RES_DEV(cmd_set_descriptor_buffer_offsets, PFN_vkCmdSetDescriptorBufferOffsetsEXT,
                "vkCmdSetDescriptorBufferOffsetsEXT");
+#ifdef VK_KHR_PIPELINE_BINARY_EXTENSION_NAME
+    /* VK_KHR_pipeline_binary */
+    GM_RES_DEV(create_pipeline_binaries, PFN_vkCreatePipelineBinariesKHR,
+               "vkCreatePipelineBinariesKHR");
+    GM_RES_DEV(destroy_pipeline_binary, PFN_vkDestroyPipelineBinaryKHR,
+               "vkDestroyPipelineBinaryKHR");
+    GM_RES_DEV(get_pipeline_binary_data, PFN_vkGetPipelineBinaryDataKHR,
+               "vkGetPipelineBinaryDataKHR");
+    GM_RES_DEV(release_captured_pipeline_data, PFN_vkReleaseCapturedPipelineDataKHR,
+               "vkReleaseCapturedPipelineDataKHR");
+#endif
 
 #undef GM_RES_DEV
 #undef GM_RES_DEV_ALT
@@ -744,6 +755,11 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     VkPhysicalDeviceDescriptorBufferFeaturesEXT desc_buf_avail = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,
     };
+#ifdef VK_KHR_PIPELINE_BINARY_EXTENSION_NAME
+    VkPhysicalDevicePipelineBinaryFeaturesKHR pbin_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR,
+    };
+#endif
     VkPhysicalDeviceMeshShaderFeaturesEXT mesh_avail = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT,
     };
@@ -788,6 +804,9 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_CHAIN_AVAIL(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME, dr_lr_avail);
     GM_CHAIN_AVAIL(VK_EXT_SHADER_OBJECT_EXTENSION_NAME, so_avail);
     GM_CHAIN_AVAIL(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME, desc_buf_avail);
+#ifdef VK_KHR_PIPELINE_BINARY_EXTENSION_NAME
+    GM_CHAIN_AVAIL(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME, pbin_avail);
+#endif
     GM_CHAIN_AVAIL(VK_EXT_MESH_SHADER_EXTENSION_NAME, mesh_avail);
     GM_CHAIN_AVAIL(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, as_avail);
     GM_CHAIN_AVAIL(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME, rtp_avail);
@@ -818,7 +837,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     const char *en_exts[64];
     uint32_t n_exts = 0u;
     bool ext_gpl = false, ext_hic = false, ext_uil = false, ext_dr_lr = false;
-    bool ext_so = false, ext_desc_buf = false, ext_mesh = false;
+    bool ext_so = false, ext_desc_buf = false, ext_pbin = false, ext_mesh = false;
     bool ext_as = false, ext_rtp = false, ext_rq = false, ext_dgc = false;
     bool ext_cm = false, ext_bf16 = false, ext_fp8 = false, ext_deriv = false;
     bool ext_eds3 = false, ext_bary = false, ext_rob2 = false;
@@ -848,6 +867,12 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_TRY_EXT(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME, ext_desc_buf,
                !db_killed && desc_buf_avail.descriptorBuffer != VK_FALSE &&
                vk12_avail.bufferDeviceAddress != VK_FALSE);
+#ifdef VK_KHR_PIPELINE_BINARY_EXTENSION_NAME
+    GM_TRY_EXT(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME, ext_pbin,
+               pbin_avail.pipelineBinaries != VK_FALSE);
+#else
+    (void)ext_pbin;
+#endif
     GM_TRY_EXT(VK_EXT_MESH_SHADER_EXTENSION_NAME, ext_mesh,
                !is_ws && (mesh_avail.meshShader != VK_FALSE || mesh_avail.taskShader != VK_FALSE));
     GM_TRY_EXT(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, ext_as,
@@ -971,6 +996,12 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         .descriptorBufferImageLayoutIgnored =
             (ext_desc_buf && desc_buf_avail.descriptorBufferImageLayoutIgnored) ? VK_TRUE : VK_FALSE,
     };
+#ifdef VK_KHR_PIPELINE_BINARY_EXTENSION_NAME
+    VkPhysicalDevicePipelineBinaryFeaturesKHR pbin_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR,
+        .pipelineBinaries = ext_pbin ? pbin_avail.pipelineBinaries : VK_FALSE,
+    };
+#endif
     VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary_en = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR,
         .fragmentShaderBarycentric = ext_bary ? bary_avail.fragmentShaderBarycentric : VK_FALSE,
@@ -1043,6 +1074,9 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_CHAIN_EN(ext_dr_lr, dr_lr_en);
     GM_CHAIN_EN(ext_so, so_en);
     GM_CHAIN_EN(ext_desc_buf, desc_buf_en);
+#ifdef VK_KHR_PIPELINE_BINARY_EXTENSION_NAME
+    GM_CHAIN_EN(ext_pbin, pbin_en);
+#endif
     GM_CHAIN_EN(ext_mesh, mesh_en);
     GM_CHAIN_EN(ext_as, as_en);
     GM_CHAIN_EN(ext_rtp, rtp_en);
@@ -1184,6 +1218,9 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     d->feats.dynamic_rendering_local_read     = ext_dr_lr && dr_lr_en.dynamicRenderingLocalRead != VK_FALSE;
     d->feats.shader_object                    = ext_so && so_en.shaderObject != VK_FALSE;
     d->feats.descriptor_buffer                = ext_desc_buf && desc_buf_en.descriptorBuffer != VK_FALSE;
+#ifdef VK_KHR_PIPELINE_BINARY_EXTENSION_NAME
+    d->feats.pipeline_binary                  = ext_pbin && pbin_en.pipelineBinaries != VK_FALSE;
+#endif
 
     /* Query VK_EXT_descriptor_buffer hardware sizes & alignments when negotiated. */
     if (d->feats.descriptor_buffer && d->vk.get_pd_properties2) {

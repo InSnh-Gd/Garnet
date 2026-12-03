@@ -104,6 +104,7 @@ typedef struct {
     bool dynamic_rendering_local_read;
     bool shader_object;
     bool descriptor_buffer;
+    bool pipeline_binary;
 } gm_vk_features_t;
 
 typedef struct {

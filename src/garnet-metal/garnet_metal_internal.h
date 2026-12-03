@@ -174,6 +174,10 @@ GARNET_VK_PROC_LIST(GARNET_DECL_VK_PROC)
 #include "core/gm_command_sched.h"
 #include "core/gm_render_compute_encode.h"
 #include "core/gm_states_residency.h"
+#include "core/gm_dynamic_render.h"
+#include "core/gm_shader_object.h"
+#include "core/gm_desc_buffer.h"
+#include "core/gm_hotpath_dispatch.h"
 
 #include "garnet_devcaps.h"
 #include "garnet_gate.h"
@@ -373,6 +377,12 @@ typedef struct {
     uint32_t maxPushDesc;
     BOOL nullDescriptors;
     BOOL unifiedLayouts;
+    BOOL dynamicRendering;
+    BOOL dynamicRenderingLocalRead;
+    BOOL shaderObject;
+    BOOL extendedDynamicState3;
+    BOOL descriptorBuffer;
+    BOOL pipelineBinary;
     BOOL variablePointers;
     BOOL scalarBlockLayout;
     BOOL maintenance4;
@@ -464,6 +474,21 @@ typedef struct {
     gm_bindless_heap_t    bindlessHeap;
     gm_bindless_heap_t    samplerBindlessHeap;
     gm_cache_tier_plan_t  cachePlan;
+    gm_so_mgr_t           shaderObjMgr;
+    gm_desc_buf_mgr_t     descBufMgr;
+    gm_pm4_shader_cache_t pm4ShaderCache;
+    gm_hotpath_router_t   hotpathRouter;
+    BOOL                  pm4CacheReady;
+    VkBuffer              pm4CodeBuf;
+    VkDeviceMemory        pm4CodeMem;
+    void                 *pm4CodePtr;
+    uint64_t              pm4CodeVa;
+    VkBuffer              pm4IbBuf;
+    VkDeviceMemory        pm4IbMem;
+    void                 *pm4IbPtr;
+    uint64_t              pm4IbVa;
+    uint32_t              pm4IbSize;
+    uint32_t              pm4CtxId;
     char                  osVersion[64];
     char                  radvUuid8[16];
 } RDNA4RuntimeFacade;
@@ -932,6 +957,8 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     BOOL _iosLinearCached;
     BOOL _vsOwned;
     BOOL _allowGpuOpt;
+    BOOL _memoryless;
+    gm_image_layout_tracker_t _layoutTracker;
     uint32_t _swizzlePacked;
     uint64_t _vsId;
     uint64_t _v4ResId;

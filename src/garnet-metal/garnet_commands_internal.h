@@ -156,6 +156,11 @@ typedef struct {
     VkDescriptorPool *_extraDps;
     uint32_t _extraDpCount;
     uint32_t _extraDpCap;
+    BOOL _dbRingsBound;
+    BOOL _hasPm4Submit;
+    uint64_t _pm4ComputeSeq;
+    uint64_t _pm4WsSeq;
+    uint32_t _pm4WsHwIp;
 }
 - (instancetype)initWithQueue:(RDNA4CommandQueue *)q;
 - (instancetype)initWithQueue:(RDNA4CommandQueue *)q retainedReferences:(BOOL)retained;
@@ -303,6 +308,16 @@ typedef struct {
     uint32_t _vIftMask;
     uint32_t _fIftMask;
     BOOL _dsStateEmitted;
+    BOOL _useDynamicRendering;
+    gm_dr_pass_desc_t _drDesc;
+    gm_dr_built_pass_t _drBuilt;
+    gm_dr_local_read_map_t _localReadMap;
+    gm_eds3_state_t _eds3;
+    BOOL _ws2dCandidate;
+    gm_pm4_ws2d_pass_desc_t _ws2dPass;
+    gm_pm4_ws2d_layer_t _ws2dLayers[GM_PM4_WS2D_MAX_LAYERS];
+    uint32_t _ws2dLayerCount;
+    BOOL _ws2dSubmitted;
 }
 - (instancetype)initWithCB:(RDNA4CommandBuffer *)cb descriptor:(MTLRenderPassDescriptor *)d;
 - (instancetype)initWithCommandBuffer:(RDNA4CommandBuffer *)cb descriptor:(MTLRenderPassDescriptor *)d;
@@ -347,6 +362,9 @@ typedef struct {
     uint32_t _iftMask;
     VkPipeline _boundPipe;
     BOOL _ended;
+    gm_pm4_compute_encoder_t _pm4Enc;
+    BOOL _pm4Active;
+    BOOL _pm4Fallback;
 }
 - (instancetype)initWithCB:(RDNA4CommandBuffer *)cb;
 - (instancetype)initWithCommandBuffer:(RDNA4CommandBuffer *)cb dispatchType:(MTLDispatchType)dispatchType;

@@ -517,6 +517,7 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
             return NO;
         }
         _pser = _core.submit_serial;
+        gm_hotpath_note_submit_serial(&RDNA4R.hotpathRouter, _pser);
     }
 
     _kernelEnd = (double)rdna4_now() * 1e-9;
@@ -540,6 +541,17 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
 - (void)rdna4RetireCompleted {
     if (_q && RDNA4R.ok && _core.signal_val) {
         [self rdna4WaitTimelineVal:_core.signal_val];
+    }
+    if (_hasPm4Submit && RDNA4R.hotpathRouter.submit_ops.wait_seq_fn) {
+        void *wctx = RDNA4R.hotpathRouter.submit_ops.ctx;
+        if (_pm4ComputeSeq) {
+            (void)RDNA4R.hotpathRouter.submit_ops.wait_seq_fn(
+                wctx, RDNA4N_HW_IP_COMPUTE, _pm4ComputeSeq, UINT64_C(5000000000));
+        }
+        if (_pm4WsSeq) {
+            (void)RDNA4R.hotpathRouter.submit_ops.wait_seq_fn(
+                wctx, _pm4WsHwIp, _pm4WsSeq, UINT64_C(5000000000));
+        }
     }
     pthread_mutex_lock(&_retireMu);
     if (_completed) {
@@ -583,6 +595,8 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
     if (_core.status != GM_CB_STATUS_ERROR) _core.status = GM_CB_STATUS_COMPLETED;
     uint64_t pser = _pser;
     pthread_mutex_unlock(&_retireMu);
+
+    (void)gm_hotpath_reap_completed_serial(&RDNA4R.hotpathRouter, doneSer);
 
     for (id drawable in drawables) {
         if ([drawable respondsToSelector:@selector(texture)]) {

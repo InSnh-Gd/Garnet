@@ -84,6 +84,10 @@ ${SCRIPT_DIR}/core/gm_states_residency.c
 ${SCRIPT_DIR}/core/gm_dynamic_render.c
 ${SCRIPT_DIR}/core/gm_shader_object.c
 ${SCRIPT_DIR}/core/gm_desc_buffer.c
+${SCRIPT_DIR}/core/gm_hotpath_dispatch.c
+${SCRIPT_DIR}/pm4/gm_pm4_shader_cache.c
+${SCRIPT_DIR}/pm4/gm_pm4_compute.c
+${SCRIPT_DIR}/pm4/gm_pm4_ws2d.c
 EOF
 
 OBJC_LIST="${STAGE_ROOT}/objc_srcs.txt"
@@ -160,7 +164,7 @@ build_arch() {
         # shellcheck disable=SC2086
         exec clang -arch "${GM_ARCH}" -std=c11 -O2 -fvisibility=hidden \
             -Wall -Wextra -Werror -DGM_HAS_VULKAN=1 \
-            -I"${GM_SCRIPT_DIR}" -I"${GM_SCRIPT_DIR}/core" \
+            -I"${GM_SCRIPT_DIR}" -I"${GM_SCRIPT_DIR}/core" -I"${GM_SCRIPT_DIR}/pm4" \
             -I"${GM_REPO_ROOT}/src/garnet/src" ${GM_VK_INC_FLAGS} \
             -DGARNET_METAL_MODULAR_BUILD=1 \
             -DRDNA4_LAZY="${GM_LAZY}" -DRDNA4_9D="${GM_9D}" -DRDNA4_RELEASE="${GM_RELEASE}" \
@@ -173,7 +177,7 @@ build_arch() {
         base="$(basename "${src}" .m)"
         # shellcheck disable=SC2086
         exec clang -arch "${GM_ARCH}" -fobjc-arc -O2 -fvisibility=hidden \
-            -I"${GM_SCRIPT_DIR}" -I"${GM_SCRIPT_DIR}/core" \
+            -I"${GM_SCRIPT_DIR}" -I"${GM_SCRIPT_DIR}/core" -I"${GM_SCRIPT_DIR}/pm4" \
             -I"${GM_REPO_ROOT}/src/garnet/src" -I"${GM_REPO_ROOT}/src/garnet-fx" ${GM_VK_INC_FLAGS} \
             -DGARNET_METAL_MODULAR_BUILD=1 \
             -DRDNA4_LAZY="${GM_LAZY}" -DRDNA4_9D="${GM_9D}" -DRDNA4_RELEASE="${GM_RELEASE}" \

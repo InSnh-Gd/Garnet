@@ -269,6 +269,13 @@ typedef struct gm_vk_dispatch {
     PFN_vkGetDescriptorEXT                           get_descriptor;
     PFN_vkCmdBindDescriptorBuffersEXT                cmd_bind_descriptor_buffers;
     PFN_vkCmdSetDescriptorBufferOffsetsEXT           cmd_set_descriptor_buffer_offsets;
+#ifdef VK_KHR_PIPELINE_BINARY_EXTENSION_NAME
+    /* VK_KHR_pipeline_binary */
+    PFN_vkCreatePipelineBinariesKHR                  create_pipeline_binaries;
+    PFN_vkDestroyPipelineBinaryKHR                   destroy_pipeline_binary;
+    PFN_vkGetPipelineBinaryDataKHR                   get_pipeline_binary_data;
+    PFN_vkReleaseCapturedPipelineDataKHR             release_captured_pipeline_data;
+#endif
     void (*radv_set_service_class)(const char *service_class);
 } gm_vk_dispatch_t;
 #endif /* GM_HAS_VULKAN */

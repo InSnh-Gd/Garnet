@@ -93,6 +93,10 @@ typedef struct {
     uint32_t        last_desc_buf_indices[4];
     uint32_t        last_desc_set_count;
     VkBufferUsageFlags last_buf_usage;
+    const uint8_t  *mock_pipeline_binary;
+    size_t          mock_pipeline_binary_len;
+    bool            inject_pipeline_binary_fail;
+    uint32_t        pipeline_binary_calls;
 
     /* Simulated environment overrides (key=value pairs). */
     const char     *env_keys[16];

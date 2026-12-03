@@ -379,7 +379,9 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
         _pc.depthBias = (_dpf != MTLPixelFormatInvalid);
         _pc.alphaToCoverage = d.isAlphaToCoverageEnabled ? YES : NO;
 
-        _rp = rdna4_mk_rp(colorFmts, nColors, dsFmt, _pc.samples);
+        const BOOL useDynRender = gm_dr_is_enabled(&RDNA4R.coreDev) ? YES : NO;
+        _useDynamicRendering = useDynRender;
+        _rp = useDynRender ? VK_NULL_HANDLE : rdna4_mk_rp(colorFmts, nColors, dsFmt, _pc.samples);
 
         VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
         VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -394,9 +396,11 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
             return nil;
         }
 
+        const BOOL useDescBuf = gm_v4_plan_uses_desc_buf(&merged);
+        _useDescBuf = useDescBuf;
         _pl = layout;
         _dsl[0] = dsl;
-        _dsl[1] = rdna4_v4_bindless_layout();
+        _dsl[1] = useDescBuf ? VK_NULL_HANDLE : rdna4_v4_bindless_layout();
         _pushDesc = usePush;
         _fast.layout = layout;
         _fast.push_bytes = merged.push_range_size;
@@ -407,12 +411,14 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
         _vbind->_set0Layout = dsl;
         _vbind->_pipeLayout = layout;
         _vbind->_pushDesc = usePush;
+        _vbind->_useDescBuf = useDescBuf;
         if (_hasFrag || rdna4x_v4_find_stage(&merged, RDNA4X_V4_STAGE_FRAGMENT) != NULL) {
             _fbind = [RDNA4ResourceBindings new];
             _fbind->_plan = merged;
             _fbind->_set0Layout = dsl;
             _fbind->_pipeLayout = layout;
             _fbind->_pushDesc = usePush;
+            _fbind->_useDescBuf = useDescBuf;
         }
 
         const rdna4x_v4_stage_plan_t *spV = rdna4x_v4_find_stage(&merged, RDNA4X_V4_STAGE_VERTEX);
@@ -429,6 +435,87 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
         VkSpecializationInfo vSpec = { 0 }, fSpec = { 0 };
         if (spV && spV->nspec > 0u) (void)rdna4x_v4_build_vk_spec(spV, &sctx, vEntries, vVals, &vSpec);
         if (spF && spF->nspec > 0u) (void)rdna4x_v4_build_vk_spec(spF, &sctx, fEntries, fVals, &fSpec);
+
+        /* Wire VK_EXT_shader_object when enabled (GARNET_SHADER_OBJECT != 0), EDS3 is
+         * supported, and the ABI v4 vertex stage uses buffer-pull addressing (no vertex attrs). */
+        BOOL shaderObjOk = NO;
+        if (useDynRender && gm_so_is_enabled(&RDNA4R.coreDev) && gm_eds3_is_enabled(&RDNA4R.coreDev) &&
+            merged.nvtx_bindings == 0u && merged.nvtx_attrs == 0u &&
+            (vsSpv.length & 3u) == 0u && (!fsSpv.length || (fsSpv.length & 3u) == 0u)) {
+            VkDescriptorSetLayout soLayouts[2] = { _dsl[0], _dsl[1] };
+            uint32_t nSoLayouts = (_dsl[1] != VK_NULL_HANDLE) ? 2u : 1u;
+            VkPushConstantRange soPcr = {
+                .stageFlags = merged.push_stage_mask ? (VkShaderStageFlags)merged.push_stage_mask
+                                                     : VK_SHADER_STAGE_ALL_GRAPHICS,
+                .offset = merged.push_range_offset,
+                .size = merged.push_range_size,
+            };
+            const char *soCacheDir = (RDNA4R.cachePlan.disk_writes_allowed && RDNA4R.cachePlan.cache_root[0])
+                ? RDNA4R.cachePlan.cache_root : NULL;
+            VkShaderCreateFlagsEXT soFlags = useDescBuf ? VK_SHADER_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0u;
+            uint64_t lhash = gm_fnv1a64(&merged.nset0, sizeof(merged.nset0));
+            lhash = gm_fnv1a64_update(lhash, &merged.push_range_size, sizeof(merged.push_range_size));
+            lhash = gm_fnv1a64_update(lhash, &useDescBuf, sizeof(useDescBuf));
+
+            gm_so_stage_desc_t vsDesc;
+            memset(&vsDesc, 0, sizeof(vsDesc));
+            vsDesc.stage = GM_SO_STAGE_VERTEX;
+            vsDesc.next_stage = gm_so_default_next_stage(GM_SO_STAGE_VERTEX, fsSpv.length > 0u);
+            vsDesc.flags = soFlags;
+            vsDesc.spirv_words = (const uint32_t *)vsSpv.bytes;
+            vsDesc.spirv_bytes = vsSpv.length;
+            vsDesc.entry_point = (spV && spV->entry[0]) ? spV->entry : "main";
+            vsDesc.set_layout_count = nSoLayouts;
+            vsDesc.set_layouts = soLayouts;
+            vsDesc.push_range_count = merged.push_range_size > 0u ? 1u : 0u;
+            vsDesc.push_ranges = merged.push_range_size > 0u ? &soPcr : NULL;
+            vsDesc.spec_info = vSpec.mapEntryCount ? &vSpec : NULL;
+            vsDesc.layout_hash = lhash;
+            vsDesc.disk_cache_dir = soCacheDir;
+
+            VkShaderEXT vsSo = VK_NULL_HANDLE, fsSo = VK_NULL_HANDLE;
+            VkResult rVs = gm_so_get_or_create_stage(&RDNA4R.shaderObjMgr, &vsDesc, &vsSo, NULL);
+            if (rVs == VK_SUCCESS && vsSo != VK_NULL_HANDLE) {
+                if (fsSpv.length > 0u) {
+                    gm_so_stage_desc_t fsDesc = vsDesc;
+                    fsDesc.stage = GM_SO_STAGE_FRAGMENT;
+                    fsDesc.next_stage = 0u;
+                    fsDesc.spirv_words = (const uint32_t *)fsSpv.bytes;
+                    fsDesc.spirv_bytes = fsSpv.length;
+                    fsDesc.entry_point = (spF && spF->entry[0]) ? spF->entry : "main";
+                    fsDesc.spec_info = fSpec.mapEntryCount ? &fSpec : NULL;
+                    VkResult rFs = gm_so_get_or_create_stage(&RDNA4R.shaderObjMgr, &fsDesc, &fsSo, NULL);
+                    if (rFs == VK_SUCCESS && fsSo != VK_NULL_HANDLE) {
+                        _vsShaderObj = vsSo;
+                        _fsShaderObj = fsSo;
+                        _useShaderObj = YES;
+                        shaderObjOk = YES;
+                    } else {
+                        VkShaderEXT linked[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+                        if (gm_so_create_linked_pair(&RDNA4R.shaderObjMgr, &vsDesc, &fsDesc, linked) == VK_SUCCESS) {
+                            _vsShaderObj = linked[0];
+                            _fsShaderObj = linked[1];
+                            _useShaderObj = YES;
+                            _shaderObjLinked = YES;
+                            shaderObjOk = YES;
+                        }
+                    }
+                } else {
+                    _vsShaderObj = vsSo;
+                    _fsShaderObj = VK_NULL_HANDLE;
+                    _useShaderObj = YES;
+                    shaderObjOk = YES;
+                }
+            }
+        }
+
+        if (shaderObjOk) {
+            if (vk->destroy_shader_module) {
+                vk->destroy_shader_module(RDNA4R.dev, vsMod, NULL);
+                if (fsMod != VK_NULL_HANDLE) vk->destroy_shader_module(RDNA4R.dev, fsMod, NULL);
+            }
+            goto rpso_insert_cache;
+        }
 
         VkPipelineShaderStageCreateInfo stages[2];
         uint32_t nStages = 0u;
@@ -535,8 +622,17 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
             .dynamicStateCount = nDyn,
             .pDynamicStates = kDynStates,
         };
+        VkPipelineRenderingCreateInfo prci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+            .colorAttachmentCount = nColors,
+            .pColorAttachmentFormats = nColors ? colorFmts : NULL,
+            .depthAttachmentFormat = (_dpf != MTLPixelFormatInvalid) ? dsFmt : VK_FORMAT_UNDEFINED,
+            .stencilAttachmentFormat = (_spf != MTLPixelFormatInvalid) ? dsFmt : VK_FORMAT_UNDEFINED,
+        };
         VkGraphicsPipelineCreateInfo gci = {
             .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            .pNext = useDynRender ? &prci : NULL,
+            .flags = useDescBuf ? VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0u,
             .stageCount = nStages,
             .pStages = stages,
             .pVertexInputState = &vi,
@@ -548,10 +644,10 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
             .pColorBlendState = &cb,
             .pDynamicState = &dyn,
             .layout = layout,
-            .renderPass = _rp,
+            .renderPass = useDynRender ? VK_NULL_HANDLE : _rp,
         };
         VkPipeline pipe = VK_NULL_HANDLE;
-        VkResult pr = (_rp != VK_NULL_HANDLE && layout != VK_NULL_HANDLE)
+        VkResult pr = ((useDynRender || _rp != VK_NULL_HANDLE) && layout != VK_NULL_HANDLE)
             ? vk->create_graphics_pipelines(RDNA4R.dev, RDNA4R.pc, 1u, &gci, NULL, &pipe)
             : VK_ERROR_INITIALIZATION_FAILED;
         if (vk->destroy_shader_module) {
@@ -565,6 +661,7 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
         atomic_store_explicit(&_fast.vk_pipeline, (uintptr_t)pipe, memory_order_release);
     }
 
+rpso_insert_cache:
     void *evicted = gm_render_pso_cache_insert(&RDNA4R.pipeMgr, &key, (__bridge_retained void *)self);
     if (evicted) CFRelease(evicted);
     rdna4_pc_maybe_save_after_compile(rdna4_now() - tInit, "gfx-pipeline-init");
@@ -578,6 +675,17 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
                 rdna4_v4_release_constexpr_sampler(_v4ConstexprIdx[i], _v4ConstexprSamps[i]);
                 _v4ConstexprIdx[i] = 0u;
                 _v4ConstexprSamps[i] = VK_NULL_HANDLE;
+            }
+        }
+        if (_shaderObjLinked) {
+            uint64_t retireSer = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
+            if (_vsShaderObj != VK_NULL_HANDLE) {
+                (void)gm_so_mgr_retire(&RDNA4R.shaderObjMgr, _vsShaderObj, retireSer);
+                _vsShaderObj = VK_NULL_HANDLE;
+            }
+            if (_fsShaderObj != VK_NULL_HANDLE) {
+                (void)gm_so_mgr_retire(&RDNA4R.shaderObjMgr, _fsShaderObj, retireSer);
+                _fsShaderObj = VK_NULL_HANDLE;
             }
         }
         VkPipeline p = (VkPipeline)atomic_load_explicit(&_fast.vk_pipeline, memory_order_acquire);

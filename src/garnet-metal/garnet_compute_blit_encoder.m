@@ -633,7 +633,25 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
                                                                      who:"compute"];
 }
 
-/* Core ABI v4 compute dispatch engine (handles uniform, non-uniform dispatchThreads:,
+- (BOOL)rdna4FlushNativePM4Compute {
+    if (!_pm4Active) return NO;
+    uint64_t seq = 0ull;
+    gm_pm4_status_t st = gm_hotpath_submit_compute_ib(
+        &RDNA4R.hotpathRouter, &_pm4Enc, RDNA4R.pm4CtxId, &seq);
+    gm_pm4_compute_encoder_destroy(&_pm4Enc);
+    _pm4Active = NO;
+    if (st == GM_PM4_OK) {
+        if (_cb) {
+            _cb->_hasPm4Submit = YES;
+            _cb->_pm4ComputeSeq = seq;
+        }
+        return YES;
+    }
+    return NO;
+}
+
+/* Core ABI v4 compute dispatch engine (handles native GFX12 compute PM4 on dedicated
+ * compute queue with per-pass RADV fallback, uniform/non-uniform dispatchThreads:,
  * indirect dispatch, RT triangle trace, TensorMatrix WMMA, and MPS Conv2D WMMA). */
 - (void)rdna4RecordComputeGrid:(const uint32_t[3])g local:(const uint32_t[3])l
                          exact:(BOOL)exact indirect:(BOOL)indirect
@@ -694,6 +712,74 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
             }
         }
         _set0Dirty = YES;
+    }
+
+    /* 0. Try native GFX12 compute PM4 fast path on dedicated compute-only queue
+     * (GARNET_NATIVE_PM4=0 kill-switch or uncached/unsupported kernel falls back to RADV). */
+    if (!_pm4Fallback && realPso->_pm4Shader != NULL && !_cb->_core.uses_indirect_addressing &&
+        !exact && [realPso mode] != 0 && !realPso->_icb && !realPso->_tracePipeline &&
+        !realPso->_tensorMatrix && ![realPso rdna4MpsWmmaInfo]->eligible &&
+        !realPso->_fast.wmma.eligible && _slots.tex_mask_hi == 0ull) {
+        uint32_t texCount = (uint32_t)__builtin_popcountll(_slots.tex_mask_lo);
+        uint32_t tgBytes = 0u;
+        for (uint32_t i = 0u; i < _slots.tg_count && i < 32u; ++i) tgBytes += _tgMemLen[i];
+        gm_pm4_compute_eligibility_t elig = {
+            .gc_version = RDNA4R.hotpathRouter.gc_version,
+            .shader = realPso->_pm4Shader,
+            .user_sgpr_count = realPso->_pm4Shader->meta.user_sgpr_count,
+            .threadgroup_mem_bytes = tgBytes,
+            .texture_count = texCount,
+            .dedicated_compute_queue = RDNA4R.hotpathRouter.dedicated_compute_queue_ok,
+            .uses_icb = false,
+            .uses_non_fastpath_sampler = (_slots.samp_mask != 0u),
+            .env_override = NULL,
+        };
+        if (gm_hotpath_select_compute_route(&RDNA4R.hotpathRouter, &elig, NULL) == GM_ROUTE_PM4_COMPUTE) {
+            if (!_pm4Active) {
+                if (gm_pm4_compute_encoder_init_growable(
+                        &_pm4Enc, RDNA4R.hotpathRouter.gc_version, 256u, 65536u) == GM_PM4_OK) {
+                    _pm4Active = YES;
+                }
+            }
+            if (_pm4Active) {
+                if (_dispatchType == MTLDispatchTypeSerial && _pendingSerialBarrier) {
+                    (void)gm_pm4_compute_emit_barrier(&_pm4Enc, GM_PM4_BARRIER_BUFFER);
+                    _pendingSerialBarrier = NO;
+                }
+                gm_pm4_status_t pst = gm_pm4_compute_set_shader(&_pm4Enc, realPso->_pm4Shader);
+                if (pst == GM_PM4_OK) {
+                    pst = gm_pm4_compute_set_threads(&_pm4Enc, l[0] ?: 1u, l[1] ?: 1u, l[2] ?: 1u);
+                }
+                uint32_t maxPairs = realPso->_pm4Shader->meta.user_sgpr_count / 2u;
+                for (uint32_t bi = 0u; pst == GM_PM4_OK && bi < maxPairs && bi < GM_STAGE_MAX_BUFS; ++bi) {
+                    if ((_slots.buf_mask >> bi) & 1u) {
+                        uint64_t va = _slots.bufs[bi].gpu_va + _slots.bufs[bi].offset;
+                        pst = gm_pm4_compute_set_bda_arg(&_pm4Enc, bi * 2u, va);
+                    }
+                }
+                if (pst == GM_PM4_OK) {
+                    if (indirect && indBuf && [indBuf rdna4InternalGpuAddress] != 0ull) {
+                        pst = gm_pm4_compute_dispatch_indirect(
+                            &_pm4Enc, [indBuf rdna4InternalGpuAddress] + (uint64_t)indOff, false);
+                    } else if (!indirect) {
+                        pst = gm_pm4_compute_dispatch_direct(&_pm4Enc, g[0], g[1], g[2], false);
+                    } else {
+                        pst = GM_PM4_FALLBACK_RADV;
+                    }
+                }
+                if (pst == GM_PM4_OK) {
+                    _set0Dirty = NO;
+                    _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
+                    return;
+                }
+                (void)[self rdna4FlushNativePM4Compute];
+                _pm4Fallback = YES;
+            }
+        }
+    }
+    if (_pm4Active) {
+        (void)[self rdna4FlushNativePM4Compute];
+        _pm4Fallback = YES;
     }
 
     /* Emit serial compute barrier between consecutive dispatches in a serial encoder. */
@@ -882,12 +968,22 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
 
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
     (void)scope;
+    if (_pm4Active) {
+        (void)gm_pm4_compute_emit_barrier(&_pm4Enc, GM_PM4_BARRIER_BUFFER);
+        _pendingSerialBarrier = NO;
+        return;
+    }
     [self rdna4ICBComputeBarrier];
     _pendingSerialBarrier = NO;
 }
 
 - (void)memoryBarrierWithResources:(const id<MTLResource> *)resources count:(NSUInteger)count {
     (void)resources; (void)count;
+    if (_pm4Active) {
+        (void)gm_pm4_compute_emit_barrier(&_pm4Enc, GM_PM4_BARRIER_BUFFER);
+        _pendingSerialBarrier = NO;
+        return;
+    }
     [self rdna4ICBComputeBarrier];
     _pendingSerialBarrier = NO;
 }
@@ -955,7 +1051,17 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
 - (void)endEncoding {
     if (_ended) return;
     _ended = YES;
+    if (_pm4Active) {
+        (void)[self rdna4FlushNativePM4Compute];
+    }
     [super endEncoding];
+}
+
+- (void)dealloc {
+    if (_pm4Active) {
+        gm_pm4_compute_encoder_destroy(&_pm4Enc);
+        _pm4Active = NO;
+    }
 }
 
 @end

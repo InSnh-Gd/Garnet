@@ -34,6 +34,7 @@ typedef struct {
     VkPipelineLayout _pipeLayout;
     rdna4x_v4_bind_plan_t _plan;
     BOOL _pushDesc;
+    BOOL _useDescBuf;
     BOOL rtPrimDataTable;
 }
 @end
@@ -123,6 +124,12 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     VkShaderStageFlags _pcf;
     id _reflection;
     BOOL _pushDesc;
+    BOOL _useDescBuf;
+    BOOL _useDynamicRendering;
+    BOOL _useShaderObj;
+    BOOL _shaderObjLinked;
+    VkShaderEXT _vsShaderObj;
+    VkShaderEXT _fsShaderObj;
     VkSampler _v4ConstexprSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
     uint32_t _v4ConstexprIdx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
 }
@@ -246,6 +253,10 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     MTLComputePipelineReflection *_reflection;
     uint32_t _compiledLocals[32][3];
     uint32_t _nCompiledLocals;
+    BOOL _useDescBuf;
+    const gm_pm4_shader_entry_t *_pm4Shader;
+    uint8_t _pm4Key[GM_PM4_SHA256_BYTES];
+    BOOL _pm4KeyValid;
     _Atomic uint64_t _uid;
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLComputePipelineDescriptor *)d
@@ -340,6 +351,7 @@ GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_sampler(uint32_t slot, VkSam
 GARNET_INTERNAL_EXTERN PFN_vkCmdSetDepthWriteEnable  rdna4_vkCmdSetDepthWriteEnable;
 GARNET_INTERNAL_EXTERN PFN_vkCmdSetDepthCompareOp    rdna4_vkCmdSetDepthCompareOp;
 GARNET_INTERNAL_EXTERN PFN_vkCmdSetStencilTestEnable rdna4_vkCmdSetStencilTestEnable;
+GARNET_INTERNAL_EXTERN BOOL gm_v4_plan_uses_desc_buf(const rdna4x_v4_bind_plan_t *plan);
 GARNET_INTERNAL_EXTERN BOOL rdna4_v4_create_set0_and_layout(const rdna4x_v4_bind_plan_t *plan,
                                                             VkDescriptorSetLayout *dslOut,
                                                             VkPipelineLayout *layoutOut,
