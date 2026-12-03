@@ -22,8 +22,19 @@ extern "C" {
 #endif
 
 /* ---- Supported RDNA 4 GC IP versions (packed (major<<16)|(minor<<8)|rev) ---- */
-#define GM_PM4_GC_12_0_0_NAVI44 0x0C0000u /* GFX1200: RX 9060 / 9060 XT */
-#define GM_PM4_GC_12_0_1_NAVI48 0x0C0001u /* GFX1201: RX 9070 / 9070 XT / GRE / R9700 */
+#define GM_PM4_GC_12_0_0_NAVI44       0x0C0000u /* GFX1200: RX 9060 / 9060 XT */
+#define GM_PM4_GC_12_0_1_NAVI48       0x0C0001u /* GFX1201: RX 9070 / 9070 XT / GRE / R9700 */
+
+/* AMDGPU ELF e_flags EF_AMDGPU_MACH architecture identifiers (LLVM/AMD ABI). */
+#define GM_PM4_EF_AMDGPU_MACH_MASK    0x000000FFu
+#define GM_PM4_EF_AMDGPU_MACH_GFX1200 0x00000048u
+#define GM_PM4_EF_AMDGPU_MACH_GFX1201 0x0000004Eu
+
+static inline uint32_t gm_pm4_elf_mach_for_gc(uint32_t gc_version) {
+    if (gc_version == GM_PM4_GC_12_0_0_NAVI44) return GM_PM4_EF_AMDGPU_MACH_GFX1200;
+    if (gc_version == GM_PM4_GC_12_0_1_NAVI48) return GM_PM4_EF_AMDGPU_MACH_GFX1201;
+    return 0u;
+}
 
 static inline bool gm_pm4_gc_is_gfx12(uint32_t gc_version) {
     return gc_version == GM_PM4_GC_12_0_0_NAVI44 ||
@@ -191,12 +202,15 @@ static inline uint32_t gm_gfx12_ucfg_reg_off(uint32_t byte_addr) {
 #define GM_R_00B030_SPI_SHADER_USER_DATA_PS_0       0x0000B030u
 #define GM_R_00B210_SPI_SHADER_PGM_LO_GS            0x0000B210u
 #define GM_R_00B214_SPI_SHADER_PGM_HI_GS            0x0000B214u
-#define GM_R_00B218_SPI_SHADER_PGM_RSRC1_GS         0x0000B218u
-#define GM_R_00B21C_SPI_SHADER_PGM_RSRC2_GS         0x0000B21Cu
+#define GM_R_00B228_SPI_SHADER_PGM_RSRC1_GS         0x0000B228u
+#define GM_R_00B22C_SPI_SHADER_PGM_RSRC2_GS         0x0000B22Cu
 #define GM_R_00B230_SPI_SHADER_USER_DATA_GS_0       0x0000B230u
 
 #define GM_R_028000_DB_RENDER_CONTROL               0x00028000u
+#define GM_R_02806C_DB_SHADER_CONTROL               0x0002806Cu
 #define GM_R_028070_DB_DEPTH_CONTROL                0x00028070u
+#define GM_R_028180_PA_SC_SCREEN_SCISSOR_TL         0x00028180u
+#define GM_R_028184_PA_SC_SCREEN_SCISSOR_BR         0x00028184u
 #define GM_R_028204_PA_SC_WINDOW_SCISSOR_TL         0x00028204u
 #define GM_R_028208_PA_SC_WINDOW_SCISSOR_BR         0x00028208u
 #define GM_R_02820C_PA_SC_CLIPRECT_RULE             0x0002820Cu
@@ -204,13 +218,24 @@ static inline uint32_t gm_gfx12_ucfg_reg_off(uint32_t byte_addr) {
 #define GM_R_028214_PA_SC_CLIPRECT_0_BR             0x00028214u
 #define GM_R_028240_PA_SC_GENERIC_SCISSOR_TL        0x00028240u
 #define GM_R_028244_PA_SC_GENERIC_SCISSOR_BR        0x00028244u
+#define GM_R_028650_SPI_SHADER_Z_FORMAT             0x00028650u
+#define GM_R_028654_SPI_SHADER_COL_FORMAT           0x00028654u
+#define GM_R_028658_SPI_BARYC_CNTL                  0x00028658u
+#define GM_R_02865C_SPI_PS_INPUT_ENA                0x0002865Cu
+#define GM_R_028660_SPI_PS_INPUT_ADDR               0x00028660u
 #define GM_R_028780_CB_BLEND0_CONTROL               0x00028780u
+#define GM_R_028814_PA_CL_VTE_CNTL                  0x00028814u
 #define GM_R_028850_CB_TARGET_MASK                  0x00028850u
 #define GM_R_028854_CB_SHADER_MASK                  0x00028854u
 #define GM_R_028858_CB_COLOR_CONTROL                0x00028858u
+#define GM_R_028A48_PA_SC_MODE_CNTL_0               0x00028A48u
+#define GM_R_028A4C_PA_SC_MODE_CNTL_1               0x00028A4Cu
+#define GM_R_028A98_VGT_SHADER_STAGES_EN            0x00028A98u
 #define GM_R_028C60_CB_COLOR0_BASE                  0x00028C60u
 #define GM_R_GFX12_CB_COLOR0_VIEW                   0x00028C64u
+#define GM_R_028C68_CB_COLOR0_VIEW2                 0x00028C68u
 #define GM_R_028C6C_CB_COLOR0_ATTRIB                0x00028C6Cu
+#define GM_R_028C70_CB_COLOR0_FDCC_CONTROL          0x00028C70u
 #define GM_R_028C78_CB_COLOR0_ATTRIB2               0x00028C78u
 #define GM_R_028C7C_CB_COLOR0_ATTRIB3               0x00028C7Cu
 #define GM_R_028E40_CB_COLOR0_BASE_EXT              0x00028E40u
@@ -218,6 +243,33 @@ static inline uint32_t gm_gfx12_ucfg_reg_off(uint32_t byte_addr) {
 
 #define GM_R_030908_VGT_PRIMITIVE_TYPE              0x00030908u
 #define GM_R_03090C_VGT_INDEX_TYPE                  0x0003090Cu
+#define GM_R_03096C_GE_CNTL                         0x0003096Cu
+
+/* SPI_SHADER_EX_FORMAT encodings (GFX12) */
+#define GM_SPI_SHADER_ZERO                          0u
+#define GM_SPI_SHADER_FP16_ABGR                     4u
+#define GM_SPI_SHADER_32_ABGR                       9u
+
+/* VGT_SHADER_STAGES_EN fields (GFX12 NGG-VS+PS) */
+#define GM_VGT_STAGES_GS_EN                         (1u << 5)
+#define GM_VGT_STAGES_GS_W32_EN                     (1u << 22)
+#define GM_VGT_STAGES_PRIMGEN_PASSTHRU_NO_MSG       (1u << 26)
+
+/* DB_SHADER_CONTROL fields (GFX12) */
+#define GM_DB_Z_ORDER_EARLY_Z_THEN_LATE_Z           (1u << 4)
+#define GM_DB_ALPHA_TO_MASK_DISABLE                 (1u << 11)
+
+/* SPI_PS_INPUT_ENA / ADDR fields (GFX12) */
+#define GM_SPI_PS_INPUT_LINEAR_CENTER_ENA           (1u << 5)
+#define GM_SPI_PS_INPUT_POS_X_FLOAT_ENA             (1u << 8)
+#define GM_SPI_PS_INPUT_POS_Y_FLOAT_ENA             (1u << 9)
+
+/* PA_CL_VTE_CNTL / PA_SC_MODE_CNTL_0..1 / CB_COLOR0_FDCC_CONTROL fields (GFX12) */
+#define GM_PA_CL_VTE_VPORT_XY_W0 \
+    ((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 10))
+#define GM_PA_SC_MODE0_VPORT_SCISSOR_EN             (1u << 1)
+#define GM_PA_SC_MODE1_WALK_DEFAULTS                ((1u << 2) | (1u << 3) | (2u << 4))
+#define GM_CB_FDCC_FRAGMENT_COMPRESS_DISABLE        (1u << 24)
 
 /* VGT_PRIMITIVE_TYPE enum encodings */
 #define GM_VGT_PT_TRILIST                           4u
@@ -366,6 +418,16 @@ GM_PM4_STATIC_ASSERT(((GM_R_00B830_COMPUTE_PGM_LO - GM_GFX12_SH_REG_BASE_BYTE) >
                      "COMPUTE_PGM_LO SH dword offset");
 GM_PM4_STATIC_ASSERT(((GM_R_00B900_COMPUTE_USER_DATA_0 - GM_GFX12_SH_REG_BASE_BYTE) >> 2) == 0x240u,
                      "COMPUTE_USER_DATA_0 SH dword offset");
+GM_PM4_STATIC_ASSERT(((GM_R_00B210_SPI_SHADER_PGM_LO_GS - GM_GFX12_SH_REG_BASE_BYTE) >> 2) == 0x084u,
+                     "SPI_SHADER_PGM_LO_GS SH dword offset");
+GM_PM4_STATIC_ASSERT(((GM_R_00B228_SPI_SHADER_PGM_RSRC1_GS - GM_GFX12_SH_REG_BASE_BYTE) >> 2) == 0x08Au,
+                     "SPI_SHADER_PGM_RSRC1_GS SH dword offset");
+GM_PM4_STATIC_ASSERT(((GM_R_028C60_CB_COLOR0_BASE - GM_GFX12_CTX_REG_BASE_BYTE) >> 2) == 0x318u,
+                     "CB_COLOR0_BASE CTX dword offset");
+GM_PM4_STATIC_ASSERT(((GM_R_028A98_VGT_SHADER_STAGES_EN - GM_GFX12_CTX_REG_BASE_BYTE) >> 2) == 0x2A6u,
+                     "VGT_SHADER_STAGES_EN CTX dword offset");
+GM_PM4_STATIC_ASSERT(((GM_R_03096C_GE_CNTL - GM_GFX12_UCFG_REG_BASE_BYTE) >> 2) == 0x25Bu,
+                     "GE_CNTL UCFG dword offset");
 
 static inline const char *gm_pm4_fallback_reason_str(gm_pm4_fallback_reason_t reason) {
     switch (reason) {

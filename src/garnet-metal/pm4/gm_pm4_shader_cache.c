@@ -10,6 +10,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -466,6 +467,14 @@ gm_pm4_status_t gm_pm4_shader_cache_ingest_elf(gm_pm4_shader_cache_t *cache,
         return GM_PM4_ERR_CORRUPT;
     }
 
+    /* Validate ELF64 e_flags EF_AMDGPU_MACH against target GC IP (GFX1200=0x48, GFX1201=0x4E). */
+    uint32_t e_flags = read_u32_le(elf_bytes + 48u);
+    uint32_t elf_mach = e_flags & GM_PM4_EF_AMDGPU_MACH_MASK;
+    uint32_t want_mach = gm_pm4_elf_mach_for_gc(cache->gc_version);
+    if (want_mach == 0u || elf_mach != want_mach) {
+        return GM_PM4_ERR_CORRUPT;
+    }
+
     uint64_t e_shoff     = read_u64_le(elf_bytes + 40u);
     uint16_t e_shentsize = read_u16_le(elf_bytes + 58u);
     uint16_t e_shnum     = read_u16_le(elf_bytes + 60u);
@@ -631,8 +640,15 @@ gm_pm4_status_t gm_pm4_shader_cache_save_disk(const gm_pm4_shader_cache_t *cache
     sha256_update(&sha, code, entry->meta.code_size);
     sha256_final(&sha, digest);
 
-    FILE *fp = fopen(tmp_path, "wb");
-    if (!fp) return GM_PM4_ERR_IO;
+    /* Refuse symlinks/pre-existing temp files via O_CREAT | O_EXCL | O_NOFOLLOW. */
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return GM_PM4_ERR_IO;
+    FILE *fp = fdopen(fd, "wb");
+    if (!fp) {
+        close(fd);
+        (void)unlink(tmp_path);
+        return GM_PM4_ERR_IO;
+    }
     bool ok = (fwrite(&hdr, 1u, sizeof(hdr), fp) == sizeof(hdr)) &&
               (fwrite(code, 1u, entry->meta.code_size, fp) == entry->meta.code_size) &&
               (fwrite(digest, 1u, sizeof(digest), fp) == sizeof(digest)) &&
@@ -662,15 +678,30 @@ gm_pm4_status_t gm_pm4_shader_cache_load_disk(gm_pm4_shader_cache_t *cache,
         return GM_PM4_ERR_IO;
     }
 
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return GM_PM4_ERR_IO;
+    /* Refuse symlinks (O_NOFOLLOW) and non-regular files (FIFOs, devices, dirs). */
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) {
+        if (errno == ELOOP) {
+            ++cache->disk_corrupt_rejects;
+            return GM_PM4_ERR_CORRUPT;
+        }
+        return GM_PM4_ERR_IO;
+    }
 
     struct stat st;
-    if (fstat(fileno(fp), &st) != 0 || st.st_size < (off_t)(sizeof(gm_pm4_disk_hdr_t) + GM_PM4_SHA256_BYTES + 4u) ||
+    if (fstat(fd, &st) != 0 ||
+        !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)(sizeof(gm_pm4_disk_hdr_t) + GM_PM4_SHA256_BYTES + 4u) ||
         (uint64_t)st.st_size > sizeof(gm_pm4_disk_hdr_t) + GM_PM4_MAX_SHADER_BYTES + GM_PM4_SHA256_BYTES) {
-        fclose(fp);
+        close(fd);
         ++cache->disk_corrupt_rejects;
         return GM_PM4_ERR_CORRUPT;
+    }
+
+    FILE *fp = fdopen(fd, "rb");
+    if (!fp) {
+        close(fd);
+        return GM_PM4_ERR_IO;
     }
 
     size_t file_size = (size_t)st.st_size;

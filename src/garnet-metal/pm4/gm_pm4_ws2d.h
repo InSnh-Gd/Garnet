@@ -27,6 +27,7 @@ extern "C" {
 #define GM_MTL_FMT_BGRA8_UNORM      80u
 #define GM_MTL_FMT_BGRA8_SRGB       81u
 #define GM_MTL_FMT_RGB10A2_UNORM    90u
+#define GM_MTL_FMT_BGR10A2_UNORM    94u
 #define GM_MTL_FMT_RGBA16_FLOAT     115u
 
 typedef enum {
@@ -155,9 +156,6 @@ static inline gm_pm4_ws2d_matrix_t gm_pm4_ws2d_identity_matrix(void) {
 bool gm_pm4_ws2d_runtime_enabled(const char *global_env_override,
                                  const char *ws_env_override,
                                  gm_pm4_fallback_reason_t *out_reason);
-
-/* Verifies exact Navi 44 (GFX1200) & Navi 48 (GFX1201) register offsets at runtime. */
-bool gm_pm4_ws2d_verify_hw_regs(uint32_t gc_version);
 
 /* Format support check & GFX12 CB_COLOR0_INFO encoding helper. */
 bool gm_pm4_ws2d_format_supported(uint32_t mtl_format);

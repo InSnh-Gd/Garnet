@@ -74,40 +74,6 @@ static bool matrix_is_identity(const gm_pm4_ws2d_matrix_t *m) {
            float_near(m->c, 0.0f) && float_near(m->d, 1.0f) && float_near(m->ty, 0.0f);
 }
 
-bool gm_pm4_ws2d_verify_hw_regs(uint32_t gc_version) {
-    if (!gm_pm4_gc_is_gfx12(gc_version)) return false;
-
-    /* Verify Navi 44 (GFX1200) & Navi 48 (GFX1201) exact register byte offsets. */
-    const bool compute_ok =
-        (GM_R_00B810_COMPUTE_START_X == 0x0000B810u) &&
-        (GM_R_00B81C_COMPUTE_NUM_THREAD_X == 0x0000B81Cu) &&
-        (GM_R_00B830_COMPUTE_PGM_LO == 0x0000B830u) &&
-        (GM_R_00B834_COMPUTE_PGM_HI == 0x0000B834u) &&
-        (GM_R_00B848_COMPUTE_PGM_RSRC1 == 0x0000B848u) &&
-        (GM_R_00B84C_COMPUTE_PGM_RSRC2 == 0x0000B84Cu) &&
-        (GM_R_00B8A0_COMPUTE_PGM_RSRC3 == 0x0000B8A0u) &&
-        (GM_R_00B900_COMPUTE_USER_DATA_0 == 0x0000B900u);
-
-    const bool gfx2d_ok =
-        (GM_R_028000_DB_RENDER_CONTROL == 0x00028000u) &&
-        (GM_R_028070_DB_DEPTH_CONTROL == 0x00028070u) &&
-        (GM_R_028204_PA_SC_WINDOW_SCISSOR_TL == 0x00028204u) &&
-        (GM_R_02820C_PA_SC_CLIPRECT_RULE == 0x0002820Cu) &&
-        (GM_R_028210_PA_SC_CLIPRECT_0_TL == 0x00028210u) &&
-        (GM_R_028240_PA_SC_GENERIC_SCISSOR_TL == 0x00028240u) &&
-        (GM_R_028780_CB_BLEND0_CONTROL == 0x00028780u) &&
-        (GM_R_028850_CB_TARGET_MASK == 0x00028850u) &&
-        (GM_R_028858_CB_COLOR_CONTROL == 0x00028858u) &&
-        (GM_R_028C60_CB_COLOR0_BASE == 0x00028C60u) &&
-        (GM_R_028E40_CB_COLOR0_BASE_EXT == 0x00028E40u) &&
-        (GM_R_028EC0_CB_COLOR0_INFO == 0x00028EC0u) &&
-        (GM_R_030908_VGT_PRIMITIVE_TYPE == 0x00030908u) &&
-        (GM_R_00B020_SPI_SHADER_PGM_LO_PS == 0x0000B020u) &&
-        (GM_R_00B210_SPI_SHADER_PGM_LO_GS == 0x0000B210u);
-
-    return compute_ok && gfx2d_ok;
-}
-
 bool gm_pm4_ws2d_format_supported(uint32_t mtl_format) {
     switch (mtl_format) {
         case GM_MTL_FMT_RGBA8_UNORM:
@@ -115,6 +81,7 @@ bool gm_pm4_ws2d_format_supported(uint32_t mtl_format) {
         case GM_MTL_FMT_BGRA8_UNORM:
         case GM_MTL_FMT_BGRA8_SRGB:
         case GM_MTL_FMT_RGB10A2_UNORM:
+        case GM_MTL_FMT_BGR10A2_UNORM:
         case GM_MTL_FMT_RGBA16_FLOAT:
             return true;
         default:
@@ -144,6 +111,9 @@ bool gm_pm4_ws2d_encode_cb_info(uint32_t mtl_format, bool linear, uint32_t *out_
             break;
         case GM_MTL_FMT_RGB10A2_UNORM:
             fmt = GM_CB_FMT_2_10_10_10; num = GM_CB_NUM_UNORM; swap = GM_CB_SWAP_STD;
+            break;
+        case GM_MTL_FMT_BGR10A2_UNORM:
+            fmt = GM_CB_FMT_2_10_10_10; num = GM_CB_NUM_UNORM; swap = GM_CB_SWAP_ALT;
             break;
         case GM_MTL_FMT_RGBA16_FLOAT:
             fmt = GM_CB_FMT_16_16_16_16; num = GM_CB_NUM_FLOAT; swap = GM_CB_SWAP_STD;
@@ -189,7 +159,7 @@ gm_pm4_status_t gm_pm4_ws2d_can_handle(const gm_pm4_ws2d_pass_desc_t *pass,
     if (!gm_pm4_ws2d_runtime_enabled(pass->env_override, pass->ws_env_override, out_reason)) {
         return GM_PM4_FALLBACK_RADV;
     }
-    if (!gm_pm4_ws2d_verify_hw_regs(pass->gc_version)) {
+    if (!gm_pm4_gc_is_gfx12(pass->gc_version)) {
         if (out_reason) *out_reason = GM_PM4_FB_UNSUPPORTED_GPU;
         return GM_PM4_FALLBACK_RADV;
     }
@@ -324,12 +294,13 @@ gm_pm4_status_t gm_pm4_ws2d_plan_present(const gm_pm4_ws2d_pass_desc_t *pass,
         }
     }
 
-    /* Check DCN direct scanout eligibility (RDNA4N_SEL_SCAN_REGISTER / SCAN_PRESENT). */
+    /* Check DCN direct scanout eligibility (RDNA4N_SEL_SCAN_REGISTER / SCAN_PRESENT).
+     * DCN ARGB2101010 uses BGRA bit order (MTLPixelFormatBGR10A2Unorm = 94), NEVER RGB10A2 (90). */
     uint32_t scan_fmt = 0u;
     if (pass->dst_mtl_format == GM_MTL_FMT_BGRA8_UNORM ||
         pass->dst_mtl_format == GM_MTL_FMT_BGRA8_SRGB) {
         scan_fmt = RDNA4N_SCAN_FMT_ARGB8888;
-    } else if (pass->dst_mtl_format == GM_MTL_FMT_RGB10A2_UNORM) {
+    } else if (pass->dst_mtl_format == GM_MTL_FMT_BGR10A2_UNORM) {
         scan_fmt = RDNA4N_SCAN_FMT_ARGB2101010;
     }
 
@@ -412,31 +383,63 @@ static gm_pm4_status_t build_gfx_kgq_pass(const gm_pm4_ws2d_pass_desc_t *pass,
         ib.buf[ib.len++] = 0u;
     }
 
-    /* 2. Disable DB (depth/stencil unused in 2D composite) */
+    /* 2. Disable DB (depth/stencil unused in 2D composite) + DB_SHADER_CONTROL */
     uint32_t db_render = 0u;
-    uint32_t db_depth = 0u;
+    uint32_t db_shader_depth[2] = {
+        GM_DB_Z_ORDER_EARLY_Z_THEN_LATE_Z | GM_DB_ALPHA_TO_MASK_DISABLE,
+        0u /* DB_DEPTH_CONTROL: Z/stencil disabled */
+    };
     ws2d_emit_ctx_seq(&ib, GM_R_028000_DB_RENDER_CONTROL, &db_render, 1u);
-    ws2d_emit_ctx_seq(&ib, GM_R_028070_DB_DEPTH_CONTROL, &db_depth, 1u);
+    ws2d_emit_ctx_seq(&ib, GM_R_02806C_DB_SHADER_CONTROL, db_shader_depth, 2u);
 
-    /* 3. Window scissor + cliprect 0 covering full render target */
+    /* 3. Screen scissor, window scissor, and cliprect 0 covering full render target */
     uint32_t tl_full = 0u;
     uint32_t br_full = (pass->dst_width & 0x7FFFu) | ((pass->dst_height & 0x7FFFu) << 16);
+    uint32_t scr_sc[2] = { tl_full, br_full };
+    ws2d_emit_ctx_seq(&ib, GM_R_028180_PA_SC_SCREEN_SCISSOR_TL, scr_sc, 2u);
     uint32_t win_clip[5] = { tl_full, br_full, 0xFFFFu, tl_full, br_full };
     ws2d_emit_ctx_seq(&ib, GM_R_028204_PA_SC_WINDOW_SCISSOR_TL, win_clip, 5u);
 
-    /* 4. CB target/shader masks and color control */
+    /* 4. SPI PS export/interpolation state (0x28650..0x28660 contiguous) */
+    uint32_t col_export = (pass->dst_mtl_format == GM_MTL_FMT_RGBA16_FLOAT)
+                              ? GM_SPI_SHADER_FP16_ABGR
+                              : GM_SPI_SHADER_32_ABGR;
+    uint32_t ps_in = GM_SPI_PS_INPUT_LINEAR_CENTER_ENA |
+                     GM_SPI_PS_INPUT_POS_X_FLOAT_ENA |
+                     GM_SPI_PS_INPUT_POS_Y_FLOAT_ENA;
+    uint32_t spi_ps_cfg[5] = {
+        GM_SPI_SHADER_ZERO, /* SPI_SHADER_Z_FORMAT (0x28650) */
+        col_export,         /* SPI_SHADER_COL_FORMAT (0x28654) */
+        0u,                 /* SPI_BARYC_CNTL (0x28658) */
+        ps_in,              /* SPI_PS_INPUT_ENA (0x2865C) */
+        ps_in               /* SPI_PS_INPUT_ADDR (0x28660) */
+    };
+    ws2d_emit_ctx_seq(&ib, GM_R_028650_SPI_SHADER_Z_FORMAT, spi_ps_cfg, 5u);
+
+    /* 5. PA_CL_VTE_CNTL + CB target/shader masks/color control + PA_SC_MODE_CNTL_0/1 + VGT_SHADER_STAGES_EN */
+    uint32_t pa_vte = GM_PA_CL_VTE_VPORT_XY_W0;
+    ws2d_emit_ctx_seq(&ib, GM_R_028814_PA_CL_VTE_CNTL, &pa_vte, 1u);
+
     uint32_t cb_masks_ctrl[3] = { 0xFu, 0xFu, GM_CB_COLOR_CONTROL_NORMAL_COPY };
     ws2d_emit_ctx_seq(&ib, GM_R_028850_CB_TARGET_MASK, cb_masks_ctrl, 3u);
 
-    /* 5. CB_COLOR0 surface descriptors (GFX1200/1201 exact offsets) */
-    uint32_t cb_base_view[2] = {
-        (uint32_t)(pass->dst_gpu_va >> 8),
-        0u /* SLICE_START=0, SLICE_MAX=0 */
-    };
-    ws2d_emit_ctx_seq(&ib, GM_R_028C60_CB_COLOR0_BASE, cb_base_view, 2u);
+    uint32_t pa_sc_mode[2] = { GM_PA_SC_MODE0_VPORT_SCISSOR_EN, GM_PA_SC_MODE1_WALK_DEFAULTS };
+    ws2d_emit_ctx_seq(&ib, GM_R_028A48_PA_SC_MODE_CNTL_0, pa_sc_mode, 2u);
 
-    uint32_t cb_attrib = 0u; /* NUM_FRAGMENTS=0 (1x MSAA) */
-    ws2d_emit_ctx_seq(&ib, GM_R_028C6C_CB_COLOR0_ATTRIB, &cb_attrib, 1u);
+    uint32_t vgt_stages = GM_VGT_STAGES_GS_EN |
+                          GM_VGT_STAGES_PRIMGEN_PASSTHRU_NO_MSG |
+                          (pass->vs_shader->meta.wave32 ? GM_VGT_STAGES_GS_W32_EN : 0u);
+    ws2d_emit_ctx_seq(&ib, GM_R_028A98_VGT_SHADER_STAGES_EN, &vgt_stages, 1u);
+
+    /* 6. CB_COLOR0 surface descriptors (0x28C60..0x28C70 contiguous + ATTRIB2/3 + BASE_EXT + INFO) */
+    uint32_t cb_core[5] = {
+        (uint32_t)(pass->dst_gpu_va >> 8), /* CB_COLOR0_BASE (0x28C60) */
+        0u,                                /* CB_COLOR0_VIEW (0x28C64) */
+        0u,                                /* CB_COLOR0_VIEW2 (0x28C68: MIP_LEVEL=0) */
+        0u,                                /* CB_COLOR0_ATTRIB (0x28C6C: 1x MSAA) */
+        GM_CB_FDCC_FRAGMENT_COMPRESS_DISABLE /* CB_COLOR0_FDCC_CONTROL (0x28C70) */
+    };
+    ws2d_emit_ctx_seq(&ib, GM_R_028C60_CB_COLOR0_BASE, cb_core, 5u);
 
     uint32_t cb_attrib23[2] = {
         ((pass->dst_height - 1u) & 0xFFFFu) | (((pass->dst_width - 1u) & 0xFFFFu) << 16),
@@ -448,18 +451,24 @@ static gm_pm4_status_t build_gfx_kgq_pass(const gm_pm4_ws2d_pass_desc_t *pass,
     ws2d_emit_ctx_seq(&ib, GM_R_028E40_CB_COLOR0_BASE_EXT, &cb_base_ext, 1u);
     ws2d_emit_ctx_seq(&ib, GM_R_028EC0_CB_COLOR0_INFO, &cb_info, 1u);
 
-    /* 6. Primitive type = TRISTRIP (4-vertex fullscreen/layer quad) */
+    /* 7. UCONFIG: VGT_PRIMITIVE_TYPE (TRISTRIP) + GE_CNTL (GFX12 NGG subgroup geometry) */
     uint32_t prim_type = GM_VGT_PT_TRISTRIP;
     ws2d_emit_ucfg_seq(&ib, GM_R_030908_VGT_PRIMITIVE_TYPE, &prim_type, 1u);
+    uint32_t ge_cntl = (128u & 0x1FFu) | ((128u & 0x1FFu) << 9) | ((127u & 0x1FFu) << 21);
+    ws2d_emit_ucfg_seq(&ib, GM_R_03096C_GE_CNTL, &ge_cntl, 1u);
 
-    /* 7. Bind cached ACO VS/GS + PS binaries via SET_SH_REG */
-    uint32_t vs_regs[4] = {
+    /* 8. Bind cached ACO NGG-VS/GS (LO/HI @ 0xB210, RSRC1/2 @ 0xB228) + PS (@ 0xB020..0xB02C) */
+    uint32_t gs_pgm[2] = {
         (uint32_t)(pass->vs_shader->entry_gpu_va >> 8),
-        (uint32_t)(pass->vs_shader->entry_gpu_va >> 40),
+        (uint32_t)(pass->vs_shader->entry_gpu_va >> 40)
+    };
+    ws2d_emit_sh_gfx_seq(&ib, GM_R_00B210_SPI_SHADER_PGM_LO_GS, gs_pgm, 2u);
+
+    uint32_t gs_rsrc[2] = {
         pass->vs_shader->meta.rsrc1,
         pass->vs_shader->meta.rsrc2
     };
-    ws2d_emit_sh_gfx_seq(&ib, GM_R_00B210_SPI_SHADER_PGM_LO_GS, vs_regs, 4u);
+    ws2d_emit_sh_gfx_seq(&ib, GM_R_00B228_SPI_SHADER_PGM_RSRC1_GS, gs_rsrc, 2u);
 
     uint32_t ps_regs[4] = {
         (uint32_t)(pass->ps_shader->entry_gpu_va >> 8),

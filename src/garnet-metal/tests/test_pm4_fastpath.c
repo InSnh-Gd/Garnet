@@ -51,6 +51,7 @@ static uint32_t read_u32_le_buf(const uint8_t *p) {
 
 /* Builds a minimal valid AMDGPU GFX12 ELF64 with .text, .rodata (64B KD), and .shstrtab. */
 static size_t build_test_elf64(uint8_t *out, size_t cap,
+                               uint32_t elf_mach,
                                uint32_t rsrc1, uint32_t rsrc2, uint32_t rsrc3,
                                uint32_t lds_bytes, bool wave32) {
     static const char shstrtab[] = "\0.text\0.rodata\0.shstrtab";
@@ -74,6 +75,7 @@ static size_t build_test_elf64(uint8_t *out, size_t cap,
     write_u16_le(out + 18u, GM_PM4_ELF_MACHINE_AMDGPU);
     write_u32_le(out + 20u, 1u);
     write_u64_le(out + 40u, sh_off);
+    write_u32_le(out + 48u, elf_mach); /* e_flags: EF_AMDGPU_MACH (GFX1200=0x48, GFX1201=0x4E) */
     write_u16_le(out + 52u, 64u); /* e_ehsize */
     write_u16_le(out + 58u, 64u); /* e_shentsize */
     write_u16_le(out + 60u, 4u);  /* e_shnum */
@@ -182,12 +184,13 @@ static void test_shader_cache_elf_vkbin_and_disk_corruption(void) {
     CHECK(gm_pm4_shader_cache_init(&cache, GM_PM4_GC_12_0_0_NAVI44, heap_va,
                                    code_heap, sizeof(code_heap), 16u, tmp_dir) == GM_PM4_OK);
 
-    /* 1. ELF64 ingestion */
+    /* 1. ELF64 ingestion (Navi 44 / GFX1200 e_flags = 0x48) */
     uint8_t elf[1024];
     const uint32_t rsrc1 = 0x600F0001u; /* WGP_MODE | MEM_ORDERED | FLOAT_MODE=0xF0 | VGPRS=1 */
     const uint32_t rsrc2 = (4u << 1);   /* USER_SGPR = 4 */
     const uint32_t rsrc3 = 0x00000010u;
-    size_t elf_len = build_test_elf64(elf, sizeof(elf), rsrc1, rsrc2, rsrc3, 2048u, true);
+    size_t elf_len = build_test_elf64(elf, sizeof(elf), GM_PM4_EF_AMDGPU_MACH_GFX1200,
+                                      rsrc1, rsrc2, rsrc3, 2048u, true);
     CHECK(elf_len > 64u);
 
     uint8_t key_elf[GM_PM4_SHA256_BYTES];
@@ -204,6 +207,18 @@ static void test_shader_cache_elf_vkbin_and_disk_corruption(void) {
     CHECK(e_elf->meta.wave32 == 1u);
     /* Verify trailing s_code_end guard was written after .text in code heap */
     CHECK(read_u32_le_buf(code_heap + e_elf->heap_offset + 16u) == GM_GFX12_ISA_S_CODE_END);
+
+    /* Cross-architecture ELF e_flags mismatch rejections (GFX1201 ELF into GFX1200 cache & e_flags=0) */
+    uint8_t elf_n48[1024];
+    size_t elf_n48_len = build_test_elf64(elf_n48, sizeof(elf_n48), GM_PM4_EF_AMDGPU_MACH_GFX1201,
+                                          rsrc1, rsrc2, rsrc3, 2048u, true);
+    uint8_t key_mismatch[GM_PM4_SHA256_BYTES];
+    gm_pm4_sha256("wrong_arch_elf", 14u, key_mismatch);
+    CHECK(gm_pm4_shader_cache_ingest_elf(&cache, key_mismatch, elf_n48, elf_n48_len, NULL, NULL) == GM_PM4_ERR_CORRUPT);
+    uint8_t elf_zero[1024];
+    size_t elf_zero_len = build_test_elf64(elf_zero, sizeof(elf_zero), 0u,
+                                           rsrc1, rsrc2, rsrc3, 2048u, true);
+    CHECK(gm_pm4_shader_cache_ingest_elf(&cache, key_mismatch, elf_zero, elf_zero_len, NULL, NULL) == GM_PM4_ERR_CORRUPT);
 
     /* Corrupt ELF rejections */
     uint8_t bad_elf[1024];
@@ -304,7 +319,18 @@ static void test_shader_cache_elf_vkbin_and_disk_corruption(void) {
     CHECK(gm_pm4_shader_cache_lookup(&cache2, key_vk) == NULL);
     CHECK(cache2.disk_corrupt_rejects >= 1u);
 
+    /* 5. Symlink rejection on disk cache load (O_NOFOLLOW) */
+    uint8_t key_sym[GM_PM4_SHA256_BYTES];
+    char hex_sym[GM_PM4_SHA256_HEX_LEN + 1];
+    char sym_path[1024];
+    gm_pm4_sha256("symlink_attack_key", 18u, key_sym);
+    gm_pm4_sha256_hex(key_sym, hex_sym);
+    snprintf(sym_path, sizeof(sym_path), "%s/%s.gmpm4", tmp_dir, hex_sym);
+    CHECK(symlink(elf_path, sym_path) == 0);
+    CHECK(gm_pm4_shader_cache_load_disk(&cache2, key_sym, NULL) == GM_PM4_ERR_CORRUPT);
+
     gm_pm4_shader_cache_destroy(&cache2);
+    (void)unlink(sym_path);
     (void)unlink(vk_path);
     (void)unlink(elf_path);
     (void)rmdir(tmp_dir);
@@ -535,9 +561,9 @@ static void test_compute_pm4_golden_and_dirty_elision(void) {
 }
 
 static void test_ws2d_eligibility_fallback_and_golden_ib(void) {
-    CHECK(gm_pm4_ws2d_verify_hw_regs(GM_PM4_GC_12_0_0_NAVI44) == true);
-    CHECK(gm_pm4_ws2d_verify_hw_regs(GM_PM4_GC_12_0_1_NAVI48) == true);
-    CHECK(gm_pm4_ws2d_verify_hw_regs(0x0B0000u) == false);
+    CHECK(gm_pm4_gc_is_gfx12(GM_PM4_GC_12_0_0_NAVI44) == true);
+    CHECK(gm_pm4_gc_is_gfx12(GM_PM4_GC_12_0_1_NAVI48) == true);
+    CHECK(gm_pm4_gc_is_gfx12(0x0B0000u) == false);
 
     uint8_t heap[8192];
     memset(heap, 0, sizeof(heap));
@@ -641,13 +667,14 @@ static void test_ws2d_eligibility_fallback_and_golden_ib(void) {
     /* Opt-in via GARNET_NATIVE_PM4_WS=1 enables WS2D when master switch is ON */
     pass.ws_env_override = "1";
 
-    /* Verify all 6 supported target formats are admitted */
-    const uint32_t ok_fmts[6] = {
+    /* Verify all 7 supported target formats are admitted */
+    const uint32_t ok_fmts[7] = {
         GM_MTL_FMT_RGBA8_UNORM, GM_MTL_FMT_RGBA8_SRGB,
         GM_MTL_FMT_BGRA8_UNORM, GM_MTL_FMT_BGRA8_SRGB,
-        GM_MTL_FMT_RGB10A2_UNORM, GM_MTL_FMT_RGBA16_FLOAT
+        GM_MTL_FMT_RGB10A2_UNORM, GM_MTL_FMT_BGR10A2_UNORM,
+        GM_MTL_FMT_RGBA16_FLOAT
     };
-    for (int f = 0; f < 6; ++f) {
+    for (int f = 0; f < 7; ++f) {
         pass.dst_mtl_format = ok_fmts[f];
         CHECK(gm_pm4_ws2d_can_handle(&pass, &fb) == GM_PM4_OK && fb == GM_PM4_FB_NONE);
     }
@@ -714,20 +741,43 @@ static void test_ws2d_eligibility_fallback_and_golden_ib(void) {
     CHECK(built.present.scan_reg.format == RDNA4N_SCAN_FMT_ARGB8888);
     CHECK(built.present.scan_reg.handle == 11u && built.present.scan_reg.pitch_bytes == 3840u * 4u);
 
-    /* Verify key GFX1200/GFX1201 packets + Context Desync Guard in KGQ IB */
+    /* Verify key GFX1200/GFX1201 NGG-VS+PS / SC / CB / DB packets + Context Desync Guard in KGQ IB */
     uint32_t idx = 0u;
     CHECK(ib[0] == gm_pm4_pkt3(GM_PM4_OP_CONTEXT_CONTROL, 1u) && ib[1] == 0x80000000u);
     CHECK(ib[3] == gm_pm4_pkt3(GM_PM4_OP_CLEAR_STATE, 0u) && ib[4] == 0u); /* Prologue CLEAR_STATE */
+    CHECK(find_packet_pair(ib, built.len_dw, gm_pm4_pkt3(GM_PM4_OP_SET_CONTEXT_REG, 2u),
+                           gm_gfx12_ctx_reg_off(GM_R_02806C_DB_SHADER_CONTROL), &idx));
+    CHECK(find_packet_pair(ib, built.len_dw, gm_pm4_pkt3(GM_PM4_OP_SET_CONTEXT_REG, 2u),
+                           gm_gfx12_ctx_reg_off(GM_R_028180_PA_SC_SCREEN_SCISSOR_TL), &idx));
     CHECK(find_packet_pair(ib, built.len_dw, gm_pm4_pkt3(GM_PM4_OP_SET_CONTEXT_REG, 5u),
                            gm_gfx12_ctx_reg_off(GM_R_028204_PA_SC_WINDOW_SCISSOR_TL), &idx));
+    CHECK(find_packet_pair(ib, built.len_dw, gm_pm4_pkt3(GM_PM4_OP_SET_CONTEXT_REG, 5u),
+                           gm_gfx12_ctx_reg_off(GM_R_028650_SPI_SHADER_Z_FORMAT), &idx));
+    CHECK(find_packet_pair(ib, built.len_dw, gm_pm4_pkt3(GM_PM4_OP_SET_CONTEXT_REG, 1u),
+                           gm_gfx12_ctx_reg_off(GM_R_028814_PA_CL_VTE_CNTL), &idx));
     CHECK(find_packet_pair(ib, built.len_dw, gm_pm4_pkt3(GM_PM4_OP_SET_CONTEXT_REG, 2u),
+                           gm_gfx12_ctx_reg_off(GM_R_028A48_PA_SC_MODE_CNTL_0), &idx));
+    CHECK(find_packet_pair(ib, built.len_dw, gm_pm4_pkt3(GM_PM4_OP_SET_CONTEXT_REG, 1u),
+                           gm_gfx12_ctx_reg_off(GM_R_028A98_VGT_SHADER_STAGES_EN), &idx));
+    CHECK(find_packet_pair(ib, built.len_dw, gm_pm4_pkt3(GM_PM4_OP_SET_CONTEXT_REG, 5u),
                            gm_gfx12_ctx_reg_off(GM_R_028C60_CB_COLOR0_BASE), &idx));
     CHECK(ib[idx + 2u] == (uint32_t)(pass.dst_gpu_va >> 8));
+    CHECK(ib[idx + 6u] == GM_CB_FDCC_FRAGMENT_COMPRESS_DISABLE);
     CHECK(find_packet_pair(ib, built.len_dw, gm_pm4_pkt3(GM_PM4_OP_SET_CONTEXT_REG, 1u),
                            gm_gfx12_ctx_reg_off(GM_R_028EC0_CB_COLOR0_INFO), &idx));
     CHECK(find_packet_pair(ib, built.len_dw, gm_pm4_pkt3(GM_PM4_OP_SET_UCONFIG_REG, 1u),
                            gm_gfx12_ucfg_reg_off(GM_R_030908_VGT_PRIMITIVE_TYPE), &idx));
     CHECK(ib[idx + 2u] == GM_VGT_PT_TRISTRIP);
+    CHECK(find_packet_pair(ib, built.len_dw, gm_pm4_pkt3(GM_PM4_OP_SET_UCONFIG_REG, 1u),
+                           gm_gfx12_ucfg_reg_off(GM_R_03096C_GE_CNTL), &idx));
+    /* Verify SPI_SHADER_PGM_LO/HI_GS (2 dw @ 0xB210) is split from RSRC1/2_GS (2 dw @ 0xB228)! */
+    CHECK(find_packet_pair(ib, built.len_dw, gm_pm4_pkt3(GM_PM4_OP_SET_SH_REG, 2u),
+                           gm_gfx12_sh_reg_off(GM_R_00B210_SPI_SHADER_PGM_LO_GS), &idx));
+    CHECK(!find_packet_pair(ib, built.len_dw, gm_pm4_pkt3(GM_PM4_OP_SET_SH_REG, 4u),
+                            gm_gfx12_sh_reg_off(GM_R_00B210_SPI_SHADER_PGM_LO_GS), NULL));
+    CHECK(find_packet_pair(ib, built.len_dw, gm_pm4_pkt3(GM_PM4_OP_SET_SH_REG, 2u),
+                           gm_gfx12_sh_reg_off(GM_R_00B228_SPI_SHADER_PGM_RSRC1_GS), &idx));
+    CHECK(ib[idx + 2u] == sh_vs->meta.rsrc1 && ib[idx + 3u] == sh_vs->meta.rsrc2);
     CHECK(find_packet_pair(ib, built.len_dw, gm_pm4_pkt3(GM_PM4_OP_EVENT_WRITE, 0u),
                            GM_GFX12_EVENT_WORD_PS_PARTIAL_FLUSH, &idx));
     CHECK(find_packet_pair(ib, built.len_dw, gm_pm4_pkt3(GM_PM4_OP_EVENT_WRITE, 0u),
@@ -746,7 +796,7 @@ static void test_ws2d_eligibility_fallback_and_golden_ib(void) {
     CHECK(sframe.ib.ip_type == RDNA4N_HW_IP_GFX && sframe.ib.ib_bytes == built.len_dw * 4u);
     CHECK((sframe.ib.flags & RDNA4N_IB_FLAG_EMIT_MEM_SYNC) != 0u);
 
-    /* Compute-2D mode + SDMA direct copy planner check */
+    /* Compute-2D mode + SDMA direct copy + 10-bit RGB10A2 vs BGR10A2 scanout R/B guard */
     gm_pm4_ws2d_layer_t full_blit = layers[1];
     full_blit.blend = GM_PM4_WS2D_BLEND_OPAQUE;
     full_blit.src_mtl_format = GM_MTL_FMT_RGB10A2_UNORM;
@@ -755,7 +805,7 @@ static void test_ws2d_eligibility_fallback_and_golden_ib(void) {
     full_blit.clip_rect = (gm_pm4_ws2d_rect_t){ 0u, 0u, 3840u, 2160u };
 
     pass.mode = GM_PM4_WS2D_MODE_COMPUTE_2D;
-    pass.dst_mtl_format = GM_MTL_FMT_RGB10A2_UNORM;
+    pass.dst_mtl_format = GM_MTL_FMT_RGB10A2_UNORM; /* RGBA bit order: MUST NOT map to DCN ARGB2101010 */
     pass.layers = &full_blit;
     pass.layer_count = 1u;
 
@@ -766,9 +816,16 @@ static void test_ws2d_eligibility_fallback_and_golden_ib(void) {
     CHECK(built.present.use_sdma_direct_copy == true);
     CHECK(built.present.need_sdma_gcr_rinse == true);
     CHECK(built.present.sdma_gcr_cntl == 0xC3A1u);
+    CHECK(built.present.scanout_eligible == false); /* RGB10A2 must not swap R/B on DCN */
+    CHECK(built.needs_radv_full_state_reemit == false);
+
+    /* BGR10A2Unorm (94) matches DCN RDNA4N_SCAN_FMT_ARGB2101010 exactly */
+    full_blit.src_mtl_format = GM_MTL_FMT_BGR10A2_UNORM;
+    pass.dst_mtl_format = GM_MTL_FMT_BGR10A2_UNORM;
+    CHECK(gm_pm4_ws2d_build_pass(&pass, ib, 512u, true, 0x0000500000002000ull, 89ull, false,
+                                 &fb, &built) == GM_PM4_OK);
     CHECK(built.present.scanout_eligible == true);
     CHECK(built.present.scan_reg.format == RDNA4N_SCAN_FMT_ARGB2101010);
-    CHECK(built.needs_radv_full_state_reemit == false);
 
     /* KGQ IB overflow check */
     pass.mode = GM_PM4_WS2D_MODE_GFX_KGQ;
