@@ -619,6 +619,44 @@ inline bool det0_compatible_for_secondary(uint32_t primaryDetRaw,
 	return (compEff + priCur + secondarySegs) <= rdna4det::kHardwareCrbBudgetSegs;
 }
 
+// ---- Live primary display timing normalization for multi-head planning ----
+struct PrimaryLiveTiming {
+	bool     isDp          { true };
+	uint32_t width         { 1920u };
+	uint32_t height        { 1080u };
+	uint32_t hTotal        { 2200u };
+	uint32_t vTotal        { 1125u };
+	uint32_t pixelClockKhz { 148500u };
+	uint8_t  bpc           { 8u };
+	bool     fromHardware  { false };
+};
+
+inline PrimaryLiveTiming normalize_primary_live_timing(bool isDp,
+                                                       uint32_t hActive, uint32_t vActive,
+                                                       uint32_t hTotal, uint32_t vTotal,
+                                                       uint64_t pixelClockHz, uint8_t bpc) {
+	PrimaryLiveTiming out {};
+	out.isDp = isDp;
+	out.bpc  = (bpc == 10u || bpc == 12u) ? bpc : 8u;
+
+	if (hActive >= 640u && vActive >= 480u && hTotal > hActive && vTotal > vActive) {
+		out.width  = hActive;
+		out.height = vActive;
+		out.hTotal = hTotal;
+		out.vTotal = vTotal;
+		if (pixelClockHz >= 25000000ULL) {
+			out.pixelClockKhz = static_cast<uint32_t>((pixelClockHz + 500ULL) / 1000ULL);
+		} else {
+			// Estimate 60 Hz pixel clock if DTO/raster clock readback was unavailable.
+			const uint64_t estHz = static_cast<uint64_t>(hTotal) * static_cast<uint64_t>(vTotal) * 60ULL;
+			out.pixelClockKhz = static_cast<uint32_t>((estHz + 500ULL) / 1000ULL);
+		}
+		out.fromHardware = true;
+		return out;
+	}
+	return out;
+}
+
 // ---- Parameterized HDMI DPMS / HPD hotplug / S3 state machine ----
 
 enum class HpdAction : uint8_t {

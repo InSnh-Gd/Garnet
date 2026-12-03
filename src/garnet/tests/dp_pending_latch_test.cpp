@@ -29,7 +29,7 @@ constexpr uint32_t kOffFlipControl = 0x1234;
 struct Device {};
 static struct { Device d; const char *tag = nullptr; bool armed = true; } gDcn;
 struct ScanGeom { uint32_t w, h, pitchPx, fmt, sw; bool dcc; };
-namespace rdna4peer { constexpr uint32_t kLeaseLocalDisplay = 1u; }
+namespace rdna4peer { [[maybe_unused]] constexpr uint32_t kLeaseLocalDisplay = 1u; }
 struct rdna4_display_txn { bool ok = true; explicit rdna4_display_txn(uint32_t) {} void release() {} };
 struct rdna4_display_fast_txn { bool ok = true; explicit rdna4_display_fast_txn(bool = false) {} void release() {} };
 // The full production ScanState declaration, not a test copy of its fields.

@@ -107,12 +107,22 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
         return false;
     }
 
-    if (!super::start(provider)) return false;
+    // K-P0-3: Atomically claim single-instance primary FB ownership before publishing
+    // to IOFramebuffer so a second RDNA 4 GPU declines cleanly without clobbering globals.
+    bool claimed = false;
+    IOLockLock(gPrimaryFbRegLock);
+    claimed = OSCompareAndSwapPtr(nullptr, this, reinterpret_cast<void *volatile *>(&gPrimaryFb));
+    IOLockUnlock(gPrimaryFbRegLock);
+    if (!claimed) {
+        RDNA4LOG("primary-fb: declining secondary RDNA4 GPU instance (gPrimaryFb already claimed)");
+        return false;
+    }
 
-    {
+    if (!super::start(provider)) {
         IOLockLock(gPrimaryFbRegLock);
-        gPrimaryFb = this;
+        (void)OSCompareAndSwapPtr(this, nullptr, reinterpret_cast<void *volatile *>(&gPrimaryFb));
         IOLockUnlock(gPrimaryFbRegLock);
+        return false;
     }
 
     acquireIdleSleepAssertionIfNeeded();
@@ -137,13 +147,14 @@ void AMDGarnetPrimaryFramebuffer::stop(IOService *provider) {
     teardownUclkWatchdog();
     teardownVblAndHpdTimers();
     vblDispatchDrain();
+    connectDispatchDrain();
     teardownCursorSlot();
     unregisterPeerFromDriver();
     releaseIdleSleepAssertion();
 
     if (gPrimaryFbRegLock) {
         IOLockLock(gPrimaryFbRegLock);
-        if (gPrimaryFb == this) gPrimaryFb = nullptr;
+        (void)OSCompareAndSwapPtr(this, nullptr, reinterpret_cast<void *volatile *>(&gPrimaryFb));
         IOLockUnlock(gPrimaryFbRegLock);
     }
 
@@ -153,10 +164,10 @@ void AMDGarnetPrimaryFramebuffer::stop(IOService *provider) {
 void AMDGarnetPrimaryFramebuffer::free(void) {
     if (gPrimaryFbRegLock) {
         IOLockLock(gPrimaryFbRegLock);
-        if (gPrimaryFb == this) gPrimaryFb = nullptr;
+        (void)OSCompareAndSwapPtr(this, nullptr, reinterpret_cast<void *volatile *>(&gPrimaryFb));
         IOLockUnlock(gPrimaryFbRegLock);
-    } else if (gPrimaryFb == this) {
-        gPrimaryFb = nullptr;
+    } else {
+        (void)OSCompareAndSwapPtr(this, nullptr, reinterpret_cast<void *volatile *>(&gPrimaryFb));
     }
     if (fFbLock) {
         IOLockFree(fFbLock);
@@ -173,23 +184,27 @@ bool AMDGarnetPrimaryFramebuffer::captureBootConsole() {
     fBar0Size = bar0->getLength();
 
     const PE_Video &v = PE_state.video;
-    const uint64_t phys = rdna4fbprimary::consolePhysicalAddress(static_cast<uint64_t>(v.v_baseAddr));
-    const uint32_t w = static_cast<uint32_t>(v.v_width ? v.v_width : 1920u);
-    const uint32_t h = static_cast<uint32_t>(v.v_height ? v.v_height : 1080u);
-    const uint32_t row = static_cast<uint32_t>(v.v_rowBytes >= w * 4u ? v.v_rowBytes : ((w * 4u + 255u) & ~255u));
-    const uint64_t len = (static_cast<uint64_t>(row) * static_cast<uint64_t>(h) + 0xFFFFull) & ~0xFFFFull;
+    const rdna4fbprimary::BootConsolePlan plan = rdna4fbprimary::planBootConsole(
+        fBar0Phys, fBar0Size,
+        static_cast<uint64_t>(v.v_baseAddr),
+        static_cast<uint32_t>(v.v_width),
+        static_cast<uint32_t>(v.v_height),
+        static_cast<uint32_t>(v.v_rowBytes));
+    if (!plan.valid) return false;
 
-    if (rdna4fbprimary::validateApertureRange(fBar0Phys, fBar0Size, phys, len)) {
-        fConsolePhys = phys;
-        fConsoleLen  = len;
-    } else {
-        fConsolePhys = fBar0Phys;
-        fConsoleLen  = len <= fBar0Size ? len : fBar0Size;
+    fOwnsBootConsole = plan.ownsBootConsole;
+    fConsolePhys     = plan.consolePhys;
+    fConsoleLen      = plan.consoleLen;
+    fConsoleW        = plan.width;
+    fConsoleH        = plan.height;
+    fConsoleRow      = plan.rowBytes;
+    fConsoleDepth    = 32u;
+    if (!fOwnsBootConsole) {
+        RDNA4LOG("primary-fb: non-console GPU fallback aperture [%#llx +%#llx) (%ux%u, <16 MiB vramBase)",
+                 static_cast<unsigned long long>(fConsolePhys),
+                 static_cast<unsigned long long>(fConsoleLen),
+                 fConsoleW, fConsoleH);
     }
-    fConsoleW     = w;
-    fConsoleH     = h;
-    fConsoleRow   = row;
-    fConsoleDepth = 32u;
     return fConsolePhys != 0ull && fConsoleLen >= 4096ull;
 }
 
@@ -232,7 +247,8 @@ void AMDGarnetPrimaryFramebuffer::rebuildModeTableLocked() {
         &fModes,
         rdna4edidmodes::MaxPixelClockHz,
         /*sameSizeOnly=*/false,
-        /*synthesizeRefreshSteps=*/synth);
+        /*synthesizeRefreshSteps=*/synth,
+        /*capToFramebuffer=*/!fDriverReady);
 }
 
 // ---- GarnetDisplayDdc zero-fbLock helpers ----------------------------------
@@ -315,30 +331,65 @@ void AMDGarnetPrimaryFramebuffer::onDriverReady(GarnetDriver *driver) {
     if (!driver || fStopping || !fFbLock) return;
     registerPeerWithDriver(driver);
 
+    bool connected = false;
     IOLockLock(fFbLock);
+    fDriverReady = true;
     // Probe live active output & OTG FIRST so fVblOtg, fIsDp, fAuxInst, fHpdPin, fDdcLine
     // are populated before configuring DET, VBL IRQ, HPD IRQ, or GarnetDisplayDdc!
+    bool foundOutput = false;
     if (refreshLiveEdidLocked(driver)) {
+        foundOutput = true;
         decodeEdidCapsLocked();
         rebuildModeTableLocked();
     } else {
         rdna4aux::ActiveOutput liveOut {};
-        (void)detectLiveOutputLocked(driver, &liveOut);
+        foundOutput = detectLiveOutputLocked(driver, &liveOut);
+        if (fEdidLen >= rdna4edidmodes::BlockSize) {
+            rebuildModeTableLocked();
+        }
     }
+
+    // K-P1-6: Headless boot (0 monitors) must not expose a phantom connected display.
+    bool anyHpdSense = false;
+    if (!foundOutput && driver->deviceContext() && driver->deviceContext()->rmmio) {
+        auto *dev = driver->deviceContext();
+        const uint32_t dmuSeg2 = dev->ip.isResolved(amdgpu::IPBlock::DMU, 2)
+                                     ? dev->ip.getBase(amdgpu::IPBlock::DMU, 2)
+                                     : rdna4aux::kDefaultDmuSeg2Base;
+        for (uint32_t pin = 0u; pin < rdna4hpd::kMaxHpdPins; ++pin) {
+            const uint32_t hpdVal = driver->mmioRead32(dmuSeg2 + rdna4hpd::hpd_status_reg(pin));
+            if (rdna4hpd::hpd_sense_connected(hpdVal)) {
+                anyHpdSense = true;
+                break;
+            }
+        }
+    }
+    if (!foundOutput && !anyHpdSense) {
+        fDisplayConnected = false;
+        RDNA4LOG("primary-fb: headless boot (no live output or HPD sense); cleared fDisplayConnected");
+    } else if (foundOutput) {
+        fDisplayConnected = true;
+    }
+    connected = fDisplayConnected;
+
     rdna4edidmodes::DetailedTiming activeTiming {};
     const bool haveTiming = rdna4fbprimary::modeForId(fModes, fCurrentMode, &activeTiming);
     rdna4dcn::vrrRefreshCapabilities(this, fVrr, fEdid, fEdidLen, fDpcdCaps,
                                      haveTiming ? &activeTiming : nullptr);
     rdna4dcn::audioRefreshCapabilities(this, fAudio, fEdid, fEdidLen, fActiveOutput);
-    if (haveTiming) {
+    if (haveTiming && connected) {
         syncAudioAndVrrLocked(driver, activeTiming);
     }
     IOLockUnlock(fFbLock);
 
-    configureDetForActivePipe(driver);
+    if (connected) {
+        configureDetForActivePipe(driver);
+    }
     publishTimingRangeProperty();
     (void)initCursorSlot(driver);
-    armHardwareVblIfReady(driver);
+    if (connected) {
+        armHardwareVblIfReady(driver);
+    }
     armHardwareHpdIfReady(driver);
     // Attach GarnetDisplayDdc OUTSIDE fFbLock once live connector/AUX/DDC route is known.
     attachDdcUnlocked();

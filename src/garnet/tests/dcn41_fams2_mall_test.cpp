@@ -152,6 +152,13 @@ int main() {
 	expect(display_budget(AsicId::Navi48, 12u) == 32u * mib &&
 	       display_budget(AsicId::Navi48, 6u) == 16u * mib,
 	       "Navi 48 rounds a non-power-of-two ATOM channel count down for display CAB");
+	// K-P1-1: RX 9070 GRE (192-bit / 24 UMC ch / 48 MiB physical MALL) must never exceed 48 MiB phys.
+	expect(physical_bytes(AsicId::Navi48, 24u) == 48u * mib &&
+	       physical_bytes(AsicId::Navi48, 12u) == 48u * mib &&
+	       physical_bytes(AsicId::Navi48, 32u) == 64u * mib &&
+	       display_budget(AsicId::Navi48, 24u) == 32u * mib &&
+	       display_budget(AsicId::Navi48, 32u) == 64u * mib,
+	       "K-P1-1: RX 9070 GRE 24-ch Navi 48 clamps physical MALL to 48 MiB and display budget to 32 MiB");
 	expect(display_budget(AsicId::Navi44, 0u) == 0u && display_budget(AsicId::Navi44, 1u) == 0u &&
 	       display_budget(AsicId::Unknown, 16u) == 0u, "unsupported topology cannot allocate CAB");
 

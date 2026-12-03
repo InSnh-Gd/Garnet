@@ -148,6 +148,7 @@ struct ScanGlobals {
 	const char *wantWhy;
 	uint32_t width, height, pitchPx, fmt;
 	uint32_t otg { 0u };
+	uint32_t hubp { 0u };
 	uint64_t lastActivityNs;
 	uint64_t wdRestores;
 	uint64_t vupdates;
@@ -181,7 +182,11 @@ static void garnet_primary_fb_disarm_fams2_for_fault() {
 	expect(!rdna4displaytxn::held(), "FAMS2 fault disarm runs strictly after txn.release()");
 	gScanFams2FaultDisarms++;
 }
-static int dcn41_hubp_is_flip_pending(dcn41_state *, uint32_t, bool *, uint64_t *) { return 0; }
+static uint32_t gLastFlipPendingHubp = 0xFFFFFFFFu;
+static int dcn41_hubp_is_flip_pending(dcn41_state *, uint32_t hubp, bool *, uint64_t *) {
+	gLastFlipPendingHubp = hubp;
+	return 0;
+}
 static uint32_t scan_restore(const char *, bool, uint32_t, uint64_t *) {
 	gRestoreCalls++;
 	gRestoreSawFastReleased = !gFastHeld && (gLeaseHeld || gParentHeld);
@@ -390,6 +395,19 @@ static void scan_watchdog_checks() {
 	rdna4dcn::scan_watchdog((void *)13u, 0);
 	expect(gRestoreCalls == 0u && rdna4dcn::gScan.wdRestores == 0u,
 	       "watchdog allows steady matching ARGB2101010 (fmt 10) scanout without restore");
+
+	// K-P1-4: scanBoGone queries gScan.hubp (non-0 HUBP) rather than hardcoded HUBP0.
+	reset_world();
+	rdna4dcn::gScan.lock = &gLock;
+	rdna4dcn::gScan.acquired = true;
+	rdna4dcn::gScan.gen = 14u;
+	rdna4dcn::gScan.otg = 2u;
+	rdna4dcn::gScan.hubp = 3u;
+	rdna4dcn::gLastFlipPendingHubp = 0xFFFFFFFFu;
+	uint64_t out[2] {};
+	(void)rdna4dcn::scanBoGone(1u, 14u, false, out);
+	expect(rdna4dcn::gLastFlipPendingHubp == 3u,
+	       "scanBoGone reads flip-pending state from parameterized gScan.hubp (HUBP3)");
 }
 
 int main() {

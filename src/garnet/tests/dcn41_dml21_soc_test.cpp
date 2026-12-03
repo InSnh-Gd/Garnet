@@ -102,6 +102,50 @@ static void tests() {
 	        input.soc.fclkBlackoutNs == 0 && input.soc.stutterExitNs == 41000 &&
 	        input.soc.stutterEnterExitNs == 54000 && solve(input, result),
 	        "zero firmware channels and unspecified VBIOS latencies use the pinned model");
+
+	// K-P1-1: RX 9070 GRE (24 UMC ch / 48 MiB physical MALL) must get 32 MiB MALL budget (never 64 MiB).
+	{
+		auto greBoard = board;
+		greBoard.channels = 24u;
+		auto greClocks = clocks;
+		greClocks.umcChannels = 24u;
+		Input greIn {};
+		require(prepareSoc(amdgpu::AsicId::Navi48, greBoard, greClocks, PowerSource::AC, greIn.soc) &&
+		        greIn.soc.mallMiB == 32u,
+		        "K-P1-1: Navi 48 24-ch (RX 9070 GRE) prepares DML2.1 SoC with 32 MiB MALL (<= 48 MiB phys)");
+		greClocks.umcChannels = 32u;
+		greBoard.channels = 32u;
+		require(prepareSoc(amdgpu::AsicId::Navi48, greBoard, greClocks, PowerSource::AC, greIn.soc) &&
+		        greIn.soc.mallMiB == 64u,
+		        "K-P1-1: Navi 48 32-ch (RX 9070 XT/R9700) keeps 64 MiB MALL");
+	}
+
+	// K-P1-7: DML2.1 bridge accepts HDMI-primary (lanes=0) and ultrawide 3440x1440 (pitchPixels=3456).
+	{
+		Input hdmiIn {};
+		require(prepareSoc(amdgpu::AsicId::Navi44, board, clocks, PowerSource::AC, hdmiIn.soc),
+		        "K-P1-7: prepareSoc for HDMI-primary");
+		hdmiIn.count = 1u;
+		auto &hs = hdmiIn.streams[0];
+		hs.hActive = 3840u; hs.hTotal = 4400u; hs.hFront = 176u; hs.hSync = 88u;
+		hs.vActive = 2160u; hs.vTotal = 2250u; hs.vFront = 8u;   hs.vSync = 10u;
+		hs.pixelKHz = 594000u; hs.pitchPixels = 3840u;
+		hs.link = Link::HdmiTmds; hs.bpc = 8u; hs.lanes = 0u; hs.cursorWidth = 64u;
+		Result hdmiRes {};
+		require(solve(hdmiIn, hdmiRes) && hdmiRes.streams[0].detSegments[0] > 0u,
+		        "K-P1-7: HDMI-primary 4K60 solves with lanes=0");
+
+		Input uwIn = hdmiIn;
+		auto &us = uwIn.streams[0];
+		us.hActive = 3440u; us.hTotal = 3600u; us.hFront = 48u; us.hSync = 32u;
+		us.vActive = 1440u; us.vTotal = 1481u; us.vFront = 3u;  us.vSync = 10u;
+		us.pixelKHz = 319750u;
+		us.pitchPixels = (3440u + 31u) & ~31u; // 3456 (32-px aligned >= 3440)
+		us.link = Link::DpHbr2; us.bpc = 8u; us.lanes = 4u; us.cursorWidth = 64u;
+		Result uwRes {};
+		require(solve(uwIn, uwRes) && uwRes.streams[0].detSegments[0] > 0u,
+		        "K-P1-7: ultrawide 3440x1440 solves with 32-px aligned pitchPixels=3456");
+	}
 	std::puts("DCN 4.01 board/PMFW SoC and host solve: PASS");
 }
 

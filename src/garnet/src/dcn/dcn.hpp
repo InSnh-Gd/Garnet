@@ -126,10 +126,11 @@ uint32_t scanRegister(bool hostVisible,
                       uint32_t heightPx,
                       uint32_t pixelFormat,
                       uint64_t replyOut[2],
-                      bool hasDcc);
-uint32_t scanPresent(uint64_t slotIdx, uint64_t presentFlags, uint64_t replyOut[3]);
+                      bool hasDcc,
+                      uint32_t sessionId = 0u);
+uint32_t scanPresent(uint64_t slotIdx, uint64_t presentFlags, uint64_t replyOut[3], uint32_t sessionId = 0u);
 uint32_t scanStatus(struct rdna4n_scan_status *statusOut);
-uint32_t scanRelease(const char *reason, uint64_t replyOut[2]);
+uint32_t scanRelease(const char *reason, uint64_t replyOut[2], uint32_t sessionId = 0u);
 uint32_t scanBoGone(uint32_t pinBitmask, uint32_t pinGen, bool forceFullRestore, uint64_t *replyOut);
 void scanShutdown();
 bool modeTrialBusy();

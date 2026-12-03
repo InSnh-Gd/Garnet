@@ -10,6 +10,8 @@ constexpr size_t BlockSize = 128u;
 constexpr size_t MaxBlocks = 4u;
 constexpr size_t MaxDisplayIdTimings = 8u;
 constexpr size_t MaxModes = 64u;
+constexpr uint32_t MaxModeWidth = 8192u;
+constexpr uint32_t MaxModeHeight = 8192u;
 constexpr uint64_t MaxPixelClockHz = 3000000000ULL;
 
 enum Source : uint32_t {
@@ -150,6 +152,10 @@ inline bool parseDtd(const uint8_t *d, bool preferred, DetailedTiming &out) {
     const uint32_t vSyncOff = static_cast<uint32_t>(d[10] >> 4) | ((static_cast<uint32_t>(d[11] & 0x0Cu)) << 2);
     const uint32_t vSyncW = static_cast<uint32_t>(d[10] & 0x0Fu) | ((static_cast<uint32_t>(d[11] & 0x03u)) << 4);
     if (!width || !height || !hBlank || !vBlank) return false;
+    if (hSyncW == 0u || vSyncW == 0u ||
+        hSyncOff + hSyncW > hBlank || vSyncOff + vSyncW > vBlank) {
+        return false;
+    }
 
     out = {};
     out.pixelClockHz = static_cast<uint64_t>(pclk10k) * 10000ULL;
@@ -522,11 +528,16 @@ inline bool hasNearRefresh(const ModeList &list, uint32_t width, uint32_t height
 inline void appendTimingIfBounded(ModeList &list, const DetailedTiming &t, uint32_t fbWidth,
                                   uint32_t fbHeight, uint32_t rowBytes,
                                   uint64_t maxClockHz = MaxPixelClockHz,
-                                  bool sameSizeOnly = false) {
+                                  bool sameSizeOnly = false,
+                                  bool capToFramebuffer = true) {
     if (list.count >= MaxModes) return;
     const uint64_t cap = (maxClockHz > 0ULL && maxClockHz < MaxPixelClockHz) ? maxClockHz : MaxPixelClockHz;
     if (!t.pixelClockHz || t.pixelClockHz > cap) return;
-    if (!surfaceFitsFramebuffer(t.width, t.height, fbWidth, fbHeight, rowBytes)) return;
+    if (capToFramebuffer) {
+        if (!surfaceFitsFramebuffer(t.width, t.height, fbWidth, fbHeight, rowBytes)) return;
+    } else {
+        if (!t.width || !t.height || t.width > MaxModeWidth || t.height > MaxModeHeight) return;
+    }
     if (sameSizeOnly && (t.width != fbWidth || t.height != fbHeight)) return;
     if (t.interlaced) return;
     const uint32_t mhz = t.refreshMilliHz();
@@ -545,7 +556,8 @@ inline void appendTimingIfBounded(ModeList &list, const DetailedTiming &t, uint3
 
 inline size_t build(const uint8_t *edid, size_t edidBytes, uint32_t fbWidth, uint32_t fbHeight,
                     uint32_t rowBytes, ModeList &out, uint64_t maxClockHz = MaxPixelClockHz,
-                    bool sameSizeOnly = false, bool synthesizeRefreshSteps = false) {
+                    bool sameSizeOnly = false, bool synthesizeRefreshSteps = false,
+                    bool capToFramebuffer = true) {
     out = {};
     size_t blockIndices[MaxBlocks]{};
     const size_t validBlocks = readExtensions(edid, edidBytes, blockIndices);
@@ -554,7 +566,8 @@ inline size_t build(const uint8_t *edid, size_t edidBytes, uint32_t fbWidth, uin
         DetailedTiming baseTimings[4]{};
         const size_t baseCount = parseBaseBlock(edid, baseTimings, 4u, &out.limits);
         for (size_t i = 0u; i < baseCount; ++i) {
-            appendTimingIfBounded(out, baseTimings[i], fbWidth, fbHeight, rowBytes, maxClockHz, sameSizeOnly);
+            appendTimingIfBounded(out, baseTimings[i], fbWidth, fbHeight, rowBytes,
+                                  maxClockHz, sameSizeOnly, capToFramebuffer);
         }
         for (size_t b = 1u; b < validBlocks; ++b) {
             const uint8_t *ext = edid + blockIndices[b] * BlockSize;
@@ -562,18 +575,21 @@ inline size_t build(const uint8_t *edid, size_t edidBytes, uint32_t fbWidth, uin
                 DetailedTiming didTimings[MaxDisplayIdTimings]{};
                 const size_t n = parseDisplayIdBlock(ext, didTimings, MaxDisplayIdTimings);
                 for (size_t i = 0u; i < n; ++i) {
-                    appendTimingIfBounded(out, didTimings[i], fbWidth, fbHeight, rowBytes, maxClockHz, sameSizeOnly);
+                    appendTimingIfBounded(out, didTimings[i], fbWidth, fbHeight, rowBytes,
+                                          maxClockHz, sameSizeOnly, capToFramebuffer);
                 }
             } else if (ext[0] == 0x02u) {
                 DetailedTiming ctaTimings[6]{};
                 const size_t n = parseCtaBlock(ext, ctaTimings, 6u);
                 for (size_t i = 0u; i < n; ++i) {
-                    appendTimingIfBounded(out, ctaTimings[i], fbWidth, fbHeight, rowBytes, maxClockHz, sameSizeOnly);
+                    appendTimingIfBounded(out, ctaTimings[i], fbWidth, fbHeight, rowBytes,
+                                          maxClockHz, sameSizeOnly, capToFramebuffer);
                 }
                 DetailedTiming vicTimings[16]{};
                 const size_t nv = parseCtaVics(ext, vicTimings, 16u);
                 for (size_t i = 0u; i < nv; ++i) {
-                    appendTimingIfBounded(out, vicTimings[i], fbWidth, fbHeight, rowBytes, maxClockHz, sameSizeOnly);
+                    appendTimingIfBounded(out, vicTimings[i], fbWidth, fbHeight, rowBytes,
+                                          maxClockHz, sameSizeOnly, capToFramebuffer);
                 }
             }
         }
@@ -600,19 +616,27 @@ inline size_t build(const uint8_t *edid, size_t edidBytes, uint32_t fbWidth, uin
             if (out.limits.maxPixelClockHz > 0ULL && out.limits.maxPixelClockHz < effCap) {
                 effCap = out.limits.maxPixelClockHz;
             }
+            uint32_t synthW = fbWidth;
+            uint32_t synthH = fbHeight;
+            if (!capToFramebuffer && !sameSizeOnly && validBlocks > 0u &&
+                out.count > 0u && out.modes[0].timing.preferred) {
+                synthW = out.modes[0].timing.width;
+                synthH = out.modes[0].timing.height;
+            }
             const uint32_t maxHz = out.limits.maxRefreshMilliHz / 1000u;
             const uint32_t minHz = out.limits.minRefreshMilliHz / 1000u;
             const uint32_t steps[] = { 50u, 60u, 75u, 90u, 100u, 120u, 144u, 160u, 165u, 180u, 240u, maxHz };
             for (size_t i = 0u; i < sizeof(steps) / sizeof(steps[0]); ++i) {
                 const uint32_t hz = steps[i];
                 if (hz < minHz || hz > maxHz) continue;
-                if (hasNearRefresh(out, fbWidth, fbHeight, hz)) continue;
-                const DetailedTiming cvt = makeCvtRb2Timing(fbWidth, fbHeight, hz, out.limits.maxHHz, effCap);
+                if (hasNearRefresh(out, synthW, synthH, hz)) continue;
+                const DetailedTiming cvt = makeCvtRb2Timing(synthW, synthH, hz, out.limits.maxHHz, effCap);
                 if (cvt.pixelClockHz == 0ULL || cvt.pixelClockHz > effCap) continue;
                 if (out.limits.maxHHz > 0u && cvt.vTotal() * static_cast<uint64_t>(hz) > out.limits.maxHHz) {
                     continue;
                 }
-                appendTimingIfBounded(out, cvt, fbWidth, fbHeight, rowBytes, effCap, sameSizeOnly);
+                appendTimingIfBounded(out, cvt, fbWidth, fbHeight, rowBytes,
+                                      effCap, sameSizeOnly, capToFramebuffer);
             }
         }
     }

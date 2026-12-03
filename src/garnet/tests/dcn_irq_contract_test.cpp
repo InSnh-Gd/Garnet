@@ -24,6 +24,7 @@ static void expect(bool ok, const char *what) {
 static constexpr int DCN41_OK = 0;
 static constexpr uint32_t DCN41_IH_CLIENT_DCE = 4u;
 static constexpr uint32_t DCN41_NUM_PIPES = 4u;
+static constexpr uint32_t DCN41_NUM_HPD = 4u;
 static constexpr uint8_t DCN41_IRQ_NONE = 0;
 static constexpr uint8_t DCN41_IRQ_HPD = 1;
 static constexpr uint8_t DCN41_IRQ_HPD_RX = 2;
@@ -90,6 +91,7 @@ struct DcnState {
 	rdna4vbl::RateStormGuard primaryVblStorm {};
 	bool primaryHpdEnabled { false };
 	uint8_t primaryHpdPin { 0 };
+	uint32_t primaryHpdMask { 0 };
 	bool hpdAckRecoveryNeeded { false };
 	rdna4hpd::HpdStormGuard primaryHpdStorm {};
 	const char *tag { "?" };
@@ -98,6 +100,7 @@ struct DcnState {
 static DcnState gDcn;
 static struct {
 	uint32_t active;
+	uint32_t otg;
 } gScan;
 
 static uint32_t gScanCalls;
@@ -171,6 +174,7 @@ static constexpr uint64_t kDceStormCap = 200000u;
 static void reset_world() {
 	gDcn = DcnState {};
 	gScan.active = 0;
+	gScan.otg = 0;
 	gScanCalls = gWatchdogCalls = gAckCalls = gIrqSetCalls = 0;
 	gPrimaryVblCalls = gPrimaryVblLastOtg = 0;
 	gPrimaryHpdCalls = gPrimaryHpdLastPin = 0;
@@ -346,6 +350,43 @@ static void contract_checks() {
 	expect(gIrqSetCalls == 2u && !gDcn.primaryHpdEnabled && gDcn.primaryHpdStorm.tripped,
 	       "HPD storm guard disables both HPD and HPD_RX inside lease");
 	expect(gPrimaryHpdCalls == 0u, "storm-tripping HPD suppresses FB notification");
+
+	// K-P1-6: All 4 HPD pins (0..3) armed via primaryHpdMask deliver IRQs for non-primary pins,
+	// and storm trip on one pin masks only that pin while keeping remaining pins armed.
+	reset_world();
+	gDcn.armed = true;
+	gDcn.primaryHpdEnabled = true;
+	gDcn.primaryHpdPin = 0u;
+	gDcn.primaryHpdMask = 0x0Fu;
+	gFakeIrq = dcn41_irq { DCN41_IRQ_HPD, 3u };
+	gFakeHpdStatus = rdna4hpd::kHpdConnectedMask;
+	gFakeNowNs = 5000000000ULL;
+	expect(ihEntry(DCN41_IH_CLIENT_DCE, rdna4hpd::kIhSrcHpd, 3u), "non-primary HPD3 entry consumed");
+	expect(gPrimaryHpdCalls == 1u && gPrimaryHpdLastPin == 3u && gPrimaryHpdLastSense,
+	       "all-4-pin HPD mask dispatches HPD3 to FB handler");
+
+	gDcn.primaryHpdStorm.windowStartNs = 5000000000ULL;
+	gDcn.primaryHpdStorm.windowCount = rdna4hpd::kHpdStormMaxIrqs;
+	gFakeIrq = dcn41_irq { DCN41_IRQ_HPD, 2u };
+	gFakeNowNs = 5100000000ULL;
+	expect(ihEntry(DCN41_IH_CLIENT_DCE, rdna4hpd::kIhSrcHpd, 2u), "HPD2 storm entry consumed");
+	expect(gIrqSetCalls == 2u && gDcn.primaryHpdMask == 0x0Bu && gDcn.primaryHpdEnabled,
+	       "HPD2 storm clears only bit 2 from primaryHpdMask and keeps other pins armed");
+
+	// K-P1-4: Non-OTG0 scanout preserves shared VUPDATE_NO_LOCK IRQ when primary VBL storm trips.
+	reset_world();
+	gDcn.armed = true;
+	gScan.active = 1u;
+	gScan.otg = 2u;
+	gDcn.primaryVblEnabled = true;
+	gDcn.primaryVblOtg = 2u;
+	gDcn.primaryVblStorm.windowStartNs = 6000000000ULL;
+	gDcn.primaryVblStorm.windowCount = rdna4vbl::kStormWindowMaxIrqs;
+	gFakeIrq = dcn41_irq { DCN41_IRQ_VUPDATE_NO_LOCK, 2u };
+	gFakeNowNs = 6100000000ULL;
+	expect(ihEntry(DCN41_IH_CLIENT_DCE, 87u, 0u), "non-OTG0 shared VUPDATE storm entry consumed");
+	expect(gIrqSetCalls == 0u && !gDcn.primaryVblEnabled,
+	       "primary VBL storm on active scanout OTG2 keeps HW IRQ enabled for scanout");
 }
 
 int main() {

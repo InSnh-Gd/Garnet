@@ -19,11 +19,19 @@ struct ConsoleExactProps {
 	uint32_t vpStart;
 };
 
-void read_console_exact(ConsoleExactProps *out) {
-	out->vmid = dcn_rreg(&gDcn, hubp_reg(kOffVmidSettings, 0u)) & 0xFu;
-	out->tmz = (dcn_rreg(&gDcn, hubp_reg(kOffSurfControl, 0u)) & 0x1u) != 0u;
-	out->flipType = (dcn_rreg(&gDcn, hubp_reg(kOffFlipControl, 0u)) >> 1) & 0x1u;
-	out->vpStart = dcn_rreg(&gDcn, hubp_reg(kOffViewportStart, 0u));
+void read_console_exact(uint32_t hubp, ConsoleExactProps *out) {
+	out->vmid = dcn_rreg(&gDcn, hubp_reg(kOffVmidSettings, hubp)) & 0xFu;
+	out->tmz = (dcn_rreg(&gDcn, hubp_reg(kOffSurfControl, hubp)) & 0x1u) != 0u;
+	out->flipType = (dcn_rreg(&gDcn, hubp_reg(kOffFlipControl, hubp)) >> 1) & 0x1u;
+	out->vpStart = dcn_rreg(&gDcn, hubp_reg(kOffViewportStart, hubp));
+}
+
+uint32_t resolve_hubp_for_otg(uint32_t otg) {
+	if (otg >= DCN41_NUM_PIPES) return 0xFFFFFFFFu;
+	constexpr uint32_t kSeg2Optc0DataSrcSel = 0x1acbu;
+	constexpr uint32_t kSeg2OdmStride       = 0x0010u;
+	const uint32_t srcSel = dcn_rreg(&gDcn, gDcn.seg[2] + kSeg2Optc0DataSrcSel + otg * kSeg2OdmStride);
+	return rdna4scan::resolve_hubp_from_optc_src_sel(otg, srcSel, DCN41_NUM_PIPES);
 }
 
 void clear_pending_fams2_fault() {
@@ -70,12 +78,12 @@ IOLock *scan_lock() {
 	return gScan.lock;
 }
 
-void scan_read_geom(ScanGeom *geomOut) {
-	const uint32_t vpDim = dcn_rreg(&gDcn, hubp_reg(kOffViewportDim, 0u));
-	const uint32_t pitchReg = dcn_rreg(&gDcn, hubp_reg(kOffSurfPitch, 0u));
-	const uint32_t surfCfg = dcn_rreg(&gDcn, hubp_reg(kOffSurfConfig, 0u));
-	const uint32_t tileCfg = dcn_rreg(&gDcn, hubp_reg(kOffTilingConfig, 0u));
-	const uint32_t surfCtl = dcn_rreg(&gDcn, hubp_reg(kOffSurfControl, 0u));
+static void scan_read_geom_pipe(uint32_t hubp, ScanGeom *geomOut) {
+	const uint32_t vpDim = dcn_rreg(&gDcn, hubp_reg(kOffViewportDim, hubp));
+	const uint32_t pitchReg = dcn_rreg(&gDcn, hubp_reg(kOffSurfPitch, hubp));
+	const uint32_t surfCfg = dcn_rreg(&gDcn, hubp_reg(kOffSurfConfig, hubp));
+	const uint32_t tileCfg = dcn_rreg(&gDcn, hubp_reg(kOffTilingConfig, hubp));
+	const uint32_t surfCtl = dcn_rreg(&gDcn, hubp_reg(kOffSurfControl, hubp));
 
 	geomOut->w = vpDim & 0xFFFFu;
 	geomOut->h = (vpDim >> 16) & 0xFFFFu;
@@ -87,16 +95,20 @@ void scan_read_geom(ScanGeom *geomOut) {
 	geomOut->dcc = (surfCtl & dccMask) != 0u;
 }
 
+void scan_read_geom(ScanGeom *geomOut) {
+	scan_read_geom_pipe(gScan.hubp, geomOut);
+}
+
 // Read-only latch poll called under gScan.lock (never acks IRQs).
 static bool scan_poll_locked(bool byIrq) {
 	uint32_t hwFrame = 0u;
-	const uint64_t extFrame = (dcn41_otg_get_frame_count(&gDcn.d, 0u, &hwFrame) == DCN41_OK)
+	const uint64_t extFrame = (dcn41_otg_get_frame_count(&gDcn.d, gScan.otg, &hwFrame) == DCN41_OK)
 	                              ? rdna4scan::fc_extend(gScan.fc, hwFrame)
 	                              : gScan.fc.v;
 	if (!gScan.tbl.pendActive) {
 		return false;
 	}
-	const uint32_t flipCtl = dcn_rreg(&gDcn, hubp_reg(kOffFlipControl, 0u));
+	const uint32_t flipCtl = dcn_rreg(&gDcn, hubp_reg(kOffFlipControl, gScan.hubp));
 	if (flipCtl == 0xFFFFFFFFu) {
 		return false;
 	}
@@ -153,7 +165,7 @@ bool scanIrq(const struct dcn41_irq &irq, uint64_t nowNs, int *ar) {
 		         static_cast<unsigned long long>(rdna4scan::kStormWindowNs / 1000000ULL));
 	}
 
-	if (irq.kind == DCN41_IRQ_VUPDATE_NO_LOCK && irq.inst == 0u) {
+	if (irq.kind == DCN41_IRQ_VUPDATE_NO_LOCK && irq.inst == gScan.otg) {
 		gScan.vupdates += 1ULL;
 		if (!gScan.restoring && !scan_poll_locked(true)) {
 			rdna4scan::note_vupdate_no_latch(gScan.tbl);
@@ -164,7 +176,8 @@ bool scanIrq(const struct dcn41_irq &irq, uint64_t nowNs, int *ar) {
 	return true;
 }
 
-static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, uint64_t *out) {
+static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, uint64_t *out,
+                             uint32_t expectOwnerSessionId = 0u) {
 	using namespace rdna4scan;
 	IOLock *mtx = gScan.lock;
 	if (mtx == nullptr) {
@@ -183,6 +196,16 @@ static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, ui
 		}
 		return 0u;
 	}
+	if (gScan.acquired && !scan_session_authorized(gScan.ownerSessionId, expectOwnerSessionId)) {
+		IOLockUnlock(mtx);
+		if (out) {
+			out[0] = 0ULL;
+			out[1] = 0ULL;
+		}
+		return kNotPermitted;
+	}
+	const uint32_t otgIdx = gScan.otg;
+	const uint32_t hubpIdx = gScan.hubp;
 	if (gScan.restoring) {
 		for (uint32_t waitMs = 0u; waitMs < 2000u && gScan.restoring; ++waitMs) {
 			IOLockUnlock(mtx);
@@ -191,8 +214,8 @@ static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, ui
 		}
 		uint64_t curMc = 0ULL;
 		const bool ok = !gScan.restoring && !gScan.restoreFailed && gDcn.armed &&
-		                (dcn41_hubp_require_linear(&gDcn.d, 0u) == DCN41_OK) &&
-		                (dcn41_hubp_read_primary_addr(&gDcn.d, 0u, &curMc) == DCN41_OK) &&
+		                (dcn41_hubp_require_linear(&gDcn.d, hubpIdx) == DCN41_OK) &&
+		                (dcn41_hubp_read_primary_addr(&gDcn.d, hubpIdx, &curMc) == DCN41_OK) &&
 		                (curMc == gScan.consoleMc);
 		IOLockUnlock(mtx);
 		if (out) {
@@ -203,12 +226,12 @@ static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, ui
 	}
 
 	uint64_t livePrimary = 0ULL;
-	const bool primaryReadable = gDcn.armed && (dcn41_hubp_read_primary_addr(&gDcn.d, 0u, &livePrimary) == DCN41_OK);
+	const bool primaryReadable = gDcn.armed && (dcn41_hubp_read_primary_addr(&gDcn.d, hubpIdx, &livePrimary) == DCN41_OK);
 	const bool mustRestore = gScan.acquired || (force && gScan.haveConsole && primaryReadable && livePrimary != gScan.consoleMc);
 	if (!mustRestore) {
 		const bool alreadyClean = !gScan.haveConsole ||
 		                          (primaryReadable && livePrimary == gScan.consoleMc &&
-		                           dcn41_hubp_require_linear(&gDcn.d, 0u) == DCN41_OK);
+		                           dcn41_hubp_require_linear(&gDcn.d, hubpIdx) == DCN41_OK);
 		if (gScan.haveConsole && primaryReadable) {
 			gScan.restoreFailed = !alreadyClean;
 		}
@@ -236,9 +259,9 @@ static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, ui
 	RestoreAct step = restore_next(sm, false, 0ULL, 0ULL, true);
 	while (step != kActDone) {
 		if (step == kActProgram) {
-			if (dcn41_hubp_require_linear(&gDcn.d, 0u) != DCN41_OK) break;
+			if (dcn41_hubp_require_linear(&gDcn.d, hubpIdx) != DCN41_OK) break;
 			gDcn.tag = "scanback";
-			const int flipRc = dcn41_hubp_program_flip(&gDcn.d, 0u, savedConsoleMc, 0u, false, false);
+			const int flipRc = dcn41_hubp_program_flip(&gDcn.d, hubpIdx, savedConsoleMc, 0u, false, false);
 			if (flipRc != DCN41_OK) {
 				RDNA4LOG("rdna4scan: restore attempt %u flip to %#llx failed rc=%d",
 				         sm.attempts, static_cast<unsigned long long>(savedConsoleMc), flipRc);
@@ -262,26 +285,26 @@ static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, ui
 		bool hwPend = true;
 		uint64_t hwEarly = 0ULL;
 		uint64_t hwPrimary = 0ULL;
-		const bool readOk = (dcn41_hubp_is_flip_pending(&gDcn.d, 0u, &hwPend, &hwEarly) == DCN41_OK) &&
-		                    (dcn41_hubp_read_primary_addr(&gDcn.d, 0u, &hwPrimary) == DCN41_OK);
+		const bool readOk = (dcn41_hubp_is_flip_pending(&gDcn.d, hubpIdx, &hwPend, &hwEarly) == DCN41_OK) &&
+		                    (dcn41_hubp_read_primary_addr(&gDcn.d, hubpIdx, &hwPrimary) == DCN41_OK);
 		step = restore_next(sm, readOk, hwPrimary, hwEarly, hwPend);
 	}
 
 	bool finalPend = true;
 	uint64_t finalEarly = 0ULL;
 	uint64_t finalPrimary = 0ULL;
-	const bool finalRead = (dcn41_hubp_is_flip_pending(&gDcn.d, 0u, &finalPend, &finalEarly) == DCN41_OK) &&
-	                       (dcn41_hubp_read_primary_addr(&gDcn.d, 0u, &finalPrimary) == DCN41_OK);
+	const bool finalRead = (dcn41_hubp_is_flip_pending(&gDcn.d, hubpIdx, &finalPend, &finalEarly) == DCN41_OK) &&
+	                       (dcn41_hubp_read_primary_addr(&gDcn.d, hubpIdx, &finalPrimary) == DCN41_OK);
 	if (fams2Failed) {
 		__atomic_store_n(&gScanFams2FaultPending, 1u, __ATOMIC_RELEASE);
 	}
 	const bool verified = !fams2Failed && finalRead &&
 	                      restore_verified(finalPrimary, finalEarly, finalPend, savedConsoleMc) &&
-	                      (dcn41_hubp_require_linear(&gDcn.d, 0u) == DCN41_OK);
+	                      (dcn41_hubp_require_linear(&gDcn.d, hubpIdx) == DCN41_OK);
 
-	if (gDcn.srcEnabled && gDcn.srcKind == static_cast<uint8_t>(DCN41_IRQ_VUPDATE_NO_LOCK) && gDcn.srcInst == 0u) {
+	if (gDcn.srcEnabled && gDcn.srcKind == static_cast<uint8_t>(DCN41_IRQ_VUPDATE_NO_LOCK) && gDcn.srcInst == otgIdx) {
 		const bool fbStillNeedsIrq = __atomic_load_n(&gDcn.primaryVblEnabled, __ATOMIC_ACQUIRE) &&
-		                             (gDcn.primaryVblOtg == 0u);
+		                             (gDcn.primaryVblOtg == otgIdx);
 		if (!fbStillNeedsIrq) {
 			struct dcn41_irq disableSrc { gDcn.srcKind, gDcn.srcInst };
 			gDcn.tag = "scanirqoff";
@@ -292,6 +315,7 @@ static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, ui
 
 	table_init(gScan.tbl, savedConsoleMc, gScan.consoleBytes);
 	gScan.acquired = false;
+	gScan.ownerSessionId = 0u;
 	gScan.modeChangeRelease = false;
 	gScan.wantRestore = false;
 	gScan.wantWhy = nullptr;
@@ -303,9 +327,9 @@ static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, ui
 	__atomic_store_n(&gScan.active, 0u, __ATOMIC_RELEASE);
 	gScan.restoring = false;
 
-	RDNA4LOG("rdna4scan: restore (%s) console=%#llx primary=%#llx earliest=%#llx pend=%d -> %s (attempts=%u, %llu us) "
+	RDNA4LOG("rdna4scan: restore (%s) otg=%u hubp=%u console=%#llx primary=%#llx earliest=%#llx pend=%d -> %s (attempts=%u, %llu us) "
 	         "session=[presents=%llu latched=%llu replaced=%llu repeats=%llu]",
-	         why ? why : "?", static_cast<unsigned long long>(savedConsoleMc),
+	         why ? why : "?", otgIdx, hubpIdx, static_cast<unsigned long long>(savedConsoleMc),
 	         static_cast<unsigned long long>(finalPrimary), static_cast<unsigned long long>(finalEarly),
 	         finalPend ? 1 : 0, verified ? "VERIFIED" : "UNVERIFIED", sm.attempts,
 	         static_cast<unsigned long long>((now_ns() - startNs) / 1000ULL),
@@ -583,11 +607,20 @@ uint32_t scanQuery(struct rdna4n_scan_query *o) {
 	bzero(o, sizeof(*o));
 
 	const int activePipe = lit_otg();
+	const uint32_t queryOtg = (activePipe >= 0 && activePipe < static_cast<int>(DCN41_NUM_PIPES))
+	                              ? static_cast<uint32_t>(activePipe)
+	                              : 0xFFFFFFFFu;
+	const uint32_t queryHubp = (queryOtg < DCN41_NUM_PIPES)
+	                               ? (gScan.acquired && gScan.otg == queryOtg ? gScan.hubp
+	                                                                           : resolve_hubp_for_otg(queryOtg))
+	                               : 0xFFFFFFFFu;
 	ScanGeom geom {};
-	scan_read_geom(&geom);
+	if (queryHubp < DCN41_NUM_PIPES) {
+		scan_read_geom_pipe(queryHubp, &geom);
+	}
 
 	uint32_t qFlags = 0u;
-	if (activePipe >= 0) {
+	if (queryOtg < DCN41_NUM_PIPES) {
 		qFlags |= RDNA4N_SCANQ_LIT;
 	}
 	if (amdgpu::native_s1b_state().gate == rdna4native::kGateOn) {
@@ -596,13 +629,14 @@ uint32_t scanQuery(struct rdna4n_scan_query *o) {
 	if (gScan.acquired) {
 		qFlags |= RDNA4N_SCANQ_ACQUIRED;
 	}
-	if (activePipe == 0 && geom_check(geom.w, geom.h, geom.pitchPx, geom.fmt, geom.sw, geom.dcc) == kGeomOk) {
+	if (queryOtg < DCN41_NUM_PIPES && queryHubp < DCN41_NUM_PIPES &&
+	    geom_check(geom.w, geom.h, geom.pitchPx, geom.fmt, geom.sw, geom.dcc) == kGeomOk) {
 		qFlags |= RDNA4N_SCANQ_GEOM_OK;
 	}
 
 	struct dcn41_otg_timing rawTiming {};
 	struct dcn41_timing_decoded decTiming {};
-	if (activePipe >= 0 && dcn41_otg_read_timing(&gDcn.d, static_cast<uint32_t>(activePipe), &rawTiming) == DCN41_OK) {
+	if (queryOtg < DCN41_NUM_PIPES && dcn41_otg_read_timing(&gDcn.d, queryOtg, &rawTiming) == DCN41_OK) {
 		dcn41_otg_timing_decode(&rawTiming, &decTiming);
 		o->h_active = decTiming.h_active;
 		o->v_active = decTiming.v_active;
@@ -611,9 +645,9 @@ uint32_t scanQuery(struct rdna4n_scan_query *o) {
 	}
 
 	uint64_t pixClkHz = 0ULL;
-	if (activePipe >= 0 && rdna4lr_dp_clock(&gLr, static_cast<uint32_t>(activePipe), &pixClkHz)) {
+	if (queryOtg < DCN41_NUM_PIPES && rdna4lr_dp_clock(&gLr, queryOtg, &pixClkHz)) {
 		qFlags |= RDNA4N_SCANQ_DTO_VALID;
-	} else if (activePipe >= 0) {
+	} else if (queryOtg < DCN41_NUM_PIPES) {
 		uint32_t ha = 0u, va = 0u, ht = 0u, vt = 0u, hf = 0u, hs = 0u, vf = 0u, vs = 0u;
 		uint64_t fallbackClk = 0ULL;
 		if (liveRaster(&ha, &va, &ht, &vt, &hf, &hs, &vf, &vs, &fallbackClk) != 0u) {
@@ -621,8 +655,8 @@ uint32_t scanQuery(struct rdna4n_scan_query *o) {
 		}
 	}
 
-	if (activePipe >= 0 &&
-	    !rdna4lr_raster_matches(&gLr, static_cast<uint32_t>(activePipe),
+	if (queryOtg < DCN41_NUM_PIPES &&
+	    !rdna4lr_raster_matches(&gLr, queryOtg,
 	                            decTiming.h_active, decTiming.v_active,
 	                            decTiming.h_total, decTiming.v_total)) {
 		IOLockUnlock(mtx);
@@ -640,19 +674,22 @@ uint32_t scanQuery(struct rdna4n_scan_query *o) {
 	o->pitch_px = geom.pitchPx;
 	o->hubp_format = geom.fmt;
 	o->sw_mode = geom.sw;
-	o->otg = (activePipe >= 0) ? static_cast<uint32_t>(activePipe) : 0xFFFFFFFFu;
+	o->otg = queryOtg;
 	o->dcc_en = geom.dcc ? 1u : 0u;
 	o->flags = qFlags;
 
 	uint32_t rawFc = 0u;
-	const bool fcOk = (dcn41_otg_get_frame_count(&gDcn.d, 0u, &rawFc) == DCN41_OK);
+	const bool fcOk = (queryOtg < DCN41_NUM_PIPES) &&
+	                  (dcn41_otg_get_frame_count(&gDcn.d, queryOtg, &rawFc) == DCN41_OK);
 	o->frame_count = gScan.acquired ? (fcOk ? fc_extend(gScan.fc, rawFc) : gScan.fc.v) : static_cast<uint64_t>(rawFc);
 
 	uint64_t primaryMc = 0ULL;
 	uint64_t earliestMc = 0ULL;
 	bool flipPend = false;
-	(void)dcn41_hubp_read_primary_addr(&gDcn.d, 0u, &primaryMc);
-	(void)dcn41_hubp_is_flip_pending(&gDcn.d, 0u, &flipPend, &earliestMc);
+	if (queryHubp < DCN41_NUM_PIPES) {
+		(void)dcn41_hubp_read_primary_addr(&gDcn.d, queryHubp, &primaryMc);
+		(void)dcn41_hubp_is_flip_pending(&gDcn.d, queryHubp, &flipPend, &earliestMc);
+	}
 
 	o->console_mc = gScan.haveConsole ? gScan.consoleMc : primaryMc;
 	o->plane_mc = primaryMc;
@@ -665,7 +702,7 @@ uint32_t scanQuery(struct rdna4n_scan_query *o) {
 	return kOk;
 }
 
-uint32_t scanAcquire(uint64_t replyOut[2], uint32_t /*sessionId*/) {
+uint32_t scanAcquire(uint64_t replyOut[2], uint32_t sessionId) {
 	using namespace rdna4scan;
 	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
 	if (!txn.ok) {
@@ -682,6 +719,7 @@ uint32_t scanAcquire(uint64_t replyOut[2], uint32_t /*sessionId*/) {
 
 	uint32_t rc = kOk;
 	bool enabledIrqHere = false;
+	uint32_t armedOtg = 0u;
 	do {
 		if (gScan.acquired || gScan.restoring) {
 			rc = kBusy;
@@ -693,25 +731,32 @@ uint32_t scanAcquire(uint64_t replyOut[2], uint32_t /*sessionId*/) {
 			break;
 		}
 		const int activePipe = lit_otg();
-		if (activePipe != 0) {
-			RDNA4LOG("rdna4scan: acquire refused: active pipe is %d (expected OTG0)", activePipe);
+		if (activePipe < 0 || activePipe >= static_cast<int>(DCN41_NUM_PIPES)) {
+			RDNA4LOG("rdna4scan: acquire refused: no active lit OTG (activePipe=%d)", activePipe);
 			rc = kNotReady;
 			break;
 		}
-		gScan.otg = 0u;
+		const uint32_t otgIdx = static_cast<uint32_t>(activePipe);
+		const uint32_t hubpIdx = resolve_hubp_for_otg(otgIdx);
+		if (hubpIdx >= DCN41_NUM_PIPES) {
+			RDNA4LOG("rdna4scan: acquire refused: OTG%u has no connected HUBP", otgIdx);
+			rc = kNotReady;
+			break;
+		}
+		armedOtg = otgIdx;
 
 		ScanGeom geom {};
-		scan_read_geom(&geom);
+		scan_read_geom_pipe(hubpIdx, &geom);
 		const uint32_t geomErr = geom_check(geom.w, geom.h, geom.pitchPx, geom.fmt, geom.sw, geom.dcc);
 		if (geomErr != kGeomOk) {
-			RDNA4LOG("rdna4scan: acquire refused: plane %ux%u pitch=%u fmt=%u sw=%u dcc=%d err=%u",
-			         geom.w, geom.h, geom.pitchPx, geom.fmt, geom.sw, geom.dcc ? 1 : 0, geomErr);
+			RDNA4LOG("rdna4scan: acquire refused: OTG%u/HUBP%u plane %ux%u pitch=%u fmt=%u sw=%u dcc=%d err=%u",
+			         otgIdx, hubpIdx, geom.w, geom.h, geom.pitchPx, geom.fmt, geom.sw, geom.dcc ? 1 : 0, geomErr);
 			rc = kUnsupported;
 			break;
 		}
 
 		ConsoleExactProps exact {};
-		read_console_exact(&exact);
+		read_console_exact(hubpIdx, &exact);
 		if (!restore_exact(exact.vmid, exact.tmz, exact.flipType, exact.vpStart)) {
 			RDNA4LOG("rdna4scan: acquire refused: non-zero restore props vmid=%u tmz=%d flipType=%u vpStart=%#x",
 			         exact.vmid, exact.tmz ? 1 : 0, exact.flipType, exact.vpStart);
@@ -726,9 +771,9 @@ uint32_t scanAcquire(uint64_t replyOut[2], uint32_t /*sessionId*/) {
 		}
 
 		uint64_t primaryMc = 0ULL;
-		if (dcn41_hubp_read_primary_addr(&gDcn.d, 0u, &primaryMc) != DCN41_OK || primaryMc == 0ULL) {
-			RDNA4LOG("rdna4scan: acquire refused: primary address unreadable (%#llx)",
-			         static_cast<unsigned long long>(primaryMc));
+		if (dcn41_hubp_read_primary_addr(&gDcn.d, hubpIdx, &primaryMc) != DCN41_OK || primaryMc == 0ULL) {
+			RDNA4LOG("rdna4scan: acquire refused: HUBP%u primary address unreadable (%#llx)",
+			         hubpIdx, static_cast<unsigned long long>(primaryMc));
 			rc = kNotReady;
 			break;
 		}
@@ -738,28 +783,28 @@ uint32_t scanAcquire(uint64_t replyOut[2], uint32_t /*sessionId*/) {
 			rc = kNotReady;
 			break;
 		}
-		if (gScan.haveConsole && primaryMc != gScan.consoleMc) {
+		if (gScan.haveConsole && gScan.otg == otgIdx && gScan.hubp == hubpIdx && primaryMc != gScan.consoleMc) {
 			RDNA4LOG("rdna4scan: acquire refused: plane=%#llx differs from recorded console=%#llx",
 			         static_cast<unsigned long long>(primaryMc), static_cast<unsigned long long>(gScan.consoleMc));
 			rc = kBusy;
 			break;
 		}
 
-		gDcn.d.hubp_request_addr[0] = primaryMc;
-		gDcn.d.hubp_request_valid[0] = 1;
+		gDcn.d.hubp_request_addr[hubpIdx] = primaryMc;
+		gDcn.d.hubp_request_valid[hubpIdx] = 1;
 		bool hwPend = true;
 		uint64_t hwEarly = 0ULL;
-		if (dcn41_hubp_is_flip_pending(&gDcn.d, 0u, &hwPend, &hwEarly) != DCN41_OK || hwPend || hwEarly != primaryMc) {
-			RDNA4LOG("rdna4scan: acquire refused: plane busy pend=%d earliest=%#llx primary=%#llx",
-			         hwPend ? 1 : 0, static_cast<unsigned long long>(hwEarly), static_cast<unsigned long long>(primaryMc));
+		if (dcn41_hubp_is_flip_pending(&gDcn.d, hubpIdx, &hwPend, &hwEarly) != DCN41_OK || hwPend || hwEarly != primaryMc) {
+			RDNA4LOG("rdna4scan: acquire refused: HUBP%u plane busy pend=%d earliest=%#llx primary=%#llx",
+			         hubpIdx, hwPend ? 1 : 0, static_cast<unsigned long long>(hwEarly), static_cast<unsigned long long>(primaryMc));
 			rc = kBusy;
 			break;
 		}
 
-		struct dcn41_irq vupdIrq { static_cast<uint8_t>(DCN41_IRQ_VUPDATE_NO_LOCK), 0u };
+		struct dcn41_irq vupdIrq { static_cast<uint8_t>(DCN41_IRQ_VUPDATE_NO_LOCK), static_cast<uint8_t>(otgIdx) };
 		gDcn.tag = "scanirq";
 		if (dcn41_irq_set(&gDcn.d, vupdIrq, true) != DCN41_OK) {
-			RDNA4LOG("rdna4scan: acquire refused: failed to arm OTG0 VUPDATE_NO_LOCK");
+			RDNA4LOG("rdna4scan: acquire refused: failed to arm OTG%u VUPDATE_NO_LOCK", otgIdx);
 			rc = kNotReady;
 			break;
 		}
@@ -774,6 +819,9 @@ uint32_t scanAcquire(uint64_t replyOut[2], uint32_t /*sessionId*/) {
 		gDcn.lastEntryNs = 0ULL;
 		gDcn.logBudget = kDceLogBudget;
 
+		gScan.otg = otgIdx;
+		gScan.hubp = hubpIdx;
+		gScan.ownerSessionId = sessionId;
 		gScan.haveConsole = true;
 		gScan.consoleMc = primaryMc;
 		gScan.consoleBytes = static_cast<uint64_t>(geom.pitchPx) * 4ULL * geom.h;
@@ -799,7 +847,7 @@ uint32_t scanAcquire(uint64_t replyOut[2], uint32_t /*sessionId*/) {
 		gScan.wantWhy = nullptr;
 
 		uint32_t rawFc = 0u;
-		if (dcn41_otg_get_frame_count(&gDcn.d, 0u, &rawFc) == DCN41_OK) {
+		if (dcn41_otg_get_frame_count(&gDcn.d, otgIdx, &rawFc) == DCN41_OK) {
 			(void)fc_extend(gScan.fc, rawFc);
 		}
 		gScan.lastActivityNs = now_ns();
@@ -819,6 +867,7 @@ uint32_t scanAcquire(uint64_t replyOut[2], uint32_t /*sessionId*/) {
 			__atomic_fetch_sub(&gScan.watchdogAlive, 1u, __ATOMIC_ACQ_REL);
 			RDNA4LOG("rdna4scan: acquire refused: watchdog spawn failed kr=%#x", kr);
 			gScan.acquired = false;
+			gScan.ownerSessionId = 0u;
 			__atomic_store_n(&gScan.active, 0u, __ATOMIC_RELEASE);
 			rc = kNotReady;
 			break;
@@ -828,8 +877,8 @@ uint32_t scanAcquire(uint64_t replyOut[2], uint32_t /*sessionId*/) {
 
 		replyOut[0] = primaryMc;
 		replyOut[1] = gScan.fc.v;
-		RDNA4LOG("rdna4scan: acquired gen=%u plane=%ux%u pitch=%u fmt=%u console=%#llx (%llu B) win=[%#llx,%#llx) fc=%llu",
-		         gScan.gen, geom.w, geom.h, geom.pitchPx, geom.fmt,
+		RDNA4LOG("rdna4scan: acquired gen=%u otg=%u hubp=%u sess=%u plane=%ux%u pitch=%u fmt=%u console=%#llx (%llu B) win=[%#llx,%#llx) fc=%llu",
+		         gScan.gen, otgIdx, hubpIdx, sessionId, geom.w, geom.h, geom.pitchPx, geom.fmt,
 		         static_cast<unsigned long long>(primaryMc),
 		         static_cast<unsigned long long>(gScan.consoleBytes),
 		         static_cast<unsigned long long>(gDcn.d.scanout_lo),
@@ -838,7 +887,7 @@ uint32_t scanAcquire(uint64_t replyOut[2], uint32_t /*sessionId*/) {
 	} while (false);
 
 	if (rc != kOk && enabledIrqHere) {
-		struct dcn41_irq disableSrc { static_cast<uint8_t>(DCN41_IRQ_VUPDATE_NO_LOCK), 0u };
+		struct dcn41_irq disableSrc { static_cast<uint8_t>(DCN41_IRQ_VUPDATE_NO_LOCK), static_cast<uint8_t>(armedOtg) };
 		gDcn.tag = "scanirqoff";
 		(void)dcn41_irq_set(&gDcn.d, disableSrc, false);
 		gDcn.srcEnabled = false;
@@ -857,7 +906,8 @@ uint32_t scanRegister(bool boVis,
                       uint32_t height,
                       uint32_t format,
                       uint64_t out[2],
-                      bool boDcc) {
+                      bool boDcc,
+                      uint32_t sessionId) {
 	using namespace rdna4scan;
 	IOLock *mtx = gScan.lock;
 	if (mtx == nullptr) {
@@ -869,6 +919,10 @@ uint32_t scanRegister(bool boVis,
 	do {
 		if (!gScan.acquired || gScan.restoring || gScan.wantRestore) {
 			rc = kNotReady;
+			break;
+		}
+		if (!scan_session_authorized(gScan.ownerSessionId, sessionId)) {
+			rc = kNotPermitted;
 			break;
 		}
 		gScan.lastActivityNs = now_ns();
@@ -908,7 +962,7 @@ uint32_t scanRegister(bool boVis,
 	return rc;
 }
 
-uint32_t scanPresent(uint64_t slotIn, uint64_t flags, uint64_t out[3]) {
+uint32_t scanPresent(uint64_t slotIn, uint64_t flags, uint64_t out[3], uint32_t sessionId) {
 	using namespace rdna4scan;
 	rdna4_display_fast_txn fastTxn(false);
 	if (!fastTxn.ok) {
@@ -928,6 +982,11 @@ uint32_t scanPresent(uint64_t slotIn, uint64_t flags, uint64_t out[3]) {
 	do {
 		if (!gScan.acquired) {
 			rc = kNotReady;
+			break;
+		}
+		if (!scan_session_authorized(gScan.ownerSessionId, sessionId)) {
+			gScan.refused += 1ULL;
+			rc = kNotPermitted;
 			break;
 		}
 		if (gScan.restoring || gScan.wantRestore) {
@@ -959,8 +1018,8 @@ uint32_t scanPresent(uint64_t slotIn, uint64_t flags, uint64_t out[3]) {
 		}
 
 		uint64_t plane = 0, early = 0; bool pend = true;
-		const bool planeOk = (dcn41_hubp_read_primary_addr(&gDcn.d, 0u, &plane) == DCN41_OK);
-		const bool earlyOk = (dcn41_hubp_is_flip_pending(&gDcn.d, 0u, &pend, &early) == DCN41_OK);
+		const bool planeOk = (dcn41_hubp_read_primary_addr(&gDcn.d, gScan.hubp, &plane) == DCN41_OK);
+		const bool earlyOk = (dcn41_hubp_is_flip_pending(&gDcn.d, gScan.hubp, &pend, &early) == DCN41_OK);
 		if (!present_target_reusable(gScan.tbl, static_cast<uint32_t>(slotIn), plane, early, planeOk, earlyOk)) {
 			gScan.refused += 1ULL;
 			rc = (planeOk && earlyOk) ? kBusy : kNotReady;
@@ -985,7 +1044,7 @@ uint32_t scanPresent(uint64_t slotIn, uint64_t flags, uint64_t out[3]) {
 
 		const Table saved = gScan.tbl;
 		uint32_t hwFc = 0u;
-		const uint64_t extFc = (dcn41_otg_get_frame_count(&gDcn.d, 0u, &hwFc) == DCN41_OK)
+		const uint64_t extFc = (dcn41_otg_get_frame_count(&gDcn.d, gScan.otg, &hwFc) == DCN41_OK)
 		                           ? fc_extend(gScan.fc, hwFc)
 		                           : gScan.fc.v;
 		const uint64_t nextId = gScan.presentSeq + 1ULL;
@@ -998,7 +1057,7 @@ uint32_t scanPresent(uint64_t slotIn, uint64_t flags, uint64_t out[3]) {
 			break;
 		}
 		gDcn.tag = "scanflip";
-		const int flipRc = dcn41_hubp_program_flip(&gDcn.d, 0u, mcAddr, 0u, false, false);
+		const int flipRc = dcn41_hubp_program_flip(&gDcn.d, gScan.hubp, mcAddr, 0u, false, false);
 		if (flipRc != DCN41_OK) {
 			gScan.tbl = saved;
 			gScan.refused += 1ULL;
@@ -1048,11 +1107,11 @@ uint32_t scanStatus(struct rdna4n_scan_status *o) {
 	uint64_t plane = 0ULL;
 	uint64_t early = 0ULL;
 	bool hwPend = false;
-	const bool earlyOk = (dcn41_hubp_is_flip_pending(&gDcn.d, 0u, &hwPend, &early) == DCN41_OK);
-	const bool planeOk = dcn41_hubp_read_primary_addr(&gDcn.d, 0u, &plane) == DCN41_OK;
+	const bool earlyOk = (dcn41_hubp_is_flip_pending(&gDcn.d, gScan.hubp, &hwPend, &early) == DCN41_OK);
+	const bool planeOk = dcn41_hubp_read_primary_addr(&gDcn.d, gScan.hubp, &plane) == DCN41_OK;
 
 	uint32_t rawFc = 0u;
-	const bool fcOk = (dcn41_otg_get_frame_count(&gDcn.d, 0u, &rawFc) == DCN41_OK);
+	const bool fcOk = (dcn41_otg_get_frame_count(&gDcn.d, gScan.otg, &rawFc) == DCN41_OK);
 
 	auto &rep = *o;
 	const auto &tbl = gScan.tbl;
@@ -1110,7 +1169,7 @@ uint32_t scanStatus(struct rdna4n_scan_status *o) {
 	return kOk;
 }
 
-uint32_t scanRelease(const char *reason, uint64_t replyOut[2]) {
+uint32_t scanRelease(const char *reason, uint64_t replyOut[2], uint32_t sessionId) {
 	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
 	if (!txn.ok) {
 		if (replyOut) {
@@ -1119,7 +1178,7 @@ uint32_t scanRelease(const char *reason, uint64_t replyOut[2]) {
 		}
 		return rdna4scan::kBusy;
 	}
-	const uint32_t rc = scan_restore(reason, false, 0u, replyOut);
+	const uint32_t rc = scan_restore(reason, false, 0u, replyOut, sessionId);
 	txn.release();
 	clear_pending_fams2_fault();
 	return rc;
@@ -1191,7 +1250,7 @@ uint32_t scanBoGone(uint32_t pinMask, uint32_t pinGen, bool alwaysFull, uint64_t
 		uint64_t earliestMc = 0ULL;
 		bool hwPend = false;
 		const bool earliestOk = !gScan.restoring &&
-		                        (dcn41_hubp_is_flip_pending(&gDcn.d, 0u, &hwPend, &earliestMc) == DCN41_OK);
+		                        (dcn41_hubp_is_flip_pending(&gDcn.d, gScan.hubp, &hwPend, &earliestMc) == DCN41_OK);
 		const bool forceFull = alwaysFull || gScan.restoring ||
 		                       (!alwaysFull && pinMask != 0u && scan_subvp_phantom_busy_with(pinMask));
 		const UnpinPlan plan = unpin_plan(gScan.tbl, static_cast<uint8_t>(pinMask), forceFull, earliestMc, earliestOk);

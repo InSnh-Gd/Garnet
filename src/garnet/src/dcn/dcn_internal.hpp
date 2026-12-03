@@ -106,6 +106,7 @@ struct DcnState {
     // Primary framebuffer HPD / HPD_RX IRQ state.
     bool primaryHpdEnabled { false };
     uint8_t primaryHpdPin { 0u };
+    uint32_t primaryHpdMask { 0u }; // bitmask of armed HPD pins (bits 0..3)
     bool hpdAckRecoveryNeeded { false };
     rdna4hpd::HpdStormGuard primaryHpdStorm {};
 
@@ -169,6 +170,8 @@ struct ScanState {
     uint32_t pitchPx { 0u };
     uint32_t fmt { 0u };
     uint32_t otg { 0u };
+    uint32_t hubp { 0u };
+    uint32_t ownerSessionId { 0u };
     uint32_t gen { 0u };
     rdna4scan::Table tbl {};
     rdna4scan::FcExt fc {};

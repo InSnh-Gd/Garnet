@@ -692,6 +692,39 @@ void test_dpms_hpd_s3_state_machine_and_isolation() {
 		}
 		expect(reasons.size() == 15u, "all 15 Reason names are distinct");
 	}
+
+	// 6. K-P1-8: Live primary timing normalization + nubOk=false fail-closed state transition.
+	{
+		const auto hdmi4k = normalize_primary_live_timing(
+		    /*isDp=*/false, 3840u, 2160u, 4400u, 2250u, 594000000ULL, 8u);
+		expect(hdmi4k.fromHardware && !hdmi4k.isDp &&
+		       hdmi4k.width == 3840u && hdmi4k.height == 2160u &&
+		       hdmi4k.hTotal == 4400u && hdmi4k.vTotal == 2250u &&
+		       hdmi4k.pixelClockKhz == 594000u && hdmi4k.bpc == 8u,
+		       "K-P1-8: 4K60 HDMI-primary live timing populates reqs[0] accurately");
+
+		const auto uwDp = normalize_primary_live_timing(
+		    /*isDp=*/true, 3440u, 1440u, 3600u, 1481u, 319750000ULL, 10u);
+		expect(uwDp.fromHardware && uwDp.isDp &&
+		       uwDp.width == 3440u && uwDp.height == 1440u &&
+		       uwDp.pixelClockKhz == 319750u && uwDp.bpc == 10u,
+		       "K-P1-8: ultrawide 3440x1440 10-bpc DP-primary live timing preserved");
+
+		const auto fallback = normalize_primary_live_timing(true, 0u, 0u, 0u, 0u, 0ULL, 0u);
+		expect(!fallback.fromHardware && fallback.width == 1920u && fallback.height == 1080u &&
+		       fallback.pixelClockKhz == 148500u && fallback.bpc == 8u,
+		       "K-P1-8: unreadable primary OTG falls back safely to 1080p60");
+
+		DualDisplayStateMachine sm {};
+		sm.init(true);
+		HdmiNegotiatedMode okMode {};
+		okMode.ok = true;
+		okMode.reason = Reason::Ok;
+		SecondaryRoute rt {};
+		sm.complete_probe(rt, okMode, /*hwBringupOk=*/true, /*nubOk=*/false, Reason::NubPublishFailed);
+		expect(sm.state == DualDisplayState::Faulted && sm.reason == Reason::NubPublishFailed,
+		       "K-P1-8: hwBringupOk=true with nubOk=false never falsely reports Active");
+	}
 }
 
 } // namespace

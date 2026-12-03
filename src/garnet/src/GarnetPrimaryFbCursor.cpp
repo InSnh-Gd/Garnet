@@ -81,26 +81,42 @@ void AMDGarnetPrimaryFramebuffer::programCursorHardwareLocked() {
 
     rdna4_display_fast_txn txn(false, getRegistryEntryID());
     if (txn.ok) {
-        const uint32_t ctrl = rdna4cursor::cursor_control_word(fCursorVisible, fCursorW ? fCursorW : 64u);
-        const uint32_t sizeW = fCursorW ? (fCursorW - 1u) : 63u;
-        const uint32_t sizeH = fCursorH ? (fCursorH - 1u) : 63u;
-        const uint32_t px = fCursorX >= 0 ? static_cast<uint32_t>(fCursorX) : 0u;
-        const uint32_t py = fCursorY >= 0 ? static_cast<uint32_t>(fCursorY) : 0u;
-        const uint32_t hx = fCursorX < 0 ? static_cast<uint32_t>(-fCursorX) : fCursorHotX;
-        const uint32_t hy = fCursorY < 0 ? static_cast<uint32_t>(-fCursorY) : fCursorHotY;
+        struct CursorMmioCtx {
+            GarnetDriver *drv;
+            uint32_t      seg2;
+        } mmioCtx { drv, dmuSeg2 };
 
-        drv->mmioWrite32(dmuSeg2 + rdna4cursor::hubp_reg(pipe, rdna4cursor::kSeg2HubpCursorAddr),
-                         static_cast<uint32_t>(fCursorVram.gpu_va & 0xFFFFFFFFull));
-        drv->mmioWrite32(dmuSeg2 + rdna4cursor::hubp_reg(pipe, rdna4cursor::kSeg2HubpCursorAddrHigh),
-                         static_cast<uint32_t>(fCursorVram.gpu_va >> 32));
-        drv->mmioWrite32(dmuSeg2 + rdna4cursor::hubp_reg(pipe, rdna4cursor::kSeg2HubpCursorSize),
-                         (sizeW << 16) | sizeH);
-        drv->mmioWrite32(dmuSeg2 + rdna4cursor::hubp_reg(pipe, rdna4cursor::kSeg2HubpCursorPosition),
-                         (px << 16) | py);
-        drv->mmioWrite32(dmuSeg2 + rdna4cursor::hubp_reg(pipe, rdna4cursor::kSeg2HubpCursorHotSpot),
-                         (hx << 16) | hy);
-        drv->mmioWrite32(dmuSeg2 + rdna4cursor::hubp_reg(pipe, rdna4cursor::kSeg2HubpCursorControl),
-                         ctrl);
+        rdna4cursor::CursorHw hw {};
+        hw.cookie = &mmioCtx;
+        hw.rdSeg2 = [](void *c, uint32_t seg2Off) -> uint32_t {
+            const auto *ctx = static_cast<const CursorMmioCtx *>(c);
+            return (ctx && ctx->drv) ? ctx->drv->mmioRead32(ctx->seg2 + seg2Off) : 0xFFFFFFFFu;
+        };
+        hw.wrSeg2 = [](void *c, uint32_t seg2Off, uint32_t val) -> bool {
+            const auto *ctx = static_cast<const CursorMmioCtx *>(c);
+            if (!ctx || !ctx->drv) return false;
+            ctx->drv->mmioWrite32(ctx->seg2 + seg2Off, val);
+            return true;
+        };
+
+        rdna4edidmodes::DetailedTiming curTiming {};
+        const uint32_t pixClkKhz = rdna4fbprimary::modeForId(fModes, fCurrentMode, &curTiming)
+                                       ? static_cast<uint32_t>((curTiming.pixelClockHz + 500ull) / 1000ull)
+                                       : 0u;
+
+        rdna4cursor::CursorPlaneConfig cfg {};
+        cfg.pipe      = pipe;
+        cfg.mcAddr    = fCursorVram.gpu_va;
+        cfg.width     = fCursorW ? fCursorW : 64u;
+        cfg.height    = fCursorH ? fCursorH : 64u;
+        cfg.x         = fCursorX;
+        cfg.y         = fCursorY;
+        cfg.hotX      = fCursorHotX;
+        cfg.hotY      = fCursorHotY;
+        cfg.pixClkKhz = pixClkKhz;
+        cfg.enabled   = fCursorVisible;
+
+        (void)rdna4cursor::program_cursor_plane(hw, cfg);
     }
     svc->release();
 }

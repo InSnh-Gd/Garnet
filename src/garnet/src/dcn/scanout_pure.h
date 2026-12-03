@@ -124,6 +124,23 @@ constexpr bool lock_order_ok(uint32_t heldRank, uint32_t nextRank) {
     return nextRank > heldRank;
 }
 
+// Resolve primary HUBP index feeding `otg` from ODM<otg>_OPTC_DATA_SOURCE_SELECT.
+// Returns `otg` (1:1 fallback) when register is unprogrammed (0) or unreadable (0xFFFFFFFF);
+// returns 0xFFFFFFFFu when explicitly disconnected (0xF) or out of range.
+constexpr uint32_t resolve_hubp_from_optc_src_sel(uint32_t otg, uint32_t srcSel, uint32_t numPipes = 4u) {
+    if (otg >= numPipes) return 0xFFFFFFFFu;
+    if (srcSel == 0u || srcSel == 0xFFFFFFFFu) return otg;
+    const uint32_t seg0 = (srcSel >> 16) & 0x0Fu;
+    if (seg0 == 0x0Fu || seg0 >= numPipes) return 0xFFFFFFFFu;
+    return seg0;
+}
+
+// Enforce scanout session ownership whenever caller supplies a non-zero sessionId.
+// sessionId == 0u is reserved for internal kernel paths and legacy unwired callers.
+constexpr bool scan_session_authorized(uint32_t ownerSessionId, uint32_t callerSessionId) {
+    return (callerSessionId == 0u) || (ownerSessionId == 0u) || (callerSessionId == ownerSessionId);
+}
+
 constexpr bool idle_expired(uint64_t curNs, uint64_t lastTouchNs) {
     return (curNs >= lastTouchNs) && ((curNs - lastTouchNs) >= kIdleNs);
 }

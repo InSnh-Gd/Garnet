@@ -293,6 +293,49 @@ int main() {
 		expect(!caps.bt2020rgb && caps.eotfMask == 0u, "truncated CTA block fails closed safely");
 	}
 
+	// K-P1-8: Malformed EDID DTDs with zero sync width or sync overflowing blanking are rejected.
+	{
+		uint8_t dtd[18] {};
+		rdna4edidmodes::DetailedTiming out {};
+
+		// Zero hSyncW rejected
+		write_dtd(dtd, 148500u, 1920u, 280u, 88u, 0u, 1080u, 45u, 4u, 5u, true, true);
+		expect(!rdna4edidmodes::parseDtd(dtd, true, out), "K-P1-8: DTD with hSyncW==0 rejected");
+
+		// Zero vSyncW rejected
+		write_dtd(dtd, 148500u, 1920u, 280u, 88u, 44u, 1080u, 45u, 4u, 0u, true, true);
+		expect(!rdna4edidmodes::parseDtd(dtd, true, out), "K-P1-8: DTD with vSyncW==0 rejected");
+
+		// hSyncOff + hSyncW > hBlank rejected
+		write_dtd(dtd, 148500u, 1920u, 280u, 250u, 44u, 1080u, 45u, 4u, 5u, true, true);
+		expect(!rdna4edidmodes::parseDtd(dtd, true, out), "K-P1-8: DTD with hSyncOff+hSyncW > hBlank rejected");
+
+		// vSyncOff + vSyncW > vBlank rejected
+		write_dtd(dtd, 148500u, 1920u, 280u, 88u, 44u, 1080u, 45u, 42u, 5u, true, true);
+		expect(!rdna4edidmodes::parseDtd(dtd, true, out), "K-P1-8: DTD with vSyncOff+vSyncW > vBlank rejected");
+
+		// Exact boundary hSyncOff + hSyncW == hBlank && vSyncOff + vSyncW == vBlank accepted
+		write_dtd(dtd, 148500u, 1920u, 280u, 236u, 44u, 1080u, 45u, 40u, 5u, true, true);
+		expect(rdna4edidmodes::parseDtd(dtd, true, out), "K-P1-8: DTD at exact sync==blank boundary accepted");
+	}
+
+	// K-P1-5: Uncapped build() keeps 4K and ultrawide modes even when boot console is 1024x768.
+	{
+		uint8_t edid[256] {};
+		make_base_edid(edid, 1u);
+		edid[128] = 0x02u; edid[129] = 0x03u; edid[130] = 4u;
+		write_dtd(edid + 132, 533250u, 3840u, 160u, 48u, 32u, 2160u, 62u, 3u, 5u, true, false);
+		write_dtd(edid + 150, 319750u, 3440u, 160u, 48u, 32u, 1440u, 41u, 3u, 10u, true, false);
+		fix_checksum(edid + 128);
+
+		rdna4edidmodes::ModeList uncapped {};
+		(void)rdna4edidmodes::build(edid, 256u, 1024u, 768u, 4096u, uncapped,
+		                            rdna4edidmodes::MaxPixelClockHz, false, false, /*capToFramebuffer=*/false);
+		expect(contains_mode(uncapped, 3840u, 2160u) && contains_mode(uncapped, 3440u, 1440u) &&
+		       contains_mode(uncapped, 2560u, 1440u),
+		       "K-P1-5: capToFramebuffer=false retains 4K, 3440x1440, and 2560x1440 on 1024x768 console");
+	}
+
 	std::printf("edid_modes_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

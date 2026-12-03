@@ -864,7 +864,7 @@ bool ihEntry(uint32_t clientId, uint32_t srcId, uint32_t srcData0) {
             if (rdna4vbl::record_irq(gDcn.primaryVblStorm, tsNs)) {
                 struct dcn41_irq disableEvt { DCN41_IRQ_VUPDATE_NO_LOCK, gDcn.primaryVblOtg };
                 __atomic_store_n(&gDcn.primaryVblEnabled, false, __ATOMIC_RELEASE);
-                if (__atomic_load_n(&gScan.active, __ATOMIC_ACQUIRE) == 0u || disableEvt.inst != 0u) {
+                if (__atomic_load_n(&gScan.active, __ATOMIC_ACQUIRE) == 0u || disableEvt.inst != gScan.otg) {
                     gDcn.tag = "vblstorm";
                     (void)dcn41_irq_set(&gDcn.d, disableEvt, false);
                 }
@@ -878,14 +878,20 @@ bool ihEntry(uint32_t clientId, uint32_t srcId, uint32_t srcData0) {
 
         if ((evt.kind == DCN41_IRQ_HPD || evt.kind == DCN41_IRQ_HPD_RX) &&
             __atomic_load_n(&gDcn.primaryHpdEnabled, __ATOMIC_ACQUIRE) &&
-            evt.inst == gDcn.primaryHpdPin) {
+            evt.inst < DCN41_NUM_HPD &&
+            (evt.inst == gDcn.primaryHpdPin ||
+             ((__atomic_load_n(&gDcn.primaryHpdMask, __ATOMIC_ACQUIRE) & (1u << evt.inst)) != 0u))) {
             if (ackRc == DCN41_OK) {
                 __atomic_store_n(&gDcn.hpdAckRecoveryNeeded, false, __ATOMIC_RELEASE);
             }
             if (rdna4hpd::record_hpd_irq(gDcn.primaryHpdStorm, tsNs)) {
-                struct dcn41_irq offHpd { DCN41_IRQ_HPD, gDcn.primaryHpdPin };
-                struct dcn41_irq offRx { DCN41_IRQ_HPD_RX, gDcn.primaryHpdPin };
-                __atomic_store_n(&gDcn.primaryHpdEnabled, false, __ATOMIC_RELEASE);
+                struct dcn41_irq offHpd { DCN41_IRQ_HPD, evt.inst };
+                struct dcn41_irq offRx { DCN41_IRQ_HPD_RX, evt.inst };
+                const uint32_t nextMask =
+                    __atomic_and_fetch(&gDcn.primaryHpdMask, ~(1u << evt.inst), __ATOMIC_ACQ_REL);
+                if (nextMask == 0u) {
+                    __atomic_store_n(&gDcn.primaryHpdEnabled, false, __ATOMIC_RELEASE);
+                }
                 gDcn.tag = "hpdstorm";
                 (void)dcn41_irq_set(&gDcn.d, offHpd, false);
                 (void)dcn41_irq_set(&gDcn.d, offRx, false);
@@ -1198,7 +1204,7 @@ bool primaryVblIrqSet(GarnetDriver *owner, uint32_t otg, bool enable) {
     }
 
     auto vupdateSharedByPeer = [](uint32_t pipe) -> bool {
-        if (__atomic_load_n(&gScan.active, __ATOMIC_ACQUIRE) != 0u && pipe == 0u) return true;
+        if (__atomic_load_n(&gScan.active, __ATOMIC_ACQUIRE) != 0u && pipe == gScan.otg) return true;
         if (gDcn.srcEnabled && gDcn.srcKind == DCN41_IRQ_VUPDATE_NO_LOCK && gDcn.srcInst == pipe) {
             return true;
         }
@@ -1336,18 +1342,30 @@ void primaryVblRecoverAckIfNeeded(uint32_t otg) {
 
 bool primaryHpdIrqSet(GarnetDriver *owner, uint32_t hpd, bool enable) {
     if (hpd >= DCN41_NUM_HPD) return false;
+    constexpr uint32_t kAllHpdPinMask = (1u << DCN41_NUM_HPD) - 1u;
+    uint32_t allDestMask = 0u;
+    for (uint32_t p = 0u; p < DCN41_NUM_HPD; ++p) {
+        allDestMask |= rdna4hpd::hpd_interrupt_dest_mask(p);
+    }
+
     if (enable) {
         if (!owner || !owner->interruptsArmed()) return false;
         if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) && bind(owner) != 0u) return false;
         if (__atomic_load_n(&gDcn.primaryHpdStorm.tripped, __ATOMIC_ACQUIRE)) return false;
-        if (__atomic_load_n(&gDcn.primaryHpdEnabled, __ATOMIC_ACQUIRE) && gDcn.primaryHpdPin == hpd) {
-            const uint32_t routeMask = rdna4hpd::hpd_interrupt_dest_mask(hpd);
+        if (__atomic_load_n(&gDcn.primaryHpdEnabled, __ATOMIC_ACQUIRE) &&
+            (__atomic_load_n(&gDcn.primaryHpdMask, __ATOMIC_ACQUIRE) == kAllHpdPinMask)) {
             const uint32_t routeVal = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4hpd::kSeg2HpdInterruptDest);
-            if (routeVal != 0xffffffffu && (routeVal & routeMask) == 0u) return true;
+            if (routeVal != 0xffffffffu && (routeVal & allDestMask) == 0u) {
+                gDcn.primaryHpdPin = static_cast<uint8_t>(hpd);
+                return true;
+            }
         }
     } else {
         if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) return false;
-        if (!__atomic_load_n(&gDcn.primaryHpdEnabled, __ATOMIC_ACQUIRE)) return true;
+        if (!__atomic_load_n(&gDcn.primaryHpdEnabled, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&gDcn.primaryHpdMask, __ATOMIC_ACQUIRE) == 0u) {
+            return true;
+        }
     }
 
     for (uint32_t retry = 0u; retry < 25u; ++retry) {
@@ -1358,55 +1376,57 @@ bool primaryHpdIrqSet(GarnetDriver *owner, uint32_t hpd, bool enable) {
         }
 
         if (enable) {
-            if (__atomic_load_n(&gDcn.primaryHpdEnabled, __ATOMIC_ACQUIRE) && gDcn.primaryHpdPin != hpd) {
-                const uint8_t oldPin = gDcn.primaryHpdPin;
-                __atomic_store_n(&gDcn.primaryHpdEnabled, false, __ATOMIC_RELEASE);
-                gDcn.tag = "phpdoff";
-                (void)dcn41_irq_set(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD, oldPin }, false);
-                (void)dcn41_irq_set(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD_RX, oldPin }, false);
-            }
             rdna4hpd::reset_hpd_storm(gDcn.primaryHpdStorm);
-            const uint8_t pin = static_cast<uint8_t>(hpd);
 
-            // Route HPD interrupts to host IH instead of firmware DMCUB before enabling.
+            // K-P1-6: Route ALL 4 HPD pins (0..3) to host IH instead of firmware DMCUB
+            // so hotplug on ports 1..3 (after headless boot or dual-display) delivers IH IRQs.
             const uint32_t destReg = gDcn.seg[2] + rdna4hpd::kSeg2HpdInterruptDest;
-            const uint32_t destMask = rdna4hpd::hpd_interrupt_dest_mask(pin);
             const uint32_t beforeDest = dcn_rreg(&gDcn, destReg);
             uint32_t afterDest = beforeDest;
-            if (beforeDest != 0xffffffffu && (beforeDest & destMask) != 0u) {
+            if (beforeDest != 0xffffffffu && (beforeDest & allDestMask) != 0u) {
                 gDcn.tag = "phpdrt";
-                dcn_wreg(&gDcn, destReg, beforeDest & ~destMask);
+                dcn_wreg(&gDcn, destReg, beforeDest & ~allDestMask);
                 afterDest = dcn_rreg(&gDcn, destReg);
             }
-            const bool routedHost = (afterDest != 0xffffffffu) && ((afterDest & destMask) == 0u);
-            RDNA4LOG("dcn-hpd: HPD%u dest %#010x->%#010x host=%u",
-                     pin, beforeDest, afterDest, routedHost ? 1u : 0u);
+            const bool routedHost = (afterDest != 0xffffffffu) && ((afterDest & allDestMask) == 0u);
+            RDNA4LOG("dcn-hpd: HPD[0..3] dest %#010x->%#010x host=%u primary=%u",
+                     beforeDest, afterDest, routedHost ? 1u : 0u, hpd);
 
-            gDcn.tag = "phpdon";
-            if (dcn41_irq_set(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD, pin }, true) != DCN41_OK) {
-                return false;
+            uint32_t armedMask = 0u;
+            for (uint32_t p = 0u; p < DCN41_NUM_HPD; ++p) {
+                const uint8_t pin = static_cast<uint8_t>(p);
+                gDcn.tag = "phpdon";
+                if (dcn41_irq_set(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD, pin }, true) != DCN41_OK) {
+                    continue;
+                }
+                gDcn.tag = "phpdrx";
+                if (dcn41_irq_set(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD_RX, pin }, true) != DCN41_OK) {
+                    gDcn.tag = "phpdoff";
+                    (void)dcn41_irq_set(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD, pin }, false);
+                    continue;
+                }
+                armedMask |= (1u << p);
             }
-            gDcn.tag = "phpdrx";
-            if (dcn41_irq_set(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD_RX, pin }, true) != DCN41_OK) {
-                gDcn.tag = "phpdoff";
-                (void)dcn41_irq_set(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD, pin }, false);
+            if (armedMask == 0u) {
                 return false;
             }
             __atomic_store_n(&gDcn.hpdAckRecoveryNeeded, false, __ATOMIC_RELEASE);
-            gDcn.primaryHpdPin = pin;
+            gDcn.primaryHpdPin = static_cast<uint8_t>(hpd);
+            __atomic_store_n(&gDcn.primaryHpdMask, armedMask, __ATOMIC_RELEASE);
             __atomic_store_n(&gDcn.primaryHpdEnabled, true, __ATOMIC_RELEASE);
             return true;
         }
 
-        if (__atomic_load_n(&gDcn.primaryHpdEnabled, __ATOMIC_ACQUIRE)) {
-            const uint8_t curPin = gDcn.primaryHpdPin;
+        const uint8_t pin = static_cast<uint8_t>(hpd);
+        const uint32_t nextMask =
+            __atomic_and_fetch(&gDcn.primaryHpdMask, ~(1u << pin), __ATOMIC_ACQ_REL);
+        if (nextMask == 0u) {
             __atomic_store_n(&gDcn.primaryHpdEnabled, false, __ATOMIC_RELEASE);
-            gDcn.tag = "phpdoff";
-            const int rc1 = dcn41_irq_set(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD, curPin }, false);
-            const int rc2 = dcn41_irq_set(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD_RX, curPin }, false);
-            return (rc1 == DCN41_OK) && (rc2 == DCN41_OK);
         }
-        return true;
+        gDcn.tag = "phpdoff";
+        const int rc1 = dcn41_irq_set(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD, pin }, false);
+        const int rc2 = dcn41_irq_set(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD_RX, pin }, false);
+        return (rc1 == DCN41_OK) && (rc2 == DCN41_OK);
     }
 
     RDNA4LOG("dcn-hpd: primaryHpdIrqSet(hpd=%u, en=%u) lease timeout", hpd, enable ? 1u : 0u);
@@ -1437,7 +1457,10 @@ void primaryHpdRecoverAck(uint32_t hpd) {
 
 void primaryHpdShutdown() {
     if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) return;
-    (void)primaryHpdIrqSet(nullptr, gDcn.primaryHpdPin, false);
+    for (uint32_t p = 0u; p < DCN41_NUM_HPD; ++p) {
+        (void)primaryHpdIrqSet(nullptr, p, false);
+    }
+    __atomic_store_n(&gDcn.primaryHpdMask, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gDcn.primaryHpdEnabled, false, __ATOMIC_RELEASE);
 }
 

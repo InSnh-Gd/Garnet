@@ -410,6 +410,84 @@ int main() {
 		       "formatAgdcSeen renders cmd, sizes, and input head");
 	}
 
+	// K-P0-4: Multi-GPU non-console BAR0 safety — NEVER borrow another GPU's PE_state.video size into RDNA 4 BAR0.
+	{
+		const uint64_t rdna4Bar0 = 0x7C00000000ull;
+		const uint64_t rdna4Bar0Sz = 16ull << 30;
+		const uint64_t otherGpuFb = 0x4000000000ull; // Foreign iGPU or non-RDNA4 dGPU EFI console
+		// Other GPU owns a 5K EFI console (5120x2880 -> ~56.25 MiB > 16 MiB vramBase).
+		const BootConsolePlan sec5k = planBootConsole(
+			rdna4Bar0, rdna4Bar0Sz, otherGpuFb, 5120u, 2880u, 5120u * 4u);
+		expect(sec5k.valid && !sec5k.ownsBootConsole,
+		       "K-P0-4: foreign 5K EFI console does not claim boot console ownership on RDNA4");
+		expect_u("K-P0-4: fallback binds BAR0 base", sec5k.consolePhys, rdna4Bar0);
+		expect(sec5k.consoleLen < kNonConsoleWorkspaceBaseBytes && sec5k.consoleLen <= kMaxNonConsoleApertureBytes,
+		       "K-P0-4: fallback aperture strictly < 16 MiB vramBase (never borrows foreign 56.25 MiB len)");
+		expect_u("K-P0-4: fallback keeps safe 1920 width", sec5k.width, 1920u);
+		expect_u("K-P0-4: fallback keeps safe 1080 height", sec5k.height, 1080u);
+
+		// When RDNA4 itself owns a 4K EFI console inside its BAR0, preserve exact geometry and range.
+		const BootConsolePlan own4k = planBootConsole(
+			rdna4Bar0, rdna4Bar0Sz, rdna4Bar0 + 0x100000ull, 3840u, 2160u, 3840u * 4u);
+		expect(own4k.valid && own4k.ownsBootConsole,
+		       "K-P0-4: in-BAR0 4K EFI console retains ownership");
+		expect_u("K-P0-4: own 4K consolePhys preserved", own4k.consolePhys, rdna4Bar0 + 0x100000ull);
+		expect_u("K-P0-4: own 4K width preserved", own4k.width, 3840u);
+		expect_u("K-P0-4: own 4K height preserved", own4k.height, 2160u);
+	}
+
+	// K-P1-5: Uncapped buildModeTable preserves 4K/ultrawide EDID modes on smaller GOP boot console.
+	{
+		uint8_t edid4k[128] {};
+		static constexpr uint8_t kHdr[8] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
+		std::memcpy(edid4k, kHdr, 8);
+		edid4k[18] = 1; edid4k[19] = 4;
+		// DTD #0: 3840x2160@60 (533.25 MHz, hBlank=160, vBlank=62)
+		uint8_t *d0 = edid4k + 54;
+		const uint16_t clk4k = 53325u;
+		d0[0] = static_cast<uint8_t>(clk4k & 0xffu);
+		d0[1] = static_cast<uint8_t>(clk4k >> 8);
+		d0[2] = 3840u & 0xffu; d0[3] = 160u & 0xffu;
+		d0[4] = ((3840u >> 8) << 4) | (160u >> 8);
+		d0[5] = 2160u & 0xffu; d0[6] = 62u & 0xffu;
+		d0[7] = ((2160u >> 8) << 4) | (62u >> 8);
+		d0[8] = 48u; d0[9] = 32u; d0[10] = (3u << 4) | 5u; d0[17] = 0x1au;
+		// DTD #1: 3440x1440@60 (319.75 MHz, hBlank=160, vBlank=41)
+		uint8_t *d1 = edid4k + 72;
+		const uint16_t clkUw = 31975u;
+		d1[0] = static_cast<uint8_t>(clkUw & 0xffu);
+		d1[1] = static_cast<uint8_t>(clkUw >> 8);
+		d1[2] = 3440u & 0xffu; d1[3] = 160u & 0xffu;
+		d1[4] = ((3440u >> 8) << 4) | (160u >> 8);
+		d1[5] = 1440u & 0xffu; d1[6] = 41u & 0xffu;
+		d1[7] = ((1440u >> 8) << 4) | (41u >> 8);
+		d1[8] = 48u; d1[9] = 32u; d1[10] = (3u << 4) | 10u; d1[17] = 0x1au;
+		fix_checksum(edid4k);
+
+		ModeTable uncapped {};
+		buildModeTable(edid4k, sizeof(edid4k), 1024u, 768u, 4096u, &uncapped,
+		               rdna4edidmodes::MaxPixelClockHz, false, false, /*capToFramebuffer=*/false);
+		bool has4k = false, hasUw = false;
+		for (size_t i = 0u; i < uncapped.list.count; ++i) {
+			if (uncapped.list.modes[i].timing.width == 3840u && uncapped.list.modes[i].timing.height == 2160u) has4k = true;
+			if (uncapped.list.modes[i].timing.width == 3440u && uncapped.list.modes[i].timing.height == 1440u) hasUw = true;
+		}
+		expect(has4k && hasUw,
+		       "K-P1-5: uncapped mode table exposes 4K and 3440x1440 EDID modes on 1024x768 GOP console");
+	}
+
+	// K-P1-7: DML2.1 HDMI-primary lanes, ultrawide 3440x1440 32-px pitch alignment, and DET clamp.
+	{
+		expect_u("K-P1-7: HDMI stream lanes forced to 0", dmlStreamLanes(false, 4u), 0u);
+		expect_u("K-P1-7: DP stream preserves 4 lanes", dmlStreamLanes(true, 4u), 4u);
+		expect_u("K-P1-7: DP stream defaults invalid 0 lanes to 4", dmlStreamLanes(true, 0u), 4u);
+		expect_u("K-P1-7: ultrawide 3440 aligns up to 3456 (32-px)", dmlAlignedPitchPixels(3440u, 3440u), 3456u);
+		expect_u("K-P1-7: upscaled 3840 overrides smaller 1920 console pitch", dmlAlignedPitchPixels(1920u, 3840u), 3840u);
+		expect_u("K-P1-7: dmlSinglePipeDetTarget default 0 -> 6", dmlSinglePipeDetTarget(0u), 6u);
+		expect_u("K-P1-7: dmlSinglePipeDetTarget preserves solved 8", dmlSinglePipeDetTarget(8u), 8u);
+		expect_u("K-P1-7: dmlSinglePipeDetTarget clamps 20 to single-pipe budget 9", dmlSinglePipeDetTarget(20u), 9u);
+	}
+
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

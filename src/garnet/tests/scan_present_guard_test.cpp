@@ -37,7 +37,7 @@ static struct {
     uint8_t srcKind = 0, srcInst = 0, primaryVblOtg = 0;
 } gDcn;
 struct ScanGeom { uint32_t w, h, pitchPx, fmt, sw; bool dcc; };
-namespace rdna4peer { constexpr uint32_t kLeaseLocalDisplay = 1u; }
+namespace rdna4peer { [[maybe_unused]] constexpr uint32_t kLeaseLocalDisplay = 1u; }
 static bool gTxnHeld = false;
 static uint32_t gTxnReleases = 0u;
 struct rdna4_display_txn {
@@ -104,9 +104,9 @@ static int dcn41_hubp_require_linear(Device *, uint32_t inst) {
     locked(); expect(inst == 0, "restore checks live layout on HUBP0");
     return hw.linear ? DCN41_OK : -1;
 }
-static bool rdna4m6_latched_on() { return true; }
-static bool rdna4m6flip_latched_on() { return true; }
-static bool scanXClash(uint64_t, uint64_t) { locked(); calls += 'X'; return false; }
+[[maybe_unused]] static bool rdna4m6_latched_on() { return true; }
+[[maybe_unused]] static bool rdna4m6flip_latched_on() { return true; }
+[[maybe_unused]] static bool scanXClash(uint64_t, uint64_t) { locked(); calls += 'X'; return false; }
 static void recoverVupdateAckUnderTxn(uint32_t otg, bool checkHwStatus) {
     locked(); expect(otg == 0 && !checkHwStatus, "Present checks software ACK recovery on OTG0");
     ++hw.recoverCalls;

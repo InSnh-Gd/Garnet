@@ -108,7 +108,9 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
                                     const rdna4hdmiauto::ScdcProbe &scdc,
                                     const rdna4multi::MultiHeadPlan &mhPlan,
                                     const uint8_t /*edid*/[256],
-                                    uint32_t /*edidLen*/) {
+                                    uint32_t /*edidLen*/,
+                                    bool *hubpAndNubReadyOut) {
+	if (hubpAndNubReadyOut) *hubpAndNubReadyOut = false;
 	amdgpu::BringupContext *ctx = owner ? owner->bringupContext() : nullptr;
 	if (!ctx) return rdna4hdmiauto::Reason::PrimaryNotReady;
 
@@ -173,7 +175,11 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		           : rdna4hdmiauto::Reason::PipeBringupFailed;
 	}
 
-	RDNA4LOG("dual-display: HDMI secondary ACTIVE on OTG%u DIG%u DDC%u (%ux%u@%ukHz, 8bpc SDR)",
+	// K-P1-8: Do not falsely claim secondary HUBP/nub publication succeeded when
+	// no secondary HUBP scanout plane + IOFramebuffer nub has been brought up.
+	if (hubpAndNubReadyOut) *hubpAndNubReadyOut = false;
+	RDNA4LOG("dual-display: HDMI secondary link trained on OTG%u DIG%u DDC%u (%ux%u@%ukHz, 8bpc SDR), "
+	         "awaiting secondary HUBP/nub publication",
 	         secPipe->otg, secPipe->dig, route.ddcLine,
 	         mode.timing.width, mode.timing.height, mode.pixelClockKhz);
 	return rdna4hdmiauto::Reason::Ok;
@@ -221,6 +227,40 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 		const uint32_t priLink = priFound ? ((priOut.link < 4u) ? priOut.link : priOut.dig) : 0xFFu;
 		const uint32_t priHpd  = priFound ? priOut.hpd : 0xFFu;
 
+		// K-P1-8: Capture live primary OTG timing, clock, BPC, and transport for multi-head planning.
+		uint32_t priW = 0u, priH = 0u, priHTot = 0u, priVTot = 0u;
+		uint64_t priClkHz = 0ULL;
+		struct dcn41_otg_timing priRawTiming {};
+		struct dcn41_timing_decoded priDecTiming {};
+		if (primaryOtg < DCN41_NUM_PIPES &&
+		    dcn41_otg_read_timing(&gDcn.d, primaryOtg, &priRawTiming) == DCN41_OK) {
+			dcn41_otg_timing_decode(&priRawTiming, &priDecTiming);
+			priW    = priDecTiming.h_active;
+			priH    = priDecTiming.v_active;
+			priHTot = priDecTiming.h_total;
+			priVTot = priDecTiming.v_total;
+		}
+		if (primaryOtg < DCN41_NUM_PIPES && !rdna4lr_dp_clock(&gLr, primaryOtg, &priClkHz)) {
+			uint32_t ha = 0u, va = 0u, ht = 0u, vt = 0u, hf = 0u, hs = 0u, vf = 0u, vs = 0u;
+			uint64_t liveClk = 0ULL;
+			if (liveRaster(&ha, &va, &ht, &vt, &hf, &hs, &vf, &vs, &liveClk) != 0u) {
+				if (priW == 0u || (ht == priHTot && vt == priVTot)) {
+					if (priW == 0u) { priW = ha; priH = va; priHTot = ht; priVTot = vt; }
+					priClkHz = liveClk;
+				}
+			}
+		}
+		uint8_t priBpc = 8u;
+		if (priFound && priOut.isDp && priDig < 4u) {
+			const uint32_t pf = dcn_rreg(
+			    &gDcn, gDcn.seg[2] + rdna4modeset::kSeg2Dp0PixelFormat + priDig * rdna4modeset::kSeg2DigStride);
+			if (pf != 0xFFFFFFFFu) {
+				priBpc = rdna4modeset::decodeDpPixelFormatBpc(pf);
+			}
+		}
+		const rdna4hdmiauto::PrimaryLiveTiming priLive = rdna4hdmiauto::normalize_primary_live_timing(
+		    priFound ? priOut.isDp : true, priW, priH, priHTot, priVTot, priClkHz, priBpc);
+
 		// Dynamically enumerate all non-primary candidate ports (0..3) rather than locking to 2 fixed monitors.
 		rdna4hdmiauto::SecondaryRoute routes[rdna4det::kNumPipes] {};
 		const uint32_t routeCount =
@@ -228,6 +268,7 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 
 		bool anyConnected = false;
 		bool broughtUp = false;
+		bool hubpAndNubReady = false;
 		rdna4hdmiauto::Reason lastFail = rdna4hdmiauto::Reason::Unplugged;
 		rdna4hdmiauto::SecondaryRoute chosenRoute {};
 		rdna4hdmiauto::HdmiNegotiatedMode chosenMode {};
@@ -311,13 +352,13 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 			reqs[0].hpd = (priHpd < 4u) ? priHpd : 0u;
 			reqs[0].preferredOtg = primaryOtg;
 			reqs[0].pinnedPrimary = true;
-			reqs[0].isDp = true;
-			reqs[0].width = 1920u;
-			reqs[0].height = 1080u;
-			reqs[0].hTotal = 2200u;
-			reqs[0].vTotal = 1125u;
-			reqs[0].pixelClockKhz = 148500u;
-			reqs[0].bpc = 8u;
+			reqs[0].isDp = priLive.isDp;
+			reqs[0].width = priLive.width;
+			reqs[0].height = priLive.height;
+			reqs[0].hTotal = priLive.hTotal;
+			reqs[0].vTotal = priLive.vTotal;
+			reqs[0].pixelClockKhz = priLive.pixelClockKhz;
+			reqs[0].bpc = priLive.bpc;
 			reqs[0].hasDmlDet = true;
 			reqs[0].dmlDetSegs[0] = priCur;
 
@@ -349,12 +390,15 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 				continue;
 			}
 
-			// 5. Execute isolated secondary bringup + ABI 3 dynamic GarnetDisplayNub registration.
-			const rdna4hdmiauto::Reason br = bringup_route(owner, cand, mode, scdc, mhPlan, edid, edidLen);
+			// 5. Execute isolated secondary bringup; only report Active if HUBP + nub both succeeded.
+			bool routeNubOk = false;
+			const rdna4hdmiauto::Reason br =
+			    bringup_route(owner, cand, mode, scdc, mhPlan, edid, edidLen, &routeNubOk);
 			if (br == rdna4hdmiauto::Reason::Ok) {
 				chosenRoute = cand;
 				chosenMode = mode;
 				broughtUp = true;
+				hubpAndNubReady = routeNubOk;
 				break;
 			}
 			lastFail = br;
@@ -363,9 +407,15 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 		IOLockLock(gAutoLock);
 		ensure_sm_inited_locked();
 		if (broughtUp) {
-			gAutoSm.complete_probe(chosenRoute, chosenMode, /*hwBringupOk=*/true, /*nubOk=*/true,
-			                       rdna4hdmiauto::Reason::Ok);
-			format_mode_string(chosenMode, gAutoModeStr);
+			const rdna4hdmiauto::Reason finalReason =
+			    hubpAndNubReady ? rdna4hdmiauto::Reason::Ok : rdna4hdmiauto::Reason::NubPublishFailed;
+			gAutoSm.complete_probe(chosenRoute, chosenMode, /*hwBringupOk=*/true,
+			                       /*nubOk=*/hubpAndNubReady, finalReason);
+			if (gAutoSm.state == rdna4hdmiauto::DualDisplayState::Active) {
+				format_mode_string(chosenMode, gAutoModeStr);
+			} else {
+				strlcpy(gAutoModeStr, "none", sizeof(gAutoModeStr));
+			}
 		} else if (!anyConnected) {
 			(void)gAutoSm.begin_boot_probe(/*primaryReady=*/true, /*hpdHigh=*/false);
 			strlcpy(gAutoModeStr, "none", sizeof(gAutoModeStr));

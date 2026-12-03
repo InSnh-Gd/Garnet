@@ -465,6 +465,89 @@ inline bool validateApertureRange(uint64_t bar0Phys, uint64_t bar0Size,
 	return (consolePhys - bar0Phys) <= (bar0Size - consoleLen);
 }
 
+// Kernel workspace starts at vramBase = 16 MiB when RDNA 4 does not own the EFI
+// boot console (GarnetDriverBarRebar.cpp:locateBootFramebuffer). A non-console
+// fallback aperture MUST stay strictly below 16 MiB and never borrow another
+// GPU's PE_state.video dimensions/size into RDNA 4 BAR0.
+constexpr uint64_t kNonConsoleWorkspaceBaseBytes = 16ull << 20;
+constexpr uint64_t kMaxNonConsoleApertureBytes   = kNonConsoleWorkspaceBaseBytes - 65536ull;
+constexpr uint32_t kFallbackConsoleWidth         = 1920u;
+constexpr uint32_t kFallbackConsoleHeight        = 1080u;
+
+struct BootConsolePlan {
+	bool     valid           { false };
+	bool     ownsBootConsole { false };
+	uint64_t consolePhys     { 0ull };
+	uint64_t consoleLen      { 0ull };
+	uint32_t width           { 0u };
+	uint32_t height          { 0u };
+	uint32_t rowBytes        { 0u };
+};
+
+inline BootConsolePlan planBootConsole(uint64_t bar0Phys, uint64_t bar0Size,
+                                       uint64_t videoBaseAddr, uint32_t videoWidth,
+                                       uint32_t videoHeight, uint32_t videoRowBytes) {
+	BootConsolePlan plan {};
+	if (!bar0Phys || bar0Size < 4096ull) return plan;
+
+	const uint64_t phys = consolePhysicalAddress(videoBaseAddr);
+	if (phys != 0ull && videoWidth > 0u && videoHeight > 0u) {
+		const uint32_t row = (videoRowBytes >= videoWidth * 4u)
+		                         ? videoRowBytes
+		                         : ((videoWidth * 4u + 255u) & ~255u);
+		const uint64_t rawBytes = static_cast<uint64_t>(row) * static_cast<uint64_t>(videoHeight);
+		if (rawBytes >= 4096ull && rawBytes <= (~0ull - 0xFFFFull)) {
+			const uint64_t len = (rawBytes + 0xFFFFull) & ~0xFFFFull;
+			if (validateApertureRange(bar0Phys, bar0Size, phys, len)) {
+				plan.valid           = true;
+				plan.ownsBootConsole = true;
+				plan.consolePhys     = phys;
+				plan.consoleLen      = len;
+				plan.width           = videoWidth;
+				plan.height          = videoHeight;
+				plan.rowBytes        = row;
+				return plan;
+			}
+		}
+	}
+
+	// Headless or secondary GPU: never borrow another GPU's PE_state.video size.
+	const uint32_t fbW   = kFallbackConsoleWidth;
+	const uint32_t fbH   = kFallbackConsoleHeight;
+	const uint32_t fbRow = (fbW * 4u + 255u) & ~255u;
+	uint64_t fbLen = (static_cast<uint64_t>(fbRow) * static_cast<uint64_t>(fbH) + 0xFFFFull) & ~0xFFFFull;
+	if (fbLen > kMaxNonConsoleApertureBytes) fbLen = kMaxNonConsoleApertureBytes;
+	if (fbLen > bar0Size) fbLen = bar0Size;
+	if (fbLen < 4096ull) return plan;
+
+	plan.valid           = true;
+	plan.ownsBootConsole = false;
+	plan.consolePhys     = bar0Phys;
+	plan.consoleLen      = fbLen;
+	plan.width           = fbW;
+	plan.height          = fbH;
+	plan.rowBytes        = fbRow;
+	return plan;
+}
+
+// DML2.1 stream normalization helpers (HDMI-primary, ultrawide 3440x1440, upscaled modes).
+constexpr uint32_t dmlAlignedPitchPixels(uint32_t pitchPx, uint32_t width) {
+	const uint32_t base = (pitchPx >= width) ? pitchPx : width;
+	return (base + 31u) & ~31u;
+}
+
+constexpr uint8_t dmlStreamLanes(bool isDp, uint8_t lanes) {
+	if (!isDp) return 0u;
+	return (lanes == 1u || lanes == 2u || lanes == 4u) ? lanes : 4u;
+}
+
+constexpr uint32_t dmlSinglePipeDetTarget(uint32_t dmlDet, uint32_t defaultSegs = 6u,
+                                          uint32_t maxSegs = 9u) {
+	if (dmlDet == 0u) return defaultSegs;
+	if (dmlDet < 3u) return 3u;
+	return (dmlDet <= maxSegs) ? dmlDet : maxSegs;
+}
+
 inline bool primaryMatchesSnapshot(uint64_t bar0Phys, uint64_t bar0Size,
                                    uint64_t consolePhys, uint64_t consoleLen,
                                    const rdna4peer::Snapshot &snap) {
@@ -482,7 +565,8 @@ inline void buildModeTable(const uint8_t *edidBytes, size_t edidLen,
                            uint32_t consoleRowBytes, ModeTable *out,
                            uint64_t maxClockHz = rdna4edidmodes::MaxPixelClockHz,
                            bool sameSizeOnly = false,
-                           bool synthesizeRefreshSteps = false) {
+                           bool synthesizeRefreshSteps = false,
+                           bool capToFramebuffer = true) {
 	if (!out) return;
 	*out = ModeTable {};
 	out->consoleWidth = consoleW ? consoleW : 1920u;
@@ -494,7 +578,8 @@ inline void buildModeTable(const uint8_t *edidBytes, size_t edidLen,
 	const size_t n = rdna4edidmodes::build(edidBytes, edidLen,
 	                                       out->consoleWidth, out->consoleHeight,
 	                                       out->consoleRowBytes, out->list, maxClockHz,
-	                                       sameSizeOnly, synthesizeRefreshSteps);
+	                                       sameSizeOnly, synthesizeRefreshSteps,
+	                                       capToFramebuffer);
 	if (n == 0u) {
 		out->list.modes[0].modeId = 1u;
 		out->list.modes[0].timing =

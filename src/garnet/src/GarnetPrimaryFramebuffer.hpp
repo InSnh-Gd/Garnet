@@ -166,7 +166,7 @@ private:
     void     teardownAudioAndVrrLocked(GarnetDriver *driver, const char *reason);
 
     // FAMS2, DET, UCLK pin/watchdog, DPMS, idle sleep (GarnetPrimaryFbFams2Pm.cpp)
-    void     configureDetForActivePipe(GarnetDriver *driver);
+    void     configureDetForActivePipe(GarnetDriver *driver, uint32_t targetDetSegs = 0u);
     bool     pinUclkForModesetLocked(GarnetDriver *driver);
     void     updateUclkPolicyLocked(GarnetDriver *driver);
     void     scheduleUclkWatchdogLocked();
@@ -183,6 +183,7 @@ private:
     void     setupVblAndHpdTimers();
     void     teardownVblAndHpdTimers();
     void     vblDispatchDrain();
+    void     connectDispatchDrain();
     void     onVblTimer();
     void     onHpdTimer();
     void     armHardwareVblIfReady(GarnetDriver *driver);
@@ -210,6 +211,8 @@ private:
     uint64_t                    fPeerGen      { 0ull };
     bool                        fPeerReg      { false };
     bool                        fControllerUp { false };
+    bool                        fDriverReady  { false };
+    bool                        fOwnsBootConsole { false };
     bool                        fStopping     { false };
 
     // Active pipe, connector, EDID, mode table, color/HDR state
@@ -266,6 +269,7 @@ private:
     uint32_t                    fVblPeriodUs    { 16667u };
     uint64_t                    fLastHwVblNs    { 0ull };
     uint32_t                    fVblInFlight    { 0u };
+    uint32_t                    fConnectInFlight { 0u };
     uint32_t                    fHpdPendingSense { 1u };
     bool                        fHpdPendingShort { false };
     rdna4vbl::RateStormGuard    fVblStorm       {};

@@ -28,9 +28,11 @@ def function(head):
 start = hdr.index('struct ScanState {')
 end = hdr.index('\n};', start) + len('\n};')
 (ev / 'scan_present_state.inc').write_text(hdr[start:end] + '\nScanState gScan;\n')
-(ev / 'scan_present_actual.inc').write_text('\n'.join(function(head) for head in (
+(ev / 'scan_present_actual.inc').write_text(
+    'uint32_t scanPresent(uint64_t slotIn, uint64_t flags, uint64_t out[3], uint32_t sessionId = 0u);\n' +
+    '\n'.join(function(head) for head in (
     'static bool scan_poll_locked(bool byIrq) {',
-    'uint32_t scanPresent(uint64_t slotIn, uint64_t flags, uint64_t out[3]) {',
+    'uint32_t scanPresent(uint64_t slotIn, uint64_t flags, uint64_t out[3], uint32_t sessionId) {',
     'uint32_t scanStatus(struct rdna4n_scan_status *o) {')))
 (ev / 'extraction.txt').write_text(f'{path}\nSHA256: {hashlib.sha256(raw).hexdigest()}\nVerbatim production state, poll, Present and Status.\n')
 PY

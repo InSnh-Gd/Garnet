@@ -135,26 +135,14 @@ inline MallProfile query_mall_profile(amdgpu::AsicId asic, uint32_t vramBiosChan
 	const auto *info = amdgpu::asic_by_id(asic);
 	if (!info || vramBiosChannels < 2u) return p;
 
-	uint32_t physicalMiB = info->mallSizeMiB;
-	uint32_t budgetCh = vramBiosChannels;
-	if (asic == amdgpu::AsicId::Navi48 && vramBiosChannels > 16u && vramBiosChannels < 32u) {
-		// Partial-channel Navi 48 SKU (e.g., RX 9070 GRE 24 UMC ch -> 48 MiB physical MALL,
-		// 12 x 16-bit memory channels -> 32 MiB power-of-2 display CAB budget).
-		const uint32_t derivedMiB = vramBiosChannels * 2u;
-		if (derivedMiB < physicalMiB) physicalMiB = derivedMiB;
-		budgetCh = vramBiosChannels / 2u;
-	} else if (asic == amdgpu::AsicId::Navi48 && vramBiosChannels == 12u) {
-		physicalMiB = 48u;
-	}
-
-	uint64_t budgetBytes = rdna4mall::display_budget(asic, budgetCh);
-	const uint64_t physBytes = static_cast<uint64_t>(physicalMiB) << 20;
+	const uint64_t physBytes = rdna4mall::physical_bytes(asic, vramBiosChannels);
+	uint64_t budgetBytes = rdna4mall::display_budget(asic, vramBiosChannels);
 	if (budgetBytes > physBytes) budgetBytes = physBytes;
-	if (budgetBytes == 0u) return p;
+	if (budgetBytes == 0u || physBytes == 0u) return p;
 
 	p.asic = asic;
 	p.vramChannels = vramBiosChannels;
-	p.physicalMallMiB = physicalMiB;
+	p.physicalMallMiB = static_cast<uint32_t>(physBytes >> 20);
 	p.displayMallBudgetBytes = budgetBytes;
 	p.displayMallBudgetMiB = static_cast<uint32_t>(budgetBytes >> 20);
 	p.displayMallChannels = static_cast<uint32_t>(budgetBytes >> 22);

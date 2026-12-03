@@ -29,6 +29,7 @@ using IOLock = int;
 static IOLock lock;
 static struct {
     bool acquired, haveConsole;
+    uint32_t otg, hubp;
     uint64_t consoleMc;
     rdna4scan::FcExt fc;
 } gScan;
@@ -40,10 +41,15 @@ static int lit_otg() {
     for (unsigned i = 0; i < 4; ++i) if (regs[0x34c0 + 0x1b43 + i * 0x80] & 1u) return i;
     return -1;
 }
-static void scan_read_geom(ScanGeom *g) { *g = geometry; }
-static bool rdna4m6_latched_on() { return false; }
-static bool rdna4m6flip_latched_on() { return false; }
-static bool rdna4m6flip1_latched_on() { return false; }
+static uint32_t resolve_hubp_for_otg(uint32_t otg) {
+    const uint32_t srcSel = readReg(nullptr, gDcn.seg[2] + 0x1acbu + otg * 0x10u);
+    return rdna4scan::resolve_hubp_from_optc_src_sel(otg, srcSel, DCN41_NUM_PIPES);
+}
+static void scan_read_geom_pipe(uint32_t, ScanGeom *g) { *g = geometry; }
+[[maybe_unused]] static void scan_read_geom(ScanGeom *g) { *g = geometry; }
+[[maybe_unused]] static bool rdna4m6_latched_on() { return false; }
+[[maybe_unused]] static bool rdna4m6flip_latched_on() { return false; }
+[[maybe_unused]] static bool rdna4m6flip1_latched_on() { return false; }
 static bool mockHdrActive = false;
 static uint32_t mockHdrRefWhite = 0u;
 static bool garnet_primary_fb_hdr_state(uint32_t *refWhite) {
@@ -62,7 +68,7 @@ static uint32_t liveRaster(uint32_t *ha, uint32_t *va, uint32_t *ht, uint32_t *v
 }
 static uint64_t now_ns() { return nowNs; }
 static uint64_t mach_absolute_time() { return nowNs; }
-static bool modeTrialBusy() { return false; }
+[[maybe_unused]] static bool modeTrialBusy() { return false; }
 #include "dcn_clock_actual.inc"
 
 static void setup(unsigned otg, unsigned w, unsigned h, unsigned ht, unsigned vt,

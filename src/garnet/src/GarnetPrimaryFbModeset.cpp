@@ -209,12 +209,12 @@ uint32_t solve_dml21_det_segments(GarnetDriver *drv, const rdna4aux::ActiveOutpu
         st.vFront      = t.vSyncOffset;
         st.vSync       = t.vSyncWidth;
         st.pixelKHz    = static_cast<uint32_t>((t.pixelClockHz + 500ull) / 1000ull);
-        st.pitchPixels = pitchPx ? pitchPx : t.width;
+        st.pitchPixels = rdna4fbprimary::dmlAlignedPitchPixels(pitchPx, t.width);
         st.link        = dml_link_for_output(out, linkRate);
         st.bpc         = bpc ? bpc : 8u;
-        st.lanes       = lanes ? lanes : 4u;
-        st.dscSlices   = dscSlices;
-        st.dscBppX16   = dscBppX16;
+        st.lanes       = rdna4fbprimary::dmlStreamLanes(out.isDp, lanes);
+        st.dscSlices   = out.isDp ? dscSlices : 0u;
+        st.dscBppX16   = out.isDp ? dscBppX16 : 0u;
         st.cursorWidth = 64u;
         if (rdna4dml::solve(*in, *res) && res->streams[0].detSegments[0] > 0u) {
             detSegs = res->streams[0].detSegments[0];
@@ -481,12 +481,16 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             if (fVblPeriodUs > 50000u) fVblPeriodUs = 50000u;
         }
 
-        // Run DML2.1 SoC solve when AtomBIOS board info is present and apply DET budget to active pipe.
+        // Run DML2.1 SoC solve when AtomBIOS board info is present and apply solved DET budget to active pipe.
+        const uint32_t modePitchPx =
+            (timing.width == fConsoleW && fConsoleRow / 4u >= timing.width)
+                ? (fConsoleRow / 4u)
+                : ((timing.width + 63u) & ~63u);
         const uint32_t dmlDet = solve_dml21_det_segments(
-            drv, fActiveOutput, timing, fConsoleRow / 4u, fLinkBpc,
+            drv, fActiveOutput, timing, modePitchPx, fLinkBpc,
             fTrainedLinkRate, fTrainedLanes, dscSlicesUsed, fDscBppX16);
         if (dmlDet > 0u) {
-            configureDetForActivePipe(drv);
+            configureDetForActivePipe(drv, dmlDet);
         }
 
         syncAudioAndVrrLocked(drv, timing);

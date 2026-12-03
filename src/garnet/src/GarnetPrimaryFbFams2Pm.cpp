@@ -60,7 +60,7 @@ uint32_t resolve_dmu_seg2(GarnetDriver *driver) {
 
 } // namespace
 
-void AMDGarnetPrimaryFramebuffer::configureDetForActivePipe(GarnetDriver *driver) {
+void AMDGarnetPrimaryFramebuffer::configureDetForActivePipe(GarnetDriver *driver, uint32_t targetDetSegs) {
     if (!driver || !driver->deviceContext() || !driver->deviceContext()->rmmio) return;
     const uint32_t dmuSeg2 = resolve_dmu_seg2(driver);
     const uint32_t otg = __atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE);
@@ -68,9 +68,11 @@ void AMDGarnetPrimaryFramebuffer::configureDetForActivePipe(GarnetDriver *driver
     rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
     if (!txn.ok) return;
 
+    const uint32_t segs = rdna4fbprimary::dmlSinglePipeDetTarget(
+        targetDetSegs, /*defaultSegs=*/6u, rdna4det::kTargetDet0Segs);
     DetCookie cookie { driver, dmuSeg2 };
     const rdna4det::Hw hw = make_det_hw(&cookie);
-    (void)rdna4det::expand_single_pipe_det(hw, otg, 6u);
+    (void)rdna4det::expand_single_pipe_det(hw, otg, segs);
 }
 
 bool AMDGarnetPrimaryFramebuffer::pinUclkForModesetLocked(GarnetDriver *driver) {
@@ -117,12 +119,29 @@ void AMDGarnetPrimaryFramebuffer::syncUclkWatchdog() {
 }
 
 void AMDGarnetPrimaryFramebuffer::teardownUclkWatchdog() {
-    if (fUclkTimer) {
-        fUclkTimer->cancelTimeout();
-        fUclkTimer->disable();
-        if (fWorkLoop) fWorkLoop->removeEventSource(fUclkTimer);
-        fUclkTimer->release();
+    IOTimerEventSource *uclkTimer = nullptr;
+    IOWorkLoop *wl = nullptr;
+    if (fFbLock) {
+        IOLockLock(fFbLock);
+        uclkTimer = fUclkTimer;
         fUclkTimer = nullptr;
+        wl = fWorkLoop;
+        if (wl) wl->retain();
+        IOLockUnlock(fFbLock);
+    } else {
+        uclkTimer = fUclkTimer;
+        fUclkTimer = nullptr;
+        wl = fWorkLoop;
+        if (wl) wl->retain();
+    }
+    if (uclkTimer) {
+        uclkTimer->cancelTimeout();
+        uclkTimer->disable();
+        if (wl) wl->removeEventSource(uclkTimer);
+        uclkTimer->release();
+    }
+    if (wl) {
+        wl->release();
     }
 }
 
@@ -328,7 +347,9 @@ void AMDGarnetPrimaryFramebuffer::onSystemSleep(GarnetDriver *driver, bool enter
     if (driver) {
         const uint32_t otg = __atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE);
         (void)rdna4dcn::primaryVblIrqSet(driver, otg, false);
-        (void)rdna4dcn::primaryHpdIrqSet(driver, fHpdPin, false);
+        for (uint32_t pin = 0u; pin < rdna4hpd::kMaxHpdPins; ++pin) {
+            (void)rdna4dcn::primaryHpdIrqSet(driver, pin, false);
+        }
     }
 }
 

@@ -25,7 +25,7 @@ def function(head):
     start = source.index(head)
     end = source.index('\n}\n', start) + 3
     return source[start:end]
-present = function('uint32_t scanPresent(uint64_t slotIn, uint64_t flags, uint64_t out[3]) {')
+present = function('uint32_t scanPresent(uint64_t slotIn, uint64_t flags, uint64_t out[3], uint32_t sessionId) {')
 register = function('uint32_t scanRegister(')
 poll = function('static bool scan_poll_locked(bool byIrq) {')
 restore = function('static uint32_t scan_restore(')
@@ -33,7 +33,13 @@ status = function('uint32_t scanStatus(struct rdna4n_scan_status *o) {')
 start = hdr.index('struct ScanState {')
 end = hdr.index('\n};', start) + len('\n};')
 state = hdr[start:end] + '\nScanState gScan;\n'
-actual = '\n'.join((poll, restore, register, present, status))
+decls = (
+    'uint32_t scanRegister(bool boVis, uint64_t boMc, uint64_t boSize, uint64_t offset, '
+    'uint32_t pitchBytes, uint32_t width, uint32_t height, uint32_t format, uint64_t out[2], '
+    'bool boDcc, uint32_t sessionId = 0u);\n'
+    'uint32_t scanPresent(uint64_t slotIn, uint64_t flags, uint64_t out[3], uint32_t sessionId = 0u);\n'
+)
+actual = decls + '\n'.join((poll, restore, register, present, status))
 (ev / 'scan_present_state.inc').write_text(state)
 (ev / 'scan_present_actual.inc').write_text(actual)
 assert (ev / 'scan_present_actual.inc').read_text() == actual
@@ -48,8 +54,8 @@ old.mkdir(exist_ok=True)
 # Restore the pre-protection Status logic in the control, without editing source.
 status_old = status
 changes = [
-    ('const bool planeOk = dcn41_hubp_read_primary_addr(&gDcn.d, 0u, &plane) == DCN41_OK;',
-     '(void)dcn41_hubp_read_primary_addr(&gDcn.d, 0u, &plane);'),
+    ('const bool planeOk = dcn41_hubp_read_primary_addr(&gDcn.d, gScan.hubp, &plane) == DCN41_OK;',
+     '(void)dcn41_hubp_read_primary_addr(&gDcn.d, gScan.hubp, &plane);'),
     ('((earlyOk && early == s.mc) || (planeOk && plane == s.mc))', '(earlyOk && early == s.mc)'),
     ('present_target_reusable(gScan.tbl, i, plane, early, planeOk, earlyOk)',
      'slot_reusable(gScan.tbl, i, early, earlyOk)'),
@@ -59,9 +65,9 @@ for before, after in changes:
     status_old = status_old.replace(before, after)
 register_old = register.replace('boSize, boDcc }', 'boSize, (static_cast<void>(boDcc), false) }')
 assert register_old != register
-restore_old = restore.replace('if (dcn41_hubp_require_linear(&gDcn.d, 0u) != DCN41_OK) break;', '(void)0;')
+restore_old = restore.replace('if (dcn41_hubp_require_linear(&gDcn.d, hubpIdx) != DCN41_OK) break;', '(void)0;')
 assert restore_old != restore
-(old / 'scan_present_actual.inc').write_text('\n'.join((poll, restore_old, register_old, baseline, status_old)))
+(old / 'scan_present_actual.inc').write_text(decls + '\n'.join((poll, restore_old, register_old, baseline, status_old)))
 (ev / 'status-control.txt').write_text(status_old)
 (ev / 'removed-guard.txt').write_text(guard)
 (ev / 'extraction.txt').write_text(

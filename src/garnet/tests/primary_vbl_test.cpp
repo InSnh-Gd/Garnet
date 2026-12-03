@@ -11,6 +11,7 @@
 #include "dcn/dcn41_fams2_runtime_pure.h"
 #include "dcn/dcn41_hpd_pure.h"
 #include "dcn/primary_fb_pure.h"
+#include "dcn/scanout_pure.h"
 #include "amd/garnet_power_policy_pure.h"
 #include "amd/rdna4_sleep_pure.h"
 #include "garnet_version_check.h"
@@ -130,6 +131,31 @@ void test_production_fb_and_ddc_contracts(const std::string &garnetDir) {
            "GarnetDriver PM/S3 drives all primary FB system-transition hooks");
     expect(drvAll.find("quiesceThermalTelemetry()") != std::string::npos,
            "GarnetDriver PM/S3 quiesces thermal telemetry before sleep/shutdown");
+
+    // 5. K-P0-3 / K-P1-6 / K-P1-11 / P2-Cursor production contracts in PrimaryFb sources.
+    expect(fbAll.find("OSCompareAndSwapPtr(nullptr, this") != std::string::npos,
+           "K-P0-3: PrimaryFb atomically claims gPrimaryFb singleton via OSCompareAndSwapPtr");
+    expect(fbAll.find("rdna4vbl::record_irq(fHpdStorm") != std::string::npos,
+           "K-P1-6: PrimaryFb onHardwareHpd enforces fHpdStorm guard");
+    expect(fbAll.find("fConnectInFlight") != std::string::npos &&
+           fbAll.find("connectDispatchDrain()") != std::string::npos,
+           "K-P1-11: PrimaryFb tracks fConnectInFlight and drains on unregister/stop");
+    expect(fbAll.find("rdna4cursor::program_cursor_plane(") != std::string::npos &&
+           fbAll.find("(px << 16)") == std::string::npos,
+           "P2-Cursor: PrimaryFb delegates cursor programming to dcn41_cursor_pure.h (<< 15 X shift)");
+
+    // 6. K-P1-4 pure HUBP resolution & session ownership helpers.
+    expect(rdna4scan::resolve_hubp_from_optc_src_sel(2u, 0u) == 2u,
+           "K-P1-4: unprogrammed OPTC_DATA_SOURCE_SELECT falls back 1:1 to otg");
+    expect(rdna4scan::resolve_hubp_from_optc_src_sel(2u, 0xFFF10000u) == 1u,
+           "K-P1-4: OPTC_DATA_SOURCE_SELECT resolves cross-mapped HUBP1 on OTG2");
+    expect(rdna4scan::resolve_hubp_from_optc_src_sel(2u, 0xFFFF0000u) == 0xFFFFFFFFu,
+           "K-P1-4: disconnected OPTC_SEG0_SRC_SEL (0xF) rejected");
+    expect(rdna4scan::resolve_hubp_from_optc_src_sel(4u, 0u) == 0xFFFFFFFFu,
+           "K-P1-4: out-of-range OTG rejected");
+    expect(rdna4scan::scan_session_authorized(7u, 7u), "K-P1-4: matching owner session authorized");
+    expect(!rdna4scan::scan_session_authorized(7u, 8u), "K-P1-4: foreign session denied");
+    expect(rdna4scan::scan_session_authorized(7u, 0u), "K-P1-4: kernel/legacy sessionId=0 allowed");
 }
 
 } // namespace
