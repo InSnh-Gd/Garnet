@@ -717,6 +717,16 @@ inline bool gap_fits_aligned(uint64_t gapLo, uint64_t gapHi, uint64_t requiredSi
     return aligned <= gapHi && (gapHi - aligned) >= requiredSize;
 }
 
+inline bool is_valid_walk_ptr(const void *p) {
+    if (!p) return false;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+#ifdef KERNEL
+    return addr >= 0xFFFFFF8000000000ULL && (addr & 7u) == 0u;
+#else
+    return (addr & 7u) == 0u;
+#endif
+}
+
 // Lock-free bounded walk verifying root/host-bridge PFM64 window capacity >= `requiredSize`
 // at natural `requiredSize` alignment above 4 GiB.
 inline bool check_root_pfm64_capacity(const void *configurator, const void *device,
@@ -726,11 +736,11 @@ inline bool check_root_pfm64_capacity(const void *configurator, const void *devi
     const uint32_t fFlags = read_unaligned<uint32_t>(cfg + kOffConfiguratorFlags);
     if ((fFlags & kIOPCIConfiguratorPFM64) == 0u) return false;
     const void *fRoot = read_unaligned<const void *>(cfg + kOffConfiguratorRoot);
-    if (!fRoot) return false;
+    if (!is_valid_walk_ptr(fRoot)) return false;
 
     const void *hostBridge = nullptr;
     const void *cur = device;
-    for (uint32_t depth = 0; depth < kMaxBridgeDepth && cur != nullptr; ++depth) {
+    for (uint32_t depth = 0; depth < kMaxBridgeDepth && is_valid_walk_ptr(cur); ++depth) {
         const uint8_t *curBytes = static_cast<const uint8_t *>(cur);
         const void *parent = read_unaligned<const void *>(curBytes + kOffEntryParent);
         const uint8_t isHb = read_unaligned<uint8_t>(curBytes + kOffEntryIsHostBridge);
@@ -738,7 +748,7 @@ inline bool check_root_pfm64_capacity(const void *configurator, const void *devi
             hostBridge = cur;
             break;
         }
-        if (cur == fRoot || parent == nullptr || parent == cur) break;
+        if (cur == fRoot || !is_valid_walk_ptr(parent) || parent == cur) break;
         cur = parent;
     }
     if (!hostBridge) return false;
@@ -749,10 +759,10 @@ inline bool check_root_pfm64_capacity(const void *configurator, const void *devi
         // Matches Apple IOPCIConfigurator::bridgeTotalResources/bridgeAllocateResources fallback.
         rangeHead = read_unaligned<const void *>(hb + kOffEntryBridgeMemRange);
     }
-    if (!rangeHead) return false;
+    if (!is_valid_walk_ptr(rangeHead)) return false;
 
     const void *node = rangeHead;
-    for (uint32_t rCount = 0; rCount < kMaxRangeNodes && node != nullptr; ++rCount) {
+    for (uint32_t rCount = 0; rCount < kMaxRangeNodes && is_valid_walk_ptr(node); ++rCount) {
         const uint8_t *r = static_cast<const uint8_t *>(node);
         const uint64_t start = read_unaligned<uint64_t>(r + kOffRangeStart);
         const uint64_t size = read_unaligned<uint64_t>(r + kOffRangeSize);
@@ -771,7 +781,7 @@ inline bool check_root_pfm64_capacity(const void *configurator, const void *devi
                     const void *sub = allocHead;
                     bool hitZeroSize = false;
                     uint32_t aCount = 0;
-                    for (; aCount < kMaxRangeNodes && sub != nullptr && sub != sentinel; ++aCount) {
+                    for (; aCount < kMaxRangeNodes && is_valid_walk_ptr(sub) && sub != sentinel; ++aCount) {
                         const uint8_t *s = static_cast<const uint8_t *>(sub);
                         const uint64_t sStart = read_unaligned<uint64_t>(s + kOffRangeStart);
                         const uint64_t sSize = read_unaligned<uint64_t>(s + kOffRangeSize);

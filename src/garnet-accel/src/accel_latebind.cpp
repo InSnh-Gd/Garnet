@@ -255,8 +255,20 @@ bool init_latebind_bootkc() {
         return false;
     }
 
-    // Resolve all 15 parent classes' gMetaClass, __ZTV, C2, D2 plus the 2 required non-virtuals.
-    SymbolQuery accQ[(kAccelClassCount - 1u) * 4u + 2u] {};
+    // Heap-allocate large scratch tables so init_latebind_bootkc stays well under the 4 KiB kernel stack guard.
+    struct LateBindScratch {
+        SymbolQuery accQ[(kAccelClassCount - 1u) * 4u + 2u];
+        ObservedClassBinding bindings[kAccelClassCount];
+        AccelResolvedLayout resolvedLayout;
+    };
+    LateBindScratch *sc = static_cast<LateBindScratch *>(IOMalloc(sizeof(LateBindScratch)));
+    if (!sc) {
+        freeSymtabs();
+        gLate.verdict = AccelLateBindVerdict::kSysKcIoFailed;
+        return false;
+    }
+    bzero(sc, sizeof(*sc));
+    SymbolQuery *accQ = sc->accQ;
     uint32_t accQCount = 0u;
     SymbolQuery gfxQ[4u] {};
     uint32_t gfxQCount = 0u;
@@ -280,6 +292,7 @@ bool init_latebind_bootkc() {
         resolve_symtab_queries(gfxNl, gfxDiskMeta.nsyms, gfxStr, gfxDiskMeta.strsize, gfxQ, gfxQCount);
     freeSymtabs();
     if (!symsOk) {
+        IOFree(sc, sizeof(*sc));
         gLate.verdict = AccelLateBindVerdict::kSymbolResolutionFailed;
         return false;
     }
@@ -321,7 +334,7 @@ bool init_latebind_bootkc() {
         }
     }
 
-    ObservedClassBinding bindings[kAccelClassCount] {};
+    ObservedClassBinding *bindings = sc->bindings;
     uint32_t accCursor = 0u;
     uint32_t gfxCursor = 0u;
     for (uint32_t c = 0u; c < kAccelClassCount; ++c) {
@@ -350,9 +363,10 @@ bool init_latebind_bootkc() {
         }
     }
 
-    AccelResolvedLayout resolvedLayout {};
+    AccelResolvedLayout &resolvedLayout = sc->resolvedLayout;
     const AccelLateBindVerdict layV = resolve_15_class_layout(bindings, /*allowDynamicDiscovery=*/(slideOk && uuidOk), resolvedLayout);
     if (layV != AccelLateBindVerdict::kOk) {
+        IOFree(sc, sizeof(*sc));
         gLate.verdict = layV;
         gLate.armed = false;
         IOLog("garnetaccel: bootkc-latebind FAIL-CLOSED layout resolution (%s)\n", verdict_name(layV));
@@ -374,6 +388,7 @@ bool init_latebind_bootkc() {
         ownLo, ownHi);
 
     if (!arm_latebind_from_report(rep, gLate.armed, gLate.verdict)) {
+        IOFree(sc, sizeof(*sc));
         IOLog("garnetaccel: bootkc-latebind FAIL-CLOSED (%s, class=%u, slot=%u)\n",
               verdict_name(gLate.verdict), rep.failingClassIdx, rep.failingSlot);
         return false;
@@ -400,6 +415,7 @@ bool init_latebind_bootkc() {
         IOLog("garnetaccel: bootkc-latebind ARMED (%u classes / %u slots verified, mode=verified)\n",
               rep.classesVerified, rep.totalSlotsChecked);
     }
+    IOFree(sc, sizeof(*sc));
     return true;
 }
 

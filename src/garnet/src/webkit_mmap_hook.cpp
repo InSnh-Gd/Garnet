@@ -165,7 +165,7 @@ garnet_webkit::HookStatus read_disk_kernel_symbols(garnet_webkit::DiskSymbols &o
     if (!ctx) return garnet_webkit::HookStatus::kKernelOpenFailed;
 
     vnode_t vp = nullptr;
-    if (vnode_open(kKernelPath, FREAD, 0, 0, &vp, ctx) != 0 || !vp) {
+    if (vnode_open(kKernelPath, FREAD | O_NOFOLLOW, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0 || !vp) {
         return garnet_webkit::HookStatus::kKernelOpenFailed;
     }
 

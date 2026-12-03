@@ -2499,12 +2499,18 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_mlas(
         plan->topologyHash = rdna4rt_topology_hash(&tsig, plan->maxPrimCounts, 1u);
     } else if (indirectInstCls && [desc isKindOfClass:indirectInstCls]) {
         plan->kind = RDNA4RT_KIND_TLAS;
-        id rawInstBuf = ((id (*)(id, SEL))objc_msgSend)(desc, sel_registerName("instanceDescriptorBuffer"));
-        NSUInteger instOff = ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, sel_registerName("instanceDescriptorBufferOffset"));
-        NSUInteger instStride = ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, sel_registerName("instanceDescriptorStride"));
-        NSUInteger maxCount = ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, sel_registerName("maxInstanceCount"));
-        id rawCountBuf = ((id (*)(id, SEL))objc_msgSend)(desc, sel_registerName("instanceCountBuffer"));
-        NSUInteger countOff = ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, sel_registerName("instanceCountBufferOffset"));
+        SEL ibSel = sel_registerName("instanceDescriptorBuffer");
+        id rawInstBuf = [desc respondsToSelector:ibSel] ? ((id (*)(id, SEL))objc_msgSend)(desc, ibSel) : nil;
+        SEL ioSel = sel_registerName("instanceDescriptorBufferOffset");
+        NSUInteger instOff = [desc respondsToSelector:ioSel] ? ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, ioSel) : 0;
+        SEL isSel = sel_registerName("instanceDescriptorStride");
+        NSUInteger instStride = [desc respondsToSelector:isSel] ? ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, isSel) : 0;
+        SEL mcMaxSel = sel_registerName("maxInstanceCount");
+        NSUInteger maxCount = [desc respondsToSelector:mcMaxSel] ? ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, mcMaxSel) : 0;
+        SEL cbSel = sel_registerName("instanceCountBuffer");
+        id rawCountBuf = [desc respondsToSelector:cbSel] ? ((id (*)(id, SEL))objc_msgSend)(desc, cbSel) : nil;
+        SEL coSel = sel_registerName("instanceCountBufferOffset");
+        NSUInteger countOff = [desc respondsToSelector:coSel] ? ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, coSel) : 0;
         NSUInteger descType = RDNA4RT_INST_DESC_INDIRECT;
         SEL dtSel = sel_registerName("instanceDescriptorType");
         if ([desc respondsToSelector:dtSel])

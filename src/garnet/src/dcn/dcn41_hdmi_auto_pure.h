@@ -312,60 +312,54 @@ inline HdmiNegotiatedMode probe_and_select_hdmi_mode(const uint8_t *edid,
 		return res;
 	}
 
-	// Collect all progressive EDID/CTA/DisplayID candidates directly (no console fallback synthesis).
-	rdna4edidmodes::DetailedTiming candidates[48] {};
+	// Score all progressive EDID/CTA/DisplayID candidates incrementally to stay well below 4 KiB kernel stacks.
+	constexpr size_t kScratchCap =
+		(rdna4edidmodes::MaxDisplayIdTimings > 16u) ? rdna4edidmodes::MaxDisplayIdTimings : 16u;
+	rdna4edidmodes::DetailedTiming scratch[kScratchCap] {};
 	size_t candCount = 0u;
-	auto pushCand = [&](const rdna4edidmodes::DetailedTiming &t) {
-		if (candCount >= 48u) return;
-		if (t.interlaced || !t.pixelClockHz || !t.width || !t.height || !t.hBlank || !t.vBlank) return;
-		if (t.hSyncOffset + t.hSyncWidth > t.hBlank || t.vSyncOffset + t.vSyncWidth > t.vBlank) return;
-		candidates[candCount++] = t;
-	};
-
-	rdna4edidmodes::DetailedTiming baseTimings[4] {};
-	const size_t nBase = rdna4edidmodes::parseBaseBlock(edid, baseTimings, 4u, nullptr);
-	for (size_t i = 0u; i < nBase; ++i) pushCand(baseTimings[i]);
-
-	size_t blockIndices[rdna4edidmodes::MaxBlocks] {};
-	const size_t validBlocks = rdna4edidmodes::readExtensions(edid, edidBytes, blockIndices);
-	for (size_t b = 1u; b < validBlocks; ++b) {
-		const uint8_t *ext = edid + blockIndices[b] * rdna4edidmodes::BlockSize;
-		if (ext[0] == 0x02u) {
-			rdna4edidmodes::DetailedTiming ctaDtds[6] {};
-			const size_t nCta = rdna4edidmodes::parseCtaBlock(ext, ctaDtds, 6u);
-			for (size_t i = 0u; i < nCta; ++i) pushCand(ctaDtds[i]);
-			rdna4edidmodes::DetailedTiming ctaVics[16] {};
-			const size_t nVic = rdna4edidmodes::parseCtaVics(ext, ctaVics, 16u);
-			for (size_t i = 0u; i < nVic; ++i) pushCand(ctaVics[i]);
-		} else if (ext[0] == 0x70u) {
-			rdna4edidmodes::DetailedTiming didTimings[rdna4edidmodes::MaxDisplayIdTimings] {};
-			const size_t nDid = rdna4edidmodes::parseDisplayIdBlock(ext, didTimings, rdna4edidmodes::MaxDisplayIdTimings);
-			for (size_t i = 0u; i < nDid; ++i) pushCand(didTimings[i]);
-		}
-	}
-
 	bool sawOverTmdsMode = false;
 	bool haveBest = false;
 	rdna4edidmodes::DetailedTiming best {};
 	uint64_t bestScore = 0ULL;
 
-	for (size_t i = 0u; i < candCount; ++i) {
-		const auto &t = candidates[i];
+	auto considerCand = [&](const rdna4edidmodes::DetailedTiming &t) {
+		if (candCount >= 48u) return;
+		if (t.interlaced || !t.pixelClockHz || !t.width || !t.height || !t.hBlank || !t.vBlank) return;
+		if (t.hSyncOffset + t.hSyncWidth > t.hBlank || t.vSyncOffset + t.vSyncWidth > t.vBlank) return;
+		candCount++;
 		const uint64_t pclkKhz64 = (t.pixelClockHz + 500ULL) / 1000ULL;
 		if (pclkKhz64 > kHdmiTmdsSafeCeilingKhz) {
 			sawOverTmdsMode = true;
-			continue;
+			return;
 		}
-		if (pclkKhz64 == 0ULL || pclkKhz64 > res.tmdsCeilingKhz) continue;
-		if (t.width < 640u || t.height < 480u || t.width > 7680u || t.height > 4320u) continue;
+		if (pclkKhz64 == 0ULL || pclkKhz64 > res.tmdsCeilingKhz) return;
+		if (t.width < 640u || t.height < 480u || t.width > 7680u || t.height > 4320u) return;
 		const uint32_t mhz = t.refreshMilliHz();
-		if (mhz < 24000u || mhz > 360000u) continue;
+		if (mhz < 24000u || mhz > 360000u) return;
 
 		const uint64_t score = mode_rank_score(t, preferAbi2Profile);
 		if (!haveBest || score > bestScore) {
 			haveBest = true;
 			best = t;
 			bestScore = score;
+		}
+	};
+
+	const size_t nBase = rdna4edidmodes::parseBaseBlock(edid, scratch, 4u, nullptr);
+	for (size_t i = 0u; i < nBase; ++i) considerCand(scratch[i]);
+
+	size_t blockIndices[rdna4edidmodes::MaxBlocks] {};
+	const size_t validBlocks = rdna4edidmodes::readExtensions(edid, edidBytes, blockIndices);
+	for (size_t b = 1u; b < validBlocks; ++b) {
+		const uint8_t *ext = edid + blockIndices[b] * rdna4edidmodes::BlockSize;
+		if (ext[0] == 0x02u) {
+			const size_t nCta = rdna4edidmodes::parseCtaBlock(ext, scratch, 6u);
+			for (size_t i = 0u; i < nCta; ++i) considerCand(scratch[i]);
+			const size_t nVic = rdna4edidmodes::parseCtaVics(ext, scratch, 16u);
+			for (size_t i = 0u; i < nVic; ++i) considerCand(scratch[i]);
+		} else if (ext[0] == 0x70u) {
+			const size_t nDid = rdna4edidmodes::parseDisplayIdBlock(ext, scratch, rdna4edidmodes::MaxDisplayIdTimings);
+			for (size_t i = 0u; i < nDid; ++i) considerCand(scratch[i]);
 		}
 	}
 

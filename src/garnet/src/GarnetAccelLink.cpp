@@ -13,6 +13,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
+#include <libkern/OSAtomic.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
@@ -56,7 +57,11 @@ volatile uint32_t gEverLinked { 0u };
 garnetmetal::VhookCounts gVhookCounts {};
 
 void ensure_link_lock() {
-    if (!gLinkLock) gLinkLock = IOLockAlloc();
+    if (__atomic_load_n(&gLinkLock, __ATOMIC_ACQUIRE)) return;
+    IOLock *l = IOLockAlloc();
+    if (l && !OSCompareAndSwapPtr(nullptr, l, &gLinkLock)) {
+        IOLockFree(l);
+    }
 }
 
 void publish_gva_properties(IOService *accel) {
@@ -153,7 +158,7 @@ void publish_gva_properties(IOService *accel) {
 
 void *op_device_open(void *accel, void *provider) {
     ensure_link_lock();
-    if (!accel || amdgpu::n1c_hung()) return nullptr;
+    if (!accel || !gLinkLock || amdgpu::n1c_hung()) return nullptr;
 
     AccelDeviceCtx *c = static_cast<AccelDeviceCtx *>(IOMalloc(sizeof(AccelDeviceCtx)));
     if (!c) return nullptr;
@@ -197,13 +202,21 @@ void op_device_close(void *ctx) {
     if (!ctx) return;
     ensure_link_lock();
     AccelDeviceCtx *c = static_cast<AccelDeviceCtx *>(ctx);
-    IOLockLock(gLinkLock);
-    if (gDevCtx == c) {
-        gDevCtx = nullptr;
-        gAccel = nullptr;
+    if (gLinkLock) {
+        IOLockLock(gLinkLock);
+        if (gDevCtx == c) {
+            gDevCtx = nullptr;
+            gAccel = nullptr;
+        }
+        __atomic_store_n(&gReady, 0u, __ATOMIC_RELEASE);
+        IOLockUnlock(gLinkLock);
+    } else {
+        if (gDevCtx == c) {
+            gDevCtx = nullptr;
+            gAccel = nullptr;
+        }
+        __atomic_store_n(&gReady, 0u, __ATOMIC_RELEASE);
     }
-    __atomic_store_n(&gReady, 0u, __ATOMIC_RELEASE);
-    IOLockUnlock(gLinkLock);
 
     if (c->stampMd) {
         c->stampMd->complete(kIODirectionInOut);
@@ -305,7 +318,7 @@ int32_t op_pre_register(void *, void *accelVoid) {
     }
 
     accel->setProperty("MetalPluginName", "GarnetMetal");
-    accel->setProperty("MetalPluginClassName", "GarnetMTLDevice");
+    accel->setProperty("MetalPluginClassName", "GarnetDevice");
     const uint32_t readyVal = garnetmetal::ready_at_publish(
         __atomic_load_n(&gReadyNo, __ATOMIC_ACQUIRE) != 0u, amdgpu::n1c_hung());
     accel->setProperty("Garnet,MaxBufferLength", static_cast<uint64_t>(4ull << 30), 64);

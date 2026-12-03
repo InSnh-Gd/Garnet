@@ -298,7 +298,9 @@ inline bool valid_prologue(const uint8_t bytes[4], uint64_t addr, uint64_t textL
     if (!bytes || addr < kKernelCanonicalMin || textHi <= textLo || addr < textLo || addr >= textHi) {
         return false;
     }
-    return bytes[0] == 0x55u && bytes[1] == 0x48u && bytes[2] == 0x89u && bytes[3] == 0xE5u;
+    return bytes[0] == 0x55u && bytes[1] == 0x48u &&
+           ((bytes[2] == 0x89u && bytes[3] == 0xE5u) ||
+            (bytes[2] == 0x8Bu && bytes[3] == 0xECu));
 }
 
 // ---- Freestanding Mach-O MH_FILESET / LC_SYMTAB helpers for SystemKernelExtensions.kc ----

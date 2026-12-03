@@ -16,6 +16,8 @@ extern kern_return_t _stop(kmod_info_t *ki, void *data);
 #if GARNET_BOOTKC_LATEBIND
 extern kern_return_t garnetaccel_bootkc_start(void);
 extern kern_return_t garnetaccel_bootkc_stop(void);
+#else
+extern kern_return_t garnetaccel_auxkc_start(void);
 #endif
 
 static kern_return_t garnetaccel_start(kmod_info_t *ki, void *data) {
@@ -24,7 +26,7 @@ static kern_return_t garnetaccel_start(kmod_info_t *ki, void *data) {
 #if GARNET_BOOTKC_LATEBIND
     return garnetaccel_bootkc_start();
 #else
-    return KERN_SUCCESS;
+    return garnetaccel_auxkc_start();
 #endif
 }
 

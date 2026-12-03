@@ -397,12 +397,16 @@ static MTLRenderPipelineReflection *gm_build_render_reflection(id dev,
     SEL initSel = sel_registerName("initWithVertexData:fragmentData:serializedVertexDescriptor:device:options:flags:");
     if (cls && vData.length && [cls instancesRespondToSelector:initSel] &&
         !rdna4_fn_is_glir(d.vertexFunction) && !(d.fragmentFunction && rdna4_fn_is_glir(d.fragmentFunction))) {
-        id vdescSer = (d.vertexDescriptor && [d.vertexDescriptor respondsToSelector:@selector(newSerializedDescriptor)])
-            ? ((id (*)(id, SEL))objc_msgSend)(d.vertexDescriptor, @selector(newSerializedDescriptor)) : nil;
-        GMReflectionFlags flags = { 0 };
-        id refl = ((id (*)(id, SEL, NSData *, NSData *, id, id, NSUInteger, GMReflectionFlags))objc_msgSend)(
-            [cls alloc], initSel, vData, fData, vdescSer, dev, options, flags);
-        if (refl) return (MTLRenderPipelineReflection *)refl;
+        @try {
+            id vdescSer = (d.vertexDescriptor && [d.vertexDescriptor respondsToSelector:@selector(newSerializedDescriptor)])
+                ? ((id (*)(id, SEL))objc_msgSend)(d.vertexDescriptor, @selector(newSerializedDescriptor)) : nil;
+            GMReflectionFlags flags = { 0 };
+            id refl = ((id (*)(id, SEL, NSData *, NSData *, id, id, NSUInteger, GMReflectionFlags))objc_msgSend)(
+                [cls alloc], initSel, vData, fData, vdescSer, dev, options, flags);
+            if (refl) return (MTLRenderPipelineReflection *)refl;
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
     }
     return rdna4_glir_render_reflection(d.vertexFunction, d.fragmentFunction, err);
 }
@@ -417,12 +421,16 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
     Class cls = NSClassFromString(@"MTLComputePipelineReflectionInternal");
     SEL initSel = sel_registerName("initWithSerializedData:serializedStageInputDescriptor:device:options:flags:");
     if (cls && cData.length && [cls instancesRespondToSelector:initSel] && !rdna4_fn_is_glir(fn)) {
-        id serStage = (stageIn && [stageIn respondsToSelector:@selector(newSerializedDescriptor)])
-            ? ((id (*)(id, SEL))objc_msgSend)(stageIn, @selector(newSerializedDescriptor)) : nil;
-        GMReflectionFlags flags = { 0 };
-        id refl = ((id (*)(id, SEL, NSData *, id, id, NSUInteger, GMReflectionFlags))objc_msgSend)(
-            [cls alloc], initSel, cData, serStage, dev, options, flags);
-        if (refl) return (MTLComputePipelineReflection *)refl;
+        @try {
+            id serStage = (stageIn && [stageIn respondsToSelector:@selector(newSerializedDescriptor)])
+                ? ((id (*)(id, SEL))objc_msgSend)(stageIn, @selector(newSerializedDescriptor)) : nil;
+            GMReflectionFlags flags = { 0 };
+            id refl = ((id (*)(id, SEL, NSData *, id, id, NSUInteger, GMReflectionFlags))objc_msgSend)(
+                [cls alloc], initSel, cData, serStage, dev, options, flags);
+            if (refl) return (MTLComputePipelineReflection *)refl;
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
     }
     return rdna4_glir_compute_reflection(fn, err);
 }

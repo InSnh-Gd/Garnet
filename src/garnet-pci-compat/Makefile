@@ -85,7 +85,7 @@ LINK_FLAGS := \
 	-nostdlib -Xlinker -kext -Wl,-no_deduplicate \
 	-L$(KMOD_LIBDIR)
 
-FORBIDDEN_UNDEF_RE := Garnet|garnet::|garnet_pci|RDNA4|rdna4|pcibarcompat|Lilu
+FORBIDDEN_UNDEF_RE := Garnet|garnet::|garnet_pci|RDNA4|rdna4|pcibarcompat|Lilu|___chkstk_darwin|___cxa_pure_virtual|___udivti3|___divti3
 
 .PHONY: all test clean
 
@@ -110,6 +110,10 @@ $(KEXT_EXEC): $(OBJS)
 		rm -f $@; \
 		exit 1; \
 	fi
+	@python3 -c 'import subprocess, sys; \
+		syms = {p[-1]: p[-2] for l in subprocess.run(sys.argv[1].split() + [sys.argv[2]], capture_output=True, text=True, check=True).stdout.splitlines() for p in (l.split(),) if len(p) >= 3}; \
+		kbad = [(k, syms.get(k)) for k in ("_kmod_info", "__realmain", "__antimain") if syms.get(k, "") not in set("DdBbSs")] + [(k, syms.get(k)) for k in ("__start", "__stop") if syms.get(k, "") not in set("Tt")]; \
+		(sys.stderr.write(f"error: invalid kmod ABI symbol(s) in {sys.argv[2]}: {kbad}\n"), sys.exit(1)) if kbad else None' "$(NM)" "$@" || { rm -f $@; exit 1; }
 
 $(KEXT_PLST): Info.plist
 	@mkdir -p $(dir $@)

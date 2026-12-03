@@ -12,6 +12,7 @@
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <libkern/OSAtomic.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
@@ -34,7 +35,11 @@ AMDGarnetPrimaryFramebuffer *gPrimaryFb                { nullptr };
 volatile uint32_t            gSystemTransitionsBlocked { 0u };
 
 void ensure_primary_fb_lock() {
-    if (!gPrimaryFbRegLock) gPrimaryFbRegLock = IOLockAlloc();
+    if (__atomic_load_n(&gPrimaryFbRegLock, __ATOMIC_ACQUIRE)) return;
+    IOLock *l = IOLockAlloc();
+    if (l && !OSCompareAndSwapPtr(nullptr, l, &gPrimaryFbRegLock)) {
+        IOLockFree(l);
+    }
 }
 
 AMDGarnetPrimaryFramebuffer *retain_primary_fb() {
@@ -70,6 +75,7 @@ IOService *AMDGarnetPrimaryFramebuffer::probe(IOService *provider, SInt32 *score
 
 bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     ensure_primary_fb_lock();
+    if (!gPrimaryFbRegLock) return false;
     fPci = OSDynamicCast(IOPCIDevice, provider);
     if (!fPci) return false;
 
@@ -145,6 +151,13 @@ void AMDGarnetPrimaryFramebuffer::stop(IOService *provider) {
 }
 
 void AMDGarnetPrimaryFramebuffer::free(void) {
+    if (gPrimaryFbRegLock) {
+        IOLockLock(gPrimaryFbRegLock);
+        if (gPrimaryFb == this) gPrimaryFb = nullptr;
+        IOLockUnlock(gPrimaryFbRegLock);
+    } else if (gPrimaryFb == this) {
+        gPrimaryFb = nullptr;
+    }
     if (fFbLock) {
         IOLockFree(fFbLock);
         fFbLock = nullptr;

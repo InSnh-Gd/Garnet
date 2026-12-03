@@ -65,6 +65,11 @@ inline void write_ro_bytes(uintptr_t dstAddr, const uint8_t *src, size_t len) {
     }
 }
 
+inline void serialize_icache(void) {
+    uint32_t eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) :: "memory");
+}
+
 void install_detour_locked(uintptr_t trampolineAddr, const uint8_t *trampolineBytes, size_t trampLen,
                            uintptr_t entryAddr, const uint8_t *detourBytes, size_t detourLen) {
     const boolean_t prevInts = ml_set_interrupts_enabled(FALSE);
@@ -75,6 +80,7 @@ void install_detour_locked(uintptr_t trampolineAddr, const uint8_t *trampolineBy
     write_ro_bytes(trampolineAddr, trampolineBytes, trampLen);
     write_ro_bytes(entryAddr, detourBytes, detourLen);
     __asm__ volatile("mfence" ::: "memory");
+    serialize_icache();
 
     if (wp) write_cr0(cr0);
     ml_set_interrupts_enabled(prevInts);
@@ -88,6 +94,7 @@ void restore_detour_locked(uintptr_t entryAddr, const uint8_t *origBytes, size_t
 
     write_ro_bytes(entryAddr, origBytes, origLen);
     __asm__ volatile("mfence" ::: "memory");
+    serialize_icache();
 
     if (wp) write_cr0(cr0);
     ml_set_interrupts_enabled(prevInts);

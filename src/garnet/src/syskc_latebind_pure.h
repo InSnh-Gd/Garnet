@@ -553,7 +553,10 @@ inline LateBindStatus verify_x86_64_prologue(const uint8_t bytes[4], uint64_t li
     if (textHi <= textLo || liveAddr < textLo || liveAddr >= textHi) {
         return LateBindStatus::kPrologueOutsideText;
     }
-    if (bytes[0] != 0x55u || bytes[1] != 0x48u || bytes[2] != 0x89u || bytes[3] != 0xE5u) {
+    const bool movRbpRsp =
+        (bytes[2] == 0x89u && bytes[3] == 0xE5u) ||
+        (bytes[2] == 0x8Bu && bytes[3] == 0xECu);
+    if (bytes[0] != 0x55u || bytes[1] != 0x48u || !movRbpRsp) {
         return LateBindStatus::kPrologueInvalid;
     }
     return LateBindStatus::kOk;

@@ -20,8 +20,10 @@ static kern_return_t garnet_driver_kmod_stop(kmod_info_t *ki, void *data) {
     return KERN_SUCCESS;
 }
 
+__attribute__((visibility("default")))
 KMOD_EXPLICIT_DECL(org.garnet.driver, GARNET_KEXT_VERSION_STR, _start, _stop)
 
 /* libkmod c_start/c_stop dereference these globals as function pointers. */
 __private_extern__ kmod_start_func_t *_realmain = garnet_driver_kmod_start;
 __private_extern__ kmod_stop_func_t  *_antimain = garnet_driver_kmod_stop;
+__private_extern__ int                _kext_apple_cc = __APPLE_CC__;

@@ -186,8 +186,9 @@ void own_text_bounds(uintptr_t anchor, uintptr_t &lo, uintptr_t &hi) {
 }
 
 LateBindStatus resolve_and_verify_syskc(bool registerClasses) {
-    // Demand-load IOGraphicsFamily via BootKC KPI so its OSMetaClass & vtable are resident.
+    // Demand-load both SysKC families so dual-anchor KASLR proof never falls back to a single anchor.
     (void)OSKextLoadKextWithIdentifier(kIOGraphicsBundleID);
+    (void)OSKextLoadKextWithIdentifier(kIOAccel2BundleID);
 
     const OSMetaClass *liveFbMeta = lookup_metaclass("IOFramebuffer");
     if (!liveFbMeta) return LateBindStatus::kMissingSymbol;
@@ -354,12 +355,12 @@ LateBindStatus resolve_and_verify_syskc(bool registerClasses) {
 
     uint64_t slide = 0ULL;
     const uint64_t liveFbAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(liveFbMeta));
-    if (haveAccDiskAnchor && liveAccMeta) {
-        const uint64_t liveAccAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(liveAccMeta));
-        st = verify_dual_anchor_slide(liveFbAddr, queries[0].diskAddr, liveAccAddr, diskAccMetaAddr, slide);
-    } else {
-        st = verify_single_anchor_slide(liveFbAddr, queries[0].diskAddr, slide);
+    if (!haveAccDiskAnchor || !liveAccMeta) {
+        freeGfxSymtab();
+        return LateBindStatus::kMissingSymbol;
     }
+    const uint64_t liveAccAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(liveAccMeta));
+    st = verify_dual_anchor_slide(liveFbAddr, queries[0].diskAddr, liveAccAddr, diskAccMetaAddr, slide);
     if (st != LateBindStatus::kOk) {
         freeGfxSymtab();
         return st;

@@ -178,6 +178,7 @@ BASE_FLAGS := \
 	-Wall -Os -g -MMD -MP \
 	-nostdinc -fno-builtin -fno-common -fno-stack-protector -fno-jump-tables \
 	-mkernel -mno-sse -mno-mmx -mno-80387 -mno-red-zone \
+	-Wframe-larger-than=3072 -Werror=frame-larger-than \
 	$(COMMON_DEFS) $(SDK_INCLUDES)
 
 CFLAGS   := -std=c11 $(BASE_FLAGS)
@@ -325,8 +326,10 @@ $(EXEC): $(OBJS) | $(MACOS_DIR)
 		bs = [s for s in undefs if sre.search(s)] if latebind == 1 else []; \
 		(sys.stderr.write("FAIL: GARNET_BOOTKC_LATEBIND=1 static SysKC undefs:\n" + "\n".join("  " + s for s in bs[:40]) + "\n"), sys.exit(1)) if bs else None; \
 		syms = {p[-1]: p[-2] for l in subprocess.run([nm, binary], capture_output=True, text=True, check=True).stdout.splitlines() for p in (l.split(),) if len(p) >= 3}; \
-		kbad = [k for k in ("__realmain", "__antimain") if syms.get(k, "") not in set("DdBbSs")]; \
-		(sys.stderr.write(f"FAIL: kmod pointer symbol(s) not in data section: {[(k, syms.get(k)) for k in kbad]}\n"), sys.exit(1)) if kbad else None; \
+		kbad = [(k, syms.get(k)) for k in ("_kmod_info", "__realmain", "__antimain") if syms.get(k, "") not in set("DdBbSs")] + [(k, syms.get(k)) for k in ("__start", "__stop") if syms.get(k, "") not in set("Tt")]; \
+		(sys.stderr.write(f"FAIL: invalid kmod ABI symbol(s): {kbad}\n"), sys.exit(1)) if kbad else None; \
+		fbad = [s for s in undefs if s in ("___chkstk_darwin", "___cxa_pure_virtual", "___udivti3", "___divti3")]; \
+		(sys.stderr.write(f"FAIL: forbidden kernel runtime import(s): {fbad}\n"), sys.exit(1)) if fbad else None; \
 		print(f"post-link symbol audit: OK ({len(undefs)} kernel KPI imports, 0 unresolved internals)")' \
 		"$(NM)" "$@" "$(GARNET_BOOTKC_LATEBIND)"
 

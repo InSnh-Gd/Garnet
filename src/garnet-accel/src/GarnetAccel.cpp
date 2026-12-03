@@ -479,6 +479,15 @@ bool run_layout_gate() {
 
 } // namespace
 
+// Run the IOAcceleratorFamily2 size/vtable gate in kmod_start before IOKit can
+// instantiate GarnetAccelerator on an incompatible macOS 26.x point release.
+extern "C" kern_return_t garnetaccel_auxkc_start(void) {
+    if (garnet_aux_killed()) {
+        return KERN_SUCCESS;
+    }
+    return run_layout_gate() ? KERN_SUCCESS : KERN_FAILURE;
+}
+
 // ---- Naked placeholder tail-jump helpers ----
 
 extern "C" IOAccelStatistics2 *garnet_accel_new_statistics(GarnetAccelerator *self) {

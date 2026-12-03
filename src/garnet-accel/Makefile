@@ -45,7 +45,9 @@ COMMON_KEXT_FLAGS := \
 	-fno-builtin \
 	-fno-common \
 	-fno-stack-protector \
-	-mno-sse -mno-sse2 -mno-mmx -mno-3dnow -mno-avx -msoft-float \
+	-fno-jump-tables \
+	-mno-sse -mno-sse2 -mno-mmx -mno-80387 -mno-3dnow -mno-avx -mno-red-zone -msoft-float \
+	-Wframe-larger-than=3072 -Werror=frame-larger-than \
 	-D_FORTIFY_SOURCE=0 \
 	-DAPPLE -DNeXT -DDRIVER_PRIVATE -DKERNEL -DKERNEL_PRIVATE \
 	-DGARNET_BOOTKC_LATEBIND=$(GARNET_BOOTKC_LATEBIND) \
@@ -117,10 +119,14 @@ ifeq ($(strip $(KEXT_LD)),)
 else
 	$(KEXT_LD) -arch x86_64 -kext -macosx_version_min 11.0 $(OBJS) $(KMOD_LIBS) -o $@
 endif
-	@if $(GARNET_NM) -u $@ | grep -E 'Garnet|garnet'; then \
-		echo "FAIL: unexpected undefined Garnet symbol in $@" >&2; \
+	@if $(GARNET_NM) -u $@ | grep -E 'Garnet|garnet|___chkstk_darwin|___cxa_pure_virtual|___udivti3|___divti3'; then \
+		echo "FAIL: unexpected undefined Garnet or runtime symbol in $@" >&2; \
 		exit 1; \
 	fi
+	@$(PYTHON) -c 'import subprocess, sys; \
+		syms = {p[-1]: p[-2] for l in subprocess.run([sys.argv[1], sys.argv[2]], capture_output=True, text=True, check=True).stdout.splitlines() for p in (l.split(),) if len(p) >= 3}; \
+		kbad = [(k, syms.get(k)) for k in ("_kmod_info", "__realmain", "__antimain") if syms.get(k, "") not in set("DdBbSs")] + [(k, syms.get(k)) for k in ("__start", "__stop") if syms.get(k, "") not in set("Tt")]; \
+		(sys.stderr.write(f"FAIL: invalid kmod ABI symbol(s) in {sys.argv[2]}: {kbad}\n"), sys.exit(1)) if kbad else None' "$(GARNET_NM)" "$@"
 ifeq ($(GARNET_BOOTKC_LATEBIND),1)
 	@if $(GARNET_NM) -u $@ | grep -E 'IOGraphicsAccelerator2|IOAccel|IOFramebuffer'; then \
 		echo "FAIL: static SysKC symbol leaked into GARNET_BOOTKC_LATEBIND=1 binary" >&2; \

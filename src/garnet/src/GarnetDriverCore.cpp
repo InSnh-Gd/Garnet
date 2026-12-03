@@ -9,7 +9,10 @@
 
 #include "GarnetDriver.hpp"
 
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IONVRAM.h>
 #include <kern/clock.h>
+#include <libkern/OSAtomic.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
@@ -27,6 +30,7 @@
 #include "webkit_mmap_hook.hpp"
 #include "amd/amdgpu_gmc.h"
 #include "amd/amdgpu_log.h"
+#include "amd/garnet_boot_seq_pure.h"
 #include "amd/garnet_submit_internal.hpp"
 #include "amd/garnet_telemetry.hpp"
 #include "amd/gmc_tlb83_pure.h"
@@ -37,6 +41,7 @@
 #include "amd/sdma_dcc.h"
 #include "amd/thm_telemetry_pure.h"
 #include "dcn/dcn.hpp"
+#include "fw/fw_table.h"
 
 #define super IOService
 
@@ -48,10 +53,77 @@ namespace {
 
 IOLock       *gDriverSingletonLock { nullptr };
 GarnetDriver *gActiveDriver        { nullptr };
+uint32_t      gWatchdogArmedThisBoot { 0u };
+
+void ensure_lock_once(IOLock **slot) {
+    if (__atomic_load_n(slot, __ATOMIC_ACQUIRE)) return;
+    IOLock *l = IOLockAlloc();
+    if (l && !OSCompareAndSwapPtr(nullptr, l, slot)) {
+        IOLockFree(l);
+    }
+}
 
 void ensure_driver_locks() {
-    if (!gDriverSingletonLock) gDriverSingletonLock = IOLockAlloc();
-    if (!gVramMmLock) gVramMmLock = IOLockAlloc();
+    ensure_lock_once(&gDriverSingletonLock);
+    ensure_lock_once(&gVramMmLock);
+}
+
+void clear_active_driver(GarnetDriver *self) {
+    if (!gDriverSingletonLock) {
+        if (__atomic_load_n(&gActiveDriver, __ATOMIC_ACQUIRE) == self) {
+            __atomic_store_n(&gActiveDriver, nullptr, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+    IOLockLock(gDriverSingletonLock);
+    if (gActiveDriver == self) gActiveDriver = nullptr;
+    IOLockUnlock(gDriverSingletonLock);
+}
+
+uint32_t read_watchdog_nvram_count() {
+    IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!options) return 0u;
+    OSObject *prop = options->copyProperty(GARNET_WATCHDOG_NVRAM_KEY);
+    options->release();
+    if (!prop) return 0u;
+    uint32_t count = 0u;
+    if (OSData *data = OSDynamicCast(OSData, prop)) {
+        count = garnet_watchdog_parse_count(
+            static_cast<const uint8_t *>(data->getBytesNoCopy()), data->getLength());
+    } else if (OSString *str = OSDynamicCast(OSString, prop)) {
+        count = garnet_watchdog_parse_count(
+            reinterpret_cast<const uint8_t *>(str->getCStringNoCopy()), str->getLength());
+    }
+    prop->release();
+    return count;
+}
+
+void write_watchdog_nvram_count(uint32_t count) {
+    char buf[8] {};
+    const size_t len = garnet_watchdog_format_count(count, buf, sizeof(buf));
+    if (len == 0u) return;
+    IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!options) return;
+    if (OSData *data = OSData::withBytes(buf, static_cast<unsigned int>(len))) {
+        (void)options->setProperty(GARNET_WATCHDOG_NVRAM_KEY, data);
+        data->release();
+        if (IODTNVRAM *nvram = OSDynamicCast(IODTNVRAM, options)) {
+            nvram->sync();
+        }
+    }
+    options->release();
+}
+
+const char *probe_verdict_name(garnetboot::ProbeVerdict v) {
+    switch (v) {
+    case garnetboot::ProbeVerdict::Admit:              return "admit";
+    case garnetboot::ProbeVerdict::KillSwitch:         return "kill-switch";
+    case garnetboot::ProbeVerdict::UnsupportedPci:     return "unsupported-pci";
+    case garnetboot::ProbeVerdict::KickerSilicon:      return "kicker-silicon";
+    case garnetboot::ProbeVerdict::FirmwareIncomplete: return "firmware-incomplete";
+    case garnetboot::ProbeVerdict::WatchdogParked:     return "watchdog-parked";
+    }
+    return "unknown";
 }
 
 uint64_t core_now_ns() {
@@ -98,7 +170,33 @@ bool garnet_probe_admit_pci(IOPCIDevice *pci, const char *who,
     const uint8_t rev = static_cast<uint8_t>(pci->configRead32(kIOPCIConfigRevisionID) & 0xFFu);
     if (vendor != 0x1002u) return false;
     const amdgpu::AsicInfo *info = amdgpu::asic_from_pci(vendor, device);
-    if (!info) return false;
+
+    uint32_t garnetArg = 1u;
+    const bool garnetPresent = PE_parse_boot_argn("garnet", &garnetArg, sizeof(garnetArg));
+    uint32_t wdArg = 1u;
+    const bool wdBypass = PE_parse_boot_argn("garnet-watchdog", &wdArg, sizeof(wdArg)) && wdArg == 0u;
+    const bool wdArmed = (__atomic_load_n(&gWatchdogArmedThisBoot, __ATOMIC_ACQUIRE) != 0u);
+    const uint32_t wdCount = wdArmed ? 0u : read_watchdog_nvram_count();
+
+    const garnetboot::ProbeGateIn gateIn {
+        garnetPresent,
+        garnetArg,
+        info != nullptr,
+        amdgpu::asic_is_kicker(device, rev),
+        info ? amdgpu::fw_chip_complete(info) : false,
+        wdBypass,
+        wdArmed,
+        wdCount,
+    };
+    const garnetboot::ProbeVerdict verdict = garnetboot::probe_gate(gateIn);
+    if (verdict != garnetboot::ProbeVerdict::Admit) {
+        if (info || verdict != garnetboot::ProbeVerdict::UnsupportedPci) {
+            RDNA4LOG("%s: declined PCI 1002:%04x rev 0x%02x (%s, watchdog=%u)",
+                     who ? who : "probe", device, rev, probe_verdict_name(verdict), wdCount);
+        }
+        return false;
+    }
+
     if (outAsic) *outAsic = info;
     if (outDevice) *outDevice = device;
     if (outRev) *outRev = rev;
@@ -191,6 +289,7 @@ IOService *GarnetDriver::probe(IOService *provider, SInt32 *score) {
 bool GarnetDriver::start(IOService *provider) {
     if (!super::start(provider)) return false;
     ensure_driver_locks();
+    if (!gDriverSingletonLock || !gVramMmLock) return false;
 
     pciDevice = OSDynamicCast(IOPCIDevice, provider);
     if (!pciDevice) return false;
@@ -199,6 +298,28 @@ bool GarnetDriver::start(IOService *provider) {
     }
     pciVendor = 0x1002u;
     amdgpu::asic_select(asicInfo);
+
+    // Arm the NVRAM boot-failure watchdog once per boot before touching GPU MMIO/BARs.
+    {
+        uint32_t wdArg = 1u;
+        const bool wdBypass = PE_parse_boot_argn("garnet-watchdog", &wdArg, sizeof(wdArg)) && wdArg == 0u;
+        uint32_t expected = 0u;
+        if (__atomic_compare_exchange_n(&gWatchdogArmedThisBoot, &expected, 1u, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            const WatchdogDecisionResult wd = garnet_watchdog_decide(true, wdBypass, read_watchdog_nvram_count());
+            if (wd.decision == kWatchdogPark) {
+                RDNA4LOG("start: parked by boot watchdog before hardware bring-up");
+                return false;
+            }
+            if (wd.decision == kWatchdogArm) {
+                write_watchdog_nvram_count(wd.nextCount);
+                setProperty("Garnet,Watchdog", "armed");
+                setProperty("Garnet,WatchdogCount", static_cast<uint64_t>(wd.nextCount), 32);
+            } else if (wd.decision == kWatchdogBypassed) {
+                setProperty("Garnet,Watchdog", "bypassed");
+            }
+        }
+    }
 
     displayPeerLock = IOLockAlloc();
     pmLock          = IOLockAlloc();
@@ -240,6 +361,7 @@ bool GarnetDriver::start(IOService *provider) {
 
     if (!mapBars()) {
         RDNA4LOG("start: BAR mapping failed");
+        clear_active_driver(this);
         garnet_boot_cancel(this);
         return false;
     }
@@ -252,6 +374,8 @@ bool GarnetDriver::start(IOService *provider) {
 
     if (!loadIpDiscovery()) {
         RDNA4LOG("start: IP discovery failed");
+        unmapBars();
+        clear_active_driver(this);
         garnet_boot_cancel(this);
         return false;
     }
@@ -341,16 +465,13 @@ void GarnetDriver::stop(IOService *provider) {
     restorePcieAtomicReq();
     unmapBars();
 
-    {
-        IOLockLock(gDriverSingletonLock);
-        if (gActiveDriver == this) gActiveDriver = nullptr;
-        IOLockUnlock(gDriverSingletonLock);
-    }
+    clear_active_driver(this);
 
     super::stop(provider);
 }
 
 void GarnetDriver::free(void) {
+    clear_active_driver(this);
     if (vfctCopy) {
         IOFree(vfctCopy, vfctSize);
         vfctCopy = nullptr;
