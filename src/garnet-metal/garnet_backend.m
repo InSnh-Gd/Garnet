@@ -591,15 +591,18 @@ GARNET_INTERNAL rdna4dc_caps rdna4_device_caps(void) {
     if (nheaps == 0u && vramBytes > 0ull) {
         heaps[nheaps++] = (rdna4dc_heap){ .size = vramBytes, .device_local = 1 };
     }
+    /* Non-WindowServer apps are capped at 75% of VRAM (matching kernel app_vram_cap_bytes());
+     * WindowServer keeps the full VRAM budget. */
+    const uint64_t budgetBytes = rdna4_is_ws() ? vramBytes : ((vramBytes * 3ull) / 4ull);
     rdna4dc_properties p = {
         .name = props->deviceName[0] ? props->deviceName : "AMD Radeon (native Vulkan)",
         .heaps = heaps,
         .heap_count = nheaps,
         .storage_buffer_range = props->limits.maxStorageBufferRange ? (uint64_t)props->limits.maxStorageBufferRange : (UINT64_C(2) << 30),
-        .allocation_size = vramBytes,
-        .logical_buffer_size = vramBytes,
-        .allocation_budget = vramBytes,
-        .budget_valid = vramBytes > 0ull ? 1 : 0,
+        .allocation_size = budgetBytes,
+        .logical_buffer_size = budgetBytes,
+        .allocation_budget = budgetBytes,
+        .budget_valid = budgetBytes > 0ull ? 1 : 0,
         .addressing64 = RDNA4R.bufferAddress ? 1 : 0,
         .workgroup_size = {
             props->limits.maxComputeWorkGroupSize[0] ? props->limits.maxComputeWorkGroupSize[0] : 1024u,
@@ -611,13 +614,14 @@ GARNET_INTERNAL rdna4dc_caps rdna4_device_caps(void) {
         .subgroup_size = RDNA4R.subgroupSize ? RDNA4R.subgroupSize : 32u,
     };
     rdna4dc_caps c = rdna4dc_from_properties(&p);
-    /* Ensure 64-bit BDA devices expose full VRAM single-buffer length (not clamped to 128 MiB). */
-    if (vramBytes > 0ull && c.working_set < vramBytes) {
-        c.working_set = vramBytes;
-        c.allocation_budget = vramBytes;
+    /* Ensure 64-bit BDA devices expose full app/WS budget (not clamped to 128 MiB),
+     * while strictly bounding non-WS processes to 75% appBudget. */
+    if (budgetBytes > 0ull) {
+        if (c.working_set < budgetBytes || c.working_set > budgetBytes) c.working_set = budgetBytes;
+        if (c.allocation_budget < budgetBytes || c.allocation_budget > budgetBytes) c.allocation_budget = budgetBytes;
     }
-    if (RDNA4R.bufferAddress && vramBytes > c.buffer_length) {
-        c.buffer_length = vramBytes;
+    if (RDNA4R.bufferAddress && budgetBytes > 0ull) {
+        c.buffer_length = budgetBytes;
     }
     return c;
 }

@@ -76,13 +76,6 @@ static void gm_heap_span_retire_cb(void *arg) {
 
 GARNET_INTERNAL void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t allocId, uint64_t retireSerial) {
     if (!heap || !allocId) return;
-    uint64_t done = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
-    if (retireSerial <= done) {
-        pthread_mutex_lock(&heap->_allocMu);
-        gm_heap_alloc_free(&heap->_alloc, allocId);
-        pthread_mutex_unlock(&heap->_allocMu);
-        return;
-    }
     gm_heap_span_retire_t *ctx = (gm_heap_span_retire_t *)malloc(sizeof(*ctx));
     if (!ctx) {
         pthread_mutex_lock(&heap->_allocMu);

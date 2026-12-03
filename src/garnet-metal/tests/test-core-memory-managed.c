@@ -380,12 +380,78 @@ static void test_v021_slab_bda_per_span_defer_zerofill_and_dirty_shift(void) {
     mock_vk_destroy(&mv);
 }
 
+typedef struct {
+    mock_vk_state_t *mv;
+    uint32_t         expected_bufs;
+    uint32_t         expected_mems;
+    int              ran;
+} defer_order_cb_ctx_t;
+
+static void defer_order_verify_cb(void *arg) {
+    defer_order_cb_ctx_t *c = (defer_order_cb_ctx_t *)arg;
+    /* Queued defer_buffer(ser) MUST have destroyed VkBuffer (1u) & freed VkDeviceMemory (2u) BEFORE cb runs! */
+    assert(mock_vk_live_count(c->mv, 1u) == c->expected_bufs);
+    assert(mock_vk_live_count(c->mv, 2u) == c->expected_mems);
+    c->ran++;
+}
+
+static void test_v021_defer_callback_fifo_ordering_on_completed_serial(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mock_vk_bind_current(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 0ull);
+
+    /* Allocate a standalone VkBuffer + VkDeviceMemory directly. */
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = 4096u,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    };
+    VkBuffer buf = VK_NULL_HANDLE;
+    assert(dev.vk.create_buffer(dev.dev, &bci, NULL, &buf) == VK_SUCCESS);
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = 4096u,
+        .memoryTypeIndex = 2u,
+    };
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    assert(dev.vk.allocate_memory(dev.dev, &mai, NULL, &mem) == VK_SUCCESS);
+    assert(mock_vk_live_count(&mv, 1u) == 1u && mock_vk_live_count(&mv, 2u) == 1u);
+
+    /* Defer buffer+mem at serial 5 while completed_serial is 4 -> stays queued. */
+    gm_memory_pool_complete_serial(&pool, 4ull);
+    gm_memory_pool_defer_buffer(&pool, buf, mem, 4096ull, 2u, false, 5ull);
+    assert(mock_vk_live_count(&mv, 1u) == 1u && mock_vk_live_count(&mv, 2u) == 1u);
+
+    /* Race condition: completed_serial advances to 5 BEFORE defer_callback(5) is called!
+     * defer_callback(5) MUST drain the queued defer_buffer(5) FIRST before invoking cb. */
+    gm_memory_pool_complete_serial(&pool, 5ull);
+    defer_order_cb_ctx_t octx = { .mv = &mv, .expected_bufs = 0u, .expected_mems = 0u, .ran = 0 };
+    gm_memory_pool_defer_callback(&pool, defer_order_verify_cb, &octx, 5ull);
+    assert(octx.ran == 1);
+    assert(mock_vk_live_count(&mv, 1u) == 0u && mock_vk_live_count(&mv, 2u) == 0u);
+
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_vram_counter_isolation_and_heap_placement();
     test_managed_adaptive_promotion_bda_and_hysteresis();
     test_managed_killswitches();
     test_shared_vram_large_buffer_and_oom_fallback();
     test_v021_slab_bda_per_span_defer_zerofill_and_dirty_shift();
+    test_v021_defer_callback_fifo_ordering_on_completed_serial();
     puts("PASS test-core-memory-managed");
     return 0;
 }

@@ -769,19 +769,24 @@ void gm_memory_pool_defer_image(gm_memory_pool_t *p, VkImage img, VkImageView vi
 void gm_memory_pool_defer_callback(gm_memory_pool_t *p, gm_retire_cb_fn cb, void *ctx,
                                    uint64_t retire_serial) {
     if (!p || !cb) return;
-    const uint64_t completed = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
-    if (retire_serial <= completed) {
-        cb(ctx);
-        return;
-    }
     gm_retire_item_t it = {
         .retire_serial = retire_serial,
         .cb = cb,
         .cb_ctx = ctx,
     };
+    gm_retire_cb_list_t cbs = { 0 };
     gm_mutex_lock(&p->pool_mu);
+    /* Always enqueue FIFO behind earlier defer_buffer/defer_image items so cb NEVER
+     * overtakes queued Vulkan handle destruction at the same or earlier serial. */
     gm_pool_push_retire_locked(p, &it);
+    const uint64_t completed = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
+    if (retire_serial <= completed) {
+        const uint64_t now_ns = (p->vkd && p->vkd->plat.now_ns_fn)
+            ? p->vkd->plat.now_ns_fn(p->vkd->plat.ctx) : gm_posix_now_ns(NULL);
+        gm_pool_reap_locked(p, completed, now_ns, &cbs);
+    }
     gm_mutex_unlock(&p->pool_mu);
+    gm_retire_cb_list_run(&cbs);
 }
 
 /* ---- MTLHeapTypeAutomatic VRAM vs Cached-GTT Separation & Placement Validation ---- */

@@ -429,9 +429,14 @@ static void gm_nocopy_dealloc_cb(void *arg) {
     free(c);
 }
 
+static void gm_ios_cf_release_cb(void *arg) {
+    if (arg) CFRelease((CFTypeRef)arg);
+}
+
 - (void)dealloc {
     gm_buf_reg_remove(self);
     uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
+    BOOL deferredImportMem = NO;
     if (_hasManaged) {
         gm_managed_buf_destroy(&RDNA4R.managedMgr, &_managed, ser);
         _buf = VK_NULL_HANDLE;
@@ -450,6 +455,7 @@ static void gm_nocopy_dealloc_cb(void *arg) {
                 gm_memory_pool_defer_buffer(&RDNA4P.core, deferBuf, _mem.mem,
                                             (uint64_t)_mem.size, _mem.mt, false, ser);
                 memset(&_mem, 0, sizeof(_mem));
+                deferredImportMem = YES;
             } else {
                 if (deferBuf != VK_NULL_HANDLE && RDNA4R.ok) {
                     gm_memory_pool_defer_buffer(&RDNA4P.core, deferBuf, VK_NULL_HANDLE, 0ull, 0u, false, ser);
@@ -461,7 +467,11 @@ static void gm_nocopy_dealloc_cb(void *arg) {
         }
     }
     if (_ios) {
-        CFRelease(_ios);
+        if (deferredImportMem) {
+            gm_memory_pool_defer_callback(&RDNA4P.core, gm_ios_cf_release_cb, (void *)_ios, ser);
+        } else {
+            CFRelease(_ios);
+        }
         _ios = NULL;
     }
     if (_deallocator) {
