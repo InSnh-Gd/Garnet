@@ -30,7 +30,7 @@ uint32_t kcq_ring_write_locked(ComputeQueue &cq, const uint32_t *src, uint32_t d
 } // namespace
 
 IOReturn kcq_ring_put_locked(const uint32_t *dw, uint32_t n) {
-    if (!gCtx || !gCtx->dev || !gCtx->kcq.inited || !gCtx->kcq.mapped || !dw || n == 0u) {
+    if (!gCtx || !gCtx->dev || !gCtx->kcq.inited || !gCtx->kcq.mapped || !dw || n == 0u || n > 512u) {
         return kIOReturnNotReady;
     }
     auto &cq = gCtx->kcq;
@@ -38,23 +38,33 @@ IOReturn kcq_ring_put_locked(const uint32_t *dw, uint32_t n) {
     const uint32_t freeDw = ring_free64(rptr, cq.wptr, cq.ring_ptr_mask);
     if (!ring_has_space(freeDw, n)) return kIOReturnBusy;
 
-    uint32_t pkt[320];
-    if (n > 320u) return kIOReturnBadArgument;
-    memcpy(pkt, dw, static_cast<size_t>(n) * sizeof(uint32_t));
-    if (n1c_irq_wait_enabled(gCtx) && rdna4native::irqwait::has_trailing_release_mem(pkt, n)) {
-        pkt[n - 6u] = rdna4native::irqwait::dw2_with_eop_int(pkt[n - 6u]);
+    if (n1c_irq_wait_enabled(gCtx) && rdna4native::irqwait::has_trailing_release_mem(dw, n)) {
+        if (n > 8u) (void)kcq_ring_write_locked(cq, dw, n - 8u);
+        uint32_t tail[8];
+        memcpy(tail, dw + (n - 8u), sizeof(tail));
+        tail[2] = rdna4native::irqwait::dw2_with_eop_int(tail[2]);
+        (void)kcq_ring_write_locked(cq, tail, 8u);
+    } else {
+        (void)kcq_ring_write_locked(cq, dw, n);
     }
-    (void)kcq_ring_write_locked(cq, pkt, n);
     WDOORBELL64(*gCtx->dev, static_cast<uint64_t>(cq.doorbell_index) * kCPDoorbellStride, cq.wptr);
     return kIOReturnSuccess;
 }
 
-IOReturn kcq_submit(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint32_t *ibBytes,
-                    uint32_t nIbs, bool hasFence, uint64_t fenceAddr, uint64_t *outTaggedSeq) {
+IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint32_t *ibBytes,
+                             uint32_t nIbs, bool hasFence, uint64_t fenceAddr,
+                             const timeline::GpuTimelineOp *waits, uint32_t nWaits,
+                             const timeline::GpuTimelineOp *sigs, uint32_t nSigs,
+                             uint64_t *outTaggedSeq) {
     if (!s || !outTaggedSeq || !gCtx || !gCtx->dev || !gCtx->kcq.mapped) return kIOReturnNotReady;
+    if (nIbs == 0u || nIbs > RDNA4N_MAX_IBS || !vmid_ok(vmid)) return kIOReturnBadArgument;
+    if (nWaits > RDNA4N_TIMELINE_MAX_DEPS || nSigs > RDNA4N_TIMELINE_MAX_DEPS) return kIOReturnBadArgument;
+    if ((nWaits > 0u && !waits) || (nSigs > 0u && !sigs)) return kIOReturnBadArgument;
 
-    uint32_t pkt[320];
+    uint32_t pkt[448];
     const uint64_t seqAddr = gCtx->kcq.wb_bus + kWbOffsetComputeSeq;
+    if ((seqAddr & 7ull) != 0ull) return kIOReturnBadArgument;
+    if (hasFence && (fenceAddr & 7ull) != 0ull) return kIOReturnBadArgument;
 
     // Independent sibling lock gKcqRingLock: executes in parallel with GFX gRingLock!
     ScopedLock rl(gKcqRingLock);
@@ -63,11 +73,38 @@ IOReturn kcq_submit(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint3
     const uint64_t nextRaw = __atomic_load_n(&gKcqEmitted, __ATOMIC_RELAXED) + 1ull;
     const uint64_t taggedSeq = seq_with_ring(nextRaw, true);
 
-    const uint32_t n = build_compute_submit(pkt, 320u, ibVa, ibBytes, nIbs, vmid,
-                                            hasFence, fenceAddr, taggedSeq, seqAddr, nextRaw);
-    if (n == 0u) return kIOReturnBadArgument;
+    uint32_t k = 0u;
+    for (uint32_t i = 0u; i < nWaits; ++i) {
+        if (k + GARNET_PM4_WAIT_REG_MEM64_DW > 448u) return kIOReturnBadArgument;
+        const uint32_t wn = garnet_pm4_wait_reg_mem64(pkt + k, waits[i].wb_gpu_addr, waits[i].value);
+        if (wn == 0u) return kIOReturnBadArgument;
+        k += wn;
+    }
 
-    const IOReturn prc = kcq_ring_put_locked(pkt, n);
+    for (uint32_t i = 0u; i < nIbs; ++i) {
+        if (k + 4u > 448u) return kIOReturnBadArgument;
+        pkt[k++] = cp_p3(kP3_INDIRECT_BUFFER, 2u);
+        pkt[k++] = static_cast<uint32_t>(ibVa[i] & 0xFFFFFFFFull);
+        pkt[k++] = static_cast<uint32_t>(ibVa[i] >> 32);
+        pkt[k++] = kP3_INDIRECT_BUFFER_VALID | (ibBytes[i] >> 2) | (vmid << 24);
+    }
+
+    if (hasFence) {
+        if (k + GARNET_PM4_RELEASE_MEM64_DW > 448u) return kIOReturnBadArgument;
+        k += garnet_pm4_release_mem64(pkt + k, fenceAddr, taggedSeq, false);
+    }
+
+    for (uint32_t i = 0u; i < nSigs; ++i) {
+        if (k + GARNET_PM4_RELEASE_MEM64_DW > 448u) return kIOReturnBadArgument;
+        const uint32_t sn = garnet_pm4_release_mem64(pkt + k, sigs[i].wb_gpu_addr, sigs[i].value, false);
+        if (sn == 0u) return kIOReturnBadArgument;
+        k += sn;
+    }
+
+    if (k + GARNET_PM4_RELEASE_MEM64_DW > 448u) return kIOReturnBadArgument;
+    k += garnet_pm4_release_mem64(pkt + k, seqAddr, nextRaw, false);
+
+    const IOReturn prc = kcq_ring_put_locked(pkt, k);
     if (prc != kIOReturnSuccess) return prc;
 
     __atomic_store_n(&gKcqEmitted, nextRaw, __ATOMIC_RELEASE);
@@ -88,8 +125,15 @@ IOReturn kcq_submit(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint3
     clock_get_uptime(&nowAbs);
     n1c_note_session_submit(s->slot, s->id, nowAbs);
     s->lastKcqSeq = nextRaw;
+    n1c_session_seqno_publish_locked(s);
     *outTaggedSeq = taggedSeq;
     return kIOReturnSuccess;
+}
+
+IOReturn kcq_submit(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint32_t *ibBytes,
+                    uint32_t nIbs, bool hasFence, uint64_t fenceAddr, uint64_t *outTaggedSeq) {
+    return kcq_submit_timeline(s, vmid, ibVa, ibBytes, nIbs, hasFence, fenceAddr,
+                               nullptr, 0u, nullptr, 0u, outTaggedSeq);
 }
 
 IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired) {

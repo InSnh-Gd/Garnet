@@ -63,6 +63,7 @@ TESTS += $(BUILD)/syskc_latebind_test
 TESTS += $(BUILD)/dcn41_gamma_test
 TESTS += $(BUILD)/sdma_user_ring_test
 TESTS += $(BUILD)/iosurface_shadow_test
+TESTS += $(BUILD)/kernel_tiers_test
 HOST_ARCH := $(shell uname -m)
 DML21_DIR := $(SRC)/dcn/dml21
 include $(DML21_DIR)/sources.mk
@@ -269,7 +270,7 @@ $(BUILD)/sdma_doorbell_test: sdma_doorbell_test.cpp $(SRC)/amd/sdma_v7_0.cpp $(S
 
 $(BUILD)/dcn41_dmub_boot_test: dcn41_dmub_boot_test.cpp $(SRC)/dcn/dcn41_dmub_boot_pure.h $(SRC)/amd/amdgpu_ucode_extract.cpp $(SRC)/amd/amdgpu_ucode_extract.h $(SRC)/amd/amdgpu_ucode_psp.h ../../dcn41/dcn41_dmub.h ../../dcn41/dcn41_dmub.c ../../dcn41/dcn41_core.c ../../dcn41/dcn41_allow_ranges.h ../../dcn41/dcn41_regs.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) dcn41_dmub_boot_test.cpp $(SRC)/amd/amdgpu_ucode_extract.cpp -x c++ ../../dcn41/dcn41_dmub.c ../../dcn41/dcn41_core.c -o $@
-$(BUILD)/primary_fb_test: primary_fb_test.cpp $(SRC)/dcn/primary_fb_pure.h $(SRC)/dcn/edid_modes_pure.h $(SRC)/dcn/display_state_pure.h | $(BUILD)
+$(BUILD)/primary_fb_test: primary_fb_test.cpp $(SRC)/dcn/primary_fb_pure.h $(SRC)/dcn/edid_modes_pure.h $(SRC)/dcn/display_state_pure.h $(SRC)/amd/rebar_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) primary_fb_test.cpp -o $@
 
 $(BUILD)/primary_vbl_test: primary_vbl_test.cpp garnet_version_check.h $(PRIMARY_FB_SRCS) $(DRIVER_SRCS) $(SRC)/dcn/dcn41_fams2_runtime_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/primary_fb_pure.h $(SRC)/dcn/edid_modes_pure.h | $(BUILD)
@@ -506,6 +507,9 @@ $(BUILD)/sdma_user_ring_test: sdma_user_ring_test.cpp $(SRC)/amd/sdma_user_ring.
 
 $(BUILD)/iosurface_shadow_test: iosurface_shadow_test.cpp $(SRC)/amd/iosurface_shadow.cpp $(SRC)/amd/iosurface_shadow.hpp $(SRC)/amd/iosurface_shadow_pure.h $(SRC)/amd/native_hostimport_pure.h $(SRC)/amd/rebar_pure.h $(SRC)/GarnetNativeABI.h $(wildcard dalshim/*/*.h) | $(BUILD)
 	$(CXX) -Idalshim $(CPPFLAGS) $(CXXFLAGS) -pthread iosurface_shadow_test.cpp $(SRC)/amd/iosurface_shadow.cpp -o $@
+
+$(BUILD)/kernel_tiers_test: kernel_tiers_test.cpp $(SRC)/amd/timeline_syncobj.cpp $(SRC)/amd/timeline_syncobj.hpp $(SRC)/amd/timeline_syncobj_pure.h $(SRC)/amd/session_seqno_page_pure.h $(SRC)/amd/vram_pressure_pure.h $(SRC)/amd/iosurface_shadow.cpp $(SRC)/amd/iosurface_shadow.hpp $(SRC)/amd/iosurface_shadow_pure.h $(SRC)/amd/mes_umq.cpp $(SRC)/amd/mes_umq.hpp $(SRC)/amd/mes_umq_pure.h $(SRC)/amd/garnet_vcn_queue_pure.h $(SRC)/amd/cp_pm4_gfx12.h $(SRC)/GarnetNativeABI.h $(wildcard dalshim/*/*.h) | $(BUILD)
+	$(CXX) -Idalshim $(CPPFLAGS) $(CXXFLAGS) -pthread kernel_tiers_test.cpp $(SRC)/amd/timeline_syncobj.cpp $(SRC)/amd/iosurface_shadow.cpp $(SRC)/amd/mes_umq.cpp -o $@
 
 $(LIVERASTER_TEST): dcn_liveraster_test.cpp ../../dcn41/dcn41_core.c ../../dcn41/dcn41_otg.c | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) -x c++ $< ../../dcn41/dcn41_core.c ../../dcn41/dcn41_otg.c -o $@

@@ -68,9 +68,15 @@ constexpr uint32_t kSdmaSubmitStructInMin =
     static_cast<uint32_t>(sizeof(rdna4n_sdma_submit_in) + sizeof(rdna4n_cs_ib));
 constexpr uint32_t kSdmaSubmitStructInMax =
     static_cast<uint32_t>(sizeof(rdna4n_sdma_submit_in) + RDNA4N_MAX_IBS * sizeof(rdna4n_cs_ib));
+constexpr uint32_t kTimelineSubmitStructInMin =
+    static_cast<uint32_t>(sizeof(rdna4n_cs_timeline_in) + sizeof(rdna4n_cs_ib));
+constexpr uint32_t kTimelineSubmitStructInMax =
+    static_cast<uint32_t>(sizeof(rdna4n_cs_timeline_in) +
+                          2u * RDNA4N_TIMELINE_MAX_DEPS * sizeof(rdna4n_timeline_dep) +
+                          RDNA4N_MAX_IBS * sizeof(rdna4n_cs_ib));
 
-// Complete table for selectors 0..45 (RDNA4N_SEL_COUNT_1_17 == 46).
-constexpr SelectorWireSpec kSelectorWireTable[RDNA4N_SEL_COUNT_1_17] = {
+// Complete table for selectors 0..54 (RDNA4N_SEL_COUNT_2_0 == 55).
+constexpr SelectorWireSpec kSelectorWireTable[RDNA4N_SEL_COUNT_2_0] = {
     /*  0 */ make_fixed(RDNA4N_SEL_HELLO, RDNA4N_SEL_HELLO, true, 2u, 4u, 0u, 0u),
     /*  1 */ make_opt_sout(RDNA4N_SEL_QUERYINFO, RDNA4N_SEL_QUERYINFO, true, 0u, 0u, RDNA4N_CHIP_INFO_WORDS, 0u, sizeof(rdna4n_info)),
     /*  2 */ make_readregs(RDNA4N_SEL_READREGS),
@@ -117,6 +123,17 @@ constexpr SelectorWireSpec kSelectorWireTable[RDNA4N_SEL_COUNT_1_17] = {
     /* 43 */ make_fixed(RDNA4N_SEL_SDMA_QUERY, RDNA4N_SEL_SDMA_QUERY, true, 0u, 0u, 0u, sizeof(rdna4n_sdma_query_out)),
     /* 44 */ make_fixed(RDNA4N_SEL_IOSURF_SHADOW_BIND, RDNA4N_SEL_IOSURF_SHADOW_BIND, true, 0u, 0u, sizeof(rdna4n_iosurf_shadow_bind_in), sizeof(rdna4n_iosurf_shadow_bind_out)),
     /* 45 */ make_fixed(RDNA4N_SEL_IOSURF_SHADOW_SEED, RDNA4N_SEL_IOSURF_SHADOW_SEED, true, 0u, 0u, sizeof(rdna4n_iosurf_shadow_seed_in), sizeof(rdna4n_iosurf_shadow_seed_out)),
+    /* 46 */ make_fixed(RDNA4N_SEL_TIMELINE_CREATE, RDNA4N_SEL_TIMELINE_CREATE, true, 0u, 0u, sizeof(rdna4n_timeline_create_in), sizeof(rdna4n_timeline_create_out)),
+    /* 47 */ make_fixed(RDNA4N_SEL_TIMELINE_DESTROY, RDNA4N_SEL_TIMELINE_DESTROY, true, 1u, 0u, 0u, 0u),
+    /* 48 */ make_fixed(RDNA4N_SEL_TIMELINE_QUERY, RDNA4N_SEL_TIMELINE_QUERY, true, 1u, 2u, 0u, 0u),
+    /* 49 */ make_fixed(RDNA4N_SEL_TIMELINE_SIGNAL, RDNA4N_SEL_TIMELINE_SIGNAL, true, 2u, 1u, 0u, 0u),
+    /* 50 */ make_fixed(RDNA4N_SEL_TIMELINE_WAIT, RDNA4N_SEL_TIMELINE_WAIT, true, 0u, 0u, sizeof(rdna4n_timeline_wait_in), sizeof(rdna4n_timeline_wait_out)),
+    /* 51 */ make_fixed(RDNA4N_SEL_TIMELINE_WAIT_ASYNC, RDNA4N_SEL_TIMELINE_WAIT_ASYNC, true, 3u, 1u, 0u, 0u),
+    /* 52 */ make_fixed(RDNA4N_SEL_TIMELINE_EXPORT, RDNA4N_SEL_TIMELINE_EXPORT, true, 1u, 1u, 0u, 0u),
+    /* 53 */ make_fixed(RDNA4N_SEL_TIMELINE_IMPORT, RDNA4N_SEL_TIMELINE_IMPORT, true, 1u, 2u, 0u, 0u),
+    /* 54 */ make_var_stin(RDNA4N_SEL_SUBMIT_TIMELINE, RDNA4N_SEL_SUBMIT_TIMELINE, true, 0u, 0u, kTimelineSubmitStructInMin, kTimelineSubmitStructInMax, sizeof(rdna4n_cs_timeline_out)),
+    /* 55 */ make_fixed(RDNA4N_SEL_UMQ_CREATE, RDNA4N_SEL_UMQ_CREATE, true, 0u, 0u, sizeof(rdna4n_umq_create_in), sizeof(rdna4n_umq_create_out)),
+    /* 56 */ make_fixed(RDNA4N_SEL_UMQ_DESTROY, RDNA4N_SEL_UMQ_DESTROY, true, 1u, 0u, 0u, 0u),
 };
 
 constexpr bool selector_wire_args_ok(uint32_t rawSel,
@@ -125,7 +142,7 @@ constexpr bool selector_wire_args_ok(uint32_t rawSel,
                                      bool hasStIn, bool hasStOut,
                                      bool hasScalarOut = true,
                                      uint64_t si1 = 0ull) {
-    if (rawSel >= RDNA4N_SEL_COUNT_1_17) return false;
+    if (rawSel >= RDNA4N_SEL_COUNT_2_0) return false;
     const SelectorWireSpec &sp = kSelectorWireTable[rawSel];
     if (!sp.defined) return false;
     if (sic != sp.scalarIn) return false;
@@ -162,6 +179,10 @@ public:
                                                       void *securityID, UInt32 type,
                                                       IOUserClient *delegateClient);
     static void latchBootArgs();
+    static IOReturn dispatchAsyncResult64(OSAsyncReference64 reference,
+                                          IOReturn result,
+                                          io_user_reference_t args[],
+                                          UInt32 numArgs);
 
     bool     start(IOService *provider) APPLE_KEXT_OVERRIDE;
     void     stop(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -188,6 +209,7 @@ private:
     IOUserClient     *fDelegateClient { nullptr };
     uint32_t          fRoute          { 0u };
     uint32_t          fRole           { 0u };
+    uint32_t          fUid            { 0u };
     volatile uint32_t fOpen           { 0u };
     mutable volatile uint32_t fInFlight { 0u };
     bool              fDelegated      { false };

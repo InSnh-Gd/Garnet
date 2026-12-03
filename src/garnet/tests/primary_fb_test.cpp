@@ -3,6 +3,7 @@
 #include <cstring>
 #include <cstdio>
 
+#include "amd/rebar_pure.h"
 #include "dcn/primary_fb_pure.h"
 
 namespace {
@@ -410,40 +411,83 @@ int main() {
 		       "formatAgdcSeen renders cmd, sizes, and input head");
 	}
 
-	// K-P0-4: Multi-GPU non-console BAR0 safety — NEVER borrow another GPU's PE_state.video size into RDNA 4 BAR0.
+	// K-P0-4 & Full-BAR 64 MiB vs Small-BAR 16 MiB early linear display aperture:
+	// NEVER borrow another GPU's PE_state.video geometry into RDNA 4 BAR0; preserve
+	// cursor guard strictly below vramBase (16 MiB Small-BAR, 64 MiB Full-BAR).
 	{
 		const uint64_t rdna4Bar0 = 0x7C00000000ull;
-		const uint64_t rdna4Bar0Sz = 16ull << 30;
+		const uint64_t rdna4Bar0Full = 16ull << 30;
+		const uint64_t rdna4Bar0Small = 256ull << 20;
 		const uint64_t otherGpuFb = 0x4000000000ull; // Foreign iGPU or non-RDNA4 dGPU EFI console
-		// Other GPU owns a 5K EFI console (5120x2880 -> ~56.25 MiB > 16 MiB vramBase).
-		const BootConsolePlan sec5k = planBootConsole(
-			rdna4Bar0, rdna4Bar0Sz, otherGpuFb, 5120u, 2880u, 5120u * 4u);
-		expect(sec5k.valid && !sec5k.ownsBootConsole,
-		       "K-P0-4: foreign 5K EFI console does not claim boot console ownership on RDNA4");
-		expect_u("K-P0-4: fallback binds BAR0 base", sec5k.consolePhys, rdna4Bar0);
-		expect(sec5k.consoleLen < kNonConsoleWorkspaceBaseBytes && sec5k.consoleLen <= kMaxNonConsoleApertureBytes,
-		       "K-P0-4: fallback aperture strictly < 16 MiB vramBase (never borrows foreign 56.25 MiB len)");
-		expect_u("K-P0-4: fallback keeps safe 1920 width", sec5k.width, 1920u);
-		expect_u("K-P0-4: fallback keeps safe 1080 height", sec5k.height, 1080u);
 
-		// When RDNA4 itself owns a 4K EFI console inside its BAR0, preserve exact geometry and range.
+		// Small-BAR (256 MiB): foreign 5K EFI console must stay strictly < 16 MiB vramBase.
+		const BootConsolePlan sec5kSmall = planBootConsole(
+			rdna4Bar0, rdna4Bar0Small, otherGpuFb, 5120u, 2880u, 5120u * 4u);
+		expect(sec5kSmall.valid && !sec5kSmall.ownsBootConsole,
+		       "Small-BAR: foreign 5K EFI console does not claim boot console ownership");
+		expect_u("Small-BAR: fallback binds BAR0 base", sec5kSmall.consolePhys, rdna4Bar0);
+		expect(sec5kSmall.consoleLen < kNonConsoleWorkspaceBaseBytes &&
+		       sec5kSmall.consoleLen <= kMaxNonConsoleApertureBytes,
+		       "Small-BAR: fallback aperture strictly < 16 MiB vramBase");
+		expect_u("Small-BAR: fallback keeps safe 1920 width", sec5kSmall.width, 1920u);
+		expect_u("Small-BAR: fallback keeps safe 1080 height", sec5kSmall.height, 1080u);
+		expect_u("Small-BAR: non-console vramBase stays 16 MiB",
+		         computeEarlyVramBase(rdna4Bar0Small, false, 0ull, 0ull), 16ull << 20);
+
+		// Full-BAR (16 GiB): non-console secondary GPU reserves 64 MiB early aperture (63.9375 MiB
+		// usable + 64 KiB cursor guard strictly below 64 MiB vramBase) without borrowing foreign geometry.
+		const BootConsolePlan sec5kFull = planBootConsole(
+			rdna4Bar0, rdna4Bar0Full, otherGpuFb, 5120u, 2880u, 5120u * 4u);
+		expect(sec5kFull.valid && !sec5kFull.ownsBootConsole,
+		       "Full-BAR: foreign 5K EFI console does not claim boot console ownership");
+		expect_u("Full-BAR: fallback binds BAR0 base", sec5kFull.consolePhys, rdna4Bar0);
+		expect_u("Full-BAR: fallback aperture is 64 MiB - 64 KiB", sec5kFull.consoleLen, kMaxFullBarConsoleApertureBytes);
+		expect_u("Full-BAR: fallback never borrows foreign width", sec5kFull.width, 1920u);
+		expect_u("Full-BAR: fallback never borrows foreign height", sec5kFull.height, 1080u);
+		const uint64_t fullNonConsBase = computeEarlyVramBase(rdna4Bar0Full, false, 0ull, 0ull);
+		expect_u("Full-BAR: non-console vramBase is 64 MiB", fullNonConsBase, 64ull << 20);
+		expect(sec5kFull.consoleLen + kConsoleCursorGuardBytes <= fullNonConsBase,
+		       "Full-BAR: non-console aperture + 64 KiB cursor guard fits <= 64 MiB vramBase");
+
+		// Full-BAR (16 GiB) with small 1024x768 CSM GOP console: expands consoleLen to 64 MiB - 64 KiB
+		// so 4K/5K linear scanout modes fit cleanly below vramBase = 64 MiB AND rdna4rebar::layout_ok passes.
+		const BootConsolePlan ownCsmFull = planBootConsole(
+			rdna4Bar0, rdna4Bar0Full, rdna4Bar0, 1024u, 768u, 1024u * 4u);
+		expect(ownCsmFull.valid && ownCsmFull.ownsBootConsole,
+		       "Full-BAR: in-BAR0 1024x768 CSM console retains ownership");
+		expect_u("Full-BAR: CSM consoleLen expands to 64 MiB - 64 KiB",
+		         ownCsmFull.consoleLen, kMaxFullBarConsoleApertureBytes);
+		const uint64_t csmVramBase = computeEarlyVramBase(rdna4Bar0Full, true, 0ull, ownCsmFull.consoleLen);
+		expect_u("Full-BAR: CSM vramBase is 64 MiB", csmVramBase, 64ull << 20);
+		uint64_t pts[3] {};
+		expect(rdna4rebar::aperture_points(csmVramBase, 15472ull << 20, rdna4Bar0Full, pts) &&
+		       rdna4rebar::layout_ok(0ull, ownCsmFull.consoleLen, csmVramBase, pts,
+		                             csmVramBase + rdna4rebar::kVisAllocOffset, 15472ull << 20),
+		       "Full-BAR: 64 MiB early aperture + 64 KiB cursor guard satisfies rdna4rebar::layout_ok");
+
+		// When RDNA4 itself owns a 4K EFI console inside its BAR0 at +1 MiB, preserve phys/geometry
+		// and ensure vramBase >= 64 MiB with cursor guard strictly below vramBase.
 		const BootConsolePlan own4k = planBootConsole(
-			rdna4Bar0, rdna4Bar0Sz, rdna4Bar0 + 0x100000ull, 3840u, 2160u, 3840u * 4u);
+			rdna4Bar0, rdna4Bar0Full, rdna4Bar0 + 0x100000ull, 3840u, 2160u, 3840u * 4u);
 		expect(own4k.valid && own4k.ownsBootConsole,
-		       "K-P0-4: in-BAR0 4K EFI console retains ownership");
-		expect_u("K-P0-4: own 4K consolePhys preserved", own4k.consolePhys, rdna4Bar0 + 0x100000ull);
-		expect_u("K-P0-4: own 4K width preserved", own4k.width, 3840u);
-		expect_u("K-P0-4: own 4K height preserved", own4k.height, 2160u);
+		       "Full-BAR: in-BAR0 4K EFI console retains ownership");
+		expect_u("Full-BAR: own 4K consolePhys preserved", own4k.consolePhys, rdna4Bar0 + 0x100000ull);
+		expect_u("Full-BAR: own 4K width preserved", own4k.width, 3840u);
+		expect_u("Full-BAR: own 4K height preserved", own4k.height, 2160u);
+		expect_u("Full-BAR: own 4K at +1 MiB expands up to 64 MiB - 64 KiB - 1 MiB",
+		         own4k.consoleLen, kMaxFullBarConsoleApertureBytes - 0x100000ull);
+		const uint64_t own4kBase = computeEarlyVramBase(rdna4Bar0Full, true, 0x100000ull, own4k.consoleLen);
+		expect_u("Full-BAR: own 4K at +1 MiB vramBase stays 64 MiB", own4kBase, 64ull << 20);
 	}
 
-	// K-P1-5: Uncapped buildModeTable preserves 4K/ultrawide EDID modes on smaller GOP boot console.
+	// Full-BAR 64 MiB vs Small-BAR 16 MiB mode admission on a 1024x768 GOP console.
 	{
-		uint8_t edid4k[128] {};
+		uint8_t edidMulti[128] {};
 		static constexpr uint8_t kHdr[8] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
-		std::memcpy(edid4k, kHdr, 8);
-		edid4k[18] = 1; edid4k[19] = 4;
-		// DTD #0: 3840x2160@60 (533.25 MHz, hBlank=160, vBlank=62)
-		uint8_t *d0 = edid4k + 54;
+		std::memcpy(edidMulti, kHdr, 8);
+		edidMulti[18] = 1; edidMulti[19] = 4;
+		// DTD #0: 3840x2160@60 (533.25 MHz, linear = 33.18 MiB)
+		uint8_t *d0 = edidMulti + 54;
 		const uint16_t clk4k = 53325u;
 		d0[0] = static_cast<uint8_t>(clk4k & 0xffu);
 		d0[1] = static_cast<uint8_t>(clk4k >> 8);
@@ -452,8 +496,8 @@ int main() {
 		d0[5] = 2160u & 0xffu; d0[6] = 62u & 0xffu;
 		d0[7] = ((2160u >> 8) << 4) | (62u >> 8);
 		d0[8] = 48u; d0[9] = 32u; d0[10] = (3u << 4) | 5u; d0[17] = 0x1au;
-		// DTD #1: 3440x1440@60 (319.75 MHz, hBlank=160, vBlank=41)
-		uint8_t *d1 = edid4k + 72;
+		// DTD #1: 3440x1440@60 (319.75 MHz, linear ~19.01 MiB)
+		uint8_t *d1 = edidMulti + 72;
 		const uint16_t clkUw = 31975u;
 		d1[0] = static_cast<uint8_t>(clkUw & 0xffu);
 		d1[1] = static_cast<uint8_t>(clkUw >> 8);
@@ -462,17 +506,52 @@ int main() {
 		d1[5] = 1440u & 0xffu; d1[6] = 41u & 0xffu;
 		d1[7] = ((1440u >> 8) << 4) | (41u >> 8);
 		d1[8] = 48u; d1[9] = 32u; d1[10] = (3u << 4) | 10u; d1[17] = 0x1au;
-		fix_checksum(edid4k);
+		// DTD #2: 2560x1440@60 (241.50 MHz, linear = 14.06 MiB)
+		uint8_t *d2 = edidMulti + 90;
+		const uint16_t clk1440 = 24150u;
+		d2[0] = static_cast<uint8_t>(clk1440 & 0xffu);
+		d2[1] = static_cast<uint8_t>(clk1440 >> 8);
+		d2[2] = 2560u & 0xffu; d2[3] = 160u & 0xffu;
+		d2[4] = ((2560u >> 8) << 4) | (160u >> 8);
+		d2[5] = 1440u & 0xffu; d2[6] = 41u & 0xffu;
+		d2[7] = ((1440u >> 8) << 4) | (41u >> 8);
+		d2[8] = 48u; d2[9] = 32u; d2[10] = (3u << 4) | 5u; d2[17] = 0x1au;
+		fix_checksum(edidMulti);
 
+		auto hasMode = [](const ModeTable &t, uint32_t w, uint32_t h) {
+			for (size_t i = 0u; i < t.list.count; ++i) {
+				if (t.list.modes[i].timing.width == w && t.list.modes[i].timing.height == h) return true;
+			}
+			return false;
+		};
+
+		// Full-BAR aperture (64 MiB - 64 KiB): admits 4K (33.18 MiB), ultrawide (19.01 MiB), 1440p (14.06 MiB),
+		// and surfaceFitsAperture admits 5K (56.25 MiB) while rejecting 8K (126.56 MiB).
+		ModeTable fullTbl {};
+		buildModeTable(edidMulti, sizeof(edidMulti), 1024u, 768u, 4096u, &fullTbl,
+		               rdna4edidmodes::MaxPixelClockHz, false, false, /*capToFramebuffer=*/true,
+		               /*maxApertureBytes=*/kMaxFullBarConsoleApertureBytes);
+		expect(hasMode(fullTbl, 3840u, 2160u) && hasMode(fullTbl, 3440u, 1440u) && hasMode(fullTbl, 2560u, 1440u),
+		       "Full-BAR 64 MiB aperture admits 4K, ultrawide 3440x1440, and 1440p on 1024x768 GOP console");
+		expect(rdna4edidmodes::surfaceFitsAperture(5120u, 2880u, kMaxFullBarConsoleApertureBytes, 1024u, 768u, 4096u),
+		       "Full-BAR 64 MiB aperture admits 5K (5120x2880 = 56.25 MiB)");
+		expect(!rdna4edidmodes::surfaceFitsAperture(7680u, 4320u, kMaxFullBarConsoleApertureBytes, 1024u, 768u, 4096u),
+		       "Full-BAR 64 MiB aperture rejects 8K (7680x4320 = 126.56 MiB)");
+
+		// Small-BAR aperture (16 MiB - 64 KiB): admits 1440p (14.06 MiB), strictly rejects 4K & ultrawide!
+		ModeTable smallTbl {};
+		buildModeTable(edidMulti, sizeof(edidMulti), 1024u, 768u, 4096u, &smallTbl,
+		               rdna4edidmodes::MaxPixelClockHz, false, false, /*capToFramebuffer=*/true,
+		               /*maxApertureBytes=*/kMaxNonConsoleApertureBytes);
+		expect(hasMode(smallTbl, 2560u, 1440u), "Small-BAR 16 MiB aperture admits 2560x1440 (14.06 MiB)");
+		expect(!hasMode(smallTbl, 3840u, 2160u) && !hasMode(smallTbl, 3440u, 1440u),
+		       "Small-BAR 16 MiB aperture strictly rejects 4K (33.18 MiB) and 3440x1440 (19.01 MiB)");
+
+		// Uncapped mode table still exposes 4K and ultrawide when maxApertureBytes == 0.
 		ModeTable uncapped {};
-		buildModeTable(edid4k, sizeof(edid4k), 1024u, 768u, 4096u, &uncapped,
+		buildModeTable(edidMulti, sizeof(edidMulti), 1024u, 768u, 4096u, &uncapped,
 		               rdna4edidmodes::MaxPixelClockHz, false, false, /*capToFramebuffer=*/false);
-		bool has4k = false, hasUw = false;
-		for (size_t i = 0u; i < uncapped.list.count; ++i) {
-			if (uncapped.list.modes[i].timing.width == 3840u && uncapped.list.modes[i].timing.height == 2160u) has4k = true;
-			if (uncapped.list.modes[i].timing.width == 3440u && uncapped.list.modes[i].timing.height == 1440u) hasUw = true;
-		}
-		expect(has4k && hasUw,
+		expect(hasMode(uncapped, 3840u, 2160u) && hasMode(uncapped, 3440u, 1440u),
 		       "K-P1-5: uncapped mode table exposes 4K and 3440x1440 EDID modes on 1024x768 GOP console");
 	}
 

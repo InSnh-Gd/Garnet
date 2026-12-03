@@ -158,6 +158,7 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
         if (s3Machine.state == garnet_s3::S3State::Suspending ||
             s3Machine.state == garnet_s3::S3State::Evicted) {
             amdgpu::n1c_s3_discard_evicted();
+            amdgpu::n1c_timeline_s3_resume();
             (void)amdgpu::n1c_sdma_user_s3_resume(bringup);
             (void)amdgpu::n1c_iosurf_shadow_s3_resume(bringup);
             amdgpu::n1c_pm_abort_suspend(bringup);
@@ -207,11 +208,13 @@ IOReturn GarnetDriver::performS3Suspend() {
         return brc;
     }
 
+    amdgpu::n1c_timeline_s3_quiesce();
     const IOReturn sqrc = amdgpu::n1c_sdma_user_s3_quiesce(bringup, 200000u);
     const IOReturn shrc = (sqrc == kIOReturnSuccess)
                               ? amdgpu::n1c_iosurf_shadow_s3_quiesce(bringup, 200000u)
                               : sqrc;
     if (shrc != kIOReturnSuccess) {
+        amdgpu::n1c_timeline_s3_resume();
         (void)amdgpu::n1c_sdma_user_s3_resume(bringup);
         (void)amdgpu::n1c_iosurf_shadow_s3_resume(bringup);
         amdgpu::n1c_pm_abort_suspend(bringup);
@@ -225,6 +228,7 @@ IOReturn GarnetDriver::performS3Suspend() {
     uint32_t evChunks = 0u;
     const IOReturn erc = amdgpu::n1c_s3_evict_vram(bringup, &evBytes, &evChunks);
     if (erc != kIOReturnSuccess) {
+        amdgpu::n1c_timeline_s3_resume();
         (void)amdgpu::n1c_sdma_user_s3_resume(bringup);
         (void)amdgpu::n1c_iosurf_shadow_s3_resume(bringup);
         amdgpu::n1c_pm_abort_suspend(bringup);
@@ -313,6 +317,7 @@ IOReturn GarnetDriver::performS3Resume() {
 
     if (irqSource) irqSource->enable();
     amdgpu::vcn5::resume(bringup);
+    amdgpu::n1c_timeline_s3_resume();
     (void)amdgpu::n1c_sdma_user_s3_resume(bringup);
     (void)amdgpu::n1c_iosurf_shadow_s3_resume(bringup);
     (void)s3Machine.mark_restored();

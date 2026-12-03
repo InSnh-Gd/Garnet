@@ -83,28 +83,38 @@ void test_open_and_selector_policy(Suite &s) {
     s.check(!selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_SCAN_QUERY, false),
             "app blocked from scanout query");
 
-    // ABI 1.17 SDMA & IOSurface shadow selectors for WS, apps, and video helpers
-    for (uint32_t sel = RDNA4N_SEL_SDMA_RING_ALLOC; sel <= RDNA4N_SEL_IOSURF_SHADOW_SEED; ++sel) {
+    // ABI 2.0 SDMA, IOSurface shadow, timeline, and MES UMQ selectors for WS and apps
+    for (uint32_t sel = RDNA4N_SEL_SDMA_RING_ALLOC; sel <= RDNA4N_SEL_UMQ_DESTROY; ++sel) {
         s.check(selector_permitted(kRouteBringup, true, false, sel, false),
-                "admin allowed ABI 1.17 selector on bringup route");
+                "admin allowed ABI 2.0 selector on bringup route");
         s.check(selector_permitted(kRouteBringup, false, false, sel, false),
-                "WS allowed ABI 1.17 selector on bringup route");
+                "WS allowed ABI 2.0 selector on bringup route");
         s.check(selector_permitted(kRouteAccelerator, false, true, sel, false),
-                "app allowed ABI 1.17 selector on accelerator route");
+                "app allowed ABI 2.0 selector on accelerator route");
     }
+    s.check(!selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_UMQ_CREATE, true) &&
+            !selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_UMQ_DESTROY, true),
+            "video helper blocked from MES UMQ creation/destruction");
     s.check(selector_permitted(kRouteBringup, false, false, RDNA4N_SEL_READREGS, false),
             "WS allowed ReadRegs on bringup route");
     s.check(!selector_permitted(kRouteBringup, false, false, RDNA4N_SEL_DAL_STEP, false),
             "WS blocked from DAL_STEP");
 
-    // Video helper processes are further restricted from display-sync/buffer-copy/shadow selectors
+    // Video helper processes are restricted from display-sync/buffer-copy, while allowed
+    // zero-trust multi-consumer IOSurface shadow and timeline syncobj selectors
     s.check(video_helper_name("VTDecoderXPCService") && video_helper_name("GarnetVideoDecoder") &&
             video_helper_name("replayd") && !video_helper_name("WindowServer"),
             "video helper process matching");
     s.check(!selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_BUFFER_COPY_APP, true),
             "video helper blocked from buffer copy");
-    s.check(!selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_IOSURF_SHADOW_BIND, true),
-            "video helper blocked from shadow bind");
+    s.check(!selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_READREGS, true),
+            "video helper blocked from ReadRegs");
+    s.check(selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_IOSURF_SHADOW_BIND, true) &&
+            selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_IOSURF_SHADOW_SEED, true),
+            "video helper allowed zero-trust IOSurface shadow bind/seed");
+    s.check(selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_TIMELINE_CREATE, true) &&
+            selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_SUBMIT_TIMELINE, true),
+            "video helper allowed timeline syncobj selectors");
     s.check(selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_BO_IMPORT_HOST_APP, true),
             "video helper allowed host import");
     s.check(selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_SDMA_QUERY, true),
@@ -122,9 +132,9 @@ void test_open_and_selector_policy(Suite &s) {
             !import_caller_ok(nullptr, &task_a), "import_caller_ok enforces exact task match");
 }
 
-void test_selector_wire_contract_0_to_45(Suite &s) {
-    // Every slot 0..45 must self-identify its exact selector index.
-    for (uint32_t i = 0u; i < RDNA4N_SEL_COUNT_1_17; ++i) {
+void test_selector_wire_contract_0_to_54(Suite &s) {
+    // Every slot 0..54 must self-identify its exact selector index.
+    for (uint32_t i = 0u; i < RDNA4N_SEL_COUNT_2_0; ++i) {
         s.check(kSelectorWireTable[i].selector == i, "wire table index matches selector number");
     }
 
@@ -289,20 +299,62 @@ void test_selector_wire_contract_0_to_45(Suite &s) {
             !selector_wire_args_ok(RDNA4N_SEL_SDMA_QUERY, 0u, 1u, 0u, sizeof(rdna4n_sdma_query_out), false, true),
             "sel 43 SDMA_QUERY exact (0,0,0,32)");
 
-    // 44..45: Tier 2 IOSurface shared VRAM shadow selectors (ABI 1.17)
+    // 44..45: Multi-consumer zero-trust IOSurface shared VRAM shadow selectors (ABI 2.0)
     s.check(selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u,
                                   sizeof(rdna4n_iosurf_shadow_bind_in), sizeof(rdna4n_iosurf_shadow_bind_out), true, true) &&
             !selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u, 24u, sizeof(rdna4n_iosurf_shadow_bind_out), true, true),
             "sel 44 IOSURF_SHADOW_BIND exact (0,0,48,32)");
     s.check(selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_SEED, 0u, 0u,
                                   sizeof(rdna4n_iosurf_shadow_seed_in), sizeof(rdna4n_iosurf_shadow_seed_out), true, true) &&
-            !selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_SEED, 0u, 0u, sizeof(rdna4n_iosurf_shadow_seed_in), 16u, true, true),
-            "sel 45 IOSURF_SHADOW_SEED exact (0,0,24,24)");
+            !selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_SEED, 0u, 0u, sizeof(rdna4n_iosurf_shadow_seed_in), 24u, true, true),
+            "sel 45 IOSURF_SHADOW_SEED exact (0,0,32,40)");
 
-    // Bounds rejection >= 46
-    s.check(!selector_wire_args_ok(RDNA4N_SEL_COUNT_1_17, 0u, 0u, 0u, 0u, false, false) &&
+    // 46..54: In-kernel 64-bit timeline syncobj & software dependency queue selectors (ABI 2.0)
+    s.check(selector_wire_args_ok(RDNA4N_SEL_TIMELINE_CREATE, 0u, 0u,
+                                  sizeof(rdna4n_timeline_create_in), sizeof(rdna4n_timeline_create_out), true, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_TIMELINE_CREATE, 0u, 0u, 8u, sizeof(rdna4n_timeline_create_out), true, true),
+            "sel 46 TIMELINE_CREATE exact (0,0,16,16)");
+    s.check(selector_wire_args_ok(RDNA4N_SEL_TIMELINE_DESTROY, 1u, 0u, 0u, 0u, false, false) &&
+            !selector_wire_args_ok(RDNA4N_SEL_TIMELINE_DESTROY, 0u, 0u, 0u, 0u, false, false),
+            "sel 47 TIMELINE_DESTROY exact (1,0,0,0)");
+    s.check(selector_wire_args_ok(RDNA4N_SEL_TIMELINE_QUERY, 1u, 2u, 0u, 0u, false, false) &&
+            !selector_wire_args_ok(RDNA4N_SEL_TIMELINE_QUERY, 1u, 1u, 0u, 0u, false, false),
+            "sel 48 TIMELINE_QUERY exact (1,2,0,0)");
+    s.check(selector_wire_args_ok(RDNA4N_SEL_TIMELINE_SIGNAL, 2u, 1u, 0u, 0u, false, false) &&
+            !selector_wire_args_ok(RDNA4N_SEL_TIMELINE_SIGNAL, 2u, 0u, 0u, 0u, false, false),
+            "sel 49 TIMELINE_SIGNAL exact (2,1,0,0)");
+    s.check(selector_wire_args_ok(RDNA4N_SEL_TIMELINE_WAIT, 0u, 0u,
+                                  sizeof(rdna4n_timeline_wait_in), sizeof(rdna4n_timeline_wait_out), true, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_TIMELINE_WAIT, 0u, 0u, 16u, sizeof(rdna4n_timeline_wait_out), true, true),
+            "sel 50 TIMELINE_WAIT exact (0,0,32,24)");
+    s.check(selector_wire_args_ok(RDNA4N_SEL_TIMELINE_WAIT_ASYNC, 3u, 1u, 0u, 0u, false, false) &&
+            !selector_wire_args_ok(RDNA4N_SEL_TIMELINE_WAIT_ASYNC, 2u, 1u, 0u, 0u, false, false),
+            "sel 51 TIMELINE_WAIT_ASYNC exact (3,1,0,0)");
+    s.check(selector_wire_args_ok(RDNA4N_SEL_TIMELINE_EXPORT, 1u, 1u, 0u, 0u, false, false) &&
+            selector_wire_args_ok(RDNA4N_SEL_TIMELINE_IMPORT, 1u, 2u, 0u, 0u, false, false) &&
+            !selector_wire_args_ok(RDNA4N_SEL_TIMELINE_IMPORT, 1u, 1u, 0u, 0u, false, false),
+            "sel 52..53 TIMELINE_EXPORT(1,1,0,0) / IMPORT(1,2,0,0) exact");
+    s.check(selector_wire_args_ok(RDNA4N_SEL_SUBMIT_TIMELINE, 0u, 0u,
+                                  kTimelineSubmitStructInMin, sizeof(rdna4n_cs_timeline_out), true, true) &&
+            selector_wire_args_ok(RDNA4N_SEL_SUBMIT_TIMELINE, 0u, 0u,
+                                  kTimelineSubmitStructInMax, sizeof(rdna4n_cs_timeline_out), true, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_SUBMIT_TIMELINE, 0u, 0u,
+                                   sizeof(rdna4n_cs_timeline_in), sizeof(rdna4n_cs_timeline_out), true, true),
+            "sel 54 SUBMIT_TIMELINE exact (0,0,min..max,32)");
+
+    // 55..56: MES 12.1 User-Mode Queue (UMQ) exclusive BAR2 doorbell selectors (ABI 2.0)
+    s.check(selector_wire_args_ok(RDNA4N_SEL_UMQ_CREATE, 0u, 0u,
+                                  sizeof(rdna4n_umq_create_in), sizeof(rdna4n_umq_create_out), true, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_UMQ_CREATE, 0u, 0u, 16u, sizeof(rdna4n_umq_create_out), true, true),
+            "sel 55 UMQ_CREATE exact (0,0,56,40)");
+    s.check(selector_wire_args_ok(RDNA4N_SEL_UMQ_DESTROY, 1u, 0u, 0u, 0u, false, false) &&
+            !selector_wire_args_ok(RDNA4N_SEL_UMQ_DESTROY, 0u, 0u, 0u, 0u, false, false),
+            "sel 56 UMQ_DESTROY exact (1,0,0,0)");
+
+    // Bounds rejection >= 57
+    s.check(!selector_wire_args_ok(RDNA4N_SEL_COUNT_2_0, 0u, 0u, 0u, 0u, false, false) &&
             !selector_wire_args_ok(0xFFFFFFFFu, 0u, 0u, 0u, 0u, false, false),
-            "selectors >= 46 rejected");
+            "selectors >= 57 rejected");
 }
 
 void test_kernel_abi_source_pins(Suite &s, const std::string &root) {
@@ -336,7 +388,7 @@ int main(int argc, char **argv) {
     const std::string root = (argc > 1 && argv[1] && argv[1][0] != '\0') ? argv[1] : "../../..";
     Suite s;
     test_open_and_selector_policy(s);
-    test_selector_wire_contract_0_to_45(s);
+    test_selector_wire_contract_0_to_54(s);
     test_kernel_abi_source_pins(s, root);
     std::printf("native_ws_open_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;

@@ -169,35 +169,41 @@ static void test_multi_sku_slot_gating() {
 
     garnet_sdma_query_out q44{};
     check(mgr44.queryCaps(rig44.dev, &q44) == kIOReturnSuccess &&
-          q44.sdma_instances == 1u && q44.num_queues == 2u && q44.sdma_ip_version == 0x070000u,
-          "Navi 44 queryCaps reports 1 engine, 2 queues, SDMA 7.0.0");
+          q44.sdma_instances == 1u && q44.num_queues == 2u && q44.sdma_ip_version == 0x070000u &&
+          q44.flags == GARNET_SDMA_RING_F_KERNEL_ASYNC &&
+          (q44.flags & GARNET_SDMA_RING_F_DIRECT_USER) == 0u,
+          "Navi 44 queryCaps reports 1 engine, 2 queues, SDMA 7.0.0, KERNEL_ASYNC only (NO DIRECT_USER)");
+
+    // NBIF 6.3.1 security invariant: DIRECT_USER (BAR2 mmap) MUST fail closed permanently.
+    garnet_sdma_ring_alloc_in duBad{};
+    duBad.abi = RDNA4N_ABI_VERSION;
+    duBad.ring_size_bytes = 16384u;
+    duBad.preferred_slot = GARNET_SDMA_SLOT_ANY;
+    duBad.flags = GARNET_SDMA_RING_F_DIRECT_USER;
+    duBad.ring_gpu_va = 0x40000000ull;
+    duBad.wb_gpu_va = 0x40080000ull;
+    garnet_sdma_ring_alloc_out duBadOut{};
+    check(mgr44.allocUserRing(rig44.dev, rig44.gmc, 0x101ull, 2u, duBad, &duBadOut) == kSdmaKrNotPermitted,
+          "DIRECT_USER ring allocation fails closed with kSdmaKrNotPermitted (BAR2 Page 0 protection)");
 
     garnet_sdma_ring_alloc_in ain{};
     ain.abi = RDNA4N_ABI_VERSION;
     ain.ring_size_bytes = 16384u;
     ain.preferred_slot = GARNET_SDMA_SLOT_ANY;
-    ain.flags = GARNET_SDMA_RING_F_DIRECT_USER;
-    ain.ring_gpu_va = 0x40000000ull;
-    ain.wb_gpu_va = 0x40080000ull;
+    ain.flags = GARNET_SDMA_RING_F_KERNEL_ASYNC;
 
     garnet_sdma_ring_alloc_out aout[3]{};
     check(mgr44.allocUserRing(rig44.dev, rig44.gmc, 0x101ull, 2u, ain, &aout[0]) == kIOReturnSuccess,
-          "Navi 44 leases slot 0 (SDMA0 Q1)");
+          "Navi 44 leases KERNEL_ASYNC slot 0 (SDMA0 Q1)");
     check(aout[0].slot_index == 0u && aout[0].sdma_instance == 0u && aout[0].sdma_queue == 1u &&
-          aout[0].doorbell_dword_index == 0x202u && aout[0].vmid == 2u &&
-          aout[0].ring_gpu_va == 0x40000000ull,
-          "Navi 44 slot 0 metadata matches SDMA0 Q1 db=0x202 and user-VMID ring VA");
-    check(rig44.gmc.vram_alloc.bytes_used() == 0ull,
-          "DIRECT_USER ring never allocates VMID-0 VRAM");
-    ain.ring_gpu_va = 0x40100000ull;
-    ain.wb_gpu_va = 0x40180000ull;
+          aout[0].doorbell_dword_index == 0u && aout[0].doorbell_bar2_page_offset == 0ull &&
+          aout[0].doorbell_page_in_offset == 0u && aout[0].vmid == 2u,
+          "Navi 44 slot 0 metadata matches SDMA0 Q1 and zeroes exported BAR2 doorbell offsets");
     check(mgr44.allocUserRing(rig44.dev, rig44.gmc, 0x101ull, 2u, ain, &aout[1]) == kIOReturnSuccess,
-          "Navi 44 leases slot 1 (SDMA0 Q2)");
+          "Navi 44 leases KERNEL_ASYNC slot 1 (SDMA0 Q2)");
     check(aout[1].slot_index == 1u && aout[1].sdma_instance == 0u && aout[1].sdma_queue == 2u &&
-          aout[1].doorbell_dword_index == 0x204u,
-          "Navi 44 slot 1 metadata matches SDMA0 Q2 db=0x204");
-    ain.ring_gpu_va = 0x40200000ull;
-    ain.wb_gpu_va = 0x40280000ull;
+          aout[1].doorbell_dword_index == 0u && aout[1].doorbell_bar2_page_offset == 0ull,
+          "Navi 44 slot 1 metadata matches SDMA0 Q2 with zeroed BAR2 doorbell offsets");
     check(mgr44.allocUserRing(rig44.dev, rig44.gmc, 0x101ull, 2u, ain, &aout[2]) == kSdmaKrNoResources,
           "Navi 44 rejects 3rd lease with kSdmaKrNoResources");
     mgr44.shutdown(rig44.dev, rig44.gmc);
@@ -210,29 +216,27 @@ static void test_multi_sku_slot_gating() {
 
     garnet_sdma_query_out q48{};
     check(mgr48.queryCaps(rig48.dev, &q48) == kIOReturnSuccess &&
-          q48.sdma_instances == 2u && q48.num_queues == 4u && q48.sdma_ip_version == 0x070001u,
-          "Navi 48 queryCaps reports 2 engines, 4 queues, SDMA 7.0.1");
+          q48.sdma_instances == 2u && q48.num_queues == 4u && q48.sdma_ip_version == 0x070001u &&
+          q48.flags == GARNET_SDMA_RING_F_KERNEL_ASYNC,
+          "Navi 48 queryCaps reports 2 engines, 4 queues, SDMA 7.0.1, KERNEL_ASYNC only");
 
-    const uint32_t expectedDb[4] = { 0x202u, 0x204u, 0x216u, 0x218u };
     const uint32_t expectedInst[4] = { 0u, 0u, 1u, 1u };
     const uint32_t expectedQ[4] = { 1u, 2u, 1u, 2u };
     for (uint32_t s = 0u; s < 4u; ++s) {
-        ain.ring_gpu_va = 0x50000000ull + static_cast<uint64_t>(s) * 0x100000ull;
-        ain.wb_gpu_va   = 0x50080000ull + static_cast<uint64_t>(s) * 0x100000ull;
         garnet_sdma_ring_alloc_out out{};
         check(mgr48.allocUserRing(rig48.dev, rig48.gmc, 0x200ull + s, s + 1u, ain, &out) == kIOReturnSuccess,
-              "Navi 48 leases all 4 extra slots");
+              "Navi 48 leases all 4 extra KERNEL_ASYNC slots");
         check(out.slot_index == s && out.sdma_instance == expectedInst[s] &&
-              out.sdma_queue == expectedQ[s] && out.doorbell_dword_index == expectedDb[s],
+              out.sdma_queue == expectedQ[s],
               "Navi 48 slot hardware mapping matches kSDMAExtSlots[]");
-        const uint64_t expectedByte = static_cast<uint64_t>(expectedDb[s]) * 4ull;
-        check(out.doorbell_bar2_page_offset == (expectedByte & ~0xFFFull) &&
-              out.doorbell_page_in_offset == (expectedByte & 0xFFFull) &&
+        check(out.doorbell_bar2_page_offset == 0ull &&
+              out.doorbell_page_in_offset == 0u &&
+              out.doorbell_dword_index == 0u &&
               out.wb_rptr_offset == GARNET_SDMA_WB_RPTR_OFFSET &&
               out.wb_wptr_offset == GARNET_SDMA_WB_WPTR_OFFSET &&
               out.wb_fence_offset == GARNET_SDMA_WB_FENCE_OFFSET &&
               out.wb_timestamp_offset == GARNET_SDMA_WB_TIMESTAMP_OFFSET,
-              "Navi 48 direct-user ring exports single-page BAR2 doorbell and WB layout");
+              "Navi 48 KERNEL_ASYNC ring keeps BAR2 doorbell private and exports WB layout");
     }
     garnet_sdma_ring_alloc_out extra{};
     check(mgr48.allocUserRing(rig48.dev, rig48.gmc, 0x299ull, 5u, ain, &extra) == kSdmaKrNoResources,
@@ -250,19 +254,27 @@ static void test_privilege_vmid_session_and_bounds() {
     in.abi = RDNA4N_ABI_VERSION;
     in.ring_size_bytes = 32768u;
     in.preferred_slot = 0u;
-    in.flags = GARNET_SDMA_RING_F_DIRECT_USER;
-    in.ring_gpu_va = 0x60000000ull;
-    in.wb_gpu_va   = 0x60100000ull;
+    in.flags = GARNET_SDMA_RING_F_KERNEL_ASYNC;
     garnet_sdma_ring_alloc_out out{};
 
-    // Mutually exclusive mode flags validation.
+    // Mutually exclusive mode flags validation + permanent DIRECT_USER refusal.
     in.flags = 0u;
     check(mgr.allocUserRing(rig.dev, rig.gmc, 0x111ull, 3u, in, &out) == kIOReturnBadArgument,
           "zero mode flags refused");
-    in.flags = GARNET_SDMA_RING_F_DIRECT_USER | GARNET_SDMA_RING_F_KERNEL_ASYNC;
-    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x111ull, 3u, in, &out) == kIOReturnBadArgument,
-          "combined DIRECT_USER | KERNEL_ASYNC flags refused");
     in.flags = GARNET_SDMA_RING_F_DIRECT_USER;
+    in.ring_gpu_va = 0x60000000ull;
+    in.wb_gpu_va   = 0x60100000ull;
+    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x111ull, 3u, in, &out) == kSdmaKrNotPermitted,
+          "DIRECT_USER permanently refused with kSdmaKrNotPermitted");
+    in.flags = GARNET_SDMA_RING_F_DIRECT_USER | GARNET_SDMA_RING_F_KERNEL_ASYNC;
+    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x111ull, 3u, in, &out) == kSdmaKrNotPermitted,
+          "combined DIRECT_USER | KERNEL_ASYNC flags refused");
+    in.flags = GARNET_SDMA_RING_F_KERNEL_ASYNC;
+    // KERNEL_ASYNC rejects caller-supplied user VAs (must be 0).
+    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x111ull, 3u, in, &out) == kIOReturnBadArgument,
+          "KERNEL_ASYNC rejects non-zero user ring_gpu_va/wb_gpu_va");
+    in.ring_gpu_va = 0ull;
+    in.wb_gpu_va   = 0ull;
 
     // VMID 0 and >15 must fail closed.
     check(mgr.allocUserRing(rig.dev, rig.gmc, 0x111ull, 0u, in, &out) == kSdmaKrNotPrivileged,
@@ -280,82 +292,45 @@ static void test_privilege_vmid_session_and_bounds() {
     in.ring_size_bytes = 512u * 1024u;
     check(mgr.allocUserRing(rig.dev, rig.gmc, 0x111ull, 3u, in, &out) == kIOReturnBadArgument,
           ">256 KiB ring size refused");
-
-    // DIRECT_USER requires non-zero user-VMID ring_gpu_va and 4 KiB-aligned wb_gpu_va.
     in.ring_size_bytes = 32768u;
-    in.ring_gpu_va = 0ull;
-    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x111ull, 3u, in, &out) == kIOReturnBadArgument,
-          "DIRECT_USER rejects ring_gpu_va == 0 (never falls back to VMID-0 VRAM)");
-    in.ring_gpu_va = 0x100080ull;
-    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x111ull, 3u, in, &out) == kIOReturnBadArgument,
-          "unaligned ring GPU VA refused");
-    in.ring_gpu_va = 0x0000800000000000ull;
-    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x111ull, 3u, in, &out) == kIOReturnBadArgument,
-          "non-canonical ring GPU VA refused");
-    in.ring_gpu_va = 0x60000000ull;
-    in.wb_gpu_va = 0ull;
-    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x111ull, 3u, in, &out) == kIOReturnBadArgument,
-          "DIRECT_USER rejects wb_gpu_va == 0 (never binds VMID-0 GART WB)");
-    in.wb_gpu_va = 0x60100100ull;
-    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x111ull, 3u, in, &out) == kIOReturnBadArgument,
-          "DIRECT_USER rejects unaligned wb_gpu_va");
-    in.wb_gpu_va = 0x0000800000000000ull;
-    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x111ull, 3u, in, &out) == kIOReturnBadArgument,
-          "DIRECT_USER rejects non-canonical wb_gpu_va");
-    in.wb_gpu_va = 0x60100000ull;
-
-    // KERNEL_ASYNC rejects caller-supplied user VAs (must be 0).
-    garnet_sdma_ring_alloc_in kaBad = in;
-    kaBad.flags = GARNET_SDMA_RING_F_KERNEL_ASYNC;
-    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x111ull, 3u, kaBad, &out) == kIOReturnBadArgument,
-          "KERNEL_ASYNC rejects non-zero user ring_gpu_va/wb_gpu_va");
 
     // Session token 0 refused.
     check(mgr.allocUserRing(rig.dev, rig.gmc, 0ull, 3u, in, &out) == kSdmaKrNotPermitted,
           "zero session token refused");
 
-    // Valid DIRECT_USER lease on VMID 7: verify HW registers enforce RB_PRIV=0, RB_VMID=7,
-    // IB_ENABLE=1, and user-VMID ring + WB addresses (zero VMID-0 VRAM used).
+    // Valid KERNEL_ASYNC lease on VMID 7: verify HW registers enforce RB_PRIV=1, RB_VMID=0,
+    // IB_ENABLE=1, kernel-internal BAR2 doorbell 0x202, and zeroed userspace BAR2 export.
     check(mgr.allocUserRing(rig.dev, rig.gmc, 0xA11CEull, 7u, in, &out) == kIOReturnSuccess,
-          "valid VMID 7 direct user ring succeeds");
+          "valid VMID 7 KERNEL_ASYNC ring succeeds");
     const SDMARegOffsets &t = sdma_regs(rig.dev);
     const uint32_t rbCntl = rig.regs[rig.qreg(0u, 1u, t.QUEUE0_RB_CNTL)];
     const uint32_t ibCntl = rig.regs[rig.qreg(0u, 1u, t.QUEUE0_IB_CNTL)];
     const uint32_t dbReg  = rig.regs[rig.qreg(0u, 1u, t.QUEUE0_DOORBELL)];
     const uint32_t dbOff  = rig.regs[rig.qreg(0u, 1u, t.QUEUE0_DOORBELL_OFFSET)];
-    const uint32_t rbBase = rig.regs[rig.qreg(0u, 1u, t.QUEUE0_RB_BASE)];
-    const uint32_t rptrLo = rig.regs[rig.qreg(0u, 1u, t.QUEUE0_RB_RPTR_ADDR_LO)];
-    const uint32_t rptrHi = rig.regs[rig.qreg(0u, 1u, t.QUEUE0_RB_RPTR_ADDR_HI)];
-    const uint32_t wptrLo = rig.regs[rig.qreg(0u, 1u, t.QUEUE0_RB_WPTR_POLL_ADDR_LO)];
-    const uint32_t wptrHi = rig.regs[rig.qreg(0u, 1u, t.QUEUE0_RB_WPTR_POLL_ADDR_HI)];
-    check(REG_GET_FIELD(rbCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_PRIV) == 0u,
-          "DIRECT_USER SDMA queue enforces RB_PRIV=0");
-    check(REG_GET_FIELD(rbCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_VMID) == 7u,
-          "DIRECT_USER SDMA queue programs RB_VMID=7");
-    check(rbBase == static_cast<uint32_t>(0x60000000ull >> 8) &&
-          rptrLo == static_cast<uint32_t>(0x60100000ull + GARNET_SDMA_WB_RPTR_OFFSET) &&
-          rptrHi == 0u &&
-          wptrLo == static_cast<uint32_t>(0x60100000ull + GARNET_SDMA_WB_WPTR_OFFSET) &&
-          wptrHi == 0u,
-          "DIRECT_USER SDMA queue programs user-VMID RB_BASE, RPTR_ADDR, and WPTR_POLL_ADDR");
-    check(rig.gmc.vram_alloc.bytes_used() == 0ull,
-          "DIRECT_USER lease consumes 0 bytes of VMID-0 VRAM");
+    check(REG_GET_FIELD(rbCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_PRIV) == 1u &&
+          REG_GET_FIELD(rbCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_VMID) == 0u,
+          "KERNEL_ASYNC SDMA queue enforces RB_PRIV=1, RB_VMID=0");
+    check(out.doorbell_bar2_page_offset == 0ull && out.doorbell_page_in_offset == 0u &&
+          out.doorbell_dword_index == 0u,
+          "KERNEL_ASYNC lease never exports BAR2 doorbell offsets to userspace");
+    check(rig.gmc.vram_alloc.bytes_used() >= 32768ull,
+          "KERNEL_ASYNC lease allocates VMID-0 ring VRAM");
     check(REG_GET_FIELD(rbCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_ENABLE) == 1u &&
           REG_GET_FIELD(rbCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, RPTR_WRITEBACK_ENABLE) == 1u &&
           REG_GET_FIELD(rbCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, MCU_WPTR_POLL_ENABLE) == 1u,
-          "user SDMA queue enables RB, RPTR writeback, and MCU WPTR poll");
+          "SDMA queue enables RB, RPTR writeback, and MCU WPTR poll");
     check(REG_GET_FIELD(ibCntl, SDMA0_SDMA_QUEUE0_IB_CNTL, IB_ENABLE) == 1u,
-          "user SDMA queue sets IB_ENABLE=1");
+          "SDMA queue sets IB_ENABLE=1");
     check(REG_GET_FIELD(dbReg, SDMA0_SDMA_QUEUE0_DOORBELL, ENABLE) == 1u &&
           REG_GET_FIELD(dbOff, SDMA0_SDMA_QUEUE0_DOORBELL_OFFSET, OFFSET) == 0x202u,
-          "user SDMA queue programs BAR2 doorbell 0x202");
+          "kernel-private SDMA queue programs BAR2 doorbell 0x202");
 
     // Foreign session cannot free slot 0.
     check(mgr.freeUserRing(rig.dev, rig.gmc, 0xB0Bull, 0u) == kSdmaKrNotPermitted,
           "foreign session cannot release another session's ring");
     check(mgr.poolState().slots[0].leased, "slot 0 remains leased after foreign free attempt");
 
-    // Second session leases slot 1 as KERNEL_ASYNC on VMID 8: verify HW runs RB_PRIV=1, RB_VMID=0!
+    // Second session leases slot 1 as KERNEL_ASYNC on VMID 8; verify per-session WB snapshot isolation!
     garnet_sdma_ring_alloc_in kaIn{};
     kaIn.abi = RDNA4N_ABI_VERSION;
     kaIn.ring_size_bytes = 32768u;
@@ -364,11 +339,39 @@ static void test_privilege_vmid_session_and_bounds() {
     garnet_sdma_ring_alloc_out outB{};
     check(mgr.allocUserRing(rig.dev, rig.gmc, 0xB0Bull, 8u, kaIn, &outB) == kIOReturnSuccess,
           "session B leases KERNEL_ASYNC slot 1");
-    const uint32_t kaCntl = rig.regs[rig.qreg(0u, 2u, t.QUEUE0_RB_CNTL)];
-    check(REG_GET_FIELD(kaCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_PRIV) == 1u &&
-          REG_GET_FIELD(kaCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_VMID) == 0u &&
-          rig.gmc.vram_alloc.bytes_used() >= 32768ull,
-          "KERNEL_ASYNC queue programs RB_PRIV=1, RB_VMID=0 for VMID-0 ring/WB/fence targets");
+    rdna4n_cs_ib snapIb{};
+    snapIb.va_start = 0x1000000ull;
+    snapIb.ib_bytes = 32u;
+    snapIb.ip_type = GARNET_HW_IP_SDMA;
+    CrossQueueFenceMap snapMap{};
+    garnet_sdma_submit_in subA{}, subB{};
+    subA.abi = RDNA4N_ABI_VERSION; subA.slot_index = 0u; subA.num_ibs = 1u;
+    subB.abi = RDNA4N_ABI_VERSION; subB.slot_index = 1u; subB.num_ibs = 1u;
+    garnet_sdma_submit_out soutA{}, soutB{};
+    check(mgr.submitAsyncIb(rig.dev, rig.gmc, 0xA11CEull, 7u, subA, &snapIb, snapMap, &soutA) == kIOReturnSuccess &&
+          mgr.submitAsyncIb(rig.dev, rig.gmc, 0xB0Bull, 8u, subB, &snapIb, snapMap, &soutB) == kIOReturnSuccess,
+          "sessions A and B submit async IBs on their isolated SDMA slots");
+    *reinterpret_cast<volatile uint64_t *>(
+        static_cast<uint8_t *>(mgr.slotRuntime(0u).wb_cpu) + GARNET_SDMA_WB_RPTR_OFFSET) = 0x120ull;
+    *reinterpret_cast<volatile uint32_t *>(
+        static_cast<uint8_t *>(mgr.slotRuntime(0u).wb_cpu) + GARNET_SDMA_WB_FENCE_OFFSET) =
+        static_cast<uint32_t>(garnet_seq_raw(soutA.seqno));
+    *reinterpret_cast<volatile uint64_t *>(
+        static_cast<uint8_t *>(mgr.slotRuntime(1u).wb_cpu) + GARNET_SDMA_WB_RPTR_OFFSET) = 0x240ull;
+    *reinterpret_cast<volatile uint32_t *>(
+        static_cast<uint8_t *>(mgr.slotRuntime(1u).wb_cpu) + GARNET_SDMA_WB_FENCE_OFFSET) =
+        static_cast<uint32_t>(garnet_seq_raw(soutB.seqno));
+    mgr.pollWbProgress();
+    uint32_t maskA = 0u, maskB = 0u;
+    uint64_t rptrA[4]{}, fenceA[4]{}, rptrB[4]{}, fenceB[4]{};
+    mgr.snapshotSessionSlotsNoLock(0xA11CEull, &maskA, rptrA, fenceA);
+    mgr.snapshotSessionSlotsNoLock(0xB0Bull, &maskB, rptrB, fenceB);
+    check(maskA == 0x1u && rptrA[0] == 0x120ull && fenceA[0] == garnet_seq_raw(soutA.seqno) &&
+          rptrA[1] == 0ull && fenceA[1] == 0ull,
+          "session A seqno-page snapshot sees only slot 0 and zeroes foreign slot 1");
+    check(maskB == 0x2u && rptrB[1] == 0x240ull && fenceB[1] == garnet_seq_raw(soutB.seqno) &&
+          rptrB[0] == 0ull && fenceB[0] == 0ull,
+          "session B seqno-page snapshot sees only slot 1 and zeroes foreign slot 0");
     mgr.releaseSession(rig.dev, rig.gmc, 0xA11CEull);
     check(!mgr.poolState().slots[0].leased && mgr.poolState().slots[1].leased,
           "per-session teardown releases only owning session's slots");
@@ -660,16 +663,14 @@ static void test_s3_quiesce_resume_and_hang_quarantine() {
     check(mgr.allocUserRing(rig.dev, rig.gmc, 0x777ull, 5u, in, &out) == kIOReturnSuccess,
           "lease kernel-async slot 0 before S3");
 
-    garnet_sdma_ring_alloc_in duIn{};
-    duIn.abi = RDNA4N_ABI_VERSION;
-    duIn.ring_size_bytes = 16384u;
-    duIn.preferred_slot = 1u;
-    duIn.flags = GARNET_SDMA_RING_F_DIRECT_USER;
-    duIn.ring_gpu_va = 0x70000000ull;
-    duIn.wb_gpu_va   = 0x70100000ull;
-    garnet_sdma_ring_alloc_out duOut{};
-    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x777ull, 6u, duIn, &duOut) == kIOReturnSuccess,
-          "lease direct-user slot 1 before S3");
+    garnet_sdma_ring_alloc_in ka1In{};
+    ka1In.abi = RDNA4N_ABI_VERSION;
+    ka1In.ring_size_bytes = 16384u;
+    ka1In.preferred_slot = 1u;
+    ka1In.flags = GARNET_SDMA_RING_F_KERNEL_ASYNC;
+    garnet_sdma_ring_alloc_out ka1Out{};
+    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x777ull, 6u, ka1In, &ka1Out) == kIOReturnSuccess,
+          "lease kernel-async slot 1 before S3");
 
     // S3 Dekker quiesce & drain.
     check(mgr.s3QuiesceAndDrain(rig.dev, 50000u) == kIOReturnSuccess && mgr.isS3Quiesced(),
@@ -700,9 +701,7 @@ static void test_s3_quiesce_resume_and_hang_quarantine() {
     check(mgr.allocUserRing(rig.dev, rig.gmc, 0x777ull, 5u, in, &out2) == kIOReturnNotReady,
           "ring alloc refused while S3-quiesced");
 
-    // S3 resume re-programs NBIF + ext-queue hardware:
-    //   Slot 0 (KERNEL_ASYNC): RB_PRIV=1, RB_VMID=0, IB_ENABLE=1
-    //   Slot 1 (DIRECT_USER):  RB_PRIV=0, RB_VMID=6, IB_ENABLE=1
+    // S3 resume re-programs NBIF + ext-queue hardware (both KERNEL_ASYNC: RB_PRIV=1, RB_VMID=0, IB_ENABLE=1).
     check(mgr.s3ResumeReprogram(rig.dev) == kIOReturnSuccess && !mgr.isS3Quiesced(),
           "S3 resume re-programs active SDMA ext-queues and clears quiesce");
     const uint32_t resumedCntl0 = rig.regs[rig.qreg(0u, 1u, t.QUEUE0_RB_CNTL)];
@@ -714,11 +713,11 @@ static void test_s3_quiesce_resume_and_hang_quarantine() {
                         SDMA0_SDMA_QUEUE0_IB_CNTL, IB_ENABLE) == 1u,
           "S3 resume restores KERNEL_ASYNC slot 0 with RB_ENABLE=1, RB_PRIV=1, RB_VMID=0, IB_ENABLE=1");
     check(REG_GET_FIELD(resumedCntl1, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_ENABLE) == 1u &&
-          REG_GET_FIELD(resumedCntl1, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_PRIV) == 0u &&
-          REG_GET_FIELD(resumedCntl1, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_VMID) == 6u &&
+          REG_GET_FIELD(resumedCntl1, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_PRIV) == 1u &&
+          REG_GET_FIELD(resumedCntl1, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_VMID) == 0u &&
           REG_GET_FIELD(rig.regs[rig.qreg(0u, 2u, t.QUEUE0_IB_CNTL)],
                         SDMA0_SDMA_QUEUE0_IB_CNTL, IB_ENABLE) == 1u,
-          "S3 resume restores DIRECT_USER slot 1 with RB_ENABLE=1, RB_PRIV=0, RB_VMID=6, IB_ENABLE=1");
+          "S3 resume restores KERNEL_ASYNC slot 1 with RB_ENABLE=1, RB_PRIV=1, RB_VMID=0, IB_ENABLE=1");
     check(mgr.submitAsyncIb(rig.dev, rig.gmc, 0x777ull, 5u, sreq, &ib, fmap, &sout) == kIOReturnSuccess,
           "async submit resumes cleanly after S3 resume");
 

@@ -7,6 +7,7 @@
 
 #include "garnet_submit_internal.hpp"
 #include <libkern/OSAtomic.h>
+#include "../GarnetNativeClient.hpp"
 #include "../webkit_mmap_hook.hpp"
 #include "amdgpu_asic.h"
 #include "garnet_vcn_control_pure.h"
@@ -103,6 +104,10 @@ uint32_t          gG1Latch           { rdna4latch::kLatchUnset };
 
 sdma_user::SdmaUserRingManager        gSdmaUserRings   {};
 iosurf_shadow::IosurfaceShadowManager gIosurfaceShadow {};
+timeline::TimelineSyncobjManager      gTimelineMgr     {};
+mes_umq::MesUmqManager                gMesUmq          {};
+rdna4n_session_seqno_page            *gSeqnoPages[kMaxSessions] {};
+uint32_t                              gVramPressureLevel { RDNA4N_VRAM_PRESSURE_NORMAL };
 
 namespace {
 
@@ -781,6 +786,8 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
     chosen->prtPages   = 0ull;
     __atomic_store_n(&chosen->accumulatedGpuTimeNs, 0ull, __ATOMIC_RELEASE);
     __atomic_store_n(&chosen->lastSubmittedAbsTime, 0ull, __ATOMIC_RELEASE);
+    chosen->seqnoMd   = nullptr;
+    chosen->seqnoPage = nullptr;
     bzero(chosen->ctxUsed, sizeof(chosen->ctxUsed));
     bzero(chosen->fSlots, sizeof(chosen->fSlots));
     chosen->fWindowMc = (gFenceWinBaseMc != 0ull)
@@ -788,7 +795,22 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
                                                      static_cast<uint64_t>(RDNA4N_FENCE_SLOTS) * kPage)
                             : 0ull;
 
+    auto releaseSeqnoPage = [&]() {
+        if (gWaitLock) {
+            IOLockLock(gWaitLock);
+            gSeqnoPages[chosenSlot] = nullptr;
+            IOLockUnlock(gWaitLock);
+        }
+        if (chosen->seqnoMd) {
+            chosen->seqnoMd->complete(kIODirectionInOut);
+            chosen->seqnoMd->release();
+            chosen->seqnoMd = nullptr;
+        }
+        chosen->seqnoPage = nullptr;
+    };
+
     auto abortOpenLocked = [&]() {
+        releaseSeqnoPage();
         __atomic_store_n(&chosen->id, 0u, __ATOMIC_RELEASE);
         IOLockUnlock(chosen->lock);
         ScopedLock tbl(gSessionTableLock);
@@ -797,6 +819,36 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
         if (ws && gWsSlot == chosenSlot) __atomic_store_n(&gWsSlot, kMaxSessions, __ATOMIC_RELEASE);
         __atomic_fetch_sub(&gActiveSessions, 1u, __ATOMIC_ACQ_REL);
     };
+
+    // Allocate per-session isolated 4 KiB read-only WB seqno page (1 page per session).
+    IOBufferMemoryDescriptor *seqMd = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared,
+        RDNA4N_SEQNO_PAGE_BYTES, kPage);
+    if (!seqMd) {
+        abortOpenLocked();
+        return kIOReturnNoMemory;
+    }
+    if (seqMd->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        seqMd->release();
+        abortOpenLocked();
+        return kIOReturnNoMemory;
+    }
+    auto *seqPage = static_cast<rdna4n_session_seqno_page *>(seqMd->getBytesNoCopy());
+    if (!seqPage) {
+        seqMd->complete(kIODirectionInOut);
+        seqMd->release();
+        abortOpenLocked();
+        return kIOReturnNoMemory;
+    }
+    garnet_seqno_page_init(seqPage, newId);
+    chosen->seqnoMd   = seqMd;
+    chosen->seqnoPage = seqPage;
+    if (gWaitLock) {
+        IOLockLock(gWaitLock);
+        gSeqnoPages[chosenSlot] = seqPage;
+        IOLockUnlock(gWaitLock);
+    }
+    n1c_session_seqno_publish_locked(chosen);
 
     if (!session_alloc_tables(chosen)) {
         abortOpenLocked();
@@ -861,12 +913,24 @@ void n1c_close(const N1cRef &ref, const char *how) {
     bool mustLeak = n1c_hung() || (idleRc != kIOReturnSuccess);
     const uint64_t sessTok = (static_cast<uint64_t>(slot) << 32) | static_cast<uint64_t>(sessId);
 
-    // 1b. Quiesce and release any SDMA user rings owned by this session BEFORE parking VMID
-    //     or freeing page tables, BOs, and GART fence slots.
+    // 1b. Quiesce and release any SDMA user rings and MES UMQ queues owned by this session
+    //     BEFORE parking VMID or freeing page tables, BOs, and GART fence slots.
     if (gCtx && gCtx->dev && sessId != 0u) {
         if (!gSdmaUserRings.releaseSession(*gCtx->dev, gCtx->gmc, sessTok)) {
             mustLeak = true;
         }
+        if (!gMesUmq.releaseSession(*gCtx->dev, gCtx->gmc, gCtx->mes, sessTok, mustLeak)) {
+            mustLeak = true;
+        }
+    }
+    if (s->umqPins.active) {
+        for (uint32_t i = 0u; i < s->umqPins.count && i < GARNET_UMQ_MAX_PINNED_BOS; ++i) {
+            const uint32_t h = s->umqPins.bo_handles[i];
+            if (h > 0u && h < RDNA4N_MAX_BOS && s->boUsed && s->boUsed[h] && s->bo[h].umqPinCount > 0u) {
+                s->bo[h].umqPinCount--;
+            }
+        }
+        s->umqPins = GarnetUmqVaPinSet{};
     }
     if (s->sdmaDirectSlotMask != 0u) {
         if (!wasWs && s->sdmaDirectVmid != 0u) {
@@ -997,9 +1061,20 @@ void n1c_close(const N1cRef &ref, const char *how) {
     const uint32_t relMode = mustLeak ? kRelLeak : kRelClosing;
     session_release_all_bos(s, relMode);
 
-    // 8. Release (or quarantine/leak) page-table blocks and heap tables.
+    // 8. Release (or quarantine/leak) page-table blocks, heap tables, and per-session RO seqno page.
     pt_release_session_blocks(s, mustLeak);
     session_free_tables(s);
+    if (gWaitLock) {
+        IOLockLock(gWaitLock);
+        gSeqnoPages[slot] = nullptr;
+        IOLockUnlock(gWaitLock);
+    }
+    if (s->seqnoMd) {
+        s->seqnoMd->complete(kIODirectionInOut);
+        s->seqnoMd->release();
+        s->seqnoMd = nullptr;
+    }
+    s->seqnoPage = nullptr;
 
     // Invalidate s->id under s->lock (blocking session_acquire), then release the slot
     // (s->open/s->ws/gWsSlot) ONLY under gSessionTableLock so concurrent n1c_open()
@@ -1018,8 +1093,11 @@ void n1c_close(const N1cRef &ref, const char *how) {
         if (gActiveSessions > 0u) __atomic_fetch_sub(&gActiveSessions, 1u, __ATOMIC_ACQ_REL);
     }
 
-    // 9. AFTER own_wait + VMID park + TLB flush + s->lock unlock: unpin this session's shadow
-    //    GPU-VM mappings (only on clean teardown) and release/quarantine owned Tier 2 shadows.
+    // 9. AFTER own_wait + VMID park + TLB flush + s->lock unlock: drain any remaining timeline
+    //    syncobj waiters/jobs/handles, unpin shadow GPU-VM mappings, and release owned shadows.
+    if (sessId != 0u) {
+        gTimelineMgr.drainSession(sessTok);
+    }
     if (gCtx && sessId != 0u) {
         if (!mustLeak) {
             for (uint32_t i = 0u; i < closeShadowPinN; ++i) {
@@ -1156,13 +1234,21 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     if (native_s1b_latched()) infoFlags |= RDNA4N_INFO_NATIVE_BOOT;
     if (n1c_dcc_on()) infoFlags |= RDNA4N_CAP_GFX12_DCC;
     if (n1c_async_compute_on()) infoFlags |= RDNA4N_CAP_ASYNC_COMPUTE;
-    if (vcn5::submit_mask(*gCtx) != 0u) infoFlags |= RDNA4N_CAP_VCN_UNIFIED;
+    if (vcn5::submit_mask(*gCtx) != 0u) {
+        infoFlags |= RDNA4N_CAP_VCN_UNIFIED | RDNA4N_CAP_VCN5_MULTI_SUBMIT;
+    }
     if (garnet_accel_link::ready() && !n1c_hung()) infoFlags |= RDNA4N_INFO_READY;
     if (rdna4disp_is_armed()) infoFlags |= RDNA4N_INFO_DISPLAY_ACTIVE;
     if (vcn5::vt_enabled()) infoFlags |= RDNA4N_INFO_VT_ENABLED;
     if (vcn5::vt_proc_denied(callerProc, s->ws)) infoFlags |= RDNA4N_INFO_VT_DENIED;
     if (gSdmaUserRings.activeSlots() > 0u) infoFlags |= RDNA4N_CAP_ASYNC_SDMA;
-    if (gIosurfaceShadow.isCapable()) infoFlags |= RDNA4N_CAP_IOSURF_SHADOW;
+    if (gIosurfaceShadow.isCapable()) {
+        infoFlags |= RDNA4N_CAP_IOSURF_SHADOW | RDNA4N_CAP_IOSURF_MULTI_CONS;
+    }
+    if (s->seqnoMd != nullptr) infoFlags |= RDNA4N_CAP_SEQNO_RO_PAGE;
+    if (gTimelineMgr.isReady()) infoFlags |= RDNA4N_CAP_TIMELINE_SYNCOBJ;
+    if (gMesUmq.isReady()) infoFlags |= RDNA4N_CAP_MES_UMQ;
+    infoFlags |= RDNA4N_CAP_VRAM_PRESSURE;
     o->flags = infoFlags;
 
     o->reserved[2] = RDNA4N_ABI_MINOR;
@@ -1178,6 +1264,16 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
         o->reserved[RDNA4N_INFO_R_BUDGET_AVAIL_LO] = static_cast<uint32_t>(avail & 0xFFFFFFFFull);
         o->reserved[RDNA4N_INFO_R_BUDGET_AVAIL_HI] = static_cast<uint32_t>(avail >> 32);
     }
+
+    const uint32_t prevPressure = __atomic_load_n(&gVramPressureLevel, __ATOMIC_ACQUIRE);
+    const GarnetVramPressureEval pe = garnet_vram_pressure_eval(
+        prevPressure, o->vram_vis_total, visFree, o->vram_hi_total, hiFree, vramCap, s->ws);
+    __atomic_store_n(&gVramPressureLevel, pe.level, __ATOMIC_RELEASE);
+    o->vram_pressure_level         = pe.level;
+    o->vram_pressure_util_permille = pe.util_permille;
+    o->vram_free_bytes             = pe.free_bytes;
+    o->vram_budget_bytes           = pe.budget_bytes;
+    o->reserved_v2                 = 0ull;
 
     if (chipInfo) {
         const auto cuGeom = asic_active_cus(dev.pciDeviceId, dev.pciRevId,
@@ -1226,7 +1322,7 @@ IOReturn n1c_query_video(const N1cRef &ref, rdna4n_video_info *out) {
     out->vcn_num_instances      = numInst;
     out->vcn_codec_disable_mask = codecDis;
     out->vcn_flags              = ((probeSt & vcn5::kProbeDpg) != 0u ? RDNA4N_VIDEO_DPG : 0u) |
-                                  (mask != 0u ? (RDNA4N_VIDEO_DECODE | RDNA4N_VIDEO_ENCODE) : 0u);
+                                  (mask != 0u ? (RDNA4N_VIDEO_DECODE | RDNA4N_VIDEO_ENCODE | RDNA4N_VIDEO_MULTI_SUBMIT) : 0u);
     IOLockUnlock(s->lock);
     return mask != 0u ? kIOReturnSuccess : kIOReturnUnsupported;
 }
@@ -1534,6 +1630,10 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
         session_invalidate_exec_hints(s);
         needFlush = true;
     } else if (in->operation == RDNA4N_VA_OP_UNMAP) {
+        if (garnet_umq_pins_overlap_range(&s->umqPins, q.stripped, in->map_size)) {
+            IOLockUnlock(s->lock);
+            return kIOReturnBusy;
+        }
         const uint32_t targetHandle = prt ? 0u : in->handle;
         const int slot = va_idx_find_exact(s->maps, s->vaOrder, s->vaCount, targetHandle, q.stripped, in->map_size);
         if (slot < 0) {
@@ -1567,6 +1667,10 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
         session_invalidate_exec_hints(s);
         needFlush = true;
     } else if (in->operation == RDNA4N_VA_OP_CLEAR) {
+        if (garnet_umq_pins_overlap_range(&s->umqPins, q.stripped, in->map_size)) {
+            IOLockUnlock(s->lock);
+            return kIOReturnBusy;
+        }
         const VaRangePlan plan = va_idx_range_plan(s->maps, kMaxMaps, s->vaOrder, s->vaCount, q.stripped, in->map_size);
         if (!va_clear_fits(plan)) {
             IOLockUnlock(s->lock);
@@ -1595,6 +1699,13 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
             needFlush = true;
         }
     } else if (in->operation == RDNA4N_VA_OP_REPLACE) {
+        if (garnet_umq_pins_overlap_range(&s->umqPins, q.stripped, in->map_size)) {
+            IOLockUnlock(s->lock);
+            if (pinnedNewShadowHandle != 0u && gCtx) {
+                gIosurfaceShadow.unpinBoForVm(gCtx->gmc, pinnedNewShadowHandle, 1u);
+            }
+            return kIOReturnBusy;
+        }
         const VaRangePlan plan = va_idx_range_plan(s->maps, kMaxMaps, s->vaOrder, s->vaCount, q.stripped, in->map_size);
         if (!va_replace_fits(plan)) {
             IOLockUnlock(s->lock);
@@ -1762,6 +1873,8 @@ void n1c_pm_quarantine() {
         gSdmaUserRings.quarantineOnHang(*gCtx->dev);
     }
     gIosurfaceShadow.quarantineOnHang();
+    gTimelineMgr.quarantineOnHang();
+    gMesUmq.quarantineOnHang();
 }
 
 IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
@@ -1855,10 +1968,6 @@ IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
 // ---- User-space SDMA transfer ring & Tier 2 IOSurface shadow engines -------
 namespace {
 
-inline uint64_t make_session_token(const N1cRef &ref) {
-    return (static_cast<uint64_t>(ref.slot) << 32) | static_cast<uint64_t>(ref.id);
-}
-
 IOReturn sdma_resolve_fence_locked(Session *s, uint32_t handle, uint32_t offset, uint64_t *outAddr) {
     if (!s || !outAddr || handle == 0u || handle >= RDNA4N_MAX_BOS || !s->boUsed[handle]) {
         return kIOReturnNotFound;
@@ -1927,7 +2036,132 @@ void sdma_flush_vmid0_cb(void *) {
     (void)flush_vmid0();
 }
 
+kern_return_t shadow_fence_resolve_cb(void *, uint64_t sessionToken,
+                                      uint32_t syncobjHandle, uint64_t *outExportToken) {
+    return gTimelineMgr.resolveFenceToken(sessionToken, syncobjHandle, outExportToken);
+}
+
+void timeline_async_deliver_cb(void *, const uint64_t asyncRef[8], kern_return_t status,
+                               uint64_t signaledValue, uint32_t objId) {
+    OSAsyncReference64 ref {};
+    for (uint32_t i = 0u; i < kOSAsyncRef64Count; ++i) {
+        ref[i] = static_cast<io_user_reference_t>(asyncRef[i]);
+    }
+    io_user_reference_t cbArgs[2] = {
+        static_cast<io_user_reference_t>(signaledValue),
+        static_cast<io_user_reference_t>(objId),
+    };
+    (void)IOAccelGarnetNativeClient::dispatchAsyncResult64(ref, status, cbArgs, 2u);
+}
+
+void timeline_async_release_cb(void *, const uint64_t asyncRef[8]) {
+    OSAsyncReference64 ref {};
+    for (uint32_t i = 0u; i < kOSAsyncRef64Count; ++i) {
+        ref[i] = static_cast<io_user_reference_t>(asyncRef[i]);
+    }
+    (void)IOUserClient::releaseAsyncReference64(ref);
+}
+
 } // namespace
+
+void n1c_session_seqno_publish_locked(Session *s) {
+    if (!s || !s->seqnoPage) return;
+    const uint32_t sessId = __atomic_load_n(&s->id, __ATOMIC_ACQUIRE);
+    if (sessId == 0u) return;
+
+    GarnetSessionSeqnoSnapshot snap {};
+    snap.session_id              = sessId;
+    snap.gpu_hung                = n1c_hung();
+    snap.session_poisoned        = __atomic_load_n(&s->poisoned, __ATOMIC_ACQUIRE);
+    snap.global_gfx_retired      = gfx_seq_read();
+    snap.session_gfx_emitted     = s->lastGfxSeq;
+    snap.global_compute_retired  = kcq_seq_read();
+    snap.session_compute_emitted = s->lastKcqSeq;
+    snap.global_sdma_retired     = gSdmaUserRings.globalRetiredSeq();
+    snap.session_sdma_emitted    = s->lastSdmaSeq;
+    snap.global_vcn_retired      = gCtx ? gCtx->vcn.userRetired : 0ull;
+    snap.session_vcn_emitted     = seq_raw(s->lastVcnSeq);
+    const uint64_t sessTok       = (static_cast<uint64_t>(s->slot) << 32) | static_cast<uint64_t>(sessId);
+    gSdmaUserRings.snapshotSessionSlotsNoLock(
+        sessTok, &snap.owned_sdma_slot_mask, snap.sdma_slot_rptr, snap.sdma_slot_fence);
+    snap.now_ns                  = n1c_now_ns();
+    garnet_seqno_page_publish(s->seqnoPage, &snap);
+}
+
+void n1c_session_seqno_publish_all_irq_locked() {
+    const uint64_t gfxRet  = gfx_seq_read();
+    const uint64_t cmpRet  = kcq_seq_read();
+    const uint64_t sdmaRet = gSdmaUserRings.globalRetiredSeq();
+    const uint64_t vcnRet  = gCtx ? gCtx->vcn.userRetired : 0ull;
+    const bool hung        = n1c_hung();
+    const uint64_t nowNs   = n1c_now_ns();
+
+    for (uint32_t i = 0u; i < kMaxSessions; ++i) {
+        rdna4n_session_seqno_page *page = gSeqnoPages[i];
+        Session *s = __atomic_load_n(&gSlot[i], __ATOMIC_ACQUIRE);
+        if (!page || !s) continue;
+        const uint32_t sessId = __atomic_load_n(&s->id, __ATOMIC_ACQUIRE);
+        if (sessId == 0u || page->session_id != sessId) continue;
+
+        GarnetSessionSeqnoSnapshot snap {};
+        snap.session_id              = sessId;
+        snap.gpu_hung                = hung;
+        snap.session_poisoned        = __atomic_load_n(&s->poisoned, __ATOMIC_ACQUIRE);
+        snap.global_gfx_retired      = gfxRet;
+        snap.session_gfx_emitted     = __atomic_load_n(&s->lastGfxSeq, __ATOMIC_RELAXED);
+        snap.global_compute_retired  = cmpRet;
+        snap.session_compute_emitted = __atomic_load_n(&s->lastKcqSeq, __ATOMIC_RELAXED);
+        snap.global_sdma_retired     = sdmaRet;
+        snap.session_sdma_emitted    = __atomic_load_n(&s->lastSdmaSeq, __ATOMIC_RELAXED);
+        snap.global_vcn_retired      = vcnRet;
+        snap.session_vcn_emitted     = seq_raw(__atomic_load_n(&s->lastVcnSeq, __ATOMIC_RELAXED));
+        const uint64_t sessTok       = (static_cast<uint64_t>(i) << 32) | static_cast<uint64_t>(sessId);
+        gSdmaUserRings.snapshotSessionSlotsNoLock(
+            sessTok, &snap.owned_sdma_slot_mask, snap.sdma_slot_rptr, snap.sdma_slot_fence);
+        snap.now_ns                  = nowNs;
+        garnet_seqno_page_publish(page, &snap);
+    }
+}
+
+void n1c_timeline_init(BringupContext &ctx) {
+    if (!ctx.dev || !ctx.gmc.inited) return;
+    if (!n1c_ensure_locks()) return;
+    gTimelineMgr.setAsyncHooks(&timeline_async_deliver_cb, &timeline_async_release_cb, nullptr);
+    (void)gTimelineMgr.init(*ctx.dev, ctx.gmc,
+                            &n1c_dispatch_timeline_hw_job, nullptr,
+                            &sdma_flush_vmid0_cb, nullptr);
+    mes_umq::MesUmqVramHooks umqVram {};
+    umqVram.lock   = &vram_pool_lock_cb;
+    umqVram.unlock = &vram_pool_unlock_cb;
+    umqVram.ctx    = &ctx;
+    gMesUmq.setVramHooks(umqVram);
+    (void)gMesUmq.init(*ctx.dev, ctx.mes);
+}
+
+void n1c_timeline_shutdown(BringupContext &ctx) {
+    if (!ctx.dev) return;
+    gMesUmq.shutdown(*ctx.dev, ctx.gmc, ctx.mes);
+    gTimelineMgr.shutdown(*ctx.dev, ctx.gmc);
+}
+
+void n1c_timeline_s3_quiesce() {
+    if (gCtx && gCtx->dev) {
+        gMesUmq.s3Quiesce(*gCtx->dev, gCtx->mes);
+    }
+    gTimelineMgr.s3Quiesce();
+}
+
+void n1c_timeline_s3_resume() {
+    if (gCtx && gCtx->dev) {
+        gMesUmq.s3Resume(*gCtx->dev, gCtx->gmc, gCtx->mes);
+    }
+    gTimelineMgr.s3Resume();
+}
+
+void n1c_timeline_drain_for_close(const N1cRef &ref) {
+    if (ref.id == 0u) return;
+    gTimelineMgr.drainSession(make_session_token(ref));
+}
 
 void n1c_sdma_user_init(BringupContext &ctx) {
     if (!ctx.dev || !ctx.sdma.instance[0].enabled) return;
@@ -1966,6 +2200,7 @@ void n1c_iosurf_shadow_init(BringupContext &ctx) {
     vramHooks.on_change = &vram_pool_sync_cb;
     vramHooks.ctx       = &ctx;
     gIosurfaceShadow.setVramLockHooks(vramHooks);
+    gIosurfaceShadow.setFenceResolveHook(&shadow_fence_resolve_cb, nullptr);
     if (gIosurfaceShadow.init(*ctx.dev, ctx.gmc, &shadow_drain_callback, &ctx) == kIOReturnSuccess) {
         ScopedLock tbl(gSessionTableLock);
         gIosurfaceShadow.setDeviceMemoryGuard(
@@ -2012,6 +2247,10 @@ IOReturn n1c_sdma_query(const N1cRef &ref, rdna4n_sdma_query_out *out) {
 IOReturn n1c_sdma_ring_alloc(const N1cRef &ref, const rdna4n_sdma_ring_alloc_in *in,
                              rdna4n_sdma_ring_alloc_out *out) {
     if (!in || !out) return kIOReturnBadArgument;
+    if ((in->flags & GARNET_SDMA_RING_F_DIRECT_USER) != 0u) {
+        // BAR2 doorbell mmap is permanently refused (BAR2 Page 0 hosts all kernel doorbells).
+        return kIOReturnNotPermitted;
+    }
     ScopedPmAccess pm;
     if (!pm.entered) return pm.status;
 
@@ -2033,7 +2272,6 @@ IOReturn n1c_sdma_ring_alloc(const N1cRef &ref, const rdna4n_sdma_ring_alloc_in 
         IOLockUnlock(s->lock);
         return brc;
     }
-    const bool isDirect = (in->flags == GARNET_SDMA_RING_F_DIRECT_USER);
 
     static_assert(sizeof(rdna4n_sdma_ring_alloc_in) == sizeof(garnet_sdma_ring_alloc_in), "sdma alloc in size");
     static_assert(sizeof(rdna4n_sdma_ring_alloc_out) == sizeof(garnet_sdma_ring_alloc_out), "sdma alloc out size");
@@ -2042,17 +2280,10 @@ IOReturn n1c_sdma_ring_alloc(const N1cRef &ref, const rdna4n_sdma_ring_alloc_in 
     memcpy(&gin, in, sizeof(gin));
     const uint64_t tok = make_session_token(ref);
     const kern_return_t kr = gSdmaUserRings.allocUserRing(*gCtx->dev, gCtx->gmc, tok, vmid, gin, &gout);
+    vmid_end_submit(s, vmid);
     if (kr == kIOReturnSuccess) {
-        if (isDirect && gout.slot_index < 32u) {
-            // Keep the submit pin acquired by vmid_bind_for_submit() for the direct-user slot's lifetime.
-            s->sdmaDirectSlotMask |= (1u << gout.slot_index);
-            s->sdmaDirectVmid = vmid;
-        } else {
-            vmid_end_submit(s, vmid);
-        }
         memcpy(out, &gout, sizeof(*out));
-    } else {
-        vmid_end_submit(s, vmid);
+        n1c_session_seqno_publish_locked(s);
     }
     IOLockUnlock(s->lock);
     return kr;
@@ -2177,6 +2408,7 @@ IOReturn n1c_sdma_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes,
             gVmidPool.endSubmit(vmid);
         }
         if (rawSeq > s->lastSdmaSeq) s->lastSdmaSeq = rawSeq;
+        n1c_session_seqno_publish_locked(s);
         memcpy(out, &gout, sizeof(*out));
     } else if (!s->ws) {
         ScopedLock vl(gVmidLock);
@@ -2279,6 +2511,260 @@ IOReturn n1c_iosurf_shadow_seed(const N1cRef &ref, task_t owningTask, uint32_t r
     const kern_return_t kr = gIosurfaceShadow.handleSeed(*gCtx->dev, caller, gin, &gout);
     memcpy(out, &gout, sizeof(*out));
     return kr;
+}
+
+IOReturn n1c_timeline_create(const N1cRef &ref, uint32_t ownerUid,
+                             const rdna4n_timeline_create_in *in,
+                             rdna4n_timeline_create_out *out) {
+    if (!in || !out) return kIOReturnBadArgument;
+    ScopedPmAccess pm;
+    if (!pm.entered) return pm.status;
+
+    Session *s = session_acquire(ref);
+    if (!s) return kIOReturnNotOpen;
+    const IOReturn gateRc = gpu_gate(s);
+    const uint64_t tok = make_session_token(ref);
+    IOLockUnlock(s->lock);
+    if (gateRc != kIOReturnSuccess) return gateRc;
+    return gTimelineMgr.create(tok, ownerUid, *in, out);
+}
+
+IOReturn n1c_timeline_destroy(const N1cRef &ref, uint32_t handle) {
+    Session *s = session_acquire(ref);
+    if (!s) return kIOReturnNotOpen;
+    const uint64_t tok = make_session_token(ref);
+    IOLockUnlock(s->lock);
+    return gTimelineMgr.destroy(tok, handle);
+}
+
+IOReturn n1c_timeline_query(const N1cRef &ref, uint32_t handle, uint64_t out[2]) {
+    if (!out) return kIOReturnBadArgument;
+    Session *s = session_acquire(ref);
+    if (!s) return kIOReturnNotOpen;
+    const uint64_t tok = make_session_token(ref);
+    IOLockUnlock(s->lock);
+    return gTimelineMgr.query(tok, handle, &out[0], &out[1]);
+}
+
+IOReturn n1c_timeline_signal(const N1cRef &ref, uint32_t handle, uint64_t value, uint64_t *outNewValue) {
+    if (!outNewValue) return kIOReturnBadArgument;
+    ScopedPmAccess pm;
+    if (!pm.entered) return pm.status;
+
+    Session *s = session_acquire(ref);
+    if (!s) return kIOReturnNotOpen;
+    const IOReturn gateRc = gpu_gate(s);
+    const uint64_t tok = make_session_token(ref);
+    IOLockUnlock(s->lock);
+    if (gateRc != kIOReturnSuccess) return gateRc;
+    return gTimelineMgr.signalCpu(tok, handle, value, outNewValue);
+}
+
+IOReturn n1c_timeline_wait(const N1cRef &ref, const rdna4n_timeline_wait_in *in,
+                           rdna4n_timeline_wait_out *out) {
+    if (!in || !out) return kIOReturnBadArgument;
+    ScopedPmAccess pm;
+    if (!pm.entered) return pm.status;
+
+    Session *s = session_acquire(ref);
+    if (!s) return kIOReturnNotOpen;
+    const IOReturn gateRc = gpu_gate(s);
+    const uint64_t tok = make_session_token(ref);
+    IOLockUnlock(s->lock);
+    if (gateRc != kIOReturnSuccess) return gateRc;
+    return gTimelineMgr.waitSync(tok, *in, out);
+}
+
+IOReturn n1c_timeline_wait_async(const N1cRef &ref, uint32_t handle, uint64_t targetValue,
+                                 uint64_t flags, uint64_t portKey, uint64_t callbackAddr,
+                                 uint64_t refcon, const uint64_t asyncRef[8],
+                                 bool *outAlreadySignaled) {
+    if (!asyncRef || !outAlreadySignaled) return kIOReturnBadArgument;
+    ScopedPmAccess pm;
+    if (!pm.entered) return pm.status;
+
+    Session *s = session_acquire(ref);
+    if (!s) return kIOReturnNotOpen;
+    const IOReturn gateRc = gpu_gate(s);
+    const uint64_t tok = make_session_token(ref);
+    IOLockUnlock(s->lock);
+    if (gateRc != kIOReturnSuccess) return gateRc;
+    return gTimelineMgr.registerAsyncWait(
+        tok, handle, targetValue, flags, portKey, callbackAddr, refcon, asyncRef, outAlreadySignaled);
+}
+
+IOReturn n1c_timeline_export(const N1cRef &ref, uint32_t handle, uint64_t *outToken) {
+    if (!outToken) return kIOReturnBadArgument;
+    Session *s = session_acquire(ref);
+    if (!s) return kIOReturnNotOpen;
+    const uint64_t tok = make_session_token(ref);
+    IOLockUnlock(s->lock);
+    return gTimelineMgr.exportHandle(tok, handle, outToken);
+}
+
+IOReturn n1c_timeline_import(const N1cRef &ref, uint32_t callerUid, bool isAdmin,
+                             uint64_t exportToken, uint64_t out[2]) {
+    if (!out) return kIOReturnBadArgument;
+    Session *s = session_acquire(ref);
+    if (!s) return kIOReturnNotOpen;
+    const uint64_t tok = make_session_token(ref);
+    IOLockUnlock(s->lock);
+    uint32_t lh = 0u;
+    uint64_t val = 0ull;
+    const IOReturn rc = gTimelineMgr.importHandle(tok, callerUid, isAdmin, exportToken, &lh, &val);
+    if (rc == kIOReturnSuccess) {
+        out[0] = lh;
+        out[1] = val;
+    }
+    return rc;
+}
+
+IOReturn n1c_submit_timeline(const N1cRef &ref, const void *inBuf, uint32_t inBytes,
+                             rdna4n_cs_timeline_out *out) {
+    if (!inBuf || !out) return kIOReturnBadArgument;
+    ScopedPmAccess pm;
+    if (!pm.entered) return pm.status;
+
+    Session *s = session_acquire(ref);
+    if (!s) return kIOReturnNotOpen;
+    const IOReturn gateRc = gpu_gate(s);
+    const uint64_t tok = make_session_token(ref);
+    const uint64_t nowNs = n1c_now_ns();
+    if (gateRc == kIOReturnSuccess) {
+        if (s->ws) {
+            g5_note_ws_submit(nowNs);
+        } else if (s->isApp && g5_on() && !g5_credit_check(s, nowNs)) {
+            IOLockUnlock(s->lock);
+            return kIOReturnBusy;
+        }
+    }
+    IOLockUnlock(s->lock);
+    if (gateRc != kIOReturnSuccess) return gateRc;
+    return gTimelineMgr.submitTimeline(tok, inBuf, inBytes, out);
+}
+
+namespace {
+
+bool umq_validate_and_collect_pin_locked(Session *s, uint64_t rawVa, uint64_t bytes,
+                                         uint32_t reqFlags, GarnetUmqVaPinSet &pins) {
+    if (!s || !s->maps || !s->vaOrder || rawVa == 0ull || bytes == 0ull) return false;
+    const uint64_t stripped = va_strip(rawVa);
+    const int idx = va_idx_find_covering(s->maps, s->vaOrder, s->vaCount, stripped);
+    if (idx < 0) return false;
+    const VaEnt &e = s->maps[idx];
+    if (stripped < e.start || bytes > e.size || (stripped - e.start) > e.size - bytes) return false;
+    // Require a real session-owned BO (reject PRT handle 0 and cross-session shadow handles).
+    if (e.handle == 0u || e.handle >= RDNA4N_MAX_BOS || !s->boUsed[e.handle]) return false;
+    if ((e.flags & reqFlags) != reqFlags) return false;
+    if (pins.count >= GARNET_UMQ_MAX_PINNED_BOS) return false;
+    pins.bo_handles[pins.count] = e.handle;
+    pins.va_starts[pins.count]  = stripped;
+    pins.va_sizes[pins.count]   = bytes;
+    pins.count++;
+    return true;
+}
+
+void umq_unpin_session_locked(Session *s) {
+    if (!s || !s->umqPins.active) return;
+    for (uint32_t i = 0u; i < s->umqPins.count && i < GARNET_UMQ_MAX_PINNED_BOS; ++i) {
+        const uint32_t h = s->umqPins.bo_handles[i];
+        if (h > 0u && h < RDNA4N_MAX_BOS && s->boUsed && s->boUsed[h] && s->bo[h].umqPinCount > 0u) {
+            s->bo[h].umqPinCount--;
+        }
+    }
+    s->umqPins = GarnetUmqVaPinSet{};
+}
+
+} // namespace
+
+IOReturn n1c_umq_create(const N1cRef &ref, const rdna4n_umq_create_in *in,
+                        rdna4n_umq_create_out *out) {
+    if (!in || !out) return kIOReturnBadArgument;
+    if (garnet_umq_validate_create(in) != GARNET_UMQ_OK) {
+        return (in->abi != GARNET_NATIVE_ABI_VERSION) ? kIOReturnUnsupported : kIOReturnBadArgument;
+    }
+    ScopedPmAccess pm;
+    if (!pm.entered) return pm.status;
+
+    Session *s = session_acquire(ref);
+    if (!s) return kIOReturnNotOpen;
+    const IOReturn gateRc = gpu_gate(s);
+    if (gateRc != kIOReturnSuccess) {
+        IOLockUnlock(s->lock);
+        return gateRc;
+    }
+    if (s->umqPins.active) {
+        IOLockUnlock(s->lock);
+        return kIOReturnBusy;
+    }
+
+    // Validate ownership & permissions of ring, rptr, wptr, and EOP/CSA GPU VAs in this session's VM,
+    // then pin the backing BOs against BO_FREE / VA_UNMAP before handing VAs to MES 12.1.
+    GarnetUmqVaPinSet pins {};
+    const uint32_t rwFlags = RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE;
+    bool vaOk = umq_validate_and_collect_pin_locked(s, in->ring_gpu_va, in->ring_size_bytes,
+                                                    RDNA4N_VM_PAGE_READABLE, pins) &&
+                umq_validate_and_collect_pin_locked(s, in->rptr_gpu_va, 8ull, rwFlags, pins) &&
+                umq_validate_and_collect_pin_locked(s, in->wptr_gpu_va, 8ull, rwFlags, pins);
+    if (vaOk && (in->queue_type == RDNA4N_UMQ_TYPE_COMPUTE || in->eop_gpu_va != 0ull)) {
+        vaOk = umq_validate_and_collect_pin_locked(s, in->eop_gpu_va, GARNET_UMQ_PAGE_BYTES, rwFlags, pins);
+    }
+    if (!vaOk) {
+        IOLockUnlock(s->lock);
+        return kIOReturnNotPermitted;
+    }
+
+    pins.active = true;
+    for (uint32_t i = 0u; i < pins.count; ++i) {
+        s->bo[pins.bo_handles[i]].umqPinCount++;
+    }
+    s->umqPins = pins;
+
+    const uint64_t tok    = make_session_token(ref);
+    const uint64_t rootPa = s->rootPa;
+    const uint32_t pid    = (s->ownerPid > 0) ? static_cast<uint32_t>(s->ownerPid) : ref.id;
+    IOLockUnlock(s->lock);
+
+    if (!gCtx || !gCtx->dev) {
+        if (Session *sr = session_acquire(ref)) {
+            umq_unpin_session_locked(sr);
+            IOLockUnlock(sr->lock);
+        }
+        return kIOReturnNotReady;
+    }
+    const IOReturn rc = gMesUmq.createQueue(*gCtx->dev, gCtx->gmc, gCtx->mes,
+                                            ref.slot, tok, pid, rootPa, *in, out);
+    if (Session *sr = session_acquire(ref)) {
+        if (rc == kIOReturnSuccess) {
+            sr->umqPins.queue_id = out->queue_id;
+        } else {
+            umq_unpin_session_locked(sr);
+        }
+        IOLockUnlock(sr->lock);
+    }
+    return rc;
+}
+
+IOReturn n1c_umq_destroy(const N1cRef &ref, uint32_t queueId) {
+    ScopedPmAccess pm;
+    if (!pm.entered) return pm.status;
+
+    Session *s = session_acquire(ref);
+    if (!s) return kIOReturnNotOpen;
+    const uint64_t tok = make_session_token(ref);
+    IOLockUnlock(s->lock);
+
+    if (!gCtx || !gCtx->dev) return kIOReturnNotReady;
+    const IOReturn rc = gMesUmq.destroyQueue(*gCtx->dev, gCtx->gmc, gCtx->mes, tok, queueId);
+    if (rc == kIOReturnSuccess || rc == kIOReturnNotFound) {
+        if (Session *sr = session_acquire(ref)) {
+            if (sr->umqPins.active && sr->umqPins.queue_id == queueId) {
+                umq_unpin_session_locked(sr);
+            }
+            IOLockUnlock(sr->lock);
+        }
+    }
+    return rc;
 }
 
 } // namespace amdgpu

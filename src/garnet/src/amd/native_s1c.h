@@ -90,6 +90,31 @@ IOReturn n1c_buffer_op(const N1cRef &ref, const rdna4n_buffer_op *in, bool fill,
 IOReturn n1c_query_video(const N1cRef &ref, rdna4n_video_info *out);
 IOReturn n1c_query_timestamp(const N1cRef &ref, uint64_t *ticksOut);
 
+// 64-bit timeline syncobj & software dependency queue selectors (ABI 2.0).
+IOReturn n1c_timeline_create(const N1cRef &ref, uint32_t ownerUid,
+                             const rdna4n_timeline_create_in *in,
+                             rdna4n_timeline_create_out *out);
+IOReturn n1c_timeline_destroy(const N1cRef &ref, uint32_t handle);
+IOReturn n1c_timeline_query(const N1cRef &ref, uint32_t handle, uint64_t out[2]);
+IOReturn n1c_timeline_signal(const N1cRef &ref, uint32_t handle, uint64_t value, uint64_t *outNewValue);
+IOReturn n1c_timeline_wait(const N1cRef &ref, const rdna4n_timeline_wait_in *in,
+                           rdna4n_timeline_wait_out *out);
+IOReturn n1c_timeline_wait_async(const N1cRef &ref, uint32_t handle, uint64_t targetValue,
+                                 uint64_t flags, uint64_t portKey, uint64_t callbackAddr,
+                                 uint64_t refcon, const uint64_t asyncRef[8],
+                                 bool *outAlreadySignaled);
+IOReturn n1c_timeline_export(const N1cRef &ref, uint32_t handle, uint64_t *outToken);
+IOReturn n1c_timeline_import(const N1cRef &ref, uint32_t callerUid, bool isAdmin,
+                             uint64_t exportToken, uint64_t out[2]);
+IOReturn n1c_submit_timeline(const N1cRef &ref, const void *inBuf, uint32_t inBytes,
+                             rdna4n_cs_timeline_out *out);
+void     n1c_timeline_drain_for_close(const N1cRef &ref);
+
+// MES 12.1 UMQ per-session exclusive BAR2 doorbell page (pageIdx >= 1) selectors (ABI 2.0).
+IOReturn n1c_umq_create(const N1cRef &ref, const rdna4n_umq_create_in *in,
+                        rdna4n_umq_create_out *out);
+IOReturn n1c_umq_destroy(const N1cRef &ref, uint32_t queueId);
+
 // ---- Exclusive VRAM pool & SDMA0 helpers (used by VCN, vramstat, bartest) --
 bool     n1c_vram_alloc_excl(BringupContext &ctx, uint64_t bytes, uint64_t align, VRAMAllocation *out);
 bool     n1c_vram_alloc_at_excl(BringupContext &ctx, uint64_t mcAddr, uint64_t bytes, VRAMAllocation *out);

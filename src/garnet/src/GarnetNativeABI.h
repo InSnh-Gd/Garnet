@@ -23,20 +23,30 @@
 #endif
 
 /* ---- User-client type, ABI version, limits, and ring sequence tags ---- */
-#define GARNETN_UC_TYPE         0x47524E54u /* 'GRNT' */
-#define RDNA4N_UC_TYPE          GARNETN_UC_TYPE
-#define RDNA4N_ABI_VERSION      1u
-#define RDNA4N_ABI_MINOR        16u
-#define RDNA4N_HELLO_F_MINOR    (1u << 8)
-#define RDNA4N_MAX_IBS          64u
-#define RDNA4N_MAX_BOS       16384u
-#define RDNA4N_MAX_CTX          64u
-#define RDNA4N_FENCE_SLOTS      16u
-#define RDNA4N_WAIT_CAP_NS      2000000000ull
-#define RDNA4N_SEQ_LAST         0xFFFFFFFFFFFFFFFFull
-#define RDNA4N_SEQ_RING_COMPUTE (1ull << 62)
-#define RDNA4N_SEQ_RING_VCN     (1ull << 61)
-#define RDNA4N_SEQ_RING_SDMA    (1ull << 60)
+#define GARNETN_UC_TYPE           0x47524E54u /* 'GRNT' */
+#define RDNA4N_UC_TYPE            GARNETN_UC_TYPE
+#define GARNET_NATIVE_ABI_VERSION 2u
+#define GARNET_NATIVE_ABI_MINOR   0u
+#define RDNA4N_ABI_VERSION        GARNET_NATIVE_ABI_VERSION
+#define RDNA4N_ABI_MINOR          GARNET_NATIVE_ABI_MINOR
+#define RDNA4N_HELLO_F_MINOR      (1u << 8)
+#define RDNA4N_MAX_IBS            64u
+#define RDNA4N_MAX_BOS         16384u
+#define RDNA4N_MAX_CTX            64u
+#define RDNA4N_FENCE_SLOTS        16u
+#define RDNA4N_WAIT_CAP_NS        2000000000ull
+#define RDNA4N_SEQ_LAST           0xFFFFFFFFFFFFFFFFull
+#define RDNA4N_SEQ_RING_COMPUTE   (1ull << 62)
+#define RDNA4N_SEQ_RING_VCN       (1ull << 61)
+#define RDNA4N_SEQ_RING_SDMA      (1ull << 60)
+
+/* Special clientMemoryForType handles (outside 1..RDNA4N_MAX_BOS-1 BO range). */
+#define RDNA4N_MEM_SEQNO_RO_PAGE      0x80000001u /* Per-session 4 KiB read-only WB seqno page */
+#define RDNA4N_MEM_BAR2_DOORBELL_DENY 0x80000002u /* BAR2 Page 0 doorbell space — always refused */
+#define RDNA4N_MEM_UMQ_DOORBELL_PAGE  0x80000003u /* Per-session exclusive 4 KiB BAR2 page >= 1 (MES UMQ) */
+#define GARNET_MEM_SEQNO_RO_PAGE      RDNA4N_MEM_SEQNO_RO_PAGE
+#define GARNET_MEM_BAR2_DOORBELL_DENY RDNA4N_MEM_BAR2_DOORBELL_DENY
+#define GARNET_MEM_UMQ_DOORBELL_PAGE  RDNA4N_MEM_UMQ_DOORBELL_PAGE
 
 /* ---- IOConnectCallMethod selector numbering ---- */
 #ifdef RDNA4N_SEL_IOSURF_SHADOW_BIND
@@ -97,14 +107,27 @@ enum {
     RDNA4N_SEL_QUERY_TIMESTAMP    = 32,
     RDNA4N_SEL_BUFFER_COPY_APP    = 39,
     RDNA4N_SEL_COUNT_1_14         = 40,
-    /* Async SDMA transfer rings and Tier 2 IOSurface VRAM shadows (ABI 1.17) */
+    /* Async SDMA transfer rings and IOSurface VRAM shadows (selectors 40..45) */
     RDNA4N_SEL_SDMA_RING_ALLOC    = 40,
     RDNA4N_SEL_SDMA_RING_FREE     = 41,
     RDNA4N_SEL_SDMA_SUBMIT        = 42,
     RDNA4N_SEL_SDMA_QUERY         = 43,
     RDNA4N_SEL_IOSURF_SHADOW_BIND = 44,
     RDNA4N_SEL_IOSURF_SHADOW_SEED = 45,
-    RDNA4N_SEL_COUNT_1_17         = 46
+    RDNA4N_SEL_COUNT_1_17         = 46,
+    /* 64-bit timeline syncobj and software dependency queue (ABI 2.0, selectors 46..54) */
+    RDNA4N_SEL_TIMELINE_CREATE     = 46,
+    RDNA4N_SEL_TIMELINE_DESTROY    = 47,
+    RDNA4N_SEL_TIMELINE_QUERY      = 48,
+    RDNA4N_SEL_TIMELINE_SIGNAL     = 49,
+    RDNA4N_SEL_TIMELINE_WAIT       = 50,
+    RDNA4N_SEL_TIMELINE_WAIT_ASYNC = 51,
+    RDNA4N_SEL_TIMELINE_EXPORT     = 52,
+    RDNA4N_SEL_TIMELINE_IMPORT     = 53,
+    RDNA4N_SEL_SUBMIT_TIMELINE     = 54,
+    RDNA4N_SEL_UMQ_CREATE          = 55,
+    RDNA4N_SEL_UMQ_DESTROY         = 56,
+    RDNA4N_SEL_COUNT_2_0           = 57
 };
 
 /* ---- Bounded buffer copy/fill payload ---- */
@@ -219,6 +242,14 @@ struct rdna4n_cs_in {
     uint64_t reserved;
 };
 
+/* ---- VRAM pressure levels published in rdna4n_info (ABI 2.0) ---- */
+#define RDNA4N_VRAM_PRESSURE_NORMAL   0u
+#define RDNA4N_VRAM_PRESSURE_WARN     1u
+#define RDNA4N_VRAM_PRESSURE_CRITICAL 2u
+#define GARNET_VRAM_PRESSURE_NORMAL   RDNA4N_VRAM_PRESSURE_NORMAL
+#define GARNET_VRAM_PRESSURE_WARN     RDNA4N_VRAM_PRESSURE_WARN
+#define GARNET_VRAM_PRESSURE_CRITICAL RDNA4N_VRAM_PRESSURE_CRITICAL
+
 struct rdna4n_info {
     uint32_t abi_version, kext_build, flags, vmid;
     uint32_t gb_addr_config, gc_version, ring_size_dw, max_ibs;
@@ -231,29 +262,46 @@ struct rdna4n_info {
     uint64_t va_high_first, va_high_last;
     uint32_t max_bos, fence_slots;
     uint32_t reserved[8];
+    uint32_t vram_pressure_level;
+    uint32_t vram_pressure_util_permille;
+    uint64_t vram_free_bytes;
+    uint64_t vram_budget_bytes;
+    uint64_t reserved_v2;
 };
 
 /* ---- Device info and capability bits ---- */
-#define RDNA4N_INFO_HUNG           (1u << 0)
-#define RDNA4N_INFO_S1B_POSITIVE   (1u << 1)
-#define RDNA4N_INFO_NATIVE_BOOT    (1u << 2)
-#define RDNA4N_INFO_BUFFER_OPS     (1u << 3)
+#define RDNA4N_INFO_HUNG          (1u << 0)
+#define RDNA4N_INFO_S1B_POSITIVE  (1u << 1)
+#define RDNA4N_INFO_NATIVE_BOOT   (1u << 2)
+#define RDNA4N_INFO_BUFFER_OPS    (1u << 3)
 #define RDNA4N_CAP_VM_PRT         (1u << 4)
 #define RDNA4N_CAP_GFX12_DCC      (1u << 5)
-#define RDNA4N_CAP_ASYNC_COMPUTE   (1u << 6)
-#define RDNA4N_CAP_VCN_UNIFIED     (1u << 7)
-#define RDNA4N_INFO_READY          (1u << 8)
+#define RDNA4N_CAP_ASYNC_COMPUTE  (1u << 6)
+#define RDNA4N_CAP_VCN_UNIFIED    (1u << 7)
+#define RDNA4N_INFO_READY         (1u << 8)
 #define RDNA4N_INFO_DISPLAY_ACTIVE (1u << 9)
-#define RDNA4N_INFO_KILL_SWITCH    (1u << 10)
-#define RDNA4N_CAP_CHIP_INFO       (1u << 11)
-#define RDNA4N_INFO_VT_ENABLED     (1u << 12)
-#define RDNA4N_INFO_VT_DENIED      (1u << 13)
-#define RDNA4N_CAP_TIMESTAMP       (1u << 14)
-#define RDNA4N_CAP_ASYNC_SDMA      (1u << 15)
+#define RDNA4N_INFO_KILL_SWITCH   (1u << 10)
+#define RDNA4N_CAP_CHIP_INFO      (1u << 11)
+#define RDNA4N_INFO_VT_ENABLED    (1u << 12)
+#define RDNA4N_INFO_VT_DENIED     (1u << 13)
+#define RDNA4N_CAP_TIMESTAMP      (1u << 14)
+#define RDNA4N_CAP_ASYNC_SDMA     (1u << 15)
 #ifdef RDNA4N_CAP_IOSURF_SHADOW
 #undef RDNA4N_CAP_IOSURF_SHADOW
 #endif
-#define RDNA4N_CAP_IOSURF_SHADOW   (1u << 16)
+#define RDNA4N_CAP_IOSURF_SHADOW     (1u << 16)
+#define RDNA4N_CAP_SEQNO_RO_PAGE     (1u << 17)
+#define RDNA4N_CAP_TIMELINE_SYNCOBJ  (1u << 18)
+#define RDNA4N_CAP_IOSURF_MULTI_CONS (1u << 19)
+#define RDNA4N_CAP_VRAM_PRESSURE     (1u << 20)
+#define RDNA4N_CAP_MES_UMQ           (1u << 21)
+#define RDNA4N_CAP_VCN5_MULTI_SUBMIT (1u << 22)
+#define GARNET_CAP_SEQNO_RO_PAGE     RDNA4N_CAP_SEQNO_RO_PAGE
+#define GARNET_CAP_TIMELINE_SYNCOBJ  RDNA4N_CAP_TIMELINE_SYNCOBJ
+#define GARNET_CAP_IOSURF_MULTI_CONS RDNA4N_CAP_IOSURF_MULTI_CONS
+#define GARNET_CAP_VRAM_PRESSURE     RDNA4N_CAP_VRAM_PRESSURE
+#define GARNET_CAP_MES_UMQ           RDNA4N_CAP_MES_UMQ
+#define GARNET_CAP_VCN5_MULTI_SUBMIT RDNA4N_CAP_VCN5_MULTI_SUBMIT
 
 /* ---- Async SDMA transfer ring ABI (selectors 40..43) ---- */
 #define RDNA4N_SDMA_MAX_WAIT_DEPS       8u
@@ -328,7 +376,46 @@ struct rdna4n_sdma_submit_out {
 };
 RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_sdma_submit_out) == 32, "rdna4n_sdma_submit_out must be 32 B");
 
-/* ---- Tier 2 IOSurface shared VRAM shadow ABI (selectors 44..45) ---- */
+/* ---- Per-session 4 KiB read-only writeback seqno page (ABI 2.0) ---- */
+#define RDNA4N_SEQNO_PAGE_MAGIC    0x51455347u /* 'GSEQ' */
+#define RDNA4N_SEQNO_PAGE_VERSION  1u
+#define RDNA4N_SEQNO_PAGE_BYTES    4096u
+#define RDNA4N_SEQNO_SDMA_SLOTS    4u
+#define RDNA4N_SEQNO_PAGE_F_HUNG     (1u << 0)
+#define RDNA4N_SEQNO_PAGE_F_POISONED (1u << 1)
+
+struct rdna4n_session_seqno_page {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t session_id;
+    uint32_t flags;
+    uint64_t gfx_retired;
+    uint64_t gfx_emitted;
+    uint64_t compute_retired;
+    uint64_t compute_emitted;
+    uint64_t sdma_retired;
+    uint64_t sdma_emitted;
+    uint64_t vcn_retired;
+    uint64_t vcn_emitted;
+    uint64_t sdma_slot_rptr[RDNA4N_SEQNO_SDMA_SLOTS];
+    uint64_t sdma_slot_fence[RDNA4N_SEQNO_SDMA_SLOTS];
+    uint64_t update_epoch;
+    uint64_t last_irq_ns;
+    uint8_t  reserved[RDNA4N_SEQNO_PAGE_BYTES - 160u];
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_session_seqno_page) == 4096u, "rdna4n_session_seqno_page must be 4 KiB");
+
+/* ---- IOSurface shared VRAM shadow ABI (selectors 44..45, ABI 2.0) ---- */
+#define RDNA4N_SHADOW_F_PRODUCER      1u
+#define RDNA4N_SHADOW_F_CONSUMER_WS   2u
+#define RDNA4N_SHADOW_F_UNBIND        4u
+#define RDNA4N_SHADOW_F_CONSUMER      8u  /* Zero-trust non-WS consumer (requires page-ownership proof) */
+#define RDNA4N_SHADOW_F_REFAULT_OK    16u /* Producer modifier: allow purge/re-fault fingerprint refresh */
+#define RDNA4N_SHADOW_SEED_F_BUMP        1u
+#define RDNA4N_SHADOW_SEED_F_QUERY       2u
+#define RDNA4N_SHADOW_SEED_F_DRAM_SYNCED 4u
+#define RDNA4N_SHADOW_SEED_F_WITH_FENCE  8u /* Producer BUMP modifier: attach timeline fence metadata */
+
 struct rdna4n_iosurf_shadow_bind_in {
     uint32_t iosurface_id;
     uint32_t width;
@@ -347,7 +434,7 @@ struct rdna4n_iosurf_shadow_bind_out {
     uint32_t status;
     uint64_t shadow_seed;
     uint64_t bo_size;
-    uint64_t reserved;
+    uint64_t generation;
 };
 RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_iosurf_shadow_bind_out) == 32, "rdna4n_iosurf_shadow_bind_out must be 32 B");
 
@@ -355,20 +442,123 @@ struct rdna4n_iosurf_shadow_seed_in {
     uint32_t iosurface_id;
     uint32_t flags;
     uint64_t seqno;
-    uint64_t reserved;
+    uint32_t syncobj_handle;
+    uint32_t reserved0;
+    uint64_t timeline_value;
 };
-RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_iosurf_shadow_seed_in) == 24, "rdna4n_iosurf_shadow_seed_in must be 24 B");
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_iosurf_shadow_seed_in) == 32, "rdna4n_iosurf_shadow_seed_in must be 32 B");
 
 struct rdna4n_iosurf_shadow_seed_out {
     uint64_t shadow_seed;
     uint64_t last_submit_ns;
     uint32_t dram_coherent;
     uint32_t status;
+    uint64_t fence_export_token;
+    uint64_t fence_timeline_value;
 };
-RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_iosurf_shadow_seed_out) == 24, "rdna4n_iosurf_shadow_seed_out must be 24 B");
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_iosurf_shadow_seed_out) == 40, "rdna4n_iosurf_shadow_seed_out must be 40 B");
+
+/* ---- 64-bit timeline syncobj & deferred dependency submit ABI (selectors 46..54, ABI 2.0) ---- */
+#define RDNA4N_TIMELINE_MAX_DEPS        8u
+#define RDNA4N_TIMELINE_CREATE_F_SHARED (1u << 0)
+#define RDNA4N_TIMELINE_STATE_POISONED  (1u << 0)
+#define RDNA4N_TIMELINE_STATE_SHARED    (1u << 1)
+#define RDNA4N_TIMELINE_STATE_GPU_PEND  (1u << 2)
+#define RDNA4N_CS_TL_OUT_DEFERRED       (1u << 0)
+#define RDNA4N_CS_TL_OUT_GPU_WAIT       (1u << 1)
+#define RDNA4N_CS_TL_OUT_GPU_SIGNAL     (1u << 2)
+
+struct rdna4n_timeline_create_in {
+    uint64_t initial_value;
+    uint32_t flags;
+    uint32_t reserved;
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_timeline_create_in) == 16, "rdna4n_timeline_create_in must be 16 B");
+
+struct rdna4n_timeline_create_out {
+    uint32_t handle;
+    uint32_t status;
+    uint64_t value;
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_timeline_create_out) == 16, "rdna4n_timeline_create_out must be 16 B");
+
+struct rdna4n_timeline_dep {
+    uint32_t handle;
+    uint32_t flags;
+    uint64_t value;
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_timeline_dep) == 16, "rdna4n_timeline_dep must be 16 B");
+
+struct rdna4n_timeline_wait_in {
+    uint32_t handle;
+    uint32_t flags;
+    uint64_t target_value;
+    uint64_t timeout_ns;
+    uint64_t reserved;
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_timeline_wait_in) == 32, "rdna4n_timeline_wait_in must be 32 B");
+
+struct rdna4n_timeline_wait_out {
+    uint64_t current_value;
+    uint32_t satisfied;
+    uint32_t status;
+    uint64_t reserved;
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_timeline_wait_out) == 24, "rdna4n_timeline_wait_out must be 24 B");
+
+struct rdna4n_cs_timeline_in {
+    uint32_t abi;
+    uint32_t ctx_id;
+    uint32_t num_ibs;
+    uint32_t flags;
+    uint32_t fence_handle;
+    uint32_t fence_offset;
+    uint32_t num_waits;
+    uint32_t num_signals;
+    uint64_t timeout_ns;
+    uint64_t reserved;
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_cs_timeline_in) == 48, "rdna4n_cs_timeline_in must be 48 B");
+
+struct rdna4n_cs_timeline_out {
+    uint64_t seqno;
+    uint32_t flags;
+    uint32_t deferred_id;
+    uint64_t reserved[2];
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_cs_timeline_out) == 32, "rdna4n_cs_timeline_out must be 32 B");
+
+/* ---- MES 12.1 UMQ per-session exclusive BAR2 doorbell page ABI (selectors 55..56, ABI 2.0) ---- */
+#define RDNA4N_UMQ_TYPE_GFX     0u
+#define RDNA4N_UMQ_TYPE_COMPUTE 1u
+
+struct rdna4n_umq_create_in {
+    uint32_t abi;             /* 0: must equal GARNET_NATIVE_ABI_VERSION (2) */
+    uint32_t queue_type;      /* 4: RDNA4N_UMQ_TYPE_GFX=0 or COMPUTE=1 */
+    uint32_t ring_size_bytes; /* 8: power-of-2 16 KiB .. 256 KiB */
+    uint32_t flags;           /* 12: reserved, must be 0 */
+    uint64_t ring_gpu_va;     /* 16: 4 KiB-aligned user-VMID ring buffer VA */
+    uint64_t rptr_gpu_va;     /* 24: 8-byte aligned user-VMID RPTR WB VA */
+    uint64_t wptr_gpu_va;     /* 32: 8-byte aligned user-VMID WPTR poll VA */
+    uint64_t eop_gpu_va;      /* 40: 4 KiB-aligned user-VMID EOP/CSA VA (0 if unused) */
+    uint64_t reserved;        /* 48: must be 0 */
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_umq_create_in) == 56, "rdna4n_umq_create_in must be 56 B");
+
+struct rdna4n_umq_create_out {
+    uint32_t queue_id;                  /* 0: session-local UMQ id (>= 1) */
+    uint32_t status;                    /* 4: 0 on success */
+    uint32_t doorbell_page_index;       /* 8: exclusive BAR2 page index (>= 1, NEVER 0) */
+    uint32_t doorbell_dword_offset;     /* 12: doorbell_page_index * 0x400 */
+    uint64_t doorbell_bar2_byte_offset; /* 16: doorbell_page_index * 0x1000 */
+    uint32_t doorbell_in_page_offset;   /* 24: byte offset inside the exclusive 4 KiB page */
+    uint32_t map_handle;                /* 28: RDNA4N_MEM_UMQ_DOORBELL_PAGE */
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_umq_create_out) == 32, "rdna4n_umq_create_out must be 32 B");
 
 /* ---- Chip-info scalar output count and VCN video query payload ---- */
-#define RDNA4N_CHIP_INFO_WORDS 8u
+#define RDNA4N_CHIP_INFO_WORDS  8u
+#define RDNA4N_VCN_MAX_INFLIGHT 32u
 
 struct rdna4n_video_info {
     uint32_t vcn_ip_version, vcn_num_instances, vcn_fw_version, vcn_codec_disable_mask;
@@ -377,6 +567,7 @@ struct rdna4n_video_info {
 #define RDNA4N_VIDEO_DPG          (1u << 0)
 #define RDNA4N_VIDEO_DECODE       (1u << 1)
 #define RDNA4N_VIDEO_ENCODE       (1u << 2)
+#define RDNA4N_VIDEO_MULTI_SUBMIT (1u << 3)
 #define RDNA4N_VIDEO_DISABLE_AV1  (1u << 0)
 #define RDNA4N_VIDEO_DISABLE_VP9  (1u << 1)
 #define RDNA4N_VIDEO_DISABLE_HEVC (1u << 2)
@@ -654,7 +845,10 @@ RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_gem_va) == 64, "gem_va size");
 RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_ctx) == 16, "ctx size");
 RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_cs_ib) == 32, "cs_ib size");
 RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_cs_in) == 32, "cs_in size");
-RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_info) == 192, "info size");
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_info) == 224, "info size");
+RDNA4N_STATIC_ASSERT(offsetof(struct rdna4n_info, vram_pressure_level) == 192, "info.vram_pressure_level");
+RDNA4N_STATIC_ASSERT(offsetof(struct rdna4n_info, vram_free_bytes) == 200, "info.vram_free_bytes");
+RDNA4N_STATIC_ASSERT(offsetof(struct rdna4n_info, vram_budget_bytes) == 208, "info.vram_budget_bytes");
 RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_scan_query) == 96, "scan_query size");
 RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_scan_reg) == 32, "scan_reg size");
 RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_scan_slot) == 32, "scan_slot size");
@@ -673,5 +867,6 @@ RDNA4N_STATIC_ASSERT(offsetof(struct rdna4n_info, reserved) == 160, "info.reserv
 RDNA4N_STATIC_ASSERT(offsetof(struct rdna4n_scan_query, hdr_ref_white_nits) == 92, "scan_query.hdr_ref_white_nits");
 RDNA4N_STATIC_ASSERT(offsetof(struct rdna4n_mode_result, ext) == 256, "mode_result.ext");
 RDNA4N_STATIC_ASSERT(RDNA4N_SEL_COUNT_1_17 == 46, "ABI 1.17 selector count");
+RDNA4N_STATIC_ASSERT(RDNA4N_SEL_COUNT_2_0 == 57, "ABI 2.0 selector count");
 
 #endif /* GARNET_NATIVE_ABI_H */

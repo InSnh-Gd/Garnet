@@ -480,6 +480,24 @@ inline bool surfaceFitsFramebuffer(uint32_t width, uint32_t height, uint32_t fbW
     return static_cast<uint64_t>(width) * 4ULL <= static_cast<uint64_t>(rowBytes);
 }
 
+inline uint64_t linearPlaneBytes(uint32_t width, uint32_t height, uint32_t consoleWidth,
+                                 uint32_t consoleHeight, uint32_t consoleRowBytes) {
+    if (!width || !height || width > MaxModeWidth || height > MaxModeHeight) return 0ULL;
+    const uint64_t minRow = static_cast<uint64_t>(width) * 4ULL;
+    const uint64_t row = (width == consoleWidth && height == consoleHeight &&
+                          static_cast<uint64_t>(consoleRowBytes) >= minRow)
+                             ? static_cast<uint64_t>(consoleRowBytes)
+                             : ((minRow + 255ULL) & ~255ULL);
+    return row * static_cast<uint64_t>(height);
+}
+
+inline bool surfaceFitsAperture(uint32_t width, uint32_t height, uint64_t apertureBytes,
+                                uint32_t consoleWidth, uint32_t consoleHeight,
+                                uint32_t consoleRowBytes) {
+    const uint64_t planeBytes = linearPlaneBytes(width, height, consoleWidth, consoleHeight, consoleRowBytes);
+    return planeBytes != 0ULL && planeBytes <= apertureBytes;
+}
+
 inline DetailedTiming makeConsoleTiming(uint32_t width, uint32_t height, uint32_t refreshHz = 60u) {
     DetailedTiming t{};
     t.width = width ? width : 1920u;
@@ -529,11 +547,14 @@ inline void appendTimingIfBounded(ModeList &list, const DetailedTiming &t, uint3
                                   uint32_t fbHeight, uint32_t rowBytes,
                                   uint64_t maxClockHz = MaxPixelClockHz,
                                   bool sameSizeOnly = false,
-                                  bool capToFramebuffer = true) {
+                                  bool capToFramebuffer = true,
+                                  uint64_t maxApertureBytes = 0ULL) {
     if (list.count >= MaxModes) return;
     const uint64_t cap = (maxClockHz > 0ULL && maxClockHz < MaxPixelClockHz) ? maxClockHz : MaxPixelClockHz;
     if (!t.pixelClockHz || t.pixelClockHz > cap) return;
-    if (capToFramebuffer) {
+    if (maxApertureBytes > 0ULL) {
+        if (!surfaceFitsAperture(t.width, t.height, maxApertureBytes, fbWidth, fbHeight, rowBytes)) return;
+    } else if (capToFramebuffer) {
         if (!surfaceFitsFramebuffer(t.width, t.height, fbWidth, fbHeight, rowBytes)) return;
     } else {
         if (!t.width || !t.height || t.width > MaxModeWidth || t.height > MaxModeHeight) return;
@@ -557,7 +578,7 @@ inline void appendTimingIfBounded(ModeList &list, const DetailedTiming &t, uint3
 inline size_t build(const uint8_t *edid, size_t edidBytes, uint32_t fbWidth, uint32_t fbHeight,
                     uint32_t rowBytes, ModeList &out, uint64_t maxClockHz = MaxPixelClockHz,
                     bool sameSizeOnly = false, bool synthesizeRefreshSteps = false,
-                    bool capToFramebuffer = true) {
+                    bool capToFramebuffer = true, uint64_t maxApertureBytes = 0ULL) {
     out = {};
     size_t blockIndices[MaxBlocks]{};
     const size_t validBlocks = readExtensions(edid, edidBytes, blockIndices);
@@ -567,7 +588,7 @@ inline size_t build(const uint8_t *edid, size_t edidBytes, uint32_t fbWidth, uin
         const size_t baseCount = parseBaseBlock(edid, baseTimings, 4u, &out.limits);
         for (size_t i = 0u; i < baseCount; ++i) {
             appendTimingIfBounded(out, baseTimings[i], fbWidth, fbHeight, rowBytes,
-                                  maxClockHz, sameSizeOnly, capToFramebuffer);
+                                  maxClockHz, sameSizeOnly, capToFramebuffer, maxApertureBytes);
         }
         for (size_t b = 1u; b < validBlocks; ++b) {
             const uint8_t *ext = edid + blockIndices[b] * BlockSize;
@@ -576,20 +597,20 @@ inline size_t build(const uint8_t *edid, size_t edidBytes, uint32_t fbWidth, uin
                 const size_t n = parseDisplayIdBlock(ext, didTimings, MaxDisplayIdTimings);
                 for (size_t i = 0u; i < n; ++i) {
                     appendTimingIfBounded(out, didTimings[i], fbWidth, fbHeight, rowBytes,
-                                          maxClockHz, sameSizeOnly, capToFramebuffer);
+                                          maxClockHz, sameSizeOnly, capToFramebuffer, maxApertureBytes);
                 }
             } else if (ext[0] == 0x02u) {
                 DetailedTiming ctaTimings[6]{};
                 const size_t n = parseCtaBlock(ext, ctaTimings, 6u);
                 for (size_t i = 0u; i < n; ++i) {
                     appendTimingIfBounded(out, ctaTimings[i], fbWidth, fbHeight, rowBytes,
-                                          maxClockHz, sameSizeOnly, capToFramebuffer);
+                                          maxClockHz, sameSizeOnly, capToFramebuffer, maxApertureBytes);
                 }
                 DetailedTiming vicTimings[16]{};
                 const size_t nv = parseCtaVics(ext, vicTimings, 16u);
                 for (size_t i = 0u; i < nv; ++i) {
                     appendTimingIfBounded(out, vicTimings[i], fbWidth, fbHeight, rowBytes,
-                                          maxClockHz, sameSizeOnly, capToFramebuffer);
+                                          maxClockHz, sameSizeOnly, capToFramebuffer, maxApertureBytes);
                 }
             }
         }
@@ -618,7 +639,7 @@ inline size_t build(const uint8_t *edid, size_t edidBytes, uint32_t fbWidth, uin
             }
             uint32_t synthW = fbWidth;
             uint32_t synthH = fbHeight;
-            if (!capToFramebuffer && !sameSizeOnly && validBlocks > 0u &&
+            if ((!capToFramebuffer || maxApertureBytes > 0ULL) && !sameSizeOnly && validBlocks > 0u &&
                 out.count > 0u && out.modes[0].timing.preferred) {
                 synthW = out.modes[0].timing.width;
                 synthH = out.modes[0].timing.height;
@@ -636,7 +657,7 @@ inline size_t build(const uint8_t *edid, size_t edidBytes, uint32_t fbWidth, uin
                     continue;
                 }
                 appendTimingIfBounded(out, cvt, fbWidth, fbHeight, rowBytes,
-                                      effCap, sameSizeOnly, capToFramebuffer);
+                                      effCap, sameSizeOnly, capToFramebuffer, maxApertureBytes);
             }
         }
     }

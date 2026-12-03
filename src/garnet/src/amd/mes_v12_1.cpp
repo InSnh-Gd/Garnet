@@ -616,7 +616,11 @@ kern_return_t mes_add_hw_queue(const DeviceContext &dev, MESContext &mes, const 
                                        kMES_API_FRAME_DWORDS);
     pkt.process_id                 = in.process_id;
     pkt.page_table_base_addr       = in.page_table_base_addr;
+    pkt.process_va_start           = in.process_va_start;
+    pkt.process_va_end             = in.process_va_end;
+    pkt.process_quantum            = in.process_quantum;
     pkt.process_context_addr       = in.process_context_addr;
+    pkt.gang_quantum               = in.gang_quantum;
     pkt.gang_context_addr          = in.gang_context_addr;
     pkt.inprocess_gang_priority    = in.inprocess_gang_priority;
     pkt.gang_global_priority_level = in.gang_global_priority_level;
@@ -626,6 +630,7 @@ kern_return_t mes_add_hw_queue(const DeviceContext &dev, MESContext &mes, const 
     pkt.queue_type                 = in.queue_type;
     pkt.pipe_id                    = in.pipe_id;
     pkt.queue_id                   = in.queue_id;
+    pkt.vm_context_cntl            = in.vm_context_cntl;
     pkt.flags                      = in.flags;
 
     return mes_submit_pkt(dev, mes, MESPipe::Sched,

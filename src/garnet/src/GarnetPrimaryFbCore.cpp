@@ -200,10 +200,11 @@ bool AMDGarnetPrimaryFramebuffer::captureBootConsole() {
     fConsoleRow      = plan.rowBytes;
     fConsoleDepth    = 32u;
     if (!fOwnsBootConsole) {
-        RDNA4LOG("primary-fb: non-console GPU fallback aperture [%#llx +%#llx) (%ux%u, <16 MiB vramBase)",
+        RDNA4LOG("primary-fb: non-console GPU fallback aperture [%#llx +%#llx) (%ux%u, bar0=%#llx)",
                  static_cast<unsigned long long>(fConsolePhys),
                  static_cast<unsigned long long>(fConsoleLen),
-                 fConsoleW, fConsoleH);
+                 fConsoleW, fConsoleH,
+                 static_cast<unsigned long long>(fBar0Size));
     }
     return fConsolePhys != 0ull && fConsoleLen >= 4096ull;
 }
@@ -240,8 +241,9 @@ void AMDGarnetPrimaryFramebuffer::rebuildModeTableLocked() {
     uint32_t synthArg = 1u;
     const bool synth = rdna4fbprimary::synth_modes_enabled(
         PE_parse_boot_argn("garnet-synth-modes", &synthArg, sizeof(synthArg)), synthArg);
-    // Keep modes bounded by the mapped system aperture (fConsoleLen) so getApertureRange()
-    // and linear HUBP fallback scanout can never overrun into kernel VRAM at vramBase.
+    // Bound admitted modes by the mapped early display aperture (fConsoleLen):
+    // Full-BAR reserves 64 MiB (63.9375 MiB usable -> 4K/5K admitted cleanly);
+    // Small-BAR stays <= 16 MiB so modes can never overrun into kernel VRAM at vramBase.
     rdna4fbprimary::buildModeTable(
         fEdidLen >= rdna4edidmodes::BlockSize ? fEdid : nullptr,
         fEdidLen,
@@ -250,7 +252,8 @@ void AMDGarnetPrimaryFramebuffer::rebuildModeTableLocked() {
         rdna4edidmodes::MaxPixelClockHz,
         /*sameSizeOnly=*/false,
         /*synthesizeRefreshSteps=*/synth,
-        /*capToFramebuffer=*/true);
+        /*capToFramebuffer=*/true,
+        /*maxApertureBytes=*/fConsoleLen);
 }
 
 // ---- GarnetDisplayDdc zero-fbLock helpers ----------------------------------

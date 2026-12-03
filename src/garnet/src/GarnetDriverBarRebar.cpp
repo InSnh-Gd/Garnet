@@ -24,6 +24,7 @@
 #include "amd/native_s1c.h"
 #include "amd/pat_diag_pure.h"
 #include "amd/ramtop_pure.h"
+#include "dcn/primary_fb_pure.h"
 
 namespace {
 
@@ -238,26 +239,33 @@ void GarnetDriver::unmapBars() {
 // ---- Boot console framebuffer discovery ------------------------------------
 void GarnetDriver::locateBootFramebuffer() {
     const PE_Video &v = PE_state.video;
-    if (v.v_baseAddr == 0 || v.v_width == 0 || v.v_height == 0 || v.v_rowBytes == 0) return;
+    const rdna4fbprimary::BootConsolePlan plan = rdna4fbprimary::planBootConsole(
+        bar0Phys, bar0Size,
+        static_cast<uint64_t>(v.v_baseAddr),
+        static_cast<uint32_t>(v.v_width),
+        static_cast<uint32_t>(v.v_height),
+        static_cast<uint32_t>(v.v_rowBytes));
 
-    const uint64_t fbPhys = static_cast<uint64_t>(v.v_baseAddr);
-    const uint64_t fbBytes = static_cast<uint64_t>(v.v_rowBytes) * static_cast<uint64_t>(v.v_height);
-    if (bar0Phys != 0ull && fbPhys >= bar0Phys && fbPhys < bar0Phys + bar0Size) {
-        bootFbPhys     = fbPhys;
-        bootFbSize     = (fbBytes + 0xFFFFull) & ~0xFFFFull;
-        bootFbWidth    = static_cast<uint32_t>(v.v_width);
-        bootFbHeight   = static_cast<uint32_t>(v.v_height);
-        bootFbRowBytes = static_cast<uint32_t>(v.v_rowBytes);
-        bootFbDepth    = static_cast<uint32_t>(v.v_depth);
-        // Reserve console region at base of VRAM; fixed workspace starts above it (16 MiB aligned).
-        const uint64_t consoleEnd = (bootFbPhys - bar0Phys) + bootFbSize;
-        vramBase = (consoleEnd + ((16ull << 20) - 1ull)) & ~((16ull << 20) - 1ull);
-        if (vramBase < (16ull << 20)) vramBase = 16ull << 20;
-        RDNA4LOG("console: phys=%#llx %ux%u row=%u depth=%u vramBase=%#llx",
-                 (unsigned long long)bootFbPhys, bootFbWidth, bootFbHeight,
-                 bootFbRowBytes, bootFbDepth, (unsigned long long)vramBase);
+    if (plan.valid && plan.ownsBootConsole) {
+        bootFbPhys     = plan.consolePhys;
+        bootFbSize     = plan.consoleLen;
+        bootFbWidth    = plan.width;
+        bootFbHeight   = plan.height;
+        bootFbRowBytes = plan.rowBytes;
+        bootFbDepth    = (v.v_depth != 0) ? static_cast<uint32_t>(v.v_depth) : 32u;
+        const uint64_t consoleOff = bootFbPhys - bar0Phys;
+        vramBase = rdna4fbprimary::computeEarlyVramBase(bar0Size, /*hasBootConsole=*/true,
+                                                        consoleOff, bootFbSize);
+        RDNA4LOG("console: phys=%#llx len=%#llx %ux%u row=%u depth=%u vramBase=%#llx fullBar=%u",
+                 (unsigned long long)bootFbPhys, (unsigned long long)bootFbSize,
+                 bootFbWidth, bootFbHeight, bootFbRowBytes, bootFbDepth,
+                 (unsigned long long)vramBase,
+                 rdna4fbprimary::isFullBarDisplayAperture(bar0Size) ? 1u : 0u);
     } else {
-        vramBase = 16ull << 20;
+        vramBase = rdna4fbprimary::computeEarlyVramBase(bar0Size, /*hasBootConsole=*/false, 0ull, 0ull);
+        RDNA4LOG("console: non-console GPU vramBase=%#llx bar0=%#llx fullBar=%u",
+                 (unsigned long long)vramBase, (unsigned long long)bar0Size,
+                 rdna4fbprimary::isFullBarDisplayAperture(bar0Size) ? 1u : 0u);
     }
 }
 

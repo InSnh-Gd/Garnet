@@ -306,14 +306,14 @@ static void s5_source_pins(const std::string &root) {
            eng.find("gSysPendingBytes") != std::string::npos,
            "GTT and host imports share gSysHeldBytes / gSysPendingBytes");
 
-    RDNA4N_STATIC_ASSERT(sizeof(rdna4n_info) == 192, "old QueryInfo layout unchanged");
-    RDNA4N_STATIC_ASSERT(offsetof(rdna4n_info, reserved) == 160, "old QueryInfo reserved offset unchanged");
+    RDNA4N_STATIC_ASSERT(sizeof(rdna4n_info) == 224, "QueryInfo v2 layout is 224 bytes");
+    RDNA4N_STATIC_ASSERT(offsetof(rdna4n_info, reserved) == 160, "QueryInfo reserved offset unchanged");
     RDNA4N_STATIC_ASSERT(RDNA4N_SEL_BO_IMPORT_HOST == 21, "old import selector unchanged");
     RDNA4N_STATIC_ASSERT(RDNA4N_SEL_COUNT_1_9 == 22, "old selector count unchanged");
     RDNA4N_STATIC_ASSERT(RDNA4N_IMPORT_MAX_BO == 256ull * MiB, "per-import cap raised to 256 MiB");
     RDNA4N_STATIC_ASSERT(RDNA4N_IMPORT_CAP == 4096ull * MiB, "legacy old-client constant remains available");
-    expect_u("ABI major remains 1", RDNA4N_ABI_VERSION, 1u);
-    expect(RDNA4N_ABI_MINOR >= 12u, "the old wire version is not regressed");
+    expect_u("ABI major is 2", RDNA4N_ABI_VERSION, 2u);
+    expect(RDNA4N_ABI_VERSION >= 2u, "the wire version is upgraded to ABI 2.0");
     expect(abi.find("RDNA4N_SEL_BO_IMPORT_HOST = 21") != std::string::npos &&
            abi.find("RDNA4N_IMPORT_CAP          (4096ull << 20)") != std::string::npos,
            "the ABI header keeps selector 21 and the legacy 4 GiB constant");
