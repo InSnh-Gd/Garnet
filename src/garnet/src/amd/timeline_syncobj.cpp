@@ -98,6 +98,7 @@ kern_return_t TimelineSyncobjManager::init(DeviceContext &dev, GMCContext &gmc,
             return kIOReturnNoMemory;
         }
     }
+    __atomic_store_n(&progressCallScheduled_, 0u, __ATOMIC_RELEASE);
 #endif
 
     if (!wbCpu_) {
@@ -150,12 +151,23 @@ void TimelineSyncobjManager::shutdown(DeviceContext &dev, GMCContext &gmc) {
 
     if (lock_) {
         IOLockLock(lock_);
-        __atomic_store_n(&inited_, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&inited_, false, __ATOMIC_SEQ_CST);
         IOLockUnlock(lock_);
+    } else {
+        __atomic_store_n(&inited_, false, __ATOMIC_SEQ_CST);
     }
 #ifdef KERNEL
     if (progressCall_) {
-        (void)thread_call_cancel_wait(progressCall_);
+        // thread_call_cancel_wait is not in com.apple.kpi.mach; drain with public KPI.
+        for (uint32_t spins = 0u; __atomic_load_n(&progressCallScheduled_, __ATOMIC_ACQUIRE) != 0u; ++spins) {
+            if (thread_call_cancel(progressCall_)) {
+                __atomic_store_n(&progressCallScheduled_, 0u, __ATOMIC_RELEASE);
+                break;
+            }
+            IOSleep(1);
+            if (spins > 2000u) break;
+        }
+        (void)thread_call_cancel(progressCall_);
         thread_call_free(progressCall_);
         progressCall_ = nullptr;
     }
@@ -1068,7 +1080,21 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
 #ifdef KERNEL
 void TimelineSyncobjManager::progressCallTrampoline(thread_call_param_t p0, thread_call_param_t) {
     TimelineSyncobjManager *self = static_cast<TimelineSyncobjManager *>(p0);
-    if (self) self->onProgress();
+    if (!self) return;
+    if (__atomic_load_n(&self->inited_, __ATOMIC_ACQUIRE)) {
+        self->onProgress();
+    }
+    __atomic_store_n(&self->progressCallScheduled_, 0u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&self->inited_, __ATOMIC_SEQ_CST) &&
+        __atomic_load_n(&self->progressPending_, __ATOMIC_ACQUIRE) != 0u &&
+        self->progressCall_ &&
+        __atomic_exchange_n(&self->progressCallScheduled_, 1u, __ATOMIC_SEQ_CST) == 0u) {
+        if (!__atomic_load_n(&self->inited_, __ATOMIC_SEQ_CST)) {
+            __atomic_store_n(&self->progressCallScheduled_, 0u, __ATOMIC_RELEASE);
+        } else {
+            (void)thread_call_enter(self->progressCall_);
+        }
+    }
 }
 #endif
 
@@ -1076,7 +1102,12 @@ void TimelineSyncobjManager::notifyProgressAsync() {
     if (!__atomic_load_n(&inited_, __ATOMIC_ACQUIRE)) return;
     __atomic_store_n(&progressPending_, 1u, __ATOMIC_RELEASE);
 #ifdef KERNEL
-    if (progressCall_) {
+    if (progressCall_ &&
+        __atomic_exchange_n(&progressCallScheduled_, 1u, __ATOMIC_SEQ_CST) == 0u) {
+        if (!__atomic_load_n(&inited_, __ATOMIC_SEQ_CST)) {
+            __atomic_store_n(&progressCallScheduled_, 0u, __ATOMIC_RELEASE);
+            return;
+        }
         (void)thread_call_enter(progressCall_);
     }
 #endif

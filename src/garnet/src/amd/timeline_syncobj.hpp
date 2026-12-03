@@ -223,6 +223,7 @@ private:
     bool    s3Quiesced_ { false };
 #ifdef KERNEL
     thread_call_t progressCall_ { nullptr };
+    volatile uint32_t progressCallScheduled_ { 0u };
 #endif
     volatile uint32_t progressPending_ { 0u };
 
