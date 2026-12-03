@@ -33,6 +33,7 @@
 #include "amd/native_disp.h"
 #include "dcn/dcn.hpp"
 #include "dcn/dcn41_det_pure.h"
+#include "dcn/dcn_multihead.h"
 
 #define super IOFramebuffer
 
@@ -366,20 +367,25 @@ void AMDGarnetPrimaryFramebuffer::rebuildModeTableLocked() {
         PE_parse_boot_argn("garnet-synth-modes", &synthArg, sizeof(synthArg)), synthArg);
 
     uint64_t maxPixClkHz = 600000000ULL;
+    const bool allowOdm = canDpSwitch && rdna4dcn::odmCombineAllowed(/*modeRequired=*/true);
     if (canDpSwitch) {
         maxPixClkHz = rdna4modeset::maxSupportedPixelClockHz(
-            fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz, /*allowRetrain=*/true, /*allowDsc=*/true);
+            fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz, /*allowRetrain=*/true, /*allowDsc=*/true, allowOdm);
     }
 
-    // Keep hardware modes at native console geometry (sameSizeOnly=true) so GarnetMetal
-    // scanout stays 1:1 while CoreDisplay generates HiDPI scaled tiers across refresh rates.
+    uint32_t sameSizeArg = 0u;
+    const bool forceSameSize =
+        PE_parse_boot_argn("garnet-same-size", &sameSizeArg, sizeof(sameSizeArg)) && sameSizeArg != 0u;
+    // Allow physical resolution switches on DP whenever the linear surface fits inside fConsoleLen;
+    // keep HDMI and explicit garnet-same-size=1 locked to the boot console dimensions.
+    const bool sameSizeOnly = forceSameSize || !canDpSwitch;
     rdna4fbprimary::buildModeTable(
         fEdidLen >= rdna4edidmodes::BlockSize ? fEdid : nullptr,
         fEdidLen,
         fConsoleW, fConsoleH, fConsoleRow,
         &fModes,
         maxPixClkHz,
-        /*sameSizeOnly=*/true,
+        sameSizeOnly,
         /*synthesizeRefreshSteps=*/synth,
         /*capToFramebuffer=*/true,
         /*maxApertureBytes=*/fConsoleLen);
@@ -700,8 +706,15 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
     }
 
     rdna4fbprimary::PixelSpec px {};
-    if (!rdna4fbprimary::pixelSpecForMode(fModes, displayMode, depth, true, &px, allow30) ||
-        static_cast<uint64_t>(px.bytesPerPlane) > fConsoleLen) {
+    const bool pxOk = rdna4fbprimary::pixelSpecForMode(fModes, displayMode, depth, true, &px, allow30);
+    const uint64_t planeBytes64 = pxOk
+        ? static_cast<uint64_t>(px.bytesPerRow) * static_cast<uint64_t>(px.activeHeight)
+        : 0ull;
+    if (!pxOk || px.activeWidth == 0u || px.activeHeight == 0u ||
+        (px.bytesPerRow & 3u) != 0u ||
+        static_cast<uint64_t>(px.bytesPerRow) < static_cast<uint64_t>(px.activeWidth) * 4ull ||
+        planeBytes64 == 0ull || planeBytes64 > fConsoleLen ||
+        static_cast<uint64_t>(px.bytesPerPlane) != planeBytes64) {
         IOLockUnlock(fFbLock);
         __atomic_fetch_sub(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
         return kIOReturnUnsupported;
@@ -726,6 +739,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
     const bool needDpLinkUpgrade = (depth == 1 && fActiveOutput.found && fActiveOutput.isDp && fLinkBpc < 10u);
     const bool depthOnly         = (displayMode == fCurrentMode && depth != fCurrentDepth && !needDpLinkUpgrade);
     const bool depthChanged      = (depth != fCurrentDepth);
+    const bool geomChanged       = (px.activeWidth != fConsoleW || px.activeHeight != fConsoleH ||
+                                    px.bytesPerRow != fConsoleRow);
 
     // Pause HW VBL and drain callbacks, mark cursor for reprogram, and disarm FAMS2 before modeset.
     syncHardwareVbl(false);
@@ -771,7 +786,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
         }
         fCurrentMode  = displayMode;
         fCurrentDepth = appliedDepth;
-        if (depthChanged) {
+        if (depthChanged || geomChanged) {
             clearConsoleVram(px.bytesPerPlane);
         }
         syncHdr10SignalingLocked(&hdrChanged, &hdrActive);

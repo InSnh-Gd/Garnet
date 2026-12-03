@@ -104,6 +104,7 @@ public:
     bool                    hasConsoleFramebuffer() const { return bootFbPhys != 0ull && bootFbWidth != 0u && bootFbHeight != 0u; }
 
     bool consoleGeometry(uint64_t *off, uint64_t *len, uint32_t *w, uint32_t *h, uint32_t *row) const;
+    bool updateConsoleGeometry(uint32_t w, uint32_t h, uint32_t rowBytes);
     bool validatedVfctRom(const uint8_t **outData, uint32_t *outSize) const;
     bool validatedAtomBoard(rdna4atom::Board *out) const;
 
@@ -187,6 +188,7 @@ public:
     uint32_t            bootFbHeight   { 0u };
     uint32_t            bootFbRowBytes { 0u };
     uint32_t            bootFbDepth    { 0u };
+    volatile uint32_t   bootFbSeq      { 0u };
 
     // Display peer state (accessed directly by untouched GarnetDisplayGate.cpp)
     rdna4peer::Grant       displayGrant                 {};

@@ -8,6 +8,7 @@ namespace rdna4dcn {
 namespace {
 
 volatile uint32_t gOdmLatch = rdna4multi::kLatchUnset;
+volatile uint32_t gOdmExplicitOff = 0u;
 volatile uint32_t gMstLatch = rdna4multi::kLatchUnset;
 
 struct MultiHeadHwCookie {
@@ -66,6 +67,9 @@ bool odmCombineLatchedOn() {
 	if (l == rdna4multi::kLatchUnset) {
 		uint32_t v = 0u;
 		const bool present = PE_parse_boot_argn("garnet-odm", &v, sizeof(v));
+		if (present && v == 0u) {
+			__atomic_store_n(&gOdmExplicitOff, 1u, __ATOMIC_RELEASE);
+		}
 		uint32_t unset = rdna4multi::kLatchUnset;
 		__atomic_compare_exchange_n(&gOdmLatch, &unset,
 		                            rdna4multi::odm_latch_value(present, v),
@@ -76,6 +80,11 @@ bool odmCombineLatchedOn() {
 		}
 	}
 	return rdna4multi::odm_latch_is_on(l);
+}
+
+bool odmCombineAllowed(bool modeRequired) {
+	if (odmCombineLatchedOn()) return true;
+	return modeRequired && (__atomic_load_n(&gOdmExplicitOff, __ATOMIC_ACQUIRE) == 0u);
 }
 
 bool dpMstLatchedOn() {
@@ -127,24 +136,30 @@ rdna4multi::MultiHeadPlan planMultiHeadTopology(GarnetDriver *owner,
 	return rdna4multi::allocate_pipes(requests, requestCount, cfg);
 }
 
-bool applyOdmCombine(GarnetDriver *owner, const rdna4multi::OdmCombineRegs &regs) {
+bool applyOdmCombine(GarnetDriver *owner, const rdna4multi::OdmCombineRegs &regs, bool modeRequired) {
 	if (!owner || !regs.valid) return false;
-	if (regs.enableCombine && !odmCombineLatchedOn()) {
-		RDNA4LOG("multihead: refused 2:1 ODM combine on OTG%u (garnet-odm != 1)", regs.otg);
+	if (regs.enableCombine && !odmCombineAllowed(modeRequired)) {
+		RDNA4LOG("multihead: refused 2:1 ODM combine on OTG%u (disabled by boot-arg)", regs.otg);
 		return false;
 	}
 	if (bind(owner) != 0u) return false;
 
-	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
-	if (!txn.ok) return false;
-
+	const bool alreadyInTxn = rdna4displaytxn::held_for(0u);
 	MultiHeadHwCookie cookie { regs.enableCombine ? "odm-combine-on" : "odm-combine-off" };
 	rdna4multi::OdmHw hw {};
 	hw.cookie = &cookie;
 	hw.rdSeg = mh_rd_seg;
 	hw.wrSeg = mh_wr_seg;
 	hw.delayUs = mh_delay_us;
-	const bool ok = rdna4multi::program_odm_combine(hw, regs);
+
+	bool ok = false;
+	if (alreadyInTxn) {
+		ok = rdna4multi::program_odm_combine(hw, regs);
+	} else {
+		rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+		if (!txn.ok) return false;
+		ok = rdna4multi::program_odm_combine(hw, regs);
+	}
 	RDNA4LOG("multihead: ODM %s OTG%u pipe %u+%u -> %s",
 	         regs.enableCombine ? "2:1 combine" : "1:1 bypass",
 	         regs.otg, regs.primaryPipe, regs.partnerPipe, ok ? "OK" : "FAILED (rolled back)");

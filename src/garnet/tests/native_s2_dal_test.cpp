@@ -61,6 +61,7 @@ struct VirtualPmfw {
     uint32_t dpm_dpp[5] = {273u, 300u, 400u, 540u, 600u};
     uint32_t hardmin_disp = 273u;
     uint32_t hardmin_dpp = 273u;
+    std::vector<uint32_t> hardmin_clk_order{};
     uint32_t cab_last_param = 0u;
     uint32_t uclk_allow_last = 0u;
     uint32_t drr_last = 0u;
@@ -125,6 +126,7 @@ struct VirtualPmfw {
         dpp_did = mhz_to_did(273u);
         hardmin_disp = 273u;
         hardmin_dpp = 273u;
+        hardmin_clk_order.clear();
         cab_last_param = 0u;
         uclk_allow_last = 0u;
         drr_last = 0u;
@@ -262,6 +264,7 @@ struct VirtualPmfw {
             }
             const uint32_t clk = arg >> 16;
             const uint32_t mhz = arg & 0xFFFFu;
+            hardmin_clk_order.push_back(clk);
             if (!freeze_clocks) {
                 if (clk == kClkDispclk) {
                     hardmin_disp = mhz;
@@ -441,6 +444,101 @@ void test_pure_decoders_and_allowlist(Suite &s) {
     s.check(hold_next(kHsHeld, kEvRelease) == kHsReleasing, "Held -> Releasing");
     s.check(hold_next(kHsReleasing, kEvReleased) == kHsReleased, "Releasing -> Released");
     s.check(hold_next(kHsIdle, kEvReleased) == kHsInvalid, "invalid hold transition rejected");
+}
+
+void test_default_boot_clocks_and_snapshot(Suite &s) {
+    // Cold default boot: garnet-dalsmc absent, garnet-dmcub-fw=0, S1b gate OFF, E1b never run.
+    gPmfw.reset(0u, false);
+    gPmfw.s1b = amdgpu::NativeS1bState{};
+    gPmfw.snapshot_opt_in = 0u;
+    const uint32_t hiDisp[5] = { 273u, 600u, 1200u, 1600u, 1900u };
+    const uint32_t hiDpp[5]  = { 273u, 600u, 1100u, 1500u, 1800u };
+    std::memcpy(gPmfw.dpm_disp, hiDisp, sizeof(hiDisp));
+    std::memcpy(gPmfw.dpm_dpp, hiDpp, sizeof(hiDpp));
+
+    // 1. Default boot enables DALSMC level 4 without requiring garnet-dalsmc boot-arg.
+    s.check(amdgpu::dal_gated_level() == 4u && amdgpu::smu_dal_clocks_enabled(),
+            "absent garnet-dalsmc defaults to level 4 and smu_dal_clocks_enabled=true");
+
+    // 2. Auto-probe max display clocks + SetHardMinByFreq for 4K@160 without prior E1b/S1b.
+    uint32_t maxDispKhz = 0u, maxDppKhz = 0u;
+    IOReturn rc = amdgpu::smu_dal_query_clock_max_khz(gPmfw.dev, kClkDispclk, &maxDispKhz);
+    IOReturn rcDpp = amdgpu::smu_dal_query_clock_max_khz(gPmfw.dev, kClkDppclk, &maxDppKhz);
+    s.check(rc == kIOReturnSuccess && rcDpp == kIOReturnSuccess &&
+            maxDispKhz == 1900000u && maxDppKhz == 1800000u,
+            "smu_dal_query_clock_max_khz discovers 1900/1800 MHz DPM maxima on default boot");
+
+    Decoded afterSet{};
+    gPmfw.hardmin_clk_order.clear();
+    rc = amdgpu::smu_dal_set_display_clocks(gPmfw.dev, 1480000u, 1450000u, 0u, 0u, &afterSet);
+    s.check(rc == kIOReturnSuccess && afterSet.ok &&
+            afterSet.dispKhz >= 1480000u && afterSet.dppKhz >= 1450000u &&
+            gPmfw.hardmin_disp == 1480u && gPmfw.hardmin_dpp == 1450u,
+            "smu_dal_set_display_clocks raises DISPCLK/DPPCLK for 4K@160 on default boot");
+    s.check(gPmfw.hardmin_clk_order.size() == 2u &&
+            gPmfw.hardmin_clk_order[0] == kClkDispclk &&
+            gPmfw.hardmin_clk_order[1] == kClkDppclk,
+            "smu_dal_set_display_clocks raises DISPCLK (clk 6) before DPPCLK (clk 7)");
+
+    // 3. Read-only clock snapshot succeeds without garnet-dmcub-fw=1 whenever SMU is online.
+    ClockSnapshot snap{};
+    const uint32_t timer_reg = 0x34c0u + kDchubTimerOffset;
+    gPmfw.regs[timer_reg] = kDchubTimerEnable;
+    rc = amdgpu::smu_dal_query_clock_snapshot(gPmfw.dev, timer_reg, snap);
+    s.check(rc == kIOReturnSuccess && snap.umcChannels == 8u &&
+            snap.dispclk.count == 5u && snap.dppclk.count == 5u &&
+            snap.dispclk.kHz[4] == 1900000u && snap.dppclk.kHz[4] == 1800000u,
+            "smu_dal_query_clock_snapshot succeeds on default boot with garnet-dmcub-fw=0");
+
+    // 4. Non-fatal fallback on DALSMC rejection: returns error without latching mailbox.
+    gPmfw.reject_hardmin = true;
+    rc = amdgpu::smu_dal_set_display_clocks(gPmfw.dev, 1600000u, 1600000u);
+    s.check(rc != kIOReturnSuccess, "DALSMC SetHardMinByFreq rejection returns non-fatal error");
+    gPmfw.reject_hardmin = false;
+    afterSet = Decoded{};
+    rc = amdgpu::smu_dal_set_display_clocks(gPmfw.dev, 1600000u, 1600000u, 0u, 0u, &afterSet);
+    s.check(rc == kIOReturnSuccess && afterSet.ok &&
+            afterSet.dispKhz >= 1600000u && afterSet.dppKhz >= 1600000u,
+            "subsequent DALSMC raise succeeds cleanly after prior non-fatal rejection");
+
+    // 5. garnet-dalsmc=0 kill-switch disables writes, accepts satisfied live clocks, refuses raises.
+    gPmfw.boot_present = true;
+    gPmfw.boot_level = 0u;
+    s.check(amdgpu::dal_gated_level() == 0u && !amdgpu::smu_dal_clocks_enabled(),
+            "garnet-dalsmc=0 opts out cleanly");
+    gPmfw.hardmin_clk_order.clear();
+    afterSet = Decoded{};
+    rc = amdgpu::smu_dal_set_display_clocks(gPmfw.dev, 1200000u, 1200000u, 0u, 0u, &afterSet);
+    s.check(rc == kIOReturnSuccess && gPmfw.hardmin_clk_order.empty(),
+            "garnet-dalsmc=0 passes read-only when live clocks already satisfy target");
+    rc = amdgpu::smu_dal_set_display_clocks(gPmfw.dev, 1750000u, 1700000u);
+    s.check(rc == kIOReturnNotPermitted && gPmfw.hardmin_clk_order.empty(),
+            "garnet-dalsmc=0 refuses clock raise above live DFS clocks with zero mailbox writes");
+
+    // 6. dal_hold_raise works on default boot without requiring explicit E1b first.
+    gPmfw.boot_present = false;
+    gPmfw.boot_level = 0u;
+    gPmfw.disp_did = gPmfw.mhz_to_did(273u);
+    gPmfw.dpp_did = gPmfw.mhz_to_did(273u);
+    gPmfw.hardmin_disp = 273u;
+    gPmfw.hardmin_dpp = 273u;
+    gPmfw.sync_clock_regs();
+    gPmfw.s1b.gate = rdna4native::kGateOn;
+    gPmfw.s1b.positivePass = true;
+    HoldRep rep{};
+    Decoded after{};
+    s.check(amdgpu::dal_hold_pre() == kHpOk, "dal_hold_pre succeeds on default boot");
+    s.check(amdgpu::dal_hold_raise(gPmfw.dev, 500000u, 500000u, &rep, &after) == kHrOk &&
+            after.ok && after.dispKhz >= 500000u && after.dppKhz >= 500000u,
+            "dal_hold_raise succeeds on default boot");
+    HoldRep relRep{};
+    s.check(amdgpu::dal_hold_release(gPmfw.dev, false, &relRep) == kRlOk,
+            "dal_hold_release returns cleanly after default-boot hold");
+
+    // Restore baseline 600 MHz DPM fixture for subsequent legacy step tests.
+    const uint32_t baseDpm[5] = { 273u, 300u, 400u, 540u, 600u };
+    std::memcpy(gPmfw.dpm_disp, baseDpm, sizeof(baseDpm));
+    std::memcpy(gPmfw.dpm_dpp, baseDpm, sizeof(baseDpm));
 }
 
 void test_dal_steps_hold_and_fams2(Suite &s) {
@@ -631,6 +729,7 @@ int main(int argc, char **argv) {
     (void)argv;
     Suite s;
     test_pure_decoders_and_allowlist(s);
+    test_default_boot_clocks_and_snapshot(s);
     test_dal_steps_hold_and_fams2(s);
     test_gfxoff_breaker_and_scoped_guard(s);
     std::printf("native_s2_dal_test: %d passed, %d failed\n", s.passed, s.failed);

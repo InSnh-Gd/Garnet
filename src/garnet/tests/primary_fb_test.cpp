@@ -567,6 +567,102 @@ int main() {
 		expect_u("K-P1-7: dmlSinglePipeDetTarget clamps 20 to single-pipe budget 9", dmlSinglePipeDetTarget(20u), 9u);
 	}
 
+	// 2560x1440 UEFI GOP boot -> 3840x2160@160Hz physical resolution switch bounds:
+	// Full-BAR admits 4K + synthesized refresh tiers when sameSizeOnly=false; Small-BAR and
+	// explicit sameSizeOnly=true reject 4K cleanly.
+	{
+		uint8_t edid4k160[128] {};
+		static constexpr uint8_t kHdr[8] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
+		std::memcpy(edid4k160, kHdr, 8);
+		edid4k160[18] = 1; edid4k160[19] = 4;
+		// DTD #0 (preferred): 3840x2160@60 (533.25 MHz)
+		uint8_t *d0 = edid4k160 + 54;
+		const uint16_t clk4k = 53325u;
+		d0[0] = static_cast<uint8_t>(clk4k & 0xffu); d0[1] = static_cast<uint8_t>(clk4k >> 8);
+		d0[2] = 3840u & 0xffu; d0[3] = 160u & 0xffu; d0[4] = ((3840u >> 8) << 4) | (160u >> 8);
+		d0[5] = 2160u & 0xffu; d0[6] = 62u & 0xffu;  d0[7] = ((2160u >> 8) << 4) | (62u >> 8);
+		d0[8] = 48u; d0[9] = 32u; d0[10] = (3u << 4) | 5u; d0[17] = 0x1au;
+		// DTD #1: 2560x1440@60 (241.50 MHz)
+		uint8_t *d1 = edid4k160 + 72;
+		const uint16_t clk2k = 24150u;
+		d1[0] = static_cast<uint8_t>(clk2k & 0xffu); d1[1] = static_cast<uint8_t>(clk2k >> 8);
+		d1[2] = 2560u & 0xffu; d1[3] = 160u & 0xffu; d1[4] = ((2560u >> 8) << 4) | (160u >> 8);
+		d1[5] = 1440u & 0xffu; d1[6] = 41u & 0xffu;  d1[7] = ((1440u >> 8) << 4) | (41u >> 8);
+		d1[8] = 48u; d1[9] = 32u; d1[10] = (3u << 4) | 5u; d1[17] = 0x1au;
+		// Descriptor #2: Display Range Limits (0xFD): 48..160 Hz, 30..255 kHz (plus offset), maxClk 1600 MHz
+		uint8_t *rl = edid4k160 + 90;
+		rl[3] = 0xfdu;
+		rl[4] = 0x0cu; // H max +255 kHz (bits[3:2]=11 -> maxH = 97 + 255 = 352 kHz)
+		rl[5] = 48u;
+		rl[6] = 160u;
+		rl[7] = 30u;
+		rl[8] = 97u;
+		rl[9] = 160u; // 1600 MHz
+		fix_checksum(edid4k160);
+
+		const uint64_t bar0 = 0x7C00000000ull;
+		const BootConsolePlan fullPlan = planBootConsole(
+			bar0, 16ull << 30, bar0, 2560u, 1440u, 2560u * 4u);
+		const BootConsolePlan smallPlan = planBootConsole(
+			bar0, 256ull << 20, bar0, 2560u, 1440u, 2560u * 4u);
+		expect(fullPlan.valid && fullPlan.consoleLen == kMaxFullBarConsoleApertureBytes,
+		       "2560x1440 Full-BAR boot console reserves 64 MiB - 64 KiB aperture");
+		expect(smallPlan.valid && smallPlan.consoleLen < (16ull << 20),
+		       "2560x1440 Small-BAR boot console stays below 16 MiB");
+
+		ModeTable fullResize {};
+		buildModeTable(edid4k160, sizeof(edid4k160), fullPlan.width, fullPlan.height, fullPlan.rowBytes,
+		               &fullResize, 1600000000ULL, /*sameSizeOnly=*/false,
+		               /*synthesizeRefreshSteps=*/true, /*capToFramebuffer=*/true,
+		               /*maxApertureBytes=*/fullPlan.consoleLen);
+		uint32_t mode4k160 = 0u;
+		bool saw2k = false;
+		for (size_t i = 0u; i < fullResize.list.count; ++i) {
+			const auto &m = fullResize.list.modes[i];
+			if (m.timing.width == 2560u && m.timing.height == 1440u) saw2k = true;
+			if (m.timing.width == 3840u && m.timing.height == 2160u &&
+			    m.timing.refreshMilliHz() >= 158000u) {
+				mode4k160 = m.modeId;
+			}
+		}
+		expect(saw2k && mode4k160 != 0u,
+		       "Full-BAR 2560x1440 GOP console exposes both 2560x1440 and 3840x2160@160Hz when sameSizeOnly=false");
+		rdna4edidmodes::DetailedTiming bootAct {};
+		expect(modeForId(fullResize, static_cast<int32_t>(fullResize.activeModeId), &bootAct) &&
+		       bootAct.width == 2560u && bootAct.height == 1440u,
+		       "startup activeModeId stays anchored to 2560x1440 UEFI GOP raster until switch");
+		PixelSpec px4k {};
+		expect(pixelSpecForMode(fullResize, static_cast<int32_t>(mode4k160), 0, true, &px4k) &&
+		       px4k.activeWidth == 3840u && px4k.activeHeight == 2160u &&
+		       px4k.bytesPerRow == 15360u &&
+		       static_cast<uint64_t>(px4k.bytesPerRow) * px4k.activeHeight <= fullPlan.consoleLen,
+		       "3840x2160 PixelSpec pitch (15360 B) and plane bytes fit strictly inside Full-BAR consoleLen");
+
+		ModeTable lockedSize {};
+		buildModeTable(edid4k160, sizeof(edid4k160), fullPlan.width, fullPlan.height, fullPlan.rowBytes,
+		               &lockedSize, 1600000000ULL, /*sameSizeOnly=*/true,
+		               /*synthesizeRefreshSteps=*/true, /*capToFramebuffer=*/true,
+		               /*maxApertureBytes=*/fullPlan.consoleLen);
+		bool lockedHas4k = false;
+		for (size_t i = 0u; i < lockedSize.list.count; ++i) {
+			if (lockedSize.list.modes[i].timing.width == 3840u) lockedHas4k = true;
+		}
+		expect(!lockedHas4k, "sameSizeOnly=true opt-out drops 3840x2160 on 2560x1440 GOP console");
+
+		ModeTable smallResize {};
+		buildModeTable(edid4k160, sizeof(edid4k160), smallPlan.width, smallPlan.height, smallPlan.rowBytes,
+		               &smallResize, 1600000000ULL, /*sameSizeOnly=*/false,
+		               /*synthesizeRefreshSteps=*/true, /*capToFramebuffer=*/true,
+		               /*maxApertureBytes=*/smallPlan.consoleLen);
+		bool smallHas4k = false, smallHas2k = false;
+		for (size_t i = 0u; i < smallResize.list.count; ++i) {
+			if (smallResize.list.modes[i].timing.width == 3840u) smallHas4k = true;
+			if (smallResize.list.modes[i].timing.width == 2560u) smallHas2k = true;
+		}
+		expect(smallHas2k && !smallHas4k,
+		       "Small-BAR 2560x1440 GOP console strictly rejects 3840x2160 even with sameSizeOnly=false");
+	}
+
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

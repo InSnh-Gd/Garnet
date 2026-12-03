@@ -14,106 +14,54 @@
 #include <kern/clock.h>
 #include <string.h>
 
+#include "amd/amdgpu_asic.h"
 #include "amd/amdgpu_log.h"
 #include "amd/amdgpu_smu.h"
 #include "amd/smu_dal.h"
 #include "amd/smu_dal_pure.h"
 #include "dcn/dcn.hpp"
 #include "dcn/dcn41_det_pure.h"
+#include "dcn/dcn41_dml21_bridge.h"
+#include "dcn/dcn41_dml21_soc.h"
 #include "dcn/dcn41_dpms_pure.h"
 #include "dcn/dcn41_i2c_aux_xfer.hpp"
 #include "dcn/dcn41_modeset.h"
 #include "dcn/dcn_audio.h"
 #include "dcn/dcn_hdmi_modeset.h"
+#include "dcn/dcn_multihead.h"
 #include "dcn/dcn_vrr.h"
 
 namespace garnet_primary_fb_internal {
 
 namespace {
 
-bool reg_in_bar5(const amdgpu::DeviceContext &dev, uint32_t regDw) {
-    if (!dev.rmmio) return false;
-    return (static_cast<uint64_t>(regDw) * 4ull + 4ull) <= dev.rmmioSize;
+rdna4dml::Link dp_rate_to_dml_link(uint8_t rateCode) {
+    switch (rateCode) {
+    case 0x06u: return rdna4dml::Link::DpRbr;
+    case 0x0au: return rdna4dml::Link::DpHbr;
+    case 0x14u: return rdna4dml::Link::DpHbr2;
+    case 0x1eu: return rdna4dml::Link::DpHbr3;
+    default:    return rdna4dml::Link::DpHbr2;
+    }
 }
 
-bool dal_mailbox_send(const amdgpu::DeviceContext &dev, uint32_t msg, uint32_t param, uint32_t *outArg) {
-    if (!dev.smuOnline || !dev.rmmio) return false;
-    const uint32_t mp1Seg1 = dev.ip.getBase(amdgpu::IPBlock::MP1, 1);
-    const uint32_t regMsg  = rdna4dal::resolve_reg(mp1Seg1, rdna4dal::kMp1DalMsgOff,  rdna4dal::kRegMsg);
-    const uint32_t regArg  = rdna4dal::resolve_reg(mp1Seg1, rdna4dal::kMp1DalArgOff,  rdna4dal::kRegArg);
-    const uint32_t regResp = rdna4dal::resolve_reg(mp1Seg1, rdna4dal::kMp1DalRespOff, rdna4dal::kRegResp);
-    if (!reg_in_bar5(dev, regMsg) || !reg_in_bar5(dev, regArg) || !reg_in_bar5(dev, regResp)) {
-        return false;
-    }
-
-    amdgpu::SmuSeq seq;
-    if (!seq.held) return false;
-
-    const uint32_t pre = amdgpu::RREG32(dev, regResp);
-    if (pre == 0u || pre == 0xFFFFFFFFu) return false;
-
-    amdgpu::WREG32(dev, regResp, 0u);
-    amdgpu::WREG32(dev, regArg,  param);
-    amdgpu::WREG32(dev, regMsg,  msg);
-    (void)amdgpu::RREG32(dev, regMsg);
-
-    for (uint32_t i = 0u; i < 500u; ++i) {
-        const uint32_t resp = amdgpu::RREG32(dev, regResp);
-        if (resp != 0u) {
-            if (outArg) *outArg = amdgpu::RREG32(dev, regArg);
-            return resp == rdna4dal::kRespOk;
-        }
-        IOSleep(1u);
-    }
-    return false;
-}
-
-uint32_t dal_query_clk_max_khz(const amdgpu::DeviceContext &dev, uint32_t clkId) {
-    uint32_t arg = 0u;
-    if (!dal_mailbox_send(dev, rdna4dal::kMsgGetDpmFreqByIndex,
-                          (clkId << 16) | rdna4dal::kIndexAll, &arg)) {
-        return 0u;
-    }
-    const uint32_t count = rdna4dal::level_count(arg);
-    if (count == 0u || count > rdna4dal::kDpmMaxLevels) return 0u;
-    uint32_t maxMhz = 0u;
-    for (uint32_t idx = 0u; idx < count; ++idx) {
-        uint32_t val = 0u;
-        if (dal_mailbox_send(dev, rdna4dal::kMsgGetDpmFreqByIndex, (clkId << 16) | idx, &val)) {
-            const uint32_t mhz = rdna4dal::level_mhz(val);
-            if (mhz > maxMhz) maxMhz = mhz;
-        }
-    }
-    return maxMhz * 1000u;
-}
-
-bool dal_raise_display_clocks(const amdgpu::DeviceContext &dev, uint32_t dispClkKhz,
-                              uint32_t dppClkKhz, uint32_t maxDispKhz, uint32_t maxDppKhz) {
-    const uint32_t dispMhz = (dispClkKhz + 999u) / 1000u;
-    const uint32_t dppMhz  = (dppClkKhz + 999u) / 1000u;
-    if (maxDispKhz > 0u && dispMhz * 1000u > maxDispKhz) return false;
-    if (maxDppKhz  > 0u && dppMhz  * 1000u > maxDppKhz)  return false;
-
-    // Raise DISPCLK first, then DPPCLK (DCN 4.01 clk_mgr order).
-    if (!dal_mailbox_send(dev, rdna4dal::kMsgSetHardMinByFreq,
-                          rdna4dal::param_hardmin(rdna4dal::kClkDispclk, dispMhz), nullptr)) {
-        return false;
-    }
-    if (!dal_mailbox_send(dev, rdna4dal::kMsgSetHardMinByFreq,
-                          rdna4dal::param_hardmin(rdna4dal::kClkDppclk, dppMhz), nullptr)) {
-        return false;
-    }
-    const uint32_t wantMask = (1u << rdna4dal::kClkDispclk) | (1u << rdna4dal::kClkDppclk);
-    for (uint32_t i = 0u; i < 100u; ++i) {
-        uint32_t st = 0u;
-        if (dal_mailbox_send(dev, rdna4dal::kMsgReturnHardMinStatus, 0u, &st) &&
-            (st & wantMask) == wantMask) {
-            return true;
-        }
-        IOSleep(2u);
-    }
-    // Both SetHardMinByFreq messages succeeded; return true even if status poll lags.
-    return true;
+bool odm_apply_modeset_hook(void *cookie,
+                            uint32_t otg,
+                            uint32_t primaryPipe,
+                            uint32_t partnerPipe,
+                            bool enableCombine,
+                            uint32_t hActive,
+                            uint32_t vActive,
+                            bool dscEnabled,
+                            uint32_t dscSlicesTotal,
+                            uint32_t dscSliceChunkBytes) {
+    auto *drv = static_cast<GarnetDriver *>(cookie);
+    if (!drv) return false;
+    const rdna4multi::OdmCombineRegs regs = rdna4multi::compute_odm_combine_regs(
+        otg, primaryPipe, partnerPipe, hActive, vActive, enableCombine,
+        dscEnabled, dscSlicesTotal, dscSliceChunkBytes);
+    if (!regs.valid) return false;
+    return rdna4dcn::applyOdmCombine(drv, regs, /*modeRequired=*/true);
 }
 
 uint32_t hw_rd_seg(void *, uint32_t segIdx, uint32_t off) {
@@ -168,15 +116,12 @@ void hw_sleep_ms(void *, uint32_t ms) {
 bool hw_raise_clocks(void *cookie, uint32_t dispClkKhz, uint32_t dppClkKhz) {
     const auto *c = static_cast<const PrimaryHwCookie *>(cookie);
     if (!c || !c->drv || !c->drv->deviceContext()) return false;
-    auto &dev = *c->drv->deviceContext();
+    const auto &dev = *c->drv->deviceContext();
     if (!dev.smuOnline) return false;
 
-    rdna4dal::HoldRep rep {};
     rdna4dal::Decoded after {};
-    if (amdgpu::dal_hold_raise(dev, dispClkKhz, dppClkKhz, &rep, &after) == 0u) {
-        return true;
-    }
-    return dal_raise_display_clocks(dev, dispClkKhz, dppClkKhz, c->maxDispClkKhz, c->maxDppClkKhz);
+    return amdgpu::smu_dal_set_display_clocks(
+               dev, dispClkKhz, dppClkKhz, c->maxDispClkKhz, c->maxDppClkKhz, &after) == kIOReturnSuccess;
 }
 
 bool hw_dmub_submit(void *cookie, const uint32_t cmdDwords[16]) {
@@ -251,8 +196,8 @@ void query_max_display_clocks(GarnetDriver *drv, uint32_t *maxDispKhz, uint32_t 
     uint32_t dppKhz  = 0u;
     if (drv && drv->deviceContext() && drv->deviceContext()->smuOnline) {
         const auto &dev = *drv->deviceContext();
-        dispKhz = dal_query_clk_max_khz(dev, rdna4dal::kClkDispclk);
-        dppKhz  = dal_query_clk_max_khz(dev, rdna4dal::kClkDppclk);
+        (void)amdgpu::smu_dal_query_clock_max_khz(dev, rdna4dal::kClkDispclk, &dispKhz);
+        (void)amdgpu::smu_dal_query_clock_max_khz(dev, rdna4dal::kClkDppclk, &dppKhz);
     }
     if (maxDispKhz) *maxDispKhz = dispKhz;
     if (maxDppKhz)  *maxDppKhz  = dppKhz;
@@ -387,6 +332,24 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         return kIOReturnNotReady;
     }
 
+    rdna4fbprimary::PixelSpec targetPx {};
+    const bool haveTargetPx = rdna4fbprimary::pixelSpecForMode(
+        fModes, modeId, depth, /*isSystemAperture=*/true, &targetPx, allow30BitLocked());
+    const uint64_t targetPlaneBytes = haveTargetPx
+        ? static_cast<uint64_t>(targetPx.bytesPerRow) * static_cast<uint64_t>(targetPx.activeHeight)
+        : 0ull;
+    if (!haveTargetPx || targetPx.activeWidth == 0u || targetPx.activeHeight == 0u ||
+        (targetPx.bytesPerRow & 3u) != 0u ||
+        static_cast<uint64_t>(targetPx.bytesPerRow) < static_cast<uint64_t>(targetPx.activeWidth) * 4ull ||
+        targetPlaneBytes == 0ull || targetPlaneBytes > fConsoleLen ||
+        static_cast<uint64_t>(targetPx.bytesPerPlane) != targetPlaneBytes) {
+        drv->release();
+        return kIOReturnUnsupported;
+    }
+    const uint32_t targetPitchPixels = targetPx.bytesPerRow / 4u;
+    const bool allowOdm = rdna4dcn::odmCombineAllowed(/*modeRequired=*/true);
+    rdna4modeset::ModePlan prePlan {};
+
     if (fActiveOutput.isDp) {
         if (fMaxDispClkKhz == 0u || fMaxDppClkKhz == 0u) {
             queryClockCapsLocked(drv);
@@ -397,9 +360,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             return kIOReturnNotReady;
         }
         const uint8_t sinkMaxBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
-        const rdna4modeset::ModePlan prePlan = rdna4modeset::planMode(
+        prePlan = rdna4modeset::planMode(
             timing, fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz,
-            /*allowRetrain=*/true, /*allowDsc=*/true, sinkMaxBpc, fLinkBpcCap);
+            /*allowRetrain=*/true, /*allowDsc=*/true, sinkMaxBpc, fLinkBpcCap, allowOdm);
         if (prePlan.tier == rdna4modeset::LinkTier::Unsupported) {
             RDNA4LOG("primary-fb: DP modeset refused before teardown: unsupported %ux%u@%u.%03uHz pclk=%lluHz",
                      timing.width, timing.height,
@@ -429,12 +392,77 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     IOReturn rc = kIOReturnUnsupported;
 
     if (fActiveOutput.isDp) {
+        // Run heap-allocated DML2.1 DET/DLG/TTU/GlobalSync solve OUTSIDE rdna4_display_txn
+        // and SmuSeq using the default-boot PMFW clock snapshot (no garnet-dmcub-fw required).
+        struct ModesetDmlScratch {
+            rdna4atom::Board        board;
+            rdna4dal::ClockSnapshot clocks;
+            rdna4dml::Input         input;
+            rdna4dml::Result        result;
+        };
+        auto *dml = static_cast<ModesetDmlScratch *>(IOMalloc(sizeof(ModesetDmlScratch)));
+        bool dmlSolved = false;
+        if (dml) {
+            bzero(dml, sizeof(*dml));
+            const amdgpu::AsicInfo *asic = amdgpu::asic_current();
+            if (asic && asic->id != amdgpu::AsicId::Unknown &&
+                drv->validatedAtomBoard(&dml->board) &&
+                rdna4dcn::dcn_dal_refresh_clock_snapshot(drv, &dml->clocks) &&
+                rdna4dml::prepareSoc(asic->id, dml->board, dml->clocks,
+                                     rdna4dml::PowerSource::AC, dml->input.soc)) {
+                dml->input.count = 1u;
+                dml->input.enableFams2 = false;
+                dml->input.enableSubVp = false;
+                auto &st = dml->input.streams[0];
+                st.hActive = timing.width;
+                st.hTotal  = timing.hTotal();
+                st.hFront  = timing.hSyncOffset;
+                st.hSync   = timing.hSyncWidth;
+                st.vActive = timing.height;
+                st.vTotal  = timing.vTotal();
+                st.vFront  = timing.vSyncOffset;
+                st.vSync   = timing.vSyncWidth;
+                st.pixelKHz = static_cast<uint32_t>((timing.pixelClockHz + 500ull) / 1000ull);
+                st.pitchPixels = rdna4fbprimary::dmlAlignedPitchPixels(targetPitchPixels, timing.width);
+                st.link = dp_rate_to_dml_link(prePlan.targetLinkRate);
+                st.bpc = prePlan.bpc ? prePlan.bpc : 8u;
+                st.lanes = rdna4fbprimary::dmlStreamLanes(true, prePlan.targetLanes);
+                st.dscSlices = prePlan.useDsc ? static_cast<uint8_t>(prePlan.dscSlicesH) : 0u;
+                st.dscBppX16 = prePlan.useDsc ? static_cast<uint16_t>(prePlan.dscBppX16) : 0u;
+                st.cursorWidth = 64u;
+                dmlSolved = rdna4dml::solve(dml->input, dml->result) &&
+                            dml->result.streams[0].mainHubpRegs[0].valid;
+            }
+        }
+
+        rdna4modeset::ModeGeometry geom {};
+        geom.pitchPixels = targetPitchPixels;
+        geom.enableResize = true;
+        geom.allowOdmCombine = allowOdm;
+        geom.dchubRefClkKhz = (dmlSolved && dml->input.soc.references.dchubRefKHz > 0u)
+                                  ? dml->input.soc.references.dchubRefKHz
+                                  : 50000u;
+        geom.applyOdmHook = odm_apply_modeset_hook;
+        geom.applyOdmCookie = drv;
+        if (dmlSolved) {
+            const auto &sr = dml->result.streams[0];
+            geom.compbufSegs = dml->result.compbufSegments;
+            geom.detSegsPrimary = sr.detSegments[0];
+            geom.detSegsPartner = (sr.odmCount >= 2u) ? sr.detSegments[1] : 0u;
+            geom.hubpRegsPrimary = &sr.mainHubpRegs[0];
+            geom.hubpRegsPartner = (sr.odmCount >= 2u && sr.mainHubpRegs[1].valid) ? &sr.mainHubpRegs[1] : nullptr;
+            geom.ttuPrimary = &sr.lumaTtu[0];
+            geom.ttuPartner = (sr.odmCount >= 2u) ? &sr.lumaTtu[1] : nullptr;
+            geom.globalSync = &sr.globalSync;
+        }
+
         // Bracket DP AUX so in-flight DDC/CI yields cleanly during link training & modeset.
         rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), true);
 
         rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
         if (!txn.ok) {
             rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), false);
+            if (dml) IOFree(dml, sizeof(ModesetDmlScratch));
             drv->release();
             return kIOReturnBusy;
         }
@@ -456,7 +484,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         const rdna4modeset::ApplyResult ar = rdna4modeset::applyMode(
             hw, fActiveOutput, dpcd, timing, fMaxDispClkKhz, fMaxDppClkKhz,
             /*allowRetrain=*/true, /*allowDsc=*/true, forceRetrain,
-            fSinkMaxBpc, fLinkBpcCap, planeDepth);
+            fSinkMaxBpc, fLinkBpcCap, planeDepth, &geom);
 
         if (ar.status == rdna4modeset::kOk && fActiveOutput.auxValid) {
             rdna4aux::DpcdCaps postCaps {};
@@ -467,6 +495,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         }
 
         rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), false);
+        if (dml) IOFree(dml, sizeof(ModesetDmlScratch));
 
         if (ar.status == rdna4modeset::kOk) {
             fLinkBpc         = ar.bpcUsed ? ar.bpcUsed : 8u;
@@ -477,11 +506,12 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                                (ar.dscBppX16 != 0u);
             fDscBppX16       = fDscOn ? ar.dscBppX16 : 0u;
             rc = kIOReturnSuccess;
-            RDNA4LOG("primary-fb: DP modeset OK otg=%u %ux%u@%u.%03uHz measured=%umHz bpc=%u rate=%#x lanes=%u dsc=%u",
+            RDNA4LOG("primary-fb: DP modeset OK otg=%u %ux%u@%u.%03uHz measured=%umHz bpc=%u rate=%#x lanes=%u dsc=%u odm=%u dml=%u",
                      otg, timing.width, timing.height,
                      refreshMilliHz / 1000u, refreshMilliHz % 1000u, ar.measuredMilliHz,
                      static_cast<unsigned>(fLinkBpc), static_cast<unsigned>(fTrainedLinkRate),
-                     static_cast<unsigned>(fTrainedLanes), fDscOn ? 1u : 0u);
+                     static_cast<unsigned>(fTrainedLanes), fDscOn ? 1u : 0u,
+                     ar.odmCombined ? 1u : 0u, dmlSolved ? 1u : 0u);
         } else {
             RDNA4LOG("primary-fb: DP modeset FAILED otg=%u %ux%u status=%u rolledBack=%u",
                      otg, timing.width, timing.height, ar.status, ar.rolledBack ? 1u : 0u);
@@ -548,6 +578,19 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     }
 
     if (rc == kIOReturnSuccess) {
+        if (targetPx.activeWidth != fConsoleW || targetPx.activeHeight != fConsoleH ||
+            targetPx.bytesPerRow != fConsoleRow) {
+            fConsoleW              = targetPx.activeWidth;
+            fConsoleH              = targetPx.activeHeight;
+            fConsoleRow            = targetPx.bytesPerRow;
+            fModes.consoleWidth    = fConsoleW;
+            fModes.consoleHeight   = fConsoleH;
+            fModes.consoleRowBytes = fConsoleRow;
+            const bool drvSynced = drv->updateConsoleGeometry(fConsoleW, fConsoleH, fConsoleRow);
+            RDNA4LOG("primary-fb: console geometry updated %ux%u row=%u (aperture=%llu drvSync=%u)",
+                     fConsoleW, fConsoleH, fConsoleRow,
+                     static_cast<unsigned long long>(fConsoleLen), drvSynced ? 1u : 0u);
+        }
         if (refreshMilliHz > 0u) {
             uint32_t period = static_cast<uint32_t>(1000000000ull / static_cast<uint64_t>(refreshMilliHz));
             if (period < 2000u) period = 2000u;

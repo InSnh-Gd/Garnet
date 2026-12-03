@@ -19,6 +19,7 @@ namespace {
 
 constexpr uint32_t kSeg1 = 0x00c0u;
 constexpr uint32_t kSeg2 = 0x34c0u;
+constexpr uint32_t kSeg3 = 0x9000u;
 
 bool absAllowed(uint32_t absDw) {
 	for (uint32_t i = 0u; i < DCN41_HARD_DENY_COUNT; ++i) {
@@ -49,6 +50,8 @@ struct MockDcn {
 	uint32_t raiseClocksCalls = 0u;
 	uint32_t totalWrites = 0u;
 	uint32_t deniedWrites = 0u;
+	uint32_t hazard52efTouches = 0u;
+	uint32_t maxLiveCrbSum = 0u;
 	uint8_t vpgPps[128] {};
 	uint8_t vpgSlots[15][36] {};
 	uint32_t vpgSlotWrites[15] {};
@@ -138,6 +141,34 @@ struct MockDcn {
 		// ODM0/OPTC
 		regs[kSeg2 + rdna4modeset::kSeg2OptcInGlobal + odmB]   = 0x00000000u;
 		regs[kSeg2 + rdna4modeset::kSeg2OptcDataFmt + odmB]    = 0x00000000u;
+		regs[kSeg2 + rdna4det::kSeg2Otg0Control + ob]          = 0x00010001u;
+		regs[kSeg2 + rdna4det::kSeg2CompbufCtrl]               = 0x00040101u;
+		for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) {
+			regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + p] = (p == otg) ? 0x00000303u : 0x00000003u;
+		}
+		const uint32_t dpB = otg * rdna4modeset::kSeg2DpgStride;
+		const uint32_t dsB = otg * rdna4modeset::kSeg2DppStride;
+		regs[kSeg2 + rdna4modeset::kSeg2Dpg0Control + dpB]     = 0x00000000u;
+		regs[kSeg2 + rdna4modeset::kSeg2Dpg0Dimensions + dpB]  = (3840u << 16) | 2160u;
+		regs[kSeg2 + rdna4modeset::kSeg2HubpReq0SurfPitch + hb]= 3840u - 1u;
+		regs[kSeg2 + rdna4modeset::kSeg2HubpReq0SurfCtrl + hb] = 0x00000001u;
+		regs[kSeg2 + rdna4modeset::kSeg2HubpReq0PriAddrLo + hb]= 0x00100000u;
+		regs[kSeg2 + rdna4modeset::kSeg2HubpReq0PriAddrHi + hb]= 0x0000007cu;
+		regs[kSeg2 + rdna4modeset::kSeg2Hubp0PriVpStart + hb]  = 0x00000000u;
+		regs[kSeg2 + rdna4modeset::kSeg2Hubp0PriVpDim + hb]    = (2160u << 16) | 3840u;
+		regs[kSeg2 + rdna4modeset::kSeg2Hubp0ReqSizeCfg + hb]  = 0x00000000u;
+		regs[kSeg2 + rdna4modeset::kSeg2Dscl0Autocal + dsB]    = 0x00000000u;
+		regs[kSeg2 + rdna4modeset::kSeg2Dscl0Control + dsB]    = 0x00000000u;
+		regs[kSeg2 + rdna4modeset::kSeg2Dscl0RecoutSize + dsB] = (2160u << 16) | 3840u;
+		regs[kSeg2 + rdna4modeset::kSeg2Dscl0MpcSize + dsB]    = (2160u << 16) | 3840u;
+		regs[kSeg1 + rdna4modeset::kSeg1DppClkCtrl]            = (1u << (otg * 8u));
+		regs[kSeg3 + rdna4modeset::kSeg3Mpcc0TopSel + otg * rdna4modeset::kSeg3MpccStride] = otg;
+		regs[kSeg3 + rdna4modeset::kSeg3Mpcc0BotSel + otg * rdna4modeset::kSeg3MpccStride] = rdna4modeset::kMpccSrcNone;
+		regs[kSeg3 + rdna4modeset::kSeg3Mpcc0OppId + otg * rdna4modeset::kSeg3MpccStride] = otg;
+		regs[kSeg3 + rdna4modeset::kSeg3MpcOut0Mux + otg * rdna4modeset::kSeg3MpcOutStride] =
+			rdna4modeset::kMpcOutMuxRateCtrlDis | otg;
+		hazard52efTouches = 0u;
+		maxLiveCrbSum = 0u;
 
 		// DIG1 + DP1 (UEFI GOP boot: 4-lane HBR2, 10 bpc RGB, DP SST)
 		regs[kSeg2 + rdna4modeset::kSeg2Dig0StreamMap + dig]   = dig;
@@ -189,7 +220,7 @@ struct MockDcn {
 		const uint32_t md = regs.count(kSeg1 + rdna4modeset::kSeg1DpDto0Modulo + otg * 4u)
 		                        ? regs.at(kSeg1 + rdna4modeset::kSeg1DpDto0Modulo + otg * 4u) : 1u;
 		const uint32_t dv = regs.count(kSeg1 + rdna4modeset::kSeg1OtgPixRateDiv)
-		                        ? ((regs.at(kSeg1 + rdna4modeset::kSeg1OtgPixRateDiv) >> (1u + otg * 8u)) & 0x0fu) : 0u;
+		                        ? ((regs.at(kSeg1 + rdna4modeset::kSeg1OtgPixRateDiv) >> (1u + otg * 5u)) & 0x0fu) : 0u;
 		return static_cast<uint64_t>(dv) * md + ph;
 	}
 
@@ -256,7 +287,20 @@ struct MockDcn {
 		auxSts = 0x1u | ((auxRxLen & 0x1fu) << 24); // bit 0 = AUX_SW_DONE
 	}
 
+	uint32_t liveCrbSum() const {
+		uint32_t s = regs.count(kSeg2 + rdna4det::kSeg2CompbufCtrl)
+		                 ? ((regs.at(kSeg2 + rdna4det::kSeg2CompbufCtrl) >> 8) & 0x1fu)
+		                 : 0u;
+		for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) {
+			if (regs.count(kSeg2 + rdna4det::kSeg2Det0Ctrl + p)) {
+				s += (regs.at(kSeg2 + rdna4det::kSeg2Det0Ctrl + p) & 0x1fu);
+			}
+		}
+		return s;
+	}
+
 	uint32_t rdAbs(uint32_t absDw) {
+		if (absDw == 0x52efu) ++hazard52efTouches;
 		const uint32_t ab = kSeg2 + rdna4aux::kAuxBase0 + aux * rdna4aux::kAuxStride;
 		if (absDw == ab + rdna4aux::kAuxRegSwStat) return auxSts;
 		if (absDw == ab + rdna4aux::kAuxRegSwCntl) return auxSw & ~1u;
@@ -271,6 +315,7 @@ struct MockDcn {
 	}
 
 	bool wrAbs(uint32_t absDw, uint32_t val) {
+		if (absDw == 0x52efu) ++hazard52efTouches;
 		if (!absAllowed(absDw)) {
 			++deniedWrites;
 			return false;
@@ -303,7 +348,6 @@ struct MockDcn {
 			return true;
 		}
 
-		const uint32_t ob = otg * rdna4modeset::kSeg2OtgStride;
 		const uint32_t db = dig * rdna4modeset::kSeg2DigStride;
 		if (absDw == kSeg2 + rdna4modeset::kSeg2Vpg0AccessCtrl + db) {
 			vpgAccessIdx = val;
@@ -332,8 +376,25 @@ struct MockDcn {
 			regs[absDw] = val;
 			return true;
 		}
-		if (absDw == kSeg2 + rdna4modeset::kSeg2Otg0MasterLock + ob) {
-			regs[absDw] = (val & 1u) ? 0x00000101u : 0x00000000u; // mirror UPDATE_LOCK_STATUS
+		for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) {
+			if (absDw == kSeg2 + rdna4modeset::kSeg2Otg0MasterLock + p * rdna4modeset::kSeg2OtgStride) {
+				regs[absDw] = (val & 1u) ? 0x00000101u : 0x00000000u; // mirror UPDATE_LOCK_STATUS
+				return true;
+			}
+			if (absDw == kSeg2 + rdna4modeset::kSeg2Otg0Control + p * rdna4modeset::kSeg2OtgStride) {
+				regs[absDw] = (val & 1u) ? (val | (1u << 16)) : (val & ~(1u << 16)); // mirror CURRENT_MASTER_EN_STATE
+				return true;
+			}
+		}
+		if (absDw == kSeg2 + rdna4det::kSeg2CompbufCtrl ||
+		    (absDw >= kSeg2 + rdna4det::kSeg2Det0Ctrl &&
+		     absDw < kSeg2 + rdna4det::kSeg2Det0Ctrl + rdna4det::kNumPipes)) {
+			const bool isComp = (absDw == kSeg2 + rdna4det::kSeg2CompbufCtrl);
+			const uint32_t req = val & rdna4det::kDetSizeMask;
+			const uint32_t status = isComp ? (regs[absDw] & 0x80040000u) : 0u;
+			regs[absDw] = status | (val & 0x0001001fu) | (req << rdna4det::kDetCurShift);
+			const uint32_t sum = liveCrbSum();
+			if (sum > maxLiveCrbSum) maxLiveCrbSum = sum;
 			return true;
 		}
 		if (absDw == kSeg2 + rdna4modeset::kSeg2Dp0VidStreamCntl + db) {
@@ -353,11 +414,13 @@ struct MockDcn {
 		hw.cookie = this;
 		hw.rdSeg = [](void *c, uint32_t seg, uint32_t off) -> uint32_t {
 			auto *m = static_cast<MockDcn *>(c);
-			return m->rdAbs((seg == 1u ? kSeg1 : kSeg2) + off);
+			const uint32_t base = (seg == 1u) ? kSeg1 : (seg == 3u ? kSeg3 : kSeg2);
+			return m->rdAbs(base + off);
 		};
 		hw.wrSeg = [](void *c, uint32_t seg, uint32_t off, uint32_t val) -> bool {
 			auto *m = static_cast<MockDcn *>(c);
-			return m->wrAbs((seg == 1u ? kSeg1 : kSeg2) + off, val);
+			const uint32_t base = (seg == 1u) ? kSeg1 : (seg == 3u ? kSeg3 : kSeg2);
+			return m->wrAbs(base + off, val);
 		};
 		hw.raiseClocks = [](void *c, uint32_t disp, uint32_t dpp) -> bool {
 			auto *m = static_cast<MockDcn *>(c);
@@ -1530,6 +1593,353 @@ void testMultiBppDscAndHdr10Signaling() {
 	}
 }
 
+void initUefiGop2kScaledState(MockDcn &mock, uint32_t otg) {
+	mock.otg = otg;
+	mock.initLiveMiMonitor4k60();
+	const uint32_t ob = otg * rdna4modeset::kSeg2OtgStride;
+	const uint32_t hb = otg * rdna4modeset::kSeg2HubpStride;
+	const uint32_t dp = otg * rdna4modeset::kSeg2DppStride;
+	const uint32_t dpg = otg * rdna4modeset::kSeg2DpgStride;
+	const uint32_t db = mock.dig * rdna4modeset::kSeg2DigStride;
+
+	// Simulated dual-monitor UEFI GOP 2560x1440@60 boot with active DSCL scaling.
+	mock.regs[kSeg1 + rdna4modeset::kSeg1DpDto0Phase + otg * 4u] = 241500000u;
+	mock.regs[kSeg1 + rdna4modeset::kSeg1DpDto0Modulo + otg * 4u] = 720000000u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0HTotal + ob] = 2720u - 1u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0HBlankSE + ob] = (80u << 16) | 2640u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0VTotal + ob] = 1481u - 1u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0VBlankSE + ob] = (38u << 16) | 1478u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0MsaParam4 + db] = (2560u << 16) | 1440u;
+
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Dpg0Dimensions + dpg] = (2560u << 16) | 1440u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2HubpReq0SurfPitch + hb] = 2560u - 1u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0PriVpStart + hb] = 0u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0PriVpDim + hb] = (1440u << 16) | 2560u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SecVpDim + hb] = (720u << 16) | 1280u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0ReqSizeCfg + hb] = 0x00100100u;
+
+	// Active UEFI GOP scaler state that must be reset to 1:1 bypass on modeset.
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0Autocal + dp] = 0x00000001u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0Control + dp] = 0x00000003u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0SclMode + dp] = 0x00000002u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0EasfHMode + dp] = 0x00000001u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0EasfVMode + dp] = 0x00000001u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0HRatio + dp] = 0x00800000u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0VRatio + dp] = 0x00800000u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0RecoutStart + dp] = (16u << 16) | 32u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0RecoutSize + dp] = (1440u << 16) | 2560u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0MpcSize + dp] = (1440u << 16) | 2560u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0LbMemoryCtrl + dp] = 0x00000501u;
+}
+
+__attribute__((noinline)) void testPhysicalResolutionSwitch2kTo4k160AndDownsize() {
+	MockDcn mock;
+	initUefiGop2kScaledState(mock, 0u);
+	const auto hw = mock.makeHw();
+	const auto out = makeOut();
+	auto dpcd = makeMiMonitorDpcd(0x14u);
+
+	const auto t4k160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+	rdna4dml::PipeHubpRegs dmlHubp {};
+	dmlHubp.valid = true;
+	dmlHubp.chunkSize = 3u;
+	dmlHubp.minChunkSize = 1u;
+	dmlHubp.dpteGroupSize = 2u;
+	dmlHubp.mpteGroupSize = 1u;
+	dmlHubp.swathHeight = 0u;
+	dmlHubp.pteRowHeightLinear = 2u;
+	dmlHubp.refcycHBlankEnd = 0x0050u;
+	dmlHubp.dlgVBlankEnd = 0x0042u;
+	dmlHubp.minDstYNextStart = 0x0900u;
+	dmlHubp.refcycPerHTotal = 0x0180u;
+	dmlHubp.refcycXAfterScaler = 0x0010u;
+	dmlHubp.dstYAfterScaler = 0x0024u;
+	dmlHubp.refFreqToPixFreq = 0x00004000u;
+	dmlHubp.dstYPrefetch = 0x0100u;
+	dmlHubp.vratioPrefetch = 0x00080000u;
+	dmlHubp.dstYPerVmVblank = 0x0010u;
+	dmlHubp.dstYPerRowVblank = 0x0014u;
+	dmlHubp.refcycPerPteGroupVblankL = 0x0014u;
+	dmlHubp.refcycPerMetaChunkVblankL = 0x0022u;
+	dmlHubp.dstYPerVmFlip = 0x0012u;
+	dmlHubp.dstYPerRowFlip = 0x0016u;
+	dmlHubp.refcycPerPteGroupFlipL = 0x0016u;
+	dmlHubp.refcycPerMetaChunkFlipL = 0x0018u;
+	dmlHubp.dstYPerPteRowNomL = 0x0004u;
+	dmlHubp.refcycPerPteGroupNomL = 0x001au;
+	dmlHubp.dstYPerMetaRowNomL = 0x0006u;
+	dmlHubp.refcycPerMetaChunkNomL = 0x0024u;
+	dmlHubp.refcycPerLineDeliveryPreL = 0x01a0u;
+	dmlHubp.refcycPerLineDeliveryL = 0x01b0u;
+	dmlHubp.dstYDeltaDrqLimit = 0x7fffu;
+	dmlHubp.minTtuVblank = 0x0100u;
+	dmlHubp.qosLevelFlip = 3u;
+
+	rdna4det::HubpTtuTiming dmlTtu { 180u, 320u, 1100u, 6u, true, 900u };
+	rdna4dml::GlobalSync gs { 42u, 12u, 18u, 22u, 0u };
+
+	rdna4modeset::ModeGeometry geom {};
+	geom.enableResize = true;
+	geom.pitchPixels = 3840u;
+	geom.dchubRefClkKhz = 50000u;
+	geom.compbufSegs = 5u;
+	geom.detSegsPrimary = 16u;
+	geom.hubpRegsPrimary = &dmlHubp;
+	geom.ttuPrimary = &dmlTtu;
+	geom.globalSync = &gs;
+
+	const auto r4k = rdna4modeset::applyMode(
+		hw, out, dpcd, t4k160, 1900000u, 1800000u, true, true, false, 8u, 8u, -1, &geom);
+	assert(r4k.status == rdna4modeset::kOk && !r4k.rolledBack && !r4k.odmCombined);
+	assert(r4k.tierUsed == rdna4modeset::LinkTier::Hbr3_Dsc12);
+	assert(mock.deniedWrites == 0u && mock.hazard52efTouches == 0u);
+	assert(mock.maxLiveCrbSum <= rdna4det::kHardwareCrbBudgetSegs);
+
+	// Verify DPG unblanked and updated to 3840x2160.
+	assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Dpg0Control] & 1u) == 0u);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dpg0Dimensions] == ((3840u << 16) | 2160u));
+
+	// Verify HUBP pitch, primary/secondary viewports, REQ_SIZE_CONFIG, DML2.1 DLG/TTU, and GlobalSync.
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2HubpReq0SurfPitch] == 3839u);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0PriVpStart] == 0u);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0PriVpDim] == ((2160u << 16) | 3840u));
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SecVpStart] == 0u);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SecVpDim] == 0u);
+	const uint32_t wantReqCfg =
+		(dmlHubp.swathHeight & 0x7u) | ((dmlHubp.pteRowHeightLinear & 0x7u) << 4) |
+		((dmlHubp.chunkSize & 0x7u) << 8) | ((dmlHubp.minChunkSize & 0x3u) << 11) |
+		((dmlHubp.dpteGroupSize & 0x7u) << 20) | ((dmlHubp.mpteGroupSize & 0x7u) << 24);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0ReqSizeCfg] == wantReqCfg);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2HubpReq0TtuQosWm] == (180u | (320u << 16)));
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2HubpReq0SurfTtu1] == 900u);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0VStartup] == 42u);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0VReady] == 22u);
+	assert((mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl] & 0x1fu) == 16u);
+	assert((mock.regs[kSeg2 + rdna4det::kSeg2CompbufCtrl] & 0x1fu) == 5u);
+
+	// Verify DSCL reset to 1:1 bypass/unity clearing all UEFI GOP scaling state.
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0Autocal] == 0u);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0Control] == 0u);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0SclMode] == 0u);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0EasfHMode] == 0u);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0EasfVMode] == 0u);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0HRatio] == rdna4modeset::kDsclUnityRatio);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0HRatioC] == rdna4modeset::kDsclUnityRatio);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0VRatio] == rdna4modeset::kDsclUnityRatio);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0VRatioC] == rdna4modeset::kDsclUnityRatio);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0RecoutStart] == 0u);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0RecoutSize] == ((2160u << 16) | 3840u));
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0MpcSize] == ((2160u << 16) | 3840u));
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0LbMemoryCtrl] == rdna4modeset::kDsclLbMemoryCtrlDefault);
+
+	// Downsize 3840x2160@160Hz -> 2560x1440@60Hz using conservative floor fallback (no DML2.1 structs).
+	dpcd.curLinkBwSet = mock.dpcd[0x0100u];
+	const auto t2k60 = rdna4edidmodes::makeCvtRb2Timing(2560u, 1440u, 60u);
+	rdna4modeset::ModeGeometry geom2k {};
+	geom2k.enableResize = true;
+	geom2k.pitchPixels = 2560u;
+	const auto r2k = rdna4modeset::applyMode(
+		hw, out, dpcd, t2k60, 1900000u, 1800000u, true, true, false, 8u, 8u, -1, &geom2k);
+	assert(r2k.status == rdna4modeset::kOk && !r2k.rolledBack && !r2k.odmCombined);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dpg0Dimensions] == ((2560u << 16) | 1440u));
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2HubpReq0SurfPitch] == 2559u);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0PriVpDim] == ((1440u << 16) | 2560u));
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0ReqSizeCfg] == wantReqCfg); // preserves valid non-zero config
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0RecoutSize] == ((1440u << 16) | 2560u));
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0MpcSize] == ((1440u << 16) | 2560u));
+	// Also verify zero REQ_SIZE_CONFIG receives conservative floor when DML2.1 is absent.
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0ReqSizeCfg] = 0u;
+	const auto r2kFloor = rdna4modeset::applyMode(
+		hw, out, dpcd, t2k60, 1900000u, 1800000u, true, true, false, 8u, 8u, -1, &geom2k);
+	assert(r2kFloor.status == rdna4modeset::kOk);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0ReqSizeCfg] == rdna4modeset::kConservativeReqSizeCfg);
+	assert(mock.deniedWrites == 0u && mock.hazard52efTouches == 0u);
+}
+
+__attribute__((noinline)) void testOdmCombineSwitchTeardownAndNonOtg0() {
+	// Case A: pixClk > maxSinglePipeDppClk triggers 2:1 ODM combine on non-OTG0 (OTG2 + partner 3).
+	{
+		MockDcn mock;
+		initUefiGop2kScaledState(mock, 2u);
+		const auto hw = mock.makeHw();
+		auto out = makeOut();
+		out.otg = 2u;
+		auto dpcd = makeMiMonitorDpcd(0x14u);
+
+		const auto t4k160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+		constexpr uint32_t kDispMax = 1600000u;
+		constexpr uint32_t kDppMax  = 1150000u; // < 1400 MHz -> requires 2:1 ODM combine!
+
+		const auto pNoOdm = rdna4modeset::planMode(t4k160, dpcd, kDispMax, kDppMax, true, true, 8u, 8u, false);
+		assert(pNoOdm.tier == rdna4modeset::LinkTier::Unsupported);
+		const auto pOdm = rdna4modeset::planMode(t4k160, dpcd, kDispMax, kDppMax, true, true, 8u, 8u, true);
+		assert(pOdm.tier == rdna4modeset::LinkTier::Hbr3_Dsc12 && pOdm.useOdmCombine);
+		assert(pOdm.needDppClkKhz <= kDppMax);
+
+		rdna4modeset::ModeGeometry geom {};
+		geom.enableResize = true;
+		geom.allowOdmCombine = true;
+		geom.pitchPixels = 3840u;
+		geom.partnerPipe = 3u;
+		geom.compbufSegs = 5u;
+
+		const auto rOdm = rdna4modeset::applyMode(
+			hw, out, dpcd, t4k160, kDispMax, kDppMax, true, true, false, 8u, 8u, -1, &geom);
+		assert(rOdm.status == rdna4modeset::kOk && !rOdm.rolledBack);
+		assert(rOdm.odmCombined && rOdm.partnerPipe == 3u);
+		assert(mock.deniedWrites == 0u && mock.hazard52efTouches == 0u);
+		assert(mock.maxLiveCrbSum <= rdna4det::kHardwareCrbBudgetSegs);
+
+		const uint32_t hb0 = 2u * rdna4modeset::kSeg2HubpStride;
+		const uint32_t hb1 = 3u * rdna4modeset::kSeg2HubpStride;
+		const uint32_t dp0 = 2u * rdna4modeset::kSeg2DppStride;
+		const uint32_t dp1 = 3u * rdna4modeset::kSeg2DppStride;
+		const uint32_t odmB = 2u * rdna4modeset::kSeg2OdmStride;
+		const uint32_t ob = 2u * rdna4modeset::kSeg2OtgStride;
+
+		// Primary pipe 2 = left half [0..1920), partner pipe 3 = right half [1920..3840).
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0PriVpStart + hb0] == 0u);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0PriVpDim + hb0] == ((2160u << 16) | 1920u));
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0PriVpStart + hb1] == 1920u);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0PriVpDim + hb1] == ((2160u << 16) | 1920u));
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2HubpReq0SurfPitch + hb0] == 3839u);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2HubpReq0SurfPitch + hb1] == 3839u);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2HubpReq0PriAddrLo + hb1] ==
+		       mock.regs[kSeg2 + rdna4modeset::kSeg2HubpReq0PriAddrLo + hb0]);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0RecoutSize + dp0] == ((2160u << 16) | 1920u));
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0RecoutSize + dp1] == ((2160u << 16) | 1920u));
+
+		// Dual DSCC engines (DSC2 + DSC3) enabled with OPTC 2:1 combine + 21-seg DET split.
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2DscTop0Ctrl + 2u * rdna4modeset::kSeg2DscStride] & 1u) == 1u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2DscTop0Ctrl + 3u * rdna4modeset::kSeg2DscStride] & 1u) == 1u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2OptcDataSrcSel + odmB] & 3u) == rdna4modeset::kOptcNumSeg2);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2OptcMemCfg + odmB] == ((1u << 2u) | (1u << 3u)));
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0HTimingCntl + ob] & 3u) == 1u);
+		assert(mock.regs[kSeg3 + rdna4modeset::kSeg3Mpcc0OppId + 3u * rdna4modeset::kSeg3MpccStride] == 3u);
+		assert((mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 2u] & 0x1fu) == 8u);
+		assert((mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 3u] & 0x1fu) == 8u);
+
+		// Teardown back from 2:1 ODM -> 1-pipe 2560x1440@60Hz detaches partner cleanly.
+		dpcd.curLinkBwSet = mock.dpcd[0x0100u];
+		const auto t2k60 = rdna4edidmodes::makeCvtRb2Timing(2560u, 1440u, 60u);
+		rdna4modeset::ModeGeometry geom1p {};
+		geom1p.enableResize = true;
+		geom1p.allowOdmCombine = true;
+		geom1p.pitchPixels = 2560u;
+		geom1p.compbufSegs = 5u;
+
+		const auto rDrop = rdna4modeset::applyMode(
+			hw, out, dpcd, t2k60, kDispMax, kDppMax, true, true, false, 8u, 8u, -1, &geom1p);
+		assert(rDrop.status == rdna4modeset::kOk && !rDrop.odmCombined && !rDrop.rolledBack);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0PriVpDim + hb0] == ((1440u << 16) | 2560u));
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0RecoutSize + dp0] == ((1440u << 16) | 2560u));
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2OptcDataSrcSel + odmB] & 3u) == rdna4modeset::kOptcNumSeg1);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0HTimingCntl + ob] & 3u) == 0u);
+		assert(mock.regs[kSeg3 + rdna4modeset::kSeg3Mpcc0OppId + 3u * rdna4modeset::kSeg3MpccStride] ==
+		       rdna4modeset::kMpccSrcNone);
+		assert((mock.regs[kSeg1 + rdna4modeset::kSeg1DppClkCtrl] & (1u << (3u * 8u))) == 0u);
+		assert((mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 3u] & 0x1fu) == 0u);
+		assert((mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 2u] & 0x1fu) == 16u);
+		assert(mock.deniedWrites == 0u && mock.hazard52efTouches == 0u);
+	}
+
+	// Case B: dscSlices > 4 (8-slice DSC-only sink) triggers 2:1 ODM + dual DSCC (4 slices each),
+	// and applyOdmHook executes strictly OUTSIDE OTG_MASTER_UPDATE_LOCK.
+	{
+		MockDcn mock;
+		initUefiGop2kScaledState(mock, 0u);
+		const auto hw = mock.makeHw();
+		const auto out = makeOut();
+		auto dpcd = makeMiMonitorDpcd(0x14u);
+		dpcd.dscSliceCap1 = 0x20u; // bit 5 = 8 slices ONLY (1/2/4 unsupported)
+
+		const auto t4k160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+		const auto pNoOdm = rdna4modeset::planMode(t4k160, dpcd, 1900000u, 1800000u, true, true, 8u, 8u, false);
+		assert(pNoOdm.tier == rdna4modeset::LinkTier::Unsupported);
+		const auto p8 = rdna4modeset::planMode(t4k160, dpcd, 1900000u, 1800000u, true, true, 8u, 8u, true);
+		assert(p8.tier == rdna4modeset::LinkTier::Hbr3_Dsc12 && p8.useOdmCombine && p8.dscSlicesH == 8u);
+
+		struct HookState {
+			MockDcn *mock { nullptr };
+			uint32_t calls { 0u };
+			bool sawUnlocked { false };
+			bool sawEnable { false };
+			uint32_t slicesSeen { 0u };
+		} hs { &mock };
+
+		rdna4modeset::ModeGeometry geom {};
+		geom.enableResize = true;
+		geom.allowOdmCombine = true;
+		geom.pitchPixels = 3840u;
+		geom.applyOdmCookie = &hs;
+		geom.applyOdmHook = [](void *c, uint32_t otg, uint32_t, uint32_t,
+		                       bool en, uint32_t, uint32_t, bool,
+		                       uint32_t slicesTotal, uint32_t) -> bool {
+			auto *s = static_cast<HookState *>(c);
+			++s->calls;
+			const uint32_t lockReg = s->mock->regs[kSeg2 + rdna4modeset::kSeg2Otg0MasterLock +
+			                                       otg * rdna4modeset::kSeg2OtgStride];
+			s->sawUnlocked = ((lockReg & 1u) == 0u);
+			s->sawEnable = en;
+			s->slicesSeen = slicesTotal;
+			return true;
+		};
+
+		const auto r8 = rdna4modeset::applyMode(
+			hw, out, dpcd, t4k160, 1900000u, 1800000u, true, true, false, 8u, 8u, -1, &geom);
+		assert(r8.status == rdna4modeset::kOk && r8.odmCombined);
+		assert(hs.calls == 1u && hs.sawUnlocked && hs.sawEnable && hs.slicesSeen == 8u);
+		assert(mock.deniedWrites == 0u && mock.hazard52efTouches == 0u);
+	}
+}
+
+__attribute__((noinline)) void testResizeAndOdmRollbackOnFailure() {
+	for (int mode = 0; mode < 2; ++mode) {
+		MockDcn mock;
+		initUefiGop2kScaledState(mock, 0u);
+		const auto hw = mock.makeHw();
+		const auto out = makeOut();
+		const auto dpcd = makeMiMonitorDpcd(0x14u);
+
+		const uint32_t dpgDimBefore   = mock.regs[kSeg2 + rdna4modeset::kSeg2Dpg0Dimensions];
+		const uint32_t pitchBefore    = mock.regs[kSeg2 + rdna4modeset::kSeg2HubpReq0SurfPitch];
+		const uint32_t vpDimBefore    = mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0PriVpDim];
+		const uint32_t autocalBefore  = mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0Autocal];
+		const uint32_t dsclCtrlBefore = mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0Control];
+		const uint32_t recoutBefore   = mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0RecoutSize];
+		const uint32_t det0Before     = mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl];
+		const uint32_t compBefore     = mock.regs[kSeg2 + rdna4det::kSeg2CompbufCtrl];
+		const uint32_t optcSrcBefore  = mock.regs[kSeg2 + rdna4modeset::kSeg2OptcDataSrcSel];
+		const uint32_t hDivBefore     = mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0HTimingCntl];
+
+		if (mode == 0) mock.injectUnderflow = true;
+		else mock.injectFrameStall = true;
+
+		const auto t4k160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+		rdna4modeset::ModeGeometry geom {};
+		geom.enableResize = true;
+		geom.allowOdmCombine = true;
+		geom.pitchPixels = 3840u;
+
+		const auto rFail = rdna4modeset::applyMode(
+			hw, out, dpcd, t4k160, 1600000u, 1150000u, true, true, false, 8u, 8u, -1, &geom);
+		assert(rFail.status != rdna4modeset::kOk && rFail.rolledBack);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dpg0Dimensions] == dpgDimBefore);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Dpg0Control] & 1u) == 0u);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2HubpReq0SurfPitch] == pitchBefore);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0PriVpDim] == vpDimBefore);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0Autocal] == autocalBefore);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0Control] == dsclCtrlBefore);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0RecoutSize] == recoutBefore);
+		assert((mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl] & 0x1fu) == (det0Before & 0x1fu));
+		assert((mock.regs[kSeg2 + rdna4det::kSeg2CompbufCtrl] & 0x1fu) == (compBefore & 0x1fu));
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2OptcDataSrcSel] == optcSrcBefore);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0HTimingCntl] == hDivBefore);
+		assert((mock.regs[kSeg1 + rdna4modeset::kSeg1DppClkCtrl] & (1u << 8u)) == 0u);
+		assert(mock.deniedWrites == 0u && mock.hazard52efTouches == 0u);
+	}
+}
+
 }  // namespace
 
 int main() {
@@ -1545,6 +1955,9 @@ int main() {
 	testParameterizedLinkAndDowngradeFallback();
 	testTenBitSdrLinkAndPlaneFormat();
 	testMultiBppDscAndHdr10Signaling();
+	testPhysicalResolutionSwitch2kTo4k160AndDownsize();
+	testOdmCombineSwitchTeardownAndNonOtg0();
+	testResizeAndOdmRollbackOnFailure();
 	printf("dcn41_modeset_test: ALL PASS\n");
 	return 0;
 }

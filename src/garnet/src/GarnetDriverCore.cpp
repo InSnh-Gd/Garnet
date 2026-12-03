@@ -824,6 +824,7 @@ bool GarnetDriver::start(IOService *provider) {
 
     publishDisplayPeer(rdna4peer::kStateStarting);
 
+    const uint64_t tBootStart = core_now_ns();
     garnet_boot_deadline_mark(kBootPhaseMapBars);
     if (!mapBars()) {
         RDNA4LOG("start: BAR mapping failed");
@@ -838,6 +839,7 @@ bool GarnetDriver::start(IOService *provider) {
     latchHostRamTopAndPciBars();
     enablePcieAtomicReq();
     loadVfctAndAtomBoard();
+    const uint64_t tAfterBars = core_now_ns();
 
     garnet_boot_deadline_mark(kBootPhaseIpDiscovery);
     if (!loadIpDiscovery()) {
@@ -849,6 +851,7 @@ bool GarnetDriver::start(IOService *provider) {
         garnet_boot_cancel(this);
         return false;
     }
+    const uint64_t tAfterDisc = core_now_ns();
 
     // Verify BAR0 aperture vs MM_INDEX/MM_DATA BEFORE staging PSP firmware or initializing VRAM pools.
     garnet_boot_deadline_mark(kBootPhaseVerifyBar0);
@@ -858,9 +861,11 @@ bool GarnetDriver::start(IOService *provider) {
         RDNA4LOG("start: BAR0 vs MM window verification failed — latching bar0 conflict");
         amdgpu::n1c_latch_bar0_conflict(true);
     }
+    const uint64_t tAfterBar0 = core_now_ns();
 
     garnet_boot_deadline_mark(kBootPhaseStagePsp);
     pspSosAlive = stagePSP();
+    const uint64_t tAfterPsp = core_now_ns();
 
     if (!assembleDeviceContext()) {
         RDNA4LOG("start: assembleDeviceContext failed");
@@ -884,6 +889,7 @@ bool GarnetDriver::start(IOService *provider) {
     garnet_boot_deadline_mark(kBootPhaseRunStages);
     runStages();
     publishInterruptCounters();
+    const uint64_t tAfterStages = core_now_ns();
 
     // Initialize lockless ABI 5 thermal telemetry + ABI 6 async SMU/THM telemetry v2.
     telemThmBaseDw = devCtx.ip.isResolved(amdgpu::IPBlock::THM, 0)
@@ -901,9 +907,14 @@ bool GarnetDriver::start(IOService *provider) {
     gReadyDriver = this;
     IOLockUnlock(gInstanceRegistryLock);
 
-    // Mark display peer READY and optional DAL DMUB handoff (inert unless garnet-dmcub-fw=1).
+    // Mark display peer READY, run optional DAL DMUB handoff (garnet-dmcub-fw=1), and
+    // populate the read-only PMFW clock snapshot on default boots whenever SMU is online.
     publishDisplayPeer(rdna4peer::kStateReady);
     rdna4dcn::handoffDalDmub(this);
+    if (devCtx.smuOnline) {
+        (void)rdna4dcn::dcn_dal_refresh_clock_snapshot(this, nullptr);
+    }
+    const uint64_t tAfterDcn = core_now_ns();
 
     // Install WebKit/VT executable-mmap MACF allowlist hook before user clients open.
     garnet_boot_deadline_mark(kBootPhaseWebkit);
@@ -923,10 +934,22 @@ bool GarnetDriver::start(IOService *provider) {
 
     garnet_boot_deadline_mark(kBootPhaseFbNotify);
     garnet_primary_fb_notify_driver_ready(this);
+    const uint64_t tBootDone = core_now_ns();
 
+    auto deltaMs = [](uint64_t a, uint64_t b) -> uint32_t {
+        return (b >= a) ? static_cast<uint32_t>((b - a) / 1000000ull) : 0u;
+    };
     garnet_boot_deadline_disarm();
-    RDNA4LOG("start: ready (build %u, vram %u MiB, stage %s)",
-             GARNET_KEXT_BUILD, vramMB, amdgpu::stage_name(bringup.reached));
+    RDNA4LOG("start: ready (build %u, vram %u MiB, stage %s) boot_ms total=%u bars=%u disc=%u bar0=%u psp=%u stages=%u dcn=%u fb=%u",
+             GARNET_KEXT_BUILD, vramMB, amdgpu::stage_name(bringup.reached),
+             deltaMs(tBootStart, tBootDone),
+             deltaMs(tBootStart, tAfterBars),
+             deltaMs(tAfterBars, tAfterDisc),
+             deltaMs(tAfterDisc, tAfterBar0),
+             deltaMs(tAfterBar0, tAfterPsp),
+             deltaMs(tAfterPsp, tAfterStages),
+             deltaMs(tAfterStages, tAfterDcn),
+             deltaMs(tAfterDcn, tBootDone));
 
     // Launch asynchronous boot sequencer to link GarnetAccelerator.
     garnet_boot_run(this);
@@ -1076,18 +1099,52 @@ IOReturn GarnetDriver::callPlatformFunction(const OSSymbol *functionName, bool w
 bool GarnetDriver::consoleGeometry(uint64_t *off, uint64_t *len,
                                    uint32_t *w, uint32_t *h, uint32_t *row) const {
     if (bootFbPhys == 0ull || bar0Phys == 0ull || bootFbPhys < bar0Phys) return false;
-    if (bootFbWidth == 0u || bootFbHeight == 0u || bootFbRowBytes == 0u) return false;
+    uint32_t curW = 0u, curH = 0u, curRow = 0u;
+    bool coherent = false;
+    for (uint32_t tries = 0u; tries < 64u; ++tries) {
+        const uint32_t s0 = __atomic_load_n(&bootFbSeq, __ATOMIC_ACQUIRE);
+        if ((s0 & 1u) != 0u) continue;
+        curW   = __atomic_load_n(&bootFbWidth, __ATOMIC_RELAXED);
+        curH   = __atomic_load_n(&bootFbHeight, __ATOMIC_RELAXED);
+        curRow = __atomic_load_n(&bootFbRowBytes, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&bootFbSeq, __ATOMIC_RELAXED) == s0) {
+            coherent = true;
+            break;
+        }
+    }
+    if (!coherent || curW == 0u || curH == 0u || curRow == 0u) return false;
     const uint64_t rel = bootFbPhys - bar0Phys;
     // Exact active pixel surface bytes (rowBytes * height) required by rdna4primary::valid(),
     // while bootFbSize may include full-BAR linear aperture headroom below vramBase.
-    const uint64_t fbBytes = static_cast<uint64_t>(bootFbRowBytes) * static_cast<uint64_t>(bootFbHeight);
+    const uint64_t fbBytes = static_cast<uint64_t>(curRow) * static_cast<uint64_t>(curH);
     if (fbBytes == 0ull || (bootFbSize != 0ull && fbBytes > bootFbSize)) return false;
     if (rel > bar0Size || fbBytes > bar0Size - rel) return false;
     if (off) *off = rel;
     if (len) *len = fbBytes;
-    if (w)   *w   = bootFbWidth;
-    if (h)   *h   = bootFbHeight;
-    if (row) *row = bootFbRowBytes;
+    if (w)   *w   = curW;
+    if (h)   *h   = curH;
+    if (row) *row = curRow;
+    return true;
+}
+
+bool GarnetDriver::updateConsoleGeometry(uint32_t newW, uint32_t newH, uint32_t newRow) {
+    if (bootFbPhys == 0ull || bar0Phys == 0ull || bootFbPhys < bar0Phys) return false;
+    if (newW == 0u || newH == 0u || static_cast<uint64_t>(newRow) < static_cast<uint64_t>(newW) * 4ull) {
+        return false;
+    }
+    const uint64_t rel = bootFbPhys - bar0Phys;
+    const uint64_t fbBytes = static_cast<uint64_t>(newRow) * static_cast<uint64_t>(newH);
+    if (fbBytes == 0ull || (bootFbSize != 0ull && fbBytes > bootFbSize)) return false;
+    if (rel > bar0Size || fbBytes > bar0Size - rel) return false;
+    if (vramBase != 0ull && (rel > vramBase || fbBytes > vramBase - rel)) return false;
+
+    const uint32_t seq = __atomic_load_n(&bootFbSeq, __ATOMIC_RELAXED);
+    __atomic_store_n(&bootFbSeq, seq + 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&bootFbWidth, newW, __ATOMIC_RELAXED);
+    __atomic_store_n(&bootFbHeight, newH, __ATOMIC_RELAXED);
+    __atomic_store_n(&bootFbRowBytes, newRow, __ATOMIC_RELAXED);
+    __atomic_store_n(&bootFbSeq, seq + 2u, __ATOMIC_RELEASE);
     return true;
 }
 

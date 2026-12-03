@@ -408,6 +408,58 @@ int main() {
 		       "unreadable DATA_URGENCY_WATERMARK_A fails closed");
 	}
 
+	// 10. Single-pipe 21-seg CRB and 2-pipe ODM DET split/teardown transitions.
+	{
+		for (uint32_t pipe = 0u; pipe < kNumPipes; ++pipe) {
+			const auto sp = plan_single_pipe_crb(pipe, 5u);
+			expect(sp.status == kOk && sp.compbufSegs == 5u && sp.detSegs[pipe] == 16u,
+			       "plan_single_pipe_crb allocates 16 DET + 5 COMPBUF = 21 segs on any pipe");
+			const uint32_t partner = (pipe + 1u) % kNumPipes;
+			const auto odm = plan_odm_split_crb(pipe, partner, 5u);
+			expect(odm.status == kOk && odm.compbufSegs == 5u &&
+			       odm.detSegs[pipe] == 8u && odm.detSegs[partner] == 8u,
+			       "plan_odm_split_crb splits remaining 16 segs symmetrically (8+8)");
+		}
+		expect(plan_single_pipe_crb(0u, 5u, 17u).status == kSkippedBudget,
+		       "plan_single_pipe_crb rejects target > 21 - compbuf");
+		expect(plan_odm_split_crb(1u, 1u, 5u).status == kSkippedBudget,
+		       "plan_odm_split_crb rejects identical primary/partner pipes");
+		expect(plan_odm_split_crb(0u, 1u, 5u, 9u, 8u).status == kSkippedBudget,
+		       "plan_odm_split_crb rejects primary+partner+compbuf > 21");
+
+		// Live 1-pipe (16+5=21) -> 2-pipe ODM (8+8+5=21) -> 1-pipe (16+5=21) shrink-before-grow proof.
+		MockDet m;
+		m.initLiveRx9060Xt();
+		const auto singlePlan = plan_single_pipe_crb(2u, 5u);
+		const auto odmPlan    = plan_odm_split_crb(2u, 3u, 5u);
+		expect(program_multi_pipe_det(m.makeHw(), singlePlan) == kOk,
+		       "initial 1-pipe 21-seg commit on pipe 2 succeeds");
+		expect(m.maxLiveCrbSum <= kHardwareCrbBudgetSegs,
+		       "initial 1-pipe commit stays <= 21 CRB segments");
+
+		m.writeOrder.clear();
+		m.maxLiveCrbSum = 0u;
+		expect(program_multi_pipe_det(m.makeHw(), odmPlan) == kOk,
+		       "1-pipe -> 2-pipe ODM DET split (pipe 2 + pipe 3) commits cleanly");
+		expect(m.writeOrder.size() == 2u &&
+		       m.writeOrder[0] == kSeg2Det0Ctrl + 2u &&
+		       m.writeOrder[1] == kSeg2Det0Ctrl + 3u,
+		       "ODM enter shrinks pipe 2 (16->8) BEFORE growing pipe 3 (0->8)");
+		expect(m.maxLiveCrbSum <= kHardwareCrbBudgetSegs && m.deniedWrites == 0u,
+		       "ODM enter never exceeds 21 CRB segments");
+
+		m.writeOrder.clear();
+		m.maxLiveCrbSum = 0u;
+		expect(program_multi_pipe_det(m.makeHw(), singlePlan) == kOk,
+		       "2-pipe ODM -> 1-pipe DET teardown commits cleanly");
+		expect(m.writeOrder.size() == 2u &&
+		       m.writeOrder[0] == kSeg2Det0Ctrl + 3u &&
+		       m.writeOrder[1] == kSeg2Det0Ctrl + 2u,
+		       "ODM exit shrinks partner pipe 3 (8->0) BEFORE growing pipe 2 (8->16)");
+		expect(m.maxLiveCrbSum <= kHardwareCrbBudgetSegs && m.deniedWrites == 0u,
+		       "ODM exit never exceeds 21 CRB segments");
+	}
+
 	std::printf("dcn41_det_test: %d checks, %d failed\n", gChecks, gFail);
 	return gFail ? 1 : 0;
 }

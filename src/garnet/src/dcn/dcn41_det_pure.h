@@ -232,6 +232,50 @@ inline CrbPlan plan_crb_distribution(uint32_t activePipeMask, uint32_t compbufSe
 	return plan;
 }
 
+// Plan a single-pipe full-budget (21-segment = 1344 KiB) CRB distribution for activePipe.
+// When targetDetSegs == 0, allocates the remaining budget (21 - compbufSegs) to activePipe.
+inline CrbPlan plan_single_pipe_crb(uint32_t activePipe, uint32_t compbufSegs,
+                                    uint32_t targetDetSegs = 0u) {
+	if (activePipe >= kNumPipes || compbufSegs >= kHardwareCrbBudgetSegs) return CrbPlan {};
+	const uint32_t avail = kHardwareCrbBudgetSegs - compbufSegs;
+	const uint32_t segs = (targetDetSegs == 0u) ? avail : targetDetSegs;
+	if (segs < kDisp2DetSegs || segs > avail) return CrbPlan {};
+	uint32_t dets[kNumPipes] {};
+	dets[activePipe] = segs;
+	return plan_crb_distribution(1u << activePipe, compbufSegs, dets, false);
+}
+
+// Plan a 2-pipe ODM combine CRB distribution strictly inside the 21-segment hardware budget.
+// When primaryDetSegs == 0 && partnerDetSegs == 0, splits (21 - compbufSegs) symmetrically.
+inline CrbPlan plan_odm_split_crb(uint32_t primaryPipe, uint32_t partnerPipe,
+                                  uint32_t compbufSegs,
+                                  uint32_t primaryDetSegs = 0u,
+                                  uint32_t partnerDetSegs = 0u) {
+	if (primaryPipe >= kNumPipes || partnerPipe >= kNumPipes || primaryPipe == partnerPipe ||
+	    compbufSegs >= kHardwareCrbBudgetSegs) {
+		return CrbPlan {};
+	}
+	const uint32_t avail = kHardwareCrbBudgetSegs - compbufSegs;
+	uint32_t d0 = primaryDetSegs;
+	uint32_t d1 = partnerDetSegs;
+	if (d0 == 0u && d1 == 0u) {
+		const uint32_t half = avail / 2u;
+		d0 = half;
+		d1 = half;
+	} else if (d1 == 0u) {
+		d1 = d0;
+	} else if (d0 == 0u) {
+		d0 = d1;
+	}
+	if (d0 < kDisp2DetSegs || d1 < kDisp2DetSegs || (d0 + d1) > avail) {
+		return CrbPlan {};
+	}
+	uint32_t dets[kNumPipes] {};
+	dets[primaryPipe] = d0;
+	dets[partnerPipe] = d1;
+	return plan_crb_distribution((1u << primaryPipe) | (1u << partnerPipe), compbufSegs, dets, false);
+}
+
 // Verify live hardware CRB/DET state can safely host a secondary pipe alongside an active
 // primary pipe without starving primary below `primaryMinSegs` or exceeding 21 CRB segments.
 inline bool can_coexist_with_secondary(const Hw &hw,
