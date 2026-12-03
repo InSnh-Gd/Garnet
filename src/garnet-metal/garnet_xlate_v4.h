@@ -93,6 +93,14 @@
 #define RDNA4X_V4_OPT_RT_MOTION          (1u << 4)
 #define RDNA4X_V4_OPT_RT_IFT             (1u << 5)
 #define RDNA4X_V4_OPT_NO_FOLD_MATMUL2D   (1u << 6)
+#define RDNA4X_V4_OPT_NO_NATIVE_FASTPATH (1u << 7)
+
+static inline uint32_t rdna4x_v4_apply_fastpath_env(uint32_t opts, const char *envVal) {
+    if (envVal && strcmp(envVal, "0") == 0) {
+        return opts | RDNA4X_V4_OPT_NO_NATIVE_FASTPATH;
+    }
+    return opts;
+}
 
 #define RDNA4X_V4_RT_PROFILE_TRIANGLE_SINGLE    (1u << 0)
 #define RDNA4X_V4_RT_PROFILE_TRIANGLE_MULTI     (1u << 1)
