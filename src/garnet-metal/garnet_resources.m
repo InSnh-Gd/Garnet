@@ -44,7 +44,16 @@ GARNET_INTERNAL VkResult rdna4_mem_alloc(uint32_t memType, VkMemoryRequirements 
     VkResult r = gm_memory_pool_alloc(&RDNA4P.core, memType, (uint64_t)mr.size,
                                       (uint64_t)(mr.alignment ? mr.alignment : 1u),
                                       hostMap ? true : false, false, allowSuballoc, &a);
-    if (r != VK_SUCCESS) return r;
+    if (r != VK_SUCCESS) {
+        RDNA4LOG_WARN("rdna4_mem_alloc failed: r=%d mt=%u size=%llu hostMap=%d ded=%d vram=%llu nret=%zu backlog=%llu nrec=%zu nslabs=%zu sub=%llu comp=%llu",
+                      (int)r, memType, (unsigned long long)mr.size, hostMap ? 1 : 0, dedicated ? 1 : 0,
+                      (unsigned long long)atomic_load_explicit(&RDNA4P.core.vram_alloc_total, memory_order_relaxed),
+                      RDNA4P.core.nretired, (unsigned long long)RDNA4P.core.retire_backlog_bytes,
+                      RDNA4P.core.nrecycled, RDNA4P.core.nslabs,
+                      (unsigned long long)atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_relaxed),
+                      (unsigned long long)atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_relaxed));
+        return r;
+    }
     out->mem = a.mem;
     out->off = a.offset;
     out->size = a.size;
@@ -321,7 +330,7 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
                                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
             if (mt < 0) mt = rdna4_find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             if (mt < 0 ||
-                rdna4_mem_alloc((uint32_t)mt, mr, NO, prefersDed || requiresDed, _buf, VK_NULL_HANDLE, &_mem) != VK_SUCCESS) {
+                rdna4_mem_alloc((uint32_t)mt, mr, NO, requiresDed, _buf, VK_NULL_HANDLE, &_mem) != VK_SUCCESS) {
                 vk->destroy_buffer(RDNA4R.dev, _buf, NULL);
                 _buf = VK_NULL_HANDLE;
                 return nil;
@@ -474,11 +483,11 @@ static void gm_ios_cf_release_cb(void *arg) {
         VkBuffer deferBuf = _buf;
         _buf = VK_NULL_HANDLE;
         if (_hpHeap && _heapAllocId) {
+            uint64_t aid = __atomic_exchange_n(&_heapAllocId, 0ull, __ATOMIC_ACQ_REL);
             if (deferBuf != VK_NULL_HANDLE && RDNA4R.ok) {
                 gm_memory_pool_defer_buffer(&RDNA4P.core, deferBuf, VK_NULL_HANDLE, 0ull, 0u, false, ser);
             }
-            rdna4_heap_defer_span_free((RDNA4Heap *)_hpHeap, _heapAllocId, ser);
-            _heapAllocId = 0ull;
+            if (aid) rdna4_heap_defer_span_free((RDNA4Heap *)_hpHeap, aid, ser);
         } else if (!_hpHeap && _mem.mem != VK_NULL_HANDLE) {
             if (_isImported && RDNA4R.ok) {
                 gm_memory_pool_defer_buffer(&RDNA4P.core, deferBuf, _mem.mem,
@@ -575,6 +584,12 @@ static void gm_ios_cf_release_cb(void *arg) {
     return _hasManaged && (_managed.dirty.count > 0u);
 }
 - (BOOL)rdna4ResourceAliasable { return _aliasable; }
+- (void)rdna4ResourceMakeAliasable {
+    if (_hpHeap) {
+        uint64_t aid = __atomic_exchange_n(&_heapAllocId, 0ull, __ATOMIC_ACQ_REL);
+        if (aid) [(RDNA4Heap *)_hpHeap rdna4Free:aid];
+    }
+}
 
 - (void)addDebugMarker:(NSString *)marker range:(NSRange)range { (void)marker; (void)range; }
 - (void)removeAllDebugMarkers {}

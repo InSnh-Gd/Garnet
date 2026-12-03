@@ -521,6 +521,20 @@ static void gm_record_buffer_to_2d_image(VkCommandBuffer cmd, RDNA4Texture *tex,
     if (!f || !RDNA4R.coreDev.vk.cmd_copy_buffer_to_image) return;
     const NSUInteger bpp = f->bpp ? (NSUInteger)f->bpp : 4u;
     const uint32_t rowPixels = (bpr >= tex->_w * bpp) ? (uint32_t)(bpr / bpp) : (uint32_t)tex->_w;
+    if (RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
+        VkMemoryBarrier preMb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+        };
+        RDNA4R.coreDev.vk.cmd_pipeline_barrier(
+            cmd,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT |
+            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0u, 1u, &preMb, 0u, NULL, 0u, NULL);
+    }
     VkImageLayout dstLay = rdna4_use_layout(tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     rdna4_tex_to(cmd, tex, dstLay);
     VkBufferImageCopy bic = {
@@ -558,7 +572,7 @@ GARNET_INTERNAL BOOL rdna4_tex_needs_host_upload(RDNA4Texture *tex) {
         tex->_iosStaging && tex->_iosStaging->_ptr && tex->_iosStaging->_buf != VK_NULL_HANDLE) {
         return IOSurfaceGetSeed(tex->_ios) != tex->_iosLastSeed;
     }
-    if (tex->_parentBuf && ![tex rdna4IsTexel] && tex->_parentBuf->_buf != VK_NULL_HANDLE &&
+    if (tex->_parentBuf && ![tex rdna4IsTexel] && [tex->_parentBuf vkBuffer] != VK_NULL_HANDLE &&
         tex->_bufOff < tex->_parentBuf->_len) {
         return YES;
     }
@@ -592,9 +606,9 @@ GARNET_INTERNAL void rdna4_tex_sync_host_upload(VkCommandBuffer cmd, RDNA4Textur
         }
         return;
     }
-    if (tex->_parentBuf && ![tex rdna4IsTexel] && tex->_parentBuf->_buf != VK_NULL_HANDLE &&
+    if (tex->_parentBuf && ![tex rdna4IsTexel] && [tex->_parentBuf vkBuffer] != VK_NULL_HANDLE &&
         tex->_bufOff < tex->_parentBuf->_len) {
-        gm_record_buffer_to_2d_image(cmd, tex, tex->_parentBuf->_buf, (VkDeviceSize)tex->_bufOff, tex->_bufBpr);
+        gm_record_buffer_to_2d_image(cmd, tex, [tex->_parentBuf vkBuffer], (VkDeviceSize)tex->_bufOff, tex->_bufBpr);
     }
 }
 
@@ -767,7 +781,7 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                     rdna4_requirements2(VK_NULL_HANDLE, hicImg, &hicMr, &hicPrefDed, &hicReqDed, YES);
                     int hicMt = rdna4_find_mem(hicMr.memoryTypeBits,
                                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-                    BOOL hicDed = hicPrefDed || hicReqDed;
+                    BOOL hicDed = hicReqDed || (hicPrefDed && hicMr.size > GM_POOL_SUBALLOC_MAX_BYTES);
                     BOOL hicAcq = (hicMt >= 0 && rdna4_mem_alloc((uint32_t)hicMt, hicMr, NO, hicDed,
                                                                  VK_NULL_HANDLE, hicImg, &_mem) == VK_SUCCESS);
                     if (!hicAcq && hicDed && !hicReqDed) {
@@ -817,7 +831,7 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                 [heap rdna4TrackResource:self];
             } else {
                 int mt = rdna4_find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-                BOOL dedicated = prefersDedicated || requiresDedicated;
+                BOOL dedicated = requiresDedicated || (prefersDedicated && mr.size > GM_POOL_SUBALLOC_MAX_BYTES);
                 BOOL acquired = (mt >= 0 && rdna4_mem_alloc((uint32_t)mt, mr, NO, dedicated, VK_NULL_HANDLE, image, &_mem) == VK_SUCCESS);
                 if (!acquired && dedicated && !requiresDedicated) {
                     acquired = (mt >= 0 && rdna4_mem_alloc((uint32_t)mt, mr, NO, NO, VK_NULL_HANDLE, image, &_mem) == VK_SUCCESS);
@@ -1000,7 +1014,7 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
             BOOL prefersDedicated = NO, requiresDedicated = NO;
             rdna4_requirements2(VK_NULL_HANDLE, image, &mr, &prefersDedicated, &requiresDedicated, YES);
             int mt = rdna4_find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            BOOL dedicated = prefersDedicated || requiresDedicated;
+            BOOL dedicated = requiresDedicated || (prefersDedicated && mr.size > GM_POOL_SUBALLOC_MAX_BYTES);
             BOOL acquired = (mt >= 0 && rdna4_mem_alloc((uint32_t)mt, mr, NO, dedicated, VK_NULL_HANDLE, image, &_mem) == VK_SUCCESS);
             if (!acquired && dedicated && !requiresDedicated) {
                 acquired = (mt >= 0 && rdna4_mem_alloc((uint32_t)mt, mr, NO, NO, VK_NULL_HANDLE, image, &_mem) == VK_SUCCESS);
@@ -1069,7 +1083,12 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
         _parentBuf = buf;
         _bufOff = offset;
         _bufBpr = bpr;
-        if (_fmt && RDNA4R.ok && buf->_buf != VK_NULL_HANDLE) {
+        if (buf->_hasManaged) {
+            /* Pin Managed backing before binding a permanent VkBufferView so backing never migrates. */
+            (void)gm_managed_pin_bda(&RDNA4R.managedMgr, &buf->_managed, GM_BDA_PIN_GPU_ADDRESS);
+        }
+        VkBuffer parentVk = [buf vkBuffer];
+        if (_fmt && RDNA4R.ok && parentVk != VK_NULL_HANDLE) {
             pthread_once(&g_bufViewOnce, gm_resolve_bufview_procs);
             if (g_vkCreateBufferView && offset < buf->_len) {
                 NSUInteger bpp = _fmt->bpp ? (NSUInteger)_fmt->bpp : 4u;
@@ -1077,7 +1096,7 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                 VkDeviceSize avail = (VkDeviceSize)(buf->_len - offset);
                 VkBufferViewCreateInfo bvci = {
                     .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
-                    .buffer = buf->_buf,
+                    .buffer = parentVk,
                     .format = _fmt->vk,
                     .offset = (VkDeviceSize)offset,
                     .range = (wantRange && wantRange <= avail) ? wantRange : avail,
@@ -1096,8 +1115,9 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
     _hostReadOnly = buf->_hostReadOnly;
 
     /* Synchronize initial pixel data from parent buffer into the VkImage. */
-    if (buf->_buf != VK_NULL_HANDLE && _img != VK_NULL_HANDLE && offset < buf->_len) {
-        (void)gm_upload_buffer_to_2d_image(self, buf->_buf, (VkDeviceSize)offset, bpr);
+    VkBuffer parentVk = [buf vkBuffer];
+    if (parentVk != VK_NULL_HANDLE && _img != VK_NULL_HANDLE && offset < buf->_len) {
+        (void)gm_upload_buffer_to_2d_image(self, parentVk, (VkDeviceSize)offset, bpr);
     }
     return self;
 }
@@ -1463,8 +1483,8 @@ static void gm_texel_view_retire_cb(void *arg) {
                                        VK_NULL_HANDLE, 0ull, 0u, false, ser);
         }
         if (_hpHeap && _heapAllocId) {
-            rdna4_heap_defer_span_free((RDNA4Heap *)_hpHeap, _heapAllocId, ser);
-            _heapAllocId = 0ull;
+            uint64_t aid = __atomic_exchange_n(&_heapAllocId, 0ull, __ATOMIC_ACQ_REL);
+            if (aid) rdna4_heap_defer_span_free((RDNA4Heap *)_hpHeap, aid, ser);
         } else if (!_hpHeap && _mem.mem != VK_NULL_HANDLE) {
             rdna4_mem_free(&_mem);
         }
@@ -1659,5 +1679,11 @@ static void gm_texel_view_retire_cb(void *arg) {
 - (NSUInteger)numFaces { return (_tt == MTLTextureTypeCube || _tt == MTLTextureTypeCubeArray) ? 6u : 1u; }
 - (NSUInteger)resourceIndex { return 0u; }
 - (void *)virtualAddress { return ([self rdna4IsIOS] || [self rdna4BufLinear]) ? [self rdna4IBase] : NULL; }
+- (void)rdna4ResourceMakeAliasable {
+    if (_hpHeap) {
+        uint64_t aid = __atomic_exchange_n(&_heapAllocId, 0ull, __ATOMIC_ACQ_REL);
+        if (aid) [(RDNA4Heap *)_hpHeap rdna4Free:aid];
+    }
+}
 RDNA4_RESOURCE_SPI_CUSTOM_UID(rdna4_v4_texture_resource_id(self))
 @end

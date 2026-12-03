@@ -276,7 +276,13 @@ GARNET_VK_PROC_LIST(GARNET_DECL_VK_PROC)
     - (id)heap { return _hpHeap; } \
     - (NSUInteger)heapOffset { return _hpOff; } \
     - (BOOL)isAliasable { return _aliasable; } \
-    - (void)makeAliasable { _aliasable = YES; } \
+    - (void)makeAliasable { \
+        if (!_aliasable) { \
+            _aliasable = YES; \
+            if ([self respondsToSelector:@selector(rdna4ResourceMakeAliasable)]) \
+                ((void (*)(id, SEL))objc_msgSend)(self, @selector(rdna4ResourceMakeAliasable)); \
+        } \
+    } \
     - (NSUInteger)setPurgeableState:(NSUInteger)st { \
         uint32_t cur = (uint32_t)_purgeState; \
         uint32_t prev = gm_heap_set_purgeable(&cur, (uint32_t)st); \
@@ -285,7 +291,16 @@ GARNET_VK_PROC_LIST(GARNET_DECL_VK_PROC)
     } \
     - (BOOL)isPurgeable { return _purgeState == GM_PURGEABLE_VOLATILE || _purgeState == GM_PURGEABLE_EMPTY; } \
     - (int)setOwnerWithIdentity:(uint32_t)o { (void)o; return 0; } \
-    - (BOOL)doesAliasResource:(id)o { return o == self; } \
+    - (BOOL)doesAliasResource:(id)o { \
+        if (o == self) return YES; \
+        if (_hpHeap && _hpSize && [o respondsToSelector:@selector(heap)] && [o heap] == _hpHeap && \
+            [o respondsToSelector:@selector(heapOffset)] && [o respondsToSelector:@selector(allocatedSize)]) { \
+            NSUInteger oOff = [o heapOffset]; \
+            NSUInteger oSz = [o allocatedSize]; \
+            return oSz && (_hpOff < oOff + oSz) && (oOff < _hpOff + _hpSize); \
+        } \
+        return NO; \
+    } \
     - (BOOL)doesAliasAnyResources:(const id __unsafe_unretained *)o count:(NSUInteger)n { \
         for (NSUInteger i = 0; i < n; i++) if (o[i] == self) return YES; return NO; \
     } \

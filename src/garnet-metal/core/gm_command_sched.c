@@ -15,8 +15,24 @@ void gm_cb_state_init(gm_cb_state_t *cb, uint64_t cb_id, VkCommandBuffer vk_cmd)
     cb->status = GM_CB_STATUS_ENQUEUED;
 }
 
+static void gm_cb_release_encode_refs(gm_cb_state_t *cb) {
+    if (!cb || !cb->touched_encode_held) return;
+    cb->touched_encode_held = false;
+    gm_managed_buf_t **arr = cb->touched_heap ? cb->touched_heap : cb->touched_inline;
+    for (uint32_t i = 0u; i < cb->touched_count; ++i) {
+        gm_managed_buf_t *b = arr[i];
+        if (!b) continue;
+        uint32_t prev = atomic_fetch_sub_explicit(&b->encode_refs, 1u, memory_order_acq_rel);
+        if (prev <= 1u) {
+            if (prev == 0u) atomic_store_explicit(&b->encode_refs, 0u, memory_order_release);
+            b->in_encode_segment = false;
+        }
+    }
+}
+
 void gm_cb_state_destroy(gm_cb_state_t *cb) {
     if (!cb) return;
+    gm_cb_release_encode_refs(cb);
     free(cb->touched_heap);
     memset(cb, 0, sizeof(*cb));
 }
@@ -35,6 +51,9 @@ bool gm_cb_touch_managed(gm_cb_state_t *cb, gm_managed_buf_t *buf) {
     }
     if (!cb->touched_heap && cb->touched_count < GM_CB_MAX_TOUCHED_INLINE) {
         cb->touched_inline[cb->touched_count++] = buf;
+        atomic_fetch_add_explicit(&buf->encode_refs, 1u, memory_order_acq_rel);
+        buf->in_encode_segment = true;
+        cb->touched_encode_held = true;
         return true;
     }
     if (!cb->touched_heap) {
@@ -59,6 +78,9 @@ bool gm_cb_touch_managed(gm_cb_state_t *cb, gm_managed_buf_t *buf) {
         cb->touched_heap_cap = cap;
     }
     cb->touched_heap[cb->touched_count++] = buf;
+    atomic_fetch_add_explicit(&buf->encode_refs, 1u, memory_order_acq_rel);
+    buf->in_encode_segment = true;
+    cb->touched_encode_held = true;
     return true;
 }
 
@@ -302,12 +324,14 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
     cb->signal_val = sig_val;
     cb->submit_serial = s->pool ? gm_memory_pool_next_serial(s->pool) : sig_val;
 
-    /* Stamp managed buffers touched by this CB with submit_serial so demotion skips in-flight. */
+    /* Stamp managed buffers touched by this CB with submit_serial so demotion skips in-flight,
+     * then release encode-segment holds now that encoding for this CB is sealed. */
     gm_managed_buf_t **arr = cb->touched_heap ? cb->touched_heap : cb->touched_inline;
     for (uint32_t i = 0u; i < cb->touched_count; ++i) {
         if (arr[i])
             atomic_store_explicit(&arr[i]->last_use_serial, cb->submit_serial, memory_order_release);
     }
+    gm_cb_release_encode_refs(cb);
 
     VkSemaphore wait_sems[2];
     uint64_t wait_vals[2];

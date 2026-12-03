@@ -361,6 +361,7 @@ typedef struct {
     uint32_t _iftMask;
     VkPipeline _boundPipe;
     gm_draw_dirty_t _dd;
+    NSMutableArray *_bufTexDirty;
     BOOL _dispatchedAny;
     BOOL _ended;
 }
@@ -380,6 +381,7 @@ typedef struct {
     id _dev;
     NSString *_lbl;
     VkCommandBuffer _vkCmd;
+    NSMutableArray *_bufTexDirty;
     BOOL _hasDirtyManagedSync;
     BOOL _blittedAny;
     BOOL _ended;

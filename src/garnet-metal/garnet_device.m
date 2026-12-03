@@ -1204,6 +1204,17 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
         return nil;
     }
     rdna4_radv_open(NULL);
+    const BOOL cacheEligible = (!options && !refl && !d.linkedFunctions &&
+                                !d.preloadedLibraries.count &&
+                                !d.binaryArchives.count && !d.stageInputDescriptor &&
+                                !d.supportIndirectCommandBuffers &&
+                                d.maxTotalThreadsPerThreadgroup == 0 &&
+                                !d.threadGroupSizeIsMultipleOfThreadExecutionWidth &&
+                                rdna4_lk_for(fn) == nil) ? YES : NO;
+    if (cacheEligible) {
+        RDNA4ComputePipelineState *cached = rdna4_compute_pso_cache_get_labeled(self, fn, d.label);
+        if (cached) return (id<MTLComputePipelineState>)cached;
+    }
     RDNA4_LK_SCOPE;
     rdna4x_linkage_compute(d);
     if (!((NSUInteger)options & RDNA4_PIPELINE_OPT_FAIL_ON_ARCHIVE_MISS)) {
@@ -1219,6 +1230,7 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
     RDNA4ComputePipelineState *pso = [[RDNA4ComputePipelineState alloc]
         initWithDevice:self descriptor:d options:(NSUInteger)options error:err];
     if (!pso) return nil;
+    if (cacheEligible) rdna4_compute_pso_cache_put_labeled(self, fn, d.label, pso);
     if (refl && ((NSUInteger)options & 3u)) {
         MTLComputePipelineReflection *built = gm_build_compute_reflection(
             self, fn, d.stageInputDescriptor, (NSUInteger)options, NULL);

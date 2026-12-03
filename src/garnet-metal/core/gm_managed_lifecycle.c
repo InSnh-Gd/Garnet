@@ -187,6 +187,7 @@ VkResult gm_managed_buf_create(gm_managed_mgr_t *mgr,
     out->init_bytes = has_init_bytes;
     atomic_init(&out->bda_pinned, false);
     atomic_init(&out->bda_pin_state, 0u);
+    atomic_init(&out->encode_refs, 0u);
     atomic_init(&out->backing_gen, 1u);
     atomic_init(&out->gpu_touches, 0u);
     atomic_init(&out->touches_since_modify, 0u);
@@ -344,7 +345,8 @@ static VkResult gm_managed_promote_vram_ex(gm_managed_mgr_t *mgr, gm_managed_buf
     if (!mgr || !buf || !mgr->vkd || !mgr->pool) return VK_ERROR_INITIALIZATION_FAILED;
     if (!mgr->dualcopy_enabled || buf->managed_dual) return VK_SUCCESS;
     /* Pre-encode boundary and BDA-pinning invariants. */
-    if (buf->in_encode_segment) return VK_ERROR_NOT_PERMITTED_KHR;
+    if (buf->in_encode_segment || atomic_load_explicit(&buf->encode_refs, memory_order_acquire) > 0u)
+        return VK_ERROR_NOT_PERMITTED_KHR;
     if (!allow_pinning_state) {
         if (gm_managed_is_pinned(buf)) return VK_ERROR_NOT_PERMITTED_KHR;
     } else if (atomic_load_explicit(&buf->bda_pinned, memory_order_acquire)) {
@@ -386,9 +388,10 @@ static VkResult gm_managed_promote_vram_ex(gm_managed_mgr_t *mgr, gm_managed_buf
     atomic_store_explicit(&buf->last_use_ns, now_ns, memory_order_release);
     mgr->promotions_total++;
 
-    /* If host wrote bytes before promotion, queue full shadow -> vram upload range. */
-    if (buf->init_bytes || buf->host_modified) {
+    /* If host or prior GPU work wrote shadow_buf before promotion, queue full shadow -> vram upload. */
+    if (buf->init_bytes || buf->host_modified || buf->shadow_gpu_written) {
         (void)gm_managed_did_modify_range(mgr, buf, 0ull, buf->length);
+        buf->shadow_gpu_written = false;
     }
     return VK_SUCCESS;
 }
@@ -409,17 +412,23 @@ gm_promote_reason_t gm_managed_on_pre_encode_touch(gm_managed_mgr_t *mgr,
     if (is_gpu_write && buf->managed_dual)
         buf->vram_dirty_for_host = true;
 
-    if (!mgr->dualcopy_enabled || buf->managed_dual || buf->in_encode_segment || buf->write_then_sync_demoted)
+    if (!mgr->dualcopy_enabled || buf->managed_dual || buf->in_encode_segment ||
+        atomic_load_explicit(&buf->encode_refs, memory_order_acquire) > 0u ||
+        buf->write_then_sync_demoted) {
+        if (is_gpu_write && !buf->managed_dual) buf->shadow_gpu_written = true;
         return GM_PROMOTE_NONE;
-    if (gm_managed_is_pinned(buf))
+    }
+    if (gm_managed_is_pinned(buf) || buf->length < GM_MANAGED_MIN_BYTES) {
+        if (is_gpu_write) buf->shadow_gpu_written = true;
         return GM_PROMOTE_NONE;
-    if (buf->length < GM_MANAGED_MIN_BYTES) return GM_PROMOTE_NONE;
+    }
 
     /* Above 70% low watermark after a demotion, require >= 4 touches before re-promoting. */
     if (buf->last_demote_ns != 0ull) {
         uint64_t vram = atomic_load_explicit(&mgr->pool->vram_alloc_total, memory_order_acquire);
         if (vram > gm_managed_low_watermark(mgr->working_set_bytes) &&
             touches < GM_MANAGED_HIGH_PRESS_TOUCHES) {
+            if (is_gpu_write) buf->shadow_gpu_written = true;
             return GM_PROMOTE_NONE;
         }
     }
@@ -429,17 +438,21 @@ gm_promote_reason_t gm_managed_on_pre_encode_touch(gm_managed_mgr_t *mgr,
         reason = GM_PROMOTE_EAGER;
     } else if (is_optimal_tex_wrap) {
         reason = GM_PROMOTE_OPTIMAL_TEX_WRAP;
-    } else if (!buf->init_bytes && !buf->host_modified) {
+    } else if (!buf->init_bytes && !buf->host_modified && !buf->shadow_gpu_written) {
         reason = GM_PROMOTE_CLEAN_ZERO_DMA;
     } else if (since_mod >= 2u || is_gpu_write) {
         reason = GM_PROMOTE_MULTI_OR_WRITE;
     }
 
-    if (reason == GM_PROMOTE_NONE) return GM_PROMOTE_NONE;
+    if (reason == GM_PROMOTE_NONE) {
+        if (is_gpu_write) buf->shadow_gpu_written = true;
+        return GM_PROMOTE_NONE;
+    }
     if (gm_managed_promote_vram(mgr, buf, now_ns) == VK_SUCCESS) {
         if (is_gpu_write) buf->vram_dirty_for_host = true;
         return reason;
     }
+    if (is_gpu_write) buf->shadow_gpu_written = true;
     return GM_PROMOTE_NONE;
 }
 
@@ -449,7 +462,9 @@ bool gm_managed_note_write_then_sync(gm_managed_mgr_t *mgr, gm_managed_buf_t *bu
     uint32_t c = atomic_fetch_add_explicit(&buf->write_then_sync_count, 1u, memory_order_acq_rel) + 1u;
     if (c < 2u) return false;
     buf->write_then_sync_demoted = true;
-    if (buf->managed_dual && !buf->in_encode_segment && !gm_managed_is_pinned(buf)) {
+    if (buf->managed_dual && !buf->in_encode_segment &&
+        atomic_load_explicit(&buf->encode_refs, memory_order_acquire) == 0u &&
+        !gm_managed_is_pinned(buf)) {
         buf->vram_dirty_for_host = false; /* Caller just synced VRAM -> shadow. */
         return gm_managed_demote_to_gtt(mgr, buf, retire_serial, now_ns, NULL, NULL) == VK_SUCCESS;
     }
@@ -460,7 +475,8 @@ VkResult gm_managed_demote_to_gtt(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
                                   uint64_t retire_serial, uint64_t now_ns,
                                   gm_managed_sync_copy_fn sync_fn, void *sync_ctx) {
     if (!mgr || !buf || !buf->managed_dual) return VK_SUCCESS;
-    if (buf->in_encode_segment) return VK_ERROR_NOT_PERMITTED_KHR;
+    if (buf->in_encode_segment || atomic_load_explicit(&buf->encode_refs, memory_order_acquire) > 0u)
+        return VK_ERROR_NOT_PERMITTED_KHR;
     if (gm_managed_is_pinned(buf)) {
         mgr->demotions_skipped_pinned++;
         return VK_ERROR_NOT_PERMITTED_KHR;
@@ -536,7 +552,9 @@ uint32_t gm_managed_sweep_demote(gm_managed_mgr_t *mgr,
 
             gm_mutex_lock(&mgr->mu);
             for (gm_managed_buf_t *b = mgr->head; b != NULL; b = b->next) {
-                if (!b->managed_dual || b->in_encode_segment || b->demoting || b->destroying) continue;
+                if (!b->managed_dual || b->in_encode_segment ||
+                    atomic_load_explicit(&b->encode_refs, memory_order_acquire) > 0u ||
+                    b->demoting || b->destroying) continue;
                 if (gm_managed_is_pinned(b)) {
                     if (pass == 0) mgr->demotions_skipped_pinned++;
                     continue;
