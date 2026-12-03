@@ -176,11 +176,13 @@ gm_wmma_policy_t gm_wmma_parse_policy(bool is_ws, const char *wmma_env, const ch
             pol.fp32_mode = GM_FP32_MODE_FP16;
     }
 
-    pol.conv_fp32_mode = garnet_mps_wmma_parse_mode(0, wmma_env);
-    if (pol.conv_fp32_mode == GARNET_MPS_WMMA_OFF && pol.fp32_mode == GM_FP32_MODE_BF16SPLIT)
-        pol.conv_fp32_mode = GARNET_MPS_WMMA_FP32_SPLIT;
-    else if (pol.conv_fp32_mode == GARNET_MPS_WMMA_OFF && pol.fp32_mode == GM_FP32_MODE_FP16)
-        pol.conv_fp32_mode = GARNET_MPS_WMMA_BF16_FAST;
+    pol.conv_fp32_mode = pol.enabled ? garnet_mps_wmma_parse_mode(0, wmma_env) : GARNET_MPS_WMMA_OFF;
+    if (pol.enabled && pol.conv_fp32_mode == GARNET_MPS_WMMA_OFF) {
+        if (pol.fp32_mode == GM_FP32_MODE_BF16SPLIT)
+            pol.conv_fp32_mode = GARNET_MPS_WMMA_FP32_SPLIT;
+        else if (pol.fp32_mode == GM_FP32_MODE_FP16)
+            pol.conv_fp32_mode = GARNET_MPS_WMMA_BF16_FAST;
+    }
     return pol;
 }
 

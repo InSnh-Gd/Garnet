@@ -27,7 +27,8 @@ gm_sdma_blit_caps_t gm_sdma_blit_caps_from_device(const gm_vk_device_t *vkd,
     memset(&caps, 0, sizeof(caps));
     caps.sdma_ring_flags = sdma_ring_flags;
     caps.has_vk_transfer_queue = (vkd && vkd->ok && vkd->async_transfer_on &&
-                                  vkd->transfer_q != VK_NULL_HANDLE);
+                                  vkd->transfer_q != VK_NULL_HANDLE &&
+                                  vkd->transfer_qfi != vkd->gfx_qfi);
     caps.disabled_by_env = disabled_by_env;
     caps.async_min_bytes = GM_SDMA_BLIT_ASYNC_MIN_BYTES;
     caps.max_chunk_bytes = GM_SDMA_BLIT_CHUNK_MAX_BYTES;
@@ -262,6 +263,8 @@ VkResult gm_sdma_blit_submit_transfer(gm_vk_device_t *vkd,
     };
     const bool use_timeline = (wait_sem != VK_NULL_HANDLE && wait_val > 0ull) ||
                               (signal_sem != VK_NULL_HANDLE && signal_val > 0ull);
+    if (use_timeline && !vkd->feats.timeline_semaphore)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
 
     VkSubmitInfo si = {
         .sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO,

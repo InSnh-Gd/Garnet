@@ -515,8 +515,11 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
         }
     }
     if (!isWmma && spv.length >= 20u && (spv.length & 3u) == 0u) {
-        (void)garnet_mps_wmma_match_spv(fname.UTF8String, &_v4Plan,
-                                        (const uint32_t *)spv.bytes, spv.length / 4u, &_mpsWmma);
+        if (gm_wmma_classify_kernel(fname.UTF8String, &_v4Plan,
+                                    (const uint32_t *)spv.bytes, spv.length / 4u, &_fast.wmma) &&
+            _fast.wmma.op_kind == GM_WMMA_OP_CONV_NHWC_FP32 && _fast.wmma.conv_info.eligible) {
+            _mpsWmma = _fast.wmma.conv_info;
+        }
     }
     RDNA4LOG("RDNA4ComputePipelineState(v4) %p '%s': set0=%u bindless=%u push=%u..+%uB argTbl=%uB spec=%u sg=%u mlas=%u%s%s%s",
              (__bridge void *)self, fname.UTF8String, _v4Plan.nset0, _v4Plan.uses_bindless_heap,
@@ -524,7 +527,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
              sp->required_subgroup_size, _v4Plan.uses_multi_level_rt,
              _wmmaFastPath ? " [wmma]" : "",
              _tracePipeline ? " [rt-pipeline:v4-triangle]" : "",
-             _mpsWmma.eligible ? " [mps-wmma]" : "");
+             _mpsWmma.eligible ? " [mps-wmma]" : (_fast.wmma.eligible ? " [wmma-classified]" : ""));
     return self;
 }
 - (void)rdna4BuildV4TriangleTrace:(NSData *)trace profile:(uint32_t)profile {

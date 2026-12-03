@@ -181,13 +181,28 @@ static VkPipeline gm_conv_wmma_pipeline(uint32_t splitBf16, uint32_t convPath,
     return pipe;
 }
 
+static inline BOOL gm_bufs_may_alias(RDNA4Buffer *a, RDNA4Buffer *b) {
+    if (!a || !b) return NO;
+    if (a == b) return YES;
+    if (a->_hpHeap == nil || a->_hpHeap != b->_hpHeap) return NO;
+    const uint64_t a0 = (uint64_t)a->_hpOff;
+    const uint64_t b0 = (uint64_t)b->_hpOff;
+    const uint64_t al = (uint64_t)a->_len;
+    const uint64_t bl = (uint64_t)b->_len;
+    if (al == 0ull || bl == 0ull || a0 > UINT64_MAX - al || b0 > UINT64_MAX - bl) return YES;
+    return !(a0 + al <= b0 || b0 + bl <= a0) ? YES : NO;
+}
+
 static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
                                  const RDNA4StageState *st, id dev,
                                  VkCommandBuffer cmd, const uint32_t grid[3], BOOL exact) {
     if (!kinfo || !kinfo->eligible || exact || !st || cmd == VK_NULL_HANDLE) return NO;
-    const garnet_mps_wmma_mode_t mode = RDNA4R.pipeMgr.wmma_policy.conv_fp32_mode;
-    if (mode == GARNET_MPS_WMMA_OFF || RDNA4R.pipeMgr.wmma_policy.is_ws) return NO;
-    if (!RDNA4R.ok || !RDNA4R.pushDescExt || !RDNA4R.coreDev.vk.cmd_push_descriptor_set ||
+    const gm_wmma_policy_t *pol = &RDNA4R.pipeMgr.wmma_policy;
+    const garnet_mps_wmma_mode_t mode = pol->conv_fp32_mode;
+    if (!pol->enabled || pol->is_ws || mode == GARNET_MPS_WMMA_OFF) return NO;
+    if (!RDNA4R.ok || !RDNA4R.coreDev.feats.cooperative_matrix ||
+        !RDNA4R.pushDescExt || RDNA4R.maxPushDesc < 5u ||
+        !RDNA4R.coreDev.vk.cmd_push_descriptor_set ||
         !RDNA4R.coreDev.vk.cmd_push_constants || !RDNA4R.coreDev.vk.cmd_bind_pipeline ||
         !RDNA4R.coreDev.vk.cmd_dispatch)
         return NO;
@@ -217,15 +232,31 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
 
     int sIdx = kinfo->src_slot, wIdx = kinfo->wt_slot, oIdx = kinfo->out_slot;
     int bIdx = kinfo->bias_slot, rIdx = kinfo->res_slot;
-    if (sIdx < 0 || sIdx >= 31 || !((st->bufMask >> sIdx) & 1u) || !st->buf[sIdx].b) return NO;
-    if (wIdx < 0 || wIdx >= 31 || !((st->bufMask >> wIdx) & 1u) || !st->buf[wIdx].b) return NO;
-    if (oIdx < 0 || oIdx >= 31 || !((st->bufMask >> oIdx) & 1u) || !st->buf[oIdx].b) return NO;
+    if (sIdx < 0 || sIdx >= 31 || !((st->bufMask >> sIdx) & 1u) || !st->buf[sIdx].b || st->buf[sIdx].vkBuf == VK_NULL_HANDLE) return NO;
+    if (wIdx < 0 || wIdx >= 31 || !((st->bufMask >> wIdx) & 1u) || !st->buf[wIdx].b || st->buf[wIdx].vkBuf == VK_NULL_HANDLE) return NO;
+    if (oIdx < 0 || oIdx >= 31 || !((st->bufMask >> oIdx) & 1u) || !st->buf[oIdx].b || st->buf[oIdx].vkBuf == VK_NULL_HANDLE) return NO;
     if (st->buf[oIdx].b->_hostReadOnly) return NO;
-    if (bIdx >= 0 && (bIdx >= 31 || !((st->bufMask >> bIdx) & 1u) || !st->buf[bIdx].b)) return NO;
-    if (rIdx >= 0 && (rIdx >= 31 || !((st->bufMask >> rIdx) & 1u) || !st->buf[rIdx].b)) return NO;
+    if (gm_bufs_may_alias(st->buf[oIdx].b, st->buf[sIdx].b) ||
+        gm_bufs_may_alias(st->buf[oIdx].b, st->buf[wIdx].b)) return NO;
+    if (bIdx >= 0) {
+        if (bIdx >= 31 || !((st->bufMask >> bIdx) & 1u) || !st->buf[bIdx].b || st->buf[bIdx].vkBuf == VK_NULL_HANDLE) return NO;
+        if (gm_bufs_may_alias(st->buf[oIdx].b, st->buf[bIdx].b)) return NO;
+    }
+    if (rIdx >= 0) {
+        if (rIdx >= 31 || !((st->bufMask >> rIdx) & 1u) || !st->buf[rIdx].b || st->buf[rIdx].vkBuf == VK_NULL_HANDLE) return NO;
+        if (st->buf[rIdx].b != st->buf[oIdx].b && gm_bufs_may_alias(st->buf[oIdx].b, st->buf[rIdx].b)) return NO;
+    }
 
     uint32_t align = (uint32_t)(RDNA4R.lim.minStorageBufferOffsetAlignment > 4u
         ? RDNA4R.lim.minStorageBufferOffsetAlignment : 16u);
+    if ((align & (align - 1u)) != 0u) return NO;
+    const uint64_t srcVkOff  = (uint64_t)[st->buf[sIdx].b rdna4VkOffset];
+    const uint64_t wtVkOff   = (uint64_t)[st->buf[wIdx].b rdna4VkOffset];
+    const uint64_t outVkOff  = (uint64_t)[st->buf[oIdx].b rdna4VkOffset];
+    const uint64_t biasVkOff = bIdx >= 0 ? (uint64_t)[st->buf[bIdx].b rdna4VkOffset] : 0ull;
+    const uint64_t resVkOff  = rIdx >= 0 ? (uint64_t)[st->buf[rIdx].b rdna4VkOffset] : 0ull;
+    if (((srcVkOff | wtVkOff | outVkOff | biasVkOff | resVkOff) & ((uint64_t)align - 1ull)) != 0ull)
+        return NO;
     garnet_mps_wmma_dispatch_in_t din = {
         .buf26 = p26 + st->buf[26].off,
         .buf26_len = (size_t)(st->buf[26].len - st->buf[26].off),
@@ -244,24 +275,33 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         .min_ssbo_align = align,
     };
     garnet_mps_wmma_dispatch_out_t dout;
-    if (!garnet_mps_wmma_prepare_dispatch(kinfo, mode, &din, &dout)) return NO;
+    if (!garnet_mps_wmma_prepare_dispatch(kinfo, mode, &din, &dout)) {
+        RDNA4R.pipeMgr.wmma_fallbacks++;
+        return NO;
+    }
 
     RDNA4Buffer *zeroBuf = rdna4_dummy_buffer(dev);
-    if ((!zeroBuf || [zeroBuf vkBuffer] == VK_NULL_HANDLE) && (bIdx < 0 || rIdx < 0)) return NO;
+    if ((!zeroBuf || [zeroBuf vkBuffer] == VK_NULL_HANDLE) && (bIdx < 0 || rIdx < 0)) {
+        RDNA4R.pipeMgr.wmma_fallbacks++;
+        return NO;
+    }
 
     VkPipelineLayout pl = VK_NULL_HANDLE;
     VkPipeline pipe = gm_conv_wmma_pipeline(dout.spec_split_bf16, dout.spec_conv_path, dout.spec_epilogue, &pl);
-    if (pipe == VK_NULL_HANDLE || pl == VK_NULL_HANDLE) return NO;
+    if (pipe == VK_NULL_HANDLE || pl == VK_NULL_HANDLE) {
+        RDNA4R.pipeMgr.wmma_fallbacks++;
+        return NO;
+    }
 
     VkDescriptorBufferInfo dbi[5] = {
-        { st->buf[sIdx].vkBuf, dout.src_desc_off, st->buf[sIdx].len - dout.src_desc_off },
-        { st->buf[wIdx].vkBuf, dout.wt_desc_off, st->buf[wIdx].len - dout.wt_desc_off },
-        { st->buf[oIdx].vkBuf, dout.out_desc_off, st->buf[oIdx].len - dout.out_desc_off },
+        { st->buf[sIdx].vkBuf, srcVkOff + dout.src_desc_off, st->buf[sIdx].len - dout.src_desc_off },
+        { st->buf[wIdx].vkBuf, wtVkOff + dout.wt_desc_off, st->buf[wIdx].len - dout.wt_desc_off },
+        { st->buf[oIdx].vkBuf, outVkOff + dout.out_desc_off, st->buf[oIdx].len - dout.out_desc_off },
         { bIdx >= 0 ? st->buf[bIdx].vkBuf : [zeroBuf vkBuffer],
-          bIdx >= 0 ? dout.bias_desc_off : 0u,
+          bIdx >= 0 ? (biasVkOff + dout.bias_desc_off) : [zeroBuf rdna4VkOffset],
           bIdx >= 0 ? (st->buf[bIdx].len - dout.bias_desc_off) : (VkDeviceSize)zeroBuf->_len },
         { rIdx >= 0 ? st->buf[rIdx].vkBuf : [zeroBuf vkBuffer],
-          rIdx >= 0 ? dout.res_desc_off : 0u,
+          rIdx >= 0 ? (resVkOff + dout.res_desc_off) : [zeroBuf rdna4VkOffset],
           rIdx >= 0 ? (st->buf[rIdx].len - dout.res_desc_off) : (VkDeviceSize)zeroBuf->_len },
     };
     VkWriteDescriptorSet writes[5];
@@ -692,9 +732,14 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         _pendingSerialBarrier = NO;
     }
 
-    /* 1. Try native GFX12 WMMA fast path (MPS Conv2D or gm_wmma_dispatch_hook) when eligible. */
-    if (!indirect) {
-        if (gm_try_mps_conv_wmma([realPso rdna4MpsWmmaInfo], &_st, _dev, _vkCmd, g, exact)) {
+    /* 1. Try native GFX12 WMMA fast path (MPS Conv2D or dedicated WMMA kernel) when eligible. */
+    if (!indirect && !exact && RDNA4R.coreDev.feats.cooperative_matrix &&
+        RDNA4R.pipeMgr.wmma_policy.enabled && !RDNA4R.pipeMgr.wmma_policy.is_ws) {
+        const garnet_mps_wmma_kernel_info_t *convInfo =
+            (realPso->_fast.wmma.eligible && realPso->_fast.wmma.op_kind == GM_WMMA_OP_CONV_NHWC_FP32)
+                ? &realPso->_fast.wmma.conv_info
+                : [realPso rdna4MpsWmmaInfo];
+        if (gm_try_mps_conv_wmma(convInfo, &_st, _dev, _vkCmd, g, exact)) {
             _boundPipe = VK_NULL_HANDLE;
             gm_draw_dirty_on_pipeline_switch(&_dd, VK_NULL_HANDLE, VK_NULL_HANDLE);
             _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_COMPUTE;
@@ -702,7 +747,11 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
             _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
             return;
         }
-        if (realPso->_fast.wmma.eligible && realPso->_fast.base_pipeline != VK_NULL_HANDLE &&
+        /* Only enter gm_wmma_dispatch_hook when a dedicated WMMA shader pipeline exists for the classified op;
+         * GEMM / NCHW / FP16-NHWC ops without an embedded SPIR-V kernel fall back cleanly to the original shader. */
+        if (realPso->_fast.wmma.eligible &&
+            realPso->_fast.wmma.op_kind != GM_WMMA_OP_CONV_NHWC_FP32 &&
+            realPso->_fast.base_pipeline != VK_NULL_HANDLE &&
             realPso->_fast.layout != VK_NULL_HANDLE) {
             gm_wmma_dispatch_req_t wreq;
             memset(&wreq, 0, sizeof(wreq));
@@ -719,7 +768,10 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
                 wreq.params_len = (size_t)(_st.buf[4].len > _st.buf[4].off ? (_st.buf[4].len - _st.buf[4].off) : 0ull);
             }
             wreq.grid[0] = g[0]; wreq.grid[1] = g[1]; wreq.grid[2] = g[2];
-            wreq.d_read_only = (_slots.buf_mask & (1u << 2u)) ? _slots.bufs[2].read_only : false;
+            wreq.batch = g[2];
+            const uint32_t outSlot = (realPso->_fast.wmma.op_kind >= GM_WMMA_OP_GEMM_FP16 &&
+                                      realPso->_fast.wmma.op_kind <= GM_WMMA_OP_GEMM_FP32) ? 3u : 2u;
+            wreq.d_read_only = ((_slots.buf_mask >> outSlot) & 1u) ? _slots.bufs[outSlot].read_only : false;
             if (gm_wmma_dispatch_hook(&RDNA4R.pipeMgr, &realPso->_fast, &wreq, _vkCmd,
                                       realPso->_fast.base_pipeline, realPso->_fast.layout, NULL)) {
                 _boundPipe = VK_NULL_HANDLE;
@@ -1026,6 +1078,195 @@ static VkImageAspectFlags gm_blit_aspect(const RDNA4Fmt *f, MTLBlitOption option
     return f ? f->copyAspect : VK_IMAGE_ASPECT_COLOR_BIT;
 }
 
+/* Dedicated SDMA transfer queue pool for >= 1 MiB Private-to-Private buffer copies. */
+typedef struct {
+    pthread_mutex_t mu;
+    VkDevice        dev;
+    uint32_t        qfi;
+    VkCommandPool   pool;
+    VkCommandBuffer cmd;
+    VkFence         fence;
+    BOOL            failed;
+} GMSdmaTransferPool;
+
+static GMSdmaTransferPool g_sdmaXfer = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+typedef struct {
+    VkSemaphore waitSem;
+    uint64_t    waitVal;
+    BOOL        deviceLost;
+} GMSdmaTransferReqCtx;
+
+static BOOL gm_sdma_blit_env_disabled(void) {
+    const char *v = garnet_getenv("GARNET_SDMA_BLIT", NULL);
+    return (v && (strcmp(v, "0") == 0 || strcmp(v, "off") == 0 || strcmp(v, "false") == 0)) ? YES : NO;
+}
+
+static BOOL gm_sdma_select_queue_wait(RDNA4CommandQueue *q, VkSemaphore *waitSemOut, uint64_t *waitValOut) {
+    *waitSemOut = VK_NULL_HANDLE;
+    *waitValOut = 0ull;
+    if (!q || !q->_schedReady) return NO;
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    const uint64_t gfxSeq = atomic_load_explicit(&q->_sched.gfx_signal_seq, memory_order_acquire);
+    const uint64_t compSeq = atomic_load_explicit(&q->_sched.compute_signal_seq, memory_order_acquire);
+    BOOL gfxPending = (gfxSeq > 0ull);
+    BOOL compPending = (compSeq > 0ull);
+    if (!gfxPending && !compPending) return YES;
+    if (!RDNA4R.coreDev.feats.timeline_semaphore) return NO;
+    if (gfxPending && vk->get_semaphore_counter_value && q->_sched.gfx_timeline != VK_NULL_HANDLE) {
+        uint64_t cur = 0ull;
+        if (vk->get_semaphore_counter_value(RDNA4R.dev, q->_sched.gfx_timeline, &cur) == VK_SUCCESS && cur >= gfxSeq) {
+            gfxPending = NO;
+        }
+    }
+    if (compPending && vk->get_semaphore_counter_value && q->_sched.compute_timeline != VK_NULL_HANDLE) {
+        uint64_t cur = 0ull;
+        if (vk->get_semaphore_counter_value(RDNA4R.dev, q->_sched.compute_timeline, &cur) == VK_SUCCESS && cur >= compSeq) {
+            compPending = NO;
+        }
+    }
+    if (!gfxPending && !compPending) return YES;
+    /* A single wait semaphore cannot serialize against both gfx and compute timelines simultaneously. */
+    if (gfxPending && compPending) return NO;
+    if (gfxPending) {
+        if (q->_sched.gfx_timeline == VK_NULL_HANDLE) return NO;
+        *waitSemOut = q->_sched.gfx_timeline;
+        *waitValOut = gfxSeq;
+        return YES;
+    }
+    if (q->_sched.compute_timeline == VK_NULL_HANDLE) return NO;
+    *waitSemOut = q->_sched.compute_timeline;
+    *waitValOut = compSeq;
+    return YES;
+}
+
+static int gm_sdma_transfer_chunk_cb(void *ctx,
+                                     VkBuffer src, uint64_t src_off,
+                                     VkBuffer dst, uint64_t dst_off,
+                                     uint64_t chunk_size,
+                                     uint64_t seg_index,
+                                     uint64_t seg_total) {
+    (void)seg_total;
+    GMSdmaTransferReqCtx *rc = (GMSdmaTransferReqCtx *)ctx;
+    if (!rc || !RDNA4R.ok || !RDNA4R.coreDev.ok ||
+        !RDNA4R.coreDev.async_transfer_on ||
+        RDNA4R.transferQ == VK_NULL_HANDLE ||
+        RDNA4R.transferQfi == RDNA4R.qfi ||
+        gm_vk_is_quarantined(&RDNA4R.coreDev)) {
+        return -EAGAIN;
+    }
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    if (!vk->create_command_pool || !vk->allocate_command_buffers ||
+        !vk->begin_command_buffer || !vk->end_command_buffer ||
+        !vk->cmd_copy_buffer || !vk->create_fence ||
+        !vk->wait_for_fences || !vk->reset_fences || !vk->queue_submit) {
+        return -EAGAIN;
+    }
+
+    pthread_mutex_lock(&g_sdmaXfer.mu);
+    if (g_sdmaXfer.dev != RDNA4R.dev || g_sdmaXfer.qfi != RDNA4R.transferQfi) {
+        g_sdmaXfer.dev = VK_NULL_HANDLE;
+        g_sdmaXfer.qfi = 0u;
+        g_sdmaXfer.pool = VK_NULL_HANDLE;
+        g_sdmaXfer.cmd = VK_NULL_HANDLE;
+        g_sdmaXfer.fence = VK_NULL_HANDLE;
+        g_sdmaXfer.failed = NO;
+    }
+    if (!g_sdmaXfer.failed && g_sdmaXfer.cmd == VK_NULL_HANDLE) {
+        VkCommandPoolCreateInfo pci = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+            .queueFamilyIndex = RDNA4R.transferQfi,
+        };
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        if (vk->create_command_pool(RDNA4R.dev, &pci, NULL, &pool) == VK_SUCCESS && pool != VK_NULL_HANDLE) {
+            VkCommandBufferAllocateInfo ai = {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                .commandPool = pool,
+                .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                .commandBufferCount = 1u,
+            };
+            VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+            if (vk->allocate_command_buffers(RDNA4R.dev, &ai, &cmd) == VK_SUCCESS && cmd != VK_NULL_HANDLE &&
+                vk->create_fence(RDNA4R.dev, &fci, NULL, &fence) == VK_SUCCESS && fence != VK_NULL_HANDLE) {
+                g_sdmaXfer.dev = RDNA4R.dev;
+                g_sdmaXfer.qfi = RDNA4R.transferQfi;
+                g_sdmaXfer.pool = pool;
+                g_sdmaXfer.cmd = cmd;
+                g_sdmaXfer.fence = fence;
+            } else {
+                if (fence != VK_NULL_HANDLE && vk->destroy_fence) vk->destroy_fence(RDNA4R.dev, fence, NULL);
+                if (cmd != VK_NULL_HANDLE && vk->free_command_buffers) vk->free_command_buffers(RDNA4R.dev, pool, 1u, &cmd);
+                if (vk->destroy_command_pool) vk->destroy_command_pool(RDNA4R.dev, pool, NULL);
+                g_sdmaXfer.failed = YES;
+            }
+        } else {
+            g_sdmaXfer.failed = YES;
+        }
+    }
+    if (g_sdmaXfer.failed || g_sdmaXfer.cmd == VK_NULL_HANDLE || g_sdmaXfer.fence == VK_NULL_HANDLE) {
+        pthread_mutex_unlock(&g_sdmaXfer.mu);
+        return -EAGAIN;
+    }
+
+    if (vk->reset_fences(RDNA4R.dev, 1u, &g_sdmaXfer.fence) != VK_SUCCESS) {
+        pthread_mutex_unlock(&g_sdmaXfer.mu);
+        return -EAGAIN;
+    }
+    if (vk->reset_command_buffer && vk->reset_command_buffer(g_sdmaXfer.cmd, 0u) != VK_SUCCESS) {
+        pthread_mutex_unlock(&g_sdmaXfer.mu);
+        return -EAGAIN;
+    }
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    if (vk->begin_command_buffer(g_sdmaXfer.cmd, &bi) != VK_SUCCESS) {
+        pthread_mutex_unlock(&g_sdmaXfer.mu);
+        return -EAGAIN;
+    }
+    VkBufferCopy region = {
+        .srcOffset = src_off,
+        .dstOffset = dst_off,
+        .size = chunk_size,
+    };
+    vk->cmd_copy_buffer(g_sdmaXfer.cmd, src, dst, 1u, &region);
+    if (vk->end_command_buffer(g_sdmaXfer.cmd) != VK_SUCCESS) {
+        pthread_mutex_unlock(&g_sdmaXfer.mu);
+        return -EAGAIN;
+    }
+
+    VkSemaphore waitSem = (seg_index == 0ull) ? rc->waitSem : VK_NULL_HANDLE;
+    uint64_t waitVal = (seg_index == 0ull) ? rc->waitVal : 0ull;
+    VkResult sr = gm_sdma_blit_submit_transfer(&RDNA4R.coreDev, g_sdmaXfer.cmd,
+                                               waitSem, waitVal,
+                                               VK_NULL_HANDLE, 0ull, g_sdmaXfer.fence);
+    if (sr != VK_SUCCESS) {
+        if (sr == VK_ERROR_DEVICE_LOST) {
+            rc->deviceLost = YES;
+            g_sdmaXfer.failed = YES;
+        }
+        pthread_mutex_unlock(&g_sdmaXfer.mu);
+        return -EIO;
+    }
+
+    /* Wait for transfer completion before returning so later encoders in this CB never race on dst. */
+    VkResult wr = vk->wait_for_fences(RDNA4R.dev, 1u, &g_sdmaXfer.fence, VK_TRUE, UINT64_C(10000000000));
+    if (wr != VK_SUCCESS) {
+        g_sdmaXfer.failed = YES;
+        if (wr == VK_ERROR_DEVICE_LOST) {
+            gm_vk_quarantine(&RDNA4R.coreDev, wr);
+            rc->deviceLost = YES;
+        }
+        pthread_mutex_unlock(&g_sdmaXfer.mu);
+        return -EIO;
+    }
+    pthread_mutex_unlock(&g_sdmaXfer.mu);
+    return 0;
+}
+
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)soff
               toBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)doff size:(NSUInteger)size {
     RDNA4Buffer *sb = [src isKindOfClass:RDNA4Buffer.class] ? (RDNA4Buffer *)src : nil;
@@ -1035,6 +1276,12 @@ static VkImageAspectFlags gm_blit_aspect(const RDNA4Fmt *f, MTLBlitOption option
         [_cb rdna4Fail:rdna4_err(63, @"read-only NoCopy blit copy destination rejected")];
         return;
     }
+    const BOOL cbClean = (_cb != nil &&
+                          _cb->_core.segment_work_mask == 0u &&
+                          !_blittedAny &&
+                          _cb->_retained.count == 0u &&
+                          _cb->_eventSegments.count == 0u &&
+                          _cb->_pendingEventWaits.count == 0u);
     [_cb rdna4Retain:sb];
     [_cb rdna4Retain:db];
     [sb rdna4NotePreEncodeWrite:NO optimalTex:NO];
@@ -1042,8 +1289,9 @@ static VkImageAspectFlags gm_blit_aspect(const RDNA4Fmt *f, MTLBlitOption option
     [_cb rdna4TouchManaged:sb];
     [_cb rdna4TouchManaged:db];
     _cb->_core.segment_work_mask &= ~GARNET_SEG_DIRTY_MANAGED_SYNC;
+    const BOOL envDisabled = gm_sdma_blit_env_disabled();
     const gm_sdma_blit_caps_t sdmaCaps = gm_sdma_blit_caps_from_device(
-        &RDNA4R.coreDev, RDNA4R.sdmaRingFlags, false);
+        &RDNA4R.coreDev, RDNA4R.sdmaRingFlags, envDisabled ? true : false);
     const gm_sdma_copy_req_t copyReq = {
         .src           = [sb vkBuffer],
         .src_off       = (uint64_t)soff,
@@ -1056,8 +1304,27 @@ static VkImageAspectFlags gm_blit_aspect(const RDNA4Fmt *f, MTLBlitOption option
         .src_host_only = (sb->_mem.hostImported && !sb->_mem.devLocal) ? true : false,
         .dst_host_only = (db->_mem.hostImported && !db->_mem.devLocal) ? true : false,
     };
+    /* Only offload onto transferQ when this CB has no prior encoded work and both buffers are
+     * Private (eliminating both intra-CB GPU races and pre-commit CPU visibility hazards). */
+    GMSdmaTransferReqCtx xferCtx = { .waitSem = VK_NULL_HANDLE, .waitVal = 0ull, .deviceLost = NO };
+    gm_sdma_async_chunk_fn asyncFn = NULL;
+    if (cbClean && !envDisabled &&
+        RDNA4R.ok && RDNA4R.coreDev.async_transfer_on &&
+        RDNA4R.transferQ != VK_NULL_HANDLE && RDNA4R.transferQfi != RDNA4R.qfi &&
+        [_cb->_q isKindOfClass:RDNA4CommandQueue.class] &&
+        sb->_sm == MTLStorageModePrivate && db->_sm == MTLStorageModePrivate &&
+        [sb rdna4VkOffset] == 0u && [db rdna4VkOffset] == 0u &&
+        !(sb->_hasManaged && [sb rdna4ManagedHasDirty]) &&
+        !(db->_hasManaged && [db rdna4ManagedHasDirty]) &&
+        gm_sdma_select_queue_wait(_cb->_q, &xferCtx.waitSem, &xferCtx.waitVal)) {
+        asyncFn = gm_sdma_transfer_chunk_cb;
+    }
     (void)gm_sdma_blit_record_copy(&RDNA4R.coreDev, &_cb->_core, _vkCmd,
-                                   &sdmaCaps, &copyReq, NULL, NULL, NULL, NULL);
+                                   &sdmaCaps, &copyReq, asyncFn,
+                                   asyncFn ? &xferCtx : NULL, NULL, NULL);
+    if (xferCtx.deviceLost) {
+        [_cb rdna4Fail:rdna4_err(52, @"SDMA transfer queue device lost")];
+    }
     _blittedAny = YES;
 }
 
