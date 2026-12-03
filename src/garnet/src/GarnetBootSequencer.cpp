@@ -6,6 +6,7 @@
 //
 #include "GarnetBootSequencer.hpp"
 #include "GarnetAccelLink.hpp"
+#include "GarnetDisplayNub.hpp"
 #include "GarnetDriver.hpp"
 #include "amd/garnet_boot_default_pure.h"
 #include "amd/native_disp.h"
@@ -291,7 +292,7 @@ garnetboot::Pre read_precheck(GarnetDriver *d) {
     p.s1bOk     = (s1b.gate == rdna4native::kGateOn) && s1b.ran && s1b.positivePass && !s1b.stopped;
     p.hung      = amdgpu::n1c_hung();
     p.auxOn     = garnetboot::on_unless_zero(ap, av);
-    p.dispNub   = false;
+    p.dispNub   = GarnetDisplayNub::anyPublished();
     p.m6        = rdna4dcn::dualDisplayLatchedOn();
     return p;
 }
@@ -410,8 +411,8 @@ void boot_thread_main(void *arg, wait_result_t) {
     finish_hold(d, finalState, finalReason);
     disarm_cap();
 
-    // After primary DP + AGDC + GarnetAccel arm cleanly and the boot hold is released,
-    // trigger bounded non-blocking automatic HDMI secondary bringup (inert unless garnet-dual-display=1).
+    // After primary display + AGDC + GarnetAccel arm cleanly and the boot hold is released,
+    // trigger bounded non-blocking automatic secondary display bringup (inert unless garnet-dual-display=1).
     if (d && finalState == garnetboot::State::Armed &&
         __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) == 0u) {
         rdna4dcn::autoBringupSecondary(d);

@@ -86,6 +86,7 @@ CORE_CPP_SRCS := \
 	src/GarnetDriverDiag.cpp \
 	src/GarnetBootSequencer.cpp \
 	src/GarnetDisplayGate.cpp \
+	src/GarnetDisplayNub.cpp \
 	src/GarnetAccelLink.cpp \
 	src/GarnetUserClient.cpp \
 	src/GarnetNativeClient.cpp \
@@ -116,6 +117,7 @@ DCN_CPP_SRCS := \
 	src/dcn/dcn_dmub_telemetry.cpp \
 	src/dcn/dcn_multihead.cpp \
 	src/dcn/dcn_hdmi_modeset.cpp \
+	src/dcn/dcn_secondary_plane.cpp \
 	src/dcn/dcn41_hdmi_auto.cpp \
 	src/dcn/dcn_audio.cpp \
 	src/dcn/dcn_vrr.cpp \

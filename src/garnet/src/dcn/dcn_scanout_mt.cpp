@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
 
+#include "dcn_scanout_mt.h"
 #include "dcn_internal.hpp"
 #include "dcn41_fams2_pure.h"
 #include "dcn41_regs.h"
@@ -447,33 +448,28 @@ struct VblCache {
 	uint32_t valid;
 };
 
-VblCache gVbl {};
+struct VblCacheTable {
+	VblCache pipes[DCN41_NUM_PIPES];
+	uint32_t primaryOtg;
+	uint32_t primaryValid;
+};
+
+VblCacheTable gVbl {};
 constexpr uint64_t kVblCacheNs = 250ULL * 1000000ULL;
 
-bool vbl_refresh(uint64_t nowNs) {
-	gVbl.valid = 0u;
-	struct dcn41_dev *hw = &gLr.d;
-	int activePipe = -1;
-	uint32_t actW = 0u;
-	uint32_t actH = 0u;
-	for (uint32_t idx = 0u; idx < DCN41_NUM_PIPES; ++idx) {
-		bool enabled = false;
-		uint32_t w = 0u;
-		uint32_t h = 0u;
-		if (dcn41_otg_get_active_size(hw, idx, &enabled, &w, &h) != DCN41_OK) {
-			return false;
-		}
-		if (enabled) {
-			activePipe = static_cast<int>(idx);
-			actW = w;
-			actH = h;
-			break;
-		}
-	}
-	if (activePipe < 0) {
+bool vbl_refresh_otg(uint32_t pipeIdx, uint64_t nowNs, uint64_t fallbackPixClkHz) {
+	if (pipeIdx >= DCN41_NUM_PIPES) {
 		return false;
 	}
-	const uint32_t pipeIdx = static_cast<uint32_t>(activePipe);
+	VblCache &slot = gVbl.pipes[pipeIdx];
+	slot.valid = 0u;
+	struct dcn41_dev *hw = &gLr.d;
+	bool enabled = false;
+	uint32_t actW = 0u;
+	uint32_t actH = 0u;
+	if (dcn41_otg_get_active_size(hw, pipeIdx, &enabled, &actW, &actH) != DCN41_OK || !enabled) {
+		return false;
+	}
 	uint32_t hTotM1 = 0u;
 	uint32_t vTotM1 = 0u;
 	if (dcn41_otg_get_totals(hw, pipeIdx, &hTotM1, &vTotM1) != DCN41_OK) {
@@ -484,11 +480,15 @@ bool vbl_refresh(uint64_t nowNs) {
 
 	uint64_t pixClkHz = 0ULL;
 	if (!rdna4lr_dp_clock(&gLr, pipeIdx, &pixClkHz)) {
-		uint32_t ha = 0u, va = 0u, ht = 0u, vt = 0u, hf = 0u, hs = 0u, vf = 0u, vs = 0u;
-		uint64_t liveClk = 0ULL;
-		if (rdna4lr_live(&gLr, &ha, &va, &ht, &vt, &hf, &hs, &vf, &vs, &liveClk) != 0u &&
-		    ht == hTotal && vt == vTotal) {
-			pixClkHz = liveClk;
+		if (fallbackPixClkHz != 0ULL) {
+			pixClkHz = fallbackPixClkHz;
+		} else {
+			uint32_t ha = 0u, va = 0u, ht = 0u, vt = 0u, hf = 0u, hs = 0u, vf = 0u, vs = 0u;
+			uint64_t liveClk = 0ULL;
+			if (rdna4lr_live(&gLr, &ha, &va, &ht, &vt, &hf, &hs, &vf, &vs, &liveClk) != 0u &&
+			    ht == hTotal && vt == vTotal) {
+				pixClkHz = liveClk;
+			}
 		}
 	}
 	if (!rdna4lr_raster_matches(&gLr, pipeIdx, actW, actH, hTotal, vTotal)) {
@@ -498,12 +498,68 @@ bool vbl_refresh(uint64_t nowNs) {
 	if (period == 0ULL) {
 		return false;
 	}
-	gVbl.otg = pipeIdx;
-	gVbl.hTot = hTotal;
-	gVbl.vTot = vTotal;
-	gVbl.periodNs = period;
-	gVbl.atNs = nowNs;
-	gVbl.valid = 1u;
+	slot.otg = pipeIdx;
+	slot.hTot = hTotal;
+	slot.vTot = vTotal;
+	slot.periodNs = period;
+	slot.atNs = nowNs;
+	slot.valid = 1u;
+	return true;
+}
+
+bool vbl_refresh(uint64_t nowNs) {
+	gVbl.primaryValid = 0u;
+	struct dcn41_dev *hw = &gLr.d;
+	for (uint32_t idx = 0u; idx < DCN41_NUM_PIPES; ++idx) {
+		bool enabled = false;
+		uint32_t w = 0u;
+		uint32_t h = 0u;
+		if (dcn41_otg_get_active_size(hw, idx, &enabled, &w, &h) != DCN41_OK) {
+			return false;
+		}
+		if (enabled) {
+			if (!vbl_refresh_otg(idx, nowNs, 0ULL)) {
+				return false;
+			}
+			gVbl.primaryOtg = idx;
+			gVbl.primaryValid = 1u;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool vbl_sample_otg_internal(uint32_t pipeIdx,
+                             uint64_t fallbackPixClkHz,
+                             uint64_t *periodNs,
+                             uint64_t *delayNs,
+                             uint64_t *nowAbs) {
+	if (pipeIdx >= DCN41_NUM_PIPES || !periodNs || !delayNs || !nowAbs || gLr.state != RDNA4LR_READY) {
+		return false;
+	}
+	VblCache &slot = gVbl.pipes[pipeIdx];
+	const uint64_t curNs = now_ns();
+	const bool stale = !slot.valid || (curNs < slot.atNs) || ((curNs - slot.atNs) > kVblCacheNs);
+	if (stale && !vbl_refresh_otg(pipeIdx, curNs, fallbackPixClkHz)) {
+		return false;
+	}
+
+	uint32_t vbs = 0u;
+	uint32_t vbe = 0u;
+	uint32_t hPos = 0u;
+	uint32_t vPos = 0u;
+	const uint64_t sampleAbs = mach_absolute_time();
+	if (dcn41_otg_get_scanoutpos(&gLr.d, slot.otg, &vbs, &vbe, &hPos, &vPos) != DCN41_OK) {
+		return false;
+	}
+	uint64_t computedDelay = 0ULL;
+	if (!rdna4disp::vbl_delay_ns(vPos, hPos, vbs, slot.hTot, slot.vTot, slot.periodNs, &computedDelay)) {
+		slot.valid = 0u;
+		return false;
+	}
+	*periodNs = slot.periodNs;
+	*delayNs = computedDelay;
+	*nowAbs = sampleAbs;
 	return true;
 }
 }  // namespace
@@ -513,28 +569,31 @@ bool vblSample(uint64_t *periodNs, uint64_t *delayNs, uint64_t *nowAbs) {
 		return false;
 	}
 	const uint64_t curNs = now_ns();
-	const bool stale = !gVbl.valid || (curNs < gVbl.atNs) || ((curNs - gVbl.atNs) > kVblCacheNs);
-	if (stale && !vbl_refresh(curNs)) {
+	const bool priStale = !gVbl.primaryValid || gVbl.primaryOtg >= DCN41_NUM_PIPES ||
+	                      !gVbl.pipes[gVbl.primaryOtg].valid ||
+	                      (curNs < gVbl.pipes[gVbl.primaryOtg].atNs) ||
+	                      ((curNs - gVbl.pipes[gVbl.primaryOtg].atNs) > kVblCacheNs);
+	if (priStale && !vbl_refresh(curNs)) {
 		return false;
 	}
+	return vbl_sample_otg_internal(gVbl.primaryOtg, 0ULL, periodNs, delayNs, nowAbs);
+}
 
-	uint32_t vbs = 0u;
-	uint32_t vbe = 0u;
-	uint32_t hPos = 0u;
-	uint32_t vPos = 0u;
-	const uint64_t sampleAbs = mach_absolute_time();
-	if (dcn41_otg_get_scanoutpos(&gLr.d, gVbl.otg, &vbs, &vbe, &hPos, &vPos) != DCN41_OK) {
-		return false;
+bool vblSampleForOtg(uint32_t otg,
+                     uint64_t fallbackPixClkHz,
+                     uint64_t *periodNs,
+                     uint64_t *delayNs,
+                     uint64_t *nowAbs) {
+	return vbl_sample_otg_internal(otg, fallbackPixClkHz, periodNs, delayNs, nowAbs);
+}
+
+void vblInvalidateOtg(uint32_t otg) {
+	if (otg < DCN41_NUM_PIPES) {
+		gVbl.pipes[otg].valid = 0u;
+		if (gVbl.primaryValid && gVbl.primaryOtg == otg) {
+			gVbl.primaryValid = 0u;
+		}
 	}
-	uint64_t computedDelay = 0ULL;
-	if (!rdna4disp::vbl_delay_ns(vPos, hPos, vbs, gVbl.hTot, gVbl.vTot, gVbl.periodNs, &computedDelay)) {
-		gVbl.valid = 0u;
-		return false;
-	}
-	*periodNs = gVbl.periodNs;
-	*delayNs = computedDelay;
-	*nowAbs = sampleAbs;
-	return true;
 }
 
 void scanEscape(const char *reason) {

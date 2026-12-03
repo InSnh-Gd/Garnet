@@ -13,8 +13,10 @@
 #include "native_s1c.h"
 #include "amdgpu_log.h"
 #include "../GarnetAccelLink.hpp"
+#include "../GarnetDisplayNub.hpp"
 #include "../GarnetDriverInternal.hpp"
 #include "../dcn/dcn.hpp"
+#include "../dcn/dcn_scanout_mt.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -38,6 +40,9 @@ struct State {
     volatile uint32_t factBits;
     uint64_t          pipes[rdna4disp::kMaxPipes];
     volatile uint32_t nPipes;
+    uint64_t          mapPipe[rdna4disp::kMaxPipes];
+    uint32_t          mapDispIdx[rdna4disp::kMaxPipes];
+    volatile uint32_t mapCount;
     volatile uint32_t adoptBusy, adopted, armed, capsDone, shortcutOff;
     IOService        *accel;
     uint64_t          adoptedPipe;
@@ -93,7 +98,30 @@ void standin_init_vt() {
     __atomic_store_n(&gStandInVt[0], reinterpret_cast<void *>(&standin_stub), __ATOMIC_RELEASE);
 }
 
+uint32_t disp_index_for_pipe(uint64_t pipe) {
+    if (pipe == 0ull) return 0u;
+    uint32_t n = __atomic_load_n(&gD.mapCount, __ATOMIC_ACQUIRE);
+    if (n > rdna4disp::kMaxPipes) n = rdna4disp::kMaxPipes;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (__atomic_load_n(&gD.mapPipe[i], __ATOMIC_ACQUIRE) == pipe) {
+            return __atomic_load_n(&gD.mapDispIdx[i], __ATOMIC_ACQUIRE);
+        }
+    }
+    return 0u;
+}
+
+void commit_pipe_map(const rdna4disp::PipeFbMap &m) {
+    const uint32_t n = m.count > rdna4disp::kMaxPipes ? rdna4disp::kMaxPipes : m.count;
+    __atomic_store_n(&gD.mapCount, 0u, __ATOMIC_RELEASE);
+    for (uint32_t i = 0u; i < rdna4disp::kMaxPipes; ++i) {
+        __atomic_store_n(&gD.mapDispIdx[i], (i < n) ? m.e[i].dispIndex : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gD.mapPipe[i], (i < n) ? m.e[i].pipe : 0ull, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&gD.mapCount, n, __ATOMIC_RELEASE);
+}
+
 struct KernelEnv {
+    rdna4disp::PipeFbMap probedMap {};
     template <class T>
     bool rdT(uint64_t a, T *o) {
         if (!rdna4disp::kptr_ok(a)) return false;
@@ -170,11 +198,22 @@ struct KernelEnv {
         return false;
     }
 
-    bool vbl_sample(rdna4disp::VblSample *s) {
+    bool vbl_sample(uint64_t pipe, rdna4disp::VblSample *s) {
         uint64_t perSec = 0ull;
         nanoseconds_to_absolutetime(1000000000ull, &perSec);
         if (perSec == 0ull || perSec > 0xffffffffull) return false;
-        if (!rdna4dcn::vblSample(&s->periodNs, &s->delayNs, &s->nowAbs)) return false;
+        const uint32_t dispIdx = disp_index_for_pipe(pipe);
+        bool ok = false;
+        if (dispIdx == 0u) {
+            ok = rdna4dcn::vblSample(&s->periodNs, &s->delayNs, &s->nowAbs);
+        } else {
+            uint32_t otg = 0u;
+            uint64_t pixHz = 0ull;
+            if (GarnetDisplayNub::timingForIndex(dispIdx, &otg, &pixHz)) {
+                ok = rdna4dcn::vblSampleForOtg(otg, pixHz, &s->periodNs, &s->delayNs, &s->nowAbs);
+            }
+        }
+        if (!ok) return false;
         s->numer = 1000000000u;
         s->denom = static_cast<uint32_t>(perSec);
         return true;
@@ -198,7 +237,9 @@ struct KernelEnv {
         }
     }
 
-    bool scan_active() { return rdna4dcn::scanActive(); }
+    bool scan_active(uint64_t pipe) {
+        return disp_index_for_pipe(pipe) == 0u ? rdna4dcn::scanActive() : false;
+    }
     void note_scan_owned_submit() { __atomic_add_fetch(&gD.submitScanSkipped, 1ull, __ATOMIC_RELAXED); }
 
     void note_null_pipe() {
@@ -215,14 +256,21 @@ struct KernelEnv {
         __atomic_store_n(&gD.adopted, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gD.capsDone, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gD.nPipes, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gD.mapCount, 0u, __ATOMIC_RELEASE);
         for (uint32_t i = 0u; i < rdna4disp::kMaxPipes; ++i) {
             __atomic_store_n(&gD.pipes[i], 0ull, __ATOMIC_RELEASE);
+            __atomic_store_n(&gD.mapPipe[i], 0ull, __ATOMIC_RELEASE);
+            __atomic_store_n(&gD.mapDispIdx[i], 0u, __ATOMIC_RELEASE);
         }
         gD.adoptedPipe = 0ull;
     }
 
     // -- perform --
-    bool console(rdna4disp::ConsoleInfo *c) {
+    bool console(uint64_t pipe, rdna4disp::ConsoleInfo *c) {
+        const uint32_t dispIdx = disp_index_for_pipe(pipe);
+        if (dispIdx != 0u) {
+            return GarnetDisplayNub::activeRegionForIndex(dispIdx, &c->width, &c->height, &c->stride, &c->bytes);
+        }
         uint64_t off = 0ull, len = 0ull;
         uint32_t w = 0u, h = 0u, row = 0u;
         if (!rdna4_console_region(&off, &len, &w, &h, &row)) return false;
@@ -254,7 +302,11 @@ struct KernelEnv {
                static_cast<IOByteCount>(len);
     }
 
-    bool console_write(uint64_t off, const uint8_t *src, uint64_t len) {
+    bool console_write(uint64_t pipe, uint64_t off, const uint8_t *src, uint64_t len) {
+        const uint32_t dispIdx = disp_index_for_pipe(pipe);
+        if (dispIdx != 0u) {
+            return GarnetDisplayNub::writeRegion(dispIdx, off, src, static_cast<size_t>(len));
+        }
         return rdna4_console_write(off, src, static_cast<size_t>(len));
     }
 
@@ -411,6 +463,7 @@ struct KernelEnv {
 
     rdna4disp::PipeProbe probe_pipe() {
         rdna4disp::PipeProbe p {};
+        probedMap = rdna4disp::PipeFbMap {};
         if (!find_accel()) return p;
         const uint64_t acc = accel_addr();
         const uint64_t pci = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(garnet_driver_pci()));
@@ -425,28 +478,113 @@ struct KernelEnv {
         }
         p.dmReadable = true;
         if (!rd32(dm + rdna4disp::kDmCount, &p.count)) p.count = 0u;
+        const uint32_t pubSec = GarnetDisplayNub::publishedCount();
+        p.maxPipes = (1u + pubSec > rdna4disp::kMaxPipes) ? rdna4disp::kMaxPipes : (1u + pubSec);
+        if (p.count == 0u) return p;
 
-        uint64_t pipe0 = 0ull;
-        if (p.count >= 1u && rd64(dm + rdna4disp::kDmPipes, &pipe0) && pipe0 == 0ull) {
-            p.nullPipe = true;
+        struct KnownFb {
+            IOService *svc;
+            uint64_t   addr;
+            uint32_t   dispIdx;
+            uint32_t   otg;
+            bool       owned;
+        } known[1u + GARNET_DISP_INDEX_MAX] {};
+        uint32_t nKnown = 0u;
+
+        if (IOService *pri = find_fb()) {
+            known[nKnown++] = KnownFb {
+                pri,
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pri)),
+                0u,
+                0u,
+                rdna4_display_is_primary(pri),
+            };
         }
-        if (p.count >= 1u && rd64(dm + rdna4disp::kDmPipes, &pipe0) && rdna4disp::kptr_ok(pipe0)) {
-            p.havePipe  = true;
-            p.classOurs = class_is(pipe0, "GarnetDisplayPipe");
-            p.traced    = known_pipe(pipe0);
-            uint64_t a = 0ull, d = 0ull, f = 0ull;
-            const bool ok = rd64(pipe0 + rdna4disp::kPipeAccel, &a) &&
-                            rd64(pipe0 + rdna4disp::kPipeDm, &d) &&
-                            rd64(pipe0 + rdna4disp::kPipeFb, &f);
-            IOService *fb = find_fb();
-            if (fb) {
-                p.fbOurs = rdna4_display_is_primary(fb);
-                p.backFb = ok && f == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fb));
-                fb->release();
+        for (uint32_t idx = 1u; idx <= GARNET_DISP_INDEX_MAX; ++idx) {
+            if (IOService *sec = GarnetDisplayNub::framebufferOf(idx)) {
+                uint32_t otg = 0u;
+                (void)GarnetDisplayNub::timingForIndex(idx, &otg, nullptr);
+                known[nKnown++] = KnownFb {
+                    sec,
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sec)),
+                    idx,
+                    otg,
+                    true,
+                };
             }
-            p.backAccel = ok && a == acc;
-            p.backDm    = ok && d == dm;
         }
+
+        const uint32_t inspect = (p.count > rdna4disp::kMaxPipes) ? rdna4disp::kMaxPipes : p.count;
+        bool allHave = true, allClass = true, allTraced = true;
+        bool allAcc = true, allDm = true, allFb = true, allOwned = true;
+
+        for (uint32_t i = 0u; i < inspect; ++i) {
+            uint64_t pipePtr = 0ull;
+            if (!rd64(dm + rdna4disp::kDmPipes + static_cast<uint64_t>(i) * 8ull, &pipePtr)) {
+                allHave = false;
+                continue;
+            }
+            if (pipePtr == 0ull) {
+                p.nullPipe = true;
+                allHave = false;
+                continue;
+            }
+            if (!rdna4disp::kptr_ok(pipePtr)) {
+                allHave = false;
+                continue;
+            }
+            const bool cOurs = class_is(pipePtr, "GarnetDisplayPipe");
+            const bool tr = known_pipe(pipePtr);
+            uint64_t a = 0ull, d = 0ull, f = 0ull;
+            const bool linksOk = rd64(pipePtr + rdna4disp::kPipeAccel, &a) &&
+                                 rd64(pipePtr + rdna4disp::kPipeDm, &d) &&
+                                 rd64(pipePtr + rdna4disp::kPipeFb, &f);
+            const bool bAcc = linksOk && a == acc;
+            const bool bDm = linksOk && d == dm;
+
+            bool bFb = false;
+            bool fOwned = false;
+            uint32_t dispIdx = 0u;
+            uint32_t otg = 0u;
+            if (linksOk && f != 0ull) {
+                if (rdna4disp::pipe_map_has_fb(probedMap, f)) {
+                    p.dupFb = true;
+                }
+                for (uint32_t k = 0u; k < nKnown; ++k) {
+                    if (known[k].addr == f) {
+                        bFb = true;
+                        fOwned = known[k].owned;
+                        dispIdx = known[k].dispIdx;
+                        otg = known[k].otg;
+                        break;
+                    }
+                }
+            }
+
+            allClass  = allClass  && cOurs;
+            allTraced = allTraced && tr;
+            allAcc    = allAcc    && bAcc;
+            allDm     = allDm     && bDm;
+            allFb     = allFb     && bFb;
+            allOwned  = allOwned  && fOwned;
+
+            if (cOurs && tr && bAcc && bDm && bFb && fOwned &&
+                rdna4disp::pipe_map_insert(probedMap, pipePtr, f, dispIdx, otg)) {
+                ++p.verifiedCount;
+            }
+        }
+
+        for (uint32_t k = 0u; k < nKnown; ++k) {
+            if (known[k].svc) known[k].svc->release();
+        }
+
+        p.havePipe  = allHave;
+        p.classOurs = allHave && allClass;
+        p.traced    = allHave && allTraced;
+        p.backAccel = allHave && allAcc;
+        p.backDm    = allHave && allDm;
+        p.backFb    = allHave && allFb;
+        p.fbOurs    = allHave && allOwned;
         return p;
     }
 
@@ -472,7 +610,8 @@ struct KernelEnv {
         return ok;
     }
 
-    void record_adopted(const rdna4disp::PipeProbe &) {
+    void record_adopted(const rdna4disp::PipeProbe &p) {
+        commit_pipe_map(probedMap);
         uint64_t dm = 0ull, pipe0 = 0ull;
         if (rd64(accel_addr() + rdna4disp::kAccelDm, &dm) &&
             rd64(dm + rdna4disp::kDmPipes, &pipe0)) {
@@ -480,7 +619,8 @@ struct KernelEnv {
         }
         if (!gD.scratch) gD.scratch = static_cast<uint8_t *>(IOMalloc(rdna4disp::kScratchBytes));
         __atomic_store_n(&gD.adopted, 1u, __ATOMIC_RELEASE);
-        DLOG("pipe adopt: recorded pipe=%#llx caps=1 scratch=%s",
+        DLOG("pipe adopt: recorded pipes=%u (mapped=%u) pipe0=%#llx caps=1 scratch=%s",
+             p.count, probedMap.count,
              (unsigned long long)gD.adoptedPipe, gD.scratch ? "ok" : "none");
     }
 
@@ -719,6 +859,12 @@ void rdna4disp_reload_open(void) {
 bool rdna4disp_arm(bool enable) {
     KernelEnv env;
     return rdna4disp::arm_flow(env, enable ? 1ull : 0ull) == rdna4disp::kOk;
+}
+
+bool rdna4disp_refresh_pipes(void) {
+    if (!rdna4disp_latched_on() || !rdna4disp_pipe_adopted()) return false;
+    KernelEnv env;
+    return rdna4disp::refresh_pipes_flow(env) == rdna4disp::kOk;
 }
 
 bool rdna4disp_pipe_adopted(void) {

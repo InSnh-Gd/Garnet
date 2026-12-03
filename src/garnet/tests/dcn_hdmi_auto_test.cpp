@@ -727,6 +727,321 @@ void test_dpms_hpd_s3_state_machine_and_isolation() {
 	}
 }
 
+struct MockSecDpHw {
+	static constexpr uint32_t kSegBases[5] = {
+		0x00000012u, 0x000000c0u, 0x000034c0u, 0x00009000u, 0x02403c00u
+	};
+	std::unordered_map<uint64_t, uint32_t> regs;
+	uint8_t dpcdMem[0x700] {};
+	uint32_t auxInst = 2u;
+	uint32_t hpdInst = 2u;
+	uint32_t digInst = 2u;
+	uint8_t cmdBuf[32] {};
+	uint32_t cmdPos = 0u;
+	uint8_t replyBuf[32] {};
+	uint32_t replyLen = 0u;
+	uint32_t replyPos = 0u;
+	uint32_t deniedWrites = 0u;
+	uint32_t phyEnableCalls = 0u;
+	uint32_t phyDisableCalls = 0u;
+	bool failUnblank = false;
+
+	static uint64_t key(uint32_t seg, uint32_t off) {
+		return (static_cast<uint64_t>(seg) << 32) | off;
+	}
+	static bool allowed(uint32_t seg, uint32_t off) {
+		if (seg >= 5u) return false;
+		const uint32_t absDw = kSegBases[seg] + off;
+		for (uint32_t i = 0u; i < DCN41_HARD_DENY_COUNT; ++i)
+			if (absDw >= dcn41_hard_deny[i].abs_lo && absDw <= dcn41_hard_deny[i].abs_hi) return false;
+		for (uint32_t i = 0u; i < DCN41_DENY_BLOCK_COUNT; ++i)
+			if (absDw >= dcn41_deny_blocks[i].abs_lo && absDw <= dcn41_deny_blocks[i].abs_hi) return false;
+		for (uint32_t i = 0u; i < DCN41_ALLOW_RANGE_COUNT; ++i)
+			if (absDw >= dcn41_allow_ranges[i].abs_lo && absDw <= dcn41_allow_ranges[i].abs_hi) return true;
+		return false;
+	}
+	void init(uint32_t aux, uint32_t hpd, uint32_t dig) {
+		regs.clear();
+		std::memset(dpcdMem, 0, sizeof(dpcdMem));
+		auxInst = aux;
+		hpdInst = hpd;
+		digInst = dig;
+		cmdPos = replyLen = replyPos = 0u;
+		deniedWrites = phyEnableCalls = phyDisableCalls = 0u;
+		dpcdMem[0x202] = 0x77u; // lane 0+1 CR+EQ+SYM
+		dpcdMem[0x203] = 0x77u; // lane 2+3 CR+EQ+SYM
+		dpcdMem[0x204] = 0x01u; // INTERLANE_ALIGN_DONE
+		regs[key(2u, rdna4aux::kHpdStatus0 + hpdInst * rdna4aux::kHpdStride)] = 0x12u;
+		regs[key(2u, rdna4aux::auxReg(auxInst, rdna4aux::kAuxRegControl))] = 1u | (hpdInst << 20);
+		regs[key(2u, rdna4aux::auxReg(auxInst, rdna4aux::kAuxRegArb))] = 0u;
+		regs[key(2u, rdna4aux::auxReg(auxInst, rdna4aux::kAuxRegSwCntl))] = 0u;
+		regs[key(2u, rdna4aux::auxReg(auxInst, rdna4aux::kAuxRegSwStat))] = 0u;
+	}
+	uint32_t rd(uint32_t seg, uint32_t off) {
+		if (seg == 2u && off == rdna4aux::auxReg(auxInst, rdna4aux::kAuxRegSwData)) {
+			const uint8_t b = (replyPos < replyLen) ? replyBuf[replyPos++] : 0u;
+			return static_cast<uint32_t>(b) << 8;
+		}
+		auto it = regs.find(key(seg, off));
+		return (it != regs.end()) ? it->second : 0u;
+	}
+	bool wr(uint32_t seg, uint32_t off, uint32_t val) {
+		if (!allowed(seg, off)) {
+			++deniedWrites;
+			return false;
+		}
+		if (seg == 2u && off == rdna4aux::auxReg(auxInst, rdna4aux::kAuxRegArb)) {
+			uint32_t next = val & ~0xcu;
+			if ((val & 0x10000u) != 0u) next |= 0x4u;
+			regs[key(seg, off)] = next;
+			return true;
+		}
+		if (seg == 2u && off == rdna4aux::auxReg(auxInst, rdna4aux::kAuxRegIntAck)) {
+			if ((val & 2u) != 0u) {
+				regs[key(2u, rdna4aux::auxReg(auxInst, rdna4aux::kAuxRegSwStat))] = 0u;
+			}
+			return true;
+		}
+		if (seg == 2u && off == rdna4aux::auxReg(auxInst, rdna4aux::kAuxRegSwData)) {
+			if ((val & 1u) != 0u) {
+				if ((val & 0x80000000u) != 0u) replyPos = 0u;
+			} else {
+				if ((val & 0x80000000u) != 0u) cmdPos = 0u;
+				if (cmdPos < sizeof(cmdBuf)) cmdBuf[cmdPos++] = static_cast<uint8_t>((val >> 8) & 0xFFu);
+			}
+			return true;
+		}
+		if (seg == 2u && off == rdna4aux::auxReg(auxInst, rdna4aux::kAuxRegSwCntl)) {
+			if ((val & 1u) != 0u && cmdPos >= 4u) {
+				const uint8_t act = static_cast<uint8_t>(cmdBuf[0] & 0xF0u);
+				const uint32_t addr = (static_cast<uint32_t>(cmdBuf[0] & 0x0Fu) << 16) |
+				                      (static_cast<uint32_t>(cmdBuf[1]) << 8) | cmdBuf[2];
+				const uint32_t len = static_cast<uint32_t>(cmdBuf[3]) + 1u;
+				replyBuf[0] = 0u; // ACK
+				replyLen = 1u;
+				if ((act & 0x10u) != 0u) { // read (0x90)
+					for (uint32_t i = 0u; i < len && (addr + i) < sizeof(dpcdMem); ++i) {
+						replyBuf[1u + i] = dpcdMem[addr + i];
+					}
+					replyLen = 1u + len;
+				} else { // write (0x80)
+					for (uint32_t i = 0u; i < len && (4u + i) < cmdPos && (addr + i) < sizeof(dpcdMem); ++i) {
+						dpcdMem[addr + i] = cmdBuf[4u + i];
+					}
+				}
+				replyPos = 0u;
+				regs[key(2u, rdna4aux::auxReg(auxInst, rdna4aux::kAuxRegSwStat))] =
+				    1u | ((replyLen & 0x1Fu) << 24);
+			}
+			regs[key(seg, off)] = val & ~1u;
+			return true;
+		}
+		if (seg == 2u && off == rdna4modeset::kSeg2Dp0VidStreamCntl + digInst * rdna4modeset::kSeg2DigStride) {
+			uint32_t next = val & ~(1u << 16);
+			if ((val & 1u) != 0u && !failUnblank) next |= (1u << 16);
+			regs[key(seg, off)] = next;
+			return true;
+		}
+		if (seg == 2u && off == rdna4modeset::kSeg2Dig0FifoCtrl0 + digInst * rdna4modeset::kSeg2DigStride) {
+			uint32_t next = val & ~(1u << 20);
+			if ((val & 2u) != 0u) next |= (1u << 20);
+			regs[key(seg, off)] = next;
+			return true;
+		}
+		regs[key(seg, off)] = val;
+		return true;
+	}
+	rdna4modeset::Hw makeHw() {
+		rdna4modeset::Hw hw {};
+		hw.cookie = this;
+		hw.rdSeg = [](void *c, uint32_t seg, uint32_t off) -> uint32_t {
+			return static_cast<MockSecDpHw *>(c)->rd(seg, off);
+		};
+		hw.wrSeg = [](void *c, uint32_t seg, uint32_t off, uint32_t val) -> bool {
+			return static_cast<MockSecDpHw *>(c)->wr(seg, off, val);
+		};
+		hw.phyControl = [](void *c, uint32_t action, uint8_t, uint8_t, uint8_t, uint8_t) -> bool {
+			auto *m = static_cast<MockSecDpHw *>(c);
+			if (action == 1u) ++m->phyEnableCalls;
+			else if (action == 2u) ++m->phyDisableCalls;
+			return true;
+		};
+		hw.nowUs = [](void *) -> uint64_t { return 1000ULL; };
+		hw.delayUs = [](void *, uint32_t) {};
+		hw.auxIo = rdna4aux::Io {
+			this,
+			[](void *c, uint32_t off) -> uint32_t { return static_cast<MockSecDpHw *>(c)->rd(2u, off); },
+			[](void *c, uint32_t off, uint32_t val) -> bool { return static_cast<MockSecDpHw *>(c)->wr(2u, off, val); },
+			[](void *) -> uint64_t { return 1000ULL; },
+			[](void *, uint32_t) {},
+		};
+		return hw;
+	}
+};
+
+void test_atombios_routing_dp_and_frl_budget() {
+	using namespace rdna4hdmiauto;
+
+	// 1. Navi 48 2xDP (13500 Mbps) + 2xHDMI (12000 Mbps) AtomBIOS topology.
+	{
+		rdna4atom::DisplayTopology topo {};
+		topo.valid = true;
+		topo.hasGpioLut = true;
+		topo.count = 4u;
+		topo.dpCount = 2u;
+		topo.hdmiCount = 2u;
+		topo.connectors[0].kind = rdna4atom::ConnectorKind::DisplayPort;
+		topo.connectors[0].dig = 0u; topo.connectors[0].phy = 0u;
+		topo.connectors[0].ddcLine = 0u; topo.connectors[0].hpdIndex = 0u;
+		topo.connectors[0].maxLinkRateMbps = 13500u;
+
+		topo.connectors[1].kind = rdna4atom::ConnectorKind::Hdmi;
+		topo.connectors[1].dig = 1u; topo.connectors[1].phy = 1u;
+		topo.connectors[1].ddcLine = 1u; topo.connectors[1].hpdIndex = 1u;
+		topo.connectors[1].maxLinkRateMbps = 12000u;
+
+		topo.connectors[2].kind = rdna4atom::ConnectorKind::DisplayPort;
+		topo.connectors[2].dig = 2u; topo.connectors[2].phy = 2u;
+		topo.connectors[2].ddcLine = 2u; topo.connectors[2].hpdIndex = 2u;
+		topo.connectors[2].maxLinkRateMbps = 13500u;
+
+		topo.connectors[3].kind = rdna4atom::ConnectorKind::Hdmi;
+		topo.connectors[3].dig = 3u; topo.connectors[3].phy = 3u;
+		topo.connectors[3].ddcLine = 3u; topo.connectors[3].hpdIndex = 3u;
+		topo.connectors[3].maxLinkRateMbps = 12000u;
+
+		SecondaryRoute routes[rdna4det::kNumPipes] {};
+		const uint32_t n = build_secondary_routes_from_topology(&topo, 0u, 0u, 0u, 0u, routes);
+		expect(n == 3u, "Navi 48 2xDP+2xHDMI topology yields 3 secondary routes");
+		expect(routes[0].fromAtomBios && !routes[0].isDp && routes[0].dig == 1u && routes[0].otg == 1u &&
+		       routes[0].ddcLine == 1u && routes[0].hpd == 1u && routes[0].maxLinkRateMbps == 12000u,
+		       "route[0] maps HDMI DIG1/DDC1/HPD1 -> OTG1");
+		expect(routes[1].fromAtomBios && routes[1].isDp && routes[1].dig == 2u && routes[1].otg == 2u &&
+		       routes[1].auxLine == 2u && routes[1].hpd == 2u && routes[1].maxLinkRateMbps == 13500u,
+		       "route[1] maps secondary DP DIG2/AUX2/HPD2 -> OTG2");
+		expect(routes[2].fromAtomBios && !routes[2].isDp && routes[2].dig == 3u && routes[2].otg == 3u &&
+		       routes[2].ddcLine == 3u && routes[2].hpd == 3u && routes[2].maxLinkRateMbps == 12000u,
+		       "route[2] maps HDMI DIG3/DDC3/HPD3 -> OTG3");
+
+		const auto dpOut = active_output_for_route(routes[1], false);
+		expect(dpOut.found && dpOut.isDp && dpOut.auxValid && dpOut.aux == 2u &&
+		       dpOut.digMode == rdna4dpms::kDigModeDp,
+		       "active_output_for_route populates DP AUX fields for secondary DP");
+	}
+
+	// 2. Navi 44 1xDP + 2xHDMI with non-identity DDC/HPD/PHY remapping.
+	{
+		rdna4atom::DisplayTopology topo {};
+		topo.valid = true;
+		topo.hasGpioLut = true;
+		topo.count = 3u;
+		topo.dpCount = 1u;
+		topo.hdmiCount = 2u;
+		topo.connectors[0].kind = rdna4atom::ConnectorKind::DisplayPort;
+		topo.connectors[0].dig = 0u; topo.connectors[0].phy = 0u;
+		topo.connectors[0].ddcLine = 2u; topo.connectors[0].hpdIndex = 0u;
+
+		topo.connectors[1].kind = rdna4atom::ConnectorKind::Hdmi;
+		topo.connectors[1].dig = 2u; topo.connectors[1].phy = 2u;
+		topo.connectors[1].ddcLine = 0u; topo.connectors[1].hpdIndex = 3u;
+
+		topo.connectors[2].kind = rdna4atom::ConnectorKind::Hdmi;
+		topo.connectors[2].dig = 1u; topo.connectors[2].phy = 1u;
+		topo.connectors[2].ddcLine = 3u; topo.connectors[2].hpdIndex = 1u;
+
+		SecondaryRoute routes[rdna4det::kNumPipes] {};
+		const uint32_t n = build_secondary_routes_from_topology(&topo, 0u, 0u, 0u, 0u, routes);
+		expect(n == 2u, "Navi 44 1xDP+2xHDMI yields 2 secondary HDMI routes");
+		expect(routes[0].dig == 2u && routes[0].ddcLine == 0u && routes[0].hpd == 3u && routes[0].fromAtomBios,
+		       "non-identity HDMI routing DIG2 -> DDC0/HPD3 preserved");
+		expect(routes[1].dig == 1u && routes[1].ddcLine == 3u && routes[1].hpd == 1u && routes[1].fromAtomBios,
+		       "non-identity HDMI routing DIG1 -> DDC3/HPD1 preserved");
+	}
+
+	// 3. Fallback when AtomBIOS topology is absent or invalid.
+	{
+		SecondaryRoute routes[rdna4det::kNumPipes] {};
+		const uint32_t n = build_secondary_routes_from_topology(nullptr, 0u, 0u, 0u, 0u, routes);
+		expect(n == 3u && !routes[0].fromAtomBios && !routes[0].isDp,
+		       "null AtomBIOS topology falls back cleanly to conservative probe");
+	}
+
+	// 4. Single HDMI FRL encoder budget (max_num_hdmi_frl_outputs = 1).
+	{
+		rdna4atom::FrlEncoderBudget b1 {};
+		expect(allow_secondary_hdmi_frl(b1, /*primaryIsHdmiFrl=*/false, 0u, 1u, /*frlOptIn=*/true),
+		       "first HDMI output acquires sole FRL encoder when primary is DP");
+		expect(!allow_secondary_hdmi_frl(b1, /*primaryIsHdmiFrl=*/false, 0u, 3u, /*frlOptIn=*/true),
+		       "second simultaneous HDMI output cannot claim a second FRL encoder");
+
+		rdna4atom::FrlEncoderBudget b2 {};
+		expect(!allow_secondary_hdmi_frl(b2, /*primaryIsHdmiFrl=*/true, 1u, 3u, /*frlOptIn=*/true),
+		       "secondary HDMI drops to TMDS when primary already holds the sole FRL encoder");
+
+		rdna4atom::FrlEncoderBudget b3 {};
+		expect(!allow_secondary_hdmi_frl(b3, /*primaryIsHdmiFrl=*/false, 0u, 1u, /*frlOptIn=*/false),
+		       "secondary HDMI stays TMDS when FRL opt-in is off");
+	}
+
+	// 5. Secondary DP mode negotiation + board maxLinkRateMbps cap.
+	{
+		uint8_t edid[256] {};
+		initBaseEdid(edid, 0u);
+		// 2560x1440@60 (241.5 MHz)
+		writeDtd(edid + 54u, 24150u, 2560u, 160u, 1440u, 41u, 48u, 32u, 3u, 5u, true, false);
+		// 1920x1080@60 (148.5 MHz)
+		writeDtd(edid + 72u, 14850u, 1920u, 280u, 1080u, 45u, 88u, 44u, 4u, 5u, true, true);
+		fixChecksum(edid);
+
+		rdna4aux::DpcdCaps dpcd {};
+		dpcd.valid = true;
+		dpcd.dpcdRev = 0x14u;
+		dpcd.maxLinkRate = 0x1eu; // HBR3
+		dpcd.maxLaneCount = 4u;
+		dpcd.enhancedFraming = true;
+		dpcd.tps3Supported = true;
+		dpcd.tps4Supported = true;
+
+		const auto m1 = probe_and_select_dp_mode(edid, 128u, dpcd, 13500u);
+		expect(m1.ok && m1.isDp && m1.timing.width == 2560u && m1.timing.height == 1440u &&
+		       m1.bpc == 8u && !m1.dscEnabled && m1.dpLinkRate == 0x0au && m1.dpLanes == 4u,
+		       "secondary DP negotiates 1440p60 8bpc SDR at minimum sufficient HBR1 4-lane rate");
+
+		// Cap to RBR (1620 Mbps) via AtomBIOS maxLinkRateMbps -> 1440p60 doesn't fit RBR 4-lane, selects 1080p60.
+		const auto m2 = probe_and_select_dp_mode(edid, 128u, dpcd, 1620u);
+		expect(m2.ok && m2.isDp && m2.timing.width == 1920u && m2.timing.height == 1080u &&
+		       m2.dpLinkRate == 0x06u,
+		       "AtomBIOS maxLinkRateMbps cap downgrades secondary DP mode cleanly to RBR 1080p60");
+
+		// 6. Cold-start secondary DP link bringup on mock hardware with allowlist enforcement.
+		MockSecDpHw mock;
+		mock.init(/*aux=*/2u, /*hpd=*/2u, /*dig=*/2u);
+		const rdna4modeset::Hw hw = mock.makeHw();
+
+		SecondaryRoute dpSec {};
+		dpSec.otg = 2u; dpSec.dig = 2u; dpSec.link = 2u; dpSec.pll = 2u;
+		dpSec.hpd = 2u; dpSec.ddcLine = 2u; dpSec.isDp = true; dpSec.auxLine = 2u;
+		dpSec.fromAtomBios = true;
+
+		uint8_t trainedRate = 0u;
+		const bool dpOk = bringup_secondary_dp_link(hw, dpSec, dpcd, m1, 100000000u, &trainedRate);
+		expect(dpOk && trainedRate == 0x0au && mock.deniedWrites == 0u && mock.phyEnableCalls >= 1u,
+		       "secondary DP cold-start bringup trains link, programs OTG/DTO/MSA, and stays 100% allowlisted");
+		expect((mock.regs[MockSecDpHw::key(1u, rdna4modeset::kSeg1Otg0PixRateCntl + 2u * 4u)] & 0x1090u) == 0x1090u,
+		       "secondary DP enables DP_DTO pixel clock mode on OTG2");
+		expect((mock.regs[MockSecDpHw::key(2u, rdna4modeset::kSeg2Otg0Control + 2u * rdna4modeset::kSeg2OtgStride)] & 1u) == 1u,
+		       "secondary DP starts OTG2 MASTER_EN");
+
+		// Failure path: stream unblank timeout cleans up PHY and stops OTG2.
+		mock.failUnblank = true;
+		const uint32_t disBefore = mock.phyDisableCalls;
+		const bool dpFail = bringup_secondary_dp_link(hw, dpSec, dpcd, m1, 100000000u, &trainedRate);
+		expect(!dpFail && mock.phyDisableCalls > disBefore &&
+		       (mock.regs[MockSecDpHw::key(2u, rdna4modeset::kSeg2Otg0Control + 2u * rdna4modeset::kSeg2OtgStride)] & 1u) == 0u,
+		       "secondary DP unblank failure fails closed by disabling PHY and stopping OTG2");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -735,6 +1050,7 @@ int main() {
 	test_route_isolation_and_dmub_builders();
 	test_dynamic_crb_det_arbitration();
 	test_dpms_hpd_s3_state_machine_and_isolation();
+	test_atombios_routing_dp_and_frl_budget();
 	std::printf("dcn_hdmi_auto_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

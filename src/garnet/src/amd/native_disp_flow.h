@@ -362,9 +362,9 @@ inline void mdc_teardown(E &e) {
 }
 
 template <class E>
-inline uint32_t submit_prepare(E &e, uint64_t txn) {
+inline uint32_t submit_prepare(E &e, uint64_t pipe, uint64_t txn) {
     if (!e.armed()) return kMdSkipDisarmed;
-    if (e.scan_active()) {
+    if (e.scan_active(pipe)) {
         e.note_scan_owned_submit();
         return kMdSkipScanOwned;
     }
@@ -404,12 +404,12 @@ struct SourceLog {
     uint8_t  elemW;
 };
 
-// ---- BAR0 console present copy (performTransaction, slot 277) --------------
+// ---- BAR0 console/secondary present copy (performTransaction, slot 277) ----
 template <class E>
-inline uint32_t perform_inner(E &e, uint64_t txn, uint64_t *bytesOut) {
+inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytesOut) {
     *bytesOut = 0ull;
     if (!e.armed()) return kPfDisarmed;
-    if (e.scan_active()) return kPfScanOwned;
+    if (e.scan_active(pipe)) return kPfScanOwned;
     uint64_t surf = 0ull, res = 0ull;
     const uint32_t lr = plane0_locate(e, txn, &surf, &res);
     if (lr != 0u) return lr;
@@ -439,7 +439,7 @@ inline uint32_t perform_inner(E &e, uint64_t txn, uint64_t *bytesOut) {
     if (!geometry_agrees(s.sw, s.sh, s.sbpr, s.rw, s.rh, s.rbpr)) return kPfMismatch;
 
     ConsoleInfo c {};
-    if (!e.console(&c)) return kPfNoConsole;
+    if (!e.console(pipe, &c)) return kPfNoConsole;
     const BoundsIn b { s.sw, s.sh, s.sbpr, s.smLen, c.width, c.height, c.stride, c.bytes };
     const uint32_t bv = bounds_check(b);
     if (bv != kBOk) return perf_reason_from_bounds(bv);
@@ -472,7 +472,7 @@ inline uint32_t perform_inner(E &e, uint64_t txn, uint64_t *bytesOut) {
                 reason = kPfSrcRead;
                 break;
             }
-            if (!e.console_write(y * c.stride, buf, row)) {
+            if (!e.console_write(pipe, y * c.stride, buf, row)) {
                 reason = kPfDstWrite;
                 break;
             }
@@ -494,14 +494,14 @@ struct VblSample {
 };
 
 template <class E>
-inline uint32_t vbl_stamp_flow(E &e, uint64_t txn, uint32_t performReason) {
+inline uint32_t vbl_stamp_flow(E &e, uint64_t pipe, uint64_t txn, uint32_t performReason) {
     if (!e.vbl_on()) return kVblOff;
     if (performReason == kPfDisarmed) return kVblDisarmed;
     if (!kptr_ok(txn)) return kVblBadTxn;
     if (!e.class_derives(txn, kTxnClass)) return kVblNotTxn;
     if (e.hung()) return kVblHung;
     VblSample s {};
-    if (!e.vbl_sample(&s)) return kVblNoTiming;
+    if (!e.vbl_sample(pipe, &s)) return kVblNoTiming;
     const VblPlan p = vbl_plan(s.nowAbs, s.delayNs, s.periodNs, s.numer, s.denom);
     if (!p.ok) return kVblBadMath;
     if (!e.wr64(txn + kTxnVblTime, p.t) || !e.wr64(txn + kTxnVblNext, p.next)) {
@@ -512,11 +512,11 @@ inline uint32_t vbl_stamp_flow(E &e, uint64_t txn, uint32_t performReason) {
 }
 
 template <class E>
-inline uint32_t perform_flow(E &e, uint64_t txn) {
+inline uint32_t perform_flow(E &e, uint64_t pipe, uint64_t txn) {
     const uint64_t t0 = e.now_ns();
     uint64_t bytes = 0ull;
-    const uint32_t r = perform_inner(e, txn, &bytes);
-    const uint32_t v = vbl_stamp_flow(e, txn, r);
+    const uint32_t r = perform_inner(e, pipe, txn, &bytes);
+    const uint32_t v = vbl_stamp_flow(e, pipe, txn, r);
     if (v != kVblWrote) {
         e.note_vbl(v, VblPlan{}, 0ull, 0ull);
     }
@@ -583,7 +583,7 @@ inline int hook_dispatch(E &e, uint32_t cls, uint32_t slot, uint64_t self,
     case 277u: // performTransaction
         if (nargs != 1u || !e.known_pipe(self)) return 0;
         guard_on_perform(e.guard());
-        (void)perform_flow(e, args[0]);
+        (void)perform_flow(e, self, args[0]);
         *ret = 0ull; // Always retire the transaction ring slot cleanly.
         return 1;
     case 278u: // isTransactionComplete
@@ -597,7 +597,7 @@ inline int hook_dispatch(E &e, uint32_t cls, uint32_t slot, uint64_t self,
         const bool known = kptr_ok(args[0]) && e.rd32(args[0] + kTxnStatus, &st);
         *ret = submit_result(known, st);
         if (*ret == kWillPerform) {
-            (void)submit_prepare(e, args[0]);
+            (void)submit_prepare(e, self, args[0]);
         }
         return 1;
     }
@@ -630,6 +630,24 @@ inline uint32_t adopt_flow(E &e) {
     if (!e.latch_on()) return kOff;
     if (!e.adopt_begin()) return kBusy;
     const uint32_t st = adopt_inner(e);
+    if (st == kNullPipe) e.note_null_pipe();
+    e.adopt_end(st);
+    return st;
+}
+
+template <class E>
+inline uint32_t refresh_pipes_flow(E &e) {
+    if (!e.latch_on()) return kOff;
+    if (!e.adopt_begin()) return kBusy;
+    uint32_t st = kNoAccel;
+    do {
+        if (!e.find_accel()) { st = kNoAccel; break; }
+        if (!e.accel_layout_ok()) { st = kAccelLayout; break; }
+        if (!e.request_probe()) { st = kProbeFailed; break; }
+        const PipeProbe after = e.probe_pipe();
+        st = pipe_verdict(after);
+        if (st == kOk) e.record_adopted(after);
+    } while (false);
     if (st == kNullPipe) e.note_null_pipe();
     e.adopt_end(st);
     return st;

@@ -233,23 +233,87 @@ static_assert(garnetmetal::kCfgStores[6].off == garnetmetal::kOffF4 &&
               (garnetmetal::kCfgStores[6].value & 0xffffffffull) == 8ull,
               "accel_layout_ok +0x28 constant matches populate_config");
 
-// ---- Display pipe adoption & arming decisions ------------------------------
-struct PipeProbe {
-    bool     accelOk    { false };
-    bool     dmReadable { false };
-    uint32_t count      { 0u };
-    bool     havePipe   { false };
-    bool     nullPipe   { false };
-    bool     classOurs  { false };
-    bool     traced     { false };
-    bool     backAccel  { false };
-    bool     backDm     { false };
-    bool     backFb     { false };
-    bool     fbOurs     { false };
+// ---- Pipe table and display-pipe adoption & arming decisions ---------------
+constexpr uint32_t kMaxPipes = 8u;
+
+inline int pipe_table_find(const uint64_t *t, uint32_t n, uint64_t p) {
+    for (uint32_t i = 0u; i < n && i < kMaxPipes; ++i) {
+        if (t[i] == p && p != 0ull) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+struct PipeFbEntry {
+    uint64_t pipe      { 0ull };
+    uint64_t fb        { 0ull };
+    uint32_t dispIndex { 0u }; // 0 = primary boot/console FB, 1..4 = secondary GarnetDisplayNub FB
+    uint32_t otg       { 0u };
 };
 
+struct PipeFbMap {
+    PipeFbEntry e[kMaxPipes] {};
+    uint32_t    count { 0u };
+};
+
+inline int pipe_map_find(const PipeFbMap &m, uint64_t pipe) {
+    if (pipe == 0ull) return -1;
+    const uint32_t n = m.count > kMaxPipes ? kMaxPipes : m.count;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (m.e[i].pipe == pipe) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+inline bool pipe_map_has_fb(const PipeFbMap &m, uint64_t fb) {
+    if (fb == 0ull) return false;
+    const uint32_t n = m.count > kMaxPipes ? kMaxPipes : m.count;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (m.e[i].fb == fb) return true;
+    }
+    return false;
+}
+
+inline bool pipe_map_insert(PipeFbMap &m, uint64_t pipe, uint64_t fb,
+                            uint32_t dispIndex, uint32_t otg) {
+    if (pipe == 0ull || fb == 0ull || m.count >= kMaxPipes) return false;
+    if (pipe_map_find(m, pipe) >= 0 || pipe_map_has_fb(m, fb)) return false;
+    m.e[m.count] = PipeFbEntry { pipe, fb, dispIndex, otg };
+    ++m.count;
+    return true;
+}
+
+inline uint32_t pipe_map_disp_index(const PipeFbMap &m, uint64_t pipe) {
+    const int idx = pipe_map_find(m, pipe);
+    return idx >= 0 ? m.e[idx].dispIndex : 0u;
+}
+
+struct PipeProbe {
+    bool     accelOk       { false };
+    bool     dmReadable    { false };
+    uint32_t count         { 0u };
+    bool     havePipe      { false };
+    bool     nullPipe      { false };
+    bool     classOurs     { false };
+    bool     traced        { false };
+    bool     backAccel     { false };
+    bool     backDm        { false };
+    bool     backFb        { false };
+    bool     fbOurs        { false };
+    uint32_t maxPipes      { 1u };
+    uint32_t verifiedCount { 0u };
+    bool     dupFb         { false };
+};
+
+constexpr bool pipe_count_ok(const PipeProbe &p) {
+    return p.count >= 1u &&
+           p.count <= (p.maxPipes >= 1u ? p.maxPipes : 1u) &&
+           p.count <= kMaxPipes &&
+           !p.dupFb &&
+           (p.count == 1u || p.verifiedCount == p.count);
+}
+
 constexpr bool pipe_ok(const PipeProbe &p) {
-    return p.accelOk && p.dmReadable && p.count == 1u && p.havePipe && !p.nullPipe &&
+    return p.accelOk && p.dmReadable && pipe_count_ok(p) && p.havePipe && !p.nullPipe &&
            p.classOurs && p.traced && p.backAccel && p.backDm && p.backFb && p.fbOurs;
 }
 
@@ -260,7 +324,7 @@ constexpr uint32_t pipe_verdict(const PipeProbe &p) {
          : p.nullPipe                          ? kNullPipe
          : !p.havePipe                         ? kNoPipe
          : (!p.classOurs || !p.traced)         ? kPipeNotOurs
-         : (p.count != 1u || !p.backAccel ||
+         : (!pipe_count_ok(p) || !p.backAccel ||
             !p.backDm || !p.backFb || !p.fbOurs) ? kPipeMismatch
          : kOk;
 }
@@ -655,16 +719,7 @@ inline uint32_t standin_check(const uint8_t *o) {
     return 0u;
 }
 
-// ---- Pipe table and timing stats -------------------------------------------
-constexpr uint32_t kMaxPipes = 8u;
-
-inline int pipe_table_find(const uint64_t *t, uint32_t n, uint64_t p) {
-    for (uint32_t i = 0u; i < n && i < kMaxPipes; ++i) {
-        if (t[i] == p && p != 0ull) return static_cast<int>(i);
-    }
-    return -1;
-}
-
+// ---- Timing stats ----------------------------------------------------------
 struct Dur {
     uint64_t n, sum, min, max;
 };

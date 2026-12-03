@@ -29,6 +29,8 @@ TESTS += $(BUILD)/garnet_irq_wait_test
 TESTS += $(BUILD)/dcn41_vbl_irq_test
 TESTS += $(BUILD)/dcn41_dpms_test
 TESTS += $(BUILD)/dcn_hdmi_auto_test
+TESTS += $(BUILD)/dcn_secondary_plane_test
+TESTS += $(BUILD)/binding_rom_test
 TESTS += $(BUILD)/dcn_odm_mst_test
 TESTS += $(BUILD)/dcn_hdmi_modeset_test
 TESTS += $(BUILD)/garnet_s3_pm_test
@@ -476,8 +478,14 @@ $(BUILD)/s3_baco_test: s3_baco_test.cpp $(SRC)/amd/garnet_s3_driver_pure.h $(SRC
 $(BUILD)/cold_post_test: cold_post_test.cpp $(SRC)/amd/cold_post.cpp $(SRC)/amd/cold_post.h $(SRC)/amd/cold_post_pure.h $(SRC)/amd/atom_exec.cpp $(SRC)/amd/atom_exec.h $(SRC)/amd/vbios_rom.cpp $(SRC)/amd/vbios_rom.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(filter %.cpp,$^) -o $@
 
-$(BUILD)/dcn_hdmi_auto_test: dcn_hdmi_auto_test.cpp $(SRC)/dcn/dcn41_hdmi_auto_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_dpms_pure.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
+$(BUILD)/dcn_hdmi_auto_test: dcn_hdmi_auto_test.cpp $(SRC)/dcn/dcn41_hdmi_auto_pure.h $(SRC)/dcn/dcn41_atom_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_dpms_pure.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) dcn_hdmi_auto_test.cpp -o $@
+
+$(BUILD)/dcn_secondary_plane_test: dcn_secondary_plane_test.cpp $(SRC)/dcn/dcn_secondary_plane_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_hazard_pure.h $(SRC)/dcn/dcn41_modeset.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) dcn_secondary_plane_test.cpp -o $@
+
+$(BUILD)/binding_rom_test: $(SRC)/dcn/tests/binding_rom_test.cpp $(SRC)/dcn/dcn41_atom_pure.h $(SRC)/dcn/dp_binding.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn $(CXXFLAGS) $(SRC)/dcn/tests/binding_rom_test.cpp -o $@
 
 $(BUILD)/dcn_odm_mst_test: dcn_odm_mst_test.cpp $(SRC)/dcn/dcn_odm_mst_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_mall_pure.h $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/amd/amdgpu_asic.cpp $(SRC)/amd/amdgpu_asic.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) dcn_odm_mst_test.cpp $(SRC)/amd/amdgpu_asic.cpp -o $@

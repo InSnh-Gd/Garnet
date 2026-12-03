@@ -97,8 +97,11 @@ struct MockEnv {
     uint64_t dmAddr     = 0xFFFFFF8000110000ull;
     uint64_t emAddr     = 0xFFFFFF8000120000ull;
     uint64_t pipeAddr   = 0xFFFFFF8000130000ull;
+    uint64_t pipe2Addr  = 0xFFFFFF8000138000ull;
     uint64_t fbAddr     = 0xFFFFFF8000140000ull;
+    uint64_t fb2Addr    = 0xFFFFFF8000148000ull;
     uint64_t txnAddr    = 0xFFFFFF8000150000ull;
+    uint64_t txn2Addr   = 0xFFFFFF8000154000ull;
     uint64_t planesAddr = 0xFFFFFF8000158000ull;
     uint64_t surfAddr   = 0xFFFFFF8000160000ull;
     uint64_t resAddr    = 0xFFFFFF8000170000ull;
@@ -109,11 +112,20 @@ struct MockEnv {
 
     uint64_t pipes[kMaxPipes] {};
     uint32_t nPipes = 0u;
-    uint8_t standinBuf[kObjSize] {};
+    PipeFbMap pipeMap {};
+    PipeFbMap probedMap {};
+    bool secondaryPublished = false;
+    bool probeInstallsSecondPipe = false;
+    bool probeDupFb = false;
+    uint64_t vblPeriodNs2 = 8333333ull; // 120 Hz secondary pipe
+    uint64_t vblDelayNs2 = 500000ull;
+    uint8_t standinBuf[kMaxPipes][kObjSize] {};
     uint8_t scratchBuf[kScratchBytes] {};
     uint8_t consoleBuf[64 * 8 * 4] {};
+    uint8_t secBuf[64 * 8 * 4] {};
     uint32_t consoleW = 64u, consoleH = 8u, consoleStride = 64u * 4u;
     uint64_t consoleWrites = 0ull;
+    uint64_t secWrites = 0ull;
 
     CrashGuard guardSt {};
     ReloadWin reloadSt {};
@@ -146,8 +158,11 @@ struct MockEnv {
         mem.alloc(dmAddr,     0x200u);
         mem.alloc(emAddr,     kEmSize);
         mem.alloc(pipeAddr,   kPipeSize);
+        mem.alloc(pipe2Addr,  kPipeSize);
         mem.alloc(fbAddr,     0x100u);
+        mem.alloc(fb2Addr,    0x100u);
         mem.alloc(txnAddr,    kTxnSize);
+        mem.alloc(txn2Addr,   kTxnSize);
         mem.alloc(planesAddr, 0x100u);
         mem.alloc(surfAddr,   0x400u);
         mem.alloc(resAddr,    0x200u);
@@ -169,6 +184,9 @@ struct MockEnv {
         mem.wr<uint32_t>(txnAddr + kTxnStatus, 0u);
         mem.wr<uint64_t>(txnAddr + kTxnDirty, kDirtyPlane0);
         mem.wr<uint64_t>(txnAddr + kTxnPlanes, planesAddr);
+        mem.wr<uint32_t>(txn2Addr + kTxnStatus, 0u);
+        mem.wr<uint64_t>(txn2Addr + kTxnDirty, kDirtyPlane0);
+        mem.wr<uint64_t>(txn2Addr + kTxnPlanes, planesAddr);
         mem.wr<uint64_t>(planesAddr + kPlaneSurf, surfAddr);
         mem.wr<uint64_t>(planesAddr + kPlaneRes, resAddr);
 
@@ -194,9 +212,11 @@ struct MockEnv {
         mem.wr<uint64_t>(smAddr + kSmLen, sizeof(consoleBuf));
         mem.wr<uint64_t>(smAddr + kSmMd, mdAddr);
 
-        classNames[txnAddr]  = kTxnClass;
-        classNames[pipeAddr] = "GarnetDisplayPipe";
-        classNames[emAddr]   = "GarnetEventMachine";
+        classNames[txnAddr]   = kTxnClass;
+        classNames[txn2Addr]  = kTxnClass;
+        classNames[pipeAddr]  = "GarnetDisplayPipe";
+        classNames[pipe2Addr] = "GarnetDisplayPipe";
+        classNames[emAddr]    = "GarnetEventMachine";
 
         uint8_t *src = mem.locate(srcAddr, sizeof(consoleBuf));
         for (size_t i = 0u; i < sizeof(consoleBuf); ++i) {
@@ -240,11 +260,12 @@ struct MockEnv {
         return class_is(obj, name);
     }
 
-    bool vbl_sample(VblSample *s) {
+    bool vbl_sample(uint64_t pipe, VblSample *s) {
         if (!vblSampleOk || !s) return false;
+        const uint32_t dispIdx = pipe_map_disp_index(pipeMap, pipe);
         s->nowAbs   = nowAbs;
-        s->periodNs = vblPeriodNs;
-        s->delayNs  = vblDelayNs;
+        s->periodNs = (dispIdx == 0u) ? vblPeriodNs : vblPeriodNs2;
+        s->delayNs  = (dispIdx == 0u) ? vblDelayNs  : vblDelayNs2;
         s->numer    = 1u;
         s->denom    = 1u;
         return true;
@@ -254,7 +275,9 @@ struct MockEnv {
         if (reason == kVblWrote) vblWroteCount++;
     }
 
-    bool scan_active() { return scanOwned; }
+    bool scan_active(uint64_t pipe) {
+        return pipe_map_disp_index(pipeMap, pipe) == 0u ? scanOwned : false;
+    }
     void note_scan_owned_submit() { scanSkippedSubmits++; }
     void note_null_pipe() { nullPipeNotes++; }
     void note_withdraw(bool) {}
@@ -264,11 +287,13 @@ struct MockEnv {
         adopted = false;
         capsPublished = false;
         nPipes = 0u;
+        pipeMap = PipeFbMap {};
         for (uint32_t i = 0u; i < kMaxPipes; ++i) pipes[i] = 0ull;
         forgotPipes++;
     }
 
-    bool console(ConsoleInfo *c) {
+    bool console(uint64_t pipe, ConsoleInfo *c) {
+        (void)pipe;
         c->width  = consoleW;
         c->height = consoleH;
         c->stride = consoleStride;
@@ -293,7 +318,13 @@ struct MockEnv {
         return true;
     }
 
-    bool console_write(uint64_t off, const uint8_t *src, uint64_t n) {
+    bool console_write(uint64_t pipe, uint64_t off, const uint8_t *src, uint64_t n) {
+        if (pipe_map_disp_index(pipeMap, pipe) != 0u) {
+            if (off + n > sizeof(secBuf)) return false;
+            std::memcpy(secBuf + off, src, static_cast<size_t>(n));
+            secWrites++;
+            return true;
+        }
         if (off + n > sizeof(consoleBuf)) return false;
         std::memcpy(consoleBuf + off, src, static_cast<size_t>(n));
         consoleWrites++;
@@ -314,7 +345,8 @@ struct MockEnv {
     void note_md(uint32_t, uint64_t, uint64_t) {}
 
     uint8_t *standin(uint64_t pipe) {
-        return known_pipe(pipe) ? standinBuf : nullptr;
+        const int idx = pipe_table_find(pipes, nPipes, pipe);
+        return idx >= 0 ? standinBuf[idx] : nullptr;
     }
 
     void note_init_fb(uint64_t, uint64_t) {}
@@ -341,23 +373,68 @@ struct MockEnv {
 
     PipeProbe probe_pipe() {
         PipeProbe p {};
+        probedMap = PipeFbMap {};
         p.accelOk = hasAccel;
-        uint64_t dm = 0ull, pipe0 = 0ull, backAcc = 0ull, backDm = 0ull, backFb = 0ull;
+        uint64_t dm = 0ull;
         if (!rd64(accelAddr + kAccelDm, &dm) || !kptr_ok(dm)) return p;
         p.dmReadable = rd32(dm + kDmCount, &p.count);
+        p.maxPipes = secondaryPublished ? 2u : 1u;
         if (!p.dmReadable || p.count == 0u) return p;
-        if (!rd64(dm + kDmPipes, &pipe0)) return p;
-        if (pipe0 == 0ull) {
-            p.nullPipe = true;
-            return p;
+
+        bool allHave = true, allClass = true, allTraced = true;
+        bool allAcc = true, allDm = true, allFb = true;
+        const uint32_t inspect = (p.count > kMaxPipes) ? kMaxPipes : p.count;
+        for (uint32_t i = 0u; i < inspect; ++i) {
+            uint64_t pp = 0ull, backAcc = 0ull, backDm = 0ull, backFb = 0ull;
+            if (!rd64(dm + kDmPipes + static_cast<uint64_t>(i) * 8ull, &pp)) {
+                allHave = false;
+                continue;
+            }
+            if (pp == 0ull) {
+                p.nullPipe = true;
+                allHave = false;
+                continue;
+            }
+            if (!kptr_ok(pp)) {
+                allHave = false;
+                continue;
+            }
+            const bool cOk = class_is(pp, "GarnetDisplayPipe");
+            const bool trOk = known_pipe(pp);
+            const bool linksOk = rd64(pp + kPipeAccel, &backAcc) &&
+                                 rd64(pp + kPipeDm, &backDm) &&
+                                 rd64(pp + kPipeFb, &backFb);
+            const bool aOk = linksOk && backAcc == accelAddr;
+            const bool dOk = linksOk && backDm == dm;
+            uint32_t dispIdx = 0u;
+            bool fOk = false;
+            if (linksOk && backFb != 0ull) {
+                if (pipe_map_has_fb(probedMap, backFb)) p.dupFb = true;
+                if (backFb == fbAddr) {
+                    fOk = true;
+                    dispIdx = 0u;
+                } else if (secondaryPublished && backFb == fb2Addr) {
+                    fOk = true;
+                    dispIdx = 1u;
+                }
+            }
+            allClass  = allClass  && cOk;
+            allTraced = allTraced && trOk;
+            allAcc    = allAcc    && aOk;
+            allDm     = allDm     && dOk;
+            allFb     = allFb     && fOk;
+            if (cOk && trOk && aOk && dOk && fOk &&
+                pipe_map_insert(probedMap, pp, backFb, dispIdx, dispIdx)) {
+                ++p.verifiedCount;
+            }
         }
-        p.havePipe  = kptr_ok(pipe0);
-        p.classOurs = p.havePipe && class_is(pipe0, "GarnetDisplayPipe");
-        p.traced    = p.havePipe && known_pipe(pipe0);
-        p.backAccel = p.havePipe && rd64(pipe0 + kPipeAccel, &backAcc) && backAcc == accelAddr;
-        p.backDm    = p.havePipe && rd64(pipe0 + kPipeDm, &backDm) && backDm == dm;
-        p.backFb    = p.havePipe && rd64(pipe0 + kPipeFb, &backFb) && backFb == fbAddr;
-        p.fbOurs    = p.backFb;
+        p.havePipe  = allHave;
+        p.classOurs = allHave && allClass;
+        p.traced    = allHave && allTraced;
+        p.backAccel = allHave && allAcc;
+        p.backDm    = allHave && allDm;
+        p.backFb    = allHave && allFb;
+        p.fbOurs    = allHave && allFb;
         return p;
     }
 
@@ -379,6 +456,15 @@ struct MockEnv {
             mem.wr<uint64_t>(pipeAddr + kPipeAccel, accelAddr);
             mem.wr<uint64_t>(pipeAddr + kPipeDm, dmAddr);
             mem.wr<uint64_t>(pipeAddr + kPipeFb, fbAddr);
+            if (probeInstallsSecondPipe) {
+                pipes[1] = pipe2Addr;
+                nPipes = 2u;
+                mem.wr<uint32_t>(dmAddr + kDmCount, 2u);
+                mem.wr<uint64_t>(dmAddr + kDmPipes + 8ull, pipe2Addr);
+                mem.wr<uint64_t>(pipe2Addr + kPipeAccel, accelAddr);
+                mem.wr<uint64_t>(pipe2Addr + kPipeDm, dmAddr);
+                mem.wr<uint64_t>(pipe2Addr + kPipeFb, probeDupFb ? fbAddr : fb2Addr);
+            }
         }
         return true;
     }
@@ -390,7 +476,10 @@ struct MockEnv {
         return true;
     }
 
-    void record_adopted(const PipeProbe &) { adopted = true; }
+    void record_adopted(const PipeProbe &) {
+        pipeMap = probedMap;
+        adopted = true;
+    }
 
     bool arm_write(uint8_t v) {
         if (!wr8(accelAddr + kAccelPipeGate, v)) return false;
@@ -478,11 +567,11 @@ void test_adopt_arm_and_hooks(Suite &s) {
     const uint64_t args267[2] = { 0ull, env.resAddr };
     const int h267 = hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 267u, env.pipeAddr, args267, 2u, &ret);
     uint8_t activeByte = 0u;
-    s.check(h267 == 1 && ret == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(env.standinBuf)),
+    s.check(h267 == 1 && ret == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(env.standinBuf[0])),
             "slot 267 returns stand-in object");
     s.check(env.rd8(env.pipeAddr + kPipeActive, &activeByte) && activeByte == 1u,
             "slot 267 sets pipe+0x298 active byte");
-    s.check(standin_check(env.standinBuf) == 0u, "slot 267 fills stand-in flags");
+    s.check(standin_check(env.standinBuf[0]) == 0u, "slot 267 fills stand-in flags");
 
     // 5. Slot 279 (submitTransaction): returns kWillPerform and prepares MD into MdCache.
     const uint64_t args279[1] = { env.txnAddr };
@@ -588,6 +677,86 @@ void test_adopt_null_pipe_refusal(Suite &s) {
             "adopt_flow fails closed with kNullPipe when family stores NULL pipe");
 }
 
+void test_multipipe_adopt_present_and_vbl(Suite &s) {
+    // 1. Single-display refuses 2 pipes when no secondary nub is published (zero regression).
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        env.secondaryPublished = false;
+        env.probeInstallsSecondPipe = true;
+        const uint32_t st = adopt_flow(env);
+        s.check(st == kPipeMismatch && !env.adopted,
+                "single-display (maxPipes=1) refuses 2 pipes with kPipeMismatch");
+    }
+
+    // 2. Duplicate FB across two pipes is rejected fail-closed even when secondary nub is published.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        env.secondaryPublished = true;
+        env.probeInstallsSecondPipe = true;
+        env.probeDupFb = true;
+        const uint32_t st = adopt_flow(env);
+        s.check(st == kPipeMismatch && !env.adopted,
+                "duplicate FB across pipes rejected with kPipeMismatch");
+    }
+
+    // 3. Boot single-pipe -> publish secondary nub -> refresh_pipes_flow -> independent presents & VBLs.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk,
+                "initial primary pipe adopt + arm succeeds");
+        s.check(env.pipeMap.count == 1u && pipe_map_disp_index(env.pipeMap, env.pipeAddr) == 0u,
+                "primary pipe mapped to dispIndex 0");
+
+        env.secondaryPublished = true;
+        env.probeInstallsSecondPipe = true;
+        s.check(refresh_pipes_flow(env) == kOk, "refresh_pipes_flow adopts newly attached secondary pipe");
+        s.check(env.pipeMap.count == 2u &&
+                pipe_map_disp_index(env.pipeMap, env.pipeAddr) == 0u &&
+                pipe_map_disp_index(env.pipeMap, env.pipe2Addr) == 1u,
+                "pipeMap routes pipe0 -> dispIndex 0 and pipe1 -> dispIndex 1");
+
+        // Slot 267 on secondary pipe returns distinct stand-in buffer.
+        uint64_t ret = 0ull;
+        const uint64_t args267[2] = { 0ull, env.resAddr };
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 267u, env.pipe2Addr, args267, 2u, &ret) == 1 &&
+                ret == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(env.standinBuf[1])),
+                "slot 267 on secondary pipe returns dedicated stand-in slot");
+
+        // Primary native scanout blocks pipe0 presents, but secondary pipe1 still presents cleanly!
+        env.scanOwned = true;
+        const uint64_t args279Pri[1] = { env.txnAddr };
+        const uint64_t args279Sec[1] = { env.txn2Addr };
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, args279Pri, 1u, &ret) == 1 &&
+                env.scanSkippedSubmits == 1u,
+                "primary scanout skips pipe0 submit");
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipe2Addr, args279Sec, 1u, &ret) == 1 &&
+                ret == kWillPerform && env.mdPrepareCount == 1u,
+                "secondary pipe1 submits and prepares MD even while primary scanout is owned");
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, args279Sec, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfCopied && env.secWrites == 8u && env.consoleWrites == 0u,
+                "secondary pipe1 copies 8 rows into secondary buffer without touching primary console");
+
+        // Verify per-pipe VBL periods: pipe1 got 120 Hz (vblPeriodNs2), pipe0 gets 60 Hz (vblPeriodNs).
+        uint64_t t2 = 0ull, next2 = 0ull;
+        s.check(env.rd64(env.txn2Addr + kTxnVblTime, &t2) && t2 == env.nowAbs + env.vblDelayNs2 &&
+                env.rd64(env.txn2Addr + kTxnVblNext, &next2) && next2 == t2 + env.vblPeriodNs2,
+                "secondary pipe1 stamps its own 120 Hz VBL timing");
+
+        env.scanOwned = false;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, args279Pri, 1u, &ret) == 1 &&
+                hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279Pri, 1u, &ret) == 1 &&
+                env.consoleWrites == 8u,
+                "primary pipe0 presents cleanly into console buffer");
+        uint64_t t1 = 0ull, next1 = 0ull;
+        s.check(env.rd64(env.txnAddr + kTxnVblTime, &t1) && t1 == env.nowAbs + env.vblDelayNs &&
+                env.rd64(env.txnAddr + kTxnVblNext, &next1) && next1 == t1 + env.vblPeriodNs,
+                "primary pipe0 stamps its own 60 Hz VBL timing");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -595,6 +764,7 @@ int main() {
     test_pure_helpers(s);
     test_adopt_arm_and_hooks(s);
     test_adopt_null_pipe_refusal(s);
+    test_multipipe_adopt_present_and_vbl(s);
     std::printf("native_disp_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }
