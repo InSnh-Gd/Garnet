@@ -779,7 +779,7 @@ static BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, id dev,
         }
     }
 
-    if (nw == 0u) return;
+    if (nw == 0u) return YES;
 
     uint32_t maxPush = RDNA4R.maxPushDesc ? RDNA4R.maxPushDesc : 32u;
     BOOL canPush = usePush && vk->cmd_push_descriptor_set && RDNA4R.pushDescExt &&

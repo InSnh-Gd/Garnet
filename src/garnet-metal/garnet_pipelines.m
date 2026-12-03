@@ -466,7 +466,11 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
             };
             const char *soCacheDir = (RDNA4R.cachePlan.disk_writes_allowed && RDNA4R.cachePlan.cache_root[0])
                 ? RDNA4R.cachePlan.cache_root : NULL;
+            #ifdef VK_SHADER_CREATE_DESCRIPTOR_BUFFER_BIT_EXT
             VkShaderCreateFlagsEXT soFlags = useDescBuf ? VK_SHADER_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0u;
+#else
+            VkShaderCreateFlagsEXT soFlags = useDescBuf ? (VkShaderCreateFlagsEXT)0x00000010u : 0u;
+#endif
             uint64_t lhash = gm_fnv1a64(&merged.nset0, sizeof(merged.nset0));
             for (uint32_t bi = 0u; bi < merged.nset0; ++bi) {
                 uint32_t bFields[5] = {

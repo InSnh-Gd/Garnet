@@ -128,7 +128,6 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     BOOL _useDynamicRendering;
     BOOL _useShaderObj;
     BOOL _shaderObjLinked;
-    BOOL _alphaToOne;
     BOOL _rasterizerDisabled;
     VkShaderEXT _vsShaderObj;
     VkShaderEXT _fsShaderObj;
