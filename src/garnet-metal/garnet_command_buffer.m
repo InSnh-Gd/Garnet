@@ -127,6 +127,7 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
     _deferredQueryPools = [NSMutableArray array];
     _residencySnaps = [NSMutableArray array];
     gm_cb_state_init(&_core, rdna4_resource_uid(NULL), VK_NULL_HANDLE);
+    gm_bytes_ring_init(&_bytesRing, RDNA4R.bytesPool.initialized ? &RDNA4R.bytesPool : NULL);
     if (q) {
         NSArray<RDNA4ResidencySnapshot *> *snaps = [q rdna4ResidencySnapshots];
         for (RDNA4ResidencySnapshot *s in snaps) {
@@ -254,10 +255,36 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
     (void)[self rdna4BindStageRTPrimTable:p rtSlots:NULL];
 }
 
+static void gm_cf_release_bytes_chunk_tag(void *tag) {
+    if (tag) CFRelease((CFTypeRef)tag);
+}
+
 - (BOOL)rdna4Bytes:(const void *)bytes length:(NSUInteger)len buffer:(RDNA4Buffer * __strong *)bufOut offset:(NSUInteger *)offOut {
     if (bufOut) *bufOut = nil;
     if (offOut) *offOut = 0;
     if (!bytes || !len || !_dev) return NO;
+
+    /* Fast path: sub-allocate 256-byte-aligned slice from per-CB staging ring (<= 4096 B). */
+    if (len <= GM_BYTES_RING_INLINE_MAX && _bytesRing.pool) {
+        uint64_t doneSer = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
+        gm_bytes_slice_t slice;
+        if (gm_bytes_ring_alloc(&_bytesRing, bytes, (uint64_t)len, doneSer, &slice) && slice.chunk) {
+            if (!slice.chunk->user_tag) {
+                RDNA4Buffer *wrap = [[RDNA4Buffer alloc] initWithDevice:_dev bytesRingChunk:slice.chunk];
+                if (wrap) {
+                    slice.chunk->user_tag = (void *)CFBridgingRetain(wrap);
+                    slice.chunk->tag_dtor = gm_cf_release_bytes_chunk_tag;
+                }
+            }
+            if (slice.chunk->user_tag) {
+                if (bufOut) *bufOut = (__bridge RDNA4Buffer *)slice.chunk->user_tag;
+                if (offOut) *offOut = (NSUInteger)slice.offset;
+                return YES;
+            }
+        }
+    }
+
+    /* Fail-closed fallback for payloads > 4096 B or ring pool unavailability. */
     RDNA4Buffer *b = [[RDNA4Buffer alloc] initWithDevice:_dev length:len
                                                  options:MTLResourceStorageModeShared
                                                    bytes:bytes noCopy:NO readOnly:NO heap:nil];
@@ -602,9 +629,11 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
 }
 
 - (void)rdna4PoolDone {
+    uint64_t retireSer = _pser;
     if (_pser) {
         rdna4_fence_close(_pser); _pser = 0;
     }
+    gm_bytes_ring_retire(&_bytesRing, retireSer);
     if (RDNA4R.ok) {
         const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
         for (NSValue *v in _deferredFbs) {
@@ -726,6 +755,7 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
     _deferredRps = [NSMutableArray array];
     _deferredQueryPools = [NSMutableArray array];
     _residencySnaps = [NSMutableArray array];
+    gm_bytes_ring_init(&_bytesRing, RDNA4R.bytesPool.initialized ? &RDNA4R.bytesPool : NULL);
     pthread_mutex_init(&_retireMu, NULL);
     return self;
 }

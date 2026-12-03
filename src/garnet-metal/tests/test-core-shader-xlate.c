@@ -403,12 +403,196 @@ static void test_persistent_cache_tiers_pruning_and_eviction(void) {
     (void)rc;
 }
 
+typedef struct {
+    _Atomic uint32_t creates;
+    _Atomic uint32_t destroys;
+} mock_mod_ctx_t;
+
+static int mock_mod_create(const uint8_t *air, size_t air_len,
+                           void **out_handle, char *err, size_t err_cap,
+                           void *user_ctx) {
+    (void)air; (void)air_len; (void)err; (void)err_cap;
+    mock_mod_ctx_t *ctx = (mock_mod_ctx_t *)user_ctx;
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 5000000 };
+    nanosleep(&ts, NULL);
+    uint32_t id = atomic_fetch_add(&ctx->creates, 1u) + 1u;
+    uint32_t *h = (uint32_t *)malloc(sizeof(uint32_t));
+    assert(h != NULL);
+    *h = id;
+    *out_handle = h;
+    return 0;
+}
+
+static void mock_mod_destroy(void *handle, void *user_ctx) {
+    mock_mod_ctx_t *ctx = (mock_mod_ctx_t *)user_ctx;
+    assert(handle != NULL);
+    free(handle);
+    atomic_fetch_add(&ctx->destroys, 1u);
+}
+
+typedef struct {
+    gm_xlate_modpool_t *mp;
+    mock_mod_ctx_t     *mctx;
+    const char         *sha;
+    void               *seen_handle;
+} modpool_th_arg_t;
+
+static void *modpool_worker(void *arg) {
+    modpool_th_arg_t *a = (modpool_th_arg_t *)arg;
+    const uint8_t air[8] = { 'B', 'C', 0xC0, 0xDE, 1, 2, 3, 4 };
+    gm_xlate_mod_lease_t lease;
+    char err[128] = { 0 };
+    assert(gm_xlate_modpool_acquire(a->mp, a->sha, air, sizeof(air),
+                                    mock_mod_create, mock_mod_destroy, a->mctx,
+                                    &lease, err, sizeof(err)) == 0);
+    assert(lease.handle != NULL && lease.pooled);
+    a->seen_handle = lease.handle;
+    gm_xlate_modpool_release(a->mp, &lease);
+    return NULL;
+}
+
+static void test_single_parse_modpool_concurrency_and_lru(void) {
+    gm_xlate_modpool_t mp;
+    assert(gm_xlate_modpool_init(&mp, 2u) == 0);
+
+    mock_mod_ctx_t mctx = { 0 };
+    char sha_a[65], sha_b[65], sha_c[65];
+    make_sha64(sha_a, 10u);
+    make_sha64(sha_b, 20u);
+    make_sha64(sha_c, 30u);
+
+    /* 16 threads concurrently acquiring the same SHA must parse EXACTLY ONCE! */
+    pthread_t th[16];
+    modpool_th_arg_t args[16];
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        args[i] = (modpool_th_arg_t){ .mp = &mp, .mctx = &mctx, .sha = sha_a, .seen_handle = NULL };
+        assert(pthread_create(&th[i], NULL, modpool_worker, &args[i]) == 0);
+    }
+    for (uint32_t i = 0u; i < 16u; ++i) pthread_join(th[i], NULL);
+    assert(atomic_load(&mctx.creates) == 1u);
+    for (uint32_t i = 1u; i < 16u; ++i) {
+        assert(args[i].seen_handle == args[0].seen_handle);
+    }
+
+    /* Pin both slots (sha_a and sha_b) -> 3rd key (sha_c) falls back to unpooled transient handle. */
+    const uint8_t air[8] = { 'B', 'C', 0xC0, 0xDE, 5, 6, 7, 8 };
+    gm_xlate_mod_lease_t la, lb, lc;
+    char err[128] = { 0 };
+    assert(gm_xlate_modpool_acquire(&mp, sha_a, air, sizeof(air),
+                                    mock_mod_create, mock_mod_destroy, &mctx, &la, err, sizeof(err)) == 0);
+    assert(la.pooled && atomic_load(&mctx.creates) == 1u); /* Cache hit! */
+    assert(gm_xlate_modpool_acquire(&mp, sha_b, air, sizeof(air),
+                                    mock_mod_create, mock_mod_destroy, &mctx, &lb, err, sizeof(err)) == 0);
+    assert(lb.pooled && atomic_load(&mctx.creates) == 2u);
+    assert(gm_xlate_modpool_acquire(&mp, sha_c, air, sizeof(air),
+                                    mock_mod_create, mock_mod_destroy, &mctx, &lc, err, sizeof(err)) == 0);
+    assert(!lc.pooled && lc.handle != NULL);
+    gm_xlate_modpool_release(&mp, &lc); /* Transient unpooled handle destroyed immediately */
+    assert(atomic_load(&mctx.destroys) == 1u);
+
+    /* Unpin sha_a -> acquiring sha_c now evicts LRU unpinned slot cleanly. */
+    gm_xlate_modpool_release(&mp, &la);
+    assert(gm_xlate_modpool_acquire(&mp, sha_c, air, sizeof(air),
+                                    mock_mod_create, mock_mod_destroy, &mctx, &lc, err, sizeof(err)) == 0);
+    assert(lc.pooled);
+    assert(atomic_load(&mp.evictions) >= 1ull);
+    gm_xlate_modpool_release(&mp, &lb);
+    gm_xlate_modpool_release(&mp, &lc);
+
+    gm_xlate_modpool_destroy(&mp);
+    assert(atomic_load(&mctx.creates) == atomic_load(&mctx.destroys));
+}
+
+typedef struct {
+    int      fail_errno;
+    uint32_t calls;
+} mock_fsync_ctx_t;
+
+static int mock_xlate_fsync(void *ctx, int fd) {
+    (void)fd;
+    mock_fsync_ctx_t *f = (mock_fsync_ctx_t *)ctx;
+    f->calls++;
+    if (f->fail_errno != 0) {
+        errno = f->fail_errno;
+        return -1;
+    }
+    return 0;
+}
+
+static void test_safari_fsync_atomic_cache_and_ro_fallback(void) {
+    char base[160] = "/tmp/gm_xlate_fsync_XXXXXX";
+    assert(mkdtemp(base) != NULL);
+
+    char out_file[256];
+    snprintf(out_file, sizeof(out_file), "%s/entry.spv", base);
+    const uint8_t spv[20] = { 0x03, 0x02, 0x23, 0x07, 0, 5, 1, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0 };
+    const uint8_t meta[8] = { '{', '}', '\n', 0, 0, 0, 0, 0 };
+
+    /* 1. Normal atomic write invokes fsync() before rename. */
+    mock_fsync_ctx_t fctx = { .fail_errno = 0, .calls = 0u };
+    assert(gm_xlate_write_atomic_ex(out_file, spv, sizeof(spv), mock_xlate_fsync, &fctx) == 0);
+    assert(fctx.calls == 1u);
+
+    /* 2. Seatbelt EPERM / EACCES / ENOTSUP on fsync() is non-fatal (Safari WebContent). */
+    const int sb_errs[3] = { EPERM, EACCES, ENOTSUP };
+    for (int i = 0; i < 3; ++i) {
+        fctx.fail_errno = sb_errs[i];
+        assert(gm_xlate_write_atomic_ex(out_file, spv, sizeof(spv), mock_xlate_fsync, &fctx) == 0);
+    }
+
+    /* 3. Real EIO on fsync() fails closed and leaves no stale target/tmp file. */
+    char io_file[256];
+    snprintf(io_file, sizeof(io_file), "%s/eio.spv", base);
+    fctx.fail_errno = EIO;
+    assert(gm_xlate_write_atomic_ex(io_file, spv, sizeof(spv), mock_xlate_fsync, &fctx) == -EIO);
+    struct stat st;
+    assert(lstat(io_file, &st) != 0);
+
+    /* 4. Read-only sandbox directory falls back gracefully to in-memory gm_xlate_memcache_t. */
+    char ro_dir[256];
+    snprintf(ro_dir, sizeof(ro_dir), "%s/ro_sandbox", base);
+    assert(mkdir(ro_dir, 0500) == 0);
+
+    gm_xlate_memcache_t mc;
+    gm_xlate_memcache_init(&mc, 4096u);
+    char sha[65];
+    make_sha64(sha, 777u);
+    bool fell_back = false;
+    fctx.fail_errno = 0;
+    assert(gm_xlate_store_cache_entry(ro_dir, &mc, sha, spv, sizeof(spv), meta, 3u,
+                                      mock_xlate_fsync, &fctx, &fell_back) == 0);
+    /* When running as root in some containers chmod 0500 may still allow write; test :mem: explicit too. */
+    if (!fell_back) {
+        assert(gm_xlate_store_cache_entry(GM_XLATE_MEMCACHE_DIR, &mc, sha, spv, sizeof(spv), meta, 3u,
+                                          mock_xlate_fsync, &fctx, &fell_back) == 0);
+    }
+    assert(fell_back == true);
+
+    uint8_t *got_spv = NULL, *got_meta = NULL;
+    size_t got_spv_len = 0u, got_meta_len = 0u;
+    assert(gm_xlate_memcache_get(&mc, sha, &got_spv, &got_spv_len,
+                                 &got_meta, &got_meta_len, NULL, 0u) == 1);
+    assert(got_spv_len == sizeof(spv) && memcmp(got_spv, spv, sizeof(spv)) == 0);
+    assert(got_meta_len == 3u && memcmp(got_meta, meta, 3u) == 0);
+    free(got_spv);
+    free(got_meta);
+    gm_xlate_memcache_destroy(&mc);
+
+    (void)chmod(ro_dir, 0700);
+    char rm_cmd[300];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", base);
+    int rc = system(rm_cmd);
+    (void)rc;
+}
+
 int main(void) {
     test_coalescer_16_threads_and_65th_failopen();
     test_worker_pool_clean_shutdown();
     test_spv_reflection_and_caps();
     test_atomic_disk_cache_memcache_and_hotswap();
     test_persistent_cache_tiers_pruning_and_eviction();
+    test_single_parse_modpool_concurrency_and_lru();
+    test_safari_fsync_atomic_cache_and_ro_fallback();
     printf("PASS test-core-shader-xlate\n");
     return 0;
 }

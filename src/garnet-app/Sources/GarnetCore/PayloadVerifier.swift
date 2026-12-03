@@ -205,10 +205,8 @@ public enum PayloadVerifier {
             "recover-uninstall.sh",
             "deploy-common.sh",
             "garnettest",
-            "native-translate",
             "native-bundle-check",
             "mtlprobe-direct",
-            "com.garnet.native-translate.plist",
             "com.garnet.recovery.plist"
         ]
         for rel in requiredRel where !coveredFiles.contains(rel) {

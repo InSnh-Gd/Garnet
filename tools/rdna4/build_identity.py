@@ -913,7 +913,6 @@ def command_verify_release_payload(args):
 
     required_files = (
         "GarnetMetal.bundle.tar",
-        "native-translate",
         "native-bundle-check",
         "mtlprobe-direct",
         "garnettest",
@@ -922,7 +921,6 @@ def command_verify_release_payload(args):
         "deploy-common.sh",
         "recover-uninstall.sh",
         "collect-installed.sh",
-        "com.garnet.native-translate.plist",
         "com.garnet.recovery.plist",
         "LICENSE.amdgpu",
         "default-app-denylist.txt",

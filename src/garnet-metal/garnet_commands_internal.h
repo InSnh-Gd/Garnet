@@ -129,6 +129,7 @@ typedef struct {
     double _gpuStart;
     double _gpuEnd;
     gm_cb_state_t _core;
+    gm_bytes_ring_t _bytesRing;
     NSError *_encErr;
     NSMutableArray *_iow;
     NSMutableArray *_retained;
@@ -256,6 +257,7 @@ typedef struct {
     NSMutableSet *_argumentResources;
     NSMutableSet *_argumentWritable;
     gm_draw_cache_t _dc;
+    gm_draw_dirty_t _dd;
     gm_stage_slots_t _vslots;
     gm_stage_slots_t _fslots;
     gm_occ_t _occ;
@@ -346,6 +348,7 @@ typedef struct {
     __unsafe_unretained id _ift[31];
     uint32_t _iftMask;
     VkPipeline _boundPipe;
+    gm_draw_dirty_t _dd;
     BOOL _ended;
 }
 - (instancetype)initWithCB:(RDNA4CommandBuffer *)cb;

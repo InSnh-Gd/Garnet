@@ -161,6 +161,28 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     return self;
 }
 
+- (instancetype)initWithDevice:(id)dev bytesRingChunk:(const gm_bytes_chunk_t *)chunk {
+    if (!chunk || chunk->vk_buf == VK_NULL_HANDLE) return nil;
+    self = [super init];
+    if (!self) return nil;
+    _dev = dev;
+    _len = (NSUInteger)chunk->size;
+    _sm = MTLStorageModeShared;
+    _cm = MTLCPUCacheModeDefaultCache;
+    _hz = MTLHazardTrackingModeUntracked;
+    _opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+    _noacct = YES;
+    _isRingChunk = YES;
+    _buf = chunk->vk_buf;
+    _vkbuf = chunk->vk_buf;
+    _va = chunk->gpu_va;
+    _gpuAddress = chunk->gpu_va;
+    _ptr = chunk->mapped;
+    _resUid = rdna4_resource_uid(NULL);
+    _purgeState = GM_PURGEABLE_NON_VOLATILE;
+    return self;
+}
+
 - (instancetype)initWithDevice:(id)dev length:(NSUInteger)len options:(MTLResourceOptions)opts
                          bytes:(const void *)bytes noCopy:(BOOL)noCopy readOnly:(BOOL)ro
                           heap:(RDNA4Heap *)heap {
@@ -434,6 +456,13 @@ static void gm_ios_cf_release_cb(void *arg) {
 }
 
 - (void)dealloc {
+    if (_isRingChunk) {
+        /* Backing VkBuffer and memory belong to gm_bytes_pool_t. */
+        _buf = VK_NULL_HANDLE;
+        _vkbuf = VK_NULL_HANDLE;
+        _ptr = NULL;
+        return;
+    }
     gm_buf_reg_remove(self);
     uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
     BOOL deferredImportMem = NO;

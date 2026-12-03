@@ -12,8 +12,9 @@ below matches the scripts directly.
   `DELIVERY_MANIFEST_FORMAT=garnet-delivery-v1`, `RDNA4_ARGS_BASE` (empty — production Garnet
   features default ON in the kexts), `RDNA4_ARGS_NATIVE` (`amfi=0x80` for ad-hoc payloads; omitted
   under `AMFIAnchor`), `RDNA4_ARGS_VM` (`garnet-stage=0`); `strip_args` / `profile_args` /
-  `migrate_args` / `legacy_args`; `LEGACY_DAEMONS` (`com.garnet.native com.navi44.native
-  com.navi44.translate com.navi48.translate com.navi44.desktop-test com.rdna4.translate
+  `migrate_args` / `legacy_args`; `LEGACY_DAEMONS` (`com.garnet.native
+  com.garnet.native-translate com.navi44.native com.navi44.translate
+  com.navi48.translate com.navi44.desktop-test com.rdna4.translate
   com.rdna4.native com.rdna4.native-translate`);
   `legacy_moves` / `legacy_deletes` / `remove_legacy`; `AUX_OURS` (`org.garnet.accel` plus retired
   managed IDs `com.rdna4.accelprobe com.rdna4.bringup com.hackintosh.RDNA4FB
@@ -67,7 +68,7 @@ below matches the scripts directly.
   files is mandatory, and the extracted bundle must contain the same counts. Never installs or
   loads anything.
 - `build-native-tools.sh OUT_DIR`: builds the signed x86_64 userspace tools
-  (`native-translate`, `native-bundle-check`, `mtlprobe-direct`,
+  (`native-bundle-check`, `mtlprobe-direct`,
   `garnettest`) without writing into the repo.
 - `install-native.sh [--check] [--vm-load-only] ESP_MOUNT`: installs a standalone
   `build-all.sh` payload. `--check` prints `PREFLIGHT PASS`, `BOOT_ARGS`,
@@ -81,8 +82,9 @@ below matches the scripts directly.
   `RDNA4*`/`Navi48*` components (plus retired `com.garnet.native`, `activate-native.sh`, and
   `publish-metal`) after verifying their identities, sets
   `boot-args` and `csr-active-config` (`AwAAAA==` = 0x0003, SSV sealed), and keeps both in `NVRAM.Delete`.
-  The default `native` profile installs `com.garnet.native-translate`; GPU acceleration comes up
-  directly via IOKit without a boot-activation LaunchDaemon. `--vm-load-only` is preflight-only
+  Shader translation runs in-process via `libgarnetxlate.dylib` (retired
+  `com.garnet.native-translate` daemons and sockets are unloaded and removed on install/upgrade);
+  GPU acceleration comes up directly via IOKit without a boot-activation LaunchDaemon. `--vm-load-only` is preflight-only
   in a VM (refuses bare metal); use `garnetctl verify --vm-load-only` for VM load verification.
 - `uninstall-native.sh [--check] [--legacy-only] ESP_MOUNT`: removes the install
   (everything into `/Library/Application Support/Garnet/backups/uninstall.*`; removes any
@@ -122,10 +124,10 @@ below matches the scripts directly.
 ## Payload layout (`build-all.sh` output)
 
 `Garnet.kext`, `GarnetAccel.kext`, `GarnetMetal.bundle.tar`,
-`native-translate`, `native-bundle-check`, `mtlprobe-direct`,
+`native-bundle-check`, `mtlprobe-direct`,
 `garnettest`, `install-native.sh`, `uninstall-native.sh`, `deploy-common.sh`,
 `collect-installed.sh`, `recover-uninstall.sh`,
-`com.garnet.native-translate.plist`, `com.garnet.recovery.plist`,
+`com.garnet.recovery.plist`,
 optional `optional/GarnetRecover.efi` and `optional/GarnetAnchorInjector.kext`,
 `LOCAL-SOURCE-MANIFEST.txt`, `MANIFEST.txt`, `SHA256SUMS`.
 

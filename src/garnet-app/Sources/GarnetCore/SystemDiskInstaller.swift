@@ -199,8 +199,10 @@ public enum SystemDiskInstaller {
 
     private static let retiredSystemPaths: [String] = [
         "/Library/LaunchDaemons/com.garnet.native.plist",
+        GarnetPaths.nativeTranslateDaemonPath,
         "\(nativeSupportDir)/activate-native.sh",
         "\(nativeSupportDir)/publish-metal",
+        "\(nativeSupportDir)/native-translate",
         "/Library/Extensions/RDNA4Accel.kext",
         "/Library/Extensions/RDNA4Bringup.kext",
         "/Library/Extensions/RDNA4FB.kext",
@@ -219,7 +221,6 @@ public enum SystemDiskInstaller {
         "recover-uninstall.sh",
         "deploy-common.sh",
         "garnettest",
-        "native-translate",
         "native-bundle-check",
         "mtlprobe-direct",
         "MANIFEST.txt",
@@ -227,6 +228,26 @@ public enum SystemDiskInstaller {
         "LICENSE.amdgpu",
         "default-app-denylist.txt"
     ]
+
+    /// Removes retired native-translate sockets and legacy rdna4m temp artifacts (skipping symlinks).
+    private static func removeLegacyTranslateSockets(env: HostEnvironment) {
+        let fm = FileManager.default
+        let dirs = ["/private/tmp", "/private/var/tmp"]
+        let prefixes = ["garnet-translate", "rdna4m-"]
+        for dir in dirs {
+            let dirURL = env.url(forSystemPath: dir)
+            guard let items = try? fm.contentsOfDirectory(atPath: dirURL.path) else { continue }
+            for name in items {
+                guard prefixes.contains(where: { name.hasPrefix($0) }) else { continue }
+                let itemURL = dirURL.appendingPathComponent(name)
+                if let attrs = try? fm.attributesOfItem(atPath: itemURL.path),
+                   (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+                    continue
+                }
+                try? fm.removeItem(at: itemURL)
+            }
+        }
+    }
 
     public static func bootoutLabelsForUninstall(
         skipRecoveryDaemonBootout: Bool,
@@ -476,7 +497,6 @@ public enum SystemDiskInstaller {
         }
         planned.append(contentsOf: [
             "\(gpuBundlesDir)/GarnetMetal.bundle",
-            "\(launchDaemonsDir)/com.garnet.native-translate.plist",
             GarnetPaths.recoveryDaemonPath,
             "\(nativeSupportDir)/MANIFEST.txt",
             "\(nativeSupportDir)/profile",
@@ -759,7 +779,9 @@ public enum SystemDiskInstaller {
                 }
             }
 
-            // Clean legacy v0.1.0 runtime dirs (NEVER touches RDNA4/hardware-test or its backups)
+            // Clean retired native-translate sockets and legacy v0.1.0 runtime dirs
+            // (NEVER touches RDNA4/hardware-test or its backups).
+            removeLegacyTranslateSockets(env: env)
             for legacyAbs in GarnetPaths.legacyRuntimeCleanupPaths {
                 let legURL = env.url(forSystemPath: legacyAbs)
                 if fm.fileExists(atPath: legURL.path) {
@@ -767,12 +789,7 @@ public enum SystemDiskInstaller {
                 }
             }
 
-            // Copy LaunchDaemons; keep com.garnet.native-translate strictly on-demand under ABI v4.
-            let nativeTranslateSrc = payloadRoot.appendingPathComponent("com.garnet.native-translate.plist")
-            let nativeTranslateDst = env.url(forSystemPath: GarnetPaths.nativeTranslateDaemonPath)
-            let nativeTranslateData = enforceOnDemandNativeTranslatePlist(try Data(contentsOf: nativeTranslateSrc))
-            try writeDataReplacingItem(nativeTranslateData, to: nativeTranslateDst)
-
+            // Copy recovery LaunchDaemon (shader translation runs in-process via libgarnetxlate).
             let recoverySrc = payloadRoot.appendingPathComponent("com.garnet.recovery.plist")
             let recoveryDst = env.url(forSystemPath: GarnetPaths.recoveryDaemonPath)
             try replaceItem(from: recoverySrc, to: recoveryDst)
@@ -845,14 +862,13 @@ public enum SystemDiskInstaller {
             }
 
             // Permissions & ownership on real system root (set permissions AFTER chown so special bits like 01777 stick)
-            let execNames = ["recover-uninstall.sh", "garnettest", "native-translate", "native-bundle-check", "mtlprobe-direct"]
+            let execNames = ["recover-uninstall.sh", "garnettest", "native-bundle-check", "mtlprobe-direct"]
             for name in execNames {
                 let p = env.url(forSystemPath: "\(nativeSupportDir)/\(name)").path
                 try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: p)
             }
             if !isSandbox && env.effectiveUID == 0 {
                 var chownPaths = [metalDst.path,
-                                  env.url(forSystemPath: "\(launchDaemonsDir)/com.garnet.native-translate.plist").path,
                                   env.url(forSystemPath: GarnetPaths.recoveryDaemonPath).path,
                                   env.url(forSystemPath: GarnetPaths.supportRoot).path,
                                   env.url(forSystemPath: GarnetPaths.xlateDumpDir).path]
@@ -874,9 +890,7 @@ public enum SystemDiskInstaller {
                         throw SystemInstallError.transactionFailed("chown root:wheel \(p) failed: \(ch.stderr)")
                     }
                 }
-                for ld in ["com.garnet.native-translate.plist", "com.garnet.recovery.plist"] {
-                    try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: env.url(forSystemPath: "\(launchDaemonsDir)/\(ld)").path)
-                }
+                try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: env.url(forSystemPath: GarnetPaths.recoveryDaemonPath).path)
                 let chSpv = env.runner.run("/usr/sbin/chown", ["-hR", "nobody:nobody", GarnetPaths.spvCacheDir])
                 if chSpv.exitCode != 0 {
                     throw SystemInstallError.transactionFailed("chown nobody:nobody \(GarnetPaths.spvCacheDir) failed: \(chSpv.stderr)")
@@ -1136,6 +1150,7 @@ public enum SystemDiskInstaller {
                     try fm.removeItem(at: u)
                 }
             }
+            removeLegacyTranslateSockets(env: env)
             let variantsDir = env.url(forSystemPath: "\(nativeSupportDir)/variants")
             if fm.fileExists(atPath: variantsDir.path) {
                 try? fm.removeItem(at: variantsDir)

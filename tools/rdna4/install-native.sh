@@ -65,8 +65,7 @@ trap cleanup_stage EXIT
 
 manifest=$(delivery_manifest "$work")
 required=("$GARNET_BUNDLE" "$ACCEL_BUNDLE" "$METAL_BUNDLE.tar"
-    com.garnet.native-translate.plist
-    native-translate native-bundle-check mtlprobe-direct garnettest
+    native-bundle-check mtlprobe-direct garnettest
     MANIFEST.txt SHA256SUMS "$(basename "$manifest")")
 for file in "${required[@]}"; do
     [ -f "$work/$file" ] || [ -d "$work/$file" ] || fail "Missing payload: $file"
@@ -98,8 +97,6 @@ verify_checksum_coverage "$work" "$stage"
 for kext in "$GARNET_BUNDLE" "$ACCEL_BUNDLE"; do
     codesign --verify --deep --strict "$work/$kext" || fail "Payload signature failed: $kext"
 done
-plutil -lint "$work/com.garnet.native-translate.plist" >/dev/null
-codesign --verify --strict "$work/native-translate" || fail 'native-translate signature failed'
 
 verify_delivery_manifest "$work" "$manifest"
 
@@ -525,7 +522,7 @@ if [ "$check" -eq 1 ]; then
 fi
 
 prior_loaded_jobs=()
-for d in $LEGACY_DAEMONS com.garnet.native-translate; do
+for d in $LEGACY_DAEMONS; do
     launch_job_loaded "$d" && prior_loaded_jobs+=("$d")
 done
 
@@ -614,13 +611,12 @@ else
 fi
 record_path "$R/Library/GPUBundles/$METAL_BUNDLE"
 record_path "$R/Library/GPUBundles/$VADRIVER_BUNDLE"
-for name in native-bundle-check mtlprobe-direct garnettest native-translate profile app-denylist.txt; do
+for name in native-bundle-check mtlprobe-direct garnettest profile app-denylist.txt; do
     record_path "$support/$name"
 done
 if [ "$has_garnetctl" -eq 1 ]; then
     record_path "$support/garnetctl"
 fi
-record_path "$R/Library/LaunchDaemons/com.garnet.native-translate.plist"
 if [ "$has_vulkan_icd" -eq 1 ]; then
     record_path "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json"
     record_path "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist"
@@ -748,7 +744,7 @@ fi
 if [ "$install_mode" = auxkc ]; then
     chmod -R a+rX "$R/Library/Extensions/$GARNET_BUNDLE" "$R/Library/Extensions/$ACCEL_BUNDLE"
 fi
-for name in native-bundle-check mtlprobe-direct garnettest native-translate; do
+for name in native-bundle-check mtlprobe-direct garnettest; do
     install_item "$work/$name" "$support/$name"
 done
 if [ "$has_garnetctl" -eq 1 ]; then
@@ -775,7 +771,7 @@ fi
 chmod -R a+rX "$R/Library/GPUBundles/$METAL_BUNDLE"
 chmod 755 "${support%/*}" "$support" "$GARNET_LOGS_DIR" "$GARNET_TRANSLATE_LOGS_DIR" \
     "$support/native-bundle-check" \
-    "$support/mtlprobe-direct" "$support/garnettest" "$support/native-translate"
+    "$support/mtlprobe-direct" "$support/garnettest"
 
 if [ "$install_mode" = bootkc ]; then
     rm -rf "$oc/Kexts/RDNA4Bringup.kext" \
@@ -785,9 +781,6 @@ else
         "$oc/Kexts/RDNA4FB.kext" "$oc/Kexts/Navi48Bringup.kext" \
         "$oc/Kexts/$GARNET_BUNDLE"
 fi
-install_item "$work/com.garnet.native-translate.plist" \
-    "$R/Library/LaunchDaemons/com.garnet.native-translate.plist"
-chmod 644 "$R/Library/LaunchDaemons/com.garnet.native-translate.plist"
 
 if [ "$has_vulkan_icd" -eq 1 ]; then
     ensure_dir "$R/Library/Vulkan/icd.d"
@@ -848,6 +841,22 @@ fi
 
 if [ "$install_mode" = auxkc ]; then
     remove_legacy "$backup"
+else
+    if [ -e "$R/Library/LaunchDaemons/com.garnet.native-translate.plist" ] || launch_job_loaded com.garnet.native-translate; then
+        launchctl bootout system/com.garnet.native-translate >/dev/null 2>&1 || :
+        note 'legacy: stopped com.garnet.native-translate'
+    fi
+    mkdir -p "$backup/legacy"
+    for p in "$R/Library/LaunchDaemons/com.garnet.native-translate.plist" "$support/native-translate" \
+        "$R"/private/tmp/garnet-translate* "$R"/private/var/tmp/garnet-translate* \
+        "$R"/private/tmp/rdna4m-* "$R"/private/var/tmp/rdna4m-*; do
+        [ -e "$p" ] || [ -L "$p" ] || continue
+        [ ! -L "$p" ] || continue
+        dest="$backup/legacy/nt-${p##*/}"
+        mv "$p" "$dest"
+        printf '%s\t%s\n' "$p" "$dest" >> "$backup/legacy-map.tsv"
+        note "legacy: moved $p -> $dest"
+    done
 fi
 ensure_dir "$GARNET_XLATE_DUMP_DIR"
 ensure_dir "$GARNET_SPV_CACHE_DIR"

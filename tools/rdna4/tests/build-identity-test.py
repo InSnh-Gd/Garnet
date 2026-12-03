@@ -794,7 +794,6 @@ class BuildIdentityTests(unittest.TestCase):
         (payload / "default-app-denylist.txt").write_text("# default empty\n", encoding="utf-8")
         for fname in (
             "GarnetMetal.bundle.tar",
-            "native-translate",
             "native-bundle-check",
             "mtlprobe-direct",
             "garnettest",
@@ -803,7 +802,6 @@ class BuildIdentityTests(unittest.TestCase):
             "deploy-common.sh",
             "recover-uninstall.sh",
             "collect-installed.sh",
-            "com.garnet.native-translate.plist",
             "com.garnet.recovery.plist",
             "LOCAL-SOURCE-MANIFEST.txt",
         ):

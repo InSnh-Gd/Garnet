@@ -111,8 +111,9 @@ int main(void) {
     char *be = slurp("garnet_backend.m");
     char *pi = slurp("garnet_pipelines.m");
     char *cm = slurp("garnet_render_encoder.m");
-    check(be && pi && cm, "source files readable");
-    if (be && pi && cm) {
+    char *dd = slurp("core/gm_draw_dirty.c");
+    check(be && pi && cm && dd, "source files readable");
+    if (be && pi && cm && dd) {
         check(strstr(be, "VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME") != NULL &&
               strstr(be, "VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME") != NULL &&
               strstr(be, "VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME") != NULL,
@@ -143,20 +144,26 @@ int main(void) {
               strstr(be, "rdna4pc_derive_key_v3(") != NULL &&
               strstr(be, "rdna4pc_over_cap(") != NULL,
               "garnet_backend.m wires Mesa cache disable, WS pool prewarm, v3 key derivation, and cap warning");
-        check(strstr(cm, "RDNA4R.cmdSetCullMode(cmd, cull)") != NULL &&
-              strstr(cm, "RDNA4R.cmdSetFrontFace(cmd, front)") != NULL &&
-              strstr(cm, "RDNA4R.cmdSetPrimitiveTopology(cmd, topo)") != NULL &&
-              strstr(cm, "RDNA4R.cmdSetPrimitiveRestartEnable(cmd,") != NULL &&
-              strstr(cm, "RDNA4R.cmdSetPolygonMode(cmd,") != NULL &&
-              strstr(cm, "RDNA4R.cmdSetDepthClampEnable(cmd,") != NULL &&
-              strstr(cm, "RDNA4R.cmdSetDepthTestEnable(cmd,") != NULL &&
-              strstr(cm, "RDNA4R.cmdSetStencilOp(cmd,") != NULL,
-              "garnet_commands.m emits all Vulkan 1.3 + EDS3 dynamic states for GPL pipelines");
-        check(strstr(cm, "_dynDirty |= GARNET_DYN_RAST") != NULL &&
-              strstr(cm, "GARNET_DYN_STENCIL_M | GARNET_DYN_DS_OP") != NULL,
-              "garnet_commands.m dirties raster and depth/stencil dynamic state in setters");
+        check(strstr(cm, "gm_draw_dirty_flush(") != NULL &&
+              strstr(cm, "RDNA4R.cmdSetCullMode") != NULL &&
+              strstr(cm, "RDNA4R.cmdSetFrontFace") != NULL &&
+              strstr(cm, "RDNA4R.cmdSetPrimitiveTopology") != NULL &&
+              strstr(cm, "RDNA4R.cmdSetPrimitiveRestartEnable") != NULL &&
+              strstr(cm, "RDNA4R.cmdSetPolygonMode") != NULL &&
+              strstr(cm, "RDNA4R.cmdSetDepthClampEnable") != NULL &&
+              strstr(cm, "RDNA4R.cmdSetDepthTestEnable") != NULL &&
+              strstr(cm, "RDNA4R.cmdSetStencilOp") != NULL &&
+              strstr(dd, "ext->cmd_set_polygon_mode(") != NULL &&
+              strstr(dd, "ext->cmd_set_depth_clamp_enable(") != NULL &&
+              strstr(dd, "ext->cmd_set_stencil_op(") != NULL,
+              "garnet_render_encoder.m + gm_draw_dirty.c emit all Vulkan 1.3 + EDS3 dynamic states for GPL pipelines");
+        check(strstr(cm, "gm_draw_dirty_set_cull_mode(") != NULL &&
+              strstr(cm, "gm_draw_dirty_set_depth_stencil(") != NULL &&
+              strstr(dd, "GM_DD_CULL_FRONT") != NULL &&
+              strstr(dd, "GM_DD_DEPTH_STENCIL") != NULL,
+              "garnet_render_encoder.m + gm_draw_dirty.c dirty-track raster and depth/stencil dynamic state in setters");
     }
-    free(be); free(pi); free(cm);
+    free(be); free(pi); free(cm); free(dd);
 
     printf("test-gpl: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;

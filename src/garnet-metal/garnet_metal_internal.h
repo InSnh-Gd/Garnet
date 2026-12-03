@@ -165,14 +165,17 @@ GARNET_VK_PROC_LIST(GARNET_DECL_VK_PROC)
 #include "core/gm_gate_policy.h"
 #include "core/gm_vk_device.h"
 #include "core/gm_memory_pool.h"
+#include "core/gm_bytes_ring.h"
 #include "core/gm_managed_lifecycle.h"
 #include "core/gm_texture_format.h"
 #include "core/gm_surface_display.h"
 #include "core/gm_shader_xlate.h"
 #include "core/gm_pipeline_core.h"
 #include "core/gm_binding_encode.h"
+#include "core/gm_draw_dirty.h"
 #include "core/gm_command_sched.h"
 #include "core/gm_render_compute_encode.h"
+#include "core/gm_sdma_blit.h"
 #include "core/gm_states_residency.h"
 
 #include "garnet_devcaps.h"
@@ -358,6 +361,8 @@ typedef struct {
     uint32_t qfi;
     VkQueue computeQ;
     uint32_t computeQfi;
+    VkQueue transferQ;
+    uint32_t transferQfi;
     VkCommandPool opool;
     VkPipelineCache pc;
     VkPhysicalDeviceLimits lim;
@@ -366,6 +371,8 @@ typedef struct {
     uint32_t vkApiVersion;
     unsigned vulkan14Paths;
     BOOL asyncComputeOn;
+    BOOL asyncTransferOn;
+    uint32_t sdmaRingFlags;
     BOOL bufferAddress;
     VkPhysicalDeviceVulkan12Properties descriptorLimits;
     uint32_t maxPerSetDescriptors;
@@ -458,6 +465,7 @@ typedef struct {
     /* Pure C11 Core engines owned by runtime facade. */
     gm_vk_device_t        coreDev;
     gm_managed_mgr_t      managedMgr;
+    gm_bytes_pool_t       bytesPool;
     gm_pipeline_mgr_t     pipeMgr;
     gm_sampler_mgr_t      samplerMgr;
     gm_shader_xlate_ctx_t xlateCtx;
@@ -830,6 +838,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     BOOL _hostReadOnly;
     BOOL _isImported;
     BOOL _hasManaged;
+    BOOL _isRingChunk;
     NSUInteger _heapOff;
     uint64_t _heapAllocId;
     IOSurfaceRef _ios;
@@ -848,6 +857,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
                          error:(NSError **)err;
 - (instancetype)initWithDevice:(id)dev length:(NSUInteger)len options:(MTLResourceOptions)opts
                           heap:(RDNA4Heap *)heap offset:(NSUInteger)offset error:(NSError **)err;
+- (instancetype)initWithDevice:(id)dev bytesRingChunk:(const gm_bytes_chunk_t *)chunk;
 - (id)device;
 - (NSUInteger)length;
 - (NSUInteger)allocatedSize;
@@ -934,7 +944,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     BOOL _allowGpuOpt;
     uint32_t _swizzlePacked;
     uint64_t _vsId;
-    uint64_t _v4ResId;
+    _Atomic uint64_t _v4ResId;
     uint64_t _heapAllocId;
     RDNA4_RES_IVARS
 }

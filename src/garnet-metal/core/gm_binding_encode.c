@@ -141,12 +141,21 @@ void gm_pack_v4_stage_inputs(const gm_stage_slots_t *st,
         uint32_t i = (uint32_t)__builtin_ctzll(tlo);
         tlo &= (tlo - 1ull);
         out->tex_res_id[i] = st->tex_res_ids[i];
+        out->tex_levels[i] = st->tex_meta[i].levels;
+        out->tex_level_base[i] = st->tex_meta[i].level_base;
+        out->tex_int_channels[i] = st->tex_meta[i].int_channels;
+        out->tex_bicubic[i] = st->tex_meta[i].bicubic;
     }
     uint64_t thi = st->tex_mask_hi;
     while (thi) {
         uint32_t i = (uint32_t)__builtin_ctzll(thi);
         thi &= (thi - 1ull);
-        out->tex_res_id[64u + i] = st->tex_res_ids[64u + i];
+        uint32_t idx = 64u + i;
+        out->tex_res_id[idx] = st->tex_res_ids[idx];
+        out->tex_levels[idx] = st->tex_meta[idx].levels;
+        out->tex_level_base[idx] = st->tex_meta[idx].level_base;
+        out->tex_int_channels[idx] = st->tex_meta[idx].int_channels;
+        out->tex_bicubic[idx] = st->tex_meta[idx].bicubic;
     }
 
     uint32_t smask = st->samp_mask;

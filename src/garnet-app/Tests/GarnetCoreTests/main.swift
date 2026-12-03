@@ -615,9 +615,9 @@ struct GarnetCoreTestsRunner {
         try Data("# default denylist\nproc:DefaultBlockedApp\n".utf8).write(to: payload.appendingPathComponent("default-app-denylist.txt"))
 
         for rel in [
-            "recover-uninstall.sh", "deploy-common.sh", "garnettest", "native-translate",
+            "recover-uninstall.sh", "deploy-common.sh", "garnettest",
             "native-bundle-check", "mtlprobe-direct",
-            "com.garnet.native-translate.plist", "com.garnet.recovery.plist"
+            "com.garnet.recovery.plist"
         ] {
             try Data("fixture-\(rel)-\(version)\n".utf8).write(to: payload.appendingPathComponent(rel))
         }
@@ -2485,7 +2485,7 @@ struct GarnetCoreTestsRunner {
         let accelPlist020 = (try? String(contentsOf: upg020Root.appendingPathComponent("Library/Extensions/GarnetAccel.kext/Contents/Info.plist"), encoding: .utf8)) ?? ""
         let metalInfo020 = (try? String(contentsOf: upg020Root.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle/Contents/Info.plist"), encoding: .utf8)) ?? ""
         let manifest020 = (try? PayloadVerifier.parseKVFile(at: upg020Root.appendingPathComponent("Library/Application Support/Garnet/native/MANIFEST.txt"))) ?? [:]
-        let translatePlist020 = (try? String(contentsOf: upg020Root.appendingPathComponent("Library/LaunchDaemons/com.garnet.native-translate.plist"), encoding: .utf8)) ?? ""
+        let translatePlist020Exists = fm.fileExists(atPath: upg020Root.appendingPathComponent("Library/LaunchDaemons/com.garnet.native-translate.plist").path)
         let recoveryPlist020 = (try? String(contentsOf: upg020Root.appendingPathComponent("Library/LaunchDaemons/com.garnet.recovery.plist"), encoding: .utf8)) ?? ""
         let auxKC020 = (try? String(contentsOf: upgAuxURL, encoding: .utf8)) ?? ""
         let deny020 = try DenylistManager.load(env: upg020Env)
@@ -2499,7 +2499,7 @@ struct GarnetCoreTestsRunner {
               && metalInfo020 == "metal-info-0.2.0"
               && manifest020["GARNET_VERSION"] == "0.2.0"
               && manifest020["ACCEL_VERSION"] == "0.2.0"
-              && translatePlist020.contains("0.2.0")
+              && !translatePlist020Exists
               && recoveryPlist020.contains("0.2.0")
               && postStatus020.installedVersion == "0.2.0")
         check("v0.1.2 -> v0.2.0 upgrade preserves user app-denylist.txt, foreign AuxKC kexts, and existing Vulkan ICD",
@@ -2512,24 +2512,20 @@ struct GarnetCoreTestsRunner {
               && fm.isExecutableFile(atPath: upg020Root.appendingPathComponent("usr/local/bin/radv-app").path)
               && postStatus020.vulkanInstalled)
 
-        // End-to-end installer check: legacy auto-launch com.garnet.native-translate.plist is installed on-demand
-        // and never bootstrapped via launchctl on standard ABI v4 installs.
-        let onDemandRoot = tempRoot.appendingPathComponent("sysroot-ondemand-xlate")
+        // End-to-end installer check: legacy com.garnet.native-translate plist, binary, and sockets are retired on install.
+        let onDemandRoot = tempRoot.appendingPathComponent("sysroot-retire-xlate")
         try fm.createDirectory(at: onDemandRoot, withIntermediateDirectories: true)
         let onDemandFix = try buildSyntheticKCsAndPayload(root: onDemandRoot, iopciData: iopci)
-        let legacyTranslateXML = """
-        <?xml version="1.0" encoding="UTF-8"?>
-        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-        <plist version="1.0">
-        <dict>
-            <key>Label</key><string>com.garnet.native-translate</string>
-            <key>RunAtLoad</key><true/>
-            <key>KeepAlive</key><true/>
-        </dict>
-        </plist>
-        """
-        try Data(legacyTranslateXML.utf8).write(to: onDemandFix.payloadDir.appendingPathComponent("com.garnet.native-translate.plist"))
-        try regenerateSHA256SUMS(at: onDemandFix.payloadDir)
+        let legacyLD = onDemandRoot.appendingPathComponent("Library/LaunchDaemons")
+        let legacyBinDir = onDemandRoot.appendingPathComponent("Library/Application Support/Garnet/native")
+        let legacyTmpDir = onDemandRoot.appendingPathComponent("private/tmp")
+        try fm.createDirectory(at: legacyLD, withIntermediateDirectories: true)
+        try fm.createDirectory(at: legacyBinDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: legacyTmpDir, withIntermediateDirectories: true)
+        try Data("legacy-plist\n".utf8).write(to: legacyLD.appendingPathComponent("com.garnet.native-translate.plist"))
+        try Data("legacy-bin\n".utf8).write(to: legacyBinDir.appendingPathComponent("native-translate"))
+        try Data("legacy-sock\n".utf8).write(to: legacyTmpDir.appendingPathComponent("garnet-translate.sock"))
+        try Data("legacy-rdna4m\n".utf8).write(to: legacyTmpDir.appendingPathComponent("rdna4m-old"))
         let onDemandMock = MockCommandRunner()
         let onDemandEnv = HostEnvironment(
             sysRoot: onDemandRoot,
@@ -2543,17 +2539,15 @@ struct GarnetCoreTestsRunner {
             options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
             env: onDemandEnv
         )
-        let installedXlateData = try Data(contentsOf: onDemandRoot.appendingPathComponent("Library/LaunchDaemons/com.garnet.native-translate.plist"))
-        let installedXlateDict = (try? PropertyListSerialization.propertyList(from: installedXlateData, options: [], format: nil)) as? [String: Any]
-        let installedKeepAlive = installedXlateDict?["KeepAlive"] as? [String: Any]
-        let installedPathState = installedKeepAlive?["PathState"] as? [String: Any]
         let launchctlBootstrapCalled = onDemandMock.calls.contains {
             $0.exe == "/bin/launchctl" && ($0.args.first == "bootstrap" || $0.args.first == "load")
         }
-        check("SystemDiskInstaller installs com.garnet.native-translate strictly on-demand without launchctl bootstrap",
+        check("SystemDiskInstaller retires legacy com.garnet.native-translate plist, binary, and sockets without launchctl bootstrap",
               onDemandRes.executed
-              && (installedXlateDict?["RunAtLoad"] as? Bool) == false
-              && (installedPathState?[GarnetPaths.nativeTranslateNoInprocPath] as? Bool) == true
+              && !fm.fileExists(atPath: legacyLD.appendingPathComponent("com.garnet.native-translate.plist").path)
+              && !fm.fileExists(atPath: legacyBinDir.appendingPathComponent("native-translate").path)
+              && !fm.fileExists(atPath: legacyTmpDir.appendingPathComponent("garnet-translate.sock").path)
+              && !fm.fileExists(atPath: legacyTmpDir.appendingPathComponent("rdna4m-old").path)
               && !launchctlBootstrapCalled)
 
         check("OpenCoreMode and OpenCoreInstallMode displayName and CLI parsing use standardized labels",

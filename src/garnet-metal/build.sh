@@ -72,14 +72,17 @@ cat > "${CORE_LIST}" <<EOF
 ${SCRIPT_DIR}/core/gm_gate_policy.c
 ${SCRIPT_DIR}/core/gm_vk_device.c
 ${SCRIPT_DIR}/core/gm_memory_pool.c
+${SCRIPT_DIR}/core/gm_bytes_ring.c
 ${SCRIPT_DIR}/core/gm_managed_lifecycle.c
 ${SCRIPT_DIR}/core/gm_texture_format.c
 ${SCRIPT_DIR}/core/gm_surface_display.c
 ${SCRIPT_DIR}/core/gm_shader_xlate.c
 ${SCRIPT_DIR}/core/gm_pipeline_core.c
 ${SCRIPT_DIR}/core/gm_binding_encode.c
+${SCRIPT_DIR}/core/gm_draw_dirty.c
 ${SCRIPT_DIR}/core/gm_command_sched.c
 ${SCRIPT_DIR}/core/gm_render_compute_encode.c
+${SCRIPT_DIR}/core/gm_sdma_blit.c
 ${SCRIPT_DIR}/core/gm_states_residency.c
 EOF
 

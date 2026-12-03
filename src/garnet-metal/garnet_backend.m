@@ -774,12 +774,16 @@ static void gm_sync_radv_facade_from_core(void) {
     RDNA4R.qfi = d->gfx_qfi;
     RDNA4R.computeQ = d->compute_q;
     RDNA4R.computeQfi = d->compute_qfi;
+    RDNA4R.transferQ = d->transfer_q;
+    RDNA4R.transferQfi = d->transfer_qfi;
     RDNA4R.pc = d->pc;
     RDNA4R.lim = d->props.limits;
     RDNA4R.mp = d->mem_props;
     RDNA4R.vkApiVersion = d->vk_api_version;
     RDNA4R.vulkan14Paths = d->vulkan14_paths;
     RDNA4R.asyncComputeOn = d->async_compute_on ? YES : NO;
+    RDNA4R.asyncTransferOn = d->async_transfer_on ? YES : NO;
+    RDNA4R.sdmaRingFlags = d->async_transfer_on ? GARNET_SDMA_RING_F_KERNEL_ASYNC : 0u;
     RDNA4R.bufferAddress = d->feats.buffer_device_address ? YES : NO;
     RDNA4R.pushDescExt = d->feats.push_descriptor ? YES : NO;
     RDNA4R.maxPushDesc = RDNA4R.pushDescExt ? 32u : 0u;
@@ -1000,6 +1004,9 @@ static void gm_open_radv_once(void) {
     RDNA4P.bmr2 = YES;
     gm_memory_pool_init(&RDNA4P.core, &RDNA4R.coreDev,
                         garnet_pool_recycle_cap(RDNA4R.coreDev.bar.vram_bytes));
+    (void)gm_bytes_pool_init(&RDNA4R.bytesPool, &RDNA4R.coreDev, &RDNA4P.core,
+                             GM_BYTES_RING_DEFAULT_CHUNK_BYTES,
+                             GM_BYTES_RING_DEFAULT_POOL_CAP);
     gm_managed_mgr_init(&RDNA4R.managedMgr, &RDNA4R.coreDev, &RDNA4P.core,
                         RDNA4R.coreDev.bar.vram_bytes);
     gm_pipeline_mgr_init(&RDNA4R.pipeMgr, &RDNA4R.coreDev, sysconf(_SC_NPROCESSORS_ONLN));
