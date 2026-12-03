@@ -2166,12 +2166,16 @@ void n1c_timeline_init(BringupContext &ctx) {
     (void)gTimelineMgr.init(*ctx.dev, ctx.gmc,
                             &n1c_dispatch_timeline_hw_job, nullptr,
                             &sdma_flush_vmid0_cb, nullptr);
-    mes_umq::MesUmqVramHooks umqVram {};
-    umqVram.lock   = &vram_pool_lock_cb;
-    umqVram.unlock = &vram_pool_unlock_cb;
-    umqVram.ctx    = &ctx;
-    gMesUmq.setVramHooks(umqVram);
-    (void)gMesUmq.init(*ctx.dev, ctx.mes);
+    // MES 12.1 UMQ stays default-OFF behind opt-in boot-arg `garnet-mes-umq=1`.
+    uint32_t umqArg = 0u;
+    if (PE_parse_boot_argn("garnet-mes-umq", &umqArg, sizeof(umqArg)) && umqArg == 1u) {
+        mes_umq::MesUmqVramHooks umqVram {};
+        umqVram.lock   = &vram_pool_lock_cb;
+        umqVram.unlock = &vram_pool_unlock_cb;
+        umqVram.ctx    = &ctx;
+        gMesUmq.setVramHooks(umqVram);
+        (void)gMesUmq.init(*ctx.dev, ctx.mes);
+    }
 }
 
 void n1c_timeline_shutdown(BringupContext &ctx) {
