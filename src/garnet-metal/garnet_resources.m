@@ -9,7 +9,7 @@
 #include "garnet_resources_internal.h"
 #include <string.h>
 
-static NSMutableArray<NSValue *> *g_bufReg = nil;
+static NSHashTable<RDNA4Buffer *> *g_bufReg = nil;
 static pthread_mutex_t g_bufRegMu = PTHREAD_MUTEX_INITIALIZER;
 
 static VkBufferUsageFlags gm_metal_buffer_usage_flags(void) {
@@ -86,20 +86,17 @@ GARNET_INTERNAL void rdna4_mem_free(RDNA4Mem *m) {
 }
 
 static void gm_buf_reg_add(RDNA4Buffer *b) {
+    if (!b) return;
     pthread_mutex_lock(&g_bufRegMu);
-    if (!g_bufReg) g_bufReg = [NSMutableArray array];
-    [g_bufReg addObject:[NSValue valueWithNonretainedObject:b]];
+    if (!g_bufReg) g_bufReg = [NSHashTable weakObjectsHashTable];
+    [g_bufReg addObject:b];
     pthread_mutex_unlock(&g_bufRegMu);
 }
 
 static void gm_buf_reg_remove(RDNA4Buffer *b) {
+    if (!b) return;
     pthread_mutex_lock(&g_bufRegMu);
-    for (NSInteger i = (NSInteger)g_bufReg.count - 1; i >= 0; --i) {
-        if ([g_bufReg[(NSUInteger)i] nonretainedObjectValue] == b) {
-            [g_bufReg removeObjectAtIndex:(NSUInteger)i];
-            break;
-        }
-    }
+    [g_bufReg removeObject:b];
     pthread_mutex_unlock(&g_bufRegMu);
 }
 
@@ -107,8 +104,7 @@ GARNET_INTERNAL RDNA4Buffer *rdna4_mtl4_lookup_buffer(id dev, uint64_t gpuAddr, 
     if (!gpuAddr) return nil;
     RDNA4Buffer *found = nil;
     pthread_mutex_lock(&g_bufRegMu);
-    for (NSValue *v in g_bufReg) {
-        RDNA4Buffer *b = [v nonretainedObjectValue];
+    for (RDNA4Buffer *b in g_bufReg) {
         if (!b || !b->_va) continue;
         if (dev && b->_dev && b->_dev != dev) continue;
         if (gpuAddr >= b->_va && gpuAddr <= b->_va + b->_len) {
@@ -193,9 +189,9 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
             return nil;
         }
         _hasManaged = YES;
-        _buf = _managed.shadow_buf;
+        _buf = _managed.active_buf;
         _ptr = _managed.contents;
-        _va = _managed.shadow_va;
+        _va = _managed.active_va;
         gm_buf_reg_add(self);
         return self;
     }
@@ -226,15 +222,20 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     if (heap) {
         /* Sub-allocate from heap backing memory (Private -> VRAM, Shared -> cached GTT). */
         uint64_t off = 0, aid = 0;
-        if (!gm_heap_alloc_ext(&heap->_alloc, (uint64_t)mr.size, (uint64_t)mr.size,
-                               (uint64_t)(mr.alignment ? mr.alignment : 256u), &off, &aid) ||
-            heap->_backing.mem == VK_NULL_HANDLE) {
+        pthread_mutex_lock(&heap->_allocMu);
+        bool allocOk = (heap->_backing.mem != VK_NULL_HANDLE) &&
+                       gm_heap_alloc_ext(&heap->_alloc, (uint64_t)mr.size, (uint64_t)mr.size,
+                                         (uint64_t)(mr.alignment ? mr.alignment : 256u), &off, &aid);
+        pthread_mutex_unlock(&heap->_allocMu);
+        if (!allocOk) {
             vk->destroy_buffer(RDNA4R.dev, _buf, NULL);
             _buf = VK_NULL_HANDLE;
             return nil;
         }
         if (vk->bind_buffer_memory(RDNA4R.dev, _buf, heap->_backing.mem, (VkDeviceSize)off) != VK_SUCCESS) {
+            pthread_mutex_lock(&heap->_allocMu);
             gm_heap_alloc_free(&heap->_alloc, aid);
+            pthread_mutex_unlock(&heap->_allocMu);
             vk->destroy_buffer(RDNA4R.dev, _buf, NULL);
             _buf = VK_NULL_HANDLE;
             return nil;
@@ -305,14 +306,18 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
             }
         } else {
             /* Shared buffer placement: cached GTT by default; >64 MiB tries BAR0 VRAM first
-             * ONLY when GARNET_SHARED_VRAM=1 on Full-BAR, falling back to cached GTT on OOM. */
+             * ONLY when GARNET_SHARED_VRAM=1 on Full-BAR, falling back to cached GTT on OOM.
+             * Zero-fill when bytes == NULL (unless internal RDNA4_OPT_NOZERO is set) and honor mr.memoryTypeBits. */
             gm_mem_alloc_t a;
             bool fellBack = false;
-            VkResult sr = gm_memory_pool_alloc_shared_buffer(&RDNA4P.core, false, (uint32_t)_sm,
-                                                             (uint64_t)mr.size,
-                                                             (uint64_t)(mr.alignment ? mr.alignment : 256u),
-                                                             RDNA4R.coreDev.bar.shared_vram_opt_in,
-                                                             &a, &fellBack);
+            bool wantZero = (bytes == NULL) && !(_opts & RDNA4_OPT_NOZERO);
+            VkResult sr = gm_memory_pool_alloc_shared_buffer_ex(&RDNA4P.core, mr.memoryTypeBits, false,
+                                                                (uint32_t)_sm,
+                                                                (uint64_t)mr.size,
+                                                                (uint64_t)(mr.alignment ? mr.alignment : 256u),
+                                                                RDNA4R.coreDev.bar.shared_vram_opt_in,
+                                                                wantZero,
+                                                                &a, &fellBack);
             if (sr != VK_SUCCESS) {
                 vk->destroy_buffer(RDNA4R.dev, _buf, NULL);
                 _buf = VK_NULL_HANDLE;
@@ -410,27 +415,49 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     return self;
 }
 
+typedef struct {
+    void      *block_retained;
+    void      *ptr;
+    NSUInteger len;
+} gm_nocopy_dealloc_ctx_t;
+
+static void gm_nocopy_dealloc_cb(void *arg) {
+    gm_nocopy_dealloc_ctx_t *c = (gm_nocopy_dealloc_ctx_t *)arg;
+    if (!c) return;
+    void (^blk)(void *, NSUInteger) = (__bridge_transfer void (^)(void *, NSUInteger))c->block_retained;
+    if (blk && c->ptr) blk(c->ptr, c->len);
+    free(c);
+}
+
 - (void)dealloc {
     gm_buf_reg_remove(self);
+    uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
     if (_hasManaged) {
-        uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
         gm_managed_buf_destroy(&RDNA4R.managedMgr, &_managed, ser);
         _buf = VK_NULL_HANDLE;
         _ptr = NULL;
     } else {
-        if (_buf != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.destroy_buffer) {
-            RDNA4R.coreDev.vk.destroy_buffer(RDNA4R.dev, _buf, NULL);
-            _buf = VK_NULL_HANDLE;
-        }
+        VkBuffer deferBuf = _buf;
+        _buf = VK_NULL_HANDLE;
         if (_hpHeap && _heapAllocId) {
-            gm_heap_alloc_free(&((RDNA4Heap *)_hpHeap)->_alloc, _heapAllocId);
+            if (deferBuf != VK_NULL_HANDLE && RDNA4R.ok) {
+                gm_memory_pool_defer_buffer(&RDNA4P.core, deferBuf, VK_NULL_HANDLE, 0ull, 0u, false, ser);
+            }
+            rdna4_heap_defer_span_free((RDNA4Heap *)_hpHeap, _heapAllocId, ser);
+            _heapAllocId = 0ull;
         } else if (!_hpHeap && _mem.mem != VK_NULL_HANDLE) {
-            if (_isImported && RDNA4R.ok && RDNA4R.coreDev.vk.free_memory) {
-                RDNA4R.coreDev.vk.free_memory(RDNA4R.dev, _mem.mem, NULL);
+            if (_isImported && RDNA4R.ok) {
+                gm_memory_pool_defer_buffer(&RDNA4P.core, deferBuf, _mem.mem,
+                                            (uint64_t)_mem.size, _mem.mt, false, ser);
                 memset(&_mem, 0, sizeof(_mem));
             } else {
+                if (deferBuf != VK_NULL_HANDLE && RDNA4R.ok) {
+                    gm_memory_pool_defer_buffer(&RDNA4P.core, deferBuf, VK_NULL_HANDLE, 0ull, 0u, false, ser);
+                }
                 rdna4_mem_free(&_mem);
             }
+        } else if (deferBuf != VK_NULL_HANDLE && RDNA4R.ok) {
+            gm_memory_pool_defer_buffer(&RDNA4P.core, deferBuf, VK_NULL_HANDLE, 0ull, 0u, false, ser);
         }
     }
     if (_ios) {
@@ -439,7 +466,17 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     }
     if (_deallocator) {
         void *orig = _origHostPtr ? _origHostPtr : _ptr;
-        if (orig) _deallocator(orig, _len);
+        if (orig) {
+            gm_nocopy_dealloc_ctx_t *dc = (gm_nocopy_dealloc_ctx_t *)malloc(sizeof(*dc));
+            if (dc) {
+                dc->block_retained = (void *)CFBridgingRetain(_deallocator);
+                dc->ptr = orig;
+                dc->len = _len;
+                gm_memory_pool_defer_callback(&RDNA4P.core, gm_nocopy_dealloc_cb, dc, ser);
+            } else {
+                _deallocator(orig, _len);
+            }
+        }
         _deallocator = nil;
     }
 }

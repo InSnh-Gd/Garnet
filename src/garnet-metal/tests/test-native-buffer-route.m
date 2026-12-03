@@ -10,8 +10,8 @@ static PFN_vkQueueSubmit routeSubmit;
 static dispatch_semaphore_t routeEntered, routeRelease;
 
 static void routeNote(char c) {
-    int r = pthread_mutex_trylock(&RDNA4R.qlock);
-    if (r != EBUSY) { routeBad++; if (!r) pthread_mutex_unlock(&RDNA4R.qlock); }
+    int r = pthread_mutex_trylock(&RDNA4R.coreDev.queue_mu.mu);
+    if (r != EBUSY) { routeBad++; if (!r) pthread_mutex_unlock(&RDNA4R.coreDev.queue_mu.mu); }
     if (routeLength + 1 < sizeof routeTrace) {
         routeTrace[routeLength++] = c; routeTrace[routeLength] = 0;
     } else routeBad++;

@@ -128,6 +128,7 @@ VkResult gm_cmd_sched_init(gm_cmd_sched_t *s, gm_vk_device_t *vkd,
     s->vkd = vkd;
     s->managed_mgr = mmgr;
     s->pool = pool;
+    gm_mutex_init(&s->sched_mu, GM_LOCK_RANK_CACHE, "sched_mu");
     bool serial_kill = force_serial_queue || (access(GM_SERIAL_QUEUE_KILL, F_OK) == 0);
     s->max_inflight = serial_kill ? 1u : GM_QPIPE_MAX_DEPTH;
     s->next_cb_id = 1ull;
@@ -152,11 +153,12 @@ void gm_cmd_sched_destroy(gm_cmd_sched_t *s) {
         if (s->managed_timeline != VK_NULL_HANDLE)
             s->vkd->vk.destroy_semaphore(s->vkd->dev, s->managed_timeline, NULL);
     }
+    gm_mutex_destroy(&s->sched_mu);
     memset(s, 0, sizeof(*s));
 }
 
-uint32_t gm_cmd_sched_elide_superseded_disp(gm_cmd_sched_t *s, uint32_t sid, uint64_t newer_order) {
-    if (!s || sid == 0u) return 0u;
+static uint32_t gm_cmd_sched_elide_superseded_disp_locked(gm_cmd_sched_t *s, uint32_t sid,
+                                                          uint64_t newer_order) {
     uint32_t elided = 0u;
     for (uint32_t i = 0u; i < s->fifo_count; ++i) {
         uint32_t idx = (s->fifo_head + i) % GM_QPIPE_MAX_DEPTH;
@@ -172,25 +174,45 @@ uint32_t gm_cmd_sched_elide_superseded_disp(gm_cmd_sched_t *s, uint32_t sid, uin
     return elided;
 }
 
+uint32_t gm_cmd_sched_elide_superseded_disp(gm_cmd_sched_t *s, uint32_t sid, uint64_t newer_order) {
+    if (!s || sid == 0u) return 0u;
+    gm_mutex_lock(&s->sched_mu);
+    uint32_t elided = gm_cmd_sched_elide_superseded_disp_locked(s, sid, newer_order);
+    gm_mutex_unlock(&s->sched_mu);
+    return elided;
+}
+
+static uint32_t gm_emit_buf_dirty_copies_locked(gm_cmd_sched_t *s, gm_managed_buf_t *b,
+                                                VkCommandBuffer upload_cmd) {
+    if (!s || !s->managed_mgr || !b || !b->managed_dual) return 0u;
+    uint32_t total = 0u;
+    while (b->dirty.count > 0u) {
+        garnet_managed_range_t ranges[GARNET_MANAGED_MAX_RANGES];
+        uint32_t n = gm_managed_drain_buf_dirty_locked(s->managed_mgr, b, ranges, GARNET_MANAGED_MAX_RANGES);
+        if (n == 0u) break;
+        if (upload_cmd != VK_NULL_HANDLE && s->vkd && s->vkd->vk.cmd_copy_buffer) {
+            VkBufferCopy copies[GARNET_MANAGED_MAX_RANGES];
+            for (uint32_t i = 0u; i < n; ++i) {
+                copies[i] = (VkBufferCopy){
+                    .srcOffset = ranges[i].offset,
+                    .dstOffset = ranges[i].offset,
+                    .size      = ranges[i].length,
+                };
+            }
+            s->vkd->vk.cmd_copy_buffer(upload_cmd, b->shadow_buf, b->vram_buf, n, copies);
+        }
+        s->managed_ranges_uploaded += n;
+        total += n;
+    }
+    return total;
+}
+
 static uint32_t gm_emit_buf_dirty_copies(gm_cmd_sched_t *s, gm_managed_buf_t *b,
                                          VkCommandBuffer upload_cmd) {
     if (!s || !s->managed_mgr || !b || !b->managed_dual) return 0u;
-    garnet_managed_range_t ranges[GARNET_MANAGED_MAX_RANGES];
-    uint32_t n = gm_managed_drain_buf_dirty(s->managed_mgr, b, ranges, GARNET_MANAGED_MAX_RANGES);
-    if (n == 0u) return 0u;
-
-    if (upload_cmd != VK_NULL_HANDLE && s->vkd && s->vkd->vk.cmd_copy_buffer) {
-        VkBufferCopy copies[GARNET_MANAGED_MAX_RANGES];
-        for (uint32_t i = 0u; i < n; ++i) {
-            copies[i] = (VkBufferCopy){
-                .srcOffset = ranges[i].offset,
-                .dstOffset = ranges[i].offset,
-                .size      = ranges[i].length,
-            };
-        }
-        s->vkd->vk.cmd_copy_buffer(upload_cmd, b->shadow_buf, b->vram_buf, n, copies);
-    }
-    s->managed_ranges_uploaded += n;
+    gm_mutex_lock(&s->managed_mgr->mu);
+    uint32_t n = gm_emit_buf_dirty_copies_locked(s, b, upload_cmd);
+    gm_mutex_unlock(&s->managed_mgr->mu);
     return n;
 }
 
@@ -202,18 +224,14 @@ uint32_t gm_cmd_sched_prepare_managed_uploads(gm_cmd_sched_t *s, gm_cb_state_t *
 
     uint32_t total_ranges = 0u;
     if (cb->uses_indirect_addressing) {
-        /* Fail closed: drain ALL dirty dual-copy Managed buffers globally. */
+        /* Fail closed: iterate the ENTIRE managed list under managed_mgr->mu (no 256 cap, no UAF). */
         s->managed_global_flushes++;
-        /* Snapshot pointers under Rank 5 managed_dirty_mu, then drain cleanly. */
-        gm_managed_buf_t *list[256];
-        uint32_t nlist = 0u;
         gm_mutex_lock(&s->managed_mgr->mu);
-        for (gm_managed_buf_t *b = s->managed_mgr->head; b && nlist < 256u; b = b->next) {
-            if (b->managed_dual && b->dirty.count > 0u) list[nlist++] = b;
+        for (gm_managed_buf_t *b = s->managed_mgr->head; b; b = b->next) {
+            if (b->managed_dual && b->dirty.count > 0u)
+                total_ranges += gm_emit_buf_dirty_copies_locked(s, b, upload_cmd);
         }
         gm_mutex_unlock(&s->managed_mgr->mu);
-        for (uint32_t i = 0u; i < nlist; ++i)
-            total_ranges += gm_emit_buf_dirty_copies(s, list[i], upload_cmd);
     } else {
         /* CB-scoped dirty upload filtering: only buffers touched by this CB. */
         s->managed_cb_scoped_flushes++;
@@ -250,15 +268,25 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
     }
     if (cb->status == GM_CB_STATUS_ERROR)
         return VK_ERROR_NOT_PERMITTED_KHR;
-    if (s->fifo_count >= s->max_inflight)
+
+    /* Atomically reserve a FIFO slot under sched_mu before acquiring queue mutex (Rank 2)
+     * so concurrent gfx + compute submissions never TOCTOU-overflow GM_QPIPE_MAX_DEPTH. */
+    gm_mutex_lock(&s->sched_mu);
+    if (s->fifo_count + s->reserved_inflight >= s->max_inflight) {
+        gm_mutex_unlock(&s->sched_mu);
         return VK_NOT_READY;
+    }
+    s->reserved_inflight++;
+    gm_mutex_unlock(&s->sched_mu);
 
     gm_mutex_t *qmu = cb->uses_compute_queue ? &s->vkd->compute_q_mu : &s->vkd->queue_mu;
     VkQueue q = cb->uses_compute_queue ? s->vkd->compute_q : s->vkd->gfx_q;
 
     gm_mutex_lock(qmu);
     if (cb->has_disp_copy && !cb->disp_copy_superseded) {
-        (void)gm_cmd_sched_elide_superseded_disp(s, cb->disp_sid, cb->disp_commit_order);
+        gm_mutex_lock(&s->sched_mu);
+        (void)gm_cmd_sched_elide_superseded_disp_locked(s, cb->disp_sid, cb->disp_commit_order);
+        gm_mutex_unlock(&s->sched_mu);
     }
 
     VkCommandBuffer cmds[3];
@@ -339,27 +367,37 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
     if (r == VK_ERROR_DEVICE_LOST) {
         gm_vk_quarantine(s->vkd, r);
         gm_cb_fail(cb, -EIO);
+        gm_mutex_lock(&s->sched_mu);
+        if (s->reserved_inflight > 0u) s->reserved_inflight--;
+        gm_mutex_unlock(&s->sched_mu);
         gm_mutex_unlock(qmu);
         return r;
     }
     if (r != VK_SUCCESS) {
         gm_cb_fail(cb, -EIO);
+        gm_mutex_lock(&s->sched_mu);
+        if (s->reserved_inflight > 0u) s->reserved_inflight--;
+        gm_mutex_unlock(&s->sched_mu);
         gm_mutex_unlock(qmu);
         return r;
     }
 
+    gm_mutex_lock(&s->sched_mu);
+    if (s->reserved_inflight > 0u) s->reserved_inflight--;
     uint32_t tail_idx = (s->fifo_head + s->fifo_count) % GM_QPIPE_MAX_DEPTH;
     s->fifo[tail_idx] = cb;
     s->fifo_count++;
     s->cur_inflight = s->fifo_count;
     cb->status = GM_CB_STATUS_SCHEDULED;
     s->cblog.cur.submitted++;
+    gm_mutex_unlock(&s->sched_mu);
     gm_mutex_unlock(qmu);
     return VK_SUCCESS;
 }
 
-gm_cb_state_t *gm_cmd_sched_complete_next_fifo(gm_cmd_sched_t *s) {
-    if (!s || s->fifo_count == 0u) return NULL;
+static gm_cb_state_t *gm_cmd_sched_pop_head_locked(gm_cmd_sched_t *s, uint64_t *out_serial) {
+    if (out_serial) *out_serial = 0ull;
+    if (s->fifo_count == 0u) return NULL;
     gm_cb_state_t *cb = s->fifo[s->fifo_head];
     s->fifo[s->fifo_head] = NULL;
     s->fifo_head = (s->fifo_head + 1u) % GM_QPIPE_MAX_DEPTH;
@@ -367,10 +405,79 @@ gm_cb_state_t *gm_cmd_sched_complete_next_fifo(gm_cmd_sched_t *s) {
     s->cur_inflight = s->fifo_count;
     if (cb) {
         if (cb->status != GM_CB_STATUS_ERROR) cb->status = GM_CB_STATUS_COMPLETED;
-        if (s->pool) gm_memory_pool_complete_serial(s->pool, cb->submit_serial);
+        if (out_serial) *out_serial = cb->submit_serial;
         s->cblog.cur.completed++;
     }
     return cb;
+}
+
+gm_cb_state_t *gm_cmd_sched_complete_next_fifo(gm_cmd_sched_t *s) {
+    if (!s) return NULL;
+    uint64_t ser = 0ull;
+    gm_mutex_lock(&s->sched_mu);
+    gm_cb_state_t *cb = gm_cmd_sched_pop_head_locked(s, &ser);
+    gm_mutex_unlock(&s->sched_mu);
+    if (cb && s->pool && ser) gm_memory_pool_complete_serial(s->pool, ser);
+    return cb;
+}
+
+bool gm_cmd_sched_peek_oldest(gm_cmd_sched_t *s, uint64_t *out_signal_val,
+                              bool *out_uses_compute_queue) {
+    if (!s) return false;
+    gm_mutex_lock(&s->sched_mu);
+    if (s->fifo_count == 0u || !s->fifo[s->fifo_head]) {
+        gm_mutex_unlock(&s->sched_mu);
+        return false;
+    }
+    gm_cb_state_t *oldest = s->fifo[s->fifo_head];
+    if (out_signal_val) *out_signal_val = oldest->signal_val;
+    if (out_uses_compute_queue) *out_uses_compute_queue = oldest->uses_compute_queue;
+    gm_mutex_unlock(&s->sched_mu);
+    return true;
+}
+
+gm_cb_state_t *gm_cmd_sched_complete_if_head(gm_cmd_sched_t *s, uint64_t signal_val,
+                                             bool uses_compute_queue) {
+    if (!s) return NULL;
+    uint64_t ser = 0ull;
+    gm_cb_state_t *cb = NULL;
+    gm_mutex_lock(&s->sched_mu);
+    if (s->fifo_count > 0u && s->fifo[s->fifo_head]) {
+        gm_cb_state_t *head = s->fifo[s->fifo_head];
+        if (head->signal_val == signal_val && head->uses_compute_queue == uses_compute_queue) {
+            cb = gm_cmd_sched_pop_head_locked(s, &ser);
+        }
+    }
+    gm_mutex_unlock(&s->sched_mu);
+    if (cb && s->pool && ser) gm_memory_pool_complete_serial(s->pool, ser);
+    return cb;
+}
+
+uint32_t gm_cmd_sched_complete_up_to(gm_cmd_sched_t *s, const gm_cb_state_t *target) {
+    if (!s || !target) return 0u;
+    uint64_t max_ser = 0ull;
+    uint32_t popped = 0u;
+    gm_mutex_lock(&s->sched_mu);
+    bool in_fifo = false;
+    for (uint32_t i = 0u; i < s->fifo_count; ++i) {
+        uint32_t idx = (s->fifo_head + i) % GM_QPIPE_MAX_DEPTH;
+        if (s->fifo[idx] == target) { in_fifo = true; break; }
+    }
+    while (in_fifo && s->fifo_count > 0u) {
+        gm_cb_state_t *head = s->fifo[s->fifo_head];
+        if (!head || head->uses_compute_queue != target->uses_compute_queue ||
+            head->signal_val > target->signal_val) {
+            break;
+        }
+        uint64_t ser = 0ull;
+        (void)gm_cmd_sched_pop_head_locked(s, &ser);
+        if (ser > max_ser) max_ser = ser;
+        popped++;
+        if (head == target) break;
+    }
+    gm_mutex_unlock(&s->sched_mu);
+    if (popped > 0u && s->pool && max_ser) gm_memory_pool_complete_serial(s->pool, max_ser);
+    return popped;
 }
 
 void gm_cblog_init(gm_cblog_t *log) {

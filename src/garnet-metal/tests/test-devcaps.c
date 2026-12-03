@@ -91,7 +91,10 @@ int main(void) {
     CHECK("WindowServer retains its unbudgeted pool",
         rdna4dc_from_native_memory(&native, 1).allocation_budget == 15 * GIB &&
         rdna4dc_from_native_memory(&native, 1).working_set == 15 * GIB);
-    CHECK("a memory-only snapshot does not invent higher compute limits", cold.invocations == fallback.invocations && cold.shared_memory == fallback.shared_memory);
+    CHECK("a valid native snapshot exposes RDNA4 compute defaults for lazy probes",
+        cold.invocations == 1024 && cold.workgroup_size[0] == 1024 &&
+        cold.workgroup_size[1] == 1024 && cold.workgroup_size[2] == 64 &&
+        cold.shared_memory == 32768);
     const rdna4dc_native_memory malformed[] = {
         {0}, {2, 16 * GIB, 15 * GIB, 217 * MIB, 14 * GIB, GIB, 0},
         {1, GIB, 2 * GIB, MIB, GIB, GIB, 0}, {1, GIB, GIB, 2 * GIB, GIB, GIB, 0},

@@ -126,6 +126,13 @@ bool gm_blit_record_fill_buffer(gm_vk_device_t *vkd, gm_cb_state_t *cb, VkComman
                                 VkBuffer dst, uint64_t dst_off, uint64_t dst_len,
                                 bool dst_read_only, uint64_t fill_size, uint8_t value);
 
+/* Fill buffer supporting arbitrary unaligned byte offsets/lengths via an 8-byte staging slice
+ * filled with `value`, reserving vkCmdFillBuffer strictly for the 4-byte-aligned interior. */
+bool gm_blit_record_fill_buffer_staged(gm_vk_device_t *vkd, gm_cb_state_t *cb, VkCommandBuffer cmd,
+                                       VkBuffer dst, uint64_t dst_off, uint64_t dst_len,
+                                       bool dst_read_only, uint64_t fill_size, uint8_t value,
+                                       VkBuffer stg_buf, uint64_t stg_off);
+
 /* Metal 4 copyFromTensor: strided span planner -> vkCmdCopyBuffer regions. */
 bool gm_blit_record_tensor_copy(gm_vk_device_t *vkd, gm_cb_state_t *cb, VkCommandBuffer cmd,
                                 VkBuffer src, uint64_t src_base, uint64_t src_len,

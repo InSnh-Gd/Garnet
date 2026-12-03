@@ -500,7 +500,7 @@ static void setupRuntime(RunMode mode) {
     RDNA4R.mp.memoryTypeCount = 1;
     RDNA4R.mp.memoryTypes[0].propertyFlags =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    pthread_mutex_init(&RDNA4R.qlock, NULL);
+    gm_mutex_init(&RDNA4R.coreDev.queue_mu, GM_LOCK_RANK_QUEUE, "queue_mu");
 
     RDNA4Caps = rdna4dc_fallback();
     RDNA4Caps.buffer_length = UINT64_C(8) << 30;

@@ -186,20 +186,97 @@ static void gm_pool_destroy_vk_mem(gm_memory_pool_t *p, VkDeviceMemory mem,
         atomic_fetch_sub_explicit(&p->vram_alloc_total, size, memory_order_acq_rel);
 }
 
+typedef struct {
+    gm_retire_cb_fn cb;
+    void           *ctx;
+} gm_retire_cb_entry_t;
+
+typedef struct {
+    gm_retire_cb_entry_t  inline_buf[16];
+    gm_retire_cb_entry_t *heap_buf;
+    size_t                count;
+    size_t                cap;
+} gm_retire_cb_list_t;
+
+static void gm_retire_cb_list_push(gm_retire_cb_list_t *l, gm_retire_cb_fn cb, void *ctx) {
+    if (!l || !cb) return;
+    if (l->count < 16u && !l->heap_buf) {
+        l->inline_buf[l->count++] = (gm_retire_cb_entry_t){ .cb = cb, .ctx = ctx };
+        return;
+    }
+    if (l->count >= l->cap) {
+        size_t nc = l->cap ? l->cap * 2u : 32u;
+        gm_retire_cb_entry_t *nb = (gm_retire_cb_entry_t *)malloc(nc * sizeof(*nb));
+        if (!nb) return;
+        if (l->heap_buf) {
+            memcpy(nb, l->heap_buf, l->count * sizeof(*nb));
+            free(l->heap_buf);
+        } else {
+            memcpy(nb, l->inline_buf, l->count * sizeof(*nb));
+        }
+        l->heap_buf = nb;
+        l->cap = nc;
+    }
+    l->heap_buf[l->count++] = (gm_retire_cb_entry_t){ .cb = cb, .ctx = ctx };
+}
+
+static void gm_retire_cb_list_run(gm_retire_cb_list_t *l) {
+    if (!l || l->count == 0u) return;
+    gm_retire_cb_entry_t *arr = l->heap_buf ? l->heap_buf : l->inline_buf;
+    for (size_t i = 0u; i < l->count; ++i) {
+        if (arr[i].cb) arr[i].cb(arr[i].ctx);
+    }
+    free(l->heap_buf);
+    l->heap_buf = NULL;
+    l->count = 0u;
+    l->cap = 0u;
+}
+
+static void gm_pool_destroy_retire_item(gm_memory_pool_t *p, const gm_retire_item_t *it,
+                                        gm_retire_cb_list_t *cbs) {
+    if (!p || !it) return;
+    if (it->view != VK_NULL_HANDLE && p->vkd && p->vkd->vk.destroy_image_view)
+        p->vkd->vk.destroy_image_view(p->vkd->dev, it->view, NULL);
+    if (it->img != VK_NULL_HANDLE && p->vkd && p->vkd->vk.destroy_image)
+        p->vkd->vk.destroy_image(p->vkd->dev, it->img, NULL);
+    if (it->buf != VK_NULL_HANDLE && p->vkd && p->vkd->vk.destroy_buffer)
+        p->vkd->vk.destroy_buffer(p->vkd->dev, it->buf, NULL);
+    if (it->mem != VK_NULL_HANDLE)
+        gm_pool_destroy_vk_mem(p, it->mem, it->size, it->is_device_local, NULL);
+    if (it->cb) {
+        if (cbs) gm_retire_cb_list_push(cbs, it->cb, it->cb_ctx);
+        else it->cb(it->cb_ctx);
+    }
+}
+
+static void gm_slab_release_span_locked(gm_slab_t *s, uint64_t offset, uint64_t size) {
+    if (!s || !s->active) return;
+    for (size_t i = 0u; i < s->suballoc.count; ++i) {
+        if (s->suballoc.spans[i].offset == offset && s->suballoc.spans[i].size == size) {
+            gm_heap_alloc_free(&s->suballoc, s->suballoc.spans[i].id);
+            break;
+        }
+    }
+    if (s->live_subs > 0u) s->live_subs--;
+}
+
 void gm_memory_pool_destroy(gm_memory_pool_t *p) {
     if (!p) return;
+    gm_retire_cb_list_t cbs = { 0 };
     gm_mutex_lock(&p->pool_mu);
     for (size_t i = 0u; i < p->nretired; ++i) {
-        if (p->retired[i].buf != VK_NULL_HANDLE && p->vkd && p->vkd->vk.destroy_buffer)
-            p->vkd->vk.destroy_buffer(p->vkd->dev, p->retired[i].buf, NULL);
-        if (p->retired[i].mem != VK_NULL_HANDLE)
-            gm_pool_destroy_vk_mem(p, p->retired[i].mem, p->retired[i].size,
-                                   p->retired[i].is_device_local, NULL);
+        gm_pool_destroy_retire_item(p, &p->retired[i], &cbs);
     }
     free(p->retired);
     p->retired = NULL;
     p->nretired = 0u;
+    p->retire_cap = 0u;
     p->retire_backlog_bytes = 0ull;
+
+    free(p->slab_deferred);
+    p->slab_deferred = NULL;
+    p->nslab_deferred = 0u;
+    p->slab_deferred_cap = 0u;
 
     for (size_t i = 0u; i < p->nrecycled; ++i) {
         gm_pool_destroy_vk_mem(p, p->recycled[i].mem, p->recycled[i].size,
@@ -221,6 +298,7 @@ void gm_memory_pool_destroy(gm_memory_pool_t *p) {
     p->slabs = NULL;
     p->nslabs = 0u;
     gm_mutex_unlock(&p->pool_mu);
+    gm_retire_cb_list_run(&cbs);
     gm_mutex_destroy(&p->pool_mu);
 }
 
@@ -241,10 +319,18 @@ void gm_memory_pool_complete_serial(gm_memory_pool_t *p, uint64_t completed) {
 
 void gm_memory_pool_account_logical(gm_memory_pool_t *p, int64_t delta_bytes) {
     if (!p || delta_bytes == 0) return;
-    if (delta_bytes > 0)
+    if (delta_bytes > 0) {
         atomic_fetch_add_explicit(&p->alloc_total, (uint64_t)delta_bytes, memory_order_acq_rel);
-    else
-        atomic_fetch_sub_explicit(&p->alloc_total, (uint64_t)(-delta_bytes), memory_order_acq_rel);
+    } else {
+        uint64_t sub = (uint64_t)(-delta_bytes);
+        uint64_t cur = atomic_load_explicit(&p->alloc_total, memory_order_acquire);
+        for (;;) {
+            uint64_t next = (cur >= sub) ? (cur - sub) : 0ull;
+            if (atomic_compare_exchange_weak_explicit(&p->alloc_total, &cur, next,
+                                                      memory_order_acq_rel, memory_order_acquire))
+                break;
+        }
+    }
 }
 
 void gm_memory_pool_account_vram(gm_memory_pool_t *p, int64_t delta_bytes) {
@@ -261,16 +347,27 @@ static bool gm_mem_type_is_device_local(const gm_vk_device_t *vkd, uint32_t mem_
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u;
 }
 
-static void gm_pool_reap_locked(gm_memory_pool_t *p, uint64_t completed, uint64_t now_ns) {
-    /* 1. Drain completed deferred buffer/memory retirements. */
+static void gm_pool_reap_locked(gm_memory_pool_t *p, uint64_t completed, uint64_t now_ns,
+                                gm_retire_cb_list_t *cbs) {
+    /* 0. Reclaim completed per-span deferred slab frees (without stalling whole slabs). */
+    size_t keep_sd = 0u;
+    for (size_t i = 0u; i < p->nslab_deferred; ++i) {
+        gm_slab_deferred_free_t *sd = &p->slab_deferred[i];
+        if (sd->retire_serial <= completed) {
+            if (sd->slab_idx < p->nslabs && p->slabs[sd->slab_idx].active) {
+                gm_slab_release_span_locked(&p->slabs[sd->slab_idx], sd->offset, sd->size);
+            }
+        } else {
+            p->slab_deferred[keep_sd++] = *sd;
+        }
+    }
+    p->nslab_deferred = keep_sd;
+
+    /* 1. Drain completed deferred buffer/image/view/memory/callback retirements. */
     size_t keep = 0u;
     for (size_t i = 0u; i < p->nretired; ++i) {
         if (p->retired[i].retire_serial <= completed) {
-            if (p->retired[i].buf != VK_NULL_HANDLE && p->vkd && p->vkd->vk.destroy_buffer)
-                p->vkd->vk.destroy_buffer(p->vkd->dev, p->retired[i].buf, NULL);
-            if (p->retired[i].mem != VK_NULL_HANDLE)
-                gm_pool_destroy_vk_mem(p, p->retired[i].mem, p->retired[i].size,
-                                       p->retired[i].is_device_local, NULL);
+            gm_pool_destroy_retire_item(p, &p->retired[i], cbs);
             if (p->retire_backlog_bytes >= p->retired[i].size)
                 p->retire_backlog_bytes -= p->retired[i].size;
             else
@@ -317,9 +414,11 @@ static void gm_pool_reap_locked(gm_memory_pool_t *p, uint64_t completed, uint64_
 void gm_memory_pool_reap(gm_memory_pool_t *p, uint64_t completed_serial, uint64_t now_ns) {
     if (!p) return;
     gm_memory_pool_complete_serial(p, completed_serial);
+    gm_retire_cb_list_t cbs = { 0 };
     gm_mutex_lock(&p->pool_mu);
-    gm_pool_reap_locked(p, atomic_load_explicit(&p->completed_serial, memory_order_acquire), now_ns);
+    gm_pool_reap_locked(p, atomic_load_explicit(&p->completed_serial, memory_order_acquire), now_ns, &cbs);
     gm_mutex_unlock(&p->pool_mu);
+    gm_retire_cb_list_run(&cbs);
 }
 
 VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
@@ -340,8 +439,9 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
     const uint64_t now_ns = p->vkd->plat.now_ns_fn
         ? p->vkd->plat.now_ns_fn(p->vkd->plat.ctx) : gm_posix_now_ns(NULL);
 
+    gm_retire_cb_list_t cbs = { 0 };
     gm_mutex_lock(&p->pool_mu);
-    gm_pool_reap_locked(p, completed, now_ns);
+    gm_pool_reap_locked(p, completed, now_ns, &cbs);
 
     /* 1. Try slab sub-allocation for small allocations (<= 256 KiB). */
     if (allow_suballoc && size <= GM_POOL_SUBALLOC_MAX_BYTES) {
@@ -363,7 +463,9 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
                 out->slab_idx = (uint32_t)i;
                 out->mapped = s->mapped ? ((uint8_t *)s->mapped + off) : NULL;
                 if (zero_fill && out->mapped) memset(out->mapped, 0, (size_t)size);
+                gm_memory_pool_account_logical(p, (int64_t)size);
                 gm_mutex_unlock(&p->pool_mu);
+                gm_retire_cb_list_run(&cbs);
                 return VK_SUCCESS;
             }
         }
@@ -376,8 +478,13 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
         if (!in_backoff) {
             uint64_t slab_sz = is_dev_local ? GM_POOL_VRAM_SLAB_BYTES : GM_POOL_GTT_SLAB_BYTES;
             if (slab_sz < GM_POOL_MIN_SLAB_BYTES) slab_sz = GM_POOL_MIN_SLAB_BYTES;
+            VkMemoryAllocateFlagsInfo slab_flags = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                .flags = p->vkd->feats.buffer_device_address ? VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT : 0u,
+            };
             VkMemoryAllocateInfo mai = {
                 .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .pNext = slab_flags.flags ? &slab_flags : NULL,
                 .allocationSize = slab_sz,
                 .memoryTypeIndex = mem_type,
             };
@@ -403,6 +510,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
                         if (!ns) {
                             gm_pool_destroy_vk_mem(p, slab_mem, slab_sz, is_dev_local, mapped);
                             gm_mutex_unlock(&p->pool_mu);
+                            gm_retire_cb_list_run(&cbs);
                             return VK_ERROR_OUT_OF_HOST_MEMORY;
                         }
                         p->slabs = ns;
@@ -433,7 +541,9 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
                     out->slab_idx = (uint32_t)slot;
                     out->mapped = s->mapped ? ((uint8_t *)s->mapped + off) : NULL;
                     if (zero_fill && out->mapped) memset(out->mapped, 0, (size_t)size);
+                    gm_memory_pool_account_logical(p, (int64_t)size);
                     gm_mutex_unlock(&p->pool_mu);
+                    gm_retire_cb_list_run(&cbs);
                     return VK_SUCCESS;
                 }
             } else {
@@ -461,11 +571,14 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
         p->recycled[i] = p->recycled[p->nrecycled - 1u];
         p->nrecycled--;
         if (zero_fill && out->mapped) memset(out->mapped, 0, (size_t)size);
+        gm_memory_pool_account_logical(p, (int64_t)out->size);
         gm_mutex_unlock(&p->pool_mu);
+        gm_retire_cb_list_run(&cbs);
         return VK_SUCCESS;
     }
 
     gm_mutex_unlock(&p->pool_mu);
+    gm_retire_cb_list_run(&cbs);
 
     /* 3. Direct standalone Vulkan allocation. */
     VkMemoryAllocateFlagsInfo flags_info = {
@@ -490,6 +603,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
     }
     if (is_dev_local)
         atomic_fetch_add_explicit(&p->vram_alloc_total, size, memory_order_acq_rel);
+    gm_memory_pool_account_logical(p, (int64_t)size);
 
     out->mem = mem;
     out->offset = 0ull;
@@ -501,25 +615,67 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
     return VK_SUCCESS;
 }
 
+static void gm_pool_push_retire_locked(gm_memory_pool_t *p, const gm_retire_item_t *item) {
+    const uint64_t completed = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
+    if (item->retire_serial <= completed && !item->cb) {
+        gm_pool_destroy_retire_item(p, item, NULL);
+        return;
+    }
+    if (p->nretired == p->retire_cap) {
+        size_t nc = p->retire_cap ? p->retire_cap * 2u : 32u;
+        gm_retire_item_t *nr = (gm_retire_item_t *)realloc(p->retired, nc * sizeof(*nr));
+        if (!nr) {
+            /* Emergency fallback: cannot grow ring; leave un-pushed only if OOM. */
+            return;
+        }
+        p->retired = nr;
+        p->retire_cap = nc;
+    }
+    p->retired[p->nretired++] = *item;
+    p->retire_backlog_bytes += item->size;
+}
+
 void gm_memory_pool_free(gm_memory_pool_t *p, gm_mem_alloc_t *alloc, uint64_t retire_serial) {
     if (!p || !alloc || alloc->mem == VK_NULL_HANDLE) return;
     const uint64_t completed = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
     const uint64_t now_ns = (p->vkd && p->vkd->plat.now_ns_fn)
         ? p->vkd->plat.now_ns_fn(p->vkd->plat.ctx) : gm_posix_now_ns(NULL);
 
+    gm_memory_pool_account_logical(p, -(int64_t)alloc->size);
     gm_mutex_lock(&p->pool_mu);
     if (alloc->pooled && alloc->slab_idx < p->nslabs && p->slabs[alloc->slab_idx].active) {
         gm_slab_t *s = &p->slabs[alloc->slab_idx];
-        for (size_t i = 0u; i < s->suballoc.count; ++i) {
-            if (s->suballoc.spans[i].offset == alloc->offset &&
-                s->suballoc.spans[i].size == alloc->size) {
-                gm_heap_alloc_free(&s->suballoc, s->suballoc.spans[i].id);
-                break;
+        s->last_used_ns = now_ns;
+        if (retire_serial <= completed) {
+            gm_slab_release_span_locked(s, alloc->offset, alloc->size);
+        } else {
+            /* Defer ONLY this span until retire_serial completes; do NOT poison s->ready_serial
+             * so unrelated free space in the 4 MiB VRAM / 1 MiB GTT slab remains allocatable. */
+            bool queued = false;
+            if (p->nslab_deferred == p->slab_deferred_cap) {
+                size_t nc = p->slab_deferred_cap ? p->slab_deferred_cap * 2u : 32u;
+                gm_slab_deferred_free_t *nd = (gm_slab_deferred_free_t *)realloc(
+                    p->slab_deferred, nc * sizeof(*nd));
+                if (nd) {
+                    p->slab_deferred = nd;
+                    p->slab_deferred_cap = nc;
+                }
+            }
+            if (p->nslab_deferred < p->slab_deferred_cap) {
+                p->slab_deferred[p->nslab_deferred++] = (gm_slab_deferred_free_t){
+                    .slab_idx = alloc->slab_idx,
+                    .offset = alloc->offset,
+                    .size = alloc->size,
+                    .retire_serial = retire_serial,
+                };
+                queued = true;
+            }
+            if (!queued) {
+                /* OOM fallback: release span and conservatively hold slab ready_serial. */
+                gm_slab_release_span_locked(s, alloc->offset, alloc->size);
+                if (retire_serial > s->ready_serial) s->ready_serial = retire_serial;
             }
         }
-        if (s->live_subs > 0u) s->live_subs--;
-        if (retire_serial > s->ready_serial) s->ready_serial = retire_serial;
-        s->last_used_ns = now_ns;
         gm_mutex_unlock(&p->pool_mu);
         memset(alloc, 0, sizeof(*alloc));
         return;
@@ -557,9 +713,15 @@ void gm_memory_pool_free(gm_memory_pool_t *p, gm_mem_alloc_t *alloc, uint64_t re
     if (retire_serial > completed) {
         if (alloc->mapped && p->vkd && p->vkd->vk.unmap_memory)
             p->vkd->vk.unmap_memory(p->vkd->dev, alloc->mem);
+        gm_retire_item_t it = {
+            .mem = alloc->mem,
+            .size = alloc->size,
+            .mem_type = alloc->mem_type,
+            .is_device_local = alloc->is_device_local,
+            .retire_serial = retire_serial,
+        };
+        gm_pool_push_retire_locked(p, &it);
         gm_mutex_unlock(&p->pool_mu);
-        gm_memory_pool_defer_buffer(p, VK_NULL_HANDLE, alloc->mem, alloc->size,
-                                    alloc->mem_type, alloc->is_device_local, retire_serial);
         memset(alloc, 0, sizeof(*alloc));
         return;
     }
@@ -573,28 +735,7 @@ void gm_memory_pool_defer_buffer(gm_memory_pool_t *p, VkBuffer buf, VkDeviceMemo
                                  uint64_t size, uint32_t mem_type, bool is_device_local,
                                  uint64_t retire_serial) {
     if (!p || (buf == VK_NULL_HANDLE && mem == VK_NULL_HANDLE)) return;
-    const uint64_t completed = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
-    gm_mutex_lock(&p->pool_mu);
-    if (retire_serial <= completed) {
-        if (buf != VK_NULL_HANDLE && p->vkd && p->vkd->vk.destroy_buffer)
-            p->vkd->vk.destroy_buffer(p->vkd->dev, buf, NULL);
-        if (mem != VK_NULL_HANDLE)
-            gm_pool_destroy_vk_mem(p, mem, size, is_device_local, NULL);
-        gm_mutex_unlock(&p->pool_mu);
-        return;
-    }
-    if (p->nretired == p->retire_cap) {
-        size_t nc = p->retire_cap ? p->retire_cap * 2u : 32u;
-        gm_retire_item_t *nr = (gm_retire_item_t *)realloc(p->retired, nc * sizeof(*nr));
-        if (!nr) {
-            /* Emergency fallback: cannot grow ring; leave un-pushed only if OOM. */
-            gm_mutex_unlock(&p->pool_mu);
-            return;
-        }
-        p->retired = nr;
-        p->retire_cap = nc;
-    }
-    p->retired[p->nretired++] = (gm_retire_item_t){
+    gm_retire_item_t it = {
         .buf = buf,
         .mem = mem,
         .size = size,
@@ -602,7 +743,44 @@ void gm_memory_pool_defer_buffer(gm_memory_pool_t *p, VkBuffer buf, VkDeviceMemo
         .is_device_local = is_device_local,
         .retire_serial = retire_serial,
     };
-    p->retire_backlog_bytes += size;
+    gm_mutex_lock(&p->pool_mu);
+    gm_pool_push_retire_locked(p, &it);
+    gm_mutex_unlock(&p->pool_mu);
+}
+
+void gm_memory_pool_defer_image(gm_memory_pool_t *p, VkImage img, VkImageView view,
+                                VkDeviceMemory mem, uint64_t size, uint32_t mem_type,
+                                bool is_device_local, uint64_t retire_serial) {
+    if (!p || (img == VK_NULL_HANDLE && view == VK_NULL_HANDLE && mem == VK_NULL_HANDLE)) return;
+    gm_retire_item_t it = {
+        .img = img,
+        .view = view,
+        .mem = mem,
+        .size = size,
+        .mem_type = mem_type,
+        .is_device_local = is_device_local,
+        .retire_serial = retire_serial,
+    };
+    gm_mutex_lock(&p->pool_mu);
+    gm_pool_push_retire_locked(p, &it);
+    gm_mutex_unlock(&p->pool_mu);
+}
+
+void gm_memory_pool_defer_callback(gm_memory_pool_t *p, gm_retire_cb_fn cb, void *ctx,
+                                   uint64_t retire_serial) {
+    if (!p || !cb) return;
+    const uint64_t completed = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
+    if (retire_serial <= completed) {
+        cb(ctx);
+        return;
+    }
+    gm_retire_item_t it = {
+        .retire_serial = retire_serial,
+        .cb = cb,
+        .cb_ctx = ctx,
+    };
+    gm_mutex_lock(&p->pool_mu);
+    gm_pool_push_retire_locked(p, &it);
     gm_mutex_unlock(&p->pool_mu);
 }
 
@@ -703,12 +881,13 @@ bool gm_nocopy_validate_import(const void *host_ptr, uint64_t length,
     return true;
 }
 
-gm_shared_buf_plan_t gm_buffer_plan_shared_placement(const gm_vk_device_t *vkd,
-                                                     uint64_t vram_used_bytes,
-                                                     bool in_heap,
-                                                     uint32_t storage_mode,
-                                                     uint64_t length,
-                                                     bool force_shared_vram) {
+gm_shared_buf_plan_t gm_buffer_plan_shared_placement_bits(const gm_vk_device_t *vkd,
+                                                          uint64_t vram_used_bytes,
+                                                          uint32_t mem_type_bits,
+                                                          bool in_heap,
+                                                          uint32_t storage_mode,
+                                                          uint64_t length,
+                                                          bool force_shared_vram) {
     gm_shared_buf_plan_t out = {
         .strategy = (length > GM_SHARED_HOST_IMPORT_THRESHOLD)
             ? GM_BUF_PLACE_HOST_IMPORT_GTT : GM_BUF_PLACE_POOL_GTT,
@@ -717,14 +896,15 @@ gm_shared_buf_plan_t gm_buffer_plan_shared_placement(const gm_vk_device_t *vkd,
         .allow_oom_fallback = false,
     };
     if (!vkd || length == 0ull) return out;
+    if (mem_type_bits == 0u) mem_type_bits = UINT32_MAX;
 
-    int gtt_mt = gm_vk_find_mem_type(&vkd->mem_props, UINT32_MAX,
+    int gtt_mt = gm_vk_find_mem_type(&vkd->mem_props, mem_type_bits,
                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                                      VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
                                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (gtt_mt < 0) {
-        gtt_mt = gm_vk_find_mem_type(&vkd->mem_props, UINT32_MAX,
+        gtt_mt = gm_vk_find_mem_type(&vkd->mem_props, mem_type_bits,
                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0u, 0u);
     }
@@ -737,10 +917,10 @@ gm_shared_buf_plan_t gm_buffer_plan_shared_placement(const gm_vk_device_t *vkd,
         return out;
     }
 
-    /* Opt-in GARNET_SHARED_VRAM=1 on Full-BAR: allow >64 MiB single buffers up to 4 GiB
-     * (bounded by VRAM headroom) to try DEVICE_LOCAL|HOST_VISIBLE BAR0 VRAM first,
-     * falling back to host-imported cached GTT only on VK_ERROR_OUT_OF_DEVICE_MEMORY. */
-    if (length > GM_SHARED_VRAM_SINGLE_BUF_CAP) return out;
+    /* Opt-in GARNET_SHARED_VRAM=1 on Full-BAR: scale single-buffer cap from vram_bytes
+     * (4 GiB on 8G, 8 GiB on 16G, 16 GiB on 32G R9700), bounded by 90% VRAM headroom. */
+    uint64_t single_cap = gm_shared_vram_single_buf_cap(vkd->bar.vram_bytes);
+    if (length > single_cap) return out;
     uint64_t vram_budget = vkd->bar.vram_bytes ? (vkd->bar.vram_bytes * 9ull) / 10ull : 0ull;
     if (vram_budget > 0ull) {
         if (vram_used_bytes >= vram_budget ||
@@ -749,7 +929,7 @@ gm_shared_buf_plan_t gm_buffer_plan_shared_placement(const gm_vk_device_t *vkd,
         }
     }
 
-    int vram_host_mt = gm_vk_find_mem_type(&vkd->mem_props, UINT32_MAX,
+    int vram_host_mt = gm_vk_find_mem_type(&vkd->mem_props, mem_type_bits,
                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -762,24 +942,36 @@ gm_shared_buf_plan_t gm_buffer_plan_shared_placement(const gm_vk_device_t *vkd,
     return out;
 }
 
-VkResult gm_memory_pool_alloc_shared_buffer(gm_memory_pool_t *p,
-                                            bool in_heap,
-                                            uint32_t storage_mode,
-                                            uint64_t length,
-                                            uint64_t align,
-                                            bool force_shared_vram,
-                                            gm_mem_alloc_t *out,
-                                            bool *fell_back_to_gtt_out) {
+gm_shared_buf_plan_t gm_buffer_plan_shared_placement(const gm_vk_device_t *vkd,
+                                                     uint64_t vram_used_bytes,
+                                                     bool in_heap,
+                                                     uint32_t storage_mode,
+                                                     uint64_t length,
+                                                     bool force_shared_vram) {
+    return gm_buffer_plan_shared_placement_bits(vkd, vram_used_bytes, UINT32_MAX,
+                                                in_heap, storage_mode, length, force_shared_vram);
+}
+
+VkResult gm_memory_pool_alloc_shared_buffer_ex(gm_memory_pool_t *p,
+                                               uint32_t mem_type_bits,
+                                               bool in_heap,
+                                               uint32_t storage_mode,
+                                               uint64_t length,
+                                               uint64_t align,
+                                               bool force_shared_vram,
+                                               bool zero_fill,
+                                               gm_mem_alloc_t *out,
+                                               bool *fell_back_to_gtt_out) {
     if (fell_back_to_gtt_out) *fell_back_to_gtt_out = false;
     if (!p || !p->vkd || !out || length == 0ull) return VK_ERROR_OUT_OF_HOST_MEMORY;
 
     uint64_t vram_used = atomic_load_explicit(&p->vram_alloc_total, memory_order_acquire);
-    gm_shared_buf_plan_t plan = gm_buffer_plan_shared_placement(
-        p->vkd, vram_used, in_heap, storage_mode, length, force_shared_vram);
+    gm_shared_buf_plan_t plan = gm_buffer_plan_shared_placement_bits(
+        p->vkd, vram_used, mem_type_bits, in_heap, storage_mode, length, force_shared_vram);
 
     if (plan.strategy == GM_BUF_PLACE_VRAM_HOST_FIRST && plan.vram_host_mem_type >= 0) {
         VkResult r = gm_memory_pool_alloc(p, (uint32_t)plan.vram_host_mem_type, length, align,
-                                          true, false, length <= GM_POOL_SUBALLOC_MAX_BYTES, out);
+                                          true, zero_fill, length <= GM_POOL_SUBALLOC_MAX_BYTES, out);
         if (r == VK_SUCCESS) return VK_SUCCESS;
         if (r != VK_ERROR_OUT_OF_DEVICE_MEMORY || !plan.allow_oom_fallback ||
             plan.fallback_gtt_mem_type < 0) {
@@ -790,5 +982,18 @@ VkResult gm_memory_pool_alloc_shared_buffer(gm_memory_pool_t *p,
 
     if (plan.fallback_gtt_mem_type < 0) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     return gm_memory_pool_alloc(p, (uint32_t)plan.fallback_gtt_mem_type, length, align,
-                                true, false, length <= GM_POOL_SUBALLOC_MAX_BYTES, out);
+                                true, zero_fill, length <= GM_POOL_SUBALLOC_MAX_BYTES, out);
+}
+
+VkResult gm_memory_pool_alloc_shared_buffer(gm_memory_pool_t *p,
+                                            bool in_heap,
+                                            uint32_t storage_mode,
+                                            uint64_t length,
+                                            uint64_t align,
+                                            bool force_shared_vram,
+                                            gm_mem_alloc_t *out,
+                                            bool *fell_back_to_gtt_out) {
+    return gm_memory_pool_alloc_shared_buffer_ex(p, UINT32_MAX, in_heap, storage_mode,
+                                                 length, align, force_shared_vram, true,
+                                                 out, fell_back_to_gtt_out);
 }

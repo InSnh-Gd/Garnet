@@ -256,9 +256,10 @@ bool gm_blit_record_copy_buffer(gm_vk_device_t *vkd, gm_cb_state_t *cb, VkComman
     return true;
 }
 
-bool gm_blit_record_fill_buffer(gm_vk_device_t *vkd, gm_cb_state_t *cb, VkCommandBuffer cmd,
-                                VkBuffer dst, uint64_t dst_off, uint64_t dst_len,
-                                bool dst_read_only, uint64_t fill_size, uint8_t value) {
+bool gm_blit_record_fill_buffer_staged(gm_vk_device_t *vkd, gm_cb_state_t *cb, VkCommandBuffer cmd,
+                                       VkBuffer dst, uint64_t dst_off, uint64_t dst_len,
+                                       bool dst_read_only, uint64_t fill_size, uint8_t value,
+                                       VkBuffer stg_buf, uint64_t stg_off) {
     if (!vkd || !cb || cb->status == GM_CB_STATUS_ERROR || cmd == VK_NULL_HANDLE) return false;
     if (dst_read_only) {
         gm_cb_fail(cb, -EACCES);
@@ -267,12 +268,57 @@ bool gm_blit_record_fill_buffer(gm_vk_device_t *vkd, gm_cb_state_t *cb, VkComman
     if (dst == VK_NULL_HANDLE || fill_size == 0ull ||
         dst_off > dst_len || fill_size > dst_len - dst_off) return false;
 
-    uint32_t pattern = (uint32_t)value | ((uint32_t)value << 8u) |
-                       ((uint32_t)value << 16u) | ((uint32_t)value << 24u);
-    if (vkd->vk.cmd_fill_buffer)
-        vkd->vk.cmd_fill_buffer(cmd, dst, dst_off, fill_size, pattern);
+    const uint64_t end = dst_off + fill_size;
+    const uint64_t aligned_start = (dst_off + 3ull) & ~3ull;
+    const uint64_t aligned_end   = end & ~3ull;
+    const uint32_t pattern = (uint32_t)value | ((uint32_t)value << 8u) |
+                             ((uint32_t)value << 16u) | ((uint32_t)value << 24u);
+
+    if ((dst_off & 3ull) == 0ull && (fill_size & 3ull) == 0ull) {
+        if (vkd->vk.cmd_fill_buffer)
+            vkd->vk.cmd_fill_buffer(cmd, dst, dst_off, fill_size, pattern);
+        cb->segment_work_mask |= GM_SEG_WORK_BLIT;
+        return true;
+    }
+
+    /* Unaligned head/tail (< 4 B): require staging buffer so vkCmdFillBuffer never violates
+     * VUID-vkCmdFillBuffer-dstOffset-00025 / size-00028. */
+    if (stg_buf == VK_NULL_HANDLE) return false;
+
+    if (aligned_start >= aligned_end) {
+        /* Entire range has no 4-byte-aligned interior (<= 6 bytes total); copy directly from stg_buf. */
+        VkBufferCopy reg = { .srcOffset = stg_off, .dstOffset = dst_off, .size = fill_size };
+        if (vkd->vk.cmd_copy_buffer)
+            vkd->vk.cmd_copy_buffer(cmd, stg_buf, dst, 1u, &reg);
+        cb->segment_work_mask |= GM_SEG_WORK_BLIT;
+        return true;
+    }
+
+    const uint64_t head_len = aligned_start - dst_off;
+    const uint64_t mid_len  = aligned_end - aligned_start;
+    const uint64_t tail_len = end - aligned_end;
+
+    if (head_len > 0ull && vkd->vk.cmd_copy_buffer) {
+        VkBufferCopy head = { .srcOffset = stg_off, .dstOffset = dst_off, .size = head_len };
+        vkd->vk.cmd_copy_buffer(cmd, stg_buf, dst, 1u, &head);
+    }
+    if (mid_len > 0ull && vkd->vk.cmd_fill_buffer) {
+        vkd->vk.cmd_fill_buffer(cmd, dst, aligned_start, mid_len, pattern);
+    }
+    if (tail_len > 0ull && vkd->vk.cmd_copy_buffer) {
+        VkBufferCopy tail = { .srcOffset = stg_off, .dstOffset = aligned_end, .size = tail_len };
+        vkd->vk.cmd_copy_buffer(cmd, stg_buf, dst, 1u, &tail);
+    }
     cb->segment_work_mask |= GM_SEG_WORK_BLIT;
     return true;
+}
+
+bool gm_blit_record_fill_buffer(gm_vk_device_t *vkd, gm_cb_state_t *cb, VkCommandBuffer cmd,
+                                VkBuffer dst, uint64_t dst_off, uint64_t dst_len,
+                                bool dst_read_only, uint64_t fill_size, uint8_t value) {
+    return gm_blit_record_fill_buffer_staged(vkd, cb, cmd, dst, dst_off, dst_len,
+                                             dst_read_only, fill_size, value,
+                                             VK_NULL_HANDLE, 0ull);
 }
 
 bool gm_blit_record_tensor_copy(gm_vk_device_t *vkd, gm_cb_state_t *cb, VkCommandBuffer cmd,

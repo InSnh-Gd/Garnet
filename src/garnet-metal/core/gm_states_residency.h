@@ -28,8 +28,11 @@ typedef struct {
     uint8_t  max_anisotropy;
     uint8_t  is_compare_variant;
     uint8_t  is_integer_variant;
+    uint8_t  reduction_mode;
+    uint8_t  is_vk_ci;
     float    lod_min_clamp;
     float    lod_max_clamp;
+    float    mip_lod_bias;
 } gm_sampler_key_t;
 
 typedef struct {
@@ -103,6 +106,7 @@ void     gm_sampler_mgr_init(gm_sampler_mgr_t *mgr, gm_vk_device_t *vkd, uint32_
 void     gm_sampler_mgr_destroy(gm_sampler_mgr_t *mgr);
 bool     gm_sampler_key_valid(const gm_sampler_key_t *k);
 VkResult gm_sampler_acquire(gm_sampler_mgr_t *mgr, const gm_sampler_key_t *k, VkSampler *out);
+VkResult gm_sampler_acquire_ci(gm_sampler_mgr_t *mgr, const VkSamplerCreateInfo *ci, VkSampler *out);
 void     gm_sampler_release(gm_sampler_mgr_t *mgr, VkSampler sampler);
 
 void gm_depth_stencil_build(uint32_t depth_compare_fn, bool depth_write,

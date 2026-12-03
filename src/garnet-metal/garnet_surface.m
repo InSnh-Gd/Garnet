@@ -253,10 +253,18 @@ static bool gm_surface_readback_opt_to_ios(const gm_vram_surf_entry_t *e) {
     const RDNA4Fmt *f = rdna4_fmt(e->mtl_fmt);
     if (!f) { CFRelease(surf); return false; }
 
-    const size_t bpr = IOSurfaceGetBytesPerRow(surf);
-    const size_t h = IOSurfaceGetHeight(surf);
-    const size_t total = bpr * h;
-    if (!total || !f->bpp) { CFRelease(surf); return false; }
+    const size_t np = IOSurfaceGetPlaneCount(surf);
+    const BOOL multi = (np > 0u);
+    const size_t surfW = multi ? IOSurfaceGetWidthOfPlane(surf, 0u) : IOSurfaceGetWidth(surf);
+    const size_t surfH = multi ? IOSurfaceGetHeightOfPlane(surf, 0u) : IOSurfaceGetHeight(surf);
+    const size_t bpr = multi ? IOSurfaceGetBytesPerRowOfPlane(surf, 0u) : IOSurfaceGetBytesPerRow(surf);
+    const size_t w = e->width ? (size_t)e->width : surfW;
+    const size_t h = e->height ? (size_t)e->height : surfH;
+    const size_t tightRow = w * (size_t)f->bpp;
+    const BOOL alignedRow = (f->bpp > 0u && bpr >= tightRow && (bpr % f->bpp) == 0u);
+    const size_t stgBpr = alignedRow ? bpr : tightRow;
+    const size_t total = stgBpr * h;
+    if (!total || !f->bpp || !w || !h || bpr < tightRow || h > surfH) { CFRelease(surf); return false; }
 
     RDNA4Buffer *stg = [[RDNA4Buffer alloc] initWithDevice:nil length:total
                                                    options:MTLResourceStorageModeShared
@@ -266,7 +274,7 @@ static bool gm_surface_readback_opt_to_ios(const gm_vram_surf_entry_t *e) {
         return false;
     }
 
-    const uint32_t rowPixels = (uint32_t)(bpr / f->bpp);
+    const uint32_t rowPixels = (uint32_t)(stgBpr / f->bpp);
     BOOL copied = rdna4_oneshot(NULL, ^(VkCommandBuffer cmd) {
         VkImageMemoryBarrier toSrc = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -291,13 +299,13 @@ static bool gm_surface_readback_opt_to_ios(const gm_vram_surf_entry_t *e) {
         VkBufferImageCopy bic = {
             .bufferOffset = 0u,
             .bufferRowLength = rowPixels,
-            .bufferImageHeight = (uint32_t)e->height,
+            .bufferImageHeight = (uint32_t)h,
             .imageSubresource = {
                 .aspectMask = f->barrierAspect,
                 .mipLevel = 0u, .baseArrayLayer = 0u, .layerCount = 1u,
             },
             .imageOffset = { 0, 0, 0 },
-            .imageExtent = { e->width ? e->width : 1u, e->height ? e->height : 1u, 1u },
+            .imageExtent = { (uint32_t)w, (uint32_t)h, 1u },
         };
         if (RDNA4R.coreDev.vk.cmd_copy_image_to_buffer) {
             RDNA4R.coreDev.vk.cmd_copy_image_to_buffer(cmd, e->opt_img,
@@ -331,9 +339,17 @@ static bool gm_surface_readback_opt_to_ios(const gm_vram_surf_entry_t *e) {
 
     bool ok = false;
     if (copied && IOSurfaceLock(surf, 0, NULL) == kIOReturnSuccess) {
-        void *dst = IOSurfaceGetBaseAddress(surf);
+        void *dst = multi ? IOSurfaceGetBaseAddressOfPlane(surf, 0u) : IOSurfaceGetBaseAddress(surf);
         if (dst) {
-            memcpy(dst, stg->_ptr, total);
+            if (alignedRow) {
+                memcpy(dst, stg->_ptr, total);
+            } else {
+                const uint8_t *srcRows = (const uint8_t *)stg->_ptr;
+                uint8_t *dstRows = (uint8_t *)dst;
+                for (size_t y = 0u; y < h; ++y) {
+                    memcpy(dstRows + y * bpr, srcRows + y * stgBpr, tightRow);
+                }
+            }
             ok = true;
         }
         IOSurfaceUnlock(surf, 0, NULL);
@@ -435,6 +451,7 @@ GARNET_INTERNAL void rdna4_vs_put(uint64_t vsId) {
     if (!vsId) return;
     pthread_once(&g_surfOnce, gm_surface_init_once);
     gm_vs_cache_mark_dirty(&g_vsCache, vsId, rdna4_now());
+    gm_vs_cache_put(&g_vsCache, vsId);
 }
 
 GARNET_INTERNAL void rdna4_vs_wait_flush_done(uint64_t vsId) {
@@ -505,6 +522,24 @@ GARNET_INTERNAL BOOL rdna4_linimg_acquire_hostptr(uint32_t sid, uint32_t plane,
         .initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED,
     };
     if (vk->create_image(RDNA4R.dev, &ici, NULL, &img) != VK_SUCCESS) return NO;
+
+    /* Verify linear subresource layout matches the IOSurface plane pitch & zero offset exactly;
+     * otherwise reject so caller falls back safely to Path 3 (OPTIMAL VRAM + staging). */
+    if (!vk->get_image_subresource_layout) {
+        if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
+        return NO;
+    }
+    VkImageSubresource subres = {
+        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+        .mipLevel = 0u,
+        .arrayLayer = 0u,
+    };
+    VkSubresourceLayout subLayout = { 0 };
+    vk->get_image_subresource_layout(RDNA4R.dev, img, &subres, &subLayout);
+    if (subLayout.offset != 0u || (bpr != 0u && subLayout.rowPitch != (VkDeviceSize)bpr)) {
+        if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
+        return NO;
+    }
 
     VkMemoryRequirements mr;
     rdna4_requirements2(VK_NULL_HANDLE, img, &mr, NULL, NULL, YES);

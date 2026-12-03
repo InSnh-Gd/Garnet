@@ -62,13 +62,17 @@ static bool gm_sampler_key_eq(const gm_sampler_key_t *a, const gm_sampler_key_t 
            a->max_anisotropy == b->max_anisotropy &&
            a->is_compare_variant == b->is_compare_variant &&
            a->is_integer_variant == b->is_integer_variant &&
+           a->reduction_mode == b->reduction_mode &&
+           a->is_vk_ci == b->is_vk_ci &&
            a->lod_min_clamp == b->lod_min_clamp &&
-           a->lod_max_clamp == b->lod_max_clamp;
+           a->lod_max_clamp == b->lod_max_clamp &&
+           a->mip_lod_bias == b->mip_lod_bias;
 }
 
-VkResult gm_sampler_acquire(gm_sampler_mgr_t *mgr, const gm_sampler_key_t *k, VkSampler *out) {
+static VkResult gm_sampler_acquire_with_ci(gm_sampler_mgr_t *mgr, const gm_sampler_key_t *k,
+                                           const VkSamplerCreateInfo *sci, VkSampler *out) {
     if (out) *out = VK_NULL_HANDLE;
-    if (!mgr || !mgr->vkd || !gm_sampler_key_valid(k) || !out)
+    if (!mgr || !mgr->vkd || !k || !sci || !out)
         return VK_ERROR_INITIALIZATION_FAILED;
 
     gm_mutex_lock(&mgr->sampler_mu);
@@ -91,25 +95,9 @@ VkResult gm_sampler_acquire(gm_sampler_mgr_t *mgr, const gm_sampler_key_t *k, Vk
         return VK_ERROR_TOO_MANY_OBJECTS;
     }
 
-    VkSamplerCreateInfo sci = {
-        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-        .magFilter = k->mag_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
-        .minFilter = k->min_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
-        .mipmapMode = (k->mip_filter == 2u) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST,
-        .addressModeU = gm_vk_addr_mode(k->s_addr),
-        .addressModeV = gm_vk_addr_mode(k->t_addr),
-        .addressModeW = gm_vk_addr_mode(k->r_addr),
-        .anisotropyEnable = (k->max_anisotropy > 1u) ? VK_TRUE : VK_FALSE,
-        .maxAnisotropy = (float)k->max_anisotropy,
-        .compareEnable = k->is_compare_variant ? VK_TRUE : VK_FALSE,
-        .compareOp = gm_depth_compare_op(k->compare_func),
-        .minLod = k->lod_min_clamp,
-        .maxLod = (k->mip_filter == 0u) ? 0.0f : k->lod_max_clamp,
-        .unnormalizedCoordinates = k->normalized_coords ? VK_FALSE : VK_TRUE,
-    };
     VkSampler smp = VK_NULL_HANDLE;
     VkResult r = mgr->vkd->vk.create_sampler
-        ? mgr->vkd->vk.create_sampler(mgr->vkd->dev, &sci, NULL, &smp)
+        ? mgr->vkd->vk.create_sampler(mgr->vkd->dev, sci, NULL, &smp)
         : VK_ERROR_INITIALIZATION_FAILED;
     if (r != VK_SUCCESS) {
         gm_mutex_unlock(&mgr->sampler_mu);
@@ -126,6 +114,64 @@ VkResult gm_sampler_acquire(gm_sampler_mgr_t *mgr, const gm_sampler_key_t *k, Vk
     *out = smp;
     gm_mutex_unlock(&mgr->sampler_mu);
     return VK_SUCCESS;
+}
+
+VkResult gm_sampler_acquire(gm_sampler_mgr_t *mgr, const gm_sampler_key_t *k, VkSampler *out) {
+    if (out) *out = VK_NULL_HANDLE;
+    if (!mgr || !mgr->vkd || !gm_sampler_key_valid(k) || !out)
+        return VK_ERROR_INITIALIZATION_FAILED;
+
+    VkSamplerCreateInfo sci = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = k->mag_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+        .minFilter = k->min_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+        .mipmapMode = (k->mip_filter == 2u) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = gm_vk_addr_mode(k->s_addr),
+        .addressModeV = gm_vk_addr_mode(k->t_addr),
+        .addressModeW = gm_vk_addr_mode(k->r_addr),
+        .mipLodBias = k->mip_lod_bias,
+        .anisotropyEnable = (k->max_anisotropy > 1u) ? VK_TRUE : VK_FALSE,
+        .maxAnisotropy = (float)k->max_anisotropy,
+        .compareEnable = k->is_compare_variant ? VK_TRUE : VK_FALSE,
+        .compareOp = gm_depth_compare_op(k->compare_func),
+        .minLod = k->lod_min_clamp,
+        .maxLod = (k->mip_filter == 0u) ? 0.0f : k->lod_max_clamp,
+        .unnormalizedCoordinates = k->normalized_coords ? VK_FALSE : VK_TRUE,
+    };
+    return gm_sampler_acquire_with_ci(mgr, k, &sci, out);
+}
+
+VkResult gm_sampler_acquire_ci(gm_sampler_mgr_t *mgr, const VkSamplerCreateInfo *ci, VkSampler *out) {
+    if (out) *out = VK_NULL_HANDLE;
+    if (!mgr || !mgr->vkd || !ci || !out)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    gm_sampler_key_t k;
+    memset(&k, 0, sizeof(k));
+    k.min_filter = (uint8_t)ci->minFilter;
+    k.mag_filter = (uint8_t)ci->magFilter;
+    k.mip_filter = (uint8_t)ci->mipmapMode;
+    k.s_addr = (uint8_t)ci->addressModeU;
+    k.t_addr = (uint8_t)ci->addressModeV;
+    k.r_addr = (uint8_t)ci->addressModeW;
+    k.border_color = (uint8_t)ci->borderColor;
+    k.normalized_coords = ci->unnormalizedCoordinates ? 0u : 1u;
+    k.compare_func = (uint8_t)ci->compareOp;
+    k.max_anisotropy = ci->anisotropyEnable
+        ? (uint8_t)(ci->maxAnisotropy > 16.0f ? 16u : (ci->maxAnisotropy < 1.0f ? 1u : (uint32_t)ci->maxAnisotropy))
+        : 1u;
+    k.is_compare_variant = ci->compareEnable ? 1u : 0u;
+    k.is_vk_ci = 1u;
+    k.lod_min_clamp = ci->minLod;
+    k.lod_max_clamp = ci->maxLod;
+    k.mip_lod_bias = ci->mipLodBias;
+    for (const VkBaseInStructure *n = (const VkBaseInStructure *)ci->pNext; n; n = n->pNext) {
+        if (n->sType == VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO) {
+            const VkSamplerReductionModeCreateInfo *rm = (const VkSamplerReductionModeCreateInfo *)n;
+            k.reduction_mode = (uint8_t)rm->reductionMode;
+            break;
+        }
+    }
+    return gm_sampler_acquire_with_ci(mgr, &k, ci, out);
 }
 
 void gm_sampler_release(gm_sampler_mgr_t *mgr, VkSampler sampler) {

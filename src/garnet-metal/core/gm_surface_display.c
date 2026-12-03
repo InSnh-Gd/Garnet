@@ -299,6 +299,44 @@ void gm_vs_cache_configure_shadow(gm_vram_surf_cache_t *vc,
     gm_mutex_unlock(&vc->surface_mu);
 }
 
+typedef struct {
+    gm_vs_shadow_ops_t ops;
+    uint32_t           sid;
+    uint32_t           bo;
+    VkImage            img;
+} gm_vs_deferred_shadow_t;
+
+static void gm_vs_deferred_shadow_cb(void *ctx) {
+    gm_vs_deferred_shadow_t *d = (gm_vs_deferred_shadow_t *)ctx;
+    if (!d) return;
+    gm_vs_release_shadow_outside_lock(&d->ops, d->sid, d->bo, d->img);
+    free(d);
+}
+
+static void gm_vs_defer_shadow_release(gm_vram_surf_cache_t *vc,
+                                       const gm_vs_shadow_ops_t *ops,
+                                       uint32_t sid,
+                                       uint32_t bo,
+                                       VkImage img) {
+    if (!ops || (sid == 0u && img == VK_NULL_HANDLE)) return;
+    if (vc && vc->pool) {
+        uint64_t sub = atomic_load_explicit(&vc->pool->submitted_serial, memory_order_acquire);
+        uint64_t comp = atomic_load_explicit(&vc->pool->completed_serial, memory_order_acquire);
+        if (sub > comp) {
+            gm_vs_deferred_shadow_t *d = (gm_vs_deferred_shadow_t *)malloc(sizeof(*d));
+            if (d) {
+                d->ops = *ops;
+                d->sid = sid;
+                d->bo = bo;
+                d->img = img;
+                gm_memory_pool_defer_callback(vc->pool, gm_vs_deferred_shadow_cb, d, sub);
+                return;
+            }
+        }
+    }
+    gm_vs_release_shadow_outside_lock(ops, sid, bo, img);
+}
+
 void gm_vs_cache_note_submit(gm_vram_surf_cache_t *vc, uint64_t submit_ns) {
     if (!vc || submit_ns == 0ull) return;
     gm_mutex_lock(&vc->surface_mu);
@@ -353,7 +391,7 @@ VkResult gm_vs_cache_try_bind_shadow(gm_vram_surf_cache_t *vc,
         }
         gm_mutex_unlock(&vc->surface_mu);
         if (had_shadow) {
-            gm_vs_release_shadow_outside_lock(&ops_copy, iosurface_id, drop_bo, drop_img);
+            gm_vs_defer_shadow_release(vc, &ops_copy, iosurface_id, drop_bo, drop_img);
         }
         return VK_ERROR_NOT_PERMITTED_KHR;
     }
@@ -485,7 +523,7 @@ VkResult gm_vs_cache_try_bind_shadow(gm_vram_surf_cache_t *vc,
             slot = e;
             break;
         }
-        if (e->is_shadow_ro && e->last_write_ns < oldest_shadow) {
+        if (e->is_shadow_ro && e->refcnt == 0u && e->last_write_ns < oldest_shadow) {
             oldest_shadow = e->last_write_ns;
             lru_shadow = e;
         }
@@ -537,7 +575,7 @@ VkResult gm_vs_cache_try_bind_shadow(gm_vram_surf_cache_t *vc,
     gm_mutex_unlock(&vc->surface_mu);
 
     if (old_img != VK_NULL_HANDLE || evict_sid != 0u) {
-        gm_vs_release_shadow_outside_lock(&ops_copy, evict_sid, old_bo, old_img);
+        gm_vs_defer_shadow_release(vc, &ops_copy, evict_sid, old_bo, old_img);
     }
     return VK_SUCCESS;
 }
@@ -655,6 +693,9 @@ VkResult gm_vs_cache_observe_and_bind(gm_vram_surf_cache_t *vc,
     gm_mutex_lock(&vc->surface_mu);
     gm_vram_surf_entry_t *slot = NULL;
     gm_vram_surf_entry_t *empty = NULL;
+    gm_vram_surf_entry_t *lru_evict = NULL;
+    uint64_t oldest_write = UINT64_MAX;
+    gm_vs_shadow_ops_t ops_copy = vc->shadow_ops;
     for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
         gm_vram_surf_entry_t *e = &vc->entries[i];
         if (!e->occupied) {
@@ -666,26 +707,55 @@ VkResult gm_vs_cache_observe_and_bind(gm_vram_surf_cache_t *vc,
             slot = e;
             break;
         }
+        if (e->refcnt == 0u && !e->dirty_for_ios && e->last_write_ns < oldest_write) {
+            oldest_write = e->last_write_ns;
+            lru_evict = e;
+        }
     }
+    bool evict_was_shadow = false;
+    uint32_t evict_sid = 0u, evict_bo = 0u;
+    VkImage evict_img = VK_NULL_HANDLE;
+    gm_mem_alloc_t evict_mem;
+    memset(&evict_mem, 0, sizeof(evict_mem));
     if (!slot) {
-        if (!empty) {
+        if (empty) {
+            slot = empty;
+        } else if (lru_evict) {
+            evict_was_shadow = lru_evict->is_shadow_ro;
+            evict_sid = lru_evict->iosurface_id;
+            evict_bo = lru_evict->shadow_bo_handle;
+            evict_img = lru_evict->opt_img;
+            evict_mem = lru_evict->vram_mem;
+            slot = lru_evict;
+        } else {
             gm_mutex_unlock(&vc->surface_mu);
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         }
-        memset(empty, 0, sizeof(*empty));
-        empty->occupied = true;
-        empty->iosurface_id = iosurface_id;
-        empty->width = width;
-        empty->height = height;
-        empty->mtl_fmt = mtl_fmt;
-        empty->vs_id = vc->next_id++;
-        slot = empty;
+        memset(slot, 0, sizeof(*slot));
+        slot->occupied = true;
+        slot->iosurface_id = iosurface_id;
+        slot->width = width;
+        slot->height = height;
+        slot->mtl_fmt = mtl_fmt;
+        slot->vs_id = vc->next_id++;
     }
 
     slot->observed_writes++;
     slot->last_write_ns = now_ns;
     if (!slot->admitted && slot->observed_writes < GM_VS_CLASS2_WRITES_ADMIT) {
         gm_mutex_unlock(&vc->surface_mu);
+        if (evict_img != VK_NULL_HANDLE || evict_mem.mem != VK_NULL_HANDLE || evict_was_shadow) {
+            if (evict_was_shadow) {
+                gm_vs_defer_shadow_release(vc, &ops_copy, evict_sid, evict_bo, evict_img);
+            } else {
+                uint64_t sub = atomic_load_explicit(&vc->pool->submitted_serial, memory_order_acquire);
+                if (evict_mem.mem != VK_NULL_HANDLE)
+                    gm_memory_pool_account_logical(vc->pool, -(int64_t)evict_mem.size);
+                gm_memory_pool_defer_image(vc->pool, evict_img, VK_NULL_HANDLE, evict_mem.mem,
+                                           evict_mem.size, evict_mem.mem_type,
+                                           evict_mem.is_device_local, sub);
+            }
+        }
         return VK_INCOMPLETE;
     }
 
@@ -760,7 +830,32 @@ VkResult gm_vs_cache_observe_and_bind(gm_vram_surf_cache_t *vc,
     if (out_img) *out_img = slot->opt_img;
     if (out_vs_id) *out_vs_id = slot->vs_id;
     gm_mutex_unlock(&vc->surface_mu);
+
+    if (evict_img != VK_NULL_HANDLE || evict_mem.mem != VK_NULL_HANDLE || evict_was_shadow) {
+        if (evict_was_shadow) {
+            gm_vs_defer_shadow_release(vc, &ops_copy, evict_sid, evict_bo, evict_img);
+        } else {
+            uint64_t sub = atomic_load_explicit(&vc->pool->submitted_serial, memory_order_acquire);
+            if (evict_mem.mem != VK_NULL_HANDLE)
+                gm_memory_pool_account_logical(vc->pool, -(int64_t)evict_mem.size);
+            gm_memory_pool_defer_image(vc->pool, evict_img, VK_NULL_HANDLE, evict_mem.mem,
+                                       evict_mem.size, evict_mem.mem_type,
+                                       evict_mem.is_device_local, sub);
+        }
+    }
     return VK_SUCCESS;
+}
+
+void gm_vs_cache_put(gm_vram_surf_cache_t *vc, uint64_t vs_id) {
+    if (!vc || vs_id == 0ull) return;
+    gm_mutex_lock(&vc->surface_mu);
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        if (vc->entries[i].occupied && vc->entries[i].vs_id == vs_id) {
+            if (vc->entries[i].refcnt > 0u) vc->entries[i].refcnt--;
+            break;
+        }
+    }
+    gm_mutex_unlock(&vc->surface_mu);
 }
 
 void gm_vs_cache_mark_dirty(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint64_t now_ns) {
@@ -780,7 +875,11 @@ uint32_t gm_vs_cache_flush_idle(gm_vram_surf_cache_t *vc, uint64_t now_ns,
                                 void (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
                                 void *ctx) {
     if (!vc) return 0u;
-    uint32_t flushed = 0u;
+    gm_vram_surf_entry_t snaps[GM_VS_CACHE_CAP];
+    uint32_t snap_count = 0u;
+
+    /* Snapshot idle flush targets under surface_mu, then unlock BEFORE invoking flush_cb
+     * (which may call rdna4_oneshot -> Rank 2 queue_mu; holding Rank 3 surface_mu would invert!). */
     gm_mutex_lock(&vc->surface_mu);
     if (vc->shadow_last_submit_ns != 0ull &&
         !garnet_shadow_quiescence_elapsed(vc->shadow_last_submit_ns, now_ns, GM_VS_IDLE_FLUSH_NS)) {
@@ -792,10 +891,33 @@ uint32_t gm_vs_cache_flush_idle(gm_vram_surf_cache_t *vc, uint64_t now_ns,
         gm_vram_surf_entry_t *e = &vc->entries[i];
         if (!e->occupied || e->is_shadow_ro || !e->admitted || !e->dirty_for_ios) continue;
         if (now_ns >= e->last_write_ns && (now_ns - e->last_write_ns) >= GM_VS_IDLE_FLUSH_NS) {
-            if (flush_cb) flush_cb(ctx, e);
-            e->dirty_for_ios = false;
-            vc->flushes_completed++;
-            flushed++;
+            /* Pin refcnt while flushing outside surface_mu so entry cannot be evicted mid-readback. */
+            e->refcnt++;
+            snaps[snap_count++] = *e;
+        }
+    }
+    gm_mutex_unlock(&vc->surface_mu);
+
+    if (snap_count == 0u) return 0u;
+
+    for (uint32_t i = 0u; i < snap_count; ++i) {
+        if (flush_cb) flush_cb(ctx, &snaps[i]);
+    }
+
+    uint32_t flushed = 0u;
+    gm_mutex_lock(&vc->surface_mu);
+    for (uint32_t i = 0u; i < snap_count; ++i) {
+        for (uint32_t j = 0u; j < GM_VS_CACHE_CAP; ++j) {
+            gm_vram_surf_entry_t *e = &vc->entries[j];
+            if (e->occupied && !e->is_shadow_ro && e->vs_id == snaps[i].vs_id) {
+                if (e->refcnt > 0u) e->refcnt--;
+                if (e->last_write_ns == snaps[i].last_write_ns) {
+                    e->dirty_for_ios = false;
+                }
+                vc->flushes_completed++;
+                flushed++;
+                break;
+            }
         }
     }
     gm_mutex_unlock(&vc->surface_mu);

@@ -1034,7 +1034,11 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
         [self rdna4FlushDynamicState];
     }
     if (RDNA4R.cmdSetPrimitiveTopology) RDNA4R.cmdSetPrimitiveTopology(cmd, topo);
-    if (RDNA4R.cmdSetPrimitiveRestartEnable) RDNA4R.cmdSetPrimitiveRestartEnable(cmd, VK_FALSE);
+    if (RDNA4R.cmdSetPrimitiveRestartEnable) {
+        VkBool32 restartEn = (topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+                              topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP) ? VK_TRUE : VK_FALSE;
+        RDNA4R.cmdSetPrimitiveRestartEnable(cmd, restartEn);
+    }
     if (RDNA4R.cmdSetPolygonMode) RDNA4R.cmdSetPolygonMode(cmd, _fillLine ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);
     if (RDNA4R.cmdSetDepthClampEnable) RDNA4R.cmdSetDepthClampEnable(cmd, _depthClamp ? VK_TRUE : VK_FALSE);
 

@@ -98,20 +98,22 @@ VkPipeline gm_comp_spec_lookup(gm_comp_spec_table_t *t, const gm_comp_spec_key_t
     return found;
 }
 
-bool gm_comp_spec_insert(gm_comp_spec_table_t *t, const gm_comp_spec_key_t *key, VkPipeline pipe) {
-    if (!t || !key || pipe == VK_NULL_HANDLE) return false;
+VkPipeline gm_comp_spec_insert_or_get(gm_comp_spec_table_t *t, const gm_comp_spec_key_t *key,
+                                      VkPipeline pipe, bool *out_inserted) {
+    if (out_inserted) *out_inserted = false;
+    if (!t || !key || pipe == VK_NULL_HANDLE) return VK_NULL_HANDLE;
     uint32_t h = gm_comp_spec_hash(key);
     gm_mutex_lock(&t->mu);
     if (!t->slots || t->cap == 0u) {
         if (!gm_comp_spec_rehash_locked(t, 16u)) {
             gm_mutex_unlock(&t->mu);
-            return false;
+            return VK_NULL_HANDLE;
         }
     }
     if ((t->count + 1u) * 10u >= t->cap * 7u) {
         if (!gm_comp_spec_rehash_locked(t, t->cap * 2u)) {
             gm_mutex_unlock(&t->mu);
-            return false;
+            return VK_NULL_HANDLE;
         }
     }
     uint32_t mask = t->cap - 1u;
@@ -125,17 +127,26 @@ bool gm_comp_spec_insert(gm_comp_spec_table_t *t, const gm_comp_spec_key_t *key,
             s->occupied = 1u;
             t->count++;
             gm_mutex_unlock(&t->mu);
-            return true;
+            if (out_inserted) *out_inserted = true;
+            return pipe;
         }
         if (s->hash == h && gm_comp_spec_eq(&s->key, key)) {
-            s->pipeline = pipe;
+            /* Return existing pipeline without overwriting so caller destroys its duplicate. */
+            VkPipeline existing = s->pipeline;
             gm_mutex_unlock(&t->mu);
-            return true;
+            if (out_inserted) *out_inserted = false;
+            return existing;
         }
         idx = (idx + 1u) & mask;
     }
     gm_mutex_unlock(&t->mu);
-    return false;
+    return VK_NULL_HANDLE;
+}
+
+bool gm_comp_spec_insert(gm_comp_spec_table_t *t, const gm_comp_spec_key_t *key, VkPipeline pipe) {
+    bool inserted = false;
+    VkPipeline res = gm_comp_spec_insert_or_get(t, key, pipe, &inserted);
+    return res != VK_NULL_HANDLE && inserted;
 }
 
 /* ---- Pipeline Manager ---- */
@@ -204,14 +215,24 @@ void gm_pipeline_mgr_destroy(gm_pipeline_mgr_t *mgr) {
     memset(mgr, 0, sizeof(*mgr));
 }
 
-void *gm_render_pso_cache_lookup(gm_pipeline_mgr_t *mgr, const garnet_render_pso_key_t *key) {
+void *gm_render_pso_cache_lookup_retained(gm_pipeline_mgr_t *mgr,
+                                          const garnet_render_pso_key_t *key,
+                                          void (*retain_fn)(void *)) {
     if (!mgr || !mgr->render_pso_cache_on || !key) return NULL;
     gm_mutex_lock(&mgr->pso_cache_mu);
     void *hit = garnet_render_pso_cache_get(&mgr->render_lru, key);
-    if (hit) mgr->render_pso_hits++;
-    else mgr->render_pso_misses++;
+    if (hit) {
+        if (retain_fn) retain_fn(hit);
+        mgr->render_pso_hits++;
+    } else {
+        mgr->render_pso_misses++;
+    }
     gm_mutex_unlock(&mgr->pso_cache_mu);
     return hit;
+}
+
+void *gm_render_pso_cache_lookup(gm_pipeline_mgr_t *mgr, const garnet_render_pso_key_t *key) {
+    return gm_render_pso_cache_lookup_retained(mgr, key, NULL);
 }
 
 void *gm_render_pso_cache_insert(gm_pipeline_mgr_t *mgr, const garnet_render_pso_key_t *key, void *val) {

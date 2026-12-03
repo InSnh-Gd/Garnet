@@ -1197,8 +1197,8 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
                         if (result == VK_SUCCESS && r + 1u == runCount)
                             submissionEpoch = rdna4_argument_next_submission_epoch();
                     }
-                    if (isComp) pthread_mutex_unlock(&RDNA4R.computeQlock);
-                    else pthread_mutex_unlock(&RDNA4R.qlock);
+                    if (isComp) rdna4_compute_qunlock();
+                    else rdna4_qunlock();
                 }
                 if (result == VK_SUCCESS)
                     atomic_store_explicit(&self->_lastSubmittedCompute, anyCompute ? 1u : 0u, memory_order_release);

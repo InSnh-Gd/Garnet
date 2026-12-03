@@ -260,11 +260,77 @@ static void test_residency_o1_buffer_only_fast_path(void) {
     gm_residency_destroy(&rs);
 }
 
+static void test_v021_unaligned_fill_and_constexpr_sampler_mgr(void) {
+    mock_vk_state_t mock;
+    mock_vk_init(&mock);
+    mock_vk_bind_current(&mock);
+
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mock, &plat);
+
+    gm_vk_device_t vkd;
+    assert(gm_vk_device_open(&vkd, &vk, &plat, false) == VK_SUCCESS);
+
+    /* 1. Unaligned fillBuffer (head=1B + interior=8B + tail=2B) uses staging copy + aligned fill. */
+    gm_cb_state_t cb;
+    gm_cb_state_init(&cb, 42u, (VkCommandBuffer)42);
+    uint64_t copies_before = mock.copy_buf_calls;
+    uint64_t fills_before = mock.fill_buf_calls;
+    gm_blit_record_fill_buffer_staged(&vkd, &cb, (VkCommandBuffer)42,
+                                      (VkBuffer)0x5001, 3ull, 64ull, false, 11ull, 0x5Au,
+                                      (VkBuffer)0x5002, 0ull);
+    assert(mock.unaligned_fill_errors == 0u);
+    assert(mock.copy_buf_calls == copies_before + 2u);
+    assert(mock.fill_buf_calls == fills_before + 1u);
+
+    /* Small <4B range completely within a single unaligned span uses 1 copy and 0 fills. */
+    copies_before = mock.copy_buf_calls;
+    fills_before = mock.fill_buf_calls;
+    gm_blit_record_fill_buffer_staged(&vkd, &cb, (VkCommandBuffer)42,
+                                      (VkBuffer)0x5001, 1ull, 64ull, false, 2ull, 0xCCu,
+                                      (VkBuffer)0x5002, 0ull);
+    assert(mock.unaligned_fill_errors == 0u);
+    assert(mock.copy_buf_calls == copies_before + 1u);
+    assert(mock.fill_buf_calls == fills_before);
+    gm_cb_state_destroy(&cb);
+
+    /* 2. gm_sampler_acquire_ci deduplicates & properly refcounts constexpr samplers. */
+    gm_sampler_mgr_t smgr;
+    gm_sampler_mgr_init(&smgr, &vkd, 64u);
+    VkSamplerCreateInfo sci = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_LINEAR,
+        .minFilter = VK_FILTER_LINEAR,
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .maxAnisotropy = 1.0f,
+        .maxLod = 1000.0f,
+    };
+    VkSampler s1 = VK_NULL_HANDLE, s2 = VK_NULL_HANDLE;
+    assert(gm_sampler_acquire_ci(&smgr, &sci, &s1) == VK_SUCCESS && s1 != VK_NULL_HANDLE);
+    assert(gm_sampler_acquire_ci(&smgr, &sci, &s2) == VK_SUCCESS && s2 == s1);
+    assert(smgr.actual_count == 1u);
+    gm_sampler_release(&smgr, s1);
+    assert(smgr.actual_count == 1u);
+    gm_sampler_release(&smgr, s2);
+    assert(smgr.actual_count == 0u);
+    gm_sampler_mgr_destroy(&smgr);
+
+    gm_vk_device_close(&vkd);
+    assert(mock_vk_assert_no_leaks(&mock));
+    mock_vk_destroy(&mock);
+}
+
 int main(void) {
     test_bindless_fence_gated_recycling();
     test_draw_cache_backing_gen_and_continuation();
     test_readonly_nocopy_rejection_and_m4_features();
     test_residency_o1_buffer_only_fast_path();
+    test_v021_unaligned_fill_and_constexpr_sampler_mgr();
     printf("PASS test-core-binding-encode\n");
     return 0;
 }

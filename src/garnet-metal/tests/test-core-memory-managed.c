@@ -237,10 +237,26 @@ static void test_shared_vram_large_buffer_and_oom_fallback(void) {
         &dev, 0ull, false, GM_STORAGE_SHARED, lm_head_bytes, true);
     assert(opt_plan.strategy == GM_BUF_PLACE_VRAM_HOST_FIRST && opt_plan.allow_oom_fallback);
 
-    /* Over 4 GiB single-buffer cap falls back to GTT. */
-    gm_shared_buf_plan_t huge_plan = gm_buffer_plan_shared_placement(
+    /* Scaled single-buffer cap: on 16 GiB VRAM cap is 8 GiB (so 5 GiB fits, 9 GiB falls back);
+     * on 32 GiB R9700 cap is 16 GiB (so 12 GiB fits, 17 GiB falls back). */
+    gm_shared_buf_plan_t mid_plan = gm_buffer_plan_shared_placement(
         &dev, 0ull, false, GM_STORAGE_SHARED, (5ull << 30), true);
+    assert(mid_plan.strategy == GM_BUF_PLACE_VRAM_HOST_FIRST);
+    gm_shared_buf_plan_t huge_plan = gm_buffer_plan_shared_placement(
+        &dev, 0ull, false, GM_STORAGE_SHARED, (9ull << 30), true);
     assert(huge_plan.strategy == GM_BUF_PLACE_HOST_IMPORT_GTT);
+
+    /* 32 GiB R9700: 12 GiB tensor fits in Full-BAR Shared VRAM; 17 GiB falls back to GTT. */
+    dev.bar.vram_bytes = 32ull << 30;
+    dev.bar.bar0_bytes = 32ull << 30;
+    gm_shared_buf_plan_t r9700_ok = gm_buffer_plan_shared_placement(
+        &dev, 0ull, false, GM_STORAGE_SHARED, (12ull << 30), true);
+    assert(r9700_ok.strategy == GM_BUF_PLACE_VRAM_HOST_FIRST);
+    gm_shared_buf_plan_t r9700_over = gm_buffer_plan_shared_placement(
+        &dev, 0ull, false, GM_STORAGE_SHARED, (17ull << 30), true);
+    assert(r9700_over.strategy == GM_BUF_PLACE_HOST_IMPORT_GTT);
+    dev.bar.vram_bytes = 16ull << 30;
+    dev.bar.bar0_bytes = 16ull << 30;
 
     /* Live allocation succeeds in DEVICE_LOCAL BAR0 VRAM. */
     gm_mem_alloc_t a1;
@@ -272,11 +288,104 @@ static void test_shared_vram_large_buffer_and_oom_fallback(void) {
     mock_vk_destroy(&mv);
 }
 
+typedef struct {
+    gm_memory_pool_t *pool;
+    uint32_t          mem_type;
+    int               ran;
+} reentrant_cb_ctx_t;
+
+static void reentrant_retire_cb(void *arg) {
+    reentrant_cb_ctx_t *c = (reentrant_cb_ctx_t *)arg;
+    /* Re-entering gm_memory_pool_alloc inside a deferred callback MUST NOT deadlock pool_mu! */
+    gm_mem_alloc_t tmp;
+    assert(gm_memory_pool_alloc(c->pool, c->mem_type, 4096ull, 256ull, false, false, true, &tmp) == VK_SUCCESS);
+    gm_memory_pool_free(c->pool, &tmp, 0ull);
+    c->ran++;
+}
+
+static void test_v021_slab_bda_per_span_defer_zerofill_and_dirty_shift(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 0ull);
+
+    /* 1. Slab allocation chains VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT and updates alloc_total. */
+    gm_mem_alloc_t s1, s2;
+    assert(gm_memory_pool_alloc(&pool, 0u, 4096ull, 256ull, false, false, true, &s1) == VK_SUCCESS);
+    assert(s1.pooled && mv.last_alloc_had_bda_flag == 1);
+    assert(atomic_load(&pool.alloc_total) == 4096ull);
+
+    /* 2. Per-span deferred slab free does NOT poison the whole slab: s2 allocates from SAME slab! */
+    uint32_t slab0 = s1.slab_idx;
+    gm_memory_pool_free(&pool, &s1, 99ull);
+    assert(atomic_load(&pool.alloc_total) == 0ull);
+    assert(gm_memory_pool_alloc(&pool, 0u, 4096ull, 256ull, false, false, true, &s2) == VK_SUCCESS);
+    assert(s2.pooled && s2.slab_idx == slab0 && s2.offset != s1.offset);
+    gm_memory_pool_free(&pool, &s2, 0ull);
+
+    /* 3. Re-entrant deferred callback fires outside pool_mu without deadlock/lock-rank abort. */
+    reentrant_cb_ctx_t rctx = { .pool = &pool, .mem_type = 0u, .ran = 0 };
+    gm_memory_pool_defer_callback(&pool, reentrant_retire_cb, &rctx, 100ull);
+    assert(rctx.ran == 0);
+    gm_memory_pool_reap(&pool, 100ull, mv.mock_clock_ns);
+    assert(rctx.ran == 1);
+
+    /* 4. Recycled shared buffer with zero_fill=true zeros stale bytes. */
+    gm_mem_alloc_t g1, g2;
+    bool fell_back = false;
+    assert(gm_memory_pool_alloc_shared_buffer_ex(&pool, UINT32_MAX, false, GM_STORAGE_SHARED,
+                                                 1ull << 20, 4096ull, false, true,
+                                                 &g1, &fell_back) == VK_SUCCESS);
+    assert(g1.mapped != NULL);
+    memset(g1.mapped, 0xAB, 64u);
+    gm_memory_pool_free(&pool, &g1, 0ull);
+    assert(gm_memory_pool_alloc_shared_buffer_ex(&pool, UINT32_MAX, false, GM_STORAGE_SHARED,
+                                                 1ull << 20, 4096ull, false, true,
+                                                 &g2, &fell_back) == VK_SUCCESS);
+    assert(g2.mapped != NULL);
+    for (size_t i = 0u; i < 64u; ++i) assert(((uint8_t *)g2.mapped)[i] == 0u);
+    gm_memory_pool_free(&pool, &g2, 0ull);
+
+    /* 5. gm_managed_drain_buf_dirty shifts remaining ranges when count > max_ranges (never drops!). */
+    gm_managed_mgr_t mgr;
+    gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+    gm_managed_buf_t mb;
+    assert(gm_managed_buf_create(&mgr, 256ull << 10, false, NULL, &mb) == VK_SUCCESS);
+    assert(gm_managed_promote_vram(&mgr, &mb, mv.mock_clock_ns) == VK_SUCCESS);
+    for (uint64_t k = 0u; k < 5u; ++k) {
+        assert(gm_managed_did_modify_range(&mgr, &mb, k * 16384ull, 1024ull));
+    }
+    garnet_managed_range_t out2[2];
+    uint32_t n1 = gm_managed_drain_buf_dirty(&mgr, &mb, out2, 2u);
+    assert(n1 == 2u && mb.dirty.count == 3u);
+    assert(atomic_load(&mgr.any_dirty_count) == 1u);
+    garnet_managed_range_t out4[4];
+    uint32_t n2 = gm_managed_drain_buf_dirty(&mgr, &mb, out4, 4u);
+    assert(n2 == 3u && mb.dirty.count == 0u);
+    assert(atomic_load(&mgr.any_dirty_count) == 0u);
+
+    gm_managed_buf_destroy(&mgr, &mb, 0ull);
+    gm_managed_mgr_destroy(&mgr);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_vram_counter_isolation_and_heap_placement();
     test_managed_adaptive_promotion_bda_and_hysteresis();
     test_managed_killswitches();
     test_shared_vram_large_buffer_and_oom_fallback();
+    test_v021_slab_bda_per_span_defer_zerofill_and_dirty_shift();
     puts("PASS test-core-memory-managed");
     return 0;
 }

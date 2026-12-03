@@ -345,11 +345,59 @@ static void test_coreml_mps_wmma_hook_and_batch_guard(void) {
     mock_vk_destroy(&mock);
 }
 
+static int g_retain_cb_calls = 0;
+static void test_rpso_retain_cb(void *p) {
+    if (p) g_retain_cb_calls++;
+}
+
+static void test_v021_comp_spec_dup_and_rpso_retained_lookup(void) {
+    /* 1. gm_comp_spec_insert_or_get returns existing pipeline on duplicate key. */
+    gm_comp_spec_table_t tbl;
+    gm_comp_spec_init(&tbl, 8u);
+    gm_comp_spec_key_t k = { .local = { 16u, 16u, 1u } };
+    bool inserted = false;
+    VkPipeline p1 = (VkPipeline)(uintptr_t)0xA001u;
+    VkPipeline p2 = (VkPipeline)(uintptr_t)0xA002u;
+    assert(gm_comp_spec_insert_or_get(&tbl, &k, p1, &inserted) == p1 && inserted);
+    assert(gm_comp_spec_insert_or_get(&tbl, &k, p2, &inserted) == p1 && !inserted);
+    gm_comp_spec_destroy(&tbl, NULL);
+
+    /* 2. gm_render_pso_cache_lookup_retained invokes retain callback under lock. */
+    mock_vk_state_t mock;
+    mock_vk_init(&mock);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mock, &plat);
+    gm_vk_device_t vkd;
+    assert(gm_vk_device_open(&vkd, &vk, &plat, false) == VK_SUCCESS);
+
+    gm_pipeline_mgr_t mgr;
+    gm_pipeline_mgr_init(&mgr, &vkd, 8);
+    garnet_render_pso_key_t rk;
+    garnet_render_pso_key_init(&rk, 1ull);
+    snprintf(rk.vsha, sizeof(rk.vsha), "vs-retained");
+    snprintf(rk.fsha, sizeof(rk.fsha), "fs-retained");
+    rk.sample_count = 1u;
+    garnet_render_pso_key_finalize(&rk);
+    void *sentinel = (void *)(uintptr_t)0xCAFEu;
+    assert(gm_render_pso_cache_insert(&mgr, &rk, sentinel) == NULL);
+    g_retain_cb_calls = 0;
+    assert(gm_render_pso_cache_lookup_retained(&mgr, &rk, test_rpso_retain_cb) == sentinel);
+    assert(g_retain_cb_calls == 1);
+
+    gm_pipeline_mgr_destroy(&mgr);
+    gm_vk_device_close(&vkd);
+    assert(mock_vk_assert_no_leaks(&mock));
+    mock_vk_destroy(&mock);
+}
+
 int main(void) {
     test_comp_spec_multithreaded_hash_table();
     test_render_pso_lru_and_kill_switch();
     test_graphics_only_async_pso_and_grba_merge();
     test_coreml_mps_wmma_hook_and_batch_guard();
+    test_v021_comp_spec_dup_and_rpso_retained_lookup();
     printf("PASS test-core-pipeline-wmma\n");
     return 0;
 }

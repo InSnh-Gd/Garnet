@@ -588,7 +588,7 @@ static RDNA4Texture *menuTexture(size_t index) {
 static void menuInstallVulkan(void) {
     menuCommands = [NSMutableDictionary dictionary];
     RDNA4R.ok = YES;
-    pthread_mutex_init(&RDNA4R.qlock, NULL);
+    gm_mutex_init(&RDNA4R.coreDev.queue_mu, GM_LOCK_RANK_QUEUE, "queue_mu");
     RDNA4R.mp.memoryTypeCount = 1;
     RDNA4R.mp.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     RDNA4Caps = rdna4dc_fallback(); atomic_store(&rdna4_caps_ready, 1);

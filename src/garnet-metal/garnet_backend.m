@@ -12,6 +12,9 @@
 #include "garnet_pipelines_internal.h"
 #include "garnet_shaders_internal.h"
 #include <dlfcn.h>
+#ifdef __APPLE__
+#include <IOKit/IOKitLib.h>
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -136,12 +139,104 @@ static void gm_darwin_dispatch_bg(void *ctx, void (*fn)(void *), void *arg) {
     });
 }
 
+#ifdef __APPLE__
+static BOOL gm_ioreg_read_u64(io_registry_entry_t entry, CFStringRef key, uint64_t *out) {
+    if (!entry || !key || !out) return NO;
+    CFTypeRef prop = IORegistryEntrySearchCFProperty(
+        entry, kIOServicePlane, key, kCFAllocatorDefault,
+        kIORegistryIterateRecursively | kIORegistryIterateParents);
+    if (!prop) return NO;
+    BOOL ok = NO;
+    if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+        int64_t v = 0;
+        if (CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt64Type, &v) && v > 0) {
+            *out = (uint64_t)v;
+            ok = YES;
+        }
+    } else if (CFGetTypeID(prop) == CFDataGetTypeID()) {
+        CFDataRef data = (CFDataRef)prop;
+        CFIndex len = CFDataGetLength(data);
+        const uint8_t *b = CFDataGetBytePtr(data);
+        if (len >= 8 && b) {
+            uint64_t v = 0;
+            for (int i = 0; i < 8; ++i) v |= ((uint64_t)b[i] << (i * 8));
+            *out = v;
+            ok = (v > 0);
+        } else if (len >= 4 && b) {
+            uint32_t v = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+                         ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+            *out = (uint64_t)v;
+            ok = (v > 0);
+        }
+    }
+    CFRelease(prop);
+    return ok;
+}
+
+static int gm_darwin_query_bar0_bytes(void *ctx, uint64_t *out_bar0, uint64_t *out_vram) {
+    (void)ctx;
+    if (out_bar0) *out_bar0 = 0ull;
+    if (out_vram) *out_vram = 0ull;
+    uint64_t bar0 = 0ull;
+    uint64_t vram = 0ull;
+
+    static const char *const kServices[] = { "GarnetDriver", "GarnetAccelerator" };
+    for (size_t i = 0u; i < 2u; ++i) {
+        CFMutableDictionaryRef match = IOServiceMatching(kServices[i]);
+        if (!match) continue;
+        io_service_t svc = IOServiceGetMatchingService(0, match);
+        if (svc == IO_OBJECT_NULL) continue;
+
+        uint64_t val = 0ull;
+        if (bar0 == 0ull && gm_ioreg_read_u64(svc, CFSTR("ReBAR,BAR0,CurrentMB"), &val)) {
+            bar0 = val << 20;
+        }
+        if (vram == 0ull && gm_ioreg_read_u64(svc, CFSTR("VRAM,totalMB"), &val)) {
+            vram = val << 20;
+        }
+        if (vram == 0ull && gm_ioreg_read_u64(svc, CFSTR("VRAM,totalsize"), &val)) {
+            vram = val;
+        }
+        if (bar0 == 0ull || vram == 0ull) {
+            CFTypeRef caps = IORegistryEntrySearchCFProperty(
+                svc, kIOServicePlane, CFSTR(RDNA4DC_MEMORY_CAPS_PROPERTY),
+                kCFAllocatorDefault, kIORegistryIterateParents);
+            if (caps) {
+                if (CFGetTypeID(caps) == CFDictionaryGetTypeID()) {
+                    @autoreleasepool {
+                        NSDictionary *dict = (__bridge NSDictionary *)caps;
+                        if (bar0 == 0ull) {
+                            uint64_t vis = [dict[@"visible"] unsignedLongLongValue];
+                            if (vis > 0ull) bar0 = vis;
+                        }
+                        if (vram == 0ull) {
+                            uint64_t phys = [dict[@"physical"] unsignedLongLongValue];
+                            if (phys > 0ull) vram = phys;
+                        }
+                    }
+                }
+                CFRelease(caps);
+            }
+        }
+        IOObjectRelease(svc);
+        if (bar0 > 0ull && vram > 0ull) break;
+    }
+
+    if (out_bar0) *out_bar0 = bar0;
+    if (out_vram) *out_vram = vram;
+    return (bar0 > 0ull || vram > 0ull) ? 0 : -1;
+}
+#endif
+
 static gm_platform_ops_t gm_default_platform(void) {
     gm_platform_ops_t ops = gm_platform_posix_default();
     ops.user_cache_dir_fn = gm_darwin_user_cache_dir;
     ops.temp_dir_fn = gm_darwin_temp_dir;
     ops.bundle_res_dir_fn = gm_darwin_bundle_res_dir;
     ops.dispatch_bg_fn = gm_darwin_dispatch_bg;
+#ifdef __APPLE__
+    ops.query_bar0_bytes_fn = gm_darwin_query_bar0_bytes;
+#endif
     return ops;
 }
 
@@ -253,10 +348,10 @@ GARNET_INTERNAL PFN_vkVoidFunction rdna4_gipa(VkInstance inst, const char *name)
     return g_radvHandle ? (PFN_vkVoidFunction)dlsym(g_radvHandle, name) : NULL;
 }
 
-GARNET_INTERNAL void rdna4_qlock(void) { pthread_mutex_lock(&RDNA4R.qlock); }
-GARNET_INTERNAL void rdna4_qunlock(void) { pthread_mutex_unlock(&RDNA4R.qlock); }
-GARNET_INTERNAL void rdna4_compute_qlock(void) { pthread_mutex_lock(&RDNA4R.computeQlock); }
-GARNET_INTERNAL void rdna4_compute_qunlock(void) { pthread_mutex_unlock(&RDNA4R.computeQlock); }
+GARNET_INTERNAL void rdna4_qlock(void) { gm_mutex_lock(&RDNA4R.coreDev.queue_mu); }
+GARNET_INTERNAL void rdna4_qunlock(void) { gm_mutex_unlock(&RDNA4R.coreDev.queue_mu); }
+GARNET_INTERNAL void rdna4_compute_qlock(void) { gm_mutex_lock(&RDNA4R.coreDev.compute_q_mu); }
+GARNET_INTERNAL void rdna4_compute_qunlock(void) { gm_mutex_unlock(&RDNA4R.coreDev.compute_q_mu); }
 
 GARNET_INTERNAL void rdna4_quarantine(id obj, VkResult fault) {
     static NSMutableArray *g_quarantined = nil;
@@ -480,14 +575,49 @@ GARNET_INTERNAL void rdna4_schedule_kick(void) {}
 GARNET_INTERNAL void rdna4_note_gfx_or_rt_encoded(void) {}
 
 GARNET_INTERNAL rdna4dc_caps rdna4_device_caps(void) {
-    rdna4dc_caps c = rdna4dc_fallback();
-    if (RDNA4R.ok) {
-        if (RDNA4R.coreDev.props.deviceName[0]) {
-            snprintf(c.name, sizeof(c.name), "%s", RDNA4R.coreDev.props.deviceName);
-        }
-        c.working_set = RDNA4R.coreDev.bar.vram_bytes ? RDNA4R.coreDev.bar.vram_bytes : c.working_set;
-        c.allocation_budget = c.working_set;
-        c.subgroup_size = RDNA4R.subgroupSize ? RDNA4R.subgroupSize : 32u;
+    if (!RDNA4R.ok) return rdna4dc_fallback();
+
+    const VkPhysicalDeviceProperties *props = &RDNA4R.coreDev.props;
+    const VkPhysicalDeviceMemoryProperties *mp = &RDNA4R.coreDev.mem_props;
+    rdna4dc_heap heaps[VK_MAX_MEMORY_HEAPS];
+    size_t nheaps = 0u;
+    uint64_t totalLocal = 0ull;
+    for (uint32_t i = 0u; i < mp->memoryHeapCount && i < VK_MAX_MEMORY_HEAPS; ++i) {
+        int isLocal = (mp->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) ? 1 : 0;
+        heaps[nheaps++] = (rdna4dc_heap){ .size = (uint64_t)mp->memoryHeaps[i].size, .device_local = isLocal };
+        if (isLocal) totalLocal += (uint64_t)mp->memoryHeaps[i].size;
+    }
+    uint64_t vramBytes = RDNA4R.coreDev.bar.vram_bytes ? RDNA4R.coreDev.bar.vram_bytes : totalLocal;
+    if (nheaps == 0u && vramBytes > 0ull) {
+        heaps[nheaps++] = (rdna4dc_heap){ .size = vramBytes, .device_local = 1 };
+    }
+    rdna4dc_properties p = {
+        .name = props->deviceName[0] ? props->deviceName : "AMD Radeon (native Vulkan)",
+        .heaps = heaps,
+        .heap_count = nheaps,
+        .storage_buffer_range = props->limits.maxStorageBufferRange ? (uint64_t)props->limits.maxStorageBufferRange : (UINT64_C(2) << 30),
+        .allocation_size = vramBytes,
+        .logical_buffer_size = vramBytes,
+        .allocation_budget = vramBytes,
+        .budget_valid = vramBytes > 0ull ? 1 : 0,
+        .addressing64 = RDNA4R.bufferAddress ? 1 : 0,
+        .workgroup_size = {
+            props->limits.maxComputeWorkGroupSize[0] ? props->limits.maxComputeWorkGroupSize[0] : 1024u,
+            props->limits.maxComputeWorkGroupSize[1] ? props->limits.maxComputeWorkGroupSize[1] : 1024u,
+            props->limits.maxComputeWorkGroupSize[2] ? props->limits.maxComputeWorkGroupSize[2] : 64u,
+        },
+        .invocations = props->limits.maxComputeWorkGroupInvocations ? props->limits.maxComputeWorkGroupInvocations : 1024u,
+        .shared_memory = props->limits.maxComputeSharedMemorySize ? props->limits.maxComputeSharedMemorySize : 32768u,
+        .subgroup_size = RDNA4R.subgroupSize ? RDNA4R.subgroupSize : 32u,
+    };
+    rdna4dc_caps c = rdna4dc_from_properties(&p);
+    /* Ensure 64-bit BDA devices expose full VRAM single-buffer length (not clamped to 128 MiB). */
+    if (vramBytes > 0ull && c.working_set < vramBytes) {
+        c.working_set = vramBytes;
+        c.allocation_budget = vramBytes;
+    }
+    if (RDNA4R.bufferAddress && vramBytes > c.buffer_length) {
+        c.buffer_length = vramBytes;
     }
     return c;
 }
@@ -578,8 +708,16 @@ static void gm_resolve_device_ext_procs(gm_vk_device_t *d) {
     if (!RDNA4R.cmdSetPrimitiveTopology) GM_GDPA_FIELD(RDNA4R.cmdSetPrimitiveTopology, "vkCmdSetPrimitiveTopologyEXT");
     GM_GDPA_FIELD(RDNA4R.cmdSetPrimitiveRestartEnable, "vkCmdSetPrimitiveRestartEnable");
     if (!RDNA4R.cmdSetPrimitiveRestartEnable) GM_GDPA_FIELD(RDNA4R.cmdSetPrimitiveRestartEnable, "vkCmdSetPrimitiveRestartEnableEXT");
-    GM_GDPA_FIELD(RDNA4R.cmdSetPolygonMode, "vkCmdSetPolygonModeEXT");
-    GM_GDPA_FIELD(RDNA4R.cmdSetDepthClampEnable, "vkCmdSetDepthClampEnableEXT");
+    if (d->feats.eds3_polygon_mode) {
+        GM_GDPA_FIELD(RDNA4R.cmdSetPolygonMode, "vkCmdSetPolygonModeEXT");
+    } else {
+        RDNA4R.cmdSetPolygonMode = NULL;
+    }
+    if (d->feats.eds3_depth_clamp_enable) {
+        GM_GDPA_FIELD(RDNA4R.cmdSetDepthClampEnable, "vkCmdSetDepthClampEnableEXT");
+    } else {
+        RDNA4R.cmdSetDepthClampEnable = NULL;
+    }
     GM_GDPA_FIELD(RDNA4R.cmdSetDepthTestEnable, "vkCmdSetDepthTestEnable");
     if (!RDNA4R.cmdSetDepthTestEnable) GM_GDPA_FIELD(RDNA4R.cmdSetDepthTestEnable, "vkCmdSetDepthTestEnableEXT");
     GM_GDPA_FIELD(rdna4_vkCmdSetDepthWriteEnable, "vkCmdSetDepthWriteEnable");
@@ -675,9 +813,9 @@ static void gm_sync_radv_facade_from_core(void) {
     RDNA4R.shaderIntegerDotProduct = d->feats.shader_integer_dot_product ? YES : NO;
     RDNA4R.storageBuffer16BitAccess = d->feats.storage_buffer_16bit ? YES : NO;
     RDNA4R.storageBuffer8BitAccess = d->feats.storage_buffer_8bit ? YES : NO;
-    RDNA4R.subgroupSize = 32u;
-    RDNA4R.minSubgroupSize = 32u;
-    RDNA4R.maxSubgroupSize = 64u;
+    RDNA4R.subgroupSize = d->subgroup_size ? d->subgroup_size : 32u;
+    RDNA4R.minSubgroupSize = d->min_subgroup_size ? d->min_subgroup_size : 32u;
+    RDNA4R.maxSubgroupSize = d->max_subgroup_size ? d->max_subgroup_size : 64u;
     RDNA4R.subgroupSizeControl = d->feats.subgroup_size_control ? YES : NO;
     RDNA4R.computeFullSubgroups = d->feats.compute_full_subgroups ? YES : NO;
     RDNA4R.computeDerivativesLinear = d->feats.compute_derivatives_linear ? YES : NO;
@@ -701,8 +839,6 @@ static void gm_sync_radv_facade_from_core(void) {
 }
 
 static void gm_open_radv_once(void) {
-    pthread_mutex_init(&RDNA4R.qlock, NULL);
-    pthread_mutex_init(&RDNA4R.computeQlock, NULL);
     pthread_once(&g_gateOnce, gm_init_gate_once);
 
     /* Query live free disk space before configuring Mesa shader cache env vars. */
@@ -864,7 +1000,20 @@ static void gm_open_radv_once(void) {
                         RDNA4R.coreDev.bar.vram_bytes);
     gm_pipeline_mgr_init(&RDNA4R.pipeMgr, &RDNA4R.coreDev, sysconf(_SC_NPROCESSORS_ONLN));
     gm_sampler_mgr_init(&RDNA4R.samplerMgr, &RDNA4R.coreDev, 4096u);
-    gm_bindless_heap_init(&RDNA4R.bindlessHeap, 65536u);
+    {
+        const VkPhysicalDeviceVulkan12Properties *dl = &RDNA4R.descriptorLimits;
+        uint32_t maxSampled = dl->maxDescriptorSetUpdateAfterBindSampledImages ?: 4096u;
+        uint32_t maxStorage = dl->maxDescriptorSetUpdateAfterBindStorageImages ?: 4096u;
+        uint32_t maxSamps   = dl->maxDescriptorSetUpdateAfterBindSamplers      ?: 3072u;
+        rdna4x_v4_heap_caps_t blCaps = rdna4x_v4_clamp_heap_caps(
+            maxSampled, maxStorage, maxSamps, maxSampled, maxStorage);
+        uint32_t texCap = blCaps.sampled_images ? blCaps.sampled_images : 65536u;
+        if (texCap > 65536u) texCap = 65536u;
+        uint32_t smpCap = blCaps.samplers_per_array ? blCaps.samplers_per_array : 1024u;
+        if (smpCap > 4000u) smpCap = 4000u;
+        gm_bindless_heap_init(&RDNA4R.bindlessHeap, texCap);
+        gm_bindless_heap_init(&RDNA4R.samplerBindlessHeap, smpCap);
+    }
     (void)gm_shader_xlate_ctx_init(&RDNA4R.xlateCtx, sysconf(_SC_NPROCESSORS_ONLN),
                                    GARNET_XLATE_POOL_STACK_BYTES,
                                    RDNA4R.cachePlan.xlate_dir, NULL, false);
@@ -898,6 +1047,8 @@ static void gm_open_radv_once(void) {
     if (rdna4_is_ws()) {
         rdna4_dp_prewarm(2u);
         rdna4_gpl_prewarm_start();
+    } else {
+        rdna4_attach_video_bridge();
     }
 }
 

@@ -200,10 +200,67 @@ static void test_three_stage_icd_proc_resolution(void) {
     mock_vk_destroy(&mv);
 }
 
+static VKAPI_ATTR void VKAPI_CALL test_multiheap_pd_mem_props(VkPhysicalDevice pd,
+                                                              VkPhysicalDeviceMemoryProperties *mp) {
+    (void)pd;
+    memset(mp, 0, sizeof(*mp));
+    mp->memoryHeapCount = 3u;
+    mp->memoryHeaps[0] = (VkMemoryHeap){ 256ull << 20, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT };
+    mp->memoryHeaps[1] = (VkMemoryHeap){ (16ull << 30) - (256ull << 20), VK_MEMORY_HEAP_DEVICE_LOCAL_BIT };
+    mp->memoryHeaps[2] = (VkMemoryHeap){ 32ull << 30, 0u };
+    mp->memoryTypeCount = 3u;
+    mp->memoryTypes[0] = (VkMemoryType){ VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 1u };
+    mp->memoryTypes[1] = (VkMemoryType){
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0u
+    };
+    mp->memoryTypes[2] = (VkMemoryType){
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 2u
+    };
+}
+
+static void test_v021_features_subgroups_and_multiheap_vram(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    /* 1. Verify Vk1.0 pEnabledFeatures, Vk1.2/ext features, subgroup props, and video queues. */
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(mv.last_create_dev_had_core10_feats == 1);
+    assert(dev.feats.storage_buffer_8bit);
+    assert(dev.feats.descriptor_indexing);
+    assert(dev.feats.extended_dynamic_state3);
+    assert(dev.feats.eds3_polygon_mode);
+    assert(dev.feats.eds3_depth_clamp_enable);
+    assert(dev.feats.fragment_shader_barycentric);
+    assert(dev.feats.draw_indirect_count);
+    assert(dev.feats.sampler_filter_minmax);
+    assert(dev.feats.uniform_buffer_standard_layout);
+    assert(dev.subgroup_size == 32u);
+    assert(dev.min_subgroup_size == 32u);
+    assert(dev.max_subgroup_size == 64u);
+    gm_vk_device_close(&dev);
+
+    /* 2. Small-BAR fallback sums ALL DEVICE_LOCAL heaps (256M BAR0 + 15.75G non-vis VRAM = 16 GiB). */
+    vk.get_pd_memory_properties = test_multiheap_pd_mem_props;
+    plat.query_bar0_bytes_fn = NULL;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.bar.vram_bytes == (16ull << 30));
+    assert(!dev.bar.full_bar);
+    gm_vk_device_close(&dev);
+
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_feature_negotiation_and_ws_isolation();
     test_pipecache_seatbelt_fsync_and_quarantine();
     test_three_stage_icd_proc_resolution();
+    test_v021_features_subgroups_and_multiheap_vram();
     puts("PASS test-core-vk-device");
     return 0;
 }
