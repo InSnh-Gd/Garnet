@@ -70,6 +70,7 @@ TESTS += $(BUILD)/native_disp_test
 TESTS += $(BUILD)/utcl2_fault_test
 TESTS += $(BUILD)/vrr_pacing_test
 TESTS += $(BUILD)/garnet_instance_table_test
+TESTS += $(BUILD)/native_agdc_test
 HOST_ARCH := $(shell uname -m)
 DML21_DIR := $(SRC)/dcn/dml21
 include $(DML21_DIR)/sources.mk
@@ -445,8 +446,8 @@ $(BUILD)/native_s1c_test: native_s1c_test.cpp $(SRC)/amd/garnet_submit_pure.h $(
 $(BUILD)/native_hostimport_test: native_hostimport_test.cpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
-$(BUILD)/native_agdc_test: native_agdc_test.cpp | $(BUILD)
-	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn $(CXXFLAGS) $< -o $@
+$(BUILD)/native_agdc_test: native_agdc_test.cpp $(SRC)/amd/native_agdc_pure.h $(SRC)/amd/native_agdc_flow.h $(SRC)/dcn/agdc_types.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/native_ws_open_test: native_ws_open_test.cpp $(SRC)/GarnetNativeClient.hpp $(SRC)/GarnetNativeABI.h $(SRC)/amd/native_open_policy_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
