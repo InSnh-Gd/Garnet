@@ -888,9 +888,19 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
         .pDynamicStates = dyn,
     };
     // VK_EXT_mesh_shader VUIDs: pVertexInputState, pInputAssemblyState, and pTessellationState MUST be NULL.
+    const BOOL useDynRender = _useDynamicRendering || gm_dr_is_enabled(&RDNA4R.coreDev);
+    VkPipelineRenderingCreateInfo prci;
+    memset(&prci, 0, sizeof(prci));
+    prci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    prci.colorAttachmentCount = _na;
+    prci.pColorAttachmentFormats = _na ? _pc.caFmt : NULL;
+    prci.depthAttachmentFormat = (_dpf != MTLPixelFormatInvalid) ? _dsVk : VK_FORMAT_UNDEFINED;
+    prci.stencilAttachmentFormat = (_spf != MTLPixelFormatInvalid) ? _dsVk : VK_FORMAT_UNDEFINED;
+
     VkGraphicsPipelineCreateInfo gpc;
     memset(&gpc, 0, sizeof(gpc));
     gpc.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gpc.pNext = useDynRender ? &prci : NULL;
     gpc.stageCount = stCount;
     gpc.pStages = st;
     gpc.pViewportState = &vps;
@@ -900,7 +910,7 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
     gpc.pColorBlendState = &cb;
     gpc.pDynamicState = &ds;
     gpc.layout = _pl;
-    gpc.renderPass = _rp;
+    gpc.renderPass = useDynRender ? VK_NULL_HANDLE : _rp;
     VkPipelineCache pc = RDNA4R.pc;
 #ifdef RDNA4_BINARY_ARCHIVE_IMPL_INC
     pc = rdna4_ba_vkcache();
@@ -1228,6 +1238,7 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
             free(ro); free(rm); free(rf); return nil;
         }
         ads[na] = gm_make_color_attachment_desc(f->vk, _pc.samples);
+        _pc.caFmt[na] = f->vk;
         refs[na] = (VkAttachmentReference){ na, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
         VkColorComponentFlags wm = gm_mtl_write_mask_to_vk(ca.writeMask);
         if (!_hasFrag) wm = 0u;
@@ -1261,6 +1272,8 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
         na++;
     }
     _na = na;
+    _pc.nca = na;
+    _useDynamicRendering = gm_dr_is_enabled(&RDNA4R.coreDev) ? YES : NO;
     _argumentTables.fragmentColorAttachments = na;
     rdna4_argument_descriptor_usage descriptorUsage;
     if (!rdna4_argument_descriptor_scan(NULL, rf, na, &descriptorUsage) ||
@@ -1302,7 +1315,9 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
         if (err) *err = rdna4_err(59, @"mesh pipeline framebuffer fetch attachment index out of range or multisampled");
         free(ro); free(rm); free(rf); return nil;
     }
-    if (_fetch) {
+    if (_useDynamicRendering) {
+        _rp = VK_NULL_HANDLE;
+    } else if (_fetch) {
         VkAttachmentReference irefs[8];
         for (uint32_t i = 0; i < na; i++) {
             ads[i].initialLayout = VK_IMAGE_LAYOUT_GENERAL;

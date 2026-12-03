@@ -723,11 +723,31 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
                 RDNA4R.minSubgroupSize, RDNA4R.maxSubgroupSize,
                 l, &sgCi, &stageFlags, &chainSg);
         }
+        const BOOL useDescBuf = gm_v4_plan_uses_desc_buf(&_v4Plan);
+        _useDescBuf = useDescBuf;
+        const BOOL captureBinary = (RDNA4R.pipelineBinary && RDNA4R.pm4CacheReady) ? YES : NO;
         rdna4x_v4_pipeline_flags2_t mlasFlags2;
         const void *pipeNext = rdna4x_v4_fill_mlas_create_flags2(
             &mlasFlags2, NULL, (_v4Plan.uses_multi_level_rt && RDNA4R.multiLevelRayTracing) ? 1 : 0);
-        const BOOL useDescBuf = gm_v4_plan_uses_desc_buf(&_v4Plan);
-        _useDescBuf = useDescBuf;
+        VkPipelineCreateFlags ciFlags = useDescBuf ? VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0u;
+        if (pipeNext == &mlasFlags2) {
+            if (useDescBuf) mlasFlags2.flags |= (uint64_t)VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+#ifdef VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR
+            if (captureBinary) mlasFlags2.flags |= (uint64_t)VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR;
+#endif
+            ciFlags = 0u;
+        }
+#ifdef VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR
+        else if (captureBinary) {
+            memset(&mlasFlags2, 0, sizeof(mlasFlags2));
+            mlasFlags2.sType = (VkStructureType)RDNA4X_VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO;
+            mlasFlags2.pNext = pipeNext;
+            mlasFlags2.flags = (uint64_t)VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR |
+                               (useDescBuf ? (uint64_t)VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0ull);
+            pipeNext = &mlasFlags2;
+            ciFlags = 0u;
+        }
+#endif
         VkPipelineCreationFeedback pipeFb = {0};
         VkPipelineCreationFeedback stageFb = {0};
         VkPipelineCreationFeedbackCreateInfo fbInfo = {
@@ -740,7 +760,7 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
         VkComputePipelineCreateInfo ci = {
             .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
             .pNext = RDNA4R.pipelineCreationFeedback ? &fbInfo : pipeNext,
-            .flags = useDescBuf ? VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0u,
+            .flags = ciFlags,
             .layout = _pl,
             .stage = {
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,

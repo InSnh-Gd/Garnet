@@ -256,11 +256,89 @@ static void test_v021_features_subgroups_and_multiheap_vram(void) {
     mock_vk_destroy(&mv);
 }
 
+static bool mock_enabled_ext(const mock_vk_state_t *mv, const char *name) {
+    for (uint32_t i = 0u; i < mv->last_enabled_ext_count; ++i) {
+        if (strcmp(mv->last_enabled_exts[i], name) == 0) return true;
+    }
+    return false;
+}
+
+static void test_restored_extensions_and_spec_dependencies(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    /* Full device open enables mandatory deps + all 12 restored extensions with no duplicates. */
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    static const char *const k_required[] = {
+        VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
+        VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME,
+        VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME,
+        VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME,
+        VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME,
+        VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME,
+        VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME,
+        VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME,
+        VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME,
+        VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME,
+        VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+        VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME,
+        VK_EXT_MEMORY_BUDGET_EXTENSION_NAME,
+        VK_KHR_MAINTENANCE_5_EXTENSION_NAME,
+    };
+    for (size_t i = 0u; i < sizeof(k_required) / sizeof(k_required[0]); ++i) {
+        assert(mock_enabled_ext(&mv, k_required[i]));
+    }
+    for (uint32_t i = 0u; i < mv.last_enabled_ext_count; ++i) {
+        for (uint32_t j = i + 1u; j < mv.last_enabled_ext_count; ++j) {
+            assert(strcmp(mv.last_enabled_exts[i], mv.last_enabled_exts[j]) != 0);
+        }
+    }
+    assert(dev.feats.deferred_host_ops && dev.feats.pipeline_library);
+    assert(dev.feats.zero_init_workgroup_memory && dev.feats.shader_int16);
+    assert(dev.feats.robust_buffer_access2 && dev.feats.robust_image_access2);
+    assert(dev.feats.pipeline_robustness && dev.feats.shader_split_barrier);
+    assert(dev.feats.atomic_float && dev.feats.atomic_float2);
+    assert(dev.feats.atomic_int64_buffer && dev.feats.atomic_int64_shared);
+    assert(dev.feats.frag_interlock && dev.feats.ordered_color_access);
+    assert(dev.feats.ray_tracing_position_fetch && dev.feats.multi_level_ray_tracing);
+    assert(dev.feats.dgc && dev.feats.dgc_compute_ies && dev.dgc_props.maxIndirectSequenceCount == 65536u);
+    assert(dev.feats.gpu_argument_tables && dev.max_per_set_descriptors == 1000000u);
+    assert(dev.feats.tessellation && dev.feats.dual_src_blend && dev.feats.multi_draw_indirect);
+    gm_vk_device_close(&dev);
+
+    /* Omitting VK_KHR_deferred_host_operations must gate off accel_struct and ray tracing. */
+    mv.omit_deferred_host_ops = true;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(!dev.feats.deferred_host_ops && !dev.feats.accel_struct);
+    assert(!dev.feats.ray_query && !dev.feats.ray_tracing_pipeline);
+    assert(!mock_enabled_ext(&mv, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME));
+    gm_vk_device_close(&dev);
+    mv.omit_deferred_host_ops = false;
+
+    /* Omitting VK_KHR_pipeline_library must gate off GPL and ray_tracing_pipeline. */
+    mv.omit_pipeline_library = true;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(!dev.feats.pipeline_library && !dev.feats.gpl && !dev.feats.ray_tracing_pipeline);
+    assert(!mock_enabled_ext(&mv, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME));
+    assert(!mock_enabled_ext(&mv, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME));
+    gm_vk_device_close(&dev);
+    mv.omit_pipeline_library = false;
+
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_feature_negotiation_and_ws_isolation();
     test_pipecache_seatbelt_fsync_and_quarantine();
     test_three_stage_icd_proc_resolution();
     test_v021_features_subgroups_and_multiheap_vram();
+    test_restored_extensions_and_spec_dependencies();
     puts("PASS test-core-vk-device");
     return 0;
 }

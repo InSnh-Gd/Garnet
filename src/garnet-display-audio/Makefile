@@ -5,6 +5,7 @@ CC := clang
 TARGET ?= x86_64-apple-macos14.0
 BUILD ?= $(or $(TMPDIR),/tmp)/garnet-display-audio
 SIGN_ID ?= -
+GARNET_SIGN_CA_DIR ?=
 GARNET_OPT_BASELINE ?= 0
 
 ifeq ($(GARNET_OPT_BASELINE),1)
@@ -70,7 +71,11 @@ $(DRIVER): $(PLUGIN_SRCS) $(CORE_HDRS) Info.plist Makefile
 		-o "$(EXEC)"
 	chmod 755 "$(EXEC)"
 	xattr -cr "$(DRIVER)" 2>/dev/null || true
-	codesign --force --sign "$(SIGN_ID)" "$(DRIVER)"
+	if [ -n "$(GARNET_SIGN_CA_DIR)" ]; then \
+		bash ../../tools/rdna4/sign-with-anchor.sh "$(GARNET_SIGN_CA_DIR)" "$(DRIVER)"; \
+	else \
+		codesign --force --sign "$(SIGN_ID)" "$(DRIVER)"; \
+	fi
 	codesign --verify --deep --strict "$(DRIVER)"
 
 clean:
