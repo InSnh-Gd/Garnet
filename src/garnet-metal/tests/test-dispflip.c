@@ -6,9 +6,103 @@
  */
 #include "core/gm_surface_display.h"
 #include "garnet_display_commits.h"
+#include "garnet_scanout_flip_pure.h"
 
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
+
+static void test_scanout_flip_state_and_fallbacks(void) {
+    /* Kill-switches and process eligibility. */
+    assert(gm_scanout_enabled(true, false, false, NULL));
+    assert(gm_scanout_enabled(true, false, false, "1"));
+    assert(!gm_scanout_enabled(true, false, false, "0"));
+    assert(!gm_scanout_enabled(true, false, true, NULL));
+    assert(!gm_scanout_enabled(false, false, false, NULL));
+    assert(gm_scanout_enabled(false, true, false, NULL));
+
+    /* Plane query validation across generic SDR and 10-bit modes. */
+    struct rdna4n_scan_query q;
+    memset(&q, 0, sizeof(q));
+    q.flags = RDNA4N_SCANQ_LIT | RDNA4N_SCANQ_GEOM_OK;
+    q.plane_w = 1920u;
+    q.plane_h = 1080u;
+    q.pitch_px = 1920u;
+    q.hubp_format = RDNA4N_SCAN_FMT_ARGB8888;
+    uint32_t pitch = 0u;
+    uint64_t slotBytes = 0ull;
+    assert(gm_scanout_query_valid(&q, false, &pitch, &slotBytes));
+    assert(pitch == 7680u && (slotBytes & 65535ull) == 0ull && slotBytes >= (uint64_t)pitch * 1080u);
+
+    /* ARGB2101010 requires raw selector 11 passthrough. */
+    q.plane_w = 2560u;
+    q.plane_h = 1440u;
+    q.pitch_px = 2560u;
+    q.hubp_format = RDNA4N_SCAN_FMT_ARGB2101010;
+    assert(!gm_scanout_query_valid(&q, false, &pitch, &slotBytes));
+    assert(gm_scanout_query_valid(&q, true, &pitch, &slotBytes));
+    assert(pitch == 10240u);
+
+    /* Reject missing GEOM_OK or under-sized pitch. */
+    q.flags = RDNA4N_SCANQ_LIT;
+    assert(!gm_scanout_query_valid(&q, true, &pitch, &slotBytes));
+    q.flags = RDNA4N_SCANQ_GEOM_OK;
+    q.pitch_px = 2000u;
+    assert(!gm_scanout_query_valid(&q, true, &pitch, &slotBytes));
+
+    /* Surface match: exact dims, pitch, allocation, and pixel format. */
+    assert(gm_scanout_surface_matches(1920u, 1080u, 7680u, RDNA4N_SCAN_FMT_ARGB8888,
+                                      1920u, 1080u, 7680u, 7680u * 1080u, GM_SCAN_FOURCC_BGRA));
+    assert(!gm_scanout_surface_matches(1920u, 1080u, 7680u, RDNA4N_SCAN_FMT_ARGB8888,
+                                       1920u, 1080u, 7680u, 7680u * 1080u, GM_SCAN_FOURCC_L10R));
+    assert(gm_scanout_surface_matches(2560u, 1440u, 10240u, RDNA4N_SCAN_FMT_ARGB2101010,
+                                      2560u, 1440u, 10240u, 10240u * 1440u, GM_SCAN_FOURCC_L10R));
+    assert(!gm_scanout_surface_matches(1920u, 1080u, 7680u, RDNA4N_SCAN_FMT_ARGB8888,
+                                       1280u, 720u, 5120u, 5120u * 720u, GM_SCAN_FOURCC_BGRA));
+    assert(!gm_scanout_surface_matches(1920u, 1080u, 7680u, RDNA4N_SCAN_FMT_ARGB8888,
+                                       1920u, 1080u, 7680u, 4096u, GM_SCAN_FOURCC_BGRA));
+
+    /* Acquire transient retry budget and fail-closed cutoff. */
+    uint32_t tf = 0u;
+    assert(gm_scanout_acquire_verdict(-EBUSY, &tf, 2u) == GM_SCANOUT_ACQ_RETRY && tf == 1u);
+    assert(gm_scanout_acquire_verdict(-ENODEV, &tf, 2u) == GM_SCANOUT_ACQ_RETRY && tf == 2u);
+    assert(gm_scanout_acquire_verdict(-EBUSY, &tf, 2u) == GM_SCANOUT_ACQ_FAIL_CLOSED && tf == 0u);
+    assert(gm_scanout_acquire_verdict(-EPERM, &tf, 2u) == GM_SCANOUT_ACQ_FAIL_CLOSED);
+    tf = 1u;
+    assert(gm_scanout_acquire_verdict(0, &tf, 2u) == GM_SCANOUT_ACQ_OK && tf == 0u);
+
+    /* Status verdict: healthy, mode-change rebind, and storm/restore fail-closed. */
+    struct rdna4n_scan_status st;
+    memset(&st, 0, sizeof(st));
+    st.acquired = 1u;
+    assert(gm_scanout_status_verdict(0, &st) == GM_SCANOUT_ST_OK);
+    st.flags = RDNA4N_SCANST_STORM;
+    assert(gm_scanout_status_verdict(0, &st) == GM_SCANOUT_ST_FAIL_CLOSED);
+    st.acquired = 0u;
+    st.flags = RDNA4N_SCANST_MODE_CHANGE;
+    st.watchdog_restores = 0u;
+    assert(gm_scanout_status_verdict(0, &st) == GM_SCANOUT_ST_MODE_CHANGE);
+    st.watchdog_restores = 1u;
+    assert(gm_scanout_status_verdict(0, &st) == GM_SCANOUT_ST_FAIL_CLOSED);
+    assert(gm_scanout_status_verdict(-EIO, &st) == GM_SCANOUT_ST_FAIL_CLOSED);
+
+    /* Present verdict mapping. */
+    assert(gm_scanout_present_verdict(0) == GM_SCANOUT_PRES_OK);
+    assert(gm_scanout_present_verdict(-EBUSY) == GM_SCANOUT_PRES_BUSY);
+    assert(gm_scanout_present_verdict(-ENODEV) == GM_SCANOUT_PRES_CHECK_STATUS);
+    assert(gm_scanout_present_verdict(-EIO) == GM_SCANOUT_PRES_FAIL_CLOSED);
+
+    /* Reusable slot selection skips pending/in-use/locally-busy slots. */
+    memset(&st, 0, sizeof(st));
+    const uint32_t kslots[RDNA4N_SCAN_MAX_SLOTS] = { 0u, 1u, 2u };
+    bool localBusy[RDNA4N_SCAN_MAX_SLOTS] = { false, false, false };
+    st.slot[0].used = 1u; st.slot[0].flags = RDNA4N_SCANSLOT_INUSE;
+    st.slot[1].used = 1u; st.slot[1].flags = RDNA4N_SCANSLOT_REUSABLE;
+    st.slot[2].used = 1u; st.slot[2].flags = RDNA4N_SCANSLOT_REUSABLE | RDNA4N_SCANSLOT_PENDING;
+    assert(gm_scanout_pick_reusable_slot(&st, kslots, localBusy, RDNA4N_SCAN_MAX_SLOTS, 0u) == 1);
+    localBusy[1] = true;
+    assert(gm_scanout_pick_reusable_slot(&st, kslots, localBusy, RDNA4N_SCAN_MAX_SLOTS, 0u) == -1);
+}
 
 int main(void) {
     gm_dispflip_t df;
@@ -67,6 +161,8 @@ int main(void) {
     rdna4dc_commit_invalidate(&st, 7u, 15u);
     assert(st.commit_sup[0] == 1 && st.retry_slot == -1 && st.retry_dropped == 1u);
     gm_dispflip_destroy(&st.core);
+
+    test_scanout_flip_state_and_fallbacks();
 
     printf("PASS test-dispflip\n");
     return 0;

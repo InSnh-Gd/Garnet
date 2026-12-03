@@ -120,6 +120,51 @@ static inline int garnet_radv_v021_hic_enabled(
     return (ext_supported != 0 && full_bar == 1 && !garnet_radv_v021_env_disabled(no_hic_env)) ? 1 : 0;
 }
 
+static inline int garnet_radv_v021_hic_env_enabled(
+    int ext_supported,
+    int full_bar,
+    const char *no_hic_env,
+    const char *hic_env)
+{
+    if (!garnet_radv_v021_hic_enabled(ext_supported, full_bar, no_hic_env)) return 0;
+    if (hic_env != NULL && strcmp(hic_env, "0") == 0) return 0;
+    return 1;
+}
+
+typedef enum {
+    GARNET_HIC_LAY_FALLBACK   = -1,
+    GARNET_HIC_LAY_READY      = 0,
+    GARNET_HIC_LAY_TRANSITION = 1,
+} garnet_hic_layout_action_t;
+
+/* Decides whether an image layout can be used directly for HIC, needs a host layout
+ * transition from UNDEFINED/PREINITIALIZED, or must fall back to GPU staging. */
+static inline garnet_hic_layout_action_t garnet_radv_v021_hic_layout_action(
+    VkImageLayout cur_layout,
+    int is_write,
+    int unified_layouts,
+    VkImageLayout *out_target_layout)
+{
+    if (cur_layout == VK_IMAGE_LAYOUT_GENERAL ||
+        cur_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+        (is_write && cur_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) ||
+        (!is_write && cur_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)) {
+        if (out_target_layout) *out_target_layout = cur_layout;
+        return GARNET_HIC_LAY_READY;
+    }
+    if (cur_layout == VK_IMAGE_LAYOUT_UNDEFINED ||
+        cur_layout == VK_IMAGE_LAYOUT_PREINITIALIZED) {
+        if (out_target_layout) {
+            *out_target_layout = unified_layouts
+                ? VK_IMAGE_LAYOUT_GENERAL
+                : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
+        return GARNET_HIC_LAY_TRANSITION;
+    }
+    if (out_target_layout) *out_target_layout = cur_layout;
+    return GARNET_HIC_LAY_FALLBACK;
+}
+
 /* Parses GARNET_HIC_READ_MAX_KB (decimal KiB). Fails closed to 0 on invalid/overflow strings. */
 static inline uint64_t garnet_radv_v021_hic_read_max_bytes(const char *env_kb) {
     if (!env_kb || env_kb[0] == '\0') return GARNET_HIC_DEFAULT_READ_MAX_BYTES;

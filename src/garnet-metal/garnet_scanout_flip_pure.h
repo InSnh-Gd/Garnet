@@ -1,0 +1,165 @@
+/*
+ * garnet_scanout_flip_pure.h - Pure C11 state, geometry, slot selection, and
+ * fail-closed fallback decisions for zero-copy DCN scanout flips via
+ * radv_darwin_scanout_*.
+ */
+#ifndef GARNET_SCANOUT_FLIP_PURE_H
+#define GARNET_SCANOUT_FLIP_PURE_H
+
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "GarnetNativeABI.h"
+
+#define GM_SCAN_FOURCC_BGRA 0x42475241u /* 'BGRA' */
+#define GM_SCAN_FOURCC_L10R 0x6C313072u /* 'l10r' ARGB2101010LEPacked */
+
+#define GM_SCAN_MAX_TRANSIENT_ACQUIRE 60u
+
+typedef enum {
+    GM_SCANOUT_UNBOUND = 0,
+    GM_SCANOUT_ACTIVE  = 1,
+    GM_SCANOUT_OFF     = 2,
+} gm_scanout_state_t;
+
+typedef enum {
+    GM_SCANOUT_ACQ_OK          = 0,
+    GM_SCANOUT_ACQ_RETRY       = 1,
+    GM_SCANOUT_ACQ_FAIL_CLOSED = 2,
+} gm_scanout_acq_verdict_t;
+
+typedef enum {
+    GM_SCANOUT_ST_OK          = 0,
+    GM_SCANOUT_ST_MODE_CHANGE = 1,
+    GM_SCANOUT_ST_FAIL_CLOSED = 2,
+} gm_scanout_status_verdict_t;
+
+typedef enum {
+    GM_SCANOUT_PRES_OK           = 0,
+    GM_SCANOUT_PRES_BUSY         = 1,
+    GM_SCANOUT_PRES_CHECK_STATUS = 2,
+    GM_SCANOUT_PRES_FAIL_CLOSED  = 3,
+} gm_scanout_present_verdict_t;
+
+/* Scanout flip runs only for WindowServer (or explicit test mode) unless opted out. */
+static inline bool gm_scanout_enabled(bool is_ws,
+                                      bool test_mode,
+                                      bool noflip_file_exists,
+                                      const char *env_val) {
+    if (!is_ws && !test_mode) return false;
+    if (noflip_file_exists) return false;
+    if (env_val && strcmp(env_val, "0") == 0) return false;
+    return true;
+}
+
+/* Validates live DCN plane geometry from radv_darwin_scanout_query and computes
+ * byte pitch and 64 KiB-aligned slot size. ARGB2101010 requires raw selector 11
+ * registration because radv_darwin_scanout_register hardcodes ARGB8888. */
+static inline bool gm_scanout_query_valid(const struct rdna4n_scan_query *q,
+                                          bool has_raw_reg,
+                                          uint32_t *out_pitch_bytes,
+                                          uint64_t *out_slot_bytes) {
+    if (!q) return false;
+    if ((q->flags & RDNA4N_SCANQ_GEOM_OK) == 0u) return false;
+    if (q->plane_w == 0u || q->plane_h == 0u || q->pitch_px < q->plane_w) return false;
+    if (q->pitch_px > UINT32_MAX / 4u) return false;
+    if (q->hubp_format != RDNA4N_SCAN_FMT_ARGB8888 &&
+        !(q->hubp_format == RDNA4N_SCAN_FMT_ARGB2101010 && has_raw_reg)) {
+        return false;
+    }
+    const uint32_t pitch = q->pitch_px * 4u;
+    uint64_t raw_bytes = 0ull;
+    if (__builtin_mul_overflow((uint64_t)pitch, (uint64_t)q->plane_h, &raw_bytes)) return false;
+    if (raw_bytes > UINT64_MAX - 65535ull) return false;
+    const uint64_t slot_bytes = (raw_bytes + 65535ull) & ~UINT64_C(65535);
+    if (slot_bytes == 0ull) return false;
+    if (out_pitch_bytes) *out_pitch_bytes = pitch;
+    if (out_slot_bytes) *out_slot_bytes = slot_bytes;
+    return true;
+}
+
+/* Matches an IOSurface against the active DCN plane so offscreen or format-mismatched
+ * surfaces never trigger scanout acquisition or corrupt the live plane. */
+static inline bool gm_scanout_surface_matches(uint32_t plane_w,
+                                              uint32_t plane_h,
+                                              uint32_t plane_pitch,
+                                              uint32_t plane_fmt,
+                                              uint32_t surf_w,
+                                              uint32_t surf_h,
+                                              uint32_t surf_bpr,
+                                              size_t surf_alloc,
+                                              uint32_t surf_fourcc) {
+    if (plane_w == 0u || plane_h == 0u || plane_pitch == 0u) return false;
+    if (surf_w != plane_w || surf_h != plane_h || surf_bpr != plane_pitch) return false;
+    uint64_t need = 0ull;
+    if (__builtin_mul_overflow((uint64_t)surf_bpr, (uint64_t)surf_h, &need)) return false;
+    if ((uint64_t)surf_alloc < need) return false;
+    if (plane_fmt == RDNA4N_SCAN_FMT_ARGB8888) return surf_fourcc == GM_SCAN_FOURCC_BGRA;
+    if (plane_fmt == RDNA4N_SCAN_FMT_ARGB2101010) return surf_fourcc == GM_SCAN_FOURCC_L10R;
+    return false;
+}
+
+static inline gm_scanout_acq_verdict_t gm_scanout_acquire_verdict(int rc,
+                                                                  uint32_t *transient_fails,
+                                                                  uint32_t max_transient) {
+    if (rc == 0) {
+        if (transient_fails) *transient_fails = 0u;
+        return GM_SCANOUT_ACQ_OK;
+    }
+    if ((rc == -EBUSY || rc == -ENODEV) && transient_fails && max_transient > 0u) {
+        if (++(*transient_fails) <= max_transient) {
+            return GM_SCANOUT_ACQ_RETRY;
+        }
+    }
+    if (transient_fails) *transient_fails = 0u;
+    return GM_SCANOUT_ACQ_FAIL_CLOSED;
+}
+
+static inline gm_scanout_status_verdict_t gm_scanout_status_verdict(
+    int rc,
+    const struct rdna4n_scan_status *st) {
+    if (rc != 0 || !st) return GM_SCANOUT_ST_FAIL_CLOSED;
+    if (!st->acquired &&
+        (st->flags & RDNA4N_SCANST_MODE_CHANGE) != 0u &&
+        (st->flags & (RDNA4N_SCANST_RESTORING | RDNA4N_SCANST_STORM)) == 0u &&
+        st->watchdog_restores == 0u) {
+        return GM_SCANOUT_ST_MODE_CHANGE;
+    }
+    if (!st->acquired || (st->flags & (RDNA4N_SCANST_RESTORING | RDNA4N_SCANST_STORM)) != 0u) {
+        return GM_SCANOUT_ST_FAIL_CLOSED;
+    }
+    return GM_SCANOUT_ST_OK;
+}
+
+static inline gm_scanout_present_verdict_t gm_scanout_present_verdict(int rc) {
+    if (rc == 0) return GM_SCANOUT_PRES_OK;
+    if (rc == -EBUSY) return GM_SCANOUT_PRES_BUSY;
+    if (rc == -ENODEV || rc == -EAGAIN) return GM_SCANOUT_PRES_CHECK_STATUS;
+    return GM_SCANOUT_PRES_FAIL_CLOSED;
+}
+
+/* Picks the next registered slot the kernel reports as REUSABLE and not busy locally. */
+static inline int gm_scanout_pick_reusable_slot(const struct rdna4n_scan_status *st,
+                                                const uint32_t kslots[RDNA4N_SCAN_MAX_SLOTS],
+                                                const bool local_busy[RDNA4N_SCAN_MAX_SLOTS],
+                                                uint32_t num_slots,
+                                                uint32_t rr_cursor) {
+    if (!st || !kslots || num_slots == 0u || num_slots > RDNA4N_SCAN_MAX_SLOTS) return -1;
+    for (uint32_t step = 0u; step < num_slots; ++step) {
+        const uint32_t idx = (rr_cursor + step) % num_slots;
+        if (local_busy && local_busy[idx]) continue;
+        const uint32_t k = kslots[idx];
+        if (k >= RDNA4N_SCAN_MAX_SLOTS) continue;
+        const struct rdna4n_scan_slot *s = &st->slot[k];
+        if (!s->used) continue;
+        if ((s->flags & RDNA4N_SCANSLOT_REUSABLE) == 0u) continue;
+        if ((s->flags & (RDNA4N_SCANSLOT_PENDING | RDNA4N_SCANSLOT_INUSE)) != 0u) continue;
+        return (int)idx;
+    }
+    return -1;
+}
+
+#endif /* GARNET_SCANOUT_FLIP_PURE_H */
