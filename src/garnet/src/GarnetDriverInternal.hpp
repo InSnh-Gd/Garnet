@@ -19,7 +19,6 @@ struct BringupContext;
 extern IOLock *gVramMmLock;
 
 amdgpu::BringupContext &garnet_bringup_ctx(void);
-amdgpu::BringupContext *garnet_bringup_ctx_for_index(uint32_t gpuIdx);
 IOService *garnet_driver_pci(void);
 IOService *garnet_driver_service(void);
 IOService *garnet_driver_for_index_retained(uint32_t gpuIdx);

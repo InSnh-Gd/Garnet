@@ -112,11 +112,12 @@ bool classify_caller(task_t task, void *securityID, uint32_t route,
 }
 
 GarnetDriver *retain_driver_for_provider(IOService *provider, uint32_t route) {
+    if (!provider) return nullptr;
     if (GarnetDriver *direct = OSDynamicCast(GarnetDriver, provider)) {
         direct->retain();
         return direct;
     }
-    if (route == kRouteAccelerator && provider) {
+    if (route == kRouteAccelerator && provider == garnet_accel_link::accelerator()) {
         if (IOService *parent = provider->getProvider()) {
             const uint64_t regId = parent->getRegistryEntryID();
             if (regId != 0ull) {
@@ -125,8 +126,9 @@ GarnetDriver *retain_driver_for_provider(IOService *provider, uint32_t route) {
                 }
             }
         }
+        return static_cast<GarnetDriver *>(garnet_driver_service_retained());
     }
-    return static_cast<GarnetDriver *>(garnet_driver_service_retained());
+    return nullptr;
 }
 
 void bind_dcn_for_scanout(GarnetDriver *drv) {

@@ -30,11 +30,9 @@ void make_raw_iv(uint32_t dw[8],
                  uint32_t pasid,
                  uint32_t nodeId,
                  uint64_t faultAddr,
-                 bool retry,
-                 bool rw,
-                 uint8_t prot,
-                 uint8_t subClient,
-                 bool fed) {
+                 bool retryBit7,
+                 bool rwBit5,
+                 uint32_t extraSrcData1Bits = 0u) {
     dw[0] = (clientId & 0xFFu) |
             ((srcId & 0xFFu) << 8) |
             ((ringId & 0xFFu) << 16) |
@@ -45,26 +43,46 @@ void make_raw_iv(uint32_t dw[8],
     dw[3] = (pasid & 0xFFFFu) | ((nodeId & 0xFFu) << 16);
     dw[4] = static_cast<uint32_t>((faultAddr >> 12) & 0xFFFFFFFFull);
     dw[5] = static_cast<uint32_t>((faultAddr >> 44) & 0x0Fu) |
-            (retry ? (1u << 4) : 0u) |
-            (rw ? (1u << 5) : 0u) |
-            (static_cast<uint32_t>(prot) << 8) |
-            (static_cast<uint32_t>(subClient) << 16) |
-            (fed ? (1u << 24) : 0u);
+            (rwBit5 ? rdna4utcl2::kSrcData1RwBit : 0u) |
+            (retryBit7 ? rdna4utcl2::kSrcData1RetryBit : 0u) |
+            extraSrcData1Bits;
     dw[6] = 0u;
     dw[7] = 0u;
 }
 
-void test_packet_decode_and_reject() {
+uint32_t make_fault_status_lo(uint32_t vmid,
+                              uint32_t perm,
+                              uint32_t walker,
+                              bool mapErr,
+                              uint32_t cid,
+                              bool rw,
+                              bool uce) {
+    return ((walker & 0x7u) << 1) |
+           ((perm & 0xFu) << 4) |
+           (mapErr ? (1u << 8) : 0u) |
+           ((cid & 0x1FFu) << 9) |
+           (rw ? (1u << 18) : 0u) |
+           ((vmid & 0xFu) << 20) |
+           (uce ? (1u << 31) : 0u);
+}
+
+void test_packet_decode_retry_bit7_and_mmio_status() {
     uint32_t dw[8] {};
     const uint64_t va = 0x0000ABC123456000ull;
     const uint64_t ts = 0x0000123456789ABCull;
+
+    // GFX12 retry is bit 7 (0x80); bit 4 (0x10) must NOT set retry.
     make_raw_iv(dw, rdna4utcl2::kIhClientUtcl2, rdna4utcl2::kIhSrcVmFault,
                 2u, 11u, rdna4utcl2::kVmidSrcGfxHub, ts, 0x4210u, 3u,
-                va, true, true, 0x29u, 0x0Eu, false);
-
+                va, /*retryBit7=*/false, /*rwBit5=*/true, /*extra=*/(1u << 4));
     rdna4utcl2::Utcl2FaultPacket pkt {};
     expect(rdna4utcl2::decode_ih_fault_raw(dw, &pkt), "valid UTCL2 IH packet decodes");
-    expect(pkt.valid, "decoded packet marked valid");
+    expect(pkt.valid && !pkt.retry && pkt.rw, "bit 4 does not set retry; bit 5 sets rw");
+
+    make_raw_iv(dw, rdna4utcl2::kIhClientUtcl2, rdna4utcl2::kIhSrcVmFault,
+                2u, 11u, rdna4utcl2::kVmidSrcGfxHub, ts, 0x4210u, 3u,
+                va, /*retryBit7=*/true, /*rwBit5=*/true);
+    expect(rdna4utcl2::decode_ih_fault_raw(dw, &pkt), "retry bit 7 UTCL2 IH packet decodes");
     expect(pkt.clientId == rdna4utcl2::kIhClientUtcl2, "client_id decoded");
     expect(pkt.srcId == rdna4utcl2::kIhSrcVmFault, "src_id decoded");
     expect(pkt.ringId == 2u, "ring_id decoded");
@@ -74,28 +92,51 @@ void test_packet_decode_and_reject() {
     expect(pkt.pasid == 0x4210u, "pasid decoded");
     expect(pkt.nodeId == 3u, "node_id decoded");
     expect(pkt.addr == va, "48-bit page-aligned fault VA decoded");
-    expect(pkt.retry && pkt.rw && !pkt.fed, "retry/rw/fed flags decoded");
-    expect(pkt.prot == 0x29u && pkt.subClientId == 0x0Eu, "prot and subClientId decoded");
+    expect(pkt.retry && pkt.rw && !pkt.fed && !pkt.uce, "bit 7 sets retry; fed/uce initially false");
+
+    // Merge MMIO GCVM_L2_PROTECTION_FAULT_STATUS_LO32/HI32.
+    const uint32_t stLo = make_fault_status_lo(11u, 0x9u, 0x3u, true, 0x12Au, true, false);
+    rdna4utcl2::apply_mmio_fault_status(pkt, stLo, 0u);
+    expect(pkt.prot == static_cast<uint8_t>(0x9u | (0x3u << 4) | (1u << 7)),
+           "MMIO PERMISSION_FAULTS/WALKER_ERROR/MAPPING_ERROR merged into prot");
+    expect(pkt.subClientId == 0x12Au, "MMIO 9-bit CID merged");
+    expect(!pkt.fed && !pkt.uce, "zero HI32.FED and LO32.UCE keep fed/uce false");
+
+    // MMIO 0xFFFFFFFF bus error readback must not falsely trigger FED or overwrite prot.
+    const uint8_t prevProt = pkt.prot;
+    rdna4utcl2::apply_mmio_fault_status(pkt, 0xFFFFFFFFu, 0xFFFFFFFFu);
+    expect(!pkt.fed && !pkt.uce && pkt.prot == prevProt, "0xFFFFFFFF MMIO read ignored safely");
+
+    // MMIO HI32 bit 0 (FED) triggers hardware fatal error flag.
+    rdna4utcl2::apply_mmio_fault_status(pkt, stLo, rdna4utcl2::kFaultStatusHiFedMask);
+    expect(pkt.fed, "MMIO GCVM_L2_PROTECTION_FAULT_STATUS_HI32.FED sets pkt.fed");
+
+    // MMIO LO32 bit 31 (UCE) triggers uncorrectable error flag.
+    rdna4utcl2::Utcl2FaultPacket ucePkt {};
+    expect(rdna4utcl2::decode_ih_fault_raw(dw, &ucePkt), "UCE test packet decodes");
+    const uint32_t uceLo = make_fault_status_lo(11u, 0x1u, 0u, false, 0x5u, false, true);
+    rdna4utcl2::apply_mmio_fault_status(ucePkt, uceLo, 0u);
+    expect(ucePkt.uce, "MMIO GCVM_L2_PROTECTION_FAULT_STATUS_LO32.UCE sets pkt.uce");
 
     // Non-zero src_id or non-VM client must fail closed.
-    make_raw_iv(dw, rdna4utcl2::kIhClientUtcl2, 181u, 0u, 9u, 0u, 0ull, 0u, 0u, va, false, false, 0u, 0u, false);
+    make_raw_iv(dw, rdna4utcl2::kIhClientUtcl2, 181u, 0u, 9u, 0u, 0ull, 0u, 0u, va, false, false);
     expect(!rdna4utcl2::decode_ih_fault_raw(dw, &pkt) && !pkt.valid, "non-fault src_id rejected");
 
-    make_raw_iv(dw, 0x14u, 0u, 0u, 9u, 0u, 0ull, 0u, 0u, va, false, false, 0u, 0u, false);
+    make_raw_iv(dw, 0x14u, 0u, 0u, 9u, 0u, 0ull, 0u, 0u, va, false, false);
     expect(!rdna4utcl2::decode_ih_fault_raw(dw, &pkt) && !pkt.valid, "DCE client rejected");
 
     expect(!rdna4utcl2::decode_ih_fault_raw(nullptr, &pkt), "null raw packet rejected");
     expect(!rdna4utcl2::decode_ih_fault_raw(dw, nullptr), "null output rejected");
 }
 
-void test_single_vmid_quarantine_vs_vmid0_escalation() {
+void test_single_vmid_quarantine_vs_ws_and_vmid0_escalation() {
     uint32_t dw[8] {};
     rdna4utcl2::Utcl2FaultPacket pkt {};
 
-    // 1. User VMID 10 page fault with healthy rings -> quarantine ONLY VMID 10 (no reset, no full hang).
+    // 1. Pooled client VMID 10 fault with healthy rings -> quarantine ONLY VMID 10.
     make_raw_iv(dw, rdna4utcl2::kIhClientGfx, 0u, 0u, 10u, 0u, 100ull, 77u, 0u,
-                0x0000001000004000ull, false, true, 0x05u, 0x01u, false);
-    expect(rdna4utcl2::decode_ih_fault_raw(dw, &pkt), "user VMID 10 packet decodes");
+                0x0000001000004000ull, false, true);
+    expect(rdna4utcl2::decode_ih_fault_raw(dw, &pkt), "client VMID 10 packet decodes");
 
     rdna4utcl2::FaultContext ctx {};
     ctx.ownerFound   = true;
@@ -109,13 +150,13 @@ void test_single_vmid_quarantine_vs_vmid0_escalation() {
     d = rdna4utcl2::decide_fault_action(pkt, ctx);
     expect(d.action == rdna4utcl2::FaultAction::Ignore && d.clearVmFaultRegs, "duplicate fault on quarantined VMID ignored");
 
-    // 2. Stalled GFX ring on user VMID 10 -> targeted KGQ reset.
+    // 2. Stalled GFX ring on client VMID 10 -> targeted KGQ reset.
     ctx.alreadyQuarantined = false;
     ctx.gfxRingStalled = true;
     d = rdna4utcl2::decide_fault_action(pkt, ctx);
     expect(d.action == rdna4utcl2::FaultAction::QuarantineAndResetGfx, "stalled GFX ring triggers targeted KGQ reset");
 
-    // 3. Stalled KCQ ring on user VMID 10 -> targeted KCQ reset.
+    // 3. Stalled KCQ ring on client VMID 10 -> targeted KCQ reset.
     ctx.gfxRingStalled = false;
     ctx.kcqRingStalled = true;
     d = rdna4utcl2::decide_fault_action(pkt, ctx);
@@ -129,17 +170,31 @@ void test_single_vmid_quarantine_vs_vmid0_escalation() {
                d.escalationReason == rdna4utcl2::EscalationReason::RecoveryBudgetExhausted,
            "exhausted recovery budget escalates fail-closed");
 
-    // 5. WindowServer stalled on VMID 8 fails closed.
-    ctx.kcqRecoveryAttempts = 0ull;
-    ctx.ownerIsWs = true;
+    // 5. WindowServer (VMID 8) fault with NON-STALLING rings MUST escalate fail-closed
+    //    before QuarantineVmidOnly so WS is never permanently parked & un-reclaimable.
+    make_raw_iv(dw, rdna4utcl2::kIhClientUtcl2, 0u, 0u, rdna4utcl2::kWsVmid, 0u, 150ull, 1u, 0u,
+                0x0000002000008000ull, false, true);
+    expect(rdna4utcl2::decode_ih_fault_raw(dw, &pkt), "VMID 8 WS packet decodes");
+    ctx = rdna4utcl2::FaultContext{};
+    ctx.ownerFound   = true;
+    ctx.ownerIsWs    = true;
+    ctx.mesAvailable = true;
     d = rdna4utcl2::decide_fault_action(pkt, ctx);
     expect(d.action == rdna4utcl2::FaultAction::EscalateFullHang &&
-               d.escalationReason == rdna4utcl2::EscalationReason::WindowServerStalled,
-           "stalled WindowServer fails closed");
+               d.escalationReason == rdna4utcl2::EscalationReason::WindowServerFault &&
+               !d.parkVmidRoot,
+           "non-stalling WindowServer VMID 8 fault escalates fail-closed instead of parking");
 
-    // 6. VMID 0 (kernel fault) ALWAYS escalates immediately, even if rings are not stalled.
+    // Even if ownerIsWs wasn't looked up, static VMID 8 escalates fail-closed.
+    ctx.ownerIsWs = false;
+    d = rdna4utcl2::decide_fault_action(pkt, ctx);
+    expect(d.action == rdna4utcl2::FaultAction::EscalateFullHang &&
+               d.escalationReason == rdna4utcl2::EscalationReason::WindowServerFault,
+           "static VMID 8 always escalates fail-closed");
+
+    // 6. VMID 0 (kernel fault) ALWAYS escalates immediately.
     make_raw_iv(dw, rdna4utcl2::kIhClientUtcl2, 0u, 0u, 0u, 0u, 200ull, 0u, 0u,
-                0x0000000000200000ull, false, false, 0x01u, 0x00u, false);
+                0x0000000000200000ull, false, false);
     expect(rdna4utcl2::decode_ih_fault_raw(dw, &pkt), "VMID 0 fault packet decodes");
     ctx = rdna4utcl2::FaultContext{};
     ctx.mesAvailable = true;
@@ -150,21 +205,31 @@ void test_single_vmid_quarantine_vs_vmid0_escalation() {
 
     // 7. MES-reserved VMID 3 fails closed.
     make_raw_iv(dw, rdna4utcl2::kIhClientVmc, 0u, 0u, 3u, 1u, 300ull, 0u, 0u,
-                0x0000000000400000ull, false, false, 0x02u, 0x00u, false);
+                0x0000000000400000ull, false, false);
     expect(rdna4utcl2::decode_ih_fault_raw(dw, &pkt), "reserved VMID 3 packet decodes");
     d = rdna4utcl2::decide_fault_action(pkt, ctx);
     expect(d.action == rdna4utcl2::FaultAction::EscalateFullHang &&
                d.escalationReason == rdna4utcl2::EscalationReason::ReservedMesVmid,
            "MES-reserved VMID escalates fail-closed");
 
-    // 8. Fatal error detected (FED) on any user VMID fails closed.
+    // 8. Hardware MMIO FED on a pooled client VMID 12 triggers EscalateFullHang.
     make_raw_iv(dw, rdna4utcl2::kIhClientUtcl2, 0u, 0u, 12u, 0u, 400ull, 5u, 0u,
-                0x0000000000800000ull, false, true, 0xFFu, 0x00u, true);
-    expect(rdna4utcl2::decode_ih_fault_raw(dw, &pkt), "FED packet decodes");
+                0x0000000000800000ull, false, true);
+    expect(rdna4utcl2::decode_ih_fault_raw(dw, &pkt), "VMID 12 packet decodes");
+    rdna4utcl2::apply_mmio_fault_status(pkt, make_fault_status_lo(12u, 0x2u, 0u, false, 1u, true, false),
+                                        rdna4utcl2::kFaultStatusHiFedMask);
     d = rdna4utcl2::decide_fault_action(pkt, ctx);
     expect(d.action == rdna4utcl2::FaultAction::EscalateFullHang &&
                d.escalationReason == rdna4utcl2::EscalationReason::FatalErrorDetected,
-           "FED fatal hardware error escalates fail-closed");
+           "MMIO FED triggers EscalateFullHang on user VMID");
+
+    // 9. Hardware MMIO UCE on a pooled client VMID 12 triggers EscalateFullHang.
+    expect(rdna4utcl2::decode_ih_fault_raw(dw, &pkt), "VMID 12 UCE packet decodes");
+    rdna4utcl2::apply_mmio_fault_status(pkt, make_fault_status_lo(12u, 0x2u, 0u, false, 1u, true, true), 0u);
+    d = rdna4utcl2::decide_fault_action(pkt, ctx);
+    expect(d.action == rdna4utcl2::FaultAction::EscalateFullHang &&
+               d.escalationReason == rdna4utcl2::EscalationReason::FatalErrorDetected,
+           "MMIO UCE triggers EscalateFullHang on user VMID");
 }
 
 struct MockFenceEnv {
@@ -194,14 +259,17 @@ void test_non_faulted_survival_and_vmid_reclaim() {
            "session B gets VMID 10");
     expect(pool.flushComplete(sessB, gB.vmid, gB.flushSeq), "session B flush complete");
 
-    // Fault only session A on VMID 9 while GFX seq 42 and KCQ seq 7 are in flight.
     uint32_t dw[8] {};
     make_raw_iv(dw, rdna4utcl2::kIhClientUtcl2, 0u, 0u, gA.vmid, 0u, 999ull, 12u, 0u,
-                0x0000000100001000ull, false, true, 0x11u, 0x04u, false);
+                0x0000000100001000ull, false, true);
     rdna4utcl2::Utcl2FaultPacket pkt {};
     expect(rdna4utcl2::decode_ih_fault_raw(dw, &pkt), "session A fault packet decodes");
 
     rdna4utcl2::VmidQuarantineTable qtbl {};
+    // VMID 8 (WindowServer) must be refused by quarantine table.
+    expect(!qtbl.mark_quarantined(rdna4utcl2::kWsVmid, 0u, 1u, pkt, 1ull, 1ull, 5000ull),
+           "quarantine table rejects WindowServer VMID 8");
+
     expect(qtbl.mark_quarantined(gA.vmid, 1u, 101u, pkt, 42ull, 7ull, 5000ull),
            "VMID 9 newly quarantined");
     expect(pool.quarantine(sessA, gA.vmid), "VMID 9 quarantined in pool");
@@ -233,8 +301,8 @@ void test_non_faulted_survival_and_vmid_reclaim() {
 } // namespace
 
 int main() {
-    test_packet_decode_and_reject();
-    test_single_vmid_quarantine_vs_vmid0_escalation();
+    test_packet_decode_retry_bit7_and_mmio_status();
+    test_single_vmid_quarantine_vs_ws_and_vmid0_escalation();
     test_non_faulted_survival_and_vmid_reclaim();
 
     if (gFail != 0) {

@@ -98,7 +98,7 @@ bool vrrApply(IOService *fb, VrrRuntimeState &st,
 	st.active = true;
 	st.otg = r.otg;
 	st.dig = r.dig;
-	vrrPacingConfigure(st.bounds.effectiveMinHz, st.bounds.effectiveMaxHz,
+	vrrPacingConfigure(r.otg, st.bounds.effectiveMinHz, st.bounds.effectiveMaxHz,
 	                   st.bounds.vTotalMin, st.bounds.vTotalMax, st.bounds.nominalVTotal,
 	                   activeTiming.pixelClockHz, activeTiming.hTotal());
 	snprintf(st.stateText, sizeof(st.stateText),

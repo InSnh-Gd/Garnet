@@ -37,19 +37,14 @@ AMDGarnetPrimaryFramebuffer *retain_primary_fb() {
 }
 
 AMDGarnetPrimaryFramebuffer *retain_primary_fb_for_driver(GarnetDriver *driver) {
-    if (driver && driver->pciRegistryId() != 0ull) {
-        if (IOService *svc = garnet_registry_primary_fb_for_pci_retained(driver->pciRegistryId())) {
-            return static_cast<AMDGarnetPrimaryFramebuffer *>(svc);
-        }
-    }
-    return retain_primary_fb();
+    if (!driver || driver->pciRegistryId() == 0ull) return nullptr;
+    return static_cast<AMDGarnetPrimaryFramebuffer *>(
+        garnet_registry_primary_fb_for_pci_retained(driver->pciRegistryId()));
 }
 
 AMDGarnetPrimaryFramebuffer *retain_primary_fb_for_gpu(uint32_t gpuIdx) {
-    if (IOService *svc = garnet_registry_primary_fb_for_index_retained(gpuIdx)) {
-        return static_cast<AMDGarnetPrimaryFramebuffer *>(svc);
-    }
-    return gpuIdx == 0u ? retain_primary_fb() : nullptr;
+    return static_cast<AMDGarnetPrimaryFramebuffer *>(
+        garnet_registry_primary_fb_for_index_retained(gpuIdx));
 }
 
 uint64_t fb_now_ns() {
@@ -64,15 +59,11 @@ uint64_t fb_now_ns() {
 using namespace garnet_primary_fb_internal;
 
 GarnetDriver *AMDGarnetPrimaryFramebuffer::retainOwnerDriver() const {
-    if (fPci) {
-        const uint64_t regId = fPci->getRegistryEntryID()
-                                   ? fPci->getRegistryEntryID()
-                                   : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fPci));
-        if (IOService *svc = garnet_driver_for_pci_reg_id_retained(regId)) {
-            return static_cast<GarnetDriver *>(svc);
-        }
-    }
-    return static_cast<GarnetDriver *>(garnet_driver_service_retained());
+    if (!fPci) return nullptr;
+    const uint64_t regId = fPci->getRegistryEntryID()
+                               ? fPci->getRegistryEntryID()
+                               : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fPci));
+    return static_cast<GarnetDriver *>(garnet_driver_for_pci_reg_id_retained(regId));
 }
 
 // ---- IOKit lifecycle -------------------------------------------------------

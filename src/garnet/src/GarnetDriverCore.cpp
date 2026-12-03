@@ -151,15 +151,6 @@ amdgpu::BringupContext &garnet_bringup_ctx(void) {
     return d ? *d->bringupContext() : sEmpty;
 }
 
-amdgpu::BringupContext *garnet_bringup_ctx_for_index(uint32_t gpuIdx) {
-    if (!gInstanceRegistryLock) return nullptr;
-    IOLockLock(gInstanceRegistryLock);
-    GarnetDriver *d = static_cast<GarnetDriver *>(gGpuRegistry.driverAt(gpuIdx));
-    amdgpu::BringupContext *ctx = d ? d->bringupContext() : nullptr;
-    IOLockUnlock(gInstanceRegistryLock);
-    return ctx;
-}
-
 IOService *garnet_driver_pci(void) {
     if (!gInstanceRegistryLock) return nullptr;
     IOLockLock(gInstanceRegistryLock);
@@ -216,7 +207,12 @@ bool garnet_registry_claim_primary_fb(uint64_t pciRegId, IOService *fb, uint32_t
     ensure_driver_locks();
     if (!gInstanceRegistryLock || !fb || pciRegId == 0ull) return false;
     IOLockLock(gInstanceRegistryLock);
-    const bool ok = gGpuRegistry.claimPrimaryFb(pciRegId, fb, outIdx);
+    // Fail-closed single-active-GPU gate until per-GPU n1c/DCN/ASIC teardown isolation lands:
+    // allow FB to join the already-claimed PCI device or claim the first slot, but decline a 2nd GPU.
+    const bool otherGpuActive =
+        (gGpuRegistry.occupiedSlotCount() != 0u) &&
+        (gGpuRegistry.findByPciRegId(pciRegId) == garnet_inst::kInvalidGpuIndex);
+    const bool ok = !otherGpuActive && gGpuRegistry.claimPrimaryFb(pciRegId, fb, outIdx);
     IOLockUnlock(gInstanceRegistryLock);
     return ok;
 }
@@ -445,15 +441,20 @@ bool GarnetDriver::start(IOService *provider) {
                                ? pciDevice->getRegistryEntryID()
                                : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pciDevice));
 
-    // Bounded multi-GPU slot claim (up to kMaxGarnetGpus = 4 concurrent RDNA 4 GPUs).
+    // Bounded registry claim with fail-closed single-active-GPU admission gate
+    // until per-GPU n1c/DCN/ASIC/stop isolation lands.
     {
         uint32_t claimedIdx = garnet_inst::kInvalidGpuIndex;
         IOLockLock(gInstanceRegistryLock);
-        const bool claimed = gGpuRegistry.claimDriver(
+        const bool otherGpuActive =
+            (gGpuRegistry.activeDriverCount() != 0u) ||
+            ((gGpuRegistry.occupiedSlotCount() != 0u) &&
+             (gGpuRegistry.findByPciRegId(regId) == garnet_inst::kInvalidGpuIndex));
+        const bool claimed = !otherGpuActive && gGpuRegistry.claimDriver(
             regId, pciVendor, pciDeviceId, pciRevId, this, &bringup, asicInfo, &claimedIdx);
         IOLockUnlock(gInstanceRegistryLock);
         if (!claimed) {
-            RDNA4LOG("start: declining RDNA4 GPU 1002:%04x rev 0x%02x (registry full or duplicate regId=%#llx)",
+            RDNA4LOG("start: declining secondary RDNA4 GPU 1002:%04x rev 0x%02x (active GPU gate / duplicate regId=%#llx)",
                      pciDeviceId, pciRevId, static_cast<unsigned long long>(regId));
             return false;
         }

@@ -167,7 +167,9 @@ bool scanIrq(const struct dcn41_irq &irq, uint64_t nowNs, int *ar) {
 
 	if (irq.kind == DCN41_IRQ_VUPDATE_NO_LOCK && irq.inst == gScan.otg) {
 		gScan.vupdates += 1ULL;
-		rdna4vrrpace::observe_vbl(gScan.vrrPacer, nowNs);
+		if (gScan.vrrPacer.configured && gScan.otg == gScan.vrrPacer.cfg.otg) {
+			rdna4vrrpace::observe_vbl(gScan.vrrPacer, nowNs);
+		}
 		if (!gScan.restoring && !scan_poll_locked(true)) {
 			rdna4scan::note_vupdate_no_latch(gScan.tbl);
 		}
@@ -963,7 +965,8 @@ uint32_t scanRegister(bool boVis,
 	return rc;
 }
 
-void vrrPacingConfigure(uint32_t minHz,
+void vrrPacingConfigure(uint32_t otg,
+                        uint32_t minHz,
                         uint32_t maxHz,
                         uint32_t vTotalMin,
                         uint32_t vTotalMax,
@@ -974,6 +977,7 @@ void vrrPacingConfigure(uint32_t minHz,
 	if (mtx == nullptr) return;
 	rdna4vrrpace::PacerConfig cfg {};
 	cfg.enabled       = true;
+	cfg.otg           = otg;
 	cfg.minRefreshHz  = minHz;
 	cfg.maxRefreshHz  = maxHz;
 	cfg.vTotalMin     = vTotalMin;
@@ -1000,7 +1004,7 @@ void vrrPacingObserveVbl(uint32_t otg, uint64_t nowNs) {
 	IOLock *mtx = gScan.lock;
 	if (mtx == nullptr) return;
 	IOLockLock(mtx);
-	if (gScan.vrrPacer.configured && (!gScan.acquired || otg == gScan.otg)) {
+	if (gScan.vrrPacer.configured && otg == gScan.vrrPacer.cfg.otg) {
 		rdna4vrrpace::observe_vbl(gScan.vrrPacer, nowNs);
 	}
 	IOLockUnlock(mtx);
@@ -1105,7 +1109,7 @@ uint32_t scanPresentAt(uint64_t slotIn, uint64_t flags, uint64_t targetPresentNs
 			rc = kBadArg;
 			break;
 		}
-		if (gScan.vrrPacer.configured && gDcn.armed) {
+		if (gScan.vrrPacer.configured && gScan.otg == gScan.vrrPacer.cfg.otg && gDcn.armed) {
 			const rdna4vrrpace::PresentPlan plan =
 			    rdna4vrrpace::schedule_present(gScan.vrrPacer, presentNowNs, targetPresentNs);
 			gScan.lastVrrPlan = plan;

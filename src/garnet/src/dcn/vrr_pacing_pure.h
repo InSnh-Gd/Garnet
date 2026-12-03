@@ -16,14 +16,21 @@ constexpr uint32_t kMinSaneRefreshHz     = 20u;
 constexpr uint32_t kMaxSaneRefreshHz     = 1000u;
 constexpr uint32_t kMinRefreshSpanHz     = 5u;
 constexpr uint32_t kMaxOtgVTotalLines    = 32768u;
+constexpr uint64_t kMinPixelClockHz      = 1000000ull;      // 1 MHz
+constexpr uint64_t kMaxPixelClockHz      = 10000000000ull;  // 10 GHz (prevents uint64_t mul overflow)
+constexpr uint64_t kMinHTotal            = 64ull;
+constexpr uint64_t kMaxHTotal            = 65536ull;        // prevents hTotal * 1e6 overflow
+constexpr uint32_t kMaxOtgInstances      = 4u;
 constexpr uint32_t kDefaultHystPermille  = 35u;  // 3.5% period deadband
 constexpr uint32_t kDefaultLfcHoldFrames = 3u;
 constexpr uint32_t kDefaultMaxLfcMult    = 4u;
 constexpr uint64_t kDefaultSlackNs       = 500000ull;    // 0.5 ms
+constexpr uint64_t kMaxDeadlineSlackNs   = 50000000ull;  // 50 ms
 constexpr uint64_t kMaxTargetAheadNs     = 250000000ull; // 250 ms clamp
 
 struct PacerConfig {
     bool     enabled            { false };
+    uint32_t otg                { 0u };
     uint32_t minRefreshHz       { 0u };
     uint32_t maxRefreshHz       { 0u };
     uint32_t vTotalMin          { 0u };
@@ -72,6 +79,7 @@ struct PacerState {
 
 constexpr bool config_valid(const PacerConfig &cfg) {
     if (!cfg.enabled) return false;
+    if (cfg.otg >= kMaxOtgInstances) return false;
     if (cfg.minRefreshHz < kMinSaneRefreshHz || cfg.maxRefreshHz > kMaxSaneRefreshHz) return false;
     if (cfg.maxRefreshHz <= cfg.minRefreshHz || (cfg.maxRefreshHz - cfg.minRefreshHz) < kMinRefreshSpanHz) {
         return false;
@@ -84,10 +92,12 @@ constexpr bool config_valid(const PacerConfig &cfg) {
         return false;
     }
     if (cfg.pixelClockHz != 0ull || cfg.hTotal != 0ull) {
-        if (cfg.pixelClockHz < 1000000ull || cfg.hTotal < 64ull) return false;
+        if (cfg.pixelClockHz < kMinPixelClockHz || cfg.pixelClockHz > kMaxPixelClockHz) return false;
+        if (cfg.hTotal < kMinHTotal || cfg.hTotal > kMaxHTotal) return false;
     }
     if (cfg.hysteresisPermille > 250u) return false;
     if (cfg.maxLfcMultiplier < 1u || cfg.maxLfcMultiplier > 8u) return false;
+    if (cfg.deadlineSlackNs > kMaxDeadlineSlackNs) return false;
     return true;
 }
 
@@ -163,7 +173,9 @@ inline PresentPlan schedule_present(PacerState &st, uint64_t nowNs, uint64_t tar
         } else {
             const uint64_t ahead = targetPresentNs - nowNs;
             if (ahead > kMaxTargetAheadNs) {
-                flipNs = nowNs + kMaxTargetAheadNs;
+                flipNs = (nowNs <= UINT64_MAX - kMaxTargetAheadNs)
+                             ? (nowNs + kMaxTargetAheadNs)
+                             : UINT64_MAX;
                 clamped = true;
             } else {
                 flipNs = targetPresentNs - st.cfg.deadlineSlackNs;

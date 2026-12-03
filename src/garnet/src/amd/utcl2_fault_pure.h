@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
 //
-// GFX12 / GCVM UTCL2 IH fault packet decoding, single-VMID quarantine policy,
-// per-ring non-fatal recovery decisions, and drained VMID reclaim tracking.
+// GFX12 / GCVM UTCL2 IH fault packet decoding, GCVM_L2_PROTECTION_FAULT_STATUS
+// MMIO field extraction, single-VMID quarantine policy, per-ring non-fatal
+// recovery decisions, and drained VMID reclaim tracking.
 
 #pragma once
 
@@ -11,22 +12,43 @@
 namespace rdna4utcl2 {
 
 // OSSSYS v7.0 / SOC21 IH client & source IDs for VM / UTCL2 protection faults.
-constexpr uint32_t kIhSrcVmFault   = 0u;
-constexpr uint32_t kIhClientGfx    = 0x0Au;
-constexpr uint32_t kIhClientVmc    = 0x12u;
-constexpr uint32_t kIhClientUtcl2  = 0x1Bu;
-constexpr uint32_t kIhClientVmc1   = 0x1Cu;
+constexpr uint32_t kIhSrcVmFault       = 0u;
+constexpr uint32_t kIhClientGfx        = 0x0Au;
+constexpr uint32_t kIhClientVmc        = 0x12u;
+constexpr uint32_t kIhClientUtcl2      = 0x1Bu;
+constexpr uint32_t kIhClientVmc1       = 0x1Cu;
 
-constexpr uint32_t kVmidSrcGfxHub  = 0u;
-constexpr uint32_t kVmidSrcMmHub   = 1u;
+constexpr uint32_t kVmidSrcGfxHub      = 0u;
+constexpr uint32_t kVmidSrcMmHub       = 1u;
 
-constexpr uint32_t kMaxVmids       = 16u;
-constexpr uint32_t kKernelVmid     = 0u;
-constexpr uint32_t kFirstUserVmid  = 8u;
-constexpr uint32_t kLastUserVmid   = 15u;
-constexpr uint32_t kNoSlot         = 0xFFFFFFFFu;
+// GFX12 UTCL2 IH src_data[1] bit positions.
+constexpr uint32_t kSrcData1AddrHiMask = 0x0Fu;       // bits [3:0] = VA[47:44]
+constexpr uint32_t kSrcData1RwBit      = 1u << 5;     // bit [5] = 0 read, 1 write
+constexpr uint32_t kSrcData1RetryBit   = 1u << 7;     // bit [7] = retry fault
 
-// Decoded GFX12 UTCL2 / GCVM IH fault packet.
+// GFX12 GCVM_L2_PROTECTION_FAULT_STATUS_LO32 / HI32 bit positions (gfx12).
+constexpr uint32_t kFaultStatusHiFedMask       = 1u << 0;  // HI32[0]     = FED
+constexpr uint32_t kFaultStatusLoWalkerShift   = 1u;       // LO32[3:1]   = WALKER_ERROR
+constexpr uint32_t kFaultStatusLoWalkerMask    = 0x7u;
+constexpr uint32_t kFaultStatusLoPermShift     = 4u;       // LO32[7:4]   = PERMISSION_FAULTS
+constexpr uint32_t kFaultStatusLoPermMask      = 0xFu;
+constexpr uint32_t kFaultStatusLoMapErrBit     = 1u << 8;  // LO32[8]     = MAPPING_ERROR
+constexpr uint32_t kFaultStatusLoCidShift      = 9u;       // LO32[17:9]  = CID
+constexpr uint32_t kFaultStatusLoCidMask       = 0x1FFu;
+constexpr uint32_t kFaultStatusLoRwBit         = 1u << 18; // LO32[18]    = RW
+constexpr uint32_t kFaultStatusLoVmidShift     = 20u;      // LO32[23:20] = VMID
+constexpr uint32_t kFaultStatusLoVmidMask      = 0xFu;
+constexpr uint32_t kFaultStatusLoUceBit        = 1u << 31; // LO32[31]    = UCE
+
+constexpr uint32_t kMaxVmids           = 16u;
+constexpr uint32_t kKernelVmid         = 0u;
+constexpr uint32_t kWsVmid             = 8u;
+constexpr uint32_t kFirstUserVmid      = 8u;
+constexpr uint32_t kFirstPooledUserVmid = 9u;
+constexpr uint32_t kLastUserVmid       = 15u;
+constexpr uint32_t kNoSlot             = 0xFFFFFFFFu;
+
+// Decoded GFX12 UTCL2 / GCVM IH fault packet enriched with MMIO fault status.
 struct Utcl2FaultPacket {
     bool     valid       { false };
     uint8_t  clientId    { 0u };
@@ -35,12 +57,13 @@ struct Utcl2FaultPacket {
     uint8_t  vmid        { 0u };
     uint8_t  vmidSrc     { 0u };
     uint8_t  nodeId      { 0u };
-    uint8_t  prot        { 0u };
-    uint8_t  subClientId { 0u };
+    uint8_t  prot        { 0u }; // packed MMIO PERMISSION_FAULTS[3:0] | WALKER_ERROR[6:4] | MAPPING_ERROR[7]
+    uint16_t subClientId { 0u }; // MMIO CID[8:0]
     uint16_t pasid       { 0u };
     bool     rw          { false }; // false = read, true = write
     bool     retry       { false };
-    bool     fed         { false }; // fatal error detected
+    bool     fed         { false }; // HI32.FED fatal error detected
+    bool     uce         { false }; // LO32.UCE uncorrectable error
     uint64_t timestamp   { 0ull };
     uint64_t addr        { 0ull };  // 48-bit page-aligned GPU VA
 };
@@ -56,10 +79,14 @@ constexpr bool is_user_vmid(uint32_t vmid) {
     return vmid >= kFirstUserVmid && vmid <= kLastUserVmid;
 }
 
+constexpr bool is_pooled_user_vmid(uint32_t vmid) {
+    return vmid >= kFirstPooledUserVmid && vmid <= kLastUserVmid;
+}
+
 // Decode a UTCL2 / GCVM protection fault from parsed OSSSYS v7.0 IH entry fields.
 // srcData[0] carries VA bits [43:12]; srcData[1] carries VA[47:44] in [3:0],
-// retry in [4], rw in [5], protection flags in [15:8], sub-client in [23:16],
-// and fatal-error-detected (FED) in [24].
+// rw in [5] (0x20), and retry in [7] (0x80). MMIO FED/prot/CID are merged via
+// apply_mmio_fault_status() before clearing GCVM_L2_PROTECTION_FAULT_STATUS.
 inline bool decode_ih_fault_fields(uint32_t clientId,
                                    uint32_t srcId,
                                    uint32_t ringId,
@@ -80,24 +107,48 @@ inline bool decode_ih_fault_fields(uint32_t clientId,
     const uint32_t d0 = srcData[0];
     const uint32_t d1 = srcData[1];
     const uint64_t va = (static_cast<uint64_t>(d0) << 12) |
-                        (static_cast<uint64_t>(d1 & 0x0Fu) << 44);
+                        (static_cast<uint64_t>(d1 & kSrcData1AddrHiMask) << 44);
 
-    out->valid       = true;
-    out->clientId    = static_cast<uint8_t>(clientId & 0xFFu);
-    out->srcId       = static_cast<uint8_t>(srcId & 0xFFu);
-    out->ringId      = static_cast<uint8_t>(ringId & 0xFFu);
-    out->vmid        = static_cast<uint8_t>(vmid & 0x0Fu);
-    out->vmidSrc     = static_cast<uint8_t>(vmidSrc & 0x01u);
-    out->nodeId      = static_cast<uint8_t>(nodeId & 0xFFu);
-    out->pasid       = static_cast<uint16_t>(pasid & 0xFFFFu);
-    out->timestamp   = timestamp;
-    out->addr        = va;
-    out->retry       = ((d1 >> 4) & 0x01u) != 0u;
-    out->rw          = ((d1 >> 5) & 0x01u) != 0u;
-    out->prot        = static_cast<uint8_t>((d1 >> 8) & 0xFFu);
-    out->subClientId = static_cast<uint8_t>((d1 >> 16) & 0xFFu);
-    out->fed         = ((d1 >> 24) & 0x01u) != 0u;
+    out->valid     = true;
+    out->clientId  = static_cast<uint8_t>(clientId & 0xFFu);
+    out->srcId     = static_cast<uint8_t>(srcId & 0xFFu);
+    out->ringId    = static_cast<uint8_t>(ringId & 0xFFu);
+    out->vmid      = static_cast<uint8_t>(vmid & 0x0Fu);
+    out->vmidSrc   = static_cast<uint8_t>(vmidSrc & 0x01u);
+    out->nodeId    = static_cast<uint8_t>(nodeId & 0xFFu);
+    out->pasid     = static_cast<uint16_t>(pasid & 0xFFFFu);
+    out->timestamp = timestamp;
+    out->addr      = va;
+    out->rw        = (d1 & kSrcData1RwBit) != 0u;
+    out->retry     = (d1 & kSrcData1RetryBit) != 0u;
     return true;
+}
+
+// Merge GFX12 GCVM_L2_PROTECTION_FAULT_STATUS_LO32 and HI32 MMIO readback into
+// a decoded IH fault packet BEFORE clearing the protection fault latch.
+inline void apply_mmio_fault_status(Utcl2FaultPacket &pkt,
+                                    uint32_t statusLo,
+                                    uint32_t statusHi) {
+    if (!pkt.valid) return;
+    if (statusHi != 0xFFFFFFFFu && (statusHi & kFaultStatusHiFedMask) != 0u) {
+        pkt.fed = true;
+    }
+    if (statusLo == 0u || statusLo == 0xFFFFFFFFu) return;
+
+    const uint32_t mmioVmid = (statusLo >> kFaultStatusLoVmidShift) & kFaultStatusLoVmidMask;
+    if (mmioVmid == pkt.vmid) {
+        const uint32_t perm   = (statusLo >> kFaultStatusLoPermShift) & kFaultStatusLoPermMask;
+        const uint32_t walker = (statusLo >> kFaultStatusLoWalkerShift) & kFaultStatusLoWalkerMask;
+        const uint32_t mapErr = (statusLo & kFaultStatusLoMapErrBit) ? 1u : 0u;
+        pkt.prot        = static_cast<uint8_t>(perm | (walker << 4) | (mapErr << 7));
+        pkt.subClientId = static_cast<uint16_t>((statusLo >> kFaultStatusLoCidShift) & kFaultStatusLoCidMask);
+        if ((statusLo & kFaultStatusLoRwBit) != 0u) {
+            pkt.rw = true;
+        }
+        if ((statusLo & kFaultStatusLoUceBit) != 0u) {
+            pkt.uce = true;
+        }
+    }
 }
 
 // Decode directly from a raw 8-dword OSSSYS v7.0 IH ring packet.
@@ -122,11 +173,11 @@ inline bool decode_ih_fault_raw(const uint32_t dw[8], Utcl2FaultPacket *out) {
 }
 
 enum class FaultAction : uint32_t {
-    Ignore               = 0u,
-    QuarantineVmidOnly   = 1u,
+    Ignore                = 0u,
+    QuarantineVmidOnly    = 1u,
     QuarantineAndResetGfx = 2u,
     QuarantineAndResetKcq = 3u,
-    EscalateFullHang     = 4u,
+    EscalateFullHang      = 4u,
 };
 
 enum class EscalationReason : uint32_t {
@@ -134,7 +185,7 @@ enum class EscalationReason : uint32_t {
     KernelVmid0             = 1u,
     FatalErrorDetected      = 2u,
     ReservedMesVmid         = 3u,
-    WindowServerStalled     = 4u,
+    WindowServerFault       = 4u,
     RecoveryBudgetExhausted = 5u,
     MesUnavailable          = 6u,
 };
@@ -160,16 +211,16 @@ struct FaultDecision {
 };
 
 // Decide single-VMID quarantine vs targeted ring reset vs fail-closed full hang.
-// VMID 0 (kernel), FED hardware errors, and MES-reserved VMIDs 1..7 always fail
-// closed to full recovery. Client VMIDs 8..15 quarantine only the offending VMID
-// and leave remaining VMIDs undisturbed; targeted MES RESET_QUEUE runs only if
-// the offending queue actually stalled and recovery budget remains.
+// VMID 0 (kernel), FED/UCE hardware errors, MES-reserved VMIDs 1..7, and
+// WindowServer (VMID 8) always fail closed to full recovery so WindowServer is
+// never parked in an un-reclaimable state. Pooled client VMIDs 9..15 quarantine
+// only the offending VMID, leaving remaining VMIDs and WindowServer undisturbed.
 constexpr FaultDecision decide_fault_action(const Utcl2FaultPacket &pkt,
                                             const FaultContext &ctx) {
     FaultDecision d {};
     if (!pkt.valid) return d;
 
-    if (pkt.fed) {
+    if (pkt.fed || pkt.uce) {
         d.action = FaultAction::EscalateFullHang;
         d.escalationReason = EscalationReason::FatalErrorDetected;
         d.clearVmFaultRegs = true;
@@ -190,7 +241,17 @@ constexpr FaultDecision decide_fault_action(const Utcl2FaultPacket &pkt,
         return d;
     }
 
-    // User VMID (8..15). If neither ring stalled, quarantine only this VMID.
+    // WindowServer (VMID 8) must fail closed before QuarantineVmidOnly so its
+    // static VMID is never permanently parked without recovery.
+    if (ctx.ownerIsWs || pkt.vmid == kWsVmid) {
+        d.action = FaultAction::EscalateFullHang;
+        d.escalationReason = EscalationReason::WindowServerFault;
+        d.markSessionFaulted = ctx.ownerFound;
+        d.clearVmFaultRegs = true;
+        return d;
+    }
+
+    // Pooled client VMID (9..15). If neither ring stalled, quarantine only this VMID.
     if (!ctx.gfxRingStalled && !ctx.kcqRingStalled) {
         if (ctx.alreadyQuarantined) {
             d.action = FaultAction::Ignore;
@@ -198,16 +259,6 @@ constexpr FaultDecision decide_fault_action(const Utcl2FaultPacket &pkt,
             return d;
         }
         d.action = FaultAction::QuarantineVmidOnly;
-        d.parkVmidRoot = true;
-        d.markSessionFaulted = ctx.ownerFound;
-        d.clearVmFaultRegs = true;
-        return d;
-    }
-
-    // A ring stalled on this VMID: WindowServer stalls or missing MES/budget fail closed.
-    if (ctx.ownerIsWs) {
-        d.action = FaultAction::EscalateFullHang;
-        d.escalationReason = EscalationReason::WindowServerStalled;
         d.parkVmidRoot = true;
         d.markSessionFaulted = ctx.ownerFound;
         d.clearVmFaultRegs = true;
@@ -298,7 +349,7 @@ struct VmidQuarantineTable {
         return vmid < kMaxVmids && entries[vmid].state == VmidQuarantineState::Quarantined;
     }
 
-    // Quarantine a single user VMID (8..15) with drain watermarks for safe reclaim.
+    // Quarantine a single pooled client VMID (9..15) with drain watermarks for safe reclaim.
     bool mark_quarantined(uint32_t vmid,
                           uint32_t ownerSlot,
                           uint32_t ownerSessionId,
@@ -306,7 +357,7 @@ struct VmidQuarantineTable {
                           uint64_t drainGfxSeq,
                           uint64_t drainKcqSeq,
                           uint64_t nowNs) {
-        if (!is_user_vmid(vmid)) return false;
+        if (!is_pooled_user_vmid(vmid)) return false;
         VmidQuarantineEntry &e = entries[vmid];
         const bool newlyQuarantined = (e.state != VmidQuarantineState::Quarantined);
         e.state           = VmidQuarantineState::Quarantined;
@@ -337,7 +388,7 @@ struct VmidQuarantineTable {
                      uint64_t gfxRetired,
                      uint64_t kcqRetired,
                      bool sessionUnbound) const {
-        if (!is_user_vmid(vmid)) return false;
+        if (!is_pooled_user_vmid(vmid)) return false;
         const VmidQuarantineEntry &e = entries[vmid];
         if (e.state != VmidQuarantineState::Quarantined) return false;
         if (!sessionUnbound) return false;

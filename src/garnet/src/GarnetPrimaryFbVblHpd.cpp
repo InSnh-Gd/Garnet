@@ -198,8 +198,11 @@ void AMDGarnetPrimaryFramebuffer::onHardwareVbl(uint32_t otg) {
         proc(target, ref);
         __atomic_fetch_sub(&fVblInFlight, 1u, __ATOMIC_ACQ_REL);
     }
-    // Observe VBL timestamp in DCN VRR pacer strictly outside fFbLock.
-    rdna4dcn::vrrPacingObserveVbl(otg, nowNs);
+    // Observe VBL timestamp strictly outside fFbLock, only when scanout IRQ
+    // did not already observe this VBL (prevents double-counting vblObservations).
+    if (!rdna4dcn::scanActive()) {
+        rdna4dcn::vrrPacingObserveVbl(otg, nowNs);
+    }
 }
 
 void AMDGarnetPrimaryFramebuffer::onVblTimer() {

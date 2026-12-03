@@ -194,8 +194,34 @@ void test_invalid_bounds_fail_closed() {
     bad.hTotal = 0ull;
     expect(!rdna4vrrpace::init(st, bad), "pixelClock without hTotal fails closed");
 
+    // Overflow upper-bound guards must fail closed.
+    bad = make_generic_48_144_cfg();
+    bad.pixelClockHz = rdna4vrrpace::kMaxPixelClockHz + 1ull;
+    expect(!rdna4vrrpace::init(st, bad), "excessive pixelClockHz fails closed against uint64 overflow");
+
+    bad = make_generic_48_144_cfg();
+    bad.hTotal = rdna4vrrpace::kMaxHTotal + 1ull;
+    expect(!rdna4vrrpace::init(st, bad), "excessive hTotal fails closed against uint64 overflow");
+
+    bad = make_generic_48_144_cfg();
+    bad.deadlineSlackNs = rdna4vrrpace::kMaxDeadlineSlackNs + 1ull;
+    expect(!rdna4vrrpace::init(st, bad), "excessive deadlineSlackNs fails closed");
+
+    bad = make_generic_48_144_cfg();
+    bad.otg = rdna4vrrpace::kMaxOtgInstances;
+    expect(!rdna4vrrpace::init(st, bad), "out-of-range OTG index fails closed");
+
     auto uninitPlan = rdna4vrrpace::schedule_present(st, 1000000000ull, 1010000000ull);
     expect(!uninitPlan.valid && !uninitPlan.vrrActive, "unconfigured pacer fails closed on schedule_present");
+
+    // Near-UINT64_MAX timestamps must saturate without unsigned wraparound.
+    rdna4vrrpace::PacerState satSt {};
+    expect(rdna4vrrpace::init(satSt, make_generic_48_144_cfg()), "saturation test pacer initializes");
+    const uint64_t nearMax = UINT64_MAX - 1000000ull;
+    auto satPlan = rdna4vrrpace::schedule_present(satSt, nearMax - 300000000ull, UINT64_MAX);
+    expect(satPlan.valid && satPlan.deadlineClamped && satPlan.scheduledFlipNs <= UINT64_MAX &&
+               satPlan.scheduledFlipNs >= nearMax - 300000000ull,
+           "near-UINT64_MAX targetPresentNs clamps without wraparound");
 }
 
 } // namespace

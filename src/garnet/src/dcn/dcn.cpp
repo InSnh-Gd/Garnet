@@ -511,16 +511,40 @@ void attach(GarnetDriver *owner) {
              seg[0], seg[1], seg[2], seg[3], seg[4]);
 }
 
+static IOLock *gDcnBindLock { nullptr };
+static volatile uint32_t gDcnIrqActive[garnet_inst::kMaxGarnetGpus] {};
+
+static IOLock *ensure_dcn_bind_lock() {
+    IOLock *lk = __atomic_load_n(&gDcnBindLock, __ATOMIC_ACQUIRE);
+    if (!lk) {
+        IOLock *fresh = IOLockAlloc();
+        if (fresh && !OSCompareAndSwapPtr(nullptr, fresh, reinterpret_cast<void *volatile *>(&gDcnBindLock))) {
+            IOLockFree(fresh);
+        }
+        lk = __atomic_load_n(&gDcnBindLock, __ATOMIC_ACQUIRE);
+    }
+    return lk;
+}
+
 void detach(GarnetDriver *owner) {
     if (!owner) return;
     const uint32_t gpuIdx = dcn_gpu_slot(owner);
+    IOLock *lk = ensure_dcn_bind_lock();
+    if (lk) IOLockLock(lk);
     DcnState &st = gDcnInstances[gpuIdx];
     if (st.owner == owner) {
-        __atomic_store_n(&st.armed, false, __ATOMIC_RELEASE);
-        st = DcnState{};
+        __atomic_store_n(&st.armed, false, __ATOMIC_SEQ_CST);
+        for (uint32_t waitMs = 0u; waitMs < 500u; ++waitMs) {
+            if (__atomic_load_n(&gDcnIrqActive[gpuIdx], __ATOMIC_SEQ_CST) == 0u) break;
+            IOSleep(1);
+        }
+        if (__atomic_load_n(&gDcnIrqActive[gpuIdx], __ATOMIC_SEQ_CST) == 0u) {
+            st = DcnState{};
+        }
     }
     gLrInstances[gpuIdx] = rdna4lr_ro{};
     (void)garnet_registry_attach_dcn(gpuIdx, nullptr);
+    if (lk) IOLockUnlock(lk);
 }
 
 static uint32_t arm_display_locked(GarnetDriver *owner);
@@ -528,13 +552,7 @@ static uint32_t arm_display_locked(GarnetDriver *owner);
 uint32_t bind(GarnetDriver *owner) {
     const uint32_t gpuIdx = dcn_gpu_slot(owner);
     if (__atomic_load_n(&gDcnInstances[gpuIdx].armed, __ATOMIC_ACQUIRE)) return 0u;
-    static IOLock *bindLock = nullptr;
-    if (!bindLock) {
-        IOLock *fresh = IOLockAlloc();
-        if (fresh && !OSCompareAndSwapPtr(nullptr, fresh, reinterpret_cast<void *volatile *>(&bindLock))) {
-            IOLockFree(fresh);
-        }
-    }
+    IOLock *bindLock = ensure_dcn_bind_lock();
     if (!bindLock) return 1u;
     IOLockLock(bindLock);
     const uint32_t rc = arm_display_locked(owner);
@@ -810,27 +828,60 @@ bool ihEntryForGpu(uint32_t gpuIdx, uint32_t clientId, uint32_t srcId, uint32_t 
     }
     if (clientId != DCN41_IH_CLIENT_DCE) return false;
     if (gpuIdx >= garnet_inst::kMaxGarnetGpus) return true;
+
+    __atomic_fetch_add(&gDcnIrqActive[gpuIdx], 1u, __ATOMIC_SEQ_CST);
     DcnState &st = gDcnInstances[gpuIdx];
-    if (!__atomic_load_n(&st.armed, __ATOMIC_ACQUIRE)) {
+    if (!__atomic_load_n(&st.armed, __ATOMIC_SEQ_CST)) {
         ++st.dceEntries;
         ++st.dceUnclassified;
+        __atomic_fetch_sub(&gDcnIrqActive[gpuIdx], 1u, __ATOMIC_RELEASE);
         return true;
     }
-    const struct dcn41_irq evt = dcn41_ih_to_irq(clientId, srcId, srcData0);
-    ++st.dceEntries;
-    if (evt.kind == DCN41_IRQ_NONE) {
-        ++st.dceUnclassified;
-        return true;
+
+    bool fireVbl = false;
+    uint32_t vblPipe = 0u;
+    bool fireHpd = false;
+    uint32_t hpdIdx = 0u;
+    bool hpdShort = false;
+
+    {
+        rdna4_display_fast_txn lease(true);
+        if (!lease.ok) {
+            ++st.dceEntries;
+            ++st.irqRefusals;
+            __atomic_fetch_sub(&gDcnIrqActive[gpuIdx], 1u, __ATOMIC_RELEASE);
+            return true;
+        }
+        const struct dcn41_irq evt = dcn41_ih_to_irq(clientId, srcId, srcData0);
+        ++st.dceEntries;
+        if (evt.kind == DCN41_IRQ_NONE) {
+            ++st.dceUnclassified;
+            __atomic_fetch_sub(&gDcnIrqActive[gpuIdx], 1u, __ATOMIC_RELEASE);
+            return true;
+        }
+        st.tag = "irqack";
+        if (dcn41_irq_ack(&st.d, evt) != DCN41_OK) {
+            ++st.ackFailures;
+        }
+        if (evt.kind == DCN41_IRQ_VUPDATE_NO_LOCK && evt.inst < DCN41_NUM_PIPES) {
+            ++st.dceVupdate[evt.inst];
+            fireVbl = true;
+            vblPipe = evt.inst;
+        } else if ((evt.kind == DCN41_IRQ_HPD || evt.kind == DCN41_IRQ_HPD_RX) && evt.inst < DCN41_NUM_HPD) {
+            fireHpd = true;
+            hpdIdx = evt.inst;
+            hpdShort = (evt.kind == DCN41_IRQ_HPD_RX);
+        }
     }
-    st.tag = "irqack";
-    if (dcn41_irq_ack(&st.d, evt) != DCN41_OK) {
-        ++st.ackFailures;
+
+    __atomic_fetch_sub(&gDcnIrqActive[gpuIdx], 1u, __ATOMIC_RELEASE);
+
+    // Forward FB notifications strictly outside display lease and active-IRQ counter.
+    if (fireVbl) {
+        garnet_primary_fb_notify_vbl_for_gpu(gpuIdx, vblPipe);
     }
-    if (evt.kind == DCN41_IRQ_VUPDATE_NO_LOCK && evt.inst < DCN41_NUM_PIPES) {
-        ++st.dceVupdate[evt.inst];
-        garnet_primary_fb_notify_vbl_for_gpu(gpuIdx, evt.inst);
-    } else if ((evt.kind == DCN41_IRQ_HPD || evt.kind == DCN41_IRQ_HPD_RX) && evt.inst < DCN41_NUM_HPD) {
-        garnet_primary_fb_notify_hpd_for_gpu(gpuIdx, evt.inst, evt.kind == DCN41_IRQ_HPD_RX, true);
+    if (fireHpd) {
+        garnet_primary_fb_notify_hpd_for_gpu(gpuIdx, hpdIdx, hpdShort, true);
     }
     return true;
 }

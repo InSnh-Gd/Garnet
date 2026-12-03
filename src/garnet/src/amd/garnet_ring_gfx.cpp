@@ -238,6 +238,9 @@ IOReturn ring_submit(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint
     const uint64_t seqAddr = gCtx->cp.wb_bus + kWbOffsetNativeSeq;
 
     ScopedLock rl(gRingLock);
+    if (__atomic_load_n(&s->faulted, __ATOMIC_ACQUIRE) || __atomic_load_n(&s->poisoned, __ATOMIC_ACQUIRE)) {
+        return kIOReturnAborted;
+    }
     const uint64_t retired = gfx_seq_read();
     const uint64_t nowNs = n1c_now_ns();
     const uint64_t nextSeq = __atomic_load_n(&gGfxEmitted, __ATOMIC_RELAXED) + 1ull;

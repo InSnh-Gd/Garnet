@@ -58,6 +58,9 @@ IOReturn kcq_submit(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint3
 
     // Independent sibling lock gKcqRingLock: executes in parallel with GFX gRingLock!
     ScopedLock rl(gKcqRingLock);
+    if (__atomic_load_n(&s->faulted, __ATOMIC_ACQUIRE) || __atomic_load_n(&s->poisoned, __ATOMIC_ACQUIRE)) {
+        return kIOReturnAborted;
+    }
     const uint64_t retired = kcq_seq_read();
     const uint64_t nowNs = n1c_now_ns();
     const uint64_t nextRaw = __atomic_load_n(&gKcqEmitted, __ATOMIC_RELAXED) + 1ull;

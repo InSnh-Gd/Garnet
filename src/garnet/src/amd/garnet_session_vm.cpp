@@ -1075,6 +1075,7 @@ void n1c_close(const N1cRef &ref, const char *how) {
 }
 
 void n1c_shutdown() {
+    n1c_utcl2_shutdown();
     if (!gSessionTableLock) return;
     for (uint32_t i = 0u; i < kMaxSessions; ++i) {
         N1cRef ref {};
