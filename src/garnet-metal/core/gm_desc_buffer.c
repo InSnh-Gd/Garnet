@@ -591,6 +591,14 @@ bool gm_db_cmd_set_offsets(gm_desc_buf_mgr_t *mgr,
     return true;
 }
 
+gm_db_mode_t gm_db_get_mode(gm_desc_buf_mgr_t *mgr) {
+    if (!mgr) return GM_DB_MODE_LEGACY_FALLBACK;
+    gm_mutex_lock(&mgr->mu);
+    gm_db_mode_t m = mgr->mode;
+    gm_mutex_unlock(&mgr->mu);
+    return m;
+}
+
 gm_db_mode_t gm_db_select_draw_path(gm_desc_buf_mgr_t *mgr, bool slice_ok) {
     if (!mgr) return GM_DB_MODE_LEGACY_FALLBACK;
     gm_mutex_lock(&mgr->mu);

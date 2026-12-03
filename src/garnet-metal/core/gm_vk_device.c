@@ -480,10 +480,18 @@ static void gm_vk_resolve_device_procs(gm_vk_dispatch_t *vk, VkInstance inst, Vk
                    "vkCmdEndRendering", "vkCmdEndRenderingKHR");
     GM_RES_DEV(cmd_set_viewport, PFN_vkCmdSetViewport, "vkCmdSetViewport");
     GM_RES_DEV(cmd_set_scissor, PFN_vkCmdSetScissor, "vkCmdSetScissor");
+    GM_RES_DEV_ALT(cmd_set_viewport_with_count, PFN_vkCmdSetViewportWithCount,
+                   "vkCmdSetViewportWithCount", "vkCmdSetViewportWithCountEXT");
+    GM_RES_DEV_ALT(cmd_set_scissor_with_count, PFN_vkCmdSetScissorWithCount,
+                   "vkCmdSetScissorWithCount", "vkCmdSetScissorWithCountEXT");
     GM_RES_DEV_ALT(cmd_set_cull_mode, PFN_vkCmdSetCullMode,
                    "vkCmdSetCullMode", "vkCmdSetCullModeEXT");
     GM_RES_DEV_ALT(cmd_set_front_face, PFN_vkCmdSetFrontFace,
                    "vkCmdSetFrontFace", "vkCmdSetFrontFaceEXT");
+    GM_RES_DEV_ALT(cmd_set_rasterizer_discard_enable, PFN_vkCmdSetRasterizerDiscardEnable,
+                   "vkCmdSetRasterizerDiscardEnable", "vkCmdSetRasterizerDiscardEnableEXT");
+    GM_RES_DEV_ALT(cmd_set_depth_bias_enable, PFN_vkCmdSetDepthBiasEnable,
+                   "vkCmdSetDepthBiasEnable", "vkCmdSetDepthBiasEnableEXT");
     GM_RES_DEV(cmd_set_depth_bias, PFN_vkCmdSetDepthBias, "vkCmdSetDepthBias");
     GM_RES_DEV(cmd_set_stencil_compare_mask, PFN_vkCmdSetStencilCompareMask,
                "vkCmdSetStencilCompareMask");
@@ -528,6 +536,7 @@ static void gm_vk_resolve_device_procs(gm_vk_dispatch_t *vk, VkInstance inst, Vk
     GM_RES_DEV(destroy_shader, PFN_vkDestroyShaderEXT, "vkDestroyShaderEXT");
     GM_RES_DEV(get_shader_binary_data, PFN_vkGetShaderBinaryDataEXT, "vkGetShaderBinaryDataEXT");
     GM_RES_DEV(cmd_bind_shaders, PFN_vkCmdBindShadersEXT, "vkCmdBindShadersEXT");
+    GM_RES_DEV(cmd_set_vertex_input, PFN_vkCmdSetVertexInputEXT, "vkCmdSetVertexInputEXT");
     /* VK_EXT_extended_dynamic_state3 */
     GM_RES_DEV(cmd_set_polygon_mode, PFN_vkCmdSetPolygonModeEXT, "vkCmdSetPolygonModeEXT");
     GM_RES_DEV(cmd_set_depth_clamp_enable, PFN_vkCmdSetDepthClampEnableEXT,
@@ -543,6 +552,10 @@ static void gm_vk_resolve_device_procs(gm_vk_dispatch_t *vk, VkInstance inst, Vk
     GM_RES_DEV(cmd_set_sample_mask, PFN_vkCmdSetSampleMaskEXT, "vkCmdSetSampleMaskEXT");
     GM_RES_DEV(cmd_set_alpha_to_coverage_enable, PFN_vkCmdSetAlphaToCoverageEnableEXT,
                "vkCmdSetAlphaToCoverageEnableEXT");
+    GM_RES_DEV(cmd_set_alpha_to_one_enable, PFN_vkCmdSetAlphaToOneEnableEXT,
+               "vkCmdSetAlphaToOneEnableEXT");
+    GM_RES_DEV(cmd_set_logic_op_enable, PFN_vkCmdSetLogicOpEnableEXT,
+               "vkCmdSetLogicOpEnableEXT");
     /* VK_EXT_descriptor_buffer */
     GM_RES_DEV(get_descriptor_set_layout_size, PFN_vkGetDescriptorSetLayoutSizeEXT,
                "vkGetDescriptorSetLayoutSizeEXT");
@@ -981,6 +994,8 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         .extendedDynamicState3RasterizationSamples   = (ext_eds3 && !so_killed) ? eds3_avail.extendedDynamicState3RasterizationSamples : VK_FALSE,
         .extendedDynamicState3SampleMask             = (ext_eds3 && !so_killed) ? eds3_avail.extendedDynamicState3SampleMask : VK_FALSE,
         .extendedDynamicState3AlphaToCoverageEnable  = (ext_eds3 && !so_killed) ? eds3_avail.extendedDynamicState3AlphaToCoverageEnable : VK_FALSE,
+        .extendedDynamicState3AlphaToOneEnable       = (ext_eds3 && !so_killed) ? eds3_avail.extendedDynamicState3AlphaToOneEnable : VK_FALSE,
+        .extendedDynamicState3LogicOpEnable          = (ext_eds3 && !so_killed) ? eds3_avail.extendedDynamicState3LogicOpEnable : VK_FALSE,
     };
     VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR dr_lr_en = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR,

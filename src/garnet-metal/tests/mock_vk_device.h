@@ -85,6 +85,14 @@ typedef struct {
     uint32_t        eds3_rast_samples_calls;
     uint32_t        eds3_sample_mask_calls;
     uint32_t        eds3_alpha_to_cov_calls;
+    uint32_t        so_viewport_count_calls;
+    uint32_t        so_scissor_count_calls;
+    uint32_t        so_vertex_input_calls;
+    uint32_t        so_rasterizer_discard_calls;
+    uint32_t        so_depth_bias_enable_calls;
+    uint32_t        so_alpha_to_one_calls;
+    uint32_t        so_logic_op_enable_calls;
+    uint32_t        unbind_shaders_calls;
     uint32_t        get_desc_calls;
     uint32_t        bind_desc_buf_calls;
     uint32_t        set_desc_offset_calls;

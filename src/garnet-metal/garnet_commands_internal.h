@@ -161,6 +161,10 @@ typedef struct {
     uint64_t _pm4ComputeSeq;
     uint64_t _pm4WsSeq;
     uint32_t _pm4WsHwIp;
+    gm_cb_seg_queue_t _segQueue;
+    NSMutableArray<NSValue *> *_extraSegCmds;
+    NSMutableArray<NSValue *> *_extraSegPools;
+    VkFence _tailRadvFence;
 }
 - (instancetype)initWithQueue:(RDNA4CommandQueue *)q;
 - (instancetype)initWithQueue:(RDNA4CommandQueue *)q retainedReferences:(BOOL)retained;
@@ -220,6 +224,8 @@ typedef struct {
 - (void)rdna4MarkIndirectAddressing;
 - (BOOL)rdna4ResidencyNeedsPerDispatchScan;
 - (NSSet *)rdna4ResidencyDeclaredResources;
+- (BOOL)rdna4QueuePM4IB:(const uint32_t *)ibDw length:(uint32_t)lenDw
+                   hwIp:(uint32_t)hwIp ctxId:(uint32_t)ctxId isKgq:(BOOL)isKgq;
 @end
 
 @interface RDNA4RenderEncoder : _MTLCommandEncoder {
@@ -313,6 +319,9 @@ typedef struct {
     gm_dr_built_pass_t _drBuilt;
     gm_dr_local_read_map_t _localReadMap;
     gm_eds3_state_t _eds3;
+    BOOL _boundShaderObj;
+    VkShaderEXT _boundVsSo;
+    VkShaderEXT _boundFsSo;
     BOOL _ws2dCandidate;
     gm_pm4_ws2d_pass_desc_t _ws2dPass;
     gm_pm4_ws2d_layer_t _ws2dLayers[GM_PM4_WS2D_MAX_LAYERS];

@@ -335,8 +335,10 @@ GARNET_INTERNAL void rdna4_v4_bindless_write_sampler(uint32_t slot, VkSampler sa
 
 GARNET_INTERNAL BOOL gm_v4_plan_uses_desc_buf(const rdna4x_v4_bind_plan_t *plan) {
     if (!RDNA4R.ok || !plan || plan->nset0 == 0u || plan->uses_bindless_heap) return NO;
-    if (RDNA4R.descBufMgr.mode != GM_DB_MODE_DESCRIPTOR_BUFFER || !gm_db_is_enabled(&RDNA4R.coreDev))
+    if (gm_db_get_mode(&RDNA4R.descBufMgr) != GM_DB_MODE_DESCRIPTOR_BUFFER ||
+        !gm_db_is_enabled(&RDNA4R.coreDev)) {
         return NO;
+    }
     for (uint32_t i = 0u; i < plan->nset0; ++i) {
         VkDescriptorType ty = (VkDescriptorType)plan->set0[i].vk_type;
         if (ty == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR ||
@@ -501,7 +503,7 @@ static RDNA4SamplerState *gm_slots_lookup_samp(const gm_stage_slots_t *slots, ui
 }
 
 /* Populate Set-0 descriptors for all descriptor types and update buf_desc_residual in stage inputs. */
-static void gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, id dev,
+static BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, id dev,
                                    VkCommandBuffer cmd, VkPipelineBindPoint bp,
                                    VkPipelineLayout layout, VkDescriptorSetLayout dsl,
                                    BOOL usePush,
@@ -516,10 +518,11 @@ static void gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, id dev,
                                    const id __unsafe_unretained *fAccel,
                                    const id __unsafe_unretained *cAccel) {
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
-    if (!plan || !plan->nset0) return;
+    if (!plan || !plan->nset0) return YES;
 
     /* VK_EXT_descriptor_buffer fast path: write raw descriptors directly into the GPU-VA
-     * ring (zero VkDescriptorPool / VkDescriptorSet allocation or vkUpdateDescriptorSets). */
+     * ring (zero VkDescriptorPool / VkDescriptorSet allocation or vkUpdateDescriptorSets).
+     * Fail closed if the ring is exhausted: NEVER let a draw/dispatch run unbound. */
     if (gm_v4_plan_uses_desc_buf(plan) && dsl != VK_NULL_HANDLE &&
         vk->get_descriptor_set_layout_size && vk->get_descriptor_set_layout_binding_offset) {
         VkDeviceSize setSize = 0u;
@@ -528,81 +531,89 @@ static void gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, id dev,
         memset(&slice, 0, sizeof(slice));
         bool sliceOk = (setSize > 0u) &&
                        gm_db_alloc_resource_slice(&RDNA4R.descBufMgr, setSize, &slice);
-        if (gm_db_select_draw_path(&RDNA4R.descBufMgr, sliceOk) == GM_DB_MODE_DESCRIPTOR_BUFFER) {
-            RDNA4Buffer *dummyBuf = rdna4_dummy_buffer(dev);
-            uint64_t dummyVa = dummyBuf ? [dummyBuf rdna4InternalGpuAddress] : 0ull;
-            VkDeviceSize dummyLen = dummyBuf ? (VkDeviceSize)dummyBuf->_len : 4096u;
-            uint64_t minSsboAlign = RDNA4R.lim.minStorageBufferOffsetAlignment ?: 16ull;
-            uint64_t minUboAlign  = RDNA4R.lim.minUniformBufferOffsetAlignment ?: 16ull;
-            uint64_t maxSsboRange = RDNA4R.lim.maxStorageBufferRange ?: 0ull;
-            uint64_t maxUboRange  = RDNA4R.lim.maxUniformBufferRange ?: 0ull;
-
-            for (uint32_t i = 0u; i < plan->nset0; ++i) {
-                const rdna4x_v4_set0_binding_t *b = &plan->set0[i];
-                const gm_stage_slots_t *slots =
-                    (b->slot_stage == RDNA4X_V4_STAGE_VERTEX) ? vSlots :
-                    (b->slot_stage == RDNA4X_V4_STAGE_FRAGMENT) ? fSlots : cSlots;
-                rdna4x_v4_stage_inputs_t *inForStage =
-                    (b->slot_stage == RDNA4X_V4_STAGE_VERTEX) ? vIn :
-                    (b->slot_stage == RDNA4X_V4_STAGE_FRAGMENT) ? fIn : cIn;
-                VkDeviceSize bindOff = 0u;
-                vk->get_descriptor_set_layout_binding_offset(RDNA4R.dev, dsl, b->binding, &bindOff);
-
-                const VkDescriptorType ty = (VkDescriptorType)b->vk_type;
-                if (ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
-                    uint64_t bufVa = dummyVa;
-                    VkDeviceSize rng = dummyLen;
-                    uint32_t residual = 0u;
-                    if (slots && b->slot_index < GM_STAGE_MAX_BUFS &&
-                        ((slots->buf_mask >> b->slot_index) & 1u) &&
-                        slots->bufs[b->slot_index].gpu_va != 0ull) {
-                        uint64_t vkOff = 0ull, vkRng = 0ull;
-                        int useZero = 0;
-                        uint64_t align = (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ? minUboAlign : minSsboAlign;
-                        uint64_t maxR  = (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ? maxUboRange : maxSsboRange;
-                        if (rdna4x_v4_compute_set0_buf_window(0ull,
-                                                              slots->bufs[b->slot_index].offset,
-                                                              slots->bufs[b->slot_index].length,
-                                                              align, maxR,
-                                                              &vkOff, &vkRng, &residual, &useZero) && !useZero) {
-                            bufVa = slots->bufs[b->slot_index].gpu_va + vkOff;
-                            rng = vkRng ? (VkDeviceSize)vkRng : (VkDeviceSize)slots->bufs[b->slot_index].length;
-                        }
-                    }
-                    if (inForStage && b->slot_index < 31u) inForStage->buf_desc_residual[b->slot_index] = residual;
-                    if (bufVa != 0ull) {
-                        (void)gm_db_write_buffer_desc(&RDNA4R.descBufMgr, &slice, bindOff,
-                                                      ty, bufVa, rng, VK_FORMAT_UNDEFINED);
-                    }
-                } else if (ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
-                           ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
-                           ty == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
-                    RDNA4Texture *tex = gm_slots_lookup_tex(slots, b->slot_index, dev);
-                    if (!tex || tex->_view == VK_NULL_HANDLE) {
-                        tex = (ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
-                            ? rdna4_dummy_texture_write(dev) : rdna4_dummy_texture_read(dev);
-                    }
-                    if (tex && tex->_view != VK_NULL_HANDLE) {
-                        VkImageLayout lay = (ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
-                            ? VK_IMAGE_LAYOUT_GENERAL
-                            : rdna4_use_layout(tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                        (void)gm_db_write_image_desc(&RDNA4R.descBufMgr, &slice, bindOff,
-                                                     ty, tex->_view, lay, VK_NULL_HANDLE);
-                    }
-                }
+        if (gm_db_select_draw_path(&RDNA4R.descBufMgr, sliceOk) != GM_DB_MODE_DESCRIPTOR_BUFFER) {
+            if (cb) {
+                [cb rdna4Fail:rdna4_err(88, @"descriptor buffer resource ring exhausted")];
             }
-
-            if (!cb || !cb->_dbRingsBound) {
-                if (gm_db_cmd_bind_rings(&RDNA4R.descBufMgr, cmd) && cb) {
-                    cb->_dbRingsBound = YES;
-                }
-            }
-            const uint32_t bufIdx0 = 0u;
-            (void)gm_db_cmd_set_offsets(&RDNA4R.descBufMgr, cmd, bp, layout, 0u, 1u,
-                                        &bufIdx0, &slice.offset);
-            return;
+            return NO;
         }
-        return;
+        RDNA4Buffer *dummyBuf = rdna4_dummy_buffer(dev);
+        uint64_t dummyVa = dummyBuf ? [dummyBuf rdna4InternalGpuAddress] : 0ull;
+        VkDeviceSize dummyLen = dummyBuf ? (VkDeviceSize)dummyBuf->_len : 4096u;
+        uint64_t minSsboAlign = RDNA4R.lim.minStorageBufferOffsetAlignment ?: 16ull;
+        uint64_t minUboAlign  = RDNA4R.lim.minUniformBufferOffsetAlignment ?: 16ull;
+        uint64_t maxSsboRange = RDNA4R.lim.maxStorageBufferRange ?: 0ull;
+        uint64_t maxUboRange  = RDNA4R.lim.maxUniformBufferRange ?: 0ull;
+
+        for (uint32_t i = 0u; i < plan->nset0; ++i) {
+            const rdna4x_v4_set0_binding_t *b = &plan->set0[i];
+            const gm_stage_slots_t *slots =
+                (b->slot_stage == RDNA4X_V4_STAGE_VERTEX) ? vSlots :
+                (b->slot_stage == RDNA4X_V4_STAGE_FRAGMENT) ? fSlots : cSlots;
+            rdna4x_v4_stage_inputs_t *inForStage =
+                (b->slot_stage == RDNA4X_V4_STAGE_VERTEX) ? vIn :
+                (b->slot_stage == RDNA4X_V4_STAGE_FRAGMENT) ? fIn : cIn;
+            VkDeviceSize bindOff = 0u;
+            vk->get_descriptor_set_layout_binding_offset(RDNA4R.dev, dsl, b->binding, &bindOff);
+
+            const VkDescriptorType ty = (VkDescriptorType)b->vk_type;
+            if (ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+                uint64_t bufVa = dummyVa;
+                VkDeviceSize rng = dummyLen;
+                uint32_t residual = 0u;
+                if (slots && b->slot_index < GM_STAGE_MAX_BUFS &&
+                    ((slots->buf_mask >> b->slot_index) & 1u) &&
+                    slots->bufs[b->slot_index].gpu_va != 0ull) {
+                    uint64_t vkOff = 0ull, vkRng = 0ull;
+                    int useZero = 0;
+                    uint64_t align = (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ? minUboAlign : minSsboAlign;
+                    uint64_t maxR  = (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ? maxUboRange : maxSsboRange;
+                    if (rdna4x_v4_compute_set0_buf_window(0ull,
+                                                          slots->bufs[b->slot_index].offset,
+                                                          slots->bufs[b->slot_index].length,
+                                                          align, maxR,
+                                                          &vkOff, &vkRng, &residual, &useZero) && !useZero) {
+                        bufVa = slots->bufs[b->slot_index].gpu_va + vkOff;
+                        rng = vkRng ? (VkDeviceSize)vkRng : (VkDeviceSize)slots->bufs[b->slot_index].length;
+                    }
+                }
+                if (inForStage && b->slot_index < 31u) inForStage->buf_desc_residual[b->slot_index] = residual;
+                if (bufVa != 0ull) {
+                    (void)gm_db_write_buffer_desc(&RDNA4R.descBufMgr, &slice, bindOff,
+                                                  ty, bufVa, rng, VK_FORMAT_UNDEFINED);
+                }
+            } else if (ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                       ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                       ty == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+                RDNA4Texture *tex = gm_slots_lookup_tex(slots, b->slot_index, dev);
+                if (!tex || tex->_view == VK_NULL_HANDLE) {
+                    tex = (ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                        ? rdna4_dummy_texture_write(dev) : rdna4_dummy_texture_read(dev);
+                }
+                if (tex && tex->_view != VK_NULL_HANDLE) {
+                    VkImageLayout lay = (ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                        ? VK_IMAGE_LAYOUT_GENERAL
+                        : rdna4_use_layout(tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                    (void)gm_db_write_image_desc(&RDNA4R.descBufMgr, &slice, bindOff,
+                                                 ty, tex->_view, lay, VK_NULL_HANDLE);
+                }
+            }
+        }
+
+        if (!cb || !cb->_dbRingsBound) {
+            if (!gm_db_cmd_bind_rings(&RDNA4R.descBufMgr, cmd)) {
+                if (cb) [cb rdna4Fail:rdna4_err(88, @"vkCmdBindDescriptorBuffersEXT failed")];
+                return NO;
+            }
+            if (cb) cb->_dbRingsBound = YES;
+        }
+        const uint32_t bufIdx0 = 0u;
+        if (!gm_db_cmd_set_offsets(&RDNA4R.descBufMgr, cmd, bp, layout, 0u, 1u,
+                                   &bufIdx0, &slice.offset)) {
+            if (cb) [cb rdna4Fail:rdna4_err(88, @"vkCmdSetDescriptorBufferOffsetsEXT failed")];
+            return NO;
+        }
+        return YES;
     }
 
     RDNA4Buffer *dummyBuf = rdna4_dummy_buffer(dev);
@@ -783,6 +794,7 @@ static void gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, id dev,
             vk->cmd_bind_descriptor_sets(cmd, bp, layout, 0u, 1u, &ds, 0u, NULL);
         }
     }
+    return YES;
 }
 
 static BOOL gm_v4_prepare_stage_arg_spill(RDNA4CommandBuffer *cb, id dev,
@@ -813,7 +825,7 @@ static BOOL gm_v4_prepare_stage_arg_spill(RDNA4CommandBuffer *cb, id dev,
     return YES;
 }
 
-GARNET_INTERNAL void gm_v4_bind_stage_set0_ex(RDNA4CommandBuffer *cb, id dev,
+GARNET_INTERNAL BOOL gm_v4_bind_stage_set0_ex(RDNA4CommandBuffer *cb, id dev,
                                               VkCommandBuffer cmd, VkPipelineBindPoint bp,
                                               uint32_t stageKind, VkPipelineLayout layout,
                                               VkDescriptorSetLayout dsl, BOOL usePush,
@@ -821,21 +833,23 @@ GARNET_INTERNAL void gm_v4_bind_stage_set0_ex(RDNA4CommandBuffer *cb, id dev,
                                               const gm_stage_slots_t *slots,
                                               const rdna4x_v4_stage_inputs_t *in,
                                               const id __unsafe_unretained *accelSlots) {
-    if (!cmd || !layout || !plan || !in || !RDNA4R.ok) return;
+    if (!cmd || !layout || !plan || !in || !RDNA4R.ok) return NO;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
 
     rdna4x_v4_stage_inputs_t inCopy = *in;
     /* Emit Set-0 descriptors FIRST so buf_desc_residual is populated before push packing. */
-    gm_v4_emit_set0_writes(cb, dev, cmd, bp, layout, dsl, usePush, plan,
-                           (stageKind == RDNA4X_V4_STAGE_VERTEX) ? slots : NULL,
-                           (stageKind == RDNA4X_V4_STAGE_FRAGMENT) ? slots : NULL,
-                           (stageKind == RDNA4X_V4_STAGE_KERNEL) ? slots : NULL,
-                           (stageKind == RDNA4X_V4_STAGE_VERTEX) ? &inCopy : NULL,
-                           (stageKind == RDNA4X_V4_STAGE_FRAGMENT) ? &inCopy : NULL,
-                           (stageKind == RDNA4X_V4_STAGE_KERNEL) ? &inCopy : NULL,
-                           (stageKind == RDNA4X_V4_STAGE_VERTEX) ? accelSlots : NULL,
-                           (stageKind == RDNA4X_V4_STAGE_FRAGMENT) ? accelSlots : NULL,
-                           (stageKind == RDNA4X_V4_STAGE_KERNEL) ? accelSlots : NULL);
+    if (!gm_v4_emit_set0_writes(cb, dev, cmd, bp, layout, dsl, usePush, plan,
+                                (stageKind == RDNA4X_V4_STAGE_VERTEX) ? slots : NULL,
+                                (stageKind == RDNA4X_V4_STAGE_FRAGMENT) ? slots : NULL,
+                                (stageKind == RDNA4X_V4_STAGE_KERNEL) ? slots : NULL,
+                                (stageKind == RDNA4X_V4_STAGE_VERTEX) ? &inCopy : NULL,
+                                (stageKind == RDNA4X_V4_STAGE_FRAGMENT) ? &inCopy : NULL,
+                                (stageKind == RDNA4X_V4_STAGE_KERNEL) ? &inCopy : NULL,
+                                (stageKind == RDNA4X_V4_STAGE_VERTEX) ? accelSlots : NULL,
+                                (stageKind == RDNA4X_V4_STAGE_FRAGMENT) ? accelSlots : NULL,
+                                (stageKind == RDNA4X_V4_STAGE_KERNEL) ? accelSlots : NULL)) {
+        return NO;
+    }
 
     /* Pack & push stage constants (+ ArgumentTable spill if needed). */
     const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(plan, stageKind);
@@ -865,20 +879,21 @@ GARNET_INTERNAL void gm_v4_bind_stage_set0_ex(RDNA4CommandBuffer *cb, id dev,
             vk->cmd_bind_descriptor_sets(cmd, bp, layout, 1u, 1u, &blSet, 0u, NULL);
         }
     }
+    return YES;
 }
 
-GARNET_INTERNAL void gm_v4_bind_stage_set0(VkCommandBuffer cmd, VkPipelineBindPoint bp,
+GARNET_INTERNAL BOOL gm_v4_bind_stage_set0(VkCommandBuffer cmd, VkPipelineBindPoint bp,
                                            uint32_t stageKind, VkPipelineLayout layout,
                                            const rdna4x_v4_bind_plan_t *plan,
                                            const gm_stage_slots_t *slots,
                                            const rdna4x_v4_stage_inputs_t *in) {
-    gm_v4_bind_stage_set0_ex(nil, nil, cmd, bp, stageKind, layout, VK_NULL_HANDLE, YES,
-                             plan, slots, in, NULL);
+    return gm_v4_bind_stage_set0_ex(nil, nil, cmd, bp, stageKind, layout, VK_NULL_HANDLE, YES,
+                                    plan, slots, in, NULL);
 }
 
 /* Combined graphics Vertex+Fragment Set-0 + PushConstant + Set-1 binder so VS and FS
  * never clobber each other's push constants or allocated Set-0 descriptor set. */
-GARNET_INTERNAL void gm_v4_bind_render_set0(RDNA4CommandBuffer *cb, id dev,
+GARNET_INTERNAL BOOL gm_v4_bind_render_set0(RDNA4CommandBuffer *cb, id dev,
                                             VkCommandBuffer cmd, VkPipelineLayout layout,
                                             VkDescriptorSetLayout dsl, BOOL usePush,
                                             const rdna4x_v4_bind_plan_t *plan,
@@ -888,16 +903,18 @@ GARNET_INTERNAL void gm_v4_bind_render_set0(RDNA4CommandBuffer *cb, id dev,
                                             const rdna4x_v4_stage_inputs_t *fIn,
                                             const id __unsafe_unretained *vAccelSlots,
                                             const id __unsafe_unretained *fAccelSlots) {
-    if (!cmd || !layout || !plan || !RDNA4R.ok) return;
+    if (!cmd || !layout || !plan || !RDNA4R.ok) return NO;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
 
     rdna4x_v4_stage_inputs_t vCopy = vIn ? *vIn : (rdna4x_v4_stage_inputs_t){ 0 };
     rdna4x_v4_stage_inputs_t fCopy = fIn ? *fIn : (rdna4x_v4_stage_inputs_t){ 0 };
 
-    gm_v4_emit_set0_writes(cb, dev, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, dsl, usePush, plan,
-                           vSlots, fSlots, NULL,
-                           vIn ? &vCopy : NULL, fIn ? &fCopy : NULL, NULL,
-                           vAccelSlots, fAccelSlots, NULL);
+    if (!gm_v4_emit_set0_writes(cb, dev, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, dsl, usePush, plan,
+                                vSlots, fSlots, NULL,
+                                vIn ? &vCopy : NULL, fIn ? &fCopy : NULL, NULL,
+                                vAccelSlots, fAccelSlots, NULL)) {
+        return NO;
+    }
 
     if (plan->push_range_size > 0u && vk->cmd_push_constants) {
         uint8_t pbuf[RDNA4X_V4_MAX_PUSH_BYTES];
@@ -939,6 +956,7 @@ GARNET_INTERNAL void gm_v4_bind_render_set0(RDNA4CommandBuffer *cb, id dev,
             vk->cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1u, 1u, &blSet, 0u, NULL);
         }
     }
+    return YES;
 }
 
 /* 11-argument Set-0 binder matching untouched native garnet_compute_pipelines.m callers. */

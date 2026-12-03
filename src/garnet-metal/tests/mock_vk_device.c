@@ -345,6 +345,8 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             f->extendedDynamicState3RasterizationSamples = v;
             f->extendedDynamicState3SampleMask = v;
             f->extendedDynamicState3AlphaToCoverageEnable = v;
+            f->extendedDynamicState3AlphaToOneEnable = v;
+            f->extendedDynamicState3LogicOpEnable = v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT) {
             VkPhysicalDeviceDescriptorBufferFeaturesEXT *f =
                 (VkPhysicalDeviceDescriptorBufferFeaturesEXT *)n;
@@ -757,9 +759,49 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_get_shader_binary(
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_bind_shaders(
     VkCommandBuffer c, uint32_t cnt, const VkShaderStageFlagBits *stages,
     const VkShaderEXT *shaders) {
-    (void)c; (void)stages; (void)shaders;
+    (void)c; (void)stages;
     g_mock->bind_shaders_calls++;
     g_mock->last_bind_shader_count = cnt;
+    bool all_null = (cnt > 0u);
+    if (shaders) {
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            if (shaders[i] != VK_NULL_HANDLE) { all_null = false; break; }
+        }
+    }
+    if (all_null) g_mock->unbind_shaders_calls++;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_viewport_with_count(
+    VkCommandBuffer c, uint32_t cnt, const VkViewport *vps) {
+    (void)c; (void)cnt; (void)vps;
+    g_mock->so_viewport_count_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_scissor_with_count(
+    VkCommandBuffer c, uint32_t cnt, const VkRect2D *scs) {
+    (void)c; (void)cnt; (void)scs;
+    g_mock->so_scissor_count_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_vertex_input(
+    VkCommandBuffer c, uint32_t nb, const VkVertexInputBindingDescription2EXT *b,
+    uint32_t na, const VkVertexInputAttributeDescription2EXT *a) {
+    (void)c; (void)nb; (void)b; (void)na; (void)a;
+    g_mock->so_vertex_input_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_rast_discard(VkCommandBuffer c, VkBool32 e) {
+    (void)c; (void)e;
+    g_mock->so_rasterizer_discard_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_depth_bias_en(VkCommandBuffer c, VkBool32 e) {
+    (void)c; (void)e;
+    g_mock->so_depth_bias_enable_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_alpha_to_one(VkCommandBuffer c, VkBool32 e) {
+    (void)c; (void)e;
+    g_mock->so_alpha_to_one_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_logic_op_en(VkCommandBuffer c, VkBool32 e) {
+    (void)c; (void)e;
+    g_mock->so_logic_op_enable_calls++;
 }
 
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_polygon_mode(VkCommandBuffer c, VkPolygonMode m) {
@@ -968,6 +1010,11 @@ void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
     vk->destroy_shader                 = mv_destroy_shader;
     vk->get_shader_binary_data         = mv_get_shader_binary;
     vk->cmd_bind_shaders               = mv_cmd_bind_shaders;
+    vk->cmd_set_viewport_with_count    = mv_cmd_set_viewport_with_count;
+    vk->cmd_set_scissor_with_count     = mv_cmd_set_scissor_with_count;
+    vk->cmd_set_vertex_input           = mv_cmd_set_vertex_input;
+    vk->cmd_set_rasterizer_discard_enable = mv_cmd_set_rast_discard;
+    vk->cmd_set_depth_bias_enable      = mv_cmd_set_depth_bias_en;
     vk->cmd_set_polygon_mode           = mv_cmd_set_polygon_mode;
     vk->cmd_set_depth_clamp_enable     = mv_cmd_set_depth_clamp;
     vk->cmd_set_color_blend_enable     = mv_cmd_set_blend_en;
@@ -976,6 +1023,8 @@ void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
     vk->cmd_set_rasterization_samples  = mv_cmd_set_rast_samples;
     vk->cmd_set_sample_mask            = mv_cmd_set_sample_mask;
     vk->cmd_set_alpha_to_coverage_enable = mv_cmd_set_alpha_to_cov;
+    vk->cmd_set_alpha_to_one_enable    = mv_cmd_set_alpha_to_one;
+    vk->cmd_set_logic_op_enable        = mv_cmd_set_logic_op_en;
     vk->get_descriptor_set_layout_size = mv_get_desc_layout_size;
     vk->get_descriptor_set_layout_binding_offset = mv_get_desc_layout_offset;
     vk->get_descriptor                 = mv_get_descriptor;

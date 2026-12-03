@@ -128,8 +128,12 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     BOOL _useDynamicRendering;
     BOOL _useShaderObj;
     BOOL _shaderObjLinked;
+    BOOL _alphaToOne;
+    BOOL _rasterizerDisabled;
     VkShaderEXT _vsShaderObj;
     VkShaderEXT _fsShaderObj;
+    const gm_pm4_shader_entry_t *_pm4VsShader;
+    const gm_pm4_shader_entry_t *_pm4PsShader;
     VkSampler _v4ConstexprSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
     uint32_t _v4ConstexprIdx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
 }
@@ -365,12 +369,12 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_v4_bind_set0(RDNA4CommandBuffer *cb, id dev, V
                                                const rdna4x_v4_bind_plan_t *plan,
                                                const RDNA4StageState *vSt, const RDNA4StageState *fSt,
                                                const RDNA4StageState *cSt);
-GARNET_INTERNAL_EXTERN void gm_v4_bind_stage_set0(VkCommandBuffer cmd, VkPipelineBindPoint bp,
+GARNET_INTERNAL_EXTERN BOOL gm_v4_bind_stage_set0(VkCommandBuffer cmd, VkPipelineBindPoint bp,
                                                   uint32_t stageKind, VkPipelineLayout layout,
                                                   const rdna4x_v4_bind_plan_t *plan,
                                                   const gm_stage_slots_t *slots,
                                                   const rdna4x_v4_stage_inputs_t *in);
-GARNET_INTERNAL_EXTERN void gm_v4_bind_stage_set0_ex(RDNA4CommandBuffer *cb, id dev,
+GARNET_INTERNAL_EXTERN BOOL gm_v4_bind_stage_set0_ex(RDNA4CommandBuffer *cb, id dev,
                                                      VkCommandBuffer cmd, VkPipelineBindPoint bp,
                                                      uint32_t stageKind, VkPipelineLayout layout,
                                                      VkDescriptorSetLayout dsl, BOOL usePush,
@@ -378,7 +382,7 @@ GARNET_INTERNAL_EXTERN void gm_v4_bind_stage_set0_ex(RDNA4CommandBuffer *cb, id 
                                                      const gm_stage_slots_t *slots,
                                                      const rdna4x_v4_stage_inputs_t *in,
                                                      const id __unsafe_unretained *accelSlots);
-GARNET_INTERNAL_EXTERN void gm_v4_bind_render_set0(RDNA4CommandBuffer *cb, id dev,
+GARNET_INTERNAL_EXTERN BOOL gm_v4_bind_render_set0(RDNA4CommandBuffer *cb, id dev,
                                                    VkCommandBuffer cmd, VkPipelineLayout layout,
                                                    VkDescriptorSetLayout dsl, BOOL usePush,
                                                    const rdna4x_v4_bind_plan_t *plan,

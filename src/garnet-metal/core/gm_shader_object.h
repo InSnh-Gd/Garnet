@@ -172,16 +172,35 @@ VkResult gm_so_create_linked_pair(gm_so_mgr_t *mgr,
 
 void gm_so_destroy_shader(const gm_vk_device_t *vkd, VkShaderEXT shader);
 
-/* Bind graphics (VS/FS or Task/Mesh/FS, unbinding unused stages) or compute shader objects. */
+/* Bind graphics (VS/FS or Task/Mesh/FS, unbinding unused stages), unbind all graphics
+ * shader objects (required when switching back to a legacy VkPipeline), or bind compute. */
 bool gm_so_cmd_bind_graphics(const gm_vk_device_t *vkd,
                              VkCommandBuffer cmd,
                              VkShaderEXT vs,
                              VkShaderEXT fs,
                              VkShaderEXT task,
                              VkShaderEXT mesh);
+bool gm_so_cmd_unbind_graphics(const gm_vk_device_t *vkd,
+                               VkCommandBuffer cmd);
 bool gm_so_cmd_bind_compute(const gm_vk_device_t *vkd,
                             VkCommandBuffer cmd,
                             VkShaderEXT cs);
+
+/* Emit mandatory VK_EXT_shader_object dynamic states (VUID-vkCmdDraw-None-086xx) before draw:
+ * ViewportWithCount, ScissorWithCount, VertexInputEXT(0,NULL,0,NULL), RasterizerDiscardEnable,
+ * DepthBiasEnable, SampleMaskEXT, AlphaToOneEnableEXT, and LogicOpEnableEXT. */
+bool gm_so_cmd_emit_mandatory_state(const gm_vk_device_t *vkd,
+                                    VkCommandBuffer cmd,
+                                    uint32_t vp_count,
+                                    const VkViewport *vps,
+                                    uint32_t sc_count,
+                                    const VkRect2D *scs,
+                                    bool rasterizer_discard,
+                                    bool depth_bias_enable,
+                                    VkSampleCountFlagBits samples,
+                                    uint32_t sample_mask,
+                                    bool alpha_to_one,
+                                    bool logic_op_enable);
 
 /* EDS3 dynamic-state dirty-tracked setters and command emission. */
 void gm_eds3_reset(gm_eds3_state_t *st);

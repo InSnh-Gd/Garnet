@@ -489,6 +489,7 @@ typedef struct {
     uint64_t              pm4IbVa;
     uint32_t              pm4IbSize;
     uint32_t              pm4CtxId;
+    gm_pm4_ib_ring_t      pm4IbRing;
     char                  osVersion[64];
     char                  radvUuid8[16];
 } RDNA4RuntimeFacade;

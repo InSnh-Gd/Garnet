@@ -318,25 +318,42 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
     _drDesc.color_count = colorCount;
 
     /* Opt-in WindowServer native 2D PM4 pass setup (GARNET_NATIVE_PM4_WS=1 +
-     * GARNET_NATIVE_PM4_WS_MODE=compute|kgq; stays OFF by default). */
+     * GARNET_NATIVE_PM4_WS_MODE=compute|kgq; stays OFF by default).
+     * Requires a resident linear GPU VA for dst_gpu_va (fails closed if unavailable). */
     if (rdna4_is_ws() && RDNA4R.hotpathRouter.pm4_ws_enabled &&
         RDNA4R.hotpathRouter.submit_ops.submit_ib_fn != NULL &&
         colorCount == 1u && !_hasDepthAtt && !_hasStencilAtt && !hasResolve &&
         !_visBuf && firstColorTex && gm_pm4_ws2d_format_supported((uint32_t)firstColorTex->_pf) &&
         firstColorTex->_samples <= 1u) {
-        const RDNA4Fmt *cf = rdna4_fmt(firstColorTex->_pf);
-        const uint32_t bpp = (cf && cf->bpp) ? (uint32_t)cf->bpp : 4u;
-        _ws2dPass.gc_version = RDNA4R.hotpathRouter.gc_version;
-        _ws2dPass.mode = RDNA4R.hotpathRouter.ws_pm4_mode;
-        _ws2dPass.dst_mtl_format = (uint32_t)firstColorTex->_pf;
-        _ws2dPass.dst_width = _rtW;
-        _ws2dPass.dst_height = _rtH;
-        _ws2dPass.dst_pitch_bytes = (uint32_t)(firstColorTex->_iosBpr ? firstColorTex->_iosBpr : (_rtW * bpp));
-        _ws2dPass.color_target_count = 1u;
-        _ws2dPass.sample_count = 1u;
-        _ws2dPass.has_depth_stencil = false;
-        _ws2dPass.layers = _ws2dLayers;
-        _ws2dCandidate = YES;
+        uint64_t dstVa = 0ull;
+        if (firstColorTex->_parentBuf) {
+            uint64_t baseVa = [firstColorTex->_parentBuf rdna4InternalGpuAddress];
+            if (baseVa != 0ull) dstVa = baseVa + (uint64_t)firstColorTex->_bufOff;
+        }
+        if (dstVa != 0ull) {
+            const RDNA4Fmt *cf = rdna4_fmt(firstColorTex->_pf);
+            const uint32_t bpp = (cf && cf->bpp) ? (uint32_t)cf->bpp : 4u;
+            _ws2dPass.gc_version = RDNA4R.hotpathRouter.gc_version;
+            _ws2dPass.mode = RDNA4R.hotpathRouter.ws_pm4_mode;
+            _ws2dPass.dst_gpu_va = dstVa;
+            _ws2dPass.dst_mtl_format = (uint32_t)firstColorTex->_pf;
+            _ws2dPass.dst_width = _rtW;
+            _ws2dPass.dst_height = _rtH;
+            _ws2dPass.dst_pitch_bytes = (uint32_t)(firstColorTex->_bufBpr
+                ? firstColorTex->_bufBpr
+                : (firstColorTex->_iosBpr ? firstColorTex->_iosBpr : (_rtW * bpp)));
+            _ws2dPass.color_target_count = 1u;
+            _ws2dPass.sample_count = 1u;
+            _ws2dPass.has_depth_stencil = false;
+            _ws2dPass.layers = _ws2dLayers;
+            if (RDNA4R.pm4CacheReady) {
+                static const char kWs2dComputeTag[] = "garnet.ws2d.compute.v1";
+                uint8_t ckey[GM_PM4_SHA256_BYTES];
+                gm_pm4_sha256(kWs2dComputeTag, sizeof(kWs2dComputeTag) - 1u, ckey);
+                _ws2dPass.compute_shader = gm_hotpath_lookup_pm4_shader(&RDNA4R.hotpathRouter, ckey);
+            }
+            _ws2dCandidate = YES;
+        }
     }
 
     /* When VK_KHR_dynamic_rendering is active, build VkRenderingInfo directly and skip
@@ -434,7 +451,7 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
     if (cmd == VK_NULL_HANDLE || !RDNA4R.ok) return;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
 
-    if (vk->cmd_set_viewport) {
+    if (!_boundShaderObj && vk->cmd_set_viewport) {
         uint32_t n = _nvp ? (_nvp > 16u ? 16u : _nvp) : 1u;
         VkViewport vkvs[16];
         for (uint32_t i = 0u; i < n; ++i) {
@@ -450,7 +467,7 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
         }
         vk->cmd_set_viewport(cmd, 0u, n, vkvs);
     }
-    if (vk->cmd_set_scissor) {
+    if (!_boundShaderObj && vk->cmd_set_scissor) {
         uint32_t n = _nsr ? (_nsr > 16u ? 16u : _nsr) : 1u;
         VkRect2D scs[16];
         for (uint32_t i = 0u; i < n; ++i) {
@@ -496,6 +513,9 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
         gm_draw_cache_reset(&_dc);
         rdna4dc_enc_reset_bound(&_encCache.dc);
         gm_eds3_reset(&_eds3);
+        _boundShaderObj = NO;
+        _boundVsSo = VK_NULL_HANDLE;
+        _boundFsSo = VK_NULL_HANDLE;
         _dynDirty = GARNET_DYN_ALL;
         _dsStateEmitted = NO;
         if (_cb) _cb->_dbRingsBound = NO;
@@ -596,14 +616,27 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
 - (void)rdna4TransitionBoundTexture:(RDNA4Texture *)t {
     if (!t || t->_img == VK_NULL_HANDLE || _vkCmd == VK_NULL_HANDLE) return;
     if ([_passAtts containsObject:t]) return;
-    if (_inPass && gm_dr_unified_layouts_enabled(&RDNA4R.coreDev) &&
-        t->_layout == VK_IMAGE_LAYOUT_GENERAL &&
-        !gm_dr_requires_midpass_split(true, GM_LAYOUT_USE_COLOR_ATT, GM_LAYOUT_USE_SHADER_READ)) {
-        return;
-    }
     VkImageLayout want = (t->_usage & MTLTextureUsageShaderWrite)
         ? VK_IMAGE_LAYOUT_GENERAL
         : rdna4_use_layout(t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (gm_dr_unified_layouts_enabled(&RDNA4R.coreDev)) {
+        const gm_layout_use_t nextUse = (t->_usage & MTLTextureUsageShaderWrite)
+            ? GM_LAYOUT_USE_STORAGE : GM_LAYOUT_USE_SHADER_READ;
+        if (t->_layoutTracker.image != t->_img) {
+            const RDNA4Fmt *f = rdna4_fmt(t->_pf);
+            gm_dr_tracker_init(&t->_layoutTracker, t->_img,
+                               f ? f->barrierAspect : VK_IMAGE_ASPECT_COLOR_BIT, true);
+            t->_layoutTracker.current_layout = t->_layout;
+        }
+        /* Unified image layouts eliminate layout transitions, NOT RAW/WAW memory barriers.
+         * Only skip when there is no write/undefined hazard; otherwise emit GENERAL->GENERAL barrier. */
+        if (!gm_dr_needs_memory_barrier(&t->_layoutTracker, nextUse)) {
+            return;
+        }
+        if (_inPass) [self rdna4EndPass];
+        rdna4_tex_to(_vkCmd, t, want);
+        return;
+    }
     if (t->_layout == want) return;
     if (_inPass) [self rdna4EndPass];
     rdna4_tex_to(_vkCmd, t, want);
@@ -614,6 +647,10 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
     RDNA4RenderPipelineState *rp = (RDNA4RenderPipelineState *)pso;
     _pso = rp;
     [_cb rdna4Retain:rp];
+    if (_ws2dCandidate) {
+        _ws2dPass.vs_shader = rp->_pm4VsShader;
+        _ws2dPass.ps_shader = rp->_pm4PsShader;
+    }
     if (gm_eds3_is_enabled(&RDNA4R.coreDev)) {
         uint32_t nca = rp->_na ? rp->_na : 1u;
         if (nca > GM_EDS3_MAX_COLOR_ATTS) nca = GM_EDS3_MAX_COLOR_ATTS;
@@ -639,6 +676,14 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
         _dynDirty = GARNET_DYN_ALL;
         return;
     }
+    if (_boundShaderObj && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok) {
+        (void)gm_so_cmd_unbind_graphics(&RDNA4R.coreDev, _vkCmd);
+        _boundShaderObj = NO;
+        _boundVsSo = VK_NULL_HANDLE;
+        _boundFsSo = VK_NULL_HANDLE;
+        gm_draw_cache_reset(&_dc);
+        rdna4dc_enc_reset_bound(&_encCache.dc);
+    }
     VkPipeline vkp = [rp vkPipeline];
     RDNA4RenderEncCache *sc = &_encCache;
     if (!rdna4dc_enc_pipe_same(&sc->dc, (uint64_t)(uintptr_t)vkp)) {
@@ -654,7 +699,7 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
     _vp = vp;
     _extraVps[0] = vp;
     _nvp = 1u;
-    if (_inPass && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.cmd_set_viewport) {
+    if (!_boundShaderObj && _inPass && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.cmd_set_viewport) {
         VkViewport vkv = {
             .x = (float)vp.originX,
             .y = (float)(vp.originY + vp.height),
@@ -675,7 +720,7 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
     _vp = vps[0];
     _nvp = (uint32_t)n;
     for (NSUInteger i = 0; i < n; ++i) _extraVps[i] = vps[i];
-    if (_inPass && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.cmd_set_viewport) {
+    if (!_boundShaderObj && _inPass && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.cmd_set_viewport) {
         VkViewport vkvs[16];
         for (NSUInteger i = 0; i < n; ++i) {
             vkvs[i] = (VkViewport){
@@ -697,7 +742,7 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
     _sr = rect;
     _extraSrs[0] = rect;
     _nsr = 1u;
-    if (_inPass && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.cmd_set_scissor) {
+    if (!_boundShaderObj && _inPass && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.cmd_set_scissor) {
         VkRect2D sc = { { (int32_t)rect.x, (int32_t)rect.y }, { (uint32_t)rect.width, (uint32_t)rect.height } };
         RDNA4R.coreDev.vk.cmd_set_scissor(_vkCmd, 0u, 1u, &sc);
     } else {
@@ -711,7 +756,7 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
     _sr = rects[0];
     _nsr = (uint32_t)n;
     for (NSUInteger i = 0; i < n; ++i) _extraSrs[i] = rects[i];
-    if (_inPass && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.cmd_set_scissor) {
+    if (!_boundShaderObj && _inPass && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.cmd_set_scissor) {
         VkRect2D scs[16];
         for (NSUInteger i = 0; i < n; ++i) {
             scs[i] = (VkRect2D){ { (int32_t)rects[i].x, (int32_t)rects[i].y },
@@ -1220,21 +1265,31 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 }
 
 - (BOOL)rdna4FlushWS2DPM4 {
-    if (!_ws2dCandidate || _ws2dLayerCount == 0u || _ws2dSubmitted) return NO;
+    if (!_ws2dCandidate || _ws2dLayerCount == 0u || _ws2dSubmitted || !_cb) return NO;
     _ws2dPass.layer_count = _ws2dLayerCount;
+    /* Build the WS2D PM4 IB and enqueue it into the CB's ordered segment list so
+     * execution happens strictly at [cb commit] in Metal encoder order (never during encoding). */
+    uint32_t *ib = (uint32_t *)malloc(8192u * sizeof(uint32_t));
+    if (!ib) {
+        _ws2dLayerCount = 0u;
+        _ws2dCandidate = NO;
+        return NO;
+    }
     gm_pm4_ws2d_build_result_t res;
     memset(&res, 0, sizeof(res));
-    uint64_t seq = 0ull;
-    gm_pm4_status_t st = gm_hotpath_submit_ws2d_pass(
-        &RDNA4R.hotpathRouter, &_ws2dPass, RDNA4R.pm4CtxId, &res, NULL, &seq);
+    gm_pm4_status_t st = gm_pm4_ws2d_build_pass(&_ws2dPass, ib, 8192u,
+                                                false, 0ull, 0ull, false,
+                                                NULL, &res);
     _ws2dLayerCount = 0u;
-    if (st == GM_PM4_OK) {
+    BOOL queued = NO;
+    if (st == GM_PM4_OK && res.len_dw > 0u) {
+        queued = [_cb rdna4QueuePM4IB:ib length:res.len_dw
+                                 hwIp:res.hw_ip_type ctxId:RDNA4R.pm4CtxId
+                                isKgq:res.needs_radv_full_state_reemit ? YES : NO];
+    }
+    free(ib);
+    if (queued) {
         _ws2dSubmitted = YES;
-        if (_cb) {
-            _cb->_hasPm4Submit = YES;
-            _cb->_pm4WsSeq = seq;
-            _cb->_pm4WsHwIp = res.hw_ip_type;
-        }
         return YES;
     }
     _ws2dCandidate = NO;
@@ -1243,22 +1298,84 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 
 /* ---- Draw preparation & execution ---- */
 - (BOOL)rdna4PrepareDrawTopology:(VkPrimitiveTopology)topo baseVertex:(uint32_t)baseVtx baseInstance:(uint32_t)baseInst {
-    if (!_cb || _vkCmd == VK_NULL_HANDLE) return NO;
+    if (!_cb) return NO;
     if (_ws2dLayerCount > 0u) {
         (void)[self rdna4FlushWS2DPM4];
+        if ([_cb rdna4EnsureRecording]) {
+            _vkCmd = [_cb vk];
+            _boundShaderObj = NO;
+            _boundVsSo = VK_NULL_HANDLE;
+            _boundFsSo = VK_NULL_HANDLE;
+            gm_draw_cache_reset(&_dc);
+            rdna4dc_enc_reset_bound(&_encCache.dc);
+            gm_eds3_reset(&_eds3);
+            _dynDirty = GARNET_DYN_ALL;
+            _dsStateEmitted = NO;
+        }
     }
     _ws2dCandidate = NO;
+    if (_vkCmd == VK_NULL_HANDLE) return NO;
     [self rdna4EnsurePass];
     VkCommandBuffer cmd = _vkCmd;
 
-    /* Bind VK_EXT_shader_object + dirty-tracked EDS3 state when active; else traditional VkPipeline. */
+    /* Bind VK_EXT_shader_object + mandatory VUID-vkCmdDraw-None-086xx state + EDS3 when active;
+     * cleanly unbind VkShaderEXT when switching back to a legacy VkPipeline PSO. */
     if (_pso) {
         if (_pso->_useShaderObj && gm_so_is_enabled(&RDNA4R.coreDev)) {
-            (void)gm_so_cmd_bind_graphics(&RDNA4R.coreDev, cmd,
-                                          _pso->_vsShaderObj, _pso->_fsShaderObj,
-                                          VK_NULL_HANDLE, VK_NULL_HANDLE);
+            if (!_boundShaderObj || _boundVsSo != _pso->_vsShaderObj || _boundFsSo != _pso->_fsShaderObj) {
+                if (!_boundShaderObj) {
+                    /* Invalidate cached VkPipeline so switching back later re-binds cleanly. */
+                    gm_draw_cache_reset(&_dc);
+                    rdna4dc_enc_reset_bound(&_encCache.dc);
+                    _eds3.dirty_mask = GM_EDS3_DIRTY_ALL;
+                }
+                (void)gm_so_cmd_bind_graphics(&RDNA4R.coreDev, cmd,
+                                              _pso->_vsShaderObj, _pso->_fsShaderObj,
+                                              VK_NULL_HANDLE, VK_NULL_HANDLE);
+                _boundShaderObj = YES;
+                _boundVsSo = _pso->_vsShaderObj;
+                _boundFsSo = _pso->_fsShaderObj;
+                _dynDirty = GARNET_DYN_ALL;
+            }
+            uint32_t nvp = _nvp ? (_nvp > 16u ? 16u : _nvp) : 1u;
+            VkViewport vkvs[16];
+            for (uint32_t i = 0u; i < nvp; ++i) {
+                MTLViewport vp = _extraVps[i];
+                vkvs[i] = (VkViewport){
+                    .x = (float)vp.originX,
+                    .y = (float)(vp.originY + vp.height),
+                    .width = (float)vp.width,
+                    .height = -(float)vp.height,
+                    .minDepth = (float)vp.znear,
+                    .maxDepth = (float)vp.zfar,
+                };
+            }
+            uint32_t nsc = _nsr ? (_nsr > 16u ? 16u : _nsr) : 1u;
+            VkRect2D scs[16];
+            for (uint32_t i = 0u; i < nsc; ++i) {
+                MTLScissorRect r = _extraSrs[i];
+                scs[i] = (VkRect2D){ { (int32_t)r.x, (int32_t)r.y }, { (uint32_t)r.width, (uint32_t)r.height } };
+            }
+            (void)gm_so_cmd_emit_mandatory_state(
+                &RDNA4R.coreDev, cmd,
+                nvp, vkvs, nsc, scs,
+                _pso->_rasterizerDisabled ? true : false,
+                _pso->_pc.depthBias ? true : false,
+                (VkSampleCountFlagBits)(_pso->_pc.samples ? _pso->_pc.samples : 1u),
+                0xFFFFFFFFu,
+                _pso->_alphaToOne ? true : false,
+                false);
             (void)gm_eds3_flush(&RDNA4R.coreDev, cmd, &_eds3);
         } else {
+            if (_boundShaderObj) {
+                (void)gm_so_cmd_unbind_graphics(&RDNA4R.coreDev, cmd);
+                _boundShaderObj = NO;
+                _boundVsSo = VK_NULL_HANDLE;
+                _boundFsSo = VK_NULL_HANDLE;
+                gm_draw_cache_reset(&_dc);
+                rdna4dc_enc_reset_bound(&_encCache.dc);
+                _dynDirty = GARNET_DYN_ALL;
+            }
             VkPipeline vkp = [_pso vkPipeline];
             if (vkp != VK_NULL_HANDLE && gm_draw_cache_bind_pipeline(&_dc, vkp) &&
                 RDNA4R.ok && RDNA4R.coreDev.vk.cmd_bind_pipeline) {
@@ -1341,8 +1458,10 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
             gm_fill_render_tex_meta(&_vslots, _dev, &vin);
             gm_fill_render_tex_meta(&_fslots, _dev, &fin);
 
-            gm_v4_bind_render_set0(_cb, _dev, cmd, [_pso vkLayout], [_pso dsl:0u], [_pso pushDesc],
-                                   plan, &_vslots, &_fslots, &vin, &fin, _vAccel, _fAccel);
+            if (!gm_v4_bind_render_set0(_cb, _dev, cmd, [_pso vkLayout], [_pso dsl:0u], [_pso pushDesc],
+                                        plan, &_vslots, &_fslots, &vin, &fin, _vAccel, _fAccel)) {
+                return NO;
+            }
         }
     }
     if (_occPool != VK_NULL_HANDLE) {

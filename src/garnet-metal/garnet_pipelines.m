@@ -378,6 +378,8 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
         _pc.hasDS = (dsFmt != VK_FORMAT_UNDEFINED);
         _pc.depthBias = (_dpf != MTLPixelFormatInvalid);
         _pc.alphaToCoverage = d.isAlphaToCoverageEnabled ? YES : NO;
+        _alphaToOne = d.isAlphaToOneEnabled ? YES : NO;
+        _rasterizerDisabled = d.isRasterizationEnabled ? NO : YES;
 
         const BOOL useDynRender = gm_dr_is_enabled(&RDNA4R.coreDev) ? YES : NO;
         _useDynamicRendering = useDynRender;
@@ -423,6 +425,18 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
 
         const rdna4x_v4_stage_plan_t *spV = rdna4x_v4_find_stage(&merged, RDNA4X_V4_STAGE_VERTEX);
         const rdna4x_v4_stage_plan_t *spF = rdna4x_v4_find_stage(&merged, RDNA4X_V4_STAGE_FRAGMENT);
+        if (RDNA4R.pm4CacheReady) {
+            if (vsSpv.length > 0u) {
+                uint8_t vsKey[GM_PM4_SHA256_BYTES];
+                gm_pm4_sha256(vsSpv.bytes, vsSpv.length, vsKey);
+                _pm4VsShader = gm_hotpath_lookup_pm4_shader(&RDNA4R.hotpathRouter, vsKey);
+            }
+            if (fsSpv.length > 0u) {
+                uint8_t fsKey[GM_PM4_SHA256_BYTES];
+                gm_pm4_sha256(fsSpv.bytes, fsSpv.length, fsKey);
+                _pm4PsShader = gm_hotpath_lookup_pm4_shader(&RDNA4R.hotpathRouter, fsKey);
+            }
+        }
 
         rdna4x_v4_spec_ctx_t sctx;
         memset(&sctx, 0, sizeof(sctx));
@@ -454,8 +468,24 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
                 ? RDNA4R.cachePlan.cache_root : NULL;
             VkShaderCreateFlagsEXT soFlags = useDescBuf ? VK_SHADER_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0u;
             uint64_t lhash = gm_fnv1a64(&merged.nset0, sizeof(merged.nset0));
-            lhash = gm_fnv1a64_update(lhash, &merged.push_range_size, sizeof(merged.push_range_size));
-            lhash = gm_fnv1a64_update(lhash, &useDescBuf, sizeof(useDescBuf));
+            for (uint32_t bi = 0u; bi < merged.nset0; ++bi) {
+                uint32_t bFields[5] = {
+                    merged.set0[bi].binding,
+                    merged.set0[bi].vk_type,
+                    merged.set0[bi].stage_mask,
+                    merged.set0[bi].slot_stage,
+                    merged.set0[bi].slot_index,
+                };
+                lhash = gm_fnv1a64_update(lhash, bFields, sizeof(bFields));
+            }
+            uint32_t pFields[5] = {
+                merged.push_range_offset,
+                merged.push_range_size,
+                merged.push_stage_mask,
+                (uint32_t)(useDescBuf ? 1u : 0u),
+                (uint32_t)(merged.uses_bindless_heap ? 1u : 0u),
+            };
+            lhash = gm_fnv1a64_update(lhash, pFields, sizeof(pFields));
 
             gm_so_stage_desc_t vsDesc;
             memset(&vsDesc, 0, sizeof(vsDesc));

@@ -2,8 +2,10 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Garnet Contributors.
  *
- * gm_hotpath_dispatch.c - Pure-C11 unified hot-path routing, serial retirement,
- * VK_KHR_pipeline_binary ingestion, and KGQ-to-RADV state handoff implementation.
+ * gm_hotpath_dispatch.c - Pure-C11 unified hot-path routing, ordered CB
+ * commit segmentation (RADV <-> PM4 <-> RADV), retired-serial IB ring
+ * allocation, fail-closed VK_KHR_pipeline_binary / ELF64 ingestion, serial
+ * retirement, and KGQ-to-RADV state handoff implementation.
  */
 #include "gm_hotpath_dispatch.h"
 
@@ -44,6 +46,7 @@ void gm_hotpath_router_init(gm_hotpath_router_t *r,
     r->so_mgr = so_mgr;
     r->db_mgr = db_mgr;
     r->pm4_cache = pm4_cache;
+    gm_mutex_init(&r->pm4_cache_mu, GM_LOCK_RANK_CACHE, "pm4_shader_cache_mu");
     if (submit_ops) r->submit_ops = *submit_ops;
 
     if (gc_version != 0u) {
@@ -80,12 +83,17 @@ void gm_hotpath_router_init(gm_hotpath_router_t *r,
     atomic_init(&r->vk_bin_fallbacks, 0ull);
 }
 
+void gm_hotpath_router_destroy(gm_hotpath_router_t *r) {
+    if (!r) return;
+    gm_mutex_destroy(&r->pm4_cache_mu);
+}
+
 void gm_hotpath_note_submit_serial(gm_hotpath_router_t *r, uint64_t submit_serial) {
     if (!r || submit_serial == 0ull) return;
     if (r->so_mgr) {
         gm_so_mgr_set_serial(r->so_mgr, submit_serial);
     }
-    if (r->db_mgr && r->db_mgr->mode == GM_DB_MODE_DESCRIPTOR_BUFFER) {
+    if (r->db_mgr && gm_db_get_mode(r->db_mgr) == GM_DB_MODE_DESCRIPTOR_BUFFER) {
         (void)gm_db_end_frame(r->db_mgr, submit_serial);
     }
 }
@@ -96,10 +104,19 @@ uint32_t gm_hotpath_reap_completed_serial(gm_hotpath_router_t *r, uint64_t compl
     if (r->so_mgr) {
         reaped = gm_so_mgr_reap(r->so_mgr, completed_serial);
     }
-    if (r->db_mgr && r->db_mgr->mode == GM_DB_MODE_DESCRIPTOR_BUFFER) {
+    if (r->db_mgr && gm_db_get_mode(r->db_mgr) == GM_DB_MODE_DESCRIPTOR_BUFFER) {
         gm_db_reclaim(r->db_mgr, completed_serial);
     }
     return reaped;
+}
+
+bool gm_hotpath_prepare_desc_buf_slice(gm_hotpath_router_t *r,
+                                       VkDeviceSize set_size,
+                                       gm_db_slice_t *out_slice) {
+    if (out_slice) memset(out_slice, 0, sizeof(*out_slice));
+    if (!r || !r->db_mgr || !out_slice || set_size == 0u) return false;
+    bool slice_ok = gm_db_alloc_resource_slice(r->db_mgr, set_size, out_slice);
+    return gm_db_select_draw_path(r->db_mgr, slice_ok) == GM_DB_MODE_DESCRIPTOR_BUFFER;
 }
 
 void gm_hotpath_mark_kgq_dirty(gm_hotpath_router_t *r) {
@@ -117,6 +134,35 @@ bool gm_hotpath_consume_radv_reemit(gm_hotpath_router_t *r) {
     return was_dirty;
 }
 
+const gm_pm4_shader_entry_t *gm_hotpath_lookup_pm4_shader(
+    gm_hotpath_router_t *r,
+    const uint8_t key[GM_PM4_SHA256_BYTES]) {
+    if (!r || !r->pm4_cache || !key) return NULL;
+    gm_mutex_lock(&r->pm4_cache_mu);
+    const gm_pm4_shader_entry_t *cached = gm_pm4_shader_cache_lookup(r->pm4_cache, key);
+    gm_mutex_unlock(&r->pm4_cache_mu);
+    return cached;
+}
+
+/* Validate binary framing before handing bytes to PM4 shader ingestion.
+ * NOTE: Mesa RADV's vkGetPipelineBinaryDataKHR emits a radv_shader_serialize()
+ * Mesa blob (not raw ELF64 or GM_PM4_VKBIN_MAGIC). Reject any unrecognized blob
+ * upfront so we fail closed to RADV without passing non-ELF bytes to the parser. */
+static bool gm_is_valid_amdgpu_elf64(const uint8_t *buf, size_t sz) {
+    if (!buf || sz < 64u) return false;
+    if (buf[0] != 0x7Fu || buf[1] != 'E' || buf[2] != 'L' || buf[3] != 'F') return false;
+    if (buf[4] != 2u || buf[5] != 1u) return false; /* ELFCLASS64, ELFDATA2LSB */
+    uint16_t e_machine = (uint16_t)buf[18] | ((uint16_t)buf[19] << 8);
+    return e_machine == 224u; /* EM_AMDGPU */
+}
+
+static bool gm_is_gm_vkbin_blob(const uint8_t *buf, size_t sz) {
+    if (!buf || sz < sizeof(gm_pm4_vk_binary_hdr_t)) return false;
+    uint32_t magic = 0u;
+    memcpy(&magic, buf, sizeof(magic));
+    return magic == GM_PM4_VKBIN_MAGIC;
+}
+
 const gm_pm4_shader_entry_t *gm_hotpath_ingest_vk_pipeline_binary(
     gm_hotpath_router_t *r,
     VkPipeline pipeline,
@@ -129,7 +175,7 @@ const gm_pm4_shader_entry_t *gm_hotpath_ingest_vk_pipeline_binary(
     }
 
     /* Fast path: already resident in VRAM code-heap or persistent disk cache. */
-    const gm_pm4_shader_entry_t *cached = gm_pm4_shader_cache_lookup(r->pm4_cache, key);
+    const gm_pm4_shader_entry_t *cached = gm_hotpath_lookup_pm4_shader(r, key);
     if (cached) return cached;
 
     if (!r->vkd || !r->vkd->ok || pipeline == VK_NULL_HANDLE) {
@@ -193,13 +239,18 @@ const gm_pm4_shader_entry_t *gm_hotpath_ingest_vk_pipeline_binary(
         if (!buf) continue;
         if (vkd->vk.get_pipeline_binary_data(vkd->dev, &dinfo, &vk_key, &sz, buf) == VK_SUCCESS &&
             sz > 0u) {
-            if (gm_pm4_shader_cache_ingest_vk_binary(r->pm4_cache, key, buf, sz, &ingested) != GM_PM4_OK) {
-                ingested = NULL;
-                if (sz >= 64u && buf[0] == 0x7Fu && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F') {
-                    if (gm_pm4_shader_cache_ingest_elf(r->pm4_cache, key, buf, sz, NULL, &ingested) != GM_PM4_OK) {
-                        ingested = NULL;
-                    }
+            if (gm_is_gm_vkbin_blob(buf, sz)) {
+                gm_mutex_lock(&r->pm4_cache_mu);
+                if (gm_pm4_shader_cache_ingest_vk_binary(r->pm4_cache, key, buf, sz, &ingested) != GM_PM4_OK) {
+                    ingested = NULL;
                 }
+                gm_mutex_unlock(&r->pm4_cache_mu);
+            } else if (gm_is_valid_amdgpu_elf64(buf, sz)) {
+                gm_mutex_lock(&r->pm4_cache_mu);
+                if (gm_pm4_shader_cache_ingest_elf(r->pm4_cache, key, buf, sz, NULL, &ingested) != GM_PM4_OK) {
+                    ingested = NULL;
+                }
+                gm_mutex_unlock(&r->pm4_cache_mu);
             }
         }
         free(buf);
@@ -264,7 +315,7 @@ gm_hotpath_route_t gm_hotpath_select_compute_route(
         atomic_fetch_add_explicit(&r->pm4_compute_fallbacks, 1ull, memory_order_relaxed);
     }
 
-    bool modern = (r->db_mgr && r->db_mgr->mode == GM_DB_MODE_DESCRIPTOR_BUFFER &&
+    bool modern = (r->db_mgr && gm_db_get_mode(r->db_mgr) == GM_DB_MODE_DESCRIPTOR_BUFFER &&
                    gm_db_is_enabled(r->vkd));
     return modern ? GM_ROUTE_MODERN_RADV : GM_ROUTE_LEGACY_RADV;
 }
@@ -307,7 +358,7 @@ gm_hotpath_route_t gm_hotpath_select_render_route(
     }
 
     bool modern = gm_dr_is_enabled(r->vkd) || gm_so_is_enabled(r->vkd) ||
-                  (r->db_mgr && r->db_mgr->mode == GM_DB_MODE_DESCRIPTOR_BUFFER &&
+                  (r->db_mgr && gm_db_get_mode(r->db_mgr) == GM_DB_MODE_DESCRIPTOR_BUFFER &&
                    gm_db_is_enabled(r->vkd));
     if (modern) {
         atomic_fetch_add_explicit(&r->modern_radv_passes, 1ull, memory_order_relaxed);
@@ -373,37 +424,295 @@ gm_pm4_status_t gm_hotpath_submit_ws2d_pass(gm_hotpath_router_t *r,
         eff.ws_env_override = gm_hp_getenv(r->vkd, "GARNET_NATIVE_PM4_WS");
     }
 
-    uint32_t ib_buf[4096];
-    gm_pm4_ws2d_build_result_t built;
-    memset(&built, 0, sizeof(built));
-    gm_pm4_status_t st = gm_pm4_ws2d_build_pass(
-        &eff, ib_buf, (uint32_t)(sizeof(ib_buf) / sizeof(ib_buf[0])),
-        false, 0ull, 0ull, false, out_reason, &built);
+    uint32_t *ib = (uint32_t *)malloc(8192u * sizeof(uint32_t));
+    if (!ib) return GM_PM4_ERR_OOM;
+
+    gm_pm4_ws2d_build_result_t res;
+    memset(&res, 0, sizeof(res));
+    gm_pm4_status_t st = gm_pm4_ws2d_build_pass(&eff, ib, 8192u,
+                                                false, 0ull, 0ull, false,
+                                                out_reason, &res);
     if (st != GM_PM4_OK) {
+        free(ib);
         atomic_fetch_add_explicit(&r->pm4_ws2d_fallbacks, 1ull, memory_order_relaxed);
         return st;
     }
 
     uint64_t seq = 0ull;
-    int rc = r->submit_ops.submit_ib_fn(r->submit_ops.ctx, built.hw_ip_type,
-                                        ctx_id, ib_buf, built.len_dw, &seq);
+    int rc = r->submit_ops.submit_ib_fn(r->submit_ops.ctx, res.hw_ip_type,
+                                        ctx_id, ib, res.len_dw, &seq);
+    free(ib);
     if (rc != 0) {
-        atomic_fetch_add_explicit(&r->pm4_ws2d_fallbacks, 1ull, memory_order_relaxed);
         if (out_reason) *out_reason = GM_PM4_FB_WS2D_UNSUPPORTED_OP;
+        atomic_fetch_add_explicit(&r->pm4_ws2d_fallbacks, 1ull, memory_order_relaxed);
         return GM_PM4_FALLBACK_RADV;
     }
 
-    /* Enforce barrier flag whenever KGQ PM4 modifies GFX register state before RADV. */
-    if (built.needs_radv_full_state_reemit) {
+    if (res.needs_radv_full_state_reemit) {
         gm_hotpath_mark_kgq_dirty(r);
-    }
-
-    if (built.hw_ip_type == RDNA4N_HW_IP_GFX) {
         atomic_fetch_add_explicit(&r->pm4_ws2d_kgq_passes, 1ull, memory_order_relaxed);
     } else {
         atomic_fetch_add_explicit(&r->pm4_ws2d_compute_passes, 1ull, memory_order_relaxed);
     }
-    if (out_res) *out_res = built;
+    if (out_res) *out_res = res;
     if (out_seq) *out_seq = seq;
+    return GM_PM4_OK;
+}
+
+/* ---- Retired-Serial IB Ring Allocator ---- */
+
+void gm_pm4_ib_ring_init(gm_pm4_ib_ring_t *ring, uint32_t capacity_bytes) {
+    if (!ring) return;
+    memset(ring, 0, sizeof(*ring));
+    gm_mutex_init(&ring->mu, GM_LOCK_RANK_POOL, "pm4_ib_ring_mu");
+    ring->capacity = capacity_bytes & ~(GM_PM4_IB_RING_ALIGN - 1u);
+}
+
+void gm_pm4_ib_ring_destroy(gm_pm4_ib_ring_t *ring) {
+    if (!ring) return;
+    gm_mutex_destroy(&ring->mu);
+}
+
+bool gm_pm4_ib_ring_alloc(gm_pm4_ib_ring_t *ring,
+                          uint32_t bytes,
+                          uint32_t *out_offset,
+                          uint32_t *out_slot_token) {
+    if (out_offset) *out_offset = 0u;
+    if (out_slot_token) *out_slot_token = UINT32_MAX;
+    if (!ring || bytes == 0u) return false;
+
+    const uint32_t aligned = (bytes + (GM_PM4_IB_RING_ALIGN - 1u)) & ~(GM_PM4_IB_RING_ALIGN - 1u);
+    gm_mutex_lock(&ring->mu);
+    if (ring->capacity == 0u || aligned > ring->capacity ||
+        ring->slot_count >= GM_PM4_IB_RING_MAX_LIVE) {
+        ring->full_fallbacks++;
+        gm_mutex_unlock(&ring->mu);
+        return false;
+    }
+
+    uint32_t off = ring->head;
+    uint32_t pad = 0u;
+    if (off + aligned > ring->capacity) {
+        pad = ring->capacity - off;
+        off = 0u;
+        /* Wrapping requires both the skipped tail padding and the wrapped region to fit
+         * without overlapping the oldest unretired IB at ring->tail. */
+        if (ring->in_use + pad + aligned > ring->capacity) {
+            ring->full_fallbacks++;
+            gm_mutex_unlock(&ring->mu);
+            return false;
+        }
+        ring->wrap_count++;
+    } else if (ring->in_use + aligned > ring->capacity) {
+        ring->full_fallbacks++;
+        gm_mutex_unlock(&ring->mu);
+        return false;
+    }
+
+    uint32_t slot_idx = (ring->slot_head + ring->slot_count) % GM_PM4_IB_RING_MAX_LIVE;
+    ring->slots[slot_idx] = (gm_pm4_ib_slot_t){
+        .offset = off,
+        .size = aligned,
+        .padding = pad,
+        .hw_ip_type = 0u,
+        .seq = 0ull,
+        .committed = false,
+        .occupied = true,
+    };
+    ring->slot_count++;
+    ring->head = (off + aligned) % ring->capacity;
+    ring->in_use += pad + aligned;
+    ring->alloc_ok++;
+
+    if (out_offset) *out_offset = off;
+    if (out_slot_token) *out_slot_token = slot_idx;
+    gm_mutex_unlock(&ring->mu);
+    return true;
+}
+
+void gm_pm4_ib_ring_commit(gm_pm4_ib_ring_t *ring,
+                           uint32_t slot_token,
+                           uint32_t hw_ip_type,
+                           uint64_t seq) {
+    if (!ring || slot_token >= GM_PM4_IB_RING_MAX_LIVE) return;
+    gm_mutex_lock(&ring->mu);
+    gm_pm4_ib_slot_t *s = &ring->slots[slot_token];
+    if (s->occupied) {
+        s->hw_ip_type = hw_ip_type;
+        s->seq = seq;
+        s->committed = true;
+    }
+    gm_mutex_unlock(&ring->mu);
+}
+
+void gm_pm4_ib_ring_abort(gm_pm4_ib_ring_t *ring, uint32_t slot_token) {
+    if (!ring || slot_token >= GM_PM4_IB_RING_MAX_LIVE) return;
+    gm_mutex_lock(&ring->mu);
+    if (ring->slot_count > 0u) {
+        uint32_t last_idx = (ring->slot_head + ring->slot_count - 1u) % GM_PM4_IB_RING_MAX_LIVE;
+        if (slot_token == last_idx && ring->slots[last_idx].occupied && !ring->slots[last_idx].committed) {
+            gm_pm4_ib_slot_t *s = &ring->slots[last_idx];
+            uint32_t total = s->padding + s->size;
+            ring->in_use = (total <= ring->in_use) ? (ring->in_use - total) : 0u;
+            ring->head = (s->padding > 0u) ? (ring->capacity - s->padding) : s->offset;
+            memset(s, 0, sizeof(*s));
+            ring->slot_count--;
+        } else if (ring->slots[slot_token].occupied) {
+            /* Out-of-order abort: mark seq=0 committed so reclaim frees it immediately once FIFO head reaches it. */
+            ring->slots[slot_token].seq = 0ull;
+            ring->slots[slot_token].committed = true;
+        }
+    }
+    gm_mutex_unlock(&ring->mu);
+}
+
+uint32_t gm_pm4_ib_ring_reclaim(gm_pm4_ib_ring_t *ring,
+                                uint32_t hw_ip_type,
+                                uint64_t completed_seq) {
+    if (!ring) return 0u;
+    uint32_t freed = 0u;
+    gm_mutex_lock(&ring->mu);
+    while (ring->slot_count > 0u) {
+        gm_pm4_ib_slot_t *s = &ring->slots[ring->slot_head];
+        if (!s->occupied || !s->committed) break;
+        if (s->seq != 0ull) {
+            if (hw_ip_type != UINT32_MAX && s->hw_ip_type != hw_ip_type) break;
+            if (s->seq > completed_seq) break;
+        }
+        uint32_t total = s->padding + s->size;
+        ring->in_use = (total <= ring->in_use) ? (ring->in_use - total) : 0u;
+        ring->tail = (s->offset + s->size) % ring->capacity;
+        memset(s, 0, sizeof(*s));
+        ring->slot_head = (ring->slot_head + 1u) % GM_PM4_IB_RING_MAX_LIVE;
+        ring->slot_count--;
+        ring->reclaimed_slots++;
+        freed++;
+    }
+    gm_mutex_unlock(&ring->mu);
+    return freed;
+}
+
+/* ---- Ordered Per-CB Segment Queue (RADV <-> PM4 <-> RADV) ---- */
+
+void gm_cb_seg_queue_init(gm_cb_seg_queue_t *q) {
+    if (!q) return;
+    memset(q, 0, sizeof(*q));
+}
+
+void gm_cb_seg_queue_destroy(gm_cb_seg_queue_t *q) {
+    if (!q) return;
+    for (uint32_t i = 0u; i < q->count; ++i) {
+        free(q->items[i].pm4_ib_dw);
+        q->items[i].pm4_ib_dw = NULL;
+    }
+    free(q->items);
+    memset(q, 0, sizeof(*q));
+}
+
+static bool gm_cb_seg_grow(gm_cb_seg_queue_t *q) {
+    if (q->count < q->cap) return true;
+    uint32_t new_cap = q->cap ? (q->cap * 2u) : 8u;
+    if (new_cap > 4096u) return false;
+    gm_cb_seg_t *ni = (gm_cb_seg_t *)realloc(q->items, (size_t)new_cap * sizeof(gm_cb_seg_t));
+    if (!ni) return false;
+    q->items = ni;
+    q->cap = new_cap;
+    return true;
+}
+
+bool gm_cb_seg_push_radv(gm_cb_seg_queue_t *q, VkCommandBuffer cmd) {
+    if (!q || cmd == VK_NULL_HANDLE) return false;
+    if (!gm_cb_seg_grow(q)) return false;
+    q->items[q->count++] = (gm_cb_seg_t){
+        .kind = GM_CB_SEG_RADV_CMD,
+        .radv_cmd = cmd,
+    };
+    return true;
+}
+
+bool gm_cb_seg_push_pm4(gm_cb_seg_queue_t *q,
+                        const uint32_t *ib_dw,
+                        uint32_t len_dw,
+                        uint32_t hw_ip_type,
+                        uint32_t ctx_id,
+                        bool is_kgq) {
+    if (!q || !ib_dw || len_dw == 0u) return false;
+    if (!gm_cb_seg_grow(q)) return false;
+    uint32_t *copy = (uint32_t *)malloc((size_t)len_dw * sizeof(uint32_t));
+    if (!copy) return false;
+    memcpy(copy, ib_dw, (size_t)len_dw * sizeof(uint32_t));
+    q->items[q->count++] = (gm_cb_seg_t){
+        .kind = GM_CB_SEG_PM4_IB,
+        .pm4_ib_dw = copy,
+        .pm4_len_dw = len_dw,
+        .hw_ip_type = hw_ip_type,
+        .ctx_id = ctx_id,
+        .is_kgq = is_kgq,
+    };
+    q->has_pm4 = true;
+    return true;
+}
+
+gm_pm4_status_t gm_cb_seg_queue_execute(gm_cb_seg_queue_t *q,
+                                        gm_hotpath_router_t *r,
+                                        const gm_cb_seg_radv_ops_t *radv_ops,
+                                        uint64_t timeout_ns) {
+    if (!q || !r) return GM_PM4_ERR_INVALID_ARG;
+    bool has_pending_radv = false;
+    uint64_t pending_radv_token = 0ull;
+    bool has_pending_pm4 = false;
+    uint32_t pending_pm4_ip = 0u;
+    uint64_t pending_pm4_seq = 0ull;
+
+    for (uint32_t i = 0u; i < q->count; ++i) {
+        const gm_cb_seg_t *seg = &q->items[i];
+        if (seg->kind == GM_CB_SEG_RADV_CMD) {
+            if (!radv_ops || !radv_ops->submit_radv_seg_fn) return GM_PM4_ERR_INVALID_ARG;
+            if (has_pending_pm4) {
+                if (!r->submit_ops.wait_seq_fn) return GM_PM4_FALLBACK_RADV;
+                if (r->submit_ops.wait_seq_fn(r->submit_ops.ctx, pending_pm4_ip,
+                                              pending_pm4_seq, timeout_ns) != 0) {
+                    return GM_PM4_ERR_INVALID_ARG;
+                }
+                q->pm4_to_radv_waits++;
+                has_pending_pm4 = false;
+            }
+            uint64_t tok = 0ull;
+            if (radv_ops->submit_radv_seg_fn(radv_ops->ctx, seg->radv_cmd, &tok) != 0) {
+                return GM_PM4_ERR_INVALID_ARG;
+            }
+            q->executed_radv_segs++;
+            has_pending_radv = true;
+            pending_radv_token = tok;
+        } else {
+            if (!r->submit_ops.submit_ib_fn) return GM_PM4_FALLBACK_RADV;
+            if (has_pending_radv) {
+                if (!radv_ops || !radv_ops->wait_radv_seg_fn) return GM_PM4_ERR_INVALID_ARG;
+                if (radv_ops->wait_radv_seg_fn(radv_ops->ctx, pending_radv_token) != 0) {
+                    return GM_PM4_ERR_INVALID_ARG;
+                }
+                q->radv_to_pm4_waits++;
+                has_pending_radv = false;
+            }
+            uint64_t seq = 0ull;
+            if (r->submit_ops.submit_ib_fn(r->submit_ops.ctx, seg->hw_ip_type,
+                                           seg->ctx_id, seg->pm4_ib_dw, seg->pm4_len_dw, &seq) != 0) {
+                return GM_PM4_FALLBACK_RADV;
+            }
+            if (seg->is_kgq) {
+                gm_hotpath_mark_kgq_dirty(r);
+                atomic_fetch_add_explicit(&r->pm4_ws2d_kgq_passes, 1ull, memory_order_relaxed);
+            } else if (seg->hw_ip_type == RDNA4N_HW_IP_COMPUTE) {
+                atomic_fetch_add_explicit(&r->pm4_compute_passes, 1ull, memory_order_relaxed);
+            }
+            if (seg->hw_ip_type < 4u) {
+                q->last_pm4_seq[seg->hw_ip_type] = seq;
+            }
+            q->executed_pm4_segs++;
+            has_pending_pm4 = true;
+            pending_pm4_ip = seg->hw_ip_type;
+            pending_pm4_seq = seq;
+        }
+    }
     return GM_PM4_OK;
 }

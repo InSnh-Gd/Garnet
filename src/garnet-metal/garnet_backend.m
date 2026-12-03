@@ -925,32 +925,36 @@ static BOOL gm_alloc_bda_mapped_bo(size_t bytes, VkBuffer *outBuf, VkDeviceMemor
     return YES;
 }
 
-typedef int (*gm_radv_native_conn_fn)(VkDevice dev, uint32_t *out_conn, uint32_t *out_ctx_id);
+/* Real exported Mesa RADV Darwin winsys transport (radv_darwin_scanout.h). */
+typedef int (*gm_radv_rdna4n_call_fn)(VkDevice device, uint32_t sel,
+                                      const uint64_t *sin, uint32_t nsin,
+                                      const void *stin, size_t stinsz,
+                                      uint64_t *sout, uint32_t *nsout,
+                                      void *stout, size_t *stoutsz);
 
 typedef struct {
-    uint32_t        conn;
-    uint32_t        ctx_id;
-    pthread_mutex_t mu;
-    uint32_t        ib_cursor;
+    gm_radv_rdna4n_call_fn call_fn;
+    uint32_t               ctx_id;
 } gm_pm4_darwin_transport_t;
 
-static gm_pm4_darwin_transport_t g_pm4Transport = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static gm_pm4_darwin_transport_t g_pm4Transport = { 0 };
 
 static int gm_pm4_darwin_submit_ib(void *ctx, uint32_t hw_ip_type, uint32_t ctx_id,
                                    const uint32_t *ib_dw, uint32_t len_dw, uint64_t *out_seq) {
-#ifdef __APPLE__
     gm_pm4_darwin_transport_t *tr = (gm_pm4_darwin_transport_t *)ctx;
-    if (!tr || tr->conn == 0u || !ib_dw || len_dw == 0u || !RDNA4R.pm4IbPtr || RDNA4R.pm4IbVa == 0ull)
+    if (!tr || !tr->call_fn || !ib_dw || len_dw == 0u || !RDNA4R.pm4IbPtr || RDNA4R.pm4IbVa == 0ull)
         return -1;
     const uint32_t bytes = len_dw * 4u;
     if (bytes > RDNA4R.pm4IbSize) return -1;
 
-    pthread_mutex_lock(&tr->mu);
-    uint32_t off = (tr->ib_cursor + 255u) & ~255u;
-    if (off + bytes > RDNA4R.pm4IbSize) off = 0u;
+    uint32_t off = 0u;
+    uint32_t slotTok = UINT32_MAX;
+    if (!gm_pm4_ib_ring_alloc(&RDNA4R.pm4IbRing, bytes, &off, &slotTok)) {
+        /* IB ring is full of unretired GPU work: fail closed to RADV (never overwrite in-flight IBs). */
+        return -1;
+    }
     memcpy((uint8_t *)RDNA4R.pm4IbPtr + off, ib_dw, bytes);
     const uint64_t ibVa = RDNA4R.pm4IbVa + (uint64_t)off;
-    tr->ib_cursor = off + bytes;
 
     gm_pm4_compute_submit_frame_t frame;
     memset(&frame, 0, sizeof(frame));
@@ -960,44 +964,46 @@ static int gm_pm4_darwin_submit_ib(void *ctx, uint32_t hw_ip_type, uint32_t ctx_
     frame.ib.va_start = ibVa;
     frame.ib.ib_bytes = bytes;
     frame.ib.ip_type = hw_ip_type;
-    frame.ib.flags = RDNA4N_IB_FLAG_EMIT_MEM_SYNC;
+    /* Kernel n1c_submit rejects bit 6 (RDNA4N_IB_FLAG_EMIT_MEM_SYNC) with kIOReturnUnsupported;
+     * use valid kernel-accepted IB flags (0). */
+    frame.ib.flags = 0u;
 
     uint64_t seqOut = 0ull;
     uint32_t seqCnt = 1u;
-    kern_return_t kr = IOConnectCallMethod((io_connect_t)tr->conn, RDNA4N_SEL_SUBMIT,
-                                           NULL, 0u, &frame, sizeof(frame),
-                                           &seqOut, &seqCnt, NULL, NULL);
-    pthread_mutex_unlock(&tr->mu);
-    if (kr != KERN_SUCCESS || seqCnt != 1u) return -1;
+    int rc = tr->call_fn(RDNA4R.dev, RDNA4N_SEL_SUBMIT,
+                         NULL, 0u, &frame, sizeof(frame),
+                         &seqOut, &seqCnt, NULL, NULL);
+    if (rc != 0 || seqCnt != 1u) {
+        gm_pm4_ib_ring_abort(&RDNA4R.pm4IbRing, slotTok);
+        return -1;
+    }
+    gm_pm4_ib_ring_commit(&RDNA4R.pm4IbRing, slotTok, hw_ip_type, seqOut);
     if (out_seq) *out_seq = seqOut;
     return 0;
-#else
-    (void)ctx; (void)hw_ip_type; (void)ctx_id; (void)ib_dw; (void)len_dw; (void)out_seq;
-    return -1;
-#endif
 }
 
 static int gm_pm4_darwin_wait_seq(void *ctx, uint32_t hw_ip_type, uint64_t seq, uint64_t timeout_ns) {
-#ifdef __APPLE__
-    (void)hw_ip_type;
     gm_pm4_darwin_transport_t *tr = (gm_pm4_darwin_transport_t *)ctx;
-    if (!tr || tr->conn == 0u || seq == 0ull) return 0;
+    if (!tr || !tr->call_fn || seq == 0ull) return 0;
     const uint64_t sliceNs = (timeout_ns > 0ull && timeout_ns < RDNA4N_WAIT_CAP_NS)
         ? timeout_ns : RDNA4N_WAIT_CAP_NS;
     for (uint32_t tries = 0u; tries < 8u; ++tries) {
         uint64_t in3[3] = { seq, sliceNs, 0ull };
         uint64_t out3[3] = { 0ull, 0ull, 0ull };
         uint32_t outCnt = 3u;
-        kern_return_t kr = IOConnectCallScalarMethod((io_connect_t)tr->conn, RDNA4N_SEL_WAITSEQ,
-                                                     in3, 3u, out3, &outCnt);
-        if (kr != KERN_SUCCESS) return -1;
-        if (outCnt >= 1u && out3[0] == 0ull) return 0;
+        int rc = tr->call_fn(RDNA4R.dev, RDNA4N_SEL_WAITSEQ,
+                             in3, 3u, NULL, 0u,
+                             out3, &outCnt, NULL, NULL);
+        if (rc != 0) return -1;
+        if (outCnt >= 2u && out3[1] != 0ull) {
+            (void)gm_pm4_ib_ring_reclaim(&RDNA4R.pm4IbRing, hw_ip_type, out3[1]);
+        }
+        if (outCnt >= 1u && out3[0] == 0ull) {
+            (void)gm_pm4_ib_ring_reclaim(&RDNA4R.pm4IbRing, hw_ip_type, seq);
+            return 0;
+        }
     }
     return -1;
-#else
-    (void)ctx; (void)hw_ip_type; (void)seq; (void)timeout_ns;
-    return 0;
-#endif
 }
 
 static void gm_init_v030_hotpaths(void) {
@@ -1006,7 +1012,8 @@ static void gm_init_v030_hotpaths(void) {
     (void)gm_db_mgr_init(&RDNA4R.descBufMgr, &RDNA4R.coreDev,
                          GM_DB_DEFAULT_RES_RING_BYTES, GM_DB_DEFAULT_SMP_RING_BYTES);
 
-    /* Native GFX12 PM4 VRAM code-heap + IB ring (shares RADV's VMID; fails closed if unavailable). */
+    /* Native GFX12 PM4 VRAM code-heap + IB ring (shares RADV's VMID via radv_darwin_rdna4n_call;
+     * fails closed to RADV if Mesa's selector allowlist or BDA allocation is unavailable). */
     const uint32_t gcVer = gm_hotpath_derive_gc_version(RDNA4R.coreDev.props.deviceID);
     gm_pm4_shader_cache_t *pm4CachePtr = NULL;
     const size_t codeHeapBytes = 4u * 1024u * 1024u;
@@ -1029,19 +1036,32 @@ static void gm_init_v030_hotpaths(void) {
 
     gm_hotpath_submit_ops_t submitOps;
     memset(&submitOps, 0, sizeof(submitOps));
-    gm_radv_native_conn_fn getConn = g_radvHandle
-        ? (gm_radv_native_conn_fn)dlsym(g_radvHandle, "radv_darwin_get_native_connect") : NULL;
-    uint32_t radvConn = 0u, radvCtx = 0u;
-    if (getConn && getConn(RDNA4R.dev, &radvConn, &radvCtx) == 0 && radvConn != 0u &&
-        gm_alloc_bda_mapped_bo(ibRingBytes, &RDNA4R.pm4IbBuf, &RDNA4R.pm4IbMem,
-                               &RDNA4R.pm4IbPtr, &RDNA4R.pm4IbVa)) {
-        RDNA4R.pm4IbSize = (uint32_t)ibRingBytes;
-        RDNA4R.pm4CtxId = radvCtx;
-        g_pm4Transport.conn = radvConn;
-        g_pm4Transport.ctx_id = radvCtx;
-        submitOps.ctx = &g_pm4Transport;
-        submitOps.submit_ib_fn = gm_pm4_darwin_submit_ib;
-        submitOps.wait_seq_fn = gm_pm4_darwin_wait_seq;
+    gm_radv_rdna4n_call_fn rdna4nCall = g_radvHandle
+        ? (gm_radv_rdna4n_call_fn)dlsym(g_radvHandle, "radv_darwin_rdna4n_call") : NULL;
+    if (rdna4nCall) {
+        /* Probe whether this Mesa build permits RDNA4N_SEL_CTX + RDNA4N_SEL_WAITSEQ
+         * on RADV's VMID (returns -EPERM on scanout-only Mesa builds -> fail closed). */
+        struct rdna4n_ctx ctxIn = { .op = RDNA4N_CTX_OP_ALLOC, .flags = 0u, .ctx_id = 0u, .priority = 0 };
+        struct rdna4n_ctx ctxOut = { 0 };
+        size_t ctxOutSz = sizeof(ctxOut);
+        uint64_t waitIn[3] = { 0ull, 0ull, 0ull };
+        uint64_t waitOut[3] = { 0ull, 0ull, 0ull };
+        uint32_t waitOutCnt = 3u;
+        if (rdna4nCall(RDNA4R.dev, RDNA4N_SEL_CTX, NULL, 0u, &ctxIn, sizeof(ctxIn),
+                       NULL, NULL, &ctxOut, &ctxOutSz) == 0 &&
+            rdna4nCall(RDNA4R.dev, RDNA4N_SEL_WAITSEQ, waitIn, 3u, NULL, 0u,
+                       waitOut, &waitOutCnt, NULL, NULL) == 0 &&
+            gm_alloc_bda_mapped_bo(ibRingBytes, &RDNA4R.pm4IbBuf, &RDNA4R.pm4IbMem,
+                                   &RDNA4R.pm4IbPtr, &RDNA4R.pm4IbVa)) {
+            RDNA4R.pm4IbSize = (uint32_t)ibRingBytes;
+            RDNA4R.pm4CtxId = ctxOut.ctx_id;
+            gm_pm4_ib_ring_init(&RDNA4R.pm4IbRing, (uint32_t)ibRingBytes);
+            g_pm4Transport.call_fn = rdna4nCall;
+            g_pm4Transport.ctx_id = ctxOut.ctx_id;
+            submitOps.ctx = &g_pm4Transport;
+            submitOps.submit_ib_fn = gm_pm4_darwin_submit_ib;
+            submitOps.wait_seq_fn = gm_pm4_darwin_wait_seq;
+        }
     }
 
     gm_hotpath_router_init(&RDNA4R.hotpathRouter, &RDNA4R.coreDev,

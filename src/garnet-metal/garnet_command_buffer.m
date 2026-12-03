@@ -126,6 +126,9 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
     _deferredRps = [NSMutableArray array];
     _deferredQueryPools = [NSMutableArray array];
     _residencySnaps = [NSMutableArray array];
+    _extraSegCmds = [NSMutableArray array];
+    _extraSegPools = [NSMutableArray array];
+    gm_cb_seg_queue_init(&_segQueue);
     gm_cb_state_init(&_core, rdna4_resource_uid(NULL), VK_NULL_HANDLE);
     if (q) {
         NSArray<RDNA4ResidencySnapshot *> *snaps = [q rdna4ResidencySnapshots];
@@ -143,6 +146,7 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
 
 - (void)dealloc {
     [self rdna4PoolDone];
+    gm_cb_seg_queue_destroy(&_segQueue);
     gm_cb_state_destroy(&_core);
     pthread_mutex_destroy(&_retireMu);
 }
@@ -187,6 +191,36 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
     _core.vk_cmd = cmd;
     _recording = YES;
     return YES;
+}
+
+- (BOOL)rdna4QueuePM4IB:(const uint32_t *)ibDw length:(uint32_t)lenDw
+                   hwIp:(uint32_t)hwIp ctxId:(uint32_t)ctxId isKgq:(BOOL)isKgq {
+    if (!ibDw || lenDw == 0u || _encErr) return NO;
+    /* If prior RADV commands were recorded into _vk, close that RADV sub-CB into an
+     * ordered segment so [cb commit] executes RADV -> wait -> PM4 -> wait -> RADV strictly
+     * in Metal encoder order (and an uncommitted CB executes nothing on the GPU). */
+    if (_recording && _vk != VK_NULL_HANDLE) {
+        if (RDNA4R.ok && RDNA4R.coreDev.vk.end_command_buffer) {
+            VkResult er = RDNA4R.coreDev.vk.end_command_buffer(_vk);
+            if (er != VK_SUCCESS) {
+                [self rdna4Fail:rdna4_err(52, [NSString stringWithFormat:@"vkEndCommandBuffer split failed: %d", er])];
+                return NO;
+            }
+        }
+        if (!gm_cb_seg_push_radv(&_segQueue, _vk)) {
+            [self rdna4Fail:rdna4_err(52, @"failed to enqueue RADV command segment")];
+            return NO;
+        }
+        [_extraSegCmds addObject:[NSValue valueWithPointer:(void *)(uintptr_t)_vk]];
+        [_extraSegPools addObject:[NSValue valueWithPointer:(void *)(uintptr_t)_pool]];
+        _vk = VK_NULL_HANDLE;
+        _pool = VK_NULL_HANDLE;
+        _core.vk_cmd = VK_NULL_HANDLE;
+        _recording = NO;
+        _ended = NO;
+        _dbRingsBound = NO;
+    }
+    return gm_cb_seg_push_pm4(&_segQueue, ibDw, lenDw, hwIp, ctxId, isKgq ? true : false) ? YES : NO;
 }
 
 - (void)rdna4DeferFramebuffer:(VkFramebuffer)fb renderPass:(VkRenderPass)rp {
@@ -426,6 +460,51 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
     return YES;
 }
 
+typedef struct {
+    RDNA4CommandBuffer *cb;
+    VkFence             activeFence;
+} gm_cb_radv_seg_ctx_t;
+
+static int gm_cb_submit_radv_seg(void *ctx, VkCommandBuffer cmd, uint64_t *out_wait_token) {
+    gm_cb_radv_seg_ctx_t *sc = (gm_cb_radv_seg_ctx_t *)ctx;
+    if (!sc || !RDNA4R.ok || cmd == VK_NULL_HANDLE) return -1;
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    if (!vk->create_fence || !vk->queue_submit) return -1;
+    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VkFence fence = VK_NULL_HANDLE;
+    if (vk->create_fence(RDNA4R.dev, &fci, NULL, &fence) != VK_SUCCESS || fence == VK_NULL_HANDLE)
+        return -1;
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1u,
+        .pCommandBuffers = &cmd,
+    };
+    gm_mutex_lock(&RDNA4R.coreDev.queue_mu);
+    VkResult sr = vk->queue_submit(RDNA4R.coreDev.gfx_q, 1u, &si, fence);
+    gm_mutex_unlock(&RDNA4R.coreDev.queue_mu);
+    if (sr != VK_SUCCESS) {
+        if (vk->destroy_fence) vk->destroy_fence(RDNA4R.dev, fence, NULL);
+        return -1;
+    }
+    sc->activeFence = fence;
+    if (out_wait_token) *out_wait_token = (uint64_t)(uintptr_t)fence;
+    return 0;
+}
+
+static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
+    gm_cb_radv_seg_ctx_t *sc = (gm_cb_radv_seg_ctx_t *)ctx;
+    VkFence fence = (VkFence)(uintptr_t)wait_token;
+    if (!RDNA4R.ok || fence == VK_NULL_HANDLE) return 0;
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    VkResult wr = VK_SUCCESS;
+    if (vk->wait_for_fences) {
+        wr = vk->wait_for_fences(RDNA4R.dev, 1u, &fence, VK_TRUE, UINT64_C(5000000000));
+    }
+    if (vk->destroy_fence) vk->destroy_fence(RDNA4R.dev, fence, NULL);
+    if (sc && sc->activeFence == fence) sc->activeFence = VK_NULL_HANDLE;
+    return (wr == VK_SUCCESS) ? 0 : -1;
+}
+
 - (BOOL)rdna4Finish:(NSError **)err {
     if (_committed) return _encErr == nil;
     _committed = YES;
@@ -482,42 +561,102 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
             }
         }
 
-        if (_recording && !_ended && _vk != VK_NULL_HANDLE) {
-            if (RDNA4R.coreDev.vk.end_command_buffer) {
-                VkResult er = RDNA4R.coreDev.vk.end_command_buffer(_vk);
-                if (er != VK_SUCCESS) {
-                    [self rdna4Fail:rdna4_err(52, [NSString stringWithFormat:@"vkEndCommandBuffer failed: %d", er])];
+        if (_segQueue.has_pm4) {
+            /* Mixed or pure-PM4 CB: execute RADV uploads, pre-PM4 RADV segments, PM4 IBs,
+             * and post-PM4 RADV segments strictly in recorded Metal encoder order at commit time. */
+            gm_cb_radv_seg_ctx_t segCtx = { .cb = self, .activeFence = VK_NULL_HANDLE };
+            if (_uploadVk != VK_NULL_HANDLE) {
+                uint64_t upTok = 0ull;
+                if (gm_cb_submit_radv_seg(&segCtx, _uploadVk, &upTok) != 0 ||
+                    gm_cb_wait_radv_seg(&segCtx, upTok) != 0) {
+                    [self rdna4Fail:rdna4_err(52, @"managed upload submit before PM4 failed")];
                     rdna4_event_fail_signals(_pendingEventSignals);
                     if (err) *err = _encErr;
                     return NO;
                 }
             }
-            _ended = YES;
-        }
-
-        VkResult r = gm_cmd_sched_submit(&_q->_sched, &_core);
-        while (r == VK_NOT_READY) {
-            /* Backpressure: snapshot oldest FIFO entry under sched_mu, wait on OLDEST's
-             * timeline (oldest->uses_compute_queue, NOT self's!), then pop if still head. */
-            uint64_t oldestSig = 0ull;
-            bool oldestCompute = false;
-            if (gm_cmd_sched_peek_oldest(&_q->_sched, &oldestSig, &oldestCompute)) {
-                [self rdna4WaitTimelineVal:oldestSig onComputeQueue:oldestCompute ? YES : NO];
-                (void)gm_cmd_sched_complete_if_head(&_q->_sched, oldestSig, oldestCompute);
-            } else {
-                struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000L };
-                nanosleep(&ts, NULL);
+            if (_recording && !_ended && _vk != VK_NULL_HANDLE) {
+                if (RDNA4R.coreDev.vk.end_command_buffer) {
+                    VkResult er = RDNA4R.coreDev.vk.end_command_buffer(_vk);
+                    if (er != VK_SUCCESS) {
+                        [self rdna4Fail:rdna4_err(52, [NSString stringWithFormat:@"vkEndCommandBuffer failed: %d", er])];
+                        rdna4_event_fail_signals(_pendingEventSignals);
+                        if (err) *err = _encErr;
+                        return NO;
+                    }
+                }
+                if (!gm_cb_seg_push_radv(&_segQueue, _vk)) {
+                    [self rdna4Fail:rdna4_err(52, @"failed to enqueue trailing RADV segment")];
+                    rdna4_event_fail_signals(_pendingEventSignals);
+                    if (err) *err = _encErr;
+                    return NO;
+                }
+                [_extraSegCmds addObject:[NSValue valueWithPointer:(void *)(uintptr_t)_vk]];
+                [_extraSegPools addObject:[NSValue valueWithPointer:(void *)(uintptr_t)_pool]];
+                _vk = VK_NULL_HANDLE;
+                _pool = VK_NULL_HANDLE;
+                _core.vk_cmd = VK_NULL_HANDLE;
+                _recording = NO;
+                _ended = YES;
             }
-            r = gm_cmd_sched_submit(&_q->_sched, &_core);
+            gm_cb_seg_radv_ops_t radvOps = {
+                .ctx = &segCtx,
+                .submit_radv_seg_fn = gm_cb_submit_radv_seg,
+                .wait_radv_seg_fn = gm_cb_wait_radv_seg,
+            };
+            gm_pm4_status_t qst = gm_cb_seg_queue_execute(
+                &_segQueue, &RDNA4R.hotpathRouter, &radvOps, UINT64_C(5000000000));
+            _tailRadvFence = segCtx.activeFence;
+            if (qst != GM_PM4_OK) {
+                [self rdna4Fail:rdna4_err(52, [NSString stringWithFormat:@"ordered PM4/RADV submit failed: %d", (int)qst])];
+                rdna4_event_fail_signals(_pendingEventSignals);
+                if (err) *err = _encErr;
+                return NO;
+            }
+            _hasPm4Submit = YES;
+            _pm4ComputeSeq = _segQueue.last_pm4_seq[RDNA4N_HW_IP_COMPUTE];
+            _pm4WsSeq = _segQueue.last_pm4_seq[RDNA4N_HW_IP_GFX];
+            _pm4WsHwIp = RDNA4N_HW_IP_GFX;
+            _pser = atomic_fetch_add_explicit(&RDNA4P.core.submitted_serial, 1ull, memory_order_acq_rel) + 1ull;
+            gm_hotpath_note_submit_serial(&RDNA4R.hotpathRouter, _pser);
+        } else {
+            if (_recording && !_ended && _vk != VK_NULL_HANDLE) {
+                if (RDNA4R.coreDev.vk.end_command_buffer) {
+                    VkResult er = RDNA4R.coreDev.vk.end_command_buffer(_vk);
+                    if (er != VK_SUCCESS) {
+                        [self rdna4Fail:rdna4_err(52, [NSString stringWithFormat:@"vkEndCommandBuffer failed: %d", er])];
+                        rdna4_event_fail_signals(_pendingEventSignals);
+                        if (err) *err = _encErr;
+                        return NO;
+                    }
+                }
+                _ended = YES;
+            }
+
+            VkResult r = gm_cmd_sched_submit(&_q->_sched, &_core);
+            while (r == VK_NOT_READY) {
+                /* Backpressure: snapshot oldest FIFO entry under sched_mu, wait on OLDEST's
+                 * timeline (oldest->uses_compute_queue, NOT self's!), then pop if still head. */
+                uint64_t oldestSig = 0ull;
+                bool oldestCompute = false;
+                if (gm_cmd_sched_peek_oldest(&_q->_sched, &oldestSig, &oldestCompute)) {
+                    [self rdna4WaitTimelineVal:oldestSig onComputeQueue:oldestCompute ? YES : NO];
+                    (void)gm_cmd_sched_complete_if_head(&_q->_sched, oldestSig, oldestCompute);
+                } else {
+                    struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000L };
+                    nanosleep(&ts, NULL);
+                }
+                r = gm_cmd_sched_submit(&_q->_sched, &_core);
+            }
+            if (r != VK_SUCCESS) {
+                [self rdna4Fail:rdna4_err(52, [NSString stringWithFormat:@"submit failed: %d", r])];
+                rdna4_event_fail_signals(_pendingEventSignals);
+                if (err) *err = _encErr;
+                return NO;
+            }
+            _pser = _core.submit_serial;
+            gm_hotpath_note_submit_serial(&RDNA4R.hotpathRouter, _pser);
         }
-        if (r != VK_SUCCESS) {
-            [self rdna4Fail:rdna4_err(52, [NSString stringWithFormat:@"submit failed: %d", r])];
-            rdna4_event_fail_signals(_pendingEventSignals);
-            if (err) *err = _encErr;
-            return NO;
-        }
-        _pser = _core.submit_serial;
-        gm_hotpath_note_submit_serial(&RDNA4R.hotpathRouter, _pser);
     }
 
     _kernelEnd = (double)rdna4_now() * 1e-9;
@@ -541,6 +680,11 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
 - (void)rdna4RetireCompleted {
     if (_q && RDNA4R.ok && _core.signal_val) {
         [self rdna4WaitTimelineVal:_core.signal_val];
+    }
+    if (_tailRadvFence != VK_NULL_HANDLE && RDNA4R.ok) {
+        VkFence tf = _tailRadvFence;
+        _tailRadvFence = VK_NULL_HANDLE;
+        (void)gm_cb_wait_radv_seg(NULL, (uint64_t)(uintptr_t)tf);
     }
     if (_hasPm4Submit && RDNA4R.hotpathRouter.submit_ops.wait_seq_fn) {
         void *wctx = RDNA4R.hotpathRouter.submit_ops.ctx;
@@ -652,6 +796,21 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
             _extraDpCount = 0u;
             _extraDpCap = 0u;
         }
+    }
+    if (_tailRadvFence != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.destroy_fence) {
+        RDNA4R.coreDev.vk.destroy_fence(RDNA4R.dev, _tailRadvFence, NULL);
+        _tailRadvFence = VK_NULL_HANDLE;
+    }
+    if (_extraSegCmds.count > 0u && _q) {
+        NSUInteger n = _extraSegCmds.count;
+        for (NSUInteger i = 0u; i < n; ++i) {
+            VkCommandBuffer scmd = (VkCommandBuffer)(uintptr_t)[_extraSegCmds[i] pointerValue];
+            VkCommandPool spool = (i < _extraSegPools.count)
+                ? (VkCommandPool)(uintptr_t)[_extraSegPools[i] pointerValue] : VK_NULL_HANDLE;
+            if (scmd != VK_NULL_HANDLE) [_q rdna4FreeCmd:scmd pool:spool];
+        }
+        [_extraSegCmds removeAllObjects];
+        [_extraSegPools removeAllObjects];
     }
     if (_uploadVk != VK_NULL_HANDLE && _q) {
         [_q rdna4FreeCmd:_uploadVk pool:_uploadPool];

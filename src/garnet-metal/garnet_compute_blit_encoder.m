@@ -635,19 +635,16 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
 
 - (BOOL)rdna4FlushNativePM4Compute {
     if (!_pm4Active) return NO;
-    uint64_t seq = 0ull;
-    gm_pm4_status_t st = gm_hotpath_submit_compute_ib(
-        &RDNA4R.hotpathRouter, &_pm4Enc, RDNA4R.pm4CtxId, &seq);
+    /* Finalize the PM4 IB and enqueue it into the CB's ordered segment list so
+     * execution happens strictly at [cb commit] in Metal encoder order (never during encoding). */
+    BOOL queued = NO;
+    if (_cb && gm_pm4_compute_encoder_finalize(&_pm4Enc) == GM_PM4_OK) {
+        queued = [_cb rdna4QueuePM4IB:_pm4Enc.buf length:_pm4Enc.len_dw
+                                 hwIp:RDNA4N_HW_IP_COMPUTE ctxId:RDNA4R.pm4CtxId isKgq:NO];
+    }
     gm_pm4_compute_encoder_destroy(&_pm4Enc);
     _pm4Active = NO;
-    if (st == GM_PM4_OK) {
-        if (_cb) {
-            _cb->_hasPm4Submit = YES;
-            _cb->_pm4ComputeSeq = seq;
-        }
-        return YES;
-    }
-    return NO;
+    return queued;
 }
 
 /* Core ABI v4 compute dispatch engine (handles native GFX12 compute PM4 on dedicated
@@ -772,14 +769,18 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
                     _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
                     return;
                 }
-                (void)[self rdna4FlushNativePM4Compute];
-                _pm4Fallback = YES;
             }
         }
     }
     if (_pm4Active) {
         (void)[self rdna4FlushNativePM4Compute];
         _pm4Fallback = YES;
+        /* Ensure subsequent RADV dispatches record into a fresh post-PM4 sub-CB. */
+        if (_cb && [_cb rdna4EnsureRecording]) {
+            _vkCmd = [_cb vk];
+            _boundPipe = VK_NULL_HANDLE;
+            _set0Dirty = YES;
+        }
     }
 
     /* Emit serial compute barrier between consecutive dispatches in a serial encoder. */
@@ -854,9 +855,11 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
             }
         }
         rdna4x_v4_pack_dispatch_region(cin.dispatch_region, z3, effLocal, z3, 0u);
-        gm_v4_bind_stage_set0_ex(_cb, _dev, _vkCmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                 RDNA4X_V4_STAGE_KERNEL, layout, dsl, usePush,
-                                 plan, &_slots, &cin, _accel);
+        if (!gm_v4_bind_stage_set0_ex(_cb, _dev, _vkCmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                      RDNA4X_V4_STAGE_KERNEL, layout, dsl, usePush,
+                                      plan, &_slots, &cin, _accel)) {
+            return;
+        }
         VkPipeline pipe = [realPso rdna4V4PipelineForLocal:effLocal multiRegion:NO tgLengths:_tgMemLen tgCount:32u];
         if (pipe == VK_NULL_HANDLE) {
             [_cb rdna4Fail:rdna4_err(63, @"failed to compile ABI v4 compute pipeline variant")];
@@ -918,9 +921,11 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     const BOOL multiRegion = (nr > 1u);
     for (uint32_t r = 0u; r < nr; ++r) {
         rdna4x_v4_pack_dispatch_region(cin.dispatch_region, regs[r].gbase, nom, threads, 0u);
-        gm_v4_bind_stage_set0_ex(_cb, _dev, _vkCmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                 RDNA4X_V4_STAGE_KERNEL, layout, dsl, usePush,
-                                 plan, &_slots, &cin, _accel);
+        if (!gm_v4_bind_stage_set0_ex(_cb, _dev, _vkCmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                      RDNA4X_V4_STAGE_KERNEL, layout, dsl, usePush,
+                                      plan, &_slots, &cin, _accel)) {
+            return;
+        }
         VkPipeline pipe = [realPso rdna4V4PipelineForLocal:regs[r].local multiRegion:multiRegion
                                                  tgLengths:_tgMemLen tgCount:32u];
         if (pipe == VK_NULL_HANDLE) {

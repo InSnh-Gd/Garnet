@@ -211,6 +211,7 @@ static void test_modern_radv_and_serial_retirement(void) {
     assert(db_mgr.res_ring.in_use == 0u);
     assert(so_mgr.retired_count == 0u);
 
+    gm_hotpath_router_destroy(&router);
     gm_db_mgr_destroy(&db_mgr);
     gm_so_mgr_destroy(&so_mgr);
     gm_vk_device_close(&dev);
@@ -247,6 +248,7 @@ static void test_kill_switches_disable_modern_paths(void) {
     assert(gm_hotpath_select_render_route(&router, false, NULL, NULL) == GM_ROUTE_LEGACY_RADV);
     assert(gm_hotpath_select_compute_route(&router, NULL, NULL) == GM_ROUTE_LEGACY_RADV);
 
+    gm_hotpath_router_destroy(&router);
     gm_db_mgr_destroy(&db_mgr);
     gm_vk_device_close(&dev);
     assert(mock_vk_assert_no_leaks(&mock));
@@ -345,6 +347,7 @@ static void test_pm4_compute_and_pipeline_binary_ingestion(void) {
 #endif
 
     /* GARNET_NATIVE_PM4=0 kill-switch disables native compute PM4 cleanly. */
+    gm_hotpath_router_destroy(&router);
     mock_vk_set_env(&mock, "GARNET_NATIVE_PM4", "0");
     gm_hotpath_router_init(&router, &dev, NULL, NULL, &cache, 0u, &sops);
     assert(!router.pm4_compute_enabled);
@@ -352,6 +355,7 @@ static void test_pm4_compute_and_pipeline_binary_ingestion(void) {
     assert(gm_hotpath_select_compute_route(&router, &killed_elig, &reason) == GM_ROUTE_LEGACY_RADV);
     assert(reason == GM_PM4_FB_KILL_SWITCH);
 
+    gm_hotpath_router_destroy(&router);
     gm_pm4_shader_cache_destroy(&cache);
     gm_vk_device_close(&dev);
     assert(mock_vk_assert_no_leaks(&mock));
@@ -430,6 +434,7 @@ static void test_pm4_ws2d_modes_and_kgq_reemit_barrier(void) {
     assert(reason == GM_PM4_FB_WS2D_OPT_IN_REQUIRED);
 
     /* 2. Opt-in Compute-2D mode: runs on COMPUTE IP, does NOT set KGQ reemit flag. */
+    gm_hotpath_router_destroy(&router);
     mock_vk_set_env(&mock, "GARNET_NATIVE_PM4_WS", "1");
     mock_vk_set_env(&mock, "GARNET_NATIVE_PM4_WS_MODE", "compute");
     gm_hotpath_router_init(&router, &dev, NULL, NULL, &cache, 0u, &sops);
@@ -446,6 +451,7 @@ static void test_pm4_ws2d_modes_and_kgq_reemit_barrier(void) {
     assert(atomic_load(&router.pm4_ws2d_compute_passes) == 1ull);
 
     /* 3. Opt-in KGQ mode: runs on GFX IP and MUST latch needs_radv_full_state_reemit! */
+    gm_hotpath_router_destroy(&router);
     mock_vk_set_env(&mock, "GARNET_NATIVE_PM4_WS_MODE", "kgq");
     gm_hotpath_router_init(&router, &dev, NULL, NULL, &cache, 0u, &sops);
     assert(router.ws_pm4_mode == GM_PM4_WS2D_MODE_GFX_KGQ);
@@ -467,6 +473,294 @@ static void test_pm4_ws2d_modes_and_kgq_reemit_barrier(void) {
     assert(gm_hotpath_select_render_route(&router, true, &pass, &reason) == GM_ROUTE_MODERN_RADV);
     assert(reason == GM_PM4_FB_WS2D_COMPLEX_FILTER);
 
+    gm_hotpath_router_destroy(&router);
+    gm_pm4_shader_cache_destroy(&cache);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mock));
+    mock_vk_destroy(&mock);
+}
+
+/* ---- Regression Tests for Audit Fixes ---- */
+
+typedef struct {
+    char     events[32][32];
+    uint32_t event_count;
+    uint64_t next_radv_tok;
+    uint64_t next_pm4_seq;
+} order_log_t;
+
+static int order_submit_radv(void *ctx, VkCommandBuffer cmd, uint64_t *out_tok) {
+    order_log_t *log = (order_log_t *)ctx;
+    uint64_t tok = ++log->next_radv_tok;
+    snprintf(log->events[log->event_count++], 32u, "RADV_SUB:%llu:%lx",
+             (unsigned long long)tok, (unsigned long)(uintptr_t)cmd);
+    if (out_tok) *out_tok = tok;
+    return 0;
+}
+
+static int order_wait_radv(void *ctx, uint64_t tok) {
+    order_log_t *log = (order_log_t *)ctx;
+    snprintf(log->events[log->event_count++], 32u, "RADV_WAIT:%llu",
+             (unsigned long long)tok);
+    return 0;
+}
+
+static int order_submit_pm4(void *ctx, uint32_t hw_ip, uint32_t ctx_id,
+                            const uint32_t *ib_dw, uint32_t len_dw, uint64_t *out_seq) {
+    (void)ctx_id; (void)ib_dw; (void)len_dw;
+    order_log_t *log = (order_log_t *)ctx;
+    uint64_t seq = ++log->next_pm4_seq;
+    snprintf(log->events[log->event_count++], 32u, "PM4_SUB:%u:%llu",
+             hw_ip, (unsigned long long)seq);
+    if (out_seq) *out_seq = seq;
+    return 0;
+}
+
+static int order_wait_pm4(void *ctx, uint32_t hw_ip, uint64_t seq, uint64_t timeout_ns) {
+    (void)timeout_ns;
+    order_log_t *log = (order_log_t *)ctx;
+    snprintf(log->events[log->event_count++], 32u, "PM4_WAIT:%u:%llu",
+             hw_ip, (unsigned long long)seq);
+    return 0;
+}
+
+static void test_cb_segment_ordering_and_ib_ring(void) {
+    mock_vk_state_t mock;
+    mock_vk_init(&mock);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mock, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+
+    order_log_t log;
+    memset(&log, 0, sizeof(log));
+    gm_hotpath_submit_ops_t sops = { &log, order_submit_pm4, order_wait_pm4 };
+    gm_cb_seg_radv_ops_t rops = { &log, order_submit_radv, order_wait_radv };
+
+    gm_hotpath_router_t router;
+    gm_hotpath_router_init(&router, &dev, NULL, NULL, NULL, 0u, &sops);
+
+    /* (a1) Uncommitted CB with queued RADV + PM4 segments executes ZERO GPU work on destroy. */
+    gm_cb_seg_queue_t uncommitted;
+    gm_cb_seg_queue_init(&uncommitted);
+    uint32_t dummy_ib[8] = { 0xC0001000u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+    assert(gm_cb_seg_push_radv(&uncommitted, (VkCommandBuffer)(uintptr_t)0xA001u));
+    assert(gm_cb_seg_push_pm4(&uncommitted, dummy_ib, 8u, RDNA4N_HW_IP_COMPUTE, 1u, false));
+    gm_cb_seg_queue_destroy(&uncommitted);
+    assert(log.event_count == 0u);
+
+    /* (a2) Committed CB executes RADV -> WAIT_RADV -> PM4(KGQ) -> WAIT_PM4 -> RADV strictly in order. */
+    gm_cb_seg_queue_t q;
+    gm_cb_seg_queue_init(&q);
+    assert(gm_cb_seg_push_radv(&q, (VkCommandBuffer)(uintptr_t)0xB001u));
+    assert(gm_cb_seg_push_pm4(&q, dummy_ib, 8u, RDNA4N_HW_IP_GFX, 1u, true));
+    assert(gm_cb_seg_push_radv(&q, (VkCommandBuffer)(uintptr_t)0xB002u));
+    assert(gm_cb_seg_queue_execute(&q, &router, &rops, UINT64_C(1000000000)) == GM_PM4_OK);
+
+    assert(q.executed_radv_segs == 2u);
+    assert(q.executed_pm4_segs == 1u);
+    assert(q.radv_to_pm4_waits == 1u);
+    assert(q.pm4_to_radv_waits == 1u);
+    assert(log.event_count == 5u);
+    assert(strcmp(log.events[0], "RADV_SUB:1:b001") == 0);
+    assert(strcmp(log.events[1], "RADV_WAIT:1") == 0);
+    assert(strcmp(log.events[2], "PM4_SUB:0:1") == 0);
+    assert(strcmp(log.events[3], "PM4_WAIT:0:1") == 0);
+    assert(strcmp(log.events[4], "RADV_SUB:2:b002") == 0);
+    /* KGQ PM4 segment inside CB commit must latch needs_radv_full_state_reemit! */
+    assert(gm_hotpath_consume_radv_reemit(&router) == true);
+    gm_cb_seg_queue_destroy(&q);
+
+    /* (a3) IB ring wrap-full protection refuses overwriting unretired IBs, then recovers on reclaim. */
+    gm_pm4_ib_ring_t ring;
+    gm_pm4_ib_ring_init(&ring, 1024u); /* 4 x 256B aligned slots */
+    uint32_t off = 0u, tok1 = 0u, tok2 = 0u, tok3 = 0u;
+    assert(gm_pm4_ib_ring_alloc(&ring, 512u, &off, &tok1) && off == 0u);
+    gm_pm4_ib_ring_commit(&ring, tok1, RDNA4N_HW_IP_COMPUTE, 10ull);
+    assert(gm_pm4_ib_ring_alloc(&ring, 512u, &off, &tok2) && off == 512u);
+    gm_pm4_ib_ring_commit(&ring, tok2, RDNA4N_HW_IP_COMPUTE, 20ull);
+    /* Ring is now 100% full with unretired seqs 10 & 20: wrap alloc MUST fail closed! */
+    assert(!gm_pm4_ib_ring_alloc(&ring, 256u, &off, &tok3));
+    assert(ring.full_fallbacks == 1ull);
+    /* Reclaiming seq 10 frees [0..512), allowing wrapped allocation at offset 0. */
+    assert(gm_pm4_ib_ring_reclaim(&ring, RDNA4N_HW_IP_COMPUTE, 10ull) == 1u);
+    assert(gm_pm4_ib_ring_alloc(&ring, 256u, &off, &tok3) && off == 0u);
+    gm_pm4_ib_ring_abort(&ring, tok3);
+    assert(gm_pm4_ib_ring_reclaim(&ring, RDNA4N_HW_IP_COMPUTE, 20ull) == 1u);
+    assert(ring.in_use == 0u);
+    gm_pm4_ib_ring_destroy(&ring);
+
+    gm_hotpath_router_destroy(&router);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mock));
+    mock_vk_destroy(&mock);
+}
+
+static void test_shader_object_mandatory_procs_and_unbind(void) {
+    mock_vk_state_t mock;
+    mock_vk_init(&mock);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mock, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(gm_so_is_enabled(&dev));
+
+    /* (b1) Missing vkCmdSetVertexInputEXT or vkCmdSetRasterizerDiscardEnable MUST disable shader objects. */
+    PFN_vkCmdSetVertexInputEXT saved_vi = dev.vk.cmd_set_vertex_input;
+    dev.vk.cmd_set_vertex_input = NULL;
+    assert(!gm_so_is_enabled(&dev));
+    dev.vk.cmd_set_vertex_input = saved_vi;
+    assert(gm_so_is_enabled(&dev));
+
+    PFN_vkCmdSetRasterizerDiscardEnable saved_rd = dev.vk.cmd_set_rasterizer_discard_enable;
+    dev.vk.cmd_set_rasterizer_discard_enable = NULL;
+    assert(!gm_so_is_enabled(&dev));
+    dev.vk.cmd_set_rasterizer_discard_enable = saved_rd;
+    assert(gm_so_is_enabled(&dev));
+
+    PFN_vkCmdSetLogicOpEnableEXT saved_lo = dev.vk.cmd_set_logic_op_enable;
+    dev.vk.cmd_set_logic_op_enable = NULL;
+    assert(!gm_so_is_enabled(&dev));
+    dev.vk.cmd_set_logic_op_enable = saved_lo;
+
+    /* (b2) Emit all mandatory VUID-vkCmdDraw-None-086xx states and verify unbind on pipeline switch. */
+    VkCommandBuffer fake_cmd = (VkCommandBuffer)(uintptr_t)0x5100u;
+    VkViewport vp = { 0.0f, 1080.0f, 1920.0f, -1080.0f, 0.0f, 1.0f };
+    VkRect2D sc = { { 0, 0 }, { 1920u, 1080u } };
+    assert(gm_so_cmd_emit_mandatory_state(&dev, fake_cmd, 1u, &vp, 1u, &sc,
+                                          false, false, VK_SAMPLE_COUNT_1_BIT,
+                                          0xFFFFFFFFu, false, false));
+    assert(mock.so_viewport_count_calls == 1u);
+    assert(mock.so_scissor_count_calls == 1u);
+    assert(mock.so_vertex_input_calls == 1u);
+    assert(mock.so_rasterizer_discard_calls == 1u);
+    assert(mock.so_depth_bias_enable_calls == 1u);
+    assert(mock.eds3_sample_mask_calls == 1u);
+    assert(mock.so_alpha_to_one_calls == 1u);
+    assert(mock.so_logic_op_enable_calls == 1u);
+
+    assert(gm_so_cmd_unbind_graphics(&dev, fake_cmd));
+    assert(mock.unbind_shaders_calls == 1u);
+
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mock));
+    mock_vk_destroy(&mock);
+}
+
+static void test_desc_buffer_exhaustion_blocks_unbound_draw(void) {
+    mock_vk_state_t mock;
+    mock_vk_init(&mock);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mock, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+
+    gm_desc_buf_mgr_t db_mgr;
+    /* Tiny 1024B resource ring to force deterministic exhaustion. */
+    assert(gm_db_mgr_init(&db_mgr, &dev, 1024u, 1024u) == VK_SUCCESS);
+    assert(gm_db_get_mode(&db_mgr) == GM_DB_MODE_DESCRIPTOR_BUFFER);
+
+    gm_hotpath_router_t router;
+    gm_hotpath_router_init(&router, &dev, NULL, &db_mgr, NULL, 0u, NULL);
+
+    gm_db_slice_t s1, s2, s3;
+    assert(gm_hotpath_prepare_desc_buf_slice(&router, 512u, &s1));
+    assert(gm_hotpath_prepare_desc_buf_slice(&router, 512u, &s2));
+    /* Ring is now exhausted: prepare MUST return false so encoder blocks draw/dispatch! */
+    assert(!gm_hotpath_prepare_desc_buf_slice(&router, 256u, &s3));
+
+    /* After submitting and reclaiming serial 1, ring recovers and slice succeeds again. */
+    gm_hotpath_note_submit_serial(&router, 1ull);
+    (void)gm_hotpath_reap_completed_serial(&router, 1ull);
+    assert(gm_hotpath_prepare_desc_buf_slice(&router, 256u, &s3));
+
+    gm_hotpath_router_destroy(&router);
+    gm_db_mgr_destroy(&db_mgr);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mock));
+    mock_vk_destroy(&mock);
+}
+
+static void test_unified_layout_raw_memory_barrier(void) {
+    gm_image_layout_tracker_t tr;
+    gm_dr_tracker_init(&tr, (VkImage)(uintptr_t)0xCAFEu, VK_IMAGE_ASPECT_COLOR_BIT, true);
+
+    /* First use as COLOR_ATT transitions UNDEFINED -> GENERAL. */
+    VkImageMemoryBarrier2 b;
+    assert(gm_dr_needs_memory_barrier(&tr, GM_LAYOUT_USE_COLOR_ATT));
+    assert(gm_dr_plan_layout_transition(&tr, GM_LAYOUT_USE_COLOR_ATT, false, &b));
+    assert(b.oldLayout == VK_IMAGE_LAYOUT_UNDEFINED && b.newLayout == VK_IMAGE_LAYOUT_GENERAL);
+
+    /* Next use as SHADER_READ after COLOR_ATT write MUST emit a GENERAL->GENERAL RAW barrier! */
+    assert(gm_dr_needs_memory_barrier(&tr, GM_LAYOUT_USE_SHADER_READ));
+    assert(gm_dr_plan_layout_transition(&tr, GM_LAYOUT_USE_SHADER_READ, false, &b));
+    assert(b.oldLayout == VK_IMAGE_LAYOUT_GENERAL && b.newLayout == VK_IMAGE_LAYOUT_GENERAL);
+    assert((b.srcAccessMask & VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT) != 0u);
+    assert((b.dstAccessMask & VK_ACCESS_2_SHADER_SAMPLED_READ_BIT) != 0u);
+
+    /* Consecutive SHADER_READ -> SHADER_READ (pure RAR) elides the barrier cleanly. */
+    assert(!gm_dr_needs_memory_barrier(&tr, GM_LAYOUT_USE_SHADER_READ));
+    assert(!gm_dr_plan_layout_transition(&tr, GM_LAYOUT_USE_SHADER_READ, false, &b));
+}
+
+static void test_memoryless_sampled_rejection_and_non_elf_binary(void) {
+    mock_vk_state_t mock;
+    mock_vk_init(&mock);
+    mock.expose_lazy_mem_type = true;
+
+    /* Simulate Mesa RADV radv_shader_serialize() opaque blob (neither GM_PM4_VKBIN nor ELF64). */
+    const uint8_t radv_opaque_blob[96] = { 'R', 'A', 'D', 'V', 0x01, 0x02, 0x03, 0x04 };
+    mock.mock_pipeline_binary = radv_opaque_blob;
+    mock.mock_pipeline_binary_len = sizeof(radv_opaque_blob);
+
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mock, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+
+    /* (e1) Memoryless + SAMPLED_BIT without dynamic_rendering_local_read MUST fail closed. */
+    gm_memoryless_req_t mreq = {
+        .storage_mode = GM_MTL_STORAGE_MEMORYLESS,
+        .requested_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .memory_type_bits = 0xFu,
+        .sample_count = 1u,
+        .is_depth_stencil = false,
+        .allow_input_attachment = false,
+    };
+    gm_memoryless_plan_t mplan;
+    assert(!gm_memoryless_plan(&dev.mem_props, &mreq, &mplan));
+    assert(!mplan.valid);
+
+    /* (e2) Non-ELF / RADV serialized pipeline binary MUST fail closed cleanly to RADV fallback. */
+    uint8_t code_heap[8192];
+    gm_pm4_shader_cache_t cache;
+    assert(gm_pm4_shader_cache_init(&cache, GM_PM4_GC_12_0_0_NAVI44,
+                                    0x100000000ull, code_heap, sizeof(code_heap),
+                                    8u, NULL) == GM_PM4_OK);
+    gm_hotpath_router_t router;
+    gm_hotpath_router_init(&router, &dev, NULL, NULL, &cache, 0u, NULL);
+
+    uint8_t key[GM_PM4_SHA256_BYTES];
+    gm_pm4_sha256("radv_serialized_kernel", 22u, key);
+    gm_pm4_fallback_reason_t reason = GM_PM4_FB_NONE;
+    assert(gm_hotpath_ingest_vk_pipeline_binary(&router, (VkPipeline)(uintptr_t)0x9001u,
+                                                key, &reason) == NULL);
+    assert(reason == GM_PM4_FB_UNCACHED_SHADER);
+    assert(atomic_load(&router.vk_bin_fallbacks) >= 1ull);
+
+    gm_hotpath_router_destroy(&router);
     gm_pm4_shader_cache_destroy(&cache);
     gm_vk_device_close(&dev);
     assert(mock_vk_assert_no_leaks(&mock));
@@ -484,6 +778,11 @@ int main(void) {
     test_kill_switches_disable_modern_paths();
     test_pm4_compute_and_pipeline_binary_ingestion();
     test_pm4_ws2d_modes_and_kgq_reemit_barrier();
+    test_cb_segment_ordering_and_ib_ring();
+    test_shader_object_mandatory_procs_and_unbind();
+    test_desc_buffer_exhaustion_blocks_unbound_draw();
+    test_unified_layout_raw_memory_barrier();
+    test_memoryless_sampled_rejection_and_non_elf_binary();
     printf("PASS test-core-hotpath-wiring\n");
     return 0;
 }
