@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Unit tests for tools/build/sync-version.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+import plistlib
+import re
+import tempfile
+import unittest
+
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+SYNC_SCRIPT = REPO_ROOT / "tools/build/sync-version.py"
+
+
+def load_module():
+    spec = importlib.util.spec_from_file_location("sync_version", SYNC_SCRIPT)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+sv = load_module()
+
+
+def make_fixture_repo(root: Path, ver_data: dict, mesa_sha: str = "a" * 40) -> None:
+    (root / "VERSION.json").write_text(json.dumps(ver_data, indent=2), encoding="utf-8")
+    deps = root / "deps"
+    deps.mkdir(parents=True, exist_ok=True)
+    (deps / "deps.lock").write_text(
+        "\n".join(
+            [
+                "SCHEMA=garnet-deps-lock-v1",
+                f"MESA_COMMIT={mesa_sha}",
+                f"M2V_COMMIT={'b' * 40}",
+                f"VULKAN_LOADER_COMMIT={'c' * 40}",
+                f"GLFW_COMMIT={'d' * 40}",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # Create minimal ABI headers matching ver_data["abi"]
+    abi = ver_data["abi"]
+    maj, minor = abi["native_grnt"].split(".")
+    (root / "src/garnet/src").mkdir(parents=True, exist_ok=True)
+    (root / "src/garnet/src/GarnetNativeABI.h").write_text(
+        f"#define GARNET_NATIVE_ABI_VERSION {maj}u\n#define GARNET_NATIVE_ABI_MINOR {minor}u\n",
+        encoding="utf-8",
+    )
+    (root / "src/garnet/src/GarnetMetalOps.h").write_text(
+        f"#define GARNET_METAL_ABI {abi['metal_ops']}u\n", encoding="utf-8"
+    )
+    (root / "src/garnet/src/GarnetDisplayOps.h").write_text(
+        f"#define GARNET_DISP_ABI {abi['display_ops']}u\n", encoding="utf-8"
+    )
+    (root / "src/garnet-metal").mkdir(parents=True, exist_ok=True)
+    (root / "src/garnet-metal/garnet_xlate_v4.h").write_text(
+        f"#define RDNA4X_V4_ABI_VERSION {abi['xlate_v4']}u\n", encoding="utf-8"
+    )
+    (root / "sdk/include").mkdir(parents=True, exist_ok=True)
+    (root / "sdk/include/garnet_plugin_v1.h").write_text(
+        f"#define GARNET_PLUGIN_ABI_V1 {abi['fx_plugin']}u\n", encoding="utf-8"
+    )
+    for rel, _ in sv.BUNDLE_PLISTS:
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        plist_data = {
+            "CFBundleIdentifier": "org.garnet.test",
+            "CFBundleShortVersionString": "0.2.0",
+            "CFBundleVersion": "0.2.0",
+        }
+        p.write_bytes(plistlib.dumps(plist_data))
+
+
+BASE_VER = {
+    "schema": "garnet-version-v1",
+    "semver": {"major": 0, "minor": 3, "patch": 0},
+    "channel": "cutting-edge",
+    "prerelease": "alpha.0",
+    "bundle_build": 30000,
+    "abi": {
+        "native_grnt": "2.0",
+        "metal_ops": 6,
+        "display_ops": 3,
+        "xlate_v4": 4,
+        "fx_plugin": 1,
+    },
+    "min_darwin_kernel": "24.0.0",
+    "max_darwin_kernel": "25.99.99",
+}
+
+
+class SyncVersionTests(unittest.TestCase):
+    def test_real_repo_check_passes(self) -> None:
+        rc = sv.main(["--repo-root", str(REPO_ROOT), "--check"])
+        self.assertEqual(rc, 0)
+
+    def test_apple_kext_version_compliance(self) -> None:
+        stable = {**BASE_VER, "channel": "stable", "prerelease": ""}
+        self.assertEqual(sv.format_apple_kext_version(stable), "0.3.0")
+
+        rc1 = {**BASE_VER, "channel": "rc", "prerelease": "rc.2"}
+        self.assertEqual(sv.format_apple_kext_version(rc1), "0.3.0b2")
+
+        alpha1 = {**BASE_VER, "channel": "cutting-edge", "prerelease": "alpha.1"}
+        self.assertEqual(sv.format_apple_kext_version(alpha1), "0.3.0a1")
+
+        alpha0 = {**BASE_VER, "channel": "cutting-edge", "prerelease": "alpha.0", "bundle_build": 30000}
+        kext_v = sv.format_apple_kext_version(alpha0)
+        self.assertRegex(kext_v, sv.APPLE_KEXT_VERS_RE)
+        self.assertNotIn("-", kext_v)
+
+        ce_disp = sv.format_display_version(alpha0, ce_stamp="20261215", git_sha_short="9d7b23a")
+        self.assertEqual(ce_disp, "0.3.0-ce.20261215.9d7b23a")
+
+    def test_deterministic_build_uuid_and_sensitivity(self) -> None:
+        sha1 = "1" * 40
+        sha2 = "2" * 40
+        deps1 = b"SCHEMA=garnet-deps-lock-v1\nMESA_COMMIT=" + b"a" * 40 + b"\n"
+        deps2 = b"SCHEMA=garnet-deps-lock-v1\nMESA_COMMIT=" + b"f" * 40 + b"\n"
+
+        u1, b1 = sv.derive_build_uuid(BASE_VER, deps1, sha1)
+        u1_again, b1_again = sv.derive_build_uuid(BASE_VER, deps1, sha1)
+        self.assertEqual(u1, u1_again)
+        self.assertEqual(b1, b1_again)
+        self.assertEqual(len(b1), 16)
+        self.assertRegex(
+            u1,
+            r"^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+        )
+
+        u_diff_sha, _ = sv.derive_build_uuid(BASE_VER, deps1, sha2)
+        u_diff_deps, _ = sv.derive_build_uuid(BASE_VER, deps2, sha1)
+        u_diff_ver, _ = sv.derive_build_uuid({**BASE_VER, "bundle_build": 30001}, deps1, sha1)
+        self.assertEqual(len({u1, u_diff_sha, u_diff_deps, u_diff_ver}), 4)
+
+    def test_generate_sync_plists_and_strict_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            make_fixture_repo(root, BASE_VER)
+            sha = "9" * 40
+
+            # Pre-sync strict check must fail on 0.2.0 fixtures.
+            self.assertEqual(
+                sv.main(["--repo-root", str(root), "--git-sha", sha, "--check", "--strict-bundles"]),
+                1,
+            )
+
+            out_h = root / "out/garnet_version_generated.h"
+            out_s = root / "out/GarnetVersionGenerated.swift"
+            rc = sv.main(
+                [
+                    "--repo-root",
+                    str(root),
+                    "--git-sha",
+                    sha,
+                    "--generate",
+                    "--sync-plists",
+                    "--out-header",
+                    str(out_h),
+                    "--out-swift",
+                    str(out_s),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(out_h.is_file())
+            self.assertTrue(out_s.is_file())
+            hdr_text = out_h.read_text(encoding="utf-8")
+            self.assertIn('#define GARNET_DISPLAY_VERSION_STR "0.3.0-alpha.0"', hdr_text)
+            self.assertIn("#define GARNET_BUILD_UUID_BYTES", hdr_text)
+            self.assertIn('public static let channel: String = "cutting-edge"', out_s.read_text(encoding="utf-8"))
+
+            # Post-sync strict check must pass.
+            self.assertEqual(
+                sv.main(["--repo-root", str(root), "--git-sha", sha, "--check", "--strict-bundles"]),
+                0,
+            )
+
+    def test_abi_drift_and_tag_mismatch_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            make_fixture_repo(root, BASE_VER)
+            sha = "e" * 40
+
+            # Stable tag rejected when channel is cutting-edge.
+            self.assertEqual(
+                sv.main(["--repo-root", str(root), "--git-sha", sha, "--check", "--expect-tag", "v0.3.0"]),
+                1,
+            )
+
+            # Mutate MetalOps ABI header -> must fail closed.
+            (root / "src/garnet/src/GarnetMetalOps.h").write_text("#define GARNET_METAL_ABI 99u\n", encoding="utf-8")
+            self.assertEqual(sv.main(["--repo-root", str(root), "--git-sha", sha, "--check"]), 1)
+
+            # Fix ABI header and switch to stable -> expect-tag v0.3.0 passes, v0.3.1 fails.
+            stable = {**BASE_VER, "channel": "stable", "prerelease": ""}
+            make_fixture_repo(root, stable)
+            self.assertEqual(
+                sv.main(["--repo-root", str(root), "--git-sha", sha, "--check", "--expect-tag", "v0.3.0"]),
+                0,
+            )
+            self.assertEqual(
+                sv.main(["--repo-root", str(root), "--git-sha", sha, "--check", "--expect-tag", "v0.3.1"]),
+                1,
+            )
+
+    def test_invalid_schemas_rejected(self) -> None:
+        bad_cases = [
+            {**BASE_VER, "schema": "wrong"},
+            {**BASE_VER, "channel": "stable", "prerelease": "alpha.1"},
+            {**BASE_VER, "channel": "cutting-edge", "prerelease": ""},
+            {**BASE_VER, "min_darwin_kernel": "26.0.0", "max_darwin_kernel": "25.0.0"},
+            {**BASE_VER, "bundle_build": 0},
+            {**BASE_VER, "semver": {"major": True, "minor": 3, "patch": 0}},
+        ]
+        for bad in bad_cases:
+            with self.assertRaises(sv.VersionError):
+                sv.validate_version_data(bad)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

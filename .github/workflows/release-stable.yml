@@ -1,0 +1,232 @@
+name: Release Stable
+
+on:
+  push:
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+      - "!v*-*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Stable SemVer tag on main (e.g. v0.3.0)"
+        type: string
+        required: true
+      hardware_signoff_ref:
+        description: "Hardware verification PR/issue reference"
+        type: string
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-stable-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  verify-release-gate:
+    name: Verify Stable Tag, Version SSOT & Changelog
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      build_uuid: ${{ steps.resolve.outputs.build_uuid }}
+      target_sha: ${{ steps.resolve.outputs.target_sha }}
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and validate stable SemVer tag on main
+        id: resolve
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+
+          if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "FAIL: tag must be stable SemVer vX.Y.Z without prerelease suffix, got: $TAG" >&2
+            exit 1
+          fi
+
+          git checkout --detach "$TAG"
+          TARGET_SHA="$(git rev-parse HEAD)"
+
+          # Require the tagged commit to be part of origin/main.
+          git fetch origin main --depth=200 || true
+          if git rev-parse --verify origin/main >/dev/null 2>&1; then
+            if ! git merge-base --is-ancestor "$TARGET_SHA" origin/main; then
+              echo "FAIL: tag $TAG ($TARGET_SHA) is not an ancestor of origin/main" >&2
+              exit 1
+            fi
+          fi
+
+          python3 tools/build/sync-version.py \
+            --check \
+            --expect-channel stable \
+            --expect-tag "$TAG" \
+            --print-json > "$RUNNER_TEMP/build-identity.json"
+
+          python3 tools/ci/check-all.py --ci-fast
+
+          eval "$(python3 - "$RUNNER_TEMP/build-identity.json" <<'PY'
+          import json, shlex, sys
+          d = json.load(open(sys.argv[1], encoding="utf-8"))
+          print(f"SEMVER={shlex.quote(d['semver_str'])}")
+          print(f"BUILD_UUID={shlex.quote(d['build_uuid'])}")
+          PY
+          )"
+
+          # Verify CHANGELOG.md has an explicit section for this version.
+          if ! grep -Eq "^## \[${SEMVER}\]" CHANGELOG.md; then
+            echo "FAIL: CHANGELOG.md is missing a '## [${SEMVER}]' release section" >&2
+            exit 1
+          fi
+
+          # Verify mandatory license files for MIT + LGPL-3.0 Section 4 compliance.
+          for req in LICENSE third-party/THIRD-PARTY-LICENSES.txt third-party/LICENSE-LGPL-3.0 third-party/LICENSE-GPL-3.0; do
+            test -s "$req" || { echo "FAIL: missing or empty required license file: $req" >&2; exit 1; }
+          done
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${SEMVER}" >> "$GITHUB_OUTPUT"
+          echo "build_uuid=${BUILD_UUID}" >> "$GITHUB_OUTPUT"
+          echo "target_sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate structured release notes and provenance bundle
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.resolve.outputs.tag }}"
+          VER="${{ steps.resolve.outputs.version }}"
+          UUID="${{ steps.resolve.outputs.build_uuid }}"
+          SIGN_REF="${{ inputs.hardware_signoff_ref }}"
+
+          python3 - "$VER" "$RUNNER_TEMP/changelog-section.md" <<'PY'
+          import re, sys
+          ver, out_path = sys.argv[1], sys.argv[2]
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          pat = re.compile(rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", re.M | re.S)
+          m = pat.search(text)
+          if not m or not m.group(1).strip():
+              raise SystemExit(f"CHANGELOG.md section for {ver} is empty")
+          open(out_path, "w", encoding="utf-8").write(m.group(1).strip() + "\n")
+          PY
+
+          mkdir -p "$RUNNER_TEMP/release-meta"
+          cp "$RUNNER_TEMP/build-identity.json" "$RUNNER_TEMP/release-meta/BUILD-IDENTITY.json"
+          cp deps/deps.lock "$RUNNER_TEMP/release-meta/deps.lock"
+          {
+            echo "## Garnet ${TAG} (Stable)"
+            echo ""
+            if [ -n "$SIGN_REF" ]; then
+              echo "- **Hardware sign-off reference**: ${SIGN_REF}"
+            fi
+            echo "- **Channel**: \`stable\`"
+            echo "- **Commit**: \`${{ steps.resolve.outputs.target_sha }}\`"
+            echo "- **Build UUID**: \`${UUID}\`"
+            echo "- **Signing trust model**: Official release binaries are signed offline on a controlled macOS signing host (official CA private keys are never stored in GitHub Secrets)."
+            echo ""
+            echo "### Release Notes"
+            echo ""
+            cat "$RUNNER_TEMP/changelog-section.md"
+            echo ""
+            echo "### Pinned Upstream Revisions (\`deps/deps.lock\`)"
+            echo ""
+            echo '```ini'
+            cat deps/deps.lock
+            echo '```'
+            echo ""
+            echo "### Verification"
+            echo ""
+            echo '```sh'
+            echo "shasum -a 256 -c Garnet-${VER}-RDNA4-macOS26.dmg.sha256"
+            echo '```'
+          } > "$RUNNER_TEMP/release-meta/RELEASE-NOTES.md"
+
+      - name: Upload verified release metadata artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stable-release-meta-${{ steps.resolve.outputs.tag }}
+          path: ${{ runner.temp }}/release-meta
+          retention-days: 30
+
+  publish-stable-release:
+    name: Approve & Publish Stable Release
+    needs: verify-release-gate
+    environment: production-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download verified release metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: stable-release-meta-${{ needs.verify-release-gate.outputs.tag }}
+          path: ${{ runner.temp }}/release-meta
+
+      - name: Verify offline CA-signed artifacts and publish immutable GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.verify-release-gate.outputs.tag }}"
+          VER="${{ needs.verify-release-gate.outputs.version }}"
+          META="$RUNNER_TEMP/release-meta"
+          NOTES="$META/RELEASE-NOTES.md"
+
+          # Ensure a draft release exists for offline CA-signed asset handoff.
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              "$META/BUILD-IDENTITY.json" \
+              "$META/deps.lock" \
+              --target "${{ needs.verify-release-gate.outputs.target_sha }}" \
+              --title "Garnet ${TAG}" \
+              --notes-file "$NOTES" \
+              --draft
+            echo "Created draft release ${TAG}."
+            echo "Next step: upload offline CA-signed .dmg, .zip, .sha256, and MANIFEST.txt from the controlled macOS signing host, then re-run this workflow via workflow_dispatch to verify checksums and publish."
+            exit 0
+          fi
+
+          # Download attached offline CA-signed artifacts and verify every checksum and manifest field.
+          DL="$RUNNER_TEMP/signed-assets"
+          mkdir -p "$DL"
+          gh release download "$TAG" --dir "$DL"
+
+          # Require at least one .dmg + .dmg.sha256 pair and MANIFEST.txt from the offline signing host.
+          shopt -s nullglob
+          sha_files=("$DL"/*.sha256)
+          dmg_files=("$DL"/*.dmg)
+          if [ "${#dmg_files[@]}" -eq 0 ] || [ "${#sha_files[@]}" -eq 0 ] || [ ! -f "$DL/MANIFEST.txt" ]; then
+            echo "FAIL: draft release ${TAG} is missing offline CA-signed .dmg, .sha256, or MANIFEST.txt artifacts." >&2
+            echo "Upload verified artifacts from the controlled macOS signing host before publishing." >&2
+            exit 1
+          fi
+
+          (
+            cd "$DL"
+            for sf in *.sha256; do
+              echo "==> Verifying $sf"
+              sha256sum -c "$sf"
+            done
+          )
+
+          MANIFEST_VER="$(awk -F= '$1=="GARNET_VERSION"{print $2; exit}' "$DL/MANIFEST.txt")"
+          if [ "$MANIFEST_VER" != "$VER" ]; then
+            echo "FAIL: MANIFEST.txt GARNET_VERSION (${MANIFEST_VER}) != tag version (${VER})" >&2
+            exit 1
+          fi
+
+          # Upload provenance files alongside verified signed assets and publish immutable Latest Release.
+          gh release upload "$TAG" "$META/BUILD-IDENTITY.json" "$META/deps.lock" --clobber
+          gh release edit "$TAG" \
+            --title "Garnet ${TAG}" \
+            --notes-file "$NOTES" \
+            --draft=false \
+            --prerelease=false \
+            --latest
+          echo "Published verified immutable stable release ${TAG}."

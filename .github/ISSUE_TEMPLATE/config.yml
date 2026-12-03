@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Troubleshooting and Installation Guide
+    url: https://github.com/InSnh-Gd/Garnet/blob/main/README.md#troubleshooting-uninstall-and-recovery
+    about: Check installation prerequisites, boot watchdog recovery, and GarnetRecover.efi steps before opening an issue.
+  - name: Security Vulnerability Reporting
+    url: https://github.com/InSnh-Gd/Garnet/blob/main/SECURITY.md
+    about: Do not disclose kernel memory-safety or signing-chain vulnerabilities in public issues.
+  - name: Contributing Guide
+    url: https://github.com/InSnh-Gd/Garnet/blob/main/CONTRIBUTING.md
+    about: Branch routing (`cutting-edge` vs `main`), local build instructions, and PR checklist.

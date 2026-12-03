@@ -1,0 +1,215 @@
+name: Release Cutting Edge
+
+on:
+  schedule:
+    # Weekly rolling snapshot on Sunday at 03:00 UTC.
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish or update GitHub Pre-release"
+        type: boolean
+        default: true
+      ce_stamp:
+        description: "Optional YYYYMMDD date stamp override (defaults to UTC today)"
+        type: string
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-cutting-edge
+  cancel-in-progress: false
+
+env:
+  MAC_KERNEL_SDK_REV: 05094e5e88cec7caedbfb35e8449ed0db94bf95b
+  VULKAN_HEADERS_TAG: v1.4.328
+
+jobs:
+  build-and-publish-ce:
+    name: Build & Publish Cutting Edge Pre-release
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout cutting-edge branch
+        uses: actions/checkout@v4
+        with:
+          ref: cutting-edge
+          fetch-depth: 0
+
+      - name: Validate cutting-edge channel, version SSOT, and hygiene
+        id: meta
+        run: |
+          set -euo pipefail
+          TARGET_SHA="$(git rev-parse HEAD)"
+          STAMP="${{ inputs.ce_stamp }}"
+          if [ -z "$STAMP" ]; then
+            STAMP="$(date -u +%Y%m%d)"
+          fi
+          python3 tools/ci/check-all.py --ci-fast
+          python3 tools/build/sync-version.py \
+            --check \
+            --expect-channel cutting-edge \
+            --ce-stamp "$STAMP" \
+            --print-json > "$RUNNER_TEMP/build-identity.json"
+
+          eval "$(python3 - "$RUNNER_TEMP/build-identity.json" <<'PY'
+          import json, shlex, sys
+          d = json.load(open(sys.argv[1], encoding="utf-8"))
+          print(f"DISPLAY_VER={shlex.quote(d['display_version'])}")
+          print(f"BUILD_UUID={shlex.quote(d['build_uuid'])}")
+          print(f"GIT_SHA_SHORT={shlex.quote(d['git_sha_short'])}")
+          print(f"KEXT_VER={shlex.quote(d['apple_kext_version'])}")
+          PY
+          )"
+          TAG="v${DISPLAY_VER}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "target_sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
+          echo "display_version=${DISPLAY_VER}" >> "$GITHUB_OUTPUT"
+          echo "build_uuid=${BUILD_UUID}" >> "$GITHUB_OUTPUT"
+          echo "git_sha_short=${GIT_SHA_SHORT}" >> "$GITHUB_OUTPUT"
+          echo "kext_version=${KEXT_VER}" >> "$GITHUB_OUTPUT"
+          echo "ce_stamp=${STAMP}" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch pinned MacKernelSDK and Vulkan Headers
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/MacKernelSDK"
+          git -C "$RUNNER_TEMP/MacKernelSDK" remote add origin https://github.com/acidanthera/MacKernelSDK.git
+          git -C "$RUNNER_TEMP/MacKernelSDK" fetch --depth 1 origin "$MAC_KERNEL_SDK_REV"
+          git -C "$RUNNER_TEMP/MacKernelSDK" checkout --detach FETCH_HEAD
+          git clone --depth 1 --branch "$VULKAN_HEADERS_TAG" \
+            https://github.com/KhronosGroup/Vulkan-Headers.git \
+            "$RUNNER_TEMP/Vulkan-Headers"
+
+      - name: Build rolling x86_64 preview components
+        run: |
+          set -euo pipefail
+          MKSDK="$RUNNER_TEMP/MacKernelSDK"
+          STAGE="$RUNNER_TEMP/ce-stage/Garnet-${{ steps.meta.outputs.display_version }}"
+          mkdir -p "$STAGE/components" "$STAGE/licenses"
+
+          # Generate version header and Swift metadata snapshot for bundle provenance.
+          python3 tools/build/sync-version.py \
+            --generate \
+            --ce-stamp "${{ steps.meta.outputs.ce_stamp }}" \
+            --out-header "$STAGE/garnet_version_generated.h" \
+            --out-swift "$STAGE/GarnetVersionGenerated.swift"
+
+          # Run Swift tests and build x86_64 Garnet.app + garnetctl.
+          swift run --package-path src/garnet-app GarnetCoreTests
+          make -C src/garnet-app BUILD="$RUNNER_TEMP/garnet-app" all
+          cp -R "$RUNNER_TEMP/garnet-app/Garnet.app" "$STAGE/components/Garnet.app"
+          cp "$RUNNER_TEMP/garnet-app/garnetctl" "$STAGE/components/garnetctl"
+
+          # Build x86_64 GarnetPCIBarCompat.kext and BootKC late-bind GarnetAccel.kext.
+          make -C src/garnet-pci-compat MKSDK="$MKSDK" BUILD="$RUNNER_TEMP/pci-kext" SIGN=1 all
+          cp -R "$RUNNER_TEMP/pci-kext/GarnetPCIBarCompat.kext" "$STAGE/components/"
+
+          make -C src/garnet-accel MKSDK="$MKSDK" GARNET_BOOTKC_LATEBIND=1 BUILD="$RUNNER_TEMP/accel-lb" SIGN=1 all
+          cp -R "$RUNNER_TEMP/accel-lb/GarnetAccel.kext" "$STAGE/components/"
+
+          # Build x86_64 GarnetMetal.bundle, GarnetDisplayAudio.driver, and libgarnetopencl.dylib.
+          RDNA4_VK_INC="$RUNNER_TEMP/Vulkan-Headers/include" \
+          GARNET_METAL_OUT="$RUNNER_TEMP/garnet-metal" \
+          SIGN=1 \
+            bash src/garnet-metal/build.sh
+          cp -R "$RUNNER_TEMP/garnet-metal/GarnetMetal.bundle" "$STAGE/components/"
+
+          make -C src/garnet-display-audio BUILD="$RUNNER_TEMP/audio" bundle
+          cp -R "$RUNNER_TEMP/audio/GarnetDisplayAudio.driver" "$STAGE/components/"
+
+          make -C src/garnet-opencl BUILD="$RUNNER_TEMP/opencl" VK_INCLUDE="$RUNNER_TEMP/Vulkan-Headers/include" SIGN_ID="-" lib
+          cp "$RUNNER_TEMP/opencl/libgarnetopencl.dylib" "$RUNNER_TEMP/opencl/garnet.icd" "$STAGE/components/"
+
+          # Copy provenance and license files.
+          cp VERSION.json deps/deps.lock "$RUNNER_TEMP/build-identity.json" "$STAGE/"
+          cp LICENSE third-party/THIRD-PARTY-LICENSES.txt third-party/LICENSE-LGPL-3.0 third-party/LICENSE-GPL-3.0 "$STAGE/licenses/"
+
+          cat > "$STAGE/MANIFEST.txt" <<EOF
+          FORMAT=garnet-ce-preview-v1
+          GARNET_VERSION=${{ steps.meta.outputs.display_version }}
+          GARNET_CHANNEL=cutting-edge
+          GARNET_KEXT_VERSION=${{ steps.meta.outputs.kext_version }}
+          GARNET_BUILD_UUID=${{ steps.meta.outputs.build_uuid }}
+          REPOSITORY_HEAD=${{ steps.meta.outputs.target_sha }}
+          BUILD_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          SIGNING_MODE=ad-hoc-ci-preview
+          NOTE=Hosted runner preview bundle (excludes proprietary AMD microcode and host-specific macOS 26 KC layout dumps).
+          EOF
+
+          # Generate and verify SHA256SUMS over every file in the staged bundle.
+          (
+            cd "$STAGE"
+            find . -type f ! -name 'SHA256SUMS' | LC_ALL=C sort | sed 's|^\./||' | xargs shasum -a 256 > SHA256SUMS
+            shasum -a 256 -c SHA256SUMS
+          )
+
+          DIST="$RUNNER_TEMP/dist"
+          mkdir -p "$DIST"
+          ARCHIVE="Garnet-${{ steps.meta.outputs.display_version }}-x86_64-ce-preview.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$DIST/$ARCHIVE" -C "$RUNNER_TEMP/ce-stage" "Garnet-${{ steps.meta.outputs.display_version }}"
+          cp "$STAGE/SHA256SUMS" "$DIST/SHA256SUMS"
+          cp "$STAGE/MANIFEST.txt" "$DIST/MANIFEST.txt"
+          (
+            cd "$DIST"
+            shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256"
+            shasum -a 256 -c "${ARCHIVE}.sha256"
+          )
+
+      - name: Upload cutting-edge preview artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: garnet-ce-${{ steps.meta.outputs.display_version }}
+          path: ${{ runner.temp }}/dist
+          retention-days: 14
+
+      - name: Publish or update GitHub Pre-release
+        if: ${{ github.event_name == 'schedule' || inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          DISP="${{ steps.meta.outputs.display_version }}"
+          UUID="${{ steps.meta.outputs.build_uuid }}"
+          DIST="$RUNNER_TEMP/dist"
+          NOTES="$RUNNER_TEMP/ce-release-notes.md"
+
+          cat > "$NOTES" <<EOF
+          > [!WARNING]
+          > **Cutting Edge Rolling Pre-release — NOT FOR PRODUCTION MACHINES.**
+          > This automated snapshot from \`cutting-edge\` is **ad-hoc signed** and has **not** completed bare-metal GPU sign-off.
+          > Before testing any preview build, keep a working USB recovery drive, an untouched OpenCore \`config.plist\` backup, and **\`GarnetRecover.efi\`** installed in your OpenCore boot picker.
+
+          ## Build Identity
+
+          - **Version**: \`${DISP}\`
+          - **Channel**: \`cutting-edge\`
+          - **Commit**: \`${{ steps.meta.outputs.target_sha }}\`
+          - **Build UUID**: \`${UUID}\`
+          - **Apple Kext Version**: \`${{ steps.meta.outputs.kext_version }}\`
+
+          ## Scope of Hosted CI Preview Bundle
+
+          This archive contains hosted-runner \`x86_64\` builds of \`Garnet.app\`, \`garnetctl\`, \`GarnetPCIBarCompat.kext\`, BootKC late-bind \`GarnetAccel.kext\`, \`GarnetMetal.bundle\`, \`GarnetDisplayAudio.driver\`, and \`libgarnetopencl.dylib\`, along with \`MANIFEST.txt\`, \`SHA256SUMS\`, and LGPL-3.0 / MIT license notices.
+          Proprietary AMD GPU microcode (\`linux-firmware\`), host-extracted macOS 26 kernel layout variants, and official offline \`AMFIAnchor\` CA signatures are never produced on hosted CI runners.
+
+          ## Pinned Upstream Dependencies (\`deps/deps.lock\`)
+
+          \`\`\`ini
+          $(cat deps/deps.lock)
+          \`\`\`
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --prerelease --notes-file "$NOTES"
+            gh release upload "$TAG" "$DIST"/* --clobber
+          else
+            gh release create "$TAG" "$DIST"/* \
+              --target "${{ steps.meta.outputs.target_sha }}" \
+              --title "Garnet ${DISP} (Cutting Edge)" \
+              --notes-file "$NOTES" \
+              --prerelease
+          fi

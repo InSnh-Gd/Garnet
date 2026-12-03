@@ -1,0 +1,140 @@
+name: macOS CI
+
+on:
+  push:
+    branches:
+      - main
+      - cutting-edge
+      - "release/*"
+      - "hotfix/*"
+  pull_request:
+    branches:
+      - main
+      - cutting-edge
+      - "release/*"
+      - "hotfix/*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  MAC_KERNEL_SDK_REV: 05094e5e88cec7caedbfb35e8449ed0db94bf95b
+  VULKAN_HEADERS_TAG: v1.4.328
+
+jobs:
+  cross-build-and-gates:
+    name: Cross-Build & Binary Gates
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run version SSOT, public hygiene, and objc_direct gates
+        run: |
+          python3 tools/ci/check-all.py --ci-fast
+          make -C src/garnet check-version
+
+      - name: Run GarnetCoreTests and cross-build x86_64 Garnet.app + garnetctl
+        run: |
+          swift run --package-path src/garnet-app GarnetCoreTests
+          make -C src/garnet-app BUILD="$RUNNER_TEMP/garnet-app" all
+          lipo -archs "$RUNNER_TEMP/garnet-app/garnetctl" | grep -qx 'x86_64'
+          lipo -archs "$RUNNER_TEMP/garnet-app/Garnet.app/Contents/MacOS/Garnet" | grep -qx 'x86_64'
+          codesign --verify --deep --strict "$RUNNER_TEMP/garnet-app/Garnet.app"
+
+      - name: Cache and fetch pinned MacKernelSDK
+        id: mksdk-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/MacKernelSDK
+          key: mackernelsdk-${{ env.MAC_KERNEL_SDK_REV }}
+
+      - name: Checkout pinned MacKernelSDK on cache miss
+        if: steps.mksdk-cache.outputs.cache-hit != 'true'
+        run: |
+          git init "$RUNNER_TEMP/MacKernelSDK"
+          git -C "$RUNNER_TEMP/MacKernelSDK" remote add origin https://github.com/acidanthera/MacKernelSDK.git
+          git -C "$RUNNER_TEMP/MacKernelSDK" fetch --depth 1 origin "$MAC_KERNEL_SDK_REV"
+          git -C "$RUNNER_TEMP/MacKernelSDK" checkout --detach FETCH_HEAD
+
+      - name: Cross-build x86_64 kexts and verify FP/SIMD, stack, and symbol gates
+        run: |
+          set -euo pipefail
+          MKSDK="$RUNNER_TEMP/MacKernelSDK"
+          OBJDUMP="$(xcrun -f objdump)"
+          NM="$(xcrun -f nm)"
+
+          # 1. GarnetPCIBarCompat.kext
+          make -C src/garnet-pci-compat MKSDK="$MKSDK" BUILD="$RUNNER_TEMP/pci-kext" SIGN=0 all
+          pci_bin="$RUNNER_TEMP/pci-kext/GarnetPCIBarCompat.kext/Contents/MacOS/GarnetPCIBarCompat"
+          test "$(python3 tools/dcn41/fpu_count.py "$OBJDUMP" "$pci_bin")" = "0"
+          ! "$NM" -u -arch x86_64 "$pci_bin" | grep -q 'IODTNVRAM.*sync'
+
+          # 2. GarnetAccel.kext (BootKC late-bind mode; requires no host KC layout dump)
+          make -C src/garnet-accel MKSDK="$MKSDK" GARNET_BOOTKC_LATEBIND=1 BUILD="$RUNNER_TEMP/accel-latebind" SIGN=0 all
+          accel_bin="$RUNNER_TEMP/accel-latebind/GarnetAccel.kext/Contents/MacOS/GarnetAccel"
+          test "$(python3 tools/dcn41/fpu_count.py "$OBJDUMP" "$accel_bin")" = "0"
+          ! "$NM" -u -arch x86_64 "$accel_bin" | grep -q 'IODTNVRAM.*sync'
+
+          # 3. Garnet.kext (GARNET_EMBED_FW=0 compilation + binary hygiene gates in AuxKC and BootKC modes)
+          # Synthetic placeholder files satisfy gen-fw-manifest.py during CI-only compilation checks; never shipped.
+          CI_FW="$RUNNER_TEMP/ci-fw-stubs"
+          mkdir -p "$CI_FW"
+          for name in \
+            psp_14_0_3_sos psp_14_0_3_ta gc_12_0_1_imu gc_12_0_1_pfp gc_12_0_1_me \
+            gc_12_0_1_mec gc_12_0_1_uni_mes gc_12_0_1_rlc smu_14_0_3 sdma_7_0_1 \
+            psp_14_0_2_sos psp_14_0_2_ta gc_12_0_0_imu gc_12_0_0_pfp gc_12_0_0_me \
+            gc_12_0_0_mec gc_12_0_0_uni_mes gc_12_0_0_rlc smu_14_0_2 sdma_7_0_0 \
+            dcn_4_0_1_dmcub vcn_5_0_0; do
+            printf 'CI_STUB_%s\n' "$name" > "$CI_FW/${name}.bin"
+          done
+
+          for mode in 0 1; do
+            bdir="$RUNNER_TEMP/garnet-kext-lb${mode}"
+            make -C src/garnet \
+              MKSDK="$MKSDK" \
+              FW_DIR="$CI_FW" \
+              CHIPS="navi48 navi44" \
+              GARNET_EMBED_FW=0 \
+              GARNET_BOOTKC_LATEBIND="$mode" \
+              BUILD="$bdir" \
+              SIGN=0 \
+              all check-kernel-fp check-dml21-kernel
+            ! "$NM" -u -arch x86_64 "$bdir/Garnet.kext/Contents/MacOS/Garnet" | grep -q 'IODTNVRAM.*sync'
+          done
+
+      - name: Cache and fetch pinned Khronos Vulkan Headers
+        id: vk-headers-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/Vulkan-Headers
+          key: vulkan-headers-${{ env.VULKAN_HEADERS_TAG }}
+
+      - name: Checkout Vulkan Headers on cache miss
+        if: steps.vk-headers-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$VULKAN_HEADERS_TAG" \
+            https://github.com/KhronosGroup/Vulkan-Headers.git \
+            "$RUNNER_TEMP/Vulkan-Headers"
+
+      - name: Compile GarnetMetal.bundle (x86_64 ObjC + C11 core sanity)
+        run: |
+          GARNET_DRY_RUN=1 RDNA4_VK_INC="$RUNNER_TEMP/Vulkan-Headers/include" \
+            bash src/garnet-metal/build.sh
+          RDNA4_VK_INC="$RUNNER_TEMP/Vulkan-Headers/include" \
+          GARNET_METAL_OUT="$RUNNER_TEMP/garnet-metal" \
+          SIGN=0 \
+            bash src/garnet-metal/build.sh
+          lipo -archs "$RUNNER_TEMP/garnet-metal/GarnetMetal.bundle/Contents/MacOS/GarnetMetal" | grep -qx 'x86_64'
+
+      - name: Build macOS userspace audio, OpenCL, and GL checks
+        run: |
+          make -C src/garnet-display-audio BUILD="$RUNNER_TEMP/display-audio" host-test bundle
+          make -C src/garnet-opencl BUILD="$RUNNER_TEMP/opencl" VK_INCLUDE="$RUNNER_TEMP/Vulkan-Headers/include" SIGN_ID="-" lib
+          make -C src/garnet-gl BUILD_DIR="$RUNNER_TEMP/gl" test

@@ -1,0 +1,20 @@
+{
+  "schema": "garnet-version-v1",
+  "semver": {
+    "major": 0,
+    "minor": 3,
+    "patch": 0
+  },
+  "channel": "cutting-edge",
+  "prerelease": "alpha.0",
+  "bundle_build": 30000,
+  "abi": {
+    "native_grnt": "2.0",
+    "metal_ops": 6,
+    "display_ops": 3,
+    "xlate_v4": 4,
+    "fx_plugin": 1
+  },
+  "min_darwin_kernel": "24.0.0",
+  "max_darwin_kernel": "25.99.99"
+}

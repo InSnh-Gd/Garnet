@@ -1,0 +1,36 @@
+# Garnet code ownership rules
+# Maintainer review is required for ABI boundaries, kernel modules, signing tooling, and CI/CD.
+
+* @InSnh-Gd
+
+# Core version SSOT and dependency lock
+/VERSION.json @InSnh-Gd
+/deps/ @InSnh-Gd
+
+# GitHub governance, workflows, and security policy
+/.github/ @InSnh-Gd
+/SECURITY.md @InSnh-Gd
+/CONTRIBUTING.md @InSnh-Gd
+/CHANGELOG.md @InSnh-Gd
+
+# Kernel extensions and shared ABI headers
+/src/garnet/ @InSnh-Gd
+/src/garnet-accel/ @InSnh-Gd
+/src/garnet-pci-compat/ @InSnh-Gd
+/src/garnet-recover-efi/ @InSnh-Gd
+/sdk/ @InSnh-Gd
+
+# Userspace graphics, video, audio, and compute stacks
+/src/garnet-metal/ @InSnh-Gd
+/src/garnet-fx/ @InSnh-Gd
+/src/garnet-afmf/ @InSnh-Gd
+/src/garnet-gl/ @InSnh-Gd
+/src/garnet-opencl/ @InSnh-Gd
+/src/garnet-vt/ @InSnh-Gd
+/src/garnet-va-gva/ @InSnh-Gd
+/src/garnet-media-ext/ @InSnh-Gd
+/src/garnet-display-audio/ @InSnh-Gd
+
+# Installer app, CLI, and build/CI tooling
+/src/garnet-app/ @InSnh-Gd
+/tools/ @InSnh-Gd

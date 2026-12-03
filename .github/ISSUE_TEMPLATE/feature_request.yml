@@ -1,0 +1,47 @@
+name: Feature request
+description: Propose a new driver capability, macOS API integration, or application compatibility improvement.
+title: "[Feature]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Note: Apple Silicon-only Metal families (`MTLGPUFamilyApple1` through `MTLGPUFamilyApple10`), anti-cheat bypasses, and copying code from non-permissive or closed-source projects are out of scope.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component area
+      options:
+        - Kernel / Display / Power (`Garnet.kext`)
+        - Accelerator / BootKC (`GarnetAccel.kext` / `GarnetPCIBarCompat.kext`)
+        - Metal / Ray Tracing / Shaders (`GarnetMetal.bundle`)
+        - MetalFX / Upscaling / Frame Generation (`garnet-fx` / `garnet-afmf`)
+        - Video / Audio (`garnet-vt` / `garnet-media-ext` / `garnet-display-audio`)
+        - OpenGL / OpenCL / Vulkan
+        - Installer / CLI (`Garnet.app` / `garnetctl` / `GarnetRecover.efi`)
+        - CI / Build / Tooling
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: Describe the workload, macOS feature, or application need this would address.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior or technical approach
+      description: Outline expected API/CLI behavior, compatibility constraints, or relevant upstream specifications.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or workarounds considered
+      description: Optional notes on existing boot-args, env toggles, or trade-offs.
