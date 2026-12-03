@@ -399,6 +399,10 @@ inline uint64_t log_gate_step(uint64_t word, uint64_t nowSec, bool *admitOut, ui
 }
 
 // ---- Small-BAR visible-VRAM sub-cap & hi-pool preference -------------------
+constexpr bool is_full_bar_visible(uint64_t visibleVramBytes) {
+    return visibleVramBytes > (1ull << 30);
+}
+
 constexpr uint64_t appvis_cap_bytes(bool present, uint32_t valMiB) {
     if (!present || valMiB < kAppVisMinMiB || valMiB > kAppVisMaxMiB) return kAppVisDefault;
     return static_cast<uint64_t>(valMiB) << 20;

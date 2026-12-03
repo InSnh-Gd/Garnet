@@ -196,8 +196,7 @@ IOReturn bo_zero_sdma_unlocked(uint64_t mc, uint64_t bytes) {
         pkt[k++] = fenceVal;
 
         sdma_wb_write32(*gCtx->dev, sdma, kSDMAWBFenceOffset, 0u);
-        const kern_return_t wkr = sdma_ring_write(*gCtx->dev, sdma, pkt, k);
-        if (wkr != kIOReturnSuccess) return wkr;
+        if (sdma_ring_write(*gCtx->dev, sdma, pkt, k) != k) return kIOReturnNoSpace;
         const kern_return_t kr = sdma_kick_doorbell(*gCtx->dev, sdma);
         if (kr != kIOReturnSuccess) return kr;
 

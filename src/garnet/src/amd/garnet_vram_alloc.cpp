@@ -420,14 +420,18 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
         return kIOReturnSuccess;
     }
 
-    // VRAM allocation (high-VRAM preferred when p.hiOk && vram_alloc_hi inited).
+    // VRAM allocation: small-BAR prefers non-visible hiPool first to preserve BAR0;
+    // full-BAR allocates from the main visible pool first and only spills to hiPool.
+    const bool fullBar = rdna4native::g4::is_full_bar_visible(gCtx->gmc.visible_vram_size);
+    const bool hiAvail = p.hiOk && gCtx->gmc.vram_alloc_hi.is_inited();
+    const bool hiFirst = rdna4native::g4::hi_first(fullBar, p.hiOk) && hiAvail;
     VRAMAllocation a {};
     bool allocatedHi = false;
     {
         ScopedLock vp(gVramPoolLock);
         deferred_frees_drain_locked(gfx_seq_read(), kcq_seq_read());
 
-        if (p.hiOk && gCtx->gmc.vram_alloc_hi.is_inited()) {
+        if (hiFirst) {
             if (!isApp || app_budget_take(s, p.size, false)) {
                 if (gCtx->gmc.vram_alloc_hi.alloc(p.size, align, &a)) {
                     allocatedHi = true;
@@ -437,16 +441,26 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
             }
         }
         if (a.size == 0ull) {
-            if (isApp && !app_budget_take(s, p.size, true)) {
-                IOLockUnlock(s->lock);
-                return kIOReturnNoMemory;
+            if (!isApp || app_budget_take(s, p.size, true)) {
+                if (gCtx->gmc.vram_alloc.alloc(p.size, align, &a)) {
+                    allocatedHi = false;
+                } else if (isApp) {
+                    app_budget_drop(s, p.size, true);
+                }
             }
-            if (!gCtx->gmc.vram_alloc.alloc(p.size, align, &a)) {
-                if (isApp) app_budget_drop(s, p.size, true);
-                IOLockUnlock(s->lock);
-                return kIOReturnNoMemory;
+        }
+        if (a.size == 0ull && !hiFirst && hiAvail) {
+            if (!isApp || app_budget_take(s, p.size, false)) {
+                if (gCtx->gmc.vram_alloc_hi.alloc(p.size, align, &a)) {
+                    allocatedHi = true;
+                } else if (isApp) {
+                    app_budget_drop(s, p.size, false);
+                }
             }
-            allocatedHi = false;
+        }
+        if (a.size == 0ull) {
+            IOLockUnlock(s->lock);
+            return kIOReturnNoMemory;
         }
         telemetry_v2_sync_vram(gCtx);
     }

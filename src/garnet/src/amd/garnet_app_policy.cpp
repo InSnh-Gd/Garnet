@@ -131,9 +131,7 @@ uint64_t app_vram_cap_bytes() {
 uint64_t app_vis_cap_bytes() {
     if (!gCtx) return 0ull;
     const uint64_t vis = gCtx->gmc.visible_vram_size;
-    const bool fullBar = !gCtx->gmc.vram_alloc_hi.is_inited() &&
-                         gCtx->gmc.visible_vram_size >= gCtx->gmc.real_vram_size;
-    if (fullBar) {
+    if (rdna4native::g4::is_full_bar_visible(vis)) {
         return (vis * 3ull) / 4ull; // Full-BAR: leave 25% VRAM headroom for WindowServer & PTs
     }
     // Small-BAR (e.g. 256 MiB BAR0): cap non-WS visible VRAM via g4::appvis_cap_bytes()
