@@ -646,27 +646,52 @@ extension VulkanRoutingManager {
         let envClause = envParts.joined(separator: " ")
 
         if base.isEmpty {
-            return "/bin/sh -c \"open \(envClause) -nW %command%\""
+            return "/bin/sh -c 'open \(envClause) -nW \"$@\"' _ %command%"
         }
         if base.contains("%command%") {
-            let garnetSegment = "/bin/sh -c \"open \(envClause) -nW %command%\""
+            let garnetSegment = "/bin/sh -c 'open \(envClause) -nW \"$@\"' _ %command%"
             if let range = base.range(of: "%command%") {
                 var out = base
                 out.replaceSubrange(range, with: garnetSegment)
                 return out
             }
         }
-        return "/bin/sh -c \"open \(envClause) -nW %command% --args \(base)\""
+        return "/bin/sh -c 'open \(envClause) -nW \"$@\"' _ %command% --args \(base)"
     }
 
     /// Strips ONLY the Garnet Vulkan segment from a Steam `LaunchOptions` string,
     /// leaving all user-provided environment variables and flags intact.
     public static func stripGarnetSteamLaunchOptions(_ raw: String) -> (stripped: String, changed: Bool) {
+        // 1. Current space- and quote-safe wrapper: /bin/sh -c 'open --env GARNET_VULKAN_LAUNCH=1 ... -nW "$@"' _ %command%
+        let safePrefix = "/bin/sh -c 'open \(garnetSteamLaunchMarker) "
+        let safeSuffix = " -nW \"$@\"' _ %command%"
+        if let startRange = raw.range(of: safePrefix),
+           let endRange = raw.range(of: safeSuffix, range: startRange.upperBound..<raw.endIndex) {
+            let before = String(raw[..<startRange.lowerBound])
+            let after = String(raw[endRange.upperBound...])
+            let trimBefore = before.trimmingCharacters(in: .whitespaces)
+            let trimAfter = after.trimmingCharacters(in: .whitespaces)
+
+            if trimBefore.isEmpty && trimAfter.hasPrefix("--args ") {
+                let userArgs = String(trimAfter.dropFirst("--args ".count)).trimmingCharacters(in: .whitespaces)
+                return (userArgs, true)
+            }
+            if trimBefore.isEmpty && trimAfter.isEmpty {
+                return ("", true)
+            }
+            var rebuilt = ""
+            if !trimBefore.isEmpty { rebuilt += trimBefore + " " }
+            rebuilt += "%command%"
+            if !trimAfter.isEmpty { rebuilt += " " + trimAfter }
+            return (rebuilt, true)
+        }
+
+        // 2. Legacy double-quoted wrapper fallback (pre-v0.2.1 configs)
         let prefix = "/bin/sh -c \"open \(garnetSteamLaunchMarker) "
         guard let startRange = raw.range(of: prefix) else {
             return (raw, false)
         }
-        guard let closeQuote = raw.range(of: "\"", range: startRange.upperBound..<raw.endIndex) else {
+        guard let closeQuote = raw.range(of: "\"", options: .backwards, range: startRange.upperBound..<raw.endIndex) else {
             return (raw, false)
         }
         let inside = String(raw[startRange.upperBound..<closeQuote.lowerBound])
@@ -1145,7 +1170,14 @@ extension VulkanRoutingManager {
         return joined
     }
 
-    /// Builds an external space-free `CX_ROOT` symlink mirror at `/Library/Vulkan/garnet-cxroot`
+    /// Space-free, user-writable path for the CrossOver T4b CX_ROOT symlink mirror so non-root
+    /// Garnet.app can build and remove it without failing EACCES inside root-owned /Library/Vulkan.
+    public static func cxRootMirrorURL(env: HostEnvironment) -> URL {
+        let uid = activeConsoleUID(env: env) ?? env.effectiveUID
+        return env.url(forSystemPath: "/Users/Shared/Garnet/cxroot-\(uid)")
+    }
+
+    /// Builds an external space-free `CX_ROOT` symlink mirror in a user-writable directory
     /// mirroring every entry of `CrossOver.app/Contents/SharedSupport/CrossOver/*` EXCEPT
     /// `lib64/libMoltenVK.dylib` (and `lib/libMoltenVK.dylib` if present), which point to
     /// `/Library/Vulkan/garnet-mvk-bridge/libMoltenVK.dylib`. Zero `CrossOver.app` edits, zero `DYLD_*`.
@@ -1162,7 +1194,7 @@ extension VulkanRoutingManager {
             throw VulkanRoutingError.notFound("CrossOver SharedSupport root missing at \(sourceRoot.path)")
         }
 
-        let mirrorURL = env.url(forSystemPath: GarnetPaths.vulkanCXRootMirrorDir)
+        let mirrorURL = cxRootMirrorURL(env: env)
         try assertNotSymlink(url: mirrorURL)
         if fm.fileExists(atPath: mirrorURL.path) {
             try fm.removeItem(at: mirrorURL)
@@ -1302,7 +1334,7 @@ extension VulkanRoutingManager {
             if strategy == .t2CxBottleDyld {
                 msg = "Enabled T2 (cxbottle.conf DYLD_LIBRARY_PATH=\(GarnetPaths.vulkanMvkBridgeDir), stripped CX_GRAPHICS_BACKEND) for \(bottle.name)."
             } else {
-                msg = "Enabled T4b external CX_ROOT symlink mirror at \(GarnetPaths.vulkanCXRootMirrorDir) for \(bottle.name) (CrossOver.app untouched, zero DYLD_*). Launch via garnetctl vulkan bottle run \(bottle.name)."
+                msg = "Enabled T4b external CX_ROOT symlink mirror at \(mirrorPath ?? cxRootMirrorURL(env: env).path) for \(bottle.name) (CrossOver.app untouched, zero DYLD_*). Launch via garnetctl vulkan bottle run \(bottle.name)."
             }
             return BottleActionResult(
                 bottleName: bottle.name,
@@ -1359,10 +1391,15 @@ extension VulkanRoutingManager {
         // Remove CX_ROOT mirror if no other managed bottles still reference it
         let remaining = discoverBottles(env: env)
         let stillNeedsMirror = remaining.contains { $0.enabled && $0.activeStrategy == .t4bCxRootMirror }
-        let mirrorURL = env.url(forSystemPath: GarnetPaths.vulkanCXRootMirrorDir)
-        if !stillNeedsMirror && fm.fileExists(atPath: mirrorURL.path) {
-            try assertNotSymlink(url: mirrorURL)
-            try fm.removeItem(at: mirrorURL)
+        let userMirrorURL = cxRootMirrorURL(env: env)
+        if !stillNeedsMirror && fm.fileExists(atPath: userMirrorURL.path) {
+            try assertNotSymlink(url: userMirrorURL)
+            try fm.removeItem(at: userMirrorURL)
+        }
+        let legacyMirrorURL = env.url(forSystemPath: GarnetPaths.vulkanCXRootMirrorDir)
+        if !stillNeedsMirror && legacyMirrorURL.path != userMirrorURL.path && fm.fileExists(atPath: legacyMirrorURL.path) {
+            try? assertNotSymlink(url: legacyMirrorURL)
+            try? fm.removeItem(at: legacyMirrorURL)
         }
 
         return BottleActionResult(
@@ -1398,7 +1435,7 @@ extension VulkanRoutingManager {
 
         switch strategy {
         case .t4bCxRootMirror:
-            let mirrorURL = env.url(forSystemPath: GarnetPaths.vulkanCXRootMirrorDir)
+            let mirrorURL = cxRootMirrorURL(env: env)
             let wineBin = mirrorURL.appendingPathComponent("bin/wine").path
             launchEnv["CX_ROOT"] = mirrorURL.path
             var args = ["--bottle", bottle.name]
@@ -1452,14 +1489,15 @@ extension VulkanRoutingManager {
             }
             undone.append(b.name)
         }
-        let mirrorURL = env.url(forSystemPath: GarnetPaths.vulkanCXRootMirrorDir)
-        if FileManager.default.fileExists(atPath: mirrorURL.path) {
-            if !dryRun {
-                try? assertNotSymlink(url: mirrorURL)
-                try? FileManager.default.removeItem(at: mirrorURL)
-            }
-            if undone.isEmpty {
-                undone.append("garnet-cxroot")
+        for mirrorURL in [cxRootMirrorURL(env: env), env.url(forSystemPath: GarnetPaths.vulkanCXRootMirrorDir)] {
+            if FileManager.default.fileExists(atPath: mirrorURL.path) {
+                if !dryRun {
+                    try? assertNotSymlink(url: mirrorURL)
+                    try? FileManager.default.removeItem(at: mirrorURL)
+                }
+                if undone.isEmpty {
+                    undone.append("garnet-cxroot")
+                }
             }
         }
         return undone

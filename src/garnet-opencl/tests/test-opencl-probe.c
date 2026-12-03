@@ -121,9 +121,9 @@ static void test_max_clock_derivation(void) {
     assert(garnet_cl_derive_max_clock_mhz(NULL, 0u, 0.4f) == 2500u);
     assert(garnet_cl_derive_max_clock_mhz(NULL, 0u, 0.3125f) == 3200u);
 
-    /* 5. Refclk timestampPeriod (>= 2.0 ns, e.g. 10 ns = 100 MHz crystal) uses documented non-zero fallback. */
-    assert(garnet_cl_derive_max_clock_mhz(NULL, 0u, 10.0f) == GARNET_CL_FALLBACK_MAX_CLOCK_MHZ);
-    assert(garnet_cl_derive_max_clock_mhz(NULL, 0u, 0.0f) == GARNET_CL_FALLBACK_MAX_CLOCK_MHZ);
+    /* 5. Refclk timestampPeriod (>= 2.0 ns, e.g. 10 ns = 100 MHz crystal) reports 0 (never fabricated 1000 MHz). */
+    assert(garnet_cl_derive_max_clock_mhz(NULL, 0u, 10.0f) == 0u);
+    assert(garnet_cl_derive_max_clock_mhz(NULL, 0u, 0.0f) == 0u);
 
     printf("[PASS] test_max_clock_derivation\n");
 }

@@ -522,6 +522,80 @@ static void test_rt_ring_and_zero_alloc_invariants(void) {
 	g_tests_passed++;
 }
 
+static void test_format_change_utf8_truncation_and_gpu_filter(void) {
+	struct garnet_audio_core core;
+	garnet_audio_core_init(&core, NULL);
+
+	/* 1. Channel-count change on existing display must flag format_changed_mask. */
+	struct garnet_audio_display_desc desc = make_desc(0x8008u, "DP 8ch Display", true, true, 100u, 50u);
+	desc.max_channels = 8u;
+	struct garnet_audio_reconcile_result res = garnet_audio_reconcile_displays(&core, &desc, 1u);
+	assert(res.added_mask == 1u);
+	assert(res.format_changed_mask == 0u);
+	assert(core.devices[0].max_channels == 8u);
+
+	/* Re-reconcile with same channels: no format change. */
+	res = garnet_audio_reconcile_displays(&core, &desc, 1u);
+	assert(res.added_mask == 0u);
+	assert(res.format_changed_mask == 0u);
+
+	/* Shrink 8ch -> 2ch in-place: must set format_changed_mask for slot 0. */
+	desc.max_channels = 2u;
+	res = garnet_audio_reconcile_displays(&core, &desc, 1u);
+	assert(res.added_mask == 0u);
+	assert(res.removed_mask == 0u);
+	assert(res.format_changed_mask == 1u);
+	assert(core.devices[0].max_channels == 2u);
+
+	/* 2. Multi-byte UTF-8 name truncation must never split a codepoint. */
+	/* 1 ASCII byte + 21 x 3-byte CJK chars = 64 bytes; buffer is 64 bytes (63 usable).
+	 * Must truncate cleanly to 1 + 20*3 = 61 bytes, ending on a complete 3-byte char. */
+	char cjk_name[64];
+	cjk_name[0] = 'A';
+	for (size_t i = 0u; i < 20u; ++i) {
+		cjk_name[1u + i * 3u + 0u] = (char)0xE4;
+		cjk_name[1u + i * 3u + 1u] = (char)0xB8;
+		cjk_name[1u + i * 3u + 2u] = (char)0xAD;
+	}
+	/* Append truncated partial 3-byte lead + continuation (2 bytes) before NUL. */
+	cjk_name[61] = (char)0xE4;
+	cjk_name[62] = (char)0xB8;
+	cjk_name[63] = '\0';
+
+	struct garnet_audio_display_desc utf8_desc = make_desc(0x8009u, "", true, true, 100u, 50u);
+	memcpy(utf8_desc.name, cjk_name, sizeof(utf8_desc.name));
+	struct garnet_audio_display_desc both[2] = { desc, utf8_desc };
+	res = garnet_audio_reconcile_displays(&core, both, 2u);
+	assert(res.active_count == 2u);
+	assert(strlen(core.devices[1].name) == 61u);
+	assert((unsigned char)core.devices[1].name[60] == 0xADu);
+
+	/* Leading invalid UTF-8 byte falls back to ASCII fallback name. */
+	struct garnet_audio_display_desc bad_utf8 = make_desc(0x800Au, "", true, true, 100u, 50u);
+	bad_utf8.name[0] = (char)0xFF;
+	bad_utf8.name[1] = 'X';
+	bad_utf8.name[2] = '\0';
+	struct garnet_audio_display_desc three[3] = { desc, utf8_desc, bad_utf8 };
+	res = garnet_audio_reconcile_displays(&core, three, 3u);
+	assert(res.active_count == 3u);
+	assert(strcmp(core.devices[2].name, "External Display Audio") == 0);
+
+	/* 3. Garnet framebuffer / RDNA4 PCI filter rejects iGPU and older GPUs. */
+	assert(garnet_audio_is_garnet_framebuffer_class("AMDGarnetPrimaryFramebuffer"));
+	assert(garnet_audio_is_garnet_framebuffer_class("GarnetFramebuffer"));
+	assert(!garnet_audio_is_garnet_framebuffer_class("AppleIntelFramebuffer"));
+	assert(!garnet_audio_is_garnet_framebuffer_class("AMDRadeonX6000_AMDRadeonX6000Framebuffer"));
+	assert(!garnet_audio_is_garnet_framebuffer_class(NULL));
+
+	assert(garnet_audio_is_rdna4_pci_ids(0x1002u, 0x7590u)); /* Navi 44 */
+	assert(garnet_audio_is_rdna4_pci_ids(0x1002u, 0x7550u)); /* Navi 48 */
+	assert(garnet_audio_is_rdna4_pci_ids(0x1002u, 0x7551u)); /* Navi 48 PRO */
+	assert(!garnet_audio_is_rdna4_pci_ids(0x8086u, 0x3E98u)); /* Intel iGPU */
+	assert(!garnet_audio_is_rdna4_pci_ids(0x1002u, 0x73BFu)); /* RDNA2 RX 6800 */
+
+	g_tests_passed++;
+}
+
 int main(void) {
 	test_scalar_db_vcp_roundtrip();
 	test_vcp_8d_mute_and_volume_up_unmute();
@@ -531,6 +605,7 @@ int main(void) {
 	test_nak_circuit_breaker_and_recovery();
 	test_hpd_fail_closed_and_opt_out_policy();
 	test_rt_ring_and_zero_alloc_invariants();
+	test_format_change_utf8_truncation_and_gpu_filter();
 
 	printf("garnet-display-audio: %d/%d test suites passed\n", g_tests_passed, g_tests_passed);
 	return 0;

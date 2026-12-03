@@ -16,6 +16,7 @@
 #include <mach/mach_time.h>
 #include <math.h>
 #include <os/lock.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -33,17 +34,26 @@ enum {
 	GARNET_RT_RING_FRAMES = 4096u,
 	GARNET_SAFETY_OFFSET_FRAMES = 64u,
 	GARNET_CONFIG_CHANGE_SAMPLE_RATE = 1u,
+	GARNET_CONFIG_CHANGE_FORMAT = 2u,
 };
 
 struct garnet_rt_slot {
 	struct garnet_audio_rt_ring ring;
 	float storage[GARNET_RT_RING_FRAMES * GARNET_AUDIO_MAX_CHANNELS];
 	_Atomic uint32_t io_running;
+	_Atomic uint32_t rt_in_flight;
 	_Atomic uint32_t sample_rate_hz;
 	_Atomic uint32_t channels;
 	_Atomic uint64_t anchor_host_time;
 	_Atomic uint64_t timestamp_seed;
 };
+
+static void quiesce_rt_slot(struct garnet_rt_slot *rt) {
+	atomic_store_explicit(&rt->io_running, 0u, memory_order_seq_cst);
+	while (atomic_load_explicit(&rt->rt_in_flight, memory_order_seq_cst) != 0u) {
+		sched_yield();
+	}
+}
 
 static AudioServerPlugInHostRef g_host = NULL;
 static _Atomic uint32_t g_ref_count = 0u;
@@ -295,6 +305,70 @@ static void extract_display_name(io_service_t display_service, char *out_name, s
 	CFRelease(info);
 }
 
+static bool cf_data_read_le32(CFTypeRef ref, uint32_t *out_val) {
+	if (ref == NULL || CFGetTypeID(ref) != CFDataGetTypeID()) {
+		return false;
+	}
+	const CFIndex len = CFDataGetLength((CFDataRef)ref);
+	if (len < 2) {
+		return false;
+	}
+	uint8_t bytes[4] = { 0u, 0u, 0u, 0u };
+	const CFIndex n = (len >= 4) ? 4 : len;
+	CFDataGetBytes((CFDataRef)ref, CFRangeMake(0, n), bytes);
+	*out_val = (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) | ((uint32_t)bytes[2] << 16) |
+	           ((uint32_t)bytes[3] << 24);
+	return true;
+}
+
+static bool is_garnet_display_service(io_service_t display_service) {
+	io_registry_entry_t fb = find_ancestor_framebuffer(display_service);
+	if (fb == IO_OBJECT_NULL) {
+		return false;
+	}
+
+	io_name_t cls_name;
+	memset(cls_name, 0, sizeof(cls_name));
+	if (IOObjectGetClass(fb, cls_name) == KERN_SUCCESS &&
+	    garnet_audio_is_garnet_framebuffer_class(cls_name)) {
+		IOObjectRelease(fb);
+		return true;
+	}
+
+	/* Fallback: accept displays whose ancestor IOPCIDevice is an AMD RDNA4 GPU (0x1002). */
+	bool matched = false;
+	io_registry_entry_t cur = fb;
+	for (uint32_t depth = 0u; depth < 6u; ++depth) {
+		io_registry_entry_t parent = IO_OBJECT_NULL;
+		if (IORegistryEntryGetParentEntry(cur, kIOServicePlane, &parent) != KERN_SUCCESS ||
+		    parent == IO_OBJECT_NULL) {
+			break;
+		}
+		IOObjectRelease(cur);
+		cur = parent;
+		if (IOObjectConformsTo(cur, "IOPCIDevice")) {
+			CFTypeRef vref = IORegistryEntryCreateCFProperty(cur, CFSTR("vendor-id"),
+			                                                 kCFAllocatorDefault, kNilOptions);
+			CFTypeRef dref = IORegistryEntryCreateCFProperty(cur, CFSTR("device-id"),
+			                                                 kCFAllocatorDefault, kNilOptions);
+			uint32_t vid = 0u, did = 0u;
+			if (cf_data_read_le32(vref, &vid) && cf_data_read_le32(dref, &did) &&
+			    garnet_audio_is_rdna4_pci_ids(vid, did)) {
+				matched = true;
+			}
+			if (vref != NULL) {
+				CFRelease(vref);
+			}
+			if (dref != NULL) {
+				CFRelease(dref);
+			}
+			break;
+		}
+	}
+	IOObjectRelease(cur);
+	return matched;
+}
+
 static size_t discover_eligible_displays(struct garnet_audio_display_desc *out_descs,
                                          size_t max_descs) {
 	size_t found = 0u;
@@ -311,6 +385,11 @@ static size_t discover_eligible_displays(struct garnet_audio_display_desc *out_d
 	while ((svc = IOIteratorNext(iter)) != IO_OBJECT_NULL && found < max_descs) {
 		uint64_t reg_id = 0u;
 		if (IORegistryEntryGetRegistryEntryID(svc, &reg_id) != KERN_SUCCESS || reg_id == 0u) {
+			IOObjectRelease(svc);
+			continue;
+		}
+
+		if (!is_garnet_display_service(svc)) {
 			IOObjectRelease(svc);
 			continue;
 		}
@@ -512,20 +591,33 @@ static void refresh_displays_on_ddc_queue(bool notify) {
 	const struct garnet_audio_reconcile_result res =
 	    garnet_audio_reconcile_displays(&g_core, descs, count);
 
+	uint32_t format_changed_dev_ids[GARNET_AUDIO_MAX_DISPLAYS];
+	size_t format_changed_count = 0u;
 	for (uint32_t slot = 0u; slot < GARNET_AUDIO_MAX_DISPLAYS; ++slot) {
 		if ((res.added_mask & (1u << slot)) != 0u) {
 			const struct garnet_audio_device_state *dev = &g_core.devices[slot];
+			quiesce_rt_slot(&g_rt_slots[slot]);
 			garnet_audio_rt_ring_init(&g_rt_slots[slot].ring, g_rt_slots[slot].storage,
 			                          GARNET_RT_RING_FRAMES, dev->max_channels);
-			atomic_store_explicit(&g_rt_slots[slot].io_running, 0u, memory_order_release);
 			atomic_store_explicit(&g_rt_slots[slot].sample_rate_hz, dev->nominal_sample_rate,
 			                      memory_order_release);
 			atomic_store_explicit(&g_rt_slots[slot].channels, dev->max_channels,
 			                      memory_order_release);
 			atomic_fetch_add_explicit(&g_rt_slots[slot].timestamp_seed, 1u, memory_order_relaxed);
 		} else if ((res.removed_mask & (1u << slot)) != 0u) {
-			atomic_store_explicit(&g_rt_slots[slot].io_running, 0u, memory_order_release);
+			quiesce_rt_slot(&g_rt_slots[slot]);
 			g_io_client_counts[slot] = 0u;
+		} else if ((res.format_changed_mask & (1u << slot)) != 0u && g_core.devices[slot].active) {
+			const struct garnet_audio_device_state *dev = &g_core.devices[slot];
+			quiesce_rt_slot(&g_rt_slots[slot]);
+			garnet_audio_rt_ring_init(&g_rt_slots[slot].ring, g_rt_slots[slot].storage,
+			                          GARNET_RT_RING_FRAMES, dev->max_channels);
+			atomic_store_explicit(&g_rt_slots[slot].sample_rate_hz, dev->nominal_sample_rate,
+			                      memory_order_release);
+			atomic_store_explicit(&g_rt_slots[slot].channels, dev->max_channels,
+			                      memory_order_release);
+			atomic_fetch_add_explicit(&g_rt_slots[slot].timestamp_seed, 1u, memory_order_relaxed);
+			format_changed_dev_ids[format_changed_count++] = dev->device_object_id;
 		}
 	}
 
@@ -549,6 +641,12 @@ static void refresh_displays_on_ddc_queue(bool notify) {
 		                      kAudioObjectPropertyScopeGlobal);
 		notify_property_async(kAudioObjectPlugInObject, kAudioObjectPropertyOwnedObjects,
 		                      kAudioObjectPropertyScopeGlobal);
+	}
+	for (size_t i = 0u; i < format_changed_count; ++i) {
+		if (g_host != NULL) {
+			(void)g_host->RequestDeviceConfigurationChange(g_host, format_changed_dev_ids[i],
+			                                               GARNET_CONFIG_CHANGE_FORMAT, NULL);
+		}
 	}
 	for (size_t i = 0u; i < changed_ctrl_count; ++i) {
 		notify_property_async(changed_vol_ids[i], kAudioLevelControlPropertyScalarValue,
@@ -752,6 +850,25 @@ static OSStatus GarnetAudio_PerformDeviceConfigurationChange(AudioServerPlugInDr
 		}
 		os_unfair_lock_unlock(&g_state_lock);
 		return ok ? kAudioHardwareNoError : kAudioDeviceUnsupportedFormatError;
+	}
+	if (inChangeAction == GARNET_CONFIG_CHANGE_FORMAT) {
+		os_unfair_lock_lock(&g_state_lock);
+		const struct garnet_audio_device_state *dev =
+		    garnet_audio_find_device_by_slot(&g_core, slot);
+		if (dev != NULL) {
+			quiesce_rt_slot(&g_rt_slots[slot]);
+			garnet_audio_rt_ring_init(&g_rt_slots[slot].ring, g_rt_slots[slot].storage,
+			                          GARNET_RT_RING_FRAMES, dev->max_channels);
+			atomic_store_explicit(&g_rt_slots[slot].sample_rate_hz, dev->nominal_sample_rate,
+			                      memory_order_release);
+			atomic_store_explicit(&g_rt_slots[slot].channels, dev->max_channels,
+			                      memory_order_release);
+			atomic_store_explicit(&g_rt_slots[slot].anchor_host_time, mach_absolute_time(),
+			                      memory_order_release);
+			atomic_fetch_add_explicit(&g_rt_slots[slot].timestamp_seed, 1u, memory_order_relaxed);
+		}
+		os_unfair_lock_unlock(&g_state_lock);
+		return (dev != NULL) ? kAudioHardwareNoError : kAudioHardwareBadObjectError;
 	}
 	return kAudioHardwareNoError;
 }
@@ -1251,14 +1368,20 @@ static OSStatus GarnetAudio_GetPropertyData(AudioServerPlugInDriverRef inDriver,
 			*((AudioObjectID *)outData) = kAudioObjectPlugInObject;
 			*outDataSize = (UInt32)sizeof(AudioObjectID);
 			return kAudioHardwareNoError;
-		case kAudioObjectPropertyName:
+		case kAudioObjectPropertyName: {
 			if (inDataSize < sizeof(CFStringRef)) {
 				return kAudioHardwareBadPropertySizeError;
 			}
-			*((CFStringRef *)outData) =
+			CFStringRef name_cf =
 			    CFStringCreateWithCString(kCFAllocatorDefault, snap.name, kCFStringEncodingUTF8);
+			if (name_cf == NULL) {
+				name_cf = CFSTR("Garnet Display");
+				CFRetain(name_cf);
+			}
+			*((CFStringRef *)outData) = name_cf;
 			*outDataSize = (UInt32)sizeof(CFStringRef);
 			return kAudioHardwareNoError;
+		}
 		case kAudioObjectPropertyManufacturer:
 			if (inDataSize < sizeof(CFStringRef)) {
 				return kAudioHardwareBadPropertySizeError;
@@ -1266,14 +1389,20 @@ static OSStatus GarnetAudio_GetPropertyData(AudioServerPlugInDriverRef inDriver,
 			*((CFStringRef *)outData) = CFSTR("Garnet");
 			*outDataSize = (UInt32)sizeof(CFStringRef);
 			return kAudioHardwareNoError;
-		case kAudioDevicePropertyDeviceUID:
+		case kAudioDevicePropertyDeviceUID: {
 			if (inDataSize < sizeof(CFStringRef)) {
 				return kAudioHardwareBadPropertySizeError;
 			}
-			*((CFStringRef *)outData) =
+			CFStringRef uid_cf =
 			    CFStringCreateWithCString(kCFAllocatorDefault, snap.uid, kCFStringEncodingUTF8);
+			if (uid_cf == NULL) {
+				uid_cf = CFSTR("org.garnet.display-audio.fallback");
+				CFRetain(uid_cf);
+			}
+			*((CFStringRef *)outData) = uid_cf;
 			*outDataSize = (UInt32)sizeof(CFStringRef);
 			return kAudioHardwareNoError;
+		}
 		case kAudioDevicePropertyModelUID:
 			if (inDataSize < sizeof(CFStringRef)) {
 				return kAudioHardwareBadPropertySizeError;
@@ -1771,6 +1900,7 @@ static OSStatus GarnetAudio_StartIO(AudioServerPlugInDriverRef inDriver,
 		return kAudioHardwareBadObjectError;
 	}
 	if (g_io_client_counts[slot] == 0u) {
+		quiesce_rt_slot(&g_rt_slots[slot]);
 		garnet_audio_rt_ring_init(&g_rt_slots[slot].ring, g_rt_slots[slot].storage,
 		                          GARNET_RT_RING_FRAMES, dev->max_channels);
 		atomic_store_explicit(&g_rt_slots[slot].sample_rate_hz, dev->nominal_sample_rate,
@@ -1779,7 +1909,7 @@ static OSStatus GarnetAudio_StartIO(AudioServerPlugInDriverRef inDriver,
 		atomic_store_explicit(&g_rt_slots[slot].anchor_host_time, mach_absolute_time(),
 		                      memory_order_release);
 		atomic_fetch_add_explicit(&g_rt_slots[slot].timestamp_seed, 1u, memory_order_relaxed);
-		atomic_store_explicit(&g_rt_slots[slot].io_running, 1u, memory_order_release);
+		atomic_store_explicit(&g_rt_slots[slot].io_running, 1u, memory_order_seq_cst);
 	}
 	g_io_client_counts[slot]++;
 	os_unfair_lock_unlock(&g_state_lock);
@@ -1801,7 +1931,7 @@ static OSStatus GarnetAudio_StopIO(AudioServerPlugInDriverRef inDriver,
 	if (g_io_client_counts[slot] > 0u) {
 		g_io_client_counts[slot]--;
 		if (g_io_client_counts[slot] == 0u) {
-			atomic_store_explicit(&g_rt_slots[slot].io_running, 0u, memory_order_release);
+			quiesce_rt_slot(&g_rt_slots[slot]);
 			garnet_audio_rt_ring_reset(&g_rt_slots[slot].ring);
 		}
 	}
@@ -1905,10 +2035,13 @@ static OSStatus GarnetAudio_DoIOOperation(AudioServerPlugInDriverRef inDriver,
 		return kAudioHardwareBadObjectError;
 	}
 
-	if (atomic_load_explicit(&g_rt_slots[slot].io_running, memory_order_acquire) != 0u) {
-		(void)garnet_audio_rt_ring_write(&g_rt_slots[slot].ring, (const float *)ioMainBuffer,
+	struct garnet_rt_slot *rt = &g_rt_slots[slot];
+	atomic_fetch_add_explicit(&rt->rt_in_flight, 1u, memory_order_seq_cst);
+	if (atomic_load_explicit(&rt->io_running, memory_order_seq_cst) != 0u) {
+		(void)garnet_audio_rt_ring_write(&rt->ring, (const float *)ioMainBuffer,
 		                                 inIOBufferFrameSize);
 	}
+	atomic_fetch_sub_explicit(&rt->rt_in_flight, 1u, memory_order_release);
 	return kAudioHardwareNoError;
 }
 

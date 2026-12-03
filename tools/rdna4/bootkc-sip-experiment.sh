@@ -181,8 +181,9 @@ record_verdict() {
 }
 
 capture_snapshot() {
-    local remote_script
-    remote_script=$(cat <<'REMOTE_EOF'
+    local remote_script custom_ctl_q
+    custom_ctl_q=$(printf '%q' "$GARNETCTL_BIN")
+    remote_script=$(printf 'CUSTOM_GARNETCTL=%s\n' "$custom_ctl_q"; cat <<'REMOTE_EOF'
 set -u
 echo "===OS==="
 sw_vers 2>&1 || true
@@ -246,12 +247,18 @@ echo "===STUCK_PROCS==="
 ps -axo pid,state,comm 2>&1 | awk '$2 ~ /U/ {print}' || true
 echo "===GARNETCTL==="
 CTL=""
-for cand in /Applications/Garnet.app/Contents/Resources/garnetctl "/Library/Application Support/Garnet/native/garnetctl"; do
-    if [ -x "$cand" ]; then
-        CTL="$cand"
-        break
+if [ -n "${CUSTOM_GARNETCTL:-}" ]; then
+    if [ -x "$CUSTOM_GARNETCTL" ]; then
+        CTL="$CUSTOM_GARNETCTL"
     fi
-done
+else
+    for cand in /Applications/Garnet.app/Contents/Resources/garnetctl "/Library/Application Support/Garnet/native/garnetctl"; do
+        if [ -x "$cand" ]; then
+            CTL="$cand"
+            break
+        fi
+    done
+fi
 if [ -n "$CTL" ]; then
     echo "CTL_PATH=$CTL"
     echo "===GARNETCTL_STATUS_JSON==="
@@ -295,12 +302,12 @@ parse_csr_hex_le() {
 }
 
 parse_boot_args() {
-    section OPTIONS | awk -F= '/"boot-args"/ { sub(/^[ \t]*"/, "", $2); sub(/"[ \t]*$/, "", $2); print $2; exit }'
+    section OPTIONS | awk '/"boot-args"/ { line=$0; sub(/^[^=]*=[ \t]*"/, "", line); sub(/"[ \t]*$/, "", line); print line; exit }'
 }
 
 check_common_host_health() {
     local os_ver arch cpu_feat stuck
-    os_ver=$(section OS | awk -F':\t' '/ProductVersion/ {print $2; exit}')
+    os_ver=$(section OS | awk -F':[ \t]+' '/ProductVersion/ {print $2; exit}' | tr -d '\r')
     arch=$(section ARCH | tr -d '\r\n')
     cpu_feat=$(section CPU_FEATURES)
     stuck=$(section STUCK_PROCS)

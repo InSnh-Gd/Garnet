@@ -1,6 +1,7 @@
 #include "garnet_vt_device.h"
 #include "garnet_vt_av1_encode.h"
 #include "garnet_vt_debug.h"
+#include "garnet_vt_gate.h"
 #include "garnet_vt_h264_encode.h"
 #include "garnet_vt_h265_encode.h"
 #include "garnet_vt_images.h"
@@ -174,7 +175,7 @@ static bool parse_cf_profile_level(FourCharCode codec, uint32_t depth, CFTypeRef
     return garnet_vt_parse_profile_level(codec, depth, text, out);
 }
 
-static bool read_color_code_point(CFStringRef key, CFTypeRef value, uint8_t *codeOut) {
+static bool read_color_code_point(CFStringRef key, CFTypeRef value, uint8_t *codeOut, bool *specifiedOut) {
     if (!value || CFGetTypeID(value) != CFStringGetTypeID()) return false;
     int32_t code = 0;
     if (CFEqual(key, kVTCompressionPropertyKey_ColorPrimaries))
@@ -185,10 +186,7 @@ static bool read_color_code_point(CFStringRef key, CFTypeRef value, uint8_t *cod
         code = CVYCbCrMatrixGetIntegerCodePointForString((CFStringRef)value);
     else
         return false;
-    /* CoreVideo maps unrecognized strings to 2 (Unspecified); reject bogus tags fail-closed. */
-    if (code <= 0 || code == 2 || code > 255) return false;
-    if (codeOut) *codeOut = (uint8_t)code;
-    return true;
+    return garnet_vt_color_code_policy(code, specifiedOut, codeOut);
 }
 
 static OSStatus encode_error_status(VkResult result, bool malfunction) {
@@ -575,12 +573,35 @@ static OSStatus start_encoder(CMBaseObjectRef object, encoder_session output, CM
     const int32_t alignment = 256;
     CFNumberRef pitch = CFNumberCreate(NULL, kCFNumberSInt32Type, &alignment);
     CFDictionaryRef surface = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    const void *keys[] = { kCVPixelBufferBytesPerRowAlignmentKey, kCVPixelBufferIOSurfacePropertiesKey };
-    const void *values[] = { pitch, surface };
-    CFDictionaryRef attributes = pitch && surface ? CFDictionaryCreate(NULL, keys, values, 2, &kCFTypeDictionaryKeyCallBacks,
-        &kCFTypeDictionaryValueCallBacks) : NULL;
+    uint32_t fmtCodes[5];
+    const uint32_t fmtCount = garnet_vt_encoder_pixel_formats(
+        (uint32_t)state->codec, state->owner.handles.encodeRgb, fmtCodes, 5u);
+    CFNumberRef fmtNums[5] = { NULL, NULL, NULL, NULL, NULL };
+    bool fmtOk = true;
+    for (uint32_t i = 0u; i < fmtCount; ++i) {
+        const int32_t f = (int32_t)fmtCodes[i];
+        fmtNums[i] = CFNumberCreate(NULL, kCFNumberSInt32Type, &f);
+        if (!fmtNums[i]) fmtOk = false;
+    }
+    CFArrayRef pixelFormats = fmtOk
+        ? CFArrayCreate(NULL, (const void **)fmtNums, (CFIndex)fmtCount, &kCFTypeArrayCallBacks)
+        : NULL;
+    for (uint32_t i = 0u; i < fmtCount; ++i) {
+        if (fmtNums[i]) CFRelease(fmtNums[i]);
+    }
+    const void *keys[] = {
+        kCVPixelBufferPixelFormatTypeKey,
+        kCVPixelBufferBytesPerRowAlignmentKey,
+        kCVPixelBufferIOSurfacePropertiesKey,
+    };
+    const void *values[] = { pixelFormats, pitch, surface };
+    CFDictionaryRef attributes = (pixelFormats && pitch && surface)
+        ? CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
+                             &kCFTypeDictionaryValueCallBacks)
+        : NULL;
     const OSStatus status = attributes ? set_pixel_attributes(output, attributes) : kVTAllocationFailedErr;
     if (attributes) CFRelease(attributes);
+    if (pixelFormats) CFRelease(pixelFormats);
     if (surface) CFRelease(surface);
     if (pitch) CFRelease(pitch);
     if (status) return status;
@@ -625,11 +646,15 @@ static OSStatus set_encoder_property(CMBaseObjectRef object, CFStringRef key, CF
     const bool isColor = CFEqual(key, kVTCompressionPropertyKey_ColorPrimaries) ||
                          CFEqual(key, kVTCompressionPropertyKey_TransferFunction) ||
                          CFEqual(key, kVTCompressionPropertyKey_YCbCrMatrix);
+    char keyBuf[64];
+    const bool isBenignPrProp =
+        CFStringGetCString(key, keyBuf, sizeof(keyBuf), kCFStringEncodingASCII) &&
+        garnet_vt_is_benign_encoder_property_key(keyBuf);
 
     if (isEntropy && state->codec != kCMVideoCodecType_H264) return kVTPropertyNotSupportedErr;
     if (!isAvg && !isLimits && !isCbr && !isFps && !isMaxKey && !isMaxKeyDur && !isQuality &&
         !isRealTime && !isReorder && !isProfile && !isLowLat && !isMaxDelay && !isSpeed &&
-        !isEntropy && !isColor)
+        !isEntropy && !isColor && !isBenignPrProp)
         return kVTPropertyNotSupportedErr;
 
     /* Validate AllowFrameReordering against supported B-frame codecs (H.264, HEVC, AV1). */
@@ -681,7 +706,7 @@ static OSStatus set_encoder_property(CMBaseObjectRef object, CFStringRef key, CF
                           parse_cf_profile_level(state->codec, 10, value, &parsed);
         if (!ok8 && !ok10) return kVTParameterErr;
     } else if (isColor) {
-        if (!read_color_code_point(key, value, NULL)) return kVTParameterErr;
+        if (!read_color_code_point(key, value, NULL, NULL)) return kVTParameterErr;
     }
 
     pthread_mutex_lock(&state->lock);
@@ -743,6 +768,8 @@ static OSStatus set_encoder_property(CMBaseObjectRef object, CFStringRef key, CF
                 }
             }
         }
+    } else if (isBenignPrProp) {
+        CFDictionarySetValue(state->properties, key, value);
     } else {
         status = kVTPropertyReadOnlyErr;
     }
@@ -810,19 +837,25 @@ static VkResult create_encode_session(struct encoder *state, VkFormat input, uin
     const CFTypeRef transferVal = CFDictionaryGetValue(state->properties, kVTCompressionPropertyKey_TransferFunction);
     const CFTypeRef matrixVal = CFDictionaryGetValue(state->properties, kVTCompressionPropertyKey_YCbCrMatrix);
     if (primariesVal) {
-        if (!read_color_code_point(kVTCompressionPropertyKey_ColorPrimaries, primariesVal, &color.colorPrimaries))
+        bool specified = false;
+        if (!read_color_code_point(kVTCompressionPropertyKey_ColorPrimaries, primariesVal,
+                                   &color.colorPrimaries, &specified))
             return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-        color.hasColorDescription = true;
+        if (specified) color.hasColorDescription = true;
     }
     if (transferVal) {
-        if (!read_color_code_point(kVTCompressionPropertyKey_TransferFunction, transferVal, &color.transferCharacteristics))
+        bool specified = false;
+        if (!read_color_code_point(kVTCompressionPropertyKey_TransferFunction, transferVal,
+                                   &color.transferCharacteristics, &specified))
             return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-        color.hasColorDescription = true;
+        if (specified) color.hasColorDescription = true;
     }
     if (matrixVal) {
-        if (!read_color_code_point(kVTCompressionPropertyKey_YCbCrMatrix, matrixVal, &color.matrixCoefficients))
+        bool specified = false;
+        if (!read_color_code_point(kVTCompressionPropertyKey_YCbCrMatrix, matrixVal,
+                                   &color.matrixCoefficients, &specified))
             return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-        color.hasColorDescription = true;
+        if (specified) color.hasColorDescription = true;
     }
 
     if (rgb) {

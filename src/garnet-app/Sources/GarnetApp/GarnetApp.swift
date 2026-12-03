@@ -231,11 +231,17 @@ final class GarnetAppModel: ObservableObject {
     @Published var lastExportedDiagURL: URL?
 
     @Published var selectedOCMode: OpenCoreMode = .full
+    private var ocModeEditedByUser: Bool = false
     @Published var selectedAMFIMode: OpenCoreAMFIMode = .legacy
     @Published var amfiRecommendationNote: String = ""
     private var amfiModeEditedByUser: Bool = false
     @Published var efiPartitions: [EFIPartitionInfo] = []
-    @Published var selectedEFIDeviceID: String = ""
+    @Published var selectedEFIDeviceID: String = "" {
+        didSet {
+            guard selectedEFIDeviceID != oldValue else { return }
+            syncActiveConfigToSelectedEFI()
+        }
+    }
     @Published var isMountingEFI: Bool = false
     @Published var efiStatusMessage: String = ""
     @Published var efiStatusFailed: Bool = false
@@ -329,7 +335,7 @@ final class GarnetAppModel: ObservableObject {
             self.appProfiles = snap.ap
             self.vulkanStatus = snap.vk
             self.selectedVulkanWSIMode = snap.vk.wsiPresentMode
-            if let pf = snap.pf {
+            if !self.ocModeEditedByUser, let pf = snap.pf {
                 self.selectedOCMode = (pf.barRecommendation == .fullBar) ? .full : .modeSmall
             }
             if let v = snap.vInfo {
@@ -343,8 +349,34 @@ final class GarnetAppModel: ObservableObject {
         }
     }
 
+    func markOCModeEditedByUser() {
+        ocModeEditedByUser = true
+    }
+
     var selectedEFIPartition: EFIPartitionInfo? {
         efiPartitions.first(where: { $0.deviceIdentifier == selectedEFIDeviceID }) ?? efiPartitions.first
+    }
+
+    func syncActiveConfigToSelectedEFI() {
+        guard let selected = efiPartitions.first(where: { $0.deviceIdentifier == selectedEFIDeviceID }) else {
+            return
+        }
+        if let cfgPath = selected.openCoreConfigPath,
+           FileManager.default.fileExists(atPath: cfgPath) {
+            let cfgURL = URL(fileURLWithPath: cfgPath)
+            activeOpenCoreConfigURL = cfgURL
+            updateRecommendedAMFIMode(configURL: cfgURL, trustAnchorEnabled: verifiedPayload?.trustAnchorEnabled ?? false)
+            if !powerOptionsEditedByUser {
+                if let opts = try? OpenCoreValidator.readPowerOptions(configURL: cfgURL) {
+                    powerOptions = opts
+                    powerOptionsInitializedFromConfig = true
+                }
+            }
+            experimentalDualDisplayEnabled = (try? OpenCoreValidator.readExperimentalDualDisplay(configURL: cfgURL)) ?? false
+        } else {
+            // Selected ESP is unmounted or lacks EFI/OC/config.plist: clear active URL so Apply never patches another ESP.
+            activeOpenCoreConfigURL = nil
+        }
     }
 
     func refreshEFIPartitions(selectDeviceID: String? = nil) {
@@ -365,20 +397,7 @@ final class GarnetAppModel: ObservableObject {
                !FileManager.default.fileExists(atPath: active.path) {
                 self.activeOpenCoreConfigURL = nil
             }
-            if self.activeOpenCoreConfigURL == nil,
-               let detected = self.selectedEFIPartition?.openCoreConfigPath
-                   ?? parts.first(where: { $0.openCoreConfigPath != nil })?.openCoreConfigPath {
-                let cfgURL = URL(fileURLWithPath: detected)
-                self.activeOpenCoreConfigURL = cfgURL
-                self.updateRecommendedAMFIMode(configURL: cfgURL, trustAnchorEnabled: self.verifiedPayload?.trustAnchorEnabled ?? false)
-                if !self.powerOptionsEditedByUser {
-                    if let opts = try? OpenCoreValidator.readPowerOptions(configURL: cfgURL) {
-                        self.powerOptions = opts
-                        self.powerOptionsInitializedFromConfig = true
-                    }
-                }
-                self.experimentalDualDisplayEnabled = (try? OpenCoreValidator.readExperimentalDualDisplay(configURL: cfgURL)) ?? false
-            }
+            self.syncActiveConfigToSelectedEFI()
         }
     }
 

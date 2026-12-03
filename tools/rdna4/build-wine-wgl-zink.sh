@@ -186,7 +186,7 @@ pe_inspect_header_and_validate() {
             || fail "$file is not COFF-x86-64 PE32+"
         grep -q 'Arch: x86_64' <<< "$hdr" \
             || fail "$file architecture is not x86_64"
-        grep -Eq 'Magic:[[:space:]]+0x0*20[bB]\b' <<< "$hdr" \
+        grep -Eq 'Magic:[[:space:]]+0x0*20[bB]([^0-9a-fA-F]|$)' <<< "$hdr" \
             || fail "$file optional header Magic is not PE32+ (0x20B)"
         grep -q 'IMAGE_FILE_DLL' <<< "$hdr" \
             || fail "$file is missing IMAGE_FILE_DLL characteristic"
@@ -434,24 +434,26 @@ detect_thread_model() {
 compiler_supports_flag() {
     local cc=$1
     local flag=$2
-    local tmp
-    tmp=$(mktemp "${TMPDIR:-/tmp}/wgl-zink-flag.XXXXXX.c")
+    local tmpdir tmp
+    tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/wgl-zink-flag.XXXXXX")
+    tmp="$tmpdir/probe.c"
     printf 'int garnet_probe(void) { return 0; }\n' > "$tmp"
     local rc=0
-    "$cc" "$flag" -c "$tmp" -o "${tmp}.o" >/dev/null 2>&1 || rc=$?
-    rm -f "$tmp" "${tmp}.o"
+    "$cc" "$flag" -c "$tmp" -o "$tmpdir/probe.o" >/dev/null 2>&1 || rc=$?
+    rm -rf "$tmpdir"
     return "$rc"
 }
 
 linker_supports_flag() {
     local cc=$1
     local flag=$2
-    local tmp
-    tmp=$(mktemp "${TMPDIR:-/tmp}/wgl-zink-ldflag.XXXXXX.c")
+    local tmpdir tmp
+    tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/wgl-zink-ldflag.XXXXXX")
+    tmp="$tmpdir/probe.c"
     printf 'int garnet_probe(void) { return 0; }\n' > "$tmp"
     local rc=0
-    "$cc" -shared "$flag" "$tmp" -o "${tmp}.dll" >/dev/null 2>&1 || rc=$?
-    rm -f "$tmp" "${tmp}.dll"
+    "$cc" -shared "$flag" "$tmp" -o "$tmpdir/probe.dll" >/dev/null 2>&1 || rc=$?
+    rm -rf "$tmpdir"
     return "$rc"
 }
 

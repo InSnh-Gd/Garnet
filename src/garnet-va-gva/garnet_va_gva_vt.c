@@ -28,6 +28,7 @@ enum garnet_apple_fence_state {
     GARNET_APPLE_FENCE_PENDING = 1,
     GARNET_APPLE_FENCE_RETIRED_OK = 2,
     GARNET_APPLE_FENCE_RETIRED_ERR = 3,
+    GARNET_APPLE_FENCE_RESERVED = 4,
 };
 
 struct garnet_apple_ctx;
@@ -145,19 +146,47 @@ static void vt_dev_release_encode_locked(struct garnet_apple_vt_dev *dev) {
     }
 }
 
+static void vt_dev_sweep_retired_fences_locked(struct garnet_apple_vt_dev *dev) {
+    for (uint32_t i = 0u; i < GARNET_VT_FENCE_TABLE_SLOTS; ++i) {
+        if ((dev->fences[i].state == GARNET_APPLE_FENCE_RETIRED_OK ||
+             dev->fences[i].state == GARNET_APPLE_FENCE_RETIRED_ERR) &&
+            dev->fences[i].ownerCtx == NULL) {
+            memset(&dev->fences[i], 0, sizeof(dev->fences[i]));
+            dev->fences[i].state = GARNET_APPLE_FENCE_FREE;
+        }
+    }
+}
+
 static struct garnet_apple_fence_entry *vt_dev_alloc_fence_locked(struct garnet_apple_vt_dev *dev,
                                                                   uint64_t *outAvdFence) {
-    for (uint32_t i = 0u; i < GARNET_VT_FENCE_TABLE_SLOTS; ++i) {
-        if (dev->fences[i].state == GARNET_APPLE_FENCE_FREE) {
-            dev->nextAvdFence++;
-            if (dev->nextAvdFence == 0ull) dev->nextAvdFence = 1ull;
-            *outAvdFence = dev->nextAvdFence;
-            memset(&dev->fences[i], 0, sizeof(dev->fences[i]));
-            dev->fences[i].avdFence = *outAvdFence;
-            return &dev->fences[i];
+    for (int pass = 0; pass < 2; ++pass) {
+        for (uint32_t i = 0u; i < GARNET_VT_FENCE_TABLE_SLOTS; ++i) {
+            if (dev->fences[i].state == GARNET_APPLE_FENCE_FREE) {
+                dev->nextAvdFence++;
+                if (dev->nextAvdFence == 0ull) dev->nextAvdFence = 1ull;
+                *outAvdFence = dev->nextAvdFence;
+                memset(&dev->fences[i], 0, sizeof(dev->fences[i]));
+                dev->fences[i].avdFence = *outAvdFence;
+                return &dev->fences[i];
+            }
+        }
+        if (pass == 0) {
+            vt_dev_sweep_retired_fences_locked(dev);
         }
     }
     return NULL;
+}
+
+static void vt_dev_free_fence_locked(struct garnet_apple_vt_dev *dev, uint64_t avdFence) {
+    if (avdFence == 0ull) return;
+    for (uint32_t i = 0u; i < GARNET_VT_FENCE_TABLE_SLOTS; ++i) {
+        if (dev->fences[i].state != GARNET_APPLE_FENCE_FREE &&
+            dev->fences[i].avdFence == avdFence) {
+            memset(&dev->fences[i], 0, sizeof(dev->fences[i]));
+            dev->fences[i].state = GARNET_APPLE_FENCE_FREE;
+            return;
+        }
+    }
 }
 
 static struct garnet_apple_fence_entry *vt_dev_find_fence_locked(struct garnet_apple_vt_dev *dev,
@@ -657,16 +686,32 @@ static int32_t garnet_apple_submit_command(void *userCtx,
         req.sliceCount = 0u;
         req.outputSurface = &vtSurf;
 
+        /* Pre-reserve a fence slot before submitting to VCN so slot exhaustion never orphans GPU work. */
+        pthread_mutex_lock(&dev->lock);
+        uint64_t avdFence = 0ull;
+        struct garnet_apple_fence_entry *fe = vt_dev_alloc_fence_locked(dev, &avdFence);
+        if (!fe) {
+            pthread_mutex_unlock(&dev->lock);
+            if (ownsSurface) CFRelease(surface);
+            return GARNET_AVD_ERR_UNAVAILABLE;
+        }
+        fe->state = GARNET_APPLE_FENCE_RESERVED;
+        fe->ownerCtx = ctx;
+        pthread_mutex_unlock(&dev->lock);
+
         uint64_t engineFence = 0ull;
         pthread_mutex_lock(&ctx->engineLock);
         const VkResult vr = garnet_vt_decode_engine_submit(ctx->decodeEngine, &req, &engineFence);
         pthread_mutex_unlock(&ctx->engineLock);
         if (ownsSurface) CFRelease(surface);
-        if (vr != VK_SUCCESS) return GARNET_AVD_ERR_CONTEXT_FAIL;
 
         pthread_mutex_lock(&dev->lock);
-        uint64_t avdFence = 0ull;
-        struct garnet_apple_fence_entry *fe = vt_dev_alloc_fence_locked(dev, &avdFence);
+        fe = vt_dev_find_fence_locked(dev, avdFence);
+        if (vr != VK_SUCCESS) {
+            vt_dev_free_fence_locked(dev, avdFence);
+            pthread_mutex_unlock(&dev->lock);
+            return GARNET_AVD_ERR_CONTEXT_FAIL;
+        }
         if (!fe) {
             pthread_mutex_unlock(&dev->lock);
             return GARNET_AVD_ERR_UNAVAILABLE;
@@ -705,16 +750,32 @@ static int32_t garnet_apple_submit_command(void *userCtx,
         req.outBitstream = desc->encodeOutData;
         req.outBitstreamCapacity = desc->encodeOutCapacity;
 
+        /* Pre-reserve a fence slot before submitting to VCN so slot exhaustion never orphans GPU work. */
+        pthread_mutex_lock(&dev->lock);
+        uint64_t avdFence = 0ull;
+        struct garnet_apple_fence_entry *fe = vt_dev_alloc_fence_locked(dev, &avdFence);
+        if (!fe) {
+            pthread_mutex_unlock(&dev->lock);
+            if (ownsSurface) CFRelease(surface);
+            return GARNET_AVD_ERR_UNAVAILABLE;
+        }
+        fe->state = GARNET_APPLE_FENCE_RESERVED;
+        fe->ownerCtx = ctx;
+        pthread_mutex_unlock(&dev->lock);
+
         uint64_t engineFence = 0ull;
         pthread_mutex_lock(&ctx->engineLock);
         const VkResult vr = garnet_vt_encode_engine_submit(ctx->encodeEngine, &req, &engineFence);
         pthread_mutex_unlock(&ctx->engineLock);
         if (ownsSurface) CFRelease(surface);
-        if (vr != VK_SUCCESS) return GARNET_AVD_ERR_CONTEXT_FAIL;
 
         pthread_mutex_lock(&dev->lock);
-        uint64_t avdFence = 0ull;
-        struct garnet_apple_fence_entry *fe = vt_dev_alloc_fence_locked(dev, &avdFence);
+        fe = vt_dev_find_fence_locked(dev, avdFence);
+        if (vr != VK_SUCCESS) {
+            vt_dev_free_fence_locked(dev, avdFence);
+            pthread_mutex_unlock(&dev->lock);
+            return GARNET_AVD_ERR_CONTEXT_FAIL;
+        }
         if (!fe) {
             pthread_mutex_unlock(&dev->lock);
             return GARNET_AVD_ERR_UNAVAILABLE;
@@ -853,6 +914,20 @@ static int32_t garnet_apple_query_fence(void *userCtx,
 #endif
 }
 
+static void garnet_apple_release_fence(void *userCtx, void *devPtr, uint64_t fence) {
+    (void)userCtx;
+#ifdef GARNET_VA_GVA_WITH_VT
+    struct garnet_apple_vt_dev *dev = (struct garnet_apple_vt_dev *)devPtr;
+    if (!dev || fence == 0ull) return;
+    pthread_mutex_lock(&dev->lock);
+    vt_dev_free_fence_locked(dev, fence);
+    pthread_mutex_unlock(&dev->lock);
+#else
+    (void)devPtr;
+    (void)fence;
+#endif
+}
+
 struct garnet_va_gva_backend garnet_va_gva_apple_backend(void) {
     struct garnet_va_gva_backend b;
     memset(&b, 0, sizeof(b));
@@ -863,6 +938,7 @@ struct garnet_va_gva_backend garnet_va_gva_apple_backend(void) {
     b.destroy_context = garnet_apple_destroy_context;
     b.submit_command = garnet_apple_submit_command;
     b.query_fence = garnet_apple_query_fence;
+    b.release_fence = garnet_apple_release_fence;
     return b;
 }
 

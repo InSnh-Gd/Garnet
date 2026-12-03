@@ -309,13 +309,28 @@ public enum VulkanRoutingManager {
         let sysURL = configURL(scope: .system, env: env)
         let decoder = JSONDecoder()
 
-        if let data = try? Data(contentsOf: sysURL),
-           let cfg = try? decoder.decode(VulkanRoutingConfig.self, from: data) {
-            return cfg
+        let userCfg: VulkanRoutingConfig? = {
+            guard let data = try? Data(contentsOf: userURL) else { return nil }
+            return try? decoder.decode(VulkanRoutingConfig.self, from: data)
+        }()
+        let sysCfg: VulkanRoutingConfig? = {
+            guard let data = try? Data(contentsOf: sysURL) else { return nil }
+            return try? decoder.decode(VulkanRoutingConfig.self, from: data)
+        }()
+
+        // Merge user wsiPresentMode preference over system globalRoutingEnabled so non-root
+        // Garnet.app WSI changes are never shadowed by /Library/Application Support/Garnet/vulkan-routing.json.
+        if let sysCfg, let userCfg {
+            return VulkanRoutingConfig(
+                globalRoutingEnabled: sysCfg.globalRoutingEnabled,
+                wsiPresentMode: userCfg.wsiPresentMode
+            )
         }
-        if let data = try? Data(contentsOf: userURL),
-           let cfg = try? decoder.decode(VulkanRoutingConfig.self, from: data) {
-            return cfg
+        if let userCfg {
+            return userCfg
+        }
+        if let sysCfg {
+            return sysCfg
         }
         let agentInstalled = FileManager.default.fileExists(atPath: env.url(forSystemPath: GarnetPaths.vulkanEnvAgentPath).path)
         return VulkanRoutingConfig(globalRoutingEnabled: agentInstalled, wsiPresentMode: .auto)
@@ -360,6 +375,14 @@ public enum VulkanRoutingManager {
         )
     }
 
+    private static func runLaunchctlSessionEnv(_ args: [String], env: HostEnvironment) {
+        let isSandbox = env.sysRoot.path != "/"
+        if !isSandbox && env.effectiveUID == 0, let guiUID = activeConsoleUID(env: env) {
+            _ = env.runner.run("/bin/launchctl", ["asuser", "\(guiUID)", "/bin/launchctl"] + args)
+        }
+        _ = env.runner.run("/bin/launchctl", args)
+    }
+
     @discardableResult
     public static func applySessionEnv(env: HostEnvironment) -> VulkanToggleResult {
         let cfg = loadConfig(env: env)
@@ -367,10 +390,10 @@ public enum VulkanRoutingManager {
         let advisory = steamRunning ? steamRestartAdvisoryText : nil
 
         if cfg.globalRoutingEnabled {
-            _ = env.runner.run("/bin/launchctl", ["setenv", "VK_DRIVER_FILES", GarnetPaths.vulkanICDPath])
-            _ = env.runner.run("/bin/launchctl", ["setenv", "VK_ICD_FILENAMES", GarnetPaths.vulkanICDPath])
-            _ = env.runner.run("/bin/launchctl", ["setenv", "LIBVULKAN_PATH", GarnetPaths.vulkanLoaderDylibPath])
-            _ = env.runner.run("/bin/launchctl", ["setenv", "GARNET_WSI_PRESENT_MODE", cfg.wsiPresentMode.rawValue])
+            runLaunchctlSessionEnv(["setenv", "VK_DRIVER_FILES", GarnetPaths.vulkanICDPath], env: env)
+            runLaunchctlSessionEnv(["setenv", "VK_ICD_FILENAMES", GarnetPaths.vulkanICDPath], env: env)
+            runLaunchctlSessionEnv(["setenv", "LIBVULKAN_PATH", GarnetPaths.vulkanLoaderDylibPath], env: env)
+            runLaunchctlSessionEnv(["setenv", "GARNET_WSI_PRESENT_MODE", cfg.wsiPresentMode.rawValue], env: env)
             return VulkanToggleResult(
                 enabled: true,
                 wsiPresentMode: cfg.wsiPresentMode,
@@ -394,7 +417,7 @@ public enum VulkanRoutingManager {
 
     public static func unsetSessionEnv(env: HostEnvironment) {
         for key in sessionEnvKeys {
-            _ = env.runner.run("/bin/launchctl", ["unsetenv", key])
+            runLaunchctlSessionEnv(["unsetenv", key], env: env)
         }
     }
 
@@ -491,7 +514,7 @@ public enum VulkanRoutingManager {
         try saveConfig(cfg, env: env, scope: scope)
 
         if cfg.globalRoutingEnabled {
-            _ = env.runner.run("/bin/launchctl", ["setenv", "GARNET_WSI_PRESENT_MODE", mode.rawValue])
+            runLaunchctlSessionEnv(["setenv", "GARNET_WSI_PRESENT_MODE", mode.rawValue], env: env)
         }
         let steamRunning = isSteamRunning(env: env)
         let expNote = mode.isExperimental ? " [EXPERIMENTAL]" : ""
@@ -505,7 +528,7 @@ public enum VulkanRoutingManager {
         )
     }
 
-    private static func activeConsoleUID(env: HostEnvironment) -> UInt32? {
+    internal static func activeConsoleUID(env: HostEnvironment) -> UInt32? {
         if env.effectiveUID != 0 {
             return env.effectiveUID
         }

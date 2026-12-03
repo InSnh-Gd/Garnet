@@ -86,9 +86,59 @@ static bool desc_is_eligible(const struct garnet_audio_display_desc *desc) {
 	return true;
 }
 
+static size_t utf8_truncate_len(const char *s, size_t max_bytes) {
+	const size_t len = strlen(s);
+	const size_t limit = (len < max_bytes) ? len : max_bytes;
+	size_t pos = 0u;
+	while (pos < limit) {
+		const unsigned char c = (unsigned char)s[pos];
+		size_t seq_len = 1u;
+		if ((c & 0x80u) == 0u) {
+			seq_len = 1u;
+		} else if ((c & 0xE0u) == 0xC0u && c >= 0xC2u) {
+			seq_len = 2u;
+		} else if ((c & 0xF0u) == 0xE0u) {
+			seq_len = 3u;
+		} else if ((c & 0xF8u) == 0xF0u && c <= 0xF4u) {
+			seq_len = 4u;
+		} else {
+			break;
+		}
+		if (pos + seq_len > limit) {
+			break;
+		}
+		bool valid = true;
+		for (size_t i = 1u; i < seq_len; ++i) {
+			if ((((unsigned char)s[pos + i]) & 0xC0u) != 0x80u) {
+				valid = false;
+				break;
+			}
+		}
+		if (!valid) {
+			break;
+		}
+		pos += seq_len;
+	}
+	return pos;
+}
+
 static void copy_string_bounded(char *dst, size_t dst_size, const char *src, const char *fallback) {
+	if (dst == NULL || dst_size == 0u) {
+		return;
+	}
+	const size_t max_bytes = dst_size - 1u;
 	const char *chosen = (src != NULL && src[0] != '\0') ? src : fallback;
-	snprintf(dst, dst_size, "%s", chosen);
+	if (chosen == NULL) {
+		dst[0] = '\0';
+		return;
+	}
+	size_t copy_len = utf8_truncate_len(chosen, max_bytes);
+	if (copy_len == 0u && chosen != fallback && fallback != NULL && fallback[0] != '\0') {
+		chosen = fallback;
+		copy_len = utf8_truncate_len(chosen, max_bytes);
+	}
+	memcpy(dst, chosen, copy_len);
+	dst[copy_len] = '\0';
 }
 
 static void schedule_dirty(struct garnet_audio_device_state *dev,
@@ -192,6 +242,22 @@ bool garnet_audio_parse_env_opt_out(const char *env_val) {
 	}
 	return streq_ci(env_val, "0") || streq_ci(env_val, "false") || streq_ci(env_val, "no") ||
 	       streq_ci(env_val, "off");
+}
+
+bool garnet_audio_is_garnet_framebuffer_class(const char *class_name) {
+	if (class_name == NULL || class_name[0] == '\0') {
+		return false;
+	}
+	return strcmp(class_name, "AMDGarnetPrimaryFramebuffer") == 0 ||
+	       strcmp(class_name, "GarnetFramebuffer") == 0;
+}
+
+bool garnet_audio_is_rdna4_pci_ids(uint32_t vendor_id, uint32_t device_id) {
+	if (vendor_id != 0x1002u) {
+		return false;
+	}
+	return (device_id >= 0x7550u && device_id <= 0x755Fu) ||
+	       (device_id >= 0x7590u && device_id <= 0x759Fu);
 }
 
 float garnet_audio_scalar_to_db(float scalar, float min_db, float max_db) {
@@ -443,10 +509,15 @@ garnet_audio_reconcile_displays(struct garnet_audio_core *core,
 				dev->nominal_sample_rate =
 				    pick_nominal_rate(dev->sample_rate_mask, desc->nominal_sample_rate);
 				res.controls_changed_mask |= (1u << s);
+				res.format_changed_mask |= (1u << s);
 			}
-			dev->max_channels = clamp_u32(desc->max_channels == 0u ? GARNET_AUDIO_MIN_CHANNELS
-			                                                       : desc->max_channels,
-			                              GARNET_AUDIO_MIN_CHANNELS, GARNET_AUDIO_MAX_CHANNELS);
+			const uint32_t new_max_channels =
+			    clamp_u32(desc->max_channels == 0u ? GARNET_AUDIO_MIN_CHANNELS : desc->max_channels,
+			              GARNET_AUDIO_MIN_CHANNELS, GARNET_AUDIO_MAX_CHANNELS);
+			if (new_max_channels != dev->max_channels) {
+				dev->max_channels = new_max_channels;
+				res.format_changed_mask |= (1u << s);
+			}
 			copy_string_bounded(dev->name, sizeof(dev->name), desc->name,
 			                    "External Display Audio");
 

@@ -87,6 +87,9 @@ typedef struct afmf_swapchain {
     const garnet_afmf_ml_backend_t *ml_backend;
     void *ml_ctx;
 
+    uint32_t in_flight_presents;
+    bool destroyed;
+
     struct afmf_swapchain *next;
 } afmf_swapchain_t;
 
@@ -96,6 +99,7 @@ typedef struct afmf_device {
     VkDevice device;
     VkPhysicalDevice physical_device;
     PFN_vkGetInstanceProcAddr next_gipa;
+    PFN_vkGetPhysicalDeviceFormatProperties next_get_format_props;
     bool active;
     bool strict;
     bool compute_ready;
@@ -195,10 +199,12 @@ typedef struct afmf_instance {
     PFN_vkDestroyInstance next_destroy_instance;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties next_get_queue_props;
     PFN_vkGetPhysicalDeviceMemoryProperties next_get_mem_props;
+    PFN_vkGetPhysicalDeviceFormatProperties next_get_format_props;
     struct afmf_instance *next;
 } afmf_instance_t;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_swapchain_cond = PTHREAD_COND_INITIALIZER;
 static afmf_instance_t *g_instances = NULL;
 static afmf_device_t *g_devices = NULL;
 static afmf_swapchain_t *g_swapchains = NULL;
@@ -738,9 +744,44 @@ static void afmf_destroy_swapchain_resources(afmf_swapchain_t *sc) {
     sc->resources_ready = false;
 }
 
+static VkFormat afmf_storage_format_for_swapchain(const afmf_device_t *dev, VkFormat swapchain_fmt) {
+    VkFormat storage_fmt = VK_FORMAT_UNDEFINED;
+    switch (swapchain_fmt) {
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SRGB:
+        storage_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+        break;
+    case VK_FORMAT_B8G8R8A8_UNORM:
+    case VK_FORMAT_B8G8R8A8_SRGB:
+        storage_fmt = VK_FORMAT_B8G8R8A8_UNORM;
+        break;
+    default:
+        return VK_FORMAT_UNDEFINED;
+    }
+
+    if (dev && dev->next_get_format_props && dev->physical_device != VK_NULL_HANDLE) {
+        VkFormatProperties fp = {0};
+        dev->next_get_format_props(dev->physical_device, storage_fmt, &fp);
+        const VkFormatFeatureFlags required =
+            VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        if ((fp.optimalTilingFeatures & required) != required) {
+            return VK_FORMAT_UNDEFINED;
+        }
+    }
+    return storage_fmt;
+}
+
 static bool afmf_init_swapchain_resources(afmf_swapchain_t *sc) {
     afmf_device_t *dev = sc->dev;
     if (!dev->compute_ready || sc->extent.width == 0u || sc->extent.height == 0u) {
+        return false;
+    }
+
+    VkFormat color_fmt = afmf_storage_format_for_swapchain(dev, sc->format);
+    if (color_fmt == VK_FORMAT_UNDEFINED) {
         return false;
     }
 
@@ -758,12 +799,12 @@ static bool afmf_init_swapchain_resources(afmf_swapchain_t *sc) {
     VkImageUsageFlags interp_usage =
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 
-    if (!afmf_create_image_slot(dev, sc->format, full, color_usage, &sc->prev_color) ||
-        !afmf_create_image_slot(dev, sc->format, full, color_usage, &sc->curr_color) ||
+    if (!afmf_create_image_slot(dev, color_fmt, full, color_usage, &sc->prev_color) ||
+        !afmf_create_image_slot(dev, color_fmt, full, color_usage, &sc->curr_color) ||
         !afmf_create_image_slot(dev, VK_FORMAT_R16_SFLOAT, luma, luma_usage, &sc->prev_luma) ||
         !afmf_create_image_slot(dev, VK_FORMAT_R16_SFLOAT, luma, luma_usage, &sc->curr_luma) ||
         !afmf_create_image_slot(dev, VK_FORMAT_R16G16B16A16_SFLOAT, grid, luma_usage, &sc->flow_conf) ||
-        !afmf_create_image_slot(dev, VK_FORMAT_R8G8B8A8_UNORM, full, interp_usage, &sc->interp_color)) {
+        !afmf_create_image_slot(dev, color_fmt, full, interp_usage, &sc->interp_color)) {
         goto fail;
     }
 
@@ -1301,8 +1342,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL afmf_CreateSwapchainKHR(
 
     VkSwapchainCreateInfoKHR ci = *pCreateInfo;
     bool augmented = false;
-    if (dev->compute_ready) {
-        ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    bool fell_back_no_transfer = false;
+    const VkImageUsageFlags required_transfer =
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const bool orig_has_transfer =
+        (pCreateInfo->imageUsage & required_transfer) == required_transfer;
+    const VkFormat storage_fmt = afmf_storage_format_for_swapchain(dev, pCreateInfo->imageFormat);
+    if (dev->compute_ready && storage_fmt != VK_FORMAT_UNDEFINED) {
+        ci.imageUsage |= required_transfer;
         if (ci.minImageCount < 3u) ci.minImageCount = 3u;
         augmented = true;
     }
@@ -1310,6 +1357,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL afmf_CreateSwapchainKHR(
     VkResult r = dev->next_create_swapchain(device, &ci, pAllocator, pSwapchain);
     if (r != VK_SUCCESS && augmented) {
         r = dev->next_create_swapchain(device, pCreateInfo, pAllocator, pSwapchain);
+        if (!orig_has_transfer) {
+            fell_back_no_transfer = true;
+        }
     }
     if (r != VK_SUCCESS) return r;
 
@@ -1341,7 +1391,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL afmf_CreateSwapchainKHR(
     }
 
     afmf_refresh_swapchain_hz(dev, sc);
-    if (sc->image_count >= 2u) {
+    if (sc->image_count >= 2u && !fell_back_no_transfer && storage_fmt != VK_FORMAT_UNDEFINED) {
         (void)afmf_init_swapchain_resources(sc);
     }
 
@@ -1365,9 +1415,13 @@ static VKAPI_ATTR void VKAPI_CALL afmf_DestroySwapchainKHR(
         if ((*pp)->handle == swapchain) {
             found = *pp;
             *pp = found->next;
+            found->destroyed = true;
             break;
         }
         pp = &(*pp)->next;
+    }
+    while (found && found->in_flight_presents > 0u) {
+        pthread_cond_wait(&g_swapchain_cond, &g_lock);
     }
     pthread_mutex_unlock(&g_lock);
 
@@ -1380,6 +1434,20 @@ static VKAPI_ATTR void VKAPI_CALL afmf_DestroySwapchainKHR(
     }
 }
 
+static void afmf_drain_acquire_semaphore(afmf_device_t *dev, afmf_swapchain_t *sc, VkQueue fallback_queue) {
+    VkQueue submit_q = (dev && dev->compute_queue) ? dev->compute_queue : fallback_queue;
+    if (!dev || !submit_q || !dev->next_queue_submit || sc->acquire_sem == VK_NULL_HANDLE) {
+        return;
+    }
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.waitSemaphoreCount = 1u;
+    si.pWaitSemaphores = &sc->acquire_sem;
+    si.pWaitDstStageMask = &wait_stage;
+    (void)dev->next_queue_submit(submit_q, 1u, &si, VK_NULL_HANDLE);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL afmf_QueuePresentKHR(
     VkQueue queue,
     const VkPresentInfoKHR *pPresentInfo
@@ -1389,16 +1457,27 @@ static VKAPI_ATTR VkResult VKAPI_CALL afmf_QueuePresentKHR(
     afmf_swapchain_t *sc = (dev && dev->active && pPresentInfo && pPresentInfo->swapchainCount == 1u)
         ? find_swapchain_locked(pPresentInfo->pSwapchains[0])
         : NULL;
+    if (sc && sc->destroyed) {
+        sc = NULL;
+    }
+    if (sc) {
+        sc->in_flight_presents++;
+    }
     pthread_mutex_unlock(&g_lock);
 
-    if (!dev || !dev->next_queue_present) return VK_ERROR_DEVICE_LOST;
+    VkResult present_result = VK_ERROR_DEVICE_LOST;
+    if (!dev || !dev->next_queue_present) {
+        goto done;
+    }
     if (!dev->active || !sc) {
-        return dev->next_queue_present(queue, pPresentInfo);
+        present_result = dev->next_queue_present(queue, pPresentInfo);
+        goto done;
     }
 
     uint32_t curr_idx = pPresentInfo->pImageIndices[0];
     if (curr_idx >= sc->image_count) {
-        return dev->next_queue_present(queue, pPresentInfo);
+        present_result = dev->next_queue_present(queue, pPresentInfo);
+        goto done;
     }
 
     afmf_refresh_swapchain_hz(dev, sc);
@@ -1448,45 +1527,67 @@ static VKAPI_ATTR VkResult VKAPI_CALL afmf_QueuePresentKHR(
         uint32_t interp_idx = UINT32_MAX;
         VkResult ar = dev->next_acquire_next_image(
             dev->device, sc->handle, UINT64_C(2000000), sc->acquire_sem, VK_NULL_HANDLE, &interp_idx);
-        if (ar == VK_SUCCESS && interp_idx < sc->image_count && interp_idx != curr_idx &&
-            afmf_submit_finalize_frame(dev, sc, queue, true, dec.dt_ns, sc->images[interp_idx])) {
+        const bool acquired = (ar == VK_SUCCESS || ar == VK_SUBOPTIMAL_KHR);
+        if (acquired) {
+            if (interp_idx < sc->image_count && interp_idx != curr_idx &&
+                afmf_submit_finalize_frame(dev, sc, queue, true, dec.dt_ns, sc->images[interp_idx])) {
 
-            VkPresentTimingInfoEXT interp_ti = {0};
-            interp_ti.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT;
-            interp_ti.targetTime = dec.t_interp_ns;
-            interp_ti.targetTimeDomainPresentStage = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT;
+                VkPresentTimingInfoEXT interp_ti = {0};
+                interp_ti.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT;
+                interp_ti.targetTime = dec.t_interp_ns;
+                interp_ti.targetTimeDomainPresentStage = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT;
 
-            VkPresentTimingsInfoEXT interp_tis = {0};
-            interp_tis.sType = VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT;
-            interp_tis.swapchainCount = 1u;
-            interp_tis.pTimingInfos = &interp_ti;
+                VkPresentTimingsInfoEXT interp_tis = {0};
+                interp_tis.sType = VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT;
+                interp_tis.swapchainCount = 1u;
+                interp_tis.pTimingInfos = &interp_ti;
 
-            VkPresentInfoKHR interp_pi = {0};
-            interp_pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-            interp_pi.pNext = dev->has_present_timing ? &interp_tis : NULL;
-            interp_pi.waitSemaphoreCount = 1u;
-            interp_pi.pWaitSemaphores = &sc->interp_done_sem;
-            interp_pi.swapchainCount = 1u;
-            interp_pi.pSwapchains = &sc->handle;
-            interp_pi.pImageIndices = &interp_idx;
-            (void)dev->next_queue_present(queue, &interp_pi);
+                VkPresentInfoKHR interp_pi = {0};
+                interp_pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+                interp_pi.pNext = dev->has_present_timing ? &interp_tis : NULL;
+                interp_pi.waitSemaphoreCount = 1u;
+                interp_pi.pWaitSemaphores = &sc->interp_done_sem;
+                interp_pi.swapchainCount = 1u;
+                interp_pi.pSwapchains = &sc->handle;
+                interp_pi.pImageIndices = &interp_idx;
+                (void)dev->next_queue_present(queue, &interp_pi);
 
-            VkPresentTimingInfoEXT real_ti = {0};
-            real_ti.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT;
-            real_ti.targetTime = dec.t_real_ns;
-            real_ti.targetTimeDomainPresentStage = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT;
+                VkPresentTimingInfoEXT real_ti = {0};
+                real_ti.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT;
+                real_ti.targetTime = dec.t_real_ns;
+                real_ti.targetTimeDomainPresentStage = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT;
 
-            VkPresentTimingsInfoEXT real_tis = {0};
-            real_tis.sType = VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT;
-            real_tis.pNext = pPresentInfo->pNext;
-            real_tis.swapchainCount = 1u;
-            real_tis.pTimingInfos = &real_ti;
+                VkPresentTimingsInfoEXT real_tis = {0};
+                real_tis.sType = VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT;
+                real_tis.pNext = pPresentInfo->pNext;
+                real_tis.swapchainCount = 1u;
+                real_tis.pTimingInfos = &real_ti;
 
-            VkPresentInfoKHR real_pi = *pPresentInfo;
-            real_pi.pNext = dev->has_present_timing ? &real_tis : pPresentInfo->pNext;
-            real_pi.waitSemaphoreCount = 1u;
-            real_pi.pWaitSemaphores = &sc->real_done_sem;
-            return dev->next_queue_present(queue, &real_pi);
+                VkPresentInfoKHR real_pi = *pPresentInfo;
+                real_pi.pNext = dev->has_present_timing ? &real_tis : pPresentInfo->pNext;
+                real_pi.waitSemaphoreCount = 1u;
+                real_pi.pWaitSemaphores = &sc->real_done_sem;
+                present_result = dev->next_queue_present(queue, &real_pi);
+                if (present_result == VK_SUCCESS && ar == VK_SUBOPTIMAL_KHR) {
+                    present_result = VK_SUBOPTIMAL_KHR;
+                }
+                goto done;
+            }
+
+            /* Acquired image/semaphore but could not submit interpolation: release image
+             * and consume acquire_sem so subsequent acquires never deadlock. */
+            if (interp_idx < sc->image_count && interp_idx != curr_idx) {
+                VkPresentInfoKHR release_pi = {0};
+                release_pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+                release_pi.waitSemaphoreCount = 1u;
+                release_pi.pWaitSemaphores = &sc->acquire_sem;
+                release_pi.swapchainCount = 1u;
+                release_pi.pSwapchains = &sc->handle;
+                release_pi.pImageIndices = &interp_idx;
+                (void)dev->next_queue_present(queue, &release_pi);
+            } else {
+                afmf_drain_acquire_semaphore(dev, sc, queue);
+            }
         }
     }
 
@@ -1496,7 +1597,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL afmf_QueuePresentKHR(
             VkPresentInfoKHR fallback_pi = *pPresentInfo;
             fallback_pi.waitSemaphoreCount = 0u;
             fallback_pi.pWaitSemaphores = NULL;
-            return dev->next_queue_present(queue, &fallback_pi);
+            present_result = dev->next_queue_present(queue, &fallback_pi);
+            goto done;
         }
     }
 
@@ -1504,9 +1606,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL afmf_QueuePresentKHR(
         VkPresentInfoKHR real_pi = *pPresentInfo;
         real_pi.waitSemaphoreCount = 1u;
         real_pi.pWaitSemaphores = &sc->real_done_sem;
-        return dev->next_queue_present(queue, &real_pi);
+        present_result = dev->next_queue_present(queue, &real_pi);
+        goto done;
     }
-    return dev->next_queue_present(queue, pPresentInfo);
+    present_result = dev->next_queue_present(queue, pPresentInfo);
+
+done:
+    if (sc) {
+        pthread_mutex_lock(&g_lock);
+        if (sc->in_flight_presents > 0u) {
+            sc->in_flight_presents--;
+        }
+        if (sc->in_flight_presents == 0u && sc->destroyed) {
+            pthread_cond_broadcast(&g_swapchain_cond);
+        }
+        pthread_mutex_unlock(&g_lock);
+    }
+    return present_result;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL afmf_CreateInstance(
@@ -1546,6 +1662,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL afmf_CreateInstance(
             next_gipa(*pInstance, "vkGetPhysicalDeviceQueueFamilyProperties");
         inst->next_get_mem_props = (PFN_vkGetPhysicalDeviceMemoryProperties)
             next_gipa(*pInstance, "vkGetPhysicalDeviceMemoryProperties");
+        inst->next_get_format_props = (PFN_vkGetPhysicalDeviceFormatProperties)
+            next_gipa(*pInstance, "vkGetPhysicalDeviceFormatProperties");
     }
 
     pthread_mutex_lock(&g_lock);
@@ -1642,6 +1760,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL afmf_CreateDevice(
     VkInstance vk_inst = inst ? inst->instance : VK_NULL_HANDLE;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties get_queue_props = inst ? inst->next_get_queue_props : NULL;
     PFN_vkGetPhysicalDeviceMemoryProperties get_mem_props = inst ? inst->next_get_mem_props : NULL;
+    PFN_vkGetPhysicalDeviceFormatProperties get_format_props = inst ? inst->next_get_format_props : NULL;
     pthread_mutex_unlock(&g_lock);
 
     PFN_vkCreateDevice next_cd = (PFN_vkCreateDevice)next_gipa(vk_inst, "vkCreateDevice");
@@ -1658,6 +1777,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL afmf_CreateDevice(
     dev->device = *pDevice;
     dev->physical_device = physicalDevice;
     dev->next_gipa = next_gipa;
+    dev->next_get_format_props = get_format_props;
     dev->active = inst_active;
     dev->strict = inst_strict;
     dev->next_gdpa = next_gdpa;
@@ -1789,10 +1909,16 @@ static VKAPI_ATTR void VKAPI_CALL afmf_DestroyDevice(
         if ((*spp)->dev == found) {
             afmf_swapchain_t *sc = *spp;
             *spp = sc->next;
+            sc->destroyed = true;
             sc->next = orphans;
             orphans = sc;
         } else {
             spp = &(*spp)->next;
+        }
+    }
+    for (afmf_swapchain_t *sc = orphans; sc != NULL; sc = sc->next) {
+        while (sc->in_flight_presents > 0u) {
+            pthread_cond_wait(&g_swapchain_cond, &g_lock);
         }
     }
     pthread_mutex_unlock(&g_lock);

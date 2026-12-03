@@ -1826,17 +1826,58 @@ static void test_shared_va_gva_engine(void) {
            atomic_load(&m.liveQueryPools) == 0);
 }
 
+static void test_pr_encoder_pixel_formats_color_and_props(void) {
+    uint32_t fmts[5] = { 0 };
+    /* H.264 without encodeRgb: only 420v, 420f (forces VT auto-convert from 2vuy/v210/BGRA). */
+    assert(garnet_vt_encoder_pixel_formats(GARNET_VT_CODEC_FOURCC_H264, false, fmts, 5u) == 2u);
+    assert(fmts[0] == GARNET_VT_PIXFMT_420V && fmts[1] == GARNET_VT_PIXFMT_420F);
+
+    /* H.264 with encodeRgb: 420v, 420f, BGRA. */
+    assert(garnet_vt_encoder_pixel_formats(GARNET_VT_CODEC_FOURCC_H264, true, fmts, 5u) == 3u);
+    assert(fmts[2] == GARNET_VT_PIXFMT_BGRA);
+
+    /* HEVC & AV1 without encodeRgb: 420v, 420f, x420, xf20. */
+    assert(garnet_vt_encoder_pixel_formats(GARNET_VT_CODEC_FOURCC_HEVC, false, fmts, 5u) == 4u);
+    assert(fmts[2] == GARNET_VT_PIXFMT_X420 && fmts[3] == GARNET_VT_PIXFMT_XF20);
+    assert(garnet_vt_encoder_pixel_formats(GARNET_VT_CODEC_FOURCC_AV1, true, fmts, 5u) == 5u);
+    assert(fmts[4] == GARNET_VT_PIXFMT_BGRA);
+
+    /* Color code point policy: Unspecified (2) is valid with specified=false; Rec.709 (1) has specified=true; 0/>255 fail. */
+    bool spec = true;
+    uint8_t code = 0u;
+    assert(garnet_vt_color_code_policy(2, &spec, &code) && !spec && code == 2u);
+    assert(garnet_vt_color_code_policy(1, &spec, &code) && spec && code == 1u);
+    assert(!garnet_vt_color_code_policy(0, &spec, &code));
+    assert(!garnet_vt_color_code_policy(-1, &spec, &code));
+    assert(!garnet_vt_color_code_policy(256, &spec, &code));
+
+    /* Benign Premiere Pro VT properties are accepted; unknown keys stay rejected. */
+    assert(garnet_vt_is_benign_encoder_property_key("CleanAperture"));
+    assert(garnet_vt_is_benign_encoder_property_key("PixelAspectRatio"));
+    assert(garnet_vt_is_benign_encoder_property_key("FieldCount"));
+    assert(garnet_vt_is_benign_encoder_property_key("SourceFrameCount"));
+    assert(garnet_vt_is_benign_encoder_property_key("ExpectedDuration"));
+    assert(garnet_vt_is_benign_encoder_property_key("AllowOpenGOP"));
+    assert(garnet_vt_is_benign_encoder_property_key("MoreFramesBeforeStart"));
+    assert(garnet_vt_is_benign_encoder_property_key("MoreFramesAfterEnd"));
+    assert(garnet_vt_is_benign_encoder_property_key("BaseLayerFrameRate"));
+    assert(!garnet_vt_is_benign_encoder_property_key("BogusUnknownKey"));
+    assert(!garnet_vt_is_benign_encoder_property_key(NULL));
+}
+
 int main(void) {
     test_queue_locking_and_shared_device();
-    puts("PASS 1/5 Per-queue VkQueue locking, RADV bundle path, and refcounted shared device");
+    puts("PASS 1/6 Per-queue VkQueue locking, RADV bundle path, and refcounted shared device");
     test_async_3slot_ring_pipeline();
-    puts("PASS 2/5 Bounded 3-slot async decode/encode ring pipeline and clean Flush drain");
+    puts("PASS 2/6 Bounded 3-slot async decode/encode ring pipeline and clean Flush drain");
     test_fault_recovery_and_async_teardown();
-    puts("PASS 3/5 Fault recovery, MalfunctionErr mapping, DPB clear, and async wedged-session teardown");
+    puts("PASS 3/6 Fault recovery, MalfunctionErr mapping, DPB clear, and async wedged-session teardown");
     test_edge_cases_and_telemetry();
-    puts("PASS 4/5 Portrait zero-copy IOSurface, VP9 SVC >2x fail-closed, AV1 10/12-bit + grain, HEVC HDR, 1/fps telemetry");
+    puts("PASS 4/6 Portrait zero-copy IOSurface, VP9 SVC >2x fail-closed, AV1 10/12-bit + grain, HEVC HDR, 1/fps telemetry");
     test_shared_va_gva_engine();
-    puts("PASS 5/5 Shared C H.264/HEVC decode & H.264 encode engine interface with concurrent stress");
-    puts("ALL 5/5 GARNET-VT CORE HARDENING SUITES PASSED");
+    puts("PASS 5/6 Shared C H.264/HEVC decode & H.264 encode engine interface with concurrent stress");
+    test_pr_encoder_pixel_formats_color_and_props();
+    puts("PASS 6/6 PR encoder pixel formats, Unspecified color VUI omit, and benign NLE property allowlist");
+    puts("ALL 6/6 GARNET-VT CORE HARDENING SUITES PASSED");
     return 0;
 }

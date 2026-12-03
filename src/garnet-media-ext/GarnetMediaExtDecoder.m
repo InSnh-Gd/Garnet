@@ -827,27 +827,40 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
         return;
     }
 
-    struct garnet_vt_ring_slot *slot = NULL;
-    struct me_retire_ctx pollCtx = { .state = state, .emit = NULL };
-    VkResult result = garnet_vt_ring_acquire_slot(device, &state->ring, &state->imports, true, true,
-                                                  GARNET_VT_DEFAULT_TIMEOUT_NS, me_slot_complete, &pollCtx, &slot);
+    const size_t rawLength = garnet_vt_sample_length(sampleBuffer);
     size_t sampleBytes = 0;
     struct garnet_vt_av1_tu_result summary = { .outputMirrorIndex = -1, .outputDpbSlot = -1 };
+    VkResult result = ensure_vp9_sample_buffer(state, rawLength);
     if (result == VK_SUCCESS) {
-        result = garnet_vt_ring_ensure_bitstream(device, &state->video, &state->profile.info, slot,
-                                                 garnet_vt_sample_length(sampleBuffer), GARNET_ME_MAX_SAMPLE_BYTES);
+        struct garnet_vt_bitstream stagingBs = {
+            .mapping = state->vp9Sample,
+            .bytes = state->vp9SampleCapacity,
+        };
+        result = garnet_vt_copy_av1_sample(sampleBuffer, &stagingBs, &sampleBytes);
     }
-    if (result == VK_SUCCESS) result = garnet_vt_copy_av1_sample(sampleBuffer, &slot->bitstream, &sampleBytes);
     if (result == VK_SUCCESS) {
-        result = garnet_vt_inspect_av1_tu(&state->av1Parameters, slot->bitstream.mapping, sampleBytes,
+        result = garnet_vt_inspect_av1_tu(&state->av1Parameters, state->vp9Sample, sampleBytes,
                                           state->coded, &state->av1, &summary);
     }
     if (result == VK_SUCCESS && me_has_inflight_av1_conflict(state, &summary)) {
         if (!wait_me_ring_slot_locked(state, true)) {
-            garnet_vt_ring_abort_slot(&state->ring, &state->imports, slot);
             pthread_mutex_unlock(&state->frameLock);
             completionHandler(NULL, MEDecodeFrameNoStatus, make_me_error(GARNET_ME_ERR_INTERNAL, @"Decoder session poisoned"));
             return;
+        }
+        /* Re-copy and re-inspect after frameLock was dropped during conflict drain. */
+        result = ensure_vp9_sample_buffer(state, rawLength);
+        if (result == VK_SUCCESS) {
+            struct garnet_vt_bitstream stagingBs = {
+                .mapping = state->vp9Sample,
+                .bytes = state->vp9SampleCapacity,
+            };
+            result = garnet_vt_copy_av1_sample(sampleBuffer, &stagingBs, &sampleBytes);
+        }
+        if (result == VK_SUCCESS) {
+            summary = (struct garnet_vt_av1_tu_result){ .outputMirrorIndex = -1, .outputDpbSlot = -1 };
+            result = garnet_vt_inspect_av1_tu(&state->av1Parameters, state->vp9Sample, sampleBytes,
+                                              state->coded, &state->av1, &summary);
         }
     }
     if (result == VK_SUCCESS && summary.requiresSessionResize) {
@@ -891,7 +904,6 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
             NSError *allocErr = nil;
             buffer = [self.pixelBufferManager createPixelBufferAndReturnError:&allocErr];
             if (!buffer) {
-                garnet_vt_ring_abort_slot(&state->ring, &state->imports, slot);
                 pthread_mutex_unlock(&state->frameLock);
                 completionHandler(NULL, MEDecodeFrameNoStatus,
                                   allocErr ?: make_me_error(GARNET_ME_ERR_ALLOCATION, @"Pixel buffer allocation failed"));
@@ -903,18 +915,32 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
         }
     }
 
+    struct garnet_vt_ring_slot *slot = NULL;
+    struct me_retire_ctx pollCtx = { .state = state, .emit = NULL };
     struct garnet_vt_av1_dpb pendingAv1 = {0};
     struct garnet_vt_av1_tu_result tuResult = { .outputMirrorIndex = -1, .outputDpbSlot = -1 };
     struct garnet_vt_optimal_image *downloadImg = NULL;
 
     if (result == VK_SUCCESS && (summary.decodeCount || needOutputBuffer)) {
-        state->activeFlushSlot = slot;
-        const VkCommandBuffer videoCmd = summary.decodeCount ? slot->videoCmd : VK_NULL_HANDLE;
-        result = garnet_vt_record_av1_tu(device, &state->video, &state->av1Parameters, videoCmd,
-                                         &slot->bitstream, sampleBytes, state->coded, scratchOutput,
-                                         state->av1Mirrors, state->slotImages, &state->av1,
-                                         &pendingAv1, flush_video_step, state, &tuResult);
-        state->activeFlushSlot = NULL;
+        result = garnet_vt_ring_acquire_slot(device, &state->ring, &state->imports,
+                                             summary.decodeCount != 0, needOutputBuffer,
+                                             GARNET_VT_DEFAULT_TIMEOUT_NS, me_slot_complete, &pollCtx, &slot);
+        if (result == VK_SUCCESS) {
+            result = garnet_vt_ring_ensure_bitstream(device, &state->video, &state->profile.info, slot,
+                                                     sampleBytes, GARNET_ME_MAX_SAMPLE_BYTES);
+        }
+        if (result == VK_SUCCESS && sampleBytes > 0) {
+            memcpy(slot->bitstream.mapping, state->vp9Sample, sampleBytes);
+        }
+        if (result == VK_SUCCESS) {
+            state->activeFlushSlot = slot;
+            const VkCommandBuffer videoCmd = summary.decodeCount ? slot->videoCmd : VK_NULL_HANDLE;
+            result = garnet_vt_record_av1_tu(device, &state->video, &state->av1Parameters, videoCmd,
+                                             &slot->bitstream, sampleBytes, state->coded, scratchOutput,
+                                             state->av1Mirrors, state->slotImages, &state->av1,
+                                             &pendingAv1, flush_video_step, state, &tuResult);
+            state->activeFlushSlot = NULL;
+        }
         if (result == VK_SUCCESS && needOutputBuffer && tuResult.hasOutput) {
             VkExtent2D recordedExtent = {0};
             if (!garnet_me_resolve_output_extent(tuResult.outputExtent.width, tuResult.outputExtent.height,

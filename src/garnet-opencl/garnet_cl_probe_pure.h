@@ -13,9 +13,9 @@
 #define GARNET_CL_PROBE_MAX_CANDIDATES 32u
 #define GARNET_CL_PROBE_PATH_MAX       512u
 
-/* OpenCL 3.0 requires a positive non-zero CL_DEVICE_MAX_CLOCK_FREQUENCY.
- * Used only when OS clock telemetry and core-clock timestampPeriod are unavailable. */
-#define GARNET_CL_FALLBACK_MAX_CLOCK_MHZ 1000u
+/* Report 0 MHz (unknown) rather than fabricating a synthetic 1000 MHz clock when
+ * OS/driver telemetry and core-clock timestampPeriod are unavailable. */
+#define GARNET_CL_FALLBACK_MAX_CLOCK_MHZ 0u
 
 static inline void garnet_cl_probe_push_unique(
     char out[][GARNET_CL_PROBE_PATH_MAX],

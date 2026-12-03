@@ -432,7 +432,7 @@ struct StatusTroubleshootView: View {
     private func smuUnverifiedWarning(_ st: RuntimeStatusReport) -> String {
         let ver = st.smuDriverIfVersion ?? "unknown"
         let rangeNote = st.smuMetricsPlausible == false ? " Range check FAILED." : ""
-        return "SMU PMFW interface \(ver) is outside the verified telemetry layout (0x2e–0x33).\(rangeNote) Reported clocks and sensors may be inaccurate."
+        return "SMU PMFW interface \(ver) is outside the verified telemetry layout (0x2e–0x33 for SMU 14.0.2 / Navi 44; 0x2e–0x36 for SMU 14.0.3 / Navi 48).\(rangeNote) Reported clocks and sensors may be inaccurate."
     }
 
     private func watchdogLabel(_ status: BootWatchdogStatus) -> String {

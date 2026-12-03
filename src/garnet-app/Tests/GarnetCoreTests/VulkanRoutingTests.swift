@@ -364,9 +364,9 @@ func runVulkanRoutingTests(tempRoot: URL, check: (String, Bool) -> Void) throws 
     check("Steam override uses macOS open --env command, backs up VDF, and preserves user args",
           ov1.changed
           && ov1.backupPath != nil
-          && ov1.updatedLaunchOptions.contains("/bin/sh -c \"open --env GARNET_VULKAN_LAUNCH=1")
+          && ov1.updatedLaunchOptions.contains("/bin/sh -c 'open --env GARNET_VULKAN_LAUNCH=1")
           && ov1.updatedLaunchOptions.contains("--args -novid -fullscreen")
-          && ov2.updatedLaunchOptions.hasPrefix("FOO=1 /bin/sh -c \"open --env GARNET_VULKAN_LAUNCH=1")
+          && ov2.updatedLaunchOptions.hasPrefix("FOO=1 /bin/sh -c 'open --env GARNET_VULKAN_LAUNCH=1")
           && ov2.updatedLaunchOptions.hasSuffix("-windowed"))
 
     let ov1Repeat = try VulkanRoutingManager.updateSteamLocalConfig(vdfURL: vdfURL, appId: "227300", overrideEnabled: true, env: env)
@@ -425,13 +425,14 @@ func runVulkanRoutingTests(tempRoot: URL, check: (String, Bool) -> Void) throws 
     runner.allowDyldEntitlement = false
     let t4bRes = try VulkanRoutingManager.enableBottle(nameOrPath: "Win11DX11", env: env)
     let t4bConf = try String(contentsOf: cxConfURL, encoding: .utf8)
-    let mirrorURL = env.url(forSystemPath: GarnetPaths.vulkanCXRootMirrorDir)
+    let mirrorURL = VulkanRoutingManager.cxRootMirrorURL(env: env)
     let swappedMvkTarget = VulkanRoutingManager.readSymlinkTarget(at: mirrorURL.appendingPathComponent("lib64/libMoltenVK.dylib"))
     let siblingLibTarget = VulkanRoutingManager.readSymlinkTarget(at: mirrorURL.appendingPathComponent("lib64/libwine.1.dylib"))
     let stockMvkBytes = try Data(contentsOf: cxShared.appendingPathComponent("lib64/libMoltenVK.dylib"))
     let t4bPlan = try VulkanRoutingManager.prepareBottleRun(nameOrPath: "Win11DX11", commandArgs: ["steam.exe"], env: env)
-    check("Bottle T4b builds external space-free CX_ROOT symlink mirror with zero CrossOver.app edits and zero DYLD_*",
+    check("Bottle T4b builds external space-free user-writable CX_ROOT symlink mirror with zero CrossOver.app edits and zero DYLD_*",
           t4bRes.strategy == .t4bCxRootMirror
+          && mirrorURL.path.hasSuffix("/Users/Shared/Garnet/cxroot-501")
           && swappedMvkTarget == GarnetPaths.vulkanMvkBridgeDylibPath
           && siblingLibTarget == cxShared.appendingPathComponent("lib64/libwine.1.dylib").path
           && stockMvkBytes == Data("stock-mvk\n".utf8)
@@ -440,6 +441,20 @@ func runVulkanRoutingTests(tempRoot: URL, check: (String, Bool) -> Void) throws 
           && !t4bConf.contains("CX_GRAPHICS_BACKEND")
           && t4bPlan.environment["CX_ROOT"] == mirrorURL.path
           && t4bPlan.executablePath == mirrorURL.appendingPathComponent("bin/wine").path)
+
+    // 5c. User WSI present mode merges over system vulkan-routing.json; Steam quoting handles spaces & interior quotes
+    try VulkanRoutingManager.saveConfig(VulkanRoutingConfig(globalRoutingEnabled: true, wsiPresentMode: .auto), env: env, scope: .system)
+    try VulkanRoutingManager.saveConfig(VulkanRoutingConfig(globalRoutingEnabled: true, wsiPresentMode: .vramShadow), env: env, scope: .user)
+    let mergedCfg = VulkanRoutingManager.loadConfig(env: env)
+    check("User WSI present mode is not shadowed by system vulkan-routing.json",
+          mergedCfg.globalRoutingEnabled && mergedCfg.wsiPresentMode == .vramShadow)
+
+    let quotedSteam = VulkanRoutingManager.injectGarnetSteamLaunchOptions(existing: "+name \"Player 1\" -dx11", wsiMode: .iosurface)
+    let strippedSteam = VulkanRoutingManager.stripGarnetSteamLaunchOptions(quotedSteam)
+    check("Steam launch options preserve spaces and interior quotes cleanly across inject/strip round-trip",
+          quotedSteam.contains("-nW \"$@\"' _ %command% --args +name \"Player 1\" -dx11")
+          && strippedSteam.changed
+          && strippedSteam.stripped == "+name \"Player 1\" -dx11")
 
     // 6. Safe symlink helpers + performUninstallCleanup preserves foreign /usr/local files while cleaning owned links, Steam, & bottles
     let foreignLoader = env.url(forSystemPath: GarnetPaths.usrLocalLibVulkan1Path)

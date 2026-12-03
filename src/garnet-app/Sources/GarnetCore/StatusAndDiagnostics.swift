@@ -747,8 +747,17 @@ public enum DiagnosticsManager {
             text = text.replacingOccurrences(of: home, with: "/Users/<USER>")
         }
         let user = NSUserName()
-        if !user.isEmpty && user != "root" {
+        if !user.isEmpty && user != "root" && user != "Shared" {
             text = text.replacingOccurrences(of: "/Users/\(user)", with: "/Users/<USER>")
+        }
+        if let sudoUser = ProcessInfo.processInfo.environment["SUDO_USER"],
+           !sudoUser.isEmpty, sudoUser != "root", sudoUser != "Shared" {
+            text = text.replacingOccurrences(of: "/Users/\(sudoUser)", with: "/Users/<USER>")
+        }
+        // Redact any remaining /Users/<name> path segments except Shared and <USER> (covers sudo/multi-user logs)
+        if let regex = try? NSRegularExpression(pattern: #"/Users/(?!Shared(?:/|$|\s|"|')|<USER>(?:/|$|\s|"|'))[^/\s"'<>]+"#) {
+            let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = regex.stringByReplacingMatches(in: text, range: fullRange, withTemplate: "/Users/<USER>")
         }
         // Mask Mac serial / MLB / hardware UUID lines if present
         let outLines = text.components(separatedBy: .newlines).map { line -> String in

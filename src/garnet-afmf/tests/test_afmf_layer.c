@@ -79,6 +79,10 @@ typedef struct {
     garnet_afmf_gpu_stats_t next_stats;
 
     uint32_t next_acquire_idx;
+    VkResult next_acquire_result;
+    bool fail_augmented_swapchain_create;
+    VkFormat last_storage_color_format;
+    int fail_submit_countdown;
     mock_present_record_t presents[64];
     int present_count;
 
@@ -180,7 +184,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL m_DeviceWaitIdle(VkDevice d) { (void)d; re
 static VKAPI_ATTR VkResult VKAPI_CALL m_CreateSwapchainKHR(
     VkDevice d, const VkSwapchainCreateInfoKHR *ci, const VkAllocationCallbacks *a, VkSwapchainKHR *out
 ) {
-    (void)d; (void)ci; (void)a;
+    (void)d; (void)a;
+    if (g_mock.fail_augmented_swapchain_create &&
+        (ci->imageUsage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) != 0u) {
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     g_mock.live_swapchains++;
     *out = (VkSwapchainKHR)(uintptr_t)(++g_mock.next_id);
     return VK_SUCCESS;
@@ -204,7 +212,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL m_AcquireNextImageKHR(
 ) {
     (void)d; (void)sc; (void)timeout; (void)sem; (void)f;
     *idx = g_mock.next_acquire_idx;
-    return VK_SUCCESS;
+    return g_mock.next_acquire_result;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL m_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi) {
     (void)q;
@@ -290,7 +298,11 @@ static VKAPI_ATTR void VKAPI_CALL m_DestroySampler(VkDevice d, VkSampler s, cons
     (void)d; (void)s; (void)a; g_mock.live_samplers--;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL m_CreateImage(VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *o) {
-    (void)d; (void)ci; (void)a; g_mock.live_images++; g_mock.total_alloc_calls++;
+    (void)d; (void)a; g_mock.live_images++; g_mock.total_alloc_calls++;
+    if (ci && (ci->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0u &&
+        (ci->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0u) {
+        g_mock.last_storage_color_format = ci->format;
+    }
     *o = (VkImage)(uintptr_t)(++g_mock.next_id); return VK_SUCCESS;
 }
 static VKAPI_ATTR void VKAPI_CALL m_DestroyImage(VkDevice d, VkImage i, const VkAllocationCallbacks *a) {
@@ -914,6 +926,80 @@ static void test_ml_backend_receives_measured_dt_seconds(const char *profiles_pa
     }
 }
 
+static void test_format_matching_suboptimal_and_fallback(const char *profiles_path) {
+    /* 1. BGRA8 swapchain must create BGRA8 interp_color (no R/B strobe) and handle VK_SUBOPTIMAL_KHR. */
+    mock_reset(UINT64_C(8333333), true, false);
+    garnet_afmf_runtime_overrides_t ov = {0};
+    ov.env_afmf = "";
+    ov.profiles_path = profiles_path;
+    ov.bundle_id = "com.example.AllowedGame";
+    ov.exec_path = "/Applications/AllowedGame.app/Contents/MacOS/AllowedGame";
+    ov.clock_fn = mock_clock_now;
+    ov.recover_stable_frames_override = 2u;
+    garnet_afmf_set_runtime_overrides(&ov);
+
+    test_session_t s;
+    session_begin(&s, true, false);
+
+    VkSwapchainCreateInfoKHR sci = {0};
+    sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+    sci.minImageCount = 3u;
+    sci.imageFormat = VK_FORMAT_B8G8R8A8_SRGB;
+    sci.imageExtent = (VkExtent2D){ 1280u, 720u };
+    sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    VkSwapchainKHR sc = VK_NULL_HANDLE;
+    assert(s.create_sc(s.dev, &sci, NULL, &sc) == VK_SUCCESS);
+    assert(g_mock.last_storage_color_format == VK_FORMAT_B8G8R8A8_UNORM);
+
+    /* Prime history + steady frames, then return VK_SUBOPTIMAL_KHR from AcquireNextImageKHR:
+     * must still interpolate & present both interp and real images (no leaked acquired image). */
+    uint32_t img_idx = 0u;
+    VkPresentInfoKHR pi = {0};
+    pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    pi.swapchainCount = 1u;
+    pi.pSwapchains = &sc;
+    pi.pImageIndices = &img_idx;
+    g_mock_clock_ns = UINT64_C(4000000000);
+    g_mock.next_acquire_idx = 2u;
+    g_mock.next_acquire_result = VK_SUBOPTIMAL_KHR;
+    int prev_presents = 0;
+    bool saw_suboptimal_interp = false;
+    for (int f = 0; f < 4; ++f) {
+        VkResult pr = s.present((VkQueue)&g_mock.gfx_q, &pi);
+        if (pr == VK_SUBOPTIMAL_KHR && g_mock.present_count == prev_presents + 2) {
+            saw_suboptimal_interp = true;
+        }
+        prev_presents = g_mock.present_count;
+        g_mock_clock_ns += UINT64_C(16666667);
+    }
+    assert(saw_suboptimal_interp);
+    s.destroy_sc(s.dev, sc, NULL);
+
+    /* 2. Unsupported HDR RGBA16F format must disable AFMF cleanly (0 swapchain images created). */
+    int imgs_before = g_mock.live_images;
+    sci.imageFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+    sc = VK_NULL_HANDLE;
+    assert(s.create_sc(s.dev, &sci, NULL, &sc) == VK_SUCCESS);
+    assert(g_mock.live_images == imgs_before);
+    g_mock.present_count = 0;
+    assert(s.present((VkQueue)&g_mock.gfx_q, &pi) == VK_SUCCESS);
+    assert(g_mock.present_count == 1);
+    s.destroy_sc(s.dev, sc, NULL);
+
+    /* 3. Transfer-usage fallback must skip AFMF resource init (0 swapchain images created). */
+    g_mock.fail_augmented_swapchain_create = true;
+    sci.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
+    sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    sc = VK_NULL_HANDLE;
+    assert(s.create_sc(s.dev, &sci, NULL, &sc) == VK_SUCCESS);
+    assert(g_mock.live_images == imgs_before);
+    g_mock.fail_augmented_swapchain_create = false;
+    s.destroy_sc(s.dev, sc, NULL);
+
+    session_end(&s);
+    mock_assert_zero_leaks();
+}
+
 int main(void) {
     char tmp_dir[] = "/tmp/garnet-afmf-test-XXXXXX";
     const char *tmpdir_env = getenv("TMPDIR");
@@ -954,6 +1040,7 @@ int main(void) {
     test_allowlisted_steady_cut_and_resize(profiles_path);
     test_fallback_without_optional_extensions(profiles_path);
     test_ml_backend_receives_measured_dt_seconds(profiles_path);
+    test_format_matching_suboptimal_and_fallback(profiles_path);
 
     garnet_afmf_set_runtime_overrides(NULL);
     unlink(profiles_path);
