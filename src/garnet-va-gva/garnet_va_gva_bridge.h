@@ -71,6 +71,7 @@ struct garnet_va_gva_backend {
                            uint64_t fence,
                            bool wait,
                            uint32_t *outStatus);
+    void (*release_fence)(void *userCtx, void *dev, uint64_t fence);
 };
 
 /* Override the active backend (pass NULL to restore the platform default). */

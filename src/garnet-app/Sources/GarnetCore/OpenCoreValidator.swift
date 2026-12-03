@@ -1442,76 +1442,129 @@ public enum OpenCoreValidator {
             }
         }
 
-        let backupURL = try writeTimestampedBackup(rawData: rawData, nextTo: configURL, label: "garnet-backup")
-        let baselineURL = ocDir.appendingPathComponent(baselineBackupFilename)
-        try rejectSymlink(at: baselineURL)
-        var baselineRecordedPath: String?
-        if fm.fileExists(atPath: baselineURL.path) {
-            baselineRecordedPath = baselineURL.path
-        } else if !looksAlreadyGarnetConfigured(root) {
-            try rawData.write(to: baselineURL, options: .atomic)
-            baselineRecordedPath = baselineURL.path
-        }
-
-        var kextInstalledPath: String?
-        if mode == .full, let payloadURL {
-            let dst = try SystemDiskInstaller.exportPCIBarCompat(fromPayload: payloadURL, toDestination: kextsDir)
-            kextInstalledPath = dst.path
-        }
-
-        var recoverInstalledPath: String?
+        let wasAlreadyGarnetConfigured = looksAlreadyGarnetConfigured(root)
+        let willInstallRecover: Bool
         if let payloadURL, let recSrc = recoverInPayload, fm.fileExists(atPath: recSrc.path) {
-            let dst = try SystemDiskInstaller.exportRecoverEFI(fromPayload: payloadURL, toDestination: toolsDir)
-            recoverInstalledPath = dst.path
+            willInstallRecover = true
             applyRecoveryToolEntry(to: &root)
-        }
-
-        var anchorInjectorInstalledPath: String?
-        var amfiAnchorInstalledPath: String?
-        if resolvedAmfiMode == .anchor {
-            if let payloadURL, hasInjectorInPayload {
-                let dst = try SystemDiskInstaller.exportAnchorInjector(fromPayload: payloadURL, toDestination: kextsDir)
-                anchorInjectorInstalledPath = dst.path
-            } else {
-                anchorInjectorInstalledPath = injectorInEFI.path
-            }
-            if let payloadURL, hasAmfiInPayload {
-                if let dst = try SystemDiskInstaller.exportAMFIAnchor(fromPayload: payloadURL, toDestination: kextsDir) {
-                    amfiAnchorInstalledPath = dst.path
-                }
-            } else {
-                amfiAnchorInstalledPath = amfiAnchorInEFI.path
-            }
-        }
-
-        var bootKCGarnetInstalledPath: String?
-        var bootKCAccelInstalledPath: String?
-        if installMode == .bootkc, let gSrc = bootKCGarnetSrc, let aSrc = bootKCAccelSrc {
-            try fm.createDirectory(at: kextsDir, withIntermediateDirectories: true)
-            let gDst = kextsDir.appendingPathComponent("Garnet.kext")
-            let aDst = kextsDir.appendingPathComponent("GarnetAccel.kext")
-            try rejectSymlink(at: gDst)
-            try rejectSymlink(at: aDst)
-            if fm.fileExists(atPath: gDst.path) { try fm.removeItem(at: gDst) }
-            try fm.copyItem(at: gSrc, to: gDst)
-            if fm.fileExists(atPath: aDst.path) { try fm.removeItem(at: aDst) }
-            try fm.copyItem(at: aSrc, to: aDst)
-            bootKCGarnetInstalledPath = gDst.path
-            bootKCAccelInstalledPath = aDst.path
+        } else {
+            willInstallRecover = false
         }
 
         applyKernelSettings(to: &root, mode: mode, amfiMode: resolvedAmfiMode, installMode: installMode)
         applyQuirks(to: &root, mode: mode)
         applySecurityAndNVRAM(to: &root, mode: mode, amfiMode: resolvedAmfiMode, powerOptions: powerOptions, sealSSV: sealSSV, installMode: installMode)
 
+        // Validate the serialized plist BEFORE mutating EFI/OC/{Kexts,Tools} or config.plist.
         let newData = try PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)
-        try newData.write(to: configURL, options: .atomic)
+        let preValTmpURL = fm.temporaryDirectory.appendingPathComponent("garnet-oc-preval-\(UUID().uuidString).plist")
+        defer { try? fm.removeItem(at: preValTmpURL) }
+        try newData.write(to: preValTmpURL, options: .atomic)
+        let preReport = try validate(configURL: preValTmpURL, mode: mode, amfiMode: resolvedAmfiMode, installMode: installMode)
+        guard preReport.valid else {
+            let issues = preReport.findings.filter { $0.severity == .error }.map { "\($0.keyPath): \($0.message)" }.joined(separator: "; ")
+            throw OpenCoreConfigureError.failed("Pre-write validation failed (ESP untouched): \(issues)")
+        }
 
-        let report = try validate(configURL: configURL, mode: mode, amfiMode: resolvedAmfiMode, installMode: installMode)
-        guard report.valid else {
+        let backupURL = try writeTimestampedBackup(rawData: rawData, nextTo: configURL, label: "garnet-backup")
+        let baselineURL = ocDir.appendingPathComponent(baselineBackupFilename)
+        try rejectSymlink(at: baselineURL)
+        var baselineRecordedPath: String?
+        if fm.fileExists(atPath: baselineURL.path) {
+            baselineRecordedPath = baselineURL.path
+        } else if !wasAlreadyGarnetConfigured {
+            try rawData.write(to: baselineURL, options: .atomic)
+            baselineRecordedPath = baselineURL.path
+        }
+
+        // Snapshot any EFI/OC/{Kexts,Tools} items we are about to mutate so we can roll back atomically on error.
+        let stageBackupDir = fm.temporaryDirectory.appendingPathComponent("garnet-oc-rollback-\(UUID().uuidString)")
+        try fm.createDirectory(at: stageBackupDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: stageBackupDir) }
+        var efiJournal: [(target: URL, backup: URL?)] = []
+        func recordEFIArtifact(_ target: URL) throws {
+            try rejectSymlink(at: target)
+            if fm.fileExists(atPath: target.path) {
+                let bak = stageBackupDir.appendingPathComponent("\(efiJournal.count)-\(target.lastPathComponent)")
+                try fm.copyItem(at: target, to: bak)
+                efiJournal.append((target, bak))
+            } else {
+                efiJournal.append((target, nil))
+            }
+        }
+        func rollbackEFIArtifacts() {
+            for item in efiJournal.reversed() {
+                try? fm.removeItem(at: item.target)
+                if let bak = item.backup {
+                    try? fm.createDirectory(at: item.target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try? fm.copyItem(at: bak, to: item.target)
+                }
+            }
             try? rawData.write(to: configURL, options: .atomic)
-            let issues = report.findings.filter { $0.severity == .error }.map { "\($0.keyPath): \($0.message)" }.joined(separator: "; ")
-            throw OpenCoreConfigureError.failed("Post-write validation failed (restored original config.plist): \(issues)")
+        }
+
+        var kextInstalledPath: String?
+        var recoverInstalledPath: String?
+        var anchorInjectorInstalledPath: String?
+        var amfiAnchorInstalledPath: String?
+        var bootKCGarnetInstalledPath: String?
+        var bootKCAccelInstalledPath: String?
+        let report: OpenCoreReport
+
+        do {
+            if mode == .full, let payloadURL {
+                try recordEFIArtifact(kextsDir.appendingPathComponent("GarnetPCIBarCompat.kext"))
+                let dst = try SystemDiskInstaller.exportPCIBarCompat(fromPayload: payloadURL, toDestination: kextsDir)
+                kextInstalledPath = dst.path
+            }
+
+            if willInstallRecover, let payloadURL {
+                try recordEFIArtifact(toolsDir.appendingPathComponent(recoverToolFilename))
+                let dst = try SystemDiskInstaller.exportRecoverEFI(fromPayload: payloadURL, toDestination: toolsDir)
+                recoverInstalledPath = dst.path
+            }
+
+            if resolvedAmfiMode == .anchor {
+                if let payloadURL, hasInjectorInPayload {
+                    try recordEFIArtifact(kextsDir.appendingPathComponent("GarnetAnchorInjector.kext"))
+                    let dst = try SystemDiskInstaller.exportAnchorInjector(fromPayload: payloadURL, toDestination: kextsDir)
+                    anchorInjectorInstalledPath = dst.path
+                } else {
+                    anchorInjectorInstalledPath = injectorInEFI.path
+                }
+                if let payloadURL, hasAmfiInPayload {
+                    try recordEFIArtifact(kextsDir.appendingPathComponent("AMFIAnchor.kext"))
+                    if let dst = try SystemDiskInstaller.exportAMFIAnchor(fromPayload: payloadURL, toDestination: kextsDir) {
+                        amfiAnchorInstalledPath = dst.path
+                    }
+                } else {
+                    amfiAnchorInstalledPath = amfiAnchorInEFI.path
+                }
+            }
+
+            if installMode == .bootkc, let gSrc = bootKCGarnetSrc, let aSrc = bootKCAccelSrc {
+                try fm.createDirectory(at: kextsDir, withIntermediateDirectories: true)
+                let gDst = kextsDir.appendingPathComponent("Garnet.kext")
+                let aDst = kextsDir.appendingPathComponent("GarnetAccel.kext")
+                try recordEFIArtifact(gDst)
+                try recordEFIArtifact(aDst)
+                if fm.fileExists(atPath: gDst.path) { try fm.removeItem(at: gDst) }
+                try fm.copyItem(at: gSrc, to: gDst)
+                if fm.fileExists(atPath: aDst.path) { try fm.removeItem(at: aDst) }
+                try fm.copyItem(at: aSrc, to: aDst)
+                bootKCGarnetInstalledPath = gDst.path
+                bootKCAccelInstalledPath = aDst.path
+            }
+
+            try newData.write(to: configURL, options: .atomic)
+            report = try validate(configURL: configURL, mode: mode, amfiMode: resolvedAmfiMode, installMode: installMode)
+            guard report.valid else {
+                let issues = report.findings.filter { $0.severity == .error }.map { "\($0.keyPath): \($0.message)" }.joined(separator: "; ")
+                throw OpenCoreConfigureError.failed("Post-write validation failed (restored original EFI files and config.plist): \(issues)")
+            }
+        } catch {
+            rollbackEFIArtifacts()
+            throw error
         }
 
         return OpenCoreConfigureResult(
@@ -1762,6 +1815,7 @@ public enum OpenCoreValidator {
                         if (kernelAdd[idx]["MinKernel"] as? String ?? "").isEmpty {
                             kernelAdd[idx]["MinKernel"] = "25.0.0"
                         }
+                        kernelAdd[idx]["MaxKernel"] = "25.99.99"
                         foundCompat = true
                     } else {
                         kernelAdd[idx]["Enabled"] = false
@@ -1846,18 +1900,60 @@ public enum OpenCoreValidator {
         root["Kernel"] = kernel
     }
 
+    private static func darwinMajorVersion(from kernelStr: String) -> Int? {
+        let trimmed = kernelStr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let firstComp = trimmed.split(separator: ".").first.map(String.init) ?? ""
+        return Int(firstComp)
+    }
+
+    private static func isKernelRangeCompatibleWithDarwin25(minKernel: String, maxKernel: String) -> Bool {
+        if let minMaj = darwinMajorVersion(from: minKernel), minMaj > 25 {
+            return false
+        }
+        if let maxMaj = darwinMajorVersion(from: maxKernel), maxMaj < 25 {
+            return false
+        }
+        return true
+    }
+
     /// Guarantee enabled order: Lilu.kext -> AMFIAnchor.kext -> GarnetAnchorInjector.kext (all before AMFIPass.kext).
     private static func arrangeAMFIAnchorEntries(in entries: [[String: Any]]) -> [[String: Any]] {
         var result: [[String: Any]] = []
         var liluEntry: [String: Any]?
+        var liluChosenIdx: Int?
         var amfiEntry: [String: Any]?
         var injEntry: [String: Any]?
 
-        for entry in entries {
+        // Prefer an already-enabled macOS 26 (Darwin 25) compatible Lilu.kext entry if multiple exist.
+        for (idx, entry) in entries.enumerated() {
             let base = (((entry["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
-            if base == "Lilu.kext" && liluEntry == nil {
+            guard base == "Lilu.kext" else { continue }
+            let enabled = (entry["Enabled"] as? Bool) == true
+            let minK = (entry["MinKernel"] as? String) ?? ""
+            let maxK = (entry["MaxKernel"] as? String) ?? ""
+            if enabled && isKernelRangeCompatibleWithDarwin25(minKernel: minK, maxKernel: maxK) {
+                liluChosenIdx = idx
+                break
+            }
+            if liluChosenIdx == nil {
+                liluChosenIdx = idx
+            }
+        }
+
+        for (idx, entry) in entries.enumerated() {
+            let base = (((entry["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
+            if base == "Lilu.kext" && idx == liluChosenIdx {
                 var e = entry
                 e["Enabled"] = true
+                let minK = (e["MinKernel"] as? String) ?? ""
+                let maxK = (e["MaxKernel"] as? String) ?? ""
+                if let minMaj = darwinMajorVersion(from: minK), minMaj > 25 {
+                    e["MinKernel"] = ""
+                }
+                if let maxMaj = darwinMajorVersion(from: maxK), maxMaj < 25 {
+                    e["MaxKernel"] = ""
+                }
                 liluEntry = e
             } else if base == "AMFIAnchor.kext" && amfiEntry == nil {
                 var e = entry

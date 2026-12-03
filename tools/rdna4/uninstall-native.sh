@@ -50,6 +50,8 @@ managed_bundle() {  # path, id, executable, label
 }
 managed_bundle "$oc/Kexts/$GARNET_BUNDLE" "$GARNET_BUNDLE_ID" "$GARNET_EXECUTABLE" \
     'residual ESP Garnet'
+managed_bundle "$oc/Kexts/$ACCEL_BUNDLE" "$ACCEL_BUNDLE_ID" "$ACCEL_EXECUTABLE" \
+    'ESP GarnetAccel'
 managed_bundle "$R/Library/Extensions/$GARNET_BUNDLE" "$GARNET_BUNDLE_ID" "$GARNET_EXECUTABLE" \
     'Library Garnet'
 managed_bundle "$R/Library/Extensions/$ACCEL_BUNDLE" "$ACCEL_BUNDLE_ID" "$ACCEL_EXECUTABLE" \
@@ -77,16 +79,21 @@ current_paths() {
         "$R/Library/Extensions/$GARNET_BUNDLE" \
         "$R/Library/GPUBundles/$METAL_BUNDLE" \
         "$R/Library/GPUBundles/$VADRIVER_BUNDLE" \
+        "$GARNET_SUPPORT_ROOT/firmware" \
         "$support/native-bundle-check" \
         "$support/mtlprobe-direct" "$support/garnettest" "$support/native-translate" "$support/profile" \
+        "$support/garnetctl" \
         "$R/Library/LaunchDaemons/com.garnet.native-translate.plist" \
+        "$R/Library/LaunchDaemons/com.garnet.recovery.plist" \
         "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist" \
         "$GARNET_SUPPORT_ROOT/vulkan-routing.json" \
+        "$R/usr/local/bin/radv-app" \
         "$R/Library/Vulkan/icd.d" \
         "$R/Library/Vulkan/lib" \
         "$R/Library/Vulkan/garnet-mvk-bridge" \
         "$R/Library/Vulkan/garnet-cxroot" \
         "$oc/Kexts/$GARNET_BUNDLE" \
+        "$oc/Kexts/$ACCEL_BUNDLE" \
         "$oc/Kexts/RDNA4Bringup.kext" \
         "$oc/Kexts/RDNA4FB.kext" "$oc/Kexts/Navi48Bringup.kext"
 }
@@ -151,7 +158,7 @@ plutil -lint "$next" >/dev/null
 if [ "$check" -eq 1 ]; then
     printf 'UNINSTALL PLAN legacy_only=%s ESP=%s\nBOOT_ARGS=%s\n' "$legacy_only" "$esp" "$args"
     current_paths | while IFS= read -r p; do [ ! -e "$p" ] || printf 'REMOVE=%s\n' "$p"; done
-    for d in com.garnet.native-translate; do
+    for d in com.garnet.native-translate com.garnet.recovery; do
         p="$R/Library/LaunchDaemons/$d.plist"
         [ ! -e "$p" ] || printf 'STOP=%s\n' "$d"
     done
@@ -183,7 +190,7 @@ if [ "$check" -eq 1 ]; then
 fi
 
 prior_loaded_jobs=()
-for d in $LEGACY_DAEMONS com.garnet.native-translate; do
+for d in $LEGACY_DAEMONS com.garnet.native-translate com.garnet.recovery; do
     launch_job_loaded "$d" && prior_loaded_jobs+=("$d")
 done
 
@@ -205,20 +212,56 @@ remove_item() {  # path
     note "removed: $path -> $dest"
 }
 
-# Rebuild before moving GarnetAccel.kext: kmutil needs the source path. Nothing
-# in the target has changed yet, so a rebuild failure leaves the system intact.
+# Inspect Aux KC and /Library/Extensions first. On Full SIP BootKC installs where no Garnet or
+# retired kext is present in the Aux KC or /Library/Extensions, skip Aux KC mutation completely
+# so uninstall never invokes kmutil create under Full SIP.
+aux_needs_mutation=0
+rc=0
 if [ -f "$aux" ]; then
     [ ! -L "$aux" ] || fail 'Aux KC must not be a symbolic link'
     saved_aux_ours=$AUX_OURS
     [ "$legacy_only" -eq 0 ] || AUX_OURS='com.rdna4.accelprobe com.hackintosh.RDNA4FB com.rdna4.bringup com.navi48.accelprobe com.navi48.bringup'
-    rc=0
-    rebuild_aux "$stage" "$stage/aux.kc" || rc=$?
-    AUX_OURS=$saved_aux_ours
-    case "$rc" in
-        0) ;;
-        2) ;;
-        *) fail "Aux KC rebuild failed ($rc); nothing else was changed. Backup: $backup";;
-    esac
+    aux_list "$aux" "$stage/aux-inspect.plist" > "$stage/aux-inspect.tsv" \
+        || fail "Aux KC inspect failed; nothing else was changed. Backup: $backup"
+    while IFS=$'\t' read -r aid _apath; do
+        [ -n "$aid" ] || continue
+        for o in $AUX_OURS; do
+            if [ "$aid" = "$o" ]; then
+                aux_needs_mutation=1
+                break 2
+            fi
+        done
+    done < "$stage/aux-inspect.tsv"
+    if [ "$aux_needs_mutation" -eq 0 ]; then
+        if [ "$legacy_only" -eq 0 ]; then
+            for kp in "$R/Library/Extensions/$GARNET_BUNDLE" "$R/Library/Extensions/$ACCEL_BUNDLE"; do
+                [ ! -e "$kp" ] && [ ! -L "$kp" ] || aux_needs_mutation=1
+            done
+        fi
+        for kp in \
+            "$R/Library/Extensions/RDNA4Accel.kext" \
+            "$R/Library/Extensions/RDNA4Bringup.kext" \
+            "$R/Library/Extensions/RDNA4FB.kext" \
+            "$R/Library/Extensions/Navi48Accel.kext" \
+            "$R/Library/Extensions/Navi48Bringup.kext" \
+            "$R/Library/Extensions/Navi48FB.kext"; do
+            [ ! -e "$kp" ] && [ ! -L "$kp" ] || aux_needs_mutation=1
+        done
+    fi
+    if [ "$aux_needs_mutation" -eq 1 ]; then
+        # Rebuild before moving GarnetAccel.kext: kmutil needs the source path. Nothing
+        # in the target has changed yet, so a rebuild failure leaves the system intact.
+        rebuild_aux "$stage" "$stage/aux.kc" || rc=$?
+        AUX_OURS=$saved_aux_ours
+        case "$rc" in
+            0) ;;
+            2) ;;
+            *) fail "Aux KC rebuild failed ($rc); nothing else was changed. Backup: $backup";;
+        esac
+    else
+        AUX_OURS=$saved_aux_ours
+        note 'aux: no Garnet or retired extensions present; skipped Aux KC mutation'
+    fi
 fi
 
 committed=0
@@ -274,11 +317,11 @@ rollback() {
 }
 trap rollback EXIT
 
-if [ -f "$aux" ]; then
+if [ -f "$aux" ] && [ "$aux_needs_mutation" -eq 1 ]; then
     if [ "$rc" -eq 0 ]; then
         [ ! -L "$aux.rdna4-next" ] || fail 'Aux KC staging path must not be a symbolic link'
         cp "$stage/aux.kc" "$aux.rdna4-next"
-        chown root:wheel "$aux.rdna4-next"; chmod 644 "$aux.rdna4-next"
+        chown root:wheel "$aux.rdna4-next"; chmod 600 "$aux.rdna4-next"
         mv "$aux.rdna4-next" "$aux"
         note 'aux: rebuilt, foreign extensions preserved'
     else
@@ -291,9 +334,20 @@ if [ "$legacy_only" -eq 0 ]; then
     for d in com.garnet.native-translate; do
         launch_job_loaded "$d" && launchctl bootout "system/$d" >/dev/null 2>&1 || :
     done
+    if [ "${GARNET_RECOVERY_DAEMON:-0}" != 1 ]; then
+        launch_job_loaded com.garnet.recovery && launchctl bootout system/com.garnet.recovery >/dev/null 2>&1 || :
+    fi
     gui_uid=${SUDO_UID:-}
+    if [ -z "$gui_uid" ] || [ "$gui_uid" = 0 ]; then
+        if [ -z "$R" ] && [ -e /dev/console ]; then
+            gui_uid=$(stat -f '%u' /dev/console 2>/dev/null || :)
+        fi
+    fi
     if [ -n "$gui_uid" ] && [ "$gui_uid" != 0 ]; then
         launchctl bootout "gui/$gui_uid/com.garnet.vulkan-env" >/dev/null 2>&1 || :
+        for vvar in VK_DRIVER_FILES VK_ICD_FILENAMES LIBVULKAN_PATH GARNET_WSI_PRESENT_MODE; do
+            launchctl asuser "$gui_uid" /bin/launchctl unsetenv "$vvar" >/dev/null 2>&1 || :
+        done
     fi
     for vvar in VK_DRIVER_FILES VK_ICD_FILENAMES LIBVULKAN_PATH GARNET_WSI_PRESENT_MODE; do
         launchctl unsetenv "$vvar" >/dev/null 2>&1 || :
@@ -316,8 +370,13 @@ if [ "$legacy_only" -eq 0 ]; then
     done < <(vulkan_usr_local_links)
     for p in "$R"/private/tmp/garnet-* "$R"/private/var/tmp/garnet-* \
         "$LEGACY_RDNA4_XLATE_DUMP_DIR" \
-        "$R"/private/tmp/rdna4m-* "$R"/private/var/tmp/rdna4m-*; do
+        "$R"/private/tmp/rdna4m-* "$R"/private/var/tmp/rdna4m-* \
+        "$R"/Users/Shared/Garnet/cxroot-*; do
         [ -e "$p" ] || [ -L "$p" ] || continue
+        if [ -L "$p" ]; then
+            note "skipped symbolic link in temp cleanup: $p"
+            continue
+        fi
         remove_item "$p"
     done
 fi

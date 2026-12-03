@@ -2106,6 +2106,156 @@ static void test_safe_write_bad_pointers(void) {
     garnet_va_gva_set_safe_write_hook(NULL, NULL);
 }
 
+struct rollback_mock_state {
+    int openCalls;
+    int closeCalls;
+    int submitCalls;
+    int failOnSubmitCall;
+    int releaseFenceCalls;
+    uint64_t releasedFences[16];
+    uint64_t nextFence;
+};
+
+static bool rb_probe(void *u, uint32_t svc, struct garnet_gva_probe_state *st, uint32_t *rid, bool *enc) {
+    (void)u; (void)svc;
+    *st = make_valid_probe();
+    *rid = GARNET_AVD_RENDERER_ID_AMD;
+    *enc = true;
+    return true;
+}
+static int32_t rb_open(void *u, uint32_t svc, void **outDev) {
+    (void)svc;
+    struct rollback_mock_state *m = (struct rollback_mock_state *)u;
+    m->openCalls++;
+    *outDev = m;
+    return GARNET_AVD_OK;
+}
+static void rb_close(void *u, void *dev) {
+    (void)dev;
+    struct rollback_mock_state *m = (struct rollback_mock_state *)u;
+    m->closeCalls++;
+}
+static int32_t rb_create_ctx(void *u, void *dev, const struct garnet_va_gva_context_desc *d, void **outCtx) {
+    (void)u; (void)dev; (void)d;
+    *outCtx = (void *)(uintptr_t)0x5555u;
+    return GARNET_AVD_OK;
+}
+static void rb_destroy_ctx(void *u, void *dev, void *ctx) { (void)u; (void)dev; (void)ctx; }
+static int32_t rb_submit(void *u, void *dev, const struct garnet_va_gva_submit_desc *d, uint64_t *outFence) {
+    (void)dev; (void)d;
+    struct rollback_mock_state *m = (struct rollback_mock_state *)u;
+    m->submitCalls++;
+    if (m->failOnSubmitCall > 0 && m->submitCalls == m->failOnSubmitCall) {
+        return GARNET_AVD_ERR_CONTEXT_FAIL;
+    }
+    *outFence = ++m->nextFence;
+    return GARNET_AVD_OK;
+}
+static int32_t rb_query(void *u, void *dev, uint64_t f, bool w, uint32_t *st) {
+    (void)u; (void)dev; (void)f; (void)w;
+    *st = GARNET_AVD_CMD_STATUS_COMPLETE;
+    return GARNET_AVD_OK;
+}
+static void rb_release_fence(void *u, void *dev, uint64_t f) {
+    (void)dev;
+    struct rollback_mock_state *m = (struct rollback_mock_state *)u;
+    if (m->releaseFenceCalls < 16) {
+        m->releasedFences[m->releaseFenceCalls] = f;
+    }
+    m->releaseFenceCalls++;
+}
+
+static void test_batch_rollback_release_fence_and_encode_formats(void) {
+    struct rollback_mock_state m;
+    memset(&m, 0, sizeof(m));
+    m.failOnSubmitCall = 2;
+
+    struct garnet_va_gva_backend b = {
+        .userCtx = &m,
+        .probe = rb_probe,
+        .open_device = rb_open,
+        .close_device = rb_close,
+        .create_context = rb_create_ctx,
+        .destroy_context = rb_destroy_ctx,
+        .submit_command = rb_submit,
+        .query_fence = rb_query,
+        .release_fence = rb_release_fence,
+    };
+    garnet_va_gva_set_backend(&b);
+
+    struct garnet_avd_accelerator *accel = NULL;
+    const uint32_t svcs[1] = { 1u };
+    struct garnet_avd_create_input cin;
+    memset(&cin, 0, sizeof(cin));
+    cin.selectedIndex = 0;
+    cin.services = svcs;
+    cin.serviceMask = 1u;
+    struct garnet_avd_driver_capability cap;
+    memset(&cap, 0, sizeof(cap));
+    assert(AVD_CreateAVDAccelerator(&accel, &cin, &cap) == GARNET_AVD_OK);
+
+    struct garnet_avd_data_path *dp = NULL;
+    struct garnet_avd_data_path_create_input dpIn = { .flags = 0u, .accelerator = accel };
+    assert(accel->createDataPath(&dp, &dpIn) == GARNET_AVD_OK);
+
+    struct garnet_avd_context_config ppCfg = {
+        .domain = GARNET_AVD_DOMAIN_POSTPROC,
+        .functionBit = GARNET_AVD_PP_OUTPUT,
+        .width = 640u,
+        .height = 360u,
+        .srcFourCC = GARNET_AVD_FOURCC_NV12,
+        .dstFourCC = GARNET_AVD_FOURCC_NV12,
+    };
+    const struct garnet_avd_context_config *cfgs[1] = { &ppCfg };
+    void *handles[1] = { NULL };
+    struct garnet_avd_context_config_array arr = { .count = 1u, .items = cfgs, .outHandles = handles };
+    struct garnet_avd_create_contexts_io cio = { .configs = &arr, .outCapsTable = NULL };
+    assert(accel->createMediaContexts(dp, &cio) == GARNET_AVD_OK);
+    assert(cio.outCapsTable != NULL);
+
+    /* Verify AppleGVA encode caps advertise 420f and 10-bit x420/xf20 alongside 420v. */
+    bool foundH264Enc = false, foundHevcEnc = false;
+    for (uint32_t i = 0u; i < cio.outCapsTable->functionCount; ++i) {
+        const struct garnet_avd_media_function_cap *fc = cio.outCapsTable->functions[i];
+        if (fc->domain == GARNET_AVD_DOMAIN_ENCODE && fc->functionBit == GARNET_AVD_ENC_H264) {
+            foundH264Enc = true;
+            assert(fc->inputFormatCount == 2u);
+            assert(fc->inputs[0].fourcc == GARNET_AVD_FOURCC_NV12);
+            assert(fc->inputs[1].fourcc == GARNET_AVD_FOURCC_420F);
+        } else if (fc->domain == GARNET_AVD_DOMAIN_ENCODE && fc->functionBit == GARNET_AVD_ENC_HEVC) {
+            foundHevcEnc = true;
+            assert(fc->inputFormatCount == 4u);
+            assert(fc->inputs[0].fourcc == GARNET_AVD_FOURCC_NV12);
+            assert(fc->inputs[1].fourcc == GARNET_AVD_FOURCC_420F);
+            assert(fc->inputs[2].fourcc == GARNET_AVD_FOURCC_X420);
+            assert(fc->inputs[3].fourcc == GARNET_AVD_FOURCC_XF20);
+        }
+    }
+    assert(foundH264Enc && foundHevcEnc);
+
+    /* Mid-batch failure on command 1 must roll back command 0's token, release its backend fence, and unpin device. */
+    struct garnet_avd_command cmd0 = { .domain = GARNET_AVD_DOMAIN_POSTPROC, .functionBit = GARNET_AVD_PP_OUTPUT, .mediaContext = handles[0] };
+    struct garnet_avd_command cmd1 = { .domain = GARNET_AVD_DOMAIN_POSTPROC, .functionBit = GARNET_AVD_PP_OUTPUT, .mediaContext = handles[0] };
+    const struct garnet_avd_command *items[2] = { &cmd0, &cmd1 };
+    void *toks[2] = { (void *)0x1, (void *)0x2 };
+    struct garnet_avd_command_list cl = { .count = 2u, .items = items };
+    struct garnet_avd_command_token_list tl = { .count = 2u, .tokens = toks };
+    assert(accel->scheduleCommands(dp, &cl, &tl) == GARNET_AVD_ERR_CONTEXT_FAIL);
+    assert(toks[0] == NULL && toks[1] == NULL);
+    assert(m.releaseFenceCalls == 1 && m.releasedFences[0] == 1ull);
+
+    /* Unqueried active tokens must invoke release_fence during avd_destroy_data_path. */
+    m.failOnSubmitCall = 0;
+    assert(accel->scheduleCommands(dp, &cl, &tl) == GARNET_AVD_OK);
+    assert(toks[0] != NULL && toks[1] != NULL);
+    assert(accel->destroyDataPath(dp) == GARNET_AVD_OK);
+    assert(m.releaseFenceCalls == 3);
+    assert(m.releasedFences[1] == 2ull && m.releasedFences[2] == 3ull);
+    assert(AVD_DestroyAVDAccelerator(accel) == GARNET_AVD_OK);
+    assert(m.openCalls == 1 && m.closeCalls == 1);
+    garnet_va_gva_set_backend(NULL);
+}
+
 int main(void) {
     test_abi_layouts();
     test_route_policy();
@@ -2115,6 +2265,7 @@ int main(void) {
     test_explicit_per_context_buffer_pools();
     test_safe_read_bad_pointers();
     test_safe_write_bad_pointers();
+    test_batch_rollback_release_fence_and_encode_formats();
     test_macos26_abi_and_live_roundtrip();
     test_mock_session_lifecycle();
     test_iosurface_handoff_and_caps();

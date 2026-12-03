@@ -275,12 +275,17 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkGetPhysicalDeviceProperties2(VkPhysical
             m3->maxMemoryAllocationSize = 8ull * 1024ull * 1024ull * 1024ull;
         } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_PROPERTIES_AMD) {
             VkPhysicalDeviceShaderCorePropertiesAMD *sc = (VkPhysicalDeviceShaderCorePropertiesAMD *)next;
-            sc->shaderEngineCount = 1u;
-            sc->shaderArraysPerEngineCount = 1u;
-            sc->computeUnitsPerShaderArray = inst ? inst->compute_units : 32u;
+            /* Simulate a harvested die (e.g. 64 raw SE*SA*CU, fewer active CUs via properties2). */
+            sc->shaderEngineCount = 4u;
+            sc->shaderArraysPerEngineCount = 2u;
+            sc->computeUnitsPerShaderArray = 8u;
             sc->simdPerComputeUnit = 2u;
             sc->wavefrontsPerSimd = 16u;
             sc->wavefrontSize = 32u;
+        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_PROPERTIES_2_AMD) {
+            VkPhysicalDeviceShaderCoreProperties2AMD *sc2 = (VkPhysicalDeviceShaderCoreProperties2AMD *)next;
+            sc2->shaderCoreFeatures = 0u;
+            sc2->activeComputeUnitCount = inst ? inst->compute_units : 56u;
         }
     }
 }
@@ -360,6 +365,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL mock_vkEnumerateDeviceExtensionProperties(
     (void)pLayerName;
     static const char *const exts[] = {
         VK_AMD_SHADER_CORE_PROPERTIES_EXTENSION_NAME,
+        VK_AMD_SHADER_CORE_PROPERTIES_2_EXTENSION_NAME,
         VK_KHR_SHADER_ATOMIC_INT64_EXTENSION_NAME,
     };
     const uint32_t total = (uint32_t)(sizeof(exts) / sizeof(exts[0]));

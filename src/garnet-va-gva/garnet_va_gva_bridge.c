@@ -451,13 +451,23 @@ static void init_caps_table(struct garnet_avd_private *priv) {
     priv->funcPtrs[n++] = hevcChain;
 
     if (priv->allowEncode) {
+        const uint32_t fmtH264EncIn[2] = {
+            GARNET_AVD_FOURCC_NV12,
+            GARNET_AVD_FOURCC_420F,
+        };
+        const uint32_t fmtHevcEncIn[4] = {
+            GARNET_AVD_FOURCC_NV12,
+            GARNET_AVD_FOURCC_420F,
+            GARNET_AVD_FOURCC_X420,
+            GARNET_AVD_FOURCC_XF20,
+        };
         struct garnet_avd_media_function_cap *h264Enc = &priv->funcCaps[n];
         h264Enc->domain = GARNET_AVD_DOMAIN_ENCODE;
         h264Enc->functionBit = GARNET_AVD_ENC_H264;
         h264Enc->engineId = 4u;
         h264Enc->maxBandwidth = GARNET_AVD_CAP_BANDWIDTH_BPS;
         h264Enc->availBandwidth = GARNET_AVD_CAP_BANDWIDTH_BPS;
-        set_cap_formats(h264Enc, fmtNv12, 1u, fmtRawb, 1u);
+        set_cap_formats(h264Enc, fmtH264EncIn, 2u, fmtRawb, 1u);
         h264Enc->chainedNext = NULL;
         priv->funcPtrs[n++] = h264Enc;
 
@@ -467,7 +477,7 @@ static void init_caps_table(struct garnet_avd_private *priv) {
         hevcEnc->engineId = 4u;
         hevcEnc->maxBandwidth = GARNET_AVD_CAP_BANDWIDTH_BPS;
         hevcEnc->availBandwidth = GARNET_AVD_CAP_BANDWIDTH_BPS;
-        set_cap_formats(hevcEnc, fmtNv12, 1u, fmtRawb, 1u);
+        set_cap_formats(hevcEnc, fmtHevcEncIn, 4u, fmtRawb, 1u);
         hevcEnc->chainedNext = NULL;
         priv->funcPtrs[n++] = hevcEnc;
     }
@@ -921,8 +931,14 @@ static int32_t avd_destroy_data_path(struct garnet_avd_data_path *dp) {
     }
     for (uint32_t i = 0u; i < GARNET_AVD_MAX_TOKENS; ++i) {
         if (dp->tokens[i].active) {
+            void *backendDev = NULL;
+            if (priv && priv->backend.release_fence && priv_pin_active_device(priv, &backendDev)) {
+                priv->backend.release_fence(priv->backend.userCtx, backendDev, dp->tokens[i].fence);
+                priv_release_device(priv);
+            }
             dp->tokens[i].active = false;
             dp->tokens[i].querying = false;
+            dp->tokens[i].fence = 0ull;
             if (priv) priv_release_device(priv);
         }
     }
@@ -1430,6 +1446,8 @@ static int32_t avd_schedule_commands(struct garnet_avd_data_path *dp,
         return GARNET_AVD_ERR_CONTEXT_FAIL;
     }
 
+    int32_t failRc = GARNET_AVD_OK;
+    uint32_t committed = 0u;
     for (uint32_t i = 0u; i < cmds->count; ++i) {
         const struct garnet_avd_command *cmd = cmds->items[i];
         const enum garnet_avd_route route =
@@ -1439,10 +1457,8 @@ static int32_t avd_schedule_commands(struct garnet_avd_data_path *dp,
         struct garnet_va_gva_submit_desc sdesc;
         const int32_t parseRc = parse_command_params_locked(dp, ctx, route, cmd, &sdesc);
         if (parseRc != GARNET_AVD_OK) {
-            for (uint32_t j = i; j < cmds->count; ++j) outTokens->tokens[j] = NULL;
-            priv_release_device(priv);
-            pthread_mutex_unlock(&dp->dpLock);
-            return parseRc;
+            failRc = parseRc;
+            goto fail_batch;
         }
         uint64_t fence = 0ull;
         const int32_t rc = priv->backend.submit_command(priv->backend.userCtx,
@@ -1450,18 +1466,17 @@ static int32_t avd_schedule_commands(struct garnet_avd_data_path *dp,
                                                         &sdesc,
                                                         &fence);
         if (rc != GARNET_AVD_OK) {
-            for (uint32_t j = i; j < cmds->count; ++j) outTokens->tokens[j] = NULL;
-            priv_release_device(priv);
-            pthread_mutex_unlock(&dp->dpLock);
-            return rc;
+            failRc = rc;
+            goto fail_batch;
         }
 
         struct garnet_avd_cmd_token *tok = alloc_token_slot(dp);
         if (!tok) {
-            for (uint32_t j = i; j < cmds->count; ++j) outTokens->tokens[j] = NULL;
-            priv_release_device(priv);
-            pthread_mutex_unlock(&dp->dpLock);
-            return GARNET_AVD_ERR_UNAVAILABLE;
+            if (priv->backend.release_fence) {
+                priv->backend.release_fence(priv->backend.userCtx, backendDev, fence);
+            }
+            failRc = GARNET_AVD_ERR_UNAVAILABLE;
+            goto fail_batch;
         }
         tok->active = true;
         tok->querying = false;
@@ -1469,10 +1484,30 @@ static int32_t avd_schedule_commands(struct garnet_avd_data_path *dp,
         tok->route = route;
         priv_pin_active_device(priv, NULL);
         outTokens->tokens[i] = tok;
+        committed = i + 1u;
     }
     priv_release_device(priv);
     pthread_mutex_unlock(&dp->dpLock);
     return GARNET_AVD_OK;
+
+fail_batch:
+    for (uint32_t k = 0u; k < committed; ++k) {
+        struct garnet_avd_cmd_token *prevTok = (struct garnet_avd_cmd_token *)outTokens->tokens[k];
+        if (prevTok && prevTok->active) {
+            if (priv->backend.release_fence) {
+                priv->backend.release_fence(priv->backend.userCtx, backendDev, prevTok->fence);
+            }
+            prevTok->active = false;
+            prevTok->querying = false;
+            prevTok->fence = 0ull;
+            priv_release_device(priv);
+        }
+        outTokens->tokens[k] = NULL;
+    }
+    for (uint32_t j = committed; j < cmds->count; ++j) outTokens->tokens[j] = NULL;
+    priv_release_device(priv);
+    pthread_mutex_unlock(&dp->dpLock);
+    return failRc;
 }
 
 static int32_t avd_query_command_completion(struct garnet_avd_data_path *dp,

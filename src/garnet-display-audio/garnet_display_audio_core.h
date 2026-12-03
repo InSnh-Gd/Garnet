@@ -113,6 +113,7 @@ struct garnet_audio_reconcile_result {
 	uint32_t added_mask;
 	uint32_t removed_mask;
 	uint32_t controls_changed_mask;
+	uint32_t format_changed_mask;
 };
 
 struct garnet_audio_device_state {
@@ -186,6 +187,8 @@ struct garnet_audio_rt_ring {
 void garnet_audio_policy_default(struct garnet_audio_policy *policy);
 bool garnet_audio_parse_boot_args_disabled(const char *boot_args);
 bool garnet_audio_parse_env_opt_out(const char *env_val);
+bool garnet_audio_is_garnet_framebuffer_class(const char *class_name);
+bool garnet_audio_is_rdna4_pci_ids(uint32_t vendor_id, uint32_t device_id);
 
 float garnet_audio_scalar_to_db(float scalar, float min_db, float max_db);
 float garnet_audio_db_to_scalar(float db, float min_db, float max_db);

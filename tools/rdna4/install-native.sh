@@ -346,12 +346,21 @@ else
     note "config: $GARNET_BUNDLE managed via Aux KC (excluded from Kernel.Add)"
 fi
 
+$buddy -c 'Print :NVRAM' "$next" >/dev/null 2>&1 || $buddy -c 'Add :NVRAM dict' "$next"
+$buddy -c 'Print :NVRAM:Add' "$next" >/dev/null 2>&1 || $buddy -c 'Add :NVRAM:Add dict' "$next"
+$buddy -c "Print :NVRAM:Add:$guid" "$next" >/dev/null 2>&1 || $buddy -c "Add :NVRAM:Add:$guid dict" "$next"
 old_args=$($buddy -c "Print :NVRAM:Add:$guid:boot-args" "$next" 2>/dev/null) || old_args=
 args=$(profile_args "$old_args" "$profile")
 if [ "$install_mode" = bootkc ] && [ "$bootkc_use_anchor" -eq 1 ]; then
     args=$(strip_args "$args")
 fi
-$buddy -c "Set :NVRAM:Add:$guid:boot-args $args" "$next"
+if $buddy -c "Print :NVRAM:Add:$guid:boot-args" "$next" >/dev/null 2>&1; then
+    $buddy -c "Set :NVRAM:Add:$guid:boot-args $args" "$next"
+elif [ -n "$args" ]; then
+    $buddy -c "Add :NVRAM:Add:$guid:boot-args string $args" "$next"
+else
+    $buddy -c "Add :NVRAM:Add:$guid:boot-args string" "$next"
+fi
 $buddy -c "Delete :NVRAM:Add:$guid:csr-active-config" "$next" 2>/dev/null || :
 if [ "$install_mode" = bootkc ]; then
     plutil -insert "NVRAM.Add.$guid.csr-active-config" -data AAAAAA== "$next"
@@ -414,8 +423,25 @@ if [ -f "$vulkan_bridge_src" ] && [ ! -L "$vulkan_bridge_src" ]; then
     has_vulkan_bridge=1
 fi
 
-write_vulkan_env_agent_plist() {  # dest_path
-    cat > "$1" <<'PLIST'
+has_garnetctl=0
+if [ -f "$work/garnetctl" ] && [ ! -L "$work/garnetctl" ]; then
+    codesign --verify --strict "$work/garnetctl" \
+        || fail 'garnetctl signature failed'
+    has_garnetctl=1
+fi
+vulkan_agent_garnetctl='/Library/Application Support/Garnet/native/garnetctl'
+if [ "$has_garnetctl" -eq 1 ]; then
+    vulkan_agent_garnetctl='/Library/Application Support/Garnet/native/garnetctl'
+elif [ -x "$R/Library/Application Support/Garnet/native/garnetctl" ] && [ ! -L "$R/Library/Application Support/Garnet/native/garnetctl" ]; then
+    vulkan_agent_garnetctl='/Library/Application Support/Garnet/native/garnetctl'
+elif [ -x "$R/Applications/Garnet.app/Contents/Resources/garnetctl" ] && [ ! -L "$R/Applications/Garnet.app/Contents/Resources/garnetctl" ]; then
+    vulkan_agent_garnetctl='/Applications/Garnet.app/Contents/Resources/garnetctl'
+fi
+
+write_vulkan_env_agent_plist() {  # dest_path [garnetctl_path]
+    local dest=$1
+    local ctl=${2:-/Library/Application Support/Garnet/native/garnetctl}
+    cat > "$dest" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -426,7 +452,7 @@ write_vulkan_env_agent_plist() {  # dest_path
 	<string>Aqua</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/Library/Application Support/Garnet/native/garnetctl</string>
+		<string>${ctl}</string>
 		<string>vulkan</string>
 		<string>apply-session-env</string>
 	</array>
@@ -435,7 +461,7 @@ write_vulkan_env_agent_plist() {  # dest_path
 </dict>
 </plist>
 PLIST
-    plutil -lint "$1" >/dev/null
+    plutil -lint "$dest" >/dev/null
 }
 
 is_garnet_vulkan_symlink() {  # path
@@ -591,6 +617,9 @@ record_path "$R/Library/GPUBundles/$VADRIVER_BUNDLE"
 for name in native-bundle-check mtlprobe-direct garnettest native-translate profile app-denylist.txt; do
     record_path "$support/$name"
 done
+if [ "$has_garnetctl" -eq 1 ]; then
+    record_path "$support/garnetctl"
+fi
 record_path "$R/Library/LaunchDaemons/com.garnet.native-translate.plist"
 if [ "$has_vulkan_icd" -eq 1 ]; then
     record_path "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json"
@@ -722,6 +751,10 @@ fi
 for name in native-bundle-check mtlprobe-direct garnettest native-translate; do
     install_item "$work/$name" "$support/$name"
 done
+if [ "$has_garnetctl" -eq 1 ]; then
+    install_item "$work/garnetctl" "$support/garnetctl"
+    chmod 755 "$support/garnetctl"
+fi
 printf '%s\n' "$profile" > "$stage/profile"
 install_item "$stage/profile" "$support/profile"
 chmod 644 "$support/profile"
@@ -765,7 +798,7 @@ if [ "$has_vulkan_icd" -eq 1 ]; then
     install_garnet_vulkan_symlink "$R/usr/local/share/vulkan/icd.d/radeon_icd.x86_64.json" \
         /Library/Vulkan/icd.d/radeon_icd.x86_64.json
     chmod 755 "$R/usr/local" "$R/usr/local/share" "$R/usr/local/share/vulkan" "$R/usr/local/share/vulkan/icd.d" 2>/dev/null || :
-    write_vulkan_env_agent_plist "$stage/com.garnet.vulkan-env.plist"
+    write_vulkan_env_agent_plist "$stage/com.garnet.vulkan-env.plist" "$vulkan_agent_garnetctl"
     install_item "$stage/com.garnet.vulkan-env.plist" \
         "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist"
     chmod 644 "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist"
@@ -796,7 +829,7 @@ if [ "$install_mode" = auxkc ]; then
         "/Library/Extensions/$GARNET_BUNDLE" "/Library/Extensions/$ACCEL_BUNDLE"
     validate_aux "$stage/AuxiliaryKernelExtensions.kc" "$stage"
     chown root:wheel "$stage/AuxiliaryKernelExtensions.kc"
-    chmod 644 "$stage/AuxiliaryKernelExtensions.kc"
+    chmod 600 "$stage/AuxiliaryKernelExtensions.kc"
     [ ! -L "$aux.rdna4-next" ] || fail 'Aux KC staging path must not be a symbolic link'
     cp "$stage/AuxiliaryKernelExtensions.kc" "$aux.rdna4-next"
     mv "$aux.rdna4-next" "$aux"

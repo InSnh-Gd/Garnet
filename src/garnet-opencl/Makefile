@@ -31,7 +31,7 @@ COMMON_FLAGS := $(CPPFLAGS) $(VK_INC_FLAG) -I. $(CFLAGS) \
 ifeq ($(UNAME_S),Darwin)
 LIB_OUT := $(BUILD)/libgarnetopencl.dylib
 TARGET_FLAGS := -target $(TARGET)
-LINK_FLAGS := -dynamiclib -install_name "$(INSTALL_NAME)" -Wl,-dead_strip -lpthread
+LINK_FLAGS := -dynamiclib -install_name "$(INSTALL_NAME)" -Wl,-dead_strip -framework CoreFoundation -framework IOKit -lpthread
 else
 LIB_OUT := $(BUILD)/libgarnetopencl.so
 TARGET_FLAGS :=

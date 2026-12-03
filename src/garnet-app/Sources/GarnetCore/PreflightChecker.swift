@@ -42,12 +42,13 @@ public enum PreflightChecker {
     public static let macOSUpdateWarning =
         "Before installing any macOS Software Update (including minor/point updates), disable Garnet (garnet=0) or uninstall it first. System updates rebuild the Kernel Collection and can invalidate GarnetAccel's 14-class layout fingerprint and IOPCIFamily UUID until a matching variant is verified."
 
-    public static func run(env: HostEnvironment, payloadURL: URL) -> PreflightReport {
+    public static func run(env: HostEnvironment, payloadURL: URL, installMode: OpenCoreInstallMode = .auxkc) -> PreflightReport {
         let manifestKV = (try? PayloadVerifier.parseKVFile(at: payloadURL.appendingPathComponent("MANIFEST.txt"))) ?? [:]
-        return run(env: env, payloadURL: payloadURL, targetSilicon: manifestKV["TARGET_SILICON"] ?? "", manifestKV: manifestKV)
+        return run(env: env, payloadURL: payloadURL, targetSilicon: manifestKV["TARGET_SILICON"] ?? "", manifestKV: manifestKV, installMode: installMode)
     }
 
-    static func run(env: HostEnvironment, payloadURL: URL, targetSilicon: String, manifestKV: [String: String]? = nil) -> PreflightReport {
+    static func run(env: HostEnvironment, payloadURL: URL, targetSilicon: String, manifestKV: [String: String]? = nil, installMode: OpenCoreInstallMode = .auxkc) -> PreflightReport {
+        let isBootKC = (installMode == .bootkc)
         let manifestKV = manifestKV ?? ((try? PayloadVerifier.parseKVFile(at: payloadURL.appendingPathComponent("MANIFEST.txt"))) ?? [:])
         var checks: [PreflightCheckItem] = []
         var hardFailed = false
@@ -172,7 +173,7 @@ public enum PreflightChecker {
             detail: gpuDetail
         ))
 
-        // KC layout verification (always runs even if SIP isn't open yet so user knows before rebooting)
+        // KC layout verification (required for AuxKC; informational/non-blocking for Full SIP BootKC late-bind mode)
         var layoutResult: LayoutMatchResult?
         let sysKCOk: Bool
         do {
@@ -182,23 +183,45 @@ public enum PreflightChecker {
                 systemKCPath: env.url(forSystemPath: env.systemKCPath).path
             )
             layoutResult = res
-            sysKCOk = res.matched
-            if !res.matched { hardFailed = true }
-            checks.append(PreflightCheckItem(
-                name: "KernelCollection Layout",
-                passed: res.matched,
-                level: res.matched ? "PASS" : "ERROR",
-                detail: res.summary
-            ))
+            if isBootKC {
+                sysKCOk = true
+                checks.append(PreflightCheckItem(
+                    name: "KernelCollection Layout",
+                    passed: true,
+                    level: res.matched ? "PASS" : "INFO",
+                    detail: res.matched
+                        ? res.summary
+                        : "AuxKC variant layout match not required for Full SIP BootKC mode (\(res.summary))"
+                ))
+            } else {
+                sysKCOk = res.matched
+                if !res.matched { hardFailed = true }
+                checks.append(PreflightCheckItem(
+                    name: "KernelCollection Layout",
+                    passed: res.matched,
+                    level: res.matched ? "PASS" : "ERROR",
+                    detail: res.summary
+                ))
+            }
         } catch {
-            sysKCOk = false
-            hardFailed = true
-            checks.append(PreflightCheckItem(
-                name: "KernelCollection Layout",
-                passed: false,
-                level: "ERROR",
-                detail: "KC layout inspection failed: \(error)"
-            ))
+            if isBootKC {
+                sysKCOk = true
+                checks.append(PreflightCheckItem(
+                    name: "KernelCollection Layout",
+                    passed: true,
+                    level: "WARN",
+                    detail: "AuxKC layout inspection skipped for Full SIP BootKC mode: \(error)"
+                ))
+            } else {
+                sysKCOk = false
+                hardFailed = true
+                checks.append(PreflightCheckItem(
+                    name: "KernelCollection Layout",
+                    passed: false,
+                    level: "ERROR",
+                    detail: "KC layout inspection failed: \(error)"
+                ))
+            }
         }
 
         // IOPCIFamily compatibility + PFM64 check -> Full-BAR (8/16/32 GiB) vs 256 MiB Small-BAR recommendation
@@ -286,9 +309,9 @@ public enum PreflightChecker {
         ))
 
         let overall: PreflightStatus
-        if hardFailed || !sysKCOk {
+        if hardFailed || (!isBootKC && !sysKCOk) {
             overall = .blocked
-        } else if !sip.readyForAuxKC {
+        } else if !isBootKC && !sip.readyForAuxKC {
             overall = .sipSetupRequired
         } else {
             overall = .ready

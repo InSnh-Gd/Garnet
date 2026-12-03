@@ -9,6 +9,11 @@
 #include <string.h>
 #include <time.h>
 
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#endif
+
 #ifndef RTLD_LOCAL
 #define RTLD_LOCAL 0
 #endif
@@ -83,6 +88,49 @@ static void *open_vk_icd_library(void) {
     return NULL;
 }
 
+#ifdef __APPLE__
+static uint32_t read_cf_u32_clock(CFTypeRef ref) {
+    if (!ref || CFGetTypeID(ref) != CFNumberGetTypeID()) return 0u;
+    int64_t val = 0;
+    if (!CFNumberGetValue((CFNumberRef)ref, kCFNumberSInt64Type, &val)) return 0u;
+    if (val <= 0 || val > 100000) return 0u;
+    return (uint32_t)val;
+}
+
+static uint32_t probe_macos_service_clock_mhz(const char *service_name) {
+    CFMutableDictionaryRef match = IOServiceMatching(service_name);
+    if (!match) return 0u;
+    io_service_t svc = IOServiceGetMatchingService(0, match);
+    if (!svc) return 0u;
+
+    uint32_t mhz = 0u;
+    static const CFStringRef direct_keys[] = {
+        CFSTR("Garnet,MaxGfxClkMHz"),
+        CFSTR("Garnet,GfxClkMaxMHz"),
+    };
+    for (size_t i = 0u; i < sizeof(direct_keys) / sizeof(direct_keys[0]) && mhz == 0u; ++i) {
+        CFTypeRef prop = IORegistryEntryCreateCFProperty(svc, direct_keys[i], kCFAllocatorDefault, 0);
+        if (prop) {
+            mhz = read_cf_u32_clock(prop);
+            CFRelease(prop);
+        }
+    }
+    if (mhz == 0u) {
+        CFTypeRef perf = IORegistryEntryCreateCFProperty(svc, CFSTR("PerformanceStatistics"),
+                                                         kCFAllocatorDefault, 0);
+        if (perf) {
+            if (CFGetTypeID(perf) == CFDictionaryGetTypeID()) {
+                CFTypeRef clk = CFDictionaryGetValue((CFDictionaryRef)perf, CFSTR("Core Clock(MHz)"));
+                mhz = read_cf_u32_clock(clk);
+            }
+            CFRelease(perf);
+        }
+    }
+    IOObjectRelease(svc);
+    return mhz;
+}
+#endif
+
 static uint32_t probe_platform_max_clock_mhz(const VkPhysicalDevicePCIBusInfoPropertiesEXT *pci_info,
                                              bool has_pci_info) {
 #ifdef __linux__
@@ -104,6 +152,13 @@ static uint32_t probe_platform_max_clock_mhz(const VkPhysicalDevicePCIBusInfoPro
             }
         }
     }
+#elif defined(__APPLE__)
+    (void)pci_info;
+    (void)has_pci_info;
+    uint32_t mhz = probe_macos_service_clock_mhz("GarnetDriver");
+    if (mhz > 0u) return mhz;
+    mhz = probe_macos_service_clock_mhz("GarnetAccelerator");
+    if (mhz > 0u) return mhz;
 #else
     (void)pci_info;
     (void)has_pci_info;
@@ -243,6 +298,8 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
 
     const bool has_amd_core_props =
         exts && has_vk_ext(exts, ext_count, VK_AMD_SHADER_CORE_PROPERTIES_EXTENSION_NAME);
+    const bool has_amd_core_props2 =
+        exts && has_vk_ext(exts, ext_count, VK_AMD_SHADER_CORE_PROPERTIES_2_EXTENSION_NAME);
     const bool has_pci_bus_info =
         exts && has_vk_ext(exts, ext_count, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME);
 
@@ -261,6 +318,10 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
     memset(&amd_core_props, 0, sizeof(amd_core_props));
     amd_core_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_PROPERTIES_AMD;
 
+    VkPhysicalDeviceShaderCoreProperties2AMD amd_core_props2;
+    memset(&amd_core_props2, 0, sizeof(amd_core_props2));
+    amd_core_props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_PROPERTIES_2_AMD;
+
     VkPhysicalDevicePCIBusInfoPropertiesEXT pci_bus_props;
     memset(&pci_bus_props, 0, sizeof(pci_bus_props));
     pci_bus_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
@@ -269,6 +330,10 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
     if (has_amd_core_props) {
         *tail_next = &amd_core_props;
         tail_next = &amd_core_props.pNext;
+    }
+    if (has_amd_core_props2) {
+        *tail_next = &amd_core_props2;
+        tail_next = &amd_core_props2.pNext;
     }
     if (has_pci_bus_info) {
         *tail_next = &pci_bus_props;
@@ -326,9 +391,12 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
     dev->has_subgroups = (subgroup_props.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u &&
                          subgroup_props.subgroupSize > 0u;
 
-    /* Derive compute units dynamically from hardware shader-core properties when exposed */
-    if (has_amd_core_props && amd_core_props.shaderEngineCount > 0u && amd_core_props.shaderArraysPerEngineCount > 0u &&
-        amd_core_props.computeUnitsPerShaderArray > 0u) {
+    /* Prefer activeComputeUnitCount from shader_core_properties2 (accurate on harvested SKUs). */
+    if (has_amd_core_props2 && amd_core_props2.activeComputeUnitCount > 0u) {
+        dev->compute_units = amd_core_props2.activeComputeUnitCount;
+    } else if (has_amd_core_props && amd_core_props.shaderEngineCount > 0u &&
+               amd_core_props.shaderArraysPerEngineCount > 0u &&
+               amd_core_props.computeUnitsPerShaderArray > 0u) {
         dev->compute_units = amd_core_props.shaderEngineCount * amd_core_props.shaderArraysPerEngineCount *
                              amd_core_props.computeUnitsPerShaderArray;
     } else {

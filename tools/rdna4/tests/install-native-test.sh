@@ -703,6 +703,48 @@ elif mode == "check-vulkan-uninstalled":
     trace = (base_arg / "trace").read_text()
     for vvar in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES", "LIBVULKAN_PATH", "GARNET_WSI_PRESENT_MODE"):
         assert f"launchctl unsetenv {vvar}" in trace, (vvar, trace)
+elif mode == "strip-nvram-boot-args":
+    cfg = load(config_path)
+    cfg.get("NVRAM", {}).get("Add", {}).get(guid, {}).pop("boot-args", None)
+    dump(config_path, cfg)
+    shutil.copy2(config_path, base_arg / "config-before.plist")
+elif mode == "add-payload-garnetctl":
+    ctl = payload / "garnetctl"
+    ctl.write_text("#!/bin/sh\nexit 0\n")
+    ctl.chmod(0o755)
+    write_checksums(payload)
+elif mode == "seed-bootkc-foreign-only-aux":
+    # AuxKC and /Library/Extensions contain ONLY foreign kext (no Garnet/retired kext), simulating Full SIP BootKC host.
+    for ext_name in (
+        garnet, accel,
+        "RDNA4Accel.kext", "RDNA4Bringup.kext", "RDNA4FB.kext",
+        "Navi48Accel.kext", "Navi48Bringup.kext", "Navi48FB.kext",
+    ):
+        shutil.rmtree(root / "Library/Extensions" / ext_name, ignore_errors=True)
+    foreign = root / "Library/Extensions/Foreign.kext"
+    dump(aux, {
+        "_PrelinkInfoDictionary": [{
+            "CFBundleIdentifier": "com.example.foreign",
+            "_PrelinkBundlePath": str(foreign),
+        }]
+    })
+    shutil.copy2(aux, base_arg / "aux-before.kc")
+elif mode == "check-bootkc-uninstalled":
+    assert not (esp / "Kexts" / garnet).exists()
+    assert not (esp / "Kexts" / accel).exists()
+    assert not (root / "Library/Application Support/Garnet/firmware").exists()
+    assert not (root / "Library/LaunchDaemons/com.garnet.recovery.plist").exists()
+    assert not (root / "usr/local/bin/radv-app").exists()
+    assert not (support / "garnetctl").exists()
+    # Temp symlink must be skipped (not cause failure or dereference target).
+    tmp_link = root / "private/tmp/garnet-user-symlink"
+    assert tmp_link.is_symlink(), "user tmp symlink should be skipped without aborting"
+    # AuxKC must NOT be mutated or rebuilt via kmutil create!
+    assert aux.read_bytes() == (base_arg / "aux-before.kc").read_bytes(), "AuxKC mutated during BootKC uninstall"
+    trace = (base_arg / "trace").read_text()
+    assert "kmutil create" not in trace, trace
+    for vvar in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES", "LIBVULKAN_PATH", "GARNET_WSI_PRESENT_MODE"):
+        assert f"launchctl asuser 501 /bin/launchctl unsetenv {vvar}" in trace, (vvar, trace)
 else:
     sys.exit("unknown assertion mode: " + mode)
 PY
@@ -1309,6 +1351,45 @@ case_kmod_abi_gate() {
     assert_check_unchanged
 }
 
+case_dortania_missing_boot_args_and_garnetctl() {
+    fresh dortania-clean-nvram
+    check strip-nvram-boot-args
+    check add-vulkan-payload
+    check add-payload-garnetctl
+    deploy install
+    [ -x "$base/root/Library/Application Support/Garnet/native/garnetctl" ]
+    check check-vulkan-installed all-owned
+
+    fresh app-bundle-garnetctl-fallback
+    check strip-nvram-boot-args
+    check add-vulkan-payload
+    mkdir -p "$base/root/Applications/Garnet.app/Contents/Resources"
+    printf '#!/bin/sh\nexit 0\n' > "$base/root/Applications/Garnet.app/Contents/Resources/garnetctl"
+    chmod 755 "$base/root/Applications/Garnet.app/Contents/Resources/garnetctl"
+    deploy install
+    grep -Fq '/Applications/Garnet.app/Contents/Resources/garnetctl' \
+        "$base/root/Library/LaunchAgents/com.garnet.vulkan-env.plist"
+}
+
+case_bootkc_uninstall_full_sip_and_tmp_symlink() {
+    fresh bootkc-uninstall-full-sip
+    check add-bootkc-payload valid
+    check add-vulkan-payload
+    check add-payload-garnetctl
+    check seed-bootkc-foreign-only-aux
+    deploy install --mode bootkc
+    check check-bootkc-installed
+    # Seed recovery plist, radv-app wrapper, and a world-writable /private/tmp symlink.
+    printf 'recovery\n' > "$base/root/Library/LaunchDaemons/com.garnet.recovery.plist"
+    mkdir -p "$base/root/usr/local/bin"
+    printf '#!/bin/sh\n' > "$base/root/usr/local/bin/radv-app"
+    ln -s /nonexistent/user-target "$base/root/private/tmp/garnet-user-symlink"
+
+    : > "$base/trace"
+    SUDO_UID=501 deploy uninstall
+    check check-bootkc-uninstalled
+}
+
 base=
 failures=0
 run_case() {
@@ -1365,5 +1446,7 @@ run_case y1-vulkan-install-and-uninstall case_vulkan_install_and_uninstall
 run_case y2-vulkan-preserve-foreign-usr-local case_vulkan_preserve_foreign_usr_local
 run_case y3-vulkan-install-uninstall-rollback case_vulkan_rollback
 run_case z1-kmod-abi-gate-rejects-broken-kext case_kmod_abi_gate
-printf 'DEPLOY_SUITE cases=36 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
+run_case z2-dortania-missing-boot-args-and-garnetctl case_dortania_missing_boot_args_and_garnetctl
+run_case z3-bootkc-uninstall-full-sip-and-tmp-symlink case_bootkc_uninstall_full_sip_and_tmp_symlink
+printf 'DEPLOY_SUITE cases=38 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
 [ "$failures" -eq 0 ]

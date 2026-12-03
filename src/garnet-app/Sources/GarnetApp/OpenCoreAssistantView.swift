@@ -45,6 +45,9 @@ struct OpenCoreAssistantView: View {
                                 Text(part.displayLabel).tag(part.deviceIdentifier)
                             }
                         }
+                        .onChange(of: model.selectedEFIDeviceID) { _ in
+                            model.syncActiveConfigToSelectedEFI()
+                        }
 
                         HStack(spacing: 10) {
                             if let part = model.selectedEFIPartition {
@@ -98,7 +101,13 @@ struct OpenCoreAssistantView: View {
                 }
 
                 Section("OpenCore Configuration") {
-                    Picker("BAR Mode", selection: $model.selectedOCMode) {
+                    Picker("BAR Mode", selection: Binding(
+                        get: { model.selectedOCMode },
+                        set: { newValue in
+                            model.selectedOCMode = newValue
+                            model.markOCModeEditedByUser()
+                        }
+                    )) {
                         Text(OpenCoreMode.full.displayName).tag(OpenCoreMode.full)
                         Text(OpenCoreMode.modeSmall.displayName).tag(OpenCoreMode.modeSmall)
                     }

@@ -2252,12 +2252,14 @@ struct GarnetCoreTestsRunner {
         check("Default diagnostics filename matches garnet-diagnostics-*.tar.gz",
               defaultDiagName.hasPrefix("garnet-diagnostics-") && defaultDiagName.hasSuffix(".tar.gz"))
 
-        let scrubbed = DiagnosticsManager.sanitizeText("IOPlatformSerialNumber = \"C02FAKE12345\"\nHardware UUID: 11111111-2222-3333-4444-555555555555\nSerial Number (system): C02FAKE999\npath=/Users/\(NSUserName())/foo\n")
-        check("Sanitizer strips serial, hardware UUID & username",
+        let scrubbed = DiagnosticsManager.sanitizeText("IOPlatformSerialNumber = \"C02FAKE12345\"\nHardware UUID: 11111111-2222-3333-4444-555555555555\nSerial Number (system): C02FAKE999\npath=/Users/\(NSUserName())/foo\nsudo=/Users/alice/bar\nshared=/Users/Shared/Garnet/cxroot-501\n")
+        check("Sanitizer strips serial, hardware UUID, username & sudo user paths while preserving /Users/Shared",
               !scrubbed.contains("C02FAKE12345") && !scrubbed.contains("C02FAKE999")
               && !scrubbed.contains("11111111-2222-3333-4444-555555555555")
               && scrubbed.contains("REDACTED HARDWARE IDENTIFIER")
-              && !scrubbed.contains("/Users/\(NSUserName())/"))
+              && !scrubbed.contains("/Users/\(NSUserName())/")
+              && !scrubbed.contains("/Users/alice/")
+              && scrubbed.contains("/Users/Shared/Garnet/cxroot-501"))
 
         // Re-seed icon caches + a symlinked icon cache target before uninstall to verify cleanup & symlink safety
         try fm.createDirectory(at: iconStoreURL, withIntermediateDirectories: true)
@@ -2296,14 +2298,25 @@ struct GarnetCoreTestsRunner {
               && unRes.message.contains("cleared 3 macOS icon cache"))
         check("Uninstall preserved custom denylist", fm.fileExists(atPath: sysRoot.appendingPathComponent(DenylistManager.denylistPath.dropFirst().description).path))
 
-        // Uninstall with 0 foreign kexts removes AuxKC
+        // Uninstall with 0 foreign kexts when AuxKC contains NO Garnet kexts leaves AuxKC untouched (Full SIP BootKC safe)
         mock.foreignAuxKexts = []
-        try Data("empty-aux".utf8).write(to: sysRoot.appendingPathComponent("Library/KernelCollections/AuxiliaryKernelExtensions.kc"))
+        let auxKCFile = sysRoot.appendingPathComponent("Library/KernelCollections/AuxiliaryKernelExtensions.kc")
+        try Data("empty-aux".utf8).write(to: auxKCFile)
+        let unResSkipAux = try SystemDiskInstaller.uninstall(
+            options: UninstallOptions(removeDenylist: false, dryRun: false, allowNonRootSandbox: true),
+            env: env
+        )
+        check("Uninstall skips AuxKC mutation when no Garnet kexts exist in AuxKC or /Library/Extensions",
+              !unResSkipAux.auxKCRemoved && fm.fileExists(atPath: auxKCFile.path))
+
+        // Uninstall with 0 foreign kexts when AuxKC DOES contain Garnet removes AuxKC cleanly
+        let garnetOnlyAuxXML = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>_PrelinkInfoDictionary</key><array><dict><key>CFBundleIdentifier</key><string>org.garnet.driver</string><key>_PrelinkBundlePath</key><string>/Library/Extensions/Garnet.kext</string></dict></array></dict></plist>\n"
+        try Data(garnetOnlyAuxXML.utf8).write(to: auxKCFile)
         let unResEmpty = try SystemDiskInstaller.uninstall(
             options: UninstallOptions(removeDenylist: true, dryRun: false, allowNonRootSandbox: true),
             env: env
         )
-        check("Uninstall removes AuxKC when zero foreign kexts", unResEmpty.auxKCRemoved && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/KernelCollections/AuxiliaryKernelExtensions.kc").path))
+        check("Uninstall removes AuxKC when Garnet was in AuxKC and zero foreign kexts", unResEmpty.auxKCRemoved && !fm.fileExists(atPath: auxKCFile.path))
         check("No ESP/diskutil calls emitted", !mock.calls.contains(where: { $0.exe.contains("diskutil") }))
 
         let nulPaddedXML = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>_PrelinkInfoDictionary</key><array><dict><key>CFBundleIdentifier</key><string>com.apple.driver.AppleMobileDevice</string><key>_PrelinkBundlePath</key><string>/Library/Apple/System/Library/Extensions/AppleMobileDevice.kext</string></dict></array></dict></plist>" + String(repeating: "\0", count: 512)

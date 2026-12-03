@@ -206,3 +206,68 @@ static inline bool garnet_vt_gate_allows(gm_proc_class_t cls,
     if (!haveProbe) return false;
     return garnet_vt_video_sharing(cls, optIn, disabled, abiMinor, infoFlags);
 }
+
+/* Pure helpers for VT encoder supported pixel formats, color code points, and benign NLE property keys. */
+enum {
+    GARNET_VT_CODEC_FOURCC_H264 = 0x61766331u, /* 'avc1' */
+    GARNET_VT_CODEC_FOURCC_HEVC = 0x68766331u, /* 'hvc1' */
+    GARNET_VT_CODEC_FOURCC_AV1  = 0x61763031u, /* 'av01' */
+
+    GARNET_VT_PIXFMT_420V = 0x34323076u, /* '420v' */
+    GARNET_VT_PIXFMT_420F = 0x34323066u, /* '420f' */
+    GARNET_VT_PIXFMT_X420 = 0x78343230u, /* 'x420' */
+    GARNET_VT_PIXFMT_XF20 = 0x78663230u, /* 'xf20' */
+    GARNET_VT_PIXFMT_BGRA = 0x42475241u, /* 'BGRA' */
+};
+
+static inline uint32_t garnet_vt_encoder_pixel_formats(uint32_t codecFourCC,
+                                                       bool encodeRgb,
+                                                       uint32_t *outFourCCs,
+                                                       uint32_t maxCount) {
+    uint32_t count = 0u;
+    const uint32_t base[2] = { GARNET_VT_PIXFMT_420V, GARNET_VT_PIXFMT_420F };
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        if (outFourCCs && count < maxCount) outFourCCs[count] = base[i];
+        ++count;
+    }
+    if (codecFourCC == GARNET_VT_CODEC_FOURCC_HEVC || codecFourCC == GARNET_VT_CODEC_FOURCC_AV1) {
+        const uint32_t tenBit[2] = { GARNET_VT_PIXFMT_X420, GARNET_VT_PIXFMT_XF20 };
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            if (outFourCCs && count < maxCount) outFourCCs[count] = tenBit[i];
+            ++count;
+        }
+    }
+    if (encodeRgb) {
+        if (outFourCCs && count < maxCount) outFourCCs[count] = GARNET_VT_PIXFMT_BGRA;
+        ++count;
+    }
+    return count;
+}
+
+static inline bool garnet_vt_color_code_policy(int32_t codePoint,
+                                               bool *outSpecified,
+                                               uint8_t *outCode) {
+    if (codePoint <= 0 || codePoint > 255) return false;
+    if (codePoint == 2) {
+        /* Explicit Unspecified (code == 2): omit VUI color description instead of failing setup. */
+        if (outSpecified) *outSpecified = false;
+        if (outCode) *outCode = 2u;
+        return true;
+    }
+    if (outSpecified) *outSpecified = true;
+    if (outCode) *outCode = (uint8_t)codePoint;
+    return true;
+}
+
+static inline bool garnet_vt_is_benign_encoder_property_key(const char *key) {
+    if (!key) return false;
+    return strcmp(key, "CleanAperture") == 0 ||
+           strcmp(key, "PixelAspectRatio") == 0 ||
+           strcmp(key, "FieldCount") == 0 ||
+           strcmp(key, "SourceFrameCount") == 0 ||
+           strcmp(key, "ExpectedDuration") == 0 ||
+           strcmp(key, "AllowOpenGOP") == 0 ||
+           strcmp(key, "MoreFramesBeforeStart") == 0 ||
+           strcmp(key, "MoreFramesAfterEnd") == 0 ||
+           strcmp(key, "BaseLayerFrameRate") == 0;
+}
