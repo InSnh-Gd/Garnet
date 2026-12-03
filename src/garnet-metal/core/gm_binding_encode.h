@@ -46,15 +46,23 @@ typedef struct {
 } gm_buf_slot_t;
 
 typedef struct {
-    gm_buf_slot_t bufs[GM_STAGE_MAX_BUFS];
-    uint32_t      buf_mask;
-    uint64_t      tex_res_ids[GM_STAGE_MAX_TEXS];
-    uint64_t      tex_mask_lo;
-    uint64_t      tex_mask_hi;
-    uint64_t      samp_res_ids[GM_STAGE_MAX_SAMPS];
-    uint32_t      samp_mask;
-    uint32_t      tg_lengths[32];
-    uint32_t      tg_count;
+    uint32_t levels;
+    uint32_t level_base;
+    uint32_t int_channels;
+    uint32_t bicubic;
+} gm_stage_tex_meta_t;
+
+typedef struct {
+    gm_buf_slot_t       bufs[GM_STAGE_MAX_BUFS];
+    uint32_t            buf_mask;
+    uint64_t            tex_res_ids[GM_STAGE_MAX_TEXS];
+    gm_stage_tex_meta_t tex_meta[GM_STAGE_MAX_TEXS];
+    uint64_t            tex_mask_lo;
+    uint64_t            tex_mask_hi;
+    uint64_t            samp_res_ids[GM_STAGE_MAX_SAMPS];
+    uint32_t            samp_mask;
+    uint32_t            tg_lengths[32];
+    uint32_t            tg_count;
 } gm_stage_slots_t;
 
 /* Draw-state deduplication cache with backing_gen validation & push-constant dedupe. */

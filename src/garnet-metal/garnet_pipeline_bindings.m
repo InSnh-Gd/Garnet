@@ -22,6 +22,7 @@ static VkBufferView       g_dummyTexelViews[3] = { VK_NULL_HANDLE, VK_NULL_HANDL
 static VkDescriptorSetLayout g_bindlessLayout = VK_NULL_HANDLE;
 static VkDescriptorPool      g_bindlessPool = VK_NULL_HANDLE;
 static VkDescriptorSet       g_bindlessSet = VK_NULL_HANDLE;
+static _Atomic uintptr_t     g_bindlessSetFast = 0u;
 static rdna4x_v4_heap_caps_t g_bindlessCaps;
 static pthread_mutex_t       g_bindMu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -218,6 +219,9 @@ static void gm_ensure_bindless_locked(void) {
         .pSetLayouts = &g_bindlessLayout,
     };
     (void)vk->allocate_descriptor_sets(RDNA4R.dev, &ai, &g_bindlessSet);
+    if (g_bindlessSet != VK_NULL_HANDLE) {
+        atomic_store_explicit(&g_bindlessSetFast, (uintptr_t)g_bindlessSet, memory_order_release);
+    }
 }
 
 GARNET_INTERNAL VkDescriptorSetLayout rdna4_v4_bindless_layout(void) {
@@ -229,6 +233,8 @@ GARNET_INTERNAL VkDescriptorSetLayout rdna4_v4_bindless_layout(void) {
 }
 
 GARNET_INTERNAL VkDescriptorSet rdna4_v4_bindless_set(void) {
+    uintptr_t fast = atomic_load_explicit(&g_bindlessSetFast, memory_order_acquire);
+    if (fast) return (VkDescriptorSet)fast;
     pthread_mutex_lock(&g_bindMu);
     gm_ensure_bindless_locked();
     VkDescriptorSet s = g_bindlessSet;
@@ -709,14 +715,15 @@ static BOOL gm_v4_prepare_stage_arg_spill(RDNA4CommandBuffer *cb, id dev,
     return YES;
 }
 
-GARNET_INTERNAL void gm_v4_bind_stage_set0_ex(RDNA4CommandBuffer *cb, id dev,
-                                              VkCommandBuffer cmd, VkPipelineBindPoint bp,
-                                              uint32_t stageKind, VkPipelineLayout layout,
-                                              VkDescriptorSetLayout dsl, BOOL usePush,
-                                              const rdna4x_v4_bind_plan_t *plan,
-                                              const gm_stage_slots_t *slots,
-                                              const rdna4x_v4_stage_inputs_t *in,
-                                              const id __unsafe_unretained *accelSlots) {
+GARNET_INTERNAL void gm_v4_bind_stage_set0_dirty(RDNA4CommandBuffer *cb, id dev,
+                                                 VkCommandBuffer cmd, VkPipelineBindPoint bp,
+                                                 uint32_t stageKind, VkPipelineLayout layout,
+                                                 VkDescriptorSetLayout dsl, BOOL usePush,
+                                                 const rdna4x_v4_bind_plan_t *plan,
+                                                 const gm_stage_slots_t *slots,
+                                                 const rdna4x_v4_stage_inputs_t *in,
+                                                 const id __unsafe_unretained *accelSlots,
+                                                 gm_draw_dirty_t *dd) {
     if (!cmd || !layout || !plan || !in || !RDNA4R.ok) return;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
 
@@ -754,13 +761,25 @@ GARNET_INTERNAL void gm_v4_bind_stage_set0_ex(RDNA4CommandBuffer *cb, id dev,
         }
     }
 
-    /* Bind Set-1 bindless descriptor set if active. */
-    if (plan->uses_bindless_heap || g_bindlessSet != VK_NULL_HANDLE) {
+    /* Bind Set-1 bindless descriptor set once per (layout, set1) on this encoder. */
+    if (plan->uses_bindless_heap || atomic_load_explicit(&g_bindlessSetFast, memory_order_acquire) != 0u) {
         VkDescriptorSet blSet = rdna4_v4_bindless_set();
-        if (blSet != VK_NULL_HANDLE && vk->cmd_bind_descriptor_sets) {
-            vk->cmd_bind_descriptor_sets(cmd, bp, layout, 1u, 1u, &blSet, 0u, NULL);
+        if (blSet != VK_NULL_HANDLE) {
+            (void)gm_draw_dirty_bind_set1(dd, vk, cmd, bp, layout, blSet);
         }
     }
+}
+
+GARNET_INTERNAL void gm_v4_bind_stage_set0_ex(RDNA4CommandBuffer *cb, id dev,
+                                              VkCommandBuffer cmd, VkPipelineBindPoint bp,
+                                              uint32_t stageKind, VkPipelineLayout layout,
+                                              VkDescriptorSetLayout dsl, BOOL usePush,
+                                              const rdna4x_v4_bind_plan_t *plan,
+                                              const gm_stage_slots_t *slots,
+                                              const rdna4x_v4_stage_inputs_t *in,
+                                              const id __unsafe_unretained *accelSlots) {
+    gm_v4_bind_stage_set0_dirty(cb, dev, cmd, bp, stageKind, layout, dsl, usePush,
+                                plan, slots, in, accelSlots, NULL);
 }
 
 GARNET_INTERNAL void gm_v4_bind_stage_set0(VkCommandBuffer cmd, VkPipelineBindPoint bp,
@@ -774,16 +793,18 @@ GARNET_INTERNAL void gm_v4_bind_stage_set0(VkCommandBuffer cmd, VkPipelineBindPo
 
 /* Combined graphics Vertex+Fragment Set-0 + PushConstant + Set-1 binder so VS and FS
  * never clobber each other's push constants or allocated Set-0 descriptor set. */
-GARNET_INTERNAL void gm_v4_bind_render_set0(RDNA4CommandBuffer *cb, id dev,
-                                            VkCommandBuffer cmd, VkPipelineLayout layout,
-                                            VkDescriptorSetLayout dsl, BOOL usePush,
-                                            const rdna4x_v4_bind_plan_t *plan,
-                                            const gm_stage_slots_t *vSlots,
-                                            const gm_stage_slots_t *fSlots,
-                                            const rdna4x_v4_stage_inputs_t *vIn,
-                                            const rdna4x_v4_stage_inputs_t *fIn,
-                                            const id __unsafe_unretained *vAccelSlots,
-                                            const id __unsafe_unretained *fAccelSlots) {
+GARNET_INTERNAL void gm_v4_bind_render_set0_dirty(RDNA4CommandBuffer *cb, id dev,
+                                                  VkCommandBuffer cmd, VkPipelineLayout layout,
+                                                  VkDescriptorSetLayout dsl, BOOL usePush,
+                                                  const rdna4x_v4_bind_plan_t *plan,
+                                                  const gm_stage_slots_t *vSlots,
+                                                  const gm_stage_slots_t *fSlots,
+                                                  const rdna4x_v4_stage_inputs_t *vIn,
+                                                  const rdna4x_v4_stage_inputs_t *fIn,
+                                                  const id __unsafe_unretained *vAccelSlots,
+                                                  const id __unsafe_unretained *fAccelSlots,
+                                                  gm_draw_dirty_t *dd,
+                                                  gm_draw_cache_t *dc) {
     if (!cmd || !layout || !plan || !RDNA4R.ok) return;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
 
@@ -823,18 +844,34 @@ GARNET_INTERNAL void gm_v4_bind_render_set0(RDNA4CommandBuffer *cb, id dev,
                 ? (VkShaderStageFlags)plan->push_stage_mask : VK_SHADER_STAGE_ALL_GRAPHICS;
             uint32_t off = plan->push_range_offset;
             uint32_t sz = plan->push_range_size;
-            if (off + sz <= sizeof(pbuf)) {
+            if (off + sz <= sizeof(pbuf) &&
+                (!dc || gm_draw_cache_push_constants_changed(dc, sf, pbuf + off, sz))) {
                 vk->cmd_push_constants(cmd, layout, sf, off, sz, pbuf + off);
             }
         }
     }
 
-    if (plan->uses_bindless_heap || g_bindlessSet != VK_NULL_HANDLE) {
+    if (plan->uses_bindless_heap || atomic_load_explicit(&g_bindlessSetFast, memory_order_acquire) != 0u) {
         VkDescriptorSet blSet = rdna4_v4_bindless_set();
-        if (blSet != VK_NULL_HANDLE && vk->cmd_bind_descriptor_sets) {
-            vk->cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1u, 1u, &blSet, 0u, NULL);
+        if (blSet != VK_NULL_HANDLE) {
+            (void)gm_draw_dirty_bind_set1(dd, vk, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, blSet);
         }
     }
+}
+
+GARNET_INTERNAL void gm_v4_bind_render_set0(RDNA4CommandBuffer *cb, id dev,
+                                            VkCommandBuffer cmd, VkPipelineLayout layout,
+                                            VkDescriptorSetLayout dsl, BOOL usePush,
+                                            const rdna4x_v4_bind_plan_t *plan,
+                                            const gm_stage_slots_t *vSlots,
+                                            const gm_stage_slots_t *fSlots,
+                                            const rdna4x_v4_stage_inputs_t *vIn,
+                                            const rdna4x_v4_stage_inputs_t *fIn,
+                                            const id __unsafe_unretained *vAccelSlots,
+                                            const id __unsafe_unretained *fAccelSlots) {
+    gm_v4_bind_render_set0_dirty(cb, dev, cmd, layout, dsl, usePush, plan,
+                                 vSlots, fSlots, vIn, fIn, vAccelSlots, fAccelSlots,
+                                 NULL, NULL);
 }
 
 /* 11-argument Set-0 binder matching untouched native garnet_compute_pipelines.m callers. */

@@ -1,0 +1,366 @@
+/*
+ * gm_bytes_ring.c - Per-command-buffer linear staging ring sub-allocator.
+ */
+#include "gm_bytes_ring.h"
+
+static void gm_bytes_chunk_destroy_now(gm_bytes_pool_t *pool, gm_bytes_chunk_t *c, uint64_t retire_serial) {
+    if (!c) return;
+    if (c->user_tag && c->tag_dtor) {
+        c->tag_dtor(c->user_tag);
+        c->user_tag = NULL;
+    }
+    if (pool && pool->vkd && pool->vkd->ok) {
+        if (c->vk_buf != VK_NULL_HANDLE && pool->vkd->vk.destroy_buffer) {
+            pool->vkd->vk.destroy_buffer(pool->vkd->dev, c->vk_buf, NULL);
+        }
+        c->vk_buf = VK_NULL_HANDLE;
+    }
+    if (pool && pool->mem_pool && c->mem.mem != VK_NULL_HANDLE) {
+        gm_memory_pool_free(pool->mem_pool, &c->mem, retire_serial);
+    }
+    if (pool) {
+        atomic_fetch_add_explicit(&pool->chunks_destroyed, 1ull, memory_order_relaxed);
+    }
+    free(c);
+}
+
+static gm_bytes_chunk_t *gm_bytes_chunk_create(gm_bytes_pool_t *pool, uint64_t req_size) {
+    if (!pool || !pool->initialized || !pool->vkd || !pool->vkd->ok || !pool->mem_pool)
+        return NULL;
+    gm_vk_device_t *vkd = pool->vkd;
+    const gm_vk_dispatch_t *vk = &vkd->vk;
+    if (!vk->create_buffer || !vk->bind_buffer_memory) return NULL;
+
+    uint64_t chunk_size = gm_align_up_u64(req_size, GM_BYTES_RING_ALIGN);
+    if (chunk_size == 0ull) return NULL;
+
+    VkBufferUsageFlags usage =
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+        VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+        VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+    if (vkd->feats.buffer_device_address) {
+        usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    }
+
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = (VkDeviceSize)chunk_size,
+        .usage = usage,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkBuffer vkb = VK_NULL_HANDLE;
+    if (vk->create_buffer(vkd->dev, &bci, NULL, &vkb) != VK_SUCCESS || vkb == VK_NULL_HANDLE)
+        return NULL;
+
+    VkMemoryRequirements mr;
+    memset(&mr, 0, sizeof(mr));
+    if (vk->get_buffer_memory_requirements) {
+        vk->get_buffer_memory_requirements(vkd->dev, vkb, &mr);
+    }
+    if (mr.size < chunk_size) mr.size = (VkDeviceSize)chunk_size;
+    if (mr.alignment < GM_BYTES_RING_ALIGN) mr.alignment = GM_BYTES_RING_ALIGN;
+    if (mr.memoryTypeBits == 0u) mr.memoryTypeBits = UINT32_MAX;
+
+    int mt = gm_vk_find_mem_type(&vkd->mem_props, mr.memoryTypeBits,
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                 VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mt < 0) {
+        mt = gm_vk_find_mem_type(&vkd->mem_props, mr.memoryTypeBits,
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                 0u, 0u);
+    }
+    if (mt < 0) {
+        if (vk->destroy_buffer) vk->destroy_buffer(vkd->dev, vkb, NULL);
+        return NULL;
+    }
+
+    gm_mem_alloc_t ma;
+    memset(&ma, 0, sizeof(ma));
+    bool allow_suballoc = ((uint64_t)mr.size <= GM_POOL_SUBALLOC_MAX_BYTES);
+    VkResult ar = gm_memory_pool_alloc(pool->mem_pool, (uint32_t)mt,
+                                       (uint64_t)mr.size, (uint64_t)mr.alignment,
+                                       true, false, allow_suballoc, &ma);
+    if (ar != VK_SUCCESS || !ma.mapped) {
+        if (ar == VK_SUCCESS) gm_memory_pool_free(pool->mem_pool, &ma, 0ull);
+        if (vk->destroy_buffer) vk->destroy_buffer(vkd->dev, vkb, NULL);
+        return NULL;
+    }
+
+    if (vk->bind_buffer_memory(vkd->dev, vkb, ma.mem, ma.offset) != VK_SUCCESS) {
+        gm_memory_pool_free(pool->mem_pool, &ma, 0ull);
+        if (vk->destroy_buffer) vk->destroy_buffer(vkd->dev, vkb, NULL);
+        return NULL;
+    }
+
+    VkDeviceAddress va = 0ull;
+    if (vkd->feats.buffer_device_address && vk->get_buffer_device_address) {
+        VkBufferDeviceAddressInfo ai = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+            .buffer = vkb,
+        };
+        va = vk->get_buffer_device_address(vkd->dev, &ai);
+    }
+
+    gm_bytes_chunk_t *c = (gm_bytes_chunk_t *)calloc(1u, sizeof(*c));
+    if (!c) {
+        gm_memory_pool_free(pool->mem_pool, &ma, 0ull);
+        if (vk->destroy_buffer) vk->destroy_buffer(vkd->dev, vkb, NULL);
+        return NULL;
+    }
+    c->vk_buf = vkb;
+    c->mem = ma;
+    c->gpu_va = va;
+    c->mapped = ma.mapped;
+    c->size = chunk_size;
+    atomic_fetch_add_explicit(&pool->chunks_created, 1ull, memory_order_relaxed);
+    return c;
+}
+
+static uint32_t gm_bytes_pool_reap_locked(gm_bytes_pool_t *pool, uint64_t completed_serial) {
+    uint32_t reaped = 0u;
+    gm_bytes_chunk_t **pp = &pool->retired_list;
+    while (*pp) {
+        gm_bytes_chunk_t *c = *pp;
+        if (c->retire_serial <= completed_serial) {
+            *pp = c->next;
+            c->retire_serial = 0ull;
+            c->next = pool->free_list;
+            pool->free_list = c;
+            reaped++;
+        } else {
+            pp = &c->next;
+        }
+    }
+    return reaped;
+}
+
+int gm_bytes_pool_init(gm_bytes_pool_t *pool, gm_vk_device_t *vkd, gm_memory_pool_t *mem_pool,
+                       uint64_t default_chunk_bytes, uint64_t max_cached_bytes) {
+    if (!pool || !vkd || !mem_pool) return -EINVAL;
+    memset(pool, 0, sizeof(*pool));
+    pool->vkd = vkd;
+    pool->mem_pool = mem_pool;
+    pool->default_chunk_bytes = default_chunk_bytes ? gm_align_up_u64(default_chunk_bytes, GM_BYTES_RING_ALIGN)
+                                                    : GM_BYTES_RING_DEFAULT_CHUNK_BYTES;
+    if (pool->default_chunk_bytes < GM_BYTES_RING_INLINE_MAX) {
+        pool->default_chunk_bytes = GM_BYTES_RING_INLINE_MAX;
+    }
+    pool->max_cached_bytes = max_cached_bytes ? max_cached_bytes : GM_BYTES_RING_DEFAULT_POOL_CAP;
+    pool->next_chunk_id = 1u;
+    gm_mutex_init(&pool->mu, GM_LOCK_RANK_CACHE, "bytes_ring_pool_mu");
+    pool->initialized = true;
+    return 0;
+}
+
+void gm_bytes_pool_destroy(gm_bytes_pool_t *pool) {
+    if (!pool || !pool->initialized) return;
+    gm_mutex_lock(&pool->mu);
+    gm_bytes_chunk_t *f = pool->free_list;
+    gm_bytes_chunk_t *r = pool->retired_list;
+    pool->free_list = NULL;
+    pool->retired_list = NULL;
+    pool->cached_bytes = 0ull;
+    pool->initialized = false;
+    gm_mutex_unlock(&pool->mu);
+
+    while (f) {
+        gm_bytes_chunk_t *next = f->next;
+        gm_bytes_chunk_destroy_now(pool, f, 0ull);
+        f = next;
+    }
+    while (r) {
+        gm_bytes_chunk_t *next = r->next;
+        gm_bytes_chunk_destroy_now(pool, r, r->retire_serial);
+        r = next;
+    }
+    gm_mutex_destroy(&pool->mu);
+}
+
+uint32_t gm_bytes_pool_reap(gm_bytes_pool_t *pool, uint64_t completed_serial) {
+    if (!pool || !pool->initialized) return 0u;
+    gm_mutex_lock(&pool->mu);
+    uint32_t reaped = gm_bytes_pool_reap_locked(pool, completed_serial);
+    gm_mutex_unlock(&pool->mu);
+    return reaped;
+}
+
+static gm_bytes_chunk_t *gm_bytes_pool_acquire(gm_bytes_pool_t *pool, uint64_t min_bytes,
+                                               uint64_t completed_serial) {
+    if (!pool || !pool->initialized) return NULL;
+    gm_mutex_lock(&pool->mu);
+    (void)gm_bytes_pool_reap_locked(pool, completed_serial);
+
+    gm_bytes_chunk_t **pp = &pool->free_list;
+    gm_bytes_chunk_t *best = NULL;
+    gm_bytes_chunk_t **best_pp = NULL;
+    while (*pp) {
+        gm_bytes_chunk_t *c = *pp;
+        if (c->size >= min_bytes) {
+            if (!best || c->size < best->size) {
+                best = c;
+                best_pp = pp;
+                if (c->size == min_bytes) break;
+            }
+        }
+        pp = &c->next;
+    }
+    if (best) {
+        *best_pp = best->next;
+        best->next = NULL;
+        if (pool->cached_bytes >= best->size) pool->cached_bytes -= best->size;
+        else pool->cached_bytes = 0ull;
+        atomic_fetch_add_explicit(&pool->chunks_recycled, 1ull, memory_order_relaxed);
+        gm_mutex_unlock(&pool->mu);
+        return best;
+    }
+    uint32_t cid = pool->next_chunk_id++;
+    gm_mutex_unlock(&pool->mu);
+
+    gm_bytes_chunk_t *fresh = gm_bytes_chunk_create(pool, min_bytes);
+    if (fresh) fresh->chunk_id = cid;
+    return fresh;
+}
+
+static void gm_bytes_pool_return_chunk(gm_bytes_pool_t *pool, gm_bytes_chunk_t *c,
+                                       uint64_t retire_serial) {
+    if (!c) return;
+    if (!pool || !pool->initialized) {
+        gm_bytes_chunk_destroy_now(pool, c, retire_serial);
+        return;
+    }
+    gm_mutex_lock(&pool->mu);
+    if (!pool->initialized) {
+        gm_mutex_unlock(&pool->mu);
+        gm_bytes_chunk_destroy_now(pool, c, retire_serial);
+        return;
+    }
+    /* Trim excess chunks once cached pool reaches max_cached_bytes. */
+    if (pool->cached_bytes + c->size > pool->max_cached_bytes) {
+        gm_mutex_unlock(&pool->mu);
+        gm_bytes_chunk_destroy_now(pool, c, retire_serial);
+        return;
+    }
+    c->retire_serial = retire_serial;
+    pool->cached_bytes += c->size;
+    if (retire_serial == 0ull) {
+        c->next = pool->free_list;
+        pool->free_list = c;
+    } else {
+        c->next = pool->retired_list;
+        pool->retired_list = c;
+    }
+    gm_mutex_unlock(&pool->mu);
+}
+
+void gm_bytes_ring_init(gm_bytes_ring_t *ring, gm_bytes_pool_t *pool) {
+    if (!ring) return;
+    memset(ring, 0, sizeof(*ring));
+    ring->pool = pool;
+    ring->next_chunk_bytes = (pool && pool->default_chunk_bytes)
+        ? pool->default_chunk_bytes : GM_BYTES_RING_DEFAULT_CHUNK_BYTES;
+}
+
+static bool gm_bytes_ring_track_chunk(gm_bytes_ring_t *ring, gm_bytes_chunk_t *c) {
+    if (ring->chunk_count < GM_BYTES_RING_INLINE_CHUNKS && !ring->heap_chunks) {
+        ring->inline_chunks[ring->chunk_count++] = c;
+        return true;
+    }
+    if (!ring->heap_chunks) {
+        uint32_t cap = GM_BYTES_RING_INLINE_CHUNKS * 2u;
+        gm_bytes_chunk_t **arr = (gm_bytes_chunk_t **)malloc(cap * sizeof(*arr));
+        if (!arr) return false;
+        memcpy(arr, ring->inline_chunks, ring->chunk_count * sizeof(*arr));
+        ring->heap_chunks = arr;
+        ring->heap_cap = cap;
+    } else if (ring->chunk_count == ring->heap_cap) {
+        uint32_t cap = ring->heap_cap * 2u;
+        gm_bytes_chunk_t **arr = (gm_bytes_chunk_t **)realloc(ring->heap_chunks, cap * sizeof(*arr));
+        if (!arr) return false;
+        ring->heap_chunks = arr;
+        ring->heap_cap = cap;
+    }
+    ring->heap_chunks[ring->chunk_count++] = c;
+    return true;
+}
+
+bool gm_bytes_ring_alloc(gm_bytes_ring_t *ring,
+                         const void *bytes,
+                         uint64_t len,
+                         uint64_t completed_serial,
+                         gm_bytes_slice_t *out_slice) {
+    if (out_slice) memset(out_slice, 0, sizeof(*out_slice));
+    if (!ring || !ring->pool || !ring->pool->initialized || !bytes || len == 0ull)
+        return false;
+
+    /* Fail-closed overflow threshold: payloads > 4096 B fall back to standalone buffer. */
+    if (len > GM_BYTES_RING_INLINE_MAX) {
+        ring->overflow_fallbacks++;
+        return false;
+    }
+
+    uint64_t aligned = gm_align_up_u64(len, GM_BYTES_RING_ALIGN);
+    if (aligned == 0ull) {
+        ring->overflow_fallbacks++;
+        return false;
+    }
+
+    if (!ring->cur_chunk || ring->cur_offset > ring->cur_chunk->size ||
+        aligned > ring->cur_chunk->size - ring->cur_offset) {
+        uint64_t want = ring->next_chunk_bytes;
+        if (want < aligned) want = aligned;
+        gm_bytes_chunk_t *next = gm_bytes_pool_acquire(ring->pool, want, completed_serial);
+        if (!next) {
+            ring->overflow_fallbacks++;
+            return false;
+        }
+        if (!gm_bytes_ring_track_chunk(ring, next)) {
+            gm_bytes_pool_return_chunk(ring->pool, next, 0ull);
+            ring->overflow_fallbacks++;
+            return false;
+        }
+        ring->cur_chunk = next;
+        ring->cur_offset = 0ull;
+        /* Exponentially grow subsequent overflow chunks up to GM_BYTES_RING_MAX_CHUNK_BYTES. */
+        if (ring->next_chunk_bytes < GM_BYTES_RING_MAX_CHUNK_BYTES) {
+            uint64_t doubled = ring->next_chunk_bytes * 2ull;
+            ring->next_chunk_bytes = (doubled > GM_BYTES_RING_MAX_CHUNK_BYTES)
+                ? GM_BYTES_RING_MAX_CHUNK_BYTES : doubled;
+        }
+    }
+
+    uint64_t off = ring->cur_offset;
+    uint8_t *dst = (uint8_t *)ring->cur_chunk->mapped + off;
+    memcpy(dst, bytes, (size_t)len);
+    ring->cur_offset = off + aligned;
+    ring->bytes_allocated += aligned;
+    ring->alloc_count++;
+
+    if (out_slice) {
+        out_slice->chunk = ring->cur_chunk;
+        out_slice->vk_buf = ring->cur_chunk->vk_buf;
+        out_slice->gpu_va = ring->cur_chunk->gpu_va ? (ring->cur_chunk->gpu_va + off) : 0ull;
+        out_slice->offset = off;
+        out_slice->size = len;
+        out_slice->aligned_size = aligned;
+        out_slice->mapped = dst;
+    }
+    return true;
+}
+
+void gm_bytes_ring_retire(gm_bytes_ring_t *ring, uint64_t retire_serial) {
+    if (!ring) return;
+    gm_bytes_chunk_t **list = ring->heap_chunks ? ring->heap_chunks : ring->inline_chunks;
+    for (uint32_t i = 0u; i < ring->chunk_count; ++i) {
+        gm_bytes_pool_return_chunk(ring->pool, list[i], retire_serial);
+    }
+    free(ring->heap_chunks);
+    gm_bytes_pool_t *pool = ring->pool;
+    memset(ring, 0, sizeof(*ring));
+    ring->pool = pool;
+    ring->next_chunk_bytes = (pool && pool->default_chunk_bytes)
+        ? pool->default_chunk_bytes : GM_BYTES_RING_DEFAULT_CHUNK_BYTES;
+}

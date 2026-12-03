@@ -108,6 +108,7 @@ typedef struct {
     gm_mutex_t           init_mu;       /* Rank 1 */
     gm_mutex_t           queue_mu;      /* Rank 2 */
     gm_mutex_t           compute_q_mu;  /* Rank 2 (independent compute queue) */
+    gm_mutex_t           transfer_q_mu; /* Rank 2 (independent SDMA transfer queue) */
 
     bool                 ok;
     bool                 is_ws;
@@ -125,6 +126,9 @@ typedef struct {
     VkQueue              compute_q;
     uint32_t             compute_qfi;
     bool                 async_compute_on;
+    VkQueue              transfer_q;
+    uint32_t             transfer_qfi;
+    bool                 async_transfer_on;
     VkQueue              video_q[2];
     uint32_t             video_qfi[2];
     bool                 video_encode_rgb;

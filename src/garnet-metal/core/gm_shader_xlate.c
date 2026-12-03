@@ -529,7 +529,8 @@ static int gm_mkdir_p(const char *path, mode_t mode) {
     return 0;
 }
 
-int gm_xlate_write_atomic(const char *path, const void *data, size_t len) {
+int gm_xlate_write_atomic_ex(const char *path, const void *data, size_t len,
+                             int (*fsync_fn)(void *ctx, int fd), void *fsync_ctx) {
     if (!path || !path[0] || (!data && len > 0u)) return -EINVAL;
     char tmp[GM_XLATE_PATH_MAX + 64u];
     static _Atomic uint32_t seq = 0u;
@@ -542,21 +543,93 @@ int gm_xlate_write_atomic(const char *path, const void *data, size_t len) {
     size_t off = 0u;
     while (off < len) {
         ssize_t n = write(fd, (const uint8_t *)data + off, len - off);
-        if (n <= 0) {
+        if (n < 0) {
+            if (errno == EINTR) continue;
             int e = errno ? errno : EIO;
             close(fd);
             (void)unlink(tmp);
             return -e;
         }
+        if (n == 0) {
+            close(fd);
+            (void)unlink(tmp);
+            return -EIO;
+        }
         off += (size_t)n;
     }
-    close(fd);
+
+    /* Flush data before atomic rename; treat Seatbelt fsync denials as non-fatal
+     * while failing closed on real I/O or out-of-space errors. */
+    int fs_rc;
+    do {
+        errno = 0;
+        fs_rc = fsync_fn ? fsync_fn(fsync_ctx, fd) : fsync(fd);
+    } while (fs_rc != 0 && errno == EINTR);
+    if (fs_rc != 0) {
+        int e = errno ? errno : EIO;
+        if (e != EPERM && e != EACCES && e != ENOTSUP && e != EOPNOTSUPP && e != EINVAL) {
+            close(fd);
+            (void)unlink(tmp);
+            return -e;
+        }
+    }
+
+    if (close(fd) != 0) {
+        int e = errno ? errno : EIO;
+        (void)unlink(tmp);
+        return -e;
+    }
     if (rename(tmp, path) != 0) {
         int e = errno ? errno : EIO;
         (void)unlink(tmp);
         return -e;
     }
     return 0;
+}
+
+int gm_xlate_write_atomic(const char *path, const void *data, size_t len) {
+    return gm_xlate_write_atomic_ex(path, data, len, NULL, NULL);
+}
+
+int gm_xlate_store_cache_entry(const char *dir, gm_xlate_memcache_t *mc,
+                               const char *sha,
+                               const uint8_t *spv, size_t spv_len,
+                               const uint8_t *meta, size_t meta_len,
+                               int (*fsync_fn)(void *ctx, int fd), void *fsync_ctx,
+                               bool *fell_back_to_mem_out) {
+    if (fell_back_to_mem_out) *fell_back_to_mem_out = false;
+    if (!gm_xlate_sha_valid(sha) || !spv || spv_len < 20u) return -EINVAL;
+
+    if (!dir || !dir[0] || strcmp(dir, GM_XLATE_MEMCACHE_DIR) == 0) {
+        if (!mc) return -EACCES;
+        int mr = gm_xlate_memcache_put(mc, sha, spv, spv_len, meta, meta_len);
+        if (mr == 0 && fell_back_to_mem_out) *fell_back_to_mem_out = true;
+        return mr;
+    }
+
+    char spv_path[GM_XLATE_PATH_MAX], meta_path[GM_XLATE_PATH_MAX];
+    if (snprintf(spv_path, sizeof(spv_path), "%s/%s.spv", dir, sha) >= (int)sizeof(spv_path) ||
+        snprintf(meta_path, sizeof(meta_path), "%s/%s.meta.json", dir, sha) >= (int)sizeof(meta_path)) {
+        return -ENAMETOOLONG;
+    }
+
+    int disk_rc = gm_mkdir_p(dir, 0700);
+    if (disk_rc == 0 && meta && meta_len > 0u) {
+        disk_rc = gm_xlate_write_atomic_ex(meta_path, meta, meta_len, fsync_fn, fsync_ctx);
+    }
+    if (disk_rc == 0) {
+        disk_rc = gm_xlate_write_atomic_ex(spv_path, spv, spv_len, fsync_fn, fsync_ctx);
+    }
+    if (disk_rc == 0) return 0;
+
+    if (mc) {
+        int mr = gm_xlate_memcache_put(mc, sha, spv, spv_len, meta, meta_len);
+        if (mr == 0) {
+            if (fell_back_to_mem_out) *fell_back_to_mem_out = true;
+            return 0;
+        }
+    }
+    return disk_rc;
 }
 
 static bool gm_dir_writable(const char *dir) {
@@ -754,6 +827,211 @@ bool gm_hs_release(gm_hotswap_entry_t *e, uintptr_t *retired_old_out) {
     return false;
 }
 
+/* ---- Bounded Single-Parse In-Process AIR Module Pool ---- */
+
+int gm_xlate_modpool_init(gm_xlate_modpool_t *mp, uint32_t capacity) {
+    if (!mp) return -EINVAL;
+    memset(mp, 0, sizeof(*mp));
+    if (capacity == 0u) capacity = GM_XLATE_MODPOOL_DEFAULT_CAP;
+    mp->slots = (gm_xlate_mod_slot_t *)calloc(capacity, sizeof(*mp->slots));
+    if (!mp->slots) return -ENOMEM;
+    mp->cap = capacity;
+    gm_mutex_init(&mp->mu, GM_LOCK_RANK_CACHE, "xlate_modpool_mu");
+    if (pthread_cond_init(&mp->cv, NULL) != 0) {
+        gm_mutex_destroy(&mp->mu);
+        free(mp->slots);
+        mp->slots = NULL;
+        mp->cap = 0u;
+        return -ENOMEM;
+    }
+    mp->initialized = true;
+    return 0;
+}
+
+void gm_xlate_modpool_destroy(gm_xlate_modpool_t *mp) {
+    if (!mp || !mp->initialized) return;
+    gm_mutex_lock(&mp->mu);
+    gm_xlate_mod_slot_t *slots = mp->slots;
+    uint32_t cap = mp->cap;
+    mp->slots = NULL;
+    mp->cap = 0u;
+    mp->initialized = false;
+    gm_mutex_unlock(&mp->mu);
+
+    for (uint32_t i = 0u; i < cap; ++i) {
+        if (slots[i].state == GM_MOD_SLOT_READY && slots[i].handle && slots[i].destroy_fn) {
+            slots[i].destroy_fn(slots[i].handle, slots[i].destroy_ctx);
+        }
+    }
+    free(slots);
+    pthread_cond_destroy(&mp->cv);
+    gm_mutex_destroy(&mp->mu);
+}
+
+int gm_xlate_modpool_acquire(gm_xlate_modpool_t *mp,
+                             const char *sha64,
+                             const uint8_t *air, size_t air_len,
+                             gm_xlate_mod_create_fn create_fn,
+                             gm_xlate_mod_destroy_fn destroy_fn,
+                             void *user_ctx,
+                             gm_xlate_mod_lease_t *out_lease,
+                             char *err, size_t err_cap) {
+    if (out_lease) memset(out_lease, 0, sizeof(*out_lease));
+    if (err && err_cap) err[0] = '\0';
+    if (!mp || !mp->initialized || !gm_xlate_sha_valid(sha64) ||
+        !air || air_len == 0u || !create_fn || !destroy_fn || !out_lease) {
+        return -EINVAL;
+    }
+
+    gm_mutex_lock(&mp->mu);
+    for (;;) {
+        uint32_t free_idx = UINT32_MAX;
+        uint32_t victim_idx = UINT32_MAX;
+        uint64_t victim_lru = UINT64_MAX;
+
+        for (uint32_t i = 0u; i < mp->cap; ++i) {
+            gm_xlate_mod_slot_t *s = &mp->slots[i];
+            if (s->state == GM_MOD_SLOT_READY && strcmp(s->sha, sha64) == 0) {
+                s->refcnt++;
+                s->lru = ++mp->lru_seq;
+                atomic_fetch_add_explicit(&mp->hits, 1ull, memory_order_relaxed);
+                out_lease->handle = s->handle;
+                out_lease->slot = i;
+                out_lease->pooled = true;
+                out_lease->destroy_fn = s->destroy_fn;
+                out_lease->destroy_ctx = s->destroy_ctx;
+                gm_mutex_unlock(&mp->mu);
+                return 0;
+            }
+            if (s->state == GM_MOD_SLOT_LOADING && strcmp(s->sha, sha64) == 0) {
+                s->waiters++;
+                while (s->state == GM_MOD_SLOT_LOADING)
+                    pthread_cond_wait(&mp->cv, &mp->mu.mu);
+                s->waiters--;
+                if (s->state == GM_MOD_SLOT_READY) {
+                    s->refcnt++;
+                    s->lru = ++mp->lru_seq;
+                    atomic_fetch_add_explicit(&mp->coalesced, 1ull, memory_order_relaxed);
+                    out_lease->handle = s->handle;
+                    out_lease->slot = i;
+                    out_lease->pooled = true;
+                    out_lease->destroy_fn = s->destroy_fn;
+                    out_lease->destroy_ctx = s->destroy_ctx;
+                    gm_mutex_unlock(&mp->mu);
+                    return 0;
+                }
+                int fail_rc = s->load_rc ? s->load_rc : -EIO;
+                if (err && err_cap && s->load_err[0]) {
+                    snprintf(err, err_cap, "%s", s->load_err);
+                }
+                gm_mutex_unlock(&mp->mu);
+                return fail_rc;
+            }
+            if (s->state == GM_MOD_SLOT_EMPTY && s->waiters == 0u) {
+                if (free_idx == UINT32_MAX) free_idx = i;
+            } else if (s->state == GM_MOD_SLOT_READY && s->refcnt == 0u && s->waiters == 0u) {
+                if (s->lru < victim_lru) {
+                    victim_lru = s->lru;
+                    victim_idx = i;
+                }
+            }
+        }
+
+        uint32_t chosen = (free_idx != UINT32_MAX) ? free_idx : victim_idx;
+        if (chosen == UINT32_MAX) {
+            /* All pool slots are currently pinned or loading: fall back to an unpooled
+             * transient handle so callers never block or fail under extreme fan-out. */
+            gm_mutex_unlock(&mp->mu);
+            void *transient = NULL;
+            int rc = create_fn(air, air_len, &transient, err, err_cap, user_ctx);
+            if (rc != 0 || !transient) return rc ? rc : -EIO;
+            atomic_fetch_add_explicit(&mp->misses, 1ull, memory_order_relaxed);
+            out_lease->handle = transient;
+            out_lease->slot = UINT32_MAX;
+            out_lease->pooled = false;
+            out_lease->destroy_fn = destroy_fn;
+            out_lease->destroy_ctx = user_ctx;
+            return 0;
+        }
+
+        gm_xlate_mod_slot_t *s = &mp->slots[chosen];
+        void *evict_handle = NULL;
+        gm_xlate_mod_destroy_fn evict_destroy = NULL;
+        void *evict_ctx = NULL;
+        if (s->state == GM_MOD_SLOT_READY) {
+            evict_handle = s->handle;
+            evict_destroy = s->destroy_fn;
+            evict_ctx = s->destroy_ctx;
+            atomic_fetch_add_explicit(&mp->evictions, 1ull, memory_order_relaxed);
+        }
+
+        s->state = GM_MOD_SLOT_LOADING;
+        memcpy(s->sha, sha64, 65u);
+        s->handle = NULL;
+        s->destroy_fn = NULL;
+        s->destroy_ctx = NULL;
+        s->refcnt = 0u;
+        s->load_rc = 0;
+        s->load_err[0] = '\0';
+        gm_mutex_unlock(&mp->mu);
+
+        if (evict_handle && evict_destroy) {
+            evict_destroy(evict_handle, evict_ctx);
+        }
+
+        void *created = NULL;
+        char local_err[256] = { 0 };
+        int rc = create_fn(air, air_len, &created, local_err, sizeof(local_err), user_ctx);
+
+        gm_mutex_lock(&mp->mu);
+        if (rc == 0 && created != NULL) {
+            s->handle = created;
+            s->destroy_fn = destroy_fn;
+            s->destroy_ctx = user_ctx;
+            s->refcnt = 1u;
+            s->lru = ++mp->lru_seq;
+            s->state = GM_MOD_SLOT_READY;
+            atomic_fetch_add_explicit(&mp->misses, 1ull, memory_order_relaxed);
+            out_lease->handle = created;
+            out_lease->slot = chosen;
+            out_lease->pooled = true;
+            out_lease->destroy_fn = destroy_fn;
+            out_lease->destroy_ctx = user_ctx;
+            pthread_cond_broadcast(&mp->cv);
+            gm_mutex_unlock(&mp->mu);
+            return 0;
+        }
+        int fail_rc = rc ? rc : -EIO;
+        s->load_rc = fail_rc;
+        snprintf(s->load_err, sizeof(s->load_err), "%s", local_err);
+        s->state = GM_MOD_SLOT_EMPTY;
+        if (err && err_cap && local_err[0]) {
+            snprintf(err, err_cap, "%s", local_err);
+        }
+        pthread_cond_broadcast(&mp->cv);
+        gm_mutex_unlock(&mp->mu);
+        return fail_rc;
+    }
+}
+
+void gm_xlate_modpool_release(gm_xlate_modpool_t *mp, gm_xlate_mod_lease_t *lease) {
+    if (!lease || !lease->handle) return;
+    if (!lease->pooled || !mp || !mp->initialized) {
+        if (lease->destroy_fn) lease->destroy_fn(lease->handle, lease->destroy_ctx);
+        memset(lease, 0, sizeof(*lease));
+        return;
+    }
+    gm_mutex_lock(&mp->mu);
+    if (lease->slot < mp->cap) {
+        gm_xlate_mod_slot_t *s = &mp->slots[lease->slot];
+        if (s->handle == lease->handle && s->refcnt > 0u) {
+            s->refcnt--;
+        }
+    }
+    gm_mutex_unlock(&mp->mu);
+    memset(lease, 0, sizeof(*lease));
+}
+
 /* ---- Coordinator Lifecycle ---- */
 
 int gm_shader_xlate_ctx_init(gm_shader_xlate_ctx_t *ctx, long ncpu, size_t stack_bytes,
@@ -767,6 +1045,7 @@ int gm_shader_xlate_ctx_init(gm_shader_xlate_ctx_t *ctx, long ncpu, size_t stack
     ctx->pool_ready = true;
     garnet_xlate_inflight_init(&ctx->inflight);
     gm_xlate_memcache_init(&ctx->memcache, GM_XLATE_MEMCACHE_CAP);
+    (void)gm_xlate_modpool_init(&ctx->modpool, GM_XLATE_MODPOOL_DEFAULT_CAP);
     ctx->hide_bundle_spv = hide_bundle_spv;
     if (disk_dir) snprintf(ctx->disk_dir, sizeof(ctx->disk_dir), "%s", disk_dir);
     if (bundle_seed_dir) snprintf(ctx->bundle_seed_dir, sizeof(ctx->bundle_seed_dir), "%s", bundle_seed_dir);
@@ -779,6 +1058,7 @@ void gm_shader_xlate_ctx_destroy(gm_shader_xlate_ctx_t *ctx) {
         garnet_xlate_pool_shutdown(&ctx->pool);
         ctx->pool_ready = false;
     }
+    gm_xlate_modpool_destroy(&ctx->modpool);
     garnet_xlate_inflight_destroy(&ctx->inflight);
     gm_xlate_memcache_destroy(&ctx->memcache);
 }

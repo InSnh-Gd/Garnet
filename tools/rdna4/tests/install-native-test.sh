@@ -72,17 +72,17 @@ installed_paths = [
     "Library/Extensions/Garnet.kext",
     "Library/Extensions/GarnetAccel.kext",
     "Library/GPUBundles/GarnetMetal.bundle",
-    "Library/LaunchDaemons/com.garnet.native-translate.plist",
     "Library/Application Support/Garnet/native/native-bundle-check",
     "Library/Application Support/Garnet/native/mtlprobe-direct",
     "Library/Application Support/Garnet/native/garnettest",
-    "Library/Application Support/Garnet/native/native-translate",
     "Library/Application Support/Garnet/native/profile",
 ]
 legacy_paths = [
     "Library/LaunchDaemons/com.garnet.native.plist",
+    "Library/LaunchDaemons/com.garnet.native-translate.plist",
     "Library/Application Support/Garnet/native/activate-native.sh",
     "Library/Application Support/Garnet/native/publish-metal",
+    "Library/Application Support/Garnet/native/native-translate",
     "Library/LaunchDaemons/com.navi44.native.plist",
     "Library/LaunchDaemons/com.navi44.translate.plist",
     "Library/LaunchDaemons/com.navi48.translate.plist",
@@ -105,6 +105,7 @@ caches = [
     "private/tmp/n48m",
     "private/tmp/n48m-headless-no",
     "private/var/tmp/n48m-spv",
+    "private/tmp/garnet-translate.sock",
     "private/tmp/rdna4m",
     "private/var/tmp/rdna4m-spv",
 ]
@@ -242,10 +243,9 @@ def fixture():
                 "Library/LaunchDaemons", "Library/KernelCollections"):
         (root / rel).mkdir(parents=True, exist_ok=True)
     payload.mkdir(parents=True)
-    for name in ("install-native.sh", "uninstall-native.sh", "deploy-common.sh",
-                 "com.garnet.native-translate.plist"):
+    for name in ("install-native.sh", "uninstall-native.sh", "deploy-common.sh"):
         shutil.copy2(Path(sys.argv[3]) / name, payload / name)
-    for name in ("native-translate", "native-bundle-check",
+    for name in ("native-bundle-check",
                  "mtlprobe-direct", "garnettest"):
         path = payload / name
         path.write_text("#!/bin/sh\nexit 0\n")
@@ -319,7 +319,7 @@ def fixture():
             continue
         if rel.endswith(".plist"):
             dump(path, {"Label": path.stem})
-        elif rel.endswith(("rdna4test", "activate-native.sh", "publish-metal")):
+        elif rel.endswith(("rdna4test", "activate-native.sh", "publish-metal", "native-translate")):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("old userspace fixture\n")
             path.chmod(0o755)
@@ -418,15 +418,11 @@ elif mode == "installed":
     for rel in installed_paths:
         assert (root / rel).exists(), ("missing installed path", rel)
     assert not (root / "Library/LaunchDaemons/com.garnet.native.plist").exists()
+    assert not (root / "Library/LaunchDaemons/com.garnet.native-translate.plist").exists()
     assert not (root / "Library/Application Support/Garnet/native/activate-native.sh").exists()
     assert not (root / "Library/Application Support/Garnet/native/publish-metal").exists()
-    assert (root / "Library/LaunchDaemons/com.garnet.native-translate.plist").stat().st_mode & 0o777 == 0o644
-    xl_plist = plistlib.loads(
-        (root / "Library/LaunchDaemons/com.garnet.native-translate.plist").read_bytes()
-    )
-    assert xl_plist["ProcessType"] == "Standard", xl_plist
-    assert xl_plist["Nice"] == 0, xl_plist
-    assert xl_plist["UserName"] == "nobody" and xl_plist["GroupName"] == "nobody", xl_plist
+    assert not (root / "Library/Application Support/Garnet/native/native-translate").exists()
+    assert not (root / "private/tmp/garnet-translate.sock").exists()
     assert support.stat().st_mode & 0o777 == 0o755
     assert support.parent.stat().st_mode & 0o777 == 0o755, "nobody cannot traverse the support parent"
     assert (root / "Library/Logs/Garnet").stat().st_mode & 0o777 == 0o755
@@ -449,7 +445,7 @@ elif mode == "installed":
     assert any(path.name.endswith("-" + old_fb) for path in backup.rglob("*"))
     trace = (base_arg / "trace").read_text()
     assert "launchctl bootout system/com.garnet.native" in trace
-    assert "launchctl bootout system/com.garnet.native-translate" not in trace
+    assert "launchctl bootout system/com.garnet.native-translate" in trace
 elif mode == "uninstall-plan":
     text = (base_arg / "output").read_text()
     for rel in installed_paths:
@@ -844,7 +840,7 @@ case_lilu_dependency_rejected() {
 }
 case_tampered_payload() {
     fresh tampered
-    printf 'tampered\n' >> "$base/payload/native-translate"
+    printf 'tampered\n' >> "$base/payload/native-bundle-check"
     before
     expect_failure 'Payload checksum verification failed' deploy install
     check snapshot > "$base/after"

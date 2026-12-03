@@ -14,9 +14,12 @@ CORE_OBJS := $(addprefix $(BUILD)/core_obj/,$(notdir $(CORE_SRCS:.c=.o)))
 
 CORE_TESTS := \
   test-core-binding-encode \
+  test-core-bytes-ring \
   test-core-command-sched \
+  test-core-draw-dirty \
   test-core-memory-managed \
   test-core-pipeline-wmma \
+  test-core-sdma-blit \
   test-core-shader-xlate \
   test-core-surface-display \
   test-core-vk-device

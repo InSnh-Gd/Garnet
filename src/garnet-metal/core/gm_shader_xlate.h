@@ -162,13 +162,81 @@ int  gm_xlate_memcache_get(gm_xlate_memcache_t *mc, const char *sha,
 /* ---- Seatbelt-Safe Atomic Disk Cache & Directory Selection ---- */
 bool gm_xlate_sha_valid(const char *sha);
 bool gm_xlate_key_valid(const char *key);
+int  gm_xlate_write_atomic_ex(const char *path, const void *data, size_t len,
+                              int (*fsync_fn)(void *ctx, int fd), void *fsync_ctx);
 int  gm_xlate_write_atomic(const char *path, const void *data, size_t len);
+int  gm_xlate_store_cache_entry(const char *dir, gm_xlate_memcache_t *mc,
+                                const char *sha,
+                                const uint8_t *spv, size_t spv_len,
+                                const uint8_t *meta, size_t meta_len,
+                                int (*fsync_fn)(void *ctx, int fd), void *fsync_ctx,
+                                bool *fell_back_to_mem_out);
 int  gm_xlate_select_disk_cache(const char *user_cache_dir, const char *tmp_dir,
                                 const char *sub_dir, const char *key,
                                 char *out_dir, size_t out_cap);
 uint32_t gm_xlate_trim_dir(const char *dir, size_t max_bytes, uint64_t max_age_sec);
 bool gm_xlate_meta_needs_full_json(const char *meta, size_t len);
 bool gm_xlate_meta_is_v4_compatible(const char *meta, size_t len, bool allow_wmma);
+
+/* ---- Bounded Single-Parse In-Process AIR Module Pool ---- */
+#define GM_XLATE_MODPOOL_DEFAULT_CAP 64u
+
+typedef int  (*gm_xlate_mod_create_fn)(const uint8_t *air, size_t air_len,
+                                       void **out_handle, char *err, size_t err_cap,
+                                       void *user_ctx);
+typedef void (*gm_xlate_mod_destroy_fn)(void *handle, void *user_ctx);
+
+typedef struct {
+    void                   *handle;
+    uint32_t                slot;
+    bool                    pooled;
+    gm_xlate_mod_destroy_fn destroy_fn;
+    void                   *destroy_ctx;
+} gm_xlate_mod_lease_t;
+
+typedef enum {
+    GM_MOD_SLOT_EMPTY   = 0,
+    GM_MOD_SLOT_LOADING = 1,
+    GM_MOD_SLOT_READY   = 2,
+} gm_mod_slot_state_t;
+
+typedef struct {
+    gm_mod_slot_state_t     state;
+    char                    sha[65];
+    void                   *handle;
+    gm_xlate_mod_destroy_fn destroy_fn;
+    void                   *destroy_ctx;
+    uint32_t                refcnt;
+    uint32_t                waiters;
+    uint64_t                lru;
+    int                     load_rc;
+    char                    load_err[256];
+} gm_xlate_mod_slot_t;
+
+typedef struct {
+    gm_mutex_t           mu; /* Rank 4 */
+    pthread_cond_t       cv;
+    gm_xlate_mod_slot_t *slots;
+    uint32_t             cap;
+    uint64_t             lru_seq;
+    _Atomic uint64_t     hits;
+    _Atomic uint64_t     misses;
+    _Atomic uint64_t     coalesced;
+    _Atomic uint64_t     evictions;
+    bool                 initialized;
+} gm_xlate_modpool_t;
+
+int  gm_xlate_modpool_init(gm_xlate_modpool_t *mp, uint32_t capacity);
+void gm_xlate_modpool_destroy(gm_xlate_modpool_t *mp);
+int  gm_xlate_modpool_acquire(gm_xlate_modpool_t *mp,
+                              const char *sha64,
+                              const uint8_t *air, size_t air_len,
+                              gm_xlate_mod_create_fn create_fn,
+                              gm_xlate_mod_destroy_fn destroy_fn,
+                              void *user_ctx,
+                              gm_xlate_mod_lease_t *out_lease,
+                              char *err, size_t err_cap);
+void gm_xlate_modpool_release(gm_xlate_modpool_t *mp, gm_xlate_mod_lease_t *lease);
 
 /* ---- WindowServer Hot-Swap Fallback State Machine ---- */
 typedef enum {
@@ -205,6 +273,7 @@ typedef struct {
     garnet_xlate_pool_t     pool;
     garnet_xlate_inflight_t inflight;
     gm_xlate_memcache_t     memcache;
+    gm_xlate_modpool_t      modpool;
     bool                    pool_ready;
     bool                    hide_bundle_spv;
     char                    disk_dir[GM_XLATE_PATH_MAX];

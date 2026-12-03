@@ -53,9 +53,6 @@ build_tool() {
     mv -f "$scratch/$name" "$out/$name"
 }
 
-build_tool native-translate "$repo/tools/rdna4/native/native-translate.m" \
-    "$repo/tools/rdna4/native/native-translate-pool.m" \
-    -fobjc-arc -I "$repo/src/garnet-metal" -lproc -framework Foundation
 build_tool native-bundle-check "$repo/tools/rdna4/native/native-bundle-check.m" \
     -fobjc-arc -framework Foundation
 # Preserve the probe's ARC and framework flags; use the shared deployment/optimization flags.

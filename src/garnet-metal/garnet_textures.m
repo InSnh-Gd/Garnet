@@ -219,29 +219,24 @@ GARNET_INTERNAL RDNA4Texture *rdna4_v4_lookup_texture(uint64_t resId, id dev) {
 
 GARNET_INTERNAL uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *tex) {
     if (!tex) return 0ull;
-    pthread_mutex_lock(&g_texRegMu);
-    if (tex->_v4ResId) {
-        uint64_t existing = tex->_v4ResId;
-        pthread_mutex_unlock(&g_texRegMu);
-        return existing;
-    }
-    pthread_mutex_unlock(&g_texRegMu);
+    uint64_t fast = atomic_load_explicit(&tex->_v4ResId, memory_order_acquire);
+    if (fast) return fast;
 
     uint32_t slot = gm_bindless_heap_alloc(&RDNA4R.bindlessHeap,
                                            atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire));
     if (slot == 0u || slot == UINT32_MAX) return 0ull;
 
     pthread_mutex_lock(&g_texRegMu);
-    if (tex->_v4ResId) {
-        uint64_t winner = tex->_v4ResId;
+    uint64_t winner = atomic_load_explicit(&tex->_v4ResId, memory_order_relaxed);
+    if (winner) {
         pthread_mutex_unlock(&g_texRegMu);
         gm_bindless_heap_retire(&RDNA4R.bindlessHeap, slot,
                                 atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire));
         return winner;
     }
-    tex->_v4ResId = (uint64_t)slot;
     if (!g_v4Textures) g_v4Textures = [NSMapTable strongToWeakObjectsMapTable];
-    [g_v4Textures setObject:tex forKey:@(tex->_v4ResId)];
+    [g_v4Textures setObject:tex forKey:@((uint64_t)slot)];
+    atomic_store_explicit(&tex->_v4ResId, (uint64_t)slot, memory_order_release);
     pthread_mutex_unlock(&g_texRegMu);
 
     if (tex->_view != VK_NULL_HANDLE) {
@@ -254,12 +249,12 @@ GARNET_INTERNAL uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *tex) {
 
 GARNET_INTERNAL uint64_t rdna4_v4_texture_release(RDNA4Texture *tex) {
     if (!tex) return 0ull;
-    pthread_mutex_lock(&g_texRegMu);
-    uint32_t slot = (uint32_t)tex->_v4ResId;
-    tex->_v4ResId = 0ull;
-    if (slot) [g_v4Textures removeObjectForKey:@((uint64_t)slot)];
-    pthread_mutex_unlock(&g_texRegMu);
+    uint64_t prev = atomic_exchange_explicit(&tex->_v4ResId, 0ull, memory_order_acq_rel);
+    uint32_t slot = (uint32_t)prev;
     if (!slot) return 0ull;
+    pthread_mutex_lock(&g_texRegMu);
+    [g_v4Textures removeObjectForKey:@((uint64_t)slot)];
+    pthread_mutex_unlock(&g_texRegMu);
     uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
     gm_bindless_heap_retire(&RDNA4R.bindlessHeap, slot, ser);
     return ser;

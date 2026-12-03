@@ -536,6 +536,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     gm_mutex_init(&d->init_mu, GM_LOCK_RANK_DEV_INIT, "dev_init_mu");
     gm_mutex_init(&d->queue_mu, GM_LOCK_RANK_QUEUE, "queue_mu");
     gm_mutex_init(&d->compute_q_mu, GM_LOCK_RANK_QUEUE, "compute_q_mu");
+    gm_mutex_init(&d->transfer_q_mu, GM_LOCK_RANK_QUEUE, "transfer_q_mu");
 
     /* Configure Darwin RADV disk cache before opening instance. */
     const bool no_disk = gm_vk_env_eq(&d->plat, "GARNET_NO_DISK_CACHE", "1") ||
@@ -638,19 +639,26 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     if (qf_cnt > 0u && d->vk.get_pd_queue_family_properties)
         d->vk.get_pd_queue_family_properties(d->pd, &qf_cnt, qfs);
 
-    uint32_t gfx_qfi = UINT32_MAX, comp_qfi = UINT32_MAX;
+    uint32_t gfx_qfi = UINT32_MAX, comp_qfi = UINT32_MAX, xfer_qfi = UINT32_MAX;
     for (uint32_t i = 0u; i < qf_cnt; ++i) {
-        if (gfx_qfi == UINT32_MAX && (qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+        VkQueueFlags fl = qfs[i].queueFlags;
+        if (gfx_qfi == UINT32_MAX && (fl & VK_QUEUE_GRAPHICS_BIT))
             gfx_qfi = i;
         else if (comp_qfi == UINT32_MAX &&
-                 (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) &&
-                 !(qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+                 (fl & VK_QUEUE_COMPUTE_BIT) &&
+                 !(fl & VK_QUEUE_GRAPHICS_BIT))
             comp_qfi = i;
+        else if (xfer_qfi == UINT32_MAX &&
+                 (fl & VK_QUEUE_TRANSFER_BIT) &&
+                 !(fl & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)))
+            xfer_qfi = i;
     }
     if (gfx_qfi == UINT32_MAX) gfx_qfi = 0u;
     d->gfx_qfi = gfx_qfi;
     d->compute_qfi = (comp_qfi != UINT32_MAX) ? comp_qfi : gfx_qfi;
     d->async_compute_on = (comp_qfi != UINT32_MAX && !gm_vk_env_eq(&d->plat, "GARNET_NO_ASYNC_COMPUTE", "1"));
+    d->async_transfer_on = (xfer_qfi != UINT32_MAX && !gm_vk_env_eq(&d->plat, "GARNET_NO_ASYNC_SDMA", "1"));
+    d->transfer_qfi = d->async_transfer_on ? xfer_qfi : gfx_qfi;
 
     /* Enumerate supported device extensions. */
     uint32_t ext_cnt = 0u;
@@ -986,7 +994,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     }
 
     float prio = 1.0f;
-    VkDeviceQueueCreateInfo qcis[4];
+    VkDeviceQueueCreateInfo qcis[5];
     uint32_t n_qcis = 1u;
     qcis[0] = (VkDeviceQueueCreateInfo){
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -1002,9 +1010,23 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
             .pQueuePriorities = &prio,
         };
     }
+    if (d->async_transfer_on) {
+        bool seen = false;
+        for (uint32_t j = 0u; j < n_qcis; ++j) {
+            if (qcis[j].queueFamilyIndex == d->transfer_qfi) { seen = true; break; }
+        }
+        if (!seen && n_qcis < 5u) {
+            qcis[n_qcis++] = (VkDeviceQueueCreateInfo){
+                .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                .queueFamilyIndex = d->transfer_qfi,
+                .queueCount = 1u,
+                .pQueuePriorities = &prio,
+            };
+        }
+    }
     for (uint32_t dir = 0u; dir < 2u; ++dir) {
         uint32_t vqf = video_plan.family[dir];
-        if (vqf == UINT32_MAX || n_qcis >= 4u) continue;
+        if (vqf == UINT32_MAX || n_qcis >= 5u) continue;
         bool seen = false;
         for (uint32_t j = 0u; j < n_qcis; ++j) {
             if (qcis[j].queueFamilyIndex == vqf) { seen = true; break; }
@@ -1092,6 +1114,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     if (d->vk.get_device_queue) {
         d->vk.get_device_queue(d->dev, d->gfx_qfi, 0u, &d->gfx_q);
         d->vk.get_device_queue(d->dev, d->compute_qfi, 0u, &d->compute_q);
+        d->vk.get_device_queue(d->dev, d->transfer_qfi, 0u, &d->transfer_q);
         for (uint32_t dir = 0u; dir < 2u; ++dir) {
             if (d->video_qfi[dir] != UINT32_MAX) {
                 d->vk.get_device_queue(d->dev, d->video_qfi[dir], 0u, &d->video_q[dir]);
@@ -1154,6 +1177,7 @@ void gm_vk_device_close(gm_vk_device_t *d) {
         d->inst = VK_NULL_HANDLE;
     }
     d->ok = false;
+    gm_mutex_destroy(&d->transfer_q_mu);
     gm_mutex_destroy(&d->compute_q_mu);
     gm_mutex_destroy(&d->queue_mu);
     gm_mutex_destroy(&d->init_mu);

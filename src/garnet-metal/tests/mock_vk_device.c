@@ -186,10 +186,11 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_mem_props(VkPhysicalDevice pd, VkPhysica
 
 static VKAPI_ATTR void VKAPI_CALL mv_pd_qfs(VkPhysicalDevice pd, uint32_t *cnt, VkQueueFamilyProperties *out) {
     (void)pd;
-    if (!out) { *cnt = 2u; return; }
+    if (!out) { *cnt = 3u; return; }
     if (*cnt >= 1u) out[0] = (VkQueueFamilyProperties){ VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 1u, 64u, {1,1,1} };
     if (*cnt >= 2u) out[1] = (VkQueueFamilyProperties){ VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 1u, 64u, {1,1,1} };
-    if (*cnt > 2u) *cnt = 2u;
+    if (*cnt >= 3u) out[2] = (VkQueueFamilyProperties){ VK_QUEUE_TRANSFER_BIT, 1u, 64u, {1,1,1} };
+    if (*cnt > 3u) *cnt = 3u;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const char *layer, uint32_t *cnt, VkExtensionProperties *out) {

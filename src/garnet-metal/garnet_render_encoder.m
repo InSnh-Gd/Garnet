@@ -24,33 +24,46 @@ static VkAttachmentStoreOp gm_mtl_store_op(MTLStoreAction a, BOOL hasResolve) {
     return gm_store_action_vk((uint32_t)a, hasResolve ? true : false);
 }
 
-static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4x_v4_stage_inputs_t *in) {
-    if (!slots || !in) return;
-    uint64_t lo = slots->tex_mask_lo;
-    while (lo) {
-        uint32_t idx = (uint32_t)__builtin_ctzll(lo);
-        lo &= (lo - 1ull);
-        RDNA4Texture *t = rdna4_v4_lookup_texture(slots->tex_res_ids[idx], dev);
-        if (t) {
-            in->tex_levels[idx] = (uint32_t)(t->_mips ?: 1);
-            in->tex_level_base[idx] = atomic_load_explicit(&t->_v4LevelBase, memory_order_relaxed);
-            in->tex_int_channels[idx] = rdna4x_v4_int_channels_fallback((uint32_t)t->_pf);
-            in->tex_bicubic[idx] = rdna4x_v4_bicubic_texels_fallback((uint32_t)t->_pf, t->_swizzlePacked);
-        }
+static inline void gm_stage_cache_tex_meta(gm_stage_slots_t *slots, uint32_t idx, RDNA4Texture *t) {
+    if (!t) {
+        memset(&slots->tex_meta[idx], 0, sizeof(slots->tex_meta[idx]));
+        return;
     }
-    uint64_t hi = slots->tex_mask_hi;
-    while (hi) {
-        uint32_t bit = (uint32_t)__builtin_ctzll(hi);
-        hi &= (hi - 1ull);
-        uint32_t idx = 64u + bit;
-        RDNA4Texture *t = rdna4_v4_lookup_texture(slots->tex_res_ids[idx], dev);
-        if (t) {
-            in->tex_levels[idx] = (uint32_t)(t->_mips ?: 1);
-            in->tex_level_base[idx] = atomic_load_explicit(&t->_v4LevelBase, memory_order_relaxed);
-            in->tex_int_channels[idx] = rdna4x_v4_int_channels_fallback((uint32_t)t->_pf);
-            in->tex_bicubic[idx] = rdna4x_v4_bicubic_texels_fallback((uint32_t)t->_pf, t->_swizzlePacked);
-        }
-    }
+    slots->tex_meta[idx].levels = (uint32_t)(t->_mips ?: 1);
+    slots->tex_meta[idx].level_base = atomic_load_explicit(&t->_v4LevelBase, memory_order_relaxed);
+    slots->tex_meta[idx].int_channels = rdna4x_v4_int_channels_fallback((uint32_t)t->_pf);
+    slots->tex_meta[idx].bicubic = rdna4x_v4_bicubic_texels_fallback((uint32_t)t->_pf, t->_swizzlePacked);
+}
+
+static inline gm_draw_dyn_procs_t gm_render_dyn_procs(void) {
+    return (gm_draw_dyn_procs_t){
+        .cmd_set_cull_mode = RDNA4R.cmdSetCullMode,
+        .cmd_set_front_face = RDNA4R.cmdSetFrontFace,
+        .cmd_set_primitive_topology = RDNA4R.cmdSetPrimitiveTopology,
+        .cmd_set_primitive_restart_enable = RDNA4R.cmdSetPrimitiveRestartEnable,
+        .cmd_set_polygon_mode = RDNA4R.cmdSetPolygonMode,
+        .cmd_set_depth_clamp_enable = RDNA4R.cmdSetDepthClampEnable,
+        .cmd_set_depth_test_enable = RDNA4R.cmdSetDepthTestEnable,
+        .cmd_set_depth_write_enable = rdna4_vkCmdSetDepthWriteEnable,
+        .cmd_set_depth_compare_op = rdna4_vkCmdSetDepthCompareOp,
+        .cmd_set_stencil_test_enable = rdna4_vkCmdSetStencilTestEnable,
+        .cmd_set_stencil_op = RDNA4R.cmdSetStencilOp,
+    };
+}
+
+static inline VkViewport gm_mtl_to_vk_viewport(MTLViewport vp) {
+    return (VkViewport){
+        .x = (float)vp.originX,
+        .y = (float)(vp.originY + vp.height),
+        .width = (float)vp.width,
+        .height = -(float)vp.height,
+        .minDepth = (float)vp.znear,
+        .maxDepth = (float)vp.zfar,
+    };
+}
+
+static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
+    return (VkRect2D){ { (int32_t)r.x, (int32_t)r.y }, { (uint32_t)r.width, (uint32_t)r.height } };
 }
 
 @implementation RDNA4RenderEncoder
@@ -66,6 +79,7 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
     _cb = cb;
     _dev = cb ? [cb device] : nil;
     gm_draw_cache_reset(&_dc);
+    gm_draw_dirty_init(&_dd);
     rdna4dc_enc_reset_bound(&_encCache.dc);
     _dynDirty = GARNET_DYN_ALL;
     _cull = VK_CULL_MODE_NONE;
@@ -269,6 +283,10 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
     _sr = (MTLScissorRect){ 0, 0, _rtW, _rtH };
     _extraVps[0] = _vp;
     _extraSrs[0] = _sr;
+    VkViewport initVp = gm_mtl_to_vk_viewport(_vp);
+    VkRect2D initSr = gm_mtl_to_vk_scissor(_sr);
+    gm_draw_dirty_set_viewports(&_dd, &initVp, 1u);
+    gm_draw_dirty_set_scissors(&_dd, &initSr, 1u);
     return self;
 }
 
@@ -317,58 +335,9 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
 - (void)rdna4FlushDynamicState {
     VkCommandBuffer cmd = _vkCmd;
     if (cmd == VK_NULL_HANDLE || !RDNA4R.ok) return;
-    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
-
-    if (vk->cmd_set_viewport) {
-        uint32_t n = _nvp ? (_nvp > 16u ? 16u : _nvp) : 1u;
-        VkViewport vkvs[16];
-        for (uint32_t i = 0u; i < n; ++i) {
-            MTLViewport vp = _extraVps[i];
-            vkvs[i] = (VkViewport){
-                .x = (float)vp.originX,
-                .y = (float)(vp.originY + vp.height),
-                .width = (float)vp.width,
-                .height = -(float)vp.height,
-                .minDepth = (float)vp.znear,
-                .maxDepth = (float)vp.zfar,
-            };
-        }
-        vk->cmd_set_viewport(cmd, 0u, n, vkvs);
-    }
-    if (vk->cmd_set_scissor) {
-        uint32_t n = _nsr ? (_nsr > 16u ? 16u : _nsr) : 1u;
-        VkRect2D scs[16];
-        for (uint32_t i = 0u; i < n; ++i) {
-            MTLScissorRect r = _extraSrs[i];
-            scs[i] = (VkRect2D){ { (int32_t)r.x, (int32_t)r.y }, { (uint32_t)r.width, (uint32_t)r.height } };
-        }
-        vk->cmd_set_scissor(cmd, 0u, n, scs);
-    }
-    if (RDNA4R.cmdSetCullMode) {
-        VkCullModeFlags cull = _cull;
-        RDNA4R.cmdSetCullMode(cmd, cull);
-    }
-    if (RDNA4R.cmdSetFrontFace) {
-        VkFrontFace front = _front;
-        RDNA4R.cmdSetFrontFace(cmd, front);
-    }
-    if (RDNA4R.cmdSetPolygonMode) {
-        RDNA4R.cmdSetPolygonMode(cmd, _fillLine ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);
-    }
-    if (RDNA4R.cmdSetDepthClampEnable) {
-        RDNA4R.cmdSetDepthClampEnable(cmd, _depthClamp ? VK_TRUE : VK_FALSE);
-    }
-    if (vk->cmd_set_depth_bias) {
-        vk->cmd_set_depth_bias(cmd, _bias[0], _bias[1], _bias[2]);
-    }
-    if (vk->cmd_set_blend_constants) {
-        vk->cmd_set_blend_constants(cmd, _blend);
-    }
-    if (vk->cmd_set_stencil_reference) {
-        vk->cmd_set_stencil_reference(cmd, VK_STENCIL_FACE_FRONT_BIT, _sref[0]);
-        vk->cmd_set_stencil_reference(cmd, VK_STENCIL_FACE_BACK_BIT, _sref[1]);
-    }
-    [self rdna4EmitDepthStencilState:cmd];
+    gm_draw_dyn_procs_t ext = gm_render_dyn_procs();
+    (void)gm_draw_dirty_flush(&_dd, &RDNA4R.coreDev.vk, &ext, cmd);
+    _dsStateEmitted = _dd.ds_emitted ? YES : NO;
     _dynDirty = 0u;
 }
 
@@ -389,6 +358,7 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
         _passStartedOnce = YES;
         _inPass = YES;
         _dynDirty = GARNET_DYN_ALL;
+        gm_draw_dirty_on_pass_begin(&_dd);
         return;
     }
 
@@ -434,6 +404,7 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
     _inPass = YES;
     _dynDirty = GARNET_DYN_ALL;
     gm_draw_cache_reset(&_dc);
+    gm_draw_dirty_on_pass_begin(&_dd);
     rdna4dc_enc_reset_bound(&_encCache.dc);
 }
 
@@ -454,9 +425,11 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
     _pso = rp;
     [_cb rdna4Retain:rp];
     VkPipeline vkp = [rp vkPipeline];
+    VkPipelineLayout vkl = [rp vkLayout];
     RDNA4RenderEncCache *sc = &_encCache;
     if (!rdna4dc_enc_pipe_same(&sc->dc, (uint64_t)(uintptr_t)vkp)) {
         _dynDirty = GARNET_DYN_ALL;
+        gm_draw_dirty_on_pipeline_switch(&_dd, vkp, vkl);
         if (gm_draw_cache_bind_pipeline(&_dc, vkp) && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok &&
             vkp != VK_NULL_HANDLE && RDNA4R.coreDev.vk.cmd_bind_pipeline) {
             RDNA4R.coreDev.vk.cmd_bind_pipeline(_vkCmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vkp);
@@ -468,19 +441,8 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
     _vp = vp;
     _extraVps[0] = vp;
     _nvp = 1u;
-    if (_inPass && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.cmd_set_viewport) {
-        VkViewport vkv = {
-            .x = (float)vp.originX,
-            .y = (float)(vp.originY + vp.height),
-            .width = (float)vp.width,
-            .height = -(float)vp.height,
-            .minDepth = (float)vp.znear,
-            .maxDepth = (float)vp.zfar,
-        };
-        RDNA4R.coreDev.vk.cmd_set_viewport(_vkCmd, 0u, 1u, &vkv);
-    } else {
-        _dynDirty |= GARNET_DYN_RAST;
-    }
+    VkViewport vkv = gm_mtl_to_vk_viewport(vp);
+    gm_draw_dirty_set_viewports(&_dd, &vkv, 1u);
 }
 
 - (void)setViewports:(const MTLViewport *)vps count:(NSUInteger)count {
@@ -488,35 +450,20 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
     NSUInteger n = count > 16 ? 16 : count;
     _vp = vps[0];
     _nvp = (uint32_t)n;
-    for (NSUInteger i = 0; i < n; ++i) _extraVps[i] = vps[i];
-    if (_inPass && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.cmd_set_viewport) {
-        VkViewport vkvs[16];
-        for (NSUInteger i = 0; i < n; ++i) {
-            vkvs[i] = (VkViewport){
-                .x = (float)vps[i].originX,
-                .y = (float)(vps[i].originY + vps[i].height),
-                .width = (float)vps[i].width,
-                .height = -(float)vps[i].height,
-                .minDepth = (float)vps[i].znear,
-                .maxDepth = (float)vps[i].zfar,
-            };
-        }
-        RDNA4R.coreDev.vk.cmd_set_viewport(_vkCmd, 0u, (uint32_t)n, vkvs);
-    } else {
-        _dynDirty |= GARNET_DYN_RAST;
+    VkViewport vkvs[16];
+    for (NSUInteger i = 0; i < n; ++i) {
+        _extraVps[i] = vps[i];
+        vkvs[i] = gm_mtl_to_vk_viewport(vps[i]);
     }
+    gm_draw_dirty_set_viewports(&_dd, vkvs, (uint32_t)n);
 }
 
 - (void)setScissorRect:(MTLScissorRect)rect {
     _sr = rect;
     _extraSrs[0] = rect;
     _nsr = 1u;
-    if (_inPass && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.cmd_set_scissor) {
-        VkRect2D sc = { { (int32_t)rect.x, (int32_t)rect.y }, { (uint32_t)rect.width, (uint32_t)rect.height } };
-        RDNA4R.coreDev.vk.cmd_set_scissor(_vkCmd, 0u, 1u, &sc);
-    } else {
-        _dynDirty |= GARNET_DYN_RAST;
-    }
+    VkRect2D sc = gm_mtl_to_vk_scissor(rect);
+    gm_draw_dirty_set_scissors(&_dd, &sc, 1u);
 }
 
 - (void)setScissorRects:(const MTLScissorRect *)rects count:(NSUInteger)count {
@@ -524,79 +471,50 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
     NSUInteger n = count > 16 ? 16 : count;
     _sr = rects[0];
     _nsr = (uint32_t)n;
-    for (NSUInteger i = 0; i < n; ++i) _extraSrs[i] = rects[i];
-    if (_inPass && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.cmd_set_scissor) {
-        VkRect2D scs[16];
-        for (NSUInteger i = 0; i < n; ++i) {
-            scs[i] = (VkRect2D){ { (int32_t)rects[i].x, (int32_t)rects[i].y },
-                                 { (uint32_t)rects[i].width, (uint32_t)rects[i].height } };
-        }
-        RDNA4R.coreDev.vk.cmd_set_scissor(_vkCmd, 0u, (uint32_t)n, scs);
-    } else {
-        _dynDirty |= GARNET_DYN_RAST;
+    VkRect2D scs[16];
+    for (NSUInteger i = 0; i < n; ++i) {
+        _extraSrs[i] = rects[i];
+        scs[i] = gm_mtl_to_vk_scissor(rects[i]);
     }
+    gm_draw_dirty_set_scissors(&_dd, scs, (uint32_t)n);
 }
 
 - (void)setCullMode:(MTLCullMode)mode {
-    _dynDirty |= GARNET_DYN_RAST;
     VkCullModeFlags cull = (mode == MTLCullModeFront) ? VK_CULL_MODE_FRONT_BIT :
                            (mode == MTLCullModeBack) ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
     _cull = cull;
-    VkCommandBuffer cmd = _vkCmd;
-    if (_inPass && cmd != VK_NULL_HANDLE && RDNA4R.cmdSetCullMode) {
-        RDNA4R.cmdSetCullMode(cmd, cull);
-    }
+    gm_draw_dirty_set_cull_mode(&_dd, cull);
 }
 
 - (void)setFrontFacingWinding:(MTLWinding)winding {
-    _dynDirty |= GARNET_DYN_RAST;
     _wind = winding;
     VkFrontFace front = (winding == MTLWindingClockwise) ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
     _front = front;
-    VkCommandBuffer cmd = _vkCmd;
-    if (_inPass && cmd != VK_NULL_HANDLE && RDNA4R.cmdSetFrontFace) {
-        RDNA4R.cmdSetFrontFace(cmd, front);
-    }
+    gm_draw_dirty_set_front_face(&_dd, front);
 }
 
 - (void)setTriangleFillMode:(MTLTriangleFillMode)mode {
-    _dynDirty |= GARNET_DYN_RAST;
     _fillMode = mode;
     _fillLine = (mode == MTLTriangleFillModeLines);
-    VkCommandBuffer cmd = _vkCmd;
-    if (_inPass && cmd != VK_NULL_HANDLE && RDNA4R.cmdSetPolygonMode) {
-        RDNA4R.cmdSetPolygonMode(cmd, _fillLine ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);
-    }
+    gm_draw_dirty_set_polygon_mode(&_dd, _fillLine ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);
 }
 
 - (void)setDepthClipMode:(MTLDepthClipMode)mode {
-    _dynDirty |= GARNET_DYN_RAST;
     _depthClipMode = mode;
     _depthClamp = (mode == MTLDepthClipModeClamp);
-    VkCommandBuffer cmd = _vkCmd;
-    if (_inPass && cmd != VK_NULL_HANDLE && RDNA4R.cmdSetDepthClampEnable) {
-        RDNA4R.cmdSetDepthClampEnable(cmd, _depthClamp ? VK_TRUE : VK_FALSE);
-    }
+    gm_draw_dirty_set_depth_clamp(&_dd, _depthClamp ? VK_TRUE : VK_FALSE);
 }
 
 - (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp {
     _bias[0] = depthBias;
     _bias[1] = clamp;
     _bias[2] = slopeScale;
-    if (_inPass && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.cmd_set_depth_bias) {
-        RDNA4R.coreDev.vk.cmd_set_depth_bias(_vkCmd, depthBias, clamp, slopeScale);
-    } else {
-        _dynDirty |= GARNET_DYN_DEPTH;
-    }
+    gm_draw_dirty_set_depth_bias(&_dd, depthBias, clamp, slopeScale);
 }
 
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
     _blend[0] = r; _blend[1] = g; _blend[2] = b; _blend[3] = a;
-    if (_inPass && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.cmd_set_blend_constants) {
-        RDNA4R.coreDev.vk.cmd_set_blend_constants(_vkCmd, _blend);
-    } else {
-        _dynDirty |= GARNET_DYN_RAST;
-    }
+    gm_draw_dirty_set_blend_constants(&_dd, _blend);
 }
 
 - (void)setStencilReferenceValue:(uint32_t)ref {
@@ -606,25 +524,19 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
 - (void)setStencilFrontReferenceValue:(uint32_t)frontRef backReferenceValue:(uint32_t)backRef {
     _sref[0] = frontRef;
     _sref[1] = backRef;
-    if (_inPass && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.cmd_set_stencil_reference) {
-        RDNA4R.coreDev.vk.cmd_set_stencil_reference(_vkCmd, VK_STENCIL_FACE_FRONT_BIT, frontRef);
-        RDNA4R.coreDev.vk.cmd_set_stencil_reference(_vkCmd, VK_STENCIL_FACE_BACK_BIT, backRef);
-    } else {
-        _dynDirty |= GARNET_DYN_STENCIL_M;
-    }
+    gm_draw_dirty_set_stencil_ref(&_dd, frontRef, backRef);
 }
 
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)ds {
-    _dynDirty |= GARNET_DYN_STENCIL_M | GARNET_DYN_DS_OP;
     if (!ds) {
         _dsState = nil;
-        if (_inPass) [self rdna4EmitDepthStencilState:_vkCmd];
+        gm_draw_dirty_set_depth_stencil(&_dd, NULL);
         return;
     }
     if (![ds isKindOfClass:RDNA4DepthStencilState.class]) return;
     _dsState = (RDNA4DepthStencilState *)ds;
     [_cb rdna4Retain:_dsState];
-    if (_inPass) [self rdna4EmitDepthStencilState:_vkCmd];
+    gm_draw_dirty_set_depth_stencil(&_dd, [_dsState rdna4State]);
 }
 
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
@@ -707,7 +619,7 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
 /* ---- Vertex stage bindings ---- */
 - (void)setVertexBuffer:(id<MTLBuffer>)buf offset:(NSUInteger)off atIndex:(NSUInteger)idx {
     RDNA4Buffer *b = [buf isKindOfClass:RDNA4Buffer.class] ? (RDNA4Buffer *)buf : nil;
-    if (b) {
+    if (b && !b->_isRingChunk) {
         [_cb rdna4Retain:b];
         [b rdna4NotePreEncodeWrite:NO optimalTex:NO];
         [_cb rdna4TouchManaged:b];
@@ -767,6 +679,7 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
     }
     uint64_t rid = t ? rdna4_v4_texture_resource_id(t) : 0ull;
     _vslots.tex_res_ids[idx] = rid;
+    gm_stage_cache_tex_meta(&_vslots, (uint32_t)idx, rid ? t : nil);
     if (idx < 64u) {
         if (rid) _vslots.tex_mask_lo |= (1ull << idx);
         else _vslots.tex_mask_lo &= ~(1ull << idx);
@@ -866,7 +779,7 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
 /* ---- Fragment stage bindings ---- */
 - (void)setFragmentBuffer:(id<MTLBuffer>)buf offset:(NSUInteger)off atIndex:(NSUInteger)idx {
     RDNA4Buffer *b = [buf isKindOfClass:RDNA4Buffer.class] ? (RDNA4Buffer *)buf : nil;
-    if (b) {
+    if (b && !b->_isRingChunk) {
         [_cb rdna4Retain:b];
         [b rdna4NotePreEncodeWrite:NO optimalTex:NO];
         [_cb rdna4TouchManaged:b];
@@ -902,6 +815,7 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
     }
     uint64_t rid = t ? rdna4_v4_texture_resource_id(t) : 0ull;
     _fslots.tex_res_ids[idx] = rid;
+    gm_stage_cache_tex_meta(&_fslots, (uint32_t)idx, rid ? t : nil);
     if (idx < 64u) {
         if (rid) _fslots.tex_mask_lo |= (1ull << idx);
         else _fslots.tex_mask_lo &= ~(1ull << idx);
@@ -1026,21 +940,17 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
         if (vkp != VK_NULL_HANDLE && gm_draw_cache_bind_pipeline(&_dc, vkp) &&
             RDNA4R.ok && RDNA4R.coreDev.vk.cmd_bind_pipeline) {
             RDNA4R.coreDev.vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vkp);
-            _dynDirty = GARNET_DYN_ALL;
+            gm_draw_dirty_on_pipeline_switch(&_dd, vkp, [_pso vkLayout]);
         }
     }
 
-    if (_dynDirty || !_dsStateEmitted) {
-        [self rdna4FlushDynamicState];
+    gm_draw_dirty_set_topology(&_dd, topo);
+    if (_dd.dirty & GM_DD_ALL_DYN) {
+        gm_draw_dyn_procs_t ext = gm_render_dyn_procs();
+        (void)gm_draw_dirty_flush(&_dd, &RDNA4R.coreDev.vk, &ext, cmd);
+        _dsStateEmitted = _dd.ds_emitted ? YES : NO;
+        _dynDirty = 0u;
     }
-    if (RDNA4R.cmdSetPrimitiveTopology) RDNA4R.cmdSetPrimitiveTopology(cmd, topo);
-    if (RDNA4R.cmdSetPrimitiveRestartEnable) {
-        VkBool32 restartEn = (topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
-                              topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP) ? VK_TRUE : VK_FALSE;
-        RDNA4R.cmdSetPrimitiveRestartEnable(cmd, restartEn);
-    }
-    if (RDNA4R.cmdSetPolygonMode) RDNA4R.cmdSetPolygonMode(cmd, _fillLine ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);
-    if (RDNA4R.cmdSetDepthClampEnable) RDNA4R.cmdSetDepthClampEnable(cmd, _depthClamp ? VK_TRUE : VK_FALSE);
 
     uint32_t vWriteMask = _pso ? gm_render_stage_write_mask(_pso->_vbind, RDNA4X_V4_STAGE_VERTEX) : 0u;
     uint32_t fWriteMask = _pso ? gm_render_stage_write_mask(_pso->_fbind, RDNA4X_V4_STAGE_FRAGMENT) : 0u;
@@ -1100,11 +1010,9 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
             fin.viewport_count = _nvp ?: 1u;
             fin.rt_array_len = _rtLayers ?: 1u;
             memcpy(fin.blend_color, _blend, sizeof(fin.blend_color));
-            gm_fill_render_tex_meta(&_vslots, _dev, &vin);
-            gm_fill_render_tex_meta(&_fslots, _dev, &fin);
 
-            gm_v4_bind_render_set0(_cb, _dev, cmd, [_pso vkLayout], [_pso dsl:0u], [_pso pushDesc],
-                                   plan, &_vslots, &_fslots, &vin, &fin, _vAccel, _fAccel);
+            gm_v4_bind_render_set0_dirty(_cb, _dev, cmd, [_pso vkLayout], [_pso dsl:0u], [_pso pushDesc],
+                                         plan, &_vslots, &_fslots, &vin, &fin, _vAccel, _fAccel, &_dd, &_dc);
         }
     }
     if (_occPool != VK_NULL_HANDLE) {
@@ -1375,7 +1283,10 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
     [self rdna4EnsurePass];
 }
 
-- (void)rdna4SyncResourceSegment {}
+- (void)rdna4SyncResourceSegment {
+    gm_draw_cache_reset(&_dc);
+    gm_draw_dirty_on_subcb_rollover(&_dd);
+}
 - (void)rdna4SnapshotResources {}
 - (void)rdna4OccDraw {}
 

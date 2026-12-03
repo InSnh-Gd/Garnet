@@ -874,8 +874,91 @@ typedef struct {
     int rc;
 } GMXlateStageJob;
 
+static int gm_v4_mod_create_cb(const uint8_t *air, size_t air_len, void **out_handle,
+                               char *err, size_t err_cap, void *user_ctx) {
+    const rdna4x_v4_xlib *xl = (const rdna4x_v4_xlib *)user_ctx;
+    if (!xl || !xl->module_create || !out_handle) return -1;
+    rdna4x_v4_module_t *mod = NULL;
+    int rc = xl->module_create(air, air_len, &mod, err, err_cap);
+    if (rc != 0 || !mod) return rc ? rc : -1;
+    *out_handle = mod;
+    return 0;
+}
+
+static void gm_v4_mod_destroy_cb(void *handle, void *user_ctx) {
+    const rdna4x_v4_xlib *xl = (const rdna4x_v4_xlib *)user_ctx;
+    if (xl && xl->module_destroy && handle) {
+        xl->module_destroy((rdna4x_v4_module_t *)handle);
+    }
+}
+
+static int gm_v4_acquire_air_module(const rdna4x_v4_xlib *xl,
+                                    const uint8_t *air, size_t air_len,
+                                    gm_xlate_mod_lease_t *out_lease,
+                                    char *err, size_t err_cap) {
+    char sha[65];
+    gm_sha256_hex(air, air_len, sha);
+    return gm_xlate_modpool_acquire(&RDNA4R.xlateCtx.modpool, sha, air, air_len,
+                                    gm_v4_mod_create_cb, gm_v4_mod_destroy_cb,
+                                    (void *)xl, out_lease, err, err_cap);
+}
+
 static void *gm_xlate_stage_job_fn(void *arg) {
     GMXlateStageJob *j = (GMXlateStageJob *)arg;
+    if (RDNA4R.xlateCtx.modpool.initialized && j->xl &&
+        j->xl->module_create && j->xl->module_destroy && j->xl->translate_stage_modules &&
+        j->xl->freep && j->air && j->airLen) {
+        gm_xlate_mod_lease_t mainLease = { 0 };
+        if (gm_v4_acquire_air_module(j->xl, j->air, j->airLen, &mainLease,
+                                     j->ebuf, sizeof(j->ebuf)) == 0) {
+            gm_xlate_mod_lease_t *depLeases = NULL;
+            rdna4x_v4_linked_handle_t *depHandles = NULL;
+            BOOL depsOk = YES;
+            if (j->nlinked > 0u) {
+                depLeases = (gm_xlate_mod_lease_t *)calloc(j->nlinked, sizeof(*depLeases));
+                depHandles = (rdna4x_v4_linked_handle_t *)calloc(j->nlinked, sizeof(*depHandles));
+                if (!depLeases || !depHandles) {
+                    depsOk = NO;
+                } else {
+                    for (size_t i = 0u; i < j->nlinked; ++i) {
+                        if (gm_v4_acquire_air_module(j->xl, j->linked[i].air, j->linked[i].air_len,
+                                                     &depLeases[i], j->ebuf, sizeof(j->ebuf)) != 0) {
+                            depsOk = NO;
+                            break;
+                        }
+                        depHandles[i].symbol = j->linked[i].symbol;
+                        depHandles[i].symbol_len = j->linked[i].symbol_len;
+                        depHandles[i].module = (const rdna4x_v4_module_t *)depLeases[i].handle;
+                    }
+                }
+            }
+            if (depsOk) {
+                uint8_t *spv = NULL, *meta = NULL;
+                size_t spvLen = 0u, metaLen = 0u;
+                j->rc = j->xl->translate_stage_modules(
+                    (const rdna4x_v4_module_t *)mainLease.handle,
+                    (const uint8_t *)j->entry, j->entry ? strlen(j->entry) : 0u,
+                    depHandles, j->nlinked, j->prof, j->copts,
+                    &spv, &spvLen, &meta, &metaLen, j->ebuf, sizeof(j->ebuf));
+                if (j->rc == 0) {
+                    j->rc = rdna4x_v4_store_cache_entry(j->cacheDir, &RDNA4R.xlateCtx.memcache,
+                                                        j->sha, spv, spvLen, meta, metaLen,
+                                                        "v4-mod", j->ebuf, sizeof(j->ebuf));
+                }
+                if (spv) j->xl->freep(spv, spvLen);
+                if (meta) j->xl->freep(meta, metaLen);
+            }
+            if (depLeases) {
+                for (size_t i = 0u; i < j->nlinked; ++i) {
+                    gm_xlate_modpool_release(&RDNA4R.xlateCtx.modpool, &depLeases[i]);
+                }
+            }
+            free(depLeases);
+            free(depHandles);
+            gm_xlate_modpool_release(&RDNA4R.xlateCtx.modpool, &mainLease);
+            if (depsOk) return NULL;
+        }
+    }
     j->rc = rdna4x_v4_translate_stage_to_cache(j->xl, j->cacheDir, &RDNA4R.xlateCtx.memcache,
                                                j->sha, j->air, j->airLen, j->entry,
                                                j->linked, j->nlinked, j->prof, j->copts,
@@ -1082,6 +1165,79 @@ static void *gm_xlate_render_pair_job_fn(void *arg) {
     const size_t vnLen = j->vName ? strlen(j->vName) : 0u;
     const uint8_t *fn = j->fName ? (const uint8_t *)j->fName : NULL;
     const size_t fnLen = j->fName ? strlen(j->fName) : 0u;
+
+    /* Reuse single-parsed opaque AIR modules across VS/FS and shared metallibs. */
+    if (RDNA4R.xlateCtx.modpool.initialized && j->xl &&
+        j->xl->module_create && j->xl->module_destroy && j->xl->translate_render_modules &&
+        j->vAir && j->vAirLen) {
+        gm_xlate_mod_lease_t vLease = { 0 }, fLease = { 0 };
+        BOOL modsOk = (gm_v4_acquire_air_module(j->xl, j->vAir, j->vAirLen, &vLease,
+                                                j->ebuf, sizeof(j->ebuf)) == 0);
+        if (modsOk && j->fAir && j->fAirLen) {
+            modsOk = (gm_v4_acquire_air_module(j->xl, j->fAir, j->fAirLen, &fLease,
+                                               j->ebuf, sizeof(j->ebuf)) == 0);
+        }
+        gm_xlate_mod_lease_t *vDepLeases = NULL, *fDepLeases = NULL;
+        rdna4x_v4_linked_handle_t *vDepHandles = NULL, *fDepHandles = NULL;
+        if (modsOk && j->nVLinked > 0u) {
+            vDepLeases = (gm_xlate_mod_lease_t *)calloc(j->nVLinked, sizeof(*vDepLeases));
+            vDepHandles = (rdna4x_v4_linked_handle_t *)calloc(j->nVLinked, sizeof(*vDepHandles));
+            if (!vDepLeases || !vDepHandles) {
+                modsOk = NO;
+            } else {
+                for (size_t i = 0u; i < j->nVLinked; ++i) {
+                    if (gm_v4_acquire_air_module(j->xl, j->vLinked[i].air, j->vLinked[i].air_len,
+                                                 &vDepLeases[i], j->ebuf, sizeof(j->ebuf)) != 0) {
+                        modsOk = NO;
+                        break;
+                    }
+                    vDepHandles[i].symbol = j->vLinked[i].symbol;
+                    vDepHandles[i].symbol_len = j->vLinked[i].symbol_len;
+                    vDepHandles[i].module = (const rdna4x_v4_module_t *)vDepLeases[i].handle;
+                }
+            }
+        }
+        if (modsOk && j->nFLinked > 0u) {
+            fDepLeases = (gm_xlate_mod_lease_t *)calloc(j->nFLinked, sizeof(*fDepLeases));
+            fDepHandles = (rdna4x_v4_linked_handle_t *)calloc(j->nFLinked, sizeof(*fDepHandles));
+            if (!fDepLeases || !fDepHandles) {
+                modsOk = NO;
+            } else {
+                for (size_t i = 0u; i < j->nFLinked; ++i) {
+                    if (gm_v4_acquire_air_module(j->xl, j->fLinked[i].air, j->fLinked[i].air_len,
+                                                 &fDepLeases[i], j->ebuf, sizeof(j->ebuf)) != 0) {
+                        modsOk = NO;
+                        break;
+                    }
+                    fDepHandles[i].symbol = j->fLinked[i].symbol;
+                    fDepHandles[i].symbol_len = j->fLinked[i].symbol_len;
+                    fDepHandles[i].module = (const rdna4x_v4_module_t *)fDepLeases[i].handle;
+                }
+            }
+        }
+        if (modsOk) {
+            j->rc = j->xl->translate_render_modules(
+                (const rdna4x_v4_module_t *)vLease.handle, vn, vnLen, vDepHandles, j->nVLinked,
+                (const rdna4x_v4_module_t *)fLease.handle, fn, fnLen, fDepHandles, j->nFLinked,
+                &j->prof, &j->copts,
+                &j->vSpv, &j->vSpvLen,
+                j->fAir ? &j->fSpv : NULL, j->fAir ? &j->fSpvLen : NULL,
+                &j->meta, &j->metaLen,
+                j->ebuf, sizeof(j->ebuf));
+        }
+        if (vDepLeases) {
+            for (size_t i = 0u; i < j->nVLinked; ++i) gm_xlate_modpool_release(&RDNA4R.xlateCtx.modpool, &vDepLeases[i]);
+        }
+        if (fDepLeases) {
+            for (size_t i = 0u; i < j->nFLinked; ++i) gm_xlate_modpool_release(&RDNA4R.xlateCtx.modpool, &fDepLeases[i]);
+        }
+        free(vDepLeases); free(vDepHandles);
+        free(fDepLeases); free(fDepHandles);
+        gm_xlate_modpool_release(&RDNA4R.xlateCtx.modpool, &fLease);
+        gm_xlate_modpool_release(&RDNA4R.xlateCtx.modpool, &vLease);
+        if (modsOk) return NULL;
+    }
+
     if ((j->nVLinked > 0u || j->nFLinked > 0u) && j->xl->translate_render_linked) {
         j->rc = j->xl->translate_render_linked(
             j->vAir, j->vAirLen, vn, vnLen, j->vLinked, j->nVLinked,

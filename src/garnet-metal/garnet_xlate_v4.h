@@ -406,36 +406,10 @@ static inline int rdna4x_v4_store_cache_entry(const char *dir, gm_xlate_memcache
                                               const uint8_t *meta, size_t meta_len,
                                               const char *tag, char *err, size_t err_cap) {
     (void)tag;
-    if (!gm_xlate_sha_valid(sha) || !spv || spv_len < 20u) return -1;
-    if (!dir || strcmp(dir, GM_XLATE_MEMCACHE_DIR) == 0) {
-        if (!mc) return -1;
-        return gm_xlate_memcache_put(mc, sha, spv, spv_len, meta, meta_len);
-    }
-    /* Self-heal missing cache directory if externally pruned mid-run. */
-    char spv_path[GM_XLATE_PATH_MAX], meta_path[GM_XLATE_PATH_MAX];
-    if (snprintf(spv_path, sizeof(spv_path), "%s/%s.spv", dir, sha) >= (int)sizeof(spv_path) ||
-        snprintf(meta_path, sizeof(meta_path), "%s/%s.meta.json", dir, sha) >= (int)sizeof(meta_path)) {
-        return -1;
-    }
-    /* Ensure parent directories exist. */
-    char tmp[GM_XLATE_PATH_MAX];
-    size_t dlen = strlen(dir);
-    if (dlen > 0u && dlen < sizeof(tmp)) {
-        memcpy(tmp, dir, dlen + 1u);
-        for (size_t i = 1u; i < dlen; ++i) {
-            if (tmp[i] == '/') { tmp[i] = '\0'; (void)mkdir(tmp, 0700); tmp[i] = '/'; }
-        }
-        (void)mkdir(tmp, 0700);
-    }
-    int r1 = meta && meta_len ? gm_xlate_write_atomic(meta_path, meta, meta_len) : 0;
-    int r2 = gm_xlate_write_atomic(spv_path, spv, spv_len);
-    if (r1 == 0 && r2 == 0) return 0;
-    if (mc) {
-        int mr = gm_xlate_memcache_put(mc, sha, spv, spv_len, meta, meta_len);
-        if (mr == 0) return 0;
-    }
-    if (err && err_cap) snprintf(err, err_cap, "cache store failed");
-    return -1;
+    int rc = gm_xlate_store_cache_entry(dir, mc, sha, spv, spv_len, meta, meta_len,
+                                        NULL, NULL, NULL);
+    if (rc != 0 && err && err_cap) snprintf(err, err_cap, "cache store failed");
+    return rc == 0 ? 0 : -1;
 }
 
 static inline int rdna4x_v4_translate_stage_to_cache(

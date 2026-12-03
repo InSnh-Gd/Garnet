@@ -81,9 +81,8 @@ current_paths() {
         "$R/Library/GPUBundles/$VADRIVER_BUNDLE" \
         "$GARNET_SUPPORT_ROOT/firmware" \
         "$support/native-bundle-check" \
-        "$support/mtlprobe-direct" "$support/garnettest" "$support/native-translate" "$support/profile" \
+        "$support/mtlprobe-direct" "$support/garnettest" "$support/profile" \
         "$support/garnetctl" \
-        "$R/Library/LaunchDaemons/com.garnet.native-translate.plist" \
         "$R/Library/LaunchDaemons/com.garnet.recovery.plist" \
         "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist" \
         "$GARNET_SUPPORT_ROOT/vulkan-routing.json" \
@@ -190,7 +189,7 @@ if [ "$check" -eq 1 ]; then
 fi
 
 prior_loaded_jobs=()
-for d in $LEGACY_DAEMONS com.garnet.native-translate com.garnet.recovery; do
+for d in $LEGACY_DAEMONS com.garnet.recovery; do
     launch_job_loaded "$d" && prior_loaded_jobs+=("$d")
 done
 
