@@ -3967,6 +3967,8 @@ struct GarnetCoreTestsRunner {
             try runOpenGLRoutingTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runCacheJanitorTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runFXPluginManagerTests(tempRoot: tempRoot)
+            try runBootKCMigratorTests(tempRoot: tempRoot) { name, result in check(name, result) }
+            try runChannelReleaseManagerTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runOptionalReal25G332Checks()
         } catch {
             failed += 1
