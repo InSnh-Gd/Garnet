@@ -298,6 +298,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const ch
         VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME,
         VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME,
         VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME,
+        VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME,
         VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME,
         VK_EXT_SHADER_FLOAT8_EXTENSION_NAME,
         VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME,
@@ -322,6 +323,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const ch
             continue;
         if (g_mock && g_mock->omit_pipeline_library &&
             strcmp(k_exts[i], VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) == 0)
+            continue;
+        if (g_mock && g_mock->omit_coop_matrix_maint1 &&
+            strcmp(k_exts[i], VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME) == 0)
             continue;
         filtered[total++] = k_exts[i];
     }
@@ -500,10 +504,19 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             VkPhysicalDeviceCooperativeMatrixFeaturesKHR *f =
                 (VkPhysicalDeviceCooperativeMatrixFeaturesKHR *)n;
             f->cooperativeMatrix = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT) {
+            VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT *f =
+                (VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT *)n;
+            f->cooperativeMatrixProperties2 = v;
+            f->cooperativeMatrixReductions = v;
+            f->cooperativeMatrixConversions = v;
+            f->cooperativeMatrixPerElementOperations = v;
+            f->cooperativeMatrixGetCoordinate = v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR) {
             VkPhysicalDeviceShaderBfloat16FeaturesKHR *f =
                 (VkPhysicalDeviceShaderBfloat16FeaturesKHR *)n;
             f->shaderBFloat16Type = v;
+            f->shaderBFloat16DotProduct = g_mock->omit_bf16_dot_product ? VK_FALSE : v;
             f->shaderBFloat16CooperativeMatrix = v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT) {
             VkPhysicalDeviceShaderFloat8FeaturesEXT *f =
@@ -571,6 +584,25 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_create_dev(VkPhysicalDevice pd, const V
                                                     const VkAllocationCallbacks *ac, VkDevice *out) {
     (void)pd; (void)ac;
     g_mock->last_create_dev_had_core10_feats = (ci && ci->pEnabledFeatures != NULL) ? 1u : 0u;
+    g_mock->last_bf16_dot_enabled = 0u;
+    g_mock->last_cm_maint1_enabled = 0u;
+    if (ci) {
+        for (const VkBaseInStructure *n = (const VkBaseInStructure *)ci->pNext; n; n = n->pNext) {
+            if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR) {
+                const VkPhysicalDeviceShaderBfloat16FeaturesKHR *f =
+                    (const VkPhysicalDeviceShaderBfloat16FeaturesKHR *)n;
+                if (f->shaderBFloat16DotProduct != VK_FALSE) g_mock->last_bf16_dot_enabled = 1u;
+            } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT) {
+                const VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT *f =
+                    (const VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT *)n;
+                if (f->cooperativeMatrixProperties2 || f->cooperativeMatrixReductions ||
+                    f->cooperativeMatrixConversions || f->cooperativeMatrixPerElementOperations ||
+                    f->cooperativeMatrixGetCoordinate) {
+                    g_mock->last_cm_maint1_enabled = 1u;
+                }
+            }
+        }
+    }
     g_mock->last_enabled_ext_count = 0u;
     if (ci && ci->ppEnabledExtensionNames) {
         uint32_t n = ci->enabledExtensionCount < 96u ? ci->enabledExtensionCount : 96u;

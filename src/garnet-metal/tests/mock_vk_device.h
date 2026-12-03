@@ -41,6 +41,8 @@ typedef struct {
     bool            omit_deferred_host_ops;
     bool            omit_pipeline_library;
     bool            omit_a8_unorm;
+    bool            omit_coop_matrix_maint1;
+    bool            omit_bf16_dot_product;
     bool            expose_lazy_mem_type;
     bool            inject_device_lost;
     bool            inject_compile_required;
@@ -62,6 +64,8 @@ typedef struct {
     uint32_t        last_image_had_mutable_fmt_list;
     uint32_t        last_alloc_had_bda_flag;
     uint32_t        last_create_dev_had_core10_feats;
+    uint32_t        last_bf16_dot_enabled;
+    uint32_t        last_cm_maint1_enabled;
     uint32_t        last_enabled_ext_count;
     char            last_enabled_exts[96][64];
     uint32_t        unaligned_fill_errors;

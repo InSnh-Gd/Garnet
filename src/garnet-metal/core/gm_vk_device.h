@@ -89,7 +89,9 @@ typedef struct {
     bool dgc_compute_ies;
     bool calibrated_timestamps;
     bool cooperative_matrix;
+    bool cooperative_matrix_maintenance1;
     bool shader_bfloat16;
+    bool shader_bfloat16_dot_product;
     bool shader_float8;
     bool garnet_swmmac;
     bool null_descriptor;

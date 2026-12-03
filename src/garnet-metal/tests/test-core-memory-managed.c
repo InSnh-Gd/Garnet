@@ -172,6 +172,47 @@ static void test_managed_adaptive_promotion_bda_and_hysteresis(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_managed_background_clean_only_sweep(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 64ull << 20);
+    gm_managed_mgr_t mgr;
+    gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+
+    gm_managed_buf_t b_clean, b_dirty;
+    assert(gm_managed_buf_create(&mgr, 256ull << 10, false, NULL, &b_clean) == VK_SUCCESS);
+    assert(gm_managed_buf_create(&mgr, 256ull << 10, false, NULL, &b_dirty) == VK_SUCCESS);
+    assert(gm_managed_promote_vram(&mgr, &b_clean, mv.mock_clock_ns) == VK_SUCCESS);
+    assert(gm_managed_promote_vram(&mgr, &b_dirty, mv.mock_clock_ns) == VK_SUCCESS);
+    b_dirty.vram_dirty_for_host = true;
+
+    /* Below high watermark and non-emergency: no-op. */
+    mv.mock_clock_ns += UINT64_C(300000000);
+    assert(gm_managed_sweep_demote(&mgr, 10ull, mv.mock_clock_ns, false, NULL, NULL) == 0u);
+    assert(b_clean.managed_dual && b_dirty.managed_dual);
+
+    /* Emergency / CRITICAL pressure with NULL sync_fn: demotes clean >=250ms idle buffer only. */
+    assert(gm_managed_sweep_demote(&mgr, 10ull, mv.mock_clock_ns, true, NULL, NULL) == 1u);
+    assert(!b_clean.managed_dual && b_clean.active_buf == b_clean.shadow_buf);
+    assert(b_dirty.managed_dual);
+
+    gm_managed_buf_destroy(&mgr, &b_clean, 0ull);
+    gm_managed_buf_destroy(&mgr, &b_dirty, 0ull);
+    gm_managed_mgr_destroy(&mgr);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 static void test_managed_killswitches(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
@@ -455,6 +496,7 @@ static void test_v021_defer_callback_fifo_ordering_on_completed_serial(void) {
 int main(void) {
     test_vram_counter_isolation_and_heap_placement();
     test_managed_adaptive_promotion_bda_and_hysteresis();
+    test_managed_background_clean_only_sweep();
     test_managed_killswitches();
     test_shared_vram_large_buffer_and_oom_fallback();
     test_v021_slab_bda_per_span_defer_zerofill_and_dirty_shift();

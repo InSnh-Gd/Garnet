@@ -270,6 +270,8 @@ static void test_seqno_ro_page_and_bar2_deny(void) {
 
     bool hung = false, poisoned = false;
     assert(!gm_seqno_page_is_faulted(&sp, &hung, &poisoned));
+    f.seqno_page.flags = RDNA4N_SEQNO_PAGE_F_POISONED;
+    assert(gm_seqno_page_is_faulted(&sp, &hung, &poisoned) && !hung && poisoned);
     f.seqno_page.flags = RDNA4N_SEQNO_PAGE_F_HUNG;
     assert(gm_seqno_page_is_faulted(&sp, &hung, &poisoned) && hung && !poisoned);
 

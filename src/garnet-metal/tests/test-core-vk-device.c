@@ -33,6 +33,9 @@ static void test_feature_negotiation_and_ws_isolation(void) {
     assert(dev.feats.compute_derivatives_quads && dev.feats.compute_derivatives_linear);
     assert(dev.feats.pipeline_cache_control);
     assert(dev.feats.cooperative_matrix && dev.feats.garnet_swmmac);
+    assert(dev.feats.cooperative_matrix_maintenance1);
+    assert(dev.feats.shader_bfloat16 && dev.feats.shader_bfloat16_dot_product);
+    assert(mv.last_cm_maint1_enabled == 1u && mv.last_bf16_dot_enabled == 1u);
     assert(dev.async_compute_on && dev.compute_qfi != dev.gfx_qfi);
     assert(dev.bar.full_bar && dev.bar.vram_surf_cap == (2048ull << 20));
     gm_vk_device_close(&dev);
@@ -42,7 +45,9 @@ static void test_feature_negotiation_and_ws_isolation(void) {
     gm_vk_device_t ws;
     assert(gm_vk_device_open(&ws, &vk, &plat, true) == VK_SUCCESS);
     assert(ws.vulkan14_paths == 0u);
-    assert(!ws.feats.cooperative_matrix && !ws.feats.garnet_swmmac);
+    assert(!ws.feats.cooperative_matrix && !ws.feats.cooperative_matrix_maintenance1 && !ws.feats.garnet_swmmac);
+    assert(!ws.feats.shader_bfloat16 && !ws.feats.shader_bfloat16_dot_product);
+    assert(mv.last_cm_maint1_enabled == 0u && mv.last_bf16_dot_enabled == 0u);
     assert(!ws.feats.mesh_shader && !ws.feats.accel_struct);
     gm_vk_device_close(&ws);
     assert(mock_vk_assert_no_leaks(&mv));
@@ -336,6 +341,18 @@ static void test_restored_extensions_and_spec_dependencies(void) {
     assert(!mock_enabled_ext(&mv, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME));
     gm_vk_device_close(&dev);
     mv.omit_pipeline_library = false;
+
+    /* Omitting VK_EXT_cooperative_matrix_maintenance1 or shaderBFloat16DotProduct falls back cleanly. */
+    mv.omit_coop_matrix_maint1 = true;
+    mv.omit_bf16_dot_product = true;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.feats.cooperative_matrix && !dev.feats.cooperative_matrix_maintenance1);
+    assert(dev.feats.shader_bfloat16 && !dev.feats.shader_bfloat16_dot_product);
+    assert(mv.last_cm_maint1_enabled == 0u && mv.last_bf16_dot_enabled == 0u);
+    assert(!mock_enabled_ext(&mv, VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME));
+    gm_vk_device_close(&dev);
+    mv.omit_coop_matrix_maint1 = false;
+    mv.omit_bf16_dot_product = false;
 
     assert(mock_vk_assert_no_leaks(&mv));
     mock_vk_destroy(&mv);

@@ -79,7 +79,11 @@ static BOOL                g_verboseOn = NO;
 static VkCommandPool       g_oneshotPool = VK_NULL_HANDLE;
 static pthread_mutex_t     g_oneshotMu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t            g_lastPcSaveNs = 0;
+static _Atomic uint64_t    g_lastVramTickNs = 0;
+static _Atomic int         g_vramTickActive = 0;
 static rdna4dc_matrix_caps g_matrixCaps = { 0 };
+
+#define GM_VRAM_PRESSURE_REFRESH_NS UINT64_C(500000000)
 
 static void gm_query_os_version(char *out, size_t cap) {
     if (!out || !cap) return;
@@ -390,6 +394,7 @@ static void gm_darwin_init_grnt_tiers(void) {
             infoSnap.vram_free_bytes = RDNA4R.grntProbe.vram_free_bytes;
             infoSnap.vram_budget_bytes = RDNA4R.grntProbe.vram_budget_bytes;
             gm_vram_pressure_update(&RDNA4R.vramPressure, &infoSnap);
+            atomic_store_explicit(&g_lastVramTickNs, gm_posix_now_ns(NULL), memory_order_relaxed);
         } else {
             IOServiceClose(g_grntConn);
             g_grntConn = IO_OBJECT_NULL;
@@ -554,6 +559,61 @@ GARNET_INTERNAL uint64_t rdna4_resource_uid(_Atomic uint64_t *slot) {
 
 GARNET_INTERNAL uint64_t rdna4_managed_any_dirty_count(void) {
     return atomic_load_explicit(&RDNA4R.managedMgr.any_dirty_count, memory_order_acquire);
+}
+
+/* Throttled live VRAM pressure refresh, pool reap, and clean-only Managed VRAM demotion.
+ * Callers must not hold any gm_mutex_t; acquires GM_LOCK_RANK_POOL internally without nesting. */
+GARNET_INTERNAL void rdna4_vram_pressure_tick(uint64_t completedSerial, uint64_t nowNs, BOOL emergencyOom) {
+    if (!RDNA4R.ok) return;
+    if (!emergencyOom) {
+        uint64_t prev = atomic_load_explicit(&g_lastVramTickNs, memory_order_relaxed);
+        if (prev != 0ull && nowNs >= prev && (nowNs - prev) < GM_VRAM_PRESSURE_REFRESH_NS)
+            return;
+    }
+    if (atomic_exchange_explicit(&g_vramTickActive, 1, memory_order_acq_rel) != 0)
+        return;
+    if (!emergencyOom) {
+        uint64_t prev = atomic_load_explicit(&g_lastVramTickNs, memory_order_relaxed);
+        if (prev != 0ull && nowNs >= prev && (nowNs - prev) < GM_VRAM_PRESSURE_REFRESH_NS) {
+            atomic_store_explicit(&g_vramTickActive, 0, memory_order_release);
+            return;
+        }
+    }
+    atomic_store_explicit(&g_lastVramTickNs, nowNs, memory_order_relaxed);
+
+#ifdef __APPLE__
+    if (g_grntConn != IO_OBJECT_NULL && RDNA4R.grntProbe.has_vram_pressure) {
+        struct rdna4n_info info;
+        memset(&info, 0, sizeof(info));
+        size_t infoSz = sizeof(info);
+        if (gm_darwin_grnt_call(NULL, RDNA4N_SEL_QUERYINFO,
+                                NULL, 0u, NULL, NULL,
+                                &info, &infoSz) == 0 &&
+            infoSz == sizeof(info) &&
+            info.abi_version == GARNET_NATIVE_ABI_VERSION) {
+            gm_vram_pressure_state_t nextVp;
+            gm_vram_pressure_update(&nextVp, &info);
+            RDNA4R.vramPressure = nextVp;
+        }
+    }
+#endif
+
+    uint64_t doneSer = completedSerial
+        ? completedSerial
+        : atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
+    const bool pressureReap = RDNA4R.vramPressure.supported && RDNA4R.vramPressure.reap_recycled;
+    const bool pressureShed = RDNA4R.vramPressure.supported && RDNA4R.vramPressure.shed_caches;
+    if (RDNA4P.on && (pressureReap || emergencyOom)) {
+        gm_memory_pool_reap(&RDNA4P.core, doneSer, nowNs + GM_POOL_IDLE_RELEASE_NS + 1ull);
+    }
+    if (RDNA4R.managedMgr.vkd && RDNA4R.managedMgr.dualcopy_enabled) {
+        /* Pass NULL sync_fn so background sweep demotes only clean idle Managed VRAM buffers. */
+        (void)gm_managed_sweep_demote(&RDNA4R.managedMgr, doneSer, nowNs,
+                                      (emergencyOom || pressureShed) ? true : false,
+                                      NULL, NULL);
+    }
+
+    atomic_store_explicit(&g_vramTickActive, 0, memory_order_release);
 }
 
 GARNET_INTERNAL void rdna4_verbose_log(const char *fmt, ...) {

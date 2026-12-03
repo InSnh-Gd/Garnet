@@ -9,6 +9,20 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifndef VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME
+#define VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME "VK_EXT_cooperative_matrix_maintenance1"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT ((VkStructureType)1000659000)
+typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 cooperativeMatrixProperties2;
+    VkBool32 cooperativeMatrixReductions;
+    VkBool32 cooperativeMatrixConversions;
+    VkBool32 cooperativeMatrixPerElementOperations;
+    VkBool32 cooperativeMatrixGetCoordinate;
+} VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT;
+#endif
+
 static bool gm_vk_env_eq(const gm_platform_ops_t *p, const char *key, const char *val) {
     const char *v = (p && p->getenv_fn) ? p->getenv_fn(p->ctx, key) : getenv(key);
     return v && strcmp(v, val) == 0;
@@ -891,6 +905,9 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm_avail = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
     };
+    VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT cm_maint1_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT,
+    };
     VkPhysicalDeviceShaderBfloat16FeaturesKHR bf16_avail = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
     };
@@ -958,6 +975,11 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_CHAIN_AVAIL(VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME, rtp_fetch_avail);
     GM_CHAIN_AVAIL(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME, dgc_avail);
     GM_CHAIN_AVAIL(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, cm_avail);
+    if (avail && gm_vk_has_ext(avail, ext_cnt, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) &&
+        gm_vk_has_ext(avail, ext_cnt, VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME)) {
+        *avail_tail = &cm_maint1_avail;
+        avail_tail = &cm_maint1_avail.pNext;
+    }
     GM_CHAIN_AVAIL(VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME, bf16_avail);
     GM_CHAIN_AVAIL(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME, fp8_avail);
     GM_CHAIN_AVAIL(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME, rob2_avail);
@@ -996,7 +1018,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     bool ext_gpl = false, ext_hic = false, ext_uil = false, ext_dr_lr = false;
     bool ext_so = false, ext_desc_buf = false, ext_pbin = false, ext_mesh = false;
     bool ext_as = false, ext_rtp = false, ext_rq = false, ext_rtp_fetch = false;
-    bool ext_dgc = false, ext_cm = false, ext_bf16 = false, ext_fp8 = false;
+    bool ext_dgc = false, ext_cm = false, ext_cm_maint1 = false, ext_bf16 = false, ext_fp8 = false;
     bool ext_deriv = false, ext_eds3 = false, ext_bary = false, ext_rob2 = false;
     bool ext_af = false, ext_af2 = false, ext_interlock = false, ext_roaa = false;
     bool ext_sample_loc = false, ext_pipe_rob = false, ext_vdiv = false, ext_drm_mod = false;
@@ -1077,8 +1099,17 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
                dgc_avail.deviceGeneratedCommands != VK_FALSE);
     GM_TRY_EXT(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, ext_cm,
                !is_ws && cm_avail.cooperativeMatrix != VK_FALSE);
+    const bool has_cm_maint1_feat =
+        cm_maint1_avail.cooperativeMatrixProperties2 != VK_FALSE ||
+        cm_maint1_avail.cooperativeMatrixReductions != VK_FALSE ||
+        cm_maint1_avail.cooperativeMatrixConversions != VK_FALSE ||
+        cm_maint1_avail.cooperativeMatrixPerElementOperations != VK_FALSE ||
+        cm_maint1_avail.cooperativeMatrixGetCoordinate != VK_FALSE;
+    GM_TRY_EXT(VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME, ext_cm_maint1,
+               !is_ws && ext_cm && has_cm_maint1_feat);
     GM_TRY_EXT(VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME, ext_bf16,
                !is_ws && (bf16_avail.shaderBFloat16Type != VK_FALSE ||
+                          bf16_avail.shaderBFloat16DotProduct != VK_FALSE ||
                           bf16_avail.shaderBFloat16CooperativeMatrix != VK_FALSE));
     GM_TRY_EXT(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME, ext_fp8,
                !is_ws && (fp8_avail.shaderFloat8 != VK_FALSE ||
@@ -1277,9 +1308,18 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
         .cooperativeMatrix = ext_cm ? cm_avail.cooperativeMatrix : VK_FALSE,
     };
+    VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT cm_maint1_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT,
+        .cooperativeMatrixProperties2 = ext_cm_maint1 ? cm_maint1_avail.cooperativeMatrixProperties2 : VK_FALSE,
+        .cooperativeMatrixReductions = ext_cm_maint1 ? cm_maint1_avail.cooperativeMatrixReductions : VK_FALSE,
+        .cooperativeMatrixConversions = ext_cm_maint1 ? cm_maint1_avail.cooperativeMatrixConversions : VK_FALSE,
+        .cooperativeMatrixPerElementOperations = ext_cm_maint1 ? cm_maint1_avail.cooperativeMatrixPerElementOperations : VK_FALSE,
+        .cooperativeMatrixGetCoordinate = ext_cm_maint1 ? cm_maint1_avail.cooperativeMatrixGetCoordinate : VK_FALSE,
+    };
     VkPhysicalDeviceShaderBfloat16FeaturesKHR bf16_en = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
         .shaderBFloat16Type = ext_bf16 ? bf16_avail.shaderBFloat16Type : VK_FALSE,
+        .shaderBFloat16DotProduct = ext_bf16 ? bf16_avail.shaderBFloat16DotProduct : VK_FALSE,
         .shaderBFloat16CooperativeMatrix = ext_bf16 ? bf16_avail.shaderBFloat16CooperativeMatrix : VK_FALSE,
     };
     VkPhysicalDeviceShaderFloat8FeaturesEXT fp8_en = {
@@ -1374,6 +1414,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_CHAIN_EN(ext_maint5, maint5_en);
     GM_CHAIN_EN(ext_dgc, dgc_en);
     GM_CHAIN_EN(ext_cm, cm_en);
+    GM_CHAIN_EN(ext_cm_maint1, cm_maint1_en);
     GM_CHAIN_EN(ext_bf16, bf16_en);
     GM_CHAIN_EN(ext_fp8, fp8_en);
     GM_CHAIN_EN(ext_rob2, rob2_en);
@@ -1525,8 +1566,16 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
                                                 ((d->dgc_props.supportedIndirectCommandsShaderStagesPipelineBinding & VK_SHADER_STAGE_COMPUTE_BIT) != 0 ||
                                                  d->dgc_props.maxIndirectPipelineCount > 0u);
     d->feats.cooperative_matrix               = ext_cm && cm_en.cooperativeMatrix != VK_FALSE;
+    d->feats.cooperative_matrix_maintenance1  = ext_cm_maint1 && (
+        cm_maint1_en.cooperativeMatrixProperties2 != VK_FALSE ||
+        cm_maint1_en.cooperativeMatrixReductions != VK_FALSE ||
+        cm_maint1_en.cooperativeMatrixConversions != VK_FALSE ||
+        cm_maint1_en.cooperativeMatrixPerElementOperations != VK_FALSE ||
+        cm_maint1_en.cooperativeMatrixGetCoordinate != VK_FALSE);
     d->feats.shader_bfloat16                  = ext_bf16 && (bf16_en.shaderBFloat16Type != VK_FALSE ||
+                                                             bf16_en.shaderBFloat16DotProduct != VK_FALSE ||
                                                              bf16_en.shaderBFloat16CooperativeMatrix != VK_FALSE);
+    d->feats.shader_bfloat16_dot_product      = ext_bf16 && bf16_en.shaderBFloat16DotProduct != VK_FALSE;
     d->feats.shader_float8                    = ext_fp8 && (fp8_en.shaderFloat8 != VK_FALSE ||
                                                             fp8_en.shaderFloat8CooperativeMatrix != VK_FALSE);
     d->feats.extended_dynamic_state3          = ext_eds3 && !so_killed && eds3_full_hw_ok;
