@@ -861,12 +861,15 @@ IOReturn GarnetDriver::callPlatformFunction(const OSSymbol *functionName, bool w
 bool GarnetDriver::consoleGeometry(uint64_t *off, uint64_t *len,
                                    uint32_t *w, uint32_t *h, uint32_t *row) const {
     if (bootFbPhys == 0ull || bar0Phys == 0ull || bootFbPhys < bar0Phys) return false;
+    if (bootFbWidth == 0u || bootFbHeight == 0u || bootFbRowBytes == 0u) return false;
     const uint64_t rel = bootFbPhys - bar0Phys;
+    // Exact active pixel surface bytes (rowBytes * height) required by rdna4primary::valid(),
+    // while bootFbSize may include full-BAR linear aperture headroom below vramBase.
     const uint64_t fbBytes = static_cast<uint64_t>(bootFbRowBytes) * static_cast<uint64_t>(bootFbHeight);
-    const uint64_t bytes = bootFbSize >= fbBytes ? bootFbSize : fbBytes;
-    if (bytes == 0ull || rel > bar0Size || bytes > bar0Size - rel) return false;
+    if (fbBytes == 0ull || (bootFbSize != 0ull && fbBytes > bootFbSize)) return false;
+    if (rel > bar0Size || fbBytes > bar0Size - rel) return false;
     if (off) *off = rel;
-    if (len) *len = bytes;
+    if (len) *len = fbBytes;
     if (w)   *w   = bootFbWidth;
     if (h)   *h   = bootFbHeight;
     if (row) *row = bootFbRowBytes;
