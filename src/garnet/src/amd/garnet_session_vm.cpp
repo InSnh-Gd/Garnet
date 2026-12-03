@@ -884,7 +884,9 @@ void n1c_close(const N1cRef &ref, const char *how) {
     // 2. Restore primary scanout console if this session acquired it.
     if (s->hasScanout) {
         uint64_t relOut[2] {};
-        (void)rdna4dcn::scanRelease(how ? how : "close", relOut);
+        if (sessId != 0u) {
+            (void)rdna4dcn::scanRelease(how ? how : "close", relOut, sessId);
+        }
         s->hasScanout = false;
     }
 
