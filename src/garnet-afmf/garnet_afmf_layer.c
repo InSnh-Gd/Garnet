@@ -88,9 +88,10 @@ typedef struct afmf_swapchain {
 
     const garnet_afmf_ml_backend_t *ml_backend;
     void *ml_ctx;
-    garnet_loaded_fg_plugin_t ext_plugin;
+    garnet_afmf_plugin_slot_t *ext_plugin_slot;
     garnet_afmf_ml_backend_t ext_plugin_backend;
     bool owns_fg_mutex;
+    bool fx_framegen_disabled;
 
     uint32_t in_flight_presents;
     bool destroyed;
@@ -110,6 +111,7 @@ typedef struct afmf_device {
     bool compute_ready;
     bool has_present_timing;
     bool has_anti_lag;
+    uint64_t host_features;
 
     VkPhysicalDeviceMemoryProperties mem_props;
     uint32_t compute_queue_family;
@@ -724,7 +726,10 @@ static void afmf_destroy_swapchain_resources(afmf_swapchain_t *sc) {
     }
     sc->ml_ctx = NULL;
     sc->ml_backend = NULL;
-    garnet_plugin_fg_unload(&sc->ext_plugin);
+    if (sc->ext_plugin_slot) {
+        garnet_plugin_afmf_release_slot(sc->ext_plugin_slot);
+        sc->ext_plugin_slot = NULL;
+    }
     if (sc->owns_fg_mutex) {
         garnet_fg_owner_release(GARNET_FG_OWNER_AFMF);
         sc->owns_fg_mutex = false;
@@ -941,26 +946,47 @@ static bool afmf_init_swapchain_resources(afmf_swapchain_t *sc) {
         goto fail;
     }
 
-    sc->owns_fg_mutex = garnet_fg_owner_acquire(GARNET_FG_OWNER_AFMF);
+    char bundle_id[512];
+    char exec_path[1024];
+    afmf_detect_process_identity(bundle_id, sizeof(bundle_id), exec_path, sizeof(exec_path));
+    garnet_fx_resolved_config_t fx_cfg;
+    if (g_overrides.fx_config_path) {
+        garnet_fx_env_inputs_t fx_env = {
+            .metalfx_backend  = getenv("GARNET_METALFX_BACKEND"),
+            .metalfx_upscaler = getenv("GARNET_METALFX_UPSCALER"),
+            .metalfx_framegen = getenv("GARNET_METALFX_FRAMEGEN"),
+            .plugin_id        = getenv("GARNET_FX_PLUGIN_ID"),
+            .mlfg_enable      = getenv("GARNET_MLFG_ENABLE"),
+        };
+        fx_cfg = garnet_fx_config_load_from_paths(
+            false, bundle_id, exec_path, &fx_env,
+            g_overrides.fx_config_path, g_overrides.profiles_path, NULL, NULL);
+    } else {
+        fx_cfg = garnet_fx_config_load_for_process(false, bundle_id, exec_path);
+    }
+    sc->fx_framegen_disabled = (fx_cfg.framegen == GARNET_FX_FRAMEGEN_OFF);
+
+    if (!sc->fx_framegen_disabled) {
+        sc->owns_fg_mutex = garnet_fg_owner_acquire(GARNET_FG_OWNER_AFMF);
+    } else {
+        sc->owns_fg_mutex = false;
+    }
+
     sc->ml_backend = g_overrides.ml_backend;
-    if (!sc->ml_backend && sc->owns_fg_mutex) {
-        char bundle_id[512];
-        char exec_path[1024];
-        afmf_detect_process_identity(bundle_id, sizeof(bundle_id), exec_path, sizeof(exec_path));
-        garnet_fx_resolved_config_t fx_cfg = garnet_fx_config_load_for_process(false, bundle_id, exec_path);
-        if (fx_cfg.plugin_id[0] &&
-            (fx_cfg.framegen == GARNET_FX_FRAMEGEN_PLUGIN || fx_cfg.framegen == GARNET_FX_FRAMEGEN_AUTO)) {
-            garnet_plugin_load_opts_t popts = {0};
-            popts.required_capabilities = GARNET_FG_CAP_COLOR_ONLY;
-            if (garnet_plugin_fg_load(fx_cfg.plugin_id, &popts, &sc->ext_plugin) == GARNET_PLUGIN_LOAD_OK &&
-                garnet_plugin_fg_init_afmf_backend(&sc->ext_plugin, &sc->ext_plugin_backend)) {
-                sc->ml_backend = &sc->ext_plugin_backend;
-            } else {
-                garnet_plugin_fg_unload(&sc->ext_plugin);
-            }
+    if (!sc->ml_backend && sc->owns_fg_mutex &&
+        fx_cfg.plugin_id[0] &&
+        (fx_cfg.framegen == GARNET_FX_FRAMEGEN_PLUGIN || fx_cfg.framegen == GARNET_FX_FRAMEGEN_AUTO)) {
+        garnet_plugin_load_opts_t popts = {0};
+        popts.plugins_dir = g_overrides.plugins_dir;
+        popts.host_features = dev->host_features;
+        popts.required_capabilities = GARNET_FG_CAP_COLOR_ONLY;
+        if (garnet_plugin_afmf_acquire_backend(
+                fx_cfg.plugin_id, &popts, &sc->ext_plugin_backend, &sc->ext_plugin_slot) == GARNET_PLUGIN_LOAD_OK) {
+            sc->ml_backend = &sc->ext_plugin_backend;
         }
     }
-    if (sc->ml_backend && sc->ml_backend->create && sc->ml_backend->dispatch && sc->ml_backend->destroy) {
+    if (!sc->fx_framegen_disabled && sc->ml_backend &&
+        sc->ml_backend->create && sc->ml_backend->dispatch && sc->ml_backend->destroy) {
         garnet_fx_vk_host_t ml_host = {0};
         ml_host.abi_version = GARNET_FX_PROVIDER_ABI_VERSION;
         ml_host.struct_size = (uint32_t)sizeof(ml_host);
@@ -971,6 +997,7 @@ static bool afmf_init_swapchain_resources(afmf_swapchain_t *sc) {
         ml_host.queue_family = dev->compute_queue_family;
         ml_host.get_instance_proc_addr = dev->next_gipa;
         ml_host.get_device_proc_addr = dev->next_gdpa;
+        ml_host.host_features = dev->host_features;
         sc->ml_ctx = sc->ml_backend->create(&ml_host, sc->extent.width, sc->extent.height, sc->format, 2u);
     }
 
@@ -1550,11 +1577,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL afmf_QueuePresentKHR(
         dev->next_antilag_update(dev->device, &data);
     }
 
-    /* Never double-interpolate if MetalFX frame interpolation owns framegen in this process. */
-    if (!sc->owns_fg_mutex && dec.interpolate) {
+    /* Honor fx-config framegen=off and prevent double interpolation when MetalFX owns FG. */
+    if (!sc->fx_framegen_disabled && !sc->owns_fg_mutex && dec.interpolate) {
         sc->owns_fg_mutex = garnet_fg_owner_acquire(GARNET_FG_OWNER_AFMF);
     }
-    const bool fg_mutex_ok = sc->owns_fg_mutex && (garnet_fg_owner_current() == GARNET_FG_OWNER_AFMF);
+    const bool fg_mutex_ok = !sc->fx_framegen_disabled &&
+                             sc->owns_fg_mutex &&
+                             (garnet_fg_owner_current() == GARNET_FG_OWNER_AFMF);
     if (dec.interpolate && fg_mutex_ok && analysis_ran && sc->resources_ready &&
         dev->next_acquire_next_image && sc->image_count >= 3u) {
         uint32_t interp_idx = UINT32_MAX;
@@ -1825,14 +1854,141 @@ static VKAPI_ATTR VkResult VKAPI_CALL afmf_CreateDevice(
         return VK_SUCCESS;
     }
 
+    bool has_f16 = false, has_16bit_storage = false;
+    bool has_i8 = false, has_8bit_storage = false;
+    bool has_subgrp_ctrl = false, has_full_subgrp = false;
+    uint64_t feats = 0ull;
+
+    const VkPhysicalDeviceFeatures *core_feats = pCreateInfo->pEnabledFeatures;
+    for (const VkBaseInStructure *node = (const VkBaseInStructure *)pCreateInfo->pNext;
+         node != NULL; node = node->pNext) {
+        switch (node->sType) {
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: {
+            const VkPhysicalDeviceFeatures2 *f2 = (const VkPhysicalDeviceFeatures2 *)node;
+            core_feats = &f2->features;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: {
+            const VkPhysicalDeviceVulkan11Features *f11 = (const VkPhysicalDeviceVulkan11Features *)node;
+            if (f11->storageBuffer16BitAccess) has_16bit_storage = true;
+            if (f11->variablePointers && f11->variablePointersStorageBuffer)
+                feats |= GARNET_FX_HOST_FEAT_VARIABLE_POINTERS;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
+            const VkPhysicalDeviceVulkan12Features *f12 = (const VkPhysicalDeviceVulkan12Features *)node;
+            if (f12->storageBuffer8BitAccess) has_8bit_storage = true;
+            if (f12->shaderFloat16) has_f16 = true;
+            if (f12->shaderInt8) has_i8 = true;
+            if (f12->vulkanMemoryModel) feats |= GARNET_FX_HOST_FEAT_VULKAN_MEMORY_MODEL;
+            if (f12->vulkanMemoryModelDeviceScope) feats |= GARNET_FX_HOST_FEAT_VULKAN_MEMORY_MODEL_DEVICE_SCOPE;
+            if (f12->scalarBlockLayout) feats |= GARNET_FX_HOST_FEAT_SCALAR_BLOCK_LAYOUT;
+            if (f12->bufferDeviceAddress) feats |= GARNET_FX_HOST_FEAT_BUFFER_DEVICE_ADDRESS;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {
+            const VkPhysicalDeviceVulkan13Features *f13 = (const VkPhysicalDeviceVulkan13Features *)node;
+            if (f13->synchronization2) feats |= GARNET_FX_HOST_FEAT_SYNCHRONIZATION2;
+            if (f13->maintenance4) feats |= GARNET_FX_HOST_FEAT_MAINTENANCE4;
+            if (f13->shaderIntegerDotProduct) feats |= GARNET_FX_HOST_FEAT_SHADER_INT_DOT_PRODUCT;
+            if (f13->subgroupSizeControl) has_subgrp_ctrl = true;
+            if (f13->computeFullSubgroups) has_full_subgrp = true;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: {
+            const VkPhysicalDeviceShaderFloat16Int8Features *fi =
+                (const VkPhysicalDeviceShaderFloat16Int8Features *)node;
+            if (fi->shaderFloat16) has_f16 = true;
+            if (fi->shaderInt8) has_i8 = true;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: {
+            const VkPhysicalDevice16BitStorageFeatures *s16 =
+                (const VkPhysicalDevice16BitStorageFeatures *)node;
+            if (s16->storageBuffer16BitAccess) has_16bit_storage = true;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES: {
+            const VkPhysicalDevice8BitStorageFeatures *s8 =
+                (const VkPhysicalDevice8BitStorageFeatures *)node;
+            if (s8->storageBuffer8BitAccess) has_8bit_storage = true;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES: {
+            const VkPhysicalDeviceSynchronization2Features *s2 =
+                (const VkPhysicalDeviceSynchronization2Features *)node;
+            if (s2->synchronization2) feats |= GARNET_FX_HOST_FEAT_SYNCHRONIZATION2;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES: {
+            const VkPhysicalDeviceMaintenance4Features *m4 =
+                (const VkPhysicalDeviceMaintenance4Features *)node;
+            if (m4->maintenance4) feats |= GARNET_FX_HOST_FEAT_MAINTENANCE4;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES: {
+            const VkPhysicalDeviceScalarBlockLayoutFeatures *sb =
+                (const VkPhysicalDeviceScalarBlockLayoutFeatures *)node;
+            if (sb->scalarBlockLayout) feats |= GARNET_FX_HOST_FEAT_SCALAR_BLOCK_LAYOUT;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES: {
+            const VkPhysicalDeviceBufferDeviceAddressFeatures *bda =
+                (const VkPhysicalDeviceBufferDeviceAddressFeatures *)node;
+            if (bda->bufferDeviceAddress) feats |= GARNET_FX_HOST_FEAT_BUFFER_DEVICE_ADDRESS;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES: {
+            const VkPhysicalDeviceSubgroupSizeControlFeatures *ssc =
+                (const VkPhysicalDeviceSubgroupSizeControlFeatures *)node;
+            if (ssc->subgroupSizeControl) has_subgrp_ctrl = true;
+            if (ssc->computeFullSubgroups) has_full_subgrp = true;
+            break;
+        }
+#ifdef VK_KHR_cooperative_matrix
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: {
+            const VkPhysicalDeviceCooperativeMatrixFeaturesKHR *cm =
+                (const VkPhysicalDeviceCooperativeMatrixFeaturesKHR *)node;
+            if (cm->cooperativeMatrix) feats |= GARNET_FX_HOST_FEAT_COOP_MATRIX;
+            break;
+        }
+#endif
+#ifdef VK_EXT_shader_float8
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT: {
+            const VkPhysicalDeviceShaderFloat8FeaturesEXT *f8 =
+                (const VkPhysicalDeviceShaderFloat8FeaturesEXT *)node;
+            if (f8->shaderFloat8 && f8->shaderFloat8CooperativeMatrix)
+                feats |= GARNET_FX_HOST_FEAT_FP8_COOP_MATRIX;
+            break;
+        }
+#endif
+        default:
+            break;
+        }
+    }
+
+    if (core_feats &&
+        core_feats->shaderStorageImageExtendedFormats &&
+        core_feats->shaderStorageImageReadWithoutFormat &&
+        core_feats->shaderStorageImageWriteWithoutFormat) {
+        feats |= GARNET_FX_HOST_FEAT_STORAGE_IMAGE_EXT_FORMATS;
+    }
+
     for (uint32_t i = 0u; i < pCreateInfo->enabledExtensionCount; ++i) {
         const char *ext = pCreateInfo->ppEnabledExtensionNames[i];
         if (strcmp(ext, VK_EXT_PRESENT_TIMING_EXTENSION_NAME) == 0) {
             dev->has_present_timing = true;
         } else if (strcmp(ext, VK_AMD_ANTI_LAG_EXTENSION_NAME) == 0) {
             dev->has_anti_lag = true;
+        } else if (strcmp(ext, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) == 0) {
+            feats |= GARNET_FX_HOST_FEAT_PUSH_DESCRIPTOR;
         }
     }
+
+    if (has_f16 && has_16bit_storage) feats |= GARNET_FX_HOST_FEAT_SHADER_FLOAT16;
+    if (has_i8 && has_8bit_storage) feats |= GARNET_FX_HOST_FEAT_SHADER_INT8;
+    if (has_subgrp_ctrl && has_full_subgrp) feats |= GARNET_FX_HOST_FEAT_SUBGROUP_SIZE_CONTROL;
+    dev->host_features = feats;
 
     if (get_mem_props) {
         get_mem_props(physicalDevice, &dev->mem_props);

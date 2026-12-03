@@ -111,6 +111,18 @@ bool garnet_plugin_fg_init_afmf_backend(
     const garnet_loaded_fg_plugin_t *loaded,
     garnet_afmf_ml_backend_t *out_backend
 );
+
+/* Refcounted process-safe AFMF plugin handle safe across concurrent swapchain resizes. */
+typedef struct garnet_afmf_plugin_slot garnet_afmf_plugin_slot_t;
+
+garnet_plugin_load_status_t garnet_plugin_afmf_acquire_backend(
+    const char *plugin_id,
+    const garnet_plugin_load_opts_t *opts,
+    garnet_afmf_ml_backend_t *out_backend,
+    garnet_afmf_plugin_slot_t **out_slot
+);
+
+void garnet_plugin_afmf_release_slot(garnet_afmf_plugin_slot_t *slot);
 #endif
 
 #ifdef __cplusplus

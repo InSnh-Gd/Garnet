@@ -206,7 +206,9 @@ extension GarnetCoreTestsRunner {
               wrapped.signature.compatibilityBadge == .nonLVAppsOnly &&
               fm.fileExists(atPath: URL(fileURLWithPath: wrapped.bundlePath).appendingPathComponent("Contents/manifest.json").path))
 
-        // 6. Quarantine detection blocks install unless trustQuarantine == true
+        // 6. Quarantine detection blocks install unless trustQuarantine == true;
+        // confirmed install stages -> clears quarantine on stage -> probes staged copy ->
+        // writes real probe plugin_id & XML-escaped Info.plist -> commits atomically.
         let qDylib = fxRoot.appendingPathComponent("libquarantined_fg.dylib")
         try dylibData.write(to: qDylib)
         let qVal = Array("0081;65f00000;Safari;".utf8)
@@ -226,10 +228,101 @@ extension GarnetCoreTestsRunner {
             }
             check("Quarantined plugin requires explicit confirmation before install", neededConfirm)
 
-            let trusted = try FXPluginManager.installPlugin(from: qDylib, pluginsDir: pluginsDir, trustQuarantine: true, runner: mockRunner)
-            check("Confirmed install clears quarantine on installed copy while preserving original source attribute",
-                  !trusted.hasQuarantine && FXPluginManager.hasQuarantineAttribute(at: qDylib))
+            var stagedWasClearedBeforeProbe = false
+            let trusted = try FXPluginManager.installPlugin(
+                from: qDylib,
+                pluginsDir: pluginsDir,
+                trustQuarantine: true,
+                probeHandler: { stagedURL in
+                    stagedWasClearedBeforeProbe = !FXPluginManager.hasQuarantineAttribute(at: stagedURL)
+                    return FXPluginProbeResult(
+                        ok: true,
+                        pluginId: "org.example.real-bare-fg",
+                        displayName: "Fast & Crisp <FG>",
+                        version: "2.1.0",
+                        vendor: "Example & Co",
+                        abiVersion: 1,
+                        interfaces: ["garnet.framegen.v1"],
+                        capabilities: ["engine_assisted", "color_only"],
+                        requiredHostFeatures: 1 << 9,
+                        sha256: dylibSha,
+                        hasQuarantine: false,
+                        compatibilityBadge: .nonLVAppsOnly,
+                        error: nil
+                    )
+                },
+                runner: mockRunner
+            )
+            let plistURL = URL(fileURLWithPath: trusted.bundlePath).appendingPathComponent("Contents/Info.plist")
+            let plistData = try Data(contentsOf: plistURL)
+            let plistObj = try PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any]
+            check("Quarantined bare .dylib stage->clear->probe->manifest preserves probe plugin_id and XML-escaped Info.plist",
+                  stagedWasClearedBeforeProbe &&
+                  trusted.manifest.pluginId == "org.example.real-bare-fg" &&
+                  (plistObj?["CFBundleName"] as? String) == "Fast & Crisp <FG>" &&
+                  !trusted.hasQuarantine &&
+                  FXPluginManager.hasQuarantineAttribute(at: qDylib))
         }
+
+        // 6b. Failed probe must abort install and leave zero bundle or staging leftovers
+        let badProbeDylib = fxRoot.appendingPathComponent("libbroken_probe_fg.dylib")
+        try dylibData.write(to: badProbeDylib)
+        var probeRejected = false
+        do {
+            _ = try FXPluginManager.installPlugin(
+                from: badProbeDylib,
+                pluginsDir: pluginsDir,
+                probeHandler: { _ in
+                    FXPluginProbeResult(
+                        ok: false,
+                        pluginId: "",
+                        displayName: "Broken",
+                        version: "",
+                        vendor: "",
+                        abiVersion: 0,
+                        interfaces: [],
+                        capabilities: [],
+                        requiredHostFeatures: 0,
+                        sha256: dylibSha,
+                        hasQuarantine: false,
+                        compatibilityBadge: .nonLVAppsOnly,
+                        error: "missing garnet_plugin_get_entry_v1"
+                    )
+                },
+                runner: mockRunner
+            )
+        } catch FXPluginError.probeFailed(_) {
+            probeRejected = true
+        }
+        let dirItemsAfterFail = (try? fm.contentsOfDirectory(atPath: pluginsDir.path)) ?? []
+        check("Failed probe aborts install with no committed bundle or staging leftovers",
+              probeRejected &&
+              !dirItemsAfterFail.contains(where: { $0.hasPrefix(".stage-") || $0.contains("broken_probe") }))
+
+        // 6c. Intermediate symlink segment in manifest.library is refused by staticPrecheck
+        let symSegBundle = fxRoot.appendingPathComponent("sym-seg.garnetfx", isDirectory: true)
+        let realSub = fxRoot.appendingPathComponent("external-sub", isDirectory: true)
+        try fm.createDirectory(at: symSegBundle.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: realSub, withIntermediateDirectories: true)
+        try dylibData.write(to: realSub.appendingPathComponent("libsub.dylib"))
+        try fm.createSymbolicLink(
+            at: symSegBundle.appendingPathComponent("Contents/MacOS/sub"),
+            withDestinationURL: realSub
+        )
+        let symManifest = FXPluginManifest(
+            pluginId: "org.example.sym-seg",
+            displayName: "Symlink Segment",
+            version: "1.0.0",
+            vendor: "Garnet Tests",
+            library: "Contents/MacOS/sub/libsub.dylib",
+            sha256: dylibSha,
+            interfaces: ["garnet.framegen.v1"],
+            capabilities: []
+        )
+        try enc.encode(symManifest).write(to: symSegBundle.appendingPathComponent("Contents/manifest.json"))
+        var symSegThrew = false
+        do { _ = try FXPluginManager.staticPrecheck(at: symSegBundle, runner: mockRunner) } catch FXPluginError.symlinkRefused(_) { symSegThrew = true }
+        check("Static precheck rejects symlink in intermediate manifest.library directory", symSegThrew)
 
         // 7. List & remove installed plugins
         let listed = FXPluginManager.listInstalledPlugins(pluginsDir: pluginsDir, runner: mockRunner)

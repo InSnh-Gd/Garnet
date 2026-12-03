@@ -24,6 +24,8 @@ typedef struct {
     void *clock_ctx;
     uint32_t recover_stable_frames_override; /* 0 = use default */
     const struct garnet_afmf_ml_backend *ml_backend;
+    const char *fx_config_path;
+    const char *plugins_dir;
 } garnet_afmf_runtime_overrides_t;
 
 void garnet_afmf_set_runtime_overrides(const garnet_afmf_runtime_overrides_t *overrides);

@@ -62,25 +62,14 @@ extension GarnetAppModel {
         fxActionMessage = ""
         let cliURL = Self.locateBundledCLI()
         Task { [weak self] in
-            let outcome: Result<(FXInstalledPlugin, FXPluginProbeResult?), Error> = await Task.detached {
+            let outcome: Result<FXInstalledPlugin, Error> = await Task.detached {
                 do {
-                    let inspection = try FXPluginManager.staticPrecheck(at: sourceURL)
-                    if inspection.hasQuarantine {
-                        return .failure(FXPluginError.quarantineConfirmationRequired(inspection))
-                    }
-                    var probe: FXPluginProbeResult?
-                    if let cli = cliURL {
-                        probe = FXPluginManager.probeSubprocess(at: sourceURL, cliExecutable: cli)
-                        if let p = probe, !p.ok {
-                            return .failure(FXPluginError.probeFailed(p.error ?? "probe rejected plugin"))
-                        }
-                    }
                     let installed = try FXPluginManager.installPlugin(
                         from: sourceURL,
                         trustQuarantine: false,
-                        probeResult: probe
+                        cliExecutable: cliURL
                     )
-                    return .success((installed, probe))
+                    return .success(installed)
                 } catch {
                     return .failure(error)
                 }
@@ -89,8 +78,8 @@ extension GarnetAppModel {
             guard let self else { return }
             self.isBusy = false
             switch outcome {
-            case .success(let (installed, probe)):
-                if let p = probe {
+            case .success(let installed):
+                if let p = installed.probe {
                     self.fxProbeResults[installed.manifest.pluginId] = p
                 }
                 self.installedFXPlugins = FXPluginManager.listInstalledPlugins()
@@ -117,21 +106,14 @@ extension GarnetAppModel {
         let cliURL = Self.locateBundledCLI()
 
         Task { [weak self] in
-            let outcome: Result<(FXInstalledPlugin, FXPluginProbeResult?), Error> = await Task.detached {
+            let outcome: Result<FXInstalledPlugin, Error> = await Task.detached {
                 do {
                     let installed = try FXPluginManager.installPlugin(
                         from: sourceURL,
                         trustQuarantine: true,
-                        probeResult: nil
+                        cliExecutable: cliURL
                     )
-                    var probe: FXPluginProbeResult?
-                    if let cli = cliURL {
-                        probe = FXPluginManager.probeSubprocess(
-                            at: URL(fileURLWithPath: installed.bundlePath),
-                            cliExecutable: cli
-                        )
-                    }
-                    return .success((installed, probe))
+                    return .success(installed)
                 } catch {
                     return .failure(error)
                 }
@@ -140,8 +122,8 @@ extension GarnetAppModel {
             guard let self else { return }
             self.isBusy = false
             switch outcome {
-            case .success(let (installed, probe)):
-                if let p = probe {
+            case .success(let installed):
+                if let p = installed.probe {
                     self.fxProbeResults[installed.manifest.pluginId] = p
                 }
                 self.installedFXPlugins = FXPluginManager.listInstalledPlugins()

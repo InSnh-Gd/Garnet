@@ -97,20 +97,13 @@ extension GarnetCLI {
         let sourceURL = URL(fileURLWithPath: path)
         let dir = parsed.options["--plugins-dir"].map { URL(fileURLWithPath: $0, isDirectory: true) }
         let trustQ = parsed.flags.contains("--trust-quarantine")
-
-        let selfCLI = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
-        let probe: FXPluginProbeResult?
-        if FileManager.default.isExecutableFile(atPath: selfCLI.path) && !FXPluginManager.hasQuarantineAttribute(at: sourceURL) {
-            probe = FXPluginManager.probeSubprocess(at: sourceURL, cliExecutable: selfCLI)
-        } else {
-            probe = nil
-        }
+        let selfCLI = FXPluginManager.resolveCurrentCLIExecutable()
 
         let installed = try FXPluginManager.installPlugin(
             from: sourceURL,
             pluginsDir: dir,
             trustQuarantine: trustQ,
-            probeResult: probe
+            cliExecutable: selfCLI
         )
         if parsed.flags.contains("--json") {
             try emitJSON(installed)

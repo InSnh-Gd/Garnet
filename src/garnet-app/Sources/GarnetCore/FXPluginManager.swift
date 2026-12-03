@@ -6,6 +6,9 @@ import Darwin
 #elseif canImport(Glibc)
 import Glibc
 #endif
+#if canImport(MachO)
+import MachO
+#endif
 #if canImport(Security)
 import Security
 #endif
@@ -375,33 +378,16 @@ public enum FXPluginError: Error, CustomStringConvertible, Equatable, Sendable {
     }
 }
 
-// MARK: - C ABI Mirror Structs for Isolated Subprocess Probe
+// MARK: - LP64 C ABI Constants for Isolated Subprocess Probe
 
-private struct CGarnetPluginDescriptorV1 {
-    var struct_size: UInt32
-    var abi_version: UInt32
-    var plugin_id: UnsafePointer<CChar>?
-    var display_name: UnsafePointer<CChar>?
-    var version_string: UnsafePointer<CChar>?
-    var vendor: UnsafePointer<CChar>?
-    var interface_count: UInt32
-    var reserved_u32: UInt32
-    var interface_ids: UnsafePointer<UnsafePointer<CChar>?>?
+private enum GarnetPluginABILayout {
+    static let entrySize = 24
+    static let descriptorSize = 56
+    static let framegenHeaderSize = 24
 }
 
-private struct CGarnetPluginEntryV1 {
-    var struct_size: UInt32
-    var abi_version: UInt32
-    var describe: (@convention(c) (UnsafeMutablePointer<CGarnetPluginDescriptorV1>?) -> Int32)?
-    var query_interface: (@convention(c) (UnsafePointer<CChar>?, UInt32, UInt32) -> UnsafeRawPointer?)?
-}
-
-private struct CGarnetFramegenV1Header {
-    var struct_size: UInt32
-    var abi_version: UInt32
-    var capabilities: UInt32
-    var reserved_u32: UInt32
-    var required_host_features: UInt64
+private final class FXPipeDataBox: @unchecked Sendable {
+    var data = Data()
 }
 
 // MARK: - FX Plugin Manager
@@ -811,10 +797,23 @@ public enum FXPluginManager {
             throw FXPluginError.invalidManifest("manifest.json sha256 must be 64 hex characters")
         }
 
-        let libURL = sourceURL.appendingPathComponent(manifest.library)
-        if isSymlink(libURL) || isSymlink(libURL.deletingLastPathComponent()) {
-            throw FXPluginError.symlinkRefused(libURL.path)
+        // Walk every path segment of manifest.library to reject symlinks anywhere in the chain.
+        var curURL = sourceURL
+        let libSegments = manifest.library.split(separator: "/")
+        guard !libSegments.isEmpty else {
+            throw FXPluginError.invalidManifest("Empty library path")
         }
+        for seg in libSegments {
+            let s = String(seg)
+            if s.isEmpty || s == "." || s == ".." {
+                throw FXPluginError.invalidManifest("Unsafe library path segment '\(s)'")
+            }
+            curURL = curURL.appendingPathComponent(s)
+            if isSymlink(curURL) {
+                throw FXPluginError.symlinkRefused(curURL.path)
+            }
+        }
+        let libURL = curURL
         guard fm.fileExists(atPath: libURL.path) else {
             throw FXPluginError.invalidBundle("Declared library missing: \(manifest.library)")
         }
@@ -942,7 +941,10 @@ public enum FXPluginManager {
             )
         }
 
-        typealias GetEntryFn = @convention(c) () -> UnsafePointer<CGarnetPluginEntryV1>?
+        typealias GetEntryFn = @convention(c) () -> UnsafeRawPointer?
+        typealias DescribeFn = @convention(c) (UnsafeMutableRawPointer?) -> Int32
+        typealias QueryInterfaceFn = @convention(c) (UnsafePointer<CChar>?, UInt32, UInt32) -> UnsafeRawPointer?
+
         let getEntry = unsafeBitCast(rawSym, to: GetEntryFn.self)
         guard let entryPtr = getEntry() else {
             return FXPluginProbeResult(
@@ -953,46 +955,56 @@ public enum FXPluginManager {
                 error: "garnet_plugin_get_entry_v1 returned NULL"
             )
         }
-        let entry = entryPtr.pointee
-        guard entry.abi_version == 1, let describeFn = entry.describe, let queryFn = entry.query_interface else {
+        let entrySize = entryPtr.loadUnaligned(fromByteOffset: 0, as: UInt32.self)
+        let entryABI = entryPtr.loadUnaligned(fromByteOffset: 4, as: UInt32.self)
+        let describeRaw = entryPtr.loadUnaligned(fromByteOffset: 8, as: UnsafeRawPointer?.self)
+        let queryRaw = entryPtr.loadUnaligned(fromByteOffset: 16, as: UnsafeRawPointer?.self)
+        guard entrySize >= UInt32(GarnetPluginABILayout.entrySize),
+              entryABI == 1,
+              let describeSym = describeRaw,
+              let querySym = queryRaw else {
             return FXPluginProbeResult(
                 ok: false, pluginId: "", displayName: sourceURL.lastPathComponent,
-                version: "", vendor: "", abiVersion: Int(entry.abi_version), interfaces: [], capabilities: [],
+                version: "", vendor: "", abiVersion: Int(entryABI), interfaces: [], capabilities: [],
                 requiredHostFeatures: 0, sha256: inspection.sha256, hasQuarantine: false,
                 compatibilityBadge: inspection.signature.compatibilityBadge,
                 error: "Invalid garnet_plugin_entry_v1 table"
             )
         }
 
-        var desc = CGarnetPluginDescriptorV1(
-            struct_size: UInt32(MemoryLayout<CGarnetPluginDescriptorV1>.size),
-            abi_version: 0,
-            plugin_id: nil,
-            display_name: nil,
-            version_string: nil,
-            vendor: nil,
-            interface_count: 0,
-            reserved_u32: 0,
-            interface_ids: nil
-        )
-        guard describeFn(&desc) == 0, let pidPtr = desc.plugin_id else {
+        let describeFn = unsafeBitCast(describeSym, to: DescribeFn.self)
+        let queryFn = unsafeBitCast(querySym, to: QueryInterfaceFn.self)
+
+        let descBuf = UnsafeMutableRawPointer.allocate(byteCount: GarnetPluginABILayout.descriptorSize, alignment: 8)
+        defer { descBuf.deallocate() }
+        descBuf.initializeMemory(as: UInt8.self, repeating: 0, count: GarnetPluginABILayout.descriptorSize)
+        descBuf.storeBytes(of: UInt32(GarnetPluginABILayout.descriptorSize), toByteOffset: 0, as: UInt32.self)
+
+        guard describeFn(descBuf) == 0,
+              let pidPtr = descBuf.loadUnaligned(fromByteOffset: 8, as: UnsafePointer<CChar>?.self) else {
             return FXPluginProbeResult(
                 ok: false, pluginId: "", displayName: sourceURL.lastPathComponent,
-                version: "", vendor: "", abiVersion: Int(entry.abi_version), interfaces: [], capabilities: [],
+                version: "", vendor: "", abiVersion: Int(entryABI), interfaces: [], capabilities: [],
                 requiredHostFeatures: 0, sha256: inspection.sha256, hasQuarantine: false,
                 compatibilityBadge: inspection.signature.compatibilityBadge,
                 error: "Plugin describe() failed"
             )
         }
 
+        let descABI = descBuf.loadUnaligned(fromByteOffset: 4, as: UInt32.self)
         let pluginId = String(cString: pidPtr)
-        let displayName = desc.display_name.map { String(cString: $0) } ?? pluginId
-        let version = desc.version_string.map { String(cString: $0) } ?? "0.0.0"
-        let vendor = desc.vendor.map { String(cString: $0) } ?? "Unknown"
+        let displayName = descBuf.loadUnaligned(fromByteOffset: 16, as: UnsafePointer<CChar>?.self)
+            .map { String(cString: $0) } ?? pluginId
+        let version = descBuf.loadUnaligned(fromByteOffset: 24, as: UnsafePointer<CChar>?.self)
+            .map { String(cString: $0) } ?? "0.0.0"
+        let vendor = descBuf.loadUnaligned(fromByteOffset: 32, as: UnsafePointer<CChar>?.self)
+            .map { String(cString: $0) } ?? "Unknown"
+        let ifaceCount = descBuf.loadUnaligned(fromByteOffset: 40, as: UInt32.self)
         var interfaces: [String] = []
-        if let ids = desc.interface_ids {
-            for i in 0..<Int(min(desc.interface_count, 16)) {
-                if let ptr = ids[i] {
+        if let idsRaw = descBuf.loadUnaligned(fromByteOffset: 48, as: UnsafeRawPointer?.self) {
+            let ptrStride = MemoryLayout<UnsafeRawPointer?>.stride
+            for i in 0..<Int(min(ifaceCount, 16)) {
+                if let ptr = idsRaw.loadUnaligned(fromByteOffset: i * ptrStride, as: UnsafePointer<CChar>?.self) {
                     interfaces.append(String(cString: ptr))
                 }
             }
@@ -1003,10 +1015,12 @@ public enum FXPluginManager {
         let fgIface = "garnet.framegen.v1"
         fgIface.withCString { cstr in
             if let vtRaw = queryFn(cstr, 1, 1) {
-                let hdr = vtRaw.assumingMemoryBound(to: CGarnetFramegenV1Header.self).pointee
-                if hdr.abi_version == 1 {
-                    caps = capabilityNames(from: hdr.capabilities)
-                    reqFeats = hdr.required_host_features
+                let vtSize = vtRaw.loadUnaligned(fromByteOffset: 0, as: UInt32.self)
+                let vtABI = vtRaw.loadUnaligned(fromByteOffset: 4, as: UInt32.self)
+                if vtSize >= UInt32(GarnetPluginABILayout.framegenHeaderSize) && vtABI == 1 {
+                    let capBits = vtRaw.loadUnaligned(fromByteOffset: 8, as: UInt32.self)
+                    caps = capabilityNames(from: capBits)
+                    reqFeats = vtRaw.loadUnaligned(fromByteOffset: 16, as: UInt64.self)
                 }
             }
         }
@@ -1014,7 +1028,7 @@ public enum FXPluginManager {
         if let manifest = inspection.manifest, manifest.pluginId != pluginId {
             return FXPluginProbeResult(
                 ok: false, pluginId: pluginId, displayName: displayName,
-                version: version, vendor: vendor, abiVersion: Int(desc.abi_version),
+                version: version, vendor: vendor, abiVersion: Int(descABI),
                 interfaces: interfaces, capabilities: caps, requiredHostFeatures: reqFeats,
                 sha256: inspection.sha256, hasQuarantine: false,
                 compatibilityBadge: inspection.signature.compatibilityBadge,
@@ -1028,7 +1042,7 @@ public enum FXPluginManager {
             displayName: displayName,
             version: version,
             vendor: vendor,
-            abiVersion: Int(desc.abi_version),
+            abiVersion: Int(descABI),
             interfaces: interfaces,
             capabilities: caps,
             requiredHostFeatures: reqFeats,
@@ -1046,6 +1060,42 @@ public enum FXPluginManager {
             error: "dlopen unavailable on this platform"
         )
         #endif
+    }
+
+    /// Resolves the absolute executable URL of the currently running CLI process,
+    /// even when invoked via `$PATH`.
+    public static func resolveCurrentCLIExecutable() -> URL? {
+        #if canImport(MachO)
+        var size: UInt32 = 0
+        _ = _NSGetExecutablePath(nil, &size)
+        if size > 0 {
+            var buf = [CChar](repeating: 0, count: Int(size))
+            if _NSGetExecutablePath(&buf, &size) == 0 {
+                let raw = URL(fileURLWithPath: String(cString: buf)).standardizedFileURL.resolvingSymlinksInPath()
+                if FileManager.default.isExecutableFile(atPath: raw.path) {
+                    return raw
+                }
+            }
+        }
+        #elseif canImport(Glibc)
+        if let resolved = try? FileManager.default.destinationOfSymbolicLink(atPath: "/proc/self/exe") {
+            let u = URL(fileURLWithPath: resolved).standardizedFileURL
+            if FileManager.default.isExecutableFile(atPath: u.path) {
+                return u
+            }
+        }
+        #endif
+        if let exe = Bundle.main.executableURL?.standardizedFileURL.resolvingSymlinksInPath(),
+           FileManager.default.isExecutableFile(atPath: exe.path) {
+            return exe
+        }
+        if let arg0 = CommandLine.arguments.first, !arg0.isEmpty {
+            let candidate = URL(fileURLWithPath: arg0).standardizedFileURL.resolvingSymlinksInPath()
+            if FileManager.default.isExecutableFile(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        return nil
     }
 
     /// Runs `garnetctl plugin probe --json` in a timeout-bounded isolated child process
@@ -1088,9 +1138,31 @@ public enum FXPluginManager {
             )
         }
 
+        // Drain stdout and stderr concurrently before waiting so >64 KiB output cannot deadlock.
+        let outBox = FXPipeDataBox()
+        let errBox = FXPipeDataBox()
+        let ioGroup = DispatchGroup()
+        ioGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            ioGroup.leave()
+        }
+        ioGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            ioGroup.leave()
+        }
+
         let waitRes = done.wait(timeout: .now() + timeoutSeconds)
         if waitRes == .timedOut {
             proc.terminate()
+            if done.wait(timeout: .now() + 0.5) == .timedOut && proc.isRunning {
+                #if canImport(Darwin) || canImport(Glibc)
+                _ = kill(proc.processIdentifier, SIGKILL)
+                _ = done.wait(timeout: .now() + 0.5)
+                #endif
+            }
+            _ = ioGroup.wait(timeout: .now() + 0.5)
             return FXPluginProbeResult(
                 ok: false, pluginId: "", displayName: sourceURL.lastPathComponent,
                 version: "", vendor: "", abiVersion: 0, interfaces: [], capabilities: [],
@@ -1100,11 +1172,11 @@ public enum FXPluginManager {
             )
         }
 
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        if let decoded = try? JSONDecoder().decode(FXPluginProbeResult.self, from: outData) {
+        _ = ioGroup.wait(timeout: .now() + 1.0)
+        if let decoded = try? JSONDecoder().decode(FXPluginProbeResult.self, from: outBox.data) {
             return decoded
         }
-        let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let errStr = String(decoding: errBox.data, as: UTF8.self)
         return FXPluginProbeResult(
             ok: false, pluginId: "", displayName: sourceURL.lastPathComponent,
             version: "", vendor: "", abiVersion: 0, interfaces: [], capabilities: [],
@@ -1121,6 +1193,8 @@ public enum FXPluginManager {
         pluginsDir: URL? = nil,
         trustQuarantine: Bool = false,
         probeResult: FXPluginProbeResult? = nil,
+        cliExecutable: URL? = nil,
+        probeHandler: ((URL) -> FXPluginProbeResult)? = nil,
         runner: CommandRunning = ProcessCommandRunner()
     ) throws -> FXInstalledPlugin {
         let inspection = try staticPrecheck(at: sourceURL, runner: runner)
@@ -1135,24 +1209,66 @@ public enum FXPluginManager {
         let fm = FileManager.default
         try fm.createDirectory(at: destRoot, withIntermediateDirectories: true)
 
+        // Stage first -> optionally clear quarantine on staged copy -> probe staged copy ->
+        // build manifest/Info.plist from verified probe output -> atomically commit into Plugins/.
+        let stageRoot = destRoot.appendingPathComponent(".stage-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: stageRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: stageRoot) }
+
+        let stagedSource: URL
+        if inspection.isBareDylib {
+            stagedSource = stageRoot.appendingPathComponent(sourceURL.lastPathComponent)
+            try fm.copyItem(at: sourceURL, to: stagedSource)
+        } else {
+            stagedSource = stageRoot.appendingPathComponent("bundle.garnetfx", isDirectory: true)
+            try fm.copyItem(at: sourceURL, to: stagedSource)
+        }
+
+        if trustQuarantine {
+            try removeQuarantineAttributeRecursively(at: stagedSource)
+        }
+
+        let effectiveProbe: FXPluginProbeResult?
+        if let probeHandler {
+            effectiveProbe = probeHandler(stagedSource)
+        } else if let cliExecutable {
+            effectiveProbe = probeSubprocess(at: stagedSource, cliExecutable: cliExecutable)
+        } else {
+            effectiveProbe = probeResult
+        }
+
+        if let p = effectiveProbe, !p.ok {
+            throw FXPluginError.probeFailed(p.error ?? "probe rejected plugin")
+        }
+
         let manifest: FXPluginManifest
         if let existing = inspection.manifest {
+            if let p = effectiveProbe, !p.pluginId.isEmpty && p.pluginId != existing.pluginId {
+                throw FXPluginError.probeFailed(
+                    "manifest plugin_id '\(existing.pluginId)' does not match describe() '\(p.pluginId)'"
+                )
+            }
             manifest = existing
         } else {
-            // Auto-wrap bare .dylib into a standard <plugin_id>.garnetfx bundle.
             let libName = sourceURL.lastPathComponent
-            let pid = (probeResult?.ok == true && isValidPluginID(probeResult!.pluginId))
-                ? probeResult!.pluginId
-                : sanitizePluginID(fromFilename: libName)
-            let displayName = (probeResult?.ok == true && !probeResult!.displayName.isEmpty)
-                ? probeResult!.displayName
+            let pid: String
+            if let p = effectiveProbe, !p.pluginId.isEmpty {
+                guard isValidPluginID(p.pluginId) else {
+                    throw FXPluginError.invalidPluginId(p.pluginId)
+                }
+                pid = p.pluginId
+            } else {
+                pid = sanitizePluginID(fromFilename: libName)
+            }
+            let displayName = (effectiveProbe?.displayName.isEmpty == false)
+                ? effectiveProbe!.displayName
                 : sourceURL.deletingPathExtension().lastPathComponent
-            let version = (probeResult?.ok == true && !probeResult!.version.isEmpty) ? probeResult!.version : "1.0.0"
-            let vendor = (probeResult?.ok == true && !probeResult!.vendor.isEmpty) ? probeResult!.vendor : "Local Import"
-            let interfaces = (probeResult?.ok == true && !probeResult!.interfaces.isEmpty)
-                ? probeResult!.interfaces
+            let version = (effectiveProbe?.version.isEmpty == false) ? effectiveProbe!.version : "1.0.0"
+            let vendor = (effectiveProbe?.vendor.isEmpty == false) ? effectiveProbe!.vendor : "Local Import"
+            let interfaces = (effectiveProbe?.interfaces.isEmpty == false)
+                ? effectiveProbe!.interfaces
                 : ["garnet.framegen.v1"]
-            let caps = (probeResult?.ok == true) ? probeResult!.capabilities : []
+            let caps = effectiveProbe?.capabilities ?? []
             manifest = FXPluginManifest(
                 schemaVersion: 1,
                 abiVersion: 1,
@@ -1171,49 +1287,42 @@ public enum FXPluginManager {
             throw FXPluginError.invalidPluginId(manifest.pluginId)
         }
 
-        let stageDir = destRoot.appendingPathComponent(".stage-\(UUID().uuidString).garnetfx", isDirectory: true)
-        defer { try? fm.removeItem(at: stageDir) }
-
+        let stageBundle: URL
         if inspection.isBareDylib {
-            let macOSDir = stageDir.appendingPathComponent("Contents/MacOS", isDirectory: true)
-            let resDir = stageDir.appendingPathComponent("Contents/Resources", isDirectory: true)
+            stageBundle = stageRoot.appendingPathComponent("\(manifest.pluginId).garnetfx", isDirectory: true)
+            let macOSDir = stageBundle.appendingPathComponent("Contents/MacOS", isDirectory: true)
+            let resDir = stageBundle.appendingPathComponent("Contents/Resources", isDirectory: true)
             try fm.createDirectory(at: macOSDir, withIntermediateDirectories: true)
             try fm.createDirectory(at: resDir, withIntermediateDirectories: true)
             let destLib = macOSDir.appendingPathComponent(sourceURL.lastPathComponent)
-            try fm.copyItem(at: sourceURL, to: destLib)
+            try fm.moveItem(at: stagedSource, to: destLib)
 
-            let infoPlist = """
-            <?xml version="1.0" encoding="UTF-8"?>
-            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-            <plist version="1.0"><dict>
-            <key>CFBundleIdentifier</key><string>\(manifest.pluginId)</string>
-            <key>CFBundleName</key><string>\(manifest.displayName)</string>
-            <key>CFBundleShortVersionString</key><string>\(manifest.version)</string>
-            <key>CFBundlePackageType</key><string>BNDL</string>
-            <key>CFBundleExecutable</key><string>\(sourceURL.lastPathComponent)</string>
-            </dict></plist>
-            """
-            try infoPlist.write(
-                to: stageDir.appendingPathComponent("Contents/Info.plist"),
-                atomically: true,
-                encoding: .utf8
+            let plistDict: [String: Any] = [
+                "CFBundleIdentifier": manifest.pluginId,
+                "CFBundleName": manifest.displayName,
+                "CFBundleShortVersionString": manifest.version,
+                "CFBundlePackageType": "BNDL",
+                "CFBundleExecutable": sourceURL.lastPathComponent
+            ]
+            let plistData = try PropertyListSerialization.data(
+                fromPropertyList: plistDict,
+                format: .xml,
+                options: 0
             )
+            try plistData.write(to: stageBundle.appendingPathComponent("Contents/Info.plist"), options: .atomic)
+
             let enc = JSONEncoder()
             enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-            try enc.encode(manifest).write(to: stageDir.appendingPathComponent("Contents/manifest.json"))
+            try enc.encode(manifest).write(to: stageBundle.appendingPathComponent("Contents/manifest.json"))
         } else {
-            try fm.copyItem(at: sourceURL, to: stageDir)
-        }
-
-        if trustQuarantine {
-            try removeQuarantineAttributeRecursively(at: stageDir)
+            stageBundle = stagedSource
         }
 
         let finalBundle = destRoot.appendingPathComponent("\(manifest.pluginId).garnetfx", isDirectory: true)
         if fm.fileExists(atPath: finalBundle.path) {
             try fm.removeItem(at: finalBundle)
         }
-        try fm.moveItem(at: stageDir, to: finalBundle)
+        try fm.moveItem(at: stageBundle, to: finalBundle)
 
         let installedLib = finalBundle.appendingPathComponent(manifest.library)
         let installedSha = try sha256Hex(of: installedLib)
@@ -1227,7 +1336,7 @@ public enum FXPluginManager {
             sha256Verified: installedSha == manifest.sha256.lowercased(),
             hasQuarantine: installedQuarantine,
             signature: installedSig,
-            probe: probeResult
+            probe: effectiveProbe
         )
     }
 

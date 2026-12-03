@@ -621,8 +621,15 @@ garnet_plugin_load_status_t garnet_plugin_fg_load(
     return GARNET_PLUGIN_LOAD_OK;
 }
 
+#if GARNET_PLUGIN_HOST_HAS_VULKAN
+static void garnet_plugin_afmf_detach_borrowed(void *dl_handle);
+#endif
+
 void garnet_plugin_fg_unload(garnet_loaded_fg_plugin_t *loaded) {
     if (!loaded) return;
+#if GARNET_PLUGIN_HOST_HAS_VULKAN
+    if (loaded->dl_handle) garnet_plugin_afmf_detach_borrowed(loaded->dl_handle);
+#endif
     if (loaded->dl_handle) dlclose(loaded->dl_handle);
     memset(loaded, 0, sizeof(*loaded));
 }
@@ -633,8 +640,15 @@ void garnet_plugin_fg_unload(garnet_loaded_fg_plugin_t *loaded) {
 
 #if GARNET_PLUGIN_HOST_HAS_VULKAN
 
+struct garnet_afmf_plugin_slot {
+    _Atomic uint32_t refs;
+    bool owns_dl_handle;
+    garnet_loaded_fg_plugin_t loaded;
+};
+
 static const garnet_loaded_fg_plugin_t *g_active_metalfx_plugin = NULL;
-static const garnet_loaded_fg_plugin_t *g_active_afmf_plugin = NULL;
+static pthread_mutex_t g_afmf_slot_mu = PTHREAD_MUTEX_INITIALIZER;
+static garnet_afmf_plugin_slot_t *g_active_afmf_slot = NULL;
 
 typedef struct {
     const garnet_framegen_v1_t *vtable;
@@ -642,8 +656,35 @@ typedef struct {
     float interp_t;
     uint32_t multiplier;
     bool owns_mutex;
+    garnet_afmf_plugin_slot_t *afmf_slot;
     garnet_fg_submission_v1_t pending_sub;
 } garnet_fg_adapter_inst_t;
+
+static void garnet_plugin_afmf_slot_ref(garnet_afmf_plugin_slot_t *slot) {
+    if (slot) atomic_fetch_add_explicit(&slot->refs, 1u, memory_order_relaxed);
+}
+
+static void garnet_plugin_afmf_slot_unref(garnet_afmf_plugin_slot_t *slot) {
+    if (!slot) return;
+    if (atomic_fetch_sub_explicit(&slot->refs, 1u, memory_order_acq_rel) == 1u) {
+        if (slot->owns_dl_handle) {
+            garnet_plugin_fg_unload(&slot->loaded);
+        }
+        free(slot);
+    }
+}
+
+static void garnet_plugin_afmf_detach_borrowed(void *dl_handle) {
+    garnet_afmf_plugin_slot_t *detach = NULL;
+    pthread_mutex_lock(&g_afmf_slot_mu);
+    if (g_active_afmf_slot && !g_active_afmf_slot->owns_dl_handle &&
+        g_active_afmf_slot->loaded.dl_handle == dl_handle) {
+        detach = g_active_afmf_slot;
+        g_active_afmf_slot = NULL;
+    }
+    pthread_mutex_unlock(&g_afmf_slot_mu);
+    garnet_plugin_afmf_slot_unref(detach);
+}
 
 static inline garnet_fg_image_v1_t fg_img_from_fx(const garnet_fx_image_t *src) {
     garnet_fg_image_v1_t dst;
@@ -858,10 +899,22 @@ static void *afmf_adapter_create(
     uint32_t width, uint32_t height,
     VkFormat color_format, uint32_t multiplier
 ) {
-    const garnet_loaded_fg_plugin_t *loaded = g_active_afmf_plugin;
-    if (!loaded || !loaded->vtable || !host || width == 0u || height == 0u) return NULL;
-    if (!garnet_fg_owner_acquire(GARNET_FG_OWNER_AFMF)) return NULL;
+    if (!host || width == 0u || height == 0u) return NULL;
+    pthread_mutex_lock(&g_afmf_slot_mu);
+    garnet_afmf_plugin_slot_t *slot = g_active_afmf_slot;
+    if (slot) garnet_plugin_afmf_slot_ref(slot);
+    pthread_mutex_unlock(&g_afmf_slot_mu);
 
+    if (!slot || !slot->loaded.vtable) {
+        garnet_plugin_afmf_slot_unref(slot);
+        return NULL;
+    }
+    if (!garnet_fg_owner_acquire(GARNET_FG_OWNER_AFMF)) {
+        garnet_plugin_afmf_slot_unref(slot);
+        return NULL;
+    }
+
+    const garnet_loaded_fg_plugin_t *loaded = &slot->loaded;
     garnet_vk_device_borrow_v1_t vk_borrow;
     fill_vk_borrow_from_fx_host(host, &vk_borrow);
     garnet_fg_host_v1_t fg_host = {
@@ -888,6 +941,7 @@ static void *afmf_adapter_create(
     void *plug_inst = loaded->vtable->create(&fg_host, &desc);
     if (!plug_inst) {
         garnet_fg_owner_release(GARNET_FG_OWNER_AFMF);
+        garnet_plugin_afmf_slot_unref(slot);
         return NULL;
     }
 
@@ -895,6 +949,7 @@ static void *afmf_adapter_create(
     if (!inst) {
         loaded->vtable->destroy(plug_inst);
         garnet_fg_owner_release(GARNET_FG_OWNER_AFMF);
+        garnet_plugin_afmf_slot_unref(slot);
         return NULL;
     }
     inst->vtable = loaded->vtable;
@@ -902,6 +957,7 @@ static void *afmf_adapter_create(
     inst->interp_t = 0.5f;
     inst->multiplier = (multiplier >= 2u && multiplier <= 4u) ? multiplier : 2u;
     inst->owns_mutex = true;
+    inst->afmf_slot = slot;
     return inst;
 }
 
@@ -962,6 +1018,7 @@ static void afmf_adapter_destroy(void *ctx) {
         inst->vtable->destroy(inst->plugin_instance);
     if (inst->owns_mutex)
         garnet_fg_owner_release(GARNET_FG_OWNER_AFMF);
+    garnet_plugin_afmf_slot_unref(inst->afmf_slot);
     free(inst);
 }
 
@@ -971,11 +1028,89 @@ bool garnet_plugin_fg_init_afmf_backend(
 ) {
     if (!loaded || !loaded->vtable || !out_backend) return false;
     if (!(loaded->vtable->capabilities & GARNET_FG_CAP_COLOR_ONLY)) return false;
-    g_active_afmf_plugin = loaded;
+    garnet_afmf_plugin_slot_t *slot = (garnet_afmf_plugin_slot_t *)calloc(1u, sizeof(*slot));
+    if (!slot) return false;
+    atomic_init(&slot->refs, 1u);
+    slot->owns_dl_handle = false;
+    slot->loaded = *loaded;
+
+    pthread_mutex_lock(&g_afmf_slot_mu);
+    garnet_afmf_plugin_slot_t *old = g_active_afmf_slot;
+    g_active_afmf_slot = slot;
+    pthread_mutex_unlock(&g_afmf_slot_mu);
+    garnet_plugin_afmf_slot_unref(old);
+
     out_backend->create   = afmf_adapter_create;
     out_backend->destroy  = afmf_adapter_destroy;
     out_backend->dispatch = afmf_adapter_dispatch;
     return true;
+}
+
+garnet_plugin_load_status_t garnet_plugin_afmf_acquire_backend(
+    const char *plugin_id,
+    const garnet_plugin_load_opts_t *opts,
+    garnet_afmf_ml_backend_t *out_backend,
+    garnet_afmf_plugin_slot_t **out_slot
+) {
+    if (!plugin_id || !opts || !out_backend || !out_slot)
+        return GARNET_PLUGIN_LOAD_ERR_INVALID_ARG;
+    *out_slot = NULL;
+
+    /* Fast path: reuse already-loaded active slot for the same plugin_id across swapchain resizes. */
+    pthread_mutex_lock(&g_afmf_slot_mu);
+    if (g_active_afmf_slot && g_active_afmf_slot->owns_dl_handle &&
+        strcmp(g_active_afmf_slot->loaded.plugin_id, plugin_id) == 0 &&
+        g_active_afmf_slot->loaded.vtable &&
+        (g_active_afmf_slot->loaded.vtable->required_host_features & ~opts->host_features) == 0ull &&
+        (g_active_afmf_slot->loaded.vtable->capabilities & opts->required_capabilities) == opts->required_capabilities) {
+        garnet_afmf_plugin_slot_t *reuse = g_active_afmf_slot;
+        garnet_plugin_afmf_slot_ref(reuse);
+        pthread_mutex_unlock(&g_afmf_slot_mu);
+        out_backend->create   = afmf_adapter_create;
+        out_backend->destroy  = afmf_adapter_destroy;
+        out_backend->dispatch = afmf_adapter_dispatch;
+        *out_slot = reuse;
+        return GARNET_PLUGIN_LOAD_OK;
+    }
+    pthread_mutex_unlock(&g_afmf_slot_mu);
+
+    garnet_afmf_plugin_slot_t *slot = (garnet_afmf_plugin_slot_t *)calloc(1u, sizeof(*slot));
+    if (!slot) return GARNET_PLUGIN_LOAD_ERR_INVALID_ARG;
+    garnet_plugin_load_status_t st = garnet_plugin_fg_load(plugin_id, opts, &slot->loaded);
+    if (st != GARNET_PLUGIN_LOAD_OK) {
+        free(slot);
+        return st;
+    }
+    /* One ref for g_active_afmf_slot, one ref returned to the caller (*out_slot). */
+    atomic_init(&slot->refs, 2u);
+    slot->owns_dl_handle = true;
+
+    pthread_mutex_lock(&g_afmf_slot_mu);
+    garnet_afmf_plugin_slot_t *old = g_active_afmf_slot;
+    g_active_afmf_slot = slot;
+    pthread_mutex_unlock(&g_afmf_slot_mu);
+    garnet_plugin_afmf_slot_unref(old);
+
+    out_backend->create   = afmf_adapter_create;
+    out_backend->destroy  = afmf_adapter_destroy;
+    out_backend->dispatch = afmf_adapter_dispatch;
+    *out_slot = slot;
+    return GARNET_PLUGIN_LOAD_OK;
+}
+
+void garnet_plugin_afmf_release_slot(garnet_afmf_plugin_slot_t *slot) {
+    if (!slot) return;
+    pthread_mutex_lock(&g_afmf_slot_mu);
+    /* Drop global cache ref if this was the last external holder (refs == 2: global + caller). */
+    bool detach_global = false;
+    if (g_active_afmf_slot == slot &&
+        atomic_load_explicit(&slot->refs, memory_order_acquire) == 2u) {
+        g_active_afmf_slot = NULL;
+        detach_global = true;
+    }
+    pthread_mutex_unlock(&g_afmf_slot_mu);
+    if (detach_global) garnet_plugin_afmf_slot_unref(slot);
+    garnet_plugin_afmf_slot_unref(slot);
 }
 
 #endif /* GARNET_PLUGIN_HOST_HAS_VULKAN */

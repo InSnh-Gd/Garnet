@@ -493,6 +493,28 @@ static void test_plugin_host_and_e2e(const char *plugins_dir, const char *tmp_ro
     assert(conf.confidence == 1.0f);
     afmf_be.destroy(afmf_inst);
     assert(garnet_fg_owner_current() == GARNET_FG_OWNER_NONE);
+
+    /* Multi-swapchain resize lifecycle via refcounted garnet_plugin_afmf_acquire_backend */
+    garnet_afmf_ml_backend_t sc1_be = {0}, sc2_be = {0};
+    garnet_afmf_plugin_slot_t *sc1_slot = NULL, *sc2_slot = NULL;
+    assert(garnet_plugin_afmf_acquire_backend(plugin_id, &opts, &sc1_be, &sc1_slot) == GARNET_PLUGIN_LOAD_OK);
+    void *sc1_inst = sc1_be.create(&fx_host, 1920u, 1080u, VK_FORMAT_B8G8R8A8_UNORM, 2u);
+    assert(sc1_inst != NULL);
+    /* Concurrent new swapchain created before old swapchain is destroyed */
+    assert(garnet_plugin_afmf_acquire_backend(plugin_id, &opts, &sc2_be, &sc2_slot) == GARNET_PLUGIN_LOAD_OK);
+    assert(sc1_slot == sc2_slot);
+    void *sc2_inst = sc2_be.create(&fx_host, 2560u, 1440u, VK_FORMAT_B8G8R8A8_UNORM, 2u);
+    assert(sc2_inst != NULL);
+    /* Destroy old swapchain and release its slot; new swapchain must remain valid and dispatch cleanly */
+    sc1_be.destroy(sc1_inst);
+    garnet_plugin_afmf_release_slot(sc1_slot);
+    memset(&conf, 0, sizeof(conf));
+    assert(sc2_be.dispatch(sc2_inst, (VkCommandBuffer)&dummy_cmd, &pimg, &cimg, &oimg,
+                           2560u, 1440u, 0.5f, 0.0083f, &conf) == VK_SUCCESS);
+    assert(conf.confidence == 1.0f);
+    sc2_be.destroy(sc2_inst);
+    garnet_plugin_afmf_release_slot(sc2_slot);
+    assert(garnet_fg_owner_current() == GARNET_FG_OWNER_NONE);
 #else
     if (run_bench) {
         const uint64_t iters = 200000u;

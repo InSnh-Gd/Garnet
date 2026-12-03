@@ -336,18 +336,40 @@ GARNET_INTERNAL BOOL garnet_fx_available(BOOL interpolation) {
     if (interpolation && cfg.framegen == GARNET_FX_FRAMEGEN_OFF) return NO;
     if (!interpolation && (cfg.upscaler == GARNET_FX_UPSCALER_OFF || cfg.upscaler == GARNET_FX_UPSCALER_APPLE))
         return NO;
-    const garnet_fx_provider_t *provider = garnet_fx_select_provider(interpolation);
-    return (provider && (interpolation ? provider->create_frame_interpolator : provider->create_temporal_upscaler)) ||
-        garnet_fsr3_available(interpolation);
+    /* Check built-in availability without calling dlopen() during supportsDevice: queries;
+     * external plugin dlopen() stays strictly deferred to first FrameInterpolator creation. */
+    if (garnet_fsr3_available(interpolation)) return YES;
+    if (interpolation) {
+        if (cfg.framegen != GARNET_FX_FRAMEGEN_FSR3 && garnet_mlfg_provider() != NULL) return YES;
+        if (cfg.plugin_id[0] &&
+            (cfg.framegen == GARNET_FX_FRAMEGEN_PLUGIN || cfg.framegen == GARNET_FX_FRAMEGEN_AUTO) &&
+            rdna4_radv_open(NULL)) {
+            char bundlePath[1024];
+            char rel[GARNET_FX_PLUGIN_ID_MAX + 32u];
+            snprintf(rel, sizeof(rel), "Plugins/%s.garnetfx/Contents/manifest.json", cfg.plugin_id);
+            struct stat st;
+            if (garnet_fx_default_user_path(rel, bundlePath, sizeof(bundlePath)) &&
+                rdna4_sb_can_read(bundlePath) && lstat(bundlePath, &st) == 0 && S_ISREG(st.st_mode))
+                return YES;
+        }
+    }
+    const garnet_fx_provider_t *legacy = garnet_fsr4_provider();
+    return (legacy && (interpolation ? legacy->create_frame_interpolator : legacy->create_temporal_upscaler)) ? YES : NO;
 }
 
 GARNET_INTERNAL BOOL garnet_fx_denoised_available(void) {
     const garnet_fx_resolved_config_t cfg = garnet_fx_process_config();
     if (cfg.upscaler == GARNET_FX_UPSCALER_OFF || cfg.upscaler == GARNET_FX_UPSCALER_APPLE)
         return NO;
+    const char *mappedBackend = "auto";
+    if (cfg.upscaler == GARNET_FX_UPSCALER_FSR3) {
+        mappedBackend = "fsr3";
+    } else if (cfg.legacy_fsr4_requested) {
+        mappedBackend = "fsr4";
+    }
     const garnet_fx_provider_t *provider = garnet_fsr4_provider();
     const garnet_fx_denoised_route_t route = garnet_fx_denoised_select_route(
-        rdna4_is_ws(), getenv("GARNET_METALFX_BACKEND"),
+        rdna4_is_ws(), mappedBackend,
         garnet_fx_provider_has_denoised(provider),
         (bool)garnet_fsr3_denoised_available());
     return route == GARNET_FX_DENOISED_ROUTE_PROVIDER ||
