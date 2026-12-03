@@ -17,6 +17,7 @@
 
 #include "amdgpu_field_defs.h"
 #include "amdgpu_log.h"
+#include "amdgpu_smu.h"
 #include "rebar_pure.h"
 
 namespace amdgpu {
@@ -234,7 +235,7 @@ gmc_mmhub_offsets_init(GMCContext &gmc)
     h.vm_l2_cntl3 = MMHUBRegs::MMVM_L2_CNTL3;
     h.vm_l2_cntl4 = MMHUBRegs::MMVM_L2_CNTL4;
     h.vm_l2_cntl5 = MMHUBRegs::MMVM_L2_CNTL5;
-    h.vm_l2_bank_select_reserved_cid2 = 0x0502u;
+    h.vm_l2_bank_select_reserved_cid2 = 0u;
 
     h.vm_l2_protection_fault_cntl            = MMHUBRegs::MMVM_L2_PROTECTION_FAULT_CNTL;
     h.vm_l2_protection_fault_cntl2           = MMHUBRegs::MMVM_L2_PROTECTION_FAULT_CNTL2;
@@ -449,7 +450,18 @@ static void
 hub_init_system_aperture_regs(const DeviceContext &dev, const GMCContext &gmc,
                               const HubContext &hub, bool use_high_base)
 {
-    (void)use_high_base;
+    // Disable AGP aperture (base=0, bot=agp_start>>24, top=agp_end>>24) unless skipped.
+    if (!use_high_base &&
+        hub.vm_mc_vm_agp_base != 0u &&
+        hub.vm_mc_vm_agp_bot != 0u &&
+        hub.vm_mc_vm_agp_top != 0u) {
+        WREG32(dev, SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.vm_mc_vm_agp_base), 0u);
+        WREG32(dev, SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.vm_mc_vm_agp_bot),
+               static_cast<uint32_t>(gmc.agp_start >> 24));
+        WREG32(dev, SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.vm_mc_vm_agp_top),
+               static_cast<uint32_t>(gmc.agp_end >> 24));
+    }
+
     if (hub.vm_system_aperture_low_addr != 0u && hub.vm_system_aperture_high_addr != 0u) {
         const uint64_t low  = (gmc.agp_end > 0ull && gmc.agp_start < gmc.vram_start)
             ? gmc.agp_start : gmc.vram_start;
@@ -481,6 +493,15 @@ hub_init_system_aperture_regs(const DeviceContext &dev, const GMCContext &gmc,
         WREG32(dev, SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.vm_l2_protection_fault_default_addr_hi),
                static_cast<uint32_t>(dummyPfn >> 32));
     }
+
+    if (hub.vm_l2_protection_fault_cntl2 != 0u) {
+        const uint32_t pfc2Reg =
+            SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.vm_l2_protection_fault_cntl2);
+        uint32_t pfc2 = RREG32(dev, pfc2Reg);
+        pfc2 = REG_SET_FIELD(pfc2, MMVM_L2_PROTECTION_FAULT_CNTL2,
+                             ACTIVE_PAGE_MIGRATION_PTE_READ_RETRY, 1);
+        WREG32(dev, pfc2Reg, pfc2);
+    }
 }
 
 // ---- Hub GART / L2 / VMID hardware programming ----
@@ -488,7 +509,9 @@ hub_init_system_aperture_regs(const DeviceContext &dev, const GMCContext &gmc,
 static void
 hub_init_gart_aperture_regs(const DeviceContext &dev, const GMCContext &gmc, const HubContext &h)
 {
-    const uint64_t ptWalker = gmc_vram_walker_pa(gmc.gart_pt_bus, gmc.vram_start, gmc.vram_base_offset);
+    // Hardware PT walker requires bit 0 (VALID) set on CONTEXT0_PAGE_TABLE_BASE_ADDR.
+    const uint64_t ptWalker =
+        gmc_vram_walker_pa(gmc.gart_pt_bus, gmc.vram_start, gmc.vram_base_offset) | PTEFlags::VALID;
     WREG32(dev, SOC15_REG_OFFSET_BIDX(dev, h.ip, h.base_idx, h.ctx0_pt_base_lo),
            static_cast<uint32_t>(ptWalker & 0xFFFFFFFFULL));
     WREG32(dev, SOC15_REG_OFFSET_BIDX(dev, h.ip, h.base_idx, h.ctx0_pt_base_hi),
@@ -650,6 +673,8 @@ gmc_gfxhub_gart_enable(DeviceContext &dev, GMCContext &gmc)
     if (!gmc.gfxhub.inited || gmc.gart_pt_bus == 0ull || !dev.ip.isResolved(gmc.gfxhub.ip)) {
         return kIOReturnNotReady;
     }
+    ScopedGfxOffGuard gfxGuard(dev);
+    if (!gfxGuard.ok()) return gfxGuard.status();
 
     hub_init_gart_aperture_regs(dev, gmc, gmc.gfxhub);
     hub_init_system_aperture_regs(dev, gmc, gmc.gfxhub, false);
@@ -720,8 +745,42 @@ gmc_init(DeviceContext &dev, GMCContext &gmc)
     return kIOReturnSuccess;
 }
 
-static bool acquire_mmhub_sem(const DeviceContext &dev, uint32_t semReg, uint32_t *outVal) {
-    return poll_reg(dev, semReg, 1u, 1u, 100000u, outVal);
+static IOLock *ensure_mmhub_invalidate_lock() {
+    IOLock *lk = __atomic_load_n(&gMmhubInvalidateLock, __ATOMIC_ACQUIRE);
+    if (lk != nullptr) return lk;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return nullptr;
+    IOLock *expected = nullptr;
+    if (__atomic_compare_exchange_n(&gMmhubInvalidateLock, &expected, fresh,
+                                    false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+        return fresh;
+    }
+    IOLockFree(fresh);
+    return expected;
+}
+
+static kern_return_t flush_mmhub(DeviceContext &dev, uint32_t sem_reg,
+                                 uint32_t req_reg, uint32_t req,
+                                 uint32_t ack_reg, uint32_t vmidBit) {
+    IOLock *const lock = ensure_mmhub_invalidate_lock();
+    if (!lock) return kIOReturnNoResources;
+    IOLockLock(lock);
+    uint32_t value = 0u;
+    const bool acquired = poll_reg(dev, sem_reg, 1u, 1u, 100000u, &value) && value != 0xFFFFFFFFu;
+    bool acked = false;
+    if (acquired) {
+        WREG32(dev, req_reg, req);
+        acked = poll_reg(dev, ack_reg, vmidBit, vmidBit, 100000u, &value) && value != 0xFFFFFFFFu;
+        WREG32(dev, sem_reg, 0u);
+    }
+    IOLockUnlock(lock);
+    if (value == 0xFFFFFFFFu) return kIOReturnNotAttached;
+    if (!acked) {
+        GMC_LOG("MMHUB TLB flush timed out waiting for %s (request=%#x, value=%#x)",
+                acquired ? "ACK" : "semaphore", (unsigned)req, (unsigned)value);
+        return kIOReturnTimeout;
+    }
+    return kIOReturnSuccess;
 }
 
 // ---- TLB invalidation (engine 17, Switch 83 bounded spin-poll + fallback) ----
@@ -753,16 +812,14 @@ gmc_flush_gpu_tlb(DeviceContext &dev, const GMCContext &gmc,
         SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.vm_invalidate_eng0_ack) +
         kFlushEng * hub.eng_distance;
 
-    const bool useSemaphore = (hub.ip == IPBlock::MMHUB);
-    const uint32_t sem_reg =
-        SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.vm_invalidate_eng0_sem) +
-        kFlushEng * hub.eng_distance;
-
-    uint32_t value = 0u;
-    if (useSemaphore && !acquire_mmhub_sem(dev, sem_reg, &value)) {
-        return (value == 0xFFFFFFFFu) ? kIOReturnNotAttached : kIOReturnTimeout;
+    if (hub.ip == IPBlock::MMHUB) {
+        const uint32_t sem_reg =
+            SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.vm_invalidate_eng0_sem) +
+            kFlushEng * hub.eng_distance;
+        return flush_mmhub(dev, sem_reg, req_reg, req, ack_reg, 1u << vmid);
     }
 
+    uint32_t value = 0u;
     uint32_t expected = (1u << vmid);
     bool acked = false;
     if (__atomic_load_n(&gTlb83On, __ATOMIC_ACQUIRE) == RDNA4_TLB83_ON) {
@@ -777,20 +834,8 @@ gmc_flush_gpu_tlb(DeviceContext &dev, const GMCContext &gmc,
     const uint64_t call_end_us = tlb83_now_us(nullptr);
     const uint64_t elapsed_us = call_end_us >= call_start_us ? call_end_us - call_start_us : 0ull;
 
-    if (useSemaphore) {
-        WREG32(dev, sem_reg, 0u);
-    }
     if (value == 0xFFFFFFFFu) {
         return kIOReturnNotAttached;
-    }
-
-    if (useSemaphore && hub.vm_l2_bank_select_reserved_cid2 != 0u) {
-        const uint32_t cidReg =
-            SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.vm_l2_bank_select_reserved_cid2);
-        const uint32_t cid = RREG32(dev, cidReg);
-        if (cid == 0xFFFFFFFFu) return kIOReturnNotAttached;
-        WREG32(dev, cidReg, cid | (1u << 25));
-        if (RREG32(dev, cidReg) == 0xFFFFFFFFu) return kIOReturnNotAttached;
     }
 
     if (!acked) {

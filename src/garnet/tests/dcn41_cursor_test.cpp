@@ -245,6 +245,12 @@ void test_position_and_hotspot_encoding() {
 	check(pos.hx == 10u && pos.hy == 47u, "negative top-left clamps hw hotspot into [0, dim-1]");
 	check(pos.hotReg == (47u | (10u << 16)), "hotspot reg bit layout");
 	check(pos.dstOffset == 0u, "zero pixel clock produces dstOffset=0");
+
+	// Pre-adjusted top-left coords from IOFramebuffer::setCursorState(x, y) with hotX=0, hotY=0:
+	// negative edge coords clip cleanly via HW CURSOR_HOT_SPOT without double-subtracting hotspot.
+	rdna4cursor::encode_cursor_position(-12, -8, 64u, 64u, 0u, 0u, 148500u, &pos);
+	check(pos.px == 0u && pos.py == 0u && pos.hx == 12u && pos.hy == 8u,
+	      "zero hotX/hotY converts negative pre-adjusted top-left into HW edge-clip hotspot");
 }
 
 void test_move_visibility_only_controls() {

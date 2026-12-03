@@ -9,8 +9,10 @@
 
 #include <string.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOReturn.h>
 #include <kern/clock.h>
+#include <libkern/OSAtomic.h>
 
 #ifdef KERNEL
 #include <IOKit/IOTimerEventSource.h>
@@ -34,9 +36,24 @@ uint64_t power_now_ns() {
 const DeviceContext *gGfxOffDev = nullptr;
 SMUContext          *gGfxOffSmu = nullptr;
 
+void gfxoff_sync_timer(SMUContext &smu);
+
 #ifdef KERNEL
-IOWorkLoop         *gGfxOffWL    = nullptr;
-IOTimerEventSource *gGfxOffTimer = nullptr;
+IOLock *volatile    gGfxOffTimerLock = nullptr;
+IOWorkLoop         *gGfxOffWL        = nullptr;
+IOTimerEventSource *gGfxOffTimer     = nullptr;
+
+IOLock *gfxoff_timer_lock() {
+    IOLock *cur = __atomic_load_n(&gGfxOffTimerLock, __ATOMIC_ACQUIRE);
+    if (cur) return cur;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return nullptr;
+    if (OSCompareAndSwapPtr(nullptr, fresh, reinterpret_cast<void *volatile *>(&gGfxOffTimerLock))) {
+        return fresh;
+    }
+    IOLockFree(fresh);
+    return __atomic_load_n(&gGfxOffTimerLock, __ATOMIC_ACQUIRE);
+}
 
 void gfxoff_idle_timer_cb(OSObject *, IOTimerEventSource *) {
     SmuSeq seq;
@@ -55,119 +72,261 @@ void gfxoff_idle_timer_cb(OSObject *, IOTimerEventSource *) {
     }
 }
 
-void gfxoff_schedule_idle_timer_locked() {
-    if (!gGfxOffTimer) return;
-    (void)gGfxOffTimer->setTimeoutMS(rdna4gfxoff::kGfxOffIdleDelayMs);
-}
-
-void gfxoff_cancel_idle_timer_locked() {
-    if (gGfxOffTimer) gGfxOffTimer->cancelTimeout();
+// Always called OUTSIDE SmuSeq so the workloop gate is never acquired under SmuSeq.
+void gfxoff_sync_timer(SMUContext &smu) {
+    IOLock *tl = __atomic_load_n(&gGfxOffTimerLock, __ATOMIC_ACQUIRE);
+    if (!tl) return;
+    IOLockLock(tl);
+    if (gGfxOffTimer) {
+        bool wantArm = false;
+        {
+            SmuSeq seq;
+            if (seq.held && gGfxOffSmu == &smu && gGfxOffDev != nullptr) {
+                wantArm = smu.gfxoff.hw_enabled && !smu.gfxoff.faulted &&
+                          smu.gfxoff.pending_allow &&
+                          smu.gfxoff.disallow_count == 0u && !smu.sleepPending &&
+                          !smu.wakeUnverified && gGfxOffDev->smuOnline;
+            }
+        }
+        if (wantArm) {
+            (void)gGfxOffTimer->setTimeoutMS(rdna4gfxoff::kGfxOffIdleDelayMs);
+        } else {
+            gGfxOffTimer->cancelTimeout();
+        }
+    }
+    IOLockUnlock(tl);
 }
 
 void gfxoff_setup_timer() {
-    if (gGfxOffWL) return;
-    gGfxOffWL = IOWorkLoop::workLoop();
-    if (!gGfxOffWL) return;
-    gGfxOffTimer = IOTimerEventSource::timerEventSource(gGfxOffWL, &gfxoff_idle_timer_cb);
-    if (!gGfxOffTimer || gGfxOffWL->addEventSource(gGfxOffTimer) != kIOReturnSuccess) {
-        if (gGfxOffTimer) { gGfxOffTimer->release(); gGfxOffTimer = nullptr; }
-        gGfxOffWL->release();
-        gGfxOffWL = nullptr;
+    IOLock *tl = gfxoff_timer_lock();
+    if (!tl) return;
+    IOLockLock(tl);
+    const bool exists = (gGfxOffWL != nullptr);
+    IOLockUnlock(tl);
+    if (exists) return;
+
+    IOWorkLoop *wl = IOWorkLoop::workLoop();
+    if (!wl) return;
+    IOTimerEventSource *timer = IOTimerEventSource::timerEventSource(wl, &gfxoff_idle_timer_cb);
+    if (!timer || wl->addEventSource(timer) != kIOReturnSuccess) {
+        if (timer) timer->release();
+        wl->release();
+        return;
     }
+    timer->enable();
+
+    IOLockLock(tl);
+    if (!gGfxOffWL) {
+        gGfxOffWL    = wl;
+        gGfxOffTimer = timer;
+        wl           = nullptr;
+        timer        = nullptr;
+    }
+    IOLockUnlock(tl);
+
+    if (timer) {
+        timer->disable();
+        timer->cancelTimeout();
+        if (wl) wl->removeEventSource(timer);
+        timer->release();
+    }
+    if (wl) wl->release();
 }
 
 void gfxoff_destroy_timer() {
-    if (gGfxOffTimer && gGfxOffWL) {
-        gGfxOffTimer->cancelTimeout();
-        gGfxOffWL->removeEventSource(gGfxOffTimer);
+    IOTimerEventSource *timer = nullptr;
+    IOWorkLoop         *wl    = nullptr;
+    IOLock *tl = __atomic_load_n(&gGfxOffTimerLock, __ATOMIC_ACQUIRE);
+    if (tl) IOLockLock(tl);
+    timer = gGfxOffTimer; gGfxOffTimer = nullptr;
+    wl    = gGfxOffWL;    gGfxOffWL    = nullptr;
+    if (tl) IOLockUnlock(tl);
+
+    if (timer) {
+        timer->disable();
+        timer->cancelTimeout();
+        if (wl) wl->removeEventSource(timer);
+        timer->release();
     }
-    if (gGfxOffTimer) { gGfxOffTimer->release(); gGfxOffTimer = nullptr; }
-    if (gGfxOffWL)    { gGfxOffWL->release();    gGfxOffWL    = nullptr; }
+    if (wl) wl->release();
 }
 #else
-void gfxoff_schedule_idle_timer_locked() {}
-void gfxoff_cancel_idle_timer_locked() {}
+void gfxoff_sync_timer(SMUContext &) {}
 void gfxoff_setup_timer() {}
 void gfxoff_destroy_timer() {}
 #endif
 
 // ---- Activity-driven GFXCLK Idle-DPM governor state ----
-DeviceContext *gIdleDev       = nullptr;
-SMUContext    *gIdleSmu       = nullptr;
-IdleDpmBusyFn  gIdleHwBusyFn  = nullptr;
-void          *gIdleHwBusyCtx = nullptr;
+DeviceContext *gIdleDpmDev     = nullptr;
+SMUContext    *gIdleDpmSmu     = nullptr;
+IdleDpmBusyFn  gIdleDpmBusyFn  = nullptr;
+void          *gIdleDpmBusyCtx = nullptr;
 
-volatile uint32_t gIdleIsLow         = 0u;
-volatile uint32_t gIdleLightSubmits  = 0u;
-volatile uint32_t gIdleHeavyPending  = 0u;
-volatile uint64_t gIdleLastActNs     = 0ull;
+volatile uint32_t gIdleDpmInLow         = 0u;
+volatile uint32_t gIdleDpmWantBoost     = 0u;
+volatile uint32_t gIdleDpmLightSubmits  = 0u;
+volatile uint32_t gIdleDpmLowProbeArmed = 0u;
+volatile uint32_t gIdleDpmTimerArmed    = 0u;
+volatile uint32_t gIdleDpmInCb          = 0u;
+volatile uint32_t gIdleDpmStopping      = 1u;
+volatile uint64_t gIdleDpmLastActNs     = 0ull;
 
-void idle_publish_low(const SMUContext *smu) {
-    const uint32_t isLow = (smu && smu->idleDpm.is_low()) ? 1u : 0u;
-    __atomic_store_n(&gIdleIsLow, isLow, __ATOMIC_RELEASE);
-}
+constexpr uint32_t kIdleDpmPollMs = 250u;
 
 #ifdef KERNEL
-constexpr uint32_t kIdlePollMs       = 250u;
-constexpr uint32_t kIdleKickMs       = 5u;
+IOLock *volatile    gIdleDpmCtlLock  = nullptr;
+IOWorkLoop         *gIdleDpmWorkLoop = nullptr;
+IOTimerEventSource *gIdleDpmTimer    = nullptr;
 
-IOWorkLoop         *gIdleWL    = nullptr;
-IOTimerEventSource *gIdleTimer = nullptr;
+void smu_idle_dpm_arm_timer_ms(uint32_t ms) {
+    IOLock *l = __atomic_load_n(&gIdleDpmCtlLock, __ATOMIC_ACQUIRE);
+    if (!l) return;
+    IOLockLock(l);
+    if (gIdleDpmTimer && __atomic_load_n(&gIdleDpmStopping, __ATOMIC_ACQUIRE) == 0u) {
+        __atomic_store_n(&gIdleDpmTimerArmed, 1u, __ATOMIC_SEQ_CST);
+        if (gIdleDpmTimer->setTimeoutMS(ms) != kIOReturnSuccess) {
+            __atomic_store_n(&gIdleDpmTimerArmed, 0u, __ATOMIC_RELEASE);
+        }
+    }
+    IOLockUnlock(l);
+}
 
-void idle_dpm_apply_action_locked(rdna4pwr::IdleDpmAction act) {
-    if (!gIdleDev || !gIdleSmu) return;
-    if (!gIdleDev->smuOnline || gIdleDev->graphicsPowerQuarantined() ||
-        gIdleSmu->sleepPending || gIdleSmu->wakeUnverified) {
-        return;
+// Non-blocking workloop kick: skips setTimeoutMS while the callback holds the gate
+// across SMU RPCs (Dekker-paired with the callback exit re-check).
+void smu_idle_dpm_kick_async_ms(uint32_t ms, bool overrideArmed) {
+    if (__atomic_load_n(&gIdleDpmStopping, __ATOMIC_ACQUIRE) != 0u) return;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gIdleDpmInCb, __ATOMIC_SEQ_CST) != 0u) return;
+    if (!overrideArmed && __atomic_load_n(&gIdleDpmTimerArmed, __ATOMIC_SEQ_CST) != 0u) return;
+    IOLock *l = __atomic_load_n(&gIdleDpmCtlLock, __ATOMIC_ACQUIRE);
+    if (!l) return;
+    if (!IOLockTryLock(l)) return;
+    if (gIdleDpmTimer &&
+        __atomic_load_n(&gIdleDpmStopping, __ATOMIC_ACQUIRE) == 0u &&
+        __atomic_load_n(&gIdleDpmInCb, __ATOMIC_SEQ_CST) == 0u &&
+        (overrideArmed || __atomic_load_n(&gIdleDpmTimerArmed, __ATOMIC_SEQ_CST) == 0u)) {
+        __atomic_store_n(&gIdleDpmTimerArmed, 1u, __ATOMIC_SEQ_CST);
+        if (gIdleDpmTimer->setTimeoutMS(ms) != kIOReturnSuccess) {
+            __atomic_store_n(&gIdleDpmTimerArmed, 0u, __ATOMIC_RELEASE);
+        }
     }
-    if (act == rdna4pwr::IdleDpmAction::SetAuto) {
-        const kern_return_t kr = smu_set_power_state(*gIdleDev, SMUPowerState::Auto);
-        gIdleSmu->idleDpm.commit(act, kr == kIOReturnSuccess);
-        idle_publish_low(gIdleSmu);
-    } else if (act == rdna4pwr::IdleDpmAction::SetLow) {
-        const kern_return_t kr = smu_set_power_state(*gIdleDev, SMUPowerState::Low);
-        gIdleSmu->idleDpm.commit(act, kr == kIOReturnSuccess);
-        idle_publish_low(gIdleSmu);
-    }
+    IOLockUnlock(l);
 }
 
 void idle_dpm_timer_cb(OSObject *, IOTimerEventSource *sender) {
-    const uint64_t nowNs = power_now_ns();
-    compute_power_tick(nowNs);
+    if (__atomic_load_n(&gIdleDpmStopping, __ATOMIC_ACQUIRE) != 0u) {
+        __atomic_store_n(&gIdleDpmTimerArmed, 0u, __ATOMIC_RELEASE);
+        return;
+    }
 
-    uint32_t nextMs = kIdlePollMs;
+    __atomic_store_n(&gIdleDpmInCb, 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gIdleDpmTimerArmed, 1u, __ATOMIC_SEQ_CST);
+
+    const bool hwBusy = (gIdleDpmBusyFn != nullptr) && gIdleDpmBusyFn(gIdleDpmBusyCtx);
+    uint32_t nextTimerMs = 0u;
+    bool activeGate = false;
     {
         SmuSeq seq;
-        if (seq.held && gIdleDev && gIdleSmu) {
-            const bool hwBusy = (gIdleHwBusyFn != nullptr) && gIdleHwBusyFn(gIdleHwBusyCtx);
-            const uint32_t heavy = __atomic_exchange_n(&gIdleHeavyPending, 0u, __ATOMIC_ACQ_REL);
-            const uint32_t light = __atomic_exchange_n(&gIdleLightSubmits, 0u, __ATOMIC_ACQ_REL);
+        if (seq.held && __atomic_load_n(&gIdleDpmStopping, __ATOMIC_ACQUIRE) == 0u) {
+            DeviceContext *dev = gIdleDpmDev;
+            SMUContext    *smu = gIdleDpmSmu;
+            if (dev && smu && dev->smuOnline &&
+                !dev->graphicsPowerQuarantined() && !smu->wakeUnverified) {
+                if (smu->sleepPending) {
+                    nextTimerMs = kIdleDpmPollMs;
+                } else {
+                    activeGate = true;
+                    rdna4pwr::IdleDpmGovernor &gov = smu->idleDpm;
+                    const uint64_t lastAtom = __atomic_load_n(&gIdleDpmLastActNs, __ATOMIC_ACQUIRE);
+                    if (lastAtom > gov.lastActiveNs) gov.lastActiveNs = lastAtom;
 
-            if (heavy != 0u) {
-                const auto act = gIdleSmu->idleDpm.on_activity(nowNs);
-                idle_dpm_apply_action_locked(act);
-            } else if (gIdleSmu->idleDpm.is_low() && light > 0u) {
-                uint32_t probeMs = 0u;
-                bool resetWin = false;
-                const auto act = gIdleSmu->idleDpm.on_low_probe(
-                    nowNs, hwBusy, light, &probeMs, &resetWin);
-                idle_dpm_apply_action_locked(act);
-                if (probeMs != 0u) nextMs = probeMs;
-            } else {
-                const auto act = gIdleSmu->idleDpm.on_tick(nowNs, hwBusy, light);
-                idle_dpm_apply_action_locked(act);
+                    const bool wantBoost =
+                        (__atomic_exchange_n(&gIdleDpmWantBoost, 0u, __ATOMIC_ACQ_REL) != 0u);
+                    const uint64_t nowNs = power_now_ns();
+                    rdna4pwr::IdleDpmAction act = rdna4pwr::IdleDpmAction::None;
+                    bool resetLowWin = false;
+
+                    if (wantBoost) {
+                        act = gov.on_activity(nowNs);
+                        resetLowWin = true;
+                    } else if (gov.is_low()) {
+                        const uint32_t cnt = __atomic_load_n(&gIdleDpmLightSubmits, __ATOMIC_ACQUIRE);
+                        act = gov.on_low_probe(nowNs, hwBusy, cnt, &nextTimerMs, &resetLowWin);
+                    } else {
+                        const uint32_t sampled =
+                            __atomic_exchange_n(&gIdleDpmLightSubmits, 0u, __ATOMIC_ACQ_REL);
+                        act = gov.on_tick(nowNs, hwBusy, sampled);
+                    }
+
+                    if (act == rdna4pwr::IdleDpmAction::SetAuto) {
+                        const kern_return_t r = smu_set_power_state(*dev, SMUPowerState::Auto);
+                        gov.commit(act, r == kIOReturnSuccess);
+                        if (r == kIOReturnSuccess) {
+                            __atomic_store_n(&gIdleDpmLightSubmits, 0u, __ATOMIC_RELEASE);
+                            __atomic_store_n(&gIdleDpmLowProbeArmed, 0u, __ATOMIC_RELEASE);
+                        }
+                    } else if (act == rdna4pwr::IdleDpmAction::SetLow) {
+                        const kern_return_t r = smu_set_power_state(*dev, SMUPowerState::Low);
+                        gov.commit(act, r == kIOReturnSuccess);
+                        if (r == kIOReturnSuccess) {
+                            __atomic_store_n(&gIdleDpmLightSubmits, 0u, __ATOMIC_RELEASE);
+                            __atomic_store_n(&gIdleDpmLowProbeArmed, 0u, __ATOMIC_RELEASE);
+                        }
+                    } else if (resetLowWin) {
+                        __atomic_store_n(&gIdleDpmLightSubmits, 0u, __ATOMIC_RELEASE);
+                        __atomic_store_n(&gIdleDpmLowProbeArmed, 0u, __ATOMIC_RELEASE);
+                        if (nextTimerMs == 0u && gov.active() && gov.is_low() &&
+                            __atomic_load_n(&gIdleDpmLightSubmits, __ATOMIC_ACQUIRE) > 0u &&
+                            __atomic_exchange_n(&gIdleDpmLowProbeArmed, 1u, __ATOMIC_ACQ_REL) == 0u) {
+                            nextTimerMs = rdna4pwr::kIdleDpmBusyProbeMs;
+                        }
+                    }
+
+                    const bool isLow = gov.active() && gov.is_low();
+                    __atomic_store_n(&gIdleDpmInLow, isLow ? 1u : 0u, __ATOMIC_RELEASE);
+                    compute_power_tick(nowNs);
+                    if ((gov.active() && !gov.is_low()) || compute_power_needs_poll()) {
+                        if (nextTimerMs == 0u || nextTimerMs > kIdleDpmPollMs) {
+                            nextTimerMs = kIdleDpmPollMs;
+                        }
+                    }
+                }
             }
         }
     }
 
-    if (sender && gIdleDev && gIdleSmu) {
-        if (compute_power_needs_immediate_tick()) {
-            (void)sender->setTimeoutMS(kIdleKickMs);
-        } else {
-            (void)sender->setTimeoutMS(nextMs);
+    if (nextTimerMs == 0u) {
+        __atomic_store_n(&gIdleDpmTimerArmed, 0u, __ATOMIC_SEQ_CST);
+    }
+    __atomic_store_n(&gIdleDpmInCb, 0u, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+    if (activeGate && __atomic_load_n(&gIdleDpmStopping, __ATOMIC_ACQUIRE) == 0u) {
+        if (__atomic_load_n(&gIdleDpmWantBoost, __ATOMIC_SEQ_CST) != 0u ||
+            compute_power_needs_immediate_tick()) {
+            nextTimerMs = 1u;
+            __atomic_store_n(&gIdleDpmTimerArmed, 1u, __ATOMIC_SEQ_CST);
+        } else if (nextTimerMs == 0u &&
+                   __atomic_load_n(&gIdleDpmLowProbeArmed, __ATOMIC_SEQ_CST) != 0u &&
+                   __atomic_load_n(&gIdleDpmInLow, __ATOMIC_ACQUIRE) != 0u) {
+            nextTimerMs = rdna4pwr::kIdleDpmBusyProbeMs;
+            __atomic_store_n(&gIdleDpmTimerArmed, 1u, __ATOMIC_SEQ_CST);
+        } else if (nextTimerMs == 0u && compute_power_needs_poll()) {
+            nextTimerMs = kIdleDpmPollMs;
+            __atomic_store_n(&gIdleDpmTimerArmed, 1u, __ATOMIC_SEQ_CST);
+        }
+    }
+
+    if (nextTimerMs > 0u && sender &&
+        __atomic_load_n(&gIdleDpmStopping, __ATOMIC_ACQUIRE) == 0u) {
+        if (sender->setTimeoutMS(nextTimerMs) != kIOReturnSuccess) {
+            __atomic_store_n(&gIdleDpmTimerArmed, 0u, __ATOMIC_RELEASE);
         }
     }
 }
+#else
+void smu_idle_dpm_arm_timer_ms(uint32_t) {}
+void smu_idle_dpm_kick_async_ms(uint32_t, bool) {}
 #endif
 
 } // namespace
@@ -203,55 +362,57 @@ bool smu_query_dpm_max_mhz(const DeviceContext &dev, uint32_t clk, uint32_t *out
 
 kern_return_t smu_set_power_state(const DeviceContext &dev, uint32_t state) {
     if (!dev.smuOnline) return kIOReturnNotReady;
-    if (state > SMUPowerState::Peak) return kIOReturnBadArgument;
 
     SmuSeq seq;
     if (!seq.held) return kIOReturnNoResources;
 
+    uint32_t minMhz = 0u;
+    uint32_t maxMhz = 0u;
     switch (state) {
-    case SMUPowerState::Auto: {
-        const kern_return_t r1 = smu_send_msg_with_param(
-            dev, PPSMC::SetSoftMaxByFreq, (PPCLK::GFXCLK << 16) | 0xFFFFu, nullptr);
-        const kern_return_t r2 = smu_send_msg_with_param(
-            dev, PPSMC::SetSoftMinByFreq, (PPCLK::GFXCLK << 16) | 0u, nullptr);
-        return (r1 != kIOReturnSuccess) ? r1 : r2;
-    }
-    case SMUPowerState::Low: {
-        const kern_return_t r1 = smu_send_msg_with_param(
-            dev, PPSMC::SetSoftMinByFreq, (PPCLK::GFXCLK << 16) | 0u, nullptr);
-        const kern_return_t r2 = smu_send_msg_with_param(
-            dev, PPSMC::SetSoftMaxByFreq, (PPCLK::GFXCLK << 16) | 200u, nullptr);
-        return (r1 != kIOReturnSuccess) ? r1 : r2;
-    }
-    case SMUPowerState::Mid: {
-        const kern_return_t r1 = smu_send_msg_with_param(
-            dev, PPSMC::SetSoftMinByFreq, (PPCLK::GFXCLK << 16) | 0u, nullptr);
-        const kern_return_t r2 = smu_send_msg_with_param(
-            dev, PPSMC::SetSoftMaxByFreq, (PPCLK::GFXCLK << 16) | 1500u, nullptr);
-        return (r1 != kIOReturnSuccess) ? r1 : r2;
-    }
-    case SMUPowerState::High: {
-        const kern_return_t r1 = smu_send_msg_with_param(
-            dev, PPSMC::SetSoftMinByFreq, (PPCLK::GFXCLK << 16) | 0u, nullptr);
-        const kern_return_t r2 = smu_send_msg_with_param(
-            dev, PPSMC::SetSoftMaxByFreq, (PPCLK::GFXCLK << 16) | 2400u, nullptr);
-        return (r1 != kIOReturnSuccess) ? r1 : r2;
-    }
+    case SMUPowerState::Auto:
+    case SMUPowerState::Nominal:
+        minMhz = 0u;
+        maxMhz = 0xFFFFu;
+        break;
+    case SMUPowerState::Low:
+        minMhz = 0u;
+        maxMhz = 200u;
+        break;
+    case SMUPowerState::High:
+        minMhz = 1500u;
+        maxMhz = 0u; // leave soft max untouched
+        break;
     case SMUPowerState::Peak: {
-        uint32_t maxMhz = 0u;
-        const bool haveMax = smu_query_dpm_max_mhz(dev, PPCLK::GFXCLK, &maxMhz);
-        const kern_return_t r1 = smu_send_msg_with_param(
-            dev, PPSMC::SetSoftMaxByFreq, (PPCLK::GFXCLK << 16) | 0xFFFFu, nullptr);
-        if (r1 != kIOReturnSuccess) return r1;
-        if (haveMax && maxMhz >= 100u && maxMhz <= 5000u) {
-            return smu_send_msg_with_param(
-                dev, PPSMC::SetSoftMinByFreq, (PPCLK::GFXCLK << 16) | maxMhz, nullptr);
+        uint32_t peakMhz = 0u;
+        if (smu_query_dpm_max_mhz(dev, PPCLK::GFXCLK, &peakMhz)) {
+            minMhz = peakMhz;
+            maxMhz = 0xFFFFu;
+        } else {
+            minMhz = 0u;
+            maxMhz = 0xFFFFu;
         }
-        return kIOReturnSuccess;
+        break;
     }
     default:
         return kIOReturnBadArgument;
     }
+
+    const bool sendMin = (minMhz != 0u) ||
+                         (state == SMUPowerState::Auto) ||
+                         (state == SMUPowerState::Low) ||
+                         (state == SMUPowerState::Nominal);
+    kern_return_t firstErr = kIOReturnSuccess;
+    if (maxMhz != 0u) {
+        const kern_return_t r = smu_send_msg_with_param(
+            dev, PPSMC::SetSoftMaxByFreq, (PPCLK::GFXCLK << 16) | (maxMhz & 0xFFFFu), nullptr);
+        if (r != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = r;
+    }
+    if (sendMin) {
+        const kern_return_t r = smu_send_msg_with_param(
+            dev, PPSMC::SetSoftMinByFreq, (PPCLK::GFXCLK << 16) | (minMhz & 0xFFFFu), nullptr);
+        if (r != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = r;
+    }
+    return firstErr;
 }
 
 kern_return_t smu_set_soft_freq_range(const DeviceContext &dev, uint32_t clk,
@@ -284,24 +445,15 @@ kern_return_t smu_read_metrics(const DeviceContext &dev, SmuMetricsResult *out) 
     *out = SmuMetricsResult {};
     if (!dev.smuOnline) return kIOReturnNotReady;
 
-    size_t tblSize = 0u;
-    void *cpu = smu_driver_table_cpu(dev, &tblSize);
-    const uint64_t mc = smu_driver_table_mc(dev);
-    if (!cpu || mc == 0ull || tblSize < sizeof(SmuMetrics)) {
-        return kIOReturnNotReady;
-    }
-
     SmuSeq seq;
     if (!seq.held) return kIOReturnNoResources;
 
-    uint32_t ifVer = dev.smuDriverIfVersion;
-    if (ifVer == 0u) {
-        (void)smu_get_driver_if_version(dev, &ifVer);
-    }
-    const SmuVersion smuVer = smu_version_from_device(dev);
-    out->if_version      = ifVer;
-    out->layout_verified = smu_driver_if_verified(
-        ifVer, (smuVer == SmuVersion::Unknown) ? SmuVersion::V14_0_2 : smuVer);
+    const kern_return_t ifKr = smu_get_driver_if_version(dev, &out->if_version);
+    if (ifKr != kIOReturnSuccess) return ifKr;
+    out->layout_verified = smu_driver_if_verified(out->if_version, smu_version_from_device(dev));
+
+    const uint64_t mc = smu_driver_table_mc(dev);
+    if (mc == 0ull) return kIOReturnNotReady;
 
     const kern_return_t hiKr = smu_send_msg_with_param(
         dev, PPSMC::SetDriverDramAddrHigh, static_cast<uint32_t>(mc >> 32), nullptr);
@@ -314,7 +466,22 @@ kern_return_t smu_read_metrics(const DeviceContext &dev, SmuMetricsResult *out) 
         dev, PPSMC::TransferTableSmu2Dram, SMUTable::SMU_METRICS, nullptr);
     if (trKr != kIOReturnSuccess) return trKr;
 
-    memcpy(&out->metrics, cpu, sizeof(SmuMetrics));
+    // SMU DMAs into VRAM; read back via MM_INDEX/MM_DATA rather than a potentially stale BAR0 mapping.
+    const uint64_t slotOff = dev.vramBase + kSMUDriverTableVRAMOffset;
+    const bool useVramSlot = (dev.vramMcBase != 0ull && dev.vramLimit != 0ull &&
+                              slotOff + kSMUDriverTableSize <= dev.vramLimit &&
+                              mc == dev.vramMC(slotOff));
+    if (useVramSlot) {
+        auto *dst = reinterpret_cast<uint32_t *>(&out->metrics);
+        for (uint32_t i = 0u; i < sizeof(SmuMetrics) / 4u; ++i) {
+            dst[i] = RVRAM32_via_mm(dev, slotOff + static_cast<uint64_t>(i) * 4ull);
+        }
+    } else {
+        size_t tblSize = 0u;
+        void *cpu = smu_driver_table_cpu(dev, &tblSize);
+        if (!cpu || tblSize < sizeof(SmuMetrics)) return kIOReturnNotReady;
+        memcpy(&out->metrics, cpu, sizeof(SmuMetrics));
+    }
     out->values_plausible = smu_metrics_plausible(out->metrics);
     return kIOReturnSuccess;
 }
@@ -337,189 +504,232 @@ kern_return_t gfx_off_boot_init(const DeviceContext &dev, SMUContext &smu,
                                 bool *outArmed) {
     if (outArmed) *outArmed = false;
 
-    SmuSeq seq;
-    if (!seq.held) return kIOReturnNoResources;
-
-    smu.gfxoff.configure(bootArgPresent, bootArgValue, /*hysteresis=*/true);
-    smu.sleepPending     = false;
-    smu.wakeUnverified   = false;
-    smu.shutdownSeen     = false;
-    smu.displayWakePhase = 0u;
-    smu.displayWakeDev   = nullptr;
-
-    gGfxOffDev = &dev;
-    gGfxOffSmu = &smu;
-
-    if (rdna4gfxoff::gfxoff_hw_opt_in(bootArgPresent, bootArgValue)) {
+    const bool optIn = rdna4gfxoff::gfxoff_hw_opt_in(bootArgPresent, bootArgValue);
+    if (optIn) {
         gfxoff_setup_timer();
-        const bool armed = smu.gfxoff.arm_while_awake();
-        if (armed && dev.smuOnline) {
-            smu.gfxoff.pending_allow  = true;
-            smu.gfxoff.idle_timer_arms++;
-            smu.gfxoff.allow_deadline =
-                power_now_ns() + static_cast<uint64_t>(rdna4gfxoff::kGfxOffIdleDelayMs) * 1000000ull;
-            gfxoff_schedule_idle_timer_locked();
-        }
-        if (outArmed) *outArmed = armed;
     }
+
+    bool armed = false;
+    bool needSync = false;
+    {
+        SmuSeq seq;
+        if (!seq.held) return kIOReturnNoResources;
+
+        smu.gfxoff.configure(bootArgPresent, bootArgValue, /*hysteresis=*/true);
+        smu.sleepPending     = false;
+        smu.wakeUnverified   = false;
+        smu.shutdownSeen     = false;
+        smu.displayWakePhase = 0u;
+        smu.displayWakeDev   = nullptr;
+
+        gGfxOffDev = &dev;
+        gGfxOffSmu = &smu;
+
+        if (optIn) {
+            armed = smu.gfxoff.arm_while_awake();
+            if (armed && dev.smuOnline) {
+                smu.gfxoff.pending_allow  = true;
+                smu.gfxoff.idle_timer_arms++;
+                smu.gfxoff.allow_deadline =
+                    power_now_ns() + static_cast<uint64_t>(rdna4gfxoff::kGfxOffIdleDelayMs) * 1000000ull;
+                needSync = true;
+            }
+        }
+    }
+    if (needSync) {
+        gfxoff_sync_timer(smu);
+    }
+    if (outArmed) *outArmed = armed;
     return kIOReturnSuccess;
 }
 
 kern_return_t gfx_off_ctrl(const DeviceContext &dev, SMUContext &smu, bool allow) {
-    SmuSeq seq;
-    if (!seq.held) return kIOReturnNoResources;
+    kern_return_t ret = kIOReturnInternalError;
+    bool syncTimer = false;
+    {
+        SmuSeq seq;
+        if (!seq.held) return kIOReturnNoResources;
 
-    if (!allow) {
-        if (dev.graphicsPowerQuarantined() || smu.sleepPending || smu.wakeUnverified) {
-            return kIOReturnNotReady;
+        if (!allow) {
+            if (dev.graphicsPowerQuarantined() || smu.sleepPending || smu.wakeUnverified) {
+                return kIOReturnNotReady;
+            }
+        }
+
+        const bool wasPending = smu.gfxoff.pending_allow;
+        const rdna4gfxoff::Action act = smu.gfxoff.request(allow, dev.smuOnline);
+        switch (act) {
+        case rdna4gfxoff::Action::None:
+            syncTimer = (wasPending != smu.gfxoff.pending_allow) || !allow;
+            ret = kIOReturnSuccess;
+            break;
+
+        case rdna4gfxoff::Action::Underflow:
+            ret = kIOReturnBadArgument;
+            break;
+
+        case rdna4gfxoff::Action::Faulted:
+            ret = kIOReturnNotReady;
+            break;
+
+        case rdna4gfxoff::Action::ScheduleAllow:
+            smu.gfxoff.allow_deadline =
+                power_now_ns() + static_cast<uint64_t>(rdna4gfxoff::kGfxOffIdleDelayMs) * 1000000ull;
+            syncTimer = true;
+            ret = kIOReturnSuccess;
+            break;
+
+        case rdna4gfxoff::Action::SendDisallow: {
+            syncTimer = true;
+            const kern_return_t kr = smu_send_msg(dev, PPSMC::DisallowGfxOff);
+            smu.gfxoff.commit(act, kr == kIOReturnSuccess);
+            ret = kr;
+            break;
+        }
+
+        case rdna4gfxoff::Action::SendAllow: {
+            const kern_return_t kr = smu_send_msg(dev, PPSMC::AllowGfxOff);
+            smu.gfxoff.commit(act, kr == kIOReturnSuccess);
+            ret = kr;
+            break;
+        }
         }
     }
-
-    const rdna4gfxoff::Action act = smu.gfxoff.request(allow, dev.smuOnline);
-    switch (act) {
-    case rdna4gfxoff::Action::None:
-        if (!allow) gfxoff_cancel_idle_timer_locked();
-        return kIOReturnSuccess;
-
-    case rdna4gfxoff::Action::Underflow:
-        return kIOReturnBadArgument;
-
-    case rdna4gfxoff::Action::Faulted:
-        return kIOReturnNotReady;
-
-    case rdna4gfxoff::Action::ScheduleAllow:
-        smu.gfxoff.allow_deadline =
-            power_now_ns() + static_cast<uint64_t>(rdna4gfxoff::kGfxOffIdleDelayMs) * 1000000ull;
-        gfxoff_schedule_idle_timer_locked();
-        return kIOReturnSuccess;
-
-    case rdna4gfxoff::Action::SendDisallow: {
-        gfxoff_cancel_idle_timer_locked();
-        const kern_return_t kr = smu_send_msg(dev, PPSMC::DisallowGfxOff);
-        smu.gfxoff.commit(act, kr == kIOReturnSuccess);
-        return kr;
+    if (syncTimer) {
+        gfxoff_sync_timer(smu);
     }
-
-    case rdna4gfxoff::Action::SendAllow: {
-        const kern_return_t kr = smu_send_msg(dev, PPSMC::AllowGfxOff);
-        smu.gfxoff.commit(act, kr == kIOReturnSuccess);
-        return kr;
-    }
-    }
-    return kIOReturnInternalError;
+    return ret;
 }
 
 kern_return_t gfx_off_teardown(const DeviceContext &dev, SMUContext &smu) {
-    SmuSeq seq;
-    if (!seq.held) return kIOReturnNoResources;
+    kern_return_t result = kIOReturnSuccess;
+    {
+        SmuSeq seq;
+        if (!seq.held) return kIOReturnNoResources;
 
-    gfxoff_cancel_idle_timer_locked();
+        smu.displayWakePhase = 0u;
+        smu.displayWakeDev   = nullptr;
 
-    if (smu.wakeUnverified) {
-        return kIOReturnNotReady;
-    }
-
-    const rdna4gfxoff::Action act = smu.gfxoff.disable_hw();
-    if (act == rdna4gfxoff::Action::SendDisallow) {
-        if (!dev.smuOnline) {
-            smu.gfxoff.finish_disable(false);
-            return kIOReturnNotReady;
+        if (smu.wakeUnverified) {
+            result = kIOReturnNotReady;
+        } else {
+            const rdna4gfxoff::Action act = smu.gfxoff.disable_hw();
+            if (act == rdna4gfxoff::Action::SendDisallow) {
+                if (!dev.smuOnline) {
+                    smu.gfxoff.finish_disable(false);
+                    result = kIOReturnNotReady;
+                } else {
+                    const kern_return_t kr = smu_send_msg(dev, PPSMC::DisallowGfxOff);
+                    smu.gfxoff.finish_disable(kr == kIOReturnSuccess);
+                    result = kr;
+                }
+            }
         }
-        const kern_return_t kr = smu_send_msg(dev, PPSMC::DisallowGfxOff);
-        if (kr != kIOReturnSuccess) {
-            return kr;
-        }
-        smu.gfxoff.finish_disable(true);
-    }
 
-    if (gGfxOffSmu == &smu) {
-        gGfxOffDev = nullptr;
-        gGfxOffSmu = nullptr;
+        if (result == kIOReturnSuccess && gGfxOffSmu == &smu) {
+            gGfxOffDev = nullptr;
+            gGfxOffSmu = nullptr;
+        }
     }
+    // Destroy workloop timer outside SmuSeq to avoid AB-BA deadlock with timer callback.
     gfxoff_destroy_timer();
-    return kIOReturnSuccess;
+    return result;
 }
 
 kern_return_t gfx_off_power_event(DeviceContext &dev, SMUContext &smu, GfxOffPowerEvent ev) {
-    SmuSeq seq;
-    if (!seq.held) return kIOReturnNoResources;
+    kern_return_t result = kIOReturnBadArgument;
+    bool needSync = false;
+    {
+        SmuSeq seq;
+        if (!seq.held) return kIOReturnNoResources;
 
-    switch (ev) {
-    case GfxOffPowerEvent::WillSleep: {
-        compute_power_stop(/*detach=*/false);
-        gfxoff_cancel_idle_timer_locked();
-        const rdna4gfxoff::Action act = smu.gfxoff.disable_hw();
-        kern_return_t kr = kIOReturnSuccess;
-        if (act == rdna4gfxoff::Action::SendDisallow && dev.smuOnline) {
-            kr = smu_send_msg(dev, PPSMC::DisallowGfxOff);
-            smu.gfxoff.finish_disable(kr == kIOReturnSuccess);
+        switch (ev) {
+        case GfxOffPowerEvent::WillSleep: {
+            compute_power_stop(/*detach=*/false);
+            const rdna4gfxoff::Action act = smu.gfxoff.disable_hw();
+            kern_return_t kr = kIOReturnSuccess;
+            if (act == rdna4gfxoff::Action::SendDisallow && dev.smuOnline) {
+                kr = smu_send_msg(dev, PPSMC::DisallowGfxOff);
+                smu.gfxoff.finish_disable(kr == kIOReturnSuccess);
+            }
+            smu.sleepPending           = true;
+            dev.gfxoffPowerQuarantined = true;
+            smu.displayWakePhase       = smu.shutdownSeen ? 0u : 1u;
+            smu.displayWakeDev         = smu.shutdownSeen ? nullptr : &dev;
+            needSync                   = true;
+            result                     = kr;
+            break;
         }
-        smu.sleepPending           = true;
-        dev.gfxoffPowerQuarantined = true;
-        smu.displayWakePhase       = smu.shutdownSeen ? 0u : 1u;
-        smu.displayWakeDev         = smu.shutdownSeen ? nullptr : &dev;
-        return kr;
-    }
 
-    case GfxOffPowerEvent::WillNotSleep: {
-        if (smu.wakeUnverified || smu.shutdownSeen) {
-            return kIOReturnNotReady;
+        case GfxOffPowerEvent::WillNotSleep: {
+            if (smu.wakeUnverified || smu.shutdownSeen) {
+                result = kIOReturnNotReady;
+                break;
+            }
+            if (smu.sleepPending) {
+                smu.sleepPending           = false;
+                dev.gfxoffPowerQuarantined = false;
+                smu.gfxoff.hw_enabled      = false;
+                smu.gfxoff.pending_allow   = false;
+                smu.displayWakePhase       = 0u;
+                smu.displayWakeDev         = nullptr;
+                needSync                   = true;
+            }
+            result = kIOReturnSuccess;
+            break;
         }
-        if (smu.sleepPending) {
-            smu.sleepPending           = false;
-            dev.gfxoffPowerQuarantined = false;
-            smu.gfxoff.hw_enabled      = false;
-            smu.gfxoff.pending_allow   = false;
+
+        case GfxOffPowerEvent::WillPowerOn: {
+            smu.wakeUnverified         = true;
+            dev.gfxoffPowerQuarantined = true;
+            if (!smu.shutdownSeen && smu.displayWakeDev == &dev &&
+                (smu.displayWakePhase == 1u || smu.displayWakePhase == 2u)) {
+                smu.displayWakePhase = 2u;
+            } else {
+                smu.displayWakePhase = 0u;
+                smu.displayWakeDev   = nullptr;
+            }
+            result = kIOReturnSuccess;
+            break;
+        }
+
+        case GfxOffPowerEvent::HasPoweredOn: {
+            smu.wakeUnverified         = true;
+            dev.gfxoffPowerQuarantined = true;
+            if (!smu.shutdownSeen && smu.displayWakeDev == &dev &&
+                (smu.displayWakePhase == 2u || smu.displayWakePhase == 3u)) {
+                smu.displayWakePhase = 3u;
+            } else {
+                smu.displayWakePhase = 0u;
+                smu.displayWakeDev   = nullptr;
+            }
+            result = kIOReturnSuccess;
+            break;
+        }
+
+        case GfxOffPowerEvent::Shutdown: {
+            compute_power_stop(/*detach=*/false);
+            const rdna4gfxoff::Action act = smu.gfxoff.disable_hw();
+            if (act == rdna4gfxoff::Action::SendDisallow && dev.smuOnline && !smu.wakeUnverified) {
+                const kern_return_t kr = smu_send_msg(dev, PPSMC::DisallowGfxOff);
+                smu.gfxoff.finish_disable(kr == kIOReturnSuccess);
+            }
+            smu.shutdownSeen           = true;
+            smu.sleepPending           = true;
+            smu.wakeUnverified         = true;
+            dev.gfxoffPowerQuarantined = true;
             smu.displayWakePhase       = 0u;
             smu.displayWakeDev         = nullptr;
+            needSync                   = true;
+            result                     = kIOReturnSuccess;
+            break;
         }
-        return kIOReturnSuccess;
-    }
-
-    case GfxOffPowerEvent::WillPowerOn: {
-        smu.wakeUnverified         = true;
-        dev.gfxoffPowerQuarantined = true;
-        if (!smu.shutdownSeen && smu.displayWakeDev == &dev &&
-            (smu.displayWakePhase == 1u || smu.displayWakePhase == 2u)) {
-            smu.displayWakePhase = 2u;
-        } else {
-            smu.displayWakePhase = 0u;
-            smu.displayWakeDev   = nullptr;
         }
-        return kIOReturnSuccess;
     }
-
-    case GfxOffPowerEvent::HasPoweredOn: {
-        smu.wakeUnverified         = true;
-        dev.gfxoffPowerQuarantined = true;
-        if (!smu.shutdownSeen && smu.displayWakeDev == &dev &&
-            (smu.displayWakePhase == 2u || smu.displayWakePhase == 3u)) {
-            smu.displayWakePhase = 3u;
-        } else {
-            smu.displayWakePhase = 0u;
-            smu.displayWakeDev   = nullptr;
-        }
-        return kIOReturnSuccess;
+    if (needSync) {
+        gfxoff_sync_timer(smu);
     }
-
-    case GfxOffPowerEvent::Shutdown: {
-        compute_power_stop(/*detach=*/false);
-        gfxoff_cancel_idle_timer_locked();
-        const rdna4gfxoff::Action act = smu.gfxoff.disable_hw();
-        if (act == rdna4gfxoff::Action::SendDisallow && dev.smuOnline && !smu.wakeUnverified) {
-            const kern_return_t kr = smu_send_msg(dev, PPSMC::DisallowGfxOff);
-            smu.gfxoff.finish_disable(kr == kIOReturnSuccess);
-        }
-        smu.shutdownSeen           = true;
-        smu.sleepPending           = true;
-        smu.wakeUnverified         = true;
-        dev.gfxoffPowerQuarantined = true;
-        smu.displayWakePhase       = 0u;
-        smu.displayWakeDev         = nullptr;
-        return kIOReturnSuccess;
-    }
-    }
-    return kIOReturnBadArgument;
+    return result;
 }
 
 void gfx_off_s3_reset(DeviceContext &dev, SMUContext &smu) {
@@ -531,6 +741,7 @@ void gfx_off_s3_reset(DeviceContext &dev, SMUContext &smu) {
     smu.displayWakePhase       = 0u;
     smu.displayWakeDev         = nullptr;
     dev.gfxoffPowerQuarantined = false;
+    smu.gfxoff                 = rdna4gfxoff::GuardState{};
     compute_power_on_resume();
 }
 
@@ -562,120 +773,198 @@ void smu_idle_dpm_start(DeviceContext &dev, SMUContext &smu,
                         bool dpmEnabled, bool idleClamp,
                         IdleDpmBusyFn hwBusyFn, void *hwBusyCtx,
                         IdleDpmBusyFn kcqBusyFn, void *kcqBusyCtx) {
+    smu_idle_dpm_stop(/*unclampGfxclk=*/false);
+
+#ifdef KERNEL
+    if (__atomic_load_n(&gIdleDpmCtlLock, __ATOMIC_ACQUIRE) == nullptr) {
+        IOLock *l = IOLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l,
+                                      reinterpret_cast<void *volatile *>(&gIdleDpmCtlLock))) {
+            IOLockFree(l);
+        }
+    }
+#endif
+
     const uint64_t nowNs = power_now_ns();
     {
         SmuSeq seq;
         if (!seq.held) return;
-        gIdleDev       = &dev;
-        gIdleSmu       = &smu;
-        gIdleHwBusyFn  = hwBusyFn;
-        gIdleHwBusyCtx = hwBusyCtx;
         smu.idleDpm.init(dpmEnabled, idleClamp, nowNs);
-        idle_publish_low(&smu);
+        gIdleDpmDev     = &dev;
+        gIdleDpmSmu     = &smu;
+        gIdleDpmBusyFn  = hwBusyFn;
+        gIdleDpmBusyCtx = hwBusyCtx;
+        __atomic_store_n(&gIdleDpmLastActNs, nowNs, __ATOMIC_RELEASE);
+        __atomic_store_n(&gIdleDpmWantBoost, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gIdleDpmLightSubmits, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gIdleDpmLowProbeArmed, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gIdleDpmInLow, 0u, __ATOMIC_RELEASE);
     }
     compute_power_init(dev, smu, kcqBusyFn, kcqBusyCtx);
+    const bool idleActive = smu.idleDpm.active();
 
 #ifdef KERNEL
-    if (!gIdleWL) {
-        gIdleWL = IOWorkLoop::workLoop();
-        if (gIdleWL) {
-            gIdleTimer = IOTimerEventSource::timerEventSource(gIdleWL, &idle_dpm_timer_cb);
-            if (!gIdleTimer || gIdleWL->addEventSource(gIdleTimer) != kIOReturnSuccess) {
-                if (gIdleTimer) { gIdleTimer->release(); gIdleTimer = nullptr; }
-                gIdleWL->release();
-                gIdleWL = nullptr;
-            } else {
-                (void)gIdleTimer->setTimeoutMS(kIdlePollMs);
-            }
+    IOWorkLoop *wl = IOWorkLoop::workLoop();
+    if (!wl) return;
+    IOTimerEventSource *timer = IOTimerEventSource::timerEventSource(wl, &idle_dpm_timer_cb);
+    if (!timer || wl->addEventSource(timer) != kIOReturnSuccess) {
+        if (timer) timer->release();
+        wl->release();
+        return;
+    }
+    timer->enable();
+
+    IOLock *l = __atomic_load_n(&gIdleDpmCtlLock, __ATOMIC_ACQUIRE);
+    if (l) IOLockLock(l);
+    gIdleDpmWorkLoop = wl;
+    gIdleDpmTimer    = timer;
+    __atomic_store_n(&gIdleDpmInCb, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gIdleDpmTimerArmed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gIdleDpmStopping, 0u, __ATOMIC_RELEASE);
+    if (idleActive) {
+        __atomic_store_n(&gIdleDpmTimerArmed, 1u, __ATOMIC_SEQ_CST);
+        if (timer->setTimeoutMS(kIdleDpmPollMs) != kIOReturnSuccess) {
+            __atomic_store_n(&gIdleDpmTimerArmed, 0u, __ATOMIC_RELEASE);
         }
     }
+    if (l) IOLockUnlock(l);
+#else
+    (void)idleActive;
+    __atomic_store_n(&gIdleDpmInCb, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gIdleDpmTimerArmed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gIdleDpmStopping, 0u, __ATOMIC_RELEASE);
 #endif
 }
 
 void smu_idle_dpm_stop(bool unclampGfxclk) {
+    __atomic_store_n(&gIdleDpmStopping, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gIdleDpmInLow, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gIdleDpmWantBoost, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gIdleDpmLightSubmits, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gIdleDpmLowProbeArmed, 0u, __ATOMIC_RELEASE);
+
 #ifdef KERNEL
-    if (gIdleTimer && gIdleWL) {
-        gIdleTimer->cancelTimeout();
-        gIdleWL->removeEventSource(gIdleTimer);
+    IOTimerEventSource *timer = nullptr;
+    IOWorkLoop         *wl    = nullptr;
+    IOLock *l = __atomic_load_n(&gIdleDpmCtlLock, __ATOMIC_ACQUIRE);
+    if (l) IOLockLock(l);
+    timer = gIdleDpmTimer;    gIdleDpmTimer    = nullptr;
+    wl    = gIdleDpmWorkLoop; gIdleDpmWorkLoop = nullptr;
+    if (l) IOLockUnlock(l);
+
+    if (timer) {
+        timer->cancelTimeout();
+        timer->disable();
+        if (wl) wl->removeEventSource(timer);
     }
-    if (gIdleTimer) { gIdleTimer->release(); gIdleTimer = nullptr; }
-    if (gIdleWL)    { gIdleWL->release();    gIdleWL    = nullptr; }
+    for (uint32_t ms = 0u;
+         ms < 2500u && __atomic_load_n(&gIdleDpmInCb, __ATOMIC_ACQUIRE) != 0u;
+         ++ms) {
+        IOSleep(1);
+    }
+    if (timer) timer->release();
+    if (wl)    wl->release();
 #endif
+    __atomic_store_n(&gIdleDpmTimerArmed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gIdleDpmInCb, 0u, __ATOMIC_RELEASE);
 
     compute_power_stop(/*detach=*/true);
 
-    DeviceContext *dev = gIdleDev;
-    SMUContext    *smu = gIdleSmu;
-    if (unclampGfxclk && dev && smu) {
-        (void)smu_teardown_unclamp_gfxclk(*dev, *smu);
-    } else if (smu) {
-        smu->idleDpm.currentState    = rdna4pwr::IdleDpmGovernor::kStateAuto;
-        smu->idleDpm.lowProbePending = false;
+    SmuSeq seq;
+    if (seq.held) {
+        if (unclampGfxclk && gIdleDpmDev && gIdleDpmSmu) {
+            (void)smu_teardown_unclamp_gfxclk(*gIdleDpmDev, *gIdleDpmSmu);
+        } else if (gIdleDpmSmu) {
+            gIdleDpmSmu->idleDpm.currentState    = rdna4pwr::IdleDpmGovernor::kStateAuto;
+            gIdleDpmSmu->idleDpm.lowProbePending = false;
+        }
+        gIdleDpmDev     = nullptr;
+        gIdleDpmSmu     = nullptr;
+        gIdleDpmBusyFn  = nullptr;
+        gIdleDpmBusyCtx = nullptr;
     }
-    gIdleDev       = nullptr;
-    gIdleSmu       = nullptr;
-    gIdleHwBusyFn  = nullptr;
-    gIdleHwBusyCtx = nullptr;
-    __atomic_store_n(&gIdleIsLow, 0u, __ATOMIC_RELEASE);
 }
 
 void smu_idle_dpm_note_activity(bool canBlock, bool heavy) {
-    const uint64_t nowNs = power_now_ns();
-    __atomic_store_n(&gIdleLastActNs, nowNs, __ATOMIC_RELEASE);
-    if (heavy) {
-        __atomic_store_n(&gIdleHeavyPending, 1u, __ATOMIC_RELEASE);
-    } else {
-        __atomic_fetch_add(&gIdleLightSubmits, 1u, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&gIdleDpmStopping, __ATOMIC_ACQUIRE) != 0u) return;
+
+    if (!heavy) {
+        const uint32_t cnt = __atomic_add_fetch(&gIdleDpmLightSubmits, 1u, __ATOMIC_ACQ_REL);
+        if (__atomic_load_n(&gIdleDpmInLow, __ATOMIC_ACQUIRE) == 0u) return;
+        if (cnt < rdna4pwr::kIdleDpmBoostSubmits) {
+            if (__atomic_exchange_n(&gIdleDpmLowProbeArmed, 1u, __ATOMIC_SEQ_CST) == 0u) {
+                smu_idle_dpm_kick_async_ms(rdna4pwr::kIdleDpmBusyProbeMs, /*overrideArmed=*/false);
+            }
+            return;
+        }
     }
 
+    const uint64_t nowNs = power_now_ns();
+    __atomic_store_n(&gIdleDpmLastActNs, nowNs, __ATOMIC_RELEASE);
+
+    if (__atomic_load_n(&gIdleDpmInLow, __ATOMIC_ACQUIRE) == 0u) return;
+
     if (!canBlock) {
-        if (heavy && __atomic_load_n(&gIdleIsLow, __ATOMIC_ACQUIRE) != 0u) {
-            smu_idle_dpm_kick_async(/*immediate=*/true);
+        if (__atomic_exchange_n(&gIdleDpmWantBoost, 1u, __ATOMIC_SEQ_CST) == 0u) {
+            smu_idle_dpm_kick_async_ms(0u, /*overrideArmed=*/true);
         }
         return;
     }
 
-    if (heavy && __atomic_load_n(&gIdleIsLow, __ATOMIC_ACQUIRE) != 0u) {
+    bool needRearm = false;
+    {
         SmuSeq seq;
-        if (!seq.held || !gIdleDev || !gIdleSmu) return;
-        const auto act = gIdleSmu->idleDpm.on_activity(nowNs);
-        if (act == rdna4pwr::IdleDpmAction::SetAuto &&
-            gIdleDev->smuOnline && !gIdleDev->graphicsPowerQuarantined() &&
-            !gIdleSmu->sleepPending && !gIdleSmu->wakeUnverified) {
-            const kern_return_t kr = smu_set_power_state(*gIdleDev, SMUPowerState::Auto);
-            gIdleSmu->idleDpm.commit(act, kr == kIOReturnSuccess);
-            idle_publish_low(gIdleSmu);
+        if (!seq.held) return;
+        if (__atomic_load_n(&gIdleDpmStopping, __ATOMIC_ACQUIRE) != 0u) return;
+        DeviceContext *dev = gIdleDpmDev;
+        SMUContext    *smu = gIdleDpmSmu;
+        if (!dev || !smu || !dev->smuOnline || dev->graphicsPowerQuarantined() ||
+            smu->sleepPending || smu->wakeUnverified) {
+            return;
+        }
+        rdna4pwr::IdleDpmGovernor &gov = smu->idleDpm;
+        const rdna4pwr::IdleDpmAction act = gov.on_activity(nowNs);
+        if (act == rdna4pwr::IdleDpmAction::SetAuto) {
+            const kern_return_t r = smu_set_power_state(*dev, SMUPowerState::Auto);
+            gov.commit(act, r == kIOReturnSuccess);
+            if (r == kIOReturnSuccess) {
+                __atomic_store_n(&gIdleDpmLightSubmits, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gIdleDpmLowProbeArmed, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gIdleDpmInLow, 0u, __ATOMIC_RELEASE);
+                needRearm = true;
+            }
+        } else if (!gov.active() || !gov.is_low()) {
+            __atomic_store_n(&gIdleDpmLightSubmits, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gIdleDpmLowProbeArmed, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gIdleDpmInLow, 0u, __ATOMIC_RELEASE);
+            needRearm = gov.active();
         }
     }
+    if (needRearm) smu_idle_dpm_arm_timer_ms(kIdleDpmPollMs);
 }
 
 void smu_idle_dpm_manual_override(uint32_t state) {
     SmuSeq seq;
-    if (!seq.held || !gIdleSmu) return;
-    gIdleSmu->idleDpm.on_manual_override(state);
-    idle_publish_low(gIdleSmu);
+    if (!seq.held) return;
+    if (gIdleDpmSmu) {
+        gIdleDpmSmu->idleDpm.on_manual_override(state);
+    }
+    __atomic_store_n(&gIdleDpmInLow, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gIdleDpmWantBoost, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gIdleDpmLightSubmits, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gIdleDpmLowProbeArmed, 0u, __ATOMIC_RELEASE);
 }
 
 bool smu_idle_dpm_is_low() {
-    return __atomic_load_n(&gIdleIsLow, __ATOMIC_ACQUIRE) != 0u;
+    return __atomic_load_n(&gIdleDpmInLow, __ATOMIC_ACQUIRE) != 0u;
 }
 
 void smu_idle_dpm_kick_async(bool immediate) {
-#ifdef KERNEL
-    if (gIdleTimer) {
-        (void)gIdleTimer->setTimeoutMS(immediate ? kIdleKickMs : kIdlePollMs);
-    }
-#else
-    (void)immediate;
-#endif
+    smu_idle_dpm_kick_async_ms(immediate ? 0u : kIdleDpmPollMs, immediate);
 }
 
 void smu_idle_dpm_arm_poll() {
-#ifdef KERNEL
-    if (gIdleTimer) {
-        (void)gIdleTimer->setTimeoutMS(kIdlePollMs);
-    }
-#endif
+    smu_idle_dpm_arm_timer_ms(kIdleDpmPollMs);
 }
 
 } // namespace amdgpu

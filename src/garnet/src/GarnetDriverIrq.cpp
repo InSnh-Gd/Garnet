@@ -68,9 +68,13 @@ void GarnetDriver::teardownInterrupts() {
 
 void GarnetDriver::publishInterruptCounters() {
     setProperty("Garnet,IRQArmed", __atomic_load_n(&irqArmed, __ATOMIC_ACQUIRE) != 0u);
+    setProperty("Garnet,IRQCount", irqTotal, 64);
+    setProperty("Garnet,IRQEntries", irqTotal, 64);
     setProperty("Garnet,IRQTotal", irqTotal, 64);
+    setProperty("Garnet,IRQEop", irqCpEop, 64);
     setProperty("Garnet,IRQCpEop", irqCpEop, 64);
     setProperty("Garnet,IRQFaults", irqVmFaults, 64);
+    setProperty("Garnet,IRQCPErrors", irqCpErrors, 64);
     setProperty("Garnet,IRQCpErrors", irqCpErrors, 64);
     setProperty("Garnet,IRQDce", irqDce, 64);
     setProperty("Garnet,IRQVcn", irqVcn, 64);

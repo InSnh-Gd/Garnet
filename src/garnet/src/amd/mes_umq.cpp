@@ -245,7 +245,8 @@ kern_return_t MesUmqManager::createQueue(const DeviceContext &dev,
     mesIn.gang_global_priority_level = 2u; // Normal
     mesIn.gang_context_addr          = gangCtxVa;
     mesIn.process_context_addr       = procCtxVa;
-    mesIn.page_table_base_addr       = rootPa;
+    // MES firmware writes page_table_base_addr directly into GCVM CONTEXTn_PAGE_TABLE_BASE_ADDR.
+    mesIn.page_table_base_addr       = rootPa | PTEFlags::VALID;
     mesIn.flags                      = 0u; // Native UMQ (NOT map_legacy_kq)
     mesIn.process_va_start           = 0ull;
     mesIn.process_va_end             = GARNET_UMQ_PROCESS_VA_END_PFN;

@@ -146,7 +146,7 @@ void publish_gva_properties(IOService *accel) {
         decCap->release();
     }
 
-    // IOGVAHEVCEncodeCapabilities: profiles [1, 2], VTMaxEncodeLevel = 183 (Level 6.1), Q=50, R=350.
+    // IOGVAHEVCEncodeCapabilities: profiles [1, 2], VTPerProfileDetails -> VTMaxEncodeLevel = 183, Q=50, R=350.
     if (OSDictionary *encCap = OSDictionary::withCapacity(4)) {
         if (OSArray *profs = OSArray::withCapacity(2)) {
             for (uint32_t p = 1u; p <= 2u; ++p) {
@@ -158,9 +158,20 @@ void publish_gva_properties(IOService *accel) {
             encCap->setObject("VTSupportedProfileArray", profs);
             profs->release();
         }
-        if (OSNumber *lvl = OSNumber::withNumber(garnetmetal::kGvaHevcMaxEncodeLevel, 32)) {
-            encCap->setObject("VTMaxEncodeLevel", lvl);
-            lvl->release();
+        if (OSDictionary *perProf = OSDictionary::withCapacity(2)) {
+            const char *pKeys[2] = { "1", "2" };
+            for (unsigned i = 0u; i < 2u; ++i) {
+                if (OSDictionary *d = OSDictionary::withCapacity(1)) {
+                    if (OSNumber *lvl = OSNumber::withNumber(garnetmetal::kGvaHevcMaxEncodeLevel, 32)) {
+                        d->setObject("VTMaxEncodeLevel", lvl);
+                        lvl->release();
+                    }
+                    perProf->setObject(pKeys[i], d);
+                    d->release();
+                }
+            }
+            encCap->setObject("VTPerProfileDetails", perProf);
+            perProf->release();
         }
         if (OSNumber *q = OSNumber::withNumber(garnetmetal::kGvaEncodeQualityRating, 32)) {
             encCap->setObject("VTQualityRating", q);

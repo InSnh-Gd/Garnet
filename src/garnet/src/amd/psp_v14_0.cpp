@@ -667,6 +667,7 @@ kern_return_t psp_fw_buf_stage(DeviceContext &dev, PSPContext &psp,
 
     if (psp.fwBufSysmemCPU != nullptr) {
         memcpy(static_cast<uint8_t *>(psp.fwBufSysmemCPU) + slotOff, bytes, size);
+        sysmem_wmb();
     } else {
         if (!bar0_range_ok(dev, psp.fwBufVRAMOffset + slotOff, size)) return kIOReturnNoSpace;
         bar0_memcpy_to_vram(dev, psp.fwBufVRAMOffset + slotOff, bytes, size);

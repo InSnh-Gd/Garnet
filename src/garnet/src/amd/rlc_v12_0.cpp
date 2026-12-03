@@ -228,22 +228,40 @@ rlc_set_clock_gating(const DeviceContext &dev, bool enable, bool includeSdma1)
     const uint32_t pollReg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 0, 0x0F62u); // CP_RB_WPTR_POLL_CNTL
     const uint32_t intReg  = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 0, 0x1DE9u); // CP_INT_CNTL
     const uint32_t intR0   = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 0, 0x1E0Au); // CP_INT_CNTL_RING0
+    // SDMA0/1_RLC_CGCG_CTRL live in GC BASE_IDX 0 (gc_12_0_0_offset.h).
+    const uint32_t sdma0Reg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 0, 0x0055u);
+    const uint32_t sdma1Reg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 0, 0x0655u);
 
-    WREG32(dev, cgttReg, rdna4pwr::gfx12_cgtt_mgcg_override(RREG32(dev, cgttReg), enable));
-    WREG32(dev, cgcgReg, rdna4pwr::gfx12_cgcg_cgls_ctrl(RREG32(dev, cgcgReg), enable));
-    WREG32(dev, cgcg3d,  rdna4pwr::gfx12_cgcg_cgls_ctrl(RREG32(dev, cgcg3d),  enable));
-    WREG32(dev, pollReg, rdna4pwr::gfx12_cp_rb_wptr_poll_cntl(RREG32(dev, pollReg)));
-    WREG32(dev, intReg,  rdna4pwr::gfx12_cp_int_cntl_idle(RREG32(dev, intReg), enable));
-    WREG32(dev, intR0,   rdna4pwr::gfx12_cp_int_cntl_idle(RREG32(dev, intR0),  enable));
+    auto write_if_changed = [&](uint32_t reg, uint32_t next, uint32_t prev) {
+        if (next != prev) WREG32(dev, reg, next);
+    };
 
-    if (dev.ip.isResolved(IPBlock::SDMA0, 0)) {
-        const uint32_t s0 = SOC15_REG_OFFSET_BIDX(dev, IPBlock::SDMA0, 0, 0x0055u);
-        WREG32(dev, s0, rdna4pwr::gfx12_sdma_rlc_cgcg_ctrl(RREG32(dev, s0), enable));
+    const uint32_t preMgcg   = RREG32(dev, cgttReg);
+    const uint32_t preCgcg   = RREG32(dev, cgcgReg);
+    const uint32_t preCgcg3d = RREG32(dev, cgcg3d);
+    write_if_changed(cgttReg, rdna4pwr::gfx12_cgtt_mgcg_override(preMgcg, enable), preMgcg);
+    write_if_changed(cgcgReg, rdna4pwr::gfx12_cgcg_cgls_ctrl(preCgcg, enable), preCgcg);
+    write_if_changed(cgcg3d,  rdna4pwr::gfx12_cgcg_cgls_ctrl(preCgcg3d, enable), preCgcg3d);
+
+    // Match Linux gfx_v12_0.c: CP_RB_WPTR_POLL_CNTL, CP_INT_CNTL, and SDMA*_RLC_CGCG_CTRL
+    // are programmed on enable only (never cleared on disable).
+    if (enable) {
+        const uint32_t prePoll = RREG32(dev, pollReg);
+        write_if_changed(pollReg, rdna4pwr::gfx12_cp_rb_wptr_poll_cntl(prePoll), prePoll);
+
+        const uint32_t preInt = RREG32(dev, intReg);
+        write_if_changed(intReg, rdna4pwr::gfx12_cp_int_cntl_idle(preInt, true), preInt);
+
+        const uint32_t preSdma0 = RREG32(dev, sdma0Reg);
+        write_if_changed(sdma0Reg, rdna4pwr::gfx12_sdma_rlc_cgcg_ctrl(preSdma0, true), preSdma0);
         if (includeSdma1) {
-            const uint32_t s1 = SOC15_REG_OFFSET_BIDX(dev, IPBlock::SDMA0, 0, 0x0655u);
-            WREG32(dev, s1, rdna4pwr::gfx12_sdma_rlc_cgcg_ctrl(RREG32(dev, s1), enable));
+            const uint32_t preSdma1 = RREG32(dev, sdma1Reg);
+            write_if_changed(sdma1Reg, rdna4pwr::gfx12_sdma_rlc_cgcg_ctrl(preSdma1, true), preSdma1);
         }
     }
+
+    const uint32_t preR0 = RREG32(dev, intR0);
+    write_if_changed(intR0, rdna4pwr::gfx12_cp_int_cntl_idle(preR0, enable), preR0);
 
     (void)rlc_safe_mode(dev, false);
     RLC_LOG("clock_gating: %s (sdma1=%u)", enable ? "enabled" : "disabled", includeSdma1 ? 1u : 0u);

@@ -35,7 +35,12 @@ struct Suite {
 };
 
 void test_g6_abi_and_route_boundaries(Suite &s) {
-    s.check(killswitch_is_action(kActKillSwitch) && !killswitch_is_action(0u), "killswitch action id");
+    s.check(kActKillSwitch == 115u && killswitch_is_action(kActKillSwitch) &&
+            !killswitch_is_action(111u) && !killswitch_is_action(0u),
+            "killswitch action id is 115 (does not collide with 111)");
+    s.check(killswitch_arg_ok(kKillSwitchOff) && killswitch_arg_ok(kKillSwitchOn) &&
+            killswitch_arg_ok(kKillSwitchQuery) && !killswitch_arg_ok(3ull),
+            "killswitch arg bounds (0..2)");
     s.check(vcn_control_is_action(kActVcnControl) && !vcn_control_is_action(kActKillSwitch), "vcn control action id");
 
     // Verify route validity and distinct bringup vs accelerator selector spaces

@@ -95,46 +95,92 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
         return kIOReturnAborted;
     }
 
-    ScopedLock rl(gRingLock);
-    ++gG2Stat.attempts;
-    const uint64_t emitted = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
-    const uint64_t retired = gfx_seq_read();
+    const bool isDiag = (why != nullptr && strcmp(why, "g1-diag-trigger") == 0);
+
+    // 1. Inspect guilty owner and recovery budget under gRingLock, then release gRingLock
+    //    BEFORE taking gVmidLock / gSessionTableLock (canonical order: gVmidLock -> gRingLock).
+    uint64_t emitted = 0ull;
     uint32_t guiltySlot = suspectSlot;
     uint32_t guiltyId   = suspectId;
-    if (guiltySlot >= kMaxSessions) {
-        const rdna4native::g2::Guilty g = rdna4native::g2::guilty_of(gOwners, retired, emitted);
-        if (g.known && g.slot != rdna4native::g2::kOwnerKernel && g.slot < kMaxSessions) {
-            guiltySlot = g.slot;
-            guiltyId   = g.sessId;
-        }
-    }
-
-    if (guiltySlot < kMaxSessions && guiltyId != 0u) {
-        Session *gs = __atomic_load_n(&gSlot[guiltySlot], __ATOMIC_ACQUIRE);
-        if (gs && __atomic_load_n(&gs->id, __ATOMIC_ACQUIRE) == guiltyId) {
-            __atomic_store_n(&gs->poisoned, true, __ATOMIC_RELEASE);
-            __atomic_store_n(&gs->guilty, true, __ATOMIC_RELEASE);
-            if (gParkRootPa != 0ull) {
-                ScopedLock vl(gVmidLock);
-                const uint32_t bv = __atomic_load_n(&gs->boundVmid, __ATOMIC_ACQUIRE);
-                const bool stillOwns = (bv != 0u) &&
-                    (gs->ws ? (bv == kNativeVmid)
-                            : (gVmidPool.ownerOf(bv) == reinterpret_cast<uintptr_t>(gs)));
-                if (stillOwns) {
-                    (void)program_root(bv, gParkRootPa);
-                    (void)flush_vmid(bv);
-                }
+    uint32_t resetVmid  = 0u;
+    bool guiltyKnown = false;
+    uint64_t priorAttempts = 0ull;
+    {
+        ScopedLock rl(gRingLock);
+        emitted = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
+        const uint64_t retired = gfx_seq_read();
+        priorAttempts = gG2Stat.attempts + gKcqResetStat.attempts;
+        if (guiltySlot < kMaxSessions && guiltyId != 0u) {
+            guiltyKnown = true;
+        } else {
+            const rdna4native::g2::Guilty g = rdna4native::g2::guilty_of(gOwners, retired, emitted);
+            if (g.known && g.slot != rdna4native::g2::kOwnerKernel && g.slot < kMaxSessions) {
+                guiltyKnown = true;
+                guiltySlot  = g.slot;
+                guiltyId    = g.sessId;
+                resetVmid   = g.vmid;
             }
         }
     }
+
+    Session *gs = (guiltyKnown && guiltySlot < kMaxSessions && guiltyId != 0u)
+                      ? __atomic_load_n(&gSlot[guiltySlot], __ATOMIC_ACQUIRE)
+                      : nullptr;
+    const bool isUser = (gs != nullptr && gs->open &&
+                         __atomic_load_n(&gs->id, __ATOMIC_ACQUIRE) == guiltyId);
+    const bool isWs = isUser && gs->ws;
+
+    if (!isDiag) {
+        const uint32_t act = rdna4native::g2::stall_action_budgeted(
+            multi_on(), guiltyKnown, guiltySlot, isUser, isWs,
+            mes_timeout_seen(), /*g1Holds=*/false, priorAttempts);
+        if (act != rdna4native::g2::kStallRecover) {
+            AMDGPU_LOG("hang", "g2_recover: latching HUNG (why=%s slot=%u id=%u ws=%u attempts=%llu)",
+                       why ? why : "?", guiltySlot, guiltyId, isWs ? 1u : 0u,
+                       static_cast<unsigned long long>(priorAttempts));
+            hang_announce(why ? why : "g2-stall-latch");
+            return kIOReturnAborted;
+        }
+    }
+
+    // Record app-policy strike outside ring/VMID locks (gSessionTableLock).
+    if (isUser && gs->isApp && gs->appKey != 0ull) {
+        n1c_video_strike(gs->appKey);
+    }
+
+    // Poison guilty session and park its VMID under gVmidLock BEFORE taking gRingLock.
+    if (isUser) {
+        __atomic_store_n(&gs->poisoned, true, __ATOMIC_RELEASE);
+        __atomic_store_n(&gs->guilty, true, __ATOMIC_RELEASE);
+        ScopedLock vl(gVmidLock);
+        const uint32_t bv = __atomic_load_n(&gs->boundVmid, __ATOMIC_ACQUIRE);
+        if (bv != 0u) resetVmid = bv;
+        const bool stillOwns = (bv != 0u) &&
+            (gs->ws ? (bv == kNativeVmid)
+                    : (gVmidPool.ownerOf(bv) == reinterpret_cast<uintptr_t>(gs)));
+        if (stillOwns && gParkRootPa != 0ull) {
+            (void)program_root(bv, gParkRootPa);
+        }
+    }
+
+    ScopedGfxOffGuard gfxGuard(*gCtx->dev);
+    if (!gfxGuard.ok()) {
+        ++gG2Stat.attempts;
+        AMDGPU_LOG("hang", "g2_recover: GFXOFF guard failed (%#x)", gfxGuard.status());
+        hang_announce("g2-gfxoff-failed");
+        return kIOReturnAborted;
+    }
+    ScopedLock rl(gRingLock);
+    ++gG2Stat.attempts;
+    emitted = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
 
     auto &dev = *gCtx->dev;
     auto &cp  = gCtx->cp;
     auto &mes = gCtx->mes;
 
-    // Reset and re-map KGQ via MES.
+    // Reset and re-map KGQ via MES, passing guilty VMID (not hardcoded 0).
     const kern_return_t resetKr = mes_reset_legacy_gfx_queue(
-        dev, mes, 0u, 0u, 0u, cp.mqd_bus, cp.doorbell_index, cp.wptr_gpu_addr);
+        dev, mes, 0u, 0u, resetVmid, cp.mqd_bus, cp.doorbell_index, cp.wptr_gpu_addr);
     const uint32_t rmFlags = mes_remove_after_reset_flags(resetKr == kIOReturnSuccess, mes.sched_version);
     const kern_return_t rmKr = mes_remove_hw_queue_flags(
         dev, mes, kMESQueueType_GFX, 0u, 0u, cp.doorbell_index, rmFlags);
@@ -144,7 +190,14 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
         return kIOReturnAborted;
     }
 
-    if (cp.ring_cpu) bzero(cp.ring_cpu, cp.ring_size_dwords * sizeof(uint32_t));
+    // Refill ring with Type-3 NOPs (never 0x00000000 Type-0 register writes).
+    if (cp.ring_cpu) {
+        auto *ring = static_cast<volatile uint32_t *>(cp.ring_cpu);
+        for (uint32_t i = 0u; i < cp.ring_size_dwords; ++i) {
+            ring[i] = cp_p3_nop1();
+        }
+        sysmem_wmb();
+    }
     cp.wptr = 0ull;
     if (cp.rptr_cpu) *cp.rptr_cpu = 0u;
     if (cp.wb_cpu) {
@@ -172,11 +225,20 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
         return kIOReturnAborted;
     }
 
+    const uint64_t recNowNs = n1c_now_ns();
+    __atomic_store_n(&gWc, cp.wptr, __ATOMIC_RELEASE);
+    {
+        ScopedLock hl(gHangLock);
+        gHang.hung        = false;
+        gHang.lastRetired = emitted;
+        gHang.tProgress   = recNowNs;
+    }
     ++gG2Stat.ok;
     gmc_clear_vm_faults(dev, gCtx->gmc);
-    garnet_telem::ring_acct_reset(gGfxAcct, emitted, n1c_now_ns());
+    garnet_telem::ring_acct_reset(gGfxAcct, emitted, recNowNs);
     n1c_irq_notify();
-    AMDGPU_LOG("hang", "g2_recover OK why=%s guiltySlot=%u id=%u", why ? why : "?", guiltySlot, guiltyId);
+    AMDGPU_LOG("hang", "g2_recover OK why=%s guiltySlot=%u id=%u vmid=%u",
+               why ? why : "?", guiltySlot, guiltyId, resetVmid);
     return kIOReturnSuccess;
 }
 
@@ -204,7 +266,12 @@ IOReturn gpu_gate(Session *s) {
 IOReturn n1c_g1_verb(uint32_t action, uint64_t arg, BringupContext &ctx, uint64_t *o) {
     (void)ctx;
     if (!o) return kIOReturnBadArgument;
-    if (!n1c_g1_latched_on()) return kIOReturnUnsupported;
+    // Always allow read-only hangstat (arg == 0) without requiring garnet-g1=1.
+    // Gate destructive reset triggers (arg == 1 / 2) behind n1c_g1_latched_on().
+    if (arg != 0ull) {
+        if (!n1c_g1_latched_on()) return kIOReturnUnsupported;
+        if (action != 104u || (arg != 1ull && arg != 2ull)) return kIOReturnBadArgument;
+    }
     o[0] = n1c_hung() ? 1ull : 0ull;
     o[1] = gG2Stat.attempts;
     o[2] = gG2Stat.ok;
@@ -238,7 +305,7 @@ IOReturn n1c_g2_stat(uint64_t page, uint64_t *o) {
         o[4] = __atomic_load_n(&gActiveSessions, __ATOMIC_ACQUIRE);
         o[5] = __atomic_load_n(&gGlobalPrtMaps, __ATOMIC_RELAXED);
         o[6] = __atomic_load_n(&gGpuTotalBusyNs, __ATOMIC_RELAXED);
-        o[7] = 0ull;
+        o[7] = n1c_hung() ? 1ull : 0ull;
     }
     return kIOReturnSuccess;
 }

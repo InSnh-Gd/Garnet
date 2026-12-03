@@ -336,6 +336,116 @@ int main() {
 		       "K-P1-5: capToFramebuffer=false retains 4K, 3440x1440, and 2560x1440 on 1024x768 console");
 	}
 
+	// DisplayID 1.2/1.3 Type I rev=1 timing acceptance (and rev=2 rejection).
+	{
+		uint8_t did[128] {};
+		did[0] = 0x70u; // DisplayID extension tag
+		did[1] = 0x13u; // version 1.3
+		did[2] = 23u;   // payload bytes
+		did[3] = 0x00u;
+		did[4] = 0x00u;
+		did[5] = 0x03u; // Type I timing
+		did[6] = 0x01u; // rev=1 (same 20-byte layout as rev=0)
+		did[7] = 20u;
+		uint8_t *t = did + 8;
+		// 3840x2160@144Hz CVT-RB2: hTotal=3920, vTotal=2254, pclk=1272.30 MHz (127230 * 10 kHz)
+		const uint32_t clkMinus1 = 127230u - 1u;
+		t[0] = static_cast<uint8_t>(clkMinus1 & 0xffu);
+		t[1] = static_cast<uint8_t>((clkMinus1 >> 8) & 0xffu);
+		t[2] = static_cast<uint8_t>((clkMinus1 >> 16) & 0xffu);
+		t[3] = 0x80u;
+		auto put16m1 = [](uint8_t *p, uint16_t v) {
+			const uint16_t m = static_cast<uint16_t>(v - 1u);
+			p[0] = static_cast<uint8_t>(m & 0xffu);
+			p[1] = static_cast<uint8_t>(m >> 8);
+		};
+		put16m1(t + 4, 3840u);
+		put16m1(t + 6, 80u);
+		put16m1(t + 8, 8u);
+		t[9] |= 0x80u;
+		put16m1(t + 10, 32u);
+		put16m1(t + 12, 2160u);
+		put16m1(t + 14, 94u);
+		put16m1(t + 16, 3u);
+		put16m1(t + 18, 8u);
+		uint32_t inner = 0u;
+		for (size_t i = 1u; i < 28u; ++i) inner += did[i];
+		did[28] = static_cast<uint8_t>(0u - inner);
+		fix_checksum(did);
+
+		rdna4edidmodes::DetailedTiming out[4] {};
+		const size_t n = rdna4edidmodes::parseDisplayIdBlock(did, out, 4u);
+		expect_u("DisplayID 1.3 Type I rev=1 extracts 1 timing", n, 1u);
+		expect_u("DisplayID 1.3 Type I rev=1 width", out[0].width, 3840u);
+		expect_u("DisplayID 1.3 Type I rev=1 height", out[0].height, 2160u);
+		expect(out[0].refreshMilliHz() >= 143500u && out[0].refreshMilliHz() <= 144500u,
+		       "DisplayID 1.3 Type I rev=1 ~144 Hz timing preserved");
+
+		// rev=2 remains rejected on DisplayID 1.x.
+		did[6] = 0x02u;
+		inner = 0u;
+		for (size_t i = 1u; i < 28u; ++i) inner += did[i];
+		did[28] = static_cast<uint8_t>(0u - inner);
+		fix_checksum(did);
+		expect_u("DisplayID 1.3 Type I rev=2 rejected", rdna4edidmodes::parseDisplayIdBlock(did, out, 4u), 0u);
+	}
+
+	// EDID 0xFD Range Limits: 0xFF/0xFF without H-rate offset bits must not cap high-refresh modes at 255 kHz.
+	{
+		uint8_t edid[128] {};
+		static constexpr uint8_t kHdr[8] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
+		std::memcpy(edid, kHdr, 8);
+		edid[18] = 1;
+		edid[19] = 4;
+		write_dtd(edid + 54, 533250u, 3840u, 160u, 48u, 32u, 2160u, 62u, 3u, 5u, true, false);
+		// Descriptor #1: 0xFD Range Limits, 48..160 Hz, saturated H-rate 0xFF/0xFF with d[4]=0x00
+		uint8_t *fd = edid + 72;
+		fd[3] = 0xFDu;
+		fd[4] = 0x00u;
+		fd[5] = 48u;
+		fd[6] = 160u;
+		fd[7] = 0xFFu;
+		fd[8] = 0xFFu;
+		fd[9] = 160u; // 1600 MHz
+		fix_checksum(edid);
+
+		rdna4edidmodes::DetailedTiming dtds[4] {};
+		rdna4edidmodes::Limits lim {};
+		(void)rdna4edidmodes::parseBaseBlock(edid, dtds, 4u, &lim);
+		expect(lim.valid, "0xFD range limits valid when H-rate saturated");
+		expect_u("0xFD saturated minHHz unconstrained (0)", lim.minHHz, 0u);
+		expect_u("0xFD saturated maxHHz unconstrained (0)", lim.maxHHz, 0u);
+		expect_u("0xFD saturated preserves maxRefreshMilliHz", lim.maxRefreshMilliHz, 160000u);
+
+		// Synthesized refresh steps above 100 Hz (e.g. 120/144 Hz at 3840x2160) are retained.
+		rdna4edidmodes::ModeList list {};
+		(void)rdna4edidmodes::build(edid, sizeof(edid), 3840u, 2160u, 3840u * 4u, list,
+		                            1600000000ULL, /*sameSizeOnly=*/true, /*synthesizeRefreshSteps=*/true);
+		bool has120 = false, has144 = false;
+		for (size_t i = 0u; i < list.count; ++i) {
+			const uint32_t mhz = list.modes[i].timing.refreshMilliHz();
+			if (mhz >= 119500u && mhz <= 120500u) has120 = true;
+			if (mhz >= 143500u && mhz <= 144500u) has144 = true;
+		}
+		expect(has120 && has144, "0xFD 0xFF/0xFF saturation does not cap synthesized high-refresh modes at 100 Hz");
+
+		// Explicit H-rate offset bit (d[4] & 0x0c != 0) or non-0xFF bounds are still honored.
+		fd[4] = 0x0Cu; // +255 kHz offset on both minH and maxH
+		fd[7] = 0xFFu;
+		fd[8] = 0xFFu;
+		fix_checksum(edid);
+		(void)rdna4edidmodes::parseBaseBlock(edid, dtds, 4u, &lim);
+		expect_u("0xFD with H-rate offset bits keeps 510 kHz maxHHz", lim.maxHHz, 510000u);
+
+		fd[4] = 0x00u;
+		fd[7] = 30u;
+		fd[8] = 200u;
+		fix_checksum(edid);
+		(void)rdna4edidmodes::parseBaseBlock(edid, dtds, 4u, &lim);
+		expect_u("0xFD normal minHHz preserved", lim.minHHz, 30000u);
+		expect_u("0xFD normal maxHHz preserved", lim.maxHHz, 200000u);
+	}
+
 	std::printf("edid_modes_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

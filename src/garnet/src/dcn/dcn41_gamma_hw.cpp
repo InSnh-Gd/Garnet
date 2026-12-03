@@ -54,7 +54,8 @@ bool kernel_dcn_wr32(void *, uint32_t segIdx, uint32_t regOff, uint32_t val) {
     if (!rdna4dcn::dcn_display_txn_ok("dcn-gamma")) {
         return false;
     }
-    const uint32_t absAddr = dcn41_abs(&rdna4dcn::gDcn.d, regOff, segIdx);
+    // dcn41_abs() is restricted to seg2; resolve seg1/2/3 via dcn41_abs_rd() then enforce dcn41_allow_write().
+    const uint32_t absAddr = dcn41_abs_rd(&rdna4dcn::gDcn.d, regOff, segIdx);
     if (absAddr == DCN41_BAD_OFFSET) {
         return false;
     }

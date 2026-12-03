@@ -278,18 +278,23 @@ void bo_release_locked(Session *s, uint32_t handle, uint32_t mode, DetachedSysMe
         }
         if (!leak && gCtx && b.vram.size != 0ull) {
             const bool needGl2Inv = bo_needs_free_gl2_inv(!isHi, b.dcc != 0u);
+            uint64_t invSeq = 0ull;
+            bool invOk = true;
             if (needGl2Inv) {
-                bo_gpu_gl2_inv_async();
+                invOk = (bo_gpu_gl2_inv_async(&invSeq) == kIOReturnSuccess);
             }
-            const uint64_t gfxE = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
-            const uint64_t kcqE = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
-            ScopedLock vp(gVramPoolLock);
-            if (gfx_seq_read() >= gfxE && kcq_seq_read() >= kcqE && !needGl2Inv) {
-                if (isHi) gCtx->gmc.vram_alloc_hi.free(b.vram);
-                else      gCtx->gmc.vram_alloc.free(b.vram);
-                telemetry_v2_sync_vram(gCtx);
-            } else {
-                deferred_free_push_locked(b.vram, isHi, gfxE, kcqE);
+            if (invOk) {
+                uint64_t gfxE = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
+                if (invSeq > gfxE) gfxE = invSeq;
+                const uint64_t kcqE = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
+                ScopedLock vp(gVramPoolLock);
+                if (gfx_seq_read() >= gfxE && kcq_seq_read() >= kcqE && !needGl2Inv) {
+                    if (isHi) gCtx->gmc.vram_alloc_hi.free(b.vram);
+                    else      gCtx->gmc.vram_alloc.free(b.vram);
+                    telemetry_v2_sync_vram(gCtx);
+                } else {
+                    deferred_free_push_locked(b.vram, isHi, gfxE, kcqE);
+                }
             }
         }
     } else if (b.kind == kBoGtt || b.kind == kBoHost) {
@@ -420,35 +425,79 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
         return kIOReturnSuccess;
     }
 
-    // VRAM allocation (high-VRAM preferred when p.hiOk && vram_alloc_hi inited).
+    // VRAM allocation: small-BAR prefers non-visible hiPool first to preserve BAR0;
+    // full-BAR allocates from the main visible pool first and only spills to hiPool.
+    const bool fullBar = rdna4native::g4::is_full_bar_visible(gCtx->gmc.visible_vram_size);
+    const bool hiAvail = p.hiOk && gCtx->gmc.vram_alloc_hi.is_inited();
+    const bool hiFirst = rdna4native::g4::hi_first(fullBar, p.hiOk) && hiAvail;
+    const uint32_t savedId = s->id;
     VRAMAllocation a {};
     bool allocatedHi = false;
-    {
-        ScopedLock vp(gVramPoolLock);
-        deferred_frees_drain_locked(gfx_seq_read(), kcq_seq_read());
+    for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
+        uint64_t waitGfx = 0ull;
+        uint64_t waitKcq = 0ull;
+        {
+            ScopedLock vp(gVramPoolLock);
+            deferred_frees_drain_locked(gfx_seq_read(), kcq_seq_read());
 
-        if (p.hiOk && gCtx->gmc.vram_alloc_hi.is_inited()) {
-            if (!isApp || app_budget_take(s, p.size, false)) {
-                if (gCtx->gmc.vram_alloc_hi.alloc(p.size, align, &a)) {
-                    allocatedHi = true;
-                } else if (isApp) {
-                    app_budget_drop(s, p.size, false);
+            if (hiFirst) {
+                if (!isApp || app_budget_take(s, p.size, false)) {
+                    if (gCtx->gmc.vram_alloc_hi.alloc(p.size, align, &a)) {
+                        allocatedHi = true;
+                    } else if (isApp) {
+                        app_budget_drop(s, p.size, false);
+                    }
+                }
+            }
+            if (a.size == 0ull) {
+                if (!isApp || app_budget_take(s, p.size, true)) {
+                    if (gCtx->gmc.vram_alloc.alloc(p.size, align, &a)) {
+                        allocatedHi = false;
+                    } else if (isApp) {
+                        app_budget_drop(s, p.size, true);
+                    }
+                }
+            }
+            if (a.size == 0ull && !hiFirst && hiAvail) {
+                if (!isApp || app_budget_take(s, p.size, false)) {
+                    if (gCtx->gmc.vram_alloc_hi.alloc(p.size, align, &a)) {
+                        allocatedHi = true;
+                    } else if (isApp) {
+                        app_budget_drop(s, p.size, false);
+                    }
+                }
+            }
+            if (a.size != 0ull) {
+                telemetry_v2_sync_vram(gCtx);
+            } else if (attempt == 0u && gDeferredFreeCount > 0u) {
+                for (uint32_t di = 0u; di < gDeferredFreeCount; ++di) {
+                    if (gDeferredFrees[di].retireGfxSeq > waitGfx) waitGfx = gDeferredFrees[di].retireGfxSeq;
+                    if (gDeferredFrees[di].retireKcqSeq > waitKcq) waitKcq = gDeferredFrees[di].retireKcqSeq;
                 }
             }
         }
-        if (a.size == 0ull) {
-            if (isApp && !app_budget_take(s, p.size, true)) {
-                IOLockUnlock(s->lock);
-                return kIOReturnNoMemory;
+        if (a.size != 0ull) break;
+        if (attempt == 0u && (waitGfx != 0ull || waitKcq != 0ull)) {
+            // Wait for deferred frees (e.g. pending GL2 WB/INV) to retire, then retry once.
+            IOLockUnlock(s->lock);
+            uint64_t retired = 0ull;
+            IOReturn wrc = kIOReturnSuccess;
+            if (waitGfx > gfx_seq_read()) {
+                wrc = wait_gfx_seq(waitGfx, kWaitCapNs, &retired);
             }
-            if (!gCtx->gmc.vram_alloc.alloc(p.size, align, &a)) {
-                if (isApp) app_budget_drop(s, p.size, true);
-                IOLockUnlock(s->lock);
-                return kIOReturnNoMemory;
+            if (wrc == kIOReturnSuccess && waitKcq > kcq_seq_read()) {
+                wrc = kcq_wait(waitKcq, kWaitCapNs, &retired);
             }
-            allocatedHi = false;
+            if (wrc != kIOReturnSuccess) return kIOReturnNoMemory;
+            IOLockLock(s->lock);
+            if (!session_unchanged(savedId, s->id) || !s->open || n1c_hung()) {
+                IOLockUnlock(s->lock);
+                return kIOReturnAborted;
+            }
+            continue;
         }
-        telemetry_v2_sync_vram(gCtx);
+        IOLockUnlock(s->lock);
+        return kIOReturnNoMemory;
     }
 
     // Fail fast if session BO handle table is already exhausted before zeroing VRAM.
@@ -464,29 +513,35 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
 
     const uint64_t mc = a.gpu_va;
     const BoZeroKind zk = bo_zero_kind(!allocatedHi, useDcc);
-    const bool needZero = (in->domain_flags & RDNA4N_GEM_VRAM_CLEARED) != 0u || useDcc;
 
-    // Zero newly allocated VRAM OUTSIDE all locks BEFORE publishing s->boUsed[handle] = 1
-    // so sibling threads in the same session can never observe stale cross-process VRAM
-    // or free/reuse the handle while zeroing is in flight.
-    const uint32_t savedId = s->id;
+    // Unconditionally zero EVERY newly allocated VRAM BO OUTSIDE all locks BEFORE
+    // publishing s->boUsed[handle] = 1 to prevent cross-process VRAM disclosure.
     IOLockUnlock(s->lock);
 
     IOReturn zrc = kIOReturnSuccess;
-    if (needZero && gCtx && gCtx->dev) {
+    if (gCtx && gCtx->dev) {
         if (zk == kBoZeroBar0) {
             const uint64_t off = mc - gCtx->gmc.vram_start;
-            if (bar0_range_ok(*gCtx->dev, off, p.size)) {
-                bar0_memset_vram(*gCtx->dev, off, 0u, p.size);
+            if (bar0_range_ok(*gCtx->dev, off, a.size)) {
+                bar0_memset_vram(*gCtx->dev, off, 0u, a.size);
                 storeFence();
+                (void)gmc_hdp_flush(*gCtx->dev);
             } else {
-                zrc = bo_zero_sdma_unlocked(mc, p.size);
+                zrc = bo_zero_sdma_unlocked(mc, a.size);
+                if (zrc != kIOReturnSuccess) {
+                    zrc = bo_zero_gfx_pt_unlocked(mc, a.size, /*dcc=*/false);
+                }
             }
         } else if (zk == kBoZeroSdma) {
-            zrc = bo_zero_sdma_unlocked(mc, p.size);
+            zrc = bo_zero_sdma_unlocked(mc, a.size);
+            if (zrc != kIOReturnSuccess) {
+                zrc = bo_zero_gfx_pt_unlocked(mc, a.size, /*dcc=*/false);
+            }
         } else {
-            zrc = bo_zero_gfx_pt_unlocked(mc, p.size);
+            zrc = bo_zero_gfx_pt_unlocked(mc, a.size, /*dcc=*/true);
         }
+    } else {
+        zrc = kIOReturnNotReady;
     }
 
     IOLockLock(s->lock);
@@ -524,7 +579,7 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
     const uint32_t placementBits =
         (allocatedHi ? RDNA4N_PLACED_HI_POOL
                      : (useDcc ? 0u : RDNA4N_PLACED_CPU_MAPPABLE)) |
-        (needZero ? RDNA4N_PLACED_ZEROED : 0u);
+        RDNA4N_PLACED_ZEROED;
     out[0] = handle;
     out[1] = p.size;
     out[2] = RDNA4N_GEM_DOMAIN_VRAM;

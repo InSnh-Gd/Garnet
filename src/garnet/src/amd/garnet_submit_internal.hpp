@@ -92,6 +92,9 @@ constexpr uint32_t kExecHintEntries  = 4u;
 constexpr uint32_t kMaxDeferredFrees = 256u;
 constexpr uint32_t kSubmitStampRing  = 256u;
 constexpr uint32_t kMaxS3EvictChunks = 1024u;
+constexpr uint32_t kVideoIbPages     = 13u;
+constexpr uint32_t kVideoProbPages   = 1u;
+constexpr uint32_t kVideoArenaPages  = kVideoIbPages + kVideoProbPages;
 
 enum BoKind : uint8_t {
     kBoNone = 0u,
@@ -220,6 +223,12 @@ struct Session {
     uint64_t  emittedVcn  { 0ull };
     uint64_t  vcnFaultSeq { 0ull };
     uint32_t  vcnInstMask { 0u };
+    uint64_t  videoIbPa[kVideoIbPages] {};
+    uint64_t  videoProbPa { 0ull };
+    uint32_t *videoIbScratch { nullptr };
+    uint32_t  videoIbPrevUsedWords { 0u };
+    uint32_t  videoIbPrevTailWord { 0u };
+    bool      videoProbDirty { false };
     VRAMAllocation bufIbVram {};
     uint64_t  bufIbFlightSeq { 0ull };
     uint32_t  bufIbFlightId  { 0u };
@@ -285,6 +294,7 @@ extern uint64_t         gParkRootPa;
 extern VRAMAllocation   gParkRootVram;
 
 // Ring sequence counters, owner logs, and GPU time accounting.
+extern uint64_t                     gWc;
 extern uint64_t                     gGfxEmitted;
 extern uint64_t                     gGfxRetired;
 extern uint64_t                     gKcqEmitted;
@@ -620,6 +630,8 @@ struct PtMem {
 
 // Session & VM (garnet_session_vm.cpp)
 bool     n1c_ensure_locks();
+bool     n1c_kill_switch();
+void     n1c_set_kill_switch(bool on);
 Session *session_lookup_locked(const N1cRef &ref);
 Session *session_acquire(const N1cRef &ref); // acquires Session::lock on match (caller unlocks)
 void     session_invalidate_exec_hints(Session *s);
@@ -686,8 +698,9 @@ IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId);
 
 // Buffer ops & GPU zeroing (garnet_buffer_ops.cpp)
 IOReturn bo_zero_sdma_unlocked(uint64_t mc, uint64_t bytes);
-IOReturn bo_zero_gfx_pt_unlocked(uint64_t mc, uint64_t bytes);
-void     bo_gpu_gl2_inv_async();
+IOReturn bo_zero_gfx_pt_unlocked(uint64_t mc, uint64_t bytes, bool dcc = true);
+IOReturn bo_gpu_gl2_inv_async(uint64_t *seqOut = nullptr);
+void     n1c_s3_rezero_sdma_src(BringupContext &ctx);
 
 // Hang detection & G1/G2 recovery (garnet_hang_recovery.cpp)
 void     hang_log(const char *tag, uint64_t emitted, uint64_t retired);

@@ -144,12 +144,19 @@ void test_budget_close_log_and_appvis(Suite &s) {
     word = log_gate_step(word, 101ull, &ok_next, &sup_reported);
     s.check(ok_next && sup_reported == 3u, "next second resets bucket and reports 3 suppressed lines");
 
-    // Small-BAR visible-VRAM sub-cap
+    // Small-BAR vs Full-BAR detection & visible-VRAM sub-cap
+    s.check(!is_full_bar_visible(256ull << 20), "256 MiB BAR0 is small-BAR");
+    s.check(!is_full_bar_visible(1ull << 30), "1 GiB boundary is small-BAR");
+    s.check(is_full_bar_visible(8ull << 30), "8 GiB visible aperture is full-BAR");
+    s.check(is_full_bar_visible(15ull << 30), "ReBAR visible aperture < total VRAM is still full-BAR");
+    s.check(is_full_bar_visible(32ull << 30), "32 GiB visible aperture is full-BAR");
     s.check(appvis_cap_bytes(false, 0u) == kAppVisDefault, "default appvis cap is 64 MiB");
     s.check(appvis_cap_bytes(true, 8u) == kAppVisDefault, "below-min appvis cap falls back to default");
     s.check(appvis_cap_bytes(true, 128u) == (128ull << 20), "128 MiB appvis cap honored");
     s.check(appvis_active(true, false) && !appvis_active(true, true), "appvis active only on small BAR");
-    s.check(hi_first(false, true) && !hi_first(true, true), "small BAR prefers high pool when hiOk");
+    s.check(hi_first(is_full_bar_visible(256ull << 20), true) &&
+            !hi_first(is_full_bar_visible(15ull << 30), true),
+            "small BAR prefers high pool when hiOk; full-BAR prefers visible pool");
     s.check(appvis_ok(true, false, 48ull << 20, 16ull << 20, 64ull << 20) &&
             !appvis_ok(true, false, 48ull << 20, 17ull << 20, 64ull << 20), "appvis cap boundary check");
     s.check(appvis_ok(true, true, 64ull << 20, 64ull << 20, 64ull << 20), "WS exempt from appvis cap");

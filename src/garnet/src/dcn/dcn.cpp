@@ -1324,6 +1324,21 @@ uint32_t healLatchedVupdateBeforeRelease() {
         }
         if (scanLk) IOLockUnlock(scanLk);
     }
+    if (__atomic_load_n(&gDcn.hpdAckRecoveryNeeded, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&gDcn.primaryHpdEnabled, __ATOMIC_ACQUIRE)) {
+        const uint32_t armedMask = __atomic_load_n(&gDcn.primaryHpdMask, __ATOMIC_ACQUIRE);
+        gDcn.tag = "hpdheal";
+        for (uint32_t p = 0u; p < DCN41_NUM_HPD; ++p) {
+            if ((armedMask & (1u << p)) == 0u) continue;
+            const uint32_t st = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4hpd::hpd_status_reg(p));
+            if (st != 0xffffffffu && (st & rdna4hpd::kHpdAnyIrqStatusMask) != 0u) {
+                const uint8_t pin = static_cast<uint8_t>(p);
+                (void)dcn41_irq_ack(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD, pin });
+                (void)dcn41_irq_ack(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD_RX, pin });
+            }
+        }
+        __atomic_store_n(&gDcn.hpdAckRecoveryNeeded, false, __ATOMIC_RELEASE);
+    }
     return recovered;
 }
 

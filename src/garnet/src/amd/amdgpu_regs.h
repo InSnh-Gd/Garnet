@@ -189,12 +189,9 @@ static inline void bar0_memcpy_to_vram(const DeviceContext &ctx, uint64_t vramBy
         *reinterpret_cast<volatile uint32_t *>(ctx.bar0 + vramByteOffset + off) = v;
         off += 4ull;
     }
-    if (off < sizeBytes) {
-        uint32_t v = 0;
-        memcpy(&v, bytes + off, static_cast<size_t>(sizeBytes - off));
-        if (vramByteOffset + off + 4ull <= bound) {
-            *reinterpret_cast<volatile uint32_t *>(ctx.bar0 + vramByteOffset + off) = v;
-        }
+    while (off < sizeBytes) {
+        ctx.bar0[vramByteOffset + off] = bytes[off];
+        ++off;
     }
     storeFence();
 }

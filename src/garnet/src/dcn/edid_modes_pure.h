@@ -196,8 +196,10 @@ inline size_t parseBaseBlock(const uint8_t *base, DetailedTiming *out, size_t ma
                 if (minV > 0u && maxV >= minV) {
                     outLimits->minRefreshMilliHz = minV * 1000u;
                     outLimits->maxRefreshMilliHz = maxV * 1000u;
-                    outLimits->minHHz = minH * 1000u;
-                    outLimits->maxHHz = maxH * 1000u;
+                    // Without H-rate offset bits, 0xFF/0xFF saturates the 8-bit kHz field on >255 kHz sinks.
+                    const bool hSaturated = ((d[4] & 0x0cu) == 0u) && (d[7] == 0xFFu) && (d[8] == 0xFFu);
+                    outLimits->minHHz = hSaturated ? 0u : (minH * 1000u);
+                    outLimits->maxHHz = hSaturated ? 0u : (maxH * 1000u);
                     outLimits->maxPixelClockHz = static_cast<uint64_t>(d[9]) * 10000000ULL;
                     outLimits->valid = true;
                 }
@@ -425,8 +427,8 @@ inline size_t parseDisplayIdBlock(const uint8_t *ext, DetailedTiming *out, size_
         const size_t body = pos + 3u;
 
         if (tag == wantTag) {
-            // DisplayID 2.0 Type VII rev 0/1/2 share the identical 20-byte timing layout.
-            const uint8_t maxRev = (version >= 0x20u) ? 2u : 0u;
+            // DisplayID 1.2/1.3 Type I rev 0/1 and DisplayID 2.0 Type VII rev 0/1/2 share the 20-byte timing layout.
+            const uint8_t maxRev = (version >= 0x20u) ? 2u : 1u;
             if ((rev & 0x07u) > maxRev || bytes == 0u || (bytes % 20u) != 0u) return 0u;
             for (size_t off = 0u; off < bytes && count < maxOut && count < MaxDisplayIdTimings; off += 20u) {
                 const uint8_t *e = ext + body + off;

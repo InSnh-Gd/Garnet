@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
 //
-// GarnetPrimaryFbVblHpd.cpp: Hardware VBL interrupt dispatch + watchdog
-// fallback timer + safe vblDispatchDrain, plus hardware HPD IRQ + debounce/
-// recovery timer forwarding HPD state to GarnetDisplayDdc with ZERO fFbLock.
+// GarnetPrimaryFbVblHpd.cpp: Lock-isolated hardware VBL interrupt dispatch +
+// watchdog fallback timer (with level-triggered IRQ ACK recovery), safe
+// dispatch drain, and hardware HPD IRQ + debounce/recovery forwarding to
+// GarnetDisplayDdc with zero fFbLock contention on the IH interrupt thread.
 
 #include "GarnetPrimaryFramebufferInternal.hpp"
 
@@ -14,24 +15,28 @@
 #include "amd/amdgpu_log.h"
 #include "amd/native_disp.h"
 #include "dcn/dcn.hpp"
+#include "dcn/dcn41_i2c_aux_xfer.hpp"
 
 using namespace garnet_primary_fb_internal;
 
 uint32_t AMDGarnetPrimaryFramebuffer::vblInitialTimeoutUs() const {
-    return rdna4vbl::initial_timer_us(fVblPeriodUs, fHwVblArmed);
+    const uint32_t period = __atomic_load_n(&fVblPeriodUs, __ATOMIC_ACQUIRE);
+    return rdna4vbl::initial_timer_us(period, fHwVblArmed);
 }
 
 void AMDGarnetPrimaryFramebuffer::setupVblAndHpdTimers() {
-    if (!fFbLock) return;
+    if (!fFbLock || !fVblLock || !fHpdLock) return;
     IOLockLock(fFbLock);
-    const bool already = (fWorkLoop != nullptr) || fStopping;
+    const bool already = (fWorkLoop != nullptr) ||
+                         (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
     IOLockUnlock(fFbLock);
     if (already) return;
 
     IOWorkLoop *wl = IOWorkLoop::workLoop();
     if (!wl) return;
 
-    IOTimerEventSource *vbl = IOTimerEventSource::timerEventSource(this, &AMDGarnetPrimaryFramebuffer::vblTimerTrampoline);
+    IOTimerEventSource *vbl = IOTimerEventSource::timerEventSource(
+        this, &AMDGarnetPrimaryFramebuffer::vblTimerTrampoline);
     if (vbl && wl->addEventSource(vbl) == kIOReturnSuccess) {
         vbl->enable();
     } else if (vbl) {
@@ -39,7 +44,8 @@ void AMDGarnetPrimaryFramebuffer::setupVblAndHpdTimers() {
         vbl = nullptr;
     }
 
-    IOTimerEventSource *hpd = IOTimerEventSource::timerEventSource(this, &AMDGarnetPrimaryFramebuffer::hpdTimerTrampoline);
+    IOTimerEventSource *hpd = IOTimerEventSource::timerEventSource(
+        this, &AMDGarnetPrimaryFramebuffer::hpdTimerTrampoline);
     if (hpd && wl->addEventSource(hpd) == kIOReturnSuccess) {
         hpd->enable();
     } else if (hpd) {
@@ -47,7 +53,8 @@ void AMDGarnetPrimaryFramebuffer::setupVblAndHpdTimers() {
         hpd = nullptr;
     }
 
-    IOTimerEventSource *uclk = IOTimerEventSource::timerEventSource(this, &AMDGarnetPrimaryFramebuffer::uclkWatchdogTrampoline);
+    IOTimerEventSource *uclk = IOTimerEventSource::timerEventSource(
+        this, &AMDGarnetPrimaryFramebuffer::uclkWatchdogTrampoline);
     if (uclk && wl->addEventSource(uclk) == kIOReturnSuccess) {
         uclk->enable();
     } else if (uclk) {
@@ -57,18 +64,22 @@ void AMDGarnetPrimaryFramebuffer::setupVblAndHpdTimers() {
 
     bool install = false;
     IOLockLock(fFbLock);
-    if (!fWorkLoop && !fStopping) {
+    if (!fWorkLoop && __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
         fWorkLoop  = wl;
-        fVblTimer  = vbl;
-        fHpdTimer  = hpd;
         fUclkTimer = uclk;
+        IOLockLock(fVblLock);
+        fVblTimer = vbl;
+        IOLockUnlock(fVblLock);
+        IOLockLock(fHpdLock);
+        fHpdTimer = hpd;
+        IOLockUnlock(fHpdLock);
         install = true;
     }
     IOLockUnlock(fFbLock);
 
     if (!install) {
-        if (vbl) { vbl->cancelTimeout(); vbl->disable(); wl->removeEventSource(vbl); vbl->release(); }
-        if (hpd) { hpd->cancelTimeout(); hpd->disable(); wl->removeEventSource(hpd); hpd->release(); }
+        if (vbl)  { vbl->cancelTimeout();  vbl->disable();  wl->removeEventSource(vbl);  vbl->release(); }
+        if (hpd)  { hpd->cancelTimeout();  hpd->disable();  wl->removeEventSource(hpd);  hpd->release(); }
         if (uclk) { uclk->cancelTimeout(); uclk->disable(); wl->removeEventSource(uclk); uclk->release(); }
         wl->release();
     }
@@ -78,20 +89,34 @@ void AMDGarnetPrimaryFramebuffer::teardownVblAndHpdTimers() {
     IOTimerEventSource *vbl = nullptr;
     IOTimerEventSource *hpd = nullptr;
     IOWorkLoop *wl = nullptr;
-    if (fFbLock) {
-        IOLockLock(fFbLock);
+    OSObject *vblTarget = nullptr;
+    OSObject *connTarget = nullptr;
+
+    if (fVblLock) {
+        IOLockLock(fVblLock);
         vbl = fVblTimer;
         fVblTimer = nullptr;
+        vblTarget = fVblSlot.target;
+        fVblSlot = IrqSlot{};
+        fHwVblArmed = false;
+        IOLockUnlock(fVblLock);
+    }
+    if (fHpdLock) {
+        IOLockLock(fHpdLock);
         hpd = fHpdTimer;
         fHpdTimer = nullptr;
+        connTarget = fConnectSlot.target;
+        fConnectSlot = IrqSlot{};
+        fHwHpdArmed = false;
+        IOLockUnlock(fHpdLock);
+    }
+    if (fFbLock) {
+        IOLockLock(fFbLock);
         wl = fWorkLoop;
         fWorkLoop = nullptr;
         IOLockUnlock(fFbLock);
-    } else {
-        vbl = fVblTimer; fVblTimer = nullptr;
-        hpd = fHpdTimer; fHpdTimer = nullptr;
-        wl = fWorkLoop; fWorkLoop = nullptr;
     }
+
     if (vbl) {
         vbl->cancelTimeout();
         vbl->disable();
@@ -107,6 +132,10 @@ void AMDGarnetPrimaryFramebuffer::teardownVblAndHpdTimers() {
     if (wl) {
         wl->release();
     }
+    vblDispatchDrain();
+    connectDispatchDrain();
+    if (vblTarget) vblTarget->release();
+    if (connTarget) connTarget->release();
 }
 
 void AMDGarnetPrimaryFramebuffer::vblDispatchDrain() {
@@ -123,32 +152,123 @@ void AMDGarnetPrimaryFramebuffer::connectDispatchDrain() {
     }
 }
 
-void AMDGarnetPrimaryFramebuffer::armHardwareVblIfReady(GarnetDriver *driver) {
-    if (!driver || fStopping || !fFbLock) return;
-    uint32_t arg = 1u;
-    const bool bootOn = rdna4vbl::boot_arg_enabled(
-        PE_parse_boot_argn("garnet-vbl-irq", &arg, sizeof(arg)), arg);
-    if (!bootOn) return;
+void AMDGarnetPrimaryFramebuffer::fireConnectInterrupt() {
+    if (!fHpdLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) return;
 
-    const uint32_t otg = __atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE);
-    const bool armed = rdna4dcn::primaryVblIrqSet(driver, otg, true);
-    IOLockLock(fFbLock);
-    fHwVblArmed = armed;
-    rdna4vbl::reset_storm(fVblStorm);
-    IOLockUnlock(fFbLock);
+    IOFBInterruptProc proc = nullptr;
+    OSObject *target = nullptr;
+    void *ref = nullptr;
+
+    IOLockLock(fHpdLock);
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u &&
+        fConnectSlot.used && fConnectSlot.enabled && fConnectSlot.proc) {
+        proc   = fConnectSlot.proc;
+        target = fConnectSlot.target;
+        ref    = fConnectSlot.ref;
+        if (target) target->retain();
+        __atomic_fetch_add(&fConnectInFlight, 1u, __ATOMIC_ACQ_REL);
+    }
+    IOLockUnlock(fHpdLock);
+
+    if (proc) {
+        proc(target, ref);
+        if (target) target->release();
+        __atomic_fetch_sub(&fConnectInFlight, 1u, __ATOMIC_ACQ_REL);
+    }
 }
 
-void AMDGarnetPrimaryFramebuffer::armHardwareHpdIfReady(GarnetDriver *driver) {
-    if (!driver || fStopping || !fFbLock) return;
-    const bool armed = rdna4dcn::primaryHpdIrqSet(driver, fHpdPin, true);
-    IOLockLock(fFbLock);
-    fHwHpdArmed = armed;
+void AMDGarnetPrimaryFramebuffer::scheduleVblTimerIfEnabled() {
+    if (!fVblLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) return;
+    IOTimerEventSource *vblTimer = nullptr;
+    uint32_t initUs = 16667u;
+    IOLockLock(fVblLock);
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u &&
+        fVblSlot.used && fVblSlot.enabled && fVblTimer) {
+        initUs = vblInitialTimeoutUs();
+        vblTimer = fVblTimer;
+        vblTimer->retain();
+    }
+    IOLockUnlock(fVblLock);
+    if (vblTimer) {
+        (void)vblTimer->setTimeoutUS(initUs);
+        vblTimer->release();
+    }
+}
+
+void AMDGarnetPrimaryFramebuffer::syncHardwareVbl(bool want, GarnetDriver *knownDriver) {
+    if (!fVblLock) return;
+    const uint32_t otg = __atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE);
+
+    if (!want || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) != 0u) {
+        IOLockLock(fVblLock);
+        fHwVblArmed = false;
+        IOLockUnlock(fVblLock);
+        (void)rdna4dcn::primaryVblIrqSet(knownDriver, otg, false);
+        return;
+    }
+
+    uint32_t arg = 1u;
+    if (!rdna4vbl::boot_arg_enabled(PE_parse_boot_argn("garnet-vbl-irq", &arg, sizeof(arg)), arg)) {
+        return;
+    }
+
+    GarnetDriver *drv = knownDriver ? knownDriver : static_cast<GarnetDriver *>(garnet_driver_service_retained());
+    const bool ownDrv = (knownDriver == nullptr && drv != nullptr);
+    const bool armed = drv && rdna4dcn::primaryVblIrqSet(drv, otg, true);
+    if (ownDrv) drv->release();
+
+    bool disarmRace = false;
+    IOLockLock(fVblLock);
+    const bool allowNow = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) &&
+                          (__atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) == 0u);
+    fHwVblArmed = armed && allowNow;
+    if (fHwVblArmed) {
+        rdna4vbl::reset_storm(fVblStorm);
+    }
+    disarmRace = armed && !fHwVblArmed;
+    IOLockUnlock(fVblLock);
+
+    if (disarmRace) {
+        (void)rdna4dcn::primaryVblIrqSet(nullptr, otg, false);
+    }
+}
+
+void AMDGarnetPrimaryFramebuffer::syncHardwareHpd(bool want, GarnetDriver *knownDriver) {
+    if (!fHpdLock) return;
+    const uint32_t pin = __atomic_load_n(&fHpdPin, __ATOMIC_ACQUIRE);
+
+    if (!want || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
+        IOLockLock(fHpdLock);
+        fHwHpdArmed = false;
+        IOLockUnlock(fHpdLock);
+        for (uint32_t p = 0u; p < rdna4hpd::kMaxHpdPins; ++p) {
+            (void)rdna4dcn::primaryHpdIrqSet(knownDriver, p, false);
+        }
+        return;
+    }
+
+    GarnetDriver *drv = knownDriver ? knownDriver : static_cast<GarnetDriver *>(garnet_driver_service_retained());
+    const bool ownDrv = (knownDriver == nullptr && drv != nullptr);
+    const bool armed = drv && rdna4dcn::primaryHpdIrqSet(drv, pin, true);
+    if (ownDrv) drv->release();
+
+    IOLockLock(fHpdLock);
+    fHwHpdArmed = armed && (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u);
     for (uint32_t p = 0u; p < rdna4hpd::kMaxHpdPins; ++p) {
         if (!fHpdStorm[p].tripped) {
             rdna4vbl::reset_storm(fHpdStorm[p]);
         }
     }
-    IOLockUnlock(fFbLock);
+    IOLockUnlock(fHpdLock);
+}
+
+void AMDGarnetPrimaryFramebuffer::armHardwareVblIfReady(GarnetDriver *driver) {
+    syncHardwareVbl(true, driver);
+}
+
+void AMDGarnetPrimaryFramebuffer::armHardwareHpdIfReady(GarnetDriver *driver) {
+    syncHardwareHpd(true, driver);
 }
 
 void AMDGarnetPrimaryFramebuffer::vblTimerTrampoline(OSObject *target, IOTimerEventSource *) {
@@ -162,7 +282,11 @@ void AMDGarnetPrimaryFramebuffer::hpdTimerTrampoline(OSObject *target, IOTimerEv
 }
 
 void AMDGarnetPrimaryFramebuffer::onHardwareVbl(uint32_t otg) {
-    if (fStopping || !fFbLock) return;
+    // Runs on the IH interrupt thread: acquire ONLY lightweight fVblLock (never fFbLock).
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) != 0u || !fVblLock) {
+        return;
+    }
     if (otg != __atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE)) return;
 
     const uint64_t nowNs = fb_now_ns();
@@ -171,20 +295,21 @@ void AMDGarnetPrimaryFramebuffer::onHardwareVbl(uint32_t otg) {
     void *ref = nullptr;
     bool stormTripped = false;
 
-    IOLockLock(fFbLock);
+    IOLockLock(fVblLock);
     if (rdna4vbl::record_irq(fVblStorm, nowNs)) {
         fHwVblArmed = false;
         stormTripped = true;
-    } else {
+    } else if (fHwVblArmed && __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
         fLastHwVblNs = nowNs;
         if (fVblSlot.used && fVblSlot.enabled && fVblSlot.proc) {
             proc   = fVblSlot.proc;
             target = fVblSlot.target;
             ref    = fVblSlot.ref;
+            if (target) target->retain();
             __atomic_fetch_add(&fVblInFlight, 1u, __ATOMIC_ACQ_REL);
         }
     }
-    IOLockUnlock(fFbLock);
+    IOLockUnlock(fVblLock);
 
     if (stormTripped) {
         if (IOService *svc = garnet_driver_service_retained()) {
@@ -197,38 +322,57 @@ void AMDGarnetPrimaryFramebuffer::onHardwareVbl(uint32_t otg) {
 
     if (proc) {
         proc(target, ref);
+        if (target) target->release();
         __atomic_fetch_sub(&fVblInFlight, 1u, __ATOMIC_ACQ_REL);
     }
 }
 
 void AMDGarnetPrimaryFramebuffer::onVblTimer() {
-    if (fStopping || !fFbLock) return;
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !fVblLock) return;
     const uint64_t nowNs = fb_now_ns();
+    const uint32_t periodUs = __atomic_load_n(&fVblPeriodUs, __ATOMIC_ACQUIRE);
 
     IOFBInterruptProc proc = nullptr;
     OSObject *target = nullptr;
     void *ref = nullptr;
-    uint32_t nextUs = fVblPeriodUs;
+    uint32_t nextUs = periodUs;
+    bool needAckRecover = false;
     IOTimerEventSource *vblTimer = nullptr;
 
-    IOLockLock(fFbLock);
-    const bool suppressed = rdna4vbl::should_suppress_timer(fHwVblArmed, nowNs, fLastHwVblNs, fVblPeriodUs);
-    nextUs = rdna4vbl::rearm_timer_us(fVblPeriodUs, fHwVblArmed, suppressed);
-    if (!suppressed && fVblSlot.used && fVblSlot.enabled && fVblSlot.proc) {
-        proc   = fVblSlot.proc;
-        target = fVblSlot.target;
-        ref    = fVblSlot.ref;
-        __atomic_fetch_add(&fVblInFlight, 1u, __ATOMIC_ACQ_REL);
+    IOLockLock(fVblLock);
+    const bool hwActive = fHwVblArmed && (__atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) == 0u);
+    const bool suppressed = rdna4vbl::should_suppress_timer(hwActive, nowNs, fLastHwVblNs, periodUs);
+    nextUs = rdna4vbl::rearm_timer_us(periodUs, hwActive, suppressed);
+    if (!suppressed) {
+        needAckRecover = hwActive;
+        if (fVblSlot.used && fVblSlot.enabled && fVblSlot.proc) {
+            proc   = fVblSlot.proc;
+            target = fVblSlot.target;
+            ref    = fVblSlot.ref;
+            if (target) target->retain();
+            __atomic_fetch_add(&fVblInFlight, 1u, __ATOMIC_ACQ_REL);
+        }
     }
-    const bool rearm = !fStopping && fVblSlot.used && fVblSlot.enabled;
+    const bool rearm = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) &&
+                       fVblSlot.used && fVblSlot.enabled;
     if (rearm && fVblTimer) {
         vblTimer = fVblTimer;
         vblTimer->retain();
     }
-    IOLockUnlock(fFbLock);
+    IOLockUnlock(fVblLock);
+
+    // Recover any wedged level-triggered DCN VBL / HPD IRQs outside fVblLock.
+    if (needAckRecover) {
+        rdna4dcn::primaryVblRecoverAckIfNeeded(__atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE));
+        const uint32_t hpdPin = __atomic_load_n(&fHpdPin, __ATOMIC_ACQUIRE);
+        if (hpdPin < rdna4hpd::kMaxHpdPins) {
+            rdna4dcn::primaryHpdRecoverAck(hpdPin);
+        }
+    }
 
     if (proc) {
         proc(target, ref);
+        if (target) target->release();
         __atomic_fetch_sub(&fVblInFlight, 1u, __ATOMIC_ACQ_REL);
     }
     if (vblTimer) {
@@ -238,35 +382,41 @@ void AMDGarnetPrimaryFramebuffer::onVblTimer() {
 }
 
 void AMDGarnetPrimaryFramebuffer::onHardwareHpd(uint32_t hpd, bool isShortPulse, bool senseHigh) {
-    if (fStopping || !fFbLock || hpd >= rdna4hpd::kMaxHpdPins) return;
+    // Runs on the IH interrupt thread: acquire ONLY lightweight fHpdLock (never fFbLock).
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !fHpdLock ||
+        hpd >= rdna4hpd::kMaxHpdPins) {
+        return;
+    }
     const uint64_t nowNs = fb_now_ns();
 
     bool stormTripped = false;
     bool isPrimary = false;
     IOTimerEventSource *hpdTimer = nullptr;
 
-    IOLockLock(fFbLock);
+    IOLockLock(fHpdLock);
     if (rdna4vbl::record_irq(fHpdStorm[hpd], nowNs)) {
-        if (hpd == fHpdPin) {
+        if (hpd == __atomic_load_n(&fHpdPin, __ATOMIC_ACQUIRE)) {
             fHwHpdArmed = false;
         }
         stormTripped = true;
     } else {
         // On headless boot (no active display yet), adopt the first hotplugged port as primary.
-        if (!fDisplayConnected && !fActiveOutput.found && senseHigh && hpd < rdna4hpd::kMaxHpdPins) {
-            fHpdPin = hpd;
+        if (__atomic_load_n(&fDisplayConnectedAtomic, __ATOMIC_ACQUIRE) == 0u &&
+            __atomic_load_n(&fActiveOutputFoundAtomic, __ATOMIC_ACQUIRE) == 0u &&
+            senseHigh) {
+            __atomic_store_n(&fHpdPin, hpd, __ATOMIC_RELEASE);
         }
-        if (hpd == fHpdPin) {
+        if (hpd == __atomic_load_n(&fHpdPin, __ATOMIC_ACQUIRE)) {
             isPrimary = true;
             fHpdPendingSense = senseHigh ? 1u : 0u;
             fHpdPendingShort = isShortPulse;
-            if (!fStopping && fHpdTimer) {
+            if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u && fHpdTimer) {
                 hpdTimer = fHpdTimer;
                 hpdTimer->retain();
             }
         }
     }
-    IOLockUnlock(fFbLock);
+    IOLockUnlock(fHpdLock);
 
     if (stormTripped) {
         if (IOService *svc = garnet_driver_service_retained()) {
@@ -292,35 +442,44 @@ void AMDGarnetPrimaryFramebuffer::onHardwareHpd(uint32_t hpd, bool isShortPulse,
 }
 
 void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
-    if (fStopping || !fFbLock) return;
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !fFbLock || !fHpdLock) return;
 
     bool connected = true;
+    bool isShort = false;
+    uint32_t hpdPin = 0u;
+
+    IOLockLock(fHpdLock);
+    connected = (fHpdPendingSense != 0u);
+    isShort   = fHpdPendingShort;
+    hpdPin    = __atomic_load_n(&fHpdPin, __ATOMIC_ACQUIRE);
+    IOLockUnlock(fHpdLock);
+
     bool hdrChanged = false;
-    bool hdrActive = false;
+    bool hdrActive  = false;
     bool didRecover = false;
+    bool edidUpdated = false;
     GarnetDdcHeadConfig ddcCfg {};
-    IOFBInterruptProc proc = nullptr;
-    OSObject *target = nullptr;
-    void *ref = nullptr;
 
     IOLockLock(fFbLock);
-    connected = (fHpdPendingSense != 0u);
-    const bool isShort = fHpdPendingShort;
     fDisplayConnected = connected;
+    __atomic_store_n(&fDisplayConnectedAtomic, connected ? 1u : 0u, __ATOMIC_RELEASE);
 
     if (IOService *svc = garnet_driver_service_retained()) {
         GarnetDriver *drv = static_cast<GarnetDriver *>(svc);
         if (!connected) {
             teardownAudioAndVrrLocked(drv, "hpd-unplug");
-        } else {
+        } else if (fHpdRecoverAllowed &&
+                   __atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) == 0u) {
             if (isShort && fActiveOutput.found && fActiveOutput.isDp && fActiveOutput.auxValid &&
                 rdna4dcn::bind(drv) == 0u) {
-                // DP short HPD pulse (IRQ_HPD): inspect DPCD 0x0202..0x0204 lane lock & align.
+                // DP short HPD pulse (IRQ_HPD): bracket AUX read so DDC/CI yields cleanly.
                 bool linkHealthy = true;
+                rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), true);
                 {
                     rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
                     if (txn.ok) {
-                        PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-hpd-short" };
+                        PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-hpd-short",
+                                                 fMaxDispClkKhz, fMaxDppClkKhz };
                         const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
                         uint8_t st[3] {};
                         if (rdna4aux::dpcdRead(hw.auxIo, fActiveOutput.aux, fActiveOutput.hpd, 0x0202u, st, 3u)) {
@@ -335,18 +494,30 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                         }
                     }
                 }
+                rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), false);
+
                 if (!linkHealthy && !fDpmsBlanked) {
                     RDNA4LOG("primary-fb: DP short-HPD detected link drop on otg=%u — retraining", activeOtg());
-                    if (applyHardwareModeLocked(fCurrentMode, fCurrentDepth, /*forceRetrain=*/true) == kIOReturnSuccess) {
+                    syncHardwareVbl(false, drv);
+                    vblDispatchDrain();
+                    markCursorNeedsProgram();
+                    if (applyHardwareModeLocked(fCurrentMode, fCurrentDepth,
+                                                /*forceRetrain=*/true, /*deferPostModePolicy=*/true) ==
+                        kIOReturnSuccess) {
                         syncHdr10SignalingLocked(&hdrChanged, &hdrActive);
+                        optimizeDet0AndUclkLocked(drv);
                         didRecover = true;
                     }
                 }
             } else {
-                // Long HPD reconnect: refresh live EDID/output, rebuild mode table, retrain & restore active mode.
+                // Long HPD reconnect: refresh live EDID, rebuild mode table, retrain & restore mode.
                 if (refreshLiveEdidLocked(drv)) {
+                    if (fMaxDispClkKhz == 0u || fMaxDppClkKhz == 0u) {
+                        queryClockCapsLocked(drv);
+                    }
                     decodeEdidCapsLocked();
                     rebuildModeTableLocked();
+                    edidUpdated = true;
                 }
                 if (!fDpmsBlanked) {
                     IODisplayModeID targetMode = fCurrentMode;
@@ -354,9 +525,15 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                     if (!rdna4fbprimary::modeForId(fModes, targetMode, &t)) {
                         targetMode = static_cast<IODisplayModeID>(fModes.activeModeId);
                     }
-                    if (applyHardwareModeLocked(targetMode, fCurrentDepth, /*forceRetrain=*/true) == kIOReturnSuccess) {
+                    syncHardwareVbl(false, drv);
+                    vblDispatchDrain();
+                    markCursorNeedsProgram();
+                    if (applyHardwareModeLocked(targetMode, fCurrentDepth,
+                                                /*forceRetrain=*/true, /*deferPostModePolicy=*/true) ==
+                        kIOReturnSuccess) {
                         fCurrentMode = targetMode;
                         syncHdr10SignalingLocked(&hdrChanged, &hdrActive);
+                        optimizeDet0AndUclkLocked(drv);
                         didRecover = true;
                     }
                 }
@@ -366,32 +543,35 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
     }
 
     ddcCfg = buildDdcHeadConfigLocked();
-    if (fConnectSlot.used && fConnectSlot.enabled && fConnectSlot.proc) {
-        proc   = fConnectSlot.proc;
-        target = fConnectSlot.target;
-        ref    = fConnectSlot.ref;
-        __atomic_fetch_add(&fConnectInFlight, 1u, __ATOMIC_ACQ_REL);
-    }
     IOLockUnlock(fFbLock);
 
-    // Notify GarnetDisplayDdc strictly OUTSIDE fFbLock!
+    // Recover any latched level-triggered HPD IRQ outside fFbLock.
+    if (hpdPin < rdna4hpd::kMaxHpdPins) {
+        rdna4dcn::primaryHpdRecoverAck(hpdPin);
+    }
+
+    if (edidUpdated) {
+        publishEdidProperty();
+        publishTimingRangeProperty();
+    }
+
+    // Notify GarnetDisplayDdc strictly OUTSIDE fFbLock.
     garnet_ddc_on_hpd(0u, connected, &ddcCfg);
     if (hdrChanged) {
         garnet_ddc_set_hdr_active(0u, hdrActive);
     }
     if (didRecover) {
         rdna4disp_on_mode_change();
-        if (IOService *svc = garnet_driver_service_retained()) {
-            armHardwareVblIfReady(static_cast<GarnetDriver *>(svc));
-            svc->release();
+        if (GarnetDriver *drv = static_cast<GarnetDriver *>(garnet_driver_service_retained())) {
+            syncHardwareVbl(true, drv);
+            scheduleVblTimerIfEnabled();
+            drv->release();
         }
         reprogramCursorAfterModeset();
+        syncUclkWatchdog();
     }
 
-    if (proc) {
-        proc(target, ref);
-        __atomic_fetch_sub(&fConnectInFlight, 1u, __ATOMIC_ACQ_REL);
-    }
+    fireConnectInterrupt();
 }
 
 IOReturn AMDGarnetPrimaryFramebuffer::registerForInterruptType(IOSelect interruptType,
@@ -399,107 +579,160 @@ IOReturn AMDGarnetPrimaryFramebuffer::registerForInterruptType(IOSelect interrup
                                                                OSObject *target,
                                                                void *ref,
                                                                void **interruptRef) {
-    if (!proc || !interruptRef || !fFbLock) return kIOReturnBadArgument;
+    if (!proc || !interruptRef || !fVblLock || !fHpdLock) return kIOReturnBadArgument;
     *interruptRef = nullptr;
 
-    IOTimerEventSource *vblTimer = nullptr;
-    IOLockLock(fFbLock);
-    IrqSlot *slot = nullptr;
     if (interruptType == kIOFBVBLInterruptType) {
-        slot = &fVblSlot;
-    } else if (interruptType == kIOFBConnectInterruptType) {
-        slot = &fConnectSlot;
-    } else {
-        IOLockUnlock(fFbLock);
-        return kIOReturnUnsupported;
+        IOTimerEventSource *vblTimer = nullptr;
+        OSObject *oldTarget = nullptr;
+        uint32_t initUs = 16667u;
+        bool needArmHw = false;
+
+        if (target) target->retain();
+        IOLockLock(fVblLock);
+        oldTarget        = fVblSlot.target;
+        fVblSlot.used    = true;
+        fVblSlot.enabled = true;
+        fVblSlot.type    = interruptType;
+        fVblSlot.proc    = proc;
+        fVblSlot.target  = target;
+        fVblSlot.ref     = ref;
+        *interruptRef    = &fVblSlot;
+        needArmHw        = !fHwVblArmed && (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u);
+        initUs           = vblInitialTimeoutUs();
+        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u && fVblTimer) {
+            vblTimer = fVblTimer;
+            vblTimer->retain();
+        }
+        IOLockUnlock(fVblLock);
+
+        if (oldTarget) {
+            vblDispatchDrain();
+            oldTarget->release();
+        }
+        if (needArmHw) {
+            syncHardwareVbl(true);
+        }
+        if (vblTimer) {
+            (void)vblTimer->setTimeoutUS(initUs);
+            vblTimer->release();
+        }
+        return kIOReturnSuccess;
     }
 
-    slot->used    = true;
-    slot->enabled = true;
-    slot->type    = interruptType;
-    slot->proc    = proc;
-    slot->target  = target;
-    slot->ref     = ref;
-    *interruptRef = slot;
-    const uint32_t initUs = vblInitialTimeoutUs();
-    if (interruptType == kIOFBVBLInterruptType && !fStopping && fVblTimer) {
-        vblTimer = fVblTimer;
-        vblTimer->retain();
-    }
-    IOLockUnlock(fFbLock);
+    if (interruptType == kIOFBConnectInterruptType) {
+        OSObject *oldTarget = nullptr;
+        if (target) target->retain();
+        IOLockLock(fHpdLock);
+        oldTarget            = fConnectSlot.target;
+        fConnectSlot.used    = true;
+        fConnectSlot.enabled = true;
+        fConnectSlot.type    = interruptType;
+        fConnectSlot.proc    = proc;
+        fConnectSlot.target  = target;
+        fConnectSlot.ref     = ref;
+        *interruptRef        = &fConnectSlot;
+        IOLockUnlock(fHpdLock);
 
-    if (vblTimer) {
-        (void)vblTimer->setTimeoutUS(initUs);
-        vblTimer->release();
+        if (oldTarget) {
+            connectDispatchDrain();
+            oldTarget->release();
+        }
+        return kIOReturnSuccess;
     }
-    return kIOReturnSuccess;
+
+    return kIOReturnUnsupported;
 }
 
 IOReturn AMDGarnetPrimaryFramebuffer::unregisterInterrupt(void *interruptRef) {
-    if (!interruptRef || !fFbLock) return kIOReturnBadArgument;
+    if (!interruptRef || !fVblLock || !fHpdLock) return kIOReturnBadArgument;
 
-    bool wasVbl = false;
-    bool wasConnect = false;
-    IOTimerEventSource *vblTimer = nullptr;
-    IOLockLock(fFbLock);
     if (interruptRef == &fVblSlot) {
+        IOTimerEventSource *vblTimer = nullptr;
+        OSObject *oldTarget = nullptr;
+        IOLockLock(fVblLock);
+        oldTarget = fVblSlot.target;
         fVblSlot = IrqSlot{};
-        wasVbl = true;
+        fHwVblArmed = false;
         if (fVblTimer) {
             vblTimer = fVblTimer;
             vblTimer->retain();
         }
-    } else if (interruptRef == &fConnectSlot) {
-        fConnectSlot = IrqSlot{};
-        wasConnect = true;
-    } else {
-        IOLockUnlock(fFbLock);
-        return kIOReturnBadArgument;
-    }
-    IOLockUnlock(fFbLock);
+        IOLockUnlock(fVblLock);
 
-    if (wasVbl) {
+        syncHardwareVbl(false);
         if (vblTimer) {
             vblTimer->cancelTimeout();
             vblTimer->release();
         }
         vblDispatchDrain();
+        if (oldTarget) oldTarget->release();
+        return kIOReturnSuccess;
     }
-    if (wasConnect) {
+
+    if (interruptRef == &fConnectSlot) {
+        OSObject *oldTarget = nullptr;
+        IOLockLock(fHpdLock);
+        oldTarget = fConnectSlot.target;
+        fConnectSlot = IrqSlot{};
+        IOLockUnlock(fHpdLock);
+
         connectDispatchDrain();
+        if (oldTarget) oldTarget->release();
+        return kIOReturnSuccess;
     }
-    return kIOReturnSuccess;
+
+    return kIOReturnBadArgument;
 }
 
 IOReturn AMDGarnetPrimaryFramebuffer::setInterruptState(void *interruptRef, UInt32 state) {
-    if (!interruptRef || !fFbLock) return kIOReturnBadArgument;
+    if (!interruptRef || !fVblLock || !fHpdLock) return kIOReturnBadArgument;
 
-    bool armVbl = false;
-    uint32_t initUs = fVblPeriodUs;
-    IOTimerEventSource *vblTimer = nullptr;
-    IOLockLock(fFbLock);
-    if (interruptRef == &fVblSlot && fVblSlot.used) {
+    if (interruptRef == &fVblSlot) {
+        bool armVbl = false;
+        bool needArmHw = false;
+        uint32_t initUs = 16667u;
+        IOTimerEventSource *vblTimer = nullptr;
+        IOLockLock(fVblLock);
+        if (!fVblSlot.used) {
+            IOLockUnlock(fVblLock);
+            return kIOReturnBadArgument;
+        }
         fVblSlot.enabled = (state != 0u);
-        armVbl = fVblSlot.enabled && !fStopping;
-        initUs = vblInitialTimeoutUs();
+        armVbl    = fVblSlot.enabled && (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u);
+        needArmHw = armVbl && !fHwVblArmed &&
+                    (__atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) == 0u);
+        initUs    = vblInitialTimeoutUs();
         if (fVblTimer) {
             vblTimer = fVblTimer;
             vblTimer->retain();
         }
-    } else if (interruptRef == &fConnectSlot && fConnectSlot.used) {
-        fConnectSlot.enabled = (state != 0u);
-    } else {
-        IOLockUnlock(fFbLock);
-        return kIOReturnBadArgument;
-    }
-    IOLockUnlock(fFbLock);
+        IOLockUnlock(fVblLock);
 
-    if (vblTimer) {
-        if (armVbl) (void)vblTimer->setTimeoutUS(initUs);
-        else vblTimer->cancelTimeout();
-        vblTimer->release();
+        if (needArmHw) {
+            syncHardwareVbl(true);
+            initUs = vblInitialTimeoutUs();
+        }
+        if (vblTimer) {
+            if (armVbl) (void)vblTimer->setTimeoutUS(initUs);
+            else vblTimer->cancelTimeout();
+            vblTimer->release();
+        }
+        return kIOReturnSuccess;
     }
-    return kIOReturnSuccess;
+
+    if (interruptRef == &fConnectSlot) {
+        IOLockLock(fHpdLock);
+        if (!fConnectSlot.used) {
+            IOLockUnlock(fHpdLock);
+            return kIOReturnBadArgument;
+        }
+        fConnectSlot.enabled = (state != 0u);
+        IOLockUnlock(fHpdLock);
+        return kIOReturnSuccess;
+    }
+
+    return kIOReturnBadArgument;
 }
 
 #endif /* !GARNET_BOOTKC_LATEBIND */

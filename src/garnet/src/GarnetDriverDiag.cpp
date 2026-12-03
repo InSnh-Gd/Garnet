@@ -12,6 +12,7 @@
 #include "amd/amdgpu_gmc.h"
 #include "amd/amdgpu_log.h"
 #include "amd/amdgpu_sdma.h"
+#include "amd/garnet_app_policy_pure.h"
 #include "amd/garnet_vcn_device.h"
 #include "amd/gmc_tlb83_pure.h"
 #include "amd/native_disp.h"
@@ -21,6 +22,11 @@
 #include "amd/rebar_bartest_pure.h"
 #include "amd/sdma_dcc.h"
 #include "dcn/dcn.hpp"
+
+namespace amdgpu {
+bool n1c_kill_switch();
+void n1c_set_kill_switch(bool on);
+} // namespace amdgpu
 
 uint32_t rdna4_tlb83_switch(uint32_t m, uint32_t contRefused, uint32_t *st) {
     const uint32_t want = rdna4_tlb83_mode_of_m(m);
@@ -43,11 +49,19 @@ IOReturn GarnetDriver::accelExperiment(uint32_t action, uint64_t arg, uint64_t *
         return amdgpu::vcn5::control_verb(bringup, arg, out, outCap);
     }
 
-    // Kill-switch verb (action 111)
+    // Kill-switch verb (action 115: 0 = off, 1 = on, 2 = status query)
     if (rdna4native::policy::killswitch_is_action(action)) {
-        out[0] = amdgpu::n1c_hung() ? 1ull : 0ull;
-        out[1] = amdgpu::n1c_apps_enabled() ? 1ull : 0ull;
-        out[2] = garnet_accel_link::ready() ? 1ull : 0ull;
+        if (outCap < 3u || !rdna4native::policy::killswitch_arg_ok(arg)) {
+            return kIOReturnBadArgument;
+        }
+        if (arg == rdna4native::policy::kKillSwitchOff) {
+            amdgpu::n1c_set_kill_switch(false);
+        } else if (arg == rdna4native::policy::kKillSwitchOn) {
+            amdgpu::n1c_set_kill_switch(true);
+        }
+        out[0] = amdgpu::n1c_kill_switch() ? 1ull : 0ull;
+        out[1] = amdgpu::n1c_hung() ? 1ull : 0ull;
+        out[2] = amdgpu::n1c_apps_enabled() ? 1ull : 0ull;
         return kIOReturnSuccess;
     }
 
@@ -73,15 +87,17 @@ IOReturn GarnetDriver::accelExperiment(uint32_t action, uint64_t arg, uint64_t *
 
     // G1 / G2 hang recovery & stats (actions 104, 106)
     if (action == 104u) {
+        if (outCap < 5u) return kIOReturnBadArgument;
         return amdgpu::n1c_g1_verb(action, arg, bringup, out);
     }
     if (action == 106u) {
+        if (outCap < 8u) return kIOReturnBadArgument;
         return amdgpu::n1c_g2_stat(arg, out);
     }
 
     // vramstat (action 108, read-only)
     if (action == rdna4disp::kActVramStat) {
-        if (!rdna4disp::verb_args_ok(action, arg)) return kIOReturnBadArgument;
+        if (outCap < 4u || !rdna4disp::verb_args_ok(action, arg)) return kIOReturnBadArgument;
         if (!bringup.gmc.vram_alloc.is_inited()) return kIOReturnNotReady;
         uint64_t visFree = 0ull, hiFree = 0ull;
         amdgpu::n1c_vram_free_bytes_excl(bringup, &visFree, &hiFree);
@@ -202,18 +218,22 @@ IOReturn GarnetDriver::accelExperiment(uint32_t action, uint64_t arg, uint64_t *
 
     // G4 app allowlist / denylist verbs (actions 100, 110, 111)
     if (action == 100u) {
+        if (outCap < rdna4native::g4::kOutN) return kIOReturnBadArgument;
         return amdgpu::n1c_app_verb(arg, out);
     }
     if (action == 110u) {
+        if (outCap < rdna4native::g4::kOutN) return kIOReturnBadArgument;
         return amdgpu::n1c_app_deny_verb(arg, out);
     }
     if (action == 111u) {
+        if (outCap < 3u) return kIOReturnBadArgument;
         amdgpu::n1c_app_sel_stats(arg != 0ull, out, outCap);
         return kIOReturnSuccess;
     }
 
     // SDMA0_DCC_CNTL (+ SDMA1_DCC_CNTL on Navi 48) read/clear (action 62)
     if (action == 62u) {
+        if (outCap < 2u) return kIOReturnBadArgument;
         if (!devCtx.ip.isResolved(amdgpu::IPBlock::GC, 0)) return kIOReturnNotReady;
         const uint32_t gcBase0 = devCtx.ip.getBase(amdgpu::IPBlock::GC, 0);
         const uint32_t reg = gcBase0 + RDNA4_SDMA0_DCC_CNTL_OFF;
@@ -242,6 +262,7 @@ IOReturn GarnetDriver::accelExperiment(uint32_t action, uint64_t arg, uint64_t *
 
     // VRAM pool statistics (action 50)
     if (action == 50u) {
+        if (outCap < 4u) return kIOReturnBadArgument;
         uint64_t visFree = 0ull, hiFree = 0ull;
         amdgpu::n1c_vram_free_bytes_excl(bringup, &visFree, &hiFree);
         out[0] = bringup.gmc.real_vram_size;
@@ -253,6 +274,7 @@ IOReturn GarnetDriver::accelExperiment(uint32_t action, uint64_t arg, uint64_t *
 
     // ReBAR / BAR0 summary (action 51)
     if (action == 51u) {
+        if (outCap < 4u) return kIOReturnBadArgument;
         out[0] = bar0Phys;
         out[1] = bar0Size;
         out[2] = bar0Limit;
@@ -262,6 +284,7 @@ IOReturn GarnetDriver::accelExperiment(uint32_t action, uint64_t arg, uint64_t *
 
     // Native display status read-only (actions 82 / 84)
     if (action == 82u || action == 84u) {
+        if (outCap < 2u) return kIOReturnBadArgument;
         out[0] = rdna4disp_latched_on() ? 1ull : 0ull;
         out[1] = rdna4disp_is_armed() ? 1ull : 0ull;
         return kIOReturnSuccess;
