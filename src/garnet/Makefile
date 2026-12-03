@@ -324,6 +324,9 @@ $(EXEC): $(OBJS) | $(MACOS_DIR)
 		sre = re.compile(r"(IOFramebuffer|IOGraphicsDevice|IOGraphicsAccelerator2|IOAccel|IOI2CInterface|IODisplay)"); \
 		bs = [s for s in undefs if sre.search(s)] if latebind == 1 else []; \
 		(sys.stderr.write("FAIL: GARNET_BOOTKC_LATEBIND=1 static SysKC undefs:\n" + "\n".join("  " + s for s in bs[:40]) + "\n"), sys.exit(1)) if bs else None; \
+		syms = {p[-1]: p[-2] for l in subprocess.run([nm, binary], capture_output=True, text=True, check=True).stdout.splitlines() for p in (l.split(),) if len(p) >= 3}; \
+		kbad = [k for k in ("__realmain", "__antimain") if syms.get(k, "") not in set("DdBbSs")]; \
+		(sys.stderr.write(f"FAIL: kmod pointer symbol(s) not in data section: {[(k, syms.get(k)) for k in kbad]}\n"), sys.exit(1)) if kbad else None; \
 		print(f"post-link symbol audit: OK ({len(undefs)} kernel KPI imports, 0 unresolved internals)")' \
 		"$(NM)" "$@" "$(GARNET_BOOTKC_LATEBIND)"
 
