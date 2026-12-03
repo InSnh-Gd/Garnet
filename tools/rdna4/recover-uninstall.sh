@@ -1,6 +1,7 @@
 #!/bin/bash
 # Safe-boot recovery and boot-watchdog handler for com.garnet.recovery.
-# macOS Bash 3.2 compatible. Never auto-reboots.
+# macOS Bash 3.2 compatible. Uninstall phase never auto-reboots; armed watchdog
+# parks NVRAM to 2 and triggers a one-shot recovery reboot on desktop hang.
 set -euo pipefail
 umask 022
 
@@ -11,6 +12,7 @@ STATUS_KEY="${GARNET_VENDOR_GUID}:GarnetRecoverEspStatus"
 
 NVRAM_BIN=${GARNET_NVRAM_BIN:-/usr/sbin/nvram}
 KMUTIL_BIN=${GARNET_KMUTIL_BIN:-/usr/bin/kmutil}
+REBOOT_BIN=${GARNET_REBOOT_BIN:-/sbin/reboot}
 SUPPORT_DIR=${GARNET_SUPPORT_DIR:-/Library/Application Support/Garnet/native}
 GARNETTEST_BIN=${GARNET_GARNETTEST_BIN:-$SUPPORT_DIR/garnettest}
 CTL_SELF=${GARNET_GARNETCTL_BIN:-$SUPPORT_DIR/garnetctl}
@@ -23,6 +25,7 @@ PLISTBUDDY_BIN=${GARNET_PLISTBUDDY_BIN:-/usr/libexec/PlistBuddy}
 WATCHDOG_WAIT_SEC=${GARNET_WATCHDOG_WAIT_SEC:-60}
 WATCHDOG_POLL_SEC=${GARNET_WATCHDOG_POLL_SEC:-2}
 WATCHDOG_DWELL_SEC=${GARNET_WATCHDOG_DWELL_SEC:-15}
+WATCHDOG_AUTO_REBOOT=${GARNET_WATCHDOG_AUTO_REBOOT:-1}
 
 LOG_FILE=""
 COMPLETE_FILE=""
@@ -240,27 +243,95 @@ EOF
     exit 0
 }
 
+driver_watchdog_bypassed() {
+    local ioreg_out
+    ioreg_out=$("$IOREG_BIN" -rc GarnetDriver -d 2 2>/dev/null || true)
+    printf '%s\n' "$ioreg_out" | grep -Eq '"Garnet,Watchdog"[[:space:]]*=[[:space:]]*"bypassed"'
+}
+
+driver_watchdog_standby() {
+    local ioreg_out
+    ioreg_out=$("$IOREG_BIN" -rc GarnetDriver -d 2 2>/dev/null || true)
+    printf '%s\n' "$ioreg_out" | grep -Eq '"Garnet,Watchdog"[[:space:]]*=[[:space:]]*"standby"'
+}
+
+boot_args_disable_reboot() {
+    local bargs
+    bargs=$(nvram_value "boot-args")
+    case " $bargs " in
+        *" garnet-boot-hang-reboot=0 "*|*" garnet-watchdog=0 "*) return 0 ;;
+    esac
+    return 1
+}
+
+park_and_recover_reboot() {
+    local cur_wd=$1
+    local reason=$2
+    if [ "$WATCHDOG_AUTO_REBOOT" != "1" ]; then
+        log_line "Watchdog preserved (auto-reboot disabled): $reason"
+        return 0
+    fi
+    if [ "$cur_wd" -ge 2 ]; then
+        log_line "Watchdog preserved (already parked at $cur_wd): $reason"
+        return 0
+    fi
+    if driver_watchdog_bypassed || boot_args_disable_reboot; then
+        log_line "Watchdog preserved (auto-reboot bypassed by boot-args): $reason"
+        return 0
+    fi
+
+    log_line "Watchdog failure ($reason); parking $WATCHDOG_KEY=2 before one-shot recovery reboot"
+    if ! "$NVRAM_BIN" "${WATCHDOG_KEY}=2" >> "$LOG_FILE" 2>&1; then
+        log_line "WARN: failed to write $WATCHDOG_KEY=2; refusing auto-reboot to prevent boot loop"
+        return 0
+    fi
+    local verified
+    verified=$(nvram_value "$WATCHDOG_KEY")
+    case "$verified" in
+        ''|*[!0-9]*)
+            log_line "WARN: could not verify parked $WATCHDOG_KEY (${verified:-<empty>}); refusing auto-reboot"
+            return 0
+            ;;
+    esac
+    if [ "$verified" -lt 2 ]; then
+        log_line "WARN: parked $WATCHDOG_KEY read back as $verified (<2); refusing auto-reboot"
+        return 0
+    fi
+
+    log_line "Verified $WATCHDOG_KEY=$verified; triggering one-shot safe recovery reboot via $REBOOT_BIN"
+    sync 2>/dev/null || true
+    "$REBOOT_BIN" >> "$LOG_FILE" 2>&1 || log_line "WARN: $REBOOT_BIN failed"
+    return 0
+}
+
 run_watchdog_phase() {
     local watchdog
     watchdog=$(nvram_value "$WATCHDOG_KEY")
-    [ -n "$watchdog" ] || exit 0
     case "$watchdog" in
-        *[!0-9]*) exit 0 ;;
+        ''|*[!0-9]*) watchdog=0 ;;
     esac
-    if [ "$watchdog" -eq 0 ]; then
-        exit 0
-    fi
 
     # A parked or manually safe-booted system must stay parked until the user resets it.
     driver_attached || exit 0
 
-    prepare_logs || exit 1
-    log_line "Boot watchdog armed at $watchdog; waiting for a stable accelerated desktop"
+    local standby=0
+    if [ "$watchdog" -eq 0 ]; then
+        if ! driver_watchdog_standby; then
+            exit 0
+        fi
+        standby=1
+    else
+        prepare_logs || exit 1
+        log_line "Boot watchdog armed at $watchdog; waiting for a stable accelerated desktop"
+    fi
 
     local started=$SECONDS
     while ! healthy_accelerated_desktop; do
         if [ $((SECONDS - started)) -ge "$WATCHDOG_WAIT_SEC" ]; then
-            log_line "Watchdog preserved: desktop did not become healthy within ${WATCHDOG_WAIT_SEC}s"
+            if [ "$standby" -eq 1 ]; then
+                prepare_logs || exit 1
+            fi
+            park_and_recover_reboot "$watchdog" "desktop did not become healthy within ${WATCHDOG_WAIT_SEC}s"
             exit 0
         fi
         sleep "$WATCHDOG_POLL_SEC"
@@ -270,7 +341,15 @@ run_watchdog_phase() {
         sleep "$WATCHDOG_DWELL_SEC"
     fi
     if ! healthy_accelerated_desktop; then
-        log_line "Watchdog preserved: desktop health changed during the ${WATCHDOG_DWELL_SEC}s dwell"
+        if [ "$standby" -eq 1 ]; then
+            prepare_logs || exit 1
+        fi
+        park_and_recover_reboot "$watchdog" "desktop health changed during the ${WATCHDOG_DWELL_SEC}s dwell"
+        exit 0
+    fi
+
+    # Zero-wear steady state: standby boots never wrote NVRAM, so exit without nvram -d.
+    if [ "$standby" -eq 1 ]; then
         exit 0
     fi
 

@@ -22,6 +22,7 @@
 #include <string.h>
 
 #include "amd/amdgpu_log.h"
+#include "amd/garnet_boot_watchdog_pure.h"
 #include "dcn/dcn.hpp"
 
 #define super IOFramebuffer
@@ -79,10 +80,28 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     fPci = OSDynamicCast(IOPCIDevice, provider);
     if (!fPci) return false;
 
-    fFbLock = IOLockAlloc();
-    if (!fFbLock) return false;
+    // Arm NVRAM boot watchdog and hard boot-hang deadline before entering IOGraphicsFamily.
+    if (!garnet_arm_boot_watchdog_once(this)) {
+        RDNA4LOG("primary-fb: parked by boot watchdog before IOFramebuffer::start");
+        return false;
+    }
+    garnet_boot_deadline_arm(kBootPhaseFbStart);
 
-    uint32_t arg = 0u;
+    fFbLock = IOLockAlloc();
+    if (!fFbLock) {
+        garnet_boot_deadline_disarm();
+        return false;
+    }
+
+    fPowerState = 2u;
+    fConnPower  = 1u;
+    fDpmsBlanked = false;
+    fPmRegistered = false;
+
+    uint32_t arg = 1u;
+    fDpmsAllowed = rdna4dpms::boot_arg_enabled(
+        PE_parse_boot_argn("garnet-dpms", &arg, sizeof(arg)), arg);
+    arg = 0u;
     fAllow30Bit = rdna4fbprimary::fb30_enabled(
         PE_parse_boot_argn("garnet-fb30", &arg, sizeof(arg)), arg);
     arg = 0u;
@@ -104,10 +123,20 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
 
     if (!captureBootConsole()) {
         RDNA4LOG("primary-fb: boot console capture failed");
+        garnet_boot_deadline_disarm();
         return false;
     }
 
-    // K-P0-3: Atomically claim single-instance primary FB ownership before publishing
+    // Populate initial mode table before super::start() so IOFramebuffer queries see valid modes.
+    IOLockLock(fFbLock);
+    (void)loadProviderEdidLocked();
+    decodeEdidCapsLocked();
+    rebuildModeTableLocked();
+    fCurrentMode  = static_cast<IODisplayModeID>(fModes.activeModeId);
+    fCurrentDepth = 0;
+    IOLockUnlock(fFbLock);
+
+    // Atomically claim single-instance primary FB ownership before publishing
     // to IOFramebuffer so a second RDNA 4 GPU declines cleanly without clobbering globals.
     bool claimed = false;
     IOLockLock(gPrimaryFbRegLock);
@@ -115,6 +144,7 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     IOLockUnlock(gPrimaryFbRegLock);
     if (!claimed) {
         RDNA4LOG("primary-fb: declining secondary RDNA4 GPU instance (gPrimaryFb already claimed)");
+        garnet_boot_deadline_disarm();
         return false;
     }
 
@@ -122,10 +152,20 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
         IOLockLock(gPrimaryFbRegLock);
         (void)OSCompareAndSwapPtr(this, nullptr, reinterpret_cast<void *volatile *>(&gPrimaryFb));
         IOLockUnlock(gPrimaryFbRegLock);
+        garnet_boot_deadline_disarm();
         return false;
     }
 
-    acquireIdleSleepAssertionIfNeeded();
+    publishTimingRangeProperty();
+    if (IOService *svc = garnet_driver_service_retained()) {
+        onDriverReady(static_cast<GarnetDriver *>(svc));
+        svc->release();
+    }
+
+    garnet_boot_deadline_disarm();
+    RDNA4LOG("primary-fb: started console %ux%u (rowBytes=%u, modes=%zu, edid=%zuB, phys=%#llx)",
+             fConsoleW, fConsoleH, fConsoleRow, fModes.list.count, fEdidLen,
+             static_cast<unsigned long long>(fConsolePhys));
     return true;
 }
 
@@ -212,29 +252,22 @@ bool AMDGarnetPrimaryFramebuffer::captureBootConsole() {
 IOReturn AMDGarnetPrimaryFramebuffer::enableController(void) {
     if (!fFbLock) return kIOReturnNotReady;
 
+    // Register IOFramebuffer power states so IOGraphicsFamily can reach power state 2.
+    // Never attach/register child IOServices (DDC/I2C) synchronously inside enableController().
+    initForPM();
+    setupVblAndHpdTimers();
+
     IOLockLock(fFbLock);
-    (void)loadProviderEdidLocked();
-    decodeEdidCapsLocked();
-    rebuildModeTableLocked();
-    fCurrentMode  = static_cast<IODisplayModeID>(fModes.activeModeId);
-    fCurrentDepth = 0;
     fControllerUp = true;
     IOLockUnlock(fFbLock);
-
-    setupVblAndHpdTimers();
-    publishTimingRangeProperty();
-
-    if (IOService *svc = garnet_driver_service_retained()) {
-        onDriverReady(static_cast<GarnetDriver *>(svc));
-        svc->release();
-    } else {
-        // Attach DDC even if GarnetDriver starts after the framebuffer (zero fFbLock held).
-        attachDdcUnlocked();
-    }
 
     RDNA4LOG("primary-fb: enableController ready (%ux%u mode=%d edid=%zu)",
              fConsoleW, fConsoleH, static_cast<int>(fCurrentMode), fEdidLen);
     return kIOReturnSuccess;
+}
+
+bool AMDGarnetPrimaryFramebuffer::isConsoleDevice(void) {
+    return fConsolePhys != 0ull && fConsoleLen != 0ull;
 }
 
 void AMDGarnetPrimaryFramebuffer::rebuildModeTableLocked() {
@@ -585,14 +618,28 @@ IOItemCount AMDGarnetPrimaryFramebuffer::getConnectionCount(void) {
 
 IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t value) {
     if (!fFbLock) return kIOReturnNotReady;
-    IOLockLock(fFbLock);
-    rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 'S', attribute, static_cast<uint64_t>(value));
     if (attribute == kIOPowerAttribute) {
-        const bool blank = !rdna4dpms::should_be_on(static_cast<uint32_t>(value), 1u);
+        const uint32_t next = static_cast<uint32_t>(value);
+        IOLockLock(fFbLock);
+        const uint32_t prev = fPowerState;
+        rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 'S', attribute, static_cast<uint64_t>(value));
+        IOLockUnlock(fFbLock);
+
+        const bool goingOff = (next < 2u && prev >= 2u);
+        const bool goingOn  = (next >= 2u && prev < 2u);
+        if (goingOff) handleEvent(kIOFBNotifyWillPowerOff, nullptr);
+
+        IOLockLock(fFbLock);
+        fPowerState = next;
+        const bool blank = !rdna4dpms::should_be_on(fPowerState, fConnPower);
         const IOReturn rc = applyDpmsLocked(blank);
         IOLockUnlock(fFbLock);
+
+        if (goingOn) handleEvent(kIOFBNotifyDidPowerOn, nullptr);
         return rc;
     }
+    IOLockLock(fFbLock);
+    rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 'S', attribute, static_cast<uint64_t>(value));
     if (attribute == kIOFBHDRMetaDataAttribute && fHdrAdvOn) {
         fHdrRequested = (value != 0u);
         rdna4fbprimary::fbTelemetryRecordHdrm(fTelem, fHdrRequested);
@@ -612,6 +659,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::getAttribute(IOSelect attribute, uintptr_t
     if (!value || !fFbLock) return kIOReturnBadArgument;
     IOLockLock(fFbLock);
     rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 'G', attribute, 0ull);
+    if (attribute == kIOPowerAttribute) {
+        *value = fPowerState;
+        IOLockUnlock(fFbLock);
+        return kIOReturnSuccess;
+    }
     if (attribute == kIOHardwareCursorAttribute) {
         *value = fCursorReady ? 1u : 0u;
         IOLockUnlock(fFbLock);
@@ -634,7 +686,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
     IOLockLock(fFbLock);
     rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 's', attribute, static_cast<uint64_t>(value));
     if (attribute == kConnectionPower) {
-        const bool blank = (value == 0u);
+        fConnPower = static_cast<uint32_t>(value);
+        const bool blank = !rdna4dpms::should_be_on(fPowerState, fConnPower);
         const IOReturn rc = applyDpmsLocked(blank);
         IOLockUnlock(fFbLock);
         return rc;
@@ -650,20 +703,33 @@ IOReturn AMDGarnetPrimaryFramebuffer::getAttributeForConnection(IOIndex connectI
     if (!fFbLock) return kIOReturnNotReady;
     IOLockLock(fFbLock);
     rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 'g', attribute, 0ull);
-    if (attribute == kConnectionEnable) {
+    if (attribute == kConnectionFlags) {
+        *value = 0u;
+        IOLockUnlock(fFbLock);
+        return kIOReturnSuccess;
+    }
+    if (attribute == kConnectionCheckEnable || attribute == kConnectionEnable) {
         *value = fDisplayConnected ? 1u : 0u;
         IOLockUnlock(fFbLock);
         return kIOReturnSuccess;
     }
-    if (attribute == kConnectionFlags) {
-        *value = kIOConnectionBuiltIn * 0u;
+    if (attribute == kConnectionSyncEnable) {
+        *value = 0xffu;
         IOLockUnlock(fFbLock);
         return kIOReturnSuccess;
     }
-    if (attribute == kConnectionSupportsHLDDCSense || attribute == kConnectionSupportsAppleSense) {
-        *value = 1u;
+    if (attribute == kConnectionPower) {
+        *value = fConnPower;
         IOLockUnlock(fFbLock);
         return kIOReturnSuccess;
+    }
+    if (attribute == kConnectionSupportsHLDDCSense) {
+        IOLockUnlock(fFbLock);
+        return hasDDCConnect(connectIndex) ? kIOReturnSuccess : kIOReturnUnsupported;
+    }
+    if (attribute == kConnectionSupportsAppleSense || attribute == kConnectionSupportsLLDDCSense) {
+        IOLockUnlock(fFbLock);
+        return kIOReturnUnsupported;
     }
     if (attribute == kConnectionColorMode) {
         *value = fCurrentDepth == 1 ? 1u : 0u;

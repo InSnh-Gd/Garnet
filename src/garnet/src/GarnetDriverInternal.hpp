@@ -17,6 +17,7 @@ struct BringupContext;
 }
 
 extern IOLock *gVramMmLock;
+extern IOLock *gMmIndexWindowLock;
 
 amdgpu::BringupContext &garnet_bringup_ctx(void);
 IOService *garnet_driver_pci(void);
@@ -25,6 +26,11 @@ bool garnet_probe_admit_pci(IOPCIDevice *pci, const char *who,
                             const amdgpu::AsicInfo **outAsic = nullptr,
                             uint16_t *outDevice = nullptr,
                             uint8_t *outRev = nullptr);
+bool garnet_arm_boot_watchdog_once(IOService *owner);
+bool garnet_park_boot_watchdog_nvram(void);
+void garnet_boot_deadline_arm(uint32_t phase);
+void garnet_boot_deadline_mark(uint32_t phase);
+void garnet_boot_deadline_disarm(void);
 
 uint32_t rdna4_gc_base(void);
 uint32_t rdna4_reg_read32(uint32_t reg);

@@ -312,8 +312,17 @@ int32_t op_pre_register(void *, void *accelVoid) {
     if (!garnet_boot_linking()) return kIOReturnNotReady;
 
     const amdgpu::AsicInfo *asic = amdgpu::asic_current();
-    const char *modelName = (asic && asic->family) ? asic->family : "AMD Radeon RX 9000 Series";
-    if (OSData *modelData = OSData::withBytes(modelName, static_cast<unsigned int>(strlen(modelName) + 1u))) {
+    const amdgpu::BringupContext &bctxModel = garnet_bringup_ctx();
+    const uint16_t pciDev = bctxModel.dev ? bctxModel.dev->pciDeviceId : 0u;
+    const uint8_t pciRev  = bctxModel.dev ? bctxModel.dev->pciRevId : 0u;
+    const char *cardName = asic ? amdgpu::asic_pci_name_rev(asic, pciDev, pciRev) : nullptr;
+    char modelBuf[64] {};
+    if (cardName && strncmp(cardName, "AMD", 3) != 0) {
+        snprintf(modelBuf, sizeof(modelBuf), "AMD Radeon %s", cardName);
+    } else {
+        strlcpy(modelBuf, cardName ? cardName : "AMD Radeon RX 9000 Series", sizeof(modelBuf));
+    }
+    if (OSData *modelData = OSData::withBytes(modelBuf, static_cast<unsigned int>(strlen(modelBuf) + 1u))) {
         accel->setProperty("model", modelData);
         modelData->release();
     }

@@ -86,6 +86,48 @@ int main() {
 	d = garnet_watchdog_decide(true, false, 1u);
 	check(d.decision == kWatchdogArm && d.nextCount == 2u, "arm 1 -> 2");
 
+	check(garnet_boot_deadline_ms(false, 0u, false) == kBootDeadlineDefaultSec * 1000u,
+	      "boot deadline default 30s");
+	check(garnet_boot_deadline_ms(true, 0u, false) == 0u,
+	      "boot deadline explicit 0 disables");
+	check(garnet_boot_deadline_ms(false, 30u, true) == 0u,
+	      "boot deadline bypassed when garnet-watchdog=0");
+	check(garnet_boot_deadline_ms(true, 3u, false) == kBootDeadlineMinSec * 1000u,
+	      "boot deadline clamps low to 10s");
+	check(garnet_boot_deadline_ms(true, 999u, false) == kBootDeadlineMaxSec * 1000u,
+	      "boot deadline clamps high to 120s");
+	check(garnet_boot_deadline_ms(true, 45u, false) == 45000u,
+	      "boot deadline passes through in-range value");
+
+	check(garnet_boot_hang_reboot_enabled(false, 0u, false) == true,
+	      "boot hang reboot default on");
+	check(garnet_boot_hang_reboot_enabled(true, 1u, false) == true,
+	      "boot hang reboot explicit on");
+	check(garnet_boot_hang_reboot_enabled(true, 0u, false) == false,
+	      "boot hang reboot explicit off");
+	check(garnet_boot_hang_reboot_enabled(false, 1u, true) == false,
+	      "boot hang reboot disabled by watchdog bypass");
+
+	check(std::strcmp(garnet_boot_phase_name(kBootPhaseFbStart), "fb-start") == 0,
+	      "phase name fb-start");
+	check(std::strcmp(garnet_boot_phase_name(kBootPhaseStagePsp), "stage-psp") == 0,
+	      "phase name stage-psp");
+	check(std::strcmp(garnet_boot_phase_name(kBootPhaseComplete), "complete") == 0,
+	      "phase name complete");
+	check(std::strcmp(garnet_boot_phase_name(999u), "unknown") == 0,
+	      "phase name out of range");
+
+	check(garnet_watchdog_should_write_on_start(0u, false, false) == false,
+	      "zero-wear steady state skips NVRAM write on normal boot");
+	check(garnet_watchdog_should_write_on_start(0u, true, false) == true,
+	      "eager boot-arg enables NVRAM write on boot");
+	check(garnet_watchdog_should_write_on_start(1u, false, false) == true,
+	      "prior armed count 1 still bumps 1 -> 2 on start");
+	check(garnet_watchdog_should_write_on_start(2u, true, false) == false,
+	      "parked count never writes on start");
+	check(garnet_watchdog_should_write_on_start(1u, true, true) == false,
+	      "bypass never writes on start");
+
 	std::printf("garnet_boot_watchdog_test: %d/%d checks passed, %d failed\n",
 	            gRun - gFail, gRun, gFail);
 	return gFail ? 1 : 0;

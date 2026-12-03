@@ -68,6 +68,7 @@ public:
     void       free(void) APPLE_KEXT_OVERRIDE;
 
     IOReturn        enableController(void) APPLE_KEXT_OVERRIDE;
+    bool            isConsoleDevice(void) APPLE_KEXT_OVERRIDE;
     const char     *getPixelFormats(void) APPLE_KEXT_OVERRIDE;
     IOItemCount     getDisplayModeCount(void) APPLE_KEXT_OVERRIDE;
     IOReturn        getDisplayModes(IODisplayModeID *allDisplayModes) APPLE_KEXT_OVERRIDE;
@@ -166,6 +167,7 @@ private:
     void     teardownAudioAndVrrLocked(GarnetDriver *driver, const char *reason);
 
     // FAMS2, DET, UCLK pin/watchdog, DPMS, idle sleep (GarnetPrimaryFbFams2Pm.cpp)
+    void     initForPM();
     void     configureDetForActivePipe(GarnetDriver *driver, uint32_t targetDetSegs = 0u);
     bool     pinUclkForModesetLocked(GarnetDriver *driver);
     void     updateUclkPolicyLocked(GarnetDriver *driver);
@@ -224,6 +226,10 @@ private:
     bool                        fIsDp         { true };
     bool                        fDisplayConnected { true };
     bool                        fDpmsBlanked  { false };
+    bool                        fDpmsAllowed  { true };
+    bool                        fPmRegistered { false };
+    uint32_t                    fPowerState   { 2u };
+    uint32_t                    fConnPower    { 1u };
     bool                        fDdcAttached  { false };
     rdna4aux::ActiveOutput      fActiveOutput {};
     rdna4aux::DpcdCaps          fDpcdCaps     {};

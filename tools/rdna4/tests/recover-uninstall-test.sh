@@ -24,11 +24,30 @@ if [ "${1:-}" = "-d" ]; then
     rm -f "$state/${2:-}"
     exit 0
 fi
+case "${1:-}" in
+    *=*)
+        if [ "${MOCK_NVRAM_WRITE_FAIL:-0}" = "1" ]; then
+            exit 1
+        fi
+        if [ "${MOCK_NVRAM_READBACK_STALE:-0}" != "1" ]; then
+            key=${1%%=*}
+            val=${1#*=}
+            printf '%s' "$val" > "$state/$key"
+        fi
+        exit 0
+        ;;
+esac
 file="$state/${1:-}"
 [ -f "$file" ] || exit 1
 printf '%s\t%s\n' "$1" "$(cat "$file")"
 EOF
 chmod 755 "$WORK/mock-nvram"
+
+cat > "$WORK/mock-reboot" <<'EOF'
+#!/usr/bin/env bash
+printf 'reboot %s\n' "$*" >> "$MOCK_REBOOT_LOG"
+EOF
+chmod 755 "$WORK/mock-reboot"
 
 cat > "$WORK/mock-kmutil" <<'EOF'
 #!/usr/bin/env bash
@@ -266,61 +285,70 @@ GARNET_WATCHDOG_WAIT_SEC=4 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=
 [ "$(cat "$STATE7B/$WATCHDOG_KEY")" = '2' ] || fail "Case 7b AuxKC parked boot lost the watchdog counter"
 [ ! -e "$LOGS7B" ] || fail "Case 7b AuxKC parked boot should exit before creating logs"
 
-# Case 8: Missing WindowServer -> preserve the watchdog counter.
+# Case 8: Missing WindowServer -> parks watchdog to 2 and triggers one-shot recovery reboot.
 STATE8="$WORK/state8"
 LOGS8="$WORK/logs8"
 seed "$STATE8" "$WATCHDOG_KEY" '1'
 : > "$WORK/nvram8.log"
+: > "$WORK/reboot8.log"
 printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km8.out"
 printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n' > "$WORK/ioreg8.out"
-MOCK_NVRAM_STATE="$STATE8" MOCK_NVRAM_LOG="$WORK/nvram8.log" \
+MOCK_NVRAM_STATE="$STATE8" MOCK_NVRAM_LOG="$WORK/nvram8.log" MOCK_REBOOT_LOG="$WORK/reboot8.log" \
 MOCK_KMUTIL_OUT="$WORK/km8.out" MOCK_IOREG_OUT="$WORK/ioreg8.out" MOCK_CTL_LOG="$WORK/ctl8.log" \
 MOCK_WINDOWSERVER=0 \
 GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
 GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
 GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
 GARNET_LOGS_DIR="$LOGS8" \
 GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
     bash "$SCRIPT"
-[ "$(cat "$STATE8/$WATCHDOG_KEY")" = '1' ] || fail "Case 8 missing WindowServer lost the watchdog counter"
-grep -Fq 'Watchdog preserved' "$LOGS8/recovery.log" || fail "Case 8 missing preservation log"
+[ "$(cat "$STATE8/$WATCHDOG_KEY")" = '2' ] || fail "Case 8 missing WindowServer did not park watchdog to 2"
+[ "$(wc -l < "$WORK/reboot8.log" | tr -d ' ')" = '1' ] || fail "Case 8 missing WindowServer did not trigger one-shot reboot"
+grep -Fq 'triggering one-shot safe recovery reboot' "$LOGS8/recovery.log" || fail "Case 8 missing recovery reboot log"
 
-# Case 9: Hung driver -> preserve the watchdog counter.
+# Case 9: Hung driver -> parks watchdog to 2 and triggers one-shot recovery reboot.
 STATE9="$WORK/state9"
 LOGS9="$WORK/logs9"
 seed "$STATE9" "$WATCHDOG_KEY" '1'
 : > "$WORK/nvram9.log"
+: > "$WORK/reboot9.log"
 printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km9.out"
 printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Hung" = Yes\n' > "$WORK/ioreg9.out"
-MOCK_NVRAM_STATE="$STATE9" MOCK_NVRAM_LOG="$WORK/nvram9.log" \
+MOCK_NVRAM_STATE="$STATE9" MOCK_NVRAM_LOG="$WORK/nvram9.log" MOCK_REBOOT_LOG="$WORK/reboot9.log" \
 MOCK_KMUTIL_OUT="$WORK/km9.out" MOCK_IOREG_OUT="$WORK/ioreg9.out" MOCK_CTL_LOG="$WORK/ctl9.log" \
 MOCK_WINDOWSERVER=1 \
 GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
 GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
 GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
 GARNET_LOGS_DIR="$LOGS9" \
 GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
     bash "$SCRIPT"
-[ "$(cat "$STATE9/$WATCHDOG_KEY")" = '1' ] || fail "Case 9 hung driver lost the watchdog counter"
-grep -Fq 'Watchdog preserved' "$LOGS9/recovery.log" || fail "Case 9 missing preservation log"
+[ "$(cat "$STATE9/$WATCHDOG_KEY")" = '2' ] || fail "Case 9 hung driver did not park watchdog to 2"
+[ "$(wc -l < "$WORK/reboot9.log" | tr -d ' ')" = '1' ] || fail "Case 9 hung driver did not trigger one-shot reboot"
+grep -Fq 'triggering one-shot safe recovery reboot' "$LOGS9/recovery.log" || fail "Case 9 missing recovery reboot log"
 
-# Case 10: Bypassed watchdog (garnet-watchdog=0) -> preserve the watchdog counter.
+# Case 10: Bypassed watchdog (garnet-watchdog=0) -> preserve the watchdog counter and never reboot.
 STATE10="$WORK/state10"
 LOGS10="$WORK/logs10"
 seed "$STATE10" "$WATCHDOG_KEY" '2'
 : > "$WORK/nvram10.log"
+: > "$WORK/reboot10.log"
 printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km10.out"
 printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "bypassed"\n' > "$WORK/ioreg10.out"
-MOCK_NVRAM_STATE="$STATE10" MOCK_NVRAM_LOG="$WORK/nvram10.log" \
+MOCK_NVRAM_STATE="$STATE10" MOCK_NVRAM_LOG="$WORK/nvram10.log" MOCK_REBOOT_LOG="$WORK/reboot10.log" \
 MOCK_KMUTIL_OUT="$WORK/km10.out" MOCK_IOREG_OUT="$WORK/ioreg10.out" MOCK_CTL_LOG="$WORK/ctl10.log" \
 MOCK_WINDOWSERVER=1 \
 GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
 GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
 GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
 GARNET_LOGS_DIR="$LOGS10" \
 GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
     bash "$SCRIPT"
 [ "$(cat "$STATE10/$WATCHDOG_KEY")" = '2' ] || fail "Case 10 bypassed boot lost the watchdog counter"
+[ ! -s "$WORK/reboot10.log" ] || fail "Case 10 bypassed boot must never reboot"
 
 # Case 11: Denylist sync runs before watchdog phase, clears and pushes proc: entries only, never signals WindowServer.
 STATE11="$WORK/state11"
@@ -422,43 +450,49 @@ grep -Fqx 'garnettest accel appdeny clear' "$WORK/gt13.log" || fail "Case 13 mis
 grep -Fqx 'garnettest accel appdeny add FallbackProc' "$WORK/gt13.log" || fail "Case 13 missing fallback entry"
 ! grep -Fq 'Skip' "$WORK/gt13.log" || fail "Case 13 unexpectedly synced bundle entry"
 
-# Case 14: Garnet,BootState = FAILED preserves the watchdog counter.
+# Case 14: Garnet,BootState = FAILED parks watchdog to 2 and triggers one-shot recovery reboot.
 STATE14="$WORK/state14"
 LOGS14="$WORK/logs14"
 seed "$STATE14" "$WATCHDOG_KEY" '1'
 : > "$WORK/nvram14.log"
+: > "$WORK/reboot14.log"
 printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km14.out"
 printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "FAILED"\n' > "$WORK/ioreg14.out"
 printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg14-pci.out"
-MOCK_NVRAM_STATE="$STATE14" MOCK_NVRAM_LOG="$WORK/nvram14.log" \
+MOCK_NVRAM_STATE="$STATE14" MOCK_NVRAM_LOG="$WORK/nvram14.log" MOCK_REBOOT_LOG="$WORK/reboot14.log" \
 MOCK_KMUTIL_OUT="$WORK/km14.out" MOCK_IOREG_OUT="$WORK/ioreg14.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg14-pci.out" MOCK_CTL_LOG="$WORK/ctl14.log" \
 MOCK_WINDOWSERVER=1 \
 GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
 GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
 GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
 GARNET_LOGS_DIR="$LOGS14" \
 GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
     bash "$SCRIPT"
-[ "$(cat "$STATE14/$WATCHDOG_KEY")" = '1' ] || fail "Case 14 FAILED BootState lost the watchdog counter"
+[ "$(cat "$STATE14/$WATCHDOG_KEY")" = '2' ] || fail "Case 14 FAILED BootState did not park watchdog to 2"
+[ "$(wc -l < "$WORK/reboot14.log" | tr -d ' ')" = '1' ] || fail "Case 14 FAILED BootState did not trigger reboot"
 
-# Case 15: GarnetAccelerator not a direct child of IOPCIDevice -> preserves watchdog counter.
+# Case 15: GarnetAccelerator not a direct child of IOPCIDevice -> parks watchdog to 2 and triggers reboot.
 STATE15="$WORK/state15"
 LOGS15="$WORK/logs15"
 seed "$STATE15" "$WATCHDOG_KEY" '1'
 : > "$WORK/nvram15.log"
+: > "$WORK/reboot15.log"
 printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km15.out"
 printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "ARMED"\n' > "$WORK/ioreg15.out"
 printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetDriver  <class GarnetDriver, id 0x100000101>\n    +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000102>\n' > "$WORK/ioreg15-pci.out"
-MOCK_NVRAM_STATE="$STATE15" MOCK_NVRAM_LOG="$WORK/nvram15.log" \
+MOCK_NVRAM_STATE="$STATE15" MOCK_NVRAM_LOG="$WORK/nvram15.log" MOCK_REBOOT_LOG="$WORK/reboot15.log" \
 MOCK_KMUTIL_OUT="$WORK/km15.out" MOCK_IOREG_OUT="$WORK/ioreg15.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg15-pci.out" MOCK_CTL_LOG="$WORK/ctl15.log" \
 MOCK_WINDOWSERVER=1 \
 GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
 GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
 GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
 GARNET_LOGS_DIR="$LOGS15" \
 GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
     bash "$SCRIPT"
-[ "$(cat "$STATE15/$WATCHDOG_KEY")" = '1' ] || fail "Case 15 non-PCI parent accelerator lost the watchdog counter"
+[ "$(cat "$STATE15/$WATCHDOG_KEY")" = '2' ] || fail "Case 15 non-PCI parent accelerator did not park watchdog to 2"
+[ "$(wc -l < "$WORK/reboot15.log" | tr -d ' ')" = '1' ] || fail "Case 15 non-PCI parent accelerator did not trigger reboot"
 
 # Case 16: READY_HEADLESS with direct IOPCIDevice GarnetAccelerator -> disarms watchdog.
 STATE16="$WORK/state16"
@@ -654,4 +688,157 @@ RDNA4_PLISTBUDDY="$REPO_ROOT/tools/rdna4/tests/plistbuddy-stub.py" \
 [ "$rc" -ne 0 ] || fail "Case 21 symlinked GarnetOpenCL.dylib must fail closed"
 [ -f "$WORK/outside21/keep.txt" ] || fail "Case 21 modified symlink target"
 
-printf 'PASS recover-uninstall-test (21/21 cases)\n'
+# Case 22: GARNET_WATCHDOG_AUTO_REBOOT=0 preserves counter=1 without rebooting.
+STATE22="$WORK/state22"
+LOGS22="$WORK/logs22"
+seed "$STATE22" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram22.log"
+: > "$WORK/reboot22.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km22.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n' > "$WORK/ioreg22.out"
+MOCK_NVRAM_STATE="$STATE22" MOCK_NVRAM_LOG="$WORK/nvram22.log" MOCK_REBOOT_LOG="$WORK/reboot22.log" \
+MOCK_KMUTIL_OUT="$WORK/km22.out" MOCK_IOREG_OUT="$WORK/ioreg22.out" MOCK_CTL_LOG="$WORK/ctl22.log" \
+MOCK_WINDOWSERVER=0 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS22" GARNET_WATCHDOG_AUTO_REBOOT=0 \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE22/$WATCHDOG_KEY")" = '1' ] || fail "Case 22 auto-reboot=0 changed watchdog counter"
+[ ! -s "$WORK/reboot22.log" ] || fail "Case 22 auto-reboot=0 unexpectedly rebooted"
+grep -Fq 'Watchdog preserved (auto-reboot disabled)' "$LOGS22/recovery.log" || fail "Case 22 missing preservation log"
+
+# Case 23: NVRAM write failure refuses auto-reboot fail-closed (prevents boot loops).
+STATE23="$WORK/state23"
+LOGS23="$WORK/logs23"
+seed "$STATE23" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram23.log"
+: > "$WORK/reboot23.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km23.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n' > "$WORK/ioreg23.out"
+MOCK_NVRAM_STATE="$STATE23" MOCK_NVRAM_LOG="$WORK/nvram23.log" MOCK_REBOOT_LOG="$WORK/reboot23.log" \
+MOCK_NVRAM_WRITE_FAIL=1 \
+MOCK_KMUTIL_OUT="$WORK/km23.out" MOCK_IOREG_OUT="$WORK/ioreg23.out" MOCK_CTL_LOG="$WORK/ctl23.log" \
+MOCK_WINDOWSERVER=0 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS23" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ ! -s "$WORK/reboot23.log" ] || fail "Case 23 NVRAM write failure must refuse auto-reboot"
+grep -Fq 'refusing auto-reboot' "$LOGS23/recovery.log" || fail "Case 23 missing refusal log"
+
+# Case 24: Stale NVRAM read-back (write returns 0 but value stays 1) refuses auto-reboot fail-closed.
+STATE24="$WORK/state24"
+LOGS24="$WORK/logs24"
+seed "$STATE24" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram24.log"
+: > "$WORK/reboot24.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km24.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n' > "$WORK/ioreg24.out"
+MOCK_NVRAM_STATE="$STATE24" MOCK_NVRAM_LOG="$WORK/nvram24.log" MOCK_REBOOT_LOG="$WORK/reboot24.log" \
+MOCK_NVRAM_READBACK_STALE=1 \
+MOCK_KMUTIL_OUT="$WORK/km24.out" MOCK_IOREG_OUT="$WORK/ioreg24.out" MOCK_CTL_LOG="$WORK/ctl24.log" \
+MOCK_WINDOWSERVER=0 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS24" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ ! -s "$WORK/reboot24.log" ] || fail "Case 24 stale NVRAM readback must refuse auto-reboot"
+grep -Fq 'read back as 1 (<2); refusing auto-reboot' "$LOGS24/recovery.log" || fail "Case 24 missing stale readback refusal log"
+
+# Case 25: boot-args garnet-boot-hang-reboot=0 preserves counter=1 without rebooting.
+STATE25="$WORK/state25"
+LOGS25="$WORK/logs25"
+seed "$STATE25" "$WATCHDOG_KEY" '1' 'boot-args' '-v garnet-boot-hang-reboot=0'
+: > "$WORK/nvram25.log"
+: > "$WORK/reboot25.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km25.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n' > "$WORK/ioreg25.out"
+MOCK_NVRAM_STATE="$STATE25" MOCK_NVRAM_LOG="$WORK/nvram25.log" MOCK_REBOOT_LOG="$WORK/reboot25.log" \
+MOCK_KMUTIL_OUT="$WORK/km25.out" MOCK_IOREG_OUT="$WORK/ioreg25.out" MOCK_CTL_LOG="$WORK/ctl25.log" \
+MOCK_WINDOWSERVER=0 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS25" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE25/$WATCHDOG_KEY")" = '1' ] || fail "Case 25 boot-arg opt-out changed counter"
+[ ! -s "$WORK/reboot25.log" ] || fail "Case 25 boot-arg opt-out unexpectedly rebooted"
+
+# Case 26: Bypassed driver with counter=1 preserves counter=1 and never reboots.
+STATE26="$WORK/state26"
+LOGS26="$WORK/logs26"
+seed "$STATE26" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram26.log"
+: > "$WORK/reboot26.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km26.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "bypassed"\n' > "$WORK/ioreg26.out"
+MOCK_NVRAM_STATE="$STATE26" MOCK_NVRAM_LOG="$WORK/nvram26.log" MOCK_REBOOT_LOG="$WORK/reboot26.log" \
+MOCK_KMUTIL_OUT="$WORK/km26.out" MOCK_IOREG_OUT="$WORK/ioreg26.out" MOCK_CTL_LOG="$WORK/ctl26.log" \
+MOCK_WINDOWSERVER=0 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS26" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE26/$WATCHDOG_KEY")" = '1' ] || fail "Case 26 bypassed counter=1 changed counter"
+[ ! -s "$WORK/reboot26.log" ] || fail "Case 26 bypassed counter=1 unexpectedly rebooted"
+
+# Case 27: Zero-wear standby healthy boot -> 0 NVRAM writes, 0 deletes, 0 logs, 0 reboots.
+STATE27="$WORK/state27"
+LOGS27="$WORK/logs27"
+seed "$STATE27"
+: > "$WORK/nvram27.log"
+: > "$WORK/reboot27.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km27.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "standby"\n  "Garnet,BootState" = "ARMED"\n' > "$WORK/ioreg27.out"
+printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg27-pci.out"
+MOCK_NVRAM_STATE="$STATE27" MOCK_NVRAM_LOG="$WORK/nvram27.log" MOCK_REBOOT_LOG="$WORK/reboot27.log" \
+MOCK_KMUTIL_OUT="$WORK/km27.out" MOCK_IOREG_OUT="$WORK/ioreg27.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg27-pci.out" MOCK_CTL_LOG="$WORK/ctl27.log" \
+MOCK_WINDOWSERVER=1 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS27" \
+GARNET_WATCHDOG_WAIT_SEC=4 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+! grep -Eq '(nvram -d|nvram .*=)' "$WORK/nvram27.log" || fail "Case 27 standby healthy boot must perform 0 NVRAM writes/deletes"
+[ ! -e "$LOGS27" ] || fail "Case 27 standby healthy boot should not create logs"
+[ ! -s "$WORK/reboot27.log" ] || fail "Case 27 standby healthy boot unexpectedly rebooted"
+
+# Case 28: Zero-wear standby hung desktop -> writes GarnetBootWatchdog=2 once, verifies readback, triggers one-shot reboot.
+STATE28="$WORK/state28"
+LOGS28="$WORK/logs28"
+seed "$STATE28"
+: > "$WORK/nvram28.log"
+: > "$WORK/reboot28.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km28.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "standby"\n  "Garnet,BootState" = "ARMED"\n' > "$WORK/ioreg28.out"
+MOCK_NVRAM_STATE="$STATE28" MOCK_NVRAM_LOG="$WORK/nvram28.log" MOCK_REBOOT_LOG="$WORK/reboot28.log" \
+MOCK_KMUTIL_OUT="$WORK/km28.out" MOCK_IOREG_OUT="$WORK/ioreg28.out" MOCK_CTL_LOG="$WORK/ctl28.log" \
+MOCK_WINDOWSERVER=0 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS28" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE28/$WATCHDOG_KEY")" = '2' ] || fail "Case 28 standby hung desktop did not park watchdog to 2"
+[ "$(wc -l < "$WORK/reboot28.log" | tr -d ' ')" = '1' ] || fail "Case 28 standby hung desktop did not trigger one-shot reboot"
+grep -Fq 'triggering one-shot safe recovery reboot' "$LOGS28/recovery.log" || fail "Case 28 missing recovery reboot log"
+
+printf 'PASS recover-uninstall-test (28/28 cases)\n'

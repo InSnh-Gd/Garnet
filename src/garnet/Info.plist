@@ -22,6 +22,8 @@
 	<dict>
 		<key>AMDGarnetPrimaryFramebuffer</key>
 		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>org.garnet.driver</string>
 			<key>IOClass</key>
 			<string>AMDGarnetPrimaryFramebuffer</string>
 			<key>IOMatchCategory</key>
@@ -37,6 +39,8 @@
 		</dict>
 		<key>GarnetDriver</key>
 		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>org.garnet.driver</string>
 			<key>IOClass</key>
 			<string>GarnetDriver</string>
 			<key>IOMatchCategory</key>

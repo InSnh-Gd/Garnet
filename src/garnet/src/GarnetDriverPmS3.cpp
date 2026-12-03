@@ -39,6 +39,7 @@ static IOPMPowerState gGarnetPowerStatesS3On[2] = {
 } // namespace
 
 void GarnetDriver::initPowerManagement() {
+    if (pmInited) return;
     uint32_t s3Arg = 0u, runpmArg = 0u;
     const bool s3Present    = PE_parse_boot_argn("garnet-s3", &s3Arg, sizeof(s3Arg));
     const bool runpmPresent = PE_parse_boot_argn("garnet-runpm", &runpmArg, sizeof(runpmArg));
@@ -51,10 +52,13 @@ void GarnetDriver::initPowerManagement() {
     PMinit();
     if (pciDevice) pciDevice->joinPMtree(this);
     registerPowerDriver(this, s3OptIn ? gGarnetPowerStatesS3On : gGarnetPowerStatesS3Off, 2);
+    changePowerStateTo(1ul);
     curPowerState = 1ul;
+    pmInited = true;
 
     sleepNotifier = registerPrioritySleepWakeInterest(
         &GarnetDriver::s3SleepInterestTrampoline, this, nullptr);
+    bringup.gfxOffSleepObserved = s3OptIn || (sleepNotifier != nullptr);
 
     // Arm optional Runtime PM controller (inert unless garnet-runpm=1).
     amdgpu::runpm_start(runPm, this, pciDevice, bringup, s3PciSnap,
@@ -65,13 +69,21 @@ void GarnetDriver::initPowerManagement() {
     setProperty("Garnet,S3Status", s3OptIn ? "enabled" : "disabled");
 }
 
+bool GarnetDriver::registerFramebufferPowerChild(IOService *fb) {
+    if (!fb || !pmInited || !s3OptIn) return false;
+    return addPowerChild(fb) == kIOReturnSuccess;
+}
+
 void GarnetDriver::teardownPowerManagement() {
     amdgpu::runpm_stop(runPm);
     if (sleepNotifier) {
         sleepNotifier->remove();
         sleepNotifier = nullptr;
     }
-    PMstop();
+    if (pmInited) {
+        PMstop();
+        pmInited = false;
+    }
 }
 
 bool GarnetDriver::s3SuspendedOrQuarantined() const {

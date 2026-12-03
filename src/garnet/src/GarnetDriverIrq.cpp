@@ -66,6 +66,17 @@ void GarnetDriver::teardownInterrupts() {
     }
 }
 
+void GarnetDriver::publishInterruptCounters() {
+    setProperty("Garnet,IRQArmed", __atomic_load_n(&irqArmed, __ATOMIC_ACQUIRE) != 0u);
+    setProperty("Garnet,IRQTotal", irqTotal, 64);
+    setProperty("Garnet,IRQCpEop", irqCpEop, 64);
+    setProperty("Garnet,IRQFaults", irqVmFaults, 64);
+    setProperty("Garnet,IRQCpErrors", irqCpErrors, 64);
+    setProperty("Garnet,IRQDce", irqDce, 64);
+    setProperty("Garnet,IRQVcn", irqVcn, 64);
+    setProperty("Garnet,IRQOther", irqOther, 64);
+}
+
 void GarnetDriver::handleInterruptTrampoline(OSObject *target, IOInterruptEventSource *src, int count) {
     GarnetDriver *self = OSDynamicCast(GarnetDriver, target);
     if (self) self->handleInterrupt(src, count);

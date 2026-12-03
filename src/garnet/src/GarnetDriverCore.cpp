@@ -9,9 +9,9 @@
 
 #include "GarnetDriver.hpp"
 
-#include <IOKit/IODeviceTreeSupport.h>
-#include <IOKit/IONVRAM.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <kern/clock.h>
+#include <kern/thread_call.h>
 #include <libkern/OSAtomic.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
@@ -49,12 +49,29 @@
 OSDefineMetaClassAndStructors(GarnetDriver, IOService)
 
 IOLock *gVramMmLock { nullptr };
+IOLock *gMmIndexWindowLock { nullptr };
 
 namespace {
 
 IOLock       *gDriverSingletonLock { nullptr };
+IOLock       *gWatchdogLock        { nullptr };
+IOLock       *gBootDeadlineLock    { nullptr };
 GarnetDriver *gActiveDriver        { nullptr };
+GarnetDriver *gReadyDriver         { nullptr };
 uint32_t      gWatchdogArmedThisBoot { 0u };
+uint32_t      gWatchdogParkedThisBoot { 0u };
+uint32_t      gWatchdogStandby     { 0u };
+uint32_t      gWatchdogArmedCount  { 0u };
+uint32_t      gWatchdogNvramOk     { 0u };
+
+// Hard kernel boot-deadline watchdog: if driver or primary framebuffer start()
+// stalls past the deadline, park NVRAM to count=2 and trigger a clean restart.
+thread_call_t gBootDeadlineCall     { nullptr };
+uint32_t      gBootDeadlineDepth    { 0u };
+uint32_t      gBootDeadlinePhase    { kBootPhaseIdle };
+uint32_t      gBootDeadlineSec      { kBootDeadlineDefaultSec };
+uint32_t      gBootDeadlineInFlight { 0u };
+uint32_t      gBootDeadlineTripped  { 0u };
 
 void ensure_lock_once(IOLock **slot) {
     if (__atomic_load_n(slot, __ATOMIC_ACQUIRE)) return;
@@ -66,26 +83,55 @@ void ensure_lock_once(IOLock **slot) {
 
 void ensure_driver_locks() {
     ensure_lock_once(&gDriverSingletonLock);
+    ensure_lock_once(&gWatchdogLock);
+    ensure_lock_once(&gBootDeadlineLock);
     ensure_lock_once(&gVramMmLock);
+    ensure_lock_once(&gMmIndexWindowLock);
+}
+
+void clear_ready_driver(GarnetDriver *self) {
+    if (!gDriverSingletonLock) {
+        if (__atomic_load_n(&gReadyDriver, __ATOMIC_ACQUIRE) == self) {
+            __atomic_store_n(&gReadyDriver, nullptr, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+    IOLockLock(gDriverSingletonLock);
+    if (gReadyDriver == self) gReadyDriver = nullptr;
+    IOLockUnlock(gDriverSingletonLock);
 }
 
 void clear_active_driver(GarnetDriver *self) {
     if (!gDriverSingletonLock) {
+        if (__atomic_load_n(&gReadyDriver, __ATOMIC_ACQUIRE) == self) {
+            __atomic_store_n(&gReadyDriver, nullptr, __ATOMIC_RELEASE);
+        }
         if (__atomic_load_n(&gActiveDriver, __ATOMIC_ACQUIRE) == self) {
             __atomic_store_n(&gActiveDriver, nullptr, __ATOMIC_RELEASE);
         }
         return;
     }
     IOLockLock(gDriverSingletonLock);
+    if (gReadyDriver == self) gReadyDriver = nullptr;
     if (gActiveDriver == self) gActiveDriver = nullptr;
     IOLockUnlock(gDriverSingletonLock);
 }
 
+// Always access IODTNVRAM via IOService properties (never direct IODTNVRAM::sync()
+// virtual calls, whose vtable slot differs between MacKernelSDK and macOS 26.x).
+IOService *open_nvram_service() {
+    OSDictionary *match = IOService::serviceMatching("IODTNVRAM");
+    if (!match) return nullptr;
+    IOService *nvram = IOService::waitForMatchingService(match, 0);
+    match->release();
+    return nvram;
+}
+
 uint32_t read_watchdog_nvram_count() {
-    IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane);
-    if (!options) return 0u;
-    OSObject *prop = options->copyProperty(GARNET_WATCHDOG_NVRAM_KEY);
-    options->release();
+    IOService *nvram = open_nvram_service();
+    if (!nvram) return 0u;
+    OSObject *prop = nvram->copyProperty(GARNET_WATCHDOG_NVRAM_KEY);
+    nvram->release();
     if (!prop) return 0u;
     uint32_t count = 0u;
     if (OSData *data = OSDynamicCast(OSData, prop)) {
@@ -99,20 +145,91 @@ uint32_t read_watchdog_nvram_count() {
     return count;
 }
 
-void write_watchdog_nvram_count(uint32_t count) {
+bool write_watchdog_nvram_count(uint32_t count) {
     char buf[8] {};
     const size_t len = garnet_watchdog_format_count(count, buf, sizeof(buf));
-    if (len == 0u) return;
-    IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane);
-    if (!options) return;
+    if (len == 0u) return false;
+    // Skip redundant SPI flash writes when NVRAM already holds the target count.
+    if (count > 0u && read_watchdog_nvram_count() == count) return true;
+    IOService *nvram = open_nvram_service();
+    if (!nvram) return false;
+    bool stored = false;
     if (OSData *data = OSData::withBytes(buf, static_cast<unsigned int>(len))) {
-        (void)options->setProperty(GARNET_WATCHDOG_NVRAM_KEY, data);
+        stored = nvram->setProperty(GARNET_WATCHDOG_NVRAM_KEY, data);
         data->release();
-        if (IODTNVRAM *nvram = OSDynamicCast(IODTNVRAM, options)) {
-            nvram->sync();
+        if (stored) {
+            (void)nvram->setProperty("IONVRAM-SYNCNOW-PROPERTY", GARNET_WATCHDOG_NVRAM_KEY);
         }
     }
-    options->release();
+    nvram->release();
+    return stored;
+}
+
+void boot_deadline_callback(thread_call_param_t, thread_call_param_t) {
+    __atomic_fetch_add(&gBootDeadlineInFlight, 1u, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&gBootDeadlineDepth, __ATOMIC_ACQUIRE) != 0u) {
+        uint32_t exp = 0u;
+        if (__atomic_compare_exchange_n(&gBootDeadlineTripped, &exp, 1u, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            const uint32_t phase = __atomic_load_n(&gBootDeadlinePhase, __ATOMIC_ACQUIRE);
+            const uint32_t sec   = __atomic_load_n(&gBootDeadlineSec, __ATOMIC_ACQUIRE);
+            const char *phaseName = garnet_boot_phase_name(phase);
+            kprintf("Garnet: BOOT HANG WATCHDOG TRIPPED at phase=%u (%s) after %us — parking NVRAM\n",
+                    phase, phaseName, sec);
+            RDNA4LOG("watchdog: BOOT HANG TRIPPED at phase=%u (%s) after %us — parking NVRAM",
+                     phase, phaseName, sec);
+
+            const bool parked = garnet_park_boot_watchdog_nvram();
+
+            uint32_t wdArg = 1u;
+            const bool wdBypass = PE_parse_boot_argn("garnet-watchdog", &wdArg, sizeof(wdArg)) && wdArg == 0u;
+            uint32_t rebArg = 1u;
+            const bool rebPresent = PE_parse_boot_argn("garnet-boot-hang-reboot", &rebArg, sizeof(rebArg));
+            if (!parked) {
+                kprintf("Garnet: failed to verify parked NVRAM watchdog — skipping auto-reboot to prevent boot loop\n");
+                RDNA4LOG("watchdog: failed to verify parked NVRAM — skipping auto-reboot");
+            } else if (garnet_boot_hang_reboot_enabled(rebPresent, rebArg, wdBypass)) {
+                kprintf("Garnet: triggering safe recovery reboot into parked VESA mode...\n");
+                IOSleep(500);
+                (void)PEHaltRestart(kPERestartCPU);
+            }
+        }
+    }
+    __atomic_fetch_sub(&gBootDeadlineInFlight, 1u, __ATOMIC_ACQ_REL);
+}
+
+void force_cancel_boot_deadline() {
+    ensure_driver_locks();
+    if (gBootDeadlineLock) IOLockLock(gBootDeadlineLock);
+    __atomic_store_n(&gBootDeadlineDepth, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gBootDeadlinePhase, kBootPhaseComplete, __ATOMIC_RELEASE);
+    if (gBootDeadlineCall) {
+        (void)thread_call_cancel(gBootDeadlineCall);
+    }
+    if (gBootDeadlineLock) IOLockUnlock(gBootDeadlineLock);
+}
+
+void free_boot_deadline_call() {
+    ensure_driver_locks();
+    thread_call_t call = nullptr;
+    if (gBootDeadlineLock) IOLockLock(gBootDeadlineLock);
+    __atomic_store_n(&gBootDeadlineDepth, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gBootDeadlinePhase, kBootPhaseComplete, __ATOMIC_RELEASE);
+    call = gBootDeadlineCall;
+    gBootDeadlineCall = nullptr;
+    if (call) {
+        (void)thread_call_cancel(call);
+    }
+    if (gBootDeadlineLock) IOLockUnlock(gBootDeadlineLock);
+
+    if (call) {
+        for (uint32_t i = 0u; i < 1000u && __atomic_load_n(&gBootDeadlineInFlight, __ATOMIC_ACQUIRE) != 0u; ++i) {
+            IOSleep(1);
+        }
+        if (__atomic_load_n(&gBootDeadlineInFlight, __ATOMIC_ACQUIRE) == 0u) {
+            (void)thread_call_free(call);
+        }
+    }
 }
 
 const char *probe_verdict_name(garnetboot::ProbeVerdict v) {
@@ -155,10 +272,149 @@ IOService *garnet_driver_service(void) {
 IOService *garnet_driver_service_retained(void) {
     if (!gDriverSingletonLock) return nullptr;
     IOLockLock(gDriverSingletonLock);
-    GarnetDriver *d = gActiveDriver;
+    GarnetDriver *d = gReadyDriver;
     if (d) d->retain();
     IOLockUnlock(gDriverSingletonLock);
     return d;
+}
+
+bool garnet_arm_boot_watchdog_once(IOService *owner) {
+    ensure_driver_locks();
+    if (__atomic_load_n(&gWatchdogParkedThisBoot, __ATOMIC_ACQUIRE) != 0u) {
+        return false;
+    }
+
+    uint32_t wdArg = 1u;
+    const bool wdBypass = PE_parse_boot_argn("garnet-watchdog", &wdArg, sizeof(wdArg)) && wdArg == 0u;
+    uint32_t eagerVal = 0u;
+    const bool eagerArg = PE_parse_boot_argn("garnet-watchdog-eager", &eagerVal, sizeof(eagerVal)) && eagerVal != 0u;
+
+    if (gWatchdogLock) IOLockLock(gWatchdogLock);
+    if (__atomic_load_n(&gWatchdogParkedThisBoot, __ATOMIC_ACQUIRE) != 0u) {
+        if (gWatchdogLock) IOLockUnlock(gWatchdogLock);
+        return false;
+    }
+    if (__atomic_load_n(&gWatchdogArmedThisBoot, __ATOMIC_ACQUIRE) == 0u) {
+        const uint32_t stored = read_watchdog_nvram_count();
+        const WatchdogDecisionResult wd = garnet_watchdog_decide(true, wdBypass, stored);
+        if (wd.decision == kWatchdogPark) {
+            __atomic_store_n(&gWatchdogParkedThisBoot, 1u, __ATOMIC_RELEASE);
+            if (gWatchdogLock) IOLockUnlock(gWatchdogLock);
+            RDNA4LOG("watchdog: parked before hardware bring-up");
+            return false;
+        }
+        if (wd.decision == kWatchdogArm) {
+            if (!garnet_watchdog_should_write_on_start(stored, eagerArg, wdBypass)) {
+                __atomic_store_n(&gWatchdogStandby, 1u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gWatchdogArmedCount, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gWatchdogNvramOk, 1u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gWatchdogArmedThisBoot, 1u, __ATOMIC_RELEASE);
+                if (owner) owner->setProperty("Garnet,Watchdog", "standby");
+                if (gWatchdogLock) IOLockUnlock(gWatchdogLock);
+                RDNA4LOG("watchdog: standby (zero-wear NVRAM mode; in-RAM hang deadline active)");
+                return true;
+            }
+            const bool ok = write_watchdog_nvram_count(wd.nextCount);
+            __atomic_store_n(&gWatchdogStandby, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gWatchdogArmedCount, wd.nextCount, __ATOMIC_RELEASE);
+            __atomic_store_n(&gWatchdogNvramOk, ok ? 1u : 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gWatchdogArmedThisBoot, 1u, __ATOMIC_RELEASE);
+            if (owner) {
+                owner->setProperty("Garnet,Watchdog", ok ? "armed" : "unavailable");
+                if (ok) {
+                    owner->setProperty("Garnet,WatchdogCount", static_cast<uint64_t>(wd.nextCount), 32);
+                    owner->setProperty("Garnet,WatchdogFailCount", static_cast<uint64_t>(wd.nextCount), 32);
+                }
+            }
+            if (gWatchdogLock) IOLockUnlock(gWatchdogLock);
+            RDNA4LOG("watchdog: %s for boot %u", ok ? "armed" : "nvram-unavailable", wd.nextCount);
+            return true;
+        }
+        __atomic_store_n(&gWatchdogArmedThisBoot, 1u, __ATOMIC_RELEASE);
+        if (owner && wd.decision == kWatchdogBypassed) {
+            owner->setProperty("Garnet,Watchdog", "bypassed");
+        }
+        if (gWatchdogLock) IOLockUnlock(gWatchdogLock);
+        return true;
+    }
+    const bool standby = (__atomic_load_n(&gWatchdogStandby, __ATOMIC_ACQUIRE) != 0u);
+    const bool ok = (__atomic_load_n(&gWatchdogNvramOk, __ATOMIC_ACQUIRE) != 0u);
+    const uint32_t cnt = __atomic_load_n(&gWatchdogArmedCount, __ATOMIC_ACQUIRE);
+    const bool parked = (__atomic_load_n(&gWatchdogParkedThisBoot, __ATOMIC_ACQUIRE) != 0u);
+    if (gWatchdogLock) IOLockUnlock(gWatchdogLock);
+
+    if (parked) return false;
+    if (owner) {
+        if (wdBypass) {
+            owner->setProperty("Garnet,Watchdog", "bypassed");
+        } else if (standby) {
+            owner->setProperty("Garnet,Watchdog", "standby");
+        } else {
+            owner->setProperty("Garnet,Watchdog", ok ? "armed" : "unavailable");
+            if (ok && cnt > 0u) {
+                owner->setProperty("Garnet,WatchdogCount", static_cast<uint64_t>(cnt), 32);
+                owner->setProperty("Garnet,WatchdogFailCount", static_cast<uint64_t>(cnt), 32);
+            }
+        }
+    }
+    return true;
+}
+
+bool garnet_park_boot_watchdog_nvram(void) {
+    __atomic_store_n(&gWatchdogParkedThisBoot, 1u, __ATOMIC_RELEASE);
+    const uint32_t cur = read_watchdog_nvram_count();
+    if (cur >= kWatchdogParkThreshold) {
+        return true;
+    }
+    if (!write_watchdog_nvram_count(kWatchdogParkThreshold)) {
+        return false;
+    }
+    return read_watchdog_nvram_count() >= kWatchdogParkThreshold;
+}
+
+void garnet_boot_deadline_arm(uint32_t phase) {
+    ensure_driver_locks();
+    uint32_t wdArg = 1u;
+    const bool wdBypass = PE_parse_boot_argn("garnet-watchdog", &wdArg, sizeof(wdArg)) && wdArg == 0u;
+    uint32_t secArg = kBootDeadlineDefaultSec;
+    const bool secPresent = PE_parse_boot_argn("garnet-boot-timeout", &secArg, sizeof(secArg));
+    const uint32_t deadlineMs = garnet_boot_deadline_ms(secPresent, secArg, wdBypass);
+
+    if (gBootDeadlineLock) IOLockLock(gBootDeadlineLock);
+    __atomic_store_n(&gBootDeadlinePhase, phase, __ATOMIC_RELEASE);
+    const uint32_t prev = __atomic_fetch_add(&gBootDeadlineDepth, 1u, __ATOMIC_ACQ_REL);
+    if (prev == 0u && deadlineMs > 0u) {
+        __atomic_store_n(&gBootDeadlineSec, deadlineMs / 1000u, __ATOMIC_RELEASE);
+        if (!gBootDeadlineCall) {
+            gBootDeadlineCall = thread_call_allocate(&boot_deadline_callback, nullptr);
+        }
+        if (gBootDeadlineCall) {
+            uint64_t deadline = 0ull;
+            clock_interval_to_deadline(deadlineMs, kMillisecondScale, &deadline);
+            (void)thread_call_enter_delayed(gBootDeadlineCall, deadline);
+        }
+    }
+    if (gBootDeadlineLock) IOLockUnlock(gBootDeadlineLock);
+}
+
+void garnet_boot_deadline_mark(uint32_t phase) {
+    __atomic_store_n(&gBootDeadlinePhase, phase, __ATOMIC_RELEASE);
+}
+
+void garnet_boot_deadline_disarm(void) {
+    ensure_driver_locks();
+    if (gBootDeadlineLock) IOLockLock(gBootDeadlineLock);
+    const uint32_t cur = __atomic_load_n(&gBootDeadlineDepth, __ATOMIC_ACQUIRE);
+    if (cur > 0u) {
+        __atomic_store_n(&gBootDeadlineDepth, cur - 1u, __ATOMIC_RELEASE);
+        if (cur == 1u) {
+            __atomic_store_n(&gBootDeadlinePhase, kBootPhaseComplete, __ATOMIC_RELEASE);
+            if (gBootDeadlineCall) {
+                (void)thread_call_cancel(gBootDeadlineCall);
+            }
+        }
+    }
+    if (gBootDeadlineLock) IOLockUnlock(gBootDeadlineLock);
 }
 
 bool garnet_probe_admit_pci(IOPCIDevice *pci, const char *who,
@@ -176,8 +432,9 @@ bool garnet_probe_admit_pci(IOPCIDevice *pci, const char *who,
     const bool garnetPresent = PE_parse_boot_argn("garnet", &garnetArg, sizeof(garnetArg));
     uint32_t wdArg = 1u;
     const bool wdBypass = PE_parse_boot_argn("garnet-watchdog", &wdArg, sizeof(wdArg)) && wdArg == 0u;
-    const bool wdArmed = (__atomic_load_n(&gWatchdogArmedThisBoot, __ATOMIC_ACQUIRE) != 0u);
-    const uint32_t wdCount = wdArmed ? 0u : read_watchdog_nvram_count();
+    const bool wdParked = (__atomic_load_n(&gWatchdogParkedThisBoot, __ATOMIC_ACQUIRE) != 0u);
+    const bool wdArmed = !wdParked && (__atomic_load_n(&gWatchdogArmedThisBoot, __ATOMIC_ACQUIRE) != 0u);
+    const uint32_t wdCount = wdParked ? kWatchdogParkThreshold : (wdArmed ? 0u : read_watchdog_nvram_count());
 
     const garnetboot::ProbeGateIn gateIn {
         garnetPresent,
@@ -306,7 +563,8 @@ IOService *GarnetDriver::probe(IOService *provider, SInt32 *score) {
 bool GarnetDriver::start(IOService *provider) {
     if (!super::start(provider)) return false;
     ensure_driver_locks();
-    if (!gDriverSingletonLock || !gVramMmLock) return false;
+    if (!gDriverSingletonLock || !gWatchdogLock || !gBootDeadlineLock ||
+        !gVramMmLock || !gMmIndexWindowLock) return false;
 
     pciDevice = OSDynamicCast(IOPCIDevice, provider);
     if (!pciDevice) return false;
@@ -332,32 +590,18 @@ bool GarnetDriver::start(IOService *provider) {
     amdgpu::asic_select(asicInfo);
     amdgpu::sysmem_ramtop_init();
 
-    // Arm the NVRAM boot-failure watchdog once per boot before touching GPU MMIO/BARs.
-    {
-        uint32_t wdArg = 1u;
-        const bool wdBypass = PE_parse_boot_argn("garnet-watchdog", &wdArg, sizeof(wdArg)) && wdArg == 0u;
-        uint32_t expected = 0u;
-        if (__atomic_compare_exchange_n(&gWatchdogArmedThisBoot, &expected, 1u, false,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            const WatchdogDecisionResult wd = garnet_watchdog_decide(true, wdBypass, read_watchdog_nvram_count());
-            if (wd.decision == kWatchdogPark) {
-                RDNA4LOG("start: parked by boot watchdog before hardware bring-up");
-                clear_active_driver(this);
-                return false;
-            }
-            if (wd.decision == kWatchdogArm) {
-                write_watchdog_nvram_count(wd.nextCount);
-                setProperty("Garnet,Watchdog", "armed");
-                setProperty("Garnet,WatchdogCount", static_cast<uint64_t>(wd.nextCount), 32);
-            } else if (wd.decision == kWatchdogBypassed) {
-                setProperty("Garnet,Watchdog", "bypassed");
-            }
-        }
+    // Arm the NVRAM boot-failure watchdog and hard boot-hang deadline before touching GPU MMIO/BARs.
+    if (!garnet_arm_boot_watchdog_once(this)) {
+        RDNA4LOG("start: parked by boot watchdog before hardware bring-up");
+        clear_active_driver(this);
+        return false;
     }
+    garnet_boot_deadline_arm(kBootPhaseDriverStart);
 
     displayPeerLock = IOLockAlloc();
     pmLock          = IOLockAlloc();
     if (!displayPeerLock || !pmLock) {
+        garnet_boot_deadline_disarm();
         clear_active_driver(this);
         return false;
     }
@@ -369,63 +613,85 @@ bool GarnetDriver::start(IOService *provider) {
                      rdna4_tlb83_boot_mode(amdgpu::gTlb83Lock != nullptr, tlb83Arg),
                      __ATOMIC_RELEASE);
 
+    // Restore IA32_PAT PA6=WC (when garnet-pat-wc=1) BEFORE mapping WC BAR0.
+    configurePatWcIfRequested();
+
     pciDevice->setMemoryEnable(true);
     pciDevice->setBusMasterEnable(true);
 
     // Publish NUL-terminated OSData "model" on provider so About This Mac /
     // Metal / System Information display the real GPU name.
-    const char *modelName = amdgpu::asic_pci_name_rev(asicInfo, pciDeviceId, pciRevId);
-    if (!modelName) modelName = "AMD Radeon RX 9000 Series";
-    if (OSData *modelData = OSData::withBytes(modelName, static_cast<unsigned int>(strlen(modelName) + 1u))) {
+    const char *cardName = amdgpu::asic_pci_name_rev(asicInfo, pciDeviceId, pciRevId);
+    char modelBuf[64] {};
+    if (cardName && strncmp(cardName, "AMD", 3) != 0) {
+        snprintf(modelBuf, sizeof(modelBuf), "AMD Radeon %s", cardName);
+    } else {
+        strlcpy(modelBuf, cardName ? cardName : "AMD Radeon RX 9000 Series", sizeof(modelBuf));
+    }
+    if (OSData *modelData = OSData::withBytes(modelBuf, static_cast<unsigned int>(strlen(modelBuf) + 1u))) {
         pciDevice->setProperty("model", modelData);
         setProperty("model", modelData);
         modelData->release();
     }
     setProperty("Garnet,Version", GARNET_KEXT_VERSION_STR);
     setProperty("Garnet,Build", static_cast<uint64_t>(GARNET_KEXT_BUILD), 32);
+    if (asicInfo) {
+        setProperty("ASIC,Family", asicInfo->family);
+        setProperty("ASIC,FirmwareEmbedded", amdgpu::fw_chip_complete(asicInfo));
+    }
+    setProperty("PCI,RevisionID", static_cast<uint64_t>(pciRevId), 8);
 
-    // Hold WindowServer busy until boot sequencer finishes or caps at 15 s.
-    garnet_boot_hold(this);
     publishDisplayPeer(rdna4peer::kStateStarting);
 
+    garnet_boot_deadline_mark(kBootPhaseMapBars);
     if (!mapBars()) {
         RDNA4LOG("start: BAR mapping failed");
+        garnet_boot_deadline_disarm();
         clear_active_driver(this);
-        garnet_boot_cancel(this);
         return false;
     }
 
     locateBootFramebuffer();
     latchHostRamTopAndPciBars();
-    configurePatWcIfRequested();
     enablePcieAtomicReq();
     loadVfctAndAtomBoard();
 
+    garnet_boot_deadline_mark(kBootPhaseIpDiscovery);
     if (!loadIpDiscovery()) {
         RDNA4LOG("start: IP discovery failed");
         unmapBars();
+        garnet_boot_deadline_disarm();
         clear_active_driver(this);
-        garnet_boot_cancel(this);
         return false;
     }
 
-    assembleDeviceContext();
-    (void)stagePSP();
-    rdna4dcn::attach(this);
-
-    if (!verifyBar0VsMmWindow()) {
+    // Verify BAR0 aperture vs MM_INDEX/MM_DATA BEFORE staging PSP firmware or initializing VRAM pools.
+    garnet_boot_deadline_mark(kBootPhaseVerifyBar0);
+    bar0Verified = verifyBar0VsMmWindow();
+    setProperty("Garnet,ApertureCheck", bar0Verified ? "match" : "mismatch");
+    if (!bar0Verified) {
         RDNA4LOG("start: BAR0 vs MM window verification failed — latching bar0 conflict");
         amdgpu::n1c_latch_bar0_conflict(true);
     }
 
-    // Install WebKit/VT executable-mmap MACF allowlist hook before user clients open.
-    garnet_webkit::install(this);
+    garnet_boot_deadline_mark(kBootPhaseStagePsp);
+    pspSosAlive = stagePSP();
+
+    if (!assembleDeviceContext()) {
+        RDNA4LOG("start: assembleDeviceContext failed");
+        unmapBars();
+        garnet_boot_deadline_disarm();
+        clear_active_driver(this);
+        return false;
+    }
 
     // Arm MSI interrupts before bringing up IH / CP / MES / VCN.
     (void)setupInterrupts();
 
     // Run full hardware bring-up ladder and boot VM self-test.
+    garnet_boot_deadline_mark(kBootPhaseRunStages);
     runStages();
+    publishInterruptCounters();
 
     // Initialize lockless ABI 5 thermal telemetry + ABI 6 async SMU/THM telemetry v2.
     telemThmBaseDw = devCtx.ip.isResolved(amdgpu::IPBlock::THM, 0)
@@ -434,21 +700,39 @@ bool GarnetDriver::start(IOService *provider) {
     amdgpu::telemetry_v2_init(devCtx, bringup.smu, telemThmBaseDw, bar5Size);
     amdgpu::telemetry_v2_sync_vram(&bringup);
 
-    // Optional DAL DMUB handoff (inert unless garnet-dmcub-fw=1).
+    garnet_boot_deadline_mark(kBootPhaseDcnAttach);
+    rdna4dcn::attach(this);
+
+    // Publish ready singleton ONLY after hardware bring-up and DCN attach complete
+    // so concurrent AMDGarnetPrimaryFramebuffer::start() never sees half-initialized devCtx.
+    IOLockLock(gDriverSingletonLock);
+    gReadyDriver = this;
+    IOLockUnlock(gDriverSingletonLock);
+
+    // Mark display peer READY and optional DAL DMUB handoff (inert unless garnet-dmcub-fw=1).
+    publishDisplayPeer(rdna4peer::kStateReady);
     rdna4dcn::handoffDalDmub(this);
 
-    // Mark display peer READY and notify AMDGarnetPrimaryFramebuffer.
-    publishDisplayPeer(rdna4peer::kStateReady);
-    garnet_primary_fb_notify_driver_ready(this);
+    // Install WebKit/VT executable-mmap MACF allowlist hook before user clients open.
+    garnet_boot_deadline_mark(kBootPhaseWebkit);
+    garnet_webkit::install(this);
 
     // Optional BootKC latebind (no-op when GARNET_BOOTKC_LATEBIND=0).
     (void)garnet_latebind::on_driver_ready(this);
     setProperty("Garnet,BootKCLateBind", garnet_latebind::runtime_status_string());
 
     // Power management & S3 / Runtime PM controller.
+    garnet_boot_deadline_mark(kBootPhasePmInit);
     initPowerManagement();
 
+    // Hold WindowServer busy right before registerService() until GarnetAccelerator links or caps at 15 s.
+    garnet_boot_hold(this);
     registerService();
+
+    garnet_boot_deadline_mark(kBootPhaseFbNotify);
+    garnet_primary_fb_notify_driver_ready(this);
+
+    garnet_boot_deadline_disarm();
     RDNA4LOG("start: ready (build %u, vram %u MiB, stage %s)",
              GARNET_KEXT_BUILD, vramMB, amdgpu::stage_name(bringup.reached));
 
@@ -459,6 +743,8 @@ bool GarnetDriver::start(IOService *provider) {
 
 bool GarnetDriver::willTerminate(IOService *provider, IOOptionBits options) {
     isStopping = true;
+    clear_ready_driver(this);
+    force_cancel_boot_deadline();
     garnet_boot_cancel(this);
     publishDisplayPeer(rdna4peer::kStateStopping);
     return super::willTerminate(provider, options);
@@ -466,6 +752,7 @@ bool GarnetDriver::willTerminate(IOService *provider, IOOptionBits options) {
 
 void GarnetDriver::stop(IOService *provider) {
     isStopping = true;
+    free_boot_deadline_call();
     garnet_boot_cancel(this);
     publishDisplayPeer(rdna4peer::kStateStopping);
 
@@ -504,6 +791,11 @@ void GarnetDriver::stop(IOService *provider) {
 
 void GarnetDriver::free(void) {
     clear_active_driver(this);
+    if (discBuf) {
+        IOFree(discBuf, discBufSize);
+        discBuf = nullptr;
+        discBufSize = 0u;
+    }
     if (vfctCopy) {
         IOFree(vfctCopy, vfctSize);
         vfctCopy = nullptr;

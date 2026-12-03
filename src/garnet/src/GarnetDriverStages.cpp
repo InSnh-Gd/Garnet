@@ -8,15 +8,20 @@
 
 #include "GarnetDriver.hpp"
 
+#include <libkern/c++/OSData.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 
+#include "GarnetNativeClient.hpp"
 #include "psp.hpp"
 #include "regs.hpp"
 #include "fw/fw_table.h"
+#include "amd/amdgpu_discovery.h"
 #include "amd/amdgpu_log.h"
+#include "amd/amdgpu_smu.h"
 #include "amd/cold_post.h"
 #include "amd/fw_loader.h"
+#include "amd/garnet_power_policy_pure.h"
 #include "amd/garnet_submit_internal.hpp"
 #include "amd/garnet_vcn_device.h"
 #include "amd/native_s1b.h"
@@ -26,6 +31,7 @@ namespace {
 
 constexpr uint32_t kDiscReadBytes = 10u * 1024u; // 10 KiB IP discovery table
 constexpr uint64_t kDiscOffsetFromTop = 64ull * 1024ull;
+constexpr uint32_t kMmhubFbLocationBaseDword = 0x0554u;
 
 struct DriverHwAccess : rdna4::HwAccess {
     GarnetDriver *drv { nullptr };
@@ -45,11 +51,46 @@ struct DriverHwAccess : rdna4::HwAccess {
     }
     bool vramWrite(uint64_t off, const void *src, size_t len) override {
         if (!drv || !src || len == 0u) return false;
-        const uint32_t dwords = static_cast<uint32_t>((len + 3u) / 4u);
-        return drv->vramWriteMM(off, static_cast<const uint32_t *>(src), dwords);
+        if (drv->hasVerifiedBar0() && off <= drv->bar0Limit && len <= drv->bar0Limit - off) {
+            volatile uint8_t *dst = drv->bar0Base() + off;
+            const uint8_t *s = static_cast<const uint8_t *>(src);
+            size_t i = 0u;
+            for (; i + 4u <= len; i += 4u) {
+                uint32_t w = 0u;
+                memcpy(&w, s + i, 4u);
+                *reinterpret_cast<volatile uint32_t *>(dst + i) = w;
+            }
+            for (; i < len; ++i) dst[i] = s[i];
+            amdgpu::storeFence();
+            (void)drv->mmioRead32(rdna4::regs::kRccConfigMemsize);
+            return true;
+        }
+        const uint32_t wholeDwords = static_cast<uint32_t>(len / 4u);
+        const size_t wholeBytes = static_cast<size_t>(wholeDwords) * 4u;
+        if (wholeDwords > 0u && !drv->vramWriteMM(off, static_cast<const uint32_t *>(src), wholeDwords)) {
+            return false;
+        }
+        if (wholeBytes < len) {
+            uint32_t tail = 0u;
+            memcpy(&tail, static_cast<const uint8_t *>(src) + wholeBytes, len - wholeBytes);
+            return drv->vramWriteMM(off + wholeBytes, &tail, 1u);
+        }
+        return true;
     }
     bool vramMemset(uint64_t off, uint8_t val, size_t len) override {
         if (!drv || len == 0u) return false;
+        if (drv->hasVerifiedBar0() && off <= drv->bar0Limit && len <= drv->bar0Limit - off) {
+            volatile uint8_t *dst = drv->bar0Base() + off;
+            const uint32_t pattern = static_cast<uint32_t>(val) * 0x01010101u;
+            size_t i = 0u;
+            for (; i + 4u <= len; i += 4u) {
+                *reinterpret_cast<volatile uint32_t *>(dst + i) = pattern;
+            }
+            for (; i < len; ++i) dst[i] = val;
+            amdgpu::storeFence();
+            (void)drv->mmioRead32(rdna4::regs::kRccConfigMemsize);
+            return true;
+        }
         const uint32_t pattern = static_cast<uint32_t>(val) * 0x01010101u;
         uint32_t zeros[64];
         for (uint32_t i = 0u; i < 64u; ++i) zeros[i] = pattern;
@@ -86,17 +127,25 @@ bool GarnetDriver::loadIpDiscovery() {
     if (rdOk) {
         parsed = disc.init(buf, kDiscReadBytes);
     }
-    IOFree(buf, kDiscReadBytes);
-
     if (!parsed) {
+        IOFree(buf, kDiscReadBytes);
         RDNA4LOG("discovery: failed to parse IP discovery at VRAM+%#llx", (unsigned long long)discOff);
         return false;
     }
+
+    // IpDiscovery keeps a non-owning pointer into buf; retain discBuf until GarnetDriver::free().
+    if (discBuf) {
+        IOFree(discBuf, discBufSize);
+    }
+    discBuf = buf;
+    discBufSize = kDiscReadBytes;
     RDNA4LOG("discovery: parsed IP table (%u blocks)", disc.ipCount());
     return true;
 }
 
-void GarnetDriver::assembleDeviceContext() {
+bool GarnetDriver::assembleDeviceContext() {
+    if (!mmioBase || !disc.isValid()) return false;
+
     devCtx = amdgpu::DeviceContext{};
     devCtx.rmmio         = mmioBase;
     devCtx.rmmioSize     = bar5Size;
@@ -104,28 +153,91 @@ void GarnetDriver::assembleDeviceContext() {
     devCtx.bar2Size      = bar2Size;
     devCtx.bar2Phys      = bar2Phys;
     devCtx.bar0          = vramMapBase;
-    devCtx.bar0Phys      = bar0Phys;
     devCtx.bar0Size      = bar0Size;
+    devCtx.bar0Phys      = bar0Phys;
     devCtx.vramLimit     = bar0Limit;
     devCtx.vramSizeBytes = static_cast<uint64_t>(vramMB) << 20;
     devCtx.vramBase      = vramBase;
     devCtx.pciDeviceId   = pciDeviceId;
     devCtx.pciRevId      = pciRevId;
+    devCtx.mmIndexLock   = gMmIndexWindowLock;
+    devCtx.psoCAlive     = pspSosAlive;
 
-    // Populate DeviceContext::ip from parsed IpDiscovery.
+    if (!amdgpu::fill_ip_base_table(disc, devCtx.ip, devCtx.vcnDiscovery)) {
+        RDNA4LOG("dev: IP base table incomplete");
+        return false;
+    }
+
+    uint32_t fbBaseByteOff = 0u;
+    if (!disc.regByteOffset(IpDiscovery::HwMmhub, 0u, 0u, kMmhubFbLocationBaseDword, fbBaseByteOff)) {
+        RDNA4LOG("dev: MMHUB FB_LOCATION_BASE offset unavailable");
+        return false;
+    }
+    const uint32_t fbBase = mmioRead32(fbBaseByteOff >> 2);
+    if (fbBase == 0xFFFFFFFFu) {
+        RDNA4LOG("dev: cannot read MMHUB FB_LOCATION_BASE");
+        return false;
+    }
+    devCtx.vramMcBase = static_cast<uint64_t>(fbBase & 0x00FFFFFFu) << 24;
+
+    amdgpu::GcGeometry gc {};
+    if (amdgpu::gc_info_parse(disc.binary(), disc.binaryLength(), gc)) {
+        RDNA4LOG("asic: gc_info v%u.%u: %u SE x %u SA x %u CU, %u RB/SE, %u GL2C",
+                 gc.gcInfoMajor, gc.gcInfoMinor,
+                 gc.max_shader_engines, gc.max_sh_per_se, gc.max_cu_per_sh,
+                 gc.max_backends_per_se, gc.num_gl2c);
+    } else if (asicInfo) {
+        gc = asicInfo->fallbackGeometry;
+        RDNA4LOG("asic: gc_info unavailable; fallback geometry %u SE x %u SA x %u CU",
+                 gc.max_shader_engines, gc.max_sh_per_se, gc.max_cu_per_sh);
+    }
+    devCtx.gc = gc;
+    setProperty("ASIC,GeometryFromDiscovery", gc.fromDiscovery);
+    setProperty("ASIC,ShaderEngines", static_cast<uint64_t>(gc.max_shader_engines), 32);
+    setProperty("ASIC,CUs", static_cast<uint64_t>(gc.max_shader_engines * gc.max_sh_per_se * gc.max_cu_per_sh), 32);
+
+    if (pciDevice && vramMB > 0u) {
+        const uint64_t vramBytes = static_cast<uint64_t>(vramMB) << 20;
+        pciDevice->setProperty("VRAM,totalMB", static_cast<uint64_t>(vramMB), 32);
+        if (OSData *szData = OSData::withBytes(&vramBytes, sizeof(vramBytes))) {
+            pciDevice->setProperty("VRAM,totalsize", szData);
+            szData->release();
+        }
+    }
+
     bringup.dev = &devCtx;
-    (void)amdgpu::bringup_ip_discovery(bringup);
+    if (amdgpu::bringup_ip_discovery(bringup) != kIOReturnSuccess) {
+        RDNA4LOG("dev: bringup_ip_discovery failed");
+        return false;
+    }
+    bringup.reached = amdgpu::BringupStage::IPDiscovery;
+    RDNA4LOG("dev: context ready — MC base %#llx, region vram+[%#llx, %#llx), GC %#x MP0 %#x MMHUB %#x vcnMask=%#x",
+             (unsigned long long)devCtx.vramMcBase,
+             (unsigned long long)devCtx.vramBase,
+             (unsigned long long)devCtx.vramLimit,
+             devCtx.ip.get(amdgpu::IPBlock::GC),
+             devCtx.ip.get(amdgpu::IPBlock::MP0),
+             devCtx.ip.get(amdgpu::IPBlock::MMHUB),
+             static_cast<unsigned>(devCtx.vcnDiscovery.activeMask));
+    return true;
 }
 
 bool GarnetDriver::stagePSP() {
-    if (!mmioBase || !asicInfo) return false;
-    if (amdgpu::psp_is_sos_alive(devCtx)) {
-        RDNA4LOG("psp: SOS already alive on entry");
-        return true;
+    if (!mmioBase || !asicInfo || !disc.isValid()) return false;
+
+    uint32_t c2p81ByteOff = 0u;
+    if (disc.regByteOffset(IpDiscovery::HwMp0, 0u, 0u, rdna4::regs::kMp0C2pMsg81, c2p81ByteOff)) {
+        const uint32_t sol = mmioRead32(c2p81ByteOff >> 2);
+        if (sol != 0u && sol != 0xFFFFFFFFu) {
+            RDNA4LOG("psp: SOS already alive on entry (C2PMSG_81=%#010x)", sol);
+            setProperty("PSP,Stage", "sos-alive");
+            return true;
+        }
     }
     const amdgpu::FwBlob *sosBlob = amdgpu::fw_get(amdgpu::FwId::PSP_SOS);
     if (!sosBlob || !sosBlob->data || sosBlob->size == 0u) {
         RDNA4LOG("psp: PSP SOS firmware blob unavailable");
+        setProperty("PSP,Stage", "no-firmware");
         return false;
     }
     DriverHwAccess hw {};
@@ -133,12 +245,15 @@ bool GarnetDriver::stagePSP() {
     rdna4::PspLoader loader(hw);
     if (!loader.parseContainer(sosBlob->data, sosBlob->size)) {
         RDNA4LOG("psp: failed to parse SOS container");
+        setProperty("PSP,Stage", "bad-container");
         return false;
     }
-    const uint64_t stageOff = (vramBase != 0ull) ? (vramBase + (16ull << 20)) : (32ull << 20);
+    const uint64_t stageOff = (vramBase != 0ull) ? vramBase : (32ull << 20);
     if (!loader.setFwPriOffset(stageOff)) return false;
     const bool ok = loader.loadAll();
-    RDNA4LOG("psp: stagePSP -> %s", ok ? "OK" : "FAILED");
+    setProperty("PSP,Stage", ok ? "sos-alive" : "chain-failed");
+    RDNA4LOG("psp: stagePSP(off=%#llx, fastBar0=%u) -> %s",
+             (unsigned long long)stageOff, hasVerifiedBar0() ? 1u : 0u, ok ? "OK" : "FAILED");
     return ok;
 }
 
@@ -153,11 +268,73 @@ void GarnetDriver::runStages() {
     }
     const amdgpu::BringupStage target = static_cast<amdgpu::BringupStage>(stageArg);
 
+    // Configure bring-up boot options before entering the ladder.
+    uint32_t fullArg = 0u, basicArg = 0u, mnfArg = 0u, legacyRbArg = 0u;
+    bringup.smuFullSetup = (PE_parse_boot_argn("garnet-smu-full", &fullArg, sizeof(fullArg)) && fullArg != 0u) ||
+                           (stageArg >= static_cast<uint32_t>(amdgpu::BringupStage::RLCInit) &&
+                            !(PE_parse_boot_argn("garnet-smu-basic", &basicArg, sizeof(basicArg)) && basicArg != 0u));
+    bringup.mesNonFatal = PE_parse_boot_argn("garnet-mes-nonfatal", &mnfArg, sizeof(mnfArg)) && mnfArg != 0u;
+    bringup.cpLegacyRb  = PE_parse_boot_argn("garnet-cp-legacy-rb", &legacyRbArg, sizeof(legacyRbArg)) && legacyRbArg != 0u;
+
+    uint32_t clampArg = 0u, idleDpmArg = 1u, kcqArg = 1u, hsaArg = 0u, legacyDbArg = 0u;
+    const bool clampPresent   = PE_parse_boot_argn("garnet-idle-clamp", &clampArg, sizeof(clampArg));
+    const bool idleDpmPresent = PE_parse_boot_argn("garnet-idle-dpm", &idleDpmArg, sizeof(idleDpmArg));
+    bringup.idleClamp      = rdna4pwr::idle_clamp_enabled(clampPresent, clampArg);
+    bringup.idleDpmEnabled = rdna4pwr::idle_dpm_enabled(idleDpmPresent, idleDpmArg);
+    (void)PE_parse_boot_argn("garnet-kcq", &kcqArg, sizeof(kcqArg));
+    bringup.wantKcq        = (kcqArg != 0u);
+    bringup.hsaAbi         = PE_parse_boot_argn("garnet-hsa-abi", &hsaArg, sizeof(hsaArg)) && hsaArg != 0u;
+    bringup.doorbellLegacy = PE_parse_boot_argn("garnet-doorbell-legacy", &legacyDbArg, sizeof(legacyDbArg)) && legacyDbArg != 0u;
+    devCtx.doorbell.index.legacy_map = bringup.doorbellLegacy;
+
+    uint32_t gartHighArg = 0u, pdb0Arg = 0u;
+    bringup.gmc.gart_high_bump = PE_parse_boot_argn("garnet-gart-high", &gartHighArg, sizeof(gartHighArg)) && gartHighArg != 0u;
+    bringup.gmc.pdb0_want      = PE_parse_boot_argn("garnet-pdb0", &pdb0Arg, sizeof(pdb0Arg)) && pdb0Arg != 0u;
+
+    IOAccelGarnetNativeClient::latchBootArgs();
+    setProperty("Garnet,StageTarget", static_cast<uint64_t>(stageArg), 32);
+
+    bringup.adoptProvisioned = pciDevice && pciDevice->getProperty("Garnet,ProvisionedThisBoot") != nullptr;
+    if (bringup.adoptProvisioned) {
+        RDNA4LOG("stages: refusing re-init — GPU already provisioned this boot");
+        setProperty("Garnet,LadderSkipped", "already-run-this-boot");
+        setProperty("Garnet,StageReached", static_cast<uint64_t>(bringup.reached), 32);
+        return;
+    }
+
     // Run full bring-up ladder (stagePSP already ensured SOS alive during start()).
     const kern_return_t kr = amdgpu::bringup_to(bringup, target);
-    RDNA4LOG("stages: bringup_to(%s) -> kr=0x%x reached=%s failedAt=%s",
+    if (pciDevice && bringup.reached >= amdgpu::BringupStage::PSPFwLoad) {
+        pciDevice->setProperty("Garnet,ProvisionedThisBoot", true);
+    }
+    setProperty("Garnet,StageReached", static_cast<uint64_t>(bringup.reached), 32);
+    setProperty("Garnet,StageReachedName", amdgpu::stage_name(bringup.reached));
+    setProperty("Garnet,StageResult", static_cast<uint64_t>(kr), 32);
+    setProperty("Garnet,GfxOff", bringup.gfxOffStatus ? bringup.gfxOffStatus : "off");
+    if (kr != kIOReturnSuccess) {
+        setProperty("Garnet,StageFailed", amdgpu::stage_name(bringup.failedAt));
+    }
+    if (bringup.smuOnline) {
+        setProperty("SMU,FirmwareVersion", static_cast<uint64_t>(bringup.smuVersion), 32);
+        if (devCtx.smuDriverIfVersion != 0u) {
+            setProperty("SMU,DriverIfVersion", static_cast<uint64_t>(devCtx.smuDriverIfVersion), 32);
+            setProperty("SMU,MetricsLayoutVerified", amdgpu::smu_driver_if_verified(devCtx.smuDriverIfVersion));
+        }
+    }
+    if (bringup.gfx.num_active_cus != 0u) {
+        setProperty("ASIC,ActiveCUs", static_cast<uint64_t>(bringup.gfx.num_active_cus), 32);
+    }
+    if (bringup.mesFailed) setProperty("Garnet,MESFailed", true);
+    if (bringup.reached >= amdgpu::BringupStage::ComputeDispatch ||
+        bringup.failedAt == amdgpu::BringupStage::ComputeDispatch) {
+        setProperty("Garnet,ComputeDispatch", bringup.computePassed ? "passed" : "failed");
+        setProperty("Garnet,IBTest", bringup.computeResult.ib_test_passed ? "passed" : "failed");
+    }
+
+    RDNA4LOG("stages: bringup_to(%s) -> kr=0x%x reached=%s failedAt=%s smuFull=%u",
              amdgpu::stage_name(target), kr,
-             amdgpu::stage_name(bringup.reached), amdgpu::stage_name(bringup.failedAt));
+             amdgpu::stage_name(bringup.reached), amdgpu::stage_name(bringup.failedAt),
+             bringup.smuFullSetup ? 1u : 0u);
 
     if (bringup.gmc.vram_alloc.is_inited()) {
         amdgpu::n1c_iosurf_shadow_init(bringup);
@@ -211,7 +388,7 @@ bool GarnetDriver::coldReinitAfterS3(bool abortedS3) {
         amdgpu::ColdPostKernelHw cpHw {};
         cpHw.rmmio          = mmioBase;
         cpHw.rmmioSize      = bar5Size;
-        cpHw.mmLock         = gVramMmLock;
+        cpHw.mmLock         = gMmIndexWindowLock;
         cpHw.pci            = pciDevice;
         cpHw.memsizeByteOff = rdna4::regs::kRccConfigMemsize * 4u;
         const auto ready = amdgpu::cold_post_wait_early_ready(cpHw);

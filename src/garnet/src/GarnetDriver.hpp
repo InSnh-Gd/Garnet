@@ -137,12 +137,16 @@ public:
     bool     s3OptInEnabled() const { return s3OptIn; }
     bool     s3SuspendedOrQuarantined() const;
     IOReturn ensureAwakeForDisplay();
+    bool     registerFramebufferPowerChild(IOService *fb);
+    void     publishInterruptCounters();
 
     // BAR5 MMIO helpers (GarnetDriverBarRebar.cpp)
     uint32_t mmioRead32(uint32_t regDw) const;
     void     mmioWrite32(uint32_t regDw, uint32_t val) const;
     bool     vramReadMM(uint64_t vramOffset, uint32_t *dst, uint32_t dwords);
     bool     vramWriteMM(uint64_t vramOffset, const uint32_t *src, uint32_t dwords);
+    bool     hasVerifiedBar0() const { return bar0Verified && vramMapBase != nullptr && bar0Limit != 0ull; }
+    volatile uint8_t *bar0Base() const { return vramMapBase; }
 
     // Interrupt & S3 callbacks
     static void     handleInterruptTrampoline(OSObject *target, IOInterruptEventSource *src, int count);
@@ -211,7 +215,7 @@ private:
     // Bring-up stages & PSP (GarnetDriverStages.cpp)
     bool loadIpDiscovery();
     bool stagePSP();
-    void assembleDeviceContext();
+    bool assembleDeviceContext();
     void runStages();
     bool coldReinitAfterS3(bool abortedS3);
 
@@ -234,11 +238,15 @@ private:
     volatile uint32_t  *mmioBase      { nullptr };
     volatile uint32_t  *doorbellBase  { nullptr };
     volatile uint8_t   *vramMapBase   { nullptr };
+    bool                bar0Verified  { false };
+    bool                pspSosAlive   { false };
 
     // Hardware & bringup contexts
-    IpDiscovery               disc    {};
-    amdgpu::DeviceContext     devCtx  {};
-    amdgpu::BringupContext    bringup {};
+    uint8_t                  *discBuf     { nullptr };
+    size_t                    discBufSize { 0u };
+    IpDiscovery               disc        {};
+    amdgpu::DeviceContext     devCtx      {};
+    amdgpu::BringupContext    bringup     {};
     const amdgpu::AsicInfo   *asicInfo { nullptr };
     uint16_t                  pciVendor { 0u };
     uint16_t                  pciDeviceId { 0u };
@@ -278,6 +286,7 @@ private:
     uint32_t telemValidMask   { 0u };
 
     // S3 & Runtime PM state
+    bool                         pmInited     { false };
     bool                         s3OptIn      { false };
     bool                         runpmOptIn   { false };
     unsigned long                curPowerState { 1ul };

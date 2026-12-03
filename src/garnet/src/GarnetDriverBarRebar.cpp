@@ -54,6 +54,7 @@ bool GarnetDriver::vramReadMM(uint64_t vramOffset, uint32_t *dst, uint32_t dword
                                   : (static_cast<uint64_t>(vramMB) << 20);
     if (vramSize == 0ull || vramOffset > vramSize || bytes > vramSize - vramOffset) return false;
     if (gVramMmLock) IOLockLock(gVramMmLock);
+    if (gMmIndexWindowLock) IOLockLock(gMmIndexWindowLock);
     for (uint32_t i = 0u; i < dwords; ++i) {
         const uint64_t addr = vramOffset + static_cast<uint64_t>(i) * 4ull;
         const uint32_t lo = static_cast<uint32_t>(addr & 0x7FFFFFFFull) | rdna4::regs::kMmIndexVramBit;
@@ -62,6 +63,7 @@ bool GarnetDriver::vramReadMM(uint64_t vramOffset, uint32_t *dst, uint32_t dword
         mmioWrite32(rdna4::regs::kMmIndex, lo);
         dst[i] = mmioRead32(rdna4::regs::kMmData);
     }
+    if (gMmIndexWindowLock) IOLockUnlock(gMmIndexWindowLock);
     if (gVramMmLock) IOLockUnlock(gVramMmLock);
     return true;
 }
@@ -74,6 +76,7 @@ bool GarnetDriver::vramWriteMM(uint64_t vramOffset, const uint32_t *src, uint32_
                                   : (static_cast<uint64_t>(vramMB) << 20);
     if (vramSize == 0ull || vramOffset > vramSize || bytes > vramSize - vramOffset) return false;
     if (gVramMmLock) IOLockLock(gVramMmLock);
+    if (gMmIndexWindowLock) IOLockLock(gMmIndexWindowLock);
     for (uint32_t i = 0u; i < dwords; ++i) {
         const uint64_t addr = vramOffset + static_cast<uint64_t>(i) * 4ull;
         const uint32_t lo = static_cast<uint32_t>(addr & 0x7FFFFFFFull) | rdna4::regs::kMmIndexVramBit;
@@ -82,6 +85,7 @@ bool GarnetDriver::vramWriteMM(uint64_t vramOffset, const uint32_t *src, uint32_
         mmioWrite32(rdna4::regs::kMmIndex, lo);
         mmioWrite32(rdna4::regs::kMmData, src[i]);
     }
+    if (gMmIndexWindowLock) IOLockUnlock(gMmIndexWindowLock);
     if (gVramMmLock) IOLockUnlock(gVramMmLock);
     return true;
 }
@@ -228,6 +232,7 @@ bool GarnetDriver::mapBars() {
 }
 
 void GarnetDriver::unmapBars() {
+    bar0Verified = false;
     mmioBase     = nullptr;
     doorbellBase = nullptr;
     vramMapBase  = nullptr;

@@ -280,6 +280,42 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
     return kIOReturnSuccess;
 }
 
+void AMDGarnetPrimaryFramebuffer::initForPM() {
+    if (fPmRegistered) return;
+    fPmRegistered = true;
+
+    static IOPMPowerState powerStates[3] = {
+        { 1, kIOPMPreventSystemSleep,                     0,            0,            0, 0, 0, 0, 0, 0, 0, 0 },
+        { 1, kIOPMPreventSystemSleep,                     0,            kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { 1, kIOPMDeviceUsable | kIOPMPreventSystemSleep, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    static IOPMPowerState s3PowerStates[3] = {
+        { 1, 0,                 0,            0,            0, 0, 0, 0, 0, 0, 0, 0 },
+        { 1, 0,                 0,            kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { 1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+
+    uint32_t s3Arg = 0u;
+    bool allowS3 = garnet_s3::s3_boot_enabled(
+        PE_parse_boot_argn("garnet-s3", &s3Arg, sizeof(s3Arg)), s3Arg);
+    if (IOService *svc = garnet_driver_service_retained()) {
+        auto *drv = static_cast<GarnetDriver *>(svc);
+        allowS3 = drv->s3OptInEnabled();
+        if (allowS3) (void)drv->registerFramebufferPowerChild(this);
+        svc->release();
+    }
+
+    registerPowerDriver(this, allowS3 ? s3PowerStates : powerStates, 3);
+    acquireIdleSleepAssertionIfNeeded();
+    temporaryPowerClampOn();
+    // Hold at Doze (1) so AppleDisplay sleep/wake drives state 2 <-> 1 (DPMS) without
+    // dropping to system-sleep state 0; garnet-dpms=0 clamps at state 2.
+    changePowerStateTo(fDpmsAllowed ? 1ul : 2ul);
+    if (IOService *p = getProvider()) {
+        p->setProperty("IOPMIsPowerManaged", true);
+    }
+}
+
 void AMDGarnetPrimaryFramebuffer::acquireIdleSleepAssertionIfNeeded() {
     uint32_t s3Arg = 0u;
     const bool s3OptIn = garnet_s3::s3_boot_enabled(

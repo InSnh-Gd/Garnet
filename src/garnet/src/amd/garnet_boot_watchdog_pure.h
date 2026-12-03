@@ -73,3 +73,70 @@ constexpr WatchdogDecisionResult garnet_watchdog_decide(
 		storedCount < kWatchdogMaxCount ? storedCount + 1u : kWatchdogMaxCount,
 	};
 }
+
+constexpr uint32_t kBootDeadlineDefaultSec = 30u;
+constexpr uint32_t kBootDeadlineMinSec = 10u;
+constexpr uint32_t kBootDeadlineMaxSec = 120u;
+
+enum GarnetBootPhase : uint32_t {
+	kBootPhaseIdle        = 0u,
+	kBootPhaseFbStart     = 1u,
+	kBootPhaseDriverStart = 2u,
+	kBootPhaseMapBars     = 3u,
+	kBootPhaseIpDiscovery = 4u,
+	kBootPhaseVerifyBar0  = 5u,
+	kBootPhaseStagePsp    = 6u,
+	kBootPhaseRunStages   = 7u,
+	kBootPhaseDcnAttach   = 8u,
+	kBootPhaseWebkit      = 9u,
+	kBootPhasePmInit      = 10u,
+	kBootPhaseFbNotify    = 11u,
+	kBootPhaseComplete    = 12u,
+};
+
+constexpr const char *garnet_boot_phase_name(uint32_t phase) {
+	switch (phase) {
+	case kBootPhaseIdle:        return "idle";
+	case kBootPhaseFbStart:     return "fb-start";
+	case kBootPhaseDriverStart: return "driver-start";
+	case kBootPhaseMapBars:     return "map-bars";
+	case kBootPhaseIpDiscovery: return "ip-discovery";
+	case kBootPhaseVerifyBar0:  return "verify-bar0";
+	case kBootPhaseStagePsp:    return "stage-psp";
+	case kBootPhaseRunStages:   return "run-stages";
+	case kBootPhaseDcnAttach:   return "dcn-attach";
+	case kBootPhaseWebkit:      return "webkit-hook";
+	case kBootPhasePmInit:      return "pm-init";
+	case kBootPhaseFbNotify:    return "fb-notify";
+	case kBootPhaseComplete:    return "complete";
+	default:                    return "unknown";
+	}
+}
+
+// Compute kernel boot-hang deadline in milliseconds (0 disables the deadline timer).
+constexpr uint32_t garnet_boot_deadline_ms(bool argPresent, uint32_t argSec, bool watchdogBypass) {
+	if (watchdogBypass) return 0u;
+	if (argPresent && argSec == 0u) return 0u;
+	uint32_t sec = argPresent ? argSec : kBootDeadlineDefaultSec;
+	if (sec < kBootDeadlineMinSec) sec = kBootDeadlineMinSec;
+	if (sec > kBootDeadlineMaxSec) sec = kBootDeadlineMaxSec;
+	return sec * 1000u;
+}
+
+constexpr bool garnet_boot_hang_reboot_enabled(bool argPresent, uint32_t argVal, bool watchdogBypass) {
+	if (watchdogBypass) return false;
+	return !argPresent || argVal != 0u;
+}
+
+// Zero-wear NVRAM policy (default on macOS 26): avoid writing UEFI SPI flash
+// on every healthy boot. Only write during start() when a prior armed counter
+// (>= 1) is already present or garnet-watchdog-eager=1 is explicitly set.
+constexpr bool garnet_watchdog_should_write_on_start(
+	uint32_t storedCount,
+	bool eagerArg,
+	bool watchdogBypass
+) {
+	if (watchdogBypass) return false;
+	if (storedCount >= kWatchdogParkThreshold) return false;
+	return eagerArg || storedCount > 0u;
+}
