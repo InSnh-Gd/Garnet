@@ -144,10 +144,13 @@ IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) 
         }
     }
 
-    // Poison guilty session so subsequent submissions from it are refused.
-    if (guiltySlot < kMaxSessions && gSlot[guiltySlot] && gSlot[guiltySlot]->id == guiltyId) {
-        gSlot[guiltySlot]->poisoned = true;
-        gSlot[guiltySlot]->guilty   = true;
+    // Poison guilty session atomically so subsequent submissions from it are refused.
+    if (guiltySlot < kMaxSessions && guiltyId != 0u) {
+        Session *gs = __atomic_load_n(&gSlot[guiltySlot], __ATOMIC_ACQUIRE);
+        if (gs && __atomic_load_n(&gs->id, __ATOMIC_ACQUIRE) == guiltyId) {
+            __atomic_store_n(&gs->poisoned, true, __ATOMIC_RELEASE);
+            __atomic_store_n(&gs->guilty, true, __ATOMIC_RELEASE);
+        }
     }
 
     auto &dev = *gCtx->dev;

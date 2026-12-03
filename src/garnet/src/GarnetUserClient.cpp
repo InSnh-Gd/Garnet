@@ -40,6 +40,7 @@ GarnetUserClient *GarnetUserClient::withDriver(GarnetDriver *driver, task_t task
         uc->release();
         return nullptr;
     }
+    driver->retain();
     uc->fDriver = driver;
     uc->fTask   = task;
     uc->fLock   = IOLockAlloc();
@@ -52,7 +53,13 @@ GarnetUserClient *GarnetUserClient::withDriver(GarnetDriver *driver, task_t task
 
 bool GarnetUserClient::start(IOService *provider) {
     if (!super::start(provider)) return false;
-    if (!fDriver) fDriver = OSDynamicCast(GarnetDriver, provider);
+    if (!fDriver) {
+        GarnetDriver *drv = OSDynamicCast(GarnetDriver, provider);
+        if (drv) {
+            drv->retain();
+            fDriver = drv;
+        }
+    }
     return fDriver != nullptr;
 }
 
@@ -90,13 +97,25 @@ void GarnetUserClient::free(void) {
         IOLockFree(fLock);
         fLock = nullptr;
     }
-    fDriver = nullptr;
+    if (fDriver) {
+        fDriver->release();
+        fDriver = nullptr;
+    }
     super::free();
 }
 
 IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                                           IOExternalMethodDispatch *, OSObject *, void *) {
     if (!args || !fDriver || !fLock) return kIOReturnBadArgument;
+    if (args->structureInputDescriptor != nullptr || args->structureOutputDescriptor != nullptr) {
+        return kIOReturnBadArgument;
+    }
+    if ((args->scalarInputCount > 0u && args->scalarInput == nullptr) ||
+        (args->scalarOutputCount > 0u && args->scalarOutput == nullptr) ||
+        (args->structureInputSize > 0u && args->structureInput == nullptr) ||
+        (args->structureOutputSize > 0u && args->structureOutput == nullptr)) {
+        return kIOReturnBadArgument;
+    }
     auto *ctx = fDriver->bringupContext();
     auto *dev = fDriver->deviceContext();
     if (!ctx || !dev) return kIOReturnNotReady;

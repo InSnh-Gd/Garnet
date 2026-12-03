@@ -212,10 +212,11 @@ IOReturn GarnetDriver::accelExperiment(uint32_t action, uint64_t arg, uint64_t *
         return kIOReturnSuccess;
     }
 
-    // SDMA0_DCC_CNTL read/clear (action 62)
+    // SDMA0_DCC_CNTL (+ SDMA1_DCC_CNTL on Navi 48) read/clear (action 62)
     if (action == 62u) {
         if (!devCtx.ip.isResolved(amdgpu::IPBlock::GC, 0)) return kIOReturnNotReady;
-        const uint32_t reg = devCtx.ip.getBase(amdgpu::IPBlock::GC, 0) + RDNA4_SDMA0_DCC_CNTL_OFF;
+        const uint32_t gcBase0 = devCtx.ip.getBase(amdgpu::IPBlock::GC, 0);
+        const uint32_t reg = gcBase0 + RDNA4_SDMA0_DCC_CNTL_OFF;
         const uint32_t before = mmioRead32(reg);
         out[0] = before;
         if (arg == 1ull && before != 0xFFFFFFFFu) {
@@ -224,6 +225,17 @@ IOReturn GarnetDriver::accelExperiment(uint32_t action, uint64_t arg, uint64_t *
             out[1] = mmioRead32(reg);
         } else {
             out[1] = before;
+        }
+        if (devCtx.ip.isResolved(amdgpu::IPBlock::SDMA1)) {
+            const uint32_t reg1 = gcBase0 + RDNA4_SDMA1_DCC_CNTL_OFF;
+            const uint32_t before1 = mmioRead32(reg1);
+            uint32_t after1 = before1;
+            if (arg == 1ull && before1 != 0xFFFFFFFFu) {
+                mmioWrite32(reg1, rdna4_sdma_dcc_cleared(before1));
+                after1 = mmioRead32(reg1);
+            }
+            if (outCap > 2u) out[2] = before1;
+            if (outCap > 3u) out[3] = after1;
         }
         return kIOReturnSuccess;
     }

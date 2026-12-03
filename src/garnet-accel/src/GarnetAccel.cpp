@@ -297,14 +297,18 @@ public:
     virtual uint64_t shouldHardwareCommandNooped() override;
 
 private:
-    void closeSessionOnce();
-    void releaseTokenOnce();
+    void *acquireTokenForCall() const;
+    void  releaseTokenForCall() const;
+    void  closeSessionOnce();
+    void  releaseTokenOnce();
 
-    task_t           fTask             { nullptr };
-    void            *fToken            { nullptr };
-    volatile SInt32  fOpened           { 0 };
-    OSNumber        *fLastSubmittedNum { nullptr };
-    OSNumber        *fAccumGpuTimeNum  { nullptr };
+    task_t                  fTask             { nullptr };
+    void                   *fToken            { nullptr };
+    volatile SInt32         fOpened           { 0 };
+    volatile SInt32         fReleasing        { 0 };
+    mutable volatile SInt32 fInFlight         { 0 };
+    OSNumber               *fLastSubmittedNum { nullptr };
+    OSNumber               *fAccumGpuTimeNum  { nullptr };
 };
 
 class GarnetFramebuffer : public IOFramebuffer {
@@ -1020,17 +1024,46 @@ IOReturn IOAccelGarnetSubmitter::openForAccelerator(GarnetAccelerator *accel,
     return kIOReturnSuccess;
 }
 
+void *IOAccelGarnetSubmitter::acquireTokenForCall() const {
+    __atomic_fetch_add(&fInFlight, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&fReleasing, __ATOMIC_SEQ_CST) != 0 ||
+        __atomic_load_n(&fOpened, __ATOMIC_ACQUIRE) == 0) {
+        __atomic_fetch_sub(&fInFlight, 1, __ATOMIC_ACQ_REL);
+        return nullptr;
+    }
+    void *tok = __atomic_load_n(&fToken, __ATOMIC_ACQUIRE);
+    if (!tok) {
+        __atomic_fetch_sub(&fInFlight, 1, __ATOMIC_ACQ_REL);
+        return nullptr;
+    }
+    return tok;
+}
+
+void IOAccelGarnetSubmitter::releaseTokenForCall() const {
+    __atomic_fetch_sub(&fInFlight, 1, __ATOMIC_ACQ_REL);
+}
+
 void IOAccelGarnetSubmitter::closeSessionOnce() {
     if (OSCompareAndSwap(1, 0, &fOpened)) {
-        void *tok = __atomic_load_n(&fToken, __ATOMIC_ACQUIRE);
-        if (tok && gOps && gCtx && garnetaccel::submitter_enabled(gOps)) {
-            gOps->submitter_close(gCtx, tok, GARNET_SUBMITTER_CLOSE_SESSION);
+        // Keep token alive during session close; fInFlight prevents releaseTokenOnce()
+        // from freeing the underlying IOAccelGarnetNativeClient concurrently.
+        __atomic_fetch_add(&fInFlight, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&fReleasing, __ATOMIC_SEQ_CST) == 0) {
+            void *tok = __atomic_load_n(&fToken, __ATOMIC_ACQUIRE);
+            if (tok && gOps && gCtx && garnetaccel::submitter_enabled(gOps)) {
+                gOps->submitter_close(gCtx, tok, GARNET_SUBMITTER_CLOSE_SESSION);
+            }
         }
+        __atomic_fetch_sub(&fInFlight, 1, __ATOMIC_ACQ_REL);
     }
 }
 
 void IOAccelGarnetSubmitter::releaseTokenOnce() {
-    __atomic_store_n(&fOpened, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&fOpened, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&fReleasing, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&fInFlight, __ATOMIC_SEQ_CST) > 0) {
+        IOSleep(1);
+    }
     void *tok = __atomic_exchange_n(&fToken, nullptr, __ATOMIC_ACQ_REL);
     if (tok && gOps && gCtx && garnetaccel::submitter_enabled(gOps)) {
         gOps->submitter_close(gCtx, tok, GARNET_SUBMITTER_CLOSE_RELEASE);
@@ -1060,8 +1093,7 @@ bool IOAccelGarnetSubmitter::start(IOService *provider) {
 
 bool IOAccelGarnetSubmitter::serializeProperties(OSSerialize *s) const {
     if (!garnet_aux_killed() && gOps && gCtx && garnetaccel::submitter_enabled(gOps)) {
-        void *tok = __atomic_load_n(&fToken, __ATOMIC_ACQUIRE);
-        if (tok && __atomic_load_n(&fOpened, __ATOMIC_ACQUIRE) != 0) {
+        if (void *tok = acquireTokenForCall()) {
             uint64_t lastSub = 0u, accumNs = 0u;
             if (gOps->get_client_gpu_time(gCtx, tok, &lastSub, &accumNs) == 0) {
                 OSNumber *nLast = __atomic_load_n(&fLastSubmittedNum, __ATOMIC_ACQUIRE);
@@ -1069,6 +1101,7 @@ bool IOAccelGarnetSubmitter::serializeProperties(OSSerialize *s) const {
                 if (nLast) nLast->setValue(lastSub);
                 if (nAccum) nAccum->setValue(accumNs);
             }
+            releaseTokenForCall();
         }
     }
     return IOAccelSubmitter2::serializeProperties(s);
@@ -1082,12 +1115,14 @@ IOReturn IOAccelGarnetSubmitter::externalMethod(uint32_t selector,
     if (garnet_aux_killed() || !gOps || !gCtx || !garnetaccel::submitter_enabled(gOps)) {
         return kIOReturnUnsupported;
     }
-    void *tok = __atomic_load_n(&fToken, __ATOMIC_ACQUIRE);
-    if (!tok || __atomic_load_n(&fOpened, __ATOMIC_ACQUIRE) == 0) {
+    void *tok = acquireTokenForCall();
+    if (!tok) {
         return kIOReturnNotOpen;
     }
-    return static_cast<IOReturn>(
+    const IOReturn rc = static_cast<IOReturn>(
         gOps->submitter_external_method(gCtx, tok, selector, args, dispatch, target, reference));
+    releaseTokenForCall();
+    return rc;
 }
 
 IOReturn IOAccelGarnetSubmitter::clientMemoryForType(UInt32 type, IOOptionBits *options,
@@ -1095,14 +1130,15 @@ IOReturn IOAccelGarnetSubmitter::clientMemoryForType(UInt32 type, IOOptionBits *
     if (garnet_aux_killed() || !gOps || !gCtx || !garnetaccel::submitter_enabled(gOps)) {
         return kIOReturnUnsupported;
     }
-    void *tok = __atomic_load_n(&fToken, __ATOMIC_ACQUIRE);
-    if (!tok || __atomic_load_n(&fOpened, __ATOMIC_ACQUIRE) == 0) {
+    void *tok = acquireTokenForCall();
+    if (!tok) {
         return kIOReturnNotOpen;
     }
     uint32_t opt32 = options ? static_cast<uint32_t>(*options) : 0u;
     void *memOut = nullptr;
     const int32_t rc = gOps->submitter_client_memory(
         gCtx, tok, type, options ? &opt32 : nullptr, &memOut);
+    releaseTokenForCall();
     if (options) *options = static_cast<IOOptionBits>(opt32);
     if (memory) *memory = static_cast<IOMemoryDescriptor *>(memOut);
     return static_cast<IOReturn>(rc);

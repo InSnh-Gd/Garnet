@@ -36,8 +36,61 @@ constexpr uint32_t kNotFound      = 0xe00002f0u;
 
 // Engine limits and geometry constants.
 constexpr uint64_t kVaFirst           = 0x10000ull;
-constexpr uint64_t kMaxBoBytes        = 16ull << 30;
+constexpr uint64_t kMaxBoBytes        = 32ull << 30;
 constexpr uint64_t kMaxBoAlign        = 2ull << 20;
+
+// Immutable "Garnet,MemoryCaps" (schema v1) snapshot derived from probed VRAM/BAR0
+// for GarnetMetal.bundle lazy device queries (must match garnet_devcaps.h).
+constexpr uint64_t kMemoryCapsVersion = 1ull;
+
+struct MemoryCapsSnap {
+    uint64_t version;
+    uint64_t physical;
+    uint64_t pool;
+    uint64_t visible;
+    uint64_t applicationBudget;
+    uint64_t maxBuffer;
+    uint64_t compositeMaxBuffer;
+    bool     valid;
+};
+
+constexpr MemoryCapsSnap derive_memory_caps(uint64_t realVramBytes,
+                                            uint64_t visPoolBytes,
+                                            uint64_t hiPoolBytes,
+                                            uint64_t visibleVramBytes,
+                                            uint64_t appVramCapBytes) {
+    MemoryCapsSnap out { kMemoryCapsVersion, 0ull, 0ull, 0ull, 0ull, 0ull, 0ull, false };
+    if (realVramBytes == 0ull) return out;
+    out.physical = realVramBytes;
+    uint64_t pool = visPoolBytes + hiPoolBytes;
+    if (pool == 0ull || pool > realVramBytes) pool = realVramBytes;
+    out.pool = pool;
+
+    uint64_t vis = (visPoolBytes != 0ull) ? visPoolBytes : visibleVramBytes;
+    if (vis > pool) vis = pool;
+    out.visible = vis;
+
+    uint64_t appBudget = (appVramCapBytes != 0ull) ? appVramCapBytes : ((realVramBytes * 3ull) / 4ull);
+    if (appBudget == 0ull || appBudget > pool) appBudget = pool;
+    out.applicationBudget = appBudget;
+
+    constexpr uint64_t kCompat4GiB = 4ull << 30;
+    uint64_t maxBuf = (pool < kCompat4GiB) ? pool : kCompat4GiB;
+    if (maxBuf > appBudget) maxBuf = appBudget;
+    if (maxBuf == 0ull) maxBuf = pool;
+    out.maxBuffer = maxBuf;
+
+    uint64_t compMax = appBudget;
+    if (compMax > kMaxBoBytes) compMax = kMaxBoBytes;
+    if (compMax > pool)        compMax = pool;
+    if (compMax < maxBuf)      compMax = maxBuf;
+    out.compositeMaxBuffer = compMax;
+    out.valid = (out.pool != 0ull && out.physical >= out.pool &&
+                 out.visible <= out.pool && out.applicationBudget <= out.pool &&
+                 out.maxBuffer != 0ull && out.maxBuffer <= out.pool &&
+                 out.compositeMaxBuffer >= out.maxBuffer && out.compositeMaxBuffer <= out.pool);
+    return out;
+}
 constexpr uint64_t kGttCapLegacy      = 512ull << 20;
 constexpr uint64_t kGttMaxBoLegacy    = 64ull << 20;
 constexpr uint64_t kGttCap            = kGttCapLegacy;

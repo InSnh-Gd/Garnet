@@ -115,6 +115,43 @@ void test_placement_gtt_and_seq_tags(Suite &s) {
     s.check(p_dcc.rc == kOk && p_dcc.size == kPage && p_dcc.hiOk && p_dcc.dcc, "invisible DCC VRAM placement");
     const Place p_gtt = place_decide(kPage * 3u, kPage, RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_UNCACHED);
     s.check(p_gtt.rc == kOk && p_gtt.kind == kPlaceGtt && p_gtt.uc && !p_gtt.dcc, "uncached GTT placement");
+
+    // 32 GiB R9700 BO cap & dynamic MemoryCaps derivation across 8G/12G/16G/32G/Small-BAR
+    s.check(kMaxBoBytes == (32ull << 30), "kMaxBoBytes supports 32 GiB R9700");
+    s.check(place_decide(24ull << 30, 0u, RDNA4N_GEM_DOMAIN_VRAM, RDNA4N_GEM_NO_CPU_ACCESS).rc == kOk,
+            "24 GiB VRAM BO accepted under 32 GiB cap");
+    s.check(place_decide((32ull << 30) + kPage, 0u, RDNA4N_GEM_DOMAIN_VRAM, RDNA4N_GEM_NO_CPU_ACCESS).rc == kBadArg,
+            ">32 GiB VRAM BO rejected with kBadArg");
+
+    const struct { uint64_t phys; uint64_t visPool; uint64_t hiPool; uint64_t visVram; uint64_t appCap; } kSkuCases[] = {
+        { 8ull  << 30, (8ull  << 30) - (64ull << 20), 0ull,                          8ull  << 30, 6ull  << 30 },
+        { 12ull << 30, (12ull << 30) - (64ull << 20), 0ull,                          12ull << 30, 9ull  << 30 },
+        { 16ull << 30, (16ull << 30) - (64ull << 20), 0ull,                          16ull << 30, 12ull << 30 },
+        { 32ull << 30, (32ull << 30) - (64ull << 20), 0ull,                          32ull << 30, 24ull << 30 },
+        { 16ull << 30, 192ull << 20,                  (16ull << 30) - (256ull << 20), 256ull << 20, 12ull << 30 },
+    };
+    for (const auto &c : kSkuCases) {
+        const MemoryCapsSnap mc = derive_memory_caps(c.phys, c.visPool, c.hiPool, c.visVram, c.appCap);
+        s.check(mc.valid &&
+                mc.version == kMemoryCapsVersion &&
+                mc.physical == c.phys &&
+                mc.pool > 0ull && mc.pool <= mc.physical &&
+                mc.visible > 0ull && mc.visible <= mc.pool &&
+                mc.applicationBudget > 0ull && mc.applicationBudget <= mc.pool &&
+                mc.maxBuffer > 0ull && mc.maxBuffer <= mc.pool &&
+                mc.compositeMaxBuffer >= mc.maxBuffer && mc.compositeMaxBuffer <= mc.pool,
+                "derive_memory_caps satisfies Garnet,MemoryCaps invariants across all SKUs");
+    }
+    const MemoryCapsSnap mc32 = derive_memory_caps(32ull << 30, (32ull << 30) - (64ull << 20),
+                                                   0ull, 32ull << 30, 24ull << 30);
+    s.check(mc32.valid && mc32.maxBuffer == (4ull << 30) && mc32.compositeMaxBuffer == (24ull << 30),
+            "32 GiB R9700 exposes 4 GiB maxBuffer and 24 GiB compositeMaxBuffer");
+    const MemoryCapsSnap mc8 = derive_memory_caps(8ull << 30, (8ull << 30) - (64ull << 20),
+                                                  0ull, 8ull << 30, 6ull << 30);
+    s.check(mc8.valid && mc8.maxBuffer == (4ull << 30) && mc8.compositeMaxBuffer == (6ull << 30),
+            "8 GiB RX 9060 XT exposes 4 GiB maxBuffer and 6 GiB compositeMaxBuffer");
+    const MemoryCapsSnap mcZero = derive_memory_caps(0ull, 0ull, 0ull, 0ull, 0ull);
+    s.check(!mcZero.valid, "zero physical VRAM fails closed with valid=false");
 }
 
 void test_gemva_and_pt_mapper(Suite &s) {

@@ -132,13 +132,11 @@ void rendezvous_patch_action(void *arg) {
     serialize_icache();
 }
 
-void patch_kernel_text_smp(uintptr_t dstAddr, const uint8_t *src, size_t len) {
-    if (gMpRendezvous) {
-        RendezvousPatchCtx ctx { 0u, 0u, dstAddr, src, len };
-        gMpRendezvous(&rendezvous_patch_action, &ctx);
-    } else {
-        write_kernel_text_local(dstAddr, src, len);
-    }
+bool patch_kernel_text_smp(uintptr_t dstAddr, const uint8_t *src, size_t len) {
+    if (!gMpRendezvous) return false;
+    RendezvousPatchCtx ctx { 0u, 0u, dstAddr, src, len };
+    gMpRendezvous(&rendezvous_patch_action, &ctx);
+    return true;
 }
 
 bool read_exact_vnode(vnode_t vp, vfs_context_t ctx, off_t offset, void *buf, size_t len) {
@@ -386,24 +384,35 @@ void install(IOService *owner) {
         return;
     }
 
+    // Fail closed if mp_rendezvous_no_intrs is unavailable: never byte-patch live
+    // kernel __TEXT on a single CPU while peer cores execute _mac_file_check_mmap.
+    if (gTargets.mpRendezvousNoIntrs == 0ULL) {
+        gStatus = HookStatus::kSymbolsMissing;
+        amdgpu::rdna4_logf("Garnet: webkit-mmap: mp_rendezvous_no_intrs unavailable; failing closed\n");
+        publish_telemetry(owner);
+        return;
+    }
+
     gFgGetVnode   = reinterpret_cast<FgGetVnodeFn>(gTargets.fgGetVnode);
     __atomic_store_n(&gProcBestName,
                      reinterpret_cast<ProcBestNameFn>(gTargets.procBestName),
                      __ATOMIC_RELEASE);
-    gMpRendezvous = gTargets.mpRendezvousNoIntrs
-                        ? reinterpret_cast<MpRendezvousFn>(gTargets.mpRendezvousNoIntrs)
-                        : nullptr;
+    gMpRendezvous = reinterpret_cast<MpRendezvousFn>(gTargets.mpRendezvousNoIntrs);
     gOrigMmap     = &garnet_webkit_mmap_trampoline;
 
     // 1. Populate our kext's aligned .text trampoline BEFORE activating the detour.
     write_kernel_text_local(reinterpret_cast<uintptr_t>(&garnet_webkit_mmap_trampoline),
                             trampBytes, trampLen);
 
-    // 2. Patch _mac_file_check_mmap entry atomically across CPUs.
+    // 2. Patch _mac_file_check_mmap entry atomically across all CPUs.
     __atomic_store_n(&gVtXpcMmapOn, vtMmapOn ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gUninstalling, 0u, __ATOMIC_RELEASE);
-    patch_kernel_text_smp(static_cast<uintptr_t>(gTargets.macFileCheckMmap),
-                          detourBytes, gPrologue.len);
+    if (!patch_kernel_text_smp(static_cast<uintptr_t>(gTargets.macFileCheckMmap),
+                               detourBytes, gPrologue.len)) {
+        gStatus = HookStatus::kSymbolsMissing;
+        publish_telemetry(owner);
+        return;
+    }
 
     __atomic_store_n(&gInstalled, 1u, __ATOMIC_RELEASE);
     gStatus = HookStatus::kInstalled;
@@ -421,12 +430,18 @@ void uninstall() {
     __atomic_store_n(&gVtXpcMmapOn, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gUninstalling, 1u, __ATOMIC_RELEASE);
     if (gTargets.macFileCheckMmap != 0ULL && gPrologue.len >= kMinDetourBytes) {
-        patch_kernel_text_smp(static_cast<uintptr_t>(gTargets.macFileCheckMmap),
-                              gPrologue.bytes, gPrologue.len);
+        (void)patch_kernel_text_smp(static_cast<uintptr_t>(gTargets.macFileCheckMmap),
+                                    gPrologue.bytes, gPrologue.len);
     }
 
-    // Drain any in-flight wrapper invocations before kext stop completes.
-    for (uint32_t i = 0; i < 200u && __atomic_load_n(&gActiveCalls, __ATOMIC_ACQUIRE) != 0u; ++i) {
+    // Drain all in-flight wrapper invocations unconditionally (blocking VFS calls may
+    // exceed 200 ms), followed by a quiescent grace period for threads between the
+    // restored detour jump and gActiveCalls++.
+    while (__atomic_load_n(&gActiveCalls, __ATOMIC_ACQUIRE) != 0u) {
+        IOSleep(1);
+    }
+    IOSleep(50);
+    while (__atomic_load_n(&gActiveCalls, __ATOMIC_ACQUIRE) != 0u) {
         IOSleep(1);
     }
 

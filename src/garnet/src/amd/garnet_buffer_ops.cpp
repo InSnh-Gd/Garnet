@@ -113,6 +113,7 @@ IOReturn n1c_buffer_op(const N1cRef &ref, const rdna4n_buffer_op *in, bool fill,
             const uint32_t ibBytes = static_cast<uint32_t>(bytes);
             uint64_t seq = 0ull;
             const IOReturn src = ring_submit(s, vmid, &ibVa, &ibBytes, 1u, false, 0ull, &seq);
+            vmid_end_submit(s, vmid);
             if (src != kIOReturnSuccess) return static_cast<uint32_t>(src);
 
             s->bufIbFlightSeq = seq;
@@ -170,12 +171,14 @@ IOReturn bo_zero_sdma_unlocked(uint64_t mc, uint64_t bytes) {
     // Emit bounded SDMA0 CONSTANT_FILL (opcode 11) + GCR rinse + FENCE chunks.
     constexpr uint32_t kSdmaOpConstFill = 11u;
     constexpr uint32_t kSdmaFillMax     = 0x003FFF00u; // < 4 MiB, 256 B aligned
+    constexpr uint64_t kSdmaChunkTimeoutUs = 500000ull; // 500 ms per chunk
     uint64_t off = 0ull;
     while (off < bytes) {
         const uint64_t rem = bytes - off;
         const uint32_t chunk = rem > kSdmaFillMax ? kSdmaFillMax : static_cast<uint32_t>(rem);
         const uint64_t dst = mc + off;
-        const uint32_t fenceVal = static_cast<uint32_t>(sdma.wptr + 1u);
+        uint32_t fenceVal = static_cast<uint32_t>(sdma.wptr + 1u);
+        if (fenceVal == 0u) fenceVal = 1u; // Never match pre-zeroed 0u writeback slot
         uint32_t pkt[16] {};
         uint32_t k = 0u;
         pkt[k++] = SDMA_PKT_HEADER_OP(kSdmaOpConstFill) | (2u << 30); // dword fill
@@ -199,12 +202,16 @@ IOReturn bo_zero_sdma_unlocked(uint64_t mc, uint64_t bytes) {
         if (kr != kIOReturnSuccess) return kr;
 
         bool done = false;
-        for (uint32_t i = 0u; i < 50000u; ++i) {
+        uint64_t elapsedUs = 0ull;
+        while (elapsedUs < kSdmaChunkTimeoutUs) {
             if (sdma_wb_read32(*gCtx->dev, sdma, kSDMAWBFenceOffset) == fenceVal) {
                 done = true;
                 break;
             }
-            IODelay(10);
+            const uint32_t stepUs = adaptive_wait_step_us(elapsedUs);
+            if (stepUs >= 1000u) IOSleep(stepUs / 1000u);
+            else                 IODelay(stepUs);
+            elapsedUs += stepUs;
         }
         if (!done) return kIOReturnTimeout;
         off += chunk;
@@ -289,6 +296,9 @@ IOReturn grab_clear_vmid(uint32_t *outVmid) {
                     return frc;
                 }
                 (void)gVmidPool.flushComplete(kClearOwnerTag, grant.vmid, grant.flushSeq);
+                // Pin VMID under gVmidLock for the entire multi-chunk clear loop so no
+                // concurrent session can steal it between 64 MiB chunks.
+                gVmidPool.beginSubmit(grant.vmid);
                 *outVmid = grant.vmid;
                 return kIOReturnSuccess;
             }
@@ -406,6 +416,7 @@ IOReturn bo_zero_gfx_pt_unlocked(uint64_t mc, uint64_t bytes) {
         const IOReturn flRc = flush_vmid(vmid);
         if (flRc != kIOReturnSuccess) {
             ScopedLock vl(gVmidLock);
+            gVmidPool.endSubmit(vmid);
             (void)gVmidPool.quarantine(kClearOwnerTag, vmid);
             vmid = 0u;
             if (finalRc == kIOReturnSuccess) finalRc = flRc;
@@ -421,6 +432,7 @@ IOReturn bo_zero_gfx_pt_unlocked(uint64_t mc, uint64_t bytes) {
             (void)program_root(vmid, gParkRootPa);
             (void)flush_vmid(vmid);
         }
+        gVmidPool.endSubmit(vmid);
         uint32_t released = 0u;
         (void)gVmidPool.forget(kClearOwnerTag, false, released);
     }

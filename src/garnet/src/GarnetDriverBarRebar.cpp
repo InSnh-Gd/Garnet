@@ -19,6 +19,8 @@
 
 #include "regs.hpp"
 #include "amd/amdgpu_log.h"
+#include "amd/amdgpu_sysmem.h"
+#include "amd/native_hostimport_pure.h"
 #include "amd/native_s1c.h"
 #include "amd/pat_diag_pure.h"
 #include "amd/ramtop_pure.h"
@@ -45,6 +47,11 @@ void GarnetDriver::mmioWrite32(uint32_t regDw, uint32_t val) const {
 
 bool GarnetDriver::vramReadMM(uint64_t vramOffset, uint32_t *dst, uint32_t dwords) {
     if (!mmioBase || !dst || dwords == 0u || (vramOffset & 3ull) != 0ull) return false;
+    const uint64_t bytes = static_cast<uint64_t>(dwords) * 4ull;
+    const uint64_t vramSize = (bringup.gmc.real_vram_size != 0ull)
+                                  ? bringup.gmc.real_vram_size
+                                  : (static_cast<uint64_t>(vramMB) << 20);
+    if (vramSize == 0ull || vramOffset > vramSize || bytes > vramSize - vramOffset) return false;
     if (gVramMmLock) IOLockLock(gVramMmLock);
     for (uint32_t i = 0u; i < dwords; ++i) {
         const uint64_t addr = vramOffset + static_cast<uint64_t>(i) * 4ull;
@@ -60,6 +67,11 @@ bool GarnetDriver::vramReadMM(uint64_t vramOffset, uint32_t *dst, uint32_t dword
 
 bool GarnetDriver::vramWriteMM(uint64_t vramOffset, const uint32_t *src, uint32_t dwords) {
     if (!mmioBase || !src || dwords == 0u || (vramOffset & 3ull) != 0ull) return false;
+    const uint64_t bytes = static_cast<uint64_t>(dwords) * 4ull;
+    const uint64_t vramSize = (bringup.gmc.real_vram_size != 0ull)
+                                  ? bringup.gmc.real_vram_size
+                                  : (static_cast<uint64_t>(vramMB) << 20);
+    if (vramSize == 0ull || vramOffset > vramSize || bytes > vramSize - vramOffset) return false;
     if (gVramMmLock) IOLockLock(gVramMmLock);
     for (uint32_t i = 0u; i < dwords; ++i) {
         const uint64_t addr = vramOffset + static_cast<uint64_t>(i) * 4ull;
@@ -303,20 +315,79 @@ bool GarnetDriver::verifyBar0VsMmWindow() {
 
 // ---- Latch sibling PCI BARs & EFI RAM-top ceiling for BoImportHost ---------
 void GarnetDriver::latchHostRamTopAndPciBars() {
-    // Latch this GPU's BARs (at minimum) so BoImportHost always excludes GPU apertures.
-    uint64_t bases[16] {};
-    uint64_t sizes[16] {};
+    // Allocate BAR collection buffers on heap to stay well under -Wframe-larger-than=3072.
+    constexpr uint32_t kCap = rdna4native::s1c::kMaxPciBars;
+    uint64_t *bases = static_cast<uint64_t *>(IOMalloc(static_cast<size_t>(kCap) * sizeof(uint64_t)));
+    uint64_t *sizes = static_cast<uint64_t *>(IOMalloc(static_cast<size_t>(kCap) * sizeof(uint64_t)));
     uint32_t n = 0u;
-    if (bar0Phys && bar0Size) { bases[n] = bar0Phys; sizes[n] = bar0Size; ++n; }
-    if (bar2Phys && bar2Size) { bases[n] = bar2Phys; sizes[n] = bar2Size; ++n; }
-    if (bar5Phys && bar5Size) { bases[n] = bar5Phys; sizes[n] = bar5Size; ++n; }
-    amdgpu::n1c_latch_pci_bars(bases, sizes, n);
 
-    // Derive conservative EFI DRAM top from max_mem (floored at 32 GiB, capped at +4 GiB).
+    auto addBar = [&](uint64_t base, uint64_t size) {
+        if (!bases || !sizes || base == 0ull || size == 0ull || n >= kCap) return;
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (bases[i] == base && sizes[i] == size) return;
+        }
+        bases[n] = base;
+        sizes[n] = size;
+        ++n;
+    };
+
+    // 1. Always latch this GPU's own BAR0/BAR2/BAR5 first.
+    addBar(bar0Phys, bar0Size);
+    addBar(bar2Phys, bar2Size);
+    addBar(bar5Phys, bar5Size);
+
+    // 2. Enumerate sibling/host IOPCIDevice memory BARs so low-RAM hosts (<32 GiB)
+    //    and multi-GPU/NVMe/TB topologies never admit PCI MMIO via BoImportHost.
+    if (bases && sizes) {
+        if (OSDictionary *match = IOService::serviceMatching("IOPCIDevice")) {
+            if (OSIterator *it = IOService::getMatchingServices(match)) {
+                while (OSObject *obj = it->getNextObject()) {
+                    if (n >= kCap) break;
+                    auto *dev = OSDynamicCast(IOPCIDevice, obj);
+                    if (!dev || dev == pciDevice) continue;
+                    const uint32_t cnt = dev->getDeviceMemoryCount();
+                    const uint32_t lim = cnt < 6u ? cnt : 6u;
+                    for (uint32_t i = 0u; i < lim && n < kCap; ++i) {
+                        IODeviceMemory *dm = dev->getDeviceMemoryWithIndex(i);
+                        if (!dm) continue;
+                        const uint64_t p = static_cast<uint64_t>(dm->getPhysicalAddress());
+                        const uint64_t l = static_cast<uint64_t>(dm->getLength());
+                        if (p >= 0x100000ull && l >= 4096ull) {
+                            addBar(p, l);
+                        }
+                    }
+                }
+                it->release();
+            }
+            match->release();
+        }
+        amdgpu::n1c_latch_pci_bars(bases, sizes, n);
+    } else {
+        uint64_t fbBases[3] { bar0Phys, bar2Phys, bar5Phys };
+        uint64_t fbSizes[3] { bar0Size, bar2Size, bar5Size };
+        amdgpu::n1c_latch_pci_bars(fbBases, fbSizes, 3u);
+    }
+    if (bases) IOFree(bases, static_cast<size_t>(kCap) * sizeof(uint64_t));
+    if (sizes) IOFree(sizes, static_cast<size_t>(kCap) * sizeof(uint64_t));
+
+    // 3. Feed EFI-derived RAM top (clamped to 44-bit GFX12 DMA ceiling) to BoImportHost.
+    //    When the EFI memory map is unavailable, avoid forcing a 32 GiB floor on 8/16 GiB hosts.
     extern uint64_t max_mem;
-    uint64_t top = (max_mem > 0ull) ? (max_mem + (4ull << 30)) : (32ull << 30);
-    if (top < (32ull << 30)) top = 32ull << 30;
+    uint64_t top = amdgpu::sysmem_ramtop_derived_or_zero();
+    if (top == 0ull) {
+        if (max_mem > 0ull && max_mem <= RDNA4_RT_DMA_CEILING - (4ull << 30)) {
+            top = max_mem + (4ull << 30);
+        } else if (max_mem > 0ull) {
+            top = RDNA4_RT_DMA_CEILING;
+        } else {
+            top = RDNA4_RT_LEGACY_TOP;
+        }
+    }
+    if (top > RDNA4_RT_DMA_CEILING) top = RDNA4_RT_DMA_CEILING;
     amdgpu::n1c_set_host_dram_top(top);
+    RDNA4LOG("sysmem: latched %u PCI BAR(s), hostDramTop=%#llx (efi=%u)",
+             n, (unsigned long long)top,
+             amdgpu::sysmem_ramtop_derived_or_zero() != 0ull ? 1u : 0u);
 }
 
 // ---- Opt-in IA32_PAT PA6=WC restoration (`garnet-pat-wc=1`) ----------------
@@ -399,28 +470,38 @@ void GarnetDriver::configurePatWcIfRequested() {
 // ---- PCIe AtomicOp capability save / enable / restore ----------------------
 void GarnetDriver::enablePcieAtomicReq() {
     if (!pciDevice) return;
+    uint32_t arg = 0u;
+    const bool present = PE_parse_boot_argn("garnet-pcie-atomic", &arg, sizeof(arg));
+    const bool optIn = amdgpu::garnet_pcie_atomic_boot_enabled(present, arg);
+
+    amdgpu::PcieAtomicResult res {};
     uint8_t off = 0u;
-    const uint32_t cap = pciDevice->findPCICapability(kIOPCIPCIExpressCapability, &off);
-    if ((cap & 0xFFu) != kIOPCIPCIExpressCapability || off < 0x40u || off > 0xD4u || (off & 3u) != 0u) {
+    uint16_t dc2 = 0u;
+    const bool enable = amdgpu::s3_eval_pcie_atomic_chain(pciDevice, optIn, &res, &off, &dc2);
+
+    setProperty("Garnet,PcieAtomic", amdgpu::garnet_pcie_atomic_status_str(res));
+    if (off >= amdgpu::kPcieCapMinOffset && off <= amdgpu::kPcieCapMaxOffsetV2) {
+        pcieCapOff = off;
+        savedDevCtl2 = dc2;
+    }
+
+    if (!enable) {
+        atomicReqEnabled = false;
+        RDNA4LOG("pcie: AtomicOp NOT enabled (%s, optIn=%u, failHop=%u)",
+                 amdgpu::garnet_pcie_atomic_status_str(res), optIn ? 1u : 0u, res.failingHop);
         return;
     }
-    const uint16_t flags = pciDevice->configRead16(static_cast<UInt8>(off + 2u));
-    if (flags == 0xFFFFu || (flags & 0x000Fu) < 2u) return;
 
     const uint8_t dc2Off = static_cast<UInt8>(off + garnets3::kPcieDevCtl2Offset);
-    const uint16_t dc2 = pciDevice->configRead16(dc2Off);
-    if (dc2 == 0xFFFFu) return;
-
-    pcieCapOff = off;
-    savedDevCtl2 = dc2;
     if ((dc2 & garnets3::kPcieDevCtl2AtomicReq) == 0u) {
-        const uint16_t next = static_cast<uint16_t>(dc2 | garnets3::kPcieDevCtl2AtomicReq);
-        pciDevice->configWrite16(dc2Off, next);
+        pciDevice->configWrite16(dc2Off, res.newEndpointDevCtl2);
         const uint16_t rb = pciDevice->configRead16(dc2Off);
         atomicReqEnabled = (rb != 0xFFFFu && (rb & garnets3::kPcieDevCtl2AtomicReq) != 0u);
     } else {
         atomicReqEnabled = true;
     }
+    RDNA4LOG("pcie: AtomicOp %s (devCtl2=%#x enabled=%u)",
+             amdgpu::garnet_pcie_atomic_status_str(res), dc2, atomicReqEnabled ? 1u : 0u);
 }
 
 void GarnetDriver::restorePcieAtomicReq() {

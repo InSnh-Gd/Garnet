@@ -22,6 +22,71 @@ static uint64_t s3_now_ns() {
     return ns;
 }
 
+static bool pci_read_pcie_atomic_hop(IOPCIDevice *pci, PcieAtomicHop *outHop, uint8_t *outCapOff) {
+    if (!pci || !outHop) return false;
+    *outHop = PcieAtomicHop{};
+    uint8_t off = 0u;
+    const uint32_t cap = pci->findPCICapability(kIOPCIPCIExpressCapability, &off);
+    if ((cap & 0xFFu) != kIOPCIPCIExpressCapability ||
+        off < kPcieCapMinOffset || off > kPcieCapMaxOffsetV2 || (off & 3u) != 0u) {
+        return false;
+    }
+    const uint16_t pcieCap = pci->configRead16(static_cast<UInt8>(off + kPcieCapRegFlags));
+    const uint32_t devCap2 = pci->configRead32(static_cast<UInt8>(off + kPcieCapRegDevCap2));
+    const uint16_t devCtl2 = pci->configRead16(static_cast<UInt8>(off + kPcieCapRegDevCtl2));
+    outHop->hasPcieCap = true;
+    outHop->pcieCap    = pcieCap;
+    outHop->devCap2    = devCap2;
+    outHop->devCtl2    = devCtl2;
+    if (outCapOff) *outCapOff = off;
+    return true;
+}
+
+bool s3_eval_pcie_atomic_chain(IOPCIDevice *pci, bool optIn,
+                               PcieAtomicResult *outResult,
+                               uint8_t *outCapOff,
+                               uint16_t *outEndpointDevCtl2) {
+    if (outResult) *outResult = PcieAtomicResult{};
+    if (outCapOff) *outCapOff = 0u;
+    if (outEndpointDevCtl2) *outEndpointDevCtl2 = 0u;
+    if (!pci) return false;
+
+    PcieAtomicHop hops[kPcieAtomicMaxHops] {};
+    size_t nHops = 0u;
+    uint8_t epCapOff = 0u;
+    if (!pci_read_pcie_atomic_hop(pci, &hops[0], &epCapOff)) {
+        const PcieAtomicResult r = garnet_pcie_eval_atomic_chain(hops, 0u, optIn);
+        if (outResult) *outResult = r;
+        return false;
+    }
+    if (outCapOff) *outCapOff = epCapOff;
+    if (outEndpointDevCtl2) *outEndpointDevCtl2 = hops[0].devCtl2;
+    nHops = 1u;
+
+    // Walk upstream parent IOPCIDevices through PCIe switches up to the Root Port.
+    IORegistryEntry *cur = pci->copyParentEntry(gIOServicePlane);
+    for (uint32_t step = 0u; cur != nullptr && step < 32u && nHops < kPcieAtomicMaxHops; ++step) {
+        if (auto *up = OSDynamicCast(IOPCIDevice, cur)) {
+            PcieAtomicHop h {};
+            if (pci_read_pcie_atomic_hop(up, &h, nullptr)) {
+                hops[nHops++] = h;
+                if (garnet_pcie_hop_v2_valid(h) &&
+                    garnet_pcie_port_type(h.pcieCap) == kPciePortRootPort) {
+                    break;
+                }
+            }
+        }
+        IORegistryEntry *next = cur->copyParentEntry(gIOServicePlane);
+        cur->release();
+        cur = next;
+    }
+    if (cur != nullptr) cur->release();
+
+    const PcieAtomicResult res = garnet_pcie_eval_atomic_chain(hops, nHops, optIn);
+    if (outResult) *outResult = res;
+    return res.shouldEnableEndpoint;
+}
+
 static bool pci_find_pm_cap(IOPCIDevice *pci, uint8_t *outOff) {
     if (!pci || !outOff) return false;
     uint8_t off = 0u;
@@ -176,13 +241,20 @@ bool s3_restore_and_verify_pci(IOPCIDevice *pci,
                            static_cast<uint16_t>(curCmd | garnets3::kPciCmdMemoryEnable | garnets3::kPciCmdBusMasterEnable));
     }
 
-    // 3. Actively restore DEVCTL2.ATOMIC_REQ if it was enabled before suspend.
+    // 3. Actively restore DEVCTL2.ATOMIC_REQ ONLY if it was enabled before suspend AND
+    //    the upstream PCIe switch / Root Port chain verifies AtomicOp routing & completion.
     if (saved.devCtl2Valid && (saved.devCtl2 & garnets3::kPcieDevCtl2AtomicReq) != 0u &&
         saved.pcieCapOff >= 0x40u && saved.pcieCapOff <= 0xD4u) {
-        const uint8_t dc2Off = static_cast<uint8_t>(saved.pcieCapOff + garnets3::kPcieDevCtl2Offset);
-        const uint16_t curDc2 = pci->configRead16(dc2Off);
-        if (curDc2 != 0xFFFFu && (curDc2 & garnets3::kPcieDevCtl2AtomicReq) == 0u) {
-            pci->configWrite16(dc2Off, static_cast<uint16_t>(curDc2 | garnets3::kPcieDevCtl2AtomicReq));
+        PcieAtomicResult atomicRes {};
+        if (s3_eval_pcie_atomic_chain(pci, true, &atomicRes)) {
+            const uint8_t dc2Off = static_cast<uint8_t>(saved.pcieCapOff + garnets3::kPcieDevCtl2Offset);
+            const uint16_t curDc2 = pci->configRead16(dc2Off);
+            if (curDc2 != 0xFFFFu && (curDc2 & garnets3::kPcieDevCtl2AtomicReq) == 0u) {
+                pci->configWrite16(dc2Off, static_cast<uint16_t>(curDc2 | garnets3::kPcieDevCtl2AtomicReq));
+            }
+        } else {
+            S3_LOG("pci-wake: skipping DEVCTL2.ATOMIC_REQ restore (%s, hop=%u)",
+                   garnet_pcie_atomic_status_str(atomicRes), atomicRes.failingHop);
         }
     }
 
@@ -481,19 +553,32 @@ static void runpm_try_enter_locked(RuntimePmController &ctl) {
 
 static RuntimePmController *gActiveRunPm = nullptr;
 
+static bool runpm_enter(RuntimePmController &ctl) {
+    __atomic_fetch_add(&ctl.inFlight, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&ctl.stopping, __ATOMIC_SEQ_CST) != 0u ||
+        __atomic_load_n(&ctl.lock, __ATOMIC_ACQUIRE) == nullptr) {
+        __atomic_fetch_sub(&ctl.inFlight, 1u, __ATOMIC_ACQ_REL);
+        return false;
+    }
+    return true;
+}
+
+static void runpm_leave(RuntimePmController &ctl) {
+    __atomic_fetch_sub(&ctl.inFlight, 1u, __ATOMIC_ACQ_REL);
+}
+
 static void runpm_timer_dispatch(OSObject *, IOTimerEventSource *sender) {
     RuntimePmController *ctl = __atomic_load_n(&gActiveRunPm, __ATOMIC_ACQUIRE);
-    if (!ctl || __atomic_load_n(&ctl->stopping, __ATOMIC_ACQUIRE) != 0u) return;
-    if (ctl->lock) {
-        IOLockLock(ctl->lock);
-        if (__atomic_load_n(&ctl->stopping, __ATOMIC_ACQUIRE) == 0u) {
-            runpm_try_enter_locked(*ctl);
-        }
-        IOLockUnlock(ctl->lock);
+    if (!ctl || !runpm_enter(*ctl)) return;
+    IOLockLock(ctl->lock);
+    if (__atomic_load_n(&ctl->stopping, __ATOMIC_ACQUIRE) == 0u) {
+        runpm_try_enter_locked(*ctl);
     }
+    IOLockUnlock(ctl->lock);
     if (sender && __atomic_load_n(&ctl->stopping, __ATOMIC_ACQUIRE) == 0u) {
         (void)sender->setTimeoutMS(kRunPmPollMs);
     }
+    runpm_leave(*ctl);
 }
 
 void runpm_start(RuntimePmController &ctl,
@@ -563,8 +648,9 @@ void runpm_start(RuntimePmController &ctl,
         return;
     }
 
+    __atomic_store_n(&ctl.inFlight, 0u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&ctl.stopping, 0u, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gActiveRunPm, &ctl, __ATOMIC_RELEASE);
-    __atomic_store_n(&ctl.stopping, 0u, __ATOMIC_RELEASE);
     n1c_pm_set_runtime_wake(&runpm_wake_trampoline, &ctl);
     ctl.timer->enable();
     (void)ctl.timer->setTimeoutMS(kRunPmPollMs);
@@ -575,29 +661,31 @@ void runpm_start(RuntimePmController &ctl,
 }
 
 IOReturn runpm_ensure_awake(RuntimePmController &ctl) {
-    if (!ctl.optIn || !ctl.lock) return kIOReturnSuccess;
+    if (!ctl.optIn || !runpm_enter(ctl)) return kIOReturnSuccess;
     IOLockLock(ctl.lock);
     const IOReturn rc = runpm_wake_locked(ctl);
     ctl.hysteresis.reset();
     IOLockUnlock(ctl.lock);
+    runpm_leave(ctl);
     return rc;
 }
 
 void runpm_set_s3_inhibit(RuntimePmController &ctl, bool inhibit) {
     __atomic_store_n(&ctl.s3Inhibited, inhibit ? 1u : 0u, __ATOMIC_RELEASE);
-    if (ctl.lock) {
-        IOLockLock(ctl.lock);
-        ctl.hysteresis.reset();
-        IOLockUnlock(ctl.lock);
-    }
+    if (!runpm_enter(ctl)) return;
+    IOLockLock(ctl.lock);
+    ctl.hysteresis.reset();
+    IOLockUnlock(ctl.lock);
+    runpm_leave(ctl);
 }
 
 void runpm_refresh_pci_snapshot(RuntimePmController &ctl, const garnets3::PciConfigSnapshot &snap) {
     if (!snap.valid) return;
-    if (ctl.lock) {
+    if (runpm_enter(ctl)) {
         IOLockLock(ctl.lock);
         ctl.pciSnap = snap;
         IOLockUnlock(ctl.lock);
+        runpm_leave(ctl);
     } else {
         ctl.pciSnap = snap;
     }
@@ -605,13 +693,16 @@ void runpm_refresh_pci_snapshot(RuntimePmController &ctl, const garnets3::PciCon
 
 void runpm_note_active_displays(RuntimePmController &ctl, uint32_t activeCount) {
     __atomic_store_n(&ctl.activeDisplays, activeCount, __ATOMIC_RELEASE);
-    if (activeCount != 0u && ctl.optIn && ctl.lock) {
+    if (activeCount != 0u && ctl.optIn) {
         (void)runpm_ensure_awake(ctl);
     }
 }
 
 void runpm_stop(RuntimePmController &ctl) {
-    __atomic_store_n(&ctl.stopping, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctl.stopping, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gActiveRunPm, __ATOMIC_ACQUIRE) == &ctl) {
+        __atomic_store_n(&gActiveRunPm, nullptr, __ATOMIC_RELEASE);
+    }
     n1c_pm_set_runtime_wake(nullptr, nullptr);
     if (ctl.timer) {
         ctl.timer->cancelTimeout();
@@ -624,17 +715,17 @@ void runpm_stop(RuntimePmController &ctl) {
         ctl.workLoop->release();
         ctl.workLoop = nullptr;
     }
-    if (ctl.lock) {
-        IOLockLock(ctl.lock);
+    while (__atomic_load_n(&ctl.inFlight, __ATOMIC_SEQ_CST) != 0u) {
+        IOSleep(1);
+    }
+    IOLock *lk = __atomic_exchange_n(&ctl.lock, nullptr, __ATOMIC_ACQ_REL);
+    if (lk) {
+        IOLockLock(lk);
         if (ctl.suspended && !ctl.quarantined) {
             (void)runpm_wake_locked(ctl);
         }
-        IOLockUnlock(ctl.lock);
-        IOLockFree(ctl.lock);
-        ctl.lock = nullptr;
-    }
-    if (__atomic_load_n(&gActiveRunPm, __ATOMIC_ACQUIRE) == &ctl) {
-        __atomic_store_n(&gActiveRunPm, nullptr, __ATOMIC_RELEASE);
+        IOLockUnlock(lk);
+        IOLockFree(lk);
     }
 }
 

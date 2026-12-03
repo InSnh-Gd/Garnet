@@ -166,19 +166,37 @@ bool IOAccelGarnetNativeClient::openSession(IOService *provider, task_t task,
     fRoute     = route;
     fRole      = role;
     fRef       = ref;
-    fHelloDone = false;
-    fOpen      = true;
+    __atomic_store_n(&fHelloDone, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&fInFlight, 0u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&fOpen, 1u, __ATOMIC_SEQ_CST);
     return true;
 }
 
+bool IOAccelGarnetNativeClient::enterClientOp(amdgpu::N1cRef *outRef) const {
+    __atomic_fetch_add(&fInFlight, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&fOpen, __ATOMIC_SEQ_CST) == 0u) {
+        __atomic_fetch_sub(&fInFlight, 1u, __ATOMIC_ACQ_REL);
+        return false;
+    }
+    if (outRef) *outRef = fRef;
+    return true;
+}
+
+void IOAccelGarnetNativeClient::leaveClientOp() const {
+    __atomic_fetch_sub(&fInFlight, 1u, __ATOMIC_ACQ_REL);
+}
+
 void IOAccelGarnetNativeClient::closeSession(const char *how) {
-    if (!fOpen) return;
-    fOpen = false;
-    fHelloDone = false;
+    if (__atomic_exchange_n(&fOpen, 0u, __ATOMIC_SEQ_CST) == 0u) return;
+    __atomic_store_n(&fHelloDone, 0u, __ATOMIC_RELEASE);
+    const amdgpu::N1cRef ref = fRef;
     rdna4disp_on_ws_client_closed(fRole == kRoleWindowServer);
     IOUserClient *ownerUc = fDelegateClient ? fDelegateClient : this;
-    amdgpu::n1c_unmap_for_close(fRef, ownerUc);
-    amdgpu::n1c_close(fRef, how);
+    amdgpu::n1c_unmap_for_close(ref, ownerUc);
+    amdgpu::n1c_close(ref, how);
+    while (__atomic_load_n(&fInFlight, __ATOMIC_SEQ_CST) != 0u) {
+        IOSleep(1);
+    }
     fRef = amdgpu::N1cRef{};
 }
 
@@ -232,9 +250,12 @@ void IOAccelGarnetNativeClient::closeDelegated(bool releaseSelf) {
 
 bool IOAccelGarnetNativeClient::readGpuTime(uint64_t *lastSubmittedAbsTime,
                                             uint64_t *accumulatedGpuTimeNs) const {
-    if (!fOpen) return false;
+    amdgpu::N1cRef ref {};
+    if (!enterClientOp(&ref)) return false;
     uint64_t gpuNs = 0ull;
-    if (!amdgpu::n1c_read_session_gpu_time(fRef, &gpuNs)) return false;
+    const bool ok = amdgpu::n1c_read_session_gpu_time(ref, &gpuNs);
+    leaveClientOp();
+    if (!ok) return false;
     if (accumulatedGpuTimeNs) *accumulatedGpuTimeNs = gpuNs;
     if (lastSubmittedAbsTime) {
         uint64_t now = 0ull;
@@ -274,7 +295,13 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
                                                    IOExternalMethodArguments *args,
                                                    IOExternalMethodDispatch *, OSObject *, void *) {
     if (!args) return kIOReturnBadArgument;
-    if (!fOpen) return kIOReturnNotOpen;
+    amdgpu::N1cRef ref {};
+    if (!enterClientOp(&ref)) return kIOReturnNotOpen;
+    struct ClientOpGuard {
+        const IOAccelGarnetNativeClient *self;
+        ~ClientOpGuard() { self->leaveClientOp(); }
+    } opGuard { this };
+    (void)ref;
     if (args->structureInputDescriptor != nullptr || args->structureOutputDescriptor != nullptr) {
         return kIOReturnBadArgument;
     }
@@ -324,7 +351,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         amdgpu::n1c_note_app_sel_alias(rawSelector);
     }
 
-    if (sel != RDNA4N_SEL_HELLO && !fHelloDone) {
+    if (sel != RDNA4N_SEL_HELLO && __atomic_load_n(&fHelloDone, __ATOMIC_ACQUIRE) == 0u) {
         return kIOReturnNotReady;
     }
 
@@ -333,7 +360,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         const IOReturn rc = amdgpu::n1c_hello(
             fRef, args->scalarInput[0], args->scalarInput[1], args->scalarOutput);
         if (rc == kIOReturnSuccess) {
-            fHelloDone = true;
+            __atomic_store_n(&fHelloDone, 1u, __ATOMIC_RELEASE);
         }
         return rc;
     }
@@ -562,6 +589,13 @@ IOReturn IOAccelGarnetNativeClient::clientMemoryForType(UInt32 type, IOOptionBit
                                                         IOMemoryDescriptor **memory) {
     if (!memory) return kIOReturnBadArgument;
     *memory = nullptr;
-    if (!fOpen || !fHelloDone) return kIOReturnNotReady;
-    return amdgpu::n1c_memory_for_handle(fRef, type, options, memory);
+    amdgpu::N1cRef ref {};
+    if (!enterClientOp(&ref)) return kIOReturnNotReady;
+    if (__atomic_load_n(&fHelloDone, __ATOMIC_ACQUIRE) == 0u) {
+        leaveClientOp();
+        return kIOReturnNotReady;
+    }
+    const IOReturn rc = amdgpu::n1c_memory_for_handle(ref, type, options, memory);
+    leaveClientOp();
+    return rc;
 }

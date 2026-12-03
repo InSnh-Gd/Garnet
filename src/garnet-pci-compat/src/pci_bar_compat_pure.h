@@ -331,6 +331,114 @@ inline bool decode_e8_call_hdr_off(const uint8_t *entry, size_t callOff,
     return true;
 }
 
+// Decodes a 64-bit REX.W memory operand `[baseReg + disp32]` (mov load/store or cmp imm8)
+// at `pos`, returning `baseReg` (0..15) and `disp32` when valid.
+inline bool decode_qword_disp32_memop(const uint8_t *buf, size_t len, size_t pos,
+                                      uint8_t &baseRegOut, uint32_t &dispOut) {
+    if (!buf || pos + 7u > len) return false;
+    const uint8_t rex = buf[pos];
+    if ((rex & 0xF8u) != 0x48u) return false; // REX.W=1
+    const uint8_t op = buf[pos + 1u];
+    if (op != 0x8Bu && op != 0x89u && op != 0x83u) return false;
+    const uint8_t modrm = buf[pos + 2u];
+    if ((modrm & 0xC0u) != 0x80u) return false; // mod == 2 (disp32)
+    if (op == 0x83u && ((modrm >> 3) & 7u) != 7u) return false; // cmp qword [reg+disp32], imm8
+    const uint8_t rm = modrm & 7u;
+    uint8_t baseLow = rm;
+    size_t dispPos = pos + 3u;
+    if (rm == 4u) {
+        if (pos + 8u > len) return false;
+        const uint8_t sib = buf[pos + 3u];
+        if (((sib >> 3) & 7u) != 4u || (rex & 0x02u) != 0u) return false; // no index reg
+        baseLow = sib & 7u;
+        dispPos = pos + 4u;
+    }
+    const size_t minEnd = dispPos + 4u + (op == 0x83u ? 1u : 0u);
+    if (minEnd > len) return false;
+    baseRegOut = static_cast<uint8_t>(((rex & 1u) << 3) | baseLow);
+    dispOut = read_unaligned<uint32_t>(buf + dispPos);
+    return true;
+}
+
+// Structural anchor verifying IOPCIFamily __TEXT,__text contains a paired 64-bit memory
+// access to `[base + 0x98]` (kOffEntryBridgeMemRange / kOffConfiguratorRoot) and
+// `[base + 0xA0]` (kOffEntryBridgePfmRange) using the same base register within 64 bytes.
+inline bool has_paired_bridge_range_anchors(const uint8_t *textBuf, size_t textLen) {
+    if (!textBuf || textLen < 14u) return false;
+    constexpr size_t kPairWindow = 64u;
+    for (size_t i = 0; i + 7u <= textLen; ++i) {
+        uint8_t regA = 0u;
+        uint32_t dispA = 0u;
+        if (!decode_qword_disp32_memop(textBuf, textLen, i, regA, dispA)) continue;
+        if (dispA != kOffEntryBridgeMemRange && dispA != kOffEntryBridgePfmRange) continue;
+        const uint32_t wantDisp = (dispA == kOffEntryBridgeMemRange)
+                                      ? static_cast<uint32_t>(kOffEntryBridgePfmRange)
+                                      : static_cast<uint32_t>(kOffEntryBridgeMemRange);
+        const size_t end = (i + kPairWindow < textLen) ? (i + kPairWindow) : textLen;
+        for (size_t j = i + 7u; j + 7u <= end; ++j) {
+            uint8_t regB = 0u;
+            uint32_t dispB = 0u;
+            if (decode_qword_disp32_memop(textBuf, textLen, j, regB, dispB) &&
+                regB == regA && dispB == wantDisp) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Structural anchor verifying IOPCIFamily __TEXT,__text contains a byte-width memory
+// operand referencing `[reg + 0x14D]` (kOffEntryIsHostBridge).
+inline bool has_host_bridge_flag_anchor(const uint8_t *textBuf, size_t textLen) {
+    if (!textBuf || textLen < 6u) return false;
+    for (size_t i = 0; i + 6u <= textLen; ++i) {
+        size_t p = i;
+        uint8_t rex = 0u;
+        if ((textBuf[p] & 0xF8u) == 0x40u) { // optional REX with W=0
+            rex = textBuf[p++];
+            if (p + 6u > textLen) continue;
+        }
+        const uint8_t op = textBuf[p];
+        size_t modPos = p + 1u;
+        size_t extraImm = 0u;
+        bool needRegField = false;
+        uint8_t wantRegField = 0u;
+
+        if (op == 0x80u) { // cmp byte [reg+disp32], imm8
+            needRegField = true;
+            wantRegField = 7u;
+            extraImm = 1u;
+        } else if (op == 0xF6u || op == 0xC6u) { // test/mov byte [reg+disp32], imm8
+            needRegField = true;
+            wantRegField = 0u;
+            extraImm = 1u;
+        } else if (op == 0x8Au || op == 0x88u) { // mov r8, [reg+disp32] / mov [reg+disp32], r8
+            extraImm = 0u;
+        } else if (op == 0x0Fu && p + 2u < textLen && textBuf[p + 1u] == 0xB6u) { // movzx
+            modPos = p + 2u;
+        } else {
+            continue;
+        }
+
+        if (modPos >= textLen) continue;
+        const uint8_t modrm = textBuf[modPos];
+        if ((modrm & 0xC0u) != 0x80u) continue; // mod == 2 (disp32)
+        if (needRegField && ((modrm >> 3) & 7u) != wantRegField) continue;
+        size_t dispPos = modPos + 1u;
+        if ((modrm & 7u) == 4u) {
+            if (dispPos >= textLen) continue;
+            const uint8_t sib = textBuf[dispPos];
+            if (((sib >> 3) & 7u) != 4u || (rex & 0x02u) != 0u) continue;
+            ++dispPos;
+        }
+        if (dispPos + 4u + extraImm > textLen) continue;
+        if (read_unaligned<uint32_t>(textBuf + dispPos) == kOffEntryIsHostBridge) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Validates a candidate IOPCIFamily mach_header_64 and resolves all hook targets.
 // `maxBytes` may be SIZE_MAX when scanning mapped kernel __TEXT after header bounds pass.
 inline CompatStatus verify_iopcifamily_target(const void *mhPtr, size_t maxBytes,
@@ -517,7 +625,8 @@ inline CompatStatus verify_iopcifamily_target(const void *mhPtr, size_t maxBytes
         out.matchMode = MatchMode::kExactUuid;
     } else {
         // Structural cross-26.x path: lock struct displacements & call-site instructions
-        // inside probeBaseAddressRegister and validate 5 distinct __text helper functions.
+        // inside probeBaseAddressRegister, verify bridge-walk offsets (0x98/0xA0/0x14D)
+        // in __TEXT,__text, and validate 5 distinct __text helper functions.
         const bool structOk =
             mem_eq(entryPtr + 0x1Du, kCallCtxRead16, sizeof(kCallCtxRead16)) &&
             mem_eq(entryPtr + 0x3Eu, kCallCtxWrite16, sizeof(kCallCtxWrite16)) &&
@@ -526,7 +635,9 @@ inline CompatStatus verify_iopcifamily_target(const void *mhPtr, size_t maxBytes
             mem_eq(entryPtr + 0x134u, kCallCtxWrite32, sizeof(kCallCtxWrite32)) &&
             mem_eq(entryPtr + 0x197u, kAnchorBusNum32, sizeof(kAnchorBusNum32)) &&
             mem_eq(entryPtr + 0x3CEu, kAnchorRangesRangeInitCtx, sizeof(kAnchorRangesRangeInitCtx)) &&
-            mem_eq(entryPtr + 0x3F6u, kAnchorFinalizeRange, sizeof(kAnchorFinalizeRange));
+            mem_eq(entryPtr + 0x3F6u, kAnchorFinalizeRange, sizeof(kAnchorFinalizeRange)) &&
+            has_paired_bridge_range_anchors(textBuf, textLen) &&
+            has_host_bridge_flag_anchor(textBuf, textLen);
         if (!structOk) {
             out.status = CompatStatus::kStructLayoutMismatch;
             return out.status;

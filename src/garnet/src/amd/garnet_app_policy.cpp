@@ -14,6 +14,7 @@ namespace {
 uint32_t gAppsLatch           { rdna4latch::kLatchUnset };
 uint32_t gAllowStrictLatch    { rdna4latch::kLatchUnset };
 uint32_t gG5Latch             { rdna4latch::kLatchUnset };
+uint64_t gAppVisCapBootBytes  { 0ull };
 bool     gAllowSeeded         { false };
 
 uint64_t                    gAllowList[rdna4native::g4::kMaxEntries]     {};
@@ -130,7 +131,24 @@ uint64_t app_vram_cap_bytes() {
 uint64_t app_vis_cap_bytes() {
     if (!gCtx) return 0ull;
     const uint64_t vis = gCtx->gmc.visible_vram_size;
-    return (vis * 3ull) / 4ull; // Leave 25% visible VRAM headroom for WindowServer
+    const bool fullBar = !gCtx->gmc.vram_alloc_hi.is_inited() &&
+                         gCtx->gmc.visible_vram_size >= gCtx->gmc.real_vram_size;
+    if (fullBar) {
+        return (vis * 3ull) / 4ull; // Full-BAR: leave 25% VRAM headroom for WindowServer & PTs
+    }
+    // Small-BAR (e.g. 256 MiB BAR0): cap non-WS visible VRAM via g4::appvis_cap_bytes()
+    // (default 64 MiB) and <= vram_alloc.size() / 2 so apps cannot starve WindowServer or PTs.
+    uint64_t bootCap = __atomic_load_n(&gAppVisCapBootBytes, __ATOMIC_ACQUIRE);
+    if (bootCap == 0ull) {
+        uint32_t argMiB = 0u;
+        const bool present = PE_parse_boot_argn("garnet-appvis-mb", &argMiB, sizeof(argMiB));
+        bootCap = rdna4native::g4::appvis_cap_bytes(present, argMiB);
+        __atomic_store_n(&gAppVisCapBootBytes, bootCap, __ATOMIC_RELEASE);
+    }
+    const uint64_t halfPool = gCtx->gmc.vram_alloc.is_inited()
+                                  ? (gCtx->gmc.vram_alloc.size() / 2ull)
+                                  : (vis / 2ull);
+    return (bootCap < halfPool) ? bootCap : halfPool;
 }
 
 bool app_budget_take(Session *s, uint64_t bytes, bool vis) {

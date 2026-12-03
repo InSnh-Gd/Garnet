@@ -154,6 +154,11 @@ void IosurfaceShadowManager::shutdown(const DeviceContext &dev, GMCContext &gmc)
     if (!inited_) return;
     (void)s3Quiesce(dev, gmc, 200000u);
 
+    // Drain any remaining active operations unconditionally before freeing lock_.
+    while (__atomic_load_n(&inFlight_, __ATOMIC_SEQ_CST) != 0u) {
+        IOSleep(1);
+    }
+
     lock_acquire(lock_, &lockHeldDiag_);
     inited_ = false;
     lock_release(lock_, &lockHeldDiag_);
@@ -454,6 +459,12 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
         return pure_rc_to_kr(vrc);
     }
 
+    if (!enterActiveOp()) {
+        const kern_return_t kr = table_.quarantined ? kShadowKrAborted : kIOReturnNotReady;
+        out->status = kr_to_pure_rc(kr);
+        return kr;
+    }
+
     // Hard-enforce WindowServer-only consumer role before touching table or locks.
     const bool canConsumeWs = garnet_shadow_can_consume_ws(caller.route, caller.is_ws_or_admin);
     if (in.flags == GARNET_SHADOW_F_CONSUMER_WS && !canConsumeWs) {
@@ -461,13 +472,8 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
         table_.total_refusals_perm++;
         lock_release(lock_, &lockHeldDiag_);
         out->status = GARNET_SHADOW_ERR_NOT_PERM;
+        leaveActiveOp();
         return kShadowKrNotPermitted;
-    }
-
-    if (!enterActiveOp()) {
-        const kern_return_t kr = table_.quarantined ? kShadowKrAborted : kIOReturnNotReady;
-        out->status = kr_to_pure_rc(kr);
-        return kr;
     }
 
     // Zero-trust page ownership proof runs OUTSIDE lock_ before producer admission.
@@ -847,7 +853,7 @@ bool IosurfaceShadowManager::pinBoForVm(uint64_t sessionToken, uint32_t boHandle
         !outVramGpuVa || !outBoSize || !outReadOnly) {
         return false;
     }
-    if (__atomic_load_n(&quiescing_, __ATOMIC_ACQUIRE) != 0u) return false;
+    if (!enterActiveOp()) return false;
 
     bool found = false;
     lock_acquire(lock_, &lockHeldDiag_);
@@ -879,11 +885,13 @@ bool IosurfaceShadowManager::pinBoForVm(uint64_t sessionToken, uint32_t boHandle
         }
     }
     lock_release(lock_, &lockHeldDiag_);
+    leaveActiveOp();
     return found;
 }
 
 void IosurfaceShadowManager::bumpVmPin(uint32_t boHandle) {
     if (!inited_ || !lock_ || boHandle < kShadowHandleBase) return;
+    if (!enterActiveOp()) return;
     lock_acquire(lock_, &lockHeldDiag_);
     for (uint32_t i = 0u; i < GARNET_SHADOW_MAX_GLOBAL; ++i) {
         const GarnetShadowEntry &e = table_.entries[i];
@@ -891,6 +899,7 @@ void IosurfaceShadowManager::bumpVmPin(uint32_t boHandle) {
         if (e.producer_bo_handle == boHandle || e.consumer_bo_handle == boHandle) {
             if (rt_[i].gpu_vm_pins < UINT32_MAX) rt_[i].gpu_vm_pins++;
             lock_release(lock_, &lockHeldDiag_);
+            leaveActiveOp();
             return;
         }
     }
@@ -903,10 +912,12 @@ void IosurfaceShadowManager::bumpVmPin(uint32_t boHandle) {
         }
     }
     lock_release(lock_, &lockHeldDiag_);
+    leaveActiveOp();
 }
 
 void IosurfaceShadowManager::unpinBoForVm(GMCContext &gmc, uint32_t boHandle, uint32_t count) {
     if (!inited_ || !lock_ || boHandle < kShadowHandleBase || count == 0u) return;
+    if (!enterActiveOp()) return;
 
     DetachedBacking db{};
     lock_acquire(lock_, &lockHeldDiag_);
@@ -946,6 +957,7 @@ void IosurfaceShadowManager::unpinBoForVm(GMCContext &gmc, uint32_t boHandle, ui
     if (db.valid) {
         drainAndFreeDetached(gmc, &db, 1u);
     }
+    leaveActiveOp();
 }
 
 void IosurfaceShadowManager::releaseSession(GMCContext &gmc, uint64_t sessionToken, bool forceLeak) {

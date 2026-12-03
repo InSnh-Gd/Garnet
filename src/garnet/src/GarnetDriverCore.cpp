@@ -30,6 +30,7 @@
 #include "webkit_mmap_hook.hpp"
 #include "amd/amdgpu_gmc.h"
 #include "amd/amdgpu_log.h"
+#include "amd/amdgpu_sysmem.h"
 #include "amd/garnet_boot_seq_pure.h"
 #include "amd/garnet_submit_internal.hpp"
 #include "amd/garnet_telemetry.hpp"
@@ -237,6 +238,8 @@ uint32_t rdna4_vram_apple_dest_check(uint64_t off, uint64_t len) {
 static bool gSdmaDccDefaultDone { false };
 static bool gSdmaDccCaptured { false };
 static uint32_t gSdmaDccRestore { 0u };
+static bool gSdma1DccCaptured { false };
+static uint32_t gSdma1DccRestore { 0u };
 
 void rdna4_sdmadcc_default(void) {
     if (gSdmaDccDefaultDone) {
@@ -260,7 +263,8 @@ void rdna4_sdmadcc_default(void) {
         RDNA4LOG("sdmadcc: DEFAULT SKIPPED - GC BASE_IDX 0 did not resolve");
         return;
     }
-    const uint32_t reg0 = dev.ip.getBase(amdgpu::IPBlock::GC, 0) + RDNA4_SDMA0_DCC_CNTL_OFF;
+    const uint32_t gcBase0 = dev.ip.getBase(amdgpu::IPBlock::GC, 0);
+    const uint32_t reg0 = gcBase0 + RDNA4_SDMA0_DCC_CNTL_OFF;
     const uint32_t before = rdna4_reg_read32(reg0);
     if (before != 0xFFFFFFFFu) {
         if (!gSdmaDccCaptured) {
@@ -271,6 +275,19 @@ void rdna4_sdmadcc_default(void) {
         d->mmioWrite32(reg0, target);
         gSdmaDccDefaultDone = true;
         (void)rdna4_reg_read32(reg0);
+    }
+    if (dev.ip.isResolved(amdgpu::IPBlock::SDMA1)) {
+        const uint32_t reg1 = gcBase0 + RDNA4_SDMA1_DCC_CNTL_OFF;
+        const uint32_t before1 = rdna4_reg_read32(reg1);
+        if (before1 != 0xFFFFFFFFu) {
+            if (!gSdma1DccCaptured) {
+                gSdma1DccRestore = before1;
+                gSdma1DccCaptured = true;
+            }
+            const uint32_t target1 = rdna4_sdma_dcc_cleared(before1);
+            d->mmioWrite32(reg1, target1);
+            (void)rdna4_reg_read32(reg1);
+        }
     }
 }
 
@@ -297,7 +314,23 @@ bool GarnetDriver::start(IOService *provider) {
         return false;
     }
     pciVendor = 0x1002u;
+
+    // Single-GPU atomic admission: decline a 2nd RDNA4 GPU cleanly before touching
+    // hardware registers, NVRAM watchdog, or any global driver/ASIC singletons.
+    {
+        bool claimed = false;
+        IOLockLock(gDriverSingletonLock);
+        claimed = OSCompareAndSwapPtr(nullptr, this, &gActiveDriver);
+        IOLockUnlock(gDriverSingletonLock);
+        if (!claimed) {
+            RDNA4LOG("start: declining secondary RDNA4 GPU 1002:%04x rev 0x%02x (primary GPU active)",
+                     pciDeviceId, pciRevId);
+            return false;
+        }
+    }
+
     amdgpu::asic_select(asicInfo);
+    amdgpu::sysmem_ramtop_init();
 
     // Arm the NVRAM boot-failure watchdog once per boot before touching GPU MMIO/BARs.
     {
@@ -309,6 +342,7 @@ bool GarnetDriver::start(IOService *provider) {
             const WatchdogDecisionResult wd = garnet_watchdog_decide(true, wdBypass, read_watchdog_nvram_count());
             if (wd.decision == kWatchdogPark) {
                 RDNA4LOG("start: parked by boot watchdog before hardware bring-up");
+                clear_active_driver(this);
                 return false;
             }
             if (wd.decision == kWatchdogArm) {
@@ -324,6 +358,7 @@ bool GarnetDriver::start(IOService *provider) {
     displayPeerLock = IOLockAlloc();
     pmLock          = IOLockAlloc();
     if (!displayPeerLock || !pmLock) {
+        clear_active_driver(this);
         return false;
     }
 
@@ -352,12 +387,6 @@ bool GarnetDriver::start(IOService *provider) {
     // Hold WindowServer busy until boot sequencer finishes or caps at 15 s.
     garnet_boot_hold(this);
     publishDisplayPeer(rdna4peer::kStateStarting);
-
-    {
-        IOLockLock(gDriverSingletonLock);
-        gActiveDriver = this;
-        IOLockUnlock(gDriverSingletonLock);
-    }
 
     if (!mapBars()) {
         RDNA4LOG("start: BAR mapping failed");
@@ -444,6 +473,9 @@ void GarnetDriver::stop(IOService *provider) {
     amdgpu::telemetry_v2_teardown();
     teardownPowerManagement();
 
+    // Disarm and drain MSI interrupts BEFORE tearing down n1c, VCN5, or DCN handlers.
+    teardownInterrupts();
+
     garnet_accel_link::shutdown(this);
     amdgpu::n1c_sdma_user_shutdown(bringup);
     amdgpu::n1c_shutdown();
@@ -460,7 +492,6 @@ void GarnetDriver::stop(IOService *provider) {
     garnet_latebind::on_driver_stop();
     garnet_webkit::uninstall();
 
-    teardownInterrupts();
     (void)amdgpu::bringup_teardown(bringup);
     restorePcieAtomicReq();
     unmapBars();

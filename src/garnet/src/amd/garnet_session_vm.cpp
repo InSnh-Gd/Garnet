@@ -6,6 +6,7 @@
 // TLB invalidation, info/video/timestamp/reg queries, and S3/RunPM context hooks.
 
 #include "garnet_submit_internal.hpp"
+#include <libkern/OSAtomic.h>
 #include "../webkit_mmap_hook.hpp"
 #include "amdgpu_asic.h"
 #include "garnet_vcn_control_pure.h"
@@ -80,7 +81,8 @@ uint64_t gHostDramTop   { 0ull };
 garnets3::SuspendBarrier gPmBarrier {};
 N1cPmWakeFn              gPmWakeFn  { nullptr };
 void                    *gPmWakeCtx { nullptr };
-S3EvictChunk             gS3Evict[kMaxS3EvictChunks] {};
+S3EvictChunk            *gS3Evict      { nullptr };
+uint32_t                 gS3EvictCap   { 0u };
 uint32_t                 gS3EvictCount { 0u };
 uint64_t                 gS3EvictBytes { 0ull };
 
@@ -209,27 +211,40 @@ void session_free_tables(Session *s) {
 
 } // namespace
 
+static bool ensure_n1c_lock_once(IOLock **slot) {
+    if (__atomic_load_n(slot, __ATOMIC_ACQUIRE) != nullptr) return true;
+    IOLock *l = IOLockAlloc();
+    if (!l) return false;
+    if (!OSCompareAndSwapPtr(nullptr, l, slot)) {
+        IOLockFree(l);
+    }
+    return __atomic_load_n(slot, __ATOMIC_ACQUIRE) != nullptr;
+}
+
 // ---- Lock bootstrap --------------------------------------------------------
-void n1c_ensure_locks() {
-    if (__atomic_load_n(&gLocksReady, __ATOMIC_ACQUIRE) != 0u) return;
-    if (!gSessionTableLock) gSessionTableLock = IOLockAlloc();
-    if (!gVramPoolLock)     gVramPoolLock     = IOLockAlloc();
-    if (!gVmidLock)         gVmidLock         = IOLockAlloc();
-    if (!gRingLock)         gRingLock         = IOLockAlloc();
-    if (!gKcqRingLock)      gKcqRingLock      = IOLockAlloc();
-    if (!gSdmaLock)         gSdmaLock         = IOLockAlloc();
-    if (!gClearPtLock)      gClearPtLock      = IOLockAlloc();
-    if (!gHangLock)         gHangLock         = IOLockAlloc();
-    if (!gTlbLock)          gTlbLock          = IOLockAlloc();
-    if (!gWaitLock)         gWaitLock         = IOLockAlloc();
-    if (!gSess.lock)        gSess.lock        = IOLockAlloc();
-    gSlot[0] = &gSess;
+bool n1c_ensure_locks() {
+    if (__atomic_load_n(&gLocksReady, __ATOMIC_ACQUIRE) != 0u) return true;
+    const bool ok =
+        ensure_n1c_lock_once(&gSessionTableLock) &&
+        ensure_n1c_lock_once(&gVramPoolLock) &&
+        ensure_n1c_lock_once(&gVmidLock) &&
+        ensure_n1c_lock_once(&gRingLock) &&
+        ensure_n1c_lock_once(&gKcqRingLock) &&
+        ensure_n1c_lock_once(&gSdmaLock) &&
+        ensure_n1c_lock_once(&gClearPtLock) &&
+        ensure_n1c_lock_once(&gHangLock) &&
+        ensure_n1c_lock_once(&gTlbLock) &&
+        ensure_n1c_lock_once(&gWaitLock) &&
+        ensure_n1c_lock_once(&gSess.lock);
+    if (!ok) return false;
+    __atomic_store_n(&gSlot[0], &gSess, __ATOMIC_RELEASE);
     __atomic_store_n(&gLocksReady, 1u, __ATOMIC_RELEASE);
+    return true;
 }
 
 // ---- Latches & host memory sizing ------------------------------------------
 void n1c_latch_pci_bars(const uint64_t *bases, const uint64_t *sizes, uint32_t count) {
-    n1c_ensure_locks();
+    if (!n1c_ensure_locks()) return;
     ScopedLock lk(gSessionTableLock);
     gPciBarCount = 0u;
     if (!bases || !sizes) return;
@@ -573,7 +588,12 @@ IOReturn session_flush_if_bound(Session *s) {
     uint32_t vmid = 0u;
     {
         ScopedLock vl(gVmidLock);
-        vmid = s->boundVmid;
+        const uint32_t bv = s->boundVmid;
+        if (bv != 0u &&
+            (s->ws ? (bv == kNativeVmid)
+                   : (gVmidPool.ownerOf(bv) == reinterpret_cast<uintptr_t>(s)))) {
+            vmid = bv;
+        }
     }
     if (vmid == 0u) return kIOReturnSuccess;
     const IOReturn rc = flush_vmid(vmid);
@@ -595,7 +615,7 @@ IOReturn vmid_bind_for_submit(Session *s, uint32_t *outVmid) {
             if (rc != kIOReturnSuccess) return rc;
             const IOReturn fl = flush_vmid(kNativeVmid);
             if (fl != kIOReturnSuccess) return fl;
-            s->boundVmid = kNativeVmid;
+            __atomic_store_n(&s->boundVmid, kNativeVmid, __ATOMIC_RELEASE);
         }
         *outVmid = kNativeVmid;
         return kIOReturnSuccess;
@@ -608,7 +628,7 @@ IOReturn vmid_bind_for_submit(Session *s, uint32_t *outVmid) {
     if (grant.rebind || s->boundVmid != grant.vmid) {
         const IOReturn rc = ctx_prepare_vmid(grant.vmid, s->rootPa);
         if (rc != kIOReturnSuccess) return rc;
-        s->boundVmid = grant.vmid;
+        __atomic_store_n(&s->boundVmid, grant.vmid, __ATOMIC_RELEASE);
     }
     if (grant.rebind || grant.flush) {
         const IOReturn fl = flush_vmid(grant.vmid);
@@ -618,8 +638,17 @@ IOReturn vmid_bind_for_submit(Session *s, uint32_t *outVmid) {
         }
         (void)gVmidPool.flushComplete(reinterpret_cast<uintptr_t>(s), grant.vmid, grant.flushSeq);
     }
+    // Pin VMID under gVmidLock against cross-session steal until caller completes
+    // ring/SDMA submit (noteSubmit) or aborts and calls vmid_end_submit().
+    gVmidPool.beginSubmit(grant.vmid);
     *outVmid = grant.vmid;
     return kIOReturnSuccess;
+}
+
+void vmid_end_submit(Session *s, uint32_t vmid) {
+    if (!s || s->ws || vmid == 0u) return;
+    ScopedLock vl(gVmidLock);
+    gVmidPool.endSubmit(vmid);
 }
 
 void pt_release_session_blocks(Session *s, bool leak) {
@@ -644,7 +673,7 @@ void pt_release_session_blocks(Session *s, bool leak) {
 IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
     if (!out) return kIOReturnBadArgument;
     *out = N1cRef{};
-    n1c_ensure_locks();
+    if (!n1c_ensure_locks()) return kIOReturnNoMemory;
 
     ScopedPmAccess pm;
     if (!pm.entered) return pm.status;
@@ -692,7 +721,7 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
                         ns->lock = IOLockAlloc();
                         if (!ns->lock) { IOFree(ns, sizeof(Session)); return kIOReturnNoMemory; }
                         ns->pagesInBlk = 4u;
-                        gSlot[i] = ns;
+                        __atomic_store_n(&gSlot[i], ns, __ATOMIC_RELEASE);
                     }
                     if (!gSlot[i]->open) {
                         chosen = gSlot[i];
@@ -710,7 +739,7 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
         // Reserve slot immediately under gSessionTableLock so no race claims it.
         chosen->open = true;
         chosen->slot = chosenSlot;
-        chosen->id   = newId;
+        __atomic_store_n(&chosen->id, newId, __ATOMIC_RELEASE);
         chosen->ws   = ws;
         if (ws) {
             __atomic_store_n(&gWsSlot, chosenSlot, __ATOMIC_RELEASE);
@@ -722,8 +751,8 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
     IOLockLock(chosen->lock);
     chosen->ownerPid   = proc_selfpid();
     chosen->isApp      = false;
-    chosen->poisoned   = false;
-    chosen->guilty     = false;
+    __atomic_store_n(&chosen->poisoned, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&chosen->guilty, false, __ATOMIC_RELEASE);
     chosen->hasScanout = false;
     chosen->appKey     = 0ull;
     chosen->nblk       = 0u;
@@ -759,13 +788,18 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
                                                      static_cast<uint64_t>(RDNA4N_FENCE_SLOTS) * kPage)
                             : 0ull;
 
-    if (!session_alloc_tables(chosen)) {
-        chosen->open = false;
-        chosen->id = 0u;
+    auto abortOpenLocked = [&]() {
+        __atomic_store_n(&chosen->id, 0u, __ATOMIC_RELEASE);
         IOLockUnlock(chosen->lock);
         ScopedLock tbl(gSessionTableLock);
+        chosen->ws   = false;
+        chosen->open = false;
         if (ws && gWsSlot == chosenSlot) __atomic_store_n(&gWsSlot, kMaxSessions, __ATOMIC_RELEASE);
         __atomic_fetch_sub(&gActiveSessions, 1u, __ATOMIC_ACQ_REL);
+    };
+
+    if (!session_alloc_tables(chosen)) {
+        abortOpenLocked();
         return kIOReturnNoMemory;
     }
 
@@ -776,12 +810,7 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
     }
     if (chosen->rootPa == 0ull) {
         session_free_tables(chosen);
-        chosen->open = false;
-        chosen->id = 0u;
-        IOLockUnlock(chosen->lock);
-        ScopedLock tbl(gSessionTableLock);
-        if (ws && gWsSlot == chosenSlot) __atomic_store_n(&gWsSlot, kMaxSessions, __ATOMIC_RELEASE);
-        __atomic_fetch_sub(&gActiveSessions, 1u, __ATOMIC_ACQ_REL);
+        abortOpenLocked();
         return kIOReturnNoMemory;
     }
 
@@ -791,12 +820,7 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
         if (brc != kIOReturnSuccess) {
             pt_release_session_blocks(chosen, false);
             session_free_tables(chosen);
-            chosen->open = false;
-            chosen->id = 0u;
-            IOLockUnlock(chosen->lock);
-            ScopedLock tbl(gSessionTableLock);
-            if (gWsSlot == chosenSlot) __atomic_store_n(&gWsSlot, kMaxSessions, __ATOMIC_RELEASE);
-            __atomic_fetch_sub(&gActiveSessions, 1u, __ATOMIC_ACQ_REL);
+            abortOpenLocked();
             return brc;
         }
     }
@@ -869,10 +893,14 @@ void n1c_close(const N1cRef &ref, const char *how) {
         (void)vcn5::release_user_vmid(*gCtx, reinterpret_cast<uintptr_t>(s));
     }
 
-    // 4. Collect active Tier 2 shadow GPU-VM pins and clear PRT intervals before releasing tables.
+    // 4. Collect ALL active Tier 2 shadow GPU-VM pins (dynamic spill past 128 handles)
+    //    and clear PRT intervals under gVramPoolLock before releasing tables.
     struct CloseShadowPin { uint32_t handle; uint32_t count; };
-    CloseShadowPin closeShadowPins[128] {};
+    CloseShadowPin stackShadowPins[128] {};
+    CloseShadowPin *closeShadowPins = stackShadowPins;
+    uint32_t closeShadowPinCap = 128u;
     uint32_t closeShadowPinN = 0u;
+    bool closeShadowHeap = false;
     if (s->maps && s->vaOrder) {
         for (uint32_t i = 0u; i < s->vaCount; ++i) {
             const VaEnt &e = s->maps[s->vaOrder[i]];
@@ -885,18 +913,39 @@ void n1c_close(const N1cRef &ref, const char *how) {
                         break;
                     }
                 }
-                if (!merged && closeShadowPinN < 128u) {
-                    closeShadowPins[closeShadowPinN++] = CloseShadowPin{ e.handle, 1u };
+                if (!merged) {
+                    if (closeShadowPinN == closeShadowPinCap) {
+                        const uint32_t nextCap = closeShadowPinCap * 2u;
+                        auto *grown = static_cast<CloseShadowPin *>(
+                            IOMalloc(static_cast<size_t>(nextCap) * sizeof(CloseShadowPin)));
+                        if (grown) {
+                            memcpy(grown, closeShadowPins,
+                                   static_cast<size_t>(closeShadowPinN) * sizeof(CloseShadowPin));
+                            if (closeShadowHeap) {
+                                IOFree(closeShadowPins,
+                                       static_cast<size_t>(closeShadowPinCap) * sizeof(CloseShadowPin));
+                            }
+                            closeShadowPins = grown;
+                            closeShadowPinCap = nextCap;
+                            closeShadowHeap = true;
+                        }
+                    }
+                    if (closeShadowPinN < closeShadowPinCap) {
+                        closeShadowPins[closeShadowPinN++] = CloseShadowPin{ e.handle, 1u };
+                    }
                 }
             }
         }
     }
     if (s->maps && s->vaOrder && s->rootPa != 0ull) {
-        PtMem mem{ s };
-        for (uint32_t i = 0u; i < s->vaCount; ++i) {
-            const VaEnt &e = s->maps[s->vaOrder[i]];
-            if (va_ent_is_prt(e)) {
-                pt_unmap(s->rootPa, va_canonicalize(e.start), e.size >> kPageShift, mem);
+        {
+            ScopedLock vp(gVramPoolLock);
+            PtMem mem{ s };
+            for (uint32_t i = 0u; i < s->vaCount; ++i) {
+                const VaEnt &e = s->maps[s->vaOrder[i]];
+                if (va_ent_is_prt(e)) {
+                    pt_unmap(s->rootPa, va_canonicalize(e.start), e.size >> kPageShift, mem);
+                }
             }
         }
         (void)va_idx_remove_prt(s->maps, s->vaOrder, s->vaCount, s->vaFreeHint, s->vaHighWater);
@@ -904,11 +953,14 @@ void n1c_close(const N1cRef &ref, const char *how) {
     }
 
     // 5. Park/detach hardware VMID and flush TLB BEFORE releasing any BO or PT block.
-    uint32_t boundVmid = 0u;
+    //    Verify ownership under gVmidLock so a stolen VMID's active owner is never clobbered.
     {
         ScopedLock vl(gVmidLock);
-        boundVmid = s->boundVmid;
-        if (boundVmid != 0u && !mustLeak && gParkRootPa != 0ull) {
+        const uint32_t boundVmid = s->boundVmid;
+        const bool stillOwns = (boundVmid != 0u) &&
+            (wasWs ? (boundVmid == kNativeVmid)
+                   : (gVmidPool.ownerOf(boundVmid) == reinterpret_cast<uintptr_t>(s)));
+        if (stillOwns && !mustLeak && gParkRootPa != 0ull) {
             (void)program_root(boundVmid, gParkRootPa);
             if (flush_vmid(boundVmid) != kIOReturnSuccess) {
                 mustLeak = true;
@@ -917,10 +969,13 @@ void n1c_close(const N1cRef &ref, const char *how) {
                 uint32_t released = 0u;
                 (void)gVmidPool.forget(reinterpret_cast<uintptr_t>(s), false, released);
             }
-        } else if (boundVmid != 0u && !wasWs) {
+        } else if (stillOwns && !wasWs) {
             (void)gVmidPool.quarantine(reinterpret_cast<uintptr_t>(s), boundVmid);
+        } else if (!wasWs) {
+            uint32_t released = 0u;
+            (void)gVmidPool.forget(reinterpret_cast<uintptr_t>(s), false, released);
         }
-        s->boundVmid = 0u;
+        __atomic_store_n(&s->boundVmid, 0u, __ATOMIC_RELEASE);
     }
 
     // 6. Release buffer-op IB scratch VRAM if allocated.
@@ -944,9 +999,10 @@ void n1c_close(const N1cRef &ref, const char *how) {
     pt_release_session_blocks(s, mustLeak);
     session_free_tables(s);
 
-    s->open = false;
-    s->id   = 0u;
-    s->ws   = false;
+    // Invalidate s->id under s->lock (blocking session_acquire), then release the slot
+    // (s->open/s->ws/gWsSlot) ONLY under gSessionTableLock so concurrent n1c_open()
+    // cannot reuse the slot before teardown finishes.
+    __atomic_store_n(&s->id, 0u, __ATOMIC_RELEASE);
     s->ownerPid = 0;
     __atomic_store_n(&s->accumulatedGpuTimeNs, 0ull, __ATOMIC_RELEASE);
     __atomic_store_n(&s->lastSubmittedAbsTime, 0ull, __ATOMIC_RELEASE);
@@ -954,6 +1010,8 @@ void n1c_close(const N1cRef &ref, const char *how) {
 
     {
         ScopedLock tbl(gSessionTableLock);
+        s->ws   = false;
+        s->open = false;
         if (wasWs && gWsSlot == slot) __atomic_store_n(&gWsSlot, kMaxSessions, __ATOMIC_RELEASE);
         if (gActiveSessions > 0u) __atomic_fetch_sub(&gActiveSessions, 1u, __ATOMIC_ACQ_REL);
     }
@@ -968,6 +1026,9 @@ void n1c_close(const N1cRef &ref, const char *how) {
             }
         }
         gIosurfaceShadow.releaseSession(gCtx->gmc, sessTok, mustLeak);
+    }
+    if (closeShadowHeap) {
+        IOFree(closeShadowPins, static_cast<size_t>(closeShadowPinCap) * sizeof(CloseShadowPin));
     }
 
     if (mustLeak) {
@@ -1313,8 +1374,19 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
     const bool hugeOn = n1c_hugepage_on();
 
     struct ShadowUnpin { uint32_t handle; uint32_t count; };
-    ShadowUnpin shadowUnpins[128] {};
+    ShadowUnpin stackShadowUnpins[128] {};
+    ShadowUnpin *shadowUnpins = stackShadowUnpins;
+    uint32_t shadowUnpinCap = 128u;
     uint32_t shadowUnpinN = 0u;
+    bool shadowUnpinHeap = false;
+    auto freeShadowUnpins = [&]() {
+        if (shadowUnpinHeap) {
+            IOFree(shadowUnpins, static_cast<size_t>(shadowUnpinCap) * sizeof(ShadowUnpin));
+            shadowUnpins = stackShadowUnpins;
+            shadowUnpinCap = 128u;
+            shadowUnpinHeap = false;
+        }
+    };
     auto queueShadowUnpin = [&](uint32_t h, uint32_t cnt) {
         if (h < iosurf_shadow::kShadowHandleBase || cnt == 0u) return;
         for (uint32_t i = 0u; i < shadowUnpinN; ++i) {
@@ -1323,10 +1395,25 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
                 return;
             }
         }
-        if (shadowUnpinN < 128u) {
+        if (shadowUnpinN == shadowUnpinCap) {
+            const uint32_t nextCap = shadowUnpinCap * 2u;
+            auto *grown = static_cast<ShadowUnpin *>(
+                IOMalloc(static_cast<size_t>(nextCap) * sizeof(ShadowUnpin)));
+            if (grown) {
+                memcpy(grown, shadowUnpins, static_cast<size_t>(shadowUnpinN) * sizeof(ShadowUnpin));
+                if (shadowUnpinHeap) {
+                    IOFree(shadowUnpins, static_cast<size_t>(shadowUnpinCap) * sizeof(ShadowUnpin));
+                }
+                shadowUnpins = grown;
+                shadowUnpinCap = nextCap;
+                shadowUnpinHeap = true;
+            }
+        }
+        if (shadowUnpinN < shadowUnpinCap) {
             shadowUnpins[shadowUnpinN++] = ShadowUnpin{ h, cnt };
         }
     };
+    uint32_t tempLookupUnpinHandle = 0u;
 
     Bo *bp = nullptr;
     bool isShadowBo = false;
@@ -1562,9 +1649,9 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
         (void)va_idx_replace_apply(s->maps, kMaxMaps, s->vaOrder, s->vaCount, s->vaFreeHint, s->vaHighWater,
                                    ne, onDelta);
         // va_idx_replace_apply invoked onDelta(ne.handle, +1) for the inserted VaEnt;
-        // release the initial temporary lookup pin after unlock + TLB flush.
+        // always release the temporary lookup pin after unlock regardless of flush status.
         if (pinnedNewShadowHandle != 0u) {
-            queueShadowUnpin(pinnedNewShadowHandle, 1u);
+            tempLookupUnpinHandle = pinnedNewShadowHandle;
             pinnedNewShadowHandle = 0u;
         }
         session_sync_prt(s);
@@ -1576,11 +1663,15 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
         rc = session_flush_if_bound(s);
     }
     IOLockUnlock(s->lock);
+    if (tempLookupUnpinHandle != 0u && gCtx) {
+        gIosurfaceShadow.unpinBoForVm(gCtx->gmc, tempLookupUnpinHandle, 1u);
+    }
     if (rc == kIOReturnSuccess && gCtx) {
         for (uint32_t i = 0u; i < shadowUnpinN; ++i) {
             gIosurfaceShadow.unpinBoForVm(gCtx->gmc, shadowUnpins[i].handle, shadowUnpins[i].count);
         }
     }
+    freeShadowUnpins();
     return rc;
 }
 
@@ -1738,6 +1829,8 @@ IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
                             if ((mask & 1u) != 0u) gVmidPool.beginSubmit(vmid);
                             mask >>= 1u;
                         }
+                        // Balance the 1 transient submit pin acquired by vmid_bind_for_submit().
+                        gVmidPool.endSubmit(vmid);
                     }
                     s->sdmaDirectVmid = vmid;
                     gSdmaUserRings.rebindSessionVmid(sessTok, vmid);
@@ -1828,16 +1921,21 @@ void vram_pool_sync_cb(void *ctx) {
     telemetry_v2_sync_vram(static_cast<const BringupContext *>(ctx));
 }
 
+void sdma_flush_vmid0_cb(void *) {
+    (void)flush_vmid0();
+}
+
 } // namespace
 
 void n1c_sdma_user_init(BringupContext &ctx) {
     if (!ctx.dev || !ctx.sdma.instance[0].enabled) return;
-    n1c_ensure_locks();
+    if (!n1c_ensure_locks()) return;
     sdma_user::SdmaVramLockHooks vramHooks {};
-    vramHooks.lock      = &vram_pool_lock_cb;
-    vramHooks.unlock    = &vram_pool_unlock_cb;
-    vramHooks.on_change = &vram_pool_sync_cb;
-    vramHooks.ctx       = &ctx;
+    vramHooks.lock        = &vram_pool_lock_cb;
+    vramHooks.unlock      = &vram_pool_unlock_cb;
+    vramHooks.on_change   = &vram_pool_sync_cb;
+    vramHooks.flush_vmid0 = &sdma_flush_vmid0_cb;
+    vramHooks.ctx         = &ctx;
     gSdmaUserRings.setVramLockHooks(vramHooks);
     (void)gSdmaUserRings.init(*ctx.dev, ctx.sdma);
 }
@@ -1934,10 +2032,6 @@ IOReturn n1c_sdma_ring_alloc(const N1cRef &ref, const rdna4n_sdma_ring_alloc_in 
         return brc;
     }
     const bool isDirect = (in->flags == GARNET_SDMA_RING_F_DIRECT_USER);
-    if (isDirect && !s->ws) {
-        ScopedLock vl(gVmidLock);
-        gVmidPool.beginSubmit(vmid);
-    }
 
     static_assert(sizeof(rdna4n_sdma_ring_alloc_in) == sizeof(garnet_sdma_ring_alloc_in), "sdma alloc in size");
     static_assert(sizeof(rdna4n_sdma_ring_alloc_out) == sizeof(garnet_sdma_ring_alloc_out), "sdma alloc out size");
@@ -1948,13 +2042,15 @@ IOReturn n1c_sdma_ring_alloc(const N1cRef &ref, const rdna4n_sdma_ring_alloc_in 
     const kern_return_t kr = gSdmaUserRings.allocUserRing(*gCtx->dev, gCtx->gmc, tok, vmid, gin, &gout);
     if (kr == kIOReturnSuccess) {
         if (isDirect && gout.slot_index < 32u) {
+            // Keep the submit pin acquired by vmid_bind_for_submit() for the direct-user slot's lifetime.
             s->sdmaDirectSlotMask |= (1u << gout.slot_index);
             s->sdmaDirectVmid = vmid;
+        } else {
+            vmid_end_submit(s, vmid);
         }
         memcpy(out, &gout, sizeof(*out));
-    } else if (isDirect && !s->ws) {
-        ScopedLock vl(gVmidLock);
-        gVmidPool.endSubmit(vmid);
+    } else {
+        vmid_end_submit(s, vmid);
     }
     IOLockUnlock(s->lock);
     return kr;
@@ -2044,19 +2140,15 @@ IOReturn n1c_sdma_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes,
     if ((req.flags & GARNET_SDMA_SUBMIT_F_HAS_FENCE) != 0u) {
         const IOReturn frc = sdma_resolve_fence_locked(s, req.fence_handle, req.fence_offset, &userFenceAddr);
         if (frc != kIOReturnSuccess) {
+            vmid_end_submit(s, vmid);
             IOLockUnlock(s->lock);
             return frc;
         }
     }
     const uint64_t tok = make_session_token(ref);
 
-    // Pin VMID against concurrent steal while submitting to SDMA ext-queue, then hand off
-    // lifetime tracking to gVmidPool[kDomainSdma] under gVmidLock before releasing the pin.
-    if (!s->ws) {
-        ScopedLock vl(gVmidLock);
-        gVmidPool.beginSubmit(vmid);
-    }
-
+    // vmid_bind_for_submit() already pinned vmid under gVmidLock against concurrent steal;
+    // hand off lifetime tracking to gVmidPool[kDomainSdma] under gVmidLock before releasing the pin.
     smu_idle_dpm_note_activity();
 
     sdma_user::CrossQueueFenceMap fenceMap {};

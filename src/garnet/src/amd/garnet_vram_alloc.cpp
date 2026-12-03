@@ -61,7 +61,8 @@ IOReturn gtt_alloc_pages(uint64_t size, IOBufferMemoryDescriptor **outMd,
 
     const uint64_t dramTop = __atomic_load_n(&gHostDramTop, __ATOMIC_ACQUIRE);
     for (uint64_t i = 0ull; i < pages; ++i) {
-        if (dramTop != 0ull && rdna4_rt_refuse(paArr[i], dramTop) != RDNA4_RT_ACCEPT) {
+        if ((dramTop != 0ull && rdna4_rt_refuse(paArr[i], dramTop) != RDNA4_RT_ACCEPT) ||
+            !sysmem_ramtop_range_allowed(paArr[i], kPage)) {
             IOFree(paArr, static_cast<size_t>(pages) * sizeof(uint64_t));
             md->complete(kIODirectionInOut);
             md->release();
@@ -144,7 +145,8 @@ IOReturn s3_map_md_to_stage(BringupContext &ctx, IOBufferMemoryDescriptor *md,
 
     const uint64_t dramTop = __atomic_load_n(&gHostDramTop, __ATOMIC_ACQUIRE);
     for (uint32_t i = 0u; i < nPages; ++i) {
-        if (dramTop != 0ull && rdna4_rt_refuse(pageScratch[i], dramTop) != RDNA4_RT_ACCEPT) {
+        if ((dramTop != 0ull && rdna4_rt_refuse(pageScratch[i], dramTop) != RDNA4_RT_ACCEPT) ||
+            !sysmem_ramtop_range_allowed(pageScratch[i], kPage)) {
             return kIOReturnNotPermitted;
         }
     }
@@ -262,6 +264,7 @@ void bo_release_locked(Session *s, uint32_t handle, uint32_t mode, DetachedSysMe
     }
 
     if (b.budgeted) {
+        ScopedLock vp(gVramPoolLock);
         app_budget_drop(s, b.size, b.visCounted != 0u);
         b.budgeted = 0u;
     }
@@ -381,7 +384,7 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
             return arc;
         }
         if (!session_unchanged(savedId, s->id) || !s->open || n1c_hung()) {
-            DetachedSysMem d { gmd, nullptr, pages, pageCount, p.size, false };
+            DetachedSysMem d { gmd, nullptr, pages, pageCount, 0ull, false };
             IOLockUnlock(s->lock);
             detached_sys_release(d, kRelNormal);
             return kIOReturnAborted;
@@ -392,7 +395,7 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
                 ScopedLock vp(gVramPoolLock);
                 gSysHeldBytes = gSysHeldBytes >= p.size ? (gSysHeldBytes - p.size) : 0ull;
             }
-            DetachedSysMem d { gmd, nullptr, pages, pageCount, p.size, false };
+            DetachedSysMem d { gmd, nullptr, pages, pageCount, 0ull, false };
             IOLockUnlock(s->lock);
             detached_sys_release(d, kRelNormal);
             return kIOReturnNoResources;
@@ -448,8 +451,8 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
         telemetry_v2_sync_vram(gCtx);
     }
 
-    const uint32_t handle = session_alloc_bo_handle(s);
-    if (handle == 0u) {
+    // Fail fast if session BO handle table is already exhausted before zeroing VRAM.
+    if (s->boFreeTop == 0u) {
         ScopedLock vp(gVramPoolLock);
         if (allocatedHi) gCtx->gmc.vram_alloc_hi.free(a);
         else             gCtx->gmc.vram_alloc.free(a);
@@ -463,25 +466,14 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
     const BoZeroKind zk = bo_zero_kind(!allocatedHi, useDcc);
     const bool needZero = (in->domain_flags & RDNA4N_GEM_VRAM_CLEARED) != 0u || useDcc;
 
-    Bo &b = s->bo[handle];
-    b.kind       = allocatedHi ? kBoHi : kBoVis;
-    b.uc         = p.uc ? 1u : 0u;
-    b.dcc        = useDcc ? 1u : 0u;
-    b.size       = p.size;
-    b.mc         = mc;
-    b.flags      = in->domain_flags;
-    b.vram       = a;
-    b.visCounted = allocatedHi ? 0u : 1u;
-    b.budgeted   = isApp ? 1u : 0u;
-    if (allocatedHi) s->hiBytes += p.size;
-    else             s->visBytes += p.size;
-
+    // Zero newly allocated VRAM OUTSIDE all locks BEFORE publishing s->boUsed[handle] = 1
+    // so sibling threads in the same session can never observe stale cross-process VRAM
+    // or free/reuse the handle while zeroing is in flight.
     const uint32_t savedId = s->id;
     IOLockUnlock(s->lock);
 
-    // Zero newly allocated VRAM OUTSIDE all locks so concurrent sessions stay unblocked.
+    IOReturn zrc = kIOReturnSuccess;
     if (needZero && gCtx && gCtx->dev) {
-        IOReturn zrc = kIOReturnSuccess;
         if (zk == kBoZeroBar0) {
             const uint64_t off = mc - gCtx->gmc.vram_start;
             if (bar0_range_ok(*gCtx->dev, off, p.size)) {
@@ -495,15 +487,39 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
         } else {
             zrc = bo_zero_gfx_pt_unlocked(mc, p.size);
         }
-        if (zrc != kIOReturnSuccess) {
-            IOLockLock(s->lock);
-            if (session_unchanged(savedId, s->id) && s->open && s->boUsed[handle]) {
-                bo_release_locked(s, handle, kRelNormal, nullptr);
-            }
-            IOLockUnlock(s->lock);
-            return zrc;
-        }
     }
+
+    IOLockLock(s->lock);
+    const bool alive = session_unchanged(savedId, s->id) && s->open && !n1c_hung();
+    const uint32_t handle = (zrc == kIOReturnSuccess && alive) ? session_alloc_bo_handle(s) : 0u;
+    if (handle == 0u) {
+        {
+            ScopedLock vp(gVramPoolLock);
+            if (!n1c_hung() && gCtx) {
+                if (allocatedHi) gCtx->gmc.vram_alloc_hi.free(a);
+                else             gCtx->gmc.vram_alloc.free(a);
+                telemetry_v2_sync_vram(gCtx);
+            }
+            if (isApp) app_budget_drop(s, p.size, !allocatedHi);
+        }
+        IOLockUnlock(s->lock);
+        if (zrc != kIOReturnSuccess) return zrc;
+        return alive ? kIOReturnNoResources : kIOReturnAborted;
+    }
+
+    Bo &b = s->bo[handle];
+    b.kind       = allocatedHi ? kBoHi : kBoVis;
+    b.uc         = p.uc ? 1u : 0u;
+    b.dcc        = useDcc ? 1u : 0u;
+    b.size       = p.size;
+    b.mc         = mc;
+    b.flags      = in->domain_flags;
+    b.vram       = a;
+    b.visCounted = allocatedHi ? 0u : 1u;
+    b.budgeted   = isApp ? 1u : 0u;
+    if (allocatedHi) s->hiBytes += p.size;
+    else             s->visBytes += p.size;
+    IOLockUnlock(s->lock);
 
     const uint32_t placementBits =
         (allocatedHi ? RDNA4N_PLACED_HI_POOL
@@ -670,15 +686,14 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
             return kIOReturnNotPermitted;
         }
     }
-    if (dramTop != 0ull) {
-        for (uint64_t i = 0ull; i < chk.pages; ++i) {
-            if (rdna4_rt_refuse(pages[i], dramTop) != RDNA4_RT_ACCEPT) {
-                IOFree(pages, static_cast<size_t>(chk.pages) * sizeof(uint64_t));
-                hmd->complete(hostRo ? kIODirectionIn : kIODirectionInOut);
-                hmd->release();
-                rollbackPending();
-                return kIOReturnNotPermitted;
-            }
+    for (uint64_t i = 0ull; i < chk.pages; ++i) {
+        if ((dramTop != 0ull && rdna4_rt_refuse(pages[i], dramTop) != RDNA4_RT_ACCEPT) ||
+            !sysmem_ramtop_range_allowed(pages[i], kPage)) {
+            IOFree(pages, static_cast<size_t>(chk.pages) * sizeof(uint64_t));
+            hmd->complete(hostRo ? kIODirectionIn : kIODirectionInOut);
+            hmd->release();
+            rollbackPending();
+            return kIOReturnNotPermitted;
         }
     }
 
@@ -862,19 +877,26 @@ void n1c_vram_free_bytes_excl(BringupContext &ctx, uint64_t *visFree, uint64_t *
 
 // ---- S3 / BACO VRAM Eviction & Restore -------------------------------------
 void s3_evict_discard_locked() {
-    for (uint32_t i = 0u; i < gS3EvictCount; ++i) {
-        if (gS3Evict[i].md) {
-            gS3Evict[i].md->complete(kIODirectionInOut);
-            gS3Evict[i].md->release();
-            gS3Evict[i].md = nullptr;
+    if (gS3Evict) {
+        for (uint32_t i = 0u; i < gS3EvictCount; ++i) {
+            if (gS3Evict[i].md) {
+                gS3Evict[i].md->complete(kIODirectionInOut);
+                gS3Evict[i].md->release();
+                gS3Evict[i].md = nullptr;
+            }
         }
+        if (gS3EvictCap != 0u) {
+            IOFree(gS3Evict, static_cast<size_t>(gS3EvictCap) * sizeof(S3EvictChunk));
+        }
+        gS3Evict = nullptr;
+        gS3EvictCap = 0u;
     }
     gS3EvictCount = 0u;
     gS3EvictBytes = 0ull;
 }
 
 void n1c_s3_discard_evicted() {
-    n1c_ensure_locks();
+    if (!n1c_ensure_locks()) return;
     ScopedLock vp(gVramPoolLock);
     s3_evict_discard_locked();
 }
@@ -883,35 +905,138 @@ IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *ou
     if (outBytes) *outBytes = 0ull;
     if (outChunks) *outChunks = 0u;
     if (!ctx.dev) return kIOReturnNotReady;
-    n1c_ensure_locks();
+    if (!n1c_ensure_locks()) return kIOReturnNoMemory;
 
-    ScopedLock vp(gVramPoolLock);
-    s3_evict_discard_locked();
+    struct S3EvictRange {
+        uint64_t mc;
+        uint64_t size;
+        bool     hi;
+    };
+    S3EvictRange *ranges = nullptr;
+    uint32_t rangeCount = 0u;
+    uint32_t rangeCap = 0u;
+    auto freeRanges = [&]() {
+        if (ranges && rangeCap != 0u) {
+            IOFree(ranges, static_cast<size_t>(rangeCap) * sizeof(S3EvictRange));
+        }
+        ranges = nullptr;
+        rangeCount = 0u;
+        rangeCap = 0u;
+    };
+    auto pushRange = [&](uint64_t mc, uint64_t size, bool hi) -> bool {
+        if (size == 0ull) return true;
+        if (rangeCount == rangeCap) {
+            const uint32_t newCap = (rangeCap == 0u) ? 64u : (rangeCap * 2u);
+            if (newCap <= rangeCap) return false;
+            auto *grown = static_cast<S3EvictRange *>(
+                IOMalloc(static_cast<size_t>(newCap) * sizeof(S3EvictRange)));
+            if (!grown) return false;
+            if (ranges && rangeCount != 0u) {
+                memcpy(grown, ranges, static_cast<size_t>(rangeCount) * sizeof(S3EvictRange));
+            }
+            if (ranges && rangeCap != 0u) {
+                IOFree(ranges, static_cast<size_t>(rangeCap) * sizeof(S3EvictRange));
+            }
+            ranges = grown;
+            rangeCap = newCap;
+        }
+        ranges[rangeCount++] = S3EvictRange{ mc, size, hi };
+        return true;
+    };
 
-    // Tally live session VRAM BOs + PT reserve blocks + parked root + buffer-op IB pages.
-    uint64_t totalNeed = static_cast<uint64_t>(gPtN) * kArenaBlockBytes + gParkRootVram.size;
+    // Snapshot session slots under gSessionTableLock, then collect each session's live VRAM
+    // BO ranges under s->lock (Rank 1) before taking gVramPoolLock (Rank 2) so concurrent
+    // n1c_close() cannot free s->bo / s->boUsed mid-scan.
+    Session *slots[kMaxSessions] {};
+    {
+        ScopedLock tbl(gSessionTableLock);
+        for (uint32_t i = 0u; i < kMaxSessions; ++i) {
+            slots[i] = gSlot[i];
+        }
+    }
     for (uint32_t i = 0u; i < kMaxSessions; ++i) {
-        Session *s = gSlot[i];
-        if (!s || !s->open || !s->boUsed || !s->bo) continue;
-        totalNeed += s->bufIbVram.size;
+        Session *s = slots[i];
+        if (!s || !s->lock) continue;
+        ScopedLock sl(s->lock);
+        if (!s->open || !s->boUsed || !s->bo) continue;
+        if (s->bufIbVram.size != 0ull && !pushRange(s->bufIbVram.gpu_va, s->bufIbVram.size, false)) {
+            freeRanges();
+            return kIOReturnNoMemory;
+        }
         for (uint32_t h = 1u; h < RDNA4N_MAX_BOS; ++h) {
             if (s->boUsed[h] && (s->bo[h].kind == kBoVis || s->bo[h].kind == kBoHi)) {
-                totalNeed += s->bo[h].size;
+                if (!pushRange(s->bo[h].mc, s->bo[h].size, s->bo[h].kind == kBoHi)) {
+                    freeRanges();
+                    return kIOReturnNoMemory;
+                }
             }
         }
     }
 
+    ScopedLock vp(gVramPoolLock);
+    s3_evict_discard_locked();
+
+    // Append global parked-root and PT arena reserve blocks under gVramPoolLock.
+    if (gParkRootVram.size != 0ull && !pushRange(gParkRootVram.gpu_va, gParkRootVram.size, false)) {
+        freeRanges();
+        return kIOReturnNoMemory;
+    }
+    for (uint32_t i = 0u; i < gPtN; ++i) {
+        if (gPt[i].size != 0ull && !pushRange(gPt[i].gpu_va, gPt[i].size, false)) {
+            freeRanges();
+            return kIOReturnNoMemory;
+        }
+    }
+
+    // Pre-count total bytes and exact chunk descriptors needed (supports 32 GiB R9700 & >1024 BOs).
+    uint64_t totalNeed = 0ull;
+    uint32_t totalChunks = 0u;
+    for (uint32_t i = 0u; i < rangeCount; ++i) {
+        totalNeed += ranges[i].size;
+        uint64_t off = 0ull;
+        while (off < ranges[i].size) {
+            const uint64_t cl = garnets3::eviction_chunk_len(ranges[i].size, off);
+            if (cl == 0ull || totalChunks == UINT32_MAX) {
+                freeRanges();
+                return kIOReturnNoResources;
+            }
+            ++totalChunks;
+            off += cl;
+        }
+    }
+
     const auto bud = garnets3::check_eviction_budget(totalNeed, host_physmem_bytes());
-    if (!bud.ok) return kIOReturnNoMemory;
+    if (!bud.ok) {
+        freeRanges();
+        return kIOReturnNoMemory;
+    }
+
+    if (totalChunks == 0u) {
+        freeRanges();
+        return kIOReturnSuccess;
+    }
+
+    gS3Evict = static_cast<S3EvictChunk *>(
+        IOMalloc(static_cast<size_t>(totalChunks) * sizeof(S3EvictChunk)));
+    if (!gS3Evict) {
+        freeRanges();
+        return kIOReturnNoMemory;
+    }
+    bzero(gS3Evict, static_cast<size_t>(totalChunks) * sizeof(S3EvictChunk));
+    gS3EvictCap = totalChunks;
 
     uint64_t *stagePages = static_cast<uint64_t *>(IOMalloc(static_cast<size_t>(kS3StageMaxPages) * sizeof(uint64_t)));
-    if (!stagePages) return kIOReturnNoMemory;
+    if (!stagePages) {
+        s3_evict_discard_locked();
+        freeRanges();
+        return kIOReturnNoMemory;
+    }
     uint64_t stageMc = 0ull;
 
     auto evictRange = [&](uint64_t mc, uint64_t bytes, bool isHi) -> IOReturn {
         uint64_t off = 0ull;
         while (off < bytes) {
-            if (gS3EvictCount >= kMaxS3EvictChunks) return kIOReturnNoResources;
+            if (gS3EvictCount >= gS3EvictCap) return kIOReturnNoResources;
             const uint64_t chunkLen = garnets3::eviction_chunk_len(bytes, off);
             IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
                 kernel_task, kIODirectionInOut, static_cast<vm_size_t>(chunkLen), PAGE_SIZE);
@@ -979,29 +1104,11 @@ IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *ou
     };
 
     IOReturn evRc = kIOReturnSuccess;
-    if (gParkRootVram.size != 0ull) {
-        evRc = evictRange(gParkRootVram.gpu_va, gParkRootVram.size, false);
-    }
-    for (uint32_t i = 0u; evRc == kIOReturnSuccess && i < gPtN; ++i) {
-        if (gPt[i].size != 0ull) {
-            evRc = evictRange(gPt[i].gpu_va, gPt[i].size, false);
-        }
-    }
-    for (uint32_t i = 0u; evRc == kIOReturnSuccess && i < kMaxSessions; ++i) {
-        Session *s = gSlot[i];
-        if (!s || !s->open || !s->boUsed || !s->bo) continue;
-        if (s->bufIbVram.size != 0ull) {
-            evRc = evictRange(s->bufIbVram.gpu_va, s->bufIbVram.size, false);
-            if (evRc != kIOReturnSuccess) break;
-        }
-        for (uint32_t h = 1u; h < RDNA4N_MAX_BOS; ++h) {
-            if (s->boUsed[h] && (s->bo[h].kind == kBoVis || s->bo[h].kind == kBoHi)) {
-                evRc = evictRange(s->bo[h].mc, s->bo[h].size, s->bo[h].kind == kBoHi);
-                if (evRc != kIOReturnSuccess) break;
-            }
-        }
+    for (uint32_t i = 0u; evRc == kIOReturnSuccess && i < rangeCount; ++i) {
+        evRc = evictRange(ranges[i].mc, ranges[i].size, ranges[i].hi);
     }
     IOFree(stagePages, static_cast<size_t>(kS3StageMaxPages) * sizeof(uint64_t));
+    freeRanges();
     if (evRc != kIOReturnSuccess) {
         s3_evict_discard_locked();
         return evRc;
@@ -1015,9 +1122,13 @@ IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *ou
 IOReturn n1c_s3_restore_vram(BringupContext &ctx, uint64_t *outBytes) {
     if (outBytes) *outBytes = 0ull;
     if (!ctx.dev) return kIOReturnNotReady;
-    n1c_ensure_locks();
+    if (!n1c_ensure_locks()) return kIOReturnNoMemory;
 
     ScopedLock vp(gVramPoolLock);
+    if (!gS3Evict || gS3EvictCount == 0u) {
+        s3_evict_discard_locked();
+        return kIOReturnSuccess;
+    }
     uint64_t *stagePages = static_cast<uint64_t *>(IOMalloc(static_cast<size_t>(kS3StageMaxPages) * sizeof(uint64_t)));
     if (!stagePages) {
         s3_evict_discard_locked();
@@ -1081,6 +1192,10 @@ IOReturn n1c_scan_acquire(const N1cRef &ref, uint64_t flags, uint64_t out[2]) {
     if (!pm.entered) return pm.status;
     Session *s = session_acquire(ref);
     if (!s) return kIOReturnNotOpen;
+    if (s->id == 0u) {
+        IOLockUnlock(s->lock);
+        return kIOReturnNotPermitted;
+    }
     const uint32_t rc = rdna4dcn::scanAcquire(out, s->id);
     if (rc == 0u) s->hasScanout = true;
     IOLockUnlock(s->lock);
@@ -1096,6 +1211,10 @@ IOReturn n1c_scan_register(const N1cRef &ref, const rdna4n_scan_reg *in, uint64_
     if (!pm.entered) return pm.status;
     Session *s = session_acquire(ref);
     if (!s) return kIOReturnNotOpen;
+    if (!s->hasScanout || s->id == 0u) {
+        IOLockUnlock(s->lock);
+        return kIOReturnNotPermitted;
+    }
     if (!s->boUsed[in->handle]) {
         IOLockUnlock(s->lock);
         return kIOReturnNotFound;
@@ -1110,7 +1229,7 @@ IOReturn n1c_scan_register(const N1cRef &ref, const rdna4n_scan_reg *in, uint64_
     uint64_t tmp[2] {};
     const uint32_t rc = rdna4dcn::scanRegister(b.kind == kBoVis, b.mc, b.size, in->offset,
                                                in->pitch_bytes, in->width, in->height,
-                                               in->format, tmp, b.dcc != 0u);
+                                               in->format, tmp, b.dcc != 0u, s->id);
     if (rc == 0u) {
         b.scanPinMask |= (1u << (static_cast<uint32_t>(tmp[0]) & 31u));
         b.scanPinGen = gen;
@@ -1127,8 +1246,13 @@ IOReturn n1c_scan_present(const N1cRef &ref, uint64_t slotIdx, uint64_t flags, u
     if (!pm.entered) return pm.status;
     Session *s = session_acquire(ref);
     if (!s) return kIOReturnNotOpen;
+    if (!s->hasScanout || s->id == 0u) {
+        IOLockUnlock(s->lock);
+        return kIOReturnNotPermitted;
+    }
+    const uint32_t sid = s->id;
     IOLockUnlock(s->lock);
-    return static_cast<IOReturn>(rdna4dcn::scanPresent(slotIdx, flags, out));
+    return static_cast<IOReturn>(rdna4dcn::scanPresent(slotIdx, flags, out, sid));
 }
 
 IOReturn n1c_scan_status(const N1cRef &ref, rdna4n_scan_status *out) {
@@ -1147,8 +1271,12 @@ IOReturn n1c_scan_release(const N1cRef &ref, uint64_t out[2]) {
     if (!pm.entered) return pm.status;
     Session *s = session_acquire(ref);
     if (!s) return kIOReturnNotOpen;
-    const uint32_t rc = rdna4dcn::scanRelease("user-release", out);
-    s->hasScanout = false;
+    if (!s->hasScanout || s->id == 0u) {
+        IOLockUnlock(s->lock);
+        return kIOReturnNotPermitted;
+    }
+    const uint32_t rc = rdna4dcn::scanRelease("user-release", out, s->id);
+    if (rc == 0u) s->hasScanout = false;
     IOLockUnlock(s->lock);
     return static_cast<IOReturn>(rc);
 }
