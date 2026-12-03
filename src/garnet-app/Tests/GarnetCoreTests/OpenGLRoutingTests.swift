@@ -301,7 +301,7 @@ func runOpenGLRoutingTests(tempRoot: URL, check: (String, Bool) -> Void) throws 
     }
     check("Wine --opengl46 fails closed on win64 MANIFEST.sha256 tamper without touching bottle",
           tamperRejected
-          && (try Data(contentsOf: cxSys32.appendingPathComponent("opengl32.dll"))) == origGl32Bytes
+          && (try? Data(contentsOf: cxSys32.appendingPathComponent("opengl32.dll"))) == origGl32Bytes
           && !fm.fileExists(atPath: cxSys32.appendingPathComponent("libgallium_wgl.dll").path))
 
     // 5b. Symlinked opengl32.dll in win64 MUST fail closed
@@ -327,9 +327,9 @@ func runOpenGLRoutingTests(tempRoot: URL, check: (String, Bool) -> Void) throws 
     let mergedOverrides = VulkanRoutingManager.readCxBottleEnvValue(updatedConf, key: "WINEDLLOVERRIDES")
     check("Wine --opengl46 backs up original opengl32.dll, stages WGL Zink DLLs, and merges opengl32=n,b preserving existing WINEDLLOVERRIDES",
           glEnableRes.opengl46Enabled
-          && (try Data(contentsOf: cxSys32.appendingPathComponent("opengl32.dll"))) == zinkGl32Bytes
-          && (try Data(contentsOf: cxSys32.appendingPathComponent("libgallium_wgl.dll"))) == zinkWglBytes
-          && (try Data(contentsOf: cxSys32.appendingPathComponent("opengl32.dll.garnet-orig"))) == origGl32Bytes
+          && (try? Data(contentsOf: cxSys32.appendingPathComponent("opengl32.dll"))) == zinkGl32Bytes
+          && (try? Data(contentsOf: cxSys32.appendingPathComponent("libgallium_wgl.dll"))) == zinkWglBytes
+          && (try? Data(contentsOf: cxSys32.appendingPathComponent("opengl32.dll.garnet-orig"))) == origGl32Bytes
           && mergedOverrides == "d3d11=n,b;dxgi=n;opengl32=n,b")
 
     let runPlan = try VulkanRoutingManager.prepareBottleRun(nameOrPath: "GL46Game", commandArgs: ["glmark.exe"], env: env)
@@ -342,7 +342,7 @@ func runOpenGLRoutingTests(tempRoot: URL, check: (String, Bool) -> Void) throws 
     let overridesAfterOff = VulkanRoutingManager.readCxBottleEnvValue(confAfterOff, key: "WINEDLLOVERRIDES")
     check("setBottleOpenGL46(false) restores original opengl32.dll, removes libgallium_wgl.dll, and strips only opengl32=n,b",
           !glOffRes.opengl46Enabled
-          && (try Data(contentsOf: cxSys32.appendingPathComponent("opengl32.dll"))) == origGl32Bytes
+          && (try? Data(contentsOf: cxSys32.appendingPathComponent("opengl32.dll"))) == origGl32Bytes
           && !fm.fileExists(atPath: cxSys32.appendingPathComponent("opengl32.dll.garnet-orig").path)
           && !fm.fileExists(atPath: cxSys32.appendingPathComponent("libgallium_wgl.dll").path)
           && overridesAfterOff == "d3d11=n,b;dxgi=n")
@@ -353,7 +353,7 @@ func runOpenGLRoutingTests(tempRoot: URL, check: (String, Bool) -> Void) throws 
     let restoredConf = try String(contentsOf: cxBottle.appendingPathComponent("cxbottle.conf"), encoding: .utf8)
     check("undoBottle restores original opengl32.dll, removes libgallium_wgl.dll, and restores original cxbottle.conf",
           restoredConf == origConf
-          && (try Data(contentsOf: cxSys32.appendingPathComponent("opengl32.dll"))) == origGl32Bytes
+          && (try? Data(contentsOf: cxSys32.appendingPathComponent("opengl32.dll"))) == origGl32Bytes
           && !fm.fileExists(atPath: cxSys32.appendingPathComponent("opengl32.dll.garnet-orig").path)
           && !fm.fileExists(atPath: cxSys32.appendingPathComponent("libgallium_wgl.dll").path))
 
