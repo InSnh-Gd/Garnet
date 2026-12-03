@@ -10,6 +10,7 @@
 #if !GARNET_BOOTKC_LATEBIND
 
 #include <IOKit/IOLib.h>
+#include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
 #include <IOKit/graphics/IOGraphicsTypes.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
