@@ -649,8 +649,7 @@ void rdna4disp_on_unlink(void) {
         KernelEnv env;
         rdna4disp::withdraw_flow(env);
     }
-    IOService *a = gD.accel;
-    gD.accel = nullptr;
+    IOService *a = __atomic_exchange_n(&gD.accel, static_cast<IOService *>(nullptr), __ATOMIC_ACQ_REL);
     if (a) a->release();
 }
 
