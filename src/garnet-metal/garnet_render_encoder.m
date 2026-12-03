@@ -119,7 +119,11 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         if (!_rtH) _rtH = (uint32_t)((t->_h >> ca.level) ?: 1);
 
         const RDNA4Fmt *f = rdna4_fmt(t->_pf);
-        if (!f || t->_view == VK_NULL_HANDLE) continue;
+        VkImageView colorView = [t rdna4AttachmentViewLevel:ca.level slice:ca.slice layerCount:_rtLayers];
+        if (!f || colorView == VK_NULL_HANDLE) continue;
+        if (ca.loadAction == MTLLoadActionLoad) {
+            rdna4_tex_sync_host_upload(_vkCmd, t);
+        }
         rdna4_tex_to(_vkCmd, t, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 
         uint32_t ci = nAtts++;
@@ -133,7 +137,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         };
-        views[ci] = t->_view;
+        views[ci] = colorView;
         double rgba[4] = { ca.clearColor.red, ca.clearColor.green, ca.clearColor.blue, ca.clearColor.alpha };
         memset(&_clears[ci], 0, sizeof(_clears[ci]));
         if (!gm_intfmt_clear_value((uint32_t)t->_pf, rgba, &_clears[ci].color)) {
@@ -151,7 +155,8 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             [cb rdna4IOWritten:rt];
             [_passAtts addObject:rt];
             const RDNA4Fmt *rf = rdna4_fmt(rt->_pf);
-            if (rf && rt->_view != VK_NULL_HANDLE) {
+            VkImageView resView = [rt rdna4AttachmentViewLevel:ca.resolveLevel slice:ca.resolveSlice layerCount:_rtLayers];
+            if (rf && resView != VK_NULL_HANDLE) {
                 rdna4_tex_to(_vkCmd, rt, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
                 uint32_t ri = nAtts++;
                 _attDescs[ri] = (VkAttachmentDescription){
@@ -164,7 +169,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                     .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                     .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                 };
-                views[ri] = rt->_view;
+                views[ri] = resView;
                 memset(&_clears[ri], 0, sizeof(_clears[ri]));
                 _resolveRefs[i] = (VkAttachmentReference){ ri, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
                 hasResolve = YES;
@@ -193,10 +198,13 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     if (dsTex) {
         [cb rdna4Retain:dsTex];
         [_passAtts addObject:dsTex];
-        if (!_rtW) _rtW = (uint32_t)(dsTex->_w ?: 1);
-        if (!_rtH) _rtH = (uint32_t)(dsTex->_h ?: 1);
+        const NSUInteger dsLevel = depthTex ? d.depthAttachment.level : d.stencilAttachment.level;
+        const NSUInteger dsSlice = depthTex ? d.depthAttachment.slice : d.stencilAttachment.slice;
+        if (!_rtW) _rtW = (uint32_t)((dsTex->_w >> dsLevel) ?: 1);
+        if (!_rtH) _rtH = (uint32_t)((dsTex->_h >> dsLevel) ?: 1);
         const RDNA4Fmt *dsf = rdna4_fmt(dsTex->_pf);
-        if (dsf && dsTex->_view != VK_NULL_HANDLE) {
+        VkImageView dsView = [dsTex rdna4AttachmentViewLevel:dsLevel slice:dsSlice layerCount:_rtLayers];
+        if (dsf && dsView != VK_NULL_HANDLE) {
             rdna4_tex_to(_vkCmd, dsTex, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
             uint32_t di = nAtts++;
             _hasDepthAtt = (depthTex != nil);
@@ -211,7 +219,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                 .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                 .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
             };
-            views[di] = dsTex->_view;
+            views[di] = dsView;
             _clears[di].depthStencil.depth = (float)d.depthAttachment.clearDepth;
             _clears[di].depthStencil.stencil = d.stencilAttachment.clearStencil;
             _dsRef = (VkAttachmentReference){ di, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
@@ -415,8 +423,10 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     VkImageLayout want = (t->_usage & MTLTextureUsageShaderWrite)
         ? VK_IMAGE_LAYOUT_GENERAL
         : rdna4_use_layout(t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    if (t->_layout == want) return;
+    const BOOL needUpload = rdna4_tex_needs_host_upload(t);
+    if (!needUpload && t->_layout == want) return;
     if (_inPass) [self rdna4EndPass];
+    if (needUpload) rdna4_tex_sync_host_upload(_vkCmd, t);
     rdna4_tex_to(_vkCmd, t, want);
 }
 

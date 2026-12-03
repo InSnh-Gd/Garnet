@@ -1416,6 +1416,20 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     d->feats.shader_split_barrier             = ext_split_bar && split_bar_en.shaderSplitBarrier != VK_FALSE;
     d->feats.memory_budget                    = ext_mem_budget;
     d->feats.maintenance5                     = ext_maint5 && maint5_en.maintenance5 != VK_FALSE;
+    d->feats.a8_unorm_native                  = false;
+    if (d->vk.get_pd_format_properties &&
+        (d->feats.maintenance5 || d->vk_api_version >= VK_API_VERSION_1_4)) {
+        VkFormatProperties a8fp;
+        memset(&a8fp, 0, sizeof(a8fp));
+        /* VK_FORMAT_A8_UNORM_KHR / VK_FORMAT_A8_UNORM = 1000470001 (Vulkan 1.4 / VK_KHR_maintenance5). */
+        d->vk.get_pd_format_properties(d->pd, (VkFormat)1000470001, &a8fp);
+        const VkFormatFeatureFlags a8_need =
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+        d->feats.a8_unorm_native = (a8fp.optimalTilingFeatures & a8_need) == a8_need;
+    }
     d->feats.storage_image_ext_formats        = core10_en.shaderStorageImageExtendedFormats != VK_FALSE;
     d->feats.storage_image_read_without_format  = core10_en.shaderStorageImageReadWithoutFormat != VK_FALSE;
     d->feats.storage_image_write_without_format = core10_en.shaderStorageImageWriteWithoutFormat != VK_FALSE;

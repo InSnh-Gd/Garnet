@@ -20,7 +20,38 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t
     if (rdna4nc_drop_write(t->_hostReadOnly ? 1 : 0)) {
         return NO;
     }
-    if (![t rdna4IsIOS]) return YES;
+    if (![t rdna4IsIOS]) {
+        if (!t->_parentBuf || [t rdna4IsTexel] || cmd == VK_NULL_HANDLE ||
+            t->_img == VK_NULL_HANDLE || t->_parentBuf->_buf == VK_NULL_HANDLE ||
+            t->_bufOff >= t->_parentBuf->_len || !RDNA4R.ok) {
+            return YES;
+        }
+        const RDNA4Fmt *bf = rdna4_fmt(t->_pf);
+        uint32_t bbpp = (bf && bf->bpp) ? bf->bpp : 4u;
+        uint32_t browPixels = (t->_bufBpr >= t->_w * bbpp) ? (uint32_t)(t->_bufBpr / bbpp) : (uint32_t)t->_w;
+        rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy bbic = {
+            .bufferOffset = (VkDeviceSize)t->_bufOff,
+            .bufferRowLength = browPixels,
+            .bufferImageHeight = (uint32_t)(t->_h ?: 1u),
+            .imageSubresource = {
+                .aspectMask = bf ? bf->barrierAspect : VK_IMAGE_ASPECT_COLOR_BIT,
+                .mipLevel = 0u,
+                .baseArrayLayer = 0u,
+                .layerCount = 1u,
+            },
+            .imageOffset = { 0, 0, 0 },
+            .imageExtent = { (uint32_t)(t->_w ?: 1u), (uint32_t)(t->_h ?: 1u), 1u },
+        };
+        if (RDNA4R.coreDev.vk.cmd_copy_image_to_buffer) {
+            RDNA4R.coreDev.vk.cmd_copy_image_to_buffer(cmd, t->_img,
+                                                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                                       t->_parentBuf->_buf, 1u, &bbic);
+        }
+        gm_emit_transfer_to_host_barrier(cmd);
+        rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        return YES;
+    }
     if ([t rdna4IOSLinear]) return YES;
     if (cmd == VK_NULL_HANDLE || t->_img == VK_NULL_HANDLE || !RDNA4R.ok) return YES;
     if (!t->_iosStaging || t->_iosStaging->_buf == VK_NULL_HANDLE) return YES;
@@ -70,6 +101,7 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
                 memcpy(dst, t->_iosStaging->_ptr, copyBytes);
             }
             IOSurfaceUnlock(t->_ios, 0, NULL);
+            t->_iosLastSeed = IOSurfaceGetSeed(t->_ios);
         }
     }
 }

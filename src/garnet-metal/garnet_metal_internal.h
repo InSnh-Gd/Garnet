@@ -473,6 +473,7 @@ typedef struct {
     BOOL pipelineCreationFeedback;
     BOOL sampleLocationsExt;
     uint32_t sampleLocationCounts;
+    BOOL a8UnormNative;
     BOOL tensorMatrixWave32;
 
     /* Dynamic state 3 / extended dynamic state dispatch pointers. */
@@ -772,6 +773,8 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_event_failed(id ev, uint64_t val);
 GARNET_INTERNAL_EXTERN void rdna4_event_fail_signals(NSArray *unsignaled);
 GARNET_INTERNAL_EXTERN void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImageLayout layout);
 GARNET_INTERNAL_EXTERN void rdna4_tex_to_compute(VkCommandBuffer cmd, RDNA4Texture *tex, VkImageLayout layout);
+GARNET_INTERNAL_EXTERN BOOL rdna4_tex_needs_host_upload(RDNA4Texture *tex);
+GARNET_INTERNAL_EXTERN void rdna4_tex_sync_host_upload(VkCommandBuffer cmd, RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN MTLAccelerationStructureSizes rdna4_rt_device_sizes(id dev, MTLAccelerationStructureDescriptor *descriptor);
 GARNET_INTERNAL_EXTERN VkImageLayout rdna4_use_layout(RDNA4Texture *tex, VkImageLayout wanted);
 GARNET_INTERNAL_EXTERN BOOL rdna4_is_identity_map(const VkComponentMapping *cm);
@@ -968,6 +971,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     RDNA4Mem _mem;
     IOSurfaceRef _ios;
     uint32_t _iosId;
+    uint32_t _iosLastSeed;
     NSUInteger _iosPlane;
     NSUInteger _iosBpr;
     BOOL _iosLinear;
@@ -1025,6 +1029,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
 - (NSUInteger)bufferBytesPerRow;
 - (VkImage)vkImage;
 - (VkImageView)vkView;
+- (VkImageView)rdna4AttachmentViewLevel:(NSUInteger)level slice:(NSUInteger)slice layerCount:(NSUInteger)layerCount;
 - (BOOL)rdna4IsIOS;
 - (BOOL)rdna4IOSLinear;
 - (BOOL)rdna4HostReadOnly;

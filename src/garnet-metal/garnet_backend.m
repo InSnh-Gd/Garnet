@@ -1231,6 +1231,7 @@ static void gm_sync_radv_facade_from_core(void) {
     RDNA4R.sampleLocationCounts = d->sample_location_counts;
     RDNA4R.sampleLocationsExt = (f->sample_locations && rdna4_vkCmdSetSampleLocationsEXT != NULL &&
                                  RDNA4R.sampleLocationCounts != 0u) ? YES : NO;
+    RDNA4R.a8UnormNative = f->a8_unorm_native ? YES : NO;
     RDNA4R.nullDescriptors = f->null_descriptor ? YES : NO;
     RDNA4R.unifiedLayouts = f->unified_image_layouts ? YES : NO;
     RDNA4R.variablePointers = f->variable_pointers ? YES : NO;
