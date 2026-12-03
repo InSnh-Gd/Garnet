@@ -929,8 +929,9 @@ static void test_mes_umq_exclusive_doorbell_pages() {
               mqd[139] == static_cast<uint32_t>(in0.rptr_gpu_va & 0xFFFFFFFCull) &&
               mqd[141] == static_cast<uint32_t>(in0.wptr_gpu_va & 0xFFFFFFFCull) &&
               mqd[143] == (0x40000000u | (0x400u << 2)) &&
-              mqd[145] != 0u && mqd[162] == 0x100u,
-              "GFX UMQ populates real GFX12 GFX MQD ring/rptr/wptr/doorbell/cntl fields in VRAM");
+              (mqd[145] & 0x00008000u) != 0u && /* CP_GFX_HQD_CNTL.RB_NON_PRIV = 1 */
+              mqd[162] == 0x100u,
+              "GFX UMQ populates unprivileged GFX12 GFX MQD (RB_NON_PRIV=1) ring/rptr/wptr/doorbell/cntl in VRAM");
     }
     check(mgr.lookupSessionDoorbellPage(0x9001ull, &dbOff, &dbLen) == kIOReturnSuccess &&
           dbOff == 0x1000ull && dbLen == 4096ull,

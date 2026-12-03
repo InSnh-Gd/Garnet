@@ -174,7 +174,8 @@ static inline void garnet_umq_build_gfx12_gfx_mqd(uint32_t mqd[1024],
     mqd[141] = (uint32_t)(wptr_va & 0xFFFFFFFCull);        /* cp_rb_wptr_poll_addr_lo */
     mqd[142] = (uint32_t)((wptr_va >> 32) & 0xFFFFu);      /* cp_rb_wptr_poll_addr_hi */
     mqd[143] = 0x40000000u | ((doorbell_dw_off & 0x03FFFFFFu) << 2); /* cp_rb_doorbell_control */
-    mqd[145] = 0x00F00000u | (bufsz & 0x3Fu) | ((blksz & 0x3Fu) << 8); /* cp_gfx_hqd_cntl */
+    /* CP_GFX_HQD_CNTL: RB_NON_PRIV (bit 15 = 0x8000) MUST be 1 for unprivileged user GFX UMQ! */
+    mqd[145] = 0x00F08000u | (bufsz & 0x3Fu) | ((blksz & 0x3Fu) << 8); /* cp_gfx_hqd_cntl */
     mqd[162] = 0x00000100u;                                /* cp_gfx_mqd_control */
 }
 
