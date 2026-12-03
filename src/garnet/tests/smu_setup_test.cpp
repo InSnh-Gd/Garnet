@@ -95,9 +95,13 @@ int main() {
                "setup completes with explicit feature-mask fallback");
         size_t hi = messages.size(), lo = messages.size();
         size_t enable_idx = messages.size(), gfx_max_idx = messages.size(), gfx_min_idx = messages.size();
+        unsigned dram_hi = 0, dram_lo = 0, dc_btc = 0;
         unsigned ac = 0, enable = 0, hard_uclk = 0, hard_fclk = 0, gfx_unclamp_max = 0, gfx_unclamp_min = 0;
         for (size_t i = 0; i < messages.size(); ++i) {
             const auto &m = messages[i];
+            if (m.id == amdgpu::PPSMC::SetDriverDramAddrHigh && m.param == 0x80u) ++dram_hi;
+            if (m.id == amdgpu::PPSMC::SetDriverDramAddrLow && m.param == 0x02e00000u) ++dram_lo;
+            if (m.id == amdgpu::PPSMC::RunDcBtc) ++dc_btc;
             if (m.id == amdgpu::PPSMC::NotifyPowerSource) {
                 ++ac;
                 expect(m.param == 0, "SMU 14 AC power source is zero, not DC");
@@ -120,6 +124,8 @@ int main() {
                 if ((m.param >> 16) == amdgpu::PPCLK::FCLK) ++hard_fclk;
             }
         }
+        expect(dram_hi == 1 && dram_lo == 1 && dc_btc == 1,
+               "driver DRAM address and RunDcBtc are sent during smc_hw_setup");
         expect(ac == 1 && enable == 1, "power source and master enable sent once");
         expect(hi < messages.size(), "high feature word is sent");
         if (unsupported)

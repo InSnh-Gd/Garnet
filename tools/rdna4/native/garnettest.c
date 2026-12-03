@@ -42,7 +42,7 @@
 #define GARNET_ACT_VRAM_STAT   108u
 #define GARNET_ACT_BAR_TEST    109u
 #define GARNET_ACT_APP_DENY    110u
-#define GARNET_ACT_KILLSWITCH  111u
+#define GARNET_ACT_KILLSWITCH  115u
 
 /* 80-byte SMU telemetry snapshot layout returned by kGarnetUcGetTelemetry. */
 struct garnet_smu_metrics {
@@ -899,7 +899,7 @@ static int accel_sdmadcc(const char *arg) {
         return 2;
     }
     uint64_t out[GARNET_SCALAR_OUT_MAX];
-    uint32_t cnt = 2u;
+    uint32_t cnt = 4u;
     kern_return_t kr = KERN_SUCCESS;
     if (invoke_accel_action(GARNET_ACT_SDMA_DCC, op, out, &cnt, &kr) != 0) {
         fprintf(stderr, "accel sdmadcc: call failed (0x%x)\n", (unsigned)kr);
@@ -907,9 +907,16 @@ static int accel_sdmadcc(const char *arg) {
     }
     const uint32_t before = (uint32_t)out[0];
     const uint32_t after = (uint32_t)out[1];
-    printf("accel sdmadcc: before=0x%08x (bypass=%u) after=0x%08x (bypass=%u)\n",
+    printf("accel sdmadcc: sdma0 before=0x%08x (bypass=%u) after=0x%08x (bypass=%u)\n",
            before, rdna4_sdma_dcc_force_bypass(before),
            after, rdna4_sdma_dcc_force_bypass(after));
+    if (cnt >= 4u && (out[2] != 0ull || out[3] != 0ull)) {
+        const uint32_t before1 = (uint32_t)out[2];
+        const uint32_t after1 = (uint32_t)out[3];
+        printf("accel sdmadcc: sdma1 before=0x%08x (bypass=%u) after=0x%08x (bypass=%u)\n",
+               before1, rdna4_sdma_dcc_force_bypass(before1),
+               after1, rdna4_sdma_dcc_force_bypass(after1));
+    }
     return 0;
 }
 
@@ -953,15 +960,15 @@ static int accel_sessstat(const char *arg) {
         return 1;
     }
     if (page == 0ull) {
-        printf("accel sessstat (page 0): hung=%s g2_ok=%" PRIu64 "/%" PRIu64
+        printf("accel sessstat (page 0): HUNG: %u g2_ok=%" PRIu64 "/%" PRIu64
                " fail(reset=%" PRIu64 " map=%" PRIu64 " probe=%" PRIu64 ")"
                " kcq_ok=%" PRIu64 "/%" PRIu64 "\n",
-               out[0] ? "YES" : "no", out[2], out[1], out[3], out[4], out[5], out[7], out[6]);
+               out[0] ? 1u : 0u, out[2], out[1], out[3], out[4], out[5], out[7], out[6]);
     } else {
-        printf("accel sessstat (page %" PRIu64 "): gfx %" PRIu64 "/%" PRIu64
+        printf("accel sessstat (page %" PRIu64 "): HUNG: %" PRIu64 " gfx %" PRIu64 "/%" PRIu64
                " kcq %" PRIu64 "/%" PRIu64 " sessions=%" PRIu64
                " prt_maps=%" PRIu64 " busy_ns=%" PRIu64 "\n",
-               page, out[1], out[0], out[3], out[2], out[4], out[5], out[6]);
+               page, out[7], out[1], out[0], out[3], out[2], out[4], out[5], out[6]);
     }
     return 0;
 }
@@ -1027,7 +1034,7 @@ static int accel_appdeny(const char *op_str, const char *arg2, const char *arg3)
                 RDNA4A_COMM_MAX, arg2);
     }
     uint64_t out[GARNET_SCALAR_OUT_MAX];
-    uint32_t cnt = 12u;
+    uint32_t cnt = 13u;
     kern_return_t kr = KERN_SUCCESS;
     if (invoke_accel_action(GARNET_ACT_APP_DENY, packed, out, &cnt, &kr) != 0) {
         fprintf(stderr, "accel appdeny: call failed (0x%x)\n", (unsigned)kr);
@@ -1102,19 +1109,22 @@ static int accel_appallow(const char *op_str, const char *arg2, const char *arg3
 }
 
 static int accel_killswitch(const char *arg) {
+    uint64_t mode = 2ull; /* status query */
     if (arg && strcmp(arg, "status") != 0) {
-        fprintf(stderr, "usage: garnettest accel killswitch [status]\n");
-        return 2;
+        if (!parse_bool_token(arg, &mode)) {
+            fprintf(stderr, "usage: garnettest accel killswitch [on|off|1|0|status]\n");
+            return 2;
+        }
     }
     uint64_t out[GARNET_SCALAR_OUT_MAX];
     uint32_t cnt = 3u;
     kern_return_t kr = KERN_SUCCESS;
-    if (invoke_accel_action(GARNET_ACT_KILLSWITCH, 0ull, out, &cnt, &kr) != 0) {
+    if (invoke_accel_action(GARNET_ACT_KILLSWITCH, mode, out, &cnt, &kr) != 0) {
         fprintf(stderr, "accel killswitch: call failed (0x%x)\n", (unsigned)kr);
         return 1;
     }
-    printf("accel killswitch: hung=%s apps_enabled=%s accel_ready=%s\n",
-           out[0] ? "YES" : "no", out[1] ? "yes" : "no", out[2] ? "yes" : "no");
+    printf("accel killswitch: kill_switch=%s hung=%s apps_enabled=%s\n",
+           out[0] ? "ON" : "off", out[1] ? "YES" : "no", out[2] ? "yes" : "no");
     return 0;
 }
 

@@ -724,6 +724,10 @@ IOService *GarnetDriver::probe(IOService *provider, SInt32 *score) {
 
 bool GarnetDriver::start(IOService *provider) {
     if (!super::start(provider)) return false;
+    if (provider && provider->getProperty("Garnet,TeardownQuarantined")) {
+        RDNA4LOG("start: refusing quarantined PCI provider — cold reset required");
+        return false;
+    }
     ensure_driver_locks();
     if (!gInstanceRegistryLock || !gWatchdogLock || !gBootDeadlineLock ||
         !gVramMmLock || !gMmIndexWindowLock) return false;
@@ -871,6 +875,11 @@ bool GarnetDriver::start(IOService *provider) {
     // Arm MSI interrupts before bringing up IH / CP / MES / VCN.
     (void)setupInterrupts();
 
+    // Register sleep/wake interest BEFORE runStages() so bringup.gfxOffSleepObserved
+    // is observed by apply_cg_and_gfxoff() (prevents garnet-gfxoff=1 staying blocked).
+    garnet_boot_deadline_mark(kBootPhasePmInit);
+    initPowerManagement();
+
     // Run full hardware bring-up ladder and boot VM self-test.
     garnet_boot_deadline_mark(kBootPhaseRunStages);
     runStages();
@@ -949,6 +958,15 @@ void GarnetDriver::stop(IOService *provider) {
     amdgpu::gfx_off_set_telemetry_cb(nullptr, nullptr);
     teardownPowerManagement();
 
+    // Disarm FAMS2 and discard any staged S3 eviction buffers before tearing down engines.
+    garnet_primary_fb_disarm_fams2_for_sleep(this);
+    amdgpu::n1c_s3_discard_evicted();
+
+    amdgpu::smu_idle_dpm_stop(/*unclampGfxclk=*/false);
+    if (linkAlive && devCtx.smuOnline && !devCtx.graphicsPowerQuarantined()) {
+        (void)amdgpu::smu_teardown_unclamp_gfxclk(devCtx, bringup.smu);
+    }
+
     // Disarm and drain MSI interrupts BEFORE tearing down n1c, VCN5, or DCN handlers.
     teardownInterrupts();
 
@@ -966,17 +984,27 @@ void GarnetDriver::stop(IOService *provider) {
     rdna4dcn::dmubHandoffShutdown();
     rdna4dcn::detach(this);
 
-    (void)waitForDisplayLeasesAndReleasePrimary();
+    const bool leasesDrained = waitForDisplayLeasesAndReleasePrimary();
     publishDisplayPeer(rdna4peer::kStateStopped);
 
     garnet_latebind::on_driver_stop();
     garnet_webkit::uninstall();
 
-    if (linkAlive) {
-        (void)amdgpu::bringup_teardown(bringup);
-        restorePcieAtomicReq();
+    const kern_return_t tdKr = linkAlive
+        ? (leasesDrained ? amdgpu::bringup_teardown(bringup) : kIOReturnBusy)
+        : kIOReturnSuccess;
+    if (leasesDrained && tdKr == kIOReturnSuccess) {
+        if (linkAlive) {
+            restorePcieAtomicReq();
+        }
+        unmapBars();
+    } else {
+        if (provider) provider->setProperty("Garnet,TeardownQuarantined", true);
+        setProperty("Garnet,TeardownQuarantined", true);
+        retain();
+        RDNA4LOG("stop: teardown incomplete (leasesDrained=%u kr=0x%x) — quarantined, retaining BAR mappings",
+                 leasesDrained ? 1u : 0u, (unsigned)tdKr);
     }
-    unmapBars();
 
     release_driver_slot(this);
     gpuIndex = garnet_inst::kInvalidGpuIndex;
@@ -987,6 +1015,7 @@ void GarnetDriver::stop(IOService *provider) {
 void GarnetDriver::free(void) {
     release_driver_slot(this);
     gpuIndex = garnet_inst::kInvalidGpuIndex;
+    amdgpu::fw_release_runtime();
     if (discBuf) {
         IOFree(discBuf, discBufSize);
         discBuf = nullptr;

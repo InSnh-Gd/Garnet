@@ -50,6 +50,89 @@ enum ClientRole : uint32_t {
 
 volatile UInt32 gWsBootLatch = kLatchUnset;
 
+// Post-close GPU-time cache keyed by client pointer (preserves final accumulated GPU time
+// and last submission timestamp after closeSession() without extending GarnetNativeClient.hpp).
+struct ClosedGpuTimeEntry {
+    const IOAccelGarnetNativeClient *client;
+    uint64_t                         lastSubAbs;
+    uint64_t                         accumGpuNs;
+};
+
+IOLock            *gGpuTimeCacheLock = nullptr;
+ClosedGpuTimeEntry gGpuTimeCache[amdgpu::kMaxSessions] {};
+
+void ensure_gpu_time_cache_lock() {
+    if (__atomic_load_n(&gGpuTimeCacheLock, __ATOMIC_ACQUIRE)) return;
+    IOLock *l = IOLockAlloc();
+    if (l && !OSCompareAndSwapPtr(nullptr, l, reinterpret_cast<void *volatile *>(&gGpuTimeCacheLock))) {
+        IOLockFree(l);
+    }
+}
+
+void gpu_time_cache_store(const IOAccelGarnetNativeClient *client, uint64_t lastSub, uint64_t accumNs) {
+    ensure_gpu_time_cache_lock();
+    if (!gGpuTimeCacheLock || !client) return;
+    IOLockLock(gGpuTimeCacheLock);
+    uint32_t freeIdx = amdgpu::kMaxSessions;
+    for (uint32_t i = 0u; i < amdgpu::kMaxSessions; ++i) {
+        if (gGpuTimeCache[i].client == client) {
+            gGpuTimeCache[i].lastSubAbs = lastSub;
+            gGpuTimeCache[i].accumGpuNs = accumNs;
+            IOLockUnlock(gGpuTimeCacheLock);
+            return;
+        }
+        if (freeIdx == amdgpu::kMaxSessions && gGpuTimeCache[i].client == nullptr) {
+            freeIdx = i;
+        }
+    }
+    if (freeIdx < amdgpu::kMaxSessions) {
+        gGpuTimeCache[freeIdx].client     = client;
+        gGpuTimeCache[freeIdx].lastSubAbs = lastSub;
+        gGpuTimeCache[freeIdx].accumGpuNs = accumNs;
+    }
+    IOLockUnlock(gGpuTimeCacheLock);
+}
+
+bool gpu_time_cache_load(const IOAccelGarnetNativeClient *client, uint64_t *lastSub, uint64_t *accumNs) {
+    if (!gGpuTimeCacheLock || !client) return false;
+    IOLockLock(gGpuTimeCacheLock);
+    for (uint32_t i = 0u; i < amdgpu::kMaxSessions; ++i) {
+        if (gGpuTimeCache[i].client == client) {
+            if (lastSub) *lastSub = gGpuTimeCache[i].lastSubAbs;
+            if (accumNs) *accumNs = gGpuTimeCache[i].accumGpuNs;
+            IOLockUnlock(gGpuTimeCacheLock);
+            return true;
+        }
+    }
+    IOLockUnlock(gGpuTimeCacheLock);
+    return false;
+}
+
+void gpu_time_cache_erase(const IOAccelGarnetNativeClient *client) {
+    if (!gGpuTimeCacheLock || !client) return;
+    IOLockLock(gGpuTimeCacheLock);
+    for (uint32_t i = 0u; i < amdgpu::kMaxSessions; ++i) {
+        if (gGpuTimeCache[i].client == client) {
+            gGpuTimeCache[i].client     = nullptr;
+            gGpuTimeCache[i].lastSubAbs = 0ull;
+            gGpuTimeCache[i].accumGpuNs = 0ull;
+            break;
+        }
+    }
+    IOLockUnlock(gGpuTimeCacheLock);
+}
+
+bool read_session_gpu_time_live(const amdgpu::N1cRef &ref, uint64_t *lastSubOut, uint64_t *accumNsOut) {
+    amdgpu::Session *s = amdgpu::session_acquire(ref);
+    if (!s) return false;
+    const uint64_t lastSub = __atomic_load_n(&s->lastSubmittedAbsTime, __ATOMIC_ACQUIRE);
+    const uint64_t accumNs = __atomic_load_n(&s->accumulatedGpuTimeNs, __ATOMIC_ACQUIRE);
+    IOLockUnlock(s->lock);
+    if (lastSubOut) *lastSubOut = lastSub;
+    if (accumNsOut) *accumNsOut = accumNs;
+    return true;
+}
+
 void ensure_ws_boot_latch() {
     if (__atomic_load_n(&gWsBootLatch, __ATOMIC_ACQUIRE) != kLatchUnset) return;
     uint32_t argVal = 0u;
@@ -59,6 +142,7 @@ void ensure_ws_boot_latch() {
 
 bool classify_caller(task_t task, void *securityID, uint32_t route,
                      uint32_t *outRole, uint64_t *outAppKey) {
+    (void)route;
     if (!outRole || !outAppKey) return false;
     *outRole = kRoleNone;
     *outAppKey = 0ull;
@@ -83,30 +167,25 @@ bool classify_caller(task_t task, void *securityID, uint32_t route,
         return true;
     }
 
-    // Video helpers (VTDecoderXPCService*, VTEncoderXPCService*, replayd, GarnetVideoDec*).
-    if (video_helper_name(comm)) {
-        if (!amdgpu::vcn5::vt_enabled() || amdgpu::vcn5::vt_proc_denied(comm, false)) {
-            return false;
-        }
-        bool struck = false, denied = false, strict = false;
-        (void)amdgpu::n1c_app_allowed(comm, &struck, &denied, &strict);
-        if (struck || denied) return false;
-        *outRole = kRoleVideoHelper;
-        *outAppKey = rdna4a_comm_key(comm);
-        return true;
-    }
-
-    // Ordinary non-root applications must enter via the Accelerator route.
-    if (route != kRouteAccelerator) return false;
-
+    // Ordinary apps and VideoToolbox helpers require appsEnabled and uid >= kAppMinUid,
+    // and are admitted on both kRouteAccelerator and kRouteBringup (selector_permitted enforces
+    // selector_allowed_for_app on both routes so IOSurface shadow bind/seed on GarnetDriver works).
     bool struck = false, denied = false, strict = false;
-    const bool allowOk = (appsEnabled && uid >= kAppMinUid)
-                             ? amdgpu::n1c_app_allowed(comm, &struck, &denied, &strict)
-                             : false;
+    const bool isVideoHelper = video_helper_name(comm);
+    bool allowOk = false;
+    if (appsEnabled && uid >= kAppMinUid) {
+        if (isVideoHelper) {
+            if (amdgpu::vcn5::vt_enabled() && !amdgpu::vcn5::vt_proc_denied(comm, false)) {
+                allowOk = amdgpu::n1c_app_allowed(comm, &struck, &denied, &strict);
+            }
+        } else {
+            allowOk = amdgpu::n1c_app_allowed(comm, &struck, &denied, &strict);
+        }
+    }
     const OpenDecision appDecision = app_refine(baseDecision, uid, appsEnabled, allowOk);
     if (!appDecision.admit) return false;
 
-    *outRole = kRoleApp;
+    *outRole = isVideoHelper ? kRoleVideoHelper : kRoleApp;
     *outAppKey = rdna4a_comm_key(comm);
     return true;
 }
@@ -229,16 +308,20 @@ void IOAccelGarnetNativeClient::closeSession(const char *how) {
     if (__atomic_exchange_n(&fOpen, 0u, __ATOMIC_SEQ_CST) == 0u) return;
     __atomic_store_n(&fHelloDone, 0u, __ATOMIC_RELEASE);
     const amdgpu::N1cRef ref = fRef;
-    // Drain all pending timeline async waiters and software-queued submits BEFORE releasing
-    // client/session state so IH/workloop completion can never UAF a dead client.
+    uint64_t lastSub = 0ull, accumNs = 0ull;
+    if (read_session_gpu_time_live(ref, &lastSub, &accumNs)) {
+        gpu_time_cache_store(this, lastSub, accumNs);
+    }
+    // Wake blocked timeline waiters and drain in-flight externalMethod/memory ops BEFORE
+    // unmapping or freeing the session slot so no in-flight op can race with teardown.
     amdgpu::n1c_timeline_drain_for_close(ref);
+    while (__atomic_load_n(&fInFlight, __ATOMIC_SEQ_CST) != 0u) {
+        IOSleep(1);
+    }
     rdna4disp_on_ws_client_closed(fRole == kRoleWindowServer);
     IOUserClient *ownerUc = fDelegateClient ? fDelegateClient : this;
     amdgpu::n1c_unmap_for_close(ref, ownerUc);
     amdgpu::n1c_close(ref, how);
-    while (__atomic_load_n(&fInFlight, __ATOMIC_SEQ_CST) != 0u) {
-        IOSleep(1);
-    }
     fRef = amdgpu::N1cRef{};
 }
 
@@ -293,18 +376,25 @@ void IOAccelGarnetNativeClient::closeDelegated(bool releaseSelf) {
 bool IOAccelGarnetNativeClient::readGpuTime(uint64_t *lastSubmittedAbsTime,
                                             uint64_t *accumulatedGpuTimeNs) const {
     amdgpu::N1cRef ref {};
-    if (!enterClientOp(&ref)) return false;
-    uint64_t gpuNs = 0ull;
-    const bool ok = amdgpu::n1c_read_session_gpu_time(ref, &gpuNs);
-    leaveClientOp();
-    if (!ok) return false;
-    if (accumulatedGpuTimeNs) *accumulatedGpuTimeNs = gpuNs;
-    if (lastSubmittedAbsTime) {
-        uint64_t now = 0ull;
-        clock_get_uptime(&now);
-        *lastSubmittedAbsTime = now;
+    if (enterClientOp(&ref)) {
+        uint64_t lastSub = 0ull, gpuNs = 0ull;
+        const bool ok = read_session_gpu_time_live(ref, &lastSub, &gpuNs);
+        leaveClientOp();
+        if (ok) {
+            if (lastSubmittedAbsTime) *lastSubmittedAbsTime = lastSub;
+            if (accumulatedGpuTimeNs) *accumulatedGpuTimeNs = gpuNs;
+            return true;
+        }
     }
-    return true;
+    uint64_t cachedSub = 0ull, cachedNs = 0ull;
+    if (gpu_time_cache_load(this, &cachedSub, &cachedNs)) {
+        if (lastSubmittedAbsTime) *lastSubmittedAbsTime = cachedSub;
+        if (accumulatedGpuTimeNs) *accumulatedGpuTimeNs = cachedNs;
+        return true;
+    }
+    if (lastSubmittedAbsTime) *lastSubmittedAbsTime = 0ull;
+    if (accumulatedGpuTimeNs) *accumulatedGpuTimeNs = 0ull;
+    return false;
 }
 
 bool IOAccelGarnetNativeClient::start(IOService *provider) {
@@ -330,6 +420,7 @@ void IOAccelGarnetNativeClient::stop(IOService *provider) {
 
 void IOAccelGarnetNativeClient::free(void) {
     closeSession("free");
+    gpu_time_cache_erase(this);
     if (fDriver) {
         fDriver->release();
         fDriver = nullptr;
@@ -347,7 +438,6 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         const IOAccelGarnetNativeClient *self;
         ~ClientOpGuard() { self->leaveClientOp(); }
     } opGuard { this };
-    (void)ref;
     if (args->structureInputDescriptor != nullptr || args->structureOutputDescriptor != nullptr) {
         return kIOReturnBadArgument;
     }
@@ -404,7 +494,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
     switch (sel) {
     case RDNA4N_SEL_HELLO: {
         const IOReturn rc = amdgpu::n1c_hello(
-            fRef, args->scalarInput[0], args->scalarInput[1], args->scalarOutput);
+            ref, args->scalarInput[0], args->scalarInput[1], args->scalarOutput);
         if (rc == kIOReturnSuccess) {
             __atomic_store_n(&fHelloDone, 1u, __ATOMIC_RELEASE);
         }
@@ -415,7 +505,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         rdna4n_info info {};
         uint64_t chipWords[RDNA4N_CHIP_INFO_WORDS] {};
         uint64_t *chipPtr = (soc == RDNA4N_CHIP_INFO_WORDS) ? chipWords : nullptr;
-        const IOReturn rc = amdgpu::n1c_query_info(fRef, &info, chipPtr);
+        const IOReturn rc = amdgpu::n1c_query_info(ref, &info, chipPtr);
         if (rc != kIOReturnSuccess) return rc;
         memcpy(args->structureOutput, &info, sizeof(info));
         args->structureOutputSize = sizeof(info);
@@ -431,7 +521,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         const uint64_t count = args->scalarInput[1];
         uint32_t regs[16] {};
         const IOReturn rc = amdgpu::n1c_read_regs(
-            fRef, args->scalarInput[0], count, args->scalarInput[2], regs);
+            ref, args->scalarInput[0], count, args->scalarInput[2], regs);
         if (rc != kIOReturnSuccess) return rc;
         const uint32_t outBytes = static_cast<uint32_t>(count) * sizeof(uint32_t);
         memcpy(args->structureOutput, regs, outBytes);
@@ -442,23 +532,23 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
     case RDNA4N_SEL_BOCREATE: {
         rdna4n_gem_create_in in {};
         memcpy(&in, args->structureInput, sizeof(in));
-        return amdgpu::n1c_bo_create(fRef, &in, args->scalarOutput);
+        return amdgpu::n1c_bo_create(ref, &in, args->scalarOutput);
     }
 
     case RDNA4N_SEL_BOFREE:
-        return amdgpu::n1c_bo_free(fRef, args->scalarInput[0]);
+        return amdgpu::n1c_bo_free(ref, args->scalarInput[0]);
 
     case RDNA4N_SEL_GEMVA: {
         rdna4n_gem_va in {};
         memcpy(&in, args->structureInput, sizeof(in));
-        return amdgpu::n1c_gem_va(fRef, &in);
+        return amdgpu::n1c_gem_va(ref, &in);
     }
 
     case RDNA4N_SEL_CTX: {
         rdna4n_ctx in {};
         rdna4n_ctx out {};
         memcpy(&in, args->structureInput, sizeof(in));
-        const IOReturn rc = amdgpu::n1c_ctx(fRef, &in, &out);
+        const IOReturn rc = amdgpu::n1c_ctx(ref, &in, &out);
         if (rc != kIOReturnSuccess) return rc;
         memcpy(args->structureOutput, &out, sizeof(out));
         args->structureOutputSize = sizeof(out);
@@ -467,7 +557,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
 
     case RDNA4N_SEL_SUBMIT: {
         uint64_t seq = 0ull;
-        const IOReturn rc = amdgpu::n1c_submit(fRef, args->structureInput, sis, &seq);
+        const IOReturn rc = amdgpu::n1c_submit(ref, args->structureInput, sis, &seq);
         if (rc == kIOReturnSuccess) {
             args->scalarOutput[0] = seq;
         }
@@ -478,8 +568,8 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         uint64_t out3[3] {};
         const uint64_t seq = args->scalarInput[0];
         const IOReturn rc = (garnet_seq_ring_kind(seq) == GARNET_RING_KIND_SDMA)
-                                ? amdgpu::n1c_sdma_wait(fRef, seq, args->scalarInput[1], out3)
-                                : amdgpu::n1c_wait(fRef, seq, args->scalarInput[1], out3);
+                                ? amdgpu::n1c_sdma_wait(ref, seq, args->scalarInput[1], out3)
+                                : amdgpu::n1c_wait(ref, seq, args->scalarInput[1], out3);
         args->scalarOutput[0] = out3[0];
         args->scalarOutput[1] = out3[1];
         args->scalarOutput[2] = out3[2];
@@ -489,7 +579,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
     case RDNA4N_SEL_SCAN_QUERY: {
         bind_dcn_for_scanout(fDriver);
         rdna4n_scan_query q {};
-        const IOReturn rc = amdgpu::n1c_scan_query(fRef, &q);
+        const IOReturn rc = amdgpu::n1c_scan_query(ref, &q);
         if (rc != kIOReturnSuccess) return rc;
         memcpy(args->structureOutput, &q, sizeof(q));
         args->structureOutputSize = sizeof(q);
@@ -498,26 +588,26 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
 
     case RDNA4N_SEL_SCAN_ACQUIRE: {
         bind_dcn_for_scanout(fDriver);
-        return amdgpu::n1c_scan_acquire(fRef, args->scalarInput[0], args->scalarOutput);
+        return amdgpu::n1c_scan_acquire(ref, args->scalarInput[0], args->scalarOutput);
     }
 
     case RDNA4N_SEL_SCAN_REGISTER: {
         bind_dcn_for_scanout(fDriver);
         rdna4n_scan_reg in {};
         memcpy(&in, args->structureInput, sizeof(in));
-        return amdgpu::n1c_scan_register(fRef, &in, args->scalarOutput);
+        return amdgpu::n1c_scan_register(ref, &in, args->scalarOutput);
     }
 
     case RDNA4N_SEL_SCAN_PRESENT: {
         bind_dcn_for_scanout(fDriver);
         return amdgpu::n1c_scan_present(
-            fRef, args->scalarInput[0], args->scalarInput[1], args->scalarOutput);
+            ref, args->scalarInput[0], args->scalarInput[1], args->scalarOutput);
     }
 
     case RDNA4N_SEL_SCAN_STATUS: {
         bind_dcn_for_scanout(fDriver);
         rdna4n_scan_status st {};
-        const IOReturn rc = amdgpu::n1c_scan_status(fRef, &st);
+        const IOReturn rc = amdgpu::n1c_scan_status(ref, &st);
         if (rc != kIOReturnSuccess) return rc;
         memcpy(args->structureOutput, &st, sizeof(st));
         args->structureOutputSize = sizeof(st);
@@ -525,14 +615,14 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
     }
 
     case RDNA4N_SEL_SCAN_RELEASE:
-        return amdgpu::n1c_scan_release(fRef, args->scalarOutput);
+        return amdgpu::n1c_scan_release(ref, args->scalarOutput);
 
     case RDNA4N_SEL_BO_IMPORT_HOST: {
         if (!import_caller_ok(current_task(), fTask)) {
             return kIOReturnNotPermitted;
         }
         return amdgpu::n1c_bo_import_host(
-            fRef, fTask,
+            ref, fTask,
             args->scalarInput[0], args->scalarInput[1],
             args->scalarInput[2], args->scalarInput[3],
             args->scalarOutput);
@@ -544,7 +634,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         memcpy(&in, args->structureInput, sizeof(in));
         uint64_t seq = 0ull;
         const IOReturn rc = amdgpu::n1c_buffer_op(
-            fRef, &in, sel == RDNA4N_SEL_BUFFER_FILL, &seq);
+            ref, &in, sel == RDNA4N_SEL_BUFFER_FILL, &seq);
         if (rc == kIOReturnSuccess) {
             args->scalarOutput[0] = seq;
         }
@@ -553,7 +643,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
 
     case RDNA4N_SEL_QUERY_VIDEO: {
         rdna4n_video_info vi {};
-        const IOReturn rc = amdgpu::n1c_query_video(fRef, &vi);
+        const IOReturn rc = amdgpu::n1c_query_video(ref, &vi);
         if (rc != kIOReturnSuccess) return rc;
         memcpy(args->structureOutput, &vi, sizeof(vi));
         args->structureOutputSize = sizeof(vi);
@@ -562,7 +652,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
 
     case RDNA4N_SEL_QUERY_TIMESTAMP: {
         uint64_t ticks = 0ull;
-        const IOReturn rc = amdgpu::n1c_query_timestamp(fRef, &ticks);
+        const IOReturn rc = amdgpu::n1c_query_timestamp(ref, &ticks);
         if (rc == kIOReturnSuccess) {
             args->scalarOutput[0] = ticks;
         }
@@ -573,7 +663,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         rdna4n_sdma_ring_alloc_in in {};
         rdna4n_sdma_ring_alloc_out out {};
         memcpy(&in, args->structureInput, sizeof(in));
-        const IOReturn rc = amdgpu::n1c_sdma_ring_alloc(fRef, &in, &out);
+        const IOReturn rc = amdgpu::n1c_sdma_ring_alloc(ref, &in, &out);
         if (rc == kIOReturnSuccess) {
             memcpy(args->structureOutput, &out, sizeof(out));
             args->structureOutputSize = sizeof(out);
@@ -582,11 +672,11 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
     }
 
     case RDNA4N_SEL_SDMA_RING_FREE:
-        return amdgpu::n1c_sdma_ring_free(fRef, static_cast<uint32_t>(args->scalarInput[0]));
+        return amdgpu::n1c_sdma_ring_free(ref, static_cast<uint32_t>(args->scalarInput[0]));
 
     case RDNA4N_SEL_SDMA_SUBMIT: {
         rdna4n_sdma_submit_out out {};
-        const IOReturn rc = amdgpu::n1c_sdma_submit(fRef, args->structureInput, sis, &out);
+        const IOReturn rc = amdgpu::n1c_sdma_submit(ref, args->structureInput, sis, &out);
         if (rc == kIOReturnSuccess) {
             memcpy(args->structureOutput, &out, sizeof(out));
             args->structureOutputSize = sizeof(out);
@@ -596,7 +686,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
 
     case RDNA4N_SEL_SDMA_QUERY: {
         rdna4n_sdma_query_out out {};
-        const IOReturn rc = amdgpu::n1c_sdma_query(fRef, &out);
+        const IOReturn rc = amdgpu::n1c_sdma_query(ref, &out);
         if (rc == kIOReturnSuccess) {
             memcpy(args->structureOutput, &out, sizeof(out));
             args->structureOutputSize = sizeof(out);
@@ -609,7 +699,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         rdna4n_iosurf_shadow_bind_out out {};
         memcpy(&in, args->structureInput, sizeof(in));
         const bool isWsOrAdmin = (fRole == kRoleWindowServer || fRole == kRoleAdmin);
-        const IOReturn rc = amdgpu::n1c_iosurf_shadow_bind(fRef, fTask, fRoute, isWsOrAdmin, &in, &out);
+        const IOReturn rc = amdgpu::n1c_iosurf_shadow_bind(ref, fTask, fRoute, isWsOrAdmin, &in, &out);
         memcpy(args->structureOutput, &out, sizeof(out));
         args->structureOutputSize = sizeof(out);
         return rc;
@@ -620,7 +710,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         rdna4n_iosurf_shadow_seed_out out {};
         memcpy(&in, args->structureInput, sizeof(in));
         const bool isWsOrAdmin = (fRole == kRoleWindowServer || fRole == kRoleAdmin);
-        const IOReturn rc = amdgpu::n1c_iosurf_shadow_seed(fRef, fTask, fRoute, isWsOrAdmin, &in, &out);
+        const IOReturn rc = amdgpu::n1c_iosurf_shadow_seed(ref, fTask, fRoute, isWsOrAdmin, &in, &out);
         memcpy(args->structureOutput, &out, sizeof(out));
         args->structureOutputSize = sizeof(out);
         return rc;
@@ -630,23 +720,23 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         rdna4n_timeline_create_in in {};
         rdna4n_timeline_create_out out {};
         memcpy(&in, args->structureInput, sizeof(in));
-        const IOReturn rc = amdgpu::n1c_timeline_create(fRef, fUid, &in, &out);
+        const IOReturn rc = amdgpu::n1c_timeline_create(ref, fUid, &in, &out);
         memcpy(args->structureOutput, &out, sizeof(out));
         args->structureOutputSize = sizeof(out);
         return rc;
     }
 
     case RDNA4N_SEL_TIMELINE_DESTROY:
-        return amdgpu::n1c_timeline_destroy(fRef, static_cast<uint32_t>(args->scalarInput[0]));
+        return amdgpu::n1c_timeline_destroy(ref, static_cast<uint32_t>(args->scalarInput[0]));
 
     case RDNA4N_SEL_TIMELINE_QUERY:
         return amdgpu::n1c_timeline_query(
-            fRef, static_cast<uint32_t>(args->scalarInput[0]), args->scalarOutput);
+            ref, static_cast<uint32_t>(args->scalarInput[0]), args->scalarOutput);
 
     case RDNA4N_SEL_TIMELINE_SIGNAL: {
         uint64_t newVal = 0ull;
         const IOReturn rc = amdgpu::n1c_timeline_signal(
-            fRef, static_cast<uint32_t>(args->scalarInput[0]), args->scalarInput[1], &newVal);
+            ref, static_cast<uint32_t>(args->scalarInput[0]), args->scalarInput[1], &newVal);
         if (rc == kIOReturnSuccess) args->scalarOutput[0] = newVal;
         return rc;
     }
@@ -655,7 +745,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         rdna4n_timeline_wait_in in {};
         rdna4n_timeline_wait_out out {};
         memcpy(&in, args->structureInput, sizeof(in));
-        const IOReturn rc = amdgpu::n1c_timeline_wait(fRef, &in, &out);
+        const IOReturn rc = amdgpu::n1c_timeline_wait(ref, &in, &out);
         memcpy(args->structureOutput, &out, sizeof(out));
         args->structureOutputSize = sizeof(out);
         return rc;
@@ -686,7 +776,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         const uint64_t portKey = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(args->asyncWakePort));
         bool alreadySignaled = false;
         const IOReturn rc = amdgpu::n1c_timeline_wait_async(
-            fRef, static_cast<uint32_t>(args->scalarInput[0]),
+            ref, static_cast<uint32_t>(args->scalarInput[0]),
             args->scalarInput[1], args->scalarInput[2],
             portKey, cbAddr, refcon,
             asyncRef, &alreadySignaled);
@@ -704,7 +794,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
     case RDNA4N_SEL_TIMELINE_EXPORT: {
         uint64_t tok = 0ull;
         const IOReturn rc = amdgpu::n1c_timeline_export(
-            fRef, static_cast<uint32_t>(args->scalarInput[0]), &tok);
+            ref, static_cast<uint32_t>(args->scalarInput[0]), &tok);
         if (rc == kIOReturnSuccess) args->scalarOutput[0] = tok;
         return rc;
     }
@@ -712,12 +802,12 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
     case RDNA4N_SEL_TIMELINE_IMPORT: {
         const bool isAdmin = (fRole == kRoleAdmin);
         return amdgpu::n1c_timeline_import(
-            fRef, fUid, isAdmin, args->scalarInput[0], args->scalarOutput);
+            ref, fUid, isAdmin, args->scalarInput[0], args->scalarOutput);
     }
 
     case RDNA4N_SEL_SUBMIT_TIMELINE: {
         rdna4n_cs_timeline_out out {};
-        const IOReturn rc = amdgpu::n1c_submit_timeline(fRef, args->structureInput, sis, &out);
+        const IOReturn rc = amdgpu::n1c_submit_timeline(ref, args->structureInput, sis, &out);
         if (rc == kIOReturnSuccess) {
             memcpy(args->structureOutput, &out, sizeof(out));
             args->structureOutputSize = sizeof(out);
@@ -729,14 +819,14 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         rdna4n_umq_create_in in {};
         rdna4n_umq_create_out out {};
         memcpy(&in, args->structureInput, sizeof(in));
-        const IOReturn rc = amdgpu::n1c_umq_create(fRef, &in, &out);
+        const IOReturn rc = amdgpu::n1c_umq_create(ref, &in, &out);
         memcpy(args->structureOutput, &out, sizeof(out));
         args->structureOutputSize = sizeof(out);
         return rc;
     }
 
     case RDNA4N_SEL_UMQ_DESTROY: {
-        return amdgpu::n1c_umq_destroy(fRef, static_cast<uint32_t>(args->scalarInput[0]));
+        return amdgpu::n1c_umq_destroy(ref, static_cast<uint32_t>(args->scalarInput[0]));
     }
 
     default:

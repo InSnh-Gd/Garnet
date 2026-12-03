@@ -34,6 +34,7 @@ namespace {
 
 static const char kAccelBundleId[] = "org.garnet.accel";
 constexpr uint32_t kPollSliceMs    = 25u;
+constexpr uint32_t kCancelWaitMs   = 1000u;
 
 struct CapTimer {
     GarnetDriver       *driver;   // retained for the cap timer's lifetime
@@ -516,8 +517,13 @@ void garnet_boot_cancel(GarnetDriver *d) {
 
     IOLockLock(gSeq.lock);
     IOLockWakeup(gSeq.lock, &gSeq.wakeEvent, false);
-    while (gSeq.threadRunning != 0u) {
-        (void)IOLockSleep(gSeq.lock, &gSeq.doneEvent, THREAD_UNINT);
+    if (gSeq.threadRunning != 0u) {
+        AbsoluteTime deadline = 0;
+        clock_interval_to_deadline(kCancelWaitMs, kMillisecondScale, &deadline);
+        while (gSeq.threadRunning != 0u) {
+            const int wr = IOLockSleepDeadline(gSeq.lock, &gSeq.doneEvent, deadline, THREAD_UNINT);
+            if (wr == THREAD_TIMED_OUT) break;
+        }
     }
     IOLockUnlock(gSeq.lock);
 

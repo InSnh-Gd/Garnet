@@ -108,12 +108,16 @@ namespace SMUTable {
     constexpr uint32_t DRIVER_INFO            = 10;
 }
 
+constexpr uint64_t kSMUDriverTableVRAMOffset = 0x0E00000ull; // +14 MiB inside our VRAM region
+constexpr uint64_t kSMUDriverTableSize       = 0x10000ull;   // 64 KiB PMFW driver table
+
 namespace SMUPowerState {
-    constexpr uint32_t Auto = 0u;
-    constexpr uint32_t Low  = 1u;
-    constexpr uint32_t Mid  = 2u;
-    constexpr uint32_t High = 3u;
-    constexpr uint32_t Peak = 4u;
+    constexpr uint32_t Auto    = 0u;
+    constexpr uint32_t Low     = 1u;
+    constexpr uint32_t Nominal = 2u;
+    constexpr uint32_t Mid     = Nominal;
+    constexpr uint32_t High    = 3u;
+    constexpr uint32_t Peak    = 4u;
 }
 
 struct SmuMetrics {
@@ -290,7 +294,7 @@ bool          smu_display_wake_pin_allowed(const SMUContext &smu);
 kern_return_t smu_repin_uclk_after_wake(const DeviceContext &dev, SMUContext &smu,
                                         uint32_t expectedSmuVersion);
 
-kern_return_t smu_hw_init(const DeviceContext &dev, SMUContext &smu, uint64_t driverTableMc = 0);
+kern_return_t smu_hw_init(DeviceContext &dev, SMUContext &smu, uint64_t driverTableMc = 0);
 void          smu_hw_fini(const DeviceContext &dev, SMUContext &smu);
 
 // ---- S3 / Mode-1 Reset / Runtime PM BACO-BAMACO (smu_v14_0.cpp) ----

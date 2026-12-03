@@ -367,7 +367,7 @@ void test_kernel_abi_source_pins(Suite &s, const std::string &root) {
             "kernel client and native engine sources readable");
     s.check(nc.find("selector_wire_args_ok(") != std::string::npos,
             "GarnetNativeClient.cpp enforces declarative selector_wire_args_ok table");
-    s.check(nc.find("n1c_ctx(fRef, &in, &out)") != std::string::npos &&
+    s.check(nc.find("n1c_ctx(ref, &in, &out)") != std::string::npos &&
             vm.find("IOReturn n1c_ctx(const N1cRef &ref, const rdna4n_ctx *in, rdna4n_ctx *out)") != std::string::npos,
             "RDNA4N_SEL_CTX returns rdna4n_ctx via structureOutput");
     s.check(vm.find("IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo)") != std::string::npos &&
