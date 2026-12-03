@@ -191,14 +191,11 @@ static bool str_eq_nocase(const char *a, const char *b) {
 
 bool gm_pm4_runtime_enabled(const char *env_override) {
     const char *val = env_override ? env_override : getenv("GARNET_NATIVE_PM4");
-    if (!val || val[0] == '\0') return true;
-    if (strcmp(val, "0") == 0 ||
-        str_eq_nocase(val, "false") ||
-        str_eq_nocase(val, "off") ||
-        str_eq_nocase(val, "no")) {
-        return false;
-    }
-    return true;
+    if (!val || val[0] == '\0') return false;
+    return strcmp(val, "1") == 0 ||
+           str_eq_nocase(val, "true") ||
+           str_eq_nocase(val, "on") ||
+           str_eq_nocase(val, "yes");
 }
 
 /* ---- Little-endian unaligned helpers ---- */

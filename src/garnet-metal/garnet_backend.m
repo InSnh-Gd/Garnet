@@ -1189,55 +1189,57 @@ static void gm_init_v030_hotpaths(void) {
     (void)gm_db_mgr_init(&RDNA4R.descBufMgr, &RDNA4R.coreDev,
                          GM_DB_DEFAULT_RES_RING_BYTES, GM_DB_DEFAULT_SMP_RING_BYTES);
 
-    /* Native GFX12 PM4 VRAM code-heap + IB ring (shares RADV's VMID via radv_darwin_rdna4n_call;
-     * fails closed to RADV if Mesa's selector allowlist or BDA allocation is unavailable). */
+    /* Native GFX12 PM4 VRAM code-heap + IB ring (opt-in via GARNET_NATIVE_PM4=1;
+     * shares RADV's VMID via radv_darwin_rdna4n_call and fails closed to RADV). */
     const uint32_t gcVer = gm_hotpath_derive_gc_version(RDNA4R.coreDev.props.deviceID);
     gm_pm4_shader_cache_t *pm4CachePtr = NULL;
-    const size_t codeHeapBytes = 4u * 1024u * 1024u;
-    const size_t ibRingBytes = 256u * 1024u;
-    if (gm_alloc_bda_mapped_bo(codeHeapBytes, &RDNA4R.pm4CodeBuf, &RDNA4R.pm4CodeMem,
-                               &RDNA4R.pm4CodePtr, &RDNA4R.pm4CodeVa)) {
-        char pm4DiskDir[GM_XLATE_PATH_MAX] = { 0 };
-        if (RDNA4R.cachePlan.disk_writes_allowed && RDNA4R.cachePlan.cache_root[0]) {
-            snprintf(pm4DiskDir, sizeof(pm4DiskDir), "%s/pm4-shaders", RDNA4R.cachePlan.cache_root);
-            (void)mkdir(pm4DiskDir, 0700);
-        }
-        if (gm_pm4_shader_cache_init(&RDNA4R.pm4ShaderCache, gcVer, RDNA4R.pm4CodeVa,
-                                     (uint8_t *)RDNA4R.pm4CodePtr, codeHeapBytes,
-                                     GM_PM4_CACHE_DEFAULT_SLOTS,
-                                     pm4DiskDir[0] ? pm4DiskDir : NULL) == GM_PM4_OK) {
-            RDNA4R.pm4CacheReady = YES;
-            pm4CachePtr = &RDNA4R.pm4ShaderCache;
-        }
-    }
-
     gm_hotpath_submit_ops_t submitOps;
     memset(&submitOps, 0, sizeof(submitOps));
-    gm_radv_rdna4n_call_fn rdna4nCall = g_radvHandle
-        ? (gm_radv_rdna4n_call_fn)dlsym(g_radvHandle, "radv_darwin_rdna4n_call") : NULL;
-    if (rdna4nCall) {
-        /* Probe whether this Mesa build permits RDNA4N_SEL_CTX + RDNA4N_SEL_WAITSEQ
-         * on RADV's VMID (returns -EPERM on scanout-only Mesa builds -> fail closed). */
-        struct rdna4n_ctx ctxIn = { .op = RDNA4N_CTX_OP_ALLOC, .flags = 0u, .ctx_id = 0u, .priority = 0 };
-        struct rdna4n_ctx ctxOut = { 0 };
-        size_t ctxOutSz = sizeof(ctxOut);
-        uint64_t waitIn[3] = { 0ull, 0ull, 0ull };
-        uint64_t waitOut[3] = { 0ull, 0ull, 0ull };
-        uint32_t waitOutCnt = 3u;
-        if (rdna4nCall(RDNA4R.dev, RDNA4N_SEL_CTX, NULL, 0u, &ctxIn, sizeof(ctxIn),
-                       NULL, NULL, &ctxOut, &ctxOutSz) == 0 &&
-            rdna4nCall(RDNA4R.dev, RDNA4N_SEL_WAITSEQ, waitIn, 3u, NULL, 0u,
-                       waitOut, &waitOutCnt, NULL, NULL) == 0 &&
-            gm_alloc_bda_mapped_bo(ibRingBytes, &RDNA4R.pm4IbBuf, &RDNA4R.pm4IbMem,
-                                   &RDNA4R.pm4IbPtr, &RDNA4R.pm4IbVa)) {
-            RDNA4R.pm4IbSize = (uint32_t)ibRingBytes;
-            RDNA4R.pm4CtxId = ctxOut.ctx_id;
-            gm_pm4_ib_ring_init(&RDNA4R.pm4IbRing, (uint32_t)ibRingBytes);
-            g_pm4Transport.call_fn = rdna4nCall;
-            g_pm4Transport.ctx_id = ctxOut.ctx_id;
-            submitOps.ctx = &g_pm4Transport;
-            submitOps.submit_ib_fn = gm_pm4_darwin_submit_ib;
-            submitOps.wait_seq_fn = gm_pm4_darwin_wait_seq;
+    if (gm_pm4_runtime_enabled(NULL)) {
+        const size_t codeHeapBytes = 4u * 1024u * 1024u;
+        const size_t ibRingBytes = 256u * 1024u;
+        if (gm_alloc_bda_mapped_bo(codeHeapBytes, &RDNA4R.pm4CodeBuf, &RDNA4R.pm4CodeMem,
+                                   &RDNA4R.pm4CodePtr, &RDNA4R.pm4CodeVa)) {
+            char pm4DiskDir[GM_XLATE_PATH_MAX] = { 0 };
+            if (RDNA4R.cachePlan.disk_writes_allowed && RDNA4R.cachePlan.cache_root[0]) {
+                snprintf(pm4DiskDir, sizeof(pm4DiskDir), "%s/pm4-shaders", RDNA4R.cachePlan.cache_root);
+                (void)mkdir(pm4DiskDir, 0700);
+            }
+            if (gm_pm4_shader_cache_init(&RDNA4R.pm4ShaderCache, gcVer, RDNA4R.pm4CodeVa,
+                                         (uint8_t *)RDNA4R.pm4CodePtr, codeHeapBytes,
+                                         GM_PM4_CACHE_DEFAULT_SLOTS,
+                                         pm4DiskDir[0] ? pm4DiskDir : NULL) == GM_PM4_OK) {
+                RDNA4R.pm4CacheReady = YES;
+                pm4CachePtr = &RDNA4R.pm4ShaderCache;
+            }
+        }
+
+        gm_radv_rdna4n_call_fn rdna4nCall = g_radvHandle
+            ? (gm_radv_rdna4n_call_fn)dlsym(g_radvHandle, "radv_darwin_rdna4n_call") : NULL;
+        if (rdna4nCall) {
+            /* Probe whether this Mesa build permits RDNA4N_SEL_CTX + RDNA4N_SEL_WAITSEQ
+             * on RADV's VMID (returns -EPERM on scanout-only Mesa builds -> fail closed). */
+            struct rdna4n_ctx ctxIn = { .op = RDNA4N_CTX_OP_ALLOC, .flags = 0u, .ctx_id = 0u, .priority = 0 };
+            struct rdna4n_ctx ctxOut = { 0 };
+            size_t ctxOutSz = sizeof(ctxOut);
+            uint64_t waitIn[3] = { 0ull, 0ull, 0ull };
+            uint64_t waitOut[3] = { 0ull, 0ull, 0ull };
+            uint32_t waitOutCnt = 3u;
+            if (rdna4nCall(RDNA4R.dev, RDNA4N_SEL_CTX, NULL, 0u, &ctxIn, sizeof(ctxIn),
+                           NULL, NULL, &ctxOut, &ctxOutSz) == 0 &&
+                rdna4nCall(RDNA4R.dev, RDNA4N_SEL_WAITSEQ, waitIn, 3u, NULL, 0u,
+                           waitOut, &waitOutCnt, NULL, NULL) == 0 &&
+                gm_alloc_bda_mapped_bo(ibRingBytes, &RDNA4R.pm4IbBuf, &RDNA4R.pm4IbMem,
+                                       &RDNA4R.pm4IbPtr, &RDNA4R.pm4IbVa)) {
+                RDNA4R.pm4IbSize = (uint32_t)ibRingBytes;
+                RDNA4R.pm4CtxId = ctxOut.ctx_id;
+                gm_pm4_ib_ring_init(&RDNA4R.pm4IbRing, (uint32_t)ibRingBytes);
+                g_pm4Transport.call_fn = rdna4nCall;
+                g_pm4Transport.ctx_id = ctxOut.ctx_id;
+                submitOps.ctx = &g_pm4Transport;
+                submitOps.submit_ib_fn = gm_pm4_darwin_submit_ib;
+                submitOps.wait_seq_fn = gm_pm4_darwin_wait_seq;
+            }
         }
     }
 

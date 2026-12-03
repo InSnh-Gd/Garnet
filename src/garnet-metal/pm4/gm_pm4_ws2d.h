@@ -151,7 +151,7 @@ static inline gm_pm4_ws2d_matrix_t gm_pm4_ws2d_identity_matrix(void) {
 /*
  * Experimental opt-in gate for WindowServer 2D PM4 (default OFF behind RADV
  * dynamic_rendering + shader_object + descriptor_buffer).
- * Requires GARNET_NATIVE_PM4 != 0 AND explicit GARNET_NATIVE_PM4_WS=1.
+ * Requires explicit GARNET_NATIVE_PM4=1 AND GARNET_NATIVE_PM4_WS=1.
  */
 bool gm_pm4_ws2d_runtime_enabled(const char *global_env_override,
                                  const char *ws_env_override,

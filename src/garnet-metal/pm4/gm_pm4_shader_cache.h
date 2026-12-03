@@ -98,9 +98,9 @@ void gm_pm4_sha256_hex(const uint8_t digest[GM_PM4_SHA256_BYTES],
                        char out_hex[GM_PM4_SHA256_HEX_LEN + 1]);
 
 /*
- * Runtime kill-switch for GARNET_NATIVE_PM4.
+ * Runtime opt-in gate for GARNET_NATIVE_PM4.
  * Pass env_override == NULL to read getenv("GARNET_NATIVE_PM4").
- * Default is enabled (true) unless explicitly set to "0", "false", "off", or "no".
+ * Default is disabled (false) unless explicitly set to "1", "true", "on", or "yes".
  */
 bool gm_pm4_runtime_enabled(const char *env_override);
 

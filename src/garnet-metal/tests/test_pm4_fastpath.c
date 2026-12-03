@@ -146,23 +146,30 @@ static void test_sha256_and_kill_switch(void) {
     gm_pm4_sha256_hex(dig, hex);
     CHECK(strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0);
 
-    /* Kill-switch override tests */
+    /* Opt-in / kill-switch override tests (default OFF unless explicitly enabled) */
     CHECK(gm_pm4_runtime_enabled("1") == true);
     CHECK(gm_pm4_runtime_enabled("true") == true);
+    CHECK(gm_pm4_runtime_enabled("ON") == true);
+    CHECK(gm_pm4_runtime_enabled("yes") == true);
+    CHECK(gm_pm4_runtime_enabled("") == false);
     CHECK(gm_pm4_runtime_enabled("0") == false);
     CHECK(gm_pm4_runtime_enabled("false") == false);
     CHECK(gm_pm4_runtime_enabled("OFF") == false);
     CHECK(gm_pm4_runtime_enabled("no") == false);
 
-    /* Real GARNET_NATIVE_PM4 env variable check */
+    /* Real GARNET_NATIVE_PM4 env variable check (default OFF -> opt-in 1 -> kill-switch 0) */
+    CHECK(unsetenv("GARNET_NATIVE_PM4") == 0);
+    CHECK(gm_pm4_runtime_enabled(NULL) == false);
     CHECK(setenv("GARNET_NATIVE_PM4", "0", 1) == 0);
     CHECK(gm_pm4_runtime_enabled(NULL) == false);
     CHECK(setenv("GARNET_NATIVE_PM4", "1", 1) == 0);
     CHECK(gm_pm4_runtime_enabled(NULL) == true);
-    /* Real GARNET_NATIVE_PM4_WS env variable check (default OFF -> opt-in 1 -> kill-switch override) */
+    /* Real GARNET_NATIVE_PM4_WS env variable check (requires BOTH GARNET_NATIVE_PM4=1 and GARNET_NATIVE_PM4_WS=1) */
     CHECK(unsetenv("GARNET_NATIVE_PM4_WS") == 0);
     CHECK(unsetenv("GARNET_NATIVE_PM4") == 0);
     gm_pm4_fallback_reason_t ws_fb = GM_PM4_FB_NONE;
+    CHECK(gm_pm4_ws2d_runtime_enabled(NULL, NULL, &ws_fb) == false && ws_fb == GM_PM4_FB_KILL_SWITCH);
+    CHECK(setenv("GARNET_NATIVE_PM4", "1", 1) == 0);
     CHECK(gm_pm4_ws2d_runtime_enabled(NULL, NULL, &ws_fb) == false && ws_fb == GM_PM4_FB_WS2D_OPT_IN_REQUIRED);
     CHECK(setenv("GARNET_NATIVE_PM4_WS", "1", 1) == 0);
     CHECK(gm_pm4_ws2d_runtime_enabled(NULL, NULL, &ws_fb) == true && ws_fb == GM_PM4_FB_NONE);

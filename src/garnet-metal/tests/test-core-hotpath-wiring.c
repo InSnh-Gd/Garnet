@@ -286,7 +286,15 @@ static void test_pm4_compute_and_pipeline_binary_ingestion(void) {
     mock_pm4_transport_t tr = { 0 };
     gm_hotpath_submit_ops_t sops = { &tr, mock_submit_ib, mock_wait_seq };
 
+    /* Default OFF when GARNET_NATIVE_PM4 is unset. */
     gm_hotpath_router_t router;
+    gm_hotpath_router_init(&router, &dev, NULL, NULL, &cache, 0u, &sops);
+    assert(!router.pm4_compute_enabled);
+    assert(router.dedicated_compute_queue_ok);
+    gm_hotpath_router_destroy(&router);
+
+    /* Explicit opt-in via GARNET_NATIVE_PM4=1 enables native compute PM4. */
+    mock_vk_set_env(&mock, "GARNET_NATIVE_PM4", "1");
     gm_hotpath_router_init(&router, &dev, NULL, NULL, &cache, 0u, &sops);
     assert(router.pm4_compute_enabled);
     assert(router.dedicated_compute_queue_ok);
@@ -425,16 +433,25 @@ static void test_pm4_ws2d_modes_and_kgq_reemit_barrier(void) {
     mock_pm4_transport_t tr = { 0 };
     gm_hotpath_submit_ops_t sops = { &tr, mock_submit_ib, mock_wait_seq };
 
-    /* 1. Default OFF (GARNET_NATIVE_PM4_WS unset) -> routes to Modern RADV. */
+    /* 1. Default OFF (GARNET_NATIVE_PM4 unset) -> routes to Modern RADV. */
     gm_hotpath_router_t router;
     gm_hotpath_router_init(&router, &dev, NULL, NULL, &cache, 0u, &sops);
-    assert(!router.pm4_ws_enabled);
+    assert(!router.pm4_compute_enabled && !router.pm4_ws_enabled);
     gm_pm4_fallback_reason_t reason = GM_PM4_FB_NONE;
+    assert(gm_hotpath_select_render_route(&router, true, &pass, &reason) == GM_ROUTE_MODERN_RADV);
+    assert(reason == GM_PM4_FB_KILL_SWITCH);
+
+    /* 1b. GARNET_NATIVE_PM4=1 alone still leaves WS2D OFF until GARNET_NATIVE_PM4_WS=1. */
+    gm_hotpath_router_destroy(&router);
+    mock_vk_set_env(&mock, "GARNET_NATIVE_PM4", "1");
+    gm_hotpath_router_init(&router, &dev, NULL, NULL, &cache, 0u, &sops);
+    assert(router.pm4_compute_enabled && !router.pm4_ws_enabled);
     assert(gm_hotpath_select_render_route(&router, true, &pass, &reason) == GM_ROUTE_MODERN_RADV);
     assert(reason == GM_PM4_FB_WS2D_OPT_IN_REQUIRED);
 
     /* 2. Opt-in Compute-2D mode: runs on COMPUTE IP, does NOT set KGQ reemit flag. */
     gm_hotpath_router_destroy(&router);
+    mock_vk_set_env(&mock, "GARNET_NATIVE_PM4", "1");
     mock_vk_set_env(&mock, "GARNET_NATIVE_PM4_WS", "1");
     mock_vk_set_env(&mock, "GARNET_NATIVE_PM4_WS_MODE", "compute");
     gm_hotpath_router_init(&router, &dev, NULL, NULL, &cache, 0u, &sops);
