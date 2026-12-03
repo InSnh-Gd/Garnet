@@ -7,7 +7,7 @@ set -euo pipefail
 
 ROOT="${GARNET_VERIFY_ROOT:-}"
 PLISTBUDDY="${GARNET_VERIFY_PLISTBUDDY:-/usr/libexec/PlistBuddy}"
-EXPECT_VER="0.2.0"
+EXPECT_VER="0.2.1"
 
 fails=0
 
