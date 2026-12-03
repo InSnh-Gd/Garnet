@@ -1168,7 +1168,7 @@ VkResult garnet_mlfg_provider_init(const garnet_fx_vk_host_t *host, garnet_fx_pr
                                  GARNET_FX_PROV_CAP_COLOR_ONLY_FG |
                                  GARNET_FX_PROV_CAP_METAL4_FX |
                                  (has_fp8 ? GARNET_FX_PROV_CAP_FP8_WMMA : 0u);
-    out->provider_version_id = 0x00000201u; /* built-in 0.2.1 */
+    out->provider_version_id = 0x00000205u; /* built-in 0.2.5 */
     out->provider_name = "garnet-mlfg-wmma";
     out->configure = mlfg_prov_configure;
     return VK_SUCCESS;
