@@ -22,7 +22,7 @@ HEADERS := \
 BUNDLE := $(BUILD)/GarnetVADriver.bundle
 EXEC := $(BUNDLE)/Contents/MacOS/GarnetVADriver
 
-BASE_FLAGS := -target $(TARGET) $(CPPFLAGS) -I. -I../garnet-media-ext -I../garnet-metal $(CFLAGS) \
+BASE_FLAGS := -target $(TARGET) $(CPPFLAGS) -I. -I../garnet-media-ext -I../garnet-metal -I../garnet/src $(CFLAGS) \
 	-std=c11 -O2 -Wall -Wextra -Werror -fvisibility=hidden
 
 ifneq ($(strip $(VK_INCLUDE)),)

@@ -1,4 +1,5 @@
 #include "garnet_vt_device.h"
+#include "garnet_vcn5_native.h"
 #include "garnet_vt_debug.h"
 #include "garnet_vt_images.h"
 #include "garnet_vt_iosurface.h"
@@ -41,6 +42,11 @@ struct decode_emit_item {
 
 struct decoder {
     struct garnet_vt_device owner;
+    struct garnet_vcn5_session *nativeVcn;
+    enum garnet_vcn5_fallback_reason nativeFallback;
+    bool nativeActive;
+    uint8_t *nativeSample;
+    size_t nativeSampleCap;
     struct garnet_vt_session video;
     struct garnet_vt_profile profile;
     struct garnet_vt_h264_parameters h264;
@@ -174,6 +180,14 @@ static void decoder_slot_complete(void *ctxPtr, struct garnet_vt_ring_slot *slot
 static void destroy_decoder_now(void *session) {
     struct decoder *state = session;
     if (!state) return;
+    if (state->nativeVcn) {
+        garnet_vcn5_session_close(state->nativeVcn);
+        state->nativeVcn = NULL;
+        state->nativeActive = false;
+    }
+    free(state->nativeSample);
+    state->nativeSample = NULL;
+    state->nativeSampleCap = 0;
     const struct garnet_video_device *device = &state->owner.handles;
     for (uint32_t i = 0; i < GARNET_VT_INFLIGHT_SLOTS; ++i) {
         if (state->pendingFrames[i].active && state->pendingFrames[i].buffer)
@@ -612,8 +626,28 @@ static OSStatus start_decoder(VTVideoDecoderRef object, VTVideoDecoderSession ou
     state->pixelPoolExtent = visible;
     state->format = (CMVideoFormatDescriptionRef)CFRetain(format);
     state->output = output;
+
+    /* Default primary backend: Direct Native VCN 5.0 for H.264 / HEVC / AV1 (unless GARNET_VCN_NATIVE=0). */
+    const struct garnet_vcn5_profile_desc nativeProf = {
+        .codec = garnet_vcn5_codec_from_fourcc((uint32_t)state->codec),
+        .direction = GARNET_VCN5_DIR_DECODE,
+        .width = extent.width,
+        .height = extent.height,
+        .bit_depth = state->video.bitDepth ? state->video.bitDepth : 8u,
+        .full_range = fullRange,
+        .film_grain = (state->codec == kCMVideoCodecType_AV1) &&
+                      (state->av1Parameters.sequence.flags.film_grain_params_present != 0),
+    };
+    if (garnet_vcn5_session_open(&nativeProf, NULL, &state->nativeVcn, &state->nativeFallback) == GARNET_VCN5_OK) {
+        state->nativeActive = true;
+        state->nativeFallback = GARNET_VCN5_FALLBACK_NONE;
+    } else {
+        state->nativeActive = false;
+    }
+
     *storage = state;
-    VT_LOG("GARNET_VT start: ok\n");
+    VT_LOG("GARNET_VT start: ok native=%d fb=%s\n", state->nativeActive ? 1 : 0,
+           garnet_vcn5_fallback_reason_str(state->nativeFallback));
     return noErr;
 
 failed:
@@ -934,6 +968,91 @@ static OSStatus decode_vp9_frame(struct decoder *state, VTVideoDecoderFrame fram
     return emitted;
 }
 
+static void latch_native_decoder_fallback_locked(struct decoder *state,
+                                                 enum garnet_vcn5_fallback_reason reason) {
+    if (state->nativeVcn) {
+        garnet_vcn5_session_close(state->nativeVcn);
+        state->nativeVcn = NULL;
+    }
+    state->nativeActive = false;
+    if (state->nativeFallback == GARNET_VCN5_FALLBACK_NONE) state->nativeFallback = reason;
+}
+
+static bool try_native_decode_frame_locked(struct decoder *state, CMSampleBufferRef sample,
+                                           const uint8_t *prepacked, size_t prepackedBytes,
+                                           CVPixelBufferRef buffer,
+                                           const struct garnet_vt_surface *surface) {
+    if (!state->nativeActive || !state->nativeVcn || !surface) return false;
+    const uint8_t *bsPtr = prepacked;
+    size_t bsLen = prepackedBytes;
+    if (!bsPtr || bsLen == 0u) {
+        const size_t rawLen = garnet_vt_sample_length(sample);
+        if (!rawLen || rawLen > (32u << 20)) {
+            latch_native_decoder_fallback_locked(state, GARNET_VCN5_FALLBACK_SUBMIT_ERROR);
+            return false;
+        }
+        const size_t need = rawLen + 4096u;
+        if (need > state->nativeSampleCap) {
+            uint8_t *grown = realloc(state->nativeSample, need);
+            if (!grown) {
+                latch_native_decoder_fallback_locked(state, GARNET_VCN5_FALLBACK_SUBMIT_ERROR);
+                return false;
+            }
+            state->nativeSample = grown;
+            state->nativeSampleCap = need;
+        }
+        uint32_t sliceCount = 0u;
+        if (garnet_vt_pack_h26x_sample(sample, state->nativeSample, state->nativeSampleCap,
+                                       state->offsets, sizeof(state->offsets) / sizeof(state->offsets[0]),
+                                       &bsLen, &sliceCount) != VK_SUCCESS || bsLen == 0u) {
+            latch_native_decoder_fallback_locked(state, GARNET_VCN5_FALLBACK_SUBMIT_ERROR);
+            return false;
+        }
+        bsPtr = state->nativeSample;
+    }
+
+    const uint32_t depth = state->video.bitDepth ? state->video.bitDepth : 8u;
+    const uint32_t sampleBytes = (depth == 10u) ? 2u : 1u;
+    const struct garnet_vt_layout *ly = &surface->layout;
+    IOSurfaceRef ioSurf = buffer ? CVPixelBufferGetIOSurface(buffer) : NULL;
+    void *lockedBase = NULL;
+    if (ioSurf && garnet_vt_lock_iosurface(ioSurf, false) != NULL) {
+        lockedBase = IOSurfaceGetBaseAddress(ioSurf);
+    }
+
+    struct garnet_vcn5_decode_job job;
+    memset(&job, 0, sizeof(job));
+    job.bitstream = bsPtr;
+    job.bitstream_bytes = bsLen;
+    job.width = ly->width ? ly->width : state->coded.width;
+    job.height = ly->height ? ly->height : state->coded.height;
+    job.y_pitch = (ly->pitch[0] >= job.width * sampleBytes) ? (ly->pitch[0] / sampleBytes) : 0u;
+    job.uv_pitch = (ly->pitch[1] >= job.width * sampleBytes) ? (ly->pitch[1] / (2u * sampleBytes)) : 0u;
+    if (ly->offset[1] > ly->offset[0] && ly->offset[1] - ly->offset[0] <= UINT32_MAX) {
+        job.chroma_offset = (uint32_t)(ly->offset[1] - ly->offset[0]);
+    }
+    if (lockedBase && ly->bytes > ly->offset[0]) {
+        job.output_buf = (uint8_t *)lockedBase + ly->offset[0];
+        job.output_buf_bytes = (size_t)(ly->bytes - ly->offset[0]);
+    }
+    job.timeout_ns = GARNET_VCN5_DEFAULT_TIMEOUT_NS;
+
+    uint64_t fence = 0ull;
+    enum garnet_vcn5_status st = garnet_vcn5_session_submit_decode(state->nativeVcn, &job, &fence);
+    bool done = false;
+    if (st == GARNET_VCN5_OK && fence != 0ull) {
+        st = garnet_vcn5_session_query_fence(state->nativeVcn, fence, true,
+                                             GARNET_VCN5_DEFAULT_TIMEOUT_NS, &done, NULL);
+    }
+    if (lockedBase && ioSurf) garnet_vt_unlock_iosurface(ioSurf, false);
+    if (st == GARNET_VCN5_OK && done) return true;
+
+    const enum garnet_vcn5_fallback_reason fb =
+        (st == GARNET_VCN5_ERR_TIMEOUT) ? GARNET_VCN5_FALLBACK_TIMEOUT : GARNET_VCN5_FALLBACK_SUBMIT_ERROR;
+    latch_native_decoder_fallback_locked(state, fb);
+    return false;
+}
+
 static OSStatus decode_av1_frame(struct decoder *state, VTVideoDecoderFrame frame, CMSampleBufferRef sample,
                                  CMFormatDescriptionRef format, VTDecodeFrameFlags flags, VTDecodeInfoFlags *info) {
     const struct garnet_video_device *device = &state->owner.handles;
@@ -1005,6 +1124,25 @@ static OSStatus decode_av1_frame(struct decoder *state, VTVideoDecoderFrame fram
         }
         if (!garnet_vt_describe_iosurface(CVPixelBufferGetIOSurface(buffer), &surface))
             result = VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+
+    if (result == VK_SUCCESS && state->nativeActive && state->nativeVcn &&
+        summary.hasOutput && summary.frameCount == 1u &&
+        !summary.requiresSessionResize && !summary.sequenceBytes &&
+        buffer != NULL && slot != NULL &&
+        try_native_decode_frame_locked(state, sample, (const uint8_t *)slot->bitstream.mapping,
+                                       sampleBytes, buffer, &surface)) {
+        garnet_vt_ring_abort_slot(&state->ring, &state->imports, slot);
+        apply_color_attachments(state, format, buffer);
+        const VTVideoDecoderSession output = state->output;
+        pthread_mutex_unlock(&state->frameLock);
+        const bool drop = (flags & kVTDecodeFrame_DoNotOutputFrame) != 0;
+        const VTDecodeInfoFlags emittedFlags = drop ? kVTDecodeInfo_FrameDropped : 0;
+        if (info) *info = emittedFlags;
+        const OSStatus emitted = VTDecoderSessionEmitDecodedFrame(output, frame, noErr, emittedFlags,
+                                                                  drop ? NULL : buffer);
+        CVPixelBufferRelease(buffer);
+        return emitted;
     }
 
     struct garnet_vt_av1_dpb pendingAv1 = {0};
@@ -1114,9 +1252,23 @@ static OSStatus decode_frame(VTVideoDecoderRef object, VTVideoDecoderFrame frame
         return VTDecoderSessionEmitDecodedFrame(output, frame, kVTAllocationFailedErr, 0, NULL);
     }
     struct garnet_vt_surface surface = {0};
+    const bool surfaceOk = garnet_vt_describe_iosurface(CVPixelBufferGetIOSurface(buffer), &surface);
+    if (surfaceOk && state->nativeActive && state->nativeVcn &&
+        try_native_decode_frame_locked(state, sample, NULL, 0u, buffer, &surface)) {
+        apply_color_attachments(state, format, buffer);
+        const VTVideoDecoderSession output = state->output;
+        pthread_mutex_unlock(&state->frameLock);
+        const bool drop = (flags & kVTDecodeFrame_DoNotOutputFrame) != 0;
+        const VTDecodeInfoFlags emittedFlags = drop ? kVTDecodeInfo_FrameDropped : 0;
+        if (info) *info = emittedFlags;
+        const OSStatus emitted = VTDecoderSessionEmitDecodedFrame(output, frame, noErr, emittedFlags,
+                                                                  drop ? NULL : buffer);
+        CVPixelBufferRelease(buffer);
+        return emitted;
+    }
     struct garnet_vt_ring_slot *slot = NULL;
     struct decode_retire_ctx pollCtx = { .state = state, .emit = NULL };
-    VkResult result = garnet_vt_describe_iosurface(CVPixelBufferGetIOSurface(buffer), &surface)
+    VkResult result = surfaceOk
         ? garnet_vt_ring_acquire_slot(device, &state->ring, &state->imports, true, true,
                                       GARNET_VT_DEFAULT_TIMEOUT_NS, decoder_slot_complete, &pollCtx, &slot)
         : VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -1182,6 +1334,11 @@ static OSStatus finish_delayed_frames(VTVideoDecoderRef object) {
     struct decoder *state = *decoder_storage(object);
     if (!state) return kVTParameterErr;
     pthread_mutex_lock(&state->frameLock);
+    if (state->nativeActive && state->nativeVcn) {
+        if (garnet_vcn5_session_flush(state->nativeVcn, GARNET_VCN5_DEFAULT_TIMEOUT_NS) != GARNET_VCN5_OK) {
+            latch_native_decoder_fallback_locked(state, GARNET_VCN5_FALLBACK_TIMEOUT);
+        }
+    }
     const bool onEmitThread = state->emitActive && pthread_equal(state->emitThread, pthread_self());
     while (!state->invalidated &&
            (state->ring.inFlight > 0 || (!onEmitThread && state->pendingAsyncTasks > 0))) {

@@ -9,6 +9,7 @@ SIGN_ID ?= -
 
 VT_DIR := ../garnet-vt
 VT_CORE_SRCS := \
+	$(VT_DIR)/garnet_vcn5_native.c \
 	$(VT_DIR)/garnet_vt_av1.c \
 	$(VT_DIR)/garnet_vt_av1_decode.c \
 	$(VT_DIR)/garnet_vt_device.c \
@@ -37,7 +38,7 @@ EXEC := $(APPEX)/Contents/MacOS/GarnetVideoDec
 OBJ_DIR := $(BUILD)/obj
 VT_OBJS := $(patsubst $(VT_DIR)/%.c,$(OBJ_DIR)/%.o,$(VT_CORE_SRCS))
 
-COMMON_FLAGS := -target $(TARGET) $(CPPFLAGS) -I../garnet-metal -I$(VT_DIR) -I"$(VK_INCLUDE)" $(CFLAGS) \
+COMMON_FLAGS := -target $(TARGET) $(CPPFLAGS) -I../garnet-metal -I../garnet/src -I$(VT_DIR) -I"$(VK_INCLUDE)" $(CFLAGS) \
 	-O2 -Wall -Wextra -Werror -fvisibility=hidden -fapplication-extension
 
 .PHONY: all appex test clean
