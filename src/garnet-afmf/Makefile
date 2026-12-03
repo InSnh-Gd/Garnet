@@ -15,7 +15,7 @@ else
 LIB_EXT := so
 SHARED_FLAGS := -shared
 STAGE_LIB_PATH ?= $(abspath $(BUILD))/libgarnet_afmf_layer.so
-LDLIBS := -lpthread
+LDLIBS := -lpthread -ldl
 endif
 
 LAYER_LIB := $(BUILD)/libgarnet_afmf_layer.$(LIB_EXT)
@@ -32,8 +32,8 @@ $(BUILD) $(BUILD)/spv:
 
 layer: $(LAYER_LIB)
 
-$(LAYER_LIB): garnet_afmf_layer.c garnet_afmf_layer.h garnet_afmf_policy_pure.h garnet_afmf_shaders.h ../garnet-fx/garnet_mlfg.h | $(BUILD)
-	$(CC) $(CPPFLAGS) $(CFLAGS_COMMON) $(SHARED_FLAGS) $< $(LDFLAGS) $(LDLIBS) -o $@
+$(LAYER_LIB): garnet_afmf_layer.c garnet_afmf_layer.h garnet_afmf_policy_pure.h garnet_afmf_shaders.h ../garnet-fx/garnet_mlfg.h ../garnet-fx/garnet_fx_config_pure.h ../garnet-fx/garnet_plugin_host.h ../garnet-fx/garnet_plugin_host.c | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS_COMMON) $(SHARED_FLAGS) $< ../garnet-fx/garnet_plugin_host.c $(LDFLAGS) $(LDLIBS) -o $@
 
 manifest: $(LAYER_JSON)
 
@@ -49,8 +49,8 @@ shaders: $(SPV_OUTS)
 $(BUILD)/test-afmf-policy: tests/test_afmf_policy.c garnet_afmf_policy_pure.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS_TEST) -I. "$<" -lm -o "$@"
 
-$(BUILD)/test-afmf-layer: tests/test_afmf_layer.c garnet_afmf_layer.c garnet_afmf_layer.h garnet_afmf_policy_pure.h garnet_afmf_shaders.h | $(BUILD)
-	$(CC) $(CPPFLAGS) $(CFLAGS_TEST) -I. "$<" garnet_afmf_layer.c $(LDLIBS) -lm -o "$@"
+$(BUILD)/test-afmf-layer: tests/test_afmf_layer.c garnet_afmf_layer.c garnet_afmf_layer.h garnet_afmf_policy_pure.h garnet_afmf_shaders.h ../garnet-fx/garnet_fx_config_pure.h ../garnet-fx/garnet_plugin_host.h ../garnet-fx/garnet_plugin_host.c | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS_TEST) -I. "$<" garnet_afmf_layer.c ../garnet-fx/garnet_plugin_host.c $(LDLIBS) -lm -o "$@"
 
 $(BUILD)/test-afmf-shaders: tests/test_afmf_shaders.c garnet_afmf_shaders.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS_TEST) -I. "$<" -o "$@"

@@ -5,6 +5,7 @@
 #include "../garnet-fx/garnet_fx_denoised.h"
 #include "../garnet-fx/garnet_fx_loader.h"
 #include "../garnet-fx/garnet_mlfg.h"
+#include "../garnet-fx/garnet_plugin_host.h"
 
 typedef struct { const char *path; const char *sha; } GarnetFSR3Module;
 #if __has_include("garnet_fsr3_manifest.inc")
@@ -146,10 +147,21 @@ static uint64_t garnet_fsr4_host_features(const rdna4dc_matrix_caps *matrix) {
 
 static garnet_fx_vk_host_t garnet_fsr4_host;
 
+GARNET_INTERNAL garnet_fx_resolved_config_t garnet_fx_process_config(void) {
+    static garnet_fx_resolved_config_t cached;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSBundle *mainBundle = [NSBundle mainBundle];
+        const char *bundleId = mainBundle.bundleIdentifier ? mainBundle.bundleIdentifier.UTF8String : "";
+        const char *prog = getprogname() ?: "";
+        cached = garnet_fx_config_load_for_process(rdna4_is_ws() ? true : false, bundleId, prog);
+    });
+    return cached;
+}
+
 static BOOL garnet_fx_ensure_vk_host(const rdna4dc_matrix_caps **matrixOut) {
     if (!rdna4_radv_open(NULL)) return NO;
     const rdna4dc_matrix_caps *matrix = rdna4_metal3_caps().matrix;
-    if (!matrix || !matrix->count) return NO;
     if (matrixOut) *matrixOut = matrix;
     static VkCooperativeMatrixPropertiesKHR rows[RDNA4DC_MATRIX_MAX_ROWS];
     static dispatch_once_t hostOnce;
@@ -157,7 +169,8 @@ static BOOL garnet_fx_ensure_vk_host(const rdna4dc_matrix_caps **matrixOut) {
         const VkComponentTypeKHR components[] = {VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR,
             VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT,
             VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_COMPONENT_TYPE_UINT32_KHR};
-        for (size_t index = 0; index < matrix->count; ++index) {
+        const size_t rowCount = (matrix && matrix->count <= RDNA4DC_MATRIX_MAX_ROWS) ? matrix->count : 0u;
+        for (size_t index = 0; index < rowCount; ++index) {
             const rdna4dc_matrix_row *row = &matrix->rows[index];
             rows[index] = (VkCooperativeMatrixPropertiesKHR){
                 .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
@@ -176,8 +189,8 @@ static BOOL garnet_fx_ensure_vk_host(const rdna4dc_matrix_caps **matrixOut) {
             .queue_family = RDNA4R.qfi,
             .get_instance_proc_addr = rdna4_gipa,
             .get_device_proc_addr = vkGetDeviceProcAddr,
-            .matrix_count = (uint32_t)matrix->count,
-            .matrix_rows = rows,
+            .matrix_count = (uint32_t)rowCount,
+            .matrix_rows = rowCount ? rows : NULL,
             .vk_api_version = RDNA4R.vkApiVersion,
             .subgroup_size = RDNA4R.subgroupSize,
             .min_subgroup_size = RDNA4R.minSubgroupSize,
@@ -191,31 +204,65 @@ static BOOL garnet_fx_ensure_vk_host(const rdna4dc_matrix_caps **matrixOut) {
     return YES;
 }
 
+/* Deferred .garnetfx v1 plugin loader: dlopen runs on first interpolator creation,
+ * gated dynamically by plugin->required_host_features (never hardcoded to FP8). */
+static const garnet_fx_provider_t *garnet_v1_fg_plugin_provider(const garnet_fx_resolved_config_t *cfg) {
+    if (!cfg || !cfg->plugin_id[0]) return NULL;
+    if (!garnet_fx_ensure_vk_host(NULL)) return NULL;
+    static garnet_loaded_fg_plugin_t loadedPlugin;
+    static garnet_fx_provider_t adapterOps;
+    static BOOL pluginReady = NO;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        garnet_plugin_load_opts_t opts = {
+            .plugins_dir = NULL,
+            .host_features = garnet_fsr4_host.host_features,
+            .required_capabilities = GARNET_FG_CAP_ENGINE_ASSISTED,
+        };
+        garnet_plugin_load_status_t st = garnet_plugin_fg_load(cfg->plugin_id, &opts, &loadedPlugin);
+        if (st == GARNET_PLUGIN_LOAD_OK && garnet_plugin_fg_init_provider(&loadedPlugin, &adapterOps)) {
+            pluginReady = YES;
+            RDNA4LOG("MetalFX external plugin active: id=%s caps=0x%x req_feats=0x%llx host_feats=0x%llx",
+                loadedPlugin.plugin_id, loadedPlugin.vtable->capabilities,
+                (unsigned long long)loadedPlugin.vtable->required_host_features,
+                (unsigned long long)garnet_fsr4_host.host_features);
+        } else {
+            RDNA4LOG("MetalFX external plugin '%s' unavailable (status=%d: %s); falling back to built-in backend",
+                cfg->plugin_id, (int)st, loadedPlugin.last_error[0] ? loadedPlugin.last_error : "rejected");
+            garnet_plugin_fg_unload(&loadedPlugin);
+        }
+    });
+    return pluginReady ? &adapterOps : NULL;
+}
+
+/* Minimal legacy compat fallback for GARNET_FSR4_PROVIDER_PATH. */
 static const garnet_fx_provider_t *garnet_fsr4_provider(void) {
-    const rdna4g_metalfx_mode mode = rdna4g_metalfx_route(
-        rdna4_is_ws(), getenv("GARNET_METALFX_BACKEND"), getenv("GARNET_METALFX_FRAMEGEN"));
-    if (mode != RDNA4G_METALFX_AUTO && mode != RDNA4G_METALFX_FSR4) return NULL;
+    const garnet_fx_resolved_config_t cfg = garnet_fx_process_config();
+    if (cfg.upscaler == GARNET_FX_UPSCALER_OFF && cfg.framegen == GARNET_FX_FRAMEGEN_OFF) return NULL;
+    if (!cfg.legacy_fsr4_requested && cfg.framegen != GARNET_FX_FRAMEGEN_AUTO && cfg.upscaler != GARNET_FX_UPSCALER_AUTO)
+        return NULL;
     const char *path = getenv("GARNET_FSR4_PROVIDER_PATH");
     if (!path || !path[0]) return NULL;
     const rdna4dc_matrix_caps *matrix = NULL;
-    if (!garnet_fx_ensure_vk_host(&matrix) || !(matrix->types & RDNA4DC_MATRIX_FP8)) return NULL;
+    if (!garnet_fx_ensure_vk_host(&matrix) || !matrix || !(matrix->types & RDNA4DC_MATRIX_FP8)) return NULL;
     static garnet_fx_loaded_provider_t loaded;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         if (garnet_fx_provider_load(&garnet_fsr4_host, &loaded)) {
-            RDNA4LOG("MetalFX external provider active: name=%s abi=v%u ver=0x%x caps=0x%x host_feats=0x%llx",
+            RDNA4LOG("MetalFX legacy external provider active: name=%s abi=v%u ver=0x%x caps=0x%x host_feats=0x%llx",
                 loaded.ops.provider_name ? loaded.ops.provider_name : "(unnamed)",
                 loaded.ops.abi_version, loaded.ops.provider_version_id, loaded.ops.provider_capabilities,
                 (unsigned long long)garnet_fsr4_host.host_features);
         } else {
-            RDNA4LOG("MetalFX external provider unavailable or rejected; falling back to built-in backend (MIT FSR 3.1.6 / ML-FG)");
+            RDNA4LOG("MetalFX legacy external provider unavailable or rejected; falling back to built-in backend");
         }
     });
     return loaded.handle ? &loaded.ops : NULL;
 }
 
 static const garnet_fx_provider_t *garnet_mlfg_provider(void) {
-    if (!garnet_fx_ensure_vk_host(NULL)) return NULL;
+    const rdna4dc_matrix_caps *matrix = NULL;
+    if (!garnet_fx_ensure_vk_host(&matrix) || !matrix || !matrix->count) return NULL;
     static garnet_fx_provider_t ops;
     static BOOL ready = NO;
     static dispatch_once_t once;
@@ -236,18 +283,42 @@ static const garnet_fx_provider_t *garnet_mlfg_provider(void) {
 }
 
 static const garnet_fx_provider_t *garnet_fx_select_provider(BOOL interpolation) {
-    const rdna4g_metalfx_mode mode = rdna4g_metalfx_route(
-        rdna4_is_ws(), getenv("GARNET_METALFX_BACKEND"), getenv("GARNET_METALFX_FRAMEGEN"));
+    const garnet_fx_resolved_config_t cfg = garnet_fx_process_config();
     if (!interpolation) {
+        if (cfg.upscaler == GARNET_FX_UPSCALER_FSR3) return NULL;
+        if (cfg.upscaler != GARNET_FX_UPSCALER_AUTO) return NULL;
         const garnet_fx_provider_t *ext = garnet_fsr4_provider();
         return (ext && ext->create_temporal_upscaler) ? ext : NULL;
     }
+
+    if (cfg.framegen == GARNET_FX_FRAMEGEN_OFF || cfg.framegen == GARNET_FX_FRAMEGEN_FSR3)
+        return NULL;
+
+    if (cfg.framegen == GARNET_FX_FRAMEGEN_PLUGIN) {
+        const garnet_fx_provider_t *plug = garnet_v1_fg_plugin_provider(&cfg);
+        if (plug) return plug;
+        /* Automatic silent fallback if external plugin fails LV/quarantine/feature checks. */
+        const garnet_fx_provider_t *mlfg = garnet_mlfg_provider();
+        if (mlfg && garnet_mlfg_has_trained_weights()) return mlfg;
+        return NULL;
+    }
+
+    if (cfg.framegen == GARNET_FX_FRAMEGEN_MLFG) {
+        const garnet_fx_provider_t *mlfg = garnet_mlfg_provider();
+        return mlfg;
+    }
+
+    /* AUTO: configured .garnetfx plugin -> legacy FSR4 provider -> trained ML-FG -> built-in FSR 3.1. */
+    if (cfg.plugin_id[0]) {
+        const garnet_fx_provider_t *plug = garnet_v1_fg_plugin_provider(&cfg);
+        if (plug) return plug;
+    }
     const garnet_fx_provider_t *ext = garnet_fsr4_provider();
     const BOOL hasExt = (ext && ext->create_frame_interpolator) ? YES : NO;
-    const garnet_fx_provider_t *mlfg = (mode == RDNA4G_METALFX_AUTO || mode == RDNA4G_METALFX_MLFG)
-        ? garnet_mlfg_provider() : NULL;
+    const garnet_fx_provider_t *mlfg = garnet_mlfg_provider();
     const rdna4g_fg_backend choice = rdna4g_fg_select(
-        mode, hasExt ? 1 : 0, mlfg ? 1 : 0,
+        cfg.legacy_fsr4_requested ? RDNA4G_METALFX_FSR4 : RDNA4G_METALFX_AUTO,
+        hasExt ? 1 : 0, mlfg ? 1 : 0,
         mlfg ? (garnet_mlfg_has_trained_weights() ? 1 : 0) : 0,
         getenv("GARNET_MLFG_ENABLE"), 1);
     if (choice == RDNA4G_FG_BACKEND_EXTERNAL) return ext;
@@ -261,12 +332,19 @@ static BOOL garnet_fsr3_denoised_available(void) {
 }
 
 GARNET_INTERNAL BOOL garnet_fx_available(BOOL interpolation) {
+    const garnet_fx_resolved_config_t cfg = garnet_fx_process_config();
+    if (interpolation && cfg.framegen == GARNET_FX_FRAMEGEN_OFF) return NO;
+    if (!interpolation && (cfg.upscaler == GARNET_FX_UPSCALER_OFF || cfg.upscaler == GARNET_FX_UPSCALER_APPLE))
+        return NO;
     const garnet_fx_provider_t *provider = garnet_fx_select_provider(interpolation);
     return (provider && (interpolation ? provider->create_frame_interpolator : provider->create_temporal_upscaler)) ||
         garnet_fsr3_available(interpolation);
 }
 
 GARNET_INTERNAL BOOL garnet_fx_denoised_available(void) {
+    const garnet_fx_resolved_config_t cfg = garnet_fx_process_config();
+    if (cfg.upscaler == GARNET_FX_UPSCALER_OFF || cfg.upscaler == GARNET_FX_UPSCALER_APPLE)
+        return NO;
     const garnet_fx_provider_t *provider = garnet_fsr4_provider();
     const garnet_fx_denoised_route_t route = garnet_fx_denoised_select_route(
         rdna4_is_ws(), getenv("GARNET_METALFX_BACKEND"),
@@ -282,6 +360,7 @@ GARNET_INTERNAL BOOL garnet_fx_denoised_available(void) {
     garnet_fsr3_denoised_upscaler *denoised;
     garnet_fsr3_framegen *interpolator;
     BOOL reversedDepth;
+    BOOL ownsFGMutex;
     int assetRoot;
     RDNA4Fence *history;
     const garnet_fx_provider_t *provider;
@@ -303,6 +382,7 @@ GARNET_INTERNAL BOOL garnet_fx_denoised_available(void) {
     garnet_fsr3_upscaler_destroy(scaler);
     garnet_fsr3_denoised_destroy(denoised);
     garnet_fsr3_framegen_destroy(interpolator);
+    if (ownsFGMutex) garnet_fg_owner_release(GARNET_FG_OWNER_METALFX);
     if (assetRoot >= 0) close(assetRoot);
 }
 @end
@@ -356,6 +436,14 @@ static VkResult garnet_fsr3_upload(void *context, const void *data, size_t bytes
     state->history = [[RDNA4Fence alloc] initWithDevice:_device];
     if (!state->history) return nil;
     state->reversedDepth = reversedDepth;
+    if (_kind == GarnetFXEffectFrameInterpolator) {
+        /* Prevent double interpolation if VK_LAYER_GARNET_afmf already owns framegen. */
+        if (!garnet_fg_owner_acquire(GARNET_FG_OWNER_METALFX)) {
+            RDNA4LOG_WARN("MetalFX frame interpolation skipped: AFMF already owns frame generation in this process");
+            return nil;
+        }
+        state->ownsFGMutex = YES;
+    }
     const garnet_fx_provider_t *provider = garnet_fx_select_provider(_kind == GarnetFXEffectFrameInterpolator);
     if (provider) {
         garnet_fx_create_fn create = NULL;

@@ -9,6 +9,8 @@
 #include "garnet_afmf_policy_pure.h"
 #include "garnet_afmf_shaders.h"
 #include "../garnet-fx/garnet_mlfg.h"
+#include "../garnet-fx/garnet_fx_config_pure.h"
+#include "../garnet-fx/garnet_plugin_host.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -86,6 +88,9 @@ typedef struct afmf_swapchain {
 
     const garnet_afmf_ml_backend_t *ml_backend;
     void *ml_ctx;
+    garnet_loaded_fg_plugin_t ext_plugin;
+    garnet_afmf_ml_backend_t ext_plugin_backend;
+    bool owns_fg_mutex;
 
     uint32_t in_flight_presents;
     bool destroyed;
@@ -719,6 +724,11 @@ static void afmf_destroy_swapchain_resources(afmf_swapchain_t *sc) {
     }
     sc->ml_ctx = NULL;
     sc->ml_backend = NULL;
+    garnet_plugin_fg_unload(&sc->ext_plugin);
+    if (sc->owns_fg_mutex) {
+        garnet_fg_owner_release(GARNET_FG_OWNER_AFMF);
+        sc->owns_fg_mutex = false;
+    }
 
     afmf_destroy_image_slot(dev, &sc->prev_color);
     afmf_destroy_image_slot(dev, &sc->curr_color);
@@ -931,7 +941,25 @@ static bool afmf_init_swapchain_resources(afmf_swapchain_t *sc) {
         goto fail;
     }
 
+    sc->owns_fg_mutex = garnet_fg_owner_acquire(GARNET_FG_OWNER_AFMF);
     sc->ml_backend = g_overrides.ml_backend;
+    if (!sc->ml_backend && sc->owns_fg_mutex) {
+        char bundle_id[512];
+        char exec_path[1024];
+        afmf_detect_process_identity(bundle_id, sizeof(bundle_id), exec_path, sizeof(exec_path));
+        garnet_fx_resolved_config_t fx_cfg = garnet_fx_config_load_for_process(false, bundle_id, exec_path);
+        if (fx_cfg.plugin_id[0] &&
+            (fx_cfg.framegen == GARNET_FX_FRAMEGEN_PLUGIN || fx_cfg.framegen == GARNET_FX_FRAMEGEN_AUTO)) {
+            garnet_plugin_load_opts_t popts = {0};
+            popts.required_capabilities = GARNET_FG_CAP_COLOR_ONLY;
+            if (garnet_plugin_fg_load(fx_cfg.plugin_id, &popts, &sc->ext_plugin) == GARNET_PLUGIN_LOAD_OK &&
+                garnet_plugin_fg_init_afmf_backend(&sc->ext_plugin, &sc->ext_plugin_backend)) {
+                sc->ml_backend = &sc->ext_plugin_backend;
+            } else {
+                garnet_plugin_fg_unload(&sc->ext_plugin);
+            }
+        }
+    }
     if (sc->ml_backend && sc->ml_backend->create && sc->ml_backend->dispatch && sc->ml_backend->destroy) {
         garnet_fx_vk_host_t ml_host = {0};
         ml_host.abi_version = GARNET_FX_PROVIDER_ABI_VERSION;
@@ -1522,7 +1550,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL afmf_QueuePresentKHR(
         dev->next_antilag_update(dev->device, &data);
     }
 
-    if (dec.interpolate && analysis_ran && sc->resources_ready &&
+    /* Never double-interpolate if MetalFX frame interpolation owns framegen in this process. */
+    if (!sc->owns_fg_mutex && dec.interpolate) {
+        sc->owns_fg_mutex = garnet_fg_owner_acquire(GARNET_FG_OWNER_AFMF);
+    }
+    const bool fg_mutex_ok = sc->owns_fg_mutex && (garnet_fg_owner_current() == GARNET_FG_OWNER_AFMF);
+    if (dec.interpolate && fg_mutex_ok && analysis_ran && sc->resources_ready &&
         dev->next_acquire_next_image && sc->image_count >= 3u) {
         uint32_t interp_idx = UINT32_MAX;
         VkResult ar = dev->next_acquire_next_image(

@@ -60,6 +60,10 @@ struct GarnetCLI {
                 return try cmdDenylist(rest)
             case "vulkan":
                 return try cmdVulkan(rest)
+            case "plugin":
+                return try cmdPlugin(rest)
+            case "fx":
+                return try cmdFX(rest)
             case "export-pcibarcompat":
                 return try cmdExportPCIBarCompat(rest)
             case "export-recovery-tool":
@@ -978,6 +982,12 @@ struct GarnetCLI {
           vulkan scan [--sysroot <dir>] [--json]
           vulkan steam <override|clear> <appid> [--vdf <path>] [--wsi-mode auto|metal|iosurface|vram-shadow] [--sysroot <dir>] [--json]
           vulkan bottle <list|enable|undo|run> [name] [--crossover-app <path>] [--dry-run] [--sysroot <dir>] [--json] [-- args...]
+          plugin list [--plugins-dir <dir>] [--json]
+          plugin probe <path-to-bundle-or-dylib> [--json]
+          plugin install <path-to-bundle-or-dylib> [--trust-quarantine] [--plugins-dir <dir>] [--json]
+          plugin remove <plugin-id> [--plugins-dir <dir>] [--json]
+          fx status [--app <bundle-id-or-exec>] [--config <path>] [--json]
+          fx set [--upscaler auto|fsr3|apple|off] [--framegen auto|fsr3|mlfg|plugin|off] [--plugin <id>] [--app <id>] [--clear-app <id>] [--config <path>] [--json]
           export-pcibarcompat [--payload <dir>] --out <dest-dir> [--json]
           export-recovery-tool [--payload <dir>] --out <dest-dir> [--json]
           export-anchor-injector [--payload <dir>] --out <dest-dir> [--json]

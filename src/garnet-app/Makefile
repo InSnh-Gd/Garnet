@@ -27,7 +27,7 @@ cli: $(CLI_BIN)
 
 $(CLI_BIN): $(CORE_SRCS) $(CLI_SRCS) | $(BUILD)
 	$(SWIFTC) $(SWIFT_FLAGS) $(CORE_SRCS) $(CLI_SRCS) \
-		-framework Foundation -framework CryptoKit -framework IOKit \
+		-framework Foundation -framework CryptoKit -framework IOKit -framework Security \
 		-o $@
 	strip -x $@
 	xattr -cr $@ 2>/dev/null || true
@@ -35,7 +35,7 @@ $(CLI_BIN): $(CORE_SRCS) $(CLI_SRCS) | $(BUILD)
 
 $(TEST_BIN): $(CORE_SRCS) $(TEST_SRCS) | $(BUILD)
 	$(SWIFTC) $(SWIFT_FLAGS) $(CORE_SRCS) $(TEST_SRCS) \
-		-framework Foundation -framework CryptoKit -framework IOKit \
+		-framework Foundation -framework CryptoKit -framework IOKit -framework Security \
 		-o $@
 
 test: $(TEST_BIN)
@@ -48,7 +48,7 @@ $(APP_BUNDLE): $(CORE_SRCS) $(APP_SRCS) $(CLI_BIN) Resources/Info.plist | $(BUIL
 	mkdir -p $(APP_BUNDLE)/Contents/MacOS $(APP_BUNDLE)/Contents/Resources
 	cp Resources/Info.plist $(APP_BUNDLE)/Contents/Info.plist
 	$(SWIFTC) $(SWIFT_FLAGS) $(CORE_SRCS) $(APP_SRCS) \
-		-framework SwiftUI -framework AppKit -framework Foundation -framework CryptoKit -framework IOKit \
+		-framework SwiftUI -framework AppKit -framework Foundation -framework CryptoKit -framework IOKit -framework Security \
 		-o $(APP_BUNDLE)/Contents/MacOS/Garnet
 	strip -x $(APP_BUNDLE)/Contents/MacOS/Garnet
 	cp $(CLI_BIN) $(APP_BUNDLE)/Contents/Resources/garnetctl

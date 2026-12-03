@@ -157,6 +157,8 @@ struct DetailView: View {
                 AppsTuningView(model: model)
             case .vulkan:
                 VulkanRoutingView(model: model)
+            case .metalfx:
+                MetalFXPluginsView(model: model)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -169,6 +171,7 @@ enum GarnetSection: String, CaseIterable, Identifiable {
     case status
     case apps
     case vulkan
+    case metalfx
 
     var id: String { rawValue }
 
@@ -179,6 +182,7 @@ enum GarnetSection: String, CaseIterable, Identifiable {
         case .status: return "Status & Denylist"
         case .apps: return "Apps & Tuning"
         case .vulkan: return "Vulkan"
+        case .metalfx: return "MetalFX & Plugins"
         }
     }
 
@@ -189,6 +193,7 @@ enum GarnetSection: String, CaseIterable, Identifiable {
         case .status: return "stethoscope"
         case .apps: return "speedometer"
         case .vulkan: return "cube.transparent"
+        case .metalfx: return "sparkles.rectangle.stack"
         }
     }
 }
@@ -214,6 +219,14 @@ final class GarnetAppModel: ObservableObject {
     @Published var selectedVulkanWSIMode: VulkanWSIPresentMode = .auto
     @Published var vulkanActionMessage: String = ""
     @Published var vulkanActionFailed: Bool = false
+
+    @Published var fxConfig: FXConfig = FXConfig()
+    @Published var installedFXPlugins: [FXInstalledPlugin] = []
+    @Published var fxProbeResults: [String: FXPluginProbeResult] = [:]
+    @Published var fxActionMessage: String = ""
+    @Published var fxActionFailed: Bool = false
+    @Published var pendingQuarantineInspection: FXPluginStaticInspection?
+    @Published var pendingQuarantineSourceURL: URL?
 
     @Published var installVulkanICD: Bool = false
     @Published var selectedInstallMode: OpenCoreInstallMode = .auxkc
@@ -304,7 +317,7 @@ final class GarnetAppModel: ObservableObject {
         let currentEnv = env
         let pURL = payloadURL
         Task { [weak self] in
-            let snap: (vInfo: VerifiedPayloadInfo?, pErr: String?, pf: PreflightReport?, st: RuntimeStatusReport, dl: [DenylistEntry], ap: [AppPerformanceProfile], vk: VulkanRoutingStatus) = await Task.detached {
+            let snap: (vInfo: VerifiedPayloadInfo?, pErr: String?, pf: PreflightReport?, st: RuntimeStatusReport, dl: [DenylistEntry], ap: [AppPerformanceProfile], vk: VulkanRoutingStatus, fxc: FXConfig, fxp: [FXInstalledPlugin]) = await Task.detached {
                 var vInfo: VerifiedPayloadInfo?
                 var pErr: String?
                 var pf: PreflightReport?
@@ -322,7 +335,9 @@ final class GarnetAppModel: ObservableObject {
                 let dl = (try? DenylistManager.load(env: currentEnv)) ?? []
                 let ap = (try? AppColdCacheConfig.load()) ?? []
                 let vk = VulkanRoutingManager.collectStatus(env: currentEnv)
-                return (vInfo, pErr, pf, st, dl, ap, vk)
+                let fxc = (try? FXPluginManager.loadFXConfig()) ?? FXConfig()
+                let fxp = FXPluginManager.listInstalledPlugins(runner: currentEnv.runner)
+                return (vInfo, pErr, pf, st, dl, ap, vk, fxc, fxp)
             }.value
 
             guard let self else { return }
@@ -335,6 +350,8 @@ final class GarnetAppModel: ObservableObject {
             self.appProfiles = snap.ap
             self.vulkanStatus = snap.vk
             self.selectedVulkanWSIMode = snap.vk.wsiPresentMode
+            self.fxConfig = snap.fxc
+            self.installedFXPlugins = snap.fxp
             if !self.ocModeEditedByUser, let pf = snap.pf {
                 self.selectedOCMode = (pf.barRecommendation == .fullBar) ? .full : .modeSmall
             }
