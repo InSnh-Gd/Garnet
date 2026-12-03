@@ -8,6 +8,7 @@
  * + ArgumentTable spill packing, and the 7-binding ABI v4 Set-1 bindless heap.
  */
 #include "garnet_metal_internal.h"
+#include "garnet_commands_internal.h"
 #include "garnet_pipelines_internal.h"
 #include "garnet_rt_internal.h"
 #include <string.h>
@@ -41,13 +42,23 @@ GARNET_INTERNAL RDNA4Buffer *rdna4_dummy_buffer(id dev) {
     return r;
 }
 
-static uint64_t gm_v4_private_arena_addr(id dev, uint32_t slotBytes) {
+static uint64_t gm_v4_private_arena_addr(RDNA4CommandBuffer *cb, id dev, uint32_t slotBytes) {
     if (!dev || slotBytes == 0u) return 0ull;
     uint64_t wantBytes = 0ull;
     if (!rdna4x_v4_private_arena_bytes(slotBytes, 16384ull, &wantBytes) || wantBytes == 0ull)
         return 0ull;
     if (wantBytes > (16ull << 20)) wantBytes = (16ull << 20);
     if (wantBytes < 65536ull) wantBytes = 65536ull;
+    if (cb) {
+        if (!cb->_privateArenaBuf || cb->_privateArenaBuf->_len < (NSUInteger)wantBytes) {
+            if (cb->_privateArenaBuf) [cb rdna4Retain:cb->_privateArenaBuf];
+            RDNA4Buffer *nb = [[RDNA4Buffer alloc] initWithDevice:dev length:(NSUInteger)wantBytes
+                                                          options:MTLResourceStorageModePrivate
+                                                            bytes:NULL noCopy:NO readOnly:NO heap:nil];
+            if (nb) cb->_privateArenaBuf = nb;
+        }
+        return cb->_privateArenaBuf ? [cb->_privateArenaBuf rdna4InternalGpuAddress] : 0ull;
+    }
     pthread_mutex_lock(&g_bindMu);
     if (!g_privateArenaBuf || g_privateArenaBuf->_len < (NSUInteger)wantBytes) {
         g_privateArenaBuf = [[RDNA4Buffer alloc] initWithDevice:dev length:(NSUInteger)wantBytes
@@ -370,11 +381,11 @@ GARNET_INTERNAL BOOL rdna4_v4_create_set0_and_layout(const rdna4x_v4_bind_plan_t
                 VkSamplerReductionModeCreateInfo red = { 0 };
                 VkSamplerCreateInfo sci = rdna4x_v4_constexpr_sampler_ci(cs, &red);
                 VkSampler samp = VK_NULL_HANDLE;
-                if (vk->create_sampler(RDNA4R.dev, &sci, NULL, &samp) != VK_SUCCESS || samp == VK_NULL_HANDLE)
+                if (gm_sampler_acquire_ci(&RDNA4R.samplerMgr, &sci, &samp) != VK_SUCCESS || samp == VK_NULL_HANDLE)
                     continue;
-                uint32_t slot = gm_bindless_heap_alloc(&RDNA4R.bindlessHeap, doneSer);
+                uint32_t slot = gm_bindless_heap_alloc(&RDNA4R.samplerBindlessHeap, doneSer);
                 if (slot == 0u || slot == UINT32_MAX) {
-                    if (vk->destroy_sampler) vk->destroy_sampler(RDNA4R.dev, samp, NULL);
+                    gm_sampler_release(&RDNA4R.samplerMgr, samp);
                     continue;
                 }
                 gm_bindless_write_sampler_target(slot, samp, cs->set1_binding);
@@ -405,6 +416,15 @@ GARNET_INTERNAL BOOL rdna4_v4_create_set0_and_layout(const rdna4x_v4_bind_plan_t
     };
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
     if (vk->create_descriptor_set_layout(RDNA4R.dev, &dci, NULL, &dsl) != VK_SUCCESS) {
+        if (constexprSamps && constexprIdx) {
+            for (uint32_t i = 0u; i < RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS; ++i) {
+                if (constexprIdx[i] || constexprSamps[i] != VK_NULL_HANDLE) {
+                    rdna4_v4_release_constexpr_sampler(constexprIdx[i], constexprSamps[i]);
+                    constexprIdx[i] = 0u;
+                    constexprSamps[i] = VK_NULL_HANDLE;
+                }
+            }
+        }
         if (err) *err = rdna4_err(85, @"vkCreateDescriptorSetLayout(Set-0) failed");
         return NO;
     }
@@ -428,6 +448,15 @@ GARNET_INTERNAL BOOL rdna4_v4_create_set0_and_layout(const rdna4x_v4_bind_plan_t
     VkPipelineLayout layout = VK_NULL_HANDLE;
     if (vk->create_pipeline_layout(RDNA4R.dev, &lci, NULL, &layout) != VK_SUCCESS) {
         vk->destroy_descriptor_set_layout(RDNA4R.dev, dsl, NULL);
+        if (constexprSamps && constexprIdx) {
+            for (uint32_t i = 0u; i < RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS; ++i) {
+                if (constexprIdx[i] || constexprSamps[i] != VK_NULL_HANDLE) {
+                    rdna4_v4_release_constexpr_sampler(constexprIdx[i], constexprSamps[i]);
+                    constexprIdx[i] = 0u;
+                    constexprSamps[i] = VK_NULL_HANDLE;
+                }
+            }
+        }
         if (err) *err = rdna4_err(86, @"vkCreatePipelineLayout failed");
         return NO;
     }
@@ -664,7 +693,7 @@ static BOOL gm_v4_prepare_stage_arg_spill(RDNA4CommandBuffer *cb, id dev,
         if (zb) inCopy->zero_addr = [zb rdna4InternalGpuAddress];
     }
     if (plan->private_arena_slot_bytes > 0u && inCopy->private_arena_addr == 0ull) {
-        inCopy->private_arena_addr = gm_v4_private_arena_addr(dev, plan->private_arena_slot_bytes);
+        inCopy->private_arena_addr = gm_v4_private_arena_addr(cb, dev, plan->private_arena_slot_bytes);
     }
     if (sp && sp->argument_table_size > 0u && inCopy->arg_table_addr == 0ull && dev) {
         NSUInteger sz = (NSUInteger)((sp->argument_table_size + 15u) & ~15u);

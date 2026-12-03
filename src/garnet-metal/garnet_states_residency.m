@@ -27,29 +27,51 @@ GARNET_INTERNAL RDNA4SamplerState *rdna4_v4_lookup_sampler(uint64_t resId, id de
 GARNET_INTERNAL uint64_t rdna4_v4_register_sampler_state(RDNA4SamplerState *smp, uint64_t token) {
     if (!smp) return 0ull;
     if (token != 0ull) {
+        pthread_mutex_lock(&g_smpRegMu);
         smp->_v4ResId = token;
+        if (!g_v4Samplers) g_v4Samplers = [NSMapTable strongToWeakObjectsMapTable];
+        [g_v4Samplers setObject:smp forKey:@(token)];
+        pthread_mutex_unlock(&g_smpRegMu);
         if (smp->_smp != VK_NULL_HANDLE) {
             rdna4_v4_bindless_write_sampler((uint32_t)token, smp->_smp);
         }
-    } else if (!smp->_v4ResId) {
-        uint32_t slot = gm_bindless_heap_alloc(&RDNA4R.bindlessHeap,
-                                               atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire));
-        if (slot == 0u || slot == UINT32_MAX) return 0ull;
-        smp->_v4ResId = (uint64_t)slot;
-        if (smp->_smp != VK_NULL_HANDLE) {
-            rdna4_v4_bindless_write_sampler(slot, smp->_smp);
-        }
+        return token;
     }
+
     pthread_mutex_lock(&g_smpRegMu);
+    if (smp->_v4ResId) {
+        uint64_t existing = smp->_v4ResId;
+        pthread_mutex_unlock(&g_smpRegMu);
+        return existing;
+    }
+    pthread_mutex_unlock(&g_smpRegMu);
+
+    uint32_t slot = gm_bindless_heap_alloc(&RDNA4R.samplerBindlessHeap,
+                                           atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire));
+    if (slot == 0u || slot == UINT32_MAX) return 0ull;
+
+    pthread_mutex_lock(&g_smpRegMu);
+    if (smp->_v4ResId) {
+        uint64_t winner = smp->_v4ResId;
+        pthread_mutex_unlock(&g_smpRegMu);
+        gm_bindless_heap_retire(&RDNA4R.samplerBindlessHeap, slot,
+                                atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire));
+        return winner;
+    }
+    smp->_v4ResId = (uint64_t)slot;
     if (!g_v4Samplers) g_v4Samplers = [NSMapTable strongToWeakObjectsMapTable];
     [g_v4Samplers setObject:smp forKey:@(smp->_v4ResId)];
     pthread_mutex_unlock(&g_smpRegMu);
-    return smp->_v4ResId;
+
+    if (smp->_smp != VK_NULL_HANDLE) {
+        rdna4_v4_bindless_write_sampler(slot, smp->_smp);
+    }
+    return (uint64_t)slot;
 }
 
 GARNET_INTERNAL uint64_t rdna4_v4_sampler_storage_resource_id(RDNA4SamplerStorage *st) {
     if (!st) return 0ull;
-    uint32_t slot = gm_bindless_heap_alloc(&RDNA4R.bindlessHeap,
+    uint32_t slot = gm_bindless_heap_alloc(&RDNA4R.samplerBindlessHeap,
                                            atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire));
     return (slot == 0u || slot == UINT32_MAX) ? 0ull : (uint64_t)slot;
 }
@@ -57,7 +79,7 @@ GARNET_INTERNAL uint64_t rdna4_v4_sampler_storage_resource_id(RDNA4SamplerStorag
 GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler samp) {
     if (idx != 0u) {
         uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
-        gm_bindless_heap_retire(&RDNA4R.bindlessHeap, idx, ser);
+        gm_bindless_heap_retire(&RDNA4R.samplerBindlessHeap, idx, ser);
     }
     if (samp != VK_NULL_HANDLE) {
         gm_sampler_release(&RDNA4R.samplerMgr, samp);
@@ -98,7 +120,12 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
 }
 
 - (void)dealloc {
-    if (_v4ResId) rdna4_v4_release_constexpr_sampler((uint32_t)_v4ResId, VK_NULL_HANDLE);
+    pthread_mutex_lock(&g_smpRegMu);
+    uint64_t rid = _v4ResId;
+    _v4ResId = 0ull;
+    if (rid) [g_v4Samplers removeObjectForKey:@(rid)];
+    pthread_mutex_unlock(&g_smpRegMu);
+    if (rid) rdna4_v4_release_constexpr_sampler((uint32_t)rid, VK_NULL_HANDLE);
     if (_smp != VK_NULL_HANDLE) gm_sampler_release(&RDNA4R.samplerMgr, _smp);
 }
 

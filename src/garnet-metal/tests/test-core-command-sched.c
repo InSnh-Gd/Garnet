@@ -157,9 +157,79 @@ static void test_cb_scoped_managed_filter_and_gfx12_dst_stage(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_v021_sched_peek_oldest_and_over256_managed_drain(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 0ull);
+    gm_managed_mgr_t mmgr;
+    gm_managed_mgr_init(&mmgr, &dev, &pool, 8ull << 30);
+    gm_cmd_sched_t sched;
+    assert(gm_cmd_sched_init(&sched, &dev, &mmgr, &pool, false) == VK_SUCCESS);
+
+    /* 1. Mixed gfx + compute CBs: peek_oldest returns exact timeline + queue flag. */
+    gm_cb_state_t c0, c1;
+    gm_cb_state_init(&c0, 10ull, (VkCommandBuffer)(uintptr_t)0x8001u);
+    gm_cb_state_init(&c1, 11ull, (VkCommandBuffer)(uintptr_t)0x8002u);
+    c0.uses_compute_queue = true;
+    c1.uses_compute_queue = false;
+    assert(gm_cmd_sched_submit(&sched, &c0) == VK_SUCCESS);
+    assert(gm_cmd_sched_submit(&sched, &c1) == VK_SUCCESS);
+
+    uint64_t oldest_sig = 0ull;
+    bool oldest_comp = false;
+    assert(gm_cmd_sched_peek_oldest(&sched, &oldest_sig, &oldest_comp));
+    assert(oldest_sig == c0.signal_val && oldest_comp == true);
+    /* Wrong queue flag does NOT pop head. */
+    assert(!gm_cmd_sched_complete_if_head(&sched, oldest_sig, false));
+    assert(gm_cmd_sched_complete_if_head(&sched, oldest_sig, true));
+    /* Second CB is now head and drained cleanly via complete_up_to. */
+    assert(gm_cmd_sched_peek_oldest(&sched, &oldest_sig, &oldest_comp));
+    assert(oldest_sig == c1.signal_val && oldest_comp == false);
+    assert(gm_cmd_sched_complete_up_to(&sched, &c1) == 1u);
+    assert(!gm_cmd_sched_peek_oldest(&sched, &oldest_sig, &oldest_comp));
+    gm_cb_state_destroy(&c0);
+    gm_cb_state_destroy(&c1);
+
+    /* 2. Indirect global managed upload drain handles >256 dirty buffers without truncation! */
+    enum { NBUFS = 270 };
+    gm_managed_buf_t *bufs = (gm_managed_buf_t *)calloc(NBUFS, sizeof(*bufs));
+    assert(bufs != NULL);
+    for (int i = 0; i < NBUFS; ++i) {
+        assert(gm_managed_buf_create(&mmgr, 128ull << 10, false, NULL, &bufs[i]) == VK_SUCCESS);
+        assert(gm_managed_promote_vram(&mmgr, &bufs[i], mv.mock_clock_ns) == VK_SUCCESS);
+        assert(gm_managed_did_modify_range(&mmgr, &bufs[i], 0ull, 1024ull));
+    }
+    gm_cb_state_t cb_ind;
+    gm_cb_state_init(&cb_ind, 99ull, (VkCommandBuffer)(uintptr_t)0x8099u);
+    cb_ind.segment_work_mask = GM_SEG_WORK_COMPUTE;
+    gm_cb_mark_indirect_addressing(&cb_ind);
+    uint32_t nuploads = gm_cmd_sched_prepare_managed_uploads(&sched, &cb_ind, (VkCommandBuffer)(uintptr_t)0x809Au);
+    assert(nuploads == (uint32_t)NBUFS);
+    assert(atomic_load(&mmgr.any_dirty_count) == 0u);
+    gm_cb_state_destroy(&cb_ind);
+    for (int i = 0; i < NBUFS; ++i) gm_managed_buf_destroy(&mmgr, &bufs[i], 0ull);
+    free(bufs);
+
+    gm_cmd_sched_destroy(&sched);
+    gm_managed_mgr_destroy(&mmgr);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_pipelining_fifo_and_superseded_dispcopy();
     test_cb_scoped_managed_filter_and_gfx12_dst_stage();
+    test_v021_sched_peek_oldest_and_over256_managed_drain();
     puts("PASS test-core-command-sched");
     return 0;
 }

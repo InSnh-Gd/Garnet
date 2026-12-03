@@ -211,8 +211,8 @@ GARNET_INTERNAL rdna4x_v4_device_profile_t rdna4_v4_device_profile(void) {
     if (RDNA4R.coreDev.feats.shader_bfloat16) f |= RDNA4X_V4_FEAT_SHADER_BFLOAT16;
     if (RDNA4R.coreDev.feats.shader_float8) f |= RDNA4X_V4_FEAT_SHADER_FLOAT8;
     if (RDNA4R.coreDev.feats.garnet_swmmac) f |= RDNA4X_V4_FEAT_GARNET_SWMMAC;
-    f |= RDNA4X_V4_FEAT_FRAGMENT_SHADER_BARYCENTRIC |
-         RDNA4X_V4_FEAT_FRAGMENT_STORES_ATOMICS |
+    if (RDNA4R.coreDev.feats.fragment_shader_barycentric) f |= RDNA4X_V4_FEAT_FRAGMENT_SHADER_BARYCENTRIC;
+    f |= RDNA4X_V4_FEAT_FRAGMENT_STORES_ATOMICS |
          RDNA4X_V4_FEAT_VERTEX_STORES_ATOMICS;
 
     rdna4x_v4_device_profile_t prof;

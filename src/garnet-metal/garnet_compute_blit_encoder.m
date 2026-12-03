@@ -1037,6 +1037,19 @@ static VkImageAspectFlags gm_blit_aspect(const RDNA4Fmt *f, MTLBlitOption option
     [db rdna4NotePreEncodeWrite:YES optimalTex:NO];
     [_cb rdna4TouchManaged:db];
     _cb->_core.segment_work_mask &= ~GARNET_SEG_DIRTY_MANAGED_SYNC;
+    if (((range.location & 3u) != 0u || (range.length & 3u) != 0u) && range.length > 0u) {
+        uint8_t pat8[8];
+        memset(pat8, val, sizeof(pat8));
+        RDNA4Buffer *stgBuf = nil;
+        NSUInteger stgOff = 0u;
+        if ([_cb rdna4Bytes:pat8 length:sizeof(pat8) buffer:&stgBuf offset:&stgOff] && stgBuf) {
+            gm_blit_record_fill_buffer_staged(&RDNA4R.coreDev, &_cb->_core, _vkCmd,
+                                              [db vkBuffer], (uint64_t)range.location, (uint64_t)db->_len,
+                                              db->_hostReadOnly ? true : false, (uint64_t)range.length, val,
+                                              [stgBuf vkBuffer], (uint64_t)stgOff);
+            return;
+        }
+    }
     gm_blit_record_fill_buffer(&RDNA4R.coreDev, &_cb->_core, _vkCmd,
                                [db vkBuffer], (uint64_t)range.location, (uint64_t)db->_len,
                                db->_hostReadOnly ? true : false, (uint64_t)range.length, val);
@@ -1060,11 +1073,12 @@ static VkImageAspectFlags gm_blit_aspect(const RDNA4Fmt *f, MTLBlitOption option
     [_cb rdna4IOWritten:dt];
     const RDNA4Fmt *f = rdna4_fmt(dt->_pf);
     uint32_t bpp = (f && f->bpp) ? f->bpp : 4u;
+    uint32_t bd = (f && f->blockDim) ? f->blockDim : 1u;
     rdna4_tex_to(_vkCmd, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy bic = {
         .bufferOffset = (VkDeviceSize)soff,
-        .bufferRowLength = bpr ? (uint32_t)(bpr / bpp) : 0u,
-        .bufferImageHeight = (bpr && bpi) ? (uint32_t)(bpi / bpr) : 0u,
+        .bufferRowLength = bpr ? (uint32_t)((bpr / bpp) * bd) : 0u,
+        .bufferImageHeight = (bpr && bpi) ? (uint32_t)((bpi / bpr) * bd) : 0u,
         .imageSubresource = {
             .aspectMask = gm_blit_aspect(f, options),
             .mipLevel = (uint32_t)level,
@@ -1109,11 +1123,12 @@ static VkImageAspectFlags gm_blit_aspect(const RDNA4Fmt *f, MTLBlitOption option
     [_cb rdna4TouchManaged:db];
     const RDNA4Fmt *f = rdna4_fmt(st->_pf);
     uint32_t bpp = (f && f->bpp) ? f->bpp : 4u;
+    uint32_t bd = (f && f->blockDim) ? f->blockDim : 1u;
     rdna4_tex_to(_vkCmd, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy bic = {
         .bufferOffset = (VkDeviceSize)doff,
-        .bufferRowLength = bpr ? (uint32_t)(bpr / bpp) : 0u,
-        .bufferImageHeight = (bpr && bpi) ? (uint32_t)(bpi / bpr) : 0u,
+        .bufferRowLength = bpr ? (uint32_t)((bpr / bpp) * bd) : 0u,
+        .bufferImageHeight = (bpr && bpi) ? (uint32_t)((bpi / bpr) * bd) : 0u,
         .imageSubresource = {
             .aspectMask = gm_blit_aspect(f, options),
             .mipLevel = (uint32_t)level,

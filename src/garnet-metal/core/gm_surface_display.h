@@ -205,6 +205,7 @@ VkResult gm_vs_cache_observe_and_bind(gm_vram_surf_cache_t *vc,
                                       VkImage *out_img,
                                       uint64_t *out_vs_id);
 
+void gm_vs_cache_put(gm_vram_surf_cache_t *vc, uint64_t vs_id);
 void gm_vs_cache_mark_dirty(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint64_t now_ns);
 uint32_t gm_vs_cache_flush_idle(gm_vram_surf_cache_t *vc, uint64_t now_ns,
                                 void (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),

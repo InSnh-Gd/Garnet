@@ -10,6 +10,10 @@
 #include "garnet_shaders_internal.h"
 #include <string.h>
 
+static void gm_rpso_cf_retain_cb(void *p) {
+    if (p) CFRetain(p);
+}
+
 static VkBlendFactor gm_mtl_blend_factor(MTLBlendFactor f) {
     static const VkBlendFactor kMap[19] = {
         [MTLBlendFactorZero]                      = VK_BLEND_FACTOR_ZERO,
@@ -298,9 +302,9 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
     }
     garnet_render_pso_key_finalize(&key);
 
-    void *hit = gm_render_pso_cache_lookup(&RDNA4R.pipeMgr, &key);
+    void *hit = gm_render_pso_cache_lookup_retained(&RDNA4R.pipeMgr, &key, gm_rpso_cf_retain_cb);
     if (hit) {
-        RDNA4RenderPipelineState *cached = (__bridge RDNA4RenderPipelineState *)hit;
+        RDNA4RenderPipelineState *cached = (__bridge_transfer RDNA4RenderPipelineState *)hit;
         return cached;
     }
 
@@ -572,9 +576,6 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
         for (uint32_t i = 0u; i < RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS; ++i) {
             if (_v4ConstexprIdx[i] || _v4ConstexprSamps[i] != VK_NULL_HANDLE) {
                 rdna4_v4_release_constexpr_sampler(_v4ConstexprIdx[i], _v4ConstexprSamps[i]);
-                if (_v4ConstexprSamps[i] != VK_NULL_HANDLE && RDNA4R.coreDev.vk.destroy_sampler) {
-                    RDNA4R.coreDev.vk.destroy_sampler(RDNA4R.dev, _v4ConstexprSamps[i], NULL);
-                }
                 _v4ConstexprIdx[i] = 0u;
                 _v4ConstexprSamps[i] = VK_NULL_HANDLE;
             }

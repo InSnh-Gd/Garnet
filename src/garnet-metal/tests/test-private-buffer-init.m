@@ -103,7 +103,7 @@ int main(int argc, const char *argv[]) {
         }
         if (argc != 1) return 2;
         RDNA4R.tried = RDNA4R.ok = RDNA4R.bufferAddress = YES;
-        pthread_mutex_init(&RDNA4R.qlock, NULL);
+        gm_mutex_init(&RDNA4R.coreDev.queue_mu, GM_LOCK_RANK_QUEUE, "queue_mu");
         RDNA4R.mp.memoryTypeCount = 2;
         RDNA4R.mp.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         RDNA4R.mp.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;

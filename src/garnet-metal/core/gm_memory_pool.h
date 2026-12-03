@@ -81,14 +81,27 @@ typedef struct {
     void          *mapped;
 } gm_mem_alloc_t;
 
+typedef void (*gm_retire_cb_fn)(void *ctx);
+
 typedef struct {
     VkBuffer        buf;
+    VkImage         img;
+    VkImageView     view;
     VkDeviceMemory  mem;
     uint64_t        size;
     uint32_t        mem_type;
     bool            is_device_local;
     uint64_t        retire_serial;
+    gm_retire_cb_fn cb;
+    void           *cb_ctx;
 } gm_retire_item_t;
+
+typedef struct {
+    uint32_t slab_idx;
+    uint64_t offset;
+    uint64_t size;
+    uint64_t retire_serial;
+} gm_slab_deferred_free_t;
 
 typedef struct {
     VkDeviceMemory  mem;
@@ -138,9 +151,13 @@ typedef struct {
     size_t               nrecycled;
     size_t               recycle_arr_cap;
 
-    gm_retire_item_t    *retired;
-    size_t               nretired;
-    size_t               retire_cap;
+    gm_retire_item_t        *retired;
+    size_t                   nretired;
+    size_t                   retire_cap;
+
+    gm_slab_deferred_free_t *slab_deferred;
+    size_t                   nslab_deferred;
+    size_t                   slab_deferred_cap;
 } gm_memory_pool_t;
 
 /* Heap placement policy decision for MTLHeapTypeAutomatic / Placement. */
@@ -203,6 +220,11 @@ void     gm_memory_pool_free(gm_memory_pool_t *p, gm_mem_alloc_t *alloc, uint64_
 void     gm_memory_pool_defer_buffer(gm_memory_pool_t *p, VkBuffer buf, VkDeviceMemory mem,
                                      uint64_t size, uint32_t mem_type, bool is_device_local,
                                      uint64_t retire_serial);
+void     gm_memory_pool_defer_image(gm_memory_pool_t *p, VkImage img, VkImageView view,
+                                    VkDeviceMemory mem, uint64_t size, uint32_t mem_type,
+                                    bool is_device_local, uint64_t retire_serial);
+void     gm_memory_pool_defer_callback(gm_memory_pool_t *p, gm_retire_cb_fn cb, void *ctx,
+                                       uint64_t retire_serial);
 void     gm_memory_pool_reap(gm_memory_pool_t *p, uint64_t completed_serial, uint64_t now_ns);
 
 /* Logical Metal resource size tracking (independent of vram_alloc_total). */
@@ -229,9 +251,15 @@ bool     gm_nocopy_validate_import(const void *host_ptr, uint64_t length,
                                    uint64_t *aligned_bytes_out);
 
 /* Full-BAR GARNET_SHARED_VRAM=1 buffer placement policy (>64 MiB single-buffer support
- * with bounded <=4 GiB / VRAM headroom check and OOM fallback to cached GTT). */
+ * scaling with VRAM size up to half VRAM, e.g. 16 GiB on 32 GiB R9700, with OOM fallback). */
 #define GM_SHARED_HOST_IMPORT_THRESHOLD (64ull << 20)
 #define GM_SHARED_VRAM_SINGLE_BUF_CAP   (4ull << 30)
+
+static inline uint64_t gm_shared_vram_single_buf_cap(uint64_t vram_bytes) {
+    if (vram_bytes == 0ull) return GM_SHARED_VRAM_SINGLE_BUF_CAP;
+    uint64_t half = vram_bytes / 2ull;
+    return half > GM_SHARED_VRAM_SINGLE_BUF_CAP ? half : GM_SHARED_VRAM_SINGLE_BUF_CAP;
+}
 
 typedef enum {
     GM_BUF_PLACE_HOST_IMPORT_GTT = 0,
@@ -246,12 +274,31 @@ typedef struct {
     bool                     allow_oom_fallback;
 } gm_shared_buf_plan_t;
 
+gm_shared_buf_plan_t gm_buffer_plan_shared_placement_bits(const gm_vk_device_t *vkd,
+                                                          uint64_t vram_used_bytes,
+                                                          uint32_t mem_type_bits,
+                                                          bool in_heap,
+                                                          uint32_t storage_mode,
+                                                          uint64_t length,
+                                                          bool force_shared_vram);
+
 gm_shared_buf_plan_t gm_buffer_plan_shared_placement(const gm_vk_device_t *vkd,
                                                      uint64_t vram_used_bytes,
                                                      bool in_heap,
                                                      uint32_t storage_mode,
                                                      uint64_t length,
                                                      bool force_shared_vram);
+
+VkResult gm_memory_pool_alloc_shared_buffer_ex(gm_memory_pool_t *p,
+                                               uint32_t mem_type_bits,
+                                               bool in_heap,
+                                               uint32_t storage_mode,
+                                               uint64_t length,
+                                               uint64_t align,
+                                               bool force_shared_vram,
+                                               bool zero_fill,
+                                               gm_mem_alloc_t *out,
+                                               bool *fell_back_to_gtt_out);
 
 VkResult gm_memory_pool_alloc_shared_buffer(gm_memory_pool_t *p,
                                             bool in_heap,

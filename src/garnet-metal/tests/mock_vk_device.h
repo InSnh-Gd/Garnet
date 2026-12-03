@@ -54,6 +54,9 @@ typedef struct {
     uint32_t        push_desc_calls;
     uint32_t        merge_cache_calls;
     uint32_t        last_image_had_mutable_fmt_list;
+    uint32_t        last_alloc_had_bda_flag;
+    uint32_t        last_create_dev_had_core10_feats;
+    uint32_t        unaligned_fill_errors;
     VkPipelineStageFlags last_barrier_dst_stage;
     uint32_t        last_dispatch_grid[3];
     uint32_t        double_free_errors;

@@ -68,8 +68,11 @@ typedef struct gm_managed_buf {
     bool                     host_modified;
     bool                     vram_dirty_for_host;
     bool                     in_encode_segment;
+    bool                     demoting;
+    bool                     destroying;
 
     _Atomic bool             bda_pinned;
+    _Atomic uint8_t          bda_pin_state; /* 0=UNPINNED, 1=PINNING, 2=PINNED */
     _Atomic uint32_t         backing_gen;
     _Atomic uint32_t         gpu_touches;
     _Atomic uint32_t         touches_since_modify;
@@ -169,6 +172,8 @@ uint32_t gm_managed_sweep_demote(gm_managed_mgr_t *mgr,
 /* Drain pending host dirty ranges for a single buffer (CB-scoped) or globally (fail-closed). */
 uint32_t gm_managed_drain_buf_dirty(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
                                     garnet_managed_range_t *out_ranges, uint32_t max_ranges);
+uint32_t gm_managed_drain_buf_dirty_locked(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
+                                           garnet_managed_range_t *out_ranges, uint32_t max_ranges);
 
 #ifdef __cplusplus
 }

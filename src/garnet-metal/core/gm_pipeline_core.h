@@ -41,6 +41,10 @@ void       gm_comp_spec_destroy(gm_comp_spec_table_t *t, gm_vk_device_t *vkd);
 VkPipeline gm_comp_spec_lookup(gm_comp_spec_table_t *t, const gm_comp_spec_key_t *key);
 bool       gm_comp_spec_insert(gm_comp_spec_table_t *t, const gm_comp_spec_key_t *key,
                                VkPipeline pipe);
+/* Insert or return existing pipeline on duplicate key (out_existing != VK_NULL_HANDLE means
+ * caller's `pipe` was NOT stored and caller must destroy `pipe` to avoid VkPipeline leak). */
+VkPipeline gm_comp_spec_insert_or_get(gm_comp_spec_table_t *t, const gm_comp_spec_key_t *key,
+                                      VkPipeline pipe, bool *out_inserted);
 
 /* ---- CoreML / MPS / MPSGraph WMMA Classification & Mode Governance ---- */
 typedef enum {
@@ -170,6 +174,9 @@ void gm_pipeline_mgr_destroy(gm_pipeline_mgr_t *mgr);
 
 /* Render PSO 256-entry LRU cache (lookup/insert returns evicted pointer for out-of-lock release). */
 void *gm_render_pso_cache_lookup(gm_pipeline_mgr_t *mgr, const garnet_render_pso_key_t *key);
+void *gm_render_pso_cache_lookup_retained(gm_pipeline_mgr_t *mgr,
+                                          const garnet_render_pso_key_t *key,
+                                          void (*retain_fn)(void *));
 void *gm_render_pso_cache_insert(gm_pipeline_mgr_t *mgr, const garnet_render_pso_key_t *key, void *val);
 
 /* Labeled compute PSO cache admission (excludes reflection/ICB/VFT/RT special cases). */

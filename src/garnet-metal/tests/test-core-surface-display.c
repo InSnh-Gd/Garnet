@@ -443,11 +443,85 @@ static void test_ws_shadow_consumer_quiescence_and_capture(void) {
     mock_vk_destroy(&mock);
 }
 
+typedef struct {
+    gm_vk_device_t *vkd;
+    uint32_t        calls;
+} vs_flush_rank_ctx_t;
+
+static void vs_flush_acquires_queue_mu_cb(void *ctx, const gm_vram_surf_entry_t *e) {
+    vs_flush_rank_ctx_t *fc = (vs_flush_rank_ctx_t *)ctx;
+    assert(e != NULL && e->dirty_for_ios);
+    /* Acquiring Rank 2 queue_mu inside flush_cb would ABORT if surface_mu (Rank 3) were held! */
+    gm_mutex_lock(&fc->vkd->queue_mu);
+    fc->calls++;
+    gm_mutex_unlock(&fc->vkd->queue_mu);
+}
+
+static void test_v021_vs_cache_refcnt_eviction_and_unlock_flush(void) {
+    mock_vk_state_t mock;
+    mock_vk_init(&mock);
+    mock_vk_bind_current(&mock);
+
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mock, &plat);
+
+    gm_vk_device_t vkd;
+    assert(gm_vk_device_open(&vkd, &vk, &plat, true) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &vkd, 0u);
+    gm_vram_surf_cache_t vc;
+    gm_vs_cache_init(&vc, &vkd, &pool, true, false);
+
+    /* Observe 64 surfaces, pinning entry #1 (refcnt > 0) and releasing all others via put(). */
+    uint64_t pinned_id = 0ull;
+    VkImage img = VK_NULL_HANDLE;
+    uint64_t vs_id = 0ull;
+    for (uint32_t sid = 1u; sid <= 64u; ++sid) {
+        assert(gm_vs_cache_observe_and_bind(&vc, sid, 512u, 512u, 80u, "WS", sid * 1000ull, &img, &vs_id) == VK_INCOMPLETE);
+        assert(gm_vs_cache_observe_and_bind(&vc, sid, 512u, 512u, 80u, "WS", sid * 1000ull + 10ull, &img, &vs_id) == VK_SUCCESS);
+        assert(vs_id != 0ull && img != VK_NULL_HANDLE);
+        if (sid == 1u) {
+            pinned_id = vs_id;
+            gm_vs_cache_mark_dirty(&vc, vs_id, 100000ull);
+        } else {
+            gm_vs_cache_put(&vc, vs_id);
+        }
+    }
+
+    /* Flush idle MUST invoke callback OUTSIDE surface_mu (proven by locking Rank 2 queue_mu!). */
+    vs_flush_rank_ctx_t fctx = { .vkd = &vkd, .calls = 0u };
+    uint32_t nf = gm_vs_cache_flush_idle(&vc, 100000ull + GM_VS_IDLE_FLUSH_NS + 1ull,
+                                         vs_flush_acquires_queue_mu_cb, &fctx);
+    assert(nf == 1u && fctx.calls == 1u);
+
+    /* 65th surface MUST evict an unreferenced (refcnt==0) entry, NEVER the pinned refcnt>0 entry #1! */
+    assert(gm_vs_cache_observe_and_bind(&vc, 65u, 512u, 512u, 80u, "WS", 200000ull, &img, &vs_id) == VK_INCOMPLETE);
+    assert(gm_vs_cache_observe_and_bind(&vc, 65u, 512u, 512u, 80u, "WS", 200010ull, &img, &vs_id) == VK_SUCCESS);
+    assert(vs_id != 0ull && img != VK_NULL_HANDLE);
+    gm_vs_cache_put(&vc, vs_id);
+    /* Pinned surface #1 is still present. */
+    bool found_pinned = false;
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        if (vc.entries[i].occupied && vc.entries[i].vs_id == pinned_id) found_pinned = true;
+    }
+    assert(found_pinned);
+    gm_vs_cache_put(&vc, pinned_id);
+
+    gm_vs_cache_destroy(&vc);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&vkd);
+    assert(mock_vk_assert_no_leaks(&mock));
+    mock_vk_destroy(&mock);
+}
+
 int main(void) {
     test_ws_vram_surface_cache_and_dcc();
     test_present_hold_condvar_wakeups();
     test_impcache_and_hic_bounds();
     test_ws_shadow_consumer_quiescence_and_capture();
+    test_v021_vs_cache_refcnt_eviction_and_unlock_flush();
     printf("PASS test-core-surface-display\n");
     return 0;
 }

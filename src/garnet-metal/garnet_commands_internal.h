@@ -147,11 +147,15 @@ typedef struct {
     RDNA4CommandSegment *_curSegment;
     NSSet *_bufferAddressResources;
     RDNA4Buffer *_argumentTable;
+    RDNA4Buffer *_privateArenaBuf;
     NSUInteger _argumentTableOffset;
     NSUInteger _argumentTableBytes;
     VkDescriptorSet _argumentSets[3];
     uint32_t _argumentTokenCounts[3];
     VkDescriptorPool _dp;
+    VkDescriptorPool *_extraDps;
+    uint32_t _extraDpCount;
+    uint32_t _extraDpCap;
 }
 - (instancetype)initWithQueue:(RDNA4CommandQueue *)q;
 - (instancetype)initWithQueue:(RDNA4CommandQueue *)q retainedReferences:(BOOL)retained;

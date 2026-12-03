@@ -95,9 +95,11 @@ typedef struct {
     gm_vk_device_t    *vkd;
     gm_managed_mgr_t  *managed_mgr;
     gm_memory_pool_t  *pool;
+    gm_mutex_t         sched_mu;           /* Rank 4: guards fifo/fifo_head/fifo_count/reserved/cblog */
 
     uint32_t           max_inflight;       /* 4 default; 1 when serial-queue kill-switch active */
     uint32_t           cur_inflight;
+    uint32_t           reserved_inflight;
     uint64_t           next_cb_id;
 
     VkSemaphore        gfx_timeline;
@@ -156,6 +158,13 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb);
 
 /* Complete oldest CB in strict FIFO order. */
 gm_cb_state_t *gm_cmd_sched_complete_next_fifo(gm_cmd_sched_t *s);
+
+/* Thread-safe FIFO inspection & targeted completion (under sched_mu). */
+bool gm_cmd_sched_peek_oldest(gm_cmd_sched_t *s, uint64_t *out_signal_val,
+                              bool *out_uses_compute_queue);
+gm_cb_state_t *gm_cmd_sched_complete_if_head(gm_cmd_sched_t *s, uint64_t signal_val,
+                                             bool uses_compute_queue);
+uint32_t gm_cmd_sched_complete_up_to(gm_cmd_sched_t *s, const gm_cb_state_t *target);
 
 /* Telemetry ring helpers. */
 void gm_cblog_init(gm_cblog_t *log);

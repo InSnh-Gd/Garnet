@@ -852,7 +852,7 @@ static void configureVulkan(void) {
     RDNA4R.pd = (VkPhysicalDevice)(uintptr_t)0x2000;
     RDNA4R.q = (VkQueue)(uintptr_t)0x3000;
     RDNA4R.opool = (VkCommandPool)(uintptr_t)0x4000;
-    pthread_mutex_init(&RDNA4R.qlock, NULL);
+    gm_mutex_init(&RDNA4R.coreDev.queue_mu, GM_LOCK_RANK_QUEUE, "queue_mu");
     RDNA4R.hostAlign = 256 * 1024;
     RDNA4R.lim.bufferImageGranularity = 64 * 1024;
     RDNA4R.lim.maxImageDimension1D = 65536;

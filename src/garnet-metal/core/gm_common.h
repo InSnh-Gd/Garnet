@@ -158,6 +158,7 @@ typedef struct gm_vk_dispatch {
     PFN_vkBindImageMemory                            bind_image_memory;
     PFN_vkGetImageMemoryRequirements                 get_image_memory_requirements;
     PFN_vkGetImageMemoryRequirements2                get_image_memory_requirements2;
+    PFN_vkGetImageSubresourceLayout                  get_image_subresource_layout;
     PFN_vkCreateImageView                            create_image_view;
     PFN_vkDestroyImageView                           destroy_image_view;
     PFN_vkCreateSampler                              create_sampler;

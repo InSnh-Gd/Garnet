@@ -38,9 +38,16 @@
 
 - (void)destroyHandles {
     if (!RDNA4R.ok) return;
-    if (_view != VK_NULL_HANDLE) { vkDestroyImageView(RDNA4R.dev, _view, NULL); _view = VK_NULL_HANDLE; }
-    if (_img != VK_NULL_HANDLE) { vkDestroyImage(RDNA4R.dev, _img, NULL); _img = VK_NULL_HANDLE; }
-    if (_buf != VK_NULL_HANDLE) { vkDestroyBuffer(RDNA4R.dev, _buf, NULL); _buf = VK_NULL_HANDLE; }
+    uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
+    if (_img != VK_NULL_HANDLE || _view != VK_NULL_HANDLE) {
+        gm_memory_pool_defer_image(&RDNA4P.core, _img, _view, VK_NULL_HANDLE, 0ull, 0u, false, ser);
+        _img = VK_NULL_HANDLE;
+        _view = VK_NULL_HANDLE;
+    }
+    if (_buf != VK_NULL_HANDLE) {
+        gm_memory_pool_defer_buffer(&RDNA4P.core, _buf, VK_NULL_HANDLE, 0ull, 0u, false, ser);
+        _buf = VK_NULL_HANDLE;
+    }
 }
 
 - (void)dealloc {
@@ -49,6 +56,37 @@
 }
 
 @end
+
+typedef struct {
+    void    *heap_retained;
+    uint64_t alloc_id;
+} gm_heap_span_retire_t;
+
+static void gm_heap_span_retire_cb(void *arg) {
+    gm_heap_span_retire_t *ctx = (gm_heap_span_retire_t *)arg;
+    if (!ctx) return;
+    RDNA4Heap *heap = (__bridge_transfer RDNA4Heap *)ctx->heap_retained;
+    if (heap && ctx->alloc_id) {
+        pthread_mutex_lock(&heap->_allocMu);
+        gm_heap_alloc_free(&heap->_alloc, ctx->alloc_id);
+        pthread_mutex_unlock(&heap->_allocMu);
+    }
+    free(ctx);
+}
+
+GARNET_INTERNAL void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t allocId, uint64_t retireSerial) {
+    if (!heap || !allocId) return;
+    gm_heap_span_retire_t *ctx = (gm_heap_span_retire_t *)malloc(sizeof(*ctx));
+    if (!ctx) {
+        pthread_mutex_lock(&heap->_allocMu);
+        gm_heap_alloc_free(&heap->_alloc, allocId);
+        pthread_mutex_unlock(&heap->_allocMu);
+        return;
+    }
+    ctx->heap_retained = (void *)CFBridgingRetain(heap);
+    ctx->alloc_id = allocId;
+    gm_memory_pool_defer_callback(&RDNA4P.core, gm_heap_span_retire_cb, ctx, retireSerial);
+}
 
 @implementation RDNA4Heap
 
@@ -60,6 +98,7 @@
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLHeapDescriptor *)desc {
     self = [super init];
     if (!self) return nil;
+    pthread_mutex_init(&_allocMu, NULL);
     _dev = dev;
     _size = desc.size;
     _sm = desc.storageMode;
@@ -77,16 +116,18 @@
         gm_heap_placement_t plan = gm_heap_plan_placement(&RDNA4R.coreDev, (uint32_t)_sm,
                                                           (uint32_t)_type, (uint64_t)_size);
         _placement = plan;
-        if (plan.valid && plan.mem_type >= 0) {
-            VkMemoryRequirements mr = {
-                .size = (VkDeviceSize)(plan.rounded_size ? plan.rounded_size : (uint64_t)_size),
-                .alignment = 4096u,
-                .memoryTypeBits = 1u << (uint32_t)plan.mem_type,
-            };
-            (void)rdna4_mem_alloc((uint32_t)plan.mem_type, mr, plan.host_visible ? YES : NO,
-                                  YES, VK_NULL_HANDLE, VK_NULL_HANDLE, &_backing);
-            _hb->_mem = _backing;
+        if (!plan.valid || plan.mem_type < 0) return nil;
+        VkMemoryRequirements mr = {
+            .size = (VkDeviceSize)(plan.rounded_size ? plan.rounded_size : (uint64_t)_size),
+            .alignment = 4096u,
+            .memoryTypeBits = 1u << (uint32_t)plan.mem_type,
+        };
+        if (rdna4_mem_alloc((uint32_t)plan.mem_type, mr, plan.host_visible ? YES : NO,
+                            YES, VK_NULL_HANDLE, VK_NULL_HANDLE, &_backing) != VK_SUCCESS ||
+            _backing.mem == VK_NULL_HANDLE) {
+            return nil;
         }
+        _hb->_mem = _backing;
     }
     return self;
 }
@@ -96,7 +137,10 @@
         _hb->_mem.mem = VK_NULL_HANDLE; /* Ownership stays with _backing below */
     }
     if (_backing.mem != VK_NULL_HANDLE) rdna4_mem_free(&_backing);
+    pthread_mutex_lock(&_allocMu);
     gm_heap_alloc_destroy(&_alloc);
+    pthread_mutex_unlock(&_allocMu);
+    pthread_mutex_destroy(&_allocMu);
 }
 
 - (MTLHeapType)type { return (MTLHeapType)_type; }
@@ -108,14 +152,22 @@
 - (uint64_t)gpuAddress { return 0ull; }
 - (NSUInteger)currentAllocatedSize { return _backing.size ? (NSUInteger)_backing.size : _size; }
 - (NSUInteger)allocatedSize { return [self currentAllocatedSize]; }
-- (NSUInteger)usedSize { return (NSUInteger)_alloc.used; }
+- (NSUInteger)usedSize {
+    pthread_mutex_lock(&_allocMu);
+    NSUInteger used = (NSUInteger)_alloc.used;
+    pthread_mutex_unlock(&_allocMu);
+    return used;
+}
 - (NSUInteger)size { return _size; }
 - (id)device { return _dev; }
 - (NSString *)label { return _lbl; }
 - (void)setLabel:(NSString *)labelText { _lbl = [labelText copy]; }
 
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment {
-    return (NSUInteger)gm_heap_alloc_max_avail(&_alloc, (uint64_t)alignment);
+    pthread_mutex_lock(&_allocMu);
+    NSUInteger avail = (NSUInteger)gm_heap_alloc_max_avail(&_alloc, (uint64_t)alignment);
+    pthread_mutex_unlock(&_allocMu);
+    return avail;
 }
 
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {

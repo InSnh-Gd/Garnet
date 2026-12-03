@@ -298,6 +298,9 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
 
 - (void)rdna4IOWritten:(RDNA4Texture *)t {
     if (!t) return;
+    if (t->_isView && [t.rootResource isKindOfClass:RDNA4Texture.class]) {
+        t = (RDNA4Texture *)t.rootResource;
+    }
     if ([t rdna4IsIOS]) {
         _scheduleAfterPublish = YES;
         gm_cb_note_iosurface_write(&_core, [t rdna4IOSLinear] ? true : false);
@@ -363,9 +366,9 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
     if (_core.status == GM_CB_STATUS_NOT_ENQUEUED) _core.status = GM_CB_STATUS_ENQUEUED;
 }
 
-- (void)rdna4WaitTimelineVal:(uint64_t)sigVal {
+- (void)rdna4WaitTimelineVal:(uint64_t)sigVal onComputeQueue:(BOOL)isCompute {
     if (!_q || !RDNA4R.ok) return;
-    VkSemaphore sem = _core.uses_compute_queue ? _q->_sched.compute_timeline : _q->_sched.gfx_timeline;
+    VkSemaphore sem = isCompute ? _q->_sched.compute_timeline : _q->_sched.gfx_timeline;
     if (sigVal && sem != VK_NULL_HANDLE && RDNA4R.coreDev.vk.wait_semaphores) {
         VkSemaphoreWaitInfo wi = {
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
@@ -375,10 +378,20 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
         };
         (void)RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &wi, UINT64_MAX);
     } else if (RDNA4R.coreDev.vk.queue_wait_idle) {
-        pthread_mutex_lock(&RDNA4R.qlock);
-        RDNA4R.coreDev.vk.queue_wait_idle(RDNA4R.q);
-        pthread_mutex_unlock(&RDNA4R.qlock);
+        if (isCompute && RDNA4R.coreDev.compute_q != VK_NULL_HANDLE) {
+            rdna4_compute_qlock();
+            RDNA4R.coreDev.vk.queue_wait_idle(RDNA4R.coreDev.compute_q);
+            rdna4_compute_qunlock();
+        } else {
+            rdna4_qlock();
+            RDNA4R.coreDev.vk.queue_wait_idle(RDNA4R.q);
+            rdna4_qunlock();
+        }
     }
+}
+
+- (void)rdna4WaitTimelineVal:(uint64_t)sigVal {
+    [self rdna4WaitTimelineVal:sigVal onComputeQueue:_core.uses_compute_queue ? YES : NO];
 }
 
 - (BOOL)rdna4AwaitPendingEvents {
@@ -483,11 +496,18 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
         }
 
         VkResult r = gm_cmd_sched_submit(&_q->_sched, &_core);
-        if (r == VK_NOT_READY) {
-            /* Backpressure: drain oldest in-flight FIFO entry, then submit. */
-            gm_cb_state_t *oldest = _q->_sched.fifo[_q->_sched.fifo_head];
-            if (oldest) [self rdna4WaitTimelineVal:oldest->signal_val];
-            (void)gm_cmd_sched_complete_next_fifo(&_q->_sched);
+        while (r == VK_NOT_READY) {
+            /* Backpressure: snapshot oldest FIFO entry under sched_mu, wait on OLDEST's
+             * timeline (oldest->uses_compute_queue, NOT self's!), then pop if still head. */
+            uint64_t oldestSig = 0ull;
+            bool oldestCompute = false;
+            if (gm_cmd_sched_peek_oldest(&_q->_sched, &oldestSig, &oldestCompute)) {
+                [self rdna4WaitTimelineVal:oldestSig onComputeQueue:oldestCompute ? YES : NO];
+                (void)gm_cmd_sched_complete_if_head(&_q->_sched, oldestSig, oldestCompute);
+            } else {
+                struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000L };
+                nanosleep(&ts, NULL);
+            }
             r = gm_cmd_sched_submit(&_q->_sched, &_core);
         }
         if (r != VK_SUCCESS) {
@@ -500,7 +520,8 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
     }
 
     _kernelEnd = (double)rdna4_now() * 1e-9;
-    _gpuStart = _kernelEnd;
+    if (_kernelEnd < _kernelStart) _kernelEnd = _kernelStart;
+    _gpuStart = (_kernelEnd > 0.0) ? _kernelEnd : 1e-6;
 
     if (!_scheduleAfterPublish) {
         for (MTLCommandBufferHandler h in _scheduledHandlers) h((id<MTLCommandBuffer>)self);
@@ -527,29 +548,14 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
     }
     _completed = YES;
 
-    /* Drain ONLY FIFO entries up to and including &_core if &_core is still queued;
-     * if a newer CB's waitUntilCompleted already drained &_core, leave newer in-flight CBs untouched. */
+    /* Drain ONLY FIFO entries up to and including &_core under sched_mu. */
     if (_q && RDNA4R.ok) {
-        gm_mutex_t *qmu = _core.uses_compute_queue ? &RDNA4R.coreDev.compute_q_mu : &RDNA4R.coreDev.queue_mu;
-        gm_mutex_lock(qmu);
-        BOOL inFifo = NO;
-        for (uint32_t i = 0u; i < _q->_sched.fifo_count; ++i) {
-            uint32_t idx = (_q->_sched.fifo_head + i) % GM_QPIPE_MAX_DEPTH;
-            if (_q->_sched.fifo[idx] == &_core) { inFifo = YES; break; }
-        }
-        while (inFifo && _q->_sched.fifo_count > 0u) {
-            gm_cb_state_t *head = _q->_sched.fifo[_q->_sched.fifo_head];
-            if (!head || head->uses_compute_queue != _core.uses_compute_queue ||
-                head->signal_val > _core.signal_val) {
-                break;
-            }
-            (void)gm_cmd_sched_complete_next_fifo(&_q->_sched);
-            if (head == &_core) break;
-        }
-        gm_mutex_unlock(qmu);
+        (void)gm_cmd_sched_complete_up_to(&_q->_sched, &_core);
     }
 
-    _gpuEnd = (double)rdna4_now() * 1e-9;
+    double nowSec = (double)rdna4_now() * 1e-9;
+    if (_gpuStart <= 0.0) _gpuStart = (nowSec > 1e-6) ? (nowSec - 1e-6) : 1e-6;
+    _gpuEnd = (nowSec > _gpuStart) ? nowSec : (_gpuStart + 1e-6);
     if (_iow.count) gm_cb_publish_iosurfaces(_iow);
 
     /* Apply deferred write-then-sync demotions AFTER this CB's GPU DMA copy has completed. */
@@ -620,6 +626,18 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
             vk->destroy_descriptor_pool(RDNA4R.dev, _dp, NULL);
             _dp = VK_NULL_HANDLE;
         }
+        if (_extraDps) {
+            if (vk->destroy_descriptor_pool) {
+                for (uint32_t i = 0u; i < _extraDpCount; ++i) {
+                    if (_extraDps[i] != VK_NULL_HANDLE)
+                        vk->destroy_descriptor_pool(RDNA4R.dev, _extraDps[i], NULL);
+                }
+            }
+            free(_extraDps);
+            _extraDps = NULL;
+            _extraDpCount = 0u;
+            _extraDpCap = 0u;
+        }
     }
     if (_uploadVk != VK_NULL_HANDLE && _q) {
         [_q rdna4FreeCmd:_uploadVk pool:_uploadPool];
@@ -632,6 +650,7 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
         _pool = VK_NULL_HANDLE;
         _core.vk_cmd = VK_NULL_HANDLE;
     }
+    _privateArenaBuf = nil;
     [_retained removeAllObjects];
 }
 
@@ -730,27 +749,34 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
     (void)ranges; (void)cands;
     if (buf) [self rdna4RetainEncoded:buf];
 }
+static VkDescriptorPool gm_cb_create_desc_pool(void) {
+    VkDescriptorPoolSize sizes[] = {
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512u },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 128u },
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 512u },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128u },
+        { VK_DESCRIPTOR_TYPE_SAMPLER, 128u },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 128u },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 64u },
+        { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 64u },
+        { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 32u },
+    };
+    VkDescriptorPoolCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = 256u,
+        .poolSizeCount = (uint32_t)(sizeof(sizes) / sizeof(sizes[0])),
+        .pPoolSizes = sizes,
+    };
+    VkDescriptorPool p = VK_NULL_HANDLE;
+    if (vkCreateDescriptorPool(RDNA4R.dev, &ci, NULL, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return p;
+}
+
 - (VkDescriptorSet)rdna4AllocSet:(VkDescriptorSetLayout)l {
     if (!RDNA4R.ok || l == VK_NULL_HANDLE) return VK_NULL_HANDLE;
     if (_dp == VK_NULL_HANDLE) {
-        VkDescriptorPoolSize sizes[] = {
-            { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512u },
-            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 128u },
-            { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 512u },
-            { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128u },
-            { VK_DESCRIPTOR_TYPE_SAMPLER, 128u },
-            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 128u },
-            { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 64u },
-            { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 64u },
-            { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 32u },
-        };
-        VkDescriptorPoolCreateInfo ci = {
-            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-            .maxSets = 256u,
-            .poolSizeCount = (uint32_t)(sizeof(sizes) / sizeof(sizes[0])),
-            .pPoolSizes = sizes,
-        };
-        if (vkCreateDescriptorPool(RDNA4R.dev, &ci, NULL, &_dp) != VK_SUCCESS) return VK_NULL_HANDLE;
+        _dp = gm_cb_create_desc_pool();
+        if (_dp == VK_NULL_HANDLE) return VK_NULL_HANDLE;
     }
     VkDescriptorSetAllocateInfo ai = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -759,6 +785,26 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
         .pSetLayouts = &l,
     };
     VkDescriptorSet ds = VK_NULL_HANDLE;
+    VkResult r = vkAllocateDescriptorSets(RDNA4R.dev, &ai, &ds);
+    if (r == VK_SUCCESS) return ds;
+    if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) return VK_NULL_HANDLE;
+
+    /* Chain a fresh descriptor pool on exhaustion so CBs >256 sets never drop bindings. */
+    VkDescriptorPool nextDp = gm_cb_create_desc_pool();
+    if (nextDp == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    if (_extraDpCount == _extraDpCap) {
+        uint32_t nc = _extraDpCap ? (_extraDpCap * 2u) : 4u;
+        VkDescriptorPool *np = (VkDescriptorPool *)realloc(_extraDps, nc * sizeof(*np));
+        if (!np) {
+            vkDestroyDescriptorPool(RDNA4R.dev, nextDp, NULL);
+            return VK_NULL_HANDLE;
+        }
+        _extraDps = np;
+        _extraDpCap = nc;
+    }
+    _extraDps[_extraDpCount++] = _dp;
+    _dp = nextDp;
+    ai.descriptorPool = _dp;
     if (vkAllocateDescriptorSets(RDNA4R.dev, &ai, &ds) != VK_SUCCESS) return VK_NULL_HANDLE;
     return ds;
 }

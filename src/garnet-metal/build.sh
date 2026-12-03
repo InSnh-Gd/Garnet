@@ -127,6 +127,9 @@ EOF
 
 if [ -f "${SCRIPT_DIR}/garnet_video_device.m" ]; then
     printf '%s\n' "${SCRIPT_DIR}/garnet_video_device.m" >> "${OBJC_LIST}"
+elif [ -n "${VT_LIB}" ]; then
+    echo "ERROR: VT_LIB is set (${VT_LIB}) but ${SCRIPT_DIR}/garnet_video_device.m is missing" >&2
+    exit 1
 fi
 if [ "${FSR3_ENABLED}" = "1" ]; then
     printf '%s\n' "${SCRIPT_DIR}/garnet_metalfx.m" "${SCRIPT_DIR}/garnet_fsr3_metal.m" >> "${OBJC_LIST}"

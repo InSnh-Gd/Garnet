@@ -497,6 +497,8 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
             compatPort = ((uint32_t (*)(id, SEL))objc_msgSend)(self, @selector(acceleratorPort));
         }
         if (compatPort) rdna4_coredisplay_compat((io_service_t)compatPort);
+    } else {
+        rdna4_attach_video_bridge();
     }
 }
 

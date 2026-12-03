@@ -398,7 +398,7 @@ static BOOL rdna4_sparse_submit_bind(const VkBindSparseInfo *baseInfo, NSError *
             atomic_store(&rdna4_submit_fault, (int)vr);
         }
     }
-    pthread_mutex_unlock(&RDNA4R.qlock);
+    rdna4_qunlock();
 
     if (!bindSubmitted) {
         if (deviceLost) {

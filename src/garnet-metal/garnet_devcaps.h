@@ -287,6 +287,13 @@ static inline rdna4dc_caps rdna4dc_from_native_memory(const rdna4dc_native_memor
     if (m->composite_max_buffer >= m->max_buffer &&
         m->composite_max_buffer <= m->pool)
         c.buffer_length = m->composite_max_buffer;
+    // RDNA4 hardware compute defaults so lazy pre-RADV probes (e.g., Adobe GPUSniffer)
+    // observe real GFX12 workgroup/threadgroup-memory capabilities instead of 128 / 16 KiB.
+    c.invocations = 1024u;
+    c.workgroup_size[0] = 1024u;
+    c.workgroup_size[1] = 1024u;
+    c.workgroup_size[2] = 64u;
+    c.shared_memory = 32768u;
     return c;
 }
 

@@ -535,7 +535,7 @@ static void setupMocks(void) {
     RDNA4R.dev = (VkDevice)(uintptr_t)1;
     RDNA4R.bufferAddress = NO;
     RDNA4P.on = NO;
-    pthread_mutex_init(&RDNA4R.qlock, NULL);
+    gm_mutex_init(&RDNA4R.coreDev.queue_mu, GM_LOCK_RANK_QUEUE, "queue_mu");
     RDNA4R.mp.memoryTypeCount = 2;
     RDNA4R.mp.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     RDNA4R.mp.memoryTypes[1].propertyFlags =

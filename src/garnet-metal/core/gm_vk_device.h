@@ -93,6 +93,13 @@ typedef struct {
     bool shader_float8;
     bool garnet_swmmac;
     bool null_descriptor;
+    bool extended_dynamic_state3;
+    bool eds3_polygon_mode;
+    bool eds3_depth_clamp_enable;
+    bool fragment_shader_barycentric;
+    bool draw_indirect_count;
+    bool sampler_filter_minmax;
+    bool uniform_buffer_standard_layout;
 } gm_vk_features_t;
 
 typedef struct {
@@ -106,6 +113,9 @@ typedef struct {
     bool                 is_ws;
     unsigned             vulkan14_paths;
     uint32_t             vk_api_version;
+    uint32_t             subgroup_size;
+    uint32_t             min_subgroup_size;
+    uint32_t             max_subgroup_size;
 
     VkInstance           inst;
     VkPhysicalDevice     pd;
@@ -115,6 +125,9 @@ typedef struct {
     VkQueue              compute_q;
     uint32_t             compute_qfi;
     bool                 async_compute_on;
+    VkQueue              video_q[2];
+    uint32_t             video_qfi[2];
+    bool                 video_encode_rgb;
     VkPipelineCache      pc;
 
     VkPhysicalDeviceProperties        props;

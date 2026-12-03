@@ -77,6 +77,7 @@
     X(vkBindImageMemory) \
     X(vkGetImageMemoryRequirements) \
     X(vkGetImageMemoryRequirements2) \
+    X(vkGetImageSubresourceLayout) \
     X(vkCreateImageView) \
     X(vkDestroyImageView) \
     X(vkCreateSampler) \
@@ -355,10 +356,8 @@ typedef struct {
     VkDevice dev;
     VkQueue q;
     uint32_t qfi;
-    pthread_mutex_t qlock;
     VkQueue computeQ;
     uint32_t computeQfi;
-    pthread_mutex_t computeQlock;
     VkCommandPool opool;
     VkPipelineCache pc;
     VkPhysicalDeviceLimits lim;
@@ -463,6 +462,7 @@ typedef struct {
     gm_sampler_mgr_t      samplerMgr;
     gm_shader_xlate_ctx_t xlateCtx;
     gm_bindless_heap_t    bindlessHeap;
+    gm_bindless_heap_t    samplerBindlessHeap;
     gm_cache_tier_plan_t  cachePlan;
     char                  osVersion[64];
     char                  radvUuid8[16];
@@ -557,6 +557,7 @@ GARNET_INTERNAL_EXTERN void rdna4_qlock(void);
 GARNET_INTERNAL_EXTERN void rdna4_qunlock(void);
 GARNET_INTERNAL_EXTERN void rdna4_compute_qlock(void);
 GARNET_INTERNAL_EXTERN void rdna4_compute_qunlock(void);
+GARNET_INTERNAL_EXTERN void rdna4_attach_video_bridge(void);
 GARNET_INTERNAL_EXTERN PFN_vkVoidFunction rdna4_gipa(VkInstance inst, const char *name);
 GARNET_INTERNAL_EXTERN void rdna4_pc_maybe_save_after_compile(uint64_t elapsedNs, const char *reason);
 GARNET_INTERNAL_EXTERN void rdna4_pc_save(const char *reason);
@@ -1008,12 +1009,14 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     NSUInteger _hz;
     NSUInteger _type;
     NSHashTable *_members;
+    pthread_mutex_t _allocMu;
     gm_heap_alloc_t _alloc;
     gm_heap_placement_t _placement;
     RDNA4Mem _backing;
     RDNA4HeapBacking *_hb;
     NSUInteger _purgeState;
 }
+GARNET_INTERNAL_EXTERN void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t allocId, uint64_t retireSerial);
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLHeapDescriptor *)desc;
 - (id)device;
 - (NSUInteger)size;
