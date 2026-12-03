@@ -1713,7 +1713,8 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
         const rdna4_tess_input_t *in = &cfg->inputs[i];
         if (!in->has_attr || in->buf_idx >= GM_STAGE_MAX_BUFS) continue;
         const gm_buf_slot_t *slot = &_vslots.bufs[in->buf_idx];
-        RDNA4Buffer *vb = (__bridge RDNA4Buffer *)slot->owner_tag;
+        RDNA4Buffer *vb = (((_vslots.buf_mask >> in->buf_idx) & 1u) && slot->buf_id)
+            ? (__bridge RDNA4Buffer *)(void *)(uintptr_t)slot->buf_id : nil;
         uint64_t vo = slot->offset;
         if (!vb || ![vb isKindOfClass:RDNA4Buffer.class] || [vb device] != _dev || vo > vb->_len) {
             [_cb rdna4Fail:[NSString stringWithFormat:@"tessellation vertex buffer %u missing or out of range", in->buf_idx]];

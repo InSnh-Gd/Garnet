@@ -586,7 +586,6 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
 - (BOOL)isRemovable { return NO; }
 - (BOOL)isHeadless { return rdna4_headless(_acceleratorPort); }
 - (BOOL)hasUnifiedMemory { return NO; }
-- (void)_purgeDevice {}
 - (MTLDeviceLocation)location { return MTLDeviceLocationSlot; }
 
 - (NSUInteger)locationNumber {
