@@ -776,7 +776,7 @@ def _verify_fingerprint_doc(fp_path, expected_layout_id=None):
     expect_classes = fp.get("expectClasses")
     expect_slots = fp.get("expectSlots")
     if (
-        expect_classes not in (13, 14)
+        expect_classes not in (13, 14, 15)
         or isinstance(expect_classes, bool)
         or not isinstance(expect_slots, int)
         or isinstance(expect_slots, bool)

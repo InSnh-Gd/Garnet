@@ -491,7 +491,7 @@ public enum MachOKCVerifier {
                   let fp = try? JSONDecoder().decode(LayoutFingerprint.self, from: fpData),
                   fp.schema == "garnet-layout-fingerprint-v1",
                   fp.layoutId == entry.layoutId,
-                  (fp.expectClasses == 13 || fp.expectClasses == 14),
+                  (13...15).contains(fp.expectClasses),
                   fp.classes.count == fp.expectClasses,
                   fp.expectSlots > 0,
                   fp.classes.allSatisfy({ $0.nslots > 0 }),
@@ -612,7 +612,7 @@ public enum MachOKCVerifier {
         let fpData = try Data(contentsOf: fingerprintURL)
         let fp = try JSONDecoder().decode(LayoutFingerprint.self, from: fpData)
         guard fp.schema == "garnet-layout-fingerprint-v1",
-              (fp.expectClasses == 13 || fp.expectClasses == 14),
+              (13...15).contains(fp.expectClasses),
               fp.classes.count == fp.expectClasses,
               fp.expectSlots > 0,
               fp.classes.allSatisfy({ $0.nslots > 0 }),
