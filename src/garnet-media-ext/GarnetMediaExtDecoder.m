@@ -975,29 +975,32 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
         void *lockedBase = (ioSurf && garnet_vt_lock_iosurface(ioSurf, false) != NULL)
                                ? IOSurfaceGetBaseAddress(ioSurf)
                                : NULL;
-        struct garnet_vcn5_decode_job job;
-        memset(&job, 0, sizeof(job));
-        job.bitstream = state->vp9Sample;
-        job.bitstream_bytes = sampleBytes;
-        job.width = ly->width ? ly->width : state->coded.width;
-        job.height = ly->height ? ly->height : state->coded.height;
-        job.y_pitch = (ly->pitch[0] >= job.width * sampleBytesPerPx) ? (ly->pitch[0] / sampleBytesPerPx) : 0u;
-        job.uv_pitch = (ly->pitch[1] >= job.width * sampleBytesPerPx) ? (ly->pitch[1] / (2u * sampleBytesPerPx)) : 0u;
-        if (ly->offset[1] > ly->offset[0] && ly->offset[1] - ly->offset[0] <= UINT32_MAX) {
-            job.chroma_offset = (uint32_t)(ly->offset[1] - ly->offset[0]);
-        }
+        enum garnet_vcn5_status nst = GARNET_VCN5_ERR_INVALID_ARG;
+        uint64_t nFence = 0ull;
+        bool nDone = false;
         if (lockedBase && ly->bytes > ly->offset[0]) {
+            struct garnet_vcn5_decode_job job;
+            memset(&job, 0, sizeof(job));
+            job.bitstream = state->vp9Sample;
+            job.bitstream_bytes = sampleBytes;
+            job.width = ly->width ? ly->width : state->coded.width;
+            job.height = ly->height ? ly->height : state->coded.height;
+            job.y_pitch = (ly->pitch[0] >= job.width * sampleBytesPerPx) ? (ly->pitch[0] / sampleBytesPerPx) : 0u;
+            job.uv_pitch = (ly->pitch[1] >= job.width * sampleBytesPerPx) ? (ly->pitch[1] / (2u * sampleBytesPerPx)) : 0u;
+            if (ly->offset[1] > ly->offset[0] && ly->offset[1] - ly->offset[0] <= UINT32_MAX) {
+                job.chroma_offset = (uint32_t)(ly->offset[1] - ly->offset[0]);
+            }
             job.output_buf = (uint8_t *)lockedBase + ly->offset[0];
             job.output_buf_bytes = (size_t)(ly->bytes - ly->offset[0]);
-        }
-        job.timeout_ns = GARNET_VCN5_DEFAULT_TIMEOUT_NS;
+            job.av1_params = &state->av1Parameters;
+            job.av1_dpb = &state->av1;
+            job.timeout_ns = GARNET_VCN5_DEFAULT_TIMEOUT_NS;
 
-        uint64_t nFence = 0ull;
-        enum garnet_vcn5_status nst = garnet_vcn5_session_submit_decode(state->nativeVcn, &job, &nFence);
-        bool nDone = false;
-        if (nst == GARNET_VCN5_OK && nFence != 0ull) {
-            nst = garnet_vcn5_session_query_fence(state->nativeVcn, nFence, true,
-                                                  GARNET_VCN5_DEFAULT_TIMEOUT_NS, &nDone, NULL);
+            nst = garnet_vcn5_session_submit_decode(state->nativeVcn, &job, &nFence);
+            if (nst == GARNET_VCN5_OK && nFence != 0ull) {
+                nst = garnet_vcn5_session_query_fence(state->nativeVcn, nFence, true,
+                                                      GARNET_VCN5_DEFAULT_TIMEOUT_NS, &nDone, NULL);
+            }
         }
         if (lockedBase && ioSurf) garnet_vt_unlock_iosurface(ioSurf, false);
         if (nst == GARNET_VCN5_OK && nDone) {

@@ -985,6 +985,7 @@ static bool try_native_decode_frame_locked(struct decoder *state, CMSampleBuffer
     if (!state->nativeActive || !state->nativeVcn || !surface) return false;
     const uint8_t *bsPtr = prepacked;
     size_t bsLen = prepackedBytes;
+    uint32_t sliceCount = 0u;
     if (!bsPtr || bsLen == 0u) {
         const size_t rawLen = garnet_vt_sample_length(sample);
         if (!rawLen || rawLen > (32u << 20)) {
@@ -1001,7 +1002,6 @@ static bool try_native_decode_frame_locked(struct decoder *state, CMSampleBuffer
             state->nativeSample = grown;
             state->nativeSampleCap = need;
         }
-        uint32_t sliceCount = 0u;
         if (garnet_vt_pack_h26x_sample(sample, state->nativeSample, state->nativeSampleCap,
                                        state->offsets, sizeof(state->offsets) / sizeof(state->offsets[0]),
                                        &bsLen, &sliceCount) != VK_SUCCESS || bsLen == 0u) {
@@ -1019,6 +1019,11 @@ static bool try_native_decode_frame_locked(struct decoder *state, CMSampleBuffer
     if (ioSurf && garnet_vt_lock_iosurface(ioSurf, false) != NULL) {
         lockedBase = IOSurfaceGetBaseAddress(ioSurf);
     }
+    if (!lockedBase || ly->bytes <= ly->offset[0]) {
+        if (lockedBase && ioSurf) garnet_vt_unlock_iosurface(ioSurf, false);
+        latch_native_decoder_fallback_locked(state, GARNET_VCN5_FALLBACK_SUBMIT_ERROR);
+        return false;
+    }
 
     struct garnet_vcn5_decode_job job;
     memset(&job, 0, sizeof(job));
@@ -1031,11 +1036,27 @@ static bool try_native_decode_frame_locked(struct decoder *state, CMSampleBuffer
     if (ly->offset[1] > ly->offset[0] && ly->offset[1] - ly->offset[0] <= UINT32_MAX) {
         job.chroma_offset = (uint32_t)(ly->offset[1] - ly->offset[0]);
     }
-    if (lockedBase && ly->bytes > ly->offset[0]) {
-        job.output_buf = (uint8_t *)lockedBase + ly->offset[0];
-        job.output_buf_bytes = (size_t)(ly->bytes - ly->offset[0]);
-    }
+    job.output_buf = (uint8_t *)lockedBase + ly->offset[0];
+    job.output_buf_bytes = (size_t)(ly->bytes - ly->offset[0]);
     job.timeout_ns = GARNET_VCN5_DEFAULT_TIMEOUT_NS;
+    if (state->codec == kCMVideoCodecType_H264) {
+        job.h264_params = &state->h264;
+        job.h264_dpb = &state->references;
+        if (sliceCount > 0u) {
+            job.slice_offsets = state->offsets;
+            job.slice_count = sliceCount;
+        }
+    } else if (state->codec == kCMVideoCodecType_HEVC) {
+        job.h265_params = &state->h265;
+        job.h265_dpb = &state->hevc;
+        if (sliceCount > 0u) {
+            job.slice_offsets = state->offsets;
+            job.slice_count = sliceCount;
+        }
+    } else if (state->codec == kCMVideoCodecType_AV1) {
+        job.av1_params = &state->av1Parameters;
+        job.av1_dpb = &state->av1;
+    }
 
     uint64_t fence = 0ull;
     enum garnet_vcn5_status st = garnet_vcn5_session_submit_decode(state->nativeVcn, &job, &fence);

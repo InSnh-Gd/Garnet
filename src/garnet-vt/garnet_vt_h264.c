@@ -637,3 +637,115 @@ void garnet_vt_h264_dpb_clear_slot(struct garnet_vt_h264_dpb *dpb, int32_t slot)
     if (dpb->hasLastSetupSlot && dpb->lastSetupSlot == (uint8_t)slot)
         dpb->hasLastSetupSlot = false;
 }
+
+static void garnet_vt_h264_derive_scaling(const StdVideoH264SequenceParameterSet *sps,
+                                          const StdVideoH264PictureParameterSet *pps,
+                                          uint8_t out4x4[6][16], uint8_t out8x8[2][64]) {
+    const StdVideoH264ScalingLists *lists = NULL;
+    if (pps->flags.pic_scaling_matrix_present_flag && pps->pScalingLists)
+        lists = pps->pScalingLists;
+    else if (sps->flags.seq_scaling_matrix_present_flag && sps->pScalingLists)
+        lists = sps->pScalingLists;
+
+    if (!lists) {
+        memset(out4x4, 16, 6u * 16u);
+        memset(out8x8, 16, 2u * 64u);
+        return;
+    }
+
+    for (unsigned i = 0; i < 6u; ++i) {
+        if (lists->use_default_scaling_matrix_mask & (1u << i))
+            memcpy(out4x4[i], i < 3u ? h264Default4x4Intra : h264Default4x4Inter, 16u);
+        else
+            memcpy(out4x4[i], lists->ScalingList4x4[i], 16u);
+    }
+    for (unsigned i = 0; i < 2u; ++i) {
+        if (lists->use_default_scaling_matrix_mask & (1u << (6u + i)))
+            memcpy(out8x8[i], i == 0u ? h264Default8x8Intra : h264Default8x8Inter, 64u);
+        else
+            memcpy(out8x8[i], lists->ScalingList8x8[i], 64u);
+    }
+}
+
+VkResult garnet_vt_h264_plan_frame(const struct garnet_vt_h264_parameters *parameters,
+                                   const uint8_t *bitstream, size_t bytes,
+                                   const uint32_t *offsets, uint32_t slices,
+                                   const struct garnet_vt_h264_dpb *state,
+                                   struct garnet_vt_h264_native_plan *plan) {
+    if (!parameters || !bitstream || !bytes || !offsets || !slices || !state || !plan)
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    memset(plan, 0, sizeof(*plan));
+    const VkResult parsed = garnet_vt_h264_picture_init(parameters, bitstream, bytes, offsets, slices,
+                                                        &state->order, &plan->picture);
+    if (parsed != VK_SUCCESS) return parsed;
+    const StdVideoH264SequenceParameterSet *activeSps =
+        garnet_vt_h264_find_sps(parameters, plan->picture.std.seq_parameter_set_id);
+    const StdVideoH264PictureParameterSet *activePps =
+        garnet_vt_h264_find_pps(parameters, plan->picture.std.pic_parameter_set_id);
+    if (!activeSps || !activePps) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    const uint32_t maxRefs = activeSps->max_num_ref_frames;
+    if (maxRefs > 16u) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    const bool reset = plan->picture.std.flags.IdrPicFlag != 0;
+    const uint32_t active = reset ? 0u : state->active;
+    if ((active >> (maxRefs + 1u)) || (uint32_t)__builtin_popcount(active) > maxRefs ||
+        (!plan->picture.std.flags.is_intra && !active))
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    const uint32_t slot = (uint32_t)__builtin_ctz(~active);
+    if (slot > maxRefs || slot >= 17u) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+
+    struct garnet_vt_h264_dpb next = *state;
+    next.order = plan->picture.order;
+    next.active = active;
+    if (maxRefs && plan->picture.std.flags.is_reference) {
+        const uint32_t maxFrameNum = 1u << (activeSps->log2_max_frame_num_minus4 + 4u);
+        const uint32_t frameNum = plan->picture.std.frame_num;
+        if (!reset && frameNum != (state->lastReference + 1u) % maxFrameNum)
+            return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+        if ((uint32_t)__builtin_popcount(active) == maxRefs) {
+            uint32_t oldest = UINT32_MAX;
+            uint32_t age = 0;
+            for (uint32_t index = 0; index <= maxRefs; ++index) {
+                if (!(active & (1u << index)) || state->references[index].flags.used_for_long_term_reference)
+                    continue;
+                const uint32_t difference = (frameNum + maxFrameNum - state->references[index].FrameNum) % maxFrameNum;
+                if (difference > age) {
+                    oldest = index;
+                    age = difference;
+                }
+            }
+            if (oldest == UINT32_MAX) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+            next.active &= ~(1u << oldest);
+        }
+        next.active |= 1u << slot;
+        next.references[slot] = plan->picture.reference;
+        next.lastReference = plan->picture.std.frame_num;
+    }
+    for (uint32_t index = 0; index < plan->picture.unmarkedCount; ++index) {
+        uint32_t found = UINT32_MAX;
+        for (uint32_t candidate = 0; candidate <= maxRefs && found == UINT32_MAX; ++candidate)
+            if ((next.active & (1u << candidate)) && next.references[candidate].FrameNum == plan->picture.unmarked[index])
+                found = candidate;
+        if (found == UINT32_MAX) continue;
+        next.active &= ~(1u << found);
+    }
+
+    uint32_t refCount = 0;
+    for (uint32_t index = 0; index <= maxRefs; ++index) {
+        if (!(active & (1u << index))) continue;
+        if (refCount >= 16u) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        plan->refSlots[refCount] = index;
+        plan->refInfos[refCount] = state->references[index];
+        ++refCount;
+    }
+
+    next.hasLastSetupSlot = true;
+    next.lastSetupSlot = (uint8_t)slot;
+    plan->sps = activeSps;
+    plan->pps = activePps;
+    plan->setupSlot = slot;
+    plan->refCount = refCount;
+    plan->reset = reset;
+    plan->nextDpb = next;
+    garnet_vt_h264_derive_scaling(activeSps, activePps, plan->scaling4x4, plan->scaling8x8);
+    return VK_SUCCESS;
+}

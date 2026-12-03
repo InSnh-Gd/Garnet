@@ -56,6 +56,9 @@ struct encoder {
     enum garnet_vcn5_fallback_reason nativeFallback;
     bool nativeActive;
     bool nativeHasPrior;
+    bool hasNativeEncParams;
+    struct garnet_vt_h264_encoder nativeH264Enc;
+    struct garnet_vt_h265_encoder nativeH265Enc;
     uint8_t *nativeOutBs;
     size_t nativeOutBsCap;
     struct garnet_vt_session video;
@@ -1053,6 +1056,16 @@ static VkResult create_encode_session(struct encoder *state, VkFormat input, uin
         state->sessionInitialized = false;
         state->inputFormat = input;
         state->fullRange = fullRange;
+        state->hasNativeEncParams = false;
+        if (!av1) {
+            if (hevc) {
+                state->nativeH265Enc = hevcParameters;
+                state->hasNativeEncParams = true;
+            } else {
+                state->nativeH264Enc = parameters;
+                state->hasNativeEncParams = true;
+            }
+        }
         /* Default primary backend: Direct Native VCN 5.0 for H.264 / HEVC non-RGB non-B-frame encode. */
         const struct garnet_vcn5_profile_desc nativeProf = {
             .codec = garnet_vcn5_codec_from_fourcc((uint32_t)state->codec),
@@ -1063,6 +1076,25 @@ static VkResult create_encode_session(struct encoder *state, VkFormat input, uin
             .full_range = fullRange,
             .is_rgb_input = rgb,
             .has_b_frames = state->reorder.enabled,
+            .profile_idc = hevc ? (depth == 10u ? 2u : 1u) : (uint32_t)profileId,
+            .level_idc = hevc ? 120u : 41u,
+            .cabac = !hevc && state->hasNativeEncParams &&
+                     (state->nativeH264Enc.pps.flags.entropy_coding_mode_flag != 0),
+            .rc = {
+                .mode = (state->rate.rate.rateControlMode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR)
+                            ? GARNET_VCN5_RC_CBR
+                            : (state->rate.rate.rateControlMode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR
+                                   ? GARNET_VCN5_RC_VBR
+                                   : GARNET_VCN5_RC_CQP),
+                .target_bitrate = (uint32_t)state->rate.layer.averageBitrate,
+                .peak_bitrate = (uint32_t)state->rate.layer.maxBitrate,
+                .fps_num = state->rate.layer.frameRateNumerator ? state->rate.layer.frameRateNumerator : 30u,
+                .fps_den = state->rate.layer.frameRateDenominator ? state->rate.layer.frameRateDenominator : 1u,
+                .qp_i = state->qp,
+                .qp_p = state->qp,
+                .min_qp = 1,
+                .max_qp = 51,
+            },
         };
         if (garnet_vcn5_session_open(&nativeProf, NULL, &state->nativeVcn, &state->nativeFallback) == GARNET_VCN5_OK) {
             state->nativeActive = true;
@@ -1474,6 +1506,11 @@ static OSStatus encode_frame(CMBaseObjectRef object, encoder_frame frame, CVImag
             job.out_bitstream = state->nativeOutBs;
             job.out_bitstream_capacity = state->nativeOutBsCap;
             job.timeout_ns = GARNET_VCN5_DEFAULT_TIMEOUT_NS;
+            job.prepend_param_sets = false; /* state->format carries avcC/hvcC for VT sample creation */
+            if (state->hasNativeEncParams) {
+                if (state->codec == kCMVideoCodecType_HEVC) job.h265_enc = &state->nativeH265Enc;
+                else job.h264_enc = &state->nativeH264Enc;
+            }
             nst = garnet_vcn5_session_submit_encode(state->nativeVcn, &job, &nFence);
         }
         if (lockedSurf && ioSurf) garnet_vt_unlock_iosurface(ioSurf, true);

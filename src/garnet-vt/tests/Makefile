@@ -5,6 +5,7 @@ INCLUDES := -I.. -I../../garnet-metal -I../../garnet/src
 LIBS := -lm -ldl -lpthread
 
 VT_SOURCES := \
+	../garnet_vcn5_codecs.c \
 	../garnet_vcn5_native.c \
 	../garnet_vt_import.c \
 	../garnet_vt_device.c \

@@ -17,9 +17,14 @@
 #include <string.h>
 
 #include "garnet_vcn5_native.h"
+#include "garnet_vcn5_abi.h"
+#include "garnet_vcn5_av1_cdf.h"
 #include "garnet_vt_device.h"
 #include "garnet_vt_engine.h"
 #include "garnet_vt_gate.h"
+#include "garnet_vt_h264.h"
+#include "garnet_vt_h265.h"
+#include "garnet_vt_av1_decode.h"
 
 /* ---------- Mock 'GRNT' ABI v2.0 Transport with Full Leak & IB Validation ---------- */
 
@@ -46,11 +51,19 @@ struct mock_grnt {
     uint32_t video_instances;
     uint32_t codec_disable_mask;
     int32_t fail_submit_after; /* >0: fail once total_submits >= value */
+    int32_t busy_submit_once;  /* >0: return kIOReturnBusy on this submit count */
     bool force_timeout;
     bool manual_retire;
+    bool block_wait_until_flag;
+    _Atomic bool wait_entered;
+    _Atomic bool wait_release;
     bool seq_done[MOCK_MAX_SEQS];
     bool write_mock_encode_feedback;
+    bool write_mock_decode_pixels;
+    uint8_t mock_luma_byte;
+    uint8_t mock_chroma_byte;
     uint32_t mock_encoded_bytes;
+    uint64_t va_end_override;
 
     uint32_t open_calls;
     uint32_t live_conns;
@@ -58,6 +71,8 @@ struct mock_grnt {
     uint32_t live_bos;
     uint32_t live_cpu_maps;
     uint32_t live_va_maps;
+    uint32_t total_unmaps;
+    uint32_t total_bo_frees;
     uint32_t total_submits;
     uint32_t total_waits;
     uint64_t next_seq;
@@ -66,6 +81,14 @@ struct mock_grnt {
     uint32_t last_ip_type;
     uint32_t last_cs_flags;
     uint32_t last_cs_abi;
+    /* Captured last decode/encode IB + msg + table snapshots for real field inspection */
+    uint32_t last_ib_words[1400];
+    uint32_t last_ib_dwords;
+    uint8_t last_dec_msg[4096];
+    uint32_t last_dec_msg_bytes;
+    uint8_t last_dec_table[24576];
+    uint32_t last_dec_table_bytes;
+    uint8_t last_av1_hw_ctx_sample[64];
     struct mock_bo_rec bos[MOCK_MAX_BOS];
 };
 
@@ -148,7 +171,7 @@ static int32_t mg_query_info(void *ctx, uint64_t conn, struct rdna4n_info *out_i
     out_info->abi_version = g->info_abi_override;
     out_info->flags = g->info_flags;
     out_info->va_low_first = 0x100000000ull;
-    out_info->va_low_last = 0x00007FFFFFFFFFFFull;
+    out_info->va_low_last = g->va_end_override ? g->va_end_override : 0x00007FFFFFFFFFFFull;
     out_info->max_bos = RDNA4N_MAX_BOS;
     out_info->max_ibs = RDNA4N_MAX_IBS;
     out_info->reserved[2] = GARNET_NATIVE_ABI_MINOR;
@@ -260,6 +283,7 @@ static int32_t mg_bo_free(void *ctx, uint64_t conn, uint32_t handle) {
     free(b->buf);
     memset(b, 0, sizeof(*b));
     g->live_bos--;
+    g->total_bo_frees++;
     pthread_mutex_unlock(&g->lock);
     return 0;
 }
@@ -280,6 +304,7 @@ static int32_t mg_gem_va(void *ctx, uint64_t conn, const struct rdna4n_gem_va *i
         b->mapped_va = false;
         b->gpu_va = 0ull;
         g->live_va_maps--;
+        g->total_unmaps++;
     }
     pthread_mutex_unlock(&g->lock);
     return 0;
@@ -291,10 +316,10 @@ static int32_t mg_ctx_op(void *ctx, uint64_t conn, const struct rdna4n_ctx *in, 
     memset(out, 0, sizeof(*out));
     pthread_mutex_lock(&g->lock);
     if (in->op == RDNA4N_CTX_OP_ALLOC) {
-        out->op = ++g->next_ctx;
+        out->ctx_id = ++g->next_ctx;
         g->live_ctxs++;
     } else if (in->op == RDNA4N_CTX_OP_FREE) {
-        assert(g->live_ctxs > 0u);
+        assert(in->ctx_id != 0u && g->live_ctxs > 0u);
         g->live_ctxs--;
     }
     pthread_mutex_unlock(&g->lock);
@@ -328,12 +353,67 @@ static int32_t mg_submit(void *ctx, uint64_t conn, const void *cs_buf, uint32_t 
     assert(garnet_vcn_validate_rb_cmd_buf(words, ib.ib_bytes / 4u));
     assert(garnet_vcn5_validate_ib(words, ib.ib_bytes / 4u, 0u));
 
+    if (g->busy_submit_once > 0 && (int32_t)g->total_submits == g->busy_submit_once) {
+        g->busy_submit_once = -1; /* Fire once then succeed on retry */
+        pthread_mutex_unlock(&g->lock);
+        return (int32_t)0xe00002d5u; /* kIOReturnBusy */
+    }
     if (g->fail_submit_after > 0 && (int32_t)g->total_submits >= g->fail_submit_after) {
         pthread_mutex_unlock(&g->lock);
         return -5;
     }
 
-    /* If encode frame IB (engine==2, feedback_allowed==1), populate mock feedback + bitstream payload. */
+    /* Snapshot last submitted IB for packet-field inspection */
+    const uint32_t ib_dw = ib.ib_bytes / 4u;
+    if (ib_dw <= 1400u) {
+        memcpy(g->last_ib_words, words, ib_dw * 4u);
+        g->last_ib_dwords = ib_dw;
+    }
+
+    /* Capture decode frame msg/table/AV1-hw-ctx and optionally paint decoded Y/UV pixels! */
+    if (words[2] == GARNET_VCN5_ENGINE_DECODE && ib_dw >= 39u && words[6] != GARNET_VCN5_DEC_FLAG_SESSION_MSG) {
+        const uint64_t msg_va = ((uint64_t)words[7] << 32) | words[8];
+        const uint64_t tgt_va = ((uint64_t)words[11] << 32) | words[12];
+        const uint64_t ctx_va = ((uint64_t)words[17] << 32) | words[18];
+        const uint32_t tbl_w = (words[6] == GARNET_VCN5_DEC_FLAG_PROBABILITY) ? 23u : 27u;
+        const uint64_t tbl_va = ((uint64_t)words[tbl_w] << 32) | words[tbl_w + 1u];
+
+        struct mock_bo_rec *msg_bo = mg_find_bo_by_va_locked(g, msg_va, 40u);
+        if (msg_bo) {
+            const uint8_t *mptr = msg_bo->buf + (msg_va - msg_bo->gpu_va);
+            uint32_t total_sz = 0u;
+            memcpy(&total_sz, mptr + 4u, 4u);
+            if (total_sz <= sizeof(g->last_dec_msg) && mg_find_bo_by_va_locked(g, msg_va, total_sz)) {
+                memcpy(g->last_dec_msg, mptr, total_sz);
+                g->last_dec_msg_bytes = total_sz;
+            }
+            if (g->write_mock_decode_pixels && total_sz >= 260u) {
+                const rvcn_dec_message_decode_t *dec = (const rvcn_dec_message_decode_t *)(mptr + 72u);
+                struct mock_bo_rec *tbo = mg_find_bo_by_va_locked(g, tgt_va, dec->dt_size);
+                if (tbo && dec->dt_chroma_top_offset < dec->dt_size) {
+                    uint8_t *tptr = tbo->buf + (tgt_va - tbo->gpu_va);
+                    memset(tptr, g->mock_luma_byte, dec->dt_chroma_top_offset);
+                    memset(tptr + dec->dt_chroma_top_offset, g->mock_chroma_byte,
+                           dec->dt_size - dec->dt_chroma_top_offset);
+                }
+            }
+        }
+        if (tbl_va) {
+            const uint32_t tbl_sz = (words[6] == GARNET_VCN5_DEC_FLAG_PROBABILITY) ? 20736u : 992u;
+            struct mock_bo_rec *tbo = mg_find_bo_by_va_locked(g, tbl_va, tbl_sz);
+            if (tbo) {
+                memcpy(g->last_dec_table, tbo->buf + (tbl_va - tbo->gpu_va), tbl_sz);
+                g->last_dec_table_bytes = tbl_sz;
+            }
+        }
+        if (words[6] == GARNET_VCN5_DEC_FLAG_PROBABILITY && ctx_va) {
+            struct mock_bo_rec *cbo = mg_find_bo_by_va_locked(g, ctx_va, 64u);
+            if (cbo) memcpy(g->last_av1_hw_ctx_sample, cbo->buf + (ctx_va - cbo->gpu_va), 64u);
+        }
+    }
+
+    /* If encode frame IB (engine==2, feedback_allowed==1), populate realistic VCN 5.0 feedback:
+     *   fb[1] = 1 (status ready), fb[5] = 0 (offset), fb[6] = start + bytes, fb[8] = start. */
     if (words[2] == GARNET_VCN5_ENGINE_ENCODE && ib.ib_bytes >= 15u * 4u && words[14] == 1u &&
         g->write_mock_encode_feedback) {
         uint64_t bs_va = 0ull, fb_va = 0ull;
@@ -355,7 +435,11 @@ static int32_t mg_submit(void *ctx, uint64_t conn, const void *cs_buf, uint32_t 
             uint32_t *fb_ptr = (uint32_t *)(fb_bo->buf + (fb_va - fb_bo->gpu_va));
             bs_ptr[0] = 0u; bs_ptr[1] = 0u; bs_ptr[2] = 0u; bs_ptr[3] = 1u; bs_ptr[4] = 0x65u;
             for (uint32_t k = 5u; k < g->mock_encoded_bytes; ++k) bs_ptr[k] = (uint8_t)(0xA0u + (k & 0x1Fu));
-            fb_ptr[6] = g->mock_encoded_bytes;
+            memset(fb_ptr, 0, GARNET_VCN5_ENC_FEEDBACK_BYTES);
+            fb_ptr[1] = 1u; /* ready status (radv_query.c:2310) */
+            fb_ptr[5] = 0u; /* bitstream offset */
+            fb_ptr[8] = 16u; /* start offset */
+            fb_ptr[6] = 16u + g->mock_encoded_bytes; /* end offset -> written = fb[6] - fb[8] */
         }
     }
 
@@ -372,11 +456,17 @@ static int32_t mg_submit(void *ctx, uint64_t conn, const void *cs_buf, uint32_t 
 static int32_t mg_wait_seq(void *ctx, uint64_t conn, uint64_t seq, uint64_t timeout_ns,
                            uint64_t flags, uint64_t out3[3]) {
     struct mock_grnt *g = (struct mock_grnt *)ctx;
-    (void)timeout_ns;
     (void)flags;
     assert(conn != 0ull);
     assert((seq & RDNA4N_SEQ_RING_VCN) != 0ull);
     const uint64_t raw = seq & ~RDNA4N_SEQ_RING_VCN;
+    if (timeout_ns > 0ull && g->block_wait_until_flag) {
+        atomic_store(&g->wait_entered, true);
+        while (!atomic_load(&g->wait_release)) {
+            struct timespec ts = { 0, 1000000 };
+            nanosleep(&ts, NULL);
+        }
+    }
     pthread_mutex_lock(&g->lock);
     g->total_waits++;
     const bool done = !g->force_timeout && (raw < MOCK_MAX_SEQS ? g->seq_done[raw] : true);
@@ -735,7 +825,161 @@ static const uint8_t kH264IdrAnnexB[] = {
     0x00, 0xc5, 0x8a, 0xe0, 0x09, 0x5c, 0x16, 0x52, 0x08, 0x0e, 0xc9
 };
 
-/* ---------- Suite 1: Unified-Ring Packet Builder & Strict Bounds Validation ---------- */
+/* ---------- Bitstream Helpers for Real AV1 / HEVC Test Vectors ---------- */
+
+struct test_bw {
+    uint8_t data[256];
+    size_t bits;
+};
+
+static void tbw_put(struct test_bw *w, uint32_t value, unsigned count) {
+    assert(w->bits + count <= sizeof(w->data) * 8u);
+    for (unsigned i = 0u; i < count; ++i) {
+        const unsigned bit = (value >> (count - 1u - i)) & 1u;
+        const size_t pos = w->bits++;
+        if (bit) w->data[pos >> 3] |= (uint8_t)(1u << (7u - (pos & 7u)));
+    }
+}
+
+static void tbw_rbsp_trailing(struct test_bw *w) {
+    tbw_put(w, 1u, 1u);
+    while (w->bits & 7u) tbw_put(w, 0u, 1u);
+}
+
+static size_t test_build_av1_seq_obu(uint8_t *out, size_t cap, uint32_t width, uint32_t height,
+                                     bool bit10, uint8_t *payload_out, size_t *payload_len_out) {
+    struct test_bw w = {0};
+    tbw_put(&w, 0u, 3u); /* Main profile */
+    tbw_put(&w, 0u, 1u); /* still_picture */
+    tbw_put(&w, 0u, 1u); /* reduced_still_picture_header */
+    tbw_put(&w, 0u, 1u); /* timing_info_present_flag */
+    tbw_put(&w, 0u, 1u); /* initial_display_delay_present_flag */
+    tbw_put(&w, 0u, 5u); /* operating_points_cnt_minus_1 */
+    tbw_put(&w, 0u, 12u); /* operating_point_idc[0] */
+    tbw_put(&w, 8u, 5u); /* seq_level_idx = 4.0 */
+    tbw_put(&w, 0u, 1u); /* seq_tier = 0 */
+    tbw_put(&w, 13u, 4u); /* frame_width_bits_minus_1 = 13 */
+    tbw_put(&w, 12u, 4u); /* frame_height_bits_minus_1 = 12 */
+    tbw_put(&w, width - 1u, 14u);
+    tbw_put(&w, height - 1u, 13u);
+    tbw_put(&w, 0u, 1u); /* frame_id_numbers_present_flag */
+    tbw_put(&w, 0u, 1u); /* use_128x128_superblock */
+    tbw_put(&w, 0u, 1u); /* enable_filter_intra */
+    tbw_put(&w, 0u, 1u); /* enable_intra_edge_filter */
+    tbw_put(&w, 0u, 1u); /* enable_interintra_compound */
+    tbw_put(&w, 0u, 1u); /* enable_masked_compound */
+    tbw_put(&w, 0u, 1u); /* enable_warped_motion */
+    tbw_put(&w, 0u, 1u); /* enable_dual_filter */
+    tbw_put(&w, 1u, 1u); /* enable_order_hint */
+    tbw_put(&w, 0u, 1u); /* enable_jnt_comp */
+    tbw_put(&w, 0u, 1u); /* enable_ref_frame_mvs */
+    tbw_put(&w, 1u, 1u); /* seq_choose_screen_content_tools */
+    tbw_put(&w, 1u, 1u); /* seq_choose_integer_mv */
+    tbw_put(&w, 7u, 3u); /* order_hint_bits_minus_1 = 7 */
+    tbw_put(&w, 0u, 1u); /* enable_superres */
+    tbw_put(&w, 0u, 1u); /* enable_cdef */
+    tbw_put(&w, 0u, 1u); /* enable_restoration */
+    tbw_put(&w, bit10 ? 1u : 0u, 1u); /* high_bitdepth */
+    tbw_put(&w, 0u, 1u); /* mono_chrome */
+    tbw_put(&w, 0u, 1u); /* color_description_present_flag */
+    tbw_put(&w, 0u, 1u); /* color_range */
+    tbw_put(&w, 0u, 2u); /* chroma_sample_position */
+    tbw_put(&w, 0u, 1u); /* separate_uv_delta_q */
+    tbw_put(&w, 0u, 1u); /* film_grain_params_present */
+    tbw_rbsp_trailing(&w);
+    const size_t pLen = w.bits / 8u;
+    assert(pLen < 128u && pLen + 2u <= cap);
+    out[0] = (1u << 3) | 0x02u; /* OBU_SEQUENCE_HEADER + has_size */
+    out[1] = (uint8_t)pLen;
+    memcpy(out + 2, w.data, pLen);
+    if (payload_out) memcpy(payload_out, w.data, pLen);
+    if (payload_len_out) *payload_len_out = pLen;
+    return pLen + 2u;
+}
+
+static size_t test_build_av1_frame_obu(uint8_t *out, size_t cap, bool key_frame,
+                                       uint8_t order_hint, uint32_t width, uint32_t height) {
+    struct test_bw w = {0};
+    tbw_put(&w, 0u, 1u); /* show_existing_frame = 0 */
+    tbw_put(&w, key_frame ? 0u : 1u, 2u); /* KEY or INTER */
+    tbw_put(&w, 1u, 1u); /* show_frame = 1 */
+    if (!key_frame) tbw_put(&w, 1u, 1u); /* error_resilient_mode = 1 */
+    tbw_put(&w, 0u, 1u); /* disable_cdf_update */
+    tbw_put(&w, 0u, 1u); /* allow_screen_content_tools */
+    tbw_put(&w, 0u, 1u); /* frame_size_override_flag */
+    tbw_put(&w, order_hint, 8u);
+    if (!key_frame) {
+        tbw_put(&w, 1u, 8u); /* refresh_frame_flags = 1 */
+        for (int i = 0; i < 8; ++i) tbw_put(&w, 0u, 8u);
+        tbw_put(&w, 0u, 1u); /* frame_refs_short_signaling */
+        for (int r = 0; r < 7; ++r) tbw_put(&w, 0u, 3u);
+    }
+    tbw_put(&w, 0u, 1u); /* render_and_frame_size_different */
+    if (!key_frame) {
+        tbw_put(&w, 0u, 1u); /* allow_high_precision_mv */
+        tbw_put(&w, 1u, 1u); /* is_filter_switchable */
+        tbw_put(&w, 0u, 1u); /* is_motion_mode_switchable */
+    }
+    tbw_put(&w, 0u, 1u); /* disable_frame_end_update_cdf */
+    /* tiles: uniform = 1, 1x1 */
+    tbw_put(&w, 1u, 1u);
+    const unsigned across = (width + 63u) / 64u, down = (height + 63u) / 64u;
+    if (across > 1u) tbw_put(&w, 0u, 1u);
+    if (down > 1u) tbw_put(&w, 0u, 1u);
+    /* quant */
+    tbw_put(&w, 100u, 8u);
+    tbw_put(&w, 0u, 1u); tbw_put(&w, 0u, 1u); tbw_put(&w, 0u, 1u);
+    tbw_put(&w, 0u, 1u); /* using_qmatrix */
+    tbw_put(&w, 0u, 1u); /* segmentation_enabled */
+    tbw_put(&w, 0u, 1u); /* delta_q_present */
+    /* loop filter */
+    tbw_put(&w, 0u, 6u); tbw_put(&w, 0u, 6u);
+    tbw_put(&w, 0u, 3u); /* sharpness */
+    tbw_put(&w, 0u, 1u); /* loop_filter_delta_enabled */
+    tbw_put(&w, 0u, 1u); /* tx_mode = largest */
+    if (!key_frame) tbw_put(&w, 0u, 1u); /* reference_select */
+    tbw_put(&w, 0u, 1u); /* reduced_tx_set */
+    if (!key_frame) {
+        for (int r = 0; r < 7; ++r) tbw_put(&w, 0u, 1u); /* identity global motion */
+    }
+    while (w.bits & 7u) tbw_put(&w, 0u, 1u);
+    /* 4 dummy tile payload bytes */
+    tbw_put(&w, 0xAAu, 8u);
+    tbw_put(&w, 0xBBu, 8u);
+    tbw_put(&w, 0xCCu, 8u);
+    tbw_put(&w, 0xDDu, 8u);
+    const size_t pLen = w.bits / 8u;
+    assert(pLen < 128u && pLen + 2u <= cap);
+    out[0] = (6u << 3) | 0x02u; /* OBU_FRAME + has_size */
+    out[1] = (uint8_t)pLen;
+    memcpy(out + 2, w.data, pLen);
+    return pLen + 2u;
+}
+
+static size_t split_annexb_nals(const uint8_t *buf, size_t len,
+                                const uint8_t *nals[4], size_t sizes[4]) {
+    size_t count = 0u, i = 0u;
+    while (i + 4u <= len && count < 4u) {
+        if (buf[i] == 0u && buf[i + 1u] == 0u && buf[i + 2u] == 0u && buf[i + 3u] == 1u) {
+            const size_t start = i + 4u;
+            size_t next = start;
+            while (next + 4u <= len &&
+                   !(buf[next] == 0u && buf[next + 1u] == 0u && buf[next + 2u] == 0u && buf[next + 3u] == 1u)) {
+                next++;
+            }
+            if (next + 4u > len) next = len;
+            nals[count] = buf + start;
+            sizes[count] = next - start;
+            count++;
+            i = next;
+        } else {
+            i++;
+        }
+    }
+    return count;
+}
+
+/* ---------- Suite 1: Unified-Ring Packet Builder, Bounds Validation & Feedback Parser ---------- */
 
 static void test_suite1_packet_builder_and_validator(void) {
     uint32_t ib[2048];
@@ -826,11 +1070,15 @@ static void test_suite1_packet_builder_and_validator(void) {
     assert(garnet_vcn5_validate_ib(ib, dw, 1u << GARNET_VCN5_ENGINE_DECODE));
     assert(msg[1] == GARNET_VCN5_DEC_MSG_AV1_T3_BYTES && ib[6] == GARNET_VCN5_DEC_FLAG_AV1_TIER3);
 
-    /* Encode session init/close & frame IB (H.264 IDR/P & HEVC 10b IDR) */
+    /* Encode session init (now includes full RC init opcodes 0x06/0x07/0x08/0x01000004..6) & close */
     dw = garnet_vcn5_build_encode_session_ib(ib, 2048u, false, GARNET_VCN5_CODEC_H264,
                                              1920u, 1088u, 0u, 8u, 0x10300000ull, 1u);
-    assert(dw == 33u && garnet_vcn_validate_rb_cmd_buf(ib, dw));
+    assert(dw > 50u && garnet_vcn_validate_rb_cmd_buf(ib, dw));
     assert(garnet_vcn5_validate_ib(ib, dw, 1u << GARNET_VCN5_ENGINE_ENCODE));
+
+    dw = garnet_vcn5_build_encode_session_ib(ib, 2048u, true, GARNET_VCN5_CODEC_H264,
+                                             1920u, 1088u, 0u, 8u, 0x10300000ull, 99u);
+    assert(dw == 17u && garnet_vcn_validate_rb_cmd_buf(ib, dw));
 
     struct garnet_vcn5_encode_frame_desc ed;
     memset(&ed, 0, sizeof(ed));
@@ -839,6 +1087,7 @@ static void test_suite1_packet_builder_and_validator(void) {
     ed.bit_depth = 8u;
     ed.pic_type = GARNET_VCN5_ENC_PIC_IDR;
     ed.task_id = 2u;
+    ed.qp = 26;
     ed.allowed_max_bs = 1u << 20; ed.bs_size = 1u << 20;
     ed.in_luma_pitch = 2048u; ed.in_chroma_pitch = 1024u;
     ed.recon_idx = 0u; ed.num_recon_slots = 2u;
@@ -864,6 +1113,24 @@ static void test_suite1_packet_builder_and_validator(void) {
     assert(dw > 1050u && garnet_vcn_validate_rb_cmd_buf(ib, dw));
     assert(garnet_vcn5_validate_ib(ib, dw, 1u << GARNET_VCN5_ENGINE_ENCODE));
 
+    /* Strict VCN 5.0 encode feedback parser: NEVER falls back to fb[0]! */
+    uint32_t fb[14];
+    uint32_t fb_off = 999u, fb_bytes = 999u;
+    memset(fb, 0, sizeof(fb));
+    fb[1] = 1u; fb[5] = 0u; fb[8] = 32u; fb[6] = 32u + 512u;
+    assert(garnet_vcn5_parse_encode_feedback(fb, 4096u, &fb_off, &fb_bytes));
+    assert(fb_off == 0u && fb_bytes == 512u);
+
+    /* Reject ready flag != 1 */
+    fb[1] = 0u; fb[0] = 512u;
+    assert(!garnet_vcn5_parse_encode_feedback(fb, 4096u, &fb_off, &fb_bytes));
+    /* Reject fb[6] <= fb[8] even if fb[0] is non-zero */
+    fb[1] = 1u; fb[0] = 512u; fb[6] = 32u; fb[8] = 32u;
+    assert(!garnet_vcn5_parse_encode_feedback(fb, 4096u, &fb_off, &fb_bytes));
+    /* Reject out-of-bounds offset + bytes > max_bs_bytes */
+    fb[1] = 1u; fb[5] = 4000u; fb[8] = 0u; fb[6] = 200u;
+    assert(!garnet_vcn5_parse_encode_feedback(fb, 4096u, &fb_off, &fb_bytes));
+
     /* Malformed RB_CMD packets must be rejected by both validators! */
     uint32_t bad_len[8] = { 40u, GARNET_VCN5_PKT_ENGINE_INFO, 3u, 32u, 16u, 1u, 0u, 0u };
     assert(!garnet_vcn_validate_rb_cmd_buf(bad_len, 8u));
@@ -879,12 +1146,282 @@ static void test_suite1_packet_builder_and_validator(void) {
     uint32_t bad_nested[8] = { 16u, GARNET_VCN5_PKT_ENGINE_INFO, 3u, 32u, 16u, GARNET_VCN5_PKT_ENGINE_INFO, 0u, 0u };
     assert(!garnet_vcn5_validate_ib(bad_nested, 8u, 0u));
 
-    puts("PASS 1/4 VCN 5.0 unified-ring RB_CMD/DEC_MSG/ENC_MSG builder & strict bounds validation");
+    puts("PASS 1/7 VCN 5.0 unified-ring RB_CMD/DEC_MSG/ENC_MSG builder, bounds & strict feedback");
 }
 
-/* ---------- Suite 2: Multi-Concurrent 32 In-Flight Jobs & Out-of-Order Retirement ---------- */
+/* ---------- Suite 2: Real MIT Mesa Codec Payloads (H.264 / HEVC 10b / AV1 / Encode) ---------- */
 
-static void test_suite2_multi_concurrent_32_ooo_retire(void) {
+static void test_suite2_real_mesa_codec_payloads(void) {
+    unsetenv("GARNET_VCN_NATIVE");
+    struct mock_grnt g;
+    mock_grnt_init(&g);
+    const struct garnet_vcn5_transport xport = make_mock_transport(&g);
+    enum garnet_vcn5_fallback_reason reason = GARNET_VCN5_FALLBACK_NONE;
+
+    /* 2a. Real H.264 decode (Annex-B AND 4-byte AVCC) -> verify rvcn_dec_message_avc_t & raster scaling */
+    {
+        struct garnet_vt_h264_parameters params;
+        struct garnet_vt_h264_dpb dpb;
+        memset(&dpb, 0, sizeof(dpb));
+        const uint8_t *spsL[1] = { kH264Sps };
+        const size_t spsS[1] = { sizeof(kH264Sps) };
+        const uint8_t *ppsL[1] = { kH264Pps };
+        const size_t ppsS[1] = { sizeof(kH264Pps) };
+        assert(garnet_vt_h264_parameters_init_many(&params, spsL, spsS, 1u, ppsL, ppsS, 1u) == VK_SUCCESS);
+
+        const struct garnet_vcn5_profile_desc prof = {
+            .codec = GARNET_VCN5_CODEC_H264, .direction = GARNET_VCN5_DIR_DECODE,
+            .width = 320u, .height = 180u, .bit_depth = 8u,
+        };
+        struct garnet_vcn5_session *sess = NULL;
+        assert(garnet_vcn5_session_open(&prof, &xport, &sess, &reason) == GARNET_VCN5_OK);
+
+        /* Annex-B submit */
+        struct garnet_vcn5_decode_job job;
+        memset(&job, 0, sizeof(job));
+        job.bitstream = kH264IdrAnnexB;
+        job.bitstream_bytes = sizeof(kH264IdrAnnexB);
+        job.width = 320u; job.height = 180u;
+        job.h264_params = &params;
+        job.h264_dpb = &dpb;
+        uint64_t f1 = 0ull;
+        assert(garnet_vcn5_session_submit_decode(sess, &job, &f1) == GARNET_VCN5_OK);
+        bool done = false;
+        assert(garnet_vcn5_session_query_fence(sess, f1, true, GARNET_VCN5_DEFAULT_TIMEOUT_NS, &done, NULL) == GARNET_VCN5_OK && done);
+
+        /* Inspect captured DEC_MSG header + rvcn_dec_message_avc_t + scaling table! */
+        assert(g.last_dec_msg_bytes == GARNET_VCN5_DEC_MSG_AVC_BYTES);
+        const rvcn_dec_message_header_t *hdr = (const rvcn_dec_message_header_t *)g.last_dec_msg;
+        const rvcn_dec_message_index_t *idx = (const rvcn_dec_message_index_t *)(g.last_dec_msg + 24u);
+        const rvcn_dec_message_decode_t *dec = (const rvcn_dec_message_decode_t *)(g.last_dec_msg + 72u);
+        const rvcn_dec_message_avc_t *avc = (const rvcn_dec_message_avc_t *)(g.last_dec_msg + 428u);
+        assert(hdr->header_size == 40u && hdr->num_buffers == 3u);
+        assert(idx[1].message_id == RDECODE_MESSAGE_AVC);
+        assert(idx[2].message_id == RDECODE_MESSAGE_DYNAMIC_DPB);
+        assert(dec->stream_type == GARNET_VCN5_DEC_STREAM_AVC);
+        assert(dec->width_in_samples == 320u && dec->height_in_samples == 192u);
+        assert(dec->dpb_size == 0u && dec->decode_flags == 1u);
+        assert(avc->profile == RDECODE_H264_PROFILE_HIGH); /* High profile from kH264Sps */
+        assert(avc->chroma_format == 1u && avc->bit_depth_luma_minus8 == 0u);
+        assert(avc->num_ref_frames > 0u);
+        assert(g.last_dec_table_bytes >= sizeof(rvcn_dec_avc_its_t));
+        const rvcn_dec_avc_its_t *its = (const rvcn_dec_avc_its_t *)g.last_dec_table;
+        assert(its->scaling_list_4x4[0][0] == 16u && its->scaling_list_8x8[0][0] == 16u);
+
+        /* 4-byte AVCC length-prefixed submit of the exact same IDR NALU */
+        uint8_t avcc[sizeof(kH264IdrAnnexB)];
+        const uint32_t nal_len = (uint32_t)(sizeof(kH264IdrAnnexB) - 4u);
+        avcc[0] = (uint8_t)(nal_len >> 24); avcc[1] = (uint8_t)(nal_len >> 16);
+        avcc[2] = (uint8_t)(nal_len >> 8);  avcc[3] = (uint8_t)nal_len;
+        memcpy(avcc + 4, kH264IdrAnnexB + 4, nal_len);
+        job.bitstream = avcc;
+        job.bitstream_bytes = sizeof(avcc);
+        job.nal_length_size = 4u;
+        uint64_t f2 = 0ull;
+        assert(garnet_vcn5_session_submit_decode(sess, &job, &f2) == GARNET_VCN5_OK);
+        assert(garnet_vcn5_session_query_fence(sess, f2, true, GARNET_VCN5_DEFAULT_TIMEOUT_NS, &done, NULL) == GARNET_VCN5_OK && done);
+
+        /* Missing h264_params must fail closed (NEVER emit zeroed stub DEC_MSG!) */
+        job.h264_params = NULL;
+        assert(garnet_vcn5_session_submit_decode(sess, &job, &f2) == GARNET_VCN5_ERR_UNSUPPORTED_PROFILE);
+
+        garnet_vcn5_session_close(sess);
+        mock_grnt_assert_no_leaks(&g);
+    }
+
+    /* 2b. Real HEVC 10-bit Main10 decode (serialized VPS/SPS/PPS -> parsed -> DEC_MSG) */
+    {
+        uint8_t hevc_hdr[256];
+        const size_t hdr_len = garnet_vcn5_serialize_hevc_vps_sps_pps(
+            NULL, 320u, 180u, 10u, 120u, false, hevc_hdr, sizeof(hevc_hdr));
+        assert(hdr_len > 30u);
+        const uint8_t *nals[4];
+        size_t sizes[4];
+        assert(split_annexb_nals(hevc_hdr, hdr_len, nals, sizes) == 3u);
+        struct garnet_vt_h265_parameters params;
+        struct garnet_vt_h265_dpb dpb;
+        memset(&dpb, 0, sizeof(dpb));
+        assert(garnet_vt_h265_parameters_init(&params, nals, sizes) == VK_SUCCESS);
+
+        const struct garnet_vcn5_profile_desc prof = {
+            .codec = GARNET_VCN5_CODEC_HEVC, .direction = GARNET_VCN5_DIR_DECODE,
+            .width = 320u, .height = 180u, .bit_depth = 10u,
+        };
+        struct garnet_vcn5_session *sess = NULL;
+        assert(garnet_vcn5_session_open(&prof, &xport, &sess, &reason) == GARNET_VCN5_OK);
+
+        /* Valid HEVC IDR_W_RADL (type=19, first=1, no_output=0, pps=0, slice_type=I(2)) */
+        static const uint8_t kHevcIdr[] = { 0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAE, 0x80 };
+        struct garnet_vcn5_decode_job job;
+        memset(&job, 0, sizeof(job));
+        job.bitstream = kHevcIdr;
+        job.bitstream_bytes = sizeof(kHevcIdr);
+        job.width = 320u; job.height = 180u;
+        job.h265_params = &params;
+        job.h265_dpb = &dpb;
+        uint64_t f1 = 0ull;
+        assert(garnet_vcn5_session_submit_decode(sess, &job, &f1) == GARNET_VCN5_OK);
+        bool done = false;
+        assert(garnet_vcn5_session_query_fence(sess, f1, true, GARNET_VCN5_DEFAULT_TIMEOUT_NS, &done, NULL) == GARNET_VCN5_OK && done);
+
+        assert(g.last_dec_msg_bytes == GARNET_VCN5_DEC_MSG_HEVC_BYTES);
+        const rvcn_dec_message_hevc_t *hevc = (const rvcn_dec_message_hevc_t *)(g.last_dec_msg + 428u);
+        assert(hevc->bit_depth_luma_minus8 == 2u && hevc->bit_depth_chroma_minus8 == 2u);
+        assert(hevc->p010_mode == 1u && hevc->msb_mode == 1u);
+        assert(hevc->sps_info_flags != 0u);
+        assert(dpb.initialized && dpb.active != 0u);
+
+        garnet_vcn5_session_close(sess);
+        mock_grnt_assert_no_leaks(&g);
+    }
+
+    /* 2c. Real AV1 KEY + INTER decode -> verify rvcn_dec_message_av1_t + hw_ctx VCN5 CDFs! */
+    {
+        uint8_t seq_obu[64], seq_payload[64], key_obu[96], inter_obu[96];
+        size_t seq_payload_len = 0u;
+        assert(test_build_av1_seq_obu(seq_obu, sizeof(seq_obu), 320u, 180u, false,
+                                      seq_payload, &seq_payload_len) > 0u);
+        const size_t key_len = test_build_av1_frame_obu(key_obu, sizeof(key_obu), true, 0u, 320u, 180u);
+        const size_t inter_len = test_build_av1_frame_obu(inter_obu, sizeof(inter_obu), false, 1u, 320u, 180u);
+
+        struct garnet_vt_av1_parameters av1_params;
+        struct garnet_vt_av1_dpb av1_dpb;
+        memset(&av1_dpb, 0, sizeof(av1_dpb));
+        assert(garnet_vt_av1_parse_sequence(&av1_params, seq_payload, seq_payload_len) == VK_SUCCESS);
+
+        const struct garnet_vcn5_profile_desc prof = {
+            .codec = GARNET_VCN5_CODEC_AV1, .direction = GARNET_VCN5_DIR_DECODE,
+            .width = 320u, .height = 180u, .bit_depth = 8u,
+        };
+        struct garnet_vcn5_session *sess = NULL;
+        assert(garnet_vcn5_session_open(&prof, &xport, &sess, &reason) == GARNET_VCN5_OK);
+
+        struct garnet_vcn5_decode_job job;
+        memset(&job, 0, sizeof(job));
+        job.bitstream = key_obu; job.bitstream_bytes = key_len;
+        job.width = 320u; job.height = 180u;
+        job.av1_params = &av1_params; job.av1_dpb = &av1_dpb;
+        uint64_t f1 = 0ull, f2 = 0ull;
+        bool done = false;
+        assert(garnet_vcn5_session_submit_decode(sess, &job, &f1) == GARNET_VCN5_OK);
+        assert(garnet_vcn5_session_query_fence(sess, f1, true, GARNET_VCN5_DEFAULT_TIMEOUT_NS, &done, NULL) == GARNET_VCN5_OK && done);
+
+        assert(g.last_ib_words[6] == GARNET_VCN5_DEC_FLAG_PROBABILITY);
+        assert(g.last_dec_msg_bytes == GARNET_VCN5_DEC_MSG_AV1_BYTES);
+        const rvcn_dec_message_av1_t *av1 = (const rvcn_dec_message_av1_t *)(g.last_dec_msg + 428u);
+        assert(av1->width == 320u && av1->height == 180u);
+        assert(av1->tile_cols == 1u && av1->tile_rows == 1u);
+        assert(av1->tile_info[0].size == 4u && av1->tile_size_bytes == 0xffu);
+        assert(av1->base_qindex == 100u && av1->qm_y == (int8_t)-1);
+        assert(av1->profile == 0u &&
+               (av1->frame_header_flags & (1u << RDECODE_FRAME_HDR_INFO_AV1_SHOW_FRAME_SHIFT)) != 0u);
+        /* Verify hw_ctx was initialized with real Mesa VCN5 AV1 default CDFs (non-zero!) */
+        uint32_t nonzero = 0u;
+        for (size_t i = 0u; i < sizeof(g.last_av1_hw_ctx_sample); ++i) {
+            if (g.last_av1_hw_ctx_sample[i] != 0u) nonzero++;
+        }
+        assert(nonzero > 16u);
+
+        /* Submit INTER frame referencing KEY frame */
+        job.bitstream = inter_obu; job.bitstream_bytes = inter_len;
+        assert(garnet_vcn5_session_submit_decode(sess, &job, &f2) == GARNET_VCN5_OK);
+        assert(garnet_vcn5_session_query_fence(sess, f2, true, GARNET_VCN5_DEFAULT_TIMEOUT_NS, &done, NULL) == GARNET_VCN5_OK && done);
+        assert(av1->frame_type == 1u);
+
+        garnet_vcn5_session_close(sess);
+        mock_grnt_assert_no_leaks(&g);
+    }
+
+    /* 2d. Real H.264 & HEVC encode -> inspect SLICE_HEADER (0x0b), CTX (0x11 ctxVa==0), & SPS/PPS round-trip! */
+    {
+        struct garnet_vcn5_profile_desc eprof;
+        memset(&eprof, 0, sizeof(eprof));
+        eprof.codec = GARNET_VCN5_CODEC_H264;
+        eprof.direction = GARNET_VCN5_DIR_ENCODE;
+        eprof.width = 320u; eprof.height = 180u; eprof.bit_depth = 8u;
+        eprof.profile_idc = 100u; eprof.level_idc = 41u; eprof.cabac = true;
+        eprof.rc.mode = GARNET_VCN5_RC_CBR;
+        eprof.rc.target_bitrate = 2000000u;
+        eprof.rc.peak_bitrate = 2000000u;
+        eprof.rc.fps_num = 30u; eprof.rc.fps_den = 1u;
+
+        struct garnet_vcn5_session *sess = NULL;
+        assert(garnet_vcn5_session_open(&eprof, &xport, &sess, &reason) == GARNET_VCN5_OK);
+
+        /* Verify init IB emitted 0x06 RC_SESSION, 0x07 RC_LAYER, 0x08 RC_PER_PIC, 0x01000004 INIT_RC */
+        bool saw_rc_sess = false, saw_rc_layer = false, saw_rc_pic = false, saw_init_rc = false;
+        for (uint32_t off = 15u; off + 2u <= g.last_ib_dwords; ) {
+            const uint32_t bytes = g.last_ib_words[off];
+            const uint32_t op = g.last_ib_words[off + 1u];
+            if (op == GARNET_VCN5_ENC_OP_RC_SESSION) saw_rc_sess = true;
+            if (op == GARNET_VCN5_ENC_OP_RC_LAYER) saw_rc_layer = true;
+            if (op == GARNET_VCN5_ENC_OP_RC_PER_PIC) saw_rc_pic = true;
+            if (op == GARNET_VCN5_ENC_OP_INIT_RC) saw_init_rc = true;
+            off += bytes / 4u;
+        }
+        assert(saw_rc_sess && saw_rc_layer && saw_rc_pic && saw_init_rc);
+
+        uint8_t in_y[512u * 180u];
+        uint8_t in_uv[512u * 90u];
+        memset(in_y, 0x80, sizeof(in_y));
+        memset(in_uv, 0x80, sizeof(in_uv));
+        uint8_t out_bs[256];
+        memset(out_bs, 0, sizeof(out_bs));
+        struct garnet_vcn5_encode_job ej;
+        memset(&ej, 0, sizeof(ej));
+        ej.input_luma = in_y; ej.input_luma_bytes = sizeof(in_y);
+        ej.input_chroma = in_uv; ej.input_chroma_bytes = sizeof(in_uv);
+        ej.luma_pitch = 512u; ej.chroma_pitch = 256u;
+        ej.force_keyframe = true; ej.qp = 26;
+        ej.prepend_param_sets = true;
+        ej.out_bitstream = out_bs;
+        ej.out_bitstream_capacity = sizeof(out_bs);
+        uint64_t f1 = 0ull;
+        assert(garnet_vcn5_session_submit_encode(sess, &ej, &f1) == GARNET_VCN5_OK);
+
+        /* Inspect encode frame IB: 0x0b SLICE_HEADER non-zero instructions & 0x11 ctxVa == 0! */
+        bool saw_slice_hdr = false, saw_ctx = false;
+        for (uint32_t off = 15u; off + 2u <= g.last_ib_dwords; ) {
+            const uint32_t bytes = g.last_ib_words[off];
+            const uint32_t op = g.last_ib_words[off + 1u];
+            if (op == GARNET_VCN5_ENC_OP_SLICE_HEADER) {
+                saw_slice_hdr = true;
+                assert(bytes == 200u);
+                assert(g.last_ib_words[off + 2u] != 0u); /* non-zero bitstream_template_0 */
+                assert(g.last_ib_words[off + 18u] != 0u); /* first instruction present */
+            } else if (op == GARNET_VCN5_ENC_OP_CTX_BUFFER) {
+                saw_ctx = true;
+                assert(g.last_ib_words[off + 2u] == 0u && g.last_ib_words[off + 3u] == 0u); /* ctxVa == 0 */
+                assert(g.last_ib_words[off + 4u] == 2u); /* 2 recon slots */
+            }
+            off += bytes / 4u;
+        }
+        assert(saw_slice_hdr && saw_ctx);
+
+        bool done = false;
+        size_t enc_bytes = 0u;
+        assert(garnet_vcn5_session_query_fence(sess, f1, true, GARNET_VCN5_DEFAULT_TIMEOUT_NS, &done, &enc_bytes) == GARNET_VCN5_OK);
+        assert(done && enc_bytes > g.mock_encoded_bytes);
+        /* Verify prepended Annex-B SPS + PPS round-trip parse cleanly via garnet_vt_h264_parameters_init! */
+        const uint8_t *nals[4];
+        size_t sizes[4];
+        assert(split_annexb_nals(out_bs, enc_bytes, nals, sizes) == 3u);
+        assert((nals[0][0] & 0x1Fu) == 7u && (nals[1][0] & 0x1Fu) == 8u && (nals[2][0] & 0x1Fu) == 5u);
+        struct garnet_vt_h264_parameters parsed_h264;
+        assert(garnet_vt_h264_parameters_init(&parsed_h264, nals[0], sizes[0], nals[1], sizes[1]) == VK_SUCCESS);
+        assert(parsed_h264.sps.profile_idc == 100u && parsed_h264.pps.flags.entropy_coding_mode_flag == 1u);
+
+        garnet_vcn5_session_close(sess);
+        mock_grnt_assert_no_leaks(&g);
+    }
+
+    mock_grnt_destroy(&g);
+    puts("PASS 2/7 Real MIT Mesa H.264/HEVC-10b/AV1 DEC_MSG, AV1 CDFs, ENC RC/SLICE_HEADER & SPS/PPS");
+}
+
+/* ---------- Suite 3: Multi-Concurrent 16-Slot Per-Owner Cap, kIOReturnBusy & Slot-Sweep ---------- */
+
+static void test_suite3_multi_concurrent_16_ooo_and_busy(void) {
     unsetenv("GARNET_VCN_NATIVE");
     struct mock_grnt g;
     mock_grnt_init(&g);
@@ -905,88 +1442,92 @@ static void test_suite2_multi_concurrent_32_ooo_retire(void) {
                                                           ib_bo.gpu_va + 2048u, 0x12345678u);
     assert(dw == 9u);
 
-    /* Fill all 32 concurrent in-flight slots (RDNA4N_VCN_MAX_INFLIGHT = 32). */
-    uint64_t jobs[GARNET_VCN5_MAX_INFLIGHT];
-    for (uint32_t i = 0u; i < GARNET_VCN5_MAX_INFLIGHT; ++i) {
+    /* Inject kIOReturnBusy on submit #3 -> client retries transparently without poisoning! */
+    g.busy_submit_once = 3;
+
+    /* Fill all 16 per-owner concurrent in-flight slots (GARNET_VCN5_MAX_OWNER_INFLIGHT = 16). */
+    uint64_t jobs[GARNET_VCN5_MAX_OWNER_INFLIGHT];
+    for (uint32_t i = 0u; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; ++i) {
         assert(garnet_vcn5_client_submit_ib(client, &ib_bo, dw, &jobs[i]) == GARNET_VCN5_OK);
         assert(jobs[i] == i + 1u);
     }
     struct garnet_vcn5_stats st;
     garnet_vcn5_client_get_stats(client, &st);
-    assert(st.active_jobs == GARNET_VCN5_MAX_INFLIGHT && st.total_submits == GARNET_VCN5_MAX_INFLIGHT);
+    assert(st.active_jobs == GARNET_VCN5_MAX_OWNER_INFLIGHT);
+    assert(st.total_submits == GARNET_VCN5_MAX_OWNER_INFLIGHT);
+    assert(st.total_busy_retries >= 1u);
 
-    /* 33rd concurrent job backpressures cleanly with GARNET_VCN5_ERR_BUSY. */
+    /* 17th concurrent job backpressures cleanly with GARNET_VCN5_ERR_BUSY (NO poisoning!). */
     uint64_t extra = 0ull;
     assert(garnet_vcn5_client_submit_ib(client, &ib_bo, dw, &extra) == GARNET_VCN5_ERR_BUSY);
 
     /* Retire odd jobs out-of-order (simulate VCN1 finishing faster than VCN0). */
-    for (uint32_t i = 1u; i < GARNET_VCN5_MAX_INFLIGHT; i += 2u) {
+    for (uint32_t i = 1u; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; i += 2u) {
         g.seq_done[i + 1u] = true;
     }
-    for (uint32_t i = 1u; i < GARNET_VCN5_MAX_INFLIGHT; i += 2u) {
+    for (uint32_t i = 1u; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; i += 2u) {
         bool done = false;
         assert(garnet_vcn5_client_wait_job(client, jobs[i], 0ull, &done) == GARNET_VCN5_OK);
         assert(done == true);
     }
     /* Even jobs must still report pending (not falsely retired!). */
-    for (uint32_t i = 0u; i < GARNET_VCN5_MAX_INFLIGHT; i += 2u) {
+    for (uint32_t i = 0u; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; i += 2u) {
         bool done = true;
         assert(garnet_vcn5_client_wait_job(client, jobs[i], 0ull, &done) == GARNET_VCN5_OK);
         assert(done == false);
     }
     garnet_vcn5_client_get_stats(client, &st);
-    assert(st.active_jobs == 16u && st.total_retires == 16u);
+    assert(st.active_jobs == 8u && st.total_retires == 8u);
 
-    /* Submit 16 new jobs into freed slots while 16 older even jobs are still in flight. */
-    uint64_t batch2[16];
-    for (uint32_t i = 0u; i < 16u; ++i) {
+    /* Submit 8 new jobs into freed slots while 8 older even jobs are still in flight. */
+    uint64_t batch2[8];
+    for (uint32_t i = 0u; i < 8u; ++i) {
         assert(garnet_vcn5_client_submit_ib(client, &ib_bo, dw, &batch2[i]) == GARNET_VCN5_OK);
     }
     garnet_vcn5_client_get_stats(client, &st);
-    assert(st.active_jobs == 32u);
+    assert(st.active_jobs == 16u);
 
     /* Mark all remaining sequences done and flush cleanly. */
     for (uint32_t s = 0u; s < MOCK_MAX_SEQS; ++s) g.seq_done[s] = true;
     assert(garnet_vcn5_client_flush(client, GARNET_VCN5_DEFAULT_TIMEOUT_NS) == GARNET_VCN5_OK);
     garnet_vcn5_client_get_stats(client, &st);
-    assert(st.active_jobs == 0u && st.total_retires == 48u);
+    assert(st.active_jobs == 0u && st.total_retires == 24u);
 
     garnet_vcn5_bo_free(client, &ib_bo);
     garnet_vcn5_client_close(client);
     mock_grnt_assert_no_leaks(&g);
     mock_grnt_destroy(&g);
 
-    /* Also test 20 concurrent high-level AV1 decode jobs with OOO retirement and zero leaks! */
+    /* Test 16 concurrent real AV1 decode frames with OOO reverse retirement + zero leaks */
     mock_grnt_init(&g);
-    g.manual_retire = false;
     const struct garnet_vcn5_transport xport2 = make_mock_transport(&g);
+    uint8_t seq_obu[64], seq_payload[64], key_obu[96];
+    size_t seq_payload_len = 0u;
+    assert(test_build_av1_seq_obu(seq_obu, sizeof(seq_obu), 320u, 180u, true,
+                                  seq_payload, &seq_payload_len) > 0u);
+    const size_t key_len = test_build_av1_frame_obu(key_obu, sizeof(key_obu), true, 0u, 320u, 180u);
+    struct garnet_vt_av1_parameters av1_params;
+    struct garnet_vt_av1_dpb av1_dpb;
+    memset(&av1_dpb, 0, sizeof(av1_dpb));
+    assert(garnet_vt_av1_parse_sequence(&av1_params, seq_payload, seq_payload_len) == VK_SUCCESS);
+
     const struct garnet_vcn5_profile_desc av1_prof = {
-        .codec = GARNET_VCN5_CODEC_AV1,
-        .direction = GARNET_VCN5_DIR_DECODE,
-        .width = 1920u,
-        .height = 1080u,
-        .bit_depth = 10u,
+        .codec = GARNET_VCN5_CODEC_AV1, .direction = GARNET_VCN5_DIR_DECODE,
+        .width = 320u, .height = 180u, .bit_depth = 10u,
     };
     struct garnet_vcn5_session *sess = NULL;
     assert(garnet_vcn5_session_open(&av1_prof, &xport2, &sess, &reason) == GARNET_VCN5_OK);
-    assert(sess != NULL);
-
     g.manual_retire = true;
-    uint8_t dummy_bs[256];
-    memset(dummy_bs, 0x5Au, sizeof(dummy_bs));
-    uint64_t f[20];
-    for (uint32_t i = 0u; i < 20u; ++i) {
+    uint64_t f[16];
+    for (uint32_t i = 0u; i < 16u; ++i) {
         struct garnet_vcn5_decode_job j;
         memset(&j, 0, sizeof(j));
-        j.bitstream = dummy_bs;
-        j.bitstream_bytes = sizeof(dummy_bs);
-        j.width = 1920u; j.height = 1080u;
-        j.dpb_slot = i % 9u;
-        j.av1_tile_cols = 2u; j.av1_tile_rows = 2u;
+        j.bitstream = key_obu; j.bitstream_bytes = key_len;
+        j.width = 320u; j.height = 180u;
+        j.av1_params = &av1_params; j.av1_dpb = &av1_dpb;
         assert(garnet_vcn5_session_submit_decode(sess, &j, &f[i]) == GARNET_VCN5_OK);
     }
-    /* Retire in reverse order (19 down to 0). */
-    for (int i = 19; i >= 0; --i) {
+    for (int i = 15; i >= 0; --i) {
         g.seq_done[2u + (uint32_t)i] = true; /* seq 1 was session create */
         bool done = false;
         assert(garnet_vcn5_session_query_fence(sess, f[i], true, GARNET_VCN5_DEFAULT_TIMEOUT_NS, &done, NULL) == GARNET_VCN5_OK);
@@ -997,12 +1538,347 @@ static void test_suite2_multi_concurrent_32_ooo_retire(void) {
     mock_grnt_assert_no_leaks(&g);
     mock_grnt_destroy(&g);
 
-    puts("PASS 2/4 Multi-concurrent 16-32 in-flight jobs & out-of-order fence retirement (0 leaks)");
+    /* Test encode slot-sweep preservation: 16 encode frames done, #17 sweeps a slot,
+     * querying ALL 16 older fences MUST still return exact encoded_bytes via retired_ring! */
+    mock_grnt_init(&g);
+    const struct garnet_vcn5_transport xport3 = make_mock_transport(&g);
+    const struct garnet_vcn5_profile_desc enc_prof = {
+        .codec = GARNET_VCN5_CODEC_H264, .direction = GARNET_VCN5_DIR_ENCODE,
+        .width = 320u, .height = 180u, .bit_depth = 8u,
+    };
+    assert(garnet_vcn5_session_open(&enc_prof, &xport3, &sess, &reason) == GARNET_VCN5_OK);
+    uint8_t enc_y[512u * 180u];
+    uint8_t enc_uv[512u * 90u];
+    memset(enc_y, 0x40, sizeof(enc_y));
+    memset(enc_uv, 0x80, sizeof(enc_uv));
+    uint8_t bs_bufs[17][64];
+    uint64_t ef[17];
+    for (uint32_t i = 0u; i < 17u; ++i) {
+        g.mock_encoded_bytes = 20u + i;
+        struct garnet_vcn5_encode_job ej;
+        memset(&ej, 0, sizeof(ej));
+        ej.input_luma = enc_y; ej.input_luma_bytes = sizeof(enc_y);
+        ej.input_chroma = enc_uv; ej.input_chroma_bytes = sizeof(enc_uv);
+        ej.luma_pitch = 512u; ej.chroma_pitch = 256u;
+        ej.force_keyframe = (i == 0u); ej.qp = 26;
+        ej.prepend_param_sets = false;
+        ej.out_bitstream = bs_bufs[i];
+        ej.out_bitstream_capacity = sizeof(bs_bufs[i]);
+        assert(garnet_vcn5_session_submit_encode(sess, &ej, &ef[i]) == GARNET_VCN5_OK);
+    }
+    for (uint32_t i = 0u; i < 17u; ++i) {
+        bool done = false;
+        size_t enc_bytes = 0u;
+        assert(garnet_vcn5_session_query_fence(sess, ef[i], true, GARNET_VCN5_DEFAULT_TIMEOUT_NS, &done, &enc_bytes) == GARNET_VCN5_OK);
+        assert(done && enc_bytes == 20u + i);
+        assert(bs_bufs[i][4] == 0x65u);
+    }
+    garnet_vcn5_session_close(sess);
+    mock_grnt_assert_no_leaks(&g);
+    mock_grnt_destroy(&g);
+
+    puts("PASS 3/7 Multi-concurrent 16-slot OOO retire, kIOReturnBusy retry & slot-sweep bytes");
 }
 
-/* ---------- Suite 3: GARNET_VCN_NATIVE Default ON vs =0 Kill-Switch & ABI v2.0 Gate ---------- */
+/* ---------- Suite 4: VA-Allocator Reuse (500 Cycles) & Concurrent Wait+Submit Lock Release ---------- */
 
-static void test_suite3_killswitch_and_abi_v2_gate(void) {
+struct concurrent_wait_arg {
+    struct garnet_vcn5_session *sess;
+    uint64_t fence;
+    enum garnet_vcn5_status st;
+    bool done;
+};
+
+static void *concurrent_wait_thread(void *p) {
+    struct concurrent_wait_arg *a = (struct concurrent_wait_arg *)p;
+    a->st = garnet_vcn5_session_query_fence(a->sess, a->fence, true, GARNET_VCN5_DEFAULT_TIMEOUT_NS, &a->done, NULL);
+    return NULL;
+}
+
+static void test_suite4_va_reuse_and_concurrent_wait(void) {
+    unsetenv("GARNET_VCN_NATIVE");
+
+    /* 4a. 500 BO alloc/free cycles of 1 MiB each inside a 64 MiB VA window -> proves VA coalescing reuse! */
+    {
+        struct mock_grnt g;
+        mock_grnt_init(&g);
+        g.va_end_override = 0x100000000ull + (64ull << 20); /* only 64 MiB VA space! */
+        const struct garnet_vcn5_transport xport = make_mock_transport(&g);
+
+        struct garnet_vcn5_client *client = NULL;
+        enum garnet_vcn5_fallback_reason reason = GARNET_VCN5_FALLBACK_NONE;
+        assert(garnet_vcn5_client_open(&xport, &client, &reason) == GARNET_VCN5_OK);
+
+        for (uint32_t i = 0u; i < 500u; ++i) {
+            struct garnet_vcn5_bo bo;
+            assert(garnet_vcn5_bo_alloc(client, 1ull << 20, 4096u, RDNA4N_GEM_DOMAIN_GTT,
+                                        RDNA4N_GEM_CPU_ACCESS_REQUIRED,
+                                        RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE,
+                                        &bo) == GARNET_VCN5_OK);
+            assert(bo.gpu_va >= 0x100000000ull && bo.gpu_va + bo.size <= g.va_end_override);
+            garnet_vcn5_bo_free(client, &bo);
+        }
+        garnet_vcn5_client_close(client);
+        mock_grnt_assert_no_leaks(&g);
+        mock_grnt_destroy(&g);
+    }
+
+    /* 4b. Blocking wait releases client->lock & session->lock so another thread can submit concurrently! */
+    {
+        struct mock_grnt g;
+        mock_grnt_init(&g);
+        const struct garnet_vcn5_transport xport = make_mock_transport(&g);
+
+        struct garnet_vt_h264_parameters params;
+        struct garnet_vt_h264_dpb dpb;
+        memset(&dpb, 0, sizeof(dpb));
+        const uint8_t *spsL[1] = { kH264Sps }; const size_t spsS[1] = { sizeof(kH264Sps) };
+        const uint8_t *ppsL[1] = { kH264Pps }; const size_t ppsS[1] = { sizeof(kH264Pps) };
+        assert(garnet_vt_h264_parameters_init_many(&params, spsL, spsS, 1u, ppsL, ppsS, 1u) == VK_SUCCESS);
+
+        const struct garnet_vcn5_profile_desc prof = {
+            .codec = GARNET_VCN5_CODEC_H264, .direction = GARNET_VCN5_DIR_DECODE,
+            .width = 320u, .height = 180u, .bit_depth = 8u,
+        };
+        struct garnet_vcn5_session *sess = NULL;
+        enum garnet_vcn5_fallback_reason reason = GARNET_VCN5_FALLBACK_NONE;
+        assert(garnet_vcn5_session_open(&prof, &xport, &sess, &reason) == GARNET_VCN5_OK);
+
+        struct garnet_vcn5_decode_job job;
+        memset(&job, 0, sizeof(job));
+        job.bitstream = kH264IdrAnnexB; job.bitstream_bytes = sizeof(kH264IdrAnnexB);
+        job.width = 320u; job.height = 180u;
+        job.h264_params = &params; job.h264_dpb = &dpb;
+
+        g.manual_retire = true;
+        uint64_t f1 = 0ull, f2 = 0ull;
+        assert(garnet_vcn5_session_submit_decode(sess, &job, &f1) == GARNET_VCN5_OK);
+
+        g.block_wait_until_flag = true;
+        atomic_store(&g.wait_entered, false);
+        atomic_store(&g.wait_release, false);
+
+        struct concurrent_wait_arg warg = { .sess = sess, .fence = f1, .st = GARNET_VCN5_ERR_WAIT, .done = false };
+        pthread_t th;
+        assert(pthread_create(&th, NULL, concurrent_wait_thread, &warg) == 0);
+        while (!atomic_load(&g.wait_entered)) {
+            struct timespec ts = { 0, 1000000 };
+            nanosleep(&ts, NULL);
+        }
+
+        /* While Thread A is blocked in wait_seq, Thread B MUST submit f2 without deadlock! */
+        assert(garnet_vcn5_session_submit_decode(sess, &job, &f2) == GARNET_VCN5_OK);
+        assert(f2 > f1);
+
+        /* Mark both done and release Thread A */
+        g.seq_done[2u] = true;
+        g.seq_done[3u] = true;
+        g.block_wait_until_flag = false;
+        atomic_store(&g.wait_release, true);
+        assert(pthread_join(th, NULL) == 0);
+        assert(warg.st == GARNET_VCN5_OK && warg.done);
+
+        bool done2 = false;
+        assert(garnet_vcn5_session_query_fence(sess, f2, true, GARNET_VCN5_DEFAULT_TIMEOUT_NS, &done2, NULL) == GARNET_VCN5_OK && done2);
+        g.manual_retire = false;
+        garnet_vcn5_session_close(sess);
+        mock_grnt_assert_no_leaks(&g);
+        mock_grnt_destroy(&g);
+    }
+
+    puts("PASS 4/7 VA free-list reuse (500 cycles/64MiB) & lock-free concurrent wait+submit");
+}
+
+/* ---------- Suite 5: AppleGVA lockSurface Pixel Writeback, Close-Drain & Timeout BO Quarantine ---------- */
+
+struct tracked_surf_owner {
+    uint8_t *buf;
+    _Atomic uint32_t retains;
+    _Atomic uint32_t releases;
+    _Atomic uint32_t locks;
+    _Atomic uint32_t unlocks;
+};
+
+static void tracked_surf_retain(const void *owner) {
+    struct tracked_surf_owner *o = (struct tracked_surf_owner *)(uintptr_t)owner;
+    atomic_fetch_add(&o->retains, 1u);
+}
+static void tracked_surf_release(const void *owner) {
+    struct tracked_surf_owner *o = (struct tracked_surf_owner *)(uintptr_t)owner;
+    atomic_fetch_add(&o->releases, 1u);
+}
+static void *tracked_surf_lock(const void *owner, bool ro) {
+    (void)ro;
+    struct tracked_surf_owner *o = (struct tracked_surf_owner *)(uintptr_t)owner;
+    atomic_fetch_add(&o->locks, 1u);
+    return o->buf;
+}
+static void tracked_surf_unlock(const void *owner, bool ro) {
+    (void)ro;
+    struct tracked_surf_owner *o = (struct tracked_surf_owner *)(uintptr_t)owner;
+    atomic_fetch_add(&o->unlocks, 1u);
+}
+
+static void test_suite5_writeback_drain_and_quarantine(void) {
+    unsetenv("GARNET_VCN_NATIVE");
+
+    /* 5a. AppleGVA lockSurface != NULL pixel writeback (surf.base == 0!) */
+    {
+        struct mock_grnt g;
+        mock_grnt_init(&g);
+        g.write_mock_decode_pixels = true;
+        g.mock_luma_byte = 0xABu;
+        g.mock_chroma_byte = 0xCDu;
+        const struct garnet_vcn5_transport xport = make_mock_transport(&g);
+        garnet_vcn5_set_transport(&xport);
+        mock_vk_reset();
+        struct garnet_vt_device vkDev = make_mock_vk_device();
+
+        void *surfBufVoid = NULL;
+        assert(posix_memalign(&surfBufVoid, 4096u, 512u * 300u) == 0 && surfBufVoid != NULL);
+        uint8_t *surfBuf = (uint8_t *)surfBufVoid;
+        memset(surfBuf, 0x11, 512u * 300u);
+
+        struct tracked_surf_owner owner = { .buf = surfBuf };
+        struct garnet_vt_surface surf;
+        memset(&surf, 0, sizeof(surf));
+        surf.layout.width = 320u; surf.layout.height = 180u;
+        surf.layout.format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+        surf.layout.pitch[0] = 512u; surf.layout.pitch[1] = 512u;
+        surf.layout.offset[0] = 0u; surf.layout.offset[1] = 512u * 180u;
+        surf.layout.bytes = 512u * 180u + 512u * 90u;
+        surf.base = 0u; /* AppleGVA pattern: base==0, must go through lockSurface! */
+        surf.owner = &owner;
+        surf.id = 88u;
+
+        const uint8_t *spsL[1] = { kH264Sps }; const size_t spsS[1] = { sizeof(kH264Sps) };
+        const uint8_t *ppsL[1] = { kH264Pps }; const size_t ppsS[1] = { sizeof(kH264Pps) };
+        struct garnet_vt_decode_config dcfg;
+        memset(&dcfg, 0, sizeof(dcfg));
+        dcfg.fourcc = 'avc1'; dcfg.width = 320u; dcfg.height = 180u; dcfg.bitDepth = 8u;
+        dcfg.spsNals = spsL; dcfg.spsSizes = spsS; dcfg.spsCount = 1u;
+        dcfg.ppsNals = ppsL; dcfg.ppsSizes = ppsS; dcfg.ppsCount = 1u;
+        dcfg.surfaceOps = (struct garnet_vt_surface_ops){
+            .retain = tracked_surf_retain,
+            .release = tracked_surf_release,
+            .lockSurface = tracked_surf_lock,
+            .unlockSurface = tracked_surf_unlock,
+        };
+
+        struct garnet_vt_decode_engine *eng = NULL;
+        assert(garnet_vt_decode_engine_create(&vkDev, &dcfg, &eng) == VK_SUCCESS);
+        assert(garnet_vt_decode_engine_is_native(eng));
+
+        struct garnet_vt_decode_submit req = {
+            .bitstream = kH264IdrAnnexB, .bitstreamBytes = sizeof(kH264IdrAnnexB),
+            .outputSurface = &surf,
+        };
+        uint64_t f1 = 0ull;
+        assert(garnet_vt_decode_engine_submit(eng, &req, &f1) == VK_SUCCESS);
+        enum garnet_vt_fence_status fst = GARNET_VT_FENCE_ERROR;
+        assert(garnet_vt_decode_engine_query_fence(eng, f1, true, 0u, &fst) == VK_SUCCESS && fst == GARNET_VT_FENCE_COMPLETE);
+
+        /* Verify real decoded Y (0xAB) & UV (0xCD) pixels landed in locked surface! */
+        assert(surfBuf[0] == 0xABu && surfBuf[319] == 0xABu && surfBuf[512u * 179u + 319u] == 0xABu);
+        assert(surfBuf[512u * 180u] == 0xCDu && surfBuf[512u * 180u + 319u] == 0xCDu);
+        assert(atomic_load(&owner.locks) == 1u && atomic_load(&owner.unlocks) == 1u);
+        assert(atomic_load(&owner.retains) == atomic_load(&owner.releases) && atomic_load(&owner.retains) >= 1u);
+
+        garnet_vt_decode_engine_destroy(eng);
+        garnet_vcn5_set_transport(NULL);
+        free(surfBuf);
+        mock_grnt_assert_no_leaks(&g);
+        mock_grnt_destroy(&g);
+    }
+
+    /* 5b. Close-drain (4 pending jobs drained before BO free -> 0 leaks!) */
+    {
+        struct mock_grnt g;
+        mock_grnt_init(&g);
+        const struct garnet_vcn5_transport xport = make_mock_transport(&g);
+
+        struct garnet_vt_h264_parameters params;
+        struct garnet_vt_h264_dpb dpb;
+        memset(&dpb, 0, sizeof(dpb));
+        const uint8_t *spsL[1] = { kH264Sps }; const size_t spsS[1] = { sizeof(kH264Sps) };
+        const uint8_t *ppsL[1] = { kH264Pps }; const size_t ppsS[1] = { sizeof(kH264Pps) };
+        assert(garnet_vt_h264_parameters_init_many(&params, spsL, spsS, 1u, ppsL, ppsS, 1u) == VK_SUCCESS);
+
+        const struct garnet_vcn5_profile_desc prof = {
+            .codec = GARNET_VCN5_CODEC_H264, .direction = GARNET_VCN5_DIR_DECODE,
+            .width = 320u, .height = 180u, .bit_depth = 8u,
+        };
+        struct garnet_vcn5_session *sess = NULL;
+        enum garnet_vcn5_fallback_reason reason = GARNET_VCN5_FALLBACK_NONE;
+        assert(garnet_vcn5_session_open(&prof, &xport, &sess, &reason) == GARNET_VCN5_OK);
+
+        struct garnet_vcn5_decode_job job;
+        memset(&job, 0, sizeof(job));
+        job.bitstream = kH264IdrAnnexB; job.bitstream_bytes = sizeof(kH264IdrAnnexB);
+        job.width = 320u; job.height = 180u;
+        job.h264_params = &params; job.h264_dpb = &dpb;
+
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            uint64_t f = 0ull;
+            assert(garnet_vcn5_session_submit_decode(sess, &job, &f) == GARNET_VCN5_OK);
+        }
+        /* Close WITHOUT explicitly querying fences -> must drain all 4 jobs then cleanly free all BOs! */
+        const uint32_t waits_before = g.total_waits;
+        garnet_vcn5_session_close(sess);
+        assert(g.total_waits > waits_before);
+        mock_grnt_assert_no_leaks(&g);
+        mock_grnt_destroy(&g);
+    }
+
+    /* 5c. Timeout / wedged DMA BO quarantine: NEVER unmap or free in-flight BOs! */
+    {
+        struct mock_grnt g;
+        mock_grnt_init(&g);
+        const struct garnet_vcn5_transport xport = make_mock_transport(&g);
+
+        struct garnet_vt_h264_parameters params;
+        struct garnet_vt_h264_dpb dpb;
+        memset(&dpb, 0, sizeof(dpb));
+        const uint8_t *spsL[1] = { kH264Sps }; const size_t spsS[1] = { sizeof(kH264Sps) };
+        const uint8_t *ppsL[1] = { kH264Pps }; const size_t ppsS[1] = { sizeof(kH264Pps) };
+        assert(garnet_vt_h264_parameters_init_many(&params, spsL, spsS, 1u, ppsL, ppsS, 1u) == VK_SUCCESS);
+
+        const struct garnet_vcn5_profile_desc prof = {
+            .codec = GARNET_VCN5_CODEC_H264, .direction = GARNET_VCN5_DIR_DECODE,
+            .width = 320u, .height = 180u, .bit_depth = 8u,
+        };
+        struct garnet_vcn5_session *sess = NULL;
+        enum garnet_vcn5_fallback_reason reason = GARNET_VCN5_FALLBACK_NONE;
+        assert(garnet_vcn5_session_open(&prof, &xport, &sess, &reason) == GARNET_VCN5_OK);
+
+        struct garnet_vcn5_decode_job job;
+        memset(&job, 0, sizeof(job));
+        job.bitstream = kH264IdrAnnexB; job.bitstream_bytes = sizeof(kH264IdrAnnexB);
+        job.width = 320u; job.height = 180u;
+        job.h264_params = &params; job.h264_dpb = &dpb;
+
+        uint64_t f1 = 0ull;
+        assert(garnet_vcn5_session_submit_decode(sess, &job, &f1) == GARNET_VCN5_OK);
+
+        /* Inject hardware wedge timeout -> session_close MUST quarantine in-flight BOs (0 unmaps/frees on them!) */
+        g.force_timeout = true;
+        bool done = false;
+        assert(garnet_vcn5_session_query_fence(sess, f1, true, 1000000ull, &done, NULL) == GARNET_VCN5_ERR_TIMEOUT);
+        const uint32_t unmaps_before = g.total_unmaps;
+        const uint32_t frees_before = g.total_bo_frees;
+        garnet_vcn5_session_close(sess);
+        assert(g.live_conns == 0u && g.live_ctxs == 0u);
+        assert(g.live_bos > 0u); /* Wedged BOs intentionally quarantined until process/fd close! */
+        assert(g.total_unmaps == unmaps_before && g.total_bo_frees == frees_before); /* Zero unmap/free of wedged DMA BOs! */
+        mock_grnt_destroy(&g);
+    }
+
+    puts("PASS 5/7 AppleGVA lockSurface pixel writeback, close-drain & timeout BO quarantine");
+}
+
+/* ---------- Suite 6: GARNET_VCN_NATIVE Default ON vs =0 Kill-Switch & ABI v2.0 Gate ---------- */
+
+static void test_suite6_killswitch_and_abi_v2_gate(void) {
     assert(garnet_vcn5_native_env_enabled(NULL) == true);
     assert(garnet_vcn5_native_env_enabled("") == true);
     assert(garnet_vcn5_native_env_enabled("1") == true);
@@ -1071,10 +1947,10 @@ static void test_suite3_killswitch_and_abi_v2_gate(void) {
     mock_grnt_assert_no_leaks(&g);
     mock_grnt_destroy(&g);
 
-    puts("PASS 3/4 GARNET_VCN_NATIVE default ON vs =0 kill-switch & ABI v2.0 gate");
+    puts("PASS 6/7 GARNET_VCN_NATIVE default ON vs =0 kill-switch & ABI v2.0 gate");
 }
 
-/* ---------- Suite 4: Seamless Automatic Fallback on Every Error/Cap/Profile Mode ---------- */
+/* ---------- Suite 7: Seamless Automatic Fallback on Every Error/Cap/Profile Mode ---------- */
 
 static void mock_surf_retain(const void *owner) { (void)owner; }
 static void mock_surf_release(const void *owner) { (void)owner; }
@@ -1099,7 +1975,7 @@ static struct garnet_vt_surface make_test_nv12_surface(uint8_t *buf, uint32_t w,
     return s;
 }
 
-static void test_suite4_automatic_fallback_zero_leaks(void) {
+static void test_suite7_automatic_fallback_zero_leaks(void) {
     unsetenv("GARNET_VCN_NATIVE");
     void *surfBufVoid = NULL;
     assert(posix_memalign(&surfBufVoid, 4096u, 512u * 300u) == 0 && surfBufVoid != NULL);
@@ -1131,7 +2007,7 @@ static void test_suite4_automatic_fallback_zero_leaks(void) {
     ecfg.fpsNumerator = 30u; ecfg.fpsDenominator = 1u; ecfg.qp = 26;
     ecfg.surfaceOps = sops;
 
-    /* 4a. Missing RDNA4N_CAP_VCN5_MULTI_SUBMIT -> seamless fallback to Vulkan Video */
+    /* 7a. Missing RDNA4N_CAP_VCN5_MULTI_SUBMIT -> seamless fallback to Vulkan Video */
     {
         struct mock_grnt g;
         mock_grnt_init(&g);
@@ -1156,7 +2032,7 @@ static void test_suite4_automatic_fallback_zero_leaks(void) {
         mock_grnt_destroy(&g);
     }
 
-    /* 4b. ABI version mismatch (ABI v1 instead of v2) -> seamless fallback */
+    /* 7b. ABI version mismatch (ABI v1 instead of v2) -> seamless fallback */
     {
         struct mock_grnt g;
         mock_grnt_init(&g);
@@ -1175,7 +2051,7 @@ static void test_suite4_automatic_fallback_zero_leaks(void) {
         mock_grnt_destroy(&g);
     }
 
-    /* 4c. Unsupported profile (codec disabled in fuse mask / AV1 film grain / VP9 / RGB encode) */
+    /* 7c. Unsupported profile (codec disabled in fuse mask / AV1 film grain / VP9 / RGB encode) */
     {
         struct mock_grnt g;
         mock_grnt_init(&g);
@@ -1203,7 +2079,7 @@ static void test_suite4_automatic_fallback_zero_leaks(void) {
         mock_grnt_destroy(&g);
     }
 
-    /* 4d. Mid-stream submit error: frame 1 runs native VCN 5.0, frame 2 hits submit failure ->
+    /* 7d. Mid-stream submit error: frame 1 runs native VCN 5.0, frame 2 hits submit failure ->
      *     tears down native VCN 5.0 cleanly (0 leaks!) AND frame 2 seamlessly succeeds on Vulkan! */
     {
         struct mock_grnt g;
@@ -1247,7 +2123,8 @@ static void test_suite4_automatic_fallback_zero_leaks(void) {
         mock_grnt_destroy(&g);
     }
 
-    /* 4e. Encode native primary + mid-stream timeout -> zero leaks + subsequent frame succeeds on Vulkan! */
+    /* 7e. Encode native primary (with prepended Annex-B SPS+PPS) + mid-stream timeout ->
+     *     quarantines wedged BOs safely & seamlessly encodes subsequent frame on Vulkan! */
     {
         struct mock_grnt g;
         mock_grnt_init(&g);
@@ -1260,7 +2137,7 @@ static void test_suite4_automatic_fallback_zero_leaks(void) {
         assert(garnet_vt_encode_engine_create(&vkDev, &ecfg, &enc) == VK_SUCCESS);
         assert(garnet_vt_encode_engine_is_native(enc) == true);
 
-        uint8_t outBs[128];
+        uint8_t outBs[256];
         memset(outBs, 0, sizeof(outBs));
         struct garnet_vt_encode_submit ereq = {
             .inputSurface = &surf,
@@ -1272,20 +2149,21 @@ static void test_suite4_automatic_fallback_zero_leaks(void) {
         enum garnet_vt_fence_status fst = GARNET_VT_FENCE_ERROR;
         size_t encBytes = 0u;
 
-        /* Frame 1: native VCN 5.0 encode succeeds and writes bitstream */
+        /* Frame 1: native VCN 5.0 encode prepends SPS+PPS before IDR slice */
         assert(garnet_vt_encode_engine_submit(enc, &ereq, &f1) == VK_SUCCESS);
         assert(garnet_vt_encode_engine_query_fence(enc, f1, true, 0u, &fst, &encBytes) == VK_SUCCESS);
-        assert(fst == GARNET_VT_FENCE_COMPLETE && encBytes == 24u && outBs[4] == 0x65u);
+        assert(fst == GARNET_VT_FENCE_COMPLETE && encBytes > g.mock_encoded_bytes);
+        assert(outBs[0] == 0u && outBs[1] == 0u && outBs[2] == 0u && outBs[3] == 1u && (outBs[4] & 0x1Fu) == 7u);
         assert(atomic_load(&vk.encodeSubmits) == 0u);
 
-        /* Frame 2: inject wait timeout -> tears down native VCN 5.0 cleanly (0 leaks!) & latches TIMEOUT */
+        /* Frame 2: inject wait timeout -> quarantines wedged BOs, closes conn/ctx, latches TIMEOUT */
         g.force_timeout = true;
         assert(garnet_vt_encode_engine_submit(enc, &ereq, &f2) == VK_SUCCESS);
         assert(garnet_vt_encode_engine_query_fence(enc, f2, true, 1000000ull, &fst, &encBytes) == VK_TIMEOUT);
         assert(fst == GARNET_VT_FENCE_ERROR);
         assert(garnet_vt_encode_engine_is_native(enc) == false);
         assert(garnet_vt_encode_engine_fallback_reason(enc) == GARNET_VCN5_FALLBACK_TIMEOUT);
-        mock_grnt_assert_no_leaks(&g);
+        assert(g.live_conns == 0u && g.live_ctxs == 0u && g.live_bos > 0u);
 
         /* Frame 3: seamlessly encodes on Vulkan Video fallback! */
         assert(garnet_vt_encode_engine_submit(enc, &ereq, &f3) == VK_SUCCESS);
@@ -1294,7 +2172,6 @@ static void test_suite4_automatic_fallback_zero_leaks(void) {
         assert(atomic_load(&vk.encodeSubmits) == 1u);
 
         garnet_vt_encode_engine_destroy(enc);
-        mock_grnt_assert_no_leaks(&g);
         mock_grnt_destroy(&g);
     }
 
@@ -1311,14 +2188,17 @@ static void test_suite4_automatic_fallback_zero_leaks(void) {
     assert(garnet_vt_is_benign_encoder_property_key("CleanAperture"));
     assert(garnet_vt_is_benign_encoder_property_key("BaseLayerFrameRate"));
 
-    puts("PASS 4/4 Automatic seamless fallback (no-cap, ABI mismatch, profile, submit err, timeout) with 0 leaks");
+    puts("PASS 7/7 Automatic seamless fallback (no-cap, ABI mismatch, profile, submit err, timeout quarantine) & Stage-1 PR");
 }
 
 int main(void) {
     test_suite1_packet_builder_and_validator();
-    test_suite2_multi_concurrent_32_ooo_retire();
-    test_suite3_killswitch_and_abi_v2_gate();
-    test_suite4_automatic_fallback_zero_leaks();
-    puts("ALL 4/4 DIRECT NATIVE VCN 5.0 & SEAMLESS FALLBACK SUITES PASSED");
+    test_suite2_real_mesa_codec_payloads();
+    test_suite3_multi_concurrent_16_ooo_and_busy();
+    test_suite4_va_reuse_and_concurrent_wait();
+    test_suite5_writeback_drain_and_quarantine();
+    test_suite6_killswitch_and_abi_v2_gate();
+    test_suite7_automatic_fallback_zero_leaks();
+    puts("ALL 7/7 DIRECT NATIVE VCN 5.0 (REAL MESA CODECS) & SEAMLESS FALLBACK SUITES PASSED");
     return 0;
 }

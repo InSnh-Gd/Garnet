@@ -3,12 +3,18 @@
  * Copyright (c) 2026 Garnet Contributors.
  *
  * Direct Native VCN 5.0 userspace client, unified-ring RB_CMD / DEC_MSG / ENC_MSG
- * IB builder, multi-concurrent (up to RDNA4N_VCN_MAX_INFLIGHT) per-job fence
- * scheduler, and strict fail-closed automatic fallback policy to RADV Vulkan Video.
+ * IB builder, multi-concurrent per-job fence scheduler (16 per-owner matching
+ * GARNET_VCN_QUEUE_MAX_PER_OWNER), coalescing VA allocator, timeout BO quarantine,
+ * and strict fail-closed automatic fallback policy to RADV Vulkan Video.
  */
 #include "garnet_vcn5_native.h"
+#include "garnet_vcn5_abi.h"
+#include "garnet_vt_h264.h"
+#include "garnet_vt_h265.h"
+#include "garnet_vt_av1_decode.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,7 +26,9 @@
 #endif
 
 #define GARNET_VCN5_SERVICE_NAME        "GarnetAccelerator"
-#define GARNET_VCN5_MAX_TRACKED_BOS     256u
+#define GARNET_VCN5_MAX_TRACKED_BOS     512u
+#define GARNET_VCN5_MAX_VA_FREE         256u
+#define GARNET_VCN5_RETIRED_CACHE_LEN   64u
 #define GARNET_VCN5_PAGE_ALIGN          4096ull
 #define GARNET_VCN5_DESC_ALIGN          256ull
 #define GARNET_VCN5_SLOT_IB_BYTES       8192u
@@ -29,6 +37,8 @@
 #define GARNET_VCN5_SLOT_FEEDBACK_BYTES 4096u
 #define GARNET_VCN5_MAX_BITSTREAM_BYTES (32u << 20)
 #define GARNET_VCN5_ENC_BS_MIN_BYTES    (1u << 20)
+#define GARNET_VCN5_MAX_SLICES          256u
+#define GARNET_VCN5_IORETURN_BUSY       ((int32_t)0xe00002d5u)
 
 /* ---- Pure Environment, Codec & Profile Policy Helpers ---- */
 
@@ -40,6 +50,10 @@ static bool ascii_ieq(const char *a, const char *b) {
         ++b;
     }
     return *a == '\0' && *b == '\0';
+}
+
+static bool is_busy_rc(int32_t rc) {
+    return rc == GARNET_VCN5_IORETURN_BUSY || rc == -EBUSY;
 }
 
 bool garnet_vcn5_native_env_enabled(const char *env_val) {
@@ -140,7 +154,6 @@ bool garnet_vcn5_profile_supported(const struct garnet_vcn5_profile_desc *desc,
             }
             return true;
         default:
-            /* VP9 and other codecs route to RADV Vulkan Video fallback. */
             if (reason_out) *reason_out = GARNET_VCN5_FALLBACK_UNSUPPORTED_PROFILE;
             return false;
         }
@@ -166,7 +179,6 @@ bool garnet_vcn5_profile_supported(const struct garnet_vcn5_profile_desc *desc,
         }
         return true;
     default:
-        /* AV1 encode and edge profiles route to RADV Vulkan Video fallback. */
         if (reason_out) *reason_out = GARNET_VCN5_FALLBACK_UNSUPPORTED_PROFILE;
         return false;
     }
@@ -405,7 +417,6 @@ static uint32_t compute_decode_context_bytes(enum garnet_vcn5_codec codec,
         }
         return slots * (w_mb + 15u) * (h_mb + 15u) * 16u + 52u * 1024u;
     }
-    /* H.264 */
     const uint32_t even_h_mb = (h_mb + 1u) & ~1u;
     const uint32_t per_slot = align_up_u32(w_mb * even_h_mb * 192u, 256u);
     return slots * per_slot;
@@ -432,19 +443,41 @@ uint32_t garnet_vcn5_build_decode_session_ib(uint32_t *ib_words, uint32_t max_wo
                                              enum garnet_vcn5_codec codec,
                                              uint32_t width, uint32_t height,
                                              uint64_t msg_va, uint64_t session_ctx_va) {
-    if (!ib_words || max_words < GARNET_VCN5_DEC_SESSION_IB_DW ||
-        !msg_words || max_msg_words < GARNET_VCN5_DEC_SESSION_MSG_DW ||
-        session_handle == 0u ||
-        msg_va == 0ull || (msg_va & 255ull) != 0ull ||
-        session_ctx_va == 0ull || (session_ctx_va & 255ull) != 0ull) {
+    if (!ib_words || !msg_words || max_words < GARNET_VCN5_DEC_SESSION_IB_DW ||
+        max_msg_words < GARNET_VCN5_DEC_SESSION_MSG_DW || session_handle == 0u ||
+        (msg_va & 255ull) != 0ull || (session_ctx_va & 255ull) != 0ull ||
+        msg_va == 0ull || session_ctx_va == 0ull) {
         return 0u;
     }
-    const uint32_t st = decode_stream_type(codec);
+
+    const uint32_t stream = decode_stream_type(codec);
     if (!destroy) {
-        if (st == 0u || width == 0u || height == 0u) return 0u;
         const uint32_t max_w = (codec == GARNET_VCN5_CODEC_H264) ? 4096u : 8192u;
         const uint32_t max_h = (codec == GARNET_VCN5_CODEC_H264) ? 4096u : 4352u;
-        if (width > max_w || height > max_h) return 0u;
+        if (stream == 0u || width == 0u || height == 0u || width > max_w || height > max_h)
+            return 0u;
+    }
+
+    memset(msg_words, 0, GARNET_VCN5_DEC_SESSION_MSG_DW * sizeof(uint32_t));
+    msg_words[0] = 40u;
+    msg_words[4] = session_handle;
+    msg_words[5] = 0u;
+    if (!destroy) {
+        msg_words[1] = GARNET_VCN5_DEC_SESSION_MSG_DW * 4u;
+        msg_words[2] = 1u;
+        msg_words[3] = 0u;
+        msg_words[6] = 1u;
+        msg_words[7] = 40u;
+        msg_words[8] = 16u;
+        msg_words[9] = 0u;
+        msg_words[10] = stream;
+        msg_words[11] = 0u;
+        msg_words[12] = width;
+        msg_words[13] = height;
+    } else {
+        msg_words[1] = 24u;
+        msg_words[2] = 0u;
+        msg_words[3] = 2u;
     }
 
     memset(ib_words, 0, GARNET_VCN5_DEC_SESSION_IB_DW * sizeof(uint32_t));
@@ -453,347 +486,276 @@ uint32_t garnet_vcn5_build_decode_session_ib(uint32_t *ib_words, uint32_t max_wo
     ib_words[2] = GARNET_VCN5_ENGINE_DECODE;
     ib_words[3] = GARNET_VCN5_DEC_SESSION_IB_DW * 4u;
     ib_words[4] = 140u;
-    ib_words[5] = 1u; /* RDECODE_IB_PARAM_DECODE_BUFFER */
+    ib_words[5] = 1u;
     ib_words[6] = GARNET_VCN5_DEC_FLAG_SESSION_MSG;
     ib_words[7] = hi32(msg_va);
     ib_words[8] = lo32(msg_va);
     ib_words[13] = hi32(session_ctx_va);
     ib_words[14] = lo32(session_ctx_va);
-
-    memset(msg_words, 0, GARNET_VCN5_DEC_SESSION_MSG_DW * sizeof(uint32_t));
-    msg_words[0] = 40u;
-    msg_words[4] = session_handle;
-    msg_words[5] = 0u;
-    if (destroy) {
-        msg_words[1] = 24u;
-        msg_words[2] = 0u;
-        msg_words[3] = 2u; /* RDECODE_MSG_DESTROY */
-    } else {
-        msg_words[1] = GARNET_VCN5_DEC_SESSION_MSG_DW * 4u;
-        msg_words[2] = 1u;
-        msg_words[3] = 0u; /* RDECODE_MSG_CREATE */
-        msg_words[6] = 1u; /* RDECODE_MESSAGE_CREATE */
-        msg_words[7] = 40u;
-        msg_words[8] = 16u;
-        msg_words[9] = 0u;
-        msg_words[10] = st;
-        msg_words[11] = 0u;
-        msg_words[12] = width;
-        msg_words[13] = height;
-    }
     return GARNET_VCN5_DEC_SESSION_IB_DW;
 }
 
+/* Low-level descriptor decode builder retained for unit-level structural framing validation. */
 uint32_t garnet_vcn5_build_decode_frame_ib(uint32_t *ib_words, uint32_t max_words,
                                            uint32_t *msg_words, uint32_t max_msg_words,
-                                           const struct garnet_vcn5_decode_frame_desc *d) {
-    if (!ib_words || !msg_words || !d || d->session_handle == 0u ||
-        d->width == 0u || d->height == 0u || d->bitstream_bytes == 0u ||
-        d->msg_va == 0ull || (d->msg_va & 255ull) != 0ull ||
-        d->session_ctx_va == 0ull || (d->session_ctx_va & 255ull) != 0ull ||
-        d->codec_ctx_va != d->session_ctx_va + GARNET_VCN5_SESSION_CTX_BYTES ||
-        d->bitstream_va == 0ull || d->target_va == 0ull ||
-        d->table_va == 0ull || (d->table_va & 255ull) != 0ull) {
+                                           const struct garnet_vcn5_decode_frame_desc *desc) {
+    if (!ib_words || !msg_words || !desc || max_words < GARNET_VCN5_DEC_SESSION_IB_DW) return 0u;
+    if (desc->session_handle == 0u || desc->width == 0u || desc->height == 0u ||
+        desc->bitstream_bytes == 0u || desc->target_bytes == 0u || desc->codec_ctx_bytes == 0u) {
+        return 0u;
+    }
+    if ((desc->msg_va & 255ull) != 0ull || (desc->session_ctx_va & 255ull) != 0ull ||
+        (desc->table_va & 255ull) != 0ull || desc->msg_va == 0ull ||
+        desc->target_va == 0ull || desc->session_ctx_va == 0ull || desc->bitstream_va == 0ull ||
+        desc->table_va == 0ull ||
+        desc->codec_ctx_va != desc->session_ctx_va + GARNET_VCN5_SESSION_CTX_BYTES) {
         return 0u;
     }
 
-    const bool av1 = (d->codec == GARNET_VCN5_CODEC_AV1);
-    const bool hevc = (d->codec == GARNET_VCN5_CODEC_HEVC);
-    const bool h264 = (d->codec == GARNET_VCN5_CODEC_H264);
-    if (!av1 && !hevc && !h264) return 0u;
+    const uint32_t stream = decode_stream_type(desc->codec);
+    const uint32_t max_w = (desc->codec == GARNET_VCN5_CODEC_H264) ? 4096u : 8192u;
+    const uint32_t max_h = (desc->codec == GARNET_VCN5_CODEC_H264) ? 4096u : 4352u;
+    if (stream == 0u || desc->width > max_w || desc->height > max_h) return 0u;
 
-    const bool tier3 = av1 && d->av1_tier3;
-    const bool probability = av1;
-    const bool ten_bit = (d->bit_depth == 10u);
-    if ((h264 && ten_bit) || (!ten_bit && d->bit_depth != 8u)) return 0u;
-    const uint32_t sample_bytes = ten_bit ? 2u : 1u;
+    const bool is_av1 = (desc->codec == GARNET_VCN5_CODEC_AV1);
+    const bool is_av1_t3 = is_av1 && desc->av1_tier3;
+    const uint32_t codec_msg_type =
+        (desc->codec == GARNET_VCN5_CODEC_H264) ? RDECODE_MESSAGE_AVC :
+        (desc->codec == GARNET_VCN5_CODEC_HEVC) ? RDECODE_MESSAGE_HEVC :
+        (desc->codec == GARNET_VCN5_CODEC_AV1)  ? RDECODE_MESSAGE_AV1 : 0u;
+    if (codec_msg_type == 0u) return 0u;
 
-    const uint32_t max_w = h264 ? 4096u : 8192u;
-    const uint32_t max_h = h264 ? 4096u : 4352u;
-    if (d->width > max_w || d->height > max_h) return 0u;
-
-    const uint32_t frame_flags = tier3 ? GARNET_VCN5_DEC_FLAG_AV1_TIER3
-                               : probability ? GARNET_VCN5_DEC_FLAG_PROBABILITY
-                                             : GARNET_VCN5_DEC_FLAG_SCALING;
-    const uint32_t msg_bytes = tier3 ? GARNET_VCN5_DEC_MSG_AV1_T3_BYTES
-                             : av1   ? GARNET_VCN5_DEC_MSG_AV1_BYTES
-                             : hevc  ? GARNET_VCN5_DEC_MSG_HEVC_BYTES
-                                     : GARNET_VCN5_DEC_MSG_AVC_BYTES;
-    const uint32_t msg_words_need = msg_bytes / 4u;
-    if (max_msg_words < msg_words_need) return 0u;
-
-    const uint32_t t3_refs = tier3 ? d->av1_t3_ref_count : 0u;
-    if (tier3 && t3_refs > 9u) return 0u;
-    const uint32_t frame_words = tier3 ? (43u + 16u * t3_refs) : 39u;
-    if (max_words < frame_words) return 0u;
-
-    /* Validate target geometry strictly matching stage_decode_frame(). */
-    const uint32_t y_rows = tier3 ? align_up_u32(d->height, 16u / sample_bytes) : d->height;
-    const uint32_t uv_rows = tier3 ? align_up_u32((d->height + 1u) / 2u, 8u) : ((d->height + 1u) / 2u);
-    if (d->y_pitch < d->width || d->y_pitch > 65536u ||
-        d->uv_pitch < (d->width + 1u) / 2u || d->uv_pitch > 32768u) {
-        return 0u;
+    uint32_t msg_bytes = 0u;
+    uint32_t frame_flags = GARNET_VCN5_DEC_FLAG_SCALING;
+    if (desc->codec == GARNET_VCN5_CODEC_H264) {
+        msg_bytes = GARNET_VCN5_DEC_MSG_AVC_BYTES;
+        frame_flags = GARNET_VCN5_DEC_FLAG_SCALING;
+    } else if (desc->codec == GARNET_VCN5_CODEC_HEVC) {
+        msg_bytes = GARNET_VCN5_DEC_MSG_HEVC_BYTES;
+        frame_flags = GARNET_VCN5_DEC_FLAG_SCALING;
+    } else {
+        msg_bytes = is_av1_t3 ? GARNET_VCN5_DEC_MSG_AV1_T3_BYTES : GARNET_VCN5_DEC_MSG_AV1_BYTES;
+        frame_flags = is_av1_t3 ? GARNET_VCN5_DEC_FLAG_AV1_TIER3 : GARNET_VCN5_DEC_FLAG_PROBABILITY;
     }
-    if (tier3 && ((d->y_pitch % 16u) != 0u || (d->uv_pitch % (16u / sample_bytes)) != 0u ||
-                  ((d->target_va | d->chroma_offset) & 255ull) != 0ull)) {
-        return 0u;
-    }
-    const uint64_t min_luma = (uint64_t)d->y_pitch * y_rows * sample_bytes;
-    const uint64_t min_chroma = (uint64_t)d->uv_pitch * 2ull * uv_rows * sample_bytes;
-    if (d->chroma_offset < min_luma || d->chroma_offset > d->target_bytes ||
-        min_chroma > (uint64_t)d->target_bytes - d->chroma_offset) {
+    if (max_msg_words * 4u < msg_bytes) return 0u;
+
+    const uint32_t sample_bytes = (desc->bit_depth >= 10u) ? 2u : 1u;
+    if (desc->y_pitch < desc->width || desc->uv_pitch < (desc->width + 1u) / 2u ||
+        desc->chroma_offset < desc->y_pitch * desc->height * sample_bytes ||
+        desc->chroma_offset >= desc->target_bytes) {
         return 0u;
     }
 
-    const uint32_t dpb_array_size = probability ? 8u
-                                  : hevc ? (d->dpb_array_size >= 1u && d->dpb_array_size <= 15u ? d->dpb_array_size : 4u)
-                                         : (d->dpb_array_size >= 1u && d->dpb_array_size <= 16u ? d->dpb_array_size : 4u);
-    const uint32_t cur_slot = d->current_slot;
-    if (cur_slot > (probability ? 8u : 16u)) return 0u;
-    const uint32_t active_refs = h264 ? d->active_ref_count : dpb_array_size;
-    if (h264 && active_refs > dpb_array_size) return 0u;
+    uint32_t ib_words_needed = GARNET_VCN5_DEC_SESSION_IB_DW;
+    if (is_av1_t3) {
+        if (desc->av1_t3_ref_count > 9u || (desc->target_va & 255ull) != 0ull) return 0u;
+        ib_words_needed = 43u + desc->av1_t3_ref_count * 16u;
+        if (max_words < ib_words_needed) return 0u;
+    }
 
-    uint32_t slots = probability ? dpb_array_size : hevc ? dpb_array_size : (dpb_array_size + 1u);
-    if (slots <= cur_slot) slots = cur_slot + 1u;
-    const uint32_t min_ctx = compute_decode_context_bytes(d->codec, d->width, d->height, d->bit_depth, slots);
-    if (d->codec_ctx_bytes < min_ctx) return 0u;
+    const uint32_t decode_off = is_av1_t3 ? 56u : 72u;
+    const uint32_t codec_off = is_av1_t3 ? 244u : 428u;
 
-    if (!tier3 && (d->dpb_current_va == 0ull || (d->dpb_current_va & 255ull) != 0ull)) return 0u;
-
-    /* ---- Build IB frame ---- */
-    memset(ib_words, 0, frame_words * sizeof(uint32_t));
-    ib_words[0] = 16u;
-    ib_words[1] = GARNET_VCN5_PKT_ENGINE_INFO;
-    ib_words[2] = GARNET_VCN5_ENGINE_DECODE;
-    ib_words[3] = frame_words * 4u;
-    ib_words[4] = 140u;
-    ib_words[5] = 1u;
-    ib_words[6] = frame_flags;
-    ib_words[7] = hi32(d->msg_va);
-    ib_words[8] = lo32(d->msg_va);
-    ib_words[11] = hi32(d->target_va);
-    ib_words[12] = lo32(d->target_va);
-    ib_words[13] = hi32(d->session_ctx_va);
-    ib_words[14] = lo32(d->session_ctx_va);
-    ib_words[15] = hi32(d->bitstream_va);
-    ib_words[16] = lo32(d->bitstream_va);
-    ib_words[17] = hi32(d->codec_ctx_va);
-    ib_words[18] = lo32(d->codec_ctx_va);
-    const uint32_t table_word = probability ? 23u : 27u;
-    ib_words[table_word] = hi32(d->table_va);
-    ib_words[table_word + 1u] = lo32(d->table_va);
-
-    /* ---- Build DEC_MSG buffer ---- */
     memset(msg_words, 0, msg_bytes);
-    const uint32_t decode_off = tier3 ? 56u : 72u;
-    const uint32_t codec_off = tier3 ? 244u : 428u;
-    const uint32_t codec_msg_id = av1 ? 0x11u : hevc ? 0xdu : 6u;
-
     msg_words[0] = 40u;
     msg_words[1] = msg_bytes;
-    msg_words[2] = tier3 ? 2u : 3u;
-    msg_words[3] = 1u; /* RDECODE_MSG_DECODE */
-    msg_words[4] = d->session_handle;
+    msg_words[2] = is_av1_t3 ? 2u : 3u;
+    msg_words[3] = 1u;
+    msg_words[4] = desc->session_handle;
     msg_words[5] = 0u;
-
-    msg_words[6] = 2u;
+    msg_words[6] = RDECODE_MESSAGE_DECODE;
     msg_words[7] = decode_off;
     msg_words[8] = 188u;
     msg_words[9] = 0u;
-    msg_words[10] = codec_msg_id;
+    msg_words[10] = codec_msg_type;
     msg_words[11] = codec_off;
     msg_words[12] = msg_bytes - codec_off;
     msg_words[13] = 0u;
-    if (!tier3) {
-        msg_words[14] = 0x10u;
+    if (!is_av1_t3) {
+        msg_words[14] = RDECODE_MESSAGE_DYNAMIC_DPB;
         msg_words[15] = 260u;
         msg_words[16] = 168u;
         msg_words[17] = 0u;
     }
 
     uint32_t *dec = msg_words + decode_off / 4u;
-    dec[0] = decode_stream_type(d->codec);
-    dec[1] = tier3 ? 0x200u : 1u;
-    dec[2] = d->width;
-    dec[3] = d->height;
-    dec[4] = d->bitstream_bytes;
-    dec[6] = d->target_bytes;
-    dec[9] = d->codec_ctx_bytes;
+    const uint32_t aligned_h = align_up_u32(desc->height, 16u);
+    dec[0] = stream;
+    dec[1] = is_av1_t3 ? RDECODE_FLAGS_UNIFIED_DT_MASK : RDECODE_FLAGS_USE_DYNAMIC_DPB_MASK;
+    dec[2] = desc->width;
+    dec[3] = desc->height;
+    dec[4] = desc->bitstream_bytes;
+    dec[5] = 0u; /* dynamic DPB: dpb_size = 0 */
+    dec[6] = desc->target_bytes;
+    dec[9] = desc->codec_ctx_bytes;
     dec[10] = GARNET_VCN5_SESSION_CTX_BYTES;
+    dec[11] = desc->y_pitch;
+    dec[12] = desc->uv_pitch;
     dec[17] = frame_flags & ~GARNET_VCN5_DEC_FLAG_SESSION;
-    dec[18] = d->y_pitch;
-    dec[19] = y_rows;
-    dec[21] = 0u;
+    dec[18] = desc->y_pitch;
+    dec[19] = aligned_h;
     dec[22] = 3u;
-    dec[25] = d->y_pitch;
-    dec[26] = d->uv_pitch;
-    dec[28] = 0u;
+    dec[27] = desc->chroma_offset;
     dec[29] = 3u;
-    dec[36] = d->chroma_offset;
     dec[40] = 1u;
-    dec[41] = d->uv_pitch;
+    dec[41] = desc->uv_pitch;
 
-    if (!tier3) {
+    if (!is_av1_t3) {
         uint32_t *dpb = msg_words + 260u / 4u;
-        const uint32_t dpb_luma_bytes = d->chroma_offset;
-        const uint32_t dpb_chroma_bytes = d->target_bytes - d->chroma_offset;
-        dpb[0] = 0u;
-        dpb[1] = d->y_pitch;
-        dpb[2] = y_rows;
-        dpb[3] = dpb_luma_bytes;
-        dpb[4] = d->uv_pitch;
-        dpb[5] = uv_rows;
-        dpb[6] = dpb_chroma_bytes;
-        dpb[7] = dpb_array_size;
-        dpb[8] = lo32(d->dpb_current_va);
-        dpb[9] = hi32(d->dpb_current_va);
-        for (uint32_t i = 0u; i < 16u; ++i) {
-            const uint64_t rva = (i < active_refs) ? d->ref_vas[i] : 0ull;
-            if (rva != 0ull) {
-                if ((rva & 255ull) != 0ull) return 0u;
-                dpb[10u + i] = lo32(rva);
-                dpb[26u + i] = hi32(rva);
-            }
-        }
-    }
-
-    uint32_t *cw = msg_words + codec_off / 4u;
-    uint8_t *cb = (uint8_t *)cw;
-
-    if (h264) {
-        cb[16] = 1u;
-        cb[17] = 0u;
-        cb[18] = 0u;
-        cb[22] = (uint8_t)dpb_array_size;
-        cw[464u / 4u] = cur_slot;
-        cw[468u / 4u] = active_refs;
-        for (uint32_t i = 0u; i < 16u; ++i) {
-            if (i < active_refs) {
-                if ((d->ref_slots[i] & 0x7fu) > 16u) return 0u;
-                cb[472u + i] = d->ref_slots[i];
-            } else {
-                cb[472u + i] = 0xffu;
-            }
-        }
-    } else if (hevc) {
-        cb[8] = 1u;
-        cb[9] = ten_bit ? 2u : 0u;
-        cb[10] = cb[9];
-        cb[12] = (uint8_t)(dpb_array_size - 1u);
-        cb[118] = (uint8_t)cur_slot;
-        cb[238] = ten_bit ? 1u : 0u;
-        cb[239] = ten_bit ? 1u : 0u;
-        cb[240] = 0u;
-        cb[241] = 0u;
-        for (uint32_t i = 0u; i < 15u; ++i) {
-            if (i < dpb_array_size && d->ref_vas[i] != 0ull) {
-                cb[124u + i] = (d->ref_slots[i] <= 16u) ? d->ref_slots[i] : (uint8_t)i;
-            } else {
-                cb[124u + i] = 0x7fu;
-            }
-        }
-        for (uint32_t e = 204u; e < 228u; ++e) cb[e] = 0xffu;
-    } else {
-        /* AV1 (Tier-2 or Tier-3) matching validate_av1_codec() + validate_av1_tiles(). */
-        const uint32_t cols = (d->av1_tile_cols >= 1u && d->av1_tile_cols <= 64u) ? d->av1_tile_cols : 1u;
-        const uint32_t rows = (d->av1_tile_rows >= 1u && d->av1_tile_rows <= 64u) ? d->av1_tile_rows : 1u;
-        if (cols * rows > 256u) return 0u;
-        const uint32_t sb = d->av1_sb_128 ? 128u : 64u;
-        const uint32_t sb_cols = (d->width + sb - 1u) / sb;
-        const uint32_t sb_rows = (d->height + sb - 1u) / sb;
-        if (cols > sb_cols || rows > sb_rows) return 0u;
-
-        const uint8_t bd_code = ten_bit ? 2u : 0u;
-        cb[12] = 0u;
-        cb[16] = (uint8_t)cur_slot;
-        cb[17] = d->av1_sb_128 ? 1u : 0u;
-        cb[45] = (uint8_t)cols;
-        cb[46] = (uint8_t)rows;
-        cb[49] = 1u;
-        cw[52u / 4u] = 0xffu;
-        cw[56u / 4u] = 0u;
-
-        /* Evenly partitioned superblock tile starts: starts[0]=0, starts[cols]=sb_cols. */
-        for (uint32_t c = 0u; c <= cols; ++c) {
-            cw[60u / 4u + c] = (c * sb_cols) / cols;
-        }
-        for (uint32_t r = 0u; r <= rows; ++r) {
-            cw[320u / 4u + r] = (r * sb_rows) / rows;
-        }
-
-        cw[580u / 4u] = d->width;
-        cw[584u / 4u] = d->height;
-        cw[588u / 4u] = d->width;
-        cw[592u / 4u] = d->height;
-        cw[596u / 4u] = d->width;
-        cb[600] = 8u; /* denominator */
-
-        /* Assign 8 unique reference slot IDs in 0..8 excluding cur_slot. */
-        uint32_t slot_val = 0u;
-        for (uint32_t i = 0u; i < 8u; ++i) {
-            if (slot_val == cur_slot) ++slot_val;
-            cb[602u + i] = (uint8_t)slot_val++;
-        }
-        for (uint32_t f = 644u; f < 651u; ++f) cb[f] = 0x7fu;
-
-        cb[658] = bd_code;
-        cb[659] = bd_code;
-        cb[996] = ten_bit ? 1u : 0u;
-        cb[997] = ten_bit ? 1u : 0u;
-
-        const uint32_t total_tiles = cols * rows;
-        const uint32_t base_off = d->av1_tile_offset;
-        const uint32_t avail_bs = (d->av1_tile_size != 0u)
-                                      ? d->av1_tile_size
-                                      : (d->bitstream_bytes > base_off ? d->bitstream_bytes - base_off : 0u);
-        if (avail_bs < total_tiles || base_off > d->bitstream_bytes ||
-            avail_bs > d->bitstream_bytes - base_off) {
+        if ((desc->dpb_current_va & 255ull) != 0ull || desc->dpb_current_va == 0ull ||
+            desc->dpb_array_size > 16u || desc->active_ref_count > desc->dpb_array_size) {
             return 0u;
         }
-        cw[1172u / 4u] = base_off;
-        uint32_t cursor = base_off;
-        for (uint32_t t = 0u; t < total_tiles; ++t) {
-            const uint32_t rem_tiles = total_tiles - t;
-            const uint32_t rem_bytes = (base_off + avail_bs) - cursor;
-            const uint32_t sz = (t + 1u == total_tiles) ? rem_bytes : (rem_bytes / rem_tiles);
-            if (sz == 0u) return 0u;
-            cw[1528u / 4u + 2u * t] = cursor;
-            cw[1528u / 4u + 2u * t + 1u] = sz;
-            cursor += sz;
+        dpb[0] = 0u;
+        dpb[1] = desc->y_pitch;
+        dpb[2] = aligned_h;
+        dpb[3] = desc->chroma_offset;
+        dpb[4] = desc->uv_pitch;
+        dpb[5] = aligned_h / 2u;
+        dpb[6] = desc->target_bytes - desc->chroma_offset;
+        dpb[7] = is_av1 ? 8u : desc->dpb_array_size;
+        dpb[8] = lo32(desc->dpb_current_va);
+        dpb[9] = hi32(desc->dpb_current_va);
+        for (uint32_t i = 0; i < desc->active_ref_count; ++i) {
+            if ((desc->ref_vas[i] & 255ull) != 0ull || desc->ref_vas[i] == 0ull) return 0u;
+            dpb[10u + i] = lo32(desc->ref_vas[i]);
+            dpb[26u + i] = hi32(desc->ref_vas[i]);
         }
-
-        if (tier3) {
-            const uint32_t t3_bytes = (frame_words - 39u) * 4u;
-            ib_words[39] = t3_bytes;
-            ib_words[40] = 0xcu;
-            ib_words[41] = t3_bytes - 8u;
-            ib_words[42] = t3_refs;
-            for (uint32_t i = 0u; i < t3_refs; ++i) {
-                uint32_t *ref = ib_words + 43u + i * 16u;
-                const uint64_t lva = d->av1_t3_luma_vas[i];
-                const uint64_t cva = d->av1_t3_chroma_vas[i];
-                const uint32_t l_sz = (uint32_t)((uint64_t)d->y_pitch * y_rows * sample_bytes);
-                const uint32_t c_sz = (uint32_t)((uint64_t)d->uv_pitch * uv_rows * (2u * sample_bytes));
-                if (d->av1_t3_slots[i] > 8u || lva == 0ull || cva == 0ull ||
-                    (lva & 255ull) != 0ull || (cva & 255ull) != 0ull) {
-                    return 0u;
-                }
-                ref[0] = d->av1_t3_slots[i];
-                ref[1] = d->y_pitch;
-                ref[2] = y_rows;
-                ref[3] = l_sz;
-                ref[4] = hi32(lva);
-                ref[5] = lo32(lva);
-                ref[6] = d->uv_pitch;
-                ref[7] = uv_rows;
-                ref[8] = c_sz;
-                ref[9] = hi32(cva);
-                ref[10] = lo32(cva);
+    } else {
+        for (uint32_t i = 0; i < desc->av1_t3_ref_count; ++i) {
+            if ((desc->av1_t3_luma_vas[i] & 255ull) != 0ull ||
+                (desc->av1_t3_chroma_vas[i] & 255ull) != 0ull ||
+                desc->av1_t3_slots[i] > 8u) {
+                return 0u;
             }
         }
     }
 
-    return frame_words;
+    uint8_t *codec_bytes = (uint8_t *)msg_words + codec_off;
+    if (desc->codec == GARNET_VCN5_CODEC_H264) {
+        if (desc->current_slot > 16u) return 0u;
+        rvcn_dec_message_avc_t *avc = (rvcn_dec_message_avc_t *)codec_bytes;
+        avc->chroma_format = 1u;
+        avc->num_ref_frames = (uint8_t)desc->dpb_array_size;
+        avc->curr_pic_ref_frame_num = desc->active_ref_count;
+        avc->decoded_pic_idx = desc->current_slot;
+        memset(avc->ref_frame_list, 0xff, sizeof(avc->ref_frame_list));
+        for (uint32_t i = 0; i < desc->active_ref_count && i < 16u; ++i) {
+            avc->ref_frame_list[i] = desc->ref_slots[i];
+        }
+    } else if (desc->codec == GARNET_VCN5_CODEC_HEVC) {
+        if (desc->current_slot >= 16u) return 0u;
+        rvcn_dec_message_hevc_t *hevc = (rvcn_dec_message_hevc_t *)codec_bytes;
+        hevc->chroma_format = 1u;
+        hevc->bit_depth_luma_minus8 = (uint8_t)((desc->bit_depth >= 10u) ? 2u : 0u);
+        hevc->bit_depth_chroma_minus8 = hevc->bit_depth_luma_minus8;
+        hevc->sps_max_dec_pic_buffering_minus1 =
+            (uint8_t)(desc->dpb_array_size > 0u ? (desc->dpb_array_size - 1u) : 0u);
+        hevc->curr_idx = (uint8_t)desc->current_slot;
+        memset(hevc->ref_pic_list, 0x7f, sizeof(hevc->ref_pic_list));
+        for (uint32_t i = 0; i < desc->active_ref_count && i < 15u; ++i) {
+            hevc->ref_pic_list[i] = desc->ref_slots[i];
+        }
+        memset(hevc->ref_pic_set_st_curr_before, 0xff, 8u);
+        memset(hevc->ref_pic_set_st_curr_after, 0xff, 8u);
+        memset(hevc->ref_pic_set_lt_curr, 0xff, 8u);
+        hevc->p010_mode = (desc->bit_depth >= 10u) ? 1u : 0u;
+        hevc->msb_mode = hevc->p010_mode;
+    } else if (is_av1) {
+        if (desc->current_slot > 8u || desc->av1_tile_cols == 0u || desc->av1_tile_cols > 64u ||
+            desc->av1_tile_rows == 0u || desc->av1_tile_rows > 64u ||
+            desc->av1_tile_cols * desc->av1_tile_rows > 256u) {
+            return 0u;
+        }
+        rvcn_dec_message_av1_t *av1 = (rvcn_dec_message_av1_t *)codec_bytes;
+        av1->curr_pic_idx = (uint8_t)desc->current_slot;
+        av1->sb_size = desc->av1_sb_128 ? 1u : 0u;
+        av1->tile_cols = (uint8_t)desc->av1_tile_cols;
+        av1->tile_rows = (uint8_t)desc->av1_tile_rows;
+        av1->tile_size_bytes = 0xffu;
+        av1->max_width = desc->width;
+        av1->max_height = desc->height;
+        av1->width = desc->width;
+        av1->height = desc->height;
+        av1->superres_upscaled_width = desc->width;
+        av1->superres_scale_denominator = 8u;
+        av1->bit_depth_luma_minus8 = (uint8_t)((desc->bit_depth >= 10u) ? 2u : 0u);
+        av1->bit_depth_chroma_minus8 = av1->bit_depth_luma_minus8;
+        av1->p010_mode = (desc->bit_depth >= 10u) ? 1u : 0u;
+        av1->msb_mode = av1->p010_mode;
+        const uint32_t sb = desc->av1_sb_128 ? 128u : 64u;
+        const uint32_t sb_cols = (desc->width + sb - 1u) / sb;
+        const uint32_t sb_rows = (desc->height + sb - 1u) / sb;
+        for (uint32_t c = 0; c <= desc->av1_tile_cols; ++c) {
+            av1->tile_col_start_sb[c] = (c * sb_cols) / desc->av1_tile_cols;
+        }
+        for (uint32_t r = 0; r <= desc->av1_tile_rows; ++r) {
+            av1->tile_row_start_sb[r] = (r * sb_rows) / desc->av1_tile_rows;
+        }
+        uint8_t next_slot = 0u;
+        for (uint32_t i = 0; i < 8u; ++i) {
+            if (next_slot == desc->current_slot) ++next_slot;
+            av1->ref_frame_map[i] = next_slot++;
+        }
+        memset(av1->frame_refs, 0x7f, sizeof(av1->frame_refs));
+        const uint32_t tile_off = desc->av1_tile_offset;
+        const uint32_t tile_sz = desc->av1_tile_size ? desc->av1_tile_size : desc->bitstream_bytes;
+        if (tile_off >= desc->bitstream_bytes || tile_sz == 0u ||
+            tile_off + tile_sz > desc->bitstream_bytes) {
+            return 0u;
+        }
+        av1->tile_info[0].offset = tile_off;
+        av1->tile_info[0].size = tile_sz;
+    }
+
+    memset(ib_words, 0, ib_words_needed * sizeof(uint32_t));
+    ib_words[0] = 16u;
+    ib_words[1] = GARNET_VCN5_PKT_ENGINE_INFO;
+    ib_words[2] = GARNET_VCN5_ENGINE_DECODE;
+    ib_words[3] = ib_words_needed * 4u;
+    ib_words[4] = 140u;
+    ib_words[5] = 1u;
+    ib_words[6] = frame_flags;
+    ib_words[7] = hi32(desc->msg_va);
+    ib_words[8] = lo32(desc->msg_va);
+    ib_words[11] = hi32(desc->target_va);
+    ib_words[12] = lo32(desc->target_va);
+    ib_words[13] = hi32(desc->session_ctx_va);
+    ib_words[14] = lo32(desc->session_ctx_va);
+    ib_words[15] = hi32(desc->bitstream_va);
+    ib_words[16] = lo32(desc->bitstream_va);
+    ib_words[17] = hi32(desc->codec_ctx_va);
+    ib_words[18] = lo32(desc->codec_ctx_va);
+    if (is_av1) {
+        ib_words[23] = hi32(desc->table_va);
+        ib_words[24] = lo32(desc->table_va);
+    } else {
+        ib_words[27] = hi32(desc->table_va);
+        ib_words[28] = lo32(desc->table_va);
+    }
+    if (is_av1_t3) {
+        ib_words[39] = (ib_words_needed - 39u) * 4u;
+        ib_words[40] = RDECODE_IB_PARAM_DYNAMIC_REFLIST_BUFFER;
+        ib_words[41] = ib_words[39] - 8u;
+        ib_words[42] = desc->av1_t3_ref_count;
+        const uint32_t luma_bytes = desc->y_pitch * aligned_h * sample_bytes;
+        const uint32_t chroma_bytes = desc->uv_pitch * (aligned_h / 2u) * 2u * sample_bytes;
+        for (uint32_t i = 0; i < desc->av1_t3_ref_count; ++i) {
+            uint32_t *ref = ib_words + 43u + i * 16u;
+            ref[0] = desc->av1_t3_slots[i];
+            ref[1] = desc->y_pitch;
+            ref[2] = aligned_h;
+            ref[3] = luma_bytes;
+            ref[4] = hi32(desc->av1_t3_luma_vas[i]);
+            ref[5] = lo32(desc->av1_t3_luma_vas[i]);
+            ref[6] = desc->uv_pitch;
+            ref[7] = aligned_h / 2u;
+            ref[8] = chroma_bytes;
+            ref[9] = hi32(desc->av1_t3_chroma_vas[i]);
+            ref[10] = lo32(desc->av1_t3_chroma_vas[i]);
+        }
+    }
+    return ib_words_needed;
 }
 
 uint32_t garnet_vcn5_build_encode_session_ib(uint32_t *ib_words, uint32_t max_words,
@@ -802,432 +764,301 @@ uint32_t garnet_vcn5_build_encode_session_ib(uint32_t *ib_words, uint32_t max_wo
                                              uint32_t coded_w, uint32_t coded_h,
                                              uint32_t pad_w, uint32_t pad_h,
                                              uint64_t session_ctx_va, uint32_t task_id) {
-    if (!ib_words || session_ctx_va == 0ull || (session_ctx_va & 255ull) != 0ull) return 0u;
-    if (codec != GARNET_VCN5_CODEC_H264 && codec != GARNET_VCN5_CODEC_HEVC) return 0u;
-    const uint32_t std = (codec == GARNET_VCN5_CODEC_H264) ? GARNET_VCN5_ENC_STD_AVC : GARNET_VCN5_ENC_STD_HEVC;
-    const uint32_t max_w = (codec == GARNET_VCN5_CODEC_H264) ? 4096u : 8192u;
-    const uint32_t max_h = (codec == GARNET_VCN5_CODEC_H264) ? 4096u : 4352u;
     if (!close_session) {
-        if (coded_w == 0u || coded_h == 0u || coded_w > max_w || coded_h > max_h ||
-            pad_w >= coded_w || pad_h >= coded_h) {
-            return 0u;
-        }
+        return garnet_vcn5_build_encode_init_rc_ib(ib_words, max_words, codec,
+                                                   coded_w, coded_h, pad_w, pad_h,
+                                                   session_ctx_va, task_id, NULL);
     }
+    if (!ib_words || (session_ctx_va & 255ull) != 0ull || session_ctx_va == 0ull) return 0u;
+    if (max_words < 17u) return 0u;
 
-    const uint32_t total_words = close_session ? 17u : 33u;
-    if (max_words < total_words) return 0u;
-    memset(ib_words, 0, total_words * sizeof(uint32_t));
+    uint32_t p = 0u;
+    ib_words[p++] = 16u;
+    ib_words[p++] = GARNET_VCN5_PKT_ENGINE_INFO;
+    ib_words[p++] = GARNET_VCN5_ENGINE_ENCODE;
+    ib_words[p++] = 0u;
 
-    ib_words[0] = 16u;
-    ib_words[1] = GARNET_VCN5_PKT_ENGINE_INFO;
-    ib_words[2] = GARNET_VCN5_ENGINE_ENCODE;
-    ib_words[3] = total_words * 4u;
+    ib_words[p++] = 24u;
+    ib_words[p++] = GARNET_VCN5_ENC_OP_SESSION_INFO;
+    ib_words[p++] = GARNET_VCN5_ENC_IFACE_VER;
+    ib_words[p++] = hi32(session_ctx_va);
+    ib_words[p++] = lo32(session_ctx_va);
+    ib_words[p++] = 0u;
 
-    /* RENCODE_IB_PARAM_SESSION_INFO (24 B = 6 dw) */
-    ib_words[4] = 24u;
-    ib_words[5] = GARNET_VCN5_ENC_OP_SESSION_INFO;
-    ib_words[6] = GARNET_VCN5_ENC_IFACE_VER;
-    ib_words[7] = hi32(session_ctx_va);
-    ib_words[8] = lo32(session_ctx_va);
-    ib_words[9] = 0u;
+    const uint32_t task_idx = p;
+    ib_words[p++] = 20u;
+    ib_words[p++] = GARNET_VCN5_ENC_OP_TASK_INFO;
+    ib_words[p++] = 0u;
+    ib_words[p++] = task_id;
+    ib_words[p++] = 0u;
 
-    /* RENCODE_IB_PARAM_TASK_INFO (20 B = 5 dw) */
-    ib_words[10] = 20u;
-    ib_words[11] = GARNET_VCN5_ENC_OP_TASK_INFO;
-    ib_words[12] = (total_words - 10u) * 4u;
-    ib_words[13] = task_id;
-    ib_words[14] = 0u; /* feedback_allowed = 0 for init/close */
+    ib_words[p++] = 8u;
+    ib_words[p++] = GARNET_VCN5_ENC_OP_CLOSE;
 
-    uint32_t cur = 15u;
-    if (!close_session) {
-        /* SESSION_INIT (48 B = 12 dw) */
-        ib_words[cur + 0u] = 48u;
-        ib_words[cur + 1u] = GARNET_VCN5_ENC_OP_SESSION_INIT;
-        ib_words[cur + 2u] = std;
-        ib_words[cur + 3u] = coded_w;
-        ib_words[cur + 4u] = coded_h;
-        ib_words[cur + 5u] = pad_w;
-        ib_words[cur + 6u] = pad_h;
-        cur += 12u;
-
-        /* LAYER_CONTROL (16 B = 4 dw) */
-        ib_words[cur + 0u] = 16u;
-        ib_words[cur + 1u] = GARNET_VCN5_ENC_OP_LAYER_CTRL;
-        ib_words[cur + 2u] = 1u;
-        ib_words[cur + 3u] = 1u;
-        cur += 4u;
-    }
-
-    ib_words[cur + 0u] = 8u;
-    ib_words[cur + 1u] = close_session ? GARNET_VCN5_ENC_OP_CLOSE : GARNET_VCN5_ENC_OP_INITIALIZE;
-    cur += 2u;
-    return cur;
-}
-
-uint32_t garnet_vcn5_build_encode_frame_ib(uint32_t *ib_words, uint32_t max_words,
-                                           const struct garnet_vcn5_encode_frame_desc *d) {
-    if (!ib_words || !d) return 0u;
-    if (d->codec != GARNET_VCN5_CODEC_H264 && d->codec != GARNET_VCN5_CODEC_HEVC) return 0u;
-    const bool h264 = (d->codec == GARNET_VCN5_CODEC_H264);
-    const bool ten_bit = (d->bit_depth == 10u);
-    if ((h264 && ten_bit) || (!ten_bit && d->bit_depth != 8u)) return 0u;
-    if (d->pic_type != GARNET_VCN5_ENC_PIC_IDR && d->pic_type != GARNET_VCN5_ENC_PIC_P) return 0u;
-
-    const uint32_t max_w = h264 ? 4096u : 8192u;
-    const uint32_t max_h = h264 ? 4096u : 4352u;
-    if (d->coded_width == 0u || d->coded_height == 0u ||
-        d->coded_width > max_w || d->coded_height > max_h ||
-        d->pad_width >= d->coded_width || d->pad_height >= d->coded_height) {
-        return 0u;
-    }
-    const uint32_t pic_w = d->coded_width - d->pad_width;
-    if (d->session_ctx_va == 0ull || (d->session_ctx_va & 255ull) != 0ull ||
-        d->in_luma_va == 0ull || (d->in_luma_va & 3ull) != 0ull ||
-        d->in_chroma_va == 0ull || (d->in_chroma_va & 3ull) != 0ull ||
-        d->bs_va == 0ull || (d->bs_va & 3ull) != 0ull ||
-        d->fb_va == 0ull || (d->fb_va & 3ull) != 0ull ||
-        d->allowed_max_bs == 0u || d->allowed_max_bs > d->bs_size ||
-        d->in_luma_pitch < pic_w || d->in_luma_pitch > 65536u ||
-        d->in_chroma_pitch < (pic_w + 1u) / 2u || d->in_chroma_pitch > 32768u ||
-        d->num_recon_slots == 0u || d->num_recon_slots > 2u ||
-        d->recon_idx >= d->num_recon_slots) {
-        return 0u;
-    }
-    if (d->pic_type == GARNET_VCN5_ENC_PIC_P &&
-        (d->ref_l0_idx >= d->num_recon_slots || d->ref_l0_idx == d->recon_idx)) {
-        return 0u;
-    }
-
-    const uint32_t dpb_aligned_w = align_up_u32(pic_w, 64u);
-    const uint32_t min_dpb_pitch = align_up_u32(dpb_aligned_w, 256u);
-    if (d->dpb_luma_pitch < min_dpb_pitch || (d->dpb_luma_pitch & 255u) != 0u ||
-        d->dpb_luma_pitch > 65536u) {
-        return 0u;
-    }
-
-    /* Compute total dword count:
-     * 15 (hdr+sess+task) + 12 (0x03) + 4 (0x04) + 9 (0x0c) + 7 (0x0d) + 12 (0x0f)
-     * + 1031 (0x11) + 7 (0x12) + 7 (0x15) + codec_dw + 2 (0x01000003). */
-    const uint32_t codec_dw = h264 ? (12u + 77u) : 19u;
-    const uint32_t total_words = 15u + 12u + 4u + 9u + 7u + 12u + 1031u + 7u + 7u + codec_dw + 2u;
-    if (max_words < total_words) return 0u;
-
-    memset(ib_words, 0, total_words * sizeof(uint32_t));
-    ib_words[0] = 16u;
-    ib_words[1] = GARNET_VCN5_PKT_ENGINE_INFO;
-    ib_words[2] = GARNET_VCN5_ENGINE_ENCODE;
-    ib_words[3] = total_words * 4u;
-
-    ib_words[4] = 24u;
-    ib_words[5] = GARNET_VCN5_ENC_OP_SESSION_INFO;
-    ib_words[6] = GARNET_VCN5_ENC_IFACE_VER;
-    ib_words[7] = hi32(d->session_ctx_va);
-    ib_words[8] = lo32(d->session_ctx_va);
-    ib_words[9] = 0u;
-
-    ib_words[10] = 20u;
-    ib_words[11] = GARNET_VCN5_ENC_OP_TASK_INFO;
-    ib_words[12] = (total_words - 10u) * 4u;
-    ib_words[13] = d->task_id;
-    ib_words[14] = 1u; /* feedback_allowed = 1 */
-
-    uint32_t cur = 15u;
-
-    /* 0x03 SESSION_INIT (48 B) */
-    ib_words[cur + 0u] = 48u;
-    ib_words[cur + 1u] = GARNET_VCN5_ENC_OP_SESSION_INIT;
-    ib_words[cur + 2u] = h264 ? GARNET_VCN5_ENC_STD_AVC : GARNET_VCN5_ENC_STD_HEVC;
-    ib_words[cur + 3u] = d->coded_width;
-    ib_words[cur + 4u] = d->coded_height;
-    ib_words[cur + 5u] = d->pad_width;
-    ib_words[cur + 6u] = d->pad_height;
-    cur += 12u;
-
-    /* 0x04 LAYER_CONTROL (16 B) */
-    ib_words[cur + 0u] = 16u;
-    ib_words[cur + 1u] = GARNET_VCN5_ENC_OP_LAYER_CTRL;
-    ib_words[cur + 2u] = 1u;
-    ib_words[cur + 3u] = 1u;
-    cur += 4u;
-
-    /* 0x0c INPUT_FORMAT (36 B) */
-    ib_words[cur + 0u] = 36u;
-    ib_words[cur + 1u] = GARNET_VCN5_ENC_OP_INPUT_FMT;
-    ib_words[cur + 2u] = 0u; /* vol */
-    ib_words[cur + 3u] = 0u; /* space: YUV */
-    ib_words[cur + 4u] = 0u; /* range */
-    ib_words[cur + 5u] = 0u; /* sub: 4:2:0 */
-    ib_words[cur + 6u] = 0u; /* loc */
-    ib_words[cur + 7u] = ten_bit ? 1u : 0u;
-    ib_words[cur + 8u] = ten_bit ? 1u : 0u;
-    cur += 9u;
-
-    /* 0x0d OUTPUT_FORMAT (28 B) */
-    ib_words[cur + 0u] = 28u;
-    ib_words[cur + 1u] = GARNET_VCN5_ENC_OP_OUTPUT_FMT;
-    ib_words[cur + 2u] = 0u;
-    ib_words[cur + 3u] = d->full_range ? 1u : 0u;
-    ib_words[cur + 4u] = 0u;
-    ib_words[cur + 5u] = 0u;
-    ib_words[cur + 6u] = ten_bit ? 1u : 0u;
-    cur += 7u;
-
-    /* 0x0f ENCODE_PARAMS (48 B) */
-    ib_words[cur + 0u] = 48u;
-    ib_words[cur + 1u] = GARNET_VCN5_ENC_OP_ENC_PARAMS;
-    ib_words[cur + 2u] = d->pic_type;
-    ib_words[cur + 3u] = d->allowed_max_bs;
-    ib_words[cur + 4u] = hi32(d->in_luma_va);
-    ib_words[cur + 5u] = lo32(d->in_luma_va);
-    ib_words[cur + 6u] = hi32(d->in_chroma_va);
-    ib_words[cur + 7u] = lo32(d->in_chroma_va);
-    ib_words[cur + 8u] = d->in_luma_pitch;
-    ib_words[cur + 9u] = d->in_chroma_pitch;
-    ib_words[cur + 10u] = 0u;
-    ib_words[cur + 11u] = d->recon_idx;
-    cur += 12u;
-
-    /* 0x11 ENCODE_CONTEXT_BUFFER (4124 B = 1031 dw) */
-    ib_words[cur + 0u] = 4124u;
-    ib_words[cur + 1u] = GARNET_VCN5_ENC_OP_CTX_BUFFER;
-    ib_words[cur + 2u] = 0u;
-    ib_words[cur + 3u] = 0u;
-    ib_words[cur + 4u] = d->num_recon_slots;
-    for (uint32_t i = 0u; i < d->num_recon_slots; ++i) {
-        const uint64_t lva = d->dpb_luma_va[i];
-        const uint64_t cva = d->dpb_chroma_va[i];
-        const uint64_t mva = d->dpb_meta_va[i];
-        if (lva == 0ull || (lva & 255ull) != 0ull ||
-            cva == 0ull || (cva & 255ull) != 0ull || cva <= lva ||
-            mva == 0ull || (mva & 255ull) != 0ull || mva <= cva) {
-            return 0u;
-        }
-        uint32_t *s = ib_words + cur + 5u + i * 15u;
-        s[0] = hi32(lva);
-        s[1] = lo32(lva);
-        s[2] = d->dpb_luma_pitch;
-        s[3] = hi32(cva);
-        s[4] = lo32(cva);
-        s[5] = d->dpb_luma_pitch / 2u;
-        s[9] = 1u;
-        s[10] = hi32(mva);
-        s[11] = lo32(mva);
-        s[12] = GARNET_VCN5_ENC_META_BASE_BYTES;
-        s[13] = GARNET_VCN5_ENC_META_BASE_BYTES + GARNET_VCN5_ENC_AV1_CDF_CTX_B;
-        s[14] = 0u;
-    }
-    cur += 1031u;
-
-    /* 0x12 VIDEO_BITSTREAM_BUFFER (28 B) */
-    ib_words[cur + 0u] = 28u;
-    ib_words[cur + 1u] = GARNET_VCN5_ENC_OP_BITSTREAM;
-    ib_words[cur + 2u] = 0u;
-    ib_words[cur + 3u] = hi32(d->bs_va);
-    ib_words[cur + 4u] = lo32(d->bs_va);
-    ib_words[cur + 5u] = d->bs_size;
-    ib_words[cur + 6u] = 0u;
-    cur += 7u;
-
-    /* 0x15 FEEDBACK_BUFFER (28 B) */
-    ib_words[cur + 0u] = 28u;
-    ib_words[cur + 1u] = GARNET_VCN5_ENC_OP_FEEDBACK;
-    ib_words[cur + 2u] = 0u;
-    ib_words[cur + 3u] = hi32(d->fb_va);
-    ib_words[cur + 4u] = lo32(d->fb_va);
-    ib_words[cur + 5u] = 16u;
-    ib_words[cur + 6u] = GARNET_VCN5_ENC_FEEDBACK_BYTES;
-    cur += 7u;
-
-    if (h264) {
-        /* 0x00200002 H264_SPEC_MISC (48 B = 12 dw) */
-        ib_words[cur + 0u] = 48u;
-        ib_words[cur + 1u] = GARNET_VCN5_ENC_OP_H264_SPEC;
-        ib_words[cur + 6u] = 1u;
-        ib_words[cur + 7u] = 1u;
-        ib_words[cur + 10u] = 0u; /* b_picture_enabled = 0 */
-        cur += 12u;
-
-        /* 0x00200003 H264_ENCODE_PARAMS (308 B = 77 dw) */
-        ib_words[cur + 0u] = 308u;
-        ib_words[cur + 1u] = GARNET_VCN5_ENC_OP_H264_PIC_CTRL;
-        if (d->pic_type == GARNET_VCN5_ENC_PIC_P) {
-            ib_words[cur + 7u] = d->ref_l0_idx;
-            ib_words[cur + 39u] = 1u; /* num_l0 */
-        }
-        cur += 77u;
-    } else {
-        /* 0x00100004 HEVC_ENCODE_PARAMS (76 B = 19 dw) */
-        ib_words[cur + 0u] = 76u;
-        ib_words[cur + 1u] = GARNET_VCN5_ENC_OP_HEVC_PIC_CTRL;
-        if (d->pic_type == GARNET_VCN5_ENC_PIC_P) {
-            ib_words[cur + 2u] = d->ref_l0_idx;
-            ib_words[cur + 17u] = 1u; /* num_l0 */
-        }
-        cur += 19u;
-    }
-
-    /* 0x01000003 OP_ENCODE (8 B = 2 dw) */
-    ib_words[cur + 0u] = 8u;
-    ib_words[cur + 1u] = GARNET_VCN5_ENC_OP_ENCODE;
-    cur += 2u;
-    return cur;
+    ib_words[3] = p * 4u;
+    ib_words[task_idx + 2u] = (p - task_idx) * 4u;
+    return p;
 }
 
 bool garnet_vcn5_validate_ib(const uint32_t *words, uint32_t word_count, uint32_t engine_mask) {
-    if (!garnet_vcn_validate_rb_cmd_buf(words, word_count)) return false;
-    uint32_t off = 0u;
-    while (off < word_count) {
-        if (word_count - off < 4u) return false;
-        if (words[off] != 16u || words[off + 1u] != GARNET_VCN5_PKT_ENGINE_INFO) return false;
-        const uint32_t eng = words[off + 2u];
-        if (eng < 1u || eng > 3u || (engine_mask != 0u && (engine_mask & (1u << eng)) == 0u)) {
+    if (!words || word_count < 6u) return false;
+    const uint32_t mask = engine_mask ? engine_mask : ((1u << 1) | (1u << 2) | (1u << 3));
+    uint32_t offset = 0u;
+    while (offset < word_count) {
+        if (word_count - offset < 4u) return false;
+        const uint32_t *hdr = words + offset;
+        if (hdr[0] != 16u || hdr[1] != GARNET_VCN5_PKT_ENGINE_INFO ||
+            hdr[2] < 1u || hdr[2] > 3u || (mask & (1u << hdr[2])) == 0u ||
+            (hdr[3] & 3u) != 0u) {
             return false;
         }
-        const uint32_t frame_bytes = words[off + 3u];
-        if ((frame_bytes & 3u) != 0u) return false;
-        const uint32_t frame_words = frame_bytes / 4u;
-        if (frame_words < 6u || frame_words > word_count - off) return false;
+        const uint32_t frame_words = hdr[3] / 4u;
+        if (frame_words < 6u || frame_words > word_count - offset) return false;
+
         uint32_t sub = 4u;
         while (sub < frame_words) {
             if (frame_words - sub < 2u) return false;
-            const uint32_t pkt_bytes = words[off + sub];
-            const uint32_t pkt_op = words[off + sub + 1u];
+            const uint32_t pkt_bytes = hdr[sub];
             if (pkt_bytes < 8u || (pkt_bytes & 3u) != 0u ||
-                pkt_bytes / 4u > frame_words - sub ||
-                pkt_op == GARNET_VCN5_PKT_ENGINE_INFO ||
-                pkt_op == GARNET_VCN5_PKT_SIGNATURE ||
-                pkt_op == 0xFFFFFFFFu) {
+                pkt_bytes / 4u > frame_words - sub) {
                 return false;
             }
             sub += pkt_bytes / 4u;
         }
         if (sub != frame_words) return false;
-        off += frame_words;
+
+        if (hdr[2] == GARNET_VCN5_ENGINE_ENCODE) {
+            if (frame_words < 17u || hdr[4] != 24u || hdr[5] != 1u ||
+                hdr[6] != GARNET_VCN5_ENC_IFACE_VER || hdr[9] != 0u ||
+                hdr[10] != 20u || hdr[11] != 2u ||
+                hdr[12] != (frame_words - 10u) * 4u || hdr[14] > 1u) {
+                return false;
+            }
+        } else if (hdr[2] == GARNET_VCN5_ENGINE_DECODE) {
+            if (frame_words < 39u || hdr[4] != 140u || hdr[5] != 1u) return false;
+            const uint64_t msg_va = ((uint64_t)hdr[7] << 32) | hdr[8];
+            const uint64_t ctx_va = ((uint64_t)hdr[13] << 32) | hdr[14];
+            if (msg_va == 0ull || (msg_va & 255ull) != 0ull ||
+                ctx_va == 0ull || (ctx_va & 255ull) != 0ull) {
+                return false;
+            }
+        }
+        offset += frame_words;
     }
-    return off == word_count;
+    return true;
 }
 
-/* ---- Low-Level 'GRNT' ABI v2.0 Client & 32-Slot Multi-Concurrent Job Tracker ---- */
+/* ---- Low-Level 'GRNT' ABI v2.0 Native VCN 5.0 Client ---- */
 
-struct vcn5_tracked_bo {
-    bool active;
-    uint32_t handle;
-    uint64_t size;
-    uint64_t gpu_va;
-    void *cpu_ptr;
-    bool mapped_va;
-    bool mapped_cpu;
-};
-
-struct vcn5_inflight_slot {
+struct garnet_vcn5_job_slot {
     bool active;
     uint64_t job_id;
-    uint64_t kernel_seq;
+    uint64_t seq;
+};
+
+struct garnet_vcn5_va_range {
+    uint64_t base;
+    uint64_t size;
 };
 
 struct garnet_vcn5_client {
-    struct garnet_vcn5_transport xport;
+    pthread_mutex_t lock;
+    pthread_cond_t waiter_cv;
+    uint32_t active_waiters;
+    bool closing;
+    struct garnet_vcn5_transport transport;
     uint64_t conn;
     uint32_t ctx_id;
-    bool has_ctx;
-    bool poisoned;
-    enum garnet_vcn5_fallback_reason fallback_reason;
     struct rdna4n_info info;
     struct rdna4n_video_info video;
+
+    /* Coalescing VA allocator */
+    uint64_t va_base;
     uint64_t va_cursor;
     uint64_t va_limit;
+    struct garnet_vcn5_va_range va_free[GARNET_VCN5_MAX_VA_FREE];
+    uint32_t va_free_count;
+
     uint64_t next_job_id;
+    bool poisoned;
+    enum garnet_vcn5_fallback_reason fallback_reason;
+
+    struct garnet_vcn5_bo tracked_bos[GARNET_VCN5_MAX_TRACKED_BOS];
     uint32_t active_bos;
-    uint32_t active_jobs;
+    uint32_t quarantined_bos;
     uint64_t total_bo_allocs;
     uint64_t total_bo_frees;
+
+    struct garnet_vcn5_job_slot jobs[GARNET_VCN5_MAX_OWNER_INFLIGHT];
+    uint32_t active_jobs;
     uint64_t total_submits;
     uint64_t total_retires;
-    struct vcn5_tracked_bo bos[GARNET_VCN5_MAX_TRACKED_BOS];
-    struct vcn5_inflight_slot jobs[GARNET_VCN5_MAX_INFLIGHT];
-    pthread_mutex_t lock;
-    bool lock_init;
+    uint64_t total_busy_retries;
 };
 
-static enum garnet_vcn5_status probe_on_transport(const struct garnet_vcn5_transport *xport,
-                                                  uint64_t *keep_conn_out,
-                                                  struct rdna4n_info *info_out,
-                                                  struct rdna4n_video_info *video_out,
-                                                  enum garnet_vcn5_fallback_reason *reason_out) {
-    if (reason_out) *reason_out = GARNET_VCN5_FALLBACK_NONE;
-    if (keep_conn_out) *keep_conn_out = 0ull;
+/* Coalescing VA free-list helpers (caller holds client->lock). */
+static uint64_t client_va_alloc_locked(struct garnet_vcn5_client *c, uint64_t size, uint64_t alignment) {
+    uint64_t best_idx = UINT64_MAX;
+    uint64_t best_waste = UINT64_MAX;
 
-    if (!garnet_vcn5_native_enabled()) {
-        if (reason_out) *reason_out = GARNET_VCN5_FALLBACK_ENV_DISABLED;
-        return GARNET_VCN5_ERR_DISABLED;
+    for (uint32_t i = 0; i < c->va_free_count; ++i) {
+        uint64_t r_base = c->va_free[i].base;
+        uint64_t r_end = r_base + c->va_free[i].size;
+        uint64_t aligned = align_up_u64(r_base, alignment);
+        if (aligned >= r_base && aligned <= r_end && (r_end - aligned) >= size) {
+            uint64_t waste = (r_end - aligned) - size;
+            if (waste < best_waste) {
+                best_waste = waste;
+                best_idx = i;
+                if (waste == 0ull) break;
+            }
+        }
     }
 
-    uint64_t conn = 0ull;
-    if (xport->open_session(xport->user_ctx, GARNET_VCN5_SERVICE_NAME, &conn) != 0 || conn == 0ull) {
-        if (reason_out) *reason_out = GARNET_VCN5_FALLBACK_OPEN_FAILED;
-        return GARNET_VCN5_ERR_OPEN;
+    if (best_idx != UINT64_MAX) {
+        uint32_t idx = (uint32_t)best_idx;
+        uint64_t r_base = c->va_free[idx].base;
+        uint64_t r_end = r_base + c->va_free[idx].size;
+        uint64_t aligned = align_up_u64(r_base, alignment);
+        uint64_t alloc_end = aligned + size;
+
+        /* Remove entry */
+        for (uint32_t j = idx + 1u; j < c->va_free_count; ++j)
+            c->va_free[j - 1u] = c->va_free[j];
+        c->va_free_count--;
+
+        /* Re-insert leading/trailing remainders */
+        if (aligned > r_base && c->va_free_count < GARNET_VCN5_MAX_VA_FREE) {
+            c->va_free[c->va_free_count].base = r_base;
+            c->va_free[c->va_free_count].size = aligned - r_base;
+            c->va_free_count++;
+        }
+        if (alloc_end < r_end && c->va_free_count < GARNET_VCN5_MAX_VA_FREE) {
+            c->va_free[c->va_free_count].base = alloc_end;
+            c->va_free[c->va_free_count].size = r_end - alloc_end;
+            c->va_free_count++;
+        }
+        return aligned;
     }
 
-    uint64_t hello_out[4] = { 0, 0, 0, 0 };
-    if (xport->hello(xport->user_ctx, conn, (uint64_t)GARNET_NATIVE_ABI_VERSION,
-                     (uint64_t)RDNA4N_HELLO_F_MINOR, hello_out) != 0 ||
+    /* Fall back to bump from va_cursor */
+    const uint64_t va = align_up_u64(c->va_cursor, alignment);
+    if (va < c->va_cursor || size > c->va_limit - va) return 0ull;
+    c->va_cursor = va + size;
+    return va;
+}
+
+static void client_va_free_locked(struct garnet_vcn5_client *c, uint64_t base, uint64_t size) {
+    if (!base || !size) return;
+    /* Reclaim tail directly into va_cursor when possible */
+    if (base + size == c->va_cursor) {
+        c->va_cursor = base;
+        /* Coalesce any free ranges that now touch va_cursor */
+        bool merged = true;
+        while (merged) {
+            merged = false;
+            for (uint32_t i = 0; i < c->va_free_count; ++i) {
+                if (c->va_free[i].base + c->va_free[i].size == c->va_cursor) {
+                    c->va_cursor = c->va_free[i].base;
+                    for (uint32_t j = i + 1u; j < c->va_free_count; ++j)
+                        c->va_free[j - 1u] = c->va_free[j];
+                    c->va_free_count--;
+                    merged = true;
+                    break;
+                }
+            }
+        }
+        return;
+    }
+
+    /* Insert sorted and coalesce adjacent ranges */
+    uint32_t pos = 0u;
+    while (pos < c->va_free_count && c->va_free[pos].base < base) ++pos;
+    if (pos > 0u && c->va_free[pos - 1u].base + c->va_free[pos - 1u].size == base) {
+        c->va_free[pos - 1u].size += size;
+        if (pos < c->va_free_count &&
+            c->va_free[pos - 1u].base + c->va_free[pos - 1u].size == c->va_free[pos].base) {
+            c->va_free[pos - 1u].size += c->va_free[pos].size;
+            for (uint32_t j = pos + 1u; j < c->va_free_count; ++j)
+                c->va_free[j - 1u] = c->va_free[j];
+            c->va_free_count--;
+        }
+        return;
+    }
+    if (pos < c->va_free_count && base + size == c->va_free[pos].base) {
+        c->va_free[pos].base = base;
+        c->va_free[pos].size += size;
+        return;
+    }
+    if (c->va_free_count < GARNET_VCN5_MAX_VA_FREE) {
+        for (uint32_t j = c->va_free_count; j > pos; --j)
+            c->va_free[j] = c->va_free[j - 1u];
+        c->va_free[pos].base = base;
+        c->va_free[pos].size = size;
+        c->va_free_count++;
+    }
+}
+
+static bool probe_connection(const struct garnet_vcn5_transport *t, uint64_t conn,
+                             struct rdna4n_info *info_out,
+                             struct rdna4n_video_info *video_out,
+                             enum garnet_vcn5_fallback_reason *reason_out) {
+    uint64_t hello_out[4] = {0};
+    if (t->hello(t->user_ctx, conn, (uint64_t)GARNET_NATIVE_ABI_VERSION,
+                 (uint64_t)RDNA4N_HELLO_F_MINOR, hello_out) != 0 ||
         (hello_out[0] & 0xFFFFull) != (uint64_t)GARNET_NATIVE_ABI_VERSION) {
-        xport->close_session(xport->user_ctx, conn);
         if (reason_out) *reason_out = GARNET_VCN5_FALLBACK_ABI_MISMATCH;
-        return GARNET_VCN5_ERR_ABI_MISMATCH;
+        return false;
     }
-
     struct rdna4n_info info;
     memset(&info, 0, sizeof(info));
-    if (xport->query_info(xport->user_ctx, conn, &info) != 0 ||
+    if (t->query_info(t->user_ctx, conn, &info) != 0 ||
         info.abi_version != GARNET_NATIVE_ABI_VERSION) {
-        xport->close_session(xport->user_ctx, conn);
         if (reason_out) *reason_out = GARNET_VCN5_FALLBACK_ABI_MISMATCH;
-        return GARNET_VCN5_ERR_ABI_MISMATCH;
+        return false;
     }
-
     const uint32_t bad_flags = RDNA4N_INFO_HUNG | RDNA4N_INFO_KILL_SWITCH | RDNA4N_INFO_VT_DENIED;
     const uint32_t req_flags = RDNA4N_CAP_VCN_UNIFIED | RDNA4N_CAP_VCN5_MULTI_SUBMIT;
     if ((info.flags & bad_flags) != 0u || (info.flags & req_flags) != req_flags) {
-        xport->close_session(xport->user_ctx, conn);
         if (reason_out) *reason_out = GARNET_VCN5_FALLBACK_NO_CAP_MULTI_SUBMIT;
-        return GARNET_VCN5_ERR_NO_CAP;
+        return false;
     }
-
     struct rdna4n_video_info video;
     memset(&video, 0, sizeof(video));
-    if (xport->query_video(xport->user_ctx, conn, &video) != 0 ||
+    if (t->query_video(t->user_ctx, conn, &video) != 0 ||
         video.vcn_num_instances == 0u ||
         (video.vcn_flags & RDNA4N_VIDEO_MULTI_SUBMIT) == 0u) {
-        xport->close_session(xport->user_ctx, conn);
         if (reason_out) *reason_out = GARNET_VCN5_FALLBACK_NO_CAP_MULTI_SUBMIT;
-        return GARNET_VCN5_ERR_NO_CAP;
+        return false;
     }
-
     if (info_out) *info_out = info;
     if (video_out) *video_out = video;
-    if (keep_conn_out) {
-        *keep_conn_out = conn;
-    } else {
-        xport->close_session(xport->user_ctx, conn);
-    }
-    return GARNET_VCN5_OK;
+    if (reason_out) *reason_out = GARNET_VCN5_FALLBACK_NONE;
+    return true;
 }
 
 bool garnet_vcn5_probe_available(const struct garnet_vcn5_transport *transport_opt,
                                  struct rdna4n_info *info_out,
                                  struct rdna4n_video_info *video_out,
                                  enum garnet_vcn5_fallback_reason *reason_out) {
-    struct garnet_vcn5_transport xport;
-    if (!resolve_transport(transport_opt, &xport)) {
-        if (reason_out) {
-            *reason_out = garnet_vcn5_native_enabled()
-                              ? GARNET_VCN5_FALLBACK_OPEN_FAILED
-                              : GARNET_VCN5_FALLBACK_ENV_DISABLED;
-        }
+    if (reason_out) *reason_out = GARNET_VCN5_FALLBACK_NONE;
+    if (!garnet_vcn5_native_enabled()) {
+        if (reason_out) *reason_out = GARNET_VCN5_FALLBACK_ENV_DISABLED;
         return false;
     }
-    return probe_on_transport(&xport, NULL, info_out, video_out, reason_out) == GARNET_VCN5_OK;
+    struct garnet_vcn5_transport t;
+    if (!resolve_transport(transport_opt, &t)) {
+        if (reason_out) *reason_out = GARNET_VCN5_FALLBACK_OPEN_FAILED;
+        return false;
+    }
+    uint64_t conn = 0ull;
+    if (t.open_session(t.user_ctx, GARNET_VCN5_SERVICE_NAME, &conn) != 0 || conn == 0ull) {
+        if (reason_out) *reason_out = GARNET_VCN5_FALLBACK_OPEN_FAILED;
+        return false;
+    }
+    const bool ok = probe_connection(&t, conn, info_out, video_out, reason_out);
+    t.close_session(t.user_ctx, conn);
+    return ok;
 }
 
 enum garnet_vcn5_status garnet_vcn5_client_open(const struct garnet_vcn5_transport *transport_opt,
@@ -1242,20 +1073,27 @@ enum garnet_vcn5_status garnet_vcn5_client_open(const struct garnet_vcn5_transpo
         return GARNET_VCN5_ERR_DISABLED;
     }
 
-    struct garnet_vcn5_transport xport;
-    if (!resolve_transport(transport_opt, &xport)) {
+    struct garnet_vcn5_transport t;
+    if (!resolve_transport(transport_opt, &t)) {
         if (out_reason) *out_reason = GARNET_VCN5_FALLBACK_OPEN_FAILED;
         return GARNET_VCN5_ERR_OPEN;
     }
 
     uint64_t conn = 0ull;
+    if (t.open_session(t.user_ctx, GARNET_VCN5_SERVICE_NAME, &conn) != 0 || conn == 0ull) {
+        if (out_reason) *out_reason = GARNET_VCN5_FALLBACK_OPEN_FAILED;
+        return GARNET_VCN5_ERR_OPEN;
+    }
+
     struct rdna4n_info info;
     struct rdna4n_video_info video;
     enum garnet_vcn5_fallback_reason reason = GARNET_VCN5_FALLBACK_NONE;
-    const enum garnet_vcn5_status pst = probe_on_transport(&xport, &conn, &info, &video, &reason);
-    if (pst != GARNET_VCN5_OK) {
+    if (!probe_connection(&t, conn, &info, &video, &reason)) {
+        t.close_session(t.user_ctx, conn);
         if (out_reason) *out_reason = reason;
-        return pst;
+        if (reason == GARNET_VCN5_FALLBACK_ABI_MISMATCH) return GARNET_VCN5_ERR_ABI_MISMATCH;
+        if (reason == GARNET_VCN5_FALLBACK_NO_CAP_MULTI_SUBMIT) return GARNET_VCN5_ERR_NO_CAP;
+        return GARNET_VCN5_ERR_OPEN;
     }
 
     struct rdna4n_ctx ctx_in;
@@ -1263,115 +1101,129 @@ enum garnet_vcn5_status garnet_vcn5_client_open(const struct garnet_vcn5_transpo
     memset(&ctx_in, 0, sizeof(ctx_in));
     memset(&ctx_out, 0, sizeof(ctx_out));
     ctx_in.op = RDNA4N_CTX_OP_ALLOC;
-    if (xport.ctx_op(xport.user_ctx, conn, &ctx_in, &ctx_out) != 0 || ctx_out.op == 0u) {
-        xport.close_session(xport.user_ctx, conn);
-        if (out_reason) *out_reason = GARNET_VCN5_FALLBACK_OPEN_FAILED;
+    if (t.ctx_op(t.user_ctx, conn, &ctx_in, &ctx_out) != 0) {
+        t.close_session(t.user_ctx, conn);
+        if (out_reason) *out_reason = GARNET_VCN5_FALLBACK_SESSION_INIT_ERROR;
         return GARNET_VCN5_ERR_OPEN;
     }
 
-    struct garnet_vcn5_client *c = (struct garnet_vcn5_client *)calloc(1u, sizeof(*c));
+    struct garnet_vcn5_client *c = (struct garnet_vcn5_client *)calloc(1, sizeof(*c));
     if (!c) {
-        memset(&ctx_in, 0, sizeof(ctx_in));
         ctx_in.op = RDNA4N_CTX_OP_FREE;
-        ctx_in.ctx_id = ctx_out.op;
-        (void)xport.ctx_op(xport.user_ctx, conn, &ctx_in, &ctx_out);
-        xport.close_session(xport.user_ctx, conn);
-        if (out_reason) *out_reason = GARNET_VCN5_FALLBACK_OPEN_FAILED;
-        return GARNET_VCN5_ERR_NO_MEMORY;
-    }
-    if (pthread_mutex_init(&c->lock, NULL) != 0) {
-        free(c);
-        memset(&ctx_in, 0, sizeof(ctx_in));
-        ctx_in.op = RDNA4N_CTX_OP_FREE;
-        ctx_in.ctx_id = ctx_out.op;
-        (void)xport.ctx_op(xport.user_ctx, conn, &ctx_in, &ctx_out);
-        xport.close_session(xport.user_ctx, conn);
-        if (out_reason) *out_reason = GARNET_VCN5_FALLBACK_OPEN_FAILED;
+        ctx_in.ctx_id = ctx_out.ctx_id;
+        (void)t.ctx_op(t.user_ctx, conn, &ctx_in, &ctx_out);
+        t.close_session(t.user_ctx, conn);
+        if (out_reason) *out_reason = GARNET_VCN5_FALLBACK_SESSION_INIT_ERROR;
         return GARNET_VCN5_ERR_NO_MEMORY;
     }
 
-    c->lock_init = true;
-    c->xport = xport;
+    pthread_mutex_init(&c->lock, NULL);
+    pthread_cond_init(&c->waiter_cv, NULL);
+    c->transport = t;
     c->conn = conn;
-    c->ctx_id = ctx_out.op;
-    c->has_ctx = true;
+    c->ctx_id = ctx_out.ctx_id;
     c->info = info;
     c->video = video;
-    const uint64_t va_start = (info.va_low_first >= 0x100000ull && info.va_low_first < GARNET_VCN_USER_VA_MAX)
-                                  ? align_up_u64(info.va_low_first, GARNET_VCN5_PAGE_ALIGN)
-                                  : 0x0000000100000000ull;
-    const uint64_t va_end = (info.va_low_last > va_start && info.va_low_last < GARNET_VCN_USER_VA_MAX)
-                                ? (info.va_low_last & ~(GARNET_VCN5_PAGE_ALIGN - 1ull))
-                                : (GARNET_VCN_USER_VA_MAX - GARNET_VCN5_PAGE_ALIGN);
-    c->va_cursor = va_start;
+    const uint64_t va_start =
+        (info.va_low_first >= 0x100000ull && info.va_low_first < GARNET_VCN_USER_VA_MAX)
+            ? align_up_u64(info.va_low_first, GARNET_VCN5_PAGE_ALIGN)
+            : 0x01000000ull;
+    const uint64_t va_end =
+        (info.va_low_last > va_start && info.va_low_last < GARNET_VCN_USER_VA_MAX)
+            ? (info.va_low_last & ~(GARNET_VCN5_PAGE_ALIGN - 1ull))
+            : GARNET_VCN_USER_VA_MAX;
+    c->va_base = va_start;
+    c->va_cursor = c->va_base;
     c->va_limit = va_end;
+    c->next_job_id = 1ull;
+
     *out_client = c;
     return GARNET_VCN5_OK;
 }
 
-static void release_tracked_bo_locked(struct garnet_vcn5_client *c, uint32_t idx) {
-    if (idx >= GARNET_VCN5_MAX_TRACKED_BOS || !c->bos[idx].active) return;
-    struct vcn5_tracked_bo *tb = &c->bos[idx];
-    if (tb->mapped_va && tb->gpu_va != 0ull) {
-        struct rdna4n_gem_va va;
-        memset(&va, 0, sizeof(va));
-        va.handle = tb->handle;
-        va.operation = RDNA4N_VA_OP_UNMAP;
-        va.va_address = tb->gpu_va;
-        va.map_size = tb->size;
-        (void)c->xport.gem_va(c->xport.user_ctx, c->conn, &va);
-        tb->mapped_va = false;
+static void free_tracked_bo_locked(struct garnet_vcn5_client *c, struct garnet_vcn5_bo *bo) {
+    if (!bo || !bo->active) return;
+    if (!bo->quarantined) {
+        if (bo->mapped_va && bo->gpu_va != 0ull) {
+            struct rdna4n_gem_va va_unmap;
+            memset(&va_unmap, 0, sizeof(va_unmap));
+            va_unmap.operation = RDNA4N_VA_OP_UNMAP;
+            va_unmap.handle = bo->handle;
+            va_unmap.va_address = bo->gpu_va;
+            va_unmap.map_size = bo->size;
+            (void)c->transport.gem_va(c->transport.user_ctx, c->conn, &va_unmap);
+            client_va_free_locked(c, bo->gpu_va, bo->size);
+            bo->mapped_va = false;
+        }
+        if (bo->mapped_cpu && bo->cpu_ptr != NULL) {
+            c->transport.bo_unmap(c->transport.user_ctx, c->conn, bo->handle, bo->cpu_ptr, bo->size);
+            bo->mapped_cpu = false;
+            bo->cpu_ptr = NULL;
+        }
+        if (bo->handle != 0u) {
+            (void)c->transport.bo_free(c->transport.user_ctx, c->conn, bo->handle);
+            bo->handle = 0u;
+        }
+        c->total_bo_frees++;
     }
-    if (tb->mapped_cpu && tb->cpu_ptr != NULL) {
-        c->xport.bo_unmap(c->xport.user_ctx, c->conn, tb->handle, tb->cpu_ptr, tb->size);
-        tb->mapped_cpu = false;
-        tb->cpu_ptr = NULL;
+    if (bo->tracker_index < GARNET_VCN5_MAX_TRACKED_BOS &&
+        c->tracked_bos[bo->tracker_index].active) {
+        memset(&c->tracked_bos[bo->tracker_index], 0, sizeof(c->tracked_bos[bo->tracker_index]));
+        if (c->active_bos > 0u) c->active_bos--;
     }
-    if (tb->handle != 0u) {
-        (void)c->xport.bo_free(c->xport.user_ctx, c->conn, tb->handle);
-        tb->handle = 0u;
+    memset(bo, 0, sizeof(*bo));
+}
+
+static void quarantine_tracked_bo_locked(struct garnet_vcn5_client *c, struct garnet_vcn5_bo *bo) {
+    if (!bo || !bo->active) return;
+    /* Intentionally skip GEM_VA(UNMAP) and BOFREE so a wedged/timed-out VCN DMA cannot hit an
+     * unmapped VA (MMHUB VM fault) or freed pages (DMA UAF). Kernel close_session() tears down
+     * the address space after engine reset/drain. */
+    if (!bo->quarantined) {
+        bo->quarantined = true;
+        c->quarantined_bos++;
     }
-    tb->active = false;
-    if (c->active_bos > 0u) c->active_bos--;
-    c->total_bo_frees++;
+    if (bo->tracker_index < GARNET_VCN5_MAX_TRACKED_BOS &&
+        c->tracked_bos[bo->tracker_index].active) {
+        c->tracked_bos[bo->tracker_index].quarantined = true;
+        c->tracked_bos[bo->tracker_index].active = false;
+        if (c->active_bos > 0u) c->active_bos--;
+    }
+    memset(bo, 0, sizeof(*bo));
 }
 
 void garnet_vcn5_client_close(struct garnet_vcn5_client *client) {
     if (!client) return;
-    if (client->lock_init) pthread_mutex_lock(&client->lock);
-
-    /* Clear any remaining tracked job slots and release EVERY tracked BO (zero-leak). */
-    for (uint32_t i = 0u; i < GARNET_VCN5_MAX_INFLIGHT; ++i) {
-        client->jobs[i].active = false;
+    pthread_mutex_lock(&client->lock);
+    client->closing = true;
+    while (client->active_waiters > 0u)
+        pthread_cond_wait(&client->waiter_cv, &client->lock);
+    for (uint32_t i = 0; i < GARNET_VCN5_MAX_TRACKED_BOS; ++i) {
+        if (client->tracked_bos[i].active) {
+            struct garnet_vcn5_bo copy = client->tracked_bos[i];
+            if (client->active_jobs > 0u && client->poisoned)
+                quarantine_tracked_bo_locked(client, &copy);
+            else
+                free_tracked_bo_locked(client, &copy);
+        }
     }
-    client->active_jobs = 0u;
-
-    for (uint32_t i = 0u; i < GARNET_VCN5_MAX_TRACKED_BOS; ++i) {
-        if (client->bos[i].active) release_tracked_bo_locked(client, i);
-    }
-
-    if (client->has_ctx && client->conn != 0ull) {
+    if (client->ctx_id != 0u) {
         struct rdna4n_ctx ctx_in;
         struct rdna4n_ctx ctx_out;
         memset(&ctx_in, 0, sizeof(ctx_in));
         memset(&ctx_out, 0, sizeof(ctx_out));
         ctx_in.op = RDNA4N_CTX_OP_FREE;
         ctx_in.ctx_id = client->ctx_id;
-        (void)client->xport.ctx_op(client->xport.user_ctx, client->conn, &ctx_in, &ctx_out);
-        client->has_ctx = false;
+        (void)client->transport.ctx_op(client->transport.user_ctx, client->conn, &ctx_in, &ctx_out);
         client->ctx_id = 0u;
     }
-
     if (client->conn != 0ull) {
-        client->xport.close_session(client->xport.user_ctx, client->conn);
+        client->transport.close_session(client->transport.user_ctx, client->conn);
         client->conn = 0ull;
     }
-
-    if (client->lock_init) {
-        pthread_mutex_unlock(&client->lock);
-        pthread_mutex_destroy(&client->lock);
-        client->lock_init = false;
-    }
+    pthread_mutex_unlock(&client->lock);
+    pthread_cond_destroy(&client->waiter_cv);
+    pthread_mutex_destroy(&client->lock);
     free(client);
 }
 
@@ -1383,21 +1235,20 @@ enum garnet_vcn5_status garnet_vcn5_bo_alloc(struct garnet_vcn5_client *client,
     if (!client || !out_bo || size == 0ull) return GARNET_VCN5_ERR_INVALID_ARG;
     memset(out_bo, 0, sizeof(*out_bo));
 
-    const uint64_t eff_align = (alignment >= GARNET_VCN5_PAGE_ALIGN && (alignment & (alignment - 1ull)) == 0ull)
-                                   ? alignment
-                                   : GARNET_VCN5_PAGE_ALIGN;
+    const uint64_t eff_align = (alignment < GARNET_VCN5_PAGE_ALIGN)
+                                   ? GARNET_VCN5_PAGE_ALIGN
+                                   : align_up_u64(alignment, GARNET_VCN5_PAGE_ALIGN);
     const uint64_t aligned_sz = align_up_u64(size, GARNET_VCN5_PAGE_ALIGN);
-    if (aligned_sz < size) return GARNET_VCN5_ERR_INVALID_ARG;
 
     pthread_mutex_lock(&client->lock);
-    if (client->poisoned || client->conn == 0ull) {
+    if (client->poisoned) {
         pthread_mutex_unlock(&client->lock);
         return GARNET_VCN5_ERR_POISONED;
     }
 
     uint32_t slot = GARNET_VCN5_MAX_TRACKED_BOS;
-    for (uint32_t i = 0u; i < GARNET_VCN5_MAX_TRACKED_BOS; ++i) {
-        if (!client->bos[i].active) {
+    for (uint32_t i = 0; i < GARNET_VCN5_MAX_TRACKED_BOS; ++i) {
+        if (!client->tracked_bos[i].active) {
             slot = i;
             break;
         }
@@ -1407,77 +1258,73 @@ enum garnet_vcn5_status garnet_vcn5_bo_alloc(struct garnet_vcn5_client *client,
         return GARNET_VCN5_ERR_NO_MEMORY;
     }
 
-    const uint64_t va_start = align_up_u64(client->va_cursor, eff_align);
-    if (va_start < client->va_cursor || va_start >= client->va_limit ||
-        aligned_sz > client->va_limit - va_start) {
+    const uint64_t va = client_va_alloc_locked(client, aligned_sz, eff_align);
+    if (va == 0ull) {
         pthread_mutex_unlock(&client->lock);
         return GARNET_VCN5_ERR_VA_MAP;
     }
 
-    struct rdna4n_gem_create_in cin;
-    memset(&cin, 0, sizeof(cin));
-    cin.bo_size = aligned_sz;
-    cin.alignment = eff_align;
-    cin.domains = domains ? domains : (RDNA4N_GEM_DOMAIN_GTT | RDNA4N_GEM_DOMAIN_VRAM);
-    cin.domain_flags = domain_flags;
-
-    uint64_t cout[4] = { 0, 0, 0, 0 };
-    if (client->xport.bo_create(client->xport.user_ctx, client->conn, &cin, cout) != 0 ||
-        cout[0] == 0ull || cout[0] >= RDNA4N_MAX_BOS) {
+    struct rdna4n_gem_create_in create_in;
+    memset(&create_in, 0, sizeof(create_in));
+    create_in.bo_size = aligned_sz;
+    create_in.alignment = eff_align;
+    create_in.domains = domains ? domains : RDNA4N_GEM_DOMAIN_GTT;
+    create_in.domain_flags = domain_flags;
+    uint64_t out4[4] = {0};
+    if (client->transport.bo_create(client->transport.user_ctx, client->conn,
+                                    &create_in, out4) != 0 ||
+        out4[0] == 0ull) {
+        client_va_free_locked(client, va, aligned_sz);
         pthread_mutex_unlock(&client->lock);
         return GARNET_VCN5_ERR_BO_ALLOC;
     }
 
-    const uint32_t handle = (uint32_t)cout[0];
-    const uint64_t actual_sz = (cout[1] >= aligned_sz) ? cout[1] : aligned_sz;
+    struct garnet_vcn5_bo bo;
+    memset(&bo, 0, sizeof(bo));
+    bo.handle = (uint32_t)out4[0];
+    bo.domain = (uint32_t)out4[1];
+    bo.placement = (uint32_t)out4[2];
+    bo.size = aligned_sz;
+    bo.gpu_va = va;
+    bo.tracker_index = slot;
+    bo.active = true;
 
-    void *cpu_ptr = NULL;
-    if (client->xport.bo_map(client->xport.user_ctx, client->conn, handle, actual_sz, &cpu_ptr) != 0 ||
-        !cpu_ptr) {
-        (void)client->xport.bo_free(client->xport.user_ctx, client->conn, handle);
-        pthread_mutex_unlock(&client->lock);
-        return GARNET_VCN5_ERR_BO_ALLOC;
-    }
-
-    struct rdna4n_gem_va va;
-    memset(&va, 0, sizeof(va));
-    va.handle = handle;
-    va.operation = RDNA4N_VA_OP_MAP;
-    va.flags = vm_flags ? vm_flags : (RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE);
-    va.va_address = va_start;
-    va.offset_in_bo = 0ull;
-    va.map_size = actual_sz;
-    if (client->xport.gem_va(client->xport.user_ctx, client->conn, &va) != 0) {
-        client->xport.bo_unmap(client->xport.user_ctx, client->conn, handle, cpu_ptr, actual_sz);
-        (void)client->xport.bo_free(client->xport.user_ctx, client->conn, handle);
+    struct rdna4n_gem_va va_map;
+    memset(&va_map, 0, sizeof(va_map));
+    va_map.operation = RDNA4N_VA_OP_MAP;
+    va_map.handle = bo.handle;
+    va_map.flags = vm_flags ? vm_flags : (RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE);
+    va_map.va_address = bo.gpu_va;
+    va_map.offset_in_bo = 0ull;
+    va_map.map_size = bo.size;
+    if (client->transport.gem_va(client->transport.user_ctx, client->conn, &va_map) != 0) {
+        (void)client->transport.bo_free(client->transport.user_ctx, client->conn, bo.handle);
+        client_va_free_locked(client, va, aligned_sz);
         pthread_mutex_unlock(&client->lock);
         return GARNET_VCN5_ERR_VA_MAP;
     }
+    bo.mapped_va = true;
 
-    client->va_cursor = align_up_u64(va_start + actual_sz, GARNET_VCN5_PAGE_ALIGN);
-    client->bos[slot] = (struct vcn5_tracked_bo){
-        .active = true,
-        .handle = handle,
-        .size = actual_sz,
-        .gpu_va = va_start,
-        .cpu_ptr = cpu_ptr,
-        .mapped_va = true,
-        .mapped_cpu = true,
-    };
+    if ((domain_flags & RDNA4N_GEM_CPU_ACCESS_REQUIRED) != 0ull) {
+        void *ptr = NULL;
+        if (client->transport.bo_map(client->transport.user_ctx, client->conn,
+                                     bo.handle, bo.size, &ptr) != 0 ||
+            ptr == NULL) {
+            va_map.operation = RDNA4N_VA_OP_UNMAP;
+            (void)client->transport.gem_va(client->transport.user_ctx, client->conn, &va_map);
+            (void)client->transport.bo_free(client->transport.user_ctx, client->conn, bo.handle);
+            client_va_free_locked(client, va, aligned_sz);
+            pthread_mutex_unlock(&client->lock);
+            return GARNET_VCN5_ERR_BO_ALLOC;
+        }
+        bo.cpu_ptr = ptr;
+        bo.mapped_cpu = true;
+    }
+
+    client->tracked_bos[slot] = bo;
     client->active_bos++;
     client->total_bo_allocs++;
-
-    out_bo->handle = handle;
-    out_bo->domain = (uint32_t)cout[2];
-    out_bo->placement = (uint32_t)cout[3];
-    out_bo->tracker_index = slot;
-    out_bo->size = actual_sz;
-    out_bo->gpu_va = va_start;
-    out_bo->cpu_ptr = cpu_ptr;
-    out_bo->mapped_va = true;
-    out_bo->mapped_cpu = true;
-    out_bo->active = true;
-
+    *out_bo = bo;
     pthread_mutex_unlock(&client->lock);
     return GARNET_VCN5_OK;
 }
@@ -1485,24 +1332,30 @@ enum garnet_vcn5_status garnet_vcn5_bo_alloc(struct garnet_vcn5_client *client,
 void garnet_vcn5_bo_free(struct garnet_vcn5_client *client, struct garnet_vcn5_bo *bo) {
     if (!client || !bo || !bo->active) return;
     pthread_mutex_lock(&client->lock);
-    if (bo->tracker_index < GARNET_VCN5_MAX_TRACKED_BOS &&
-        client->bos[bo->tracker_index].active &&
-        client->bos[bo->tracker_index].handle == bo->handle) {
-        release_tracked_bo_locked(client, bo->tracker_index);
-    }
+    free_tracked_bo_locked(client, bo);
     pthread_mutex_unlock(&client->lock);
-    memset(bo, 0, sizeof(*bo));
 }
 
-static void poll_retire_one_locked(struct garnet_vcn5_client *c, uint32_t idx) {
-    struct vcn5_inflight_slot *s = &c->jobs[idx];
-    if (!s->active) return;
-    uint64_t out3[3] = { 1ull, 0ull, 0ull };
-    if (c->xport.wait_seq(c->xport.user_ctx, c->conn, s->kernel_seq, 0ull, 0ull, out3) == 0 &&
-        out3[0] == 0ull) {
-        s->active = false;
-        if (c->active_jobs > 0u) c->active_jobs--;
-        c->total_retires++;
+void garnet_vcn5_bo_quarantine(struct garnet_vcn5_client *client, struct garnet_vcn5_bo *bo) {
+    if (!client || !bo || !bo->active) return;
+    pthread_mutex_lock(&client->lock);
+    quarantine_tracked_bo_locked(client, bo);
+    pthread_mutex_unlock(&client->lock);
+}
+
+static void reap_completed_jobs_locked(struct garnet_vcn5_client *client) {
+    for (uint32_t i = 0; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; ++i) {
+        if (!client->jobs[i].active) continue;
+        uint64_t out3[3] = {1ull, 0ull, 0ull};
+        const int32_t rc = client->transport.wait_seq(client->transport.user_ctx, client->conn,
+                                                      client->jobs[i].seq, 0ull, 0ull, out3);
+        if (rc == 0 && out3[0] == 0ull) {
+            client->jobs[i].active = false;
+            client->jobs[i].job_id = 0ull;
+            client->jobs[i].seq = 0ull;
+            if (client->active_jobs > 0u) client->active_jobs--;
+            client->total_retires++;
+        }
     }
 }
 
@@ -1510,40 +1363,35 @@ enum garnet_vcn5_status garnet_vcn5_client_submit_ib(struct garnet_vcn5_client *
                                                      const struct garnet_vcn5_bo *ib_bo,
                                                      uint32_t ib_dwords,
                                                      uint64_t *out_job_id) {
-    if (out_job_id) *out_job_id = 0ull;
-    if (!client || !ib_bo || !ib_bo->active || !ib_bo->cpu_ptr || !out_job_id) {
+    if (!client || !ib_bo || !ib_bo->active || !ib_bo->mapped_va || ib_dwords == 0u || !out_job_id) {
         return GARNET_VCN5_ERR_INVALID_ARG;
     }
-    const uint64_t ib_bytes = (uint64_t)ib_dwords * 4ull;
-    if (!garnet_vcn_validate_user_ib(ib_bo->gpu_va, ib_dwords) ||
-        ib_bytes > ib_bo->size ||
-        !garnet_vcn_validate_rb_cmd_buf((const volatile uint32_t *)ib_bo->cpu_ptr, ib_dwords)) {
+    *out_job_id = 0ull;
+    if ((uint64_t)ib_dwords * 4ull > ib_bo->size) return GARNET_VCN5_ERR_INVALID_IB;
+    if (ib_bo->cpu_ptr != NULL &&
+        !garnet_vcn5_validate_ib((const uint32_t *)ib_bo->cpu_ptr, ib_dwords,
+                                 (1u << 1) | (1u << 2) | (1u << 3))) {
         return GARNET_VCN5_ERR_INVALID_IB;
     }
 
     pthread_mutex_lock(&client->lock);
-    if (client->poisoned || client->conn == 0ull) {
+    if (client->poisoned) {
         pthread_mutex_unlock(&client->lock);
         return GARNET_VCN5_ERR_POISONED;
     }
 
-    uint32_t free_idx = GARNET_VCN5_MAX_INFLIGHT;
-    for (uint32_t i = 0u; i < GARNET_VCN5_MAX_INFLIGHT; ++i) {
+    if (client->active_jobs >= GARNET_VCN5_MAX_OWNER_INFLIGHT) {
+        reap_completed_jobs_locked(client);
+    }
+
+    uint32_t free_slot = GARNET_VCN5_MAX_OWNER_INFLIGHT;
+    for (uint32_t i = 0; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; ++i) {
         if (!client->jobs[i].active) {
-            free_idx = i;
+            free_slot = i;
             break;
         }
     }
-    if (free_idx == GARNET_VCN5_MAX_INFLIGHT) {
-        /* Try non-blocking poll to reclaim any already-retired slot. */
-        for (uint32_t i = 0u; i < GARNET_VCN5_MAX_INFLIGHT; ++i) {
-            poll_retire_one_locked(client, i);
-            if (!client->jobs[i].active && free_idx == GARNET_VCN5_MAX_INFLIGHT) {
-                free_idx = i;
-            }
-        }
-    }
-    if (free_idx == GARNET_VCN5_MAX_INFLIGHT) {
+    if (free_slot == GARNET_VCN5_MAX_OWNER_INFLIGHT) {
         pthread_mutex_unlock(&client->lock);
         return GARNET_VCN5_ERR_BUSY;
     }
@@ -1551,37 +1399,46 @@ enum garnet_vcn5_status garnet_vcn5_client_submit_ib(struct garnet_vcn5_client *
     struct {
         struct rdna4n_cs_in hdr;
         struct rdna4n_cs_ib ib;
-    } wire;
-    memset(&wire, 0, sizeof(wire));
-    wire.hdr.abi = GARNET_NATIVE_ABI_VERSION;
-    wire.hdr.ctx_id = client->ctx_id;
-    wire.hdr.num_ibs = 1u;
-    wire.hdr.flags = 0u; /* VCN unified rejects RDNA4N_CS_HAS_FENCE */
-    wire.ib.va_start = ib_bo->gpu_va;
-    wire.ib.ib_bytes = (uint32_t)ib_bytes;
-    wire.ib.ip_type = RDNA4N_HW_IP_VCN_UNIFIED;
-    wire.ib.ip_instance = 0u;
-    wire.ib.ring = 0u;
+    } cs;
+    memset(&cs, 0, sizeof(cs));
+    cs.hdr.abi = GARNET_NATIVE_ABI_VERSION;
+    cs.hdr.ctx_id = client->ctx_id;
+    cs.hdr.num_ibs = 1u;
+    cs.hdr.flags = 0u; /* VCN unified rejects RDNA4N_CS_HAS_FENCE */
+    cs.ib.va_start = ib_bo->gpu_va;
+    cs.ib.ib_bytes = ib_dwords * 4u;
+    cs.ib.ip_type = RDNA4N_HW_IP_VCN_UNIFIED;
+    cs.ib.ip_instance = 0u;
+    cs.ib.ring = 0u;
 
-    uint64_t kseq = 0ull;
-    const int32_t rc = client->xport.submit(client->xport.user_ctx, client->conn,
-                                            &wire, (uint32_t)sizeof(wire), &kseq);
-    if (rc != 0 || kseq == 0ull) {
+    uint64_t seq = 0ull;
+    int32_t rc = client->transport.submit(client->transport.user_ctx, client->conn,
+                                          &cs, (uint32_t)sizeof(cs), &seq);
+    if (rc != 0 && is_busy_rc(rc)) {
+        /* Transient kernel queue backpressure (kIOReturnBusy): NEVER poison client! */
+        client->total_busy_retries++;
+        reap_completed_jobs_locked(client);
+        rc = client->transport.submit(client->transport.user_ctx, client->conn,
+                                      &cs, (uint32_t)sizeof(cs), &seq);
+        if (rc != 0 && is_busy_rc(rc)) {
+            pthread_mutex_unlock(&client->lock);
+            return GARNET_VCN5_ERR_BUSY;
+        }
+    }
+    if (rc != 0 || seq == 0ull) {
         client->poisoned = true;
         client->fallback_reason = GARNET_VCN5_FALLBACK_SUBMIT_ERROR;
         pthread_mutex_unlock(&client->lock);
         return GARNET_VCN5_ERR_SUBMIT;
     }
 
-    const uint64_t jid = ++client->next_job_id;
-    client->jobs[free_idx] = (struct vcn5_inflight_slot){
-        .active = true,
-        .job_id = jid,
-        .kernel_seq = kseq,
-    };
+    const uint64_t job_id = client->next_job_id++;
+    client->jobs[free_slot].active = true;
+    client->jobs[free_slot].job_id = job_id;
+    client->jobs[free_slot].seq = seq;
     client->active_jobs++;
     client->total_submits++;
-    *out_job_id = jid;
+    *out_job_id = job_id;
     pthread_mutex_unlock(&client->lock);
     return GARNET_VCN5_OK;
 }
@@ -1594,34 +1451,47 @@ enum garnet_vcn5_status garnet_vcn5_client_wait_job(struct garnet_vcn5_client *c
     if (!client || job_id == 0ull) return GARNET_VCN5_ERR_INVALID_ARG;
 
     pthread_mutex_lock(&client->lock);
-    if (client->conn == 0ull) {
-        pthread_mutex_unlock(&client->lock);
-        return GARNET_VCN5_ERR_POISONED;
-    }
-
-    uint32_t found = GARNET_VCN5_MAX_INFLIGHT;
-    for (uint32_t i = 0u; i < GARNET_VCN5_MAX_INFLIGHT; ++i) {
+    uint32_t idx = GARNET_VCN5_MAX_OWNER_INFLIGHT;
+    for (uint32_t i = 0; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; ++i) {
         if (client->jobs[i].active && client->jobs[i].job_id == job_id) {
-            found = i;
+            idx = i;
             break;
         }
     }
-    if (found == GARNET_VCN5_MAX_INFLIGHT) {
-        /* Already retired (including OOO retirement) if job_id <= next_job_id. */
-        const bool already_done = (job_id <= client->next_job_id);
-        if (out_done) *out_done = already_done;
+    if (idx == GARNET_VCN5_MAX_OWNER_INFLIGHT) {
+        const bool already_retired = (job_id < client->next_job_id);
         pthread_mutex_unlock(&client->lock);
-        return already_done ? GARNET_VCN5_OK : GARNET_VCN5_ERR_INVALID_ARG;
+        if (out_done) *out_done = already_retired;
+        return already_retired ? GARNET_VCN5_OK : GARNET_VCN5_ERR_INVALID_ARG;
     }
 
-    const uint64_t kseq = client->jobs[found].kernel_seq;
-    const uint64_t capped_timeout = (timeout_ns > RDNA4N_WAIT_CAP_NS) ? RDNA4N_WAIT_CAP_NS : timeout_ns;
-    uint64_t out3[3] = { 1ull, 0ull, 0ull };
-    const int32_t rc = client->xport.wait_seq(client->xport.user_ctx, client->conn,
-                                              kseq, capped_timeout, 0ull, out3);
+    const uint64_t seq = client->jobs[idx].seq;
+    const uint64_t conn = client->conn;
+    const struct garnet_vcn5_transport transport = client->transport;
+    const uint64_t eff_timeout = (timeout_ns > RDNA4N_WAIT_CAP_NS) ? RDNA4N_WAIT_CAP_NS : timeout_ns;
+
+    /* Unlock mutex across blocking wait_seq so concurrent submits are never stalled. */
+    client->active_waiters++;
+    pthread_mutex_unlock(&client->lock);
+
+    uint64_t out3[3] = {1ull, 0ull, 0ull};
+    const int32_t rc = transport.wait_seq(transport.user_ctx, conn, seq, eff_timeout, 0ull, out3);
+
+    pthread_mutex_lock(&client->lock);
+    if (client->active_waiters > 0u) client->active_waiters--;
+    if (client->active_waiters == 0u && client->closing)
+        pthread_cond_broadcast(&client->waiter_cv);
+
+    /* Re-locate slot in case another thread retired it while unlocked */
+    idx = GARNET_VCN5_MAX_OWNER_INFLIGHT;
+    for (uint32_t i = 0; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; ++i) {
+        if (client->jobs[i].active && client->jobs[i].job_id == job_id) {
+            idx = i;
+            break;
+        }
+    }
+
     if (rc != 0) {
-        client->jobs[found].active = false;
-        if (client->active_jobs > 0u) client->active_jobs--;
         client->poisoned = true;
         client->fallback_reason = GARNET_VCN5_FALLBACK_WAIT_ERROR;
         pthread_mutex_unlock(&client->lock);
@@ -1629,49 +1499,51 @@ enum garnet_vcn5_status garnet_vcn5_client_wait_job(struct garnet_vcn5_client *c
     }
 
     if (out3[0] == 0ull) {
-        /* Completed! Retire ONLY this slot (supports out-of-order retirement). */
-        client->jobs[found].active = false;
-        if (client->active_jobs > 0u) client->active_jobs--;
-        client->total_retires++;
+        if (idx < GARNET_VCN5_MAX_OWNER_INFLIGHT) {
+            client->jobs[idx].active = false;
+            client->jobs[idx].job_id = 0ull;
+            client->jobs[idx].seq = 0ull;
+            if (client->active_jobs > 0u) client->active_jobs--;
+            client->total_retires++;
+        }
         if (out_done) *out_done = true;
         pthread_mutex_unlock(&client->lock);
         return GARNET_VCN5_OK;
     }
 
-    /* Still busy: non-blocking poll returns OK with done=false; blocking wait returns TIMEOUT. */
-    if (timeout_ns == 0ull) {
-        if (out_done) *out_done = false;
+    if (eff_timeout > 0ull) {
+        client->poisoned = true;
+        client->fallback_reason = GARNET_VCN5_FALLBACK_TIMEOUT;
         pthread_mutex_unlock(&client->lock);
-        return GARNET_VCN5_OK;
+        return GARNET_VCN5_ERR_TIMEOUT;
     }
 
-    client->poisoned = true;
-    client->fallback_reason = GARNET_VCN5_FALLBACK_TIMEOUT;
+    if (out_done) *out_done = false;
     pthread_mutex_unlock(&client->lock);
-    return GARNET_VCN5_ERR_TIMEOUT;
+    return GARNET_VCN5_OK;
 }
 
 enum garnet_vcn5_status garnet_vcn5_client_flush(struct garnet_vcn5_client *client,
                                                  uint64_t timeout_ns) {
     if (!client) return GARNET_VCN5_ERR_INVALID_ARG;
     const uint64_t eff_timeout = timeout_ns ? timeout_ns : GARNET_VCN5_DEFAULT_TIMEOUT_NS;
+
     for (;;) {
-        uint64_t next_id = 0ull;
+        uint64_t job_id = 0ull;
         pthread_mutex_lock(&client->lock);
-        for (uint32_t i = 0u; i < GARNET_VCN5_MAX_INFLIGHT; ++i) {
+        for (uint32_t i = 0; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; ++i) {
             if (client->jobs[i].active) {
-                if (next_id == 0ull || client->jobs[i].job_id < next_id) {
-                    next_id = client->jobs[i].job_id;
-                }
+                job_id = client->jobs[i].job_id;
+                break;
             }
         }
         pthread_mutex_unlock(&client->lock);
-        if (next_id == 0ull) return GARNET_VCN5_OK;
+        if (job_id == 0ull) return GARNET_VCN5_OK;
+
         bool done = false;
-        const enum garnet_vcn5_status st = garnet_vcn5_client_wait_job(client, next_id, eff_timeout, &done);
-        if (st != GARNET_VCN5_OK || !done) {
-            return (st != GARNET_VCN5_OK) ? st : GARNET_VCN5_ERR_TIMEOUT;
-        }
+        const enum garnet_vcn5_status st =
+            garnet_vcn5_client_wait_job(client, job_id, eff_timeout, &done);
+        if (st != GARNET_VCN5_OK) return st;
     }
 }
 
@@ -1680,9 +1552,9 @@ void garnet_vcn5_client_get_stats(const struct garnet_vcn5_client *client,
     if (!out_stats) return;
     memset(out_stats, 0, sizeof(*out_stats));
     if (!client) return;
-    struct garnet_vcn5_client *mc = (struct garnet_vcn5_client *)client;
-    pthread_mutex_lock(&mc->lock);
+    pthread_mutex_lock((pthread_mutex_t *)&client->lock);
     out_stats->active_bos = client->active_bos;
+    out_stats->quarantined_bos = client->quarantined_bos;
     out_stats->active_jobs = client->active_jobs;
     out_stats->vcn_instances = client->video.vcn_num_instances;
     out_stats->vcn_flags = client->video.vcn_flags;
@@ -1690,8 +1562,9 @@ void garnet_vcn5_client_get_stats(const struct garnet_vcn5_client *client,
     out_stats->total_bo_frees = client->total_bo_frees;
     out_stats->total_submits = client->total_submits;
     out_stats->total_retires = client->total_retires;
+    out_stats->total_busy_retries = client->total_busy_retries;
     out_stats->fallback_reason = client->fallback_reason;
-    pthread_mutex_unlock(&mc->lock);
+    pthread_mutex_unlock((pthread_mutex_t *)&client->lock);
 }
 
 const struct rdna4n_info *garnet_vcn5_client_info(const struct garnet_vcn5_client *client) {
@@ -1702,55 +1575,226 @@ const struct rdna4n_video_info *garnet_vcn5_client_video_info(const struct garne
     return client ? &client->video : NULL;
 }
 
-/* ---- High-Level Multi-Concurrent Decode/Encode Session ---- */
+/* ---- High-Level Multi-Concurrent VCN 5.0 Session (Real Codecs, Pooled BOs, Quarantine) ---- */
 
-struct vcn5_session_slot {
-    bool active;
+struct garnet_vcn5_session_slot {
+    bool in_use;
     bool is_encode;
-    uint64_t fence_id;
+    bool is_idr;
+    bool prepend_param_sets;
+    uint64_t fence;
     uint64_t job_id;
+    /* Persistent pooled BOs (reused across frames; freed on session_close or quarantined on timeout) */
     struct garnet_vcn5_bo ib_bo;
-    struct garnet_vcn5_bo msg_bo;      /* decode DEC_MSG */
-    struct garnet_vcn5_bo table_bo;    /* decode scaling/prob table */
-    struct garnet_vcn5_bo payload_bo;  /* decode bitstream OR encode input planes */
-    struct garnet_vcn5_bo output_bo;   /* decode target surface OR encode bitstream */
-    struct garnet_vcn5_bo feedback_bo; /* encode feedback */
-    void *caller_out_buf;
-    size_t caller_out_cap;
-    size_t copy_bytes;
+    struct garnet_vcn5_bo msg_bo;
+    struct garnet_vcn5_bo table_bo;
+    struct garnet_vcn5_bo bs_bo;
+    struct garnet_vcn5_bo target_bo;
+    struct garnet_vcn5_bo fb_bo;
+    /* Per-job completion destination */
+    void *output_buf;
+    size_t output_buf_bytes;
+    garnet_vcn5_copy_output_fn copy_output_cb;
+    garnet_vcn5_release_output_fn release_output_cb;
+    void *copy_output_ctx;
+    uint32_t out_width;
+    uint32_t out_height;
+    uint32_t out_y_pitch;
+    uint32_t out_uv_pitch;
+    uint32_t out_chroma_offset;
+    uint32_t out_bit_depth;
+    uint8_t *out_bitstream;
+    size_t out_bitstream_capacity;
+    uint32_t enc_bs_size;
+    /* Pre-serialized Annex-B SPS/PPS(/VPS) header for IDR frames when prepend_param_sets=true */
+    uint8_t param_hdr[512];
+    size_t param_hdr_bytes;
+};
+
+struct garnet_vcn5_retired_entry {
+    bool valid;
+    uint64_t fence;
+    enum garnet_vcn5_status status;
+    size_t encoded_bytes;
 };
 
 struct garnet_vcn5_session {
+    pthread_mutex_t lock;
+    pthread_cond_t waiter_cv;
+    uint32_t active_waiters;
+    bool closing;
     struct garnet_vcn5_client *client;
     struct garnet_vcn5_profile_desc profile;
     uint32_t session_handle;
     uint32_t task_counter;
-    uint32_t dpb_luma_pitch;
-    uint32_t dpb_slot_stride;
-    uint32_t dpb_chroma_off;
-    uint32_t dpb_meta_off;
-    uint32_t next_recon_idx;
-    bool has_prior_enc_key;
-    uint32_t last_enc_recon_idx;
-    bool session_created_on_hw;
-    struct garnet_vcn5_bo ctx_bo;      /* session_ctx (128 KiB) + codec_ctx (decode) */
-    struct garnet_vcn5_bo dpb_bo;      /* shared DPB backing for decode/encode */
-    struct garnet_vcn5_bo ctrl_ib_bo;  /* session create/destroy IB */
-    struct garnet_vcn5_bo ctrl_msg_bo; /* decode session create/destroy MSG */
-    struct vcn5_session_slot slots[GARNET_VCN5_MAX_INFLIGHT];
-    uint64_t next_fence_id;
-    pthread_mutex_t lock;
-    bool lock_init;
+    uint32_t enc_frame_num;
+    int32_t enc_poc;
+    uint16_t enc_idr_id;
+    uint32_t enc_recon_idx;
+    bool enc_has_ref;
+    uint32_t enc_last_ref_idx;
+    uint32_t codec_ctx_bytes;
+    uint32_t dpb_slot_count;
+    uint32_t enc_dpb_pitch;
+    uint64_t enc_dpb_luma_bytes;
+    uint64_t enc_dpb_chroma_bytes;
+    uint64_t enc_dpb_meta_bytes;
+    struct garnet_vcn5_bo session_ctx_bo;
+    struct garnet_vcn5_bo session_ib_bo;
+    struct garnet_vcn5_bo session_msg_bo;
+    struct garnet_vcn5_bo dpb_slot_bos[17];
+    struct garnet_vcn5_bo enc_recon_bos[2];
+    struct garnet_vcn5_session_slot slots[GARNET_VCN5_MAX_OWNER_INFLIGHT];
+    struct garnet_vcn5_retired_entry retired[GARNET_VCN5_RETIRED_CACHE_LEN];
+    uint32_t retired_head;
+    uint64_t next_fence;
+    bool session_initialized;
+    bool poisoned;
+    bool wedged;
+    enum garnet_vcn5_fallback_reason fallback_reason;
 };
 
-static void free_session_slot_bos(struct garnet_vcn5_client *client, struct vcn5_session_slot *s) {
-    garnet_vcn5_bo_free(client, &s->ib_bo);
-    garnet_vcn5_bo_free(client, &s->msg_bo);
-    garnet_vcn5_bo_free(client, &s->table_bo);
-    garnet_vcn5_bo_free(client, &s->payload_bo);
-    garnet_vcn5_bo_free(client, &s->output_bo);
-    garnet_vcn5_bo_free(client, &s->feedback_bo);
-    memset(s, 0, sizeof(*s));
+static enum garnet_vcn5_status ensure_pooled_bo(struct garnet_vcn5_client *c,
+                                                struct garnet_vcn5_bo *bo,
+                                                uint64_t min_size,
+                                                uint64_t align) {
+    if (bo->active && bo->size >= min_size) return GARNET_VCN5_OK;
+    if (bo->active) garnet_vcn5_bo_free(c, bo);
+    return garnet_vcn5_bo_alloc(c, min_size, align, RDNA4N_GEM_DOMAIN_GTT,
+                                RDNA4N_GEM_CPU_ACCESS_REQUIRED,
+                                RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE, bo);
+}
+
+static void release_slot_callbacks(struct garnet_vcn5_session_slot *s) {
+    if (s->release_output_cb) {
+        garnet_vcn5_release_output_fn rel = s->release_output_cb;
+        void *ctx = s->copy_output_ctx;
+        s->release_output_cb = NULL;
+        s->copy_output_cb = NULL;
+        s->copy_output_ctx = NULL;
+        rel(ctx);
+    } else {
+        s->copy_output_cb = NULL;
+        s->copy_output_ctx = NULL;
+    }
+}
+
+static void clear_slot_job_state(struct garnet_vcn5_session_slot *s) {
+    release_slot_callbacks(s);
+    s->in_use = false;
+    s->is_encode = false;
+    s->is_idr = false;
+    s->prepend_param_sets = false;
+    s->fence = 0ull;
+    s->job_id = 0ull;
+    s->output_buf = NULL;
+    s->output_buf_bytes = 0u;
+    s->out_bitstream = NULL;
+    s->out_bitstream_capacity = 0u;
+    s->enc_bs_size = 0u;
+    s->param_hdr_bytes = 0u;
+}
+
+static void destroy_slot_bos(struct garnet_vcn5_client *c, struct garnet_vcn5_session_slot *s, bool quarantine) {
+    clear_slot_job_state(s);
+    void (*fn)(struct garnet_vcn5_client *, struct garnet_vcn5_bo *) =
+        quarantine ? garnet_vcn5_bo_quarantine : garnet_vcn5_bo_free;
+    fn(c, &s->ib_bo);
+    fn(c, &s->msg_bo);
+    fn(c, &s->table_bo);
+    fn(c, &s->bs_bo);
+    fn(c, &s->target_bo);
+    fn(c, &s->fb_bo);
+}
+
+static void record_retired_locked(struct garnet_vcn5_session *session, uint64_t fence,
+                                  enum garnet_vcn5_status status, size_t encoded_bytes) {
+    uint32_t idx = session->retired_head % GARNET_VCN5_RETIRED_CACHE_LEN;
+    session->retired[idx].valid = true;
+    session->retired[idx].fence = fence;
+    session->retired[idx].status = status;
+    session->retired[idx].encoded_bytes = encoded_bytes;
+    session->retired_head = (session->retired_head + 1u) % GARNET_VCN5_RETIRED_CACHE_LEN;
+}
+
+static bool lookup_retired_locked(const struct garnet_vcn5_session *session, uint64_t fence,
+                                  enum garnet_vcn5_status *out_status, size_t *out_encoded) {
+    for (uint32_t i = 0; i < GARNET_VCN5_RETIRED_CACHE_LEN; ++i) {
+        if (session->retired[i].valid && session->retired[i].fence == fence) {
+            if (out_status) *out_status = session->retired[i].status;
+            if (out_encoded) *out_encoded = session->retired[i].encoded_bytes;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Complete a slot whose GPU fence has signaled (caller holds session->lock). */
+static enum garnet_vcn5_status finalize_slot_locked(struct garnet_vcn5_session *session,
+                                                    struct garnet_vcn5_session_slot *s,
+                                                    size_t *out_encoded_bytes) {
+    enum garnet_vcn5_status final_st = GARNET_VCN5_OK;
+    size_t encoded = 0u;
+
+    if (!s->is_encode) {
+        if (s->target_bo.cpu_ptr != NULL) {
+            if (s->output_buf != NULL && s->output_buf_bytes > 0u) {
+                const size_t n = (s->output_buf_bytes <= s->target_bo.size)
+                                     ? s->output_buf_bytes
+                                     : (size_t)s->target_bo.size;
+                memcpy(s->output_buf, s->target_bo.cpu_ptr, n);
+            } else if (s->copy_output_cb != NULL) {
+                s->copy_output_cb(s->copy_output_ctx,
+                                  (const uint8_t *)s->target_bo.cpu_ptr,
+                                  s->out_width, s->out_height,
+                                  s->out_y_pitch, s->out_uv_pitch,
+                                  s->out_chroma_offset, s->out_bit_depth);
+            }
+        }
+    } else {
+        if (!s->fb_bo.cpu_ptr || !s->bs_bo.cpu_ptr) {
+            final_st = GARNET_VCN5_ERR_WAIT;
+        } else {
+            uint32_t bs_off = 0u;
+            uint32_t bs_written = 0u;
+            if (!garnet_vcn5_parse_encode_feedback((const uint32_t *)s->fb_bo.cpu_ptr,
+                                                   s->enc_bs_size, &bs_off, &bs_written)) {
+                final_st = GARNET_VCN5_ERR_WAIT;
+                session->poisoned = true;
+                session->fallback_reason = GARNET_VCN5_FALLBACK_WAIT_ERROR;
+            } else {
+                const size_t hdr_len = (s->prepend_param_sets && s->is_idr) ? s->param_hdr_bytes : 0u;
+                const size_t total = hdr_len + (size_t)bs_written;
+                if (s->out_bitstream != NULL && total > s->out_bitstream_capacity) {
+                    final_st = GARNET_VCN5_ERR_NO_MEMORY;
+                } else {
+                    if (s->out_bitstream != NULL) {
+                        if (hdr_len > 0u)
+                            memcpy(s->out_bitstream, s->param_hdr, hdr_len);
+                        memcpy(s->out_bitstream + hdr_len,
+                               (const uint8_t *)s->bs_bo.cpu_ptr + bs_off, bs_written);
+                    }
+                    encoded = total;
+                }
+            }
+        }
+    }
+
+    const uint64_t retired_fence = s->fence;
+    clear_slot_job_state(s);
+    record_retired_locked(session, retired_fence, final_st, encoded);
+    if (out_encoded_bytes) *out_encoded_bytes = encoded;
+    return final_st;
+}
+
+static enum garnet_vcn5_status session_submit_control_ib(struct garnet_vcn5_session *session,
+                                                         uint32_t ib_dwords) {
+    uint64_t job_id = 0ull;
+    const enum garnet_vcn5_status st =
+        garnet_vcn5_client_submit_ib(session->client, &session->session_ib_bo, ib_dwords, &job_id);
+    if (st != GARNET_VCN5_OK) return st;
+    bool done = false;
+    return garnet_vcn5_client_wait_job(session->client, job_id, GARNET_VCN5_DEFAULT_TIMEOUT_NS, &done);
 }
 
 enum garnet_vcn5_status garnet_vcn5_session_open(const struct garnet_vcn5_profile_desc *profile,
@@ -1763,367 +1807,502 @@ enum garnet_vcn5_status garnet_vcn5_session_open(const struct garnet_vcn5_profil
 
     struct garnet_vcn5_client *client = NULL;
     enum garnet_vcn5_fallback_reason reason = GARNET_VCN5_FALLBACK_NONE;
-    enum garnet_vcn5_status st = garnet_vcn5_client_open(transport_opt, &client, &reason);
-    if (st != GARNET_VCN5_OK) {
+    const enum garnet_vcn5_status cst = garnet_vcn5_client_open(transport_opt, &client, &reason);
+    if (cst != GARNET_VCN5_OK) {
         if (out_reason) *out_reason = reason;
+        return cst;
+    }
+
+    const struct rdna4n_video_info *vinfo = garnet_vcn5_client_video_info(client);
+    if (!garnet_vcn5_profile_supported(profile, vinfo->vcn_flags, vinfo->vcn_codec_disable_mask, &reason)) {
+        garnet_vcn5_client_close(client);
+        if (out_reason) *out_reason = reason;
+        return (reason == GARNET_VCN5_FALLBACK_NO_CAP_MULTI_SUBMIT)
+                   ? GARNET_VCN5_ERR_NO_CAP
+                   : GARNET_VCN5_ERR_UNSUPPORTED_PROFILE;
+    }
+
+    struct garnet_vcn5_session *s = (struct garnet_vcn5_session *)calloc(1, sizeof(*s));
+    if (!s) {
+        garnet_vcn5_client_close(client);
+        if (out_reason) *out_reason = GARNET_VCN5_FALLBACK_SESSION_INIT_ERROR;
+        return GARNET_VCN5_ERR_NO_MEMORY;
+    }
+    pthread_mutex_init(&s->lock, NULL);
+    pthread_cond_init(&s->waiter_cv, NULL);
+    s->client = client;
+    s->profile = *profile;
+    s->session_handle = 0x47524e54u; /* 'GRNT' */
+    s->task_counter = 1u;
+    s->next_fence = 1ull;
+
+    uint64_t ctx_total = GARNET_VCN5_SESSION_CTX_BYTES;
+    if (profile->direction == GARNET_VCN5_DIR_DECODE) {
+        s->dpb_slot_count = (profile->codec == GARNET_VCN5_CODEC_AV1) ? 9u : 17u;
+        s->codec_ctx_bytes = compute_decode_context_bytes(profile->codec, profile->width,
+                                                          profile->height, profile->bit_depth,
+                                                          s->dpb_slot_count);
+        ctx_total += align_up_u64(s->codec_ctx_bytes, GARNET_VCN5_PAGE_ALIGN);
+    }
+
+    enum garnet_vcn5_status st =
+        garnet_vcn5_bo_alloc(client, ctx_total, GARNET_VCN5_PAGE_ALIGN,
+                             RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_CPU_ACCESS_REQUIRED,
+                             RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE,
+                             &s->session_ctx_bo);
+    if (st == GARNET_VCN5_OK) {
+        st = garnet_vcn5_bo_alloc(client, GARNET_VCN5_SLOT_IB_BYTES, GARNET_VCN5_PAGE_ALIGN,
+                                  RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_CPU_ACCESS_REQUIRED,
+                                  RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE,
+                                  &s->session_ib_bo);
+    }
+    if (st == GARNET_VCN5_OK && profile->direction == GARNET_VCN5_DIR_DECODE) {
+        st = garnet_vcn5_bo_alloc(client, GARNET_VCN5_SLOT_MSG_BYTES, GARNET_VCN5_PAGE_ALIGN,
+                                  RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_CPU_ACCESS_REQUIRED,
+                                  RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE,
+                                  &s->session_msg_bo);
+    }
+    if (st == GARNET_VCN5_OK && profile->direction == GARNET_VCN5_DIR_DECODE) {
+        /* Allocate full multi-slot DPB BO pool so H.264/HEVC (17 slots) & AV1 (9 slots) have distinct VAs. */
+        const uint32_t sample_bytes = (profile->bit_depth >= 10u) ? 2u : 1u;
+        const uint32_t y_pitch = align_up_u32(profile->width, 256u);
+        const uint32_t aligned_h = align_up_u32(profile->height, 16u);
+        const uint64_t luma_b = align_up_u64((uint64_t)y_pitch * aligned_h * sample_bytes, 256ull);
+        const uint64_t chroma_b = align_up_u64((uint64_t)y_pitch * (aligned_h / 2u) * sample_bytes, 256ull);
+        const uint64_t slot_sz = align_up_u64(luma_b + chroma_b, GARNET_VCN5_PAGE_ALIGN);
+        for (uint32_t i = 0; i < s->dpb_slot_count && st == GARNET_VCN5_OK; ++i) {
+            st = garnet_vcn5_bo_alloc(client, slot_sz, GARNET_VCN5_PAGE_ALIGN,
+                                      RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_CPU_ACCESS_REQUIRED,
+                                      RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE,
+                                      &s->dpb_slot_bos[i]);
+            if (st == GARNET_VCN5_OK && s->dpb_slot_bos[i].cpu_ptr)
+                memset(s->dpb_slot_bos[i].cpu_ptr, 0, (size_t)slot_sz);
+        }
+    } else if (st == GARNET_VCN5_OK && profile->direction == GARNET_VCN5_DIR_ENCODE) {
+        /* Allocate 2 ping-pong recon BOs sized strictly to garnet_vcn_ring.cpp:747-796. */
+        const uint32_t dpb_sample_bytes = (profile->bit_depth >= 10u) ? 2u : 1u;
+        const uint32_t dpb_aligned_w = align_up_u32(profile->width, 64u);
+        const uint32_t dpb_aligned_h = align_up_u32(profile->height, 64u);
+        const uint32_t min_dpb_pitch = align_up_u32(dpb_aligned_w, 256u);
+        const uint32_t min_dpb_h = (dpb_aligned_h < 256u) ? 256u : dpb_aligned_h;
+        const uint64_t base_luma = align_up_u64((uint64_t)min_dpb_pitch * min_dpb_h, 256ull);
+        const uint64_t base_chroma = align_up_u64(base_luma / 2ull, 256ull);
+        const uint64_t luma_bytes = base_luma * dpb_sample_bytes;
+        const uint64_t chroma_bytes = base_chroma * dpb_sample_bytes;
+        uint32_t meta_raw = GARNET_VCN5_ENC_META_BASE_BYTES;
+        if (profile->codec == GARNET_VCN5_CODEC_H264) {
+            const uint32_t colloc = (align_up_u32(dpb_aligned_w / 16u, 64u) / 2u) * (dpb_aligned_h / 16u);
+            meta_raw += colloc;
+        }
+        const uint64_t meta_bytes = align_up_u64(meta_raw, 256ull);
+        const uint64_t recon_total = align_up_u64(luma_bytes + chroma_bytes + meta_bytes, GARNET_VCN5_PAGE_ALIGN);
+
+        s->enc_dpb_pitch = min_dpb_pitch;
+        s->enc_dpb_luma_bytes = luma_bytes;
+        s->enc_dpb_chroma_bytes = chroma_bytes;
+        s->enc_dpb_meta_bytes = meta_bytes;
+        for (uint32_t i = 0; i < 2u && st == GARNET_VCN5_OK; ++i) {
+            st = garnet_vcn5_bo_alloc(client, recon_total, GARNET_VCN5_PAGE_ALIGN,
+                                      RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_CPU_ACCESS_REQUIRED,
+                                      RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE,
+                                      &s->enc_recon_bos[i]);
+            if (st == GARNET_VCN5_OK && s->enc_recon_bos[i].cpu_ptr)
+                memset(s->enc_recon_bos[i].cpu_ptr, 0, (size_t)recon_total);
+        }
+    }
+
+    if (st != GARNET_VCN5_OK) {
+        garnet_vcn5_session_close(s);
+        if (out_reason) *out_reason = GARNET_VCN5_FALLBACK_SESSION_INIT_ERROR;
         return st;
     }
 
-    const struct rdna4n_video_info *vi = garnet_vcn5_client_video_info(client);
-    if (!garnet_vcn5_profile_supported(profile, vi->vcn_flags, vi->vcn_codec_disable_mask, &reason)) {
-        garnet_vcn5_client_close(client);
-        if (out_reason) *out_reason = reason;
-        return GARNET_VCN5_ERR_UNSUPPORTED_PROFILE;
-    }
-
-    struct garnet_vcn5_session *sess = (struct garnet_vcn5_session *)calloc(1u, sizeof(*sess));
-    if (!sess) {
-        garnet_vcn5_client_close(client);
-        if (out_reason) *out_reason = GARNET_VCN5_FALLBACK_SESSION_INIT_ERROR;
-        return GARNET_VCN5_ERR_NO_MEMORY;
-    }
-    if (pthread_mutex_init(&sess->lock, NULL) != 0) {
-        free(sess);
-        garnet_vcn5_client_close(client);
-        if (out_reason) *out_reason = GARNET_VCN5_FALLBACK_SESSION_INIT_ERROR;
-        return GARNET_VCN5_ERR_NO_MEMORY;
-    }
-    sess->lock_init = true;
-    sess->client = client;
-    sess->profile = *profile;
-    sess->session_handle = 1u;
-
-    const uint32_t vm_rw = RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE;
-    const uint32_t vm_exec = vm_rw | RDNA4N_VM_PAGE_EXECUTABLE;
-
-    /* Allocate session context (+ contiguous codec context for decode) and DPB backing. */
-    uint64_t ctx_bytes = GARNET_VCN5_SESSION_CTX_BYTES;
-    if (profile->direction == GARNET_VCN5_DIR_DECODE) {
-        const uint32_t dpb_slots = (profile->codec == GARNET_VCN5_CODEC_AV1) ? 9u : 17u;
-        const uint32_t codec_ctx = compute_decode_context_bytes(
-            profile->codec, profile->width, profile->height, profile->bit_depth, dpb_slots);
-        ctx_bytes += align_up_u64(codec_ctx, GARNET_VCN5_PAGE_ALIGN);
-    }
-
-    st = garnet_vcn5_bo_alloc(client, ctx_bytes, GARNET_VCN5_PAGE_ALIGN,
-                              RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_CPU_ACCESS_REQUIRED,
-                              vm_rw, &sess->ctx_bo);
-    if (st != GARNET_VCN5_OK) goto fail;
-
-    /* Allocate DPB BO (2 recon slots for encode; current + ref backing for decode). */
-    const uint32_t sample_bytes = (profile->bit_depth == 10u) ? 2u : 1u;
-    if (profile->direction == GARNET_VCN5_DIR_ENCODE) {
-        const uint32_t aligned_w = align_up_u32(profile->width, 64u);
-        const uint32_t aligned_h = align_up_u32(profile->height, 64u);
-        const uint32_t dpb_pitch = align_up_u32(aligned_w, 256u);
-        const uint32_t dpb_h = (aligned_h < 256u) ? 256u : aligned_h;
-        const uint32_t base_luma = align_up_u32(dpb_pitch * dpb_h, 256u);
-        const uint32_t base_chroma = align_up_u32(base_luma / 2u, 256u);
-        const uint32_t luma_bytes = align_up_u32(base_luma * sample_bytes, 256u);
-        const uint32_t chroma_bytes = align_up_u32(base_chroma * sample_bytes, 256u);
-        uint32_t meta_raw = GARNET_VCN5_ENC_META_BASE_BYTES;
-        if (profile->codec == GARNET_VCN5_CODEC_H264) {
-            meta_raw += (align_up_u32(aligned_w / 16u, 64u) / 2u) * (aligned_h / 16u);
+    if (s->session_ctx_bo.cpu_ptr != NULL) {
+        memset(s->session_ctx_bo.cpu_ptr, 0, (size_t)ctx_total);
+        /* Initialize VCN 5.0 AV1 default CDF contexts at session_ctx_va + 128 KiB (MIT Mesa). */
+        if (profile->direction == GARNET_VCN5_DIR_DECODE &&
+            profile->codec == GARNET_VCN5_CODEC_AV1) {
+            garnet_vcn5_init_av1_hw_ctx((uint8_t *)s->session_ctx_bo.cpu_ptr + GARNET_VCN5_SESSION_CTX_BYTES,
+                                        (size_t)(ctx_total - GARNET_VCN5_SESSION_CTX_BYTES));
         }
-        const uint32_t meta_bytes = align_up_u32(meta_raw, 256u);
-        sess->dpb_luma_pitch = dpb_pitch;
-        sess->dpb_chroma_off = luma_bytes;
-        sess->dpb_meta_off = luma_bytes + chroma_bytes;
-        sess->dpb_slot_stride = align_up_u32(sess->dpb_meta_off + meta_bytes, 4096u);
-        st = garnet_vcn5_bo_alloc(client, (uint64_t)sess->dpb_slot_stride * 2ull,
-                                  GARNET_VCN5_PAGE_ALIGN, RDNA4N_GEM_DOMAIN_GTT,
-                                  RDNA4N_GEM_CPU_ACCESS_REQUIRED, vm_rw, &sess->dpb_bo);
-    } else {
-        const uint32_t y_pitch = align_up_u32(profile->width, 256u);
-        const uint32_t y_rows = align_up_u32(profile->height, 16u);
-        const uint32_t uv_rows = align_up_u32((profile->height + 1u) / 2u, 8u);
-        const uint32_t luma_bytes = align_up_u32(y_pitch * y_rows * sample_bytes, 256u);
-        const uint32_t chroma_bytes = align_up_u32(y_pitch * uv_rows * sample_bytes, 256u);
-        sess->dpb_luma_pitch = y_pitch;
-        sess->dpb_chroma_off = luma_bytes;
-        sess->dpb_slot_stride = align_up_u32(luma_bytes + chroma_bytes, 4096u);
-        st = garnet_vcn5_bo_alloc(client, (uint64_t)sess->dpb_slot_stride,
-                                  GARNET_VCN5_PAGE_ALIGN, RDNA4N_GEM_DOMAIN_GTT,
-                                  RDNA4N_GEM_CPU_ACCESS_REQUIRED, vm_rw, &sess->dpb_bo);
     }
-    if (st != GARNET_VCN5_OK) goto fail;
 
-    st = garnet_vcn5_bo_alloc(client, GARNET_VCN5_PAGE_ALIGN, GARNET_VCN5_PAGE_ALIGN,
-                              RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_CPU_ACCESS_REQUIRED,
-                              vm_exec, &sess->ctrl_ib_bo);
-    if (st != GARNET_VCN5_OK) goto fail;
-
-    uint32_t ib_dw = 0u;
+    uint32_t init_dw = 0u;
     if (profile->direction == GARNET_VCN5_DIR_DECODE) {
-        st = garnet_vcn5_bo_alloc(client, GARNET_VCN5_PAGE_ALIGN, GARNET_VCN5_PAGE_ALIGN,
-                                  RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_CPU_ACCESS_REQUIRED,
-                                  vm_rw, &sess->ctrl_msg_bo);
-        if (st != GARNET_VCN5_OK) goto fail;
-        ib_dw = garnet_vcn5_build_decode_session_ib(
-            (uint32_t *)sess->ctrl_ib_bo.cpu_ptr, (uint32_t)(sess->ctrl_ib_bo.size / 4u),
-            (uint32_t *)sess->ctrl_msg_bo.cpu_ptr, (uint32_t)(sess->ctrl_msg_bo.size / 4u),
-            false, sess->session_handle, profile->codec, profile->width, profile->height,
-            sess->ctrl_msg_bo.gpu_va, sess->ctx_bo.gpu_va);
+        init_dw = garnet_vcn5_build_decode_session_ib(
+            (uint32_t *)s->session_ib_bo.cpu_ptr, (uint32_t)(s->session_ib_bo.size / 4ull),
+            (uint32_t *)s->session_msg_bo.cpu_ptr, (uint32_t)(s->session_msg_bo.size / 4ull),
+            false, s->session_handle, profile->codec, profile->width, profile->height,
+            s->session_msg_bo.gpu_va, s->session_ctx_bo.gpu_va);
     } else {
-        const uint32_t cw = align_up_u32(profile->width, 16u);
-        const uint32_t ch = align_up_u32(profile->height, 16u);
-        ib_dw = garnet_vcn5_build_encode_session_ib(
-            (uint32_t *)sess->ctrl_ib_bo.cpu_ptr, (uint32_t)(sess->ctrl_ib_bo.size / 4u),
-            false, profile->codec, cw, ch, cw - profile->width, ch - profile->height,
-            sess->ctx_bo.gpu_va, ++sess->task_counter);
-    }
-    if (ib_dw == 0u) {
-        st = GARNET_VCN5_ERR_INVALID_IB;
-        goto fail;
+        const uint32_t align_w = (profile->codec == GARNET_VCN5_CODEC_H264) ? 16u : 64u;
+        const uint32_t coded_w = align_up_u32(profile->width, align_w);
+        const uint32_t coded_h = align_up_u32(profile->height, 16u);
+        init_dw = garnet_vcn5_build_encode_init_rc_ib(
+            (uint32_t *)s->session_ib_bo.cpu_ptr, (uint32_t)(s->session_ib_bo.size / 4ull),
+            profile->codec, coded_w, coded_h, coded_w - profile->width, coded_h - profile->height,
+            s->session_ctx_bo.gpu_va, s->task_counter++, &profile->rc);
     }
 
-    uint64_t init_job = 0ull;
-    st = garnet_vcn5_client_submit_ib(client, &sess->ctrl_ib_bo, ib_dw, &init_job);
-    if (st != GARNET_VCN5_OK) goto fail;
-    bool init_done = false;
-    st = garnet_vcn5_client_wait_job(client, init_job, GARNET_VCN5_DEFAULT_TIMEOUT_NS, &init_done);
-    if (st != GARNET_VCN5_OK || !init_done) {
-        if (st == GARNET_VCN5_OK) st = GARNET_VCN5_ERR_TIMEOUT;
-        goto fail;
+    if (init_dw == 0u || (st = session_submit_control_ib(s, init_dw)) != GARNET_VCN5_OK) {
+        garnet_vcn5_session_close(s);
+        if (out_reason) *out_reason = GARNET_VCN5_FALLBACK_SESSION_INIT_ERROR;
+        return (init_dw == 0u) ? GARNET_VCN5_ERR_INVALID_IB : st;
     }
 
-    sess->session_created_on_hw = true;
-    *out_session = sess;
+    s->session_initialized = true;
+    *out_session = s;
     return GARNET_VCN5_OK;
-
-fail:
-    if (out_reason) {
-        *out_reason = (st == GARNET_VCN5_ERR_TIMEOUT) ? GARNET_VCN5_FALLBACK_TIMEOUT
-                    : (st == GARNET_VCN5_ERR_SUBMIT)  ? GARNET_VCN5_FALLBACK_SUBMIT_ERROR
-                                                      : GARNET_VCN5_FALLBACK_SESSION_INIT_ERROR;
-    }
-    garnet_vcn5_session_close(sess);
-    return st;
 }
 
 void garnet_vcn5_session_close(struct garnet_vcn5_session *session) {
     if (!session) return;
-    if (session->lock_init) pthread_mutex_lock(&session->lock);
 
-    /* Free every active per-job slot BO first. */
-    for (uint32_t i = 0u; i < GARNET_VCN5_MAX_INFLIGHT; ++i) {
-        if (session->slots[i].active) {
-            free_session_slot_bos(session->client, &session->slots[i]);
+    /* Drain ALL in-flight jobs BEFORE tearing down any BOs so GPU DMA never faults (Fix #3). */
+    bool wedged = false;
+    if (session->client) {
+        enum garnet_vcn5_status drain_st =
+            garnet_vcn5_session_flush(session, GARNET_VCN5_DEFAULT_TIMEOUT_NS);
+        if (drain_st != GARNET_VCN5_OK) {
+            wedged = true;
         }
     }
 
-    /* Best-effort VCN session destroy IB when client is healthy. */
-    if (session->session_created_on_hw && session->client && !session->client->poisoned &&
-        session->ctrl_ib_bo.active) {
-        uint32_t ib_dw = 0u;
-        if (session->profile.direction == GARNET_VCN5_DIR_DECODE && session->ctrl_msg_bo.active) {
-            ib_dw = garnet_vcn5_build_decode_session_ib(
-                (uint32_t *)session->ctrl_ib_bo.cpu_ptr, (uint32_t)(session->ctrl_ib_bo.size / 4u),
-                (uint32_t *)session->ctrl_msg_bo.cpu_ptr, (uint32_t)(session->ctrl_msg_bo.size / 4u),
-                true, session->session_handle, session->profile.codec, 0u, 0u,
-                session->ctrl_msg_bo.gpu_va, session->ctx_bo.gpu_va);
-        } else if (session->profile.direction == GARNET_VCN5_DIR_ENCODE) {
-            ib_dw = garnet_vcn5_build_encode_session_ib(
-                (uint32_t *)session->ctrl_ib_bo.cpu_ptr, (uint32_t)(session->ctrl_ib_bo.size / 4u),
+    pthread_mutex_lock(&session->lock);
+    session->closing = true;
+    while (session->active_waiters > 0u)
+        pthread_cond_wait(&session->waiter_cv, &session->lock);
+
+    if (session->session_initialized && !session->poisoned && !wedged && session->client) {
+        uint32_t close_dw = 0u;
+        if (session->profile.direction == GARNET_VCN5_DIR_DECODE) {
+            close_dw = garnet_vcn5_build_decode_session_ib(
+                (uint32_t *)session->session_ib_bo.cpu_ptr, (uint32_t)(session->session_ib_bo.size / 4ull),
+                (uint32_t *)session->session_msg_bo.cpu_ptr, (uint32_t)(session->session_msg_bo.size / 4ull),
+                true, session->session_handle, session->profile.codec,
+                session->profile.width, session->profile.height,
+                session->session_msg_bo.gpu_va, session->session_ctx_bo.gpu_va);
+        } else {
+            close_dw = garnet_vcn5_build_encode_session_ib(
+                (uint32_t *)session->session_ib_bo.cpu_ptr, (uint32_t)(session->session_ib_bo.size / 4ull),
                 true, session->profile.codec, 0u, 0u, 0u, 0u,
-                session->ctx_bo.gpu_va, ++session->task_counter);
+                session->session_ctx_bo.gpu_va, session->task_counter++);
         }
-        if (ib_dw > 0u) {
-            uint64_t jid = 0ull;
-            if (garnet_vcn5_client_submit_ib(session->client, &session->ctrl_ib_bo, ib_dw, &jid) == GARNET_VCN5_OK) {
-                bool done = false;
-                (void)garnet_vcn5_client_wait_job(session->client, jid, GARNET_VCN5_DEFAULT_TIMEOUT_NS, &done);
-            }
+        if (close_dw > 0u) {
+            if (session_submit_control_ib(session, close_dw) != GARNET_VCN5_OK)
+                wedged = true;
         }
     }
 
-    garnet_vcn5_bo_free(session->client, &session->ctrl_msg_bo);
-    garnet_vcn5_bo_free(session->client, &session->ctrl_ib_bo);
-    garnet_vcn5_bo_free(session->client, &session->dpb_bo);
-    garnet_vcn5_bo_free(session->client, &session->ctx_bo);
+    /* If wedged/timed-out (GPU may still DMA), quarantine all session/slot BOs (0 UNMAP/BOFREE calls!).
+     * On clean close OR submit-error (GPU never accepted the IB and all prior jobs drained), free cleanly (0 leaks!). */
+    const bool quarantine_all = wedged || session->wedged;
+    for (uint32_t i = 0; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; ++i) {
+        destroy_slot_bos(session->client, &session->slots[i], quarantine_all);
+    }
+
+    void (*bo_cleanup)(struct garnet_vcn5_client *, struct garnet_vcn5_bo *) =
+        quarantine_all ? garnet_vcn5_bo_quarantine : garnet_vcn5_bo_free;
+    for (uint32_t i = 0; i < 17u; ++i)
+        bo_cleanup(session->client, &session->dpb_slot_bos[i]);
+    for (uint32_t i = 0; i < 2u; ++i)
+        bo_cleanup(session->client, &session->enc_recon_bos[i]);
+    bo_cleanup(session->client, &session->session_msg_bo);
+    bo_cleanup(session->client, &session->session_ib_bo);
+    bo_cleanup(session->client, &session->session_ctx_bo);
 
     struct garnet_vcn5_client *client = session->client;
     session->client = NULL;
+    pthread_mutex_unlock(&session->lock);
 
-    if (session->lock_init) {
-        pthread_mutex_unlock(&session->lock);
-        pthread_mutex_destroy(&session->lock);
-        session->lock_init = false;
-    }
     garnet_vcn5_client_close(client);
+    pthread_cond_destroy(&session->waiter_cv);
+    pthread_mutex_destroy(&session->lock);
     free(session);
 }
 
-static void complete_session_slot_locked(struct garnet_vcn5_session *sess,
-                                         struct vcn5_session_slot *slot,
-                                         size_t *out_encoded_bytes) {
-    size_t enc_bytes = 0u;
-    if (slot->is_encode) {
-        if (slot->feedback_bo.active && slot->feedback_bo.cpu_ptr) {
-            /* VCN5 encode feedback dword[6] carries bitstream byte length (fallback to dword[0]). */
-            const uint32_t *fb = (const uint32_t *)slot->feedback_bo.cpu_ptr;
-            uint32_t bs_len = fb[6] ? fb[6] : fb[0];
-            if (bs_len > slot->output_bo.size) bs_len = (uint32_t)slot->output_bo.size;
-            enc_bytes = bs_len;
-            if (slot->caller_out_buf && slot->caller_out_cap > 0u && bs_len > 0u &&
-                slot->output_bo.active && slot->output_bo.cpu_ptr) {
-                const size_t n = (bs_len <= slot->caller_out_cap) ? (size_t)bs_len : slot->caller_out_cap;
-                memcpy(slot->caller_out_buf, slot->output_bo.cpu_ptr, n);
-            }
+/* Reap completed slots (saving encoded_bytes in retired_ring!) and return a free slot index. */
+static int acquire_session_slot(struct garnet_vcn5_session *session, uint64_t wait_timeout_ns) {
+    /* Pass 1: Look for already-free slot or poll completed slots non-blockingly. */
+    pthread_mutex_lock(&session->lock);
+    for (uint32_t i = 0; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; ++i) {
+        if (!session->slots[i].in_use) {
+            pthread_mutex_unlock(&session->lock);
+            return (int)i;
         }
-    } else if (slot->caller_out_buf && slot->copy_bytes > 0u &&
-               slot->output_bo.active && slot->output_bo.cpu_ptr) {
-        const size_t n = (slot->copy_bytes <= slot->caller_out_cap) ? slot->copy_bytes : slot->caller_out_cap;
-        const size_t bounded = (n <= slot->output_bo.size) ? n : (size_t)slot->output_bo.size;
-        memcpy(slot->caller_out_buf, slot->output_bo.cpu_ptr, bounded);
     }
-    if (out_encoded_bytes) *out_encoded_bytes = enc_bytes;
-    free_session_slot_bos(sess->client, slot);
-}
 
-static uint32_t acquire_session_slot_locked(struct garnet_vcn5_session *sess) {
-    for (uint32_t i = 0u; i < GARNET_VCN5_MAX_INFLIGHT; ++i) {
-        if (!sess->slots[i].active) return i;
-    }
-    /* Non-blocking sweep of completed slots so high-concurrency bursts recycle cleanly. */
-    uint32_t freed = GARNET_VCN5_MAX_INFLIGHT;
-    for (uint32_t i = 0u; i < GARNET_VCN5_MAX_INFLIGHT; ++i) {
-        if (!sess->slots[i].active) continue;
-        bool done = false;
-        if (garnet_vcn5_client_wait_job(sess->client, sess->slots[i].job_id, 0ull, &done) == GARNET_VCN5_OK &&
-            done) {
-            complete_session_slot_locked(sess, &sess->slots[i], NULL);
-            if (freed == GARNET_VCN5_MAX_INFLIGHT) freed = i;
+    uint64_t poll_fences[GARNET_VCN5_MAX_OWNER_INFLIGHT];
+    uint32_t poll_count = 0u;
+    uint64_t oldest_fence = UINT64_MAX;
+    for (uint32_t i = 0; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; ++i) {
+        if (session->slots[i].in_use) {
+            poll_fences[poll_count++] = session->slots[i].fence;
+            if (session->slots[i].fence < oldest_fence)
+                oldest_fence = session->slots[i].fence;
         }
     }
-    return freed;
+    pthread_mutex_unlock(&session->lock);
+
+    for (uint32_t i = 0; i < poll_count; ++i) {
+        bool done = false;
+        size_t enc_b = 0u;
+        enum garnet_vcn5_status st =
+            garnet_vcn5_session_query_fence(session, poll_fences[i], false, 0ull, &done, &enc_b);
+        if (st != GARNET_VCN5_OK) return -1;
+    }
+
+    pthread_mutex_lock(&session->lock);
+    for (uint32_t i = 0; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; ++i) {
+        if (!session->slots[i].in_use) {
+            pthread_mutex_unlock(&session->lock);
+            return (int)i;
+        }
+    }
+    pthread_mutex_unlock(&session->lock);
+
+    /* Pass 2: All 16 slots genuinely active -> backpressure by waiting for oldest fence. */
+    if (oldest_fence != UINT64_MAX) {
+        bool done = false;
+        size_t enc_b = 0u;
+        const uint64_t tmo = wait_timeout_ns ? wait_timeout_ns : GARNET_VCN5_DEFAULT_TIMEOUT_NS;
+        enum garnet_vcn5_status st =
+            garnet_vcn5_session_query_fence(session, oldest_fence, true, tmo, &done, &enc_b);
+        if (st != GARNET_VCN5_OK) return -1;
+    }
+
+    pthread_mutex_lock(&session->lock);
+    for (uint32_t i = 0; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; ++i) {
+        if (!session->slots[i].in_use) {
+            pthread_mutex_unlock(&session->lock);
+            return (int)i;
+        }
+    }
+    pthread_mutex_unlock(&session->lock);
+    return -1;
 }
 
 enum garnet_vcn5_status garnet_vcn5_session_submit_decode(struct garnet_vcn5_session *session,
                                                           const struct garnet_vcn5_decode_job *job,
                                                           uint64_t *out_fence) {
     if (out_fence) *out_fence = 0ull;
-    if (!session || !job || !out_fence || !job->bitstream ||
-        job->bitstream_bytes == 0u || job->bitstream_bytes > GARNET_VCN5_MAX_BITSTREAM_BYTES ||
+    if (!session || !job || !job->bitstream || job->bitstream_bytes == 0u ||
+        job->bitstream_bytes > GARNET_VCN5_MAX_BITSTREAM_BYTES || !out_fence ||
         session->profile.direction != GARNET_VCN5_DIR_DECODE) {
+        if (job && job->release_output_cb) job->release_output_cb(job->copy_output_ctx);
         return GARNET_VCN5_ERR_INVALID_ARG;
     }
 
+    /* Fail closed if real codec parameters or DPB state were not supplied (zero stubs!). */
+    if (session->profile.codec == GARNET_VCN5_CODEC_H264 && (!job->h264_params || !job->h264_dpb)) {
+        if (job->release_output_cb) job->release_output_cb(job->copy_output_ctx);
+        return GARNET_VCN5_ERR_UNSUPPORTED_PROFILE;
+    }
+    if (session->profile.codec == GARNET_VCN5_CODEC_HEVC && (!job->h265_params || !job->h265_dpb)) {
+        if (job->release_output_cb) job->release_output_cb(job->copy_output_ctx);
+        return GARNET_VCN5_ERR_UNSUPPORTED_PROFILE;
+    }
+    if (session->profile.codec == GARNET_VCN5_CODEC_AV1 && (!job->av1_params || !job->av1_dpb)) {
+        if (job->release_output_cb) job->release_output_cb(job->copy_output_ctx);
+        return GARNET_VCN5_ERR_UNSUPPORTED_PROFILE;
+    }
+
+    const int slot_idx = acquire_session_slot(session, job->timeout_ns);
+    if (slot_idx < 0) {
+        if (job->release_output_cb) job->release_output_cb(job->copy_output_ctx);
+        return session->poisoned ? GARNET_VCN5_ERR_POISONED : GARNET_VCN5_ERR_BUSY;
+    }
+
     pthread_mutex_lock(&session->lock);
-    if (!session->client || session->client->poisoned) {
+    if (session->poisoned) {
         pthread_mutex_unlock(&session->lock);
+        if (job->release_output_cb) job->release_output_cb(job->copy_output_ctx);
         return GARNET_VCN5_ERR_POISONED;
     }
 
-    const uint32_t sidx = acquire_session_slot_locked(session);
-    if (sidx == GARNET_VCN5_MAX_INFLIGHT) {
-        pthread_mutex_unlock(&session->lock);
-        return GARNET_VCN5_ERR_BUSY;
-    }
-
-    struct vcn5_session_slot *slot = &session->slots[sidx];
-    memset(slot, 0, sizeof(*slot));
-
+    struct garnet_vcn5_session_slot *s = &session->slots[slot_idx];
     const uint32_t w = job->width ? job->width : session->profile.width;
     const uint32_t h = job->height ? job->height : session->profile.height;
-    const uint32_t sample_bytes = (session->profile.bit_depth == 10u) ? 2u : 1u;
+    const uint32_t sample_bytes = (session->profile.bit_depth >= 10u) ? 2u : 1u;
     const uint32_t y_pitch = job->y_pitch ? job->y_pitch : align_up_u32(w, 256u);
     const uint32_t uv_pitch = job->uv_pitch ? job->uv_pitch : ((y_pitch + 1u) / 2u);
-    const uint32_t y_rows = job->av1_tier3 ? align_up_u32(h, 16u / sample_bytes) : h;
-    const uint32_t uv_rows = job->av1_tier3 ? align_up_u32((h + 1u) / 2u, 8u) : ((h + 1u) / 2u);
-    const uint32_t min_chroma_off = align_up_u32(y_pitch * y_rows * sample_bytes, 256u);
-    const uint32_t chroma_off = (job->chroma_offset >= min_chroma_off) ? job->chroma_offset : min_chroma_off;
-    const uint32_t chroma_bytes = align_up_u32(uv_pitch * 2u * uv_rows * sample_bytes, 256u);
-    const uint32_t target_bytes = chroma_off + chroma_bytes;
+    const uint32_t aligned_h = align_up_u32(h, 16u);
+    const uint32_t chroma_off = job->chroma_offset
+                                    ? job->chroma_offset
+                                    : align_up_u32(y_pitch * aligned_h * sample_bytes, 256u);
+    const uint32_t target_bytes =
+        chroma_off + align_up_u32(uv_pitch * 2u * (aligned_h / 2u) * sample_bytes, 256u);
+    const uint64_t bs_alloc = align_up_u64((uint64_t)job->bitstream_bytes + 4096ull, GARNET_VCN5_PAGE_ALIGN);
+    const uint64_t tgt_alloc = align_up_u64(target_bytes, GARNET_VCN5_PAGE_ALIGN);
 
-    const uint32_t vm_rw = RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE;
-    const uint32_t vm_exec = vm_rw | RDNA4N_VM_PAGE_EXECUTABLE;
-
-    enum garnet_vcn5_status st = garnet_vcn5_bo_alloc(
-        session->client, GARNET_VCN5_SLOT_IB_BYTES, GARNET_VCN5_PAGE_ALIGN,
-        RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_CPU_ACCESS_REQUIRED, vm_exec, &slot->ib_bo);
-    if (st == GARNET_VCN5_OK) {
-        st = garnet_vcn5_bo_alloc(session->client, GARNET_VCN5_SLOT_MSG_BYTES, GARNET_VCN5_PAGE_ALIGN,
-                                  RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_CPU_ACCESS_REQUIRED, vm_rw, &slot->msg_bo);
-    }
-    if (st == GARNET_VCN5_OK) {
-        st = garnet_vcn5_bo_alloc(session->client, GARNET_VCN5_SLOT_TABLE_BYTES, GARNET_VCN5_PAGE_ALIGN,
-                                  RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_CPU_ACCESS_REQUIRED, vm_rw, &slot->table_bo);
-    }
-    if (st == GARNET_VCN5_OK) {
-        st = garnet_vcn5_bo_alloc(session->client, job->bitstream_bytes, GARNET_VCN5_PAGE_ALIGN,
-                                  RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_CPU_ACCESS_REQUIRED, vm_rw, &slot->payload_bo);
-    }
-    if (st == GARNET_VCN5_OK) {
-        st = garnet_vcn5_bo_alloc(session->client, target_bytes, GARNET_VCN5_PAGE_ALIGN,
-                                  RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_CPU_ACCESS_REQUIRED, vm_rw, &slot->output_bo);
-    }
+    enum garnet_vcn5_status st = ensure_pooled_bo(session->client, &s->ib_bo,
+                                                  GARNET_VCN5_SLOT_IB_BYTES, GARNET_VCN5_PAGE_ALIGN);
+    if (st == GARNET_VCN5_OK)
+        st = ensure_pooled_bo(session->client, &s->msg_bo, GARNET_VCN5_SLOT_MSG_BYTES, GARNET_VCN5_PAGE_ALIGN);
+    if (st == GARNET_VCN5_OK)
+        st = ensure_pooled_bo(session->client, &s->table_bo, GARNET_VCN5_SLOT_TABLE_BYTES, GARNET_VCN5_PAGE_ALIGN);
+    if (st == GARNET_VCN5_OK)
+        st = ensure_pooled_bo(session->client, &s->bs_bo, bs_alloc, GARNET_VCN5_PAGE_ALIGN);
+    if (st == GARNET_VCN5_OK)
+        st = ensure_pooled_bo(session->client, &s->target_bo, tgt_alloc, GARNET_VCN5_PAGE_ALIGN);
     if (st != GARNET_VCN5_OK) {
-        free_session_slot_bos(session->client, slot);
         pthread_mutex_unlock(&session->lock);
+        if (job->release_output_cb) job->release_output_cb(job->copy_output_ctx);
         return st;
     }
 
-    memcpy(slot->payload_bo.cpu_ptr, job->bitstream, job->bitstream_bytes);
-    memset(slot->table_bo.cpu_ptr, 0, (size_t)slot->table_bo.size);
+    uint64_t dpb_vas[17];
+    memset(dpb_vas, 0, sizeof(dpb_vas));
+    for (uint32_t i = 0; i < session->dpb_slot_count && i < 17u; ++i)
+        dpb_vas[i] = session->dpb_slot_bos[i].gpu_va;
 
-    struct garnet_vcn5_decode_frame_desc fd;
-    memset(&fd, 0, sizeof(fd));
-    fd.codec = session->profile.codec;
-    fd.session_handle = session->session_handle;
-    fd.width = w;
-    fd.height = h;
-    fd.bit_depth = session->profile.bit_depth;
-    fd.bitstream_bytes = (uint32_t)job->bitstream_bytes;
-    fd.target_bytes = target_bytes;
-    fd.codec_ctx_bytes = (uint32_t)(session->ctx_bo.size - GARNET_VCN5_SESSION_CTX_BYTES);
-    fd.y_pitch = y_pitch;
-    fd.uv_pitch = uv_pitch;
-    fd.chroma_offset = chroma_off;
-    fd.dpb_array_size = (session->profile.codec == GARNET_VCN5_CODEC_AV1) ? 8u : 4u;
-    fd.current_slot = job->dpb_slot % ((session->profile.codec == GARNET_VCN5_CODEC_AV1) ? 9u : 16u);
-    fd.active_ref_count = 0u;
-    fd.msg_va = slot->msg_bo.gpu_va;
-    fd.target_va = slot->output_bo.gpu_va;
-    fd.session_ctx_va = session->ctx_bo.gpu_va;
-    fd.bitstream_va = slot->payload_bo.gpu_va;
-    fd.codec_ctx_va = session->ctx_bo.gpu_va + GARNET_VCN5_SESSION_CTX_BYTES;
-    fd.table_va = slot->table_bo.gpu_va;
-    fd.dpb_current_va = session->dpb_bo.gpu_va;
-    fd.av1_tier3 = job->av1_tier3 && (session->profile.codec == GARNET_VCN5_CODEC_AV1);
-    fd.av1_sb_128 = job->av1_sb_128;
-    fd.av1_tile_cols = job->av1_tile_cols ? job->av1_tile_cols : 1u;
-    fd.av1_tile_rows = job->av1_tile_rows ? job->av1_tile_rows : 1u;
-    fd.av1_tile_offset = 0u;
-    fd.av1_tile_size = (uint32_t)job->bitstream_bytes;
+    uint32_t ib_dw = 0u;
+    bool built = false;
+    struct garnet_vt_h264_dpb next_h264_dpb;
+    struct garnet_vt_h265_dpb next_h265_dpb;
+    struct garnet_vt_av1_dpb next_av1_dpb;
 
-    const uint32_t ib_dw = garnet_vcn5_build_decode_frame_ib(
-        (uint32_t *)slot->ib_bo.cpu_ptr, (uint32_t)(slot->ib_bo.size / 4u),
-        (uint32_t *)slot->msg_bo.cpu_ptr, (uint32_t)(slot->msg_bo.size / 4u),
-        &fd);
-    if (ib_dw == 0u) {
-        free_session_slot_bos(session->client, slot);
-        pthread_mutex_unlock(&session->lock);
-        return GARNET_VCN5_ERR_INVALID_IB;
+    if (session->profile.codec == GARNET_VCN5_CODEC_H264 ||
+        session->profile.codec == GARNET_VCN5_CODEC_HEVC) {
+        uint32_t slice_offsets[GARNET_VCN5_MAX_SLICES];
+        uint32_t slice_count = 0u;
+        size_t annex_b_bytes = 0u;
+        const uint8_t *annex_b_ptr = (const uint8_t *)s->bs_bo.cpu_ptr;
+
+        if (job->nal_length_size == 0u && job->slice_offsets && job->slice_count > 0u &&
+            job->slice_count <= GARNET_VCN5_MAX_SLICES) {
+            memcpy(s->bs_bo.cpu_ptr, job->bitstream, job->bitstream_bytes);
+            annex_b_bytes = job->bitstream_bytes;
+            memcpy(slice_offsets, job->slice_offsets, job->slice_count * sizeof(uint32_t));
+            slice_count = job->slice_count;
+        } else {
+            if (!garnet_vcn5_h26x_prepare_bitstream(session->profile.codec,
+                                                    job->bitstream, job->bitstream_bytes,
+                                                    job->nal_length_size,
+                                                    (uint8_t *)s->bs_bo.cpu_ptr,
+                                                    (size_t)s->bs_bo.size, &annex_b_bytes,
+                                                    slice_offsets, GARNET_VCN5_MAX_SLICES,
+                                                    &slice_count)) {
+                pthread_mutex_unlock(&session->lock);
+                if (job->release_output_cb) job->release_output_cb(job->copy_output_ctx);
+                return GARNET_VCN5_ERR_INVALID_IB;
+            }
+        }
+        /* Zero-pad tail of bitstream BO cleanly */
+        if (annex_b_bytes < s->bs_bo.size) {
+            size_t pad = (size_t)s->bs_bo.size - annex_b_bytes;
+            if (pad > 256u) pad = 256u;
+            memset((uint8_t *)s->bs_bo.cpu_ptr + annex_b_bytes, 0, pad);
+        }
+
+        if (session->profile.codec == GARNET_VCN5_CODEC_H264) {
+            built = garnet_vcn5_build_h264_dec_payload(
+                job->h264_params, job->h264_dpb,
+                annex_b_ptr, annex_b_bytes, slice_offsets, slice_count,
+                session->session_handle,
+                y_pitch, uv_pitch, chroma_off, target_bytes,
+                s->msg_bo.gpu_va, s->target_bo.gpu_va,
+                session->session_ctx_bo.gpu_va, s->bs_bo.gpu_va,
+                session->session_ctx_bo.gpu_va + GARNET_VCN5_SESSION_CTX_BYTES,
+                session->codec_ctx_bytes, s->table_bo.gpu_va, dpb_vas,
+                (uint32_t *)s->ib_bo.cpu_ptr, (uint32_t)(s->ib_bo.size / 4ull), &ib_dw,
+                (uint8_t *)s->msg_bo.cpu_ptr, (size_t)s->msg_bo.size,
+                (uint8_t *)s->table_bo.cpu_ptr, (size_t)s->table_bo.size,
+                &next_h264_dpb);
+        } else {
+            built = garnet_vcn5_build_hevc_dec_payload(
+                job->h265_params, job->h265_dpb,
+                annex_b_ptr, annex_b_bytes, slice_offsets, slice_count,
+                session->session_handle, session->profile.bit_depth,
+                y_pitch, uv_pitch, chroma_off, target_bytes,
+                s->msg_bo.gpu_va, s->target_bo.gpu_va,
+                session->session_ctx_bo.gpu_va, s->bs_bo.gpu_va,
+                session->session_ctx_bo.gpu_va + GARNET_VCN5_SESSION_CTX_BYTES,
+                session->codec_ctx_bytes, s->table_bo.gpu_va, dpb_vas,
+                (uint32_t *)s->ib_bo.cpu_ptr, (uint32_t)(s->ib_bo.size / 4ull), &ib_dw,
+                (uint8_t *)s->msg_bo.cpu_ptr, (size_t)s->msg_bo.size,
+                (uint8_t *)s->table_bo.cpu_ptr, (size_t)s->table_bo.size,
+                &next_h265_dpb);
+        }
+    } else if (session->profile.codec == GARNET_VCN5_CODEC_AV1) {
+        memcpy(s->bs_bo.cpu_ptr, job->bitstream, job->bitstream_bytes);
+        if (job->bitstream_bytes < s->bs_bo.size) {
+            size_t pad = (size_t)s->bs_bo.size - job->bitstream_bytes;
+            if (pad > 256u) pad = 256u;
+            memset((uint8_t *)s->bs_bo.cpu_ptr + job->bitstream_bytes, 0, pad);
+        }
+        built = garnet_vcn5_build_av1_dec_payload(
+            job->av1_params, job->av1_dpb,
+            (const uint8_t *)s->bs_bo.cpu_ptr, job->bitstream_bytes,
+            w, h, session->session_handle, session->profile.bit_depth,
+            y_pitch, uv_pitch, chroma_off, target_bytes,
+            s->msg_bo.gpu_va, s->target_bo.gpu_va,
+            session->session_ctx_bo.gpu_va, s->bs_bo.gpu_va,
+            session->session_ctx_bo.gpu_va + GARNET_VCN5_SESSION_CTX_BYTES,
+            session->codec_ctx_bytes, s->table_bo.gpu_va, dpb_vas,
+            (uint32_t *)s->ib_bo.cpu_ptr, (uint32_t)(s->ib_bo.size / 4ull), &ib_dw,
+            (uint8_t *)s->msg_bo.cpu_ptr, (size_t)s->msg_bo.size,
+            (uint8_t *)s->table_bo.cpu_ptr, (size_t)s->table_bo.size,
+            &next_av1_dpb);
     }
 
-    uint64_t jid = 0ull;
-    st = garnet_vcn5_client_submit_ib(session->client, &slot->ib_bo, ib_dw, &jid);
-    if (st != GARNET_VCN5_OK) {
-        free_session_slot_bos(session->client, slot);
+    if (!built || ib_dw == 0u) {
         pthread_mutex_unlock(&session->lock);
+        if (job->release_output_cb) job->release_output_cb(job->copy_output_ctx);
+        return GARNET_VCN5_ERR_UNSUPPORTED_PROFILE;
+    }
+
+    uint64_t job_id = 0ull;
+    st = garnet_vcn5_client_submit_ib(session->client, &s->ib_bo, ib_dw, &job_id);
+    if (st == GARNET_VCN5_ERR_BUSY) {
+        /* Transient backpressure: unlock, wait oldest, retry submit once without poisoning! */
+        uint64_t oldest = UINT64_MAX;
+        for (uint32_t i = 0; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; ++i) {
+            if (session->slots[i].in_use && session->slots[i].fence < oldest)
+                oldest = session->slots[i].fence;
+        }
+        pthread_mutex_unlock(&session->lock);
+        if (oldest != UINT64_MAX) {
+            bool done = false;
+            size_t enc_b = 0u;
+            (void)garnet_vcn5_session_query_fence(session, oldest, true,
+                                                  job->timeout_ns ? job->timeout_ns : GARNET_VCN5_DEFAULT_TIMEOUT_NS,
+                                                  &done, &enc_b);
+        }
+        pthread_mutex_lock(&session->lock);
+        st = garnet_vcn5_client_submit_ib(session->client, &s->ib_bo, ib_dw, &job_id);
+    }
+    if (st != GARNET_VCN5_OK) {
+        if (st != GARNET_VCN5_ERR_BUSY) {
+            session->poisoned = true;
+            session->fallback_reason = GARNET_VCN5_FALLBACK_SUBMIT_ERROR;
+        }
+        pthread_mutex_unlock(&session->lock);
+        if (job->release_output_cb) job->release_output_cb(job->copy_output_ctx);
         return st;
     }
 
-    const uint64_t fence = ++session->next_fence_id;
-    slot->active = true;
-    slot->is_encode = false;
-    slot->fence_id = fence;
-    slot->job_id = jid;
-    slot->caller_out_buf = job->output_buf;
-    slot->caller_out_cap = job->output_buf_bytes;
-    slot->copy_bytes = target_bytes;
+    /* Commit updated DPB state only after submit succeeds. */
+    if (session->profile.codec == GARNET_VCN5_CODEC_H264) *job->h264_dpb = next_h264_dpb;
+    else if (session->profile.codec == GARNET_VCN5_CODEC_HEVC) *job->h265_dpb = next_h265_dpb;
+    else if (session->profile.codec == GARNET_VCN5_CODEC_AV1) *job->av1_dpb = next_av1_dpb;
 
+    const uint64_t fence = session->next_fence++;
+    s->in_use = true;
+    s->is_encode = false;
+    s->fence = fence;
+    s->job_id = job_id;
+    s->output_buf = job->output_buf;
+    s->output_buf_bytes = job->output_buf_bytes;
+    s->copy_output_cb = job->copy_output_cb;
+    s->release_output_cb = job->release_output_cb;
+    s->copy_output_ctx = job->copy_output_ctx;
+    s->out_width = w;
+    s->out_height = h;
+    s->out_y_pitch = y_pitch;
+    s->out_uv_pitch = uv_pitch;
+    s->out_chroma_offset = chroma_off;
+    s->out_bit_depth = session->profile.bit_depth;
     *out_fence = fence;
     pthread_mutex_unlock(&session->lock);
     return GARNET_VCN5_OK;
@@ -2133,137 +2312,182 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_encode(struct garnet_vcn5_ses
                                                           const struct garnet_vcn5_encode_job *job,
                                                           uint64_t *out_fence) {
     if (out_fence) *out_fence = 0ull;
-    if (!session || !job || !out_fence || !job->input_luma || job->input_luma_bytes == 0u ||
-        !job->input_chroma || job->input_chroma_bytes == 0u ||
+    if (!session || !job || !job->input_luma || !job->input_chroma ||
+        job->input_luma_bytes == 0u || job->input_chroma_bytes == 0u || !out_fence ||
         session->profile.direction != GARNET_VCN5_DIR_ENCODE) {
         return GARNET_VCN5_ERR_INVALID_ARG;
     }
 
+    const int slot_idx = acquire_session_slot(session, job->timeout_ns);
+    if (slot_idx < 0)
+        return session->poisoned ? GARNET_VCN5_ERR_POISONED : GARNET_VCN5_ERR_BUSY;
+
     pthread_mutex_lock(&session->lock);
-    if (!session->client || session->client->poisoned) {
+    if (session->poisoned) {
         pthread_mutex_unlock(&session->lock);
         return GARNET_VCN5_ERR_POISONED;
     }
 
-    const uint32_t sidx = acquire_session_slot_locked(session);
-    if (sidx == GARNET_VCN5_MAX_INFLIGHT) {
-        pthread_mutex_unlock(&session->lock);
-        return GARNET_VCN5_ERR_BUSY;
-    }
+    struct garnet_vcn5_session_slot *s = &session->slots[slot_idx];
+    const uint32_t sample_bytes = (session->profile.bit_depth >= 10u) ? 2u : 1u;
+    const uint32_t w = session->profile.width;
+    const uint32_t h = session->profile.height;
+    const uint32_t align_w = (session->profile.codec == GARNET_VCN5_CODEC_H264) ? 16u : 64u;
+    const uint32_t coded_w = align_up_u32(w, align_w);
+    const uint32_t coded_h = align_up_u32(h, 16u);
+    const uint32_t in_luma_pitch = job->luma_pitch ? job->luma_pitch : align_up_u32(w, 64u);
+    const uint32_t in_chroma_pitch = job->chroma_pitch ? job->chroma_pitch : ((in_luma_pitch + 1u) / 2u);
 
-    struct vcn5_session_slot *slot = &session->slots[sidx];
-    memset(slot, 0, sizeof(*slot));
-
-    const uint32_t pic_w = session->profile.width;
-    const uint32_t pic_h = session->profile.height;
-    const uint32_t coded_w = align_up_u32(pic_w, 16u);
-    const uint32_t coded_h = align_up_u32(pic_h, 16u);
-    const uint32_t sample_bytes = (session->profile.bit_depth == 10u) ? 2u : 1u;
-    const uint32_t luma_pitch = job->luma_pitch ? job->luma_pitch : align_up_u32(pic_w, 256u);
-    const uint32_t chroma_pitch = job->chroma_pitch ? job->chroma_pitch : ((luma_pitch + 1u) / 2u);
-    const uint32_t req_luma_bytes = luma_pitch * pic_h * sample_bytes;
-    const uint32_t req_chroma_bytes = chroma_pitch * 2u * ((pic_h + 1u) / 2u) * sample_bytes;
-    const uint32_t chroma_off = align_up_u32(req_luma_bytes, 256u);
-    const uint64_t in_total = (uint64_t)chroma_off + (uint64_t)req_chroma_bytes;
+    const uint64_t in_luma_req = align_up_u64((uint64_t)in_luma_pitch * h * sample_bytes, 256ull);
+    const uint64_t in_chroma_req = align_up_u64((uint64_t)in_chroma_pitch * 2ull * ((h + 1u) / 2u) * sample_bytes, 256ull);
+    const uint64_t in_total = align_up_u64(in_luma_req + in_chroma_req, GARNET_VCN5_PAGE_ALIGN);
     const uint32_t bs_size = (job->out_bitstream_capacity >= GARNET_VCN5_ENC_BS_MIN_BYTES &&
                               job->out_bitstream_capacity <= GARNET_VCN5_MAX_BITSTREAM_BYTES)
-                                 ? (uint32_t)job->out_bitstream_capacity
+                                 ? (uint32_t)align_up_u64(job->out_bitstream_capacity, GARNET_VCN5_PAGE_ALIGN)
                                  : GARNET_VCN5_ENC_BS_MIN_BYTES;
 
-    const uint32_t vm_rw = RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE;
-    const uint32_t vm_exec = vm_rw | RDNA4N_VM_PAGE_EXECUTABLE;
-
-    enum garnet_vcn5_status st = garnet_vcn5_bo_alloc(
-        session->client, GARNET_VCN5_SLOT_IB_BYTES, GARNET_VCN5_PAGE_ALIGN,
-        RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_CPU_ACCESS_REQUIRED, vm_exec, &slot->ib_bo);
-    if (st == GARNET_VCN5_OK) {
-        st = garnet_vcn5_bo_alloc(session->client, in_total, GARNET_VCN5_PAGE_ALIGN,
-                                  RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_CPU_ACCESS_REQUIRED, vm_rw, &slot->payload_bo);
-    }
-    if (st == GARNET_VCN5_OK) {
-        st = garnet_vcn5_bo_alloc(session->client, bs_size, GARNET_VCN5_PAGE_ALIGN,
-                                  RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_CPU_ACCESS_REQUIRED, vm_rw, &slot->output_bo);
-    }
-    if (st == GARNET_VCN5_OK) {
-        st = garnet_vcn5_bo_alloc(session->client, GARNET_VCN5_SLOT_FEEDBACK_BYTES, GARNET_VCN5_PAGE_ALIGN,
-                                  RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_CPU_ACCESS_REQUIRED, vm_rw, &slot->feedback_bo);
-    }
+    enum garnet_vcn5_status st = ensure_pooled_bo(session->client, &s->ib_bo,
+                                                  GARNET_VCN5_SLOT_IB_BYTES, GARNET_VCN5_PAGE_ALIGN);
+    if (st == GARNET_VCN5_OK)
+        st = ensure_pooled_bo(session->client, &s->target_bo, in_total, GARNET_VCN5_PAGE_ALIGN);
+    if (st == GARNET_VCN5_OK)
+        st = ensure_pooled_bo(session->client, &s->bs_bo, bs_size, GARNET_VCN5_PAGE_ALIGN);
+    if (st == GARNET_VCN5_OK)
+        st = ensure_pooled_bo(session->client, &s->fb_bo, GARNET_VCN5_SLOT_FEEDBACK_BYTES, GARNET_VCN5_PAGE_ALIGN);
     if (st != GARNET_VCN5_OK) {
-        free_session_slot_bos(session->client, slot);
         pthread_mutex_unlock(&session->lock);
         return st;
     }
 
-    const size_t copy_y = (job->input_luma_bytes <= req_luma_bytes) ? job->input_luma_bytes : (size_t)req_luma_bytes;
-    const size_t copy_uv = (job->input_chroma_bytes <= req_chroma_bytes) ? job->input_chroma_bytes : (size_t)req_chroma_bytes;
-    memset(slot->payload_bo.cpu_ptr, 0, (size_t)in_total);
-    memcpy(slot->payload_bo.cpu_ptr, job->input_luma, copy_y);
-    memcpy((uint8_t *)slot->payload_bo.cpu_ptr + chroma_off, job->input_chroma, copy_uv);
-    memset(slot->feedback_bo.cpu_ptr, 0, GARNET_VCN5_ENC_FEEDBACK_BYTES);
+    const size_t copy_luma = (job->input_luma_bytes <= in_luma_req)
+                                 ? job->input_luma_bytes
+                                 : (size_t)in_luma_req;
+    const size_t copy_chroma = (job->input_chroma_bytes <= in_chroma_req)
+                                   ? job->input_chroma_bytes
+                                   : (size_t)in_chroma_req;
+    memcpy(s->target_bo.cpu_ptr, job->input_luma, copy_luma);
+    memcpy((uint8_t *)s->target_bo.cpu_ptr + in_luma_req, job->input_chroma, copy_chroma);
+    memset(s->fb_bo.cpu_ptr, 0, GARNET_VCN5_ENC_FEEDBACK_BYTES);
 
-    const bool is_idr = job->force_keyframe || !session->has_prior_enc_key;
-    const uint32_t recon_idx = is_idr ? 0u : (session->last_enc_recon_idx ^ 1u);
-    const uint32_t ref_l0 = session->last_enc_recon_idx;
+    const bool is_idr = job->force_keyframe || !session->enc_has_ref;
+    const uint32_t recon_idx = session->enc_recon_idx & 1u;
+    const uint32_t ref_l0_idx = session->enc_last_ref_idx & 1u;
+    uint32_t frame_num = is_idr ? 0u : (session->enc_frame_num + 1u);
+    int32_t poc = is_idr ? 0 : (session->enc_poc + (session->profile.codec == GARNET_VCN5_CODEC_H264 ? 2 : 1));
+    uint16_t idr_id = is_idr ? (uint16_t)(session->enc_idr_id + 1u) : session->enc_idr_id;
 
-    struct garnet_vcn5_encode_frame_desc ed;
-    memset(&ed, 0, sizeof(ed));
-    ed.codec = session->profile.codec;
-    ed.coded_width = coded_w;
-    ed.coded_height = coded_h;
-    ed.pad_width = coded_w - pic_w;
-    ed.pad_height = coded_h - pic_h;
-    ed.bit_depth = session->profile.bit_depth;
-    ed.full_range = session->profile.full_range;
-    ed.pic_type = is_idr ? GARNET_VCN5_ENC_PIC_IDR : GARNET_VCN5_ENC_PIC_P;
-    ed.task_id = ++session->task_counter;
-    ed.allowed_max_bs = bs_size;
-    ed.bs_size = bs_size;
-    ed.in_luma_pitch = luma_pitch;
-    ed.in_chroma_pitch = chroma_pitch;
-    ed.recon_idx = recon_idx;
-    ed.num_recon_slots = 2u;
-    ed.ref_l0_idx = ref_l0;
-    ed.session_ctx_va = session->ctx_bo.gpu_va;
-    ed.in_luma_va = slot->payload_bo.gpu_va;
-    ed.in_chroma_va = slot->payload_bo.gpu_va + chroma_off;
-    ed.bs_va = slot->output_bo.gpu_va;
-    ed.fb_va = slot->feedback_bo.gpu_va;
-    ed.dpb_luma_pitch = session->dpb_luma_pitch;
-    for (uint32_t i = 0u; i < 2u; ++i) {
-        const uint64_t base = session->dpb_bo.gpu_va + (uint64_t)i * (uint64_t)session->dpb_slot_stride;
-        ed.dpb_luma_va[i] = base;
-        ed.dpb_chroma_va[i] = base + session->dpb_chroma_off;
-        ed.dpb_meta_va[i] = base + session->dpb_meta_off;
+    struct garnet_vcn5_encode_frame_desc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.codec = session->profile.codec;
+    desc.coded_width = coded_w;
+    desc.coded_height = coded_h;
+    desc.pad_width = coded_w - w;
+    desc.pad_height = coded_h - h;
+    desc.bit_depth = session->profile.bit_depth;
+    desc.full_range = session->profile.full_range;
+    desc.pic_type = is_idr ? GARNET_VCN5_ENC_PIC_IDR : GARNET_VCN5_ENC_PIC_P;
+    desc.task_id = session->task_counter++;
+    desc.allowed_max_bs = bs_size;
+    desc.bs_size = bs_size;
+    desc.in_luma_pitch = in_luma_pitch;
+    desc.in_chroma_pitch = in_chroma_pitch;
+    desc.recon_idx = recon_idx;
+    desc.num_recon_slots = 2u;
+    desc.ref_l0_idx = ref_l0_idx;
+    desc.session_ctx_va = session->session_ctx_bo.gpu_va;
+    desc.in_luma_va = s->target_bo.gpu_va;
+    desc.in_chroma_va = s->target_bo.gpu_va + in_luma_req;
+    desc.bs_va = s->bs_bo.gpu_va;
+    desc.fb_va = s->fb_bo.gpu_va;
+    desc.dpb_luma_pitch = session->enc_dpb_pitch;
+    for (uint32_t i = 0; i < 2u; ++i) {
+        desc.dpb_luma_va[i] = session->enc_recon_bos[i].gpu_va;
+        desc.dpb_chroma_va[i] = desc.dpb_luma_va[i] + session->enc_dpb_luma_bytes;
+        desc.dpb_meta_va[i] = desc.dpb_chroma_va[i] + session->enc_dpb_chroma_bytes;
     }
+    desc.frame_num = frame_num;
+    desc.poc = poc;
+    desc.idr_pic_id = idr_id;
+    desc.qp = job->qp;
+    desc.profile_idc = session->profile.profile_idc;
+    desc.level_idc = session->profile.level_idc;
+    desc.cabac = session->profile.cabac;
+    desc.is_reference = true;
+    desc.rc = job->has_rc_override ? job->rc_override : session->profile.rc;
+    desc.h264_enc = job->h264_enc;
+    desc.h265_enc = job->h265_enc;
 
     const uint32_t ib_dw = garnet_vcn5_build_encode_frame_ib(
-        (uint32_t *)slot->ib_bo.cpu_ptr, (uint32_t)(slot->ib_bo.size / 4u), &ed);
+        (uint32_t *)s->ib_bo.cpu_ptr, (uint32_t)(s->ib_bo.size / 4ull), &desc);
     if (ib_dw == 0u) {
-        free_session_slot_bos(session->client, slot);
         pthread_mutex_unlock(&session->lock);
         return GARNET_VCN5_ERR_INVALID_IB;
     }
 
-    uint64_t jid = 0ull;
-    st = garnet_vcn5_client_submit_ib(session->client, &slot->ib_bo, ib_dw, &jid);
+    size_t param_hdr_bytes = 0u;
+    if (job->prepend_param_sets && is_idr) {
+        if (session->profile.codec == GARNET_VCN5_CODEC_H264) {
+            param_hdr_bytes = garnet_vcn5_serialize_h264_sps_pps(
+                job->h264_enc, w, h, session->profile.profile_idc, session->profile.level_idc,
+                session->profile.cabac, session->profile.full_range,
+                s->param_hdr, sizeof(s->param_hdr));
+        } else {
+            param_hdr_bytes = garnet_vcn5_serialize_hevc_vps_sps_pps(
+                job->h265_enc, w, h, session->profile.bit_depth, session->profile.level_idc,
+                session->profile.full_range, s->param_hdr, sizeof(s->param_hdr));
+        }
+        if (param_hdr_bytes == 0u) {
+            pthread_mutex_unlock(&session->lock);
+            return GARNET_VCN5_ERR_INVALID_IB;
+        }
+    }
+
+    uint64_t job_id = 0ull;
+    st = garnet_vcn5_client_submit_ib(session->client, &s->ib_bo, ib_dw, &job_id);
+    if (st == GARNET_VCN5_ERR_BUSY) {
+        uint64_t oldest = UINT64_MAX;
+        for (uint32_t i = 0; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; ++i) {
+            if (session->slots[i].in_use && session->slots[i].fence < oldest)
+                oldest = session->slots[i].fence;
+        }
+        pthread_mutex_unlock(&session->lock);
+        if (oldest != UINT64_MAX) {
+            bool done = false;
+            size_t enc_b = 0u;
+            (void)garnet_vcn5_session_query_fence(session, oldest, true,
+                                                  job->timeout_ns ? job->timeout_ns : GARNET_VCN5_DEFAULT_TIMEOUT_NS,
+                                                  &done, &enc_b);
+        }
+        pthread_mutex_lock(&session->lock);
+        st = garnet_vcn5_client_submit_ib(session->client, &s->ib_bo, ib_dw, &job_id);
+    }
     if (st != GARNET_VCN5_OK) {
-        free_session_slot_bos(session->client, slot);
+        if (st != GARNET_VCN5_ERR_BUSY) {
+            session->poisoned = true;
+            session->fallback_reason = GARNET_VCN5_FALLBACK_SUBMIT_ERROR;
+        }
         pthread_mutex_unlock(&session->lock);
         return st;
     }
 
-    const uint64_t fence = ++session->next_fence_id;
-    slot->active = true;
-    slot->is_encode = true;
-    slot->fence_id = fence;
-    slot->job_id = jid;
-    slot->caller_out_buf = job->out_bitstream;
-    slot->caller_out_cap = job->out_bitstream_capacity;
-    slot->copy_bytes = bs_size;
+    session->enc_frame_num = frame_num;
+    session->enc_poc = poc;
+    session->enc_idr_id = idr_id;
+    session->enc_last_ref_idx = recon_idx;
+    session->enc_recon_idx = (recon_idx ^ 1u);
+    session->enc_has_ref = true;
 
-    session->has_prior_enc_key = true;
-    session->last_enc_recon_idx = recon_idx;
-
+    const uint64_t fence = session->next_fence++;
+    s->in_use = true;
+    s->is_encode = true;
+    s->is_idr = is_idr;
+    s->prepend_param_sets = job->prepend_param_sets;
+    s->fence = fence;
+    s->job_id = job_id;
+    s->out_bitstream = job->out_bitstream;
+    s->out_bitstream_capacity = job->out_bitstream_capacity;
+    s->enc_bs_size = bs_size;
+    s->param_hdr_bytes = param_hdr_bytes;
     *out_fence = fence;
     pthread_mutex_unlock(&session->lock);
     return GARNET_VCN5_OK;
@@ -2280,61 +2504,115 @@ enum garnet_vcn5_status garnet_vcn5_session_query_fence(struct garnet_vcn5_sessi
     if (!session || fence == 0ull) return GARNET_VCN5_ERR_INVALID_ARG;
 
     pthread_mutex_lock(&session->lock);
-    uint32_t found = GARNET_VCN5_MAX_INFLIGHT;
-    for (uint32_t i = 0u; i < GARNET_VCN5_MAX_INFLIGHT; ++i) {
-        if (session->slots[i].active && session->slots[i].fence_id == fence) {
-            found = i;
+    int idx = -1;
+    for (uint32_t i = 0; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; ++i) {
+        if (session->slots[i].in_use && session->slots[i].fence == fence) {
+            idx = (int)i;
             break;
         }
     }
-    if (found == GARNET_VCN5_MAX_INFLIGHT) {
-        const bool already_retired = (fence <= session->next_fence_id);
-        if (out_done) *out_done = already_retired;
+    if (idx < 0) {
+        enum garnet_vcn5_status cached_st = GARNET_VCN5_OK;
+        size_t cached_enc = 0u;
+        if (lookup_retired_locked(session, fence, &cached_st, &cached_enc)) {
+            pthread_mutex_unlock(&session->lock);
+            if (out_done) *out_done = true;
+            if (out_encoded_bytes) *out_encoded_bytes = cached_enc;
+            return cached_st;
+        }
+        const bool already_retired = (fence < session->next_fence);
         pthread_mutex_unlock(&session->lock);
+        if (out_done) *out_done = already_retired;
         return already_retired ? GARNET_VCN5_OK : GARNET_VCN5_ERR_INVALID_ARG;
     }
 
-    const uint64_t wait_ns = wait ? (timeout_ns ? timeout_ns : GARNET_VCN5_DEFAULT_TIMEOUT_NS) : 0ull;
-    bool done = false;
-    const enum garnet_vcn5_status st = garnet_vcn5_client_wait_job(
-        session->client, session->slots[found].job_id, wait_ns, &done);
-    if (st != GARNET_VCN5_OK) {
-        free_session_slot_bos(session->client, &session->slots[found]);
-        pthread_mutex_unlock(&session->lock);
-        return st;
-    }
-    if (done) {
-        complete_session_slot_locked(session, &session->slots[found], out_encoded_bytes);
-        if (out_done) *out_done = true;
-    } else if (out_done) {
-        *out_done = false;
-    }
+    const uint64_t job_id = session->slots[idx].job_id;
+    const uint64_t eff_timeout = wait ? (timeout_ns ? timeout_ns : GARNET_VCN5_DEFAULT_TIMEOUT_NS) : 0ull;
+
+    /* Unlock session->lock around blocking wait_job so concurrent submitters are never stalled! */
+    session->active_waiters++;
     pthread_mutex_unlock(&session->lock);
-    return GARNET_VCN5_OK;
+
+    bool done = false;
+    const enum garnet_vcn5_status wst =
+        garnet_vcn5_client_wait_job(session->client, job_id, eff_timeout, &done);
+
+    pthread_mutex_lock(&session->lock);
+    if (session->active_waiters > 0u) session->active_waiters--;
+    if (session->active_waiters == 0u && session->closing)
+        pthread_cond_broadcast(&session->waiter_cv);
+
+    /* Re-locate slot in case another thread retired it while we waited unlocked */
+    idx = -1;
+    for (uint32_t i = 0; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; ++i) {
+        if (session->slots[i].in_use && session->slots[i].fence == fence) {
+            idx = (int)i;
+            break;
+        }
+    }
+    if (idx < 0) {
+        enum garnet_vcn5_status cached_st = GARNET_VCN5_OK;
+        size_t cached_enc = 0u;
+        if (lookup_retired_locked(session, fence, &cached_st, &cached_enc)) {
+            pthread_mutex_unlock(&session->lock);
+            if (out_done) *out_done = true;
+            if (out_encoded_bytes) *out_encoded_bytes = cached_enc;
+            return cached_st;
+        }
+        pthread_mutex_unlock(&session->lock);
+        if (out_done) *out_done = true;
+        return wst;
+    }
+
+    if (wst != GARNET_VCN5_OK) {
+        session->poisoned = true;
+        session->wedged = true;
+        session->fallback_reason = (wst == GARNET_VCN5_ERR_TIMEOUT)
+                                       ? GARNET_VCN5_FALLBACK_TIMEOUT
+                                       : GARNET_VCN5_FALLBACK_WAIT_ERROR;
+        /* Quarantine wedged slot BOs on timeout/wait error (ZERO UNMAP/BOFREE while GPU may DMA!). */
+        destroy_slot_bos(session->client, &session->slots[idx], true);
+        record_retired_locked(session, fence, wst, 0u);
+        pthread_mutex_unlock(&session->lock);
+        return wst;
+    }
+
+    if (!done) {
+        if (out_done) *out_done = false;
+        pthread_mutex_unlock(&session->lock);
+        return GARNET_VCN5_OK;
+    }
+
+    size_t encoded = 0u;
+    const enum garnet_vcn5_status fst = finalize_slot_locked(session, &session->slots[idx], &encoded);
+    if (out_done) *out_done = true;
+    if (out_encoded_bytes) *out_encoded_bytes = encoded;
+    pthread_mutex_unlock(&session->lock);
+    return fst;
 }
 
 enum garnet_vcn5_status garnet_vcn5_session_flush(struct garnet_vcn5_session *session,
                                                   uint64_t timeout_ns) {
     if (!session) return GARNET_VCN5_ERR_INVALID_ARG;
     const uint64_t eff_timeout = timeout_ns ? timeout_ns : GARNET_VCN5_DEFAULT_TIMEOUT_NS;
+
     for (;;) {
-        uint64_t next_fence = 0ull;
+        uint64_t fence = 0ull;
         pthread_mutex_lock(&session->lock);
-        for (uint32_t i = 0u; i < GARNET_VCN5_MAX_INFLIGHT; ++i) {
-            if (session->slots[i].active) {
-                if (next_fence == 0ull || session->slots[i].fence_id < next_fence) {
-                    next_fence = session->slots[i].fence_id;
-                }
+        for (uint32_t i = 0; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; ++i) {
+            if (session->slots[i].in_use) {
+                fence = session->slots[i].fence;
+                break;
             }
         }
         pthread_mutex_unlock(&session->lock);
-        if (next_fence == 0ull) return GARNET_VCN5_OK;
+        if (fence == 0ull) return GARNET_VCN5_OK;
+
         bool done = false;
-        const enum garnet_vcn5_status st = garnet_vcn5_session_query_fence(
-            session, next_fence, true, eff_timeout, &done, NULL);
-        if (st != GARNET_VCN5_OK || !done) {
-            return (st != GARNET_VCN5_OK) ? st : GARNET_VCN5_ERR_TIMEOUT;
-        }
+        size_t enc_b = 0u;
+        const enum garnet_vcn5_status st =
+            garnet_vcn5_session_query_fence(session, fence, true, eff_timeout, &done, &enc_b);
+        if (st != GARNET_VCN5_OK) return st;
     }
 }
 
@@ -2344,4 +2622,9 @@ void garnet_vcn5_session_get_stats(const struct garnet_vcn5_session *session,
     memset(out_stats, 0, sizeof(*out_stats));
     if (!session || !session->client) return;
     garnet_vcn5_client_get_stats(session->client, out_stats);
+    pthread_mutex_lock((pthread_mutex_t *)&session->lock);
+    if (session->fallback_reason != GARNET_VCN5_FALLBACK_NONE) {
+        out_stats->fallback_reason = session->fallback_reason;
+    }
+    pthread_mutex_unlock((pthread_mutex_t *)&session->lock);
 }

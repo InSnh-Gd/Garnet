@@ -8,6 +8,7 @@
 
 #include "garnet_va_gva_bridge.h"
 #include "garnet_vcn5_native.h"
+#include "garnet_vt_h264.h"
 #include "amd/garnet_vcn_queue_pure.h"
 
 struct mock_ctx_obj {
@@ -2308,7 +2309,16 @@ static void gva_vcn5_mock_assert_clean(const struct gva_vcn5_mock *m) {
 }
 
 static void gva_vcn5_mock_destroy(struct gva_vcn5_mock *m) {
-    gva_vcn5_mock_assert_clean(m);
+    assert(m->liveHandles == 0u);
+    assert(m->liveCtxs == 0u);
+    assert(m->openCalls == m->closeCalls);
+    /* Free any host-side buffers of BOs intentionally quarantined after timeout wedge. */
+    for (uint32_t i = 0u; i < m->boCount; ++i) {
+        if (m->bos[i].buf) {
+            free(m->bos[i].buf);
+            m->bos[i].buf = NULL;
+        }
+    }
     pthread_mutex_destroy(&m->lock);
 }
 
@@ -2542,11 +2552,27 @@ static struct garnet_vcn5_transport make_gva_vcn5_transport(struct gva_vcn5_mock
     return t;
 }
 
+static const uint8_t kGvaH264Sps[] = {
+    0x67, 0x64, 0x00, 0x0d, 0xac, 0xd9, 0x41, 0x41, 0x9f, 0x9f, 0x01, 0x10, 0x00,
+    0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0xc0, 0xf1, 0x42, 0x99, 0x60
+};
+static const uint8_t kGvaH264Pps[] = { 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0 };
+static const uint8_t kGvaH264IdrAnnexB[] = {
+    0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x27, 0xff, 0xfe, 0xf5,
+    0xb1, 0x7c, 0x0a, 0x6a, 0xe9, 0xea, 0x8a, 0x0c, 0xe8, 0x32, 0x2e, 0xe1,
+    0x97, 0x24, 0xc9, 0xae, 0xb6, 0x22, 0xe2, 0x6d, 0x00, 0xc0, 0x00, 0x45,
+    0xc7, 0x37, 0x2a, 0x58, 0xa1, 0x9a, 0x85, 0x36, 0xa8, 0x05, 0xc4, 0x00,
+    0x00, 0xc5, 0x8a, 0xe0, 0x09, 0x5c, 0x16, 0x52, 0x08, 0x0e, 0xc9
+};
+
 struct gva_hybrid_ctx {
     enum garnet_avd_route route;
     uint32_t width;
     uint32_t height;
     struct garnet_vcn5_session *nativeSess;
+    struct garnet_vt_h264_parameters h264Params;
+    struct garnet_vt_h264_dpb h264Dpb;
+    bool hasH264Params;
     bool nativeActive;
     enum garnet_vcn5_fallback_reason fallbackReason;
 };
@@ -2599,6 +2625,9 @@ static int32_t hybrid_create_ctx(void *u, void *dev, const struct garnet_va_gva_
     prof.bit_depth = d->bitDepth ? d->bitDepth : 8u;
     if (d->route == GARNET_AVD_ROUTE_H264_DECODE) {
         prof.codec = GARNET_VCN5_CODEC_H264; prof.direction = GARNET_VCN5_DIR_DECODE;
+        assert(garnet_vt_h264_parameters_init(&c->h264Params, kGvaH264Sps, sizeof(kGvaH264Sps),
+                                              kGvaH264Pps, sizeof(kGvaH264Pps)) == VK_SUCCESS);
+        c->hasH264Params = true;
     } else if (d->route == GARNET_AVD_ROUTE_HEVC_DECODE) {
         prof.codec = GARNET_VCN5_CODEC_HEVC; prof.direction = GARNET_VCN5_DIR_DECODE;
     } else if (d->route == GARNET_AVD_ROUTE_H264_ENCODE) {
@@ -2641,21 +2670,30 @@ static int32_t hybrid_submit(void *u, void *dev, const struct garnet_va_gva_subm
         if (c->route == GARNET_AVD_ROUTE_H264_DECODE || c->route == GARNET_AVD_ROUTE_HEVC_DECODE) {
             struct garnet_vcn5_decode_job ds;
             memset(&ds, 0, sizeof(ds));
-            static const uint8_t kBs[16] = { 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21 };
-            ds.bitstream = d->bitstreamData ? (const uint8_t *)d->bitstreamData : kBs;
-            ds.bitstream_bytes = d->bitstreamBytes ? d->bitstreamBytes : sizeof(kBs);
+            ds.bitstream = d->bitstreamData ? (const uint8_t *)d->bitstreamData : kGvaH264IdrAnnexB;
+            ds.bitstream_bytes = d->bitstreamBytes ? d->bitstreamBytes : sizeof(kGvaH264IdrAnnexB);
             ds.width = c->width;
             ds.height = c->height;
             ds.y_pitch = 768u;
             ds.uv_pitch = 768u;
             ds.chroma_offset = 768u * c->height;
             ds.is_idr = true;
+            if (c->hasH264Params) {
+                ds.h264_params = &c->h264Params;
+                ds.h264_dpb = &c->h264Dpb;
+            }
             st = garnet_vcn5_session_submit_decode(c->nativeSess, &ds, &jobId);
         } else {
+            static uint8_t kEncY[768u * 360u];
+            static uint8_t kEncUV[768u * 180u];
             struct garnet_vcn5_encode_job es;
             memset(&es, 0, sizeof(es));
+            es.input_luma = kEncY;
+            es.input_luma_bytes = sizeof(kEncY);
+            es.input_chroma = kEncUV;
+            es.input_chroma_bytes = sizeof(kEncUV);
             es.luma_pitch = 768u;
-            es.chroma_pitch = 768u;
+            es.chroma_pitch = 384u;
             es.force_keyframe = true;
             es.qp = 26;
             st = garnet_vcn5_session_submit_encode(c->nativeSess, &es, &jobId);
@@ -2873,7 +2911,7 @@ static void test_vcn5_native_primary_and_fallback(void) {
     assert(AVD_DestroyAVDAccelerator(accel) == GARNET_AVD_OK);
     gva_vcn5_mock_assert_clean(&gm);
 
-    /* (F) Mid-stream native wait timeout -> tears down native cleanly (0 leaks) and latches fallback. */
+    /* (F) Mid-stream native wait timeout -> quarantines wedged DMA BOs, closes conn/ctx, latches fallback. */
     accel = NULL; dp = NULL;
     assert(AVD_CreateAVDAccelerator(&accel, &cin, &cap) == GARNET_AVD_OK);
     dpIn.accelerator = accel;
@@ -2891,6 +2929,7 @@ static void test_vcn5_native_primary_and_fallback(void) {
         assert(gva_query_one_token(accel, dp, tok) == GARNET_AVD_CMD_STATUS_FAILED);
         assert(!hs.lastCtx->nativeActive);
         assert(hs.lastFallbackReason == GARNET_VCN5_FALLBACK_TIMEOUT);
+        assert(gm.liveHandles == 0u && gm.liveCtxs == 0u && gm.liveBos > 0u);
         gm.timeoutWaitAt = 0u;
         /* Next frame seamlessly executes on latched Vulkan fallback. */
         const uint32_t vkBefore2 = hs.vkFallbackSubmits;

@@ -80,6 +80,27 @@ const StdVideoH265PictureParameterSet *garnet_vt_h265_find_pps(
     const struct garnet_vt_h265_parameters *parameters, uint8_t ppsId);
 VkResult garnet_vt_h265_decode_session(const struct garnet_video_device *device,
                                       const struct garnet_vt_h265_parameters *parameters, struct garnet_vt_session *session);
+struct garnet_vt_h265_native_plan {
+    const StdVideoH265SequenceParameterSet *sps;
+    const StdVideoH265PictureParameterSet *pps;
+    StdVideoDecodeH265PictureInfo picture;
+    uint32_t setupSlot;
+    uint32_t refSlots[16];
+    StdVideoDecodeH265ReferenceInfo refInfos[16];
+    uint32_t refCount;
+    uint32_t maxDecPicBufferingMinus1;
+    StdVideoH265ScalingLists scalingLists;
+    bool hasScalingLists;
+    bool reset;
+    struct garnet_vt_h265_dpb nextDpb;
+};
+
+VkResult garnet_vt_h265_plan_frame(const struct garnet_vt_h265_parameters *parameters,
+                                   const uint8_t *bitstream, size_t bytes,
+                                   const uint32_t *offsets, uint32_t count,
+                                   const struct garnet_vt_h265_dpb *state,
+                                   struct garnet_vt_h265_native_plan *plan);
+
 VkResult garnet_vt_record_h265(const struct garnet_video_device *device, const struct garnet_vt_session *session,
                               const struct garnet_vt_h265_parameters *parameters, VkCommandBuffer commands,
                               const struct garnet_vt_bitstream *bitstream, size_t bytes, const uint32_t *offsets,
