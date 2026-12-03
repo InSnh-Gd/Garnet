@@ -37,8 +37,10 @@ typedef struct {
     uint64_t        gtt_heap_bytes;
     uint64_t        bar0_bytes;
     bool            enable_all_v14_features;
+    bool            expose_lazy_mem_type;
     bool            inject_device_lost;
     bool            inject_compile_required;
+    bool            inject_incompatible_shader_binary;
     int             inject_oom_countdown; /* >0: fail allocateMemory when countdown hits 0 */
     int             inject_fsync_errno;   /* non-zero: mock fsync returns -1 with this errno */
     uint64_t        mock_clock_ns;
@@ -57,6 +59,36 @@ typedef struct {
     VkPipelineStageFlags last_barrier_dst_stage;
     uint32_t        last_dispatch_grid[3];
     uint32_t        double_free_errors;
+
+    /* Modern GFX12 extension call telemetry. */
+    uint32_t        begin_rendering_calls;
+    uint32_t        end_rendering_calls;
+    uint32_t        local_read_loc_calls;
+    uint32_t        local_read_inp_calls;
+    uint32_t        last_local_read_color_cnt;
+    uint32_t        last_local_read_locs[8];
+    uint32_t        last_local_read_inps[8];
+    uint32_t        create_shader_spirv_calls;
+    uint32_t        create_shader_binary_calls;
+    uint32_t        create_shader_linked_calls;
+    uint32_t        bind_shaders_calls;
+    uint32_t        last_bind_shader_count;
+    uint32_t        eds3_polygon_mode_calls;
+    uint32_t        eds3_depth_clamp_calls;
+    uint32_t        eds3_blend_en_calls;
+    uint32_t        eds3_blend_eq_calls;
+    uint32_t        eds3_write_mask_calls;
+    uint32_t        eds3_rast_samples_calls;
+    uint32_t        eds3_sample_mask_calls;
+    uint32_t        eds3_alpha_to_cov_calls;
+    uint32_t        get_desc_calls;
+    uint32_t        bind_desc_buf_calls;
+    uint32_t        set_desc_offset_calls;
+    VkDeviceAddress last_desc_buf_addrs[2];
+    VkDeviceSize    last_desc_offsets[4];
+    uint32_t        last_desc_buf_indices[4];
+    uint32_t        last_desc_set_count;
+    VkBufferUsageFlags last_buf_usage;
 
     /* Simulated environment overrides (key=value pairs). */
     const char     *env_keys[16];

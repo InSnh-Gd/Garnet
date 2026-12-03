@@ -245,6 +245,29 @@ typedef struct gm_vk_dispatch {
     PFN_vkCopyImageToMemoryEXT                       copy_image_to_memory;
     PFN_vkTransitionImageLayoutEXT                   transition_image_layout;
     PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR get_pd_coop_matrix_props;
+    /* VK_KHR_dynamic_rendering_local_read */
+    PFN_vkCmdSetRenderingAttachmentLocationsKHR      cmd_set_rendering_attachment_locations;
+    PFN_vkCmdSetRenderingInputAttachmentIndicesKHR   cmd_set_rendering_input_attachment_indices;
+    /* VK_EXT_shader_object */
+    PFN_vkCreateShadersEXT                           create_shaders;
+    PFN_vkDestroyShaderEXT                           destroy_shader;
+    PFN_vkGetShaderBinaryDataEXT                     get_shader_binary_data;
+    PFN_vkCmdBindShadersEXT                          cmd_bind_shaders;
+    /* VK_EXT_extended_dynamic_state3 */
+    PFN_vkCmdSetPolygonModeEXT                       cmd_set_polygon_mode;
+    PFN_vkCmdSetDepthClampEnableEXT                  cmd_set_depth_clamp_enable;
+    PFN_vkCmdSetColorBlendEnableEXT                  cmd_set_color_blend_enable;
+    PFN_vkCmdSetColorBlendEquationEXT                cmd_set_color_blend_equation;
+    PFN_vkCmdSetColorWriteMaskEXT                    cmd_set_color_write_mask;
+    PFN_vkCmdSetRasterizationSamplesEXT              cmd_set_rasterization_samples;
+    PFN_vkCmdSetSampleMaskEXT                        cmd_set_sample_mask;
+    PFN_vkCmdSetAlphaToCoverageEnableEXT             cmd_set_alpha_to_coverage_enable;
+    /* VK_EXT_descriptor_buffer */
+    PFN_vkGetDescriptorSetLayoutSizeEXT              get_descriptor_set_layout_size;
+    PFN_vkGetDescriptorSetLayoutBindingOffsetEXT     get_descriptor_set_layout_binding_offset;
+    PFN_vkGetDescriptorEXT                           get_descriptor;
+    PFN_vkCmdBindDescriptorBuffersEXT                cmd_bind_descriptor_buffers;
+    PFN_vkCmdSetDescriptorBufferOffsetsEXT           cmd_set_descriptor_buffer_offsets;
     void (*radv_set_service_class)(const char *service_class);
 } gm_vk_dispatch_t;
 #endif /* GM_HAS_VULKAN */

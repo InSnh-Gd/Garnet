@@ -1,0 +1,707 @@
+/*
+ * gm_shader_object.c - Pure C11 VK_EXT_shader_object + VK_EXT_extended_dynamic_state3
+ * implementation with binary disk caching, linked-stage fallback, and dirty-tracked state.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "gm_shader_object.h"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static bool gm_so_env_killed(const gm_vk_device_t *vkd) {
+    const char *v = (vkd && vkd->plat.getenv_fn)
+                        ? vkd->plat.getenv_fn(vkd->plat.ctx, "GARNET_SHADER_OBJECT")
+                        : getenv("GARNET_SHADER_OBJECT");
+    return v && strcmp(v, "0") == 0;
+}
+
+bool gm_so_is_enabled(const gm_vk_device_t *vkd) {
+    if (!vkd || !vkd->ok) return false;
+    if (!vkd->feats.shader_object) return false;
+    if (!vkd->vk.create_shaders || !vkd->vk.destroy_shader || !vkd->vk.cmd_bind_shaders)
+        return false;
+    if (gm_so_env_killed(vkd)) return false;
+    return true;
+}
+
+bool gm_eds3_is_enabled(const gm_vk_device_t *vkd) {
+    if (!vkd || !vkd->ok) return false;
+    if (!vkd->feats.extended_dynamic_state3) return false;
+    if (gm_so_env_killed(vkd)) return false;
+    return true;
+}
+
+VkShaderStageFlagBits gm_so_stage_to_vk(gm_so_stage_t stage) {
+    switch (stage) {
+    case GM_SO_STAGE_VERTEX:   return VK_SHADER_STAGE_VERTEX_BIT;
+    case GM_SO_STAGE_FRAGMENT: return VK_SHADER_STAGE_FRAGMENT_BIT;
+    case GM_SO_STAGE_MESH:     return VK_SHADER_STAGE_MESH_BIT_EXT;
+    case GM_SO_STAGE_TASK:     return VK_SHADER_STAGE_TASK_BIT_EXT;
+    case GM_SO_STAGE_COMPUTE:  return VK_SHADER_STAGE_COMPUTE_BIT;
+    default:                   return VK_SHADER_STAGE_VERTEX_BIT;
+    }
+}
+
+VkShaderStageFlags gm_so_default_next_stage(gm_so_stage_t stage, bool has_fragment) {
+    switch (stage) {
+    case GM_SO_STAGE_VERTEX:   return has_fragment ? VK_SHADER_STAGE_FRAGMENT_BIT : 0u;
+    case GM_SO_STAGE_TASK:     return VK_SHADER_STAGE_MESH_BIT_EXT;
+    case GM_SO_STAGE_MESH:     return has_fragment ? VK_SHADER_STAGE_FRAGMENT_BIT : 0u;
+    case GM_SO_STAGE_FRAGMENT:
+    case GM_SO_STAGE_COMPUTE:
+    default:                   return 0u;
+    }
+}
+
+bool gm_so_compute_key(const gm_so_stage_desc_t *desc, gm_so_key_t *out_key) {
+    if (!desc || !out_key || !desc->spirv_words || desc->spirv_bytes == 0u ||
+        (desc->spirv_bytes & 3u) != 0u || desc->stage >= GM_SO_STAGE_COUNT) {
+        return false;
+    }
+    memset(out_key, 0, sizeof(*out_key));
+    const char *entry = (desc->entry_point && desc->entry_point[0]) ? desc->entry_point : "main";
+
+    gm_sha256_ctx_t ctx;
+    gm_sha256_init(&ctx);
+    uint32_t meta[4] = {
+        (uint32_t)desc->stage,
+        (uint32_t)desc->next_stage,
+        (uint32_t)desc->flags,
+        (uint32_t)strlen(entry),
+    };
+    gm_sha256_update(&ctx, meta, sizeof(meta));
+    gm_sha256_update(&ctx, entry, strlen(entry));
+    gm_sha256_update(&ctx, &desc->layout_hash, sizeof(desc->layout_hash));
+    gm_sha256_update(&ctx, desc->spirv_words, desc->spirv_bytes);
+    if (desc->spec_info && desc->spec_info->dataSize > 0u && desc->spec_info->pData) {
+        gm_sha256_update(&ctx, desc->spec_info->pData, desc->spec_info->dataSize);
+    }
+    gm_sha256_final(&ctx, out_key->key_sha256);
+
+    out_key->stage = desc->stage;
+    out_key->next_stage = desc->next_stage;
+    out_key->flags = desc->flags;
+    out_key->layout_hash = desc->layout_hash;
+    return true;
+}
+
+static bool gm_so_keys_equal(const gm_so_key_t *a, const gm_so_key_t *b) {
+    return a->stage == b->stage &&
+           a->next_stage == b->next_stage &&
+           a->flags == b->flags &&
+           a->layout_hash == b->layout_hash &&
+           memcmp(a->key_sha256, b->key_sha256, 32u) == 0;
+}
+
+static int gm_so_format_blob_path(const char *dir, const gm_so_key_t *key,
+                                  char *out_path, size_t cap) {
+    if (!dir || !dir[0] || !key || !out_path || cap < 96u) return -EINVAL;
+    char hex[65];
+    gm_hex_encode(key->key_sha256, 32u, hex);
+    int n = snprintf(out_path, cap, "%s/gmso-s%u-%s.bin", dir, (unsigned)key->stage, hex);
+    if (n <= 0 || (size_t)n >= cap) return -ENAMETOOLONG;
+    return 0;
+}
+
+static int gm_so_load_binary_blob(const gm_vk_device_t *vkd,
+                                  const char *path,
+                                  const gm_so_key_t *key,
+                                  uint8_t **out_data,
+                                  size_t *out_len) {
+    *out_data = NULL;
+    *out_len = 0u;
+    if (!vkd || !path || !key) return -EINVAL;
+
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return -errno;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        (uint64_t)st.st_size < sizeof(gm_so_bin_hdr_t)) {
+        close(fd);
+        return -EINVAL;
+    }
+
+    gm_so_bin_hdr_t hdr;
+    if (read(fd, &hdr, sizeof(hdr)) != (ssize_t)sizeof(hdr)) {
+        close(fd);
+        return -EIO;
+    }
+
+    if (hdr.magic != GM_SO_BIN_MAGIC || hdr.version != GM_SO_BIN_VERSION ||
+        hdr.vendor_id != vkd->props.vendorID || hdr.device_id != vkd->props.deviceID ||
+        memcmp(hdr.cache_uuid, vkd->props.pipelineCacheUUID, VK_UUID_SIZE) != 0 ||
+        hdr.stage != (uint32_t)key->stage ||
+        hdr.next_stage != (uint32_t)key->next_stage ||
+        hdr.flags != (uint32_t)key->flags ||
+        hdr.layout_hash != key->layout_hash ||
+        memcmp(hdr.key_sha256, key->key_sha256, 32u) != 0 ||
+        hdr.binary_len == 0u || hdr.binary_len > GM_SO_MAX_BIN_BYTES ||
+        (uint64_t)st.st_size != sizeof(gm_so_bin_hdr_t) + (uint64_t)hdr.binary_len) {
+        close(fd);
+        return -EINVAL;
+    }
+
+    uint8_t *buf = (uint8_t *)malloc(hdr.binary_len);
+    if (!buf) {
+        close(fd);
+        return -ENOMEM;
+    }
+    size_t got = 0u;
+    while (got < hdr.binary_len) {
+        ssize_t n = read(fd, buf + got, hdr.binary_len - got);
+        if (n <= 0) {
+            free(buf);
+            close(fd);
+            return -EIO;
+        }
+        got += (size_t)n;
+    }
+    close(fd);
+
+    if (gm_fnv1a64(buf, hdr.binary_len) != hdr.fnv1a64) {
+        free(buf);
+        return -EINVAL;
+    }
+    *out_data = buf;
+    *out_len = hdr.binary_len;
+    return 0;
+}
+
+static int gm_so_save_binary_blob(const gm_vk_device_t *vkd,
+                                  const char *path,
+                                  const gm_so_key_t *key,
+                                  const uint8_t *data,
+                                  size_t len) {
+    if (!vkd || !path || !key || !data || len == 0u || len > GM_SO_MAX_BIN_BYTES)
+        return -EINVAL;
+
+    char tmp_path[768];
+    int wn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%u", path, (unsigned)getpid());
+    if (wn <= 0 || (size_t)wn >= sizeof(tmp_path)) return -ENAMETOOLONG;
+
+    (void)unlink(tmp_path);
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return -errno;
+
+    gm_so_bin_hdr_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = GM_SO_BIN_MAGIC;
+    hdr.version = GM_SO_BIN_VERSION;
+    hdr.vendor_id = vkd->props.vendorID;
+    hdr.device_id = vkd->props.deviceID;
+    memcpy(hdr.cache_uuid, vkd->props.pipelineCacheUUID, VK_UUID_SIZE);
+    hdr.stage = (uint32_t)key->stage;
+    hdr.next_stage = (uint32_t)key->next_stage;
+    hdr.flags = (uint32_t)key->flags;
+    hdr.binary_len = (uint32_t)len;
+    memcpy(hdr.key_sha256, key->key_sha256, 32u);
+    hdr.layout_hash = key->layout_hash;
+    hdr.fnv1a64 = gm_fnv1a64(data, len);
+
+    if (write(fd, &hdr, sizeof(hdr)) != (ssize_t)sizeof(hdr)) {
+        int e = errno ? errno : EIO;
+        close(fd);
+        (void)unlink(tmp_path);
+        return -e;
+    }
+    size_t sent = 0u;
+    while (sent < len) {
+        ssize_t n = write(fd, data + sent, len - sent);
+        if (n <= 0) {
+            int e = errno ? errno : EIO;
+            close(fd);
+            (void)unlink(tmp_path);
+            return -e;
+        }
+        sent += (size_t)n;
+    }
+
+    int fs_rc = vkd->plat.fsync_fn ? vkd->plat.fsync_fn(vkd->plat.ctx, fd) : fsync(fd);
+    if (fs_rc != 0) {
+        int e = errno;
+        if (e != EPERM && e != EACCES && e != ENOTSUP && e != EOPNOTSUPP && e != EINVAL) {
+            close(fd);
+            (void)unlink(tmp_path);
+            return -e;
+        }
+    }
+    close(fd);
+
+    if (rename(tmp_path, path) != 0) {
+        int e = errno ? errno : EIO;
+        (void)unlink(tmp_path);
+        return -e;
+    }
+    return 0;
+}
+
+void gm_so_mgr_init(gm_so_mgr_t *mgr, gm_vk_device_t *vkd) {
+    if (!mgr) return;
+    memset(mgr, 0, sizeof(*mgr));
+    mgr->vkd = vkd;
+    gm_mutex_init(&mgr->mu, GM_LOCK_RANK_CACHE, "shader_object_cache_mu");
+}
+
+void gm_so_mgr_destroy(gm_so_mgr_t *mgr) {
+    if (!mgr) return;
+    gm_mutex_lock(&mgr->mu);
+    for (uint32_t i = 0u; i < GM_SO_CACHE_CAP; ++i) {
+        if (mgr->entries[i].occupied && mgr->entries[i].shader != VK_NULL_HANDLE) {
+            if (mgr->vkd && mgr->vkd->vk.destroy_shader) {
+                mgr->vkd->vk.destroy_shader(mgr->vkd->dev, mgr->entries[i].shader, NULL);
+            }
+            mgr->entries[i].shader = VK_NULL_HANDLE;
+            mgr->entries[i].occupied = false;
+        }
+    }
+    gm_mutex_unlock(&mgr->mu);
+    gm_mutex_destroy(&mgr->mu);
+}
+
+static VkShaderCreateInfoEXT gm_so_fill_ci(const gm_so_stage_desc_t *desc,
+                                           VkShaderCodeTypeEXT code_type,
+                                           const void *code,
+                                           size_t code_size,
+                                           VkShaderCreateFlagsEXT extra_flags) {
+    VkShaderCreateInfoEXT ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.sType = VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT;
+    ci.flags = desc->flags | extra_flags;
+    ci.stage = gm_so_stage_to_vk(desc->stage);
+    ci.nextStage = desc->next_stage;
+    ci.codeType = code_type;
+    ci.codeSize = code_size;
+    ci.pCode = code;
+    ci.pName = (desc->entry_point && desc->entry_point[0]) ? desc->entry_point : "main";
+    ci.setLayoutCount = desc->set_layout_count;
+    ci.pSetLayouts = desc->set_layouts;
+    ci.pushConstantRangeCount = desc->push_range_count;
+    ci.pPushConstantRanges = desc->push_ranges;
+    ci.pSpecializationInfo = desc->spec_info;
+    return ci;
+}
+
+VkResult gm_so_get_or_create_stage(gm_so_mgr_t *mgr,
+                                   const gm_so_stage_desc_t *desc,
+                                   VkShaderEXT *out_shader,
+                                   bool *out_from_binary_cache) {
+    if (out_shader) *out_shader = VK_NULL_HANDLE;
+    if (out_from_binary_cache) *out_from_binary_cache = false;
+    if (!mgr || !desc || !out_shader) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!gm_so_is_enabled(mgr->vkd)) return VK_ERROR_FEATURE_NOT_PRESENT;
+
+    gm_so_key_t key;
+    if (!gm_so_compute_key(desc, &key)) return VK_ERROR_INITIALIZATION_FAILED;
+
+    /* 1. Fast in-memory cache lookup. */
+    gm_mutex_lock(&mgr->mu);
+    for (uint32_t i = 0u; i < GM_SO_CACHE_CAP; ++i) {
+        if (mgr->entries[i].occupied && gm_so_keys_equal(&mgr->entries[i].key, &key)) {
+            mgr->entries[i].lru_tick = ++mgr->lru_clock;
+            mgr->mem_hits++;
+            *out_shader = mgr->entries[i].shader;
+            gm_mutex_unlock(&mgr->mu);
+            return VK_SUCCESS;
+        }
+    }
+    gm_mutex_unlock(&mgr->mu);
+
+    VkShaderEXT shader = VK_NULL_HANDLE;
+    bool from_bin = false;
+    char blob_path[640];
+    bool has_disk = (desc->disk_cache_dir && desc->disk_cache_dir[0] &&
+                     gm_so_format_blob_path(desc->disk_cache_dir, &key,
+                                            blob_path, sizeof(blob_path)) == 0);
+
+    /* 2. Disk binary fast-reload (VK_SHADER_CODE_TYPE_BINARY_EXT). */
+    if (has_disk) {
+        uint8_t *bin_data = NULL;
+        size_t bin_len = 0u;
+        if (gm_so_load_binary_blob(mgr->vkd, blob_path, &key, &bin_data, &bin_len) == 0) {
+            VkShaderCreateInfoEXT bci = gm_so_fill_ci(desc, VK_SHADER_CODE_TYPE_BINARY_EXT,
+                                                      bin_data, bin_len, 0u);
+            VkResult br = mgr->vkd->vk.create_shaders(mgr->vkd->dev, 1u, &bci, NULL, &shader);
+            free(bin_data);
+            if (br == VK_SUCCESS && shader != VK_NULL_HANDLE) {
+                from_bin = true;
+                gm_mutex_lock(&mgr->mu);
+                mgr->disk_binary_hits++;
+                gm_mutex_unlock(&mgr->mu);
+            } else {
+                /* Stale or incompatible driver binary: discard and recompile from SPIR-V. */
+                (void)unlink(blob_path);
+                shader = VK_NULL_HANDLE;
+                gm_mutex_lock(&mgr->mu);
+                mgr->incompatible_reloads++;
+                mgr->disk_binary_misses++;
+                gm_mutex_unlock(&mgr->mu);
+            }
+        } else {
+            gm_mutex_lock(&mgr->mu);
+            mgr->disk_binary_misses++;
+            gm_mutex_unlock(&mgr->mu);
+        }
+    }
+
+    /* 3. Single-stage SPIR-V compile fallback. */
+    if (shader == VK_NULL_HANDLE) {
+        VkShaderCreateInfoEXT sci = gm_so_fill_ci(desc, VK_SHADER_CODE_TYPE_SPIRV_EXT,
+                                                  desc->spirv_words, desc->spirv_bytes, 0u);
+        VkResult sr = mgr->vkd->vk.create_shaders(mgr->vkd->dev, 1u, &sci, NULL, &shader);
+        if (sr != VK_SUCCESS || shader == VK_NULL_HANDLE) {
+            return (sr != VK_SUCCESS) ? sr : VK_ERROR_INITIALIZATION_FAILED;
+        }
+        gm_mutex_lock(&mgr->mu);
+        mgr->spirv_compiles++;
+        gm_mutex_unlock(&mgr->mu);
+
+        /* 4. Extract & persist compiled binary for future fast-reload. */
+        if (has_disk && mgr->vkd->vk.get_shader_binary_data) {
+            size_t bsz = 0u;
+            if (mgr->vkd->vk.get_shader_binary_data(mgr->vkd->dev, shader, &bsz, NULL) == VK_SUCCESS &&
+                bsz > 0u && bsz <= GM_SO_MAX_BIN_BYTES) {
+                uint8_t *bbuf = (uint8_t *)malloc(bsz);
+                if (bbuf) {
+                    if (mgr->vkd->vk.get_shader_binary_data(mgr->vkd->dev, shader, &bsz, bbuf) == VK_SUCCESS &&
+                        gm_so_save_binary_blob(mgr->vkd, blob_path, &key, bbuf, bsz) == 0) {
+                        gm_mutex_lock(&mgr->mu);
+                        mgr->binary_saves++;
+                        gm_mutex_unlock(&mgr->mu);
+                    }
+                    free(bbuf);
+                }
+            }
+        }
+    }
+
+    /* 5. Insert into bounded LRU cache (deduplicating concurrent compiles). */
+    VkShaderEXT destroy_victim = VK_NULL_HANDLE;
+    gm_mutex_lock(&mgr->mu);
+    int free_idx = -1;
+    int lru_idx = 0;
+    uint64_t lru_min = UINT64_MAX;
+    for (uint32_t i = 0u; i < GM_SO_CACHE_CAP; ++i) {
+        if (mgr->entries[i].occupied) {
+            if (gm_so_keys_equal(&mgr->entries[i].key, &key)) {
+                /* Another thread won the race: destroy our duplicate and return cached handle. */
+                destroy_victim = shader;
+                shader = mgr->entries[i].shader;
+                mgr->entries[i].lru_tick = ++mgr->lru_clock;
+                goto done_insert;
+            }
+            if (mgr->entries[i].lru_tick < lru_min) {
+                lru_min = mgr->entries[i].lru_tick;
+                lru_idx = (int)i;
+            }
+        } else if (free_idx < 0) {
+            free_idx = (int)i;
+        }
+    }
+    if (free_idx < 0) {
+        free_idx = lru_idx;
+        destroy_victim = mgr->entries[free_idx].shader;
+        mgr->evictions++;
+    }
+    mgr->entries[free_idx].key = key;
+    mgr->entries[free_idx].shader = shader;
+    mgr->entries[free_idx].lru_tick = ++mgr->lru_clock;
+    mgr->entries[free_idx].occupied = true;
+
+done_insert:
+    gm_mutex_unlock(&mgr->mu);
+
+    if (destroy_victim != VK_NULL_HANDLE && mgr->vkd->vk.destroy_shader) {
+        mgr->vkd->vk.destroy_shader(mgr->vkd->dev, destroy_victim, NULL);
+    }
+
+    *out_shader = shader;
+    if (out_from_binary_cache) *out_from_binary_cache = from_bin;
+    return VK_SUCCESS;
+}
+
+VkResult gm_so_create_linked_pair(gm_so_mgr_t *mgr,
+                                  const gm_so_stage_desc_t *first_stage,
+                                  const gm_so_stage_desc_t *second_stage,
+                                  VkShaderEXT out_shaders[2]) {
+    if (!out_shaders) return VK_ERROR_INITIALIZATION_FAILED;
+    out_shaders[0] = VK_NULL_HANDLE;
+    out_shaders[1] = VK_NULL_HANDLE;
+    if (!mgr || !first_stage || !second_stage) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!gm_so_is_enabled(mgr->vkd)) return VK_ERROR_FEATURE_NOT_PRESENT;
+
+    gm_so_key_t k0, k1;
+    if (!gm_so_compute_key(first_stage, &k0) || !gm_so_compute_key(second_stage, &k1))
+        return VK_ERROR_INITIALIZATION_FAILED;
+
+    VkShaderCreateInfoEXT cis[2];
+    cis[0] = gm_so_fill_ci(first_stage, VK_SHADER_CODE_TYPE_SPIRV_EXT,
+                           first_stage->spirv_words, first_stage->spirv_bytes,
+                           VK_SHADER_CREATE_LINK_STAGE_BIT_EXT);
+    cis[1] = gm_so_fill_ci(second_stage, VK_SHADER_CODE_TYPE_SPIRV_EXT,
+                           second_stage->spirv_words, second_stage->spirv_bytes,
+                           VK_SHADER_CREATE_LINK_STAGE_BIT_EXT);
+
+    VkResult r = mgr->vkd->vk.create_shaders(mgr->vkd->dev, 2u, cis, NULL, out_shaders);
+    if (r != VK_SUCCESS) {
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            if (out_shaders[i] != VK_NULL_HANDLE && mgr->vkd->vk.destroy_shader) {
+                mgr->vkd->vk.destroy_shader(mgr->vkd->dev, out_shaders[i], NULL);
+            }
+            out_shaders[i] = VK_NULL_HANDLE;
+        }
+        return r;
+    }
+
+    gm_mutex_lock(&mgr->mu);
+    mgr->linked_fallbacks++;
+    gm_mutex_unlock(&mgr->mu);
+    return VK_SUCCESS;
+}
+
+void gm_so_destroy_shader(const gm_vk_device_t *vkd, VkShaderEXT shader) {
+    if (!vkd || shader == VK_NULL_HANDLE || !vkd->vk.destroy_shader) return;
+    vkd->vk.destroy_shader(vkd->dev, shader, NULL);
+}
+
+bool gm_so_cmd_bind_graphics(const gm_vk_device_t *vkd,
+                             VkCommandBuffer cmd,
+                             VkShaderEXT vs,
+                             VkShaderEXT fs,
+                             VkShaderEXT task,
+                             VkShaderEXT mesh) {
+    if (!gm_so_is_enabled(vkd) || cmd == VK_NULL_HANDLE) return false;
+    /* Cannot bind both classic vertex and mesh pipelines simultaneously. */
+    if (vs != VK_NULL_HANDLE && mesh != VK_NULL_HANDLE) return false;
+
+    const VkShaderStageFlagBits stages[7] = {
+        VK_SHADER_STAGE_VERTEX_BIT,
+        VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+        VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+        VK_SHADER_STAGE_GEOMETRY_BIT,
+        VK_SHADER_STAGE_FRAGMENT_BIT,
+        VK_SHADER_STAGE_TASK_BIT_EXT,
+        VK_SHADER_STAGE_MESH_BIT_EXT,
+    };
+    const VkShaderEXT shaders[7] = {
+        vs,
+        VK_NULL_HANDLE,
+        VK_NULL_HANDLE,
+        VK_NULL_HANDLE,
+        fs,
+        task,
+        mesh,
+    };
+    uint32_t count = vkd->feats.mesh_shader ? 7u : 5u;
+    vkd->vk.cmd_bind_shaders(cmd, count, stages, shaders);
+    return true;
+}
+
+bool gm_so_cmd_bind_compute(const gm_vk_device_t *vkd,
+                            VkCommandBuffer cmd,
+                            VkShaderEXT cs) {
+    if (!gm_so_is_enabled(vkd) || cmd == VK_NULL_HANDLE || cs == VK_NULL_HANDLE)
+        return false;
+    const VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    vkd->vk.cmd_bind_shaders(cmd, 1u, &stage, &cs);
+    return true;
+}
+
+/* ---- Complete EDS3 Dynamic-State Table with Bitmask Dirty-Tracking ---- */
+
+void gm_eds3_reset(gm_eds3_state_t *st) {
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+    st->polygon_mode = VK_POLYGON_MODE_FILL;
+    st->depth_clamp_enable = VK_FALSE;
+    st->color_attachment_count = 1u;
+    for (uint32_t i = 0u; i < GM_EDS3_MAX_COLOR_ATTS; ++i) {
+        st->color_blend_enable[i] = VK_FALSE;
+        st->color_blend_eq[i] = (VkColorBlendEquationEXT){
+            .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstColorBlendFactor = VK_BLEND_FACTOR_ZERO,
+            .colorBlendOp        = VK_BLEND_OP_ADD,
+            .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
+            .alphaBlendOp        = VK_BLEND_OP_ADD,
+        };
+        st->color_write_mask[i] = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                  VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    }
+    st->rasterization_samples = VK_SAMPLE_COUNT_1_BIT;
+    st->sample_mask[0] = 0xFFFFFFFFu;
+    st->sample_mask[1] = 0xFFFFFFFFu;
+    st->alpha_to_coverage_enable = VK_FALSE;
+    st->dirty_mask = GM_EDS3_DIRTY_ALL;
+    st->initialized = false;
+}
+
+void gm_eds3_set_polygon_mode(gm_eds3_state_t *st, VkPolygonMode mode) {
+    if (!st) return;
+    if (!st->initialized || st->polygon_mode != mode) {
+        st->polygon_mode = mode;
+        st->dirty_mask |= GM_EDS3_DIRTY_POLYGON_MODE;
+    }
+}
+
+void gm_eds3_set_depth_clamp(gm_eds3_state_t *st, bool enable) {
+    if (!st) return;
+    VkBool32 v = enable ? VK_TRUE : VK_FALSE;
+    if (!st->initialized || st->depth_clamp_enable != v) {
+        st->depth_clamp_enable = v;
+        st->dirty_mask |= GM_EDS3_DIRTY_DEPTH_CLAMP;
+    }
+}
+
+void gm_eds3_set_color_attachment_count(gm_eds3_state_t *st, uint32_t count) {
+    if (!st) return;
+    if (count > GM_EDS3_MAX_COLOR_ATTS) count = GM_EDS3_MAX_COLOR_ATTS;
+    if (!st->initialized || st->color_attachment_count != count) {
+        st->color_attachment_count = count;
+        if (count > 0u) {
+            st->dirty_mask |= GM_EDS3_DIRTY_COLOR_BLEND_EN |
+                              GM_EDS3_DIRTY_COLOR_BLEND_EQ |
+                              GM_EDS3_DIRTY_COLOR_WRITE_MASK;
+        }
+    }
+}
+
+void gm_eds3_set_color_blend_enable(gm_eds3_state_t *st, uint32_t att, bool enable) {
+    if (!st || att >= GM_EDS3_MAX_COLOR_ATTS) return;
+    VkBool32 v = enable ? VK_TRUE : VK_FALSE;
+    if (!st->initialized || st->color_blend_enable[att] != v) {
+        st->color_blend_enable[att] = v;
+        st->dirty_mask |= GM_EDS3_DIRTY_COLOR_BLEND_EN;
+    }
+}
+
+void gm_eds3_set_color_blend_equation(gm_eds3_state_t *st, uint32_t att,
+                                      const VkColorBlendEquationEXT *eq) {
+    if (!st || !eq || att >= GM_EDS3_MAX_COLOR_ATTS) return;
+    if (!st->initialized || memcmp(&st->color_blend_eq[att], eq, sizeof(*eq)) != 0) {
+        st->color_blend_eq[att] = *eq;
+        st->dirty_mask |= GM_EDS3_DIRTY_COLOR_BLEND_EQ;
+    }
+}
+
+void gm_eds3_set_color_write_mask(gm_eds3_state_t *st, uint32_t att,
+                                  VkColorComponentFlags mask) {
+    if (!st || att >= GM_EDS3_MAX_COLOR_ATTS) return;
+    if (!st->initialized || st->color_write_mask[att] != mask) {
+        st->color_write_mask[att] = mask;
+        st->dirty_mask |= GM_EDS3_DIRTY_COLOR_WRITE_MASK;
+    }
+}
+
+void gm_eds3_set_rasterization_samples(gm_eds3_state_t *st, VkSampleCountFlagBits samples) {
+    if (!st) return;
+    if (!st->initialized || st->rasterization_samples != samples) {
+        st->rasterization_samples = samples;
+        st->dirty_mask |= GM_EDS3_DIRTY_RAST_SAMPLES | GM_EDS3_DIRTY_SAMPLE_MASK;
+    }
+}
+
+void gm_eds3_set_sample_mask(gm_eds3_state_t *st, uint32_t mask0, uint32_t mask1) {
+    if (!st) return;
+    if (!st->initialized || st->sample_mask[0] != mask0 || st->sample_mask[1] != mask1) {
+        st->sample_mask[0] = mask0;
+        st->sample_mask[1] = mask1;
+        st->dirty_mask |= GM_EDS3_DIRTY_SAMPLE_MASK;
+    }
+}
+
+void gm_eds3_set_alpha_to_coverage(gm_eds3_state_t *st, bool enable) {
+    if (!st) return;
+    VkBool32 v = enable ? VK_TRUE : VK_FALSE;
+    if (!st->initialized || st->alpha_to_coverage_enable != v) {
+        st->alpha_to_coverage_enable = v;
+        st->dirty_mask |= GM_EDS3_DIRTY_ALPHA_TO_COVERAGE;
+    }
+}
+
+uint32_t gm_eds3_flush(const gm_vk_device_t *vkd, VkCommandBuffer cmd, gm_eds3_state_t *st) {
+    if (!gm_eds3_is_enabled(vkd) || cmd == VK_NULL_HANDLE || !st) return 0u;
+
+    uint32_t emitted = 0u;
+    uint32_t elided = 0u;
+    const uint32_t att_cnt = st->color_attachment_count;
+
+    if (st->dirty_mask & GM_EDS3_DIRTY_POLYGON_MODE) {
+        if (vkd->vk.cmd_set_polygon_mode) {
+            vkd->vk.cmd_set_polygon_mode(cmd, st->polygon_mode);
+            emitted++;
+        }
+    } else {
+        elided++;
+    }
+
+    if (st->dirty_mask & GM_EDS3_DIRTY_DEPTH_CLAMP) {
+        if (vkd->vk.cmd_set_depth_clamp_enable) {
+            vkd->vk.cmd_set_depth_clamp_enable(cmd, st->depth_clamp_enable);
+            emitted++;
+        }
+    } else {
+        elided++;
+    }
+
+    if (st->dirty_mask & GM_EDS3_DIRTY_COLOR_BLEND_EN) {
+        if (att_cnt > 0u && vkd->vk.cmd_set_color_blend_enable) {
+            vkd->vk.cmd_set_color_blend_enable(cmd, 0u, att_cnt, st->color_blend_enable);
+            emitted++;
+        }
+    } else {
+        elided++;
+    }
+
+    if (st->dirty_mask & GM_EDS3_DIRTY_COLOR_BLEND_EQ) {
+        if (att_cnt > 0u && vkd->vk.cmd_set_color_blend_equation) {
+            vkd->vk.cmd_set_color_blend_equation(cmd, 0u, att_cnt, st->color_blend_eq);
+            emitted++;
+        }
+    } else {
+        elided++;
+    }
+
+    if (st->dirty_mask & GM_EDS3_DIRTY_COLOR_WRITE_MASK) {
+        if (att_cnt > 0u && vkd->vk.cmd_set_color_write_mask) {
+            vkd->vk.cmd_set_color_write_mask(cmd, 0u, att_cnt, st->color_write_mask);
+            emitted++;
+        }
+    } else {
+        elided++;
+    }
+
+    if (st->dirty_mask & GM_EDS3_DIRTY_RAST_SAMPLES) {
+        if (vkd->vk.cmd_set_rasterization_samples) {
+            vkd->vk.cmd_set_rasterization_samples(cmd, st->rasterization_samples);
+            emitted++;
+        }
+    } else {
+        elided++;
+    }
+
+    if (st->dirty_mask & GM_EDS3_DIRTY_SAMPLE_MASK) {
+        if (vkd->vk.cmd_set_sample_mask) {
+            vkd->vk.cmd_set_sample_mask(cmd, st->rasterization_samples, st->sample_mask);
+            emitted++;
+        }
+    } else {
+        elided++;
+    }
+
+    if (st->dirty_mask & GM_EDS3_DIRTY_ALPHA_TO_COVERAGE) {
+        if (vkd->vk.cmd_set_alpha_to_coverage_enable) {
+            vkd->vk.cmd_set_alpha_to_coverage_enable(cmd, st->alpha_to_coverage_enable);
+            emitted++;
+        }
+    } else {
+        elided++;
+    }
+
+    st->dirty_mask = 0u;
+    st->initialized = true;
+    st->cmds_emitted += emitted;
+    st->cmds_elided += elided;
+    return emitted;
+}

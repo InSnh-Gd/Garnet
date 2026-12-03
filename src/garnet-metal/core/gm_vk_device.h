@@ -93,6 +93,11 @@ typedef struct {
     bool shader_float8;
     bool garnet_swmmac;
     bool null_descriptor;
+    bool dynamic_rendering;
+    bool dynamic_rendering_local_read;
+    bool shader_object;
+    bool extended_dynamic_state3;
+    bool descriptor_buffer;
 } gm_vk_features_t;
 
 typedef struct {
@@ -119,6 +124,7 @@ typedef struct {
 
     VkPhysicalDeviceProperties        props;
     VkPhysicalDeviceMemoryProperties  mem_props;
+    VkPhysicalDeviceDescriptorBufferPropertiesEXT desc_buf_props;
     gm_vk_features_t     feats;
     gm_bar_policy_t      bar;
     gm_t1_telemetry_t    t1;
