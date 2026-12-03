@@ -15,10 +15,62 @@ GARNET_INTERNAL void rdna4_destroy_sampler(VkSampler smp, const VkAllocationCall
     if (smp != VK_NULL_HANDLE) gm_sampler_release(&RDNA4R.samplerMgr, smp);
 }
 
+static uint32_t gm_sampler_v4_word(const gm_sampler_key_t *k) {
+    if (!k) return 0u;
+    const rdna4x_v4_xlib *xl = rdna4x_v4_ensure_xlib(NULL);
+    uint32_t word = 0u;
+    if (xl && xl->sampler_word) {
+        (void)xl->sampler_word((uint32_t)k->min_filter, (uint32_t)k->mag_filter, (uint32_t)k->mip_filter,
+                               (uint32_t)k->s_addr, (uint32_t)k->t_addr, (uint32_t)k->r_addr,
+                               (uint32_t)k->border_color, k->normalized_coords ? 1u : 0u,
+                               k->lod_min_clamp, k->lod_max_clamp, k->max_anisotropy ? k->max_anisotropy : 1u,
+                               (uint32_t)k->compare_func, 0u, &word);
+    }
+    return word;
+}
+
+static BOOL gm_sampler_acquire_triad(const gm_sampler_key_t *baseKey,
+                                     VkSampler *plainOut, VkSampler *cmpOut, VkSampler *intOut) {
+    if (!baseKey || !plainOut || !cmpOut || !intOut) return NO;
+    *plainOut = VK_NULL_HANDLE;
+    *cmpOut = VK_NULL_HANDLE;
+    *intOut = VK_NULL_HANDLE;
+
+    /* ABI v4 lowers pixel-coordinate samplers via sampler_word + normalized Vulkan samplers. */
+    gm_sampler_key_t kPlain = *baseKey;
+    const BOOL pixelCoords = (baseKey->normalized_coords == 0u);
+    kPlain.normalized_coords = 1u;
+    kPlain.is_compare_variant = 0u;
+    kPlain.is_integer_variant = 0u;
+    if (pixelCoords) {
+        kPlain.mip_filter = 0u;
+        kPlain.max_anisotropy = 1u;
+        kPlain.lod_min_clamp = 0.0f;
+        kPlain.lod_max_clamp = 0.0f;
+    }
+    if (gm_sampler_acquire(&RDNA4R.samplerMgr, &kPlain, plainOut) != VK_SUCCESS) return NO;
+
+    gm_sampler_key_t kCmp = kPlain;
+    kCmp.is_compare_variant = 1u;
+    if (gm_sampler_acquire(&RDNA4R.samplerMgr, &kCmp, cmpOut) != VK_SUCCESS) {
+        *cmpOut = VK_NULL_HANDLE;
+    }
+
+    gm_sampler_key_t kInt = kPlain;
+    kInt.is_integer_variant = 1u;
+    kInt.max_anisotropy = 1u;
+    kInt.is_compare_variant = 0u;
+    if (gm_sampler_acquire(&RDNA4R.samplerMgr, &kInt, intOut) != VK_SUCCESS) {
+        *intOut = VK_NULL_HANDLE;
+    }
+    return YES;
+}
+
 GARNET_INTERNAL RDNA4SamplerState *rdna4_v4_lookup_sampler(uint64_t resId, id dev) {
-    if (!resId) return nil;
+    uint32_t slot = (uint32_t)(resId & 0xFFFFFFFFull);
+    if (!slot) return nil;
     pthread_mutex_lock(&g_smpRegMu);
-    RDNA4SamplerState *s = [g_v4Samplers objectForKey:@(resId)];
+    RDNA4SamplerState *s = [g_v4Samplers objectForKey:@((uint64_t)slot)];
     pthread_mutex_unlock(&g_smpRegMu);
     if (s && dev && s->_dev && s->_dev != dev) return nil;
     return s;
@@ -27,13 +79,20 @@ GARNET_INTERNAL RDNA4SamplerState *rdna4_v4_lookup_sampler(uint64_t resId, id de
 GARNET_INTERNAL uint64_t rdna4_v4_register_sampler_state(RDNA4SamplerState *smp, uint64_t token) {
     if (!smp) return 0ull;
     if (token != 0ull) {
+        uint32_t slot = (uint32_t)(token & 0xFFFFFFFFull);
+        if (!slot) return 0ull;
         pthread_mutex_lock(&g_smpRegMu);
-        smp->_v4ResId = token;
-        if (!g_v4Samplers) g_v4Samplers = [NSMapTable strongToWeakObjectsMapTable];
-        [g_v4Samplers setObject:smp forKey:@(token)];
+        BOOL already = (smp->_v4ResId == token);
+        if (!already) {
+            smp->_v4ResId = token;
+            if (!g_v4Samplers) g_v4Samplers = [NSMapTable strongToWeakObjectsMapTable];
+            [g_v4Samplers setObject:smp forKey:@((uint64_t)slot)];
+        }
         pthread_mutex_unlock(&g_smpRegMu);
-        if (smp->_smp != VK_NULL_HANDLE) {
-            rdna4_v4_bindless_write_sampler((uint32_t)token, smp->_smp);
+        if (!already && smp->_smp != VK_NULL_HANDLE) {
+            rdna4_v4_bindless_write_sampler_triad(slot, smp->_smp,
+                                                  smp->_smpCmp ?: smp->_smp,
+                                                  smp->_smpInt ?: smp->_smp);
         }
         return token;
     }
@@ -50,6 +109,16 @@ GARNET_INTERNAL uint64_t rdna4_v4_register_sampler_state(RDNA4SamplerState *smp,
                                            atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire));
     if (slot == 0u || slot == UINT32_MAX) return 0ull;
 
+    uint32_t word = gm_sampler_v4_word(&smp->_key);
+    uint64_t encoded = rdna4x_v4_encode_resource_id(slot, word);
+
+    /* Populate Set-1 plain/compare/integer descriptors BEFORE publishing _v4ResId. */
+    if (smp->_smp != VK_NULL_HANDLE) {
+        rdna4_v4_bindless_write_sampler_triad(slot, smp->_smp,
+                                              smp->_smpCmp ?: smp->_smp,
+                                              smp->_smpInt ?: smp->_smp);
+    }
+
     pthread_mutex_lock(&g_smpRegMu);
     if (smp->_v4ResId) {
         uint64_t winner = smp->_v4ResId;
@@ -58,22 +127,20 @@ GARNET_INTERNAL uint64_t rdna4_v4_register_sampler_state(RDNA4SamplerState *smp,
                                 atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire));
         return winner;
     }
-    smp->_v4ResId = (uint64_t)slot;
+    smp->_v4ResId = encoded;
     if (!g_v4Samplers) g_v4Samplers = [NSMapTable strongToWeakObjectsMapTable];
-    [g_v4Samplers setObject:smp forKey:@(smp->_v4ResId)];
+    [g_v4Samplers setObject:smp forKey:@((uint64_t)slot)];
     pthread_mutex_unlock(&g_smpRegMu);
 
-    if (smp->_smp != VK_NULL_HANDLE) {
-        rdna4_v4_bindless_write_sampler(slot, smp->_smp);
-    }
-    return (uint64_t)slot;
+    return encoded;
 }
 
-GARNET_INTERNAL uint64_t rdna4_v4_sampler_storage_resource_id(RDNA4SamplerStorage *st) {
+GARNET_INTERNAL uint64_t rdna4_v4_sampler_storage_resource_id(id st) {
     if (!st) return 0ull;
-    uint32_t slot = gm_bindless_heap_alloc(&RDNA4R.samplerBindlessHeap,
-                                           atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire));
-    return (slot == 0u || slot == UINT32_MAX) ? 0ull : (uint64_t)slot;
+    if ([st isKindOfClass:RDNA4SamplerState.class]) {
+        return rdna4_v4_register_sampler_state((RDNA4SamplerState *)st, 0ull);
+    }
+    return 0ull;
 }
 
 GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler samp) {
@@ -114,7 +181,7 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
         .lod_max_clamp = d.lodMaxClamp,
     };
     if (RDNA4R.ok) {
-        if (gm_sampler_acquire(&RDNA4R.samplerMgr, &_key, &_smp) != VK_SUCCESS) return nil;
+        if (!gm_sampler_acquire_triad(&_key, &_smp, &_smpCmp, &_smpInt)) return nil;
     }
     return self;
 }
@@ -123,10 +190,13 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
     pthread_mutex_lock(&g_smpRegMu);
     uint64_t rid = _v4ResId;
     _v4ResId = 0ull;
-    if (rid) [g_v4Samplers removeObjectForKey:@(rid)];
+    uint32_t slot = (uint32_t)(rid & 0xFFFFFFFFull);
+    if (slot) [g_v4Samplers removeObjectForKey:@((uint64_t)slot)];
     pthread_mutex_unlock(&g_smpRegMu);
-    if (rid) rdna4_v4_release_constexpr_sampler((uint32_t)rid, VK_NULL_HANDLE);
+    if (slot) rdna4_v4_release_constexpr_sampler(slot, VK_NULL_HANDLE);
     if (_smp != VK_NULL_HANDLE) gm_sampler_release(&RDNA4R.samplerMgr, _smp);
+    if (_smpCmp != VK_NULL_HANDLE) gm_sampler_release(&RDNA4R.samplerMgr, _smpCmp);
+    if (_smpInt != VK_NULL_HANDLE) gm_sampler_release(&RDNA4R.samplerMgr, _smpInt);
 }
 
 - (id)device { return _dev; }
@@ -141,16 +211,15 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
 
 - (VkSampler)rdna4SamplerComparison:(BOOL)cmp normalizedCoordinates:(BOOL)norm error:(NSError **)err {
     (void)err;
-    if ((_key.compare_func != 0u) == (cmp ? 1 : 0) &&
-        (_key.normalized_coords != 0u) == (norm ? 1 : 0) && _smp != VK_NULL_HANDLE) {
-        return _smp;
-    }
+    if (cmp && norm && _smpCmp != VK_NULL_HANDLE) return _smpCmp;
+    if (!cmp && norm && _smp != VK_NULL_HANDLE) return _smp;
     gm_sampler_key_t k = _key;
     k.normalized_coords = norm ? 1u : 0u;
-    if (cmp && k.compare_func == 0u) k.compare_func = 2u; /* MTLCompareFunctionLess */
+    k.is_compare_variant = cmp ? 1u : 0u;
+    if (cmp && k.compare_func == 0u) k.compare_func = 1u; /* MTLCompareFunctionLess */
     VkSampler out = VK_NULL_HANDLE;
     if (RDNA4R.ok && gm_sampler_acquire(&RDNA4R.samplerMgr, &k, &out) == VK_SUCCESS) return out;
-    return _smp;
+    return cmp ? (_smpCmp ?: _smp) : _smp;
 }
 
 - (VkSampler)rdna4SamplerComparison:(BOOL)cmp error:(NSError **)err {
@@ -176,7 +245,7 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
     v->_key.lod_min_clamp = a;
     v->_key.lod_max_clamp = b;
     if (RDNA4R.ok) {
-        if (gm_sampler_acquire(&RDNA4R.samplerMgr, &v->_key, &v->_smp) != VK_SUCCESS) {
+        if (!gm_sampler_acquire_triad(&v->_key, &v->_smp, &v->_smpCmp, &v->_smpInt)) {
             if (err) *err = rdna4_err(70, @"failed to create LOD-clamped Vulkan sampler");
             return nil;
         }

@@ -696,7 +696,11 @@ static VKAPI_ATTR void VKAPI_CALL mv_destroy_pipe(VkDevice d, VkPipeline p, cons
 
 static VKAPI_ATTR VkResult VKAPI_CALL mv_create_smp(VkDevice d, const VkSamplerCreateInfo *ci,
                                                     const VkAllocationCallbacks *ac, VkSampler *out) {
-    (void)d; (void)ci; (void)ac;
+    (void)d; (void)ac;
+    if (ci && g_mock) {
+        g_mock->last_sampler_ci = *ci;
+        g_mock->last_sampler_ci.pNext = NULL;
+    }
     *out = (VkSampler)mock_alloc_obj(MOCK_OBJ_SMP, 1u, NULL);
     return VK_SUCCESS;
 }

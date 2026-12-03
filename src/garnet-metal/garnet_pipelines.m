@@ -67,41 +67,70 @@ GARNET_INTERNAL VkBlendOp rdna4_bo(MTLBlendOperation op, BOOL *bad) {
     return gm_mtl_blend_op(op);
 }
 
-GARNET_INTERNAL VkRenderPass rdna4_mk_rp(const VkFormat *colorFmts, uint32_t colorCount,
-                                         VkFormat dsFmt, uint32_t samples) {
+GARNET_INTERNAL VkRenderPass rdna4_mk_rp_ex(const VkFormat *colorFmts, uint32_t colorCount,
+                                            VkFormat dsFmt, uint32_t samples, BOOL fetch) {
     if (!RDNA4R.ok || !RDNA4R.coreDev.vk.create_render_pass) return VK_NULL_HANDLE;
     VkAttachmentDescription atts[9];
     VkAttachmentReference colorRefs[8];
+    VkAttachmentReference inputRefs[8];
     uint32_t n = 0u;
     uint32_t effSamples = samples ? samples : 1u;
-    for (uint32_t i = 0u; i < colorCount && i < 8u; ++i) {
+    uint32_t effColors = colorCount < 8u ? colorCount : 8u;
+    VkImageLayout cLay = fetch
+        ? VK_IMAGE_LAYOUT_GENERAL
+        : rdna4_use_layout(nil, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    for (uint32_t i = 0u; i < effColors; ++i) {
+        if (!colorFmts || colorFmts[i] == VK_FORMAT_UNDEFINED) {
+            colorRefs[i] = (VkAttachmentReference){ VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED };
+            inputRefs[i] = (VkAttachmentReference){ VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED };
+            continue;
+        }
         atts[n] = gm_make_color_attachment_desc(colorFmts[i], effSamples);
-        colorRefs[i] = (VkAttachmentReference){ .attachment = n, .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+        atts[n].initialLayout = cLay;
+        atts[n].finalLayout = cLay;
+        colorRefs[i] = (VkAttachmentReference){ .attachment = n, .layout = cLay };
+        inputRefs[i] = (VkAttachmentReference){ .attachment = n, .layout = VK_IMAGE_LAYOUT_GENERAL };
         n++;
     }
-    VkAttachmentReference dsRef = { .attachment = VK_ATTACHMENT_UNUSED };
+    VkAttachmentReference dsRef = { .attachment = VK_ATTACHMENT_UNUSED, .layout = VK_IMAGE_LAYOUT_UNDEFINED };
     if (dsFmt != VK_FORMAT_UNDEFINED) {
+        VkImageLayout dsLay = rdna4_use_layout(nil, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         atts[n] = gm_make_ds_attachment_desc(dsFmt, effSamples, YES, YES);
-        dsRef = (VkAttachmentReference){ .attachment = n, .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+        atts[n].initialLayout = dsLay;
+        atts[n].finalLayout = dsLay;
+        dsRef = (VkAttachmentReference){ .attachment = n, .layout = dsLay };
         n++;
     }
     VkSubpassDescription sp = {
+        .flags = (fetch && RDNA4R.orderedColorAccess)
+            ? VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT : 0u,
         .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
-        .colorAttachmentCount = colorCount < 8u ? colorCount : 8u,
-        .pColorAttachments = colorCount ? colorRefs : NULL,
+        .inputAttachmentCount = fetch ? effColors : 0u,
+        .pInputAttachments = (fetch && effColors) ? inputRefs : NULL,
+        .colorAttachmentCount = effColors,
+        .pColorAttachments = effColors ? colorRefs : NULL,
         .pDepthStencilAttachment = (dsFmt != VK_FORMAT_UNDEFINED) ? &dsRef : NULL,
     };
+    VkSubpassDependency deps[3];
+    uint32_t nDeps = gm_fill_render_pass_deps(dsFmt != VK_FORMAT_UNDEFINED, fetch, deps);
     VkRenderPassCreateInfo rpci = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
         .attachmentCount = n,
         .pAttachments = atts,
         .subpassCount = 1u,
         .pSubpasses = &sp,
+        .dependencyCount = nDeps,
+        .pDependencies = deps,
     };
     VkRenderPass rp = VK_NULL_HANDLE;
     if (RDNA4R.coreDev.vk.create_render_pass(RDNA4R.dev, &rpci, NULL, &rp) != VK_SUCCESS)
         return VK_NULL_HANDLE;
     return rp;
+}
+
+GARNET_INTERNAL VkRenderPass rdna4_mk_rp(const VkFormat *colorFmts, uint32_t colorCount,
+                                         VkFormat dsFmt, uint32_t samples) {
+    return rdna4_mk_rp_ex(colorFmts, colorCount, dsFmt, samples, NO);
 }
 
 GARNET_INTERNAL BOOL rdna4_gpl_prewarm_v4_one(NSString *sha) {
@@ -291,7 +320,8 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
                 };
             }
             MTLVertexBufferLayoutDescriptor *ld = d.vertexDescriptor.layouts[i];
-            if (ld && ld.stride != 0 && key.nlayouts < GARNET_RPSO_MAX_VSLOTS) {
+            if (ld && (ld.stride != 0 || ld.stepFunction == MTLVertexStepFunctionConstant) &&
+                key.nlayouts < GARNET_RPSO_MAX_VSLOTS) {
                 key.layouts[key.nlayouts++] = (garnet_rpso_vlayout_t){
                     .stride = (uint32_t)ld.stride,
                     .step_rate = (uint32_t)ld.stepRate,
@@ -383,16 +413,28 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
         VkShaderModule fsMod = fsSpv.length ? rdna4_spv_module(fsSpv.bytes, fsSpv.length, "fragment-v4", err) : VK_NULL_HANDLE;
         if (vsMod == VK_NULL_HANDLE) return nil;
 
+        for (uint32_t i = 0u; i < merged.nset0; ++i) {
+            if (merged.set0[i].source_kind == RDNA4X_V4_SET0_SRC_INPUT ||
+                merged.set0[i].vk_type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+                _fetch = YES;
+                if (merged.set0[i].slot_index + 1u > _fetchMax) {
+                    _fetchMax = merged.set0[i].slot_index + 1u;
+                }
+            }
+        }
+
         VkFormat colorFmts[8];
         VkPipelineColorBlendAttachmentState blends[8];
+        memset(colorFmts, 0, sizeof(colorFmts));
+        memset(blends, 0, sizeof(blends));
         uint32_t nColors = 0u;
         for (NSUInteger i = 0; i < 8; ++i) {
             MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[i];
             if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
             const RDNA4Fmt *f = rdna4_fmt(ca.pixelFormat);
             if (!f) continue;
-            colorFmts[nColors] = f->vk;
-            blends[nColors] = (VkPipelineColorBlendAttachmentState){
+            colorFmts[i] = f->vk;
+            blends[i] = (VkPipelineColorBlendAttachmentState){
                 .blendEnable = ca.isBlendingEnabled ? VK_TRUE : VK_FALSE,
                 .srcColorBlendFactor = gm_mtl_blend_factor(ca.sourceRGBBlendFactor),
                 .dstColorBlendFactor = gm_mtl_blend_factor(ca.destinationRGBBlendFactor),
@@ -400,12 +442,15 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
                 .srcAlphaBlendFactor = gm_mtl_blend_factor(ca.sourceAlphaBlendFactor),
                 .dstAlphaBlendFactor = gm_mtl_blend_factor(ca.destinationAlphaBlendFactor),
                 .alphaBlendOp = gm_mtl_blend_op(ca.alphaBlendOperation),
-                .colorWriteMask = gm_mtl_write_mask_to_vk(ca.writeMask),
+                .colorWriteMask = _hasFrag ? gm_mtl_write_mask_to_vk(ca.writeMask) : 0u,
             };
-            _cba[nColors] = blends[nColors];
-            _pc.caFmt[nColors] = f->vk;
-            _pc.blends[nColors] = blends[nColors];
-            nColors++;
+            _cba[i] = blends[i];
+            _pc.caFmt[i] = f->vk;
+            _pc.blends[i] = blends[i];
+            nColors = (uint32_t)(i + 1u);
+        }
+        if (_fetch && _fetchMax > nColors && _fetchMax <= 8u) {
+            nColors = _fetchMax;
         }
         _na = nColors;
         _pc.nca = nColors;
@@ -423,7 +468,7 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
         _pc.depthBias = (_dpf != MTLPixelFormatInvalid);
         _pc.alphaToCoverage = d.isAlphaToCoverageEnabled ? YES : NO;
 
-        _rp = rdna4_mk_rp(colorFmts, nColors, dsFmt, _pc.samples);
+        _rp = rdna4_mk_rp_ex(colorFmts, nColors, dsFmt, _pc.samples, _fetch);
 
         VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
         VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -495,14 +540,37 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
 
         /* Wire VkPipelineVertexInputStateCreateInfo ONLY if translated ABI v4 SPIR-V uses vertex attributes. */
         VkVertexInputBindingDescription vtxBinds[RDNA4X_V4_MAX_VTX_BINDINGS];
+        VkVertexInputBindingDivisorDescriptionEXT vtxDivs[RDNA4X_V4_MAX_VTX_BINDINGS];
         VkVertexInputAttributeDescription vtxAttrs[RDNA4X_V4_MAX_VTX_ATTRS];
-        uint32_t nvb = 0u, nva = 0u;
+        uint32_t nvb = 0u, ndiv = 0u, nva = 0u;
         for (uint32_t i = 0u; i < merged.nvtx_bindings && i < RDNA4X_V4_MAX_VTX_BINDINGS; ++i) {
+            const uint32_t mSlot = merged.vtx_bindings[i].buffer_index;
+            MTLVertexBufferLayoutDescriptor *ld = (d.vertexDescriptor && mSlot < 31u)
+                ? d.vertexDescriptor.layouts[mSlot] : nil;
+            VkVertexInputRate rate = merged.vtx_bindings[i].per_instance
+                ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX;
+            if (ld && ld.stepFunction == MTLVertexStepFunctionConstant && RDNA4R.vertexZeroDivisor) {
+                rate = VK_VERTEX_INPUT_RATE_INSTANCE;
+                vtxDivs[ndiv++] = (VkVertexInputBindingDivisorDescriptionEXT){
+                    .binding = merged.vtx_bindings[i].binding,
+                    .divisor = 0u,
+                };
+            } else if (ld && rate == VK_VERTEX_INPUT_RATE_INSTANCE &&
+                       ld.stepRate != 1u && RDNA4R.vertexDivisorExt) {
+                uint32_t sr = (uint32_t)ld.stepRate;
+                if (sr == 0u && !RDNA4R.vertexZeroDivisor) sr = 1u;
+                if (RDNA4R.maxVertexDivisor && sr > RDNA4R.maxVertexDivisor) sr = RDNA4R.maxVertexDivisor;
+                if (sr != 1u) {
+                    vtxDivs[ndiv++] = (VkVertexInputBindingDivisorDescriptionEXT){
+                        .binding = merged.vtx_bindings[i].binding,
+                        .divisor = sr,
+                    };
+                }
+            }
             vtxBinds[nvb++] = (VkVertexInputBindingDescription){
                 .binding = merged.vtx_bindings[i].binding,
                 .stride = merged.vtx_bindings[i].stride,
-                .inputRate = merged.vtx_bindings[i].per_instance
-                    ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX,
+                .inputRate = rate,
             };
         }
         for (uint32_t i = 0u; i < merged.nvtx_attrs && i < RDNA4X_V4_MAX_VTX_ATTRS; ++i) {
@@ -513,8 +581,14 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
                 .offset = merged.vtx_attrs[i].offset,
             };
         }
+        VkPipelineVertexInputDivisorStateCreateInfoEXT divCi = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT,
+            .vertexBindingDivisorCount = ndiv,
+            .pVertexBindingDivisors = ndiv ? vtxDivs : NULL,
+        };
         VkPipelineVertexInputStateCreateInfo vi = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+            .pNext = ndiv ? &divCi : NULL,
             .vertexBindingDescriptionCount = nvb,
             .pVertexBindingDescriptions = nvb ? vtxBinds : NULL,
             .vertexAttributeDescriptionCount = nva,

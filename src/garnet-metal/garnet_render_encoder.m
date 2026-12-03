@@ -29,10 +29,11 @@ static inline void gm_stage_cache_tex_meta(gm_stage_slots_t *slots, uint32_t idx
         memset(&slots->tex_meta[idx], 0, sizeof(slots->tex_meta[idx]));
         return;
     }
+    const rdna4x_v4_xlib *xl = rdna4x_v4_ensure_xlib(NULL);
     slots->tex_meta[idx].levels = (uint32_t)(t->_mips ?: 1);
-    slots->tex_meta[idx].level_base = atomic_load_explicit(&t->_v4LevelBase, memory_order_relaxed);
-    slots->tex_meta[idx].int_channels = rdna4x_v4_int_channels_fallback((uint32_t)t->_pf);
-    slots->tex_meta[idx].bicubic = rdna4x_v4_bicubic_texels_fallback((uint32_t)t->_pf, t->_swizzlePacked);
+    slots->tex_meta[idx].level_base = rdna4_v4_texture_level_base(t);
+    slots->tex_meta[idx].int_channels = rdna4x_v4_query_int_channels(xl, (uint32_t)t->_pf);
+    slots->tex_meta[idx].bicubic = rdna4x_v4_query_bicubic_texels(xl, (uint32_t)t->_pf, t->_swizzlePacked);
 }
 
 static inline gm_draw_dyn_procs_t gm_render_dyn_procs(void) {
@@ -106,6 +107,8 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     for (NSUInteger i = 0; i < 8; ++i) {
         _colorRefs[i] = (VkAttachmentReference){ VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED };
         _resolveRefs[i] = (VkAttachmentReference){ VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED };
+        _inputRefs[i] = (VkAttachmentReference){ VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED };
+        _colorAttViews[i] = VK_NULL_HANDLE;
         MTLRenderPassColorAttachmentDescriptor *ca = d.colorAttachments[i];
         if (!ca.texture || ![ca.texture isKindOfClass:RDNA4Texture.class]) continue;
         RDNA4Texture *t = (RDNA4Texture *)ca.texture;
@@ -124,20 +127,23 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         if (ca.loadAction == MTLLoadActionLoad) {
             rdna4_tex_sync_host_upload(_vkCmd, t);
         }
-        rdna4_tex_to(_vkCmd, t, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkImageLayout cLay = rdna4_use_layout(t, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        rdna4_tex_to(_vkCmd, t, cLay);
 
         uint32_t ci = nAtts++;
         _attDescs[ci] = (VkAttachmentDescription){
             .format = f->vk,
             .samples = (VkSampleCountFlagBits)(t->_samples ?: 1),
             .loadOp = gm_mtl_load_op(ca.loadAction),
-            .storeOp = gm_mtl_store_op(ca.storeAction, ca.resolveTexture != nil),
+            .storeOp = (ca.resolveTexture != nil)
+                ? VK_ATTACHMENT_STORE_OP_STORE : gm_mtl_store_op(ca.storeAction, NO),
             .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
             .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-            .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .initialLayout = cLay,
+            .finalLayout = cLay,
         };
         views[ci] = colorView;
+        _colorAttViews[i] = colorView;
         double rgba[4] = { ca.clearColor.red, ca.clearColor.green, ca.clearColor.blue, ca.clearColor.alpha };
         memset(&_clears[ci], 0, sizeof(_clears[ci]));
         if (!gm_intfmt_clear_value((uint32_t)t->_pf, rgba, &_clears[ci].color)) {
@@ -146,7 +152,8 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             _clears[ci].color.float32[2] = (float)rgba[2];
             _clears[ci].color.float32[3] = (float)rgba[3];
         }
-        _colorRefs[i] = (VkAttachmentReference){ ci, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+        _colorRefs[i] = (VkAttachmentReference){ ci, cLay };
+        _inputRefs[i] = (VkAttachmentReference){ ci, VK_IMAGE_LAYOUT_GENERAL };
 
         if (ca.resolveTexture && [ca.resolveTexture isKindOfClass:RDNA4Texture.class]) {
             RDNA4Texture *rt = (RDNA4Texture *)ca.resolveTexture;
@@ -157,7 +164,8 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             const RDNA4Fmt *rf = rdna4_fmt(rt->_pf);
             VkImageView resView = [rt rdna4AttachmentViewLevel:ca.resolveLevel slice:ca.resolveSlice layerCount:_rtLayers];
             if (rf && resView != VK_NULL_HANDLE) {
-                rdna4_tex_to(_vkCmd, rt, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                VkImageLayout rLay = rdna4_use_layout(rt, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                rdna4_tex_to(_vkCmd, rt, rLay);
                 uint32_t ri = nAtts++;
                 _attDescs[ri] = (VkAttachmentDescription){
                     .format = rf->vk,
@@ -166,12 +174,12 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                     .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
                     .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                     .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-                    .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                    .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    .initialLayout = rLay,
+                    .finalLayout = rLay,
                 };
                 views[ri] = resView;
                 memset(&_clears[ri], 0, sizeof(_clears[ri]));
-                _resolveRefs[i] = (VkAttachmentReference){ ri, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+                _resolveRefs[i] = (VkAttachmentReference){ ri, rLay };
                 hasResolve = YES;
             }
         }
@@ -205,7 +213,8 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         const RDNA4Fmt *dsf = rdna4_fmt(dsTex->_pf);
         VkImageView dsView = [dsTex rdna4AttachmentViewLevel:dsLevel slice:dsSlice layerCount:_rtLayers];
         if (dsf && dsView != VK_NULL_HANDLE) {
-            rdna4_tex_to(_vkCmd, dsTex, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+            VkImageLayout dsLay = rdna4_use_layout(dsTex, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+            rdna4_tex_to(_vkCmd, dsTex, dsLay);
             uint32_t di = nAtts++;
             _hasDepthAtt = (depthTex != nil);
             _hasStencilAtt = (stencilTex != nil);
@@ -216,13 +225,13 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                 .storeOp = _hasDepthAtt ? gm_mtl_store_op(d.depthAttachment.storeAction, NO) : VK_ATTACHMENT_STORE_OP_DONT_CARE,
                 .stencilLoadOp = gm_continuation_load_op(_hasStencilAtt ? true : false, gm_mtl_load_op(d.stencilAttachment.loadAction)),
                 .stencilStoreOp = _hasStencilAtt ? gm_mtl_store_op(d.stencilAttachment.storeAction, NO) : VK_ATTACHMENT_STORE_OP_DONT_CARE,
-                .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                .initialLayout = dsLay,
+                .finalLayout = dsLay,
             };
             views[di] = dsView;
             _clears[di].depthStencil.depth = (float)d.depthAttachment.clearDepth;
             _clears[di].depthStencil.stencil = d.stencilAttachment.clearStencil;
-            _dsRef = (VkAttachmentReference){ di, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+            _dsRef = (VkAttachmentReference){ di, dsLay };
         }
     }
 
@@ -263,12 +272,16 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             .pResolveAttachments = (colorCount && hasResolve) ? _resolveRefs : NULL,
             .pDepthStencilAttachment = (_dsRef.attachment != VK_ATTACHMENT_UNUSED) ? &_dsRef : NULL,
         };
+        VkSubpassDependency deps[3];
+        uint32_t nDeps = gm_fill_render_pass_deps(_dsRef.attachment != VK_ATTACHMENT_UNUSED, NO, deps);
         VkRenderPassCreateInfo rpci = {
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
             .attachmentCount = nAtts,
             .pAttachments = _attDescs,
             .subpassCount = 1u,
             .pSubpasses = &sub,
+            .dependencyCount = nDeps,
+            .pDependencies = deps,
         };
         if (RDNA4R.coreDev.vk.create_render_pass(RDNA4R.dev, &rpci, NULL, &_rp) == VK_SUCCESS) {
             VkFramebufferCreateInfo fbci = {
@@ -385,18 +398,26 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             }
         }
         VkSubpassDescription sub = {
+            .flags = (_fetch && RDNA4R.orderedColorAccess)
+                ? VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT : 0u,
             .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+            .inputAttachmentCount = _fetch ? _colorCount : 0u,
+            .pInputAttachments = (_fetch && _colorCount) ? _inputRefs : NULL,
             .colorAttachmentCount = _colorCount,
             .pColorAttachments = _colorCount ? _colorRefs : NULL,
             .pResolveAttachments = (_colorCount && _hasResolve) ? _resolveRefs : NULL,
             .pDepthStencilAttachment = (_dsRef.attachment != VK_ATTACHMENT_UNUSED) ? &_dsRef : NULL,
         };
+        VkSubpassDependency deps[3];
+        uint32_t nDeps = gm_fill_render_pass_deps(_dsRef.attachment != VK_ATTACHMENT_UNUSED, _fetch, deps);
         VkRenderPassCreateInfo rpci = {
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
             .attachmentCount = _attCount,
             .pAttachments = contAtts,
             .subpassCount = 1u,
             .pSubpasses = &sub,
+            .dependencyCount = nDeps,
+            .pDependencies = deps,
         };
         if (RDNA4R.coreDev.vk.create_render_pass(RDNA4R.dev, &rpci, NULL, &_contRp) == VK_SUCCESS) {
             [_cb rdna4DeferFramebuffer:VK_NULL_HANDLE renderPass:_contRp];
@@ -419,15 +440,22 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 
 - (void)rdna4TransitionBoundTexture:(RDNA4Texture *)t {
     if (!t || t->_img == VK_NULL_HANDLE || _vkCmd == VK_NULL_HANDLE) return;
-    if ([_passAtts containsObject:t]) return;
-    VkImageLayout want = (t->_usage & MTLTextureUsageShaderWrite)
+    RDNA4Texture *root = t;
+    while (root && root->_parentTex) root = root->_parentTex;
+    if ([_passAtts containsObject:t] || (root && [_passAtts containsObject:root])) return;
+    const BOOL writable = ((t->_usage & MTLTextureUsageShaderWrite) != 0);
+    if (writable) _hasStorageWrite = YES;
+    VkImageLayout want = writable
         ? VK_IMAGE_LAYOUT_GENERAL
         : rdna4_use_layout(t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     const BOOL needUpload = rdna4_tex_needs_host_upload(t);
-    if (!needUpload && t->_layout == want) return;
+    const VkImageLayout curLay = root ? root->_layout : t->_layout;
+    const BOOL dirty = root ? root->_writtenDirty : t->_writtenDirty;
+    if (!needUpload && curLay == want && !dirty) return;
     if (_inPass) [self rdna4EndPass];
     if (needUpload) rdna4_tex_sync_host_upload(_vkCmd, t);
     rdna4_tex_to(_vkCmd, t, want);
+    if (writable) rdna4_tex_mark_written(t);
 }
 
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pso {
@@ -565,18 +593,26 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 - (void)rdna4RebuildInitialRenderPass {
     if (_passStartedOnce || !_attCount || !RDNA4R.ok || !RDNA4R.coreDev.vk.create_render_pass) return;
     VkSubpassDescription sub = {
+        .flags = (_fetch && RDNA4R.orderedColorAccess)
+            ? VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT : 0u,
         .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+        .inputAttachmentCount = _fetch ? _colorCount : 0u,
+        .pInputAttachments = (_fetch && _colorCount) ? _inputRefs : NULL,
         .colorAttachmentCount = _colorCount,
         .pColorAttachments = _colorCount ? _colorRefs : NULL,
         .pResolveAttachments = (_colorCount && _hasResolve) ? _resolveRefs : NULL,
         .pDepthStencilAttachment = (_dsRef.attachment != VK_ATTACHMENT_UNUSED) ? &_dsRef : NULL,
     };
+    VkSubpassDependency deps[3];
+    uint32_t nDeps = gm_fill_render_pass_deps(_dsRef.attachment != VK_ATTACHMENT_UNUSED, _fetch, deps);
     VkRenderPassCreateInfo rpci = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
         .attachmentCount = _attCount,
         .pAttachments = _attDescs,
         .subpassCount = 1u,
         .pSubpasses = &sub,
+        .dependencyCount = nDeps,
+        .pDependencies = deps,
     };
     VkRenderPass fresh = VK_NULL_HANDLE;
     if (RDNA4R.coreDev.vk.create_render_pass(RDNA4R.dev, &rpci, NULL, &fresh) == VK_SUCCESS && fresh != VK_NULL_HANDLE) {
@@ -590,7 +626,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     uint32_t ci = _colorRefs[colorAttachmentIndex].attachment;
     if (ci < _attCount) {
         BOOL hasRes = (_resolveRefs[colorAttachmentIndex].attachment != VK_ATTACHMENT_UNUSED);
-        _attDescs[ci].storeOp = gm_mtl_store_op(storeAction, hasRes);
+        _attDescs[ci].storeOp = hasRes ? VK_ATTACHMENT_STORE_OP_STORE : gm_mtl_store_op(storeAction, NO);
         [self rdna4RebuildInitialRenderPass];
     }
 }
@@ -1029,6 +1065,28 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 /* ---- Draw preparation & execution ---- */
 - (BOOL)rdna4PrepareDrawTopology:(VkPrimitiveTopology)topo baseVertex:(uint32_t)baseVtx baseInstance:(uint32_t)baseInst {
     if (!_cb || _vkCmd == VK_NULL_HANDLE) return NO;
+    if (_pso && [_pso fetch] && !_fetch) {
+        _fetch = YES;
+        if (_inPass) [self rdna4EndPass];
+        for (uint32_t i = 0u; i < _colorCount && i < 8u; ++i) {
+            uint32_t ci = _colorRefs[i].attachment;
+            if (ci < _attCount) {
+                _colorRefs[i].layout = VK_IMAGE_LAYOUT_GENERAL;
+                _attDescs[ci].initialLayout = VK_IMAGE_LAYOUT_GENERAL;
+                _attDescs[ci].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+            }
+        }
+        if (!RDNA4R.unifiedLayouts) {
+            for (RDNA4Texture *t in _passAtts) {
+                if (![t rdna4IsDS]) rdna4_tex_to(_vkCmd, t, VK_IMAGE_LAYOUT_GENERAL);
+            }
+        }
+        if (!_passStartedOnce) {
+            [self rdna4RebuildInitialRenderPass];
+        } else {
+            _contRp = VK_NULL_HANDLE;
+        }
+    }
     [self rdna4EnsurePass];
     VkCommandBuffer cmd = _vkCmd;
 
@@ -1105,12 +1163,20 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
             vin.rt_array_len = _rtLayers ?: 1u;
             vin.base_vertex = baseVtx;
             vin.base_instance = baseInst;
+            vin.depth_clamp[0] = (float)_vp.znear;
+            vin.depth_clamp[1] = (float)_vp.zfar;
             fin.viewport_count = _nvp ?: 1u;
             fin.rt_array_len = _rtLayers ?: 1u;
+            fin.depth_clamp[0] = (float)_vp.znear;
+            fin.depth_clamp[1] = (float)_vp.zfar;
             memcpy(fin.blend_color, _blend, sizeof(fin.blend_color));
 
-            gm_v4_bind_render_set0_dirty(_cb, _dev, cmd, [_pso vkLayout], [_pso dsl:0u], [_pso pushDesc],
-                                         plan, &_vslots, &_fslots, &vin, &fin, _vAccel, _fAccel, &_dd, &_dc);
+            gm_v4_bind_render_set0_dirty_ex(_cb, _dev, cmd, [_pso vkLayout], [_pso dsl:0u], [_pso pushDesc],
+                                            plan, &_vslots, &_fslots, &vin, &fin, _vAccel, _fAccel,
+                                            _colorAttViews, &_dd, &_dc);
+            if (_fetch && !RDNA4R.orderedColorAccess) {
+                [self textureBarrier];
+            }
         }
     }
     if (_occPool != VK_NULL_HANDLE) {
@@ -1499,11 +1565,19 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
     if ([fence isKindOfClass:RDNA4Fence.class]) {
         atomic_store_explicit(&((RDNA4Fence *)fence)->_serial, _cb->_core.cb_id, memory_order_release);
     }
+    if (_vkCmd != VK_NULL_HANDLE) {
+        if (_inPass) _hasStorageWrite = YES;
+        else rdna4_full_barrier(_vkCmd);
+    }
 }
 
 - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {
     (void)stages;
     if ([fence isKindOfClass:RDNA4Fence.class]) (void)rdna4_mtl_fence_take((RDNA4Fence *)fence);
+    if (_vkCmd != VK_NULL_HANDLE) {
+        if (_inPass) [self rdna4EndPass];
+        rdna4_full_barrier(_vkCmd);
+    }
 }
 
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer
@@ -1572,6 +1646,12 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
         RDNA4R.coreDev.vk.cmd_end_render_pass(_vkCmd);
     }
     _inPass = NO;
+    for (RDNA4Texture *t in _passAtts) {
+        rdna4_tex_mark_written(t);
+    }
+    if (_hasStorageWrite && _vkCmd != VK_NULL_HANDLE) {
+        rdna4_full_barrier(_vkCmd);
+    }
 }
 
 - (void)rdna4BeginPass {
@@ -1638,6 +1718,12 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
         RDNA4R.coreDev.vk.cmd_end_render_pass(_vkCmd);
     }
     _inPass = NO;
+    for (RDNA4Texture *t in _passAtts) {
+        rdna4_tex_mark_written(t);
+    }
+    if (_hasStorageWrite && _vkCmd != VK_NULL_HANDLE) {
+        rdna4_full_barrier(_vkCmd);
+    }
 
     /* Copy occlusion query results to _visBuf outside render pass. */
     if (_occPool != VK_NULL_HANDLE && _visBuf && _occ.used_queries > 0u &&

@@ -149,8 +149,8 @@ static VkResult gm_shadow_import_bo(void *ctx,
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
 
-    const gm_fmt_info_t *fmt = gm_fmt_lookup(mtl_fmt);
-    if (!fmt || fmt->block_dim != 1u || gm_fmt_is_depth_stencil(mtl_fmt)) {
+    const RDNA4Fmt *fmt = rdna4_fmt(mtl_fmt);
+    if (!fmt || fmt->blockDim != 1u || gm_fmt_is_depth_stencil(mtl_fmt)) {
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
 
@@ -163,7 +163,7 @@ static VkResult gm_shadow_import_bo(void *ctx,
     VkImageCreateInfo ici = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_2D,
-        .format = fmt->vk_fmt,
+        .format = fmt->vk,
         .extent = { width, height, 1u },
         .mipLevels = 1u,
         .arrayLayers = 1u,
@@ -471,6 +471,15 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
         }
     }
 
+    /* Unbacked WindowServer VRAM pool has no initial IOSurface upload or per-commit writeback
+     * and allocates R8_UNORM for A8Unorm; keep strictly opt-in and writable-only so read-only
+     * shadow/window IOSurfaces use coherent zero-copy linear import or seed-tracked Path 3. */
+    const char *wsVramEnv = garnet_getenv("GARNET_WS_VRAM_SURF", NULL);
+    const BOOL wantWrite = ((tex->_usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0);
+    if (!wantWrite || !wsVramEnv || strcmp(wsVramEnv, "1") != 0 || tex->_pf == MTLPixelFormatA8Unorm) {
+        return NO;
+    }
+
     VkResult r = gm_vs_cache_observe_and_bind(&g_vsCache, tex->_iosId,
                                               (uint32_t)tex->_w, (uint32_t)tex->_h,
                                               (uint32_t)tex->_pf, callerSym,
@@ -484,7 +493,6 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
 GARNET_INTERNAL void rdna4_vs_put(uint64_t vsId) {
     if (!vsId) return;
     pthread_once(&g_surfOnce, gm_surface_init_once);
-    gm_vs_cache_mark_dirty(&g_vsCache, vsId, rdna4_now());
     gm_vs_cache_put(&g_vsCache, vsId);
 }
 
