@@ -158,7 +158,8 @@ bool write_watchdog_nvram_count(uint32_t count) {
         stored = nvram->setProperty(GARNET_WATCHDOG_NVRAM_KEY, data);
         data->release();
         if (stored) {
-            (void)nvram->setProperty("IONVRAM-SYNCNOW-PROPERTY", GARNET_WATCHDOG_NVRAM_KEY);
+            const bool synced = nvram->setProperty("IONVRAM-SYNCNOW-PROPERTY", GARNET_WATCHDOG_NVRAM_KEY);
+            stored = synced;
         }
     }
     nvram->release();
@@ -752,9 +753,14 @@ bool GarnetDriver::willTerminate(IOService *provider, IOOptionBits options) {
 
 void GarnetDriver::stop(IOService *provider) {
     isStopping = true;
+    clear_ready_driver(this);
     free_boot_deadline_call();
     garnet_boot_cancel(this);
     publishDisplayPeer(rdna4peer::kStateStopping);
+
+    // Detect surprise Thunderbolt/eGPU hot-unplug (PCI vendor reads 0xFFFF) so
+    // teardown skips hardware MMIO register polling that would stall for seconds.
+    const bool linkAlive = pciDevice && (pciDevice->configRead16(kIOPCIConfigVendorID) != 0xFFFFu);
 
     quiesceThermalTelemetry();
     amdgpu::telemetry_v2_teardown();
@@ -768,7 +774,9 @@ void GarnetDriver::stop(IOService *provider) {
     amdgpu::n1c_shutdown();
     amdgpu::n1c_timeline_shutdown(bringup);
     amdgpu::n1c_iosurf_shadow_shutdown(bringup);
-    (void)amdgpu::vcn5::teardown(bringup);
+    if (linkAlive) {
+        (void)amdgpu::vcn5::teardown(bringup);
+    }
     rdna4dcn::scanShutdown();
     rdna4dcn::primaryVblShutdown();
     rdna4dcn::primaryHpdShutdown();
@@ -780,8 +788,10 @@ void GarnetDriver::stop(IOService *provider) {
     garnet_latebind::on_driver_stop();
     garnet_webkit::uninstall();
 
-    (void)amdgpu::bringup_teardown(bringup);
-    restorePcieAtomicReq();
+    if (linkAlive) {
+        (void)amdgpu::bringup_teardown(bringup);
+        restorePcieAtomicReq();
+    }
     unmapBars();
 
     clear_active_driver(this);

@@ -228,6 +228,7 @@ private:
     bool                        fDpmsBlanked  { false };
     bool                        fDpmsAllowed  { true };
     bool                        fPmRegistered { false };
+    bool                        fRegisteredPmChild { false };
     uint32_t                    fPowerState   { 2u };
     uint32_t                    fConnPower    { 1u };
     bool                        fDdcAttached  { false };

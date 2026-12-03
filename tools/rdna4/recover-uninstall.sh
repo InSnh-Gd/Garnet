@@ -12,7 +12,8 @@ STATUS_KEY="${GARNET_VENDOR_GUID}:GarnetRecoverEspStatus"
 
 NVRAM_BIN=${GARNET_NVRAM_BIN:-/usr/sbin/nvram}
 KMUTIL_BIN=${GARNET_KMUTIL_BIN:-/usr/bin/kmutil}
-REBOOT_BIN=${GARNET_REBOOT_BIN:-/sbin/reboot}
+REBOOT_BIN=${GARNET_REBOOT_BIN:-/sbin/shutdown}
+SYSCTL_BIN=${GARNET_SYSCTL_BIN:-/usr/sbin/sysctl}
 SUPPORT_DIR=${GARNET_SUPPORT_DIR:-/Library/Application Support/Garnet/native}
 GARNETTEST_BIN=${GARNET_GARNETTEST_BIN:-$SUPPORT_DIR/garnettest}
 CTL_SELF=${GARNET_GARNETCTL_BIN:-$SUPPORT_DIR/garnetctl}
@@ -83,13 +84,14 @@ healthy_accelerated_desktop() {
     loaded=$("$KMUTIL_BIN" showloaded --list-only 2>/dev/null || true)
     printf '%s\n' "$loaded" | grep -Eq '(^|[[:space:]])org\.garnet\.driver([[:space:]]|$)' || return 1
     printf '%s\n' "$loaded" | grep -Eq '(^|[[:space:]])org\.garnet\.accel([[:space:]]|$)' || return 1
-    "$PGREP_BIN" -x WindowServer >/dev/null 2>&1 || return 1
     ioreg_out=$("$IOREG_BIN" -rc GarnetDriver -d 2 2>/dev/null || true)
     [ -n "$ioreg_out" ] || return 1
     if printf '%s\n' "$ioreg_out" | grep -Eq '(STOP LATCHED|Garnet,TeardownQuarantined|Garnet,Hung"? *= *Yes|"Garnet,Watchdog" *= *"bypassed")'; then
         return 1
     fi
-    if ! printf '%s\n' "$ioreg_out" | grep -Eq '"Garnet,BootState"[[:space:]]*=[[:space:]]*"(ARMED|READY_HEADLESS)"'; then
+    if printf '%s\n' "$ioreg_out" | grep -Eq '"Garnet,BootState"[[:space:]]*=[[:space:]]*"ARMED"'; then
+        "$PGREP_BIN" -x WindowServer >/dev/null 2>&1 || return 1
+    elif ! printf '%s\n' "$ioreg_out" | grep -Eq '"Garnet,BootState"[[:space:]]*=[[:space:]]*"READY_HEADLESS"'; then
         return 1
     fi
     pci_out=$("$IOREG_BIN" -rc IOPCIDevice -d 2 2>/dev/null || true)
@@ -255,13 +257,43 @@ driver_watchdog_standby() {
     printf '%s\n' "$ioreg_out" | grep -Eq '"Garnet,Watchdog"[[:space:]]*=[[:space:]]*"standby"'
 }
 
+active_boot_args() {
+    local bargs=""
+    if [ -x "$SYSCTL_BIN" ]; then
+        bargs=$("$SYSCTL_BIN" -n kern.bootargs 2>/dev/null || true)
+    fi
+    if [ -z "$bargs" ]; then
+        bargs=$(nvram_value "boot-args")
+    fi
+    printf '%s' "$bargs"
+}
+
 boot_args_disable_reboot() {
     local bargs
-    bargs=$(nvram_value "boot-args")
+    bargs=$(active_boot_args)
     case " $bargs " in
         *" garnet-boot-hang-reboot=0 "*|*" garnet-watchdog=0 "*) return 0 ;;
     esac
     return 1
+}
+
+display_only_requested() {
+    local bargs ioreg_out
+    bargs=$(active_boot_args)
+    case " $bargs " in
+        *" garnet-metal=0 "*|*" garnet-aux=0 "*) return 0 ;;
+    esac
+    ioreg_out=$("$IOREG_BIN" -rc GarnetDriver -d 2 2>/dev/null || true)
+    printf '%s\n' "$ioreg_out" | grep -Eq '"Garnet,BootReason"[[:space:]]*=[[:space:]]*"boot-arg"'
+}
+
+trigger_recovery_reboot() {
+    # Prefer clean shutdown (-r now) when using /sbin/shutdown so OpenCore emulated-NVRAM
+    # LogoutHook/shutdown flushes persist nvram.plist before reset.
+    case "${REBOOT_BIN##*/}" in
+        shutdown) "$REBOOT_BIN" -r now >> "$LOG_FILE" 2>&1 || log_line "WARN: $REBOOT_BIN -r now failed" ;;
+        *)        "$REBOOT_BIN" >> "$LOG_FILE" 2>&1 || log_line "WARN: $REBOOT_BIN failed" ;;
+    esac
 }
 
 park_and_recover_reboot() {
@@ -277,6 +309,10 @@ park_and_recover_reboot() {
     fi
     if driver_watchdog_bypassed || boot_args_disable_reboot; then
         log_line "Watchdog preserved (auto-reboot bypassed by boot-args): $reason"
+        return 0
+    fi
+    if [ "$cur_wd" -eq 0 ] && display_only_requested; then
+        log_line "Watchdog standby skipped (display-only boot requested): $reason"
         return 0
     fi
 
@@ -300,7 +336,7 @@ park_and_recover_reboot() {
 
     log_line "Verified $WATCHDOG_KEY=$verified; triggering one-shot safe recovery reboot via $REBOOT_BIN"
     sync 2>/dev/null || true
-    "$REBOOT_BIN" >> "$LOG_FILE" 2>&1 || log_line "WARN: $REBOOT_BIN failed"
+    trigger_recovery_reboot
     return 0
 }
 

@@ -55,11 +55,15 @@ bool GarnetDriver::vramReadMM(uint64_t vramOffset, uint32_t *dst, uint32_t dword
     if (vramSize == 0ull || vramOffset > vramSize || bytes > vramSize - vramOffset) return false;
     if (gVramMmLock) IOLockLock(gVramMmLock);
     if (gMmIndexWindowLock) IOLockLock(gMmIndexWindowLock);
+    uint32_t lastHi = ~0u;
     for (uint32_t i = 0u; i < dwords; ++i) {
         const uint64_t addr = vramOffset + static_cast<uint64_t>(i) * 4ull;
         const uint32_t lo = static_cast<uint32_t>(addr & 0x7FFFFFFFull) | rdna4::regs::kMmIndexVramBit;
         const uint32_t hi = static_cast<uint32_t>(addr >> 31);
-        mmioWrite32(rdna4::regs::kMmIndexHi, hi);
+        if (hi != lastHi) {
+            mmioWrite32(rdna4::regs::kMmIndexHi, hi);
+            lastHi = hi;
+        }
         mmioWrite32(rdna4::regs::kMmIndex, lo);
         dst[i] = mmioRead32(rdna4::regs::kMmData);
     }
@@ -77,11 +81,15 @@ bool GarnetDriver::vramWriteMM(uint64_t vramOffset, const uint32_t *src, uint32_
     if (vramSize == 0ull || vramOffset > vramSize || bytes > vramSize - vramOffset) return false;
     if (gVramMmLock) IOLockLock(gVramMmLock);
     if (gMmIndexWindowLock) IOLockLock(gMmIndexWindowLock);
+    uint32_t lastHi = ~0u;
     for (uint32_t i = 0u; i < dwords; ++i) {
         const uint64_t addr = vramOffset + static_cast<uint64_t>(i) * 4ull;
         const uint32_t lo = static_cast<uint32_t>(addr & 0x7FFFFFFFull) | rdna4::regs::kMmIndexVramBit;
         const uint32_t hi = static_cast<uint32_t>(addr >> 31);
-        mmioWrite32(rdna4::regs::kMmIndexHi, hi);
+        if (hi != lastHi) {
+            mmioWrite32(rdna4::regs::kMmIndexHi, hi);
+            lastHi = hi;
+        }
         mmioWrite32(rdna4::regs::kMmIndex, lo);
         mmioWrite32(rdna4::regs::kMmData, src[i]);
     }

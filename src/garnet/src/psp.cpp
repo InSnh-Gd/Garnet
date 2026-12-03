@@ -31,6 +31,7 @@ constexpr uint32_t kCmdLoadSys      = 0x00010000u;
 constexpr uint32_t kCmdLoadSos      = 0x00020000u;
 constexpr uint32_t kCmdLoadKdb      = 0x00080000u;
 constexpr uint32_t kCmdLoadSoc      = 0x000B0000u;
+constexpr uint32_t kCmdLoadHad      = 0x000C0000u;
 constexpr uint32_t kCmdLoadIntf     = 0x000D0000u;
 constexpr uint32_t kCmdLoadRas      = 0x000E0000u;
 constexpr uint32_t kCmdLoadIpKeyMgr = 0x000F0000u;
@@ -50,10 +51,22 @@ constexpr uint32_t kTypeRas   = 10u;
 constexpr uint32_t kTypeIpKey = 11u;
 constexpr uint32_t kTypeSpdm  = 12u;
 
+inline uint16_t load_le16(const uint8_t *p) {
+    uint16_t v = 0;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
 inline uint32_t load_le32(const uint8_t *p) {
     uint32_t v = 0;
     memcpy(&v, p, sizeof(v));
     return v;
+}
+
+inline uint32_t align_up_4k_clamped(uint32_t sz, uint32_t cap) {
+    if (sz == 0u) return 4096u;
+    const uint32_t aligned = (sz + 4095u) & ~4095u;
+    return (aligned == 0u || aligned > cap) ? cap : aligned;
 }
 
 } // namespace
@@ -82,22 +95,25 @@ bool PspLoader::parseContainer(const uint8_t *image, size_t length) {
 
     const uint32_t totalSize    = load_le32(image + 0u);
     const uint32_t headerSize   = load_le32(image + 4u);
-    const uint32_t hdrVerMajor  = load_le32(image + 8u);
+    const uint16_t hdrVerMajor  = load_le16(image + 8u);
+    const uint16_t hdrVerMinor  = load_le16(image + 10u);
     const uint32_t ucodeSize    = load_le32(image + 20u);
     const uint32_t payloadBase  = load_le32(image + 24u);
     const uint32_t entryCount   = load_le32(image + 32u);
 
-    if (hdrVerMajor != 2u) return false;
+    // v2.0: count at +32, descriptors at +36. v2.1 adds a 4-byte aux index at +36, descriptors at +40.
+    const size_t descOff = 36u + (hdrVerMinor >= 1u ? 4u : 0u);
+    if (hdrVerMajor != 2u || hdrVerMinor > 1u) return false;
     if (totalSize == 0u || totalSize > length) return false;
-    if (headerSize < 36u || payloadBase < 36u || payloadBase > totalSize) return false;
+    if (headerSize < descOff || payloadBase < descOff || payloadBase > totalSize) return false;
     if (ucodeSize > totalSize - payloadBase) return false;
     if (entryCount == 0u || entryCount > 32u) return false;
 
-    const size_t tableEnd = 36u + static_cast<size_t>(entryCount) * 16u;
+    const size_t tableEnd = descOff + static_cast<size_t>(entryCount) * 16u;
     if (tableEnd > payloadBase || tableEnd > length) return false;
 
     for (uint32_t i = 0u; i < entryCount; ++i) {
-        const size_t off = 36u + static_cast<size_t>(i) * 16u;
+        const size_t off = descOff + static_cast<size_t>(i) * 16u;
         const uint32_t binType = load_le32(image + off + 0u);
         const uint32_t binVer  = load_le32(image + off + 4u);
         const uint32_t binOff  = load_le32(image + off + 8u);
@@ -177,10 +193,16 @@ bool PspLoader::waitBootloaderReady(uint32_t timeoutMs, uint32_t *outStatus) {
 bool PspLoader::loadComponent(const SubBin &bin, uint32_t blCmd, const char *name) {
     if (!bin.present()) return true;
     if (bin.size > kFwPriCap || mFwPriMc == 0ull) return false;
-    if (!waitBootloaderReady(2000u)) return false;
+    if (isSosAlive()) return true;
+    if (!waitBootloaderReady(5000u)) return false;
 
-    if (!mHw.vramMemset(mFwPriOffset, 0u, kFwPriCap)) return false;
+    // Zero only the span covering max(previous component, current component) rounded to 4 KiB
+    // so non-ReBAR MMIO fallback avoids ~6M redundant uncached BAR5 writes.
+    const uint32_t zeroLen = align_up_4k_clamped(
+        bin.size > mPrevStagedSize ? bin.size : mPrevStagedSize, kFwPriCap);
+    if (!mHw.vramMemset(mFwPriOffset, 0u, zeroLen)) return false;
     if (!mHw.vramWrite(mFwPriOffset, bin.data, bin.size)) return false;
+    mPrevStagedSize = bin.size;
 
     const uint32_t lo20 = static_cast<uint32_t>(mFwPriMc >> 20);
     if (!mHw.regWriteIp(kHwIdMp0, 0u, 0u, kMp0C2pMsg36, lo20)) return false;
@@ -195,26 +217,53 @@ bool PspLoader::loadComponent(const SubBin &bin, uint32_t blCmd, const char *nam
 }
 
 bool PspLoader::loadPreSos() {
+    if (isSosAlive()) return true;
     if (!loadComponent(kdb,   kCmdLoadKdb,      "kdb"))      return false;
     if (!loadComponent(spl,   kCmdLoadSpl,      "spl"))      return false;
     if (!loadComponent(sys,   kCmdLoadSys,      "sys"))      return false;
     if (!loadComponent(soc,   kCmdLoadSoc,      "soc"))      return false;
     if (!loadComponent(intf,  kCmdLoadIntf,     "intf"))     return false;
+    if (!loadComponent(dbg,   kCmdLoadHad,      "had"))      return false;
     if (!loadComponent(ras,   kCmdLoadRas,      "ras"))      return false;
     if (!loadComponent(ipkey, kCmdLoadIpKeyMgr, "ipkeymgr")) return false;
     return true;
 }
 
 bool PspLoader::loadSos() {
-    if (!loadComponent(sos, kCmdLoadSos, "sos")) return false;
-    for (uint32_t ms = 0u; ms < 2000u; ++ms) {
-        if (isSosAlive()) return true;
+    if (isSosAlive()) return true;
+    if (!sos.present() || sos.size > kFwPriCap || mFwPriMc == 0ull) return false;
+    if (!waitBootloaderReady(5000u)) return false;
+
+    const uint32_t zeroLen = align_up_4k_clamped(
+        sos.size > mPrevStagedSize ? sos.size : mPrevStagedSize, kFwPriCap);
+    if (!mHw.vramMemset(mFwPriOffset, 0u, zeroLen)) return false;
+    if (!mHw.vramWrite(mFwPriOffset, sos.data, sos.size)) return false;
+    mPrevStagedSize = sos.size;
+
+    const uint32_t solBefore = mHw.regReadIp(kHwIdMp0, 0u, 0u, kMp0C2pMsg81);
+    const uint32_t lo20 = static_cast<uint32_t>(mFwPriMc >> 20);
+    if (!mHw.regWriteIp(kHwIdMp0, 0u, 0u, kMp0C2pMsg36, lo20)) return false;
+    if (!mHw.regWriteIp(kHwIdMp0, 0u, 0u, kMp0C2pMsg35, kCmdLoadSos)) return false;
+
+    // Once LOAD_SOSDRV starts, SOS replaces the bootloader — poll C2PMSG_81 (sign-of-life),
+    // never C2PMSG_35 bit 31.
+    mHw.delayUs(20000u);
+    for (uint32_t ms = 0u; ms < 5000u; ++ms) {
+        const uint32_t v = mHw.regReadIp(kHwIdMp0, 0u, 0u, kMp0C2pMsg81);
+        if (v != solBefore && v != 0u && v != 0xFFFFFFFFu) {
+            return true;
+        }
         mHw.delayUs(1000u);
     }
-    return isSosAlive();
+    mHw.log("psp: SOS sign-of-life timeout (C2PMSG_81=%#010x C2PMSG_35=%#010x)",
+            mHw.regReadIp(kHwIdMp0, 0u, 0u, kMp0C2pMsg81),
+            mHw.regReadIp(kHwIdMp0, 0u, 0u, kMp0C2pMsg35));
+    return false;
 }
 
 bool PspLoader::loadAll() {
+    mPrevStagedSize = 0u;
+    if (isSosAlive()) return true;
     if (!preflight()) return false;
     if (!loadPreSos()) return false;
     return loadSos();

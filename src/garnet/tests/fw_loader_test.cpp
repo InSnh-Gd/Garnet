@@ -423,6 +423,63 @@ void navi48_sos_container() {
     CHECK(!psp.spdm.present() && psp.sosVersion() == 0x003a0e14);
     CHECK(psp.setFwPriOffset(2u << 20) && psp.preflight() && psp.fwPriMC() == 0x8000200000ull);
     CHECK(!psp.parseContainer(image, sizeof(image) - 1));
+
+    // Verify PSP v2.1 container (major=2, minor=1, descriptors at +40) + loadAll() chain:
+    // HAD_DRV (0x000C0000) must load, SOS must poll C2PMSG_81 instead of C2PMSG_35,
+    // and trimmed zeroing must stay well below 1 MiB per component.
+    struct PspChainHw : rdna4::HwAccess {
+        uint32_t cmds[16] {};
+        unsigned cmdCount = 0;
+        size_t totalMemsetBytes = 0;
+        bool sosBooted = false;
+        uint32_t regReadIp(uint16_t, uint8_t, uint8_t, uint32_t reg) override {
+            if (reg == 0x0554) return 0x8000;
+            if (reg == 0x0555) return 0x82ff;
+            if (reg == 0x0091) return sosBooted ? 0x00000001u : 0u;
+            if (reg == 0x0063) return sosBooted ? 0u : 0x80000000u; // BL busy/gone after SOS boots
+            return 0u;
+        }
+        bool regWriteIp(uint16_t, uint8_t, uint8_t, uint32_t reg, uint32_t val) override {
+            if (reg == 0x0063 && cmdCount < 16) {
+                cmds[cmdCount++] = val;
+                if (val == 0x00020000u) sosBooted = true;
+            }
+            return true;
+        }
+        bool vramWrite(uint64_t, const void *, size_t) override { return true; }
+        bool vramMemset(uint64_t, uint8_t, size_t len) override {
+            totalMemsetBytes += len;
+            return true;
+        }
+    } chainHw;
+    rdna4::PspLoader psp21(chainHw);
+    uint8_t img21[payloadOffset + entries * 4] {};
+    const auto put16_21 = [&](unsigned offset, uint16_t value) { std::memcpy(img21 + offset, &value, sizeof(value)); };
+    const auto put32_21 = [&](unsigned offset, uint32_t value) { std::memcpy(img21 + offset, &value, sizeof(value)); };
+    put32_21(0, sizeof(img21));
+    put32_21(4, payloadOffset);
+    put16_21(8, 2);
+    put16_21(10, 1); // v2.1 -> descriptors at +40
+    put32_21(12, 14);
+    put32_21(16, 0x003a0e15);
+    put32_21(20, entries * 4);
+    put32_21(24, payloadOffset);
+    put32_21(32, entries);
+    put32_21(36, 0); // aux index
+    for (unsigned index = 0; index < entries; ++index) {
+        const unsigned offset = 40 + index * 16;
+        put32_21(offset, index + 1);
+        put32_21(offset + 4, index == 0 ? 0x003a0e15 : index + 1);
+        put32_21(offset + 8, index * 4);
+        put32_21(offset + 12, 4);
+    }
+    CHECK(psp21.parseContainer(img21, sizeof(img21)));
+    CHECK(psp21.sosVersion() == 0x003a0e15);
+    CHECK(psp21.setFwPriOffset(2u << 20) && psp21.loadAll());
+    CHECK(chainHw.cmdCount == 9);
+    CHECK(chainHw.cmds[5] == 0x000C0000u); // HAD_DRV loaded between INTF and RAS
+    CHECK(chainHw.cmds[8] == 0x00020000u); // SOS loaded last and verified via C2PMSG_81
+    CHECK(chainHw.totalMemsetBytes == 9u * 4096u); // trimmed 4 KiB per 4-byte component (not 9 MiB)
 }
 
 void vcn_firmware_header() {

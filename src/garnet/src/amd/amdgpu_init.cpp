@@ -233,25 +233,63 @@ static kern_return_t run_stage(BringupContext &ctx, BringupStage s) {
         return gmc_init(dev, ctx.gmc);
 
     case BringupStage::PSPInit: {
+        if (ctx.adoptProvisioned) {
+            ctx.mes.sched_ucode_loaded = true;
+            ctx.sdma.microcode_loaded  = true;
+            return kIOReturnSuccess;
+        }
         const kern_return_t r = psp_init(dev, ctx.psp);
         if (r != kIOReturnSuccess) return r;
         (void)psp_read_runtime_db(dev, ctx.psp, ctx.gmc.real_vram_size);
         return kIOReturnSuccess;
     }
 
-    case BringupStage::PSPLoadSOS:
-        return psp_load_sos(dev, ctx.psp);
+    case BringupStage::PSPLoadSOS: {
+        if (ctx.adoptProvisioned) return kIOReturnSuccess;
+        // Parse the embedded SOS container so TOC/RL sub-bins and sosFirmware are populated
+        // (required by TMRSetup's LOAD_TOC, psp_rl_load, and fallback psp_load_sos).
+        const FwBlob *sos = fw_get(FwId::PSP_SOS);
+        if (!sos || !sos->data || sos->size == 0u) {
+            INIT_LOG("PSPLoadSOS: embedded SOS container missing");
+            return kIOReturnNotFound;
+        }
+        const kern_return_t pr = psp_parse_sos_microcode(ctx.psp, sos->data, sos->size);
+        if (pr != kIOReturnSuccess) {
+            INIT_LOG("PSPLoadSOS: SOS container parse failed (%#x)", pr);
+            return pr;
+        }
+        if (psp_is_sos_alive(dev)) {
+            return psp_adopt_sos_alive(dev, ctx.psp);
+        }
+        return psp_load_sos_package(dev, ctx.psp);
+    }
 
     case BringupStage::PSPRingCreate: {
+        if (ctx.adoptProvisioned) return kIOReturnSuccess;
         const kern_return_t r = psp_ring_create(dev, ctx.psp);
         if (r != kIOReturnSuccess) return r;
         return psp_query_fw_reservation(dev, ctx.psp);
     }
 
-    case BringupStage::TMRSetup:
-        return psp_setup_tmr(dev, ctx.psp);
+    case BringupStage::TMRSetup: {
+        if (ctx.adoptProvisioned) return kIOReturnSuccess;
+        kern_return_t r = psp_setup_tmr(dev, ctx.psp);
+        if (r != kIOReturnSuccess) return r;
+        // Linux psp_hw_start order: tmr_load -> rl_load (REG_LIST) -> asd_initialize.
+        r = psp_rl_load(dev, ctx.psp);
+        if (r != kIOReturnSuccess) {
+            INIT_LOG("TMRSetup: psp_rl_load failed (%#x)", r);
+            return r;
+        }
+        const kern_return_t ar = psp_asd_initialize(dev, ctx.psp);
+        if (ar != kIOReturnSuccess) {
+            INIT_LOG("TMRSetup: psp_asd_initialize %#x (non-fatal)", ar);
+        }
+        return kIOReturnSuccess;
+    }
 
     case BringupStage::PSPFwLoad: {
+        if (ctx.adoptProvisioned) return kIOReturnSuccess;
         kern_return_t r = fw_loader_prepare(dev, ctx.psp, ctx.fw);
         if (r != kIOReturnSuccess) return r;
         const FirmwareLoader loader = fw_loader_make(ctx.fw);
@@ -322,6 +360,8 @@ static kern_return_t run_stage(BringupContext &ctx, BringupStage s) {
     }
 
     case BringupStage::MESInit: {
+        const kern_return_t gr = ensure_gfxhub_gart(ctx);
+        if (gr != kIOReturnSuccess) return gr;
         const kern_return_t r = mes_init_full(dev, ctx.psp, ctx.gmc, ctx.mes);
         if (r != kIOReturnSuccess) {
             ctx.mesFailed = true;
@@ -334,8 +374,11 @@ static kern_return_t run_stage(BringupContext &ctx, BringupStage s) {
         return kIOReturnSuccess;
     }
 
-    case BringupStage::GFXInit:
+    case BringupStage::GFXInit: {
+        const kern_return_t gr = ensure_gfxhub_gart(ctx);
+        if (gr != kIOReturnSuccess) return gr;
         return gfx_constants_init(dev, ctx.gfx);
+    }
 
     case BringupStage::SDMAInit: {
         const kern_return_t gr = ensure_gfxhub_gart(ctx);

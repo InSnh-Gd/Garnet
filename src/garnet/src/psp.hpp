@@ -71,10 +71,11 @@ private:
     void clearBins();
 
     HwAccess &mHw;
-    uint64_t  mFbBaseMc    = 0;
-    uint64_t  mFwPriOffset = 0;
-    uint64_t  mFwPriMc     = 0;
-    uint32_t  mSosVersion  = 0;
+    uint64_t  mFbBaseMc       = 0;
+    uint64_t  mFwPriOffset    = 0;
+    uint64_t  mFwPriMc        = 0;
+    uint32_t  mSosVersion     = 0;
+    uint32_t  mPrevStagedSize = 0;
 };
 
 } // namespace rdna4

@@ -136,6 +136,14 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     fCurrentDepth = 0;
     IOLockUnlock(fFbLock);
 
+    // Guard against dual-RDNA4 GPU split-brain: if GarnetDriver already claimed
+    // a different IOPCIDevice, decline binding the secondary GPU as primary FB.
+    if (IOService *activePci = garnet_driver_pci(); activePci && activePci != fPci) {
+        RDNA4LOG("primary-fb: declining secondary RDNA4 GPU (GarnetDriver owns a different PCI device)");
+        garnet_boot_deadline_disarm();
+        return false;
+    }
+
     // Atomically claim single-instance primary FB ownership before publishing
     // to IOFramebuffer so a second RDNA 4 GPU declines cleanly without clobbering globals.
     bool claimed = false;
@@ -267,7 +275,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::enableController(void) {
 }
 
 bool AMDGarnetPrimaryFramebuffer::isConsoleDevice(void) {
-    return fConsolePhys != 0ull && fConsoleLen != 0ull;
+    return fOwnsBootConsole && fConsolePhys != 0ull && fConsoleLen != 0ull;
 }
 
 void AMDGarnetPrimaryFramebuffer::rebuildModeTableLocked() {
@@ -367,6 +375,13 @@ void AMDGarnetPrimaryFramebuffer::unregisterPeerFromDriver() {
 
 void AMDGarnetPrimaryFramebuffer::onDriverReady(GarnetDriver *driver) {
     if (!driver || fStopping || !fFbLock) return;
+    if (fPci && driver->pci() && driver->pci() != fPci) {
+        RDNA4LOG("primary-fb: ignoring onDriverReady from mismatched PCI device");
+        return;
+    }
+    if (fPmRegistered && !fRegisteredPmChild && driver->s3OptInEnabled()) {
+        fRegisteredPmChild = driver->registerFramebufferPowerChild(this);
+    }
     registerPeerWithDriver(driver);
 
     bool connected = false;

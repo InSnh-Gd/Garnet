@@ -49,6 +49,13 @@ printf 'reboot %s\n' "$*" >> "$MOCK_REBOOT_LOG"
 EOF
 chmod 755 "$WORK/mock-reboot"
 
+cat > "$WORK/mock-sysctl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "${MOCK_BOOT_ARGS:-}"
+EOF
+chmod 755 "$WORK/mock-sysctl"
+export GARNET_SYSCTL_BIN="$WORK/mock-sysctl"
+
 cat > "$WORK/mock-kmutil" <<'EOF'
 #!/usr/bin/env bash
 cat "$MOCK_KMUTIL_OUT"
@@ -157,7 +164,7 @@ MOCK_KMUTIL_OUT="$WORK/km3.out" MOCK_IOREG_OUT="$WORK/ioreg3.out" MOCK_CTL_LOG="
 GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
 GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
 GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
-GARNET_LOGS_DIR="$LOGS3" \
+GARNET_LOGS_DIR="$LOGS3" GARNET_SYSROOT="$WORK/sysroot3" \
     bash "$SCRIPT"
 assert_absent "$STATE3/$ACTION_KEY"
 assert_absent "$STATE3/$WATCHDOG_KEY"
@@ -202,7 +209,7 @@ MOCK_KMUTIL_OUT="$WORK/km4b.out" MOCK_IOREG_OUT="$WORK/ioreg4b.out" MOCK_CTL_LOG
 GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
 GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
 GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
-GARNET_LOGS_DIR="$LOGS4B" \
+GARNET_LOGS_DIR="$LOGS4B" GARNET_SYSROOT="$WORK/sysroot4b" \
     bash "$SCRIPT"
 grep -Fq 'garnetctl uninstall' "$WORK/ctl4b.log" || fail "Case 4b should uninstall when AuxKC kexts are unattached"
 grep -Fqx 'esp_modified=yes' "$LOGS4B/recovery-complete.txt" || fail "Case 4b missing esp_modified=yes"
@@ -220,7 +227,7 @@ MOCK_KMUTIL_OUT="$WORK/km5.out" MOCK_IOREG_OUT="$WORK/ioreg5.out" MOCK_CTL_LOG="
 GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
 GARNET_GARNETCTL_BIN="$WORK/nonexistent-self" GARNET_APP_CTL_BIN="$WORK/mock-garnetctl" \
 GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
-GARNET_LOGS_DIR="$LOGS5" \
+GARNET_LOGS_DIR="$LOGS5" GARNET_SYSROOT="$WORK/sysroot5" \
     bash "$SCRIPT"
 grep -Fq 'garnetctl uninstall' "$WORK/ctl5.log" || fail "Case 5 failed app fallback"
 
@@ -841,4 +848,68 @@ GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=
 [ "$(wc -l < "$WORK/reboot28.log" | tr -d ' ')" = '1' ] || fail "Case 28 standby hung desktop did not trigger one-shot reboot"
 grep -Fq 'triggering one-shot safe recovery reboot' "$LOGS28/recovery.log" || fail "Case 28 missing recovery reboot log"
 
-printf 'PASS recover-uninstall-test (28/28 cases)\n'
+# Case 29: Headless boot (READY_HEADLESS) without WindowServer -> healthy, disarms watchdog and never reboots.
+STATE29="$WORK/state29"
+LOGS29="$WORK/logs29"
+seed "$STATE29" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram29.log"
+: > "$WORK/reboot29.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km29.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "READY_HEADLESS"\n' > "$WORK/ioreg29.out"
+printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg29-pci.out"
+MOCK_NVRAM_STATE="$STATE29" MOCK_NVRAM_LOG="$WORK/nvram29.log" MOCK_REBOOT_LOG="$WORK/reboot29.log" \
+MOCK_KMUTIL_OUT="$WORK/km29.out" MOCK_IOREG_OUT="$WORK/ioreg29.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg29-pci.out" MOCK_CTL_LOG="$WORK/ctl29.log" \
+MOCK_WINDOWSERVER=0 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS29" \
+GARNET_WATCHDOG_WAIT_SEC=4 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+assert_absent "$STATE29/$WATCHDOG_KEY"
+[ ! -s "$WORK/reboot29.log" ] || fail "Case 29 headless boot without WindowServer unexpectedly rebooted"
+
+# Case 30: Display-only standby boot (garnet-metal=0) -> never reboots and never parks NVRAM.
+STATE30="$WORK/state30"
+LOGS30="$WORK/logs30"
+seed "$STATE30"
+: > "$WORK/nvram30.log"
+: > "$WORK/reboot30.log"
+printf 'org.garnet.driver\n' > "$WORK/km30.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "standby"\n  "Garnet,BootState" = "SKIPPED"\n  "Garnet,BootReason" = "boot-arg"\n' > "$WORK/ioreg30.out"
+MOCK_NVRAM_STATE="$STATE30" MOCK_NVRAM_LOG="$WORK/nvram30.log" MOCK_REBOOT_LOG="$WORK/reboot30.log" \
+MOCK_KMUTIL_OUT="$WORK/km30.out" MOCK_IOREG_OUT="$WORK/ioreg30.out" MOCK_CTL_LOG="$WORK/ctl30.log" \
+MOCK_BOOT_ARGS='-v garnet-metal=0' MOCK_WINDOWSERVER=1 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS30" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+assert_absent "$STATE30/$WATCHDOG_KEY"
+[ ! -s "$WORK/reboot30.log" ] || fail "Case 30 display-only garnet-metal=0 unexpectedly rebooted"
+
+# Case 31: sysctl kern.bootargs garnet-boot-hang-reboot=0 (not in nvram) -> preserves counter and never reboots.
+STATE31="$WORK/state31"
+LOGS31="$WORK/logs31"
+seed "$STATE31" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram31.log"
+: > "$WORK/reboot31.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km31.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n' > "$WORK/ioreg31.out"
+MOCK_NVRAM_STATE="$STATE31" MOCK_NVRAM_LOG="$WORK/nvram31.log" MOCK_REBOOT_LOG="$WORK/reboot31.log" \
+MOCK_KMUTIL_OUT="$WORK/km31.out" MOCK_IOREG_OUT="$WORK/ioreg31.out" MOCK_CTL_LOG="$WORK/ctl31.log" \
+MOCK_BOOT_ARGS='-v garnet-boot-hang-reboot=0' MOCK_WINDOWSERVER=0 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS31" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE31/$WATCHDOG_KEY")" = '1' ] || fail "Case 31 sysctl boot-arg opt-out changed counter"
+[ ! -s "$WORK/reboot31.log" ] || fail "Case 31 sysctl boot-arg opt-out unexpectedly rebooted"
+
+printf 'PASS recover-uninstall-test (31/31 cases)\n'

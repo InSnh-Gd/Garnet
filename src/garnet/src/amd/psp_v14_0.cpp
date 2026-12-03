@@ -985,12 +985,6 @@ kern_return_t psp_load_non_psp_fw(DeviceContext &dev, PSPContext &psp,
         }
     }
 
-    // 7. ASD TA and Register List (matching upstream psp_load_fw sequence).
-    r = psp_asd_initialize(dev, psp);
-    if (r != kIOReturnSuccess) return r;
-    r = psp_rl_load(dev, psp);
-    if (r != kIOReturnSuccess) return r;
-
     psp.firmwareLoadComplete = true;
     PSP_LOG("load_non_psp_fw: complete");
     return kIOReturnSuccess;

@@ -301,7 +301,9 @@ void AMDGarnetPrimaryFramebuffer::initForPM() {
     if (IOService *svc = garnet_driver_service_retained()) {
         auto *drv = static_cast<GarnetDriver *>(svc);
         allowS3 = drv->s3OptInEnabled();
-        if (allowS3) (void)drv->registerFramebufferPowerChild(this);
+        if (allowS3 && (!fPci || !drv->pci() || drv->pci() == fPci)) {
+            fRegisteredPmChild = drv->registerFramebufferPowerChild(this);
+        }
         svc->release();
     }
 
