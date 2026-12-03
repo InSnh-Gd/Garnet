@@ -50,16 +50,27 @@ def check_mesa(header):
         definitions = {name: tokens(value) for name, value in
                        re.findall(r"^#define[ \t]+(\w+)[ \t]+([^\n]+)", text, re.M)}
         macros = {name: value for name, value in definitions.items()
-                  if re.fullmatch(r"RDNA4N_(?:ABI_(?:VERSION|MINOR)|CAP_\w+|"
+                  if re.fullmatch(r"(?:GARNET_NATIVE_ABI_(?:VERSION|MINOR)|"
+                                  r"RDNA4N_(?:ABI_(?:VERSION|MINOR)|CAP_\w+|"
+                                  r"MEM_\w+|VRAM_PRESSURE_\w+|SEQNO_\w+|"
+                                  r"SHADOW_\w+|TIMELINE_\w+|CS_TL_\w+|UMQ_\w+|"
                                   r"HW_IP_VCN_UNIFIED|SEQ_RING_VCN|VIDEO_\w+|"
-                                  r"INFO_(?:READY|DISPLAY_ACTIVE|KILL_SWITCH))", name)}
+                                  r"INFO_(?:READY|DISPLAY_ACTIVE|KILL_SWITCH)))", name)}
         selectors = dict(re.findall(r"^\s*(RDNA4N_SEL_\w+)\s*=\s*([^,}\n]+)", text, re.M))
         selectors.pop("RDNA4N_SEL_COUNT_1_12", None)
         structs = {
             name: tokens(body + suffix)
             for name, body, suffix in re.findall(r"\bstruct\s+(rdna4n_\w+)\s*\{([^{}]+)\}([^;]*);", text)
         }
+        info_size_match = re.search(
+            r"RDNA4N_STATIC_ASSERT\s*\(\s*sizeof\s*\(\s*struct\s+rdna4n_info\s*\)\s*==\s*(\d+)u?\s*,",
+            text,
+        )
+        if not info_size_match or int(info_size_match[1]) != 224:
+            got = info_size_match[1] if info_size_match else "missing"
+            raise ValueError(f"{path}: sizeof(struct rdna4n_info) assert must be 224 (found {got})")
         abi = {**macros, **{key: tokens(value) for key, value in selectors.items()}, **structs}
+        abi["rdna4n_info_size"] = (info_size_match[1],)
         abi["packing"] = tokens(" ".join(re.findall(r"^\s*#\s*pragma\s+pack[^\n]*", text, re.M)))
         pending = list(abi.values())
         while pending:

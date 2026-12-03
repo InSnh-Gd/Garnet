@@ -46,11 +46,16 @@ def main():
         run(mesa, m2v)
 
         cases = (
-            (r"(#define\s+RDNA4N_ABI_MINOR\s+)[1-9]\d*u", r"\g<1>0u", "RDNA4N_ABI_MINOR"),
+            (r"(#define\s+GARNET_NATIVE_ABI_MINOR\s+)\d+u", r"\g<1>99u", "GARNET_NATIVE_ABI_MINOR"),
             (r"(#define\s+RDNA4N_SEQ_RING_VCN\s+)\([^\n]+?\)", r"\g<1>(1ull << 60)", "RDNA4N_SEQ_RING_VCN"),
             (r"(#define\s+RDNA4N_CAP_VM_PRT\s+)\([^\n]+?\)", r"\g<1>(1u << 3)", "RDNA4N_CAP_VM_PRT"),
             (r"(RDNA4N_SEL_BOCREATE_APP\s*=\s*)30", r"\g<1>40", "RDNA4N_SEL_BOCREATE_APP"),
             (r"(#define\s+RDNA4N_SCAN_MAX_SLOTS\s+)3u", r"\g<1>1u", "RDNA4N_SCAN_MAX_SLOTS"),
+            (r"(#define\s+RDNA4N_MEM_SEQNO_RO_PAGE\s+)0x80000001u", r"\g<1>0x80000009u", "RDNA4N_MEM_SEQNO_RO_PAGE"),
+            (r"(#define\s+RDNA4N_VRAM_PRESSURE_CRITICAL\s+)2u", r"\g<1>3u", "RDNA4N_VRAM_PRESSURE_CRITICAL"),
+            (r"(#define\s+RDNA4N_CAP_TIMELINE_SYNCOBJ\s+)\(1u << 18\)", r"\g<1>(1u << 29)", "RDNA4N_CAP_TIMELINE_SYNCOBJ"),
+            (r"(RDNA4N_SEL_UMQ_CREATE\s*=\s*)55", r"\g<1>58", "RDNA4N_SEL_UMQ_CREATE"),
+            (r"(RDNA4N_STATIC_ASSERT\(sizeof\(struct rdna4n_info\) == )224,", r"\g<1>192,", "rdna4n_info"),
         )
         for pattern, replacement, expected in cases:
             content, count = re.subn(pattern, replacement, kernel_text, count=1)
@@ -90,7 +95,7 @@ def main():
         v4_hdr = fixture / "src/garnet-metal/garnet_xlate_v4.h"
         v4_hdr.write_text(v4_hdr.read_text().replace('"garnetx_v4_texture_word"', '"garnetx_v4_sampler_word"'))
         run(mesa, m2v, "garnetx_v4_texture_word", fixture / CHECKER.relative_to(REPO))
-    print("check-dep-abi-test: 14 checks passed")
+    print("check-dep-abi-test: 19 checks passed")
 
 
 if __name__ == "__main__":
