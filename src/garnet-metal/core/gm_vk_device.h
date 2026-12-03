@@ -174,7 +174,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
 void gm_vk_device_close(gm_vk_device_t *d);
 
 /* Latch VK_ERROR_DEVICE_LOST quarantine; returns true if device is currently quarantined. */
-void gm_vk_quarantine(gm_vk_device_t *d, VkResult fault);
+GM_COLD void gm_vk_quarantine(gm_vk_device_t *d, VkResult fault);
 bool gm_vk_is_quarantined(const gm_vk_device_t *d);
 VkResult gm_vk_fault_code(const gm_vk_device_t *d);
 

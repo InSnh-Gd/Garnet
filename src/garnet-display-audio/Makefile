@@ -5,12 +5,21 @@ CC := clang
 TARGET ?= x86_64-apple-macos14.0
 BUILD ?= $(or $(TMPDIR),/tmp)/garnet-display-audio
 SIGN_ID ?= -
+GARNET_OPT_BASELINE ?= 0
+
+ifeq ($(GARNET_OPT_BASELINE),1)
+OPT_CFLAGS :=
+OPT_LDFLAGS :=
+else
+OPT_CFLAGS := -march=x86-64-v3 -flto=thin
+OPT_LDFLAGS := -flto=thin -Wl,-cache_path_lto,$(BUILD)/.lto-cache
+endif
 
 HOST_CFLAGS := -std=c11 -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer -I.
 ASAN_FLAGS := -fsanitize=address,undefined -fno-sanitize-recover=all
 
 MACOS_CFLAGS := -target $(TARGET) $(CPPFLAGS) -I. $(CFLAGS) \
-	-std=c11 -O2 -Wall -Wextra -Werror -fvisibility=hidden
+	-std=c11 -O2 $(OPT_CFLAGS) -Wall -Wextra -Werror -fvisibility=hidden
 
 CORE_SRCS := garnet_display_audio_core.c
 CORE_HDRS := garnet_display_audio_core.h
@@ -53,9 +62,9 @@ bundle: $(DRIVER)
 
 $(DRIVER): $(PLUGIN_SRCS) $(CORE_HDRS) Info.plist Makefile
 	rm -rf "$(DRIVER)"
-	mkdir -p "$(DRIVER)/Contents/MacOS" "$(DRIVER)/Contents/Resources"
+	mkdir -p "$(DRIVER)/Contents/MacOS" "$(DRIVER)/Contents/Resources" "$(BUILD)/.lto-cache"
 	cp Info.plist "$(DRIVER)/Contents/Info.plist"
-	$(CC) $(MACOS_CFLAGS) $(LDFLAGS) -bundle -Wl,-dead_strip \
+	$(CC) $(MACOS_CFLAGS) $(OPT_LDFLAGS) $(LDFLAGS) -bundle -Wl,-dead_strip \
 		$(PLUGIN_SRCS) \
 		-framework CoreFoundation -framework CoreAudio -framework IOKit -lm \
 		-o "$(EXEC)"

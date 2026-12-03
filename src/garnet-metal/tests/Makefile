@@ -157,6 +157,7 @@ py:
 	PYTHONDONTWRITEBYTECODE=1 python3 test-reflection-trim.py
 	PYTHONDONTWRITEBYTECODE=1 python3 test-nocopy-completion-production.py
 	PYTHONDONTWRITEBYTECODE=1 python3 test-present-analysis.py
+	PYTHONDONTWRITEBYTECODE=1 python3 $(REPO_ROOT)/tools/rdna4/check-objc-direct.py $(SRC)
 	bash test-windowserver-shader-recovery.sh
 
 $(BUILD) $(BUILD)/core_obj:

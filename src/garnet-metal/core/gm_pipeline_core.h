@@ -146,8 +146,8 @@ typedef struct {
 /* ---- Pipeline Cache & Async PSO Manager ---- */
 typedef struct {
     gm_vk_device_t          *vkd;
-    gm_mutex_t               pso_cache_mu; /* Rank 4 */
-    gm_mutex_t               gpl_cache_mu; /* Rank 4 */
+    gm_fast_mutex_t          pso_cache_mu; /* Rank 4 (pure-memory LRU cache) */
+    gm_fast_mutex_t          gpl_cache_mu; /* Rank 4 (pure-memory GPL cache) */
 
     bool                     render_pso_cache_on;
     bool                     comp_pso_cache_on;
@@ -173,10 +173,10 @@ void gm_pipeline_mgr_init(gm_pipeline_mgr_t *mgr, gm_vk_device_t *vkd, long ncpu
 void gm_pipeline_mgr_destroy(gm_pipeline_mgr_t *mgr);
 
 /* Render PSO 256-entry LRU cache (lookup/insert returns evicted pointer for out-of-lock release). */
-void *gm_render_pso_cache_lookup(gm_pipeline_mgr_t *mgr, const garnet_render_pso_key_t *key);
-void *gm_render_pso_cache_lookup_retained(gm_pipeline_mgr_t *mgr,
-                                          const garnet_render_pso_key_t *key,
-                                          void (*retain_fn)(void *));
+GM_HOT void *gm_render_pso_cache_lookup(gm_pipeline_mgr_t *mgr, const garnet_render_pso_key_t *key);
+GM_HOT void *gm_render_pso_cache_lookup_retained(gm_pipeline_mgr_t *mgr,
+                                                 const garnet_render_pso_key_t *key,
+                                                 void (*retain_fn)(void *));
 void *gm_render_pso_cache_insert(gm_pipeline_mgr_t *mgr, const garnet_render_pso_key_t *key, void *val);
 
 /* Labeled compute PSO cache admission (excludes reflection/ICB/VFT/RT special cases). */

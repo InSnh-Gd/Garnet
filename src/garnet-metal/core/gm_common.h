@@ -21,6 +21,9 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#  include <os/lock.h>
+#endif
 #if !defined(GM_NO_VULKAN) && defined(__has_include)
 #  if __has_include(<vulkan/vulkan.h>)
 #    include <vulkan/vulkan.h>
@@ -29,6 +32,14 @@
 #elif !defined(GM_NO_VULKAN)
 #  include <vulkan/vulkan.h>
 #  define GM_HAS_VULKAN 1
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define GM_HOT  __attribute__((hot))
+#  define GM_COLD __attribute__((cold))
+#else
+#  define GM_HOT
+#  define GM_COLD
 #endif
 
 #ifdef __cplusplus
@@ -75,34 +86,41 @@ static inline void gm_mutex_destroy(gm_mutex_t *m) {
     pthread_mutex_destroy(&m->mu);
 }
 
-static inline void gm_mutex_lock(gm_mutex_t *m) {
+static GM_COLD void gm_lock_order_abort(const char *acq_name, gm_lock_rank_t acq_rank,
+                                        const char *held_name, gm_lock_rank_t held_rank) {
+    fprintf(stderr,
+            "GARNET LOCK ORDER VIOLATION: acquiring %s (rank %d) while holding %s (rank %d)\n",
+            acq_name, (int)acq_rank, held_name, (int)held_rank);
+    abort();
+}
+
+static inline void gm_lock_rank_enter(gm_lock_rank_t rank, const char *name) {
+    if (rank == GM_LOCK_RANK_NONE) return;
     gm_lock_tls_t *tls = gm_lock_tls();
-    if (m->rank != GM_LOCK_RANK_NONE) {
-        if (tls->depth > 0u) {
-            gm_lock_rank_t top = tls->ranks[tls->depth - 1u];
-            if (m->rank <= top) {
-                fprintf(stderr,
-                        "GARNET LOCK ORDER VIOLATION: acquiring %s (rank %d) while holding %s (rank %d)\n",
-                        m->name, (int)m->rank,
-                        tls->names[tls->depth - 1u], (int)top);
-                abort();
-            }
+    if (tls->depth > 0u) {
+        gm_lock_rank_t top = tls->ranks[tls->depth - 1u];
+        if (rank <= top) {
+            gm_lock_order_abort(name, rank, tls->names[tls->depth - 1u], top);
         }
     }
-    pthread_mutex_lock(&m->mu);
-    if (m->rank != GM_LOCK_RANK_NONE && tls->depth < GM_LOCK_STACK_MAX) {
-        tls->ranks[tls->depth] = m->rank;
-        tls->names[tls->depth] = m->name;
+}
+
+static inline void gm_lock_rank_push(gm_lock_rank_t rank, const char *name) {
+    if (rank == GM_LOCK_RANK_NONE) return;
+    gm_lock_tls_t *tls = gm_lock_tls();
+    if (tls->depth < GM_LOCK_STACK_MAX) {
+        tls->ranks[tls->depth] = rank;
+        tls->names[tls->depth] = name;
         tls->depth++;
     }
 }
 
-static inline void gm_mutex_unlock(gm_mutex_t *m) {
+static inline void gm_lock_rank_pop(gm_lock_rank_t rank) {
+    if (rank == GM_LOCK_RANK_NONE) return;
     gm_lock_tls_t *tls = gm_lock_tls();
-    if (m->rank != GM_LOCK_RANK_NONE && tls->depth > 0u) {
-        /* Pop matching rank (LIFO in normal use; handle out-of-order unlock defensively). */
+    if (tls->depth > 0u) {
         for (uint32_t i = tls->depth; i > 0u; --i) {
-            if (tls->ranks[i - 1u] == m->rank) {
+            if (tls->ranks[i - 1u] == rank) {
                 for (uint32_t j = i; j < tls->depth; ++j) {
                     tls->ranks[j - 1u] = tls->ranks[j];
                     tls->names[j - 1u] = tls->names[j];
@@ -112,7 +130,70 @@ static inline void gm_mutex_unlock(gm_mutex_t *m) {
             }
         }
     }
+}
+
+static inline void gm_mutex_lock(gm_mutex_t *m) {
+    gm_lock_rank_enter(m->rank, m->name);
+    pthread_mutex_lock(&m->mu);
+    gm_lock_rank_push(m->rank, m->name);
+}
+
+static inline void gm_mutex_unlock(gm_mutex_t *m) {
+    gm_lock_rank_pop(m->rank);
     pthread_mutex_unlock(&m->mu);
+}
+
+/*
+ * Fast 4-byte unfair lock for short pure-memory critical sections (caches, bindless
+ * slot allocators). NEVER pair with pthread_cond_t or hold across vkQueueSubmit / IOKit
+ * syscalls. Preserves acyclic lock-rank checking on every platform and falls back to
+ * pthread_mutex_t on non-Apple hosts.
+ */
+typedef struct {
+#ifdef __APPLE__
+    os_unfair_lock  mu;
+#else
+    pthread_mutex_t mu;
+#endif
+    gm_lock_rank_t  rank;
+    const char     *name;
+} gm_fast_mutex_t;
+
+static inline void gm_fast_mutex_init(gm_fast_mutex_t *m, gm_lock_rank_t rank, const char *name) {
+#ifdef __APPLE__
+    m->mu = OS_UNFAIR_LOCK_INIT;
+#else
+    pthread_mutex_init(&m->mu, NULL);
+#endif
+    m->rank = rank;
+    m->name = name ? name : "gm_fast_mutex";
+}
+
+static inline void gm_fast_mutex_destroy(gm_fast_mutex_t *m) {
+#ifdef __APPLE__
+    (void)m;
+#else
+    pthread_mutex_destroy(&m->mu);
+#endif
+}
+
+static inline GM_HOT void gm_fast_mutex_lock(gm_fast_mutex_t *m) {
+    gm_lock_rank_enter(m->rank, m->name);
+#ifdef __APPLE__
+    os_unfair_lock_lock(&m->mu);
+#else
+    pthread_mutex_lock(&m->mu);
+#endif
+    gm_lock_rank_push(m->rank, m->name);
+}
+
+static inline GM_HOT void gm_fast_mutex_unlock(gm_fast_mutex_t *m) {
+    gm_lock_rank_pop(m->rank);
+#ifdef __APPLE__
+    os_unfair_lock_unlock(&m->mu);
+#else
+    pthread_mutex_unlock(&m->mu);
+#endif
 }
 
 #ifdef GM_HAS_VULKAN
@@ -346,7 +427,7 @@ static inline gm_platform_ops_t gm_platform_posix_default(void) {
 }
 
 /* 64-bit FNV-1a hash (offset basis 14695981039346656037, prime 1099511628211). */
-static inline uint64_t gm_fnv1a64_update(uint64_t h, const void *data, size_t len) {
+static inline GM_HOT uint64_t gm_fnv1a64_update(uint64_t h, const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
     for (size_t i = 0u; i < len; ++i) {
         h ^= (uint64_t)p[i];

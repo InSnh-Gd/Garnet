@@ -501,6 +501,84 @@ public struct HostEnvironment: Sendable {
         return out.split(whereSeparator: { $0.isWhitespace }).contains("VMM")
     }
 
+    public struct CPUX86_64V3Status: Codable, Equatable, Sendable {
+        public let supported: Bool
+        public let missingFeatures: [String]
+        public let detail: String
+
+        public init(supported: Bool, missingFeatures: [String], detail: String) {
+            self.supported = supported
+            self.missingFeatures = missingFeatures
+            self.detail = detail
+        }
+    }
+
+    public static func evaluateX86_64V3Support(
+        features: String,
+        leaf7Features: String,
+        extFeatures: String,
+        hwOptional: [String: String] = [:]
+    ) -> CPUX86_64V3Status {
+        let featTokens = Set(features.split(whereSeparator: { $0.isWhitespace }).map(String.init))
+        let leaf7Tokens = Set(leaf7Features.split(whereSeparator: { $0.isWhitespace }).map(String.init))
+        let extTokens = Set(extFeatures.split(whereSeparator: { $0.isWhitespace }).map(String.init))
+
+        var missing: [String] = []
+        for req in ["AVX1.0", "FMA", "F16C", "MOVBE", "POPCNT", "OSXSAVE"] {
+            if !featTokens.contains(req) { missing.append(req) }
+        }
+        for req in ["AVX2", "BMI1", "BMI2"] {
+            if !leaf7Tokens.contains(req) { missing.append(req) }
+        }
+        if !extTokens.contains("LZCNT") {
+            missing.append("LZCNT")
+        }
+        for key in ["hw.optional.avx1_0", "hw.optional.avx2_0", "hw.optional.bmi1", "hw.optional.bmi2", "hw.optional.fma", "hw.optional.f16c"] {
+            if let raw = hwOptional[key] {
+                let val = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !val.isEmpty && val != "1" {
+                    missing.append("\(key)=\(val)")
+                }
+            }
+        }
+        if missing.isEmpty {
+            return CPUX86_64V3Status(
+                supported: true,
+                missingFeatures: [],
+                detail: "x86_64_v3 verified (AVX1.0, AVX2, FMA, F16C, BMI1, BMI2, MOVBE, POPCNT, LZCNT, OSXSAVE)"
+            )
+        }
+        let joined = missing.joined(separator: ", ")
+        return CPUX86_64V3Status(
+            supported: false,
+            missingFeatures: missing,
+            detail: "Missing x86_64_v3 CPU feature(s): \(joined). Requires Intel Haswell (4th gen)+ or AMD Zen 1+ CPU."
+        )
+    }
+
+    public func readX86_64V3Support() -> CPUX86_64V3Status {
+        let features = runner.run("/usr/sbin/sysctl", ["-n", "machdep.cpu.features"]).stdout
+        let leaf7 = runner.run("/usr/sbin/sysctl", ["-n", "machdep.cpu.leaf7_features"]).stdout
+        let ext = runner.run("/usr/sbin/sysctl", ["-n", "machdep.cpu.extfeatures"]).stdout
+        var hwOptional: [String: String] = [:]
+        // Cross-check only real XNU hw.optional keys (never nonexistent lzcnt/movbe/popcnt).
+        for key in ["hw.optional.avx1_0", "hw.optional.avx2_0", "hw.optional.bmi1", "hw.optional.bmi2", "hw.optional.fma", "hw.optional.f16c"] {
+            let res = runner.run("/usr/sbin/sysctl", ["-n", key])
+            if res.exitCode == 0 {
+                let trimmed = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    hwOptional[key] = trimmed
+                }
+            }
+        }
+        return Self.evaluateX86_64V3Support(
+            features: features,
+            leaf7Features: leaf7,
+            extFeatures: ext,
+            hwOptional: hwOptional
+        )
+    }
+
     public static func isMacOS26Version(_ version: String) -> Bool {
         version == "26" || version.hasPrefix("26.")
     }

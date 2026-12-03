@@ -1722,7 +1722,7 @@ GARNET_INTERNAL BOOL rdna4_argument_reflection(id<MTLFunction> function, NSArray
         id encoder = [function newArgumentEncoderWithBufferIndex:argument.index];
         if (![encoder isKindOfClass:RDNA4ArgumentEncoder.class] ||
             !rdna4_argument_reflection_type(MTLDataTypeStruct, argument.bufferStructType, nil, nil,
-                [encoder rdna4Layout], 0, 0)) return NO;
+                [(RDNA4ArgumentEncoder *)encoder rdna4Layout], 0, 0)) return NO;
     }
     return YES;
 }

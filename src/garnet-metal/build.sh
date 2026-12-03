@@ -5,6 +5,10 @@
 # Objective-C compilation units, stages Contents/Resources/{libvulkan_radeon,
 # libgarnetxlate}.dylib + spvcache + optional Contents/MacOS/libgarnetvt.dylib,
 # and produces build/GarnetMetal.bundle + build/GarnetMetal.bundle.tar.
+#
+# Optimization env vars:
+#   GARNET_OPT_BASELINE=0|1   Disable x86-64-v3, core -O3, and ThinLTO for A/B comparison.
+#   GARNET_DRY_RUN=0|1        Print resolved per-arch compiler/linker flags and exit without compiling.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -14,13 +18,24 @@ if [ -f "${REPO_ROOT}/tools/rdna4/dep-common.sh" ]; then
     # shellcheck source=../../tools/rdna4/dep-common.sh
     . "${REPO_ROOT}/tools/rdna4/dep-common.sh"
 fi
+if [ -f "${REPO_ROOT}/tools/rdna4/opt-metrics.sh" ]; then
+    # shellcheck source=../../tools/rdna4/opt-metrics.sh
+    . "${REPO_ROOT}/tools/rdna4/opt-metrics.sh"
+fi
 
 RDNA4_LAZY="${RDNA4_LAZY:-1}"
 RDNA4_9D="${RDNA4_9D:-1}"
 RDNA4_RELEASE="${RDNA4_RELEASE:-0}"
 SIGN="${SIGN:-1}"
 BUILD_ARM64_SANITY="${BUILD_ARM64_SANITY:-0}"
-JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)}"
+GARNET_OPT_BASELINE="${GARNET_OPT_BASELINE:-0}"
+GARNET_DRY_RUN="${GARNET_DRY_RUN:-0}"
+RAW_JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)}"
+if command -v garnet_opt_lto_threads >/dev/null 2>&1; then
+    JOBS="$(garnet_opt_lto_threads "${RAW_JOBS}")"
+else
+    JOBS="${RAW_JOBS}"
+fi
 
 # Accept both tools/rdna4/build-all.sh and standalone env var names.
 RADV_LIB="${GARNET_RADV_LIB:-${RADV_DYLIB:-}}"
@@ -32,25 +47,27 @@ OUT_DIR="${GARNET_METAL_OUT:-${SCRIPT_DIR}/build}"
 STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/garnet-metal-stage.XXXXXX")"
 trap 'rm -rf "${STAGE_ROOT}"' EXIT
 
-# Verify external embedded dylibs when provided.
-if [ -n "${RADV_LIB}" ]; then
-    [ -f "${RADV_LIB}" ] || { echo "ERROR: RADV dylib not found: ${RADV_LIB}" >&2; exit 1; }
-    if [ -x "${REPO_ROOT}/tools/rdna4/radv-guard.sh" ]; then
-        bash "${REPO_ROOT}/tools/rdna4/radv-guard.sh" verify "${REPO_ROOT}" "${RADV_LIB}"
+# Verify external embedded dylibs when provided (skipped in dry-run).
+if [ "${GARNET_DRY_RUN}" != "1" ]; then
+    if [ -n "${RADV_LIB}" ]; then
+        [ -f "${RADV_LIB}" ] || { echo "ERROR: RADV dylib not found: ${RADV_LIB}" >&2; exit 1; }
+        if [ -x "${REPO_ROOT}/tools/rdna4/radv-guard.sh" ]; then
+            bash "${REPO_ROOT}/tools/rdna4/radv-guard.sh" verify "${REPO_ROOT}" "${RADV_LIB}"
+        fi
     fi
-fi
-if [ -n "${XLATE_LIB}" ]; then
-    [ -f "${XLATE_LIB}" ] || { echo "ERROR: libgarnetxlate dylib not found: ${XLATE_LIB}" >&2; exit 1; }
-    if [ -x "${REPO_ROOT}/tools/rdna4/xlate-guard.sh" ]; then
-        bash "${REPO_ROOT}/tools/rdna4/xlate-guard.sh" verify --abi 4 "${REPO_ROOT}" "${XLATE_LIB}"
+    if [ -n "${XLATE_LIB}" ]; then
+        [ -f "${XLATE_LIB}" ] || { echo "ERROR: libgarnetxlate dylib not found: ${XLATE_LIB}" >&2; exit 1; }
+        if [ -x "${REPO_ROOT}/tools/rdna4/xlate-guard.sh" ]; then
+            bash "${REPO_ROOT}/tools/rdna4/xlate-guard.sh" verify --abi 4 "${REPO_ROOT}" "${XLATE_LIB}"
+        fi
     fi
-fi
-if [ -n "${VT_LIB}" ]; then
-    [ -f "${VT_LIB}" ] || { echo "ERROR: libgarnetvt dylib not found: ${VT_LIB}" >&2; exit 1; }
-    nm -gU "${VT_LIB}" | grep -q '_garnet_vt_attach_metal_v2' || {
-        echo "ERROR: libgarnetvt.dylib missing _garnet_vt_attach_metal_v2" >&2
-        exit 1
-    }
+    if [ -n "${VT_LIB}" ]; then
+        [ -f "${VT_LIB}" ] || { echo "ERROR: libgarnetvt dylib not found: ${VT_LIB}" >&2; exit 1; }
+        nm -gU "${VT_LIB}" | grep -q '_garnet_vt_attach_metal_v2' || {
+            echo "ERROR: libgarnetvt.dylib missing _garnet_vt_attach_metal_v2" >&2
+            exit 1
+        }
+    fi
 fi
 
 # Build Vulkan include flag string (accepts both "-I/path ..." and bare "/path").
@@ -147,11 +164,48 @@ if [ "${FSR3_ENABLED}" = "1" ]; then
     printf '%s\n' "${SCRIPT_DIR}/garnet_metalfx.m" "${SCRIPT_DIR}/garnet_fsr3_metal.m" >> "${OBJC_LIST}"
 fi
 
+arch_opt_flags() {
+    local arch="$1"
+    local march_flag="" core_opt="-O2" objc_opt="-O2" lto_compile="" lto_link="" lto_mode="off"
+    local lto_cache="${GARNET_LTO_CACHE_DIR:-${OUT_DIR}/.lto-cache-${arch}}"
+    if [ "${GARNET_OPT_BASELINE}" != "1" ]; then
+        if [ "${arch}" = "x86_64" ]; then
+            march_flag="-march=x86-64-v3"
+        fi
+        # -O3 on pure-C hot core modules only; keep -O2 on ObjC .m to avoid ARC bloat.
+        core_opt="-O3"
+        lto_compile="-flto=thin"
+        lto_link="-flto=thin -Wl,-cache_path_lto,${lto_cache}"
+        lto_mode="thin"
+    fi
+    GM_ARCH_MARCH="${march_flag}"
+    GM_CORE_OPT="${core_opt}"
+    GM_OBJC_OPT="${objc_opt}"
+    GM_LTO_COMPILE="${lto_compile}"
+    GM_LTO_LINK="${lto_link}"
+    GM_LTO_CACHE="${lto_cache}"
+    GM_LTO_MODE="${lto_mode}"
+}
+
 build_arch() {
-    arch="$1"
-    out_bin="$2"
-    obj_dir="${STAGE_ROOT}/obj-${arch}"
+    local arch="$1"
+    local out_bin="$2"
+    local dsym_out="${3:-}"
+    local obj_dir="${STAGE_ROOT}/obj-${arch}"
+
+    arch_opt_flags "${arch}"
+
+    if [ "${GARNET_DRY_RUN}" = "1" ]; then
+        printf 'ARCH=%s BASELINE=%s CORE_OPT=%s OBJC_OPT=%s DEBUG_INFO=-gline-tables-only MARCH=%s LTO_COMPILE=%s LTO_LINK=%s DEAD_STRIP=off\n' \
+            "${arch}" "${GARNET_OPT_BASELINE}" "${GM_CORE_OPT}" "${GM_OBJC_OPT}" \
+            "${GM_ARCH_MARCH:-none}" "${GM_LTO_COMPILE:-none}" "${GM_LTO_LINK:-none}"
+        return 0
+    fi
+
     mkdir -p "${obj_dir}"
+    if [ -n "${GM_LTO_COMPILE}" ]; then
+        mkdir -p "${GM_LTO_CACHE}"
+    fi
 
     export GM_ARCH="${arch}"
     export GM_OBJDIR="${obj_dir}"
@@ -161,14 +215,15 @@ build_arch() {
     export GM_LAZY="${RDNA4_LAZY}"
     export GM_9D="${RDNA4_9D}"
     export GM_RELEASE="${RDNA4_RELEASE}"
+    export GM_ARCH_MARCH GM_CORE_OPT GM_OBJC_OPT GM_LTO_COMPILE
 
     xargs -P "${JOBS}" -n 1 sh -c '
         set -eu
         src="$1"
         base="$(basename "${src}" .c)"
         # shellcheck disable=SC2086
-        exec clang -arch "${GM_ARCH}" -std=c11 -O2 -fvisibility=hidden \
-            -Wall -Wextra -Werror -DGM_HAS_VULKAN=1 \
+        exec clang -arch "${GM_ARCH}" ${GM_ARCH_MARCH} -std=c11 ${GM_CORE_OPT} -gline-tables-only ${GM_LTO_COMPILE} \
+            -fvisibility=hidden -Wall -Wextra -Werror -DGM_HAS_VULKAN=1 \
             -I"${GM_SCRIPT_DIR}" -I"${GM_SCRIPT_DIR}/core" -I"${GM_SCRIPT_DIR}/pm4" \
             -I"${GM_REPO_ROOT}/src/garnet/src" -I"${GM_REPO_ROOT}/src/garnet-fx" \
             -I"${GM_REPO_ROOT}/sdk/include" ${GM_VK_INC_FLAGS} \
@@ -182,7 +237,8 @@ build_arch() {
         src="$1"
         base="$(basename "${src}" .m)"
         # shellcheck disable=SC2086
-        exec clang -arch "${GM_ARCH}" -fobjc-arc -O2 -fvisibility=hidden \
+        exec clang -arch "${GM_ARCH}" ${GM_ARCH_MARCH} -fobjc-arc ${GM_OBJC_OPT} -gline-tables-only ${GM_LTO_COMPILE} \
+            -fvisibility=hidden \
             -I"${GM_SCRIPT_DIR}" -I"${GM_SCRIPT_DIR}/core" -I"${GM_SCRIPT_DIR}/pm4" \
             -I"${GM_REPO_ROOT}/src/garnet/src" -I"${GM_REPO_ROOT}/src/garnet-fx" \
             -I"${GM_REPO_ROOT}/sdk/include" ${GM_VK_INC_FLAGS} \
@@ -191,7 +247,12 @@ build_arch() {
             -c "${src}" -o "${GM_OBJDIR}/${base}.o"
     ' _ < "${OBJC_LIST}"
 
+    # Keep -Wl,-dead_strip OFF so NSPrincipalClass GarnetDevice, its 4 cross-TU ObjC
+    # categories, and C constructors/destructors are never stripped.
     set -- -arch "${arch}" -bundle -fvisibility=hidden
+    if [ -n "${GM_LTO_COMPILE}" ]; then
+        set -- "$@" "${GM_LTO_COMPILE}" "-Wl,-cache_path_lto,${GM_LTO_CACHE}"
+    fi
     for obj in "${obj_dir}"/*.o; do
         set -- "$@" "${obj}"
     done
@@ -212,15 +273,38 @@ build_arch() {
     if [ "${FSR3_ENABLED}" = "1" ]; then
         set -- "$@" -lc++ -framework MetalFX
     fi
-    clang "$@" -o "${out_bin}"
+    if command -v garnet_opt_run_timed >/dev/null 2>&1; then
+        garnet_opt_run_timed "GarnetMetal.${arch}" clang "$@" -o "${out_bin}"
+    else
+        clang "$@" -o "${out_bin}"
+    fi
+
+    # Extract .dSYM before strip -x and before STAGE_ROOT deletion so crash logs stay symbolizable.
+    if [ -n "${dsym_out}" ] && command -v dsymutil >/dev/null 2>&1; then
+        mkdir -p "$(dirname "${dsym_out}")"
+        rm -rf "${dsym_out}"
+        dsymutil "${out_bin}" -o "${dsym_out}"
+    fi
+
     strip -x "${out_bin}"
+    if command -v garnet_opt_report_binary >/dev/null 2>&1; then
+        garnet_opt_report_binary "GarnetMetal.${arch}" "${out_bin}" "${GM_LTO_MODE}" "off"
+    fi
 }
+
+if [ "${GARNET_DRY_RUN}" = "1" ]; then
+    build_arch x86_64 "${STAGE_ROOT}/GarnetMetal-x86_64"
+    if [ "${BUILD_ARM64_SANITY}" = "1" ]; then
+        build_arch arm64 "${STAGE_ROOT}/GarnetMetal-arm64"
+    fi
+    exit 0
+fi
 
 BUNDLE="${STAGE_ROOT}/GarnetMetal.bundle"
 mkdir -p "${BUNDLE}/Contents/MacOS" "${BUNDLE}/Contents/Resources/spvcache"
 cp "${SCRIPT_DIR}/Info.plist" "${BUNDLE}/Contents/Info.plist"
 
-build_arch x86_64 "${BUNDLE}/Contents/MacOS/GarnetMetal"
+build_arch x86_64 "${BUNDLE}/Contents/MacOS/GarnetMetal" "${OUT_DIR}/GarnetMetal.bundle.dSYM"
 
 if [ -n "${RADV_LIB}" ]; then
     cp "${RADV_LIB}" "${BUNDLE}/Contents/Resources/libvulkan_radeon.dylib"

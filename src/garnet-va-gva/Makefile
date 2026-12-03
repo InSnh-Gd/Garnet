@@ -7,6 +7,15 @@ RADV_LIB ?=
 EMBED_RADV ?= 0
 SIGN ?= 1
 SIGN_ID ?= -
+GARNET_OPT_BASELINE ?= 0
+
+ifeq ($(GARNET_OPT_BASELINE),1)
+OPT_CFLAGS :=
+OPT_LDFLAGS :=
+else
+OPT_CFLAGS := -march=x86-64-v3 -flto=thin
+OPT_LDFLAGS := -flto=thin -Wl,-cache_path_lto,$(BUILD)/.lto-cache
+endif
 
 VT_DIR := ../garnet-vt
 VT_SRCS := $(wildcard $(VT_DIR)/*.c)
@@ -23,7 +32,7 @@ BUNDLE := $(BUILD)/GarnetVADriver.bundle
 EXEC := $(BUNDLE)/Contents/MacOS/GarnetVADriver
 
 BASE_FLAGS := -target $(TARGET) $(CPPFLAGS) -I. -I../garnet-media-ext -I../garnet-metal -I../garnet/src $(CFLAGS) \
-	-std=c11 -O2 -Wall -Wextra -Werror -fvisibility=hidden
+	-std=c11 -O2 $(OPT_CFLAGS) -Wall -Wextra -Werror -fvisibility=hidden
 
 ifneq ($(strip $(VK_INCLUDE)),)
 BUILD_SRCS := garnet_va_gva_bridge.c garnet_va_gva_vt.c $(VT_SRCS)
@@ -43,9 +52,9 @@ bundle: $(BUNDLE)
 
 $(BUNDLE): $(BUILD_SRCS) $(HEADERS) Info.plist Makefile
 	rm -rf "$(BUNDLE)"
-	mkdir -p "$(BUNDLE)/Contents/MacOS" "$(BUNDLE)/Contents/Resources"
+	mkdir -p "$(BUNDLE)/Contents/MacOS" "$(BUNDLE)/Contents/Resources" "$(BUILD)/.lto-cache"
 	cp Info.plist "$(BUNDLE)/Contents/Info.plist"
-	$(CC) $(BASE_FLAGS) $(EXTRA_FLAGS) $(LDFLAGS) -bundle -Wl,-dead_strip \
+	$(CC) $(BASE_FLAGS) $(EXTRA_FLAGS) $(OPT_LDFLAGS) $(LDFLAGS) -bundle -Wl,-dead_strip \
 		$(BUILD_SRCS) \
 		-framework CoreFoundation -framework IOKit $(EXTRA_FRAMEWORKS) \
 		-o "$(EXEC)"
