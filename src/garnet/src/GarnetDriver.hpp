@@ -37,7 +37,8 @@ struct rdna4_display_txn {
     uint64_t token { 0u };
     bool     ok    { false };
     explicit rdna4_display_txn(uint32_t kind, uint64_t fbEntryID = 0) {
-        ok = rdna4displaytxn::begin(kind, fbEntryID, &token);
+        if (rdna4displaytxn::covers(kind, fbEntryID)) ok = true;
+        else ok = rdna4displaytxn::begin(kind, fbEntryID, &token);
     }
     void release() {
         if (ok && token != 0u) rdna4displaytxn::end(token);
@@ -53,7 +54,8 @@ struct rdna4_display_fast_txn {
     uint64_t token { 0u };
     bool     ok    { false };
     explicit rdna4_display_fast_txn(bool ackPriority, uint64_t fbEntryID = 0) {
-        ok = rdna4displaytxn::begin_fast(ackPriority, &token, fbEntryID);
+        if (rdna4displaytxn::covers(rdna4peer::kLeaseLocalFast, fbEntryID)) ok = true;
+        else ok = rdna4displaytxn::begin_fast(ackPriority, &token, fbEntryID);
     }
     void release() {
         if (ok && token != 0u) rdna4displaytxn::end(token);
@@ -145,6 +147,9 @@ public:
     void     mmioWrite32(uint32_t regDw, uint32_t val) const;
     bool     vramReadMM(uint64_t vramOffset, uint32_t *dst, uint32_t dwords);
     bool     vramWriteMM(uint64_t vramOffset, const uint32_t *src, uint32_t dwords);
+    bool     vramWrite(uint64_t vramOffset, const void *src, size_t len);
+    bool     consoleWrite(uint64_t consoleOff, const void *src, size_t len);
+    bool     bar0WriteCombined() const { return bar0WC; }
     bool     hasVerifiedBar0() const { return bar0Verified && vramMapBase != nullptr && bar0Limit != 0ull; }
     volatile uint8_t *bar0Base() const { return vramMapBase; }
 
@@ -238,6 +243,7 @@ private:
     volatile uint32_t  *mmioBase      { nullptr };
     volatile uint32_t  *doorbellBase  { nullptr };
     volatile uint8_t   *vramMapBase   { nullptr };
+    bool                bar0WC        { false };
     bool                bar0Verified  { false };
     bool                pspSosAlive   { false };
 

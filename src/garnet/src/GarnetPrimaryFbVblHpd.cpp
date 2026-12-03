@@ -12,6 +12,7 @@
 #include <pexpert/pexpert.h>
 
 #include "amd/amdgpu_log.h"
+#include "amd/native_disp.h"
 #include "dcn/dcn.hpp"
 
 using namespace garnet_primary_fb_internal;
@@ -379,6 +380,7 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
         garnet_ddc_set_hdr_active(0u, hdrActive);
     }
     if (didRecover) {
+        rdna4disp_on_mode_change();
         if (IOService *svc = garnet_driver_service_retained()) {
             armHardwareVblIfReady(static_cast<GarnetDriver *>(svc));
             svc->release();

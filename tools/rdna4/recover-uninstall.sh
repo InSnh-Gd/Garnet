@@ -21,6 +21,7 @@ CTL_APP=${GARNET_APP_CTL_BIN:-/Applications/Garnet.app/Contents/Resources/garnet
 LOGS_DIR=${GARNET_LOGS_DIR:-/Library/Logs/Garnet}
 SYSROOT=${GARNET_SYSROOT:-/}
 PGREP_BIN=${GARNET_PGREP_BIN:-/usr/bin/pgrep}
+PS_BIN=${GARNET_PS_BIN:-/bin/ps}
 IOREG_BIN=${GARNET_IOREG_BIN:-/usr/sbin/ioreg}
 PLISTBUDDY_BIN=${GARNET_PLISTBUDDY_BIN:-/usr/libexec/PlistBuddy}
 WATCHDOG_WAIT_SEC=${GARNET_WATCHDOG_WAIT_SEC:-60}
@@ -79,8 +80,27 @@ driver_attached() {
     [ -n "$ioreg_out" ]
 }
 
+windowserver_responsive() {
+    local ws_pids ws_pid ws_state found=0
+    ws_pids=$("$PGREP_BIN" -x WindowServer 2>/dev/null || true)
+    [ -n "$ws_pids" ] || return 1
+    for ws_pid in $ws_pids; do
+        case "$ws_pid" in
+            ''|*[!0-9]*) return 1 ;;
+        esac
+        found=1
+        ws_state=$("$PS_BIN" -o state= -p "$ws_pid" 2>/dev/null || true)
+        ws_state=$(printf '%s' "$ws_state" | tr -d '[:space:]')
+        # Reject uninterruptible sleep (U), zombie (Z), stopped (T), or gone process.
+        case "$ws_state" in
+            ''|U*|Z*|T*) return 1 ;;
+        esac
+    done
+    [ "$found" -eq 1 ]
+}
+
 healthy_accelerated_desktop() {
-    local loaded ioreg_out pci_out
+    local loaded ioreg_out pci_out accel_out boot_armed=0
     loaded=$("$KMUTIL_BIN" showloaded --list-only 2>/dev/null || true)
     printf '%s\n' "$loaded" | grep -Eq '(^|[[:space:]])org\.garnet\.driver([[:space:]]|$)' || return 1
     printf '%s\n' "$loaded" | grep -Eq '(^|[[:space:]])org\.garnet\.accel([[:space:]]|$)' || return 1
@@ -90,7 +110,8 @@ healthy_accelerated_desktop() {
         return 1
     fi
     if printf '%s\n' "$ioreg_out" | grep -Eq '"Garnet,BootState"[[:space:]]*=[[:space:]]*"ARMED"'; then
-        "$PGREP_BIN" -x WindowServer >/dev/null 2>&1 || return 1
+        boot_armed=1
+        windowserver_responsive || return 1
     elif ! printf '%s\n' "$ioreg_out" | grep -Eq '"Garnet,BootState"[[:space:]]*=[[:space:]]*"READY_HEADLESS"'; then
         return 1
     fi
@@ -101,6 +122,15 @@ healthy_accelerated_desktop() {
         in_pci && /^  (\| )?\+-o .*<class GarnetAccelerator[,>]/ { ok = 1 }
         END { exit !ok }
     ' || return 1
+    accel_out=$("$IOREG_BIN" -rc GarnetAccelerator -d 3 2>/dev/null || true)
+    [ -n "$accel_out" ] || return 1
+    printf '%s\n' "$accel_out" | grep -Eq '"Garnet,Ready"[[:space:]]*=[[:space:]]*1([^0-9]|$)' || return 1
+    if [ "$boot_armed" -eq 1 ]; then
+        printf '%s\n' "$accel_out" | grep -Eq '"Garnet,DisplayActive"[[:space:]]*=[[:space:]]*(Yes|true|1)([^0-9A-Za-z_]|$)' || return 1
+        printf '%s\n' "$accel_out" | grep -Eq '"IOAccelDisplayPipeCapabilities"' || return 1
+        printf '%s\n' "$accel_out" | grep -Eq '"DisplayPipeSupported"[[:space:]]*=[[:space:]]*(Yes|true|1)([^0-9A-Za-z_]|$)' || return 1
+        printf '%s\n' "$accel_out" | grep -Eq '<class (IOAccelGarnetSubmitter|IOAccelGarnetNativeClient|IOAccelDisplayPipeUserClient[0-9]*)[,>]' || return 1
+    fi
     return 0
 }
 

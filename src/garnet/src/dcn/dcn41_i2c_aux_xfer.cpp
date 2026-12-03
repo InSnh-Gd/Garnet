@@ -65,17 +65,28 @@ bool hw_wr_seg2(uint32_t off, uint32_t val, const char *tag) {
 }
 
 struct DcI2cKernelCookie {
-    IOLock *lock = nullptr;
+    IOLock  *lock = nullptr;
+    uint64_t txnToken = 0u;
 };
 
 void i2c_cb_lock(void *c) {
     auto *k = static_cast<DcI2cKernelCookie *>(c);
-    if (k && k->lock) IOLockLock(k->lock);
+    if (!k) return;
+    if (k->lock) IOLockLock(k->lock);
+    k->txnToken = 0u;
+    if (!rdna4displaytxn::covers(rdna4peer::kLeaseLocalDisplay, 0u)) {
+        (void)rdna4displaytxn::begin(rdna4peer::kLeaseLocalDisplay, 0u, &k->txnToken);
+    }
 }
 
 void i2c_cb_unlock(void *c) {
     auto *k = static_cast<DcI2cKernelCookie *>(c);
-    if (k && k->lock) IOLockUnlock(k->lock);
+    if (!k) return;
+    if (k->txnToken != 0u) {
+        rdna4displaytxn::end(k->txnToken);
+        k->txnToken = 0u;
+    }
+    if (k->lock) IOLockUnlock(k->lock);
 }
 
 uint32_t i2c_cb_rd(void *, uint32_t baseIdx, uint32_t off) {
@@ -122,24 +133,36 @@ void ensure_hdmi_pad_i2c_mode(IOLock *i2cLock, uint8_t ddcLine) {
     IOLockLock(i2cLock);
     bool isAux = false;
     if (rdna4ddcpad::is_ddc_pad_aux(padHw, ddcLine, &isAux) && isAux) {
-        (void)rdna4ddcpad::set_ddc_pad_mode(padHw, ddcLine, true);
+        rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+        if (txn.ok) (void)rdna4ddcpad::set_ddc_pad_mode(padHw, ddcLine, true);
     }
     IOLockUnlock(i2cLock);
 }
 
 struct DpAuxKernelCookie {
-    IOLock *lock = nullptr;
-    uint8_t auxInst = 0u;
+    IOLock  *lock = nullptr;
+    uint8_t  auxInst = 0u;
+    uint64_t txnToken = 0u;
 };
 
 void aux_cb_lock(void *c) {
     auto *k = static_cast<DpAuxKernelCookie *>(c);
-    if (k && k->lock) IOLockLock(k->lock);
+    if (!k) return;
+    if (k->lock) IOLockLock(k->lock);
+    k->txnToken = 0u;
+    if (!rdna4displaytxn::covers(rdna4peer::kLeaseLocalDisplay, 0u)) {
+        (void)rdna4displaytxn::begin(rdna4peer::kLeaseLocalDisplay, 0u, &k->txnToken);
+    }
 }
 
 void aux_cb_unlock(void *c) {
     auto *k = static_cast<DpAuxKernelCookie *>(c);
-    if (k && k->lock) IOLockUnlock(k->lock);
+    if (!k) return;
+    if (k->txnToken != 0u) {
+        rdna4displaytxn::end(k->txnToken);
+        k->txnToken = 0u;
+    }
+    if (k->lock) IOLockUnlock(k->lock);
 }
 
 uint32_t aux_cb_rd_seg2(void *, uint32_t off) {

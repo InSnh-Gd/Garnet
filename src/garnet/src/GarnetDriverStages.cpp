@@ -24,6 +24,7 @@
 #include "amd/garnet_power_policy_pure.h"
 #include "amd/garnet_submit_internal.hpp"
 #include "amd/garnet_vcn_device.h"
+#include "amd/native_disp.h"
 #include "amd/native_s1b.h"
 #include "amd/vbios_rom.h"
 
@@ -292,6 +293,7 @@ void GarnetDriver::runStages() {
     bringup.gmc.pdb0_want      = PE_parse_boot_argn("garnet-pdb0", &pdb0Arg, sizeof(pdb0Arg)) && pdb0Arg != 0u;
 
     IOAccelGarnetNativeClient::latchBootArgs();
+    rdna4disp_latch_boot_args();
     setProperty("Garnet,StageTarget", static_cast<uint64_t>(stageArg), 32);
 
     bringup.adoptProvisioned = pciDevice && pciDevice->getProperty("Garnet,ProvisionedThisBoot") != nullptr;

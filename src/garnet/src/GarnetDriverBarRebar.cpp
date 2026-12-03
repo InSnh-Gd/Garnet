@@ -98,6 +98,31 @@ bool GarnetDriver::vramWriteMM(uint64_t vramOffset, const uint32_t *src, uint32_
     return true;
 }
 
+bool GarnetDriver::vramWrite(uint64_t vramOffset, const void *src, size_t len) {
+    if (!vramMapBase || !src || len == 0u || bar0Limit == 0ull) return false;
+    if (vramOffset > bar0Limit || len > bar0Limit - vramOffset) return false;
+    const uint8_t *s = static_cast<const uint8_t *>(src);
+    volatile uint8_t *d = vramMapBase + vramOffset;
+    size_t i = 0u;
+    for (; i + 4u <= len; i += 4u) {
+        uint32_t w = 0u;
+        __builtin_memcpy(&w, s + i, 4u);
+        *reinterpret_cast<volatile uint32_t *>(d + i) = w;
+    }
+    for (; i < len; ++i) d[i] = s[i];
+    __asm__ volatile("sfence" ::: "memory");
+    return true;
+}
+
+bool GarnetDriver::consoleWrite(uint64_t consoleOff, const void *src, size_t len) {
+    uint64_t off = 0ull, clen = 0ull;
+    if (!consoleGeometry(&off, &clen, nullptr, nullptr, nullptr)) return false;
+    if (len == 0u || consoleOff > clen || len > clen - consoleOff) return false;
+    rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+    if (!txn.ok) return false;
+    return vramWrite(off + consoleOff, src, len);
+}
+
 // ---- PCI BAR mapping & ReBAR fail-closed planning --------------------------
 bool GarnetDriver::mapBars() {
     if (!pciDevice) return false;
@@ -207,17 +232,24 @@ bool GarnetDriver::mapBars() {
         return false;
     }
 
+    bar0WC = false;
     const uint64_t winLen = plan.mapLen;
     if (winLen < descLen) {
         IODeviceMemory *sub = IODeviceMemory::withSubRange(bar0Desc, 0, static_cast<IOByteCount>(winLen));
         if (sub) {
             bar0Map = sub->map(kIOMapWriteCombineCache);
-            if (!bar0Map) bar0Map = sub->map(kIOMapInhibitCache);
+            if (bar0Map) {
+                bar0WC = true;
+            } else {
+                bar0Map = sub->map(kIOMapInhibitCache);
+            }
             sub->release();
         }
     } else {
         bar0Map = pciDevice->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapWriteCombineCache);
-        if (!bar0Map) {
+        if (bar0Map) {
+            bar0WC = true;
+        } else {
             bar0Map = pciDevice->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
         }
     }
@@ -232,14 +264,16 @@ bool GarnetDriver::mapBars() {
     if (bar0Limit == 0ull || bar0Limit > bar0Size) bar0Limit = bar0Size;
     vramMapBase = reinterpret_cast<volatile uint8_t *>(bar0Map->getVirtualAddress());
 
-    RDNA4LOG("bar: BAR0=%#llx+%#llx (limit=%#llx) BAR2=%#llx+%#llx BAR5=%#llx+%#llx vramMB=%u",
+    RDNA4LOG("bar: BAR0=%#llx+%#llx (limit=%#llx, %s) BAR2=%#llx+%#llx BAR5=%#llx+%#llx vramMB=%u",
              (unsigned long long)bar0Phys, (unsigned long long)bar0Size, (unsigned long long)bar0Limit,
+             bar0WC ? "WC" : "UC",
              (unsigned long long)bar2Phys, (unsigned long long)bar2Size,
              (unsigned long long)bar5Phys, (unsigned long long)bar5Size, vramMB);
     return true;
 }
 
 void GarnetDriver::unmapBars() {
+    bar0WC       = false;
     bar0Verified = false;
     mmioBase     = nullptr;
     doorbellBase = nullptr;

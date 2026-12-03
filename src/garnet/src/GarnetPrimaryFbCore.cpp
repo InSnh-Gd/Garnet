@@ -23,6 +23,7 @@
 
 #include "amd/amdgpu_log.h"
 #include "amd/garnet_boot_watchdog_pure.h"
+#include "amd/native_disp.h"
 #include "dcn/dcn.hpp"
 
 #define super IOFramebuffer
@@ -563,6 +564,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
     IOLockUnlock(fFbLock);
 
     if (rc == kIOReturnSuccess) {
+        rdna4disp_on_mode_change();
         if (hdrChanged) {
             // Update DDC HDR10 state strictly OUTSIDE fFbLock!
             garnet_ddc_set_hdr_active(0u, hdrActive);

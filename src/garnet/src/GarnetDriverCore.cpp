@@ -270,6 +270,21 @@ IOService *garnet_driver_service(void) {
     return __atomic_load_n(&gActiveDriver, __ATOMIC_ACQUIRE);
 }
 
+bool rdna4_console_region(uint64_t *off, uint64_t *len, uint32_t *w, uint32_t *h, uint32_t *rowBytes) {
+    GarnetDriver *d = __atomic_load_n(&gActiveDriver, __ATOMIC_ACQUIRE);
+    return d && d->consoleGeometry(off, len, w, h, rowBytes);
+}
+
+bool rdna4_bar0_write_combined(void) {
+    GarnetDriver *d = __atomic_load_n(&gActiveDriver, __ATOMIC_ACQUIRE);
+    return d && d->bar0WriteCombined();
+}
+
+bool rdna4_console_write(uint64_t consoleOff, const void *src, size_t len) {
+    GarnetDriver *d = __atomic_load_n(&gActiveDriver, __ATOMIC_ACQUIRE);
+    return d && d->consoleWrite(consoleOff, src, len);
+}
+
 IOService *garnet_driver_service_retained(void) {
     if (!gDriverSingletonLock) return nullptr;
     IOLockLock(gDriverSingletonLock);
