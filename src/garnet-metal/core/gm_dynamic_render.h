@@ -1,0 +1,217 @@
+/*
+ * gm_dynamic_render.h - Pure C11 VK_KHR_dynamic_rendering, VK_KHR_unified_image_layouts,
+ * VK_KHR_dynamic_rendering_local_read, and MTLStorageModeMemoryless planning helpers.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef GARNET_METAL_CORE_GM_DYNAMIC_RENDER_H
+#define GARNET_METAL_CORE_GM_DYNAMIC_RENDER_H
+
+#include "gm_vk_device.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define GM_DR_MAX_COLOR_ATTACHMENTS 8u
+#define GM_DR_ATTACHMENT_UNUSED     VK_ATTACHMENT_UNUSED
+
+/* Pure-C mirrors of Apple Metal render-pass load/store/resolve/storage enums. */
+typedef enum {
+    GM_MTL_LOAD_DONT_CARE = 0,
+    GM_MTL_LOAD_LOAD      = 1,
+    GM_MTL_LOAD_CLEAR     = 2,
+} gm_mtl_load_action_t;
+
+typedef enum {
+    GM_MTL_STORE_DONT_CARE               = 0,
+    GM_MTL_STORE_STORE                   = 1,
+    GM_MTL_STORE_MS_RESOLVE              = 2,
+    GM_MTL_STORE_STORE_AND_MS_RESOLVE    = 3,
+    GM_MTL_STORE_UNKNOWN                 = 4,
+    GM_MTL_STORE_CUSTOM_SAMPLE_DEPTH     = 5,
+} gm_mtl_store_action_t;
+
+typedef enum {
+    GM_MTL_DEPTH_RESOLVE_SAMPLE0 = 0,
+    GM_MTL_DEPTH_RESOLVE_MIN     = 1,
+    GM_MTL_DEPTH_RESOLVE_MAX     = 2,
+} gm_mtl_ms_depth_resolve_filter_t;
+
+typedef enum {
+    GM_MTL_STORAGE_SHARED     = 0,
+    GM_MTL_STORAGE_MANAGED    = 1,
+    GM_MTL_STORAGE_PRIVATE    = 2,
+    GM_MTL_STORAGE_MEMORYLESS = 3,
+} gm_mtl_storage_mode_t;
+
+/* Attachment descriptors translated directly into VkRenderingAttachmentInfo. */
+typedef struct {
+    VkImageView           view;
+    VkImageView           resolve_view;
+    VkFormat              format;
+    uint32_t              sample_count;
+    gm_mtl_load_action_t  load_action;
+    gm_mtl_store_action_t store_action;
+    VkClearColorValue     clear_color;
+    bool                  memoryless;
+    bool                  is_read_only;
+} gm_dr_color_att_desc_t;
+
+typedef struct {
+    VkImageView                      view;
+    VkImageView                      resolve_view;
+    VkFormat                         format;
+    uint32_t                         sample_count;
+    gm_mtl_load_action_t             load_action;
+    gm_mtl_store_action_t            store_action;
+    gm_mtl_ms_depth_resolve_filter_t resolve_filter;
+    float                            clear_depth;
+    bool                             memoryless;
+    bool                             is_read_only;
+} gm_dr_depth_att_desc_t;
+
+typedef struct {
+    VkImageView           view;
+    VkImageView           resolve_view;
+    VkFormat              format;
+    uint32_t              sample_count;
+    gm_mtl_load_action_t  load_action;
+    gm_mtl_store_action_t store_action;
+    uint32_t              clear_stencil;
+    bool                  memoryless;
+    bool                  is_read_only;
+} gm_dr_stencil_att_desc_t;
+
+typedef struct {
+    VkRect2D                 render_area;
+    uint32_t                 layer_count;
+    uint32_t                 view_mask;
+    VkRenderingFlags         rendering_flags;
+    uint32_t                 color_count;
+    gm_dr_color_att_desc_t   color[GM_DR_MAX_COLOR_ATTACHMENTS];
+    gm_dr_depth_att_desc_t   depth;
+    gm_dr_stencil_att_desc_t stencil;
+} gm_dr_pass_desc_t;
+
+/* Self-contained VkRenderingInfo bundle (zero VkRenderPass / VkFramebuffer creation). */
+typedef struct {
+    VkRenderingAttachmentInfo color_atts[GM_DR_MAX_COLOR_ATTACHMENTS];
+    VkRenderingAttachmentInfo depth_att;
+    VkRenderingAttachmentInfo stencil_att;
+    VkRenderingInfo           rendering_info;
+    uint32_t                  color_count;
+    uint32_t                  active_color_count;
+    uint32_t                  pruned_store_count;
+    uint32_t                  pruned_load_count;
+    uint32_t                  resolve_count;
+    bool                      has_depth;
+    bool                      has_stencil;
+    bool                      unified_layout_used;
+} gm_dr_built_pass_t;
+
+/* Unified VK_IMAGE_LAYOUT_GENERAL image usage state machine. */
+typedef enum {
+    GM_LAYOUT_USE_UNDEFINED       = 0,
+    GM_LAYOUT_USE_COLOR_ATT       = 1,
+    GM_LAYOUT_USE_DEPTH_STENCIL   = 2,
+    GM_LAYOUT_USE_DEPTH_STENCIL_RO = 3,
+    GM_LAYOUT_USE_SHADER_READ     = 4,
+    GM_LAYOUT_USE_STORAGE         = 5,
+    GM_LAYOUT_USE_TRANSFER_SRC    = 6,
+    GM_LAYOUT_USE_TRANSFER_DST    = 7,
+    GM_LAYOUT_USE_PRESENT         = 8,
+} gm_layout_use_t;
+
+typedef struct {
+    VkImage               image;
+    VkImageAspectFlags    aspect_mask;
+    VkImageLayout         current_layout;
+    VkPipelineStageFlags2 last_stage;
+    VkAccessFlags2        last_access;
+    gm_layout_use_t       last_use;
+    bool                  unified_enabled;
+    uint32_t              transitions_emitted;
+    uint32_t              transitions_elided;
+} gm_image_layout_tracker_t;
+
+/* In-pass local-read attachment mapping (VK_KHR_dynamic_rendering_local_read). */
+typedef struct {
+    uint32_t color_count;
+    uint32_t color_locations[GM_DR_MAX_COLOR_ATTACHMENTS];
+    uint32_t color_input_indices[GM_DR_MAX_COLOR_ATTACHMENTS];
+    uint32_t depth_input_index;
+    uint32_t stencil_input_index;
+    bool     has_depth_input;
+    bool     has_stencil_input;
+} gm_dr_local_read_map_t;
+
+/* MTLStorageModeMemoryless planning request and result. */
+typedef struct {
+    gm_mtl_storage_mode_t storage_mode;
+    VkImageUsageFlags     requested_usage;
+    uint32_t              memory_type_bits;
+    uint32_t              sample_count;
+    bool                  is_depth_stencil;
+    bool                  allow_input_attachment;
+} gm_memoryless_req_t;
+
+typedef struct {
+    bool                  valid;
+    bool                  is_memoryless;
+    bool                  uses_lazy_memory;
+    VkImageUsageFlags     effective_usage;
+    VkMemoryPropertyFlags required_mem_props;
+    VkMemoryPropertyFlags preferred_mem_props;
+    int                   memory_type_index;
+    const char           *reject_reason;
+} gm_memoryless_plan_t;
+
+/* Capability and runtime kill-switch queries (fail closed). */
+bool gm_dr_is_enabled(const gm_vk_device_t *vkd);
+bool gm_dr_unified_layouts_enabled(const gm_vk_device_t *vkd);
+bool gm_dr_local_read_enabled(const gm_vk_device_t *vkd);
+
+/* Translate Metal render pass descriptor into VkRenderingInfo (zero VkRenderPass). */
+bool gm_dr_build_rendering_info(const gm_vk_device_t *vkd,
+                                const gm_dr_pass_desc_t *desc,
+                                gm_dr_built_pass_t *out);
+
+/* Re-bind internal pointers inside gm_dr_built_pass_t after struct copy. */
+void gm_dr_bind_info_ptrs(gm_dr_built_pass_t *built);
+
+/* Emit vkCmdBeginRendering / vkCmdEndRendering (fail-closed if disabled). */
+bool gm_dr_begin(const gm_vk_device_t *vkd, VkCommandBuffer cmd, gm_dr_built_pass_t *built);
+bool gm_dr_end(const gm_vk_device_t *vkd, VkCommandBuffer cmd);
+
+/* Unified layout state machine (eliminates ping-pong barriers and mid-pass splits). */
+VkImageLayout gm_dr_target_layout(bool unified_enabled, gm_layout_use_t use);
+void gm_dr_tracker_init(gm_image_layout_tracker_t *tr,
+                        VkImage image,
+                        VkImageAspectFlags aspect_mask,
+                        bool unified_enabled);
+bool gm_dr_plan_layout_transition(gm_image_layout_tracker_t *tr,
+                                  gm_layout_use_t next_use,
+                                  bool force_exec_barrier,
+                                  VkImageMemoryBarrier2 *out_barrier);
+bool gm_dr_requires_midpass_split(bool unified_enabled,
+                                  gm_layout_use_t active_att_use,
+                                  gm_layout_use_t next_use);
+
+/* VK_KHR_dynamic_rendering_local_read mapping helpers. */
+void gm_dr_local_read_identity(gm_dr_local_read_map_t *map, uint32_t color_count);
+bool gm_dr_local_read_validate(const gm_dr_local_read_map_t *map);
+bool gm_dr_cmd_apply_local_read(const gm_vk_device_t *vkd,
+                                VkCommandBuffer cmd,
+                                const gm_dr_local_read_map_t *map);
+
+/* MTLStorageModeMemoryless planning helper. */
+bool gm_memoryless_plan(const VkPhysicalDeviceMemoryProperties *mem_props,
+                        const gm_memoryless_req_t *req,
+                        gm_memoryless_plan_t *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GARNET_METAL_CORE_GM_DYNAMIC_RENDER_H */
