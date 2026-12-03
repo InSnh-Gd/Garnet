@@ -535,9 +535,17 @@ public enum SystemDiskInstaller {
         let payloadGLTestSrc = payloadGLDir.appendingPathComponent("garnet-gl-test")
         let hasPayloadOpenGLTest = hasPayloadOpenGL && FileManager.default.fileExists(atPath: payloadGLTestSrc.path)
 
+        var payloadGLGalliumName: String? = nil
         if hasPayloadOpenGL {
             try assertNotSymlink(url: payloadGLDir)
-            for libName in OpenGLRoutingManager.nativeDylibNames {
+            let discoveredGallium: String
+            do {
+                discoveredGallium = try OpenGLRoutingManager.discoverSingleGalliumDylibName(inDirectory: payloadGLDir)
+            } catch {
+                throw SystemInstallError.payloadInvalid("optional/gl libgallium-*.dylib discovery failed: \(error)")
+            }
+            payloadGLGalliumName = discoveredGallium
+            for libName in OpenGLRoutingManager.fixedNativeDylibNames + [discoveredGallium] {
                 let libURL = payloadGLDir.appendingPathComponent(libName)
                 try assertNotSymlink(url: libURL)
                 guard FileManager.default.fileExists(atPath: libURL.path) else {
@@ -931,7 +939,11 @@ public enum SystemDiskInstaller {
                 try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: glDstDir.path)
                 try fm.createDirectory(at: env.url(forSystemPath: GarnetPaths.launchAgentsDir), withIntermediateDirectories: true)
 
-                for libName in OpenGLRoutingManager.nativeDylibNames {
+                var glDylibsToCopy = OpenGLRoutingManager.fixedNativeDylibNames
+                if let galliumName = payloadGLGalliumName {
+                    glDylibsToCopy.append(galliumName)
+                }
+                for libName in glDylibsToCopy {
                     let src = payloadGLDir.appendingPathComponent(libName)
                     let dst = glDstDir.appendingPathComponent(libName)
                     try replaceItem(from: src, to: dst)
@@ -944,6 +956,10 @@ public enum SystemDiskInstaller {
                 try fm.createSymbolicLink(
                     atPath: glDstDir.appendingPathComponent("libGLESv2.dylib").path,
                     withDestinationPath: "libGLESv2.2.dylib"
+                )
+                try fm.createSymbolicLink(
+                    atPath: glDstDir.appendingPathComponent("libglfw.dylib").path,
+                    withDestinationPath: "libglfw.3.dylib"
                 )
                 if hasPayloadOpenGLTest {
                     let dst = glDstDir.appendingPathComponent("garnet-gl-test")
@@ -970,7 +986,7 @@ public enum SystemDiskInstaller {
                 let glCfgURL = env.url(forSystemPath: GarnetPaths.openglRoutingConfigPath)
                 if !fm.fileExists(atPath: glCfgURL.path) {
                     try OpenGLRoutingManager.saveConfig(
-                        OpenGLRoutingConfig(enabled: true, globalLWJGLEnabled: true),
+                        OpenGLRoutingConfig(enabled: true, globalLWJGLEnabled: false),
                         env: env,
                         scope: .system
                     )

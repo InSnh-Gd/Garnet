@@ -50,7 +50,7 @@ public struct OpenGLRoutingConfig: Codable, Equatable, Sendable {
     public init(
         version: Int = 1,
         enabled: Bool = true,
-        globalLWJGLEnabled: Bool = true
+        globalLWJGLEnabled: Bool = false
     ) {
         self.version = version
         self.enabled = enabled
@@ -252,9 +252,8 @@ public enum OpenGLRoutingManager {
 
     private static let garnetLWJGLTokenSet: Set<String> = Set(garnetLWJGLTokens)
 
-    public static let nativeDylibNames: [String] = [
+    public static let fixedNativeDylibNames: [String] = [
         "libEGL.1.dylib",
-        "libgallium-27.0.0-devel.dylib",
         "libGLESv2.2.dylib",
         "libGLzink.dylib",
         "libglfw.3.dylib"
@@ -264,6 +263,59 @@ public enum OpenGLRoutingManager {
         "opengl32.dll",
         "libgallium_wgl.dll"
     ]
+
+    public static func isGalliumDylibFilename(_ name: String) -> Bool {
+        let prefix = GarnetPaths.openglGalliumDylibPrefix
+        let suffix = GarnetPaths.openglGalliumDylibSuffix
+        return name.hasPrefix(prefix)
+            && name.hasSuffix(suffix)
+            && name.count > prefix.count + suffix.count
+    }
+
+    /// Discovers a non-symlink Mesa Gallium dylib (`libgallium-*.dylib`) inside `dirURL`.
+    public static func discoverGalliumDylib(inDirectory dirURL: URL) -> URL? {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: dirURL.path) else {
+            return nil
+        }
+        let matches = entries
+            .filter { isGalliumDylibFilename($0) }
+            .sorted()
+            .compactMap { name -> URL? in
+                let candidate = dirURL.appendingPathComponent(name)
+                var st = stat()
+                guard lstat(candidate.path, &st) == 0,
+                      (st.st_mode & S_IFMT) == S_IFREG else {
+                    return nil
+                }
+                return candidate
+            }
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    /// Strict payload helper: requires exactly one regular (non-symlink) `libgallium-*.dylib` in `dirURL`.
+    public static func discoverSingleGalliumDylibName(inDirectory dirURL: URL) throws -> String {
+        let fm = FileManager.default
+        let entries: [String]
+        do {
+            entries = try fm.contentsOfDirectory(atPath: dirURL.path)
+        } catch {
+            throw OpenGLRoutingError.notFound("Cannot inspect OpenGL runtime directory \(dirURL.path): \(error.localizedDescription)")
+        }
+        let matches = entries.filter { isGalliumDylibFilename($0) }.sorted()
+        guard matches.count == 1, let matched = matches.first else {
+            throw OpenGLRoutingError.integrityFailure(
+                "Expected exactly 1 libgallium-*.dylib in \(dirURL.path), found \(matches.count)"
+            )
+        }
+        let fullURL = dirURL.appendingPathComponent(matched)
+        try assertNotSymlink(url: fullURL)
+        var st = stat()
+        guard lstat(fullURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            throw OpenGLRoutingError.integrityFailure("Invalid non-regular OpenGL Gallium library: \(fullURL.path)")
+        }
+        return matched
+    }
 
     // MARK: - Launcher Helper
 
@@ -370,7 +422,7 @@ public enum OpenGLRoutingManager {
         let fm = FileManager.default
         let agentInstalled = fm.fileExists(atPath: env.url(forSystemPath: GarnetPaths.openglEnvAgentPath).path)
         let eglInstalled = fm.fileExists(atPath: env.url(forSystemPath: GarnetPaths.openglEGLDylibPath).path)
-        return OpenGLRoutingConfig(enabled: agentInstalled || eglInstalled, globalLWJGLEnabled: true)
+        return OpenGLRoutingConfig(enabled: agentInstalled || eglInstalled, globalLWJGLEnabled: false)
     }
 
     public static func saveConfig(
@@ -950,7 +1002,7 @@ public enum OpenGLRoutingManager {
         let cfg = loadConfig(env: env)
         let agentInstalled = fm.fileExists(atPath: env.url(forSystemPath: GarnetPaths.openglEnvAgentPath).path)
         let eglInstalled = fm.fileExists(atPath: env.url(forSystemPath: GarnetPaths.openglEGLDylibPath).path)
-        let galliumInstalled = fm.fileExists(atPath: env.url(forSystemPath: GarnetPaths.openglGalliumDylibPath).path)
+        let galliumInstalled = discoverGalliumDylib(inDirectory: env.url(forSystemPath: GarnetPaths.openglRootDir)) != nil
         let glesv2Installed = fm.fileExists(atPath: env.url(forSystemPath: GarnetPaths.openglGLESv2DylibPath).path)
         let glZinkShimInstalled = fm.fileExists(atPath: env.url(forSystemPath: GarnetPaths.openglZinkShimDylibPath).path)
         let glfwInstalled = fm.fileExists(atPath: env.url(forSystemPath: GarnetPaths.openglGLFWDylibPath).path)

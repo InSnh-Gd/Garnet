@@ -122,7 +122,7 @@ func runOpenGLRoutingTests(tempRoot: URL, check: (String, Bool) -> Void) throws 
           onlyGarnet == OpenGLRoutingManager.minecraftArgs()
           && OpenGLRoutingManager.stripJavaToolOptions(existing: onlyGarnet) == nil)
 
-    // 2. LaunchAgent enable / global-lwjgl off & on / disable lifecycle preserving user JAVA_TOOL_OPTIONS
+    // 2. LaunchAgent enable (globalLWJGLEnabled default OFF) / global-lwjgl opt-in & off / disable lifecycle preserving user JAVA_TOOL_OPTIONS
     runner.launchctlEnv["JAVA_TOOL_OPTIONS"] = "-Xmx4G -XX:+UseG1GC"
     let enableRes = try OpenGLRoutingManager.enable(env: env)
     let agentURL = env.url(forSystemPath: GarnetPaths.openglEnvAgentPath)
@@ -131,13 +131,20 @@ func runOpenGLRoutingTests(tempRoot: URL, check: (String, Bool) -> Void) throws 
         options: [],
         format: nil
     ) as? [String: Any]
-    check("OpenGL enable writes com.garnet.opengl-env.plist calling garnetctl opengl apply-session-env",
+    check("OpenGL enable writes com.garnet.opengl-env.plist calling garnetctl opengl apply-session-env with globalLWJGLEnabled default OFF",
           enableRes.enabled
-          && enableRes.globalLWJGLEnabled
+          && !enableRes.globalLWJGLEnabled
           && (agentPlist?["Label"] as? String) == GarnetPaths.openglEnvAgentLabel
           && (agentPlist?["ProgramArguments"] as? [String]) == [GarnetPaths.selfContainedCLIPath, "opengl", "apply-session-env"])
-    check("OpenGL enable merges LWJGL tokens into existing JAVA_TOOL_OPTIONS and sets GARNET_GL_ZINK=1",
+    check("OpenGL enable sets GARNET_GL_ZINK=1 without polluting JAVA_TOOL_OPTIONS until global-lwjgl is opted in",
           runner.launchctlEnv["GARNET_GL_ZINK"] == "1"
+          && runner.launchctlEnv["JAVA_TOOL_OPTIONS"] == "-Xmx4G -XX:+UseG1GC"
+          && !OpenGLRoutingManager.readSessionEnv(env: env).hasGarnetLWJGLTokens)
+
+    // Explicit opt-in merges LWJGL tokens into existing JAVA_TOOL_OPTIONS
+    let lwjglOn = try OpenGLRoutingManager.setGlobalLWJGL(enabled: true, env: env)
+    check("OpenGL global-lwjgl on merges LWJGL tokens into existing JAVA_TOOL_OPTIONS while preserving user flags",
+          lwjglOn.globalLWJGLEnabled
           && (runner.launchctlEnv["JAVA_TOOL_OPTIONS"]?.hasPrefix("-Xmx4G -XX:+UseG1GC ") == true)
           && OpenGLRoutingManager.readSessionEnv(env: env).hasGarnetLWJGLTokens)
 
@@ -154,9 +161,9 @@ func runOpenGLRoutingTests(tempRoot: URL, check: (String, Bool) -> Void) throws 
           && runner.launchctlEnv["JAVA_TOOL_OPTIONS"] == "-Xmx4G -XX:+UseG1GC"
           && runner.launchctlEnv["GARNET_GL_ZINK"] == "1")
 
-    let lwjglOn = try OpenGLRoutingManager.setGlobalLWJGL(enabled: true, env: env)
+    let lwjglOnAgain = try OpenGLRoutingManager.setGlobalLWJGL(enabled: true, env: env)
     check("OpenGL global-lwjgl on re-applies Garnet LWJGL tokens while preserving user flags",
-          lwjglOn.globalLWJGLEnabled
+          lwjglOnAgain.globalLWJGLEnabled
           && (runner.launchctlEnv["JAVA_TOOL_OPTIONS"]?.hasPrefix("-Xmx4G -XX:+UseG1GC ") == true)
           && OpenGLRoutingManager.readSessionEnv(env: env).hasGarnetLWJGLTokens)
 
@@ -167,10 +174,10 @@ func runOpenGLRoutingTests(tempRoot: URL, check: (String, Bool) -> Void) throws 
           && runner.launchctlEnv["GARNET_GL_ZINK"] == nil
           && runner.launchctlEnv["JAVA_TOOL_OPTIONS"] == "-Xmx4G -XX:+UseG1GC")
 
-    // When no user flags exist, disable unsets JAVA_TOOL_OPTIONS completely
+    // When no user flags exist, opt-in enable sets exact 4 tokens and disable unsets JAVA_TOOL_OPTIONS completely
     runner.launchctlEnv.removeAll()
-    _ = try OpenGLRoutingManager.enable(env: env)
-    check("OpenGL enable from empty JAVA_TOOL_OPTIONS sets exact 4 LWJGL tokens",
+    _ = try OpenGLRoutingManager.enable(env: env, globalLWJGL: true)
+    check("OpenGL enable(globalLWJGL: true) from empty JAVA_TOOL_OPTIONS sets exact 4 LWJGL tokens",
           runner.launchctlEnv["JAVA_TOOL_OPTIONS"] == OpenGLRoutingManager.minecraftArgs())
     _ = try OpenGLRoutingManager.disable(env: env)
     check("OpenGL disable unsets JAVA_TOOL_OPTIONS completely when no user tokens remain",
@@ -227,6 +234,11 @@ func runOpenGLRoutingTests(tempRoot: URL, check: (String, Bool) -> Void) throws 
 
     let glDir = env.url(forSystemPath: GarnetPaths.openglRootDir)
     try fm.createDirectory(at: glDir, withIntermediateDirectories: true)
+    try Data("gallium-fixture\n".utf8).write(to: glDir.appendingPathComponent("libgallium-27.1.0-devel.dylib"))
+    let dynStatus = OpenGLRoutingManager.collectStatus(env: env)
+    let discoveredName = try OpenGLRoutingManager.discoverSingleGalliumDylibName(inDirectory: glDir)
+    check("OpenGL runtime discovers arbitrary libgallium-*.dylib version dynamically",
+          dynStatus.galliumInstalled && discoveredName == "libgallium-27.1.0-devel.dylib")
     let testBin = env.url(forSystemPath: GarnetPaths.openglTestBinPath)
     try Data("#!/bin/sh\nexit 0\n".utf8).write(to: testBin)
     runner.selfTestExitCode = 0
@@ -313,22 +325,22 @@ func runOpenGLRoutingTests(tempRoot: URL, check: (String, Bool) -> Void) throws 
     let glEnableRes = try VulkanRoutingManager.enableBottle(nameOrPath: "GL46Game", enableOpenGL46: true, env: env)
     let updatedConf = try String(contentsOf: cxBottle.appendingPathComponent("cxbottle.conf"), encoding: .utf8)
     let mergedOverrides = VulkanRoutingManager.readCxBottleEnvValue(updatedConf, key: "WINEDLLOVERRIDES")
-    check("Wine --opengl46 backs up original opengl32.dll, stages WGL Zink DLLs, and merges opengl32=n preserving existing WINEDLLOVERRIDES",
+    check("Wine --opengl46 backs up original opengl32.dll, stages WGL Zink DLLs, and merges opengl32=n,b preserving existing WINEDLLOVERRIDES",
           glEnableRes.opengl46Enabled
           && (try Data(contentsOf: cxSys32.appendingPathComponent("opengl32.dll"))) == zinkGl32Bytes
           && (try Data(contentsOf: cxSys32.appendingPathComponent("libgallium_wgl.dll"))) == zinkWglBytes
           && (try Data(contentsOf: cxSys32.appendingPathComponent("opengl32.dll.garnet-orig"))) == origGl32Bytes
-          && mergedOverrides == "d3d11=n,b;dxgi=n;opengl32=n")
+          && mergedOverrides == "d3d11=n,b;dxgi=n;opengl32=n,b")
 
     let runPlan = try VulkanRoutingManager.prepareBottleRun(nameOrPath: "GL46Game", commandArgs: ["glmark.exe"], env: env)
-    check("prepareBottleRun includes WINEDLLOVERRIDES=opengl32=n when bottle OpenGL 4.6 is enabled",
-          runPlan.environment["WINEDLLOVERRIDES"] == "opengl32=n")
+    check("prepareBottleRun includes WINEDLLOVERRIDES=opengl32=n,b when bottle OpenGL 4.6 is enabled",
+          runPlan.environment["WINEDLLOVERRIDES"] == "opengl32=n,b")
 
     // 5d. Toggle OpenGL 4.6 OFF while keeping Vulkan bottle active
     let glOffRes = try VulkanRoutingManager.setBottleOpenGL46(nameOrPath: "GL46Game", enabled: false, env: env)
     let confAfterOff = try String(contentsOf: cxBottle.appendingPathComponent("cxbottle.conf"), encoding: .utf8)
     let overridesAfterOff = VulkanRoutingManager.readCxBottleEnvValue(confAfterOff, key: "WINEDLLOVERRIDES")
-    check("setBottleOpenGL46(false) restores original opengl32.dll, removes libgallium_wgl.dll, and strips only opengl32=n",
+    check("setBottleOpenGL46(false) restores original opengl32.dll, removes libgallium_wgl.dll, and strips only opengl32=n,b",
           !glOffRes.opengl46Enabled
           && (try Data(contentsOf: cxSys32.appendingPathComponent("opengl32.dll"))) == origGl32Bytes
           && !fm.fileExists(atPath: cxSys32.appendingPathComponent("opengl32.dll.garnet-orig").path)

@@ -1445,6 +1445,12 @@ case_opengl_install_and_uninstall() {
     [ "$(cat "$bottle/drive_c/windows/system32/opengl32.dll")" = ORIG_OPENGL32 ]
     [ ! -e "$bottle/drive_c/windows/system32/opengl32.dll.garnet-orig" ]
     [ ! -e "$bottle/drive_c/windows/system32/libgallium_wgl.dll" ]
+
+    # Verify dynamic libgallium-*.dylib discovery across Mesa version bumps.
+    fresh opengl-alt-gallium
+    check add-opengl-payload alt-gallium-version
+    deploy install
+    check check-opengl-installed libgallium-27.1.0-devel.dylib
 }
 case_opengl_java_tool_options_preservation() {
     fresh opengl-jto-preserve

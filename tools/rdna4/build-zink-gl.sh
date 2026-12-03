@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 #
 # Build thin x86_64 macOS OpenGL 4.6 / GLES 3.2 Zink runtime artifacts:
-#   - libgallium-27.0.0-devel.dylib (Zink-only, zero LLVM, rpath /Library/Vulkan/lib)
+#   - libgallium-<mesa-version>.dylib (Zink-only, zero LLVM, rpath /Library/Vulkan/lib)
 #   - libEGL.1.dylib (+ libEGL.dylib symlink, _EGL_PLATFORM_MACOS)
 #   - libGLESv2.2.dylib (+ libGLESv2.dylib symlink)
 #   - libGLzink.dylib (OSMesaGetProcAddress shim for LWJGL 3 + denylist fallback)

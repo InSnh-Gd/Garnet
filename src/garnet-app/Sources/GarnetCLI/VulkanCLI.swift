@@ -337,7 +337,7 @@ extension GarnetCLI {
                 print(res.message)
                 if let bak = res.backupPath { print("  Backup: \(bak)") }
                 if let mirror = res.cxRootMirrorPath { print("  CX_ROOT Mirror: \(mirror)") }
-                if res.opengl46Enabled { print("  OpenGL 4.6 (WGL Zink): enabled (opengl32=n)") }
+                if res.opengl46Enabled { print("  OpenGL 4.6 (WGL Zink): enabled (opengl32=n,b)") }
             }
             return 0
 

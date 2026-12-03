@@ -247,7 +247,7 @@ struct VulkanRoutingView: View {
 
                 Section("OpenGL 4.6 (Mesa 27 Zink)") {
                     let glEnabled = model.openglStatus?.enabled ?? false
-                    let lwjglEnabled = model.openglStatus?.globalLWJGLEnabled ?? true
+                    let lwjglEnabled = model.openglStatus?.globalLWJGLEnabled ?? false
 
                     Toggle(
                         "Enable OpenGL 4.6 Zink Runtime (/Library/Vulkan/gl)",
@@ -259,7 +259,7 @@ struct VulkanRoutingView: View {
                     .disabled(model.isBusy)
 
                     Toggle(
-                        "Global LWJGL 3 Auto-Routing (JAVA_TOOL_OPTIONS, Default ON)",
+                        "Global LWJGL 3 Auto-Routing (JAVA_TOOL_OPTIONS, Opt-In)",
                         isOn: Binding(
                             get: { lwjglEnabled },
                             set: { model.setOpenGLGlobalLWJGLEnabled($0) }

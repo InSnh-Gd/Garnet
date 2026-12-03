@@ -1306,7 +1306,7 @@ extension VulkanRoutingManager {
     }
 
     /// Merges a `dll=mode` override into a semicolon-separated `WINEDLLOVERRIDES` string while preserving all unrelated entries.
-    public static func mergeWineDllOverrides(_ existing: String?, entry: String = "opengl32=n") -> String {
+    public static func mergeWineDllOverrides(_ existing: String?, entry: String = "opengl32=n,b") -> String {
         let entryKey = entry.split(separator: "=", maxSplits: 1).first.map { String($0).lowercased() } ?? entry.lowercased()
         let rawItems = (existing ?? "")
             .split(separator: ";")
@@ -1467,7 +1467,7 @@ extension VulkanRoutingManager {
             )
             let data = try JSONEncoder().encode(state)
             try data.write(to: stateURL, options: .atomic)
-            let glNote = finalOpenGL46 ? " + OpenGL 4.6 WGL Zink (opengl32=n)" : ""
+            let glNote = finalOpenGL46 ? " + OpenGL 4.6 WGL Zink (opengl32=n,b)" : ""
             return BottleActionResult(
                 bottleName: bottle.name,
                 bottlePath: bottle.bottlePath,
@@ -1506,7 +1506,7 @@ extension VulkanRoutingManager {
 
             if finalOpenGL46 {
                 let existingOverrides = readCxBottleEnvValue(originalConf, key: "WINEDLLOVERRIDES")
-                envToSet["WINEDLLOVERRIDES"] = mergeWineDllOverrides(existingOverrides, entry: "opengl32=n")
+                envToSet["WINEDLLOVERRIDES"] = mergeWineDllOverrides(existingOverrides, entry: "opengl32=n,b")
             }
 
             if strategy == .t2CxBottleDyld {
@@ -1538,7 +1538,7 @@ extension VulkanRoutingManager {
             let data = try JSONEncoder().encode(state)
             try data.write(to: stateURL, options: .atomic)
 
-            let glNote = finalOpenGL46 ? " + OpenGL 4.6 WGL Zink (opengl32=n)" : ""
+            let glNote = finalOpenGL46 ? " + OpenGL 4.6 WGL Zink (opengl32=n,b)" : ""
             let msg: String
             if strategy == .t2CxBottleDyld {
                 msg = "Enabled T2 (cxbottle.conf DYLD_LIBRARY_PATH=\(GarnetPaths.vulkanMvkBridgeDir), stripped CX_GRAPHICS_BACKEND)\(glNote) for \(bottle.name)."
@@ -1734,7 +1734,7 @@ extension VulkanRoutingManager {
             "GARNET_WSI_PRESENT_MODE": cfg.wsiPresentMode.rawValue
         ]
         if bottle.opengl46Enabled {
-            launchEnv["WINEDLLOVERRIDES"] = mergeWineDllOverrides(launchEnv["WINEDLLOVERRIDES"], entry: "opengl32=n")
+            launchEnv["WINEDLLOVERRIDES"] = mergeWineDllOverrides(launchEnv["WINEDLLOVERRIDES"], entry: "opengl32=n,b")
         }
 
         switch strategy {
