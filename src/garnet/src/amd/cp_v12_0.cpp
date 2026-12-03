@@ -49,31 +49,165 @@ kern_return_t cp_alloc_gart_buf(DeviceContext &dev, GMCContext &gmc, uint64_t si
     return kIOReturnSuccess;
 }
 
-void cp_program_rs64_bases(const DeviceContext &dev, const CPContext &cp) {
-    if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) return;
-    auto wr64 = [&](CPRegs::Register lo, CPRegs::Register hi, uint64_t addr) {
-        if (addr == 0u) return;
-        WREG32(dev, cp_reg(dev, lo), static_cast<uint32_t>(addr & 0xFFFFFFFFull));
-        WREG32(dev, cp_reg(dev, hi), static_cast<uint32_t>(addr >> 32));
-    };
+bool cp_poll_bits(const DeviceContext &dev, uint32_t reg, uint32_t mask, uint32_t want,
+                  uint32_t timeoutUs) {
+    uint32_t elapsed = 0;
+    while (true) {
+        const uint32_t v = RREG32(dev, reg);
+        if (v == UINT32_MAX) return false;
+        if ((v & mask) == want) return true;
+        if (elapsed >= timeoutUs) return false;
+        if (elapsed < 1000u) { IODelay(10); elapsed += 10u; }
+        else                 { IOSleep(1);  elapsed += 1000u; }
+    }
+}
 
-    if (cp.tmr_pfp_ic != 0u || cp.tmr_me_ic != 0u) {
-        grbm_select(dev, 0u, 0u, 0u, 0u);
-        wr64(CPRegs::CP_PFP_IC_BASE_LO, CPRegs::CP_PFP_IC_BASE_HI, cp.tmr_pfp_ic);
-        wr64(CPRegs::CP_PFP_DC_BASE_LO, CPRegs::CP_PFP_DC_BASE_HI, cp.tmr_pfp_dc);
-        wr64(CPRegs::CP_ME_IC_BASE_LO,  CPRegs::CP_ME_IC_BASE_HI,  cp.tmr_me_ic);
-        wr64(CPRegs::CP_ME_DC_BASE_LO,  CPRegs::CP_ME_DC_BASE_HI,  cp.tmr_me_dc);
+bool cp_base_is_zero(const DeviceContext &dev, uint32_t loReg, uint32_t hiReg) {
+    return RREG32(dev, loReg) == 0u && RREG32(dev, hiReg) == 0u;
+}
+
+bool cp_program_ic_base(const DeviceContext &dev, const char *engine,
+                        uint32_t loReg, uint32_t hiReg, uint32_t cntlReg,
+                        uint32_t opReg, uint64_t addr) {
+    if (!cp_base_is_zero(dev, loReg, hiReg)) return true;
+    if (addr == 0ull) {
+        CP_LOG("rs64_caches: %s IC base is 0 and no TMR address supplied", engine);
+        return false;
+    }
+    WREG32(dev, loReg, static_cast<uint32_t>(addr & 0xFFFFFFFFull));
+    WREG32(dev, hiReg, static_cast<uint32_t>(addr >> 32));
+
+    uint32_t cntl = RREG32(dev, cntlReg);
+    cntl = REG_SET_FIELD(cntl, CP_PFP_IC_BASE_CNTL, VMID, 0);
+    cntl = REG_SET_FIELD(cntl, CP_PFP_IC_BASE_CNTL, CACHE_POLICY, 0);
+    cntl = REG_SET_FIELD(cntl, CP_PFP_IC_BASE_CNTL, EXE_DISABLE, 0);
+    WREG32(dev, cntlReg, cntl);
+
+    if (!cp_poll_bits(dev, opReg,
+                      CP_PFP_IC_OP_CNTL__INVALIDATE_CACHE_COMPLETE_MASK,
+                      CP_PFP_IC_OP_CNTL__INVALIDATE_CACHE_COMPLETE_MASK, 50000u)) {
+        CP_LOG("rs64_caches: %s IC invalidate timed out", engine);
+        return false;
     }
 
-    if (cp.tmr_mec_ic != 0u) {
-        for (uint32_t pipe = 0; pipe < 2u; ++pipe) {
+    uint32_t op = RREG32(dev, opReg);
+    op = REG_SET_FIELD(op, CP_PFP_IC_OP_CNTL, PRIME_ICACHE, 1);
+    WREG32(dev, opReg, op);
+    if (!cp_poll_bits(dev, opReg,
+                      CP_PFP_IC_OP_CNTL__ICACHE_PRIMED_MASK,
+                      CP_PFP_IC_OP_CNTL__ICACHE_PRIMED_MASK, 50000u)) {
+        CP_LOG("rs64_caches: %s IC prime timed out", engine);
+        return false;
+    }
+    return true;
+}
+
+bool cp_program_gfx_dc_base(const DeviceContext &dev, const char *engine,
+                            uint32_t loReg, uint32_t hiReg, uint64_t addr) {
+    grbm_select(dev, 0u, 0u, 0u, 0u);
+    if (!cp_base_is_zero(dev, loReg, hiReg) || addr == 0ull) return true;
+
+    for (uint32_t pipe = 0; pipe < 2u; ++pipe) {
+        grbm_select(dev, 0u, pipe, 0u, 0u);
+        WREG32(dev, loReg, static_cast<uint32_t>(addr & 0xFFFFFFFFull));
+        WREG32(dev, hiReg, static_cast<uint32_t>(addr >> 32));
+    }
+    grbm_select(dev, 0u, 0u, 0u, 0u);
+
+    const uint32_t cntlReg = cp_reg(dev, CPRegs::CP_GFX_RS64_DC_BASE_CNTL);
+    uint32_t cntl = RREG32(dev, cntlReg);
+    cntl = REG_SET_FIELD(cntl, CP_GFX_RS64_DC_BASE_CNTL, VMID, 0);
+    cntl = REG_SET_FIELD(cntl, CP_GFX_RS64_DC_BASE_CNTL, CACHE_POLICY, 0);
+    WREG32(dev, cntlReg, cntl);
+
+    const uint32_t opReg = cp_reg(dev, CPRegs::CP_GFX_RS64_DC_OP_CNTL);
+    uint32_t op = RREG32(dev, opReg);
+    op = REG_SET_FIELD(op, CP_GFX_RS64_DC_OP_CNTL, INVALIDATE_DCACHE, 1);
+    WREG32(dev, opReg, op);
+    if (!cp_poll_bits(dev, opReg,
+                      CP_GFX_RS64_DC_OP_CNTL__INVALIDATE_DCACHE_COMPLETE_MASK,
+                      CP_GFX_RS64_DC_OP_CNTL__INVALIDATE_DCACHE_COMPLETE_MASK, 50000u)) {
+        CP_LOG("rs64_caches: %s DC invalidate timed out", engine);
+        return false;
+    }
+    return true;
+}
+
+kern_return_t cp_program_rs64_bases(const DeviceContext &dev, const CPContext &cp) {
+    if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) return kIOReturnNotReady;
+
+    bool ok = true;
+    ok &= cp_program_ic_base(dev, "PFP",
+                             cp_reg(dev, CPRegs::CP_PFP_IC_BASE_LO),
+                             cp_reg(dev, CPRegs::CP_PFP_IC_BASE_HI),
+                             cp_reg(dev, CPRegs::CP_PFP_IC_BASE_CNTL),
+                             cp_reg(dev, CPRegs::CP_PFP_IC_OP_CNTL),
+                             cp.tmr_pfp_ic);
+    ok &= cp_program_gfx_dc_base(dev, "PFP",
+                                 cp_reg(dev, CPRegs::CP_GFX_RS64_DC_BASE0_LO),
+                                 cp_reg(dev, CPRegs::CP_GFX_RS64_DC_BASE0_HI),
+                                 cp.tmr_pfp_dc);
+    ok &= cp_program_ic_base(dev, "ME",
+                             cp_reg(dev, CPRegs::CP_ME_IC_BASE_LO),
+                             cp_reg(dev, CPRegs::CP_ME_IC_BASE_HI),
+                             cp_reg(dev, CPRegs::CP_ME_IC_BASE_CNTL),
+                             cp_reg(dev, CPRegs::CP_ME_IC_OP_CNTL),
+                             cp.tmr_me_ic);
+    ok &= cp_program_gfx_dc_base(dev, "ME",
+                                 cp_reg(dev, CPRegs::CP_GFX_RS64_DC_BASE1_LO),
+                                 cp_reg(dev, CPRegs::CP_GFX_RS64_DC_BASE1_HI),
+                                 cp.tmr_me_dc);
+
+    grbm_select(dev, 1u, 0u, 0u, 0u);
+    const bool cpcZero = cp_base_is_zero(dev,
+                                         cp_reg(dev, CPRegs::CP_CPC_IC_BASE_LO),
+                                         cp_reg(dev, CPRegs::CP_CPC_IC_BASE_HI));
+    grbm_select(dev, 0u, 0u, 0u, 0u);
+
+    if (cpcZero && cp.tmr_mec_ic != 0ull) {
+        const uint32_t icCntlReg = cp_reg(dev, CPRegs::CP_CPC_IC_BASE_CNTL);
+        uint32_t icCntl = RREG32(dev, icCntlReg);
+        icCntl = REG_SET_FIELD(icCntl, CP_CPC_IC_BASE_CNTL, VMID, 0);
+        icCntl = REG_SET_FIELD(icCntl, CP_CPC_IC_BASE_CNTL, EXE_DISABLE, 0);
+        icCntl = REG_SET_FIELD(icCntl, CP_CPC_IC_BASE_CNTL, CACHE_POLICY, 0);
+        WREG32(dev, icCntlReg, icCntl);
+
+        const uint32_t dcCntlReg = cp_reg(dev, CPRegs::CP_MEC_DC_BASE_CNTL);
+        uint32_t dcCntl = RREG32(dev, dcCntlReg);
+        dcCntl = REG_SET_FIELD(dcCntl, CP_MEC_DC_BASE_CNTL, VMID, 0);
+        dcCntl = REG_SET_FIELD(dcCntl, CP_MEC_DC_BASE_CNTL, CACHE_POLICY, 0);
+        WREG32(dev, dcCntlReg, dcCntl);
+
+        const uint64_t stack[4] = { cp.tmr_mec_dc0, cp.tmr_mec_dc1, 0ull, 0ull };
+        for (uint32_t pipe = 0; pipe < 4u; ++pipe) {
             grbm_select(dev, 1u, pipe, 0u, 0u);
-            wr64(CPRegs::CP_MEC_RS64_IC_BASE_LO, CPRegs::CP_MEC_RS64_IC_BASE_HI, cp.tmr_mec_ic);
-            const uint64_t dc = (pipe == 0u) ? cp.tmr_mec_dc0 : cp.tmr_mec_dc1;
-            wr64(CPRegs::CP_MEC_RS64_DC_BASE_LO, CPRegs::CP_MEC_RS64_DC_BASE_HI, dc);
+            if (stack[pipe] != 0ull) {
+                WREG32(dev, cp_reg(dev, CPRegs::CP_MEC_MDBASE_LO), static_cast<uint32_t>(stack[pipe] & 0xFFFFFFFFull));
+                WREG32(dev, cp_reg(dev, CPRegs::CP_MEC_MDBASE_HI), static_cast<uint32_t>(stack[pipe] >> 32));
+            }
+            WREG32(dev, cp_reg(dev, CPRegs::CP_CPC_IC_BASE_LO), static_cast<uint32_t>(cp.tmr_mec_ic & 0xFFFFFFFFull));
+            WREG32(dev, cp_reg(dev, CPRegs::CP_CPC_IC_BASE_HI), static_cast<uint32_t>(cp.tmr_mec_ic >> 32));
         }
         grbm_select(dev, 0u, 0u, 0u, 0u);
+
+        const uint32_t dcOpReg = cp_reg(dev, CPRegs::CP_MEC_DC_OP_CNTL);
+        uint32_t dcOp = RREG32(dev, dcOpReg);
+        dcOp = REG_SET_FIELD(dcOp, CP_MEC_DC_OP_CNTL, INVALIDATE_DCACHE, 1);
+        WREG32(dev, dcOpReg, dcOp);
+        ok &= cp_poll_bits(dev, dcOpReg,
+                           CP_MEC_DC_OP_CNTL__INVALIDATE_DCACHE_COMPLETE_MASK,
+                           CP_MEC_DC_OP_CNTL__INVALIDATE_DCACHE_COMPLETE_MASK, 50000u);
+
+        const uint32_t icOpReg = cp_reg(dev, CPRegs::CP_CPC_IC_OP_CNTL);
+        uint32_t icOp = RREG32(dev, icOpReg);
+        icOp = REG_SET_FIELD(icOp, CP_CPC_IC_OP_CNTL, INVALIDATE_CACHE, 1);
+        WREG32(dev, icOpReg, icOp);
+        ok &= cp_poll_bits(dev, icOpReg,
+                           CP_CPC_IC_OP_CNTL__INVALIDATE_CACHE_COMPLETE_MASK,
+                           CP_CPC_IC_OP_CNTL__INVALIDATE_CACHE_COMPLETE_MASK, 50000u);
     }
+
+    return ok ? kIOReturnSuccess : kIOReturnIOError;
 }
 
 void cp_configure_rs64_pcs(const DeviceContext &dev, const CPContext &cp) {
@@ -262,17 +396,21 @@ kern_return_t cp_submit_ib(const DeviceContext &dev, CPContext &cp,
         return kIOReturnBadArgument;
     }
 
-    const uint32_t ibPkt[4] = {
+    const uint32_t ibPkt[7] = {
+        cp_p3(kP3_CONTEXT_CONTROL, 1u),
+        0x80000000u,
+        0u,
         pm4_header(kPM4OpIndirectBuffer, 2u),
         static_cast<uint32_t>(gpu_va & 0xFFFFFFFCull),
         static_cast<uint32_t>(gpu_va >> 32),
         (len_dw & 0xFFFFFu) | ((vmid & 0xFu) << 24),
     };
-    if (cp_ring_write(cp, ibPkt, 4u) != 4u) return kIOReturnNoSpace;
+    if (cp_ring_write(cp, ibPkt, 7u) != 7u) return kIOReturnNoSpace;
 
     const uint32_t fence = cp_emit_eop_fence(cp);
     if (fence == 0u) return kIOReturnNoSpace;
 
+    amdgpu_hdp_flush(dev);
     const kern_return_t r = cp_kick_doorbell(dev, cp);
     if (r != kIOReturnSuccess) return r;
     if (outFence) *outFence = fence;
@@ -418,14 +556,27 @@ void cp_set_eop_interrupt(const DeviceContext &dev, bool enable) {
     if (!dev.ip.isResolved(IPBlock::GC)) return;
     const uint32_t reg = cp_reg(dev, CPRegs::CP_INT_CNTL_RING0);
     uint32_t v = RREG32(dev, reg);
-    constexpr uint32_t kTimeStampIntEnable = 1u << 26;
-    if (enable) v |= kTimeStampIntEnable;
-    else        v &= ~kTimeStampIntEnable;
+    constexpr uint32_t kRing0Bits =
+        CP_INT_CNTL_RING0__TIME_STAMP_INT_ENABLE_MASK |
+        CP_INT_CNTL_RING0__GENERIC0_INT_ENABLE_MASK |
+        CP_INT_CNTL_RING0__OPCODE_ERROR_INT_ENABLE_MASK |
+        CP_INT_CNTL_RING0__PRIV_REG_INT_ENABLE_MASK |
+        CP_INT_CNTL_RING0__PRIV_INSTR_INT_ENABLE_MASK;
+    if (enable) v |= kRing0Bits;
+    else        v &= ~kRing0Bits;
     WREG32(dev, reg, v);
+
+    const uint32_t mecReg = cp_reg(dev, CPRegs::CP_ME1_PIPE0_INT_CNTL);
+    uint32_t mv = RREG32(dev, mecReg);
+    constexpr uint32_t kMecBits =
+        CP_ME1_PIPE0_INT_CNTL__TIME_STAMP_INT_ENABLE_MASK |
+        CP_ME1_PIPE0_INT_CNTL__GENERIC0_INT_ENABLE_MASK;
+    if (enable) mv |= kMecBits;
+    else        mv &= ~kMecBits;
+    WREG32(dev, mecReg, mv);
 }
 
 kern_return_t cp_gfx_mqd_init(const DeviceContext &dev, CPContext &cp) {
-    (void)dev;
     if (!cp.inited || !cp.mqd_cpu || cp.mqd_bus == 0u || cp.ring_bus == 0u) return kIOReturnNotReady;
 
     const uint32_t log2Dw = order_base_2_u32(cp.ring_size_dwords);
@@ -443,10 +594,12 @@ kern_return_t cp_gfx_mqd_init(const DeviceContext &dev, CPContext &cp) {
     w[GfxMqdOff::cp_gfx_hqd_rptr_addr_hi] = static_cast<uint32_t>((cp.rptr_gpu_addr >> 32) & 0xFFFFu);
     w[GfxMqdOff::cp_rb_wptr_poll_addr_lo] = static_cast<uint32_t>(cp.wptr_gpu_addr & 0xFFFFFFFCull);
     w[GfxMqdOff::cp_rb_wptr_poll_addr_hi] = static_cast<uint32_t>((cp.wptr_gpu_addr >> 32) & 0xFFFFu);
-    w[GfxMqdOff::cp_gfx_hqd_cntl]         = 0x00F00000u | bufsz | ((bufsz > 2u ? bufsz - 2u : 0u) << 8);
+    // Include KMD_QUEUE (bit 29) for kernel GFX ring MQD per GFX12 MES spec.
+    w[GfxMqdOff::cp_gfx_hqd_cntl]         = 0x20F00000u | bufsz | ((bufsz > 2u ? bufsz - 2u : 0u) << 8);
     w[GfxMqdOff::cp_rb_doorbell_control]  = 0x40000000u | (cp.doorbell_index << 2);
     w[GfxMqdOff::cp_gfx_hqd_active]       = 1u;
     sysmem_wmb();
+    amdgpu_hdp_flush(dev);
     return kIOReturnSuccess;
 }
 
@@ -523,7 +676,8 @@ kern_return_t cp_init_full(DeviceContext &dev, GMCContext &gmc, CPContext &cp, b
     r = cp_compute_enable(dev, false);
     if (r != kIOReturnSuccess) return r;
 
-    cp_program_rs64_bases(dev, cp);
+    r = cp_program_rs64_bases(dev, cp);
+    if (r != kIOReturnSuccess) return r;
     cp_configure_rs64_pcs(dev, cp);
 
     const uint32_t mecFirst = dev.doorbell.index.mec_ring0 ? dev.doorbell.index.mec_ring0 : 0x10u;

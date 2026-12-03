@@ -26,7 +26,8 @@ static inline constexpr uint32_t pm4_header(uint32_t op, uint32_t countMinus1) {
 }
 
 static inline constexpr uint32_t pm4_nop() {
-    return pm4_header(kPM4OpNop, 0u);
+    // Single-dword Type-3 NOP (count = 0x3FFF encodes a 1-dword pad).
+    return pm4_header(kPM4OpNop, 0x3FFFu);
 }
 
 static inline uint32_t pm4_gfx_ib(uint32_t (&packet)[4], uint64_t address,
@@ -49,9 +50,10 @@ constexpr uint32_t kPM4WriteDataEngineME     = 0u;
 static inline constexpr uint32_t pm4_write_data_control(uint32_t engineSel,
                                                         uint32_t dstSel,
                                                         bool wrConfirm) {
-    return ((engineSel & 0xFu) << 24) |
-           ((dstSel & 0x7u) << 20) |
-           (wrConfirm ? (1u << 16) : 0u);
+    // GFX12 WRITE_DATA control word: DST_SEL[11:8], WR_CONFIRM[20], ENGINE_SEL[31:30].
+    return ((engineSel & 0x3u) << 30) |
+           ((dstSel    & 0xFu) << 8)  |
+           (wrConfirm ? (1u << 20) : 0u);
 }
 
 constexpr uint32_t kPM4RMEventCacheFlushAndInvTS = 0x14u;
@@ -80,7 +82,7 @@ static inline constexpr uint32_t pm4_release_mem_dw2(uint32_t dataSel, uint32_t 
 static inline uint32_t pm4_build_fence(uint32_t (&packet)[10], uint64_t address,
                                        uint64_t value, bool write64, bool interrupt) {
     packet[0] = pm4_nop();
-    packet[1] = 0u;
+    packet[1] = pm4_nop();
     packet[2] = pm4_header(kPM4OpReleaseMem, 6u);
     packet[3] = pm4_release_mem_dw1();
     packet[4] = pm4_release_mem_dw2(

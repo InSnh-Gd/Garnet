@@ -47,7 +47,8 @@ constexpr Register CP_RB_WPTR_POLL_ADDR_LO         = {0x1E8B, 0};
 constexpr Register CP_RB_WPTR_POLL_ADDR_HI         = {0x1E8C, 0};
 constexpr Register CP_RB_DOORBELL_CONTROL          = {0x1E8D, 0};
 constexpr Register CP_RB_ACTIVE                    = {0x1F40, 0};
-constexpr Register CP_INT_CNTL_RING0               = {0x1E6A, 0};
+constexpr Register CP_INT_CNTL_RING0               = {0x1E0A, 0};
+constexpr Register CP_ME1_PIPE0_INT_CNTL           = {0x1E25, 0};
 
 constexpr Register CP_ME_CNTL                      = {0x0803, 1};
 constexpr Register CP_MEC_RS64_CNTL                = {0x2904, 1};
@@ -61,18 +62,29 @@ constexpr Register CP_ME_PRGRM_CNTR_START_HI       = {0x1E79, 0};
 constexpr Register CP_MEC_RS64_PRGRM_CNTR_START    = {0x2900, 1};
 constexpr Register CP_MEC_RS64_PRGRM_CNTR_START_HI = {0x2938, 1};
 
-constexpr Register CP_PFP_IC_BASE_LO               = {0x5800, 1};
-constexpr Register CP_PFP_IC_BASE_HI               = {0x5801, 1};
-constexpr Register CP_PFP_DC_BASE_LO               = {0x5804, 1};
-constexpr Register CP_PFP_DC_BASE_HI               = {0x5805, 1};
-constexpr Register CP_ME_IC_BASE_LO                = {0x5808, 1};
-constexpr Register CP_ME_IC_BASE_HI                = {0x5809, 1};
-constexpr Register CP_ME_DC_BASE_LO                = {0x580C, 1};
-constexpr Register CP_ME_DC_BASE_HI                = {0x580D, 1};
-constexpr Register CP_MEC_RS64_IC_BASE_LO          = {0x5840, 1};
-constexpr Register CP_MEC_RS64_IC_BASE_HI          = {0x5841, 1};
-constexpr Register CP_MEC_RS64_DC_BASE_LO          = {0x5844, 1};
-constexpr Register CP_MEC_RS64_DC_BASE_HI          = {0x5845, 1};
+// RS64 instruction/data cache base & control registers (all GC BASE_IDX 1).
+constexpr Register CP_PFP_IC_BASE_LO               = {0x5840, 1};
+constexpr Register CP_PFP_IC_BASE_HI               = {0x5841, 1};
+constexpr Register CP_PFP_IC_BASE_CNTL             = {0x5842, 1};
+constexpr Register CP_PFP_IC_OP_CNTL               = {0x5843, 1};
+constexpr Register CP_ME_IC_BASE_LO                = {0x5844, 1};
+constexpr Register CP_ME_IC_BASE_HI                = {0x5845, 1};
+constexpr Register CP_ME_IC_BASE_CNTL              = {0x5846, 1};
+constexpr Register CP_ME_IC_OP_CNTL                = {0x5847, 1};
+constexpr Register CP_CPC_IC_BASE_LO               = {0x584C, 1};
+constexpr Register CP_CPC_IC_BASE_HI               = {0x584D, 1};
+constexpr Register CP_CPC_IC_BASE_CNTL             = {0x584E, 1};
+constexpr Register CP_CPC_IC_OP_CNTL               = {0x297A, 1};
+constexpr Register CP_GFX_RS64_DC_BASE0_LO         = {0x5863, 1};
+constexpr Register CP_GFX_RS64_DC_BASE1_LO         = {0x5864, 1};
+constexpr Register CP_GFX_RS64_DC_BASE0_HI         = {0x5865, 1};
+constexpr Register CP_GFX_RS64_DC_BASE1_HI         = {0x5866, 1};
+constexpr Register CP_GFX_RS64_DC_BASE_CNTL        = {0x2A08, 1};
+constexpr Register CP_GFX_RS64_DC_OP_CNTL          = {0x2A09, 1};
+constexpr Register CP_MEC_MDBASE_LO                = {0x5870, 1};
+constexpr Register CP_MEC_MDBASE_HI                = {0x5871, 1};
+constexpr Register CP_MEC_DC_BASE_CNTL             = {0x290B, 1};
+constexpr Register CP_MEC_DC_OP_CNTL               = {0x290C, 1};
 
 constexpr Register GCVM_L2_PROTECTION_FAULT_STATUS_LO32 = {0x15D0, 0};
 constexpr Register GCVM_L2_PROTECTION_FAULT_STATUS_HI32 = {0x15D1, 0};
@@ -139,6 +151,71 @@ constexpr Register CP_GFX_RS64_INSTR_PNTR1         = {0x2A45, 1};
 #define CP_RB_DOORBELL_CONTROL__DOORBELL_OFFSET_MASK   0x0FFFFFFCu
 #define CP_RB_DOORBELL_CONTROL__DOORBELL_EN__SHIFT     0x1e
 #define CP_RB_DOORBELL_CONTROL__DOORBELL_EN_MASK       0x40000000u
+#endif
+
+#ifndef CP_PFP_IC_BASE_CNTL__VMID__SHIFT
+#define CP_PFP_IC_BASE_CNTL__VMID__SHIFT                       0x0
+#define CP_PFP_IC_BASE_CNTL__VMID_MASK                         0x0000000Fu
+#define CP_PFP_IC_BASE_CNTL__EXE_DISABLE__SHIFT                0x17
+#define CP_PFP_IC_BASE_CNTL__EXE_DISABLE_MASK                  0x00800000u
+#define CP_PFP_IC_BASE_CNTL__CACHE_POLICY__SHIFT               0x18
+#define CP_PFP_IC_BASE_CNTL__CACHE_POLICY_MASK                 0x03000000u
+#define CP_PFP_IC_OP_CNTL__INVALIDATE_CACHE__SHIFT             0x0
+#define CP_PFP_IC_OP_CNTL__INVALIDATE_CACHE_MASK               0x00000001u
+#define CP_PFP_IC_OP_CNTL__INVALIDATE_CACHE_COMPLETE__SHIFT    0x1
+#define CP_PFP_IC_OP_CNTL__INVALIDATE_CACHE_COMPLETE_MASK      0x00000002u
+#define CP_PFP_IC_OP_CNTL__PRIME_ICACHE__SHIFT                 0x4
+#define CP_PFP_IC_OP_CNTL__PRIME_ICACHE_MASK                   0x00000010u
+#define CP_PFP_IC_OP_CNTL__ICACHE_PRIMED__SHIFT                0x5
+#define CP_PFP_IC_OP_CNTL__ICACHE_PRIMED_MASK                  0x00000020u
+#endif
+
+#ifndef CP_CPC_IC_BASE_CNTL__VMID__SHIFT
+#define CP_CPC_IC_BASE_CNTL__VMID__SHIFT                       0x0
+#define CP_CPC_IC_BASE_CNTL__VMID_MASK                         0x0000000Fu
+#define CP_CPC_IC_BASE_CNTL__EXE_DISABLE__SHIFT                0x17
+#define CP_CPC_IC_BASE_CNTL__EXE_DISABLE_MASK                  0x00800000u
+#define CP_CPC_IC_BASE_CNTL__CACHE_POLICY__SHIFT               0x18
+#define CP_CPC_IC_BASE_CNTL__CACHE_POLICY_MASK                 0x03000000u
+#define CP_CPC_IC_OP_CNTL__INVALIDATE_CACHE__SHIFT             0x0
+#define CP_CPC_IC_OP_CNTL__INVALIDATE_CACHE_MASK               0x00000001u
+#define CP_CPC_IC_OP_CNTL__INVALIDATE_CACHE_COMPLETE__SHIFT    0x1
+#define CP_CPC_IC_OP_CNTL__INVALIDATE_CACHE_COMPLETE_MASK      0x00000002u
+#endif
+
+#ifndef CP_GFX_RS64_DC_BASE_CNTL__VMID__SHIFT
+#define CP_GFX_RS64_DC_BASE_CNTL__VMID__SHIFT                  0x0
+#define CP_GFX_RS64_DC_BASE_CNTL__VMID_MASK                    0x0000000Fu
+#define CP_GFX_RS64_DC_BASE_CNTL__CACHE_POLICY__SHIFT          0x18
+#define CP_GFX_RS64_DC_BASE_CNTL__CACHE_POLICY_MASK            0x03000000u
+#define CP_GFX_RS64_DC_OP_CNTL__INVALIDATE_DCACHE__SHIFT          0x0
+#define CP_GFX_RS64_DC_OP_CNTL__INVALIDATE_DCACHE_MASK            0x00000001u
+#define CP_GFX_RS64_DC_OP_CNTL__INVALIDATE_DCACHE_COMPLETE__SHIFT 0x1
+#define CP_GFX_RS64_DC_OP_CNTL__INVALIDATE_DCACHE_COMPLETE_MASK   0x00000002u
+#endif
+
+#ifndef CP_MEC_DC_BASE_CNTL__VMID__SHIFT
+#define CP_MEC_DC_BASE_CNTL__VMID__SHIFT                       0x0
+#define CP_MEC_DC_BASE_CNTL__VMID_MASK                         0x0000000Fu
+#define CP_MEC_DC_BASE_CNTL__CACHE_POLICY__SHIFT               0x18
+#define CP_MEC_DC_BASE_CNTL__CACHE_POLICY_MASK                 0x03000000u
+#define CP_MEC_DC_OP_CNTL__INVALIDATE_DCACHE__SHIFT            0x0
+#define CP_MEC_DC_OP_CNTL__INVALIDATE_DCACHE_MASK              0x00000001u
+#define CP_MEC_DC_OP_CNTL__INVALIDATE_DCACHE_COMPLETE__SHIFT   0x1
+#define CP_MEC_DC_OP_CNTL__INVALIDATE_DCACHE_COMPLETE_MASK     0x00000002u
+#endif
+
+#ifndef CP_INT_CNTL_RING0__TIME_STAMP_INT_ENABLE_MASK
+#define CP_INT_CNTL_RING0__PRIV_INSTR_INT_ENABLE_MASK          0x00400000u
+#define CP_INT_CNTL_RING0__PRIV_REG_INT_ENABLE_MASK            0x00800000u
+#define CP_INT_CNTL_RING0__OPCODE_ERROR_INT_ENABLE_MASK        0x01000000u
+#define CP_INT_CNTL_RING0__TIME_STAMP_INT_ENABLE_MASK          0x04000000u
+#define CP_INT_CNTL_RING0__GENERIC0_INT_ENABLE_MASK            0x80000000u
+#endif
+
+#ifndef CP_ME1_PIPE0_INT_CNTL__TIME_STAMP_INT_ENABLE_MASK
+#define CP_ME1_PIPE0_INT_CNTL__TIME_STAMP_INT_ENABLE_MASK      0x04000000u
+#define CP_ME1_PIPE0_INT_CNTL__GENERIC0_INT_ENABLE_MASK        0x80000000u
 #endif
 
 constexpr uint32_t kCPRingDefaultBytes = 64u * 1024u; // 16384 dwords

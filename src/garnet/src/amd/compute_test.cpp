@@ -29,14 +29,98 @@ namespace {
 
 constexpr uint32_t kPM4OpDispatchDirect = 0x15u;
 constexpr uint32_t kPM4OpEventWrite     = 0x46u;
-constexpr uint32_t kPM4OpAcquireMem     = 0x58u;
 constexpr uint32_t kPM4OpSetShReg       = 0x76u;
-constexpr uint32_t kShRegBaseByte       = 0xB000u;
+constexpr uint32_t kPM4OpSetShRegIndex  = 0x9Bu;
 
-// GFX12 Wave32 COMPUTE_PGM_RSRC1: WGP_MODE (bit 29) | FWD_PROGRESS (bit 30) | FLOAT_MODE=0xF0.
-constexpr uint32_t kGfx12ComputePgmRsrc1 = 0x600F0000u;
-// USER_SGPR = 2 (s[0:1] = result buffer VA for direct ABI, kernarg VA for HSA ABI), TIDIG_COMP_CNT = 0.
-constexpr uint32_t kGfx12ComputePgmRsrc2 = (2u << 1);
+// GC[0] register dword offsets (gc_12_0_0_offset.h, BASE_IDX 0).
+constexpr uint32_t kRegComputeDispatchInitiator = 0x1BA0u;
+constexpr uint32_t kRegComputeNumThreadX        = 0x1BA7u;
+constexpr uint32_t kRegComputePgmLo             = 0x1BACu;
+constexpr uint32_t kRegComputePgmRsrc1          = 0x1BB2u;
+constexpr uint32_t kRegComputeResourceLimits    = 0x1BB5u;
+constexpr uint32_t kRegComputeStaticSe0         = 0x1BB6u;
+constexpr uint32_t kRegComputeTmpringSize       = 0x1BB8u;
+constexpr uint32_t kRegComputeStaticSe2         = 0x1BB9u;
+constexpr uint32_t kRegComputePgmRsrc3          = 0x1BC8u;
+constexpr uint32_t kRegComputeUserData0         = 0x1BE0u;
+
+// GFX12 Wave32 shader descriptors matching shaders/store_magic{.s,_hsa.s}.
+constexpr uint32_t kDirectPgmRsrc1 = 0x600F0000u;
+constexpr uint32_t kDirectPgmRsrc2 = 0x00000084u;
+constexpr uint32_t kDirectPgmRsrc3 = 0x00000000u;
+constexpr uint32_t kHsaPgmRsrc1    = 0xE00F0000u;
+constexpr uint32_t kHsaPgmRsrc2    = 0x00000384u;
+constexpr uint32_t kHsaPgmRsrc3    = 0x00000010u;
+
+uint32_t build_dispatch_ib(const DeviceContext &dev, uint32_t *out,
+                           uint32_t capacity, uint64_t codeVa,
+                           uint64_t userDataPtr, bool hsaAbi) {
+    if (!out || capacity < 48u || (codeVa & 255ull) != 0ull || (userDataPtr & 3ull) != 0ull) {
+        return 0u;
+    }
+    if (!dev.ip.isResolved(IPBlock::GC, 0)) return 0u;
+    const uint32_t firstAbs = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 0, kRegComputeDispatchInitiator);
+    if (firstAbs < kGfx12ShRegBase) return 0u;
+
+    auto shIdx = [&](uint32_t gcOff) -> uint32_t {
+        return SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 0, gcOff) - kGfx12ShRegBase;
+    };
+
+    uint32_t n = 0;
+    auto sh1 = [&](uint32_t gcOff, uint32_t v0) {
+        out[n++] = pm4_header(kPM4OpSetShReg, 1u) | 2u;
+        out[n++] = shIdx(gcOff);
+        out[n++] = v0;
+    };
+    auto sh2 = [&](uint32_t gcOff, uint32_t v0, uint32_t v1) {
+        out[n++] = pm4_header(kPM4OpSetShReg, 2u) | 2u;
+        out[n++] = shIdx(gcOff);
+        out[n++] = v0;
+        out[n++] = v1;
+    };
+    auto sh3 = [&](uint32_t gcOff, uint32_t v0, uint32_t v1, uint32_t v2) {
+        out[n++] = pm4_header(kPM4OpSetShReg, 3u) | 2u;
+        out[n++] = shIdx(gcOff);
+        out[n++] = v0;
+        out[n++] = v1;
+        out[n++] = v2;
+    };
+    auto shIdx3_2 = [&](uint32_t gcOff, uint32_t v0, uint32_t v1) {
+        out[n++] = pm4_header(kPM4OpSetShRegIndex, 2u) | 2u;
+        out[n++] = shIdx(gcOff) | (3u << 28);
+        out[n++] = v0;
+        out[n++] = v1;
+    };
+
+    sh2(kRegComputePgmLo,
+        static_cast<uint32_t>(codeVa >> 8),
+        static_cast<uint32_t>((codeVa >> 40) & 0xFFu));
+    sh2(kRegComputePgmRsrc1,
+        hsaAbi ? kHsaPgmRsrc1 : kDirectPgmRsrc1,
+        hsaAbi ? kHsaPgmRsrc2 : kDirectPgmRsrc2);
+    sh1(kRegComputeResourceLimits, 0u);
+    shIdx3_2(kRegComputeStaticSe0, 0xFFFFFFFFu, 0xFFFFFFFFu);
+    sh1(kRegComputeTmpringSize, 0u);
+    shIdx3_2(kRegComputeStaticSe2, 0xFFFFFFFFu, 0xFFFFFFFFu);
+    sh1(kRegComputePgmRsrc3, hsaAbi ? kHsaPgmRsrc3 : kDirectPgmRsrc3);
+    sh3(kRegComputeNumThreadX, kComputeThreadsX, 1u, 1u);
+    sh2(kRegComputeUserData0,
+        static_cast<uint32_t>(userDataPtr & 0xFFFFFFFFull),
+        static_cast<uint32_t>(userDataPtr >> 32));
+
+    // DISPATCH_DIRECT (1x1x1 threadgroup, Wave32 | FORCE_START_AT_000 | ORDER_MODE | EN).
+    out[n++] = pm4_header(kPM4OpDispatchDirect, 3u) | 2u;
+    out[n++] = 1u;
+    out[n++] = 1u;
+    out[n++] = 1u;
+    out[n++] = 0x8045u;
+
+    // CS_PARTIAL_FLUSH (EVENT_TYPE=7, EVENT_INDEX=4).
+    out[n++] = pm4_header(kPM4OpEventWrite, 0u);
+    out[n++] = 0x407u;
+
+    return n;
+}
 
 } // namespace
 
@@ -48,68 +132,7 @@ const uint8_t *compute_store_magic_code(uint32_t *outBytes) {
 uint32_t compute_build_va_dispatch_ib(const DeviceContext &dev, uint32_t *out,
                                       uint32_t capacity, uint64_t codeVa,
                                       uint64_t userDataPtr) {
-    (void)dev;
-    if (!out || capacity < 56u || (codeVa & 255ull) != 0ull || (userDataPtr & 3ull) != 0ull) {
-        return 0u;
-    }
-
-    uint32_t n = 0;
-    auto sh1 = [&](uint32_t byteReg, uint32_t v0) {
-        out[n++] = pm4_header(kPM4OpSetShReg, 1u) | 2u; // shader type = compute
-        out[n++] = (byteReg - kShRegBaseByte) / 4u;
-        out[n++] = v0;
-    };
-    auto sh2 = [&](uint32_t byteReg, uint32_t v0, uint32_t v1) {
-        out[n++] = pm4_header(kPM4OpSetShReg, 2u) | 2u;
-        out[n++] = (byteReg - kShRegBaseByte) / 4u;
-        out[n++] = v0;
-        out[n++] = v1;
-    };
-    auto sh3 = [&](uint32_t byteReg, uint32_t v0, uint32_t v1, uint32_t v2) {
-        out[n++] = pm4_header(kPM4OpSetShReg, 3u) | 2u;
-        out[n++] = (byteReg - kShRegBaseByte) / 4u;
-        out[n++] = v0;
-        out[n++] = v1;
-        out[n++] = v2;
-    };
-
-    // Program address (shifted >> 8 per GFX12 COMPUTE_PGM_LO/HI).
-    sh2(0xB830u, static_cast<uint32_t>(codeVa >> 8), static_cast<uint32_t>(codeVa >> 40));
-    // Resource descriptors: WGP_MODE | FWD_PROGRESS | FLOAT_MODE=0xF0; USER_SGPR=2, TIDIG_COMP_CNT=0.
-    sh2(0xB848u, kGfx12ComputePgmRsrc1, kGfx12ComputePgmRsrc2);
-    sh1(0xB8A0u, 0u);
-    // Start and thread group dimensions (32x1x1).
-    sh3(0xB810u, 0u, 0u, 0u);
-    sh3(0xB81Cu, kComputeThreadsX, 1u, 1u);
-    // Resource limits and active SE masks.
-    sh3(0xB854u, (1u << 24), 0xFFFFFFFFu, 0xFFFFFFFFu);
-    sh2(0xB864u, 0xFFFFFFFFu, 0xFFFFFFFFu);
-    // User SGPRs: s[0:1] = resultVa (direct) or kernargVa (HSA ABI).
-    sh2(0xB900u,
-        static_cast<uint32_t>(userDataPtr & 0xFFFFFFFFull),
-        static_cast<uint32_t>(userDataPtr >> 32));
-
-    // DISPATCH_DIRECT (1x1x1 threadgroup, wave32).
-    out[n++] = pm4_header(kPM4OpDispatchDirect, 3u) | 2u;
-    out[n++] = 1u;
-    out[n++] = 1u;
-    out[n++] = 1u;
-    out[n++] = 0x8045u;
-
-    // CS_PARTIAL_FLUSH + ACQUIRE_MEM (GL2 WB/INV + L1/I$ INV).
-    out[n++] = pm4_header(kPM4OpEventWrite, 0u);
-    out[n++] = 0x407u;
-
-    out[n++] = pm4_header(kPM4OpAcquireMem, 6u);
-    out[n++] = 0u;
-    out[n++] = 0xFFFFFFFFu;
-    out[n++] = 0x00FFFFFFu;
-    out[n++] = 0u;
-    out[n++] = 0u;
-    out[n++] = 10u;
-    out[n++] = 0xC3B1u;
-
-    return n;
+    return build_dispatch_ib(dev, out, capacity, codeVa, userDataPtr, false);
 }
 
 kern_return_t compute_dispatch_test(DeviceContext &dev, GMCContext &gmc,
@@ -154,7 +177,7 @@ kern_return_t compute_dispatch_test(DeviceContext &dev, GMCContext &gmc,
 
     const uint64_t userPtr = hsaAbi ? kernargVa : resVa;
     uint32_t ib[64] = {};
-    const uint32_t ibDw = compute_build_va_dispatch_ib(dev, ib, 64u, codeVa, userPtr);
+    const uint32_t ibDw = build_dispatch_ib(dev, ib, 64u, codeVa, userPtr, hsaAbi);
     if (ibDw == 0u) {
         gmc.vram_alloc.free(block);
         return kIOReturnBadArgument;
