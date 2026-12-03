@@ -141,7 +141,18 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
         rdna4dcn::autoSecondarySuspendForS3(this);
         rdna4dcn::dmubHandoffSuspend();
         (void)s3Machine.on_fb_power_off();
-        return performS3Suspend();
+        const IOReturn rc = performS3Suspend();
+        if (rc != kIOReturnSuccess) {
+            // Unwind display, secondary, DMUB, transition block, and RunPM inhibit so a
+            // refused suspend (e.g. low-RAM eviction OOM) never strands a black display.
+            (void)s3Machine.on_fb_power_on();
+            rdna4dcn::handoffDalDmub(this);
+            garnet_primary_fb_resume_system_transitions();
+            garnet_primary_fb_notify_wake(this);
+            rdna4dcn::autoSecondaryResumeFromS3(this);
+            amdgpu::runpm_set_s3_inhibit(runPm, false);
+        }
+        return rc;
     }
     if (messageType == kIOMessageSystemWillNotSleep) {
         if (s3Machine.state == garnet_s3::S3State::Suspending ||
@@ -248,13 +259,7 @@ IOReturn GarnetDriver::performS3Resume() {
         return kIOReturnSuccess;
     }
 
-    // Detect aborted S3 (live ticking PSP C2PMSG_81 across two reads 100 ms apart).
-    const uint32_t s1 = mmioRead32(rdna4::regs::kMp0C2pMsg81);
-    IOSleep(100);
-    const uint32_t s2 = mmioRead32(rdna4::regs::kMp0C2pMsg81);
-    const bool abortedS3 = garnets3::need_mode1_reset_on_resume(s1, s2);
-    (void)s3Machine.begin_wake(abortedS3);
-
+    // Restore and verify PCI MSE/BME/BAR0..5/ReBAR BEFORE touching any BAR5 MMIO register.
     garnets3::WakeVerifyResult vres = garnets3::WakeVerifyResult::Ok;
     if (!amdgpu::s3_restore_and_verify_pci(pciDevice, s3PciSnap, &vres)) {
         s3Machine.quarantine(garnet_s3::QuarantineReason::RebarRestoreFailed);
@@ -264,6 +269,13 @@ IOReturn GarnetDriver::performS3Resume() {
         IOLockUnlock(pmLock);
         return kIOReturnIOError;
     }
+
+    // Detect aborted S3 (live ticking PSP C2PMSG_81 across two reads 100 ms apart).
+    const uint32_t s1 = mmioRead32(rdna4::regs::kMp0C2pMsg81);
+    IOSleep(100);
+    const uint32_t s2 = mmioRead32(rdna4::regs::kMp0C2pMsg81);
+    const bool abortedS3 = garnets3::need_mode1_reset_on_resume(s1, s2);
+    (void)s3Machine.begin_wake(abortedS3);
     (void)s3Machine.mark_rebar_checked();
 
     configurePatWcIfRequested();

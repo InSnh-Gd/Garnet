@@ -101,12 +101,56 @@ void test_efi_ramtop_evaluation(Suite &s) {
     s.check(rdna4_rt_eval(&collide_map, &res) == RDNA4_RT_APERTURE, "high MMIO overlapping RAM band refused");
 }
 
+void test_high_ram_and_per_desc_bounds(Suite &s) {
+    // 1. 128 GiB system with a non-overlapping 64 GiB high-MMIO hole (Ryzen TOM2 / Mac Pro 7,1 style)
+    //    Low RAM: [0, 2 GiB), Bank 1: [4 GiB, 66 GiB), High MMIO: [66 GiB, 128 GiB), Bank 2: [128 GiB, 192 GiB)
+    EfiMapBuilder mb128;
+    mb128.add(RDNA4_RT_EFI_CONVENTIONAL, 0x00000000ull, (2ull << 30) / RDNA4_RT_PAGE);
+    mb128.add(RDNA4_RT_EFI_MMIO, 0xE0000000ull, (256ull << 20) / RDNA4_RT_PAGE);
+    mb128.add(RDNA4_RT_EFI_CONVENTIONAL, 0x100000000ull, (62ull << 30) / RDNA4_RT_PAGE);
+    mb128.add(RDNA4_RT_EFI_MMIO, 66ull << 30, (16ull << 30) / RDNA4_RT_PAGE);
+    mb128.add(RDNA4_RT_EFI_CONVENTIONAL, 128ull << 30, (64ull << 30) / RDNA4_RT_PAGE);
+
+    rdna4_rt_map map128{mb128.buf.data(), mb128.buf.size(), EfiMapBuilder::kDescSize, 128ull << 30, 0ull};
+    rdna4_rt_res res128{};
+    s.check(rdna4_rt_eval(&map128, &res128) == RDNA4_RT_OK, "128 GiB split-bank EFI map succeeds past 4 GiB remap");
+    s.check(res128.derived == (192ull << 30) && res128.value == (192ull << 30),
+            "128 GiB split-bank derived top reaches 192 GiB");
+    s.check(res128.ram_range_count == 3u, "128 GiB split-bank records 3 coalesced DRAM ranges");
+    s.check(rdna4_rt_range_in_ram(&res128, 128ull << 30, RDNA4_RT_PAGE) == 1,
+            "page inside upper 128 GiB DRAM bank accepted");
+    s.check(rdna4_rt_range_in_ram(&res128, 70ull << 30, RDNA4_RT_PAGE) == 0,
+            "page inside high MMIO hole between DRAM banks rejected");
+    s.check(rdna4_rt_range_in_ram(&res128, 192ull << 30, RDNA4_RT_PAGE) == 0,
+            "page at/above derived RAM top rejected");
+
+    // 2. 256 GiB contiguous-above-4G host succeeds cleanly
+    EfiMapBuilder mb256;
+    mb256.add(RDNA4_RT_EFI_CONVENTIONAL, 0x00000000ull, (2ull << 30) / RDNA4_RT_PAGE);
+    mb256.add(RDNA4_RT_EFI_CONVENTIONAL, 0x100000000ull, (254ull << 30) / RDNA4_RT_PAGE);
+    rdna4_rt_map map256{mb256.buf.data(), mb256.buf.size(), EfiMapBuilder::kDescSize, 256ull << 30, 0ull};
+    rdna4_rt_res res256{};
+    s.check(rdna4_rt_eval(&map256, &res256) == RDNA4_RT_OK && res256.value == (258ull << 30),
+            "256 GiB EFI map derives 258 GiB RAM top");
+
+    // 3. RAM above 44-bit GFX12 DMA ceiling (1ULL << 44) clamps value to ceiling
+    EfiMapBuilder mb44;
+    mb44.add(RDNA4_RT_EFI_CONVENTIONAL, RDNA4_RT_DMA_CEILING - (16ull << 30), (32ull << 30) / RDNA4_RT_PAGE);
+    rdna4_rt_map map44{mb44.buf.data(), mb44.buf.size(), EfiMapBuilder::kDescSize, 32ull << 30, 0ull};
+    rdna4_rt_res res44{};
+    s.check(rdna4_rt_eval(&map44, &res44) == RDNA4_RT_OK && res44.value == RDNA4_RT_DMA_CEILING,
+            "RAM descriptors above 1<<44 clamp to 44-bit GFX12 DMA ceiling");
+    s.check(rdna4_rt_range_in_ram(&res44, RDNA4_RT_DMA_CEILING, RDNA4_RT_PAGE) == 0,
+            "page at 44-bit DMA ceiling refused");
+}
+
 }  // namespace
 
 int main() {
     Suite s;
     test_map_addr_and_page_refuse(s);
     test_efi_ramtop_evaluation(s);
+    test_high_ram_and_per_desc_bounds(s);
     std::printf("gfx_ramtop_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

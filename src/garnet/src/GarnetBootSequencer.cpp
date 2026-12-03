@@ -18,9 +18,10 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOWorkLoop.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
-#include <kern/thread_call.h>
 #include <libkern/OSAtomic.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSDictionary.h>
@@ -33,12 +34,11 @@ namespace {
 
 static const char kAccelBundleId[] = "org.garnet.accel";
 constexpr uint32_t kPollSliceMs    = 25u;
-constexpr uint32_t kCancelWaitMs   = 1000u;
 
-struct CapCtx {
-    GarnetDriver *driver;   // retained for the cap context's lifetime
-    thread_call_t call;     // allocated via public thread_call_allocate
-    uint32_t      refs;     // 2 initially: owner (gSeq.cap) + scheduled callback
+struct CapTimer {
+    GarnetDriver       *driver;   // retained for the cap timer's lifetime
+    IOWorkLoop         *workLoop;
+    IOTimerEventSource *timer;
 };
 
 struct SeqState {
@@ -60,12 +60,13 @@ struct SeqState {
     uint32_t  accelOk;
     uint32_t  cancelReq;
     uint32_t  threadRunning;
-    CapCtx   *cap;
+    CapTimer *cap;
     int       wakeEvent;
     int       doneEvent;
 };
 
 SeqState gSeq {};
+CapTimer *gActiveCap { nullptr };
 
 uint64_t now_ns() {
     uint64_t t = 0, ns = 0;
@@ -91,34 +92,32 @@ void set_state_locked(garnetboot::State st, garnetboot::Reason r) {
     __atomic_store_n(&gSeq.stateAtomic, static_cast<uint32_t>(st), __ATOMIC_RELEASE);
 }
 
-void cap_ctx_drop(CapCtx *c) {
+// Synchronously cancel and drain the IOTimerEventSource cap timer on its serialized
+// IOWorkLoop (never freeing timer resources from inside the callback itself).
+void disarm_cap() {
+    if (!gSeq.lock) return;
+    IOLockLock(gSeq.lock);
+    CapTimer *c = gSeq.cap;
+    gSeq.cap = nullptr;
+    IOLockUnlock(gSeq.lock);
     if (!c) return;
-    if (__atomic_sub_fetch(&c->refs, 1u, __ATOMIC_ACQ_REL) != 0u) return;
-    if (c->call) {
-        (void)thread_call_free(c->call);
-        c->call = nullptr;
+    __atomic_store_n(&gActiveCap, static_cast<CapTimer *>(nullptr), __ATOMIC_RELEASE);
+    if (c->timer) {
+        c->timer->cancelTimeout();
+        c->timer->disable();
+        if (c->workLoop) c->workLoop->removeEventSource(c->timer);
+        c->timer->release();
+        c->timer = nullptr;
+    }
+    if (c->workLoop) {
+        c->workLoop->release();
+        c->workLoop = nullptr;
     }
     if (c->driver) {
         c->driver->release();
         c->driver = nullptr;
     }
-    IOFree(c, sizeof(CapCtx));
-}
-
-// Cancel the delayed cap callback without private thread_call_cancel_wait:
-// if thread_call_cancel returns TRUE the callback was dequeued before running, so we drop both refs;
-// if FALSE the callback is running or already finished, so we drop only the owner ref and let the last ref free.
-void disarm_cap() {
-    if (!gSeq.lock) return;
-    IOLockLock(gSeq.lock);
-    CapCtx *c = gSeq.cap;
-    gSeq.cap = nullptr;
-    IOLockUnlock(gSeq.lock);
-    if (!c) return;
-    if (thread_call_cancel(c->call)) {
-        cap_ctx_drop(c);   // callback will never run: drop callback's ref
-    }
-    cap_ctx_drop(c);       // drop owner's ref
+    IOFree(c, sizeof(CapTimer));
 }
 
 struct TimingsSnap {
@@ -184,15 +183,14 @@ void finish_hold(GarnetDriver *d, garnetboot::State finalState, garnetboot::Reas
     }
 }
 
-void cap_callback(thread_call_param_t param0, thread_call_param_t) {
-    CapCtx *c = static_cast<CapCtx *>(param0);
+void cap_timer_action(OSObject *, IOTimerEventSource *) {
+    CapTimer *c = __atomic_load_n(&gActiveCap, __ATOMIC_ACQUIRE);
     if (c && c->driver) {
         // Release only if still held; otherwise the boot thread or cancel already released.
         if (__atomic_load_n(&gSeq.holdHeld, __ATOMIC_ACQUIRE) != 0u) {
             finish_hold(c->driver, garnetboot::State::Failed, garnetboot::Reason::HoldTimeout);
         }
     }
-    cap_ctx_drop(c);
 }
 
 bool stopped_or_capped() {
@@ -455,17 +453,21 @@ void garnet_boot_hold(GarnetDriver *d) {
     d->setProperty("Garnet,BootReason", garnetboot::reason_token(garnetboot::Reason::None));
     d->adjustBusy(1);
 
-    CapCtx *c = static_cast<CapCtx *>(IOMalloc(sizeof(CapCtx)));
+    CapTimer *c = static_cast<CapTimer *>(IOMalloc(sizeof(CapTimer)));
     if (c) {
-        bzero(c, sizeof(CapCtx));
-        d->retain();
-        c->driver = d;
-        c->refs = 2u;   // 1 owner (gSeq.cap) + 1 scheduled callback
-        c->call = thread_call_allocate(&cap_callback, c);
-        if (!c->call) {
-            c->refs = 1u;
-            cap_ctx_drop(c);
+        bzero(c, sizeof(CapTimer));
+        c->workLoop = IOWorkLoop::workLoop();
+        if (c->workLoop) {
+            c->timer = IOTimerEventSource::timerEventSource(c->workLoop, &cap_timer_action);
+        }
+        if (!c->workLoop || !c->timer || c->workLoop->addEventSource(c->timer) != kIOReturnSuccess) {
+            if (c->timer) { c->timer->release(); c->timer = nullptr; }
+            if (c->workLoop) { c->workLoop->release(); c->workLoop = nullptr; }
+            IOFree(c, sizeof(CapTimer));
             c = nullptr;
+        } else {
+            d->retain();
+            c->driver = d;
         }
     }
     if (!c) {
@@ -478,9 +480,9 @@ void garnet_boot_hold(GarnetDriver *d) {
     gSeq.cap = c;
     IOLockUnlock(gSeq.lock);
 
-    uint64_t deadline = 0;
-    clock_interval_to_deadline(garnetboot::kHoldCapMs, kMillisecondScale, &deadline);
-    (void)thread_call_enter_delayed(c->call, deadline);
+    __atomic_store_n(&gActiveCap, c, __ATOMIC_RELEASE);
+    c->timer->enable();
+    (void)c->timer->setTimeoutMS(garnetboot::kHoldCapMs);
 }
 
 void garnet_boot_run(GarnetDriver *d) {
@@ -514,13 +516,8 @@ void garnet_boot_cancel(GarnetDriver *d) {
 
     IOLockLock(gSeq.lock);
     IOLockWakeup(gSeq.lock, &gSeq.wakeEvent, false);
-    if (gSeq.threadRunning != 0u) {
-        AbsoluteTime deadline = 0;
-        clock_interval_to_deadline(kCancelWaitMs, kMillisecondScale, &deadline);
-        while (gSeq.threadRunning != 0u) {
-            const int wr = IOLockSleepDeadline(gSeq.lock, &gSeq.doneEvent, deadline, THREAD_UNINT);
-            if (wr == THREAD_TIMED_OUT) break;
-        }
+    while (gSeq.threadRunning != 0u) {
+        (void)IOLockSleep(gSeq.lock, &gSeq.doneEvent, THREAD_UNINT);
     }
     IOLockUnlock(gSeq.lock);
 

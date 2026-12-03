@@ -40,8 +40,19 @@ void sysmem_free(SysMem &m) {
     m.size = 0;
 }
 
-kern_return_t gmc_bind_existing(DeviceContext &, GMCContext &, uint64_t busAddr,
-                                size_t, uint64_t *outGpuVa) {
+kern_return_t gmc_bind_existing(DeviceContext &dev, GMCContext &gmc, uint64_t busAddr,
+                                size_t size, uint64_t *outGpuVa) {
+    if (gmc.inited && gmc.gart_pt_bus != 0ull && gmc.gart_size != 0ull) {
+        const uint64_t off = gmc.gart_bump_offset;
+        const uint64_t aligned = (size + kAMDGPUGPUPageSize - 1ull) & ~(kAMDGPUGPUPageSize - 1ull);
+        if (off + aligned > gmc.gart_size) return kIOReturnNoSpace;
+        const uint64_t pteOff = gmc.gart_pt_vram_offset + (off / kAMDGPUGPUPageSize) * 8ull;
+        const uint64_t pte = (busAddr & ~0xFFFULL) | PTEFlags::SYSMEM_RW;
+        WBAR0_64_WC(dev, pteOff, pte);
+        gmc.gart_bump_offset += aligned;
+        if (outGpuVa) *outGpuVa = gmc.gart_start + off;
+        return kIOReturnSuccess;
+    }
     if (outGpuVa) *outGpuVa = busAddr;
     return kIOReturnSuccess;
 }
@@ -740,11 +751,82 @@ static void test_s3_quiesce_resume_and_hang_quarantine() {
     mgr.shutdown(rig.dev, rig.gmc);
 }
 
+static void test_fixed_gart_slot_reuse_and_dummy_unbind() {
+    TestRig rig;
+    rig.setup(12u, 0u, 1u, 2u);
+
+    // Enable inited GART table with dummy page in BAR0 so SdmaUserRingManager reserves a fixed
+    // 4 KiB GART slot once per SDMA slot, reuses it without leaking gart_bump_offset,
+    // overwrites the PTE with dummy_page_bus on free, and invokes flush_vmid0().
+    rig.gmc.inited = true;
+    rig.gmc.gart_start = 0x10000000ull;
+    rig.gmc.gart_size = 64u * kAMDGPUGPUPageSize;
+    rig.gmc.gart_bump_offset = 4u * kAMDGPUGPUPageSize;
+    rig.gmc.gart_pt_vram_offset = 0x180000ull; // inside 2 MiB bar0
+    rig.gmc.gart_pt_bus = rig.dev.vramMcBase + rig.gmc.gart_pt_vram_offset;
+    rig.gmc.dummy_page_bus = 0xDEADBEEF000ull;
+
+    static uint32_t gFlushCount = 0u;
+    gFlushCount = 0u;
+
+    SdmaUserRingManager mgr;
+    SdmaVramLockHooks hooks{};
+    hooks.flush_vmid0 = [](void *) { ++gFlushCount; };
+    mgr.setVramLockHooks(hooks);
+    check(mgr.init(rig.dev, rig.sdma) == kIOReturnSuccess, "fixed-GART slot manager init succeeds");
+
+    garnet_sdma_ring_alloc_in in{};
+    in.abi = RDNA4N_ABI_VERSION;
+    in.ring_size_bytes = 16384u;
+    in.preferred_slot = 0u;
+    in.flags = GARNET_SDMA_RING_F_KERNEL_ASYNC;
+
+    uint64_t bumpAfterFirst = 0ull;
+    uint64_t firstWbVa = 0ull;
+    auto readPte = [&](uint64_t va) -> uint64_t {
+        const uint64_t pteOff = rig.gmc.gart_pt_vram_offset +
+                                ((va - rig.gmc.gart_start) / kAMDGPUGPUPageSize) * 8ull;
+        uint64_t v = 0ull;
+        std::memcpy(&v, rig.bar0.data() + pteOff, sizeof(v));
+        return v;
+    };
+
+    for (uint32_t iter = 0u; iter < 5u; ++iter) {
+        garnet_sdma_ring_alloc_out out{};
+        check(mgr.allocUserRing(rig.dev, rig.gmc, 0x900ull + iter, 3u, in, &out) == kIOReturnSuccess,
+              "KERNEL_ASYNC ring alloc succeeds across reuse cycles");
+        if (iter == 0u) {
+            bumpAfterFirst = rig.gmc.gart_bump_offset;
+            firstWbVa = mgr.slotRuntime(0u).wb_bus;
+            check(bumpAfterFirst == 5u * kAMDGPUGPUPageSize,
+                  "first KERNEL_ASYNC alloc reserves one fixed 4 KiB GART slot");
+        } else {
+            check(rig.gmc.gart_bump_offset == bumpAfterFirst,
+                  "repeated alloc/free cycles do not leak gart_bump_offset");
+            check(mgr.slotRuntime(0u).wb_bus == firstWbVa,
+                  "slot 0 reuses its fixed GART VA across alloc/free cycles");
+        }
+        constexpr uint64_t kPteAddrMask = 0x0000FFFFFFFFF000ULL;
+        check((readPte(firstWbVa) & kPteAddrMask) == mgr.slotRuntime(0u).wb_mem.bus,
+              "active KERNEL_ASYNC slot programs live WB bus address in GART PTE");
+
+        const uint32_t flushesBeforeFree = gFlushCount;
+        check(mgr.freeUserRing(rig.dev, rig.gmc, 0x900ull + iter, 0u) == kIOReturnSuccess,
+              "KERNEL_ASYNC free succeeds");
+        check((readPte(firstWbVa) & kPteAddrMask) == rig.gmc.dummy_page_bus,
+              "freed KERNEL_ASYNC slot overwrites GART PTE with dummy_page_bus");
+        check(gFlushCount == flushesBeforeFree + 1u,
+              "freed KERNEL_ASYNC slot flushes VMID 0 TLB before freeing SysMem");
+    }
+    mgr.shutdown(rig.dev, rig.gmc);
+}
+
 int main() {
     test_multi_sku_slot_gating();
     test_privilege_vmid_session_and_bounds();
     test_cross_queue_poll_regmem_wraparound_and_cycles();
     test_s3_quiesce_resume_and_hang_quarantine();
+    test_fixed_gart_slot_reuse_and_dummy_unbind();
 
     std::printf("sdma_user_ring_test: %d/%d checks passed\n", gChecks - gFailures, gChecks);
     return gFailures ? 1 : 0;

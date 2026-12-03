@@ -80,6 +80,7 @@ struct SdmaVramLockHooks {
     void (*lock)(void *ctx) { nullptr };
     void (*unlock)(void *ctx) { nullptr };
     void (*on_change)(void *ctx) { nullptr };
+    void (*flush_vmid0)(void *ctx) { nullptr };
     void *ctx { nullptr };
 };
 
@@ -147,7 +148,8 @@ private:
                                    uint32_t ringBytes, uint64_t callerRingGpuVa,
                                    uint64_t callerWbGpuVa, SdmaSlotRuntime &rt,
                                    uint64_t *outRingGpuVa, uint64_t *outWbGpuVa);
-    void freeSlotBacking(GMCContext &gmc, SdmaSlotRuntime &rt, bool retainDma);
+    void freeSlotBacking(const DeviceContext &dev, GMCContext &gmc, uint32_t slotIdx,
+                         SdmaSlotRuntime &rt, bool retainDma);
     kern_return_t programSlotHw(const DeviceContext &dev, uint32_t slotIdx);
     uint64_t readSlotRptrDwords(uint32_t slotIdx) const;
     uint64_t readSlotFenceSeq(uint32_t slotIdx) const;
@@ -160,6 +162,7 @@ private:
     uint32_t             sdmaInstances_ { 0u };
     GarnetSdmaSlotPool   pool_ {};
     SdmaSlotRuntime      rt_[GARNET_SDMA_MAX_SLOTS] {};
+    uint64_t             gartSlotMc_[GARNET_SDMA_MAX_SLOTS] {};
 
     // Dekker quiesce handshake: set quiescing_ with SEQ_CST before spinning on inFlight_ == 0.
     volatile uint32_t    quiescing_ { 0u };

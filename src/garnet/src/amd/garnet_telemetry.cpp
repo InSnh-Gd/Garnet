@@ -12,8 +12,10 @@
 #include "native_s1c.h"
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
+#include <libkern/OSAtomic.h>
 
 namespace amdgpu {
 
@@ -24,11 +26,22 @@ SMUContext    *gTelemSmu          { nullptr };
 uint32_t       gTelemThmBaseDword { 0u };
 uint64_t       gTelemRmmioSize    { 0ull };
 
+IOLock        *gTelemLock         { nullptr };
 thread_call_t  gTelemCall         { nullptr };
 uint32_t       gTelemReady        { 0u };
-uint32_t       gTelemRefreshing   { 0u };
-uint32_t       gTelemScheduleBusy { 0u };
+uint32_t       gTelemPending      { 0u }; // 1 while scheduled or running in telemetry_refresh_cb
 uint32_t       gTelemWantRefresh  { 0u };
+int            gTelemDrainEvent   { 0 };
+
+bool ensure_telem_lock() {
+	if (__atomic_load_n(&gTelemLock, __ATOMIC_ACQUIRE) != nullptr) return true;
+	IOLock *l = IOLockAlloc();
+	if (!l) return false;
+	if (!OSCompareAndSwapPtr(nullptr, l, &gTelemLock)) {
+		IOLockFree(l);
+	}
+	return __atomic_load_n(&gTelemLock, __ATOMIC_ACQUIRE) != nullptr;
+}
 
 garnet_telem::TelemetryV2Cache gTelemCache {};
 
@@ -46,9 +59,6 @@ inline uint64_t telem_now_ns() {
 }
 
 void telemetry_refresh_cb(thread_call_param_t, thread_call_param_t) {
-	// Dekker barrier paired with telemetry_v2_quiesce().
-	__atomic_store_n(&gTelemRefreshing, 1u, __ATOMIC_SEQ_CST);
-
 	const bool ready = __atomic_load_n(&gTelemReady, __ATOMIC_SEQ_CST) != 0u;
 	DeviceContext *dev = __atomic_load_n(&gTelemDev, __ATOMIC_ACQUIRE);
 	SMUContext *smu = __atomic_load_n(&gTelemSmu, __ATOMIC_ACQUIRE);
@@ -124,14 +134,23 @@ void telemetry_refresh_cb(thread_call_param_t, thread_call_param_t) {
 		}
 	}
 
-	__atomic_store_n(&gTelemWantRefresh, 0u, __ATOMIC_RELEASE);
-	__atomic_store_n(&gTelemRefreshing, 0u, __ATOMIC_RELEASE);
+	if (IOLock *lk = __atomic_load_n(&gTelemLock, __ATOMIC_ACQUIRE)) {
+		IOLockLock(lk);
+		gTelemPending = 0u;
+		__atomic_store_n(&gTelemWantRefresh, 0u, __ATOMIC_RELEASE);
+		IOLockWakeup(lk, &gTelemDrainEvent, false);
+		IOLockUnlock(lk);
+	} else {
+		__atomic_store_n(&gTelemPending, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&gTelemWantRefresh, 0u, __ATOMIC_RELEASE);
+	}
 }
 
 } // namespace
 
 void telemetry_v2_init(DeviceContext &dev, SMUContext &smu,
                        uint32_t thmBaseDword, uint64_t rmmioSize) {
+	if (!ensure_telem_lock()) return;
 	telemetry_v2_quiesce();
 	__atomic_store_n(&gTelemDev, &dev, __ATOMIC_RELEASE);
 	__atomic_store_n(&gTelemSmu, &smu, __ATOMIC_RELEASE);
@@ -160,30 +179,26 @@ void telemetry_v2_arm(bool ready) {
 }
 
 void telemetry_v2_quiesce() {
+	if (!ensure_telem_lock()) {
+		__atomic_store_n(&gTelemReady, 0u, __ATOMIC_SEQ_CST);
+		return;
+	}
+	IOLock *lk = __atomic_load_n(&gTelemLock, __ATOMIC_ACQUIRE);
+	IOLockLock(lk);
 	__atomic_store_n(&gTelemReady, 0u, __ATOMIC_SEQ_CST);
-	uint32_t spins = 0u;
-	while (__atomic_load_n(&gTelemScheduleBusy, __ATOMIC_SEQ_CST) != 0u) {
-		if (spins < 100u) {
-			IODelay(10);
-			++spins;
-		} else {
-			IOSleep(1);
+	while (gTelemPending != 0u) {
+		thread_call_t c = __atomic_load_n(&gTelemCall, __ATOMIC_ACQUIRE);
+		if (c != nullptr && thread_call_cancel(c)) {
+			// Successfully dequeued before callback started: it will never run.
+			gTelemPending = 0u;
+			break;
 		}
-	}
-	thread_call_t c = __atomic_load_n(&gTelemCall, __ATOMIC_ACQUIRE);
-	if (c != nullptr) {
-		(void)thread_call_cancel(c);
-	}
-	spins = 0u;
-	while (__atomic_load_n(&gTelemRefreshing, __ATOMIC_SEQ_CST) != 0u) {
-		if (spins < 100u) {
-			IODelay(10);
-			++spins;
-		} else {
-			IOSleep(1);
-		}
+		// thread_call_cancel() returned FALSE: callback was already dequeued or is
+		// executing right now. Sleep until telemetry_refresh_cb() finishes and wakes us.
+		(void)IOLockSleep(lk, &gTelemDrainEvent, THREAD_UNINT);
 	}
 	__atomic_store_n(&gTelemWantRefresh, 0u, __ATOMIC_RELEASE);
+	IOLockUnlock(lk);
 }
 
 void telemetry_v2_teardown() {
@@ -256,16 +271,19 @@ int32_t telemetry_v2_read(GarnetTelemetryV2 *out) {
 
 	if (garnet_telem::should_schedule_refresh(ready, hung, hasSample, sampleNs, nowNs)) {
 		if (__atomic_exchange_n(&gTelemWantRefresh, 1u, __ATOMIC_ACQ_REL) == 0u) {
-			__atomic_add_fetch(&gTelemScheduleBusy, 1u, __ATOMIC_SEQ_CST);
 			bool entered = false;
-			if (__atomic_load_n(&gTelemReady, __ATOMIC_SEQ_CST) != 0u) {
-				thread_call_t c = __atomic_load_n(&gTelemCall, __ATOMIC_ACQUIRE);
-				if (c != nullptr) {
-					(void)thread_call_enter(c);
-					entered = true;
+			if (IOLock *lk = __atomic_load_n(&gTelemLock, __ATOMIC_ACQUIRE)) {
+				IOLockLock(lk);
+				if (__atomic_load_n(&gTelemReady, __ATOMIC_SEQ_CST) != 0u && gTelemPending == 0u) {
+					thread_call_t c = __atomic_load_n(&gTelemCall, __ATOMIC_ACQUIRE);
+					if (c != nullptr) {
+						gTelemPending = 1u;
+						(void)thread_call_enter(c);
+						entered = true;
+					}
 				}
+				IOLockUnlock(lk);
 			}
-			__atomic_sub_fetch(&gTelemScheduleBusy, 1u, __ATOMIC_RELEASE);
 			if (!entered) {
 				__atomic_store_n(&gTelemWantRefresh, 0u, __ATOMIC_RELEASE);
 			}

@@ -29,6 +29,7 @@
 #include "garnet_version.h"
 #include "amd/amdgpu_asic.h"
 #include "amd/amdgpu_log.h"
+#include "amd/garnet_submit_internal.hpp"
 #include "amd/garnet_telemetry.hpp"
 #include "amd/garnet_vcn_device.h"
 #include "amd/native_disp.h"
@@ -321,7 +322,40 @@ int32_t op_pre_register(void *, void *accelVoid) {
     accel->setProperty("MetalPluginClassName", "GarnetDevice");
     const uint32_t readyVal = garnetmetal::ready_at_publish(
         __atomic_load_n(&gReadyNo, __ATOMIC_ACQUIRE) != 0u, amdgpu::n1c_hung());
-    accel->setProperty("Garnet,MaxBufferLength", static_cast<uint64_t>(4ull << 30), 64);
+
+    // Derive immutable "Garnet,MemoryCaps" (schema v1) and dynamic "Garnet,MaxBufferLength"
+    // from real probed VRAM/BAR0 pools so GarnetMetal lazy probes (e.g. Adobe GPUSniffer)
+    // see accurate 8/12/16/32 GiB limits instead of 256 MiB / 128 MiB fallbacks.
+    const amdgpu::BringupContext &bctx = garnet_bringup_ctx();
+    const uint64_t visPool = bctx.gmc.vram_alloc.is_inited() ? bctx.gmc.vram_alloc.size() : 0ull;
+    const uint64_t hiPool  = bctx.gmc.vram_alloc_hi.is_inited() ? bctx.gmc.vram_alloc_hi.size() : 0ull;
+    const rdna4native::s1c::MemoryCapsSnap mc = rdna4native::s1c::derive_memory_caps(
+        bctx.gmc.real_vram_size, visPool, hiPool,
+        bctx.gmc.visible_vram_size, amdgpu::app_vram_cap_bytes());
+    const uint64_t maxBufLen = mc.valid ? mc.compositeMaxBuffer : static_cast<uint64_t>(4ull << 30);
+    accel->setProperty("Garnet,MaxBufferLength", maxBufLen, 64);
+    if (mc.valid) {
+        if (OSDictionary *capsDict = OSDictionary::withCapacity(7u)) {
+            const char *keys[7] = {
+                "version", "physical", "pool", "visible",
+                "application_budget", "max_buffer", "composite_max_buffer"
+            };
+            const uint64_t vals[7] = {
+                mc.version, mc.physical, mc.pool, mc.visible,
+                mc.applicationBudget, mc.maxBuffer, mc.compositeMaxBuffer
+            };
+            bool ok = true;
+            for (unsigned i = 0u; ok && i < 7u; ++i) {
+                OSNumber *num = OSNumber::withNumber(vals[i], 64u);
+                ok = num && capsDict->setObject(keys[i], num);
+                if (num) num->release();
+            }
+            if (ok) {
+                accel->setProperty("Garnet,MemoryCaps", capsDict);
+            }
+            capsDict->release();
+        }
+    }
     accel->setProperty("Garnet,KextBuild", static_cast<uint64_t>(GARNET_KEXT_BUILD), 32);
     accel->setProperty("Garnet,Ready", static_cast<uint64_t>(readyVal), 32);
 

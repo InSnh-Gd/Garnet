@@ -107,13 +107,22 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
         }
     }
 
-    if (guiltySlot < kMaxSessions && gSlot[guiltySlot] && gSlot[guiltySlot]->id == guiltyId) {
-        gSlot[guiltySlot]->poisoned = true;
-        gSlot[guiltySlot]->guilty   = true;
-        if (gSlot[guiltySlot]->boundVmid != 0u && gParkRootPa != 0ull) {
-            ScopedLock vl(gVmidLock);
-            (void)program_root(gSlot[guiltySlot]->boundVmid, gParkRootPa);
-            (void)flush_vmid(gSlot[guiltySlot]->boundVmid);
+    if (guiltySlot < kMaxSessions && guiltyId != 0u) {
+        Session *gs = __atomic_load_n(&gSlot[guiltySlot], __ATOMIC_ACQUIRE);
+        if (gs && __atomic_load_n(&gs->id, __ATOMIC_ACQUIRE) == guiltyId) {
+            __atomic_store_n(&gs->poisoned, true, __ATOMIC_RELEASE);
+            __atomic_store_n(&gs->guilty, true, __ATOMIC_RELEASE);
+            if (gParkRootPa != 0ull) {
+                ScopedLock vl(gVmidLock);
+                const uint32_t bv = __atomic_load_n(&gs->boundVmid, __ATOMIC_ACQUIRE);
+                const bool stillOwns = (bv != 0u) &&
+                    (gs->ws ? (bv == kNativeVmid)
+                            : (gVmidPool.ownerOf(bv) == reinterpret_cast<uintptr_t>(gs)));
+                if (stillOwns) {
+                    (void)program_root(bv, gParkRootPa);
+                    (void)flush_vmid(bv);
+                }
+            }
         }
     }
 
@@ -185,7 +194,7 @@ IOReturn hang_from_wait(uint32_t ringKind, uint32_t suspectSlot, uint32_t suspec
 
 IOReturn gpu_gate(Session *s) {
     if (n1c_hung()) return kIOReturnAborted;
-    if (s && s->poisoned) return kIOReturnAborted;
+    if (s && __atomic_load_n(&s->poisoned, __ATOMIC_ACQUIRE)) return kIOReturnAborted;
     return kIOReturnSuccess;
 }
 

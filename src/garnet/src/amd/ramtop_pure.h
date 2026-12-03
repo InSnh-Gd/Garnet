@@ -11,8 +11,9 @@
 #define RDNA4_RT_HOLE_LO         0xA0000000ull
 #define RDNA4_RT_HOLE_HI         0x100000000ull
 #define RDNA4_RT_LEGACY_TOP      0x800000000ull
-#define RDNA4_RT_REMAP_MAX       (4ull << 30)
+#define RDNA4_RT_DMA_CEILING     (1ull << 44)
 #define RDNA4_RT_ADDR_MAX        (1ull << 48)
+#define RDNA4_RT_MAX_RAM_RANGES  64u
 
 #define RDNA4_RT_DESC_MIN        40u
 #define RDNA4_RT_DESC_MAX        256u
@@ -67,6 +68,11 @@ struct rdna4_rt_map {
     uint64_t       floor;
 };
 
+struct rdna4_rt_range {
+    uint64_t start;
+    uint64_t end;
+};
+
 struct rdna4_rt_res {
     uint32_t reason;
     uint64_t value;
@@ -82,6 +88,9 @@ struct rdna4_rt_res {
     uint64_t top_start[RDNA4_RT_TOPS];
     uint64_t top_end[RDNA4_RT_TOPS];
     uint32_t top_type[RDNA4_RT_TOPS];
+    uint32_t ram_range_count;
+    uint32_t ram_range_overflow;
+    struct rdna4_rt_range ram_ranges[RDNA4_RT_MAX_RAM_RANGES];
     uint32_t bad_index;
     uint32_t bad_type;
     uint64_t bad_start;
@@ -156,6 +165,46 @@ static inline void rdna4_rt_top_push(struct rdna4_rt_res *r, uint64_t start,
     if (r->tops < RDNA4_RT_TOPS) r->tops++;
 }
 
+static inline void rdna4_rt_range_add(struct rdna4_rt_res *r, uint64_t start, uint64_t end) {
+    if (start >= RDNA4_RT_DMA_CEILING) return;
+    if (end > RDNA4_RT_DMA_CEILING) end = RDNA4_RT_DMA_CEILING;
+    if (end <= start) return;
+    for (uint32_t i = 0u; i < r->ram_range_count; ++i) {
+        if (start <= r->ram_ranges[i].end && end >= r->ram_ranges[i].start) {
+            if (start < r->ram_ranges[i].start) r->ram_ranges[i].start = start;
+            if (end > r->ram_ranges[i].end)     r->ram_ranges[i].end   = end;
+            // Merge any subsequent overlapping/adjacent ranges.
+            uint32_t j = 0u;
+            while (j < r->ram_range_count) {
+                if (j != i &&
+                    r->ram_ranges[j].start <= r->ram_ranges[i].end &&
+                    r->ram_ranges[j].end   >= r->ram_ranges[i].start) {
+                    if (r->ram_ranges[j].start < r->ram_ranges[i].start) {
+                        r->ram_ranges[i].start = r->ram_ranges[j].start;
+                    }
+                    if (r->ram_ranges[j].end > r->ram_ranges[i].end) {
+                        r->ram_ranges[i].end = r->ram_ranges[j].end;
+                    }
+                    r->ram_ranges[j] = r->ram_ranges[r->ram_range_count - 1u];
+                    r->ram_range_count--;
+                    if (i == r->ram_range_count) i = j;
+                    j = 0u;
+                    continue;
+                }
+                ++j;
+            }
+            return;
+        }
+    }
+    if (r->ram_range_count < RDNA4_RT_MAX_RAM_RANGES) {
+        r->ram_ranges[r->ram_range_count].start = start;
+        r->ram_ranges[r->ram_range_count].end   = end;
+        r->ram_range_count++;
+    } else {
+        r->ram_range_overflow = 1u;
+    }
+}
+
 static inline const char *rdna4_rt_reason_name(uint32_t reason) {
     switch (reason) {
         case RDNA4_RT_OK:             return "OK";
@@ -164,8 +213,8 @@ static inline const char *rdna4_rt_reason_name(uint32_t reason) {
         case RDNA4_RT_BAD_DESC:       return "BAD EFI MEMORY DESCRIPTOR - FALLBACK";
         case RDNA4_RT_NO_RAM:         return "NO RAM DESCRIPTORS IN EFI MAP - FALLBACK";
         case RDNA4_RT_TOTAL_MISMATCH: return "EFI RAM TOTAL MISMATCH - FALLBACK";
-        case RDNA4_RT_TOP_ABOVE_PHYS: return "DERIVED TOP ABOVE INSTALLED DRAM + 4 GiB REMAP CEILING - FALLBACK";
-        case RDNA4_RT_APERTURE:       return "MMIO APERTURE OVERLAPS WIDENED RAM BAND - FALLBACK";
+        case RDNA4_RT_TOP_ABOVE_PHYS: return "DERIVED TOP ABOVE 44-BIT GFX12 DMA CEILING - FALLBACK";
+        case RDNA4_RT_APERTURE:       return "MMIO APERTURE OVERLAPS EFI RAM DESCRIPTOR - FALLBACK";
         default:                      return "UNKNOWN";
     }
 }
@@ -192,6 +241,22 @@ static inline uint32_t rdna4_rt_refuse(uint64_t pagePhys, uint64_t ramTop) {
     return RDNA4_RT_ACCEPT;
 }
 
+static inline int rdna4_rt_range_in_ram(const struct rdna4_rt_res *r, uint64_t phys, uint64_t len) {
+    if (!r || r->reason != RDNA4_RT_OK || len == 0ull || phys > UINT64_MAX - len) return 0;
+    const uint64_t end = phys + len;
+    if (phys < RDNA4_RT_HOLE_HI && end > RDNA4_RT_HOLE_LO) return 0;
+    if (end > r->value || end > RDNA4_RT_DMA_CEILING) return 0;
+    if (r->ram_range_overflow != 0u || r->ram_range_count == 0u) {
+        return (rdna4_rt_refuse(phys, r->value) == RDNA4_RT_ACCEPT) ? 1 : 0;
+    }
+    for (uint32_t i = 0u; i < r->ram_range_count; ++i) {
+        if (phys >= r->ram_ranges[i].start && end <= r->ram_ranges[i].end) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static inline uint32_t rdna4_rt_eval(const struct rdna4_rt_map *m, struct rdna4_rt_res *r) {
     if (!r) return RDNA4_RT_NO_MAP;
     const uint64_t fb = rdna4_rt_fallback(m);
@@ -206,15 +271,21 @@ static inline uint32_t rdna4_rt_eval(const struct rdna4_rt_map *m, struct rdna4_
     z.empty_descs = 0u;
     z.unsorted    = 0u;
     z.ram_bytes   = 0ull;
-    z.tops        = 0u;
-    z.bad_index   = 0u;
-    z.bad_type    = 0u;
-    z.bad_start   = 0ull;
-    z.bad_end     = 0ull;
+    z.tops               = 0u;
+    z.ram_range_count    = 0u;
+    z.ram_range_overflow = 0u;
+    z.bad_index          = 0u;
+    z.bad_type           = 0u;
+    z.bad_start          = 0ull;
+    z.bad_end            = 0ull;
     for (uint32_t k = 0u; k < RDNA4_RT_TOPS; ++k) {
         z.top_start[k] = 0ull;
         z.top_end[k]   = 0ull;
         z.top_type[k]  = 0u;
+    }
+    for (uint32_t k = 0u; k < RDNA4_RT_MAX_RAM_RANGES; ++k) {
+        z.ram_ranges[k].start = 0ull;
+        z.ram_ranges[k].end   = 0ull;
     }
     *r = z;
 
@@ -276,8 +347,12 @@ static inline uint32_t rdna4_rt_eval(const struct rdna4_rt_map *m, struct rdna4_
         if (rdna4_rt_is_ram(type)) {
             r->ram_descs++;
             r->ram_bytes += span;
-            if (end > r->derived) r->derived = end;
-            rdna4_rt_top_push(r, start, end, type);
+            if (start < RDNA4_RT_DMA_CEILING) {
+                const uint64_t clampedEnd = (end > RDNA4_RT_DMA_CEILING) ? RDNA4_RT_DMA_CEILING : end;
+                if (clampedEnd > r->derived) r->derived = clampedEnd;
+                rdna4_rt_top_push(r, start, clampedEnd, type);
+                rdna4_rt_range_add(r, start, clampedEnd);
+            }
         } else if (rdna4_rt_is_device(type)) {
             r->dev_descs++;
         }
@@ -299,16 +374,14 @@ static inline uint32_t rdna4_rt_eval(const struct rdna4_rt_map *m, struct rdna4_
             r->reason = RDNA4_RT_TOTAL_MISMATCH;
             return r->reason;
         }
-        if (r->derived > m->phys_mem + RDNA4_RT_REMAP_MAX) {
-            r->reason = RDNA4_RT_TOP_ABOVE_PHYS;
-            return r->reason;
-        }
     } else if (r->ram_descs < 4u || r->ram_bytes < (1ull << 30)) {
         r->reason = RDNA4_RT_TOTAL_MISMATCH;
         return r->reason;
     }
 
-    // Refuse if any EFI MMIO/device aperture above 4 GiB falls below derived RAM top.
+    // Refuse if any EFI MMIO/device aperture above 4 GiB overlaps an EFI RAM descriptor.
+    // Non-overlapping high MMIO holes (e.g. Ryzen/Threadripper TOM2 or Mac Pro 7,1 >4 GiB
+    // holes between DRAM banks) are allowed because per-descriptor DRAM ranges exclude them.
     for (uint64_t i = 0ull; i < count; ++i) {
         const uint8_t *p = m->desc + i * static_cast<uint64_t>(m->desc_size);
         const uint32_t type  = rdna4_rt_ld32(p + RDNA4_RT_OFF_TYPE);
@@ -316,7 +389,19 @@ static inline uint32_t rdna4_rt_eval(const struct rdna4_rt_map *m, struct rdna4_
         const uint64_t pages = rdna4_rt_ld64(p + RDNA4_RT_OFF_PAGES);
         if (pages == 0ull || !rdna4_rt_is_device(type)) continue;
         const uint64_t end = start + pages * RDNA4_RT_PAGE;
-        if (start < r->derived && end > RDNA4_RT_HOLE_HI) {
+        if (end <= RDNA4_RT_HOLE_HI || start >= r->derived) continue;
+        bool overlapsRam = false;
+        if (r->ram_range_overflow != 0u) {
+            overlapsRam = true;
+        } else {
+            for (uint32_t k = 0u; k < r->ram_range_count; ++k) {
+                if (start < r->ram_ranges[k].end && end > r->ram_ranges[k].start) {
+                    overlapsRam = true;
+                    break;
+                }
+            }
+        }
+        if (overlapsRam) {
             r->bad_index = static_cast<uint32_t>(i);
             r->bad_type  = type;
             r->bad_start = start;
@@ -326,6 +411,9 @@ static inline uint32_t rdna4_rt_eval(const struct rdna4_rt_map *m, struct rdna4_
         }
     }
 
+    if (r->derived > RDNA4_RT_DMA_CEILING) {
+        r->derived = RDNA4_RT_DMA_CEILING;
+    }
     r->reason = RDNA4_RT_OK;
     r->value  = r->derived;
     return r->reason;

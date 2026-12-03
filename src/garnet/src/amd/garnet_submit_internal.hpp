@@ -313,7 +313,8 @@ extern uint64_t          gHostDramTop;
 extern garnets3::SuspendBarrier gPmBarrier;
 extern N1cPmWakeFn              gPmWakeFn;
 extern void                    *gPmWakeCtx;
-extern S3EvictChunk             gS3Evict[kMaxS3EvictChunks];
+extern S3EvictChunk            *gS3Evict;
+extern uint32_t                 gS3EvictCap;
 extern uint32_t                 gS3EvictCount;
 extern uint64_t                 gS3EvictBytes;
 
@@ -608,7 +609,7 @@ struct PtMem {
 // ---- Cross-TU internal helpers ---------------------------------------------
 
 // Session & VM (garnet_session_vm.cpp)
-void     n1c_ensure_locks();
+bool     n1c_ensure_locks();
 Session *session_lookup_locked(const N1cRef &ref);
 Session *session_acquire(const N1cRef &ref); // acquires Session::lock on match (caller unlocks)
 void     session_invalidate_exec_hints(Session *s);
@@ -630,6 +631,7 @@ void     gart_clear_fence_slots_for_bo(Session *s, uint32_t handle);
 void     gart_reset_all_fence_slots(Session *s);
 IOReturn session_flush_if_bound(Session *s);
 IOReturn vmid_bind_for_submit(Session *s, uint32_t *outVmid);
+void     vmid_end_submit(Session *s, uint32_t vmid);
 void     fault_snap(uint32_t *statusLo, uint32_t *statusHi, uint64_t *addr);
 
 // VRAM & BO allocator (garnet_vram_alloc.cpp)

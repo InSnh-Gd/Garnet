@@ -87,19 +87,31 @@ void sysmem_ramtop_init() {
     md->release();
 
     if (reason == RDNA4_RT_OK) {
-        gRamTopDerived = gRamTopRes.derived;
+        gRamTopDerived = gRamTopRes.value;
     }
-    SYSMEM_LOG("ramtop: %s (value=%#llx derived=%#llx descs=%u ram=%u dev=%u)",
+    SYSMEM_LOG("ramtop: %s (value=%#llx derived=%#llx descs=%u ram=%u dev=%u ranges=%u)",
                rdna4_rt_reason_name(reason),
                static_cast<unsigned long long>(gRamTopRes.value),
                static_cast<unsigned long long>(gRamTopDerived),
-               gRamTopRes.descs, gRamTopRes.ram_descs, gRamTopRes.dev_descs);
+               gRamTopRes.descs, gRamTopRes.ram_descs, gRamTopRes.dev_descs,
+               gRamTopRes.ram_range_count);
 #endif
-    gRamTopDone = 1u;
+    __atomic_store_n(&gRamTopDone, 1u, __ATOMIC_RELEASE);
 }
 
 uint64_t sysmem_ramtop_derived_or_zero() {
-    return (gRamTopDone != 0u && gRamTopRes.reason == RDNA4_RT_OK) ? gRamTopDerived : 0ull;
+    return (__atomic_load_n(&gRamTopDone, __ATOMIC_ACQUIRE) != 0u &&
+            gRamTopRes.reason == RDNA4_RT_OK)
+               ? gRamTopDerived
+               : 0ull;
+}
+
+bool sysmem_ramtop_range_allowed(uint64_t phys, uint64_t len) {
+    if (__atomic_load_n(&gRamTopDone, __ATOMIC_ACQUIRE) == 0u ||
+        gRamTopRes.reason != RDNA4_RT_OK) {
+        return true; // Caller falls back to gHostDramTop + PCI BAR guard when EFI map absent
+    }
+    return rdna4_rt_range_in_ram(&gRamTopRes, phys, len) != 0;
 }
 
 kern_return_t sysmem_alloc(SysMem &out, uint64_t bytes, uint64_t alignment) {
@@ -190,9 +202,8 @@ kern_return_t sysmem_alloc(SysMem &out, uint64_t bytes, uint64_t alignment) {
         return (kr != kIOReturnSuccess) ? kr : kIOReturnNotAligned;
     }
 
-    // Clamp against EFI-derived RAM top when available to refuse non-DRAM ranges.
-    const uint64_t ramTop = sysmem_ramtop_derived_or_zero();
-    if (ramTop != 0ull && (seg.fIOVMAddr >= ramTop || rounded > ramTop - seg.fIOVMAddr)) {
+    // Clamp against EFI-derived per-descriptor RAM bounds when available to refuse non-DRAM ranges.
+    if (!sysmem_ramtop_range_allowed(seg.fIOVMAddr, rounded)) {
         md->complete(kIODirectionInOut);
         md->release();
         return kIOReturnNotAligned;

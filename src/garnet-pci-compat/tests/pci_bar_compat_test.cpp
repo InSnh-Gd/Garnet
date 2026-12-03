@@ -86,6 +86,29 @@ void write_e8(uint8_t *buf, uint64_t entryHdr, size_t callSiteOff, uint64_t targ
     write_unaligned<int32_t>(buf + entryHdr + callSiteOff + 1u, static_cast<int32_t>(rel));
 }
 
+constexpr uint64_t kSynthBridgeAnchorsOff = 0x41000u;
+
+void populate_bridge_walk_anchors(uint8_t *b, uint64_t off,
+                                  uint32_t memRangeOff = static_cast<uint32_t>(kOffEntryBridgeMemRange),
+                                  uint32_t pfmRangeOff = static_cast<uint32_t>(kOffEntryBridgePfmRange),
+                                  uint32_t isHostBridgeOff = static_cast<uint32_t>(kOffEntryIsHostBridge)) {
+    // mov rax, qword ptr [rbx + pfmRangeOff]   (48 8B 83 <disp32>)
+    b[off + 0u] = 0x48u;
+    b[off + 1u] = 0x8Bu;
+    b[off + 2u] = 0x83u;
+    write_unaligned<uint32_t>(b + off + 3u, pfmRangeOff);
+    // mov rax, qword ptr [rbx + memRangeOff]   (48 8B 83 <disp32>)
+    b[off + 7u] = 0x48u;
+    b[off + 8u] = 0x8Bu;
+    b[off + 9u] = 0x83u;
+    write_unaligned<uint32_t>(b + off + 10u, memRangeOff);
+    // cmp byte ptr [rbx + isHostBridgeOff], 0  (80 BB <disp32> 00)
+    b[off + 16u] = 0x80u;
+    b[off + 17u] = 0xBBu;
+    write_unaligned<uint32_t>(b + off + 18u, isHostBridgeOff);
+    b[off + 22u] = 0x00u;
+}
+
 void populate_probe_and_helpers(uint8_t *b, uint64_t entryOff,
                               uint64_t r16, uint64_t w16,
                               uint64_t r32, uint64_t w32,
@@ -111,6 +134,7 @@ void populate_probe_and_helpers(uint8_t *b, uint64_t entryOff,
     for (uint64_t h : { r16, w16, r32, w32, ri }) {
         std::memcpy(b + h, kHelperPrologue4, sizeof(kHelperPrologue4));
     }
+    populate_bridge_walk_anchors(b, kSynthBridgeAnchorsOff);
 }
 
 SyntheticIopci make_valid_synthetic_iopci() {
@@ -479,6 +503,35 @@ void test_macho_and_signature_verification() {
         CHECK(verify_iopcifamily_target(sBadStruct.image.data(), sBadStruct.image.size(), 0u, vBadStruct) ==
               CompatStatus::kStructLayoutMismatch);
         CHECK(vBadStruct.entryAddr == 0u);
+
+        // 4b2. Structural fails closed if bridge-walk offsets (0x98, 0xA0, or 0x14D) shift.
+        {
+            auto sShift98 = s2;
+            populate_bridge_walk_anchors(sShift98.image.data(), kSynthBridgeAnchorsOff,
+                                         0xA8u, static_cast<uint32_t>(kOffEntryBridgePfmRange),
+                                         static_cast<uint32_t>(kOffEntryIsHostBridge));
+            VerifiedTarget vShift {};
+            CHECK(verify_iopcifamily_target(sShift98.image.data(), sShift98.image.size(), 0u, vShift) ==
+                  CompatStatus::kStructLayoutMismatch);
+        }
+        {
+            auto sShiftA0 = s2;
+            populate_bridge_walk_anchors(sShiftA0.image.data(), kSynthBridgeAnchorsOff,
+                                         static_cast<uint32_t>(kOffEntryBridgeMemRange), 0xA8u,
+                                         static_cast<uint32_t>(kOffEntryIsHostBridge));
+            VerifiedTarget vShift {};
+            CHECK(verify_iopcifamily_target(sShiftA0.image.data(), sShiftA0.image.size(), 0u, vShift) ==
+                  CompatStatus::kStructLayoutMismatch);
+        }
+        {
+            auto sShift14D = s2;
+            populate_bridge_walk_anchors(sShift14D.image.data(), kSynthBridgeAnchorsOff,
+                                         static_cast<uint32_t>(kOffEntryBridgeMemRange),
+                                         static_cast<uint32_t>(kOffEntryBridgePfmRange), 0x155u);
+            VerifiedTarget vShift {};
+            CHECK(verify_iopcifamily_target(sShift14D.image.data(), sShift14D.image.size(), 0u, vShift) ==
+                  CompatStatus::kStructLayoutMismatch);
+        }
 
         // 4c. Structural fails closed if two helpers alias or lack push-rbp prologue.
         auto sAlias = s2;

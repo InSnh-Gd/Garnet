@@ -61,6 +61,11 @@ void test_dcc_bitfields_and_ops(Suite &s) {
 
     s.check(rdna4_sdma_dcc_default_on(0u, 0u) == 1u && rdna4_sdma_dcc_default_on(1u, 1u) == 1u &&
             rdna4_sdma_dcc_default_on(1u, 0u) == 0u, "sdmadcc clear defaults ON unless garnet-sdmadcc=0");
+
+    // Navi 48 SDMA1 DCC register offset alongside SDMA0
+    s.check(RDNA4_SDMA0_DCC_CNTL_OFF == 0x0D98u && RDNA4_SDMA1_DCC_CNTL_OFF == 0x0F98u &&
+            RDNA4_SDMA1_DCC_CNTL_OFF != RDNA4_SDMA0_DCC_CNTL_OFF,
+            "SDMA0 (0x0D98) and Navi 48 SDMA1 (0x0F98) DCC register offsets are distinct");
 }
 
 }  // namespace

@@ -14,9 +14,16 @@
 #include <IOKit/pci/IOPCIDevice.h>
 
 #include "amdgpu_init.h"
+#include "garnet_pcie_atomic_pure.h"
 #include "garnet_s3_driver_pure.h"
 
 namespace amdgpu {
+
+// Walk parent IOPCIDevice chain up to the Root Port and evaluate AtomicOp safety.
+bool s3_eval_pcie_atomic_chain(IOPCIDevice *pci, bool optIn,
+                               PcieAtomicResult *outResult,
+                               uint8_t *outCapOff = nullptr,
+                               uint16_t *outEndpointDevCtl2 = nullptr);
 
 // Snapshot BAR0..5, PCIe ReBAR (Ext Cap 0x15), command, and DEVCTL2.
 bool s3_snapshot_pci(IOPCIDevice *pci, uint64_t bar0Len, garnets3::PciConfigSnapshot *out);
@@ -56,6 +63,7 @@ struct RuntimePmController {
     volatile uint32_t         activeDisplays   { 1u };
     volatile uint32_t         s3Inhibited      { 0u };
     volatile uint32_t         stopping         { 1u };
+    volatile uint32_t         inFlight         { 0u };
     bool                      optIn            { false };
     bool                      suspended        { false };
     bool                      quarantined      { false };

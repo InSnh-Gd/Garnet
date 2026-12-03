@@ -181,15 +181,18 @@ public:
 private:
     bool openSession(IOService *provider, task_t task, void *securityID, uint32_t route);
     void closeSession(const char *how);
+    bool enterClientOp(amdgpu::N1cRef *outRef) const;
+    void leaveClientOp() const;
 
-    task_t          fTask           { nullptr };
-    IOUserClient   *fDelegateClient { nullptr };
-    uint32_t        fRoute          { 0u };
-    uint32_t        fRole           { 0u };
-    bool            fOpen           { false };
-    bool            fDelegated      { false };
-    bool            fHelloDone      { false };
-    amdgpu::N1cRef  fRef            {};
+    task_t            fTask           { nullptr };
+    IOUserClient     *fDelegateClient { nullptr };
+    uint32_t          fRoute          { 0u };
+    uint32_t          fRole           { 0u };
+    volatile uint32_t fOpen           { 0u };
+    mutable volatile uint32_t fInFlight { 0u };
+    bool              fDelegated      { false };
+    volatile uint32_t fHelloDone      { 0u };
+    amdgpu::N1cRef    fRef            {};
 };
 
 #endif /* GARNET_NATIVE_WIRE_SPEC_ONLY */

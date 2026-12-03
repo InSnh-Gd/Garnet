@@ -119,7 +119,7 @@ plant 7 "removed interior &r->end / size==0 sentinel stop (OOB past 0x80 IOPCIRa
                     const void *sub = allocHead;
                     bool hitZeroSize = false;
                     uint32_t aCount = 0;
-                    for (; aCount < kMaxRangeNodes && sub != nullptr && sub != sentinel; ++aCount) {
+                    for (; aCount < kMaxRangeNodes && is_valid_walk_ptr(sub) && sub != sentinel; ++aCount) {
                         const uint8_t *s = static_cast<const uint8_t *>(sub);
                         const uint64_t sStart = read_unaligned<uint64_t>(s + kOffRangeStart);
                         const uint64_t sSize = read_unaligned<uint64_t>(s + kOffRangeSize);
@@ -136,7 +136,7 @@ plant 7 "removed interior &r->end / size==0 sentinel stop (OOB past 0x80 IOPCIRa
                     const void *sub = allocHead;
                     bool hitZeroSize = false;
                     uint32_t aCount = 0;
-                    for (; aCount < kMaxRangeNodes && sub != nullptr; ++aCount) {
+                    for (; aCount < kMaxRangeNodes && is_valid_walk_ptr(sub); ++aCount) {
                         const uint8_t *s = static_cast<const uint8_t *>(sub);
                         const uint64_t sStart = read_unaligned<uint64_t>(s + kOffRangeStart);
                         const uint64_t sSize = read_unaligned<uint64_t>(s + kOffRangeSize);
@@ -168,6 +168,11 @@ plant 9 "removed structural helper non-aliasing verification" \
                     return out.status;
                 }
             }'
+
+plant 10 "removed structural bridge-walk 0x98/0xA0/0x14D anchors" \
+    '            has_paired_bridge_range_anchors(textBuf, textLen) &&
+            has_host_bridge_flag_anchor(textBuf, textLen);' \
+    '            true;'
 
 printf 'pci_bar_compat_plant: %d cases run, %d escaped/failed\n' "$total" "$escaped"
 [ "$escaped" -eq 0 ]

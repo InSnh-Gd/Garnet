@@ -473,6 +473,7 @@ IOReturn n1c_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes, uint
     if (hasFence) {
         const IOReturn frc = resolve_fence_locked(s, v.fenceHandle, v.fenceOffset, &fenceAddr);
         if (frc != kIOReturnSuccess) {
+            vmid_end_submit(s, vmid);
             IOLockUnlock(s->lock);
             return frc;
         }
@@ -485,6 +486,8 @@ IOReturn n1c_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes, uint
     } else {
         src = ring_submit(s, vmid, ibVa, ibBytes, v.nIbs, hasFence, fenceAddr, &emittedSeq);
     }
+    // Release the VMID in-flight pin after noteSubmit() has recorded the fence (or on failure).
+    vmid_end_submit(s, vmid);
 
     if (src == kIOReturnSuccess) {
         *seqOut = emittedSeq;
@@ -510,7 +513,7 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs, uin
 
     Session *s = session_acquire(ref);
     if (!s) return kIOReturnNotOpen;
-    if (s->poisoned) {
+    if (__atomic_load_n(&s->poisoned, __ATOMIC_ACQUIRE)) {
         IOLockUnlock(s->lock);
         return kIOReturnAborted;
     }
