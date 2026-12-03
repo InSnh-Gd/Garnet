@@ -85,6 +85,9 @@ ${SCRIPT_DIR}/core/gm_render_compute_encode.c
 ${SCRIPT_DIR}/core/gm_sdma_blit.c
 ${SCRIPT_DIR}/core/gm_states_residency.c
 ${SCRIPT_DIR}/core/gm_timeline_sync.c
+${SCRIPT_DIR}/core/gm_dynamic_render.c
+${SCRIPT_DIR}/core/gm_shader_object.c
+${SCRIPT_DIR}/core/gm_desc_buffer.c
 EOF
 
 OBJC_LIST="${STAGE_ROOT}/objc_srcs.txt"

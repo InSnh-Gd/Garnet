@@ -6,13 +6,14 @@
 static mock_vk_state_t *g_mock = NULL;
 
 enum {
-    MOCK_OBJ_BUF  = 1u,
-    MOCK_OBJ_MEM  = 2u,
-    MOCK_OBJ_IMG  = 3u,
-    MOCK_OBJ_PIPE = 4u,
-    MOCK_OBJ_SMP  = 5u,
-    MOCK_OBJ_SEM  = 6u,
-    MOCK_OBJ_PC   = 7u,
+    MOCK_OBJ_BUF    = 1u,
+    MOCK_OBJ_MEM    = 2u,
+    MOCK_OBJ_IMG    = 3u,
+    MOCK_OBJ_PIPE   = 4u,
+    MOCK_OBJ_SMP    = 5u,
+    MOCK_OBJ_SEM    = 6u,
+    MOCK_OBJ_PC     = 7u,
+    MOCK_OBJ_SHADER = 8u,
 };
 
 void mock_vk_bind_current(mock_vk_state_t *st) { g_mock = st; }
@@ -164,6 +165,25 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_props2(VkPhysicalDevice pd, VkPhysicalDe
             VkPhysicalDeviceVulkan13Properties *vp = (VkPhysicalDeviceVulkan13Properties *)n;
             vp->minSubgroupSize = 32u;
             vp->maxSubgroupSize = 64u;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT) {
+            VkPhysicalDeviceDescriptorBufferPropertiesEXT *dbp =
+                (VkPhysicalDeviceDescriptorBufferPropertiesEXT *)n;
+            dbp->descriptorBufferOffsetAlignment = 64u;
+            dbp->maxDescriptorBufferBindings = 32u;
+            dbp->maxResourceDescriptorBufferBindings = 32u;
+            dbp->maxSamplerDescriptorBufferBindings = 32u;
+            dbp->samplerDescriptorSize = 16u;
+            dbp->combinedImageSamplerDescriptorSize = 48u;
+            dbp->sampledImageDescriptorSize = 32u;
+            dbp->storageImageDescriptorSize = 32u;
+            dbp->uniformTexelBufferDescriptorSize = 16u;
+            dbp->storageTexelBufferDescriptorSize = 16u;
+            dbp->uniformBufferDescriptorSize = 16u;
+            dbp->storageBufferDescriptorSize = 16u;
+            dbp->inputAttachmentDescriptorSize = 32u;
+            dbp->accelerationStructureDescriptorSize = 16u;
+            dbp->maxSamplerDescriptorBufferRange = 16ull << 20;
+            dbp->maxResourceDescriptorBufferRange = 64ull << 20;
         }
     }
 }
@@ -182,6 +202,12 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_mem_props(VkPhysicalDevice pd, VkPhysica
     mp->memoryTypes[2] = (VkMemoryType){
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 1u
     };
+    if (g_mock->expose_lazy_mem_type) {
+        mp->memoryTypeCount = 4u;
+        mp->memoryTypes[3] = (VkMemoryType){
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT, 0u
+        };
+    }
 }
 
 static VKAPI_ATTR void VKAPI_CALL mv_pd_qfs(VkPhysicalDevice pd, uint32_t *cnt, VkQueueFamilyProperties *out) {
@@ -201,6 +227,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const ch
         VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME,
         VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME,
         VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME,
+        VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME,
+        VK_EXT_SHADER_OBJECT_EXTENSION_NAME,
+        VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME,
+        VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME,
         VK_EXT_MESH_SHADER_EXTENSION_NAME,
         VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
         VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
@@ -211,7 +241,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const ch
         VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME,
         VK_EXT_SHADER_FLOAT8_EXTENSION_NAME,
         VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME,
-        VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME,
         VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME,
         VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
     };
@@ -278,6 +307,7 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             f->vulkanMemoryModelDeviceScope = v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
             VkPhysicalDeviceVulkan13Features *f = (VkPhysicalDeviceVulkan13Features *)n;
+            f->dynamicRendering = v;
             f->pipelineCreationCacheControl = v;
             f->synchronization2 = v;
             f->shaderIntegerDotProduct = v;
@@ -289,11 +319,34 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
                 (VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR *)n;
             f->computeDerivativeGroupQuads = v;
             f->computeDerivativeGroupLinear = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR) {
+            VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR *f =
+                (VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR *)n;
+            f->unifiedImageLayouts = g_mock->disable_unified_layout_feat ? VK_FALSE : v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR) {
+            VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR *f =
+                (VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR *)n;
+            f->dynamicRenderingLocalRead = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT) {
+            VkPhysicalDeviceShaderObjectFeaturesEXT *f =
+                (VkPhysicalDeviceShaderObjectFeaturesEXT *)n;
+            f->shaderObject = v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT) {
             VkPhysicalDeviceExtendedDynamicState3FeaturesEXT *f =
                 (VkPhysicalDeviceExtendedDynamicState3FeaturesEXT *)n;
             f->extendedDynamicState3PolygonMode = v;
             f->extendedDynamicState3DepthClampEnable = v;
+            f->extendedDynamicState3ColorBlendEnable = v;
+            f->extendedDynamicState3ColorBlendEquation = v;
+            f->extendedDynamicState3ColorWriteMask = v;
+            f->extendedDynamicState3RasterizationSamples = v;
+            f->extendedDynamicState3SampleMask = v;
+            f->extendedDynamicState3AlphaToCoverageEnable = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT) {
+            VkPhysicalDeviceDescriptorBufferFeaturesEXT *f =
+                (VkPhysicalDeviceDescriptorBufferFeaturesEXT *)n;
+            f->descriptorBuffer = v;
+            f->descriptorBufferImageLayoutIgnored = v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR) {
             VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR *f =
                 (VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR *)n;
@@ -306,10 +359,6 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             VkPhysicalDeviceHostImageCopyFeaturesEXT *f =
                 (VkPhysicalDeviceHostImageCopyFeaturesEXT *)n;
             f->hostImageCopy = v;
-        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR) {
-            VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR *f =
-                (VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR *)n;
-            f->unifiedImageLayouts = v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT) {
             VkPhysicalDeviceMeshShaderFeaturesEXT *f =
                 (VkPhysicalDeviceMeshShaderFeaturesEXT *)n;
@@ -412,6 +461,7 @@ static VKAPI_ATTR void VKAPI_CALL mv_unmap_mem(VkDevice d, VkDeviceMemory m) { (
 static VKAPI_ATTR VkResult VKAPI_CALL mv_create_buf(VkDevice d, const VkBufferCreateInfo *ci,
                                                     const VkAllocationCallbacks *ac, VkBuffer *out) {
     (void)d; (void)ac;
+    g_mock->last_buf_usage = ci->usage;
     *out = (VkBuffer)mock_alloc_obj(MOCK_OBJ_BUF, ci->size, NULL);
     return VK_SUCCESS;
 }
@@ -609,6 +659,191 @@ static VKAPI_ATTR void VKAPI_CALL mv_cmd_dispatch_ind(VkCommandBuffer c, VkBuffe
     g_mock->dispatch_indirect_calls++;
 }
 
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_begin_rendering(VkCommandBuffer c, const VkRenderingInfo *ri) {
+    (void)c; (void)ri;
+    g_mock->begin_rendering_calls++;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_end_rendering(VkCommandBuffer c) {
+    (void)c;
+    g_mock->end_rendering_calls++;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_render_att_locs(
+    VkCommandBuffer c, const VkRenderingAttachmentLocationInfo *info) {
+    (void)c;
+    g_mock->local_read_loc_calls++;
+    if (info) {
+        g_mock->last_local_read_color_cnt = info->colorAttachmentCount;
+        for (uint32_t i = 0u; i < info->colorAttachmentCount && i < 8u; ++i) {
+            g_mock->last_local_read_locs[i] =
+                info->pColorAttachmentLocations ? info->pColorAttachmentLocations[i] : i;
+        }
+    }
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_render_inp_indices(
+    VkCommandBuffer c, const VkRenderingInputAttachmentIndexInfo *info) {
+    (void)c;
+    g_mock->local_read_inp_calls++;
+    if (info) {
+        for (uint32_t i = 0u; i < info->colorAttachmentCount && i < 8u; ++i) {
+            g_mock->last_local_read_inps[i] =
+                info->pColorAttachmentInputIndices ? info->pColorAttachmentInputIndices[i] : i;
+        }
+    }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_create_shaders(
+    VkDevice d, uint32_t cnt, const VkShaderCreateInfoEXT *cis,
+    const VkAllocationCallbacks *ac, VkShaderEXT *out) {
+    (void)d; (void)ac;
+    bool linked = false;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        if (cis[i].flags & VK_SHADER_CREATE_LINK_STAGE_BIT_EXT) linked = true;
+        if (cis[i].codeType == VK_SHADER_CODE_TYPE_BINARY_EXT) {
+            g_mock->create_shader_binary_calls++;
+            if (g_mock->inject_incompatible_shader_binary) {
+                for (uint32_t j = 0u; j < i; ++j)
+                    mock_free_obj((uintptr_t)out[j], MOCK_OBJ_SHADER);
+                for (uint32_t j = 0u; j < cnt; ++j) out[j] = VK_NULL_HANDLE;
+                return VK_INCOMPATIBLE_SHADER_BINARY_EXT;
+            }
+        } else {
+            g_mock->create_shader_spirv_calls++;
+        }
+        out[i] = (VkShaderEXT)mock_alloc_obj(MOCK_OBJ_SHADER, cis[i].codeSize, NULL);
+    }
+    if (linked) g_mock->create_shader_linked_calls++;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_destroy_shader(
+    VkDevice d, VkShaderEXT sh, const VkAllocationCallbacks *ac) {
+    (void)d; (void)ac;
+    mock_free_obj((uintptr_t)sh, MOCK_OBJ_SHADER);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_get_shader_binary(
+    VkDevice d, VkShaderEXT sh, size_t *sz, void *data) {
+    (void)d;
+    static const uint8_t k_bin[32] = {
+        'R', 'A', 'D', 'V', 0x12, 0x00, 0x01, 0x00,
+        0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE,
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+        0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01,
+    };
+    if (!sz) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!data) { *sz = sizeof(k_bin); return VK_SUCCESS; }
+    size_t n = *sz < sizeof(k_bin) ? *sz : sizeof(k_bin);
+    memcpy(data, k_bin, n);
+    if (n >= 8u) {
+        uint32_t tag = (uint32_t)(uintptr_t)sh;
+        memcpy((uint8_t *)data + 4u, &tag, sizeof(tag));
+    }
+    *sz = n;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_bind_shaders(
+    VkCommandBuffer c, uint32_t cnt, const VkShaderStageFlagBits *stages,
+    const VkShaderEXT *shaders) {
+    (void)c; (void)stages; (void)shaders;
+    g_mock->bind_shaders_calls++;
+    g_mock->last_bind_shader_count = cnt;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_polygon_mode(VkCommandBuffer c, VkPolygonMode m) {
+    (void)c; (void)m;
+    g_mock->eds3_polygon_mode_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_depth_clamp(VkCommandBuffer c, VkBool32 e) {
+    (void)c; (void)e;
+    g_mock->eds3_depth_clamp_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_blend_en(
+    VkCommandBuffer c, uint32_t first, uint32_t cnt, const VkBool32 *en) {
+    (void)c; (void)first; (void)cnt; (void)en;
+    g_mock->eds3_blend_en_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_blend_eq(
+    VkCommandBuffer c, uint32_t first, uint32_t cnt, const VkColorBlendEquationEXT *eq) {
+    (void)c; (void)first; (void)cnt; (void)eq;
+    g_mock->eds3_blend_eq_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_write_mask(
+    VkCommandBuffer c, uint32_t first, uint32_t cnt, const VkColorComponentFlags *m) {
+    (void)c; (void)first; (void)cnt; (void)m;
+    g_mock->eds3_write_mask_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_rast_samples(
+    VkCommandBuffer c, VkSampleCountFlagBits s) {
+    (void)c; (void)s;
+    g_mock->eds3_rast_samples_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_sample_mask(
+    VkCommandBuffer c, VkSampleCountFlagBits s, const VkSampleMask *m) {
+    (void)c; (void)s; (void)m;
+    g_mock->eds3_sample_mask_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_alpha_to_cov(VkCommandBuffer c, VkBool32 e) {
+    (void)c; (void)e;
+    g_mock->eds3_alpha_to_cov_calls++;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_get_desc_layout_size(
+    VkDevice d, VkDescriptorSetLayout l, VkDeviceSize *sz) {
+    (void)d; (void)l;
+    if (sz) *sz = 256u;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_get_desc_layout_offset(
+    VkDevice d, VkDescriptorSetLayout l, uint32_t b, VkDeviceSize *off) {
+    (void)d; (void)l;
+    if (off) *off = (VkDeviceSize)b * 32u;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_get_descriptor(
+    VkDevice d, const VkDescriptorGetInfoEXT *info, size_t sz, void *dst) {
+    (void)d;
+    g_mock->get_desc_calls++;
+    if (!dst || sz == 0u) return;
+    memset(dst, 0, sz);
+    uint8_t *out = (uint8_t *)dst;
+    out[0] = (uint8_t)info->type;
+    out[1] = 0xD8u;
+    if (info->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && info->data.pStorageBuffer && sz >= 16u) {
+        memcpy(out + 4u, &info->data.pStorageBuffer->address, 8u);
+        uint32_t r32 = (uint32_t)info->data.pStorageBuffer->range;
+        memcpy(out + 12u, &r32, 4u);
+    } else if (info->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && info->data.pUniformBuffer && sz >= 16u) {
+        memcpy(out + 4u, &info->data.pUniformBuffer->address, 8u);
+    } else if (info->type == VK_DESCRIPTOR_TYPE_SAMPLER && info->data.pSampler && sz >= 16u) {
+        uint64_t sh = (uint64_t)(uintptr_t)(*info->data.pSampler);
+        memcpy(out + 4u, &sh, 8u);
+    } else if (info->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && info->data.pSampledImage && sz >= 16u) {
+        uint64_t vh = (uint64_t)(uintptr_t)info->data.pSampledImage->imageView;
+        memcpy(out + 4u, &vh, 8u);
+    }
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_bind_desc_bufs(
+    VkCommandBuffer c, uint32_t cnt, const VkDescriptorBufferBindingInfoEXT *infos) {
+    (void)c;
+    g_mock->bind_desc_buf_calls++;
+    for (uint32_t i = 0u; i < cnt && i < 2u; ++i) {
+        g_mock->last_desc_buf_addrs[i] = infos[i].address;
+    }
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_desc_offsets(
+    VkCommandBuffer c, VkPipelineBindPoint bp, VkPipelineLayout l,
+    uint32_t first_set, uint32_t cnt, const uint32_t *indices, const VkDeviceSize *offsets) {
+    (void)c; (void)bp; (void)l; (void)first_set;
+    g_mock->set_desc_offset_calls++;
+    g_mock->last_desc_set_count = cnt;
+    for (uint32_t i = 0u; i < cnt && i < 4u; ++i) {
+        g_mock->last_desc_buf_indices[i] = indices[i];
+        g_mock->last_desc_offsets[i] = offsets[i];
+    }
+}
+
 void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
     memset(vk, 0, sizeof(*vk));
     vk->create_instance                = mv_create_instance;
@@ -654,9 +889,30 @@ void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
     vk->cmd_pipeline_barrier           = mv_cmd_barrier;
     vk->cmd_copy_buffer                = mv_cmd_copy_buf;
     vk->cmd_fill_buffer                = mv_cmd_fill_buf;
+    vk->cmd_begin_rendering            = mv_cmd_begin_rendering;
+    vk->cmd_end_rendering              = mv_cmd_end_rendering;
     vk->cmd_draw                       = mv_cmd_draw;
     vk->cmd_dispatch                   = mv_cmd_dispatch;
     vk->cmd_dispatch_indirect          = mv_cmd_dispatch_ind;
+    vk->cmd_set_rendering_attachment_locations   = mv_cmd_set_render_att_locs;
+    vk->cmd_set_rendering_input_attachment_indices = mv_cmd_set_render_inp_indices;
+    vk->create_shaders                 = mv_create_shaders;
+    vk->destroy_shader                 = mv_destroy_shader;
+    vk->get_shader_binary_data         = mv_get_shader_binary;
+    vk->cmd_bind_shaders               = mv_cmd_bind_shaders;
+    vk->cmd_set_polygon_mode           = mv_cmd_set_polygon_mode;
+    vk->cmd_set_depth_clamp_enable     = mv_cmd_set_depth_clamp;
+    vk->cmd_set_color_blend_enable     = mv_cmd_set_blend_en;
+    vk->cmd_set_color_blend_equation   = mv_cmd_set_blend_eq;
+    vk->cmd_set_color_write_mask       = mv_cmd_set_write_mask;
+    vk->cmd_set_rasterization_samples  = mv_cmd_set_rast_samples;
+    vk->cmd_set_sample_mask            = mv_cmd_set_sample_mask;
+    vk->cmd_set_alpha_to_coverage_enable = mv_cmd_set_alpha_to_cov;
+    vk->get_descriptor_set_layout_size = mv_get_desc_layout_size;
+    vk->get_descriptor_set_layout_binding_offset = mv_get_desc_layout_offset;
+    vk->get_descriptor                 = mv_get_descriptor;
+    vk->cmd_bind_descriptor_buffers    = mv_cmd_bind_desc_bufs;
+    vk->cmd_set_descriptor_buffer_offsets = mv_cmd_set_desc_offsets;
 }
 
 static const char *mv_plat_getenv(void *ctx, const char *key) {

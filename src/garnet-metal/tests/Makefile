@@ -16,10 +16,13 @@ CORE_TESTS := \
   test-core-binding-encode \
   test-core-bytes-ring \
   test-core-command-sched \
+  test-core-desc-buffer \
   test-core-draw-dirty \
+  test-core-dynamic-render \
   test-core-memory-managed \
   test-core-pipeline-wmma \
   test-core-sdma-blit \
+  test-core-shader-object \
   test-core-shader-xlate \
   test-core-surface-display \
   test-core-timeline-sync \

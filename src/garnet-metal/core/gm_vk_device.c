@@ -514,6 +514,46 @@ static void gm_vk_resolve_device_procs(gm_vk_dispatch_t *vk, VkInstance inst, Vk
                    "vkCopyImageToMemoryEXT", "vkCopyImageToMemory");
     GM_RES_DEV_ALT(transition_image_layout, PFN_vkTransitionImageLayoutEXT,
                    "vkTransitionImageLayoutEXT", "vkTransitionImageLayout");
+    /* VK_KHR_dynamic_rendering_local_read */
+    GM_RES_DEV_ALT(cmd_set_rendering_attachment_locations,
+                   PFN_vkCmdSetRenderingAttachmentLocationsKHR,
+                   "vkCmdSetRenderingAttachmentLocationsKHR",
+                   "vkCmdSetRenderingAttachmentLocations");
+    GM_RES_DEV_ALT(cmd_set_rendering_input_attachment_indices,
+                   PFN_vkCmdSetRenderingInputAttachmentIndicesKHR,
+                   "vkCmdSetRenderingInputAttachmentIndicesKHR",
+                   "vkCmdSetRenderingInputAttachmentIndices");
+    /* VK_EXT_shader_object */
+    GM_RES_DEV(create_shaders, PFN_vkCreateShadersEXT, "vkCreateShadersEXT");
+    GM_RES_DEV(destroy_shader, PFN_vkDestroyShaderEXT, "vkDestroyShaderEXT");
+    GM_RES_DEV(get_shader_binary_data, PFN_vkGetShaderBinaryDataEXT, "vkGetShaderBinaryDataEXT");
+    GM_RES_DEV(cmd_bind_shaders, PFN_vkCmdBindShadersEXT, "vkCmdBindShadersEXT");
+    /* VK_EXT_extended_dynamic_state3 */
+    GM_RES_DEV(cmd_set_polygon_mode, PFN_vkCmdSetPolygonModeEXT, "vkCmdSetPolygonModeEXT");
+    GM_RES_DEV(cmd_set_depth_clamp_enable, PFN_vkCmdSetDepthClampEnableEXT,
+               "vkCmdSetDepthClampEnableEXT");
+    GM_RES_DEV(cmd_set_color_blend_enable, PFN_vkCmdSetColorBlendEnableEXT,
+               "vkCmdSetColorBlendEnableEXT");
+    GM_RES_DEV(cmd_set_color_blend_equation, PFN_vkCmdSetColorBlendEquationEXT,
+               "vkCmdSetColorBlendEquationEXT");
+    GM_RES_DEV(cmd_set_color_write_mask, PFN_vkCmdSetColorWriteMaskEXT,
+               "vkCmdSetColorWriteMaskEXT");
+    GM_RES_DEV(cmd_set_rasterization_samples, PFN_vkCmdSetRasterizationSamplesEXT,
+               "vkCmdSetRasterizationSamplesEXT");
+    GM_RES_DEV(cmd_set_sample_mask, PFN_vkCmdSetSampleMaskEXT, "vkCmdSetSampleMaskEXT");
+    GM_RES_DEV(cmd_set_alpha_to_coverage_enable, PFN_vkCmdSetAlphaToCoverageEnableEXT,
+               "vkCmdSetAlphaToCoverageEnableEXT");
+    /* VK_EXT_descriptor_buffer */
+    GM_RES_DEV(get_descriptor_set_layout_size, PFN_vkGetDescriptorSetLayoutSizeEXT,
+               "vkGetDescriptorSetLayoutSizeEXT");
+    GM_RES_DEV(get_descriptor_set_layout_binding_offset,
+               PFN_vkGetDescriptorSetLayoutBindingOffsetEXT,
+               "vkGetDescriptorSetLayoutBindingOffsetEXT");
+    GM_RES_DEV(get_descriptor, PFN_vkGetDescriptorEXT, "vkGetDescriptorEXT");
+    GM_RES_DEV(cmd_bind_descriptor_buffers, PFN_vkCmdBindDescriptorBuffersEXT,
+               "vkCmdBindDescriptorBuffersEXT");
+    GM_RES_DEV(cmd_set_descriptor_buffer_offsets, PFN_vkCmdSetDescriptorBufferOffsetsEXT,
+               "vkCmdSetDescriptorBufferOffsetsEXT");
 
 #undef GM_RES_DEV
 #undef GM_RES_DEV_ALT
@@ -668,7 +708,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     if (avail && d->vk.enumerate_device_ext_properties)
         d->vk.enumerate_device_ext_properties(d->pd, NULL, &ext_cnt, avail);
 
-    /* Query core + Vulkan 1.1/1.2/1.3 + supported extension feature structs. */
+    /* Query core + Vulkan 1.1/1.2/1.3 + supported extension & GFX12 modern graphics feature structs. */
     VkPhysicalDeviceVulkan13Features vk13_avail = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
     };
@@ -702,6 +742,15 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     };
     VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR uil_avail = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR,
+    };
+    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR dr_lr_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR,
+    };
+    VkPhysicalDeviceShaderObjectFeaturesEXT so_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT,
+    };
+    VkPhysicalDeviceDescriptorBufferFeaturesEXT desc_buf_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,
     };
     VkPhysicalDeviceMeshShaderFeaturesEXT mesh_avail = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT,
@@ -744,6 +793,9 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_CHAIN_AVAIL(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME, gpl_avail);
     GM_CHAIN_AVAIL(VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME, hic_avail);
     GM_CHAIN_AVAIL(VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME, uil_avail);
+    GM_CHAIN_AVAIL(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME, dr_lr_avail);
+    GM_CHAIN_AVAIL(VK_EXT_SHADER_OBJECT_EXTENSION_NAME, so_avail);
+    GM_CHAIN_AVAIL(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME, desc_buf_avail);
     GM_CHAIN_AVAIL(VK_EXT_MESH_SHADER_EXTENSION_NAME, mesh_avail);
     GM_CHAIN_AVAIL(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, as_avail);
     GM_CHAIN_AVAIL(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME, rtp_avail);
@@ -760,9 +812,21 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
 
     const bool gpl_killed = gm_vk_env_eq(&d->plat, "GARNET_GPL", "0") ||
                             (access("/private/tmp/garnet-nogpl", F_OK) == 0);
+    const bool dr_killed  = gm_vk_env_eq(&d->plat, "GARNET_DYNAMIC_RENDERING", "0");
+    const bool so_killed  = gm_vk_env_eq(&d->plat, "GARNET_SHADER_OBJECT", "0");
+    const bool db_killed  = gm_vk_env_eq(&d->plat, "GARNET_DESC_BUFFER", "0");
+    const bool eds3_full_hw_ok = (eds3_avail.extendedDynamicState3PolygonMode != VK_FALSE) &&
+                                 (eds3_avail.extendedDynamicState3DepthClampEnable != VK_FALSE) &&
+                                 (eds3_avail.extendedDynamicState3ColorBlendEnable != VK_FALSE) &&
+                                 (eds3_avail.extendedDynamicState3ColorBlendEquation != VK_FALSE) &&
+                                 (eds3_avail.extendedDynamicState3ColorWriteMask != VK_FALSE) &&
+                                 (eds3_avail.extendedDynamicState3RasterizationSamples != VK_FALSE) &&
+                                 (eds3_avail.extendedDynamicState3SampleMask != VK_FALSE) &&
+                                 (eds3_avail.extendedDynamicState3AlphaToCoverageEnable != VK_FALSE);
     const char *en_exts[64];
     uint32_t n_exts = 0u;
-    bool ext_gpl = false, ext_hic = false, ext_uil = false, ext_mesh = false;
+    bool ext_gpl = false, ext_hic = false, ext_uil = false, ext_dr_lr = false;
+    bool ext_so = false, ext_desc_buf = false, ext_mesh = false;
     bool ext_as = false, ext_rtp = false, ext_rq = false, ext_dgc = false;
     bool ext_cm = false, ext_bf16 = false, ext_fp8 = false, ext_deriv = false;
     bool ext_eds3 = false, ext_bary = false, ext_rob2 = false;
@@ -784,6 +848,14 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_TRY_EXT(VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME, ext_uil,
                !gm_vk_env_eq(&d->plat, "GARNET_NO_UNIFIED_LAYOUT", "1") &&
                uil_avail.unifiedImageLayouts != VK_FALSE);
+    GM_TRY_EXT(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME, ext_dr_lr,
+               !dr_killed && vk13_avail.dynamicRendering != VK_FALSE &&
+               dr_lr_avail.dynamicRenderingLocalRead != VK_FALSE);
+    GM_TRY_EXT(VK_EXT_SHADER_OBJECT_EXTENSION_NAME, ext_so,
+               !so_killed && so_avail.shaderObject != VK_FALSE);
+    GM_TRY_EXT(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME, ext_desc_buf,
+               !db_killed && desc_buf_avail.descriptorBuffer != VK_FALSE &&
+               vk12_avail.bufferDeviceAddress != VK_FALSE);
     GM_TRY_EXT(VK_EXT_MESH_SHADER_EXTENSION_NAME, ext_mesh,
                !is_ws && (mesh_avail.meshShader != VK_FALSE || mesh_avail.taskShader != VK_FALSE));
     GM_TRY_EXT(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, ext_as,
@@ -808,7 +880,8 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
                deriv_avail.computeDerivativeGroupQuads != VK_FALSE);
     GM_TRY_EXT(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, ext_eds3,
                eds3_avail.extendedDynamicState3PolygonMode != VK_FALSE ||
-               eds3_avail.extendedDynamicState3DepthClampEnable != VK_FALSE);
+               eds3_avail.extendedDynamicState3DepthClampEnable != VK_FALSE ||
+               (!so_killed && eds3_full_hw_ok));
     GM_TRY_EXT(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME, ext_bary,
                bary_avail.fragmentShaderBarycentric != VK_FALSE);
     GM_TRY_EXT(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME, ext_rob2,
@@ -828,7 +901,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         .computeFullSubgroups               = vk13_avail.computeFullSubgroups,
         .synchronization2                   = vk13_avail.synchronization2,
         .shaderZeroInitializeWorkgroupMemory = vk13_avail.shaderZeroInitializeWorkgroupMemory,
-        .dynamicRendering                   = vk13_avail.dynamicRendering,
+        .dynamicRendering                   = (!dr_killed && vk13_avail.dynamicRendering) ? VK_TRUE : VK_FALSE,
         .shaderIntegerDotProduct            = vk13_avail.shaderIntegerDotProduct,
         .maintenance4                       = vk13_avail.maintenance4,
     };
@@ -883,8 +956,28 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     };
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_en = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT,
-        .extendedDynamicState3PolygonMode      = ext_eds3 ? eds3_avail.extendedDynamicState3PolygonMode : VK_FALSE,
-        .extendedDynamicState3DepthClampEnable = ext_eds3 ? eds3_avail.extendedDynamicState3DepthClampEnable : VK_FALSE,
+        .extendedDynamicState3PolygonMode            = ext_eds3 ? eds3_avail.extendedDynamicState3PolygonMode : VK_FALSE,
+        .extendedDynamicState3DepthClampEnable       = ext_eds3 ? eds3_avail.extendedDynamicState3DepthClampEnable : VK_FALSE,
+        .extendedDynamicState3ColorBlendEnable       = (ext_eds3 && !so_killed) ? eds3_avail.extendedDynamicState3ColorBlendEnable : VK_FALSE,
+        .extendedDynamicState3ColorBlendEquation     = (ext_eds3 && !so_killed) ? eds3_avail.extendedDynamicState3ColorBlendEquation : VK_FALSE,
+        .extendedDynamicState3ColorWriteMask         = (ext_eds3 && !so_killed) ? eds3_avail.extendedDynamicState3ColorWriteMask : VK_FALSE,
+        .extendedDynamicState3RasterizationSamples   = (ext_eds3 && !so_killed) ? eds3_avail.extendedDynamicState3RasterizationSamples : VK_FALSE,
+        .extendedDynamicState3SampleMask             = (ext_eds3 && !so_killed) ? eds3_avail.extendedDynamicState3SampleMask : VK_FALSE,
+        .extendedDynamicState3AlphaToCoverageEnable  = (ext_eds3 && !so_killed) ? eds3_avail.extendedDynamicState3AlphaToCoverageEnable : VK_FALSE,
+    };
+    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR dr_lr_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR,
+        .dynamicRenderingLocalRead = ext_dr_lr ? dr_lr_avail.dynamicRenderingLocalRead : VK_FALSE,
+    };
+    VkPhysicalDeviceShaderObjectFeaturesEXT so_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT,
+        .shaderObject = ext_so ? so_avail.shaderObject : VK_FALSE,
+    };
+    VkPhysicalDeviceDescriptorBufferFeaturesEXT desc_buf_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,
+        .descriptorBuffer = ext_desc_buf ? desc_buf_avail.descriptorBuffer : VK_FALSE,
+        .descriptorBufferImageLayoutIgnored =
+            (ext_desc_buf && desc_buf_avail.descriptorBufferImageLayoutIgnored) ? VK_TRUE : VK_FALSE,
     };
     VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary_en = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR,
@@ -955,6 +1048,9 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_CHAIN_EN(ext_gpl, gpl_en);
     GM_CHAIN_EN(ext_hic, hic_en);
     GM_CHAIN_EN(ext_uil, uil_en);
+    GM_CHAIN_EN(ext_dr_lr, dr_lr_en);
+    GM_CHAIN_EN(ext_so, so_en);
+    GM_CHAIN_EN(ext_desc_buf, desc_buf_en);
     GM_CHAIN_EN(ext_mesh, mesh_en);
     GM_CHAIN_EN(ext_as, as_en);
     GM_CHAIN_EN(ext_rtp, rtp_en);
@@ -1100,12 +1196,28 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
                                                              bf16_en.shaderBFloat16CooperativeMatrix != VK_FALSE);
     d->feats.shader_float8                    = ext_fp8 && (fp8_en.shaderFloat8 != VK_FALSE ||
                                                             fp8_en.shaderFloat8CooperativeMatrix != VK_FALSE);
-    d->feats.extended_dynamic_state3          = ext_eds3;
+    d->feats.extended_dynamic_state3          = ext_eds3 && !so_killed && eds3_full_hw_ok;
     d->feats.eds3_polygon_mode                = ext_eds3 && eds3_en.extendedDynamicState3PolygonMode != VK_FALSE;
     d->feats.eds3_depth_clamp_enable          = ext_eds3 && eds3_en.extendedDynamicState3DepthClampEnable != VK_FALSE;
     d->feats.fragment_shader_barycentric      = ext_bary && bary_en.fragmentShaderBarycentric != VK_FALSE;
     d->feats.null_descriptor                  = ext_rob2 && rob2_en.nullDescriptor != VK_FALSE;
     d->feats.garnet_swmmac                    = d->feats.cooperative_matrix && !is_ws;
+    d->feats.dynamic_rendering                = vk13_en.dynamicRendering != VK_FALSE;
+    d->feats.dynamic_rendering_local_read     = ext_dr_lr && dr_lr_en.dynamicRenderingLocalRead != VK_FALSE;
+    d->feats.shader_object                    = ext_so && so_en.shaderObject != VK_FALSE;
+    d->feats.descriptor_buffer                = ext_desc_buf && desc_buf_en.descriptorBuffer != VK_FALSE;
+
+    /* Query VK_EXT_descriptor_buffer hardware sizes & alignments when negotiated. */
+    if (d->feats.descriptor_buffer && d->vk.get_pd_properties2) {
+        d->desc_buf_props.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT;
+        d->desc_buf_props.pNext = NULL;
+        VkPhysicalDeviceProperties2 p2 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &d->desc_buf_props,
+        };
+        d->vk.get_pd_properties2(d->pd, &p2);
+    }
 
     d->video_qfi[0] = video_plan.family[0];
     d->video_qfi[1] = video_plan.family[1];

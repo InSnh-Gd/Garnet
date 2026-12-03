@@ -100,6 +100,10 @@ typedef struct {
     bool draw_indirect_count;
     bool sampler_filter_minmax;
     bool uniform_buffer_standard_layout;
+    bool dynamic_rendering;
+    bool dynamic_rendering_local_read;
+    bool shader_object;
+    bool descriptor_buffer;
 } gm_vk_features_t;
 
 typedef struct {
@@ -136,6 +140,7 @@ typedef struct {
 
     VkPhysicalDeviceProperties        props;
     VkPhysicalDeviceMemoryProperties  mem_props;
+    VkPhysicalDeviceDescriptorBufferPropertiesEXT desc_buf_props;
     gm_vk_features_t     feats;
     gm_bar_policy_t      bar;
     gm_t1_telemetry_t    t1;

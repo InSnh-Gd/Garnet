@@ -1,0 +1,146 @@
+/*
+ * gm_desc_buffer.h - Pure C11 VK_EXT_descriptor_buffer GPU-VA ring allocator,
+ * direct vkGetDescriptorEXT writer, alignment/wraparound protection, and automatic
+ * fail-closed fallback to legacy Set-0/Set-1 descriptor pools.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef GARNET_METAL_CORE_GM_DESC_BUFFER_H
+#define GARNET_METAL_CORE_GM_DESC_BUFFER_H
+
+#include "gm_vk_device.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define GM_DB_DEFAULT_RES_RING_BYTES (4u * 1024u * 1024u)
+#define GM_DB_DEFAULT_SMP_RING_BYTES (512u * 1024u)
+#define GM_DB_MAX_FRAMES_IN_FLIGHT   16u
+
+typedef enum {
+    GM_DB_MODE_LEGACY_FALLBACK   = 0,
+    GM_DB_MODE_DESCRIPTOR_BUFFER = 1,
+} gm_db_mode_t;
+
+typedef struct {
+    uint64_t     serial;
+    VkDeviceSize bytes_used;
+} gm_db_frame_mark_t;
+
+typedef struct {
+    VkBuffer            buffer;
+    VkDeviceMemory      memory;
+    VkDeviceAddress     gpu_va;
+    uint8_t            *mapped;
+    VkDeviceSize        capacity;
+    VkDeviceSize        offset_alignment;
+    VkDeviceSize        head;
+    VkDeviceSize        tail;
+    VkDeviceSize        in_use;
+    VkDeviceSize        frame_bytes_accum;
+    bool                is_sampler_ring;
+
+    gm_db_frame_mark_t  marks[GM_DB_MAX_FRAMES_IN_FLIGHT];
+    uint32_t            mark_head;
+    uint32_t            mark_count;
+
+    /* Telemetry counters. */
+    uint64_t            alloc_count;
+    uint64_t            wrap_count;
+    uint64_t            overflow_fallbacks;
+    uint64_t            bytes_written;
+} gm_db_ring_t;
+
+typedef struct {
+    VkDeviceSize    offset;
+    VkDeviceSize    size;
+    uint8_t        *cpu_ptr;
+    VkDeviceAddress gpu_va;
+    bool            is_sampler;
+} gm_db_slice_t;
+
+typedef struct {
+    gm_vk_device_t                               *vkd;
+    gm_mutex_t                                    mu; /* Rank 5 */
+    gm_db_mode_t                                  mode;
+    gm_db_ring_t                                  res_ring;
+    gm_db_ring_t                                  smp_ring;
+    VkPhysicalDeviceDescriptorBufferPropertiesEXT props;
+
+    /* Telemetry counters. */
+    uint64_t                                      desc_buf_draws;
+    uint64_t                                      legacy_fallback_draws;
+    uint64_t                                      bind_ring_calls;
+    uint64_t                                      set_offset_calls;
+} gm_desc_buf_mgr_t;
+
+/* Capability & runtime kill-switch query (GARNET_DESC_BUFFER=0 forces legacy fallback). */
+bool gm_db_is_enabled(const gm_vk_device_t *vkd);
+
+/* Initialize manager; automatically falls back to GM_DB_MODE_LEGACY_FALLBACK if
+ * unavailable, killed via GARNET_DESC_BUFFER=0, or if GPU buffer allocation fails. */
+VkResult gm_db_mgr_init(gm_desc_buf_mgr_t *mgr,
+                        gm_vk_device_t *vkd,
+                        VkDeviceSize res_ring_bytes,
+                        VkDeviceSize smp_ring_bytes);
+
+void gm_db_mgr_destroy(gm_desc_buf_mgr_t *mgr);
+
+/* Descriptor byte-size lookup from hardware VkPhysicalDeviceDescriptorBufferPropertiesEXT. */
+size_t gm_db_descriptor_size(const gm_desc_buf_mgr_t *mgr, VkDescriptorType type);
+
+/* Sub-allocate an offset-aligned descriptor slice from resource or sampler ring.
+ * Returns false on ring exhaustion (caller automatically falls back to legacy Set-0/Set-1). */
+bool gm_db_alloc_resource_slice(gm_desc_buf_mgr_t *mgr,
+                                VkDeviceSize size_bytes,
+                                gm_db_slice_t *out_slice);
+bool gm_db_alloc_sampler_slice(gm_desc_buf_mgr_t *mgr,
+                               VkDeviceSize size_bytes,
+                               gm_db_slice_t *out_slice);
+
+/* Record frame submission watermark and reclaim completed GPU frames. */
+bool gm_db_end_frame(gm_desc_buf_mgr_t *mgr, uint64_t submit_serial);
+void gm_db_reclaim(gm_desc_buf_mgr_t *mgr, uint64_t completed_serial);
+
+/* Direct raw descriptor emission via vkGetDescriptorEXT into mapped GPU ring memory. */
+bool gm_db_write_buffer_desc(gm_desc_buf_mgr_t *mgr,
+                             const gm_db_slice_t *slice,
+                             VkDeviceSize binding_offset,
+                             VkDescriptorType type,
+                             VkDeviceAddress buf_va,
+                             VkDeviceSize range,
+                             VkFormat texel_format);
+
+bool gm_db_write_image_desc(gm_desc_buf_mgr_t *mgr,
+                            const gm_db_slice_t *slice,
+                            VkDeviceSize binding_offset,
+                            VkDescriptorType type,
+                            VkImageView view,
+                            VkImageLayout layout,
+                            VkSampler sampler);
+
+bool gm_db_write_sampler_desc(gm_desc_buf_mgr_t *mgr,
+                              const gm_db_slice_t *slice,
+                              VkDeviceSize binding_offset,
+                              VkSampler sampler);
+
+/* Command-buffer binding helpers (index 0 = resource ring, index 1 = sampler ring). */
+bool gm_db_cmd_bind_rings(gm_desc_buf_mgr_t *mgr, VkCommandBuffer cmd);
+bool gm_db_cmd_set_offsets(gm_desc_buf_mgr_t *mgr,
+                           VkCommandBuffer cmd,
+                           VkPipelineBindPoint bind_point,
+                           VkPipelineLayout layout,
+                           uint32_t first_set,
+                           uint32_t set_count,
+                           const uint32_t *buf_indices,
+                           const VkDeviceSize *offsets);
+
+/* Select draw binding path with automatic legacy Set-0/Set-1 fallback accounting. */
+gm_db_mode_t gm_db_select_draw_path(gm_desc_buf_mgr_t *mgr, bool slice_ok);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GARNET_METAL_CORE_GM_DESC_BUFFER_H */
