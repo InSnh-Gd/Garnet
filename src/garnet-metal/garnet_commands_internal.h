@@ -305,6 +305,8 @@ typedef struct {
     VkAttachmentDescription _attDescs[17];
     VkAttachmentReference _colorRefs[8];
     VkAttachmentReference _resolveRefs[8];
+    VkAttachmentReference _inputRefs[8];
+    VkImageView _colorAttViews[8];
     VkAttachmentReference _dsRef;
     VkClearValue _clears[17];
     uint32_t _attCount;
@@ -312,6 +314,7 @@ typedef struct {
     BOOL _hasResolve;
     BOOL _hasDepthAtt;
     BOOL _hasStencilAtt;
+    BOOL _hasStorageWrite;
     BOOL _passStartedOnce;
     VkRenderPass _contRp;
     NSMutableArray<RDNA4Texture *> *_passAtts;
@@ -383,6 +386,7 @@ typedef struct {
     uint32_t _iftMask;
     VkPipeline _boundPipe;
     gm_draw_dirty_t _dd;
+    BOOL _dispatchedAny;
     BOOL _ended;
     gm_pm4_compute_encoder_t _pm4Enc;
     BOOL _pm4Active;
@@ -405,6 +409,7 @@ typedef struct {
     NSString *_lbl;
     VkCommandBuffer _vkCmd;
     BOOL _hasDirtyManagedSync;
+    BOOL _blittedAny;
     BOOL _ended;
 }
 - (instancetype)initWithCB:(RDNA4CommandBuffer *)cb;

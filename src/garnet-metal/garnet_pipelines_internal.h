@@ -360,7 +360,13 @@ GARNET_INTERNAL_EXTERN VkDescriptorSetLayout rdna4_v4_bindless_layout(void);
 GARNET_INTERNAL_EXTERN VkDescriptorSet rdna4_v4_bindless_set(void);
 GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_texture(uint32_t slot, VkImageView view,
                                                             VkImageLayout layout, BOOL hasStorage);
+GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_texture_ex(uint32_t slot, VkImageView sampledView,
+                                                               VkImageLayout layout, VkImageView storageView);
+GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_texel(uint32_t slot, VkBufferView tv, BOOL writable);
+GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_storage_slot(uint32_t slot, VkImageView storageView);
 GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_sampler(uint32_t slot, VkSampler sampler);
+GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_sampler_triad(uint32_t slot, VkSampler plain,
+                                                                  VkSampler cmp, VkSampler intSmp);
 GARNET_INTERNAL_EXTERN PFN_vkCmdSetDepthWriteEnable  rdna4_vkCmdSetDepthWriteEnable;
 GARNET_INTERNAL_EXTERN PFN_vkCmdSetDepthCompareOp    rdna4_vkCmdSetDepthCompareOp;
 GARNET_INTERNAL_EXTERN PFN_vkCmdSetStencilTestEnable rdna4_vkCmdSetStencilTestEnable;
@@ -434,6 +440,19 @@ GARNET_INTERNAL_EXTERN BOOL gm_v4_bind_render_set0_dirty(RDNA4CommandBuffer *cb,
                                                          const id __unsafe_unretained *fAccelSlots,
                                                          gm_draw_dirty_t *dd,
                                                          gm_draw_cache_t *dc);
+GARNET_INTERNAL_EXTERN BOOL gm_v4_bind_render_set0_dirty_ex(RDNA4CommandBuffer *cb, id dev,
+                                                            VkCommandBuffer cmd, VkPipelineLayout layout,
+                                                            VkDescriptorSetLayout dsl, BOOL usePush,
+                                                            const rdna4x_v4_bind_plan_t *plan,
+                                                            const gm_stage_slots_t *vSlots,
+                                                            const gm_stage_slots_t *fSlots,
+                                                            const rdna4x_v4_stage_inputs_t *vIn,
+                                                            const rdna4x_v4_stage_inputs_t *fIn,
+                                                            const id __unsafe_unretained *vAccelSlots,
+                                                            const id __unsafe_unretained *fAccelSlots,
+                                                            const VkImageView colorAttViews[8],
+                                                            gm_draw_dirty_t *dd,
+                                                            gm_draw_cache_t *dc);
 GARNET_INTERNAL_EXTERN BOOL rdna4_stage_dsl(const void *refl, uint32_t set, VkShaderStageFlags stage,
                                             NSDictionary *meta, VkDescriptorSetLayout *dslOut,
                                             void *pbOut, uint32_t *npbOut,
@@ -442,6 +461,8 @@ GARNET_INTERNAL_EXTERN void rdna4_stage_set_buf(gm_stage_slots_t *st, uint32_t i
                                                 RDNA4Buffer *buf, uint64_t off);
 GARNET_INTERNAL_EXTERN VkRenderPass rdna4_mk_rp(const VkFormat *colorFmts, uint32_t colorCount,
                                                 VkFormat dsFmt, uint32_t samples);
+GARNET_INTERNAL_EXTERN VkRenderPass rdna4_mk_rp_ex(const VkFormat *colorFmts, uint32_t colorCount,
+                                                   VkFormat dsFmt, uint32_t samples, BOOL fetch);
 
 GARNET_INTERNAL_EXTERN RDNA4ComputePipelineState *rdna4_compute_pso_cache_get(id dev, id fn);
 GARNET_INTERNAL_EXTERN RDNA4ComputePipelineState *rdna4_compute_pso_cache_get_labeled(id dev, id fn, NSString *label);
@@ -478,17 +499,67 @@ static inline VkColorComponentFlags gm_mtl_write_mask_to_vk(MTLColorWriteMask ma
     return flags;
 }
 
+static inline uint32_t gm_fill_render_pass_deps(BOOL hasDS, BOOL fetch, VkSubpassDependency deps[3]) {
+    const VkPipelineStageFlags dsStage = hasDS
+        ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT) : 0u;
+    const VkAccessFlags dsWrite = hasDS ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : 0u;
+    const VkAccessFlags dsRW = hasDS
+        ? (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT) : 0u;
+    deps[0] = (VkSubpassDependency){
+        .srcSubpass = VK_SUBPASS_EXTERNAL,
+        .dstSubpass = 0u,
+        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | dsStage |
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | dsWrite |
+                         VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                         dsRW | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                         VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
+                         VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+    };
+    deps[1] = (VkSubpassDependency){
+        .srcSubpass = 0u,
+        .dstSubpass = VK_SUBPASS_EXTERNAL,
+        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | dsStage |
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | dsWrite | VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                         dsRW | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                         VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                         VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
+                         VK_ACCESS_INDEX_READ_BIT,
+    };
+    if (!fetch) return 2u;
+    deps[2] = (VkSubpassDependency){
+        .srcSubpass = 0u,
+        .dstSubpass = 0u,
+        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT |
+                         VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+    };
+    return 3u;
+}
+
 static inline VkAttachmentDescription gm_make_color_attachment_desc(VkFormat fmt, uint32_t samples) {
     VkAttachmentDescription d;
     memset(&d, 0, sizeof(d));
+    VkImageLayout lay = RDNA4R.unifiedLayouts
+        ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     d.format = fmt;
     d.samples = (VkSampleCountFlagBits)samples;
     d.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     d.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     d.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     d.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    d.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    d.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    d.initialLayout = lay;
+    d.finalLayout = lay;
     return d;
 }
 
@@ -496,14 +567,16 @@ static inline VkAttachmentDescription gm_make_ds_attachment_desc(VkFormat fmt, u
                                                                  BOOL hasDepth, BOOL hasStencil) {
     VkAttachmentDescription d;
     memset(&d, 0, sizeof(d));
+    VkImageLayout lay = RDNA4R.unifiedLayouts
+        ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     d.format = fmt;
     d.samples = (VkSampleCountFlagBits)samples;
     d.loadOp = hasDepth ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     d.storeOp = hasDepth ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
     d.stencilLoadOp = hasStencil ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     d.stencilStoreOp = hasStencil ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    d.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-    d.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    d.initialLayout = lay;
+    d.finalLayout = lay;
     return d;
 }
 

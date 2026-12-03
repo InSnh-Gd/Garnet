@@ -1355,9 +1355,27 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id descriptor,
     vdesc.struct_size = (uint32_t)sizeof(vdesc);
     MTLVertexDescriptor *mvd = [rpd respondsToSelector:@selector(vertexDescriptor)] ? rpd.vertexDescriptor : nil;
     if (mvd) {
+        uint32_t usedBufMask = 0u;
+        for (uint32_t i = 0u; i < RDNA4X_V4_MAX_VERTEX_ATTRIBUTES; ++i) {
+            MTLVertexAttributeDescriptor *ad = mvd.attributes[i];
+            if (!ad || ad.format == MTLVertexFormatInvalid) continue;
+            if (ad.bufferIndex < RDNA4X_V4_MAX_VERTEX_LAYOUTS) {
+                usedBufMask |= (1u << (uint32_t)ad.bufferIndex);
+            }
+            vattrs[vdesc.attribute_count++] = (rdna4x_v4_vertex_attribute_t){
+                .attribute_index = i,
+                .format = (uint32_t)ad.format,
+                .offset = (uint32_t)ad.offset,
+                .buffer_index = (uint32_t)ad.bufferIndex,
+            };
+        }
         for (uint32_t i = 0u; i < RDNA4X_V4_MAX_VERTEX_LAYOUTS; ++i) {
             MTLVertexBufferLayoutDescriptor *ld = mvd.layouts[i];
-            if (!ld || ld.stride == 0u) continue;
+            if (!ld) continue;
+            BOOL needed = ((usedBufMask >> i) & 1u) != 0u;
+            if (!needed && ld.stride == 0u && ld.stepFunction == MTLVertexStepFunctionPerVertex && ld.stepRate == 1u) {
+                continue;
+            }
             uint32_t stride = (ld.stride == MTLBufferLayoutStrideDynamic)
                 ? RDNA4X_V4_STRIDE_DYNAMIC : (uint32_t)ld.stride;
             vlayouts[vdesc.layout_count++] = (rdna4x_v4_vertex_buffer_layout_t){
@@ -1365,16 +1383,6 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id descriptor,
                 .stride = stride,
                 .step_function = (uint32_t)ld.stepFunction,
                 .step_rate = (uint32_t)ld.stepRate,
-            };
-        }
-        for (uint32_t i = 0u; i < RDNA4X_V4_MAX_VERTEX_ATTRIBUTES; ++i) {
-            MTLVertexAttributeDescriptor *ad = mvd.attributes[i];
-            if (!ad || ad.format == MTLVertexFormatInvalid) continue;
-            vattrs[vdesc.attribute_count++] = (rdna4x_v4_vertex_attribute_t){
-                .attribute_index = i,
-                .format = (uint32_t)ad.format,
-                .offset = (uint32_t)ad.offset,
-                .buffer_index = (uint32_t)ad.bufferIndex,
             };
         }
         if (vdesc.layout_count) vdesc.layouts = vlayouts;

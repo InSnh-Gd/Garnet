@@ -319,6 +319,74 @@ static void test_v021_unaligned_fill_and_constexpr_sampler_mgr(void) {
     assert(smgr.actual_count == 1u);
     gm_sampler_release(&smgr, s2);
     assert(smgr.actual_count == 0u);
+
+    /* 3. Set-1 sampler triad variants (ClampToBorderColor=5, ClampToZero=4, integer, unnormalized). */
+    gm_sampler_key_t k_border = {
+        .min_filter = 1u, .mag_filter = 1u, .mip_filter = 2u,
+        .s_addr = 5u, .t_addr = 5u, .r_addr = 0u,
+        .border_color = 2u, .normalized_coords = 1u,
+        .compare_func = 0u, .max_anisotropy = 4u,
+        .lod_min_clamp = 0.0f, .lod_max_clamp = 3.4e38f,
+    };
+    VkSampler sb = VK_NULL_HANDLE;
+    assert(gm_sampler_acquire(&smgr, &k_border, &sb) == VK_SUCCESS && sb != VK_NULL_HANDLE);
+    assert(mock.last_sampler_ci.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER);
+    assert(mock.last_sampler_ci.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER);
+    assert(mock.last_sampler_ci.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE);
+    assert(mock.last_sampler_ci.anisotropyEnable == VK_TRUE);
+    assert(mock.last_sampler_ci.maxLod == 1000.0f);
+    gm_sampler_release(&smgr, sb);
+
+    /* ClampToZero (4) overrides opaque border_color to transparent black. */
+    gm_sampler_key_t k_zero = k_border;
+    k_zero.s_addr = 4u;
+    VkSampler sz = VK_NULL_HANDLE;
+    assert(gm_sampler_acquire(&smgr, &k_zero, &sz) == VK_SUCCESS && sz != VK_NULL_HANDLE);
+    assert(mock.last_sampler_ci.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER);
+    assert(mock.last_sampler_ci.borderColor == VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK);
+    gm_sampler_release(&smgr, sz);
+
+    /* Integer variant forces NEAREST filter/mip, INT border color, normalized coords, no aniso/compare. */
+    gm_sampler_key_t k_int = k_border;
+    k_int.border_color = 1u;
+    k_int.normalized_coords = 0u;
+    k_int.is_compare_variant = 1u;
+    k_int.is_integer_variant = 1u;
+    VkSampler sint = VK_NULL_HANDLE;
+    assert(gm_sampler_acquire(&smgr, &k_int, &sint) == VK_SUCCESS && sint != VK_NULL_HANDLE);
+    assert(mock.last_sampler_ci.magFilter == VK_FILTER_NEAREST);
+    assert(mock.last_sampler_ci.minFilter == VK_FILTER_NEAREST);
+    assert(mock.last_sampler_ci.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST);
+    assert(mock.last_sampler_ci.borderColor == VK_BORDER_COLOR_INT_OPAQUE_BLACK);
+    assert(mock.last_sampler_ci.anisotropyEnable == VK_FALSE);
+    assert(mock.last_sampler_ci.compareEnable == VK_FALSE);
+    assert(mock.last_sampler_ci.unnormalizedCoordinates == VK_FALSE);
+    gm_sampler_release(&smgr, sint);
+
+    /* Unnormalized float variant clamps minLod=maxLod=0 and disables anisotropy/compare. */
+    gm_sampler_key_t k_unnorm = k_border;
+    k_unnorm.normalized_coords = 0u;
+    k_unnorm.is_compare_variant = 1u;
+    VkSampler sun = VK_NULL_HANDLE;
+    assert(gm_sampler_acquire(&smgr, &k_unnorm, &sun) == VK_SUCCESS && sun != VK_NULL_HANDLE);
+    assert(mock.last_sampler_ci.unnormalizedCoordinates == VK_TRUE);
+    assert(mock.last_sampler_ci.minLod == 0.0f && mock.last_sampler_ci.maxLod == 0.0f);
+    assert(mock.last_sampler_ci.anisotropyEnable == VK_FALSE);
+    assert(mock.last_sampler_ci.compareEnable == VK_FALSE);
+    gm_sampler_release(&smgr, sun);
+
+    /* 4. Unified GENERAL->GENERAL barrier covers color, depth/stencil, fragment, compute, and transfer. */
+    gm_layout_barrier_t lb = gm_tex_layout_barrier(VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, true);
+    assert((lb.src_stage & VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT) != 0u);
+    assert((lb.src_stage & VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT) != 0u);
+    assert((lb.src_stage & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) != 0u);
+    assert((lb.src_stage & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) != 0u);
+    assert((lb.dst_stage & VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT) != 0u);
+    assert((lb.dst_stage & VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT) != 0u);
+    assert((lb.src_access & VK_ACCESS_MEMORY_WRITE_BIT) != 0u);
+    assert((lb.dst_access & (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)) ==
+           (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT));
+
     gm_sampler_mgr_destroy(&smgr);
 
     gm_vk_device_close(&vkd);

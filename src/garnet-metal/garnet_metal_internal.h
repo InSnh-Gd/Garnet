@@ -795,12 +795,20 @@ GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_mtl4_tensor_matrix_range(RDNA4Buffer *
 GARNET_INTERNAL_EXTERN RDNA4Texture *rdna4_v4_lookup_texture(uint64_t resId, id dev);
 GARNET_INTERNAL_EXTERN RDNA4SamplerState *rdna4_v4_lookup_sampler(uint64_t resId, id dev);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *tex);
+GARNET_INTERNAL_EXTERN uint32_t rdna4_v4_texture_level_base(RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_texture_release(RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_register_sampler_state(RDNA4SamplerState *smp, uint64_t token);
-GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_sampler_storage_resource_id(RDNA4SamplerStorage *st);
+GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_sampler_storage_resource_id(id st);
 GARNET_INTERNAL_EXTERN void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler samp);
 GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_texture(uint32_t slot, VkImageView view, VkImageLayout layout, BOOL hasStorage);
+GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_texture_ex(uint32_t slot, VkImageView sampledView, VkImageLayout layout, VkImageView storageView);
+GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_texel(uint32_t slot, VkBufferView tv, BOOL writable);
+GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_storage_slot(uint32_t slot, VkImageView storageView);
+GARNET_INTERNAL_EXTERN uint32_t rdna4_v4_bindless_alloc_level_run(const VkImageView *views, uint32_t count,
+                                                                  uint64_t completedSerial, uint32_t *outRunId);
+GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_retire_level_run(uint32_t runId, uint64_t retireSerial);
 GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_sampler(uint32_t slot, VkSampler sampler);
+GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_sampler_triad(uint32_t slot, VkSampler plain, VkSampler cmp, VkSampler intSmp);
 GARNET_INTERNAL_EXTERN VkResult rdna4_fence_take(VkFence *out);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_mtl_fence_take(RDNA4Fence *f);
 GARNET_INTERNAL_EXTERN void rdna4_fence_give(VkFence f);
@@ -813,6 +821,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_event_failed(id ev, uint64_t val);
 GARNET_INTERNAL_EXTERN void rdna4_event_fail_signals(NSArray *unsignaled);
 GARNET_INTERNAL_EXTERN void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImageLayout layout);
 GARNET_INTERNAL_EXTERN void rdna4_tex_to_compute(VkCommandBuffer cmd, RDNA4Texture *tex, VkImageLayout layout);
+GARNET_INTERNAL_EXTERN void rdna4_tex_mark_written(RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN BOOL rdna4_tex_needs_host_upload(RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN void rdna4_tex_sync_host_upload(VkCommandBuffer cmd, RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN MTLAccelerationStructureSizes rdna4_rt_device_sizes(id dev, MTLAccelerationStructureDescriptor *descriptor);
@@ -843,6 +852,8 @@ typedef struct {
 
 typedef struct {
     VkImageCreateInfo create;
+    VkImageFormatListCreateInfo fmtList;
+    VkFormat fmtListVals[2];
     const RDNA4Fmt *fmt;
     rdna4td_plan_t td;
     BOOL canRT;
@@ -1004,10 +1015,14 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     BOOL _viewSwz;
     _Atomic uint32_t _v4HeapIdx;
     _Atomic uint32_t _v4LevelBase;
+    uint32_t _v4LevelRunCount;
     NSMutableDictionary *_lvViews;
+    NSMutableDictionary *_stViews;
     VkImage _img;
     VkImageView _view;
     VkImageLayout _layout;
+    BOOL _writtenDirty;
+    BOOL _gpuDirty;
     RDNA4Mem _mem;
     IOSurfaceRef _ios;
     uint32_t _iosId;
@@ -1072,6 +1087,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
 - (VkImage)vkImage;
 - (VkImageView)vkView;
 - (VkImageView)rdna4AttachmentViewLevel:(NSUInteger)level slice:(NSUInteger)slice layerCount:(NSUInteger)layerCount;
+- (VkImageView)rdna4StorageViewForMip:(uint32_t)lv;
 - (BOOL)rdna4IsIOS;
 - (BOOL)rdna4IOSLinear;
 - (BOOL)rdna4HostReadOnly;
@@ -1174,6 +1190,8 @@ GARNET_INTERNAL_EXTERN void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t
     id _dev;
     NSString *_lbl;
     VkSampler _smp;
+    VkSampler _smpCmp;
+    VkSampler _smpInt;
     gm_sampler_key_t _key;
     uint64_t _v4ResId;
     BOOL _supportArgumentBuffers;

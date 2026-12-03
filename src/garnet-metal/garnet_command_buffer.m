@@ -17,6 +17,8 @@
 GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t, BOOL forceSync) {
     (void)forceSync;
     if (!t) return YES;
+    RDNA4Texture *root = t;
+    while (root && root->_parentTex) root = root->_parentTex;
     if (rdna4nc_drop_write(t->_hostReadOnly ? 1 : 0)) {
         return NO;
     }
@@ -29,7 +31,8 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t
         const RDNA4Fmt *bf = rdna4_fmt(t->_pf);
         uint32_t bbpp = (bf && bf->bpp) ? bf->bpp : 4u;
         uint32_t browPixels = (t->_bufBpr >= t->_w * bbpp) ? (uint32_t)(t->_bufBpr / bbpp) : (uint32_t)t->_w;
-        rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkImageLayout srcLay = rdna4_use_layout(t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        rdna4_tex_to(cmd, t, srcLay);
         VkBufferImageCopy bbic = {
             .bufferOffset = (VkDeviceSize)t->_bufOff,
             .bufferRowLength = browPixels,
@@ -44,12 +47,13 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t
             .imageExtent = { (uint32_t)(t->_w ?: 1u), (uint32_t)(t->_h ?: 1u), 1u },
         };
         if (RDNA4R.coreDev.vk.cmd_copy_image_to_buffer) {
-            RDNA4R.coreDev.vk.cmd_copy_image_to_buffer(cmd, t->_img,
-                                                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            RDNA4R.coreDev.vk.cmd_copy_image_to_buffer(cmd, t->_img, srcLay,
                                                        t->_parentBuf->_buf, 1u, &bbic);
         }
         gm_emit_transfer_to_host_barrier(cmd);
-        rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        rdna4_tex_to(cmd, t, rdna4_use_layout(t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+        if (root) root->_gpuDirty = NO;
+        t->_gpuDirty = NO;
         return YES;
     }
     if ([t rdna4IOSLinear]) return YES;
@@ -59,7 +63,8 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t
     const RDNA4Fmt *f = rdna4_fmt(t->_pf);
     uint32_t bpp = (f && f->bpp) ? f->bpp : 4u;
     uint32_t rowPixels = t->_iosBpr ? (uint32_t)(t->_iosBpr / bpp) : (uint32_t)t->_w;
-    rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkImageLayout srcLay = rdna4_use_layout(t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    rdna4_tex_to(cmd, t, srcLay);
     VkBufferImageCopy bic = {
         .bufferOffset = 0u,
         .bufferRowLength = rowPixels,
@@ -74,12 +79,11 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t
         .imageExtent = { (uint32_t)(t->_w ?: 1), (uint32_t)(t->_h ?: 1), 1u },
     };
     if (RDNA4R.coreDev.vk.cmd_copy_image_to_buffer) {
-        RDNA4R.coreDev.vk.cmd_copy_image_to_buffer(cmd, t->_img,
-                                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        RDNA4R.coreDev.vk.cmd_copy_image_to_buffer(cmd, t->_img, srcLay,
                                                    t->_iosStaging->_buf, 1u, &bic);
     }
     gm_emit_transfer_to_host_barrier(cmd);
-    rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    rdna4_tex_to(cmd, t, rdna4_use_layout(t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
     return YES;
 }
 
@@ -102,6 +106,7 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
             }
             IOSurfaceUnlock(t->_ios, 0, NULL);
             t->_iosLastSeed = IOSurfaceGetSeed(t->_ios);
+            t->_gpuDirty = NO;
         }
     }
 }
@@ -1320,9 +1325,11 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     if ([fence isKindOfClass:RDNA4Fence.class]) {
         atomic_store_explicit(&((RDNA4Fence *)fence)->_serial, _core.cb_id ?: 1ull, memory_order_release);
     }
+    if (_vk != VK_NULL_HANDLE) rdna4_full_barrier(_vk);
 }
 - (void)rdna4WaitForFence:(id<MTLFence>)fence {
     if ([fence isKindOfClass:RDNA4Fence.class]) (void)rdna4_mtl_fence_take((RDNA4Fence *)fence);
+    if (_vk != VK_NULL_HANDLE) rdna4_full_barrier(_vk);
 }
 - (BOOL)rdna4HasArgumentWrites { return _argumentTable != nil; }
 - (void)rdna4ArgumentCheckpoint {}

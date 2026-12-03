@@ -12,9 +12,25 @@ static VkSamplerAddressMode gm_vk_addr_mode(uint8_t m) {
     case 1u: return VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
     case 2u: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
     case 3u: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
-    case 4u: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+    case 4u: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER; /* ClampToZero */
+    case 5u: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER; /* ClampToBorderColor */
     default: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     }
+}
+
+static VkBorderColor gm_vk_border_color(uint8_t s, uint8_t t, uint8_t r,
+                                        uint8_t border, bool is_integer) {
+    const bool clamp_zero = (s == 4u || t == 4u || r == 4u);
+    if (clamp_zero || border == 0u) {
+        return is_integer ? VK_BORDER_COLOR_INT_TRANSPARENT_BLACK
+                          : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+    }
+    if (border == 1u) {
+        return is_integer ? VK_BORDER_COLOR_INT_OPAQUE_BLACK
+                          : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+    }
+    return is_integer ? VK_BORDER_COLOR_INT_OPAQUE_WHITE
+                      : VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
 }
 
 void gm_sampler_mgr_init(gm_sampler_mgr_t *mgr, gm_vk_device_t *vkd, uint32_t max_budget) {
@@ -121,22 +137,35 @@ VkResult gm_sampler_acquire(gm_sampler_mgr_t *mgr, const gm_sampler_key_t *k, Vk
     if (!mgr || !mgr->vkd || !gm_sampler_key_valid(k) || !out)
         return VK_ERROR_INITIALIZATION_FAILED;
 
+    const bool is_int = (k->is_integer_variant != 0u);
+    const bool unnorm = (!is_int && k->normalized_coords == 0u);
+    const bool no_mip = (k->mip_filter == 0u || unnorm);
+    const float clamped_max_lod = no_mip ? 0.0f
+        : (k->lod_max_clamp > 1000.0f ? 1000.0f : k->lod_max_clamp);
+    const bool allow_aniso = (!is_int && !unnorm && k->max_anisotropy > 1u);
+    const bool allow_cmp = (!is_int && !unnorm && k->is_compare_variant != 0u);
+
     VkSamplerCreateInfo sci = {
         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-        .magFilter = k->mag_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
-        .minFilter = k->min_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
-        .mipmapMode = (k->mip_filter == 2u) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .magFilter = is_int ? VK_FILTER_NEAREST
+                            : (k->mag_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST),
+        .minFilter = is_int ? VK_FILTER_NEAREST
+                            : (k->min_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST),
+        .mipmapMode = (is_int || unnorm) ? VK_SAMPLER_MIPMAP_MODE_NEAREST
+                                         : ((k->mip_filter == 2u) ? VK_SAMPLER_MIPMAP_MODE_LINEAR
+                                                                  : VK_SAMPLER_MIPMAP_MODE_NEAREST),
         .addressModeU = gm_vk_addr_mode(k->s_addr),
         .addressModeV = gm_vk_addr_mode(k->t_addr),
         .addressModeW = gm_vk_addr_mode(k->r_addr),
-        .mipLodBias = k->mip_lod_bias,
-        .anisotropyEnable = (k->max_anisotropy > 1u) ? VK_TRUE : VK_FALSE,
-        .maxAnisotropy = (float)k->max_anisotropy,
-        .compareEnable = k->is_compare_variant ? VK_TRUE : VK_FALSE,
-        .compareOp = gm_depth_compare_op(k->compare_func),
-        .minLod = k->lod_min_clamp,
-        .maxLod = (k->mip_filter == 0u) ? 0.0f : k->lod_max_clamp,
-        .unnormalizedCoordinates = k->normalized_coords ? VK_FALSE : VK_TRUE,
+        .mipLodBias = unnorm ? 0.0f : k->mip_lod_bias,
+        .anisotropyEnable = allow_aniso ? VK_TRUE : VK_FALSE,
+        .maxAnisotropy = allow_aniso ? (float)k->max_anisotropy : 1.0f,
+        .compareEnable = allow_cmp ? VK_TRUE : VK_FALSE,
+        .compareOp = allow_cmp ? gm_depth_compare_op(k->compare_func) : VK_COMPARE_OP_NEVER,
+        .minLod = no_mip ? 0.0f : k->lod_min_clamp,
+        .maxLod = clamped_max_lod,
+        .borderColor = gm_vk_border_color(k->s_addr, k->t_addr, k->r_addr, k->border_color, is_int),
+        .unnormalizedCoordinates = unnorm ? VK_TRUE : VK_FALSE,
     };
     return gm_sampler_acquire_with_ci(mgr, k, &sci, out);
 }

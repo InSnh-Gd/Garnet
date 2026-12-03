@@ -66,6 +66,7 @@ typedef struct {
     char            last_enabled_exts[96][64];
     uint32_t        unaligned_fill_errors;
     VkPipelineStageFlags last_barrier_dst_stage;
+    VkSamplerCreateInfo  last_sampler_ci;
     uint32_t        last_dispatch_grid[3];
     uint32_t        double_free_errors;
 
