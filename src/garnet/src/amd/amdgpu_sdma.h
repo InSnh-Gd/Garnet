@@ -32,7 +32,7 @@ constexpr uint32_t kSDMAWBExtWptrOffset     = 0x100u;
 constexpr uint32_t kSDMAWBExtFenceOffset    = 0x140u;
 
 constexpr uint32_t kSDMA1_REG_OFFSET         = 0x600u;
-constexpr uint32_t kSDMA1_HYP_DEC_REG_OFFSET = 0x30u;
+constexpr uint32_t kSDMA1_HYP_DEC_REG_OFFSET = 0x20u;
 constexpr uint32_t kSDMA0_HYP_DEC_REG_START  = 0x5880u;
 constexpr uint32_t kSDMA0_HYP_DEC_REG_END    = 0x589au;
 constexpr uint32_t kSDMA_QUEUE_STRIDE        = 0x80u;

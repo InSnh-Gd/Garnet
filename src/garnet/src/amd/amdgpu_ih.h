@@ -22,16 +22,16 @@ constexpr uint32_t kIHEntryBytes       = kIHEntryDwords * 4u;
 // OSSSYS v7.0.0 register dword offsets (osssys_7_0_0_offset.h, BASE_IDX 0).
 namespace IHRegs {
     constexpr uint32_t IH_RB_CNTL                 = 0x0080u;
-    constexpr uint32_t IH_RB_BASE                 = 0x0081u;
-    constexpr uint32_t IH_RB_BASE_HI              = 0x0082u;
-    constexpr uint32_t IH_RB_RPTR                 = 0x0083u;
-    constexpr uint32_t IH_RB_WPTR                 = 0x0084u;
+    constexpr uint32_t IH_RB_RPTR                 = 0x0081u;
+    constexpr uint32_t IH_RB_WPTR                 = 0x0082u;
+    constexpr uint32_t IH_RB_BASE                 = 0x0083u;
+    constexpr uint32_t IH_RB_BASE_HI              = 0x0084u;
     constexpr uint32_t IH_RB_WPTR_ADDR_HI         = 0x0085u;
     constexpr uint32_t IH_RB_WPTR_ADDR_LO         = 0x0086u;
     constexpr uint32_t IH_DOORBELL_RPTR           = 0x0087u;
-    constexpr uint32_t IH_STORM_CLIENT_LIST_CNTL  = 0x008Cu;
-    constexpr uint32_t IH_INT_FLOOD_CNTL          = 0x008Fu;
-    constexpr uint32_t IH_MSI_STORM_CTRL          = 0x0090u;
+    constexpr uint32_t IH_STORM_CLIENT_LIST_CNTL  = 0x00AAu;
+    constexpr uint32_t IH_INT_FLOOD_CNTL          = 0x00D5u;
+    constexpr uint32_t IH_MSI_STORM_CTRL          = 0x00F1u;
 }
 
 // OSSSYS v7.0.0 field shifts (osssys_7_0_0_sh_mask.h).
@@ -39,6 +39,7 @@ constexpr uint32_t kIH_RB_CNTL__RB_ENABLE__SHIFT            = 0u;
 constexpr uint32_t kIH_RB_CNTL__RB_SIZE__SHIFT              = 1u;
 constexpr uint32_t kIH_RB_CNTL__WPTR_WRITEBACK_ENABLE__SHIFT = 8u;
 constexpr uint32_t kIH_RB_CNTL__WPTR_OVERFLOW_ENABLE__SHIFT = 16u;
+constexpr uint32_t kIH_RB_CNTL__ENABLE_INTR__SHIFT          = 17u;
 constexpr uint32_t kIH_RB_CNTL__MC_SNOOP__SHIFT             = 20u;
 constexpr uint32_t kIH_RB_CNTL__RPTR_REARM__SHIFT           = 21u;
 constexpr uint32_t kIH_RB_CNTL__MC_SPACE__SHIFT             = 28u;
@@ -47,7 +48,7 @@ constexpr uint32_t kIH_RB_CNTL_MC_SPACE_BUS_ADDR            = 2u;
 
 constexpr uint32_t kIH_RB_WPTR__RB_OVERFLOW__SHIFT          = 0u;
 constexpr uint32_t kIH_STORM_CLIENT_LIST_CNTL__CLIENT18_IS_STORM_CLIENT__SHIFT = 18u;
-constexpr uint32_t kIH_INT_FLOOD_CNTL__FLOOD_CNTL_ENABLE__SHIFT                = 0u;
+constexpr uint32_t kIH_INT_FLOOD_CNTL__FLOOD_CNTL_ENABLE__SHIFT                = 3u;
 constexpr uint32_t kIH_MSI_STORM_CTRL__DELAY__SHIFT                            = 0u;
 
 struct IHEntry {

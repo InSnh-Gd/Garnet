@@ -106,8 +106,14 @@ ih_toggle(const DeviceContext &dev, IHContext &ih, bool enable)
     if (!dev.ip.isResolved(IPBlock::OSSSYS)) return kIOReturnNotReady;
     const uint32_t reg = SOC15_REG_OFFSET(dev, IPBlock::OSSSYS, IHRegs::IH_RB_CNTL);
     uint32_t v = RREG32(dev, reg);
-    if (enable) v |=  (1u << kIH_RB_CNTL__RB_ENABLE__SHIFT);
-    else        v &= ~(1u << kIH_RB_CNTL__RB_ENABLE__SHIFT);
+    if (enable) {
+        v |= (1u << kIH_RB_CNTL__RB_ENABLE__SHIFT);
+        if (ih.enable_cpu_intr) v |=  (1u << kIH_RB_CNTL__ENABLE_INTR__SHIFT);
+        else                    v &= ~(1u << kIH_RB_CNTL__ENABLE_INTR__SHIFT);
+    } else {
+        v &= ~(1u << kIH_RB_CNTL__RB_ENABLE__SHIFT);
+        v &= ~(1u << kIH_RB_CNTL__ENABLE_INTR__SHIFT);
+    }
     WREG32(dev, reg, v);
     ih.enabled = enable;
     return kIOReturnSuccess;
@@ -125,6 +131,7 @@ ih_enable_ring(const DeviceContext &dev, IHContext &ih)
     const uint32_t wptrReg   = SOC15_REG_OFFSET(dev, IPBlock::OSSSYS, IHRegs::IH_RB_WPTR);
     const uint32_t wptrLoReg = SOC15_REG_OFFSET(dev, IPBlock::OSSSYS, IHRegs::IH_RB_WPTR_ADDR_LO);
     const uint32_t wptrHiReg = SOC15_REG_OFFSET(dev, IPBlock::OSSSYS, IHRegs::IH_RB_WPTR_ADDR_HI);
+    const uint32_t dbReg     = SOC15_REG_OFFSET(dev, IPBlock::OSSSYS, IHRegs::IH_DOORBELL_RPTR);
 
     WREG32(dev, baseReg,   static_cast<uint32_t>((ih.ring_bus >> 8) & 0xFFFFFFFFULL));
     WREG32(dev, baseHiReg, static_cast<uint32_t>((ih.ring_bus >> 40) & 0xFFULL));
@@ -136,14 +143,17 @@ ih_enable_ring(const DeviceContext &dev, IHContext &ih)
     cntl |= (1u << kIH_RB_CNTL__WPTR_OVERFLOW_ENABLE__SHIFT);
     cntl |= (1u << kIH_RB_CNTL__WPTR_WRITEBACK_ENABLE__SHIFT);
     cntl |= (1u << kIH_RB_CNTL__MC_SNOOP__SHIFT);
-    cntl |= (1u << kIH_RB_CNTL__RPTR_REARM__SHIFT);
+    if (ih.enable_cpu_intr) {
+        cntl |= (1u << kIH_RB_CNTL__RPTR_REARM__SHIFT);
+    }
     WREG32(dev, cntlReg, cntl);
 
     WREG32(dev, wptrLoReg, static_cast<uint32_t>(ih.wptr_shadow_bus & 0xFFFFFFFCULL));
-    WREG32(dev, wptrHiReg, static_cast<uint32_t>((ih.wptr_shadow_bus >> 32) & 0xFFULL));
+    WREG32(dev, wptrHiReg, static_cast<uint32_t>((ih.wptr_shadow_bus >> 32) & 0xFFFFULL));
 
     WREG32(dev, rptrReg, 0u);
     WREG32(dev, wptrReg, 0u);
+    WREG32(dev, dbReg, 0u);
     ih.rptr = 0u;
     if (ih.wptr_shadow_cpu) {
         __atomic_store_n(ih.wptr_shadow_cpu, 0u, __ATOMIC_RELEASE);
@@ -225,6 +235,7 @@ ih_drain(const DeviceContext &dev, IHContext &ih, IHDispatchFn dispatch, void *u
     }
 
     wptr &= ih.ptr_mask;
+    sysmem_rmb();
     uint32_t processed = 0u;
     const uint32_t maxPerDrain = ih.ring_size_bytes / kIHEntryBytes;
     while (ih.rptr != wptr && processed < maxPerDrain) {

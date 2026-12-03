@@ -19,19 +19,19 @@ struct GMCContext;
 
 // GC v12.0 RLC register offsets (gc_12_0_0_offset.h).
 namespace GCRegs {
-    constexpr uint32_t CP_STAT                  = 0x0DA8u; // GC BASE_IDX 0
+    constexpr uint32_t CP_STAT                  = 0x0F40u; // GC BASE_IDX 0
     constexpr uint32_t RLC_SAFE_MODE            = 0x0980u; // GC BASE_IDX 1
+    constexpr uint32_t RLC_CSIB_ADDR_LO         = 0x0987u; // GC BASE_IDX 1
+    constexpr uint32_t RLC_CSIB_ADDR_HI         = 0x0988u; // GC BASE_IDX 1
+    constexpr uint32_t RLC_CSIB_LENGTH          = 0x0989u; // GC BASE_IDX 1
     constexpr uint32_t RLC_CGTT_MGCG_OVERRIDE   = 0x4C48u; // GC BASE_IDX 1
     constexpr uint32_t RLC_CGCG_CGLS_CTRL       = 0x4C49u; // GC BASE_IDX 1
+    constexpr uint32_t RLC_SRM_CNTL             = 0x4C80u; // GC BASE_IDX 1
     constexpr uint32_t RLC_CGCG_CGLS_CTRL_3D    = 0x4CC5u; // GC BASE_IDX 1
-    constexpr uint32_t RLC_SRM_CNTL             = 0x4D01u; // GC BASE_IDX 1
     constexpr uint32_t RLC_RLCS_BOOTLOAD_STATUS = 0x4E7Cu; // GC BASE_IDX 1
-    constexpr uint32_t RLC_CSIB_ADDR_HI         = 0x4F24u; // GC BASE_IDX 1
-    constexpr uint32_t RLC_CSIB_ADDR_LO         = 0x4F25u; // GC BASE_IDX 1
-    constexpr uint32_t RLC_CSIB_LENGTH          = 0x4F26u; // GC BASE_IDX 1
 }
 
-constexpr uint32_t kRLC_RLCS_BOOTLOAD_STATUS__BOOTLOAD_COMPLETE_MASK = 0x00000001u;
+constexpr uint32_t kRLC_RLCS_BOOTLOAD_STATUS__BOOTLOAD_COMPLETE_MASK = 0x80000000u;
 constexpr uint32_t RLC_SRM_CNTL__SRM_ENABLE_MASK                     = 0x00000001u;
 constexpr uint32_t RLC_SRM_CNTL__AUTO_INCR_ADDR_MASK                 = 0x00000002u;
 

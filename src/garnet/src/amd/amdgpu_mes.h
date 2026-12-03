@@ -42,7 +42,7 @@ constexpr uint32_t kMES_OversubTimerMinVersion     = 0x8bu;
 constexpr uint32_t kMES_SchCtxBytes                = 4096u;
 constexpr uint32_t kMES_StatusFenceBytes           = 4096u;
 constexpr uint32_t kMES_PriorityLevels             = 5u;
-constexpr uint32_t kMES_AggregatedDoorbellsBase    = 0x100u;
+constexpr uint32_t kMES_AggregatedDoorbellsBase    = 0x1A0u;
 
 enum class MESPipe : uint32_t {
     Sched = 0,
