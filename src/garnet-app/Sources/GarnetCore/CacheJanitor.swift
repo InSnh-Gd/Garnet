@@ -569,7 +569,7 @@ public enum CacheJanitor {
     public static func collectStatus(
         options: CacheJanitorOptions = CacheJanitorOptions(),
         env: HostEnvironment = HostEnvironment(),
-        pidAlive: @Sendable (Int32) -> Bool = defaultPidAlive
+        pidAlive: @Sendable (Int32) -> Bool = { CacheJanitor.defaultPidAlive($0) }
     ) throws -> CacheStatusReport {
         try validateOptions(options)
         let tiers = try resolveManagedTiers(options: options, env: env)
@@ -622,7 +622,7 @@ public enum CacheJanitor {
     public static func prune(
         options: CacheJanitorOptions = CacheJanitorOptions(),
         env: HostEnvironment = HostEnvironment(),
-        pidAlive: @Sendable (Int32) -> Bool = defaultPidAlive
+        pidAlive: @Sendable (Int32) -> Bool = { CacheJanitor.defaultPidAlive($0) }
     ) throws -> CachePruneReport {
         try validateOptions(options)
         if options.background {
@@ -1757,28 +1757,19 @@ public enum CacheJanitor {
 
     private static func queryFreeDiskBytes(tiers: [ManagedTier]) -> UInt64? {
         for tier in tiers {
-            if let bytes = statvfsFreeBytes(forPathOrAncestor: tier.path) {
+            if let bytes = availableDiskBytes(forPathOrAncestor: tier.path) {
                 return bytes
             }
         }
-        return statvfsFreeBytes(forPathOrAncestor: "/")
+        return availableDiskBytes(forPathOrAncestor: "/")
     }
 
-    private static func statvfsFreeBytes(forPathOrAncestor path: String) -> UInt64? {
+    private static func availableDiskBytes(forPathOrAncestor path: String) -> UInt64? {
         var cursor = URL(fileURLWithPath: path)
         for _ in 0..<16 {
-            var vfs = statvfs()
-            #if canImport(Darwin)
-            let rc = Darwin.statvfs(cursor.path, &vfs)
-            #elseif canImport(Glibc)
-            let rc = Glibc.statvfs(cursor.path, &vfs)
-            #else
-            let rc: Int32 = -1
-            #endif
-            if rc == 0 {
-                let blockSize = vfs.f_frsize > 0 ? UInt64(vfs.f_frsize) : UInt64(vfs.f_bsize)
-                let (bytes, overflow) = UInt64(vfs.f_bavail).multipliedReportingOverflow(by: blockSize)
-                return overflow ? UInt64.max : bytes
+            if let attrs = try? FileManager.default.attributesOfFileSystem(forPath: cursor.path),
+               let freeNum = attrs[.systemFreeSize] as? NSNumber {
+                return freeNum.uint64Value
             }
             let parent = cursor.deletingLastPathComponent()
             if parent.path == cursor.path { break }

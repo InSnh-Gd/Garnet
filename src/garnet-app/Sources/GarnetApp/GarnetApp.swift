@@ -216,6 +216,7 @@ final class GarnetAppModel: ObservableObject {
     @Published var vulkanActionFailed: Bool = false
 
     @Published var cacheStatus: CacheStatusReport?
+    @Published var isLoadingCacheStatus: Bool = false
     @Published var isRunningCacheAction: Bool = false
     @Published var cacheActionMessage: String = ""
     @Published var cacheActionFailed: Bool = false
@@ -998,13 +999,31 @@ final class GarnetAppModel: ObservableObject {
     }
 
     func refreshCacheStatus() {
+        guard !isLoadingCacheStatus else { return }
+        isLoadingCacheStatus = true
         let currentEnv = env
         Task { [weak self] in
-            let report: CacheStatusReport? = await Task.detached {
-                try? CacheJanitor.collectStatus(env: currentEnv)
+            let outcome: Result<CacheStatusReport, Error> = await Task.detached {
+                do {
+                    return .success(try CacheJanitor.collectStatus(env: currentEnv))
+                } catch {
+                    return .failure(error)
+                }
             }.value
             guard let self else { return }
-            self.cacheStatus = report
+            self.isLoadingCacheStatus = false
+            switch outcome {
+            case .success(let report):
+                self.cacheStatus = report
+                if self.cacheActionFailed && self.cacheActionMessage.hasPrefix("Cache status scan failed:") {
+                    self.cacheActionFailed = false
+                    self.cacheActionMessage = ""
+                }
+            case .failure(let error):
+                self.cacheActionFailed = true
+                self.cacheActionMessage = "Cache status scan failed: \(error)"
+                self.appendLog("ERROR [Cache Status]: \(error)")
+            }
         }
     }
 

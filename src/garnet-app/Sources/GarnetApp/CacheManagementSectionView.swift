@@ -89,12 +89,23 @@ struct CacheManagementSectionView: View {
                     }
                     Spacer()
                 }
-            } else {
+            } else if model.isLoadingCacheStatus {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text("Scanning user shader and pipeline caches...")
                         .font(.caption)
                         .foregroundColor(.secondary)
+                }
+            } else {
+                HStack(spacing: 12) {
+                    Text("Cache status unavailable.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Button("Retry") {
+                        model.refreshCacheStatus()
+                    }
+                    .disabled(model.isRunningCacheAction)
+                    Spacer()
                 }
             }
 
