@@ -60,6 +60,8 @@ struct GarnetCLI {
                 return try cmdDenylist(rest)
             case "vulkan":
                 return try cmdVulkan(rest)
+            case "cache":
+                return try cmdCache(rest)
             case "export-pcibarcompat":
                 return try cmdExportPCIBarCompat(rest)
             case "export-recovery-tool":
@@ -978,6 +980,10 @@ struct GarnetCLI {
           vulkan scan [--sysroot <dir>] [--json]
           vulkan steam <override|clear> <appid> [--vdf <path>] [--wsi-mode auto|metal|iosurface|vram-shadow] [--sysroot <dir>] [--json]
           vulkan bottle <list|enable|undo|run> [name] [--crossover-app <path>] [--dry-run] [--sysroot <dir>] [--json] [-- args...]
+          cache status [--root <dir>] [--budget-mib <N>] [--ttl-days <N>] [--json]
+          cache prune [--dry-run] [--background] [--budget-mib <N>] [--ttl-days <N>] [--root <dir>] [--json]
+          cache clear --yes [--root <dir>] [--json]
+          cache janitor <status|install|uninstall> [--cli-path <path>] [--json]
           export-pcibarcompat [--payload <dir>] --out <dest-dir> [--json]
           export-recovery-tool [--payload <dir>] --out <dest-dir> [--json]
           export-anchor-injector [--payload <dir>] --out <dest-dir> [--json]
