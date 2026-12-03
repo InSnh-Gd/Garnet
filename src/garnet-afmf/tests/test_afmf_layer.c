@@ -567,9 +567,19 @@ static void session_begin(test_session_t *s, bool enable_timing_ext, bool enable
         { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0u, 0u, 1u, &prio },
         { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0u, 1u, 1u, &prio },
     };
+    VkPhysicalDeviceVulkan11Features f11 = {0};
+    f11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+    f11.storageBuffer16BitAccess = VK_TRUE;
+    VkPhysicalDeviceVulkan12Features f12 = {0};
+    f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    f12.pNext = &f11;
+    f12.shaderFloat16 = VK_TRUE;
+    f12.scalarBlockLayout = VK_TRUE;
+
     VkLayerDeviceLink dlink = { NULL, mock_gipa, mock_gdpa };
     VkLayerDeviceCreateInfo ldci = {0};
     ldci.sType = VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO;
+    ldci.pNext = &f12;
     ldci.function = VK_LAYER_LINK_INFO;
     ldci.u.pLayerInfo = &dlink;
     VkDeviceCreateInfo dci = {0};
@@ -1000,6 +1010,120 @@ static void test_format_matching_suboptimal_and_fallback(const char *profiles_pa
     mock_assert_zero_leaks();
 }
 
+static uint64_t g_captured_afmf_host_features = 0ull;
+static int g_captured_afmf_create_calls = 0;
+static int g_captured_afmf_destroy_calls = 0;
+
+static void *host_feat_ml_create(const garnet_fx_vk_host_t *host, uint32_t w, uint32_t h,
+                                 VkFormat fmt, uint32_t mult) {
+    (void)w; (void)h; (void)fmt; (void)mult;
+    g_captured_afmf_host_features = host ? host->host_features : 0ull;
+    g_captured_afmf_create_calls++;
+    return malloc(16u);
+}
+static void host_feat_ml_destroy(void *ctx) {
+    g_captured_afmf_destroy_calls++;
+    free(ctx);
+}
+static VkResult host_feat_ml_dispatch(void *ctx, VkCommandBuffer cmd,
+                                      const garnet_fx_image_t *p, const garnet_fx_image_t *c,
+                                      const garnet_fx_image_t *o, uint32_t w, uint32_t h,
+                                      float t, float dt, garnet_afmf_ml_confidence_t *conf) {
+    (void)ctx; (void)cmd; (void)p; (void)c; (void)o; (void)w; (void)h; (void)t; (void)dt;
+    if (conf) { conf->confidence = 1.0f; conf->scene_cut = 0u; }
+    return VK_SUCCESS;
+}
+
+static void test_fx_host_features_framegen_off_and_multi_swapchain(
+    const char *profiles_path, const char *dir_buf
+) {
+    char fx_off_path[640];
+    snprintf(fx_off_path, sizeof(fx_off_path), "%s/fx-config-off.json", dir_buf);
+    write_file_str(fx_off_path, "{ \"schemaVersion\": 1, \"framegen\": \"off\" }\n");
+
+    const garnet_afmf_ml_backend_t feat_be = {
+        .create = host_feat_ml_create,
+        .destroy = host_feat_ml_destroy,
+        .dispatch = host_feat_ml_dispatch,
+    };
+
+    /* 1. Verify enabled Vulkan 1.1/1.2 features propagate into ml_host.host_features,
+     * and concurrent two-swapchain resize cleans up both cleanly with 0 leaks. */
+    g_captured_afmf_host_features = 0ull;
+    g_captured_afmf_create_calls = 0;
+    g_captured_afmf_destroy_calls = 0;
+    mock_reset(UINT64_C(6250000), true, true);
+    garnet_afmf_runtime_overrides_t ov = {
+        .env_afmf = "",
+        .profiles_path = profiles_path,
+        .bundle_id = "com.example.AllowedGame",
+        .exec_path = "/Applications/AllowedGame.app/Contents/MacOS/AllowedGame",
+        .clock_fn = mock_clock_now,
+        .ml_backend = &feat_be,
+    };
+    garnet_afmf_set_runtime_overrides(&ov);
+
+    test_session_t s;
+    session_begin(&s, true, true);
+    VkSwapchainCreateInfoKHR sci = {0};
+    sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+    sci.minImageCount = 3u;
+    sci.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
+    sci.imageExtent = (VkExtent2D){ 1920u, 1080u };
+    sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+    VkSwapchainKHR sc1 = VK_NULL_HANDLE, sc2 = VK_NULL_HANDLE;
+    assert(s.create_sc(s.dev, &sci, NULL, &sc1) == VK_SUCCESS);
+    assert((g_captured_afmf_host_features & GARNET_FX_HOST_FEAT_SHADER_FLOAT16) != 0ull);
+    assert((g_captured_afmf_host_features & GARNET_FX_HOST_FEAT_SCALAR_BLOCK_LAYOUT) != 0ull);
+
+    /* Create second concurrent swapchain (resize), destroy first, present on second. */
+    sci.imageExtent = (VkExtent2D){ 2560u, 1440u };
+    assert(s.create_sc(s.dev, &sci, NULL, &sc2) == VK_SUCCESS);
+    assert(g_captured_afmf_create_calls == 2);
+    s.destroy_sc(s.dev, sc1, NULL);
+    assert(g_captured_afmf_destroy_calls == 1);
+
+    uint32_t img_idx = 0u;
+    VkPresentInfoKHR pi = {0};
+    pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    pi.swapchainCount = 1u;
+    pi.pSwapchains = &sc2;
+    pi.pImageIndices = &img_idx;
+    g_mock_clock_ns = UINT64_C(100000000);
+    for (int i = 0; i < 6; ++i) {
+        assert(s.present((VkQueue)&g_mock.gfx_q, &pi) == VK_SUCCESS);
+        g_mock_clock_ns += UINT64_C(12500000);
+    }
+    assert(g_mock.present_count > 6);
+    s.destroy_sc(s.dev, sc2, NULL);
+    assert(g_captured_afmf_destroy_calls == 2);
+    session_end(&s);
+    mock_assert_zero_leaks();
+
+    /* 2. Verify fx-config.json framegen=off suppresses AFMF interpolation completely. */
+    g_captured_afmf_create_calls = 0;
+    mock_reset(UINT64_C(6250000), true, true);
+    ov.fx_config_path = fx_off_path;
+    garnet_afmf_set_runtime_overrides(&ov);
+
+    session_begin(&s, true, true);
+    VkSwapchainKHR sc_off = VK_NULL_HANDLE;
+    assert(s.create_sc(s.dev, &sci, NULL, &sc_off) == VK_SUCCESS);
+    assert(g_captured_afmf_create_calls == 0);
+    pi.pSwapchains = &sc_off;
+    g_mock_clock_ns = UINT64_C(100000000);
+    for (int i = 0; i < 6; ++i) {
+        assert(s.present((VkQueue)&g_mock.gfx_q, &pi) == VK_SUCCESS);
+        g_mock_clock_ns += UINT64_C(12500000);
+    }
+    assert(g_mock.present_count == 6);
+    s.destroy_sc(s.dev, sc_off, NULL);
+    session_end(&s);
+    mock_assert_zero_leaks();
+    unlink(fx_off_path);
+}
+
 int main(void) {
     char tmp_dir[] = "/tmp/garnet-afmf-test-XXXXXX";
     const char *tmpdir_env = getenv("TMPDIR");
@@ -1041,6 +1165,7 @@ int main(void) {
     test_fallback_without_optional_extensions(profiles_path);
     test_ml_backend_receives_measured_dt_seconds(profiles_path);
     test_format_matching_suboptimal_and_fallback(profiles_path);
+    test_fx_host_features_framegen_off_and_multi_swapchain(profiles_path, dir_buf);
 
     garnet_afmf_set_runtime_overrides(NULL);
     unlink(profiles_path);

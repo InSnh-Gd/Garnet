@@ -881,11 +881,12 @@ static void garnet_fx_hook(const char *name, const char *factory, GarnetFXSuppor
 }
 
 GARNET_INTERNAL void garnet_metalfx_install(void) {
-    const rdna4g_metalfx_mode mode = rdna4g_metalfx_route(
-        rdna4_is_ws(), getenv("GARNET_METALFX_BACKEND"), getenv("GARNET_METALFX_FRAMEGEN"));
-    if (mode == RDNA4G_METALFX_OFF) return;
-    const BOOL hookTemporal = mode == RDNA4G_METALFX_AUTO || mode == RDNA4G_METALFX_FSR3 ||
-        mode == RDNA4G_METALFX_FSR4 || mode == RDNA4G_METALFX_MLFG;
+    /* Read user/env FX config once (no plugin dlopen inside +initialize). */
+    const garnet_fx_resolved_config_t cfg = garnet_fx_process_config();
+    const BOOL hookTemporal = (cfg.upscaler == GARNET_FX_UPSCALER_AUTO ||
+                               cfg.upscaler == GARNET_FX_UPSCALER_FSR3);
+    const BOOL hookFrameGen = (cfg.framegen != GARNET_FX_FRAMEGEN_OFF);
+    if (!hookTemporal && !hookFrameGen) return;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         if (!dlopen("/System/Library/Frameworks/MetalFX.framework/MetalFX", RTLD_LOCAL | RTLD_NOW)) return;
@@ -895,8 +896,9 @@ GARNET_INTERNAL void garnet_metalfx_install(void) {
                     garnet_fx_temporal_create, &garnet_fx_temporal_supports, &garnet_fx_temporal_factory);
         }
         if (@available(macOS 26.0, *)) {
-            garnet_fx_hook("MTLFXFrameInterpolatorDescriptor", "newFrameInterpolatorWithDevice:", garnet_fx_interpolation_support,
-                garnet_fx_interpolation_create, &garnet_fx_interpolation_supports, &garnet_fx_interpolation_factory);
+            if (hookFrameGen)
+                garnet_fx_hook("MTLFXFrameInterpolatorDescriptor", "newFrameInterpolatorWithDevice:", garnet_fx_interpolation_support,
+                    garnet_fx_interpolation_create, &garnet_fx_interpolation_supports, &garnet_fx_interpolation_factory);
             if (hookTemporal)
                 garnet_fx_hook("MTLFXTemporalDenoisedScalerDescriptor", "newTemporalDenoisedScalerWithDevice:", garnet_fx_denoised_support,
                     garnet_fx_denoised_create, &garnet_fx_denoised_supports, &garnet_fx_denoised_factory);
@@ -905,9 +907,10 @@ GARNET_INTERNAL void garnet_metalfx_install(void) {
                 garnet_fx_hook_mtl4("MTLFXTemporalScalerDescriptor", "newTemporalScalerWithDevice:compiler:",
                     garnet_fx_mtl4_temporal_support, garnet_fx_mtl4_temporal_create,
                     &garnet_fx_mtl4_temporal_supports, &garnet_fx_mtl4_temporal_factory);
-            garnet_fx_hook_mtl4("MTLFXFrameInterpolatorDescriptor", "newFrameInterpolatorWithDevice:compiler:",
-                garnet_fx_mtl4_interpolation_support, garnet_fx_mtl4_interpolation_create,
-                &garnet_fx_mtl4_interpolation_supports, &garnet_fx_mtl4_interpolation_factory);
+            if (hookFrameGen)
+                garnet_fx_hook_mtl4("MTLFXFrameInterpolatorDescriptor", "newFrameInterpolatorWithDevice:compiler:",
+                    garnet_fx_mtl4_interpolation_support, garnet_fx_mtl4_interpolation_create,
+                    &garnet_fx_mtl4_interpolation_supports, &garnet_fx_mtl4_interpolation_factory);
             if (hookTemporal)
                 garnet_fx_hook_mtl4("MTLFXTemporalDenoisedScalerDescriptor", "newTemporalDenoisedScalerWithDevice:compiler:",
                     garnet_fx_mtl4_denoised_support, garnet_fx_mtl4_denoised_create,

@@ -50,6 +50,8 @@ public enum GarnetPaths {
     public static let recoveryScriptPath = "/Library/Application Support/Garnet/native/recover-uninstall.sh"
     public static let selfContainedCLIPath = "/Library/Application Support/Garnet/native/garnetctl"
     public static let userAppProfilesRelPath = "Library/Application Support/Garnet/app-profiles.json"
+    public static let userFXConfigRelPath = "Library/Application Support/Garnet/fx-config.json"
+    public static let userFXPluginsRelPath = "Library/Application Support/Garnet/Plugins"
 
     public static let logsDir = "/Library/Logs/Garnet"
     public static let recoveryLogPath = "/Library/Logs/Garnet/recovery.log"

@@ -136,6 +136,7 @@ elif [ -n "${VT_LIB}" ]; then
     exit 1
 fi
 if [ "${FSR3_ENABLED}" = "1" ]; then
+    printf '%s\n' "${REPO_ROOT}/src/garnet-fx/garnet_plugin_host.c" >> "${CORE_LIST}"
     printf '%s\n' "${SCRIPT_DIR}/garnet_metalfx.m" "${SCRIPT_DIR}/garnet_fsr3_metal.m" >> "${OBJC_LIST}"
 fi
 
@@ -162,7 +163,8 @@ build_arch() {
         exec clang -arch "${GM_ARCH}" -std=c11 -O2 -fvisibility=hidden \
             -Wall -Wextra -Werror -DGM_HAS_VULKAN=1 \
             -I"${GM_SCRIPT_DIR}" -I"${GM_SCRIPT_DIR}/core" \
-            -I"${GM_REPO_ROOT}/src/garnet/src" ${GM_VK_INC_FLAGS} \
+            -I"${GM_REPO_ROOT}/src/garnet/src" -I"${GM_REPO_ROOT}/src/garnet-fx" \
+            -I"${GM_REPO_ROOT}/sdk/include" ${GM_VK_INC_FLAGS} \
             -DGARNET_METAL_MODULAR_BUILD=1 \
             -DRDNA4_LAZY="${GM_LAZY}" -DRDNA4_9D="${GM_9D}" -DRDNA4_RELEASE="${GM_RELEASE}" \
             -c "${src}" -o "${GM_OBJDIR}/core_${base}.o"
@@ -175,7 +177,8 @@ build_arch() {
         # shellcheck disable=SC2086
         exec clang -arch "${GM_ARCH}" -fobjc-arc -O2 -fvisibility=hidden \
             -I"${GM_SCRIPT_DIR}" -I"${GM_SCRIPT_DIR}/core" \
-            -I"${GM_REPO_ROOT}/src/garnet/src" -I"${GM_REPO_ROOT}/src/garnet-fx" ${GM_VK_INC_FLAGS} \
+            -I"${GM_REPO_ROOT}/src/garnet/src" -I"${GM_REPO_ROOT}/src/garnet-fx" \
+            -I"${GM_REPO_ROOT}/sdk/include" ${GM_VK_INC_FLAGS} \
             -DGARNET_METAL_MODULAR_BUILD=1 \
             -DRDNA4_LAZY="${GM_LAZY}" -DRDNA4_9D="${GM_9D}" -DRDNA4_RELEASE="${GM_RELEASE}" \
             -c "${src}" -o "${GM_OBJDIR}/${base}.o"
