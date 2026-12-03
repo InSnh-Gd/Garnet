@@ -360,27 +360,30 @@ struct TestVm {
 
 // ---- P1: ABI minor 13 + RDNA4N_CAP_VM_PRT negotiation --------------------------------------------------------------------
 static void p1_abi_negotiation() {
-    expect_u("ABI major remains 1", RDNA4N_ABI_VERSION, 1u);
+    expect_u("ABI major is 2", RDNA4N_ABI_VERSION, 2u);
     expect_u("RDNA4N_CAP_VM_PRT is bit 4", RDNA4N_CAP_VM_PRT, 1u << 4);
     expect_u("RDNA4N_CAP_VM_PRT does not collide with existing INFO flags",
              RDNA4N_CAP_VM_PRT & (RDNA4N_INFO_HUNG | RDNA4N_INFO_S1B_POSITIVE | RDNA4N_INFO_NATIVE_BOOT | RDNA4N_INFO_BUFFER_OPS), 0u);
     expect_u("VA op codes match DRM uAPI", RDNA4N_VA_OP_MAP * 1000u + RDNA4N_VA_OP_UNMAP * 100u + RDNA4N_VA_OP_CLEAR * 10u + RDNA4N_VA_OP_REPLACE, 1234u);
     expect_u("RDNA4N_VM_PAGE_PRT is bit 4", RDNA4N_VM_PAGE_PRT, 1u << 4);
-    expect_u("rdna4n_info size unchanged", sizeof(rdna4n_info), 192u);
+    expect_u("rdna4n_info size is 224 bytes", sizeof(rdna4n_info), 224u);
     expect_u("rdna4n_gem_va size unchanged", sizeof(rdna4n_gem_va), 64u);
 
-    // Handshake negotiation: old kernel (minor 12, cap clear) vs new kernel (minor 13, cap set).
+    // Handshake negotiation: legacy v1 minor 12 (cap clear) vs current ABI v2 (cap set).
     rdna4n_info oldInfo{};
-    oldInfo.abi_version = RDNA4N_ABI_VERSION;
+    oldInfo.abi_version = 1u;
     oldInfo.flags = RDNA4N_INFO_NATIVE_BOOT | RDNA4N_INFO_S1B_POSITIVE | RDNA4N_INFO_BUFFER_OPS;
     oldInfo.reserved[2] = 12u;
-    const bool oldHasPrt = (oldInfo.flags & RDNA4N_CAP_VM_PRT) != 0u && oldInfo.reserved[2] >= 13u;
+    const bool oldHasPrt = (oldInfo.flags & RDNA4N_CAP_VM_PRT) != 0u &&
+                           (oldInfo.abi_version >= 2u || oldInfo.reserved[2] >= 13u);
     expect(!oldHasPrt, "old minor-12 kernel degrades safely with VM PRT disabled");
 
     rdna4n_info newInfo = oldInfo;
+    newInfo.abi_version = RDNA4N_ABI_VERSION;
     newInfo.flags |= RDNA4N_CAP_VM_PRT;
     newInfo.reserved[2] = RDNA4N_ABI_MINOR;
-    const bool newHasPrt = (newInfo.flags & RDNA4N_CAP_VM_PRT) != 0u && newInfo.reserved[2] >= 13u;
+    const bool newHasPrt = (newInfo.flags & RDNA4N_CAP_VM_PRT) != 0u &&
+                           (newInfo.abi_version >= 2u || newInfo.reserved[2] >= 13u);
     expect(newHasPrt, "the current ABI still negotiates RDNA4N_CAP_VM_PRT");
 }
 

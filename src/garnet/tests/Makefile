@@ -63,6 +63,7 @@ TESTS += $(BUILD)/syskc_latebind_test
 TESTS += $(BUILD)/dcn41_gamma_test
 TESTS += $(BUILD)/sdma_user_ring_test
 TESTS += $(BUILD)/iosurface_shadow_test
+TESTS += $(BUILD)/kernel_tiers_test
 HOST_ARCH := $(shell uname -m)
 DML21_DIR := $(SRC)/dcn/dml21
 include $(DML21_DIR)/sources.mk
@@ -506,6 +507,9 @@ $(BUILD)/sdma_user_ring_test: sdma_user_ring_test.cpp $(SRC)/amd/sdma_user_ring.
 
 $(BUILD)/iosurface_shadow_test: iosurface_shadow_test.cpp $(SRC)/amd/iosurface_shadow.cpp $(SRC)/amd/iosurface_shadow.hpp $(SRC)/amd/iosurface_shadow_pure.h $(SRC)/amd/native_hostimport_pure.h $(SRC)/amd/rebar_pure.h $(SRC)/GarnetNativeABI.h $(wildcard dalshim/*/*.h) | $(BUILD)
 	$(CXX) -Idalshim $(CPPFLAGS) $(CXXFLAGS) -pthread iosurface_shadow_test.cpp $(SRC)/amd/iosurface_shadow.cpp -o $@
+
+$(BUILD)/kernel_tiers_test: kernel_tiers_test.cpp $(SRC)/amd/timeline_syncobj.cpp $(SRC)/amd/timeline_syncobj.hpp $(SRC)/amd/timeline_syncobj_pure.h $(SRC)/amd/session_seqno_page_pure.h $(SRC)/amd/vram_pressure_pure.h $(SRC)/amd/iosurface_shadow.cpp $(SRC)/amd/iosurface_shadow.hpp $(SRC)/amd/iosurface_shadow_pure.h $(SRC)/amd/cp_pm4_gfx12.h $(SRC)/GarnetNativeABI.h $(wildcard dalshim/*/*.h) | $(BUILD)
+	$(CXX) -Idalshim $(CPPFLAGS) $(CXXFLAGS) -pthread kernel_tiers_test.cpp $(SRC)/amd/timeline_syncobj.cpp $(SRC)/amd/iosurface_shadow.cpp -o $@
 
 $(LIVERASTER_TEST): dcn_liveraster_test.cpp ../../dcn41/dcn41_core.c ../../dcn41/dcn41_otg.c | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) -x c++ $< ../../dcn41/dcn41_core.c ../../dcn41/dcn41_otg.c -o $@

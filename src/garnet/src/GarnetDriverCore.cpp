@@ -479,6 +479,7 @@ void GarnetDriver::stop(IOService *provider) {
     garnet_accel_link::shutdown(this);
     amdgpu::n1c_sdma_user_shutdown(bringup);
     amdgpu::n1c_shutdown();
+    amdgpu::n1c_timeline_shutdown(bringup);
     amdgpu::n1c_iosurf_shadow_shutdown(bringup);
     (void)amdgpu::vcn5::teardown(bringup);
     rdna4dcn::scanShutdown();

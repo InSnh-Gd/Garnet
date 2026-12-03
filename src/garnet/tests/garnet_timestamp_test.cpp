@@ -21,8 +21,7 @@ int main() {
     constexpr uint32_t kHiReg = kSmuioSeg1 + amdgpu::SMUIORegs::GOLDEN_TSC_COUNT_UPPER;
     constexpr uint32_t kLoReg = kSmuioSeg1 + amdgpu::SMUIORegs::GOLDEN_TSC_COUNT_LOWER;
 
-    static_assert(RDNA4N_ABI_VERSION == 1u, "major ABI stays 1");
-    static_assert(RDNA4N_ABI_MINOR >= 16u, "minor ABI covers timestamp query");
+    static_assert(RDNA4N_ABI_VERSION == 2u, "major ABI is 2");
     static_assert(RDNA4N_SEL_QUERY_TIMESTAMP == 32u, "timestamp selector is 32");
     static_assert(RDNA4N_CAP_TIMESTAMP == (1u << 14), "timestamp capability bit is bit 14");
     // Upstream Linux smuio_14_0_2_offset.h (Navi 44 GC 12.0.0 + Navi 48 GC 12.0.1):

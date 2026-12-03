@@ -92,7 +92,7 @@ constexpr bool start_provider_ok(Route route, bool isOwner, bool isAccel) {
 
 constexpr bool selector_allowed_for_windowserver(uint32_t sel) {
     return sel <= 14u || (sel >= 21u && sel <= 32u) || sel == 39u ||
-           (sel >= RDNA4N_SEL_SDMA_RING_ALLOC && sel <= RDNA4N_SEL_IOSURF_SHADOW_SEED);
+           (sel >= RDNA4N_SEL_SDMA_RING_ALLOC && sel <= RDNA4N_SEL_SUBMIT_TIMELINE);
 }
 
 constexpr bool selector_allowed(bool admin, uint32_t sel) {
@@ -102,10 +102,9 @@ constexpr bool selector_allowed(bool admin, uint32_t sel) {
 constexpr bool selector_allowed_for_app(uint32_t sel, bool videoHelper = false) {
     const bool common = (sel == 0u) || (sel == 1u) || (sel >= 3u && sel <= 8u) ||
                         (sel == 21u) || (sel >= 29u && sel <= 32u) ||
-                        (sel >= RDNA4N_SEL_SDMA_RING_ALLOC && sel <= RDNA4N_SEL_SDMA_QUERY);
+                        (sel >= RDNA4N_SEL_SDMA_RING_ALLOC && sel <= RDNA4N_SEL_SUBMIT_TIMELINE);
     if (videoHelper) return common;
-    return common || sel == 27u || sel == 28u || sel == 39u ||
-           sel == RDNA4N_SEL_IOSURF_SHADOW_BIND || sel == RDNA4N_SEL_IOSURF_SHADOW_SEED;
+    return common || sel == 27u || sel == 28u || sel == 39u;
 }
 
 constexpr uint32_t canonical_app_selector(uint32_t sel) {

@@ -1,0 +1,723 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
+//
+// Behavioral ASan+UBSan regression suite covering:
+//   1. Per-session 4 KiB read-only WB seqno page isolation & BAR2 mmap refusal
+//   2. 64-bit monotonic timeline syncobj slab, bounded-DAG GPU wait vs per-session
+//      software dependency queue (HoL-DoS isolation), Mach notification coalescing,
+//      and concurrent clientClose() waiter drain safety
+//   3. End-to-end multi-consumer zero-trust IOSurface shadow + timeline fence handoff
+//   4. Dynamic VRAM pressure watermarks with hysteresis across 8/12/16/32 GB SKUs
+
+#include "GarnetNativeABI.h"
+#include "amd/cp_pm4_gfx12.h"
+#include "amd/iosurface_shadow.hpp"
+#include "amd/session_seqno_page_pure.h"
+#include "amd/timeline_syncobj.hpp"
+#include "amd/vram_pressure_pure.h"
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+using namespace amdgpu;
+using namespace amdgpu::timeline;
+using namespace amdgpu::iosurf_shadow;
+
+int gDalShimLockCount = 0;
+int gDalShimLockAllocFail = 0;
+extern "C" void dalshim_sleep(unsigned ms) { (void)ms; }
+
+namespace amdgpu {
+void rdna4_logf(const char *, ...) {}
+
+static uint64_t gFakeSysmemBus = 0x300000000ull;
+
+kern_return_t sysmem_alloc(SysMem &out, size_t size, size_t align) {
+    (void)align;
+    void *p = std::calloc(1, size);
+    if (!p) return kIOReturnNoMemory;
+    out.cpu = p;
+    out.bus = gFakeSysmemBus;
+    out.size = size;
+    gFakeSysmemBus += (size + 0xFFFull) & ~0xFFFull;
+    return kIOReturnSuccess;
+}
+
+void sysmem_free(SysMem &m) {
+    if (m.cpu) {
+        std::free(m.cpu);
+        m.cpu = nullptr;
+    }
+    m.bus = 0;
+    m.size = 0;
+}
+
+kern_return_t gmc_bind_existing(DeviceContext &dev, GMCContext &gmc, uint64_t busAddr,
+                                size_t size, uint64_t *outGpuVa) {
+    (void)dev;
+    if (gmc.inited && gmc.gart_size != 0ull) {
+        const uint64_t off = gmc.gart_bump_offset;
+        const uint64_t aligned = (size + kAMDGPUGPUPageSize - 1ull) & ~(kAMDGPUGPUPageSize - 1ull);
+        if (off + aligned > gmc.gart_size) return kIOReturnNoSpace;
+        gmc.gart_bump_offset += aligned;
+        if (outGpuVa) *outGpuVa = gmc.gart_start + off;
+        return kIOReturnSuccess;
+    }
+    if (outGpuVa) *outGpuVa = busAddr;
+    return kIOReturnSuccess;
+}
+} // namespace amdgpu
+
+static int gChecks = 0;
+static int gFailures = 0;
+
+static void check(bool cond, const char *desc) {
+    ++gChecks;
+    if (!cond) {
+        std::fprintf(stderr, "FAIL: %s\n", desc);
+        ++gFailures;
+    }
+}
+
+// ---- 1. RO WB Seqno Page Isolation & Explicit BAR2 Doorbell Refusal --------
+static void test_ro_seqno_page_and_bar2_refusal() {
+    static_assert(RDNA4N_ABI_VERSION == 2u, "ABI version must be 2");
+    static_assert(sizeof(rdna4n_info) == 224u, "rdna4n_info must be 224 bytes");
+    static_assert(sizeof(rdna4n_session_seqno_page) == 4096u, "seqno page must be 4096 bytes");
+    static_assert((RDNA4N_CAP_SEQNO_RO_PAGE | RDNA4N_CAP_TIMELINE_SYNCOBJ |
+                   RDNA4N_CAP_IOSURF_MULTI_CONS | RDNA4N_CAP_VRAM_PRESSURE) == (0xFu << 17),
+                  "new ABI 2.0 capability bits occupy bits 17..20");
+
+    // Memory map handle routing must explicitly refuse BAR2 doorbell space and any reserved 0x8xxxxxxx handle.
+    check(garnet_mem_map_classify(RDNA4N_MEM_SEQNO_RO_PAGE, RDNA4N_MAX_BOS) == GARNET_MEM_ACTION_MAP_SEQNO,
+          "RDNA4N_MEM_SEQNO_RO_PAGE routes to MAP_SEQNO");
+    check(garnet_mem_map_classify(RDNA4N_MEM_BAR2_DOORBELL_DENY, RDNA4N_MAX_BOS) == GARNET_MEM_ACTION_REFUSE_BAR2,
+          "RDNA4N_MEM_BAR2_DOORBELL_DENY explicitly routes to REFUSE_BAR2");
+    check(garnet_mem_map_classify(0x80000000u, RDNA4N_MAX_BOS) == GARNET_MEM_ACTION_REFUSE_BAR2 &&
+          garnet_mem_map_classify(0x8FFFFFFFu, RDNA4N_MAX_BOS) == GARNET_MEM_ACTION_REFUSE_BAR2,
+          "all 0x8xxxxxxx handles other than SEQNO_RO_PAGE fail closed as REFUSE_BAR2");
+    check(garnet_mem_map_classify(1u, RDNA4N_MAX_BOS) == GARNET_MEM_ACTION_MAP_BO &&
+          garnet_mem_map_classify(RDNA4N_MAX_BOS - 1u, RDNA4N_MAX_BOS) == GARNET_MEM_ACTION_MAP_BO,
+          "valid BO handles route to MAP_BO");
+    check(garnet_mem_map_classify(0u, RDNA4N_MAX_BOS) == GARNET_MEM_ACTION_BAD_ARG &&
+          garnet_mem_map_classify(RDNA4N_MAX_BOS, RDNA4N_MAX_BOS) == GARNET_MEM_ACTION_BAD_ARG,
+          "zero and out-of-range handles route to BAD_ARG");
+
+    // Mapping options always force kIOMapReadOnly and strip caller cache mode overrides.
+    constexpr uint32_t kRoBit = 0x00000001u;
+    constexpr uint32_t kCacheMask = 0x00000700u;
+    check(garnet_seqno_page_map_options(0x00000500u, kRoBit, kCacheMask) == kRoBit,
+          "seqno page map options force read-only and strip cache bits");
+
+    // Two isolated per-session 4 KiB pages: session A must never see session B's higher traffic or SDMA slots.
+    rdna4n_session_seqno_page pageA{};
+    rdna4n_session_seqno_page pageB{};
+    garnet_seqno_page_init(&pageA, 11u);
+    garnet_seqno_page_init(&pageB, 22u);
+    check(pageA.magic == RDNA4N_SEQNO_PAGE_MAGIC && pageA.version == RDNA4N_SEQNO_PAGE_VERSION &&
+          pageA.session_id == 11u, "session A page initialized cleanly");
+
+    GarnetSessionSeqnoSnapshot snapA{};
+    snapA.session_id = 11u;
+    snapA.global_gfx_retired = 500ull;
+    snapA.session_gfx_emitted = 120ull; // Session A only emitted up to 120; must clamp to 120!
+    snapA.global_compute_retired = 40ull;
+    snapA.session_compute_emitted = 80ull; // Still in-flight -> retired stays 40
+    snapA.global_sdma_retired = 900ull;
+    snapA.session_sdma_emitted = 30ull;
+    snapA.global_vcn_retired = 7ull;
+    snapA.session_vcn_emitted = 7ull;
+    snapA.owned_sdma_slot_mask = (1u << 0); // Owns only slot 0
+    snapA.sdma_slot_rptr[0] = 0x400ull;
+    snapA.sdma_slot_fence[0] = 30ull;
+    snapA.sdma_slot_rptr[1] = 0x9999ull; // Foreign slot 1 data must be scrubbed!
+    snapA.sdma_slot_fence[1] = 888ull;
+    snapA.now_ns = 123456789ull;
+    garnet_seqno_page_publish(&pageA, &snapA);
+
+    check(pageA.gfx_retired == 120ull && pageA.gfx_emitted == 120ull,
+          "session A GFX retired clamped to its own emitted watermark");
+    check(pageA.compute_retired == 40ull && pageA.compute_emitted == 80ull,
+          "session A Compute retired reflects real in-flight progress");
+    check(pageA.sdma_retired == 30ull && pageA.vcn_retired == 7ull,
+          "session A SDMA/VCN retired clamped cleanly");
+    check(pageA.sdma_slot_rptr[0] == 0x400ull && pageA.sdma_slot_fence[0] == 30ull &&
+          pageA.sdma_slot_rptr[1] == 0ull && pageA.sdma_slot_fence[1] == 0ull,
+          "session A sees only owned SDMA slot 0 and zeroed foreign slots");
+    check(pageA.update_epoch == 1ull && pageA.last_irq_ns == 123456789ull,
+          "session A epoch and timestamp updated");
+
+    // Cross-session mismatch publish is ignored (cannot overwrite pageB with snapA).
+    garnet_seqno_page_publish(&pageB, &snapA);
+    check(pageB.update_epoch == 0ull && pageB.gfx_retired == 0ull,
+          "mismatched session_id snapshot refused without mutating target page");
+}
+
+// ---- 2. Timeline Syncobj, HoL-DoS SW Queue, Mach Coalescing & Drain --------
+struct DispatchedJob {
+    uint64_t session_token;
+    uint32_t ctx_id;
+    uint32_t num_ibs;
+    uint32_t num_gpu_waits;
+    uint32_t num_gpu_sigs;
+    GpuTimelineOp waits[RDNA4N_TIMELINE_MAX_DEPS];
+    GpuTimelineOp sigs[RDNA4N_TIMELINE_MAX_DEPS];
+};
+
+struct MachDelivery {
+    uint64_t portKey;
+    kern_return_t status;
+    uint64_t value;
+    uint32_t handleOrObjId;
+};
+
+struct TimelineTestHarness {
+    DeviceContext dev{};
+    GMCContext gmc{};
+    TimelineSyncobjManager mgr{};
+    uint64_t fakeNowNs{ 1000000000ull };
+    uint64_t nextSeq{ 1ull };
+    std::mutex mu;
+    std::vector<DispatchedJob> jobs;
+    std::vector<MachDelivery> deliveries;
+    std::atomic<uint32_t> releasedRefs{ 0u };
+    bool autoCompleteGpuSignals{ false };
+
+    // Optional concurrency barrier for testing drainSession() while a Mach delivery is in-flight.
+    std::atomic<bool> blockOnNextDeliver{ false };
+    std::atomic<bool> enteredDeliver{ false };
+    std::atomic<bool> allowDeliverExit{ false };
+
+    void setup() {
+        gmc.inited = true;
+        gmc.gart_start = 0x10000000ull;
+        gmc.gart_size = 64u * kAMDGPUGPUPageSize;
+        gmc.gart_bump_offset = 4u * kAMDGPUGPUPageSize;
+        check(mgr.init(dev, gmc, &TimelineTestHarness::dispatchCb, this) == kIOReturnSuccess,
+              "TimelineSyncobjManager init succeeds");
+        mgr.setClockHook([](void *ctx) -> uint64_t {
+            return static_cast<TimelineTestHarness *>(ctx)->fakeNowNs;
+        }, this);
+        mgr.setAsyncHooks(&TimelineTestHarness::deliverCb, &TimelineTestHarness::releaseCb, this);
+    }
+
+    void teardown() {
+        mgr.shutdown(dev, gmc);
+    }
+
+    static kern_return_t dispatchCb(void *ctx, const TimelineHardwareSubmit &job, uint64_t *outSeqno) {
+        auto *h = static_cast<TimelineTestHarness *>(ctx);
+        DispatchedJob rec{};
+        rec.session_token = job.session_token;
+        rec.ctx_id = job.ctx_id;
+        rec.num_ibs = job.num_ibs;
+        rec.num_gpu_waits = job.num_gpu_waits;
+        rec.num_gpu_sigs = job.num_gpu_sigs;
+        for (uint32_t i = 0u; i < job.num_gpu_waits; ++i) rec.waits[i] = job.gpu_waits[i];
+        for (uint32_t i = 0u; i < job.num_gpu_sigs; ++i) rec.sigs[i] = job.gpu_signals[i];
+        uint64_t seq = 0ull;
+        {
+            std::lock_guard<std::mutex> lk(h->mu);
+            seq = h->nextSeq++;
+            h->jobs.push_back(rec);
+        }
+        if (outSeqno) *outSeqno = seq;
+        return kIOReturnSuccess;
+    }
+
+    static void deliverCb(void *ctx, const uint64_t asyncRef[8], kern_return_t status,
+                          uint64_t val, uint32_t handleOrObjId) {
+        auto *h = static_cast<TimelineTestHarness *>(ctx);
+        if (h->blockOnNextDeliver.exchange(false, std::memory_order_acq_rel)) {
+            h->enteredDeliver.store(true, std::memory_order_release);
+            while (!h->allowDeliverExit.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(h->mu);
+            h->deliveries.push_back(MachDelivery{ asyncRef[0], status, val, handleOrObjId });
+        }
+    }
+
+    static void releaseCb(void *ctx, const uint64_t asyncRef[8]) {
+        (void)asyncRef;
+        auto *h = static_cast<TimelineTestHarness *>(ctx);
+        h->releasedRefs.fetch_add(1u, std::memory_order_acq_rel);
+    }
+
+    std::vector<uint8_t> buildSubmitPayload(uint32_t ctxId,
+                                            const std::vector<rdna4n_timeline_dep> &waits,
+                                            const std::vector<rdna4n_timeline_dep> &sigs,
+                                            uint32_t numIbs = 1u) {
+        rdna4n_cs_timeline_in hdr{};
+        hdr.abi = RDNA4N_ABI_VERSION;
+        hdr.ctx_id = ctxId;
+        hdr.num_ibs = numIbs;
+        hdr.num_waits = static_cast<uint32_t>(waits.size());
+        hdr.num_signals = static_cast<uint32_t>(sigs.size());
+        const size_t total = sizeof(hdr) +
+                             (waits.size() + sigs.size()) * sizeof(rdna4n_timeline_dep) +
+                             numIbs * sizeof(rdna4n_cs_ib);
+        std::vector<uint8_t> buf(total, 0u);
+        std::memcpy(buf.data(), &hdr, sizeof(hdr));
+        size_t off = sizeof(hdr);
+        for (const auto &w : waits) {
+            std::memcpy(buf.data() + off, &w, sizeof(w));
+            off += sizeof(w);
+        }
+        for (const auto &s : sigs) {
+            std::memcpy(buf.data() + off, &s, sizeof(s));
+            off += sizeof(s);
+        }
+        for (uint32_t i = 0u; i < numIbs; ++i) {
+            rdna4n_cs_ib ib{};
+            ib.va_start = 0x10000000ull + i * 0x1000ull;
+            ib.ib_bytes = 64u;
+            ib.ip_type = RDNA4N_HW_IP_GFX;
+            std::memcpy(buf.data() + off, &ib, sizeof(ib));
+            off += sizeof(ib);
+        }
+        return buf;
+    }
+};
+
+static void test_timeline_monotonic_export_hol_dos_and_pm4() {
+    // Verify PM4 64-bit WAIT_REG_MEM64 and RELEASE_MEM builders directly.
+    uint32_t waitPkt[GARNET_PM4_WAIT_REG_MEM64_DW]{};
+    check(garnet_pm4_wait_reg_mem64(waitPkt, 0x123456789ABCDEF0ull, 0x0000000200000042ull) == GARNET_PM4_WAIT_REG_MEM64_DW &&
+          waitPkt[0] == ((3u << 30) | (7u << 16) | (kP3_WAIT_REG_MEM64 << 8)) &&
+          waitPkt[1] == (5u | (1u << 4)) &&
+          waitPkt[2] == 0x9ABCDEF0u && waitPkt[3] == 0x12345678u &&
+          waitPkt[4] == 0x00000042u && waitPkt[5] == 0x00000002u &&
+          waitPkt[6] == 0xFFFFFFFFu && waitPkt[7] == 0xFFFFFFFFu && waitPkt[8] == 0x0000000Au,
+          "PM4 WAIT_REG_MEM64 encodes 64-bit GEQ memory poll accurately");
+
+    uint32_t relPkt[GARNET_PM4_RELEASE_MEM64_DW]{};
+    check(garnet_pm4_release_mem64(relPkt, 0x123456789ABCDEF0ull, 0x0000000300000099ull, true) == GARNET_PM4_RELEASE_MEM64_DW &&
+          relPkt[0] == ((3u << 30) | (6u << 16) | (0x49u << 8)) &&
+          relPkt[3] == 0x9ABCDEF0u && relPkt[4] == 0x12345678u &&
+          relPkt[5] == 0x00000099u && relPkt[6] == 0x00000003u,
+          "PM4 RELEASE_MEM encodes 64-bit EOP WB write + interrupt accurately");
+
+    TimelineTestHarness h;
+    h.setup();
+
+    constexpr uint64_t kSessA = 0x1001ull;
+    constexpr uint64_t kSessB = 0x2002ull;
+    constexpr uint64_t kSessForeign = 0x3003ull;
+
+    // 1. Create timeline + monotonicity + HW WB visibility (first created object occupies WB slot 0).
+    rdna4n_timeline_create_in cin{};
+    cin.initial_value = 10ull;
+    rdna4n_timeline_create_out coutA{};
+    check(h.mgr.create(kSessA, 501u, cin, &coutA) == kIOReturnSuccess &&
+          coutA.handle == 1u && coutA.value == 10ull,
+          "session A creates timeline with initial value 10");
+
+    uint64_t curVal = 0ull, curFlags = 0ull;
+    check(h.mgr.query(kSessA, coutA.handle, &curVal, &curFlags) == kIOReturnSuccess &&
+          curVal == 10ull && curFlags == 0ull,
+          "query returns initial value 10");
+
+    // Monotonicity: regression refused; equal value is idempotent; higher value advances.
+    uint64_t newVal = 0ull;
+    check(h.mgr.signalCpu(kSessA, coutA.handle, 9ull, &newVal) == kIOReturnBadArgument,
+          "CPU signal regression (9 < 10) refused");
+    check(h.mgr.signalCpu(kSessA, coutA.handle, 10ull, &newVal) == kIOReturnSuccess && newVal == 10ull,
+          "CPU signal equal value (10 == 10) is idempotent");
+    check(h.mgr.signalCpu(kSessA, coutA.handle, 20ull, &newVal) == kIOReturnSuccess && newVal == 20ull,
+          "CPU signal advance (20 > 10) succeeds");
+
+    // Simulate GPU WB advancement to 35 on slot 0 -> query observes 35 and rejects CPU signal <= 35.
+    *h.mgr.wbCpuPtrOfSlot(0u) = 35ull;
+    check(h.mgr.query(kSessA, coutA.handle, &curVal, &curFlags) == kIOReturnSuccess && curVal == 35ull,
+          "query synchronizes 64-bit GPU WB slot advancement to 35");
+    check(h.mgr.signalCpu(kSessA, coutA.handle, 30ull, &newVal) == kIOReturnBadArgument,
+          "CPU signal below GPU WB value (30 < 35) refused");
+
+    // 2. Export / import authorization: same-UID allowed, foreign non-admin UID refused, admin allowed.
+    uint64_t token = 0ull;
+    check(h.mgr.exportHandle(kSessA, coutA.handle, &token) == kIOReturnSuccess && token != 0ull,
+          "session A exports timeline token");
+    uint32_t importedH = 0u;
+    uint64_t importedV = 0ull;
+    check(h.mgr.importHandle(kSessForeign, 502u, false, token, &importedH, &importedV) == kTlKrNotPermitted,
+          "foreign UID non-admin import refused with NotPermitted");
+    check(h.mgr.importHandle(kSessB, 501u, false, token ^ 1ull, &importedH, &importedV) == kIOReturnNotFound,
+          "forged export token refused with NotFound");
+    check(h.mgr.importHandle(kSessB, 501u, false, token, &importedH, &importedV) == kIOReturnSuccess &&
+          importedH != 0u && importedV == 35ull,
+          "same-UID session B imports timeline and sees value 35");
+
+    // 3. HoL-DoS Prevention: Session A submits waiting on unsignaled future CPU value (100).
+    //    MUST NOT emit GPU WAIT_REG_MEM64 onto shared ring; MUST defer in SW queue!
+    //    Meanwhile Session B submits an independent job -> MUST dispatch immediately to HW!
+    rdna4n_timeline_create_out coutSigA{};
+    check(h.mgr.create(kSessA, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &coutSigA) == kIOReturnSuccess,
+          "session A creates output signal timeline (WB slot 1)");
+    auto bufDeferred = h.buildSubmitPayload(
+        1u,
+        { rdna4n_timeline_dep{ coutA.handle, 0u, 100ull } },
+        { rdna4n_timeline_dep{ coutSigA.handle, 0u, 1ull } });
+    rdna4n_cs_timeline_out outDef{};
+    check(h.mgr.submitTimeline(kSessA, bufDeferred.data(), static_cast<uint32_t>(bufDeferred.size()), &outDef) == kIOReturnSuccess,
+          "future-CPU-wait submit accepted into per-session SW dependency queue");
+    check((outDef.flags & RDNA4N_CS_TL_OUT_DEFERRED) != 0u &&
+          (outDef.flags & RDNA4N_CS_TL_OUT_GPU_WAIT) == 0u &&
+          outDef.seqno == 0ull && outDef.deferred_id != 0u,
+          "unsignaled future wait is SW-deferred (never emits raw GPU WAIT_REG_MEM)");
+    check(h.jobs.empty(), "zero hardware submits emitted while future CPU dependency is unresolved");
+
+    // Session B (e.g., WindowServer) submits concurrently with zero waits -> dispatches immediately!
+    auto bufWs = h.buildSubmitPayload(2u, {}, {});
+    rdna4n_cs_timeline_out outWs{};
+    check(h.mgr.submitTimeline(kSessB, bufWs.data(), static_cast<uint32_t>(bufWs.size()), &outWs) == kIOReturnSuccess,
+          "independent session B submit succeeds while session A is deferred");
+    check((outWs.flags & RDNA4N_CS_TL_OUT_DEFERRED) == 0u && outWs.seqno == 1ull && h.jobs.size() == 1u,
+          "session B dispatches directly to hardware with zero HoL blocking from session A");
+
+    // Signal coutA from CPU to 100 -> onProgress() promotes session A's deferred job to hardware!
+    check(h.mgr.signalCpu(kSessA, coutA.handle, 100ull, &newVal) == kIOReturnSuccess && newVal == 100ull,
+          "CPU signal reaches 100 and triggers SW queue promotion");
+    check(h.jobs.size() == 2u && h.jobs[1].session_token == kSessA &&
+          h.jobs[1].num_gpu_waits == 0u && h.jobs[1].num_gpu_sigs == 1u &&
+          h.jobs[1].sigs[0].wb_gpu_addr == h.mgr.wbGpuAddrOfSlot(1u) &&
+          h.jobs[1].sigs[0].value == 1ull,
+          "promoted job dispatches cleanly with GPU RELEASE_MEM signal and 0 redundant GPU waits");
+
+    // 4. Bounded-DAG GPU wait: Session B waits on Session A's ALREADY IN-FLIGHT GPU signal (coutSigA -> 1)!
+    uint64_t sigToken = 0ull;
+    check(h.mgr.exportHandle(kSessA, coutSigA.handle, &sigToken) == kIOReturnSuccess, "export sig timeline");
+    uint32_t bSigH = 0u;
+    check(h.mgr.importHandle(kSessB, 501u, false, sigToken, &bSigH, &importedV) == kIOReturnSuccess,
+          "session B imports sig timeline");
+
+    rdna4n_timeline_create_out coutChain{};
+    check(h.mgr.create(kSessB, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &coutChain) == kIOReturnSuccess,
+          "session B creates chain timeline");
+    auto bufGpuWait = h.buildSubmitPayload(
+        3u,
+        { rdna4n_timeline_dep{ bSigH, 0u, 1ull } },
+        { rdna4n_timeline_dep{ coutChain.handle, 0u, 1ull } });
+    rdna4n_cs_timeline_out outGw{};
+    check(h.mgr.submitTimeline(kSessB, bufGpuWait.data(), static_cast<uint32_t>(bufGpuWait.size()), &outGw) == kIOReturnSuccess,
+          "in-flight GPU signal consumer submits cleanly");
+    check((outGw.flags & RDNA4N_CS_TL_OUT_GPU_WAIT) != 0u &&
+          (outGw.flags & RDNA4N_CS_TL_OUT_DEFERRED) == 0u &&
+          h.jobs.size() == 3u && h.jobs[2].num_gpu_waits == 1u &&
+          h.jobs[2].waits[0].wb_gpu_addr == h.mgr.wbGpuAddrOfSlot(1u) &&
+          h.jobs[2].waits[0].value == 1ull,
+          "already-submitted GPU signal emits bounded-DAG GPU WAIT_REG_MEM64 directly");
+
+    // Exceeding GARNET_TIMELINE_MAX_GPU_DAG_DEPTH (8) must defer instead of extending GPU wait chain.
+    uint32_t prevH = coutChain.handle;
+    bool hitDagCapDefer = false;
+    for (uint32_t depth = 2u; depth <= GARNET_TIMELINE_MAX_GPU_DAG_DEPTH + 2u; ++depth) {
+        rdna4n_timeline_create_out nextOut{};
+        check(h.mgr.create(kSessB, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &nextOut) == kIOReturnSuccess,
+              "create DAG chain link");
+        auto buf = h.buildSubmitPayload(
+            3u,
+            { rdna4n_timeline_dep{ prevH, 0u, 1ull } },
+            { rdna4n_timeline_dep{ nextOut.handle, 0u, 1ull } });
+        rdna4n_cs_timeline_out out{};
+        check(h.mgr.submitTimeline(kSessB, buf.data(), static_cast<uint32_t>(buf.size()), &out) == kIOReturnSuccess,
+              "DAG chain submit accepted");
+        if ((out.flags & RDNA4N_CS_TL_OUT_DEFERRED) != 0u) {
+            hitDagCapDefer = true;
+            break;
+        }
+        prevH = nextOut.handle;
+    }
+    check(hitDagCapDefer, "DAG depth exceeding max bound safely falls back to SW deferred queue");
+
+    // 5. SW queue deadline expiry poisons dependent timeline cleanly without wedging queue.
+    rdna4n_timeline_create_out coutWaitExp{}, coutSigExp{};
+    check(h.mgr.create(kSessA, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &coutWaitExp) == kIOReturnSuccess &&
+          h.mgr.create(kSessA, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &coutSigExp) == kIOReturnSuccess,
+          "create timelines for SW expiry check");
+    auto bufExp = h.buildSubmitPayload(
+        4u,
+        { rdna4n_timeline_dep{ coutWaitExp.handle, 0u, 999ull } },
+        { rdna4n_timeline_dep{ coutSigExp.handle, 0u, 1ull } });
+    rdna4n_cs_timeline_out outExp{};
+    check(h.mgr.submitTimeline(kSessA, bufExp.data(), static_cast<uint32_t>(bufExp.size()), &outExp) == kIOReturnSuccess &&
+          (outExp.flags & RDNA4N_CS_TL_OUT_DEFERRED) != 0u,
+          "unresolvable wait queued in SW queue");
+    h.fakeNowNs += GARNET_TIMELINE_DEFAULT_TIMEOUT_NS + 1000000ull;
+    h.mgr.onProgress();
+    check(h.mgr.query(kSessA, coutSigExp.handle, &curVal, &curFlags) == kIOReturnSuccess &&
+          (curFlags & RDNA4N_TIMELINE_STATE_POISONED) != 0u,
+          "expired SW deferred job poisons output timeline cleanly");
+
+    h.teardown();
+}
+
+static void test_mach_coalescing_and_concurrent_client_close_drain() {
+    TimelineTestHarness h;
+    h.setup();
+
+    constexpr uint64_t kSess = 0x4004ull;
+    rdna4n_timeline_create_out tl{};
+    check(h.mgr.create(kSess, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &tl) == kIOReturnSuccess,
+          "create timeline for Mach coalescing test");
+
+    // 1. Register 10 duplicate async waits on the same (session, timeline, port, cb, refcon):
+    //    MUST coalesce into 1 armed waiter with earliest target (target=50) and release 9 duplicate refs!
+    uint64_t ref[8]{ 0xAA01ull, 0x1000ull, 0x2000ull, 0, 0, 0, 0, 0 };
+    bool already = false;
+    for (uint32_t i = 0u; i < 10u; ++i) {
+        const uint64_t target = 100ull - i * 5ull; // 100, 95, ..., 55 (min is 55)
+        check(h.mgr.registerAsyncWait(kSess, tl.handle, target, 0ull,
+                                      0xAA01ull, 0x1000ull, 0x2000ull, ref, &already) == kIOReturnSuccess &&
+              !already,
+              "registerAsyncWait succeeds");
+    }
+    const TimelineDiagStats stCoalesce = h.mgr.diagStats();
+    check(stCoalesce.active_waiters == 1u &&
+          stCoalesce.total_waiters_coalesced == 9ull &&
+          h.releasedRefs.load() == 9u,
+          "10 duplicate waits coalesce to 1 armed waiter and release 9 duplicate Mach refs");
+
+    // Signaling 50 (< min target 55) does not fire yet; signaling 55 fires exactly 1 Mach delivery!
+    uint64_t nv = 0ull;
+    check(h.mgr.signalCpu(kSess, tl.handle, 50ull, &nv) == kIOReturnSuccess, "signal 50");
+    check(h.deliveries.empty(), "coalesced waiter stays armed below earliest target 55");
+    check(h.mgr.signalCpu(kSess, tl.handle, 55ull, &nv) == kIOReturnSuccess, "signal 55");
+    check(h.deliveries.size() == 1u && h.deliveries[0].status == kIOReturnSuccess &&
+          h.deliveries[0].value == 55ull && h.releasedRefs.load() == 10u,
+          "coalesced waiter delivers once at earliest target 55 and releases final ref");
+
+    // 2. Concurrent clientClose() drain while a Mach delivery callback is IN-FLIGHT on another thread!
+    //    Register 2 waiters on distinct ports: waiter 1 triggers on signal(80) and blocks inside deliverCb;
+    //    waiter 2 stays armed at target=200. drainSession() MUST wait for waiter 1's delivery to finish
+    //    AND tombstone/release waiter 2 before returning (zero UAF).
+    uint64_t ref1[8]{ 0xBB01ull, 0x1000ull, 0x2001ull, 0, 0, 0, 0, 0 };
+    uint64_t ref2[8]{ 0xBB02ull, 0x1000ull, 0x2002ull, 0, 0, 0, 0, 0 };
+    check(h.mgr.registerAsyncWait(kSess, tl.handle, 80ull, 0ull, 0xBB01ull, 0x1000ull, 0x2001ull, ref1, &already) == kIOReturnSuccess &&
+          h.mgr.registerAsyncWait(kSess, tl.handle, 200ull, 0ull, 0xBB02ull, 0x1000ull, 0x2002ull, ref2, &already) == kIOReturnSuccess,
+          "register two waiters for concurrent drain test");
+
+    h.blockOnNextDeliver.store(true, std::memory_order_release);
+    std::thread sigThread([&]() {
+        uint64_t outv = 0ull;
+        (void)h.mgr.signalCpu(kSess, tl.handle, 80ull, &outv);
+    });
+    while (!h.enteredDeliver.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+
+    std::atomic<bool> drainDone{ false };
+    std::thread drainThread([&]() {
+        h.mgr.drainSession(kSess);
+        drainDone.store(true, std::memory_order_release);
+    });
+
+    // Give drainThread a moment to reach the in-flight barrier; it MUST NOT return while deliverCb is active.
+    for (int spin = 0; spin < 2000; ++spin) std::this_thread::yield();
+    check(!drainDone.load(std::memory_order_acquire),
+          "drainSession blocks until in-flight Mach delivery callback finishes");
+
+    // Release deliverCb -> both threads finish cleanly and waiter 2 is tombstoned/released.
+    h.allowDeliverExit.store(true, std::memory_order_release);
+    sigThread.join();
+    drainThread.join();
+
+    const TimelineDiagStats stAfter = h.mgr.diagStats();
+    check(drainDone.load() && stAfter.active_waiters == 0u &&
+          stAfter.in_flight_deliveries == 0u && stAfter.active_objs == 0u &&
+          h.releasedRefs.load() == 12u,
+          "drainSession completed with 0 lingering waiters, 0 in-flight deliveries, 0 leaked refs, 0 leaked handles");
+
+    h.teardown();
+}
+
+// ---- 3. End-to-End Multi-Consumer Shadow + Timeline Fence Integration ------
+static void test_iosurface_shadow_timeline_fence_e2e() {
+    TimelineTestHarness tlH;
+    tlH.setup();
+
+    DeviceContext dev{};
+    dev.bar0Size      = 16ull << 30;
+    dev.vramSizeBytes = 16ull << 30;
+    dev.vramLimit     = 15ull << 30;
+    dev.vramMcBase    = 0x8000000000ull;
+
+    GMCContext gmc{};
+    gmc.vram_start = dev.vramMcBase;
+    gmc.vram_alloc.init(dev.vramMcBase, 2ull << 30);
+
+    IosurfaceShadowManager shadow{};
+    check(shadow.init(dev, gmc) == kIOReturnSuccess, "shadow init for e2e fence test");
+
+    struct PageRec { uint64_t sz, p0, p1, p2; };
+    std::unordered_map<uint64_t, PageRec> pageMap;
+    auto keyOf = [](ShadowTask t, uint64_t va) {
+        return (reinterpret_cast<uintptr_t>(t) * 1315423911ull) ^ va;
+    };
+    shadow.setPageVerifyHook([](void *ctx, ShadowTask task, uint64_t va, uint64_t sz,
+                                GarnetShadowPageFingerprint *out) -> kern_return_t {
+        auto *m = static_cast<std::unordered_map<uint64_t, PageRec> *>(ctx);
+        const uint64_t k = (reinterpret_cast<uintptr_t>(task) * 1315423911ull) ^ va;
+        auto it = m->find(k);
+        if (it == m->end() || it->second.sz < sz) return kIOReturnBadArgument;
+        return garnet_shadow_fingerprint_make(it->second.p0, it->second.p1, it->second.p2,
+                                              sz / GARNET_SHADOW_PAGE_BYTES, out)
+                   ? kIOReturnSuccess : kIOReturnBadArgument;
+    }, &pageMap);
+    shadow.setFenceResolveHook([](void *ctx, uint64_t sess, uint32_t h, uint64_t *outTok) -> kern_return_t {
+        return static_cast<TimelineSyncobjManager *>(ctx)->resolveFenceToken(sess, h, outTok);
+    }, &tlH.mgr);
+
+    ShadowCaller prod{ 0x5001ull, reinterpret_cast<ShadowTask>(0x1111u), reinterpret_cast<ShadowTask>(0x1111u),
+                       GARNET_SHADOW_ROUTE_ACCELERATOR, false };
+    ShadowCaller cons{ 0x5002ull, reinterpret_cast<ShadowTask>(0x2222u), reinterpret_cast<ShadowTask>(0x2222u),
+                       GARNET_SHADOW_ROUTE_ACCELERATOR, false };
+    const uint64_t sz = 4ull << 20;
+    pageMap[keyOf(prod.owning_task, 0x100000000ull)] = PageRec{ sz, 0x21000000ull, 0x21200000ull, 0x213FF000ull };
+    pageMap[keyOf(cons.owning_task, 0x200000000ull)] = PageRec{ sz, 0x21000000ull, 0x21200000ull, 0x213FF000ull };
+
+    rdna4n_timeline_create_out prodTl{};
+    check(tlH.mgr.create(prod.session_token, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &prodTl) == kIOReturnSuccess,
+          "producer creates frame timeline");
+
+    garnet_iosurf_shadow_bind_in bProd{};
+    bProd.iosurface_id = 777u;
+    bProd.width = 1024u; bProd.height = 1024u; bProd.pitch_bytes = 4096u; bProd.mtl_format = 80u;
+    bProd.flags = GARNET_SHADOW_F_PRODUCER;
+    bProd.host_va = 0x100000000ull; bProd.alloc_size = sz;
+    garnet_iosurf_shadow_bind_out bOut{};
+    check(shadow.bindShadow(dev, gmc, prod, bProd, &bOut) == kIOReturnSuccess, "producer binds shadow 777");
+
+    garnet_iosurf_shadow_bind_in bCons{};
+    bCons.iosurface_id = 777u;
+    bCons.flags = GARNET_SHADOW_F_CONSUMER;
+    bCons.host_va = 0x200000000ull; bCons.alloc_size = sz;
+    check(shadow.bindShadow(dev, gmc, cons, bCons, &bOut) == kIOReturnSuccess, "consumer binds shadow 777 with page proof");
+
+    // Producer bumps shadow seed with timeline fence value 42 -> consumer queries, imports token, and submits waiting on it!
+    garnet_iosurf_shadow_seed_in sIn{};
+    sIn.iosurface_id = 777u;
+    sIn.flags = GARNET_SHADOW_SEED_F_BUMP | GARNET_SHADOW_SEED_F_WITH_FENCE;
+    sIn.seqno = 10ull;
+    sIn.syncobj_handle = prodTl.handle;
+    sIn.timeline_value = 42ull;
+    garnet_iosurf_shadow_seed_out sOut{};
+    check(shadow.handleSeed(dev, prod, sIn, &sOut) == kIOReturnSuccess &&
+          sOut.fence_export_token != 0ull && sOut.fence_timeline_value == 42ull,
+          "producer binds real timeline export token onto shadow 777");
+
+    garnet_iosurf_shadow_seed_in qIn{};
+    qIn.iosurface_id = 777u;
+    qIn.flags = GARNET_SHADOW_SEED_F_QUERY;
+    garnet_iosurf_shadow_seed_out qOut{};
+    check(shadow.handleSeed(dev, cons, qIn, &qOut) == kIOReturnSuccess &&
+          qOut.fence_export_token == sOut.fence_export_token &&
+          qOut.fence_timeline_value == 42ull,
+          "consumer receives exact timeline export token + target value 42");
+
+    uint32_t consTlH = 0u;
+    uint64_t consTlVal = 0ull;
+    check(tlH.mgr.importHandle(cons.session_token, 501u, false, qOut.fence_export_token, &consTlH, &consTlVal) == kIOReturnSuccess &&
+          consTlH != 0u && consTlVal == 0ull,
+          "consumer imports producer timeline from shadow metadata");
+
+    uint64_t nv = 0ull;
+    check(tlH.mgr.signalCpu(prod.session_token, prodTl.handle, 42ull, &nv) == kIOReturnSuccess,
+          "producer signals timeline 42");
+    uint64_t qv = 0ull, qf = 0ull;
+    check(tlH.mgr.query(cons.session_token, consTlH, &qv, &qf) == kIOReturnSuccess && qv == 42ull,
+          "consumer immediately observes producer's timeline completion 42");
+
+    shadow.shutdown(dev, gmc);
+    tlH.teardown();
+}
+
+// ---- 4. Dynamic VRAM Pressure Watermarks + Hysteresis (8/12/16/32 GB SKUs) -
+static void test_vram_pressure_watermarks_all_skus() {
+    constexpr uint64_t GiB = 1ull << 30;
+    constexpr uint64_t MiB = 1ull << 20;
+
+    // Test Full-BAR 8 GB, 12 GB, 16 GB, and 32 GB SKUs.
+    const uint64_t skus[] = { 8ull * GiB, 12ull * GiB, 16ull * GiB, 32ull * GiB };
+    for (uint64_t cap : skus) {
+        const uint64_t appCap = (cap * 3ull) / 4ull; // Default app budget is 75% of total VRAM
+        // 50% used -> Normal
+        auto e = garnet_vram_pressure_eval(RDNA4N_VRAM_PRESSURE_NORMAL, cap, cap / 2ull, 0ull, 0ull, cap, false);
+        check(e.level == RDNA4N_VRAM_PRESSURE_NORMAL && e.util_permille == 500u && e.budget_bytes == appCap,
+              "50% used across 8/12/16/32 GB SKU stays Normal with default 75% app budget");
+
+        // 78% used from Normal -> still Normal (below 80% warn enter, and >= warn_min_free_bytes)
+        const uint64_t free78 = (cap * 22ull) / 100ull;
+        e = garnet_vram_pressure_eval(RDNA4N_VRAM_PRESSURE_NORMAL, cap, free78, 0ull, 0ull, cap, false);
+        check(e.level == RDNA4N_VRAM_PRESSURE_NORMAL, "78% used from Normal does not prematurely enter Warn");
+
+        // 82% used from Normal -> enters Warn, app budget steps down to 7/8 of appCap
+        const uint64_t free82 = (cap * 18ull) / 100ull;
+        e = garnet_vram_pressure_eval(RDNA4N_VRAM_PRESSURE_NORMAL, cap, free82, 0ull, 0ull, cap, false);
+        check(e.level == RDNA4N_VRAM_PRESSURE_WARN && e.budget_bytes == (appCap * 7ull) / 8ull,
+              "82% used enters Warn and steps app budget down by 1/8");
+
+        // Hysteresis check: dropping from Warn back to 78% used MUST stay in Warn (no oscillation)!
+        e = garnet_vram_pressure_eval(RDNA4N_VRAM_PRESSURE_WARN, cap, free78, 0ull, 0ull, cap, false);
+        check(e.level == RDNA4N_VRAM_PRESSURE_WARN,
+              "Warn hysteresis holds at 78% used (no thrashing across 80% threshold)");
+
+        // Dropping well below 75% (e.g. 60% used) cleanly exits Warn -> Normal
+        const uint64_t free60 = (cap * 40ull) / 100ull;
+        e = garnet_vram_pressure_eval(RDNA4N_VRAM_PRESSURE_WARN, cap, free60, 0ull, 0ull, cap, false);
+        check(e.level == RDNA4N_VRAM_PRESSURE_NORMAL, "60% used cleanly exits Warn back to Normal");
+
+        // 94% used -> enters Critical; app budget steps down to 3/4 of appCap, WS keeps 100% cap!
+        const uint64_t free94 = (cap * 6ull) / 100ull;
+        e = garnet_vram_pressure_eval(RDNA4N_VRAM_PRESSURE_WARN, cap, free94, 0ull, 0ull, cap, false);
+        check(e.level == RDNA4N_VRAM_PRESSURE_CRITICAL && e.budget_bytes == (appCap * 3ull) / 4ull,
+              "94% used enters Critical and steps app budget down by 1/4");
+        auto eWs = garnet_vram_pressure_eval(RDNA4N_VRAM_PRESSURE_WARN, cap, free94, 0ull, 0ull, cap, true);
+        check(eWs.level == RDNA4N_VRAM_PRESSURE_CRITICAL && eWs.budget_bytes == cap,
+              "WindowServer retains full budget under Critical pressure");
+
+        // Critical hysteresis: freeing to 89% used stays Critical!
+        const uint64_t free89 = (cap * 11ull) / 100ull;
+        e = garnet_vram_pressure_eval(RDNA4N_VRAM_PRESSURE_CRITICAL, cap, free89, 0ull, 0ull, cap, false);
+        check(e.level == RDNA4N_VRAM_PRESSURE_CRITICAL,
+              "Critical hysteresis holds at 89% used (no oscillation across 92% threshold)");
+
+        // Freeing to 82% used transitions Critical -> Warn cleanly
+        e = garnet_vram_pressure_eval(RDNA4N_VRAM_PRESSURE_CRITICAL, cap, free82, 0ull, 0ull, cap, false);
+        check(e.level == RDNA4N_VRAM_PRESSURE_WARN,
+              "82% used exits Critical down to Warn");
+    }
+
+    // Small-BAR SKU (256 MiB visible + 15.75 GiB hi): abundant hi-pool free, but scarce visible pool
+    // must trigger Warn (<64 MiB free) and Critical (<32 MiB free) independently!
+    const uint64_t visTot = 256ull * MiB;
+    const uint64_t hiTot  = 15ull * GiB + 768ull * MiB;
+    auto sbOk = garnet_vram_pressure_eval(RDNA4N_VRAM_PRESSURE_NORMAL, visTot, 128ull * MiB, hiTot, 12ull * GiB, 14ull * GiB, false);
+    check(sbOk.level == RDNA4N_VRAM_PRESSURE_NORMAL, "Small-BAR with 128 MiB visible free is Normal");
+    auto sbWarn = garnet_vram_pressure_eval(RDNA4N_VRAM_PRESSURE_NORMAL, visTot, 48ull * MiB, hiTot, 12ull * GiB, 14ull * GiB, false);
+    check(sbWarn.level == RDNA4N_VRAM_PRESSURE_WARN, "Small-BAR with 48 MiB visible free enters Warn");
+    auto sbCrit = garnet_vram_pressure_eval(RDNA4N_VRAM_PRESSURE_WARN, visTot, 20ull * MiB, hiTot, 12ull * GiB, 14ull * GiB, false);
+    check(sbCrit.level == RDNA4N_VRAM_PRESSURE_CRITICAL, "Small-BAR with 20 MiB visible free enters Critical");
+    // Visible hysteresis: recovering to 40 MiB (< 32 + 16 = 48 MiB crit exit) holds Critical.
+    auto sbHold = garnet_vram_pressure_eval(RDNA4N_VRAM_PRESSURE_CRITICAL, visTot, 40ull * MiB, hiTot, 12ull * GiB, 14ull * GiB, false);
+    check(sbHold.level == RDNA4N_VRAM_PRESSURE_CRITICAL, "Small-BAR visible aperture hysteresis holds Critical at 40 MiB");
+}
+
+int main() {
+    test_ro_seqno_page_and_bar2_refusal();
+    test_timeline_monotonic_export_hol_dos_and_pm4();
+    test_mach_coalescing_and_concurrent_client_close_drain();
+    test_iosurface_shadow_timeline_fence_e2e();
+    test_vram_pressure_watermarks_all_skus();
+
+    std::printf("kernel_tiers_test: %d/%d checks passed\n", gChecks - gFailures, gChecks);
+    return gFailures ? 1 : 0;
+}

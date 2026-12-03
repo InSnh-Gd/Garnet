@@ -125,6 +125,14 @@ void IOAccelGarnetNativeClient::latchBootArgs() {
     ensure_ws_boot_latch();
 }
 
+IOReturn IOAccelGarnetNativeClient::dispatchAsyncResult64(OSAsyncReference64 reference,
+                                                          IOReturn result,
+                                                          io_user_reference_t args[],
+                                                          UInt32 numArgs) {
+    // Finite-queueing variant avoids Mach port qlimit kernel overflow on stalled clients.
+    return IOUserClient::sendAsyncResult64WithOptions(reference, result, args, numArgs, 0);
+}
+
 bool IOAccelGarnetNativeClient::openSession(IOService *provider, task_t task,
                                             void *securityID, uint32_t route) {
     if (!provider || !task) return false;
@@ -165,6 +173,7 @@ bool IOAccelGarnetNativeClient::openSession(IOService *provider, task_t task,
     fTask      = task;
     fRoute     = route;
     fRole      = role;
+    fUid       = static_cast<uint32_t>(kauth_getuid());
     fRef       = ref;
     __atomic_store_n(&fHelloDone, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&fInFlight, 0u, __ATOMIC_SEQ_CST);
@@ -190,6 +199,9 @@ void IOAccelGarnetNativeClient::closeSession(const char *how) {
     if (__atomic_exchange_n(&fOpen, 0u, __ATOMIC_SEQ_CST) == 0u) return;
     __atomic_store_n(&fHelloDone, 0u, __ATOMIC_RELEASE);
     const amdgpu::N1cRef ref = fRef;
+    // Drain all pending timeline async waiters and software-queued submits BEFORE releasing
+    // client/session state so IH/workloop completion can never UAF a dead client.
+    amdgpu::n1c_timeline_drain_for_close(ref);
     rdna4disp_on_ws_client_closed(fRole == kRoleWindowServer);
     IOUserClient *ownerUc = fDelegateClient ? fDelegateClient : this;
     amdgpu::n1c_unmap_for_close(ref, ownerUc);
@@ -306,7 +318,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         return kIOReturnBadArgument;
     }
 
-    if (rawSelector >= RDNA4N_SEL_COUNT_1_17) {
+    if (rawSelector >= RDNA4N_SEL_COUNT_2_0) {
         return kIOReturnUnsupported;
     }
 
@@ -577,6 +589,99 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         const IOReturn rc = amdgpu::n1c_iosurf_shadow_seed(fRef, fTask, fRoute, isWsOrAdmin, &in, &out);
         memcpy(args->structureOutput, &out, sizeof(out));
         args->structureOutputSize = sizeof(out);
+        return rc;
+    }
+
+    case RDNA4N_SEL_TIMELINE_CREATE: {
+        rdna4n_timeline_create_in in {};
+        rdna4n_timeline_create_out out {};
+        memcpy(&in, args->structureInput, sizeof(in));
+        const IOReturn rc = amdgpu::n1c_timeline_create(fRef, fUid, &in, &out);
+        memcpy(args->structureOutput, &out, sizeof(out));
+        args->structureOutputSize = sizeof(out);
+        return rc;
+    }
+
+    case RDNA4N_SEL_TIMELINE_DESTROY:
+        return amdgpu::n1c_timeline_destroy(fRef, static_cast<uint32_t>(args->scalarInput[0]));
+
+    case RDNA4N_SEL_TIMELINE_QUERY:
+        return amdgpu::n1c_timeline_query(
+            fRef, static_cast<uint32_t>(args->scalarInput[0]), args->scalarOutput);
+
+    case RDNA4N_SEL_TIMELINE_SIGNAL: {
+        uint64_t newVal = 0ull;
+        const IOReturn rc = amdgpu::n1c_timeline_signal(
+            fRef, static_cast<uint32_t>(args->scalarInput[0]), args->scalarInput[1], &newVal);
+        if (rc == kIOReturnSuccess) args->scalarOutput[0] = newVal;
+        return rc;
+    }
+
+    case RDNA4N_SEL_TIMELINE_WAIT: {
+        rdna4n_timeline_wait_in in {};
+        rdna4n_timeline_wait_out out {};
+        memcpy(&in, args->structureInput, sizeof(in));
+        const IOReturn rc = amdgpu::n1c_timeline_wait(fRef, &in, &out);
+        memcpy(args->structureOutput, &out, sizeof(out));
+        args->structureOutputSize = sizeof(out);
+        return rc;
+    }
+
+    case RDNA4N_SEL_TIMELINE_WAIT_ASYNC: {
+        if (args->asyncWakePort == MACH_PORT_NULL ||
+            args->asyncReference == nullptr ||
+            args->asyncReferenceCount < kIOAsyncCalloutCount) {
+            return kIOReturnBadArgument;
+        }
+        uint64_t asyncRef[8] {};
+        const uint32_t copyN = (args->asyncReferenceCount < kOSAsyncRef64Count)
+                                   ? args->asyncReferenceCount
+                                   : kOSAsyncRef64Count;
+        for (uint32_t i = 0u; i < copyN; ++i) {
+            asyncRef[i] = static_cast<uint64_t>(args->asyncReference[i]);
+        }
+        const uint64_t portKey = asyncRef[kIOAsyncReservedIndex];
+        const uint64_t cbAddr  = asyncRef[kIOAsyncCalloutFuncIndex];
+        const uint64_t refcon  = asyncRef[kIOAsyncCalloutRefconIndex];
+        bool alreadySignaled = false;
+        const IOReturn rc = amdgpu::n1c_timeline_wait_async(
+            fRef, static_cast<uint32_t>(args->scalarInput[0]),
+            args->scalarInput[1], args->scalarInput[2],
+            portKey, cbAddr, refcon, asyncRef, &alreadySignaled);
+        if (rc == kIOReturnSuccess) {
+            args->scalarOutput[0] = alreadySignaled ? 1ull : 0ull;
+            if (alreadySignaled) {
+                OSAsyncReference64 relRef {};
+                for (uint32_t i = 0u; i < kOSAsyncRef64Count; ++i) {
+                    relRef[i] = static_cast<io_user_reference_t>(asyncRef[i]);
+                }
+                (void)IOUserClient::releaseAsyncReference64(relRef);
+            }
+        }
+        return rc;
+    }
+
+    case RDNA4N_SEL_TIMELINE_EXPORT: {
+        uint64_t tok = 0ull;
+        const IOReturn rc = amdgpu::n1c_timeline_export(
+            fRef, static_cast<uint32_t>(args->scalarInput[0]), &tok);
+        if (rc == kIOReturnSuccess) args->scalarOutput[0] = tok;
+        return rc;
+    }
+
+    case RDNA4N_SEL_TIMELINE_IMPORT: {
+        const bool isAdmin = (fRole == kRoleAdmin);
+        return amdgpu::n1c_timeline_import(
+            fRef, fUid, isAdmin, args->scalarInput[0], args->scalarOutput);
+    }
+
+    case RDNA4N_SEL_SUBMIT_TIMELINE: {
+        rdna4n_cs_timeline_out out {};
+        const IOReturn rc = amdgpu::n1c_submit_timeline(fRef, args->structureInput, sis, &out);
+        if (rc == kIOReturnSuccess) {
+            memcpy(args->structureOutput, &out, sizeof(out));
+            args->structureOutputSize = sizeof(out);
+        }
         return rc;
     }
 
