@@ -14,6 +14,7 @@
 #include <kern/clock.h>
 #include "GarnetDriver.hpp"
 #include "dcn/dcn41_ddc_pad_pure.h"
+#include "dcn/dcn41_det_pure.h"
 #include "dcn/dcn41_modeset.h"
 #include "dcn/dcn_audio_pure.h"
 
@@ -25,6 +26,8 @@ struct PrimaryHwCookie {
     GarnetDriver                  *drv { nullptr };
     const rdna4aux::ActiveOutput  *out { nullptr };
     const char                    *tag { "primaryfb" };
+    uint32_t                       maxDispClkKhz { 0u };
+    uint32_t                       maxDppClkKhz  { 0u };
 };
 
 AMDGarnetPrimaryFramebuffer *retain_primary_fb();
@@ -34,6 +37,7 @@ uint64_t                     fb_now_ns();
 rdna4modeset::Hw             make_modeset_hw(PrimaryHwCookie *cookie);
 rdna4ddcpad::DdcPadHw        make_ddc_pad_hw(PrimaryHwCookie *cookie);
 rdna4audio::AudioHw          make_audio_hw(PrimaryHwCookie *cookie);
+rdna4det::Hw                 make_det_hw(PrimaryHwCookie *cookie);
 void                         query_max_display_clocks(GarnetDriver *drv,
                                                       uint32_t *maxDispKhz,
                                                       uint32_t *maxDppKhz);

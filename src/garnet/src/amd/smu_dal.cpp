@@ -823,10 +823,6 @@ kern_return_t smu_dal_query_clock_snapshot(const DeviceContext &dev,
                                            ClockSnapshot &out) {
     out = ClockSnapshot {};
 
-    uint32_t optIn = 0u;
-    if (!PE_parse_boot_argn("garnet-dmcub-fw", &optIn, sizeof(optIn)) || optIn != 1u) {
-        return kIOReturnNotPermitted;
-    }
     if (ml_at_interrupt_context()) {
         return kIOReturnNotPermitted;
     }

@@ -43,8 +43,10 @@ void     garnet_primary_fb_notify_hpd_for_gpu(uint32_t gpuIdx, uint32_t hpd, boo
 #include <IOKit/pci/IOPCIDevice.h>
 
 #include "amd/amdgpu_vram.h"
+#include "amd/garnet_power_policy_pure.h"
 #include "dcn/GarnetDisplayDdc.hpp"
 #include "dcn/dcn41_cursor_pure.h"
+#include "dcn/dcn41_det_pure.h"
 #include "dcn/dcn41_dpms_pure.h"
 #include "dcn/dcn41_fams2_runtime.h"
 #include "dcn/dcn41_gamma_hw.hpp"
@@ -92,6 +94,7 @@ public:
                                                 IOTimingInformation *info) APPLE_KEXT_OVERRIDE;
     IOReturn        validateDetailedTiming(void *description,
                                            IOByteCount descripSize) APPLE_KEXT_OVERRIDE;
+    IOReturn        setDetailedTimings(OSArray *array) APPLE_KEXT_OVERRIDE;
     IOItemCount     getConnectionCount(void) APPLE_KEXT_OVERRIDE;
     IOReturn        setAttribute(IOSelect attribute, uintptr_t value) APPLE_KEXT_OVERRIDE;
     IOReturn        getAttribute(IOSelect attribute, uintptr_t *value) APPLE_KEXT_OVERRIDE;
@@ -147,22 +150,29 @@ private:
 
     // Core & peer registration (GarnetPrimaryFbCore.cpp)
     bool                captureBootConsole();
+    bool                allow30BitLocked() const;
+    void                clearConsoleVram(uint32_t bytes);
     void                rebuildModeTableLocked();
     void                registerPeerWithDriver(GarnetDriver *driver);
     void                unregisterPeerFromDriver();
     GarnetDdcHeadConfig buildDdcHeadConfigLocked() const;
     void                attachDdcUnlocked();
     void                detachDdcUnlocked();
+    void                publishAttrTelemetry();
 
     // EDID & AUX/I2C readback (GarnetPrimaryFbEdidAux.cpp)
     bool detectLiveOutputLocked(GarnetDriver *driver, rdna4aux::ActiveOutput *out);
     bool loadProviderEdidLocked();
     bool refreshLiveEdidLocked(GarnetDriver *driver);
+    void queryClockCapsLocked(GarnetDriver *driver);
     void decodeEdidCapsLocked();
+    void publishEdidProperty();
     void publishTimingRangeProperty();
 
     // Modeset, HDR10, Audio, VRR (GarnetPrimaryFbModeset.cpp)
-    IOReturn applyHardwareModeLocked(IODisplayModeID modeId, IOIndex depth, bool forceRetrain = false);
+    IOReturn applyHardwareModeLocked(IODisplayModeID modeId, IOIndex depth,
+                                     bool forceRetrain = false,
+                                     bool deferPostModePolicy = false);
     IOReturn applyPlaneDepthOnlyLocked(IOIndex depth);
     void     syncHdr10SignalingLocked(bool *outHdrChanged, bool *outHdrActive);
     void     syncAudioAndVrrLocked(GarnetDriver *driver, const rdna4edidmodes::DetailedTiming &timing);
@@ -171,8 +181,21 @@ private:
     // FAMS2, DET, UCLK pin/watchdog, DPMS, idle sleep (GarnetPrimaryFbFams2Pm.cpp)
     void     initForPM();
     void     configureDetForActivePipe(GarnetDriver *driver, uint32_t targetDetSegs = 0u);
+    void     configureDmlFams2AndDetLocked(GarnetDriver *driver,
+                                           const rdna4edidmodes::DetailedTiming *overrideTiming,
+                                           bool dscEnabled);
+    void     optimizeDet0AndUclkLocked(GarnetDriver *driver);
     bool     pinUclkForModesetLocked(GarnetDriver *driver);
-    void     updateUclkPolicyLocked(GarnetDriver *driver);
+    void     updateUclkPolicyLocked(GarnetDriver *driver,
+                                    const rdna4edidmodes::DetailedTiming *overrideTiming = nullptr,
+                                    bool dscEnabled = false);
+    void     syncFams2AtomicsLocked();
+    void     publishSubvpStatusLocked(GarnetDriver *driver, const char *status);
+    rdna4pwr::Fams2ModeProof currentFams2ProofLocked() const;
+    uint32_t currentDetBytesLocked() const;
+    void     resetFams2AfterWakeLocked();
+    void     disarmFams2Locked(GarnetDriver *driver, rdna4fams2rt::DisarmReason reason, bool pinUclk);
+    void     checkSubvpCursorEligibility(GarnetDriver *driver, bool visible, uint32_t w, uint32_t h);
     void     scheduleUclkWatchdogLocked();
     void     syncUclkWatchdog();
     void     teardownUclkWatchdog();
@@ -188,8 +211,12 @@ private:
     void     teardownVblAndHpdTimers();
     void     vblDispatchDrain();
     void     connectDispatchDrain();
+    void     fireConnectInterrupt();
     void     onVblTimer();
     void     onHpdTimer();
+    void     syncHardwareVbl(bool want, GarnetDriver *knownDriver = nullptr);
+    void     syncHardwareHpd(bool want, GarnetDriver *knownDriver = nullptr);
+    void     scheduleVblTimerIfEnabled();
     void     armHardwareVblIfReady(GarnetDriver *driver);
     void     armHardwareHpdIfReady(GarnetDriver *driver);
     static void vblTimerTrampoline(OSObject *target, IOTimerEventSource *sender);
@@ -198,12 +225,21 @@ private:
     // Hardware cursor (GarnetPrimaryFbCursor.cpp)
     bool     initCursorSlot(GarnetDriver *driver);
     void     teardownCursorSlot();
-    void     programCursorHardwareLocked();
+    void     disableCursorLocked(GarnetDriver *driver);
+    void     suspendCursorForDpms(GarnetDriver *driver);
+    void     restoreCursorAfterDpms(GarnetDriver *driver);
+    void     markCursorNeedsProgram();
+    bool     programCursorHardwareLocked(bool moveOnly = false, bool visibilityChanged = false);
     void     reprogramCursorAfterModeset();
 
     // Core IOKit / console / mode state
+    // Lock hierarchy: fFbLock -> fCursorLock -> fVblLock / fHpdLock (never reversed).
+    // IH callbacks (onHardwareVbl / onHardwareHpd) touch ONLY fVblLock / fHpdLock and never sleep.
     IOPCIDevice                *fPci          { nullptr };
     IOLock                     *fFbLock       { nullptr };
+    IOLock                     *fVblLock      { nullptr };
+    IOLock                     *fHpdLock      { nullptr };
+    IOLock                     *fCursorLock   { nullptr };
     uint32_t                    fGpuIndex     { 0xFFFFFFFFu };
     GarnetDriver               *retainOwnerDriver() const;
     uint64_t                    fBar0Phys     { 0ull };
@@ -219,17 +255,21 @@ private:
     bool                        fControllerUp { false };
     bool                        fDriverReady  { false };
     bool                        fOwnsBootConsole { false };
-    bool                        fStopping     { false };
+    volatile uint32_t           fStopping     { 0u };
 
     // Active pipe, connector, EDID, mode table, color/HDR state
     // Always use fVblOtg (never fActiveOtg) for active OTG identity!
-    uint32_t                    fVblOtg       { 0u };
-    uint32_t                    fHpdPin       { 0u };
+    volatile uint32_t           fVblOtg       { 0u };
+    volatile uint32_t           fHpdPin       { 0u };
     uint32_t                    fAuxInst      { 0u };
     uint32_t                    fDdcLine      { 0u };
     bool                        fIsDp         { true };
     bool                        fDisplayConnected { true };
+    volatile uint32_t           fDisplayConnectedAtomic { 1u };
+    volatile uint32_t           fActiveOutputFoundAtomic { 0u };
     bool                        fDpmsBlanked  { false };
+    volatile uint32_t           fDpmsBlankedAtomic { 0u };
+    volatile uint32_t           fSystemSleeping { 0u };
     bool                        fDpmsAllowed  { true };
     bool                        fPmRegistered { false };
     bool                        fRegisteredPmChild { false };
@@ -238,6 +278,8 @@ private:
     bool                        fDdcAttached  { false };
     rdna4aux::ActiveOutput      fActiveOutput {};
     rdna4aux::DpcdCaps          fDpcdCaps     {};
+    uint32_t                    fMaxDispClkKhz { 0u };
+    uint32_t                    fMaxDppClkKhz  { 0u };
     rdna4modeset::HdrMeta       fHdrMeta      {};
     rdna4dpms::DpSavedState     fDpmsSavedDp  {};
     rdna4dpms::HdmiSavedState   fDpmsSavedHdmi {};
@@ -249,6 +291,7 @@ private:
     uint8_t                     fTrainedLinkRate { 0x14u };
     uint8_t                     fTrainedLanes    { 4u };
     uint16_t                    fDscBppX16       { 0u };
+    bool                        fDscOn           { false };
 
     uint8_t                     fEdid[512]    {};
     size_t                      fEdidLen      { 0u };
@@ -260,6 +303,7 @@ private:
     bool                        fHdrAdvOn     { false };
     bool                        fHdr10Gate    { false };
     bool                        fHdrRequested { false };
+    bool                        fHdrMetaValid { false };
     bool                        fHdrActive    { false };
     uint32_t                    fHdrRefWhiteNits { 203u };
 
@@ -277,7 +321,9 @@ private:
     IrqSlot                     fConnectSlot    {};
     bool                        fHwVblArmed     { false };
     bool                        fHwHpdArmed     { false };
-    uint32_t                    fVblPeriodUs    { 16667u };
+    bool                        fHpdRecoverAllowed { true };
+    volatile uint32_t           fVblPeriodUs    { 16667u };
+    volatile uint32_t           fActivePixClkKhz { 0u };
     uint64_t                    fLastHwVblNs    { 0ull };
     uint32_t                    fVblInFlight    { 0u };
     uint32_t                    fConnectInFlight { 0u };
@@ -286,15 +332,30 @@ private:
     rdna4vbl::RateStormGuard    fVblStorm       {};
     rdna4vbl::RateStormGuard    fHpdStorm[rdna4hpd::kMaxHpdPins] {};
 
-    // FAMS2 / UCLK / Idle sleep assertion state
+    // FAMS2 / DET / UCLK / Idle sleep assertion state
+    bool                        fDet0Allowed    { true };
+    bool                        fUclkForcePin   { false };
+    bool                        fFams2Allowed   { true };
+    bool                        fMallAllowed    { false };
+    rdna4pwr::SubvpStage        fSubvpStage     { rdna4pwr::SubvpStage::kOff };
+    bool                        fDet0Expanded   { false };
+    uint64_t                    fModeGeneration { 0ull };
     rdna4fams2rt::RuntimeState  fFams2          {};
+    volatile uint32_t           fFams2Live      { 0u };
+    volatile uint32_t           fSubvpActive    { 0u };
+    enum class UclkFloor : uint8_t { Unmanaged = 0, Pinned = 1, MayBeLowered = 2 };
+    UclkFloor                   fUclkFloor      { UclkFloor::Unmanaged };
     bool                        fUclkPinned     { false };
+    bool                        fUclkUnpinTripped { false };
+    uint64_t                    fUclkWatchGeneration { 0ull };
+    uint8_t                     fUclkRecoveryAttempts { 0u };
     uint64_t                    fIdleSleepAssertion { 0ull };
     uint32_t                    fTransitionCount { 0u };
 
-    // Hardware cursor state
+    // Hardware cursor state (protected by fCursorLock)
     amdgpu::VRAMAllocation      fCursorVram     {};
     uint32_t                   *fCursorStage    { nullptr };
+    uint32_t                   *fCursorPacked   { nullptr };
     uint32_t                    fCursorW        { 0u };
     uint32_t                    fCursorH        { 0u };
     uint32_t                    fCursorHotX     { 0u };
@@ -302,7 +363,10 @@ private:
     SInt32                      fCursorX        { 0 };
     SInt32                      fCursorY        { 0 };
     bool                        fCursorVisible  { false };
-    bool                        fCursorReady    { false };
+    volatile uint32_t           fCursorReady    { 0u };
+    bool                        fCursorNeedsProgram { false };
+    bool                        fCursorDpmsSuspended { false };
+    bool                        fDpmsSavedCursorVisible { false };
 };
 
 #endif /* !GARNET_BOOTKC_LATEBIND */

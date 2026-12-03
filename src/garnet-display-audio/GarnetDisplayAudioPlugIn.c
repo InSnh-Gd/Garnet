@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Garnet contributors
 
 #include "garnet_display_audio_core.h"
+#include "garnet_display_audio_eld_pure.h"
 
 #ifdef __APPLE__
 
@@ -266,6 +267,22 @@ static void populate_framebuffer_metadata(io_service_t display_service,
 			}
 		}
 		CFRelease(state_ref);
+	}
+
+	if (garnet_audio_name_needs_eld_fallback(desc->name)) {
+		CFTypeRef eld_ref = IORegistryEntryCreateCFProperty(fb, CFSTR("Garnet,AudioEld"),
+		                                                    kCFAllocatorDefault, kNilOptions);
+		if (eld_ref != NULL) {
+			if (CFGetTypeID(eld_ref) == CFDataGetTypeID()) {
+				const CFIndex eld_len = CFDataGetLength((CFDataRef)eld_ref);
+				const UInt8 *eld_bytes = CFDataGetBytePtr((CFDataRef)eld_ref);
+				if (eld_bytes != NULL && eld_len > 0) {
+					(void)garnet_audio_apply_eld_name_fallback(desc->name, sizeof(desc->name),
+					                                           eld_bytes, (size_t)eld_len);
+				}
+			}
+			CFRelease(eld_ref);
+		}
 	}
 
 	IOObjectRelease(fb);

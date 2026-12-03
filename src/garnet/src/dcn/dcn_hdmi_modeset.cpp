@@ -40,7 +40,8 @@ bool hdmi_write_register(void *opaque, uint32_t segIdx, uint32_t regOff, uint32_
     if (!dcn_display_txn_ok("hdmi modeset register write")) {
         return false;
     }
-    const uint32_t absDword = dcn41_abs(&gDcn.d, regOff, segIdx);
+    // dcn41_abs() is restricted to seg2; resolve seg1/2/3 via dcn41_abs_rd() then enforce dcn41_allow_write().
+    const uint32_t absDword = dcn41_abs_rd(&gDcn.d, regOff, segIdx);
     if (absDword == DCN41_BAD_OFFSET) {
         return false;
     }

@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Garnet contributors
 
 #include "../garnet_display_audio_core.h"
+#include "../garnet_display_audio_eld_pure.h"
 
 #include <assert.h>
 #include <math.h>
@@ -596,6 +597,108 @@ static void test_format_change_utf8_truncation_and_gpu_filter(void) {
 	g_tests_passed++;
 }
 
+static size_t build_test_eld_v2(uint8_t *buf, size_t buf_size, const char *monitor_name,
+                                size_t raw_mnl, uint8_t sad_count) {
+	const size_t raw_len = 20u + raw_mnl + (size_t)sad_count * 3u;
+	const size_t aligned_len = (raw_len + 3u) & ~(size_t)3u;
+	assert(aligned_len <= buf_size);
+	memset(buf, 0, aligned_len);
+	buf[0] = (uint8_t)(2u << 3); /* ELD v2 */
+	buf[2] = (uint8_t)((aligned_len - 4u) / 4u);
+	buf[4] = (uint8_t)((3u << 5) | (raw_mnl & 0x1Fu));
+	buf[5] = (uint8_t)(((sad_count & 0x0Fu) << 4) | (1u << 2));
+	buf[7] = 0x01u;
+	if (monitor_name != NULL && raw_mnl > 0u) {
+		memcpy(buf + 20u, monitor_name, raw_mnl);
+	}
+	return aligned_len;
+}
+
+static void test_eld_monitor_name_fallback(void) {
+	uint8_t eld[64];
+	char parsed[GARNET_AUDIO_NAME_MAX];
+
+	/* 1. Valid HDA ELD v2 packet with monitor name + SADs. */
+	const size_t len1 = build_test_eld_v2(eld, sizeof(eld), "LG ULTRAGEAR", 12u, 2u);
+	alloc_trap_begin();
+	assert(garnet_audio_parse_eld_monitor_name(eld, len1, parsed, sizeof(parsed)));
+	assert(strcmp(parsed, "LG ULTRAGEAR") == 0);
+
+	/* 2. Trailing spaces and EDID LF terminator are trimmed cleanly. */
+	const size_t len2 = build_test_eld_v2(eld, sizeof(eld), "  DELL U2723QE\n ", 16u, 1u);
+	assert(garnet_audio_parse_eld_monitor_name(eld, len2, parsed, sizeof(parsed)));
+	assert(strcmp(parsed, "DELL U2723QE") == 0);
+
+	/* 3. Fallback triggers for empty, whitespace, and "Unknown Display", not real names. */
+	assert(garnet_audio_name_needs_eld_fallback(NULL));
+	assert(garnet_audio_name_needs_eld_fallback(""));
+	assert(garnet_audio_name_needs_eld_fallback("   \t\n"));
+	assert(garnet_audio_name_needs_eld_fallback("Unknown Display"));
+	assert(garnet_audio_name_needs_eld_fallback(" Unknown Display "));
+	assert(!garnet_audio_name_needs_eld_fallback("LG ULTRAGEAR"));
+	assert(!garnet_audio_name_needs_eld_fallback("Unknown Display Pro"));
+
+	char desc_name[GARNET_AUDIO_NAME_MAX];
+	snprintf(desc_name, sizeof(desc_name), "%s", "Unknown Display");
+	assert(garnet_audio_apply_eld_name_fallback(desc_name, sizeof(desc_name), eld, len2));
+	assert(strcmp(desc_name, "DELL U2723QE") == 0);
+
+	/* Existing non-fallback display name is preserved untouched. */
+	snprintf(desc_name, sizeof(desc_name), "%s", "Studio Display");
+	assert(!garnet_audio_apply_eld_name_fallback(desc_name, sizeof(desc_name), eld, len2));
+	assert(strcmp(desc_name, "Studio Display") == 0);
+
+	/* Empty display name adopts ELD fallback. */
+	desc_name[0] = '\0';
+	assert(garnet_audio_apply_eld_name_fallback(desc_name, sizeof(desc_name), eld, len2));
+	assert(strcmp(desc_name, "DELL U2723QE") == 0);
+
+	/* 4. Reject malformed/invalid ELD packets cleanly (fail closed). */
+	uint8_t bad[64];
+	const size_t bad_len = build_test_eld_v2(bad, sizeof(bad), "BENQ EX2710", 11u, 1u);
+
+	/* Wrong ELD version (v1 instead of v2). */
+	bad[0] = (uint8_t)(1u << 3);
+	assert(!garnet_audio_parse_eld_monitor_name(bad, bad_len, parsed, sizeof(parsed)));
+	bad[0] = (uint8_t)(2u << 3);
+
+	/* Truncated packet shorter than 20 + MNL. */
+	assert(!garnet_audio_parse_eld_monitor_name(bad, 19u, parsed, sizeof(parsed)));
+	assert(!garnet_audio_parse_eld_monitor_name(bad, 20u + 10u, parsed, sizeof(parsed)));
+
+	/* Baseline_ELD_Len smaller than 20 + MNL. */
+	bad[2] = 5u; /* 4 + 20 = 24 < 31 */
+	assert(!garnet_audio_parse_eld_monitor_name(bad, bad_len, parsed, sizeof(parsed)));
+	bad[2] = (uint8_t)((bad_len - 4u) / 4u);
+
+	/* MNL == 0 or MNL > 16. */
+	bad[4] = (uint8_t)(3u << 5);
+	assert(!garnet_audio_parse_eld_monitor_name(bad, bad_len, parsed, sizeof(parsed)));
+	bad[4] = (uint8_t)((3u << 5) | 17u);
+	assert(!garnet_audio_parse_eld_monitor_name(bad, sizeof(bad), parsed, sizeof(parsed)));
+	bad[4] = (uint8_t)((3u << 5) | 11u);
+
+	/* Non-printable byte in monitor name. */
+	bad[23] = 0x7Fu;
+	assert(!garnet_audio_parse_eld_monitor_name(bad, bad_len, parsed, sizeof(parsed)));
+	bad[23] = (uint8_t)'Q';
+
+	/* Whitespace-only monitor name. */
+	const size_t space_len = build_test_eld_v2(bad, sizeof(bad), "      ", 6u, 0u);
+	assert(!garnet_audio_parse_eld_monitor_name(bad, space_len, parsed, sizeof(parsed)));
+
+	/* Small output buffer truncates cleanly with NUL terminator. */
+	char tiny[5];
+	assert(garnet_audio_parse_eld_monitor_name(eld, len2, tiny, sizeof(tiny)));
+	assert(strcmp(tiny, "DELL") == 0);
+	assert(!garnet_audio_parse_eld_monitor_name(eld, len2, tiny, 1u));
+	assert(!garnet_audio_parse_eld_monitor_name(NULL, len2, parsed, sizeof(parsed)));
+
+	assert(alloc_trap_end() == 0u);
+
+	g_tests_passed++;
+}
+
 int main(void) {
 	test_scalar_db_vcp_roundtrip();
 	test_vcp_8d_mute_and_volume_up_unmute();
@@ -606,6 +709,7 @@ int main(void) {
 	test_hpd_fail_closed_and_opt_out_policy();
 	test_rt_ring_and_zero_alloc_invariants();
 	test_format_change_utf8_truncation_and_gpu_filter();
+	test_eld_monitor_name_fallback();
 
 	printf("garnet-display-audio: %d/%d test suites passed\n", g_tests_passed, g_tests_passed);
 	return 0;
