@@ -84,6 +84,7 @@
 #define RDNA4X_V4_FEAT_FRAGMENT_SHADER_PIXEL_INTERLOCK (UINT64_C(1) << 36)
 #define RDNA4X_V4_FEAT_SHADER_SPLIT_BARRIER          (UINT64_C(1) << 37)
 #define RDNA4X_V4_FEAT_GARNET_SWMMAC                 (UINT64_C(1) << 38)
+#define RDNA4X_V4_FEAT_INT_DOT_PRODUCT               (UINT64_C(1) << 39)
 
 /* Compile option flags. */
 #define RDNA4X_V4_OPT_OPENCL_MODE        (1u << 0)
@@ -93,11 +94,14 @@
 #define RDNA4X_V4_OPT_RT_MOTION          (1u << 4)
 #define RDNA4X_V4_OPT_RT_IFT             (1u << 5)
 #define RDNA4X_V4_OPT_NO_FOLD_MATMUL2D   (1u << 6)
-#define RDNA4X_V4_OPT_NO_NATIVE_FASTPATH (1u << 7)
+#define RDNA4X_V4_OPT_NATIVE_FASTPATH    (1u << 7)
 
 static inline uint32_t rdna4x_v4_apply_fastpath_env(uint32_t opts, const char *envVal) {
     if (envVal && strcmp(envVal, "0") == 0) {
-        return opts | RDNA4X_V4_OPT_NO_NATIVE_FASTPATH;
+        return opts & ~RDNA4X_V4_OPT_NATIVE_FASTPATH;
+    }
+    if (envVal && strcmp(envVal, "1") == 0) {
+        return opts | RDNA4X_V4_OPT_NATIVE_FASTPATH;
     }
     return opts;
 }
