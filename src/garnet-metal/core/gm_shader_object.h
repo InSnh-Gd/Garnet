@@ -77,10 +77,21 @@ typedef struct {
 } gm_so_cache_entry_t;
 
 typedef struct {
+    VkShaderEXT shader;
+    uint64_t    retire_serial;
+} gm_so_retired_t;
+
+typedef struct {
     gm_vk_device_t      *vkd;
     gm_mutex_t           mu; /* Rank 4 */
     gm_so_cache_entry_t  entries[GM_SO_CACHE_CAP];
     uint64_t             lru_clock;
+
+    /* Deferred GPU-serial retirement queue (zero live GPU UAF on LRU eviction). */
+    uint64_t             current_serial;
+    gm_so_retired_t     *retired;
+    size_t               retired_count;
+    size_t               retired_cap;
 
     /* Telemetry counters. */
     uint64_t             mem_hits;
@@ -91,6 +102,8 @@ typedef struct {
     uint64_t             binary_saves;
     uint64_t             linked_fallbacks;
     uint64_t             evictions;
+    uint64_t             deferred_retirements;
+    uint64_t             reaped_shaders;
 } gm_so_mgr_t;
 
 /* Complete EDS3 dynamic-state dirty bitmask. */
@@ -134,9 +147,15 @@ VkShaderStageFlags    gm_so_default_next_stage(gm_so_stage_t stage, bool has_fra
 /* Compute deterministic cache key (SHA-256 of SPIR-V + entry point + stage/layout). */
 bool gm_so_compute_key(const gm_so_stage_desc_t *desc, gm_so_key_t *out_key);
 
-/* Manager lifecycle (destroys every cached VkShaderEXT cleanly). */
+/* Manager lifecycle (destroys every cached and retired VkShaderEXT cleanly after device idle). */
 void gm_so_mgr_init(gm_so_mgr_t *mgr, gm_vk_device_t *vkd);
 void gm_so_mgr_destroy(gm_so_mgr_t *mgr);
+
+/* Update active submission serial used to tag LRU-evicted shaders, defer explicit
+ * retirement, and reap shaders whose retire_serial <= completed_serial. */
+void     gm_so_mgr_set_serial(gm_so_mgr_t *mgr, uint64_t current_serial);
+bool     gm_so_mgr_retire(gm_so_mgr_t *mgr, VkShaderEXT shader, uint64_t retire_serial);
+uint32_t gm_so_mgr_reap(gm_so_mgr_t *mgr, uint64_t completed_serial);
 
 /* Per-stage independent VkShaderEXT fetch/compile with binary disk cache reload & save. */
 VkResult gm_so_get_or_create_stage(gm_so_mgr_t *mgr,

@@ -685,8 +685,8 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT,
         .pNext = &eds3_avail,
     };
-    VkPhysicalDeviceDynamicRenderingLocalReadFeatures dr_lr_avail = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES,
+    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR dr_lr_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR,
         .pNext = &so_avail,
     };
     VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR uil_avail = {
@@ -745,7 +745,8 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_TRY_EXT(VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME, host_image_copy,
                !gm_vk_env_eq(&d->plat, "GARNET_NO_HIC", "1"));
     GM_TRY_EXT(VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME, unified_image_layouts,
-               !gm_vk_env_eq(&d->plat, "GARNET_NO_UNIFIED_LAYOUT", "1"));
+               !gm_vk_env_eq(&d->plat, "GARNET_NO_UNIFIED_LAYOUT", "1") &&
+               (uil_avail.unifiedImageLayouts != VK_FALSE));
     GM_TRY_EXT(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME, dynamic_rendering_local_read,
                !dr_killed && (vk13_avail.dynamicRendering != VK_FALSE) &&
                (dr_lr_avail.dynamicRenderingLocalRead != VK_FALSE));
@@ -793,8 +794,8 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT,
         .shaderObject = d->feats.shader_object ? VK_TRUE : VK_FALSE,
     };
-    VkPhysicalDeviceDynamicRenderingLocalReadFeatures dr_lr_en = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES,
+    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR dr_lr_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR,
         .dynamicRenderingLocalRead = d->feats.dynamic_rendering_local_read ? VK_TRUE : VK_FALSE,
     };
     VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR uil_en = {
@@ -925,6 +926,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     d->feats.compute_derivatives_linear       = deriv_en.computeDerivativeGroupLinear != VK_FALSE;
     d->feats.compute_derivatives_quads        = deriv_en.computeDerivativeGroupQuads != VK_FALSE;
     d->feats.garnet_swmmac                    = d->feats.cooperative_matrix && !is_ws;
+    d->feats.unified_image_layouts            = uil_en.unifiedImageLayouts != VK_FALSE;
     d->feats.dynamic_rendering                = vk13_en.dynamicRendering != VK_FALSE;
     d->feats.dynamic_rendering_local_read     = dr_lr_en.dynamicRenderingLocalRead != VK_FALSE;
     d->feats.shader_object                    = so_en.shaderObject != VK_FALSE;

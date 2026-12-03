@@ -37,6 +37,7 @@ typedef struct {
     uint64_t        gtt_heap_bytes;
     uint64_t        bar0_bytes;
     bool            enable_all_v14_features;
+    bool            disable_unified_layout_feat;
     bool            expose_lazy_mem_type;
     bool            inject_device_lost;
     bool            inject_compile_required;

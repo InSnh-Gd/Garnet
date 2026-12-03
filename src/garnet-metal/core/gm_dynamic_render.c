@@ -488,8 +488,8 @@ bool gm_dr_cmd_apply_local_read(const gm_vk_device_t *vkd,
     if (!gm_dr_local_read_enabled(vkd) || cmd == VK_NULL_HANDLE || !map) return false;
     if (!gm_dr_local_read_validate(map)) return false;
 
-    VkRenderingAttachmentLocationInfo loc_info = {
-        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO,
+    VkRenderingAttachmentLocationInfoKHR loc_info = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR,
         .pNext = NULL,
         .colorAttachmentCount = map->color_count,
         .pColorAttachmentLocations = map->color_count ? map->color_locations : NULL,
@@ -497,8 +497,8 @@ bool gm_dr_cmd_apply_local_read(const gm_vk_device_t *vkd,
 
     uint32_t depth_idx = map->depth_input_index;
     uint32_t stencil_idx = map->stencil_input_index;
-    VkRenderingInputAttachmentIndexInfo inp_info = {
-        .sType = VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO,
+    VkRenderingInputAttachmentIndexInfoKHR inp_info = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR,
         .pNext = NULL,
         .colorAttachmentCount = map->color_count,
         .pColorAttachmentInputIndices = map->color_count ? map->color_input_indices : NULL,

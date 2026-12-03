@@ -157,6 +157,26 @@ static void test_kill_switch_and_unified_layout_state_machine(void) {
     assert(mock_vk_assert_no_leaks(&mv));
     mock_vk_destroy(&mv);
 
+    /* Extension present in enumerate_device_ext_properties, but feature bit == VK_FALSE:
+     * dev.feats.unified_image_layouts and gm_dr_unified_layouts_enabled() MUST be false! */
+    {
+        mock_vk_state_t mv2;
+        mock_vk_init(&mv2);
+        mv2.disable_unified_layout_feat = true;
+        gm_vk_dispatch_t vk2;
+        gm_platform_ops_t plat2;
+        mock_vk_fill_dispatch(&vk2);
+        mock_vk_fill_platform(&mv2, &plat2);
+
+        gm_vk_device_t dev2;
+        assert(gm_vk_device_open(&dev2, &vk2, &plat2, false) == VK_SUCCESS);
+        assert(!dev2.feats.unified_image_layouts);
+        assert(!gm_dr_unified_layouts_enabled(&dev2));
+        gm_vk_device_close(&dev2);
+        assert(mock_vk_assert_no_leaks(&mv2));
+        mock_vk_destroy(&mv2);
+    }
+
     /* Unified layout state machine: ping-pong barrier elision & mid-pass split avoidance. */
     gm_image_layout_tracker_t uni;
     gm_dr_tracker_init(&uni, (VkImage)(uintptr_t)0x9001u, VK_IMAGE_ASPECT_COLOR_BIT, true);

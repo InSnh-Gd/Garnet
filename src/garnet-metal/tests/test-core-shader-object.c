@@ -117,12 +117,18 @@ static void test_per_stage_lifecycle_and_binary_cache(void) {
     assert(gm_so_get_or_create_stage(&mgr, &vs_desc, &vs2, &from_bin) == VK_SUCCESS);
     assert(vs2 == vs && mgr.mem_hits == 1u && mv.create_shader_spirv_calls == 5u);
 
-    /* Graphics/Compute bind helpers + mutual exclusion of VS and Mesh. */
+    /* Graphics/Compute bind helpers + strict mesh/task stage validation. */
     VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)0xC100u;
     assert(gm_so_cmd_bind_graphics(&dev, cmd, vs, fs, VK_NULL_HANDLE, VK_NULL_HANDLE));
     assert(mv.bind_shaders_calls == 1u && mv.last_bind_shader_count == 7u);
     assert(gm_so_cmd_bind_graphics(&dev, cmd, VK_NULL_HANDLE, fs, ts, ms));
-    assert(!gm_so_cmd_bind_graphics(&dev, cmd, vs, fs, ts, ms)); /* cannot mix VS & Mesh */
+    assert(!gm_so_cmd_bind_graphics(&dev, cmd, vs, fs, ts, ms));               /* mix VS & Mesh */
+    assert(!gm_so_cmd_bind_graphics(&dev, cmd, vs, fs, ts, VK_NULL_HANDLE));   /* mix VS & Task */
+    assert(!gm_so_cmd_bind_graphics(&dev, cmd, VK_NULL_HANDLE, fs, ts, VK_NULL_HANDLE)); /* Task without Mesh */
+    dev.feats.mesh_shader = false;
+    assert(!gm_so_cmd_bind_graphics(&dev, cmd, VK_NULL_HANDLE, fs, ts, ms));   /* Mesh disabled */
+    assert(!gm_so_cmd_bind_graphics(&dev, cmd, VK_NULL_HANDLE, fs, VK_NULL_HANDLE, ms)); /* Mesh disabled */
+    dev.feats.mesh_shader = true;
     assert(gm_so_cmd_bind_compute(&dev, cmd, cs));
 
     /* Linked-stage fallback (VS+FS created together with LINK_STAGE_BIT_EXT). */
@@ -192,9 +198,11 @@ static void test_lru_eviction_and_eds3_dirty_tracking(void) {
     gm_vk_device_t dev;
     assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
 
-    /* Exceed GM_SO_CACHE_CAP to verify LRU eviction destroys old shaders without leaking. */
+    /* Exceed GM_SO_CACHE_CAP to verify LRU eviction defers destruction until GPU serial retires
+     * (zero live GPU UAF while in-flight CBs still reference evicted VkShaderEXT handles). */
     gm_so_mgr_t mgr;
     gm_so_mgr_init(&mgr, &dev);
+    gm_so_mgr_set_serial(&mgr, 10u);
     for (uint32_t i = 0u; i < GM_SO_CACHE_CAP + 16u; ++i) {
         uint32_t spv[4] = { 0x07230203u, 0x00010500u, i, i ^ 0x5A5A5A5Au };
         gm_so_stage_desc_t d = {
@@ -207,7 +215,51 @@ static void test_lru_eviction_and_eds3_dirty_tracking(void) {
         assert(sh != VK_NULL_HANDLE);
     }
     assert(mgr.evictions == 16u);
+    assert(mgr.deferred_retirements == 16u);
+    /* All 16 evicted handles MUST still be alive before completed_serial reaches 10! */
+    assert(mock_vk_live_count(&mv, 8u) == GM_SO_CACHE_CAP + 16u);
+    assert(gm_so_mgr_reap(&mgr, 9u) == 0u);
+    assert(mock_vk_live_count(&mv, 8u) == GM_SO_CACHE_CAP + 16u);
+    /* Once GPU completes serial 10, all 16 evicted shaders are reaped cleanly! */
+    assert(gm_so_mgr_reap(&mgr, 10u) == 16u);
+    assert(mgr.reaped_shaders == 16u);
     assert(mock_vk_live_count(&mv, 8u) == GM_SO_CACHE_CAP);
+
+    /* Specialization constant collision regression: identical pData bytes with different
+     * constantID (or different offset/size) MUST produce distinct keys & VkShaderEXT handles! */
+    {
+        const uint32_t spv[4] = { 0x07230203u, 0x00010500u, 0xCAFEBABEu, 0x12345678u };
+        const uint32_t const_val[2] = { 42u, 42u };
+        VkSpecializationMapEntry map_a = { .constantID = 0u, .offset = 0u, .size = 4u };
+        VkSpecializationMapEntry map_b = { .constantID = 1u, .offset = 0u, .size = 4u };
+        VkSpecializationMapEntry map_c = { .constantID = 0u, .offset = 4u, .size = 4u };
+        VkSpecializationInfo spec_a = { 1u, &map_a, sizeof(const_val), const_val };
+        VkSpecializationInfo spec_b = { 1u, &map_b, sizeof(const_val), const_val };
+        VkSpecializationInfo spec_c = { 1u, &map_c, sizeof(const_val), const_val };
+        VkSpecializationInfo spec_bad = { 1u, NULL, sizeof(const_val), const_val };
+
+        gm_so_stage_desc_t da = {
+            .stage = GM_SO_STAGE_COMPUTE, .spirv_words = spv, .spirv_bytes = sizeof(spv),
+            .entry_point = "main", .spec_info = &spec_a,
+        };
+        gm_so_stage_desc_t db = da; db.spec_info = &spec_b;
+        gm_so_stage_desc_t dc = da; dc.spec_info = &spec_c;
+        gm_so_stage_desc_t dbad = da; dbad.spec_info = &spec_bad;
+
+        gm_so_key_t ka, kb, kc, kbad;
+        assert(gm_so_compute_key(&da, &ka));
+        assert(gm_so_compute_key(&db, &kb));
+        assert(gm_so_compute_key(&dc, &kc));
+        assert(!gm_so_compute_key(&dbad, &kbad));
+        assert(memcmp(ka.key_sha256, kb.key_sha256, 32u) != 0);
+        assert(memcmp(ka.key_sha256, kc.key_sha256, 32u) != 0);
+
+        VkShaderEXT sha = VK_NULL_HANDLE, shb = VK_NULL_HANDLE;
+        assert(gm_so_get_or_create_stage(&mgr, &da, &sha, NULL) == VK_SUCCESS);
+        assert(gm_so_get_or_create_stage(&mgr, &db, &shb, NULL) == VK_SUCCESS);
+        assert(sha != VK_NULL_HANDLE && shb != VK_NULL_HANDLE && sha != shb);
+    }
+
     gm_so_mgr_destroy(&mgr);
     assert(mock_vk_live_count(&mv, 8u) == 0u);
 
@@ -269,6 +321,17 @@ static void test_lru_eviction_and_eds3_dirty_tracking(void) {
     n = gm_eds3_flush(&dev, cmd, &eds3);
     assert(n == 3u);
     assert(mv.eds3_blend_en_calls == 2u && mv.eds3_blend_eq_calls == 2u && mv.eds3_write_mask_calls == 2u);
+
+    /* 6. Missing any EDS3 proc pointer fails closed without clearing dirty_mask. */
+    PFN_vkCmdSetSampleMaskEXT saved_sm = dev.vk.cmd_set_sample_mask;
+    dev.vk.cmd_set_sample_mask = NULL;
+    assert(!gm_eds3_is_enabled(&dev));
+    gm_eds3_set_polygon_mode(&eds3, VK_POLYGON_MODE_POINT);
+    assert(eds3.dirty_mask == GM_EDS3_DIRTY_POLYGON_MODE);
+    assert(gm_eds3_flush(&dev, cmd, &eds3) == 0u);
+    assert(eds3.dirty_mask == GM_EDS3_DIRTY_POLYGON_MODE); /* MUST stay dirty! */
+    dev.vk.cmd_set_sample_mask = saved_sm;
+    assert(gm_eds3_is_enabled(&dev));
 
     gm_vk_device_close(&dev);
     assert(mock_vk_assert_no_leaks(&mv));

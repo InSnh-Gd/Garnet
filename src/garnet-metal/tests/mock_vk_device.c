@@ -283,10 +283,10 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR) {
             VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR *f =
                 (VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR *)n;
-            f->unifiedImageLayouts = v;
-        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES) {
-            VkPhysicalDeviceDynamicRenderingLocalReadFeatures *f =
-                (VkPhysicalDeviceDynamicRenderingLocalReadFeatures *)n;
+            f->unifiedImageLayouts = g_mock->disable_unified_layout_feat ? VK_FALSE : v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR) {
+            VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR *f =
+                (VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR *)n;
             f->dynamicRenderingLocalRead = v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT) {
             VkPhysicalDeviceShaderObjectFeaturesEXT *f =

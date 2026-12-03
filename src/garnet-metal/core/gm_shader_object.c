@@ -29,6 +29,16 @@ bool gm_so_is_enabled(const gm_vk_device_t *vkd) {
 bool gm_eds3_is_enabled(const gm_vk_device_t *vkd) {
     if (!vkd || !vkd->ok) return false;
     if (!vkd->feats.extended_dynamic_state3) return false;
+    if (!vkd->vk.cmd_set_polygon_mode ||
+        !vkd->vk.cmd_set_depth_clamp_enable ||
+        !vkd->vk.cmd_set_color_blend_enable ||
+        !vkd->vk.cmd_set_color_blend_equation ||
+        !vkd->vk.cmd_set_color_write_mask ||
+        !vkd->vk.cmd_set_rasterization_samples ||
+        !vkd->vk.cmd_set_sample_mask ||
+        !vkd->vk.cmd_set_alpha_to_coverage_enable) {
+        return false;
+    }
     if (gm_so_env_killed(vkd)) return false;
     return true;
 }
@@ -75,8 +85,32 @@ bool gm_so_compute_key(const gm_so_stage_desc_t *desc, gm_so_key_t *out_key) {
     gm_sha256_update(&ctx, entry, strlen(entry));
     gm_sha256_update(&ctx, &desc->layout_hash, sizeof(desc->layout_hash));
     gm_sha256_update(&ctx, desc->spirv_words, desc->spirv_bytes);
-    if (desc->spec_info && desc->spec_info->dataSize > 0u && desc->spec_info->pData) {
-        gm_sha256_update(&ctx, desc->spec_info->pData, desc->spec_info->dataSize);
+    if (desc->spec_info) {
+        if (desc->spec_info->mapEntryCount > 0u && !desc->spec_info->pMapEntries)
+            return false;
+        if (desc->spec_info->dataSize > 0u && !desc->spec_info->pData)
+            return false;
+        uint32_t has_spec = 1u;
+        uint32_t map_cnt = desc->spec_info->mapEntryCount;
+        uint64_t data_sz = (uint64_t)desc->spec_info->dataSize;
+        gm_sha256_update(&ctx, &has_spec, sizeof(has_spec));
+        gm_sha256_update(&ctx, &map_cnt, sizeof(map_cnt));
+        for (uint32_t i = 0u; i < map_cnt; ++i) {
+            const VkSpecializationMapEntry *e = &desc->spec_info->pMapEntries[i];
+            uint32_t cid = e->constantID;
+            uint32_t off = e->offset;
+            uint64_t sz = (uint64_t)e->size;
+            gm_sha256_update(&ctx, &cid, sizeof(cid));
+            gm_sha256_update(&ctx, &off, sizeof(off));
+            gm_sha256_update(&ctx, &sz, sizeof(sz));
+        }
+        gm_sha256_update(&ctx, &data_sz, sizeof(data_sz));
+        if (desc->spec_info->dataSize > 0u) {
+            gm_sha256_update(&ctx, desc->spec_info->pData, desc->spec_info->dataSize);
+        }
+    } else {
+        uint32_t has_spec = 0u;
+        gm_sha256_update(&ctx, &has_spec, sizeof(has_spec));
     }
     gm_sha256_final(&ctx, out_key->key_sha256);
 
@@ -244,6 +278,91 @@ void gm_so_mgr_init(gm_so_mgr_t *mgr, gm_vk_device_t *vkd) {
     gm_mutex_init(&mgr->mu, GM_LOCK_RANK_CACHE, "shader_object_cache_mu");
 }
 
+static bool gm_so_retire_push_locked(gm_so_mgr_t *mgr, VkShaderEXT sh, uint64_t serial) {
+    if (sh == VK_NULL_HANDLE) return true;
+    if (mgr->retired_count == mgr->retired_cap) {
+        size_t next_cap = mgr->retired_cap ? (mgr->retired_cap * 2u) : 64u;
+        gm_so_retired_t *next =
+            (gm_so_retired_t *)realloc(mgr->retired, next_cap * sizeof(gm_so_retired_t));
+        if (!next) return false;
+        mgr->retired = next;
+        mgr->retired_cap = next_cap;
+    }
+    mgr->retired[mgr->retired_count++] = (gm_so_retired_t){
+        .shader = sh,
+        .retire_serial = serial,
+    };
+    mgr->deferred_retirements++;
+    return true;
+}
+
+void gm_so_mgr_set_serial(gm_so_mgr_t *mgr, uint64_t current_serial) {
+    if (!mgr) return;
+    gm_mutex_lock(&mgr->mu);
+    if (current_serial > mgr->current_serial) {
+        mgr->current_serial = current_serial;
+    }
+    gm_mutex_unlock(&mgr->mu);
+}
+
+bool gm_so_mgr_retire(gm_so_mgr_t *mgr, VkShaderEXT shader, uint64_t retire_serial) {
+    if (!mgr || shader == VK_NULL_HANDLE) return false;
+    gm_mutex_lock(&mgr->mu);
+    bool ok = gm_so_retire_push_locked(mgr, shader, retire_serial);
+    gm_mutex_unlock(&mgr->mu);
+    return ok;
+}
+
+uint32_t gm_so_mgr_reap(gm_so_mgr_t *mgr, uint64_t completed_serial) {
+    if (!mgr) return 0u;
+    VkShaderEXT stack_batch[64];
+    VkShaderEXT *to_destroy = stack_batch;
+    size_t destroy_cnt = 0u;
+    size_t destroy_cap = 64u;
+    bool heap_batch = false;
+
+    gm_mutex_lock(&mgr->mu);
+    size_t keep = 0u;
+    for (size_t i = 0u; i < mgr->retired_count; ++i) {
+        if (mgr->retired[i].retire_serial <= completed_serial) {
+            if (destroy_cnt == destroy_cap) {
+                size_t ncap = destroy_cap * 2u;
+                VkShaderEXT *nb = heap_batch
+                                      ? (VkShaderEXT *)realloc(to_destroy, ncap * sizeof(VkShaderEXT))
+                                      : (VkShaderEXT *)malloc(ncap * sizeof(VkShaderEXT));
+                if (nb) {
+                    if (!heap_batch) {
+                        memcpy(nb, stack_batch, destroy_cnt * sizeof(VkShaderEXT));
+                        heap_batch = true;
+                    }
+                    to_destroy = nb;
+                    destroy_cap = ncap;
+                } else {
+                    /* OOM growing temp batch: keep entry for next reap call. */
+                    mgr->retired[keep++] = mgr->retired[i];
+                    continue;
+                }
+            }
+            to_destroy[destroy_cnt++] = mgr->retired[i].shader;
+        } else {
+            mgr->retired[keep++] = mgr->retired[i];
+        }
+    }
+    mgr->retired_count = keep;
+    mgr->reaped_shaders += destroy_cnt;
+    gm_mutex_unlock(&mgr->mu);
+
+    if (mgr->vkd && mgr->vkd->vk.destroy_shader) {
+        for (size_t i = 0u; i < destroy_cnt; ++i) {
+            if (to_destroy[i] != VK_NULL_HANDLE) {
+                mgr->vkd->vk.destroy_shader(mgr->vkd->dev, to_destroy[i], NULL);
+            }
+        }
+    }
+    if (heap_batch) free(to_destroy);
+    return (uint32_t)destroy_cnt;
+}
+
 void gm_so_mgr_destroy(gm_so_mgr_t *mgr) {
     if (!mgr) return;
     gm_mutex_lock(&mgr->mu);
@@ -256,6 +375,15 @@ void gm_so_mgr_destroy(gm_so_mgr_t *mgr) {
             mgr->entries[i].occupied = false;
         }
     }
+    for (size_t i = 0u; i < mgr->retired_count; ++i) {
+        if (mgr->retired[i].shader != VK_NULL_HANDLE && mgr->vkd && mgr->vkd->vk.destroy_shader) {
+            mgr->vkd->vk.destroy_shader(mgr->vkd->dev, mgr->retired[i].shader, NULL);
+        }
+    }
+    free(mgr->retired);
+    mgr->retired = NULL;
+    mgr->retired_count = 0u;
+    mgr->retired_cap = 0u;
     gm_mutex_unlock(&mgr->mu);
     gm_mutex_destroy(&mgr->mu);
 }
@@ -376,8 +504,10 @@ VkResult gm_so_get_or_create_stage(gm_so_mgr_t *mgr,
         }
     }
 
-    /* 5. Insert into bounded LRU cache (deduplicating concurrent compiles). */
-    VkShaderEXT destroy_victim = VK_NULL_HANDLE;
+    /* 5. Insert into bounded LRU cache (deduplicating concurrent compiles).
+     * Never destroy an LRU-evicted VkShaderEXT immediately: defer it to the
+     * serial-tagged retirement queue until the GPU finishes executing in-flight CBs. */
+    VkShaderEXT destroy_unreferenced_dup = VK_NULL_HANDLE;
     gm_mutex_lock(&mgr->mu);
     int free_idx = -1;
     int lru_idx = 0;
@@ -385,8 +515,8 @@ VkResult gm_so_get_or_create_stage(gm_so_mgr_t *mgr,
     for (uint32_t i = 0u; i < GM_SO_CACHE_CAP; ++i) {
         if (mgr->entries[i].occupied) {
             if (gm_so_keys_equal(&mgr->entries[i].key, &key)) {
-                /* Another thread won the race: destroy our duplicate and return cached handle. */
-                destroy_victim = shader;
+                /* Another thread won the race: our fresh handle was never exposed, safe to destroy. */
+                destroy_unreferenced_dup = shader;
                 shader = mgr->entries[i].shader;
                 mgr->entries[i].lru_tick = ++mgr->lru_clock;
                 goto done_insert;
@@ -401,7 +531,15 @@ VkResult gm_so_get_or_create_stage(gm_so_mgr_t *mgr,
     }
     if (free_idx < 0) {
         free_idx = lru_idx;
-        destroy_victim = mgr->entries[free_idx].shader;
+        VkShaderEXT evicted = mgr->entries[free_idx].shader;
+        if (!gm_so_retire_push_locked(mgr, evicted, mgr->current_serial)) {
+            /* OOM extending retirement queue: keep existing cache entry intact and retire new handle later. */
+            gm_mutex_unlock(&mgr->mu);
+            if (mgr->vkd->vk.destroy_shader) {
+                mgr->vkd->vk.destroy_shader(mgr->vkd->dev, shader, NULL);
+            }
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
         mgr->evictions++;
     }
     mgr->entries[free_idx].key = key;
@@ -412,8 +550,8 @@ VkResult gm_so_get_or_create_stage(gm_so_mgr_t *mgr,
 done_insert:
     gm_mutex_unlock(&mgr->mu);
 
-    if (destroy_victim != VK_NULL_HANDLE && mgr->vkd->vk.destroy_shader) {
-        mgr->vkd->vk.destroy_shader(mgr->vkd->dev, destroy_victim, NULL);
+    if (destroy_unreferenced_dup != VK_NULL_HANDLE && mgr->vkd->vk.destroy_shader) {
+        mgr->vkd->vk.destroy_shader(mgr->vkd->dev, destroy_unreferenced_dup, NULL);
     }
 
     *out_shader = shader;
@@ -472,8 +610,12 @@ bool gm_so_cmd_bind_graphics(const gm_vk_device_t *vkd,
                              VkShaderEXT task,
                              VkShaderEXT mesh) {
     if (!gm_so_is_enabled(vkd) || cmd == VK_NULL_HANDLE) return false;
-    /* Cannot bind both classic vertex and mesh pipelines simultaneously. */
-    if (vs != VK_NULL_HANDLE && mesh != VK_NULL_HANDLE) return false;
+    /* Reject invalid stage combinations: mixing vertex with task/mesh, task without mesh,
+     * or requesting task/mesh stages when VK_EXT_mesh_shader is not enabled. */
+    const bool has_mesh_pipeline = (task != VK_NULL_HANDLE || mesh != VK_NULL_HANDLE);
+    if (vs != VK_NULL_HANDLE && has_mesh_pipeline) return false;
+    if (task != VK_NULL_HANDLE && mesh == VK_NULL_HANDLE) return false;
+    if (has_mesh_pipeline && !vkd->feats.mesh_shader) return false;
 
     const VkShaderStageFlagBits stages[7] = {
         VK_SHADER_STAGE_VERTEX_BIT,
