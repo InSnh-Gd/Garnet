@@ -812,8 +812,8 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
 }
 #endif
 
-- (instancetype)gmInitWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d
-                            heap:(RDNA4Heap *)heap allowHIC:(BOOL)allowHIC error:(NSError **)err {
+- (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d
+                          heap:(RDNA4Heap *)heap allowHIC:(BOOL)allowHIC error:(NSError **)err {
     self = [super init];
     if (!self || !d) return nil;
     _dev = dev;
@@ -968,7 +968,7 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
 }
 
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d heap:(RDNA4Heap *)heap error:(NSError **)err {
-    return [self gmInitWithDevice:dev descriptor:d heap:heap allowHIC:(heap == nil) error:err];
+    return [self initWithDevice:dev descriptor:d heap:heap allowHIC:(heap == nil) error:err];
 }
 
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d heap:(RDNA4Heap *)heap
@@ -1224,7 +1224,7 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
         return self;
     }
 
-    self = [self gmInitWithDevice:buf->_dev descriptor:d heap:nil allowHIC:NO error:NULL];
+    self = [self initWithDevice:buf->_dev descriptor:d heap:nil allowHIC:NO error:NULL];
     if (!self) return nil;
     _parentBuf = buf;
     _bufOff = offset;
