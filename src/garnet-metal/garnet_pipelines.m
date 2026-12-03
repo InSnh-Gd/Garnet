@@ -950,6 +950,7 @@ rpso_insert_cache:
 - (VkFormat)rdna4DSVk { return _dsVk; }
 - (uint32_t)rdna4SampleCount { return _pc.samples ? _pc.samples : 1u; }
 - (BOOL)rdna4IsV4 { return (_vbind != nil || _fbind != nil); }
+- (BOOL)rdna4HasAddressRegistry { return NO; }
 - (const rdna4x_v4_bind_plan_t *)rdna4V4Plan { return _vbind ? &_vbind->_plan : (_fbind ? &_fbind->_plan : NULL); }
 - (RDNA4RenderPipelineState *)rdna4Real { return self; }
 - (uint32_t)rdna4DSKey:(const RDNA4DSInfo *)dsi {
