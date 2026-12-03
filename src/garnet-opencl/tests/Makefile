@@ -26,6 +26,7 @@ LIB_HEADERS := \
 
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
+CFLAGS += -D_DARWIN_C_SOURCE
 SHLIB_EXT := dylib
 SHLIB_FLAGS := -dynamiclib -framework CoreFoundation -framework IOKit -lpthread
 TEST_LINK := -L"$(BUILD)" -Wl,-rpath,"$(BUILD)" -lgarnetopencl -lm -lpthread
