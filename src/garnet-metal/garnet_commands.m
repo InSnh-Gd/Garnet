@@ -302,6 +302,12 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
     if (!_schedReady) {
         bool forceSerial = (access(GM_SERIAL_QUEUE_KILL, F_OK) == 0);
         gm_cmd_sched_init(&_sched, &RDNA4R.coreDev, &RDNA4R.managedMgr, &RDNA4P.core, forceSerial);
+        if (_sched.gfx_tl_khandle != 0u && _sched.gfx_timeline != VK_NULL_HANDLE) {
+            rdna4_pm4_register_timeline_sem(_sched.gfx_tl_khandle, _sched.gfx_timeline);
+        }
+        if (_sched.compute_tl_khandle != 0u && _sched.compute_timeline != VK_NULL_HANDLE) {
+            rdna4_pm4_register_timeline_sem(_sched.compute_tl_khandle, _sched.compute_timeline);
+        }
         if (RDNA4R.coreDev.vk.create_command_pool) {
             VkCommandPoolCreateInfo gci = {
                 .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -348,7 +354,12 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
     destroySched = _schedReady;
     _schedReady = NO;
     pthread_mutex_unlock(&_poolMu);
-    if (destroySched) gm_cmd_sched_destroy(&_sched);
+    if (destroySched) {
+        (void)rdna4_pm4_reclaim_ib_ring_timelines();
+        if (_sched.gfx_tl_khandle != 0u) rdna4_pm4_unregister_timeline_sem(_sched.gfx_tl_khandle);
+        if (_sched.compute_tl_khandle != 0u) rdna4_pm4_unregister_timeline_sem(_sched.compute_tl_khandle);
+        gm_cmd_sched_destroy(&_sched);
+    }
     pthread_mutex_destroy(&_poolMu);
     pthread_mutex_destroy(&_resMu);
 }

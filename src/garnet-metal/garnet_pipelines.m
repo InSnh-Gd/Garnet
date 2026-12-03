@@ -450,12 +450,66 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
         if (spV && spV->nspec > 0u) (void)rdna4x_v4_build_vk_spec(spV, &sctx, vEntries, vVals, &vSpec);
         if (spF && spF->nspec > 0u) (void)rdna4x_v4_build_vk_spec(spF, &sctx, fEntries, fVals, &fSpec);
 
-        /* Wire VK_EXT_shader_object when enabled (GARNET_SHADER_OBJECT != 0), EDS3 is
-         * supported, and the ABI v4 vertex stage uses buffer-pull addressing (no vertex attrs). */
+        /* Wire VK_EXT_shader_object when enabled (GARNET_SHADER_OBJECT != 0) and EDS3 is
+         * supported; translate ABI v4 / MTLVertexDescriptor vertex inputs into
+         * vkCmdSetVertexInputEXT (fail closed to Modern RADV VkPipeline if unsupported). */
         BOOL shaderObjOk = NO;
         if (useDynRender && gm_so_is_enabled(&RDNA4R.coreDev) && gm_eds3_is_enabled(&RDNA4R.coreDev) &&
-            merged.nvtx_bindings == 0u && merged.nvtx_attrs == 0u &&
             (vsSpv.length & 3u) == 0u && (!fsSpv.length || (fsSpv.length & 3u) == 0u)) {
+            gm_so_vtx_binding_in_t soVtxBinds[GM_SO_MAX_VTX_BINDINGS];
+            gm_so_vtx_attr_in_t soVtxAttrs[GM_SO_MAX_VTX_ATTRS];
+            gm_so_vertex_input_t soVtx;
+            memset(&soVtx, 0, sizeof(soVtx));
+            BOOL soVtxOk = YES;
+            if (merged.nvtx_bindings > GM_SO_MAX_VTX_BINDINGS || merged.nvtx_attrs > GM_SO_MAX_VTX_ATTRS) {
+                soVtxOk = NO;
+            } else {
+                for (uint32_t bi = 0u; bi < merged.nvtx_bindings; ++bi) {
+                    const rdna4x_v4_vtx_binding_t *vb = &merged.vtx_bindings[bi];
+                    uint32_t stepFn = vb->per_instance ? GARNET_VSTEP_PER_INSTANCE : GARNET_VSTEP_PER_VERTEX;
+                    uint64_t stepRate = 1u;
+                    BOOL dynStride = (vb->dynamic_stride != 0u || vb->stride == RDNA4X_V4_STRIDE_DYNAMIC);
+                    if (d.vertexDescriptor && vb->buffer_index < GM_SO_MAX_VTX_BINDINGS) {
+                        MTLVertexBufferLayoutDescriptor *ld = d.vertexDescriptor.layouts[vb->buffer_index];
+                        if (ld && ld.stride != 0u) {
+                            stepFn = (uint32_t)ld.stepFunction;
+                            stepRate = (uint64_t)ld.stepRate;
+                            if (ld.stride == MTLBufferLayoutStrideDynamic) dynStride = YES;
+                        }
+                    }
+                    soVtxBinds[bi] = (gm_so_vtx_binding_in_t){
+                        .binding = vb->binding,
+                        .buffer_index = vb->buffer_index,
+                        .stride = dynStride ? GM_SO_STRIDE_DYNAMIC : vb->stride,
+                        .step_function = stepFn,
+                        .step_rate = stepRate,
+                        .dynamic_stride = dynStride ? true : false,
+                    };
+                }
+                for (uint32_t ai = 0u; ai < merged.nvtx_attrs; ++ai) {
+                    const rdna4x_v4_vtx_attr_t *va = &merged.vtx_attrs[ai];
+                    uint32_t mtlFmt = 0u;
+                    if (va->vk_format == VK_FORMAT_UNDEFINED && d.vertexDescriptor &&
+                        va->location < GM_SO_MAX_VTX_ATTRS) {
+                        MTLVertexAttributeDescriptor *ad = d.vertexDescriptor.attributes[va->location];
+                        if (ad) mtlFmt = (uint32_t)ad.format;
+                    }
+                    soVtxAttrs[ai] = (gm_so_vtx_attr_in_t){
+                        .location = va->location,
+                        .binding = va->binding,
+                        .mtl_format = mtlFmt,
+                        .vk_format = (VkFormat)va->vk_format,
+                        .offset = va->offset,
+                    };
+                }
+                /* Conservative caps: fail closed to VkPipeline when divisor != 1 / Constant. */
+                const garnet_vdiv_caps_t vdivCaps = { 0u, 0u, 1u };
+                soVtxOk = gm_so_translate_vertex_input(&RDNA4R.coreDev,
+                                                       soVtxBinds, merged.nvtx_bindings,
+                                                       soVtxAttrs, merged.nvtx_attrs,
+                                                       &vdivCaps, &soVtx) ? YES : NO;
+            }
+            if (soVtxOk) {
             VkDescriptorSetLayout soLayouts[2] = { _dsl[0], _dsl[1] };
             uint32_t nSoLayouts = (_dsl[1] != VK_NULL_HANDLE) ? 2u : 1u;
             VkPushConstantRange soPcr = {
@@ -522,6 +576,7 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
                     if (rFs == VK_SUCCESS && fsSo != VK_NULL_HANDLE) {
                         _vsShaderObj = vsSo;
                         _fsShaderObj = fsSo;
+                        _soVertexInput = soVtx;
                         _useShaderObj = YES;
                         shaderObjOk = YES;
                     } else {
@@ -529,6 +584,7 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
                         if (gm_so_create_linked_pair(&RDNA4R.shaderObjMgr, &vsDesc, &fsDesc, linked) == VK_SUCCESS) {
                             _vsShaderObj = linked[0];
                             _fsShaderObj = linked[1];
+                            _soVertexInput = soVtx;
                             _useShaderObj = YES;
                             _shaderObjLinked = YES;
                             shaderObjOk = YES;
@@ -537,9 +593,11 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
                 } else {
                     _vsShaderObj = vsSo;
                     _fsShaderObj = VK_NULL_HANDLE;
+                    _soVertexInput = soVtx;
                     _useShaderObj = YES;
                     shaderObjOk = YES;
                 }
+            }
             }
         }
 

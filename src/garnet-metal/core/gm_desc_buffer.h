@@ -23,6 +23,13 @@ typedef enum {
     GM_DB_MODE_DESCRIPTOR_BUFFER = 1,
 } gm_db_mode_t;
 
+typedef enum {
+    GM_DB_SET_NONE          = 0, /* Ineligible: fall back to push/legacy descriptor sets */
+    GM_DB_SET_RESOURCE_ONLY = 1, /* Resource-only set -> res_ring (buffer index 0) */
+    GM_DB_SET_SAMPLER_ONLY  = 2, /* Sampler-only set -> smp_ring (buffer index 1) */
+    GM_DB_SET_COMBINED      = 3, /* Mixed resources + samplers -> smp_ring (buffer index 1) */
+} gm_db_set_kind_t;
+
 typedef struct {
     uint64_t     serial;
     VkDeviceSize bytes_used;
@@ -58,6 +65,7 @@ typedef struct {
     uint8_t        *cpu_ptr;
     VkDeviceAddress gpu_va;
     bool            is_sampler;
+    bool            allows_resources;
 } gm_db_slice_t;
 
 typedef struct {
@@ -66,6 +74,7 @@ typedef struct {
     gm_db_mode_t                                  mode;
     gm_db_ring_t                                  res_ring;
     gm_db_ring_t                                  smp_ring;
+    bool                                          smp_ring_allows_resources;
     VkPhysicalDeviceDescriptorBufferPropertiesEXT props;
 
     /* Telemetry counters. */
@@ -90,6 +99,15 @@ void gm_db_mgr_destroy(gm_desc_buf_mgr_t *mgr);
 /* Descriptor byte-size lookup from hardware VkPhysicalDeviceDescriptorBufferPropertiesEXT. */
 size_t gm_db_descriptor_size(const gm_desc_buf_mgr_t *mgr, VkDescriptorType type);
 
+/* Classify a descriptor set's binding types to pick res_ring (0), smp_ring (1), or legacy fallback. */
+gm_db_set_kind_t gm_db_classify_set_types(gm_desc_buf_mgr_t *mgr,
+                                          const uint32_t *vk_types,
+                                          uint32_t count,
+                                          bool uses_bindless_heap);
+
+/* Verify a descriptor slice's entire GPU VA range resides within RADV's 32-bit address32_hi window. */
+bool gm_db_slice_va_matches_hi(const gm_db_slice_t *slice, uint32_t address32_hi);
+
 /* Sub-allocate an offset-aligned descriptor slice from resource or sampler ring.
  * Returns false on ring exhaustion (caller automatically falls back to legacy Set-0/Set-1). */
 bool gm_db_alloc_resource_slice(gm_desc_buf_mgr_t *mgr,
@@ -98,6 +116,9 @@ bool gm_db_alloc_resource_slice(gm_desc_buf_mgr_t *mgr,
 bool gm_db_alloc_sampler_slice(gm_desc_buf_mgr_t *mgr,
                                VkDeviceSize size_bytes,
                                gm_db_slice_t *out_slice);
+bool gm_db_alloc_combined_slice(gm_desc_buf_mgr_t *mgr,
+                                VkDeviceSize size_bytes,
+                                gm_db_slice_t *out_slice);
 
 /* Record frame submission watermark and reclaim completed GPU frames. */
 bool gm_db_end_frame(gm_desc_buf_mgr_t *mgr, uint64_t submit_serial);

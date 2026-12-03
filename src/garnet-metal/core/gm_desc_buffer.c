@@ -60,7 +60,8 @@ static VkResult gm_db_ring_create(gm_vk_device_t *vkd,
                                   VkDeviceSize capacity,
                                   VkDeviceSize offset_align,
                                   VkDeviceSize hw_max_range,
-                                  bool is_sampler_ring) {
+                                  bool is_sampler_ring,
+                                  bool allow_resources) {
     memset(r, 0, sizeof(*r));
     if (offset_align == 0u) offset_align = 64u;
     if (hw_max_range > 0u && capacity > hw_max_range)
@@ -69,10 +70,9 @@ static VkResult gm_db_ring_create(gm_vk_device_t *vkd,
     capacity = (capacity / offset_align) * offset_align;
     if (capacity < offset_align) return VK_ERROR_INITIALIZATION_FAILED;
 
-    VkBufferUsageFlags usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-                               (is_sampler_ring
-                                    ? VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT
-                                    : VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT);
+    VkBufferUsageFlags usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    if (is_sampler_ring) usage |= VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
+    if (allow_resources) usage |= VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT;
 
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -198,23 +198,31 @@ VkResult gm_db_mgr_init(gm_desc_buf_mgr_t *mgr,
     VkResult r = gm_db_ring_create(vkd, &mgr->res_ring, res_sz,
                                    mgr->props.descriptorBufferOffsetAlignment,
                                    mgr->props.maxResourceDescriptorBufferRange,
-                                   false);
+                                   false, true);
     if (r != VK_SUCCESS) {
         /* Fail closed into legacy Set-0/Set-1 fallback with zero leaks. */
         mgr->mode = GM_DB_MODE_LEGACY_FALLBACK;
         return VK_SUCCESS;
     }
 
+    const bool smp_allow_res = (mgr->props.maxResourceDescriptorBufferBindings == 0u ||
+                                mgr->props.maxResourceDescriptorBufferBindings >= 2u);
+    VkDeviceSize smp_max_range = mgr->props.maxSamplerDescriptorBufferRange;
+    if (smp_allow_res && mgr->props.maxResourceDescriptorBufferRange > 0u &&
+        (smp_max_range == 0u || mgr->props.maxResourceDescriptorBufferRange < smp_max_range)) {
+        smp_max_range = mgr->props.maxResourceDescriptorBufferRange;
+    }
     r = gm_db_ring_create(vkd, &mgr->smp_ring, smp_sz,
                           mgr->props.descriptorBufferOffsetAlignment,
-                          mgr->props.maxSamplerDescriptorBufferRange,
-                          true);
+                          smp_max_range,
+                          true, smp_allow_res);
     if (r != VK_SUCCESS) {
         gm_db_ring_destroy(vkd, &mgr->res_ring);
         mgr->mode = GM_DB_MODE_LEGACY_FALLBACK;
         return VK_SUCCESS;
     }
 
+    mgr->smp_ring_allows_resources = smp_allow_res;
     mgr->mode = GM_DB_MODE_DESCRIPTOR_BUFFER;
     return VK_SUCCESS;
 }
@@ -314,7 +322,63 @@ static bool gm_db_ring_alloc_locked(gm_db_ring_t *r,
     out->cpu_ptr = r->mapped + offset;
     out->gpu_va = r->gpu_va + offset;
     out->is_sampler = r->is_sampler_ring;
+    out->allows_resources = !r->is_sampler_ring;
     return true;
+}
+
+gm_db_set_kind_t gm_db_classify_set_types(gm_desc_buf_mgr_t *mgr,
+                                          const uint32_t *vk_types,
+                                          uint32_t count,
+                                          bool uses_bindless_heap) {
+    if (!mgr || !vk_types || count == 0u || uses_bindless_heap)
+        return GM_DB_SET_NONE;
+    if (!gm_db_is_enabled(mgr->vkd))
+        return GM_DB_SET_NONE;
+
+    gm_mutex_lock(&mgr->mu);
+    const bool ready = (mgr->mode == GM_DB_MODE_DESCRIPTOR_BUFFER);
+    const bool smp_allows_res = mgr->smp_ring_allows_resources;
+    gm_mutex_unlock(&mgr->mu);
+    if (!ready) return GM_DB_SET_NONE;
+
+    bool has_res = false;
+    bool has_smp = false;
+    for (uint32_t i = 0u; i < count; ++i) {
+        switch ((VkDescriptorType)vk_types[i]) {
+        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+        case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+            has_res = true;
+            break;
+        case VK_DESCRIPTOR_TYPE_SAMPLER:
+            has_smp = true;
+            break;
+        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+            has_res = true;
+            has_smp = true;
+            break;
+        default:
+            /* Fail closed for acceleration structures, texel buffers, or unknown types. */
+            return GM_DB_SET_NONE;
+        }
+    }
+    if (has_smp && has_res)
+        return smp_allows_res ? GM_DB_SET_COMBINED : GM_DB_SET_NONE;
+    if (has_smp)
+        return GM_DB_SET_SAMPLER_ONLY;
+    if (has_res)
+        return GM_DB_SET_RESOURCE_ONLY;
+    return GM_DB_SET_NONE;
+}
+
+bool gm_db_slice_va_matches_hi(const gm_db_slice_t *slice, uint32_t address32_hi) {
+    if (!slice || slice->gpu_va == 0ull || slice->size == 0u) return false;
+    if (slice->gpu_va > UINT64_MAX - (slice->size - 1u)) return false;
+    const uint64_t end_va = slice->gpu_va + (slice->size - 1u);
+    return ((uint32_t)(slice->gpu_va >> 32) == address32_hi) &&
+           ((uint32_t)(end_va >> 32) == address32_hi);
 }
 
 bool gm_db_alloc_resource_slice(gm_desc_buf_mgr_t *mgr,
@@ -343,6 +407,22 @@ bool gm_db_alloc_sampler_slice(gm_desc_buf_mgr_t *mgr,
         return false;
     }
     bool ok = gm_db_ring_alloc_locked(&mgr->smp_ring, size_bytes, out_slice);
+    gm_mutex_unlock(&mgr->mu);
+    return ok;
+}
+
+bool gm_db_alloc_combined_slice(gm_desc_buf_mgr_t *mgr,
+                                VkDeviceSize size_bytes,
+                                gm_db_slice_t *out_slice) {
+    if (!mgr || !out_slice) return false;
+    memset(out_slice, 0, sizeof(*out_slice));
+    gm_mutex_lock(&mgr->mu);
+    if (mgr->mode != GM_DB_MODE_DESCRIPTOR_BUFFER || !mgr->smp_ring_allows_resources) {
+        gm_mutex_unlock(&mgr->mu);
+        return false;
+    }
+    bool ok = gm_db_ring_alloc_locked(&mgr->smp_ring, size_bytes, out_slice);
+    if (ok) out_slice->allows_resources = true;
     gm_mutex_unlock(&mgr->mu);
     return ok;
 }
@@ -409,7 +489,7 @@ bool gm_db_write_buffer_desc(gm_desc_buf_mgr_t *mgr,
                              VkDeviceAddress buf_va,
                              VkDeviceSize range,
                              VkFormat texel_format) {
-    if (!mgr || !slice || !slice->cpu_ptr || slice->is_sampler) return false;
+    if (!mgr || !slice || !slice->cpu_ptr || !slice->allows_resources) return false;
     if (mgr->mode != GM_DB_MODE_DESCRIPTOR_BUFFER || !mgr->vkd || !mgr->vkd->vk.get_descriptor)
         return false;
 
@@ -452,7 +532,8 @@ bool gm_db_write_buffer_desc(gm_desc_buf_mgr_t *mgr,
 
     mgr->vkd->vk.get_descriptor(mgr->vkd->dev, &info, dsz, slice->cpu_ptr + binding_offset);
     gm_mutex_lock(&mgr->mu);
-    mgr->res_ring.bytes_written += dsz;
+    if (slice->is_sampler) mgr->smp_ring.bytes_written += dsz;
+    else mgr->res_ring.bytes_written += dsz;
     gm_mutex_unlock(&mgr->mu);
     return true;
 }
@@ -464,7 +545,8 @@ bool gm_db_write_image_desc(gm_desc_buf_mgr_t *mgr,
                             VkImageView view,
                             VkImageLayout layout,
                             VkSampler sampler) {
-    if (!mgr || !slice || !slice->cpu_ptr || slice->is_sampler) return false;
+    if (!mgr || !slice || !slice->cpu_ptr || !slice->allows_resources) return false;
+    if (type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && !slice->is_sampler) return false;
     if (mgr->mode != GM_DB_MODE_DESCRIPTOR_BUFFER || !mgr->vkd || !mgr->vkd->vk.get_descriptor)
         return false;
 
@@ -502,7 +584,8 @@ bool gm_db_write_image_desc(gm_desc_buf_mgr_t *mgr,
 
     mgr->vkd->vk.get_descriptor(mgr->vkd->dev, &info, dsz, slice->cpu_ptr + binding_offset);
     gm_mutex_lock(&mgr->mu);
-    mgr->res_ring.bytes_written += dsz;
+    if (slice->is_sampler) mgr->smp_ring.bytes_written += dsz;
+    else mgr->res_ring.bytes_written += dsz;
     gm_mutex_unlock(&mgr->mu);
     return true;
 }
@@ -550,7 +633,10 @@ bool gm_db_cmd_bind_rings(gm_desc_buf_mgr_t *mgr, VkCommandBuffer cmd) {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT,
             .pNext = NULL,
             .address = mgr->smp_ring.gpu_va,
-            .usage = VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT,
+            .usage = VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
+                     (mgr->smp_ring_allows_resources
+                          ? VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT
+                          : 0u),
         },
     };
     mgr->vkd->vk.cmd_bind_descriptor_buffers(cmd, 2u, bindings);

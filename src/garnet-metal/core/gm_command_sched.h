@@ -66,8 +66,9 @@ typedef struct gm_cb_state {
     gm_cb_status_t     status;
     int                error_code;
     bool               uses_compute_queue;
-    bool               uses_indirect_addressing; /* BDA/residency/argbuf/ICB/RT -> fail-closed global drain */
-    bool               schedule_after_publish;   /* True for BOTH linear & copy-back IOSurface writes */
+    bool               needs_global_managed_drain; /* Managed overflow / residency / heap / BDA -> global drain, PM4-eligible */
+    bool               uses_indirect_argbuf_or_rt; /* ICB / argbuf / RT VFT / IFT -> global drain AND PM4-ineligible */
+    bool               schedule_after_publish;     /* True for BOTH linear & copy-back IOSurface writes */
     bool               has_disp_copy;
     bool               disp_copy_superseded;
     uint32_t           disp_sid;
@@ -86,6 +87,7 @@ typedef struct gm_cb_state {
 
     /* Timeline semaphore wait/signal values. */
     uint64_t           wait_gfx_val;
+    uint64_t           wait_compute_val;
     uint64_t           wait_managed_val;
     uint64_t           signal_val;
 } gm_cb_state_t;
@@ -105,6 +107,8 @@ typedef struct {
     VkSemaphore        gfx_timeline;
     VkSemaphore        compute_timeline;
     VkSemaphore        managed_timeline;
+    uint32_t           gfx_tl_khandle;     /* Kernel timeline syncobj handle (0 if unavailable) */
+    uint32_t           compute_tl_khandle; /* Kernel timeline syncobj handle (0 if unavailable) */
     _Atomic uint64_t   gfx_signal_seq;
     _Atomic uint64_t   compute_signal_seq;
     _Atomic uint64_t   managed_signal_seq;
@@ -129,7 +133,9 @@ void gm_cb_state_init(gm_cb_state_t *cb, uint64_t cb_id, VkCommandBuffer vk_cmd)
 void gm_cb_state_destroy(gm_cb_state_t *cb);
 void gm_cb_fail(gm_cb_state_t *cb, int err_code);
 bool gm_cb_touch_managed(gm_cb_state_t *cb, gm_managed_buf_t *buf);
-void gm_cb_mark_indirect_addressing(gm_cb_state_t *cb);
+void gm_cb_mark_global_managed_drain(gm_cb_state_t *cb);
+void gm_cb_mark_indirect_argbuf_or_rt(gm_cb_state_t *cb);
+bool gm_cmd_sched_has_gpu_timeline_bridge(const gm_cmd_sched_t *s);
 
 /* IOSurface write registration: sets schedule_after_publish = true for BOTH linear & copy-back. */
 void gm_cb_note_iosurface_write(gm_cb_state_t *cb, bool is_linear);

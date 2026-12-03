@@ -376,10 +376,107 @@ static void test_shader_object_kill_switch(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_shader_object_vertex_input_translation_and_emit(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+
+    /* 1. Format translation spot checks & unsupported format fail-closed. */
+    assert(gm_so_mtl_vertex_format_to_vk(30u) == VK_FORMAT_R32G32B32_SFLOAT);
+    assert(gm_so_mtl_vertex_format_to_vk(9u)  == VK_FORMAT_R8G8B8A8_UNORM);
+    assert(gm_so_mtl_vertex_format_to_vk(25u) == VK_FORMAT_R16G16_SFLOAT);
+    assert(gm_so_mtl_vertex_format_to_vk(41u) == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+    assert(gm_so_mtl_vertex_format_to_vk(0u)  == VK_FORMAT_UNDEFINED);
+    assert(gm_so_mtl_vertex_format_to_vk(99u) == VK_FORMAT_UNDEFINED);
+
+    /* 2. Translate per-vertex + per-instance (rate=1) + dynamic stride -> emit vkCmdSetVertexInputEXT. */
+    const garnet_vdiv_caps_t no_vdiv = { 0u, 0u, 1u };
+    const gm_so_vtx_binding_in_t binds[2] = {
+        { .binding = 0u, .buffer_index = 2u, .stride = 32u, .step_function = GARNET_VSTEP_PER_VERTEX, .step_rate = 1u, .dynamic_stride = false },
+        { .binding = 1u, .buffer_index = 5u, .stride = GM_SO_STRIDE_DYNAMIC, .step_function = GARNET_VSTEP_PER_INSTANCE, .step_rate = 1u, .dynamic_stride = true },
+    };
+    const gm_so_vtx_attr_in_t attrs[3] = {
+        { .location = 0u, .binding = 0u, .mtl_format = 30u, .vk_format = VK_FORMAT_UNDEFINED, .offset = 0u },
+        { .location = 1u, .binding = 0u, .mtl_format = 9u,  .vk_format = VK_FORMAT_UNDEFINED, .offset = 12u },
+        { .location = 2u, .binding = 1u, .mtl_format = 0u,  .vk_format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 0u },
+    };
+    gm_so_vertex_input_t vi;
+    assert(gm_so_translate_vertex_input(&dev, binds, 2u, attrs, 3u, &no_vdiv, &vi));
+    assert(vi.binding_count == 2u && vi.attr_count == 3u && vi.has_dynamic_stride);
+    assert(vi.bindings[0].inputRate == VK_VERTEX_INPUT_RATE_VERTEX && vi.bindings[0].divisor == 1u);
+    assert(vi.bindings[1].inputRate == VK_VERTEX_INPUT_RATE_INSTANCE && vi.bindings[1].divisor == 1u);
+
+    VkViewport vp = { 0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f };
+    VkRect2D sc = { { 0, 0 }, { 1280u, 720u } };
+    uint32_t runtime_strides[31] = { 0 };
+    runtime_strides[5] = 64u;
+    VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)0xC350u;
+    assert(gm_so_cmd_emit_mandatory_state_ex(&dev, cmd, 1u, &vp, 1u, &sc,
+                                             false, false, VK_SAMPLE_COUNT_1_BIT, 0xFFFFFFFFu,
+                                             false, false, &vi, runtime_strides, 31u));
+    assert(mv.so_vertex_input_calls == 1u);
+    assert(mv.last_so_vtx_binding_count == 2u && mv.last_so_vtx_attr_count == 3u);
+    assert(mv.last_so_vtx_bindings[0].stride == 32u);
+    assert(mv.last_so_vtx_bindings[1].stride == 64u);
+    assert(mv.last_so_vtx_attrs[0].format == VK_FORMAT_R32G32B32_SFLOAT);
+    assert(mv.last_so_vtx_attrs[1].format == VK_FORMAT_R8G8B8A8_UNORM && mv.last_so_vtx_attrs[1].offset == 12u);
+    assert(mv.last_so_vtx_attrs[2].format == VK_FORMAT_R32G32B32A32_SFLOAT && mv.last_so_vtx_attrs[2].binding == 1u);
+
+    /* 3. Divisor != 1 / CONSTANT fail closed without vdiv_caps, succeed with vdiv_caps. */
+    gm_so_vtx_binding_in_t div_bind = {
+        .binding = 0u, .buffer_index = 0u, .stride = 16u,
+        .step_function = GARNET_VSTEP_PER_INSTANCE, .step_rate = 4u, .dynamic_stride = false,
+    };
+    const gm_so_vtx_attr_in_t single_attr = {
+        .location = 0u, .binding = 0u, .mtl_format = 31u, .vk_format = VK_FORMAT_UNDEFINED, .offset = 0u,
+    };
+    assert(!gm_so_translate_vertex_input(&dev, &div_bind, 1u, &single_attr, 1u, &no_vdiv, &vi));
+    const garnet_vdiv_caps_t full_vdiv = { 1u, 1u, 65535u };
+    assert(gm_so_translate_vertex_input(&dev, &div_bind, 1u, &single_attr, 1u, &full_vdiv, &vi));
+    assert(vi.bindings[0].divisor == 4u);
+
+    gm_so_vtx_binding_in_t const_bind = div_bind;
+    const_bind.step_function = GARNET_VSTEP_CONSTANT;
+    const_bind.step_rate = 0u;
+    assert(!gm_so_translate_vertex_input(&dev, &const_bind, 1u, &single_attr, 1u, &no_vdiv, &vi));
+    assert(gm_so_translate_vertex_input(&dev, &const_bind, 1u, &single_attr, 1u, &full_vdiv, &vi));
+    assert(vi.bindings[0].inputRate == VK_VERTEX_INPUT_RATE_INSTANCE && vi.bindings[0].divisor == 0u);
+
+    /* 4. Unsupported step function (PerPatch=3), unsupported format, duplicate binding/location, dangling binding -> fail closed. */
+    gm_so_vtx_binding_in_t patch_bind = div_bind;
+    patch_bind.step_function = 3u;
+    assert(!gm_so_translate_vertex_input(&dev, &patch_bind, 1u, &single_attr, 1u, &full_vdiv, &vi));
+
+    gm_so_vtx_attr_in_t bad_fmt = single_attr;
+    bad_fmt.mtl_format = 999u;
+    assert(!gm_so_translate_vertex_input(&dev, &div_bind, 1u, &bad_fmt, 1u, &full_vdiv, &vi));
+
+    gm_so_vtx_attr_in_t dangling = single_attr;
+    dangling.binding = 7u;
+    assert(!gm_so_translate_vertex_input(&dev, &div_bind, 1u, &dangling, 1u, &full_vdiv, &vi));
+
+    gm_so_vtx_binding_in_t dup_binds[2] = { binds[0], binds[0] };
+    assert(!gm_so_translate_vertex_input(&dev, dup_binds, 2u, &single_attr, 1u, &no_vdiv, &vi));
+
+    gm_so_vtx_attr_in_t dup_attrs[2] = { single_attr, single_attr };
+    assert(!gm_so_translate_vertex_input(&dev, &div_bind, 1u, dup_attrs, 2u, &full_vdiv, &vi));
+
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_per_stage_lifecycle_and_binary_cache();
     test_lru_eviction_and_eds3_dirty_tracking();
     test_shader_object_kill_switch();
+    test_shader_object_vertex_input_translation_and_emit();
     puts("PASS test-core-shader-object");
     return 0;
 }

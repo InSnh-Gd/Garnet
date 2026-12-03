@@ -88,6 +88,10 @@ typedef struct {
     uint32_t        so_viewport_count_calls;
     uint32_t        so_scissor_count_calls;
     uint32_t        so_vertex_input_calls;
+    uint32_t        last_so_vtx_binding_count;
+    uint32_t        last_so_vtx_attr_count;
+    VkVertexInputBindingDescription2EXT   last_so_vtx_bindings[8];
+    VkVertexInputAttributeDescription2EXT last_so_vtx_attrs[8];
     uint32_t        so_rasterizer_discard_calls;
     uint32_t        so_depth_bias_enable_calls;
     uint32_t        so_alpha_to_one_calls;
@@ -97,6 +101,7 @@ typedef struct {
     uint32_t        bind_desc_buf_calls;
     uint32_t        set_desc_offset_calls;
     VkDeviceAddress last_desc_buf_addrs[2];
+    VkBufferUsageFlags last_desc_buf_usages[2];
     VkDeviceSize    last_desc_offsets[4];
     uint32_t        last_desc_buf_indices[4];
     uint32_t        last_desc_set_count;

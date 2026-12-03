@@ -845,11 +845,197 @@ static void test_ws2d_eligibility_fallback_and_golden_ib(void) {
     gm_pm4_shader_cache_destroy(&cache);
 }
 
+static radv_darwin_compute_pm4_v1 make_test_aco_pm4(uint32_t gc_ver, uint32_t num_user_sgprs, uint32_t wave_size) {
+    radv_darwin_compute_pm4_v1 p;
+    memset(&p, 0, sizeof(p));
+    p.abi_version = RADV_DARWIN_COMPUTE_PM4_ABI_V1;
+    p.struct_size = (uint32_t)sizeof(p);
+    p.code_va = 0x0000100020001000ull;
+    p.code_size = 512u;
+    p.exec_size = 448u;
+    p.rsrc1 = 0xE00C0004u;
+    p.rsrc2 = ((num_user_sgprs & 0x1Fu) << 1) | GM_GFX12_RSRC2_TGID_X_EN;
+    p.rsrc3 = 0x00000012u;
+    p.compute_resource_limits = 0x01000033u;
+    p.compute_num_thread[0] = 64u;
+    p.compute_num_thread[1] = 2u;
+    p.compute_num_thread[2] = 1u;
+    p.cs_local_size[0] = 64u;
+    p.cs_local_size[1] = 2u;
+    p.cs_local_size[2] = 1u;
+    p.wave_size = wave_size;
+    p.lds_size_bytes = 2048u;
+    p.scratch_bytes_per_wave = 0u;
+    p.address32_hi = 0x00000001u;
+    p.num_user_sgprs = num_user_sgprs;
+    p.push_constant_size = 32u;
+    p.gc_version = gc_ver;
+    p.flags = (wave_size == 32u) ? RADV_DARWIN_CS_PM4_F_WAVE32 : 0u;
+    for (uint32_t i = 0u; i < RADV_DARWIN_COMPUTE_MAX_SETS; ++i) {
+        p.user_sgpr_locs.descriptor_sets[i].sgpr_idx = -1;
+    }
+    p.user_sgpr_locs.indirect_descriptors.sgpr_idx = -1;
+    p.user_sgpr_locs.push_constants.sgpr_idx = -1;
+    p.user_sgpr_locs.inline_push_constants.sgpr_idx = -1;
+    p.user_sgpr_locs.dynamic_descriptors.sgpr_idx = -1;
+    p.user_sgpr_locs.dynamic_descriptors_offset_addr.sgpr_idx = -1;
+    p.user_sgpr_locs.cs_grid_size.sgpr_idx = -1;
+    p.user_sgpr_locs.cs_state.sgpr_idx = -1;
+    p.user_sgpr_locs.cs_sbt_descriptors.sgpr_idx = -1;
+    return p;
+}
+
+static void test_aco_compute_pm4_abi_and_user_sgpr_encoding(void) {
+    /* 1. Exact Mesa 27 ABI layout assertions (standalone mirror of radv_darwin_scanout.h). */
+    CHECK(sizeof(radv_darwin_user_sgpr_loc_v1) == 2u);
+    CHECK(sizeof(radv_darwin_compute_user_sgpr_locs_v1) == 88u);
+    CHECK(sizeof(radv_darwin_compute_pm4_v1) == 240u);
+    CHECK(offsetof(radv_darwin_compute_pm4_v1, user_sgpr_locs) == 120u);
+    CHECK(sizeof(radv_darwin_timeline_dep_v1) == 16u);
+#if UINTPTR_MAX == 0xFFFFFFFFFFFFFFFFull
+    CHECK(sizeof(radv_darwin_pm4_submit_v1) == 96u);
+#endif
+
+    /* 2. Direct descriptor sets + sparse inline push constants + push_constants VA +
+     *    3-SGPR inline cs_grid_size + cs_state (KCQ=1) on Navi 44. */
+    radv_darwin_compute_pm4_v1 pm4 = make_test_aco_pm4(GM_PM4_GC_12_0_0_NAVI44, 10u, 32u);
+    pm4.flags |= RADV_DARWIN_CS_PM4_F_LOADS_PUSH_CONSTANTS |
+                 RADV_DARWIN_CS_PM4_F_USES_GRID_SIZE |
+                 RADV_DARWIN_CS_PM4_F_GRID_SIZE_IN_USER_SGPR |
+                 RADV_DARWIN_CS_PM4_F_USES_CS_STATE;
+    pm4.user_sgpr_locs.descriptor_sets_enabled = (1u << 0) | (1u << 2);
+    pm4.user_sgpr_locs.descriptor_sets[0] = (radv_darwin_user_sgpr_loc_v1){ 0, 1u };
+    pm4.user_sgpr_locs.descriptor_sets[2] = (radv_darwin_user_sgpr_loc_v1){ 1, 1u };
+    pm4.user_sgpr_locs.push_constants = (radv_darwin_user_sgpr_loc_v1){ 2, 1u };
+    pm4.inline_push_constant_mask = (1ull << 0) | (1ull << 2) | (1ull << 5);
+    pm4.user_sgpr_locs.inline_push_constants = (radv_darwin_user_sgpr_loc_v1){ 3, 3u };
+    pm4.user_sgpr_locs.cs_grid_size = (radv_darwin_user_sgpr_loc_v1){ 6, 3u };
+    pm4.user_sgpr_locs.cs_state = (radv_darwin_user_sgpr_loc_v1){ 9, 1u };
+
+    gm_pm4_fallback_reason_t fb = GM_PM4_FB_NONE;
+    CHECK(gm_pm4_compute_check_aco_eligibility(&pm4, GM_PM4_GC_12_0_0_NAVI44, 4096u, true, "1", &fb) == GM_PM4_OK);
+    CHECK(gm_pm4_compute_check_aco_eligibility(&pm4, GM_PM4_GC_12_0_0_NAVI44, 4096u, true, "0", &fb) == GM_PM4_FALLBACK_RADV && fb == GM_PM4_FB_KILL_SWITCH);
+    CHECK(gm_pm4_compute_check_aco_eligibility(&pm4, GM_PM4_GC_12_0_0_NAVI44, 4096u, false, "1", &fb) == GM_PM4_FALLBACK_RADV && fb == GM_PM4_FB_SHARED_QUEUE_FORBIDDEN);
+
+    uint32_t pc_words[8] = { 0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u,
+                             0x55555555u, 0x66666666u, 0x77777777u, 0x88888888u };
+    gm_pm4_aco_bindings_t binds;
+    memset(&binds, 0, sizeof(binds));
+    binds.set_vas[0] = 0x0000000112340000ull;
+    binds.set_vas[2] = 0x00000001ABCD0040ull;
+    binds.set_valid_mask = (1u << 0) | (1u << 2);
+    binds.push_const_va = 0x0000000100080100ull;
+    binds.push_data = (const uint8_t *)pc_words;
+    binds.push_data_size = sizeof(pc_words);
+    binds.grid_size[0] = 16u; binds.grid_size[1] = 8u; binds.grid_size[2] = 2u;
+    binds.is_compute_queue = true;
+
+    uint32_t ib[256];
+    gm_pm4_compute_encoder_t enc;
+    CHECK(gm_pm4_compute_encoder_init_fixed(&enc, GM_PM4_GC_12_0_0_NAVI44, ib, 256u) == GM_PM4_OK);
+    CHECK(gm_pm4_compute_set_aco_shader(&enc, &pm4) == GM_PM4_OK);
+    CHECK(gm_pm4_compute_encode_aco_user_sgprs(&enc, &pm4, &binds, &fb) == GM_PM4_OK);
+    CHECK(gm_pm4_compute_dispatch_direct(&enc, 16u, 8u, 2u, false) == GM_PM4_OK);
+    CHECK(gm_pm4_compute_encoder_finalize(&enc) == GM_PM4_OK);
+
+    /* Verify exact GFX12 register & user-SGPR payload in emitted PM4 stream. */
+    uint32_t idx = 0u;
+    CHECK(find_packet_pair(ib, enc.len_dw, gm_pm4_pkt3_compute(GM_PM4_OP_SET_SH_REG, 2u),
+                           gm_gfx12_sh_reg_off(GM_R_00B830_COMPUTE_PGM_LO), &idx));
+    CHECK(ib[idx + 2u] == (uint32_t)(pm4.code_va >> 8) && ib[idx + 3u] == (uint32_t)(pm4.code_va >> 40));
+
+    CHECK(find_packet_pair(ib, enc.len_dw, gm_pm4_pkt3_compute(GM_PM4_OP_SET_SH_REG, 2u),
+                           gm_gfx12_sh_reg_off(GM_R_00B848_COMPUTE_PGM_RSRC1), &idx));
+    CHECK(ib[idx + 2u] == pm4.rsrc1 && ib[idx + 3u] == pm4.rsrc2);
+
+    CHECK(find_packet_pair(ib, enc.len_dw, gm_pm4_pkt3_compute(GM_PM4_OP_SET_SH_REG, 1u),
+                           gm_gfx12_sh_reg_off(GM_R_00B8A0_COMPUTE_PGM_RSRC3), &idx));
+    CHECK(ib[idx + 2u] == pm4.rsrc3);
+
+    CHECK(find_packet_pair(ib, enc.len_dw, gm_pm4_pkt3_compute(GM_PM4_OP_SET_SH_REG, 3u),
+                           gm_gfx12_sh_reg_off(GM_R_00B854_COMPUTE_RESOURCE_LIMITS), &idx));
+    CHECK(ib[idx + 2u] == pm4.compute_resource_limits);
+
+    CHECK(find_packet_pair(ib, enc.len_dw, gm_pm4_pkt3_compute(GM_PM4_OP_SET_SH_REG, 3u),
+                           gm_gfx12_sh_reg_off(GM_R_00B81C_COMPUTE_NUM_THREAD_X), &idx));
+    CHECK(ib[idx + 2u] == 64u && ib[idx + 3u] == 2u && ib[idx + 4u] == 1u);
+
+    CHECK(find_packet_pair(ib, enc.len_dw, gm_pm4_pkt3_compute(GM_PM4_OP_SET_SH_REG, 10u),
+                           gm_gfx12_sh_reg_off(GM_R_00B900_COMPUTE_USER_DATA_0), &idx));
+    CHECK(ib[idx + 2u] == 0x12340000u);  /* set 0 low32 */
+    CHECK(ib[idx + 3u] == 0xABCD0040u);  /* set 2 low32 */
+    CHECK(ib[idx + 4u] == 0x00080100u);  /* push_constants low32 */
+    CHECK(ib[idx + 5u] == 0x11111111u);  /* inline bit 0 */
+    CHECK(ib[idx + 6u] == 0x33333333u);  /* inline bit 2 */
+    CHECK(ib[idx + 7u] == 0x66666666u);  /* inline bit 5 */
+    CHECK(ib[idx + 8u] == 16u && ib[idx + 9u] == 8u && ib[idx + 10u] == 2u); /* cs_grid_size */
+    CHECK(ib[idx + 11u] == 1u);          /* cs_state KCQ */
+
+    /* 3. Fail-closed guards: address32_hi mismatch, indirect w/ inline grid_size, scratch, dynamic offsets. */
+    gm_pm4_aco_bindings_t bad_hi = binds;
+    bad_hi.set_vas[0] = 0x0000000212340000ull; /* hi=2 != address32_hi=1 */
+    CHECK(gm_pm4_compute_encode_aco_user_sgprs(&enc, &pm4, &bad_hi, &fb) == GM_PM4_FALLBACK_RADV);
+    CHECK(fb == GM_PM4_FB_VA_OUTSIDE_ADDR32_HI);
+
+    gm_pm4_aco_bindings_t bad_pc_hi = binds;
+    bad_pc_hi.push_const_va = 0x0000000900080100ull;
+    CHECK(gm_pm4_compute_encode_aco_user_sgprs(&enc, &pm4, &bad_pc_hi, &fb) == GM_PM4_FALLBACK_RADV);
+    CHECK(fb == GM_PM4_FB_VA_OUTSIDE_ADDR32_HI);
+
+    gm_pm4_aco_bindings_t bad_ind_grid = binds;
+    bad_ind_grid.is_indirect_dispatch = true;
+    CHECK(gm_pm4_compute_encode_aco_user_sgprs(&enc, &pm4, &bad_ind_grid, &fb) == GM_PM4_FALLBACK_RADV);
+    CHECK(fb == GM_PM4_FB_UNSUPPORTED_USER_SGPR);
+
+    radv_darwin_compute_pm4_v1 bad_scratch = pm4;
+    bad_scratch.flags |= RADV_DARWIN_CS_PM4_F_USES_SCRATCH;
+    CHECK(gm_pm4_compute_validate_aco(&bad_scratch, GM_PM4_GC_12_0_0_NAVI44, &fb) == GM_PM4_FALLBACK_RADV);
+    CHECK(fb == GM_PM4_FB_SCRATCH_REQUIRED);
+
+    radv_darwin_compute_pm4_v1 bad_dyn = pm4;
+    bad_dyn.flags |= RADV_DARWIN_CS_PM4_F_LOADS_DYNAMIC_OFFSETS;
+    CHECK(gm_pm4_compute_validate_aco(&bad_dyn, GM_PM4_GC_12_0_0_NAVI44, &fb) == GM_PM4_FALLBACK_RADV);
+    CHECK(fb == GM_PM4_FB_UNSUPPORTED_USER_SGPR);
+
+    /* 4. Dual-SKU Navi 48 (0x0C0001) Wave64 + indirect_descriptors + 2-SGPR VA cs_grid_size + KGQ cs_state=0. */
+    radv_darwin_compute_pm4_v1 n48 = make_test_aco_pm4(GM_PM4_GC_12_0_1_NAVI48, 4u, 64u);
+    n48.flags |= RADV_DARWIN_CS_PM4_F_USES_INDIRECT_DESC |
+                 RADV_DARWIN_CS_PM4_F_USES_GRID_SIZE |
+                 RADV_DARWIN_CS_PM4_F_USES_CS_STATE;
+    n48.user_sgpr_locs.indirect_descriptors = (radv_darwin_user_sgpr_loc_v1){ 0, 1u };
+    n48.user_sgpr_locs.cs_grid_size = (radv_darwin_user_sgpr_loc_v1){ 1, 2u };
+    n48.user_sgpr_locs.cs_state = (radv_darwin_user_sgpr_loc_v1){ 3, 1u };
+
+    gm_pm4_aco_bindings_t n48_binds;
+    memset(&n48_binds, 0, sizeof(n48_binds));
+    n48_binds.indirect_desc_va = 0x00000001CAFE0000ull;
+    n48_binds.grid_size_va = 0x0000500000040000ull;
+    n48_binds.is_indirect_dispatch = true;
+    n48_binds.is_compute_queue = false;
+
+    gm_pm4_compute_encoder_t enc48;
+    CHECK(gm_pm4_compute_encoder_init_fixed(&enc48, GM_PM4_GC_12_0_1_NAVI48, ib, 256u) == GM_PM4_OK);
+    CHECK(gm_pm4_compute_set_aco_shader(&enc48, &n48) == GM_PM4_OK);
+    CHECK(gm_pm4_compute_encode_aco_user_sgprs(&enc48, &n48, &n48_binds, &fb) == GM_PM4_OK);
+    CHECK(gm_pm4_compute_dispatch_indirect(&enc48, n48_binds.grid_size_va, false) == GM_PM4_OK);
+    CHECK(gm_pm4_compute_encoder_finalize(&enc48) == GM_PM4_OK);
+
+    CHECK(find_packet_pair(ib, enc48.len_dw, gm_pm4_pkt3_compute(GM_PM4_OP_SET_SH_REG, 4u),
+                           gm_gfx12_sh_reg_off(GM_R_00B900_COMPUTE_USER_DATA_0), &idx));
+    CHECK(ib[idx + 2u] == 0xCAFE0000u);
+    CHECK(ib[idx + 3u] == 0x00040000u && ib[idx + 4u] == 0x00005000u);
+    CHECK(ib[idx + 5u] == 0u); /* cs_state KGQ */
+    CHECK(find_packet_pair(ib, enc48.len_dw, gm_pm4_pkt3_compute(GM_PM4_OP_DISPATCH_INDIRECT, 2u),
+                           0x00040000u, &idx));
+    CHECK(ib[idx + 3u] == GM_GFX12_DISP_INITIATOR_W64);
+}
+
 int main(void) {
     test_sha256_and_kill_switch();
     test_shader_cache_elf_vkbin_and_disk_corruption();
     test_compute_pm4_golden_and_dirty_elision();
     test_ws2d_eligibility_fallback_and_golden_ib();
+    test_aco_compute_pm4_abi_and_user_sgpr_encoding();
 
     printf("test_pm4_fastpath: %u checks, %u failed\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

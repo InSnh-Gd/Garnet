@@ -342,6 +342,7 @@ bool gm_residency_list_needs_per_dispatch_scan(const gm_residency_snapshot_t *co
 
 void gm_residency_attach_to_cb(const gm_residency_snapshot_t *rs, gm_cb_state_t *cb) {
     if (!rs || !cb || rs->count == 0u) return;
-    /* Residency sets allow indirect GPU resource access; fail-closed Managed dirty filtering. */
-    gm_cb_mark_indirect_addressing(cb);
+    /* Residency sets can expose BDA buffers outside per-CB touch lists: require a
+     * global Managed drain before submit while keeping the CB PM4-eligible. */
+    gm_cb_mark_global_managed_drain(cb);
 }

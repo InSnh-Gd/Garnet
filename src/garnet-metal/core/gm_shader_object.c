@@ -683,6 +683,238 @@ bool gm_so_cmd_bind_compute(const gm_vk_device_t *vkd,
     return true;
 }
 
+VkFormat gm_so_mtl_vertex_format_to_vk(uint32_t mtl_fmt) {
+    /* Apple MTLVertexFormat numeric ABI values (Metal/MTLVertexDescriptor.h).
+     * Formats not natively fetchable as Vulkan vertex inputs fail closed to UNDEFINED. */
+    switch (mtl_fmt) {
+    case 1u:  return VK_FORMAT_R8G8_UINT;                  /* UChar2 */
+    case 2u:  return VK_FORMAT_R8G8B8_UINT;                /* UChar3 */
+    case 3u:  return VK_FORMAT_R8G8B8A8_UINT;              /* UChar4 */
+    case 4u:  return VK_FORMAT_R8G8_SINT;                  /* Char2 */
+    case 5u:  return VK_FORMAT_R8G8B8_SINT;                /* Char3 */
+    case 6u:  return VK_FORMAT_R8G8B8A8_SINT;              /* Char4 */
+    case 7u:  return VK_FORMAT_R8G8_UNORM;                 /* UChar2Normalized */
+    case 8u:  return VK_FORMAT_R8G8B8_UNORM;               /* UChar3Normalized */
+    case 9u:  return VK_FORMAT_R8G8B8A8_UNORM;             /* UChar4Normalized */
+    case 10u: return VK_FORMAT_R8G8_SNORM;                 /* Char2Normalized */
+    case 11u: return VK_FORMAT_R8G8B8_SNORM;               /* Char3Normalized */
+    case 12u: return VK_FORMAT_R8G8B8A8_SNORM;             /* Char4Normalized */
+    case 13u: return VK_FORMAT_R16G16_UINT;                /* UShort2 */
+    case 14u: return VK_FORMAT_R16G16B16_UINT;             /* UShort3 */
+    case 15u: return VK_FORMAT_R16G16B16A16_UINT;          /* UShort4 */
+    case 16u: return VK_FORMAT_R16G16_SINT;                /* Short2 */
+    case 17u: return VK_FORMAT_R16G16B16_SINT;             /* Short3 */
+    case 18u: return VK_FORMAT_R16G16B16A16_SINT;          /* Short4 */
+    case 19u: return VK_FORMAT_R16G16_UNORM;               /* UShort2Normalized */
+    case 20u: return VK_FORMAT_R16G16B16_UNORM;            /* UShort3Normalized */
+    case 21u: return VK_FORMAT_R16G16B16A16_UNORM;         /* UShort4Normalized */
+    case 22u: return VK_FORMAT_R16G16_SNORM;               /* Short2Normalized */
+    case 23u: return VK_FORMAT_R16G16B16_SNORM;            /* Short3Normalized */
+    case 24u: return VK_FORMAT_R16G16B16A16_SNORM;         /* Short4Normalized */
+    case 25u: return VK_FORMAT_R16G16_SFLOAT;              /* Half2 */
+    case 26u: return VK_FORMAT_R16G16B16_SFLOAT;           /* Half3 */
+    case 27u: return VK_FORMAT_R16G16B16A16_SFLOAT;        /* Half4 */
+    case 28u: return VK_FORMAT_R32_SFLOAT;                 /* Float */
+    case 29u: return VK_FORMAT_R32G32_SFLOAT;              /* Float2 */
+    case 30u: return VK_FORMAT_R32G32B32_SFLOAT;           /* Float3 */
+    case 31u: return VK_FORMAT_R32G32B32A32_SFLOAT;        /* Float4 */
+    case 32u: return VK_FORMAT_R32_SINT;                   /* Int */
+    case 33u: return VK_FORMAT_R32G32_SINT;                /* Int2 */
+    case 34u: return VK_FORMAT_R32G32B32_SINT;             /* Int3 */
+    case 35u: return VK_FORMAT_R32G32B32A32_SINT;          /* Int4 */
+    case 36u: return VK_FORMAT_R32_UINT;                   /* UInt */
+    case 37u: return VK_FORMAT_R32G32_UINT;                /* UInt2 */
+    case 38u: return VK_FORMAT_R32G32B32_UINT;             /* UInt3 */
+    case 39u: return VK_FORMAT_R32G32B32A32_UINT;          /* UInt4 */
+    case 40u: return VK_FORMAT_A2B10G10R10_SNORM_PACK32;   /* Int1010102Normalized */
+    case 41u: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;   /* UInt1010102Normalized */
+    case 42u: return VK_FORMAT_B8G8R8A8_UNORM;             /* UChar4Normalized_BGRA */
+    case 45u: return VK_FORMAT_R8_UINT;                    /* UChar */
+    case 46u: return VK_FORMAT_R8_SINT;                    /* Char */
+    case 47u: return VK_FORMAT_R8_UNORM;                   /* UCharNormalized */
+    case 48u: return VK_FORMAT_R8_SNORM;                   /* CharNormalized */
+    case 49u: return VK_FORMAT_R16_UINT;                   /* UShort */
+    case 50u: return VK_FORMAT_R16_SINT;                   /* Short */
+    case 51u: return VK_FORMAT_R16_UNORM;                  /* UShortNormalized */
+    case 52u: return VK_FORMAT_R16_SNORM;                  /* ShortNormalized */
+    case 53u: return VK_FORMAT_R16_SFLOAT;                 /* Half */
+    case 54u: return VK_FORMAT_B10G11R11_UFLOAT_PACK32;    /* FloatRG11B10 */
+    default:  return VK_FORMAT_UNDEFINED;
+    }
+}
+
+bool gm_so_translate_vertex_input(const gm_vk_device_t *vkd,
+                                  const gm_so_vtx_binding_in_t *bindings_in,
+                                  uint32_t binding_count,
+                                  const gm_so_vtx_attr_in_t *attrs_in,
+                                  uint32_t attr_count,
+                                  const garnet_vdiv_caps_t *vdiv_caps,
+                                  gm_so_vertex_input_t *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (binding_count > GM_SO_MAX_VTX_BINDINGS || attr_count > GM_SO_MAX_VTX_ATTRS)
+        return false;
+    if (binding_count > 0u && !bindings_in) return false;
+    if (attr_count > 0u && (!attrs_in || binding_count == 0u)) return false;
+
+    const uint32_t max_binds  = (vkd && vkd->props.limits.maxVertexInputBindings)
+                                    ? vkd->props.limits.maxVertexInputBindings : 0u;
+    const uint32_t max_attrs  = (vkd && vkd->props.limits.maxVertexInputAttributes)
+                                    ? vkd->props.limits.maxVertexInputAttributes : 0u;
+    const uint32_t max_stride = (vkd && vkd->props.limits.maxVertexInputBindingStride)
+                                    ? vkd->props.limits.maxVertexInputBindingStride : 0u;
+    const uint32_t max_offset = (vkd && vkd->props.limits.maxVertexInputAttributeOffset)
+                                    ? vkd->props.limits.maxVertexInputAttributeOffset : 0u;
+
+    if (max_binds && binding_count > max_binds) return false;
+    if (max_attrs && attr_count > max_attrs) return false;
+
+    for (uint32_t i = 0u; i < binding_count; ++i) {
+        const gm_so_vtx_binding_in_t *in = &bindings_in[i];
+        if (max_binds && in->binding >= max_binds) return false;
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (out->bindings[j].binding == in->binding) return false;
+        }
+
+        const bool is_dyn = in->dynamic_stride || (in->stride == GM_SO_STRIDE_DYNAMIC);
+        if (!is_dyn && max_stride && in->stride > max_stride) return false;
+
+        uint32_t divisor = 1u;
+        int need_ext = 0;
+        if (!garnet_vdiv_validate(in->step_function, in->step_rate, vdiv_caps, &divisor, &need_ext))
+            return false;
+
+        VkVertexInputRate rate = VK_VERTEX_INPUT_RATE_VERTEX;
+        if (in->step_function == GARNET_VSTEP_PER_VERTEX) {
+            rate = VK_VERTEX_INPUT_RATE_VERTEX;
+            divisor = 1u;
+        } else if (in->step_function == GARNET_VSTEP_PER_INSTANCE) {
+            rate = VK_VERTEX_INPUT_RATE_INSTANCE;
+        } else if (in->step_function == GARNET_VSTEP_CONSTANT) {
+            /* Vulkan represents constant vertex streams as INSTANCE rate with divisor=0,
+             * which requires VK_EXT_vertex_attribute_divisor zero-divisor support. */
+            if (!vdiv_caps || !vdiv_caps->supported || !vdiv_caps->zero_divisor)
+                return false;
+            rate = VK_VERTEX_INPUT_RATE_INSTANCE;
+            divisor = 0u;
+        } else {
+            return false;
+        }
+
+        out->bindings[i] = (VkVertexInputBindingDescription2EXT){
+            .sType     = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
+            .pNext     = NULL,
+            .binding   = in->binding,
+            .stride    = is_dyn ? 0u : in->stride,
+            .inputRate = rate,
+            .divisor   = divisor,
+        };
+        out->buffer_indices[i] = in->buffer_index;
+        out->dynamic_stride[i] = is_dyn;
+        if (is_dyn) out->has_dynamic_stride = true;
+    }
+    out->binding_count = binding_count;
+
+    for (uint32_t i = 0u; i < attr_count; ++i) {
+        const gm_so_vtx_attr_in_t *in = &attrs_in[i];
+        if (max_attrs && in->location >= max_attrs) return false;
+        if (max_offset && in->offset > max_offset) return false;
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (out->attrs[j].location == in->location) return false;
+        }
+
+        bool found_binding = false;
+        for (uint32_t b = 0u; b < binding_count; ++b) {
+            if (out->bindings[b].binding == in->binding) {
+                found_binding = true;
+                break;
+            }
+        }
+        if (!found_binding) return false;
+
+        VkFormat fmt = (in->vk_format != VK_FORMAT_UNDEFINED)
+                           ? in->vk_format
+                           : gm_so_mtl_vertex_format_to_vk(in->mtl_format);
+        if (fmt == VK_FORMAT_UNDEFINED) return false;
+
+        out->attrs[i] = (VkVertexInputAttributeDescription2EXT){
+            .sType    = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
+            .pNext    = NULL,
+            .location = in->location,
+            .binding  = in->binding,
+            .format   = fmt,
+            .offset   = in->offset,
+        };
+    }
+    out->attr_count = attr_count;
+    return true;
+}
+
+bool gm_so_cmd_emit_vertex_input(const gm_vk_device_t *vkd,
+                                 VkCommandBuffer cmd,
+                                 const gm_so_vertex_input_t *vi,
+                                 const uint32_t *runtime_strides,
+                                 uint32_t runtime_stride_count) {
+    if (!gm_so_is_enabled(vkd) || cmd == VK_NULL_HANDLE) return false;
+    if (!vi || (vi->binding_count == 0u && vi->attr_count == 0u)) {
+        vkd->vk.cmd_set_vertex_input(cmd, 0u, NULL, 0u, NULL);
+        return true;
+    }
+    if (vi->binding_count > GM_SO_MAX_VTX_BINDINGS || vi->attr_count > GM_SO_MAX_VTX_ATTRS)
+        return false;
+    if (!vi->has_dynamic_stride) {
+        vkd->vk.cmd_set_vertex_input(cmd, vi->binding_count, vi->bindings,
+                                     vi->attr_count, vi->attrs);
+        return true;
+    }
+
+    VkVertexInputBindingDescription2EXT patched[GM_SO_MAX_VTX_BINDINGS];
+    memcpy(patched, vi->bindings, vi->binding_count * sizeof(patched[0]));
+    const uint32_t max_stride = vkd->props.limits.maxVertexInputBindingStride;
+    for (uint32_t i = 0u; i < vi->binding_count; ++i) {
+        if (!vi->dynamic_stride[i]) continue;
+        const uint32_t slot = vi->buffer_indices[i];
+        const uint32_t st = (runtime_strides && slot < runtime_stride_count)
+                                ? runtime_strides[slot] : 0u;
+        if (max_stride && st > max_stride) return false;
+        patched[i].stride = st;
+    }
+    vkd->vk.cmd_set_vertex_input(cmd, vi->binding_count, patched,
+                                 vi->attr_count, vi->attrs);
+    return true;
+}
+
+bool gm_so_cmd_emit_mandatory_state_ex(const gm_vk_device_t *vkd,
+                                       VkCommandBuffer cmd,
+                                       uint32_t vp_count,
+                                       const VkViewport *vps,
+                                       uint32_t sc_count,
+                                       const VkRect2D *scs,
+                                       bool rasterizer_discard,
+                                       bool depth_bias_enable,
+                                       VkSampleCountFlagBits samples,
+                                       uint32_t sample_mask,
+                                       bool alpha_to_one,
+                                       bool logic_op_enable,
+                                       const gm_so_vertex_input_t *vertex_input,
+                                       const uint32_t *runtime_strides,
+                                       uint32_t runtime_stride_count) {
+    if (!gm_so_is_enabled(vkd) || cmd == VK_NULL_HANDLE) return false;
+    if (vp_count == 0u || !vps || sc_count == 0u || !scs) return false;
+    const VkSampleCountFlagBits smp = samples ? samples : VK_SAMPLE_COUNT_1_BIT;
+    const VkSampleMask sm = sample_mask ? (VkSampleMask)sample_mask : (VkSampleMask)0xFFFFFFFFu;
+    vkd->vk.cmd_set_viewport_with_count(cmd, vp_count, vps);
+    vkd->vk.cmd_set_scissor_with_count(cmd, sc_count, scs);
+    if (!gm_so_cmd_emit_vertex_input(vkd, cmd, vertex_input, runtime_strides, runtime_stride_count))
+        return false;
+    vkd->vk.cmd_set_rasterizer_discard_enable(cmd, rasterizer_discard ? VK_TRUE : VK_FALSE);
+    vkd->vk.cmd_set_depth_bias_enable(cmd, depth_bias_enable ? VK_TRUE : VK_FALSE);
+    vkd->vk.cmd_set_sample_mask(cmd, smp, &sm);
+    vkd->vk.cmd_set_alpha_to_one_enable(cmd, alpha_to_one ? VK_TRUE : VK_FALSE);
+    vkd->vk.cmd_set_logic_op_enable(cmd, logic_op_enable ? VK_TRUE : VK_FALSE);
+    return true;
+}
+
 bool gm_so_cmd_emit_mandatory_state(const gm_vk_device_t *vkd,
                                     VkCommandBuffer cmd,
                                     uint32_t vp_count,
@@ -695,19 +927,10 @@ bool gm_so_cmd_emit_mandatory_state(const gm_vk_device_t *vkd,
                                     uint32_t sample_mask,
                                     bool alpha_to_one,
                                     bool logic_op_enable) {
-    if (!gm_so_is_enabled(vkd) || cmd == VK_NULL_HANDLE) return false;
-    if (vp_count == 0u || !vps || sc_count == 0u || !scs) return false;
-    const VkSampleCountFlagBits smp = samples ? samples : VK_SAMPLE_COUNT_1_BIT;
-    const VkSampleMask sm = sample_mask ? (VkSampleMask)sample_mask : (VkSampleMask)0xFFFFFFFFu;
-    vkd->vk.cmd_set_viewport_with_count(cmd, vp_count, vps);
-    vkd->vk.cmd_set_scissor_with_count(cmd, sc_count, scs);
-    vkd->vk.cmd_set_vertex_input(cmd, 0u, NULL, 0u, NULL);
-    vkd->vk.cmd_set_rasterizer_discard_enable(cmd, rasterizer_discard ? VK_TRUE : VK_FALSE);
-    vkd->vk.cmd_set_depth_bias_enable(cmd, depth_bias_enable ? VK_TRUE : VK_FALSE);
-    vkd->vk.cmd_set_sample_mask(cmd, smp, &sm);
-    vkd->vk.cmd_set_alpha_to_one_enable(cmd, alpha_to_one ? VK_TRUE : VK_FALSE);
-    vkd->vk.cmd_set_logic_op_enable(cmd, logic_op_enable ? VK_TRUE : VK_FALSE);
-    return true;
+    return gm_so_cmd_emit_mandatory_state_ex(vkd, cmd, vp_count, vps, sc_count, scs,
+                                             rasterizer_discard, depth_bias_enable,
+                                             samples, sample_mask, alpha_to_one,
+                                             logic_op_enable, NULL, NULL, 0u);
 }
 
 /* ---- Complete EDS3 Dynamic-State Table with Bitmask Dirty-Tracking ---- */
