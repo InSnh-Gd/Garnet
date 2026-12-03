@@ -222,8 +222,12 @@ typedef struct gm_vk_dispatch {
     PFN_vkCmdEndRendering                            cmd_end_rendering;
     PFN_vkCmdSetViewport                             cmd_set_viewport;
     PFN_vkCmdSetScissor                              cmd_set_scissor;
+    PFN_vkCmdSetViewportWithCount                    cmd_set_viewport_with_count;
+    PFN_vkCmdSetScissorWithCount                     cmd_set_scissor_with_count;
     PFN_vkCmdSetCullMode                             cmd_set_cull_mode;
     PFN_vkCmdSetFrontFace                            cmd_set_front_face;
+    PFN_vkCmdSetRasterizerDiscardEnable              cmd_set_rasterizer_discard_enable;
+    PFN_vkCmdSetDepthBiasEnable                      cmd_set_depth_bias_enable;
     PFN_vkCmdSetDepthBias                            cmd_set_depth_bias;
     PFN_vkCmdSetStencilCompareMask                   cmd_set_stencil_compare_mask;
     PFN_vkCmdSetStencilWriteMask                     cmd_set_stencil_write_mask;
@@ -254,6 +258,7 @@ typedef struct gm_vk_dispatch {
     PFN_vkDestroyShaderEXT                           destroy_shader;
     PFN_vkGetShaderBinaryDataEXT                     get_shader_binary_data;
     PFN_vkCmdBindShadersEXT                          cmd_bind_shaders;
+    PFN_vkCmdSetVertexInputEXT                       cmd_set_vertex_input;
     /* VK_EXT_extended_dynamic_state3 */
     PFN_vkCmdSetPolygonModeEXT                       cmd_set_polygon_mode;
     PFN_vkCmdSetDepthClampEnableEXT                  cmd_set_depth_clamp_enable;
@@ -263,12 +268,21 @@ typedef struct gm_vk_dispatch {
     PFN_vkCmdSetRasterizationSamplesEXT              cmd_set_rasterization_samples;
     PFN_vkCmdSetSampleMaskEXT                        cmd_set_sample_mask;
     PFN_vkCmdSetAlphaToCoverageEnableEXT             cmd_set_alpha_to_coverage_enable;
+    PFN_vkCmdSetAlphaToOneEnableEXT                  cmd_set_alpha_to_one_enable;
+    PFN_vkCmdSetLogicOpEnableEXT                     cmd_set_logic_op_enable;
     /* VK_EXT_descriptor_buffer */
     PFN_vkGetDescriptorSetLayoutSizeEXT              get_descriptor_set_layout_size;
     PFN_vkGetDescriptorSetLayoutBindingOffsetEXT     get_descriptor_set_layout_binding_offset;
     PFN_vkGetDescriptorEXT                           get_descriptor;
     PFN_vkCmdBindDescriptorBuffersEXT                cmd_bind_descriptor_buffers;
     PFN_vkCmdSetDescriptorBufferOffsetsEXT           cmd_set_descriptor_buffer_offsets;
+#ifdef VK_KHR_PIPELINE_BINARY_EXTENSION_NAME
+    /* VK_KHR_pipeline_binary */
+    PFN_vkCreatePipelineBinariesKHR                  create_pipeline_binaries;
+    PFN_vkDestroyPipelineBinaryKHR                   destroy_pipeline_binary;
+    PFN_vkGetPipelineBinaryDataKHR                   get_pipeline_binary_data;
+    PFN_vkReleaseCapturedPipelineDataKHR             release_captured_pipeline_data;
+#endif
     void (*radv_set_service_class)(const char *service_class);
 } gm_vk_dispatch_t;
 #endif /* GM_HAS_VULKAN */

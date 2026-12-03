@@ -358,6 +358,20 @@ void gm_dr_tracker_init(gm_image_layout_tracker_t *tr,
     tr->unified_enabled = unified_enabled;
 }
 
+bool gm_dr_needs_memory_barrier(const gm_image_layout_tracker_t *tr,
+                                gm_layout_use_t next_use) {
+    if (!tr) return false;
+    const VkImageLayout target = gm_dr_target_layout(tr->unified_enabled, next_use);
+    VkPipelineStageFlags2 dst_stage = 0u, prev_stage = 0u;
+    VkAccessFlags2 dst_access = 0u, prev_access = 0u;
+    bool dst_write = false, prev_write = false;
+    gm_dr_stage_access_for_use(next_use, &dst_stage, &dst_access, &dst_write);
+    gm_dr_stage_access_for_use(tr->last_use, &prev_stage, &prev_access, &prev_write);
+    const bool layout_changed = (tr->current_layout != target);
+    const bool hazard = prev_write || dst_write || (tr->current_layout == VK_IMAGE_LAYOUT_UNDEFINED);
+    return layout_changed || hazard;
+}
+
 bool gm_dr_plan_layout_transition(gm_image_layout_tracker_t *tr,
                                   gm_layout_use_t next_use,
                                   bool force_exec_barrier,

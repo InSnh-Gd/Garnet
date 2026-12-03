@@ -24,6 +24,40 @@ static VkAttachmentStoreOp gm_mtl_store_op(MTLStoreAction a, BOOL hasResolve) {
     return gm_store_action_vk((uint32_t)a, hasResolve ? true : false);
 }
 
+static gm_mtl_load_action_t gm_mtl_load_to_dr(MTLLoadAction a) {
+    switch (a) {
+    case MTLLoadActionLoad:  return GM_MTL_LOAD_LOAD;
+    case MTLLoadActionClear: return GM_MTL_LOAD_CLEAR;
+    default:                 return GM_MTL_LOAD_DONT_CARE;
+    }
+}
+
+static gm_mtl_store_action_t gm_mtl_store_to_dr(MTLStoreAction a) {
+    switch (a) {
+    case MTLStoreActionStore:                      return GM_MTL_STORE_STORE;
+    case MTLStoreActionMultisampleResolve:         return GM_MTL_STORE_MS_RESOLVE;
+    case MTLStoreActionStoreAndMultisampleResolve: return GM_MTL_STORE_STORE_AND_MS_RESOLVE;
+    case MTLStoreActionUnknown:                    return GM_MTL_STORE_UNKNOWN;
+    case MTLStoreActionCustomSampleDepthStore:     return GM_MTL_STORE_CUSTOM_SAMPLE_DEPTH;
+    default:                                       return GM_MTL_STORE_DONT_CARE;
+    }
+}
+
+static gm_pm4_ws2d_blend_t gm_blend_to_ws2d(const VkPipelineColorBlendAttachmentState *b) {
+    if (!b || b->blendEnable == VK_FALSE) return GM_PM4_WS2D_BLEND_OPAQUE;
+    if (b->colorBlendOp == VK_BLEND_OP_ADD && b->alphaBlendOp == VK_BLEND_OP_ADD) {
+        if (b->srcColorBlendFactor == VK_BLEND_FACTOR_ONE &&
+            b->dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA) {
+            return GM_PM4_WS2D_BLEND_PREMUL_SRC_OVER;
+        }
+        if (b->srcColorBlendFactor == VK_BLEND_FACTOR_SRC_ALPHA &&
+            b->dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA) {
+            return GM_PM4_WS2D_BLEND_SRC_OVER;
+        }
+    }
+    return GM_PM4_WS2D_BLEND_CUSTOM;
+}
+
 static inline void gm_stage_cache_tex_meta(gm_stage_slots_t *slots, uint32_t idx, RDNA4Texture *t) {
     if (!t) {
         memset(&slots->tex_meta[idx], 0, sizeof(slots->tex_meta[idx]));
@@ -92,15 +126,27 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     _rtLayers = (uint32_t)(d.renderTargetArrayLength ?: 1);
     _passAtts = [NSMutableArray array];
     _dsRef = (VkAttachmentReference){ VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED };
+    gm_eds3_reset(&_eds3);
+    memset(&_drDesc, 0, sizeof(_drDesc));
+    memset(&_drBuilt, 0, sizeof(_drBuilt));
+    memset(&_ws2dPass, 0, sizeof(_ws2dPass));
+    _useDynamicRendering = gm_dr_is_enabled(&RDNA4R.coreDev) ? YES : NO;
 
     if (!cb || ![cb rdna4EnsureRecording]) return self;
     _vkCmd = [cb vk];
+
+    const bool unifiedLayouts = gm_dr_unified_layouts_enabled(&RDNA4R.coreDev);
+    const VkImageLayout colorLayout = unifiedLayouts
+        ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    const VkImageLayout dsLayout = unifiedLayouts
+        ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
     BOOL colorRO[8] = { NO };
     uint32_t colorCount = 0u;
     VkImageView views[17];
     uint32_t nAtts = 0u;
     BOOL hasResolve = NO;
+    RDNA4Texture *firstColorTex = nil;
 
     for (NSUInteger i = 0; i < 8; ++i) {
         _colorRefs[i] = (VkAttachmentReference){ VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED };
@@ -108,6 +154,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         MTLRenderPassColorAttachmentDescriptor *ca = d.colorAttachments[i];
         if (!ca.texture || ![ca.texture isKindOfClass:RDNA4Texture.class]) continue;
         RDNA4Texture *t = (RDNA4Texture *)ca.texture;
+        if (i == 0u) firstColorTex = t;
         colorRO[i] = t->_hostReadOnly;
         if (colorRO[i]) _hostWriteDropped = YES;
         colorCount = (uint32_t)(i + 1u);
@@ -119,7 +166,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 
         const RDNA4Fmt *f = rdna4_fmt(t->_pf);
         if (!f || t->_view == VK_NULL_HANDLE) continue;
-        rdna4_tex_to(_vkCmd, t, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        rdna4_tex_to(_vkCmd, t, colorLayout);
 
         uint32_t ci = nAtts++;
         _attDescs[ci] = (VkAttachmentDescription){
@@ -129,8 +176,8 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             .storeOp = gm_mtl_store_op(ca.storeAction, ca.resolveTexture != nil),
             .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
             .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-            .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .initialLayout = colorLayout,
+            .finalLayout = colorLayout,
         };
         views[ci] = t->_view;
         double rgba[4] = { ca.clearColor.red, ca.clearColor.green, ca.clearColor.blue, ca.clearColor.alpha };
@@ -141,7 +188,19 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             _clears[ci].color.float32[2] = (float)rgba[2];
             _clears[ci].color.float32[3] = (float)rgba[3];
         }
-        _colorRefs[i] = (VkAttachmentReference){ ci, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+        _colorRefs[i] = (VkAttachmentReference){ ci, colorLayout };
+
+        _drDesc.color[i] = (gm_dr_color_att_desc_t){
+            .view = t->_view,
+            .resolve_view = VK_NULL_HANDLE,
+            .format = f->vk,
+            .sample_count = (uint32_t)(t->_samples ?: 1),
+            .load_action = gm_mtl_load_to_dr(ca.loadAction),
+            .store_action = gm_mtl_store_to_dr(ca.storeAction),
+            .clear_color = _clears[ci].color,
+            .memoryless = t->_memoryless ? true : false,
+            .is_read_only = t->_hostReadOnly ? true : false,
+        };
 
         if (ca.resolveTexture && [ca.resolveTexture isKindOfClass:RDNA4Texture.class]) {
             RDNA4Texture *rt = (RDNA4Texture *)ca.resolveTexture;
@@ -151,7 +210,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             [_passAtts addObject:rt];
             const RDNA4Fmt *rf = rdna4_fmt(rt->_pf);
             if (rf && rt->_view != VK_NULL_HANDLE) {
-                rdna4_tex_to(_vkCmd, rt, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                rdna4_tex_to(_vkCmd, rt, colorLayout);
                 uint32_t ri = nAtts++;
                 _attDescs[ri] = (VkAttachmentDescription){
                     .format = rf->vk,
@@ -160,12 +219,13 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                     .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
                     .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                     .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-                    .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                    .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    .initialLayout = colorLayout,
+                    .finalLayout = colorLayout,
                 };
                 views[ri] = rt->_view;
                 memset(&_clears[ri], 0, sizeof(_clears[ri]));
-                _resolveRefs[i] = (VkAttachmentReference){ ri, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+                _resolveRefs[i] = (VkAttachmentReference){ ri, colorLayout };
+                _drDesc.color[i].resolve_view = rt->_view;
                 hasResolve = YES;
             }
         }
@@ -196,7 +256,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         if (!_rtH) _rtH = (uint32_t)(dsTex->_h ?: 1);
         const RDNA4Fmt *dsf = rdna4_fmt(dsTex->_pf);
         if (dsf && dsTex->_view != VK_NULL_HANDLE) {
-            rdna4_tex_to(_vkCmd, dsTex, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+            rdna4_tex_to(_vkCmd, dsTex, dsLayout);
             uint32_t di = nAtts++;
             _hasDepthAtt = (depthTex != nil);
             _hasStencilAtt = (stencilTex != nil);
@@ -207,13 +267,37 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                 .storeOp = _hasDepthAtt ? gm_mtl_store_op(d.depthAttachment.storeAction, NO) : VK_ATTACHMENT_STORE_OP_DONT_CARE,
                 .stencilLoadOp = gm_continuation_load_op(_hasStencilAtt ? true : false, gm_mtl_load_op(d.stencilAttachment.loadAction)),
                 .stencilStoreOp = _hasStencilAtt ? gm_mtl_store_op(d.stencilAttachment.storeAction, NO) : VK_ATTACHMENT_STORE_OP_DONT_CARE,
-                .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                .initialLayout = dsLayout,
+                .finalLayout = dsLayout,
             };
             views[di] = dsTex->_view;
             _clears[di].depthStencil.depth = (float)d.depthAttachment.clearDepth;
             _clears[di].depthStencil.stencil = d.stencilAttachment.clearStencil;
-            _dsRef = (VkAttachmentReference){ di, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+            _dsRef = (VkAttachmentReference){ di, dsLayout };
+            if (_hasDepthAtt) {
+                _drDesc.depth = (gm_dr_depth_att_desc_t){
+                    .view = dsTex->_view,
+                    .format = dsf->vk,
+                    .sample_count = (uint32_t)(dsTex->_samples ?: 1),
+                    .load_action = gm_mtl_load_to_dr(d.depthAttachment.loadAction),
+                    .store_action = gm_mtl_store_to_dr(d.depthAttachment.storeAction),
+                    .clear_depth = (float)d.depthAttachment.clearDepth,
+                    .memoryless = dsTex->_memoryless ? true : false,
+                    .is_read_only = dsTex->_hostReadOnly ? true : false,
+                };
+            }
+            if (_hasStencilAtt) {
+                _drDesc.stencil = (gm_dr_stencil_att_desc_t){
+                    .view = dsTex->_view,
+                    .format = dsf->vk,
+                    .sample_count = (uint32_t)(dsTex->_samples ?: 1),
+                    .load_action = gm_mtl_load_to_dr(d.stencilAttachment.loadAction),
+                    .store_action = gm_mtl_store_to_dr(d.stencilAttachment.storeAction),
+                    .clear_stencil = d.stencilAttachment.clearStencil,
+                    .memoryless = dsTex->_memoryless ? true : false,
+                    .is_read_only = dsTex->_hostReadOnly ? true : false,
+                };
+            }
         }
     }
 
@@ -243,10 +327,58 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     if (!_rtW) _rtW = 1u;
     if (!_rtH) _rtH = 1u;
 
-    /* Create VkRenderPass + VkFramebuffer now, but defer vkCmdBeginRenderPass until first draw
-     * (or endEncoding for clear-only passes) so setVertexTexture:/setFragmentTexture: layout
-     * transitions run legally outside any active Vulkan render pass! */
-    if (RDNA4R.ok && nAtts > 0u && RDNA4R.coreDev.vk.create_render_pass && RDNA4R.coreDev.vk.create_framebuffer) {
+    _drDesc.render_area = (VkRect2D){ { 0, 0 }, { _rtW, _rtH } };
+    _drDesc.layer_count = _rtLayers ? _rtLayers : 1u;
+    _drDesc.color_count = colorCount;
+
+    /* Opt-in WindowServer native 2D PM4 pass setup (GARNET_NATIVE_PM4_WS=1 +
+     * GARNET_NATIVE_PM4_WS_MODE=compute|kgq; stays OFF by default).
+     * Requires a resident linear GPU VA for dst_gpu_va (fails closed if unavailable). */
+    if (rdna4_is_ws() && RDNA4R.hotpathRouter.pm4_ws_enabled &&
+        RDNA4R.hotpathRouter.submit_ops.submit_ib_fn != NULL &&
+        colorCount == 1u && !_hasDepthAtt && !_hasStencilAtt && !hasResolve &&
+        !_visBuf && firstColorTex && gm_pm4_ws2d_format_supported((uint32_t)firstColorTex->_pf) &&
+        firstColorTex->_samples <= 1u) {
+        uint64_t dstVa = 0ull;
+        if (firstColorTex->_parentBuf) {
+            uint64_t baseVa = [firstColorTex->_parentBuf rdna4InternalGpuAddress];
+            if (baseVa != 0ull) dstVa = baseVa + (uint64_t)firstColorTex->_bufOff;
+        }
+        if (dstVa != 0ull) {
+            const RDNA4Fmt *cf = rdna4_fmt(firstColorTex->_pf);
+            const uint32_t bpp = (cf && cf->bpp) ? (uint32_t)cf->bpp : 4u;
+            _ws2dPass.gc_version = RDNA4R.hotpathRouter.gc_version;
+            _ws2dPass.mode = RDNA4R.hotpathRouter.ws_pm4_mode;
+            _ws2dPass.dst_gpu_va = dstVa;
+            _ws2dPass.dst_mtl_format = (uint32_t)firstColorTex->_pf;
+            _ws2dPass.dst_width = _rtW;
+            _ws2dPass.dst_height = _rtH;
+            _ws2dPass.dst_pitch_bytes = (uint32_t)(firstColorTex->_bufBpr
+                ? firstColorTex->_bufBpr
+                : (firstColorTex->_iosBpr ? firstColorTex->_iosBpr : (_rtW * bpp)));
+            _ws2dPass.color_target_count = 1u;
+            _ws2dPass.sample_count = 1u;
+            _ws2dPass.has_depth_stencil = false;
+            _ws2dPass.layers = _ws2dLayers;
+            if (RDNA4R.pm4CacheReady) {
+                static const char kWs2dComputeTag[] = "garnet.ws2d.compute.v1";
+                uint8_t ckey[GM_PM4_SHA256_BYTES];
+                gm_pm4_sha256(kWs2dComputeTag, sizeof(kWs2dComputeTag) - 1u, ckey);
+                _ws2dPass.compute_shader = gm_hotpath_lookup_pm4_shader(&RDNA4R.hotpathRouter, ckey);
+            }
+            _ws2dCandidate = YES;
+        }
+    }
+
+    /* When VK_KHR_dynamic_rendering is active, build VkRenderingInfo directly and skip
+     * VkRenderPass / VkFramebuffer creation; otherwise preserve the legacy render-pass path. */
+    if (_useDynamicRendering && RDNA4R.ok && nAtts > 0u) {
+        if (!gm_dr_build_rendering_info(&RDNA4R.coreDev, &_drDesc, &_drBuilt)) {
+            _useDynamicRendering = NO;
+        }
+    }
+    if (!_useDynamicRendering && RDNA4R.ok && nAtts > 0u &&
+        RDNA4R.coreDev.vk.create_render_pass && RDNA4R.coreDev.vk.create_framebuffer) {
         VkSubpassDescription sub = {
             .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
             .colorAttachmentCount = colorCount,
@@ -335,6 +467,10 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 - (void)rdna4FlushDynamicState {
     VkCommandBuffer cmd = _vkCmd;
     if (cmd == VK_NULL_HANDLE || !RDNA4R.ok) return;
+    if (_boundShaderObj) {
+        /* Shader-object draws emit viewport/scissor via *WithCount in gm_so_cmd_emit_mandatory_state. */
+        _dd.dirty &= ~(GM_DD_VIEWPORT | GM_DD_SCISSOR);
+    }
     gm_draw_dyn_procs_t ext = gm_render_dyn_procs();
     (void)gm_draw_dirty_flush(&_dd, &RDNA4R.coreDev.vk, &ext, cmd);
     _dsStateEmitted = _dd.ds_emitted ? YES : NO;
@@ -342,8 +478,53 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 }
 
 - (void)rdna4EnsurePass {
-    if (_inPass || _vkCmd == VK_NULL_HANDLE || _rp == VK_NULL_HANDLE || _fb == VK_NULL_HANDLE) return;
-    if (!RDNA4R.ok || !RDNA4R.coreDev.vk.cmd_begin_render_pass) return;
+    if (_inPass || _vkCmd == VK_NULL_HANDLE || !RDNA4R.ok) return;
+
+    /* If a prior KGQ native PM4 pass modified GFX registers, invalidate all cached
+     * state so RADV re-emits full pipeline, dynamic state, and descriptor buffer bindings. */
+    if (gm_hotpath_consume_radv_reemit(&RDNA4R.hotpathRouter)) {
+        gm_draw_cache_reset(&_dc);
+        rdna4dc_enc_reset_bound(&_encCache.dc);
+        gm_draw_dirty_on_subcb_rollover(&_dd);
+        gm_eds3_reset(&_eds3);
+        _boundShaderObj = NO;
+        _boundVsSo = VK_NULL_HANDLE;
+        _boundFsSo = VK_NULL_HANDLE;
+        _dynDirty = GARNET_DYN_ALL;
+        _dsStateEmitted = NO;
+        if (_cb) _cb->_dbRingsBound = NO;
+    }
+
+    if (_useDynamicRendering) {
+        if (_passStartedOnce) {
+            for (uint32_t i = 0u; i < _drDesc.color_count && i < GM_DR_MAX_COLOR_ATTACHMENTS; ++i) {
+                if (_drDesc.color[i].view != VK_NULL_HANDLE) {
+                    _drDesc.color[i].load_action = GM_MTL_LOAD_LOAD;
+                }
+            }
+            if (_drDesc.depth.view != VK_NULL_HANDLE) _drDesc.depth.load_action = GM_MTL_LOAD_LOAD;
+            if (_drDesc.stencil.view != VK_NULL_HANDLE) _drDesc.stencil.load_action = GM_MTL_LOAD_LOAD;
+            (void)gm_dr_build_rendering_info(&RDNA4R.coreDev, &_drDesc, &_drBuilt);
+        }
+        if (gm_dr_begin(&RDNA4R.coreDev, _vkCmd, &_drBuilt)) {
+            if (_fetch && gm_dr_local_read_enabled(&RDNA4R.coreDev)) {
+                gm_dr_local_read_identity(&_localReadMap, _colorCount);
+                (void)gm_dr_cmd_apply_local_read(&RDNA4R.coreDev, _vkCmd, &_localReadMap);
+            }
+            if (_passStartedOnce) {
+                gm_draw_cache_reset(&_dc);
+                rdna4dc_enc_reset_bound(&_encCache.dc);
+            }
+            _passStartedOnce = YES;
+            _inPass = YES;
+            _dynDirty = GARNET_DYN_ALL;
+            _eds3.dirty_mask = GM_EDS3_DIRTY_ALL;
+        }
+        return;
+    }
+
+    if (_rp == VK_NULL_HANDLE || _fb == VK_NULL_HANDLE) return;
+    if (!RDNA4R.coreDev.vk.cmd_begin_render_pass) return;
 
     if (!_passStartedOnce) {
         VkRenderPassBeginInfo rpbi = {
@@ -414,6 +595,24 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     VkImageLayout want = (t->_usage & MTLTextureUsageShaderWrite)
         ? VK_IMAGE_LAYOUT_GENERAL
         : rdna4_use_layout(t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (gm_dr_unified_layouts_enabled(&RDNA4R.coreDev)) {
+        const gm_layout_use_t nextUse = (t->_usage & MTLTextureUsageShaderWrite)
+            ? GM_LAYOUT_USE_STORAGE : GM_LAYOUT_USE_SHADER_READ;
+        if (t->_layoutTracker.image != t->_img) {
+            const RDNA4Fmt *f = rdna4_fmt(t->_pf);
+            gm_dr_tracker_init(&t->_layoutTracker, t->_img,
+                               f ? f->barrierAspect : VK_IMAGE_ASPECT_COLOR_BIT, true);
+            t->_layoutTracker.current_layout = t->_layout;
+        }
+        /* Unified image layouts eliminate layout transitions, NOT RAW/WAW memory barriers.
+         * Only skip when there is no write/undefined hazard; otherwise emit GENERAL->GENERAL barrier. */
+        if (!gm_dr_needs_memory_barrier(&t->_layoutTracker, nextUse)) {
+            return;
+        }
+        if (_inPass) [self rdna4EndPass];
+        rdna4_tex_to(_vkCmd, t, want);
+        return;
+    }
     if (t->_layout == want) return;
     if (_inPass) [self rdna4EndPass];
     rdna4_tex_to(_vkCmd, t, want);
@@ -424,6 +623,45 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     RDNA4RenderPipelineState *rp = (RDNA4RenderPipelineState *)pso;
     _pso = rp;
     [_cb rdna4Retain:rp];
+    if (_ws2dCandidate) {
+        _ws2dPass.vs_shader = rp->_pm4VsShader;
+        _ws2dPass.ps_shader = rp->_pm4PsShader;
+    }
+    if (gm_eds3_is_enabled(&RDNA4R.coreDev)) {
+        uint32_t nca = rp->_na ? rp->_na : 1u;
+        if (nca > GM_EDS3_MAX_COLOR_ATTS) nca = GM_EDS3_MAX_COLOR_ATTS;
+        gm_eds3_set_color_attachment_count(&_eds3, nca);
+        for (uint32_t i = 0u; i < nca; ++i) {
+            const VkPipelineColorBlendAttachmentState *b = &rp->_cba[i];
+            gm_eds3_set_color_blend_enable(&_eds3, i, b->blendEnable != VK_FALSE);
+            VkColorBlendEquationEXT eq = {
+                .srcColorBlendFactor = b->srcColorBlendFactor,
+                .dstColorBlendFactor = b->dstColorBlendFactor,
+                .colorBlendOp = b->colorBlendOp,
+                .srcAlphaBlendFactor = b->srcAlphaBlendFactor,
+                .dstAlphaBlendFactor = b->dstAlphaBlendFactor,
+                .alphaBlendOp = b->alphaBlendOp,
+            };
+            gm_eds3_set_color_blend_equation(&_eds3, i, &eq);
+            gm_eds3_set_color_write_mask(&_eds3, i, b->colorWriteMask ? b->colorWriteMask : 0xFu);
+        }
+        gm_eds3_set_rasterization_samples(&_eds3, (VkSampleCountFlagBits)(rp->_pc.samples ? rp->_pc.samples : 1u));
+        gm_eds3_set_alpha_to_coverage(&_eds3, rp->_pc.alphaToCoverage ? true : false);
+    }
+    if (rp->_useShaderObj) {
+        gm_draw_dirty_on_pipeline_switch(&_dd, VK_NULL_HANDLE, [rp vkLayout]);
+        _dynDirty = GARNET_DYN_ALL;
+        return;
+    }
+    if (_boundShaderObj && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok) {
+        (void)gm_so_cmd_unbind_graphics(&RDNA4R.coreDev, _vkCmd);
+        _boundShaderObj = NO;
+        _boundVsSo = VK_NULL_HANDLE;
+        _boundFsSo = VK_NULL_HANDLE;
+        gm_draw_cache_reset(&_dc);
+        rdna4dc_enc_reset_bound(&_encCache.dc);
+        gm_draw_dirty_on_subcb_rollover(&_dd);
+    }
     VkPipeline vkp = [rp vkPipeline];
     VkPipelineLayout vkl = [rp vkLayout];
     RDNA4RenderEncCache *sc = &_encCache;
@@ -496,13 +734,16 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 - (void)setTriangleFillMode:(MTLTriangleFillMode)mode {
     _fillMode = mode;
     _fillLine = (mode == MTLTriangleFillModeLines);
-    gm_draw_dirty_set_polygon_mode(&_dd, _fillLine ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);
+    VkPolygonMode pm = _fillLine ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+    gm_draw_dirty_set_polygon_mode(&_dd, pm);
+    gm_eds3_set_polygon_mode(&_eds3, pm);
 }
 
 - (void)setDepthClipMode:(MTLDepthClipMode)mode {
     _depthClipMode = mode;
     _depthClamp = (mode == MTLDepthClipModeClamp);
     gm_draw_dirty_set_depth_clamp(&_dd, _depthClamp ? VK_TRUE : VK_FALSE);
+    gm_eds3_set_depth_clamp(&_eds3, _depthClamp ? true : false);
 }
 
 - (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp {
@@ -576,6 +817,11 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 
 - (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex {
     if (_passStartedOnce || colorAttachmentIndex >= 8u) return;
+    if (_useDynamicRendering) {
+        _drDesc.color[colorAttachmentIndex].store_action = gm_mtl_store_to_dr(storeAction);
+        (void)gm_dr_build_rendering_info(&RDNA4R.coreDev, &_drDesc, &_drBuilt);
+        return;
+    }
     uint32_t ci = _colorRefs[colorAttachmentIndex].attachment;
     if (ci < _attCount) {
         BOOL hasRes = (_resolveRefs[colorAttachmentIndex].attachment != VK_ATTACHMENT_UNUSED);
@@ -589,7 +835,13 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 }
 
 - (void)setDepthStoreAction:(MTLStoreAction)storeAction {
-    if (_passStartedOnce || _dsRef.attachment >= _attCount || !_hasDepthAtt) return;
+    if (_passStartedOnce || !_hasDepthAtt) return;
+    if (_useDynamicRendering) {
+        _drDesc.depth.store_action = gm_mtl_store_to_dr(storeAction);
+        (void)gm_dr_build_rendering_info(&RDNA4R.coreDev, &_drDesc, &_drBuilt);
+        return;
+    }
+    if (_dsRef.attachment >= _attCount) return;
     _attDescs[_dsRef.attachment].storeOp = gm_mtl_store_op(storeAction, NO);
     [self rdna4RebuildInitialRenderPass];
 }
@@ -597,7 +849,13 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 - (void)setDepthStoreActionOptions:(MTLStoreActionOptions)storeActionOptions { (void)storeActionOptions; }
 
 - (void)setStencilStoreAction:(MTLStoreAction)storeAction {
-    if (_passStartedOnce || _dsRef.attachment >= _attCount || !_hasStencilAtt) return;
+    if (_passStartedOnce || !_hasStencilAtt) return;
+    if (_useDynamicRendering) {
+        _drDesc.stencil.store_action = gm_mtl_store_to_dr(storeAction);
+        (void)gm_dr_build_rendering_info(&RDNA4R.coreDev, &_drDesc, &_drBuilt);
+        return;
+    }
+    if (_dsRef.attachment >= _attCount) return;
     _attDescs[_dsRef.attachment].stencilStoreOp = gm_mtl_store_op(storeAction, NO);
     [self rdna4RebuildInitialRenderPass];
 }
@@ -928,23 +1186,127 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
     return mask;
 }
 
+- (BOOL)rdna4FlushWS2DPM4 {
+    if (!_ws2dCandidate || _ws2dLayerCount == 0u || _ws2dSubmitted || !_cb) return NO;
+    _ws2dPass.layer_count = _ws2dLayerCount;
+    /* Build the WS2D PM4 IB and enqueue it into the CB's ordered segment list so
+     * execution happens strictly at [cb commit] in Metal encoder order (never during encoding). */
+    uint32_t *ib = (uint32_t *)malloc(8192u * sizeof(uint32_t));
+    if (!ib) {
+        _ws2dLayerCount = 0u;
+        _ws2dCandidate = NO;
+        return NO;
+    }
+    gm_pm4_ws2d_build_result_t res;
+    memset(&res, 0, sizeof(res));
+    gm_pm4_status_t st = gm_pm4_ws2d_build_pass(&_ws2dPass, ib, 8192u,
+                                                false, 0ull, 0ull, false,
+                                                NULL, &res);
+    _ws2dLayerCount = 0u;
+    BOOL queued = NO;
+    if (st == GM_PM4_OK && res.len_dw > 0u) {
+        queued = [_cb rdna4QueuePM4IB:ib length:res.len_dw
+                                 hwIp:res.hw_ip_type ctxId:RDNA4R.pm4CtxId
+                                isKgq:res.needs_radv_full_state_reemit ? YES : NO];
+    }
+    free(ib);
+    if (queued) {
+        _ws2dSubmitted = YES;
+        return YES;
+    }
+    _ws2dCandidate = NO;
+    return NO;
+}
+
 /* ---- Draw preparation & execution ---- */
 - (BOOL)rdna4PrepareDrawTopology:(VkPrimitiveTopology)topo baseVertex:(uint32_t)baseVtx baseInstance:(uint32_t)baseInst {
-    if (!_cb || _vkCmd == VK_NULL_HANDLE) return NO;
+    if (!_cb) return NO;
+    if (_ws2dLayerCount > 0u) {
+        (void)[self rdna4FlushWS2DPM4];
+        if ([_cb rdna4EnsureRecording]) {
+            _vkCmd = [_cb vk];
+            _boundShaderObj = NO;
+            _boundVsSo = VK_NULL_HANDLE;
+            _boundFsSo = VK_NULL_HANDLE;
+            gm_draw_cache_reset(&_dc);
+            rdna4dc_enc_reset_bound(&_encCache.dc);
+            gm_eds3_reset(&_eds3);
+            _dynDirty = GARNET_DYN_ALL;
+            _dsStateEmitted = NO;
+        }
+    }
+    _ws2dCandidate = NO;
+    if (_vkCmd == VK_NULL_HANDLE) return NO;
     [self rdna4EnsurePass];
     VkCommandBuffer cmd = _vkCmd;
 
-    /* Ensure current PSO is bound inside this pass. */
+    /* Bind VK_EXT_shader_object + mandatory VUID-vkCmdDraw-None-086xx state + EDS3 when active;
+     * cleanly unbind VkShaderEXT when switching back to a legacy VkPipeline PSO. */
     if (_pso) {
-        VkPipeline vkp = [_pso vkPipeline];
-        if (vkp != VK_NULL_HANDLE && gm_draw_cache_bind_pipeline(&_dc, vkp) &&
-            RDNA4R.ok && RDNA4R.coreDev.vk.cmd_bind_pipeline) {
-            RDNA4R.coreDev.vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vkp);
-            gm_draw_dirty_on_pipeline_switch(&_dd, vkp, [_pso vkLayout]);
+        if (_pso->_useShaderObj && gm_so_is_enabled(&RDNA4R.coreDev)) {
+            if (!_boundShaderObj || _boundVsSo != _pso->_vsShaderObj || _boundFsSo != _pso->_fsShaderObj) {
+                if (!_boundShaderObj) {
+                    /* Invalidate cached VkPipeline so switching back later re-binds cleanly. */
+                    gm_draw_cache_reset(&_dc);
+                    rdna4dc_enc_reset_bound(&_encCache.dc);
+                    _eds3.dirty_mask = GM_EDS3_DIRTY_ALL;
+                }
+                (void)gm_so_cmd_bind_graphics(&RDNA4R.coreDev, cmd,
+                                              _pso->_vsShaderObj, _pso->_fsShaderObj,
+                                              VK_NULL_HANDLE, VK_NULL_HANDLE);
+                _boundShaderObj = YES;
+                _boundVsSo = _pso->_vsShaderObj;
+                _boundFsSo = _pso->_fsShaderObj;
+                gm_draw_dirty_on_pipeline_switch(&_dd, VK_NULL_HANDLE, [_pso vkLayout]);
+                _dd.dirty |= GM_DD_ALL_DYN;
+                _dynDirty = GARNET_DYN_ALL;
+            }
+            uint32_t nvp = _nvp ? (_nvp > 16u ? 16u : _nvp) : 1u;
+            VkViewport vkvs[16];
+            for (uint32_t i = 0u; i < nvp; ++i) {
+                vkvs[i] = gm_mtl_to_vk_viewport(_extraVps[i]);
+            }
+            uint32_t nsc = _nsr ? (_nsr > 16u ? 16u : _nsr) : 1u;
+            VkRect2D scs[16];
+            for (uint32_t i = 0u; i < nsc; ++i) {
+                scs[i] = gm_mtl_to_vk_scissor(_extraSrs[i]);
+            }
+            (void)gm_so_cmd_emit_mandatory_state(
+                &RDNA4R.coreDev, cmd,
+                nvp, vkvs, nsc, scs,
+                _pso->_rasterizerDisabled ? true : false,
+                _pso->_pc.depthBias ? true : false,
+                (VkSampleCountFlagBits)(_pso->_pc.samples ? _pso->_pc.samples : 1u),
+                0xFFFFFFFFu,
+                _pso->_alphaToOne ? true : false,
+                false);
+            (void)gm_eds3_flush(&RDNA4R.coreDev, cmd, &_eds3);
+        } else {
+            if (_boundShaderObj) {
+                (void)gm_so_cmd_unbind_graphics(&RDNA4R.coreDev, cmd);
+                _boundShaderObj = NO;
+                _boundVsSo = VK_NULL_HANDLE;
+                _boundFsSo = VK_NULL_HANDLE;
+                gm_draw_cache_reset(&_dc);
+                rdna4dc_enc_reset_bound(&_encCache.dc);
+                gm_draw_dirty_on_subcb_rollover(&_dd);
+                _dynDirty = GARNET_DYN_ALL;
+            }
+            VkPipeline vkp = [_pso vkPipeline];
+            if (vkp != VK_NULL_HANDLE && gm_draw_cache_bind_pipeline(&_dc, vkp) &&
+                RDNA4R.ok && RDNA4R.coreDev.vk.cmd_bind_pipeline) {
+                RDNA4R.coreDev.vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vkp);
+                gm_draw_dirty_on_pipeline_switch(&_dd, vkp, [_pso vkLayout]);
+                _dynDirty = GARNET_DYN_ALL;
+            }
         }
     }
 
     gm_draw_dirty_set_topology(&_dd, topo);
+    if (_boundShaderObj) {
+        /* Viewport & scissor already emitted via *WithCount in gm_so_cmd_emit_mandatory_state. */
+        _dd.dirty &= ~(GM_DD_VIEWPORT | GM_DD_SCISSOR);
+    }
     if (_dd.dirty & GM_DD_ALL_DYN) {
         gm_draw_dyn_procs_t ext = gm_render_dyn_procs();
         (void)gm_draw_dirty_flush(&_dd, &RDNA4R.coreDev.vk, &ext, cmd);
@@ -1011,8 +1373,10 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
             fin.rt_array_len = _rtLayers ?: 1u;
             memcpy(fin.blend_color, _blend, sizeof(fin.blend_color));
 
-            gm_v4_bind_render_set0_dirty(_cb, _dev, cmd, [_pso vkLayout], [_pso dsl:0u], [_pso pushDesc],
-                                         plan, &_vslots, &_fslots, &vin, &fin, _vAccel, _fAccel, &_dd, &_dc);
+            if (!gm_v4_bind_render_set0_dirty(_cb, _dev, cmd, [_pso vkLayout], [_pso dsl:0u], [_pso pushDesc],
+                                              plan, &_vslots, &_fslots, &vin, &fin, _vAccel, _fAccel, &_dd, &_dc)) {
+                return NO;
+            }
         }
     }
     if (_occPool != VK_NULL_HANDLE) {
@@ -1040,6 +1404,44 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start
            vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instCount baseInstance:(NSUInteger)baseInst {
+    /* Try WindowServer native 2D PM4 batching when explicitly opted in (GARNET_NATIVE_PM4_WS=1)
+     * and shaders + destination GPU VA are resident; any unsupported feature falls back to RADV. */
+    if (_ws2dCandidate && !_passStartedOnce && instCount == 1u &&
+        (count == 4u || count == 6u) && _ws2dLayerCount < GM_PM4_WS2D_MAX_LAYERS &&
+        _ws2dPass.dst_gpu_va != 0ull &&
+        ((_ws2dPass.mode == GM_PM4_WS2D_MODE_COMPUTE_2D && _ws2dPass.compute_shader != NULL) ||
+         (_ws2dPass.mode == GM_PM4_WS2D_MODE_GFX_KGQ && _ws2dPass.vs_shader != NULL && _ws2dPass.ps_shader != NULL))) {
+        gm_pm4_ws2d_layer_t layer;
+        memset(&layer, 0, sizeof(layer));
+        layer.op = (_fslots.tex_mask_lo & 1ull) ? GM_PM4_WS2D_OP_LAYER_BLIT : GM_PM4_WS2D_OP_SOLID_FILL;
+        layer.blend = (_pso && _pso->_na > 0u) ? gm_blend_to_ws2d(&_pso->_cba[0]) : GM_PM4_WS2D_BLEND_OPAQUE;
+        layer.filter = GM_PM4_WS2D_FILTER_NONE;
+        layer.clip_rect = (gm_pm4_ws2d_rect_t){
+            (uint32_t)_sr.x, (uint32_t)_sr.y,
+            (uint32_t)(_sr.x + _sr.width), (uint32_t)(_sr.y + _sr.height)
+        };
+        layer.transform = gm_pm4_ws2d_identity_matrix();
+        layer.opacity = 1.0f;
+        if (layer.op == GM_PM4_WS2D_OP_LAYER_BLIT) {
+            RDNA4Texture *srcTex = rdna4_v4_lookup_texture(_fslots.tex_res_ids[0], _dev);
+            if (srcTex) {
+                layer.src_mtl_format = (uint32_t)srcTex->_pf;
+                layer.src_width = (uint32_t)srcTex->_w;
+                layer.src_height = (uint32_t)srcTex->_h;
+                layer.src_pitch_bytes = (uint32_t)(srcTex->_iosBpr ? srcTex->_iosBpr : (srcTex->_w * 4u));
+            }
+        }
+        _ws2dLayers[_ws2dLayerCount] = layer;
+        _ws2dPass.layer_count = _ws2dLayerCount + 1u;
+        gm_hotpath_route_t route = gm_hotpath_select_render_route(
+            &RDNA4R.hotpathRouter, true, &_ws2dPass, NULL);
+        if (route == GM_ROUTE_PM4_WS2D_COMPUTE || route == GM_ROUTE_PM4_WS2D_KGQ) {
+            _ws2dLayerCount++;
+            return;
+        }
+        _ws2dPass.layer_count = _ws2dLayerCount;
+    }
+
     if (![self rdna4PrepareDrawTopology:rdna4_topo(type) baseVertex:(uint32_t)start baseInstance:(uint32_t)baseInst])
         return;
     uint32_t vWriteMask = _pso ? gm_render_stage_write_mask(_pso->_vbind, RDNA4X_V4_STAGE_VERTEX) : 0u;
@@ -1273,8 +1675,12 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 }
 
 - (void)rdna4EndPass {
-    if (_inPass && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.cmd_end_render_pass) {
-        RDNA4R.coreDev.vk.cmd_end_render_pass(_vkCmd);
+    if (_inPass && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok) {
+        if (_useDynamicRendering) {
+            (void)gm_dr_end(&RDNA4R.coreDev, _vkCmd);
+        } else if (RDNA4R.coreDev.vk.cmd_end_render_pass) {
+            RDNA4R.coreDev.vk.cmd_end_render_pass(_vkCmd);
+        }
     }
     _inPass = NO;
 }
@@ -1329,8 +1735,15 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 - (void)endEncoding {
     if (_ended) return;
     _ended = YES;
+    if (_ws2dLayerCount > 0u && [self rdna4FlushWS2DPM4]) {
+        [super endEncoding];
+        return;
+    }
     /* Ensure clear-only render passes (0 draws) still execute their MTLLoadActionClear. */
-    if (!_passStartedOnce && !_inPass && _rp != VK_NULL_HANDLE && _fb != VK_NULL_HANDLE) {
+    BOOL hasTarget = _useDynamicRendering
+        ? (_drBuilt.color_count > 0u || _drBuilt.has_depth || _drBuilt.has_stencil)
+        : (_rp != VK_NULL_HANDLE && _fb != VK_NULL_HANDLE);
+    if (!_passStartedOnce && !_inPass && hasTarget) {
         [self rdna4EnsurePass];
     }
     if (_occPool != VK_NULL_HANDLE) {
@@ -1339,8 +1752,12 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
             RDNA4R.coreDev.vk.cmd_end_query(_vkCmd, _occPool, endIdx);
         }
     }
-    if (_inPass && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.cmd_end_render_pass) {
-        RDNA4R.coreDev.vk.cmd_end_render_pass(_vkCmd);
+    if (_inPass && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok) {
+        if (_useDynamicRendering) {
+            (void)gm_dr_end(&RDNA4R.coreDev, _vkCmd);
+        } else if (RDNA4R.coreDev.vk.cmd_end_render_pass) {
+            RDNA4R.coreDev.vk.cmd_end_render_pass(_vkCmd);
+        }
     }
     _inPass = NO;
 

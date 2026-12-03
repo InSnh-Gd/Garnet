@@ -9,10 +9,11 @@ CFLAGS := -std=c11 -D_GNU_SOURCE -D_DARWIN_C_SOURCE -Wall -Wextra -Werror -O1 -g
   -I$(SRC) -I$(KEXT_SRC)
 LDFLAGS := -lm -ldl -lpthread
 
-CORE_SRCS := $(wildcard $(SRC)/core/gm_*.c) mock_vk_device.c
-CORE_OBJS := $(addprefix $(BUILD)/core_obj/,$(notdir $(CORE_SRCS:.c=.o)))
 PM4_SRCS  := $(SRC)/pm4/gm_pm4_shader_cache.c $(SRC)/pm4/gm_pm4_compute.c $(SRC)/pm4/gm_pm4_ws2d.c
 PM4_HDRS  := $(SRC)/pm4/gm_pm4_gfx12_defs.h $(SRC)/pm4/gm_pm4_shader_cache.h $(SRC)/pm4/gm_pm4_compute.h $(SRC)/pm4/gm_pm4_ws2d.h
+PM4_OBJS  := $(addprefix $(BUILD)/core_obj/,$(notdir $(PM4_SRCS:.c=.o)))
+CORE_SRCS := $(wildcard $(SRC)/core/gm_*.c) mock_vk_device.c
+CORE_OBJS := $(addprefix $(BUILD)/core_obj/,$(notdir $(CORE_SRCS:.c=.o))) $(PM4_OBJS)
 
 CORE_TESTS := \
   test-core-binding-encode \
@@ -21,6 +22,7 @@ CORE_TESTS := \
   test-core-desc-buffer \
   test-core-draw-dirty \
   test-core-dynamic-render \
+  test-core-hotpath-wiring \
   test-core-memory-managed \
   test-core-pipeline-wmma \
   test-core-sdma-blit \
@@ -161,6 +163,9 @@ $(BUILD) $(BUILD)/core_obj:
 	mkdir -p $@
 
 $(BUILD)/core_obj/%.o: $(SRC)/core/%.c | $(BUILD)/core_obj
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/core_obj/%.o: $(SRC)/pm4/%.c | $(BUILD)/core_obj
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/core_obj/mock_vk_device.o: mock_vk_device.c | $(BUILD)/core_obj

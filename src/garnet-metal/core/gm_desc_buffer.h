@@ -136,6 +136,9 @@ bool gm_db_cmd_set_offsets(gm_desc_buf_mgr_t *mgr,
                            const uint32_t *buf_indices,
                            const VkDeviceSize *offsets);
 
+/* Thread-safe mode query (locks mgr->mu). */
+gm_db_mode_t gm_db_get_mode(gm_desc_buf_mgr_t *mgr);
+
 /* Select draw binding path with automatic legacy Set-0/Set-1 fallback accounting. */
 gm_db_mode_t gm_db_select_draw_path(gm_desc_buf_mgr_t *mgr, bool slice_ok);
 

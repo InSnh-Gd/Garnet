@@ -22,6 +22,17 @@ bool gm_so_is_enabled(const gm_vk_device_t *vkd) {
     if (!vkd->feats.shader_object) return false;
     if (!vkd->vk.create_shaders || !vkd->vk.destroy_shader || !vkd->vk.cmd_bind_shaders)
         return false;
+    /* All VUID-vkCmdDraw-None-086xx mandatory dynamic-state procs must be resolved. */
+    if (!vkd->vk.cmd_set_viewport_with_count ||
+        !vkd->vk.cmd_set_scissor_with_count ||
+        !vkd->vk.cmd_set_vertex_input ||
+        !vkd->vk.cmd_set_rasterizer_discard_enable ||
+        !vkd->vk.cmd_set_depth_bias_enable ||
+        !vkd->vk.cmd_set_sample_mask ||
+        !vkd->vk.cmd_set_alpha_to_one_enable ||
+        !vkd->vk.cmd_set_logic_op_enable) {
+        return false;
+    }
     if (gm_so_env_killed(vkd)) return false;
     return true;
 }
@@ -640,6 +651,28 @@ bool gm_so_cmd_bind_graphics(const gm_vk_device_t *vkd,
     return true;
 }
 
+bool gm_so_cmd_unbind_graphics(const gm_vk_device_t *vkd,
+                               VkCommandBuffer cmd) {
+    if (!vkd || !vkd->ok || cmd == VK_NULL_HANDLE || !vkd->vk.cmd_bind_shaders)
+        return false;
+    const VkShaderStageFlagBits stages[7] = {
+        VK_SHADER_STAGE_VERTEX_BIT,
+        VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+        VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+        VK_SHADER_STAGE_GEOMETRY_BIT,
+        VK_SHADER_STAGE_FRAGMENT_BIT,
+        VK_SHADER_STAGE_TASK_BIT_EXT,
+        VK_SHADER_STAGE_MESH_BIT_EXT,
+    };
+    const VkShaderEXT nulls[7] = {
+        VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
+        VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
+    };
+    uint32_t count = vkd->feats.mesh_shader ? 7u : 5u;
+    vkd->vk.cmd_bind_shaders(cmd, count, stages, nulls);
+    return true;
+}
+
 bool gm_so_cmd_bind_compute(const gm_vk_device_t *vkd,
                             VkCommandBuffer cmd,
                             VkShaderEXT cs) {
@@ -647,6 +680,33 @@ bool gm_so_cmd_bind_compute(const gm_vk_device_t *vkd,
         return false;
     const VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
     vkd->vk.cmd_bind_shaders(cmd, 1u, &stage, &cs);
+    return true;
+}
+
+bool gm_so_cmd_emit_mandatory_state(const gm_vk_device_t *vkd,
+                                    VkCommandBuffer cmd,
+                                    uint32_t vp_count,
+                                    const VkViewport *vps,
+                                    uint32_t sc_count,
+                                    const VkRect2D *scs,
+                                    bool rasterizer_discard,
+                                    bool depth_bias_enable,
+                                    VkSampleCountFlagBits samples,
+                                    uint32_t sample_mask,
+                                    bool alpha_to_one,
+                                    bool logic_op_enable) {
+    if (!gm_so_is_enabled(vkd) || cmd == VK_NULL_HANDLE) return false;
+    if (vp_count == 0u || !vps || sc_count == 0u || !scs) return false;
+    const VkSampleCountFlagBits smp = samples ? samples : VK_SAMPLE_COUNT_1_BIT;
+    const VkSampleMask sm = sample_mask ? (VkSampleMask)sample_mask : (VkSampleMask)0xFFFFFFFFu;
+    vkd->vk.cmd_set_viewport_with_count(cmd, vp_count, vps);
+    vkd->vk.cmd_set_scissor_with_count(cmd, sc_count, scs);
+    vkd->vk.cmd_set_vertex_input(cmd, 0u, NULL, 0u, NULL);
+    vkd->vk.cmd_set_rasterizer_discard_enable(cmd, rasterizer_discard ? VK_TRUE : VK_FALSE);
+    vkd->vk.cmd_set_depth_bias_enable(cmd, depth_bias_enable ? VK_TRUE : VK_FALSE);
+    vkd->vk.cmd_set_sample_mask(cmd, smp, &sm);
+    vkd->vk.cmd_set_alpha_to_one_enable(cmd, alpha_to_one ? VK_TRUE : VK_FALSE);
+    vkd->vk.cmd_set_logic_op_enable(cmd, logic_op_enable ? VK_TRUE : VK_FALSE);
     return true;
 }
 

@@ -712,6 +712,19 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
         rdna4x_v4_pipeline_flags2_t mlasFlags2;
         const void *pipeNext = rdna4x_v4_fill_mlas_create_flags2(
             &mlasFlags2, NULL, (_v4Plan.uses_multi_level_rt && RDNA4R.multiLevelRayTracing) ? 1 : 0);
+        const BOOL useDescBuf = gm_v4_plan_uses_desc_buf(&_v4Plan);
+        _useDescBuf = useDescBuf;
+#ifdef VK_KHR_PIPELINE_BINARY_EXTENSION_NAME
+        VkPipelineCreateFlags2CreateInfo binFlags2 = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO,
+            .pNext = pipeNext,
+            .flags = (useDescBuf ? (VkPipelineCreateFlags2)VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0ull) |
+                     (RDNA4R.pipelineBinary ? VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR : 0ull),
+        };
+        if (RDNA4R.pipelineBinary && !pipeNext) {
+            pipeNext = &binFlags2;
+        }
+#endif
         VkPipelineCreationFeedback pipeFb = {0};
         VkPipelineCreationFeedback stageFb = {0};
         VkPipelineCreationFeedbackCreateInfo fbInfo = {
@@ -724,6 +737,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
         VkComputePipelineCreateInfo ci = {
             .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
             .pNext = RDNA4R.pipelineCreationFeedback ? &fbInfo : pipeNext,
+            .flags = useDescBuf ? VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0u,
             .layout = _pl,
             .stage = {
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -756,6 +770,16 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
             compiledOk = YES;
             v = [NSValue valueWithPointer:(void *)p];
             _variants[k] = v;
+            /* Best-effort VK_KHR_pipeline_binary / ACO binary export into native PM4 cache
+             * (fail-closed: _pm4Shader remains NULL and encoder stays on RADV if unavailable). */
+            if (!_pm4Shader && RDNA4R.pm4CacheReady && _spv.length > 0u) {
+                if (!_pm4KeyValid) {
+                    gm_pm4_sha256(_spv.bytes, _spv.length, _pm4Key);
+                    _pm4KeyValid = YES;
+                }
+                _pm4Shader = gm_hotpath_ingest_vk_pipeline_binary(
+                    &RDNA4R.hotpathRouter, p, _pm4Key, NULL);
+            }
             if (_nCompiledLocals < 32u) {
                 BOOL seen = NO;
                 for (uint32_t ci = 0; ci < _nCompiledLocals; ci++) {

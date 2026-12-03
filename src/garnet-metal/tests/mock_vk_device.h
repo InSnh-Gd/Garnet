@@ -85,6 +85,14 @@ typedef struct {
     uint32_t        eds3_rast_samples_calls;
     uint32_t        eds3_sample_mask_calls;
     uint32_t        eds3_alpha_to_cov_calls;
+    uint32_t        so_viewport_count_calls;
+    uint32_t        so_scissor_count_calls;
+    uint32_t        so_vertex_input_calls;
+    uint32_t        so_rasterizer_discard_calls;
+    uint32_t        so_depth_bias_enable_calls;
+    uint32_t        so_alpha_to_one_calls;
+    uint32_t        so_logic_op_enable_calls;
+    uint32_t        unbind_shaders_calls;
     uint32_t        get_desc_calls;
     uint32_t        bind_desc_buf_calls;
     uint32_t        set_desc_offset_calls;
@@ -93,6 +101,10 @@ typedef struct {
     uint32_t        last_desc_buf_indices[4];
     uint32_t        last_desc_set_count;
     VkBufferUsageFlags last_buf_usage;
+    const uint8_t  *mock_pipeline_binary;
+    size_t          mock_pipeline_binary_len;
+    bool            inject_pipeline_binary_fail;
+    uint32_t        pipeline_binary_calls;
 
     /* Simulated environment overrides (key=value pairs). */
     const char     *env_keys[16];

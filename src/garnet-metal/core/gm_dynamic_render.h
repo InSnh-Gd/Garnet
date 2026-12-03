@@ -190,6 +190,8 @@ void gm_dr_tracker_init(gm_image_layout_tracker_t *tr,
                         VkImage image,
                         VkImageAspectFlags aspect_mask,
                         bool unified_enabled);
+bool gm_dr_needs_memory_barrier(const gm_image_layout_tracker_t *tr,
+                                gm_layout_use_t next_use);
 bool gm_dr_plan_layout_transition(gm_image_layout_tracker_t *tr,
                                   gm_layout_use_t next_use,
                                   bool force_exec_barrier,

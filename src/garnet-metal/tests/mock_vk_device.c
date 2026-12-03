@@ -14,6 +14,7 @@ enum {
     MOCK_OBJ_SEM    = 6u,
     MOCK_OBJ_PC     = 7u,
     MOCK_OBJ_SHADER = 8u,
+    MOCK_OBJ_PBIN   = 9u,
 };
 
 void mock_vk_bind_current(mock_vk_state_t *st) { g_mock = st; }
@@ -231,6 +232,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const ch
         VK_EXT_SHADER_OBJECT_EXTENSION_NAME,
         VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME,
         VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME,
+#ifdef VK_KHR_PIPELINE_BINARY_EXTENSION_NAME
+        VK_KHR_PIPELINE_BINARY_EXTENSION_NAME,
+#endif
         VK_EXT_MESH_SHADER_EXTENSION_NAME,
         VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
         VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
@@ -342,11 +346,19 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             f->extendedDynamicState3RasterizationSamples = v;
             f->extendedDynamicState3SampleMask = v;
             f->extendedDynamicState3AlphaToCoverageEnable = v;
+            f->extendedDynamicState3AlphaToOneEnable = v;
+            f->extendedDynamicState3LogicOpEnable = v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT) {
             VkPhysicalDeviceDescriptorBufferFeaturesEXT *f =
                 (VkPhysicalDeviceDescriptorBufferFeaturesEXT *)n;
             f->descriptorBuffer = v;
             f->descriptorBufferImageLayoutIgnored = v;
+#ifdef VK_KHR_PIPELINE_BINARY_EXTENSION_NAME
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR) {
+            VkPhysicalDevicePipelineBinaryFeaturesKHR *f =
+                (VkPhysicalDevicePipelineBinaryFeaturesKHR *)n;
+            f->pipelineBinaries = v;
+#endif
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR) {
             VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR *f =
                 (VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR *)n;
@@ -748,9 +760,49 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_get_shader_binary(
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_bind_shaders(
     VkCommandBuffer c, uint32_t cnt, const VkShaderStageFlagBits *stages,
     const VkShaderEXT *shaders) {
-    (void)c; (void)stages; (void)shaders;
+    (void)c; (void)stages;
     g_mock->bind_shaders_calls++;
     g_mock->last_bind_shader_count = cnt;
+    bool all_null = (cnt > 0u);
+    if (shaders) {
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            if (shaders[i] != VK_NULL_HANDLE) { all_null = false; break; }
+        }
+    }
+    if (all_null) g_mock->unbind_shaders_calls++;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_viewport_with_count(
+    VkCommandBuffer c, uint32_t cnt, const VkViewport *vps) {
+    (void)c; (void)cnt; (void)vps;
+    g_mock->so_viewport_count_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_scissor_with_count(
+    VkCommandBuffer c, uint32_t cnt, const VkRect2D *scs) {
+    (void)c; (void)cnt; (void)scs;
+    g_mock->so_scissor_count_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_vertex_input(
+    VkCommandBuffer c, uint32_t nb, const VkVertexInputBindingDescription2EXT *b,
+    uint32_t na, const VkVertexInputAttributeDescription2EXT *a) {
+    (void)c; (void)nb; (void)b; (void)na; (void)a;
+    g_mock->so_vertex_input_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_rast_discard(VkCommandBuffer c, VkBool32 e) {
+    (void)c; (void)e;
+    g_mock->so_rasterizer_discard_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_depth_bias_en(VkCommandBuffer c, VkBool32 e) {
+    (void)c; (void)e;
+    g_mock->so_depth_bias_enable_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_alpha_to_one(VkCommandBuffer c, VkBool32 e) {
+    (void)c; (void)e;
+    g_mock->so_alpha_to_one_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_logic_op_en(VkCommandBuffer c, VkBool32 e) {
+    (void)c; (void)e;
+    g_mock->so_logic_op_enable_calls++;
 }
 
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_polygon_mode(VkCommandBuffer c, VkPolygonMode m) {
@@ -844,6 +896,65 @@ static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_desc_offsets(
     }
 }
 
+#ifdef VK_KHR_PIPELINE_BINARY_EXTENSION_NAME
+static VKAPI_ATTR VkResult VKAPI_CALL mv_create_pipeline_binaries(
+    VkDevice d, const VkPipelineBinaryCreateInfoKHR *ci,
+    const VkAllocationCallbacks *ac, VkPipelineBinaryHandlesInfoKHR *out) {
+    (void)d; (void)ci; (void)ac;
+    g_mock->pipeline_binary_calls++;
+    if (g_mock->inject_pipeline_binary_fail || !g_mock->mock_pipeline_binary ||
+        g_mock->mock_pipeline_binary_len == 0u) {
+        if (out) out->pipelineBinaryCount = 0u;
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!out->pPipelineBinaries) {
+        out->pipelineBinaryCount = 1u;
+        return VK_SUCCESS;
+    }
+    if (out->pipelineBinaryCount >= 1u) {
+        out->pPipelineBinaries[0] = (VkPipelineBinaryKHR)mock_alloc_obj(
+            MOCK_OBJ_PBIN, g_mock->mock_pipeline_binary_len, NULL);
+        out->pipelineBinaryCount = 1u;
+    }
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_destroy_pipeline_binary(
+    VkDevice d, VkPipelineBinaryKHR bin, const VkAllocationCallbacks *ac) {
+    (void)d; (void)ac;
+    mock_free_obj((uintptr_t)bin, MOCK_OBJ_PBIN);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_get_pipeline_binary_data(
+    VkDevice d, const VkPipelineBinaryDataInfoKHR *info,
+    VkPipelineBinaryKeyKHR *key, size_t *sz, void *data) {
+    (void)d; (void)info;
+    if (key) {
+        key->keySize = 16u;
+        memset(key->key, 0x5Au, 16u);
+    }
+    if (!sz) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!g_mock->mock_pipeline_binary || g_mock->mock_pipeline_binary_len == 0u)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (!data) {
+        *sz = g_mock->mock_pipeline_binary_len;
+        return VK_SUCCESS;
+    }
+    size_t n = (*sz < g_mock->mock_pipeline_binary_len) ? *sz : g_mock->mock_pipeline_binary_len;
+    memcpy(data, g_mock->mock_pipeline_binary, n);
+    *sz = n;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_release_captured_pipeline_data(
+    VkDevice d, const VkReleaseCapturedPipelineDataInfoKHR *info,
+    const VkAllocationCallbacks *ac) {
+    (void)d; (void)info; (void)ac;
+    return VK_SUCCESS;
+}
+#endif
+
 void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
     memset(vk, 0, sizeof(*vk));
     vk->create_instance                = mv_create_instance;
@@ -900,6 +1011,11 @@ void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
     vk->destroy_shader                 = mv_destroy_shader;
     vk->get_shader_binary_data         = mv_get_shader_binary;
     vk->cmd_bind_shaders               = mv_cmd_bind_shaders;
+    vk->cmd_set_viewport_with_count    = mv_cmd_set_viewport_with_count;
+    vk->cmd_set_scissor_with_count     = mv_cmd_set_scissor_with_count;
+    vk->cmd_set_vertex_input           = mv_cmd_set_vertex_input;
+    vk->cmd_set_rasterizer_discard_enable = mv_cmd_set_rast_discard;
+    vk->cmd_set_depth_bias_enable      = mv_cmd_set_depth_bias_en;
     vk->cmd_set_polygon_mode           = mv_cmd_set_polygon_mode;
     vk->cmd_set_depth_clamp_enable     = mv_cmd_set_depth_clamp;
     vk->cmd_set_color_blend_enable     = mv_cmd_set_blend_en;
@@ -908,11 +1024,19 @@ void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
     vk->cmd_set_rasterization_samples  = mv_cmd_set_rast_samples;
     vk->cmd_set_sample_mask            = mv_cmd_set_sample_mask;
     vk->cmd_set_alpha_to_coverage_enable = mv_cmd_set_alpha_to_cov;
+    vk->cmd_set_alpha_to_one_enable    = mv_cmd_set_alpha_to_one;
+    vk->cmd_set_logic_op_enable        = mv_cmd_set_logic_op_en;
     vk->get_descriptor_set_layout_size = mv_get_desc_layout_size;
     vk->get_descriptor_set_layout_binding_offset = mv_get_desc_layout_offset;
     vk->get_descriptor                 = mv_get_descriptor;
     vk->cmd_bind_descriptor_buffers    = mv_cmd_bind_desc_bufs;
     vk->cmd_set_descriptor_buffer_offsets = mv_cmd_set_desc_offsets;
+#ifdef VK_KHR_PIPELINE_BINARY_EXTENSION_NAME
+    vk->create_pipeline_binaries       = mv_create_pipeline_binaries;
+    vk->destroy_pipeline_binary        = mv_destroy_pipeline_binary;
+    vk->get_pipeline_binary_data       = mv_get_pipeline_binary_data;
+    vk->release_captured_pipeline_data = mv_release_captured_pipeline_data;
+#endif
 }
 
 static const char *mv_plat_getenv(void *ctx, const char *key) {
