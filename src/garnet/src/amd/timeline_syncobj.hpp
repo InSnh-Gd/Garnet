@@ -15,6 +15,10 @@
 #include "amdgpu_sysmem.h"
 #include "timeline_syncobj_pure.h"
 
+#ifdef KERNEL
+#include <kern/thread_call.h>
+#endif
+
 namespace amdgpu {
 namespace timeline {
 
@@ -172,7 +176,11 @@ public:
                                  const void *inBuf, uint32_t inBytes,
                                  rdna4n_cs_timeline_out *out);
 
-    // Called from IH workloop / n1c_irq_notify() and after CPU signal.
+    // Safe from n1c_irq_notify() even while gRingLock/gKcqRingLock are held or on irqWorkLoop:
+    // never acquires ring/session locks synchronously; schedules async thread_call worker.
+    void notifyProgressAsync();
+
+    // Runs outside ring locks and off irqWorkLoop (via thread_call or after signalCpu).
     void onProgress();
 
     // Must be called in clientClose() / closeSession() BEFORE tearing down client/session state.
@@ -205,11 +213,18 @@ private:
     bool sessionHasDeferredJobLocked(uint64_t sessionToken) const;
     uint32_t sessionDeferredCountLocked(uint64_t sessionToken) const;
     uint32_t findFreeDeferredSlotLocked() const;
+#ifdef KERNEL
+    static void progressCallTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+#endif
 
     IOLock *lock_ { nullptr };
     bool    inited_ { false };
     bool    quarantined_ { false };
     bool    s3Quiesced_ { false };
+#ifdef KERNEL
+    thread_call_t progressCall_ { nullptr };
+#endif
+    volatile uint32_t progressPending_ { 0u };
 
     SysMem   wbMem_ {};
     uint64_t wbBus_ { 0ull };
@@ -218,7 +233,6 @@ private:
     GarnetTimelineSlab        slab_ {};
     GarnetTimelineWaiterTable waiters_ {};
     DeferredSubmitSlot       *swQueue_ { nullptr };
-    TimelineHardwareSubmit   *dispatchScratch_ { nullptr };
     uint32_t                  nextJobId_ { 1u };
     uint32_t                  swQueuedCount_ { 0u };
 

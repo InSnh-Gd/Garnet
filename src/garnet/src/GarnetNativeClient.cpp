@@ -129,8 +129,9 @@ IOReturn IOAccelGarnetNativeClient::dispatchAsyncResult64(OSAsyncReference64 ref
                                                           IOReturn result,
                                                           io_user_reference_t args[],
                                                           UInt32 numArgs) {
-    // Finite-queueing variant avoids Mach port qlimit kernel overflow on stalled clients.
-    return IOUserClient::sendAsyncResult64WithOptions(reference, result, args, numArgs, 0);
+    // Finite-queueing drop variant avoids Mach port qlimit kernel overflow on stalled clients.
+    return IOUserClient::sendAsyncResult64WithOptions(
+        reference, result, args, numArgs, kIOUserNotifyOptionCanDrop);
 }
 
 bool IOAccelGarnetNativeClient::openSession(IOService *provider, task_t task,
@@ -633,30 +634,30 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
             args->asyncReferenceCount < kIOAsyncCalloutCount) {
             return kIOReturnBadArgument;
         }
+        // Retain args->asyncWakePort via IOUserClient::setAsyncReference64 so the stored
+        // async reference owns an independent send right past MIG return; balance every
+        // non-armed exit path with exactly one IOUserClient::releaseAsyncReference64().
+        OSAsyncReference64 retainedRef {};
+        const mach_vm_address_t cbAddr =
+            static_cast<mach_vm_address_t>(args->asyncReference[kIOAsyncCalloutFuncIndex]);
+        const io_user_reference_t refcon = args->asyncReference[kIOAsyncCalloutRefconIndex];
+        IOUserClient::setAsyncReference64(retainedRef, args->asyncWakePort, cbAddr, refcon);
         uint64_t asyncRef[8] {};
-        const uint32_t copyN = (args->asyncReferenceCount < kOSAsyncRef64Count)
-                                   ? args->asyncReferenceCount
-                                   : kOSAsyncRef64Count;
-        for (uint32_t i = 0u; i < copyN; ++i) {
-            asyncRef[i] = static_cast<uint64_t>(args->asyncReference[i]);
+        for (uint32_t i = 0u; i < kOSAsyncRef64Count; ++i) {
+            asyncRef[i] = static_cast<uint64_t>(retainedRef[i]);
         }
-        const uint64_t portKey = asyncRef[kIOAsyncReservedIndex];
-        const uint64_t cbAddr  = asyncRef[kIOAsyncCalloutFuncIndex];
-        const uint64_t refcon  = asyncRef[kIOAsyncCalloutRefconIndex];
+        const uint64_t portKey = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(args->asyncWakePort));
         bool alreadySignaled = false;
         const IOReturn rc = amdgpu::n1c_timeline_wait_async(
             fRef, static_cast<uint32_t>(args->scalarInput[0]),
             args->scalarInput[1], args->scalarInput[2],
-            portKey, cbAddr, refcon, asyncRef, &alreadySignaled);
+            portKey, static_cast<uint64_t>(cbAddr), static_cast<uint64_t>(refcon),
+            asyncRef, &alreadySignaled);
+        if (rc != kIOReturnSuccess || alreadySignaled) {
+            (void)IOUserClient::releaseAsyncReference64(retainedRef);
+        }
         if (rc == kIOReturnSuccess) {
             args->scalarOutput[0] = alreadySignaled ? 1ull : 0ull;
-            if (alreadySignaled) {
-                OSAsyncReference64 relRef {};
-                for (uint32_t i = 0u; i < kOSAsyncRef64Count; ++i) {
-                    relRef[i] = static_cast<io_user_reference_t>(asyncRef[i]);
-                }
-                (void)IOUserClient::releaseAsyncReference64(relRef);
-            }
         }
         return rc;
     }
@@ -683,6 +684,20 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
             args->structureOutputSize = sizeof(out);
         }
         return rc;
+    }
+
+    case RDNA4N_SEL_UMQ_CREATE: {
+        rdna4n_umq_create_in in {};
+        rdna4n_umq_create_out out {};
+        memcpy(&in, args->structureInput, sizeof(in));
+        const IOReturn rc = amdgpu::n1c_umq_create(fRef, &in, &out);
+        memcpy(args->structureOutput, &out, sizeof(out));
+        args->structureOutputSize = sizeof(out);
+        return rc;
+    }
+
+    case RDNA4N_SEL_UMQ_DESTROY: {
+        return amdgpu::n1c_umq_destroy(fRef, static_cast<uint32_t>(args->scalarInput[0]));
     }
 
     default:

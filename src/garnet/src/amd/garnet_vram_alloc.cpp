@@ -815,6 +815,35 @@ IOReturn n1c_memory_for_handle(const N1cRef &ref, uint32_t handle, IOOptionBits 
         return kIOReturnSuccess;
     }
 
+    if (action == GARNET_MEM_ACTION_MAP_UMQ_DB) {
+        if (!gCtx || !gCtx->dev || gCtx->dev->bar2Phys == 0ull) {
+            IOLockUnlock(s->lock);
+            return kIOReturnNotReady;
+        }
+        const uint64_t sessTok = make_session_token(ref);
+        const uint64_t bar2Phys = gCtx->dev->bar2Phys;
+        const uint64_t bar2Size = gCtx->dev->bar2Size;
+        IOLockUnlock(s->lock);
+
+        uint64_t dbByteOff = 0ull;
+        uint64_t dbLen = 0ull;
+        const IOReturn lrc = gMesUmq.lookupSessionDoorbellPage(sessTok, &dbByteOff, &dbLen);
+        if (lrc != kIOReturnSuccess) return lrc;
+        if (!garnet_umq_bar2_subrange_safe(dbByteOff, dbLen, bar2Size) ||
+            bar2Phys > ~0ull - dbByteOff) {
+            return kIOReturnNotPermitted;
+        }
+        IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
+            static_cast<IOPhysicalAddress>(bar2Phys + dbByteOff),
+            static_cast<IOByteCount>(dbLen), kIODirectionInOut);
+        if (!md) return kIOReturnNoMemory;
+        *memory = md;
+        if (options) {
+            *options = (*options & ~kIOMapCacheMask) | kIOMapInhibitCache;
+        }
+        return kIOReturnSuccess;
+    }
+
     if (!s->boUsed[handle] || !gCtx || !gCtx->dev) {
         IOLockUnlock(s->lock);
         return kIOReturnNotFound;

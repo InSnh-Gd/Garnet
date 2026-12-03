@@ -110,6 +110,11 @@ IOReturn n1c_submit_timeline(const N1cRef &ref, const void *inBuf, uint32_t inBy
                              rdna4n_cs_timeline_out *out);
 void     n1c_timeline_drain_for_close(const N1cRef &ref);
 
+// MES 12.1 UMQ per-session exclusive BAR2 doorbell page (pageIdx >= 1) selectors (ABI 2.0).
+IOReturn n1c_umq_create(const N1cRef &ref, const rdna4n_umq_create_in *in,
+                        rdna4n_umq_create_out *out);
+IOReturn n1c_umq_destroy(const N1cRef &ref, uint32_t queueId);
+
 // ---- Exclusive VRAM pool & SDMA0 helpers (used by VCN, vramstat, bartest) --
 bool     n1c_vram_alloc_excl(BringupContext &ctx, uint64_t bytes, uint64_t align, VRAMAllocation *out);
 bool     n1c_vram_alloc_at_excl(BringupContext &ctx, uint64_t mcAddr, uint64_t bytes, VRAMAllocation *out);

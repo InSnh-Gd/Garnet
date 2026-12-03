@@ -122,8 +122,10 @@ struct GarnetTimelineObj {
     bool     occupied;
     bool     shared;
     bool     poisoned;
+    bool     retiring; /* Destroyed while GPU RELEASE_MEM or dispatch is still in flight */
     uint32_t obj_id;
     uint32_t refcnt;
+    uint32_t dispatch_pins;
     uint32_t owner_uid;
     uint32_t dag_depth;
     uint64_t owner_session;
@@ -169,8 +171,10 @@ static inline void garnet_timeline_slab_init(struct GarnetTimelineSlab *s, uint6
         s->objs[i].occupied          = false;
         s->objs[i].shared            = false;
         s->objs[i].poisoned          = false;
+        s->objs[i].retiring          = false;
         s->objs[i].obj_id            = 0u;
         s->objs[i].refcnt            = 0u;
+        s->objs[i].dispatch_pins     = 0u;
         s->objs[i].owner_uid         = 0u;
         s->objs[i].dag_depth         = 0u;
         s->objs[i].owner_session     = 0ull;
@@ -273,8 +277,10 @@ static inline uint32_t garnet_timeline_create(struct GarnetTimelineSlab *s,
     o->occupied          = true;
     o->shared            = (flags & RDNA4N_TIMELINE_CREATE_F_SHARED) != 0u;
     o->poisoned          = false;
+    o->retiring          = false;
     o->obj_id            = oid;
     o->refcnt            = 0u;
+    o->dispatch_pins     = 0u;
     o->owner_uid         = owner_uid;
     o->dag_depth         = 0u;
     o->owner_session     = session_token;
@@ -292,6 +298,47 @@ static inline uint32_t garnet_timeline_create(struct GarnetTimelineSlab *s,
     s->active_objs++;
     if (out_obj_idx) *out_obj_idx = obj_idx;
     return GARNET_TIMELINE_OK;
+}
+
+static inline void garnet_timeline_clear_obj(struct GarnetTimelineSlab *s, uint32_t obj_idx) {
+    struct GarnetTimelineObj *o = &s->objs[obj_idx];
+    if (!o->occupied) return;
+    o->occupied          = false;
+    o->shared            = false;
+    o->poisoned          = false;
+    o->retiring          = false;
+    o->obj_id            = 0u;
+    o->refcnt            = 0u;
+    o->dispatch_pins     = 0u;
+    o->owner_uid         = 0u;
+    o->dag_depth         = 0u;
+    o->owner_session     = 0ull;
+    o->signaled_value    = 0ull;
+    o->pending_gpu_value = 0ull;
+    o->pending_gpu_seqno = 0ull;
+    o->export_token      = 0ull;
+    if (s->active_objs > 0u) s->active_objs--;
+}
+
+/*
+ * Reclaims a retiring slot once all dispatch pins are released and its in-flight
+ * GPU RELEASE_MEM has landed (or the GPU is quarantined/poisoned).
+ */
+static inline bool garnet_timeline_reap_retiring(struct GarnetTimelineSlab *s,
+                                                 uint32_t obj_idx,
+                                                 uint64_t hw_wb_val,
+                                                 bool force_reap) {
+    if (!s || obj_idx >= GARNET_TIMELINE_MAX_GLOBAL) return false;
+    struct GarnetTimelineObj *o = &s->objs[obj_idx];
+    if (!o->occupied || !o->retiring) return false;
+    if (o->dispatch_pins > 0u) return false;
+    if (!force_reap && !o->poisoned &&
+        o->pending_gpu_value > o->signaled_value &&
+        hw_wb_val < o->pending_gpu_value) {
+        return false;
+    }
+    garnet_timeline_clear_obj(s, obj_idx);
+    return true;
 }
 
 static inline uint32_t garnet_timeline_destroy_handle(struct GarnetTimelineSlab *s,
@@ -315,19 +362,17 @@ static inline uint32_t garnet_timeline_destroy_handle(struct GarnetTimelineSlab 
     struct GarnetTimelineObj *o = &s->objs[obj_idx];
     if (o->refcnt > 0u) o->refcnt--;
     if (o->refcnt == 0u) {
-        o->occupied          = false;
-        o->shared            = false;
-        o->poisoned          = false;
-        o->obj_id            = 0u;
-        o->owner_uid         = 0u;
-        o->dag_depth         = 0u;
-        o->owner_session     = 0ull;
-        o->signaled_value    = 0ull;
-        o->pending_gpu_value = 0ull;
-        o->pending_gpu_seqno = 0ull;
-        o->export_token      = 0ull;
-        if (s->active_objs > 0u) s->active_objs--;
-        if (out_obj_freed) *out_obj_freed = true;
+        if (o->dispatch_pins > 0u ||
+            (!o->poisoned && o->pending_gpu_value > o->signaled_value)) {
+            /* Hold WB slot against cross-session reuse until GPU RELEASE_MEM completes. */
+            o->retiring      = true;
+            o->shared        = false;
+            o->owner_session = 0ull;
+            o->export_token  = 0ull;
+        } else {
+            garnet_timeline_clear_obj(s, obj_idx);
+            if (out_obj_freed) *out_obj_freed = true;
+        }
     }
     return GARNET_TIMELINE_OK;
 }

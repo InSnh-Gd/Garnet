@@ -61,6 +61,7 @@
 #include "garnet_timestamp_pure.h"
 #include "garnet_vcn_device.h"
 #include "iosurface_shadow.hpp"
+#include "mes_umq.hpp"
 #include "native_buffer_pure.h"
 #include "native_disp.h"
 #include "native_hostimport_pure.h"
@@ -709,8 +710,13 @@ void     g5_note_ws_submit(uint64_t nowNs);
 extern sdma_user::SdmaUserRingManager        gSdmaUserRings;
 extern iosurf_shadow::IosurfaceShadowManager gIosurfaceShadow;
 extern timeline::TimelineSyncobjManager      gTimelineMgr;
+extern mes_umq::MesUmqManager                gMesUmq;
 extern rdna4n_session_seqno_page            *gSeqnoPages[kMaxSessions];
 extern uint32_t                              gVramPressureLevel;
+
+inline uint64_t make_session_token(const N1cRef &ref) {
+    return (static_cast<uint64_t>(ref.slot) << 32) | static_cast<uint64_t>(ref.id);
+}
 
 void     n1c_session_seqno_publish_locked(Session *s);
 void     n1c_session_seqno_publish_all_irq_locked();

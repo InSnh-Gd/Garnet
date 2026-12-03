@@ -92,7 +92,7 @@ constexpr bool start_provider_ok(Route route, bool isOwner, bool isAccel) {
 
 constexpr bool selector_allowed_for_windowserver(uint32_t sel) {
     return sel <= 14u || (sel >= 21u && sel <= 32u) || sel == 39u ||
-           (sel >= RDNA4N_SEL_SDMA_RING_ALLOC && sel <= RDNA4N_SEL_SUBMIT_TIMELINE);
+           (sel >= RDNA4N_SEL_SDMA_RING_ALLOC && sel <= RDNA4N_SEL_UMQ_DESTROY);
 }
 
 constexpr bool selector_allowed(bool admin, uint32_t sel) {
@@ -104,7 +104,8 @@ constexpr bool selector_allowed_for_app(uint32_t sel, bool videoHelper = false) 
                         (sel == 21u) || (sel >= 29u && sel <= 32u) ||
                         (sel >= RDNA4N_SEL_SDMA_RING_ALLOC && sel <= RDNA4N_SEL_SUBMIT_TIMELINE);
     if (videoHelper) return common;
-    return common || sel == 27u || sel == 28u || sel == 39u;
+    return common || sel == 27u || sel == 28u || sel == 39u ||
+           sel == RDNA4N_SEL_UMQ_CREATE || sel == RDNA4N_SEL_UMQ_DESTROY;
 }
 
 constexpr uint32_t canonical_app_selector(uint32_t sel) {

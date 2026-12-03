@@ -132,6 +132,8 @@ constexpr SelectorWireSpec kSelectorWireTable[RDNA4N_SEL_COUNT_2_0] = {
     /* 52 */ make_fixed(RDNA4N_SEL_TIMELINE_EXPORT, RDNA4N_SEL_TIMELINE_EXPORT, true, 1u, 1u, 0u, 0u),
     /* 53 */ make_fixed(RDNA4N_SEL_TIMELINE_IMPORT, RDNA4N_SEL_TIMELINE_IMPORT, true, 1u, 2u, 0u, 0u),
     /* 54 */ make_var_stin(RDNA4N_SEL_SUBMIT_TIMELINE, RDNA4N_SEL_SUBMIT_TIMELINE, true, 0u, 0u, kTimelineSubmitStructInMin, kTimelineSubmitStructInMax, sizeof(rdna4n_cs_timeline_out)),
+    /* 55 */ make_fixed(RDNA4N_SEL_UMQ_CREATE, RDNA4N_SEL_UMQ_CREATE, true, 0u, 0u, sizeof(rdna4n_umq_create_in), sizeof(rdna4n_umq_create_out)),
+    /* 56 */ make_fixed(RDNA4N_SEL_UMQ_DESTROY, RDNA4N_SEL_UMQ_DESTROY, true, 1u, 0u, 0u, 0u),
 };
 
 constexpr bool selector_wire_args_ok(uint32_t rawSel,

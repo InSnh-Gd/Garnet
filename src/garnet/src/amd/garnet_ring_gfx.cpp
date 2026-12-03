@@ -183,7 +183,9 @@ void n1c_irq_notify() {
         IOLockWakeup(gWaitLock, const_cast<uint64_t *>(&gIrqEpoch), /*oneThread=*/false);
         IOLockUnlock(gWaitLock);
     }
-    gTimelineMgr.onProgress();
+    // Never run timeline SW-queue dispatch synchronously under gRingLock/gKcqRingLock or on
+    // irqWorkLoop; schedule the async thread_call worker instead.
+    gTimelineMgr.notifyProgressAsync();
 }
 
 void n1c_irq_relax(bool irqOn, uint64_t elapsedNs, uint64_t remainingNs, uint64_t epoch) {

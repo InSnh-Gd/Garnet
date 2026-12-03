@@ -22,18 +22,23 @@ enum GarnetMemMapAction {
     GARNET_MEM_ACTION_BAD_ARG     = 0u,
     GARNET_MEM_ACTION_MAP_BO      = 1u,
     GARNET_MEM_ACTION_MAP_SEQNO   = 2u, /* Per-session 4 KiB RO WB seqno page (kIOMapReadOnly) */
-    GARNET_MEM_ACTION_REFUSE_BAR2 = 3u, /* Fail-closed refusal of any BAR2 doorbell mmap attempt */
+    GARNET_MEM_ACTION_REFUSE_BAR2 = 3u, /* Fail-closed refusal of BAR2 Page 0 / unknown 0x8xxxxxxx */
+    GARNET_MEM_ACTION_MAP_UMQ_DB  = 4u, /* Per-session exclusive 4 KiB BAR2 page >= 1 (MES UMQ) */
 };
 
 /*
  * NBIF 6.3.1 S2A_DOORBELL_PORT2_RANGE_SIZE is max 1020 bytes (< 4 KiB), placing
  * every kernel doorbell (KIQ/MEC/MES/GFX/SDMA0/IH/VCN) inside BAR2 Page 0.
- * Userspace must NEVER map BAR2 doorbell space; only BOs and the per-session
- * 4 KiB read-only seqno page may be mapped via clientMemoryForType.
+ * BAR2 Page 0 must NEVER be mapped into userspace. Only BOs, the per-session
+ * 4 KiB RO seqno page, and a session's exclusive MES UMQ BAR2 page (pageIdx >= 1)
+ * may be mapped via clientMemoryForType.
  */
 static inline uint32_t garnet_mem_map_classify(uint32_t handle, uint32_t max_bos) {
     if (handle == RDNA4N_MEM_SEQNO_RO_PAGE) {
         return GARNET_MEM_ACTION_MAP_SEQNO;
+    }
+    if (handle == RDNA4N_MEM_UMQ_DOORBELL_PAGE) {
+        return GARNET_MEM_ACTION_MAP_UMQ_DB;
     }
     if (handle == RDNA4N_MEM_BAR2_DOORBELL_DENY || (handle & 0xF0000000u) == 0x80000000u) {
         return GARNET_MEM_ACTION_REFUSE_BAR2;

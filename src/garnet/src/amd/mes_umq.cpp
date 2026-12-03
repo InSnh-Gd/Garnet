@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
+//
+// MES 12.1 User-Mode Queue (UMQ) manager with per-session exclusive 4 KiB
+// BAR2 doorbell pages (pageIdx >= 1). BAR2 Page 0 is strictly never mapped.
+
+#include "mes_umq.hpp"
+#include "amdgpu_log.h"
+
+#ifdef KERNEL
+#include <IOKit/IOLib.h>
+#include <string.h>
+#else
+#include <cstring>
+#endif
+
+namespace amdgpu {
+namespace mes_umq {
+
+namespace {
+
+kern_return_t pure_rc_to_kr(uint32_t rc) {
+    switch (rc) {
+    case GARNET_UMQ_OK:            return kIOReturnSuccess;
+    case GARNET_UMQ_ERR_NO_MEMORY: return kIOReturnNoMemory;
+    case GARNET_UMQ_ERR_NO_RES:    return kUmqKrNoResources;
+    case GARNET_UMQ_ERR_BAD_ARG:   return kIOReturnBadArgument;
+    case GARNET_UMQ_ERR_UNSUPP:    return kIOReturnUnsupported;
+    case GARNET_UMQ_ERR_BUSY:      return kUmqKrBusy;
+    case GARNET_UMQ_ERR_NOT_READY: return kIOReturnNotReady;
+    case GARNET_UMQ_ERR_NOT_PERM:  return kUmqKrNotPermitted;
+    case GARNET_UMQ_ERR_ABORTED:   return kUmqKrAborted;
+    case GARNET_UMQ_ERR_NOT_FOUND: return kIOReturnNotFound;
+    default:                       return kIOReturnBadArgument;
+    }
+}
+
+uint32_t mes_queue_type_for(uint32_t abiType) {
+    return (abiType == RDNA4N_UMQ_TYPE_COMPUTE) ? kMESQueueType_COMPUTE : kMESQueueType_GFX;
+}
+
+} // namespace
+
+kern_return_t MesUmqManager::init(const DeviceContext &dev, const MESContext &mes) {
+    if (inited_) return kIOReturnSuccess;
+    if (!hwOps_.addQueue && (!mes.pipe[0].inited || !mes.pipe[0].enabled)) {
+        return kIOReturnNotReady;
+    }
+    if (garnet_umq_max_pages_for_bar2(dev.bar2Size) == 0u) {
+        return kIOReturnUnsupported;
+    }
+    lock_ = IOLockAlloc();
+    if (!lock_) return kIOReturnNoMemory;
+
+    bar2Size_ = dev.bar2Size;
+    garnet_umq_table_init(&table_, bar2Size_);
+    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_SLOTS; ++i) {
+        backing_[i] = UmqSlotBacking{};
+    }
+    inited_ = true;
+    return kIOReturnSuccess;
+}
+
+void MesUmqManager::shutdown(const DeviceContext &dev, GMCContext &gmc, MESContext &mes) {
+    if (!inited_ || !lock_) return;
+    IOLockLock(lock_);
+    const bool retain = table_.quarantined;
+    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_SLOTS; ++i) {
+        if (!table_.slots[i].active) continue;
+        const uint32_t qType = mes_queue_type_for(table_.slots[i].queue_type);
+        const uint32_t dbOff = table_.slots[i].doorbell_dword_offset;
+        const bool wasMapped = table_.slots[i].hw_mapped;
+        UmqSlotBacking b = backing_[i];
+        backing_[i] = UmqSlotBacking{};
+        garnet_umq_release_slot(&table_, i);
+        IOLockUnlock(lock_);
+
+        bool keepDma = retain;
+        if (wasMapped && !retain) {
+            if (callRemoveQueue(dev, mes, qType, dbOff) != kIOReturnSuccess) {
+                keepDma = true;
+            }
+        }
+        freeBacking(gmc, b, keepDma);
+        IOLockLock(lock_);
+    }
+    inited_ = false;
+    IOLockUnlock(lock_);
+    IOLockFree(lock_);
+    lock_ = nullptr;
+}
+
+bool MesUmqManager::isReady() const {
+    return inited_ && !table_.quarantined && !table_.s3_quiesced && table_.max_pages > 0u;
+}
+
+bool MesUmqManager::isQuarantined() const {
+    return table_.quarantined;
+}
+
+uint32_t MesUmqManager::activeCount() const {
+    return table_.active_count;
+}
+
+kern_return_t MesUmqManager::callAddQueue(const DeviceContext &dev, MESContext &mes,
+                                          const MESAddQueueInput &in) {
+    if (hwOps_.addQueue) {
+        return hwOps_.addQueue(hwOps_.ctx, in);
+    }
+    return mes_add_hw_queue(dev, mes, in);
+}
+
+kern_return_t MesUmqManager::callRemoveQueue(const DeviceContext &dev, MESContext &mes,
+                                             uint32_t queueType, uint32_t doorbellOffset) {
+    if (hwOps_.removeQueue) {
+        return hwOps_.removeQueue(hwOps_.ctx, queueType, 0u, 0u, doorbellOffset, 0u);
+    }
+    return mes_remove_hw_queue_flags(dev, mes, queueType, 0u, 0u, doorbellOffset, 0u);
+}
+
+bool MesUmqManager::allocBacking(const DeviceContext &dev, GMCContext &gmc, UmqSlotBacking &b) {
+    b = UmqSlotBacking{};
+    if (!gmc.vram_alloc.is_inited()) return false;
+    if (vramHooks_.lock) vramHooks_.lock(vramHooks_.ctx);
+    const bool ok = gmc.vram_alloc.alloc(kUmqBackingBytes, 4096ull, &b.mqd);
+    if (vramHooks_.unlock) vramHooks_.unlock(vramHooks_.ctx);
+    if (!ok) return false;
+    const uint64_t off = b.mqd.gpu_va - gmc.vram_start;
+    if (dev.bar0 && bar0_range_ok(dev, off, kUmqBackingBytes)) {
+        bar0_memset_vram(dev, off, 0u, kUmqBackingBytes);
+        storeFence();
+        (void)gmc_hdp_flush(dev);
+    }
+    b.allocated = true;
+    return true;
+}
+
+void MesUmqManager::freeBacking(GMCContext &gmc, UmqSlotBacking &b, bool retain) {
+    if (!b.allocated) return;
+    if (!retain && gmc.vram_alloc.is_inited()) {
+        if (vramHooks_.lock) vramHooks_.lock(vramHooks_.ctx);
+        gmc.vram_alloc.free(b.mqd);
+        if (vramHooks_.unlock) vramHooks_.unlock(vramHooks_.ctx);
+    }
+    b = UmqSlotBacking{};
+}
+
+kern_return_t MesUmqManager::createQueue(const DeviceContext &dev,
+                                         GMCContext &gmc,
+                                         MESContext &mes,
+                                         uint32_t sessionSlot,
+                                         uint64_t sessionToken,
+                                         uint32_t processId,
+                                         uint64_t rootPa,
+                                         const rdna4n_umq_create_in &in,
+                                         rdna4n_umq_create_out *out) {
+    if (!out) return kIOReturnBadArgument;
+    memset(out, 0, sizeof(*out));
+    if (!inited_ || !lock_) {
+        out->status = GARNET_UMQ_ERR_NOT_READY;
+        return kIOReturnNotReady;
+    }
+    if (rootPa == 0ull || (rootPa & 0xFFFull) != 0ull) {
+        out->status = GARNET_UMQ_ERR_BAD_ARG;
+        return kIOReturnBadArgument;
+    }
+
+    uint32_t slot = GARNET_UMQ_SLOT_NONE;
+    uint32_t qid = 0u, pageIdx = 0u, dbDw = 0u;
+    uint64_t dbByte = 0ull;
+
+    IOLockLock(lock_);
+    const uint32_t rrc = garnet_umq_reserve(&table_, sessionSlot, sessionToken, &in, &slot);
+    if (rrc != GARNET_UMQ_OK) {
+        IOLockUnlock(lock_);
+        out->status = rrc;
+        return pure_rc_to_kr(rrc);
+    }
+    qid     = table_.slots[slot].queue_id;
+    pageIdx = table_.slots[slot].page_idx;
+    dbDw    = table_.slots[slot].doorbell_dword_offset;
+    dbByte  = table_.slots[slot].doorbell_byte_offset;
+    IOLockUnlock(lock_);
+
+    // Allocate 12 KiB VRAM backing (MQD + process_ctx + gang_ctx) outside manager lock.
+    UmqSlotBacking b {};
+    if (!allocBacking(dev, gmc, b)) {
+        IOLockLock(lock_);
+        if (table_.slots[slot].active && table_.slots[slot].queue_id == qid) {
+            garnet_umq_release_slot(&table_, slot);
+        }
+        IOLockUnlock(lock_);
+        out->status = GARNET_UMQ_ERR_NO_MEMORY;
+        return kIOReturnNoMemory;
+    }
+
+    const uint64_t mqdVa     = b.mqd.gpu_va;
+    const uint64_t procCtxVa = mqdVa + 4096ull;
+    const uint64_t gangCtxVa = mqdVa + 8192ull;
+
+    MESAddQueueInput mesIn {};
+    mesIn.process_id                 = processId ? processId : (sessionSlot + 1u);
+    mesIn.mqd_addr                   = mqdVa;
+    mesIn.wptr_addr                  = in.wptr_gpu_va;
+    mesIn.doorbell_offset            = dbDw;
+    mesIn.queue_type                 = mes_queue_type_for(in.queue_type);
+    mesIn.pipe_id                    = 0u;
+    mesIn.queue_id                   = 0u;
+    mesIn.inprocess_gang_priority    = 0u;
+    mesIn.gang_global_priority_level = 2u; // Normal
+    mesIn.gang_context_addr          = gangCtxVa;
+    mesIn.process_context_addr       = procCtxVa;
+    mesIn.page_table_base_addr       = rootPa;
+    mesIn.flags                      = 0u; // Native UMQ (NOT map_legacy_kq)
+
+    const kern_return_t mkr = callAddQueue(dev, mes, mesIn);
+    if (mkr != kIOReturnSuccess) {
+        freeBacking(gmc, b, /*retain=*/false);
+        IOLockLock(lock_);
+        if (table_.slots[slot].active && table_.slots[slot].queue_id == qid) {
+            garnet_umq_release_slot(&table_, slot);
+        }
+        IOLockUnlock(lock_);
+        out->status = static_cast<uint32_t>(mkr);
+        return mkr;
+    }
+
+    IOLockLock(lock_);
+    if (!table_.slots[slot].active || table_.slots[slot].queue_id != qid || table_.quarantined) {
+        IOLockUnlock(lock_);
+        const bool keepDma = (callRemoveQueue(dev, mes, mesIn.queue_type, dbDw) != kIOReturnSuccess);
+        freeBacking(gmc, b, keepDma);
+        out->status = GARNET_UMQ_ERR_ABORTED;
+        return kUmqKrAborted;
+    }
+    table_.slots[slot].hw_mapped       = true;
+    table_.slots[slot].mqd_gpu_va      = mqdVa;
+    table_.slots[slot].proc_ctx_gpu_va = procCtxVa;
+    table_.slots[slot].gang_ctx_gpu_va = gangCtxVa;
+    backing_[slot]                     = b;
+    IOLockUnlock(lock_);
+
+    out->queue_id                  = qid;
+    out->status                    = GARNET_UMQ_OK;
+    out->doorbell_page_index       = pageIdx;
+    out->doorbell_dword_offset     = dbDw;
+    out->doorbell_bar2_byte_offset = dbByte;
+    out->doorbell_in_page_offset   = 0u;
+    out->map_handle                = RDNA4N_MEM_UMQ_DOORBELL_PAGE;
+    return kIOReturnSuccess;
+}
+
+kern_return_t MesUmqManager::destroyQueue(const DeviceContext &dev,
+                                          GMCContext &gmc,
+                                          MESContext &mes,
+                                          uint64_t sessionToken,
+                                          uint32_t queueId) {
+    if (!inited_ || !lock_) return kIOReturnNotReady;
+    IOLockLock(lock_);
+    const uint32_t slot = garnet_umq_find_by_id(&table_, sessionToken, queueId);
+    if (slot == GARNET_UMQ_SLOT_NONE) {
+        IOLockUnlock(lock_);
+        return kIOReturnNotFound;
+    }
+    const uint32_t qType = mes_queue_type_for(table_.slots[slot].queue_type);
+    const uint32_t dbOff = table_.slots[slot].doorbell_dword_offset;
+    const bool wasMapped = table_.slots[slot].hw_mapped;
+    const bool hung      = table_.quarantined;
+    UmqSlotBacking b     = backing_[slot];
+    backing_[slot]       = UmqSlotBacking{};
+    garnet_umq_release_slot(&table_, slot);
+    IOLockUnlock(lock_);
+
+    bool keepDma = hung;
+    kern_return_t rkr = kIOReturnSuccess;
+    if (wasMapped && !hung) {
+        rkr = callRemoveQueue(dev, mes, qType, dbOff);
+        if (rkr != kIOReturnSuccess) keepDma = true;
+    }
+    freeBacking(gmc, b, keepDma);
+    return rkr;
+}
+
+kern_return_t MesUmqManager::lookupSessionDoorbellPage(uint64_t sessionToken,
+                                                       uint64_t *outBar2ByteOffset,
+                                                       uint64_t *outBytes) const {
+    if (!outBar2ByteOffset || !outBytes) return kIOReturnBadArgument;
+    *outBar2ByteOffset = 0ull;
+    *outBytes          = 0ull;
+    if (!inited_ || !lock_) return kIOReturnNotReady;
+
+    IOLockLock(lock_);
+    if (table_.quarantined) {
+        IOLockUnlock(lock_);
+        return kUmqKrAborted;
+    }
+    const uint32_t slot = garnet_umq_find_by_session(&table_, sessionToken);
+    if (slot == GARNET_UMQ_SLOT_NONE || !table_.slots[slot].hw_mapped) {
+        IOLockUnlock(lock_);
+        return kUmqKrNotPermitted;
+    }
+    const uint64_t byteOff = table_.slots[slot].doorbell_byte_offset;
+    const uint64_t b2Size  = table_.bar2_size;
+    IOLockUnlock(lock_);
+
+    if (!garnet_umq_bar2_subrange_safe(byteOff, GARNET_UMQ_PAGE_BYTES, b2Size)) {
+        return kUmqKrNotPermitted;
+    }
+    *outBar2ByteOffset = byteOff;
+    *outBytes          = GARNET_UMQ_PAGE_BYTES;
+    return kIOReturnSuccess;
+}
+
+void MesUmqManager::releaseSession(const DeviceContext &dev,
+                                   GMCContext &gmc,
+                                   MESContext &mes,
+                                   uint64_t sessionToken,
+                                   bool forceLeak) {
+    if (!inited_ || !lock_ || sessionToken == 0ull) return;
+    IOLockLock(lock_);
+    const uint32_t slot = garnet_umq_find_by_session(&table_, sessionToken);
+    if (slot == GARNET_UMQ_SLOT_NONE) {
+        IOLockUnlock(lock_);
+        return;
+    }
+    const uint32_t qType = mes_queue_type_for(table_.slots[slot].queue_type);
+    const uint32_t dbOff = table_.slots[slot].doorbell_dword_offset;
+    const bool wasMapped = table_.slots[slot].hw_mapped;
+    const bool hung      = table_.quarantined || forceLeak;
+    UmqSlotBacking b     = backing_[slot];
+    backing_[slot]       = UmqSlotBacking{};
+    garnet_umq_release_slot(&table_, slot);
+    IOLockUnlock(lock_);
+
+    bool keepDma = hung;
+    if (wasMapped && !hung) {
+        if (callRemoveQueue(dev, mes, qType, dbOff) != kIOReturnSuccess) {
+            keepDma = true;
+        }
+    }
+    freeBacking(gmc, b, keepDma);
+}
+
+void MesUmqManager::s3Quiesce(const DeviceContext &dev, MESContext &mes) {
+    if (!inited_ || !lock_) return;
+    IOLockLock(lock_);
+    table_.s3_quiesced = true;
+    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_SLOTS; ++i) {
+        if (!table_.slots[i].active || !table_.slots[i].hw_mapped) continue;
+        const uint32_t qType = mes_queue_type_for(table_.slots[i].queue_type);
+        const uint32_t dbOff = table_.slots[i].doorbell_dword_offset;
+        table_.slots[i].hw_mapped = false;
+        IOLockUnlock(lock_);
+        (void)callRemoveQueue(dev, mes, qType, dbOff);
+        IOLockLock(lock_);
+    }
+    IOLockUnlock(lock_);
+}
+
+void MesUmqManager::s3Resume() {
+    if (!inited_ || !lock_) return;
+    IOLockLock(lock_);
+    if (!table_.quarantined) {
+        table_.s3_quiesced = false;
+    }
+    IOLockUnlock(lock_);
+}
+
+void MesUmqManager::quarantineOnHang() {
+    if (!inited_ || !lock_) return;
+    IOLockLock(lock_);
+    table_.quarantined = true;
+    IOLockUnlock(lock_);
+}
+
+} // namespace mes_umq
+} // namespace amdgpu

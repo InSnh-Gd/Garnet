@@ -83,8 +83,8 @@ void test_open_and_selector_policy(Suite &s) {
     s.check(!selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_SCAN_QUERY, false),
             "app blocked from scanout query");
 
-    // ABI 2.0 SDMA, IOSurface shadow, and timeline selectors for WS and apps
-    for (uint32_t sel = RDNA4N_SEL_SDMA_RING_ALLOC; sel <= RDNA4N_SEL_SUBMIT_TIMELINE; ++sel) {
+    // ABI 2.0 SDMA, IOSurface shadow, timeline, and MES UMQ selectors for WS and apps
+    for (uint32_t sel = RDNA4N_SEL_SDMA_RING_ALLOC; sel <= RDNA4N_SEL_UMQ_DESTROY; ++sel) {
         s.check(selector_permitted(kRouteBringup, true, false, sel, false),
                 "admin allowed ABI 2.0 selector on bringup route");
         s.check(selector_permitted(kRouteBringup, false, false, sel, false),
@@ -92,6 +92,9 @@ void test_open_and_selector_policy(Suite &s) {
         s.check(selector_permitted(kRouteAccelerator, false, true, sel, false),
                 "app allowed ABI 2.0 selector on accelerator route");
     }
+    s.check(!selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_UMQ_CREATE, true) &&
+            !selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_UMQ_DESTROY, true),
+            "video helper blocked from MES UMQ creation/destruction");
     s.check(selector_permitted(kRouteBringup, false, false, RDNA4N_SEL_READREGS, false),
             "WS allowed ReadRegs on bringup route");
     s.check(!selector_permitted(kRouteBringup, false, false, RDNA4N_SEL_DAL_STEP, false),
@@ -339,10 +342,19 @@ void test_selector_wire_contract_0_to_54(Suite &s) {
                                    sizeof(rdna4n_cs_timeline_in), sizeof(rdna4n_cs_timeline_out), true, true),
             "sel 54 SUBMIT_TIMELINE exact (0,0,min..max,32)");
 
-    // Bounds rejection >= 55
+    // 55..56: MES 12.1 User-Mode Queue (UMQ) exclusive BAR2 doorbell selectors (ABI 2.0)
+    s.check(selector_wire_args_ok(RDNA4N_SEL_UMQ_CREATE, 0u, 0u,
+                                  sizeof(rdna4n_umq_create_in), sizeof(rdna4n_umq_create_out), true, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_UMQ_CREATE, 0u, 0u, 16u, sizeof(rdna4n_umq_create_out), true, true),
+            "sel 55 UMQ_CREATE exact (0,0,56,40)");
+    s.check(selector_wire_args_ok(RDNA4N_SEL_UMQ_DESTROY, 1u, 0u, 0u, 0u, false, false) &&
+            !selector_wire_args_ok(RDNA4N_SEL_UMQ_DESTROY, 0u, 0u, 0u, 0u, false, false),
+            "sel 56 UMQ_DESTROY exact (1,0,0,0)");
+
+    // Bounds rejection >= 57
     s.check(!selector_wire_args_ok(RDNA4N_SEL_COUNT_2_0, 0u, 0u, 0u, 0u, false, false) &&
             !selector_wire_args_ok(0xFFFFFFFFu, 0u, 0u, 0u, 0u, false, false),
-            "selectors >= 55 rejected");
+            "selectors >= 57 rejected");
 }
 
 void test_kernel_abi_source_pins(Suite &s, const std::string &root) {

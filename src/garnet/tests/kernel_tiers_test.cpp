@@ -11,7 +11,9 @@
 
 #include "GarnetNativeABI.h"
 #include "amd/cp_pm4_gfx12.h"
+#include "amd/garnet_vcn_queue_pure.h"
 #include "amd/iosurface_shadow.hpp"
+#include "amd/mes_umq.hpp"
 #include "amd/session_seqno_page_pure.h"
 #include "amd/timeline_syncobj.hpp"
 #include "amd/vram_pressure_pure.h"
@@ -28,6 +30,7 @@
 using namespace amdgpu;
 using namespace amdgpu::timeline;
 using namespace amdgpu::iosurf_shadow;
+using namespace amdgpu::mes_umq;
 
 int gDalShimLockCount = 0;
 int gDalShimLockAllocFail = 0;
@@ -71,6 +74,17 @@ kern_return_t gmc_bind_existing(DeviceContext &dev, GMCContext &gmc, uint64_t bu
     }
     if (outGpuVa) *outGpuVa = busAddr;
     return kIOReturnSuccess;
+}
+
+kern_return_t gmc_hdp_flush(const DeviceContext &) { return kIOReturnSuccess; }
+
+kern_return_t mes_add_hw_queue(const DeviceContext &, MESContext &, const MESAddQueueInput &) {
+    return kIOReturnUnsupported;
+}
+
+kern_return_t mes_remove_hw_queue_flags(const DeviceContext &, MESContext &,
+                                        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {
+    return kIOReturnUnsupported;
 }
 } // namespace amdgpu
 
@@ -711,12 +725,363 @@ static void test_vram_pressure_watermarks_all_skus() {
     check(sbHold.level == RDNA4N_VRAM_PRESSURE_CRITICAL, "Small-BAR visible aperture hysteresis holds Critical at 40 MiB");
 }
 
+// ---- 5. Audit Regression Tests: Retiring WB Slot Non-Reuse & Async Non-Reentrancy
+static void test_timeline_retiring_wb_slot_and_async_non_reentrancy() {
+    TimelineTestHarness h;
+    h.setup();
+
+    constexpr uint64_t kSessA = 0x5101ull;
+    constexpr uint64_t kSessB = 0x5102ull;
+
+    // 1. Session A creates timeline (WB slot 0) and submits a job with GPU RELEASE_MEM -> value 77.
+    rdna4n_timeline_create_out tlA{};
+    check(h.mgr.create(kSessA, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &tlA) == kIOReturnSuccess,
+          "session A creates timeline for retiring-slot test");
+    const uint64_t wbAddrA = h.mgr.wbGpuAddrOfSlot(0u);
+    auto bufA = h.buildSubmitPayload(1u, {}, { rdna4n_timeline_dep{ tlA.handle, 0u, 77ull } });
+    rdna4n_cs_timeline_out outA{};
+    check(h.mgr.submitTimeline(kSessA, bufA.data(), static_cast<uint32_t>(bufA.size()), &outA) == kIOReturnSuccess &&
+          h.jobs.size() == 1u && h.jobs[0].sigs[0].wb_gpu_addr == wbAddrA,
+          "session A dispatches in-flight GPU signal targeting WB slot 0");
+
+    // 2. Session A destroys handle (or closes) BEFORE GPU RELEASE_MEM lands -> slot 0 MUST stay retiring!
+    check(h.mgr.destroy(kSessA, tlA.handle) == kIOReturnSuccess,
+          "session A destroys timeline while GPU RELEASE_MEM is still in flight");
+
+    // 3. Session B immediately creates a new timeline -> MUST NOT receive slot 0!
+    rdna4n_timeline_create_out tlB{};
+    check(h.mgr.create(kSessB, 502u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &tlB) == kIOReturnSuccess,
+          "session B creates timeline while slot 0 is retiring");
+    // Submit a signal on Session B's timeline to inspect its WB GPU address.
+    auto bufB = h.buildSubmitPayload(2u, {}, { rdna4n_timeline_dep{ tlB.handle, 0u, 1ull } });
+    rdna4n_cs_timeline_out outB{};
+    check(h.mgr.submitTimeline(kSessB, bufB.data(), static_cast<uint32_t>(bufB.size()), &outB) == kIOReturnSuccess &&
+          h.jobs.size() == 2u && h.jobs[1].sigs[0].wb_gpu_addr != wbAddrA,
+          "session B gets a distinct WB slot (zero cross-session WB corruption while slot 0 retires)");
+
+    // 4. Late GPU RELEASE_MEM lands on slot 0 (value 77) -> Session B's timeline MUST stay at 0!
+    *h.mgr.wbCpuPtrOfSlot(0u) = 77ull;
+    h.mgr.onProgress();
+    uint64_t qvB = 999ull, qfB = 0ull;
+    check(h.mgr.query(kSessB, tlB.handle, &qvB, &qfB) == kIOReturnSuccess && qvB == 0ull,
+          "late GPU write to retired slot 0 cannot corrupt Session B's timeline value");
+
+    // 5. Slot 0 is now reaped and safely reusable for a subsequent timeline.
+    rdna4n_timeline_create_out tlC{};
+    check(h.mgr.create(kSessB, 502u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &tlC) == kIOReturnSuccess,
+          "reaped slot 0 is cleanly recycled after GPU completion");
+    auto bufC = h.buildSubmitPayload(3u, {}, { rdna4n_timeline_dep{ tlC.handle, 0u, 5ull } });
+    rdna4n_cs_timeline_out outC{};
+    check(h.mgr.submitTimeline(kSessB, bufC.data(), static_cast<uint32_t>(bufC.size()), &outC) == kIOReturnSuccess &&
+          h.jobs.size() == 3u && h.jobs[2].sigs[0].wb_gpu_addr == wbAddrA,
+          "recycled slot 0 is re-allocated only after GPU WB reached pending_gpu_value");
+
+    // 6. Async progress notification NEVER synchronously re-enters dispatchFn_ (eliminates ring-lock self-deadlock).
+    rdna4n_timeline_create_out tlWait{}, tlSig{};
+    check(h.mgr.create(kSessA, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &tlWait) == kIOReturnSuccess &&
+          h.mgr.create(kSessA, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &tlSig) == kIOReturnSuccess,
+          "create timelines for async non-reentrancy check");
+    auto bufDef = h.buildSubmitPayload(
+        4u,
+        { rdna4n_timeline_dep{ tlWait.handle, 0u, 10ull } },
+        { rdna4n_timeline_dep{ tlSig.handle, 0u, 1ull } });
+    rdna4n_cs_timeline_out outDef{};
+    check(h.mgr.submitTimeline(kSessA, bufDef.data(), static_cast<uint32_t>(bufDef.size()), &outDef) == kIOReturnSuccess &&
+          (outDef.flags & RDNA4N_CS_TL_OUT_DEFERRED) != 0u,
+          "deferred job queued waiting on tlWait=10");
+    const size_t jobsBefore = h.jobs.size();
+    // Simulate GPU writing 10 into tlWait's WB slot (slot 2), then firing notifyProgressAsync() as n1c_irq_notify does.
+    *h.mgr.wbCpuPtrOfSlot(2u) = 10ull;
+    h.mgr.notifyProgressAsync();
+    check(h.jobs.size() == jobsBefore,
+          "notifyProgressAsync() never synchronously invokes dispatchFn_ under caller lock");
+    h.mgr.onProgress();
+    check(h.jobs.size() == jobsBefore + 1u,
+          "async progress worker subsequently promotes deferred job cleanly");
+
+    h.teardown();
+}
+
+// ---- 6. MES 12.1 UMQ Exclusive Per-Session BAR2 Doorbell Pages (Page >= 1) --
+struct FakeUmqRemoveCall {
+    uint32_t queueType;
+    uint32_t pipeId;
+    uint32_t queueId;
+    uint32_t doorbellOffset;
+    uint32_t flags;
+};
+
+struct FakeUmqHw {
+    uint32_t addCalls    { 0u };
+    uint32_t removeCalls { 0u };
+    std::vector<MESAddQueueInput>  adds;
+    std::vector<FakeUmqRemoveCall> removes;
+
+    static kern_return_t addQueue(void *ctx, const MESAddQueueInput &in) {
+        auto *self = static_cast<FakeUmqHw *>(ctx);
+        self->addCalls++;
+        self->adds.push_back(in);
+        return kIOReturnSuccess;
+    }
+    static kern_return_t removeQueue(void *ctx, uint32_t queueType, uint32_t pipeId,
+                                     uint32_t queueId, uint32_t doorbellOffset,
+                                     uint32_t flags) {
+        auto *self = static_cast<FakeUmqHw *>(ctx);
+        self->removeCalls++;
+        self->removes.push_back(FakeUmqRemoveCall{ queueType, pipeId, queueId, doorbellOffset, flags });
+        return kIOReturnSuccess;
+    }
+};
+
+static void test_mes_umq_exclusive_doorbell_pages() {
+    // 1. Pure security guards: BAR2 Page 0 MUST ALWAYS be rejected!
+    check(!garnet_umq_bar2_subrange_safe(0ull, 4096ull, 2ull << 20),
+          "UMQ BAR2 Page 0 (0x0000..0x0FFF) strictly forbidden");
+    check(!garnet_umq_bar2_subrange_safe(0x0FFCu, 4096ull, 2ull << 20),
+          "UMQ BAR2 sub-page overlap with Page 0 strictly forbidden");
+    check(!garnet_umq_bar2_subrange_safe(0x1000ull, 8192ull, 2ull << 20),
+          "UMQ BAR2 multi-page mapping (> 4 KiB) strictly forbidden");
+    check(garnet_umq_bar2_subrange_safe(0x1000ull, 4096ull, 2ull << 20),
+          "UMQ BAR2 Page 1 (0x1000, 4 KiB) accepted");
+    check(!garnet_umq_bar2_subrange_safe(0x1000ull, 4096ull, 0x1000ull),
+          "UMQ BAR2 beyond bar2Size strictly rejected");
+    check(garnet_mem_map_classify(RDNA4N_MEM_UMQ_DOORBELL_PAGE, RDNA4N_MAX_BOS) == GARNET_MEM_ACTION_MAP_UMQ_DB,
+          "memory type RDNA4N_MEM_UMQ_DOORBELL_PAGE routes to UMQ doorbell handler");
+    check(garnet_mem_map_classify(RDNA4N_MEM_BAR2_DOORBELL_DENY, RDNA4N_MAX_BOS) == GARNET_MEM_ACTION_REFUSE_BAR2,
+          "legacy BAR2 Page 0 deny selector remains fail-closed");
+
+    // 2. Full MesUmqManager lifecycle with mock MES 12.1 ops and real VRAMAllocator.
+    std::vector<uint8_t> fakeBar0(16u << 20, 0u);
+    DeviceContext dev{};
+    dev.bar0 = fakeBar0.data();
+    dev.bar0Size = fakeBar0.size();
+    dev.vramLimit = fakeBar0.size();
+    dev.bar2Size = 2ull << 20;
+
+    GMCContext gmc{};
+    gmc.vram_start = 0x8000000000ull;
+    gmc.vram_alloc.init(gmc.vram_start + 0x100000ull, 8ull << 20);
+    const uint64_t initialFreeVram = gmc.vram_alloc.bytes_free();
+    MESContext mes{};
+
+    FakeUmqHw hw{};
+    MesUmqHwOps ops{};
+    ops.ctx         = &hw;
+    ops.addQueue    = &FakeUmqHw::addQueue;
+    ops.removeQueue = &FakeUmqHw::removeQueue;
+
+    MesUmqManager mgr;
+    mgr.setHwOps(ops);
+    check(mgr.init(dev, mes) == kIOReturnSuccess && mgr.isReady(),
+          "MesUmqManager initializes cleanly with 2 MiB BAR2");
+
+    // Session without an active UMQ cannot map BAR2 doorbell page!
+    uint64_t dbOff = 0ull, dbLen = 0ull;
+    check(mgr.lookupSessionDoorbellPage(0x9001ull, &dbOff, &dbLen) != kIOReturnSuccess,
+          "session without active UMQ denied BAR2 doorbell mapping");
+
+    // Session 0 (slot 0) creates a GFX UMQ -> gets exclusive Page 1 (0x1000, dword 0x400).
+    rdna4n_umq_create_in in0{};
+    in0.abi              = GARNET_NATIVE_ABI_VERSION;
+    in0.queue_type       = RDNA4N_UMQ_TYPE_GFX;
+    in0.ring_size_bytes  = 65536u;
+    in0.ring_gpu_va      = 0x20000000ull;
+    in0.rptr_gpu_va      = 0x20020000ull;
+    in0.wptr_gpu_va      = 0x20020100ull;
+    in0.eop_gpu_va       = 0x20040000ull;
+    rdna4n_umq_create_out out0{};
+    // Stale ABI version rejected fail-closed.
+    {
+        rdna4n_umq_create_in staleIn = in0;
+        staleIn.abi = GARNET_NATIVE_ABI_VERSION - 1u;
+        check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, staleIn, &out0) == kIOReturnUnsupported,
+              "UMQ rejects stale ABI version fail-closed");
+    }
+    check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, in0, &out0) == kIOReturnSuccess,
+          "session 0 creates GFX MES UMQ");
+    check(out0.queue_id != 0u &&
+          out0.doorbell_page_index == 1u &&
+          out0.doorbell_bar2_byte_offset == 0x1000ull &&
+          out0.doorbell_dword_offset == 0x400u &&
+          out0.map_handle == RDNA4N_MEM_UMQ_DOORBELL_PAGE,
+          "session 0 receives exclusive BAR2 Page 1 (0x1000, dword 0x400)");
+    check(hw.addCalls == 1u &&
+          hw.adds[0].queue_type == kMESQueueType_GFX &&
+          hw.adds[0].doorbell_offset == 0x400u &&
+          hw.adds[0].page_table_base_addr == 0x111100000ull &&
+          hw.adds[0].flags == 0u,
+          "MES_ADD_QUEUE invoked with exact Page 1 doorbell offset, root PA, and flags=0");
+    check(mgr.lookupSessionDoorbellPage(0x9001ull, &dbOff, &dbLen) == kIOReturnSuccess &&
+          dbOff == 0x1000ull && dbLen == 4096ull,
+          "session 0 BAR2 lookup returns strictly [0x1000, +4096)");
+
+    // Session 1 (slot 1) creates a Compute UMQ -> gets exclusive Page 2 (0x2000, dword 0x800), zero overlap!
+    rdna4n_umq_create_in in1 = in0;
+    in1.queue_type = RDNA4N_UMQ_TYPE_COMPUTE;
+    rdna4n_umq_create_out out1{};
+    check(mgr.createQueue(dev, gmc, mes, 1u, 0x9002ull, 1002u, 0x222200000ull, in1, &out1) == kIOReturnSuccess,
+          "session 1 creates Compute MES UMQ");
+    check(out1.doorbell_page_index == 2u &&
+          out1.doorbell_bar2_byte_offset == 0x2000ull &&
+          out1.doorbell_dword_offset == 0x800u &&
+          out1.doorbell_bar2_byte_offset != out0.doorbell_bar2_byte_offset,
+          "session 1 receives non-overlapping exclusive BAR2 Page 2 (0x2000, dword 0x800)");
+    check(hw.addCalls == 2u &&
+          hw.adds[1].queue_type == kMESQueueType_COMPUTE &&
+          hw.adds[1].doorbell_offset == 0x800u,
+          "MES_ADD_QUEUE invoked for Compute queue on Page 2");
+
+    // Cross-session destroy MUST fail!
+    check(mgr.destroyQueue(dev, gmc, mes, 0x9002ull, out0.queue_id) == kIOReturnNotFound,
+          "session 1 cannot destroy session 0's UMQ");
+
+    // Bad ring size / kernel-half VA rejected fail-closed.
+    rdna4n_umq_create_in badIn = in0;
+    badIn.ring_size_bytes = 12345u;
+    rdna4n_umq_create_out badOut{};
+    check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, badIn, &badOut) == kIOReturnBadArgument,
+          "UMQ rejects non-power-of-two ring size");
+    badIn = in0;
+    badIn.ring_gpu_va = 0xFFFF800000000000ull;
+    check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, badIn, &badOut) == kIOReturnBadArgument,
+          "UMQ rejects non-canonical kernel-half ring VA");
+
+    // clientClose() teardown for session 0 invokes MES_REMOVE_QUEUE, frees MQD VRAM, and revokes BAR2 lookup!
+    mgr.releaseSession(dev, gmc, mes, 0x9001ull);
+    check(hw.removeCalls == 1u &&
+          hw.removes[0].doorbellOffset == 0x400u &&
+          hw.removes[0].flags == 0u,
+          "releaseSession invokes MES_REMOVE_QUEUE (flags=0)");
+    check(mgr.lookupSessionDoorbellPage(0x9001ull, &dbOff, &dbLen) != kIOReturnSuccess,
+          "session 0 BAR2 mapping revoked after releaseSession");
+    check(mgr.lookupSessionDoorbellPage(0x9002ull, &dbOff, &dbLen) == kIOReturnSuccess &&
+          dbOff == 0x2000ull,
+          "session 1 remains completely unaffected by session 0 teardown");
+
+    mgr.shutdown(dev, gmc, mes);
+    check(hw.removeCalls == 2u && gmc.vram_alloc.bytes_free() == initialFreeVram,
+          "MesUmqManager shutdown tears down remaining UMQs with zero VRAM leak");
+    gmc.vram_alloc.destroy();
+}
+
+// ---- 7. Multi-Concurrent VCN 5.0 Unified Ring Queue, Bounds & Quarantine ----
+static void test_vcn5_multi_concurrent_queue_and_quarantine() {
+    // 1. Strict IB and RB_CMD / MSG_BUF bounds checks.
+    check(garnet_vcn_validate_user_ib(0x100000ull, 64u), "valid canonical 4B-aligned VCN IB accepted");
+    check(!garnet_vcn_validate_user_ib(0ull, 64u), "NULL VCN IB VA rejected");
+    check(!garnet_vcn_validate_user_ib(0x100002ull, 64u), "misaligned VCN IB VA rejected");
+    check(!garnet_vcn_validate_user_ib(0x100000ull, 2u), "undersized VCN IB (<4 dw) rejected");
+    check(!garnet_vcn_validate_user_ib(0x100000ull, GARNET_VCN_MAX_IB_DWORDS + 1u), "oversized VCN IB rejected");
+    check(!garnet_vcn_validate_user_ib(0xFFFF800000000000ull, 64u), "kernel-half VCN IB VA rejected");
+
+    uint32_t validRbCmd[8] = { 16u, 0x00000001u, 0u, 0u, 16u, 0x00000002u, 0u, 0u };
+    check(garnet_vcn_validate_rb_cmd_buf(validRbCmd, 8u), "well-formed RB_CMD/MSG_BUF framing accepted");
+    uint32_t badLenRbCmd[8] = { 40u, 0x00000001u, 0u, 0u, 16u, 0x00000002u, 0u, 0u };
+    check(!garnet_vcn_validate_rb_cmd_buf(badLenRbCmd, 8u), "out-of-bounds RB_CMD packet length rejected");
+    uint32_t badAlignRbCmd[8] = { 10u, 0x00000001u, 0u, 0u, 16u, 0x00000002u, 0u, 0u };
+    check(!garnet_vcn_validate_rb_cmd_buf(badAlignRbCmd, 8u), "unaligned RB_CMD packet size rejected");
+    uint32_t badTypeRbCmd[8] = { 16u, 0xFFFFFFFFu, 0u, 0u, 16u, 0x00000002u, 0u, 0u };
+    check(!garnet_vcn_validate_rb_cmd_buf(badTypeRbCmd, 8u), "invalid sentinel RB_CMD packet type rejected");
+
+    // 2. Multi-concurrent 32-slot queue across 2 VCN instances & 2 sessions (16 per-owner limit).
+    GarnetVcnJobQueue q{};
+    garnet_vcn_queue_init(&q);
+    constexpr uintptr_t kOwnerA = 0xAA01u;
+    constexpr uintptr_t kOwnerB = 0xBB02u;
+    constexpr uintptr_t kOwnerC = 0xCC03u;
+
+    uint64_t faultA = 0ull, faultB = 0ull;
+    uint64_t hwSeq[2] = { 0ull, 0ull };
+    std::vector<uint64_t> seqsA, seqsB;
+
+    // Enqueue 16 jobs for Owner A and 16 jobs for Owner B (32 total = full global cap), load-balanced across VCN0/VCN1.
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        const uint32_t instA = garnet_vcn_queue_pick_instance(&q, 3u);
+        GarnetVcnJobSlot jA{};
+        jA.instance_idx    = instA;
+        jA.vmid            = 8u;
+        jA.hw_seq          = ++hwSeq[instA];
+        jA.owner           = kOwnerA;
+        jA.deadline_uptime = 1000ull + i * 10ull;
+        jA.fault_ptr       = &faultA;
+        uint64_t uSeqA = 0ull;
+        check(garnet_vcn_queue_enqueue(&q, &jA, &uSeqA), "owner A enqueues concurrent VCN job");
+        seqsA.push_back(uSeqA);
+
+        const uint32_t instB = garnet_vcn_queue_pick_instance(&q, 3u);
+        GarnetVcnJobSlot jB{};
+        jB.instance_idx    = instB;
+        jB.vmid            = 9u;
+        jB.hw_seq          = ++hwSeq[instB];
+        jB.owner           = kOwnerB;
+        jB.deadline_uptime = 5000ull + i * 10ull;
+        jB.fault_ptr       = &faultB;
+        uint64_t uSeqB = 0ull;
+        check(garnet_vcn_queue_enqueue(&q, &jB, &uSeqB), "owner B enqueues concurrent VCN job");
+        seqsB.push_back(uSeqB);
+    }
+    check(q.active_count == 32u && q.inst_inflight[0] == 16u && q.inst_inflight[1] == 16u,
+          "32 concurrent VCN jobs balanced evenly 16/16 across VCN0 and VCN1");
+    check(!garnet_vcn_queue_can_submit(&q, kOwnerA) && !garnet_vcn_queue_can_submit(&q, kOwnerC),
+          "global 32-slot cap backpressures cleanly");
+
+    // 3. OOO completion across VCN0/VCN1: retire VCN1 completely while VCN0 is still running!
+    GarnetVcnJobSlot retBuf[32]{};
+    const uint32_t retVcn1 = garnet_vcn_queue_retire_instance(&q, 1u, hwSeq[1], retBuf, 32u);
+    check(retVcn1 == 16u && q.inst_inflight[1] == 0u && q.inst_inflight[0] == 16u,
+          "VCN1 retires all 16 jobs while VCN0 keeps 16 in flight");
+    // Every VCN1 job (all Owner B jobs landed on VCN1 due to alternating pick) reports seq_done == true,
+    // while Owner A's VCN0 jobs stay pending and contiguous user_retired does NOT skip seq 1!
+    check(garnet_vcn_queue_seq_done(&q, seqsB[0]) && !garnet_vcn_queue_seq_done(&q, seqsA[0]) &&
+          q.user_retired == 0ull,
+          "OOO VCN1 completion marks VCN1 seqs done without falsely advancing contiguous user_retired past VCN0");
+
+    // 4. Owner B submits 1 new job onto VCN1, then Owner A times out on VCN0 ->
+    //    quarantines ONLY Owner A, drains VCN0, leaves Owner B on VCN1 completely untouched,
+    //    and allows healthy Owner C to submit immediately!
+    GarnetVcnJobSlot jB2{};
+    jB2.instance_idx    = 1u;
+    jB2.vmid            = 9u;
+    jB2.hw_seq          = ++hwSeq[1];
+    jB2.owner           = kOwnerB;
+    jB2.deadline_uptime = 9000ull;
+    jB2.fault_ptr       = &faultB;
+    uint64_t seqB2 = 0ull;
+    check(garnet_vcn_queue_enqueue(&q, &jB2, &seqB2), "owner B enqueues healthy job on VCN1");
+
+    const uint32_t expSlot = garnet_vcn_queue_find_expired(&q, 1500ull);
+    check(expSlot != GARNET_VCN_SLOT_NONE && q.slots[expSlot].owner == kOwnerA && q.slots[expSlot].instance_idx == 0u,
+          "find_expired identifies oldest timed-out job on VCN0 (owner A)");
+
+    GarnetVcnJobSlot drained[32]{};
+    const uint32_t drainedN = garnet_vcn_queue_drain_instance_on_reset(&q, 0u, kOwnerA, drained, 32u);
+    check(drainedN == 16u && q.inst_inflight[0] == 0u && q.inst_inflight[1] == 1u,
+          "resetting VCN0 drains all 16 VCN0 jobs while preserving healthy Owner B job on VCN1");
+    check(garnet_vcn_queue_is_owner_quarantined(&q, kOwnerA) &&
+          !garnet_vcn_queue_is_owner_quarantined(&q, kOwnerB) &&
+          !garnet_vcn_queue_is_owner_quarantined(&q, kOwnerC),
+          "only offending Owner A is quarantined; healthy Owners B and C remain unquarantined");
+    check(!garnet_vcn_queue_can_submit(&q, kOwnerA) && garnet_vcn_queue_can_submit(&q, kOwnerC),
+          "quarantined Owner A blocked while healthy Owner C can submit immediately");
+
+    // Retire Owner B's VCN1 job cleanly -> queue reaches 0 active and user_retired == user_emitted.
+    const uint32_t retB2 = garnet_vcn_queue_retire_instance(&q, 1u, hwSeq[1], retBuf, 32u);
+    check(retB2 == 1u && q.active_count == 0u && q.user_retired == q.user_emitted,
+          "healthy Owner B VCN1 job completes cleanly after sibling VCN0 timeout reset");
+    garnet_vcn_queue_clear_owner_quarantine(&q, kOwnerA);
+    check(!garnet_vcn_queue_is_owner_quarantined(&q, kOwnerA),
+          "owner quarantine clears cleanly on session release");
+}
+
 int main() {
     test_ro_seqno_page_and_bar2_refusal();
     test_timeline_monotonic_export_hol_dos_and_pm4();
     test_mach_coalescing_and_concurrent_client_close_drain();
     test_iosurface_shadow_timeline_fence_e2e();
     test_vram_pressure_watermarks_all_skus();
+    test_timeline_retiring_wb_slot_and_async_non_reentrancy();
+    test_mes_umq_exclusive_doorbell_pages();
+    test_vcn5_multi_concurrent_queue_and_quarantine();
 
     std::printf("kernel_tiers_test: %d/%d checks passed\n", gChecks - gFailures, gChecks);
     return gFailures ? 1 : 0;

@@ -55,6 +55,7 @@ void hang_announce(const char *why) {
         }
         gIosurfaceShadow.quarantineOnHang();
         gTimelineMgr.quarantineOnHang();
+        gMesUmq.quarantineOnHang();
         garnet_accel_link::hung_latched();
         rdna4disp_on_hung_latched();
         n1c_irq_notify();

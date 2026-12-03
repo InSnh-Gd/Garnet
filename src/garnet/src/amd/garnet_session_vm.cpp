@@ -105,6 +105,7 @@ uint32_t          gG1Latch           { rdna4latch::kLatchUnset };
 sdma_user::SdmaUserRingManager        gSdmaUserRings   {};
 iosurf_shadow::IosurfaceShadowManager gIosurfaceShadow {};
 timeline::TimelineSyncobjManager      gTimelineMgr     {};
+mes_umq::MesUmqManager                gMesUmq          {};
 rdna4n_session_seqno_page            *gSeqnoPages[kMaxSessions] {};
 uint32_t                              gVramPressureLevel { RDNA4N_VRAM_PRESSURE_NORMAL };
 
@@ -912,12 +913,13 @@ void n1c_close(const N1cRef &ref, const char *how) {
     bool mustLeak = n1c_hung() || (idleRc != kIOReturnSuccess);
     const uint64_t sessTok = (static_cast<uint64_t>(slot) << 32) | static_cast<uint64_t>(sessId);
 
-    // 1b. Quiesce and release any SDMA user rings owned by this session BEFORE parking VMID
-    //     or freeing page tables, BOs, and GART fence slots.
+    // 1b. Quiesce and release any SDMA user rings and MES UMQ queues owned by this session
+    //     BEFORE parking VMID or freeing page tables, BOs, and GART fence slots.
     if (gCtx && gCtx->dev && sessId != 0u) {
         if (!gSdmaUserRings.releaseSession(*gCtx->dev, gCtx->gmc, sessTok)) {
             mustLeak = true;
         }
+        gMesUmq.releaseSession(*gCtx->dev, gCtx->gmc, gCtx->mes, sessTok, mustLeak);
     }
     if (s->sdmaDirectSlotMask != 0u) {
         if (!wasWs && s->sdmaDirectVmid != 0u) {
@@ -1221,7 +1223,9 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     if (native_s1b_latched()) infoFlags |= RDNA4N_INFO_NATIVE_BOOT;
     if (n1c_dcc_on()) infoFlags |= RDNA4N_CAP_GFX12_DCC;
     if (n1c_async_compute_on()) infoFlags |= RDNA4N_CAP_ASYNC_COMPUTE;
-    if (vcn5::submit_mask(*gCtx) != 0u) infoFlags |= RDNA4N_CAP_VCN_UNIFIED;
+    if (vcn5::submit_mask(*gCtx) != 0u) {
+        infoFlags |= RDNA4N_CAP_VCN_UNIFIED | RDNA4N_CAP_VCN5_MULTI_SUBMIT;
+    }
     if (garnet_accel_link::ready() && !n1c_hung()) infoFlags |= RDNA4N_INFO_READY;
     if (rdna4disp_is_armed()) infoFlags |= RDNA4N_INFO_DISPLAY_ACTIVE;
     if (vcn5::vt_enabled()) infoFlags |= RDNA4N_INFO_VT_ENABLED;
@@ -1232,6 +1236,7 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     }
     if (s->seqnoMd != nullptr) infoFlags |= RDNA4N_CAP_SEQNO_RO_PAGE;
     if (gTimelineMgr.isReady()) infoFlags |= RDNA4N_CAP_TIMELINE_SYNCOBJ;
+    if (gMesUmq.isReady()) infoFlags |= RDNA4N_CAP_MES_UMQ;
     infoFlags |= RDNA4N_CAP_VRAM_PRESSURE;
     o->flags = infoFlags;
 
@@ -1306,7 +1311,7 @@ IOReturn n1c_query_video(const N1cRef &ref, rdna4n_video_info *out) {
     out->vcn_num_instances      = numInst;
     out->vcn_codec_disable_mask = codecDis;
     out->vcn_flags              = ((probeSt & vcn5::kProbeDpg) != 0u ? RDNA4N_VIDEO_DPG : 0u) |
-                                  (mask != 0u ? (RDNA4N_VIDEO_DECODE | RDNA4N_VIDEO_ENCODE) : 0u);
+                                  (mask != 0u ? (RDNA4N_VIDEO_DECODE | RDNA4N_VIDEO_ENCODE | RDNA4N_VIDEO_MULTI_SUBMIT) : 0u);
     IOLockUnlock(s->lock);
     return mask != 0u ? kIOReturnSuccess : kIOReturnUnsupported;
 }
@@ -1843,6 +1848,7 @@ void n1c_pm_quarantine() {
     }
     gIosurfaceShadow.quarantineOnHang();
     gTimelineMgr.quarantineOnHang();
+    gMesUmq.quarantineOnHang();
 }
 
 IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
@@ -1935,10 +1941,6 @@ IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
 
 // ---- User-space SDMA transfer ring & Tier 2 IOSurface shadow engines -------
 namespace {
-
-inline uint64_t make_session_token(const N1cRef &ref) {
-    return (static_cast<uint64_t>(ref.slot) << 32) | static_cast<uint64_t>(ref.id);
-}
 
 IOReturn sdma_resolve_fence_locked(Session *s, uint32_t handle, uint32_t offset, uint64_t *outAddr) {
     if (!s || !outAddr || handle == 0u || handle >= RDNA4N_MAX_BOS || !s->boUsed[handle]) {
@@ -2102,18 +2104,29 @@ void n1c_timeline_init(BringupContext &ctx) {
     (void)gTimelineMgr.init(*ctx.dev, ctx.gmc,
                             &n1c_dispatch_timeline_hw_job, nullptr,
                             &sdma_flush_vmid0_cb, nullptr);
+    mes_umq::MesUmqVramHooks umqVram {};
+    umqVram.lock   = &vram_pool_lock_cb;
+    umqVram.unlock = &vram_pool_unlock_cb;
+    umqVram.ctx    = &ctx;
+    gMesUmq.setVramHooks(umqVram);
+    (void)gMesUmq.init(*ctx.dev, ctx.mes);
 }
 
 void n1c_timeline_shutdown(BringupContext &ctx) {
     if (!ctx.dev) return;
+    gMesUmq.shutdown(*ctx.dev, ctx.gmc, ctx.mes);
     gTimelineMgr.shutdown(*ctx.dev, ctx.gmc);
 }
 
 void n1c_timeline_s3_quiesce() {
+    if (gCtx && gCtx->dev) {
+        gMesUmq.s3Quiesce(*gCtx->dev, gCtx->mes);
+    }
     gTimelineMgr.s3Quiesce();
 }
 
 void n1c_timeline_s3_resume() {
+    gMesUmq.s3Resume();
     gTimelineMgr.s3Resume();
 }
 
@@ -2600,6 +2613,39 @@ IOReturn n1c_submit_timeline(const N1cRef &ref, const void *inBuf, uint32_t inBy
     IOLockUnlock(s->lock);
     if (gateRc != kIOReturnSuccess) return gateRc;
     return gTimelineMgr.submitTimeline(tok, inBuf, inBytes, out);
+}
+
+IOReturn n1c_umq_create(const N1cRef &ref, const rdna4n_umq_create_in *in,
+                        rdna4n_umq_create_out *out) {
+    if (!in || !out) return kIOReturnBadArgument;
+    ScopedPmAccess pm;
+    if (!pm.entered) return pm.status;
+
+    Session *s = session_acquire(ref);
+    if (!s) return kIOReturnNotOpen;
+    const IOReturn gateRc = gpu_gate(s);
+    const uint64_t tok    = make_session_token(ref);
+    const uint64_t rootPa = s->rootPa;
+    const uint32_t pid    = (s->ownerPid > 0) ? static_cast<uint32_t>(s->ownerPid) : ref.id;
+    IOLockUnlock(s->lock);
+
+    if (gateRc != kIOReturnSuccess) return gateRc;
+    if (!gCtx || !gCtx->dev) return kIOReturnNotReady;
+    return gMesUmq.createQueue(*gCtx->dev, gCtx->gmc, gCtx->mes,
+                               ref.slot, tok, pid, rootPa, *in, out);
+}
+
+IOReturn n1c_umq_destroy(const N1cRef &ref, uint32_t queueId) {
+    ScopedPmAccess pm;
+    if (!pm.entered) return pm.status;
+
+    Session *s = session_acquire(ref);
+    if (!s) return kIOReturnNotOpen;
+    const uint64_t tok = make_session_token(ref);
+    IOLockUnlock(s->lock);
+
+    if (!gCtx || !gCtx->dev) return kIOReturnNotReady;
+    return gMesUmq.destroyQueue(*gCtx->dev, gCtx->gmc, gCtx->mes, tok, queueId);
 }
 
 } // namespace amdgpu
