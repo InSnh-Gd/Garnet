@@ -125,14 +125,23 @@ static void test_cb_scoped_managed_filter_and_gfx12_dst_stage(void) {
     assert((rstage & VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT) == 0u);
     assert((rstage & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) != 0u);
 
-    /* CB 2 sets uses_indirect_addressing -> fail-closed global drain flushes b_untouched! */
+    /* CB 2 sets needs_global_managed_drain -> fail-closed global drain flushes b_untouched
+     * while remaining PM4-eligible (uses_indirect_argbuf_or_rt == false)! */
     gm_cb_state_t cb2;
     gm_cb_state_init(&cb2, 2ull, (VkCommandBuffer)(uintptr_t)0x7003u);
     cb2.segment_work_mask = GM_SEG_WORK_COMPUTE | GM_SEG_WORK_BLIT;
-    gm_cb_mark_indirect_addressing(&cb2);
+    gm_cb_mark_global_managed_drain(&cb2);
+    assert(cb2.needs_global_managed_drain && !cb2.uses_indirect_argbuf_or_rt);
     uploaded = gm_cmd_sched_prepare_managed_uploads(&sched, &cb2, (VkCommandBuffer)(uintptr_t)0x7004u);
     assert(uploaded == 1u && sched.managed_global_flushes == 1ull);
     assert(b_untouched.dirty.count == 0u);
+
+    /* ICB / argbuf / RT marker sets BOTH needs_global_managed_drain AND uses_indirect_argbuf_or_rt. */
+    gm_cb_state_t cb_rt;
+    gm_cb_state_init(&cb_rt, 3ull, (VkCommandBuffer)(uintptr_t)0x7005u);
+    gm_cb_mark_indirect_argbuf_or_rt(&cb_rt);
+    assert(cb_rt.needs_global_managed_drain && cb_rt.uses_indirect_argbuf_or_rt);
+    gm_cb_state_destroy(&cb_rt);
 
     /* Linear & copy-back IOSurface writes BOTH set schedule_after_publish = true. */
     gm_cb_note_iosurface_write(&cb1, true);
@@ -210,7 +219,8 @@ static void test_v021_sched_peek_oldest_and_over256_managed_drain(void) {
     gm_cb_state_t cb_ind;
     gm_cb_state_init(&cb_ind, 99ull, (VkCommandBuffer)(uintptr_t)0x8099u);
     cb_ind.segment_work_mask = GM_SEG_WORK_COMPUTE;
-    gm_cb_mark_indirect_addressing(&cb_ind);
+    gm_cb_mark_global_managed_drain(&cb_ind);
+    assert(cb_ind.needs_global_managed_drain && !cb_ind.uses_indirect_argbuf_or_rt);
     uint32_t nuploads = gm_cmd_sched_prepare_managed_uploads(&sched, &cb_ind, (VkCommandBuffer)(uintptr_t)0x809Au);
     assert(nuploads == (uint32_t)NBUFS);
     assert(atomic_load(&mmgr.any_dirty_count) == 0u);
@@ -226,10 +236,100 @@ static void test_v021_sched_peek_oldest_and_over256_managed_drain(void) {
     mock_vk_destroy(&mv);
 }
 
+static uint32_t g_tl_export_calls = 0u;
+static int g_tl_export_rc = 0;
+static int mock_export_timeline_syncobj_v1(VkDevice d, VkSemaphore sem, uint32_t *out_kh) {
+    (void)d;
+    g_tl_export_calls++;
+    if (g_tl_export_rc != 0) {
+        if (out_kh) *out_kh = 0u;
+        return g_tl_export_rc;
+    }
+    if (out_kh) *out_kh = (uint32_t)(0x400u + g_tl_export_calls + ((uintptr_t)sem != 0u ? 0u : 0u));
+    return 0;
+}
+
+static void test_timeline_syncobj_export_and_enosys_fallback(void) {
+    /* 1. Export succeeds for gfx + compute timelines (exactly 2 handles per queue). */
+    {
+        mock_vk_state_t mv;
+        mock_vk_init(&mv);
+        gm_vk_dispatch_t vk;
+        gm_platform_ops_t plat;
+        mock_vk_fill_dispatch(&vk);
+        vk.radv_export_timeline_syncobj_v1 = mock_export_timeline_syncobj_v1;
+        mock_vk_fill_platform(&mv, &plat);
+
+        g_tl_export_calls = 0u;
+        g_tl_export_rc = 0;
+        gm_vk_device_t dev;
+        assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+        gm_memory_pool_t pool;
+        gm_memory_pool_init(&pool, &dev, 0ull);
+        gm_managed_mgr_t mmgr;
+        gm_managed_mgr_init(&mmgr, &dev, &pool, 8ull << 30);
+        gm_cmd_sched_t sched;
+        assert(gm_cmd_sched_init(&sched, &dev, &mmgr, &pool, false) == VK_SUCCESS);
+
+        assert(g_tl_export_calls == 2u);
+        assert(sched.gfx_tl_khandle == 0x401u);
+        assert(sched.compute_tl_khandle == 0x402u);
+        assert(gm_cmd_sched_has_gpu_timeline_bridge(&sched));
+
+        gm_cmd_sched_destroy(&sched);
+        gm_managed_mgr_destroy(&mmgr);
+        gm_memory_pool_destroy(&pool);
+        gm_vk_device_close(&dev);
+        assert(mock_vk_assert_no_leaks(&mv));
+        mock_vk_destroy(&mv);
+    }
+
+    /* 2. Export returns -ENOSYS -> cleanly falls back without breaking queue init or submits. */
+    {
+        mock_vk_state_t mv;
+        mock_vk_init(&mv);
+        gm_vk_dispatch_t vk;
+        gm_platform_ops_t plat;
+        mock_vk_fill_dispatch(&vk);
+        vk.radv_export_timeline_syncobj_v1 = mock_export_timeline_syncobj_v1;
+        mock_vk_fill_platform(&mv, &plat);
+
+        g_tl_export_calls = 0u;
+        g_tl_export_rc = -ENOSYS;
+        gm_vk_device_t dev;
+        assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+        gm_memory_pool_t pool;
+        gm_memory_pool_init(&pool, &dev, 0ull);
+        gm_managed_mgr_t mmgr;
+        gm_managed_mgr_init(&mmgr, &dev, &pool, 8ull << 30);
+        gm_cmd_sched_t sched;
+        assert(gm_cmd_sched_init(&sched, &dev, &mmgr, &pool, false) == VK_SUCCESS);
+
+        assert(g_tl_export_calls == 2u);
+        assert(sched.gfx_tl_khandle == 0u && sched.compute_tl_khandle == 0u);
+        assert(!gm_cmd_sched_has_gpu_timeline_bridge(&sched));
+
+        gm_cb_state_t cb;
+        gm_cb_state_init(&cb, 50ull, (VkCommandBuffer)(uintptr_t)0x9001u);
+        cb.wait_compute_val = 7ull;
+        assert(gm_cmd_sched_submit(&sched, &cb) == VK_SUCCESS);
+        assert(gm_cmd_sched_complete_next_fifo(&sched) == &cb);
+        gm_cb_state_destroy(&cb);
+
+        gm_cmd_sched_destroy(&sched);
+        gm_managed_mgr_destroy(&mmgr);
+        gm_memory_pool_destroy(&pool);
+        gm_vk_device_close(&dev);
+        assert(mock_vk_assert_no_leaks(&mv));
+        mock_vk_destroy(&mv);
+    }
+}
+
 int main(void) {
     test_pipelining_fifo_and_superseded_dispcopy();
     test_cb_scoped_managed_filter_and_gfx12_dst_stage();
     test_v021_sched_peek_oldest_and_over256_managed_drain();
+    test_timeline_syncobj_export_and_enosys_fallback();
     puts("PASS test-core-command-sched");
     return 0;
 }

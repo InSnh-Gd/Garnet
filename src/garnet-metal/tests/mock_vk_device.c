@@ -785,8 +785,18 @@ static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_scissor_with_count(
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_vertex_input(
     VkCommandBuffer c, uint32_t nb, const VkVertexInputBindingDescription2EXT *b,
     uint32_t na, const VkVertexInputAttributeDescription2EXT *a) {
-    (void)c; (void)nb; (void)b; (void)na; (void)a;
+    (void)c;
     g_mock->so_vertex_input_calls++;
+    g_mock->last_so_vtx_binding_count = nb;
+    g_mock->last_so_vtx_attr_count = na;
+    memset(g_mock->last_so_vtx_bindings, 0, sizeof(g_mock->last_so_vtx_bindings));
+    memset(g_mock->last_so_vtx_attrs, 0, sizeof(g_mock->last_so_vtx_attrs));
+    if (b) {
+        for (uint32_t i = 0u; i < nb && i < 8u; ++i) g_mock->last_so_vtx_bindings[i] = b[i];
+    }
+    if (a) {
+        for (uint32_t i = 0u; i < na && i < 8u; ++i) g_mock->last_so_vtx_attrs[i] = a[i];
+    }
 }
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_rast_discard(VkCommandBuffer c, VkBool32 e) {
     (void)c; (void)e;
@@ -874,6 +884,11 @@ static VKAPI_ATTR void VKAPI_CALL mv_get_descriptor(
     } else if (info->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && info->data.pSampledImage && sz >= 16u) {
         uint64_t vh = (uint64_t)(uintptr_t)info->data.pSampledImage->imageView;
         memcpy(out + 4u, &vh, 8u);
+    } else if (info->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && info->data.pCombinedImageSampler && sz >= 24u) {
+        uint64_t vh = (uint64_t)(uintptr_t)info->data.pCombinedImageSampler->imageView;
+        uint64_t sh = (uint64_t)(uintptr_t)info->data.pCombinedImageSampler->sampler;
+        memcpy(out + 4u, &vh, 8u);
+        memcpy(out + 12u, &sh, 8u);
     }
 }
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_bind_desc_bufs(
@@ -882,6 +897,7 @@ static VKAPI_ATTR void VKAPI_CALL mv_cmd_bind_desc_bufs(
     g_mock->bind_desc_buf_calls++;
     for (uint32_t i = 0u; i < cnt && i < 2u; ++i) {
         g_mock->last_desc_buf_addrs[i] = infos[i].address;
+        g_mock->last_desc_buf_usages[i] = infos[i].usage;
     }
 }
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_desc_offsets(

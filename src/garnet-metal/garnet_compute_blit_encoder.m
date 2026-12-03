@@ -543,7 +543,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     if (idx >= 31u) return;
     if (vft) {
         [_cb rdna4Retain:vft];
-        [_cb rdna4MarkIndirectAddressing];
+        [_cb rdna4MarkIndirectArgbufOrRT];
         if ([vft respondsToSelector:@selector(rdna4BackingBuffer)]) {
             id buf = ((id (*)(id, SEL))objc_msgSend)(vft, @selector(rdna4BackingBuffer));
             [self setBuffer:buf offset:0 atIndex:idx];
@@ -565,7 +565,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     if (ift) {
         _iftMask |= (1u << idx);
         [_cb rdna4Retain:ift];
-        [_cb rdna4MarkIndirectAddressing];
+        [_cb rdna4MarkIndirectArgbufOrRT];
         if ([ift respondsToSelector:@selector(rdna4BackingBuffer)]) {
             id buf = ((id (*)(id, SEL))objc_msgSend)(ift, @selector(rdna4BackingBuffer));
             [self setBuffer:buf offset:0 atIndex:idx];
@@ -696,65 +696,199 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         _set0Dirty = YES;
     }
 
-    /* 0. Try native GFX12 compute PM4 fast path on dedicated compute-only queue
-     * (GARNET_NATIVE_PM4=0 kill-switch or uncached/unsupported kernel falls back to RADV). */
-    if (!_pm4Fallback && realPso->_pm4Shader != NULL && !_cb->_core.uses_indirect_addressing &&
-        !exact && [realPso mode] != 0 && !realPso->_icb && !realPso->_tracePipeline &&
+    /* 0. Try native GFX12 compute PM4 fast path using Mesa 27 ACO ISA export on dedicated
+     * async compute KCQ (GARNET_NATIVE_PM4=0 kill-switch, ICB/RT, or any unsupported SGPR/VA
+     * fails closed silently back to Modern RADV). */
+    if (!_pm4Fallback && RDNA4R.hotpathRouter.pm4_compute_enabled &&
+        RDNA4R.hotpathRouter.dedicated_compute_queue_ok &&
+        !_cb->_core.uses_indirect_argbuf_or_rt &&
+        [realPso rdna4IsV4] && !realPso->_icb && !realPso->_tracePipeline &&
         !realPso->_tensorMatrix && ![realPso rdna4MpsWmmaInfo]->eligible &&
-        !realPso->_fast.wmma.eligible && _slots.tex_mask_hi == 0ull) {
-        uint32_t texCount = (uint32_t)__builtin_popcountll(_slots.tex_mask_lo);
+        !realPso->_fast.wmma.eligible && !plan->uses_bindless_heap &&
+        (plan->nset0 == 0u || gm_v4_plan_uses_desc_buf(plan))) {
+        uint32_t effLocal[3] = { l[0] ?: 1u, l[1] ?: 1u, l[2] ?: 1u };
+        if ([realPso mode] == 0) {
+            const uint32_t *fixed = [realPso nominalLocal];
+            if (fixed && fixed[0] && fixed[1] && fixed[2]) {
+                effLocal[0] = fixed[0]; effLocal[1] = fixed[1]; effLocal[2] = fixed[2];
+            }
+        }
+        uint32_t pm4Groups[3] = { g[0], g[1], g[2] };
+        uint32_t pm4Threads[3] = { 0u, 0u, 0u };
+        BOOL gridEligible = YES;
+        if (!indirect) {
+            for (uint32_t d = 0u; d < 3u; ++d) {
+                if (exact) {
+                    if (g[d] == 0u || (g[d] % effLocal[d]) != 0u) {
+                        gridEligible = NO;
+                        break;
+                    }
+                    pm4Threads[d] = g[d];
+                    pm4Groups[d] = g[d] / effLocal[d];
+                } else {
+                    if (g[d] == 0u || __builtin_mul_overflow(g[d], effLocal[d], &pm4Threads[d])) {
+                        gridEligible = NO;
+                        break;
+                    }
+                    pm4Groups[d] = g[d];
+                }
+            }
+        }
+        const rdna4x_v4_stage_plan_t *spPm4 = rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_KERNEL);
+        if (spPm4 && spPm4->argument_table_size > 0u) gridEligible = NO;
+
+        radv_darwin_compute_pm4_v1 pm4Info;
         uint32_t tgBytes = 0u;
         for (uint32_t i = 0u; i < _slots.tg_count && i < 32u; ++i) tgBytes += _tgMemLen[i];
-        gm_pm4_compute_eligibility_t elig = {
-            .gc_version = RDNA4R.hotpathRouter.gc_version,
-            .shader = realPso->_pm4Shader,
-            .user_sgpr_count = realPso->_pm4Shader->meta.user_sgpr_count,
-            .threadgroup_mem_bytes = tgBytes,
-            .texture_count = texCount,
-            .dedicated_compute_queue = RDNA4R.hotpathRouter.dedicated_compute_queue_ok,
-            .uses_icb = false,
-            .uses_non_fastpath_sampler = (_slots.samp_mask != 0u),
-            .env_override = NULL,
-        };
-        if (gm_hotpath_select_compute_route(&RDNA4R.hotpathRouter, &elig, NULL) == GM_ROUTE_PM4_COMPUTE) {
-            if (!_pm4Active) {
-                if (gm_pm4_compute_encoder_init_growable(
-                        &_pm4Enc, RDNA4R.hotpathRouter.gc_version, 256u, 65536u) == GM_PM4_OK) {
-                    _pm4Active = YES;
+        if (gridEligible &&
+            [realPso rdna4V4PM4ExportForLocal:effLocal multiRegion:NO tgLengths:_tgMemLen tgCount:32u outInfo:&pm4Info] &&
+            gm_hotpath_select_compute_aco_route(&RDNA4R.hotpathRouter, &pm4Info, tgBytes, NULL) == GM_ROUTE_PM4_COMPUTE) {
+            BOOL acoReady = YES;
+            RDNA4Buffer *zbPm4 = rdna4_dummy_buffer(_dev);
+            uint64_t zeroAddrPm4 = zbPm4 ? [zbPm4 rdna4InternalGpuAddress] : 0ull;
+            rdna4x_v4_stage_inputs_t cinPm4;
+            gm_pack_v4_stage_inputs(&_slots, zeroAddrPm4, 0ull, 0ull, &cinPm4);
+            const uint32_t *cIdxPm4 = [realPso rdna4V4ConstexprIndices];
+            if (cIdxPm4) memcpy(cinPm4.constexpr_samp_idx, cIdxPm4, sizeof(cinPm4.constexpr_samp_idx));
+            memcpy(cinPm4.vbuf_stride, _bufStrides, sizeof(cinPm4.vbuf_stride));
+            if (_hasStageInRegion) {
+                rdna4x_v4_pack_stage_in_region(cinPm4.stage_in_region,
+                                               (uint32_t)_stageInRegion.origin.x, (uint32_t)_stageInRegion.origin.y, (uint32_t)_stageInRegion.origin.z,
+                                               (uint32_t)_stageInRegion.size.width, (uint32_t)_stageInRegion.size.height, (uint32_t)_stageInRegion.size.depth);
+            }
+            const uint32_t z3Pm4[3] = { 0u, 0u, 0u };
+            rdna4x_v4_pack_dispatch_region(cinPm4.dispatch_region, z3Pm4, effLocal, indirect ? z3Pm4 : pm4Threads, 0u);
+
+            gm_pm4_aco_bindings_t acoBinds;
+            memset(&acoBinds, 0, sizeof(acoBinds));
+            acoBinds.is_indirect_dispatch = indirect ? true : false;
+            acoBinds.is_compute_queue = true;
+            acoBinds.grid_size[0] = pm4Groups[0];
+            acoBinds.grid_size[1] = pm4Groups[1];
+            acoBinds.grid_size[2] = pm4Groups[2];
+
+            if (plan->nset0 > 0u) {
+                gm_db_slice_t set0Slice;
+                uint32_t set0BufIdx = 0u;
+                if (!gm_v4_fill_set0_desc_buf_slice(_dev, dsl, plan, NULL, NULL, &_slots,
+                                                    NULL, NULL, &cinPm4, &set0Slice, &set0BufIdx) ||
+                    !gm_db_slice_va_matches_hi(&set0Slice, pm4Info.address32_hi)) {
+                    acoReady = NO;
+                } else {
+                    acoBinds.set_vas[0] = (uint64_t)set0Slice.gpu_va;
+                    acoBinds.set_valid_mask = 1u;
                 }
             }
-            if (_pm4Active) {
-                if (_dispatchType == MTLDispatchTypeSerial && _pendingSerialBarrier) {
-                    (void)gm_pm4_compute_emit_barrier(&_pm4Enc, GM_PM4_BARRIER_BUFFER);
-                    _pendingSerialBarrier = NO;
-                }
-                gm_pm4_status_t pst = gm_pm4_compute_set_shader(&_pm4Enc, realPso->_pm4Shader);
-                if (pst == GM_PM4_OK) {
-                    pst = gm_pm4_compute_set_threads(&_pm4Enc, l[0] ?: 1u, l[1] ?: 1u, l[2] ?: 1u);
-                }
-                uint32_t maxPairs = realPso->_pm4Shader->meta.user_sgpr_count / 2u;
-                for (uint32_t bi = 0u; pst == GM_PM4_OK && bi < maxPairs && bi < GM_STAGE_MAX_BUFS; ++bi) {
-                    if ((_slots.buf_mask >> bi) & 1u) {
-                        uint64_t va = _slots.bufs[bi].gpu_va + _slots.bufs[bi].offset;
-                        pst = gm_pm4_compute_set_bda_arg(&_pm4Enc, bi * 2u, va);
+
+            if (acoReady && pm4Info.user_sgpr_locs.indirect_descriptors.sgpr_idx >= 0) {
+                gm_db_slice_t indDescSlice;
+                uint32_t ptrTbl[RADV_DARWIN_COMPUTE_MAX_SETS];
+                memset(ptrTbl, 0, sizeof(ptrTbl));
+                for (uint32_t s = 0u; s < RADV_DARWIN_COMPUTE_MAX_SETS; ++s) {
+                    if ((pm4Info.user_sgpr_locs.descriptor_sets_enabled & (1u << s)) == 0u) continue;
+                    if (((acoBinds.set_valid_mask >> s) & 1u) == 0u ||
+                        acoBinds.set_vas[s] == 0ull ||
+                        (uint32_t)(acoBinds.set_vas[s] >> 32) != pm4Info.address32_hi) {
+                        acoReady = NO;
+                        break;
                     }
+                    ptrTbl[s] = (uint32_t)(acoBinds.set_vas[s] & 0xFFFFFFFFull);
                 }
-                if (pst == GM_PM4_OK) {
-                    if (indirect && indBuf && [indBuf rdna4InternalGpuAddress] != 0ull) {
-                        pst = gm_pm4_compute_dispatch_indirect(
-                            &_pm4Enc, [indBuf rdna4InternalGpuAddress] + (uint64_t)indOff, false);
-                    } else if (!indirect) {
-                        pst = gm_pm4_compute_dispatch_direct(&_pm4Enc, g[0], g[1], g[2], false);
+                if (acoReady &&
+                    gm_db_alloc_resource_slice(&RDNA4R.descBufMgr, sizeof(ptrTbl), &indDescSlice) &&
+                    gm_db_slice_va_matches_hi(&indDescSlice, pm4Info.address32_hi) &&
+                    indDescSlice.cpu_ptr != NULL) {
+                    memcpy(indDescSlice.cpu_ptr, ptrTbl, sizeof(ptrTbl));
+                    acoBinds.indirect_desc_va = (uint64_t)indDescSlice.gpu_va;
+                } else {
+                    acoReady = NO;
+                }
+            }
+
+            uint8_t pbufPm4[RDNA4X_V4_MAX_PUSH_BYTES];
+            memset(pbufPm4, 0, sizeof(pbufPm4));
+            if (acoReady && spPm4 && (spPm4->npush > 0u || spPm4->has_tail_word)) {
+                if (rdna4x_v4_pack_stage_push(spPm4, &cinPm4, pbufPm4, sizeof(pbufPm4), NULL, 0u) != 0) {
+                    acoReady = NO;
+                }
+            }
+            acoBinds.push_data = pbufPm4;
+            acoBinds.push_data_size = (uint32_t)sizeof(pbufPm4);
+
+            if (acoReady && pm4Info.user_sgpr_locs.push_constants.sgpr_idx >= 0) {
+                uint32_t pcBytes = pm4Info.push_constant_size
+                    ? pm4Info.push_constant_size
+                    : (plan->push_range_offset + plan->push_range_size);
+                if (pcBytes == 0u) pcBytes = 16u;
+                if (pcBytes > sizeof(pbufPm4)) {
+                    acoReady = NO;
+                } else {
+                    gm_db_slice_t pcSlice;
+                    if (gm_db_alloc_resource_slice(&RDNA4R.descBufMgr, pcBytes, &pcSlice) &&
+                        gm_db_slice_va_matches_hi(&pcSlice, pm4Info.address32_hi) &&
+                        pcSlice.cpu_ptr != NULL) {
+                        memcpy(pcSlice.cpu_ptr, pbufPm4, pcBytes);
+                        acoBinds.push_const_va = (uint64_t)pcSlice.gpu_va;
                     } else {
-                        pst = GM_PM4_FALLBACK_RADV;
+                        acoReady = NO;
                     }
                 }
-                if (pst == GM_PM4_OK) {
-                    _set0Dirty = NO;
-                    _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
-                    return;
+            }
+
+            if (acoReady && pm4Info.user_sgpr_locs.cs_grid_size.sgpr_idx >= 0 &&
+                (pm4Info.flags & RADV_DARWIN_CS_PM4_F_GRID_SIZE_IN_USER_SGPR) == 0u) {
+                if (indirect) {
+                    uint64_t indVa = indBuf ? ([indBuf rdna4InternalGpuAddress] + (uint64_t)indOff) : 0ull;
+                    if (indVa == 0ull || (indVa & 3ull) != 0ull) acoReady = NO;
+                    else acoBinds.grid_size_va = indVa;
+                } else {
+                    gm_db_slice_t gsSlice;
+                    if (gm_db_alloc_resource_slice(&RDNA4R.descBufMgr, 16u, &gsSlice) &&
+                        gsSlice.cpu_ptr != NULL && gsSlice.gpu_va != 0ull) {
+                        memcpy(gsSlice.cpu_ptr, pm4Groups, sizeof(pm4Groups));
+                        acoBinds.grid_size_va = (uint64_t)gsSlice.gpu_va;
+                    } else {
+                        acoReady = NO;
+                    }
                 }
             }
+
+            if (acoReady) {
+                if (!_pm4Active) {
+                    if (gm_pm4_compute_encoder_init_growable(
+                            &_pm4Enc, RDNA4R.hotpathRouter.gc_version, 256u, 65536u) == GM_PM4_OK) {
+                        _pm4Active = YES;
+                    }
+                }
+                if (_pm4Active) {
+                    if (_dispatchType == MTLDispatchTypeSerial && _pendingSerialBarrier) {
+                        (void)gm_pm4_compute_emit_barrier(&_pm4Enc, GM_PM4_BARRIER_BUFFER);
+                        _pendingSerialBarrier = NO;
+                    }
+                    gm_pm4_status_t pst = gm_pm4_compute_set_aco_shader(&_pm4Enc, &pm4Info);
+                    if (pst == GM_PM4_OK) {
+                        pst = gm_pm4_compute_encode_aco_user_sgprs(&_pm4Enc, &pm4Info, &acoBinds, NULL);
+                    }
+                    if (pst == GM_PM4_OK) {
+                        if (indirect && indBuf && [indBuf rdna4InternalGpuAddress] != 0ull) {
+                            pst = gm_pm4_compute_dispatch_indirect(
+                                &_pm4Enc, [indBuf rdna4InternalGpuAddress] + (uint64_t)indOff, false);
+                        } else if (!indirect) {
+                            pst = gm_pm4_compute_dispatch_direct(
+                                &_pm4Enc, pm4Groups[0], pm4Groups[1], pm4Groups[2], false);
+                        } else {
+                            pst = GM_PM4_FALLBACK_RADV;
+                        }
+                    }
+                    if (pst == GM_PM4_OK) {
+                        [_cb rdna4Retain:realPso];
+                        _set0Dirty = NO;
+                        _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
+                        return;
+                    }
+                }
+            }
+            atomic_fetch_add_explicit(&RDNA4R.hotpathRouter.pm4_compute_fallbacks, 1ull, memory_order_relaxed);
         }
     }
     if (_pm4Active) {
@@ -998,7 +1132,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
 }
 
 - (void)useHeap:(id<MTLHeap>)heap {
-    if (heap) { [_cb rdna4Retain:heap]; [_cb rdna4MarkIndirectAddressing]; }
+    if (heap) { [_cb rdna4Retain:heap]; [_cb rdna4MarkGlobalManagedDrain]; }
 }
 
 - (void)useHeaps:(const id<MTLHeap> *)heaps count:(NSUInteger)count {
@@ -1019,7 +1153,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
 
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)range {
     if (!icb) return;
-    [_cb rdna4MarkIndirectAddressing];
+    [_cb rdna4MarkIndirectArgbufOrRT];
     if ([icb respondsToSelector:@selector(rdna4ExecuteComputeOnEncoder:range:)]) {
         ((void (*)(id, SEL, id, NSRange))objc_msgSend)(icb, @selector(rdna4ExecuteComputeOnEncoder:range:), self, range);
     }
@@ -1029,7 +1163,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
                  indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer
            indirectBufferOffset:(NSUInteger)indirectBufferOffset {
     if (!icb || !indirectRangeBuffer) return;
-    [_cb rdna4MarkIndirectAddressing];
+    [_cb rdna4MarkIndirectArgbufOrRT];
     if ([icb respondsToSelector:@selector(rdna4ExecuteComputeICBGPU:indirectBuffer:offset:)]) {
         ((void (*)(id, SEL, id, id, NSUInteger))objc_msgSend)(
             icb, @selector(rdna4ExecuteComputeICBGPU:indirectBuffer:offset:),

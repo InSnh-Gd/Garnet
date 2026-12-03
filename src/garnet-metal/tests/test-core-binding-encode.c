@@ -251,11 +251,12 @@ static void test_residency_o1_buffer_only_fast_path(void) {
     assert(!gm_residency_list_needs_per_dispatch_scan(list, 1u));
     assert(rs.buffer_count == 2000u);
 
-    /* Attaching non-empty residency set still marks CB indirect-addressing fail-closed. */
+    /* Attaching non-empty residency set marks global managed drain while staying PM4-eligible. */
     gm_cb_state_t cb;
     gm_cb_state_init(&cb, 9u, (VkCommandBuffer)9);
     gm_residency_attach_to_cb(&rs, &cb);
-    assert(cb.uses_indirect_addressing);
+    assert(cb.needs_global_managed_drain);
+    assert(!cb.uses_indirect_argbuf_or_rt);
 
     gm_residency_destroy(&rs);
 }

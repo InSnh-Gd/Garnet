@@ -41,8 +41,8 @@ bool gm_cb_touch_managed(gm_cb_state_t *cb, gm_managed_buf_t *buf) {
         uint32_t cap = GM_CB_MAX_TOUCHED_INLINE * 2u;
         gm_managed_buf_t **h = (gm_managed_buf_t **)malloc(cap * sizeof(*h));
         if (!h) {
-            /* Fail closed to global drain if we cannot track touched buffers. */
-            cb->uses_indirect_addressing = true;
+            /* Fail closed to global drain if we cannot track touched buffers (still PM4-eligible). */
+            cb->needs_global_managed_drain = true;
             return false;
         }
         memcpy(h, cb->touched_inline, cb->touched_count * sizeof(*h));
@@ -52,7 +52,7 @@ bool gm_cb_touch_managed(gm_cb_state_t *cb, gm_managed_buf_t *buf) {
         uint32_t cap = cb->touched_heap_cap * 2u;
         gm_managed_buf_t **h = (gm_managed_buf_t **)realloc(cb->touched_heap, cap * sizeof(*h));
         if (!h) {
-            cb->uses_indirect_addressing = true;
+            cb->needs_global_managed_drain = true;
             return false;
         }
         cb->touched_heap = h;
@@ -62,8 +62,23 @@ bool gm_cb_touch_managed(gm_cb_state_t *cb, gm_managed_buf_t *buf) {
     return true;
 }
 
-void gm_cb_mark_indirect_addressing(gm_cb_state_t *cb) {
-    if (cb) cb->uses_indirect_addressing = true;
+void gm_cb_mark_global_managed_drain(gm_cb_state_t *cb) {
+    if (cb) cb->needs_global_managed_drain = true;
+}
+
+void gm_cb_mark_indirect_argbuf_or_rt(gm_cb_state_t *cb) {
+    if (cb) {
+        cb->needs_global_managed_drain = true;
+        cb->uses_indirect_argbuf_or_rt = true;
+    }
+}
+
+bool gm_cmd_sched_has_gpu_timeline_bridge(const gm_cmd_sched_t *s) {
+    return s != NULL &&
+           s->gfx_timeline != VK_NULL_HANDLE &&
+           s->compute_timeline != VK_NULL_HANDLE &&
+           s->gfx_tl_khandle != 0u &&
+           s->compute_tl_khandle != 0u;
 }
 
 void gm_cb_note_iosurface_write(gm_cb_state_t *cb, bool is_linear) {
@@ -139,6 +154,20 @@ VkResult gm_cmd_sched_init(gm_cmd_sched_t *s, gm_vk_device_t *vkd,
     s->gfx_timeline     = gm_create_timeline_sem(vkd);
     s->compute_timeline = gm_create_timeline_sem(vkd);
     s->managed_timeline = gm_create_timeline_sem(vkd);
+    if (vkd->feats.timeline_semaphore && vkd->vk.radv_export_timeline_syncobj_v1) {
+        uint32_t kh = 0u;
+        if (s->gfx_timeline != VK_NULL_HANDLE &&
+            vkd->vk.radv_export_timeline_syncobj_v1(vkd->dev, s->gfx_timeline, &kh) == 0 &&
+            kh != 0u) {
+            s->gfx_tl_khandle = kh;
+        }
+        kh = 0u;
+        if (s->compute_timeline != VK_NULL_HANDLE &&
+            vkd->vk.radv_export_timeline_syncobj_v1(vkd->dev, s->compute_timeline, &kh) == 0 &&
+            kh != 0u) {
+            s->compute_tl_khandle = kh;
+        }
+    }
     gm_cblog_init(&s->cblog);
     return VK_SUCCESS;
 }
@@ -223,7 +252,7 @@ uint32_t gm_cmd_sched_prepare_managed_uploads(gm_cmd_sched_t *s, gm_cb_state_t *
         return 0u;
 
     uint32_t total_ranges = 0u;
-    if (cb->uses_indirect_addressing) {
+    if (cb->needs_global_managed_drain || cb->uses_indirect_argbuf_or_rt) {
         /* Fail closed: iterate the ENTIRE managed list under managed_mgr->mu (no 256 cap, no UAF). */
         s->managed_global_flushes++;
         gm_mutex_lock(&s->managed_mgr->mu);
@@ -309,13 +338,19 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
             atomic_store_explicit(&arr[i]->last_use_serial, cb->submit_serial, memory_order_release);
     }
 
-    VkSemaphore wait_sems[2];
-    uint64_t wait_vals[2];
-    VkPipelineStageFlags wait_stages[2];
+    VkSemaphore wait_sems[3];
+    uint64_t wait_vals[3];
+    VkPipelineStageFlags wait_stages[3];
     uint32_t nwaits = 0u;
     if (cb->wait_gfx_val > 0ull && s->gfx_timeline != VK_NULL_HANDLE) {
         wait_sems[nwaits] = s->gfx_timeline;
         wait_vals[nwaits] = cb->wait_gfx_val;
+        wait_stages[nwaits] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        nwaits++;
+    }
+    if (cb->wait_compute_val > 0ull && s->compute_timeline != VK_NULL_HANDLE) {
+        wait_sems[nwaits] = s->compute_timeline;
+        wait_vals[nwaits] = cb->wait_compute_val;
         wait_stages[nwaits] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         nwaits++;
     }

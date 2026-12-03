@@ -131,6 +131,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     BOOL _rasterizerDisabled;
     VkShaderEXT _vsShaderObj;
     VkShaderEXT _fsShaderObj;
+    gm_so_vertex_input_t _soVertexInput;
     const gm_pm4_shader_entry_t *_pm4VsShader;
     const gm_pm4_shader_entry_t *_pm4PsShader;
     VkSampler _v4ConstexprSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
@@ -202,6 +203,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     NSLock *_lock;
     NSMutableArray *_owned;
     NSMutableDictionary *_variants;
+    NSMutableDictionary *_pm4Variants;
     NSMutableDictionary *_icbVariants;
     id _hsFn;
     RDNA4LinkCtx *_hsLk;
@@ -317,6 +319,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect threadgroupBytes:(NSUInteger)bytes;
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect threadgroupElems:(const uint32_t *)elems elemCount:(uint32_t)elemCount;
 - (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t[3])local multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLengths tgCount:(uint32_t)tgCount GM_OBJC_DIRECT;
+- (BOOL)rdna4V4PM4ExportForLocal:(const uint32_t[3])local multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLengths tgCount:(uint32_t)tgCount outInfo:(radv_darwin_compute_pm4_v1 *)outInfo GM_OBJC_DIRECT;
 - (const RDNA4ArgumentTables *)argumentTables;
 @end
 
@@ -354,7 +357,19 @@ GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_sampler(uint32_t slot, VkSam
 GARNET_INTERNAL_EXTERN PFN_vkCmdSetDepthWriteEnable  rdna4_vkCmdSetDepthWriteEnable;
 GARNET_INTERNAL_EXTERN PFN_vkCmdSetDepthCompareOp    rdna4_vkCmdSetDepthCompareOp;
 GARNET_INTERNAL_EXTERN PFN_vkCmdSetStencilTestEnable rdna4_vkCmdSetStencilTestEnable;
+GARNET_INTERNAL_EXTERN gm_db_set_kind_t gm_v4_plan_desc_buf_kind(const rdna4x_v4_bind_plan_t *plan);
 GARNET_INTERNAL_EXTERN BOOL gm_v4_plan_uses_desc_buf(const rdna4x_v4_bind_plan_t *plan);
+GARNET_INTERNAL_EXTERN BOOL gm_v4_fill_set0_desc_buf_slice(id dev,
+                                                           VkDescriptorSetLayout dsl,
+                                                           const rdna4x_v4_bind_plan_t *plan,
+                                                           const gm_stage_slots_t *vSlots,
+                                                           const gm_stage_slots_t *fSlots,
+                                                           const gm_stage_slots_t *cSlots,
+                                                           rdna4x_v4_stage_inputs_t *vIn,
+                                                           rdna4x_v4_stage_inputs_t *fIn,
+                                                           rdna4x_v4_stage_inputs_t *cIn,
+                                                           gm_db_slice_t *outSlice,
+                                                           uint32_t *outBufIdx);
 GARNET_INTERNAL_EXTERN BOOL rdna4_v4_create_set0_and_layout(const rdna4x_v4_bind_plan_t *plan,
                                                             VkDescriptorSetLayout *dslOut,
                                                             VkPipelineLayout *layoutOut,

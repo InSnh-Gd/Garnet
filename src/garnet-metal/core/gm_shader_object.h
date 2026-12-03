@@ -9,6 +9,7 @@
 #define GARNET_METAL_CORE_GM_SHADER_OBJECT_H
 
 #include "gm_vk_device.h"
+#include "../garnet_vertex_divisor.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -19,6 +20,9 @@ extern "C" {
 #define GM_SO_MAX_BIN_BYTES    (16u * 1024u * 1024u)
 #define GM_SO_CACHE_CAP        128u
 #define GM_EDS3_MAX_COLOR_ATTS 8u
+#define GM_SO_MAX_VTX_BINDINGS 31u
+#define GM_SO_MAX_VTX_ATTRS    31u
+#define GM_SO_STRIDE_DYNAMIC   0xFFFFFFFFu
 
 typedef enum {
     GM_SO_STAGE_VERTEX   = 0,
@@ -186,9 +190,73 @@ bool gm_so_cmd_bind_compute(const gm_vk_device_t *vkd,
                             VkCommandBuffer cmd,
                             VkShaderEXT cs);
 
+typedef struct {
+    uint32_t binding;
+    uint32_t buffer_index;
+    uint32_t stride;         /* Bytes, or GM_SO_STRIDE_DYNAMIC when dynamic_stride is true */
+    uint32_t step_function;  /* GARNET_VSTEP_* (0=constant, 1=per-vertex, 2=per-instance) */
+    uint64_t step_rate;      /* Metal stepRate (instance divisor) */
+    bool     dynamic_stride;
+} gm_so_vtx_binding_in_t;
+
+typedef struct {
+    uint32_t location;
+    uint32_t binding;
+    uint32_t mtl_format;     /* Optional MTLVertexFormat when vk_format == VK_FORMAT_UNDEFINED */
+    VkFormat vk_format;      /* Optional pre-translated VkFormat (takes precedence if non-zero) */
+    uint32_t offset;
+} gm_so_vtx_attr_in_t;
+
+typedef struct {
+    uint32_t                              binding_count;
+    uint32_t                              attr_count;
+    VkVertexInputBindingDescription2EXT   bindings[GM_SO_MAX_VTX_BINDINGS];
+    VkVertexInputAttributeDescription2EXT attrs[GM_SO_MAX_VTX_ATTRS];
+    uint32_t                              buffer_indices[GM_SO_MAX_VTX_BINDINGS];
+    bool                                  dynamic_stride[GM_SO_MAX_VTX_BINDINGS];
+    bool                                  has_dynamic_stride;
+} gm_so_vertex_input_t;
+
+/* Translate Metal MTLVertexFormat numeric enum to VkFormat (VK_FORMAT_UNDEFINED if unsupported). */
+VkFormat gm_so_mtl_vertex_format_to_vk(uint32_t mtl_fmt);
+
+/* Translate Metal/ABI v4 vertex bindings + attributes into VK_EXT_shader_object
+ * VkVertexInputBindingDescription2EXT / VkVertexInputAttributeDescription2EXT arrays.
+ * Fail-closed: returns false on any unsupported format, step function, divisor, or limit overflow. */
+bool gm_so_translate_vertex_input(const gm_vk_device_t *vkd,
+                                  const gm_so_vtx_binding_in_t *bindings_in,
+                                  uint32_t binding_count,
+                                  const gm_so_vtx_attr_in_t *attrs_in,
+                                  uint32_t attr_count,
+                                  const garnet_vdiv_caps_t *vdiv_caps,
+                                  gm_so_vertex_input_t *out);
+
+/* Emit vkCmdSetVertexInputEXT (patching runtime strides if vi->has_dynamic_stride is set). */
+bool gm_so_cmd_emit_vertex_input(const gm_vk_device_t *vkd,
+                                 VkCommandBuffer cmd,
+                                 const gm_so_vertex_input_t *vi,
+                                 const uint32_t *runtime_strides,
+                                 uint32_t runtime_stride_count);
+
 /* Emit mandatory VK_EXT_shader_object dynamic states (VUID-vkCmdDraw-None-086xx) before draw:
- * ViewportWithCount, ScissorWithCount, VertexInputEXT(0,NULL,0,NULL), RasterizerDiscardEnable,
+ * ViewportWithCount, ScissorWithCount, VertexInputEXT, RasterizerDiscardEnable,
  * DepthBiasEnable, SampleMaskEXT, AlphaToOneEnableEXT, and LogicOpEnableEXT. */
+bool gm_so_cmd_emit_mandatory_state_ex(const gm_vk_device_t *vkd,
+                                       VkCommandBuffer cmd,
+                                       uint32_t vp_count,
+                                       const VkViewport *vps,
+                                       uint32_t sc_count,
+                                       const VkRect2D *scs,
+                                       bool rasterizer_discard,
+                                       bool depth_bias_enable,
+                                       VkSampleCountFlagBits samples,
+                                       uint32_t sample_mask,
+                                       bool alpha_to_one,
+                                       bool logic_op_enable,
+                                       const gm_so_vertex_input_t *vertex_input,
+                                       const uint32_t *runtime_strides,
+                                       uint32_t runtime_stride_count);
+
 bool gm_so_cmd_emit_mandatory_state(const gm_vk_device_t *vkd,
                                     VkCommandBuffer cmd,
                                     uint32_t vp_count,

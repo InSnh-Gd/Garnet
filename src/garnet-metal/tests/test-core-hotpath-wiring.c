@@ -284,7 +284,7 @@ static void test_pm4_compute_and_pipeline_binary_ingestion(void) {
                                     32u, NULL) == GM_PM4_OK);
 
     mock_pm4_transport_t tr = { 0 };
-    gm_hotpath_submit_ops_t sops = { &tr, mock_submit_ib, mock_wait_seq };
+    gm_hotpath_submit_ops_t sops = { .ctx = &tr, .submit_ib_fn = mock_submit_ib, .wait_seq_fn = mock_wait_seq };
 
     /* Default OFF when GARNET_NATIVE_PM4 is unset. */
     gm_hotpath_router_t router;
@@ -431,7 +431,7 @@ static void test_pm4_ws2d_modes_and_kgq_reemit_barrier(void) {
     pass.ps_shader = sh_ps;
 
     mock_pm4_transport_t tr = { 0 };
-    gm_hotpath_submit_ops_t sops = { &tr, mock_submit_ib, mock_wait_seq };
+    gm_hotpath_submit_ops_t sops = { .ctx = &tr, .submit_ib_fn = mock_submit_ib, .wait_seq_fn = mock_wait_seq };
 
     /* 1. Default OFF (GARNET_NATIVE_PM4 unset) -> routes to Modern RADV. */
     gm_hotpath_router_t router;
@@ -554,8 +554,8 @@ static void test_cb_segment_ordering_and_ib_ring(void) {
 
     order_log_t log;
     memset(&log, 0, sizeof(log));
-    gm_hotpath_submit_ops_t sops = { &log, order_submit_pm4, order_wait_pm4 };
-    gm_cb_seg_radv_ops_t rops = { &log, order_submit_radv, order_wait_radv };
+    gm_hotpath_submit_ops_t sops = { .ctx = &log, .submit_ib_fn = order_submit_pm4, .wait_seq_fn = order_wait_pm4 };
+    gm_cb_seg_radv_ops_t rops = { .ctx = &log, .submit_radv_seg_fn = order_submit_radv, .wait_radv_seg_fn = order_wait_radv };
 
     gm_hotpath_router_t router;
     gm_hotpath_router_init(&router, &dev, NULL, NULL, NULL, 0u, &sops);
@@ -784,6 +784,286 @@ static void test_memoryless_sampled_rejection_and_non_elf_binary(void) {
     mock_vk_destroy(&mock);
 }
 
+typedef struct {
+    bool     fail_export;
+    uint32_t export_calls;
+    uint32_t gc_version;
+} mock_aco_export_ctx_t;
+
+static mock_aco_export_ctx_t g_aco_exp;
+
+static int mock_radv_export_compute_pm4_v1(VkDevice dev, VkPipeline pipe, radv_darwin_compute_pm4_v1 *out) {
+    (void)dev; (void)pipe;
+    g_aco_exp.export_calls++;
+    if (g_aco_exp.fail_export) return -ENOTSUP;
+    memset(out, 0, sizeof(*out));
+    out->abi_version = RADV_DARWIN_COMPUTE_PM4_ABI_V1;
+    out->struct_size = (uint32_t)sizeof(*out);
+    out->code_va = 0x0000100080000100ull;
+    out->code_size = 256u;
+    out->exec_size = 256u;
+    out->rsrc1 = 0xE00C0004u;
+    out->rsrc2 = (2u << 1);
+    out->compute_resource_limits = 0x01000000u;
+    out->compute_num_thread[0] = 32u;
+    out->compute_num_thread[1] = 1u;
+    out->compute_num_thread[2] = 1u;
+    out->cs_local_size[0] = 32u;
+    out->cs_local_size[1] = 1u;
+    out->cs_local_size[2] = 1u;
+    out->wave_size = 32u;
+    out->address32_hi = 0x00000001u;
+    out->num_user_sgprs = 2u;
+    out->gc_version = g_aco_exp.gc_version;
+    out->flags = RADV_DARWIN_CS_PM4_F_WAVE32 | RADV_DARWIN_CS_PM4_F_USES_CS_STATE;
+    for (uint32_t i = 0u; i < RADV_DARWIN_COMPUTE_MAX_SETS; ++i) {
+        out->user_sgpr_locs.descriptor_sets[i].sgpr_idx = -1;
+    }
+    out->user_sgpr_locs.descriptor_sets_enabled = 1u;
+    out->user_sgpr_locs.descriptor_sets[0] = (radv_darwin_user_sgpr_loc_v1){ 0, 1u };
+    out->user_sgpr_locs.indirect_descriptors.sgpr_idx = -1;
+    out->user_sgpr_locs.push_constants.sgpr_idx = -1;
+    out->user_sgpr_locs.inline_push_constants.sgpr_idx = -1;
+    out->user_sgpr_locs.dynamic_descriptors.sgpr_idx = -1;
+    out->user_sgpr_locs.dynamic_descriptors_offset_addr.sgpr_idx = -1;
+    out->user_sgpr_locs.cs_grid_size.sgpr_idx = -1;
+    out->user_sgpr_locs.cs_state = (radv_darwin_user_sgpr_loc_v1){ 1, 1u };
+    out->user_sgpr_locs.cs_sbt_descriptors.sgpr_idx = -1;
+    return 0;
+}
+
+typedef struct {
+    uint64_t gfx_seq;
+    uint64_t compute_seq;
+    uint32_t log_count;
+    struct {
+        bool     is_pm4;
+        uint32_t hw_ip;
+        uint32_t wait_count;
+        uint32_t wait_khs[2];
+        uint64_t wait_vals[2];
+        uint32_t sig_kh;
+        uint64_t sig_val;
+    } log[16];
+    uint32_t cpu_wait_calls;
+    bool     emit_deferred;
+} mock_tl_chain_t;
+
+static uint64_t mock_tl_next_val(void *ctx, bool is_compute) {
+    mock_tl_chain_t *tc = (mock_tl_chain_t *)ctx;
+    return is_compute ? ++tc->compute_seq : ++tc->gfx_seq;
+}
+
+static int mock_tl_submit_radv(void *ctx, VkCommandBuffer cmd,
+                               const radv_darwin_timeline_dep_v1 *waits, uint32_t num_waits,
+                               uint64_t sig_val) {
+    (void)cmd;
+    mock_tl_chain_t *tc = (mock_tl_chain_t *)ctx;
+    assert(tc->log_count < 16u);
+    uint32_t idx = tc->log_count++;
+    tc->log[idx].is_pm4 = false;
+    tc->log[idx].hw_ip = RDNA4N_HW_IP_GFX;
+    tc->log[idx].wait_count = num_waits;
+    for (uint32_t i = 0u; i < num_waits && i < 2u; ++i) {
+        tc->log[idx].wait_khs[i] = waits[i].syncobj_handle;
+        tc->log[idx].wait_vals[i] = waits[i].value;
+    }
+    tc->log[idx].sig_kh = 0x501u;
+    tc->log[idx].sig_val = sig_val;
+    return 0;
+}
+
+static int mock_tl_submit_pm4(void *ctx, uint32_t hw_ip, uint32_t ctx_id,
+                              const uint32_t *ib_dw, uint32_t len_dw,
+                              const radv_darwin_timeline_dep_v1 *waits, uint32_t num_waits,
+                              const radv_darwin_timeline_dep_v1 *signals, uint32_t num_signals,
+                              uint64_t timeout_ns, uint64_t *out_seq, uint32_t *out_flags) {
+    (void)ctx_id; (void)ib_dw; (void)len_dw; (void)timeout_ns;
+    mock_tl_chain_t *tc = (mock_tl_chain_t *)ctx;
+    assert(tc->log_count < 16u && num_signals == 1u);
+    uint32_t idx = tc->log_count++;
+    tc->log[idx].is_pm4 = true;
+    tc->log[idx].hw_ip = hw_ip;
+    tc->log[idx].wait_count = num_waits;
+    for (uint32_t i = 0u; i < num_waits && i < 2u; ++i) {
+        tc->log[idx].wait_khs[i] = waits[i].syncobj_handle;
+        tc->log[idx].wait_vals[i] = waits[i].value;
+    }
+    tc->log[idx].sig_kh = signals[0].syncobj_handle;
+    tc->log[idx].sig_val = signals[0].value;
+    if (tc->emit_deferred) {
+        if (out_seq) *out_seq = 0ull;
+        if (out_flags) *out_flags = RADV_DARWIN_PM4_OUT_DEFERRED | RADV_DARWIN_PM4_OUT_GPU_WAIT | RADV_DARWIN_PM4_OUT_GPU_SIGNAL;
+    } else {
+        if (out_seq) *out_seq = signals[0].value + 100ull;
+        if (out_flags) *out_flags = RADV_DARWIN_PM4_OUT_GPU_WAIT | RADV_DARWIN_PM4_OUT_GPU_SIGNAL;
+    }
+    return 0;
+}
+
+static int mock_tl_cpu_wait_fail(void *ctx, uint64_t tok) {
+    (void)tok;
+    mock_tl_chain_t *tc = (mock_tl_chain_t *)ctx;
+    tc->cpu_wait_calls++;
+    return -1;
+}
+
+typedef struct {
+    uint64_t gfx_completed;
+    uint64_t compute_completed;
+} mock_tl_counters_t;
+
+static bool mock_query_tl_counter(void *ctx, uint32_t kh, uint64_t *out_val) {
+    mock_tl_counters_t *c = (mock_tl_counters_t *)ctx;
+    if (kh == 0x501u) { *out_val = c->gfx_completed; return true; }
+    if (kh == 0x502u) { *out_val = c->compute_completed; return true; }
+    return false;
+}
+
+static void test_aco_export_and_gpu_timeline_seg_chain_and_deferred_ring(void) {
+    mock_vk_state_t mock;
+    mock_vk_init(&mock);
+    mock_vk_set_env(&mock, "GARNET_NATIVE_PM4", "1");
+
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    vk.radv_export_compute_pm4_v1 = mock_radv_export_compute_pm4_v1;
+    mock_vk_fill_platform(&mock, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+
+    mock_tl_chain_t tc;
+    memset(&tc, 0, sizeof(tc));
+    tc.gfx_seq = 10ull;
+    tc.compute_seq = 20ull;
+    tc.emit_deferred = true;
+
+    gm_hotpath_submit_ops_t sops;
+    memset(&sops, 0, sizeof(sops));
+    sops.ctx = &tc;
+    sops.submit_ib_timeline_fn = mock_tl_submit_pm4;
+
+    gm_hotpath_router_t router;
+    gm_hotpath_router_init(&router, &dev, NULL, NULL, NULL, GM_PM4_GC_12_0_0_NAVI44, &sops);
+
+    /* 1. ACO compute PM4 export success & fail-closed fallback telemetry. */
+    memset(&g_aco_exp, 0, sizeof(g_aco_exp));
+    g_aco_exp.gc_version = GM_PM4_GC_12_0_0_NAVI44;
+    radv_darwin_compute_pm4_v1 pm4;
+    gm_pm4_fallback_reason_t reason = GM_PM4_FB_NONE;
+    assert(gm_hotpath_export_compute_pm4(&router, (VkPipeline)(uintptr_t)0xA100u, &pm4, &reason));
+    assert(atomic_load(&router.aco_exports) == 1ull && atomic_load(&router.aco_export_fallbacks) == 0ull);
+    assert(gm_hotpath_select_compute_aco_route(&router, &pm4, 0u, &reason) == GM_ROUTE_PM4_COMPUTE);
+
+    g_aco_exp.fail_export = true;
+    assert(!gm_hotpath_export_compute_pm4(&router, (VkPipeline)(uintptr_t)0xA101u, &pm4, &reason));
+    assert(reason == GM_PM4_FB_ACO_EXPORT_FAILED);
+    assert(atomic_load(&router.aco_export_fallbacks) == 1ull);
+
+    /* 2. GPU timeline semaphore chaining across [Upload -> RADV -> PM4 KCQ -> PM4 KCQ -> RADV -> PM4 KGQ -> RADV]
+     *    with ZERO CPU waits and strict initial queue-order wait on segment 0! */
+    gm_cb_seg_queue_t q;
+    gm_cb_seg_queue_init(&q);
+    uint32_t dummy_ib[8] = { GM_PM4_PKT3_NOP1 };
+    assert(gm_cb_seg_push_radv(&q, (VkCommandBuffer)(uintptr_t)0x101u));                  /* RADV render */
+    assert(gm_cb_seg_push_pm4(&q, dummy_ib, 8u, RDNA4N_HW_IP_COMPUTE, 0u, false));        /* PM4 KCQ 1 */
+    assert(gm_cb_seg_push_pm4(&q, dummy_ib, 8u, RDNA4N_HW_IP_COMPUTE, 0u, false));        /* PM4 KCQ 2 */
+    assert(gm_cb_seg_push_radv(&q, (VkCommandBuffer)(uintptr_t)0x102u));                  /* RADV render */
+    assert(gm_cb_seg_push_pm4(&q, dummy_ib, 8u, RDNA4N_HW_IP_GFX, 0u, true));             /* PM4 WS2D KGQ */
+    assert(gm_cb_seg_push_radv(&q, (VkCommandBuffer)(uintptr_t)0x103u));                  /* RADV blit */
+    assert(gm_cb_seg_prepend_radv(&q, (VkCommandBuffer)(uintptr_t)0x100u));               /* Prepend Managed upload! */
+    assert(q.count == 7u);
+
+    gm_cb_seg_radv_ops_t rops;
+    memset(&rops, 0, sizeof(rops));
+    rops.ctx = &tc;
+    rops.wait_radv_seg_fn = mock_tl_cpu_wait_fail; /* Must NEVER be called! */
+    rops.gfx_tl_khandle = 0x501u;
+    rops.compute_tl_khandle = 0x502u;
+    rops.initial_gfx_wait_val = 10ull;
+    rops.initial_compute_wait_val = 20ull;
+    rops.next_tl_val_fn = mock_tl_next_val;
+    rops.submit_radv_seg_timeline_fn = mock_tl_submit_radv;
+
+    assert(gm_cb_seg_queue_execute(&q, &router, &rops, 5000000000ull) == GM_PM4_OK);
+    assert(q.used_gpu_timeline);
+    assert(q.radv_to_pm4_waits == 0u && q.pm4_to_radv_waits == 0u);
+    assert(tc.cpu_wait_calls == 0u);
+    assert(q.executed_radv_segs == 4u && q.executed_pm4_segs == 3u);
+    assert(q.gpu_timeline_chains == 6u);
+    assert(tc.log_count == 7u);
+
+    /* Seg 0 (Upload RADV): waits on initial gfx=10 + compute=20, signals gfx=11. */
+    assert(!tc.log[0].is_pm4 && tc.log[0].wait_count == 2u);
+    assert(tc.log[0].wait_khs[0] == 0x501u && tc.log[0].wait_vals[0] == 10ull);
+    assert(tc.log[0].wait_khs[1] == 0x502u && tc.log[0].wait_vals[1] == 20ull);
+    assert(tc.log[0].sig_kh == 0x501u && tc.log[0].sig_val == 11ull);
+    /* Seg 1 (RADV Render): waits gfx=11, signals gfx=12. */
+    assert(!tc.log[1].is_pm4 && tc.log[1].wait_khs[0] == 0x501u && tc.log[1].wait_vals[0] == 11ull && tc.log[1].sig_val == 12ull);
+    /* Seg 2 (PM4 KCQ 1): waits gfx=12, signals compute=21 (DEFERRED). */
+    assert(tc.log[2].is_pm4 && tc.log[2].wait_khs[0] == 0x501u && tc.log[2].wait_vals[0] == 12ull);
+    assert(tc.log[2].sig_kh == 0x502u && tc.log[2].sig_val == 21ull);
+    /* Seg 3 (PM4 KCQ 2): waits compute=21, signals compute=22. */
+    assert(tc.log[3].is_pm4 && tc.log[3].wait_khs[0] == 0x502u && tc.log[3].wait_vals[0] == 21ull);
+    assert(tc.log[3].sig_kh == 0x502u && tc.log[3].sig_val == 22ull);
+    /* Seg 4 (RADV Render): waits compute=22 (cross-queue GPU wait!), signals gfx=13. */
+    assert(!tc.log[4].is_pm4 && tc.log[4].wait_khs[0] == 0x502u && tc.log[4].wait_vals[0] == 22ull);
+    assert(tc.log[4].sig_kh == 0x501u && tc.log[4].sig_val == 13ull);
+    /* Seg 5 (PM4 WS2D KGQ): waits gfx=13, signals gfx=14. */
+    assert(tc.log[5].is_pm4 && tc.log[5].wait_khs[0] == 0x501u && tc.log[5].wait_vals[0] == 13ull);
+    assert(tc.log[5].sig_kh == 0x501u && tc.log[5].sig_val == 14ull);
+    /* Seg 6 (RADV Blit): waits gfx=14, signals gfx=15. */
+    assert(!tc.log[6].is_pm4 && tc.log[6].wait_khs[0] == 0x501u && tc.log[6].wait_vals[0] == 14ull);
+    assert(tc.log[6].sig_kh == 0x501u && tc.log[6].sig_val == 15ull);
+    assert(q.last_tl_valid && !q.last_tl_is_compute && q.last_tl_val == 15ull);
+    assert((q.last_pm4_flags[RDNA4N_HW_IP_COMPUTE] & RADV_DARWIN_PM4_OUT_DEFERRED) != 0u);
+    assert(q.last_pm4_seq[RDNA4N_HW_IP_COMPUTE] == 0ull);
+    assert(q.last_pm4_tl_val[RDNA4N_HW_IP_COMPUTE] == 22ull);
+    gm_cb_seg_queue_destroy(&q);
+
+    /* 3. pm4IbRing safe reclamation for DEFERRED (out_seqno == 0) slots via timeline counter progress. */
+    gm_pm4_ib_ring_t ring;
+    gm_pm4_ib_ring_init(&ring, 2048u);
+    uint32_t off0 = 0u, tok0 = 0u, off1 = 0u, tok1 = 0u;
+    assert(gm_pm4_ib_ring_alloc(&ring, 1024u, &off0, &tok0));
+    gm_pm4_ib_ring_commit_timeline(&ring, tok0, RDNA4N_HW_IP_COMPUTE, 0ull, 0x502u, 21ull, true);
+    assert(gm_pm4_ib_ring_alloc(&ring, 1024u, &off1, &tok1));
+    gm_pm4_ib_ring_commit_timeline(&ring, tok1, RDNA4N_HW_IP_GFX, 0ull, 0x501u, 14ull, true);
+
+    /* Ring is now full; seqno reclaim MUST NOT prematurely free deferred slots with seq == 0! */
+    uint32_t off2 = 0u, tok2 = 0u;
+    assert(!gm_pm4_ib_ring_alloc(&ring, 256u, &off2, &tok2));
+    assert(gm_pm4_ib_ring_reclaim(&ring, RDNA4N_HW_IP_COMPUTE, UINT64_MAX) == 0u);
+    assert(gm_pm4_ib_ring_reclaim(&ring, UINT32_MAX, UINT64_MAX) == 0u);
+    assert(ring.in_use == 2048u);
+
+    /* Timeline query while GPU is still at compute=20, gfx=13 -> 0 reclaimed. */
+    mock_tl_counters_t cnt = { .gfx_completed = 13ull, .compute_completed = 20ull };
+    assert(gm_pm4_ib_ring_reclaim_query(&ring, mock_query_tl_counter, &cnt) == 0u);
+    assert(ring.in_use == 2048u);
+
+    /* Compute timeline reaches 21 -> slot 0 reclaimed, slot 1 still pending (gfx=13 < 14). */
+    cnt.compute_completed = 21ull;
+    assert(gm_pm4_ib_ring_reclaim_query(&ring, mock_query_tl_counter, &cnt) == 1u);
+    assert(ring.in_use == 1024u);
+
+    /* Gfx timeline reaches 14 -> slot 1 reclaimed, ring empty and reusable! */
+    cnt.gfx_completed = 14ull;
+    assert(gm_pm4_ib_ring_reclaim_query(&ring, mock_query_tl_counter, &cnt) == 1u);
+    assert(ring.in_use == 0u);
+    assert(gm_pm4_ib_ring_alloc(&ring, 512u, &off2, &tok2));
+    gm_pm4_ib_ring_abort(&ring, tok2);
+    assert(ring.in_use == 0u);
+    gm_pm4_ib_ring_destroy(&ring);
+
+    gm_hotpath_router_destroy(&router);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mock));
+    mock_vk_destroy(&mock);
+}
+
 int main(void) {
     assert(gm_hotpath_parse_ws_mode(NULL) == GM_PM4_WS2D_MODE_COMPUTE_2D);
     assert(gm_hotpath_parse_ws_mode("compute") == GM_PM4_WS2D_MODE_COMPUTE_2D);
@@ -800,6 +1080,7 @@ int main(void) {
     test_desc_buffer_exhaustion_blocks_unbound_draw();
     test_unified_layout_raw_memory_barrier();
     test_memoryless_sampled_rejection_and_non_elf_binary();
+    test_aco_export_and_gpu_timeline_seg_chain_and_deferred_ring();
     printf("PASS test-core-hotpath-wiring\n");
     return 0;
 }

@@ -192,6 +192,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     _lock = [NSLock new];
     _owned = [NSMutableArray array];
     _variants = [NSMutableDictionary dictionary];
+    _pm4Variants = [NSMutableDictionary dictionary];
     _icbVariants = [NSMutableDictionary dictionary];
     NSString *sha = rdna4_fn_sha(fn);
     if (sha) {
@@ -354,7 +355,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
 }
 - (instancetype)initWithDevice:(id)dev function:(id)fn spv:(NSData *)spv metaData:(NSData *)metaData meta:(NSDictionary *)meta fname:(NSString *)fname error:(NSError **)err {
     self = [super init]; if (!self) return nil;
-    _dev = dev; _lock = [NSLock new]; _variants = [NSMutableDictionary dictionary]; _icbVariants = [NSMutableDictionary dictionary]; _owned = [NSMutableArray array];
+    _dev = dev; _lock = [NSLock new]; _variants = [NSMutableDictionary dictionary]; _pm4Variants = [NSMutableDictionary dictionary]; _icbVariants = [NSMutableDictionary dictionary]; _owned = [NSMutableArray array];
     if (!spv) { if (err) *err = rdna4_err(41, @"compute function SPIR-V is nil"); return nil; }
     if (!fname) fname = @"?";
     if (!rdna4_radv_open(err)) return nil;
@@ -636,23 +637,17 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
                         extent[0], extent[1], extent[2]);
     return YES;
 }
-- (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t *)l multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLens tgCount:(uint32_t)tgCount {
-    return [self rdna4V4PipelineForLocal:l multiRegion:multiRegion tgLengths:tgLens tgCount:tgCount sparseLo:0ull sparseHi:0ull];
-}
-- (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t *)l multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLens tgCount:(uint32_t)tgCount sparseLo:(uint64_t)sparseLo sparseHi:(uint64_t)sparseHi {
-    const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(&_v4Plan, RDNA4X_V4_STAGE_KERNEL);
-    if (!sp || !l) return VK_NULL_HANDLE;
-    rdna4dc_caps caps = rdna4_device_caps();
-    if (!rdna4dc_workgroup_ok(&caps, l[0], l[1], l[2])) {
-        RDNA4LOG("v4 compute pipeline: local size %u,%u,%u exceeds device limits", l[0], l[1], l[2]);
-        return VK_NULL_HANDLE;
-    }
-    if (_mode == 0 && (l[0] != _local[0] || l[1] != _local[1] || l[2] != _local[2])) {
-        RDNA4LOG("v4 compute pipeline: fixed local size %u,%u,%u != requested %u,%u,%u",
-                 _local[0], _local[1], _local[2], l[0], l[1], l[2]);
-        return VK_NULL_HANDLE;
-    }
-    uint64_t key = _mode ? ((uint64_t)l[0] | ((uint64_t)l[1] << 20) | ((uint64_t)l[2] << 40) | ((uint64_t)(multiRegion ? 1u : 0u) << 62)) : 0ull;
+static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
+                                               int mode,
+                                               const uint32_t *l,
+                                               BOOL multiRegion,
+                                               const uint32_t *tgLens,
+                                               uint32_t tgCount,
+                                               uint64_t sparseLo,
+                                               uint64_t sparseHi) {
+    uint64_t key = mode ? ((uint64_t)l[0] | ((uint64_t)l[1] << 20) | ((uint64_t)l[2] << 40) |
+                           ((uint64_t)(multiRegion ? 1u : 0u) << 62))
+                        : 0ull;
     NSMutableArray *ka = nil;
     for (uint32_t i = 0; i < sp->nspec; i++) {
         if (sp->spec[i].kind == RDNA4X_V4_SPEC_TG_LENGTH) {
@@ -669,7 +664,26 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
             [ka addObject:@(val)];
         }
     }
-    id<NSCopying> k = ka ? (id<NSCopying>)[ka copy] : (id<NSCopying>)@(key);
+    return ka ? (id<NSCopying>)[ka copy] : (id<NSCopying>)@(key);
+}
+
+- (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t *)l multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLens tgCount:(uint32_t)tgCount {
+    return [self rdna4V4PipelineForLocal:l multiRegion:multiRegion tgLengths:tgLens tgCount:tgCount sparseLo:0ull sparseHi:0ull];
+}
+- (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t *)l multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLens tgCount:(uint32_t)tgCount sparseLo:(uint64_t)sparseLo sparseHi:(uint64_t)sparseHi {
+    const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(&_v4Plan, RDNA4X_V4_STAGE_KERNEL);
+    if (!sp || !l) return VK_NULL_HANDLE;
+    rdna4dc_caps caps = rdna4_device_caps();
+    if (!rdna4dc_workgroup_ok(&caps, l[0], l[1], l[2])) {
+        RDNA4LOG("v4 compute pipeline: local size %u,%u,%u exceeds device limits", l[0], l[1], l[2]);
+        return VK_NULL_HANDLE;
+    }
+    if (_mode == 0 && (l[0] != _local[0] || l[1] != _local[1] || l[2] != _local[2])) {
+        RDNA4LOG("v4 compute pipeline: fixed local size %u,%u,%u != requested %u,%u,%u",
+                 _local[0], _local[1], _local[2], l[0], l[1], l[2]);
+        return VK_NULL_HANDLE;
+    }
+    id<NSCopying> k = gm_v4_compute_variant_key(sp, _mode, l, multiRegion, tgLens, tgCount, sparseLo, sparseHi);
     uint64_t compileNs = 0; BOOL compiledOk = NO;
     [_lock lock];
     NSValue *v = _variants[k];
@@ -714,17 +728,6 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
             &mlasFlags2, NULL, (_v4Plan.uses_multi_level_rt && RDNA4R.multiLevelRayTracing) ? 1 : 0);
         const BOOL useDescBuf = gm_v4_plan_uses_desc_buf(&_v4Plan);
         _useDescBuf = useDescBuf;
-#ifdef VK_KHR_PIPELINE_BINARY_EXTENSION_NAME
-        VkPipelineCreateFlags2CreateInfo binFlags2 = {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO,
-            .pNext = pipeNext,
-            .flags = (useDescBuf ? (VkPipelineCreateFlags2)VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0ull) |
-                     (RDNA4R.pipelineBinary ? VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR : 0ull),
-        };
-        if (RDNA4R.pipelineBinary && !pipeNext) {
-            pipeNext = &binFlags2;
-        }
-#endif
         VkPipelineCreationFeedback pipeFb = {0};
         VkPipelineCreationFeedback stageFb = {0};
         VkPipelineCreationFeedbackCreateInfo fbInfo = {
@@ -770,15 +773,15 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
             compiledOk = YES;
             v = [NSValue valueWithPointer:(void *)p];
             _variants[k] = v;
-            /* Best-effort VK_KHR_pipeline_binary / ACO binary export into native PM4 cache
-             * (fail-closed: _pm4Shader remains NULL and encoder stays on RADV if unavailable). */
-            if (!_pm4Shader && RDNA4R.pm4CacheReady && _spv.length > 0u) {
-                if (!_pm4KeyValid) {
-                    gm_pm4_sha256(_spv.bytes, _spv.length, _pm4Key);
-                    _pm4KeyValid = YES;
+            /* Export resident Mesa 27 ACO compute ISA VA + register/SGPR ABI while keeping
+             * VkPipeline p alive in _variants[k] so code_va remains resident until dealloc. */
+            if (RDNA4R.hotpathRouter.pm4_compute_enabled && _pm4Variants) {
+                radv_darwin_compute_pm4_v1 pm4Info;
+                if (gm_hotpath_export_compute_pm4(&RDNA4R.hotpathRouter, p, &pm4Info, NULL)) {
+                    _pm4Variants[k] = [NSData dataWithBytes:&pm4Info length:sizeof(pm4Info)];
+                } else {
+                    _pm4Variants[k] = [NSNull null];
                 }
-                _pm4Shader = gm_hotpath_ingest_vk_pipeline_binary(
-                    &RDNA4R.hotpathRouter, p, _pm4Key, NULL);
             }
             if (_nCompiledLocals < 32u) {
                 BOOL seen = NO;
@@ -799,6 +802,34 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     [_lock unlock];
     if (compiledOk) rdna4_pc_maybe_save_after_compile(compileNs, "compute-v4-compile");
     return v ? (VkPipeline)v.pointerValue : VK_NULL_HANDLE;
+}
+- (BOOL)rdna4V4PM4ExportForLocal:(const uint32_t[3])local multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLengths tgCount:(uint32_t)tgCount outInfo:(radv_darwin_compute_pm4_v1 *)outInfo {
+    if (outInfo) memset(outInfo, 0, sizeof(*outInfo));
+    if (!outInfo || !local || !_isV4 || !RDNA4R.hotpathRouter.pm4_compute_enabled) return NO;
+    const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(&_v4Plan, RDNA4X_V4_STAGE_KERNEL);
+    if (!sp) return NO;
+    VkPipeline p = [self rdna4V4PipelineForLocal:local multiRegion:multiRegion tgLengths:tgLengths tgCount:tgCount];
+    if (p == VK_NULL_HANDLE) return NO;
+    id<NSCopying> k = gm_v4_compute_variant_key(sp, _mode, local, multiRegion, tgLengths, tgCount, 0ull, 0ull);
+    BOOL ok = NO;
+    [_lock lock];
+    if (!_pm4Variants) _pm4Variants = [NSMutableDictionary dictionary];
+    id cached = _pm4Variants[k];
+    if (!cached) {
+        radv_darwin_compute_pm4_v1 info;
+        if (gm_hotpath_export_compute_pm4(&RDNA4R.hotpathRouter, p, &info, NULL)) {
+            cached = [NSData dataWithBytes:&info length:sizeof(info)];
+        } else {
+            cached = [NSNull null];
+        }
+        _pm4Variants[k] = cached;
+    }
+    if ([cached isKindOfClass:NSData.class] && [(NSData *)cached length] == sizeof(*outInfo)) {
+        memcpy(outInfo, [(NSData *)cached bytes], sizeof(*outInfo));
+        ok = YES;
+    }
+    [_lock unlock];
+    return ok;
 }
 - (BOOL)rdna4TraceExtent:(const uint32_t *)grid local:(const uint32_t *)local exact:(BOOL)exact extent:(uint32_t *)extent {
     return _tracePipeline && rdna4rtr_trace_extent(&RDNA4R.traceProperties, &RDNA4R.traceLimits, grid, local, exact, extent);

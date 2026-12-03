@@ -197,6 +197,7 @@ static inline GM_HOT void gm_fast_mutex_unlock(gm_fast_mutex_t *m) {
 }
 
 #ifdef GM_HAS_VULKAN
+#include "gm_radv_darwin_abi.h"
 /* Complete Vulkan dispatch table injected from either libvulkan_radeon or Mock VkDevice. */
 typedef struct gm_vk_dispatch {
     PFN_vkGetInstanceProcAddr                        get_instance_proc_addr;
@@ -365,6 +366,10 @@ typedef struct gm_vk_dispatch {
     PFN_vkReleaseCapturedPipelineDataKHR             release_captured_pipeline_data;
 #endif
     void (*radv_set_service_class)(const char *service_class);
+    gm_radv_export_compute_pm4_v1_fn       radv_export_compute_pm4_v1;
+    gm_radv_export_timeline_syncobj_v1_fn  radv_export_timeline_syncobj_v1;
+    gm_radv_submit_compute_pm4_v1_fn       radv_submit_compute_pm4_v1;
+    gm_radv_wait_seqno_v1_fn               radv_wait_seqno_v1;
 } gm_vk_dispatch_t;
 #endif /* GM_HAS_VULKAN */
 

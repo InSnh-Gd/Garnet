@@ -988,7 +988,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     if (idx >= 31u) return;
     if (vft) {
         [_cb rdna4Retain:vft];
-        [_cb rdna4MarkIndirectAddressing];
+        [_cb rdna4MarkIndirectArgbufOrRT];
         if ([vft respondsToSelector:@selector(rdna4BackingBuffer)]) {
             id buf = ((id (*)(id, SEL))objc_msgSend)(vft, @selector(rdna4BackingBuffer));
             [self setVertexBuffer:buf offset:0 atIndex:idx];
@@ -1010,7 +1010,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     if (ift) {
         _vIftMask |= (1u << idx);
         [_cb rdna4Retain:ift];
-        [_cb rdna4MarkIndirectAddressing];
+        [_cb rdna4MarkIndirectArgbufOrRT];
         if ([ift respondsToSelector:@selector(rdna4BackingBuffer)]) {
             id buf = ((id (*)(id, SEL))objc_msgSend)(ift, @selector(rdna4BackingBuffer));
             [self setVertexBuffer:buf offset:0 atIndex:idx];
@@ -1124,7 +1124,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     if (idx >= 31u) return;
     if (vft) {
         [_cb rdna4Retain:vft];
-        [_cb rdna4MarkIndirectAddressing];
+        [_cb rdna4MarkIndirectArgbufOrRT];
         if ([vft respondsToSelector:@selector(rdna4BackingBuffer)]) {
             id buf = ((id (*)(id, SEL))objc_msgSend)(vft, @selector(rdna4BackingBuffer));
             [self setFragmentBuffer:buf offset:0 atIndex:idx];
@@ -1146,7 +1146,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     if (ift) {
         _fIftMask |= (1u << idx);
         [_cb rdna4Retain:ift];
-        [_cb rdna4MarkIndirectAddressing];
+        [_cb rdna4MarkIndirectArgbufOrRT];
         if ([ift respondsToSelector:@selector(rdna4BackingBuffer)]) {
             id buf = ((id (*)(id, SEL))objc_msgSend)(ift, @selector(rdna4BackingBuffer));
             [self setFragmentBuffer:buf offset:0 atIndex:idx];
@@ -1271,15 +1271,20 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
             for (uint32_t i = 0u; i < nsc; ++i) {
                 scs[i] = gm_mtl_to_vk_scissor(_extraSrs[i]);
             }
-            (void)gm_so_cmd_emit_mandatory_state(
-                &RDNA4R.coreDev, cmd,
-                nvp, vkvs, nsc, scs,
-                _pso->_rasterizerDisabled ? true : false,
-                _pso->_pc.depthBias ? true : false,
-                (VkSampleCountFlagBits)(_pso->_pc.samples ? _pso->_pc.samples : 1u),
-                0xFFFFFFFFu,
-                _pso->_alphaToOne ? true : false,
-                false);
+            if (!gm_so_cmd_emit_mandatory_state_ex(
+                    &RDNA4R.coreDev, cmd,
+                    nvp, vkvs, nsc, scs,
+                    _pso->_rasterizerDisabled ? true : false,
+                    _pso->_pc.depthBias ? true : false,
+                    (VkSampleCountFlagBits)(_pso->_pc.samples ? _pso->_pc.samples : 1u),
+                    0xFFFFFFFFu,
+                    _pso->_alphaToOne ? true : false,
+                    false,
+                    &_pso->_soVertexInput,
+                    _vbufStrides,
+                    31u)) {
+                return NO;
+            }
             (void)gm_eds3_flush(&RDNA4R.coreDev, cmd, &_eds3);
         } else {
             if (_boundShaderObj) {
@@ -1545,7 +1550,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)range {
     if (!icb) return;
-    [_cb rdna4MarkIndirectAddressing];
+    [_cb rdna4MarkIndirectArgbufOrRT];
     if ([icb respondsToSelector:@selector(rdna4ExecuteOnEncoder:range:)]) {
         ((void (*)(id, SEL, id, NSRange))objc_msgSend)(icb, @selector(rdna4ExecuteOnEncoder:range:), self, range);
     }
@@ -1555,7 +1560,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
                  indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer
            indirectBufferOffset:(NSUInteger)indirectBufferOffset {
     if (!icb || !indirectRangeBuffer) return;
-    [_cb rdna4MarkIndirectAddressing];
+    [_cb rdna4MarkIndirectArgbufOrRT];
     if ([icb respondsToSelector:@selector(rdna4ExecuteICBGPU:indirectBuffer:offset:)]) {
         ((void (*)(id, SEL, id, id, NSUInteger))objc_msgSend)(
             icb, @selector(rdna4ExecuteICBGPU:indirectBuffer:offset:),
@@ -1584,7 +1589,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 }
 
 - (void)useHeap:(id<MTLHeap>)heap {
-    if (heap) { [_cb rdna4Retain:heap]; [_cb rdna4MarkIndirectAddressing]; }
+    if (heap) { [_cb rdna4Retain:heap]; [_cb rdna4MarkGlobalManagedDrain]; }
 }
 
 - (void)useHeap:(id<MTLHeap>)heap stages:(MTLRenderStages)stages {

@@ -856,6 +856,10 @@ static BOOL gm_populate_radv_dispatch_preopen(void *h, gm_vk_dispatch_t *vk) {
     if (!ci) ci = dlsym(h, "vkCreateInstance");
     vk->create_instance = (PFN_vkCreateInstance)ci;
     GM_LOAD_SYM(h, radv_set_service_class, "radv_darwin_set_service_class");
+    GM_LOAD_SYM(h, radv_export_compute_pm4_v1, "radv_darwin_export_compute_pm4_v1");
+    GM_LOAD_SYM(h, radv_export_timeline_syncobj_v1, "radv_darwin_export_timeline_syncobj_v1");
+    GM_LOAD_SYM(h, radv_submit_compute_pm4_v1, "radv_darwin_submit_compute_pm4_v1");
+    GM_LOAD_SYM(h, radv_wait_seqno_v1, "radv_darwin_wait_seqno_v1");
     return vk->create_instance != NULL;
 }
 
@@ -1102,85 +1106,184 @@ static BOOL gm_alloc_bda_mapped_bo(size_t bytes, VkBuffer *outBuf, VkDeviceMemor
     return YES;
 }
 
-/* Real exported Mesa RADV Darwin winsys transport (radv_darwin_scanout.h). */
-typedef int (*gm_radv_rdna4n_call_fn)(VkDevice device, uint32_t sel,
-                                      const uint64_t *sin, uint32_t nsin,
-                                      const void *stin, size_t stinsz,
-                                      uint64_t *sout, uint32_t *nsout,
-                                      void *stout, size_t *stoutsz);
-
+/* Typed Mesa 27 RADV Darwin compute PM4 + timeline syncobj transport (radv_darwin_scanout.h). */
 typedef struct {
-    gm_radv_rdna4n_call_fn call_fn;
-    uint32_t               ctx_id;
+    gm_radv_submit_compute_pm4_v1_fn submit_fn;
+    gm_radv_wait_seqno_v1_fn         wait_fn;
 } gm_pm4_darwin_transport_t;
 
 static gm_pm4_darwin_transport_t g_pm4Transport = { 0 };
 
-static int gm_pm4_darwin_submit_ib(void *ctx, uint32_t hw_ip_type, uint32_t ctx_id,
-                                   const uint32_t *ib_dw, uint32_t len_dw, uint64_t *out_seq) {
+#define GM_PM4_TL_REG_CAP 32u
+typedef struct {
+    uint32_t    khandle;
+    VkSemaphore sem;
+} gm_pm4_tl_entry_t;
+
+static pthread_mutex_t   g_pm4TlMu = PTHREAD_MUTEX_INITIALIZER;
+static gm_pm4_tl_entry_t g_pm4TlReg[GM_PM4_TL_REG_CAP];
+
+GARNET_INTERNAL void rdna4_pm4_register_timeline_sem(uint32_t khandle, VkSemaphore sem) {
+    if (khandle == 0u || sem == VK_NULL_HANDLE) return;
+    pthread_mutex_lock(&g_pm4TlMu);
+    int freeSlot = -1;
+    for (uint32_t i = 0u; i < GM_PM4_TL_REG_CAP; ++i) {
+        if (g_pm4TlReg[i].khandle == khandle) {
+            g_pm4TlReg[i].sem = sem;
+            pthread_mutex_unlock(&g_pm4TlMu);
+            return;
+        }
+        if (freeSlot < 0 && g_pm4TlReg[i].khandle == 0u) freeSlot = (int)i;
+    }
+    if (freeSlot >= 0) {
+        g_pm4TlReg[freeSlot].khandle = khandle;
+        g_pm4TlReg[freeSlot].sem = sem;
+    }
+    pthread_mutex_unlock(&g_pm4TlMu);
+}
+
+GARNET_INTERNAL void rdna4_pm4_unregister_timeline_sem(uint32_t khandle) {
+    if (khandle == 0u) return;
+    pthread_mutex_lock(&g_pm4TlMu);
+    for (uint32_t i = 0u; i < GM_PM4_TL_REG_CAP; ++i) {
+        if (g_pm4TlReg[i].khandle == khandle) {
+            g_pm4TlReg[i].khandle = 0u;
+            g_pm4TlReg[i].sem = VK_NULL_HANDLE;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_pm4TlMu);
+}
+
+static bool gm_pm4_query_tl_counter(void *ctx, uint32_t khandle, uint64_t *out_val) {
+    (void)ctx;
+    if (out_val) *out_val = 0ull;
+    if (khandle == 0u || !out_val || !RDNA4R.ok || !RDNA4R.coreDev.vk.get_semaphore_counter_value)
+        return false;
+    VkSemaphore sem = VK_NULL_HANDLE;
+    pthread_mutex_lock(&g_pm4TlMu);
+    for (uint32_t i = 0u; i < GM_PM4_TL_REG_CAP; ++i) {
+        if (g_pm4TlReg[i].khandle == khandle) {
+            sem = g_pm4TlReg[i].sem;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_pm4TlMu);
+    if (sem == VK_NULL_HANDLE) return false;
+    uint64_t val = 0ull;
+    if (RDNA4R.coreDev.vk.get_semaphore_counter_value(RDNA4R.dev, sem, &val) != VK_SUCCESS)
+        return false;
+    *out_val = val;
+    return true;
+}
+
+GARNET_INTERNAL uint32_t rdna4_pm4_reclaim_ib_ring_timelines(void) {
+    if (!RDNA4R.ok || RDNA4R.pm4IbSize == 0u) return 0u;
+    return gm_pm4_ib_ring_reclaim_query(&RDNA4R.pm4IbRing, gm_pm4_query_tl_counter, NULL);
+}
+
+static int gm_pm4_darwin_submit_ib_timeline(void *ctx,
+                                            uint32_t hw_ip_type,
+                                            uint32_t ctx_id,
+                                            const uint32_t *ib_dw,
+                                            uint32_t len_dw,
+                                            const radv_darwin_timeline_dep_v1 *waits,
+                                            uint32_t num_waits,
+                                            const radv_darwin_timeline_dep_v1 *signals,
+                                            uint32_t num_signals,
+                                            uint64_t timeout_ns,
+                                            uint64_t *out_seq,
+                                            uint32_t *out_flags) {
+    (void)ctx_id;
+    if (out_seq) *out_seq = 0ull;
+    if (out_flags) *out_flags = 0u;
     gm_pm4_darwin_transport_t *tr = (gm_pm4_darwin_transport_t *)ctx;
-    if (!tr || !tr->call_fn || !ib_dw || len_dw == 0u || !RDNA4R.pm4IbPtr || RDNA4R.pm4IbVa == 0ull)
+    if (!tr || !tr->submit_fn || !ib_dw || len_dw == 0u || !RDNA4R.pm4IbPtr || RDNA4R.pm4IbVa == 0ull)
         return -1;
     const uint32_t bytes = len_dw * 4u;
     if (bytes > RDNA4R.pm4IbSize) return -1;
 
+    VkQueue q = VK_NULL_HANDLE;
+    uint32_t qClass = RADV_DARWIN_PM4_QUEUE_DEFAULT;
+    gm_mutex_t *qmu = NULL;
+    if (hw_ip_type == RDNA4N_HW_IP_COMPUTE) {
+        q = RDNA4R.computeQ;
+        qClass = RADV_DARWIN_PM4_QUEUE_COMPUTE;
+        qmu = &RDNA4R.coreDev.compute_q_mu;
+    } else if (hw_ip_type == RDNA4N_HW_IP_GFX) {
+        q = RDNA4R.q;
+        qClass = RADV_DARWIN_PM4_QUEUE_GFX;
+        qmu = &RDNA4R.coreDev.queue_mu;
+    } else {
+        return -1;
+    }
+    if (q == VK_NULL_HANDLE || !qmu) return -1;
+
     uint32_t off = 0u;
     uint32_t slotTok = UINT32_MAX;
     if (!gm_pm4_ib_ring_alloc(&RDNA4R.pm4IbRing, bytes, &off, &slotTok)) {
-        /* IB ring is full of unretired GPU work: fail closed to RADV (never overwrite in-flight IBs). */
-        return -1;
+        (void)rdna4_pm4_reclaim_ib_ring_timelines();
+        if (!gm_pm4_ib_ring_alloc(&RDNA4R.pm4IbRing, bytes, &off, &slotTok)) {
+            /* IB ring is full of unretired GPU work: fail closed to RADV (never overwrite in-flight IBs). */
+            return -1;
+        }
     }
     memcpy((uint8_t *)RDNA4R.pm4IbPtr + off, ib_dw, bytes);
     const uint64_t ibVa = RDNA4R.pm4IbVa + (uint64_t)off;
 
-    gm_pm4_compute_submit_frame_t frame;
-    memset(&frame, 0, sizeof(frame));
-    frame.hdr.abi = RDNA4N_ABI_VERSION;
-    frame.hdr.ctx_id = ctx_id ? ctx_id : tr->ctx_id;
-    frame.hdr.num_ibs = 1u;
-    frame.ib.va_start = ibVa;
-    frame.ib.ib_bytes = bytes;
-    frame.ib.ip_type = hw_ip_type;
-    /* Kernel n1c_submit rejects bit 6 (RDNA4N_IB_FLAG_EMIT_MEM_SYNC) with kIOReturnUnsupported;
-     * use valid kernel-accepted IB flags (0). */
-    frame.ib.flags = 0u;
-
     uint64_t seqOut = 0ull;
-    uint32_t seqCnt = 1u;
-    int rc = tr->call_fn(RDNA4R.dev, RDNA4N_SEL_SUBMIT,
-                         NULL, 0u, &frame, sizeof(frame),
-                         &seqOut, &seqCnt, NULL, NULL);
-    if (rc != 0 || seqCnt != 1u) {
+    uint32_t flagsOut = 0u;
+    radv_darwin_pm4_submit_v1 req;
+    memset(&req, 0, sizeof(req));
+    req.abi_version = RADV_DARWIN_PM4_SUBMIT_ABI_V1;
+    req.struct_size = (uint32_t)sizeof(req);
+    req.ib_va = ibVa;
+    req.ib_dwords = len_dw;
+    req.queue_class = qClass;
+    req.ib_flags = 0u;
+    req.waits = waits;
+    req.num_waits = num_waits;
+    req.signals = signals;
+    req.num_signals = num_signals;
+    req.timeout_ns = timeout_ns;
+    req.out_seqno = &seqOut;
+    req.out_flags = &flagsOut;
+
+    gm_mutex_lock(qmu);
+    int rc = tr->submit_fn(RDNA4R.dev, q, &req);
+    gm_mutex_unlock(qmu);
+    if (rc != 0) {
         gm_pm4_ib_ring_abort(&RDNA4R.pm4IbRing, slotTok);
-        return -1;
+        return rc;
     }
-    gm_pm4_ib_ring_commit(&RDNA4R.pm4IbRing, slotTok, hw_ip_type, seqOut);
+
+    const uint32_t sigKh = (num_signals > 0u && signals) ? signals[0].syncobj_handle : 0u;
+    const uint64_t sigVal = (num_signals > 0u && signals) ? signals[0].value : 0ull;
+    const bool deferred = (flagsOut & RADV_DARWIN_PM4_OUT_DEFERRED) != 0u;
+    gm_pm4_ib_ring_commit_timeline(&RDNA4R.pm4IbRing, slotTok, hw_ip_type,
+                                   seqOut, sigKh, sigVal, deferred);
     if (out_seq) *out_seq = seqOut;
+    if (out_flags) *out_flags = flagsOut;
     return 0;
+}
+
+static int gm_pm4_darwin_submit_ib(void *ctx, uint32_t hw_ip_type, uint32_t ctx_id,
+                                   const uint32_t *ib_dw, uint32_t len_dw, uint64_t *out_seq) {
+    return gm_pm4_darwin_submit_ib_timeline(ctx, hw_ip_type, ctx_id, ib_dw, len_dw,
+                                            NULL, 0u, NULL, 0u, 0ull, out_seq, NULL);
 }
 
 static int gm_pm4_darwin_wait_seq(void *ctx, uint32_t hw_ip_type, uint64_t seq, uint64_t timeout_ns) {
     gm_pm4_darwin_transport_t *tr = (gm_pm4_darwin_transport_t *)ctx;
-    if (!tr || !tr->call_fn || seq == 0ull) return 0;
-    const uint64_t sliceNs = (timeout_ns > 0ull && timeout_ns < RDNA4N_WAIT_CAP_NS)
-        ? timeout_ns : RDNA4N_WAIT_CAP_NS;
-    for (uint32_t tries = 0u; tries < 8u; ++tries) {
-        uint64_t in3[3] = { seq, sliceNs, 0ull };
-        uint64_t out3[3] = { 0ull, 0ull, 0ull };
-        uint32_t outCnt = 3u;
-        int rc = tr->call_fn(RDNA4R.dev, RDNA4N_SEL_WAITSEQ,
-                             in3, 3u, NULL, 0u,
-                             out3, &outCnt, NULL, NULL);
-        if (rc != 0) return -1;
-        if (outCnt >= 2u && out3[1] != 0ull) {
-            (void)gm_pm4_ib_ring_reclaim(&RDNA4R.pm4IbRing, hw_ip_type, out3[1]);
-        }
-        if (outCnt >= 1u && out3[0] == 0ull) {
-            (void)gm_pm4_ib_ring_reclaim(&RDNA4R.pm4IbRing, hw_ip_type, seq);
-            return 0;
-        }
+    if (!tr || !tr->wait_fn || seq == 0ull) return 0;
+    const uint32_t qClass = (hw_ip_type == RDNA4N_HW_IP_COMPUTE)
+                                ? RADV_DARWIN_PM4_QUEUE_COMPUTE
+                                : RADV_DARWIN_PM4_QUEUE_GFX;
+    int rc = tr->wait_fn(RDNA4R.dev, qClass, seq, timeout_ns);
+    if (rc == 0) {
+        (void)gm_pm4_ib_ring_reclaim(&RDNA4R.pm4IbRing, hw_ip_type, seq);
     }
-    return -1;
+    return rc;
 }
 
 static void gm_init_v030_hotpaths(void) {
@@ -1189,8 +1292,8 @@ static void gm_init_v030_hotpaths(void) {
     (void)gm_db_mgr_init(&RDNA4R.descBufMgr, &RDNA4R.coreDev,
                          GM_DB_DEFAULT_RES_RING_BYTES, GM_DB_DEFAULT_SMP_RING_BYTES);
 
-    /* Native GFX12 PM4 VRAM code-heap + IB ring (opt-in via GARNET_NATIVE_PM4=1;
-     * shares RADV's VMID via radv_darwin_rdna4n_call and fails closed to RADV). */
+    /* Native GFX12 PM4 IB ring + optional WS2D code heap (opt-in via GARNET_NATIVE_PM4=1;
+     * uses typed radv_darwin_submit_compute_pm4_v1 / radv_darwin_wait_seqno_v1 and fails closed). */
     const uint32_t gcVer = gm_hotpath_derive_gc_version(RDNA4R.coreDev.props.deviceID);
     gm_pm4_shader_cache_t *pm4CachePtr = NULL;
     gm_hotpath_submit_ops_t submitOps;
@@ -1214,32 +1317,20 @@ static void gm_init_v030_hotpaths(void) {
             }
         }
 
-        gm_radv_rdna4n_call_fn rdna4nCall = g_radvHandle
-            ? (gm_radv_rdna4n_call_fn)dlsym(g_radvHandle, "radv_darwin_rdna4n_call") : NULL;
-        if (rdna4nCall) {
-            /* Probe whether this Mesa build permits RDNA4N_SEL_CTX + RDNA4N_SEL_WAITSEQ
-             * on RADV's VMID (returns -EPERM on scanout-only Mesa builds -> fail closed). */
-            struct rdna4n_ctx ctxIn = { .op = RDNA4N_CTX_OP_ALLOC, .flags = 0u, .ctx_id = 0u, .priority = 0 };
-            struct rdna4n_ctx ctxOut = { 0 };
-            size_t ctxOutSz = sizeof(ctxOut);
-            uint64_t waitIn[3] = { 0ull, 0ull, 0ull };
-            uint64_t waitOut[3] = { 0ull, 0ull, 0ull };
-            uint32_t waitOutCnt = 3u;
-            if (rdna4nCall(RDNA4R.dev, RDNA4N_SEL_CTX, NULL, 0u, &ctxIn, sizeof(ctxIn),
-                           NULL, NULL, &ctxOut, &ctxOutSz) == 0 &&
-                rdna4nCall(RDNA4R.dev, RDNA4N_SEL_WAITSEQ, waitIn, 3u, NULL, 0u,
-                           waitOut, &waitOutCnt, NULL, NULL) == 0 &&
-                gm_alloc_bda_mapped_bo(ibRingBytes, &RDNA4R.pm4IbBuf, &RDNA4R.pm4IbMem,
-                                       &RDNA4R.pm4IbPtr, &RDNA4R.pm4IbVa)) {
-                RDNA4R.pm4IbSize = (uint32_t)ibRingBytes;
-                RDNA4R.pm4CtxId = ctxOut.ctx_id;
-                gm_pm4_ib_ring_init(&RDNA4R.pm4IbRing, (uint32_t)ibRingBytes);
-                g_pm4Transport.call_fn = rdna4nCall;
-                g_pm4Transport.ctx_id = ctxOut.ctx_id;
-                submitOps.ctx = &g_pm4Transport;
-                submitOps.submit_ib_fn = gm_pm4_darwin_submit_ib;
-                submitOps.wait_seq_fn = gm_pm4_darwin_wait_seq;
-            }
+        gm_radv_submit_compute_pm4_v1_fn submitFn = RDNA4R.coreDev.vk.radv_submit_compute_pm4_v1;
+        gm_radv_wait_seqno_v1_fn waitFn = RDNA4R.coreDev.vk.radv_wait_seqno_v1;
+        if (submitFn && waitFn &&
+            gm_alloc_bda_mapped_bo(ibRingBytes, &RDNA4R.pm4IbBuf, &RDNA4R.pm4IbMem,
+                                   &RDNA4R.pm4IbPtr, &RDNA4R.pm4IbVa)) {
+            RDNA4R.pm4IbSize = (uint32_t)ibRingBytes;
+            RDNA4R.pm4CtxId = 0u;
+            gm_pm4_ib_ring_init(&RDNA4R.pm4IbRing, (uint32_t)ibRingBytes);
+            g_pm4Transport.submit_fn = submitFn;
+            g_pm4Transport.wait_fn = waitFn;
+            submitOps.ctx = &g_pm4Transport;
+            submitOps.submit_ib_fn = gm_pm4_darwin_submit_ib;
+            submitOps.submit_ib_timeline_fn = gm_pm4_darwin_submit_ib_timeline;
+            submitOps.wait_seq_fn = gm_pm4_darwin_wait_seq;
         }
     }
 

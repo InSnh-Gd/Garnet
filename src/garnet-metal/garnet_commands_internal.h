@@ -222,7 +222,8 @@ typedef struct {
 - (void)rdna4PoolDone;
 - (void)rdna4TouchManaged:(RDNA4Buffer *)buf GM_OBJC_DIRECT;
 - (void)rdna4NoteSyncDemote:(RDNA4Buffer *)buf;
-- (void)rdna4MarkIndirectAddressing;
+- (void)rdna4MarkGlobalManagedDrain;
+- (void)rdna4MarkIndirectArgbufOrRT;
 - (BOOL)rdna4ResidencyNeedsPerDispatchScan GM_OBJC_DIRECT;
 - (NSSet *)rdna4ResidencyDeclaredResources;
 - (BOOL)rdna4QueuePM4IB:(const uint32_t *)ibDw length:(uint32_t)lenDw
