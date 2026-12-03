@@ -938,7 +938,7 @@ def command_verify_release_payload(args):
         raise IdentityError("Release payload must place GarnetAccel.kext under variants/<shortId>/ only")
 
     icd = json.loads((payload / "optional/vulkan/radeon_icd.x86_64.json").read_text(encoding="utf-8"))
-    if icd.get("file_format_version") != "1.0.0":
+    if icd.get("file_format_version") not in ("1.0.0", "1.0.1"):
         raise IdentityError("unexpected Vulkan ICD file_format_version")
     if icd.get("ICD", {}).get("library_path") != RELEASE_VULKAN_LIB:
         raise IdentityError("unexpected Vulkan ICD library_path: {!r}".format(icd.get("ICD", {}).get("library_path")))

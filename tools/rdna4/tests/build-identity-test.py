@@ -778,10 +778,11 @@ class BuildIdentityTests(unittest.TestCase):
         (payload / "optional" / "vulkan" / "radeon_icd.x86_64.json").write_text(
             json.dumps(
                 {
-                    "file_format_version": "1.0.0",
+                    "file_format_version": "1.0.1",
                     "ICD": {
                         "library_path": "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib",
-                        "api_version": "1.3.0",
+                        "api_version": "1.4.305",
+                        "is_portability_driver": False,
                     },
                 },
                 indent=2,
