@@ -77,6 +77,7 @@
 #include "sdma_user_ring.hpp"
 #include "session_seqno_page_pure.h"
 #include "timeline_syncobj.hpp"
+#include "utcl2_fault_pure.h"
 #include "vram_pressure_pure.h"
 
 namespace amdgpu {
@@ -175,9 +176,12 @@ struct Session {
     bool      ws       { false };
     bool      isApp    { false };
     bool      poisoned { false };
+    bool      faulted  { false };
     bool      guilty   { false };
     bool      hasScanout { false };
     uint64_t  appKey   { 0ull };
+    uint64_t  lastFaultAddr { 0ull };
+    uint32_t  lastFaultProt { 0u };
 
     // 4-level GFX12 page-table state (matches PtSnap/PtMem host-test boundary).
     uint16_t  blk[kArenaBlocks] {};
@@ -277,9 +281,10 @@ extern uint32_t         gPtFreeN;
 extern uint64_t         gPtGlobalBytes;
 extern uint64_t         gGlobalPrtMaps;
 
-// VMID pool & GART user-fence windows.
-extern rdna4vmid::Pool  gVmidPool;
-extern uint64_t         gFenceWinBaseMc;
+// VMID pool, UTCL2 quarantine table, & GART user-fence windows.
+extern rdna4vmid::Pool                 gVmidPool;
+extern rdna4utcl2::VmidQuarantineTable gUtcl2Quarantine;
+extern uint64_t                        gFenceWinBaseMc;
 extern uint64_t         gS3StageGartMc;
 extern uint64_t         gParkRootPa;
 extern VRAMAllocation   gParkRootVram;
@@ -667,7 +672,8 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
                               uint64_t *outSeq);
 IOReturn ring_submit_kernel(uint32_t vmid, uint64_t ibVa, uint32_t ibBytes, uint64_t *outSeq);
 IOReturn own_wait(Session *s, uint64_t timeoutNs);
-IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired);
+IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired,
+                      const bool *abortFlag = nullptr);
 void     account_retired_gfx(uint64_t retiredSeq, uint64_t nowNs);
 void     account_retired_kcq(uint64_t retiredSeq, uint64_t nowNs);
 void     ring_note_submit_stamp(uint64_t seqno, uint32_t slot, uint64_t nowNs);
@@ -681,7 +687,8 @@ IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, co
                              const timeline::GpuTimelineOp *waits, uint32_t nWaits,
                              const timeline::GpuTimelineOp *sigs, uint32_t nSigs,
                              uint64_t *outTaggedSeq);
-IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired);
+IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired,
+                  const bool *abortFlag = nullptr);
 IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId);
 
 // Buffer ops & GPU zeroing (garnet_buffer_ops.cpp)
@@ -696,6 +703,7 @@ IOReturn hang_poll();
 IOReturn hang_from_wait(uint32_t ringKind, uint32_t suspectSlot, uint32_t suspectId, const char *why);
 IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId);
 IOReturn gpu_gate(Session *s);
+void     n1c_utcl2_shutdown();
 
 // App policy & G4/G5 scheduler (garnet_app_policy.cpp)
 bool     apps_on();

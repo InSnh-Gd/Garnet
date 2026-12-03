@@ -627,8 +627,38 @@ IOReturn vmid_bind_for_submit(Session *s, uint32_t *outVmid) {
     }
 
     rdna4vmid::Grant grant {};
-    const auto gr = gVmidPool.grab(reinterpret_cast<uintptr_t>(s), s->rootPa, s->tlbSeq, grant);
-    if (gr != rdna4vmid::Result::Ok) return kIOReturnBusy;
+    auto gr = gVmidPool.grab(reinterpret_cast<uintptr_t>(s), s->rootPa, s->tlbSeq, grant);
+    if (gr != rdna4vmid::Result::Ok) {
+        // Reclaim any drained quarantined VMIDs under gVmidLock and retry once.
+        const uint64_t gfxR = gfx_seq_read();
+        const uint64_t kcqR = kcq_seq_read();
+        bool reclaimedAny = false;
+        for (uint32_t vmid = kNativeVmid + 1u; vmid <= rdna4utcl2::kLastUserVmid; ++vmid) {
+            if (!gUtcl2Quarantine.is_quarantined(vmid)) continue;
+            const auto &ent = gUtcl2Quarantine.entries[vmid];
+            bool unbound = true;
+            if (ent.ownerSlot < kMaxSessions && ent.ownerSessionId != 0u) {
+                Session *os = __atomic_load_n(&gSlot[ent.ownerSlot], __ATOMIC_ACQUIRE);
+                if (os && __atomic_load_n(&os->id, __ATOMIC_ACQUIRE) == ent.ownerSessionId &&
+                    __atomic_load_n(&os->boundVmid, __ATOMIC_ACQUIRE) == vmid) {
+                    unbound = false;
+                }
+            }
+            if (!gUtcl2Quarantine.can_reclaim(vmid, gfxR, kcqR, unbound)) continue;
+            if (gParkRootPa != 0ull) {
+                (void)program_root(vmid, gParkRootPa);
+                if (flush_vmid(vmid) != kIOReturnSuccess) continue;
+            }
+            if (gUtcl2Quarantine.reclaim(vmid, gfxR, kcqR, unbound)) {
+                (void)gVmidPool.reclaimQuarantined(vmid);
+                reclaimedAny = true;
+            }
+        }
+        if (reclaimedAny) {
+            gr = gVmidPool.grab(reinterpret_cast<uintptr_t>(s), s->rootPa, s->tlbSeq, grant);
+        }
+        if (gr != rdna4vmid::Result::Ok) return kIOReturnBusy;
+    }
 
     if (grant.rebind || s->boundVmid != grant.vmid) {
         const IOReturn rc = ctx_prepare_vmid(grant.vmid, s->rootPa);
@@ -693,6 +723,7 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
         if (!gCtx) {
             gCtx = &ctx;
             gVmidPool.init(&gfx_vmid_reached_cb, nullptr, (1u << kNativeVmid), nullptr);
+            gUtcl2Quarantine.reset();
             ensure_fence_windows_locked();
             ensure_park_root_locked();
         }
@@ -757,7 +788,10 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
     chosen->ownerPid   = proc_selfpid();
     chosen->isApp      = false;
     __atomic_store_n(&chosen->poisoned, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&chosen->faulted, false, __ATOMIC_RELEASE);
     __atomic_store_n(&chosen->guilty, false, __ATOMIC_RELEASE);
+    chosen->lastFaultAddr = 0ull;
+    chosen->lastFaultProt = 0u;
     chosen->hasScanout = false;
     chosen->appKey     = 0ull;
     chosen->nblk       = 0u;
@@ -1115,9 +1149,11 @@ void n1c_close(const N1cRef &ref, const char *how) {
         AMDGPU_LOG("native", "close slot=%u id=%u how=%s QUARANTINED/LEAKED (idleRc=0x%x hung=%u)",
                    slot, sessId, how ? how : "?", idleRc, n1c_hung() ? 1u : 0u);
     }
+    (void)n1c_reclaim_quarantined_vmids();
 }
 
 void n1c_shutdown() {
+    n1c_utcl2_shutdown();
     if (!gSessionTableLock) return;
     for (uint32_t i = 0u; i < kMaxSessions; ++i) {
         N1cRef ref {};
@@ -1431,9 +1467,9 @@ IOReturn n1c_ctx(const N1cRef &ref, const rdna4n_ctx *in, rdna4n_ctx *out) {
             rc = kIOReturnNotFound;
         } else {
             uint64_t st = 0ull;
-            if (s->poisoned || n1c_hung()) {
+            if (s->poisoned || s->faulted || n1c_hung()) {
                 st |= RDNA4N_CTX_QUERY2_RESET;
-                if (s->guilty) st |= RDNA4N_CTX_QUERY2_GUILTY;
+                if (s->guilty || s->faulted) st |= RDNA4N_CTX_QUERY2_GUILTY;
             }
             out->op    = static_cast<uint32_t>(st & 0xFFFFFFFFull);
             out->flags = static_cast<uint32_t>(st >> 32);

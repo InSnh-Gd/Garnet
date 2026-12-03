@@ -22,6 +22,7 @@ class IOUserClient;
 namespace amdgpu {
 
 struct BringupContext;
+struct IHEntry;
 
 constexpr uint32_t kN1cKextBuild = GARNET_KEXT_BUILD;
 
@@ -32,8 +33,9 @@ constexpr uint32_t kN1cSiteWriteVRAM = 2u;
 constexpr uint32_t kN1cSiteSelfTest  = 3u;
 
 struct N1cRef {
-    uint32_t slot { 0u };
-    uint32_t id   { 0u };
+    uint32_t slot     { 0u };
+    uint32_t id       { 0u };
+    uint32_t gpuIndex { 0u };
 };
 
 // ---- Engine lifecycle & global latches -------------------------------------
@@ -133,11 +135,13 @@ IOReturn n1c_app_deny_verb(uint64_t arg, uint64_t *o);
 void     n1c_note_app_sel_alias(uint32_t rawSel);
 void     n1c_app_sel_stats(bool reset, uint64_t *outExtra, uint32_t outCount);
 
-// ---- IRQ wakeup & EOP notification -----------------------------------------
+// ---- IRQ wakeup, EOP notification & UTCL2 single-VMID fault quarantine -----
 bool     n1c_irq_wait_enabled(const BringupContext *ctx);
 uint64_t n1c_irq_epoch();
 void     n1c_irq_notify();
 void     n1c_irq_relax(bool irqOn, uint64_t elapsedNs, uint64_t remainingNs, uint64_t epoch);
+void     n1c_handle_utcl2_fault(const IHEntry &entry);
+uint32_t n1c_reclaim_quarantined_vmids();
 
 // ---- Per-session GPU time accounting & compute telemetry -------------------
 void     n1c_note_session_submit(uint32_t slot, uint32_t sessId, uint64_t nowNs);

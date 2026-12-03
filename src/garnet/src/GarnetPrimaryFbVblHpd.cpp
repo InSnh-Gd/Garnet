@@ -186,9 +186,9 @@ void AMDGarnetPrimaryFramebuffer::onHardwareVbl(uint32_t otg) {
     IOLockUnlock(fFbLock);
 
     if (stormTripped) {
-        if (IOService *svc = garnet_driver_service_retained()) {
-            (void)rdna4dcn::primaryVblIrqSet(static_cast<GarnetDriver *>(svc), otg, false);
-            svc->release();
+        if (GarnetDriver *drv = retainOwnerDriver()) {
+            (void)rdna4dcn::primaryVblIrqSet(drv, otg, false);
+            drv->release();
         }
         RDNA4LOG("primary-fb: VBL IRQ storm guard tripped on otg=%u (falling back to timer)", otg);
         return;
@@ -197,6 +197,11 @@ void AMDGarnetPrimaryFramebuffer::onHardwareVbl(uint32_t otg) {
     if (proc) {
         proc(target, ref);
         __atomic_fetch_sub(&fVblInFlight, 1u, __ATOMIC_ACQ_REL);
+    }
+    // Observe VBL timestamp strictly outside fFbLock, only when scanout IRQ
+    // did not already observe this VBL (prevents double-counting vblObservations).
+    if (!rdna4dcn::scanActive()) {
+        rdna4dcn::vrrPacingObserveVbl(otg, nowNs);
     }
 }
 
@@ -268,18 +273,18 @@ void AMDGarnetPrimaryFramebuffer::onHardwareHpd(uint32_t hpd, bool isShortPulse,
     IOLockUnlock(fFbLock);
 
     if (stormTripped) {
-        if (IOService *svc = garnet_driver_service_retained()) {
-            (void)rdna4dcn::primaryHpdIrqSet(static_cast<GarnetDriver *>(svc), hpd, false);
-            svc->release();
+        if (GarnetDriver *drv = retainOwnerDriver()) {
+            (void)rdna4dcn::primaryHpdIrqSet(drv, hpd, false);
+            drv->release();
         }
         RDNA4LOG("primary-fb: HPD IRQ storm guard tripped on hpd=%u (masking pin)", hpd);
         return;
     }
 
     if (!isPrimary) {
-        if (IOService *svc = garnet_driver_service_retained()) {
-            rdna4dcn::autoSecondaryOnHpd(static_cast<GarnetDriver *>(svc), hpd, senseHigh);
-            svc->release();
+        if (GarnetDriver *drv = retainOwnerDriver()) {
+            rdna4dcn::autoSecondaryOnHpd(drv, hpd, senseHigh);
+            drv->release();
         }
         return;
     }
@@ -307,8 +312,7 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
     const bool isShort = fHpdPendingShort;
     fDisplayConnected = connected;
 
-    if (IOService *svc = garnet_driver_service_retained()) {
-        GarnetDriver *drv = static_cast<GarnetDriver *>(svc);
+    if (GarnetDriver *drv = retainOwnerDriver()) {
         if (!connected) {
             teardownAudioAndVrrLocked(drv, "hpd-unplug");
         } else {
@@ -361,7 +365,7 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                 }
             }
         }
-        svc->release();
+        drv->release();
     }
 
     ddcCfg = buildDdcHeadConfigLocked();
@@ -379,9 +383,9 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
         garnet_ddc_set_hdr_active(0u, hdrActive);
     }
     if (didRecover) {
-        if (IOService *svc = garnet_driver_service_retained()) {
-            armHardwareVblIfReady(static_cast<GarnetDriver *>(svc));
-            svc->release();
+        if (GarnetDriver *drv = retainOwnerDriver()) {
+            armHardwareVblIfReady(drv);
+            drv->release();
         }
         reprogramCursorAfterModeset();
     }

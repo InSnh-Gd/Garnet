@@ -68,6 +68,9 @@ IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, co
 
     // Independent sibling lock gKcqRingLock: executes in parallel with GFX gRingLock!
     ScopedLock rl(gKcqRingLock);
+    if (__atomic_load_n(&s->faulted, __ATOMIC_ACQUIRE) || __atomic_load_n(&s->poisoned, __ATOMIC_ACQUIRE)) {
+        return kIOReturnAborted;
+    }
     const uint64_t retired = kcq_seq_read();
     const uint64_t nowNs = n1c_now_ns();
     const uint64_t nextRaw = __atomic_load_n(&gKcqEmitted, __ATOMIC_RELAXED) + 1ull;
@@ -136,7 +139,8 @@ IOReturn kcq_submit(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint3
                                nullptr, 0u, nullptr, 0u, outTaggedSeq);
 }
 
-IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired) {
+IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired,
+                  const bool *abortFlag) {
     __atomic_fetch_add(&gKcqWaitCount, 1ull, __ATOMIC_RELAXED);
     const uint64_t startNs = n1c_now_ns();
     const uint64_t capNs = wait_timeout_ns(timeoutNs);
@@ -155,6 +159,7 @@ IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired) 
             return kIOReturnSuccess;
         }
         if (n1c_hung()) return kIOReturnAborted;
+        if (abortFlag && __atomic_load_n(abortFlag, __ATOMIC_ACQUIRE)) return kIOReturnAborted;
 
         const uint64_t elapsed = (nowNs >= startNs) ? (nowNs - startNs) : 0ull;
         if (elapsed >= capNs) {

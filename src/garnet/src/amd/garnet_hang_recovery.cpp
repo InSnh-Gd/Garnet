@@ -6,12 +6,97 @@
 // poisoning, and sticky HUNG quarantine latch.
 
 #include "garnet_submit_internal.hpp"
+#include "amdgpu_ih.h"
+#include <kern/thread_call.h>
+#include <libkern/OSAtomic.h>
 
 namespace amdgpu {
+
+rdna4utcl2::VmidQuarantineTable gUtcl2Quarantine {};
 
 namespace {
 
 volatile uint32_t gHungLatch { 0u };
+
+// Asynchronous UTCL2 ring recovery worker so blocking MES RESET_QUEUE and
+// 500 ms ring probes never run synchronously on GarnetDriver's irqWorkLoop.
+constexpr uint32_t kUtcl2RecBitGfx = 1u << 0;
+constexpr uint32_t kUtcl2RecBitKcq = 1u << 1;
+
+thread_call_t     gUtcl2RecoverCall     { nullptr };
+volatile uint32_t gUtcl2RecoverStopping { 0u };
+volatile uint32_t gUtcl2RecoverInFlight { 0u };
+volatile uint32_t gUtcl2RecoverMask     { 0u };
+volatile uint32_t gUtcl2RecoverSlot     { kMaxSessions };
+volatile uint32_t gUtcl2RecoverSessId   { 0u };
+
+void utcl2_async_recover_cb(thread_call_param_t, thread_call_param_t) {
+    __atomic_fetch_add(&gUtcl2RecoverInFlight, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gUtcl2RecoverStopping, __ATOMIC_SEQ_CST) == 0u && !n1c_hung()) {
+        for (;;) {
+            const uint32_t mask = __atomic_exchange_n(&gUtcl2RecoverMask, 0u, __ATOMIC_ACQ_REL);
+            if (mask == 0u || __atomic_load_n(&gUtcl2RecoverStopping, __ATOMIC_SEQ_CST) != 0u || n1c_hung()) {
+                break;
+            }
+            const uint32_t slot   = __atomic_load_n(&gUtcl2RecoverSlot, __ATOMIC_ACQUIRE);
+            const uint32_t sessId = __atomic_load_n(&gUtcl2RecoverSessId, __ATOMIC_ACQUIRE);
+            if ((mask & kUtcl2RecBitKcq) != 0u) {
+                (void)kcq_recover("utcl2-kcq-stall", slot, sessId);
+            }
+            if ((mask & kUtcl2RecBitGfx) != 0u && !n1c_hung()) {
+                (void)g2_recover("utcl2-gfx-stall", slot, sessId);
+            }
+        }
+    }
+    __atomic_fetch_sub(&gUtcl2RecoverInFlight, 1u, __ATOMIC_RELEASE);
+}
+
+void schedule_utcl2_async_recovery(uint32_t bit, uint32_t ownerSlot, uint32_t ownerSessId) {
+    if (__atomic_load_n(&gUtcl2RecoverStopping, __ATOMIC_SEQ_CST) != 0u) return;
+    thread_call_t call = __atomic_load_n(&gUtcl2RecoverCall, __ATOMIC_ACQUIRE);
+    if (!call) {
+        thread_call_t created = thread_call_allocate(&utcl2_async_recover_cb, nullptr);
+        if (created &&
+            !OSCompareAndSwapPtr(nullptr, created, reinterpret_cast<void *volatile *>(&gUtcl2RecoverCall))) {
+            (void)thread_call_free(created);
+        }
+        call = __atomic_load_n(&gUtcl2RecoverCall, __ATOMIC_ACQUIRE);
+    }
+    if (!call) {
+        hang_announce("utcl2-async-alloc-failed");
+        return;
+    }
+    __atomic_store_n(&gUtcl2RecoverSlot, ownerSlot, __ATOMIC_RELEASE);
+    __atomic_store_n(&gUtcl2RecoverSessId, ownerSessId, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&gUtcl2RecoverMask, bit, __ATOMIC_ACQ_REL);
+    (void)thread_call_enter(call);
+}
+
+Session *find_session_for_vmid_locked(uint32_t vmid) {
+    if (vmid == kNativeVmid) {
+        const uint32_t wsSlot = __atomic_load_n(&gWsSlot, __ATOMIC_ACQUIRE);
+        if (wsSlot < kMaxSessions) {
+            Session *ws = __atomic_load_n(&gSlot[wsSlot], __ATOMIC_ACQUIRE);
+            if (ws && __atomic_load_n(&ws->id, __ATOMIC_ACQUIRE) != 0u &&
+                __atomic_load_n(&ws->boundVmid, __ATOMIC_ACQUIRE) == kNativeVmid) {
+                return ws;
+            }
+        }
+        return nullptr;
+    }
+    if (!rdna4utcl2::is_user_vmid(vmid)) return nullptr;
+    const uintptr_t owner = gVmidPool.ownerOf(vmid);
+    for (uint32_t i = 0u; i < kMaxSessions; ++i) {
+        Session *s = __atomic_load_n(&gSlot[i], __ATOMIC_ACQUIRE);
+        if (!s || __atomic_load_n(&s->id, __ATOMIC_ACQUIRE) == 0u) continue;
+        if (owner != 0u) {
+            if (reinterpret_cast<uintptr_t>(s) == owner) return s;
+        } else if (__atomic_load_n(&s->boundVmid, __ATOMIC_ACQUIRE) == vmid) {
+            return s;
+        }
+    }
+    return nullptr;
+}
 
 } // namespace
 
@@ -196,8 +281,194 @@ IOReturn hang_from_wait(uint32_t ringKind, uint32_t suspectSlot, uint32_t suspec
 
 IOReturn gpu_gate(Session *s) {
     if (n1c_hung()) return kIOReturnAborted;
-    if (s && __atomic_load_n(&s->poisoned, __ATOMIC_ACQUIRE)) return kIOReturnAborted;
+    if (s && (__atomic_load_n(&s->poisoned, __ATOMIC_ACQUIRE) ||
+              __atomic_load_n(&s->faulted, __ATOMIC_ACQUIRE))) {
+        return kIOReturnAborted;
+    }
     return kIOReturnSuccess;
+}
+
+void n1c_handle_utcl2_fault(const IHEntry &entry) {
+    rdna4utcl2::Utcl2FaultPacket pkt {};
+    if (!rdna4utcl2::decode_ih_fault_fields(
+            entry.client_id, entry.src_id, entry.ring_id,
+            entry.vmid, entry.vmid_src, entry.timestamp,
+            entry.pasid, entry.node_id, entry.src_data, &pkt)) {
+        return;
+    }
+    if (!gCtx || !gCtx->dev || !gVmidLock) return;
+
+    // Read GFX12 GCVM_L2_PROTECTION_FAULT_STATUS_LO32/HI32 BEFORE clearing so
+    // hardware FED/UCE/permission flags are observed accurately.
+    uint32_t faultLo = 0u, faultHi = 0u;
+    fault_snap(&faultLo, &faultHi, nullptr);
+    rdna4utcl2::apply_mmio_fault_status(pkt, faultLo, faultHi);
+
+    const uint64_t nowNs = n1c_now_ns();
+    bool gfxStalled = false;
+    bool kcqStalled = false;
+    uint64_t gfxAttempts = 0ull;
+    uint64_t kcqAttempts = 0ull;
+
+    // Inspect ring owner logs and recovery counters under their owning ring locks
+    // (respecting gRingLock/gKcqRingLock -> gHangLock order; never nested inside gVmidLock).
+    {
+        ScopedLock rl(gRingLock);
+        gfxAttempts = gG2Stat.attempts;
+        const uint64_t gfxE = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
+        const uint64_t gfxR = gfx_seq_read();
+        const rdna4native::g2::Guilty gGfx = rdna4native::g2::guilty_of(gOwners, gfxR, gfxE);
+        if (gGfx.known && gGfx.vmid == pkt.vmid) {
+            ScopedLock hl(gHangLock);
+            gfxStalled = hang_detect(gHang, gfxR, gfxE, nowNs);
+        }
+    }
+    {
+        ScopedLock kl(gKcqRingLock);
+        kcqAttempts = gKcqResetStat.attempts;
+        const uint64_t kcqE = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
+        const uint64_t kcqR = kcq_seq_read();
+        const rdna4native::g2::Guilty gKcq = rdna4native::g2::guilty_of(gKcqOwners, kcqR, kcqE);
+        if (gKcq.known && gKcq.vmid == pkt.vmid) {
+            ScopedLock hl(gHangLock);
+            kcqStalled = hang_detect(gKcqHang, kcqR, kcqE, nowNs);
+        }
+    }
+
+    rdna4utcl2::FaultDecision decision {};
+    uint32_t ownerSlot = kMaxSessions;
+    uint32_t ownerSessId = 0u;
+    bool newlyQuarantined = false;
+
+    {
+        ScopedLock vl(gVmidLock);
+        Session *ownerSess = find_session_for_vmid_locked(pkt.vmid);
+        rdna4utcl2::FaultContext fctx {};
+        fctx.ownerFound          = (ownerSess != nullptr);
+        fctx.ownerIsWs           = (ownerSess != nullptr) && ownerSess->ws;
+        fctx.alreadyQuarantined  = gUtcl2Quarantine.is_quarantined(pkt.vmid);
+        fctx.gfxRingStalled      = gfxStalled;
+        fctx.kcqRingStalled      = kcqStalled;
+        fctx.mesAvailable        = gCtx->mes.sched_ucode_loaded;
+        fctx.gfxRecoveryAttempts = gfxAttempts;
+        fctx.kcqRecoveryAttempts = kcqAttempts;
+        fctx.maxRecoveries       = rdna4native::g2::kMaxAutoRecoveries;
+
+        decision = rdna4utcl2::decide_fault_action(pkt, fctx);
+
+        if (ownerSess) {
+            ownerSlot   = ownerSess->slot;
+            ownerSessId = __atomic_load_n(&ownerSess->id, __ATOMIC_ACQUIRE);
+            if (decision.markSessionFaulted) {
+                __atomic_store_n(&ownerSess->lastFaultAddr, pkt.addr, __ATOMIC_RELAXED);
+                __atomic_store_n(&ownerSess->lastFaultProt, static_cast<uint32_t>(pkt.prot), __ATOMIC_RELAXED);
+                __atomic_store_n(&ownerSess->faulted, true, __ATOMIC_RELEASE);
+                __atomic_store_n(&ownerSess->poisoned, true, __ATOMIC_RELEASE);
+                __atomic_store_n(&ownerSess->guilty, true, __ATOMIC_RELEASE);
+            }
+        }
+
+        if (decision.action == rdna4utcl2::FaultAction::EscalateFullHang) {
+            gUtcl2Quarantine.note_escalation();
+        } else if (decision.action != rdna4utcl2::FaultAction::Ignore) {
+            if (rdna4utcl2::is_pooled_user_vmid(pkt.vmid)) {
+                if (!ownerSess || !gVmidPool.quarantine(reinterpret_cast<uintptr_t>(ownerSess), pkt.vmid)) {
+                    (void)gVmidPool.quarantineVmid(pkt.vmid);
+                }
+            }
+            // Sample emitted watermarks under gVmidLock AFTER marking session->faulted and
+            // quarantining the VMID so no racing submit can escape drainGfxSeq/drainKcqSeq.
+            const uint64_t drainGfxE = __atomic_load_n(&gGfxEmitted, __ATOMIC_SEQ_CST);
+            const uint64_t drainKcqE = __atomic_load_n(&gKcqEmitted, __ATOMIC_SEQ_CST);
+            newlyQuarantined = gUtcl2Quarantine.mark_quarantined(
+                pkt.vmid, ownerSlot, ownerSessId, pkt, drainGfxE, drainKcqE, nowNs);
+            if (decision.parkVmidRoot && gParkRootPa != 0ull) {
+                (void)program_root(pkt.vmid, gParkRootPa);
+                (void)flush_vmid(pkt.vmid);
+            }
+        }
+    }
+
+    if (decision.clearVmFaultRegs) {
+        gmc_clear_vm_faults(*gCtx->dev, gCtx->gmc);
+    }
+
+    if (decision.action == rdna4utcl2::FaultAction::EscalateFullHang) {
+        AMDGPU_LOG("hang", "utcl2: fatal escalation vmid=%u reason=%u client=0x%02x pasid=%u addr=0x%llx prot=0x%02x rw=%u fed=%u uce=%u",
+                   pkt.vmid, static_cast<uint32_t>(decision.escalationReason),
+                   pkt.clientId, pkt.pasid,
+                   static_cast<unsigned long long>(pkt.addr), pkt.prot,
+                   pkt.rw ? 1u : 0u, pkt.fed ? 1u : 0u, pkt.uce ? 1u : 0u);
+        hang_announce(pkt.vmid == rdna4utcl2::kKernelVmid ? "utcl2-vmid0-kernel-fault" : "utcl2-fatal-fault");
+        return;
+    }
+
+    if (decision.action == rdna4utcl2::FaultAction::Ignore) {
+        return;
+    }
+
+    if (newlyQuarantined) {
+        AMDGPU_LOG("hang", "utcl2: isolated vmid=%u slot=%u id=%u client=0x%02x pasid=%u addr=0x%llx prot=0x%02x rw=%u",
+                   pkt.vmid, ownerSlot, ownerSessId, pkt.clientId, pkt.pasid,
+                   static_cast<unsigned long long>(pkt.addr), pkt.prot, pkt.rw ? 1u : 0u);
+    }
+    n1c_irq_notify();
+
+    // Defer blocking MES RESET_QUEUE + ring probe off irqWorkLoop via thread_call.
+    if (decision.action == rdna4utcl2::FaultAction::QuarantineAndResetKcq) {
+        schedule_utcl2_async_recovery(kUtcl2RecBitKcq, ownerSlot, ownerSessId);
+    } else if (decision.action == rdna4utcl2::FaultAction::QuarantineAndResetGfx) {
+        schedule_utcl2_async_recovery(kUtcl2RecBitGfx, ownerSlot, ownerSessId);
+    }
+}
+
+void n1c_utcl2_shutdown() {
+    __atomic_store_n(&gUtcl2RecoverStopping, 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gUtcl2RecoverMask, 0u, __ATOMIC_RELEASE);
+    thread_call_t call = __atomic_exchange_n(&gUtcl2RecoverCall, static_cast<thread_call_t>(nullptr), __ATOMIC_ACQ_REL);
+    if (call) {
+        (void)thread_call_cancel(call);
+        for (uint32_t waitMs = 0u; waitMs < 2000u; ++waitMs) {
+            if (__atomic_load_n(&gUtcl2RecoverInFlight, __ATOMIC_SEQ_CST) == 0u) break;
+            IOSleep(1);
+        }
+        (void)thread_call_free(call);
+    }
+    __atomic_store_n(&gUtcl2RecoverStopping, 0u, __ATOMIC_RELEASE);
+}
+
+uint32_t n1c_reclaim_quarantined_vmids() {
+    if (!gCtx || !gCtx->dev || !gVmidLock || n1c_hung()) return 0u;
+    const uint64_t gfxR = gfx_seq_read();
+    const uint64_t kcqR = kcq_seq_read();
+    uint32_t reclaimed = 0u;
+
+    ScopedLock vl(gVmidLock);
+    for (uint32_t vmid = kNativeVmid + 1u; vmid <= rdna4utcl2::kLastUserVmid; ++vmid) {
+        if (!gUtcl2Quarantine.is_quarantined(vmid)) continue;
+        const auto &ent = gUtcl2Quarantine.entries[vmid];
+        bool sessionUnbound = true;
+        if (ent.ownerSlot < kMaxSessions && ent.ownerSessionId != 0u) {
+            Session *s = __atomic_load_n(&gSlot[ent.ownerSlot], __ATOMIC_ACQUIRE);
+            if (s && __atomic_load_n(&s->id, __ATOMIC_ACQUIRE) == ent.ownerSessionId &&
+                __atomic_load_n(&s->boundVmid, __ATOMIC_ACQUIRE) == vmid) {
+                sessionUnbound = false;
+            }
+        }
+        if (!gUtcl2Quarantine.can_reclaim(vmid, gfxR, kcqR, sessionUnbound)) continue;
+
+        if (gParkRootPa != 0ull) {
+            (void)program_root(vmid, gParkRootPa);
+            if (flush_vmid(vmid) != kIOReturnSuccess) {
+                continue;
+            }
+        }
+        if (gUtcl2Quarantine.reclaim(vmid, gfxR, kcqR, sessionUnbound)) {
+            (void)gVmidPool.reclaimQuarantined(vmid);
+            ++reclaimed;
+        }
+    }
+    return reclaimed;
 }
 
 // ---- G1 / G2 diagnostic verbs ----------------------------------------------

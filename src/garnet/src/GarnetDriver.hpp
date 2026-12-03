@@ -23,6 +23,7 @@
 #include "ipdiscovery.hpp"
 #include "amd/amdgpu_asic.h"
 #include "amd/amdgpu_init.h"
+#include "amd/garnet_instance_table.h"
 #include "amd/garnet_pcie_atomic_pure.h"
 #include "amd/garnet_s3_driver_pure.h"
 #include "amd/garnet_s3_lifecycle.hpp"
@@ -93,6 +94,9 @@ public:
     amdgpu::BringupContext *bringupContext() { return &bringup; }
     const amdgpu::BringupContext *bringupContext() const { return &bringup; }
     IOPCIDevice            *pci() const { return pciDevice; }
+    const amdgpu::AsicInfo *asic() const { return asicInfo; }
+    uint32_t                gpuInstanceIndex() const { return gpuIndex; }
+    uint64_t                pciRegistryId() const { return pciRegistryEntryId; }
     const IpDiscovery      &ipDisc() const { return disc; }
     bool                    interruptsArmed() const { return __atomic_load_n(&irqArmed, __ATOMIC_ACQUIRE) != 0u; }
     bool                    hasConsoleFramebuffer() const { return bootFbPhys != 0ull && bootFbWidth != 0u && bootFbHeight != 0u; }
@@ -248,6 +252,8 @@ private:
     amdgpu::DeviceContext     devCtx      {};
     amdgpu::BringupContext    bringup     {};
     const amdgpu::AsicInfo   *asicInfo { nullptr };
+    uint32_t                  gpuIndex { garnet_inst::kInvalidGpuIndex };
+    uint64_t                  pciRegistryEntryId { 0ull };
     uint16_t                  pciVendor { 0u };
     uint16_t                  pciDeviceId { 0u };
     uint8_t                   pciRevId { 0u };

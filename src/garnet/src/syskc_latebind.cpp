@@ -585,5 +585,7 @@ bool garnet_primary_fb_hdr_state(uint32_t *refWhiteNitsOut) {
 }
 void garnet_primary_fb_notify_vbl(uint32_t) {}
 void garnet_primary_fb_notify_hpd(uint32_t, bool, bool) {}
+void garnet_primary_fb_notify_vbl_for_gpu(uint32_t, uint32_t) {}
+void garnet_primary_fb_notify_hpd_for_gpu(uint32_t, uint32_t, bool, bool) {}
 IOMemoryDescriptor *rdna4_scanout_descriptor(bool) { return nullptr; }
 #endif // GARNET_BOOTKC_LATEBIND

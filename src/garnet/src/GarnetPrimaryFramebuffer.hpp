@@ -31,6 +31,8 @@ uint32_t garnet_primary_fb_active_otg();
 bool     garnet_primary_fb_hdr_state(uint32_t *refWhiteNitsOut);
 void     garnet_primary_fb_notify_vbl(uint32_t otg);
 void     garnet_primary_fb_notify_hpd(uint32_t hpd, bool isShortPulse, bool senseHigh);
+void     garnet_primary_fb_notify_vbl_for_gpu(uint32_t gpuIdx, uint32_t otg);
+void     garnet_primary_fb_notify_hpd_for_gpu(uint32_t gpuIdx, uint32_t hpd, bool isShortPulse, bool senseHigh);
 
 #if !GARNET_BOOTKC_LATEBIND
 
@@ -202,6 +204,8 @@ private:
     // Core IOKit / console / mode state
     IOPCIDevice                *fPci          { nullptr };
     IOLock                     *fFbLock       { nullptr };
+    uint32_t                    fGpuIndex     { 0xFFFFFFFFu };
+    GarnetDriver               *retainOwnerDriver() const;
     uint64_t                    fBar0Phys     { 0ull };
     uint64_t                    fBar0Size     { 0ull };
     uint64_t                    fConsolePhys  { 0ull };

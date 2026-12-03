@@ -99,8 +99,9 @@ void GarnetDriver::handleInterrupt(IOInterruptEventSource *, int) {
         const uint8_t clientId = static_cast<uint8_t>(entry.client_id & 0xFFu);
         const uint8_t srcId    = static_cast<uint8_t>(entry.src_id & 0xFFu);
 
-        // 1. Display interrupts (DCE -> VBL / HPD callbacks into AMDGarnetPrimaryFramebuffer).
-        if (rdna4dcn::ihEntry(clientId, srcId, entry.src_data[0])) {
+        // 1. Display interrupts (DCE -> VBL / HPD callbacks routed per GPU instance).
+        const uint32_t irqGpuIdx = (gpuIndex < garnet_inst::kMaxGarnetGpus) ? gpuIndex : 0u;
+        if (rdna4dcn::ihEntryForGpu(irqGpuIdx, clientId, srcId, entry.src_data[0])) {
             ++irqDce;
             continue;
         }
@@ -117,6 +118,7 @@ void GarnetDriver::handleInterrupt(IOInterruptEventSource *, int) {
                 RDNA4LOG("irq: VM fault client=0x%02x vmid=%u ring=%u data0=0x%08x data1=0x%08x",
                          clientId, entry.vmid, entry.ring_id, entry.src_data[0], entry.src_data[1]);
             }
+            amdgpu::n1c_handle_utcl2_fault(entry);
         } else if (srcId >= 183u && srcId <= 185u) {
             ++irqCpErrors;
             wakeWaiters = true;
