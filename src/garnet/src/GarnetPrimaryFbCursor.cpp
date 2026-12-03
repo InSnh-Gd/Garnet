@@ -375,16 +375,15 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorState(SInt32 x, SInt32 y, bool vi
         return kIOReturnUnsupported;
     }
 
-    GarnetDriver *drv = static_cast<GarnetDriver *>(garnet_driver_service_retained());
     IOLockLock(fCursorLock);
     if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) == 0u ||
         __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
         IOLockUnlock(fCursorLock);
-        if (drv) drv->release();
         return kIOReturnUnsupported;
     }
 
     const bool visibilityChanged = (visible != fCursorVisible);
+    const bool posChanged = (x != fCursorX || y != fCursorY);
     fCursorX = x;
     fCursorY = y;
 
@@ -392,14 +391,13 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorState(SInt32 x, SInt32 y, bool vi
         fDpmsSavedCursorVisible = visible;
         fCursorNeedsProgram = true;
         IOLockUnlock(fCursorLock);
-        if (drv) drv->release();
         return kIOReturnSuccess;
     }
 
     fCursorVisible = visible;
-    if (fCursorW == 0u || fCursorH == 0u) {
+    if (fCursorW == 0u || fCursorH == 0u ||
+        (!visibilityChanged && !fCursorNeedsProgram && (!visible || !posChanged))) {
         IOLockUnlock(fCursorLock);
-        if (drv) drv->release();
         return kIOReturnSuccess;
     }
 
@@ -410,8 +408,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorState(SInt32 x, SInt32 y, bool vi
     const uint32_t curH = fCursorH;
     IOLockUnlock(fCursorLock);
 
-    checkSubvpCursorEligibility(drv, curVis, curW, curH);
-    if (drv) drv->release();
+    if (visibilityChanged) {
+        GarnetDriver *drv = static_cast<GarnetDriver *>(garnet_driver_service_retained());
+        checkSubvpCursorEligibility(drv, curVis, curW, curH);
+        if (drv) drv->release();
+    }
     return ok ? kIOReturnSuccess : kIOReturnError;
 }
 
