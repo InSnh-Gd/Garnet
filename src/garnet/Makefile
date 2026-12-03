@@ -111,6 +111,7 @@ AMD_CPP_SRCS := $(sort $(wildcard src/amd/*.cpp))
 VCN_CPP_SRCS := $(sort $(wildcard src/vcn/*.cpp))
 
 DCN_CPP_SRCS := \
+	src/dcn/agdc_service.cpp \
 	src/dcn/dcn.cpp \
 	src/dcn/dcn_scanout_mt.cpp \
 	src/dcn/dcn_dmub_handoff.cpp \

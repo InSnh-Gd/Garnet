@@ -1,6 +1,7 @@
 // dcn_vrr.cpp: Kernel runtime wrapper for DCN 4.01 VRR / FreeSync timing & SDP control.
 #include "dcn_vrr.h"
 #include "dcn.hpp"
+#include "agdc_service.hpp"
 #include "../amd/rdna4_log.h"
 
 #include <IOKit/IOLib.h>
@@ -18,6 +19,7 @@ void vrrPublishProperties(IOService *fb, const VrrRuntimeState &st) {
 		fb->setProperty("Garnet,VrrMaxHz", static_cast<unsigned long long>(maxHz), 32u);
 		fb->setProperty("Garnet,VrrLfcEligible", st.bounds.valid && st.bounds.lfcEligible);
 	}
+	agdcPublishVrrProperties(st.rangeText, st.stateText, minHz, maxHz, st.active);
 }
 
 void vrrRefreshCapabilities(IOService *fb, VrrRuntimeState &st,
