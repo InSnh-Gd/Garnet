@@ -92,6 +92,7 @@ struct MockEnv {
     uint64_t vblDelayNs = 1000000ull;
     uint64_t nowNs = 1000000000ull;
     uint64_t nowAbs = 1000000000ull;
+    int32_t callerPid = 214;
 
     uint64_t accelAddr  = 0xFFFFFF8000100000ull;
     uint64_t dmAddr     = 0xFFFFFF8000110000ull;
@@ -238,6 +239,7 @@ struct MockEnv {
     bool known_pipe(uint64_t p) { return pipe_table_find(pipes, nPipes, p) >= 0; }
     bool armed() { return isArmed; }
     bool hung() { return isHung; }
+    int32_t caller_pid() { return callerPid; }
 
     CrashGuard &guard() { return guardSt; }
     ReloadWin &rw() { return reloadSt; }
@@ -757,6 +759,40 @@ void test_multipipe_adopt_present_and_vbl(Suite &s) {
     }
 }
 
+void test_crash_guard_same_pid_vs_restart_loop(Suite &s) {
+    MockEnv env;
+    env.setupDefaultObjects();
+    s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk && env.isArmed,
+            "adopt and arm before crash-guard check");
+
+    uint64_t ret = 0ull;
+    const uint64_t args267[2] = { 0ull, env.resAddr };
+
+    // Six rapid slot-267 calls within 3 ms from the same live WindowServer PID
+    // (virtual framebuffer probing at cold boot) must stay armed at n == 1.
+    env.callerPid = 214;
+    for (int i = 0; i < 6; ++i) {
+        env.nowNs += 500000ull; // +0.5 ms
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 267u, env.pipeAddr, args267, 2u, &ret) == 1,
+                "same-PID slot 267 handled");
+    }
+    s.check(env.isArmed && env.guardSt.n == 1u && env.autoDisarms == 0u,
+            "same-PID slot 267 burst does not trip CrashGuard");
+
+    // Two subsequent respawned WindowServer PIDs within kGuardWindowNs DO trip kAdGuard.
+    env.callerPid = 290;
+    env.nowNs += 2000000000ull; // +2 s
+    (void)hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 267u, env.pipeAddr, args267, 2u, &ret);
+    s.check(env.isArmed && env.guardSt.n == 2u,
+            "second distinct WindowServer PID advances CrashGuard to 2");
+
+    env.callerPid = 340;
+    env.nowNs += 2000000000ull; // +2 s
+    (void)hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 267u, env.pipeAddr, args267, 2u, &ret);
+    s.check(!env.isArmed && env.guardSt.n == 3u && env.lastAutoCause == kAdGuard,
+            "third distinct WindowServer PID within window trips kAdGuard auto-disarm");
+}
+
 }  // namespace
 
 int main() {
@@ -765,6 +801,7 @@ int main() {
     test_adopt_arm_and_hooks(s);
     test_adopt_null_pipe_refusal(s);
     test_multipipe_adopt_present_and_vbl(s);
+    test_crash_guard_same_pid_vs_restart_loop(s);
     std::printf("native_disp_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

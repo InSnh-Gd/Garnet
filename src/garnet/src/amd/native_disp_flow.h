@@ -24,19 +24,36 @@ struct CrashGuard {
     uint64_t ts[3];
     uint32_t n;
     uint32_t performed;
+    int32_t  lastPid;
 };
 
 inline void guard_reset(CrashGuard &g) {
     for (int i = 0; i < 3; ++i) __atomic_store_n(&g.ts[i], 0ull, __ATOMIC_RELAXED);
     __atomic_store_n(&g.performed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g.lastPid, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g.n, 0u, __ATOMIC_RELEASE);
+}
+
+inline void guard_clear_pid(CrashGuard &g) {
+    __atomic_store_n(&g.lastPid, 0, __ATOMIC_RELEASE);
+}
+
+inline void guard_note_pid(CrashGuard &g, int32_t pid) {
+    if (pid > 0) __atomic_store_n(&g.lastPid, pid, __ATOMIC_RELEASE);
 }
 
 inline void guard_on_perform(CrashGuard &g) {
     __atomic_store_n(&g.performed, 1u, __ATOMIC_RELEASE);
 }
 
-inline bool guard_on_init_fb(CrashGuard &g, uint64_t nowNs) {
+// Coalesce repeated slot-267 calls from the same live WindowServer PID
+// (CGXConstructVirtualFramebufferSet probes multiple virtual modes in one process);
+// only distinct process incarnations (or unknown PID <= 0) count toward restart trip.
+inline bool guard_on_init_fb(CrashGuard &g, uint64_t nowNs, int32_t pid) {
+    if (pid > 0) {
+        const int32_t prev = __atomic_exchange_n(&g.lastPid, pid, __ATOMIC_ACQ_REL);
+        if (prev == pid) return false;
+    }
     const uint32_t idx = __atomic_fetch_add(&g.n, 1u, __ATOMIC_ACQ_REL);
     __atomic_store_n(&g.ts[idx % 3u], nowNs, __ATOMIC_RELEASE);
     const uint64_t oldest = __atomic_load_n(&g.ts[(idx + 1u) % 3u], __ATOMIC_ACQUIRE);
@@ -539,6 +556,7 @@ inline bool auto_disarm_flow(E &e, uint32_t cause) {
 template <class E>
 inline bool ws_client_closed_flow(E &e, bool closingIsWsSession) {
     if (!ws_close_disarms(e.latch_on(), closingIsWsSession)) return false;
+    guard_clear_pid(e.guard());
     if (e.armed() && reload_tolerate_close(e)) return false;
     return auto_disarm_flow(e, kAdWsClose);
 }
@@ -559,13 +577,17 @@ inline int init_fb_flow(E &e, uint64_t pipe, uint64_t res, uint64_t *ret) {
     if (!e.wr8(pipe + kPipeActive, 1u)) return 0;
     e.note_init_fb(pipe, res);
     *ret = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(obj));
-    if (e.armed() && !reload_on_init_fb(e) && !mode_change_consume_flow(e) &&
-        guard_on_init_fb(e.guard(), e.now_ns())) {
-        e.disarm();
-        mdc_teardown(e);
-        reload_shut(e.rw());
-        mode_change_shut(e.mc());
-        e.note_autodisarm(kAdGuard);
+    if (e.armed()) {
+        const int32_t pid = e.caller_pid();
+        if (reload_on_init_fb(e) || mode_change_consume_flow(e)) {
+            guard_note_pid(e.guard(), pid);
+        } else if (guard_on_init_fb(e.guard(), e.now_ns(), pid)) {
+            e.disarm();
+            mdc_teardown(e);
+            reload_shut(e.rw());
+            mode_change_shut(e.mc());
+            e.note_autodisarm(kAdGuard);
+        }
     }
     return 1;
 }
