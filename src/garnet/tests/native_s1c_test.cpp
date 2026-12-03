@@ -98,11 +98,13 @@ void test_placement_gtt_and_seq_tags(Suite &s) {
     s.check(seq_ring_index(7u) == 0u && seq_tags_valid(RDNA4N_SEQ_LAST), "gfx seq & SEQ_LAST valid");
     s.check(!seq_tags_valid(RDNA4N_SEQ_RING_COMPUTE | RDNA4N_SEQ_RING_VCN | 1u), "dual ring bits rejected");
 
-    // GTT limits scaling
-    const GttLimits ws_lim = gtt_limits(32ull << 30, true);
-    s.check(ws_lim.cap == kGttCapLegacy && ws_lim.maxBo == kGttMaxBoLegacy, "WS uses legacy GTT cap");
+    // GTT limits scaling (WindowServer scales with host RAM and is never starved below apps)
+    const GttLimits zero_lim = gtt_limits(0ull, true);
+    s.check(zero_lim.cap == kGttCapLegacy && zero_lim.maxBo == kGttMaxBoLegacy, "unknown physmem falls back to legacy GTT cap");
     const GttLimits app_lim = gtt_limits(32ull << 30, false);
+    const GttLimits ws_lim  = gtt_limits(32ull << 30, true);
     s.check(app_lim.cap == kGttCapMax && app_lim.maxBo == kGttMaxBoMax, "32 GiB host clamps app GTT cap to 4 GiB / 1 GiB BO");
+    s.check(ws_lim.cap == app_lim.cap && ws_lim.maxBo == app_lim.maxBo, "WindowServer scales with host RAM and matches app GTT cap");
 
     // Placement validation
     s.check(place_decide(0u, 0u, RDNA4N_GEM_DOMAIN_VRAM, 0u).rc == kBadArg, "zero-size BO rejected");

@@ -193,8 +193,15 @@ static void test_managed_killswitches(void) {
     assert(gm_managed_buf_create(&mgr, 256ull << 10, false, NULL, &b) == VK_SUCCESS);
     assert(gm_managed_on_pre_encode_touch(&mgr, &b, true, true, mv.mock_clock_ns) == GM_PROMOTE_NONE);
     assert(!b.managed_dual);
-
+    VkDeviceMemory first_shadow_mem = b.shadow_mem.mem;
     gm_managed_buf_destroy(&mgr, &b, 0ull);
+    assert(pool.nrecycled == 1u);
+
+    /* Next 256 KiB Managed buffer reuses the recycled GTT shadow memory without extra allocation. */
+    gm_managed_buf_t b2;
+    assert(gm_managed_buf_create(&mgr, 256ull << 10, false, NULL, &b2) == VK_SUCCESS);
+    assert(b2.shadow_mem.mem == first_shadow_mem && b2.contents != NULL);
+    gm_managed_buf_destroy(&mgr, &b2, 0ull);
     gm_managed_mgr_destroy(&mgr);
     gm_memory_pool_destroy(&pool);
     gm_vk_device_close(&dev);
