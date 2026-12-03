@@ -20,6 +20,8 @@ extern "C" {
 
 // Keep GarnetPCIBarCompat.kext active so Full-BAR (16 GiB BAR0) hosts do not hang at PCI configuration.
 #define GARNET_DISABLE_BOOT_ARGS "garnet=0 garnet-aux=0"
+// Emergency macOS Safe Mode (-x) bypasses AuxiliaryKernelExtensions.kc before OSKext::__start runs.
+#define GARNET_SAFE_MODE_BOOT_ARGS "-x garnet=0 garnet-aux=0"
 #define GARNET_RECOVER_ACTION_UNINSTALL "uninstall"
 #define GARNET_WATCHDOG_VAR_NAME "GarnetBootWatchdog"
 #define GARNET_ESP_STATUS_VAR_NAME "GarnetRecoverEspStatus"
@@ -46,7 +48,8 @@ typedef enum garnet_recover_choice {
     GARNET_MENU_IGNORE = 0,
     GARNET_MENU_SAFE_BOOT_ONCE = 1,
     GARNET_MENU_SAFE_BOOT_UNINSTALL = 2,
-    GARNET_MENU_CANCEL = 3
+    GARNET_MENU_CANCEL = 3,
+    GARNET_MENU_SAFE_MODE_NO_AUXKC = 4
 } garnet_recover_choice_t;
 
 static inline bool garnet_recover_is_space(char c) {
@@ -69,7 +72,10 @@ static inline bool garnet_recover_has_prefix(const char *s, size_t len, const ch
  * Strip existing kill-switch targets so newly appended =0 flags are unambiguous
  * regardless of whether XNU picks the first or last occurrence.
  */
-static inline bool garnet_recover_is_strip_token(const char *tok, size_t len) {
+static inline bool garnet_recover_is_strip_token(const char *tok, size_t len, bool strip_safe_mode_x) {
+    if (strip_safe_mode_x && len == 2u && tok[0] == '-' && tok[1] == 'x') {
+        return true;
+    }
     return garnet_recover_has_prefix(tok, len, "garnet=", 7u) ||
            garnet_recover_has_prefix(tok, len, "garnet-aux=", 11u);
 }
@@ -86,20 +92,18 @@ static inline bool garnet_recover_append_bytes(char *out, size_t out_cap, size_t
     return true;
 }
 
-/*
- * Build safe boot-args from raw NVRAM bytes (may or may not be NUL-terminated).
- * Preserves unrelated tokens, strips conflicting Garnet kill-switch tokens,
- * and appends GARNET_DISABLE_BOOT_ARGS within out_cap (and GARNET_BOOT_ARGS_MAX).
- */
-static inline bool garnet_recover_build_safe_boot_args(
+static inline bool garnet_recover_build_boot_args_mode(
     const char *in,
     size_t in_len,
+    bool bypass_auxkc_safe_mode,
     char *out,
     size_t out_cap,
     size_t *out_len
 ) {
     static const char kDisable[] = GARNET_DISABLE_BOOT_ARGS;
-    const size_t disable_len = sizeof(kDisable) - 1u;
+    static const char kSafeMode[] = GARNET_SAFE_MODE_BOOT_ARGS;
+    const char *suffix = bypass_auxkc_safe_mode ? kSafeMode : kDisable;
+    const size_t suffix_len = bypass_auxkc_safe_mode ? (sizeof(kSafeMode) - 1u) : (sizeof(kDisable) - 1u);
 
     if (out == NULL || out_cap == 0u || out_len == NULL) {
         return false;
@@ -129,7 +133,7 @@ static inline bool garnet_recover_build_safe_boot_args(
                 i++;
             }
             const size_t tok_len = i - start;
-            if (garnet_recover_is_strip_token(in + start, tok_len)) {
+            if (garnet_recover_is_strip_token(in + start, tok_len, bypass_auxkc_safe_mode)) {
                 continue;
             }
             if (pos > 0u) {
@@ -151,13 +155,38 @@ static inline bool garnet_recover_build_safe_boot_args(
             return false;
         }
     }
-    if (!garnet_recover_append_bytes(out, effective_cap, &pos, kDisable, disable_len)) {
+    if (!garnet_recover_append_bytes(out, effective_cap, &pos, suffix, suffix_len)) {
         out[0] = '\0';
         return false;
     }
 
     *out_len = pos;
     return true;
+}
+
+/*
+ * Build safe boot-args from raw NVRAM bytes (may or may not be NUL-terminated).
+ * Preserves unrelated tokens, strips conflicting Garnet kill-switch tokens,
+ * and appends GARNET_DISABLE_BOOT_ARGS within out_cap (and GARNET_BOOT_ARGS_MAX).
+ */
+static inline bool garnet_recover_build_safe_boot_args(
+    const char *in,
+    size_t in_len,
+    char *out,
+    size_t out_cap,
+    size_t *out_len
+) {
+    return garnet_recover_build_boot_args_mode(in, in_len, false, out, out_cap, out_len);
+}
+
+static inline bool garnet_recover_build_safe_mode_boot_args(
+    const char *in,
+    size_t in_len,
+    char *out,
+    size_t out_cap,
+    size_t *out_len
+) {
+    return garnet_recover_build_boot_args_mode(in, in_len, true, out, out_cap, out_len);
 }
 
 static inline garnet_recover_choice_t garnet_recover_decode_key(uint16_t scan_code, uint16_t unicode_char) {
@@ -170,6 +199,9 @@ static inline garnet_recover_choice_t garnet_recover_decode_key(uint16_t scan_co
     }
     if (unicode_char == (uint16_t)'2') {
         return GARNET_MENU_SAFE_BOOT_UNINSTALL;
+    }
+    if (unicode_char == (uint16_t)'3') {
+        return GARNET_MENU_SAFE_MODE_NO_AUXKC;
     }
     return GARNET_MENU_IGNORE;
 }

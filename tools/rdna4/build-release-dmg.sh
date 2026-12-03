@@ -182,6 +182,7 @@ ${QUICKSTART_HEADER}
    - OpenCore Picker -> "Garnet: Safe Boot & Recovery" (GarnetRecover.efi):
        [1] Safe Boot Once (sets garnet=0 garnet-aux=0 in NVRAM for this boot, keeps GarnetPCIBarCompat active on Full-BAR hosts, zero ESP writes)
        [2] Safe Boot & Uninstall Garnet (restores validated config.plist.garnet-pre-garnet on the booted ESP after saving config.plist.garnet-before-recover, then uninstalls system-disk files on next macOS boot and stays on safe desktop; if no valid baseline exists, leaves ESP untouched for Restore OpenCore)
+       [3] Emergency Safe Mode (-x, sets -x garnet=0 garnet-aux=0 to bypass AuxiliaryKernelExtensions.kc completely if macOS panics during kext load (__start), zero ESP writes)
    - Manual boot-arg kill-switches & opt-in flags:
        garnet=0               Disable Garnet primary driver completely
        garnet-aux=0           Disable GarnetAccel / framebuffer integration

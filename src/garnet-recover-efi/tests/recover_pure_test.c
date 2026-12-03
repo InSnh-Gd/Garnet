@@ -90,12 +90,30 @@ static void test_exact_max_boundary(void) {
 static void test_key_decoding(void) {
     expect_true(garnet_recover_decode_key(0u, (uint16_t)'1') == GARNET_MENU_SAFE_BOOT_ONCE, "key 1 -> safe boot once");
     expect_true(garnet_recover_decode_key(0u, (uint16_t)'2') == GARNET_MENU_SAFE_BOOT_UNINSTALL, "key 2 -> uninstall");
+    expect_true(garnet_recover_decode_key(0u, (uint16_t)'3') == GARNET_MENU_SAFE_MODE_NO_AUXKC, "key 3 -> emergency safe mode (-x)");
     expect_true(garnet_recover_decode_key(GARNET_EFI_SCAN_ESC, 0u) == GARNET_MENU_CANCEL, "EFI SCAN_ESC -> cancel");
     expect_true(garnet_recover_decode_key(0u, 0x001Bu) == GARNET_MENU_CANCEL, "ASCII ESC -> cancel");
     expect_true(garnet_recover_decode_key(0u, (uint16_t)'q') == GARNET_MENU_CANCEL, "q -> cancel");
     expect_true(garnet_recover_decode_key(0u, (uint16_t)'Q') == GARNET_MENU_CANCEL, "Q -> cancel");
-    expect_true(garnet_recover_decode_key(0u, (uint16_t)'3') == GARNET_MENU_IGNORE, "other key ignored");
+    expect_true(garnet_recover_decode_key(0u, (uint16_t)'4') == GARNET_MENU_IGNORE, "other key ignored");
     expect_true(garnet_recover_decode_key(0x0001u, 0u) == GARNET_MENU_IGNORE, "arrow scan code ignored");
+}
+
+static void test_emergency_safe_mode_boot_args(void) {
+    char out[GARNET_BOOT_ARGS_BUF_SIZE];
+    size_t out_len = 0u;
+    const char *raw = "-v -x keepsyms=1 garnet=1 -xflag garnet-aux=1";
+
+    expect_true(garnet_recover_build_safe_mode_boot_args(NULL, 0u, out, sizeof(out), &out_len), "NULL safe-mode succeeds");
+    expect_str(out, GARNET_SAFE_MODE_BOOT_ARGS, "NULL safe-mode emits -x disable flags");
+
+    expect_true(garnet_recover_build_safe_mode_boot_args(raw, strlen(raw), out, sizeof(out), &out_len), "safe-mode strips duplicate -x");
+    expect_str(
+        out,
+        "-v keepsyms=1 -xflag -x garnet=0 garnet-aux=0",
+        "deduplicates exact -x without touching -xflag"
+    );
+    expect_true(out_len == strlen(out), "safe-mode out_len matches strlen");
 }
 
 static void fill_plist(uint8_t *buf, size_t len, const char *prefix, const char *suffix) {
@@ -154,6 +172,7 @@ int main(void) {
     test_buffer_overflow_refused();
     test_exact_max_boundary();
     test_key_decoding();
+    test_emergency_safe_mode_boot_args();
     test_plist_validation();
 
     if (g_failures != 0) {

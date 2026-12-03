@@ -54,6 +54,32 @@ case "$name" in
         esac
         ;;
     codesign|chown) ;;
+    nm)
+        case "${RDNA4_DEPLOY_STUB_FAIL:-}" in
+            bad-kmod-realmain-text)
+                printf '0000000000000010 D _kmod_info\n'
+                printf '0000000000000000 T __start\n'
+                printf '0000000000000020 T __stop\n'
+                printf '0000000000000040 t __realmain\n'
+                printf '0000000000000050 t __antimain\n'
+                ;;
+            bad-kmod-chkstk)
+                printf '0000000000000010 D _kmod_info\n'
+                printf '0000000000000000 T __start\n'
+                printf '0000000000000020 T __stop\n'
+                printf '00000000000000d8 d __realmain\n'
+                printf '00000000000000e0 d __antimain\n'
+                printf '                 U ___chkstk_darwin\n'
+                ;;
+            *)
+                printf '0000000000000010 D _kmod_info\n'
+                printf '0000000000000000 T __start\n'
+                printf '0000000000000020 T __stop\n'
+                printf '00000000000000d8 d __realmain\n'
+                printf '00000000000000e0 d __antimain\n'
+                ;;
+        esac
+        ;;
     plutil)
         python3 - "$@" <<'PY'
 import base64

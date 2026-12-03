@@ -1783,7 +1783,7 @@ public enum OpenCoreValidator {
                 "Comment": "Garnet Full-BAR (8/16/32 GiB) compatibility",
                 "Enabled": true,
                 "ExecutablePath": "Contents/MacOS/GarnetPCIBarCompat",
-                "MaxKernel": "",
+                "MaxKernel": "25.99.99",
                 "MinKernel": "25.0.0",
                 "PlistPath": "Contents/Info.plist"
             ])
@@ -2112,7 +2112,7 @@ public enum OpenCoreValidator {
             return """
             # Full-BAR (8/16/32 GiB) OpenCore Checklist [\(amfiMode.displayName) | \(installMode.displayName)]
             1. Copy GarnetPCIBarCompat.kext to EFI/OC/Kexts/ and add & Enable in Kernel -> Add
-               (Place AFTER Lilu/WEG/VirtualSMC; set MaxKernel="" MinKernel="25.0.0").
+               (Place AFTER Lilu/WEG/VirtualSMC; set MinKernel="25.0.0" MaxKernel="25.99.99").
             \(anchorNote)
             2. \(kextPlacementStep)
             3. Optional Recovery Tool: copy GarnetRecover.efi to EFI/OC/Tools/ and enable in Misc -> Tools (FullNvramAccess = true, RealPath = true, TextMode = true).

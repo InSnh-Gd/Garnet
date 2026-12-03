@@ -115,6 +115,7 @@ verify_bootkc_kext() {  # $1 bundle, $2 expected_id, $3 expected_exec, $4 label
         fi
     done
     codesign --verify --deep --strict "$bundle" || fail "BootKC kext signature failed: $label"
+    verify_kext_kmod_abi "$bundle" "$expected_exec" "$label"
 }
 
 kernel_add_count() {  # $1 config -> integer count
@@ -184,6 +185,13 @@ validate_bootkc_kernel_config() {  # $1 config, $2 use_anchor (0|1)
         || fail "BootKC $GARNET_BUNDLE must use MinKernel=25.0.0 MaxKernel=25.99.99"
     [ "$a_min" = 25.0.0 ] && [ "$a_max" = 25.99.99 ] \
         || fail "BootKC $ACCEL_BUNDLE must use MinKernel=25.0.0 MaxKernel=25.99.99"
+    if [ "$compat_i" -ge 0 ]; then
+        local c_min c_max
+        c_min=$(kernel_get "$cfg" "$compat_i" MinKernel 2>/dev/null || :)
+        c_max=$(kernel_get "$cfg" "$compat_i" MaxKernel 2>/dev/null || :)
+        [ "$c_min" = 25.0.0 ] && [ "$c_max" = 25.99.99 ] \
+            || fail "BootKC GarnetPCIBarCompat.kext must use MinKernel=25.0.0 MaxKernel=25.99.99"
+    fi
 }
 
 bootkc_garnet_src=
@@ -327,7 +335,7 @@ if [ "$install_mode" = bootkc ]; then
     fi
     if [ "$had_compat_enabled" -eq 1 ]; then
         kernel_delete_bundle "$next" GarnetPCIBarCompat.kext || fail 'Cannot reorder GarnetPCIBarCompat.kext'
-        kernel_insert_entry "$next" "" GarnetPCIBarCompat.kext Contents/MacOS/GarnetPCIBarCompat 25.0.0 "" "Garnet Full-BAR compatibility"
+        kernel_insert_entry "$next" "" GarnetPCIBarCompat.kext Contents/MacOS/GarnetPCIBarCompat 25.0.0 25.99.99 "Garnet Full-BAR compatibility"
     fi
     kernel_insert_entry "$next" "" "$GARNET_BUNDLE" "Contents/MacOS/$GARNET_EXECUTABLE" 25.0.0 25.99.99 "Garnet RDNA 4 driver (BootKC late-binding)"
     kernel_insert_entry "$next" "" "$ACCEL_BUNDLE" "Contents/MacOS/$ACCEL_EXECUTABLE" 25.0.0 25.99.99 "GarnetAccel trampoline (BootKC late-binding)"

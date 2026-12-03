@@ -8,6 +8,9 @@
  *       clears GarnetBootWatchdog, then restores the validated
  *       config.plist.garnet-pre-garnet baseline on the exact ESP it booted from.
  *       The current config is first saved as config.plist.garnet-before-recover.
+ *   [3] Emergency Safe Mode (-x): skips AuxiliaryKernelExtensions.kc before
+ *       OSKext::__start runs, clears pending recovery flags, and writes zero
+ *       ESP files.
  *   [Esc]/[Q] Cancel: modifies zero NVRAM variables and zero ESP files.
  */
 #include <stddef.h>
@@ -354,7 +357,7 @@ static EFI_STATUS set_esp_status(EFI_SYSTEM_TABLE *st, const char *status) {
     );
 }
 
-static EFI_STATUS apply_safe_boot_args(EFI_SYSTEM_TABLE *st) {
+static EFI_STATUS apply_safe_boot_args(EFI_SYSTEM_TABLE *st, bool bypass_auxkc_safe_mode) {
     EFI_GUID apple_guid = GARNET_APPLE_BOOT_GUID_INIT;
     char existing[GARNET_BOOT_ARGS_BUF_SIZE];
     char updated[GARNET_BOOT_ARGS_BUF_SIZE];
@@ -377,8 +380,8 @@ static EFI_STATUS apply_safe_boot_args(EFI_SYSTEM_TABLE *st) {
     }
 
     size_t updated_len = 0u;
-    if (!garnet_recover_build_safe_boot_args(
-            existing, (size_t)existing_size, updated, sizeof(updated), &updated_len)) {
+    if (!garnet_recover_build_boot_args_mode(
+            existing, (size_t)existing_size, bypass_auxkc_safe_mode, updated, sizeof(updated), &updated_len)) {
         print_str(st, u"ERROR: Updated boot-args would exceed 1023-byte limit; NVRAM unchanged.\r\n");
         return EFI_BUFFER_TOO_SMALL;
     }
@@ -831,8 +834,11 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     print_str(SystemTable, u"      booted ESP, save the current config as\r\n");
     print_str(SystemTable, u"      config.plist.garnet-before-recover, then restore and verify it.\r\n");
     print_str(SystemTable, u"      If no valid backup exists, the ESP remains untouched.\r\n\r\n");
+    print_str(SystemTable, u"  [3] Emergency Safe Mode (-x, bypass AuxKC)\r\n");
+    print_str(SystemTable, u"      Skip AuxiliaryKernelExtensions.kc completely if macOS panics\r\n");
+    print_str(SystemTable, u"      during kext load (__start); zero ESP disk writes.\r\n\r\n");
     print_str(SystemTable, u"  [Esc] / [Q] Cancel and return to OpenCore Picker\r\n\r\n");
-    print_str(SystemTable, u"Select [1], [2], or [Esc]: ");
+    print_str(SystemTable, u"Select [1], [2], [3], or [Esc]: ");
 
     EFI_INPUT_KEY key = { 0u, 0u };
     garnet_recover_choice_t choice = GARNET_MENU_IGNORE;
@@ -850,14 +856,15 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         return EFI_SUCCESS;
     }
 
-    EFI_STATUS rc = apply_safe_boot_args(SystemTable);
+    const bool bypass_auxkc_safe_mode = (choice == GARNET_MENU_SAFE_MODE_NO_AUXKC);
+    EFI_STATUS rc = apply_safe_boot_args(SystemTable, bypass_auxkc_safe_mode);
     if (rc != EFI_SUCCESS) {
         print_str(SystemTable, u"\r\nPress any key to return to OpenCore Picker...");
         (void)wait_key(SystemTable, &key);
         return rc;
     }
 
-    if (choice == GARNET_MENU_SAFE_BOOT_ONCE) {
+    if (choice == GARNET_MENU_SAFE_BOOT_ONCE || choice == GARNET_MENU_SAFE_MODE_NO_AUXKC) {
         const EFI_STATUS action_rc = clear_nvram_var(
             SystemTable->RuntimeServices, kActionName, &garnet_guid
         );
@@ -867,7 +874,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         if (action_rc != EFI_SUCCESS || status_rc != EFI_SUCCESS) {
             print_str(SystemTable, u"WARNING: Could not clear all pending recovery flags in NVRAM.\r\n");
         }
-        print_str(SystemTable, u"OK: Safe boot-args set (garnet=0 garnet-aux=0).\r\n");
+        if (bypass_auxkc_safe_mode) {
+            print_str(SystemTable, u"OK: Emergency Safe Mode boot-args set (-x garnet=0 garnet-aux=0).\r\n");
+            print_str(SystemTable, u"    macOS will bypass AuxiliaryKernelExtensions.kc on the next boot.\r\n");
+        } else {
+            print_str(SystemTable, u"OK: Safe boot-args set (garnet=0 garnet-aux=0).\r\n");
+        }
         print_str(SystemTable, u"    Pending recovery flags cleared; GarnetBootWatchdog preserved.\r\n");
         print_str(SystemTable, u"    Zero ESP disk writes were made.\r\n\r\n");
     } else {

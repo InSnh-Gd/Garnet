@@ -276,6 +276,36 @@ verify_bundle_identity() {  # $1 bundle, $2 id, $3 executable, $4 label
     actual=$(bundle_value "$bundle" CFBundleExecutable) || fail "$label has no CFBundleExecutable"
     [ "$actual" = "$expected_executable" ] || fail "$label CFBundleExecutable is $actual, expected $expected_executable"
 }
+verify_kext_kmod_abi() {  # $1 kext bundle, $2 executable, $3 label
+    local bin="$1/Contents/MacOS/$2" label=$3 nm_bin=${GARNET_NM:-} bad
+    if [ -z "$nm_bin" ]; then
+        nm_bin=$(command -v nm 2>/dev/null || :)
+    fi
+    [ -n "$nm_bin" ] || return 0
+    # Avoid macOS /usr/bin/nm xcrun CLT prompt on end-user hosts without developer tools.
+    if [ "$nm_bin" = /usr/bin/nm ] && ! xcode-select -p >/dev/null 2>&1; then
+        return 0
+    fi
+    bad=$("$nm_bin" -p "$bin" 2>/dev/null | awk '
+        NF == 2 && $1 == "U" {
+            if ($2 == "___chkstk_darwin" || $2 == "___cxa_pure_virtual" || $2 == "___udivti3" || $2 == "___divti3") {
+                print "forbidden-import:" $2
+            }
+            next
+        }
+        NF >= 3 {
+            sym[$3] = $2
+        }
+        END {
+            if (sym["_kmod_info"] !~ /^[DdBbSs]$/) print "bad-kmod-info:" (sym["_kmod_info"] ? sym["_kmod_info"] : "missing")
+            if (sym["__start"] !~ /^[Tt]$/) print "bad-start:" (sym["__start"] ? sym["__start"] : "missing")
+            if (sym["__stop"] !~ /^[Tt]$/) print "bad-stop:" (sym["__stop"] ? sym["__stop"] : "missing")
+            if ("__realmain" in sym && sym["__realmain"] !~ /^[DdBbSs]$/) print "bad-realmain:" sym["__realmain"]
+            if ("__antimain" in sym && sym["__antimain"] !~ /^[DdBbSs]$/) print "bad-antimain:" sym["__antimain"]
+        }
+    ') || fail "$label kmod ABI inspection failed: $bin"
+    [ -z "$bad" ] || fail "$label failed kmod ABI gate ($bad)"
+}
 verify_vadriver_layout() {  # $1 bundle, $2 label
     local bundle=$1 label=$2 links dup
     verify_bundle_identity "$bundle" "$VADRIVER_BUNDLE_ID" "$VADRIVER_EXECUTABLE" "$label"
@@ -345,6 +375,7 @@ verify_delivery_manifest() {  # $1 payload, $2 manifest -> sets MF_* globals
     if actual=$(bundle_value "$payload/$GARNET_BUNDLE" OSBundleLibraries:as.vit9696.Lilu 2>/dev/null) && [ -n "$actual" ]; then
         fail "Payload $GARNET_BUNDLE must not declare a Lilu dependency"
     fi
+    verify_kext_kmod_abi "$payload/$GARNET_BUNDLE" "$GARNET_EXECUTABLE" "payload $GARNET_BUNDLE"
 
     verify_bundle_identity "$payload/$ACCEL_BUNDLE" "$MF_ACCEL_BUNDLE_ID" "$ACCEL_EXECUTABLE" \
         "payload $ACCEL_BUNDLE"
@@ -361,6 +392,7 @@ verify_delivery_manifest() {  # $1 payload, $2 manifest -> sets MF_* globals
     if actual=$(bundle_value "$payload/$ACCEL_BUNDLE" OSBundleLibraries:as.vit9696.Lilu 2>/dev/null) && [ -n "$actual" ]; then
         fail "Payload $ACCEL_BUNDLE must not declare a Lilu dependency"
     fi
+    verify_kext_kmod_abi "$payload/$ACCEL_BUNDLE" "$ACCEL_EXECUTABLE" "payload $ACCEL_BUNDLE"
 }
 validate_kernel_config() {  # $1 next config, $2 garnet bundle basename
     local config=$1 garnet=$2 i b e list

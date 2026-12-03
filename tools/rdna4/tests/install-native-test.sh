@@ -22,7 +22,7 @@ else
     trap 'rm -rf "$work"' EXIT
 fi
 mkdir "$work/bin"
-for name in uname id sw_vers sysctl plutil codesign kmutil launchctl chown sync; do
+for name in uname id sw_vers sysctl plutil codesign kmutil launchctl chown sync nm; do
     cp "$source_dir/deploy-stub.sh" "$work/bin/$name"
     chmod 700 "$work/bin/$name"
 done
@@ -1298,6 +1298,17 @@ case_vulkan_rollback() {
     check check-vulkan-installed all-owned
 }
 
+case_kmod_abi_gate() {
+    fresh kmod-abi-gate
+    before_check
+    RDNA4_DEPLOY_STUB_FAIL=bad-kmod-realmain-text \
+        expect_failure 'failed kmod ABI gate' deploy install --check
+    assert_check_unchanged
+    RDNA4_DEPLOY_STUB_FAIL=bad-kmod-chkstk \
+        expect_failure 'forbidden-import:___chkstk_darwin' deploy install --check
+    assert_check_unchanged
+}
+
 base=
 failures=0
 run_case() {
@@ -1353,5 +1364,6 @@ run_case x4-bootkc-rollback case_bootkc_rollback
 run_case y1-vulkan-install-and-uninstall case_vulkan_install_and_uninstall
 run_case y2-vulkan-preserve-foreign-usr-local case_vulkan_preserve_foreign_usr_local
 run_case y3-vulkan-install-uninstall-rollback case_vulkan_rollback
-printf 'DEPLOY_SUITE cases=35 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
+run_case z1-kmod-abi-gate-rejects-broken-kext case_kmod_abi_gate
+printf 'DEPLOY_SUITE cases=36 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
 [ "$failures" -eq 0 ]
