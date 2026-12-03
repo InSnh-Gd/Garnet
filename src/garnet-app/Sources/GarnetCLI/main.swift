@@ -62,6 +62,8 @@ struct GarnetCLI {
                 return try cmdVulkan(rest)
             case "opengl":
                 return try cmdOpenGL(rest)
+            case "cache":
+                return try cmdCache(rest)
             case "export-pcibarcompat":
                 return try cmdExportPCIBarCompat(rest)
             case "export-recovery-tool":
@@ -988,6 +990,10 @@ struct GarnetCLI {
           opengl deny <add|remove|list> [target] [--scope system|user|merged] [--sysroot <dir>] [--json]
           opengl minecraft-args [--json]
           opengl test [--onscreen] [--sysroot <dir>] [--json]
+          cache status [--root <dir>] [--budget-mib <N>] [--ttl-days <N>] [--json]
+          cache prune [--dry-run] [--background] [--budget-mib <N>] [--ttl-days <N>] [--root <dir>] [--json]
+          cache clear --yes [--root <dir>] [--json]
+          cache janitor <status|install|uninstall> [--cli-path <path>] [--json]
           export-pcibarcompat [--payload <dir>] --out <dest-dir> [--json]
           export-recovery-tool [--payload <dir>] --out <dest-dir> [--json]
           export-anchor-injector [--payload <dir>] --out <dest-dir> [--json]

@@ -3906,6 +3906,7 @@ struct GarnetCoreTestsRunner {
             try runAppColdCacheTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runVulkanRoutingTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runOpenGLRoutingTests(tempRoot: tempRoot) { name, result in check(name, result) }
+            try runCacheJanitorTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runOptionalReal25G332Checks()
         } catch {
             failed += 1

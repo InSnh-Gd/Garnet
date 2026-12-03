@@ -318,6 +318,8 @@ struct StatusTroubleshootView: View {
                     }
                 }
 
+                CacheManagementSectionView(model: model)
+
                 Section("Post-Update AuxKC Recovery") {
                     Text("After a macOS 26.x point update invalidates AuxiliaryKernelExtensions.kc, rebuild it in one step without reinstalling userspace bundles or touching the EFI partition. Verifies kext identity and host KernelCollection layout compatibility before touching disk.")
                         .font(.caption)
