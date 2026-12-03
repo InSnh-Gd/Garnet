@@ -299,7 +299,7 @@ public:
 private:
     void *acquireTokenForCall() const;
     void  releaseTokenForCall() const;
-    void  closeSessionOnce();
+    bool  closeSessionOnce();
     void  releaseTokenOnce();
 
     task_t                  fTask             { nullptr };
@@ -641,7 +641,7 @@ IOService *GarnetAccelerator::probe(IOService *provider, SInt32 *score) {
     gOps = ops;
     garnet_trace(GARNET_TR_PROBE_OK, static_cast<uint64_t>(ops->abi),
                  static_cast<uint64_t>(ops->kext_build));
-    return IOGraphicsAccelerator2::probe(provider, score);
+    return IOService::probe(provider, score);
 }
 
 bool GarnetAccelerator::start(IOService *provider) {
@@ -653,7 +653,10 @@ bool GarnetAccelerator::start(IOService *provider) {
     }
 
     const bool familyOk = IOGraphicsAccelerator2::start(provider);
-    if (!familyOk) return false;
+    if (!familyOk) {
+        garnet_trace(GARNET_TR_STARTED, 0u, reinterpret_cast<uintptr_t>(this));
+        return false;
+    }
 
     const int32_t preRc = gOps->pre_register(gCtx, this);
     garnet_trace(GARNET_TR_PRE_REGISTER, static_cast<uint64_t>(static_cast<uint32_t>(preRc)),
@@ -662,9 +665,11 @@ bool GarnetAccelerator::start(IOService *provider) {
     const garnetaccel::StartPlan plan = garnetaccel::start_plan(familyOk, preRc);
     if (plan.unwindFamily) {
         IOGraphicsAccelerator2::stop(provider);
+        garnet_trace(GARNET_TR_STARTED, 0u, reinterpret_cast<uintptr_t>(this));
         return false;
     }
     if (!plan.registerService) {
+        garnet_trace(GARNET_TR_STARTED, 0u, reinterpret_cast<uintptr_t>(this));
         return false;
     }
 
@@ -677,7 +682,7 @@ bool GarnetAccelerator::start(IOService *provider) {
     }
 
     registerService();
-    garnet_trace(GARNET_TR_STARTED, reinterpret_cast<uintptr_t>(this), 0u);
+    garnet_trace(GARNET_TR_STARTED, 1u, reinterpret_cast<uintptr_t>(this));
     return true;
 }
 
@@ -706,6 +711,14 @@ bool GarnetAccelerator::configureDevice(IOPCIDevice *pci) {
     fStampVA = gOps->stamp_va(ctx);
     garnet_trace(GARNET_TR_DEVICE_OPEN, reinterpret_cast<uintptr_t>(ctx),
                  reinterpret_cast<uintptr_t>(fStampVA));
+    if (!fStampMD || !fStampVA) {
+        gOps->device_close(ctx);
+        fCtx = nullptr;
+        if (gCtx == ctx) gCtx = nullptr;
+        fStampMD = nullptr;
+        fStampVA = nullptr;
+        return false;
+    }
     return true;
 }
 
@@ -1043,19 +1056,21 @@ void IOAccelGarnetSubmitter::releaseTokenForCall() const {
     __atomic_fetch_sub(&fInFlight, 1, __ATOMIC_ACQ_REL);
 }
 
-void IOAccelGarnetSubmitter::closeSessionOnce() {
-    if (OSCompareAndSwap(1, 0, &fOpened)) {
-        // Keep token alive during session close; fInFlight prevents releaseTokenOnce()
-        // from freeing the underlying IOAccelGarnetNativeClient concurrently.
-        __atomic_fetch_add(&fInFlight, 1, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&fReleasing, __ATOMIC_SEQ_CST) == 0) {
-            void *tok = __atomic_load_n(&fToken, __ATOMIC_ACQUIRE);
-            if (tok && gOps && gCtx && garnetaccel::submitter_enabled(gOps)) {
-                gOps->submitter_close(gCtx, tok, GARNET_SUBMITTER_CLOSE_SESSION);
-            }
-        }
-        __atomic_fetch_sub(&fInFlight, 1, __ATOMIC_ACQ_REL);
+bool IOAccelGarnetSubmitter::closeSessionOnce() {
+    if (!OSCompareAndSwap(1, 0, &fOpened)) {
+        return false;
     }
+    // Keep token alive during session close; fInFlight prevents releaseTokenOnce()
+    // from freeing the underlying IOAccelGarnetNativeClient concurrently.
+    __atomic_fetch_add(&fInFlight, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&fReleasing, __ATOMIC_SEQ_CST) == 0) {
+        void *tok = __atomic_load_n(&fToken, __ATOMIC_ACQUIRE);
+        if (tok && gOps && gCtx && garnetaccel::submitter_enabled(gOps)) {
+            gOps->submitter_close(gCtx, tok, GARNET_SUBMITTER_CLOSE_SESSION);
+        }
+    }
+    __atomic_fetch_sub(&fInFlight, 1, __ATOMIC_ACQ_REL);
+    return true;
 }
 
 void IOAccelGarnetSubmitter::releaseTokenOnce() {
@@ -1145,8 +1160,9 @@ IOReturn IOAccelGarnetSubmitter::clientMemoryForType(UInt32 type, IOOptionBits *
 }
 
 IOReturn IOAccelGarnetSubmitter::clientClose() {
-    closeSessionOnce();
-    terminate();
+    if (closeSessionOnce()) {
+        terminate();
+    }
     return kIOReturnSuccess;
 }
 

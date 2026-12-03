@@ -35,7 +35,8 @@ bool mh_wr_seg(void *cookie, uint32_t segIdx, uint32_t off, uint32_t val) {
 		return false;
 	}
 	if (!dcn_display_txn_ok("multihead register write")) return false;
-	const uint32_t absAddr = dcn41_abs(&gDcn.d, off, segIdx);
+	// dcn41_abs() is restricted to seg2; resolve seg1/2/3 via dcn41_abs_rd() then enforce dcn41_allow_write().
+	const uint32_t absAddr = dcn41_abs_rd(&gDcn.d, off, segIdx);
 	if (absAddr == DCN41_BAD_OFFSET) return false;
 	const char *tag = (c && c->tag) ? c->tag : "multihead";
 	if (!dcn41_allow_write(&gDcn.allow, absAddr, val, tag)) {
