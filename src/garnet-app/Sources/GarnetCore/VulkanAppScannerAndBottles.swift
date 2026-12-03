@@ -123,6 +123,7 @@ public struct VulkanBottleInfo: Codable, Equatable, Identifiable, Sendable {
     public let engine: WineEngineKind
     public let bottlePath: String
     public let enabled: Bool
+    public let opengl46Enabled: Bool
     public let activeStrategy: WineBridgeStrategy?
     public let recommendedStrategy: WineBridgeStrategy
     public let cxRootMirrorPath: String?
@@ -133,6 +134,7 @@ public struct VulkanBottleInfo: Codable, Equatable, Identifiable, Sendable {
         engine: WineEngineKind,
         bottlePath: String,
         enabled: Bool,
+        opengl46Enabled: Bool = false,
         activeStrategy: WineBridgeStrategy?,
         recommendedStrategy: WineBridgeStrategy,
         cxRootMirrorPath: String?,
@@ -142,6 +144,7 @@ public struct VulkanBottleInfo: Codable, Equatable, Identifiable, Sendable {
         self.engine = engine
         self.bottlePath = bottlePath
         self.enabled = enabled
+        self.opengl46Enabled = opengl46Enabled
         self.activeStrategy = activeStrategy
         self.recommendedStrategy = recommendedStrategy
         self.cxRootMirrorPath = cxRootMirrorPath
@@ -157,7 +160,30 @@ public struct BottleActionResult: Codable, Equatable, Sendable {
     public let action: String
     public let cxRootMirrorPath: String?
     public let backupPath: String?
+    public let opengl46Enabled: Bool
     public let message: String
+
+    public init(
+        bottleName: String,
+        bottlePath: String,
+        engine: WineEngineKind,
+        strategy: WineBridgeStrategy?,
+        action: String,
+        cxRootMirrorPath: String?,
+        backupPath: String?,
+        opengl46Enabled: Bool = false,
+        message: String
+    ) {
+        self.bottleName = bottleName
+        self.bottlePath = bottlePath
+        self.engine = engine
+        self.strategy = strategy
+        self.action = action
+        self.cxRootMirrorPath = cxRootMirrorPath
+        self.backupPath = backupPath
+        self.opengl46Enabled = opengl46Enabled
+        self.message = message
+    }
 }
 
 public struct BottleRunPlan: Codable, Equatable, Sendable {
@@ -176,6 +202,8 @@ private struct ManagedBottleState: Codable, Equatable {
     let strategy: WineBridgeStrategy
     let cxRootMirrorPath: String?
     let crossOverAppPath: String?
+    let opengl46Enabled: Bool?
+    let opengl32HadBackup: Bool?
     let updatedAt: String
 }
 
@@ -1029,13 +1057,17 @@ extension VulkanRoutingManager {
                     let confURL = bURL.appendingPathComponent("cxbottle.conf")
                     guard fm.fileExists(atPath: confURL.path), seen.insert(bURL.path).inserted else { continue }
                     let state = loadState(in: bURL)
-                    let detail = state.map { "Active strategy: \($0.strategy.displayName)" }
-                        ?? (cxProbe?.detail ?? "CrossOver bottle; defaults to T4b external CX_ROOT mirror.")
+                    let glActive = state?.opengl46Enabled == true
+                    let detail = state.map {
+                        let glSuffix = ($0.opengl46Enabled == true) ? " + OpenGL 4.6 WGL Zink" : ""
+                        return "Active strategy: \($0.strategy.displayName)\(glSuffix)"
+                    } ?? (cxProbe?.detail ?? "CrossOver bottle; defaults to T4b external CX_ROOT mirror.")
                     bottles.append(VulkanBottleInfo(
                         name: name,
                         engine: .crossover,
                         bottlePath: bURL.path,
                         enabled: state != nil,
+                        opengl46Enabled: glActive,
                         activeStrategy: state?.strategy,
                         recommendedStrategy: cxRecommended,
                         cxRootMirrorPath: state?.cxRootMirrorPath,
@@ -1060,15 +1092,19 @@ extension VulkanRoutingManager {
                         || fm.fileExists(atPath: bURL.appendingPathComponent("Contents/SharedSupport/prefix/drive_c").path)
                     guard hasPrefix, seen.insert(bURL.path).inserted else { continue }
                     let state = loadState(in: bURL)
+                    let glActive = state?.opengl46Enabled == true
                     bottles.append(VulkanBottleInfo(
                         name: bURL.deletingPathExtension().lastPathComponent,
                         engine: kind,
                         bottlePath: bURL.path,
                         enabled: state != nil,
+                        opengl46Enabled: glActive,
                         activeStrategy: state?.strategy,
                         recommendedStrategy: .t1LibVulkan,
                         cxRootMirrorPath: nil,
-                        detail: "Uses libvulkan.1.dylib engine; T1 pure VK_DRIVER_FILES + VK_ICD_FILENAMES."
+                        detail: glActive
+                            ? "Uses libvulkan.1.dylib engine; T1 direct RADV + OpenGL 4.6 WGL Zink."
+                            : "Uses libvulkan.1.dylib engine; T1 pure VK_DRIVER_FILES + VK_ICD_FILENAMES."
                     ))
                 }
             }
@@ -1081,15 +1117,19 @@ extension VulkanRoutingManager {
                     guard fm.fileExists(atPath: bURL.appendingPathComponent("drive_c").path),
                           seen.insert(bURL.path).inserted else { continue }
                     let state = loadState(in: bURL)
+                    let glActive = state?.opengl46Enabled == true
                     bottles.append(VulkanBottleInfo(
                         name: name,
                         engine: .whisky,
                         bottlePath: bURL.path,
                         enabled: state != nil,
+                        opengl46Enabled: glActive,
                         activeStrategy: state?.strategy,
                         recommendedStrategy: .t1LibVulkan,
                         cxRootMirrorPath: nil,
-                        detail: "Whisky bottle; configure with T1 pure VK_DRIVER_FILES + VK_ICD_FILENAMES."
+                        detail: glActive
+                            ? "Whisky bottle; T1 direct RADV + OpenGL 4.6 WGL Zink."
+                            : "Whisky bottle; configure with T1 pure VK_DRIVER_FILES + VK_ICD_FILENAMES."
                     ))
                 }
             }
@@ -1239,9 +1279,156 @@ extension VulkanRoutingManager {
         return mirrorURL
     }
 
+    /// Reads a single environment value from the `[EnvironmentVariables]` section of a CrossOver `cxbottle.conf`.
+    public static func readCxBottleEnvValue(_ content: String, key targetKey: String) -> String? {
+        var inEnvSection = false
+        for line in content.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
+                inEnvSection = (trimmed == "[EnvironmentVariables]")
+                continue
+            }
+            if inEnvSection, let eqIdx = trimmed.firstIndex(of: "=") {
+                var rawKey = String(trimmed[..<eqIdx]).trimmingCharacters(in: .whitespaces)
+                if rawKey.hasPrefix("\"") && rawKey.hasSuffix("\"") && rawKey.count >= 2 {
+                    rawKey = String(rawKey.dropFirst().dropLast())
+                }
+                if rawKey == targetKey {
+                    var rawVal = String(trimmed[trimmed.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
+                    if rawVal.hasPrefix("\"") && rawVal.hasSuffix("\"") && rawVal.count >= 2 {
+                        rawVal = String(rawVal.dropFirst().dropLast())
+                    }
+                    return rawVal
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Merges a `dll=mode` override into a semicolon-separated `WINEDLLOVERRIDES` string while preserving all unrelated entries.
+    public static func mergeWineDllOverrides(_ existing: String?, entry: String = "opengl32=n,b") -> String {
+        let entryKey = entry.split(separator: "=", maxSplits: 1).first.map { String($0).lowercased() } ?? entry.lowercased()
+        let rawItems = (existing ?? "")
+            .split(separator: ";")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        var kept: [String] = []
+        for item in rawItems {
+            let k = item.split(separator: "=", maxSplits: 1).first.map { String($0).lowercased() } ?? item.lowercased()
+            if k != entryKey {
+                kept.append(item)
+            }
+        }
+        kept.append(entry)
+        return kept.joined(separator: ";")
+    }
+
+    /// Removes a specific `dll=...` override from `WINEDLLOVERRIDES`, preserving all other entries.
+    public static func stripWineDllOverrides(_ existing: String?, dllName: String = "opengl32") -> String? {
+        guard let existing, !existing.isEmpty else { return nil }
+        let targetKey = dllName.lowercased()
+        let kept = existing
+            .split(separator: ";")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { item in
+                guard !item.isEmpty else { return false }
+                let k = item.split(separator: "=", maxSplits: 1).first.map { String($0).lowercased() } ?? item.lowercased()
+                return k != targetKey
+            }
+        return kept.isEmpty ? nil : kept.joined(separator: ";")
+    }
+
+    private static func resolveBottleSystem32Dir(bottleURL: URL) throws -> URL {
+        let fm = FileManager.default
+        let directDriveC = bottleURL.appendingPathComponent("drive_c")
+        let prefixedDriveC = bottleURL.appendingPathComponent("Contents/SharedSupport/prefix/drive_c")
+        let driveC: URL
+        if fm.fileExists(atPath: directDriveC.path) {
+            driveC = directDriveC
+        } else if fm.fileExists(atPath: prefixedDriveC.path) {
+            driveC = prefixedDriveC
+        } else {
+            throw VulkanRoutingError.notFound("Bottle drive_c missing inside \(bottleURL.path)")
+        }
+        try assertNotSymlink(url: driveC)
+        let windowsDir = driveC.appendingPathComponent("windows")
+        try assertNotSymlink(url: windowsDir)
+        let sys32Dir = windowsDir.appendingPathComponent("system32")
+        try assertNotSymlink(url: sys32Dir)
+        try fm.createDirectory(at: sys32Dir, withIntermediateDirectories: true)
+        return sys32Dir
+    }
+
+    private static func stageWin64OpenGL46(
+        intoBottleURL bottleURL: URL,
+        env: HostEnvironment
+    ) throws -> (hadOriginalBackup: Bool, backupPath: String?) {
+        // Fail closed on any hash mismatch, missing manifest entry, or symlink in /Library/Vulkan/gl/win64.
+        let verified = try OpenGLRoutingManager.verifyWin64Manifest(env: env)
+        let sys32Dir = try resolveBottleSystem32Dir(bottleURL: bottleURL)
+        let fm = FileManager.default
+
+        let dstOpengl32 = sys32Dir.appendingPathComponent("opengl32.dll")
+        let bakOpengl32 = sys32Dir.appendingPathComponent("opengl32.dll" + cxBottleBackupSuffix)
+        let dstGallium = sys32Dir.appendingPathComponent("libgallium_wgl.dll")
+
+        try assertNotSymlink(url: dstOpengl32)
+        try assertNotSymlink(url: bakOpengl32)
+        try assertNotSymlink(url: dstGallium)
+
+        var hadBackup = fm.fileExists(atPath: bakOpengl32.path)
+        if !hadBackup && fm.fileExists(atPath: dstOpengl32.path) {
+            try fm.copyItem(at: dstOpengl32, to: bakOpengl32)
+            hadBackup = true
+        }
+
+        let srcOpengl32 = URL(fileURLWithPath: verified.opengl32Path)
+        let srcGallium = URL(fileURLWithPath: verified.galliumWglPath)
+        let opengl32Data = try Data(contentsOf: srcOpengl32)
+        let galliumData = try Data(contentsOf: srcGallium)
+        try opengl32Data.write(to: dstOpengl32, options: .atomic)
+        try galliumData.write(to: dstGallium, options: .atomic)
+        return (hadBackup, hadBackup ? bakOpengl32.path : nil)
+    }
+
+    private static func restoreWin64OpenGL46(
+        inBottleURL bottleURL: URL,
+        wasOpenGL46Managed: Bool
+    ) throws {
+        let fm = FileManager.default
+        let candidates = [
+            bottleURL.appendingPathComponent("drive_c/windows/system32"),
+            bottleURL.appendingPathComponent("Contents/SharedSupport/prefix/drive_c/windows/system32")
+        ]
+        guard let sys32Dir = candidates.first(where: { fm.fileExists(atPath: $0.path) }) else {
+            return
+        }
+        try assertNotSymlink(url: sys32Dir)
+        let dstOpengl32 = sys32Dir.appendingPathComponent("opengl32.dll")
+        let bakOpengl32 = sys32Dir.appendingPathComponent("opengl32.dll" + cxBottleBackupSuffix)
+        let dstGallium = sys32Dir.appendingPathComponent("libgallium_wgl.dll")
+
+        if fm.fileExists(atPath: bakOpengl32.path) {
+            try assertNotSymlink(url: bakOpengl32)
+            try assertNotSymlink(url: dstOpengl32)
+            let orig = try Data(contentsOf: bakOpengl32)
+            try orig.write(to: dstOpengl32, options: .atomic)
+            try fm.removeItem(at: bakOpengl32)
+        } else if wasOpenGL46Managed && fm.fileExists(atPath: dstOpengl32.path) {
+            try assertNotSymlink(url: dstOpengl32)
+            try fm.removeItem(at: dstOpengl32)
+        }
+
+        if wasOpenGL46Managed && fm.fileExists(atPath: dstGallium.path) {
+            try assertNotSymlink(url: dstGallium)
+            try fm.removeItem(at: dstGallium)
+        }
+    }
+
     public static func enableBottle(
         nameOrPath: String,
         crossOverAppPath: String? = nil,
+        enableOpenGL46: Bool = false,
         env: HostEnvironment
     ) throws -> BottleActionResult {
         let bottles = discoverBottles(env: env, crossOverAppPath: crossOverAppPath)
@@ -1255,6 +1442,16 @@ extension VulkanRoutingManager {
         let stateURL = bottleURL.appendingPathComponent(managedBottleStateFile)
         try assertNotSymlink(url: stateURL)
 
+        let existingState: ManagedBottleState? = (try? Data(contentsOf: stateURL))
+            .flatMap { try? JSONDecoder().decode(ManagedBottleState.self, from: $0) }
+        var glHadBackup = existingState?.opengl32HadBackup ?? false
+        let finalOpenGL46 = enableOpenGL46 || (existingState?.opengl46Enabled == true)
+
+        if enableOpenGL46 {
+            let staged = try stageWin64OpenGL46(intoBottleURL: bottleURL, env: env)
+            glHadBackup = staged.hadOriginalBackup
+        }
+
         switch bottle.engine {
         case .sikarugir, .kegworks, .whisky, .homebrewWine:
             let state = ManagedBottleState(
@@ -1264,10 +1461,13 @@ extension VulkanRoutingManager {
                 strategy: .t1LibVulkan,
                 cxRootMirrorPath: nil,
                 crossOverAppPath: nil,
+                opengl46Enabled: finalOpenGL46,
+                opengl32HadBackup: glHadBackup,
                 updatedAt: nowISO
             )
             let data = try JSONEncoder().encode(state)
             try data.write(to: stateURL, options: .atomic)
+            let glNote = finalOpenGL46 ? " + OpenGL 4.6 WGL Zink (opengl32=n,b)" : ""
             return BottleActionResult(
                 bottleName: bottle.name,
                 bottlePath: bottle.bottlePath,
@@ -1276,7 +1476,8 @@ extension VulkanRoutingManager {
                 action: "enable",
                 cxRootMirrorPath: nil,
                 backupPath: nil,
-                message: "Enabled T1 (pure VK_DRIVER_FILES + VK_ICD_FILENAMES) for \(bottle.name) with zero .app mutation."
+                opengl46Enabled: finalOpenGL46,
+                message: "Enabled T1 (pure VK_DRIVER_FILES + VK_ICD_FILENAMES)\(glNote) for \(bottle.name) with zero .app mutation."
             )
 
         case .crossover:
@@ -1303,6 +1504,11 @@ extension VulkanRoutingManager {
             var keysToRemove: Set<String> = ["CX_GRAPHICS_BACKEND", "DYLD_INSERT_LIBRARIES"]
             var mirrorPath: String? = nil
 
+            if finalOpenGL46 {
+                let existingOverrides = readCxBottleEnvValue(originalConf, key: "WINEDLLOVERRIDES")
+                envToSet["WINEDLLOVERRIDES"] = mergeWineDllOverrides(existingOverrides, entry: "opengl32=n,b")
+            }
+
             if strategy == .t2CxBottleDyld {
                 envToSet["DYLD_LIBRARY_PATH"] = GarnetPaths.vulkanMvkBridgeDir
             } else {
@@ -1325,16 +1531,19 @@ extension VulkanRoutingManager {
                 strategy: strategy,
                 cxRootMirrorPath: mirrorPath,
                 crossOverAppPath: cxApp?.path,
+                opengl46Enabled: finalOpenGL46,
+                opengl32HadBackup: glHadBackup,
                 updatedAt: nowISO
             )
             let data = try JSONEncoder().encode(state)
             try data.write(to: stateURL, options: .atomic)
 
+            let glNote = finalOpenGL46 ? " + OpenGL 4.6 WGL Zink (opengl32=n,b)" : ""
             let msg: String
             if strategy == .t2CxBottleDyld {
-                msg = "Enabled T2 (cxbottle.conf DYLD_LIBRARY_PATH=\(GarnetPaths.vulkanMvkBridgeDir), stripped CX_GRAPHICS_BACKEND) for \(bottle.name)."
+                msg = "Enabled T2 (cxbottle.conf DYLD_LIBRARY_PATH=\(GarnetPaths.vulkanMvkBridgeDir), stripped CX_GRAPHICS_BACKEND)\(glNote) for \(bottle.name)."
             } else {
-                msg = "Enabled T4b external CX_ROOT symlink mirror at \(mirrorPath ?? cxRootMirrorURL(env: env).path) for \(bottle.name) (CrossOver.app untouched, zero DYLD_*). Launch via garnetctl vulkan bottle run \(bottle.name)."
+                msg = "Enabled T4b external CX_ROOT symlink mirror at \(mirrorPath ?? cxRootMirrorURL(env: env).path)\(glNote) for \(bottle.name) (CrossOver.app untouched, zero DYLD_*). Launch via garnetctl vulkan bottle run \(bottle.name)."
             }
             return BottleActionResult(
                 bottleName: bottle.name,
@@ -1344,9 +1553,85 @@ extension VulkanRoutingManager {
                 action: "enable",
                 cxRootMirrorPath: mirrorPath,
                 backupPath: backupURL.path,
+                opengl46Enabled: finalOpenGL46,
                 message: msg
             )
         }
+    }
+
+    public static func setBottleOpenGL46(
+        nameOrPath: String,
+        enabled: Bool,
+        crossOverAppPath: String? = nil,
+        env: HostEnvironment
+    ) throws -> BottleActionResult {
+        if enabled {
+            return try enableBottle(
+                nameOrPath: nameOrPath,
+                crossOverAppPath: crossOverAppPath,
+                enableOpenGL46: true,
+                env: env
+            )
+        }
+        let bottles = discoverBottles(env: env, crossOverAppPath: crossOverAppPath)
+        guard let bottle = bottles.first(where: { $0.name == nameOrPath || $0.bottlePath == nameOrPath }) else {
+            throw VulkanRoutingError.notFound("Bottle '\(nameOrPath)' not found")
+        }
+
+        let fm = FileManager.default
+        let bottleURL = URL(fileURLWithPath: bottle.bottlePath)
+        let stateURL = bottleURL.appendingPathComponent(managedBottleStateFile)
+        let existingState: ManagedBottleState? = (try? Data(contentsOf: stateURL))
+            .flatMap { try? JSONDecoder().decode(ManagedBottleState.self, from: $0) }
+
+        try restoreWin64OpenGL46(inBottleURL: bottleURL, wasOpenGL46Managed: existingState?.opengl46Enabled == true || bottle.opengl46Enabled)
+
+        if bottle.engine == .crossover {
+            let confURL = bottleURL.appendingPathComponent("cxbottle.conf")
+            if fm.fileExists(atPath: confURL.path) {
+                try assertNotSymlink(url: confURL)
+                let current = try String(contentsOf: confURL, encoding: .utf8)
+                let existingOverrides = readCxBottleEnvValue(current, key: "WINEDLLOVERRIDES")
+                var setEnv: [String: String] = [:]
+                var removeKeys: Set<String> = []
+                if let remaining = stripWineDllOverrides(existingOverrides, dllName: "opengl32") {
+                    setEnv["WINEDLLOVERRIDES"] = remaining
+                } else {
+                    removeKeys.insert("WINEDLLOVERRIDES")
+                }
+                let updated = editCxBottleConf(current, setEnv: setEnv, removeKeys: removeKeys)
+                try updated.write(to: confURL, atomically: true, encoding: .utf8)
+            }
+        }
+
+        if let st = existingState {
+            let nextState = ManagedBottleState(
+                version: st.version,
+                bottleName: st.bottleName,
+                engine: st.engine,
+                strategy: st.strategy,
+                cxRootMirrorPath: st.cxRootMirrorPath,
+                crossOverAppPath: st.crossOverAppPath,
+                opengl46Enabled: false,
+                opengl32HadBackup: false,
+                updatedAt: ISO8601DateFormatter().string(from: Date())
+            )
+            try assertNotSymlink(url: stateURL)
+            let data = try JSONEncoder().encode(nextState)
+            try data.write(to: stateURL, options: .atomic)
+        }
+
+        return BottleActionResult(
+            bottleName: bottle.name,
+            bottlePath: bottle.bottlePath,
+            engine: bottle.engine,
+            strategy: bottle.activeStrategy,
+            action: "disable-opengl46",
+            cxRootMirrorPath: bottle.cxRootMirrorPath,
+            backupPath: nil,
+            opengl46Enabled: false,
+            message: "Disabled OpenGL 4.6 WGL Zink and restored original opengl32.dll for \(bottle.name)."
+        )
     }
 
     public static func undoBottle(
@@ -1363,6 +1648,13 @@ extension VulkanRoutingManager {
         let stateURL = bottleURL.appendingPathComponent(managedBottleStateFile)
         let confURL = bottleURL.appendingPathComponent("cxbottle.conf")
         let backupURL = URL(fileURLWithPath: confURL.path + cxBottleBackupSuffix)
+        let existingState: ManagedBottleState? = (try? Data(contentsOf: stateURL))
+            .flatMap { try? JSONDecoder().decode(ManagedBottleState.self, from: $0) }
+
+        try restoreWin64OpenGL46(
+            inBottleURL: bottleURL,
+            wasOpenGL46Managed: existingState?.opengl46Enabled == true || bottle.opengl46Enabled
+        )
 
         if bottle.engine == .crossover {
             if fm.fileExists(atPath: backupURL.path) {
@@ -1374,10 +1666,18 @@ extension VulkanRoutingManager {
             } else if fm.fileExists(atPath: confURL.path) {
                 try assertNotSymlink(url: confURL)
                 let current = try String(contentsOf: confURL, encoding: .utf8)
+                let existingOverrides = readCxBottleEnvValue(current, key: "WINEDLLOVERRIDES")
+                var setEnv: [String: String] = [:]
+                var removeKeys: Set<String> = ["DYLD_LIBRARY_PATH", "VK_DRIVER_FILES", "VK_ICD_FILENAMES"]
+                if let remaining = stripWineDllOverrides(existingOverrides, dllName: "opengl32") {
+                    setEnv["WINEDLLOVERRIDES"] = remaining
+                } else {
+                    removeKeys.insert("WINEDLLOVERRIDES")
+                }
                 let cleaned = editCxBottleConf(
                     current,
-                    setEnv: [:],
-                    removeKeys: ["DYLD_LIBRARY_PATH", "VK_DRIVER_FILES", "VK_ICD_FILENAMES"]
+                    setEnv: setEnv,
+                    removeKeys: removeKeys
                 )
                 try cleaned.write(to: confURL, atomically: true, encoding: .utf8)
             }
@@ -1410,6 +1710,7 @@ extension VulkanRoutingManager {
             action: "undo",
             cxRootMirrorPath: nil,
             backupPath: nil,
+            opengl46Enabled: false,
             message: "Restored \(bottle.name) to its original pre-Garnet configuration."
         )
     }
@@ -1432,6 +1733,9 @@ extension VulkanRoutingManager {
             "VK_ICD_FILENAMES": GarnetPaths.vulkanICDPath,
             "GARNET_WSI_PRESENT_MODE": cfg.wsiPresentMode.rawValue
         ]
+        if bottle.opengl46Enabled {
+            launchEnv["WINEDLLOVERRIDES"] = mergeWineDllOverrides(launchEnv["WINEDLLOVERRIDES"], entry: "opengl32=n,b")
+        }
 
         switch strategy {
         case .t4bCxRootMirror:

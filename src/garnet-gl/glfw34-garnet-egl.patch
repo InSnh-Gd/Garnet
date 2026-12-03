@@ -1,0 +1,102 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 1057a6f..ff5bd10 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -33,7 +33,8 @@ if (GLFW_BUILD_COCOA)
+     target_compile_definitions(glfw PRIVATE _GLFW_COCOA)
+     target_sources(glfw PRIVATE cocoa_platform.h cocoa_joystick.h cocoa_init.m
+                                 cocoa_joystick.m cocoa_monitor.m cocoa_window.m
+-                                nsgl_context.m)
++                                nsgl_context.m
++                                garnet_gl_denylist.h garnet_gl_denylist.c)
+ endif()
+ 
+ if (GLFW_BUILD_WIN32)
+diff --git a/src/cocoa_window.m b/src/cocoa_window.m
+index 0dcf0a3..6bd6b68 100644
+--- a/src/cocoa_window.m
++++ b/src/cocoa_window.m
+@@ -943,7 +943,19 @@ GLFWbool _glfwCreateWindowCocoa(_GLFWwindow* window,
+             window->ns.layer = [window->ns.view layer];
+ 
+             if (!_glfwInitEGL())
++            {
++                if (ctxconfig->client == GLFW_OPENGL_API)
++                {
++                    _GLFWctxconfig nsgl = *ctxconfig;
++                    nsgl.source = GLFW_NATIVE_CONTEXT_API;
++                    if (!_glfwInitNSGL() || !_glfwCreateContextNSGL(window, &nsgl, fbconfig))
++                        return GLFW_FALSE;
++                    if (!_glfwRefreshContextAttribs(window, &nsgl))
++                        return GLFW_FALSE;
++                    goto garnet_ctx_ready;
++                }
+                 return GLFW_FALSE;
++            }
+             if (!_glfwCreateContextEGL(window, ctxconfig, fbconfig))
+                 return GLFW_FALSE;
+         }
+@@ -957,6 +969,8 @@ GLFWbool _glfwCreateWindowCocoa(_GLFWwindow* window,
+ 
+         if (!_glfwRefreshContextAttribs(window, ctxconfig))
+             return GLFW_FALSE;
++garnet_ctx_ready:
++        (void)0;
+     }
+ 
+     if (wndconfig->mousePassthrough)
+diff --git a/src/egl_context.c b/src/egl_context.c
+index ef65dd3..9c4a780 100644
+--- a/src/egl_context.c
++++ b/src/egl_context.c
+@@ -369,6 +369,8 @@ GLFWbool _glfwInitEGL(void)
+         "libEGL.dll",
+         "EGL.dll",
+ #elif defined(_GLFW_COCOA)
++        "@loader_path/libEGL.1.dylib",
++        "/Library/Vulkan/gl/libEGL.1.dylib",
+         "libEGL.dylib",
+ #elif defined(__CYGWIN__)
+         "libEGL-1.so",
+@@ -702,7 +704,8 @@ GLFWbool _glfwCreateContextEGL(_GLFWwindow* window,
+     if (!fbconfig->doublebuffer)
+         SET_ATTRIB(EGL_RENDER_BUFFER, EGL_SINGLE_BUFFER);
+ 
+-    if (_glfw.platform.platformID == GLFW_PLATFORM_WAYLAND)
++    if (_glfw.platform.platformID == GLFW_PLATFORM_WAYLAND ||
++        _glfw.platform.platformID == GLFW_PLATFORM_COCOA)
+     {
+         if (_glfw.egl.EXT_present_opaque)
+             SET_ATTRIB(EGL_PRESENT_OPAQUE_EXT, !fbconfig->transparent);
+diff --git a/src/window.c b/src/window.c
+index 1463d16..176f04d 100644
+--- a/src/window.c
++++ b/src/window.c
+@@ -33,6 +33,10 @@
+ #include <stdlib.h>
+ #include <float.h>
+ 
++#if defined(_GLFW_COCOA)
++#include "garnet_gl_denylist.h"
++#endif
++
+ 
+ //////////////////////////////////////////////////////////////////////////
+ //////                         GLFW event API                       //////
+@@ -211,6 +215,16 @@ GLFWAPI GLFWwindow* glfwCreateWindow(int width, int height,
+     wndconfig.title   = title;
+     ctxconfig.share   = (_GLFWwindow*) share;
+ 
++#if defined(_GLFW_COCOA)
++    if (_glfw.platform.platformID == GLFW_PLATFORM_COCOA &&
++        ctxconfig.client != GLFW_NO_API &&
++        ctxconfig.source == GLFW_NATIVE_CONTEXT_API &&
++        !garnet_gl_should_fallback_current_process())
++    {
++        ctxconfig.source = GLFW_EGL_CONTEXT_API;
++    }
++#endif
++
+     if (!_glfwIsValidContextConfig(&ctxconfig))
+         return NULL;
+ 

@@ -94,7 +94,9 @@ current_paths() {
         "$support/garnetctl" \
         "$R/Library/LaunchDaemons/com.garnet.recovery.plist" \
         "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist" \
+        "$R/Library/LaunchAgents/com.garnet.opengl-env.plist" \
         "$GARNET_SUPPORT_ROOT/vulkan-routing.json" \
+        "$GARNET_SUPPORT_ROOT/opengl-routing.json" \
         "$R/usr/local/bin/radv-app" \
         "$R/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json" \
         "$R/usr/local/share/vulkan/implicit_layer.d/VkLayer_garnet_afmf.json" \
@@ -105,6 +107,7 @@ current_paths() {
         "$R/Library/Vulkan/lib" \
         "$R/Library/Vulkan/garnet-mvk-bridge" \
         "$R/Library/Vulkan/garnet-cxroot" \
+        "$R/Library/Vulkan/gl" \
         "$oc/Kexts/$GARNET_BUNDLE" \
         "$oc/Kexts/$ACCEL_BUNDLE" \
         "$oc/Kexts/RDNA4Bringup.kext" \
@@ -178,6 +181,9 @@ if [ "$check" -eq 1 ]; then
     if [ "$legacy_only" -eq 0 ]; then
         if [ -e "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist" ]; then
             printf 'STOP_AGENT=com.garnet.vulkan-env\n'
+        fi
+        if [ -e "$R/Library/LaunchAgents/com.garnet.opengl-env.plist" ]; then
+            printf 'STOP_AGENT=com.garnet.opengl-env\n'
         fi
         while IFS= read -r vlink; do
             if is_garnet_vulkan_symlink "$vlink"; then
@@ -343,6 +349,84 @@ if [ -f "$aux" ] && [ "$aux_needs_mutation" -eq 1 ]; then
     fi
 fi
 
+strip_garnet_java_tool_options() {  # $1 raw JAVA_TOOL_OPTIONS -> stdout cleaned (empty if nothing left)
+    local raw=$1 len=${#1} i=0 ch quote= tok= kept=
+    while [ "$i" -le "$len" ]; do
+        if [ "$i" -lt "$len" ]; then
+            ch=${raw:$i:1}
+        else
+            ch=' '
+        fi
+        if [ -n "$quote" ]; then
+            tok="$tok$ch"
+            [ "$ch" != "$quote" ] || quote=
+        else
+            case "$ch" in
+                '"'|"'")
+                    quote=$ch
+                    tok="$tok$ch"
+                    ;;
+                ' '|$'\t'|$'\n'|$'\r')
+                    if [ -n "$tok" ]; then
+                        case "$tok" in
+                            -Dorg.lwjgl.opengl.contextAPI=EGL|\
+                            -Dorg.lwjgl.egl.libname=/Library/Vulkan/gl/libEGL.1.dylib|\
+                            -Dorg.lwjgl.opengl.libname=/Library/Vulkan/gl/libGLzink.dylib|\
+                            -Dorg.lwjgl.glfw.libname=/Library/Vulkan/gl/libglfw.3.dylib)
+                                ;;
+                            *)
+                                kept="${kept:+$kept }$tok"
+                                ;;
+                        esac
+                        tok=
+                    fi
+                    ;;
+                *)
+                    tok="$tok$ch"
+                    ;;
+            esac
+        fi
+        i=$((i + 1))
+    done
+    if [ -n "$tok" ]; then
+        kept="${kept:+$kept }$tok"
+    fi
+    printf '%s' "$kept"
+}
+
+restore_managed_bottle_opengl32() {
+    local user_home bottle_dir sys32_dir bak gl32 wgl
+    for user_home in "$R"/Users/*; do
+        [ -d "$user_home" ] && [ ! -L "$user_home" ] || continue
+        for bottle_dir in \
+            "$user_home/Library/Application Support/CrossOver/Bottles"/* \
+            "$user_home/Library/Application Support/Sikarugir/Bottles"/* \
+            "$user_home/Applications/Sikarugir"/* \
+            "$user_home/Applications/Kegworks"/* \
+            "$user_home/Library/Containers/com.isaacmarovitz.Whisky/Bottles"/*; do
+            [ -d "$bottle_dir" ] && [ ! -L "$bottle_dir" ] || continue
+            [ -f "$bottle_dir/.garnet-vulkan-state.json" ] && [ ! -L "$bottle_dir/.garnet-vulkan-state.json" ] || continue
+            for sys32_dir in "$bottle_dir/drive_c/windows/system32" "$bottle_dir/Contents/SharedSupport/prefix/drive_c/windows/system32"; do
+                [ -d "$sys32_dir" ] && [ ! -L "$sys32_dir" ] || continue
+                bak="$sys32_dir/opengl32.dll.garnet-orig"
+                gl32="$sys32_dir/opengl32.dll"
+                wgl="$sys32_dir/libgallium_wgl.dll"
+                if [ -f "$bak" ] && [ ! -L "$bak" ] && [ ! -L "$gl32" ]; then
+                    mv "$bak" "$gl32"
+                    note "restored bottle opengl32.dll: $gl32"
+                elif [ -f "$wgl" ] && [ ! -L "$wgl" ] && [ -f "$gl32" ] && [ ! -L "$gl32" ]; then
+                    rm -f "$gl32"
+                    note "removed Garnet bottle opengl32.dll: $gl32"
+                fi
+                if [ -f "$wgl" ] && [ ! -L "$wgl" ]; then
+                    rm -f "$wgl"
+                    note "removed Garnet bottle libgallium_wgl.dll: $wgl"
+                fi
+            done
+        done
+    done
+}
+
 if [ "$legacy_only" -eq 0 ]; then
     for d in com.garnet.native-translate; do
         launch_job_loaded "$d" && launchctl bootout "system/$d" >/dev/null 2>&1 || :
@@ -358,13 +442,23 @@ if [ "$legacy_only" -eq 0 ]; then
     fi
     if [ -n "$gui_uid" ] && [ "$gui_uid" != 0 ]; then
         launchctl bootout "gui/$gui_uid/com.garnet.vulkan-env" >/dev/null 2>&1 || :
-        for vvar in VK_DRIVER_FILES VK_ICD_FILENAMES LIBVULKAN_PATH GARNET_WSI_PRESENT_MODE; do
+        launchctl bootout "gui/$gui_uid/com.garnet.opengl-env" >/dev/null 2>&1 || :
+        for vvar in VK_DRIVER_FILES VK_ICD_FILENAMES LIBVULKAN_PATH GARNET_WSI_PRESENT_MODE GARNET_GL_ZINK; do
             launchctl asuser "$gui_uid" /bin/launchctl unsetenv "$vvar" >/dev/null 2>&1 || :
         done
     fi
-    for vvar in VK_DRIVER_FILES VK_ICD_FILENAMES LIBVULKAN_PATH GARNET_WSI_PRESENT_MODE; do
+    for vvar in VK_DRIVER_FILES VK_ICD_FILENAMES LIBVULKAN_PATH GARNET_WSI_PRESENT_MODE GARNET_GL_ZINK; do
         launchctl unsetenv "$vvar" >/dev/null 2>&1 || :
     done
+    cur_jto=$(launchctl getenv JAVA_TOOL_OPTIONS 2>/dev/null || :)
+    if [ -n "$cur_jto" ]; then
+        cleaned_jto=$(strip_garnet_java_tool_options "$cur_jto")
+        if [ -z "$cleaned_jto" ]; then
+            launchctl unsetenv JAVA_TOOL_OPTIONS >/dev/null 2>&1 || :
+        elif [ "$cleaned_jto" != "$cur_jto" ]; then
+            launchctl setenv JAVA_TOOL_OPTIONS "$cleaned_jto" >/dev/null 2>&1 || :
+        fi
+    fi
 fi
 
 while IFS= read -r p; do
@@ -400,6 +494,7 @@ remove_legacy "$backup"
 sync
 committed=1
 trap - EXIT
+[ "$legacy_only" -eq 1 ] || restore_managed_bottle_opengl32
 [ "$legacy_only" -eq 1 ] || rmdir "$R/Library/Vulkan" >/dev/null 2>&1 || :
 rm -rf "$stage"
 if [ "${#oc_extra_kexts[@]}" -gt 0 ]; then

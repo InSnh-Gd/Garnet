@@ -178,7 +178,7 @@ enum GarnetSection: String, CaseIterable, Identifiable {
         case .opencore: return "OpenCore Assistant"
         case .status: return "Status & Denylist"
         case .apps: return "Apps & Tuning"
-        case .vulkan: return "Vulkan"
+        case .vulkan: return "Vulkan & OpenGL"
         }
     }
 
@@ -214,6 +214,12 @@ final class GarnetAppModel: ObservableObject {
     @Published var selectedVulkanWSIMode: VulkanWSIPresentMode = .auto
     @Published var vulkanActionMessage: String = ""
     @Published var vulkanActionFailed: Bool = false
+
+    @Published var openglStatus: OpenGLRoutingStatus?
+    @Published var openglActionMessage: String = ""
+    @Published var openglActionFailed: Bool = false
+    @Published var openglSelfTestResult: OpenGLSelfTestResult?
+    @Published var isRunningOpenGLSelfTest: Bool = false
 
     @Published var installVulkanICD: Bool = false
     @Published var selectedInstallMode: OpenCoreInstallMode = .auxkc
@@ -304,7 +310,7 @@ final class GarnetAppModel: ObservableObject {
         let currentEnv = env
         let pURL = payloadURL
         Task { [weak self] in
-            let snap: (vInfo: VerifiedPayloadInfo?, pErr: String?, pf: PreflightReport?, st: RuntimeStatusReport, dl: [DenylistEntry], ap: [AppPerformanceProfile], vk: VulkanRoutingStatus) = await Task.detached {
+            let snap: (vInfo: VerifiedPayloadInfo?, pErr: String?, pf: PreflightReport?, st: RuntimeStatusReport, dl: [DenylistEntry], ap: [AppPerformanceProfile], vk: VulkanRoutingStatus, gl: OpenGLRoutingStatus) = await Task.detached {
                 var vInfo: VerifiedPayloadInfo?
                 var pErr: String?
                 var pf: PreflightReport?
@@ -322,7 +328,8 @@ final class GarnetAppModel: ObservableObject {
                 let dl = (try? DenylistManager.load(env: currentEnv)) ?? []
                 let ap = (try? AppColdCacheConfig.load()) ?? []
                 let vk = VulkanRoutingManager.collectStatus(env: currentEnv)
-                return (vInfo, pErr, pf, st, dl, ap, vk)
+                let gl = OpenGLRoutingManager.collectStatus(env: currentEnv)
+                return (vInfo, pErr, pf, st, dl, ap, vk, gl)
             }.value
 
             guard let self else { return }
@@ -334,6 +341,7 @@ final class GarnetAppModel: ObservableObject {
             self.denylistEntries = snap.dl
             self.appProfiles = snap.ap
             self.vulkanStatus = snap.vk
+            self.openglStatus = snap.gl
             self.selectedVulkanWSIMode = snap.vk.wsiPresentMode
             if !self.ocModeEditedByUser, let pf = snap.pf {
                 self.selectedOCMode = (pf.barRecommendation == .fullBar) ? .full : .modeSmall
@@ -667,13 +675,17 @@ final class GarnetAppModel: ObservableObject {
         }
     }
 
-    func enableVulkanBottle(_ bottle: VulkanBottleInfo) {
+    func enableVulkanBottle(_ bottle: VulkanBottleInfo, enableOpenGL46: Bool = false) {
         let currentEnv = env
         isBusy = true
         Task { [weak self] in
             let outcome: Result<BottleActionResult, Error> = await Task.detached {
                 do {
-                    return .success(try VulkanRoutingManager.enableBottle(nameOrPath: bottle.bottlePath, env: currentEnv))
+                    return .success(try VulkanRoutingManager.enableBottle(
+                        nameOrPath: bottle.bottlePath,
+                        enableOpenGL46: enableOpenGL46,
+                        env: currentEnv
+                    ))
                 } catch {
                     return .failure(error)
                 }
@@ -689,6 +701,37 @@ final class GarnetAppModel: ObservableObject {
                 self.vulkanActionFailed = true
                 self.vulkanActionMessage = "Failed to enable direct RADV for \(bottle.name): \(err)"
                 self.appendLog("ERROR [Vulkan Bottle]: \(err)")
+            }
+            self.refreshAll()
+        }
+    }
+
+    func setVulkanBottleOpenGL46(_ bottle: VulkanBottleInfo, enabled: Bool) {
+        let currentEnv = env
+        isBusy = true
+        Task { [weak self] in
+            let outcome: Result<BottleActionResult, Error> = await Task.detached {
+                do {
+                    return .success(try VulkanRoutingManager.setBottleOpenGL46(
+                        nameOrPath: bottle.bottlePath,
+                        enabled: enabled,
+                        env: currentEnv
+                    ))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            guard let self else { return }
+            self.isBusy = false
+            switch outcome {
+            case .success(let res):
+                self.vulkanActionFailed = false
+                self.vulkanActionMessage = res.message
+                self.appendLog(res.message)
+            case .failure(let err):
+                self.vulkanActionFailed = true
+                self.vulkanActionMessage = "Failed to update OpenGL 4.6 for \(bottle.name): \(err)"
+                self.appendLog("ERROR [Bottle OpenGL 4.6]: \(err)")
             }
             self.refreshAll()
         }
@@ -718,6 +761,127 @@ final class GarnetAppModel: ObservableObject {
                 self.appendLog("ERROR [Vulkan Bottle]: \(err)")
             }
             self.refreshAll()
+        }
+    }
+
+    func setOpenGLEnabled(_ enabled: Bool) {
+        let sub = enabled ? "enable" : "disable"
+        let args = ["opengl", sub]
+        guard let cliURL = Self.locateBundledCLI() else {
+            openglActionFailed = true
+            openglActionMessage = "Bundled garnetctl executable not found."
+            appendLog("ERROR [OpenGL]: \(openglActionMessage)")
+            return
+        }
+        isBusy = true
+        openglActionFailed = false
+        let currentEnv = env
+        let title = enabled ? "Enable OpenGL 4.6 Zink Runtime" : "Disable OpenGL 4.6 Zink Runtime"
+        appendLog("Starting \(title): garnetctl \(args.joined(separator: " "))")
+
+        Task { [weak self] in
+            let outcome: (cmd: CommandResult, session: OpenGLToggleResult?) = await Task.detached {
+                let runner = ProcessCommandRunner()
+                let cmdLine = ([cliURL.path] + args).map(Self.shellQuote).joined(separator: " ")
+                let appleScript = "do shell script \(Self.appleScriptQuote(cmdLine)) with administrator privileges"
+                let res = runner.run("/usr/bin/osascript", ["-e", appleScript])
+                let sess = (res.exitCode == 0) ? OpenGLRoutingManager.applySessionEnv(env: currentEnv) : nil
+                return (res, sess)
+            }.value
+
+            guard let self else { return }
+            self.isBusy = false
+            if outcome.cmd.exitCode != 0 {
+                self.openglActionFailed = true
+                let detail = outcome.cmd.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.openglActionMessage = detail.isEmpty ? "\(title) failed (exit \(outcome.cmd.exitCode))" : detail
+                self.appendLog("ERROR [OpenGL]: \(self.openglActionMessage)")
+            } else {
+                self.openglActionFailed = false
+                self.openglActionMessage = outcome.session?.message ?? "\(title) succeeded."
+                self.appendLog(self.openglActionMessage)
+            }
+            self.refreshAll()
+        }
+    }
+
+    func setOpenGLGlobalLWJGLEnabled(_ enabled: Bool) {
+        do {
+            let res = try OpenGLRoutingManager.setGlobalLWJGL(enabled: enabled, env: env)
+            openglActionFailed = false
+            openglActionMessage = res.message
+            appendLog(res.message)
+            refreshAll()
+        } catch {
+            openglActionFailed = true
+            openglActionMessage = "Failed to update global LWJGL 3 setting: \(error)"
+            appendLog("ERROR [OpenGL LWJGL]: \(error)")
+        }
+    }
+
+    func addOpenGLDenylistTarget(_ target: String) {
+        let clean = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        do {
+            let res = try OpenGLRoutingManager.addDenylistTarget(clean, env: env)
+            openglActionFailed = false
+            openglActionMessage = "Added \(res.entry.displayLabel) to OpenGL 4.1 fallback denylist."
+            appendLog(openglActionMessage)
+            refreshAll()
+        } catch {
+            openglActionFailed = true
+            openglActionMessage = "Failed to add OpenGL denylist target: \(error)"
+            appendLog("ERROR [OpenGL Denylist]: \(error)")
+        }
+    }
+
+    func removeOpenGLDenylistEntry(_ entry: OpenGLDenylistEntry) {
+        do {
+            let target = !entry.bundleId.isEmpty ? entry.bundleId : (!entry.executablePath.isEmpty ? entry.executablePath : entry.basename)
+            var totalRemoved = 0
+            if let userRes = try? OpenGLRoutingManager.removeDenylistTarget(target, scope: .user, env: env) {
+                totalRemoved += userRes.removed
+            }
+            if totalRemoved == 0 {
+                let sysRes = try OpenGLRoutingManager.removeDenylistTarget(target, scope: .system, env: env)
+                totalRemoved += sysRes.removed
+            }
+            openglActionFailed = false
+            openglActionMessage = "Removed \(entry.displayLabel) from OpenGL 4.1 fallback denylist (\(totalRemoved) entry removed)."
+            appendLog(openglActionMessage)
+            refreshAll()
+        } catch {
+            openglActionFailed = true
+            openglActionMessage = "Failed to remove OpenGL denylist entry (system entries may require sudo garnetctl opengl deny remove): \(error)"
+            appendLog("ERROR [OpenGL Denylist]: \(error)")
+        }
+    }
+
+    func copyMinecraftJVMArgs() {
+        let args = OpenGLRoutingManager.minecraftArgs()
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(args, forType: .string)
+        openglActionFailed = false
+        openglActionMessage = "Copied Minecraft / LWJGL 3 JVM arguments to clipboard."
+        appendLog(openglActionMessage)
+    }
+
+    func runOpenGLSelfTest(onscreen: Bool = false) {
+        guard !isRunningOpenGLSelfTest else { return }
+        isRunningOpenGLSelfTest = true
+        openglActionFailed = false
+        let currentEnv = env
+        appendLog("Starting OpenGL 4.6 self-test (\(onscreen ? "onscreen" : "offscreen"))...")
+        Task { [weak self] in
+            let res = await Task.detached {
+                OpenGLRoutingManager.runSelfTest(onscreen: onscreen, env: currentEnv)
+            }.value
+            guard let self else { return }
+            self.isRunningOpenGLSelfTest = false
+            self.openglSelfTestResult = res
+            self.openglActionFailed = !res.passed
+            self.openglActionMessage = res.summary
+            self.appendLog(res.summary)
         }
     }
 

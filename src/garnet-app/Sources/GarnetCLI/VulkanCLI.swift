@@ -297,7 +297,7 @@ extension GarnetCLI {
             passthroughArgs = Array(tail[(sepIdx + 1)...])
         }
 
-        let parsed = try parse(cliPart, valueFlags: ["--crossover-app", "--sysroot"], boolFlags: ["--json", "--dry-run"])
+        let parsed = try parse(cliPart, valueFlags: ["--crossover-app", "--sysroot"], boolFlags: ["--json", "--dry-run", "--opengl46"])
         let env = buildEnv(sysRoot: parsed.options["--sysroot"])
         let cxApp = parsed.options["--crossover-app"]
 
@@ -310,7 +310,8 @@ extension GarnetCLI {
                 print("No CrossOver, Sikarugir, Kegworks, or Whisky bottles found.")
             } else {
                 for b in bottles {
-                    let state = b.enabled ? "enabled (\(b.activeStrategy?.rawValue ?? "?"))" : "not enabled (recommended \(b.recommendedStrategy.rawValue))"
+                    let glTag = b.opengl46Enabled ? " [OpenGL 4.6]" : ""
+                    let state = b.enabled ? "enabled (\(b.activeStrategy?.rawValue ?? "?"))\(glTag)" : "not enabled (recommended \(b.recommendedStrategy.rawValue))"
                     print("\(b.name) [\(b.engine.rawValue)] — \(state)")
                     print("  Path: \(b.bottlePath)")
                     print("  Detail: \(b.detail)")
@@ -324,13 +325,19 @@ extension GarnetCLI {
                     NSLocalizedDescriptionKey: "vulkan bottle enable requires <bottle-name-or-path>"
                 ])
             }
-            let res = try VulkanRoutingManager.enableBottle(nameOrPath: name, crossOverAppPath: cxApp, env: env)
+            let res = try VulkanRoutingManager.enableBottle(
+                nameOrPath: name,
+                crossOverAppPath: cxApp,
+                enableOpenGL46: parsed.flags.contains("--opengl46"),
+                env: env
+            )
             if parsed.flags.contains("--json") {
                 try emitJSON(res)
             } else {
                 print(res.message)
                 if let bak = res.backupPath { print("  Backup: \(bak)") }
                 if let mirror = res.cxRootMirrorPath { print("  CX_ROOT Mirror: \(mirror)") }
+                if res.opengl46Enabled { print("  OpenGL 4.6 (WGL Zink): enabled (opengl32=n,b)") }
             }
             return 0
 

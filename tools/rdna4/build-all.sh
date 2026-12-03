@@ -82,6 +82,86 @@ verify_va_gva_bundle_layout() {
     dup=$(find "$bundle_dir" \( -name 'libvulkan_radeon.dylib' -o -name 'libgarnetxlate.dylib' \) -print)
     [ -z "$dup" ] || fail "GarnetVADriver.bundle must load shared GarnetMetal.bundle RADV instead of bundling duplicate dylib: $dup"
 }
+resolve_zink_gallium_dylib() {
+    local dir=$1 cand
+    local matches=()
+    for cand in "$dir"/libgallium-*.dylib; do
+        [ -e "$cand" ] || [ -L "$cand" ] || continue
+        matches+=("${cand##*/}")
+    done
+    [ "${#matches[@]}" -eq 1 ] \
+        || fail "Expected exactly 1 libgallium-*.dylib in $dir, found ${#matches[@]}"
+    local name=${matches[0]}
+    [ -f "$dir/$name" ] && [ ! -L "$dir/$name" ] \
+        || fail "Invalid non-regular or symlink Gallium dylib: $dir/$name"
+    printf '%s\n' "$name"
+}
+stage_opengl_zink_payload() {
+    local src_gl=$1 src_win64=${2:-} dst_gl=$3 gallium_name lib wfile
+    [ -d "$src_gl" ] && [ ! -L "$src_gl" ] \
+        || fail "OpenGL Zink source directory missing or symlink: $src_gl"
+    gallium_name=$(resolve_zink_gallium_dylib "$src_gl")
+    mkdir -p "$dst_gl"
+    # PayloadVerifier and install-native.sh forbid symlinks inside payload/.
+    # Copy only the regular Mach-O libraries; install-native.sh and SystemDiskInstaller
+    # recreate libEGL.dylib, libGLESv2.dylib, and libglfw.dylib symlinks at install time.
+    for lib in libEGL.1.dylib "$gallium_name" libGLESv2.2.dylib libGLzink.dylib libglfw.3.dylib; do
+        [ -f "$src_gl/$lib" ] && [ ! -L "$src_gl/$lib" ] \
+            || fail "Missing required OpenGL Zink library in $src_gl: $lib"
+        cp "$src_gl/$lib" "$dst_gl/$lib"
+        chmod 755 "$dst_gl/$lib"
+    done
+    if [ -e "$src_gl/garnet-gl-test" ]; then
+        [ -f "$src_gl/garnet-gl-test" ] && [ ! -L "$src_gl/garnet-gl-test" ] \
+            || fail "Invalid optional/gl/garnet-gl-test source: $src_gl/garnet-gl-test"
+        cp "$src_gl/garnet-gl-test" "$dst_gl/garnet-gl-test"
+        chmod 755 "$dst_gl/garnet-gl-test"
+    fi
+    if [ -n "$src_win64" ]; then
+        [ -d "$src_win64" ] && [ ! -L "$src_win64" ] \
+            || fail "Win64 WGL Zink source directory missing or symlink: $src_win64"
+        mkdir -p "$dst_gl/win64"
+        for wfile in opengl32.dll libgallium_wgl.dll MANIFEST.sha256; do
+            [ -f "$src_win64/$wfile" ] && [ ! -L "$src_win64/$wfile" ] \
+                || fail "Missing required Win64 WGL Zink artifact in $src_win64: $wfile"
+            cp "$src_win64/$wfile" "$dst_gl/win64/$wfile"
+            chmod 644 "$dst_gl/win64/$wfile"
+        done
+    fi
+}
+verify_zink_gl_payload_layout() {
+    local gl_dir=$1 expect_win64=${2:-0} links lib wfile gallium_name
+    [ -d "$gl_dir" ] && [ ! -L "$gl_dir" ] \
+        || fail "optional/gl missing or symlink: $gl_dir"
+    links=$(find "$gl_dir" -type l -print)
+    [ -z "$links" ] || fail "optional/gl must not contain symlinks inside payload: $links"
+    gallium_name=$(resolve_zink_gallium_dylib "$gl_dir")
+    for lib in libEGL.1.dylib "$gallium_name" libGLESv2.2.dylib libGLzink.dylib libglfw.3.dylib; do
+        [ -f "$gl_dir/$lib" ] && [ ! -L "$gl_dir/$lib" ] \
+            || fail "optional/gl missing regular library: $lib"
+    done
+    if [ -e "$gl_dir/garnet-gl-test" ]; then
+        [ -f "$gl_dir/garnet-gl-test" ] && [ ! -L "$gl_dir/garnet-gl-test" ] \
+            || fail "optional/gl/garnet-gl-test must be a regular file"
+    fi
+    if [ "$expect_win64" = 1 ]; then
+        [ -d "$gl_dir/win64" ] && [ ! -L "$gl_dir/win64" ] \
+            || fail "optional/gl/win64 missing or symlink"
+        for wfile in opengl32.dll libgallium_wgl.dll MANIFEST.sha256; do
+            [ -f "$gl_dir/win64/$wfile" ] && [ ! -L "$gl_dir/win64/$wfile" ] \
+                || fail "optional/gl/win64 missing regular file: $wfile"
+        done
+        if command -v shasum >/dev/null 2>&1; then
+            (cd "$gl_dir/win64" && shasum -a 256 -c MANIFEST.sha256 >/dev/null 2>&1) \
+                || fail "optional/gl/win64/MANIFEST.sha256 verification failed"
+        elif command -v sha256sum >/dev/null 2>&1; then
+            (cd "$gl_dir/win64" && sha256sum -c MANIFEST.sha256 >/dev/null 2>&1) \
+                || fail "optional/gl/win64/MANIFEST.sha256 verification failed"
+        else
+            fail "Neither shasum nor sha256sum available to verify optional/gl/win64/MANIFEST.sha256"
+        fi
+    fi
+}
 if [ "$1" = --label-self-check ]; then
     command -v python3 >/dev/null 2>&1 || fail 'Required tool not found: python3'
     command -v tr >/dev/null 2>&1 || fail 'Required tool not found: tr'
@@ -103,11 +183,13 @@ if [ "$1" = --label-self-check ]; then
         record_input "OUTPUT_TOOL_${label}" "$work/fixture"
     done
     for label in GARNET_VT_LIB GARNET_FFX_SDK GARNET_FSR3_SHADERS \
+        GARNET_GLFW_SRC GARNET_ZINK_GL_DIR GARNET_WINE_WGL_ZINK_DIR \
         OUTPUT_METAL_BUNDLE OUTPUT_METAL_EXECUTABLE OUTPUT_METAL_INFO \
         OUTPUT_METAL_RADV OUTPUT_METAL_XLATE OUTPUT_METAL_VT OUTPUT_METAL_SPVCACHE \
         OUTPUT_METAL_UNSIGNED_EXECUTABLE PAYLOAD_COLLECTOR \
         OUTPUT_RECOVER_EFI OUTPUT_ANCHOR_INJECTOR_INFO_PLIST OUTPUT_MEDIA_EXT_APPEX \
-        OUTPUT_VA_GVA_BUNDLE OUTPUT_VA_GVA_EXECUTABLE OUTPUT_VA_GVA_INFO_PLIST; do
+        OUTPUT_VA_GVA_BUNDLE OUTPUT_VA_GVA_EXECUTABLE OUTPUT_VA_GVA_INFO_PLIST \
+        OUTPUT_OPENGL_ZINK_DIR OUTPUT_OPENGL_WIN64_DIR; do
         record_input "$label" "$work/fixture"
     done
     if grep -Ev '^[A-Z][A-Z0-9_]*\.' "$input_identities" >/dev/null; then
@@ -148,6 +230,40 @@ if [ "$1" = --label-self-check ]; then
     fi
     rm -f "$work/va-ok/Contents/Resources/libvulkan_radeon.dylib"
     printf 'build-all va-gva policy self-check passed\n'
+    mkdir -p "$work/zink-src" "$work/win64-src"
+    for lib in libEGL.1.dylib libgallium-27.1.0-devel.dylib libGLESv2.2.dylib libGLzink.dylib libglfw.3.dylib; do
+        printf '%s\n' "$lib" > "$work/zink-src/$lib"
+    done
+    printf '#!/bin/sh\nexit 0\n' > "$work/zink-src/garnet-gl-test"
+    ln -s libEGL.1.dylib "$work/zink-src/libEGL.dylib"
+    ln -s libGLESv2.2.dylib "$work/zink-src/libGLESv2.dylib"
+    ln -s libglfw.3.dylib "$work/zink-src/libglfw.dylib"
+    printf 'opengl32-fixture\n' > "$work/win64-src/opengl32.dll"
+    printf 'gallium-wgl-fixture\n' > "$work/win64-src/libgallium_wgl.dll"
+    if command -v shasum >/dev/null 2>&1; then
+        (cd "$work/win64-src" && shasum -a 256 opengl32.dll libgallium_wgl.dll > MANIFEST.sha256)
+    else
+        (cd "$work/win64-src" && sha256sum opengl32.dll libgallium_wgl.dll > MANIFEST.sha256)
+    fi
+    stage_opengl_zink_payload "$work/zink-src" "$work/win64-src" "$work/staged-gl"
+    verify_zink_gl_payload_layout "$work/staged-gl" 1
+    [ "$(resolve_zink_gallium_dylib "$work/staged-gl")" = 'libgallium-27.1.0-devel.dylib' ] \
+        || fail 'resolve_zink_gallium_dylib did not discover dynamic libgallium version'
+    ln -s libglfw.3.dylib "$work/staged-gl/libglfw.dylib"
+    if (verify_zink_gl_payload_layout "$work/staged-gl" 1) >/dev/null 2>&1; then
+        fail 'verify_zink_gl_payload_layout accepted symlink inside payload optional/gl'
+    fi
+    rm -f "$work/staged-gl/libglfw.dylib"
+    printf 'dup\n' > "$work/staged-gl/libgallium-27.2.0-devel.dylib"
+    if (verify_zink_gl_payload_layout "$work/staged-gl" 1) >/dev/null 2>&1; then
+        fail 'verify_zink_gl_payload_layout accepted multiple libgallium-*.dylib files'
+    fi
+    rm -f "$work/staged-gl/libgallium-27.2.0-devel.dylib"
+    printf 'tampered\n' > "$work/staged-gl/win64/opengl32.dll"
+    if (verify_zink_gl_payload_layout "$work/staged-gl" 1) >/dev/null 2>&1; then
+        fail 'verify_zink_gl_payload_layout accepted tampered win64/opengl32.dll'
+    fi
+    printf 'build-all opengl-zink staging self-check passed\n'
     printf 'build-all label self-check passed\n'
     exit 0
 fi
@@ -229,6 +345,34 @@ case "$GARNET_BUILD_VT" in
 esac
 GARNET_BUILD_VA_GVA=$(resolve_build_va_gva "$RDNA4_RELEASE" "${GARNET_BUILD_VA_GVA:-}") \
     || fail "GARNET_BUILD_VA_GVA must be empty, 0, or 1: ${GARNET_BUILD_VA_GVA:-}"
+GARNET_BUILD_ZINK_GL=${GARNET_BUILD_ZINK_GL:-0}
+case "$GARNET_BUILD_ZINK_GL" in
+    0|1) ;;
+    *) fail "GARNET_BUILD_ZINK_GL must be 0 or 1: $GARNET_BUILD_ZINK_GL";;
+esac
+GARNET_BUILD_WINE_WGL_ZINK=${GARNET_BUILD_WINE_WGL_ZINK:-0}
+case "$GARNET_BUILD_WINE_WGL_ZINK" in
+    0|1) ;;
+    *) fail "GARNET_BUILD_WINE_WGL_ZINK must be 0 or 1: $GARNET_BUILD_WINE_WGL_ZINK";;
+esac
+if [ -n "${GARNET_ZINK_GL_DIR:-}" ]; then
+    require_dir GARNET_ZINK_GL_DIR "$GARNET_ZINK_GL_DIR"
+    GARNET_ZINK_GL_DIR=$(cd "$GARNET_ZINK_GL_DIR" && pwd -P)
+elif [ "$GARNET_BUILD_ZINK_GL" = 1 ]; then
+    require_dir 'GARNET_MESA_SRC (required for GARNET_BUILD_ZINK_GL=1)' "${GARNET_MESA_SRC:-}"
+    require_dir 'GARNET_GLFW_SRC (required for GARNET_BUILD_ZINK_GL=1)' "${GARNET_GLFW_SRC:-}"
+    GARNET_GLFW_SRC=$(cd "$GARNET_GLFW_SRC" && pwd -P)
+fi
+if [ -n "${GARNET_WINE_WGL_ZINK_DIR:-}" ]; then
+    require_dir GARNET_WINE_WGL_ZINK_DIR "$GARNET_WINE_WGL_ZINK_DIR"
+    GARNET_WINE_WGL_ZINK_DIR=$(cd "$GARNET_WINE_WGL_ZINK_DIR" && pwd -P)
+elif [ "$GARNET_BUILD_WINE_WGL_ZINK" = 1 ]; then
+    require_dir 'GARNET_MESA_SRC (required for GARNET_BUILD_WINE_WGL_ZINK=1)' "${GARNET_MESA_SRC:-}"
+fi
+if { [ -n "${GARNET_WINE_WGL_ZINK_DIR:-}" ] || [ "$GARNET_BUILD_WINE_WGL_ZINK" = 1 ]; } \
+    && [ -z "${GARNET_ZINK_GL_DIR:-}" ] && [ "$GARNET_BUILD_ZINK_GL" != 1 ]; then
+    fail 'Win64 WGL Zink (GARNET_WINE_WGL_ZINK_DIR or GARNET_BUILD_WINE_WGL_ZINK=1) requires native OpenGL Zink (GARNET_ZINK_GL_DIR or GARNET_BUILD_ZINK_GL=1)'
+fi
 if [ -n "${GARNET_VT_LIB:-}" ]; then
     require_file GARNET_VT_LIB "$GARNET_VT_LIB"
     GARNET_VT_LIB=$(absolute_file "$GARNET_VT_LIB")
@@ -335,6 +479,15 @@ if [ -n "${GARNET_FFX_SDK:-}" ]; then
     record_input GARNET_FFX_SDK "$GARNET_FFX_SDK"
     record_input GARNET_FSR3_SHADERS "$GARNET_FSR3_SHADERS"
 fi
+if [ -n "${GARNET_GLFW_SRC:-}" ]; then
+    record_input GARNET_GLFW_SRC "$GARNET_GLFW_SRC"
+fi
+if [ -n "${GARNET_ZINK_GL_DIR:-}" ]; then
+    record_input GARNET_ZINK_GL_DIR "$GARNET_ZINK_GL_DIR"
+fi
+if [ -n "${GARNET_WINE_WGL_ZINK_DIR:-}" ]; then
+    record_input GARNET_WINE_WGL_ZINK_DIR "$GARNET_WINE_WGL_ZINK_DIR"
+fi
 printf 'build-all.sh: starting sequential build (global build concurrency limit 2)\n' >&2
 
 if [ -z "${GARNET_RADV_LIB:-}" ]; then
@@ -375,6 +528,28 @@ if [ "$GARNET_BUILD_VA_GVA" = 1 ]; then
         "VK_INCLUDE=$gva_vk_include" "RADV_LIB=" >&2
     va_gva_bundle="$work/va-gva/GarnetVADriver.bundle"
     verify_va_gva_bundle_layout "$va_gva_bundle"
+fi
+zink_gl_dir=
+if [ -n "${GARNET_ZINK_GL_DIR:-}" ]; then
+    zink_gl_dir="$GARNET_ZINK_GL_DIR"
+elif [ "$GARNET_BUILD_ZINK_GL" = 1 ]; then
+    zink_gl_sign=0
+    [ -z "${GARNET_SIGN_CA_DIR:-}" ] || zink_gl_sign=1
+    SIGN="$zink_gl_sign" bash "$repo/tools/rdna4/build-zink-gl.sh" \
+        --mesa-dir "$GARNET_MESA_SRC" \
+        --glfw-dir "$GARNET_GLFW_SRC" \
+        --out-dir "$work/zink-gl" >&2
+    zink_gl_dir="$work/zink-gl"
+fi
+wine_wgl_zink_dir=
+if [ -n "${GARNET_WINE_WGL_ZINK_DIR:-}" ]; then
+    bash "$repo/tools/rdna4/build-wine-wgl-zink.sh" --verify-only "$GARNET_WINE_WGL_ZINK_DIR" >&2
+    wine_wgl_zink_dir="$GARNET_WINE_WGL_ZINK_DIR"
+elif [ "$GARNET_BUILD_WINE_WGL_ZINK" = 1 ]; then
+    bash "$repo/tools/rdna4/build-wine-wgl-zink.sh" \
+        --mesa-dir "$GARNET_MESA_SRC" \
+        --out-dir "$work/wine-wgl-zink" >&2
+    wine_wgl_zink_dir="$work/wine-wgl-zink"
 fi
 mesa_rev=unknown; mesa_dirty=unknown
 m2v_rev=unknown; m2v_dirty=unknown
@@ -453,6 +628,12 @@ fi
 if [ -n "$va_gva_bundle" ]; then
     mkdir -p "$payload/optional"
     cp -R "$va_gva_bundle" "$payload/optional/GarnetVADriver.bundle"
+fi
+zink_gl_gallium=
+if [ -n "$zink_gl_dir" ]; then
+    stage_opengl_zink_payload "$zink_gl_dir" "$wine_wgl_zink_dir" "$payload/optional/gl"
+    verify_zink_gl_payload_layout "$payload/optional/gl" "$([ -n "$wine_wgl_zink_dir" ] && printf 1 || printf 0)"
+    zink_gl_gallium=$(resolve_zink_gallium_dylib "$payload/optional/gl")
 fi
 if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
     mkdir -p "$payload/optional"
@@ -585,6 +766,19 @@ if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
         bash "$repo/tools/rdna4/sign-with-anchor.sh" \
             "$GARNET_SIGN_CA_DIR" "$payload/optional/GarnetVADriver.bundle" >&2
     fi
+    if [ -n "$zink_gl_dir" ]; then
+        for gl_bin in \
+            "$payload/optional/gl/$zink_gl_gallium" \
+            "$payload/optional/gl/libEGL.1.dylib" \
+            "$payload/optional/gl/libGLESv2.2.dylib" \
+            "$payload/optional/gl/libGLzink.dylib" \
+            "$payload/optional/gl/libglfw.3.dylib"; do
+            bash "$repo/tools/rdna4/sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$gl_bin" >&2
+        done
+        if [ -f "$payload/optional/gl/garnet-gl-test" ]; then
+            bash "$repo/tools/rdna4/sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/gl/garnet-gl-test" >&2
+        fi
+    fi
     (cd "$extracted" && COPYFILE_DISABLE=1 tar -cf "$payload/GarnetMetal.bundle.tar" GarnetMetal.bundle)
     mkdir -p "$payload/optional"
     python3 "$repo/tools/rdna4/make_anchor_injector.py" generate \
@@ -635,6 +829,27 @@ if [ -n "$va_gva_bundle" ]; then
     python3 "$helper" vadriver "$payload/optional/GarnetVADriver.bundle" \
         > "$work/payload-vadriver-identity.txt" \
         || fail 'payload GarnetVADriver.bundle has the wrong identity'
+fi
+if [ -n "$zink_gl_dir" ]; then
+    for gl_bin in \
+        "$payload/optional/gl/$zink_gl_gallium" \
+        "$payload/optional/gl/libEGL.1.dylib" \
+        "$payload/optional/gl/libGLESv2.2.dylib" \
+        "$payload/optional/gl/libGLzink.dylib" \
+        "$payload/optional/gl/libglfw.3.dylib"; do
+        ensure_signed "$gl_bin" || fail "Cannot sign payload OpenGL library: $gl_bin"
+        codesign --verify --strict "$gl_bin"
+    done
+    if [ -f "$payload/optional/gl/garnet-gl-test" ]; then
+        ensure_signed "$payload/optional/gl/garnet-gl-test" \
+            || fail 'Cannot sign payload OpenGL self-test: garnet-gl-test'
+        codesign --verify --strict "$payload/optional/gl/garnet-gl-test"
+    fi
+    verify_zink_gl_payload_layout "$payload/optional/gl" "$([ -n "$wine_wgl_zink_dir" ] && printf 1 || printf 0)"
+    record_input OUTPUT_OPENGL_ZINK_DIR "$payload/optional/gl"
+    if [ -n "$wine_wgl_zink_dir" ]; then
+        record_input OUTPUT_OPENGL_WIN64_DIR "$payload/optional/gl/win64"
+    fi
 fi
 if [ -n "${GARNET_VT_LIB:-}" ]; then
     record_input OUTPUT_METAL_VT "$video_bridge"
@@ -814,6 +1029,16 @@ fi
         printf 'BUILD_VA_GVA=1\nVA_GVA_RADV_PATH=/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib\n'
     else
         printf 'BUILD_VA_GVA=0\n'
+    fi
+    if [ -n "$zink_gl_dir" ]; then
+        printf 'BUILD_ZINK_GL=1\nOPENGL_GALLIUM_DYLIB=%s\n' "$zink_gl_gallium"
+    else
+        printf 'BUILD_ZINK_GL=0\n'
+    fi
+    if [ -n "$wine_wgl_zink_dir" ]; then
+        printf 'BUILD_WINE_WGL_ZINK=1\n'
+    else
+        printf 'BUILD_WINE_WGL_ZINK=0\n'
     fi
     printf '#\n# Input and output build identities\n'
     cat "$input_identities"

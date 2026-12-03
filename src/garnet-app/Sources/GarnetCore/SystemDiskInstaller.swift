@@ -522,6 +522,60 @@ public enum SystemDiskInstaller {
         let hasPayloadVulkanLoader = FileManager.default.fileExists(atPath: payloadVulkanLoaderSrc.path)
         let hasPayloadVulkanBridge = FileManager.default.fileExists(atPath: payloadVulkanBridgeSrc.path)
 
+        let payloadGLDir = payloadRootResolved.appendingPathComponent("optional/gl")
+        var payloadGLIsDir: ObjCBool = false
+        let hasPayloadOpenGL = FileManager.default.fileExists(atPath: payloadGLDir.path, isDirectory: &payloadGLIsDir)
+            && payloadGLIsDir.boolValue
+            && FileManager.default.fileExists(atPath: payloadGLDir.appendingPathComponent("libEGL.1.dylib").path)
+        let payloadGLWin64Dir = payloadGLDir.appendingPathComponent("win64")
+        var payloadGLWin64IsDir: ObjCBool = false
+        let hasPayloadOpenGLWin64 = hasPayloadOpenGL
+            && FileManager.default.fileExists(atPath: payloadGLWin64Dir.path, isDirectory: &payloadGLWin64IsDir)
+            && payloadGLWin64IsDir.boolValue
+        let payloadGLTestSrc = payloadGLDir.appendingPathComponent("garnet-gl-test")
+        let hasPayloadOpenGLTest = hasPayloadOpenGL && FileManager.default.fileExists(atPath: payloadGLTestSrc.path)
+
+        var payloadGLGalliumName: String? = nil
+        if hasPayloadOpenGL {
+            try assertNotSymlink(url: payloadGLDir)
+            let discoveredGallium: String
+            do {
+                discoveredGallium = try OpenGLRoutingManager.discoverSingleGalliumDylibName(inDirectory: payloadGLDir)
+            } catch {
+                throw SystemInstallError.payloadInvalid("optional/gl libgallium-*.dylib discovery failed: \(error)")
+            }
+            payloadGLGalliumName = discoveredGallium
+            for libName in OpenGLRoutingManager.fixedNativeDylibNames + [discoveredGallium] {
+                let libURL = payloadGLDir.appendingPathComponent(libName)
+                try assertNotSymlink(url: libURL)
+                guard FileManager.default.fileExists(atPath: libURL.path) else {
+                    throw SystemInstallError.payloadInvalid("optional/gl/\(libName) missing in payload")
+                }
+                if useSigVerify {
+                    let cs = env.runner.run("/usr/bin/codesign", ["--verify", "--strict", libURL.path])
+                    if cs.exitCode != 0 {
+                        throw SystemInstallError.payloadInvalid("optional/gl/\(libName) code signature failed: \(cs.stderr)")
+                    }
+                }
+            }
+            if hasPayloadOpenGLTest {
+                try assertNotSymlink(url: payloadGLTestSrc)
+                if useSigVerify {
+                    let cs = env.runner.run("/usr/bin/codesign", ["--verify", "--strict", payloadGLTestSrc.path])
+                    if cs.exitCode != 0 {
+                        throw SystemInstallError.payloadInvalid("optional/gl/garnet-gl-test code signature failed: \(cs.stderr)")
+                    }
+                }
+            }
+            if hasPayloadOpenGLWin64 {
+                do {
+                    _ = try OpenGLRoutingManager.verifyWin64Manifest(inDirectory: payloadGLWin64Dir)
+                } catch {
+                    throw SystemInstallError.payloadInvalid("optional/gl/win64 verification failed: \(error)")
+                }
+            }
+        }
+
         if options.installVulkanICD {
             planned.append(vulkanICDPath)
             if hasPayloadVulkanLoader {
@@ -533,6 +587,11 @@ public enum SystemDiskInstaller {
             planned.append(GarnetPaths.vulkanEnvAgentPath)
             planned.append(GarnetPaths.vulkanRoutingConfigPath)
             planned.append(radvAppBinPath)
+        }
+        if hasPayloadOpenGL {
+            planned.append(GarnetPaths.openglRootDir)
+            planned.append(GarnetPaths.openglEnvAgentPath)
+            planned.append(GarnetPaths.openglRoutingConfigPath)
         }
         if !isBootKC {
             planned.append(auxKCPath)
@@ -580,6 +639,14 @@ public enum SystemDiskInstaller {
                 GarnetPaths.vulkanMvkBridgeDir, GarnetPaths.launchAgentsDir,
                 "/usr/local", "/usr/local/bin", "/usr/local/lib",
                 "/usr/local/share", "/usr/local/share/vulkan", GarnetPaths.usrLocalVulkanICDDir
+            ] {
+                try assertNotSymlink(url: env.url(forSystemPath: abs))
+            }
+        }
+        if hasPayloadOpenGL {
+            for abs in [
+                GarnetPaths.vulkanRootDir, GarnetPaths.openglRootDir,
+                GarnetPaths.openglWin64Dir, GarnetPaths.launchAgentsDir
             ] {
                 try assertNotSymlink(url: env.url(forSystemPath: abs))
             }
@@ -861,6 +928,71 @@ public enum SystemDiskInstaller {
                 try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: radvDst.path)
             }
 
+            // Copy optional OpenGL 4.6 Zink runtime (/Library/Vulkan/gl/) + com.garnet.opengl-env.plist
+            if hasPayloadOpenGL {
+                let glDstDir = env.url(forSystemPath: GarnetPaths.openglRootDir)
+                try assertNotSymlink(url: glDstDir)
+                if fm.fileExists(atPath: glDstDir.path) {
+                    try fm.removeItem(at: glDstDir)
+                }
+                try fm.createDirectory(at: glDstDir, withIntermediateDirectories: true)
+                try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: glDstDir.path)
+                try fm.createDirectory(at: env.url(forSystemPath: GarnetPaths.launchAgentsDir), withIntermediateDirectories: true)
+
+                var glDylibsToCopy = OpenGLRoutingManager.fixedNativeDylibNames
+                if let galliumName = payloadGLGalliumName {
+                    glDylibsToCopy.append(galliumName)
+                }
+                for libName in glDylibsToCopy {
+                    let src = payloadGLDir.appendingPathComponent(libName)
+                    let dst = glDstDir.appendingPathComponent(libName)
+                    try replaceItem(from: src, to: dst)
+                    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dst.path)
+                }
+                try fm.createSymbolicLink(
+                    atPath: glDstDir.appendingPathComponent("libEGL.dylib").path,
+                    withDestinationPath: "libEGL.1.dylib"
+                )
+                try fm.createSymbolicLink(
+                    atPath: glDstDir.appendingPathComponent("libGLESv2.dylib").path,
+                    withDestinationPath: "libGLESv2.2.dylib"
+                )
+                try fm.createSymbolicLink(
+                    atPath: glDstDir.appendingPathComponent("libglfw.dylib").path,
+                    withDestinationPath: "libglfw.3.dylib"
+                )
+                if hasPayloadOpenGLTest {
+                    let dst = glDstDir.appendingPathComponent("garnet-gl-test")
+                    try replaceItem(from: payloadGLTestSrc, to: dst)
+                    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dst.path)
+                }
+                if hasPayloadOpenGLWin64 {
+                    let win64DstDir = glDstDir.appendingPathComponent("win64")
+                    try fm.createDirectory(at: win64DstDir, withIntermediateDirectories: true)
+                    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: win64DstDir.path)
+                    for fname in OpenGLRoutingManager.win64DLLNames + ["MANIFEST.sha256"] {
+                        let src = payloadGLWin64Dir.appendingPathComponent(fname)
+                        let dst = win64DstDir.appendingPathComponent(fname)
+                        try replaceItem(from: src, to: dst)
+                        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: dst.path)
+                    }
+                }
+
+                let glAgentData = try OpenGLRoutingManager.generateLaunchAgentPlist()
+                let glAgentDst = env.url(forSystemPath: GarnetPaths.openglEnvAgentPath)
+                try writeDataReplacingItem(glAgentData, to: glAgentDst)
+                try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: glAgentDst.path)
+
+                let glCfgURL = env.url(forSystemPath: GarnetPaths.openglRoutingConfigPath)
+                if !fm.fileExists(atPath: glCfgURL.path) {
+                    try OpenGLRoutingManager.saveConfig(
+                        OpenGLRoutingConfig(enabled: true, globalLWJGLEnabled: false),
+                        env: env,
+                        scope: .system
+                    )
+                }
+            }
+
             // Permissions & ownership on real system root (set permissions AFTER chown so special bits like 01777 stick)
             let execNames = ["recover-uninstall.sh", "garnettest", "native-bundle-check", "mtlprobe-direct"]
             for name in execNames {
@@ -883,6 +1015,10 @@ public enum SystemDiskInstaller {
                     chownPaths.append(env.url(forSystemPath: GarnetPaths.vulkanRootDir).path)
                     chownPaths.append(env.url(forSystemPath: GarnetPaths.vulkanEnvAgentPath).path)
                     chownPaths.append(env.url(forSystemPath: radvAppBinPath).path)
+                }
+                if hasPayloadOpenGL {
+                    chownPaths.append(env.url(forSystemPath: GarnetPaths.openglRootDir).path)
+                    chownPaths.append(env.url(forSystemPath: GarnetPaths.openglEnvAgentPath).path)
                 }
                 for p in chownPaths {
                     let ch = env.runner.run("/usr/sbin/chown", ["-R", "root:wheel", p])
@@ -1025,11 +1161,14 @@ public enum SystemDiskInstaller {
             GarnetPaths.recoveryDaemonPath,
             GarnetPaths.vulkanEnvAgentPath,
             GarnetPaths.vulkanRoutingConfigPath,
+            GarnetPaths.openglEnvAgentPath,
+            GarnetPaths.openglRoutingConfigPath,
             GarnetPaths.selfContainedCLIPath,
             GarnetPaths.vulkanICDDir,
             GarnetPaths.vulkanLibDir,
             GarnetPaths.vulkanMvkBridgeDir,
             GarnetPaths.vulkanCXRootMirrorDir,
+            GarnetPaths.openglRootDir,
             radvAppBinPath
         ]
         for rel in nativeSupportFiles {
@@ -1043,6 +1182,7 @@ public enum SystemDiskInstaller {
         if options.removeDenylist {
             managedPaths.append(DenylistManager.denylistPath)
             managedPaths.append(GarnetPaths.vulkanDenylistPath)
+            managedPaths.append(GarnetPaths.openglDenylistPath)
         }
         managedPaths.append(contentsOf: retiredSystemPaths)
         managedPaths.append(contentsOf: GarnetPaths.legacyRuntimeCleanupPaths)
@@ -1206,12 +1346,14 @@ public enum SystemDiskInstaller {
 
         let clearedIconCaches = clearIconCachesBestEffort(env: env)
         let vulkanCleanupActions = VulkanRoutingManager.performUninstallCleanup(env: env, dryRun: false)
+        let openglCleanupActions = OpenGLRoutingManager.performUninstallCleanup(env: env, dryRun: false)
         let vulkanRootURL = env.url(forSystemPath: GarnetPaths.vulkanRootDir)
         if let remaining = try? fm.contentsOfDirectory(atPath: vulkanRootURL.path), remaining.isEmpty {
             try? fm.removeItem(at: vulkanRootURL)
         }
         let cacheNote = clearedIconCaches.isEmpty ? "" : "; cleared \(clearedIconCaches.count) macOS icon cache path(s)"
         let vkNote = vulkanCleanupActions.isEmpty ? "" : "; cleaned \(vulkanCleanupActions.count) Vulkan routing action(s)"
+        let glNote = openglCleanupActions.isEmpty ? "" : "; cleaned \(openglCleanupActions.count) OpenGL 4.6 action(s)"
 
         return UninstallPlanResult(
             executed: true,
@@ -1221,7 +1363,7 @@ public enum SystemDiskInstaller {
             preservedForeignAuxKexts: foreignKexts,
             auxKCRemoved: auxRemoved,
             backupDirectory: backupDir.path,
-            message: "Uninstalled Garnet system-disk components (\(foreignKexts.count) foreign AuxKC kext(s) preserved)\(cacheNote)\(vkNote); reboot required. Remember to disable GarnetPCIBarCompat.kext / garnet* boot-args in OpenCore if reverting completely."
+            message: "Uninstalled Garnet system-disk components (\(foreignKexts.count) foreign AuxKC kext(s) preserved)\(cacheNote)\(vkNote)\(glNote); reboot required. Remember to disable GarnetPCIBarCompat.kext / garnet* boot-args in OpenCore if reverting completely."
         )
     }
 
