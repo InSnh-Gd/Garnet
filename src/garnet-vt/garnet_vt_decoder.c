@@ -1011,8 +1011,6 @@ static bool try_native_decode_frame_locked(struct decoder *state, CMSampleBuffer
         bsPtr = state->nativeSample;
     }
 
-    const uint32_t depth = state->video.bitDepth ? state->video.bitDepth : 8u;
-    const uint32_t sampleBytes = (depth == 10u) ? 2u : 1u;
     const struct garnet_vt_layout *ly = &surface->layout;
     IOSurfaceRef ioSurf = buffer ? CVPixelBufferGetIOSurface(buffer) : NULL;
     void *lockedBase = NULL;
@@ -1031,13 +1029,14 @@ static bool try_native_decode_frame_locked(struct decoder *state, CMSampleBuffer
     job.bitstream_bytes = bsLen;
     job.width = ly->width ? ly->width : state->coded.width;
     job.height = ly->height ? ly->height : state->coded.height;
-    job.y_pitch = (ly->pitch[0] >= job.width * sampleBytes) ? (ly->pitch[0] / sampleBytes) : 0u;
-    job.uv_pitch = (ly->pitch[1] >= job.width * sampleBytes) ? (ly->pitch[1] / (2u * sampleBytes)) : 0u;
-    if (ly->offset[1] > ly->offset[0] && ly->offset[1] - ly->offset[0] <= UINT32_MAX) {
-        job.chroma_offset = (uint32_t)(ly->offset[1] - ly->offset[0]);
-    }
+    /* Keep internal target_bo DPB-aligned (y_pitch/uv_pitch/chroma_offset=0); copy row-by-row into IOSurface! */
     job.output_buf = (uint8_t *)lockedBase + ly->offset[0];
     job.output_buf_bytes = (size_t)(ly->bytes - ly->offset[0]);
+    job.output_y_pitch = ly->pitch[0];
+    job.output_uv_pitch = ly->pitch[1];
+    if (ly->offset[1] > ly->offset[0] && ly->offset[1] - ly->offset[0] <= UINT32_MAX) {
+        job.output_chroma_offset = (uint32_t)(ly->offset[1] - ly->offset[0]);
+    }
     job.timeout_ns = GARNET_VCN5_DEFAULT_TIMEOUT_NS;
     if (state->codec == kCMVideoCodecType_H264) {
         job.h264_params = &state->h264;

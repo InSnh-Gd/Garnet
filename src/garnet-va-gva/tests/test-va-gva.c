@@ -2477,9 +2477,11 @@ static int32_t gva_vcn5_ctx_op(void *u, uint64_t conn, const struct rdna4n_ctx *
     *out = *in;
     if (in->op == RDNA4N_CTX_OP_ALLOC) {
         m->liveCtxs++;
-        out->ctx_id = m->liveCtxs;
+        /* Match kernel n1c_ctx() (garnet_session_vm.cpp:1418): ID returned in out->op, ctx_id == 0! */
+        out->op = m->liveCtxs;
+        out->ctx_id = 0u;
     } else if (in->op == RDNA4N_CTX_OP_FREE) {
-        assert(m->liveCtxs > 0u);
+        assert(in->ctx_id != 0u && m->liveCtxs > 0u);
         m->liveCtxs--;
     }
     pthread_mutex_unlock(&m->lock);

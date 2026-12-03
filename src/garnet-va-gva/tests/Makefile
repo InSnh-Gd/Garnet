@@ -4,6 +4,10 @@ BUILD ?= ../build-host-va-gva-tests
 CFLAGS := -std=c11 -D_GNU_SOURCE -pthread -Wall -Wextra -Werror -O1 -g \
 	-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
 	-I.. -I../../garnet-media-ext -I../../garnet-metal -I../../garnet-vt -I../../garnet/src
+LIBS := -lm
+ifeq ($(shell uname -s),Darwin)
+LIBS += -framework IOKit -framework CoreFoundation
+endif
 
 .PHONY: all test clean
 
@@ -28,7 +32,7 @@ $(BUILD)/test-va-gva: test-va-gva.c ../garnet_va_gva_bridge.c ../garnet_va_gva_b
 		../../garnet-vt/garnet_vt_h264.c ../../garnet-vt/garnet_vt_h265.c \
 		../../garnet-vt/garnet_vt_av1.c ../../garnet-vt/garnet_vt_av1_decode.c \
 		../../garnet-vt/garnet_vt_session.c ../../garnet-vt/garnet_vt_images.c \
-		../../garnet-vt/garnet_vt_import.c -lm -o $@
+		../../garnet-vt/garnet_vt_import.c $(LIBS) -o $@
 
 test: $(BUILD)/test-va-gva
 	"$(BUILD)/test-va-gva"

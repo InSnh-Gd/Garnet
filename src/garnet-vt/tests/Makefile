@@ -3,6 +3,9 @@ BUILD ?= $(or $(TMPDIR),/tmp)/garnet-vt-tests
 CFLAGS ?= -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 INCLUDES := -I.. -I../../garnet-metal -I../../garnet/src
 LIBS := -lm -ldl -lpthread
+ifeq ($(shell uname -s),Darwin)
+LIBS += -framework IOKit -framework CoreFoundation
+endif
 
 VT_SOURCES := \
 	../garnet_vcn5_codecs.c \

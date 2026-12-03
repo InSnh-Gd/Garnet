@@ -363,8 +363,11 @@ struct garnet_vcn5_decode_job {
     uint32_t y_pitch;
     uint32_t uv_pitch;
     uint32_t chroma_offset;
-    void *output_buf;             /* optional CPU destination copied on completion */
+    void *output_buf;             /* optional CPU destination copied row-by-row on completion */
     size_t output_buf_bytes;
+    uint32_t output_y_pitch;      /* destination Y row stride in bytes (0 = width * sample_bytes) */
+    uint32_t output_uv_pitch;     /* destination UV row stride in bytes (0 = output_y_pitch) */
+    uint32_t output_chroma_offset;/* destination UV byte offset inside output_buf */
     garnet_vcn5_copy_output_fn copy_output_cb;
     garnet_vcn5_release_output_fn release_output_cb;
     void *copy_output_ctx;

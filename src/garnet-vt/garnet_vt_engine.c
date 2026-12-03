@@ -523,7 +523,6 @@ VkResult garnet_vt_decode_engine_submit(struct garnet_vt_decode_engine *engine,
         enum garnet_vcn5_status nst = GARNET_VCN5_ERR_UNSUPPORTED_PROFILE;
         uint64_t nativeFence = 0ull;
         if (engine->nativeParamsReady) {
-            const uint32_t sampleBytes = (engine->bitDepth == 10u) ? 2u : 1u;
             const struct garnet_vt_layout *ly = &req->outputSurface->layout;
             struct garnet_vcn5_decode_job job;
             memset(&job, 0, sizeof(job));
@@ -534,11 +533,7 @@ VkResult garnet_vt_decode_engine_submit(struct garnet_vt_decode_engine *engine,
             job.slice_count = req->sliceCount;
             job.width = ly->width ? ly->width : engine->coded.width;
             job.height = ly->height ? ly->height : engine->coded.height;
-            job.y_pitch = (ly->pitch[0] >= job.width * sampleBytes) ? (ly->pitch[0] / sampleBytes) : 0u;
-            job.uv_pitch = (ly->pitch[1] >= job.width * sampleBytes) ? (ly->pitch[1] / (2u * sampleBytes)) : 0u;
-            if (ly->offset[1] > ly->offset[0] && ly->offset[1] - ly->offset[0] <= UINT32_MAX) {
-                job.chroma_offset = (uint32_t)(ly->offset[1] - ly->offset[0]);
-            }
+            /* Keep internal target_bo DPB-aligned (y_pitch/uv_pitch/chroma_offset=0); copy row-by-row into dst! */
             if (engine->fourcc == 'avc1') {
                 job.h264_params = &engine->h264;
                 job.h264_dpb = &engine->h264Dpb;
@@ -569,6 +564,11 @@ VkResult garnet_vt_decode_engine_submit(struct garnet_vt_decode_engine *engine,
             } else if (req->outputSurface->base != 0u && ly->bytes > ly->offset[0]) {
                 job.output_buf = (void *)(req->outputSurface->base + ly->offset[0]);
                 job.output_buf_bytes = (size_t)(ly->bytes - ly->offset[0]);
+                job.output_y_pitch = ly->pitch[0];
+                job.output_uv_pitch = ly->pitch[1];
+                if (ly->offset[1] > ly->offset[0] && ly->offset[1] - ly->offset[0] <= UINT32_MAX) {
+                    job.output_chroma_offset = (uint32_t)(ly->offset[1] - ly->offset[0]);
+                }
                 hasWriteback = true;
             }
 

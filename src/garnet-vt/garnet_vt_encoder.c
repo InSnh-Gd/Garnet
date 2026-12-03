@@ -1081,9 +1081,9 @@ static VkResult create_encode_session(struct encoder *state, VkFormat input, uin
             .cabac = !hevc && state->hasNativeEncParams &&
                      (state->nativeH264Enc.pps.flags.entropy_coding_mode_flag != 0),
             .rc = {
-                .mode = (state->rate.rate.rateControlMode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR)
+                .mode = (state->rate.info.rateControlMode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR)
                             ? GARNET_VCN5_RC_CBR
-                            : (state->rate.rate.rateControlMode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR
+                            : (state->rate.info.rateControlMode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR
                                    ? GARNET_VCN5_RC_VBR
                                    : GARNET_VCN5_RC_CQP),
                 .target_bitrate = (uint32_t)state->rate.layer.averageBitrate,

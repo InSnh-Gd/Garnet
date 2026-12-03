@@ -969,7 +969,6 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
         needOutputBuffer && buffer != NULL &&
         summary.frameCount == 1u && !summary.requiresSessionResize && !summary.sequenceBytes &&
         state->ring.inFlight == 0u && state->vp9Sample != NULL && sampleBytes > 0u) {
-        const uint32_t sampleBytesPerPx = (state->video.bitDepth == 10u) ? 2u : 1u;
         const struct garnet_vt_layout *ly = &surface.layout;
         IOSurfaceRef ioSurf = CVPixelBufferGetIOSurface(buffer);
         void *lockedBase = (ioSurf && garnet_vt_lock_iosurface(ioSurf, false) != NULL)
@@ -985,13 +984,14 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
             job.bitstream_bytes = sampleBytes;
             job.width = ly->width ? ly->width : state->coded.width;
             job.height = ly->height ? ly->height : state->coded.height;
-            job.y_pitch = (ly->pitch[0] >= job.width * sampleBytesPerPx) ? (ly->pitch[0] / sampleBytesPerPx) : 0u;
-            job.uv_pitch = (ly->pitch[1] >= job.width * sampleBytesPerPx) ? (ly->pitch[1] / (2u * sampleBytesPerPx)) : 0u;
-            if (ly->offset[1] > ly->offset[0] && ly->offset[1] - ly->offset[0] <= UINT32_MAX) {
-                job.chroma_offset = (uint32_t)(ly->offset[1] - ly->offset[0]);
-            }
+            /* Keep internal target_bo DPB-aligned (y_pitch/uv_pitch/chroma_offset=0); copy row-by-row into IOSurface! */
             job.output_buf = (uint8_t *)lockedBase + ly->offset[0];
             job.output_buf_bytes = (size_t)(ly->bytes - ly->offset[0]);
+            job.output_y_pitch = ly->pitch[0];
+            job.output_uv_pitch = ly->pitch[1];
+            if (ly->offset[1] > ly->offset[0] && ly->offset[1] - ly->offset[0] <= UINT32_MAX) {
+                job.output_chroma_offset = (uint32_t)(ly->offset[1] - ly->offset[0]);
+            }
             job.av1_params = &state->av1Parameters;
             job.av1_dpb = &state->av1;
             job.timeout_ns = GARNET_VCN5_DEFAULT_TIMEOUT_NS;

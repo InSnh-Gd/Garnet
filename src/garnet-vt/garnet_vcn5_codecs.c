@@ -775,13 +775,10 @@ bool garnet_vcn5_build_hevc_dec_payload(const struct garnet_vt_h265_parameters *
     msg->isNonRef = plan.picture.flags.IsReference ? 0u : 1u;
 
     if (sps->bit_depth_luma_minus8 || sps->bit_depth_chroma_minus8) {
-        if (bit_depth == 8u) {
-            msg->luma_10to8 = GARNET_VCN5_RDECODE_DITHER_RAND;
-            msg->chroma_10to8 = GARNET_VCN5_RDECODE_DITHER_RAND;
-        } else {
-            msg->p010_mode = 1u;
-            msg->msb_mode = 1u;
-        }
+        /* Kernel garnet_vcn_ring.cpp:1069 requires luma_10to8==0 && chroma_10to8==0; fail closed on 10->8! */
+        if (bit_depth < 10u) return false;
+        msg->p010_mode = 1u;
+        msg->msb_mode = 1u;
     }
 
     for (unsigned i = 0; i < 19u; ++i)
@@ -1017,13 +1014,10 @@ bool garnet_vcn5_build_av1_dec_payload(const struct garnet_vt_av1_parameters *pa
     msg->bit_depth_luma_minus8 = (uint8_t)(seq_bd - 8u);
     msg->bit_depth_chroma_minus8 = (uint8_t)(seq_bd - 8u);
     if (seq_bd > 8u) {
-        if (bit_depth == 8u) {
-            msg->luma_10to8 = GARNET_VCN5_RDECODE_DITHER_RAND;
-            msg->chroma_10to8 = GARNET_VCN5_RDECODE_DITHER_RAND;
-        } else {
-            msg->p010_mode = 1u;
-            msg->msb_mode = 1u;
-        }
+        /* Kernel garnet_vcn_ring.cpp:877 requires luma_10to8==0 && chroma_10to8==0; fail closed on 10->8! */
+        if (bit_depth < 10u) return false;
+        msg->p010_mode = 1u;
+        msg->msb_mode = 1u;
     }
 
     const uint32_t sb_shift = seq->flags.use_128x128_superblock ? 5u : 4u;
