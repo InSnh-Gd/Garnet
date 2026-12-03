@@ -630,6 +630,9 @@ kern_return_t SdmaUserRingManager::submitAsyncIb(DeviceContext &dev, GMCContext 
                             freeSlotBacking(dev, gmc, desc.slot_index, rt_[desc.slot_index], false);
                             (void)garnet_sdma_pool_release(&pool_, desc.slot_index, sessionToken, true);
                         } else {
+                            __atomic_store_n(&slotPubRptr_[desc.slot_index], 0ull, __ATOMIC_RELEASE);
+                            __atomic_store_n(&slotPubFence_[desc.slot_index], 0ull, __ATOMIC_RELEASE);
+                            __atomic_store_n(&slotOwnerToken_[desc.slot_index], sessionToken, __ATOMIC_RELEASE);
                             slotIdx = desc.slot_index;
                         }
                     }
@@ -994,8 +997,20 @@ kern_return_t SdmaUserRingManager::s3ResumeReprogram(DeviceContext &dev) {
     kern_return_t firstErr = kIOReturnSuccess;
     for (uint32_t i = 0u; i < pool_.active_slots; ++i) {
         if (!pool_.slots[i].leased || pool_.slots[i].unresolved_fence) continue;
+        // Re-zero VRAM ring buffer lost across S3 power-off before re-arming HW.
+        if (rt_[i].ring_owned_by_kernel && rt_[i].ring_vram.size > 0u) {
+            const uint64_t ringBytes = static_cast<uint64_t>(rt_[i].ring_size_dwords) * 4ull;
+            if (!bar0_range_ok(dev, rt_[i].ring_vram_off, ringBytes)) {
+                if (firstErr == kIOReturnSuccess) firstErr = kIOReturnBadArgument;
+                continue;
+            }
+            bar0_memset_vram(dev, rt_[i].ring_vram_off, 0u, ringBytes);
+            amdgpu_hdp_flush(dev);
+        }
         // Reset ring pointers cleanly on post-resume re-init.
         pool_.slots[i].wptr_dw = 0ull;
+        rt_[i].last_known_rptr_dw = 0ull;
+        __atomic_store_n(&slotPubRptr_[i], 0ull, __ATOMIC_RELEASE);
         if (rt_[i].wb_cpu) {
             wb_write64(rt_[i].wb_cpu, GARNET_SDMA_WB_RPTR_OFFSET, 0ull);
             wb_write64(rt_[i].wb_cpu, GARNET_SDMA_WB_WPTR_OFFSET, 0ull);

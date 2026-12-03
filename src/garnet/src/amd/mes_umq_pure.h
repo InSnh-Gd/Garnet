@@ -222,9 +222,10 @@ static inline void garnet_umq_build_gfx12_compute_mqd(uint32_t mqd[1024],
     mqd[32]  = 7u;                                         /* compute_misc_reserved */
     mqd[128] = (uint32_t)(mqd_mc & 0xFFFFFFFCull);         /* cp_mqd_base_addr_lo */
     mqd[129] = (uint32_t)(mqd_mc >> 32);                   /* cp_mqd_base_addr_hi */
-    mqd[130] = 1u;                                         /* cp_hqd_active */
+    mqd[130] = 0u;                                         /* cp_hqd_active (MES activates via ADD_QUEUE) */
     mqd[131] = 0u;                                         /* cp_hqd_vmid (assigned by MES) */
     mqd[132] = 0x0BE05501u;                                /* cp_hqd_persistent_state */
+    mqd[135] = 0x00000111u;                                /* cp_hqd_quantum (EN=1|SCALE=1|DURATION=1) */
     mqd[136] = (uint32_t)(hqd_base & 0xFFFFFFFFull);       /* cp_hqd_pq_base_lo */
     mqd[137] = (uint32_t)(hqd_base >> 32);                 /* cp_hqd_pq_base_hi */
     mqd[139] = (uint32_t)(rptr_va & 0xFFFFFFFCull);        /* cp_hqd_pq_rptr_report_addr_lo */

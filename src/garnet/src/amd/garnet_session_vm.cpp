@@ -47,6 +47,7 @@ uint64_t        gS3StageGartMc  { 0ull };
 uint64_t        gParkRootPa     { 0ull };
 VRAMAllocation  gParkRootVram   {};
 
+uint64_t                     gWc                 { 0ull };
 uint64_t                     gGfxEmitted         { 0ull };
 uint64_t                     gGfxRetired         { 0ull };
 uint64_t                     gKcqEmitted         { 0ull };
@@ -206,7 +207,13 @@ void session_free_tables(Session *s) {
     if (s->bo)          { IOFree(s->bo, RDNA4N_MAX_BOS * sizeof(Bo)); s->bo = nullptr; }
     if (s->boFreeStack) { IOFree(s->boFreeStack, RDNA4N_MAX_BOS * sizeof(uint16_t)); s->boFreeStack = nullptr; }
     if (s->maps)        { IOFree(s->maps, kMaxMaps * sizeof(VaEnt)); s->maps = nullptr; }
-    if (s->vaOrder)     { IOFree(s->vaOrder, kMaxMaps * sizeof(uint16_t)); s->vaOrder = nullptr; }
+    if (s->vaOrder)        { IOFree(s->vaOrder, kMaxMaps * sizeof(uint16_t)); s->vaOrder = nullptr; }
+    if (s->videoIbScratch) { IOFree(s->videoIbScratch, static_cast<size_t>(kVideoArenaPages) * kPage); s->videoIbScratch = nullptr; }
+    for (uint32_t i = 0u; i < kVideoIbPages; ++i) s->videoIbPa[i] = 0ull;
+    s->videoProbPa = 0ull;
+    s->videoIbPrevUsedWords = 0u;
+    s->videoIbPrevTailWord = 0u;
+    s->videoProbDirty = false;
     s->boFreeTop = 0u;
     s->boCount = 0u;
     s->vaCount = 0u;
@@ -272,11 +279,22 @@ bool n1c_refuse_legacy(uint32_t site) {
     return native_s1b_refuse(site);
 }
 
+static volatile uint32_t gKillSwitch { 0u };
+
+bool n1c_kill_switch() {
+    return __atomic_load_n(&gKillSwitch, __ATOMIC_ACQUIRE) != 0u;
+}
+
+void n1c_set_kill_switch(bool on) {
+    __atomic_store_n(&gKillSwitch, on ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
 bool n1c_multi_latched_on() {
     uint32_t v = __atomic_load_n(&gMultiLatch, __ATOMIC_ACQUIRE);
     if (v == rdna4latch::kLatchUnset) {
         uint32_t arg = 1u;
-        const bool present = PE_parse_boot_argn("garnet-multi", &arg, sizeof(arg));
+        const bool present = PE_parse_boot_argn("garnet-multisession", &arg, sizeof(arg)) ||
+                             PE_parse_boot_argn("garnet-multi", &arg, sizeof(arg));
         v = rdna4native::g2::latch_value(present, arg);
         __atomic_store_n(&gMultiLatch, v, __ATOMIC_RELEASE);
     }
@@ -436,19 +454,22 @@ IOReturn ctx_prepare_vmid(uint32_t vmid, uint64_t rootPa) {
     const uint32_t cntlReg    = SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.ctx1_cntl)        + idx  * hub.ctx_distance;
 
     const uint64_t lastPfn = kMaxPfn - 1ull;
+    const uint64_t root = rootPa | kPteValid;
     WREG32(dev, startLoReg, 0u);
     WREG32(dev, startHiReg, 0u);
     WREG32(dev, endLoReg, static_cast<uint32_t>(lastPfn & 0xFFFFFFFFull));
     WREG32(dev, endHiReg, static_cast<uint32_t>(lastPfn >> 32));
-    WREG32(dev, baseLoReg, static_cast<uint32_t>(rootPa & 0xFFFFFFFFull));
-    WREG32(dev, baseHiReg, static_cast<uint32_t>(rootPa >> 32));
+    WREG32(dev, baseLoReg, static_cast<uint32_t>(root & 0xFFFFFFFFull));
+    WREG32(dev, baseHiReg, static_cast<uint32_t>(root >> 32));
 
     const uint32_t curCntl = RREG32(dev, cntlReg);
     if (curCntl == 0xFFFFFFFFu) return kIOReturnIOError;
     const uint32_t nextCntl = cntl_native(curCntl);
     WREG32(dev, cntlReg, nextCntl);
     const uint32_t rb = RREG32(dev, cntlReg);
-    if (rb == 0xFFFFFFFFu || (rb & kCntlEnableMask) == 0u) return kIOReturnIOError;
+    if (!ctx_geometry_ok(rb)) {
+        return kIOReturnIOError;
+    }
     return kIOReturnSuccess;
 }
 
@@ -460,12 +481,23 @@ IOReturn program_root(uint32_t vmid, uint64_t rootPa) {
     ScopedGfxOffGuard gfxGuard(dev);
     if (!gfxGuard.ok()) return gfxGuard.status();
     const auto &hub = gCtx->gmc.gfxhub;
-    const uint32_t baseLoReg = SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.ctx0_pt_base_lo) + vmid * hub.ctx_addr_distance;
-    const uint32_t baseHiReg = SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.ctx0_pt_base_hi) + vmid * hub.ctx_addr_distance;
-    WREG32(dev, baseLoReg, static_cast<uint32_t>(rootPa & 0xFFFFFFFFull));
-    WREG32(dev, baseHiReg, static_cast<uint32_t>(rootPa >> 32));
-    (void)RREG32(dev, baseHiReg);
-    return kIOReturnSuccess;
+    const uint32_t idx = vmid - 1u;
+    const uint32_t baseLoReg  = SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.ctx0_pt_base_lo)  + vmid * hub.ctx_addr_distance;
+    const uint32_t baseHiReg  = SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.ctx0_pt_base_hi)  + vmid * hub.ctx_addr_distance;
+    const uint32_t startLoReg = SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.ctx1_pt_start_lo) + idx  * hub.ctx_addr_distance;
+    const uint32_t startHiReg = SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.ctx1_pt_start_hi) + idx  * hub.ctx_addr_distance;
+    const uint32_t endLoReg   = SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.ctx1_pt_end_lo)   + idx  * hub.ctx_addr_distance;
+    const uint32_t endHiReg   = SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.ctx1_pt_end_hi)   + idx  * hub.ctx_addr_distance;
+    const uint64_t root = rootPa | kPteValid;
+    const uint64_t lastPfn = kMaxPfn - 1ull;
+    WREG32(dev, baseLoReg, static_cast<uint32_t>(root & 0xFFFFFFFFull));
+    WREG32(dev, baseHiReg, static_cast<uint32_t>(root >> 32));
+    WREG32(dev, startLoReg, 0u);
+    WREG32(dev, startHiReg, 0u);
+    WREG32(dev, endLoReg, static_cast<uint32_t>(lastPfn & 0xFFFFFFFFull));
+    WREG32(dev, endHiReg, static_cast<uint32_t>(lastPfn >> 32));
+    (void)RREG32(dev, endHiReg);
+    return flush_vmid(vmid);
 }
 
 namespace vcn5 {
@@ -613,7 +645,7 @@ IOReturn session_flush_if_bound(Session *s) {
     const IOReturn rc = flush_vmid(vmid);
     if (rc == kIOReturnSuccess) {
         ScopedLock vl(gVmidLock);
-        (void)gVmidPool.flushComplete(reinterpret_cast<uintptr_t>(s), vmid, s->tlbSeq);
+        gVmidPool.noteFlushed(reinterpret_cast<uintptr_t>(s), vmid, s->tlbSeq);
     }
     return rc;
 }
@@ -621,9 +653,9 @@ IOReturn session_flush_if_bound(Session *s) {
 IOReturn vmid_bind_for_submit(Session *s, uint32_t *outVmid) {
     if (!s || !outVmid || !gCtx || !gCtx->dev) return kIOReturnBadArgument;
     *outVmid = 0u;
-    ScopedLock vl(gVmidLock);
 
     if (s->ws) {
+        ScopedLock vl(gVmidLock);
         if (s->boundVmid != kNativeVmid) {
             const IOReturn rc = ctx_prepare_vmid(kNativeVmid, s->rootPa);
             if (rc != kIOReturnSuccess) return rc;
@@ -635,58 +667,97 @@ IOReturn vmid_bind_for_submit(Session *s, uint32_t *outVmid) {
         return kIOReturnSuccess;
     }
 
-    rdna4vmid::Grant grant {};
-    auto gr = gVmidPool.grab(reinterpret_cast<uintptr_t>(s), s->rootPa, s->tlbSeq, grant);
-    if (gr != rdna4vmid::Result::Ok) {
-        // Reclaim any drained quarantined VMIDs under gVmidLock and retry once.
-        const uint64_t gfxR = gfx_seq_read();
-        const uint64_t kcqR = kcq_seq_read();
-        bool reclaimedAny = false;
-        for (uint32_t vmid = kNativeVmid + 1u; vmid <= rdna4utcl2::kLastUserVmid; ++vmid) {
-            if (!gUtcl2Quarantine.is_quarantined(vmid)) continue;
-            const auto &ent = gUtcl2Quarantine.entries[vmid];
-            bool unbound = true;
-            if (ent.ownerSlot < kMaxSessions && ent.ownerSessionId != 0u) {
-                Session *os = __atomic_load_n(&gSlot[ent.ownerSlot], __ATOMIC_ACQUIRE);
-                if (os && __atomic_load_n(&os->id, __ATOMIC_ACQUIRE) == ent.ownerSessionId &&
-                    __atomic_load_n(&os->boundVmid, __ATOMIC_ACQUIRE) == vmid) {
-                    unbound = false;
+    const uint64_t waitStartNs = n1c_now_ns();
+    const bool irqOn = n1c_irq_wait_enabled(gCtx);
+    bool stallChecked = false;
+    for (;;) {
+        if (n1c_hung() || __atomic_load_n(&s->poisoned, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&s->faulted, __ATOMIC_ACQUIRE)) {
+            return kIOReturnAborted;
+        }
+        const uint64_t epoch = n1c_irq_epoch();
+        rdna4vmid::Grant grant {};
+        rdna4vmid::Result gr = rdna4vmid::Result::Busy;
+        {
+            ScopedLock vl(gVmidLock);
+            gr = gVmidPool.grab(reinterpret_cast<uintptr_t>(s), s->rootPa, s->tlbSeq, grant);
+            if (gr != rdna4vmid::Result::Ok) {
+                // Reclaim any drained quarantined VMIDs under gVmidLock and retry once.
+                const uint64_t gfxR = gfx_seq_read();
+                const uint64_t kcqR = kcq_seq_read();
+                bool reclaimedAny = false;
+                for (uint32_t vmid = kNativeVmid + 1u; vmid <= rdna4utcl2::kLastUserVmid; ++vmid) {
+                    if (!gUtcl2Quarantine.is_quarantined(vmid)) continue;
+                    const auto &ent = gUtcl2Quarantine.entries[vmid];
+                    bool unbound = true;
+                    if (ent.ownerSlot < kMaxSessions && ent.ownerSessionId != 0u) {
+                        Session *os = __atomic_load_n(&gSlot[ent.ownerSlot], __ATOMIC_ACQUIRE);
+                        if (os && __atomic_load_n(&os->id, __ATOMIC_ACQUIRE) == ent.ownerSessionId &&
+                            __atomic_load_n(&os->boundVmid, __ATOMIC_ACQUIRE) == vmid) {
+                            unbound = false;
+                        }
+                    }
+                    if (!gUtcl2Quarantine.can_reclaim(vmid, gfxR, kcqR, unbound)) continue;
+                    if (gParkRootPa != 0ull && program_root(vmid, gParkRootPa) != kIOReturnSuccess) {
+                        continue;
+                    }
+                    if (gUtcl2Quarantine.reclaim(vmid, gfxR, kcqR, unbound)) {
+                        (void)gVmidPool.reclaimQuarantined(vmid);
+                        reclaimedAny = true;
+                    }
+                }
+                if (reclaimedAny) {
+                    gr = gVmidPool.grab(reinterpret_cast<uintptr_t>(s), s->rootPa, s->tlbSeq, grant);
                 }
             }
-            if (!gUtcl2Quarantine.can_reclaim(vmid, gfxR, kcqR, unbound)) continue;
-            if (gParkRootPa != 0ull) {
-                (void)program_root(vmid, gParkRootPa);
-                if (flush_vmid(vmid) != kIOReturnSuccess) continue;
-            }
-            if (gUtcl2Quarantine.reclaim(vmid, gfxR, kcqR, unbound)) {
-                (void)gVmidPool.reclaimQuarantined(vmid);
-                reclaimedAny = true;
-            }
-        }
-        if (reclaimedAny) {
-            gr = gVmidPool.grab(reinterpret_cast<uintptr_t>(s), s->rootPa, s->tlbSeq, grant);
-        }
-        if (gr != rdna4vmid::Result::Ok) return kIOReturnBusy;
-    }
 
-    if (grant.rebind || s->boundVmid != grant.vmid) {
-        const IOReturn rc = ctx_prepare_vmid(grant.vmid, s->rootPa);
-        if (rc != kIOReturnSuccess) return rc;
-        __atomic_store_n(&s->boundVmid, grant.vmid, __ATOMIC_RELEASE);
-    }
-    if (grant.rebind || grant.flush) {
-        const IOReturn fl = flush_vmid(grant.vmid);
-        if (fl != kIOReturnSuccess) {
-            (void)gVmidPool.quarantine(reinterpret_cast<uintptr_t>(s), grant.vmid);
-            return fl;
+            if (gr == rdna4vmid::Result::Ok) {
+                if (grant.stolen && grant.prevOwner != 0u &&
+                    grant.prevOwner != reinterpret_cast<uintptr_t>(s)) {
+                    Session *prev = reinterpret_cast<Session *>(grant.prevOwner);
+                    if (__atomic_load_n(&prev->boundVmid, __ATOMIC_ACQUIRE) == grant.vmid) {
+                        __atomic_store_n(&prev->boundVmid, 0u, __ATOMIC_RELEASE);
+                    }
+                }
+                if (grant.rebind || s->boundVmid != grant.vmid) {
+                    const IOReturn rc = ctx_prepare_vmid(grant.vmid, s->rootPa);
+                    if (rc != kIOReturnSuccess) {
+                        (void)gVmidPool.quarantine(reinterpret_cast<uintptr_t>(s), grant.vmid);
+                        return rc;
+                    }
+                    __atomic_store_n(&s->boundVmid, grant.vmid, __ATOMIC_RELEASE);
+                }
+                if (grant.rebind || grant.flush) {
+                    const IOReturn fl = flush_vmid(grant.vmid);
+                    if (fl != kIOReturnSuccess) {
+                        (void)gVmidPool.quarantine(reinterpret_cast<uintptr_t>(s), grant.vmid);
+                        return fl;
+                    }
+                    (void)gVmidPool.flushComplete(reinterpret_cast<uintptr_t>(s), grant.vmid, grant.flushSeq);
+                }
+                // Pin VMID under gVmidLock against cross-session steal until caller completes
+                // ring/SDMA submit (noteSubmit) or aborts and calls vmid_end_submit().
+                gVmidPool.beginSubmit(grant.vmid);
+                *outVmid = grant.vmid;
+                return kIOReturnSuccess;
+            }
         }
-        (void)gVmidPool.flushComplete(reinterpret_cast<uintptr_t>(s), grant.vmid, grant.flushSeq);
+        if (gr == rdna4vmid::Result::Exhausted) return kIOReturnNoResources;
+
+        // All 7 app VMIDs (9..15) have in-flight work: wait for retirement instead of failing busy immediately.
+        const uint64_t nowNs = n1c_now_ns();
+        const uint64_t elapsed = (nowNs >= waitStartNs) ? (nowNs - waitStartNs) : 0ull;
+        if (elapsed >= kWaitCapNs) {
+            if (!stallChecked) {
+                stallChecked = true;
+                const IOReturn hrc = hang_poll();
+                if (hrc != kIOReturnSuccess) return hrc;
+                continue;
+            }
+            return kIOReturnBusy;
+        }
+        n1c_irq_relax(irqOn, elapsed, kWaitCapNs - elapsed, epoch);
     }
-    // Pin VMID under gVmidLock against cross-session steal until caller completes
-    // ring/SDMA submit (noteSubmit) or aborts and calls vmid_end_submit().
-    gVmidPool.beginSubmit(grant.vmid);
-    *outVmid = grant.vmid;
-    return kIOReturnSuccess;
 }
 
 void vmid_end_submit(Session *s, uint32_t vmid) {
@@ -731,6 +802,7 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
         ScopedLock vl(gVmidLock);
         if (!gCtx) {
             gCtx = &ctx;
+            __atomic_store_n(&gWc, ctx.cp.wptr, __ATOMIC_RELEASE);
             static_assert(rdna4vmid::kGfxhubReserved ==
                               (rdna4vmid::kMesGfxhubVmidMask | (1u << kNativeVmid) | 1u),
                           "GFXHUB VMID pool must reserve kernel (0), MES (1..7), and WindowServer (8)");
@@ -747,35 +819,44 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
 
     {
         ScopedLock tbl(gSessionTableLock);
+        const bool multi = n1c_multi_latched_on();
+        auto ensureSlot = [&](uint32_t idx) -> Session * {
+            if (idx == 0u) return &gSess;
+            if (!gSlot[idx]) {
+                Session *ns = static_cast<Session *>(IOMalloc(sizeof(Session)));
+                if (!ns) return nullptr;
+                bzero(ns, sizeof(Session));
+                ns->lock = IOLockAlloc();
+                if (!ns->lock) { IOFree(ns, sizeof(Session)); return nullptr; }
+                ns->pagesInBlk = 4u;
+                __atomic_store_n(&gSlot[idx], ns, __ATOMIC_RELEASE);
+            }
+            return gSlot[idx];
+        };
+
         if (ws) {
             if (gWsSlot < kMaxSessions) return kIOReturnExclusiveAccess;
-            if (!gSess.open) {
-                chosen = &gSess;
-                chosenSlot = 0u;
-            }
-        } else {
-            const uint32_t limit = n1c_multi_latched_on() ? kMaxSessions : 1u;
+            const uint32_t limit = multi ? kMaxSessions : 1u;
             for (uint32_t i = 0u; i < limit; ++i) {
-                if (i == 0u && !gSess.open) {
-                    chosen = &gSess;
-                    chosenSlot = 0u;
+                Session *cand = ensureSlot(i);
+                if (!cand) return kIOReturnNoMemory;
+                if (!cand->open) {
+                    chosen = cand;
+                    chosenSlot = i;
                     break;
                 }
-                if (i > 0u) {
-                    if (!gSlot[i]) {
-                        Session *ns = static_cast<Session *>(IOMalloc(sizeof(Session)));
-                        if (!ns) return kIOReturnNoMemory;
-                        bzero(ns, sizeof(Session));
-                        ns->lock = IOLockAlloc();
-                        if (!ns->lock) { IOFree(ns, sizeof(Session)); return kIOReturnNoMemory; }
-                        ns->pagesInBlk = 4u;
-                        __atomic_store_n(&gSlot[i], ns, __ATOMIC_RELEASE);
-                    }
-                    if (!gSlot[i]->open) {
-                        chosen = gSlot[i];
-                        chosenSlot = i;
-                        break;
-                    }
+            }
+        } else {
+            // Reserve slot 0 for WindowServer whenever multi-session is enabled.
+            const uint32_t start = multi ? 1u : 0u;
+            const uint32_t limit = multi ? kMaxSessions : 1u;
+            for (uint32_t i = start; i < limit; ++i) {
+                Session *cand = ensureSlot(i);
+                if (!cand) return kIOReturnNoMemory;
+                if (!cand->open) {
+                    chosen = cand;
+                    chosenSlot = i;
+                    break;
                 }
             }
         }
@@ -821,6 +902,12 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
     chosen->emittedVcn = 0ull;
     chosen->vcnFaultSeq = 0ull;
     chosen->vcnInstMask = 0u;
+    for (uint32_t i = 0u; i < kVideoIbPages; ++i) chosen->videoIbPa[i] = 0ull;
+    chosen->videoProbPa = 0ull;
+    chosen->videoIbScratch = nullptr;
+    chosen->videoIbPrevUsedWords = 0u;
+    chosen->videoIbPrevTailWord = 0u;
+    chosen->videoProbDirty = false;
     chosen->bufIbVram   = VRAMAllocation{};
     chosen->bufIbFlightSeq = 0ull;
     chosen->bufIbFlightId  = 0u;
@@ -862,7 +949,10 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
         ScopedLock tbl(gSessionTableLock);
         chosen->ws   = false;
         chosen->open = false;
-        if (ws && gWsSlot == chosenSlot) __atomic_store_n(&gWsSlot, kMaxSessions, __ATOMIC_RELEASE);
+        if (ws && gWsSlot == chosenSlot) {
+            __atomic_store_n(&gWsSlot, kMaxSessions, __ATOMIC_RELEASE);
+            __atomic_store_n(&gWsSessId, 0u, __ATOMIC_RELEASE);
+        }
         __atomic_fetch_sub(&gActiveSessions, 1u, __ATOMIC_ACQ_REL);
     };
 
@@ -1000,9 +1090,12 @@ void n1c_close(const N1cRef &ref, const char *how) {
         s->hasScanout = false;
     }
 
-    // 3. Release any VCN MMHUB VMID owned by this session.
+    // 3. Release any VCN MMHUB VMID owned by this session; fail closed (leak) if busy/failed.
     if (gCtx && s->emittedVcn != 0ull) {
-        (void)vcn5::release_user_vmid(*gCtx, reinterpret_cast<uintptr_t>(s));
+        const kern_return_t vrel = vcn5::release_user_vmid(*gCtx, reinterpret_cast<uintptr_t>(s));
+        if (vrel != kIOReturnSuccess) {
+            mustLeak = true;
+        }
     }
 
     // 4. Collect ALL active Tier 2 shadow GPU-VM pins (dynamic spill past 128 handles)
@@ -1073,8 +1166,7 @@ void n1c_close(const N1cRef &ref, const char *how) {
             (wasWs ? (boundVmid == kNativeVmid)
                    : (gVmidPool.ownerOf(boundVmid) == reinterpret_cast<uintptr_t>(s)));
         if (stillOwns && !mustLeak && gParkRootPa != 0ull) {
-            if (program_root(boundVmid, gParkRootPa) != kIOReturnSuccess ||
-                flush_vmid(boundVmid) != kIOReturnSuccess) {
+            if (program_root(boundVmid, gParkRootPa) != kIOReturnSuccess) {
                 mustLeak = true;
                 if (!wasWs) (void)gVmidPool.quarantine(reinterpret_cast<uintptr_t>(s), boundVmid);
             } else if (!wasWs) {
@@ -1135,7 +1227,10 @@ void n1c_close(const N1cRef &ref, const char *how) {
         ScopedLock tbl(gSessionTableLock);
         s->ws   = false;
         s->open = false;
-        if (wasWs && gWsSlot == slot) __atomic_store_n(&gWsSlot, kMaxSessions, __ATOMIC_RELEASE);
+        if (wasWs && gWsSlot == slot) {
+            __atomic_store_n(&gWsSlot, kMaxSessions, __ATOMIC_RELEASE);
+            __atomic_store_n(&gWsSessId, 0u, __ATOMIC_RELEASE);
+        }
         if (gActiveSessions > 0u) __atomic_fetch_sub(&gActiveSessions, 1u, __ATOMIC_ACQ_REL);
     }
 
@@ -1273,10 +1368,15 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     o->max_bos        = RDNA4N_MAX_BOS;
     o->fence_slots    = RDNA4N_FENCE_SLOTS;
 
+    const bool hasTimestamp =
+        dev.ip.isResolved(IPBlock::SMUIO, SMUIORegs::GOLDEN_TSC_BASE_IDX) &&
+        amdgpu::timestamp::regs_in_rmmio(
+            dev.ip.getBase(IPBlock::SMUIO, SMUIORegs::GOLDEN_TSC_BASE_IDX),
+            dev.rmmioSize);
     uint32_t infoFlags = RDNA4N_INFO_BUFFER_OPS |
                          RDNA4N_CAP_VM_PRT      |
-                         RDNA4N_CAP_CHIP_INFO   |
-                         RDNA4N_CAP_TIMESTAMP;
+                         RDNA4N_CAP_CHIP_INFO;
+    if (hasTimestamp) infoFlags |= RDNA4N_CAP_TIMESTAMP;
     if (n1c_hung()) infoFlags |= RDNA4N_INFO_HUNG;
     if (native_s1b_state().positivePass) infoFlags |= RDNA4N_INFO_S1B_POSITIVE;
     if (native_s1b_latched()) infoFlags |= RDNA4N_INFO_NATIVE_BOOT;
@@ -1287,6 +1387,7 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     }
     if (garnet_accel_link::ready() && !n1c_hung()) infoFlags |= RDNA4N_INFO_READY;
     if (rdna4disp_is_armed()) infoFlags |= RDNA4N_INFO_DISPLAY_ACTIVE;
+    if (n1c_kill_switch()) infoFlags |= RDNA4N_INFO_KILL_SWITCH;
     if (vcn5::vt_enabled()) infoFlags |= RDNA4N_INFO_VT_ENABLED;
     if (vcn5::vt_proc_denied(callerProc, s->ws)) infoFlags |= RDNA4N_INFO_VT_DENIED;
     if (gSdmaUserRings.activeSlots() > 0u) infoFlags |= RDNA4N_CAP_ASYNC_SDMA;
@@ -1299,6 +1400,9 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     infoFlags |= RDNA4N_CAP_VRAM_PRESSURE;
     o->flags = infoFlags;
 
+    const uint64_t wc = __atomic_load_n(&gWc, __ATOMIC_ACQUIRE);
+    o->reserved[0] = static_cast<uint32_t>(wc & 0xFFFFFFFFull);
+    o->reserved[1] = static_cast<uint32_t>(wc >> 32);
     o->reserved[2] = RDNA4N_ABI_MINOR;
     const uint64_t vramCap = app_vram_cap_bytes();
     const uint64_t held    = __atomic_load_n(&gAppVramHeld, __ATOMIC_RELAXED);
@@ -1354,23 +1458,33 @@ IOReturn n1c_query_video(const N1cRef &ref, rdna4n_video_info *out) {
     bzero(out, sizeof(*out));
     const uint32_t probeSt = __atomic_load_n(&gCtx->vcn.probeStatus, __ATOMIC_ACQUIRE);
     const uint32_t mask = vcn5::submit_mask(*gCtx);
-    const auto vcnVer = gCtx->dev->ip.getVersion(IPBlock::VCN);
-    out->vcn_ip_version = (static_cast<uint32_t>(vcnVer.major) << 16) |
-                          (static_cast<uint32_t>(vcnVer.minor) << 8) |
-                          static_cast<uint32_t>(vcnVer.rev);
     out->vcn_fw_version = gCtx->fw.vcnVersion;
     uint32_t numInst = 0u;
     uint32_t codecDis = 0u;
-    for (uint32_t i = 0u; i < 4u; ++i) {
-        if ((mask & (1u << i)) != 0u) {
-            ++numInst;
-            codecDis |= gCtx->dev->vcnDiscovery.instances[i].codecDisableMask;
+    uint32_t vFlags = ((probeSt & vcn5::kProbeDpg) != 0u) ? RDNA4N_VIDEO_DPG : 0u;
+    if (mask != 0u) {
+        vFlags |= RDNA4N_VIDEO_MULTI_SUBMIT;
+    }
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        if ((mask & (1u << i)) == 0u) continue;
+        const auto &instance = gCtx->dev->vcnDiscovery.instances[i];
+        out->vcn_ip_version = (static_cast<uint32_t>(instance.ip.major) << 16) |
+                              (static_cast<uint32_t>(instance.ip.minor) << 8) |
+                              static_cast<uint32_t>(instance.ip.revision);
+        codecDis |= instance.codecDisableMask;
+        if ((vcn5::kValidatedUserEngines & (1u << 3)) != 0u &&
+            (instance.directionDisableMask & 0x40u) == 0u) {
+            vFlags |= RDNA4N_VIDEO_DECODE;
         }
+        if ((vcn5::kValidatedUserEngines & (1u << 2)) != 0u &&
+            (instance.directionDisableMask & 0x80u) == 0u) {
+            vFlags |= RDNA4N_VIDEO_ENCODE;
+        }
+        ++numInst;
     }
     out->vcn_num_instances      = numInst;
     out->vcn_codec_disable_mask = codecDis;
-    out->vcn_flags              = ((probeSt & vcn5::kProbeDpg) != 0u ? RDNA4N_VIDEO_DPG : 0u) |
-                                  (mask != 0u ? (RDNA4N_VIDEO_DECODE | RDNA4N_VIDEO_ENCODE | RDNA4N_VIDEO_MULTI_SUBMIT) : 0u);
+    out->vcn_flags              = vFlags;
     IOLockUnlock(s->lock);
     return mask != 0u ? kIOReturnSuccess : kIOReturnUnsupported;
 }
@@ -1419,6 +1533,10 @@ IOReturn n1c_read_regs(const N1cRef &ref, uint64_t off, uint64_t count, uint64_t
 
     Session *s = session_acquire(ref);
     if (!s) return kIOReturnNotOpen;
+    if (!rdna4native::g4::app_call_allowed(s->isApp, rdna4native::g4::kCallReadRegs)) {
+        IOLockUnlock(s->lock);
+        return kIOReturnNotPrivileged;
+    }
     if (!gCtx || !gCtx->dev || !gCtx->dev->rmmio) {
         IOLockUnlock(s->lock);
         return kIOReturnNotReady;
@@ -1938,6 +2056,8 @@ IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
     n1c_ensure_locks();
 
     // Reset ring accounting cursors cleanly to match post-resume writeback slots.
+    n1c_s3_rezero_sdma_src(ctx);
+    __atomic_store_n(&gWc, ctx.cp.wptr, __ATOMIC_RELEASE);
     const uint64_t nowNs = n1c_now_ns();
     garnet_telem::ring_acct_reset(gGfxAcct, gfx_seq_read(), nowNs);
     garnet_telem::ring_acct_reset(gKcqAcct, kcq_seq_read(), nowNs);

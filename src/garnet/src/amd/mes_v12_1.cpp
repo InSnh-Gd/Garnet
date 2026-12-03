@@ -216,13 +216,17 @@ kern_return_t mes_enable(const DeviceContext &dev, MESContext &mes, bool enable)
         if (!mes.pipe[p].inited || mes.pipe[p].uc_start_addr == 0u) return kIOReturnNotReady;
     }
 
-    const uint32_t pcReg = mes_reg(dev, MESRegs::CP_MES_INSTR_PNTR);
+    const uint32_t pcReg         = mes_reg(dev, MESRegs::CP_MES_INSTR_PNTR);
+    const uint32_t mscratchLoReg = mes_reg(dev, MESRegs::CP_MES_MSCRATCH_LO);
+    const uint32_t mscratchHiReg = mes_reg(dev, MESRegs::CP_MES_MSCRATCH_HI);
     for (uint32_t attempt = 0u; attempt < kMES_EnableMaxAttempts; ++attempt) {
         const kern_return_t hkr = mes_enable(dev, mes, false);
         if (hkr != kIOReturnSuccess) return hkr;
 
         for (uint32_t pipe = 0; pipe < kMaxMESPipes; ++pipe) {
             grbm_select(dev, 3u, pipe, 0u, 0u);
+            WREG32(dev, mscratchLoReg, 0u);
+            WREG32(dev, mscratchHiReg, 0u);
             uint32_t v = RREG32(dev, cntlReg);
             if (pipe == 0u) v = REG_SET_FIELD(v, CP_MES_CNTL, MES_PIPE0_RESET, 1);
             else            v = REG_SET_FIELD(v, CP_MES_CNTL, MES_PIPE1_RESET, 1);
@@ -592,7 +596,9 @@ kern_return_t mes_set_hw_resources(DeviceContext &dev, MESContext &mes, GMCConte
               | kSetHwRsrcFlag_enable_reg_active_poll
               | kSetHwRsrcFlag_enable_level_process_quantum_check
               | kSetHwRsrcFlag_unmapped_doorbell_handling_BASIC_PLUS;
-    pkt.oversubscription_timer = mes_oversubscription_timer(mes.sched_version);
+    pkt.oversubscription_timer = (pipe == MESPipe::Sched)
+        ? mes_oversubscription_timer(mes.sched_version)
+        : mes_oversubscription_timer(mes.kiq_version);
 
     return mes_submit_pkt(dev, mes, pipe,
                           reinterpret_cast<const uint32_t *>(&pkt),
@@ -809,22 +815,41 @@ kern_return_t mes_init_full(DeviceContext &dev, PSPContext &psp,
     if (r != kIOReturnSuccess) return r;
 
     r = mes_queue_init(dev, mes, MESPipe::KIQ);
-    if (r != kIOReturnSuccess) return r;
+    if (r != kIOReturnSuccess) { (void)mes_enable(dev, mes, false); return r; }
     r = mes_read_sched_version(dev, mes, MESPipe::KIQ);
-    if (r != kIOReturnSuccess) return r;
+    if (r != kIOReturnSuccess) { (void)mes_enable(dev, mes, false); return r; }
+
+    // Configure KIQ resources before mapping SCHED via KIQ ADD_QUEUE(SCHQ).
+    MESSetHwResourcesInput kiqIn{};
+    r = mes_set_hw_resources(dev, mes, gmc, kiqIn, MESPipe::KIQ);
+    if (r != kIOReturnSuccess) {
+        MES_LOG("init_full: KIQ set_hw_resources failed (%#x)", r);
+        (void)mes_enable(dev, mes, false);
+        return r;
+    }
+    if ((mes.kiq_version & kMES_VERSION_MASK) >= kMES_HwResources1MinSchedVersion) {
+        const kern_return_t kr1 = mes_set_hw_resources_1(dev, mes, gmc, MESPipe::KIQ);
+        if (kr1 != kIOReturnSuccess) {
+            MES_LOG("init_full: KIQ set_hw_resources_1 failed (%#x) — continuing", kr1);
+        }
+    }
 
     r = mes_enable_unmapped_doorbell_handling(dev, true);
-    if (r != kIOReturnSuccess) return r;
+    if (r != kIOReturnSuccess) { (void)mes_enable(dev, mes, false); return r; }
     r = mes_queue_init(dev, mes, MESPipe::Sched);
-    if (r != kIOReturnSuccess) return r;
+    if (r != kIOReturnSuccess) { (void)mes_enable(dev, mes, false); return r; }
     r = mes_read_sched_version(dev, mes, MESPipe::Sched);
-    if (r != kIOReturnSuccess) return r;
+    if (r != kIOReturnSuccess) {
+        (void)mes_unmap_sched_queue(dev, mes);
+        (void)mes_enable(dev, mes, false);
+        return r;
+    }
 
     uint32_t doorbells[kMES_PriorityLevels];
     for (uint32_t i = 0; i < kMES_PriorityLevels; ++i) {
         doorbells[i] = (dev.doorbell.index.mes_aggregated[i] != 0u)
                            ? dev.doorbell.index.mes_aggregated[i]
-                           : (kMES_AggregatedDoorbellsBase + i);
+                           : (kMES_AggregatedDoorbellsBase + i * 2u);
     }
 
     MESSetHwResourcesInput in{};
@@ -844,6 +869,8 @@ kern_return_t mes_init_full(DeviceContext &dev, PSPContext &psp,
     r = mes_set_hw_resources(dev, mes, gmc, in, MESPipe::Sched);
     if (r != kIOReturnSuccess) {
         MES_LOG("init_full: set_hw_resources failed (%#x)", r);
+        (void)mes_unmap_sched_queue(dev, mes);
+        (void)mes_enable(dev, mes, false);
         return r;
     }
 
