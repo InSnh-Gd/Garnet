@@ -10,6 +10,7 @@
 #include "garnet_commands_internal.h"
 #include "garnet_pipelines_internal.h"
 #include "garnet_rt_internal.h"
+#include "garnet_sparse_internal.h"
 #include <IOSurface/IOSurface.h>
 #include <time.h>
 
@@ -155,7 +156,12 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
 - (BOOL)retainedReferences { return _retainedRefs; }
 - (NSUInteger)protectionOptions { return _protectionOptions; }
 - (void)setProtectionOptions:(NSUInteger)opts { _protectionOptions = opts; }
-- (VkCommandBuffer)vk { return _vk; }
+- (VkCommandBuffer)vk {
+    if (!_committed && !_ended && !_recording && _vk == VK_NULL_HANDLE) {
+        (void)[self rdna4EnsureRecording];
+    }
+    return _vk;
+}
 - (NSError *)error { return _encErr; }
 - (MTLCommandBufferStatus)status { return (MTLCommandBufferStatus)_core.status; }
 - (CFTimeInterval)kernelStartTime { return _kernelStart; }
@@ -361,12 +367,59 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     [self presentDrawable:drawable];
 }
 
-/* Non-blocking event signal/wait: recorded on the CB and executed at submission / GPU completion
- * time instead of mutating CPU event values or stalling with vkQueueWaitIdle at encode time. */
+- (RDNA4CommandSegment *)rdna4EnsureEventSegment {
+    if (!_eventSegments) {
+        _eventSegments = [NSMutableArray array];
+    }
+    if (!_curSegment) {
+        _curSegment = [RDNA4CommandSegment new];
+        [_eventSegments addObject:_curSegment];
+    }
+    return _curSegment;
+}
+
+- (BOOL)rdna4SealCurrentEventSegment {
+    if (!_curSegment) return YES;
+    if (_recording && _vk != VK_NULL_HANDLE) {
+        if (RDNA4R.ok && RDNA4R.coreDev.vk.end_command_buffer) {
+            VkResult er = RDNA4R.coreDev.vk.end_command_buffer(_vk);
+            if (er != VK_SUCCESS) {
+                [self rdna4Fail:rdna4_err(52, [NSString stringWithFormat:@"vkEndCommandBuffer(event split) failed: %d", er])];
+                return NO;
+            }
+        }
+        _curSegment->_vk = _vk;
+        _curSegment->_pool = _pool;
+        _curSegment->ended = YES;
+        _vk = VK_NULL_HANDLE;
+        _pool = VK_NULL_HANDLE;
+        _core.vk_cmd = VK_NULL_HANDLE;
+        _recording = NO;
+        _ended = NO;
+    } else {
+        _curSegment->ended = YES;
+    }
+    return YES;
+}
+
+/* Ordered mid-CB event segmentation: split RDNA4CommandSegments around encodeSignalEvent: /
+ * encodeWaitForEvent: so intra-CB signal+wait and cross-queue waits never self-deadlock. */
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
     if (!event) return;
+    if (_committed || _ended) {
+        [self rdna4Fail:@"encodeSignalEvent after the command buffer was finished"];
+        return;
+    }
+    if (!rdna4_event_is_shared(event) && ![event conformsToProtocol:@protocol(MTLEvent)]) {
+        [self rdna4Fail:@"encodeSignalEvent: the object is not a Metal event"];
+        return;
+    }
     [self rdna4Retain:event];
-    [_pendingEventSignals addObject:@[ event, @(value) ]];
+    RDNA4CommandSegment *seg = [self rdna4EnsureEventSegment];
+    [seg->signals addObject:@[ event, @(value) ]];
+    if (![self rdna4SealCurrentEventSegment]) return;
+    _curSegment = [RDNA4CommandSegment new];
+    [_eventSegments addObject:_curSegment];
 }
 
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
@@ -376,9 +429,25 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
 
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(unsigned int)timeoutMs {
     if (!event) return;
+    if (_committed || _ended) {
+        [self rdna4Fail:@"encodeWaitForEvent after the command buffer was finished"];
+        return;
+    }
+    if (!rdna4_event_is_shared(event) && ![event conformsToProtocol:@protocol(MTLEvent)]) {
+        [self rdna4Fail:@"encodeWaitForEvent: the object is not a Metal event"];
+        return;
+    }
     [self rdna4Retain:event];
+    RDNA4CommandSegment *seg = [self rdna4EnsureEventSegment];
+    BOOL hasPrior = (_recording && _vk != VK_NULL_HANDLE) || seg->signals.count > 0;
+    if (hasPrior) {
+        if (![self rdna4SealCurrentEventSegment]) return;
+        _curSegment = [RDNA4CommandSegment new];
+        [_eventSegments addObject:_curSegment];
+        seg = _curSegment;
+    }
     uint64_t timeoutNs = (timeoutMs > 0u) ? ((uint64_t)timeoutMs * UINT64_C(1000000)) : UINT64_C(5000000000);
-    [_pendingEventWaits addObject:@[ event, @(value), @(timeoutNs) ]];
+    [seg->waits addObject:@[ event, @(value), @(timeoutNs) ]];
 }
 
 static dispatch_queue_t gm_cb_retire_queue(void) {
@@ -422,13 +491,25 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
     [self rdna4WaitTimelineVal:sigVal onComputeQueue:_core.uses_compute_queue ? YES : NO];
 }
 
-- (BOOL)rdna4AwaitPendingEvents {
-    for (NSArray *wait in _pendingEventWaits) {
+- (BOOL)rdna4AwaitEventList:(NSArray *)waits {
+    for (NSArray *wait in waits) {
         if (wait.count < 2) continue;
         id ev = wait[0];
         uint64_t target = [wait[1] unsignedLongLongValue];
         uint64_t timeoutNs = (wait.count >= 3) ? [wait[2] unsignedLongLongValue] : UINT64_C(5000000000);
-        if (!rdna4_event_is_shared(ev)) continue;
+
+        if (!rdna4_event_is_shared(ev)) {
+            int prc = rdna4_event_wait_plain(ev, target, timeoutNs);
+            if (prc > 0) continue;
+            if (prc < 0) {
+                [self rdna4Fail:rdna4_err(58, @"awaited event producer failed")];
+            } else {
+                RDNA4LOG_WARN("RDNA4CommandBuffer %p: timed out waiting for event >= %llu",
+                              (__bridge void *)self, (unsigned long long)target);
+                [self rdna4Fail:rdna4_err(57, @"timed out waiting for event")];
+            }
+            return NO;
+        }
 
         /* ABI 2.0 fast path: kernel timeline syncobj + IRQ async Mach wake (zero polling). */
         gm_timeline_wait_rc_t trc = rdna4_event_await_timeline(ev, target, timeoutNs);
@@ -469,6 +550,78 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
     return YES;
 }
 
+- (void)rdna4FailAllEventSegmentSignalsFrom:(NSUInteger)startIdx {
+    NSMutableArray *rem = [NSMutableArray array];
+    for (NSUInteger i = startIdx; i < _eventSegments.count; ++i) {
+        RDNA4CommandSegment *seg = _eventSegments[i];
+        if (seg->signals.count) [rem addObjectsFromArray:seg->signals];
+    }
+    if (rem.count) rdna4_event_fail_signals(rem);
+}
+
+- (BOOL)rdna4SubmitAndWaitSingleCmd:(VkCommandBuffer)cmd {
+    if (cmd == VK_NULL_HANDLE || !RDNA4R.ok) return YES;
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    if (!vk->queue_submit || !vk->create_fence || !vk->wait_for_fences || !vk->destroy_fence)
+        return NO;
+    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VkFence fence = VK_NULL_HANDLE;
+    if (vk->create_fence(RDNA4R.dev, &fci, NULL, &fence) != VK_SUCCESS || fence == VK_NULL_HANDLE)
+        return NO;
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1u,
+        .pCommandBuffers = &cmd,
+    };
+    rdna4_qlock();
+    VkResult sr = vk->queue_submit(RDNA4R.q, 1u, &si, fence);
+    rdna4_qunlock();
+    if (sr != VK_SUCCESS) {
+        vk->destroy_fence(RDNA4R.dev, fence, NULL);
+        if (sr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(self, sr);
+        return NO;
+    }
+    VkResult wr = vk->wait_for_fences(RDNA4R.dev, 1u, &fence, VK_TRUE, UINT64_C(10000000000));
+    if (wr == VK_SUCCESS) {
+        vk->destroy_fence(RDNA4R.dev, fence, NULL);
+        return YES;
+    }
+    if (wr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(self, wr);
+    return NO;
+}
+
+- (void)rdna4ExecuteEventSegmentsAsync {
+    if (_uploadVk != VK_NULL_HANDLE) {
+        if (![self rdna4SubmitAndWaitSingleCmd:_uploadVk]) {
+            [self rdna4Fail:rdna4_err(52, @"managed upload submit failed for event CB")];
+            [self rdna4FailAllEventSegmentSignalsFrom:0];
+            [self rdna4RetireCompleted];
+            return;
+        }
+    }
+    for (NSUInteger i = 0; i < _eventSegments.count; ++i) {
+        RDNA4CommandSegment *seg = _eventSegments[i];
+        if (seg->waits.count && ![self rdna4AwaitEventList:seg->waits]) {
+            [self rdna4FailAllEventSegmentSignalsFrom:i];
+            [self rdna4RetireCompleted];
+            return;
+        }
+        if (seg->_vk != VK_NULL_HANDLE) {
+            if (![self rdna4SubmitAndWaitSingleCmd:seg->_vk]) {
+                [self rdna4Fail:rdna4_err(52, @"event segment GPU submit/wait failed")];
+                [self rdna4FailAllEventSegmentSignalsFrom:i];
+                [self rdna4RetireCompleted];
+                return;
+            }
+        }
+        for (NSArray *sig in seg->signals) {
+            if (sig.count >= 2) rdna4_event_set_value(sig[0], [sig[1] unsignedLongLongValue]);
+        }
+        [seg->signals removeAllObjects];
+    }
+    _pser = atomic_fetch_add_explicit(&RDNA4P.core.submitted_serial, 1ull, memory_order_acq_rel) + 1ull;
+    [self rdna4RetireCompleted];
+}
 - (BOOL)rdna4Finish:(NSError **)err {
     if (_committed) return _encErr == nil;
     _committed = YES;
@@ -476,11 +629,12 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
 
     [self rdna4FlushEventWrites:_vk];
     if (_encErr) {
+        if (_eventSegments.count) [self rdna4FailAllEventSegmentSignalsFrom:0];
         rdna4_event_fail_signals(_pendingEventSignals);
         if (err) *err = _encErr;
         return NO;
     }
-    if (_pendingEventWaits.count && ![self rdna4AwaitPendingEvents]) {
+    if (_eventSegments.count == 0u && _pendingEventWaits.count && ![self rdna4AwaitEventList:_pendingEventWaits]) {
         rdna4_event_fail_signals(_pendingEventSignals);
         if (err) *err = _encErr;
         return NO;
@@ -491,6 +645,7 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
         }
     }
     if (_encErr) {
+        if (_eventSegments.count) [self rdna4FailAllEventSegmentSignalsFrom:0];
         rdna4_event_fail_signals(_pendingEventSignals);
         if (err) *err = _encErr;
         return NO;
@@ -523,6 +678,29 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
                     [_q rdna4FreeCmd:upCmd pool:upPool];
                 }
             }
+        }
+
+        if (_eventSegments.count > 0u) {
+            if (![self rdna4SealCurrentEventSegment]) {
+                [self rdna4FailAllEventSegmentSignalsFrom:0];
+                if (err) *err = _encErr;
+                return NO;
+            }
+            _ended = YES;
+            _kernelEnd = (double)rdna4_now() * 1e-9;
+            if (_kernelEnd < _kernelStart) _kernelEnd = _kernelStart;
+            _gpuStart = (_kernelEnd > 0.0) ? _kernelEnd : 1e-6;
+            _retireDoneSem = dispatch_semaphore_create(0);
+            _asyncCommitted = YES;
+            if (!_scheduleAfterPublish) {
+                for (MTLCommandBufferHandler h in _scheduledHandlers) h((id<MTLCommandBuffer>)self);
+                [_scheduledHandlers removeAllObjects];
+            }
+            dispatch_queue_t eq = _q->_eventExecQueue ?: gm_cb_retire_queue();
+            dispatch_async(eq, ^{
+                [self rdna4ExecuteEventSegmentsAsync];
+            });
+            return YES;
         }
 
         if (_recording && !_ended && _vk != VK_NULL_HANDLE) {
@@ -642,6 +820,7 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
     for (MTLCommandBufferHandler h in schedH) h((id<MTLCommandBuffer>)self);
     for (MTLCommandBufferHandler h in compH) h((id<MTLCommandBuffer>)self);
     [self rdna4PoolDone];
+    if (_retireDoneSem) dispatch_semaphore_signal(_retireDoneSem);
 }
 
 - (void)rdna4PoolDone {
@@ -684,6 +863,17 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
             _extraDpCap = 0u;
         }
     }
+    if (_eventSegments.count > 0u && _q) {
+        for (RDNA4CommandSegment *seg in _eventSegments) {
+            if (seg->_vk != VK_NULL_HANDLE) {
+                [_q rdna4FreeCmd:seg->_vk pool:seg->_pool];
+                seg->_vk = VK_NULL_HANDLE;
+                seg->_pool = VK_NULL_HANDLE;
+            }
+        }
+        [_eventSegments removeAllObjects];
+        _curSegment = nil;
+    }
     if (_uploadVk != VK_NULL_HANDLE && _q) {
         [_q rdna4FreeCmd:_uploadVk pool:_uploadPool];
         _uploadVk = VK_NULL_HANDLE;
@@ -720,6 +910,11 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
 
 - (void)waitUntilCompleted {
     if (!_committed) [self commit];
+    if (_asyncCommitted && _retireDoneSem) {
+        dispatch_semaphore_wait(_retireDoneSem, DISPATCH_TIME_FOREVER);
+        dispatch_semaphore_signal(_retireDoneSem);
+        return;
+    }
     [self rdna4RetireCompleted];
 }
 
@@ -748,6 +943,26 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
 
 - (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)desc {
     return (id<MTLBlitCommandEncoder>)[[RDNA4BlitEncoder alloc] initWithCommandBuffer:self descriptor:desc];
+}
+
+- (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
+    (void)[self rdna4EnsureRecording];
+    return (id<MTLAccelerationStructureCommandEncoder>)[[GarnetAccelerationStructureCommandEncoder alloc] initWithCommandBuffer:self descriptor:nil];
+}
+
+- (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoderWithDescriptor:(MTLAccelerationStructurePassDescriptor *)desc {
+    (void)[self rdna4EnsureRecording];
+    return (id<MTLAccelerationStructureCommandEncoder>)[[GarnetAccelerationStructureCommandEncoder alloc] initWithCommandBuffer:self descriptor:desc];
+}
+
+- (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder {
+    (void)[self rdna4EnsureRecording];
+    return (id<MTLResourceStateCommandEncoder>)rdna4_cb_new_resource_state_encoder(self, nil);
+}
+
+- (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)desc {
+    (void)[self rdna4EnsureRecording];
+    return (id<MTLResourceStateCommandEncoder>)rdna4_cb_new_resource_state_encoder(self, desc);
 }
 
 - (instancetype)initWithMetal4Device:(id)dev command:(VkCommandBuffer)cmd {

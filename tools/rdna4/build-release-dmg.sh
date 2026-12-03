@@ -4,6 +4,9 @@
 #   bash tools/rdna4/build-release-dmg.sh <release_payload_dir> <out_dir> [version] [media_ext_appex]
 # Optional env:
 #   GARNET_DMG_FORMAT  hdiutil read-only image format: ULMO (default, LZMA), ULFO (LZFSE), or UDZO (zlib)
+#   SIGN               Set SIGN=1 with GARNET_SIGN_CA_DIR to CA-sign garnetctl and Garnet.app via rcodesign
+#   GARNET_SIGN_CA_DIR Local Root CA directory for AMFIAnchor signing (falls back to SIGN_IDENTITY / ad-hoc when unset)
+#   SIGN_IDENTITY      Fallback codesign identity when GARNET_SIGN_CA_DIR is unset (default: -)
 set -euo pipefail
 umask 022
 
@@ -98,15 +101,39 @@ elif [ ! -L "$PAYLOAD_DIR/optional/GarnetVideoDecoder.appex" ] && [ -d "$PAYLOAD
     echo "build-release-dmg: WARNING: embedding legacy in-payload MediaExtension ($MEDIA_EXT_SRC); rebuild payload with build-all.sh to avoid duplicating libvulkan_radeon.dylib inside Payload/." >&2
 fi
 
+if [ "${SIGN:-0}" = "1" ] && [ -z "${GARNET_SIGN_CA_DIR:-}" ]; then
+    echo "build-release-dmg.sh: SIGN=1 requires GARNET_SIGN_CA_DIR pointing to Garnet Local Root CA material" >&2
+    exit 1
+fi
+if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
+    [ -d "$GARNET_SIGN_CA_DIR" ] || { echo "build-release-dmg.sh: GARNET_SIGN_CA_DIR not found: $GARNET_SIGN_CA_DIR" >&2; exit 1; }
+    GARNET_SIGN_CA_DIR=$(cd "$GARNET_SIGN_CA_DIR" && pwd -P)
+    for ca_item in leaf.key.pem leaf.cert.pem intermediate.cert.pem root.cert.pem; do
+        [ -f "$GARNET_SIGN_CA_DIR/$ca_item" ] && [ ! -L "$GARNET_SIGN_CA_DIR/$ca_item" ] \
+            || { echo "build-release-dmg.sh: missing CA signing file: $GARNET_SIGN_CA_DIR/$ca_item" >&2; exit 1; }
+    done
+    command -v "${RCODESIGN:-rcodesign}" >/dev/null 2>&1 \
+        || { echo "build-release-dmg.sh: GARNET_SIGN_CA_DIR requires ${RCODESIGN:-rcodesign}" >&2; exit 1; }
+elif [ "$(awk -F= '$1=="TRUST_ANCHOR_ENABLED"{print $2; exit}' "$MANIFEST")" = "1" ]; then
+    echo "build-release-dmg: WARNING: payload has TRUST_ANCHOR_ENABLED=1 but GARNET_SIGN_CA_DIR is unset; Garnet.app and garnetctl will be ad-hoc signed." >&2
+fi
+
 APP_BUILD="$STAGE/app-build"
 echo "build-release-dmg: building x86_64 Garnet.app + garnetctl (with embedded release payload)..."
 make -C "$REPO_ROOT/src/garnet-app" clean all \
     GARNET_EMBED_PAYLOAD="$PAYLOAD_DIR" \
     GARNET_EMBED_MEDIA_EXT="$MEDIA_EXT_SRC" \
+    GARNET_SIGN_CA_DIR="${GARNET_SIGN_CA_DIR:-}" \
+    SIGN_IDENTITY="${SIGN_IDENTITY:-${SIGN_ID:--}}" \
+    RCODESIGN="${RCODESIGN:-rcodesign}" \
     BUILD="$APP_BUILD"
 
 codesign --verify --deep --strict "$APP_BUILD/Garnet.app"
 codesign --verify --strict "$APP_BUILD/Garnet.app/Contents/Resources/garnetctl"
+if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
+    "${RCODESIGN:-rcodesign}" verify "$APP_BUILD/Garnet.app/Contents/MacOS/Garnet" >/dev/null
+    "${RCODESIGN:-rcodesign}" verify "$APP_BUILD/Garnet.app/Contents/Resources/garnetctl" >/dev/null
+fi
 if [ -n "$MEDIA_EXT_SRC" ]; then
     EMBEDDED_APPEX="$APP_BUILD/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex"
     [ -d "$EMBEDDED_APPEX" ] || { echo "build-release-dmg: embedded GarnetVideoDecoder.appex missing after app build" >&2; exit 1; }

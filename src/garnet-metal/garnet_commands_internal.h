@@ -63,9 +63,12 @@ typedef struct {
 @interface RDNA4CommandSegment : NSObject {
 @public
     VkCommandBuffer _vk;
+    VkCommandPool _pool;
     BOOL _isCompute;
     uint32_t _workMask;
     BOOL ended;
+    NSMutableArray *waits;
+    NSMutableArray *signals;
     NSMutableSet *argumentRefs;
     NSMutableArray *argumentPools;
 }
@@ -95,6 +98,7 @@ typedef struct {
     unsigned short _bgPriorityOffset;
     dispatch_queue_t _completionQueue;
     dispatch_queue_t _submissionQueue;
+    dispatch_queue_t _eventExecQueue;
     BOOL _skipRender;
     BOOL _profilingEnabled;
     BOOL _schedReady;
@@ -146,6 +150,9 @@ typedef struct {
     NSMutableArray<RDNA4ResidencySnapshot *> *_residencySnaps;
     BOOL _scheduleAfterPublish;
     RDNA4CommandSegment *_curSegment;
+    NSMutableArray<RDNA4CommandSegment *> *_eventSegments;
+    BOOL _asyncCommitted;
+    dispatch_semaphore_t _retireDoneSem;
     NSSet *_bufferAddressResources;
     RDNA4Buffer *_argumentTable;
     RDNA4Buffer *_privateArenaBuf;
@@ -319,7 +326,9 @@ typedef struct {
 - (void)rdna4OwnResource:(id)object kind:(uint32_t)kind fragment:(BOOL)fragment index:(NSUInteger)index;
 - (void)setTessellationFactorBuffer:(id)b offset:(NSUInteger)off instanceStride:(NSUInteger)st;
 - (void)drawPatches:(NSUInteger)cp patchStart:(NSUInteger)ps patchCount:(NSUInteger)pc patchIndexBuffer:(id)pib patchIndexBufferOffset:(NSUInteger)pio instanceCount:(NSUInteger)ic baseInstance:(NSUInteger)bi;
+- (void)drawPatches:(NSUInteger)cp patchIndexBuffer:(id)pib patchIndexBufferOffset:(NSUInteger)pio indirectBuffer:(id)ib indirectBufferOffset:(NSUInteger)ibo;
 - (void)drawIndexedPatches:(NSUInteger)cp patchStart:(NSUInteger)ps patchCount:(NSUInteger)pc patchIndexBuffer:(id)pib patchIndexBufferOffset:(NSUInteger)pio controlPointIndexBuffer:(id)cpib controlPointIndexBufferOffset:(NSUInteger)cpio instanceCount:(NSUInteger)ic baseInstance:(NSUInteger)bi;
+- (void)drawIndexedPatches:(NSUInteger)cp patchIndexBuffer:(id)pib patchIndexBufferOffset:(NSUInteger)pio controlPointIndexBuffer:(id)cpib controlPointIndexBufferOffset:(NSUInteger)cpio indirectBuffer:(id)ib indirectBufferOffset:(NSUInteger)ibo;
 @end
 
 @interface RDNA4ComputeEncoder : _MTLCommandEncoder {
@@ -417,6 +426,7 @@ typedef struct {
 
 /* Cross-TU command/surface/counter entry points. */
 GARNET_INTERNAL_EXTERN void rdna4_fence_close(uint64_t serial);
+GARNET_INTERNAL_EXTERN int rdna4_event_wait_plain(id ev, uint64_t target, uint64_t timeoutNs);
 GARNET_INTERNAL_EXTERN BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t, BOOL forceSync);
 GARNET_INTERNAL_EXTERN NSArray<id<MTLCounterSet>> *rdna4_device_counter_sets(void);
 GARNET_INTERNAL_EXTERN id<MTLCounterSampleBuffer> rdna4_device_new_counter_sample_buffer(id dev, MTLCounterSampleBufferDescriptor *desc, NSError **err);

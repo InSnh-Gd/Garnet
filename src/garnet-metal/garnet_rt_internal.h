@@ -434,6 +434,10 @@ GARNET_INTERNAL_EXTERN MTLSizeAndAlign rdna4_rt_device_heap_as_size_align_with_s
     id dev, NSUInteger size);
 GARNET_INTERNAL_EXTERN MTLSizeAndAlign rdna4_rt_device_heap_as_size_align_with_descriptor(
     id dev, MTLAccelerationStructureDescriptor *descriptor);
+GARNET_INTERNAL_EXTERN id<MTLAccelerationStructure> rdna4_rt_heap_new_as_with_size(
+    RDNA4Heap *heap, id dev, NSUInteger size, BOOL hasOffset, NSUInteger offset);
+GARNET_INTERNAL_EXTERN id<MTLAccelerationStructure> rdna4_rt_heap_new_as_with_descriptor(
+    RDNA4Heap *heap, id dev, MTLAccelerationStructureDescriptor *descriptor, BOOL hasOffset, NSUInteger offset);
 
 #if __has_include(<Metal/MTL4AccelerationStructure.h>)
 #import <Metal/MTL4AccelerationStructure.h>

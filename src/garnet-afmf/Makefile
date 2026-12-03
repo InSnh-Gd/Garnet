@@ -2,6 +2,8 @@ CC := clang
 SHELL := $(shell command -v bash)
 BUILD ?= build
 UNAME_S := $(shell uname -s)
+SIGN_ID ?= -
+GARNET_SIGN_CA_DIR ?=
 
 CFLAGS_COMMON := -std=c11 -Wall -Wextra -Werror -O2 -fPIC -fvisibility=hidden
 CFLAGS_TEST := -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
@@ -34,6 +36,15 @@ layer: $(LAYER_LIB)
 
 $(LAYER_LIB): garnet_afmf_layer.c garnet_afmf_layer.h garnet_afmf_policy_pure.h garnet_afmf_shaders.h ../garnet-fx/garnet_mlfg.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS_COMMON) $(SHARED_FLAGS) $< $(LDFLAGS) $(LDLIBS) -o $@
+ifeq ($(UNAME_S),Darwin)
+	xattr -cr "$@" 2>/dev/null || true
+	if [ -n "$(GARNET_SIGN_CA_DIR)" ]; then \
+		bash ../../tools/rdna4/sign-with-anchor.sh "$(GARNET_SIGN_CA_DIR)" "$@"; \
+	else \
+		codesign --force --sign "$(SIGN_ID)" "$@"; \
+	fi
+	codesign --verify --strict "$@"
+endif
 
 manifest: $(LAYER_JSON)
 

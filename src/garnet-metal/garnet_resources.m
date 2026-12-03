@@ -592,4 +592,18 @@ RDNA4_RESOURCE_SPI
                                                         offset:offset bytesPerRow:bytesPerRow];
 }
 
+- (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)desc
+                                          offset:(NSUInteger)offset
+                                     bytesPerRow:(NSUInteger)bytesPerRow
+                                   bytesPerImage:(NSUInteger)bytesPerImage {
+    (void)bytesPerImage;
+    return [self newTextureWithDescriptor:desc offset:offset bytesPerRow:bytesPerRow];
+}
+
+- (id<MTLTexture>)newTiledTextureWithDescriptor:(MTLTextureDescriptor *)desc
+                                         offset:(NSUInteger)offset
+                                    bytesPerRow:(NSUInteger)bytesPerRow {
+    return [self newTextureWithDescriptor:desc offset:offset bytesPerRow:bytesPerRow];
+}
+
 @end

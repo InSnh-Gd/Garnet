@@ -226,18 +226,123 @@ if [ -n "${VT_LIB}" ]; then
     install -m 755 "${VT_LIB}" "${BUNDLE}/Contents/MacOS/libgarnetvt.dylib"
 fi
 
+normalize_bundle_dylib_paths() {
+    local bundle="$1"
+    local bundle_bin="${bundle}/Contents/MacOS/GarnetMetal"
+    local otool_bin="${OTOOL:-otool}"
+    local int_bin="${INSTALL_NAME_TOOL:-install_name_tool}"
+    local dylib_list="${STAGE_ROOT}/bundled_dylibs.txt"
+    local target_list="${STAGE_ROOT}/bundle_targets.txt"
+    local deps_list="${STAGE_ROOT}/bundle_deps.txt"
+    local dylib base target_id old_id target_bin dep
+
+    find "${bundle}/Contents/Resources" "${bundle}/Contents/MacOS" \
+        -maxdepth 1 -type f -name '*.dylib' 2>/dev/null | sort > "${dylib_list}"
+    printf '%s\n' "${bundle_bin}" > "${target_list}"
+    cat "${dylib_list}" >> "${target_list}"
+
+    while IFS= read -r dylib; do
+        [ -n "${dylib}" ] || continue
+        base="$(basename "${dylib}")"
+        target_id="@rpath/${base}"
+        old_id="$("${otool_bin}" -D "${dylib}" | awk 'NR > 1 && $0 !~ /:$/ { print $1; exit }')"
+        if [ -n "${old_id}" ] && [ "${old_id}" != "${target_id}" ]; then
+            "${int_bin}" -id "${target_id}" "${dylib}"
+        fi
+        while IFS= read -r target_bin; do
+            [ -f "${target_bin}" ] || continue
+            "${otool_bin}" -L "${target_bin}" | awk 'NR > 1 && $0 !~ /:$/ { print $1 }' > "${deps_list}"
+            while IFS= read -r dep; do
+                [ -n "${dep}" ] || continue
+                [ "${dep}" = "${target_id}" ] && continue
+                case "${dep}" in
+                    @rpath/*|@loader_path/*) continue ;;
+                esac
+                if [ -n "${old_id}" ] && [ "${dep}" = "${old_id}" ]; then
+                    "${int_bin}" -change "${dep}" "${target_id}" "${target_bin}"
+                else
+                    case "${dep}" in
+                        */"${base}"|"${base}")
+                            "${int_bin}" -change "${dep}" "${target_id}" "${target_bin}"
+                            ;;
+                    esac
+                fi
+            done < "${deps_list}"
+        done < "${target_list}"
+    done < "${dylib_list}"
+}
+
+verify_bundle_dylib_paths() {
+    local bundle="$1"
+    local otool_bin="${OTOOL:-otool}"
+    local bin_list="${STAGE_ROOT}/verify_bins.txt"
+    local deps_list="${STAGE_ROOT}/verify_deps.txt"
+    local bin base cur_id expected_id dep
+
+    printf '%s\n' "${bundle}/Contents/MacOS/GarnetMetal" > "${bin_list}"
+    find "${bundle}/Contents/Resources" "${bundle}/Contents/MacOS" \
+        -maxdepth 1 -type f -name '*.dylib' 2>/dev/null | sort >> "${bin_list}"
+
+    while IFS= read -r bin; do
+        [ -f "${bin}" ] || continue
+        base="$(basename "${bin}")"
+        cur_id="$("${otool_bin}" -D "${bin}" | awk 'NR > 1 && $0 !~ /:$/ { print $1; exit }')"
+        case "${cur_id}" in
+            */Users/*|/Users/*)
+                echo "ERROR: build-host /Users/ path in LC_ID_DYLIB of ${bin}: ${cur_id}" >&2
+                return 1
+                ;;
+        esac
+        case "${base}" in
+            *.dylib)
+                expected_id="@rpath/${base}"
+                if [ "${cur_id}" != "${expected_id}" ]; then
+                    echo "ERROR: bundled dylib ${bin} must have LC_ID_DYLIB ${expected_id}, got: ${cur_id:-<empty>}" >&2
+                    return 1
+                fi
+                ;;
+        esac
+        "${otool_bin}" -L "${bin}" | awk 'NR > 1 && $0 !~ /:$/ { print $1 }' > "${deps_list}"
+        while IFS= read -r dep; do
+            [ -n "${dep}" ] || continue
+            case "${dep}" in
+                */Users/*|/Users/*)
+                    echo "ERROR: build-host /Users/ path in LC_LOAD_DYLIB of ${bin}: ${dep}" >&2
+                    return 1
+                    ;;
+                @rpath/*|@loader_path/*) ;;
+                */libgarnetxlate.dylib|libgarnetxlate.dylib|\
+                */libvulkan_radeon.dylib|libvulkan_radeon.dylib|\
+                */libgarnetvt.dylib|libgarnetvt.dylib|\
+                */libgarnetfx.dylib|libgarnetfx.dylib)
+                    echo "ERROR: non-@rpath bundled dylib reference in ${bin}: ${dep}" >&2
+                    return 1
+                    ;;
+            esac
+        done < "${deps_list}"
+    done < "${bin_list}"
+}
+
+normalize_bundle_dylib_paths "${BUNDLE}"
+verify_bundle_dylib_paths "${BUNDLE}"
+
 xattr -cr "${BUNDLE}" 2>/dev/null || true
 if [ "${SIGN}" = "1" ]; then
-    for dylib in \
-        "${BUNDLE}/Contents/Resources/libvulkan_radeon.dylib" \
-        "${BUNDLE}/Contents/Resources/libgarnetxlate.dylib" \
-        "${BUNDLE}/Contents/MacOS/libgarnetvt.dylib"; do
-        if [ -f "${dylib}" ]; then
-            codesign --force --sign - "${dylib}"
-        fi
-    done
-    codesign --force --sign - "${BUNDLE}"
-    codesign --verify --strict "${BUNDLE}"
+    if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
+        bash "${REPO_ROOT}/tools/rdna4/sign-with-anchor.sh" "${GARNET_SIGN_CA_DIR}" "${BUNDLE}"
+    else
+        for dylib in \
+            "${BUNDLE}/Contents/Resources/libvulkan_radeon.dylib" \
+            "${BUNDLE}/Contents/Resources/libgarnetxlate.dylib" \
+            "${BUNDLE}/Contents/Resources/libgarnetfx.dylib" \
+            "${BUNDLE}/Contents/MacOS/libgarnetvt.dylib"; do
+            if [ -f "${dylib}" ]; then
+                codesign --force --sign - "${dylib}"
+            fi
+        done
+        codesign --force --sign - "${BUNDLE}"
+        codesign --verify --strict "${BUNDLE}"
+    fi
 fi
 
 mkdir -p "${OUT_DIR}"

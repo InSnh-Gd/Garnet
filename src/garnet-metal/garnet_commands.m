@@ -137,27 +137,107 @@ static void rdna4_tl_async_wake_cb(void *refcon, int kr, uint64_t val) {
     rdna4_tl_async_waiter_release(w);
 }
 
+static pthread_mutex_t rdna4_event_state_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  rdna4_event_state_cond = PTHREAD_COND_INITIALIZER;
+static NSMapTable     *rdna4_plain_event_values = nil;
+static NSMapTable     *rdna4_event_failures = nil;
+
+static NSMapTable *rdna4_plain_event_map(void) {
+    if (!rdna4_plain_event_values) {
+        rdna4_plain_event_values = [NSMapTable
+            mapTableWithKeyOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality
+                      valueOptions:NSPointerFunctionsStrongMemory];
+    }
+    return rdna4_plain_event_values;
+}
+
+static NSMapTable *rdna4_event_failure_map(void) {
+    if (!rdna4_event_failures) {
+        rdna4_event_failures = [NSMapTable
+            mapTableWithKeyOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality
+                      valueOptions:NSPointerFunctionsStrongMemory];
+    }
+    return rdna4_event_failures;
+}
+
+GARNET_INTERNAL void rdna4_schedule_kick(void) {
+    pthread_mutex_lock(&rdna4_event_state_mu);
+    pthread_cond_broadcast(&rdna4_event_state_cond);
+    pthread_mutex_unlock(&rdna4_event_state_mu);
+}
+
 GARNET_INTERNAL BOOL rdna4_event_is_shared(id ev) {
-    return ev && [ev conformsToProtocol:@protocol(MTLSharedEvent)];
+    return ev && ([ev conformsToProtocol:@protocol(MTLSharedEvent)] ||
+                  ([ev respondsToSelector:@selector(signaledValue)] &&
+                   [ev respondsToSelector:@selector(setSignaledValue:)]));
 }
 
 GARNET_INTERNAL uint64_t rdna4_event_value(id ev) {
+    if (!ev) return 0ull;
     if (rdna4_event_is_shared(ev)) return [(id<MTLSharedEvent>)ev signaledValue];
-    return 0ull;
+    pthread_mutex_lock(&rdna4_event_state_mu);
+    NSNumber *v = [rdna4_plain_event_map() objectForKey:ev];
+    uint64_t out = v ? [v unsignedLongLongValue] : 0ull;
+    pthread_mutex_unlock(&rdna4_event_state_mu);
+    return out;
 }
 
 GARNET_INTERNAL void rdna4_event_set_value(id ev, uint64_t val) {
+    if (!ev) return;
     if (rdna4_event_is_shared(ev)) {
         uint32_t h = rdna4_event_ensure_timeline_handle(ev);
         if (h != 0u) {
             (void)gm_timeline_signal(&RDNA4R.timelineSync, h, val, NULL);
         }
         [(id<MTLSharedEvent>)ev setSignaledValue:val];
+    } else {
+        pthread_mutex_lock(&rdna4_event_state_mu);
+        NSMapTable *values = rdna4_plain_event_map();
+        NSNumber *old = [values objectForKey:ev];
+        if (!old || [old unsignedLongLongValue] < val) {
+            [values setObject:@(val) forKey:ev];
+        }
+        pthread_cond_broadcast(&rdna4_event_state_cond);
+        pthread_mutex_unlock(&rdna4_event_state_mu);
+        return;
+    }
+    rdna4_schedule_kick();
+}
+
+GARNET_INTERNAL int rdna4_event_wait_plain(id ev, uint64_t target, uint64_t timeoutNs) {
+    if (!ev) return 1;
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    uint64_t addNs = timeoutNs ? timeoutNs : UINT64_C(5000000000);
+    uint64_t totalNs = (uint64_t)deadline.tv_nsec + (addNs % UINT64_C(1000000000));
+    deadline.tv_sec += (time_t)(addNs / UINT64_C(1000000000) + totalNs / UINT64_C(1000000000));
+    deadline.tv_nsec = (long)(totalNs % UINT64_C(1000000000));
+
+    pthread_mutex_lock(&rdna4_event_state_mu);
+    for (;;) {
+        NSNumber *cur = [rdna4_plain_event_map() objectForKey:ev];
+        if (cur && [cur unsignedLongLongValue] >= target) {
+            pthread_mutex_unlock(&rdna4_event_state_mu);
+            return 1;
+        }
+        NSNumber *failed = rdna4_event_failures ? [rdna4_event_failures objectForKey:ev] : nil;
+        if ((failed && [failed unsignedLongLongValue] >= target) ||
+            gm_vk_is_quarantined(&RDNA4R.coreDev)) {
+            pthread_mutex_unlock(&rdna4_event_state_mu);
+            return -1;
+        }
+        int rc = pthread_cond_timedwait(&rdna4_event_state_cond, &rdna4_event_state_mu, &deadline);
+        if (rc == ETIMEDOUT) {
+            cur = [rdna4_plain_event_map() objectForKey:ev];
+            int ok = (cur && [cur unsignedLongLongValue] >= target) ? 1 : 0;
+            pthread_mutex_unlock(&rdna4_event_state_mu);
+            return ok;
+        }
     }
 }
 
 GARNET_INTERNAL gm_timeline_wait_rc_t rdna4_event_await_timeline(id ev, uint64_t target, uint64_t timeoutNs) {
-    if (!rdna4_event_is_shared(ev)) return GM_TL_WAIT_SATISFIED;
+    if (!rdna4_event_is_shared(ev)) return GM_TL_WAIT_FALLBACK;
     if ([(id<MTLSharedEvent>)ev signaledValue] >= target) return GM_TL_WAIT_SATISFIED;
     if (!RDNA4R.timelineSync.capable) return GM_TL_WAIT_FALLBACK;
 
@@ -178,6 +258,7 @@ GARNET_INTERNAL gm_timeline_wait_rc_t rdna4_event_await_timeline(id ev, uint64_t
                                          block:^(id<MTLSharedEvent> e, uint64_t v) {
             (void)e;
             (void)gm_timeline_signal(&RDNA4R.timelineSync, h, v >= target ? v : target, NULL);
+            rdna4_schedule_kick();
         }];
     }
 
@@ -224,8 +305,12 @@ GARNET_INTERNAL gm_timeline_wait_rc_t rdna4_event_await_timeline(id ev, uint64_t
 }
 
 GARNET_INTERNAL BOOL rdna4_event_failed(id ev, uint64_t val) {
-    (void)val;
     if (!ev) return NO;
+    pthread_mutex_lock(&rdna4_event_state_mu);
+    NSNumber *failed = rdna4_event_failures ? [rdna4_event_failures objectForKey:ev] : nil;
+    BOOL mapFailed = (failed && [failed unsignedLongLongValue] >= val);
+    pthread_mutex_unlock(&rdna4_event_state_mu);
+    if (mapFailed) return YES;
     if ([ev respondsToSelector:@selector(rdna4Failed)]) {
         return ((BOOL (*)(id, SEL))objc_msgSend)(ev, @selector(rdna4Failed));
     }
@@ -233,8 +318,31 @@ GARNET_INTERNAL BOOL rdna4_event_failed(id ev, uint64_t val) {
 }
 
 GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
-    if (!unsignaled) return;
+    if (!unsignaled.count) return;
     NSError *err = rdna4_err(70, @"event signal producer failed");
+    pthread_mutex_lock(&rdna4_event_state_mu);
+    NSMapTable *failures = rdna4_event_failure_map();
+    for (id item in unsignaled) {
+        id ev = nil;
+        uint64_t val = UINT64_MAX;
+        if ([item isKindOfClass:[NSArray class]] && [(NSArray *)item count] >= 2) {
+            ev = ((NSArray *)item)[0];
+            val = [((NSArray *)item)[1] unsignedLongLongValue];
+        } else if ([item isKindOfClass:[NSDictionary class]]) {
+            ev = item[@"event"];
+            if (item[@"value"]) val = [item[@"value"] unsignedLongLongValue];
+        } else {
+            ev = item;
+        }
+        if (!ev) continue;
+        NSNumber *old = [failures objectForKey:ev];
+        if (!old || [old unsignedLongLongValue] < val) {
+            [failures setObject:@(val) forKey:ev];
+        }
+    }
+    pthread_cond_broadcast(&rdna4_event_state_cond);
+    pthread_mutex_unlock(&rdna4_event_state_mu);
+
     for (id item in unsignaled) {
         id ev = [item isKindOfClass:[NSDictionary class]] ? item[@"event"] :
                 ([item isKindOfClass:[NSArray class]] && [(NSArray *)item count] > 0) ? ((NSArray *)item)[0] : item;
@@ -245,6 +353,13 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
 }
 
 @implementation RDNA4CommandSegment
+- (instancetype)init {
+    self = [super init];
+    if (!self) return nil;
+    waits = [NSMutableArray array];
+    signals = [NSMutableArray array];
+    return self;
+}
 @end
 
 @implementation RDNA4TimelineWaitEntry
@@ -284,6 +399,7 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
     _gpuPriority = 2u; /* MTLGPUPriorityNormal */
     _bgPriority = 4u;  /* MTLGPUPriorityLow */
     _residencySets = [NSMutableArray array];
+    _eventExecQueue = dispatch_queue_create("org.garnet.metal.event-exec", DISPATCH_QUEUE_SERIAL);
     pthread_mutex_init(&_resMu, NULL);
     pthread_mutex_init(&_poolMu, NULL);
     (void)[self rdna4EnsureQueueReady];

@@ -7,6 +7,7 @@
  */
 #include "garnet_metal_internal.h"
 #include "garnet_pipelines_internal.h"
+#include "garnet_rt_internal.h"
 #include "garnet_shaders_internal.h"
 #include <string.h>
 
@@ -332,6 +333,49 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
         }
     }
 
+    NSDictionary *vsMetaDict = nil;
+    NSDictionary *fsMetaDict = nil;
+    if (vsMetaData.length) {
+        id parsed = [NSJSONSerialization JSONObjectWithData:vsMetaData options:0 error:NULL];
+        if ([parsed isKindOfClass:[NSDictionary class]]) vsMetaDict = parsed;
+    }
+    if (fsMetaData.length) {
+        if (fsMetaData == vsMetaData) {
+            fsMetaDict = vsMetaDict;
+        } else {
+            id parsed = [NSJSONSerialization JSONObjectWithData:fsMetaData options:0 error:NULL];
+            if ([parsed isKindOfClass:[NSDictionary class]]) fsMetaDict = parsed;
+        }
+    }
+    _vftOwnerToken = rdna4_vft_next_owner_token();
+    if (vsMetaDict) {
+        if (!rdna4x_parse_vft_from_meta(vsMetaDict, &_vftV, err)) return nil;
+    } else {
+        rdna4vft_refl_init(&_vftV);
+    }
+    if (_hasFrag && fsMetaDict) {
+        if (!rdna4x_parse_vft_from_meta(fsMetaDict, &_vftF, err)) return nil;
+    } else {
+        rdna4vft_refl_init(&_vftF);
+    }
+    _iftOwnerToken = rdna4_vft_next_owner_token();
+    if (vsMetaDict) {
+        if (!rdna4_rt_parse_meta(vsMetaDict, &_rtV, err)) return nil;
+    } else {
+        memset(&_rtV, 0, sizeof(_rtV));
+    }
+    if (_hasFrag && fsMetaDict) {
+        if (!rdna4_rt_parse_meta(fsMetaDict, &_rtF, err)) return nil;
+    } else {
+        memset(&_rtF, 0, sizeof(_rtF));
+    }
+    BOOL hasVftMeta = (_vftV.present || _vftF.present || _vftV.table_count > 0u || _vftF.table_count > 0u) ? YES : NO;
+    BOOL hasRenderRT = (rdna4rtr_refl_uses_raytracing(&_rtV) || rdna4rtr_refl_uses_raytracing(&_rtF)) ? YES : NO;
+    if ((hasVftMeta || hasRenderRT) &&
+        !rdna4_vft_validate_render_footnote10(d, NO, hasVftMeta, hasRenderRT, err)) {
+        return nil;
+    }
+
     uint64_t tInit = rdna4_now();
     if (RDNA4R.ok && vsSpv.length && RDNA4R.coreDev.vk.create_graphics_pipelines) {
         const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
@@ -565,13 +609,19 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
         atomic_store_explicit(&_fast.vk_pipeline, (uintptr_t)pipe, memory_order_release);
     }
 
-    void *evicted = gm_render_pso_cache_insert(&RDNA4R.pipeMgr, &key, (__bridge_retained void *)self);
-    if (evicted) CFRelease(evicted);
+    if (!hasVftMeta && !hasRenderRT) {
+        void *evicted = gm_render_pso_cache_insert(&RDNA4R.pipeMgr, &key, (__bridge_retained void *)self);
+        if (evicted) CFRelease(evicted);
+    }
     rdna4_pc_maybe_save_after_compile(rdna4_now() - tInit, "gfx-pipeline-init");
     return self;
 }
 
 - (void)dealloc {
+    rdna4vft_refl_destroy(&_vftV);
+    rdna4vft_refl_destroy(&_vftF);
+    rdna4rtr_refl_destroy(&_rtV);
+    rdna4rtr_refl_destroy(&_rtF);
     if (RDNA4R.ok) {
         for (uint32_t i = 0u; i < RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS; ++i) {
             if (_v4ConstexprIdx[i] || _v4ConstexprSamps[i] != VK_NULL_HANDLE) {
@@ -610,6 +660,11 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
 - (BOOL)rdna4HasDS { return _dsVk != VK_FORMAT_UNDEFINED; }
 - (BOOL)rdna4HasDepth { return (_dsAsp & VK_IMAGE_ASPECT_DEPTH_BIT) != 0; }
 - (BOOL)rdna4IsRenderFallback { return NO; }
+- (BOOL)rdna4IsTessellation { return NO; }
+- (const rdna4_tess_cfg_t *)tessCfg { return NULL; }
+- (VkDescriptorSetLayout)tessDsl { return VK_NULL_HANDLE; }
+- (VkDescriptorSetLayout)icbTessDsl { return VK_NULL_HANDLE; }
+- (uint32_t)tessSet { return 0u; }
 - (const RDNA4PB *)pbF { return _pbF; }
 - (uint32_t)npbF { return _npbF; }
 - (const RDNA4ArgumentTables *)argumentTables { return &_argumentTables; }
@@ -627,6 +682,47 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
     if (!dsi) return 0u;
     uint32_t k = (dsi->write ? 1u : 0u) | ((uint32_t)dsi->cmp << 1);
     return k;
+}
+
+- (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id)binaryFunction stage:(MTLRenderStages)stage {
+    RDNA4RenderPipelineState *real = [self rdna4Real];
+    if (real && real != self) return [real functionHandleWithBinaryFunction:binaryFunction stage:stage];
+    SEL sel = sel_registerName("rdna4Function");
+    if (!binaryFunction || ![binaryFunction respondsToSelector:sel]) return nil;
+    id<MTLFunction> fn = ((id<MTLFunction> (*)(id, SEL))objc_msgSend)(binaryFunction, sel);
+    return fn ? [self functionHandleWithFunction:fn stage:stage] : nil;
+}
+
+- (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function stage:(MTLRenderStages)stage {
+    RDNA4RenderPipelineState *real = [self rdna4Real];
+    if (real && real != self) return [real functionHandleWithFunction:function stage:stage];
+    if (function && [function respondsToSelector:@selector(functionType)] &&
+        [function functionType] == MTLFunctionTypeIntersection) {
+        const rdna4rtr_ift_reflection_t *ir = (stage == MTLRenderStageVertex) ? &_rtV.ift :
+            (stage == MTLRenderStageFragment) ? &_rtF.ift : NULL;
+        return rdna4_rt_pipeline_function_handle(self, _dev, _iftOwnerToken, ir, function, (NSUInteger)stage);
+    }
+    const rdna4vft_reflection_t *r = (stage == MTLRenderStageVertex) ? &_vftV :
+        (stage == MTLRenderStageFragment) ? &_vftF : NULL;
+    return rdna4_vft_pipeline_handle(self, _dev, _vftOwnerToken, r, function, (NSUInteger)stage);
+}
+
+- (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor
+                                                               stage:(MTLRenderStages)stage {
+    RDNA4RenderPipelineState *real = [self rdna4Real];
+    if (real && real != self) return [real newVisibleFunctionTableWithDescriptor:descriptor stage:stage];
+    if (stage != MTLRenderStageVertex && stage != MTLRenderStageFragment) return nil;
+    const rdna4vft_reflection_t *r = (stage == MTLRenderStageVertex) ? &_vftV : &_vftF;
+    return rdna4_vft_pipeline_new_table(self, _dev, _vftOwnerToken, r, descriptor, (NSUInteger)stage);
+}
+
+- (id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:(MTLIntersectionFunctionTableDescriptor *)descriptor
+                                                                         stage:(MTLRenderStages)stage {
+    RDNA4RenderPipelineState *real = [self rdna4Real];
+    if (real && real != self) return [real newIntersectionFunctionTableWithDescriptor:descriptor stage:stage];
+    if (stage != MTLRenderStageVertex && stage != MTLRenderStageFragment) return nil;
+    const rdna4rtr_ift_reflection_t *ir = (stage == MTLRenderStageVertex) ? &_rtV.ift : &_rtF.ift;
+    return rdna4_rt_pipeline_new_ift(self, _dev, _iftOwnerToken, ir, descriptor, (NSUInteger)stage);
 }
 
 @end

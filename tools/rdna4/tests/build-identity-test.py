@@ -492,8 +492,22 @@ class BuildIdentityTests(unittest.TestCase):
             'fi\n'
         )
         signer.chmod(0o755)
+        stub_bin = self.root / "stub-bin-va"
+        stub_bin.mkdir(exist_ok=True)
+        codesign_stub = stub_bin / "codesign"
+        codesign_stub.write_text(
+            '#!/usr/bin/env bash\n'
+            'set -euo pipefail\n'
+            '[[ $1 == --verify && -s "${@: -1}/Contents/_CodeSignature/CodeResources" ]]\n'
+        )
+        codesign_stub.chmod(0o755)
         command = ["bash", str(SCRIPT_DIR / "sign-with-anchor.sh"), str(self.root), str(bundle)]
-        env = {**os.environ, "RCODESIGN": str(signer), "TMPDIR": str(self.root)}
+        env = {
+            **os.environ,
+            "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}",
+            "RCODESIGN": str(signer),
+            "TMPDIR": str(self.root),
+        }
         result = subprocess.run(command, env=env, capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(exe.read_bytes(), b"signed")
@@ -654,8 +668,22 @@ class BuildIdentityTests(unittest.TestCase):
             'fi\n'
         )
         signer.chmod(0o755)
+        stub_bin = self.root / "stub-bin-va"
+        stub_bin.mkdir(exist_ok=True)
+        codesign_stub = stub_bin / "codesign"
+        codesign_stub.write_text(
+            '#!/usr/bin/env bash\n'
+            'set -euo pipefail\n'
+            '[[ $1 == --verify && -s "${@: -1}/Contents/_CodeSignature/CodeResources" ]]\n'
+        )
+        codesign_stub.chmod(0o755)
         command = ["bash", str(SCRIPT_DIR / "sign-with-anchor.sh"), str(self.root), str(bundle)]
-        env = {**os.environ, "RCODESIGN": str(signer), "TMPDIR": str(self.root)}
+        env = {
+            **os.environ,
+            "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}",
+            "RCODESIGN": str(signer),
+            "TMPDIR": str(self.root),
+        }
         result = subprocess.run(command, env=env, capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(bridge.read_bytes(), b"signed")

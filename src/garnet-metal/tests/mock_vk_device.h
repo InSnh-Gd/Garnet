@@ -37,6 +37,9 @@ typedef struct {
     uint64_t        gtt_heap_bytes;
     uint64_t        bar0_bytes;
     bool            enable_all_v14_features;
+    bool            omit_deferred_host_ops;
+    bool            omit_pipeline_library;
+    bool            expose_lazy_mem_type;
     bool            inject_device_lost;
     bool            inject_compile_required;
     int             inject_oom_countdown; /* >0: fail allocateMemory when countdown hits 0 */
@@ -56,6 +59,8 @@ typedef struct {
     uint32_t        last_image_had_mutable_fmt_list;
     uint32_t        last_alloc_had_bda_flag;
     uint32_t        last_create_dev_had_core10_feats;
+    uint32_t        last_enabled_ext_count;
+    char            last_enabled_exts[96][64];
     uint32_t        unaligned_fill_errors;
     VkPipelineStageFlags last_barrier_dst_stage;
     uint32_t        last_dispatch_grid[3];

@@ -184,41 +184,54 @@ GARNET_INTERNAL BOOL rdna4x_active(void) {
 }
 
 GARNET_INTERNAL rdna4x_v4_device_profile_t rdna4_v4_device_profile(void) {
-    uint64_t f = RDNA4X_V4_FEAT_BUFFER_DEVICE_ADDRESS |
-                 RDNA4X_V4_FEAT_SHADER_INT64 |
-                 RDNA4X_V4_FEAT_SUBGROUP_SIZE_CONTROL |
-                 RDNA4X_V4_FEAT_DESCRIPTOR_INDEXING;
-    if (RDNA4R.shaderFloat16) f |= RDNA4X_V4_FEAT_SHADER_FLOAT16 | RDNA4X_V4_FEAT_SHADER_INT16;
+    rdna4x_v4_device_profile_t prof;
+    memset(&prof, 0, sizeof(prof));
+    prof.struct_size = (uint32_t)sizeof(prof);
+    prof.version = RDNA4X_V4_ABI_VERSION;
+    if (!RDNA4R.ok) return prof;
+
+    uint64_t f = 0ull;
+    if (RDNA4R.bufferAddress) f |= RDNA4X_V4_FEAT_BUFFER_DEVICE_ADDRESS;
+    if (RDNA4R.shaderInt64) f |= RDNA4X_V4_FEAT_SHADER_INT64;
+    if (RDNA4R.shaderFloat16) f |= RDNA4X_V4_FEAT_SHADER_FLOAT16;
+    if (RDNA4R.shaderInt16) f |= RDNA4X_V4_FEAT_SHADER_INT16;
     if (RDNA4R.shaderInt8) f |= RDNA4X_V4_FEAT_SHADER_INT8;
     if (RDNA4R.nullDescriptors) f |= RDNA4X_V4_FEAT_NULL_DESCRIPTOR;
     if (RDNA4R.scalarBlockLayout) f |= RDNA4X_V4_FEAT_SCALAR_BLOCK_LAYOUT;
+    if (RDNA4R.subgroupSizeControl) f |= RDNA4X_V4_FEAT_SUBGROUP_SIZE_CONTROL;
     if (RDNA4R.computeFullSubgroups) f |= RDNA4X_V4_FEAT_COMPUTE_FULL_SUBGROUPS;
+    if (RDNA4R.zeroInitWorkgroupMemory) f |= RDNA4X_V4_FEAT_ZERO_INIT_WORKGROUP_MEM;
+    if (RDNA4R.pipelineRobustness) f |= RDNA4X_V4_FEAT_PIPELINE_ROBUSTNESS;
+    if (RDNA4R.robustTexelBuffers) f |= RDNA4X_V4_FEAT_ROBUST_BUFFER_ACCESS2;
+    if (RDNA4R.robustBufferAccessUAB) f |= RDNA4X_V4_FEAT_ROBUST_BUFFER_UAB;
+    if (RDNA4R.robustImageAccess2) f |= RDNA4X_V4_FEAT_ROBUST_IMAGE_ACCESS2;
+    if (RDNA4R.rayQuery) f |= RDNA4X_V4_FEAT_RAY_QUERY;
+    if (RDNA4R.accelStruct) {
+        f |= RDNA4X_V4_FEAT_ACCEL_STRUCT;
+        if (RDNA4R.multiLevelRayTracing) f |= RDNA4X_V4_FEAT_MULTI_LEVEL_RT;
+    }
+    if (RDNA4R.meshShader) f |= RDNA4X_V4_FEAT_MESH_SHADER;
+    if (RDNA4R.tessellation) f |= RDNA4X_V4_FEAT_TESSELLATION;
+    if (RDNA4R.storageImageReadWithoutFormat) f |= RDNA4X_V4_FEAT_STORAGE_IMAGE_READ_WO;
+    if (RDNA4R.storageImageWriteWithoutFormat) f |= RDNA4X_V4_FEAT_STORAGE_IMAGE_WRITE_WO;
+    if (RDNA4R.fragmentStoresAndAtomics) f |= RDNA4X_V4_FEAT_FRAGMENT_STORES_ATOMICS;
+    if (RDNA4R.vertexStoresAndAtomics) f |= RDNA4X_V4_FEAT_VERTEX_STORES_ATOMICS;
+    if (RDNA4R.descriptorIndexing) f |= RDNA4X_V4_FEAT_DESCRIPTOR_INDEXING;
     if (RDNA4R.maintenance4) f |= RDNA4X_V4_FEAT_MAINTENANCE4;
     if (RDNA4R.synchronization2) f |= RDNA4X_V4_FEAT_SYNCHRONIZATION2;
     if (RDNA4R.vulkanMemoryModel) f |= RDNA4X_V4_FEAT_VULKAN_MEMORY_MODEL;
     if (RDNA4R.storageBuffer16BitAccess) f |= RDNA4X_V4_FEAT_STORAGE_16BIT;
     if (RDNA4R.storageBuffer8BitAccess) f |= RDNA4X_V4_FEAT_STORAGE_8BIT;
-    if (RDNA4R.storageImageReadWithoutFormat) f |= RDNA4X_V4_FEAT_STORAGE_IMAGE_READ_WO;
-    if (RDNA4R.storageImageWriteWithoutFormat) f |= RDNA4X_V4_FEAT_STORAGE_IMAGE_WRITE_WO;
-    if (RDNA4R.tessellation) f |= RDNA4X_V4_FEAT_TESSELLATION;
-    if (RDNA4R.meshShader) f |= RDNA4X_V4_FEAT_MESH_SHADER;
-    if (RDNA4R.accelStruct) {
-        f |= RDNA4X_V4_FEAT_ACCEL_STRUCT | RDNA4X_V4_FEAT_RAY_QUERY;
-        if (RDNA4R.multiLevelRayTracing) f |= RDNA4X_V4_FEAT_MULTI_LEVEL_RT;
-    }
-    if (RDNA4R.orderedColorAccess) f |= RDNA4X_V4_FEAT_FRAGMENT_SHADER_PIXEL_INTERLOCK;
+    if (RDNA4R.atomicInt64) f |= RDNA4X_V4_FEAT_INT64_ATOMICS;
     if (RDNA4R.coreDev.feats.cooperative_matrix) f |= RDNA4X_V4_FEAT_COOPERATIVE_MATRIX;
     if (RDNA4R.coreDev.feats.shader_bfloat16) f |= RDNA4X_V4_FEAT_SHADER_BFLOAT16;
     if (RDNA4R.coreDev.feats.shader_float8) f |= RDNA4X_V4_FEAT_SHADER_FLOAT8;
+    if (RDNA4R.barycentric || RDNA4R.coreDev.feats.fragment_shader_barycentric) f |= RDNA4X_V4_FEAT_FRAGMENT_SHADER_BARYCENTRIC;
+    if (RDNA4R.shaderResourceResidency) f |= RDNA4X_V4_FEAT_SHADER_RESOURCE_RESIDENCY;
+    if (RDNA4R.fragInterlock) f |= RDNA4X_V4_FEAT_FRAGMENT_SHADER_PIXEL_INTERLOCK;
+    if (RDNA4R.shaderSplitBarrier) f |= RDNA4X_V4_FEAT_SHADER_SPLIT_BARRIER;
     if (RDNA4R.coreDev.feats.garnet_swmmac) f |= RDNA4X_V4_FEAT_GARNET_SWMMAC;
-    if (RDNA4R.coreDev.feats.fragment_shader_barycentric) f |= RDNA4X_V4_FEAT_FRAGMENT_SHADER_BARYCENTRIC;
-    f |= RDNA4X_V4_FEAT_FRAGMENT_STORES_ATOMICS |
-         RDNA4X_V4_FEAT_VERTEX_STORES_ATOMICS;
 
-    rdna4x_v4_device_profile_t prof;
-    memset(&prof, 0, sizeof(prof));
-    prof.struct_size = (uint32_t)sizeof(prof);
-    prof.version = RDNA4X_V4_ABI_VERSION;
     prof.api_version = RDNA4R.vkApiVersion ? RDNA4R.vkApiVersion : VK_API_VERSION_1_3;
     prof.max_push_constants_size = RDNA4R.lim.maxPushConstantsSize ? RDNA4R.lim.maxPushConstantsSize : 256u;
     prof.subgroup_size = RDNA4R.subgroupSize ? RDNA4R.subgroupSize : 32u;
@@ -228,7 +241,7 @@ GARNET_INTERNAL rdna4x_v4_device_profile_t rdna4_v4_device_profile(void) {
     prof.max_compute_workgroup_invocations = RDNA4R.lim.maxComputeWorkGroupInvocations ? RDNA4R.lim.maxComputeWorkGroupInvocations : 1024u;
     prof.max_compute_workgroup_size_x = RDNA4R.lim.maxComputeWorkGroupSize[0] ? RDNA4R.lim.maxComputeWorkGroupSize[0] : 1024u;
     prof.max_compute_workgroup_size_y = RDNA4R.lim.maxComputeWorkGroupSize[1] ? RDNA4R.lim.maxComputeWorkGroupSize[1] : 1024u;
-    prof.max_compute_workgroup_size_z = RDNA4R.lim.maxComputeWorkGroupSize[2] ? RDNA4R.lim.maxComputeWorkGroupSize[2] : 1024u;
+    prof.max_compute_workgroup_size_z = RDNA4R.lim.maxComputeWorkGroupSize[2] ? RDNA4R.lim.maxComputeWorkGroupSize[2] : 64u;
     prof.min_storage_buffer_offset_alignment = (uint32_t)(RDNA4R.lim.minStorageBufferOffsetAlignment ? RDNA4R.lim.minStorageBufferOffsetAlignment : 16u);
     prof.max_storage_buffer_range = RDNA4R.lim.maxStorageBufferRange ? RDNA4R.lim.maxStorageBufferRange : UINT32_MAX;
     prof.feature_flags = f;
