@@ -157,10 +157,10 @@ static inline void garnet_umq_build_gfx12_gfx_mqd(uint32_t mqd[1024],
     const uint32_t bufsz       = (log2_dw > 0u) ? (log2_dw - 1u) : 0u;
     const uint32_t blksz       = (bufsz > 2u) ? (bufsz - 2u) : 0u;
 
-    if (csa_va != 0ull) {
-        mqd[0] = (uint32_t)(csa_va & 0xFFFFFFFFull);       /* shadow_base_lo */
-        mqd[1] = (uint32_t)(csa_va >> 32);                 /* shadow_base_hi */
-    }
+    /* Force shadow_base=0: GFX12 CSA shadowing hangs without a state-init preamble IB and INHERIT_VMID. */
+    (void)csa_va;
+    mqd[0] = 0u;                                           /* shadow_base_lo */
+    mqd[1] = 0u;                                           /* shadow_base_hi */
     mqd[128] = (uint32_t)(mqd_mc & 0xFFFFFFFFull);         /* cp_mqd_base_addr */
     mqd[129] = (uint32_t)(mqd_mc >> 32);                   /* cp_mqd_base_addr_hi */
     mqd[130] = 1u;                                         /* cp_gfx_hqd_active */

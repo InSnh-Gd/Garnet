@@ -217,6 +217,7 @@ private:
     bool stagePSP();
     bool assembleDeviceContext();
     void runStages();
+    void publishGfxOffProperties();
     bool coldReinitAfterS3(bool abortedS3);
 
     // Interrupt setup/teardown/drain (GarnetDriverIrq.cpp)

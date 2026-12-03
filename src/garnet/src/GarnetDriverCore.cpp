@@ -521,6 +521,11 @@ void rdna4_sdmadcc_default(void) {
         RDNA4LOG("sdmadcc: DEFAULT SKIPPED - GC BASE_IDX 0 did not resolve");
         return;
     }
+    amdgpu::ScopedGfxOffGuard gfxGuard(dev);
+    if (!gfxGuard.ok()) {
+        RDNA4LOG("sdmadcc: DEFAULT SKIPPED - GFXOFF guard failed (0x%x)", gfxGuard.status());
+        return;
+    }
     const uint32_t gcBase0 = dev.ip.getBase(amdgpu::IPBlock::GC, 0);
     const uint32_t reg0 = gcBase0 + RDNA4_SDMA0_DCC_CNTL_OFF;
     const uint32_t before = rdna4_reg_read32(reg0);
@@ -764,6 +769,7 @@ void GarnetDriver::stop(IOService *provider) {
 
     quiesceThermalTelemetry();
     amdgpu::telemetry_v2_teardown();
+    amdgpu::gfx_off_set_telemetry_cb(nullptr, nullptr);
     teardownPowerManagement();
 
     // Disarm and drain MSI interrupts BEFORE tearing down n1c, VCN5, or DCN handlers.

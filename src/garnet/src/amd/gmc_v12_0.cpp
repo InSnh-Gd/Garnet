@@ -17,6 +17,7 @@
 
 #include "amdgpu_field_defs.h"
 #include "amdgpu_log.h"
+#include "amdgpu_smu.h"
 #include "rebar_pure.h"
 
 namespace amdgpu {
@@ -667,6 +668,8 @@ kern_return_t
 gmc_set_fault_enable_default(DeviceContext &dev, const HubContext &hub, bool value)
 {
     if (!hub.inited || !dev.ip.isResolved(hub.ip)) return kIOReturnNotReady;
+    ScopedGfxOffGuard gfxGuard(dev, hub.ip == IPBlock::GC);
+    if (!gfxGuard.ok()) return gfxGuard.status();
     const uint32_t reg = SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.vm_l2_protection_fault_cntl);
     uint32_t tmp = RREG32(dev, reg);
     tmp = REG_SET_FIELD(tmp, MMVM_L2_PROTECTION_FAULT_CNTL, RANGE_PROTECTION_FAULT_ENABLE_DEFAULT, value);
@@ -734,6 +737,9 @@ gmc_flush_gpu_tlb(DeviceContext &dev, const GMCContext &gmc,
     (void)gmc;
     if (!hub.inited || !dev.ip.isResolved(hub.ip)) return kIOReturnNotReady;
     if (vmid >= 16u || flush_type > 7u) return kIOReturnBadArgument;
+
+    ScopedGfxOffGuard gfxGuard(dev, hub.ip == IPBlock::GC);
+    if (!gfxGuard.ok()) return gfxGuard.status();
 
     uint32_t req = 0u;
     req = REG_SET_FIELD(req, MMVM_INVALIDATE_ENG0_REQ, PER_VMID_INVALIDATE_REQ, 1u << vmid);

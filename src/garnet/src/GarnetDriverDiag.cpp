@@ -37,6 +37,7 @@ IOReturn GarnetDriver::accelExperiment(uint32_t action, uint64_t arg, uint64_t *
     if (!out || outCap == 0u) return kIOReturnBadArgument;
     for (uint32_t i = 0u; i < outCap; ++i) out[i] = 0ull;
     amdgpu::ScopedGfxOffGuard gfxGuard(devCtx);
+    if (!gfxGuard.ok()) return gfxGuard.status();
 
     // VCN control verb (action 116)
     if (rdna4native::policy::vcn_control_is_action(action)) {

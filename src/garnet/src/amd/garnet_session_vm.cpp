@@ -398,6 +398,8 @@ void fault_snap(uint32_t *statusLo, uint32_t *statusHi, uint64_t *addr) {
     if (addr) *addr = 0ull;
     if (!gCtx || !gCtx->dev || !gCtx->gmc.gfxhub.inited) return;
     const auto &dev = *gCtx->dev;
+    ScopedGfxOffGuard gfxGuard(dev);
+    if (!gfxGuard.ok()) return;
     const auto &hub = gCtx->gmc.gfxhub;
     if (statusLo) {
         *statusLo = RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.vm_l2_protection_fault_status));
@@ -422,6 +424,7 @@ IOReturn ctx_prepare_vmid(uint32_t vmid, uint64_t rootPa) {
     const auto &dev = *gCtx->dev;
     const auto &hub = gCtx->gmc.gfxhub;
     ScopedGfxOffGuard gfxGuard(dev);
+    if (!gfxGuard.ok()) return gfxGuard.status();
     const uint32_t idx = vmid - 1u;
 
     const uint32_t baseLoReg  = SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.ctx0_pt_base_lo)  + vmid * hub.ctx_addr_distance;
@@ -454,6 +457,8 @@ IOReturn program_root(uint32_t vmid, uint64_t rootPa) {
         return kIOReturnBadArgument;
     }
     const auto &dev = *gCtx->dev;
+    ScopedGfxOffGuard gfxGuard(dev);
+    if (!gfxGuard.ok()) return gfxGuard.status();
     const auto &hub = gCtx->gmc.gfxhub;
     const uint32_t baseLoReg = SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.ctx0_pt_base_lo) + vmid * hub.ctx_addr_distance;
     const uint32_t baseHiReg = SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.ctx0_pt_base_hi) + vmid * hub.ctx_addr_distance;
@@ -491,6 +496,8 @@ IOReturn flush_vmid(uint32_t vmid) {
     if (!gCtx || !gCtx->dev || !gCtx->gmc.gfxhub.inited || !vmid_ok(vmid)) {
         return kIOReturnNotReady;
     }
+    ScopedGfxOffGuard gfxGuard(*gCtx->dev);
+    if (!gfxGuard.ok()) return gfxGuard.status();
     ScopedLock tlb(gTlbLock);
     storeFence();
     (void)gmc_hdp_flush(*gCtx->dev);
@@ -506,6 +513,8 @@ IOReturn flush_vmid0() {
     if (!gCtx || !gCtx->dev || !gCtx->gmc.gfxhub.inited) {
         return kIOReturnNotReady;
     }
+    ScopedGfxOffGuard gfxGuard(*gCtx->dev);
+    if (!gfxGuard.ok()) return gfxGuard.status();
     ScopedLock tlb(gTlbLock);
     storeFence();
     (void)gmc_hdp_flush(*gCtx->dev);
@@ -692,7 +701,10 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
         ScopedLock vl(gVmidLock);
         if (!gCtx) {
             gCtx = &ctx;
-            gVmidPool.init(&gfx_vmid_reached_cb, nullptr, (1u << kNativeVmid), nullptr);
+            static_assert(rdna4vmid::kGfxhubReserved ==
+                              (rdna4vmid::kMesGfxhubVmidMask | (1u << kNativeVmid) | 1u),
+                          "GFXHUB VMID pool must reserve kernel (0), MES (1..7), and WindowServer (8)");
+            gVmidPool.init(&gfx_vmid_reached_cb, nullptr, rdna4vmid::kGfxhubReserved, nullptr);
             ensure_fence_windows_locked();
             ensure_park_root_locked();
         }
@@ -1027,8 +1039,8 @@ void n1c_close(const N1cRef &ref, const char *how) {
             (wasWs ? (boundVmid == kNativeVmid)
                    : (gVmidPool.ownerOf(boundVmid) == reinterpret_cast<uintptr_t>(s)));
         if (stillOwns && !mustLeak && gParkRootPa != 0ull) {
-            (void)program_root(boundVmid, gParkRootPa);
-            if (flush_vmid(boundVmid) != kIOReturnSuccess) {
+            if (program_root(boundVmid, gParkRootPa) != kIOReturnSuccess ||
+                flush_vmid(boundVmid) != kIOReturnSuccess) {
                 mustLeak = true;
                 if (!wasWs) (void)gVmidPool.quarantine(reinterpret_cast<uintptr_t>(s), boundVmid);
             } else if (!wasWs) {
@@ -1341,6 +1353,10 @@ IOReturn n1c_query_timestamp(const N1cRef &ref, uint64_t *ticksOut) {
 
     const auto &dev = *gCtx->dev;
     ScopedGfxOffGuard gfxGuard(dev);
+    if (!gfxGuard.ok()) {
+        IOLockUnlock(s->lock);
+        return gfxGuard.status();
+    }
     const uint32_t smuioSeg1 = dev.ip.isResolved(IPBlock::SMUIO, 1) ? dev.ip.getBase(IPBlock::SMUIO, 1) : 0u;
     const auto res = amdgpu::timestamp::read_gpu_timestamp_64(
         dev.rmmio != nullptr && !gCtx->hwSuspended,
@@ -1392,6 +1408,10 @@ IOReturn n1c_read_regs(const N1cRef &ref, uint64_t off, uint64_t count, uint64_t
     }
 
     ScopedGfxOffGuard gfxGuard(dev);
+    if (!gfxGuard.ok()) {
+        IOLockUnlock(s->lock);
+        return gfxGuard.status();
+    }
     for (uint64_t i = 0ull; i < count; ++i) {
         out[i] = RREG32(dev, static_cast<uint32_t>(off + i));
     }

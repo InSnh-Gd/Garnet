@@ -188,11 +188,19 @@ static void apply_cg_and_gfxoff(BringupContext &ctx,
     if (goOptIn && goSafe) {
         (void)gfx_off_boot_init(dev, ctx.smu, goPresent, goArg, &armed);
         ctx.gfxOffAllowed = armed;
-        ctx.gfxOffStatus  = armed ? "armed" : "off";
+        if (armed) {
+            ctx.gfxOffStatus = "armed";
+        } else if (ctx.smu.gfxoff.late_disabled) {
+            ctx.gfxOffStatus = "disabled-late-allow";
+        } else {
+            ctx.gfxOffStatus = "off";
+        }
     } else {
         (void)gfx_off_boot_init(dev, ctx.smu, /*bootArgPresent=*/true, /*bootArgValue=*/0u, &armed);
         ctx.gfxOffAllowed = false;
-        if (goPresent && goArg == 0u) {
+        if (ctx.smu.gfxoff.late_disabled) {
+            ctx.gfxOffStatus = "disabled-late-allow";
+        } else if (goPresent && goArg == 0u) {
             ctx.gfxOffStatus = "disabled";
         } else if (goOptIn && !goSafe) {
             ctx.gfxOffStatus = "blocked";

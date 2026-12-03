@@ -66,6 +66,12 @@ struct VirtualPmfw {
     uint32_t drr_last = 0u;
     uint32_t wait_dmcub_last = 0u;
     uint32_t hm15_polls_left = 0u;
+    uint32_t ppsmc_pending_msg = 0u;
+    uint64_t ppsmc_ready_ns = 0ull;
+    uint32_t ppsmc_allow_delay_ms = 0u;
+    uint32_t ppsmc_allow_count = 0u;
+    uint32_t ppsmc_disallow_count = 0u;
+    bool ppsmc_fail_disallow = false;
 
     bool lit = true;
     bool acquired = false;
@@ -124,6 +130,12 @@ struct VirtualPmfw {
         drr_last = 0u;
         wait_dmcub_last = 0u;
         hm15_polls_left = 0u;
+        ppsmc_pending_msg = 0u;
+        ppsmc_ready_ns = 0ull;
+        ppsmc_allow_delay_ms = 0u;
+        ppsmc_allow_count = 0u;
+        ppsmc_disallow_count = 0u;
+        ppsmc_fail_disallow = false;
 
         lit = true;
         acquired = false;
@@ -165,7 +177,38 @@ struct VirtualPmfw {
         last_frame_ns = now_ns;
     }
 
+    void service_ppsmc_mailbox() {
+        const uint32_t msgReg  = 0x16200u + amdgpu::MP1Regs::C2PMSG_66;
+        const uint32_t respReg = 0x16200u + amdgpu::MP1Regs::C2PMSG_90;
+        if (regs[respReg] != 0u || regs[msgReg] == 0u) {
+            return;
+        }
+        if (ppsmc_pending_msg == 0u) {
+            ppsmc_pending_msg = regs[msgReg];
+            const uint64_t delayMs = (ppsmc_pending_msg == amdgpu::PPSMC::AllowGfxOff)
+                                         ? ppsmc_allow_delay_ms
+                                         : 0u;
+            ppsmc_ready_ns = now_ns + delayMs * 1000000ull;
+        }
+        if (now_ns < ppsmc_ready_ns) {
+            return;
+        }
+        const uint32_t msg = ppsmc_pending_msg;
+        ppsmc_pending_msg = 0u;
+        regs[msgReg] = 0u;
+        if (msg == amdgpu::PPSMC::AllowGfxOff) {
+            ++ppsmc_allow_count;
+            regs[respReg] = amdgpu::SMUResp::OK;
+        } else if (msg == amdgpu::PPSMC::DisallowGfxOff) {
+            ++ppsmc_disallow_count;
+            regs[respReg] = ppsmc_fail_disallow ? amdgpu::SMUResp::Failed : amdgpu::SMUResp::OK;
+        } else {
+            regs[respReg] = amdgpu::SMUResp::OK;
+        }
+    }
+
     void service_mailbox() {
+        service_ppsmc_mailbox();
         if (regs[kRegResp] != 0u || regs[kRegMsg] == 0u) {
             return;
         }
@@ -452,6 +495,135 @@ void test_dal_steps_hold_and_fams2(Suite &s) {
     gPmfw.at_interrupt = false;
 }
 
+void test_gfxoff_breaker_and_scoped_guard(Suite &s) {
+    gPmfw.reset(4u, true);
+
+    amdgpu::SMUContext smu {};
+    bool armed = false;
+    s.check(amdgpu::gfx_off_boot_init(gPmfw.dev, smu, /*present=*/true, /*value=*/1u, &armed) == kIOReturnSuccess &&
+            armed, "gfx_off_boot_init arms with garnet-gfxoff=1");
+    // Disable hysteresis so ScopedGfxOffGuard release synchronously triggers SendAllow.
+    smu.gfxoff.hysteresis_enabled = false;
+    smu.gfxoff.pending_allow      = false;
+
+    struct TelemLog {
+        uint32_t calls = 0u;
+        amdgpu::GfxOffTelemetry last {};
+    } tlog {};
+    amdgpu::gfx_off_set_telemetry_cb(
+        [](void *ctx, const amdgpu::GfxOffTelemetry &snap) {
+            auto *log = static_cast<TelemLog *>(ctx);
+            ++log->calls;
+            log->last = snap;
+        },
+        &tlog);
+
+    // 1. Fast AllowGfxOff (10 ms) does not trip late counter or fire late telemetry.
+    gPmfw.ppsmc_allow_delay_ms = 10u;
+    {
+        amdgpu::ScopedGfxOffGuard g(gPmfw.dev);
+        s.check(g.ok(), "ScopedGfxOffGuard acquires cleanly while awake");
+    }
+    s.check(gPmfw.ppsmc_allow_count == 1u && smu.gfxoff.late_allow_count == 0u &&
+            !smu.gfxoff.late_disabled && tlog.calls == 0u,
+            "fast AllowGfxOff (10 ms) stays under 500 ms threshold");
+
+    // 2. Three slow AllowGfxOff replies (> 500 ms) trip boot-lifetime circuit breaker.
+    gPmfw.ppsmc_allow_delay_ms = 550u;
+    for (uint32_t strike = 1u; strike <= 3u; ++strike) {
+        {
+            amdgpu::ScopedGfxOffGuard g(gPmfw.dev);
+            s.check(g.ok(), "ScopedGfxOffGuard acquires before slow AllowGfxOff strike");
+        }
+        s.check(smu.gfxoff.late_allow_count == strike && tlog.calls == strike,
+                "slow AllowGfxOff (> 500 ms) increments late counter and emits telemetry");
+        if (strike < 3u) {
+            s.check(!smu.gfxoff.late_disabled && smu.gfxoff.hw_enabled,
+                    "strikes 1..2 keep GFXOFF armed until 3rd strike");
+        }
+    }
+    s.check(smu.gfxoff.late_disabled && !smu.gfxoff.hw_enabled && smu.gfxoff.hw_disallowed &&
+            !smu.gfxoff.faulted && tlog.last.lateDisabled && tlog.last.lateAllowCount == 3u &&
+            tlog.last.maxAllowUs >= 550000ull &&
+            std::strcmp(tlog.last.disabledReason, "late-allow-breaker") == 0,
+            "3rd slow AllowGfxOff latches late_disabled, disallows GFXOFF, and publishes reason");
+
+    // 3. Subsequent ScopedGfxOffGuard succeeds with zero further AllowGfxOff traffic.
+    const uint32_t allowsAfterTrip = gPmfw.ppsmc_allow_count;
+    {
+        amdgpu::ScopedGfxOffGuard g(gPmfw.dev);
+        s.check(g.ok(), "post-breaker ScopedGfxOffGuard succeeds with GC kept awake");
+    }
+    s.check(gPmfw.ppsmc_allow_count == allowsAfterTrip,
+            "post-breaker guard release never sends AllowGfxOff again");
+
+    // 4. Simulated S3 re-init on same boot preserves late_disabled latch permanently.
+    bool rearmed = true;
+    s.check(amdgpu::gfx_off_boot_init(gPmfw.dev, smu, true, 1u, &rearmed) == kIOReturnSuccess &&
+            !rearmed && smu.gfxoff.late_disabled && smu.gfxoff.late_allow_count == 3u,
+            "late-AllowGfxOff breaker stays latched disabled across S3 re-init");
+
+    // 5. ScopedGfxOffGuard fail-closed across S3 power events and failed DisallowGfxOff.
+    amdgpu::SMUContext smu2 {};
+    armed = false;
+    s.check(amdgpu::gfx_off_boot_init(gPmfw.dev, smu2, true, 1u, &armed) == kIOReturnSuccess && armed,
+            "fresh SMUContext arms for S3/fail-closed checks");
+    smu2.gfxoff.hysteresis_enabled = false;
+    smu2.gfxoff.pending_allow      = false;
+
+    // Inactive conditional guard (MMHUB path) succeeds even while quarantined.
+    s.check(amdgpu::gfx_off_power_event(gPmfw.dev, smu2, amdgpu::GfxOffPowerEvent::WillSleep) == kIOReturnSuccess,
+            "WillSleep power event succeeds");
+    {
+        amdgpu::ScopedGfxOffGuard inactive(gPmfw.dev, false);
+        amdgpu::ScopedGfxOffGuard active(gPmfw.dev, true);
+        s.check(inactive.ok() && !active.ok() && active.status() == kIOReturnNotReady,
+                "WillSleep blocks active ScopedGfxOffGuard fail-closed while inactive MMHUB guard passes");
+    }
+    s.check(amdgpu::gfx_off_power_event(gPmfw.dev, smu2, amdgpu::GfxOffPowerEvent::WillNotSleep) == kIOReturnSuccess,
+            "WillNotSleep unwinds sleep quarantine");
+    {
+        amdgpu::ScopedGfxOffGuard g(gPmfw.dev);
+        s.check(g.ok(), "ScopedGfxOffGuard recovers after WillNotSleep");
+    }
+    s.check(amdgpu::gfx_off_power_event(gPmfw.dev, smu2, amdgpu::GfxOffPowerEvent::WillSleep) == kIOReturnSuccess &&
+            amdgpu::gfx_off_power_event(gPmfw.dev, smu2, amdgpu::GfxOffPowerEvent::WillPowerOn) == kIOReturnSuccess &&
+            amdgpu::gfx_off_power_event(gPmfw.dev, smu2, amdgpu::GfxOffPowerEvent::HasPoweredOn) == kIOReturnSuccess &&
+            smu2.displayWakePhase == 3u,
+            "WillSleep -> WillPowerOn -> HasPoweredOn advances displayWakePhase to 3");
+    {
+        amdgpu::ScopedGfxOffGuard g(gPmfw.dev);
+        s.check(!g.ok() && g.status() == kIOReturnNotReady,
+                "ScopedGfxOffGuard fails closed until gfx_off_s3_reset verifies wake");
+    }
+    amdgpu::gfx_off_s3_reset(gPmfw.dev, smu2);
+    {
+        amdgpu::ScopedGfxOffGuard g(gPmfw.dev);
+        s.check(g.ok(), "ScopedGfxOffGuard succeeds after gfx_off_s3_reset");
+    }
+
+    // Failed DisallowGfxOff latches faulted and fails closed on ScopedGfxOffGuard.
+    gPmfw.ppsmc_allow_delay_ms = 0u;
+    s.check(amdgpu::gfx_off_boot_init(gPmfw.dev, smu2, true, 1u, &armed) == kIOReturnSuccess && armed,
+            "re-arm smu2 for DisallowGfxOff failure check");
+    smu2.gfxoff.hysteresis_enabled = false;
+    smu2.gfxoff.pending_allow      = false;
+    { amdgpu::ScopedGfxOffGuard g(gPmfw.dev); s.check(g.ok(), "acquire before AllowGfxOff"); }
+    gPmfw.ppsmc_fail_disallow = true;
+    {
+        amdgpu::ScopedGfxOffGuard g(gPmfw.dev);
+        s.check(!g.ok() && smu2.gfxoff.faulted,
+                "failed DisallowGfxOff makes ScopedGfxOffGuard fail closed and latches faulted");
+    }
+    amdgpu::GfxOffTelemetry snap {};
+    s.check(amdgpu::gfx_off_telemetry_snapshot(smu2, &snap) && snap.faulted &&
+            std::strcmp(snap.disabledReason, "disallow-fault") == 0,
+            "telemetry snapshot reports disallow-fault reason");
+
+    amdgpu::gfx_off_set_telemetry_cb(nullptr, nullptr);
+    (void)amdgpu::gfx_off_teardown(gPmfw.dev, smu2);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -460,6 +632,7 @@ int main(int argc, char **argv) {
     Suite s;
     test_pure_decoders_and_allowlist(s);
     test_dal_steps_hold_and_fams2(s);
+    test_gfxoff_breaker_and_scoped_guard(s);
     std::printf("native_s2_dal_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

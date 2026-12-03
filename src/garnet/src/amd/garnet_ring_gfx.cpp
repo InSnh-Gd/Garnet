@@ -220,6 +220,7 @@ bool n1c_rings_busy() {
 IOReturn ring_put_locked(const uint32_t *dw, uint32_t n) {
     if (!gCtx || !gCtx->dev || !gCtx->cp.inited || !dw || n == 0u || n > 512u) return kIOReturnNotReady;
     ScopedGfxOffGuard gfxGuard(*gCtx->dev);
+    if (!gfxGuard.ok()) return gfxGuard.status();
     auto &cp = gCtx->cp;
     const uint32_t rptr = cp.rptr_cpu ? *cp.rptr_cpu : 0u;
     const uint32_t freeDw = ring_free64(rptr, cp.wptr, cp.ring_ptr_mask);

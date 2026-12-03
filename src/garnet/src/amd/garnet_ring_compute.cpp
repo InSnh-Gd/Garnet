@@ -33,6 +33,8 @@ IOReturn kcq_ring_put_locked(const uint32_t *dw, uint32_t n) {
     if (!gCtx || !gCtx->dev || !gCtx->kcq.inited || !gCtx->kcq.mapped || !dw || n == 0u || n > 512u) {
         return kIOReturnNotReady;
     }
+    ScopedGfxOffGuard gfxGuard(*gCtx->dev);
+    if (!gfxGuard.ok()) return gfxGuard.status();
     auto &cq = gCtx->kcq;
     const uint32_t rptr = cq.rptr_cpu ? *cq.rptr_cpu : 0u;
     const uint32_t freeDw = ring_free64(rptr, cq.wptr, cq.ring_ptr_mask);
@@ -171,6 +173,15 @@ IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired) 
 IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
     if (!gCtx || !gCtx->dev || !gCtx->kcq.inited) {
         hang_announce(why ? why : "kcq-no-ctx");
+        return kIOReturnAborted;
+    }
+
+    ScopedGfxOffGuard gfxGuard(*gCtx->dev);
+    if (!gfxGuard.ok()) {
+        ++gKcqResetStat.attempts;
+        __atomic_fetch_add(&gKcqRecoverFailCount, 1ull, __ATOMIC_RELAXED);
+        AMDGPU_LOG("native", "kcq_recover: GFXOFF guard failed (%#x)", gfxGuard.status());
+        hang_announce("kcq-gfxoff-failed");
         return kIOReturnAborted;
     }
 

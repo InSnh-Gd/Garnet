@@ -33,6 +33,27 @@ constexpr uint32_t kDiscReadBytes = 10u * 1024u; // 10 KiB IP discovery table
 constexpr uint64_t kDiscOffsetFromTop = 64ull * 1024ull;
 constexpr uint32_t kMmhubFbLocationBaseDword = 0x0554u;
 
+void publish_gfxoff_ioreg(IOService *svc, const char *statusStr, const amdgpu::GfxOffTelemetry &snap) {
+    if (!svc) return;
+    if (snap.lateDisabled) {
+        svc->setProperty("Garnet,GfxOff", "disabled-late-allow");
+    } else if (snap.faulted) {
+        svc->setProperty("Garnet,GfxOff", "faulted");
+    } else if (statusStr) {
+        svc->setProperty("Garnet,GfxOff", statusStr);
+    }
+    svc->setProperty("Garnet,GfxOffLateAllowCount", static_cast<uint64_t>(snap.lateAllowCount), 32);
+    svc->setProperty("Garnet,GfxOffMaxAllowUs", snap.maxAllowUs, 64);
+    svc->setProperty("Garnet,GfxOffDisabledReason", snap.disabledReason ? snap.disabledReason : "none");
+}
+
+void gfxoff_telemetry_ioreg_cb(void *, const amdgpu::GfxOffTelemetry &snap) {
+    if (IOService *svc = garnet_driver_service_retained()) {
+        publish_gfxoff_ioreg(svc, nullptr, snap);
+        svc->release();
+    }
+}
+
 struct DriverHwAccess : rdna4::HwAccess {
     GarnetDriver *drv { nullptr };
 
@@ -257,7 +278,14 @@ bool GarnetDriver::stagePSP() {
     return ok;
 }
 
+void GarnetDriver::publishGfxOffProperties() {
+    amdgpu::GfxOffTelemetry snap {};
+    (void)amdgpu::gfx_off_telemetry_snapshot(bringup.smu, &snap);
+    publish_gfxoff_ioreg(this, bringup.gfxOffStatus ? bringup.gfxOffStatus : "off", snap);
+}
+
 void GarnetDriver::runStages() {
+    amdgpu::gfx_off_set_telemetry_cb(&gfxoff_telemetry_ioreg_cb, nullptr);
     bringup.dev = &devCtx;
     bringup.wantInterrupts = (irqArmed != 0u);
 
@@ -310,7 +338,7 @@ void GarnetDriver::runStages() {
     setProperty("Garnet,StageReached", static_cast<uint64_t>(bringup.reached), 32);
     setProperty("Garnet,StageReachedName", amdgpu::stage_name(bringup.reached));
     setProperty("Garnet,StageResult", static_cast<uint64_t>(kr), 32);
-    setProperty("Garnet,GfxOff", bringup.gfxOffStatus ? bringup.gfxOffStatus : "off");
+    publishGfxOffProperties();
     if (kr != kIOReturnSuccess) {
         setProperty("Garnet,StageFailed", amdgpu::stage_name(bringup.failedAt));
     }

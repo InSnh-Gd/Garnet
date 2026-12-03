@@ -31,28 +31,98 @@ uint64_t power_now_ns() {
 }
 
 // ---- Active GFXOFF guard state ----
-const DeviceContext *gGfxOffDev = nullptr;
-SMUContext          *gGfxOffSmu = nullptr;
+const DeviceContext *gGfxOffDev      = nullptr;
+SMUContext          *gGfxOffSmu      = nullptr;
+GfxOffTelemetryFn    gGfxOffTelemFn  = nullptr;
+void                *gGfxOffTelemCtx = nullptr;
+
+struct GfxOffNotify {
+    GfxOffTelemetryFn fn  = nullptr;
+    void             *ctx = nullptr;
+    GfxOffTelemetry   snap {};
+};
+
+GfxOffTelemetry gfxoff_make_telemetry_locked(const SMUContext &smu) {
+    GfxOffTelemetry t {};
+    t.hwEnabled      = smu.gfxoff.hw_enabled;
+    t.hwDisallowed   = smu.gfxoff.hw_disallowed;
+    t.faulted        = smu.gfxoff.faulted;
+    t.lateDisabled   = smu.gfxoff.late_disabled;
+    t.disallowOps    = smu.gfxoff.disallow_ops;
+    t.allowOps       = smu.gfxoff.allow_ops;
+    t.lateAllowCount = smu.gfxoff.late_allow_count;
+    t.maxAllowUs     = smu.gfxoff.max_allow_us;
+    t.disabledReason = smu.gfxoff.disabled_reason();
+    return t;
+}
+
+void gfxoff_stage_notify_locked(const SMUContext &smu, GfxOffNotify *out) {
+    if (!out || !gGfxOffTelemFn) return;
+    out->fn   = gGfxOffTelemFn;
+    out->ctx  = gGfxOffTelemCtx;
+    out->snap = gfxoff_make_telemetry_locked(smu);
+}
+
+void gfxoff_flush_notify(const GfxOffNotify &n) {
+    if (n.fn) n.fn(n.ctx, n.snap);
+}
+
+void gfxoff_cancel_idle_timer_locked();
+
+kern_return_t gfxoff_send_allow_locked(const DeviceContext &dev, SMUContext &smu, GfxOffNotify *notify) {
+    const uint64_t t0Ns = power_now_ns();
+    const kern_return_t kr = smu_send_msg(dev, PPSMC::AllowGfxOff);
+    const uint64_t t1Ns = power_now_ns();
+    const uint64_t elapsedUs = (t1Ns >= t0Ns) ? ((t1Ns - t0Ns) / 1000ull) : 0ull;
+
+    smu.gfxoff.commit(rdna4gfxoff::Action::SendAllow, kr == kIOReturnSuccess);
+
+    const uint32_t prevLate        = smu.gfxoff.late_allow_count;
+    const bool     wasLateDisabled = smu.gfxoff.late_disabled;
+    const rdna4gfxoff::Action breakerAct = smu.gfxoff.note_allow_latency_us(elapsedUs);
+    if (breakerAct == rdna4gfxoff::Action::SendDisallow) {
+        if (!wasLateDisabled) {
+            SMU_LOG("gfxoff: disabling for this boot after %u slow AllowGfxOff replies (>%llu us, max=%llu us)",
+                    smu.gfxoff.late_allow_count,
+                    static_cast<unsigned long long>(rdna4gfxoff::kGfxOffLateThreshUs),
+                    static_cast<unsigned long long>(smu.gfxoff.max_allow_us));
+        }
+        gfxoff_cancel_idle_timer_locked();
+        if (dev.smuOnline) {
+            const kern_return_t dkr = smu_send_msg(dev, PPSMC::DisallowGfxOff);
+            smu.gfxoff.finish_disable(dkr == kIOReturnSuccess);
+        } else {
+            smu.gfxoff.finish_disable(false);
+        }
+    }
+    if (smu.gfxoff.late_allow_count != prevLate || smu.gfxoff.late_disabled != wasLateDisabled) {
+        gfxoff_stage_notify_locked(smu, notify);
+    }
+    return kr;
+}
 
 #ifdef KERNEL
 IOWorkLoop         *gGfxOffWL    = nullptr;
 IOTimerEventSource *gGfxOffTimer = nullptr;
 
 void gfxoff_idle_timer_cb(OSObject *, IOTimerEventSource *) {
-    SmuSeq seq;
-    if (!seq.held) return;
-    if (!gGfxOffDev || !gGfxOffSmu) return;
-    if (!gGfxOffDev->smuOnline || gGfxOffDev->graphicsPowerQuarantined() ||
-        gGfxOffSmu->sleepPending || gGfxOffSmu->wakeUnverified) {
-        gGfxOffSmu->gfxoff.pending_allow = false;
-        return;
+    GfxOffNotify notify {};
+    {
+        SmuSeq seq;
+        if (!seq.held) return;
+        if (!gGfxOffDev || !gGfxOffSmu) return;
+        if (!gGfxOffDev->smuOnline || gGfxOffDev->graphicsPowerQuarantined() ||
+            gGfxOffSmu->sleepPending || gGfxOffSmu->wakeUnverified) {
+            gGfxOffSmu->gfxoff.pending_allow = false;
+            return;
+        }
+        const rdna4gfxoff::Action act =
+            gGfxOffSmu->gfxoff.on_idle_timer(gGfxOffDev->smuOnline, power_now_ns());
+        if (act == rdna4gfxoff::Action::SendAllow) {
+            (void)gfxoff_send_allow_locked(*gGfxOffDev, *gGfxOffSmu, &notify);
+        }
     }
-    const rdna4gfxoff::Action act =
-        gGfxOffSmu->gfxoff.on_idle_timer(gGfxOffDev->smuOnline, power_now_ns());
-    if (act == rdna4gfxoff::Action::SendAllow) {
-        const kern_return_t kr = smu_send_msg(*gGfxOffDev, PPSMC::AllowGfxOff);
-        gGfxOffSmu->gfxoff.commit(act, kr == kIOReturnSuccess);
-    }
+    gfxoff_flush_notify(notify);
 }
 
 void gfxoff_schedule_idle_timer_locked() {
@@ -340,7 +410,15 @@ kern_return_t gfx_off_boot_init(const DeviceContext &dev, SMUContext &smu,
     SmuSeq seq;
     if (!seq.held) return kIOReturnNoResources;
 
+    // Preserve boot-lifetime slow-AllowGfxOff breaker latch across S3 re-init.
+    const bool     wasLateDisabled = smu.gfxoff.late_disabled;
+    const uint32_t prevLateCount   = smu.gfxoff.late_allow_count;
+    const uint64_t prevMaxUs       = smu.gfxoff.max_allow_us;
+
     smu.gfxoff.configure(bootArgPresent, bootArgValue, /*hysteresis=*/true);
+    smu.gfxoff.late_disabled    = wasLateDisabled;
+    smu.gfxoff.late_allow_count = prevLateCount;
+    smu.gfxoff.max_allow_us     = prevMaxUs;
     smu.sleepPending     = false;
     smu.wakeUnverified   = false;
     smu.shutdownSeen     = false;
@@ -366,47 +444,62 @@ kern_return_t gfx_off_boot_init(const DeviceContext &dev, SMUContext &smu,
 }
 
 kern_return_t gfx_off_ctrl(const DeviceContext &dev, SMUContext &smu, bool allow) {
-    SmuSeq seq;
-    if (!seq.held) return kIOReturnNoResources;
+    GfxOffNotify notify {};
+    kern_return_t ret = kIOReturnInternalError;
+    {
+        SmuSeq seq;
+        if (!seq.held) return kIOReturnNoResources;
 
-    if (!allow) {
-        if (dev.graphicsPowerQuarantined() || smu.sleepPending || smu.wakeUnverified) {
-            return kIOReturnNotReady;
+        if (!allow) {
+            if (dev.graphicsPowerQuarantined() || smu.sleepPending || smu.wakeUnverified) {
+                return kIOReturnNotReady;
+            }
+        }
+
+        const bool wasFaulted = smu.gfxoff.faulted;
+        const rdna4gfxoff::Action act = smu.gfxoff.request(allow, dev.smuOnline);
+        switch (act) {
+        case rdna4gfxoff::Action::None:
+            if (!allow) gfxoff_cancel_idle_timer_locked();
+            ret = kIOReturnSuccess;
+            break;
+
+        case rdna4gfxoff::Action::Underflow:
+            ret = kIOReturnBadArgument;
+            break;
+
+        case rdna4gfxoff::Action::Faulted:
+            if (!wasFaulted && smu.gfxoff.faulted) {
+                gfxoff_stage_notify_locked(smu, &notify);
+            }
+            ret = kIOReturnNotReady;
+            break;
+
+        case rdna4gfxoff::Action::ScheduleAllow:
+            smu.gfxoff.allow_deadline =
+                power_now_ns() + static_cast<uint64_t>(rdna4gfxoff::kGfxOffIdleDelayMs) * 1000000ull;
+            gfxoff_schedule_idle_timer_locked();
+            ret = kIOReturnSuccess;
+            break;
+
+        case rdna4gfxoff::Action::SendDisallow: {
+            gfxoff_cancel_idle_timer_locked();
+            const kern_return_t kr = smu_send_msg(dev, PPSMC::DisallowGfxOff);
+            smu.gfxoff.commit(act, kr == kIOReturnSuccess);
+            if (!wasFaulted && smu.gfxoff.faulted) {
+                gfxoff_stage_notify_locked(smu, &notify);
+            }
+            ret = kr;
+            break;
+        }
+
+        case rdna4gfxoff::Action::SendAllow:
+            ret = gfxoff_send_allow_locked(dev, smu, &notify);
+            break;
         }
     }
-
-    const rdna4gfxoff::Action act = smu.gfxoff.request(allow, dev.smuOnline);
-    switch (act) {
-    case rdna4gfxoff::Action::None:
-        if (!allow) gfxoff_cancel_idle_timer_locked();
-        return kIOReturnSuccess;
-
-    case rdna4gfxoff::Action::Underflow:
-        return kIOReturnBadArgument;
-
-    case rdna4gfxoff::Action::Faulted:
-        return kIOReturnNotReady;
-
-    case rdna4gfxoff::Action::ScheduleAllow:
-        smu.gfxoff.allow_deadline =
-            power_now_ns() + static_cast<uint64_t>(rdna4gfxoff::kGfxOffIdleDelayMs) * 1000000ull;
-        gfxoff_schedule_idle_timer_locked();
-        return kIOReturnSuccess;
-
-    case rdna4gfxoff::Action::SendDisallow: {
-        gfxoff_cancel_idle_timer_locked();
-        const kern_return_t kr = smu_send_msg(dev, PPSMC::DisallowGfxOff);
-        smu.gfxoff.commit(act, kr == kIOReturnSuccess);
-        return kr;
-    }
-
-    case rdna4gfxoff::Action::SendAllow: {
-        const kern_return_t kr = smu_send_msg(dev, PPSMC::AllowGfxOff);
-        smu.gfxoff.commit(act, kr == kIOReturnSuccess);
-        return kr;
-    }
-    }
-    return kIOReturnInternalError;
+    gfxoff_flush_notify(notify);
+    return ret;
 }
 
 kern_return_t gfx_off_teardown(const DeviceContext &dev, SMUContext &smu) {
@@ -534,11 +627,28 @@ void gfx_off_s3_reset(DeviceContext &dev, SMUContext &smu) {
     compute_power_on_resume();
 }
 
+void gfx_off_set_telemetry_cb(GfxOffTelemetryFn fn, void *ctx) {
+    SmuSeq seq;
+    if (!seq.held) return;
+    gGfxOffTelemFn  = fn;
+    gGfxOffTelemCtx = ctx;
+}
+
+bool gfx_off_telemetry_snapshot(const SMUContext &smu, GfxOffTelemetry *out) {
+    if (!out) return false;
+    SmuSeq seq;
+    if (!seq.held) return false;
+    *out = gfxoff_make_telemetry_locked(smu);
+    return true;
+}
+
 SMUContext *gfx_off_active_context() {
     return gGfxOffSmu;
 }
 
-ScopedGfxOffGuard::ScopedGfxOffGuard(const DeviceContext &dev) : dev_(&dev) {
+ScopedGfxOffGuard::ScopedGfxOffGuard(const DeviceContext &dev, bool active)
+    : dev_(active ? &dev : nullptr) {
+    if (!active) return;
     SMUContext *smu = gGfxOffSmu;
     if (!smu || gGfxOffDev != &dev) {
         if (dev.graphicsPowerQuarantined()) {

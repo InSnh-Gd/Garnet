@@ -144,6 +144,63 @@ static void test_unconfirmed_power_transition() {
           "lost Disallow acknowledgement blocks GC even after deactivating GFXOFF");
 }
 
+static void test_slow_allow_circuit_breaker() {
+    using namespace rdna4gfxoff;
+    check(kGfxOffLateThreshUs == 500000ull && kGfxOffLateMax == 3u,
+          "slow AllowGfxOff threshold is 500 ms with 3-strike latch");
+
+    GuardState g;
+    g.configure(true, 1u, /*hysteresis=*/false);
+    check(g.arm_while_awake(), "arm for circuit breaker test");
+
+    // Exact 500 ms boundary is NOT a late strike.
+    (void)g.request(false, true);
+    g.commit(g.request(true, true), true);
+    check(g.note_allow_latency_us(500000ull) == Action::None &&
+          g.late_allow_count == 0u && !g.late_disabled && g.max_allow_us == 500000ull,
+          "500000 us reply is within bound and does not increment late counter");
+
+    // Strike 1 and strike 2 (> 500 ms) increment counter without tripping breaker.
+    check(g.note_allow_latency_us(500001ull) == Action::None &&
+          g.late_allow_count == 1u && !g.late_disabled && g.hw_enabled,
+          "1st slow AllowGfxOff increments late counter without tripping");
+    check(g.note_allow_latency_us(600000ull) == Action::None &&
+          g.late_allow_count == 2u && !g.late_disabled && g.hw_enabled &&
+          std::string(g.disabled_reason()) == "none",
+          "2nd slow AllowGfxOff increments late counter without tripping");
+
+    // Strike 3 trips boot-lifetime circuit breaker and requests DisallowGfxOff.
+    check(g.note_allow_latency_us(750000ull) == Action::SendDisallow &&
+          g.late_allow_count == 3u && g.late_disabled && !g.hw_enabled &&
+          g.max_allow_us == 750000ull &&
+          std::string(g.disabled_reason()) == "late-allow-breaker",
+          "3rd slow AllowGfxOff latches late_disabled and demands DisallowGfxOff");
+
+    // Clean DisallowGfxOff leaves GC awake and permanently disables AllowGfxOff without faulting.
+    g.finish_disable(true);
+    check(g.hw_disallowed && !g.faulted && !g.arm_while_awake(),
+          "breaker disable keeps GC awake and blocks re-arming for this boot");
+    check(g.request(false, true) == Action::None && g.disallow_count == 1u,
+          "subsequent guard acquire succeeds with zero SMU traffic after breaker");
+    check(g.request(true, true) == Action::None && g.disallow_count == 0u && g.hw_disallowed,
+          "subsequent guard release never re-allows GFXOFF after breaker");
+    check(g.on_idle_timer(true, 1000000ull) == Action::None,
+          "idle timer never re-allows GFXOFF after breaker");
+
+    // Failed DisallowGfxOff during breaker disable latches faulted fail-closed.
+    GuardState gFail;
+    gFail.configure(true, 1u, false);
+    gFail.arm_while_awake();
+    (void)gFail.request(false, true);
+    gFail.commit(gFail.request(true, true), true);
+    (void)gFail.note_allow_latency_us(600000ull);
+    (void)gFail.note_allow_latency_us(600000ull);
+    check(gFail.note_allow_latency_us(600000ull) == Action::SendDisallow, "breaker triggers disallow");
+    gFail.finish_disable(false);
+    check(gFail.faulted && gFail.request(false, true) == Action::Faulted,
+          "failed breaker DisallowGfxOff latches fail-closed faulted state");
+}
+
 static void test_production_pins(const std::string &srcRoot) {
     const std::string s1b = slurp(srcRoot + "/src/amd/native_s1b.cpp");
     const std::string vm  = slurp(srcRoot + "/src/amd/garnet_session_vm.cpp");
@@ -165,6 +222,7 @@ int main(int argc, char **argv) {
     test_hysteresis_and_coalescing();
     test_underflow_and_fault_latch();
     test_unconfirmed_power_transition();
+    test_slow_allow_circuit_breaker();
     if (argc >= 2) test_production_pins(argv[1]);
     std::printf("garnet_gfxoff_guard_test: %d/%d checks passed, %d failed\n", gRun - gFail, gRun, gFail);
     return gFail ? 1 : 0;

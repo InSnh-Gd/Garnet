@@ -9,6 +9,7 @@
 #include <IOKit/IOReturn.h>
 
 #include "amdgpu_log.h"
+#include "amdgpu_smu.h"
 
 namespace amdgpu {
 
@@ -67,6 +68,8 @@ kern_return_t gmc_bind_existing(DeviceContext &dev, GMCContext &gmc,
 
 static void clear_hub_faults(const DeviceContext &dev, const HubContext &h) {
     if (!h.inited || !dev.ip.isResolved(h.ip) || h.vm_l2_protection_fault_cntl == 0u) return;
+    ScopedGfxOffGuard gfxGuard(dev, h.ip == IPBlock::GC);
+    if (!gfxGuard.ok()) return;
     const uint32_t reg = SOC15_REG_OFFSET_BIDX(dev, h.ip, h.base_idx, h.vm_l2_protection_fault_cntl);
     const uint32_t v = RREG32(dev, reg);
     WREG32(dev, reg, v | 1u);
@@ -75,6 +78,8 @@ static void clear_hub_faults(const DeviceContext &dev, const HubContext &h) {
 
 static void log_hub_faults(const DeviceContext &dev, const HubContext &h, const char *name) {
     if (!h.inited || !dev.ip.isResolved(h.ip) || h.vm_l2_protection_fault_status == 0u) return;
+    ScopedGfxOffGuard gfxGuard(dev, h.ip == IPBlock::GC);
+    if (!gfxGuard.ok()) return;
     const uint32_t st  = RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, h.ip, h.base_idx, h.vm_l2_protection_fault_status));
     const uint32_t aLo = RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, h.ip, h.base_idx, h.vm_l2_protection_fault_addr_lo));
     const uint32_t aHi = RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, h.ip, h.base_idx, h.vm_l2_protection_fault_addr_hi));
