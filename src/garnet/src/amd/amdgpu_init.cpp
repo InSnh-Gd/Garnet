@@ -16,6 +16,7 @@
 #include "amdgpu_log.h"
 #include "amdgpu_ucode_extract.h"
 #include "amdgpu_ucode_psp.h"
+#include "cp_pm4_gfx12.h"
 #include "garnet_power_policy_pure.h"
 #include "nbif_v6_3_1.h"
 
@@ -26,9 +27,14 @@ void rdna4_sdmadcc_default(void);
 namespace amdgpu {
 
 bool n1c_rings_busy();
+bool n1c_kcq_busy();
 
 static bool idle_dpm_hw_busy(void *) {
     return n1c_rings_busy();
+}
+
+static bool idle_dpm_kcq_busy(void *) {
+    return n1c_kcq_busy();
 }
 
 const char *stage_name(BringupStage s) {
@@ -476,11 +482,17 @@ kern_return_t bringup_to(BringupContext &ctx, BringupStage target) {
         if (!dev.graphicsPowerQuarantined()) {
             if (plan.forceLowClamp) {
                 (void)smu_set_power_state(dev, SMUPowerState::Low);
-                smu_idle_dpm_start(dev, ctx.smu, /*dpmEnabled=*/false, /*idleClamp=*/true,
-                                   &idle_dpm_hw_busy, nullptr, &idle_dpm_hw_busy, nullptr);
+                if (ladderOk) {
+                    smu_idle_dpm_start(dev, ctx.smu, /*dpmEnabled=*/false, /*idleClamp=*/true,
+                                       &idle_dpm_hw_busy, nullptr, &idle_dpm_kcq_busy, nullptr);
+                }
             } else if (plan.startIdleDpm) {
                 smu_idle_dpm_start(dev, ctx.smu, /*dpmEnabled=*/true, /*idleClamp=*/false,
-                                   &idle_dpm_hw_busy, nullptr, &idle_dpm_hw_busy, nullptr);
+                                   &idle_dpm_hw_busy, nullptr, &idle_dpm_kcq_busy, nullptr);
+            } else {
+                // Always run compute_power_init() even when idle DPM governor is disabled.
+                smu_idle_dpm_start(dev, ctx.smu, /*dpmEnabled=*/false, /*idleClamp=*/false,
+                                   &idle_dpm_hw_busy, nullptr, &idle_dpm_kcq_busy, nullptr);
             }
         }
     }
@@ -641,6 +653,8 @@ kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload) {
     ctx.psp.ringCreated          = false;
     ctx.psp.fenceCounter         = 0u;
     ctx.rlc.bootload_complete    = false;
+    ctx.rlc.csb_populated        = false;
+    ctx.rlc.csib_programmed      = false;
     ctx.rlc.srm_enabled          = false;
     ctx.mes.sched_ucode_loaded   = false;
     ctx.mes.kiq_ucode_loaded     = false;
@@ -666,11 +680,21 @@ static void reset_ring_pointers_for_resume(BringupContext &ctx) {
     }
     ctx.cp.wptr       = 0ull;
     ctx.cp.kgq_mapped = false;
+    if (ctx.cp.ring_cpu && ctx.cp.ring_size_dwords > 0u) {
+        auto *rp = static_cast<uint32_t *>(ctx.cp.ring_cpu);
+        for (uint32_t i = 0u; i < ctx.cp.ring_size_dwords; ++i) rp[i] = cp_p3_nop1();
+        sysmem_wmb();
+    }
     if (ctx.cp.wb_cpu)   memset(ctx.cp.wb_cpu, 0, kCPWBPageBytes);
     if (ctx.cp.rptr_cpu) *ctx.cp.rptr_cpu = 0u;
 
     ctx.kcq.wptr   = 0ull;
     ctx.kcq.mapped = false;
+    if (ctx.kcq.ring_cpu && ctx.kcq.ring_size_dwords > 0u) {
+        auto *rp = static_cast<uint32_t *>(ctx.kcq.ring_cpu);
+        for (uint32_t i = 0u; i < ctx.kcq.ring_size_dwords; ++i) rp[i] = cp_p3_nop1();
+        sysmem_wmb();
+    }
     if (ctx.kcq.wb_cpu)   memset(ctx.kcq.wb_cpu, 0, kCPWBPageBytes);
     if (ctx.kcq.rptr_cpu) *ctx.kcq.rptr_cpu = 0u;
 
@@ -679,6 +703,8 @@ static void reset_ring_pointers_for_resume(BringupContext &ctx) {
         ctx.mes.pipe[p].enabled = false;
         if (ctx.mes.pipe[p].wb_cpu) memset(ctx.mes.pipe[p].wb_cpu, 0, kASPageSize);
     }
+    ctx.rlc.csb_populated   = false;
+    ctx.rlc.csib_programmed = false;
     ctx.psp.fenceCounter    = 0u;
     ctx.psp.ringCreated     = false;
     ctx.psp.ringUnconfirmed = false;
@@ -719,13 +745,36 @@ kern_return_t bringup_hw_resume(BringupContext &ctx, BringupStage target, bool s
 
     // 3. Reload PSP SOS/TMR/IP firmware when SOS did not survive sleep/BACO.
     if (!skipPspStages && static_cast<uint32_t>(target) >= static_cast<uint32_t>(BringupStage::PSPFwLoad)) {
-        kern_return_t r = psp_load_sos(dev, ctx.psp);
+        if (ctx.psp.sos.start_addr == nullptr) {
+            const FwBlob *sos = fw_get(FwId::PSP_SOS);
+            if (!sos || !sos->data || sos->size == 0u) {
+                INIT_LOG("hw_resume: embedded SOS container missing");
+                return kIOReturnNotFound;
+            }
+            const kern_return_t pr = psp_parse_sos_microcode(ctx.psp, sos->data, sos->size);
+            if (pr != kIOReturnSuccess) {
+                INIT_LOG("hw_resume: SOS container parse failed (%#x)", pr);
+                return pr;
+            }
+        }
+        kern_return_t r = psp_is_sos_alive(dev)
+            ? psp_adopt_sos_alive(dev, ctx.psp)
+            : psp_load_sos_package(dev, ctx.psp);
         if (r != kIOReturnSuccess) return r;
         r = psp_ring_create(dev, ctx.psp);
         if (r != kIOReturnSuccess) return r;
         (void)psp_query_fw_reservation(dev, ctx.psp);
         r = psp_setup_tmr(dev, ctx.psp);
         if (r != kIOReturnSuccess) return r;
+        r = psp_rl_load(dev, ctx.psp);
+        if (r != kIOReturnSuccess) {
+            INIT_LOG("hw_resume: psp_rl_load failed (%#x)", r);
+            return r;
+        }
+        const kern_return_t ar = psp_asd_initialize(dev, ctx.psp);
+        if (ar != kIOReturnSuccess) {
+            INIT_LOG("hw_resume: psp_asd_initialize %#x (non-fatal)", ar);
+        }
         r = fw_loader_prepare(dev, ctx.psp, ctx.fw);
         if (r != kIOReturnSuccess) return r;
         const FirmwareLoader loader = fw_loader_make(ctx.fw);
@@ -773,6 +822,7 @@ kern_return_t bringup_hw_resume(BringupContext &ctx, BringupStage target, bool s
         if (gr != kIOReturnSuccess) return gr;
         const kern_return_t r = sdma_init_full(dev, ctx.psp, ctx.gmc, ctx.sdma);
         if (r != kIOReturnSuccess) return r;
+        rdna4_sdmadcc_default();
     }
     if (static_cast<uint32_t>(target) >= static_cast<uint32_t>(BringupStage::PM4Test)) {
         if (!ctx.cpLegacyRb && !ctx.mesFailed) {
@@ -810,10 +860,14 @@ kern_return_t bringup_hw_resume(BringupContext &ctx, BringupStage target, bool s
             if (plan.forceLowClamp) {
                 (void)smu_set_power_state(dev, SMUPowerState::Low);
                 smu_idle_dpm_start(dev, ctx.smu, /*dpmEnabled=*/false, /*idleClamp=*/true,
-                                   &idle_dpm_hw_busy, nullptr, &idle_dpm_hw_busy, nullptr);
+                                   &idle_dpm_hw_busy, nullptr, &idle_dpm_kcq_busy, nullptr);
             } else if (plan.startIdleDpm) {
                 smu_idle_dpm_start(dev, ctx.smu, /*dpmEnabled=*/true, /*idleClamp=*/false,
-                                   &idle_dpm_hw_busy, nullptr, &idle_dpm_hw_busy, nullptr);
+                                   &idle_dpm_hw_busy, nullptr, &idle_dpm_kcq_busy, nullptr);
+            } else {
+                // Always run compute_power_init() even when idle DPM governor is disabled.
+                smu_idle_dpm_start(dev, ctx.smu, /*dpmEnabled=*/false, /*idleClamp=*/false,
+                                   &idle_dpm_hw_busy, nullptr, &idle_dpm_kcq_busy, nullptr);
             }
         }
     }

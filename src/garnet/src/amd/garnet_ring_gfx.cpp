@@ -7,6 +7,7 @@
 // accounting.
 
 #include "garnet_submit_internal.hpp"
+#include "garnet_vcn_control_pure.h"
 #include "garnet_vcn_ring.h"
 
 namespace amdgpu {
@@ -210,10 +211,17 @@ void n1c_irq_relax(bool irqOn, uint64_t elapsedNs, uint64_t remainingNs, uint64_
 
 bool n1c_rings_busy() {
     if (!gCtx) return false;
-    const bool gfxBusy = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE) > gfx_seq_read();
-    const bool kcqBusy = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE) > kcq_seq_read();
-    const bool vcnBusy = gCtx->vcn.userEmitted != gCtx->vcn.userRetired;
-    return gfxBusy || kcqBusy || vcnBusy;
+    const bool gfxBusy  = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE) > gfx_seq_read();
+    const bool kcqBusy  = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE) > kcq_seq_read();
+    const bool vcnBusy  = gCtx->vcn.userEmitted != gCtx->vcn.userRetired;
+    const bool sdmaBusy = gSdmaUserRings.globalEmittedSeq() > gSdmaUserRings.globalRetiredSeq();
+    const bool umqBusy  = gMesUmq.activeCount() > 0u;
+    return gfxBusy || kcqBusy || vcnBusy || sdmaBusy || umqBusy;
+}
+
+bool n1c_kcq_busy() {
+    if (!gCtx) return false;
+    return __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE) > kcq_seq_read();
 }
 
 // ---- Low-level GFX ring write & submit -------------------------------------
@@ -222,6 +230,7 @@ IOReturn ring_put_locked(const uint32_t *dw, uint32_t n) {
     ScopedGfxOffGuard gfxGuard(*gCtx->dev);
     if (!gfxGuard.ok()) return gfxGuard.status();
     auto &cp = gCtx->cp;
+    sysmem_rmb();
     const uint32_t rptr = cp.rptr_cpu ? *cp.rptr_cpu : 0u;
     const uint32_t freeDw = ring_free64(rptr, cp.wptr, cp.ring_ptr_mask);
     if (!ring_has_space(freeDw, n)) return kIOReturnBusy;
@@ -235,7 +244,11 @@ IOReturn ring_put_locked(const uint32_t *dw, uint32_t n) {
     } else {
         (void)cp_ring_write(cp, dw, n);
     }
-    return cp_kick_doorbell(*gCtx->dev, cp);
+    const IOReturn kr = cp_kick_doorbell(*gCtx->dev, cp);
+    if (kr == kIOReturnSuccess) {
+        __atomic_fetch_add(&gWc, n, __ATOMIC_RELEASE);
+    }
+    return kr;
 }
 
 IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint32_t *ibBytes,
@@ -253,70 +266,78 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
     if ((seqAddr & 7ull) != 0ull) return kIOReturnBadArgument;
     if (hasFence && (fenceAddr & 7ull) != 0ull) return kIOReturnBadArgument;
 
-    ScopedLock rl(gRingLock);
-    if (__atomic_load_n(&s->faulted, __ATOMIC_ACQUIRE) || __atomic_load_n(&s->poisoned, __ATOMIC_ACQUIRE)) {
-        return kIOReturnAborted;
-    }
-    const uint64_t retired = gfx_seq_read();
-    const uint64_t nowNs = n1c_now_ns();
-    const uint64_t nextSeq = __atomic_load_n(&gGfxEmitted, __ATOMIC_RELAXED) + 1ull;
+    uint64_t nextSeq = 0ull;
+    {
+        ScopedLock rl(gRingLock);
+        if (__atomic_load_n(&s->faulted, __ATOMIC_ACQUIRE) || __atomic_load_n(&s->poisoned, __ATOMIC_ACQUIRE)) {
+            return kIOReturnAborted;
+        }
+        const uint64_t retired = gfx_seq_read();
+        const uint64_t nowNs = n1c_now_ns();
+        nextSeq = __atomic_load_n(&gGfxEmitted, __ATOMIC_RELAXED) + 1ull;
 
-    uint32_t k = 0u;
-    // 1. CONTEXT_CONTROL
-    pkt[k++] = cp_p3(kP3_CONTEXT_CONTROL, 1u);
-    pkt[k++] = 0x80000000u;
-    pkt[k++] = 0u;
+        uint32_t k = 0u;
+        // 1. CONTEXT_CONTROL
+        pkt[k++] = cp_p3(kP3_CONTEXT_CONTROL, 1u);
+        pkt[k++] = 0x80000000u;
+        pkt[k++] = 0u;
 
-    // 2. Bounded-DAG GPU WAIT_REG_MEM64 (only for already-submitted in-flight GPU signals!)
-    for (uint32_t i = 0u; i < nWaits; ++i) {
-        if (k + GARNET_PM4_WAIT_REG_MEM64_DW > 448u) return kIOReturnBadArgument;
-        const uint32_t wn = garnet_pm4_wait_reg_mem64(pkt + k, waits[i].wb_gpu_addr, waits[i].value);
-        if (wn == 0u) return kIOReturnBadArgument;
-        k += wn;
-    }
+        // 2. Bounded-DAG GPU WAIT_REG_MEM64 (only for already-submitted in-flight GPU signals!)
+        for (uint32_t i = 0u; i < nWaits; ++i) {
+            if (k + GARNET_PM4_WAIT_REG_MEM64_DW > 448u) return kIOReturnBadArgument;
+            const uint32_t wn = garnet_pm4_wait_reg_mem64(pkt + k, waits[i].wb_gpu_addr, waits[i].value);
+            if (wn == 0u) return kIOReturnBadArgument;
+            k += wn;
+        }
 
-    // 3. INDIRECT_BUFFER per IB
-    for (uint32_t i = 0u; i < nIbs; ++i) {
-        if (k + 4u > 448u) return kIOReturnBadArgument;
-        pkt[k++] = cp_p3(kP3_INDIRECT_BUFFER, 2u);
-        pkt[k++] = static_cast<uint32_t>(ibVa[i] & 0xFFFFFFFFull);
-        pkt[k++] = static_cast<uint32_t>(ibVa[i] >> 32);
-        pkt[k++] = (ibBytes[i] >> 2) | (vmid << 24);
-    }
+        // 3. INDIRECT_BUFFER per IB
+        for (uint32_t i = 0u; i < nIbs; ++i) {
+            if (k + 4u > 448u) return kIOReturnBadArgument;
+            pkt[k++] = cp_p3(kP3_INDIRECT_BUFFER, 2u);
+            pkt[k++] = static_cast<uint32_t>(ibVa[i] & 0xFFFFFFFFull);
+            pkt[k++] = static_cast<uint32_t>(ibVa[i] >> 32);
+            pkt[k++] = (ibBytes[i] >> 2) | (vmid << 24);
+        }
 
-    // 4. Optional user fence
-    if (hasFence) {
+        // 4. Optional user fence
+        if (hasFence) {
+            if (k + GARNET_PM4_RELEASE_MEM64_DW > 448u) return kIOReturnBadArgument;
+            k += garnet_pm4_release_mem64(pkt + k, fenceAddr, nextSeq, false);
+        }
+
+        // 5. GPU timeline RELEASE_MEM writes (before trailing kernel seqno + EOP IRQ)
+        for (uint32_t i = 0u; i < nSigs; ++i) {
+            if (k + GARNET_PM4_RELEASE_MEM64_DW > 448u) return kIOReturnBadArgument;
+            const uint32_t sn = garnet_pm4_release_mem64(pkt + k, sigs[i].wb_gpu_addr, sigs[i].value, false);
+            if (sn == 0u) return kIOReturnBadArgument;
+            k += sn;
+        }
+
+        // 6. Kernel seqno RELEASE_MEM (ring_put_locked enables EOP IRQ when irq_wait is active)
         if (k + GARNET_PM4_RELEASE_MEM64_DW > 448u) return kIOReturnBadArgument;
-        k += garnet_pm4_release_mem64(pkt + k, fenceAddr, nextSeq, false);
+        k += garnet_pm4_release_mem64(pkt + k, seqAddr, nextSeq, false);
+
+        const IOReturn prc = ring_put_locked(pkt, k);
+        if (prc != kIOReturnSuccess) return prc;
+
+        __atomic_store_n(&gGfxEmitted, nextSeq, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&gGfxSubmitCount, 1ull, __ATOMIC_RELAXED);
+        rdna4native::g2::owner_note(gOwners, nextSeq, static_cast<uint8_t>(s->slot), s->id,
+                                    0ull, static_cast<uint8_t>(vmid), nowNs);
+        ring_note_submit_stamp(nextSeq, s->slot, nowNs);
+        {
+            ScopedLock hl(gHangLock);
+            hang_kick(gHang, retired, nextSeq - 1ull, nowNs);
+        }
     }
 
-    // 5. GPU timeline RELEASE_MEM writes (before trailing kernel seqno + EOP IRQ)
-    for (uint32_t i = 0u; i < nSigs; ++i) {
-        if (k + GARNET_PM4_RELEASE_MEM64_DW > 448u) return kIOReturnBadArgument;
-        const uint32_t sn = garnet_pm4_release_mem64(pkt + k, sigs[i].wb_gpu_addr, sigs[i].value, false);
-        if (sn == 0u) return kIOReturnBadArgument;
-        k += sn;
-    }
-
-    // 6. Kernel seqno RELEASE_MEM (ring_put_locked enables EOP IRQ when irq_wait is active)
-    if (k + GARNET_PM4_RELEASE_MEM64_DW > 448u) return kIOReturnBadArgument;
-    k += garnet_pm4_release_mem64(pkt + k, seqAddr, nextSeq, false);
-
-    const IOReturn prc = ring_put_locked(pkt, k);
-    if (prc != kIOReturnSuccess) return prc;
-
-    __atomic_store_n(&gGfxEmitted, nextSeq, __ATOMIC_RELEASE);
-    __atomic_fetch_add(&gGfxSubmitCount, 1ull, __ATOMIC_RELAXED);
-    rdna4native::g2::owner_note(gOwners, nextSeq, static_cast<uint8_t>(s->slot), s->id,
-                                0ull, static_cast<uint8_t>(vmid), nowNs);
-    ring_note_submit_stamp(nextSeq, s->slot, nowNs);
+    // Acquire gVmidLock ONLY after releasing gRingLock (canonical order: gVmidLock -> gRingLock).
+    // The VMID stays pinned via beginSubmit() until caller invokes vmid_end_submit().
     if (!s->ws) {
         ScopedLock vl(gVmidLock);
-        gVmidPool.noteSubmit(vmid, rdna4vmid::kDomainGfx, nextSeq);
-    }
-    {
-        ScopedLock hl(gHangLock);
-        hang_kick(gHang, retired, nextSeq - 1ull, nowNs);
+        if (gVmidPool.ownerOf(vmid) == reinterpret_cast<uintptr_t>(s)) {
+            gVmidPool.noteSubmit(vmid, rdna4vmid::kDomainGfx, nextSeq);
+        }
     }
 
     uint64_t nowAbs = 0ull;
@@ -339,27 +360,30 @@ IOReturn ring_submit_kernel(uint32_t vmid, uint64_t ibVa, uint32_t ibBytes, uint
     uint32_t pkt[64];
     const uint64_t seqAddr = gCtx->cp.wb_bus + kWbOffsetNativeSeq;
 
-    ScopedLock rl(gRingLock);
-    const uint64_t retired = gfx_seq_read();
-    const uint64_t nowNs = n1c_now_ns();
-    const uint64_t nextSeq = __atomic_load_n(&gGfxEmitted, __ATOMIC_RELAXED) + 1ull;
+    uint64_t nextSeq = 0ull;
+    {
+        ScopedLock rl(gRingLock);
+        const uint64_t retired = gfx_seq_read();
+        const uint64_t nowNs = n1c_now_ns();
+        nextSeq = __atomic_load_n(&gGfxEmitted, __ATOMIC_RELAXED) + 1ull;
 
-    const uint32_t n = build_submit(pkt, 64u, &ibVa, &ibBytes, 1u, vmid,
-                                    false, 0ull, seqAddr, nextSeq);
-    if (n == 0u) return kIOReturnBadArgument;
+        const uint32_t n = build_submit(pkt, 64u, &ibVa, &ibBytes, 1u, vmid,
+                                        false, 0ull, seqAddr, nextSeq);
+        if (n == 0u) return kIOReturnBadArgument;
 
-    const IOReturn prc = ring_put_locked(pkt, n);
-    if (prc != kIOReturnSuccess) return prc;
+        const IOReturn prc = ring_put_locked(pkt, n);
+        if (prc != kIOReturnSuccess) return prc;
 
-    __atomic_store_n(&gGfxEmitted, nextSeq, __ATOMIC_RELEASE);
-    __atomic_fetch_add(&gGfxSubmitCount, 1ull, __ATOMIC_RELAXED);
+        __atomic_store_n(&gGfxEmitted, nextSeq, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&gGfxSubmitCount, 1ull, __ATOMIC_RELAXED);
+        {
+            ScopedLock hl(gHangLock);
+            hang_kick(gHang, retired, nextSeq - 1ull, nowNs);
+        }
+    }
     {
         ScopedLock vl(gVmidLock);
         gVmidPool.noteSubmit(vmid, rdna4vmid::kDomainGfx, nextSeq);
-    }
-    {
-        ScopedLock hl(gHangLock);
-        hang_kick(gHang, retired, nextSeq - 1ull, nowNs);
     }
     *outSeq = nextSeq;
     return kIOReturnSuccess;
@@ -399,6 +423,16 @@ IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired,
 
 IOReturn own_wait(Session *s, uint64_t timeoutNs) {
     if (!s) return kIOReturnBadArgument;
+    // Drain in-flight VCN 5.0 video work before allowing bo_free / gem_va / close.
+    const uint64_t ownVcn = __atomic_load_n(&s->emittedVcn, __ATOMIC_ACQUIRE);
+    if (ownVcn != 0ull && gCtx != nullptr) {
+        uint64_t video[3] {};
+        const kern_return_t vkr = vcn5::wait_user(*gCtx, ownVcn, s->vcnFaultSeq, timeoutNs, video);
+        const bool abortedButDrained = (vkr == kIOReturnAborted) && (seq_raw(video[1]) >= ownVcn);
+        if (!abortedButDrained && (vkr != kIOReturnSuccess || video[0] != 0ull)) {
+            return (vkr != kIOReturnSuccess) ? vkr : kIOReturnTimeout;
+        }
+    }
     if (s->lastGfxSeq > gfx_seq_read()) {
         uint64_t r = 0ull;
         const IOReturn rc = wait_gfx_seq(s->lastGfxSeq, timeoutNs, &r);
@@ -420,6 +454,228 @@ IOReturn own_wait(Session *s, uint64_t timeoutNs) {
     }
     return kIOReturnSuccess;
 }
+
+namespace {
+
+const VaEnt *video_mapping(const Session &session, uint64_t va, uint32_t bytes, uint32_t flags) {
+    if (!session.maps || !session.vaOrder || !session.boUsed || !session.bo) return nullptr;
+    const uint64_t start = va_strip(va);
+    const int slot = va_idx_find_covering(session.maps, session.vaOrder, session.vaCount, start);
+    if (slot < 0) return nullptr;
+    const VaEnt &map = session.maps[slot];
+    if (map.handle == 0u || map.handle >= RDNA4N_MAX_BOS || !session.boUsed[map.handle] ||
+        (map.flags & flags) != flags) {
+        return nullptr;
+    }
+    const uint64_t offset = start - map.start;
+    return (offset <= map.size && bytes <= map.size - offset) ? &map : nullptr;
+}
+
+bool video_write_mapped(void *context, uint64_t address, uint32_t bytes) {
+    const auto &session = *static_cast<const Session *>(context);
+    const auto *map = video_mapping(session, address, bytes, RDNA4N_VM_PAGE_WRITEABLE);
+    return map && !session.bo[map->handle].hro;
+}
+
+bool video_read(const Session &session, uint64_t va, uint32_t bytes, uint32_t *copy, uint32_t flags) {
+    const auto *map = video_mapping(session, va, bytes, flags);
+    if (!map) return false;
+    const auto &bo = session.bo[map->handle];
+    const uint64_t offset = map->off + (va_strip(va) - map->start);
+    if (offset > bo.size || bytes > bo.size - offset || (bytes & 3u) != 0u) return false;
+    if (!gCtx || !gCtx->dev) return false;
+    auto &dev = *gCtx->dev;
+    if (bo.kind == kBoVis) {
+        if (bo.mc < gCtx->gmc.vram_start) return false;
+        const uint64_t vram = (bo.mc - gCtx->gmc.vram_start) + offset;
+        if (!bar0_range_ok(dev, vram, bytes)) return false;
+        for (uint32_t word = 0u; word < bytes / 4u; ++word) {
+            copy[word] = RBAR0_32(dev, vram + static_cast<uint64_t>(word) * 4ull);
+        }
+        return true;
+    }
+    if (bo.kind == kBoGtt || bo.kind == kBoHost) {
+        IOMemoryDescriptor *descriptor = (bo.kind == kBoGtt)
+                                             ? static_cast<IOMemoryDescriptor *>(bo.gmd)
+                                             : bo.hmd;
+        return descriptor != nullptr && descriptor->readBytes(offset, copy, bytes) == bytes;
+    }
+    return false;
+}
+
+IOReturn submit_video(Session &session, const void *input, uint32_t ibCount, uint64_t *sequence) {
+    if (!gCtx || !gCtx->dev || ibCount == 0u || ibCount > RDNA4N_MAX_IBS) return kIOReturnBadArgument;
+    // Wait for prior session VCN job before reusing the session's sealed RO IB staging pages.
+    const uint64_t prevVcn = __atomic_load_n(&session.emittedVcn, __ATOMIC_ACQUIRE);
+    if (prevVcn != 0ull) {
+        uint64_t status[3] {};
+        const kern_return_t waited = vcn5::wait_user(*gCtx, prevVcn, session.vcnFaultSeq, kWaitCapNs, status);
+        if (waited != kIOReturnSuccess) return waited;
+        if (status[0] != 0ull) return kIOReturnBusy;
+    }
+
+    vcn5::IbRange ranges[RDNA4N_MAX_IBS] {};
+    for (uint32_t index = 0u; index < ibCount; ++index) {
+        cs_ib(input, index, &ranges[index].address, &ranges[index].bytes);
+    }
+
+    constexpr uint64_t ibVa         = 0x2000ull;
+    constexpr size_t   arenaBytes   = static_cast<size_t>(kVideoIbPages) * kPage;
+    constexpr size_t   arenaWords   = arenaBytes / sizeof(uint32_t);
+    constexpr uint64_t vp9ProbVa    = ibVa + arenaBytes;
+    constexpr size_t   scratchBytes = static_cast<size_t>(kVideoArenaPages) * kPage;
+    static_assert(vp9ProbVa + static_cast<uint64_t>(kVideoProbPages) * kPage <= kVaFirst,
+                  "VCN sealed arena must sit below user VA floor");
+    static_assert(vcn5::kVp9TableBytes <= static_cast<size_t>(kVideoProbPages) * kPage,
+                  "VP9 probability staging fits in kVideoProbPages");
+
+    if (!session.videoIbScratch) {
+        session.videoIbScratch = static_cast<uint32_t *>(IOMalloc(scratchBytes));
+        if (!session.videoIbScratch) return kIOReturnNoMemory;
+        memset(session.videoIbScratch, 0, scratchBytes);
+        session.videoIbPrevUsedWords = 0u;
+        session.videoIbPrevTailWord  = static_cast<uint32_t>(arenaWords);
+        session.videoProbDirty       = false;
+    } else {
+        if (session.videoIbPrevUsedWords != 0u) {
+            memset(session.videoIbScratch, 0, static_cast<size_t>(session.videoIbPrevUsedWords) * sizeof(uint32_t));
+        }
+        if (session.videoIbPrevTailWord < arenaWords) {
+            memset(session.videoIbScratch + session.videoIbPrevTailWord, 0,
+                   (arenaWords - session.videoIbPrevTailWord) * sizeof(uint32_t));
+        }
+        if (session.videoProbDirty) {
+            memset(session.videoIbScratch + arenaWords, 0, vcn5::kVp9TableBytes);
+            session.videoProbDirty = false;
+        }
+        session.videoIbPrevUsedWords = 0u;
+        session.videoIbPrevTailWord  = static_cast<uint32_t>(arenaWords);
+    }
+
+    uint32_t *copy = session.videoIbScratch;
+    uint32_t *vp9ProbWords = copy + arenaWords;
+    const vcn5::IbMappings mappings {
+        [](void *context, uint64_t va, uint32_t bytes, uint32_t *dest) {
+            return video_read(*static_cast<const Session *>(context), va, bytes, dest, kIbNeedFlags);
+        },
+        [](void *context, uint64_t va, uint32_t bytes, uint32_t *dest) {
+            return video_read(*static_cast<const Session *>(context), va, bytes, dest, RDNA4N_VM_PAGE_READABLE);
+        },
+        video_write_mapped,
+        [](void *context, uint64_t va, uint32_t bytes) {
+            const auto &owner = *static_cast<const Session *>(context);
+            const auto *map = video_mapping(owner, va, bytes, RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE);
+            return map && !owner.bo[map->handle].hro;
+        },
+        &session,
+        [](void *context, uint64_t va, uint32_t bytes) {
+            const auto &owner = *static_cast<const Session *>(context);
+            return video_mapping(owner, va, bytes, RDNA4N_VM_PAGE_READABLE) != nullptr;
+        },
+    };
+
+    vcn5::BatchUsage usage {};
+    size_t tailWord = arenaWords;
+    vcn5::Vp9ProbStaging vp9Prob { vp9ProbWords, vp9ProbVa, false };
+    const size_t words = vcn5::stage_video_ibs(
+        ranges, ibCount, copy, arenaWords, ibVa,
+        vcn5::kValidatedUserEngines, mappings, usage, &tailWord, &vp9Prob);
+    if (words == 0u) {
+        memset(copy, 0, scratchBytes);
+        return kIOReturnBadArgument;
+    }
+    session.videoIbPrevUsedWords = static_cast<uint32_t>(words);
+    session.videoIbPrevTailWord  = static_cast<uint32_t>(tailWord);
+    session.videoProbDirty       = vp9Prob.used;
+
+    if (session.videoIbPa[0] == 0ull) {
+        const IOReturn idleRc = own_wait(&session, kWaitCapNs);
+        if (idleRc != kIOReturnSuccess) return idleRc;
+
+        uint32_t mapped = kNoMemory;
+        bool needRollbackQuarantine = false;
+        {
+            ScopedLock vp(gVramPoolLock);
+            PtMem memory { &session };
+            const PtSnap snap = memory.snapshot();
+            for (uint32_t i = 0u; i < kVideoIbPages; ++i) {
+                session.videoIbPa[i] = memory.alloc_page();
+                if (session.videoIbPa[i] == 0ull) break;
+            }
+            if (session.videoIbPa[kVideoIbPages - 1u] != 0ull) {
+                session.videoProbPa = memory.alloc_page();
+            }
+            if (session.videoProbPa != 0ull) {
+                mapped = pt_map_pages(session.rootPa, ibVa, kVideoIbPages, session.videoIbPa,
+                                      kPteFlagsRwx & ~kPteWrite, memory);
+                if (mapped == kOk) {
+                    mapped = pt_map_pages(session.rootPa, vp9ProbVa, kVideoProbPages, &session.videoProbPa,
+                                          kPteFlagsRwx, memory);
+                }
+            }
+            if (mapped != kOk) {
+                memory.rollback(snap, session.rootPa, ibVa, kVideoArenaPages);
+                needRollbackQuarantine = true;
+                for (uint32_t i = 0u; i < kVideoIbPages; ++i) session.videoIbPa[i] = 0ull;
+                session.videoProbPa = 0ull;
+            }
+            storeFence();
+        }
+        (void)gmc_hdp_flush(*gCtx->dev);
+        if (mapped == kOk) {
+            const IOReturn flRc = session_flush_if_bound(&session);
+            if (flRc != kIOReturnSuccess) {
+                ScopedLock vp(gVramPoolLock);
+                PtMem memory { &session };
+                pt_unmap(session.rootPa, ibVa, kVideoArenaPages, memory);
+                for (uint32_t i = 0u; i < kVideoIbPages; ++i) session.videoIbPa[i] = 0ull;
+                session.videoProbPa = 0ull;
+                return flRc;
+            }
+        } else {
+            if (needRollbackQuarantine) {
+                (void)session_flush_if_bound(&session);
+            }
+            return static_cast<IOReturn>(mapped);
+        }
+    }
+
+    const uint32_t lowBytes  = static_cast<uint32_t>(words * sizeof(*copy));
+    const uint32_t highStart = static_cast<uint32_t>(tailWord * sizeof(*copy));
+    const auto *copyBytes = reinterpret_cast<const uint8_t *>(copy);
+    for (uint32_t page = 0u; page < kVideoIbPages; ++page) {
+        const auto spans = garnet_vcn_arena_page_spans(
+            page, static_cast<uint32_t>(kPage), lowBytes, highStart, static_cast<uint32_t>(arenaBytes));
+        for (uint32_t si = 0u; si < spans.count; ++si) {
+            const uint64_t dstOff = (session.videoIbPa[page] - gCtx->gmc.vram_base_offset) + spans.off[si];
+            if (!bar0_range_ok(*gCtx->dev, dstOff, spans.len[si])) return kIOReturnNoSpace;
+            bar0_memcpy_to_vram(*gCtx->dev, dstOff,
+                                copyBytes + static_cast<size_t>(page) * kPage + spans.off[si],
+                                spans.len[si]);
+        }
+    }
+    if (vp9Prob.used) {
+        const uint64_t probOff = session.videoProbPa - gCtx->gmc.vram_base_offset;
+        if (!bar0_range_ok(*gCtx->dev, probOff, vcn5::kVp9TableBytes)) return kIOReturnNoSpace;
+        bar0_memcpy_to_vram(*gCtx->dev, probOff, vp9ProbWords, vcn5::kVp9TableBytes);
+    }
+    storeFence();
+    (void)gmc_hdp_flush(*gCtx->dev);
+
+    vcn5::UserIb uib { ibVa, static_cast<uint32_t>(words) };
+    uint64_t vcnSeq = 0ull;
+    const kern_return_t vkr = vcn5::submit_user(
+        *gCtx, reinterpret_cast<uintptr_t>(&session), session.appKey, session.rootPa, session.tlbSeq,
+        uib, usage, session.vcnInstMask, vcnSeq, session.vcnFaultSeq, session.slot, session.id, nullptr);
+    if (vkr == kIOReturnSuccess) {
+        __atomic_store_n(&session.emittedVcn, vcnSeq, __ATOMIC_RELEASE);
+        session.lastVcnSeq = seq_with_vcn(vcnSeq);
+        *sequence = session.lastVcnSeq;
+    }
+    return vkr;
+}
+
+} // namespace
 
 // ---- User-fence address resolution -----------------------------------------
 static IOReturn resolve_fence_locked(Session *s, uint32_t handle, uint32_t offset, uint64_t *outAddr) {
@@ -506,51 +762,17 @@ IOReturn n1c_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes, uint
     }
 
     if (v.ipType == RDNA4N_HW_IP_VCN_UNIFIED) {
-        if (v.nIbs != 1u || (v.flags & RDNA4N_CS_HAS_FENCE) != 0u) {
+        if (s->ws) {
             IOLockUnlock(s->lock);
-            return kIOReturnBadArgument;
+            return kIOReturnNotPrivileged;
         }
-        const volatile uint32_t *hostIbWords = nullptr;
-        const uint64_t ibStripped = va_strip(ibVa[0]);
-        const int vaIdx = (s->maps && s->vaOrder)
-                              ? va_idx_find_covering(s->maps, s->vaOrder, s->vaCount, ibStripped)
-                              : -1;
-        if (vaIdx >= 0) {
-            const VaEnt &ve = s->maps[vaIdx];
-            if (ibStripped >= ve.start && ibBytes[0] <= ve.size &&
-                (ibStripped - ve.start) <= ve.size - ibBytes[0]) {
-                const uint32_t h = ve.handle;
-                const uint64_t offInBo = ve.off + (ibStripped - ve.start);
-                if (h > 0u && h < RDNA4N_MAX_BOS && s->boUsed[h] &&
-                    range_in_bo(offInBo, ibBytes[0], s->bo[h].size) && (offInBo & 3ull) == 0ull) {
-                    const Bo &bo = s->bo[h];
-                    if (bo.kind == kBoGtt && bo.gmd != nullptr) {
-                        hostIbWords = reinterpret_cast<const volatile uint32_t *>(
-                            static_cast<const uint8_t *>(bo.gmd->getBytesNoCopy()) + offInBo);
-                    } else if (bo.kind == kBoVis && gCtx && gCtx->dev && gCtx->dev->bar0 != nullptr &&
-                               bo.mc >= gCtx->gmc.vram_start) {
-                        const uint64_t bar0Off = (bo.mc - gCtx->gmc.vram_start) + offInBo;
-                        if (bar0_range_ok(*gCtx->dev, bar0Off, ibBytes[0])) {
-                            hostIbWords = reinterpret_cast<const volatile uint32_t *>(gCtx->dev->bar0 + bar0Off);
-                        }
-                    }
-                }
-            }
+        if ((v.flags & RDNA4N_CS_HAS_FENCE) != 0u) {
+            IOLockUnlock(s->lock);
+            return kIOReturnUnsupported;
         }
-        vcn5::UserIb uib { ibVa[0], ibBytes[0] >> 2 };
-        vcn5::BatchUsage usage {};
-        usage.engines = (1u << 2);
-        uint64_t vcnSeq = 0ull;
-        const kern_return_t vkr = vcn5::submit_user(
-            *gCtx, reinterpret_cast<uintptr_t>(s), s->appKey, s->rootPa, s->tlbSeq,
-            uib, usage, s->vcnInstMask, vcnSeq, s->vcnFaultSeq, s->slot, s->id, hostIbWords);
-        if (vkr == kIOReturnSuccess) {
-            ++s->emittedVcn;
-            s->lastVcnSeq = seq_with_vcn(vcnSeq);
-            *seqOut = s->lastVcnSeq;
-        }
+        const IOReturn vrc = submit_video(*s, inBuf, v.nIbs, seqOut);
         IOLockUnlock(s->lock);
-        return vkr;
+        return vrc;
     }
 
     uint32_t vmid = 0u;
@@ -593,6 +815,9 @@ kern_return_t n1c_dispatch_timeline_hw_job(void *,
                                            uint64_t *outSeqno) {
     if (!outSeqno || job.num_ibs == 0u || job.num_ibs > RDNA4N_MAX_IBS) return kIOReturnBadArgument;
     *outSeqno = 0ull;
+
+    ScopedPmAccess pm;
+    if (!pm.entered) return pm.status;
 
     const bool allowCompute = n1c_async_compute_on();
     const uint32_t acceptedIbFlags =
@@ -718,14 +943,23 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs, uin
     if (seq_is_vcn(targetSeq)) {
         if (!gCtx) { IOLockUnlock(s->lock); return kIOReturnNotReady; }
         const uint64_t raw = seq_raw(targetSeq);
-        const uint64_t faultCopy = s->vcnFaultSeq;
+        const uint64_t emittedVcn = __atomic_load_n(&s->emittedVcn, __ATOMIC_ACQUIRE);
+        if (raw > emittedVcn) { IOLockUnlock(s->lock); return kIOReturnBadArgument; }
         IOLockUnlock(s->lock);
+        struct VcnWaitCtx { N1cRef ref; Session *s; };
+        VcnWaitCtx wctx { ref, s };
+        auto alive = [](void *p) -> bool {
+            const auto *c = static_cast<const VcnWaitCtx *>(p);
+            if (c->ref.slot >= kMaxSessions || c->ref.id == 0u) return false;
+            Session *cur = __atomic_load_n(&gSlot[c->ref.slot], __ATOMIC_ACQUIRE);
+            return cur == c->s && cur->open && __atomic_load_n(&cur->id, __ATOMIC_ACQUIRE) == c->ref.id;
+        };
         uint64_t vout[3] {};
-        const kern_return_t vkr = vcn5::wait_user(*gCtx, raw, faultCopy, wait_timeout_ns(timeoutNs), vout);
+        const IOReturn vrc = vcn5::wait_user(*gCtx, raw, s->vcnFaultSeq, wait_timeout_ns(timeoutNs), vout, alive, &wctx);
         out[0] = vout[0];
         out[1] = vout[1];
         out[2] = vout[2];
-        return vkr;
+        return vrc;
     }
 
     if (seq_is_compute(targetSeq)) {

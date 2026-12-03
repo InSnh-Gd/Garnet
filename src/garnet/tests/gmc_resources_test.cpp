@@ -76,14 +76,29 @@ int main() {
         expect(cleared, "default scratch page is zeroed");
         HubContext hub {};
         hub.ip = IPBlock::GC;
+        hub.vm_mc_vm_agp_base = 10;
+        hub.vm_mc_vm_agp_bot  = 11;
+        hub.vm_mc_vm_agp_top  = 12;
         hub.vm_system_aperture_default_addr_lo = 20;
         hub.vm_system_aperture_default_addr_hi = 21;
+        hub.vm_l2_protection_fault_cntl2 = 22;
+        gmc->agp_start = 0xFFFFFFFFFFFFull;
+        gmc->agp_end   = 0ull;
+        registers.clear();
+        registers[10] = 0x1234u;
+        registers[11] = 0u;
+        registers[12] = 0xFFFFu;
+        registers[22] = 0u;
         hub_init_system_aperture_regs(dev, *gmc, hub, false);
         const uint64_t programmed = (uint64_t(registers[21]) << 44) |
                                     (uint64_t(registers[20]) << 12);
         expect(programmed == scratch - gmc->vram_start + gmc->vram_base_offset &&
                programmed < gmc->vram_base_offset + gmc->real_vram_size,
                "default register encodes an in-range VRAM address without wrap");
+        expect(registers[10] == 0u && registers[11] == 0x00FFFFFFu && registers[12] == 0u,
+               "AGP aperture registers disable AGP window");
+        expect((registers[22] & MMVM_L2_PROTECTION_FAULT_CNTL2__ACTIVE_PAGE_MIGRATION_PTE_READ_RETRY_MASK) != 0u,
+               "PFCNTL2 enables ACTIVE_PAGE_MIGRATION_PTE_READ_RETRY");
         expect(gmc_alloc_resources(dev, *gmc) == kIOReturnSuccess && dma_allocations == 1,
                "repeat allocation keeps one dummy DMA page");
         gmc_release_resources(*gmc);

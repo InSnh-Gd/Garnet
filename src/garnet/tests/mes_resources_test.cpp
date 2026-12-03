@@ -99,18 +99,22 @@ static unsigned verify_mes_init_order() {
         std::printf("FAIL: mes_init_full not found\n");
         return 1;
     }
-    const size_t p_kiq_q = src.find("mes_queue_init(dev, mes, MESPipe::KIQ)", fn);
-    const size_t p_sch_q = src.find("mes_queue_init(dev, mes, MESPipe::Sched)", fn);
-    const size_t p_rsrc  = src.find("mes_set_hw_resources(", fn);
-    const size_t p_rsrc1 = src.find("mes_set_hw_resources_1(", fn);
-    const size_t p_agg   = src.find("mes_init_aggregated_doorbell(", fn);
-    const size_t p_query = src.find("mes_query_sched_status(", fn);
-    if (p_kiq_q == std::string::npos || p_sch_q == std::string::npos ||
+    const size_t p_kiq_q     = src.find("mes_queue_init(dev, mes, MESPipe::KIQ)", fn);
+    const size_t p_kiq_rsrc  = src.find("mes_set_hw_resources(dev, mes, gmc, kiqIn, MESPipe::KIQ)", fn);
+    const size_t p_kiq_rsrc1 = src.find("mes_set_hw_resources_1(dev, mes, gmc, MESPipe::KIQ)", fn);
+    const size_t p_sch_q     = src.find("mes_queue_init(dev, mes, MESPipe::Sched)", fn);
+    const size_t p_rsrc      = src.find("mes_set_hw_resources(dev, mes, gmc, in, MESPipe::Sched)", fn);
+    const size_t p_rsrc1     = src.find("mes_set_hw_resources_1(dev, mes, gmc, MESPipe::Sched)", fn);
+    const size_t p_agg       = src.find("mes_init_aggregated_doorbell(", fn);
+    const size_t p_query     = src.find("mes_query_sched_status(", fn);
+    if (p_kiq_q == std::string::npos || p_kiq_rsrc == std::string::npos ||
+        p_kiq_rsrc1 == std::string::npos || p_sch_q == std::string::npos ||
         p_rsrc == std::string::npos || p_rsrc1 == std::string::npos ||
         p_agg == std::string::npos || p_query == std::string::npos ||
-        !(p_kiq_q < p_sch_q && p_sch_q < p_rsrc && p_rsrc < p_rsrc1 && p_rsrc1 < p_agg && p_agg < p_query)) {
+        !(p_kiq_q < p_kiq_rsrc && p_kiq_rsrc < p_kiq_rsrc1 && p_kiq_rsrc1 < p_sch_q &&
+          p_sch_q < p_rsrc && p_rsrc < p_rsrc1 && p_rsrc1 < p_agg && p_agg < p_query)) {
         ++fail;
-        std::printf("FAIL: mes_init_full order must be KIQ init -> SCHED init -> set_hw_resources -> set_hw_resources_1 -> init_aggregated_doorbell -> query_sched_status\n");
+        std::printf("FAIL: mes_init_full order must be KIQ init -> KIQ resources -> SCHED init -> SCHED resources -> init_aggregated_doorbell -> query_sched_status\n");
     }
     if (src.find("ComputeMqdOff::header") == std::string::npos ||
         src.find("kMESQueueType_SCHQ") == std::string::npos) {

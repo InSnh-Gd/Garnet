@@ -910,7 +910,7 @@ static void test_mes_umq_exclusive_doorbell_pages() {
     check(hw.addCalls == 1u &&
           hw.adds[0].queue_type == kMESQueueType_GFX &&
           hw.adds[0].doorbell_offset == 0x400u &&
-          hw.adds[0].page_table_base_addr == 0x111100000ull &&
+          hw.adds[0].page_table_base_addr == (0x111100000ull | PTEFlags::VALID) &&
           hw.adds[0].flags == 0u &&
           hw.adds[0].process_va_start == 0ull &&
           hw.adds[0].process_va_end == GARNET_UMQ_PROCESS_VA_END_PFN &&
@@ -977,7 +977,8 @@ static void test_mes_umq_exclusive_doorbell_pages() {
         uint32_t mqd[1024]{};
         std::memcpy(mqd, fakeBar0.data() + mqdOff, sizeof(mqd));
         check(mqd[0] == 0xC0310800u &&
-              mqd[130] == 1u &&
+              mqd[130] == 0u &&
+              mqd[135] == 0x00000111u &&
               mqd[136] == static_cast<uint32_t>(in1.ring_gpu_va >> 8) &&
               mqd[139] == static_cast<uint32_t>(in1.rptr_gpu_va & 0xFFFFFFFCull) &&
               mqd[141] == static_cast<uint32_t>(in1.wptr_gpu_va & 0xFFFFFFF8ull) &&

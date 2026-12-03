@@ -192,8 +192,9 @@ void native_s1b_run(BringupContext &ctx) {
     WREG32(dev, startHiReg, 0u);
     WREG32(dev, endLoReg, static_cast<uint32_t>(lastPfn));
     WREG32(dev, endHiReg, static_cast<uint32_t>(lastPfn >> 32));
-    WREG32(dev, baseLoReg, static_cast<uint32_t>(rootPa));
-    WREG32(dev, baseHiReg, static_cast<uint32_t>(rootPa >> 32));
+    const uint64_t root = rootPa | rdna4native::kPteValid;
+    WREG32(dev, baseLoReg, static_cast<uint32_t>(root));
+    WREG32(dev, baseHiReg, static_cast<uint32_t>(root >> 32));
     WREG32(dev, cntlReg, rdna4native::cntl_native(RREG32(dev, cntlReg)));
     (void)gmc_hdp_flush(dev);
     if (gmc_flush_gpu_tlb(dev, gmc, hub, vmid, 0u) != kIOReturnSuccess) {
