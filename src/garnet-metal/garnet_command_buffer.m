@@ -14,6 +14,23 @@
 #include <IOSurface/IOSurface.h>
 #include <time.h>
 
+#ifdef GARNET_METAL_MODULAR_BUILD
+GARNET_INTERNAL_EXTERN void rdna4_vram_pressure_tick(uint64_t completedSerial, uint64_t nowNs, BOOL emergencyOom);
+#endif
+
+/* Release the _MTLCommandQueue semaphore permit acquired in -[_MTLCommandBuffer initWithQueue:...]
+ * so workloads committing >64 command buffers before autorelease drain do not deadlock. */
+static inline void gm_cb_signal_available(id cb) {
+    static SEL s_sigSel = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        s_sigSel = NSSelectorFromString(@"signalCommandBufferAvailable");
+    });
+    if (cb && s_sigSel && [cb respondsToSelector:s_sigSel]) {
+        ((void (*)(id, SEL))objc_msgSend)(cb, s_sigSel);
+    }
+}
+
 GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t, BOOL forceSync) {
     (void)forceSync;
     if (!t) return YES;
@@ -502,15 +519,37 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
 
 - (void)rdna4WaitTimelineVal:(uint64_t)sigVal onComputeQueue:(BOOL)isCompute {
     if (!_q || !RDNA4R.ok) return;
+    if (gm_vk_is_quarantined(&RDNA4R.coreDev)) return;
+    /* Check global GPU hang flag on the RO WB seqno page without a syscall.
+     * Do not compare gm_seqno_page_is_retired() against sigVal or _pser: RDNA4R.seqnoPage
+     * tracks kernel ring seqnos for g_grntConn, whereas sigVal is a per-queue Vulkan timeline
+     * counter submitted on RADV's separate kernel session. */
+    if (RDNA4R.seqnoPage.attached) {
+        bool hung = false, poisoned = false;
+        if (gm_seqno_page_is_faulted(&RDNA4R.seqnoPage, &hung, &poisoned) && hung) {
+            rdna4_quarantine(self, VK_ERROR_DEVICE_LOST);
+            return;
+        }
+    }
     VkSemaphore sem = isCompute ? _q->_sched.compute_timeline : _q->_sched.gfx_timeline;
     if (sigVal && sem != VK_NULL_HANDLE && RDNA4R.coreDev.vk.wait_semaphores) {
+        if (RDNA4R.coreDev.vk.get_semaphore_counter_value) {
+            uint64_t curVal = 0ull;
+            VkResult cr = RDNA4R.coreDev.vk.get_semaphore_counter_value(RDNA4R.dev, sem, &curVal);
+            if (cr == VK_SUCCESS && curVal >= sigVal) return;
+            if (cr == VK_ERROR_DEVICE_LOST) {
+                rdna4_quarantine(self, cr);
+                return;
+            }
+        }
         VkSemaphoreWaitInfo wi = {
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
             .semaphoreCount = 1u,
             .pSemaphores = &sem,
             .pValues = &sigVal,
         };
-        (void)RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &wi, UINT64_MAX);
+        VkResult wr = RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &wi, UINT64_MAX);
+        if (wr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(self, wr);
     } else if (RDNA4R.coreDev.vk.queue_wait_idle) {
         if (isCompute && RDNA4R.coreDev.compute_q != VK_NULL_HANDLE) {
             rdna4_compute_qlock();
@@ -668,11 +707,13 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
     if (_encErr) {
         if (_eventSegments.count) [self rdna4FailAllEventSegmentSignalsFrom:0];
         rdna4_event_fail_signals(_pendingEventSignals);
+        gm_cb_signal_available(self);
         if (err) *err = _encErr;
         return NO;
     }
     if (_eventSegments.count == 0u && _pendingEventWaits.count && ![self rdna4AwaitEventList:_pendingEventWaits]) {
         rdna4_event_fail_signals(_pendingEventSignals);
+        gm_cb_signal_available(self);
         if (err) *err = _encErr;
         return NO;
     }
@@ -684,6 +725,7 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
     if (_encErr) {
         if (_eventSegments.count) [self rdna4FailAllEventSegmentSignalsFrom:0];
         rdna4_event_fail_signals(_pendingEventSignals);
+        gm_cb_signal_available(self);
         if (err) *err = _encErr;
         return NO;
     }
@@ -720,6 +762,7 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
         if (_eventSegments.count > 0u) {
             if (![self rdna4SealCurrentEventSegment]) {
                 [self rdna4FailAllEventSegmentSignalsFrom:0];
+                gm_cb_signal_available(self);
                 if (err) *err = _encErr;
                 return NO;
             }
@@ -746,6 +789,7 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
                 if (er != VK_SUCCESS) {
                     [self rdna4Fail:rdna4_err(52, [NSString stringWithFormat:@"vkEndCommandBuffer failed: %d", er])];
                     rdna4_event_fail_signals(_pendingEventSignals);
+                    gm_cb_signal_available(self);
                     if (err) *err = _encErr;
                     return NO;
                 }
@@ -771,6 +815,7 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
         if (r != VK_SUCCESS) {
             [self rdna4Fail:rdna4_err(52, [NSString stringWithFormat:@"submit failed: %d", r])];
             rdna4_event_fail_signals(_pendingEventSignals);
+            gm_cb_signal_available(self);
             if (err) *err = _encErr;
             return NO;
         }
@@ -796,6 +841,12 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
 }
 
 - (void)rdna4RetireCompleted {
+    pthread_mutex_lock(&_retireMu);
+    if (_completed) {
+        pthread_mutex_unlock(&_retireMu);
+        return;
+    }
+    pthread_mutex_unlock(&_retireMu);
     if (_q && RDNA4R.ok && _core.signal_val) {
         [self rdna4WaitTimelineVal:_core.signal_val];
     }
@@ -805,6 +856,7 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
         return;
     }
     _completed = YES;
+    gm_cb_signal_available(self);
 
     /* Drain ONLY FIFO entries up to and including &_core under sched_mu. */
     if (_q && RDNA4R.ok) {
@@ -857,6 +909,7 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
     for (MTLCommandBufferHandler h in schedH) h((id<MTLCommandBuffer>)self);
     for (MTLCommandBufferHandler h in compH) h((id<MTLCommandBuffer>)self);
     [self rdna4PoolDone];
+    rdna4_vram_pressure_tick(pser, rdna4_now(), NO);
     if (_retireDoneSem) dispatch_semaphore_signal(_retireDoneSem);
 }
 
@@ -865,6 +918,7 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
     if (_pser) {
         rdna4_fence_close(_pser); _pser = 0;
     }
+    gm_cb_signal_available(self);
     gm_bytes_ring_retire(&_bytesRing, retireSer);
     if (RDNA4R.ok) {
         const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
