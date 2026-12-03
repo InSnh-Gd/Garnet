@@ -246,7 +246,11 @@ kern_return_t smu_get_driver_if_version(const DeviceContext &dev, uint32_t *vers
 }
 
 uint64_t smu_driver_table_mc(const DeviceContext &dev) {
-    return (gTableDev == &dev) ? gTableMc : 0ull;
+    if (gTableDev == &dev && gTableMc != 0ull) return gTableMc;
+    if (dev.vramMcBase == 0ull || dev.vramLimit == 0ull) return 0ull;
+    const uint64_t off = dev.vramBase + kSMUDriverTableVRAMOffset;
+    if (off + kSMUDriverTableSize > dev.vramLimit) return 0ull;
+    return dev.vramMC(off);
 }
 
 void *smu_driver_table_cpu(const DeviceContext &dev, size_t *outSize) {
@@ -270,15 +274,42 @@ smu_smc_hw_setup(const DeviceContext &dev, uint64_t driverTableMc) {
     SmuSeq seq;
     if (!seq.held) return kIOReturnNoResources;
 
-    const uint64_t tableMc = (driverTableMc != 0ull) ? driverTableMc : smu_driver_table_mc(dev);
-    if (tableMc != 0ull) {
-        (void)smu_send_msg_with_param(dev, PPSMC::SetDriverDramAddrHigh,
-                                      static_cast<uint32_t>(tableMc >> 32), nullptr);
-        (void)smu_send_msg_with_param(dev, PPSMC::SetDriverDramAddrLow,
-                                      static_cast<uint32_t>(tableMc & 0xFFFFFFFFull), nullptr);
+    uint64_t tableMc = driverTableMc;
+    if (tableMc == 0ull) {
+        tableMc = smu_driver_table_mc(dev);
+        if (tableMc == 0ull) {
+            SMU_LOG("smc_hw_setup: no VRAM slot for driver_table");
+            return kIOReturnNoSpace;
+        }
+    }
+    if (dev.bar0 != nullptr && dev.vramMcBase != 0ull && dev.vramLimit != 0ull) {
+        const uint64_t slotOff = dev.vramBase + kSMUDriverTableVRAMOffset;
+        if (slotOff + kSMUDriverTableSize <= dev.vramLimit &&
+            tableMc == dev.vramMC(slotOff)) {
+            bar0_memset_vram(dev, slotOff, 0u, kSMUDriverTableSize);
+        }
+    }
+
+    const kern_return_t dramHiKr = smu_send_msg_with_param(
+        dev, PPSMC::SetDriverDramAddrHigh, static_cast<uint32_t>(tableMc >> 32), nullptr);
+    if (dramHiKr != kIOReturnSuccess) {
+        SMU_LOG("smc_hw_setup: SetDriverDramAddrHigh failed kr=0x%x", (unsigned)dramHiKr);
+        return dramHiKr;
+    }
+    const kern_return_t dramLoKr = smu_send_msg_with_param(
+        dev, PPSMC::SetDriverDramAddrLow, static_cast<uint32_t>(tableMc & 0xFFFFFFFFull), nullptr);
+    if (dramLoKr != kIOReturnSuccess) {
+        SMU_LOG("smc_hw_setup: SetDriverDramAddrLow failed kr=0x%x", (unsigned)dramLoKr);
+        return dramLoKr;
     }
 
     (void)smu_send_msg(dev, PPSMC::UseDefaultPPTable);
+
+    const kern_return_t btcKr = smu_send_msg(dev, PPSMC::RunDcBtc);
+    if (btcKr != kIOReturnSuccess) {
+        SMU_LOG("smc_hw_setup: RunDcBtc failed kr=0x%x", (unsigned)btcKr);
+        return btcKr;
+    }
 
     // SMU 14 AC power source is 0 (DC is 1).
     const kern_return_t acKr = smu_send_msg_with_param(dev, PPSMC::NotifyPowerSource, 0u, nullptr);
@@ -453,7 +484,7 @@ kern_return_t smu_repin_uclk_after_wake(const DeviceContext &dev, SMUContext &sm
                                    (PPCLK::UCLK << 16) | topMhz, nullptr);
 }
 
-kern_return_t smu_hw_init(const DeviceContext &dev, SMUContext &smu, uint64_t driverTableMc) {
+kern_return_t smu_hw_init(DeviceContext &dev, SMUContext &smu, uint64_t driverTableMc) {
     uint32_t echo = 0u;
     const kern_return_t tKr = smu_test_message(dev, &echo);
     if (tKr != kIOReturnSuccess) {
@@ -462,9 +493,14 @@ kern_return_t smu_hw_init(const DeviceContext &dev, SMUContext &smu, uint64_t dr
     }
 
     (void)smu_get_version(dev, &smu.smuVersion);
-    (void)smu_get_driver_if_version(dev, &smu.driverIfVersion);
-    if (driverTableMc != 0ull) {
-        smu.driverTableMc = driverTableMc;
+    if (smu_get_driver_if_version(dev, &smu.driverIfVersion) == kIOReturnSuccess) {
+        dev.smuDriverIfVersion = smu.driverIfVersion;
+    }
+
+    const uint64_t tableMc = (driverTableMc != 0ull) ? driverTableMc : smu_driver_table_mc(dev);
+    smu.driverTableMc = tableMc;
+    if (tableMc != 0ull) {
+        smu_set_driver_table(dev, tableMc, nullptr, kSMUDriverTableSize);
     }
 
     const kern_return_t sKr = smu_smc_hw_setup(dev, smu.driverTableMc);
@@ -491,37 +527,30 @@ kern_return_t smu_prepare_mp1_for_unload(const DeviceContext &dev) {
 kern_return_t smu_mode1_reset(const DeviceContext &dev) {
     SmuSeq seq;
     if (!seq.held) return kIOReturnNoResources;
+    if (!dev.ip.isResolved(IPBlock::MP1, 1)) {
+        SMU_LOG("mode1_reset: MP1 BASE_IDX 1 unresolved");
+        return kIOReturnNotReady;
+    }
 
-    const uint32_t mp1Seg1 = dev.ip.getBase(IPBlock::MP1, 1);
-    const uint32_t base = (mp1Seg1 != 0u && mp1Seg1 != 0xFFFFFFFFu) ? mp1Seg1 : 0x16200u;
-    const uint32_t regParam = base + MP1Regs::C2PMSG_53;
-    const uint32_t regResp  = base + MP1Regs::C2PMSG_54;
-    const uint32_t regMsg   = base + MP1Regs::C2PMSG_92;
-
+    const uint32_t regMsg   = SOC15_REG_OFFSET_BIDX(dev, IPBlock::MP1, 1, MP1Regs::C2PMSG_75);
+    const uint32_t regParam = SOC15_REG_OFFSET_BIDX(dev, IPBlock::MP1, 1, MP1Regs::C2PMSG_53);
+    const uint32_t regResp  = SOC15_REG_OFFSET_BIDX(dev, IPBlock::MP1, 1, MP1Regs::C2PMSG_54);
     if (!smu_reg_mapped(dev, regParam) || !smu_reg_mapped(dev, regResp) ||
         !smu_reg_mapped(dev, regMsg)) {
         return kIOReturnNoDevice;
     }
 
+    SMU_LOG("mode1_reset: issuing DebugSMC::Mode1Reset (0x%x)", DebugSMC::Mode1Reset);
     WREG32(dev, regResp,  0u);
     WREG32(dev, regParam, 0u);
-    WREG32(dev, regMsg,   PPSMCReset::Mode1Reset);
+    WREG32(dev, regMsg,   DebugSMC::Mode1Reset);
 
-    const uint64_t t0 = smu_now_us();
-    uint32_t resp = 0u;
-    while (smu_now_us() - t0 < 500000ull) {
-        resp = RREG32(dev, regResp);
-        if (resp != 0u && resp != 0xFFFFFFFFu) break;
-        IOSleep(10);
-    }
-
-    IOSleep(500);
     gPpsmcPending    = false;
     gPpsmcPendingDev = nullptr;
 
-    if (resp == 0u) return kIOReturnTimeout;
-    if (resp == 0xFFFFFFFFu) return kIOReturnIOError;
-    return map_ppsmc_resp(resp);
+    // Fabric teardown invalidates MMIO reads during Mode-1 reset; wait without polling.
+    IOSleep(1000);
+    return kIOReturnSuccess;
 }
 
 kern_return_t smu_read_platform_caps(const DeviceContext &dev, uint32_t *outCaps) {
@@ -529,15 +558,11 @@ kern_return_t smu_read_platform_caps(const DeviceContext &dev, uint32_t *outCaps
     *outCaps = 0u;
     if (!dev.smuOnline) return kIOReturnNotReady;
 
-    size_t tblSize = 0u;
-    void *cpu = smu_driver_table_cpu(dev, &tblSize);
-    const uint64_t mc = smu_driver_table_mc(dev);
-    if (!cpu || mc == 0ull || tblSize < 40u) {
-        return kIOReturnNotReady;
-    }
-
     SmuSeq seq;
     if (!seq.held) return kIOReturnNoResources;
+
+    const uint64_t mc = smu_driver_table_mc(dev);
+    if (mc == 0ull) return kIOReturnNotReady;
 
     const kern_return_t hiKr = smu_send_msg_with_param(
         dev, PPSMC::SetDriverDramAddrHigh, static_cast<uint32_t>(mc >> 32), nullptr);
@@ -547,11 +572,31 @@ kern_return_t smu_read_platform_caps(const DeviceContext &dev, uint32_t *outCaps
     if (loKr != kIOReturnSuccess) return loKr;
 
     const kern_return_t trKr = smu_send_msg_with_param(
-        dev, PPSMC::TransferTableSmu2Dram, SMUTable::PPTABLE, nullptr);
+        dev, PPSMC::TransferTableSmu2Dram, SMUTable::COMBO_PPTABLE, nullptr);
     if (trKr != kIOReturnSuccess) return trKr;
 
+    uint8_t hdr[garnets3::kPptableMinHeaderBytes] = {};
+    const uint64_t slotOff = dev.vramBase + kSMUDriverTableVRAMOffset;
+    const bool useVramSlot = (dev.vramMcBase != 0ull && dev.vramLimit != 0ull &&
+                              slotOff + kSMUDriverTableSize <= dev.vramLimit &&
+                              mc == dev.vramMC(slotOff));
+    if (useVramSlot) {
+        for (uint32_t i = 0u; i < garnets3::kPptableMinHeaderBytes / 4u; ++i) {
+            const uint32_t w = RVRAM32_via_mm(dev, slotOff + static_cast<uint64_t>(i) * 4ull);
+            hdr[i * 4u + 0u] = static_cast<uint8_t>(w & 0xFFu);
+            hdr[i * 4u + 1u] = static_cast<uint8_t>((w >> 8) & 0xFFu);
+            hdr[i * 4u + 2u] = static_cast<uint8_t>((w >> 16) & 0xFFu);
+            hdr[i * 4u + 3u] = static_cast<uint8_t>((w >> 24) & 0xFFu);
+        }
+    } else {
+        size_t tblSize = 0u;
+        void *cpu = smu_driver_table_cpu(dev, &tblSize);
+        if (!cpu || tblSize < sizeof(hdr)) return kIOReturnNotReady;
+        memcpy(hdr, cpu, sizeof(hdr));
+    }
+
     uint32_t caps = 0u;
-    if (!garnets3::parse_pptable_platform_caps(static_cast<const uint8_t *>(cpu), tblSize, &caps)) {
+    if (!garnets3::parse_pptable_platform_caps(hdr, sizeof(hdr), &caps)) {
         return kIOReturnError;
     }
     *outCaps = caps;
@@ -571,8 +616,12 @@ kern_return_t smu_baco_enter(const DeviceContext &dev, bool isBamaco, bool useAr
 }
 
 kern_return_t smu_baco_exit(const DeviceContext &dev, bool usedArmD3) {
-    if (usedArmD3) return kIOReturnSuccess;
-    return smu_send_msg_with_param(dev, PPSMC::ExitBaco, 0u, nullptr);
+    if (!dev.smuOnline) return kIOReturnNotReady;
+    if (usedArmD3) {
+        IOSleep(10);
+        return smu_send_msg_with_param(dev, PPSMC::ArmD3, D3HotSeq::Ulps, nullptr);
+    }
+    return smu_send_msg(dev, PPSMC::ExitBaco);
 }
 
 } // namespace amdgpu

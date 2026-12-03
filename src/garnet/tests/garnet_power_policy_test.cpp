@@ -3,8 +3,12 @@
 #include "amd/garnet_vcn_control_pure.h"
 #include "GarnetUserClientABI.h"
 
-static_assert(kRDNA4SelComputeTelemetry == 19, "compute telemetry selector is 19");
-static_assert(kRDNA4SelComputeProfile == 20, "compute profile selector is 20");
+static_assert(static_cast<uint32_t>(kRDNA4SelComputeTelemetry) == static_cast<uint32_t>(kGarnetUcGetComputeTelemetry),
+              "compute telemetry aliases selector 18");
+static_assert(static_cast<uint32_t>(kRDNA4SelComputeProfile) == static_cast<uint32_t>(kGarnetUcComputeProfile),
+              "compute profile aliases selector 21");
+static_assert(kRDNA4SelComputeTelemetry == 18, "compute telemetry selector is 18");
+static_assert(kRDNA4SelComputeProfile == 21, "compute profile selector is 21");
 static_assert(sizeof(RDNA4ComputeTelemetry) == 128, "RDNA4ComputeTelemetry is 128 B");
 
 #include <cstdio>

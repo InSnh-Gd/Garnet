@@ -189,6 +189,8 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
 
     case kRDNA4SelReadReg: {
         if (args->scalarInputCount < 1u || args->scalarOutputCount < 1u) return kIOReturnBadArgument;
+        amdgpu::ScopedGfxOffGuard gfxOffGuard(*dev);
+        if (!gfxOffGuard.ok()) return gfxOffGuard.status();
         args->scalarOutput[0] = fDriver->mmioRead32(static_cast<uint32_t>(args->scalarInput[0]));
         return kIOReturnSuccess;
     }
@@ -221,8 +223,56 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
                                         args->scalarOutputCount);
     }
 
+    case kRDNA4SelGetTelemetry: {
+        if (!args->structureOutput || args->structureOutputSize < sizeof(RDNA4Metrics)) {
+            return kIOReturnBadArgument;
+        }
+        amdgpu::SmuMetricsResult res {};
+        kern_return_t r = kIOReturnNoResources;
+        {
+            amdgpu::SmuSeq smuSeq;
+            if (!smuSeq.held) return kIOReturnNoResources;
+            r = amdgpu::smu_read_metrics(*dev, &res);
+        }
+        if (r != kIOReturnSuccess) return r;
+        amdgpu::smu_log_metrics(res);
+        if (res.if_version != 0u) {
+            fDriver->setProperty("SMU,DriverIfVersion", static_cast<uint64_t>(res.if_version), 32);
+            fDriver->setProperty("SMU,MetricsLayoutVerified", res.layout_verified);
+            fDriver->setProperty("SMU,MetricsValuesPlausible", res.values_plausible);
+        }
+        const amdgpu::SmuMetrics &m = res.metrics;
+        RDNA4Metrics out {};
+        out.gfxclk_mhz       = amdgpu::smu_effective_gfxclk_mhz(m);
+        out.socclk_mhz       = m.CurrClock[amdgpu::SMUClk::SOCCLK];
+        out.uclk_mhz         = m.CurrClock[amdgpu::SMUClk::UCLK];
+        out.fclk_mhz         = m.CurrClock[amdgpu::SMUClk::FCLK];
+        out.temp_edge_c      = m.AvgTemperature[amdgpu::SMUTemp::EDGE];
+        out.temp_hotspot_c   = m.AvgTemperature[amdgpu::SMUTemp::HOTSPOT];
+        out.temp_mem_c       = m.AvgTemperature[amdgpu::SMUTemp::MEM];
+        out.socket_power_w   = m.AverageSocketPower;
+        out.board_power_w    = m.AverageTotalBoardPower;
+        out.gfx_activity_pct = m.AverageGfxActivity;
+        out.mem_activity_pct = m.AverageUclkActivity;
+        out.fan_rpm          = m.AvgFanRpm;
+        out.fan_pwm_pct      = m.AvgFanPwm;
+        out.pcie_gen         = m.PcieRate;
+        out.pcie_width       = m.PcieWidth;
+        out.metrics_counter  = m.MetricsCounter;
+        out.if_version       = res.if_version;
+        out.layout_verified  = res.layout_verified ? 1u : 0u;
+        out.values_plausible = res.values_plausible ? 1u : 0u;
+        memcpy(args->structureOutput, &out, sizeof(out));
+        args->structureOutputSize = sizeof(out);
+        return kIOReturnSuccess;
+    }
+
     case kRDNA4SelGetComputeTelemetry: {
         if (!args->structureOutput || args->structureOutputSize < sizeof(RDNA4ComputeTelemetry)) {
+            return kIOReturnBadArgument;
+        }
+        const uint64_t inFlags = (args->scalarInputCount >= 1u) ? args->scalarInput[0] : 0ull;
+        if ((inFlags & ~static_cast<uint64_t>(kRDNA4TelemetryFlagPmfw)) != 0ull) {
             return kIOReturnBadArgument;
         }
         RDNA4ComputeTelemetry t {};
@@ -233,9 +283,56 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
         amdgpu::n1c_compute_telemetry_detail(&t.kcq_waits, &t.kcq_timeouts,
                                              &t.kcq_recoveries, &t.kcq_recovery_fails,
                                              &t.gfx_emitted, &t.gfx_retired);
+        t.vcn_submits = __atomic_load_n(&ctx->vcn.userEmitted, __ATOMIC_ACQUIRE);
+
+        if ((inFlags & kRDNA4TelemetryFlagPmfw) != 0ull && dev->smuOnline) {
+            amdgpu::SmuMetricsResult res {};
+            amdgpu::SmuSeq smuSeq;
+            if (smuSeq.held && amdgpu::smu_read_metrics(*dev, &res) == kIOReturnSuccess) {
+                const amdgpu::SmuMetrics &m = res.metrics;
+                uint32_t tmask = 0u;
+                for (uint32_t i = 0u; i < amdgpu::kSMUThrottlerCount; ++i) {
+                    if (m.ThrottlingPercentage[i] != 0u) tmask |= (1u << i);
+                }
+                t.flags |= kRDNA4TelemetryFlagPmfwValid;
+                t.reserved[0] =
+                    (static_cast<uint64_t>(amdgpu::smu_effective_gfxclk_mhz(m)) & 0xFFFFull) |
+                    ((static_cast<uint64_t>(m.CurrClock[amdgpu::SMUClk::UCLK]) & 0xFFFFull) << 16) |
+                    ((static_cast<uint64_t>(m.CurrClock[amdgpu::SMUClk::FCLK]) & 0xFFFFull) << 32) |
+                    ((static_cast<uint64_t>(m.CurrClock[amdgpu::SMUClk::SOCCLK]) & 0xFFFFull) << 48);
+                t.reserved[1] =
+                    (static_cast<uint64_t>(m.AverageSocketPower) & 0xFFFFull) |
+                    ((static_cast<uint64_t>(m.AverageTotalBoardPower) & 0xFFFFull) << 16) |
+                    ((static_cast<uint64_t>(m.AvgTemperature[amdgpu::SMUTemp::HOTSPOT]) & 0xFFFFull) << 32) |
+                    ((static_cast<uint64_t>(m.AvgTemperature[amdgpu::SMUTemp::MEM]) & 0xFFFFull) << 48);
+                t.reserved[2] =
+                    (static_cast<uint64_t>(m.AverageGfxActivity) & 0xFFFFull) |
+                    ((static_cast<uint64_t>(m.AverageUclkActivity) & 0xFFFFull) << 16) |
+                    (static_cast<uint64_t>(tmask) << 32);
+            }
+        }
+
+        uint64_t ticks = 0ull, ns = 0ull;
+        clock_get_uptime(&ticks);
+        absolutetime_to_nanoseconds(ticks, &ns);
+        t.reserved[3] = ns;
+
         memcpy(args->structureOutput, &t, sizeof(t));
         args->structureOutputSize = sizeof(t);
         return kIOReturnSuccess;
+    }
+
+    case kRDNA4SelComputeProfile: {
+        if (args->scalarInputCount < 1u) return kIOReturnBadArgument;
+        const uint64_t modeRaw = args->scalarInput[0];
+        if (modeRaw > static_cast<uint64_t>(rdna4cpw::Mode::ForceOff)) {
+            return kIOReturnBadArgument;
+        }
+        uint32_t applied = 0u;
+        const IOReturn kr = amdgpu::compute_power_set_mode(
+            *dev, static_cast<rdna4cpw::Mode>(modeRaw), &applied);
+        if (args->scalarOutputCount >= 1u) args->scalarOutput[0] = applied;
+        return kr;
     }
 
     case kRDNA4SelSubmitIB:
@@ -252,30 +349,21 @@ IOReturn GarnetUserClient::clientMemoryForType(UInt32 type, IOOptionBits *option
                                                IOMemoryDescriptor **memory) {
     if (!memory || !fDriver) return kIOReturnBadArgument;
     *memory = nullptr;
-    if (options) *options = kIOMapReadOnly;
+    if (type != kMemFBScanout && type != kMemFBVram) return kIOReturnUnsupported;
+    if (!options) return kIOReturnNotPermitted;
+    *options |= kIOMapReadOnly;
 
-    if (type == kMemFBScanout) {
-        uint64_t off = 0ull, len = 0ull;
-        if (!fDriver->consoleGeometry(&off, &len, nullptr, nullptr, nullptr)) {
-            return kIOReturnNotReady;
-        }
-        IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
-            static_cast<IOPhysicalAddress>(fDriver->bar0Phys + off),
-            static_cast<IOByteCount>(len), kIODirectionIn);
-        if (!md) return kIOReturnNoMemory;
-        *memory = md;
-        return kIOReturnSuccess;
+    // Both legacy types expose only the bounded scanout surface, never raw full BAR0.
+    if (fDriver->bar0Phys == 0ull || fDriver->bar0Limit == 0ull) return kIOReturnNotReady;
+    uint64_t off = 0ull, len = 0ull;
+    if (!fDriver->consoleGeometry(&off, &len, nullptr, nullptr, nullptr) ||
+        len == 0ull || off > fDriver->bar0Limit || len > fDriver->bar0Limit - off) {
+        return kIOReturnNotReady;
     }
-
-    if (type == kMemFBVram) {
-        if (fDriver->bar0Phys == 0ull || fDriver->bar0Limit == 0ull) return kIOReturnNotReady;
-        IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
-            static_cast<IOPhysicalAddress>(fDriver->bar0Phys),
-            static_cast<IOByteCount>(fDriver->bar0Limit), kIODirectionIn);
-        if (!md) return kIOReturnNoMemory;
-        *memory = md;
-        return kIOReturnSuccess;
-    }
-
-    return kIOReturnUnsupported;
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
+        static_cast<IOPhysicalAddress>(fDriver->bar0Phys + off),
+        static_cast<IOByteCount>(len), kIODirectionIn);
+    if (!md) return kIOReturnNoMemory;
+    *memory = md;
+    return kIOReturnSuccess;
 }

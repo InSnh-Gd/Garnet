@@ -155,11 +155,18 @@ constexpr bool import_caller_ok(const void *curTask, const void *ownerTask) {
     return curTask != nullptr && ownerTask != nullptr && curTask == ownerTask;
 }
 
-constexpr uint32_t kActKillSwitch = 111u;
-constexpr uint32_t kActVcnControl = 116u;
+constexpr uint32_t kActKillSwitch  = 115u;
+constexpr uint64_t kKillSwitchOff  = 0ull;
+constexpr uint64_t kKillSwitchOn   = 1ull;
+constexpr uint64_t kKillSwitchQuery = 2ull;
+constexpr uint32_t kActVcnControl  = 116u;
 
 constexpr bool killswitch_is_action(uint32_t action) {
     return action == kActKillSwitch;
+}
+
+constexpr bool killswitch_arg_ok(uint64_t arg) {
+    return arg <= kKillSwitchQuery;
 }
 
 constexpr bool vcn_control_is_action(uint32_t action) {

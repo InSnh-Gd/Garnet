@@ -258,14 +258,19 @@ bool GarnetDriver::mapBars() {
         return false;
     }
 
+    const uint64_t mapLen = bar0Map->getLength();
     bar0Phys    = cfgPhys != 0ull ? cfgPhys : bar0Map->getPhysicalAddress();
-    bar0Size    = bar0Map->getLength();
+    bar0Size    = descLen;
     bar0Limit   = plan.vramLimit;
-    if (bar0Limit == 0ull || bar0Limit > bar0Size) bar0Limit = bar0Size;
+    if (bar0Limit == 0ull || bar0Limit > mapLen) bar0Limit = mapLen;
     vramMapBase = reinterpret_cast<volatile uint8_t *>(bar0Map->getVirtualAddress());
 
-    RDNA4LOG("bar: BAR0=%#llx+%#llx (limit=%#llx, %s) BAR2=%#llx+%#llx BAR5=%#llx+%#llx vramMB=%u",
-             (unsigned long long)bar0Phys, (unsigned long long)bar0Size, (unsigned long long)bar0Limit,
+    setProperty("BAR0,SizeMB", bar0Size >> 20, 64);
+    setProperty("BAR0,FullMode", rdna4rebar::is_full_bar_aperture(bar0Size, bar0Limit));
+
+    RDNA4LOG("bar: BAR0=%#llx+%#llx (mapped=%#llx, limit=%#llx, %s) BAR2=%#llx+%#llx BAR5=%#llx+%#llx vramMB=%u",
+             (unsigned long long)bar0Phys, (unsigned long long)bar0Size,
+             (unsigned long long)mapLen, (unsigned long long)bar0Limit,
              bar0WC ? "WC" : "UC",
              (unsigned long long)bar2Phys, (unsigned long long)bar2Size,
              (unsigned long long)bar5Phys, (unsigned long long)bar5Size, vramMB);
@@ -514,8 +519,17 @@ void GarnetDriver::configurePatWcIfRequested() {
                     : garnetpat::restore_status(garnetpat::RestoreResult::Degraded, finalMsr))
         : garnetpat::pa6_status(finalMsr);
 
+    static volatile uint32_t sPatRestoreCount = 0u;
+    if (wantWrite && verified) {
+        __atomic_fetch_add(&sPatRestoreCount, 1u, __ATOMIC_RELAXED);
+    }
+
+    setProperty("Garnet,PatMsr", finalMsr, 64);
     setProperty("Garnet,PatPA6", pa6Name ? pa6Name : "UNKNOWN");
     setProperty("Garnet,PatStatus", statusStr ? statusStr : "unknown");
+    setProperty("Garnet,PatCoresVerified", static_cast<uint64_t>(ctx.coresSeen), 32);
+    setProperty("Garnet,PatRestoreCount",
+                static_cast<uint64_t>(__atomic_load_n(&sPatRestoreCount, __ATOMIC_RELAXED)), 32);
     RDNA4LOG("pat: cores=%u optIn=%u PA6=%s status=%s msr=%#llx",
              ctx.coresSeen, wantWrite ? 1u : 0u,
              pa6Name ? pa6Name : "?", statusStr ? statusStr : "?",
@@ -534,7 +548,7 @@ void GarnetDriver::enablePcieAtomicReq() {
     uint16_t dc2 = 0u;
     const bool enable = amdgpu::s3_eval_pcie_atomic_chain(pciDevice, optIn, &res, &off, &dc2);
 
-    setProperty("Garnet,PcieAtomic", amdgpu::garnet_pcie_atomic_status_str(res));
+    setProperty("Garnet,PcieAtomicOps", amdgpu::garnet_pcie_atomic_status_str(res));
     if (off >= amdgpu::kPcieCapMinOffset && off <= amdgpu::kPcieCapMaxOffsetV2) {
         pcieCapOff = off;
         savedDevCtl2 = dc2;
