@@ -25,7 +25,7 @@ FSR41_SHADERS := $(BUILD)/fsr41-mock-fp8.spv
 F16_FILTER := -e 's/8BitAccess/16BitAccess/' -e 's/Float8CooperativeMatrixEXT/CooperativeMatrixKHR/' \
 	-e '/SPV_EXT_float8/d' -e 's/OpTypeFloat 8 Float8E4M3EXT/OpTypeFloat 16/' -e 's/ArrayStride 1$$/ArrayStride 2/'
 
-test: $(BUILD)/test-provider $(LIBRARIES) $(BUILD)/test-image-plan $(BUILD)/test-fsr3-shaders $(BUILD)/test-frame-pacing $(BUILD)/test-mlfg $(BUILD)/test-denoised
+test: $(BUILD)/test-provider $(LIBRARIES) $(BUILD)/test-image-plan $(BUILD)/test-fsr3-shaders $(BUILD)/test-frame-pacing $(BUILD)/test-mlfg $(BUILD)/test-denoised plugin-system
 	"$(BUILD)/test-provider" "$(abspath $(BUILD))"
 	"$(BUILD)/test-image-plan"
 	"$(BUILD)/test-fsr3-shaders"
@@ -35,6 +35,28 @@ test: $(BUILD)/test-provider $(LIBRARIES) $(BUILD)/test-image-plan $(BUILD)/test
 	@if command -v spirv-val >/dev/null 2>&1; then \
 		spirv-val --target-env vulkan1.3 "$(BUILD)/garnet_temporal_denoise.embedded.spv"; \
 	fi
+
+PLUGIN_TEMPLATE_DIR := ../../../examples/fx-plugin-template
+PLUGIN_HOST_SOURCES := ../garnet_plugin_host.c ../garnet_plugin_host.h ../garnet_fx_config_pure.h ../../../sdk/include/garnet_plugin_v1.h ../../../sdk/include/garnet_framegen_v1.h
+
+$(BUILD)/plugin-template-bundle: $(PLUGIN_TEMPLATE_DIR)/template_fg_plugin.c $(PLUGIN_TEMPLATE_DIR)/Makefile ../../../sdk/include/garnet_plugin_v1.h ../../../sdk/include/garnet_framegen_v1.h | $(BUILD)
+	$(MAKE) -C "$(PLUGIN_TEMPLATE_DIR)" BUILD="$(abspath $(BUILD))/plugins" CC="$(CC)" bundle
+	touch "$@"
+
+$(BUILD)/test-plugin-system: test-plugin-system.c $(PLUGIN_HOST_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -I.. -I../../../sdk/include "$<" ../garnet_plugin_host.c $(LDLIBS) -lpthread -o "$@"
+
+$(BUILD)/bench-plugin-hotpath: test-plugin-system.c $(PLUGIN_HOST_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -std=c11 -Wall -Wextra -Werror -O2 -I.. -I../../../sdk/include \
+		$(if $(filter Linux,$(shell uname -s)),-DGARNET_PLUGIN_WRAP_MALLOC -Wl$(comma)--wrap=malloc -Wl$(comma)--wrap=calloc -Wl$(comma)--wrap=realloc,) \
+		"$<" ../garnet_plugin_host.c $(LDLIBS) -lpthread -o "$@"
+
+comma := ,
+
+plugin-system: $(BUILD)/plugin-template-bundle $(BUILD)/test-plugin-system $(BUILD)/bench-plugin-hotpath
+	mkdir -p "$(BUILD)/plugin-tmp"
+	"$(BUILD)/test-plugin-system" "$(abspath $(BUILD))/plugins" "$(abspath $(BUILD))/plugin-tmp"
+	"$(BUILD)/bench-plugin-hotpath" "$(abspath $(BUILD))/plugins" "$(abspath $(BUILD))/plugin-tmp" --bench
 
 mlfg-shaders: $(MLFG_SPV_OUTS) $(BUILD)/test-mlfg $(LIBRARIES)
 	"$(BUILD)/test-mlfg" "$(abspath $(BUILD))" "$(abspath $(BUILD)/mlfg-spv)"
@@ -202,4 +224,4 @@ $(BUILD)/invalid.provider: fixture.c | $(BUILD)
 $(BUILD)/symlink.provider: $(BUILD)/valid.provider
 	ln -sf valid.provider "$@"
 
-.PHONY: test mlfg-shaders shaders wmma wmma-perf fsr41-provider hlsl-check hlsl-reflect hlsl-runtime hlsl-sdk-bindings hlsl-dispatch hlsl-effects
+.PHONY: test plugin-system mlfg-shaders shaders wmma wmma-perf fsr41-provider hlsl-check hlsl-reflect hlsl-runtime hlsl-sdk-bindings hlsl-dispatch hlsl-effects

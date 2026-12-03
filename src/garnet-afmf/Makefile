@@ -2,20 +2,29 @@ CC := clang
 SHELL := $(shell command -v bash)
 BUILD ?= build
 UNAME_S := $(shell uname -s)
+GARNET_OPT_BASELINE ?= 0
 
 CFLAGS_COMMON := -std=c11 -Wall -Wextra -Werror -O2 -fPIC -fvisibility=hidden
 CFLAGS_TEST := -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
 
 ifeq ($(UNAME_S),Darwin)
 LIB_EXT := dylib
-SHARED_FLAGS := -dynamiclib -install_name @rpath/libgarnet_afmf_layer.dylib
+ifeq ($(GARNET_OPT_BASELINE),1)
+OPT_CFLAGS :=
+OPT_LDFLAGS :=
+else
+OPT_CFLAGS := -march=x86-64-v3 -flto=thin
+OPT_LDFLAGS := -flto=thin -Wl,-cache_path_lto,$(BUILD)/.lto-cache
+endif
+CFLAGS_COMMON += $(OPT_CFLAGS)
+SHARED_FLAGS := -dynamiclib $(OPT_LDFLAGS) -install_name @rpath/libgarnet_afmf_layer.dylib
 STAGE_LIB_PATH ?= /Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnet_afmf_layer.dylib
 LDLIBS := -lpthread
 else
 LIB_EXT := so
 SHARED_FLAGS := -shared
 STAGE_LIB_PATH ?= $(abspath $(BUILD))/libgarnet_afmf_layer.so
-LDLIBS := -lpthread
+LDLIBS := -lpthread -ldl
 endif
 
 LAYER_LIB := $(BUILD)/libgarnet_afmf_layer.$(LIB_EXT)
@@ -28,12 +37,12 @@ SPV_OUTS := $(addprefix $(BUILD)/spv/,$(addsuffix .spv,$(SHADERS)))
 all: layer manifest
 
 $(BUILD) $(BUILD)/spv:
-	mkdir -p "$@"
+	mkdir -p "$@" "$(BUILD)/.lto-cache"
 
 layer: $(LAYER_LIB)
 
-$(LAYER_LIB): garnet_afmf_layer.c garnet_afmf_layer.h garnet_afmf_policy_pure.h garnet_afmf_shaders.h ../garnet-fx/garnet_mlfg.h | $(BUILD)
-	$(CC) $(CPPFLAGS) $(CFLAGS_COMMON) $(SHARED_FLAGS) $< $(LDFLAGS) $(LDLIBS) -o $@
+$(LAYER_LIB): garnet_afmf_layer.c garnet_afmf_layer.h garnet_afmf_policy_pure.h garnet_afmf_shaders.h ../garnet-fx/garnet_mlfg.h ../garnet-fx/garnet_fx_config_pure.h ../garnet-fx/garnet_plugin_host.h ../garnet-fx/garnet_plugin_host.c | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS_COMMON) $(SHARED_FLAGS) $< ../garnet-fx/garnet_plugin_host.c $(LDFLAGS) $(LDLIBS) -o $@
 
 manifest: $(LAYER_JSON)
 
@@ -49,8 +58,8 @@ shaders: $(SPV_OUTS)
 $(BUILD)/test-afmf-policy: tests/test_afmf_policy.c garnet_afmf_policy_pure.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS_TEST) -I. "$<" -lm -o "$@"
 
-$(BUILD)/test-afmf-layer: tests/test_afmf_layer.c garnet_afmf_layer.c garnet_afmf_layer.h garnet_afmf_policy_pure.h garnet_afmf_shaders.h | $(BUILD)
-	$(CC) $(CPPFLAGS) $(CFLAGS_TEST) -I. "$<" garnet_afmf_layer.c $(LDLIBS) -lm -o "$@"
+$(BUILD)/test-afmf-layer: tests/test_afmf_layer.c garnet_afmf_layer.c garnet_afmf_layer.h garnet_afmf_policy_pure.h garnet_afmf_shaders.h ../garnet-fx/garnet_fx_config_pure.h ../garnet-fx/garnet_plugin_host.h ../garnet-fx/garnet_plugin_host.c | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS_TEST) -I. "$<" garnet_afmf_layer.c ../garnet-fx/garnet_plugin_host.c $(LDLIBS) -lm -o "$@"
 
 $(BUILD)/test-afmf-shaders: tests/test_afmf_shaders.c garnet_afmf_shaders.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS_TEST) -I. "$<" -o "$@"

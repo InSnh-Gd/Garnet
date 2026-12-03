@@ -19,8 +19,6 @@
 
 namespace garnet_primary_fb_internal {
 
-extern IOLock                      *gPrimaryFbRegLock;
-extern AMDGarnetPrimaryFramebuffer *gPrimaryFb;
 extern volatile uint32_t            gSystemTransitionsBlocked;
 
 struct PrimaryHwCookie {
@@ -29,8 +27,9 @@ struct PrimaryHwCookie {
     const char                    *tag { "primaryfb" };
 };
 
-void                         ensure_primary_fb_lock();
 AMDGarnetPrimaryFramebuffer *retain_primary_fb();
+AMDGarnetPrimaryFramebuffer *retain_primary_fb_for_driver(GarnetDriver *driver);
+AMDGarnetPrimaryFramebuffer *retain_primary_fb_for_gpu(uint32_t gpuIdx);
 uint64_t                     fb_now_ns();
 rdna4modeset::Hw             make_modeset_hw(PrimaryHwCookie *cookie);
 rdna4ddcpad::DdcPadHw        make_ddc_pad_hw(PrimaryHwCookie *cookie);

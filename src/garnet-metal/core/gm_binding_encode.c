@@ -216,20 +216,20 @@ bool gm_res_track_add(gm_res_track_list_t *l, uintptr_t id) {
 int gm_bindless_heap_init(gm_bindless_heap_t *h, uint32_t capacity) {
     if (!h) return -EINVAL;
     memset(h, 0, sizeof(*h));
-    gm_mutex_init(&h->mu, GM_LOCK_RANK_POOL, "bindless_mu");
+    gm_fast_mutex_init(&h->mu, GM_LOCK_RANK_POOL, "bindless_mu");
     return rdna4x_v4_slot_alloc_init(&h->alloc, capacity);
 }
 
 void gm_bindless_heap_destroy(gm_bindless_heap_t *h) {
     if (!h) return;
-    gm_mutex_lock(&h->mu);
+    gm_fast_mutex_lock(&h->mu);
     free(h->retired);
     h->retired = NULL;
     h->nretired = 0u;
     h->retire_cap = 0u;
     rdna4x_v4_slot_alloc_destroy(&h->alloc);
-    gm_mutex_unlock(&h->mu);
-    gm_mutex_destroy(&h->mu);
+    gm_fast_mutex_unlock(&h->mu);
+    gm_fast_mutex_destroy(&h->mu);
 }
 
 static uint32_t gm_bindless_reap_locked(gm_bindless_heap_t *h, uint64_t completed_serial) {
@@ -249,29 +249,29 @@ static uint32_t gm_bindless_reap_locked(gm_bindless_heap_t *h, uint64_t complete
 
 uint32_t gm_bindless_heap_reap(gm_bindless_heap_t *h, uint64_t completed_serial) {
     if (!h) return 0u;
-    gm_mutex_lock(&h->mu);
+    gm_fast_mutex_lock(&h->mu);
     uint32_t r = gm_bindless_reap_locked(h, completed_serial);
-    gm_mutex_unlock(&h->mu);
+    gm_fast_mutex_unlock(&h->mu);
     return r;
 }
 
 uint32_t gm_bindless_heap_alloc(gm_bindless_heap_t *h, uint64_t completed_serial) {
     if (!h) return 0u;
-    gm_mutex_lock(&h->mu);
+    gm_fast_mutex_lock(&h->mu);
     (void)gm_bindless_reap_locked(h, completed_serial);
     uint32_t slot = rdna4x_v4_slot_alloc_take(&h->alloc);
-    gm_mutex_unlock(&h->mu);
+    gm_fast_mutex_unlock(&h->mu);
     return slot;
 }
 
 void gm_bindless_heap_retire(gm_bindless_heap_t *h, uint32_t slot, uint64_t retire_serial) {
     if (!h || slot == 0u) return;
-    gm_mutex_lock(&h->mu);
+    gm_fast_mutex_lock(&h->mu);
     if (h->nretired == h->retire_cap) {
         size_t nc = h->retire_cap ? h->retire_cap * 2u : 64u;
         gm_bindless_retire_t *nr = (gm_bindless_retire_t *)realloc(h->retired, nc * sizeof(*nr));
         if (!nr) {
-            gm_mutex_unlock(&h->mu);
+            gm_fast_mutex_unlock(&h->mu);
             return;
         }
         h->retired = nr;
@@ -281,5 +281,5 @@ void gm_bindless_heap_retire(gm_bindless_heap_t *h, uint32_t slot, uint64_t reti
         .slot = slot,
         .retire_serial = retire_serial,
     };
-    gm_mutex_unlock(&h->mu);
+    gm_fast_mutex_unlock(&h->mu);
 }

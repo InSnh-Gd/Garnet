@@ -1096,6 +1096,7 @@ static BOOL gm_v4_translate_stage_cached(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
                        (!lctx || (!lctx->deps.count && !lctx->dynlibs.count)) &&
                        !(noFold && strcmp(noFold, "1") == 0));
     if (noFold && strcmp(noFold, "1") == 0) rtOpts |= RDNA4X_V4_OPT_NO_FOLD_MATMUL2D;
+    rtOpts = rdna4x_v4_apply_fastpath_env(rtOpts, garnet_getenv("GARNET_NATIVE_FASTPATH", NULL));
     return rdna4x_v4_translate_worker(air, fn.name ?: @"", sha, lctx,
                                       rtOpts, wantMatmul, spvOut, metaDataOut, metaOut, err);
 }

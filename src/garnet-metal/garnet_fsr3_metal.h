@@ -2,6 +2,7 @@
 #define GARNET_FSR3_METAL_H
 
 #include "../garnet-fx/garnet_fsr3_effect.h"
+#include "../garnet-fx/garnet_fx_config_pure.h"
 
 @class RDNA4CommandBuffer;
 
@@ -39,6 +40,7 @@ typedef enum {
        preExposure:(float)preExposure;
 @end
 
+GARNET_INTERNAL_EXTERN garnet_fx_resolved_config_t garnet_fx_process_config(void);
 GARNET_INTERNAL_EXTERN BOOL garnet_fx_available(BOOL interpolation);
 GARNET_INTERNAL_EXTERN BOOL garnet_fx_denoised_available(void);
 

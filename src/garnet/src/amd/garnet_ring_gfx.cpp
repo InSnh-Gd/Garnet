@@ -253,6 +253,9 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
     if (hasFence && (fenceAddr & 7ull) != 0ull) return kIOReturnBadArgument;
 
     ScopedLock rl(gRingLock);
+    if (__atomic_load_n(&s->faulted, __ATOMIC_ACQUIRE) || __atomic_load_n(&s->poisoned, __ATOMIC_ACQUIRE)) {
+        return kIOReturnAborted;
+    }
     const uint64_t retired = gfx_seq_read();
     const uint64_t nowNs = n1c_now_ns();
     const uint64_t nextSeq = __atomic_load_n(&gGfxEmitted, __ATOMIC_RELAXED) + 1ull;
@@ -361,7 +364,8 @@ IOReturn ring_submit_kernel(uint32_t vmid, uint64_t ibVa, uint32_t ibBytes, uint
     return kIOReturnSuccess;
 }
 
-IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired) {
+IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired,
+                      const bool *abortFlag) {
     const uint64_t startNs = n1c_now_ns();
     const uint64_t capNs = wait_timeout_ns(timeoutNs);
     const bool irqOn = n1c_irq_wait_enabled(gCtx);
@@ -379,6 +383,7 @@ IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired)
             return kIOReturnSuccess;
         }
         if (n1c_hung()) return kIOReturnAborted;
+        if (abortFlag && __atomic_load_n(abortFlag, __ATOMIC_ACQUIRE)) return kIOReturnAborted;
 
         const uint64_t elapsed = (nowNs >= startNs) ? (nowNs - startNs) : 0ull;
         if (elapsed >= capNs) {
@@ -702,10 +707,12 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs, uin
 
     Session *s = session_acquire(ref);
     if (!s) return kIOReturnNotOpen;
-    if (__atomic_load_n(&s->poisoned, __ATOMIC_ACQUIRE)) {
+    if (__atomic_load_n(&s->poisoned, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&s->faulted, __ATOMIC_ACQUIRE)) {
         IOLockUnlock(s->lock);
         return kIOReturnAborted;
     }
+    const bool *faultFlag = &s->faulted;
 
     if (seq_is_vcn(targetSeq)) {
         if (!gCtx) { IOLockUnlock(s->lock); return kIOReturnNotReady; }
@@ -727,7 +734,7 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs, uin
         IOLockUnlock(s->lock);
 
         uint64_t retired = 0ull;
-        const IOReturn rc = kcq_wait(raw, timeoutNs, &retired);
+        const IOReturn rc = kcq_wait(raw, timeoutNs, &retired, faultFlag);
         if (rc == kIOReturnSuccess) {
             const uint64_t curEmitted = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
             out[0] = 0ull;
@@ -740,7 +747,7 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs, uin
             if (hrc != kIOReturnSuccess) return hrc;
             Session *checkS = session_acquire(ref);
             if (!checkS) return kIOReturnNotReady;
-            const bool poisoned = checkS->poisoned;
+            const bool poisoned = checkS->poisoned || checkS->faulted;
             IOLockUnlock(checkS->lock);
             if (poisoned || n1c_hung()) return kIOReturnAborted;
 
@@ -768,7 +775,7 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs, uin
     IOLockUnlock(s->lock);
 
     uint64_t retired = 0ull;
-    const IOReturn rc = wait_gfx_seq(resolved, timeoutNs, &retired);
+    const IOReturn rc = wait_gfx_seq(resolved, timeoutNs, &retired, faultFlag);
     if (rc == kIOReturnSuccess) {
         const uint64_t curEmitted = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
         out[0] = 0ull;
@@ -781,7 +788,7 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs, uin
         if (hrc != kIOReturnSuccess) return hrc;
         Session *checkS = session_acquire(ref);
         if (!checkS) return kIOReturnNotReady;
-        const bool poisoned = checkS->poisoned;
+        const bool poisoned = checkS->poisoned || checkS->faulted;
         IOLockUnlock(checkS->lock);
         if (poisoned || n1c_hung()) return kIOReturnAborted;
 

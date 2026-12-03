@@ -61,8 +61,8 @@
     NSString *_label;
 }
 - (instancetype)initWithLayout:(RDNA4ArgumentLayout *)layout device:(id)device;
-- (RDNA4ArgumentLayout *)rdna4Layout;
-- (void)rdna4ValidateRange:(NSRange)range type:(MTLDataType)type;
+- (RDNA4ArgumentLayout *)rdna4Layout GM_OBJC_DIRECT;
+- (void)rdna4ValidateRange:(NSRange)range type:(MTLDataType)type GM_OBJC_DIRECT;
 @end
 
 @interface RDNA4ArgumentSamplerAlias : NSObject

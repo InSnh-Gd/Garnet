@@ -7,6 +7,7 @@ BUILD ?= $(or $(TMPDIR),/tmp)/garnet-opencl
 VK_INCLUDE ?=
 INSTALL_NAME ?= /usr/local/lib/libgarnetopencl.dylib
 SIGN_ID ?= -
+GARNET_OPT_BASELINE ?= 0
 
 SRCS := \
 	garnet_cl_icd.c \
@@ -30,8 +31,15 @@ COMMON_FLAGS := $(CPPFLAGS) $(VK_INC_FLAG) -I. $(CFLAGS) \
 
 ifeq ($(UNAME_S),Darwin)
 LIB_OUT := $(BUILD)/libgarnetopencl.dylib
-TARGET_FLAGS := -target $(TARGET)
-LINK_FLAGS := -dynamiclib -install_name "$(INSTALL_NAME)" -Wl,-dead_strip -framework CoreFoundation -framework IOKit -lpthread
+ifeq ($(GARNET_OPT_BASELINE),1)
+OPT_FLAGS :=
+OPT_LINK :=
+else
+OPT_FLAGS := -march=x86-64-v3 -flto=thin
+OPT_LINK := -flto=thin -Wl,-cache_path_lto,$(BUILD)/.lto-cache
+endif
+TARGET_FLAGS := -target $(TARGET) $(OPT_FLAGS)
+LINK_FLAGS := -dynamiclib -install_name "$(INSTALL_NAME)" $(OPT_LINK) -Wl,-dead_strip -framework CoreFoundation -framework IOKit -lpthread
 else
 LIB_OUT := $(BUILD)/libgarnetopencl.so
 TARGET_FLAGS :=
@@ -45,7 +53,7 @@ all: lib
 lib: $(LIB_OUT)
 
 $(BUILD):
-	mkdir -p "$(BUILD)"
+	mkdir -p "$(BUILD)" "$(BUILD)/.lto-cache"
 
 $(LIB_OUT): $(SRCS) $(HEADERS) garnet.icd Makefile | $(BUILD)
 	$(CC) $(TARGET_FLAGS) $(COMMON_FLAGS) $(SRCS) $(LDFLAGS) $(LINK_FLAGS) -o "$@"

@@ -65,6 +65,9 @@ TESTS += $(BUILD)/sdma_user_ring_test
 TESTS += $(BUILD)/iosurface_shadow_test
 TESTS += $(BUILD)/kernel_tiers_test
 TESTS += $(BUILD)/native_disp_test
+TESTS += $(BUILD)/utcl2_fault_test
+TESTS += $(BUILD)/vrr_pacing_test
+TESTS += $(BUILD)/garnet_instance_table_test
 HOST_ARCH := $(shell uname -m)
 DML21_DIR := $(SRC)/dcn/dml21
 include $(DML21_DIR)/sources.mk
@@ -514,6 +517,15 @@ $(BUILD)/kernel_tiers_test: kernel_tiers_test.cpp $(SRC)/amd/timeline_syncobj.cp
 
 $(BUILD)/native_disp_test: native_disp_test.cpp $(SRC)/amd/native_disp_pure.h $(SRC)/amd/native_disp_flow.h $(SRC)/GarnetMetalOps.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
+
+$(BUILD)/utcl2_fault_test: utcl2_fault_test.cpp $(SRC)/amd/utcl2_fault_pure.h $(SRC)/amd/rdna4_vmid_pool.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) utcl2_fault_test.cpp -o $@
+
+$(BUILD)/vrr_pacing_test: vrr_pacing_test.cpp $(SRC)/dcn/vrr_pacing_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) vrr_pacing_test.cpp -o $@
+
+$(BUILD)/garnet_instance_table_test: garnet_instance_table_test.cpp $(SRC)/amd/garnet_instance_table.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) garnet_instance_table_test.cpp -o $@
 
 $(LIVERASTER_TEST): dcn_liveraster_test.cpp ../../dcn41/dcn41_core.c ../../dcn41/dcn41_otg.c | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) -x c++ $< ../../dcn41/dcn41_core.c ../../dcn41/dcn41_otg.c -o $@

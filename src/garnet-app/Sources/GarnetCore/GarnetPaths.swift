@@ -29,6 +29,11 @@ public enum GarnetPaths {
     public static let launchAgentsDir = "/Library/LaunchAgents"
     public static let vulkanEnvAgentLabel = "com.garnet.vulkan-env"
     public static let vulkanEnvAgentPath = "/Library/LaunchAgents/com.garnet.vulkan-env.plist"
+    public static let cacheJanitorAgentLabel = "org.garnet.cache-janitor"
+    public static let userCacheJanitorAgentRelPath = "Library/LaunchAgents/org.garnet.cache-janitor.plist"
+    public static let userPersistentCacheRelPath = "Library/Caches/org.garnet"
+    public static let sharedPipeCacheDir = "/private/var/tmp"
+    public static let sharedPipeCachePrefix = "garnet-pipecache.bin"
 
     public static let supportRoot = "/Library/Application Support/Garnet"
     public static let nativeSupportDir = "/Library/Application Support/Garnet/native"
@@ -45,6 +50,8 @@ public enum GarnetPaths {
     public static let recoveryScriptPath = "/Library/Application Support/Garnet/native/recover-uninstall.sh"
     public static let selfContainedCLIPath = "/Library/Application Support/Garnet/native/garnetctl"
     public static let userAppProfilesRelPath = "Library/Application Support/Garnet/app-profiles.json"
+    public static let userFXConfigRelPath = "Library/Application Support/Garnet/fx-config.json"
+    public static let userFXPluginsRelPath = "Library/Application Support/Garnet/Plugins"
 
     public static let logsDir = "/Library/Logs/Garnet"
     public static let recoveryLogPath = "/Library/Logs/Garnet/recovery.log"

@@ -134,11 +134,68 @@ GARNET_INTERNAL VkResult rdna4_create_image_view(const VkImageViewCreateInfo *ci
     return RDNA4R.coreDev.vk.create_image_view(RDNA4R.dev, ci, NULL, out);
 }
 
+static gm_layout_use_t gm_layout_to_use(VkImageLayout layout) {
+    switch (layout) {
+    case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:         return GM_LAYOUT_USE_COLOR_ATT;
+    case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL: return GM_LAYOUT_USE_DEPTH_STENCIL;
+    case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:  return GM_LAYOUT_USE_DEPTH_STENCIL_RO;
+    case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:         return GM_LAYOUT_USE_SHADER_READ;
+    case VK_IMAGE_LAYOUT_GENERAL:                          return GM_LAYOUT_USE_STORAGE;
+    case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:             return GM_LAYOUT_USE_TRANSFER_SRC;
+    case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:             return GM_LAYOUT_USE_TRANSFER_DST;
+    case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:                  return GM_LAYOUT_USE_PRESENT;
+    default:                                               return GM_LAYOUT_USE_STORAGE;
+    }
+}
+
 GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImageLayout layout) {
-    if (!cmd || !tex || tex->_img == VK_NULL_HANDLE || tex->_layout == layout) return;
-    if (!RDNA4R.coreDev.vk.cmd_pipeline_barrier) return;
-    gm_layout_barrier_t lb = gm_tex_layout_barrier(tex->_layout, layout, RDNA4R.unifiedLayouts ? true : false);
+    if (!cmd || !tex || tex->_img == VK_NULL_HANDLE) return;
+    const bool unified = gm_dr_unified_layouts_enabled(&RDNA4R.coreDev);
     const RDNA4Fmt *f = rdna4_fmt(tex->_pf);
+    const VkImageAspectFlags aspect = f ? f->barrierAspect : VK_IMAGE_ASPECT_COLOR_BIT;
+
+    if (unified && layout != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+        if (tex->_layoutTracker.image != tex->_img) {
+            gm_dr_tracker_init(&tex->_layoutTracker, tex->_img, aspect, true);
+            tex->_layoutTracker.current_layout = tex->_layout;
+        }
+        VkImageMemoryBarrier2 b2;
+        memset(&b2, 0, sizeof(b2));
+        if (gm_dr_plan_layout_transition(&tex->_layoutTracker, gm_layout_to_use(layout), false, &b2)) {
+            b2.subresourceRange.baseMipLevel = 0u;
+            b2.subresourceRange.levelCount = (uint32_t)(tex->_mips ? tex->_mips : 1u);
+            b2.subresourceRange.baseArrayLayer = 0u;
+            b2.subresourceRange.layerCount = (uint32_t)(tex->_arr ? tex->_arr : 1u);
+            if (RDNA4R.coreDev.vk.cmd_pipeline_barrier2) {
+                VkDependencyInfo dep = {
+                    .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                    .imageMemoryBarrierCount = 1u,
+                    .pImageMemoryBarriers = &b2,
+                };
+                RDNA4R.coreDev.vk.cmd_pipeline_barrier2(cmd, &dep);
+            } else if (RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
+                gm_layout_barrier_t lb = gm_tex_layout_barrier(tex->_layout, b2.newLayout, true);
+                VkImageMemoryBarrier b = {
+                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                    .srcAccessMask = lb.src_access,
+                    .dstAccessMask = lb.dst_access,
+                    .oldLayout = b2.oldLayout,
+                    .newLayout = b2.newLayout,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = tex->_img,
+                    .subresourceRange = b2.subresourceRange,
+                };
+                RDNA4R.coreDev.vk.cmd_pipeline_barrier(cmd, lb.src_stage, lb.dst_stage, 0u,
+                                                       0u, NULL, 0u, NULL, 1u, &b);
+            }
+        }
+        tex->_layout = tex->_layoutTracker.current_layout;
+        return;
+    }
+
+    if (tex->_layout == layout || !RDNA4R.coreDev.vk.cmd_pipeline_barrier) return;
+    gm_layout_barrier_t lb = gm_tex_layout_barrier(tex->_layout, layout, false);
     VkImageMemoryBarrier b = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = lb.src_access,
@@ -149,7 +206,7 @@ GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImag
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .image = tex->_img,
         .subresourceRange = {
-            .aspectMask = f ? f->barrierAspect : VK_IMAGE_ASPECT_COLOR_BIT,
+            .aspectMask = aspect,
             .baseMipLevel = 0u,
             .levelCount = (uint32_t)(tex->_mips ? tex->_mips : 1u),
             .baseArrayLayer = 0u,
@@ -284,6 +341,41 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
     if ((mu & MTLTextureUsageShaderWrite) && !isDS && !isBC) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     if ((mu == MTLTextureUsageUnknown || (mu & MTLTextureUsageRenderTarget)) && !isBC) {
         usage |= isDS ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    }
+
+    if (d.storageMode == MTLStorageModeMemoryless) {
+        const bool allowInput = gm_dr_local_read_enabled(&RDNA4R.coreDev);
+        VkImageUsageFlags memlessReq = 0u;
+        if (mu & MTLTextureUsageShaderWrite) {
+            memlessReq |= VK_IMAGE_USAGE_STORAGE_BIT;
+        }
+        if ((mu & MTLTextureUsageRenderTarget) || mu == MTLTextureUsageUnknown) {
+            memlessReq |= isDS ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                               : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        }
+        if (mu & MTLTextureUsageShaderRead) {
+            /* With dynamic_rendering_local_read, ShaderRead maps to INPUT_ATTACHMENT_BIT;
+             * without local_read, propagate SAMPLED_BIT so gm_memoryless_plan fails closed. */
+            memlessReq |= allowInput ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT
+                                     : VK_IMAGE_USAGE_SAMPLED_BIT;
+        }
+        gm_memoryless_req_t mreq = {
+            .storage_mode = GM_MTL_STORAGE_MEMORYLESS,
+            .requested_usage = memlessReq,
+            .memory_type_bits = 0xFFFFFFFFu,
+            .sample_count = (uint32_t)(d.sampleCount ?: 1u),
+            .is_depth_stencil = isDS ? true : false,
+            .allow_input_attachment = allowInput,
+        };
+        gm_memoryless_plan_t mplan;
+        if (!gm_memoryless_plan(RDNA4R.ok ? &RDNA4R.mp : NULL, &mreq, &mplan)) {
+            if (err) {
+                *err = rdna4_err(41, [NSString stringWithFormat:@"memoryless texture rejected: %s",
+                                      mplan.reject_reason ? mplan.reject_reason : "invalid usage"]);
+            }
+            return NO;
+        }
+        usage = mplan.effective_usage;
     }
 
     VkImageCreateFlags flags = 0u;
@@ -435,7 +527,25 @@ static BOOL gm_upload_buffer_to_2d_image(RDNA4Texture *tex, VkBuffer srcBuf,
             _heapAllocId = aid;
             [heap rdna4TrackResource:self];
         } else {
-            int mt = rdna4_find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            int mt = -1;
+            if (_sm == MTLStorageModeMemoryless) {
+                gm_memoryless_req_t mreq = {
+                    .storage_mode = GM_MTL_STORAGE_MEMORYLESS,
+                    .requested_usage = plan.create.usage,
+                    .memory_type_bits = mr.memoryTypeBits,
+                    .sample_count = (uint32_t)(_samples ?: 1u),
+                    .is_depth_stencil = plan.isDS ? true : false,
+                    .allow_input_attachment = gm_dr_local_read_enabled(&RDNA4R.coreDev),
+                };
+                gm_memoryless_plan_t mplan;
+                if (gm_memoryless_plan(&RDNA4R.mp, &mreq, &mplan) && mplan.valid) {
+                    mt = mplan.memory_type_index;
+                    _memoryless = YES;
+                }
+            }
+            if (mt < 0) {
+                mt = rdna4_find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            }
             BOOL dedicated = prefersDedicated || requiresDedicated;
             BOOL acquired = (mt >= 0 && rdna4_mem_alloc((uint32_t)mt, mr, NO, dedicated, VK_NULL_HANDLE, image, &_mem) == VK_SUCCESS);
             if (!acquired && dedicated && !requiresDedicated) {
@@ -448,6 +558,8 @@ static BOOL gm_upload_buffer_to_2d_image(RDNA4Texture *tex, VkBuffer srcBuf,
             }
         }
         _img = image;
+        gm_dr_tracker_init(&_layoutTracker, _img, _aspects,
+                           gm_dr_unified_layouts_enabled(&RDNA4R.coreDev));
         {
             VkImageViewCreateInfo vci = {
                 .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -613,7 +725,25 @@ static BOOL gm_upload_buffer_to_2d_image(RDNA4Texture *tex, VkBuffer srcBuf,
             VkMemoryRequirements mr;
             BOOL prefersDedicated = NO, requiresDedicated = NO;
             rdna4_requirements2(VK_NULL_HANDLE, image, &mr, &prefersDedicated, &requiresDedicated, YES);
-            int mt = rdna4_find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            int mt = -1;
+            if (_sm == MTLStorageModeMemoryless) {
+                gm_memoryless_req_t mreq = {
+                    .storage_mode = GM_MTL_STORAGE_MEMORYLESS,
+                    .requested_usage = plan.create.usage,
+                    .memory_type_bits = mr.memoryTypeBits,
+                    .sample_count = (uint32_t)(_samples ?: 1u),
+                    .is_depth_stencil = plan.isDS ? true : false,
+                    .allow_input_attachment = gm_dr_local_read_enabled(&RDNA4R.coreDev),
+                };
+                gm_memoryless_plan_t mplan;
+                if (gm_memoryless_plan(&RDNA4R.mp, &mreq, &mplan) && mplan.valid) {
+                    mt = mplan.memory_type_index;
+                    _memoryless = YES;
+                }
+            }
+            if (mt < 0) {
+                mt = rdna4_find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            }
             BOOL dedicated = prefersDedicated || requiresDedicated;
             BOOL acquired = (mt >= 0 && rdna4_mem_alloc((uint32_t)mt, mr, NO, dedicated, VK_NULL_HANDLE, image, &_mem) == VK_SUCCESS);
             if (!acquired && dedicated && !requiresDedicated) {
@@ -625,6 +755,8 @@ static BOOL gm_upload_buffer_to_2d_image(RDNA4Texture *tex, VkBuffer srcBuf,
                 return nil;
             }
             _img = image;
+            gm_dr_tracker_init(&_layoutTracker, _img, _aspects,
+                               gm_dr_unified_layouts_enabled(&RDNA4R.coreDev));
             VkImageViewCreateInfo vci = {
                 .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
                 .image = _img,

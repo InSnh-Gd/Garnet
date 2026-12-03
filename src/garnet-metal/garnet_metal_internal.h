@@ -15,6 +15,17 @@
 #define GARNET_INTERNAL_EXTERN extern __attribute__((visibility("hidden")))
 #endif
 
+/* Direct ObjC dispatch for hot internal non-protocol, non-@selector helpers. */
+#if defined(__APPLE__) && defined(__clang__) && defined(__OBJC__)
+#  if __has_attribute(objc_direct)
+#    define GM_OBJC_DIRECT __attribute__((objc_direct))
+#  else
+#    define GM_OBJC_DIRECT
+#  endif
+#else
+#  define GM_OBJC_DIRECT
+#endif
+
 #ifndef RDNA4_LAZY
 #define RDNA4_LAZY 1
 #endif
@@ -178,6 +189,10 @@ GARNET_VK_PROC_LIST(GARNET_DECL_VK_PROC)
 #include "core/gm_sdma_blit.h"
 #include "core/gm_states_residency.h"
 #include "core/gm_timeline_sync.h"
+#include "core/gm_dynamic_render.h"
+#include "core/gm_shader_object.h"
+#include "core/gm_desc_buffer.h"
+#include "core/gm_hotpath_dispatch.h"
 
 #include "garnet_devcaps.h"
 #include "garnet_gate.h"
@@ -381,6 +396,12 @@ typedef struct {
     uint32_t maxPushDesc;
     BOOL nullDescriptors;
     BOOL unifiedLayouts;
+    BOOL dynamicRendering;
+    BOOL dynamicRenderingLocalRead;
+    BOOL shaderObject;
+    BOOL extendedDynamicState3;
+    BOOL descriptorBuffer;
+    BOOL pipelineBinary;
     BOOL variablePointers;
     BOOL scalarBlockLayout;
     BOOL maintenance4;
@@ -478,6 +499,22 @@ typedef struct {
     gm_timeline_sync_t    timelineSync;
     gm_vram_pressure_state_t vramPressure;
     gm_umq_session_t      umqSession;
+    gm_so_mgr_t           shaderObjMgr;
+    gm_desc_buf_mgr_t     descBufMgr;
+    gm_pm4_shader_cache_t pm4ShaderCache;
+    gm_hotpath_router_t   hotpathRouter;
+    BOOL                  pm4CacheReady;
+    VkBuffer              pm4CodeBuf;
+    VkDeviceMemory        pm4CodeMem;
+    void                 *pm4CodePtr;
+    uint64_t              pm4CodeVa;
+    VkBuffer              pm4IbBuf;
+    VkDeviceMemory        pm4IbMem;
+    void                 *pm4IbPtr;
+    uint64_t              pm4IbVa;
+    uint32_t              pm4IbSize;
+    uint32_t              pm4CtxId;
+    gm_pm4_ib_ring_t      pm4IbRing;
     char                  osVersion[64];
     char                  radvUuid8[16];
 } RDNA4RuntimeFacade;
@@ -552,11 +589,11 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_allow(void);
 GARNET_INTERNAL_EXTERN rdna4dc_caps rdna4_device_caps(void);
 GARNET_INTERNAL_EXTERN rdna4dc_metal3_caps rdna4_metal3_caps(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4_radv_open(NSError **err);
-GARNET_INTERNAL_EXTERN void rdna4_quarantine(id obj, VkResult fault);
+GARNET_INTERNAL_EXTERN GM_COLD void rdna4_quarantine(id obj, VkResult fault);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_now(void);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_resource_uid(_Atomic uint64_t *slot);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_managed_any_dirty_count(void);
-GARNET_INTERNAL_EXTERN void rdna4_verbose_log(const char *fmt, ...);
+GARNET_INTERNAL_EXTERN GM_COLD void rdna4_verbose_log(const char *fmt, ...);
 GARNET_INTERNAL_EXTERN int  rdna4_find_mem(uint32_t bits, VkMemoryPropertyFlags req);
 GARNET_INTERNAL_EXTERN BOOL rdna4_requirements2(VkBuffer buf, VkImage img,
                                                 VkMemoryRequirements *mrOut,
@@ -949,6 +986,8 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     BOOL _iosLinearCached;
     BOOL _vsOwned;
     BOOL _allowGpuOpt;
+    BOOL _memoryless;
+    gm_image_layout_tracker_t _layoutTracker;
     uint32_t _swizzlePacked;
     uint64_t _vsId;
     _Atomic uint64_t _v4ResId;
@@ -1097,11 +1136,11 @@ GARNET_INTERNAL_EXTERN void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t
 - (void)setLabel:(NSString *)l;
 - (BOOL)supportArgumentBuffers;
 - (VkSampler)vkSampler;
-- (uint64_t)rdna4ResourceId;
+- (uint64_t)rdna4ResourceId GM_OBJC_DIRECT;
 - (id)rdna4ArgumentIdentity;
-- (BOOL)rdna4PixelCoordinates;
-- (VkSampler)rdna4SamplerComparison:(BOOL)cmp normalizedCoordinates:(BOOL)norm error:(NSError **)err;
-- (VkSampler)rdna4SamplerComparison:(BOOL)cmp error:(NSError **)err;
+- (BOOL)rdna4PixelCoordinates GM_OBJC_DIRECT;
+- (VkSampler)rdna4SamplerComparison:(BOOL)cmp normalizedCoordinates:(BOOL)norm error:(NSError **)err GM_OBJC_DIRECT;
+- (VkSampler)rdna4SamplerComparison:(BOOL)cmp error:(NSError **)err GM_OBJC_DIRECT;
 - (RDNA4SamplerState *)rdna4Binding:(NSError **)err;
 - (RDNA4SamplerState *)rdna4BindingWithLODMinClamp:(float)a lodMaxClamp:(float)b error:(NSError **)err;
 @end
@@ -1117,8 +1156,8 @@ typedef RDNA4SamplerState RDNA4SamplerBinding;
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLDepthStencilDescriptor *)d;
 - (void)setLabel:(NSString *)l;
-- (const gm_depth_stencil_state_t *)rdna4State;
-- (const RDNA4DSInfo *)rdna4Info;
+- (const gm_depth_stencil_state_t *)rdna4State GM_OBJC_DIRECT;
+- (const RDNA4DSInfo *)rdna4Info GM_OBJC_DIRECT;
 @end
 
 @interface RDNA4Fence : NSObject {

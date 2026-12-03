@@ -157,6 +157,8 @@ struct DetailView: View {
                 AppsTuningView(model: model)
             case .vulkan:
                 VulkanRoutingView(model: model)
+            case .metalfx:
+                MetalFXPluginsView(model: model)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -169,6 +171,7 @@ enum GarnetSection: String, CaseIterable, Identifiable {
     case status
     case apps
     case vulkan
+    case metalfx
 
     var id: String { rawValue }
 
@@ -179,6 +182,7 @@ enum GarnetSection: String, CaseIterable, Identifiable {
         case .status: return "Status & Denylist"
         case .apps: return "Apps & Tuning"
         case .vulkan: return "Vulkan & OpenGL"
+        case .metalfx: return "MetalFX & Plugins"
         }
     }
 
@@ -189,6 +193,7 @@ enum GarnetSection: String, CaseIterable, Identifiable {
         case .status: return "stethoscope"
         case .apps: return "speedometer"
         case .vulkan: return "cube.transparent"
+        case .metalfx: return "sparkles.rectangle.stack"
         }
     }
 }
@@ -220,6 +225,20 @@ final class GarnetAppModel: ObservableObject {
     @Published var openglActionFailed: Bool = false
     @Published var openglSelfTestResult: OpenGLSelfTestResult?
     @Published var isRunningOpenGLSelfTest: Bool = false
+
+    @Published var cacheStatus: CacheStatusReport?
+    @Published var isLoadingCacheStatus: Bool = false
+    @Published var isRunningCacheAction: Bool = false
+    @Published var cacheActionMessage: String = ""
+    @Published var cacheActionFailed: Bool = false
+
+    @Published var fxConfig: FXConfig = FXConfig()
+    @Published var installedFXPlugins: [FXInstalledPlugin] = []
+    @Published var fxProbeResults: [String: FXPluginProbeResult] = [:]
+    @Published var fxActionMessage: String = ""
+    @Published var fxActionFailed: Bool = false
+    @Published var pendingQuarantineInspection: FXPluginStaticInspection?
+    @Published var pendingQuarantineSourceURL: URL?
 
     @Published var installVulkanICD: Bool = false
     @Published var selectedInstallMode: OpenCoreInstallMode = .auxkc
@@ -310,7 +329,7 @@ final class GarnetAppModel: ObservableObject {
         let currentEnv = env
         let pURL = payloadURL
         Task { [weak self] in
-            let snap: (vInfo: VerifiedPayloadInfo?, pErr: String?, pf: PreflightReport?, st: RuntimeStatusReport, dl: [DenylistEntry], ap: [AppPerformanceProfile], vk: VulkanRoutingStatus, gl: OpenGLRoutingStatus) = await Task.detached {
+            let snap: (vInfo: VerifiedPayloadInfo?, pErr: String?, pf: PreflightReport?, st: RuntimeStatusReport, dl: [DenylistEntry], ap: [AppPerformanceProfile], vk: VulkanRoutingStatus, gl: OpenGLRoutingStatus, fxc: FXConfig, fxp: [FXInstalledPlugin]) = await Task.detached {
                 var vInfo: VerifiedPayloadInfo?
                 var pErr: String?
                 var pf: PreflightReport?
@@ -329,7 +348,9 @@ final class GarnetAppModel: ObservableObject {
                 let ap = (try? AppColdCacheConfig.load()) ?? []
                 let vk = VulkanRoutingManager.collectStatus(env: currentEnv)
                 let gl = OpenGLRoutingManager.collectStatus(env: currentEnv)
-                return (vInfo, pErr, pf, st, dl, ap, vk, gl)
+                let fxc = (try? FXPluginManager.loadFXConfig()) ?? FXConfig()
+                let fxp = FXPluginManager.listInstalledPlugins(runner: currentEnv.runner)
+                return (vInfo, pErr, pf, st, dl, ap, vk, gl, fxc, fxp)
             }.value
 
             guard let self else { return }
@@ -343,6 +364,8 @@ final class GarnetAppModel: ObservableObject {
             self.vulkanStatus = snap.vk
             self.openglStatus = snap.gl
             self.selectedVulkanWSIMode = snap.vk.wsiPresentMode
+            self.fxConfig = snap.fxc
+            self.installedFXPlugins = snap.fxp
             if !self.ocModeEditedByUser, let pf = snap.pf {
                 self.selectedOCMode = (pf.barRecommendation == .fullBar) ? .full : .modeSmall
             }
@@ -354,6 +377,7 @@ final class GarnetAppModel: ObservableObject {
                 self.powerOptions = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: bootArgs)
             }
             self.refreshEFIPartitions()
+            self.refreshCacheStatus()
         }
     }
 
@@ -1152,6 +1176,151 @@ final class GarnetAppModel: ObservableObject {
             actionLog = prefix + text
         } else {
             actionLog += "\n" + prefix + text
+        }
+    }
+
+    func refreshCacheStatus() {
+        guard !isLoadingCacheStatus else { return }
+        isLoadingCacheStatus = true
+        let currentEnv = env
+        Task { [weak self] in
+            let outcome: Result<CacheStatusReport, Error> = await Task.detached {
+                do {
+                    return .success(try CacheJanitor.collectStatus(env: currentEnv))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            guard let self else { return }
+            self.isLoadingCacheStatus = false
+            switch outcome {
+            case .success(let report):
+                self.cacheStatus = report
+                if self.cacheActionFailed && self.cacheActionMessage.hasPrefix("Cache status scan failed:") {
+                    self.cacheActionFailed = false
+                    self.cacheActionMessage = ""
+                }
+            case .failure(let error):
+                self.cacheActionFailed = true
+                self.cacheActionMessage = "Cache status scan failed: \(error)"
+                self.appendLog("ERROR [Cache Status]: \(error)")
+            }
+        }
+    }
+
+    func setCacheJanitorEnabled(_ enabled: Bool) {
+        guard !isRunningCacheAction else { return }
+        isRunningCacheAction = true
+        cacheActionFailed = false
+        cacheActionMessage = enabled
+            ? "Installing 24h background cache janitor LaunchAgent..."
+            : "Uninstalling 24h background cache janitor LaunchAgent..."
+        let currentEnv = env
+        let fallbackCLI = Self.locateBundledCLI()?.path
+
+        Task { [weak self] in
+            let outcome: Result<(CacheJanitorAgentActionResult, CacheStatusReport?), Error> = await Task.detached {
+                do {
+                    let result: CacheJanitorAgentActionResult
+                    if enabled {
+                        let preferredCLI: String?
+                        if FileManager.default.isExecutableFile(atPath: GarnetPaths.selfContainedCLIPath) {
+                            preferredCLI = GarnetPaths.selfContainedCLIPath
+                        } else {
+                            preferredCLI = fallbackCLI
+                        }
+                        result = try CacheJanitor.installLaunchAgent(cliPath: preferredCLI, env: currentEnv)
+                    } else {
+                        result = try CacheJanitor.uninstallLaunchAgent(env: currentEnv)
+                    }
+                    let updated = try? CacheJanitor.collectStatus(env: currentEnv)
+                    return .success((result, updated))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+
+            guard let self else { return }
+            self.isRunningCacheAction = false
+            switch outcome {
+            case .success(let (res, updated)):
+                if let updated { self.cacheStatus = updated }
+                self.cacheActionFailed = false
+                self.cacheActionMessage = res.message
+                self.appendLog(res.message)
+            case .failure(let error):
+                self.cacheActionFailed = true
+                self.cacheActionMessage = "Cache janitor update failed: \(error)"
+                self.appendLog("ERROR [Cache Janitor]: \(error)")
+            }
+        }
+    }
+
+    func pruneOldCaches() {
+        guard !isRunningCacheAction else { return }
+        isRunningCacheAction = true
+        cacheActionFailed = false
+        cacheActionMessage = "Pruning retired shader and pipeline caches..."
+        let currentEnv = env
+
+        Task { [weak self] in
+            let outcome: Result<(CachePruneReport, CacheStatusReport?), Error> = await Task.detached {
+                do {
+                    let res = try CacheJanitor.prune(options: CacheJanitorOptions(), env: currentEnv)
+                    let updated = try? CacheJanitor.collectStatus(env: currentEnv)
+                    return .success((res, updated))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+
+            guard let self else { return }
+            self.isRunningCacheAction = false
+            switch outcome {
+            case .success(let (res, updated)):
+                if let updated { self.cacheStatus = updated }
+                self.cacheActionFailed = false
+                self.cacheActionMessage = res.message
+                self.appendLog(res.message)
+            case .failure(let error):
+                self.cacheActionFailed = true
+                self.cacheActionMessage = "Cache prune failed: \(error)"
+                self.appendLog("ERROR [Cache Prune]: \(error)")
+            }
+        }
+    }
+
+    func clearActiveCaches() {
+        guard !isRunningCacheAction else { return }
+        isRunningCacheAction = true
+        cacheActionFailed = false
+        cacheActionMessage = "Clearing active shader and pipeline caches atomically..."
+        let currentEnv = env
+
+        Task { [weak self] in
+            let outcome: Result<(CacheClearReport, CacheStatusReport?), Error> = await Task.detached {
+                do {
+                    let res = try CacheJanitor.clear(options: CacheJanitorOptions(), env: currentEnv)
+                    let updated = try? CacheJanitor.collectStatus(env: currentEnv)
+                    return .success((res, updated))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+
+            guard let self else { return }
+            self.isRunningCacheAction = false
+            switch outcome {
+            case .success(let (res, updated)):
+                if let updated { self.cacheStatus = updated }
+                self.cacheActionFailed = false
+                self.cacheActionMessage = res.message
+                self.appendLog(res.message)
+            case .failure(let error):
+                self.cacheActionFailed = true
+                self.cacheActionMessage = "Cache clear failed: \(error)"
+                self.appendLog("ERROR [Cache Clear]: \(error)")
+            }
         }
     }
 

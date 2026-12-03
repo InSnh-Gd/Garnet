@@ -690,7 +690,17 @@ struct GarnetCoreTestsRunner {
         var productVersion = "26.7.2"
         var buildVersion = "25G332"
         var arch = "x86_64"
-        var cpuFeatures = "FPU VME DE PSE"
+        var cpuFeatures = "FPU VME DE PSE AVX1.0 FMA F16C MOVBE POPCNT OSXSAVE"
+        var cpuLeaf7Features = "SMEP BMI1 AVX2 BMI2"
+        var cpuExtFeatures = "SYSCALL XD LZCNT LM"
+        var hwOptionalSysctl: [String: String] = [
+            "hw.optional.avx1_0": "1",
+            "hw.optional.avx2_0": "1",
+            "hw.optional.bmi1": "1",
+            "hw.optional.bmi2": "1",
+            "hw.optional.fma": "1",
+            "hw.optional.f16c": "1",
+        ]
         var csrutilStatus = "System Integrity Protection status: unknown (Custom Configuration).\n\tKext Signing: disabled\n\tFilesystem Protections: disabled"
         var csrutilAuthRootStatus = "Authenticated Root status: enabled\n"
         var optionsIoreg = "\"csr-active-config\" = <03000000>\n\"boot-args\" = \"garnet=1\""
@@ -768,6 +778,18 @@ struct GarnetCoreTestsRunner {
                 }
                 if arguments.contains("kern.boottime") {
                     return CommandResult(exitCode: 0, stdout: "{ sec = 1764000000, usec = 0 }\n", stderr: "")
+                }
+                if arguments.contains("machdep.cpu.leaf7_features") {
+                    return CommandResult(exitCode: 0, stdout: cpuLeaf7Features, stderr: "")
+                }
+                if arguments.contains("machdep.cpu.extfeatures") {
+                    return CommandResult(exitCode: 0, stdout: cpuExtFeatures, stderr: "")
+                }
+                if let key = arguments.last, key.hasPrefix("hw.optional.") {
+                    if let val = hwOptionalSysctl[key] {
+                        return CommandResult(exitCode: 0, stdout: val + "\n", stderr: "")
+                    }
+                    return CommandResult(exitCode: 1, stdout: "", stderr: "sysctl: unknown oid '\(key)'")
                 }
                 return CommandResult(exitCode: 0, stdout: cpuFeatures, stderr: "")
             }
@@ -1131,9 +1153,46 @@ struct GarnetCoreTestsRunner {
         check("Preflight blocks arm64", PreflightChecker.run(env: env, payloadURL: fix.payloadDir).overallStatus == .blocked)
         mock.arch = "x86_64"
 
-        mock.cpuFeatures = "FPU VME VMM"
+        mock.cpuFeatures = "FPU VME VMM AVX1.0 FMA F16C MOVBE POPCNT OSXSAVE"
         check("Preflight blocks VM", PreflightChecker.run(env: env, payloadURL: fix.payloadDir).overallStatus == .blocked)
-        mock.cpuFeatures = "FPU VME SSE"
+        mock.cpuFeatures = "FPU VME DE PSE AVX1.0 FMA F16C MOVBE POPCNT OSXSAVE"
+
+        // Blocked: missing x86_64_v3 CPU features (AVX2, OSXSAVE, LZCNT, hw.optional mismatch)
+        mock.calls.removeAll()
+        mock.cpuLeaf7Features = "SMEP BMI1 BMI2"
+        let noAvx2Rep = PreflightChecker.run(env: env, payloadURL: fix.payloadDir)
+        check("Preflight blocks CPU missing AVX2",
+              noAvx2Rep.overallStatus == .blocked
+              && noAvx2Rep.checks.contains(where: { $0.name == "CPU Instruction Set (x86_64_v3)" && !$0.passed && $0.detail.contains("AVX2") }))
+        mock.cpuLeaf7Features = "SMEP BMI1 AVX2 BMI2"
+
+        mock.cpuFeatures = "FPU VME DE PSE AVX1.0 FMA F16C MOVBE POPCNT"
+        let noOsxsaveRep = PreflightChecker.run(env: env, payloadURL: fix.payloadDir)
+        check("Preflight blocks CPU missing OSXSAVE",
+              noOsxsaveRep.overallStatus == .blocked
+              && noOsxsaveRep.checks.contains(where: { $0.name == "CPU Instruction Set (x86_64_v3)" && !$0.passed && $0.detail.contains("OSXSAVE") }))
+        mock.cpuFeatures = "FPU VME DE PSE AVX1.0 FMA F16C MOVBE POPCNT OSXSAVE"
+
+        mock.cpuExtFeatures = "SYSCALL XD LM"
+        let noLzcntRep = PreflightChecker.run(env: env, payloadURL: fix.payloadDir)
+        check("Preflight blocks CPU missing LZCNT",
+              noLzcntRep.overallStatus == .blocked
+              && noLzcntRep.checks.contains(where: { $0.name == "CPU Instruction Set (x86_64_v3)" && !$0.passed && $0.detail.contains("LZCNT") }))
+        mock.cpuExtFeatures = "SYSCALL XD LZCNT LM"
+
+        mock.hwOptionalSysctl["hw.optional.avx2_0"] = "0"
+        let badHwOptRep = PreflightChecker.run(env: env, payloadURL: fix.payloadDir)
+        check("Preflight blocks CPU when hw.optional.avx2_0 == 0",
+              badHwOptRep.overallStatus == .blocked
+              && badHwOptRep.checks.contains(where: { $0.name == "CPU Instruction Set (x86_64_v3)" && !$0.passed && $0.detail.contains("hw.optional.avx2_0=0") }))
+        mock.hwOptionalSysctl["hw.optional.avx2_0"] = "1"
+
+        let queriedBogusSysctl = mock.calls.contains(where: { call in
+            call.exe == "/usr/sbin/sysctl" && call.args.contains(where: {
+                $0 == "hw.optional.lzcnt" || $0 == "hw.optional.movbe" || $0 == "hw.optional.popcnt"
+            })
+        })
+        check("Preflight never queries nonexistent hw.optional.{lzcnt,movbe,popcnt}", !queriedBogusSysctl)
 
         // Small-BAR fallback when GarnetPCIBarCompat,RefusedBridgeCount > 0 (and not when 0 or legacy dead string)
         mock.pciCompatIoreg = "\"GarnetPCIBarCompat,MatchMode\" = \"exact-uuid\"\n\"GarnetPCIBarCompat,RefusedBridgeCount\" = 0"
@@ -2192,10 +2251,10 @@ struct GarnetCoreTestsRunner {
 
         check("VerifyManager rejects nested non-direct-PCI GarnetAccelerator", !VerifyManager.hasDirectPCIAccelerator(pciIoreg: "+-o GFX0@0 <class IOPCIDevice>\n  +-o GarnetDriver <class GarnetDriver>\n    +-o GarnetAccelerator <class GarnetAccelerator>\n"))
 
-        mock.cpuFeatures = "FPU VME VMM"
+        mock.cpuFeatures = "FPU VME VMM AVX1.0 FMA F16C MOVBE POPCNT OSXSAVE"
         let verVmOk = VerifyManager.run(vmLoadOnly: true, env: env)
         check("VerifyManager --vm-load-only passes in VM with kmutil + bundle-check", verVmOk.passed && verVmOk.mode == "vm-load-only")
-        mock.cpuFeatures = "FPU VME SSE"
+        mock.cpuFeatures = "FPU VME DE PSE AVX1.0 FMA F16C MOVBE POPCNT OSXSAVE"
         let verVmBare = VerifyManager.run(vmLoadOnly: true, env: env)
         check("VerifyManager --vm-load-only fails on bare metal", !verVmBare.passed)
 
@@ -3906,6 +3965,8 @@ struct GarnetCoreTestsRunner {
             try runAppColdCacheTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runVulkanRoutingTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runOpenGLRoutingTests(tempRoot: tempRoot) { name, result in check(name, result) }
+            try runCacheJanitorTests(tempRoot: tempRoot) { name, result in check(name, result) }
+            try runFXPluginManagerTests(tempRoot: tempRoot)
             try runOptionalReal25G332Checks()
         } catch {
             failed += 1

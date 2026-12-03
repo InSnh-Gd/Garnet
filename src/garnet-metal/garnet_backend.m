@@ -981,6 +981,12 @@ static void gm_sync_radv_facade_from_core(void) {
     RDNA4R.depthClamp = YES;
     RDNA4R.nullDescriptors = d->feats.null_descriptor ? YES : NO;
     RDNA4R.unifiedLayouts = d->feats.unified_image_layouts ? YES : NO;
+    RDNA4R.dynamicRendering = d->feats.dynamic_rendering ? YES : NO;
+    RDNA4R.dynamicRenderingLocalRead = d->feats.dynamic_rendering_local_read ? YES : NO;
+    RDNA4R.shaderObject = d->feats.shader_object ? YES : NO;
+    RDNA4R.extendedDynamicState3 = d->feats.extended_dynamic_state3 ? YES : NO;
+    RDNA4R.descriptorBuffer = d->feats.descriptor_buffer ? YES : NO;
+    RDNA4R.pipelineBinary = d->feats.pipeline_binary ? YES : NO;
     RDNA4R.variablePointers = d->feats.variable_pointers ? YES : NO;
     RDNA4R.scalarBlockLayout = d->feats.scalar_block_layout ? YES : NO;
     RDNA4R.maintenance4 = d->feats.maintenance4 ? YES : NO;
@@ -1017,6 +1023,229 @@ static void gm_sync_radv_facade_from_core(void) {
     char uuidHex[33];
     gm_hex_encode(d->props.pipelineCacheUUID, VK_UUID_SIZE, uuidHex);
     snprintf(RDNA4R.radvUuid8, sizeof(RDNA4R.radvUuid8), "%.8s", uuidHex);
+}
+
+static BOOL gm_alloc_bda_mapped_bo(size_t bytes, VkBuffer *outBuf, VkDeviceMemory *outMem,
+                                   void **outPtr, uint64_t *outVa) {
+    if (outBuf) *outBuf = VK_NULL_HANDLE;
+    if (outMem) *outMem = VK_NULL_HANDLE;
+    if (outPtr) *outPtr = NULL;
+    if (outVa) *outVa = 0ull;
+    if (!RDNA4R.ok || !RDNA4R.bufferAddress || bytes == 0u) return NO;
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    if (!vk->create_buffer || !vk->get_buffer_memory_requirements || !vk->allocate_memory ||
+        !vk->bind_buffer_memory || !vk->map_memory || !vk->get_buffer_device_address) {
+        return NO;
+    }
+
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = (VkDeviceSize)bytes,
+        .usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                 VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (vk->create_buffer(RDNA4R.dev, &bci, NULL, &buf) != VK_SUCCESS || buf == VK_NULL_HANDLE)
+        return NO;
+
+    VkMemoryRequirements mr;
+    memset(&mr, 0, sizeof(mr));
+    vk->get_buffer_memory_requirements(RDNA4R.dev, buf, &mr);
+    int mt = gm_vk_find_mem_type(&RDNA4R.mp, mr.memoryTypeBits,
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0u);
+    if (mt < 0) {
+        if (vk->destroy_buffer) vk->destroy_buffer(RDNA4R.dev, buf, NULL);
+        return NO;
+    }
+
+    VkMemoryAllocateFlagsInfo afi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+    };
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &afi,
+        .allocationSize = mr.size,
+        .memoryTypeIndex = (uint32_t)mt,
+    };
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (vk->allocate_memory(RDNA4R.dev, &mai, NULL, &mem) != VK_SUCCESS || mem == VK_NULL_HANDLE) {
+        if (vk->destroy_buffer) vk->destroy_buffer(RDNA4R.dev, buf, NULL);
+        return NO;
+    }
+    void *ptr = NULL;
+    if (vk->bind_buffer_memory(RDNA4R.dev, buf, mem, 0u) != VK_SUCCESS ||
+        vk->map_memory(RDNA4R.dev, mem, 0u, mr.size, 0u, &ptr) != VK_SUCCESS || !ptr) {
+        if (vk->free_memory) vk->free_memory(RDNA4R.dev, mem, NULL);
+        if (vk->destroy_buffer) vk->destroy_buffer(RDNA4R.dev, buf, NULL);
+        return NO;
+    }
+    VkBufferDeviceAddressInfo bda = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+        .buffer = buf,
+    };
+    uint64_t va = (uint64_t)vk->get_buffer_device_address(RDNA4R.dev, &bda);
+    if (va == 0ull) {
+        if (vk->unmap_memory) vk->unmap_memory(RDNA4R.dev, mem);
+        if (vk->free_memory) vk->free_memory(RDNA4R.dev, mem, NULL);
+        if (vk->destroy_buffer) vk->destroy_buffer(RDNA4R.dev, buf, NULL);
+        return NO;
+    }
+
+    if (outBuf) *outBuf = buf;
+    if (outMem) *outMem = mem;
+    if (outPtr) *outPtr = ptr;
+    if (outVa) *outVa = va;
+    return YES;
+}
+
+/* Real exported Mesa RADV Darwin winsys transport (radv_darwin_scanout.h). */
+typedef int (*gm_radv_rdna4n_call_fn)(VkDevice device, uint32_t sel,
+                                      const uint64_t *sin, uint32_t nsin,
+                                      const void *stin, size_t stinsz,
+                                      uint64_t *sout, uint32_t *nsout,
+                                      void *stout, size_t *stoutsz);
+
+typedef struct {
+    gm_radv_rdna4n_call_fn call_fn;
+    uint32_t               ctx_id;
+} gm_pm4_darwin_transport_t;
+
+static gm_pm4_darwin_transport_t g_pm4Transport = { 0 };
+
+static int gm_pm4_darwin_submit_ib(void *ctx, uint32_t hw_ip_type, uint32_t ctx_id,
+                                   const uint32_t *ib_dw, uint32_t len_dw, uint64_t *out_seq) {
+    gm_pm4_darwin_transport_t *tr = (gm_pm4_darwin_transport_t *)ctx;
+    if (!tr || !tr->call_fn || !ib_dw || len_dw == 0u || !RDNA4R.pm4IbPtr || RDNA4R.pm4IbVa == 0ull)
+        return -1;
+    const uint32_t bytes = len_dw * 4u;
+    if (bytes > RDNA4R.pm4IbSize) return -1;
+
+    uint32_t off = 0u;
+    uint32_t slotTok = UINT32_MAX;
+    if (!gm_pm4_ib_ring_alloc(&RDNA4R.pm4IbRing, bytes, &off, &slotTok)) {
+        /* IB ring is full of unretired GPU work: fail closed to RADV (never overwrite in-flight IBs). */
+        return -1;
+    }
+    memcpy((uint8_t *)RDNA4R.pm4IbPtr + off, ib_dw, bytes);
+    const uint64_t ibVa = RDNA4R.pm4IbVa + (uint64_t)off;
+
+    gm_pm4_compute_submit_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.hdr.abi = RDNA4N_ABI_VERSION;
+    frame.hdr.ctx_id = ctx_id ? ctx_id : tr->ctx_id;
+    frame.hdr.num_ibs = 1u;
+    frame.ib.va_start = ibVa;
+    frame.ib.ib_bytes = bytes;
+    frame.ib.ip_type = hw_ip_type;
+    /* Kernel n1c_submit rejects bit 6 (RDNA4N_IB_FLAG_EMIT_MEM_SYNC) with kIOReturnUnsupported;
+     * use valid kernel-accepted IB flags (0). */
+    frame.ib.flags = 0u;
+
+    uint64_t seqOut = 0ull;
+    uint32_t seqCnt = 1u;
+    int rc = tr->call_fn(RDNA4R.dev, RDNA4N_SEL_SUBMIT,
+                         NULL, 0u, &frame, sizeof(frame),
+                         &seqOut, &seqCnt, NULL, NULL);
+    if (rc != 0 || seqCnt != 1u) {
+        gm_pm4_ib_ring_abort(&RDNA4R.pm4IbRing, slotTok);
+        return -1;
+    }
+    gm_pm4_ib_ring_commit(&RDNA4R.pm4IbRing, slotTok, hw_ip_type, seqOut);
+    if (out_seq) *out_seq = seqOut;
+    return 0;
+}
+
+static int gm_pm4_darwin_wait_seq(void *ctx, uint32_t hw_ip_type, uint64_t seq, uint64_t timeout_ns) {
+    gm_pm4_darwin_transport_t *tr = (gm_pm4_darwin_transport_t *)ctx;
+    if (!tr || !tr->call_fn || seq == 0ull) return 0;
+    const uint64_t sliceNs = (timeout_ns > 0ull && timeout_ns < RDNA4N_WAIT_CAP_NS)
+        ? timeout_ns : RDNA4N_WAIT_CAP_NS;
+    for (uint32_t tries = 0u; tries < 8u; ++tries) {
+        uint64_t in3[3] = { seq, sliceNs, 0ull };
+        uint64_t out3[3] = { 0ull, 0ull, 0ull };
+        uint32_t outCnt = 3u;
+        int rc = tr->call_fn(RDNA4R.dev, RDNA4N_SEL_WAITSEQ,
+                             in3, 3u, NULL, 0u,
+                             out3, &outCnt, NULL, NULL);
+        if (rc != 0) return -1;
+        if (outCnt >= 2u && out3[1] != 0ull) {
+            (void)gm_pm4_ib_ring_reclaim(&RDNA4R.pm4IbRing, hw_ip_type, out3[1]);
+        }
+        if (outCnt >= 1u && out3[0] == 0ull) {
+            (void)gm_pm4_ib_ring_reclaim(&RDNA4R.pm4IbRing, hw_ip_type, seq);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void gm_init_v030_hotpaths(void) {
+    /* Modern RADV managers: shader objects + descriptor buffer rings (automatic legacy fallback). */
+    gm_so_mgr_init(&RDNA4R.shaderObjMgr, &RDNA4R.coreDev);
+    (void)gm_db_mgr_init(&RDNA4R.descBufMgr, &RDNA4R.coreDev,
+                         GM_DB_DEFAULT_RES_RING_BYTES, GM_DB_DEFAULT_SMP_RING_BYTES);
+
+    /* Native GFX12 PM4 VRAM code-heap + IB ring (opt-in via GARNET_NATIVE_PM4=1;
+     * shares RADV's VMID via radv_darwin_rdna4n_call and fails closed to RADV). */
+    const uint32_t gcVer = gm_hotpath_derive_gc_version(RDNA4R.coreDev.props.deviceID);
+    gm_pm4_shader_cache_t *pm4CachePtr = NULL;
+    gm_hotpath_submit_ops_t submitOps;
+    memset(&submitOps, 0, sizeof(submitOps));
+    if (gm_pm4_runtime_enabled(NULL)) {
+        const size_t codeHeapBytes = 4u * 1024u * 1024u;
+        const size_t ibRingBytes = 256u * 1024u;
+        if (gm_alloc_bda_mapped_bo(codeHeapBytes, &RDNA4R.pm4CodeBuf, &RDNA4R.pm4CodeMem,
+                                   &RDNA4R.pm4CodePtr, &RDNA4R.pm4CodeVa)) {
+            char pm4DiskDir[GM_XLATE_PATH_MAX] = { 0 };
+            if (RDNA4R.cachePlan.disk_writes_allowed && RDNA4R.cachePlan.cache_root[0]) {
+                snprintf(pm4DiskDir, sizeof(pm4DiskDir), "%s/pm4-shaders", RDNA4R.cachePlan.cache_root);
+                (void)mkdir(pm4DiskDir, 0700);
+            }
+            if (gm_pm4_shader_cache_init(&RDNA4R.pm4ShaderCache, gcVer, RDNA4R.pm4CodeVa,
+                                         (uint8_t *)RDNA4R.pm4CodePtr, codeHeapBytes,
+                                         GM_PM4_CACHE_DEFAULT_SLOTS,
+                                         pm4DiskDir[0] ? pm4DiskDir : NULL) == GM_PM4_OK) {
+                RDNA4R.pm4CacheReady = YES;
+                pm4CachePtr = &RDNA4R.pm4ShaderCache;
+            }
+        }
+
+        gm_radv_rdna4n_call_fn rdna4nCall = g_radvHandle
+            ? (gm_radv_rdna4n_call_fn)dlsym(g_radvHandle, "radv_darwin_rdna4n_call") : NULL;
+        if (rdna4nCall) {
+            /* Probe whether this Mesa build permits RDNA4N_SEL_CTX + RDNA4N_SEL_WAITSEQ
+             * on RADV's VMID (returns -EPERM on scanout-only Mesa builds -> fail closed). */
+            struct rdna4n_ctx ctxIn = { .op = RDNA4N_CTX_OP_ALLOC, .flags = 0u, .ctx_id = 0u, .priority = 0 };
+            struct rdna4n_ctx ctxOut = { 0 };
+            size_t ctxOutSz = sizeof(ctxOut);
+            uint64_t waitIn[3] = { 0ull, 0ull, 0ull };
+            uint64_t waitOut[3] = { 0ull, 0ull, 0ull };
+            uint32_t waitOutCnt = 3u;
+            if (rdna4nCall(RDNA4R.dev, RDNA4N_SEL_CTX, NULL, 0u, &ctxIn, sizeof(ctxIn),
+                           NULL, NULL, &ctxOut, &ctxOutSz) == 0 &&
+                rdna4nCall(RDNA4R.dev, RDNA4N_SEL_WAITSEQ, waitIn, 3u, NULL, 0u,
+                           waitOut, &waitOutCnt, NULL, NULL) == 0 &&
+                gm_alloc_bda_mapped_bo(ibRingBytes, &RDNA4R.pm4IbBuf, &RDNA4R.pm4IbMem,
+                                       &RDNA4R.pm4IbPtr, &RDNA4R.pm4IbVa)) {
+                RDNA4R.pm4IbSize = (uint32_t)ibRingBytes;
+                RDNA4R.pm4CtxId = ctxOut.ctx_id;
+                gm_pm4_ib_ring_init(&RDNA4R.pm4IbRing, (uint32_t)ibRingBytes);
+                g_pm4Transport.call_fn = rdna4nCall;
+                g_pm4Transport.ctx_id = ctxOut.ctx_id;
+                submitOps.ctx = &g_pm4Transport;
+                submitOps.submit_ib_fn = gm_pm4_darwin_submit_ib;
+                submitOps.wait_seq_fn = gm_pm4_darwin_wait_seq;
+            }
+        }
+    }
+
+    gm_hotpath_router_init(&RDNA4R.hotpathRouter, &RDNA4R.coreDev,
+                           &RDNA4R.shaderObjMgr, &RDNA4R.descBufMgr,
+                           pm4CachePtr, gcVer, &submitOps);
 }
 
 static void gm_open_radv_once(void) {
@@ -1209,6 +1438,7 @@ static void gm_open_radv_once(void) {
     (void)gm_shader_xlate_ctx_init(&RDNA4R.xlateCtx, sysconf(_SC_NPROCESSORS_ONLN),
                                    GARNET_XLATE_POOL_STACK_BYTES,
                                    RDNA4R.cachePlan.xlate_dir, NULL, false);
+    gm_init_v030_hotpaths();
 
     /* Async background cache hygiene: stale-key UUID pruning + inactive RADV dir pruning + 90%->70% trim. */
     if (RDNA4R.cachePlan.cache_root[0]) {

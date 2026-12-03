@@ -100,6 +100,11 @@ typedef struct {
     bool draw_indirect_count;
     bool sampler_filter_minmax;
     bool uniform_buffer_standard_layout;
+    bool dynamic_rendering;
+    bool dynamic_rendering_local_read;
+    bool shader_object;
+    bool descriptor_buffer;
+    bool pipeline_binary;
 } gm_vk_features_t;
 
 typedef struct {
@@ -136,6 +141,7 @@ typedef struct {
 
     VkPhysicalDeviceProperties        props;
     VkPhysicalDeviceMemoryProperties  mem_props;
+    VkPhysicalDeviceDescriptorBufferPropertiesEXT desc_buf_props;
     gm_vk_features_t     feats;
     gm_bar_policy_t      bar;
     gm_t1_telemetry_t    t1;
@@ -168,7 +174,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
 void gm_vk_device_close(gm_vk_device_t *d);
 
 /* Latch VK_ERROR_DEVICE_LOST quarantine; returns true if device is currently quarantined. */
-void gm_vk_quarantine(gm_vk_device_t *d, VkResult fault);
+GM_COLD void gm_vk_quarantine(gm_vk_device_t *d, VkResult fault);
 bool gm_vk_is_quarantined(const gm_vk_device_t *d);
 VkResult gm_vk_fault_code(const gm_vk_device_t *d);
 

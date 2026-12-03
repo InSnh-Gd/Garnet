@@ -353,12 +353,12 @@ void gm_xlate_memcache_init(gm_xlate_memcache_t *mc, size_t cap_bytes) {
     if (!mc) return;
     memset(mc, 0, sizeof(*mc));
     mc->cap_bytes = cap_bytes ? cap_bytes : GM_XLATE_MEMCACHE_CAP;
-    gm_mutex_init(&mc->mu, GM_LOCK_RANK_CACHE, "xlate_memcache_mu");
+    gm_fast_mutex_init(&mc->mu, GM_LOCK_RANK_CACHE, "xlate_memcache_mu");
 }
 
 void gm_xlate_memcache_destroy(gm_xlate_memcache_t *mc) {
     if (!mc) return;
-    gm_mutex_lock(&mc->mu);
+    gm_fast_mutex_lock(&mc->mu);
     gm_mc_node_t *cur = mc->head;
     while (cur) {
         gm_mc_node_t *nxt = cur->next;
@@ -369,8 +369,8 @@ void gm_xlate_memcache_destroy(gm_xlate_memcache_t *mc) {
     }
     mc->head = NULL;
     mc->used_bytes = 0u;
-    gm_mutex_unlock(&mc->mu);
-    gm_mutex_destroy(&mc->mu);
+    gm_fast_mutex_unlock(&mc->mu);
+    gm_fast_mutex_destroy(&mc->mu);
 }
 
 static void gm_mc_evict_lru_locked(gm_xlate_memcache_t *mc, size_t need) {
@@ -412,7 +412,7 @@ int gm_xlate_memcache_put(gm_xlate_memcache_t *mc, const char *sha,
     memcpy(spv_copy, spv, spv_len);
     if (meta_len && meta) memcpy(meta_copy, meta, meta_len);
 
-    gm_mutex_lock(&mc->mu);
+    gm_fast_mutex_lock(&mc->mu);
     for (gm_mc_node_t *n = mc->head; n; n = n->next) {
         if (strcmp(n->sha, sha) == 0) {
             size_t old_sz = n->spv_len + n->meta_len;
@@ -425,7 +425,7 @@ int gm_xlate_memcache_put(gm_xlate_memcache_t *mc, const char *sha,
             n->meta_len = meta_len;
             n->lru = ++mc->seq;
             mc->used_bytes += total;
-            gm_mutex_unlock(&mc->mu);
+            gm_fast_mutex_unlock(&mc->mu);
             return 0;
         }
     }
@@ -434,7 +434,7 @@ int gm_xlate_memcache_put(gm_xlate_memcache_t *mc, const char *sha,
     if (!node) {
         free(spv_copy);
         free(meta_copy);
-        gm_mutex_unlock(&mc->mu);
+        gm_fast_mutex_unlock(&mc->mu);
         return -ENOMEM;
     }
     memcpy(node->sha, sha, 65u);
@@ -446,7 +446,7 @@ int gm_xlate_memcache_put(gm_xlate_memcache_t *mc, const char *sha,
     node->next = mc->head;
     mc->head = node;
     mc->used_bytes += total;
-    gm_mutex_unlock(&mc->mu);
+    gm_fast_mutex_unlock(&mc->mu);
     return 0;
 }
 
@@ -461,7 +461,7 @@ int gm_xlate_memcache_get(gm_xlate_memcache_t *mc, const char *sha,
     if (err && err_cap) err[0] = '\0';
     if (!mc || !gm_xlate_sha_valid(sha)) return 0;
 
-    gm_mutex_lock(&mc->mu);
+    gm_fast_mutex_lock(&mc->mu);
     for (gm_mc_node_t *n = mc->head; n; n = n->next) {
         if (strcmp(n->sha, sha) == 0) {
             n->lru = ++mc->seq;
@@ -470,7 +470,7 @@ int gm_xlate_memcache_get(gm_xlate_memcache_t *mc, const char *sha,
             if (!sc || (n->meta_len && !mc_b)) {
                 free(sc);
                 free(mc_b);
-                gm_mutex_unlock(&mc->mu);
+                gm_fast_mutex_unlock(&mc->mu);
                 return -ENOMEM;
             }
             memcpy(sc, n->spv, n->spv_len);
@@ -482,11 +482,11 @@ int gm_xlate_memcache_get(gm_xlate_memcache_t *mc, const char *sha,
             if (out_spv_len) *out_spv_len = n->spv_len;
             if (out_meta) *out_meta = mc_b; else free(mc_b);
             if (out_meta_len) *out_meta_len = n->meta_len;
-            gm_mutex_unlock(&mc->mu);
+            gm_fast_mutex_unlock(&mc->mu);
             return 1;
         }
     }
-    gm_mutex_unlock(&mc->mu);
+    gm_fast_mutex_unlock(&mc->mu);
     return 0;
 }
 
