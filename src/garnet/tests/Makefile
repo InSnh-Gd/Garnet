@@ -130,7 +130,7 @@ $(BUILD)/ipdiscovery_test: ipdiscovery_test.cpp $(SRC)/ipdiscovery.cpp $(SRC)/ip
 $(BUILD)/vcn_dpg_test: vcn_dpg_test.cpp $(SRC)/amd/vcn_v5_0_0.cpp $(SRC)/amd/vcn_v5_0_0.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(filter %.cpp,$^) -o $@
 
-$(BUILD)/vcn_ring_test: vcn_ring_test.cpp $(SRC)/amd/garnet_vcn_ring.cpp $(SRC)/amd/garnet_vcn_ring.h $(SRC)/amd/garnet_vcn_control_pure.h $(SRC)/amd/native_open_policy_pure.h $(SRC)/GarnetNativeABI.h $(SRC)/amd/amdgpu_field_defs.h $(SRC)/amd/garnet_native_boot_pure.h $(SRC)/amd/vcn_v5_0_0.h | $(BUILD)
+$(BUILD)/vcn_ring_test: vcn_ring_test.cpp $(SRC)/amd/garnet_vcn_ring.cpp $(SRC)/amd/garnet_vcn_ring.h $(SRC)/amd/garnet_vcn_control_pure.h $(SRC)/amd/garnet_vcn_pstate_guard_pure.h $(SRC)/amd/garnet_power_policy_pure.h $(SRC)/amd/native_open_policy_pure.h $(SRC)/GarnetNativeABI.h $(SRC)/amd/amdgpu_field_defs.h $(SRC)/amd/garnet_native_boot_pure.h $(SRC)/amd/vcn_v5_0_0.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(filter %.cpp,$^) -o $@
 
 $(BUILD)/jpeg5_ring_test: jpeg5_ring_test.cpp $(SRC)/vcn/garnet_jpeg_v5.cpp $(SRC)/vcn/garnet_jpeg_v5.h $(SRC)/vcn/garnet_jpeg_v5_pure.h $(SRC)/amd/garnet_vcn_ring.h ../../garnet-vt/garnet_vt_jpeg_pure.h | $(BUILD)

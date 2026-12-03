@@ -218,6 +218,63 @@ int main(int argc, char **argv) {
     video = videoBinary(1);
     expect(d.init(video.data(), video.size()) && !d.readVcn5(info),
            "VCN 5.0.0 rejects records missing BASE_IDX 1");
+
+    // Missing optional HARVEST_INFO (offset 0) degrades gracefully to harvestMask=0 while preserving VCN_INFO fuses.
+    video = videoBinary();
+    put16(video, 0x20, 0); put16(video, 0x22, 0); put16(video, 0x24, 0);
+    seal(video);
+    expect(d.init(video.data(), video.size()) && d.readVcn5(info) &&
+           info.activeMask == 3 && info.harvestMask == 0 && info.numInstances == 2 &&
+           info.instances[0].codecDisableMask == 5 && info.instances[1].codecDisableMask == 2,
+           "missing HARVEST_INFO (offset 0) degrades to harvestMask=0 and preserves VCN_INFO");
+
+    // Missing optional VCN_INFO (offset 0) degrades gracefully to codecDisableMask=0 while preserving HARVEST_INFO.
+    video = videoBinary();
+    put16(video, 0x28, 0); put16(video, 0x2a, 0); put16(video, 0x2c, 0);
+    seal(video);
+    expect(d.init(video.data(), video.size()) && d.readVcn5(info) &&
+           info.activeMask == 1 && info.harvestMask == 2 && info.numInstances == 1 &&
+           info.instances[0].codecDisableMask == 0 && info.instances[1].codecDisableMask == 0,
+           "missing VCN_INFO (offset 0) degrades to codecDisableMask=0 and preserves HARVEST_INFO");
+
+    // Both optional tables absent (offset 0, or short table directory numTables=2) still enable valid VCN 5.0.0 instances.
+    video = videoBinary();
+    put16(video, 0x20, 0); put16(video, 0x22, 0); put16(video, 0x24, 0);
+    put16(video, 0x28, 0); put16(video, 0x2a, 0); put16(video, 0x2c, 0);
+    seal(video);
+    expect(d.init(video.data(), video.size()) && d.readVcn5(info) &&
+           info.activeMask == 3 && info.harvestMask == 0 && info.numInstances == 2 &&
+           info.instances[0].codecDisableMask == 0 && info.instances[1].codecDisableMask == 0,
+           "both HARVEST_INFO and VCN_INFO absent degrades gracefully for valid VCN 5.0.0 IP");
+
+    video = videoBinary();
+    put16(video, 12, 2); // directory has only IPDS + GC_INFO slots
+    seal(video);
+    expect(d.init(video.data(), video.size()) && d.readVcn5(info) &&
+           info.activeMask == 3 && info.harvestMask == 0 && info.numInstances == 2 &&
+           info.instances[0].codecDisableMask == 0 && info.instances[1].codecDisableMask == 0,
+           "short v2 directory omitting HARVEST_INFO/VCN_INFO slots degrades gracefully");
+
+    // Corrupt present tables or offset-0 with nonzero checksum still fail closed.
+    video = videoBinary();
+    put16(video, 0x20, 0); put16(video, 0x22, 0x1234); put16(video, 0x24, 0);
+    seal(video);
+    expect(d.init(video.data(), video.size()) && !d.readVcn5(info),
+           "HARVEST_INFO offset 0 with nonzero checksum fails closed");
+
+    video = videoBinary();
+    put32(video, 0x200, 0xDEADBEEFu);
+    put16(video, 0x22, sum(video, 0x200, 136));
+    seal(video);
+    expect(d.init(video.data(), video.size()) && !d.readVcn5(info),
+           "present HARVEST_INFO with bad signature still fails closed");
+
+    video = videoBinary();
+    put16(video, 0x28, 0x288); put16(video, 0x2c, 64);
+    put16(video, 0x2a, sum(video, 0x288, 64));
+    seal(video);
+    expect(d.init(video.data(), video.size()) && !d.readVcn5(info),
+           "present VCN_INFO with truncated size still fails closed");
     if (argc == 2) {
         std::ifstream file(argv[1], std::ios::binary);
         const std::vector<uint8_t> captured((std::istreambuf_iterator<char>(file)), {});

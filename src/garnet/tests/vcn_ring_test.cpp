@@ -1,11 +1,14 @@
 #include "garnet_vcn_ring.h"
 #include "garnet_vcn_control_pure.h"
+#include "garnet_vcn_pstate_guard_pure.h"
 #include "native_open_policy_pure.h"
-#include "GarnetNativeABI.h"
 #include "GarnetNativeABI.h"
 
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 using namespace amdgpu::vcn5;
 
@@ -1221,6 +1224,154 @@ static bool test_encode_frame() {
     return ok;
 }
 
+static bool test_vcn_powerup_short_vblank_guard() {
+    struct MockDcn {
+        std::unordered_map<uint32_t, uint32_t> seg1;
+        std::unordered_map<uint32_t, uint32_t> seg2;
+        std::vector<std::string> events;
+        uint32_t pinCalls = 0u;
+        bool pinOk = true;
+
+        void setOtgDto(uint32_t pipe, bool enabled, uint32_t hTotal, uint32_t vActive,
+                       uint32_t vTotal, uint64_t pixClkHz, uint32_t refClkHz = 720000000u) {
+            const uint32_t st = pipe * kSeg2OtgStride;
+            seg2[kSeg2Otg0Control + st] = enabled ? kOtgMasterEnMask : 0u;
+            seg2[kSeg2Otg0HTotal + st] = hTotal - 1u;
+            seg2[kSeg2Otg0VTotal + st] = vTotal - 1u;
+            constexpr uint32_t vBlankEnd = 16u;
+            const uint32_t vBlankStart = vBlankEnd + vActive;
+            seg2[kSeg2Otg0VBlankSE + st] = (vBlankEnd << 16) | vBlankStart;
+
+            if (pixClkHz > 0ull) {
+                const uint32_t intPart = static_cast<uint32_t>(pixClkHz / refClkHz);
+                const uint32_t phase = static_cast<uint32_t>(pixClkHz % refClkHz);
+                const uint32_t shift = pipe * 5u + 1u;
+                seg1[kSeg1Otg0PixRateCntl + pipe * kSeg1OtgPixStride] = kDpDtoActiveMask;
+                seg1[kSeg1OtgPixRateDiv] = (seg1[kSeg1OtgPixRateDiv] & ~(0xFu << shift)) | ((intPart & 0xFu) << shift);
+                seg1[kSeg1DpDto0Phase + pipe * kSeg1OtgPixStride] = phase;
+                seg1[kSeg1DpDto0Modulo + pipe * kSeg1OtgPixStride] = refClkHz;
+            }
+        }
+
+        PstateGuardHw hw() {
+            PstateGuardHw h {};
+            h.ctx = this;
+            h.readSeg1 = [](void *c, uint32_t off) -> uint32_t {
+                const auto &m = static_cast<MockDcn *>(c)->seg1;
+                const auto it = m.find(off);
+                return (it != m.end()) ? it->second : 0u;
+            };
+            h.readSeg2 = [](void *c, uint32_t off) -> uint32_t {
+                const auto &m = static_cast<MockDcn *>(c)->seg2;
+                const auto it = m.find(off);
+                return (it != m.end()) ? it->second : 0u;
+            };
+            h.writeSeg2 = [](void *c, uint32_t off, uint32_t val) -> bool {
+                auto *d = static_cast<MockDcn *>(c);
+                d->seg2[off] = val;
+                if (off == kSeg2DramStateCntl) {
+                    char buf[32];
+                    std::snprintf(buf, sizeof(buf), "wr:%08x", val);
+                    d->events.push_back(buf);
+                }
+                return true;
+            };
+            h.pinUclkTop = [](void *c) -> bool {
+                auto *d = static_cast<MockDcn *>(c);
+                ++d->pinCalls;
+                d->events.push_back("pin");
+                return d->pinOk;
+            };
+            return h;
+        }
+    };
+
+    bool ok = true;
+
+    // 1. Register bit transform: sets bit 5 (FORCE_ENABLE=1), clears bit 4 (FORCE_VALUE=0), preserves other bits.
+    ok &= check(dram_state_force_disallow(0x00000000u) == 0x00000020u &&
+                dram_state_force_disallow(0x00000030u) == 0x00000020u &&
+                dram_state_force_disallow(0xABCD0013u) == 0xABCD0023u,
+                "dram_state_force_disallow sets FORCE_ENABLE=1, clears FORCE_VALUE=0, preserves unrelated bits");
+
+    // 2. Headless / all OTGs inactive: guard does not pin UCLK or touch DCHUBBUB_ARB_DRAM_STATE_CNTL.
+    {
+        MockDcn dcn;
+        dcn.seg2[kSeg2DramStateCntl] = 0x00000003u;
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(!g.engaged() && !g.uclkPinAttempted() && dcn.pinCalls == 0u && dcn.events.empty(),
+                        "headless / inactive OTGs skip short-vblank PowerUpVcn guard");
+        }
+        ok &= check(dcn.seg2[kSeg2DramStateCntl] == 0x00000003u,
+                    "headless skip leaves DCHUBBUB_ARB_DRAM_STATE_CNTL untouched");
+    }
+
+    // 3. Long-vblank active display (1920x1080@60Hz -> 666 us >= 350 us): guard does not engage.
+    {
+        MockDcn dcn;
+        dcn.seg2[kSeg2DramStateCntl] = 0x00000000u;
+        dcn.setOtgDto(1u, true, 2200u, 1080u, 1125u, 148500000ull);
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(!g.engaged() && g.probe().activePipeMask == (1u << 1) &&
+                        !g.probe().shortVblank && dcn.pinCalls == 0u && dcn.events.empty(),
+                        "long-vblank active OTG does not engage PowerUpVcn guard or pin UCLK");
+        }
+    }
+
+    // 4. Multi-pipe scan: OTG0 long-vblank, OTG2 short-vblank (2560x1440@240Hz -> ~166 us < 350 us).
+    //    Verifies pin-before-disallow ordering, unrelated-bit preservation, and guaranteed restore on scope exit.
+    {
+        MockDcn dcn;
+        constexpr uint32_t kOrigReg = 0x00000013u; // FORCE_VALUE=1, SR force bits [1:0]=3
+        dcn.seg2[kSeg2DramStateCntl] = kOrigReg;
+        dcn.setOtgDto(0u, true, 2200u, 1080u, 1125u, 148500000ull);
+        dcn.setOtgDto(2u, true, 2640u, 1440u, 1500u, 950000000ull);
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(g.engaged() && g.uclkPinAttempted() && g.uclkPinned() &&
+                        g.probe().activePipeMask == ((1u << 0) | (1u << 2)) &&
+                        g.probe().triggerPipe == 2u && g.probe().minVblankUs < 350u &&
+                        dcn.seg2[kSeg2DramStateCntl] == 0x00000023u,
+                        "short-vblank on non-zero OTG pins UCLK and engages force-disallow preserving other bits");
+            dcn.events.push_back("powerup_fail");
+            // Simulate early error return via scope exit without manual restore().
+        }
+        ok &= check(dcn.seg2[kSeg2DramStateCntl] == kOrigReg &&
+                    dcn.events.size() == 4u &&
+                    dcn.events[0] == "pin" &&
+                    dcn.events[1] == "wr:00000023" &&
+                    dcn.events[2] == "powerup_fail" &&
+                    dcn.events[3] == "wr:00000013",
+                    "RAII guard enforces pin -> force-disallow -> PowerUpVcn -> exact restore on error path");
+    }
+
+    // 5. Non-DTO (HDMI PHYPLL) active pipe using HUBPREQ_REF_FREQ_TO_PIX_FREQ fallback + custom HW watermark.
+    {
+        MockDcn dcn;
+        dcn.seg2[kSeg2DramStateCntl] = 0x00000030u; // previously force-allow
+        dcn.seg2[kSeg2UclkPstateWmA] = 450u * kDchubRefclkMhz; // 450 us HW watermark > 350 us floor
+        dcn.setOtgDto(3u, true, 3920u, 2160u, 2222u, 0ull); // DP DTO inactive
+        // 50 MHz / 600 MHz * 2^19 = 43690 -> vblank = (62*3920*1e6)/600e6 = 405 us (< 450 us HW WM!)
+        dcn.seg2[kSeg2HubpReq0RefPix + 3u * kSeg2HubpStride] = 43690u;
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(g.engaged() && g.probe().triggerPipe == 3u &&
+                        g.probe().watermarkUs == 450u &&
+                        dcn.seg2[kSeg2DramStateCntl] == 0x00000020u,
+                        "HUBPREQ ref-to-pix fallback and HW UCLK watermark (>350 us) engage guard on OTG3");
+            g.restore();
+            ok &= check(dcn.seg2[kSeg2DramStateCntl] == 0x00000030u,
+                        "explicit restore() returns original force-allow register value and is idempotent");
+        }
+        ok &= check(dcn.events.size() == 3u,
+                    "destructor after explicit restore() does not emit a duplicate register write");
+    }
+
+    return ok;
+}
+
 int main() {
     uint32_t packet[64] {};
     RingPackets stream(packet, 64);
@@ -1480,5 +1631,6 @@ int main() {
     ok &= test_encode_frame();
     ok &= test_decode_frame();
     ok &= test_vcn_control_and_prefix_switches();
+    ok &= test_vcn_powerup_short_vblank_guard();
     return ok ? 0 : 1;
 }

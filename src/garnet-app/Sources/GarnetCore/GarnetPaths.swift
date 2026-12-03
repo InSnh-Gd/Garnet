@@ -24,6 +24,7 @@ public enum GarnetPaths {
     public static let mediaExtensionBundleID = "org.garnet.app.videodecoder"
     public static let mediaExtensionPointID = "com.apple.mediaextension.videodecoder"
     public static let mediaExtensionSettingsPath = "System Settings -> General -> Login Items & Extensions -> Media Extensions"
+    public static let mediaExtensionSettingsURL = "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
     public static let launchServicesSettingsStoreRelPath = "Library/Preferences/com.apple.LaunchServices/com.apple.LaunchServices.SettingsStore.sql"
     public static let launchDaemonsDir = "/Library/LaunchDaemons"
     public static let launchAgentsDir = "/Library/LaunchAgents"

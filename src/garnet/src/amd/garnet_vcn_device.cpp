@@ -3,7 +3,9 @@
 #include "amdgpu_init.h"
 #include "amdgpu_log.h"
 #include "garnet_native_boot_pure.h"
+#include "garnet_vcn_pstate_guard_pure.h"
 #include "garnet_vcn_ring.h"
+#include "../dcn/dcn41_hazard_pure.h"
 #include "../vcn/garnet_jpeg_v5_pure.h"
 #include "nbif_v6_3_1.h"
 #include "native_s1c.h"
@@ -266,7 +268,62 @@ kern_return_t start_instance(BringupContext &ctx, uint32_t index, bool dpg) {
     if (result != kIOReturnSuccess) return result;
     instance.routed = true;
     instance.powerUnconfirmed = true;
-    result = smu_send_msg_with_param(dev, PPSMC::PowerUpVcn, index << 16, nullptr);
+    {
+        SmuSeq smuSeq;
+        const bool dmuReady = smuSeq.held && dev.rmmio != nullptr &&
+                              dev.ip.isResolved(IPBlock::DMU, 1) &&
+                              dev.ip.isResolved(IPBlock::DMU, 2);
+        struct GuardCtx {
+            const DeviceContext *dev;
+            uint32_t seg1Base;
+            uint32_t seg2Base;
+        } guardCtx {
+            &dev,
+            dmuReady ? dev.ip.getBase(IPBlock::DMU, 1) : 0u,
+            dmuReady ? dev.ip.getBase(IPBlock::DMU, 2) : 0u,
+        };
+        PstateGuardHw guardHw {};
+        if (dmuReady) {
+            guardHw.ctx = &guardCtx;
+            guardHw.readSeg1 = [](void *c, uint32_t off) -> uint32_t {
+                const auto *g = static_cast<const GuardCtx *>(c);
+                return RREG32(*g->dev, g->seg1Base + off);
+            };
+            guardHw.readSeg2 = [](void *c, uint32_t off) -> uint32_t {
+                const auto *g = static_cast<const GuardCtx *>(c);
+                return RREG32(*g->dev, g->seg2Base + off);
+            };
+            guardHw.writeSeg2 = [](void *c, uint32_t off, uint32_t val) -> bool {
+                const auto *g = static_cast<const GuardCtx *>(c);
+                const uint32_t absReg = g->seg2Base + off;
+                if (absReg == rdna4dcn_hazard::kAbsOdmMemPwrCtrl2 ||
+                    static_cast<uint64_t>(absReg) * 4ull + 4ull > g->dev->rmmioSize) {
+                    return false;
+                }
+                WREG32(*g->dev, absReg, val);
+                return true;
+            };
+            if (dev.smuOnline && !dev.graphicsPowerQuarantined()) {
+                guardHw.pinUclkTop = [](void *c) -> bool {
+                    const auto *g = static_cast<const GuardCtx *>(c);
+                    return smu_pin_uclk_top(*g->dev) == kIOReturnSuccess;
+                };
+            }
+        }
+        ScopedPowerUpPstateGuard pstateGuard(guardHw);
+        result = smu_send_msg_with_param(dev, PPSMC::PowerUpVcn, index << 16, nullptr);
+        pstateGuard.restore();
+        if (pstateGuard.engaged()) {
+            AMDGPU_LOG("vcn", "short-vblank guard on OTG%u (%u us < %u us): uclkPin=%u dramState=%#x->%#x PowerUpVcn=%#x",
+                       pstateGuard.probe().triggerPipe,
+                       pstateGuard.probe().minVblankUs,
+                       pstateGuard.probe().watermarkUs,
+                       pstateGuard.uclkPinned() ? 1u : 0u,
+                       pstateGuard.savedReg(),
+                       pstateGuard.guardedReg(),
+                       result);
+        }
+    }
     if (result != kIOReturnSuccess) {
         if (!otherActive) sync_vcn_perf_hints(ctx, /*forceRestore=*/true);
         return result;

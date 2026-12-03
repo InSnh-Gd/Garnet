@@ -69,6 +69,12 @@ public:
 private:
     static constexpr uint16_t kMaxIps = 256;
 
+    enum class SlotState : uint8_t {
+        Absent = 0,
+        Present,
+        Invalid,
+    };
+
     struct TableSlot {
         uint16_t offset;
         uint16_t size;
@@ -76,8 +82,8 @@ private:
 
     void reset();
     bool tryCandidate(const uint8_t *buffer, size_t length, size_t base);
-    bool validateTableSlot(uint16_t tableIndex, uint16_t expectedMinSize,
-                           bool exactSize, TableSlot &out) const;
+    SlotState probeTableSlot(uint16_t tableIndex, uint16_t expectedMinSize,
+                             bool exactSize, TableSlot &out) const;
     bool decodeRecord(uint16_t recordRelOffset, IpEntry &out, uint8_t *rawRevision) const;
 
     const uint8_t *mBuf { nullptr };

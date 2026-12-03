@@ -200,48 +200,121 @@ public struct BootWatchdogStatus: Codable, Equatable, Sendable {
     }
 }
 
+public enum MediaExtensionState: String, Codable, Equatable, Sendable {
+    case enabled
+    case disabled
+    case registeredNotEnabled
+    case embeddedNotRegistered
+    case notEmbedded
+}
+
 public struct MediaExtensionStatus: Codable, Equatable, Sendable {
     public let embedded: Bool
     public let registered: Bool
     public let enabled: Bool
+    public let explicitlyDisabled: Bool
     public let bundlePath: String?
 
     public init(
         embedded: Bool = false,
         registered: Bool = false,
         enabled: Bool = false,
+        explicitlyDisabled: Bool = false,
         bundlePath: String? = nil
     ) {
         self.embedded = embedded
         self.registered = registered
         self.enabled = enabled
+        self.explicitlyDisabled = explicitlyDisabled
         self.bundlePath = bundlePath
     }
 
-    public var summary: String {
-        if enabled {
-            return "Enabled (AV1/VP9 via MediaExtension)"
-        }
-        if registered {
-            return "Registered — enable in \(GarnetPaths.mediaExtensionSettingsPath)"
-        }
-        if embedded {
-            return "Embedded — launch Garnet.app from /Applications and enable in \(GarnetPaths.mediaExtensionSettingsPath)"
-        }
-        return "Not embedded"
+    enum CodingKeys: String, CodingKey {
+        case embedded
+        case registered
+        case enabled
+        case explicitlyDisabled
+        case bundlePath
     }
 
-    public static func parsePluginkitOutput(_ stdout: String) -> (registered: Bool, enabled: Bool) {
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.embedded = try c.decode(Bool.self, forKey: .embedded)
+        self.registered = try c.decode(Bool.self, forKey: .registered)
+        self.enabled = try c.decode(Bool.self, forKey: .enabled)
+        self.explicitlyDisabled = try c.decodeIfPresent(Bool.self, forKey: .explicitlyDisabled) ?? false
+        self.bundlePath = try c.decodeIfPresent(String.self, forKey: .bundlePath)
+    }
+
+    public var state: MediaExtensionState {
+        if enabled {
+            return .enabled
+        }
+        if registered {
+            return explicitlyDisabled ? .disabled : .registeredNotEnabled
+        }
+        if embedded {
+            return .embeddedNotRegistered
+        }
+        return .notEmbedded
+    }
+
+    public var needsUserAction: Bool {
+        !enabled && (registered || embedded)
+    }
+
+    public var summary: String {
+        switch state {
+        case .enabled:
+            return "Enabled (AV1/VP9 via MediaExtension)"
+        case .disabled:
+            return "Disabled — enable in \(GarnetPaths.mediaExtensionSettingsPath)"
+        case .registeredNotEnabled:
+            return "Registered — enable in \(GarnetPaths.mediaExtensionSettingsPath)"
+        case .embeddedNotRegistered:
+            return "Embedded — launch Garnet.app from /Applications and enable in \(GarnetPaths.mediaExtensionSettingsPath)"
+        case .notEmbedded:
+            return "Not embedded"
+        }
+    }
+
+    public var actionGuidance: String? {
+        switch state {
+        case .enabled, .notEmbedded:
+            return nil
+        case .disabled:
+            return "Garnet Video Decoder is disabled in macOS Login Items & Extensions, so VideoToolbox AV1/VP9 hardware decode is unavailable. Open \(GarnetPaths.mediaExtensionSettingsPath) and toggle Garnet Video Decoder on."
+        case .registeredNotEnabled:
+            return "Garnet Video Decoder is registered but not yet enabled, so VideoToolbox AV1/VP9 hardware decode is unavailable. Open \(GarnetPaths.mediaExtensionSettingsPath) and toggle Garnet Video Decoder on."
+        case .embeddedNotRegistered:
+            return "Garnet Video Decoder is embedded in Garnet.app but not yet registered with macOS. Launch /Applications/Garnet.app once, then open \(GarnetPaths.mediaExtensionSettingsPath) and toggle Garnet Video Decoder on."
+        }
+    }
+
+    public static func parsePluginkitDetails(_ stdout: String) -> (registered: Bool, enabled: Bool, explicitlyDisabled: Bool) {
+        var found = false
+        var anyEnabled = false
+        var anyDisabled = false
         for rawLine in stdout.components(separatedBy: .newlines) {
             let lower = rawLine.lowercased()
             guard lower.contains(GarnetPaths.mediaExtensionBundleID)
                 || lower.contains("garnetvideodecoder.appex") else {
                 continue
             }
+            found = true
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            return (true, trimmed.hasPrefix("+"))
+            if trimmed.hasPrefix("+") {
+                anyEnabled = true
+            } else if trimmed.hasPrefix("-") || trimmed.hasPrefix("!") {
+                anyDisabled = true
+            }
         }
-        return (false, false)
+        return (found, anyEnabled, found && !anyEnabled && anyDisabled)
+    }
+
+    public static func parsePluginkitOutput(_ stdout: String) -> (registered: Bool, enabled: Bool) {
+        let parsed = parsePluginkitDetails(stdout)
+        return (parsed.registered, parsed.enabled)
     }
 
     /// Parses `SELECT userElection FROM Election` / `LegacyElection` output from macOS
@@ -593,15 +666,22 @@ public enum DiagnosticsManager {
             }
         }
         let pkOut = env.runner.run("/usr/bin/pluginkit", ["-m", "-p", GarnetPaths.mediaExtensionPointID, "-v"]).stdout
-        let pkParsed = MediaExtensionStatus.parsePluginkitOutput(pkOut)
+        var pkParsed = MediaExtensionStatus.parsePluginkitDetails(pkOut)
+        if !pkParsed.registered {
+            let pkByIdOut = env.runner.run("/usr/bin/pluginkit", ["-m", "-v", "-i", GarnetPaths.mediaExtensionBundleID]).stdout
+            pkParsed = MediaExtensionStatus.parsePluginkitDetails(pkByIdOut)
+        }
         let electionEnabled = pkParsed.registered ? readLaunchServicesMediaExtensionElection(env: env) : nil
         let mediaExtEnabled = pkParsed.registered
             ? MediaExtensionStatus.resolveEnabled(pluginkitEnabled: pkParsed.enabled, electionEnabled: electionEnabled)
             : false
+        let mediaExtDisabled = pkParsed.registered && !mediaExtEnabled
+            && (electionEnabled == false || pkParsed.explicitlyDisabled)
         return MediaExtensionStatus(
             embedded: embeddedMediaExtPath != nil,
             registered: pkParsed.registered,
             enabled: mediaExtEnabled,
+            explicitlyDisabled: mediaExtDisabled,
             bundlePath: embeddedMediaExtPath
         )
     }

@@ -731,6 +731,7 @@ struct GarnetCoreTestsRunner {
         var nvramWatchdogValue: String?
         var nvramDeleteNoop = false
         var pluginkitStdout = ""
+        var pluginkitByIdStdout = ""
         var sqliteElectionStdout = ""
         var sqliteLegacyElectionStdout = ""
         var sqliteElectionByPath: [String: String] = [:]
@@ -883,7 +884,8 @@ struct GarnetCoreTestsRunner {
                 return CommandResult(exitCode: 0, stdout: "2026-11-23 Garnet: init ok for /Users/\(NSUserName())\n", stderr: "")
             }
             if executable == "/usr/bin/pluginkit" {
-                return CommandResult(exitCode: 0, stdout: pluginkitStdout, stderr: "")
+                let out = arguments.contains("-i") ? pluginkitByIdStdout : pluginkitStdout
+                return CommandResult(exitCode: 0, stdout: out, stderr: "")
             }
             if executable == "/usr/bin/sqlite3" {
                 guard arguments.count >= 3, arguments[0] == "-readonly" else {
@@ -3197,6 +3199,57 @@ struct GarnetCoreTestsRunner {
         let symRep = DiagnosticsManager.collectStatus(env: symEnv, appBundleURL: symApp)
         check("collectStatus rejects symlinked GarnetVideoDecoder.appex",
               !symRep.mediaExtension.embedded && symRep.mediaExtension.bundlePath == nil)
+
+        // Detailed pluginkit parsing: '-', '!', multi-line stale+enabled precedence, and -i fallback.
+        check("GarnetPaths.mediaExtensionSettingsURL targets Login Items & Extensions",
+              GarnetPaths.mediaExtensionSettingsURL == "x-apple.systempreferences:com.apple.LoginItems-Settings.extension")
+        let pkDetDisabledDash = MediaExtensionStatus.parsePluginkitDetails(
+            "-    org.garnet.app.videodecoder(0.2.5)\tUUID\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+        )
+        let pkDetDisabledBang = MediaExtensionStatus.parsePluginkitDetails(
+            "!    org.garnet.app.videodecoder(0.2.5)\tUUID\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+        )
+        let pkDetMulti = MediaExtensionStatus.parsePluginkitDetails(
+            "     org.garnet.app.videodecoder(0.2.4)\tUUID-OLD\t/Volumes/Old/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+            + "+    org.garnet.app.videodecoder(0.2.5)\tUUID-NEW\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+        )
+        check("MediaExtensionStatus.parsePluginkitDetails classifies disabled ('-'/'!') and multi-entry enabled precedence",
+              pkDetDisabledDash.registered && !pkDetDisabledDash.enabled && pkDetDisabledDash.explicitlyDisabled
+              && pkDetDisabledBang.registered && !pkDetDisabledBang.enabled && pkDetDisabledBang.explicitlyDisabled
+              && pkDetMulti.registered && pkDetMulti.enabled && !pkDetMulti.explicitlyDisabled)
+
+        // Election=2 sets state == .disabled, needsUserAction == true, and plain-text actionGuidance.
+        check("Disabled MediaExtensionStatus surfaces .disabled state and actionable guidance",
+              mac26DisabledRep.mediaExtension.state == .disabled
+              && mac26DisabledRep.mediaExtension.explicitlyDisabled
+              && mac26DisabledRep.mediaExtension.needsUserAction
+              && (mac26DisabledRep.mediaExtension.actionGuidance?.contains("Login Items & Extensions") == true)
+              && !(mac26DisabledRep.mediaExtension.actionGuidance?.contains("`") ?? true)
+              && regNotEnabledRep.mediaExtension.state == .registeredNotEnabled
+              && regNotEnabledRep.mediaExtension.needsUserAction
+              && !mac26EnabledRep.mediaExtension.needsUserAction
+              && mac26EnabledRep.mediaExtension.actionGuidance == nil)
+
+        // Fallback to `pluginkit -m -v -i org.garnet.app.videodecoder` when `-p` output is empty.
+        diagMock.pluginkitStdout = ""
+        diagMock.pluginkitByIdStdout = "-    org.garnet.app.videodecoder(0.2.5)\tUUID\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+        diagMock.sqliteElectionStdout = ""
+        diagMock.sqliteLegacyElectionStdout = ""
+        let byIdRep = DiagnosticsManager.collectStatus(env: lsEnv)
+        check("collectStatus falls back to pluginkit -i lookup and detects explicitly disabled extension",
+              byIdRep.mediaExtension.registered
+              && !byIdRep.mediaExtension.enabled
+              && byIdRep.mediaExtension.explicitlyDisabled
+              && byIdRep.mediaExtension.state == .disabled
+              && byIdRep.mediaExtension.needsUserAction)
+        diagMock.pluginkitByIdStdout = ""
+
+        // Backwards-compatible JSON decoding without explicitlyDisabled key.
+        let legacyJson = Data("{\"embedded\":true,\"registered\":true,\"enabled\":false,\"bundlePath\":\"/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\"}".utf8)
+        let decodedLegacy = try JSONDecoder().decode(MediaExtensionStatus.self, from: legacyJson)
+        check("MediaExtensionStatus decodes legacy JSON without explicitlyDisabled",
+              decodedLegacy.embedded && decodedLegacy.registered && !decodedLegacy.enabled
+              && !decodedLegacy.explicitlyDisabled && decodedLegacy.state == .registeredNotEnabled)
     }
 
     static func runOptionalReal25G332Checks() throws {

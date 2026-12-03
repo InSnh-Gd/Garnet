@@ -532,6 +532,9 @@ struct GarnetCLI {
             print("GarnetPCIBarCompat: mode=\(rep.iopciCompatMatchMode ?? "none"), IOPCIFamilyUUID=\(rep.iopciCompatUUID ?? "unknown")")
             print("SIP Ready For AuxKC: \(rep.sipReadyForAuxKC) | Vulkan ICD: \(rep.vulkanInstalled ? "installed" : "not installed") | VideoToolbox Bridge: \(rep.videoToolboxBridgeInstalled ? "installed" : "not installed") | VA-GVA Driver: \(rep.vaDriverInstalled ? "installed" : "not installed") | Denylist Entries: \(rep.denylistCount)")
             print("MediaExtension: \(rep.mediaExtension.summary)")
+            if let guidance = rep.mediaExtension.actionGuidance {
+                print("MediaExtension Action: \(guidance)")
+            }
             print("Hardware Video: \(rep.hardwareVideo.summary)")
             if let s3 = rep.s3Status {
                 print("S3 Deep Sleep: \(s3)")

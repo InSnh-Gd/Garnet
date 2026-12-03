@@ -464,8 +464,8 @@ bool GarnetDriver::coldReinitAfterS3(bool abortedS3) {
 
     uint32_t nbioBase1 = 0u;
     IpDiscovery::IpEntry nbifIp {};
-    if (disc.isValid() && disc.findIp(IpDiscovery::HwNbif, 0u, nbifIp) &&
-        nbifIp.numBases > amdgpu::kNbifBiosScratchBaseIdx) {
+    const bool haveNbif = disc.isValid() && disc.findIp(IpDiscovery::HwNbif, 0u, nbifIp);
+    if (haveNbif && nbifIp.numBases > amdgpu::kNbifBiosScratchBaseIdx) {
         nbioBase1 = nbifIp.bases[amdgpu::kNbifBiosScratchBaseIdx];
     }
 
@@ -502,9 +502,35 @@ bool GarnetDriver::coldReinitAfterS3(bool abortedS3) {
         uint8_t *acquiredRom = nullptr;
         uint32_t acquiredSize = 0u;
         if (!rom || romSize == 0u) {
+            amdgpu::SmuioRomConfig smuioCfg {};
+            bool haveSmuioCfg = false;
+            if (disc.isValid() && haveNbif) {
+                IpDiscovery::IpEntry smuioIp {};
+                const bool haveSmuio = disc.findIp(amdgpu::kSmuioHwId, 0u, smuioIp) &&
+                                       smuioIp.numBases > 0u &&
+                                       smuioIp.bases[0] != 0u &&
+                                       smuioIp.bases[0] != 0xFFFFFFFFu;
+                if (haveSmuio) {
+                    const bool needBase5 = amdgpu::vbios_nbif_uses_rom_offset(
+                        nbifIp.major, nbifIp.minor, nbifIp.revision);
+                    const bool base5Ok = !needBase5 ||
+                                         (nbifIp.numBases > amdgpu::kNbifRomOffsetCtrlBaseIdx &&
+                                          nbifIp.bases[amdgpu::kNbifRomOffsetCtrlBaseIdx] != 0u &&
+                                          nbifIp.bases[amdgpu::kNbifRomOffsetCtrlBaseIdx] != 0xFFFFFFFFu);
+                    if (base5Ok) {
+                        smuioCfg.smuioBase0 = smuioIp.bases[0];
+                        smuioCfg.nbioBase5  = needBase5 ? nbifIp.bases[amdgpu::kNbifRomOffsetCtrlBaseIdx] : 0u;
+                        smuioCfg.nbioMajor  = nbifIp.major;
+                        smuioCfg.nbioMinor  = nbifIp.minor;
+                        smuioCfg.nbioRev    = nbifIp.revision;
+                        haveSmuioCfg = true;
+                    }
+                }
+            }
             amdgpu::VbiosSource src = amdgpu::VbiosSource::None;
             amdgpu::VbiosInfo info {};
-            if (amdgpu::cold_post_acquire_vbios_kernel(cpHw, pciId, nullptr,
+            if (amdgpu::cold_post_acquire_vbios_kernel(cpHw, pciId,
+                                                       haveSmuioCfg ? &smuioCfg : nullptr,
                                                        &acquiredRom, &acquiredSize, &src, &info)) {
                 rom = acquiredRom;
                 romSize = acquiredSize;

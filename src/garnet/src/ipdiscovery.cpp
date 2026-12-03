@@ -227,38 +227,45 @@ bool IpDiscovery::tryCandidate(const uint8_t *buffer, size_t length, size_t base
     return true;
 }
 
-bool IpDiscovery::validateTableSlot(uint16_t tableIndex, uint16_t expectedMinSize,
-                                    bool exactSize, TableSlot &out) const {
-    if (!mValid || tableIndex >= mNumTables) {
-        return false;
+IpDiscovery::SlotState IpDiscovery::probeTableSlot(uint16_t tableIndex, uint16_t expectedMinSize,
+                                                   bool exactSize, TableSlot &out) const {
+    out = TableSlot {};
+    if (!mValid) {
+        return SlotState::Invalid;
+    }
+    if (tableIndex >= mNumTables) {
+        return SlotState::Absent;
     }
 
     const uint8_t *bin = mBuf + mBinOffset;
     const uint16_t dirStart = (mBinVersionMajor == 2) ? 16u : 12u;
     const size_t entOff = static_cast<size_t>(dirStart) + static_cast<size_t>(tableIndex) * 8u;
     if (!spanFits(mBinLength, entOff, 8u)) {
-        return false;
+        return SlotState::Invalid;
     }
 
     const uint16_t tOff = loadLe16(bin + entOff);
     const uint16_t tCsum = loadLe16(bin + entOff + 2);
     const uint16_t tSize = loadLe16(bin + entOff + 4);
+    if (tOff == 0u) {
+        return (tCsum == 0u) ? SlotState::Absent : SlotState::Invalid;
+    }
     if (exactSize ? (tSize != expectedMinSize) : (tSize < expectedMinSize)) {
-        return false;
+        return SlotState::Invalid;
     }
     if (tOff < mDirEnd || !spanFits(mBinLength, tOff, tSize)) {
-        return false;
+        return SlotState::Invalid;
     }
     if (rangesOverlap(tOff, tSize, mIpdsOffset, mIpdsSize)) {
-        return false;
+        return SlotState::Invalid;
     }
     if (checksum16(bin + tOff, tSize) != tCsum) {
-        return false;
+        return SlotState::Invalid;
     }
 
     out.offset = tOff;
     out.size = tSize;
-    return true;
+    return SlotState::Present;
 }
 
 bool IpDiscovery::decodeRecord(uint16_t recordRelOffset, IpEntry &out,
@@ -366,70 +373,75 @@ bool IpDiscovery::readVcn5(VcnInfo &out) const {
 
     TableSlot harvSlot {};
     TableSlot vcnSlot {};
-    if (!validateTableSlot(kTableHarvestInfo, kHarvestInfoBytes, true, harvSlot) ||
-        !validateTableSlot(kTableVcnInfo, kVcnInfoBytes, true, vcnSlot)) {
+    const SlotState harvState = probeTableSlot(kTableHarvestInfo, kHarvestInfoBytes, true, harvSlot);
+    const SlotState vcnState = probeTableSlot(kTableVcnInfo, kVcnInfoBytes, true, vcnSlot);
+    if (harvState == SlotState::Invalid || vcnState == SlotState::Invalid) {
         return false;
     }
-    if (rangesOverlap(harvSlot.offset, harvSlot.size, vcnSlot.offset, vcnSlot.size)) {
+    if (harvState == SlotState::Present && vcnState == SlotState::Present &&
+        rangesOverlap(harvSlot.offset, harvSlot.size, vcnSlot.offset, vcnSlot.size)) {
         return false;
     }
 
     const uint8_t *bin = mBuf + mBinOffset;
-    const uint8_t *harv = bin + harvSlot.offset;
-    if (loadLe32(harv) != kHarvSig) {
-        return false;
-    }
-
     uint8_t harvestMask = 0;
-    for (unsigned i = 0; i < 32; ++i) {
-        const uint8_t *ent = harv + 8 + static_cast<size_t>(i) * 4u;
-        const uint16_t hid = loadLe16(ent);
-        if (hid == 0u) {
-            break;
-        }
-        if (hid != HwVcn) {
-            continue;
-        }
-        const uint8_t inst = ent[2];
-        if (inst >= VcnInfo::MaxInstances) {
+    if (harvState == SlotState::Present) {
+        const uint8_t *harv = bin + harvSlot.offset;
+        if (loadLe32(harv) != kHarvSig) {
             return false;
         }
-        const uint8_t bit = static_cast<uint8_t>(1u << inst);
-        if ((presentMask & bit) == 0u || (harvestMask & bit) != 0u) {
-            return false;
+        for (unsigned i = 0; i < 32; ++i) {
+            const uint8_t *ent = harv + 8 + static_cast<size_t>(i) * 4u;
+            const uint16_t hid = loadLe16(ent);
+            if (hid == 0u) {
+                break;
+            }
+            if (hid != HwVcn) {
+                continue;
+            }
+            const uint8_t inst = ent[2];
+            if (inst >= VcnInfo::MaxInstances) {
+                return false;
+            }
+            const uint8_t bit = static_cast<uint8_t>(1u << inst);
+            if ((presentMask & bit) == 0u || (harvestMask & bit) != 0u) {
+                return false;
+            }
+            harvestMask |= bit;
         }
-        harvestMask |= bit;
     }
 
-    const uint8_t *vcn = bin + vcnSlot.offset;
-    if (loadLe32(vcn) != kVcnSig ||
-        loadLe16(vcn + 4) != 1u ||
-        loadLe16(vcn + 6) != 0u ||
-        loadLe32(vcn + 8) != kVcnInfoBytes) {
-        return false;
-    }
-    const uint32_t fuseCount = loadLe32(vcn + 12);
-    if (fuseCount > VcnInfo::MaxInstances) {
-        return false;
-    }
+    if (vcnState == SlotState::Present) {
+        const uint8_t *vcn = bin + vcnSlot.offset;
+        if (loadLe32(vcn) != kVcnSig ||
+            loadLe16(vcn + 4) != 1u ||
+            loadLe16(vcn + 6) != 0u ||
+            loadLe32(vcn + 8) != kVcnInfoBytes) {
+            return false;
+        }
+        const uint32_t fuseCount = loadLe32(vcn + 12);
+        if (fuseCount > VcnInfo::MaxInstances) {
+            return false;
+        }
 
-    uint8_t fusedMask = 0;
-    for (uint32_t i = 0; i < fuseCount; ++i) {
-        const uint8_t *rec = vcn + 16 + static_cast<size_t>(i) * 16u;
-        const uint32_t inst = loadLe32(rec);
-        const uint32_t disableMask = loadLe32(rec + 4);
-        if (inst >= VcnInfo::MaxInstances) {
+        uint8_t fusedMask = 0;
+        for (uint32_t i = 0; i < fuseCount; ++i) {
+            const uint8_t *rec = vcn + 16 + static_cast<size_t>(i) * 16u;
+            const uint32_t inst = loadLe32(rec);
+            const uint32_t disableMask = loadLe32(rec + 4);
+            if (inst >= VcnInfo::MaxInstances) {
+                return false;
+            }
+            const uint8_t bit = static_cast<uint8_t>(1u << inst);
+            if ((presentMask & bit) == 0u || (fusedMask & bit) != 0u) {
+                return false;
+            }
+            fusedMask |= bit;
+            assembled.instances[inst].codecDisableMask = disableMask;
+        }
+        if (fusedMask != presentMask) {
             return false;
         }
-        const uint8_t bit = static_cast<uint8_t>(1u << inst);
-        if ((presentMask & bit) == 0u || (fusedMask & bit) != 0u) {
-            return false;
-        }
-        fusedMask |= bit;
-        assembled.instances[inst].codecDisableMask = disableMask;
-    }
-    if (fusedMask != presentMask) {
-        return false;
     }
 
     const uint8_t activeMask = static_cast<uint8_t>(presentMask & ~harvestMask);

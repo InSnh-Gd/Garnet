@@ -643,7 +643,8 @@ public enum HardwareVideoSelfcheck {
                 name: "MediaExtension (AV1/VP9)",
                 status: .warn,
                 detail: mediaExt.summary,
-                remedy: "Open /Applications/Garnet.app once and enable GarnetVideoDecoder in \(GarnetPaths.mediaExtensionSettingsPath)."
+                remedy: mediaExt.actionGuidance
+                    ?? "Open /Applications/Garnet.app once and enable Garnet Video Decoder in \(GarnetPaths.mediaExtensionSettingsPath)."
             )
         }
 

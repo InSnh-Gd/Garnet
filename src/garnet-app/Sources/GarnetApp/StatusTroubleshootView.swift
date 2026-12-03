@@ -124,9 +124,17 @@ struct StatusTroubleshootView: View {
                                 Text(mediaExtBadge(st.mediaExtension))
                                     .foregroundColor(mediaExtColor(st.mediaExtension))
                                 Text("Extension Settings:").bold()
-                                Text(GarnetPaths.mediaExtensionSettingsPath)
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
+                                if st.mediaExtension.needsUserAction {
+                                    Button("Open Login Items & Extensions…") {
+                                        openMediaExtensionSettings()
+                                    }
+                                    .buttonStyle(.link)
+                                    .font(.caption)
+                                } else {
+                                    Text(GarnetPaths.mediaExtensionSettingsPath)
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
                             }
                             if let thermal = st.thermalStatus {
                                 GridRow {
@@ -188,6 +196,38 @@ struct StatusTroubleshootView: View {
                             }
                             .foregroundColor(st.smuMetricsPlausible == false ? .red : .orange)
                             .padding(.top, 4)
+                        }
+                        if st.mediaExtension.needsUserAction, let guidance = st.mediaExtension.actionGuidance {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Label(
+                                    st.mediaExtension.state == .disabled
+                                        ? "Garnet Video Decoder extension is disabled"
+                                        : "Enable Garnet Video Decoder for AV1/VP9 hardware decode",
+                                    systemImage: "film.stack"
+                                )
+                                .font(.caption).bold()
+                                .foregroundColor(.orange)
+                                Text(guidance)
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                HStack(spacing: 10) {
+                                    Button {
+                                        openMediaExtensionSettings()
+                                    } label: {
+                                        Label("Open Login Items & Extensions…", systemImage: "gearshape")
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                    Button("Refresh Status") {
+                                        model.refreshAll()
+                                    }
+                                    .controlSize(.small)
+                                    .disabled(model.isBusy)
+                                }
+                            }
+                            .padding(8)
+                            .background(Color.orange.opacity(0.1))
+                            .cornerRadius(6)
                         }
                         VStack(alignment: .leading, spacing: 4) {
                             Label("macOS Software Update Warning", systemImage: "exclamationmark.triangle.fill")
@@ -476,17 +516,28 @@ struct StatusTroubleshootView: View {
         }
     }
 
+    private func openMediaExtensionSettings() {
+        if let url = URL(string: GarnetPaths.mediaExtensionSettingsURL) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     private func mediaExtBadge(_ status: MediaExtensionStatus) -> String {
-        if status.enabled { return "Enabled" }
-        if status.registered { return "Registered (Enable in System Settings)" }
-        if status.embedded { return "Embedded (Not yet registered)" }
-        return "Not embedded"
+        switch status.state {
+        case .enabled: return "Enabled"
+        case .disabled: return "Disabled (Enable in System Settings)"
+        case .registeredNotEnabled: return "Registered (Enable in System Settings)"
+        case .embeddedNotRegistered: return "Embedded (Not yet registered)"
+        case .notEmbedded: return "Not embedded"
+        }
     }
 
     private func mediaExtColor(_ status: MediaExtensionStatus) -> Color {
-        if status.enabled { return .green }
-        if status.registered || status.embedded { return .orange }
-        return .secondary
+        switch status.state {
+        case .enabled: return .green
+        case .disabled, .registeredNotEnabled, .embeddedNotRegistered: return .orange
+        case .notEmbedded: return .secondary
+        }
     }
 
     @ViewBuilder
