@@ -1263,6 +1263,167 @@ void garnet_vt_av1_dpb_clear_mask(struct garnet_vt_av1_dpb *dpb, uint16_t slotMa
     }
 }
 
+VkResult garnet_vt_av1_plan_frame(const struct garnet_vt_av1_parameters *parameters,
+                                  const uint8_t *sample, size_t bytes,
+                                  VkExtent2D codedExtent,
+                                  const struct garnet_vt_av1_dpb *state,
+                                  struct garnet_vt_av1_native_plan *plan) {
+    if (!parameters || !sample || !bytes || bytes > UINT32_MAX / 8u || !state || !plan)
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    memset(plan, 0, sizeof(*plan));
+    if (parameters->color.BitDepth > 10u ||
+        !parameters->color.subsampling_x || !parameters->color.subsampling_y)
+        return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+
+    struct garnet_vt_av1_parameters active = *parameters;
+    garnet_vt_av1_rebind_parameters(&active);
+    struct garnet_vt_av1_dpb working = *state;
+    struct av1_frame current = {0};
+    bool openFrame = false;
+    bool gotFrame = false;
+
+    size_t cursor = 0;
+    while (cursor < bytes) {
+        const size_t start = cursor;
+        const uint8_t header = sample[cursor++];
+        if (header & 128u) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        unsigned temporalId = 0, spatialId = 0;
+        if (header & 4u) {
+            if (cursor >= bytes) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            const uint8_t ext = sample[cursor++];
+            temporalId = (ext >> 5) & 7u;
+            spatialId = (ext >> 3) & 3u;
+        }
+        uint64_t size = bytes - cursor;
+        if (header & 2u) {
+            size = 0;
+            unsigned shift = 0;
+            for (unsigned count = 0;; ++count) {
+                if (count == 8 || cursor >= bytes) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+                const uint8_t value = sample[cursor++];
+                size |= (uint64_t)(value & 127u) << shift;
+                shift += 7;
+                if (!(value & 128u)) break;
+            }
+        }
+        if (size > bytes - cursor) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        const unsigned type = (header >> 3) & 15u;
+        const size_t end = cursor + (size_t)size;
+
+        if (type == 1) {
+            if (openFrame || gotFrame) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+            if (size != active.sequenceBytes || memcmp(sample + cursor, active.sequencePayload, (size_t)size))
+                return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+        } else if (type == 3 || type == 6) {
+            if (openFrame || gotFrame || !size)
+                return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+            current = (struct av1_frame){0};
+            struct av1_bits reader = { .data = sample + cursor, .bits = (size_t)size * 8u };
+            if (!av1_frame_header(&reader, &current, &active, &working, codedExtent, temporalId, spatialId))
+                return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            if (current.showExisting || !current.showFrame || current.standard.flags.apply_grain)
+                return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+            current.info.frameHeaderOffset = (uint32_t)start;
+            if (type == 3) {
+                if (av1_read(&reader, 1) != 1) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+                if (av1_read(&reader, (8u - reader.index % 8u) % 8u) || reader.invalid)
+                    return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+                cursor += reader.index / 8u;
+                if (cursor != end) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            } else {
+                if (av1_read(&reader, (8u - reader.index % 8u) % 8u) || reader.invalid)
+                    return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+                cursor += reader.index / 8u;
+                if (!av1_tile_group(&current, sample, cursor, end))
+                    return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            }
+            openFrame = true;
+            if (current.tileCount == current.tiles.TileCols * current.tiles.TileRows) {
+                openFrame = false;
+                gotFrame = true;
+            }
+        } else if (type == 4) {
+            if (!openFrame || !av1_tile_group(&current, sample, cursor, end))
+                return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            if (current.tileCount == current.tiles.TileCols * current.tiles.TileRows) {
+                openFrame = false;
+                gotFrame = true;
+            }
+        } else if (type != 2 && type != 5 && type != 7 && type != 15) {
+            return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        }
+        cursor = end;
+    }
+
+    if (openFrame || !gotFrame || !current.tileCount || current.tileCount > maxTiles)
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+
+    unsigned used = 0, live = 0;
+    const bool reset = !working.initialized || (current.key && current.showFrame);
+    if (!reset) {
+        for (unsigned index = 0; index < STD_VIDEO_AV1_NUM_REF_FRAMES; ++index) {
+            if (working.map[index] < STD_VIDEO_AV1_NUM_REF_FRAMES + 1u &&
+                working.slots[working.map[index]].valid)
+                live |= 1u << working.map[index];
+        }
+    }
+    for (unsigned name = 0; name < STD_VIDEO_AV1_REFS_PER_FRAME; ++name) {
+        const int32_t idx = current.info.referenceNameSlotIndices[name];
+        if (idx >= 0) used |= 1u << (unsigned)idx;
+    }
+    if (used & ~live) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    const unsigned slot = (unsigned)__builtin_ctz(~live);
+    if (slot >= STD_VIDEO_AV1_NUM_REF_FRAMES + 1u)
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+
+    struct garnet_vt_av1_dpb next = working;
+    next.initialized = true;
+    next.slots[slot] = current.reference;
+    for (unsigned index = 0; index < STD_VIDEO_AV1_NUM_REF_FRAMES; ++index) {
+        if (current.standard.refresh_frame_flags & (1u << index)) {
+            next.map[index] = (uint8_t)slot;
+            next.mirrorMap[index] = UINT8_MAX;
+        } else if (!(current.validLogical & (1u << index))) {
+            next.map[index] = UINT8_MAX;
+            next.mirrorMap[index] = UINT8_MAX;
+        }
+    }
+
+    plan->sequence = active.sequence;
+    plan->color = active.color;
+    plan->standard = current.standard;
+    plan->tiles = current.tiles;
+    plan->quant = current.quant;
+    plan->cdef = current.cdef;
+    plan->restoration = current.restoration;
+    plan->loopFilter = current.reference.filter;
+    plan->segmentation = current.reference.segmentation;
+    plan->globalMotion = current.reference.globalMotion;
+    memcpy(plan->colStarts, current.colStarts, sizeof(plan->colStarts));
+    memcpy(plan->rowStarts, current.rowStarts, sizeof(plan->rowStarts));
+    memcpy(plan->colWidths, current.colWidths, sizeof(plan->colWidths));
+    memcpy(plan->rowHeights, current.rowHeights, sizeof(plan->rowHeights));
+    memcpy(plan->tileOffsets, current.tileOffsets, current.tileCount * sizeof(plan->tileOffsets[0]));
+    memcpy(plan->tileSizes, current.tileSizes, current.tileCount * sizeof(plan->tileSizes[0]));
+    plan->tileCount = current.tileCount;
+    plan->codedWidth = current.width;
+    plan->upscaledWidth = current.reference.upscaledWidth;
+    plan->height = current.height;
+    plan->setupSlot = slot;
+    for (unsigned name = 0; name < STD_VIDEO_AV1_REFS_PER_FRAME; ++name) {
+        const int32_t rslot = current.info.referenceNameSlotIndices[name];
+        plan->referenceNameSlotIndices[name] = rslot;
+        plan->refSlotSignBias[name] = (rslot >= 0 && (uint32_t)rslot <= STD_VIDEO_AV1_NUM_REF_FRAMES)
+            ? working.slots[rslot].info.RefFrameSignBias : 0u;
+    }
+    plan->liveSlotMask = live;
+    plan->reset = reset;
+    plan->hasCdef = current.standard.pCDEF != NULL;
+    plan->hasRestoration = current.standard.pLoopRestoration != NULL;
+    plan->nextDpb = next;
+    return VK_SUCCESS;
+}
+
 VkResult garnet_vt_inspect_av1_tu(const struct garnet_vt_av1_parameters *parameters, const uint8_t *sample, size_t bytes,
                                   VkExtent2D codedExtent, const struct garnet_vt_av1_dpb *state,
                                   struct garnet_vt_av1_tu_result *summary) {

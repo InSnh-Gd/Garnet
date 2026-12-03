@@ -7,6 +7,9 @@
 #include <string.h>
 
 #include "garnet_va_gva_bridge.h"
+#include "garnet_vcn5_native.h"
+#include "garnet_vt_h264.h"
+#include "amd/garnet_vcn_queue_pure.h"
 
 struct mock_ctx_obj {
     enum garnet_avd_route route;
@@ -2256,6 +2259,694 @@ static void test_batch_rollback_release_fence_and_encode_formats(void) {
     garnet_va_gva_set_backend(NULL);
 }
 
+/* ---------- Direct Native VCN 5.0 Primary + Automatic Vulkan Fallback Integration ---------- */
+
+struct gva_vcn5_mock_bo {
+    uint32_t handle;
+    uint64_t gpu_va;
+    uint8_t *buf;
+    size_t size;
+    bool mapped_cpu;
+    bool mapped_va;
+};
+
+struct gva_vcn5_mock {
+    pthread_mutex_t lock;
+    uint32_t abiMajor;
+    uint32_t infoFlags;
+    uint32_t videoFlags;
+    uint32_t nextHandle;
+    uint64_t nextSeq;
+    uint32_t openCalls;
+    uint32_t closeCalls;
+    uint32_t submitCalls;
+    uint32_t validIbs;
+    uint32_t waitCalls;
+    uint32_t failSubmitAt;
+    uint32_t timeoutWaitAt;
+    uint32_t liveHandles;
+    uint32_t liveBos;
+    uint32_t liveCtxs;
+    struct gva_vcn5_mock_bo bos[512];
+    uint32_t boCount;
+};
+
+static void gva_vcn5_mock_init(struct gva_vcn5_mock *m) {
+    memset(m, 0, sizeof(*m));
+    pthread_mutex_init(&m->lock, NULL);
+    m->abiMajor = GARNET_NATIVE_ABI_VERSION;
+    m->infoFlags = GM_GRNT_INFO_FLAG_VIDEO | GM_GRNT_INFO_FLAG_READY |
+                   RDNA4N_CAP_VCN_UNIFIED | RDNA4N_CAP_VCN5_MULTI_SUBMIT;
+    m->videoFlags = RDNA4N_VIDEO_DECODE | RDNA4N_VIDEO_ENCODE | RDNA4N_VIDEO_MULTI_SUBMIT;
+    m->nextHandle = 1u;
+}
+
+static void gva_vcn5_mock_assert_clean(const struct gva_vcn5_mock *m) {
+    assert(m->liveHandles == 0u);
+    assert(m->liveBos == 0u);
+    assert(m->liveCtxs == 0u);
+    assert(m->openCalls == m->closeCalls);
+}
+
+static void gva_vcn5_mock_destroy(struct gva_vcn5_mock *m) {
+    assert(m->liveHandles == 0u);
+    assert(m->liveCtxs == 0u);
+    assert(m->openCalls == m->closeCalls);
+    /* Free any host-side buffers of BOs intentionally quarantined after timeout wedge. */
+    for (uint32_t i = 0u; i < m->boCount; ++i) {
+        if (m->bos[i].buf) {
+            free(m->bos[i].buf);
+            m->bos[i].buf = NULL;
+        }
+    }
+    pthread_mutex_destroy(&m->lock);
+}
+
+static struct gva_vcn5_mock_bo *gva_vcn5_find_bo(struct gva_vcn5_mock *m, uint32_t h) {
+    for (uint32_t i = 0u; i < m->boCount; ++i) {
+        if (m->bos[i].handle == h) return &m->bos[i];
+    }
+    return NULL;
+}
+
+static struct gva_vcn5_mock_bo *gva_vcn5_find_bo_by_va(struct gva_vcn5_mock *m, uint64_t va) {
+    for (uint32_t i = 0u; i < m->boCount; ++i) {
+        if (m->bos[i].handle != 0u && m->bos[i].mapped_va &&
+            va >= m->bos[i].gpu_va && va < m->bos[i].gpu_va + m->bos[i].size) {
+            return &m->bos[i];
+        }
+    }
+    return NULL;
+}
+
+static int32_t gva_vcn5_open(void *u, const char *svc, uint64_t *outConn) {
+    (void)svc;
+    struct gva_vcn5_mock *m = (struct gva_vcn5_mock *)u;
+    pthread_mutex_lock(&m->lock);
+    m->openCalls++;
+    m->liveHandles++;
+    *outConn = 0xA000ull + m->openCalls;
+    pthread_mutex_unlock(&m->lock);
+    return 0;
+}
+
+static void gva_vcn5_close(void *u, uint64_t conn) {
+    (void)conn;
+    struct gva_vcn5_mock *m = (struct gva_vcn5_mock *)u;
+    pthread_mutex_lock(&m->lock);
+    assert(m->liveHandles > 0u);
+    m->liveHandles--;
+    m->closeCalls++;
+    pthread_mutex_unlock(&m->lock);
+}
+
+static int32_t gva_vcn5_hello(void *u, uint64_t conn, uint64_t reqAbi, uint64_t flags, uint64_t out4[4]) {
+    (void)conn; (void)flags;
+    struct gva_vcn5_mock *m = (struct gva_vcn5_mock *)u;
+    if (reqAbi != m->abiMajor) return -1;
+    out4[0] = (uint64_t)m->abiMajor | ((uint64_t)GARNET_NATIVE_ABI_MINOR << 16);
+    out4[1] = 1ull;
+    out4[2] = RDNA4N_MAX_IBS;
+    out4[3] = 8ull;
+    return 0;
+}
+
+static int32_t gva_vcn5_qinfo(void *u, uint64_t conn, struct rdna4n_info *out) {
+    (void)conn;
+    struct gva_vcn5_mock *m = (struct gva_vcn5_mock *)u;
+    memset(out, 0, sizeof(*out));
+    out->abi_version = m->abiMajor;
+    out->flags = m->infoFlags;
+    out->va_low_first = 0x100000000ull;
+    out->va_low_last = 0x00007FFFFFFFFFFFull;
+    out->max_bos = RDNA4N_MAX_BOS;
+    out->max_ibs = RDNA4N_MAX_IBS;
+    out->reserved[2] = GARNET_NATIVE_ABI_MINOR;
+    out->reserved[RDNA4N_INFO_R_BUDGET_FLAGS] = RDNA4N_BUDGET_VALID | RDNA4N_BUDGET_APP;
+    return 0;
+}
+
+static int32_t gva_vcn5_qvideo(void *u, uint64_t conn, struct rdna4n_video_info *out) {
+    (void)conn;
+    struct gva_vcn5_mock *m = (struct gva_vcn5_mock *)u;
+    memset(out, 0, sizeof(*out));
+    out->vcn_ip_version = 0x00050000u;
+    out->vcn_num_instances = 1u;
+    out->vcn_flags = m->videoFlags;
+    return 0;
+}
+
+static int32_t gva_vcn5_bo_create(void *u, uint64_t conn, const struct rdna4n_gem_create_in *in,
+                                  uint64_t out4[4]) {
+    (void)conn;
+    struct gva_vcn5_mock *m = (struct gva_vcn5_mock *)u;
+    pthread_mutex_lock(&m->lock);
+    assert(m->boCount < 512u);
+    struct gva_vcn5_mock_bo *b = &m->bos[m->boCount++];
+    memset(b, 0, sizeof(*b));
+    b->handle = m->nextHandle++;
+    b->size = (size_t)in->bo_size;
+    b->buf = (uint8_t *)calloc(1u, b->size ? b->size : 4096u);
+    assert(b->buf != NULL);
+    m->liveBos++;
+    out4[0] = b->handle;
+    out4[1] = in->bo_size;
+    out4[2] = RDNA4N_GEM_DOMAIN_GTT;
+    out4[3] = RDNA4N_PLACED_CPU_MAPPABLE | RDNA4N_PLACED_ZEROED;
+    pthread_mutex_unlock(&m->lock);
+    return 0;
+}
+
+static int32_t gva_vcn5_bo_map(void *u, uint64_t conn, uint32_t bh, uint64_t size, void **outPtr) {
+    (void)conn; (void)size;
+    struct gva_vcn5_mock *m = (struct gva_vcn5_mock *)u;
+    pthread_mutex_lock(&m->lock);
+    struct gva_vcn5_mock_bo *b = gva_vcn5_find_bo(m, bh);
+    assert(b != NULL);
+    b->mapped_cpu = true;
+    *outPtr = b->buf;
+    pthread_mutex_unlock(&m->lock);
+    return 0;
+}
+
+static void gva_vcn5_bo_unmap(void *u, uint64_t conn, uint32_t bh, void *ptr, uint64_t size) {
+    (void)conn; (void)ptr; (void)size;
+    struct gva_vcn5_mock *m = (struct gva_vcn5_mock *)u;
+    pthread_mutex_lock(&m->lock);
+    struct gva_vcn5_mock_bo *b = gva_vcn5_find_bo(m, bh);
+    if (b) b->mapped_cpu = false;
+    pthread_mutex_unlock(&m->lock);
+}
+
+static int32_t gva_vcn5_bo_free(void *u, uint64_t conn, uint32_t bh) {
+    (void)conn;
+    struct gva_vcn5_mock *m = (struct gva_vcn5_mock *)u;
+    pthread_mutex_lock(&m->lock);
+    struct gva_vcn5_mock_bo *b = gva_vcn5_find_bo(m, bh);
+    assert(b != NULL);
+    free(b->buf);
+    b->buf = NULL;
+    b->handle = 0u;
+    b->mapped_va = false;
+    assert(m->liveBos > 0u);
+    m->liveBos--;
+    pthread_mutex_unlock(&m->lock);
+    return 0;
+}
+
+static int32_t gva_vcn5_gem_va(void *u, uint64_t conn, const struct rdna4n_gem_va *in) {
+    (void)conn;
+    struct gva_vcn5_mock *m = (struct gva_vcn5_mock *)u;
+    pthread_mutex_lock(&m->lock);
+    struct gva_vcn5_mock_bo *b = gva_vcn5_find_bo(m, in->handle);
+    assert(b != NULL);
+    if (in->operation == RDNA4N_VA_OP_MAP) {
+        b->gpu_va = in->va_address;
+        b->mapped_va = true;
+    } else if (in->operation == RDNA4N_VA_OP_UNMAP) {
+        b->mapped_va = false;
+    }
+    pthread_mutex_unlock(&m->lock);
+    return 0;
+}
+
+static int32_t gva_vcn5_ctx_op(void *u, uint64_t conn, const struct rdna4n_ctx *in, struct rdna4n_ctx *out) {
+    (void)conn;
+    struct gva_vcn5_mock *m = (struct gva_vcn5_mock *)u;
+    pthread_mutex_lock(&m->lock);
+    *out = *in;
+    if (in->op == RDNA4N_CTX_OP_ALLOC) {
+        m->liveCtxs++;
+        /* Match kernel n1c_ctx() (garnet_session_vm.cpp:1418): ID returned in out->op, ctx_id == 0! */
+        out->op = m->liveCtxs;
+        out->ctx_id = 0u;
+    } else if (in->op == RDNA4N_CTX_OP_FREE) {
+        assert(in->ctx_id != 0u && m->liveCtxs > 0u);
+        m->liveCtxs--;
+    }
+    pthread_mutex_unlock(&m->lock);
+    return 0;
+}
+
+static int32_t gva_vcn5_submit(void *u, uint64_t conn, const void *csBuf, uint32_t csBytes, uint64_t *outSeq) {
+    (void)conn;
+    struct gva_vcn5_mock *m = (struct gva_vcn5_mock *)u;
+    pthread_mutex_lock(&m->lock);
+    m->submitCalls++;
+    assert(csBytes >= sizeof(struct rdna4n_cs_in) + sizeof(struct rdna4n_cs_ib));
+    const struct rdna4n_cs_in *in = (const struct rdna4n_cs_in *)csBuf;
+    const struct rdna4n_cs_ib *ib = (const struct rdna4n_cs_ib *)((const uint8_t *)csBuf + sizeof(*in));
+    assert(in->abi == GARNET_NATIVE_ABI_VERSION);
+    assert(in->flags == 0u);
+    assert(in->num_ibs == 1u);
+    assert(ib->ip_type == RDNA4N_HW_IP_VCN_UNIFIED);
+    struct gva_vcn5_mock_bo *ibBo = gva_vcn5_find_bo_by_va(m, ib->va_start);
+    assert(ibBo != NULL);
+    const uint32_t *words = (const uint32_t *)(ibBo->buf + (ib->va_start - ibBo->gpu_va));
+    assert(garnet_vcn_validate_rb_cmd_buf(words, ib->ib_bytes / 4u));
+    m->validIbs++;
+    if (m->failSubmitAt > 0u && m->submitCalls == m->failSubmitAt) {
+        pthread_mutex_unlock(&m->lock);
+        return -1;
+    }
+    *outSeq = ++m->nextSeq;
+    pthread_mutex_unlock(&m->lock);
+    return 0;
+}
+
+static int32_t gva_vcn5_wait(void *u, uint64_t conn, uint64_t seq, uint64_t timeoutNs,
+                             uint64_t flags, uint64_t out3[3]) {
+    (void)conn; (void)timeoutNs; (void)flags;
+    struct gva_vcn5_mock *m = (struct gva_vcn5_mock *)u;
+    pthread_mutex_lock(&m->lock);
+    m->waitCalls++;
+    if (m->timeoutWaitAt > 0u && m->waitCalls == m->timeoutWaitAt) {
+        out3[0] = 1ull;
+        out3[1] = 0ull;
+        out3[2] = m->nextSeq;
+        pthread_mutex_unlock(&m->lock);
+        return 0;
+    }
+    out3[0] = 0ull;
+    out3[1] = seq;
+    out3[2] = m->nextSeq;
+    pthread_mutex_unlock(&m->lock);
+    return 0;
+}
+
+static struct garnet_vcn5_transport make_gva_vcn5_transport(struct gva_vcn5_mock *m) {
+    struct garnet_vcn5_transport t = {
+        .user_ctx = m,
+        .open_session = gva_vcn5_open,
+        .close_session = gva_vcn5_close,
+        .hello = gva_vcn5_hello,
+        .query_info = gva_vcn5_qinfo,
+        .query_video = gva_vcn5_qvideo,
+        .bo_create = gva_vcn5_bo_create,
+        .bo_map = gva_vcn5_bo_map,
+        .bo_unmap = gva_vcn5_bo_unmap,
+        .bo_free = gva_vcn5_bo_free,
+        .gem_va = gva_vcn5_gem_va,
+        .ctx_op = gva_vcn5_ctx_op,
+        .submit = gva_vcn5_submit,
+        .wait_seq = gva_vcn5_wait,
+    };
+    return t;
+}
+
+static const uint8_t kGvaH264Sps[] = {
+    0x67, 0x64, 0x00, 0x0d, 0xac, 0xd9, 0x41, 0x41, 0x9f, 0x9f, 0x01, 0x10, 0x00,
+    0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0xc0, 0xf1, 0x42, 0x99, 0x60
+};
+static const uint8_t kGvaH264Pps[] = { 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0 };
+static const uint8_t kGvaH264IdrAnnexB[] = {
+    0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x27, 0xff, 0xfe, 0xf5,
+    0xb1, 0x7c, 0x0a, 0x6a, 0xe9, 0xea, 0x8a, 0x0c, 0xe8, 0x32, 0x2e, 0xe1,
+    0x97, 0x24, 0xc9, 0xae, 0xb6, 0x22, 0xe2, 0x6d, 0x00, 0xc0, 0x00, 0x45,
+    0xc7, 0x37, 0x2a, 0x58, 0xa1, 0x9a, 0x85, 0x36, 0xa8, 0x05, 0xc4, 0x00,
+    0x00, 0xc5, 0x8a, 0xe0, 0x09, 0x5c, 0x16, 0x52, 0x08, 0x0e, 0xc9
+};
+
+struct gva_hybrid_ctx {
+    enum garnet_avd_route route;
+    uint32_t width;
+    uint32_t height;
+    struct garnet_vcn5_session *nativeSess;
+    struct garnet_vt_h264_parameters h264Params;
+    struct garnet_vt_h264_dpb h264Dpb;
+    bool hasH264Params;
+    bool nativeActive;
+    enum garnet_vcn5_fallback_reason fallbackReason;
+};
+
+struct gva_hybrid_state {
+    struct gva_vcn5_mock *grnt;
+    uint32_t probeAbiMajor;
+    uint32_t probeAbiMinor;
+    uint32_t nativeSubmits;
+    uint32_t vkFallbackSubmits;
+    uint64_t nextVkFence;
+    enum garnet_vcn5_fallback_reason lastFallbackReason;
+    struct gva_hybrid_ctx *lastCtx;
+};
+
+static bool hybrid_probe(void *u, uint32_t svc, struct garnet_gva_probe_state *st,
+                         uint32_t *rid, bool *enc) {
+    (void)svc;
+    struct gva_hybrid_state *s = (struct gva_hybrid_state *)u;
+    *st = make_valid_probe();
+    st->abiMajor = s->probeAbiMajor;
+    st->abiMinor = s->probeAbiMinor;
+    st->infoFlags = s->grnt->infoFlags;
+    *rid = GARNET_AVD_RENDERER_ID_AMD;
+    *enc = true;
+    return true;
+}
+
+static int32_t hybrid_open(void *u, uint32_t svc, void **outDev) {
+    (void)svc;
+    *outDev = u;
+    return GARNET_AVD_OK;
+}
+
+static void hybrid_close(void *u, void *dev) { (void)u; (void)dev; }
+
+static int32_t hybrid_create_ctx(void *u, void *dev, const struct garnet_va_gva_context_desc *d,
+                                 void **outCtx) {
+    (void)dev;
+    struct gva_hybrid_state *s = (struct gva_hybrid_state *)u;
+    struct gva_hybrid_ctx *c = (struct gva_hybrid_ctx *)calloc(1u, sizeof(*c));
+    assert(c != NULL);
+    c->route = d->route;
+    c->width = d->width;
+    c->height = d->height;
+    struct garnet_vcn5_profile_desc prof;
+    memset(&prof, 0, sizeof(prof));
+    prof.width = d->width;
+    prof.height = d->height;
+    prof.bit_depth = d->bitDepth ? d->bitDepth : 8u;
+    if (d->route == GARNET_AVD_ROUTE_H264_DECODE) {
+        prof.codec = GARNET_VCN5_CODEC_H264; prof.direction = GARNET_VCN5_DIR_DECODE;
+        assert(garnet_vt_h264_parameters_init(&c->h264Params, kGvaH264Sps, sizeof(kGvaH264Sps),
+                                              kGvaH264Pps, sizeof(kGvaH264Pps)) == VK_SUCCESS);
+        c->hasH264Params = true;
+    } else if (d->route == GARNET_AVD_ROUTE_HEVC_DECODE) {
+        prof.codec = GARNET_VCN5_CODEC_HEVC; prof.direction = GARNET_VCN5_DIR_DECODE;
+    } else if (d->route == GARNET_AVD_ROUTE_H264_ENCODE) {
+        prof.codec = GARNET_VCN5_CODEC_H264; prof.direction = GARNET_VCN5_DIR_ENCODE;
+    } else if (d->route == GARNET_AVD_ROUTE_HEVC_ENCODE) {
+        prof.codec = GARNET_VCN5_CODEC_HEVC; prof.direction = GARNET_VCN5_DIR_ENCODE;
+    }
+    enum garnet_vcn5_fallback_reason fb = GARNET_VCN5_FALLBACK_NONE;
+    if (garnet_vcn5_session_open(&prof, NULL, &c->nativeSess, &fb) == GARNET_VCN5_OK) {
+        c->nativeActive = true;
+        c->fallbackReason = GARNET_VCN5_FALLBACK_NONE;
+    } else {
+        c->nativeActive = false;
+        c->fallbackReason = fb;
+        s->lastFallbackReason = fb;
+    }
+    s->lastCtx = c;
+    *outCtx = c;
+    return GARNET_AVD_OK;
+}
+
+static void hybrid_destroy_ctx(void *u, void *dev, void *ctx) {
+    (void)u; (void)dev;
+    struct gva_hybrid_ctx *c = (struct gva_hybrid_ctx *)ctx;
+    if (c->nativeSess) {
+        garnet_vcn5_session_close(c->nativeSess);
+        c->nativeSess = NULL;
+    }
+    free(c);
+}
+
+static int32_t hybrid_submit(void *u, void *dev, const struct garnet_va_gva_submit_desc *d,
+                             uint64_t *outFence) {
+    (void)dev;
+    struct gva_hybrid_state *s = (struct gva_hybrid_state *)u;
+    struct gva_hybrid_ctx *c = (struct gva_hybrid_ctx *)d->backendContext;
+    if (c->nativeActive && c->nativeSess) {
+        uint64_t jobId = 0ull;
+        enum garnet_vcn5_status st = GARNET_VCN5_ERR_SUBMIT;
+        if (c->route == GARNET_AVD_ROUTE_H264_DECODE || c->route == GARNET_AVD_ROUTE_HEVC_DECODE) {
+            struct garnet_vcn5_decode_job ds;
+            memset(&ds, 0, sizeof(ds));
+            ds.bitstream = d->bitstreamData ? (const uint8_t *)d->bitstreamData : kGvaH264IdrAnnexB;
+            ds.bitstream_bytes = d->bitstreamBytes ? d->bitstreamBytes : sizeof(kGvaH264IdrAnnexB);
+            ds.width = c->width;
+            ds.height = c->height;
+            ds.y_pitch = 768u;
+            ds.uv_pitch = 768u;
+            ds.chroma_offset = 768u * c->height;
+            ds.is_idr = true;
+            if (c->hasH264Params) {
+                ds.h264_params = &c->h264Params;
+                ds.h264_dpb = &c->h264Dpb;
+            }
+            st = garnet_vcn5_session_submit_decode(c->nativeSess, &ds, &jobId);
+        } else {
+            static uint8_t kEncY[768u * 360u];
+            static uint8_t kEncUV[768u * 180u];
+            struct garnet_vcn5_encode_job es;
+            memset(&es, 0, sizeof(es));
+            es.input_luma = kEncY;
+            es.input_luma_bytes = sizeof(kEncY);
+            es.input_chroma = kEncUV;
+            es.input_chroma_bytes = sizeof(kEncUV);
+            es.luma_pitch = 768u;
+            es.chroma_pitch = 384u;
+            es.force_keyframe = true;
+            es.qp = 26;
+            st = garnet_vcn5_session_submit_encode(c->nativeSess, &es, &jobId);
+        }
+        if (st == GARNET_VCN5_OK) {
+            s->nativeSubmits++;
+            *outFence = (1ull << 63) | jobId;
+            return GARNET_AVD_OK;
+        }
+        /* Fail-closed automatic teardown & latch fallback to Vulkan Video. */
+        garnet_vcn5_session_close(c->nativeSess);
+        c->nativeSess = NULL;
+        c->nativeActive = false;
+        c->fallbackReason = GARNET_VCN5_FALLBACK_SUBMIT_ERROR;
+        s->lastFallbackReason = c->fallbackReason;
+    }
+    s->vkFallbackSubmits++;
+    *outFence = ++s->nextVkFence;
+    return GARNET_AVD_OK;
+}
+
+static int32_t hybrid_query(void *u, void *dev, uint64_t fence, bool wait, uint32_t *outStatus) {
+    (void)dev;
+    struct gva_hybrid_state *s = (struct gva_hybrid_state *)u;
+    if ((fence & (1ull << 63)) != 0ull) {
+        const uint64_t jobId = fence & ~(1ull << 63);
+        struct gva_hybrid_ctx *c = s->lastCtx;
+        if (c && c->nativeActive && c->nativeSess) {
+            bool done = false;
+            const enum garnet_vcn5_status st =
+                garnet_vcn5_session_query_fence(c->nativeSess, jobId, wait, wait ? 1000000ull : 0ull, &done, NULL);
+            if (st == GARNET_VCN5_OK && done) {
+                *outStatus = GARNET_AVD_CMD_STATUS_COMPLETE;
+                return GARNET_AVD_OK;
+            }
+            /* Timeout/wait error -> tear down native cleanly and latch fallback. */
+            garnet_vcn5_session_close(c->nativeSess);
+            c->nativeSess = NULL;
+            c->nativeActive = false;
+            c->fallbackReason = (st == GARNET_VCN5_ERR_TIMEOUT)
+                ? GARNET_VCN5_FALLBACK_TIMEOUT : GARNET_VCN5_FALLBACK_WAIT_ERROR;
+            s->lastFallbackReason = c->fallbackReason;
+            *outStatus = GARNET_AVD_CMD_STATUS_FAILED;
+            return GARNET_AVD_OK;
+        }
+    }
+    *outStatus = GARNET_AVD_CMD_STATUS_COMPLETE;
+    return GARNET_AVD_OK;
+}
+
+static uint32_t gva_query_one_token(struct garnet_avd_accelerator *accel,
+                                    struct garnet_avd_data_path *dp,
+                                    void *token) {
+    struct garnet_avd_command_query q = { .token = token, .waitMode = 1u };
+    struct garnet_avd_command_query_list ql = { .count = 1u, .items = &q };
+    assert(accel->queryCommandCompletion(dp, &ql) == GARNET_AVD_OK);
+    return q.outStatus;
+}
+
+static void test_vcn5_native_primary_and_fallback(void) {
+    struct gva_vcn5_mock gm;
+    gva_vcn5_mock_init(&gm);
+    const struct garnet_vcn5_transport xport = make_gva_vcn5_transport(&gm);
+    garnet_vcn5_set_transport(&xport);
+
+    struct gva_hybrid_state hs;
+    memset(&hs, 0, sizeof(hs));
+    hs.grnt = &gm;
+    hs.probeAbiMajor = GARNET_NATIVE_ABI_VERSION;
+    hs.probeAbiMinor = 0u; /* ABI v2.0 resets minor to 0! */
+
+    struct garnet_va_gva_backend backend = {
+        .userCtx = &hs,
+        .probe = hybrid_probe,
+        .open_device = hybrid_open,
+        .close_device = hybrid_close,
+        .create_context = hybrid_create_ctx,
+        .destroy_context = hybrid_destroy_ctx,
+        .submit_command = hybrid_submit,
+        .query_fence = hybrid_query,
+    };
+    garnet_va_gva_set_backend(&backend);
+
+    const uint32_t svcs[1] = { 1u };
+    struct garnet_avd_create_input cin;
+    memset(&cin, 0, sizeof(cin));
+    cin.selectedIndex = 0; cin.services = svcs; cin.serviceMask = 1u;
+    struct garnet_avd_driver_capability cap;
+    memset(&cap, 0, sizeof(cap));
+
+    /* (A) ABI 1.14 fails closed, while ABI v2.0 (major=2, minor=0) succeeds. */
+    hs.probeAbiMajor = 1u; hs.probeAbiMinor = 14u;
+    struct garnet_avd_accelerator *accel = NULL;
+    assert(AVD_CreateAVDAccelerator(&accel, &cin, &cap) != GARNET_AVD_OK);
+    assert(accel == NULL);
+
+    hs.probeAbiMajor = 2u; hs.probeAbiMinor = 0u;
+    unsetenv("GARNET_VCN_NATIVE");
+    assert(AVD_CreateAVDAccelerator(&accel, &cin, &cap) == GARNET_AVD_OK);
+    struct garnet_avd_data_path *dp = NULL;
+    struct garnet_avd_data_path_create_input dpIn = { .flags = 0u, .accelerator = accel };
+    assert(accel->createDataPath(&dp, &dpIn) == GARNET_AVD_OK);
+
+    /* (B) Default ON: 16 concurrent H.264 decode commands via Native VCN 5.0 + OOO retirement. */
+    struct garnet_avd_context_config h264Cfg = {
+        .domain = GARNET_AVD_DOMAIN_DECODE,
+        .functionBit = GARNET_AVD_DEC_H264,
+        .width = 640u, .height = 360u,
+        .srcFourCC = GARNET_AVD_FOURCC_RAWB, .dstFourCC = GARNET_AVD_FOURCC_NV12,
+    };
+    const struct garnet_avd_context_config *cfgs1[1] = { &h264Cfg };
+    void *h1[1] = { NULL };
+    struct garnet_avd_context_config_array arr1 = { .count = 1u, .items = cfgs1, .outHandles = h1 };
+    struct garnet_avd_create_contexts_io cio1 = { .configs = &arr1 };
+    assert(accel->createMediaContexts(dp, &cio1) == GARNET_AVD_OK);
+    assert(hs.lastCtx->nativeActive);
+
+    void *toks[16];
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        struct garnet_avd_command cmd = {
+            .domain = GARNET_AVD_DOMAIN_DECODE,
+            .functionBit = GARNET_AVD_DEC_H264,
+            .mediaContext = h1[0],
+        };
+        const struct garnet_avd_command *items[1] = { &cmd };
+        struct garnet_avd_command_list cl = { .count = 1u, .items = items };
+        struct garnet_avd_command_token_list tl = { .count = 1u, .tokens = &toks[i] };
+        assert(accel->scheduleCommands(dp, &cl, &tl) == GARNET_AVD_OK);
+    }
+    assert(hs.nativeSubmits == 16u && hs.vkFallbackSubmits == 0u);
+    assert(gm.validIbs >= 16u);
+    /* Retire out of order (reverse). */
+    for (int i = 15; i >= 0; --i) {
+        assert(gva_query_one_token(accel, dp, toks[i]) == GARNET_AVD_CMD_STATUS_COMPLETE);
+    }
+    assert(accel->destroyDataPath(dp) == GARNET_AVD_OK);
+    assert(AVD_DestroyAVDAccelerator(accel) == GARNET_AVD_OK);
+    gva_vcn5_mock_assert_clean(&gm);
+
+    /* (C) GARNET_VCN_NATIVE=0 kill-switch -> zero native opens, routes directly to Vulkan fallback. */
+    setenv("GARNET_VCN_NATIVE", "0", 1);
+    const uint32_t opensBeforeKill = gm.openCalls;
+    accel = NULL; dp = NULL;
+    assert(AVD_CreateAVDAccelerator(&accel, &cin, &cap) == GARNET_AVD_OK);
+    dpIn.accelerator = accel;
+    assert(accel->createDataPath(&dp, &dpIn) == GARNET_AVD_OK);
+    assert(accel->createMediaContexts(dp, &cio1) == GARNET_AVD_OK);
+    assert(!hs.lastCtx->nativeActive);
+    assert(hs.lastFallbackReason == GARNET_VCN5_FALLBACK_ENV_DISABLED);
+    assert(gm.openCalls == opensBeforeKill);
+    {
+        struct garnet_avd_command cmd = { .domain = GARNET_AVD_DOMAIN_DECODE, .functionBit = GARNET_AVD_DEC_H264, .mediaContext = h1[0] };
+        const struct garnet_avd_command *items[1] = { &cmd };
+        void *tok = NULL;
+        struct garnet_avd_command_list cl = { .count = 1u, .items = items };
+        struct garnet_avd_command_token_list tl = { .count = 1u, .tokens = &tok };
+        assert(accel->scheduleCommands(dp, &cl, &tl) == GARNET_AVD_OK);
+        assert(gva_query_one_token(accel, dp, tok) == GARNET_AVD_CMD_STATUS_COMPLETE);
+    }
+    assert(hs.vkFallbackSubmits == 1u);
+    assert(accel->destroyDataPath(dp) == GARNET_AVD_OK);
+    assert(AVD_DestroyAVDAccelerator(accel) == GARNET_AVD_OK);
+    unsetenv("GARNET_VCN_NATIVE");
+    gva_vcn5_mock_assert_clean(&gm);
+
+    /* (D) Missing RDNA4N_CAP_VCN5_MULTI_SUBMIT -> seamless fallback, 0 leaks. */
+    gm.infoFlags &= ~RDNA4N_CAP_VCN5_MULTI_SUBMIT;
+    accel = NULL; dp = NULL;
+    assert(AVD_CreateAVDAccelerator(&accel, &cin, &cap) == GARNET_AVD_OK);
+    dpIn.accelerator = accel;
+    assert(accel->createDataPath(&dp, &dpIn) == GARNET_AVD_OK);
+    assert(accel->createMediaContexts(dp, &cio1) == GARNET_AVD_OK);
+    assert(!hs.lastCtx->nativeActive);
+    assert(hs.lastFallbackReason == GARNET_VCN5_FALLBACK_NO_CAP_MULTI_SUBMIT);
+    assert(accel->destroyDataPath(dp) == GARNET_AVD_OK);
+    assert(AVD_DestroyAVDAccelerator(accel) == GARNET_AVD_OK);
+    gm.infoFlags |= RDNA4N_CAP_VCN5_MULTI_SUBMIT;
+    gva_vcn5_mock_assert_clean(&gm);
+
+    /* (E) Mid-stream HEVC encode submit error + timeout -> automatic teardown & seamless Vulkan fallback, 0 leaks. */
+    accel = NULL; dp = NULL;
+    assert(AVD_CreateAVDAccelerator(&accel, &cin, &cap) == GARNET_AVD_OK);
+    dpIn.accelerator = accel;
+    assert(accel->createDataPath(&dp, &dpIn) == GARNET_AVD_OK);
+    struct garnet_avd_context_config hevcEncCfg = {
+        .domain = GARNET_AVD_DOMAIN_ENCODE,
+        .functionBit = GARNET_AVD_ENC_HEVC,
+        .width = 640u, .height = 360u,
+        .srcFourCC = GARNET_AVD_FOURCC_NV12, .dstFourCC = GARNET_AVD_FOURCC_RAWB,
+    };
+    const struct garnet_avd_context_config *cfgsEnc[1] = { &hevcEncCfg };
+    void *hEnc[1] = { NULL };
+    struct garnet_avd_context_config_array arrEnc = { .count = 1u, .items = cfgsEnc, .outHandles = hEnc };
+    struct garnet_avd_create_contexts_io cioEnc = { .configs = &arrEnc };
+    assert(accel->createMediaContexts(dp, &cioEnc) == GARNET_AVD_OK);
+    assert(hs.lastCtx->nativeActive);
+
+    /* Force submit failure on the next native IB -> must tear down native and succeed via Vulkan fallback! */
+    gm.failSubmitAt = gm.submitCalls + 1u;
+    const uint32_t vkBefore = hs.vkFallbackSubmits;
+    {
+        struct garnet_avd_command cmd = { .domain = GARNET_AVD_DOMAIN_ENCODE, .functionBit = GARNET_AVD_ENC_HEVC, .mediaContext = hEnc[0] };
+        const struct garnet_avd_command *items[1] = { &cmd };
+        void *tok = NULL;
+        struct garnet_avd_command_list cl = { .count = 1u, .items = items };
+        struct garnet_avd_command_token_list tl = { .count = 1u, .tokens = &tok };
+        assert(accel->scheduleCommands(dp, &cl, &tl) == GARNET_AVD_OK);
+        assert(!hs.lastCtx->nativeActive);
+        assert(hs.lastFallbackReason == GARNET_VCN5_FALLBACK_SUBMIT_ERROR);
+        assert(hs.vkFallbackSubmits == vkBefore + 1u);
+        assert(gva_query_one_token(accel, dp, tok) == GARNET_AVD_CMD_STATUS_COMPLETE);
+    }
+    gm.failSubmitAt = 0u;
+    assert(accel->destroyDataPath(dp) == GARNET_AVD_OK);
+    assert(AVD_DestroyAVDAccelerator(accel) == GARNET_AVD_OK);
+    gva_vcn5_mock_assert_clean(&gm);
+
+    /* (F) Mid-stream native wait timeout -> quarantines wedged DMA BOs, closes conn/ctx, latches fallback. */
+    accel = NULL; dp = NULL;
+    assert(AVD_CreateAVDAccelerator(&accel, &cin, &cap) == GARNET_AVD_OK);
+    dpIn.accelerator = accel;
+    assert(accel->createDataPath(&dp, &dpIn) == GARNET_AVD_OK);
+    assert(accel->createMediaContexts(dp, &cio1) == GARNET_AVD_OK);
+    assert(hs.lastCtx->nativeActive);
+    {
+        struct garnet_avd_command cmd = { .domain = GARNET_AVD_DOMAIN_DECODE, .functionBit = GARNET_AVD_DEC_H264, .mediaContext = h1[0] };
+        const struct garnet_avd_command *items[1] = { &cmd };
+        void *tok = NULL;
+        struct garnet_avd_command_list cl = { .count = 1u, .items = items };
+        struct garnet_avd_command_token_list tl = { .count = 1u, .tokens = &tok };
+        assert(accel->scheduleCommands(dp, &cl, &tl) == GARNET_AVD_OK);
+        gm.timeoutWaitAt = gm.waitCalls + 1u;
+        assert(gva_query_one_token(accel, dp, tok) == GARNET_AVD_CMD_STATUS_FAILED);
+        assert(!hs.lastCtx->nativeActive);
+        assert(hs.lastFallbackReason == GARNET_VCN5_FALLBACK_TIMEOUT);
+        assert(gm.liveHandles == 0u && gm.liveCtxs == 0u && gm.liveBos > 0u);
+        gm.timeoutWaitAt = 0u;
+        /* Next frame seamlessly executes on latched Vulkan fallback. */
+        const uint32_t vkBefore2 = hs.vkFallbackSubmits;
+        assert(accel->scheduleCommands(dp, &cl, &tl) == GARNET_AVD_OK);
+        assert(hs.vkFallbackSubmits == vkBefore2 + 1u);
+        assert(gva_query_one_token(accel, dp, tok) == GARNET_AVD_CMD_STATUS_COMPLETE);
+    }
+    assert(accel->destroyDataPath(dp) == GARNET_AVD_OK);
+    assert(AVD_DestroyAVDAccelerator(accel) == GARNET_AVD_OK);
+
+    garnet_va_gva_set_backend(NULL);
+    garnet_vcn5_set_transport(NULL);
+    gva_vcn5_mock_destroy(&gm);
+}
+
 int main(void) {
     test_abi_layouts();
     test_route_policy();
@@ -2270,6 +2961,7 @@ int main(void) {
     test_mock_session_lifecycle();
     test_iosurface_handoff_and_caps();
     test_pool_exhaustion_handles_and_lifecycle();
+    test_vcn5_native_primary_and_fallback();
     puts("PASS test-va-gva");
     return 0;
 }

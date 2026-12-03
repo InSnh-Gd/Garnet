@@ -266,11 +266,18 @@ static bool garnet_apple_probe_kernel(io_service_t svc, struct garnet_gva_probe_
         return false;
     }
 
-    uint64_t helloIn[2] = { 1ull, GM_GRNT_HELLO_MINOR_CAP };
+    uint64_t helloIn[2] = { (uint64_t)GARNET_NATIVE_ABI_VERSION, GM_GRNT_HELLO_MINOR_CAP };
     uint64_t helloOut[4] = { 0, 0, 0, 0 };
     uint32_t helloOutCnt = 4u;
     kr = IOConnectCallScalarMethod(conn, GM_GRNT_SEL_HELLO,
                                    helloIn, 2u, helloOut, &helloOutCnt);
+    if (kr != KERN_SUCCESS && GARNET_NATIVE_ABI_VERSION > 1u) {
+        helloIn[0] = 1ull;
+        helloOutCnt = 4u;
+        memset(helloOut, 0, sizeof(helloOut));
+        kr = IOConnectCallScalarMethod(conn, GM_GRNT_SEL_HELLO,
+                                       helloIn, 2u, helloOut, &helloOutCnt);
+    }
     if (kr != KERN_SUCCESS) {
         IOServiceClose(conn);
         return false;
@@ -281,10 +288,16 @@ static bool garnet_apple_probe_kernel(io_service_t svc, struct garnet_gva_probe_
     size_t infoLen = sizeof(info);
     kr = IOConnectCallStructMethod(conn, GM_GRNT_SEL_QUERYINFO, NULL, 0, &info, &infoLen);
     IOServiceClose(conn);
-    if (kr != KERN_SUCCESS || infoLen < sizeof(info)) return false;
+    if (kr != KERN_SUCCESS || infoLen < GM_GRNT_QUERYINFO_BYTES) return false;
+
+    uint32_t abiMajor = (uint32_t)(helloOut[0] & 0xFFFFu);
+    if (info.abi_version > abiMajor) abiMajor = info.abi_version;
+    uint32_t abiMinor = (uint32_t)(helloOut[0] >> 16);
+    if (info.reserved[2] > abiMinor) abiMinor = info.reserved[2];
 
     st->infoFlags = info.flags;
-    st->abiMinor = info.reserved[2];
+    st->abiMajor = abiMajor;
+    st->abiMinor = garnet_vt_effective_abi_minor(abiMajor, abiMinor);
     st->budgetFlags = info.reserved[RDNA4N_INFO_R_BUDGET_FLAGS];
     return true;
 }
@@ -437,12 +450,9 @@ static int32_t garnet_apple_create_context(void *userCtx,
         pthread_mutex_lock(&dev->lock);
         const int32_t rc = vt_dev_retain_decode_locked(dev, &vtDev);
         pthread_mutex_unlock(&dev->lock);
-        if (rc != GARNET_AVD_OK) {
-            pthread_mutex_destroy(&ctx->engineLock);
-            free(ctx);
-            return rc;
+        if (rc == GARNET_AVD_OK && vtDev != NULL) {
+            ctx->holdsDecodeRef = true;
         }
-        ctx->holdsDecodeRef = true;
 
         struct garnet_vt_decode_config cfg;
         memset(&cfg, 0, sizeof(cfg));
@@ -457,9 +467,11 @@ static int32_t garnet_apple_create_context(void *userCtx,
         cfg.surfaceOps = garnet_apple_iosurface_ops();
         const VkResult vr = garnet_vt_decode_engine_create(vtDev, &cfg, &ctx->decodeEngine);
         if (vr != VK_SUCCESS || !ctx->decodeEngine) {
-            pthread_mutex_lock(&dev->lock);
-            vt_dev_release_decode_locked(dev);
-            pthread_mutex_unlock(&dev->lock);
+            if (ctx->holdsDecodeRef) {
+                pthread_mutex_lock(&dev->lock);
+                vt_dev_release_decode_locked(dev);
+                pthread_mutex_unlock(&dev->lock);
+            }
             pthread_mutex_destroy(&ctx->engineLock);
             free(ctx);
             return GARNET_AVD_ERR_CONTEXT_FAIL;
@@ -470,12 +482,9 @@ static int32_t garnet_apple_create_context(void *userCtx,
         pthread_mutex_lock(&dev->lock);
         const int32_t rc = vt_dev_retain_encode_locked(dev, &vtDev);
         pthread_mutex_unlock(&dev->lock);
-        if (rc != GARNET_AVD_OK) {
-            pthread_mutex_destroy(&ctx->engineLock);
-            free(ctx);
-            return rc;
+        if (rc == GARNET_AVD_OK && vtDev != NULL) {
+            ctx->holdsEncodeRef = true;
         }
-        ctx->holdsEncodeRef = true;
 
         struct garnet_vt_encode_config cfg;
         memset(&cfg, 0, sizeof(cfg));
@@ -498,9 +507,11 @@ static int32_t garnet_apple_create_context(void *userCtx,
         cfg.surfaceOps = garnet_apple_iosurface_ops();
         const VkResult vr = garnet_vt_encode_engine_create(vtDev, &cfg, &ctx->encodeEngine);
         if (vr != VK_SUCCESS || !ctx->encodeEngine) {
-            pthread_mutex_lock(&dev->lock);
-            vt_dev_release_encode_locked(dev);
-            pthread_mutex_unlock(&dev->lock);
+            if (ctx->holdsEncodeRef) {
+                pthread_mutex_lock(&dev->lock);
+                vt_dev_release_encode_locked(dev);
+                pthread_mutex_unlock(&dev->lock);
+            }
             pthread_mutex_destroy(&ctx->engineLock);
             free(ctx);
             return GARNET_AVD_ERR_CONTEXT_FAIL;

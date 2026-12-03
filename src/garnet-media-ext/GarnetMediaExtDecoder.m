@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include "garnet_me_pure.h"
+#include "../garnet-vt/garnet_vcn5_native.h"
 #include "../garnet-vt/garnet_vt_av1.h"
 #include "../garnet-vt/garnet_vt_av1_decode.h"
 #include "../garnet-vt/garnet_vt_device.h"
@@ -70,6 +71,9 @@ struct me_emit_item {
 struct garnet_me_state {
     void *radvLib;
     struct garnet_vt_device owner;
+    struct garnet_vcn5_session *nativeVcn;
+    enum garnet_vcn5_fallback_reason nativeFallback;
+    bool nativeActive;
     struct garnet_vt_session video;
     struct garnet_vt_profile profile;
     struct garnet_vt_av1_parameters av1Parameters;
@@ -140,20 +144,29 @@ static bool probe_kernel_gate(void) {
         }
         IOObjectRelease(svc);
         if (kr == KERN_SUCCESS) {
-            uint64_t in[2] = { 1ull, GM_GRNT_HELLO_MINOR_CAP }, out[4] = { 0 };
+            uint64_t in[2] = { (uint64_t)GARNET_NATIVE_ABI_VERSION, GM_GRNT_HELLO_MINOR_CAP }, out[4] = { 0 };
             uint32_t outCnt = 4;
-            const kern_return_t hk = IOConnectCallScalarMethod(conn, GM_GRNT_SEL_HELLO, in, 2, out, &outCnt);
+            kern_return_t hk = IOConnectCallScalarMethod(conn, GM_GRNT_SEL_HELLO, in, 2, out, &outCnt);
+            if (hk != KERN_SUCCESS && GARNET_NATIVE_ABI_VERSION > 1u) {
+                in[0] = 1ull;
+                outCnt = 4;
+                memset(out, 0, sizeof(out));
+                hk = IOConnectCallScalarMethod(conn, GM_GRNT_SEL_HELLO, in, 2, out, &outCnt);
+            }
             if (hk == KERN_SUCCESS) {
+                uint32_t abiMajor = (uint32_t)(out[0] & 0xFFFFu);
                 abiMinor = (uint32_t)(out[0] >> 16);
                 struct rdna4n_info info;
                 size_t isz = sizeof(info);
                 memset(&info, 0, sizeof(info));
                 const kern_return_t ik = IOConnectCallStructMethod(conn, GM_GRNT_SEL_QUERYINFO, NULL, 0, &info, &isz);
-                if (ik == KERN_SUCCESS && isz == sizeof(info)) {
+                if (ik == KERN_SUCCESS && isz >= GM_GRNT_QUERYINFO_BYTES) {
                     infoFlags = info.flags;
                     budgetFlags = info.reserved[RDNA4N_INFO_R_BUDGET_FLAGS];
+                    if (info.abi_version > abiMajor) abiMajor = info.abi_version;
                     const uint32_t infoMinor = info.reserved[2];
                     if (infoMinor > abiMinor) abiMinor = infoMinor;
+                    abiMinor = garnet_vt_effective_abi_minor(abiMajor, abiMinor);
                     haveProbe = true;
                 }
             }
@@ -257,9 +270,24 @@ static void me_slot_complete(void *ctxPtr, struct garnet_vt_ring_slot *slot, VkR
     }
 }
 
+static void latch_me_native_fallback_locked(struct garnet_me_state *state,
+                                            enum garnet_vcn5_fallback_reason reason) {
+    if (state->nativeVcn) {
+        garnet_vcn5_session_close(state->nativeVcn);
+        state->nativeVcn = NULL;
+    }
+    state->nativeActive = false;
+    if (state->nativeFallback == GARNET_VCN5_FALLBACK_NONE) state->nativeFallback = reason;
+}
+
 static void destroy_me_state_now(void *session) {
     struct garnet_me_state *state = session;
     if (!state) return;
+    if (state->nativeVcn) {
+        garnet_vcn5_session_close(state->nativeVcn);
+        state->nativeVcn = NULL;
+        state->nativeActive = false;
+    }
     const struct garnet_video_device *device = &state->owner.handles;
     for (uint32_t i = 0; i < GARNET_VT_INFLIGHT_SLOTS; ++i) {
         if (state->pendingFrames[i].active) {
@@ -743,6 +771,28 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
         .fullRange = fullRange,
     };
 
+    /* Default primary backend: Direct Native VCN 5.0 for AV1 (8/10-bit non-film-grain) when GARNET_VCN_NATIVE != 0. */
+    if (codecType == kCMVideoCodecType_AV1) {
+        const struct garnet_vcn5_profile_desc nativeProf = {
+            .codec = GARNET_VCN5_CODEC_AV1,
+            .direction = GARNET_VCN5_DIR_DECODE,
+            .width = extent.width,
+            .height = extent.height,
+            .bit_depth = state->video.bitDepth,
+            .full_range = fullRange,
+            .film_grain = state->av1Parameters.sequence.flags.film_grain_params_present != 0,
+        };
+        if (garnet_vcn5_session_open(&nativeProf, NULL, &state->nativeVcn, &state->nativeFallback) == GARNET_VCN5_OK) {
+            state->nativeActive = true;
+            state->nativeFallback = GARNET_VCN5_FALLBACK_NONE;
+        } else {
+            state->nativeActive = false;
+        }
+    } else {
+        state->nativeActive = false;
+        state->nativeFallback = GARNET_VCN5_FALLBACK_UNSUPPORTED_PROFILE;
+    }
+
     pixelBufferManager.pixelBufferAttributes = @{
         (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(cvPixelFormat),
         (__bridge NSString *)kCVPixelBufferWidthKey: @(initialVisible.width),
@@ -913,6 +963,57 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
                 surface.layout.width != outExtent.width || surface.layout.height != outExtent.height)
                 result = VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
+    }
+
+    if (result == VK_SUCCESS && state->nativeActive && state->nativeVcn &&
+        needOutputBuffer && buffer != NULL &&
+        summary.frameCount == 1u && !summary.requiresSessionResize && !summary.sequenceBytes &&
+        state->ring.inFlight == 0u && state->vp9Sample != NULL && sampleBytes > 0u) {
+        const struct garnet_vt_layout *ly = &surface.layout;
+        IOSurfaceRef ioSurf = CVPixelBufferGetIOSurface(buffer);
+        void *lockedBase = (ioSurf && garnet_vt_lock_iosurface(ioSurf, false) != NULL)
+                               ? IOSurfaceGetBaseAddress(ioSurf)
+                               : NULL;
+        enum garnet_vcn5_status nst = GARNET_VCN5_ERR_INVALID_ARG;
+        uint64_t nFence = 0ull;
+        bool nDone = false;
+        if (lockedBase && ly->bytes > ly->offset[0]) {
+            struct garnet_vcn5_decode_job job;
+            memset(&job, 0, sizeof(job));
+            job.bitstream = state->vp9Sample;
+            job.bitstream_bytes = sampleBytes;
+            job.width = ly->width ? ly->width : state->coded.width;
+            job.height = ly->height ? ly->height : state->coded.height;
+            /* Keep internal target_bo DPB-aligned (y_pitch/uv_pitch/chroma_offset=0); copy row-by-row into IOSurface! */
+            job.output_buf = (uint8_t *)lockedBase + ly->offset[0];
+            job.output_buf_bytes = (size_t)(ly->bytes - ly->offset[0]);
+            job.output_y_pitch = ly->pitch[0];
+            job.output_uv_pitch = ly->pitch[1];
+            if (ly->offset[1] > ly->offset[0] && ly->offset[1] - ly->offset[0] <= UINT32_MAX) {
+                job.output_chroma_offset = (uint32_t)(ly->offset[1] - ly->offset[0]);
+            }
+            job.av1_params = &state->av1Parameters;
+            job.av1_dpb = &state->av1;
+            job.timeout_ns = GARNET_VCN5_DEFAULT_TIMEOUT_NS;
+
+            nst = garnet_vcn5_session_submit_decode(state->nativeVcn, &job, &nFence);
+            if (nst == GARNET_VCN5_OK && nFence != 0ull) {
+                nst = garnet_vcn5_session_query_fence(state->nativeVcn, nFence, true,
+                                                      GARNET_VCN5_DEFAULT_TIMEOUT_NS, &nDone, NULL);
+            }
+        }
+        if (lockedBase && ioSurf) garnet_vt_unlock_iosurface(ioSurf, false);
+        if (nst == GARNET_VCN5_OK && nDone) {
+            apply_color_attachments(state, format, buffer);
+            pthread_mutex_unlock(&state->frameLock);
+            completionHandler(buffer, MEDecodeFrameNoStatus, nil);
+            CVPixelBufferRelease(buffer);
+            return;
+        }
+        /* Fail-closed automatic fallback: cleanly tear down native VCN 5.0 and fall through to Vulkan. */
+        latch_me_native_fallback_locked(
+            state, (nst == GARNET_VCN5_ERR_TIMEOUT) ? GARNET_VCN5_FALLBACK_TIMEOUT
+                                                    : GARNET_VCN5_FALLBACK_SUBMIT_ERROR);
     }
 
     struct garnet_vt_ring_slot *slot = NULL;

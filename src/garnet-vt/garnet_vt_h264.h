@@ -71,6 +71,26 @@ VkResult garnet_vt_h264_decode_session(const struct garnet_video_device *device,
 VkResult garnet_vt_h264_picture_init(const struct garnet_vt_h264_parameters *parameters, const uint8_t *bitstream,
                                     size_t bytes, const uint32_t *offsets, uint32_t slices,
                                     const struct garnet_vt_h264_order *previous, struct garnet_vt_h264_picture *picture);
+struct garnet_vt_h264_native_plan {
+    const StdVideoH264SequenceParameterSet *sps;
+    const StdVideoH264PictureParameterSet *pps;
+    struct garnet_vt_h264_picture picture;
+    uint32_t setupSlot;
+    uint32_t refSlots[16];
+    StdVideoDecodeH264ReferenceInfo refInfos[16];
+    uint32_t refCount;
+    uint8_t scaling4x4[6][16];
+    uint8_t scaling8x8[2][64];
+    bool reset;
+    struct garnet_vt_h264_dpb nextDpb;
+};
+
+VkResult garnet_vt_h264_plan_frame(const struct garnet_vt_h264_parameters *parameters,
+                                   const uint8_t *bitstream, size_t bytes,
+                                   const uint32_t *offsets, uint32_t slices,
+                                   const struct garnet_vt_h264_dpb *state,
+                                   struct garnet_vt_h264_native_plan *plan);
+
 VkResult garnet_vt_record_h264(const struct garnet_video_device *device, const struct garnet_vt_session *session,
                               const struct garnet_vt_h264_parameters *parameters, VkCommandBuffer commands,
                               const struct garnet_vt_bitstream *bitstream, size_t bytes, const uint32_t *offsets,

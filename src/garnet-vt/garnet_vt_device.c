@@ -412,22 +412,31 @@ static bool probe_kernel_video_info(uint32_t *abiMinorOut, uint32_t *infoFlagsOu
     IOObjectRelease(svc);
     if (kr != KERN_SUCCESS) return false;
 
-    uint64_t in[2] = { 1ull, GM_GRNT_HELLO_MINOR_CAP }, out[4] = { 0 };
+    uint64_t in[2] = { (uint64_t)GARNET_NATIVE_ABI_VERSION, GM_GRNT_HELLO_MINOR_CAP }, out[4] = { 0 };
     uint32_t outCnt = 4;
-    const kern_return_t hk = IOConnectCallScalarMethod(conn, GM_GRNT_SEL_HELLO, in, 2, out, &outCnt);
-    uint32_t abiMinor = 0, infoFlags = 0, budgetFlags = 0;
+    kern_return_t hk = IOConnectCallScalarMethod(conn, GM_GRNT_SEL_HELLO, in, 2, out, &outCnt);
+    if (hk != KERN_SUCCESS && GARNET_NATIVE_ABI_VERSION > 1u) {
+        in[0] = 1ull;
+        outCnt = 4;
+        memset(out, 0, sizeof(out));
+        hk = IOConnectCallScalarMethod(conn, GM_GRNT_SEL_HELLO, in, 2, out, &outCnt);
+    }
+    uint32_t abiMajor = 0, abiMinor = 0, infoFlags = 0, budgetFlags = 0;
     kern_return_t ik = KERN_FAILURE;
     if (hk == KERN_SUCCESS) {
+        abiMajor = (uint32_t)(out[0] & 0xFFFFu);
         abiMinor = (uint32_t)(out[0] >> 16);
         struct rdna4n_info info;
         size_t isz = sizeof(info);
         memset(&info, 0, sizeof(info));
         ik = IOConnectCallStructMethod(conn, GM_GRNT_SEL_QUERYINFO, NULL, 0, &info, &isz);
-        if (ik == KERN_SUCCESS && isz == sizeof(info)) {
+        if (ik == KERN_SUCCESS && isz >= GM_GRNT_QUERYINFO_BYTES) {
             infoFlags = info.flags;
             budgetFlags = info.reserved[RDNA4N_INFO_R_BUDGET_FLAGS];
+            if (info.abi_version > abiMajor) abiMajor = info.abi_version;
             const uint32_t infoMinor = info.reserved[2];
             if (infoMinor > abiMinor) abiMinor = infoMinor;
+            abiMinor = garnet_vt_effective_abi_minor(abiMajor, abiMinor);
         } else if (ik == KERN_SUCCESS) {
             ik = KERN_FAILURE;
         }

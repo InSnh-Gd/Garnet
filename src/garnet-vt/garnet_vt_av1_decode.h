@@ -46,6 +46,43 @@ typedef VkResult (*garnet_vt_av1_flush_fn)(void *context);
 void garnet_vt_av1_dpb_clear_slot(struct garnet_vt_av1_dpb *dpb, int32_t slot);
 void garnet_vt_av1_dpb_clear_mask(struct garnet_vt_av1_dpb *dpb, uint16_t slotMask);
 
+struct garnet_vt_av1_native_plan {
+    StdVideoAV1SequenceHeader sequence;
+    StdVideoAV1ColorConfig color;
+    StdVideoDecodeAV1PictureInfo standard;
+    StdVideoAV1TileInfo tiles;
+    StdVideoAV1Quantization quant;
+    StdVideoAV1CDEF cdef;
+    StdVideoAV1LoopRestoration restoration;
+    StdVideoAV1LoopFilter loopFilter;
+    StdVideoAV1Segmentation segmentation;
+    StdVideoAV1GlobalMotion globalMotion;
+    uint16_t colStarts[STD_VIDEO_AV1_MAX_TILE_COLS + 1];
+    uint16_t rowStarts[STD_VIDEO_AV1_MAX_TILE_ROWS + 1];
+    uint16_t colWidths[STD_VIDEO_AV1_MAX_TILE_COLS];
+    uint16_t rowHeights[STD_VIDEO_AV1_MAX_TILE_ROWS];
+    uint32_t tileOffsets[256];
+    uint32_t tileSizes[256];
+    uint32_t tileCount;
+    uint32_t codedWidth;
+    uint32_t upscaledWidth;
+    uint32_t height;
+    uint32_t setupSlot;
+    int32_t referenceNameSlotIndices[STD_VIDEO_AV1_REFS_PER_FRAME];
+    uint8_t refSlotSignBias[STD_VIDEO_AV1_REFS_PER_FRAME];
+    uint32_t liveSlotMask;
+    bool reset;
+    bool hasCdef;
+    bool hasRestoration;
+    struct garnet_vt_av1_dpb nextDpb;
+};
+
+VkResult garnet_vt_av1_plan_frame(const struct garnet_vt_av1_parameters *parameters,
+                                  const uint8_t *sample, size_t bytes,
+                                  VkExtent2D codedExtent,
+                                  const struct garnet_vt_av1_dpb *state,
+                                  struct garnet_vt_av1_native_plan *plan);
+
 VkResult garnet_vt_inspect_av1_tu(const struct garnet_vt_av1_parameters *parameters, const uint8_t *sample, size_t bytes,
                                   VkExtent2D codedExtent, const struct garnet_vt_av1_dpb *state,
                                   struct garnet_vt_av1_tu_result *summary);

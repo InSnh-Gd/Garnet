@@ -150,6 +150,32 @@ static inline bool garnet_me_radv_path(const char *execPath, char *outPath, size
     return true;
 }
 
+static inline bool garnet_me_abi_version_ok(uint32_t abiMajor, uint32_t abiMinor) {
+    return abiMajor > 1u || abiMinor >= GARNET_ME_ABI_MINOR_MIN;
+}
+
+/* Native VCN 5.0 primary eligibility for MediaExtension: AV1 8/10-bit non-film-grain
+ * when GARNET_VCN_NATIVE != 0 and ABI v2.0 multi-submit caps are present; VP9 and
+ * edge profiles automatically fall back to RADV Vulkan Video. */
+static inline bool garnet_me_should_try_native_vcn5(uint32_t codec, uint8_t bitDepth,
+                                                    bool filmGrain, bool envEnabled,
+                                                    uint32_t infoFlags, uint32_t videoFlags,
+                                                    uint32_t codecDisableMask) {
+    if (!envEnabled) return false;
+    if (codec != GARNET_ME_CODEC_AV1) return false;
+    if ((bitDepth != 8u && bitDepth != 10u) || filmGrain) return false;
+    if ((infoFlags & (RDNA4N_CAP_VCN_UNIFIED | RDNA4N_CAP_VCN5_MULTI_SUBMIT)) !=
+        (RDNA4N_CAP_VCN_UNIFIED | RDNA4N_CAP_VCN5_MULTI_SUBMIT)) {
+        return false;
+    }
+    if ((videoFlags & (RDNA4N_VIDEO_DECODE | RDNA4N_VIDEO_MULTI_SUBMIT)) !=
+        (RDNA4N_VIDEO_DECODE | RDNA4N_VIDEO_MULTI_SUBMIT)) {
+        return false;
+    }
+    if ((codecDisableMask & RDNA4N_VIDEO_DISABLE_AV1) != 0u) return false;
+    return true;
+}
+
 /* Sandbox-safe kernel gate for the user-elected MediaExtension process.
  * Unlike passive in-process Metal hooking, user election in System Settings already expresses opt-in,
  * so GARNET_VT_INFO_FLAG_VT_ENABLED is not required, while every kill-switch, hang, VCN capability,

@@ -878,3 +878,186 @@ void garnet_vt_h265_dpb_clear_slot(struct garnet_vt_h265_dpb *dpb, int32_t slot)
     if (dpb->hasLastSetupSlot && dpb->lastSetupSlot == (uint8_t)slot)
         dpb->hasLastSetupSlot = false;
 }
+
+static void garnet_vt_h265_fill_default_scaling(StdVideoH265ScalingLists *sl) {
+    memset(sl, 0, sizeof(*sl));
+    memset(sl->ScalingList4x4, 16, sizeof(sl->ScalingList4x4));
+    for (unsigned i = 0; i < 6u; ++i) {
+        memcpy(sl->ScalingList8x8[i], i < 3u ? hevcDefaultIntra8x8 : hevcDefaultInter8x8, 64u);
+        memcpy(sl->ScalingList16x16[i], i < 3u ? hevcDefaultIntra8x8 : hevcDefaultInter8x8, 64u);
+        sl->ScalingListDCCoef16x16[i] = 16u;
+    }
+    memcpy(sl->ScalingList32x32[0], hevcDefaultIntra8x8, 64u);
+    memcpy(sl->ScalingList32x32[1], hevcDefaultInter8x8, 64u);
+    sl->ScalingListDCCoef32x32[0] = 16u;
+    sl->ScalingListDCCoef32x32[1] = 16u;
+}
+
+VkResult garnet_vt_h265_plan_frame(const struct garnet_vt_h265_parameters *parameters,
+                                   const uint8_t *bitstream, size_t bytes,
+                                   const uint32_t *offsets, uint32_t count,
+                                   const struct garnet_vt_h265_dpb *state,
+                                   struct garnet_vt_h265_native_plan *plan) {
+    if (!parameters || !bitstream || !bytes || !count || !offsets || offsets[0] || !state || !plan)
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    memset(plan, 0, sizeof(*plan));
+    struct hevc_slice first = {0};
+    unsigned address = 0;
+    for (uint32_t index = 0; index < count; ++index) {
+        const size_t start = offsets[index], end = index + 1 == count ? bytes : offsets[index + 1];
+        if (start >= end || end > bytes) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        struct hevc_slice subsequent = {0};
+        struct hevc_slice *slice = index ? &subsequent : &first;
+        if (!hevc_slice(slice, parameters, state, bitstream + start, end - start) ||
+            (index ? slice->address <= address : slice->address != 0))
+            return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        if (index && !slice->dependent && (memcmp(&first.picture, &slice->picture, sizeof(first.picture)) ||
+            first.ltCount != slice->ltCount ||
+            (first.ltCount && memcmp(first.ltRefs, slice->ltRefs, first.ltCount * sizeof(first.ltRefs[0]))) ||
+            (first.refs != slice->refs && (!first.refs || !slice->refs || memcmp(first.refs, slice->refs, sizeof(*first.refs))))))
+            return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        address = slice->address;
+    }
+    const StdVideoH265SequenceParameterSet *activeSps =
+        garnet_vt_h265_find_sps(parameters, first.picture.pps_seq_parameter_set_id);
+    const StdVideoH265PictureParameterSet *activePps =
+        garnet_vt_h265_find_pps(parameters, first.picture.pps_pic_parameter_set_id);
+    if (!activeSps || !activePps) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    if (!state->initialized && !first.picture.flags.IrapPicFlag)
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    const bool reset = !state->initialized || first.picture.flags.IdrPicFlag;
+    const StdVideoH265DecPicBufMgr *activeBuffering =
+        activeSps->pDecPicBufMgr ? activeSps->pDecPicBufMgr : &parameters->spsBuffering;
+    const uint32_t spsMaxDecPicBufMinus1 = activeBuffering->max_dec_pic_buffering_minus1[activeSps->sps_max_sub_layers_minus1];
+    uint32_t maxRefs = spsMaxDecPicBufMinus1;
+    if (!maxRefs) maxRefs = 1u;
+    if (maxRefs > 15u) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    const uint32_t available = reset ? 0u : state->active;
+    if (available >> (maxRefs + 1u)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+
+    memset(first.picture.RefPicSetStCurrBefore, 255, sizeof(first.picture.RefPicSetStCurrBefore));
+    memset(first.picture.RefPicSetStCurrAfter, 255, sizeof(first.picture.RefPicSetStCurrAfter));
+    memset(first.picture.RefPicSetLtCurr, 255, sizeof(first.picture.RefPicSetLtCurr));
+    uint32_t retained = 0, used = 0, ltMask = 0;
+    if (first.refs) {
+        for (size_t direction = 0; direction < 2; ++direction) {
+            const uint8_t entries = direction ? first.refs->num_positive_pics : first.refs->num_negative_pics;
+            const uint16_t *deltas = direction ? first.refs->delta_poc_s1_minus1 : first.refs->delta_poc_s0_minus1;
+            const uint16_t usedByCurrent = direction ? first.refs->used_by_curr_pic_s1_flag : first.refs->used_by_curr_pic_s0_flag;
+            uint8_t *current = direction ? first.picture.RefPicSetStCurrAfter : first.picture.RefPicSetStCurrBefore;
+            unsigned currentCount = 0;
+            int64_t poc = first.picture.PicOrderCntVal;
+            for (uint32_t index = 0; index < entries; ++index) {
+                const int32_t delta = deltas[index] + 1;
+                poc += direction ? delta : -delta;
+                uint32_t slot = 0;
+                while (slot <= maxRefs && (!(available & (1u << slot)) || state->references[slot].PicOrderCntVal != poc)) ++slot;
+                if (slot > maxRefs) {
+                    if (usedByCurrent & (1u << index)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+                    continue;
+                }
+                retained |= 1u << slot;
+                if (usedByCurrent & (1u << index)) {
+                    if (currentCount == STD_VIDEO_DECODE_H265_REF_PIC_SET_LIST_SIZE)
+                        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+                    current[currentCount++] = (uint8_t)slot;
+                    used |= 1u << slot;
+                }
+            }
+        }
+    }
+    if (first.ltCount) {
+        const uint32_t pocLimit = 1u << (activeSps->log2_max_pic_order_cnt_lsb_minus4 + 4u);
+        const int64_t picPocMsb = (int64_t)first.picture.PicOrderCntVal -
+                                  (int64_t)((uint32_t)first.picture.PicOrderCntVal & (pocLimit - 1u));
+        unsigned ltCurrCount = 0;
+        for (uint32_t i = 0; i < first.ltCount; ++i) {
+            const struct hevc_lt_ref *lt = &first.ltRefs[i];
+            int64_t targetPoc = 0;
+            if (lt->deltaPocMsbPresent) {
+                targetPoc = picPocMsb - (int64_t)lt->deltaPocMsbCycle * (int64_t)pocLimit + (int64_t)lt->pocLsb;
+                if (targetPoc < INT32_MIN || targetPoc > INT32_MAX)
+                    return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            }
+            uint32_t ltSlot = 0;
+            while (ltSlot <= maxRefs) {
+                if (available & (1u << ltSlot)) {
+                    const int32_t refPoc = state->references[ltSlot].PicOrderCntVal;
+                    const bool match = lt->deltaPocMsbPresent
+                        ? (refPoc == (int32_t)targetPoc)
+                        : (((uint32_t)refPoc & (pocLimit - 1u)) == lt->pocLsb);
+                    if (match) break;
+                }
+                ++ltSlot;
+            }
+            if (ltSlot > maxRefs) {
+                if (lt->usedByCurr) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+                continue;
+            }
+            if (retained & (1u << ltSlot)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            retained |= 1u << ltSlot;
+            ltMask |= 1u << ltSlot;
+            if (lt->usedByCurr) {
+                if (ltCurrCount == STD_VIDEO_DECODE_H265_REF_PIC_SET_LIST_SIZE)
+                    return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+                first.picture.RefPicSetLtCurr[ltCurrCount++] = (uint8_t)ltSlot;
+                used |= 1u << ltSlot;
+            }
+        }
+    }
+    if ((uint32_t)__builtin_popcount(retained) > maxRefs ||
+        (first.picture.flags.IsReference && (uint32_t)__builtin_popcount(retained) == maxRefs + 1u))
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    const uint32_t slot = (uint32_t)__builtin_ctz(~retained);
+    if (slot >= 16u) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+
+    struct garnet_vt_h265_dpb next = *state;
+    next.initialized = true;
+    if (first.updatePoc || reset) next.previousPoc = first.picture.PicOrderCntVal;
+    next.active = (uint16_t)retained;
+    next.references[slot] = (StdVideoDecodeH265ReferenceInfo){ .PicOrderCntVal = first.picture.PicOrderCntVal };
+    if (first.picture.flags.IsReference) next.active |= (uint16_t)(1u << slot);
+
+    uint32_t boundCount = 0;
+    for (size_t includeUsed = 0; includeUsed < 2; ++includeUsed) {
+        uint32_t selected = includeUsed ? (retained & ~used) : used;
+        while (selected) {
+            const uint32_t index = (uint32_t)__builtin_ctz(selected);
+            selected &= selected - 1u;
+            if (boundCount >= 16u) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            const bool isLt = (ltMask & (1u << index)) != 0;
+            plan->refSlots[boundCount] = index;
+            plan->refInfos[boundCount] = (StdVideoDecodeH265ReferenceInfo){
+                .flags = { .used_for_long_term_reference = isLt },
+                .PicOrderCntVal = state->references[index].PicOrderCntVal,
+            };
+            next.references[index].flags.used_for_long_term_reference = isLt;
+            ++boundCount;
+        }
+    }
+    next.hasLastSetupSlot = true;
+    next.lastSetupSlot = (uint8_t)slot;
+
+    plan->sps = activeSps;
+    plan->pps = activePps;
+    plan->picture = first.picture;
+    plan->setupSlot = slot;
+    plan->refCount = boundCount;
+    plan->maxDecPicBufferingMinus1 = spsMaxDecPicBufMinus1;
+    plan->reset = reset;
+    plan->nextDpb = next;
+    if (activePps->flags.pps_scaling_list_data_present_flag && activePps->pScalingLists) {
+        plan->scalingLists = *activePps->pScalingLists;
+        plan->hasScalingLists = true;
+    } else if (activeSps->flags.sps_scaling_list_data_present_flag && activeSps->pScalingLists) {
+        plan->scalingLists = *activeSps->pScalingLists;
+        plan->hasScalingLists = true;
+    } else if (activeSps->flags.scaling_list_enabled_flag) {
+        garnet_vt_h265_fill_default_scaling(&plan->scalingLists);
+        plan->hasScalingLists = true;
+    } else {
+        garnet_vt_h265_fill_default_scaling(&plan->scalingLists);
+        plan->hasScalingLists = false;
+    }
+    return VK_SUCCESS;
+}

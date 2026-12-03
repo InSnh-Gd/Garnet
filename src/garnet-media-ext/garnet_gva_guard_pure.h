@@ -53,6 +53,7 @@ struct garnet_gva_os_version {
 
 struct garnet_gva_probe_state {
     struct garnet_gva_os_version os;
+    uint32_t abiMajor;
     uint32_t abiMinor;
     uint32_t infoFlags;
     uint32_t budgetFlags;
@@ -119,7 +120,7 @@ static inline bool garnet_gva_abi_ready(const struct garnet_gva_probe_state *st,
                                         uint32_t verifiedMinorMax) {
     if (!st || st->vtDisabled || !st->gvaOptIn || !st->bundleVerified) return false;
     if (!garnet_gva_os_version_ok(st->os, verifiedMinorMax)) return false;
-    if (st->abiMinor < GARNET_GVA_ABI_MIN_KERNEL_MINOR) return false;
+    if (st->abiMajor <= 1u && st->abiMinor < GARNET_GVA_ABI_MIN_KERNEL_MINOR) return false;
     if ((st->infoFlags & GM_GRNT_INFO_FLAG_VIDEO) == 0u) return false;
     if ((st->infoFlags & (GM_GRNT_INFO_FLAG_HUNG | GARNET_VT_INFO_FLAG_KILL_SWITCH | GARNET_VT_INFO_FLAG_VT_DENIED)) != 0u) return false;
     if ((st->budgetFlags & GARNET_VT_BUDGET_APP) == 0u) return false;

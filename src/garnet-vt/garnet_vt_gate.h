@@ -22,7 +22,8 @@ _Static_assert(GM_GRNT_MAGIC == GARNETN_UC_TYPE, "GM_GRNT_MAGIC must match GARNE
 _Static_assert(GM_GRNT_SEL_HELLO == RDNA4N_SEL_HELLO, "GM_GRNT_SEL_HELLO must match RDNA4N_SEL_HELLO");
 _Static_assert(GM_GRNT_SEL_QUERYINFO == RDNA4N_SEL_QUERYINFO, "GM_GRNT_SEL_QUERYINFO must match RDNA4N_SEL_QUERYINFO");
 _Static_assert(GM_GRNT_HELLO_MINOR_CAP == (uint64_t)RDNA4N_HELLO_F_MINOR, "GM_GRNT_HELLO_MINOR_CAP mismatch");
-_Static_assert(GM_GRNT_QUERYINFO_BYTES == sizeof(struct rdna4n_info), "GM_GRNT_QUERYINFO_BYTES mismatch");
+_Static_assert(sizeof(struct rdna4n_info) >= GM_GRNT_QUERYINFO_BYTES, "rdna4n_info must cover GM_GRNT_QUERYINFO_BYTES");
+_Static_assert(sizeof(struct rdna4n_info) == 224u, "ABI v2.0 rdna4n_info must be 224 bytes");
 _Static_assert(GM_GRNT_INFO_FLAG_HUNG == RDNA4N_INFO_HUNG, "GM_GRNT_INFO_FLAG_HUNG mismatch");
 _Static_assert(GM_GRNT_INFO_FLAG_VIDEO == RDNA4N_CAP_VCN_UNIFIED, "GM_GRNT_INFO_FLAG_VIDEO mismatch");
 _Static_assert(GM_GRNT_INFO_FLAG_READY == RDNA4N_INFO_READY, "GM_GRNT_INFO_FLAG_READY mismatch");
@@ -39,6 +40,15 @@ _Static_assert(GM_GRNT_INFO_FLAG_READY == RDNA4N_INFO_READY, "GM_GRNT_INFO_FLAG_
 #define GARNET_VT_INFO_FLAG_VT_ENABLED  RDNA4N_INFO_VT_ENABLED
 #define GARNET_VT_INFO_FLAG_VT_DENIED   RDNA4N_INFO_VT_DENIED
 #define GARNET_VT_BUDGET_APP            RDNA4N_BUDGET_APP
+
+/* Normalize (abiMajor, abiMinor) for legacy >= 15 minor-version gates while
+ * keeping ABI 1.14 failing closed and ABI 2.0+ unconditionally satisfying 1.15+. */
+static inline uint32_t garnet_vt_effective_abi_minor(uint32_t abiMajor, uint32_t abiMinor) {
+    if (abiMajor >= 2u) {
+        return abiMinor <= (UINT32_MAX - 200u) ? (200u + abiMinor) : UINT32_MAX;
+    }
+    return abiMinor;
+}
 
 static inline gm_proc_class_t garnet_vt_classify_process(const char *execBasename, uint32_t euid) {
     if (execBasename && strcmp(execBasename, "WindowServer") == 0)
