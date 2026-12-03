@@ -16,6 +16,8 @@
 #include "amd/amdgpu_log.h"
 #include "amd/native_s1c.h"
 #include "dcn/dcn41_cursor_pure.h"
+#include "dcn/dcn41_modeset.h"
+#include "dcn/scanout_pure.h"
 
 bool AMDGarnetPrimaryFramebuffer::initCursorSlot(GarnetDriver *driver) {
     if (!driver || !driver->bringupContext() || !driver->deviceContext() || !fFbLock) return false;
@@ -99,24 +101,31 @@ void AMDGarnetPrimaryFramebuffer::programCursorHardwareLocked() {
             return true;
         };
 
-        rdna4edidmodes::DetailedTiming curTiming {};
-        const uint32_t pixClkKhz = rdna4fbprimary::modeForId(fModes, fCurrentMode, &curTiming)
-                                       ? static_cast<uint32_t>((curTiming.pixelClockHz + 500ull) / 1000ull)
-                                       : 0u;
+        const uint32_t optcSrc = drv->mmioRead32(
+            dmuSeg2 + rdna4modeset::kSeg2OptcDataSrcSel + pipe * rdna4cursor::kSeg2OtgStride);
+        const uint32_t hubp = rdna4scan::resolve_hubp_from_optc_src_sel(
+            pipe, optcSrc, rdna4cursor::kCursorMaxPipes);
+        if (hubp < rdna4cursor::kCursorMaxPipes) {
+            rdna4edidmodes::DetailedTiming curTiming {};
+            const uint32_t pixClkKhz = rdna4fbprimary::modeForId(fModes, fCurrentMode, &curTiming)
+                                           ? static_cast<uint32_t>((curTiming.pixelClockHz + 500ull) / 1000ull)
+                                           : 0u;
 
-        rdna4cursor::CursorPlaneConfig cfg {};
-        cfg.pipe      = pipe;
-        cfg.mcAddr    = fCursorVram.gpu_va;
-        cfg.width     = fCursorW ? fCursorW : 64u;
-        cfg.height    = fCursorH ? fCursorH : 64u;
-        cfg.x         = fCursorX;
-        cfg.y         = fCursorY;
-        cfg.hotX      = fCursorHotX;
-        cfg.hotY      = fCursorHotY;
-        cfg.pixClkKhz = pixClkKhz;
-        cfg.enabled   = fCursorVisible;
+            rdna4cursor::CursorPlaneConfig cfg {};
+            cfg.pipe      = pipe;
+            cfg.hubp      = hubp;
+            cfg.mcAddr    = fCursorVram.gpu_va;
+            cfg.width     = fCursorW ? fCursorW : 64u;
+            cfg.height    = fCursorH ? fCursorH : 64u;
+            cfg.x         = fCursorX;
+            cfg.y         = fCursorY;
+            cfg.hotX      = fCursorHotX;
+            cfg.hotY      = fCursorHotY;
+            cfg.pixClkKhz = pixClkKhz;
+            cfg.enabled   = fCursorVisible;
 
-        (void)rdna4cursor::program_cursor_plane(hw, cfg);
+            (void)rdna4cursor::program_cursor_plane(hw, cfg);
+        }
     }
     svc->release();
 }

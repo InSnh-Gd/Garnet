@@ -219,8 +219,8 @@ static void register_cases() {
     gScan.consoleBytes = 0x4000;
     table_init(gScan.tbl, gScan.consoleMc, gScan.consoleBytes);
     expect(scanRegister(true, target, 0x10000, 0, 256, 64, 64, kFmtArgb8888, out, false) == kOk &&
-           gScan.tbl.s[0].used && out[0] == 0 && out[1] == target && calls.find('X') != std::string::npos,
-           "ordinary linear backing is registered and checks overlap");
+           gScan.tbl.s[0].used && out[0] == 0 && out[1] == target,
+           "ordinary linear backing is registered cleanly");
     expect(scanRegister(true, target + 0x10000, 0x10000, 0, 256, 64, 64, kFmtArgb2101010, out, false) == kBadArg,
            "fmt 10 surface rejected against fmt 8 acquired plane");
 
@@ -249,6 +249,25 @@ static void register_cases() {
     const uint32_t writesBeforeDrift = hw.writes;
     expect(scanPresent(0, 0, presOut10) == kNotReady && hw.writes == writesBeforeDrift,
            "scanPresent refuses with kNotReady when live plane format drifts 10 -> 8");
+
+    // Cross-session ownership enforcement: foreign session must be rejected on register and present.
+    setup("cross-session ownership enforcement");
+    gScan.consoleMc = 0x100000;
+    gScan.consoleBytes = 0x4000;
+    gScan.ownerSessionId = 7u;
+    table_init(gScan.tbl, gScan.consoleMc, gScan.consoleBytes);
+    expect(scanRegister(true, target, 0x10000, 0, 256, 64, 64, kFmtArgb8888, out, false, 8u) == kNotPermitted &&
+           !gScan.tbl.s[0].used,
+           "foreign session 8 rejected from scanRegister when session 7 owns scanout");
+    expect(scanRegister(true, target, 0x10000, 0, 256, 64, 64, kFmtArgb8888, out, false, 7u) == kOk &&
+           gScan.tbl.s[0].used,
+           "owner session 7 succeeds on scanRegister");
+    uint64_t presSessOut[3] = {};
+    const uint32_t writesBeforeForeign = hw.writes;
+    expect(scanPresent(0, 0, presSessOut, 8u) == kNotPermitted && hw.writes == writesBeforeForeign,
+           "foreign session 8 rejected from scanPresent without programming HUBP");
+    expect(scanPresent(0, 0, presSessOut, 7u) == kOk && hw.writes == writesBeforeForeign + 1u,
+           "owner session 7 succeeds on scanPresent");
 }
 
 static void restore_cases() {

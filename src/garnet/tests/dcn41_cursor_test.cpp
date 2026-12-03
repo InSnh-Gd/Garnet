@@ -378,6 +378,53 @@ void test_plan_cursor_slot() {
 	      "align pad overflow BAR0 refused");
 }
 
+void test_cross_mapped_otg_hubp_cursor() {
+	MockCursorHw mock;
+	const uint32_t otg = 2u;
+	const uint32_t hubp = 1u;
+	const uint32_t mallReg = rdna4cursor::hubp_reg(hubp, rdna4cursor::kSeg2HubpMallConfig);
+	mock.regs[mallReg] = 0x07u;
+
+	rdna4cursor::CursorPlaneConfig cfg {};
+	cfg.pipe = otg;
+	cfg.hubp = hubp;
+	cfg.mcAddr = 0x0080017ea000ull;
+	cfg.width = 64u;
+	cfg.height = 64u;
+	cfg.x = 320;
+	cfg.y = 180;
+	cfg.hotX = 4u;
+	cfg.hotY = 4u;
+	cfg.pixClkKhz = 148500u;
+	cfg.enabled = true;
+
+	check(rdna4cursor::program_cursor_plane(mock.hw(), cfg), "cross-mapped OTG2/HUBP1 program succeeds");
+	check(mock.writes.front().offset == rdna4cursor::otg_reg(otg, rdna4cursor::kSeg2OtgMasterUpdateLock) &&
+	          mock.writes.front().value == 1u,
+	      "cross-mapped cursor locks OTG2");
+	check(mock.writes.back().offset == rdna4cursor::otg_reg(otg, rdna4cursor::kSeg2OtgMasterUpdateLock) &&
+	          mock.writes.back().value == 0u,
+	      "cross-mapped cursor unlocks OTG2");
+	check(mock.regs[mallReg] == 0x03u, "cross-mapped cursor clears MALL bit on HUBP1");
+	check(mock.regs[rdna4cursor::hubp_reg(hubp, rdna4cursor::kSeg2HubpCursorAddr)] == 0x017ea000u &&
+	          mock.regs[rdna4cursor::hubp_reg(otg, rdna4cursor::kSeg2HubpCursorAddr)] == 0u,
+	      "cross-mapped cursor writes HUBP1 addr and does not touch HUBP2");
+	check(mock.regs[rdna4cursor::dpp_reg(hubp, rdna4cursor::kSeg2DppCursorCmControl)] ==
+	              rdna4cursor::cursor_cm_control_word(true) &&
+	          mock.regs[rdna4cursor::dpp_reg(otg, rdna4cursor::kSeg2DppCursorCmControl)] == 0u,
+	      "cross-mapped cursor writes DPP1 CM control and does not touch DPP2");
+
+	cfg.x = 400;
+	cfg.y = 200;
+	check(rdna4cursor::move_cursor_plane(mock.hw(), cfg, false), "cross-mapped move succeeds");
+	check(mock.regs[rdna4cursor::hubp_reg(hubp, rdna4cursor::kSeg2HubpCursorPosition)] != 0u &&
+	          mock.regs[rdna4cursor::hubp_reg(otg, rdna4cursor::kSeg2HubpCursorPosition)] == 0u,
+	      "cross-mapped move updates HUBP1 position only");
+
+	cfg.hubp = rdna4cursor::kCursorMaxPipes;
+	check(!rdna4cursor::program_cursor_plane(mock.hw(), cfg), "out-of-range hubp rejected");
+}
+
 } // namespace
 
 int main() {
@@ -387,6 +434,7 @@ int main() {
 	test_move_visibility_only_controls();
 	test_pack_64x128_hidpi_and_premult();
 	test_plan_cursor_slot();
+	test_cross_mapped_otg_hubp_cursor();
 	std::printf("dcn41_cursor_test: %d checks, %d failed\n", gChecks, gFails);
 	return gFails ? 1 : 0;
 }

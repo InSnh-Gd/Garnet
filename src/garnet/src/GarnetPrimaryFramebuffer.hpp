@@ -273,7 +273,7 @@ private:
     uint32_t                    fHpdPendingSense { 1u };
     bool                        fHpdPendingShort { false };
     rdna4vbl::RateStormGuard    fVblStorm       {};
-    rdna4vbl::RateStormGuard    fHpdStorm       {};
+    rdna4vbl::RateStormGuard    fHpdStorm[rdna4hpd::kMaxHpdPins] {};
 
     // FAMS2 / UCLK / Idle sleep assertion state
     rdna4fams2rt::RuntimeState  fFams2          {};

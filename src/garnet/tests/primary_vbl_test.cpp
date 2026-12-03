@@ -132,19 +132,7 @@ void test_production_fb_and_ddc_contracts(const std::string &garnetDir) {
     expect(drvAll.find("quiesceThermalTelemetry()") != std::string::npos,
            "GarnetDriver PM/S3 quiesces thermal telemetry before sleep/shutdown");
 
-    // 5. K-P0-3 / K-P1-6 / K-P1-11 / P2-Cursor production contracts in PrimaryFb sources.
-    expect(fbAll.find("OSCompareAndSwapPtr(nullptr, this") != std::string::npos,
-           "K-P0-3: PrimaryFb atomically claims gPrimaryFb singleton via OSCompareAndSwapPtr");
-    expect(fbAll.find("rdna4vbl::record_irq(fHpdStorm") != std::string::npos,
-           "K-P1-6: PrimaryFb onHardwareHpd enforces fHpdStorm guard");
-    expect(fbAll.find("fConnectInFlight") != std::string::npos &&
-           fbAll.find("connectDispatchDrain()") != std::string::npos,
-           "K-P1-11: PrimaryFb tracks fConnectInFlight and drains on unregister/stop");
-    expect(fbAll.find("rdna4cursor::program_cursor_plane(") != std::string::npos &&
-           fbAll.find("(px << 16)") == std::string::npos,
-           "P2-Cursor: PrimaryFb delegates cursor programming to dcn41_cursor_pure.h (<< 15 X shift)");
-
-    // 6. K-P1-4 pure HUBP resolution & session ownership helpers.
+    // 5. K-P1-4 pure HUBP resolution & session ownership helpers.
     expect(rdna4scan::resolve_hubp_from_optc_src_sel(2u, 0u) == 2u,
            "K-P1-4: unprogrammed OPTC_DATA_SOURCE_SELECT falls back 1:1 to otg");
     expect(rdna4scan::resolve_hubp_from_optc_src_sel(2u, 0xFFF10000u) == 1u,

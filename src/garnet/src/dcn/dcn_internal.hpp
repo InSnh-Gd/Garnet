@@ -108,7 +108,7 @@ struct DcnState {
     uint8_t primaryHpdPin { 0u };
     uint32_t primaryHpdMask { 0u }; // bitmask of armed HPD pins (bits 0..3)
     bool hpdAckRecoveryNeeded { false };
-    rdna4hpd::HpdStormGuard primaryHpdStorm {};
+    rdna4hpd::HpdStormGuard primaryHpdStorm[DCN41_NUM_HPD] {};
 
     // Interrupt handler statistics.
     uint64_t dceEntries { 0ULL };

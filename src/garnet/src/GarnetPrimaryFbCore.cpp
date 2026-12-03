@@ -240,6 +240,8 @@ void AMDGarnetPrimaryFramebuffer::rebuildModeTableLocked() {
     uint32_t synthArg = 1u;
     const bool synth = rdna4fbprimary::synth_modes_enabled(
         PE_parse_boot_argn("garnet-synth-modes", &synthArg, sizeof(synthArg)), synthArg);
+    // Keep modes bounded by the mapped system aperture (fConsoleLen) so getApertureRange()
+    // and linear HUBP fallback scanout can never overrun into kernel VRAM at vramBase.
     rdna4fbprimary::buildModeTable(
         fEdidLen >= rdna4edidmodes::BlockSize ? fEdid : nullptr,
         fEdidLen,
@@ -248,7 +250,7 @@ void AMDGarnetPrimaryFramebuffer::rebuildModeTableLocked() {
         rdna4edidmodes::MaxPixelClockHz,
         /*sameSizeOnly=*/false,
         /*synthesizeRefreshSteps=*/synth,
-        /*capToFramebuffer=*/!fDriverReady);
+        /*capToFramebuffer=*/true);
 }
 
 // ---- GarnetDisplayDdc zero-fbLock helpers ----------------------------------

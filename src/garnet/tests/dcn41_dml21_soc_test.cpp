@@ -103,7 +103,8 @@ static void tests() {
 	        input.soc.stutterEnterExitNs == 54000 && solve(input, result),
 	        "zero firmware channels and unspecified VBIOS latencies use the pinned model");
 
-	// K-P1-1: RX 9070 GRE (24 UMC ch / 48 MiB physical MALL) must get 32 MiB MALL budget (never 64 MiB).
+	// K-P1-1: RX 9070 GRE (12 x 16-bit or 24 half-ch -> 192-bit bus, 48 MiB phys / 32 MiB MALL budget)
+	// and RX 9070 XT / R9700 (16 x 16-bit or 32 half-ch -> 256-bit bus, 64 MiB MALL) must normalize dramChannels.
 	{
 		auto greBoard = board;
 		greBoard.channels = 24u;
@@ -111,13 +112,31 @@ static void tests() {
 		greClocks.umcChannels = 24u;
 		Input greIn {};
 		require(prepareSoc(amdgpu::AsicId::Navi48, greBoard, greClocks, PowerSource::AC, greIn.soc) &&
-		        greIn.soc.mallMiB == 32u,
-		        "K-P1-1: Navi 48 24-ch (RX 9070 GRE) prepares DML2.1 SoC with 32 MiB MALL (<= 48 MiB phys)");
+		        greIn.soc.mallMiB == 32u &&
+		        greIn.soc.dramChannels == 12u &&
+		        greIn.soc.dramChannels * greIn.soc.dramChannelWidthBytes == 24u,
+		        "K-P1-1: Navi 48 24-ch (RX 9070 GRE) normalizes to 192-bit (12 x 2B) and 32 MiB MALL");
+		greClocks.umcChannels = 12u;
+		greBoard.channels = 12u;
+		require(prepareSoc(amdgpu::AsicId::Navi48, greBoard, greClocks, PowerSource::AC, greIn.soc) &&
+		        greIn.soc.mallMiB == 32u &&
+		        greIn.soc.dramChannels == 12u &&
+		        greIn.soc.dramChannels * greIn.soc.dramChannelWidthBytes == 24u,
+		        "K-P1-1: Navi 48 12-ch (RX 9070 GRE) keeps 192-bit (12 x 2B) and 32 MiB MALL");
 		greClocks.umcChannels = 32u;
 		greBoard.channels = 32u;
 		require(prepareSoc(amdgpu::AsicId::Navi48, greBoard, greClocks, PowerSource::AC, greIn.soc) &&
-		        greIn.soc.mallMiB == 64u,
-		        "K-P1-1: Navi 48 32-ch (RX 9070 XT/R9700) keeps 64 MiB MALL");
+		        greIn.soc.mallMiB == 64u &&
+		        greIn.soc.dramChannels == 16u &&
+		        greIn.soc.dramChannels * greIn.soc.dramChannelWidthBytes == 32u,
+		        "K-P1-1: Navi 48 32-ch (RX 9070 XT/R9700) normalizes to 256-bit (16 x 2B) and 64 MiB MALL");
+		greClocks.umcChannels = 16u;
+		greBoard.channels = 16u;
+		require(prepareSoc(amdgpu::AsicId::Navi48, greBoard, greClocks, PowerSource::AC, greIn.soc) &&
+		        greIn.soc.mallMiB == 64u &&
+		        greIn.soc.dramChannels == 16u &&
+		        greIn.soc.dramChannels * greIn.soc.dramChannelWidthBytes == 32u,
+		        "K-P1-1: Navi 48 16-ch (RX 9070 XT/R9700) keeps 256-bit (16 x 2B) and 64 MiB MALL");
 	}
 
 	// K-P1-7: DML2.1 bridge accepts HDMI-primary (lanes=0) and ultrawide 3440x1440 (pitchPixels=3456).

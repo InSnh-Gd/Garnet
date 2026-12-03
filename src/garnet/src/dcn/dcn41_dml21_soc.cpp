@@ -38,9 +38,11 @@ bool prepareSoc(amdgpu::AsicId asic, const rdna4atom::Board &board,
 	    raw.dchubTimer == UINT32_MAX || !(raw.dchubTimer & rdna4dal::kDchubTimerEnable)) return false;
 	const uint32_t vco = rdna4dal::vco_khz(raw.pllRequest);
 	const uint32_t dchub = (raw.dchubTimer & 0xfu) == 2u ? board.crystalKhz / 2u : board.crystalKhz;
-	const uint32_t channels = clocks.umcChannels ? clocks.umcChannels : board.channels;
+	const uint32_t rawChannels = clocks.umcChannels ? clocks.umcChannels : board.channels;
+	const uint32_t dramChannels = rdna4mall::dram_channels_16bit(asic, rawChannels);
 	if ((source != PowerSource::AC && source != PowerSource::DC) ||
-	    board.channels < 2u || board.channels > 32u || channels < 2u || channels > 32u ||
+	    board.channels < 2u || board.channels > 32u || rawChannels < 2u || rawChannels > 32u ||
+	    dramChannels < 2u || dramChannels > 32u ||
 	    board.channelWidthBytes != 2u || dchub < 20000u || dchub > 50000u || vco > 10000000u ||
 	    board.dramClockChange100Ns > UINT32_MAX / 100 || board.stutterEnterExit100Ns > UINT32_MAX / 100 ||
 	    board.stutterExit100Ns > UINT32_MAX / 100) return false;
@@ -48,9 +50,9 @@ bool prepareSoc(amdgpu::AsicId asic, const rdna4atom::Board &board,
 	Soc soc {};
 	soc.references = {rdna4dal::did_khz(vco, raw.dpRefDfs), dchub, vco};
 	soc.crystalKHz = board.crystalKhz;
-	soc.dramChannels = channels;
+	soc.dramChannels = dramChannels;
 	soc.dramChannelWidthBytes = board.channelWidthBytes;
-	soc.mallMiB = static_cast<uint32_t>(rdna4mall::display_budget(asic, channels) >> 20);
+	soc.mallMiB = static_cast<uint32_t>(rdna4mall::display_budget(asic, rawChannels) >> 20);
 	if (!soc.mallMiB) return false;
 	dcn401SocDefaults(soc);
 	if (board.dramClockChange100Ns) soc.uclkBlackoutNs = board.dramClockChange100Ns * 100u;

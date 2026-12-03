@@ -15,18 +15,26 @@ inline uint64_t physical_bytes(amdgpu::AsicId id) {
 	return asic ? static_cast<uint64_t>(asic->mallSizeMiB) << 20 : 0u;
 }
 
+// Normalize UMC half-channel counts (e.g., Navi 48 reporting 24/32 instead of 12/16
+// 16-bit GDDR6 channels) so MALL and DML2.1 agree on actual 16-bit channel count.
+inline uint32_t dram_channels_16bit(amdgpu::AsicId id, uint32_t rawChannels) {
+	const auto *asic = amdgpu::asic_by_id(id);
+	if (!asic || rawChannels < 2u) return 0u;
+	if (id == amdgpu::AsicId::Navi48 && rawChannels > asic->displayMallChannelLimit && rawChannels <= 32u) {
+		return rawChannels / 2u;
+	}
+	return rawChannels;
+}
+
 inline uint64_t physical_bytes(amdgpu::AsicId id, uint32_t vramBiosChannels) {
 	const auto *asic = amdgpu::asic_by_id(id);
 	if (!asic) return 0u;
 	uint32_t physMiB = asic->mallSizeMiB;
-	if (id == amdgpu::AsicId::Navi48) {
-		if (vramBiosChannels > 16u && vramBiosChannels < 32u) {
-			// Partial-channel Navi 48 SKU (e.g., RX 9070 GRE 24 UMC ch -> 48 MiB physical MALL).
-			const uint32_t derivedMiB = vramBiosChannels * 2u;
-			if (derivedMiB < physMiB) physMiB = derivedMiB;
-		} else if (vramBiosChannels == 12u) {
-			physMiB = 48u;
-		}
+	const uint32_t ch16 = dram_channels_16bit(id, vramBiosChannels);
+	if (id == amdgpu::AsicId::Navi48 && ch16 >= 2u && ch16 < asic->displayMallChannelLimit) {
+		// Partial-channel Navi 48 SKU (e.g., RX 9070 GRE 12 x 16-bit / 24 UMC half-ch -> 48 MiB physical MALL).
+		const uint32_t derivedMiB = ch16 * 4u;
+		if (derivedMiB < physMiB) physMiB = derivedMiB;
 	}
 	return static_cast<uint64_t>(physMiB) << 20;
 }
@@ -34,12 +42,8 @@ inline uint64_t physical_bytes(amdgpu::AsicId id, uint32_t vramBiosChannels) {
 // Linux dcn401_calc_num_avail_chans_for_mall uses ATOM memory channels, not GC GL2C count.
 inline uint64_t display_budget(amdgpu::AsicId id, uint32_t vramBiosChannels) {
 	const auto *asic = amdgpu::asic_by_id(id);
-	if (!asic || vramBiosChannels < 2u) return 0u;
-	uint32_t budgetCh = vramBiosChannels;
-	if (id == amdgpu::AsicId::Navi48 && vramBiosChannels > 16u && vramBiosChannels < 32u) {
-		// Convert 24 UMC half-channels (192-bit RX 9070 GRE) to 12 x 16-bit memory channels -> 32 MiB budget.
-		budgetCh = vramBiosChannels / 2u;
-	}
+	const uint32_t budgetCh = dram_channels_16bit(id, vramBiosChannels);
+	if (!asic || budgetCh < 2u) return 0u;
 	uint32_t channels = 2u;
 	while (channels <= budgetCh / 2u && channels <= asic->displayMallChannelLimit / 2u)
 		channels *= 2u;

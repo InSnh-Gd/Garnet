@@ -884,7 +884,7 @@ bool ihEntry(uint32_t clientId, uint32_t srcId, uint32_t srcData0) {
             if (ackRc == DCN41_OK) {
                 __atomic_store_n(&gDcn.hpdAckRecoveryNeeded, false, __ATOMIC_RELEASE);
             }
-            if (rdna4hpd::record_hpd_irq(gDcn.primaryHpdStorm, tsNs)) {
+            if (rdna4hpd::record_hpd_irq(gDcn.primaryHpdStorm[evt.inst], tsNs)) {
                 struct dcn41_irq offHpd { DCN41_IRQ_HPD, evt.inst };
                 struct dcn41_irq offRx { DCN41_IRQ_HPD_RX, evt.inst };
                 const uint32_t nextMask =
@@ -1342,7 +1342,6 @@ void primaryVblRecoverAckIfNeeded(uint32_t otg) {
 
 bool primaryHpdIrqSet(GarnetDriver *owner, uint32_t hpd, bool enable) {
     if (hpd >= DCN41_NUM_HPD) return false;
-    constexpr uint32_t kAllHpdPinMask = (1u << DCN41_NUM_HPD) - 1u;
     uint32_t allDestMask = 0u;
     for (uint32_t p = 0u; p < DCN41_NUM_HPD; ++p) {
         allDestMask |= rdna4hpd::hpd_interrupt_dest_mask(p);
@@ -1351,9 +1350,15 @@ bool primaryHpdIrqSet(GarnetDriver *owner, uint32_t hpd, bool enable) {
     if (enable) {
         if (!owner || !owner->interruptsArmed()) return false;
         if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) && bind(owner) != 0u) return false;
-        if (__atomic_load_n(&gDcn.primaryHpdStorm.tripped, __ATOMIC_ACQUIRE)) return false;
+        if (__atomic_load_n(&gDcn.primaryHpdStorm[hpd].tripped, __ATOMIC_ACQUIRE)) return false;
+        uint32_t eligibleMask = 0u;
+        for (uint32_t p = 0u; p < DCN41_NUM_HPD; ++p) {
+            if (!__atomic_load_n(&gDcn.primaryHpdStorm[p].tripped, __ATOMIC_ACQUIRE)) {
+                eligibleMask |= (1u << p);
+            }
+        }
         if (__atomic_load_n(&gDcn.primaryHpdEnabled, __ATOMIC_ACQUIRE) &&
-            (__atomic_load_n(&gDcn.primaryHpdMask, __ATOMIC_ACQUIRE) == kAllHpdPinMask)) {
+            (__atomic_load_n(&gDcn.primaryHpdMask, __ATOMIC_ACQUIRE) == eligibleMask)) {
             const uint32_t routeVal = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4hpd::kSeg2HpdInterruptDest);
             if (routeVal != 0xffffffffu && (routeVal & allDestMask) == 0u) {
                 gDcn.primaryHpdPin = static_cast<uint8_t>(hpd);
@@ -1376,8 +1381,6 @@ bool primaryHpdIrqSet(GarnetDriver *owner, uint32_t hpd, bool enable) {
         }
 
         if (enable) {
-            rdna4hpd::reset_hpd_storm(gDcn.primaryHpdStorm);
-
             // K-P1-6: Route ALL 4 HPD pins (0..3) to host IH instead of firmware DMCUB
             // so hotplug on ports 1..3 (after headless boot or dual-display) delivers IH IRQs.
             const uint32_t destReg = gDcn.seg[2] + rdna4hpd::kSeg2HpdInterruptDest;
@@ -1394,6 +1397,10 @@ bool primaryHpdIrqSet(GarnetDriver *owner, uint32_t hpd, bool enable) {
 
             uint32_t armedMask = 0u;
             for (uint32_t p = 0u; p < DCN41_NUM_HPD; ++p) {
+                if (__atomic_load_n(&gDcn.primaryHpdStorm[p].tripped, __ATOMIC_ACQUIRE)) {
+                    continue;
+                }
+                rdna4hpd::reset_hpd_storm(gDcn.primaryHpdStorm[p]);
                 const uint8_t pin = static_cast<uint8_t>(p);
                 gDcn.tag = "phpdon";
                 if (dcn41_irq_set(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD, pin }, true) != DCN41_OK) {

@@ -142,7 +142,11 @@ void AMDGarnetPrimaryFramebuffer::armHardwareHpdIfReady(GarnetDriver *driver) {
     const bool armed = rdna4dcn::primaryHpdIrqSet(driver, fHpdPin, true);
     IOLockLock(fFbLock);
     fHwHpdArmed = armed;
-    rdna4vbl::reset_storm(fHpdStorm);
+    for (uint32_t p = 0u; p < rdna4hpd::kMaxHpdPins; ++p) {
+        if (!fHpdStorm[p].tripped) {
+            rdna4vbl::reset_storm(fHpdStorm[p]);
+        }
+    }
     IOLockUnlock(fFbLock);
 }
 
@@ -233,7 +237,7 @@ void AMDGarnetPrimaryFramebuffer::onVblTimer() {
 }
 
 void AMDGarnetPrimaryFramebuffer::onHardwareHpd(uint32_t hpd, bool isShortPulse, bool senseHigh) {
-    if (fStopping || !fFbLock) return;
+    if (fStopping || !fFbLock || hpd >= rdna4hpd::kMaxHpdPins) return;
     const uint64_t nowNs = fb_now_ns();
 
     bool stormTripped = false;
@@ -241,7 +245,7 @@ void AMDGarnetPrimaryFramebuffer::onHardwareHpd(uint32_t hpd, bool isShortPulse,
     IOTimerEventSource *hpdTimer = nullptr;
 
     IOLockLock(fFbLock);
-    if (rdna4vbl::record_irq(fHpdStorm, nowNs)) {
+    if (rdna4vbl::record_irq(fHpdStorm[hpd], nowNs)) {
         if (hpd == fHpdPin) {
             fHwHpdArmed = false;
         }
