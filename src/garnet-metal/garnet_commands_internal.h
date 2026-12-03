@@ -100,11 +100,11 @@ typedef struct {
     BOOL _schedReady;
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(id)desc error:(NSError **)err;
-- (BOOL)rdna4EnsureQueueReady;
+- (BOOL)rdna4EnsureQueueReady GM_OBJC_DIRECT;
 - (id)device;
 - (NSArray<RDNA4ResidencySnapshot *> *)rdna4ResidencySnapshots;
-- (VkCommandBuffer)rdna4AllocCmdFromPool:(VkCommandPool *)outPool;
-- (void)rdna4FreeCmd:(VkCommandBuffer)cmd pool:(VkCommandPool)pool;
+- (VkCommandBuffer)rdna4AllocCmdFromPool:(VkCommandPool *)outPool GM_OBJC_DIRECT;
+- (void)rdna4FreeCmd:(VkCommandBuffer)cmd pool:(VkCommandPool)pool GM_OBJC_DIRECT;
 @end
 
 @interface RDNA4CommandBuffer : _MTLCommandBuffer {
@@ -164,24 +164,24 @@ typedef struct {
 - (void)waitUntilCompleted;
 - (id)device;
 - (VkCommandBuffer)vk;
-- (VkCommandBuffer)rdna4TrackedVK;
-- (BOOL)rdna4EnsureRecording;
+- (VkCommandBuffer)rdna4TrackedVK GM_OBJC_DIRECT;
+- (BOOL)rdna4EnsureRecording GM_OBJC_DIRECT;
 - (void)rdna4DeferFramebuffer:(VkFramebuffer)fb renderPass:(VkRenderPass)rp;
 - (void)rdna4DeferQueryPool:(VkQueryPool)qp;
 - (void)rdna4Fail:(id)err;
-- (NSError *)rdna4Error;
-- (void)rdna4Retain:(id)obj;
+- (NSError *)rdna4Error GM_OBJC_DIRECT;
+- (void)rdna4Retain:(id)obj GM_OBJC_DIRECT;
 - (void)rdna4RetainEncoded:(id)obj;
-- (void)rdna4RetainArgument:(id)obj;
-- (void)rdna4UseResource:(id)resource usage:(MTLResourceUsage)usage;
-- (void)rdna4UseHeap:(id)heap;
+- (void)rdna4RetainArgument:(id)obj GM_OBJC_DIRECT;
+- (void)rdna4UseResource:(id)resource usage:(MTLResourceUsage)usage GM_OBJC_DIRECT;
+- (void)rdna4UseHeap:(id)heap GM_OBJC_DIRECT;
 - (void)rdna4UpdateFence:(id<MTLFence>)fence;
 - (void)rdna4WaitForFence:(id<MTLFence>)fence;
-- (BOOL)rdna4HasArgumentWrites;
-- (void)rdna4ArgumentCheckpoint;
+- (BOOL)rdna4HasArgumentWrites GM_OBJC_DIRECT;
+- (void)rdna4ArgumentCheckpoint GM_OBJC_DIRECT;
 - (void)rdna4ArgumentWriteRanges:(id)buf ranges:(NSArray<NSValue *> *)ranges candidates:(NSSet *)cands;
-- (VkDescriptorSet)rdna4AllocSet:(VkDescriptorSetLayout)l;
-- (void)rdna4CBRead:(id)res;
+- (VkDescriptorSet)rdna4AllocSet:(VkDescriptorSetLayout)l GM_OBJC_DIRECT;
+- (void)rdna4CBRead:(id)res GM_OBJC_DIRECT;
 - (BOOL)rdna4IOFirstTouch:(RDNA4Texture *)tex;
 - (void)rdna4DispNote:(RDNA4Texture *)tex bits:(uint32_t)bits pso:(id)pso;
 - (BOOL)rdna4EncodeOrderedHostAction:(BOOL (^)(NSError **))action error:(NSError **)error;
@@ -197,23 +197,23 @@ typedef struct {
 - (void)rdna4RetireMetal4Recording;
 - (BOOL)rdna4HasResidency;
 - (BOOL)rdna4HasIOTouches;
-- (BOOL)rdna4CurrentSegmentIsCompute;
+- (BOOL)rdna4CurrentSegmentIsCompute GM_OBJC_DIRECT;
 - (void)rdna4FlushManagedBuffer:(RDNA4Buffer *)buf endPass:(void (^)(void))endPass;
 - (void)rdna4FlushPendingBarrierForTransferPreserveNative:(BOOL)preserveNative;
-- (void)rdna4NotePendingBarrier:(uint32_t)dirtyMask;
+- (void)rdna4NotePendingBarrier:(uint32_t)dirtyMask GM_OBJC_DIRECT;
 - (BOOL)rdna4PrepareArguments:(const RDNA4ArgumentTables *)tables resources:(NSSet *)resources writable:(NSSet *)writable scan:(const RDNA4ArgumentScanPrepared *)scan textures:(void (^)(RDNA4Texture *, VkImageLayout, BOOL))prepare;
 - (void)rdna4BindArguments:(const RDNA4ArgumentTables *)tables point:(VkPipelineBindPoint)point layout:(VkPipelineLayout)layout;
 - (void)rdna4CopyArgumentSets:(VkDescriptorSet [3])outSets;
 - (BOOL)rdna4FillSet:(VkDescriptorSet)set bindings:(const RDNA4PB *)pb count:(uint32_t)n state:(const RDNA4StageState *)st stage:(const char *)nm;
-- (BOOL)rdna4Bytes:(const void *)bytes length:(NSUInteger)len buffer:(RDNA4Buffer * __strong *)bufOut offset:(NSUInteger *)offOut;
+- (BOOL)rdna4Bytes:(const void *)bytes length:(NSUInteger)len buffer:(RDNA4Buffer * __strong *)bufOut offset:(NSUInteger *)offOut GM_OBJC_DIRECT;
 - (void)rdna4IOWritten:(RDNA4Texture *)t;
 - (void)rdna4FlushEventWrites:(VkCommandBuffer)cmd;
 - (BOOL)rdna4Finish:(NSError **)err;
 - (void)rdna4PoolDone;
-- (void)rdna4TouchManaged:(RDNA4Buffer *)buf;
+- (void)rdna4TouchManaged:(RDNA4Buffer *)buf GM_OBJC_DIRECT;
 - (void)rdna4NoteSyncDemote:(RDNA4Buffer *)buf;
 - (void)rdna4MarkIndirectAddressing;
-- (BOOL)rdna4ResidencyNeedsPerDispatchScan;
+- (BOOL)rdna4ResidencyNeedsPerDispatchScan GM_OBJC_DIRECT;
 - (NSSet *)rdna4ResidencyDeclaredResources;
 @end
 

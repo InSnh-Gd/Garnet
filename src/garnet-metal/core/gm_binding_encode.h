@@ -92,7 +92,7 @@ typedef struct {
 } gm_bindless_retire_t;
 
 typedef struct {
-    gm_mutex_t            mu; /* Rank 5 */
+    gm_fast_mutex_t       mu; /* Rank 5 (pure-memory bindless slot allocator) */
     rdna4x_v4_slot_alloc_t alloc;
     gm_bindless_retire_t *retired;
     size_t                nretired;
@@ -101,14 +101,14 @@ typedef struct {
 
 /* Draw-state cache operations. */
 void gm_draw_cache_reset(gm_draw_cache_t *dc);
-bool gm_draw_cache_bind_pipeline(gm_draw_cache_t *dc, VkPipeline pipe);
-bool gm_draw_cache_bind_vb(gm_draw_cache_t *dc, uint32_t slot, uintptr_t id,
-                           uint64_t off, uint32_t backing_gen);
-bool gm_draw_cache_bind_ib(gm_draw_cache_t *dc, VkBuffer ib, uint64_t off,
-                           uint32_t backing_gen, VkIndexType itype);
-bool gm_draw_cache_push_constants_changed(gm_draw_cache_t *dc,
-                                          VkShaderStageFlags stages,
-                                          const void *data, uint32_t size);
+GM_HOT bool gm_draw_cache_bind_pipeline(gm_draw_cache_t *dc, VkPipeline pipe);
+GM_HOT bool gm_draw_cache_bind_vb(gm_draw_cache_t *dc, uint32_t slot, uintptr_t id,
+                                  uint64_t off, uint32_t backing_gen);
+GM_HOT bool gm_draw_cache_bind_ib(gm_draw_cache_t *dc, VkBuffer ib, uint64_t off,
+                                  uint32_t backing_gen, VkIndexType itype);
+GM_HOT bool gm_draw_cache_push_constants_changed(gm_draw_cache_t *dc,
+                                                 VkShaderStageFlags stages,
+                                                 const void *data, uint32_t size);
 
 /* Refresh stage slots against managed backing_gen; returns true if any slot changed. */
 bool gm_stage_sync_backing_gen(gm_stage_slots_t *st, gm_draw_cache_t *dc, uint32_t dirty_bit);
@@ -120,11 +120,11 @@ bool gm_stage_has_readonly_write(const gm_stage_slots_t *st, uint32_t write_slot
 VkAttachmentLoadOp gm_continuation_load_op(bool has_aspect, VkAttachmentLoadOp requested);
 
 /* Pack ABI v4 Set-0 stage inputs from flat C11 gm_stage_slots_t (uses internal non-pinning VA). */
-void gm_pack_v4_stage_inputs(const gm_stage_slots_t *st,
-                             uint64_t zero_addr,
-                             uint64_t arg_table_addr,
-                             uint64_t private_arena_addr,
-                             rdna4x_v4_stage_inputs_t *out);
+GM_HOT void gm_pack_v4_stage_inputs(const gm_stage_slots_t *st,
+                                    uint64_t zero_addr,
+                                    uint64_t arg_table_addr,
+                                    uint64_t private_arena_addr,
+                                    rdna4x_v4_stage_inputs_t *out);
 
 /* Inline resource tracking list. */
 void gm_res_track_init(gm_res_track_list_t *l);
@@ -135,7 +135,7 @@ bool gm_res_track_contains(const gm_res_track_list_t *l, uintptr_t id);
 /* Fence-gated Set-1 bindless slot allocator (zero Set-1 UAF before GPU completion). */
 int      gm_bindless_heap_init(gm_bindless_heap_t *h, uint32_t capacity);
 void     gm_bindless_heap_destroy(gm_bindless_heap_t *h);
-uint32_t gm_bindless_heap_alloc(gm_bindless_heap_t *h, uint64_t completed_serial);
+GM_HOT uint32_t gm_bindless_heap_alloc(gm_bindless_heap_t *h, uint64_t completed_serial);
 void     gm_bindless_heap_retire(gm_bindless_heap_t *h, uint32_t slot, uint64_t retire_serial);
 uint32_t gm_bindless_heap_reap(gm_bindless_heap_t *h, uint64_t completed_serial);
 

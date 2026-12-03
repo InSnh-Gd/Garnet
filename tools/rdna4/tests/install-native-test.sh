@@ -32,7 +32,9 @@ export PATH="$work/bin:$PATH"
 export RDNA4_PLISTBUDDY="$work/bin/PlistBuddy"
 guid=7C436110-AB2A-4BBB-A880-FE41995C9F82
 unset RDNA4_DEPLOY_STUB_FAIL RDNA4_DEPLOY_TEST_VMM RDNA4_DEPLOY_TEST_LOADED_JOBS \
-    RDNA4_DEPLOY_TEST_PRODUCT RDNA4_DEPLOY_TEST_BUILD
+    RDNA4_DEPLOY_TEST_PRODUCT RDNA4_DEPLOY_TEST_BUILD \
+    RDNA4_DEPLOY_TEST_CPU_FEATURES RDNA4_DEPLOY_TEST_CPU_LEAF7 \
+    RDNA4_DEPLOY_TEST_CPU_EXT RDNA4_DEPLOY_TEST_HW_OPT_FAIL GARNET_OPT_BASELINE
 
 cat > "$work/check.py" <<'PY'
 import fnmatch
@@ -758,7 +760,9 @@ fresh() {
     export RDNA4_DEPLOY_TEST_TRACE="$base/trace"
     : > "$RDNA4_DEPLOY_TEST_TRACE"
     unset RDNA4_DEPLOY_STUB_FAIL RDNA4_DEPLOY_TEST_VMM RDNA4_DEPLOY_TEST_LOADED_JOBS \
-    RDNA4_DEPLOY_TEST_PRODUCT RDNA4_DEPLOY_TEST_BUILD
+    RDNA4_DEPLOY_TEST_PRODUCT RDNA4_DEPLOY_TEST_BUILD \
+    RDNA4_DEPLOY_TEST_CPU_FEATURES RDNA4_DEPLOY_TEST_CPU_LEAF7 \
+    RDNA4_DEPLOY_TEST_CPU_EXT RDNA4_DEPLOY_TEST_HW_OPT_FAIL GARNET_OPT_BASELINE
 }
 before() { check snapshot > "$base/before"; }
 before_check() { RDNA4_TEST_SNAPSHOT_METADATA=1 check snapshot > "$base/before"; }
@@ -1390,6 +1394,46 @@ case_bootkc_uninstall_full_sip_and_tmp_symlink() {
     check check-bootkc-uninstalled
 }
 
+case_cpu_x86_64_v3_gate() {
+    fresh cpu-v3-pass
+    before_check
+    deploy install --check
+    assert_check_unchanged
+    grep -Fq 'PREFLIGHT PASS' "$base/output"
+    ! grep -Eq 'hw\.optional\.(lzcnt|movbe|popcnt)' "$base/trace"
+
+    fresh cpu-v3-missing-avx2
+    before_check
+    RDNA4_DEPLOY_TEST_CPU_LEAF7='SMEP BMI1 BMI2' \
+        expect_failure 'missing x86_64_v3 feature(s): AVX2' deploy install --check
+    assert_check_unchanged
+
+    fresh cpu-v3-missing-osxsave
+    before_check
+    RDNA4_DEPLOY_TEST_CPU_FEATURES='FPU VME AVX1.0 FMA F16C MOVBE POPCNT VMX' \
+        expect_failure 'missing x86_64_v3 feature(s): OSXSAVE' deploy install --check
+    assert_check_unchanged
+
+    fresh cpu-v3-missing-lzcnt
+    before_check
+    RDNA4_DEPLOY_TEST_CPU_EXT='SYSCALL XD LM' \
+        expect_failure 'missing x86_64_v3 feature(s): LZCNT' deploy install --check
+    assert_check_unchanged
+
+    fresh cpu-v3-hw-optional-mismatch
+    before_check
+    RDNA4_DEPLOY_TEST_HW_OPT_FAIL='hw.optional.avx2_0' \
+        expect_failure 'hw.optional.avx2_0=0' deploy install --check
+    assert_check_unchanged
+
+    fresh cpu-v3-baseline-bypass
+    before_check
+    GARNET_OPT_BASELINE=1 RDNA4_DEPLOY_TEST_CPU_LEAF7='SMEP BMI1 BMI2' \
+        deploy install --check
+    assert_check_unchanged
+    grep -Fq 'PREFLIGHT PASS' "$base/output"
+}
+
 base=
 failures=0
 run_case() {
@@ -1448,5 +1492,6 @@ run_case y3-vulkan-install-uninstall-rollback case_vulkan_rollback
 run_case z1-kmod-abi-gate-rejects-broken-kext case_kmod_abi_gate
 run_case z2-dortania-missing-boot-args-and-garnetctl case_dortania_missing_boot_args_and_garnetctl
 run_case z3-bootkc-uninstall-full-sip-and-tmp-symlink case_bootkc_uninstall_full_sip_and_tmp_symlink
-printf 'DEPLOY_SUITE cases=38 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
+run_case z4-cpu-x86_64-v3-gate case_cpu_x86_64_v3_gate
+printf 'DEPLOY_SUITE cases=39 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
 [ "$failures" -eq 0 ]

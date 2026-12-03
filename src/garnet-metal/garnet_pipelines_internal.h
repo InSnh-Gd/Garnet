@@ -270,7 +270,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (const RDNA4PB *)icbPb;
 - (uint32_t)icbNpb;
 - (BOOL)rdna4ICBAllowFallback;
-- (uint32_t)rdna4CopyCompiledLocals:(uint32_t (*)[3])outLocals maxCount:(uint32_t)maxCount;
+- (uint32_t)rdna4CopyCompiledLocals:(uint32_t (*)[3])outLocals maxCount:(uint32_t)maxCount GM_OBJC_DIRECT;
 - (const uint32_t *)nominalLocal;
 - (BOOL)noop;
 - (BOOL)pushDesc;
@@ -281,12 +281,12 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (NSString *)rdna4MatmulPath;
 - (const rdna4x_v4_bind_plan_t *)rdna4V4Plan;
 - (const uint32_t *)rdna4V4ConstexprIndices;
-- (RDNA4LogDictionary *)rdna4V4LogDict;
-- (const garnet_mps_wmma_kernel_info_t *)rdna4MpsWmmaInfo;
+- (RDNA4LogDictionary *)rdna4V4LogDict GM_OBJC_DIRECT;
+- (const garnet_mps_wmma_kernel_info_t *)rdna4MpsWmmaInfo GM_OBJC_DIRECT;
 - (uint32_t)pcSize;
 - (uint32_t)pcOffset;
 - (int)mode;
-- (const RDNA4WorkgroupSpec *)rdna4WorkgroupSpec;
+- (const RDNA4WorkgroupSpec *)rdna4WorkgroupSpec GM_OBJC_DIRECT;
 - (BOOL)rdna4LumaWorkgroup;
 - (BOOL)rdna4IsCacheable;
 - (RDNA4ComputePipelineState *)rdna4Real;
@@ -302,7 +302,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect;
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect threadgroupBytes:(NSUInteger)bytes;
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect threadgroupElems:(const uint32_t *)elems elemCount:(uint32_t)elemCount;
-- (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t[3])local multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLengths tgCount:(uint32_t)tgCount;
+- (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t[3])local multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLengths tgCount:(uint32_t)tgCount GM_OBJC_DIRECT;
 - (const RDNA4ArgumentTables *)argumentTables;
 @end
 

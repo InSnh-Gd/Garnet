@@ -43,10 +43,43 @@ case "$product_ver" in
     26|26.*) [ -n "$build_ver" ] || fail "Expected macOS 26.x with build version (got ${product_ver:-unknown} / ${build_ver:-unknown})" ;;
     *) fail "Unsupported macOS version: ${product_ver:-unknown} (macOS 26.x required)" ;;
 esac
+cpu_features=$(sysctl -n machdep.cpu.features 2>/dev/null || :)
 vmm=0
-case " $(sysctl -n machdep.cpu.features 2>/dev/null || :) " in *' VMM '*) vmm=1;; esac
+case " $cpu_features " in *' VMM '*) vmm=1;; esac
 [ "$check" -eq 1 ] || [ "$vmm" -eq 0 ] || fail 'Actual installation in a VM is disabled; use --check'
 [ "$vm_load_only" -eq 0 ] || [ "$check" -eq 1 ] || fail '--vm-load-only is preflight-only; candidate kexts are not installed or loaded in a VM'
+
+verify_cpu_x86_64_v3() {
+    [ "${GARNET_OPT_BASELINE:-0}" != "1" ] || return 0
+    local leaf7 ext missing="" tok key val
+    leaf7=$(sysctl -n machdep.cpu.leaf7_features 2>/dev/null || :)
+    ext=$(sysctl -n machdep.cpu.extfeatures 2>/dev/null || :)
+    for tok in AVX1.0 FMA F16C MOVBE POPCNT OSXSAVE; do
+        case " $cpu_features " in
+            *" $tok "*) ;;
+            *) missing="$missing $tok" ;;
+        esac
+    done
+    for tok in AVX2 BMI1 BMI2; do
+        case " $leaf7 " in
+            *" $tok "*) ;;
+            *) missing="$missing $tok" ;;
+        esac
+    done
+    case " $ext " in
+        *' LZCNT '*) ;;
+        *) missing="$missing LZCNT" ;;
+    esac
+    # Cross-check only real XNU hw.optional keys (never nonexistent lzcnt/movbe/popcnt).
+    for key in hw.optional.avx1_0 hw.optional.avx2_0 hw.optional.bmi1 hw.optional.bmi2 hw.optional.fma hw.optional.f16c; do
+        val=$(sysctl -n "$key" 2>/dev/null || :)
+        if [ -n "$val" ] && [ "$val" != "1" ]; then
+            missing="$missing $key=$val"
+        fi
+    done
+    [ -z "$missing" ] || fail "Unsupported CPU: missing x86_64_v3 feature(s):$missing (Intel Haswell 4th-gen+ or AMD Zen 1+ CPU required)"
+}
+verify_cpu_x86_64_v3
 
 esp=$(cd "$1" && pwd -P)
 oc="$esp/EFI/OC"

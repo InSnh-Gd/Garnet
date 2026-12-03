@@ -142,11 +142,11 @@ typedef struct gm_mc_node {
 } gm_mc_node_t;
 
 typedef struct {
-    gm_mutex_t    mu; /* Rank 4 */
-    size_t        cap_bytes;
-    size_t        used_bytes;
-    uint64_t      seq;
-    gm_mc_node_t *head;
+    gm_fast_mutex_t mu; /* Rank 4 (pure-memory Tier-2 shader LRU) */
+    size_t          cap_bytes;
+    size_t          used_bytes;
+    uint64_t        seq;
+    gm_mc_node_t   *head;
 } gm_xlate_memcache_t;
 
 void gm_xlate_memcache_init(gm_xlate_memcache_t *mc, size_t cap_bytes);

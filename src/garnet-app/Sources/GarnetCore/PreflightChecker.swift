@@ -74,6 +74,22 @@ public enum PreflightChecker {
             detail: archOk ? "x86_64" : "Requires x86_64, found '\(arch)'"
         ))
 
+        let baselineOpt = (manifestKV["GARNET_OPT_BASELINE"] == "1")
+            || (ProcessInfo.processInfo.environment["GARNET_OPT_BASELINE"] == "1")
+        if archOk {
+            let cpuV3 = env.readX86_64V3Support()
+            let cpuOk = cpuV3.supported || baselineOpt
+            if !cpuOk { hardFailed = true }
+            checks.append(PreflightCheckItem(
+                name: "CPU Instruction Set (x86_64_v3)",
+                passed: cpuOk,
+                level: cpuV3.supported ? "PASS" : (baselineOpt ? "WARN" : "ERROR"),
+                detail: cpuV3.supported
+                    ? cpuV3.detail
+                    : (baselineOpt ? "Baseline mode enabled; bypassing x86_64_v3 gate (\(cpuV3.detail))" : cpuV3.detail)
+            ))
+        }
+
         let isVM = env.readIsVM()
         let vmOk = !isVM
         if !vmOk { hardFailed = true }

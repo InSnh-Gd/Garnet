@@ -2,13 +2,22 @@ CC := clang
 SHELL := $(shell command -v bash)
 BUILD ?= build
 UNAME_S := $(shell uname -s)
+GARNET_OPT_BASELINE ?= 0
 
 CFLAGS_COMMON := -std=c11 -Wall -Wextra -Werror -O2 -fPIC -fvisibility=hidden
 CFLAGS_TEST := -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
 
 ifeq ($(UNAME_S),Darwin)
 LIB_EXT := dylib
-SHARED_FLAGS := -dynamiclib -install_name @rpath/libgarnet_afmf_layer.dylib
+ifeq ($(GARNET_OPT_BASELINE),1)
+OPT_CFLAGS :=
+OPT_LDFLAGS :=
+else
+OPT_CFLAGS := -march=x86-64-v3 -flto=thin
+OPT_LDFLAGS := -flto=thin -Wl,-cache_path_lto,$(BUILD)/.lto-cache
+endif
+CFLAGS_COMMON += $(OPT_CFLAGS)
+SHARED_FLAGS := -dynamiclib $(OPT_LDFLAGS) -install_name @rpath/libgarnet_afmf_layer.dylib
 STAGE_LIB_PATH ?= /Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnet_afmf_layer.dylib
 LDLIBS := -lpthread
 else
@@ -28,7 +37,7 @@ SPV_OUTS := $(addprefix $(BUILD)/spv/,$(addsuffix .spv,$(SHADERS)))
 all: layer manifest
 
 $(BUILD) $(BUILD)/spv:
-	mkdir -p "$@"
+	mkdir -p "$@" "$(BUILD)/.lto-cache"
 
 layer: $(LAYER_LIB)
 

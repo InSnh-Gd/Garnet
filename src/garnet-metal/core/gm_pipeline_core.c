@@ -188,8 +188,8 @@ void gm_pipeline_mgr_init(gm_pipeline_mgr_t *mgr, gm_vk_device_t *vkd, long ncpu
     if (!mgr) return;
     memset(mgr, 0, sizeof(*mgr));
     mgr->vkd = vkd;
-    gm_mutex_init(&mgr->pso_cache_mu, GM_LOCK_RANK_CACHE, "pso_cache_mu");
-    gm_mutex_init(&mgr->gpl_cache_mu, GM_LOCK_RANK_CACHE, "gpl_cache_mu");
+    gm_fast_mutex_init(&mgr->pso_cache_mu, GM_LOCK_RANK_CACHE, "pso_cache_mu");
+    gm_fast_mutex_init(&mgr->gpl_cache_mu, GM_LOCK_RANK_CACHE, "gpl_cache_mu");
 
     mgr->render_pso_cache_on = !gm_pipe_env_eq(vkd, "GARNET_NO_RENDER_PSO_CACHE", "1");
     mgr->comp_pso_cache_on   = !gm_pipe_env_eq(vkd, "GARNET_NO_COMP_PSO_CACHE", "1");
@@ -210,8 +210,8 @@ void gm_pipeline_mgr_init(gm_pipeline_mgr_t *mgr, gm_vk_device_t *vkd, long ncpu
 
 void gm_pipeline_mgr_destroy(gm_pipeline_mgr_t *mgr) {
     if (!mgr) return;
-    gm_mutex_destroy(&mgr->gpl_cache_mu);
-    gm_mutex_destroy(&mgr->pso_cache_mu);
+    gm_fast_mutex_destroy(&mgr->gpl_cache_mu);
+    gm_fast_mutex_destroy(&mgr->pso_cache_mu);
     memset(mgr, 0, sizeof(*mgr));
 }
 
@@ -219,7 +219,7 @@ void *gm_render_pso_cache_lookup_retained(gm_pipeline_mgr_t *mgr,
                                           const garnet_render_pso_key_t *key,
                                           void (*retain_fn)(void *)) {
     if (!mgr || !mgr->render_pso_cache_on || !key) return NULL;
-    gm_mutex_lock(&mgr->pso_cache_mu);
+    gm_fast_mutex_lock(&mgr->pso_cache_mu);
     void *hit = garnet_render_pso_cache_get(&mgr->render_lru, key);
     if (hit) {
         if (retain_fn) retain_fn(hit);
@@ -227,7 +227,7 @@ void *gm_render_pso_cache_lookup_retained(gm_pipeline_mgr_t *mgr,
     } else {
         mgr->render_pso_misses++;
     }
-    gm_mutex_unlock(&mgr->pso_cache_mu);
+    gm_fast_mutex_unlock(&mgr->pso_cache_mu);
     return hit;
 }
 
@@ -237,10 +237,10 @@ void *gm_render_pso_cache_lookup(gm_pipeline_mgr_t *mgr, const garnet_render_pso
 
 void *gm_render_pso_cache_insert(gm_pipeline_mgr_t *mgr, const garnet_render_pso_key_t *key, void *val) {
     if (!mgr || !mgr->render_pso_cache_on || !key || !val) return NULL;
-    gm_mutex_lock(&mgr->pso_cache_mu);
+    gm_fast_mutex_lock(&mgr->pso_cache_mu);
     void *evicted = NULL;
     garnet_render_pso_cache_put(&mgr->render_lru, key, val, &evicted);
-    gm_mutex_unlock(&mgr->pso_cache_mu);
+    gm_fast_mutex_unlock(&mgr->pso_cache_mu);
     return evicted;
 }
 

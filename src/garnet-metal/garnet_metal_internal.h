@@ -15,6 +15,17 @@
 #define GARNET_INTERNAL_EXTERN extern __attribute__((visibility("hidden")))
 #endif
 
+/* Direct ObjC dispatch for hot internal non-protocol, non-@selector helpers. */
+#if defined(__APPLE__) && defined(__clang__) && defined(__OBJC__)
+#  if __has_attribute(objc_direct)
+#    define GM_OBJC_DIRECT __attribute__((objc_direct))
+#  else
+#    define GM_OBJC_DIRECT
+#  endif
+#else
+#  define GM_OBJC_DIRECT
+#endif
+
 #ifndef RDNA4_LAZY
 #define RDNA4_LAZY 1
 #endif
@@ -538,11 +549,11 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_allow(void);
 GARNET_INTERNAL_EXTERN rdna4dc_caps rdna4_device_caps(void);
 GARNET_INTERNAL_EXTERN rdna4dc_metal3_caps rdna4_metal3_caps(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4_radv_open(NSError **err);
-GARNET_INTERNAL_EXTERN void rdna4_quarantine(id obj, VkResult fault);
+GARNET_INTERNAL_EXTERN GM_COLD void rdna4_quarantine(id obj, VkResult fault);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_now(void);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_resource_uid(_Atomic uint64_t *slot);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_managed_any_dirty_count(void);
-GARNET_INTERNAL_EXTERN void rdna4_verbose_log(const char *fmt, ...);
+GARNET_INTERNAL_EXTERN GM_COLD void rdna4_verbose_log(const char *fmt, ...);
 GARNET_INTERNAL_EXTERN int  rdna4_find_mem(uint32_t bits, VkMemoryPropertyFlags req);
 GARNET_INTERNAL_EXTERN BOOL rdna4_requirements2(VkBuffer buf, VkImage img,
                                                 VkMemoryRequirements *mrOut,
@@ -1080,11 +1091,11 @@ GARNET_INTERNAL_EXTERN void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t
 - (void)setLabel:(NSString *)l;
 - (BOOL)supportArgumentBuffers;
 - (VkSampler)vkSampler;
-- (uint64_t)rdna4ResourceId;
+- (uint64_t)rdna4ResourceId GM_OBJC_DIRECT;
 - (id)rdna4ArgumentIdentity;
-- (BOOL)rdna4PixelCoordinates;
-- (VkSampler)rdna4SamplerComparison:(BOOL)cmp normalizedCoordinates:(BOOL)norm error:(NSError **)err;
-- (VkSampler)rdna4SamplerComparison:(BOOL)cmp error:(NSError **)err;
+- (BOOL)rdna4PixelCoordinates GM_OBJC_DIRECT;
+- (VkSampler)rdna4SamplerComparison:(BOOL)cmp normalizedCoordinates:(BOOL)norm error:(NSError **)err GM_OBJC_DIRECT;
+- (VkSampler)rdna4SamplerComparison:(BOOL)cmp error:(NSError **)err GM_OBJC_DIRECT;
 - (RDNA4SamplerState *)rdna4Binding:(NSError **)err;
 - (RDNA4SamplerState *)rdna4BindingWithLODMinClamp:(float)a lodMaxClamp:(float)b error:(NSError **)err;
 @end
@@ -1100,8 +1111,8 @@ typedef RDNA4SamplerState RDNA4SamplerBinding;
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLDepthStencilDescriptor *)d;
 - (void)setLabel:(NSString *)l;
-- (const gm_depth_stencil_state_t *)rdna4State;
-- (const RDNA4DSInfo *)rdna4Info;
+- (const gm_depth_stencil_state_t *)rdna4State GM_OBJC_DIRECT;
+- (const RDNA4DSInfo *)rdna4Info GM_OBJC_DIRECT;
 @end
 
 @interface RDNA4Fence : NSObject {

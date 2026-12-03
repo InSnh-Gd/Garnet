@@ -13,8 +13,42 @@ case "$name" in
         esac
         ;;
     sysctl)
-        [ "${*: -1}" = machdep.cpu.features ]
-        if [ "${RDNA4_DEPLOY_TEST_VMM:-0}" = 1 ]; then printf 'VMM\n'; else printf 'VMX\n'; fi
+        key=${*: -1}
+        case "$key" in
+            machdep.cpu.features)
+                if [ "${RDNA4_DEPLOY_TEST_CPU_FEATURES+x}" = x ]; then
+                    printf '%s\n' "$RDNA4_DEPLOY_TEST_CPU_FEATURES"
+                elif [ "${RDNA4_DEPLOY_TEST_VMM:-0}" = 1 ]; then
+                    printf 'FPU VME DE PSE AVX1.0 FMA F16C MOVBE POPCNT OSXSAVE VMM\n'
+                else
+                    printf 'FPU VME DE PSE AVX1.0 FMA F16C MOVBE POPCNT OSXSAVE VMX\n'
+                fi
+                ;;
+            machdep.cpu.leaf7_features)
+                if [ "${RDNA4_DEPLOY_TEST_CPU_LEAF7+x}" = x ]; then
+                    printf '%s\n' "$RDNA4_DEPLOY_TEST_CPU_LEAF7"
+                else
+                    printf 'SMEP BMI1 AVX2 BMI2\n'
+                fi
+                ;;
+            machdep.cpu.extfeatures)
+                if [ "${RDNA4_DEPLOY_TEST_CPU_EXT+x}" = x ]; then
+                    printf '%s\n' "$RDNA4_DEPLOY_TEST_CPU_EXT"
+                else
+                    printf 'SYSCALL XD LZCNT LM\n'
+                fi
+                ;;
+            hw.optional.avx1_0|hw.optional.avx2_0|hw.optional.bmi1|hw.optional.bmi2|hw.optional.fma|hw.optional.f16c)
+                if [ "${RDNA4_DEPLOY_TEST_HW_OPT_FAIL:-}" = "$key" ]; then
+                    printf '0\n'
+                else
+                    printf '1\n'
+                fi
+                ;;
+            *)
+                exit 64
+                ;;
+        esac
         ;;
     sync)
         if [ "${RDNA4_DEPLOY_STUB_FAIL:-}" = sync ]; then exit 9; fi
