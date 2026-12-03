@@ -95,10 +95,10 @@ bool s1b_submit_ib_and_wait(BringupContext &ctx, uint64_t ibVa, uint32_t dwords,
     return cp_wait_fence(ctx.cp, fence, 500000ull) == kIOReturnSuccess;
 }
 
-void s1b_build_write_data_ib(uint32_t *out, uint64_t dstVa, uint32_t value) {
+void s1b_build_write_data_ib(uint32_t *out, uint64_t dstVa, uint32_t value, bool wrConfirm = true) {
     // 8-dword aligned IB: WRITE_DATA(dstVa, value) + NOP padding.
     out[0] = pm4_header(kPM4OpWriteData, 3u);
-    out[1] = pm4_write_data_control(kPM4WriteDataEngineME, kPM4WriteDataDstSelMemory, true);
+    out[1] = pm4_write_data_control(kPM4WriteDataEngineME, kPM4WriteDataDstSelMemory, wrConfirm);
     out[2] = static_cast<uint32_t>(dstVa & 0xFFFFFFFFull);
     out[3] = static_cast<uint32_t>(dstVa >> 32);
     out[4] = value;
@@ -166,7 +166,8 @@ void native_s1b_run(BringupContext &ctx) {
     const uint64_t dataPa1 = dataPa0 + rdna4native::kPage;
     const uint64_t ibPa    = dataPa0 + 2ull * rdna4native::kPage;
     const uint64_t rwFlags = rdna4native::kPteValid | rdna4native::kPteRead | rdna4native::kPteWrite;
-    const uint64_t rxFlags = rdna4native::kPteValid | rdna4native::kPteRead | rdna4native::kPteExec;
+    const uint64_t rxFlags = rdna4native::kPteValid | rdna4native::kPteRead | rdna4native::kPteExec |
+                             rdna4native::kPteMtypeUC;
 
     if (!s1b_map_page(mem, rootPa, kS1bLowVa, dataPa0, rwFlags) ||
         !s1b_map_page(mem, rootPa, kS1bHighVa, dataPa1, rwFlags) ||
@@ -244,23 +245,36 @@ void native_s1b_run(BringupContext &ctx) {
     }
     gS1b.positivePass = true;
 
-    // Leg 5: Fault-isolation leg — write to intentionally unmapped VA on VMID 8,
-    // verify GFXHUB records a fault for VMID 8 and GPU stays alive, then clear fault.
-    gmc_clear_vm_faults(dev, gmc);
-    uint32_t ib5[8] {};
-    s1b_build_write_data_ib(ib5, kS1bFaultVa, 0xDEADBEEFu);
-    bar0_memcpy_to_vram(dev, dataOff + 2ull * rdna4native::kPage, ib5, sizeof(ib5));
-    storeFence();
-    (void)gmc_hdp_flush(dev);
-    if (s1b_submit_ib_and_wait(ctx, kS1bIbHighVa, 8u, vmid)) {
-        const uint32_t fStatus = RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.vm_l2_protection_fault_status));
-        const uint64_t fLo = RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.vm_l2_protection_fault_addr_lo));
-        const uint64_t fHi = RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.vm_l2_protection_fault_addr_hi));
-        gS1b.faultStatus = fStatus;
-        gS1b.faultVmid   = rdna4native::fault_status_vmid(fStatus);
-        gS1b.faultAddr   = ((fHi << 32) | fLo) << rdna4native::kPageShift;
-        gS1b.faultPass   = (fStatus != 0u && gS1b.faultVmid == vmid);
+    // Leg 5: Fault-isolation leg — only run when neither GCVM_L2_PROTECTION_FAULT_CNTL
+    // CRASH_ON_* nor CP_DEBUG.CPG_UTCL1_ERROR_HALT_DISABLE==0 will halt the CP on fault.
+    const uint32_t faultCntl = (hub.vm_l2_protection_fault_cntl != 0u)
+        ? RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.vm_l2_protection_fault_cntl))
+        : 0xFFFFFFFFu;
+    const uint32_t cpDebug = RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 0, 0x1E1Fu));
+    if (rdna4native::fault_leg_allowed(faultCntl, cpDebug)) {
         gmc_clear_vm_faults(dev, gmc);
+        uint32_t ib5[8] {};
+        s1b_build_write_data_ib(ib5, kS1bFaultVa, 0xDEADBEEFu, /*wrConfirm=*/false);
+        bar0_memcpy_to_vram(dev, dataOff + 2ull * rdna4native::kPage, ib5, sizeof(ib5));
+        storeFence();
+        (void)gmc_hdp_flush(dev);
+        if (s1b_submit_ib_and_wait(ctx, kS1bIbHighVa, 8u, vmid)) {
+            const uint32_t fStatus = RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.vm_l2_protection_fault_status));
+            const uint64_t fLo = RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.vm_l2_protection_fault_addr_lo));
+            const uint64_t fHi = RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.vm_l2_protection_fault_addr_hi));
+            gS1b.faultStatus = fStatus;
+            gS1b.faultVmid   = rdna4native::fault_status_vmid(fStatus);
+            gS1b.faultAddr   = ((fHi << 32) | fLo) << rdna4native::kPageShift;
+            gS1b.faultPass   = (fStatus != 0u && gS1b.faultVmid == vmid);
+            gmc_clear_vm_faults(dev, gmc);
+        } else {
+            gS1b.failLeg = 5u;
+            gS1b.stopped = true;
+            AMDGPU_LOG("native-s1b", "STOP LATCHED: fault leg timed out");
+        }
+    } else {
+        AMDGPU_LOG("native-s1b", "leg fault skipped (faultCntl=0x%08x cpDebug=0x%08x haltDisable=%u)",
+                   faultCntl, cpDebug, (cpDebug & rdna4native::kCpDebugHaltDisableMask) ? 1u : 0u);
     }
 
     // Disable VMID 8 and flush TLB before releasing temporary S1b VRAM.
