@@ -162,6 +162,55 @@ verify_zink_gl_payload_layout() {
         fi
     fi
 }
+normalize_dylib_install_name() {
+    local dylib=$1 otool_bin=${OTOOL:-otool} int_bin=${INSTALL_NAME_TOOL:-install_name_tool}
+    local target="@rpath/$(basename "$dylib")" cur
+    cur=$("$otool_bin" -D "$dylib" | awk 'NR > 1 && $0 !~ /:$/ { print $1; exit }')
+    if [ -n "$cur" ] && [ "$cur" != "$target" ]; then
+        "$int_bin" -id "$target" "$dylib"
+    fi
+}
+verify_metal_bundle_dylib_paths() {
+    local bundle_dir=$1 otool_bin=${OTOOL:-otool}
+    local bin base cur_id expected_id dep
+    local bins=("$bundle_dir/Contents/MacOS/GarnetMetal")
+    while IFS= read -r bin; do
+        [ -n "$bin" ] && bins+=("$bin")
+    done < <(find "$bundle_dir/Contents/Resources" "$bundle_dir/Contents/MacOS" \
+        -maxdepth 1 -type f -name '*.dylib' 2>/dev/null | sort)
+    for bin in "${bins[@]}"; do
+        [ -f "$bin" ] || continue
+        base=$(basename "$bin")
+        cur_id=$("$otool_bin" -D "$bin" | awk 'NR > 1 && $0 !~ /:$/ { print $1; exit }')
+        case "$cur_id" in
+            */Users/*|/Users/*)
+                fail "Build-host /Users/ path in LC_ID_DYLIB of $bin: $cur_id"
+                ;;
+        esac
+        case "$base" in
+            *.dylib)
+                expected_id="@rpath/$base"
+                [ "$cur_id" = "$expected_id" ] \
+                    || fail "Bundled dylib $bin must have LC_ID_DYLIB $expected_id, got: ${cur_id:-<empty>}"
+                ;;
+        esac
+        while IFS= read -r dep; do
+            [ -n "$dep" ] || continue
+            case "$dep" in
+                */Users/*|/Users/*)
+                    fail "Build-host /Users/ path in LC_LOAD_DYLIB of $bin: $dep"
+                    ;;
+                @rpath/*|@loader_path/*) ;;
+                */libgarnetxlate.dylib|libgarnetxlate.dylib|\
+                */libvulkan_radeon.dylib|libvulkan_radeon.dylib|\
+                */libgarnetvt.dylib|libgarnetvt.dylib|\
+                */libgarnetfx.dylib|libgarnetfx.dylib)
+                    fail "Non-@rpath bundled dylib reference in $bin: $dep"
+                    ;;
+            esac
+        done < <("$otool_bin" -L "$bin" | awk 'NR > 1 && $0 !~ /:$/ { print $1 }')
+    done
+}
 if [ "$1" = --label-self-check ]; then
     command -v python3 >/dev/null 2>&1 || fail 'Required tool not found: python3'
     command -v tr >/dev/null 2>&1 || fail 'Required tool not found: tr'
@@ -189,7 +238,8 @@ if [ "$1" = --label-self-check ]; then
         OUTPUT_METAL_UNSIGNED_EXECUTABLE PAYLOAD_COLLECTOR \
         OUTPUT_RECOVER_EFI OUTPUT_ANCHOR_INJECTOR_INFO_PLIST OUTPUT_MEDIA_EXT_APPEX \
         OUTPUT_VA_GVA_BUNDLE OUTPUT_VA_GVA_EXECUTABLE OUTPUT_VA_GVA_INFO_PLIST \
-        OUTPUT_OPENGL_ZINK_DIR OUTPUT_OPENGL_WIN64_DIR; do
+        OUTPUT_OPENGL_ZINK_DIR OUTPUT_OPENGL_WIN64_DIR \
+        OUTPUT_GARNETCTL OUTPUT_DISPLAY_AUDIO_DRIVER OUTPUT_OPENCL_LIB OUTPUT_AFMF_LIB; do
         record_input "$label" "$work/fixture"
     done
     if grep -Ev '^[A-Z][A-Z0-9_]*\.' "$input_identities" >/dev/null; then
@@ -264,6 +314,50 @@ if [ "$1" = --label-self-check ]; then
         fail 'verify_zink_gl_payload_layout accepted tampered win64/opengl32.dll'
     fi
     printf 'build-all opengl-zink staging self-check passed\n'
+    # Verify Metal bundle install-name gate ignores file-path header lines under /Users/
+    # while rejecting build-host /Users/ or non-@rpath bundled dylib references.
+    metal_chk="$work/Users/builder/GarnetMetal.bundle"
+    mkdir -p "$metal_chk/Contents/MacOS" "$metal_chk/Contents/Resources"
+    : > "$metal_chk/Contents/MacOS/GarnetMetal"
+    : > "$metal_chk/Contents/Resources/libgarnetxlate.dylib"
+    : > "$metal_chk/Contents/Resources/libvulkan_radeon.dylib"
+    cat > "$work/mock-otool" <<'EOF'
+#!/bin/sh
+mode=$1 target=$2 base=$(basename "$target")
+printf '%s:\n' "$target"
+if [ "$mode" = -D ]; then
+    case "$base" in
+        libgarnetxlate.dylib) printf '%s\n' "${MOCK_XLATE_ID:-@rpath/libgarnetxlate.dylib}" ;;
+        *.dylib) printf '@rpath/%s\n' "$base" ;;
+    esac
+else
+    case "$base" in
+        GarnetMetal)
+            printf '\t@rpath/libvulkan_radeon.dylib (compatibility version 0.0.0)\n'
+            printf '\t%s (compatibility version 0.0.0)\n' "${MOCK_XLATE_DEP:-@rpath/libgarnetxlate.dylib}"
+            printf '\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n'
+            ;;
+        *.dylib)
+            printf '\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n'
+            ;;
+    esac
+fi
+EOF
+    chmod 755 "$work/mock-otool"
+    OTOOL="$work/mock-otool" verify_metal_bundle_dylib_paths "$metal_chk"
+    if (OTOOL="$work/mock-otool" MOCK_XLATE_ID="/Users/builder/target/release/libgarnetxlate.dylib" \
+        verify_metal_bundle_dylib_paths "$metal_chk") >/dev/null 2>&1; then
+        fail 'verify_metal_bundle_dylib_paths accepted /Users/ LC_ID_DYLIB'
+    fi
+    if (OTOOL="$work/mock-otool" MOCK_XLATE_DEP="/Users/builder/target/release/libgarnetxlate.dylib" \
+        verify_metal_bundle_dylib_paths "$metal_chk") >/dev/null 2>&1; then
+        fail 'verify_metal_bundle_dylib_paths accepted /Users/ LC_LOAD_DYLIB'
+    fi
+    if (OTOOL="$work/mock-otool" MOCK_XLATE_DEP="target/release/libgarnetxlate.dylib" \
+        verify_metal_bundle_dylib_paths "$metal_chk") >/dev/null 2>&1; then
+        fail 'verify_metal_bundle_dylib_paths accepted non-@rpath libgarnetxlate.dylib'
+    fi
+    printf 'build-all metal dylib-path gate self-check passed\n'
     printf 'build-all label self-check passed\n'
     exit 0
 fi
@@ -355,6 +449,26 @@ case "$GARNET_BUILD_WINE_WGL_ZINK" in
     0|1) ;;
     *) fail "GARNET_BUILD_WINE_WGL_ZINK must be 0 or 1: $GARNET_BUILD_WINE_WGL_ZINK";;
 esac
+GARNET_BUILD_GARNETCTL=${GARNET_BUILD_GARNETCTL:-0}
+case "$GARNET_BUILD_GARNETCTL" in
+    0|1) ;;
+    *) fail "GARNET_BUILD_GARNETCTL must be 0 or 1: $GARNET_BUILD_GARNETCTL";;
+esac
+GARNET_BUILD_DISPLAY_AUDIO=${GARNET_BUILD_DISPLAY_AUDIO:-0}
+case "$GARNET_BUILD_DISPLAY_AUDIO" in
+    0|1) ;;
+    *) fail "GARNET_BUILD_DISPLAY_AUDIO must be 0 or 1: $GARNET_BUILD_DISPLAY_AUDIO";;
+esac
+GARNET_BUILD_OPENCL=${GARNET_BUILD_OPENCL:-0}
+case "$GARNET_BUILD_OPENCL" in
+    0|1) ;;
+    *) fail "GARNET_BUILD_OPENCL must be 0 or 1: $GARNET_BUILD_OPENCL";;
+esac
+GARNET_BUILD_AFMF=${GARNET_BUILD_AFMF:-0}
+case "$GARNET_BUILD_AFMF" in
+    0|1) ;;
+    *) fail "GARNET_BUILD_AFMF must be 0 or 1: $GARNET_BUILD_AFMF";;
+esac
 if [ -n "${GARNET_ZINK_GL_DIR:-}" ]; then
     require_dir GARNET_ZINK_GL_DIR "$GARNET_ZINK_GL_DIR"
     GARNET_ZINK_GL_DIR=$(cd "$GARNET_ZINK_GL_DIR" && pwd -P)
@@ -388,10 +502,13 @@ fi
 # build.sh consumes a whitespace-separated flag string, without shell re-parsing.
 read -r -a vk_flags <<< "$RDNA4_VK_INC"
 [ "${#vk_flags[@]}" -gt 0 ] || fail 'RDNA4_VK_INC must contain Vulkan include flags'
-for command in make clang codesign file find strings tar shasum git xcrun zsh python3 tr; do
+for command in make clang codesign otool install_name_tool file find strings tar shasum git xcrun zsh python3 tr; do
     command -v "$command" >/dev/null 2>&1 || fail "Required tool not found: $command"
 done
 [ -x /usr/libexec/PlistBuddy ] || fail 'Required tool not found: /usr/libexec/PlistBuddy'
+if [ "${SIGN:-0}" = 1 ] && [ -z "${GARNET_SIGN_CA_DIR:-}" ]; then
+    fail 'SIGN=1 requires GARNET_SIGN_CA_DIR pointing to Garnet Local Root CA material'
+fi
 if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
     require_dir GARNET_SIGN_CA_DIR "$GARNET_SIGN_CA_DIR"
     GARNET_SIGN_CA_DIR=$(cd "$GARNET_SIGN_CA_DIR" && pwd -P)
@@ -551,6 +668,47 @@ elif [ "$GARNET_BUILD_WINE_WGL_ZINK" = 1 ]; then
         --out-dir "$work/wine-wgl-zink" >&2
     wine_wgl_zink_dir="$work/wine-wgl-zink"
 fi
+garnetctl_bin=
+if [ -n "${GARNET_GARNETCTL_BIN:-}" ]; then
+    require_file GARNET_GARNETCTL_BIN "$GARNET_GARNETCTL_BIN"
+    garnetctl_bin=$(absolute_file "$GARNET_GARNETCTL_BIN")
+elif [ "$GARNET_BUILD_GARNETCTL" = 1 ]; then
+    make -C "$repo/src/garnet-app" cli "BUILD=$work/garnet-app" "GARNET_SIGN_CA_DIR=${GARNET_SIGN_CA_DIR:-}" >&2
+    garnetctl_bin="$work/garnet-app/garnetctl"
+fi
+display_audio_driver=
+if [ -n "${GARNET_DISPLAY_AUDIO_DRIVER:-}" ]; then
+    require_dir GARNET_DISPLAY_AUDIO_DRIVER "$GARNET_DISPLAY_AUDIO_DRIVER"
+    display_audio_driver=$(cd "$GARNET_DISPLAY_AUDIO_DRIVER" && pwd -P)
+elif [ "$GARNET_BUILD_DISPLAY_AUDIO" = 1 ]; then
+    make -C "$repo/src/garnet-display-audio" bundle "BUILD=$work/display-audio" "GARNET_SIGN_CA_DIR=${GARNET_SIGN_CA_DIR:-}" >&2
+    display_audio_driver="$work/display-audio/GarnetDisplayAudio.driver"
+fi
+opencl_lib=
+opencl_icd=
+if [ -n "${GARNET_OPENCL_LIB:-}" ]; then
+    require_file GARNET_OPENCL_LIB "$GARNET_OPENCL_LIB"
+    opencl_lib=$(absolute_file "$GARNET_OPENCL_LIB")
+    opencl_icd="$repo/src/garnet-opencl/garnet.icd"
+elif [ "$GARNET_BUILD_OPENCL" = 1 ]; then
+    ocl_vk_include=$(resolve_vk_include_dir "${GARNET_MESA_SRC:-}" "${vk_flags[@]}") \
+        || fail 'GARNET_BUILD_OPENCL=1 requires GARNET_MESA_SRC or a Vulkan include directory in RDNA4_VK_INC'
+    make -C "$repo/src/garnet-opencl" lib "BUILD=$work/opencl" "VK_INCLUDE=$ocl_vk_include" "GARNET_SIGN_CA_DIR=${GARNET_SIGN_CA_DIR:-}" >&2
+    opencl_lib="$work/opencl/libgarnetopencl.dylib"
+    opencl_icd="$work/opencl/garnet.icd"
+fi
+afmf_lib=
+afmf_json=
+if [ -n "${GARNET_AFMF_LIB:-}" ]; then
+    require_file GARNET_AFMF_LIB "$GARNET_AFMF_LIB"
+    afmf_lib=$(absolute_file "$GARNET_AFMF_LIB")
+    make -C "$repo/src/garnet-afmf" manifest "BUILD=$work/afmf" >&2
+    afmf_json="$work/afmf/garnet_afmf_layer.json"
+elif [ "$GARNET_BUILD_AFMF" = 1 ]; then
+    make -C "$repo/src/garnet-afmf" all "BUILD=$work/afmf" "GARNET_SIGN_CA_DIR=${GARNET_SIGN_CA_DIR:-}" >&2
+    afmf_lib="$work/afmf/libgarnet_afmf_layer.dylib"
+    afmf_json="$work/afmf/garnet_afmf_layer.json"
+fi
 mesa_rev=unknown; mesa_dirty=unknown
 m2v_rev=unknown; m2v_dirty=unknown
 if dep_read_rev "$GARNET_RADV_LIB.garnet-rev" mesa; then
@@ -571,7 +729,7 @@ GARNET_MKSDK="$MKSDK" make -C "$repo/src/garnet-accel" all "MKSDK=$MKSDK" \
 if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
     make -C "$repo/src/garnet-pci-compat" all "MKSDK=$MKSDK" "BUILD=$work/pcibarcompat" SIGN=1 >&2
 fi
-RDNA4_RELEASE="$RDNA4_RELEASE" zsh "$repo/src/garnet-metal/build.sh" >&2
+SIGN=1 GARNET_SIGN_CA_DIR="" RDNA4_RELEASE="$RDNA4_RELEASE" zsh "$repo/src/garnet-metal/build.sh" >&2
 bash "$repo/tools/rdna4/build-native-tools.sh" "$work/tools" >&2
 
 payload="$out/payload"
@@ -650,6 +808,23 @@ elif command -v "${LLD_LINK:-lld-link}" >/dev/null 2>&1; then
     cp "$work/recover-efi/GarnetRecover.efi" "$payload/optional/GarnetRecover.efi"
     recover_efi_staged=1
 fi
+if [ -n "$garnetctl_bin" ]; then
+    install -m 755 "$garnetctl_bin" "$payload/garnetctl"
+fi
+if [ -n "$display_audio_driver" ]; then
+    mkdir -p "$payload/optional"
+    cp -R "$display_audio_driver" "$payload/optional/GarnetDisplayAudio.driver"
+fi
+if [ -n "$opencl_lib" ]; then
+    mkdir -p "$payload/optional/opencl"
+    install -m 755 "$opencl_lib" "$payload/optional/opencl/libgarnetopencl.dylib"
+    install -m 644 "$opencl_icd" "$payload/optional/opencl/garnet.icd"
+fi
+if [ -n "$afmf_lib" ]; then
+    mkdir -p "$payload/optional/afmf"
+    install -m 755 "$afmf_lib" "$payload/optional/afmf/libgarnet_afmf_layer.dylib"
+    install -m 644 "$afmf_json" "$payload/optional/afmf/garnet_afmf_layer.json"
+fi
 cp "$repo/src/garnet-metal/build/GarnetMetal.bundle.tar" "$payload/"
 cp "$work/LOCAL-SOURCE-MANIFEST.txt" "$payload/"
 tools=(native-bundle-check mtlprobe-direct garnettest)
@@ -680,6 +855,9 @@ fi
 if [ -n "$va_gva_bundle" ]; then
     check_identity "$payload/optional/GarnetVADriver.bundle" org.garnet.GarnetVADriver GarnetVADriver
     verify_va_gva_bundle_layout "$payload/optional/GarnetVADriver.bundle"
+fi
+if [ -n "$display_audio_driver" ]; then
+    check_identity "$payload/optional/GarnetDisplayAudio.driver" org.garnet.GarnetDisplayAudio GarnetDisplayAudio
 fi
 ensure_signed() {
     local kext=$1
@@ -735,11 +913,13 @@ if [ -n "${GARNET_VT_LIB:-}" ]; then
     require_file 'Bundled VideoToolbox bridge' "$video_bridge"
     [ ! -L "$video_bridge" ] || fail 'Bundled VideoToolbox bridge is a symlink'
     install -m 755 "$GARNET_VT_LIB" "$work/libgarnetvt.dylib"
+    normalize_dylib_install_name "$work/libgarnetvt.dylib"
     codesign --force --sign - "$work/libgarnetvt.dylib"
     cmp -s "$work/libgarnetvt.dylib" "$video_bridge" || fail 'Bundled VideoToolbox bridge differs from GARNET_VT_LIB'
 elif [ -e "$video_bridge" ] || [ -L "$video_bridge" ]; then
     fail 'Bundled VideoToolbox bridge requires GARNET_VT_LIB'
 fi
+verify_metal_bundle_dylib_paths "$bundle"
 record_input OUTPUT_GARNET_EXECUTABLE "$payload/Garnet.kext/Contents/MacOS/$(plist_value "$payload/Garnet.kext/Contents/Info.plist" CFBundleExecutable)"
 record_input OUTPUT_GARNET_INFO_PLIST "$payload/Garnet.kext/Contents/Info.plist"
 record_input OUTPUT_GARNETACCEL_EXECUTABLE "$accel_kext/Contents/MacOS/$(plist_value "$accel_kext/Contents/Info.plist" CFBundleExecutable)"
@@ -779,6 +959,18 @@ if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
             bash "$repo/tools/rdna4/sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/gl/garnet-gl-test" >&2
         fi
     fi
+    if [ -n "$garnetctl_bin" ]; then
+        bash "$repo/tools/rdna4/sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/garnetctl" >&2
+    fi
+    if [ -n "$display_audio_driver" ]; then
+        bash "$repo/tools/rdna4/sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/GarnetDisplayAudio.driver" >&2
+    fi
+    if [ -n "$opencl_lib" ]; then
+        bash "$repo/tools/rdna4/sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/opencl/libgarnetopencl.dylib" >&2
+    fi
+    if [ -n "$afmf_lib" ]; then
+        bash "$repo/tools/rdna4/sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/afmf/libgarnet_afmf_layer.dylib" >&2
+    fi
     (cd "$extracted" && COPYFILE_DISABLE=1 tar -cf "$payload/GarnetMetal.bundle.tar" GarnetMetal.bundle)
     mkdir -p "$payload/optional"
     python3 "$repo/tools/rdna4/make_anchor_injector.py" generate \
@@ -796,10 +988,12 @@ if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
 else
     mkdir -p "$work/signed-ref"
     cp "$GARNET_RADV_LIB" "$work/signed-ref/libvulkan_radeon.dylib"
+    normalize_dylib_install_name "$work/signed-ref/libvulkan_radeon.dylib"
     codesign --force --sign - "$work/signed-ref/libvulkan_radeon.dylib"
     cmp -s "$work/signed-ref/libvulkan_radeon.dylib" "$bundle/Contents/Resources/libvulkan_radeon.dylib" \
         || fail 'Bundled RADV differs from ad-hoc signed GARNET_RADV_LIB'
     cp "$GARNET_XLATE_LIB" "$work/signed-ref/libgarnetxlate.dylib"
+    normalize_dylib_install_name "$work/signed-ref/libgarnetxlate.dylib"
     codesign --force --sign - "$work/signed-ref/libgarnetxlate.dylib"
     cmp -s "$work/signed-ref/libgarnetxlate.dylib" "$bundle/Contents/Resources/libgarnetxlate.dylib" \
         || fail 'Bundled XLATE differs from ad-hoc signed GARNET_XLATE_LIB'
@@ -853,6 +1047,29 @@ if [ -n "$zink_gl_dir" ]; then
 fi
 if [ -n "${GARNET_VT_LIB:-}" ]; then
     record_input OUTPUT_METAL_VT "$video_bridge"
+fi
+if [ -n "$garnetctl_bin" ]; then
+    ensure_signed "$payload/garnetctl" || fail 'Cannot sign payload garnetctl'
+    codesign --verify --strict "$payload/garnetctl"
+    record_input OUTPUT_GARNETCTL "$payload/garnetctl"
+fi
+if [ -n "$display_audio_driver" ]; then
+    ensure_signed "$payload/optional/GarnetDisplayAudio.driver" \
+        || fail 'Cannot sign payload GarnetDisplayAudio.driver'
+    codesign --verify --deep --strict "$payload/optional/GarnetDisplayAudio.driver"
+    record_input OUTPUT_DISPLAY_AUDIO_DRIVER "$payload/optional/GarnetDisplayAudio.driver"
+fi
+if [ -n "$opencl_lib" ]; then
+    ensure_signed "$payload/optional/opencl/libgarnetopencl.dylib" \
+        || fail 'Cannot sign payload libgarnetopencl.dylib'
+    codesign --verify --strict "$payload/optional/opencl/libgarnetopencl.dylib"
+    record_input OUTPUT_OPENCL_LIB "$payload/optional/opencl/libgarnetopencl.dylib"
+fi
+if [ -n "$afmf_lib" ]; then
+    ensure_signed "$payload/optional/afmf/libgarnet_afmf_layer.dylib" \
+        || fail 'Cannot sign payload libgarnet_afmf_layer.dylib'
+    codesign --verify --strict "$payload/optional/afmf/libgarnet_afmf_layer.dylib"
+    record_input OUTPUT_AFMF_LIB "$payload/optional/afmf/libgarnet_afmf_layer.dylib"
 fi
 
 check_legacy() {

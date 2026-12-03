@@ -347,6 +347,8 @@ gm_db_set_kind_t gm_db_classify_set_types(gm_desc_buf_mgr_t *mgr,
         switch ((VkDescriptorType)vk_types[i]) {
         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+        case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+        case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
         case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
         case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
         case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
@@ -360,7 +362,7 @@ gm_db_set_kind_t gm_db_classify_set_types(gm_desc_buf_mgr_t *mgr,
             has_smp = true;
             break;
         default:
-            /* Fail closed for acceleration structures, texel buffers, or unknown types. */
+            /* Fail closed for acceleration structures or unknown descriptor types. */
             return GM_DB_SET_NONE;
         }
     }

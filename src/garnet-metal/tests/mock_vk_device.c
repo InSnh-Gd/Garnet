@@ -153,6 +153,11 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_props(VkPhysicalDevice pd, VkPhysicalDev
     p->limits.minStorageBufferOffsetAlignment = 16u;
     p->limits.maxSamplerAllocationCount = 65536u;
     p->limits.maxComputeWorkGroupInvocations = 1024u;
+    p->limits.maxBoundDescriptorSets = 8u;
+    p->limits.maxTessellationGenerationLevel = 64u;
+    p->limits.maxTessellationPatchSize = 32u;
+    p->limits.timestampComputeAndGraphics = VK_TRUE;
+    p->limits.timestampPeriod = 10.0f;
     p->limits.bufferImageGranularity = 1u;
 }
 
@@ -162,10 +167,56 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_props2(VkPhysicalDevice pd, VkPhysicalDe
         if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES) {
             VkPhysicalDeviceVulkan11Properties *vp = (VkPhysicalDeviceVulkan11Properties *)n;
             vp->subgroupSize = 32u;
+            vp->subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT |
+                VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES) {
             VkPhysicalDeviceVulkan13Properties *vp = (VkPhysicalDeviceVulkan13Properties *)n;
             vp->minSubgroupSize = 32u;
             vp->maxSubgroupSize = 64u;
+            vp->maxComputeWorkgroupSubgroups = 32u;
+            vp->requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES) {
+            VkPhysicalDeviceMaintenance3Properties *mp = (VkPhysicalDeviceMaintenance3Properties *)n;
+            mp->maxPerSetDescriptors = 1000000u;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_PROPERTIES_EXT) {
+            VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT *dp =
+                (VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT *)n;
+            dp->maxIndirectPipelineCount = 1024u;
+            dp->maxIndirectSequenceCount = 65536u;
+            dp->maxIndirectCommandsTokenCount = 16u;
+            dp->maxIndirectCommandsIndirectStride = 2048u;
+            dp->maxIndirectCommandsTokenOffset = 2048u;
+            dp->supportedIndirectCommandsShaderStagesPipelineBinding = VK_SHADER_STAGE_COMPUTE_BIT;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT) {
+            VkPhysicalDeviceSampleLocationsPropertiesEXT *sp =
+                (VkPhysicalDeviceSampleLocationsPropertiesEXT *)n;
+            sp->sampleLocationSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT) {
+            VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT *vp =
+                (VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT *)n;
+            vp->maxVertexAttribDivisor = UINT32_MAX;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR) {
+            VkPhysicalDeviceCooperativeMatrixPropertiesKHR *cp =
+                (VkPhysicalDeviceCooperativeMatrixPropertiesKHR *)n;
+            cp->cooperativeMatrixSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT) {
+            VkPhysicalDeviceMeshShaderPropertiesEXT *mp =
+                (VkPhysicalDeviceMeshShaderPropertiesEXT *)n;
+            mp->maxTaskPayloadSize = 16384u;
+            mp->maxMeshOutputVertices = 256u;
+            mp->maxMeshOutputPrimitives = 512u;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR) {
+            VkPhysicalDeviceAccelerationStructurePropertiesKHR *ap =
+                (VkPhysicalDeviceAccelerationStructurePropertiesKHR *)n;
+            ap->minAccelerationStructureScratchOffsetAlignment = 128u;
+            ap->maxGeometryCount = 16777215u;
+            ap->maxInstanceCount = 16777215u;
+            ap->maxPrimitiveCount = 536870911u;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR) {
+            VkPhysicalDeviceRayTracingPipelinePropertiesKHR *rp =
+                (VkPhysicalDeviceRayTracingPipelinePropertiesKHR *)n;
+            rp->maxRayRecursionDepth = 31u;
+            rp->maxRayDispatchInvocationCount = 1073741824u;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT) {
             VkPhysicalDeviceDescriptorBufferPropertiesEXT *dbp =
                 (VkPhysicalDeviceDescriptorBufferPropertiesEXT *)n;
@@ -225,6 +276,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const ch
     static const char *const k_exts[] = {
         VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
         VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
+        VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME,
         VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME,
         VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME,
         VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME,
@@ -236,9 +288,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const ch
         VK_KHR_PIPELINE_BINARY_EXTENSION_NAME,
 #endif
         VK_EXT_MESH_SHADER_EXTENSION_NAME,
+        VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
         VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
         VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
         VK_KHR_RAY_QUERY_EXTENSION_NAME,
+        VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME,
+        "VK_AMDX_multi_level_acceleration_structure",
+        VK_KHR_MAINTENANCE_5_EXTENSION_NAME,
         VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME,
         VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME,
         VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME,
@@ -247,13 +303,33 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const ch
         VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME,
         VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME,
         VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
+        VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME,
+        VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME,
+        VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME,
+        VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME,
+        VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME,
+        VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME,
+        VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME,
+        VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+        VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME,
+        VK_EXT_MEMORY_BUDGET_EXTENSION_NAME,
     };
-    uint32_t total = (uint32_t)(sizeof(k_exts) / sizeof(k_exts[0]));
+    const char *filtered[64];
+    uint32_t total = 0u;
+    for (uint32_t i = 0u; i < (uint32_t)(sizeof(k_exts) / sizeof(k_exts[0])); ++i) {
+        if (g_mock && g_mock->omit_deferred_host_ops &&
+            strcmp(k_exts[i], VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) == 0)
+            continue;
+        if (g_mock && g_mock->omit_pipeline_library &&
+            strcmp(k_exts[i], VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) == 0)
+            continue;
+        filtered[total++] = k_exts[i];
+    }
     if (!out) { *cnt = total; return VK_SUCCESS; }
     uint32_t n = *cnt < total ? *cnt : total;
     for (uint32_t i = 0u; i < n; ++i) {
         memset(&out[i], 0, sizeof(out[i]));
-        snprintf(out[i].extensionName, sizeof(out[i].extensionName), "%s", k_exts[i]);
+        snprintf(out[i].extensionName, sizeof(out[i].extensionName), "%s", filtered[i]);
         out[i].specVersion = 1u;
     }
     *cnt = n;
@@ -263,16 +339,28 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const ch
 static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDeviceFeatures2 *f2) {
     (void)pd;
     VkBool32 v = g_mock->enable_all_v14_features ? VK_TRUE : VK_FALSE;
+    f2->features.robustBufferAccess = v;
     f2->features.shaderInt64 = v;
     f2->features.shaderInt16 = v;
     f2->features.independentBlend = v;
     f2->features.dualSrcBlend = v;
     f2->features.depthClamp = v;
     f2->features.fillModeNonSolid = v;
+    f2->features.multiDrawIndirect = v;
+    f2->features.drawIndirectFirstInstance = v;
+    f2->features.sampleRateShading = v;
     f2->features.samplerAnisotropy = v;
+    f2->features.shaderStorageImageExtendedFormats = v;
+    f2->features.shaderStorageImageReadWithoutFormat = v;
+    f2->features.shaderStorageImageWriteWithoutFormat = v;
     f2->features.fragmentStoresAndAtomics = v;
     f2->features.vertexPipelineStoresAndAtomics = v;
     f2->features.tessellationShader = v;
+    f2->features.shaderResourceResidency = v;
+    f2->features.sparseBinding = v;
+    f2->features.sparseResidencyBuffer = v;
+    f2->features.sparseResidencyImage2D = v;
+    f2->features.sparseResidencyImage3D = v;
     for (VkBaseOutStructure *n = (VkBaseOutStructure *)f2->pNext; n; n = n->pNext) {
         if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES) {
             VkPhysicalDeviceVulkan11Features *f = (VkPhysicalDeviceVulkan11Features *)n;
@@ -280,8 +368,10 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             f->uniformAndStorageBuffer16BitAccess = v;
             f->variablePointers = v;
             f->variablePointersStorageBuffer = v;
+            f->shaderDrawParameters = v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
             VkPhysicalDeviceVulkan12Features *f = (VkPhysicalDeviceVulkan12Features *)n;
+            f->samplerMirrorClampToEdge = v;
             f->bufferDeviceAddress = v;
             f->descriptorIndexing = v;
             f->runtimeDescriptorArray = v;
@@ -293,6 +383,9 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             f->descriptorBindingUniformTexelBufferUpdateAfterBind = v;
             f->descriptorBindingStorageTexelBufferUpdateAfterBind = v;
             f->descriptorBindingUpdateUnusedWhilePending = v;
+            f->shaderUniformTexelBufferArrayDynamicIndexing = v;
+            f->shaderStorageTexelBufferArrayDynamicIndexing = v;
+            f->shaderUniformBufferArrayNonUniformIndexing = v;
             f->shaderSampledImageArrayNonUniformIndexing = v;
             f->shaderStorageBufferArrayNonUniformIndexing = v;
             f->shaderStorageImageArrayNonUniformIndexing = v;
@@ -303,6 +396,8 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             f->uniformBufferStandardLayout = v;
             f->timelineSemaphore = v;
             f->scalarBlockLayout = v;
+            f->shaderBufferInt64Atomics = v;
+            f->shaderSharedInt64Atomics = v;
             f->shaderFloat16 = v;
             f->shaderInt8 = v;
             f->storageBuffer8BitAccess = v;
@@ -314,6 +409,7 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             f->dynamicRendering = v;
             f->pipelineCreationCacheControl = v;
             f->synchronization2 = v;
+            f->shaderZeroInitializeWorkgroupMemory = v;
             f->shaderIntegerDotProduct = v;
             f->maintenance4 = v;
             f->subgroupSizeControl = v;
@@ -380,18 +476,26 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             VkPhysicalDeviceAccelerationStructureFeaturesKHR *f =
                 (VkPhysicalDeviceAccelerationStructureFeaturesKHR *)n;
             f->accelerationStructure = v;
+            f->accelerationStructureIndirectBuild = v;
+            f->descriptorBindingAccelerationStructureUpdateAfterBind = v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR) {
             VkPhysicalDeviceRayTracingPipelineFeaturesKHR *f =
                 (VkPhysicalDeviceRayTracingPipelineFeaturesKHR *)n;
             f->rayTracingPipeline = v;
+            f->rayTraversalPrimitiveCulling = v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR) {
             VkPhysicalDeviceRayQueryFeaturesKHR *f =
                 (VkPhysicalDeviceRayQueryFeaturesKHR *)n;
             f->rayQuery = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR) {
+            VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR *f =
+                (VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR *)n;
+            f->rayTracingPositionFetch = v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT) {
             VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT *f =
                 (VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT *)n;
             f->deviceGeneratedCommands = v;
+            f->dynamicGeneratedPipelineLayout = v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR) {
             VkPhysicalDeviceCooperativeMatrixFeaturesKHR *f =
                 (VkPhysicalDeviceCooperativeMatrixFeaturesKHR *)n;
@@ -409,7 +513,56 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT) {
             VkPhysicalDeviceRobustness2FeaturesEXT *f =
                 (VkPhysicalDeviceRobustness2FeaturesEXT *)n;
+            f->robustBufferAccess2 = v;
+            f->robustImageAccess2 = v;
             f->nullDescriptor = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT) {
+            VkPhysicalDeviceShaderAtomicFloatFeaturesEXT *f =
+                (VkPhysicalDeviceShaderAtomicFloatFeaturesEXT *)n;
+            f->shaderBufferFloat32Atomics = v;
+            f->shaderBufferFloat32AtomicAdd = v;
+            f->shaderSharedFloat32Atomics = v;
+            f->shaderSharedFloat32AtomicAdd = v;
+            f->shaderImageFloat32Atomics = v;
+            f->shaderImageFloat32AtomicAdd = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_2_FEATURES_EXT) {
+            VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT *f =
+                (VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT *)n;
+            f->shaderBufferFloat32AtomicMinMax = v;
+            f->shaderSharedFloat32AtomicMinMax = v;
+            f->shaderImageFloat32AtomicMinMax = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT) {
+            VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT *f =
+                (VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT *)n;
+            f->fragmentShaderPixelInterlock = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT) {
+            VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT *f =
+                (VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT *)n;
+            f->rasterizationOrderColorAttachmentAccess = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT) {
+            VkPhysicalDevicePipelineRobustnessFeaturesEXT *f =
+                (VkPhysicalDevicePipelineRobustnessFeaturesEXT *)n;
+            f->pipelineRobustness = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT) {
+            VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT *f =
+                (VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT *)n;
+            f->vertexAttributeInstanceRateDivisor = v;
+            f->vertexAttributeInstanceRateZeroDivisor = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SPLIT_BARRIER_FEATURES_EXT) {
+            VkPhysicalDeviceShaderSplitBarrierFeaturesEXT *f =
+                (VkPhysicalDeviceShaderSplitBarrierFeaturesEXT *)n;
+            f->shaderSplitBarrier = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR) {
+            VkPhysicalDeviceMaintenance5FeaturesKHR *f =
+                (VkPhysicalDeviceMaintenance5FeaturesKHR *)n;
+            f->maintenance5 = v;
+        } else if (n->sType == (VkStructureType)1000648000u) {
+            struct {
+                VkStructureType sType;
+                void *pNext;
+                VkBool32 multiLevelAccelerationStructure;
+            } *f = (void *)n;
+            f->multiLevelAccelerationStructure = v;
         }
     }
 }
@@ -418,6 +571,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_create_dev(VkPhysicalDevice pd, const V
                                                     const VkAllocationCallbacks *ac, VkDevice *out) {
     (void)pd; (void)ac;
     g_mock->last_create_dev_had_core10_feats = (ci && ci->pEnabledFeatures != NULL) ? 1u : 0u;
+    g_mock->last_enabled_ext_count = 0u;
+    if (ci && ci->ppEnabledExtensionNames) {
+        uint32_t n = ci->enabledExtensionCount < 96u ? ci->enabledExtensionCount : 96u;
+        g_mock->last_enabled_ext_count = n;
+        for (uint32_t i = 0u; i < n; ++i) {
+            snprintf(g_mock->last_enabled_exts[i], sizeof(g_mock->last_enabled_exts[i]),
+                     "%s", ci->ppEnabledExtensionNames[i] ? ci->ppEnabledExtensionNames[i] : "");
+        }
+    }
     *out = (VkDevice)(uintptr_t)0x3001u;
     return VK_SUCCESS;
 }

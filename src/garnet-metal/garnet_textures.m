@@ -1130,5 +1130,18 @@ static void gm_texel_view_retire_cb(void *arg) {
 - (IOSurfaceRef)rdna4UCSurface { return _ios; }
 - (BOOL)rdna4BufLinear { return _parentBuf != nil; }
 - (BOOL)rdna4IsWritableUsage { return (_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) != 0; }
+- (id)newSharedTextureHandle { return nil; }
+- (id)remoteStorageTexture { return nil; }
+- (id)newRemoteTextureViewForDevice:(id)dev { (void)dev; return nil; }
+- (BOOL)isDrawable { return NO; }
+- (BOOL)isSparse { return NO; }
+- (NSUInteger)firstMipmapInTail { return 0u; }
+- (NSUInteger)tailSizeInBytes { return 0u; }
+- (void)didModifyData {}
+- (BOOL)canGenerateMipmapLevels { return _levels > 1u; }
+- (void)generateMipmapLevel:(NSUInteger)level slice:(NSUInteger)slice { (void)level; (void)slice; }
+- (NSUInteger)numFaces { return (_tt == MTLTextureTypeCube || _tt == MTLTextureTypeCubeArray) ? 6u : 1u; }
+- (NSUInteger)resourceIndex { return 0u; }
+- (void *)virtualAddress { return ([self rdna4IsIOS] || [self rdna4BufLinear]) ? [self rdna4IBase] : NULL; }
 RDNA4_RESOURCE_SPI_CUSTOM_UID(rdna4_v4_texture_resource_id(self))
 @end

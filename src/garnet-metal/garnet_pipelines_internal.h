@@ -136,6 +136,12 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     const gm_pm4_shader_entry_t *_pm4PsShader;
     VkSampler _v4ConstexprSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
     uint32_t _v4ConstexprIdx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
+    rdna4vft_reflection_t _vftV;
+    rdna4vft_reflection_t _vftF;
+    uint64_t _vftOwnerToken;
+    rdna4rtr_reflection_t _rtV;
+    rdna4rtr_reflection_t _rtF;
+    uint64_t _iftOwnerToken;
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d
                     noFallback:(BOOL)nofb error:(NSError **)err;
@@ -152,6 +158,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (const uint32_t *)rdna4V4ConstexprIndices;
 - (VkPipelineLayout)icbLayout;
 - (VkDescriptorSetLayout)icbDsl:(uint32_t)stage;
+- (VkDescriptorSetLayout)tessDsl;
 - (VkDescriptorSetLayout)icbTessDsl;
 - (uint32_t)tessSet;
 - (BOOL)rdna4HasFragment;

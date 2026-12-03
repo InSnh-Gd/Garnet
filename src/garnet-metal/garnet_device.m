@@ -584,8 +584,9 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
 - (uint64_t)registryID { return _regId; }
 - (BOOL)isLowPower { return NO; }
 - (BOOL)isRemovable { return NO; }
-- (BOOL)isHeadless { return NO; }
+- (BOOL)isHeadless { return rdna4_headless(_acceleratorPort); }
 - (BOOL)hasUnifiedMemory { return NO; }
+- (void)_purgeDevice {}
 - (MTLDeviceLocation)location { return MTLDeviceLocationSlot; }
 
 - (NSUInteger)locationNumber {
@@ -633,7 +634,10 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
 - (NSUInteger)currentAllocatedSize {
     return (NSUInteger)atomic_load_explicit(&rdna4_alloc_total, memory_order_acquire);
 }
-- (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 1024); }
+- (MTLSize)maxThreadsPerThreadgroup {
+    rdna4dc_caps caps = [self rdna4MemoryCaps];
+    return MTLSizeMake(caps.workgroup_size[0], caps.workgroup_size[1], caps.workgroup_size[2]);
+}
 - (NSUInteger)maxThreadgroupMemoryLength { return 65536; }
 - (NSUInteger)minConstantBufferAlignmentBytes { return 256u; }
 - (NSUInteger)iosurfaceTextureAlignmentBytes { return 256u; }

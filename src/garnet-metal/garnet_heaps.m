@@ -6,6 +6,7 @@
  */
 #include "garnet_metal_internal.h"
 #include "garnet_resources_internal.h"
+#include "garnet_rt_internal.h"
 #include "garnet_heap_backing.h"
 
 @implementation RDNA4HeapBacking
@@ -263,23 +264,27 @@ GARNET_INTERNAL void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t allocI
 }
 
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size {
-    return [self newAccelerationStructureWithSize:size offset:0];
+    return rdna4_rt_heap_new_as_with_size(self, _dev, size, NO, 0);
 }
 
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size offset:(NSUInteger)offset {
-    (void)offset;
-    return [_dev respondsToSelector:@selector(newAccelerationStructureWithSize:)]
-        ? [_dev newAccelerationStructureWithSize:size] : nil;
+    return rdna4_rt_heap_new_as_with_size(self, _dev, size, YES, offset);
+}
+
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size atOffset:(NSUInteger)offset {
+    return rdna4_rt_heap_new_as_with_size(self, _dev, size, YES, offset);
 }
 
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)d {
-    return [self newAccelerationStructureWithDescriptor:d offset:0];
+    return rdna4_rt_heap_new_as_with_descriptor(self, _dev, d, NO, 0);
 }
 
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)d offset:(NSUInteger)offset {
-    (void)offset;
-    return [_dev respondsToSelector:@selector(newAccelerationStructureWithDescriptor:)]
-        ? [_dev newAccelerationStructureWithDescriptor:d] : nil;
+    return rdna4_rt_heap_new_as_with_descriptor(self, _dev, d, YES, offset);
+}
+
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)d atOffset:(NSUInteger)offset {
+    return rdna4_rt_heap_new_as_with_descriptor(self, _dev, d, YES, offset);
 }
 
 @end

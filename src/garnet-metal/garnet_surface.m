@@ -45,22 +45,25 @@ static io_connect_t gm_shadow_ensure_conn_locked(void) {
     if (g_shadowConnTried) return IO_OBJECT_NULL;
     g_shadowConnTried = true;
 
-    io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching("GarnetDriver"));
-    if (svc == IO_OBJECT_NULL) {
-        svc = IOServiceGetMatchingService(0, IOServiceMatching("GarnetAccelerator"));
-    }
-    if (svc == IO_OBJECT_NULL) return IO_OBJECT_NULL;
-
+    static const char *const kServices[] = { "GarnetDriver", "GarnetAccelerator" };
     io_connect_t conn = IO_OBJECT_NULL;
-    kern_return_t kr = IOServiceOpen(svc, mach_task_self(), GARNETN_UC_TYPE, &conn);
-    IOObjectRelease(svc);
-    if (kr != KERN_SUCCESS || conn == IO_OBJECT_NULL) return IO_OBJECT_NULL;
+    for (size_t i = 0u; i < 2u && conn == IO_OBJECT_NULL; ++i) {
+        io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching(kServices[i]));
+        if (svc == IO_OBJECT_NULL) continue;
+        io_connect_t cand = IO_OBJECT_NULL;
+        kern_return_t kr = IOServiceOpen(svc, mach_task_self(), GARNETN_UC_TYPE, &cand);
+        IOObjectRelease(svc);
+        if (kr == KERN_SUCCESS && cand != IO_OBJECT_NULL) {
+            conn = cand;
+        }
+    }
+    if (conn == IO_OBJECT_NULL) return IO_OBJECT_NULL;
 
     uint64_t helloIn[2] = { RDNA4N_ABI_VERSION, RDNA4N_HELLO_F_MINOR };
     uint64_t helloOut[4] = { 0, 0, 0, 0 };
     uint32_t helloOutCnt = 4u;
-    kr = IOConnectCallScalarMethod(conn, RDNA4N_SEL_HELLO,
-                                   helloIn, 2u, helloOut, &helloOutCnt);
+    kern_return_t kr = IOConnectCallScalarMethod(conn, RDNA4N_SEL_HELLO,
+                                                 helloIn, 2u, helloOut, &helloOutCnt);
     if (kr != KERN_SUCCESS || helloOutCnt < 4u ||
         (uint32_t)(helloOut[0] & 0xFFFFu) != RDNA4N_ABI_VERSION ||
         helloOut[3] > 15ull) {

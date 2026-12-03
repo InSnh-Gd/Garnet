@@ -210,10 +210,13 @@ typedef struct gm_vk_dispatch {
     PFN_vkGetPhysicalDeviceFeatures                  get_pd_features;
     PFN_vkGetPhysicalDeviceFeatures2                 get_pd_features2;
     PFN_vkGetPhysicalDeviceMemoryProperties          get_pd_memory_properties;
+    PFN_vkGetPhysicalDeviceMemoryProperties2         get_pd_memory_properties2;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties     get_pd_queue_family_properties;
     PFN_vkEnumerateDeviceExtensionProperties         enumerate_device_ext_properties;
     PFN_vkGetPhysicalDeviceFormatProperties          get_pd_format_properties;
+    PFN_vkGetPhysicalDeviceFormatProperties2         get_pd_format_properties2;
     PFN_vkGetPhysicalDeviceImageFormatProperties     get_pd_image_format_properties;
+    PFN_vkGetPhysicalDeviceImageFormatProperties2    get_pd_image_format_properties2;
     PFN_vkCreateDevice                               create_device;
     PFN_vkDestroyDevice                              destroy_device;
     PFN_vkGetDeviceQueue                             get_device_queue;
@@ -327,6 +330,8 @@ typedef struct gm_vk_dispatch {
     PFN_vkCmdBeginQuery                              cmd_begin_query;
     PFN_vkCmdEndQuery                                cmd_end_query;
     PFN_vkCmdCopyQueryPoolResults                    cmd_copy_query_pool_results;
+    PFN_vkCmdWriteTimestamp                          cmd_write_timestamp;
+    PFN_vkCmdWriteTimestamp2                         cmd_write_timestamp2;
     PFN_vkGetMemoryHostPointerPropertiesEXT          get_mem_host_ptr_props;
     PFN_vkCopyMemoryToImageEXT                       copy_memory_to_image;
     PFN_vkCopyImageToMemoryEXT                       copy_image_to_memory;

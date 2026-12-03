@@ -263,7 +263,7 @@ static void test_smp_ring_classification_combined_and_addr32_hi(void) {
     };
     const uint32_t cis_types[1] = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER };
     const uint32_t as_types[2]  = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR };
-    const uint32_t txl_types[1] = { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER };
+    const uint32_t txl_types[2] = { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER };
 
     assert(gm_db_classify_set_types(&mgr, res_types, 2u, false) == GM_DB_SET_RESOURCE_ONLY);
     assert(gm_db_classify_set_types(&mgr, smp_types, 1u, false) == GM_DB_SET_SAMPLER_ONLY);
@@ -271,7 +271,17 @@ static void test_smp_ring_classification_combined_and_addr32_hi(void) {
     assert(gm_db_classify_set_types(&mgr, cis_types, 1u, false) == GM_DB_SET_COMBINED);
     assert(gm_db_classify_set_types(&mgr, res_types, 2u, true)  == GM_DB_SET_NONE);
     assert(gm_db_classify_set_types(&mgr, as_types,  2u, false) == GM_DB_SET_NONE);
-    assert(gm_db_classify_set_types(&mgr, txl_types, 1u, false) == GM_DB_SET_NONE);
+    assert(gm_db_classify_set_types(&mgr, txl_types, 2u, false) == GM_DB_SET_RESOURCE_ONLY);
+
+    /* Uniform and storage texel buffers emit descriptors directly via vkGetDescriptorEXT. */
+    gm_db_slice_t txl_slice;
+    assert(gm_db_alloc_resource_slice(&mgr, 64u, &txl_slice));
+    assert(gm_db_write_buffer_desc(&mgr, &txl_slice, 0u, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+                                   UINT64_C(0x100040000), 256u, VK_FORMAT_R32G32B32A32_SFLOAT));
+    assert(gm_db_write_buffer_desc(&mgr, &txl_slice, 16u, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+                                   UINT64_C(0x100050000), 512u, VK_FORMAT_R32G32B32A32_SFLOAT));
+    assert(txl_slice.cpu_ptr[0] == (uint8_t)VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
+    assert(txl_slice.cpu_ptr[16] == (uint8_t)VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
 
     /* Combined slice in smp_ring (index 1) supports buffers, images, samplers, and combined image-samplers. */
     gm_db_slice_t cslice;

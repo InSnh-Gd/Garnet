@@ -118,6 +118,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     _dynDirty = GARNET_DYN_ALL;
     _cull = VK_CULL_MODE_NONE;
     _front = VK_FRONT_FACE_CLOCKWISE;
+    _tessFactorScale = 1.0f;
     _ampCount = 1u;
     _nvp = 1u;
     _nsr = 1u;
@@ -862,6 +863,105 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 
 - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)storeActionOptions { (void)storeActionOptions; }
 
+/* ---- Apple Metal SPIs (resolve texture override & GL-compat state) ---- */
+- (NSUInteger)getType { return 0; }
+- (void)enableNullBufferBinds:(BOOL)enable { (void)enable; }
+- (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
+- (void)setDepthCleared {}
+- (void)setStencilCleared {}
+- (void)setPointSize:(float)size { (void)size; }
+- (void)setPrimitiveRestartEnabled:(BOOL)enabled index:(NSUInteger)index { (void)enabled; (void)index; }
+- (void)setProvokingVertexMode:(NSUInteger)mode { (void)mode; }
+- (void)setViewportTransformEnabled:(BOOL)enabled { (void)enabled; }
+
+- (void)setColorResolveTexture:(id<MTLTexture>)tex slice:(NSUInteger)slice depthPlane:(NSUInteger)plane
+                         level:(NSUInteger)level yInvert:(BOOL)yInvert atIndex:(NSUInteger)idx {
+    (void)plane; (void)yInvert;
+    if (_ended || _passStartedOnce || idx >= 8u || idx >= _colorCount) return;
+    if (slice > UINT32_MAX || level > UINT32_MAX) return;
+    RDNA4Texture *rt = [tex isKindOfClass:RDNA4Texture.class] ? (RDNA4Texture *)tex : nil;
+    if (rt) {
+        if (rt->_hostReadOnly) {
+            _hostWriteDropped = YES;
+            [_cb rdna4Fail:rdna4_err(60, @"read-only NoCopy resolve texture rejected")];
+            return;
+        }
+        [_cb rdna4Retain:rt];
+        [_cb rdna4IOWritten:rt];
+        [_passAtts addObject:rt];
+        const VkImageLayout lay = gm_dr_unified_layouts_enabled(&RDNA4R.coreDev)
+            ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        if (_vkCmd != VK_NULL_HANDLE) rdna4_tex_to(_vkCmd, rt, lay);
+    }
+    if (_useDynamicRendering) {
+        _drDesc.color[idx].resolve_view = rt ? rt->_view : VK_NULL_HANDLE;
+        (void)gm_dr_build_rendering_info(&RDNA4R.coreDev, &_drDesc, &_drBuilt);
+    }
+}
+
+- (void)setColorResolveTexture:(id<MTLTexture>)tex slice:(NSUInteger)slice depthPlane:(NSUInteger)plane
+                         level:(NSUInteger)level atIndex:(NSUInteger)idx {
+    [self setColorResolveTexture:tex slice:slice depthPlane:plane level:level yInvert:NO atIndex:idx];
+}
+
+- (void)setDepthResolveTexture:(id<MTLTexture>)tex slice:(NSUInteger)slice depthPlane:(NSUInteger)plane
+                         level:(NSUInteger)level yInvert:(BOOL)yInvert {
+    (void)plane; (void)yInvert;
+    if (_ended || _passStartedOnce || !_hasDepthAtt) return;
+    if (slice > UINT32_MAX || level > UINT32_MAX) return;
+    RDNA4Texture *rt = [tex isKindOfClass:RDNA4Texture.class] ? (RDNA4Texture *)tex : nil;
+    if (rt) {
+        if (rt->_hostReadOnly) {
+            _hostWriteDropped = YES;
+            [_cb rdna4Fail:rdna4_err(60, @"read-only NoCopy depth resolve texture rejected")];
+            return;
+        }
+        [_cb rdna4Retain:rt];
+        [_passAtts addObject:rt];
+        const VkImageLayout lay = gm_dr_unified_layouts_enabled(&RDNA4R.coreDev)
+            ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        if (_vkCmd != VK_NULL_HANDLE) rdna4_tex_to(_vkCmd, rt, lay);
+    }
+    if (_useDynamicRendering) {
+        _drDesc.depth.resolve_view = rt ? rt->_view : VK_NULL_HANDLE;
+        (void)gm_dr_build_rendering_info(&RDNA4R.coreDev, &_drDesc, &_drBuilt);
+    }
+}
+
+- (void)setDepthResolveTexture:(id<MTLTexture>)tex slice:(NSUInteger)slice depthPlane:(NSUInteger)plane
+                         level:(NSUInteger)level {
+    [self setDepthResolveTexture:tex slice:slice depthPlane:plane level:level yInvert:NO];
+}
+
+- (void)setStencilResolveTexture:(id<MTLTexture>)tex slice:(NSUInteger)slice depthPlane:(NSUInteger)plane
+                           level:(NSUInteger)level yInvert:(BOOL)yInvert {
+    (void)plane; (void)yInvert;
+    if (_ended || _passStartedOnce || !_hasStencilAtt) return;
+    if (slice > UINT32_MAX || level > UINT32_MAX) return;
+    RDNA4Texture *rt = [tex isKindOfClass:RDNA4Texture.class] ? (RDNA4Texture *)tex : nil;
+    if (rt) {
+        if (rt->_hostReadOnly) {
+            _hostWriteDropped = YES;
+            [_cb rdna4Fail:rdna4_err(60, @"read-only NoCopy stencil resolve texture rejected")];
+            return;
+        }
+        [_cb rdna4Retain:rt];
+        [_passAtts addObject:rt];
+        const VkImageLayout lay = gm_dr_unified_layouts_enabled(&RDNA4R.coreDev)
+            ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        if (_vkCmd != VK_NULL_HANDLE) rdna4_tex_to(_vkCmd, rt, lay);
+    }
+    if (_useDynamicRendering) {
+        _drDesc.stencil.resolve_view = rt ? rt->_view : VK_NULL_HANDLE;
+        (void)gm_dr_build_rendering_info(&RDNA4R.coreDev, &_drDesc, &_drBuilt);
+    }
+}
+
+- (void)setStencilResolveTexture:(id<MTLTexture>)tex slice:(NSUInteger)slice depthPlane:(NSUInteger)plane
+                           level:(NSUInteger)level {
+    [self setStencilResolveTexture:tex slice:slice depthPlane:plane level:level yInvert:NO];
+}
+
 - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)viewMappings {
     _ampCount = count ?: 1u;
     _ampHasMappings = (viewMappings != NULL && count > 0u);
@@ -1535,17 +1635,213 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
     if (b) [_cb rdna4Retain:b];
 }
 
+- (BOOL)rdna4PreparePatchDraw:(NSUInteger)numCP
+                      indexed:(BOOL)indexed
+                   patchIndex:(id)patchBuf
+             patchIndexOffset:(NSUInteger)patchOff
+                 controlIndex:(id)cpBuf
+           controlIndexOffset:(NSUInteger)cpOff
+                     indirect:(BOOL)indirect {
+    if (_ended || _hostWriteDropped || !_pso || !RDNA4R.ok) return NO;
+    if (![_pso rdna4IsTessellation]) {
+        [_cb rdna4Fail:@"drawPatches requires a tessellation render pipeline"];
+        return NO;
+    }
+    const rdna4_tess_cfg_t *cfg = [_pso tessCfg];
+    if (!cfg || !numCP || numCP > RDNA4R.maxTessPatchSize) {
+        [_cb rdna4Fail:@"drawPatches control point count invalid or unsupported"];
+        return NO;
+    }
+    RDNA4Buffer *tfBuf = [_tessFactorBuf isKindOfClass:RDNA4Buffer.class] ? (RDNA4Buffer *)_tessFactorBuf : nil;
+    uint64_t tfVa = tfBuf ? [tfBuf gpuAddress] : 0ull;
+    if (!tfBuf || [tfBuf device] != _dev || (_tessFactorOff & 3u) || (_tessFactorStride & 3u) ||
+        _tessFactorOff > tfBuf->_len || !tfVa || _tessFactorOff > UINT64_MAX - tfVa) {
+        [_cb rdna4Fail:@"tessellation factor buffer, offset, or instance stride is invalid"];
+        return NO;
+    }
+    uint32_t fbytes = rdna4_tess_factor_stride(cfg);
+    if ((!indirect || cfg->factor_step == RDNA4_TESS_FSTEP_CONST) &&
+        fbytes > tfBuf->_len - _tessFactorOff) {
+        [_cb rdna4Fail:@"tessellation factor buffer range exceeds buffer length"];
+        return NO;
+    }
+    RDNA4Buffer *pIdxBuf = nil;
+    uint64_t pIdxVa = 0ull;
+    if (patchBuf) {
+        pIdxBuf = [patchBuf isKindOfClass:RDNA4Buffer.class] ? (RDNA4Buffer *)patchBuf : nil;
+        pIdxVa = pIdxBuf ? [pIdxBuf gpuAddress] : 0ull;
+        if (!pIdxBuf || [pIdxBuf device] != _dev || (patchOff & 3u) ||
+            patchOff > pIdxBuf->_len || !pIdxVa || patchOff > UINT64_MAX - pIdxVa) {
+            [_cb rdna4Fail:@"tessellation patch index buffer or offset is invalid"];
+            return NO;
+        }
+    }
+    RDNA4Buffer *cpIdxBuf = nil;
+    uint64_t cpIdxVa = 0ull;
+    if (indexed) {
+        if (cfg->cp_idx_type == RDNA4_TESS_CPIDX_NONE) {
+            [_cb rdna4Fail:@"drawIndexedPatches requires tessellationControlPointIndexType != None"];
+            return NO;
+        }
+        NSUInteger align = (cfg->cp_idx_type == RDNA4_TESS_CPIDX_U32) ? 4u : 2u;
+        cpIdxBuf = [cpBuf isKindOfClass:RDNA4Buffer.class] ? (RDNA4Buffer *)cpBuf : nil;
+        cpIdxVa = cpIdxBuf ? [cpIdxBuf gpuAddress] : 0ull;
+        if (!cpIdxBuf || [cpIdxBuf device] != _dev || (cpOff & (align - 1u)) ||
+            cpOff > cpIdxBuf->_len || !cpIdxVa || cpOff > UINT64_MAX - cpIdxVa) {
+            [_cb rdna4Fail:@"control point index buffer, alignment, or offset is invalid"];
+            return NO;
+        }
+    }
+
+    rdna4_tess_draw_params_t params;
+    memset(&params, 0, sizeof(params));
+    params.factor_bda = tfVa + _tessFactorOff;
+    params.factor_size = tfBuf->_len - _tessFactorOff;
+    params.factor_instance_stride = _tessFactorStride;
+    if (pIdxBuf) {
+        params.patch_idx_bda = pIdxVa + patchOff;
+        params.patch_idx_size = pIdxBuf->_len - patchOff;
+    }
+    if (cpIdxBuf) {
+        params.cp_idx_bda = cpIdxVa + cpOff;
+        params.cp_idx_size = cpIdxBuf->_len - cpOff;
+    }
+    params.factor_scale = _tessFactorScale;
+    params.num_patch_cp = (uint32_t)numCP;
+
+    for (uint32_t i = 0u; i < cfg->num_inputs; ++i) {
+        const rdna4_tess_input_t *in = &cfg->inputs[i];
+        if (!in->has_attr || in->buf_idx >= GM_STAGE_MAX_BUFS) continue;
+        const gm_buf_slot_t *slot = &_vslots.bufs[in->buf_idx];
+        RDNA4Buffer *vb = (__bridge RDNA4Buffer *)slot->owner_tag;
+        uint64_t vo = slot->offset;
+        if (!vb || ![vb isKindOfClass:RDNA4Buffer.class] || [vb device] != _dev || vo > vb->_len) {
+            [_cb rdna4Fail:[NSString stringWithFormat:@"tessellation vertex buffer %u missing or out of range", in->buf_idx]];
+            return NO;
+        }
+        uint64_t va = [vb gpuAddress];
+        if (!va || vo > UINT64_MAX - va) {
+            [_cb rdna4Fail:[NSString stringWithFormat:@"tessellation vertex buffer %u has invalid GPU address", in->buf_idx]];
+            return NO;
+        }
+        if (!params.vb_bda[in->buf_idx]) {
+            [_cb rdna4RetainEncoded:vb];
+            params.vb_bda[in->buf_idx] = va + vo;
+            params.vb_size[in->buf_idx] = vb->_len - vo;
+        }
+    }
+
+    [_cb rdna4RetainEncoded:tfBuf];
+    [_cb rdna4TouchManaged:tfBuf];
+    if (pIdxBuf) { [_cb rdna4RetainEncoded:pIdxBuf]; [_cb rdna4TouchManaged:pIdxBuf]; }
+    if (cpIdxBuf) { [_cb rdna4RetainEncoded:cpIdxBuf]; [_cb rdna4TouchManaged:cpIdxBuf]; }
+
+    if (![self rdna4PrepareDrawTopology:VK_PRIMITIVE_TOPOLOGY_PATCH_LIST]) return NO;
+
+    VkDescriptorSetLayout tdsl = [_pso tessDsl];
+    if (tdsl == VK_NULL_HANDLE) tdsl = [_pso icbTessDsl];
+    if (tdsl != VK_NULL_HANDLE) {
+        RDNA4Buffer *pbuf = nil;
+        NSUInteger poff = 0u;
+        if (![_cb rdna4Bytes:&params length:sizeof(params) buffer:&pbuf offset:&poff]) return NO;
+        VkDescriptorSet ds = [_cb rdna4AllocSet:tdsl];
+        if (ds == VK_NULL_HANDLE) return NO;
+        VkDescriptorBufferInfo dbi = { [pbuf vkBuffer], (VkDeviceSize)poff, sizeof(params) };
+        VkWriteDescriptorSet wds = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = ds,
+            .dstBinding = 0u,
+            .descriptorCount = 1u,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &dbi,
+        };
+        if (RDNA4R.coreDev.vk.update_descriptor_sets) {
+            RDNA4R.coreDev.vk.update_descriptor_sets(RDNA4R.dev, 1u, &wds, 0u, NULL);
+        }
+        if (RDNA4R.coreDev.vk.cmd_bind_descriptor_sets) {
+            RDNA4R.coreDev.vk.cmd_bind_descriptor_sets(_vkCmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                       [_pso layout], [_pso tessSet], 1u, &ds, 0u, NULL);
+        }
+    }
+    return YES;
+}
+
 - (void)drawPatches:(NSUInteger)cp patchStart:(NSUInteger)ps patchCount:(NSUInteger)pc
    patchIndexBuffer:(id)pib patchIndexBufferOffset:(NSUInteger)pio
       instanceCount:(NSUInteger)ic baseInstance:(NSUInteger)bi {
-    (void)cp; (void)ps; (void)pc; (void)pib; (void)pio; (void)ic; (void)bi;
+    if (_hostWriteDropped || !pc || !ic) return;
+    if (pc > UINT32_MAX || ic > UINT32_MAX || ps > UINT32_MAX || bi > UINT32_MAX ||
+        pc - 1u > UINT32_MAX - ps || ic - 1u > UINT32_MAX - bi) {
+        [_cb rdna4Fail:@"drawPatches range exceeds Vulkan 32-bit limits"];
+        return;
+    }
+    if ([self rdna4PreparePatchDraw:cp indexed:NO patchIndex:pib patchIndexOffset:pio
+                       controlIndex:nil controlIndexOffset:0 indirect:NO]) {
+        _cb->_core.segment_work_mask |= GM_SEG_WORK_RENDER_DRAW;
+        if (RDNA4R.coreDev.vk.cmd_draw) {
+            RDNA4R.coreDev.vk.cmd_draw(_vkCmd, (uint32_t)pc, (uint32_t)ic, (uint32_t)ps, (uint32_t)bi);
+        }
+    }
+}
+
+- (void)drawPatches:(NSUInteger)cp patchIndexBuffer:(id)pib patchIndexBufferOffset:(NSUInteger)pio
+     indirectBuffer:(id)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    RDNA4Buffer *ib = [indirectBuffer isKindOfClass:RDNA4Buffer.class] ? (RDNA4Buffer *)indirectBuffer : nil;
+    if (!ib || (indirectBufferOffset & 3u) || indirectBufferOffset > ib->_len ||
+        sizeof(VkDrawIndirectCommand) > ib->_len - indirectBufferOffset) {
+        [_cb rdna4Fail:@"drawPatches indirectBuffer or offset is invalid"];
+        return;
+    }
+    if ([self rdna4PreparePatchDraw:cp indexed:NO patchIndex:pib patchIndexOffset:pio
+                       controlIndex:nil controlIndexOffset:0 indirect:YES]) {
+        [_cb rdna4RetainEncoded:ib];
+        [_cb rdna4TouchManaged:ib];
+        _cb->_core.segment_work_mask |= GM_SEG_WORK_RENDER_DRAW | GM_SEG_WORK_RENDER_INDIRECT;
+        if (RDNA4R.coreDev.vk.cmd_draw_indirect) {
+            RDNA4R.coreDev.vk.cmd_draw_indirect(_vkCmd, [ib vkBuffer], (VkDeviceSize)indirectBufferOffset,
+                                                1u, (uint32_t)sizeof(VkDrawIndirectCommand));
+        }
+    }
 }
 
 - (void)drawIndexedPatches:(NSUInteger)cp patchStart:(NSUInteger)ps patchCount:(NSUInteger)pc
           patchIndexBuffer:(id)pib patchIndexBufferOffset:(NSUInteger)pio
    controlPointIndexBuffer:(id)cpib controlPointIndexBufferOffset:(NSUInteger)cpio
              instanceCount:(NSUInteger)ic baseInstance:(NSUInteger)bi {
-    (void)cp; (void)ps; (void)pc; (void)pib; (void)pio; (void)cpib; (void)cpio; (void)ic; (void)bi;
+    if (_hostWriteDropped || !pc || !ic) return;
+    if (pc > UINT32_MAX || ic > UINT32_MAX || ps > UINT32_MAX || bi > UINT32_MAX ||
+        pc - 1u > UINT32_MAX - ps || ic - 1u > UINT32_MAX - bi) {
+        [_cb rdna4Fail:@"drawIndexedPatches range exceeds Vulkan 32-bit limits"];
+        return;
+    }
+    if ([self rdna4PreparePatchDraw:cp indexed:YES patchIndex:pib patchIndexOffset:pio
+                       controlIndex:cpib controlIndexOffset:cpio indirect:NO]) {
+        _cb->_core.segment_work_mask |= GM_SEG_WORK_RENDER_DRAW;
+        if (RDNA4R.coreDev.vk.cmd_draw) {
+            RDNA4R.coreDev.vk.cmd_draw(_vkCmd, (uint32_t)pc, (uint32_t)ic, (uint32_t)ps, (uint32_t)bi);
+        }
+    }
+}
+
+- (void)drawIndexedPatches:(NSUInteger)cp patchIndexBuffer:(id)pib patchIndexBufferOffset:(NSUInteger)pio
+   controlPointIndexBuffer:(id)cpib controlPointIndexBufferOffset:(NSUInteger)cpio
+            indirectBuffer:(id)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    RDNA4Buffer *ib = [indirectBuffer isKindOfClass:RDNA4Buffer.class] ? (RDNA4Buffer *)indirectBuffer : nil;
+    if (!ib || (indirectBufferOffset & 3u) || indirectBufferOffset > ib->_len ||
+        sizeof(VkDrawIndirectCommand) > ib->_len - indirectBufferOffset) {
+        [_cb rdna4Fail:@"drawIndexedPatches indirectBuffer or offset is invalid"];
+        return;
+    }
+    if ([self rdna4PreparePatchDraw:cp indexed:YES patchIndex:pib patchIndexOffset:pio
+                       controlIndex:cpib controlIndexOffset:cpio indirect:YES]) {
+        [_cb rdna4RetainEncoded:ib];
+        [_cb rdna4TouchManaged:ib];
+        _cb->_core.segment_work_mask |= GM_SEG_WORK_RENDER_DRAW | GM_SEG_WORK_RENDER_INDIRECT;
+        if (RDNA4R.coreDev.vk.cmd_draw_indirect) {
+            RDNA4R.coreDev.vk.cmd_draw_indirect(_vkCmd, [ib vkBuffer], (VkDeviceSize)indirectBufferOffset,
+                                                1u, (uint32_t)sizeof(VkDrawIndirectCommand));
+        }
+    }
 }
 
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)range {

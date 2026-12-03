@@ -74,6 +74,7 @@ enum {
 #define GM_GRNT_INFO_FLAG_HUNG         (1u << 0)
 #define GM_GRNT_INFO_FLAG_VIDEO        (1u << 7)
 #define GM_GRNT_INFO_FLAG_READY        (1u << 8)
+#define GM_GRNT_INFO_FLAG_DISPLAY_ACTIVE (1u << 9)
 #define GM_GRNT_CAP_IOSURF_SHADOW      (1u << 16)
 #define GM_GRNT_CAP_SEQNO_RO_PAGE      (1u << 17)
 #define GM_GRNT_CAP_TIMELINE_SYNCOBJ   (1u << 18)

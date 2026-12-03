@@ -79,6 +79,7 @@ static BOOL                g_verboseOn = NO;
 static VkCommandPool       g_oneshotPool = VK_NULL_HANDLE;
 static pthread_mutex_t     g_oneshotMu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t            g_lastPcSaveNs = 0;
+static rdna4dc_matrix_caps g_matrixCaps = { 0 };
 
 static void gm_query_os_version(char *out, size_t cap) {
     if (!out || !cap) return;
@@ -447,6 +448,95 @@ GARNET_INTERNAL BOOL rdna4_allow(void) {
     return g_admission.admitted ? YES : NO;
 }
 
+#ifdef __APPLE__
+static int gm_darwin_reg_display_active(uint32_t port) {
+    if (!port) return -1;
+    CFTypeRef val = IORegistryEntryCreateCFProperty((io_registry_entry_t)port,
+                                                    CFSTR("Garnet,DisplayActive"),
+                                                    kCFAllocatorDefault, 0);
+    if (!val) return -1;
+    int res = -1;
+    if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+        res = CFBooleanGetValue((CFBooleanRef)val) ? 1 : 0;
+    } else if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+        int64_t n = 0;
+        if (CFNumberGetValue((CFNumberRef)val, kCFNumberSInt64Type, &n))
+            res = (n != 0) ? 1 : 0;
+    }
+    CFRelease(val);
+    return res;
+}
+
+static int gm_darwin_transient_grnt_call(void *ctx, uint32_t selector,
+                                         const uint64_t *in_sc, uint32_t in_cnt,
+                                         uint64_t *out_sc, uint32_t *out_cnt,
+                                         void *out_struct, size_t *out_struct_sz) {
+    io_connect_t conn = ctx ? *(io_connect_t *)ctx : IO_OBJECT_NULL;
+    if (conn == IO_OBJECT_NULL) return (int)kIOReturnNotOpen;
+    kern_return_t kr;
+    if (out_struct && out_struct_sz) {
+        kr = IOConnectCallMethod(conn, selector, in_sc, in_cnt, NULL, 0,
+                                 out_sc, out_cnt, out_struct, out_struct_sz);
+    } else {
+        kr = IOConnectCallScalarMethod(conn, selector, in_sc, in_cnt, out_sc, out_cnt);
+    }
+    return (int)kr;
+}
+
+static BOOL gm_darwin_probe_grnt_snapshot(gm_grnt_probe_t *out) {
+    if (!out) return NO;
+    memset(out, 0, sizeof(*out));
+    if (RDNA4R.grntProbe.ok) {
+        *out = RDNA4R.grntProbe;
+        return YES;
+    }
+    static const char *const kServices[] = { "GarnetDriver", "GarnetAccelerator" };
+    for (size_t i = 0u; i < 2u; ++i) {
+        io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching(kServices[i]));
+        if (svc == IO_OBJECT_NULL) continue;
+        io_connect_t conn = IO_OBJECT_NULL;
+        kern_return_t kr = IOServiceOpen(svc, mach_task_self(), GARNETN_UC_TYPE, &conn);
+        IOObjectRelease(svc);
+        if (kr != KERN_SUCCESS || conn == IO_OBJECT_NULL) continue;
+        gm_platform_ops_t plat = gm_default_platform();
+        plat.ctx = &conn;
+        plat.grnt_call_fn = gm_darwin_transient_grnt_call;
+        bool ok = gm_gate_probe_grnt(&plat, out);
+        IOServiceClose(conn);
+        if (ok) return YES;
+    }
+    return NO;
+}
+#endif
+
+GARNET_INTERNAL BOOL rdna4_headless(uint32_t port) {
+    static BOOL v = YES;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+#ifdef __APPLE__
+        int regDisplayActive = gm_darwin_reg_display_active(port);
+        if (regDisplayActive == 1) {
+            v = NO;
+            return;
+        }
+        if (regDisplayActive == 0) {
+            v = YES;
+            return;
+        }
+        gm_grnt_probe_t probe;
+        if (gm_darwin_probe_grnt_snapshot(&probe) &&
+            gm_gate_abi_at_least(probe.abi_major, probe.abi_minor, 1u, 14u)) {
+            v = (probe.info_flags & GM_GRNT_INFO_FLAG_DISPLAY_ACTIVE) != 0u ? NO : YES;
+            return;
+        }
+#else
+        (void)port;
+#endif
+        v = YES;
+    });
+    return v;
+}
+
 GARNET_INTERNAL uint64_t rdna4_now(void) {
     return gm_posix_now_ns(NULL);
 }
@@ -744,8 +834,160 @@ static void gm_atexit_flush_pipecache(void) {
     }
 }
 
-GARNET_INTERNAL void rdna4_schedule_kick(void) {}
 GARNET_INTERNAL void rdna4_note_gfx_or_rt_encoded(void) {}
+
+static enum rdna4dc_matrix_type gm_matrix_type(VkComponentTypeKHR type) {
+    switch (type) {
+    case VK_COMPONENT_TYPE_FLOAT16_KHR: return RDNA4DC_MATRIX_F16;
+    case VK_COMPONENT_TYPE_FLOAT32_KHR: return RDNA4DC_MATRIX_F32;
+    case VK_COMPONENT_TYPE_BFLOAT16_KHR: return RDNA4DC_MATRIX_BF16;
+    case VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT: return RDNA4DC_MATRIX_E4M3;
+    case VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT: return RDNA4DC_MATRIX_E5M2;
+    case VK_COMPONENT_TYPE_SINT8_KHR: return RDNA4DC_MATRIX_I8;
+    case VK_COMPONENT_TYPE_UINT8_KHR: return RDNA4DC_MATRIX_U8;
+    case VK_COMPONENT_TYPE_SINT32_KHR: return RDNA4DC_MATRIX_I32;
+    case VK_COMPONENT_TYPE_UINT32_KHR: return RDNA4DC_MATRIX_U32;
+    default: return 0;
+    }
+}
+
+static unsigned gm_fsr3_search_wave(unsigned minSize, unsigned maxSize, unsigned maxGroups,
+                                    int computeStage, int sizeControl, int fullSubgroups) {
+    if (!minSize || !computeStage || !sizeControl || !fullSubgroups) return 0u;
+    if (minSize <= 32u && maxSize >= 32u && maxGroups >= 2u) return 32u;
+    if (minSize <= 64u && maxSize >= 64u && maxGroups >= 1u) return 64u;
+    return 0u;
+}
+
+static rdna4dc_matrix_caps gm_probe_matrix_caps(const gm_vk_device_t *d) {
+    if (!d || !d->ok || d->is_ws || !d->feats.cooperative_matrix)
+        return (rdna4dc_matrix_caps){ 0 };
+    rdna4dc_matrix_probe probe = {
+        .extension = 1,
+        .feature = 1,
+        .compute_stage = (d->coop_matrix_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0,
+        .memory_model = d->feats.vulkan_memory_model ? 1 : 0,
+        .float16 = d->feats.shader_float16 ? 1 : 0,
+        .int8 = d->feats.shader_int8 ? 1 : 0,
+        .float8_extension = d->feats.shader_float8 ? 1 : 0,
+        .float8_type = d->feats.shader_float8 ? 1 : 0,
+        .float8_matrix = d->feats.shader_float8 ? 1 : 0,
+        .bfloat16_extension = d->feats.shader_bfloat16 ? 1 : 0,
+        .bfloat16_type = d->feats.shader_bfloat16 ? 1 : 0,
+        .bfloat16_matrix = d->feats.shader_bfloat16 ? 1 : 0,
+    };
+    if (!rdna4dc_matrix_queryable(&probe)) return (rdna4dc_matrix_caps){ 0 };
+    PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR getProps = d->vk.get_pd_coop_matrix_props;
+    if (!getProps && d->inst != VK_NULL_HANDLE) {
+        getProps = (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)
+            rdna4_gipa(d->inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+    }
+    uint32_t count = 0u;
+    if (!getProps || getProps(d->pd, &count, NULL) != VK_SUCCESS ||
+        count == 0u || count > RDNA4DC_MATRIX_MAX_ROWS) {
+        return (rdna4dc_matrix_caps){ 0 };
+    }
+    const uint32_t capacity = count;
+    VkCooperativeMatrixPropertiesKHR props[RDNA4DC_MATRIX_MAX_ROWS];
+    memset(props, 0, sizeof(props));
+    for (uint32_t i = 0u; i < capacity; ++i)
+        props[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+    if (getProps(d->pd, &count, props) != VK_SUCCESS || count > capacity)
+        return (rdna4dc_matrix_caps){ 0 };
+
+    rdna4dc_matrix_row rows[RDNA4DC_MATRIX_MAX_ROWS];
+    for (uint32_t i = 0u; i < count; ++i) {
+        const VkCooperativeMatrixPropertiesKHR *p = &props[i];
+        rows[i] = (rdna4dc_matrix_row){
+            p->MSize, p->NSize, p->KSize, p->scope == VK_SCOPE_SUBGROUP_KHR,
+            gm_matrix_type(p->AType), gm_matrix_type(p->BType),
+            gm_matrix_type(p->CType), gm_matrix_type(p->ResultType),
+            p->saturatingAccumulation != VK_FALSE,
+        };
+    }
+    probe.query_complete = 1;
+    probe.rows = rows;
+    probe.count = count;
+    return rdna4dc_matrix_from_probe(&probe);
+}
+
+static rdna4dc_metal3_probe gm_build_metal3_probe(void) {
+    const gm_vk_device_t *d = &RDNA4R.coreDev;
+    const gm_vk_features_t *f = &d->feats;
+    const VkPhysicalDeviceProperties *pp = &d->props;
+    const BOOL hasWriteTs = (d->vk.cmd_write_timestamp2 != NULL || d->vk.cmd_write_timestamp != NULL);
+    const BOOL hasBindSparse = (d->vk.queue_bind_sparse != NULL);
+    return (rdna4dc_metal3_probe){
+        .api_1_2 = (d->vk_api_version >= VK_API_VERSION_1_2) ? 1 : 0,
+        .shader_int64 = f->shader_int64 ? 1 : 0,
+        .buffer_device_address = f->buffer_device_address ? 1 : 0,
+        .sample_rate_shading = f->sample_rate_shading ? 1 : 0,
+        .ext_barycentric = f->fragment_shader_barycentric ? 1 : 0,
+        .feat_barycentric = f->fragment_shader_barycentric ? 1 : 0,
+        .ext_atomic_float = f->atomic_float ? 1 : 0,
+        .feat_atomic_float_buffer = f->atomic_float_buffer ? 1 : 0,
+        .feat_atomic_float_buffer_add = f->atomic_float_buffer_add ? 1 : 0,
+        .feat_atomic_float_shared = f->atomic_float_shared ? 1 : 0,
+        .feat_atomic_float_shared_add = f->atomic_float_shared_add ? 1 : 0,
+        .feat_atomic_float_image = f->atomic_float_image ? 1 : 0,
+        .feat_atomic_float_image_add = f->atomic_float_image_add ? 1 : 0,
+        .ext_atomic_float2 = f->atomic_float2 ? 1 : 0,
+        .feat_atomic_float_buffer_minmax = f->atomic_float_buffer_minmax ? 1 : 0,
+        .feat_atomic_float_shared_minmax = f->atomic_float_shared_minmax ? 1 : 0,
+        .ext_atomic_int64 = (d->vk_api_version >= VK_API_VERSION_1_2 || f->has_atomic_int64_ext) ? 1 : 0,
+        .feat_atomic_int64_buffer = f->atomic_int64_buffer ? 1 : 0,
+        .feat_atomic_int64_shared = f->atomic_int64_shared ? 1 : 0,
+        .ext_mesh_shader = f->mesh_shader ? 1 : 0,
+        .feat_task_shader = f->task_shader ? 1 : 0,
+        .feat_mesh_shader = f->mesh_shader ? 1 : 0,
+        .mesh_max_payload_bytes = d->mesh_props.maxTaskPayloadSize,
+        .object_max_workgroup_count = {
+            d->mesh_props.maxTaskWorkGroupCount[0],
+            d->mesh_props.maxTaskWorkGroupCount[1],
+            d->mesh_props.maxTaskWorkGroupCount[2],
+        },
+        .object_max_workgroup_total_count = d->mesh_props.maxTaskWorkGroupTotalCount,
+        .object_max_workgroup_invocations = d->mesh_props.maxTaskWorkGroupInvocations,
+        .mesh_max_workgroup_count = {
+            d->mesh_props.maxMeshWorkGroupCount[0],
+            d->mesh_props.maxMeshWorkGroupCount[1],
+            d->mesh_props.maxMeshWorkGroupCount[2],
+        },
+        .mesh_max_workgroup_total_count = d->mesh_props.maxMeshWorkGroupTotalCount,
+        .mesh_max_workgroup_invocations = d->mesh_props.maxMeshWorkGroupInvocations,
+        .mesh_max_output_vertices = d->mesh_props.maxMeshOutputVertices,
+        .mesh_max_output_primitives = d->mesh_props.maxMeshOutputPrimitives,
+        .ext_deferred_host_ops = f->deferred_host_ops ? 1 : 0,
+        .ext_accel_struct = f->accel_struct ? 1 : 0,
+        .feat_accel_struct = f->accel_struct ? 1 : 0,
+        .feat_accel_indirect_build = f->accel_indirect_build ? 1 : 0,
+        .feat_accel_uab = f->accel_uab ? 1 : 0,
+        .rt_min_scratch_alignment = d->accel_props.minAccelerationStructureScratchOffsetAlignment,
+        .rt_max_geometries = d->accel_props.maxGeometryCount,
+        .rt_max_instances = d->accel_props.maxInstanceCount,
+        .rt_max_primitives = d->accel_props.maxPrimitiveCount,
+        .ext_ray_query = f->ray_query ? 1 : 0,
+        .feat_ray_query = f->ray_query ? 1 : 0,
+        .ext_ray_tracing_position_fetch = f->ray_tracing_position_fetch ? 1 : 0,
+        .feat_ray_tracing_position_fetch = f->ray_tracing_position_fetch ? 1 : 0,
+        .timestamp_query_funcs = (RDNA4R.occOK && hasWriteTs) ? 1 : 0,
+        .timestamp_compute_and_graphics = pp->limits.timestampComputeAndGraphics != VK_FALSE,
+        .timestamp_period_ns = pp->limits.timestampPeriod,
+        .timestamp_valid_bits = d->gfx_timestamp_valid_bits,
+        .sparse_queue = d->gfx_sparse_queue ? 1 : 0,
+        .sparse_bind_func = hasBindSparse ? 1 : 0,
+        .sparse_binding = f->sparse_binding ? 1 : 0,
+        .sparse_residency_buffer = f->sparse_residency_buffer ? 1 : 0,
+        .sparse_residency_image_2d = f->sparse_residency_image_2d ? 1 : 0,
+        .sparse_residency_image_3d = f->sparse_residency_image_3d ? 1 : 0,
+        .sparse_residency_2_samples = f->sparse_residency_2_samples ? 1 : 0,
+        .sparse_residency_4_samples = f->sparse_residency_4_samples ? 1 : 0,
+        .sparse_residency_8_samples = f->sparse_residency_8_samples ? 1 : 0,
+        .sparse_residency_16_samples = f->sparse_residency_16_samples ? 1 : 0,
+        .sparse_residency_aliased = f->sparse_residency_aliased ? 1 : 0,
+        .matrix = &g_matrixCaps,
+    };
+}
 
 GARNET_INTERNAL rdna4dc_caps rdna4_device_caps(void) {
     if (!RDNA4R.ok) return rdna4dc_fallback();
@@ -767,6 +1009,7 @@ GARNET_INTERNAL rdna4dc_caps rdna4_device_caps(void) {
     /* Non-WindowServer apps are capped at 75% of VRAM (matching kernel app_vram_cap_bytes());
      * WindowServer keeps the full VRAM budget. */
     const uint64_t budgetBytes = rdna4_is_ws() ? vramBytes : ((vramBytes * 3ull) / 4ull);
+    const rdna4dc_metal3_probe m3probe = gm_build_metal3_probe();
     rdna4dc_properties p = {
         .name = props->deviceName[0] ? props->deviceName : "AMD Radeon (native Vulkan)",
         .heaps = heaps,
@@ -776,7 +1019,7 @@ GARNET_INTERNAL rdna4dc_caps rdna4_device_caps(void) {
         .logical_buffer_size = budgetBytes,
         .allocation_budget = budgetBytes,
         .budget_valid = budgetBytes > 0ull ? 1 : 0,
-        .addressing64 = RDNA4R.bufferAddress ? 1 : 0,
+        .addressing64 = (RDNA4R.bufferAddress && RDNA4R.shaderInt64) ? 1 : 0,
         .workgroup_size = {
             props->limits.maxComputeWorkGroupSize[0] ? props->limits.maxComputeWorkGroupSize[0] : 1024u,
             props->limits.maxComputeWorkGroupSize[1] ? props->limits.maxComputeWorkGroupSize[1] : 1024u,
@@ -785,6 +1028,7 @@ GARNET_INTERNAL rdna4dc_caps rdna4_device_caps(void) {
         .invocations = props->limits.maxComputeWorkGroupInvocations ? props->limits.maxComputeWorkGroupInvocations : 1024u,
         .shared_memory = props->limits.maxComputeSharedMemorySize ? props->limits.maxComputeSharedMemorySize : 32768u,
         .subgroup_size = RDNA4R.subgroupSize ? RDNA4R.subgroupSize : 32u,
+        .metal3 = &m3probe,
     };
     rdna4dc_caps c = rdna4dc_from_properties(&p);
     /* Ensure 64-bit BDA devices expose full app/WS budget (not clamped to 128 MiB),
@@ -800,14 +1044,9 @@ GARNET_INTERNAL rdna4dc_caps rdna4_device_caps(void) {
 }
 
 GARNET_INTERNAL rdna4dc_metal3_caps rdna4_metal3_caps(void) {
-    rdna4dc_metal3_caps m = rdna4dc_metal3_fallback();
-    if (RDNA4R.ok) {
-        m.timestamp_supported = RDNA4R.timestampValidBits > 0u ? 1 : 0;
-        m.timestamp_compute_and_graphics = RDNA4R.timestampComputeAndGraphics ? 1 : 0;
-        m.timestamp_period_ns = RDNA4R.timestampPeriod;
-        m.timestamp_valid_bits = RDNA4R.timestampValidBits;
-    }
-    return m;
+    if (!RDNA4R.ok) return rdna4dc_metal3_fallback();
+    const rdna4dc_metal3_probe m3probe = gm_build_metal3_probe();
+    return rdna4dc_metal3_from_probe(&m3probe);
 }
 
 static void *gm_open_radv_dylib(void) {
@@ -943,6 +1182,7 @@ static void gm_resolve_device_ext_procs(gm_vk_device_t *d) {
 
 static void gm_sync_radv_facade_from_core(void) {
     gm_vk_device_t *d = &RDNA4R.coreDev;
+    const gm_vk_features_t *f = &d->feats;
     RDNA4R.ok = d->ok ? YES : NO;
     RDNA4R.inst = d->inst;
     RDNA4R.pd = d->pd;
@@ -961,8 +1201,8 @@ static void gm_sync_radv_facade_from_core(void) {
     RDNA4R.asyncComputeOn = d->async_compute_on ? YES : NO;
     RDNA4R.asyncTransferOn = d->async_transfer_on ? YES : NO;
     RDNA4R.sdmaRingFlags = d->async_transfer_on ? GARNET_SDMA_RING_F_KERNEL_ASYNC : 0u;
-    RDNA4R.bufferAddress = d->feats.buffer_device_address ? YES : NO;
-    RDNA4R.pushDescExt = d->feats.push_descriptor ? YES : NO;
+    RDNA4R.bufferAddress = f->buffer_device_address ? YES : NO;
+    RDNA4R.pushDescExt = f->push_descriptor ? YES : NO;
     RDNA4R.maxPushDesc = RDNA4R.pushDescExt ? 32u : 0u;
     if (d->vk.get_pd_properties2 && d->pd != VK_NULL_HANDLE) {
         VkPhysicalDevicePushDescriptorPropertiesKHR pdp = {
@@ -980,48 +1220,177 @@ static void gm_sync_radv_facade_from_core(void) {
         RDNA4R.descriptorLimits = v12p;
         if (pdp.maxPushDescriptors > 0u) RDNA4R.maxPushDesc = pdp.maxPushDescriptors;
     }
-    RDNA4R.maxViewports = d->props.limits.maxViewports ? d->props.limits.maxViewports : 16u;
-    RDNA4R.fillModeNonSolid = YES;
-    RDNA4R.depthClamp = YES;
-    RDNA4R.nullDescriptors = d->feats.null_descriptor ? YES : NO;
-    RDNA4R.unifiedLayouts = d->feats.unified_image_layouts ? YES : NO;
-    RDNA4R.dynamicRendering = d->feats.dynamic_rendering ? YES : NO;
-    RDNA4R.dynamicRenderingLocalRead = d->feats.dynamic_rendering_local_read ? YES : NO;
-    RDNA4R.shaderObject = d->feats.shader_object ? YES : NO;
-    RDNA4R.extendedDynamicState3 = d->feats.extended_dynamic_state3 ? YES : NO;
-    RDNA4R.descriptorBuffer = d->feats.descriptor_buffer ? YES : NO;
-    RDNA4R.pipelineBinary = d->feats.pipeline_binary ? YES : NO;
-    RDNA4R.variablePointers = d->feats.variable_pointers ? YES : NO;
-    RDNA4R.scalarBlockLayout = d->feats.scalar_block_layout ? YES : NO;
-    RDNA4R.maintenance4 = d->feats.maintenance4 ? YES : NO;
-    RDNA4R.synchronization2 = d->feats.synchronization2 ? YES : NO;
-    RDNA4R.vulkanMemoryModel = d->feats.vulkan_memory_model ? YES : NO;
-    RDNA4R.vulkanMemoryModelDeviceScope = d->feats.vulkan_memory_model_device_scope ? YES : NO;
-    RDNA4R.shaderFloat16 = d->feats.shader_float16 ? YES : NO;
-    RDNA4R.shaderInt8 = d->feats.shader_int8 ? YES : NO;
-    VkPhysicalDeviceFeatures ef = { .shaderInt64 = d->feats.shader_int64 ? VK_TRUE : VK_FALSE };
+    RDNA4R.maxPerSetDescriptors = d->max_per_set_descriptors;
+    RDNA4R.maxViewports = d->props.limits.maxViewports
+        ? (d->props.limits.maxViewports < 16u ? d->props.limits.maxViewports : 16u)
+        : 1u;
+    RDNA4R.fillModeNonSolid = f->fill_mode_non_solid ? YES : NO;
+    RDNA4R.depthClamp = f->depth_clamp ? YES : NO;
+    RDNA4R.dualSrcBlend = f->dual_src_blend ? YES : NO;
+    RDNA4R.multiDrawIndirect = f->multi_draw_indirect ? YES : NO;
+    RDNA4R.indirectFirstInstance = f->indirect_first_instance ? YES : NO;
+    RDNA4R.orderedColorAccess = f->ordered_color_access ? YES : NO;
+    RDNA4R.fragInterlock = f->frag_interlock ? YES : NO;
+    RDNA4R.pipelineCreationFeedback = (d->vk_api_version >= VK_API_VERSION_1_3) ? YES : NO;
+    RDNA4R.sampleLocationCounts = d->sample_location_counts;
+    RDNA4R.sampleLocationsExt = (f->sample_locations && rdna4_vkCmdSetSampleLocationsEXT != NULL &&
+                                 RDNA4R.sampleLocationCounts != 0u) ? YES : NO;
+    RDNA4R.nullDescriptors = f->null_descriptor ? YES : NO;
+    RDNA4R.unifiedLayouts = f->unified_image_layouts ? YES : NO;
+    RDNA4R.dynamicRendering = f->dynamic_rendering ? YES : NO;
+    RDNA4R.dynamicRenderingLocalRead = f->dynamic_rendering_local_read ? YES : NO;
+    RDNA4R.shaderObject = f->shader_object ? YES : NO;
+    RDNA4R.extendedDynamicState3 = f->extended_dynamic_state3 ? YES : NO;
+    RDNA4R.descriptorBuffer = f->descriptor_buffer ? YES : NO;
+    RDNA4R.pipelineBinary = f->pipeline_binary ? YES : NO;
+    RDNA4R.variablePointers = f->variable_pointers ? YES : NO;
+    RDNA4R.scalarBlockLayout = f->scalar_block_layout ? YES : NO;
+    RDNA4R.maintenance4 = f->maintenance4 ? YES : NO;
+    RDNA4R.synchronization2 = (f->synchronization2 && RDNA4R.cmdPipelineBarrier2 != NULL) ? YES : NO;
+    RDNA4R.vulkanMemoryModel = f->vulkan_memory_model ? YES : NO;
+    RDNA4R.vulkanMemoryModelDeviceScope = f->vulkan_memory_model_device_scope ? YES : NO;
+    VkPhysicalDeviceFeatures ef = { .shaderInt64 = f->shader_int64 ? VK_TRUE : VK_FALSE };
     RDNA4R.shaderInt64 = (ef.shaderInt64 != VK_FALSE) ? YES : NO;
-    RDNA4R.shaderIntegerDotProduct = d->feats.shader_integer_dot_product ? YES : NO;
-    RDNA4R.storageBuffer16BitAccess = d->feats.storage_buffer_16bit ? YES : NO;
-    RDNA4R.storageBuffer8BitAccess = d->feats.storage_buffer_8bit ? YES : NO;
+    RDNA4R.shaderFloat16 = f->shader_float16 ? YES : NO;
+    RDNA4R.shaderInt16 = f->shader_int16 ? YES : NO;
+    RDNA4R.shaderInt8 = f->shader_int8 ? YES : NO;
+    RDNA4R.shaderIntegerDotProduct = f->shader_integer_dot_product ? YES : NO;
+    RDNA4R.storageBuffer16BitAccess = f->storage_buffer_16bit ? YES : NO;
+    RDNA4R.storageBuffer8BitAccess = f->storage_buffer_8bit ? YES : NO;
+    RDNA4R.storageImageExtFormats = f->storage_image_ext_formats ? YES : NO;
+    RDNA4R.storageImageReadWithoutFormat = f->storage_image_read_without_format ? YES : NO;
+    RDNA4R.storageImageWriteWithoutFormat = f->storage_image_write_without_format ? YES : NO;
+    RDNA4R.zeroInitWorkgroupMemory = f->zero_init_workgroup_memory ? YES : NO;
+    RDNA4R.pipelineRobustness = f->pipeline_robustness ? YES : NO;
+    RDNA4R.robustTexelBuffers = f->robust_buffer_access2 ? YES : NO;
+    RDNA4R.robustBufferAccessUAB = f->robust_buffer_access_uab ? YES : NO;
+    RDNA4R.robustImageAccess2 = f->robust_image_access2 ? YES : NO;
+    RDNA4R.shaderResourceResidency = f->shader_resource_residency ? YES : NO;
+    RDNA4R.shaderSplitBarrier = f->shader_split_barrier ? YES : NO;
+    RDNA4R.fragmentStoresAndAtomics = f->fragment_stores_and_atomics ? YES : NO;
+    RDNA4R.vertexStoresAndAtomics = f->vertex_stores_and_atomics ? YES : NO;
+    RDNA4R.descriptorIndexing = f->descriptor_indexing ? YES : NO;
+    RDNA4R.gpuArgumentTables = f->gpu_argument_tables ? YES : NO;
+    RDNA4R.hostExt = f->external_memory_host ? YES : NO;
+    RDNA4R.drmModExt = (f->image_drm_format_modifier && d->vk.get_pd_image_format_properties2 != NULL) ? YES : NO;
+    RDNA4R.vertexDivisorExt = f->vertex_attribute_divisor ? YES : NO;
+    RDNA4R.vertexZeroDivisor = f->vertex_zero_divisor ? YES : NO;
+    RDNA4R.maxVertexDivisor = RDNA4R.vertexDivisorExt ? d->max_vertex_divisor : 1u;
+    RDNA4R.sampleRateShading = f->sample_rate_shading ? YES : NO;
+    RDNA4R.uniformTexelBuffers = (f->uniform_texel_buffers && d->vk.create_buffer_view && d->vk.destroy_buffer_view) ? YES : NO;
+    RDNA4R.storageTexelBuffers = (f->storage_texel_buffers && d->vk.create_buffer_view && d->vk.destroy_buffer_view) ? YES : NO;
+    RDNA4R.nonUniformSampledImages = f->non_uniform_sampled_images ? YES : NO;
+    RDNA4R.nonUniformStorageImages = f->non_uniform_storage_images ? YES : NO;
+    RDNA4R.nonUniformBuffers = f->non_uniform_buffers ? YES : NO;
+    RDNA4R.samplerAnisotropy = f->sampler_anisotropy ? YES : NO;
+    RDNA4R.samplerMirrorClamp = f->sampler_mirror_clamp ? YES : NO;
+    RDNA4R.tessellation = f->tessellation ? YES : NO;
+    RDNA4R.maxTessPatchSize = d->props.limits.maxTessellationPatchSize;
     RDNA4R.subgroupSize = d->subgroup_size ? d->subgroup_size : 32u;
     RDNA4R.minSubgroupSize = d->min_subgroup_size ? d->min_subgroup_size : 32u;
     RDNA4R.maxSubgroupSize = d->max_subgroup_size ? d->max_subgroup_size : 64u;
-    RDNA4R.subgroupSizeControl = d->feats.subgroup_size_control ? YES : NO;
-    RDNA4R.computeFullSubgroups = d->feats.compute_full_subgroups ? YES : NO;
-    RDNA4R.computeDerivativesLinear = d->feats.compute_derivatives_linear ? YES : NO;
-    RDNA4R.computeDerivativesQuads = d->feats.compute_derivatives_quads ? YES : NO;
-    RDNA4R.meshShader = d->feats.mesh_shader ? YES : NO;
-    RDNA4R.objectShader = d->feats.mesh_shader ? YES : NO;
-    RDNA4R.accelStruct = d->feats.accel_struct ? YES : NO;
-    RDNA4R.tracePipeline = d->feats.ray_tracing_pipeline ? YES : NO;
-    RDNA4R.dgcComputeIesOn = d->feats.dgc_compute_ies ? YES : NO;
-    RDNA4R.calibratedTimestamps = (d->feats.calibrated_timestamps && d->vk.get_device_proc_addr)
+    RDNA4R.subgroupSizeControl = f->subgroup_size_control ? YES : NO;
+    RDNA4R.computeFullSubgroups = f->compute_full_subgroups ? YES : NO;
+    RDNA4R.computeDerivativesLinear = f->compute_derivatives_linear ? YES : NO;
+    RDNA4R.computeDerivativesQuads = f->compute_derivatives_quads ? YES : NO;
+    RDNA4R.multiLevelRayTracing = f->multi_level_ray_tracing ? YES : NO;
+
+    /* Probe cooperative matrix configurations & derive FSR 3.1 / Tensor Matrix Wave32 capabilities. */
+    g_matrixCaps = gm_probe_matrix_caps(d);
+    const VkSubgroupFeatureFlags fsrOps = VK_SUBGROUP_FEATURE_BASIC_BIT |
+        VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT;
+    unsigned fsrWave = gm_fsr3_search_wave(
+        RDNA4R.minSubgroupSize, RDNA4R.maxSubgroupSize, d->max_compute_workgroup_subgroups,
+        (d->required_subgroup_size_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0,
+        RDNA4R.subgroupSizeControl ? 1 : 0, RDNA4R.computeFullSubgroups ? 1 : 0);
+    BOOL fsr3Compute = RDNA4R.computeDerivativesLinear && RDNA4R.storageImageExtFormats &&
+        (RDNA4R.subgroupSize == 32u || RDNA4R.subgroupSize == 64u) &&
+        fsrWave != 0u && ((d->subgroup_supported_ops & fsrOps) == fsrOps);
+    RDNA4R.fsrSearchWave = fsr3Compute ? fsrWave : 0u;
+    BOOL metal4Commands = (RDNA4R.cmdPipelineBarrier2 != NULL && RDNA4R.bufferAddress &&
+                           d->vk.wait_semaphores != NULL && d->vk.create_semaphore != NULL &&
+                           d->vk.destroy_semaphore != NULL);
+    RDNA4R.tensorMatrixWave32 = (!d->is_ws && f->cooperative_matrix && f->shader_int64 &&
+                                 g_matrixCaps.count > 0u && fsrWave == 32u &&
+                                 RDNA4R.subgroupSizeControl && metal4Commands) ? YES : NO;
+
+    /* Ray tracing pipeline properties/limits & Device Generated Commands limits. */
+    RDNA4R.traceProperties = d->rt_pipeline_props;
+    RDNA4R.traceLimits = d->props.limits;
+    RDNA4R.tracePipeline = (f->ray_tracing_pipeline && RDNA4R.bufferAddress &&
+                            RDNA4R.createTracePipeline != NULL && RDNA4R.traceGroupHandles != NULL &&
+                            RDNA4R.cmdTraceRays != NULL &&
+                            RDNA4R.traceProperties.maxRayRecursionDepth > 0u &&
+                            RDNA4R.traceProperties.maxRayDispatchInvocationCount > 0u) ? YES : NO;
+    BOOL dgcFns = (RDNA4R.vkCreateIndirectCommandsLayoutEXT != NULL &&
+                   RDNA4R.vkDestroyIndirectCommandsLayoutEXT != NULL &&
+                   RDNA4R.vkCreateIndirectExecutionSetEXT != NULL &&
+                   RDNA4R.vkDestroyIndirectExecutionSetEXT != NULL &&
+                   RDNA4R.vkUpdateIndirectExecutionSetPipelineEXT != NULL &&
+                   RDNA4R.vkGetGeneratedCommandsMemoryRequirementsEXT != NULL &&
+                   RDNA4R.vkCmdPreprocessGeneratedCommandsEXT != NULL &&
+                   RDNA4R.vkCmdExecuteGeneratedCommandsEXT != NULL);
+    RDNA4R.dgcOn = (f->dgc && dgcFns && d->dgc_props.maxIndirectSequenceCount > 0u) ? YES : NO;
+    if (RDNA4R.dgcOn) {
+        RDNA4R.dgcMaxSequences = d->dgc_props.maxIndirectSequenceCount;
+        RDNA4R.dgcMaxPipelines = d->dgc_props.maxIndirectPipelineCount;
+        RDNA4R.dgcMaxTokens = d->dgc_props.maxIndirectCommandsTokenCount;
+        RDNA4R.dgcMaxStride = d->dgc_props.maxIndirectCommandsIndirectStride;
+        RDNA4R.dgcMaxTokenOffset = d->dgc_props.maxIndirectCommandsTokenOffset;
+        RDNA4R.dgcComputeIesOn = ((d->dgc_props.supportedIndirectCommandsShaderStagesPipelineBinding & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
+                                  d->dgc_props.maxIndirectPipelineCount > 0u) ? YES : NO;
+    } else {
+        RDNA4R.dgcMaxSequences = 0u;
+        RDNA4R.dgcMaxPipelines = 0u;
+        RDNA4R.dgcMaxTokens = 0u;
+        RDNA4R.dgcMaxStride = 0u;
+        RDNA4R.dgcMaxTokenOffset = 0u;
+        RDNA4R.dgcComputeIesOn = NO;
+    }
+
+    RDNA4R.occOK = (d->vk.create_query_pool != NULL && d->vk.destroy_query_pool != NULL &&
+                    d->vk.get_query_pool_results != NULL && d->vk.cmd_reset_query_pool != NULL &&
+                    d->vk.cmd_begin_query != NULL && d->vk.cmd_end_query != NULL &&
+                    d->vk.cmd_copy_query_pool_results != NULL) ? YES : NO;
+
+    /* Create eager one-shot command pool shared by RDNA4R.opool and rdna4_oneshot(). */
+    pthread_mutex_lock(&g_oneshotMu);
+    if (g_oneshotPool == VK_NULL_HANDLE && d->vk.create_command_pool && d->dev != VK_NULL_HANDLE) {
+        VkCommandPoolCreateInfo opc = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+            .queueFamilyIndex = RDNA4R.qfi,
+        };
+        (void)d->vk.create_command_pool(d->dev, &opc, NULL, &g_oneshotPool);
+    }
+    RDNA4R.opool = g_oneshotPool;
+    pthread_mutex_unlock(&g_oneshotMu);
+
+    /* Populate validated Metal 3 flags into RDNA4R from live hardware probe. */
+    const rdna4dc_metal3_probe m3probe = gm_build_metal3_probe();
+    const rdna4dc_metal3_caps m3 = rdna4dc_metal3_from_probe(&m3probe);
+    RDNA4R.barycentric = m3.barycentric ? YES : NO;
+    RDNA4R.atomicFloat = (m3.atomic_float_buffer || m3.atomic_float_shared || m3.atomic_float_image) ? YES : NO;
+    RDNA4R.atomicFloat2 = m3.atomic_float_minmax ? YES : NO;
+    RDNA4R.atomicInt64 = (m3.atomic_int64_buffer || m3.atomic_int64_shared) ? YES : NO;
+    RDNA4R.meshShader = m3.mesh_shader ? YES : NO;
+    RDNA4R.objectShader = m3.object_shader ? YES : NO;
+    RDNA4R.deferredHostOps = m3.deferred_host_ops ? YES : NO;
+    RDNA4R.accelStruct = m3.acceleration_structure ? YES : NO;
+    RDNA4R.rayQuery = m3.ray_query ? YES : NO;
+    RDNA4R.rtPositionFetch = m3.ray_tracing_position_fetch ? YES : NO;
+    RDNA4R.timestampQuery = m3.timestamp_supported ? YES : NO;
+    RDNA4R.timestampComputeAndGraphics = m3.timestamp_compute_and_graphics ? YES : NO;
+    RDNA4R.timestampPeriod = m3.timestamp_period_ns;
+    RDNA4R.timestampValidBits = m3.timestamp_valid_bits;
+    RDNA4R.sparseBinding = m3.sparse_binding ? YES : NO;
+    RDNA4R.sparseResidencyBuffer = m3.sparse_residency_buffer ? YES : NO;
+    RDNA4R.sparseResidencyImage2D = m3.sparse_residency_image_2d ? YES : NO;
+    RDNA4R.sparseResidencyImage3D = m3.sparse_residency_image_3d ? YES : NO;
+
+    RDNA4R.calibratedTimestamps = (f->calibrated_timestamps && d->vk.get_device_proc_addr)
         ? (PFN_vkGetCalibratedTimestampsKHR)d->vk.get_device_proc_addr(d->dev, "vkGetCalibratedTimestampsKHR")
         : NULL;
-    RDNA4R.timestampPeriod = d->props.limits.timestampPeriod;
-    RDNA4R.timestampValidBits = 64u;
-    RDNA4R.timestampComputeAndGraphics = YES;
 
     /* Extract real 8-hex prefix of RADV pipelineCacheUUID for namespaced radv-cache/<uuid8>. */
     char uuidHex[33];

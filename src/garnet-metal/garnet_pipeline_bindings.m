@@ -634,6 +634,29 @@ GARNET_INTERNAL BOOL gm_v4_fill_set0_desc_buf_slice(id dev,
                                         ty, tex->_view, lay, [smp vkSampler])) {
                 return NO;
             }
+        } else if (ty == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+                   ty == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
+            RDNA4Texture *tex = gm_slots_lookup_tex(slots, b->slot_index, dev);
+            uint64_t tva = dummyVa;
+            VkDeviceSize trng = dummyLen;
+            VkFormat tfmt = VK_FORMAT_R32G32B32A32_SFLOAT;
+            if (tex && [tex rdna4IsTexel] && tex->_parentBuf) {
+                uint64_t baseVa = [tex->_parentBuf rdna4InternalGpuAddress];
+                if (baseVa != 0ull && tex->_bufOff < tex->_parentBuf->_len) {
+                    const RDNA4Fmt *fmt = tex->_fmt ?: rdna4_fmt(tex->_pf);
+                    uint64_t bpp = (fmt && fmt->bpp) ? (uint64_t)fmt->bpp : 4ull;
+                    uint64_t maxAvail = (uint64_t)(tex->_parentBuf->_len - tex->_bufOff);
+                    uint64_t want = (uint64_t)(tex->_w ?: 1u) * bpp;
+                    tva = baseVa + (uint64_t)tex->_bufOff;
+                    trng = (VkDeviceSize)(want <= maxAvail ? want : maxAvail);
+                    if (fmt && fmt->vk != VK_FORMAT_UNDEFINED) tfmt = fmt->vk;
+                }
+            }
+            if (tva == 0ull || trng == 0u ||
+                !gm_db_write_buffer_desc(&RDNA4R.descBufMgr, &slice, bindOff,
+                                         ty, tva, trng, tfmt)) {
+                return NO;
+            }
         } else {
             return NO;
         }
