@@ -226,6 +226,14 @@ GARNET_INTERNAL uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *tex) {
                                            atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire));
     if (slot == 0u || slot == UINT32_MAX) return 0ull;
 
+    /* Populate the private bindless descriptor slot BEFORE publishing _v4ResId so
+     * lock-free acquire readers never observe an unpopulated descriptor entry. */
+    if (tex->_view != VK_NULL_HANDLE) {
+        VkImageLayout lay = rdna4_use_layout(tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        BOOL hasStorage = ((tex->_usage & MTLTextureUsageShaderWrite) != 0 && !rdna4_fmt_ds(tex->_pf)) ? YES : NO;
+        rdna4_v4_bindless_write_texture(slot, tex->_view, lay, hasStorage);
+    }
+
     pthread_mutex_lock(&g_texRegMu);
     uint64_t winner = atomic_load_explicit(&tex->_v4ResId, memory_order_relaxed);
     if (winner) {
@@ -239,11 +247,6 @@ GARNET_INTERNAL uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *tex) {
     atomic_store_explicit(&tex->_v4ResId, (uint64_t)slot, memory_order_release);
     pthread_mutex_unlock(&g_texRegMu);
 
-    if (tex->_view != VK_NULL_HANDLE) {
-        VkImageLayout lay = rdna4_use_layout(tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        BOOL hasStorage = ((tex->_usage & MTLTextureUsageShaderWrite) != 0 && !rdna4_fmt_ds(tex->_pf)) ? YES : NO;
-        rdna4_v4_bindless_write_texture(slot, tex->_view, lay, hasStorage);
-    }
     return (uint64_t)slot;
 }
 

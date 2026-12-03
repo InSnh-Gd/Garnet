@@ -120,7 +120,17 @@ static gm_bytes_chunk_t *gm_bytes_chunk_create(gm_bytes_pool_t *pool, uint64_t r
     return c;
 }
 
-static uint32_t gm_bytes_pool_reap_locked(gm_bytes_pool_t *pool, uint64_t completed_serial) {
+static void gm_bytes_destroy_list(gm_bytes_pool_t *pool, gm_bytes_chunk_t *list) {
+    while (list) {
+        gm_bytes_chunk_t *next = list->next;
+        list->next = NULL;
+        gm_bytes_chunk_destroy_now(pool, list, 0ull);
+        list = next;
+    }
+}
+
+static uint32_t gm_bytes_pool_reap_locked(gm_bytes_pool_t *pool, uint64_t completed_serial,
+                                          gm_bytes_chunk_t **trim_list_out) {
     uint32_t reaped = 0u;
     gm_bytes_chunk_t **pp = &pool->retired_list;
     while (*pp) {
@@ -134,6 +144,15 @@ static uint32_t gm_bytes_pool_reap_locked(gm_bytes_pool_t *pool, uint64_t comple
         } else {
             pp = &c->next;
         }
+    }
+    /* Trim excess completed chunks strictly from free_list (never in-flight retired_list). */
+    while (pool->cached_bytes > pool->max_cached_bytes && pool->free_list != NULL) {
+        gm_bytes_chunk_t *victim = pool->free_list;
+        pool->free_list = victim->next;
+        if (pool->cached_bytes >= victim->size) pool->cached_bytes -= victim->size;
+        else pool->cached_bytes = 0ull;
+        victim->next = *trim_list_out;
+        *trim_list_out = victim;
     }
     return reaped;
 }
@@ -182,17 +201,20 @@ void gm_bytes_pool_destroy(gm_bytes_pool_t *pool) {
 
 uint32_t gm_bytes_pool_reap(gm_bytes_pool_t *pool, uint64_t completed_serial) {
     if (!pool || !pool->initialized) return 0u;
+    gm_bytes_chunk_t *trim_list = NULL;
     gm_mutex_lock(&pool->mu);
-    uint32_t reaped = gm_bytes_pool_reap_locked(pool, completed_serial);
+    uint32_t reaped = gm_bytes_pool_reap_locked(pool, completed_serial, &trim_list);
     gm_mutex_unlock(&pool->mu);
+    gm_bytes_destroy_list(pool, trim_list);
     return reaped;
 }
 
 static gm_bytes_chunk_t *gm_bytes_pool_acquire(gm_bytes_pool_t *pool, uint64_t min_bytes,
                                                uint64_t completed_serial) {
     if (!pool || !pool->initialized) return NULL;
+    gm_bytes_chunk_t *trim_list = NULL;
     gm_mutex_lock(&pool->mu);
-    (void)gm_bytes_pool_reap_locked(pool, completed_serial);
+    (void)gm_bytes_pool_reap_locked(pool, completed_serial, &trim_list);
 
     gm_bytes_chunk_t **pp = &pool->free_list;
     gm_bytes_chunk_t *best = NULL;
@@ -215,10 +237,12 @@ static gm_bytes_chunk_t *gm_bytes_pool_acquire(gm_bytes_pool_t *pool, uint64_t m
         else pool->cached_bytes = 0ull;
         atomic_fetch_add_explicit(&pool->chunks_recycled, 1ull, memory_order_relaxed);
         gm_mutex_unlock(&pool->mu);
+        gm_bytes_destroy_list(pool, trim_list);
         return best;
     }
     uint32_t cid = pool->next_chunk_id++;
     gm_mutex_unlock(&pool->mu);
+    gm_bytes_destroy_list(pool, trim_list);
 
     gm_bytes_chunk_t *fresh = gm_bytes_chunk_create(pool, min_bytes);
     if (fresh) fresh->chunk_id = cid;
@@ -238,10 +262,11 @@ static void gm_bytes_pool_return_chunk(gm_bytes_pool_t *pool, gm_bytes_chunk_t *
         gm_bytes_chunk_destroy_now(pool, c, retire_serial);
         return;
     }
-    /* Trim excess chunks once cached pool reaches max_cached_bytes. */
-    if (pool->cached_bytes + c->size > pool->max_cached_bytes) {
+    /* Never call vkDestroyBuffer synchronously on an in-flight GPU chunk (retire_serial != 0).
+     * Excess chunks are queued on retired_list and trimmed from free_list once GPU completes. */
+    if (retire_serial == 0ull && pool->cached_bytes + c->size > pool->max_cached_bytes) {
         gm_mutex_unlock(&pool->mu);
-        gm_bytes_chunk_destroy_now(pool, c, retire_serial);
+        gm_bytes_chunk_destroy_now(pool, c, 0ull);
         return;
     }
     c->retire_serial = retire_serial;

@@ -175,9 +175,62 @@ static void test_oom_fallback_no_leaks(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_over_cap_retire_defers_vk_destroy_until_reap(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t mpool;
+    gm_memory_pool_init(&mpool, &dev, 8ull << 20);
+
+    /* Tight 64 KiB pool cap: multi-chunk CB exceeds cap when retired. */
+    gm_bytes_pool_t bpool;
+    assert(gm_bytes_pool_init(&bpool, &dev, &mpool, 64ull * 1024ull, 64ull * 1024ull) == 0);
+
+    gm_bytes_ring_t ring;
+    gm_bytes_ring_init(&ring, &bpool);
+    uint8_t payload[4096];
+    memset(payload, 0xCC, sizeof(payload));
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        gm_bytes_slice_t sl;
+        assert(gm_bytes_ring_alloc(&ring, payload, sizeof(payload), 0ull, &sl));
+    }
+    assert(ring.chunk_count >= 3u);
+    uint32_t bufs_before_retire = mock_vk_live_count(&mv, 1u);
+    assert(bufs_before_retire >= 3u);
+
+    /* Retire at GPU serial 50 (in-flight): MUST NOT destroy any VkBuffer synchronously! */
+    gm_bytes_ring_retire(&ring, 50ull);
+    assert(atomic_load(&bpool.chunks_destroyed) == 0ull);
+    assert(mock_vk_live_count(&mv, 1u) == bufs_before_retire);
+
+    /* Reap at serial 49 (still in-flight): still 0 destroyed. */
+    assert(gm_bytes_pool_reap(&bpool, 49ull) == 0u);
+    assert(atomic_load(&bpool.chunks_destroyed) == 0ull);
+    assert(mock_vk_live_count(&mv, 1u) == bufs_before_retire);
+
+    /* Reap at serial 50 (GPU completed): excess chunks trimmed and VkBuffers destroyed now. */
+    assert(gm_bytes_pool_reap(&bpool, 50ull) >= 3u);
+    assert(atomic_load(&bpool.chunks_destroyed) >= 2ull);
+    assert(bpool.cached_bytes <= bpool.max_cached_bytes);
+    assert(mock_vk_live_count(&mv, 1u) < bufs_before_retire);
+
+    gm_bytes_pool_destroy(&bpool);
+    gm_memory_pool_destroy(&mpool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_alignment_growth_and_serial_reuse();
     test_oom_fallback_no_leaks();
+    test_over_cap_retire_defers_vk_destroy_until_reap();
     printf("PASS test-core-bytes-ring\n");
     return 0;
 }
