@@ -186,7 +186,8 @@ struct GttLimits {
 };
 
 constexpr GttLimits gtt_limits(uint64_t physMemBytes, bool ws) {
-    if (ws || physMemBytes == 0ull) return GttLimits{ kGttCapLegacy, kGttMaxBoLegacy };
+    (void)ws;
+    if (physMemBytes == 0ull) return GttLimits{ kGttCapLegacy, kGttMaxBoLegacy };
     const uint64_t eff = physMemBytes > kGttHostReserve ? (physMemBytes - kGttHostReserve) : 0ull;
     uint64_t cap = (eff / 4ull) & ~(kHuge2mBytes - 1ull);
     if (cap < kGttCapLegacy) cap = eff >= kGttCapLegacy ? kGttCapLegacy : (eff & ~(kHuge2mBytes - 1ull));

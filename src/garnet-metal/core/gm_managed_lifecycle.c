@@ -244,20 +244,23 @@ void gm_managed_buf_destroy(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf, uint64
     gm_mutex_unlock(&mgr->mu);
 
     if (buf->managed_dual && buf->vram_buf != VK_NULL_HANDLE) {
-        gm_memory_pool_account_logical(mgr->pool, -(int64_t)buf->vram_mem.size);
-        gm_memory_pool_defer_buffer(mgr->pool, buf->vram_buf, buf->vram_mem.mem,
-                                    buf->vram_mem.size, buf->vram_mem.mem_type,
-                                    buf->vram_mem.is_device_local, retire_serial);
+        if (buf->vram_mem.pooled) {
+            gm_memory_pool_defer_buffer(mgr->pool, buf->vram_buf, VK_NULL_HANDLE, 0ull, 0u, false, retire_serial);
+            gm_memory_pool_free(mgr->pool, &buf->vram_mem, retire_serial);
+        } else {
+            gm_memory_pool_account_logical(mgr->pool, -(int64_t)buf->vram_mem.size);
+            gm_memory_pool_defer_buffer(mgr->pool, buf->vram_buf, buf->vram_mem.mem,
+                                        buf->vram_mem.size, buf->vram_mem.mem_type,
+                                        buf->vram_mem.is_device_local, retire_serial);
+        }
         buf->vram_buf = VK_NULL_HANDLE;
         memset(&buf->vram_mem, 0, sizeof(buf->vram_mem));
     }
     if (buf->shadow_buf != VK_NULL_HANDLE) {
-        if (buf->shadow_mem.mapped && mgr->vkd && mgr->vkd->vk.unmap_memory)
-            mgr->vkd->vk.unmap_memory(mgr->vkd->dev, buf->shadow_mem.mem);
-        gm_memory_pool_account_logical(mgr->pool, -(int64_t)buf->shadow_mem.size);
-        gm_memory_pool_defer_buffer(mgr->pool, buf->shadow_buf, buf->shadow_mem.mem,
-                                    buf->shadow_mem.size, buf->shadow_mem.mem_type,
-                                    buf->shadow_mem.is_device_local, retire_serial);
+        /* Route GTT shadow memory through gm_memory_pool_free so 256 KiB Managed buffers recycle
+         * without kernel GTT BO churn and pooled slab memory is never prematurely unmapped/freed. */
+        gm_memory_pool_defer_buffer(mgr->pool, buf->shadow_buf, VK_NULL_HANDLE, 0ull, 0u, false, retire_serial);
+        gm_memory_pool_free(mgr->pool, &buf->shadow_mem, retire_serial);
         buf->shadow_buf = VK_NULL_HANDLE;
         memset(&buf->shadow_mem, 0, sizeof(buf->shadow_mem));
     }
@@ -493,10 +496,15 @@ VkResult gm_managed_demote_to_gtt(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
     }
     gm_mutex_unlock(&mgr->mu);
 
-    gm_memory_pool_account_logical(mgr->pool, -(int64_t)old_vram_mem.size);
-    gm_memory_pool_defer_buffer(mgr->pool, old_vram_buf, old_vram_mem.mem,
-                                old_vram_mem.size, old_vram_mem.mem_type,
-                                old_vram_mem.is_device_local, retire_serial);
+    if (old_vram_mem.pooled) {
+        gm_memory_pool_defer_buffer(mgr->pool, old_vram_buf, VK_NULL_HANDLE, 0ull, 0u, false, retire_serial);
+        gm_memory_pool_free(mgr->pool, &old_vram_mem, retire_serial);
+    } else {
+        gm_memory_pool_account_logical(mgr->pool, -(int64_t)old_vram_mem.size);
+        gm_memory_pool_defer_buffer(mgr->pool, old_vram_buf, old_vram_mem.mem,
+                                    old_vram_mem.size, old_vram_mem.mem_type,
+                                    old_vram_mem.is_device_local, retire_serial);
+    }
     if (was_dirty) mgr->demotions_dirty_sync++;
     else mgr->demotions_clean++;
     return VK_SUCCESS;

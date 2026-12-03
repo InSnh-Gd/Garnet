@@ -355,14 +355,15 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
 
     if (p.kind == kPlaceGtt) {
         const GttLimits lim = gtt_limits(host_physmem_bytes(), isWs);
-        if (p.size > lim.maxBo) {
+        const uint64_t sysCap = host_cap_now();
+        if (p.size > lim.maxBo || would_exceed(s->gttBytes, p.size, lim.cap)) {
             IOLockUnlock(s->lock);
             return kIOReturnNoMemory;
         }
-        // Reserve sysmem quota before dropping lock to allocate pages.
+        // Reserve global sysmem quota before dropping lock to allocate pages.
         {
             ScopedLock vp(gVramPoolLock);
-            if (would_exceed(gSysHeldBytes + gSysPendingBytes, p.size, lim.cap)) {
+            if (would_exceed(gSysHeldBytes + gSysPendingBytes, p.size, sysCap)) {
                 IOLockUnlock(s->lock);
                 return kIOReturnNoMemory;
             }
