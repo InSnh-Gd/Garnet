@@ -133,6 +133,7 @@ struct Bo {
     uint8_t                 visCounted  { 0u };
     uint8_t                 budgeted    { 0u };
     uint8_t                 userMapped  { 0u };
+    uint16_t                umqPinCount { 0u };
 };
 
 struct DetachedSysMem {
@@ -214,6 +215,7 @@ struct Session {
     uint64_t  lastSdmaSeq { 0ull };
     uint32_t  sdmaDirectSlotMask { 0u };
     uint32_t  sdmaDirectVmid     { 0u };
+    GarnetUmqVaPinSet umqPins {};
     uint64_t  lastVcnSeq  { 0ull };
     uint64_t  emittedVcn  { 0ull };
     uint64_t  vcnFaultSeq { 0ull };

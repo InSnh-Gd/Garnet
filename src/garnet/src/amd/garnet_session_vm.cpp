@@ -919,7 +919,18 @@ void n1c_close(const N1cRef &ref, const char *how) {
         if (!gSdmaUserRings.releaseSession(*gCtx->dev, gCtx->gmc, sessTok)) {
             mustLeak = true;
         }
-        gMesUmq.releaseSession(*gCtx->dev, gCtx->gmc, gCtx->mes, sessTok, mustLeak);
+        if (!gMesUmq.releaseSession(*gCtx->dev, gCtx->gmc, gCtx->mes, sessTok, mustLeak)) {
+            mustLeak = true;
+        }
+    }
+    if (s->umqPins.active) {
+        for (uint32_t i = 0u; i < s->umqPins.count && i < GARNET_UMQ_MAX_PINNED_BOS; ++i) {
+            const uint32_t h = s->umqPins.bo_handles[i];
+            if (h > 0u && h < RDNA4N_MAX_BOS && s->boUsed && s->boUsed[h] && s->bo[h].umqPinCount > 0u) {
+                s->bo[h].umqPinCount--;
+            }
+        }
+        s->umqPins = GarnetUmqVaPinSet{};
     }
     if (s->sdmaDirectSlotMask != 0u) {
         if (!wasWs && s->sdmaDirectVmid != 0u) {
@@ -1619,6 +1630,10 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
         session_invalidate_exec_hints(s);
         needFlush = true;
     } else if (in->operation == RDNA4N_VA_OP_UNMAP) {
+        if (garnet_umq_pins_overlap_range(&s->umqPins, q.stripped, in->map_size)) {
+            IOLockUnlock(s->lock);
+            return kIOReturnBusy;
+        }
         const uint32_t targetHandle = prt ? 0u : in->handle;
         const int slot = va_idx_find_exact(s->maps, s->vaOrder, s->vaCount, targetHandle, q.stripped, in->map_size);
         if (slot < 0) {
@@ -1652,6 +1667,10 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
         session_invalidate_exec_hints(s);
         needFlush = true;
     } else if (in->operation == RDNA4N_VA_OP_CLEAR) {
+        if (garnet_umq_pins_overlap_range(&s->umqPins, q.stripped, in->map_size)) {
+            IOLockUnlock(s->lock);
+            return kIOReturnBusy;
+        }
         const VaRangePlan plan = va_idx_range_plan(s->maps, kMaxMaps, s->vaOrder, s->vaCount, q.stripped, in->map_size);
         if (!va_clear_fits(plan)) {
             IOLockUnlock(s->lock);
@@ -1680,6 +1699,13 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
             needFlush = true;
         }
     } else if (in->operation == RDNA4N_VA_OP_REPLACE) {
+        if (garnet_umq_pins_overlap_range(&s->umqPins, q.stripped, in->map_size)) {
+            IOLockUnlock(s->lock);
+            if (pinnedNewShadowHandle != 0u && gCtx) {
+                gIosurfaceShadow.unpinBoForVm(gCtx->gmc, pinnedNewShadowHandle, 1u);
+            }
+            return kIOReturnBusy;
+        }
         const VaRangePlan plan = va_idx_range_plan(s->maps, kMaxMaps, s->vaOrder, s->vaCount, q.stripped, in->map_size);
         if (!va_replace_fits(plan)) {
             IOLockUnlock(s->lock);
@@ -2126,7 +2152,9 @@ void n1c_timeline_s3_quiesce() {
 }
 
 void n1c_timeline_s3_resume() {
-    gMesUmq.s3Resume();
+    if (gCtx && gCtx->dev) {
+        gMesUmq.s3Resume(*gCtx->dev, gCtx->gmc, gCtx->mes);
+    }
     gTimelineMgr.s3Resume();
 }
 
@@ -2615,24 +2643,106 @@ IOReturn n1c_submit_timeline(const N1cRef &ref, const void *inBuf, uint32_t inBy
     return gTimelineMgr.submitTimeline(tok, inBuf, inBytes, out);
 }
 
+namespace {
+
+bool umq_validate_and_collect_pin_locked(Session *s, uint64_t rawVa, uint64_t bytes,
+                                         uint32_t reqFlags, GarnetUmqVaPinSet &pins) {
+    if (!s || !s->maps || !s->vaOrder || rawVa == 0ull || bytes == 0ull) return false;
+    const uint64_t stripped = va_strip(rawVa);
+    const int idx = va_idx_find_covering(s->maps, s->vaOrder, s->vaCount, stripped);
+    if (idx < 0) return false;
+    const VaEnt &e = s->maps[idx];
+    if (stripped < e.start || bytes > e.size || (stripped - e.start) > e.size - bytes) return false;
+    // Require a real session-owned BO (reject PRT handle 0 and cross-session shadow handles).
+    if (e.handle == 0u || e.handle >= RDNA4N_MAX_BOS || !s->boUsed[e.handle]) return false;
+    if ((e.flags & reqFlags) != reqFlags) return false;
+    if (pins.count >= GARNET_UMQ_MAX_PINNED_BOS) return false;
+    pins.bo_handles[pins.count] = e.handle;
+    pins.va_starts[pins.count]  = stripped;
+    pins.va_sizes[pins.count]   = bytes;
+    pins.count++;
+    return true;
+}
+
+void umq_unpin_session_locked(Session *s) {
+    if (!s || !s->umqPins.active) return;
+    for (uint32_t i = 0u; i < s->umqPins.count && i < GARNET_UMQ_MAX_PINNED_BOS; ++i) {
+        const uint32_t h = s->umqPins.bo_handles[i];
+        if (h > 0u && h < RDNA4N_MAX_BOS && s->boUsed && s->boUsed[h] && s->bo[h].umqPinCount > 0u) {
+            s->bo[h].umqPinCount--;
+        }
+    }
+    s->umqPins = GarnetUmqVaPinSet{};
+}
+
+} // namespace
+
 IOReturn n1c_umq_create(const N1cRef &ref, const rdna4n_umq_create_in *in,
                         rdna4n_umq_create_out *out) {
     if (!in || !out) return kIOReturnBadArgument;
+    if (garnet_umq_validate_create(in) != GARNET_UMQ_OK) {
+        return (in->abi != GARNET_NATIVE_ABI_VERSION) ? kIOReturnUnsupported : kIOReturnBadArgument;
+    }
     ScopedPmAccess pm;
     if (!pm.entered) return pm.status;
 
     Session *s = session_acquire(ref);
     if (!s) return kIOReturnNotOpen;
     const IOReturn gateRc = gpu_gate(s);
+    if (gateRc != kIOReturnSuccess) {
+        IOLockUnlock(s->lock);
+        return gateRc;
+    }
+    if (s->umqPins.active) {
+        IOLockUnlock(s->lock);
+        return kIOReturnBusy;
+    }
+
+    // Validate ownership & permissions of ring, rptr, wptr, and EOP/CSA GPU VAs in this session's VM,
+    // then pin the backing BOs against BO_FREE / VA_UNMAP before handing VAs to MES 12.1.
+    GarnetUmqVaPinSet pins {};
+    const uint32_t rwFlags = RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE;
+    bool vaOk = umq_validate_and_collect_pin_locked(s, in->ring_gpu_va, in->ring_size_bytes,
+                                                    RDNA4N_VM_PAGE_READABLE, pins) &&
+                umq_validate_and_collect_pin_locked(s, in->rptr_gpu_va, 8ull, rwFlags, pins) &&
+                umq_validate_and_collect_pin_locked(s, in->wptr_gpu_va, 8ull, rwFlags, pins);
+    if (vaOk && (in->queue_type == RDNA4N_UMQ_TYPE_COMPUTE || in->eop_gpu_va != 0ull)) {
+        vaOk = umq_validate_and_collect_pin_locked(s, in->eop_gpu_va, GARNET_UMQ_PAGE_BYTES, rwFlags, pins);
+    }
+    if (!vaOk) {
+        IOLockUnlock(s->lock);
+        return kIOReturnNotPermitted;
+    }
+
+    pins.active = true;
+    for (uint32_t i = 0u; i < pins.count; ++i) {
+        s->bo[pins.bo_handles[i]].umqPinCount++;
+    }
+    s->umqPins = pins;
+
     const uint64_t tok    = make_session_token(ref);
     const uint64_t rootPa = s->rootPa;
     const uint32_t pid    = (s->ownerPid > 0) ? static_cast<uint32_t>(s->ownerPid) : ref.id;
     IOLockUnlock(s->lock);
 
-    if (gateRc != kIOReturnSuccess) return gateRc;
-    if (!gCtx || !gCtx->dev) return kIOReturnNotReady;
-    return gMesUmq.createQueue(*gCtx->dev, gCtx->gmc, gCtx->mes,
-                               ref.slot, tok, pid, rootPa, *in, out);
+    if (!gCtx || !gCtx->dev) {
+        if (Session *sr = session_acquire(ref)) {
+            umq_unpin_session_locked(sr);
+            IOLockUnlock(sr->lock);
+        }
+        return kIOReturnNotReady;
+    }
+    const IOReturn rc = gMesUmq.createQueue(*gCtx->dev, gCtx->gmc, gCtx->mes,
+                                            ref.slot, tok, pid, rootPa, *in, out);
+    if (Session *sr = session_acquire(ref)) {
+        if (rc == kIOReturnSuccess) {
+            sr->umqPins.queue_id = out->queue_id;
+        } else {
+            umq_unpin_session_locked(sr);
+        }
+        IOLockUnlock(sr->lock);
+    }
+    return rc;
 }
 
 IOReturn n1c_umq_destroy(const N1cRef &ref, uint32_t queueId) {
@@ -2645,7 +2755,16 @@ IOReturn n1c_umq_destroy(const N1cRef &ref, uint32_t queueId) {
     IOLockUnlock(s->lock);
 
     if (!gCtx || !gCtx->dev) return kIOReturnNotReady;
-    return gMesUmq.destroyQueue(*gCtx->dev, gCtx->gmc, gCtx->mes, tok, queueId);
+    const IOReturn rc = gMesUmq.destroyQueue(*gCtx->dev, gCtx->gmc, gCtx->mes, tok, queueId);
+    if (rc == kIOReturnSuccess || rc == kIOReturnNotFound) {
+        if (Session *sr = session_acquire(ref)) {
+            if (sr->umqPins.active && sr->umqPins.queue_id == queueId) {
+                umq_unpin_session_locked(sr);
+            }
+            IOLockUnlock(sr->lock);
+        }
+    }
+    return rc;
 }
 
 } // namespace amdgpu

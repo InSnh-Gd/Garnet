@@ -443,6 +443,30 @@ void poll_user(BringupContext &ctx, uint64_t now) {
                 }
             }
             anyProgress = true;
+        } else {
+            // Reset failed: still drain/fault every job on this dead instance and quarantine
+            // its VMID so the 2 ms poll timer never spins forever re-entering stop_instance().
+            instance.ringEnabled = false;
+            instance.idle.cancel();
+            const uint32_t drainedN = garnet_vcn_queue_drain_instance_on_reset(
+                &video.userJobs, instIdx, offending.owner,
+                video.scratchBatch, GARNET_VCN_QUEUE_MAX_INFLIGHT);
+            for (uint32_t i = 0u; i < drainedN; ++i) {
+                const auto &d = video.scratchBatch[i];
+                if (d.fault_ptr) {
+                    const uint64_t prev = __atomic_load_n(d.fault_ptr, __ATOMIC_ACQUIRE);
+                    if (prev == 0ull || d.user_seq < prev) {
+                        __atomic_store_n(d.fault_ptr, d.user_seq, __ATOMIC_RELEASE);
+                    }
+                }
+                if (d.owner && d.vmid) {
+                    (void)video.vmids.quarantine(d.owner, d.vmid);
+                }
+            }
+            if (offending.owner && offending.vmid) {
+                (void)video.vmids.quarantine(offending.owner, offending.vmid);
+            }
+            anyProgress = true;
         }
         AMDGPU_LOG("vcn", "instance %u timeout reset: %#x", instIdx, reset);
         n1c_irq_notify();
@@ -731,8 +755,12 @@ uint32_t submit_mask(const BringupContext &ctx) {
 
 kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey, uint64_t root, uint64_t tlbSeq,
                           const UserIb &ib, BatchUsage usage, uint32_t &instanceMask, uint64_t &sequence, uint64_t &fault,
-                          uint32_t sessSlot, uint32_t sessId) {
+                          uint32_t sessSlot, uint32_t sessId,
+                          const volatile uint32_t *hostIbWords) {
     if (!garnet_vcn_validate_user_ib(ib.va, ib.dwords)) return kIOReturnBadArgument;
+    if (hostIbWords != nullptr && !garnet_vcn_validate_rb_cmd_buf(hostIbWords, ib.dwords)) {
+        return kIOReturnBadArgument;
+    }
     auto &video = ctx.vcn;
     if (!submit_mask(ctx)) return kIOReturnNotReady;
     IOLockLock(video.lock);

@@ -634,29 +634,35 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
             args->asyncReferenceCount < kIOAsyncCalloutCount) {
             return kIOReturnBadArgument;
         }
-        // Retain args->asyncWakePort via IOUserClient::setAsyncReference64 so the stored
-        // async reference owns an independent send right past MIG return; balance every
-        // non-armed exit path with exactly one IOUserClient::releaseAsyncReference64().
-        OSAsyncReference64 retainedRef {};
-        const mach_vm_address_t cbAddr =
-            static_cast<mach_vm_address_t>(args->asyncReference[kIOAsyncCalloutFuncIndex]);
-        const io_user_reference_t refcon = args->asyncReference[kIOAsyncCalloutRefconIndex];
-        IOUserClient::setAsyncReference64(retainedRef, args->asyncWakePort, cbAddr, refcon);
+        // In XNU is_io_connect_async_method(), MIG already holds +1 send right on
+        // args->asyncWakePort and populated args->asyncReference[0] with
+        // (wakePort | kIOUCAsync64Flag). Ownership transfers to this driver ONLY
+        // when externalMethod() returns kIOReturnSuccess; on any error return, MIG
+        // releases asyncWakePort itself (so NEVER call releaseAsyncReference64() on error!).
+        OSAsyncReference64 rawRef {};
         uint64_t asyncRef[8] {};
-        for (uint32_t i = 0u; i < kOSAsyncRef64Count; ++i) {
-            asyncRef[i] = static_cast<uint64_t>(retainedRef[i]);
+        const uint32_t copyN = (args->asyncReferenceCount < kOSAsyncRef64Count)
+                                   ? args->asyncReferenceCount
+                                   : kOSAsyncRef64Count;
+        for (uint32_t i = 0u; i < copyN; ++i) {
+            rawRef[i]   = args->asyncReference[i];
+            asyncRef[i] = static_cast<uint64_t>(args->asyncReference[i]);
         }
+        const uint64_t cbAddr  = asyncRef[kIOAsyncCalloutFuncIndex];
+        const uint64_t refcon  = asyncRef[kIOAsyncCalloutRefconIndex];
         const uint64_t portKey = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(args->asyncWakePort));
         bool alreadySignaled = false;
         const IOReturn rc = amdgpu::n1c_timeline_wait_async(
             fRef, static_cast<uint32_t>(args->scalarInput[0]),
             args->scalarInput[1], args->scalarInput[2],
-            portKey, static_cast<uint64_t>(cbAddr), static_cast<uint64_t>(refcon),
+            portKey, cbAddr, refcon,
             asyncRef, &alreadySignaled);
-        if (rc != kIOReturnSuccess || alreadySignaled) {
-            (void)IOUserClient::releaseAsyncReference64(retainedRef);
-        }
         if (rc == kIOReturnSuccess) {
+            if (alreadySignaled) {
+                // Returning kIOReturnSuccess transfers MIG's +1 send right to us,
+                // and no waiter slot was armed, so release our ownership right once.
+                (void)IOUserClient::releaseAsyncReference64(rawRef);
+            }
             args->scalarOutput[0] = alreadySignaled ? 1ull : 0ull;
         }
         return rc;

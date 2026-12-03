@@ -135,7 +135,7 @@ kern_return_t TimelineSyncobjManager::init(DeviceContext &dev, GMCContext &gmc,
     totalSwPromoted_      = 0ull;
     totalSwExpired_       = 0ull;
     totalSwCancelled_     = 0ull;
-    inited_               = true;
+    __atomic_store_n(&inited_, true, __ATOMIC_RELEASE);
     IOLockUnlock(lock_);
 
     TL_LOG("ready: wb_gpu=%#llx slots=%u", static_cast<unsigned long long>(wbBus_),
@@ -150,7 +150,7 @@ void TimelineSyncobjManager::shutdown(DeviceContext &dev, GMCContext &gmc) {
 
     if (lock_) {
         IOLockLock(lock_);
-        inited_ = false;
+        __atomic_store_n(&inited_, false, __ATOMIC_RELEASE);
         IOLockUnlock(lock_);
     }
 #ifdef KERNEL
@@ -1073,7 +1073,7 @@ void TimelineSyncobjManager::progressCallTrampoline(thread_call_param_t p0, thre
 #endif
 
 void TimelineSyncobjManager::notifyProgressAsync() {
-    if (!inited_) return;
+    if (!__atomic_load_n(&inited_, __ATOMIC_ACQUIRE)) return;
     __atomic_store_n(&progressPending_, 1u, __ATOMIC_RELEASE);
 #ifdef KERNEL
     if (progressCall_) {
@@ -1083,7 +1083,7 @@ void TimelineSyncobjManager::notifyProgressAsync() {
 }
 
 void TimelineSyncobjManager::onProgress() {
-    if (!inited_ || !lock_) return;
+    if (!__atomic_load_n(&inited_, __ATOMIC_ACQUIRE) || !lock_) return;
     do {
         __atomic_store_n(&progressPending_, 0u, __ATOMIC_RELEASE);
         IOLockLock(lock_);
@@ -1096,7 +1096,8 @@ void TimelineSyncobjManager::onProgress() {
 
         deliverReadyWaiters();
         pumpDeferredJobs();
-    } while (inited_ && __atomic_load_n(&progressPending_, __ATOMIC_ACQUIRE) != 0u);
+    } while (__atomic_load_n(&inited_, __ATOMIC_ACQUIRE) &&
+             __atomic_load_n(&progressPending_, __ATOMIC_ACQUIRE) != 0u);
 }
 
 void TimelineSyncobjManager::drainSession(uint64_t sessionToken) {

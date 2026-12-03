@@ -43,7 +43,7 @@ static inline bool garnet_vcn_validate_user_ib(uint64_t ib_va, uint32_t ib_dword
  * IB word buffer: every framed packet header (dword 0 = byte size, dword 1 = type)
  * must be >= 8 bytes, 4-byte aligned, non-wrapping, and fit within `word_count * 4`.
  */
-static inline bool garnet_vcn_validate_rb_cmd_buf(const uint32_t *words, uint32_t word_count) {
+static inline bool garnet_vcn_validate_rb_cmd_buf(const volatile uint32_t *words, uint32_t word_count) {
     if (!words || word_count < GARNET_VCN_MIN_IB_DWORDS || word_count > GARNET_VCN_MAX_IB_DWORDS) {
         return false;
     }

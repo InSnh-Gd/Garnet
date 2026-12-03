@@ -89,14 +89,16 @@ public:
                                             uint64_t *outBytes) const;
 
     // Called from n1c_close(): unmaps any active UMQ via MES_REMOVE_QUEUE and frees backing.
-    void releaseSession(const DeviceContext &dev,
+    // Returns true if all active queues were cleanly unmapped from MES/CP; false if MES_REMOVE_QUEUE
+    // failed (caller MUST set mustLeak = true and retain session page tables / BOs!).
+    bool releaseSession(const DeviceContext &dev,
                         GMCContext &gmc,
                         MESContext &mes,
                         uint64_t sessionToken,
                         bool forceLeak = false);
 
     void s3Quiesce(const DeviceContext &dev, MESContext &mes);
-    void s3Resume();
+    void s3Resume(const DeviceContext &dev, GMCContext &gmc, MESContext &mes);
     void quarantineOnHang();
 
     const GarnetUmqTable &tableState() const { return table_; }
@@ -109,6 +111,8 @@ private:
     kern_return_t callRemoveQueue(const DeviceContext &dev, MESContext &mes,
                                   uint32_t queueType, uint32_t doorbellOffset);
     bool allocBacking(const DeviceContext &dev, GMCContext &gmc, UmqSlotBacking &b);
+    void populateMqdVramLocked(const DeviceContext &dev, const GMCContext &gmc,
+                               const GarnetUmqEntry &entry, const UmqSlotBacking &b);
     void freeBacking(GMCContext &gmc, UmqSlotBacking &b, bool retain);
 
     IOLock          *lock_ { nullptr };
@@ -118,6 +122,8 @@ private:
     MesUmqVramHooks  vramHooks_ {};
     GarnetUmqTable   table_ {};
     UmqSlotBacking   backing_[GARNET_UMQ_MAX_SLOTS] {};
+    MESAddQueueInput savedMesIn_[GARNET_UMQ_MAX_SLOTS] {};
+    uint32_t         mqdScratch_[1024] {};
 };
 
 } // namespace mes_umq

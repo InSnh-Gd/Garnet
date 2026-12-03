@@ -814,6 +814,8 @@ struct FakeUmqRemoveCall {
 struct FakeUmqHw {
     uint32_t addCalls    { 0u };
     uint32_t removeCalls { 0u };
+    kern_return_t nextAddRc    { kIOReturnSuccess };
+    kern_return_t nextRemoveRc { kIOReturnSuccess };
     std::vector<MESAddQueueInput>  adds;
     std::vector<FakeUmqRemoveCall> removes;
 
@@ -821,7 +823,7 @@ struct FakeUmqHw {
         auto *self = static_cast<FakeUmqHw *>(ctx);
         self->addCalls++;
         self->adds.push_back(in);
-        return kIOReturnSuccess;
+        return self->nextAddRc;
     }
     static kern_return_t removeQueue(void *ctx, uint32_t queueType, uint32_t pipeId,
                                      uint32_t queueId, uint32_t doorbellOffset,
@@ -829,7 +831,7 @@ struct FakeUmqHw {
         auto *self = static_cast<FakeUmqHw *>(ctx);
         self->removeCalls++;
         self->removes.push_back(FakeUmqRemoveCall{ queueType, pipeId, queueId, doorbellOffset, flags });
-        return kIOReturnSuccess;
+        return self->nextRemoveRc;
     }
 };
 
@@ -909,13 +911,41 @@ static void test_mes_umq_exclusive_doorbell_pages() {
           hw.adds[0].queue_type == kMESQueueType_GFX &&
           hw.adds[0].doorbell_offset == 0x400u &&
           hw.adds[0].page_table_base_addr == 0x111100000ull &&
-          hw.adds[0].flags == 0u,
-          "MES_ADD_QUEUE invoked with exact Page 1 doorbell offset, root PA, and flags=0");
+          hw.adds[0].flags == 0u &&
+          hw.adds[0].process_va_start == 0ull &&
+          hw.adds[0].process_va_end == GARNET_UMQ_PROCESS_VA_END_PFN &&
+          hw.adds[0].process_quantum == GARNET_UMQ_PROCESS_QUANTUM_US &&
+          hw.adds[0].gang_quantum == GARNET_UMQ_GANG_QUANTUM_US &&
+          hw.adds[0].vm_context_cntl == GARNET_UMQ_VM_CONTEXT_CNTL,
+          "MES_ADD_QUEUE invoked with exact Page 1 doorbell offset, root PA, VM range, quantums, and flags=0");
+    // Verify real non-zero GFX12 GFX MQD written into VRAM backing!
+    {
+        const uint64_t mqdOff = hw.adds[0].mqd_addr - gmc.vram_start;
+        uint32_t mqd[1024]{};
+        std::memcpy(mqd, fakeBar0.data() + mqdOff, sizeof(mqd));
+        check(mqd[128] == static_cast<uint32_t>(hw.adds[0].mqd_addr & 0xFFFFFFFFull) &&
+              mqd[130] == 1u &&
+              mqd[136] == static_cast<uint32_t>(in0.ring_gpu_va >> 8) &&
+              mqd[139] == static_cast<uint32_t>(in0.rptr_gpu_va & 0xFFFFFFFCull) &&
+              mqd[141] == static_cast<uint32_t>(in0.wptr_gpu_va & 0xFFFFFFFCull) &&
+              mqd[143] == (0x40000000u | (0x400u << 2)) &&
+              mqd[145] != 0u && mqd[162] == 0x100u,
+              "GFX UMQ populates real GFX12 GFX MQD ring/rptr/wptr/doorbell/cntl fields in VRAM");
+    }
     check(mgr.lookupSessionDoorbellPage(0x9001ull, &dbOff, &dbLen) == kIOReturnSuccess &&
           dbOff == 0x1000ull && dbLen == 4096ull,
           "session 0 BAR2 lookup returns strictly [0x1000, +4096)");
 
     // Session 1 (slot 1) creates a Compute UMQ -> gets exclusive Page 2 (0x2000, dword 0x800), zero overlap!
+    // Compute UMQ without eop_gpu_va MUST be rejected.
+    {
+        rdna4n_umq_create_in noEop = in0;
+        noEop.queue_type = RDNA4N_UMQ_TYPE_COMPUTE;
+        noEop.eop_gpu_va = 0ull;
+        rdna4n_umq_create_out tmpOut{};
+        check(mgr.createQueue(dev, gmc, mes, 1u, 0x9002ull, 1002u, 0x222200000ull, noEop, &tmpOut) == kIOReturnBadArgument,
+              "Compute UMQ requires non-zero 4 KiB-aligned eop_gpu_va");
+    }
     rdna4n_umq_create_in in1 = in0;
     in1.queue_type = RDNA4N_UMQ_TYPE_COMPUTE;
     rdna4n_umq_create_out out1{};
@@ -928,8 +958,45 @@ static void test_mes_umq_exclusive_doorbell_pages() {
           "session 1 receives non-overlapping exclusive BAR2 Page 2 (0x2000, dword 0x800)");
     check(hw.addCalls == 2u &&
           hw.adds[1].queue_type == kMESQueueType_COMPUTE &&
-          hw.adds[1].doorbell_offset == 0x800u,
-          "MES_ADD_QUEUE invoked for Compute queue on Page 2");
+          hw.adds[1].doorbell_offset == 0x800u &&
+          hw.adds[1].vm_context_cntl == GARNET_UMQ_VM_CONTEXT_CNTL,
+          "MES_ADD_QUEUE invoked for Compute queue on Page 2 with VM context cntl");
+    // Verify real GFX12 unprivileged Compute MQD (PRIV_STATE=0, KMD_QUEUE=0, non-zero EOP/ring/doorbell)!
+    {
+        const uint64_t mqdOff = hw.adds[1].mqd_addr - gmc.vram_start;
+        uint32_t mqd[1024]{};
+        std::memcpy(mqd, fakeBar0.data() + mqdOff, sizeof(mqd));
+        check(mqd[0] == 0xC0310800u &&
+              mqd[130] == 1u &&
+              mqd[136] == static_cast<uint32_t>(in1.ring_gpu_va >> 8) &&
+              mqd[139] == static_cast<uint32_t>(in1.rptr_gpu_va & 0xFFFFFFFCull) &&
+              mqd[141] == static_cast<uint32_t>(in1.wptr_gpu_va & 0xFFFFFFF8ull) &&
+              mqd[143] == (0x40000000u | (0x800u << 2)) &&
+              (mqd[145] & (3u << 30)) == 0u && /* PRIV_STATE=0, KMD_QUEUE=0 */
+              mqd[165] == static_cast<uint32_t>(in1.eop_gpu_va >> 8) &&
+              mqd[167] != 0u && mqd[184] == (1u << 15),
+              "Compute UMQ populates unprivileged GFX12 Compute MQD with ring/rptr/wptr/eop/doorbell");
+    }
+
+    // Verify BO/VA pin-overlap guard protects ring/rptr/wptr/eop against VA_UNMAP/VA_CLEAR/VA_REPLACE.
+    {
+        GarnetUmqVaPinSet pins{};
+        pins.active = true;
+        pins.queue_id = out0.queue_id;
+        pins.count = 4u;
+        pins.bo_handles[0] = 1u; pins.va_starts[0] = in0.ring_gpu_va; pins.va_sizes[0] = in0.ring_size_bytes;
+        pins.bo_handles[1] = 2u; pins.va_starts[1] = in0.rptr_gpu_va; pins.va_sizes[1] = 8ull;
+        pins.bo_handles[2] = 2u; pins.va_starts[2] = in0.wptr_gpu_va; pins.va_sizes[2] = 8ull;
+        pins.bo_handles[3] = 3u; pins.va_starts[3] = in0.eop_gpu_va;  pins.va_sizes[3] = 4096ull;
+        check(garnet_umq_pins_overlap_range(&pins, in0.ring_gpu_va + 4096ull, 4096ull),
+              "VA unmap overlapping pinned UMQ ring detected");
+        check(garnet_umq_pins_overlap_range(&pins, in0.rptr_gpu_va, 4096ull),
+              "VA unmap overlapping pinned UMQ rptr/wptr detected");
+        check(garnet_umq_pins_overlap_range(&pins, in0.eop_gpu_va, 4096ull),
+              "VA unmap overlapping pinned UMQ EOP detected");
+        check(!garnet_umq_pins_overlap_range(&pins, 0x30000000ull, 65536ull),
+              "disjoint VA unmap permitted while UMQ pins are active");
+    }
 
     // Cross-session destroy MUST fail!
     check(mgr.destroyQueue(dev, gmc, mes, 0x9002ull, out0.queue_id) == kIOReturnNotFound,
@@ -946,11 +1013,46 @@ static void test_mes_umq_exclusive_doorbell_pages() {
     check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, badIn, &badOut) == kIOReturnBadArgument,
           "UMQ rejects non-canonical kernel-half ring VA");
 
-    // clientClose() teardown for session 0 invokes MES_REMOVE_QUEUE, frees MQD VRAM, and revokes BAR2 lookup!
-    mgr.releaseSession(dev, gmc, mes, 0x9001ull);
-    check(hw.removeCalls == 1u &&
-          hw.removes[0].doorbellOffset == 0x400u &&
-          hw.removes[0].flags == 0u,
+    // S3 quiesce & resume: unmaps active queues on quiesce, re-writes MQD & re-adds on resume!
+    const uint32_t addsBeforeS3 = hw.addCalls;
+    const uint32_t remsBeforeS3 = hw.removeCalls;
+    mgr.s3Quiesce(dev, mes);
+    check(hw.removeCalls == remsBeforeS3 + 2u &&
+          mgr.lookupSessionDoorbellPage(0x9001ull, &dbOff, &dbLen) != kIOReturnSuccess,
+          "s3Quiesce unmaps active UMQs and blocks BAR2 lookup while suspended");
+    // Simulate VRAM wipe across S3 to prove s3Resume repopulates GFX12 MQD before MES_ADD_QUEUE.
+    std::memset(fakeBar0.data(), 0, fakeBar0.size());
+    mgr.s3Resume(dev, gmc, mes);
+    check(hw.addCalls == addsBeforeS3 + 2u &&
+          mgr.lookupSessionDoorbellPage(0x9001ull, &dbOff, &dbLen) == kIOReturnSuccess &&
+          mgr.lookupSessionDoorbellPage(0x9002ull, &dbOff, &dbLen) == kIOReturnSuccess,
+          "s3Resume re-adds active UMQs and restores BAR2 lookup cleanly");
+    {
+        const uint64_t mqdOff = hw.adds[0].mqd_addr - gmc.vram_start;
+        uint32_t mqdActive = 0u;
+        std::memcpy(&mqdActive, fakeBar0.data() + mqdOff + 130u * 4u, sizeof(mqdActive));
+        check(mqdActive == 1u, "s3Resume repopulates wiped MQD VRAM before re-submitting MES_ADD_QUEUE");
+    }
+
+    // S3 resume failure releases slot cleanly so session is never permanently wedged!
+    mgr.s3Quiesce(dev, mes);
+    hw.nextAddRc = kIOReturnTimeout;
+    mgr.s3Resume(dev, gmc, mes);
+    hw.nextAddRc = kIOReturnSuccess;
+    check(mgr.activeCount() == 0u && gmc.vram_alloc.bytes_free() == initialFreeVram,
+          "failed s3Resume releases stale UMQ slots and frees VRAM instead of wedging sessions");
+
+    // Re-create session 0 (clean close) and session 1 (failed MES_REMOVE_QUEUE -> mustLeak = true!).
+    check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, in0, &out0) == kIOReturnSuccess &&
+          mgr.createQueue(dev, gmc, mes, 1u, 0x9002ull, 1002u, 0x222200000ull, in1, &out1) == kIOReturnSuccess,
+          "sessions recover cleanly after failed S3 resume and create fresh UMQs");
+
+    const uint32_t remsBeforeClose0 = hw.removeCalls;
+    check(mgr.releaseSession(dev, gmc, mes, 0x9001ull) == true,
+          "clean releaseSession returns true (no mustLeak)");
+    check(hw.removeCalls == remsBeforeClose0 + 1u &&
+          hw.removes.back().doorbellOffset == 0x400u &&
+          hw.removes.back().flags == 0u,
           "releaseSession invokes MES_REMOVE_QUEUE (flags=0)");
     check(mgr.lookupSessionDoorbellPage(0x9001ull, &dbOff, &dbLen) != kIOReturnSuccess,
           "session 0 BAR2 mapping revoked after releaseSession");
@@ -958,9 +1060,15 @@ static void test_mes_umq_exclusive_doorbell_pages() {
           dbOff == 0x2000ull,
           "session 1 remains completely unaffected by session 0 teardown");
 
+    // Failed MES_REMOVE_QUEUE on session 1 MUST return false (propagating mustLeak) and retain MQD VRAM!
+    const uint64_t freeBeforeLeak = gmc.vram_alloc.bytes_free();
+    hw.nextRemoveRc = kIOReturnTimeout;
+    check(mgr.releaseSession(dev, gmc, mes, 0x9002ull) == false &&
+          gmc.vram_alloc.bytes_free() == freeBeforeLeak,
+          "failed MES_REMOVE_QUEUE returns false (mustLeak=true) and retains MQD VRAM backing");
+    hw.nextRemoveRc = kIOReturnSuccess;
+
     mgr.shutdown(dev, gmc, mes);
-    check(hw.removeCalls == 2u && gmc.vram_alloc.bytes_free() == initialFreeVram,
-          "MesUmqManager shutdown tears down remaining UMQs with zero VRAM leak");
     gmc.vram_alloc.destroy();
 }
 

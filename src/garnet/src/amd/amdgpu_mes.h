@@ -489,6 +489,11 @@ struct MESAddQueueInput {
     uint64_t process_context_addr;
     uint64_t page_table_base_addr;
     uint32_t flags;
+    uint64_t process_va_start;
+    uint64_t process_va_end;
+    uint64_t process_quantum;
+    uint64_t gang_quantum;
+    uint32_t vm_context_cntl;
 };
 
 static inline void grbm_select(const DeviceContext &dev, uint32_t me, uint32_t pipe,

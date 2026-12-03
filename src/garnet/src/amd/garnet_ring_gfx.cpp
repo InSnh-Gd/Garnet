@@ -504,13 +504,40 @@ IOReturn n1c_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes, uint
             IOLockUnlock(s->lock);
             return kIOReturnBadArgument;
         }
+        const volatile uint32_t *hostIbWords = nullptr;
+        const uint64_t ibStripped = va_strip(ibVa[0]);
+        const int vaIdx = (s->maps && s->vaOrder)
+                              ? va_idx_find_covering(s->maps, s->vaOrder, s->vaCount, ibStripped)
+                              : -1;
+        if (vaIdx >= 0) {
+            const VaEnt &ve = s->maps[vaIdx];
+            if (ibStripped >= ve.start && ibBytes[0] <= ve.size &&
+                (ibStripped - ve.start) <= ve.size - ibBytes[0]) {
+                const uint32_t h = ve.handle;
+                const uint64_t offInBo = ve.off + (ibStripped - ve.start);
+                if (h > 0u && h < RDNA4N_MAX_BOS && s->boUsed[h] &&
+                    range_in_bo(offInBo, ibBytes[0], s->bo[h].size) && (offInBo & 3ull) == 0ull) {
+                    const Bo &bo = s->bo[h];
+                    if (bo.kind == kBoGtt && bo.gmd != nullptr) {
+                        hostIbWords = reinterpret_cast<const volatile uint32_t *>(
+                            static_cast<const uint8_t *>(bo.gmd->getBytesNoCopy()) + offInBo);
+                    } else if (bo.kind == kBoVis && gCtx && gCtx->dev && gCtx->dev->bar0 != nullptr &&
+                               bo.mc >= gCtx->gmc.vram_start) {
+                        const uint64_t bar0Off = (bo.mc - gCtx->gmc.vram_start) + offInBo;
+                        if (bar0_range_ok(*gCtx->dev, bar0Off, ibBytes[0])) {
+                            hostIbWords = reinterpret_cast<const volatile uint32_t *>(gCtx->dev->bar0 + bar0Off);
+                        }
+                    }
+                }
+            }
+        }
         vcn5::UserIb uib { ibVa[0], ibBytes[0] >> 2 };
         vcn5::BatchUsage usage {};
         usage.engines = (1u << 2);
         uint64_t vcnSeq = 0ull;
         const kern_return_t vkr = vcn5::submit_user(
             *gCtx, reinterpret_cast<uintptr_t>(s), s->appKey, s->rootPa, s->tlbSeq,
-            uib, usage, s->vcnInstMask, vcnSeq, s->vcnFaultSeq, s->slot, s->id);
+            uib, usage, s->vcnInstMask, vcnSeq, s->vcnFaultSeq, s->slot, s->id, hostIbWords);
         if (vkr == kIOReturnSuccess) {
             ++s->emittedVcn;
             s->lastVcnSeq = seq_with_vcn(vcnSeq);

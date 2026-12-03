@@ -545,6 +545,10 @@ IOReturn n1c_bo_free(const N1cRef &ref, uint64_t handle64) {
         IOLockUnlock(s->lock);
         return kIOReturnNotFound;
     }
+    if (s->bo[handle].umqPinCount > 0u) {
+        IOLockUnlock(s->lock);
+        return kIOReturnBusy;
+    }
 
     // 1. If BO is mapped anywhere in GPU VA space, drain session GPU work, unmap all
     //    intervals belonging to this handle, and flush TLB BEFORE releasing memory!

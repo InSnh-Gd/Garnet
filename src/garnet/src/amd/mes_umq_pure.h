@@ -25,14 +25,19 @@
 extern "C" {
 #endif
 
-#define GARNET_UMQ_MAX_SLOTS         64u
-#define GARNET_UMQ_PAGE_BYTES        4096u
-#define GARNET_UMQ_PAGE_DWORDS       1024u /* 0x400 dwords per 4 KiB BAR2 page */
-#define GARNET_UMQ_MIN_PAGE_IDX      1u    /* Page 0 is strictly kernel-private! */
-#define GARNET_UMQ_MIN_RING_BYTES    (16u * 1024u)
-#define GARNET_UMQ_MAX_RING_BYTES    (256u * 1024u)
-#define GARNET_UMQ_USER_VA_MAX       0x0000800000000000ull
-#define GARNET_UMQ_SLOT_NONE         0xFFFFFFFFu
+#define GARNET_UMQ_MAX_SLOTS            64u
+#define GARNET_UMQ_PAGE_BYTES           4096u
+#define GARNET_UMQ_PAGE_DWORDS          1024u /* 0x400 dwords per 4 KiB BAR2 page */
+#define GARNET_UMQ_MIN_PAGE_IDX         1u    /* Page 0 is strictly kernel-private! */
+#define GARNET_UMQ_MIN_RING_BYTES       (16u * 1024u)
+#define GARNET_UMQ_MAX_RING_BYTES       (256u * 1024u)
+#define GARNET_UMQ_USER_VA_MAX          0x0000800000000000ull
+#define GARNET_UMQ_PROCESS_VA_END_PFN   ((1ull << 36) - 1ull) /* 48-bit GFX12 user PFN ceiling */
+#define GARNET_UMQ_PROCESS_QUANTUM_US   100000ull             /* 100 ms default MES process quantum */
+#define GARNET_UMQ_GANG_QUANTUM_US      10000ull              /* 10 ms default MES gang quantum */
+#define GARNET_UMQ_VM_CONTEXT_CNTL      0x00000007u           /* ENABLE=1 | DEPTH=3 (4-level) | BLK=0 | RETRY=0 */
+#define GARNET_UMQ_MAX_PINNED_BOS       4u                    /* ring, rptr, wptr, optional eop */
+#define GARNET_UMQ_SLOT_NONE            0xFFFFFFFFu
 
 enum {
     GARNET_UMQ_OK            = 0u,
@@ -117,11 +122,147 @@ static inline uint32_t garnet_umq_validate_create(const struct rdna4n_umq_create
         !garnet_umq_va_ok(in->wptr_gpu_va, 8ull, 8ull)) {
         return GARNET_UMQ_ERR_BAD_ARG;
     }
+    if (in->queue_type == RDNA4N_UMQ_TYPE_COMPUTE && in->eop_gpu_va == 0ull) {
+        return GARNET_UMQ_ERR_BAD_ARG;
+    }
     if (in->eop_gpu_va != 0ull &&
         !garnet_umq_va_ok(in->eop_gpu_va, GARNET_UMQ_PAGE_BYTES, GARNET_UMQ_PAGE_BYTES)) {
         return GARNET_UMQ_ERR_BAD_ARG;
     }
     return GARNET_UMQ_OK;
+}
+
+static inline uint32_t garnet_umq_log2_u32(uint32_t v) {
+    uint32_t r = 0u;
+    while ((1u << r) < v && r < 31u) ++r;
+    return r;
+}
+
+/*
+ * Builds a GFX12 user-mode GFX MQD page (matching GfxMqdOff in amdgpu_gfx.h and
+ * cp_gfx_mqd_init in cp_v12_0.cpp) using the user-VMID ring/rptr/wptr/shadow VAs
+ * and the session's exclusive BAR2 Page >= 1 doorbell dword offset.
+ */
+static inline void garnet_umq_build_gfx12_gfx_mqd(uint32_t mqd[1024],
+                                                  uint64_t mqd_mc,
+                                                  uint64_t ring_va,
+                                                  uint32_t ring_bytes,
+                                                  uint64_t rptr_va,
+                                                  uint64_t wptr_va,
+                                                  uint64_t csa_va,
+                                                  uint32_t doorbell_dw_off) {
+    for (uint32_t i = 0u; i < 1024u; ++i) mqd[i] = 0u;
+    const uint32_t ring_dwords = ring_bytes >> 2;
+    const uint32_t log2_dw     = garnet_umq_log2_u32(ring_dwords);
+    const uint32_t bufsz       = (log2_dw > 0u) ? (log2_dw - 1u) : 0u;
+    const uint32_t blksz       = (bufsz > 2u) ? (bufsz - 2u) : 0u;
+
+    if (csa_va != 0ull) {
+        mqd[0] = (uint32_t)(csa_va & 0xFFFFFFFFull);       /* shadow_base_lo */
+        mqd[1] = (uint32_t)(csa_va >> 32);                 /* shadow_base_hi */
+    }
+    mqd[128] = (uint32_t)(mqd_mc & 0xFFFFFFFFull);         /* cp_mqd_base_addr */
+    mqd[129] = (uint32_t)(mqd_mc >> 32);                   /* cp_mqd_base_addr_hi */
+    mqd[130] = 1u;                                         /* cp_gfx_hqd_active */
+    mqd[131] = 0u;                                         /* cp_gfx_hqd_vmid (assigned by MES) */
+    mqd[134] = 0u;                                         /* cp_gfx_hqd_queue_priority */
+    mqd[135] = 0x00000A01u;                                /* cp_gfx_hqd_quantum */
+    mqd[136] = (uint32_t)(ring_va >> 8);                   /* cp_gfx_hqd_base */
+    mqd[137] = (uint32_t)(ring_va >> 40);                  /* cp_gfx_hqd_base_hi */
+    mqd[139] = (uint32_t)(rptr_va & 0xFFFFFFFCull);        /* cp_gfx_hqd_rptr_addr */
+    mqd[140] = (uint32_t)((rptr_va >> 32) & 0xFFFFu);      /* cp_gfx_hqd_rptr_addr_hi */
+    mqd[141] = (uint32_t)(wptr_va & 0xFFFFFFFCull);        /* cp_rb_wptr_poll_addr_lo */
+    mqd[142] = (uint32_t)((wptr_va >> 32) & 0xFFFFu);      /* cp_rb_wptr_poll_addr_hi */
+    mqd[143] = 0x40000000u | ((doorbell_dw_off & 0x03FFFFFFu) << 2); /* cp_rb_doorbell_control */
+    mqd[145] = 0x00F00000u | (bufsz & 0x3Fu) | ((blksz & 0x3Fu) << 8); /* cp_gfx_hqd_cntl */
+    mqd[162] = 0x00000100u;                                /* cp_gfx_mqd_control */
+}
+
+/*
+ * Builds a GFX12 non-privileged user-mode Compute MQD page (matching ComputeMqdOff
+ * in amdgpu_gfx.h and cp_compute_mqd_init in cp_v12_0.cpp, with PRIV_STATE=0 and
+ * KMD_QUEUE=0 for unprivileged user queues).
+ */
+static inline void garnet_umq_build_gfx12_compute_mqd(uint32_t mqd[1024],
+                                                      uint64_t mqd_mc,
+                                                      uint64_t ring_va,
+                                                      uint32_t ring_bytes,
+                                                      uint64_t rptr_va,
+                                                      uint64_t wptr_va,
+                                                      uint64_t eop_va,
+                                                      uint32_t doorbell_dw_off) {
+    for (uint32_t i = 0u; i < 1024u; ++i) mqd[i] = 0u;
+    const uint32_t ring_dwords = ring_bytes >> 2;
+    const uint32_t qsz         = (garnet_umq_log2_u32(ring_dwords) > 0u)
+                                     ? (garnet_umq_log2_u32(ring_dwords) - 1u)
+                                     : 0u;
+    const uint32_t rptr_blk    = garnet_umq_log2_u32(4096u / 4u) - 1u; /* 9 */
+    /* Default PQ_CONTROL with UNORD_DISPATCH=1, PRIV_STATE=0, KMD_QUEUE=0, NO_UPDATE_RPTR=0. */
+    uint32_t pq_ctrl = 0x00308509u;
+    pq_ctrl = (pq_ctrl & ~0x0000003Fu) | (qsz & 0x3Fu);
+    pq_ctrl = (pq_ctrl & ~0x00003F00u) | ((rptr_blk & 0x3Fu) << 8);
+    pq_ctrl |= (1u << 28);             /* UNORD_DISPATCH=1 */
+    pq_ctrl &= ~(1u << 27);            /* NO_UPDATE_RPTR=0 */
+    pq_ctrl &= ~(1u << 29);            /* TUNNEL_DISPATCH=0 */
+    pq_ctrl &= ~(1u << 30);            /* PRIV_STATE=0 (unprivileged user queue) */
+    pq_ctrl &= ~(1u << 31);            /* KMD_QUEUE=0 */
+
+    const uint32_t db_ctrl  = 0x40000000u | ((doorbell_dw_off & 0x03FFFFFFu) << 2);
+    const uint32_t eop_sz   = garnet_umq_log2_u32(GARNET_UMQ_PAGE_BYTES / 4u) - 1u;
+    const uint64_t hqd_base = ring_va >> 8;
+    const uint64_t eop_base = eop_va >> 8;
+
+    mqd[0]   = 0xC0310800u;                                /* header */
+    mqd[11]  = 1u;                                         /* compute_pipelinestat_enable */
+    mqd[23]  = 0xFFFFFFFFu;                                /* compute_static_thread_mgmt_se0 */
+    mqd[24]  = 0xFFFFFFFFu;                                /* compute_static_thread_mgmt_se1 */
+    mqd[26]  = 0xFFFFFFFFu;                                /* compute_static_thread_mgmt_se2 */
+    mqd[27]  = 0xFFFFFFFFu;                                /* compute_static_thread_mgmt_se3 */
+    mqd[32]  = 7u;                                         /* compute_misc_reserved */
+    mqd[128] = (uint32_t)(mqd_mc & 0xFFFFFFFCull);         /* cp_mqd_base_addr_lo */
+    mqd[129] = (uint32_t)(mqd_mc >> 32);                   /* cp_mqd_base_addr_hi */
+    mqd[130] = 1u;                                         /* cp_hqd_active */
+    mqd[131] = 0u;                                         /* cp_hqd_vmid (assigned by MES) */
+    mqd[132] = 0x0BE05501u;                                /* cp_hqd_persistent_state */
+    mqd[136] = (uint32_t)(hqd_base & 0xFFFFFFFFull);       /* cp_hqd_pq_base_lo */
+    mqd[137] = (uint32_t)(hqd_base >> 32);                 /* cp_hqd_pq_base_hi */
+    mqd[139] = (uint32_t)(rptr_va & 0xFFFFFFFCull);        /* cp_hqd_pq_rptr_report_addr_lo */
+    mqd[140] = (uint32_t)((rptr_va >> 32) & 0xFFFFu);      /* cp_hqd_pq_rptr_report_addr_hi */
+    mqd[141] = (uint32_t)(wptr_va & 0xFFFFFFF8ull);        /* cp_hqd_pq_wptr_poll_addr_lo */
+    mqd[142] = (uint32_t)((wptr_va >> 32) & 0xFFFFu);      /* cp_hqd_pq_wptr_poll_addr_hi */
+    mqd[143] = db_ctrl;                                    /* cp_hqd_pq_doorbell_control */
+    mqd[145] = pq_ctrl;                                    /* cp_hqd_pq_control */
+    mqd[149] = 0x00300000u;                                /* cp_hqd_ib_control */
+    mqd[162] = 0x00000100u;                                /* cp_mqd_control */
+    mqd[165] = (uint32_t)(eop_base & 0xFFFFFFFFull);       /* cp_hqd_eop_base_addr_lo */
+    mqd[166] = (uint32_t)(eop_base >> 32);                 /* cp_hqd_eop_base_addr_hi */
+    mqd[167] = (eop_sz & 0x3Fu);                           /* cp_hqd_eop_control */
+    mqd[184] = (1u << 15);                                 /* reserved_184 */
+}
+
+/* Per-session UMQ BO/VA pin set protecting active UMQ mappings against BO_FREE / VA_UNMAP. */
+struct GarnetUmqVaPinSet {
+    bool     active;
+    uint32_t queue_id;
+    uint32_t count;
+    uint32_t bo_handles[GARNET_UMQ_MAX_PINNED_BOS];
+    uint64_t va_starts[GARNET_UMQ_MAX_PINNED_BOS];
+    uint64_t va_sizes[GARNET_UMQ_MAX_PINNED_BOS];
+};
+
+static inline bool garnet_umq_pins_overlap_range(const struct GarnetUmqVaPinSet *pins,
+                                                 uint64_t va_start,
+                                                 uint64_t va_size) {
+    if (!pins || !pins->active || va_size == 0ull || va_start > UINT64_MAX - va_size) return false;
+    const uint64_t q_end = va_start + va_size;
+    for (uint32_t i = 0u; i < pins->count && i < GARNET_UMQ_MAX_PINNED_BOS; ++i) {
+        const uint64_t ps = pins->va_starts[i];
+        const uint64_t pl = pins->va_sizes[i];
+        if (pl == 0ull || ps > UINT64_MAX - pl) continue;
+        const uint64_t pe = ps + pl;
+        if (va_start < pe && ps < q_end) return true;
+    }
+    return false;
 }
 
 struct GarnetUmqEntry {
