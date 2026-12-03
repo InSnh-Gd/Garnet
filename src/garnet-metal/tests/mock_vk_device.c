@@ -1133,6 +1133,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_release_captured_pipeline_data(
 }
 #endif
 
+static VKAPI_ATTR void VKAPI_CALL mv_pd_fmt_props(VkPhysicalDevice pd, VkFormat fmt, VkFormatProperties *p) {
+    (void)pd;
+    memset(p, 0, sizeof(*p));
+    if (fmt == (VkFormat)1000470001 && g_mock && g_mock->omit_a8_unorm) {
+        return;
+    }
+    p->optimalTilingFeatures =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+}
+
 void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
     memset(vk, 0, sizeof(*vk));
     vk->create_instance                = mv_create_instance;
@@ -1140,6 +1153,7 @@ void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
     vk->enumerate_physical_devices     = mv_enum_pds;
     vk->get_pd_properties              = mv_pd_props;
     vk->get_pd_properties2             = mv_pd_props2;
+    vk->get_pd_format_properties       = mv_pd_fmt_props;
     vk->get_pd_memory_properties       = mv_pd_mem_props;
     vk->get_pd_queue_family_properties = mv_pd_qfs;
     vk->enumerate_device_ext_properties = mv_enum_exts;

@@ -309,7 +309,15 @@ static void test_restored_extensions_and_spec_dependencies(void) {
     assert(dev.feats.dgc && dev.feats.dgc_compute_ies && dev.dgc_props.maxIndirectSequenceCount == 65536u);
     assert(dev.feats.gpu_argument_tables && dev.max_per_set_descriptors == 1000000u);
     assert(dev.feats.tessellation && dev.feats.dual_src_blend && dev.feats.multi_draw_indirect);
+    assert(dev.feats.maintenance5 && dev.feats.a8_unorm_native);
     gm_vk_device_close(&dev);
+
+    /* Without VK_FORMAT_A8_UNORM_KHR optimal RT features, a8_unorm_native must stay false. */
+    mv.omit_a8_unorm = true;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.feats.maintenance5 && !dev.feats.a8_unorm_native);
+    gm_vk_device_close(&dev);
+    mv.omit_a8_unorm = false;
 
     /* Omitting VK_KHR_deferred_host_operations must gate off accel_struct and ray tracing. */
     mv.omit_deferred_host_ops = true;

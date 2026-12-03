@@ -150,7 +150,19 @@ GARNET_INTERNAL void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t allocI
 - (MTLHazardTrackingMode)hazardTrackingMode { return (MTLHazardTrackingMode)_hz; }
 - (MTLResourceOptions)resourceOptions { return (_sm << 4) | _cm | (_hz << 8); }
 - (NSUInteger)unfilteredResourceOptions { return [self resourceOptions]; }
+- (NSUInteger)protectionOptions { return 0u; }
 - (uint64_t)gpuAddress { return 0ull; }
+- (uint64_t)memoryPoolId { return 0ull; }
+- (NSString *)formattedDescription:(NSUInteger)indent {
+    (void)indent;
+    return [NSString stringWithFormat:@"<RDNA4Heap: %p> size %lu used %lu type %lu storage %lu cache %lu hazard %lu label %@",
+            (__bridge void *)self, (unsigned long)_size, (unsigned long)[self usedSize],
+            (unsigned long)_type, (unsigned long)_sm, (unsigned long)_cm, (unsigned long)_hz, _lbl];
+}
+- (void)doesNotRecognizeSelector:(SEL)sel {
+    RDNA4LOG_ERR("UNRECOGNIZED selector %s on RDNA4Heap", sel_getName(sel));
+    [super doesNotRecognizeSelector:sel];
+}
 - (NSUInteger)currentAllocatedSize { return _backing.size ? (NSUInteger)_backing.size : _size; }
 - (NSUInteger)allocatedSize { return [self currentAllocatedSize]; }
 - (NSUInteger)usedSize {
@@ -184,6 +196,118 @@ GARNET_INTERNAL void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t allocI
         @synchronized (self) {
             [_members addObject:resource];
         }
+    }
+}
+
+- (NSArray *)rdna4LiveResources {
+    NSArray *snapshot = nil;
+    @autoreleasepool {
+        @synchronized (self) {
+            snapshot = _members.allObjects;
+        }
+    }
+    return snapshot;
+}
+
+- (BOOL)rdna4Block:(uint64_t)block offset:(NSUInteger)off size:(NSUInteger)sz aliases:(id)other {
+    if (!block || !other || !sz) return NO;
+    if (![other respondsToSelector:@selector(heap)] || [other heap] != self) return NO;
+    NSUInteger oOff = [other respondsToSelector:@selector(heapOffset)] ? [other heapOffset] : 0u;
+    NSUInteger oSz = [other respondsToSelector:@selector(allocatedSize)] ? [other allocatedSize] : 0u;
+    if (!oSz) return NO;
+    return (off < oOff + oSz) && (oOff < off + sz);
+}
+
+- (void)rdna4CloseBackingHandle:(uint64_t)block {
+    (void)block;
+}
+
+- (void)rdna4Free:(uint64_t)allocId {
+    if (!allocId) return;
+    pthread_mutex_lock(&_allocMu);
+    gm_heap_alloc_free(&_alloc, allocId);
+    pthread_mutex_unlock(&_allocMu);
+}
+
+- (void)rdna4AbandonBacking:(uint64_t)lease {
+    [self rdna4Free:lease];
+}
+
+- (BOOL)rdna4ReserveRequirements:(VkMemoryRequirements)mr offset:(NSUInteger *)offOut id:(uint64_t *)idOut {
+    if (!offOut || !idOut || !mr.size || _backing.mem == VK_NULL_HANDLE) return NO;
+    uint64_t align = mr.alignment ? (uint64_t)mr.alignment : 4096ull;
+    pthread_mutex_lock(&_allocMu);
+    uint64_t avail = gm_heap_alloc_max_avail(&_alloc, align);
+    pthread_mutex_unlock(&_allocMu);
+    if (avail < (uint64_t)mr.size) return NO;
+    *offOut = 0u;
+    *idOut = 0ull;
+    return YES;
+}
+
+- (BOOL)rdna4AcquireBackingForBuffer:(VkBuffer)buf image:(VkImage)img requirements:(VkMemoryRequirements)mr
+                           dedicated:(BOOL)dedicated hostImport:(BOOL)hostImport
+                                 mem:(VkDeviceMemory *)memOut offset:(uint64_t *)offOut
+                                 map:(uint8_t **)mapOut block:(uint64_t *)blockOut
+                               lease:(uint64_t *)leaseOut rangeSize:(uint64_t *)rangeOut error:(NSError **)err {
+    (void)buf; (void)img; (void)dedicated; (void)hostImport;
+    if (_backing.mem == VK_NULL_HANDLE || !mr.size) {
+        if (err) *err = rdna4_err(142, @"heap has no Vulkan backing memory");
+        return NO;
+    }
+    uint64_t off = 0ull, aid = 0ull;
+    uint64_t align = mr.alignment ? (uint64_t)mr.alignment : 4096ull;
+    pthread_mutex_lock(&_allocMu);
+    bool ok = gm_heap_alloc_ext(&_alloc, (uint64_t)mr.size, (uint64_t)mr.size, align, &off, &aid);
+    pthread_mutex_unlock(&_allocMu);
+    if (!ok || !aid) {
+        if (err) *err = rdna4_err(142, @"heap backing exhausted");
+        return NO;
+    }
+    if (memOut) *memOut = _backing.mem;
+    if (offOut) *offOut = off;
+    if (mapOut) *mapOut = _backing.map ? ((uint8_t *)_backing.map + off) : NULL;
+    if (blockOut) *blockOut = aid;
+    if (leaseOut) *leaseOut = aid;
+    if (rangeOut) *rangeOut = (uint64_t)mr.size;
+    return YES;
+}
+
+- (BOOL)rdna4AcquirePlacementBackingForBuffer:(VkBuffer)buf image:(VkImage)img requirements:(VkMemoryRequirements)mr
+                                       offset:(NSUInteger)offset hostImport:(BOOL)hostImport
+                            requiresDedicated:(BOOL)requiresDedicated
+                                          mem:(VkDeviceMemory *)memOut offset:(uint64_t *)offOut
+                                          map:(uint8_t **)mapOut block:(uint64_t *)blockOut
+                                        lease:(uint64_t *)leaseOut rangeSize:(uint64_t *)rangeOut error:(NSError **)err {
+    (void)buf; (void)img; (void)hostImport;
+    if (_type != MTLHeapTypePlacement || requiresDedicated || _backing.mem == VK_NULL_HANDLE ||
+        !mr.size || offset > _size || mr.size > _size - offset ||
+        (mr.alignment > 1u && (offset % mr.alignment) != 0u)) {
+        if (err) *err = rdna4_err(142, @"placement heap offset or alignment invalid");
+        return NO;
+    }
+    if (memOut) *memOut = _backing.mem;
+    if (offOut) *offOut = (uint64_t)offset;
+    if (mapOut) *mapOut = _backing.map ? ((uint8_t *)_backing.map + offset) : NULL;
+    if (blockOut) *blockOut = 1ull;
+    if (leaseOut) *leaseOut = 0ull;
+    if (rangeOut) *rangeOut = (uint64_t)mr.size;
+    return YES;
+}
+
+- (BOOL)rdna4BindSucceeded:(uint64_t)block lease:(uint64_t)lease owner:(id)owner {
+    (void)block; (void)lease; (void)owner;
+    return YES;
+}
+
+- (void)rdna4DetachBacking:(id)backing block:(uint64_t)block lease:(uint64_t)lease {
+    (void)block;
+    if (backing && [backing respondsToSelector:@selector(destroyHandles)]) {
+        [backing destroyHandles];
+    }
+    if (lease) {
+        uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
+        rdna4_heap_defer_span_free(self, lease, ser);
     }
 }
 

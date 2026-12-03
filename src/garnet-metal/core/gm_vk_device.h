@@ -140,6 +140,7 @@ typedef struct {
     bool shader_split_barrier;
     bool memory_budget;
     bool maintenance5;
+    bool a8_unorm_native;
     bool dgc;
     bool storage_image_ext_formats;
     bool storage_image_read_without_format;

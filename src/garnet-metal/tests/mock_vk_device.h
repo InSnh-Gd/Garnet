@@ -40,6 +40,7 @@ typedef struct {
     bool            disable_unified_layout_feat;
     bool            omit_deferred_host_ops;
     bool            omit_pipeline_library;
+    bool            omit_a8_unorm;
     bool            expose_lazy_mem_type;
     bool            inject_device_lost;
     bool            inject_compile_required;

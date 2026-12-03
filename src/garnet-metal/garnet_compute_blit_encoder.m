@@ -470,6 +470,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     RDNA4Texture *t = [tex isKindOfClass:RDNA4Texture.class] ? (RDNA4Texture *)tex : nil;
     if (t) {
         [_cb rdna4Retain:t];
+        rdna4_tex_sync_host_upload(_vkCmd, t);
         if (t->_usage & MTLTextureUsageShaderWrite) {
             [_cb rdna4IOWritten:t];
             rdna4_tex_to_compute(_vkCmd, t, VK_IMAGE_LAYOUT_GENERAL);
@@ -1325,8 +1326,8 @@ static VkImageAspectFlags gm_blit_aspect(const RDNA4Fmt *f, MTLBlitOption option
         .bufferImageHeight = (bpr && bpi) ? (uint32_t)((bpi / bpr) * bd) : 0u,
         .imageSubresource = {
             .aspectMask = gm_blit_aspect(f, options),
-            .mipLevel = (uint32_t)level,
-            .baseArrayLayer = (uint32_t)slice,
+            .mipLevel = (uint32_t)(level + dt->_parentLevel),
+            .baseArrayLayer = (uint32_t)(slice + dt->_parentSlice),
             .layerCount = 1u,
         },
         .imageOffset = { (int32_t)origin.x, (int32_t)origin.y, (int32_t)origin.z },
@@ -1368,6 +1369,7 @@ static VkImageAspectFlags gm_blit_aspect(const RDNA4Fmt *f, MTLBlitOption option
     const RDNA4Fmt *f = rdna4_fmt(st->_pf);
     uint32_t bpp = (f && f->bpp) ? f->bpp : 4u;
     uint32_t bd = (f && f->blockDim) ? f->blockDim : 1u;
+    rdna4_tex_sync_host_upload(_vkCmd, st);
     rdna4_tex_to(_vkCmd, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy bic = {
         .bufferOffset = (VkDeviceSize)doff,
@@ -1375,8 +1377,8 @@ static VkImageAspectFlags gm_blit_aspect(const RDNA4Fmt *f, MTLBlitOption option
         .bufferImageHeight = (bpr && bpi) ? (uint32_t)((bpi / bpr) * bd) : 0u,
         .imageSubresource = {
             .aspectMask = gm_blit_aspect(f, options),
-            .mipLevel = (uint32_t)level,
-            .baseArrayLayer = (uint32_t)slice,
+            .mipLevel = (uint32_t)(level + st->_parentLevel),
+            .baseArrayLayer = (uint32_t)(slice + st->_parentSlice),
             .layerCount = 1u,
         },
         .imageOffset = { (int32_t)origin.x, (int32_t)origin.y, (int32_t)origin.z },
@@ -1415,12 +1417,13 @@ static VkImageAspectFlags gm_blit_aspect(const RDNA4Fmt *f, MTLBlitOption option
     [_cb rdna4IOWritten:dt];
     const RDNA4Fmt *sf = rdna4_fmt(st->_pf);
     const RDNA4Fmt *df = rdna4_fmt(dt->_pf);
+    rdna4_tex_sync_host_upload(_vkCmd, st);
     rdna4_tex_to(_vkCmd, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     rdna4_tex_to(_vkCmd, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkImageCopy ic = {
-        .srcSubresource = { gm_blit_aspect(sf, options), (uint32_t)sLevel, (uint32_t)sSlice, 1u },
+        .srcSubresource = { gm_blit_aspect(sf, options), (uint32_t)(sLevel + st->_parentLevel), (uint32_t)(sSlice + st->_parentSlice), 1u },
         .srcOffset = { (int32_t)sOrigin.x, (int32_t)sOrigin.y, (int32_t)sOrigin.z },
-        .dstSubresource = { gm_blit_aspect(df, options), (uint32_t)dLevel, (uint32_t)dSlice, 1u },
+        .dstSubresource = { gm_blit_aspect(df, options), (uint32_t)(dLevel + dt->_parentLevel), (uint32_t)(dSlice + dt->_parentSlice), 1u },
         .dstOffset = { (int32_t)dOrigin.x, (int32_t)dOrigin.y, (int32_t)dOrigin.z },
         .extent = { (uint32_t)(size.width ?: 1), (uint32_t)(size.height ?: 1), (uint32_t)(size.depth ?: 1) },
     };

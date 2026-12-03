@@ -166,7 +166,11 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         if (!_rtH) _rtH = (uint32_t)((t->_h >> ca.level) ?: 1);
 
         const RDNA4Fmt *f = rdna4_fmt(t->_pf);
-        if (!f || t->_view == VK_NULL_HANDLE) continue;
+        VkImageView colorView = [t rdna4AttachmentViewLevel:ca.level slice:ca.slice layerCount:_rtLayers];
+        if (!f || colorView == VK_NULL_HANDLE) continue;
+        if (ca.loadAction == MTLLoadActionLoad) {
+            rdna4_tex_sync_host_upload(_vkCmd, t);
+        }
         rdna4_tex_to(_vkCmd, t, colorLayout);
 
         uint32_t ci = nAtts++;
@@ -180,7 +184,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             .initialLayout = colorLayout,
             .finalLayout = colorLayout,
         };
-        views[ci] = t->_view;
+        views[ci] = colorView;
         double rgba[4] = { ca.clearColor.red, ca.clearColor.green, ca.clearColor.blue, ca.clearColor.alpha };
         memset(&_clears[ci], 0, sizeof(_clears[ci]));
         if (!gm_intfmt_clear_value((uint32_t)t->_pf, rgba, &_clears[ci].color)) {
@@ -192,7 +196,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         _colorRefs[i] = (VkAttachmentReference){ ci, colorLayout };
 
         _drDesc.color[i] = (gm_dr_color_att_desc_t){
-            .view = t->_view,
+            .view = colorView,
             .resolve_view = VK_NULL_HANDLE,
             .format = f->vk,
             .sample_count = (uint32_t)(t->_samples ?: 1),
@@ -210,7 +214,8 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             [cb rdna4IOWritten:rt];
             [_passAtts addObject:rt];
             const RDNA4Fmt *rf = rdna4_fmt(rt->_pf);
-            if (rf && rt->_view != VK_NULL_HANDLE) {
+            VkImageView resView = [rt rdna4AttachmentViewLevel:ca.resolveLevel slice:ca.resolveSlice layerCount:_rtLayers];
+            if (rf && resView != VK_NULL_HANDLE) {
                 rdna4_tex_to(_vkCmd, rt, colorLayout);
                 uint32_t ri = nAtts++;
                 _attDescs[ri] = (VkAttachmentDescription){
@@ -223,10 +228,10 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                     .initialLayout = colorLayout,
                     .finalLayout = colorLayout,
                 };
-                views[ri] = rt->_view;
+                views[ri] = resView;
                 memset(&_clears[ri], 0, sizeof(_clears[ri]));
                 _resolveRefs[i] = (VkAttachmentReference){ ri, colorLayout };
-                _drDesc.color[i].resolve_view = rt->_view;
+                _drDesc.color[i].resolve_view = resView;
                 hasResolve = YES;
             }
         }
@@ -253,10 +258,13 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     if (dsTex) {
         [cb rdna4Retain:dsTex];
         [_passAtts addObject:dsTex];
-        if (!_rtW) _rtW = (uint32_t)(dsTex->_w ?: 1);
-        if (!_rtH) _rtH = (uint32_t)(dsTex->_h ?: 1);
+        const NSUInteger dsLevel = depthTex ? d.depthAttachment.level : d.stencilAttachment.level;
+        const NSUInteger dsSlice = depthTex ? d.depthAttachment.slice : d.stencilAttachment.slice;
+        if (!_rtW) _rtW = (uint32_t)((dsTex->_w >> dsLevel) ?: 1);
+        if (!_rtH) _rtH = (uint32_t)((dsTex->_h >> dsLevel) ?: 1);
         const RDNA4Fmt *dsf = rdna4_fmt(dsTex->_pf);
-        if (dsf && dsTex->_view != VK_NULL_HANDLE) {
+        VkImageView dsView = [dsTex rdna4AttachmentViewLevel:dsLevel slice:dsSlice layerCount:_rtLayers];
+        if (dsf && dsView != VK_NULL_HANDLE) {
             rdna4_tex_to(_vkCmd, dsTex, dsLayout);
             uint32_t di = nAtts++;
             _hasDepthAtt = (depthTex != nil);
@@ -271,13 +279,13 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                 .initialLayout = dsLayout,
                 .finalLayout = dsLayout,
             };
-            views[di] = dsTex->_view;
+            views[di] = dsView;
             _clears[di].depthStencil.depth = (float)d.depthAttachment.clearDepth;
             _clears[di].depthStencil.stencil = d.stencilAttachment.clearStencil;
             _dsRef = (VkAttachmentReference){ di, dsLayout };
             if (_hasDepthAtt) {
                 _drDesc.depth = (gm_dr_depth_att_desc_t){
-                    .view = dsTex->_view,
+                    .view = dsView,
                     .format = dsf->vk,
                     .sample_count = (uint32_t)(dsTex->_samples ?: 1),
                     .load_action = gm_mtl_load_to_dr(d.depthAttachment.loadAction),
@@ -596,6 +604,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     VkImageLayout want = (t->_usage & MTLTextureUsageShaderWrite)
         ? VK_IMAGE_LAYOUT_GENERAL
         : rdna4_use_layout(t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    const BOOL needUpload = rdna4_tex_needs_host_upload(t);
     if (gm_dr_unified_layouts_enabled(&RDNA4R.coreDev)) {
         const gm_layout_use_t nextUse = (t->_usage & MTLTextureUsageShaderWrite)
             ? GM_LAYOUT_USE_STORAGE : GM_LAYOUT_USE_SHADER_READ;
@@ -606,16 +615,18 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             t->_layoutTracker.current_layout = t->_layout;
         }
         /* Unified image layouts eliminate layout transitions, NOT RAW/WAW memory barriers.
-         * Only skip when there is no write/undefined hazard; otherwise emit GENERAL->GENERAL barrier. */
-        if (!gm_dr_needs_memory_barrier(&t->_layoutTracker, nextUse)) {
+         * Only skip when there is no write/undefined hazard and no pending host upload. */
+        if (!needUpload && !gm_dr_needs_memory_barrier(&t->_layoutTracker, nextUse)) {
             return;
         }
         if (_inPass) [self rdna4EndPass];
+        if (needUpload) rdna4_tex_sync_host_upload(_vkCmd, t);
         rdna4_tex_to(_vkCmd, t, want);
         return;
     }
-    if (t->_layout == want) return;
+    if (!needUpload && t->_layout == want) return;
     if (_inPass) [self rdna4EndPass];
+    if (needUpload) rdna4_tex_sync_host_upload(_vkCmd, t);
     rdna4_tex_to(_vkCmd, t, want);
 }
 
