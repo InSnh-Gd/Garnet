@@ -23,12 +23,12 @@ out_dir="$work/out"
 pgo_dir="$work/pgo"
 mkdir -p "$out_dir" "$pgo_dir"
 
-# 1. build-xlate.sh default optimized flags
+# 1. build-xlate.sh default optimized flags (ThinLTO preserves multi-CGU parallelism)
 out=$(GARNET_DRY_RUN=1 GARNET_HOST_RAM_GIB=32 bash "$repo/tools/rdna4/build-xlate.sh" "$work/m2v" "$out_dir")
 grep -Fq 'GARNET_OPT_BASELINE=0' <<< "$out"
 grep -Fq 'GARNET_LTO_MODE=thin' <<< "$out"
 grep -Fq 'CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS=-C target-cpu=x86-64-v3 -C link-arg=-Wl,-dead_strip' <<< "$out"
-grep -Fq 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1' <<< "$out"
+grep -Fq 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS=default' <<< "$out"
 grep -Fq 'CARGO_PROFILE_RELEASE_PANIC=unwind' <<< "$out"
 
 # 2. build-xlate.sh GARNET_OPT_BASELINE=1 disables x86-64-v3, LTO, and PGO
@@ -46,10 +46,11 @@ out=$(GARNET_DRY_RUN=1 GARNET_LTO_MODE=fat GARNET_HOST_RAM_GIB=16 \
 grep -Fq 'GARNET_LTO_MODE=thin' <<< "$out"
 grep -Fq 'capping GARNET_LTO_MODE=fat to thin' <<< "$out"
 
-# 4. build-xlate.sh keeps fat LTO when host RAM >= 24 GiB
+# 4. build-xlate.sh keeps fat LTO + CGU=1 when host RAM >= 24 GiB
 out=$(GARNET_DRY_RUN=1 GARNET_LTO_MODE=fat GARNET_HOST_RAM_GIB=32 \
     bash "$repo/tools/rdna4/build-xlate.sh" "$work/m2v" "$out_dir")
 grep -Fq 'GARNET_LTO_MODE=fat' <<< "$out"
+grep -Fq 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1' <<< "$out"
 
 # 5. build-xlate.sh GARNET_PGO=use fails closed when xlate.profdata is missing
 if GARNET_DRY_RUN=1 GARNET_PGO=use GARNET_PGO_DIR="$pgo_dir" \
@@ -87,16 +88,16 @@ if GARNET_RUSTC_SYSROOT_OVERRIDE="$sysroot_empty" \
     exit 1
 fi
 
-# 9. GarnetMetal build.sh gates -march=x86-64-v3 strictly to x86_64, keeps -O3 core-only, -O2 ObjC, dead_strip OFF
+# 9. GarnetMetal build.sh gates -march=x86-64-v3 strictly to x86_64, keeps -O3 core-only, -O2 ObjC, -gline-tables-only for dSYM, dead_strip OFF
 out=$(GARNET_DRY_RUN=1 BUILD_ARM64_SANITY=1 GARNET_METAL_OUT="$out_dir/metal" \
     bash "$repo/src/garnet-metal/build.sh")
-grep -Fq 'ARCH=x86_64 BASELINE=0 CORE_OPT=-O3 OBJC_OPT=-O2 MARCH=-march=x86-64-v3 LTO_COMPILE=-flto=thin' <<< "$out"
+grep -Fq 'ARCH=x86_64 BASELINE=0 CORE_OPT=-O3 OBJC_OPT=-O2 DEBUG_INFO=-gline-tables-only MARCH=-march=x86-64-v3 LTO_COMPILE=-flto=thin' <<< "$out"
 grep -Fq 'DEAD_STRIP=off' <<< "$out"
-grep -Fq 'ARCH=arm64 BASELINE=0 CORE_OPT=-O3 OBJC_OPT=-O2 MARCH=none LTO_COMPILE=-flto=thin' <<< "$out"
+grep -Fq 'ARCH=arm64 BASELINE=0 CORE_OPT=-O3 OBJC_OPT=-O2 DEBUG_INFO=-gline-tables-only MARCH=none LTO_COMPILE=-flto=thin' <<< "$out"
 
 out=$(GARNET_DRY_RUN=1 GARNET_OPT_BASELINE=1 GARNET_METAL_OUT="$out_dir/metal" \
     bash "$repo/src/garnet-metal/build.sh")
-grep -Fq 'ARCH=x86_64 BASELINE=1 CORE_OPT=-O2 OBJC_OPT=-O2 MARCH=none LTO_COMPILE=none LTO_LINK=none DEAD_STRIP=off' <<< "$out"
+grep -Fq 'ARCH=x86_64 BASELINE=1 CORE_OPT=-O2 OBJC_OPT=-O2 DEBUG_INFO=-gline-tables-only MARCH=none LTO_COMPILE=none LTO_LINK=none DEAD_STRIP=off' <<< "$out"
 
 # 10. build-radv.sh sets -march=x86-64-v3 (omitted in baseline), NEVER enables -Db_lto=true
 out=$(GARNET_DRY_RUN=1 bash "$repo/tools/rdna4/build-radv.sh" "$work/mesa" "$out_dir/radv")

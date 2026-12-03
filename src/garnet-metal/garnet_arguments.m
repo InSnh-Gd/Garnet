@@ -1414,8 +1414,10 @@ static _Atomic uint64_t rdna4_argument_pool_descriptors;
     if (tables->samplerCoordinates) {
         samplerFlags = [NSMutableArray arrayWithCapacity:rows[2].count + 1];
         [samplerFlags addObject:@0];
-        for (NSArray *row in rows[2])
-            [samplerFlags addObject:([row[1] rdna4PixelCoordinates] ? @1 : @0)];
+        for (NSArray *row in rows[2]) {
+            RDNA4SamplerState *sampler = row[1];
+            [samplerFlags addObject:([sampler rdna4PixelCoordinates] ? @1 : @0)];
+        }
     }
     NSMutableData *tokens = tables->abi10
         ? rdna4_argument_table_bytes_abi10(@[rows[0], rows[1], rows[2]],

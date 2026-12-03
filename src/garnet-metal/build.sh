@@ -184,7 +184,7 @@ build_arch() {
     arch_opt_flags "${arch}"
 
     if [ "${GARNET_DRY_RUN}" = "1" ]; then
-        printf 'ARCH=%s BASELINE=%s CORE_OPT=%s OBJC_OPT=%s MARCH=%s LTO_COMPILE=%s LTO_LINK=%s DEAD_STRIP=off\n' \
+        printf 'ARCH=%s BASELINE=%s CORE_OPT=%s OBJC_OPT=%s DEBUG_INFO=-gline-tables-only MARCH=%s LTO_COMPILE=%s LTO_LINK=%s DEAD_STRIP=off\n' \
             "${arch}" "${GARNET_OPT_BASELINE}" "${GM_CORE_OPT}" "${GM_OBJC_OPT}" \
             "${GM_ARCH_MARCH:-none}" "${GM_LTO_COMPILE:-none}" "${GM_LTO_LINK:-none}"
         return 0
@@ -210,7 +210,7 @@ build_arch() {
         src="$1"
         base="$(basename "${src}" .c)"
         # shellcheck disable=SC2086
-        exec clang -arch "${GM_ARCH}" ${GM_ARCH_MARCH} -std=c11 ${GM_CORE_OPT} ${GM_LTO_COMPILE} \
+        exec clang -arch "${GM_ARCH}" ${GM_ARCH_MARCH} -std=c11 ${GM_CORE_OPT} -gline-tables-only ${GM_LTO_COMPILE} \
             -fvisibility=hidden -Wall -Wextra -Werror -DGM_HAS_VULKAN=1 \
             -I"${GM_SCRIPT_DIR}" -I"${GM_SCRIPT_DIR}/core" \
             -I"${GM_REPO_ROOT}/src/garnet/src" ${GM_VK_INC_FLAGS} \
@@ -224,7 +224,7 @@ build_arch() {
         src="$1"
         base="$(basename "${src}" .m)"
         # shellcheck disable=SC2086
-        exec clang -arch "${GM_ARCH}" ${GM_ARCH_MARCH} -fobjc-arc ${GM_OBJC_OPT} ${GM_LTO_COMPILE} \
+        exec clang -arch "${GM_ARCH}" ${GM_ARCH_MARCH} -fobjc-arc ${GM_OBJC_OPT} -gline-tables-only ${GM_LTO_COMPILE} \
             -fvisibility=hidden \
             -I"${GM_SCRIPT_DIR}" -I"${GM_SCRIPT_DIR}/core" \
             -I"${GM_REPO_ROOT}/src/garnet/src" -I"${GM_REPO_ROOT}/src/garnet-fx" ${GM_VK_INC_FLAGS} \

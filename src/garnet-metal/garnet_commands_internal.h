@@ -169,10 +169,10 @@ typedef struct {
 - (void)rdna4DeferFramebuffer:(VkFramebuffer)fb renderPass:(VkRenderPass)rp;
 - (void)rdna4DeferQueryPool:(VkQueryPool)qp;
 - (void)rdna4Fail:(id)err;
-- (NSError *)rdna4Error GM_OBJC_DIRECT;
-- (void)rdna4Retain:(id)obj GM_OBJC_DIRECT;
+- (NSError *)rdna4Error;
+- (void)rdna4Retain:(id)obj;
 - (void)rdna4RetainEncoded:(id)obj;
-- (void)rdna4RetainArgument:(id)obj GM_OBJC_DIRECT;
+- (void)rdna4RetainArgument:(id)obj;
 - (void)rdna4UseResource:(id)resource usage:(MTLResourceUsage)usage GM_OBJC_DIRECT;
 - (void)rdna4UseHeap:(id)heap GM_OBJC_DIRECT;
 - (void)rdna4UpdateFence:(id<MTLFence>)fence;
@@ -181,7 +181,7 @@ typedef struct {
 - (void)rdna4ArgumentCheckpoint GM_OBJC_DIRECT;
 - (void)rdna4ArgumentWriteRanges:(id)buf ranges:(NSArray<NSValue *> *)ranges candidates:(NSSet *)cands;
 - (VkDescriptorSet)rdna4AllocSet:(VkDescriptorSetLayout)l GM_OBJC_DIRECT;
-- (void)rdna4CBRead:(id)res GM_OBJC_DIRECT;
+- (void)rdna4CBRead:(id)res;
 - (BOOL)rdna4IOFirstTouch:(RDNA4Texture *)tex;
 - (void)rdna4DispNote:(RDNA4Texture *)tex bits:(uint32_t)bits pso:(id)pso;
 - (BOOL)rdna4EncodeOrderedHostAction:(BOOL (^)(NSError **))action error:(NSError **)error;
@@ -205,7 +205,7 @@ typedef struct {
 - (void)rdna4BindArguments:(const RDNA4ArgumentTables *)tables point:(VkPipelineBindPoint)point layout:(VkPipelineLayout)layout;
 - (void)rdna4CopyArgumentSets:(VkDescriptorSet [3])outSets;
 - (BOOL)rdna4FillSet:(VkDescriptorSet)set bindings:(const RDNA4PB *)pb count:(uint32_t)n state:(const RDNA4StageState *)st stage:(const char *)nm;
-- (BOOL)rdna4Bytes:(const void *)bytes length:(NSUInteger)len buffer:(RDNA4Buffer * __strong *)bufOut offset:(NSUInteger *)offOut GM_OBJC_DIRECT;
+- (BOOL)rdna4Bytes:(const void *)bytes length:(NSUInteger)len buffer:(RDNA4Buffer * __strong *)bufOut offset:(NSUInteger *)offOut;
 - (void)rdna4IOWritten:(RDNA4Texture *)t;
 - (void)rdna4FlushEventWrites:(VkCommandBuffer)cmd;
 - (BOOL)rdna4Finish:(NSError **)err;

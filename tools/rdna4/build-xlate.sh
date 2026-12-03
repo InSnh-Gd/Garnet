@@ -77,7 +77,8 @@ fi
 
 CARGO_LTO="$LTO_MODE"
 CARGO_CGU=""
-if [ "$BASELINE" != "1" ] && [ "$LTO_MODE" != "off" ]; then
+# Keep multi-CGU backend parallelism for ThinLTO; serialize to CGU=1 only for release Fat LTO.
+if [ "$BASELINE" != "1" ] && [ "$LTO_MODE" = "fat" ]; then
     CARGO_CGU="1"
 fi
 # Always preserve panic=unwind to protect C FFI catch_unwind boundaries.

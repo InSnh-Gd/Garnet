@@ -23,7 +23,7 @@ def run_checker(target: pathlib.Path) -> subprocess.CompletedProcess[str]:
 
 
 def main() -> int:
-    # 1. Production src/garnet-metal must pass with zero violations.
+    # 1. Production src/garnet-metal (including tests/) must pass with zero violations.
     prod = run_checker(METAL_DIR)
     assert prod.returncode == 0, f"production tree failed: {prod.stdout}\n{prod.stderr}"
     assert "PASS" in prod.stdout, prod.stdout
@@ -87,7 +87,52 @@ def main() -> int:
         assert res.returncode != 0, "expected @protocol collision to fail"
         assert "rdna4ProtoMethod" in res.stderr, res.stderr
 
-    print("check-objc-direct-test: PASS (5 cases)")
+        # 6. Negative test: direct method implemented on >1 class (subclass override or mock) MUST fail closed.
+        multi_bad = base / "multi-class-collision"
+        (multi_bad / "tests").mkdir(parents=True)
+        (multi_bad / "a.h").write_text(
+            "@interface Cmd : NSObject\n- (BOOL)rdna4Upload:(const void *)p\n    length:(int)n GM_OBJC_DIRECT;\n@end\n",
+            encoding="utf-8",
+        )
+        (multi_bad / "tests/mock.m").write_text(
+            "@implementation MockCmd\n- (BOOL)rdna4Upload:(const void *)p\n    length:(int)n { return YES; }\n@end\n",
+            encoding="utf-8",
+        )
+        res = run_checker(multi_bad)
+        assert res.returncode != 0, "expected multi-class direct collision to fail"
+        assert "MockCmd" in res.stderr and "rdna4Upload:length:" in res.stderr, res.stderr
+
+        # 7. Negative test: direct method called on NSArray subscript receiver MUST fail closed.
+        sub_bad = base / "subscript-receiver"
+        sub_bad.mkdir()
+        (sub_bad / "a.h").write_text(
+            "@interface Smp : NSObject\n- (BOOL)rdna4PixCoord GM_OBJC_DIRECT;\n@end\n",
+            encoding="utf-8",
+        )
+        (sub_bad / "b.m").write_text(
+            "BOOL v = [row[1] rdna4PixCoord];\n",
+            encoding="utf-8",
+        )
+        res = run_checker(sub_bad)
+        assert res.returncode != 0, "expected subscript/id receiver to fail"
+        assert "rdna4PixCoord" in res.stderr and "subscript" in res.stderr, res.stderr
+
+        # 8. Negative test: direct method called on explicit (id) receiver MUST fail closed.
+        id_bad = base / "id-cast-receiver"
+        id_bad.mkdir()
+        (id_bad / "a.h").write_text(
+            "@interface Smp : NSObject\n- (void)rdna4FastPin:(int)x GM_OBJC_DIRECT;\n@end\n",
+            encoding="utf-8",
+        )
+        (id_bad / "b.m").write_text(
+            "[(id)obj rdna4FastPin:1];\n",
+            encoding="utf-8",
+        )
+        res = run_checker(id_bad)
+        assert res.returncode != 0, "expected (id) receiver to fail"
+        assert "rdna4FastPin:" in res.stderr and "(id)" in res.stderr, res.stderr
+
+    print("check-objc-direct-test: PASS (8 cases)")
     return 0
 
 
