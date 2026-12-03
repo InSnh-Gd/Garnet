@@ -151,6 +151,8 @@ constexpr bool selector_wire_args_ok(uint32_t rawSel,
 #include <IOKit/IOUserClient.h>
 #include "amd/native_s1c.h"
 
+class GarnetDriver;
+
 class IOAccelGarnetNativeClient : public IOUserClient {
     OSDeclareDefaultStructors(IOAccelGarnetNativeClient)
 
@@ -185,7 +187,9 @@ private:
     void leaveClientOp() const;
 
     task_t            fTask           { nullptr };
+    GarnetDriver     *fDriver         { nullptr };
     IOUserClient     *fDelegateClient { nullptr };
+    uint32_t          fDeviceIndex    { 0u };
     uint32_t          fRoute          { 0u };
     uint32_t          fRole           { 0u };
     volatile uint32_t fOpen           { 0u };

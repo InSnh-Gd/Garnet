@@ -1,5 +1,6 @@
 // dcn_vrr.cpp: Kernel runtime wrapper for DCN 4.01 VRR / FreeSync timing & SDP control.
 #include "dcn_vrr.h"
+#include "dcn.hpp"
 #include "../amd/rdna4_log.h"
 
 #include <IOKit/IOLib.h>
@@ -67,6 +68,7 @@ bool vrrApply(IOService *fb, VrrRuntimeState &st,
 	}
 	if (!out.found || !st.caps.supported) {
 		st.active = false;
+	vrrPacingDisable();
 		strlcpy(st.stateText, "unsupported", sizeof(st.stateText));
 		vrrPublishProperties(fb, st);
 		return false;
@@ -75,6 +77,7 @@ bool vrrApply(IOService *fb, VrrRuntimeState &st,
 	st.bounds = rdna4vrr::computeVrrTimingBounds(activeTiming, st.caps);
 	if (!st.bounds.valid) {
 		st.active = false;
+	vrrPacingDisable();
 		snprintf(st.stateText, sizeof(st.stateText),
 		         "standby (range=%s outside active mode)", st.rangeText);
 		vrrPublishProperties(fb, st);
@@ -85,6 +88,7 @@ bool vrrApply(IOService *fb, VrrRuntimeState &st,
 	    rdna4vrr::configureVrrHardware(hw, out, st.bounds, /*forceLockOnEvent=*/false);
 	if (!r.ok) {
 		st.active = false;
+	vrrPacingDisable();
 		snprintf(st.stateText, sizeof(st.stateText),
 		         "error (OTG%u DIG%u)", out.otg, out.dig);
 		vrrPublishProperties(fb, st);
@@ -94,6 +98,9 @@ bool vrrApply(IOService *fb, VrrRuntimeState &st,
 	st.active = true;
 	st.otg = r.otg;
 	st.dig = r.dig;
+	vrrPacingConfigure(st.bounds.effectiveMinHz, st.bounds.effectiveMaxHz,
+	                   st.bounds.vTotalMin, st.bounds.vTotalMax, st.bounds.nominalVTotal,
+	                   activeTiming.pixelClockHz, activeTiming.hTotal());
 	snprintf(st.stateText, sizeof(st.stateText),
 	         "active (%s OTG%u DIG%u %u-%uHz vtotal=%u..%u lfc=%u)",
 	         out.isDp ? "DP" : "HDMI", r.otg, r.dig,
@@ -115,6 +122,7 @@ void vrrTeardown(IOService *fb, VrrRuntimeState &st,
 		                     reason ? reason : "teardown", st.otg, st.dig);
 	}
 	st.active = false;
+	vrrPacingDisable();
 	if (!st.gateEnabled) {
 		snprintf(st.stateText, sizeof(st.stateText), "off (garnet-vrr=0; range=%s)", st.rangeText);
 	} else {

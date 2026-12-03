@@ -14,11 +14,19 @@
 
 namespace rdna4dcn {
 
-DcnState gDcn;
+DcnState gDcnInstances[garnet_inst::kMaxGarnetGpus];
+DcnState &gDcn = gDcnInstances[0];
 
 ScanState gScan;
 
-rdna4lr_ro gLr {};
+rdna4lr_ro gLrInstances[garnet_inst::kMaxGarnetGpus] {};
+rdna4lr_ro &gLr = gLrInstances[0];
+
+static inline uint32_t dcn_gpu_slot(const GarnetDriver *owner) {
+    if (!owner) return 0u;
+    const uint32_t idx = owner->gpuInstanceIndex();
+    return idx < garnet_inst::kMaxGarnetGpus ? idx : 0u;
+}
 
 uint32_t lr_rreg(void *ctx, uint32_t absDword) {
     return amdgpu::RREG32(*static_cast<amdgpu::DeviceContext *>(ctx), absDword);
@@ -478,32 +486,48 @@ void attach(GarnetDriver *owner) {
     (void)odmCombineLatchedOn();
     (void)dpMstLatchedOn();
     (void)hdmiFrlLatchedOn();
-    if (!owner || gLr.state != RDNA4LR_NONE) return;
+    if (!owner) return;
+    const uint32_t gpuIdx = dcn_gpu_slot(owner);
+    rdna4lr_ro &lr = gLrInstances[gpuIdx];
+    if (lr.state != RDNA4LR_NONE) return;
     amdgpu::DeviceContext *dev = owner->deviceContext();
     if (!dev || !dev->rmmio || dev->rmmioSize == 0) {
-        RDNA4LOG("dcn: read-only raster unavailable (BAR5 unmapped)");
+        RDNA4LOG("dcn: read-only raster unavailable on gpu=%u (BAR5 unmapped)", gpuIdx);
         return;
     }
     const IpDiscovery &disc = owner->ipDisc();
     IpDiscovery::IpEntry dmu {};
     if (!disc.isValid() || !disc.findIp(IpDiscovery::HwDmu, 0, dmu) || dmu.numBases < DCN41_NUM_SEGS) {
-        RDNA4LOG("dcn: read-only raster unavailable (missing DMU %u segments)", DCN41_NUM_SEGS);
+        RDNA4LOG("dcn: read-only raster unavailable on gpu=%u (missing DMU %u segments)", gpuIdx, DCN41_NUM_SEGS);
         return;
     }
     uint32_t seg[DCN41_NUM_SEGS];
     for (uint32_t idx = 0u; idx < DCN41_NUM_SEGS; ++idx) {
         seg[idx] = dmu.bases[idx];
     }
-    const uint32_t built = rdna4lr_ro_build(&gLr, dev, lr_rreg, seg, static_cast<uint32_t>(dev->rmmioSize / 4));
-    RDNA4LOG("dcn: read-only raster %s (rc=%d segs=%08x %08x %08x %08x %08x)",
-             built ? "ready" : "failed", gLr.init_rc,
+    const uint32_t built = rdna4lr_ro_build(&lr, dev, lr_rreg, seg, static_cast<uint32_t>(dev->rmmioSize / 4));
+    RDNA4LOG("dcn: gpu=%u read-only raster %s (rc=%d segs=%08x %08x %08x %08x %08x)",
+             gpuIdx, built ? "ready" : "failed", lr.init_rc,
              seg[0], seg[1], seg[2], seg[3], seg[4]);
+}
+
+void detach(GarnetDriver *owner) {
+    if (!owner) return;
+    const uint32_t gpuIdx = dcn_gpu_slot(owner);
+    DcnState &st = gDcnInstances[gpuIdx];
+    if (st.owner == owner) {
+        __atomic_store_n(&st.armed, false, __ATOMIC_RELEASE);
+        st = DcnState{};
+    }
+    gLrInstances[gpuIdx] = rdna4lr_ro{};
+    (void)garnet_registry_attach_dcn(gpuIdx, nullptr);
 }
 
 static uint32_t arm_display_locked(GarnetDriver *owner);
 
 uint32_t bind(GarnetDriver *owner) {
-    if (__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) return 0u;
+    const uint32_t gpuIdx = dcn_gpu_slot(owner);
+    if (__atomic_load_n(&gDcnInstances[gpuIdx].armed, __ATOMIC_ACQUIRE)) return 0u;
     static IOLock *bindLock = nullptr;
     if (!bindLock) {
         IOLock *fresh = IOLockAlloc();
@@ -519,68 +543,71 @@ uint32_t bind(GarnetDriver *owner) {
 }
 
 static uint32_t arm_display_locked(GarnetDriver *owner) {
-    if (gDcn.armed) return 0u;
     if (!owner) return 1u;
+    const uint32_t gpuIdx = dcn_gpu_slot(owner);
+    DcnState &st = gDcnInstances[gpuIdx];
+    if (st.armed) return 0u;
 
-    gDcn.owner = owner;
-    gDcn.dev = owner->deviceContext();
-    if (!gDcn.dev || !gDcn.dev->rmmio || gDcn.dev->rmmioSize == 0) {
-        RDNA4LOG("dcn: BAR5 unavailable; display control inactive");
+    st.owner = owner;
+    st.dev = owner->deviceContext();
+    if (!st.dev || !st.dev->rmmio || st.dev->rmmioSize == 0) {
+        RDNA4LOG("dcn: gpu=%u BAR5 unavailable; display control inactive", gpuIdx);
         return 2u;
     }
 
     const IpDiscovery &disc = owner->ipDisc();
     if (!disc.isValid()) {
-        RDNA4LOG("dcn: IP discovery invalid; display control inactive");
+        RDNA4LOG("dcn: gpu=%u IP discovery invalid; display control inactive", gpuIdx);
         return 3u;
     }
     IpDiscovery::IpEntry dmu {};
     if (!disc.findIp(IpDiscovery::HwDmu, 0, dmu) || dmu.numBases < DCN41_NUM_SEGS) {
-        RDNA4LOG("dcn: DMU entry missing %u segments; display control inactive", DCN41_NUM_SEGS);
+        RDNA4LOG("dcn: gpu=%u DMU entry missing %u segments; display control inactive", gpuIdx, DCN41_NUM_SEGS);
         return 4u;
     }
     for (uint32_t idx = 0u; idx < DCN41_NUM_SEGS; ++idx) {
-        gDcn.seg[idx] = dmu.bases[idx];
+        st.seg[idx] = dmu.bases[idx];
     }
 
-    const uint32_t mmioDwords = static_cast<uint32_t>(gDcn.dev->rmmioSize / 4);
-    const int allowRc = dcn41_allow_init(&gDcn.allow, gDcn.seg, mmioDwords);
+    const uint32_t mmioDwords = static_cast<uint32_t>(st.dev->rmmioSize / 4);
+    const int allowRc = dcn41_allow_init(&st.allow, st.seg, mmioDwords);
     if (allowRc != DCN41_ALLOW_OK) {
-        RDNA4LOG("dcn: allowlist init rejected (%s) segs=%08x %08x %08x %08x %08x dwords=%u",
-                 dcn41_allow_reason_name(allowRc), gDcn.seg[0], gDcn.seg[1], gDcn.seg[2],
-                 gDcn.seg[3], gDcn.seg[4], mmioDwords);
-        gDcn.initStatus = 5u;
+        RDNA4LOG("dcn: gpu=%u allowlist init rejected (%s) segs=%08x %08x %08x %08x %08x dwords=%u",
+                 gpuIdx, dcn41_allow_reason_name(allowRc), st.seg[0], st.seg[1], st.seg[2],
+                 st.seg[3], st.seg[4], mmioDwords);
+        st.initStatus = 5u;
         return 5u;
     }
 
-    const int devRc = dcn41_dev_init(&gDcn.d, &gDcn, dcn_rreg, dcn_wreg, dcn_udelay,
-                                     gDcn.seg, mmioDwords, 0u);
+    const int devRc = dcn41_dev_init(&st.d, &st, dcn_rreg, dcn_wreg, dcn_udelay,
+                                     st.seg, mmioDwords, 0u);
     if (devRc != DCN41_OK) {
-        RDNA4LOG("dcn: dcn41_dev_init failed (%d)", devRc);
-        gDcn.initStatus = 6u;
+        RDNA4LOG("dcn: gpu=%u dcn41_dev_init failed (%d)", gpuIdx, devRc);
+        st.initStatus = 6u;
         return 6u;
     }
 
     // Constrain scanout flip targets to the hardware-configured FB MC aperture.
-    const uint32_t fbBaseReg = amdgpu::RREG32(*gDcn.dev, gDcn.seg[2] + 0x475u);
-    const uint32_t fbTopReg = amdgpu::RREG32(*gDcn.dev, gDcn.seg[2] + 0x476u);
+    const uint32_t fbBaseReg = amdgpu::RREG32(*st.dev, st.seg[2] + 0x475u);
+    const uint32_t fbTopReg = amdgpu::RREG32(*st.dev, st.seg[2] + 0x476u);
     if (fbTopReg > fbBaseReg) {
-        (void)dcn41_dev_set_scanout_window(&gDcn.d,
+        (void)dcn41_dev_set_scanout_window(&st.d,
                                            static_cast<uint64_t>(fbBaseReg) << 24,
                                            (static_cast<uint64_t>(fbTopReg) + 1u) << 24);
     }
 
-    __atomic_store_n(&gDcn.armed, true, __ATOMIC_RELEASE);
-    gDcn.initStatus = 0u;
-    RDNA4LOG("dcn: display layer armed segs=%08x %08x %08x %08x %08x bar5=%u dw allow=%u/%u",
-             gDcn.seg[0], gDcn.seg[1], gDcn.seg[2], gDcn.seg[3], gDcn.seg[4], mmioDwords,
+    __atomic_store_n(&st.armed, true, __ATOMIC_RELEASE);
+    st.initStatus = 0u;
+    (void)garnet_registry_attach_dcn(gpuIdx, &st);
+    RDNA4LOG("dcn: gpu=%u display layer armed segs=%08x %08x %08x %08x %08x bar5=%u dw allow=%u/%u",
+             gpuIdx, st.seg[0], st.seg[1], st.seg[2], st.seg[3], st.seg[4], mmioDwords,
              dcn41_allow_range_count(), dcn41_allow_total_dwords());
 
-    if (!gDcn.goldenValid && amdgpu::native_s1b_state().gate == rdna4native::kGateOn) {
+    if (gpuIdx == 0u && !st.goldenValid && amdgpu::native_s1b_state().gate == rdna4native::kGateOn) {
         const int activeOtg = lit_otg();
         if (activeOtg >= 0 &&
-            dcn41_otg_read_timing(&gDcn.d, static_cast<uint32_t>(activeOtg), &gDcn.golden) == DCN41_OK) {
-            gDcn.goldenValid = true;
+            dcn41_otg_read_timing(&st.d, static_cast<uint32_t>(activeOtg), &st.golden) == DCN41_OK) {
+            st.goldenValid = true;
             RDNA4LOG("dcn: captured boot timing snapshot on OTG %d", activeOtg);
         }
     }
@@ -776,6 +803,37 @@ uint32_t flip_prepare() {
 
 void scanEscape(const char *reason);
 void scanLogState();
+
+bool ihEntryForGpu(uint32_t gpuIdx, uint32_t clientId, uint32_t srcId, uint32_t srcData0) {
+    if (gpuIdx == 0u) {
+        return ihEntry(clientId, srcId, srcData0);
+    }
+    if (clientId != DCN41_IH_CLIENT_DCE) return false;
+    if (gpuIdx >= garnet_inst::kMaxGarnetGpus) return true;
+    DcnState &st = gDcnInstances[gpuIdx];
+    if (!__atomic_load_n(&st.armed, __ATOMIC_ACQUIRE)) {
+        ++st.dceEntries;
+        ++st.dceUnclassified;
+        return true;
+    }
+    const struct dcn41_irq evt = dcn41_ih_to_irq(clientId, srcId, srcData0);
+    ++st.dceEntries;
+    if (evt.kind == DCN41_IRQ_NONE) {
+        ++st.dceUnclassified;
+        return true;
+    }
+    st.tag = "irqack";
+    if (dcn41_irq_ack(&st.d, evt) != DCN41_OK) {
+        ++st.ackFailures;
+    }
+    if (evt.kind == DCN41_IRQ_VUPDATE_NO_LOCK && evt.inst < DCN41_NUM_PIPES) {
+        ++st.dceVupdate[evt.inst];
+        garnet_primary_fb_notify_vbl_for_gpu(gpuIdx, evt.inst);
+    } else if ((evt.kind == DCN41_IRQ_HPD || evt.kind == DCN41_IRQ_HPD_RX) && evt.inst < DCN41_NUM_HPD) {
+        garnet_primary_fb_notify_hpd_for_gpu(gpuIdx, evt.inst, evt.kind == DCN41_IRQ_HPD_RX, true);
+    }
+    return true;
+}
 
 bool ihEntry(uint32_t clientId, uint32_t srcId, uint32_t srcData0) {
     if (clientId != DCN41_IH_CLIENT_DCE) return false;

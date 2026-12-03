@@ -92,7 +92,8 @@ IOReturn kcq_submit(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint3
     return kIOReturnSuccess;
 }
 
-IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired) {
+IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired,
+                  const bool *abortFlag) {
     __atomic_fetch_add(&gKcqWaitCount, 1ull, __ATOMIC_RELAXED);
     const uint64_t startNs = n1c_now_ns();
     const uint64_t capNs = wait_timeout_ns(timeoutNs);
@@ -111,6 +112,7 @@ IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired) 
             return kIOReturnSuccess;
         }
         if (n1c_hung()) return kIOReturnAborted;
+        if (abortFlag && __atomic_load_n(abortFlag, __ATOMIC_ACQUIRE)) return kIOReturnAborted;
 
         const uint64_t elapsed = (nowNs >= startNs) ? (nowNs - startNs) : 0ull;
         if (elapsed >= capNs) {

@@ -167,6 +167,7 @@ bool scanIrq(const struct dcn41_irq &irq, uint64_t nowNs, int *ar) {
 
 	if (irq.kind == DCN41_IRQ_VUPDATE_NO_LOCK && irq.inst == gScan.otg) {
 		gScan.vupdates += 1ULL;
+		rdna4vrrpace::observe_vbl(gScan.vrrPacer, nowNs);
 		if (!gScan.restoring && !scan_poll_locked(true)) {
 			rdna4scan::note_vupdate_no_latch(gScan.tbl);
 		}
@@ -962,7 +963,54 @@ uint32_t scanRegister(bool boVis,
 	return rc;
 }
 
+void vrrPacingConfigure(uint32_t minHz,
+                        uint32_t maxHz,
+                        uint32_t vTotalMin,
+                        uint32_t vTotalMax,
+                        uint32_t nominalVTotal,
+                        uint64_t pixelClockHz,
+                        uint64_t hTotal) {
+	IOLock *mtx = scan_lock();
+	if (mtx == nullptr) return;
+	rdna4vrrpace::PacerConfig cfg {};
+	cfg.enabled       = true;
+	cfg.minRefreshHz  = minHz;
+	cfg.maxRefreshHz  = maxHz;
+	cfg.vTotalMin     = vTotalMin;
+	cfg.vTotalMax     = vTotalMax;
+	cfg.nominalVTotal = nominalVTotal;
+	cfg.pixelClockHz  = pixelClockHz;
+	cfg.hTotal        = hTotal;
+	IOLockLock(mtx);
+	(void)rdna4vrrpace::init(gScan.vrrPacer, cfg);
+	gScan.lastVrrPlan = rdna4vrrpace::PresentPlan{};
+	IOLockUnlock(mtx);
+}
+
+void vrrPacingDisable() {
+	IOLock *mtx = gScan.lock;
+	if (mtx == nullptr) return;
+	IOLockLock(mtx);
+	rdna4vrrpace::reset(gScan.vrrPacer);
+	gScan.lastVrrPlan = rdna4vrrpace::PresentPlan{};
+	IOLockUnlock(mtx);
+}
+
+void vrrPacingObserveVbl(uint32_t otg, uint64_t nowNs) {
+	IOLock *mtx = gScan.lock;
+	if (mtx == nullptr) return;
+	IOLockLock(mtx);
+	if (gScan.vrrPacer.configured && (!gScan.acquired || otg == gScan.otg)) {
+		rdna4vrrpace::observe_vbl(gScan.vrrPacer, nowNs);
+	}
+	IOLockUnlock(mtx);
+}
+
 uint32_t scanPresent(uint64_t slotIn, uint64_t flags, uint64_t out[3], uint32_t sessionId) {
+	return scanPresentAt(slotIn, flags, 0ULL, out, sessionId);
+}
+
+uint32_t scanPresentAt(uint64_t slotIn, uint64_t flags, uint64_t targetPresentNs, uint64_t out[3], uint32_t sessionId) {
 	using namespace rdna4scan;
 	rdna4_display_fast_txn fastTxn(false);
 	if (!fastTxn.ok) {
@@ -994,7 +1042,8 @@ uint32_t scanPresent(uint64_t slotIn, uint64_t flags, uint64_t out[3], uint32_t 
 			rc = kNotReady;
 			break;
 		}
-		gScan.lastActivityNs = now_ns();
+		const uint64_t presentNowNs = now_ns();
+		gScan.lastActivityNs = presentNowNs;
 		ScanGeom live {};
 		scan_read_geom(&live);
 		if (geom_check(live.w, live.h, live.pitchPx, live.fmt, live.sw, live.dcc) != kGeomOk ||
@@ -1055,6 +1104,16 @@ uint32_t scanPresent(uint64_t slotIn, uint64_t flags, uint64_t out[3], uint32_t 
 			gScan.refused += 1ULL;
 			rc = kBadArg;
 			break;
+		}
+		if (gScan.vrrPacer.configured && gDcn.armed) {
+			const rdna4vrrpace::PresentPlan plan =
+			    rdna4vrrpace::schedule_present(gScan.vrrPacer, presentNowNs, targetPresentNs);
+			gScan.lastVrrPlan = plan;
+			if (plan.valid && !plan.hysteresisHeld) {
+				constexpr uint32_t kSeg2Otg0VTotalMin = 0x1b30u;
+				gDcn.tag = "vrrpace";
+				dcn_wreg(&gDcn, otg_reg(kSeg2Otg0VTotalMin, gScan.otg), plan.targetVTotalReg & 0x7FFFu);
+			}
 		}
 		gDcn.tag = "scanflip";
 		const int flipRc = dcn41_hubp_program_flip(&gDcn.d, gScan.hubp, mcAddr, 0u, false, false);

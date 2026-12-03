@@ -15,6 +15,7 @@
 #include "GarnetNativeABI.h"
 #include "ipdiscovery.hpp"
 #include "amd/amdgpu_regs.h"
+#include "amd/garnet_instance_table.h"
 #include "amd/native_disp.h"
 #include "amd/native_disp_pure.h"
 #include "amd/native_s1b.h"
@@ -24,6 +25,7 @@
 #include "dcn41_hpd_pure.h"
 #include "dcn41_vbl_irq_pure.h"
 #include "scanout_pure.h"
+#include "vrr_pacing_pure.h"
 
 extern "C" {
 #include "dcn41.h"
@@ -41,6 +43,8 @@ extern "C" {
 
 void garnet_primary_fb_notify_vbl(uint32_t otgIdx);
 void garnet_primary_fb_notify_hpd(uint32_t hpdIdx, bool shortPulse, bool senseActive);
+void garnet_primary_fb_notify_vbl_for_gpu(uint32_t gpuIdx, uint32_t otgIdx);
+void garnet_primary_fb_notify_hpd_for_gpu(uint32_t gpuIdx, uint32_t hpdIdx, bool shortPulse, bool senseActive);
 
 bool rdna4_vram_read_mm(uint64_t vramOffset, uint32_t *dst, uint32_t dwords);
 bool rdna4_vram_write_mm(uint64_t vramOffset, const uint32_t *src, uint32_t dwords);
@@ -192,11 +196,15 @@ struct ScanState {
     uint64_t firstLatchNs { 0ULL };
     uint64_t lastLatchNs { 0ULL };
     uint64_t lastActivityNs { 0ULL };
+    rdna4vrrpace::PacerState vrrPacer {};
+    rdna4vrrpace::PresentPlan lastVrrPlan {};
 };
 
-extern DcnState gDcn;
+extern DcnState gDcnInstances[garnet_inst::kMaxGarnetGpus];
+extern rdna4lr_ro gLrInstances[garnet_inst::kMaxGarnetGpus];
+extern DcnState &gDcn;
 extern ScanState gScan;
-extern rdna4lr_ro gLr;
+extern rdna4lr_ro &gLr;
 
 uint64_t now_ns();
 bool dm_latched_on();

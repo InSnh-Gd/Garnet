@@ -19,8 +19,18 @@ struct BringupContext;
 extern IOLock *gVramMmLock;
 
 amdgpu::BringupContext &garnet_bringup_ctx(void);
+amdgpu::BringupContext *garnet_bringup_ctx_for_index(uint32_t gpuIdx);
 IOService *garnet_driver_pci(void);
 IOService *garnet_driver_service(void);
+IOService *garnet_driver_for_index_retained(uint32_t gpuIdx);
+IOService *garnet_driver_for_pci_reg_id_retained(uint64_t pciRegId);
+uint32_t   garnet_driver_count(void);
+bool       garnet_registry_claim_primary_fb(uint64_t pciRegId, IOService *fb, uint32_t *outIdx);
+void       garnet_registry_release_primary_fb(IOService *fb);
+IOService *garnet_registry_primary_fb_retained(void);
+IOService *garnet_registry_primary_fb_for_pci_retained(uint64_t pciRegId);
+IOService *garnet_registry_primary_fb_for_index_retained(uint32_t gpuIdx);
+bool       garnet_registry_attach_dcn(uint32_t gpuIdx, void *dcnState);
 bool garnet_probe_admit_pci(IOPCIDevice *pci, const char *who,
                             const amdgpu::AsicInfo **outAsic = nullptr,
                             uint16_t *outDevice = nullptr,

@@ -111,11 +111,32 @@ bool classify_caller(task_t task, void *securityID, uint32_t route,
     return true;
 }
 
-void bind_dcn_for_scanout() {
+GarnetDriver *retain_driver_for_provider(IOService *provider, uint32_t route) {
+    if (GarnetDriver *direct = OSDynamicCast(GarnetDriver, provider)) {
+        direct->retain();
+        return direct;
+    }
+    if (route == kRouteAccelerator && provider) {
+        if (IOService *parent = provider->getProvider()) {
+            const uint64_t regId = parent->getRegistryEntryID();
+            if (regId != 0ull) {
+                if (IOService *svc = garnet_driver_for_pci_reg_id_retained(regId)) {
+                    return static_cast<GarnetDriver *>(svc);
+                }
+            }
+        }
+    }
+    return static_cast<GarnetDriver *>(garnet_driver_service_retained());
+}
+
+void bind_dcn_for_scanout(GarnetDriver *drv) {
+    if (drv) {
+        (void)rdna4dcn::bind(drv);
+        return;
+    }
     IOService *drvSvc = garnet_driver_service_retained();
     if (!drvSvc) return;
-    GarnetDriver *drv = static_cast<GarnetDriver *>(drvSvc);
-    (void)rdna4dcn::bind(drv);
+    (void)rdna4dcn::bind(static_cast<GarnetDriver *>(drvSvc));
     drvSvc->release();
 }
 
@@ -128,44 +149,50 @@ void IOAccelGarnetNativeClient::latchBootArgs() {
 bool IOAccelGarnetNativeClient::openSession(IOService *provider, task_t task,
                                             void *securityID, uint32_t route) {
     if (!provider || !task) return false;
-    IOService *drvSvc = garnet_driver_service_retained();
-    if (!drvSvc) return false;
-    GarnetDriver *drv = static_cast<GarnetDriver *>(drvSvc);
+    GarnetDriver *drv = retain_driver_for_provider(provider, route);
+    if (!drv) return false;
 
     const bool providerOk = start_provider_ok(
         static_cast<Route>(route),
         provider == drv,
         provider == garnet_accel_link::accelerator());
     if (!providerOk) {
-        drvSvc->release();
+        drv->release();
         return false;
     }
 
     uint32_t role = kRoleNone;
     uint64_t appKey = 0ull;
     if (!classify_caller(task, securityID, route, &role, &appKey)) {
-        drvSvc->release();
+        drv->release();
         return false;
     }
 
     const bool isWs = (role == kRoleWindowServer);
     amdgpu::N1cRef ref {};
     const IOReturn rc = amdgpu::n1c_open(*drv->bringupContext(), isWs, &ref);
-    drvSvc->release();
-    if (rc != kIOReturnSuccess) return false;
+    if (rc != kIOReturnSuccess) {
+        drv->release();
+        return false;
+    }
+    const uint32_t devIdx = drv->gpuInstanceIndex();
+    ref.gpuIndex = (devIdx < garnet_inst::kMaxGarnetGpus) ? devIdx : 0u;
 
     if (role == kRoleApp || role == kRoleVideoHelper) {
         const IOReturn markRc = amdgpu::n1c_mark_app(ref, appKey);
         if (markRc != kIOReturnSuccess) {
             amdgpu::n1c_close(ref, "app-mark-refused");
+            drv->release();
             return false;
         }
     }
 
-    fTask      = task;
-    fRoute     = route;
-    fRole      = role;
-    fRef       = ref;
+    fDriver      = drv; // ownership of retained reference transferred to client
+    fDeviceIndex = ref.gpuIndex;
+    fTask        = task;
+    fRoute       = route;
+    fRole        = role;
+    fRef         = ref;
     __atomic_store_n(&fHelloDone, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&fInFlight, 0u, __ATOMIC_SEQ_CST);
     __atomic_store_n(&fOpen, 1u, __ATOMIC_SEQ_CST);
@@ -288,6 +315,10 @@ void IOAccelGarnetNativeClient::stop(IOService *provider) {
 
 void IOAccelGarnetNativeClient::free(void) {
     closeSession("free");
+    if (fDriver) {
+        fDriver->release();
+        fDriver = nullptr;
+    }
     super::free();
 }
 
@@ -441,7 +472,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
     }
 
     case RDNA4N_SEL_SCAN_QUERY: {
-        bind_dcn_for_scanout();
+        bind_dcn_for_scanout(fDriver);
         rdna4n_scan_query q {};
         const IOReturn rc = amdgpu::n1c_scan_query(fRef, &q);
         if (rc != kIOReturnSuccess) return rc;
@@ -451,25 +482,25 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
     }
 
     case RDNA4N_SEL_SCAN_ACQUIRE: {
-        bind_dcn_for_scanout();
+        bind_dcn_for_scanout(fDriver);
         return amdgpu::n1c_scan_acquire(fRef, args->scalarInput[0], args->scalarOutput);
     }
 
     case RDNA4N_SEL_SCAN_REGISTER: {
-        bind_dcn_for_scanout();
+        bind_dcn_for_scanout(fDriver);
         rdna4n_scan_reg in {};
         memcpy(&in, args->structureInput, sizeof(in));
         return amdgpu::n1c_scan_register(fRef, &in, args->scalarOutput);
     }
 
     case RDNA4N_SEL_SCAN_PRESENT: {
-        bind_dcn_for_scanout();
+        bind_dcn_for_scanout(fDriver);
         return amdgpu::n1c_scan_present(
             fRef, args->scalarInput[0], args->scalarInput[1], args->scalarOutput);
     }
 
     case RDNA4N_SEL_SCAN_STATUS: {
-        bind_dcn_for_scanout();
+        bind_dcn_for_scanout(fDriver);
         rdna4n_scan_status st {};
         const IOReturn rc = amdgpu::n1c_scan_status(fRef, &st);
         if (rc != kIOReturnSuccess) return rc;

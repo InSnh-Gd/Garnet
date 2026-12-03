@@ -30,7 +30,7 @@ struct Grant {
 };
 
 struct Stats {
-    uint32_t reuses = 0, binds = 0, steals = 0, flushes = 0, busy = 0, unbinds = 0, quarantines = 0;
+    uint32_t reuses = 0, binds = 0, steals = 0, flushes = 0, busy = 0, unbinds = 0, quarantines = 0, reclaims = 0;
 };
 
 class Pool {
@@ -263,6 +263,26 @@ public:
         slot.pinned = true;
         slot.quarantined = true;
         ++stats_.quarantines;
+        return true;
+    }
+
+    bool quarantineVmid(uint32_t vmid) {
+        if (!usable(vmid)) return false;
+        Slot &slot = slots_[vmid];
+        if (slot.quarantined) return false;
+        slot = Slot {};
+        slot.pinned = true;
+        slot.quarantined = true;
+        ++stats_.quarantines;
+        return true;
+    }
+
+    bool reclaimQuarantined(uint32_t vmid) {
+        if (!usable(vmid)) return false;
+        Slot &slot = slots_[vmid];
+        if (!slot.quarantined) return false;
+        slot = Slot {};
+        ++stats_.reclaims;
         return true;
     }
 

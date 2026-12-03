@@ -52,9 +52,9 @@ IOLock *gVramMmLock { nullptr };
 
 namespace {
 
-IOLock       *gDriverSingletonLock { nullptr };
-GarnetDriver *gActiveDriver        { nullptr };
-uint32_t      gWatchdogArmedThisBoot { 0u };
+IOLock                             *gInstanceRegistryLock { nullptr };
+garnet_inst::GarnetInstanceRegistry gGpuRegistry {};
+uint32_t                            gWatchdogArmedThisBoot { 0u };
 
 void ensure_lock_once(IOLock **slot) {
     if (__atomic_load_n(slot, __ATOMIC_ACQUIRE)) return;
@@ -65,20 +65,23 @@ void ensure_lock_once(IOLock **slot) {
 }
 
 void ensure_driver_locks() {
-    ensure_lock_once(&gDriverSingletonLock);
+    ensure_lock_once(&gInstanceRegistryLock);
     ensure_lock_once(&gVramMmLock);
 }
 
-void clear_active_driver(GarnetDriver *self) {
-    if (!gDriverSingletonLock) {
-        if (__atomic_load_n(&gActiveDriver, __ATOMIC_ACQUIRE) == self) {
-            __atomic_store_n(&gActiveDriver, nullptr, __ATOMIC_RELEASE);
-        }
+GarnetDriver *primary_driver_unlocked() {
+    return static_cast<GarnetDriver *>(gGpuRegistry.primaryDriver());
+}
+
+void release_driver_slot(GarnetDriver *self) {
+    if (!self) return;
+    if (!gInstanceRegistryLock) {
+        (void)gGpuRegistry.releaseDriver(self);
         return;
     }
-    IOLockLock(gDriverSingletonLock);
-    if (gActiveDriver == self) gActiveDriver = nullptr;
-    IOLockUnlock(gDriverSingletonLock);
+    IOLockLock(gInstanceRegistryLock);
+    (void)gGpuRegistry.releaseDriver(self);
+    IOLockUnlock(gInstanceRegistryLock);
 }
 
 uint32_t read_watchdog_nvram_count() {
@@ -136,29 +139,132 @@ uint64_t core_now_ns() {
 
 } // namespace
 
-// ---- GarnetDriverInternal.hpp global bridges -------------------------------
+// ---- GarnetDriverInternal.hpp per-instance & primary bridges ---------------
 amdgpu::BringupContext &garnet_bringup_ctx(void) {
     static amdgpu::BringupContext sEmpty {};
-    GarnetDriver *d = __atomic_load_n(&gActiveDriver, __ATOMIC_ACQUIRE);
+    GarnetDriver *d = nullptr;
+    if (gInstanceRegistryLock) {
+        IOLockLock(gInstanceRegistryLock);
+        d = primary_driver_unlocked();
+        IOLockUnlock(gInstanceRegistryLock);
+    }
     return d ? *d->bringupContext() : sEmpty;
 }
 
+amdgpu::BringupContext *garnet_bringup_ctx_for_index(uint32_t gpuIdx) {
+    if (!gInstanceRegistryLock) return nullptr;
+    IOLockLock(gInstanceRegistryLock);
+    GarnetDriver *d = static_cast<GarnetDriver *>(gGpuRegistry.driverAt(gpuIdx));
+    amdgpu::BringupContext *ctx = d ? d->bringupContext() : nullptr;
+    IOLockUnlock(gInstanceRegistryLock);
+    return ctx;
+}
+
 IOService *garnet_driver_pci(void) {
-    GarnetDriver *d = __atomic_load_n(&gActiveDriver, __ATOMIC_ACQUIRE);
-    return d ? d->pci() : nullptr;
+    if (!gInstanceRegistryLock) return nullptr;
+    IOLockLock(gInstanceRegistryLock);
+    GarnetDriver *d = primary_driver_unlocked();
+    IOService *pci = d ? d->pci() : nullptr;
+    IOLockUnlock(gInstanceRegistryLock);
+    return pci;
 }
 
 IOService *garnet_driver_service(void) {
-    return __atomic_load_n(&gActiveDriver, __ATOMIC_ACQUIRE);
+    if (!gInstanceRegistryLock) return nullptr;
+    IOLockLock(gInstanceRegistryLock);
+    GarnetDriver *d = primary_driver_unlocked();
+    IOLockUnlock(gInstanceRegistryLock);
+    return d;
 }
 
 IOService *garnet_driver_service_retained(void) {
-    if (!gDriverSingletonLock) return nullptr;
-    IOLockLock(gDriverSingletonLock);
-    GarnetDriver *d = gActiveDriver;
+    if (!gInstanceRegistryLock) return nullptr;
+    IOLockLock(gInstanceRegistryLock);
+    GarnetDriver *d = primary_driver_unlocked();
     if (d) d->retain();
-    IOLockUnlock(gDriverSingletonLock);
+    IOLockUnlock(gInstanceRegistryLock);
     return d;
+}
+
+IOService *garnet_driver_for_index_retained(uint32_t gpuIdx) {
+    if (!gInstanceRegistryLock) return nullptr;
+    IOLockLock(gInstanceRegistryLock);
+    GarnetDriver *d = static_cast<GarnetDriver *>(gGpuRegistry.driverAt(gpuIdx));
+    if (d) d->retain();
+    IOLockUnlock(gInstanceRegistryLock);
+    return d;
+}
+
+IOService *garnet_driver_for_pci_reg_id_retained(uint64_t pciRegId) {
+    if (!gInstanceRegistryLock || pciRegId == 0ull) return nullptr;
+    IOLockLock(gInstanceRegistryLock);
+    GarnetDriver *d = static_cast<GarnetDriver *>(gGpuRegistry.driverForPciRegId(pciRegId));
+    if (d) d->retain();
+    IOLockUnlock(gInstanceRegistryLock);
+    return d;
+}
+
+uint32_t garnet_driver_count(void) {
+    if (!gInstanceRegistryLock) return 0u;
+    IOLockLock(gInstanceRegistryLock);
+    const uint32_t count = gGpuRegistry.activeDriverCount();
+    IOLockUnlock(gInstanceRegistryLock);
+    return count;
+}
+
+bool garnet_registry_claim_primary_fb(uint64_t pciRegId, IOService *fb, uint32_t *outIdx) {
+    ensure_driver_locks();
+    if (!gInstanceRegistryLock || !fb || pciRegId == 0ull) return false;
+    IOLockLock(gInstanceRegistryLock);
+    const bool ok = gGpuRegistry.claimPrimaryFb(pciRegId, fb, outIdx);
+    IOLockUnlock(gInstanceRegistryLock);
+    return ok;
+}
+
+void garnet_registry_release_primary_fb(IOService *fb) {
+    if (!fb) return;
+    if (!gInstanceRegistryLock) {
+        (void)gGpuRegistry.releasePrimaryFb(fb);
+        return;
+    }
+    IOLockLock(gInstanceRegistryLock);
+    (void)gGpuRegistry.releasePrimaryFb(fb);
+    IOLockUnlock(gInstanceRegistryLock);
+}
+
+IOService *garnet_registry_primary_fb_retained(void) {
+    if (!gInstanceRegistryLock) return nullptr;
+    IOLockLock(gInstanceRegistryLock);
+    IOService *fb = static_cast<IOService *>(gGpuRegistry.primaryFb());
+    if (fb) fb->retain();
+    IOLockUnlock(gInstanceRegistryLock);
+    return fb;
+}
+
+IOService *garnet_registry_primary_fb_for_pci_retained(uint64_t pciRegId) {
+    if (!gInstanceRegistryLock || pciRegId == 0ull) return nullptr;
+    IOLockLock(gInstanceRegistryLock);
+    IOService *fb = static_cast<IOService *>(gGpuRegistry.primaryFbForPciRegId(pciRegId));
+    if (fb) fb->retain();
+    IOLockUnlock(gInstanceRegistryLock);
+    return fb;
+}
+
+IOService *garnet_registry_primary_fb_for_index_retained(uint32_t gpuIdx) {
+    if (!gInstanceRegistryLock) return nullptr;
+    IOLockLock(gInstanceRegistryLock);
+    IOService *fb = static_cast<IOService *>(gGpuRegistry.primaryFbAt(gpuIdx));
+    if (fb) fb->retain();
+    IOLockUnlock(gInstanceRegistryLock);
+    return fb;
+}
+
+bool garnet_registry_attach_dcn(uint32_t gpuIdx, void *dcnState) {
+    if (!gInstanceRegistryLock) return false;
+    IOLockLock(gInstanceRegistryLock);
+    const bool ok = gGpuRegistry.attachDcnState(gpuIdx, dcnState);
+    IOLockUnlock(gInstanceRegistryLock);
+    return ok;
 }
 
 bool garnet_probe_admit_pci(IOPCIDevice *pci, const char *who,
@@ -208,31 +314,48 @@ bool garnet_probe_admit_pci(IOPCIDevice *pci, const char *who,
 }
 
 uint32_t rdna4_gc_base(void) {
-    GarnetDriver *d = __atomic_load_n(&gActiveDriver, __ATOMIC_ACQUIRE);
-    if (!d || !d->deviceContext()) return 0u;
-    return d->deviceContext()->ip.getBase(amdgpu::IPBlock::GC, 0);
+    IOService *svc = garnet_driver_service_retained();
+    if (!svc) return 0u;
+    GarnetDriver *d = static_cast<GarnetDriver *>(svc);
+    const uint32_t base = d->deviceContext() ? d->deviceContext()->ip.getBase(amdgpu::IPBlock::GC, 0) : 0u;
+    svc->release();
+    return base;
 }
 
 uint32_t rdna4_reg_read32(uint32_t reg) {
-    GarnetDriver *d = __atomic_load_n(&gActiveDriver, __ATOMIC_ACQUIRE);
-    return d ? d->mmioRead32(reg) : 0xFFFFFFFFu;
+    IOService *svc = garnet_driver_service_retained();
+    if (!svc) return 0xFFFFFFFFu;
+    const uint32_t val = static_cast<GarnetDriver *>(svc)->mmioRead32(reg);
+    svc->release();
+    return val;
 }
 
 bool rdna4_vram_read_mm(uint64_t vramOffset, uint32_t *dst, uint32_t dwords) {
-    GarnetDriver *d = __atomic_load_n(&gActiveDriver, __ATOMIC_ACQUIRE);
-    return d ? d->vramReadMM(vramOffset, dst, dwords) : false;
+    IOService *svc = garnet_driver_service_retained();
+    if (!svc) return false;
+    const bool ok = static_cast<GarnetDriver *>(svc)->vramReadMM(vramOffset, dst, dwords);
+    svc->release();
+    return ok;
 }
 
 bool rdna4_vram_write_mm(uint64_t vramOffset, const uint32_t *src, uint32_t dwords) {
-    GarnetDriver *d = __atomic_load_n(&gActiveDriver, __ATOMIC_ACQUIRE);
-    return d ? d->vramWriteMM(vramOffset, src, dwords) : false;
+    IOService *svc = garnet_driver_service_retained();
+    if (!svc) return false;
+    const bool ok = static_cast<GarnetDriver *>(svc)->vramWriteMM(vramOffset, src, dwords);
+    svc->release();
+    return ok;
 }
 
 uint32_t rdna4_vram_apple_dest_check(uint64_t off, uint64_t len) {
-    GarnetDriver *d = __atomic_load_n(&gActiveDriver, __ATOMIC_ACQUIRE);
-    if (!d || len == 0ull || off > ~0ull - len) return 1u;
-    if (d->bar0Limit != 0ull && off + len > d->bar0Limit) return 2u;
-    return 0u;
+    IOService *svc = garnet_driver_service_retained();
+    if (!svc || len == 0ull || off > ~0ull - len) {
+        if (svc) svc->release();
+        return 1u;
+    }
+    GarnetDriver *d = static_cast<GarnetDriver *>(svc);
+    const uint32_t rc = (d->bar0Limit != 0ull && off + len > d->bar0Limit) ? 2u : 0u;
+    svc->release();
+    return rc;
 }
 
 static bool gSdmaDccDefaultDone { false };
@@ -253,19 +376,22 @@ void rdna4_sdmadcc_default(void) {
         RDNA4LOG("sdmadcc: DEFAULT SKIPPED - garnet-sdmadcc=0");
         return;
     }
-    GarnetDriver *d = __atomic_load_n(&gActiveDriver, __ATOMIC_ACQUIRE);
+    IOService *drvSvc = garnet_driver_service_retained();
+    GarnetDriver *d = static_cast<GarnetDriver *>(drvSvc);
     if (!d || !d->deviceContext() || !d->deviceContext()->rmmio) {
+        if (drvSvc) drvSvc->release();
         RDNA4LOG("sdmadcc: DEFAULT SKIPPED - no DeviceContext");
         return;
     }
     auto &dev = *d->deviceContext();
     if (!dev.ip.isResolved(amdgpu::IPBlock::GC, 0)) {
+        drvSvc->release();
         RDNA4LOG("sdmadcc: DEFAULT SKIPPED - GC BASE_IDX 0 did not resolve");
         return;
     }
     const uint32_t gcBase0 = dev.ip.getBase(amdgpu::IPBlock::GC, 0);
     const uint32_t reg0 = gcBase0 + RDNA4_SDMA0_DCC_CNTL_OFF;
-    const uint32_t before = rdna4_reg_read32(reg0);
+    const uint32_t before = d->mmioRead32(reg0);
     if (before != 0xFFFFFFFFu) {
         if (!gSdmaDccCaptured) {
             gSdmaDccRestore = before;
@@ -274,11 +400,11 @@ void rdna4_sdmadcc_default(void) {
         const uint32_t target = rdna4_sdma_dcc_cleared(before);
         d->mmioWrite32(reg0, target);
         gSdmaDccDefaultDone = true;
-        (void)rdna4_reg_read32(reg0);
+        (void)d->mmioRead32(reg0);
     }
     if (dev.ip.isResolved(amdgpu::IPBlock::SDMA1)) {
         const uint32_t reg1 = gcBase0 + RDNA4_SDMA1_DCC_CNTL_OFF;
-        const uint32_t before1 = rdna4_reg_read32(reg1);
+        const uint32_t before1 = d->mmioRead32(reg1);
         if (before1 != 0xFFFFFFFFu) {
             if (!gSdma1DccCaptured) {
                 gSdma1DccRestore = before1;
@@ -286,9 +412,10 @@ void rdna4_sdmadcc_default(void) {
             }
             const uint32_t target1 = rdna4_sdma_dcc_cleared(before1);
             d->mmioWrite32(reg1, target1);
-            (void)rdna4_reg_read32(reg1);
+            (void)d->mmioRead32(reg1);
         }
     }
+    drvSvc->release();
 }
 
 // ---- GarnetDriver IOKit lifecycle ------------------------------------------
@@ -306,7 +433,7 @@ IOService *GarnetDriver::probe(IOService *provider, SInt32 *score) {
 bool GarnetDriver::start(IOService *provider) {
     if (!super::start(provider)) return false;
     ensure_driver_locks();
-    if (!gDriverSingletonLock || !gVramMmLock) return false;
+    if (!gInstanceRegistryLock || !gVramMmLock) return false;
 
     pciDevice = OSDynamicCast(IOPCIDevice, provider);
     if (!pciDevice) return false;
@@ -314,22 +441,29 @@ bool GarnetDriver::start(IOService *provider) {
         return false;
     }
     pciVendor = 0x1002u;
+    const uint64_t regId = pciDevice->getRegistryEntryID()
+                               ? pciDevice->getRegistryEntryID()
+                               : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pciDevice));
 
-    // Single-GPU atomic admission: decline a 2nd RDNA4 GPU cleanly before touching
-    // hardware registers, NVRAM watchdog, or any global driver/ASIC singletons.
+    // Bounded multi-GPU slot claim (up to kMaxGarnetGpus = 4 concurrent RDNA 4 GPUs).
     {
-        bool claimed = false;
-        IOLockLock(gDriverSingletonLock);
-        claimed = OSCompareAndSwapPtr(nullptr, this, &gActiveDriver);
-        IOLockUnlock(gDriverSingletonLock);
+        uint32_t claimedIdx = garnet_inst::kInvalidGpuIndex;
+        IOLockLock(gInstanceRegistryLock);
+        const bool claimed = gGpuRegistry.claimDriver(
+            regId, pciVendor, pciDeviceId, pciRevId, this, &bringup, asicInfo, &claimedIdx);
+        IOLockUnlock(gInstanceRegistryLock);
         if (!claimed) {
-            RDNA4LOG("start: declining secondary RDNA4 GPU 1002:%04x rev 0x%02x (primary GPU active)",
-                     pciDeviceId, pciRevId);
+            RDNA4LOG("start: declining RDNA4 GPU 1002:%04x rev 0x%02x (registry full or duplicate regId=%#llx)",
+                     pciDeviceId, pciRevId, static_cast<unsigned long long>(regId));
             return false;
         }
+        gpuIndex = claimedIdx;
+        pciRegistryEntryId = regId;
     }
 
-    amdgpu::asic_select(asicInfo);
+    if (!amdgpu::asic_is_selected() || gpuIndex == 0u) {
+        amdgpu::asic_select(asicInfo);
+    }
     amdgpu::sysmem_ramtop_init();
 
     // Arm the NVRAM boot-failure watchdog once per boot before touching GPU MMIO/BARs.
@@ -342,7 +476,8 @@ bool GarnetDriver::start(IOService *provider) {
             const WatchdogDecisionResult wd = garnet_watchdog_decide(true, wdBypass, read_watchdog_nvram_count());
             if (wd.decision == kWatchdogPark) {
                 RDNA4LOG("start: parked by boot watchdog before hardware bring-up");
-                clear_active_driver(this);
+                release_driver_slot(this);
+                gpuIndex = garnet_inst::kInvalidGpuIndex;
                 return false;
             }
             if (wd.decision == kWatchdogArm) {
@@ -358,7 +493,8 @@ bool GarnetDriver::start(IOService *provider) {
     displayPeerLock = IOLockAlloc();
     pmLock          = IOLockAlloc();
     if (!displayPeerLock || !pmLock) {
-        clear_active_driver(this);
+        release_driver_slot(this);
+        gpuIndex = garnet_inst::kInvalidGpuIndex;
         return false;
     }
 
@@ -383,6 +519,7 @@ bool GarnetDriver::start(IOService *provider) {
     }
     setProperty("Garnet,Version", GARNET_KEXT_VERSION_STR);
     setProperty("Garnet,Build", static_cast<uint64_t>(GARNET_KEXT_BUILD), 32);
+    setProperty("Garnet,GpuIndex", static_cast<uint64_t>(gpuIndex), 32);
 
     // Hold WindowServer busy until boot sequencer finishes or caps at 15 s.
     garnet_boot_hold(this);
@@ -390,7 +527,8 @@ bool GarnetDriver::start(IOService *provider) {
 
     if (!mapBars()) {
         RDNA4LOG("start: BAR mapping failed");
-        clear_active_driver(this);
+        release_driver_slot(this);
+        gpuIndex = garnet_inst::kInvalidGpuIndex;
         garnet_boot_cancel(this);
         return false;
     }
@@ -404,7 +542,8 @@ bool GarnetDriver::start(IOService *provider) {
     if (!loadIpDiscovery()) {
         RDNA4LOG("start: IP discovery failed");
         unmapBars();
-        clear_active_driver(this);
+        release_driver_slot(this);
+        gpuIndex = garnet_inst::kInvalidGpuIndex;
         garnet_boot_cancel(this);
         return false;
     }
@@ -485,6 +624,7 @@ void GarnetDriver::stop(IOService *provider) {
     rdna4dcn::primaryVblShutdown();
     rdna4dcn::primaryHpdShutdown();
     rdna4dcn::dmubHandoffShutdown();
+    rdna4dcn::detach(this);
 
     (void)waitForDisplayLeasesAndReleasePrimary();
     publishDisplayPeer(rdna4peer::kStateStopped);
@@ -496,13 +636,15 @@ void GarnetDriver::stop(IOService *provider) {
     restorePcieAtomicReq();
     unmapBars();
 
-    clear_active_driver(this);
+    release_driver_slot(this);
+    gpuIndex = garnet_inst::kInvalidGpuIndex;
 
     super::stop(provider);
 }
 
 void GarnetDriver::free(void) {
-    clear_active_driver(this);
+    release_driver_slot(this);
+    gpuIndex = garnet_inst::kInvalidGpuIndex;
     if (vfctCopy) {
         IOFree(vfctCopy, vfctSize);
         vfctCopy = nullptr;

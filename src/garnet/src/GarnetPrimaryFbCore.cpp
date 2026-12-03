@@ -30,25 +30,26 @@ OSDefineMetaClassAndStructors(AMDGarnetPrimaryFramebuffer, IOFramebuffer)
 
 namespace garnet_primary_fb_internal {
 
-IOLock                      *gPrimaryFbRegLock         { nullptr };
-AMDGarnetPrimaryFramebuffer *gPrimaryFb                { nullptr };
 volatile uint32_t            gSystemTransitionsBlocked { 0u };
 
-void ensure_primary_fb_lock() {
-    if (__atomic_load_n(&gPrimaryFbRegLock, __ATOMIC_ACQUIRE)) return;
-    IOLock *l = IOLockAlloc();
-    if (l && !OSCompareAndSwapPtr(nullptr, l, &gPrimaryFbRegLock)) {
-        IOLockFree(l);
-    }
+AMDGarnetPrimaryFramebuffer *retain_primary_fb() {
+    return static_cast<AMDGarnetPrimaryFramebuffer *>(garnet_registry_primary_fb_retained());
 }
 
-AMDGarnetPrimaryFramebuffer *retain_primary_fb() {
-    if (!gPrimaryFbRegLock) return nullptr;
-    IOLockLock(gPrimaryFbRegLock);
-    AMDGarnetPrimaryFramebuffer *fb = gPrimaryFb;
-    if (fb) fb->retain();
-    IOLockUnlock(gPrimaryFbRegLock);
-    return fb;
+AMDGarnetPrimaryFramebuffer *retain_primary_fb_for_driver(GarnetDriver *driver) {
+    if (driver && driver->pciRegistryId() != 0ull) {
+        if (IOService *svc = garnet_registry_primary_fb_for_pci_retained(driver->pciRegistryId())) {
+            return static_cast<AMDGarnetPrimaryFramebuffer *>(svc);
+        }
+    }
+    return retain_primary_fb();
+}
+
+AMDGarnetPrimaryFramebuffer *retain_primary_fb_for_gpu(uint32_t gpuIdx) {
+    if (IOService *svc = garnet_registry_primary_fb_for_index_retained(gpuIdx)) {
+        return static_cast<AMDGarnetPrimaryFramebuffer *>(svc);
+    }
+    return gpuIdx == 0u ? retain_primary_fb() : nullptr;
 }
 
 uint64_t fb_now_ns() {
@@ -62,6 +63,18 @@ uint64_t fb_now_ns() {
 
 using namespace garnet_primary_fb_internal;
 
+GarnetDriver *AMDGarnetPrimaryFramebuffer::retainOwnerDriver() const {
+    if (fPci) {
+        const uint64_t regId = fPci->getRegistryEntryID()
+                                   ? fPci->getRegistryEntryID()
+                                   : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fPci));
+        if (IOService *svc = garnet_driver_for_pci_reg_id_retained(regId)) {
+            return static_cast<GarnetDriver *>(svc);
+        }
+    }
+    return static_cast<GarnetDriver *>(garnet_driver_service_retained());
+}
+
 // ---- IOKit lifecycle -------------------------------------------------------
 IOService *AMDGarnetPrimaryFramebuffer::probe(IOService *provider, SInt32 *score) {
     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
@@ -74,8 +87,6 @@ IOService *AMDGarnetPrimaryFramebuffer::probe(IOService *provider, SInt32 *score
 }
 
 bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
-    ensure_primary_fb_lock();
-    if (!gPrimaryFbRegLock) return false;
     fPci = OSDynamicCast(IOPCIDevice, provider);
     if (!fPci) return false;
 
@@ -107,24 +118,23 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
         return false;
     }
 
-    // K-P0-3: Atomically claim single-instance primary FB ownership before publishing
-    // to IOFramebuffer so a second RDNA 4 GPU declines cleanly without clobbering globals.
-    bool claimed = false;
-    IOLockLock(gPrimaryFbRegLock);
-    claimed = OSCompareAndSwapPtr(nullptr, this, reinterpret_cast<void *volatile *>(&gPrimaryFb));
-    IOLockUnlock(gPrimaryFbRegLock);
-    if (!claimed) {
-        RDNA4LOG("primary-fb: declining secondary RDNA4 GPU instance (gPrimaryFb already claimed)");
+    // Register this framebuffer instance in the bounded per-GPU instance table keyed by PCI entry ID.
+    const uint64_t pciRegId = fPci->getRegistryEntryID()
+                                  ? fPci->getRegistryEntryID()
+                                  : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fPci));
+    if (!garnet_registry_claim_primary_fb(pciRegId, this, &fGpuIndex)) {
+        RDNA4LOG("primary-fb: declining RDNA4 GPU framebuffer (registry full or duplicate regId=%#llx)",
+                 static_cast<unsigned long long>(pciRegId));
         return false;
     }
 
     if (!super::start(provider)) {
-        IOLockLock(gPrimaryFbRegLock);
-        (void)OSCompareAndSwapPtr(this, nullptr, reinterpret_cast<void *volatile *>(&gPrimaryFb));
-        IOLockUnlock(gPrimaryFbRegLock);
+        garnet_registry_release_primary_fb(this);
+        fGpuIndex = 0xFFFFFFFFu;
         return false;
     }
 
+    setProperty("Garnet,GpuIndex", static_cast<uint64_t>(fGpuIndex), 32);
     acquireIdleSleepAssertionIfNeeded();
     return true;
 }
@@ -135,13 +145,13 @@ void AMDGarnetPrimaryFramebuffer::stop(IOService *provider) {
     // Detach GarnetDisplayDdc BEFORE locking fFbLock or tearing down hardware.
     detachDdcUnlocked();
 
-    if (IOService *svc = garnet_driver_service_retained()) {
+    if (GarnetDriver *drv = retainOwnerDriver()) {
         if (fFbLock) {
             IOLockLock(fFbLock);
-            teardownAudioAndVrrLocked(static_cast<GarnetDriver *>(svc), "stop");
+            teardownAudioAndVrrLocked(drv, "stop");
             IOLockUnlock(fFbLock);
         }
-        svc->release();
+        drv->release();
     }
 
     teardownUclkWatchdog();
@@ -152,23 +162,15 @@ void AMDGarnetPrimaryFramebuffer::stop(IOService *provider) {
     unregisterPeerFromDriver();
     releaseIdleSleepAssertion();
 
-    if (gPrimaryFbRegLock) {
-        IOLockLock(gPrimaryFbRegLock);
-        (void)OSCompareAndSwapPtr(this, nullptr, reinterpret_cast<void *volatile *>(&gPrimaryFb));
-        IOLockUnlock(gPrimaryFbRegLock);
-    }
+    garnet_registry_release_primary_fb(this);
+    fGpuIndex = 0xFFFFFFFFu;
 
     super::stop(provider);
 }
 
 void AMDGarnetPrimaryFramebuffer::free(void) {
-    if (gPrimaryFbRegLock) {
-        IOLockLock(gPrimaryFbRegLock);
-        (void)OSCompareAndSwapPtr(this, nullptr, reinterpret_cast<void *volatile *>(&gPrimaryFb));
-        IOLockUnlock(gPrimaryFbRegLock);
-    } else {
-        (void)OSCompareAndSwapPtr(this, nullptr, reinterpret_cast<void *volatile *>(&gPrimaryFb));
-    }
+    garnet_registry_release_primary_fb(this);
+    fGpuIndex = 0xFFFFFFFFu;
     if (fFbLock) {
         IOLockFree(fFbLock);
         fFbLock = nullptr;
@@ -223,9 +225,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::enableController(void) {
     setupVblAndHpdTimers();
     publishTimingRangeProperty();
 
-    if (IOService *svc = garnet_driver_service_retained()) {
-        onDriverReady(static_cast<GarnetDriver *>(svc));
-        svc->release();
+    if (GarnetDriver *drv = retainOwnerDriver()) {
+        onDriverReady(drv);
+        drv->release();
     } else {
         // Attach DDC even if GarnetDriver starts after the framebuffer (zero fFbLock held).
         attachDdcUnlocked();
@@ -881,28 +883,28 @@ bool AMDGarnetPrimaryFramebuffer::hdrState(uint32_t *refWhiteNitsOut) const {
 
 // ---- Cross-module C++ hooks declared in GarnetPrimaryFramebuffer.hpp -------
 void garnet_primary_fb_notify_driver_ready(GarnetDriver *driver) {
-    if (AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb()) {
+    if (AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb_for_driver(driver)) {
         fb->onDriverReady(driver);
         fb->release();
     }
 }
 
 void garnet_primary_fb_notify_sleep(GarnetDriver *driver, bool enteringSleep) {
-    if (AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb()) {
+    if (AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb_for_driver(driver)) {
         fb->onSystemSleep(driver, enteringSleep);
         fb->release();
     }
 }
 
 void garnet_primary_fb_notify_wake(GarnetDriver *driver) {
-    if (AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb()) {
+    if (AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb_for_driver(driver)) {
         fb->onSystemWake(driver);
         fb->release();
     }
 }
 
 void garnet_primary_fb_disarm_fams2_for_sleep(GarnetDriver *driver) {
-    if (AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb()) {
+    if (AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb_for_driver(driver)) {
         fb->disarmFams2ForSleep(driver);
         fb->release();
     }
@@ -962,6 +964,20 @@ void garnet_primary_fb_notify_vbl(uint32_t otg) {
 
 void garnet_primary_fb_notify_hpd(uint32_t hpd, bool isShortPulse, bool senseHigh) {
     if (AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb()) {
+        fb->onHardwareHpd(hpd, isShortPulse, senseHigh);
+        fb->release();
+    }
+}
+
+void garnet_primary_fb_notify_vbl_for_gpu(uint32_t gpuIdx, uint32_t otg) {
+    if (AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb_for_gpu(gpuIdx)) {
+        fb->onHardwareVbl(otg);
+        fb->release();
+    }
+}
+
+void garnet_primary_fb_notify_hpd_for_gpu(uint32_t gpuIdx, uint32_t hpd, bool isShortPulse, bool senseHigh) {
+    if (AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb_for_gpu(gpuIdx)) {
         fb->onHardwareHpd(hpd, isShortPulse, senseHigh);
         fb->release();
     }

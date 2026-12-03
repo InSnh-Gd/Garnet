@@ -74,6 +74,7 @@
 #include "sdma_dcc.h"
 #include "sdma_gcr.h"
 #include "sdma_user_ring.hpp"
+#include "utcl2_fault_pure.h"
 
 namespace amdgpu {
 
@@ -170,9 +171,12 @@ struct Session {
     bool      ws       { false };
     bool      isApp    { false };
     bool      poisoned { false };
+    bool      faulted  { false };
     bool      guilty   { false };
     bool      hasScanout { false };
     uint64_t  appKey   { 0ull };
+    uint64_t  lastFaultAddr { 0ull };
+    uint32_t  lastFaultProt { 0u };
 
     // 4-level GFX12 page-table state (matches PtSnap/PtMem host-test boundary).
     uint16_t  blk[kArenaBlocks] {};
@@ -267,9 +271,10 @@ extern uint32_t         gPtFreeN;
 extern uint64_t         gPtGlobalBytes;
 extern uint64_t         gGlobalPrtMaps;
 
-// VMID pool & GART user-fence windows.
-extern rdna4vmid::Pool  gVmidPool;
-extern uint64_t         gFenceWinBaseMc;
+// VMID pool, UTCL2 quarantine table, & GART user-fence windows.
+extern rdna4vmid::Pool                 gVmidPool;
+extern rdna4utcl2::VmidQuarantineTable gUtcl2Quarantine;
+extern uint64_t                        gFenceWinBaseMc;
 extern uint64_t         gS3StageGartMc;
 extern uint64_t         gParkRootPa;
 extern VRAMAllocation   gParkRootVram;
@@ -652,7 +657,8 @@ IOReturn ring_submit(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint
                      uint32_t nIbs, bool hasFence, uint64_t fenceAddr, uint64_t *outSeq);
 IOReturn ring_submit_kernel(uint32_t vmid, uint64_t ibVa, uint32_t ibBytes, uint64_t *outSeq);
 IOReturn own_wait(Session *s, uint64_t timeoutNs);
-IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired);
+IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired,
+                      const bool *abortFlag = nullptr);
 void     account_retired_gfx(uint64_t retiredSeq, uint64_t nowNs);
 void     account_retired_kcq(uint64_t retiredSeq, uint64_t nowNs);
 void     ring_note_submit_stamp(uint64_t seqno, uint32_t slot, uint64_t nowNs);
@@ -661,7 +667,8 @@ void     ring_note_submit_stamp(uint64_t seqno, uint32_t slot, uint64_t nowNs);
 IOReturn kcq_ring_put_locked(const uint32_t *dw, uint32_t n);
 IOReturn kcq_submit(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint32_t *ibBytes,
                     uint32_t nIbs, bool hasFence, uint64_t fenceAddr, uint64_t *outTaggedSeq);
-IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired);
+IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired,
+                  const bool *abortFlag = nullptr);
 IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId);
 
 // Buffer ops & GPU zeroing (garnet_buffer_ops.cpp)

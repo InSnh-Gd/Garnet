@@ -31,10 +31,12 @@ struct Timing;
 
 namespace rdna4dcn {
 
-// Initialization and read-only raster attachment.
+// Initialization, per-GPU teardown, and read-only raster attachment.
 void attach(GarnetDriver *drv);
+void detach(GarnetDriver *drv);
 uint32_t bind(GarnetDriver *drv);
 bool ihEntry(uint32_t clientId, uint32_t srcId, uint32_t srcData0);
+bool ihEntryForGpu(uint32_t gpuIdx, uint32_t clientId, uint32_t srcId, uint32_t srcData0);
 
 uint32_t liveRaster(uint32_t *hActiveOut,
                     uint32_t *vActiveOut,
@@ -129,6 +131,20 @@ uint32_t scanRegister(bool hostVisible,
                       bool hasDcc,
                       uint32_t sessionId = 0u);
 uint32_t scanPresent(uint64_t slotIdx, uint64_t presentFlags, uint64_t replyOut[3], uint32_t sessionId = 0u);
+uint32_t scanPresentAt(uint64_t slotIdx,
+                       uint64_t presentFlags,
+                       uint64_t targetPresentNs,
+                       uint64_t replyOut[3],
+                       uint32_t sessionId = 0u);
+void vrrPacingConfigure(uint32_t minHz,
+                        uint32_t maxHz,
+                        uint32_t vTotalMin,
+                        uint32_t vTotalMax,
+                        uint32_t nominalVTotal,
+                        uint64_t pixelClockHz,
+                        uint64_t hTotal);
+void vrrPacingDisable();
+void vrrPacingObserveVbl(uint32_t otg, uint64_t nowNs);
 uint32_t scanStatus(struct rdna4n_scan_status *statusOut);
 uint32_t scanRelease(const char *reason, uint64_t replyOut[2], uint32_t sessionId = 0u);
 uint32_t scanBoGone(uint32_t pinBitmask, uint32_t pinGen, bool forceFullRestore, uint64_t *replyOut);
