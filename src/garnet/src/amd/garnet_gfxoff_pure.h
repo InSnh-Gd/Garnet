@@ -20,7 +20,9 @@
 
 namespace rdna4gfxoff {
 
-constexpr uint32_t kGfxOffIdleDelayMs = 1000u; // matches idle-dpm quiet window; avoids drag-time SMU churn
+constexpr uint32_t kGfxOffIdleDelayMs  = 1000u;     // matches idle-dpm quiet window; avoids drag-time SMU churn
+constexpr uint64_t kGfxOffLateThreshUs = 500000ull; // 500 ms single AllowGfxOff SMU reply threshold
+constexpr uint32_t kGfxOffLateMax      = 3u;        // 3 slow AllowGfxOff replies disable GFXOFF for this boot
 
 inline bool gfxoff_kill_switch_active(bool present, uint32_t value) {
     return present && value == 0u;
@@ -51,6 +53,7 @@ struct GuardState {
     bool     kill_switch        { false }; // true when garnet-gfxoff=0 explicitly specified
     bool     hw_disallowed      { true };  // false also covers an unknown result from AllowGfxOff
     bool     faulted            { false }; // sticky fail-safe latch on DisallowGfxOff / SMU-not-ready failure
+    bool     late_disabled      { false }; // sticky boot-lifetime latch after kGfxOffLateMax slow AllowGfxOff replies
     bool     hysteresis_enabled { true };  // true: 1 -> 0 schedules delayed AllowGfxOff
     bool     pending_allow      { false }; // true while delayed AllowGfxOff timer is armed
     uint64_t allow_deadline     { 0u };
@@ -61,12 +64,15 @@ struct GuardState {
     uint32_t idle_timer_cancels { 0u };    // 0 -> 1 transitions coalesced while timer was pending
     uint32_t underflow_count    { 0u };    // refused unmatched allow() calls
     uint32_t fault_count        { 0u };    // DisallowGfxOff / SMU-not-ready failure count
+    uint32_t late_allow_count   { 0u };    // AllowGfxOff replies slower than kGfxOffLateThreshUs (500 ms)
+    uint64_t max_allow_us       { 0u };    // slowest observed AllowGfxOff SMU reply in microseconds
 
     void configure(bool bootArgPresent, uint32_t bootArgValue, bool hysteresis = true) {
         kill_switch        = gfxoff_kill_switch_active(bootArgPresent, bootArgValue);
         hw_enabled         = false;
         hw_disallowed      = true;
         faulted            = false;
+        late_disabled      = false;
         hysteresis_enabled = hysteresis;
         pending_allow      = false;
         allow_deadline     = 0u;
@@ -77,12 +83,32 @@ struct GuardState {
         idle_timer_cancels = 0u;
         underflow_count    = 0u;
         fault_count        = 0u;
+        late_allow_count   = 0u;
+        max_allow_us       = 0u;
+    }
+
+    const char *disabled_reason() const {
+        if (late_disabled) return "late-allow-breaker";
+        if (faulted)       return "disallow-fault";
+        if (kill_switch)   return "kill-switch";
+        return "none";
     }
 
     bool arm_while_awake() {
-        if (!hw_disallowed || kill_switch || faulted) return false;
+        if (!hw_disallowed || kill_switch || faulted || late_disabled) return false;
         hw_enabled = true;
         return true;
+    }
+
+    // Records elapsed AllowGfxOff SMU reply latency. Returns Action::SendDisallow
+    // on the kGfxOffLateMax-th slow reply so the caller disallows GFXOFF for this boot.
+    Action note_allow_latency_us(uint64_t elapsedUs) {
+        if (elapsedUs > max_allow_us) max_allow_us = elapsedUs;
+        if (elapsedUs <= kGfxOffLateThreshUs) return Action::None;
+        if (late_allow_count != UINT32_MAX) late_allow_count++;
+        if (late_disabled || late_allow_count < kGfxOffLateMax) return Action::None;
+        late_disabled = true;
+        return disable_hw();
     }
 
     // Teardown / permanent disable for remainder of boot.
@@ -139,7 +165,7 @@ struct GuardState {
             return Action::Underflow;
         }
         disallow_count--;
-        if (kill_switch || !hw_enabled || faulted) return Action::None;
+        if (kill_switch || !hw_enabled || faulted || late_disabled) return Action::None;
         if (disallow_count == 0u && hw_disallowed) {
             if (!smuReady) {
                 // Fail-safe: stay disallowed rather than pretending AllowGfxOff succeeded.
@@ -157,7 +183,7 @@ struct GuardState {
 
     // An invocation already waiting on the SMU lock can outlive its scheduled epoch.
     Action on_idle_timer(bool smuReady, uint64_t now) {
-        if (kill_switch || !hw_enabled || faulted || !pending_allow) {
+        if (kill_switch || !hw_enabled || faulted || late_disabled || !pending_allow) {
             pending_allow = false;
             return Action::None;
         }

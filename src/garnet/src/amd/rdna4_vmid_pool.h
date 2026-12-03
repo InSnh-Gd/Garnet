@@ -14,7 +14,20 @@ constexpr uint32_t kDomainVcn1 = 1u;
 constexpr uint32_t kDomainGfx = 2u;
 constexpr uint32_t kDomainCompute = 3u;
 constexpr uint32_t kDomainSdma = 4u;
-constexpr uint32_t kMmhubReserved = 0xffu;
+constexpr uint32_t kAllVmidsMask      = 0xffffu;
+constexpr uint32_t kMesGfxhubVmidMask = 0x00feu; // VMIDs 1..7 owned by MES GFXHUB
+constexpr uint32_t kMesMmhubVmidMask  = 0x00feu; // VMIDs 1..7 owned by MES MMHUB
+constexpr uint32_t kMmhubReserved     = 0x00ffu; // VMID 0 (kernel) + 1..7 (MES) -> VCN uses 8..15
+constexpr uint32_t kGfxhubReserved    = 0x01ffu; // VMID 0 (kernel) + 1..7 (MES) + 8 (WS) -> apps use 9..15
+
+constexpr uint32_t usable_mask(uint32_t reservedMask) {
+    return kAllVmidsMask & ~(reservedMask | 1u);
+}
+
+static_assert((usable_mask(kGfxhubReserved) & kMesGfxhubVmidMask) == 0u,
+              "GFXHUB app VMID pool must be disjoint from MES GFXHUB VMIDs");
+static_assert((usable_mask(kMmhubReserved) & kMesMmhubVmidMask) == 0u,
+              "MMHUB VCN VMID pool must be disjoint from MES MMHUB VMIDs");
 
 using FenceReached = bool (*)(void *, uint32_t, uint64_t);
 using DetachRoot = bool (*)(void *, uint32_t);
@@ -322,6 +335,7 @@ public:
         starveSeq_ = 0;
     }
     uintptr_t ownerOf(uint32_t vmid) const { return vmid < kSlots ? slots_[vmid].owner : 0; }
+    uint32_t usableMask() const { return usable_mask(reservedMask_); }
     bool pinned(uint32_t vmid) const { return vmid < kSlots && slots_[vmid].pinned; }
     bool isQuarantined(uint32_t vmid) const { return vmid >= kFirst && vmid <= kLast && slots_[vmid].quarantined; }
     const Stats &stats() const { return stats_; }

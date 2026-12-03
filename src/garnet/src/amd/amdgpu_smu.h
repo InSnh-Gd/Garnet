@@ -311,7 +311,20 @@ kern_return_t smu_set_external_client_df_cstate_allow(const DeviceContext &dev, 
 kern_return_t smu_read_metrics(const DeviceContext &dev, SmuMetricsResult *out);
 void          smu_log_metrics(const SmuMetricsResult &res);
 
-// GFXOFF refcounted guard & power-event lifecycle.
+// GFXOFF refcounted guard, slow-AllowGfxOff circuit breaker telemetry, and power-event lifecycle.
+struct GfxOffTelemetry {
+    bool        hwEnabled      = false;
+    bool        hwDisallowed   = true;
+    bool        faulted        = false;
+    bool        lateDisabled   = false;
+    uint32_t    disallowOps    = 0;
+    uint32_t    allowOps       = 0;
+    uint32_t    lateAllowCount = 0;
+    uint64_t    maxAllowUs     = 0;
+    const char *disabledReason = "none";
+};
+using GfxOffTelemetryFn = void (*)(void *ctx, const GfxOffTelemetry &snap);
+
 kern_return_t gfx_off_boot_init(const DeviceContext &dev, SMUContext &smu,
                                 bool bootArgPresent, uint32_t bootArgValue,
                                 bool *outArmed = nullptr);
@@ -319,11 +332,13 @@ kern_return_t gfx_off_ctrl(const DeviceContext &dev, SMUContext &smu, bool allow
 kern_return_t gfx_off_teardown(const DeviceContext &dev, SMUContext &smu);
 kern_return_t gfx_off_power_event(DeviceContext &dev, SMUContext &smu, GfxOffPowerEvent ev);
 void          gfx_off_s3_reset(DeviceContext &dev, SMUContext &smu);
+void          gfx_off_set_telemetry_cb(GfxOffTelemetryFn fn, void *ctx);
+bool          gfx_off_telemetry_snapshot(const SMUContext &smu, GfxOffTelemetry *out);
 SMUContext   *gfx_off_active_context();
 
 class ScopedGfxOffGuard {
 public:
-    explicit ScopedGfxOffGuard(const DeviceContext &dev);
+    explicit ScopedGfxOffGuard(const DeviceContext &dev, bool active = true);
     ~ScopedGfxOffGuard();
     ScopedGfxOffGuard(const ScopedGfxOffGuard &) = delete;
     ScopedGfxOffGuard &operator=(const ScopedGfxOffGuard &) = delete;

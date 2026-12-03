@@ -180,6 +180,14 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
         return kIOReturnAborted;
     }
 
+    ScopedGfxOffGuard gfxGuard(*gCtx->dev);
+    if (!gfxGuard.ok()) {
+        ++gG2Stat.attempts;
+        AMDGPU_LOG("hang", "g2_recover: GFXOFF guard failed (%#x)", gfxGuard.status());
+        hang_announce("g2-gfxoff-failed");
+        return kIOReturnAborted;
+    }
+
     ScopedLock rl(gRingLock);
     ++gG2Stat.attempts;
     const uint64_t emitted = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);

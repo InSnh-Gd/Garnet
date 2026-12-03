@@ -129,6 +129,11 @@ void native_s1b_run(BringupContext &ctx) {
     auto &dev = *ctx.dev;
     auto &gmc = ctx.gmc;
     ScopedGfxOffGuard gfxGuard(dev);
+    if (!gfxGuard.ok()) {
+        gS1b.failLeg = 1u;
+        AMDGPU_LOG("native-s1b", "aborted: GFXOFF guard failed (%#x)", gfxGuard.status());
+        return;
+    }
 
     // Allocate 16 pages (64 KiB) for temporary S1b page tables + 4 pages (16 KiB) for test data & IBs.
     if (!gmc.vram_alloc.alloc(16ull * rdna4native::kPage, rdna4native::kPage, &gS1bPtVram) ||

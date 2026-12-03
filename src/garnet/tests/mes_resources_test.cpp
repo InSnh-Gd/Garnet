@@ -1,5 +1,8 @@
 #include "amdgpu_cp.h"
 #include "amdgpu_mes.h"
+#include "amdgpu_smu.h"
+#include "garnet_native_boot_pure.h"
+#include "rdna4_vmid_pool.h"
 #include <array>
 #include <cstddef>
 #include <cstdio>
@@ -11,6 +14,8 @@
 namespace {
 amdgpu::MESAddQueueInput gLastAddQueue {};
 unsigned gAddQueueCalls = 0u;
+unsigned gDelayCalls = 0u;
+kern_return_t gFakeGfxOffStatus = kIOReturnSuccess;
 }
 
 namespace amdgpu {
@@ -25,8 +30,13 @@ kern_return_t mes_add_hw_queue(const DeviceContext &, MESContext &, const MESAdd
     ++gAddQueueCalls;
     return kIOReturnSuccess;
 }
+ScopedGfxOffGuard::ScopedGfxOffGuard(const DeviceContext &dev, bool active)
+    : dev_(active ? &dev : nullptr), acquired_(false), status_(active ? gFakeGfxOffStatus : kIOReturnSuccess) {}
+ScopedGfxOffGuard::~ScopedGfxOffGuard() { (void)dev_; (void)acquired_; }
 #define MES_LOG(...) ((void)0)
+#define IODelay(us) ((void)(us), ++gDelayCalls)
 #include "mes_resources_actual.inc"
+#undef IODelay
 #undef MES_LOG
 }
 
@@ -183,9 +193,91 @@ static unsigned verify_kcq_add_queue_mqd_mc() {
     return fail;
 }
 
+static unsigned verify_mes_enable_startup_hardening() {
+    using namespace amdgpu;
+    unsigned fail = 0;
+
+    if (MESRegs::CP_MES_INSTR_PNTR.offset != 0x2813u || MESRegs::CP_MES_INSTR_PNTR.baseIndex != 1u) {
+        ++fail;
+        std::printf("FAIL: CP_MES_INSTR_PNTR offset mismatch\n");
+    }
+    if (mes_instr_pntr_running(0u) || mes_instr_pntr_running(1u) ||
+        mes_instr_pntr_running(0xFFFFFFFFu) || !mes_instr_pntr_running(2u)) {
+        ++fail;
+        std::printf("FAIL: mes_instr_pntr_running boundary check failed\n");
+    }
+
+    std::array<uint32_t, 0x8000> regs {};
+    DeviceContext dev {};
+    dev.ip.setBase(IPBlock::GC, 0, 0x0100u);
+    dev.ip.setBase(IPBlock::GC, 1, 0x2000u);
+    dev.rmmio = regs.data();
+    dev.rmmioSize = regs.size() * sizeof(uint32_t);
+
+    const uint32_t cntlReg = 0x2000u + MESRegs::CP_MES_CNTL.offset;
+    const uint32_t pcReg   = 0x2000u + MESRegs::CP_MES_INSTR_PNTR.offset;
+
+    auto makeMes = []() {
+        MESContext m {};
+        m.pipe[0].inited = true;
+        m.pipe[0].uc_start_addr = 0x100000ull;
+        m.pipe[1].inited = true;
+        m.pipe[1].uc_start_addr = 0x200000ull;
+        return m;
+    };
+
+    // 1. Healthy startup: CP_MES_INSTR_PNTR > 1 succeeds on attempt 1 and enables both pipes.
+    gFakeGfxOffStatus = kIOReturnSuccess;
+    gDelayCalls = 0u;
+    regs.fill(0u);
+    regs[pcReg] = 0x42u;
+    MESContext mes = makeMes();
+    if (mes_enable(dev, mes, true) != kIOReturnSuccess || !mes.pipe[0].enabled || !mes.pipe[1].enabled ||
+        gDelayCalls != 1u) {
+        ++fail;
+        std::printf("FAIL: healthy mes_enable should succeed on first attempt\n");
+    }
+
+    // 2. Stalled PC (<= 1): retries bounded 3 attempts, then fails closed halted with pipes disabled.
+    gDelayCalls = 0u;
+    regs.fill(0u);
+    regs[pcReg] = 1u;
+    mes = makeMes();
+    if (mes_enable(dev, mes, true) != kIOReturnTimeout || mes.pipe[0].enabled || mes.pipe[1].enabled ||
+        (regs[cntlReg] & CP_MES_CNTL__MES_HALT_MASK) == 0u ||
+        (regs[cntlReg] & (CP_MES_CNTL__MES_PIPE0_ACTIVE_MASK | CP_MES_CNTL__MES_PIPE1_ACTIVE_MASK)) != 0u ||
+        gDelayCalls != kMES_EnableMaxAttempts * 21u) {
+        ++fail;
+        std::printf("FAIL: stalled mes_enable must retry 3 attempts and leave MES halted\n");
+    }
+
+    // 3. Dead MMIO (0xFFFFFFFF) must NOT pass > 1 check and must fail closed halted.
+    regs.fill(0u);
+    regs[pcReg] = 0xFFFFFFFFu;
+    mes = makeMes();
+    if (mes_enable(dev, mes, true) != kIOReturnTimeout || mes.pipe[0].enabled || mes.pipe[1].enabled) {
+        ++fail;
+        std::printf("FAIL: 0xFFFFFFFF CP_MES_INSTR_PNTR must fail closed\n");
+    }
+
+    // 4. Failed ScopedGfxOffGuard fails closed with zero MMIO writes.
+    gFakeGfxOffStatus = kIOReturnNotReady;
+    regs.fill(0u);
+    regs[pcReg] = 0x42u;
+    mes = makeMes();
+    if (mes_enable(dev, mes, true) != kIOReturnNotReady || regs[cntlReg] != 0u ||
+        mes.pipe[0].enabled || mes.pipe[1].enabled) {
+        ++fail;
+        std::printf("FAIL: mes_enable must fail closed when ScopedGfxOffGuard fails\n");
+    }
+    gFakeGfxOffStatus = kIOReturnSuccess;
+    return fail;
+}
+
 int main() {
     const auto resources = amdgpu::queue_resources();
-    unsigned failures = verify_wire_layouts() + verify_mes_init_order() + verify_kcq_add_queue_mqd_mc();
+    unsigned failures = verify_wire_layouts() + verify_mes_init_order() +
+                        verify_kcq_add_queue_mqd_mc() + verify_mes_enable_startup_hardening();
     // GC 12.0.0 and 12.0.1: two MEC pipes, four queues per pipe.
     // Reserve queues 0/1 for kernel queues, including our pipe0/queue0.
     for (unsigned pipe = 0; pipe < 8; ++pipe) {
@@ -199,6 +291,21 @@ int main() {
     if (resources.gfx_hqd_mask[0] != 0xfe || resources.gfx_hqd_mask[1] != 0 ||
         resources.vmid_mask_gfxhub != 0xfe || resources.vmid_mask_mmhub != 0xfe)
         ++failures;
+
+    // Symmetric disjoint VMID split: GFXHUB app pool (9..15), WS (8), MES (1..7), Kernel (0).
+    const uint32_t gfxPoolMask = rdna4vmid::usable_mask(rdna4vmid::kGfxhubReserved);
+    const uint32_t mmPoolMask  = rdna4vmid::usable_mask(rdna4vmid::kMmhubReserved);
+    const uint32_t wsBit       = 1u << rdna4native::kNativeVmid;
+    if (gfxPoolMask != 0xFE00u ||
+        (gfxPoolMask & resources.vmid_mask_gfxhub) != 0u ||
+        (gfxPoolMask & wsBit) != 0u ||
+        (resources.vmid_mask_gfxhub & wsBit) != 0u ||
+        (mmPoolMask & resources.vmid_mask_mmhub) != 0u) {
+        ++failures;
+        std::printf("FAIL: VMID split overlap (gfxPool=%#x mesGfx=%#x ws=%#x mmPool=%#x mesMm=%#x)\n",
+                    gfxPoolMask, resources.vmid_mask_gfxhub, wsBit, mmPoolMask, resources.vmid_mask_mmhub);
+    }
+
     std::printf("MES resources & wire layouts: %u failed; production mask, no hardware access\n", failures);
     return failures ? 1 : 0;
 }

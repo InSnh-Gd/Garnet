@@ -918,12 +918,13 @@ static void test_mes_umq_exclusive_doorbell_pages() {
           hw.adds[0].gang_quantum == GARNET_UMQ_GANG_QUANTUM_US &&
           hw.adds[0].vm_context_cntl == GARNET_UMQ_VM_CONTEXT_CNTL,
           "MES_ADD_QUEUE invoked with exact Page 1 doorbell offset, root PA, VM range, quantums, and flags=0");
-    // Verify real non-zero GFX12 GFX MQD written into VRAM backing!
+    // Verify real non-zero GFX12 GFX MQD written into VRAM backing with shadow_base forced to 0!
     {
         const uint64_t mqdOff = hw.adds[0].mqd_addr - gmc.vram_start;
         uint32_t mqd[1024]{};
         std::memcpy(mqd, fakeBar0.data() + mqdOff, sizeof(mqd));
-        check(mqd[128] == static_cast<uint32_t>(hw.adds[0].mqd_addr & 0xFFFFFFFFull) &&
+        check(mqd[0] == 0u && mqd[1] == 0u &&
+              mqd[128] == static_cast<uint32_t>(hw.adds[0].mqd_addr & 0xFFFFFFFFull) &&
               mqd[130] == 1u &&
               mqd[136] == static_cast<uint32_t>(in0.ring_gpu_va >> 8) &&
               mqd[139] == static_cast<uint32_t>(in0.rptr_gpu_va & 0xFFFFFFFCull) &&
@@ -931,7 +932,15 @@ static void test_mes_umq_exclusive_doorbell_pages() {
               mqd[143] == (0x40000000u | (0x400u << 2)) &&
               (mqd[145] & 0x00008000u) != 0u && /* CP_GFX_HQD_CNTL.RB_NON_PRIV = 1 */
               mqd[162] == 0x100u,
-              "GFX UMQ populates unprivileged GFX12 GFX MQD (RB_NON_PRIV=1) ring/rptr/wptr/doorbell/cntl in VRAM");
+              "GFX UMQ populates unprivileged GFX12 GFX MQD (RB_NON_PRIV=1, shadow_base=0) in VRAM");
+
+        // Direct check with 64-bit non-zero CSA VA (both lo and hi non-zero) still forces shadow_base = 0.
+        uint32_t directMqd[1024]{};
+        garnet_umq_build_gfx12_gfx_mqd(directMqd, hw.adds[0].mqd_addr, in0.ring_gpu_va,
+                                       in0.ring_size_bytes, in0.rptr_gpu_va, in0.wptr_gpu_va,
+                                       0x0000123456789000ull, 0x400u);
+        check(directMqd[0] == 0u && directMqd[1] == 0u,
+              "GFX UMQ forces shadow_base_lo=0 and shadow_base_hi=0 even for 64-bit non-zero csa_va");
     }
     check(mgr.lookupSessionDoorbellPage(0x9001ull, &dbOff, &dbLen) == kIOReturnSuccess &&
           dbOff == 0x1000ull && dbLen == 4096ull,

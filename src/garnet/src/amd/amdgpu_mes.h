@@ -43,6 +43,11 @@ constexpr uint32_t kMES_SchCtxBytes                = 4096u;
 constexpr uint32_t kMES_StatusFenceBytes           = 4096u;
 constexpr uint32_t kMES_PriorityLevels             = 5u;
 constexpr uint32_t kMES_AggregatedDoorbellsBase    = 0x1A0u;
+constexpr uint32_t kMES_EnableMaxAttempts          = 3u;
+
+inline constexpr bool mes_instr_pntr_running(uint32_t pc) {
+    return pc > 1u && pc != 0xFFFFFFFFu;
+}
 
 enum class MESPipe : uint32_t {
     Sched = 0,
