@@ -4,7 +4,7 @@ BUILD ?= ../build-host-metal-tests
 SRC := ..
 KEXT_SRC := ../../garnet/src
 REPO_ROOT := ../../..
-CFLAGS := -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -O1 -g \
+CFLAGS := -std=c11 -D_GNU_SOURCE -D_DARWIN_C_SOURCE -Wall -Wextra -Werror -O1 -g \
   -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
   -I$(SRC) -I$(KEXT_SRC)
 LDFLAGS := -lm -ldl -lpthread

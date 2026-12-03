@@ -67,7 +67,7 @@ out=$(cd -- "$out_arg" && pwd)
 bin="$out/$name"
 
 cmd=(clang -arch x86_64 -fobjc-arc -O1 -Wall -Wextra -Werror
-     -I "$source_dir" -I "$test_dir"
+     -I "$source_dir" -I "$source_dir/../garnet/src" -I "$test_dir"
      -framework Foundation -framework Metal)
 [ -n "$vk_inc" ] && cmd+=(-I "$vk_inc")
 [ "${#extra_flags[@]}" -gt 0 ] && cmd+=("${extra_flags[@]}")

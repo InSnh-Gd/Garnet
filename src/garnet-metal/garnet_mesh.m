@@ -2138,7 +2138,8 @@ static BOOL rdna4_mesh_update_emul_descriptors(VkDescriptorSet ds, uint32_t emul
     }
 
     if (_dcOn) rdna4dc_enc_reset_bound(&encSc->dc);
-    _drawDirty = GARNET_DRAW_DIRTY_ALL;
+    gm_draw_cache_reset(&_dc);
+    _drawDirty = YES;
     _cleanFastOk = NO;
     _vbDirtyMask = ~0u;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxPipe);

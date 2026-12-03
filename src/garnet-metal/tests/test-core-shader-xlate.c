@@ -122,14 +122,20 @@ static void test_spv_reflection_and_caps(void) {
     assert(gm_spv_parse(huge_bound, 5u, &mod, why, sizeof(why)) < 0);
 }
 
+#ifdef __APPLE__
+#define TEST_TMP_ROOT "/private/tmp"
+#else
+#define TEST_TMP_ROOT "/tmp"
+#endif
+
 static void test_atomic_disk_cache_memcache_and_hotswap(void) {
     /* Atomic O_NOFOLLOW disk write & Seatbelt fallback to :mem:. */
-    char dir_tpl[] = "/tmp/gm_xlate_test_XXXXXX";
+    char dir_tpl[] = TEST_TMP_ROOT "/gm_xlate_test_XXXXXX";
     char *dir = mkdtemp(dir_tpl);
     assert(dir != NULL);
 
     char out_dir[256];
-    assert(gm_xlate_select_disk_cache(dir, "/tmp", "xlate-v4", "0123456789abcdef", out_dir, sizeof(out_dir)) == 1);
+    assert(gm_xlate_select_disk_cache(dir, TEST_TMP_ROOT, "xlate-v4", "0123456789abcdef", out_dir, sizeof(out_dir)) == 1);
     assert(strcmp(out_dir, GM_XLATE_MEMCACHE_DIR) != 0);
 
     char path[512];
@@ -211,7 +217,7 @@ static void set_dir_mtime(const char *path, uint64_t mtime_sec) {
 }
 
 static void test_persistent_cache_tiers_pruning_and_eviction(void) {
-    char base[160] = "/tmp/gm_pcache_tier_XXXXXX";
+    char base[160] = TEST_TMP_ROOT "/gm_pcache_tier_XXXXXX";
     assert(mkdtemp(base) != NULL);
 
     char home_dir[256], uc_dir[256];
@@ -520,7 +526,7 @@ static int mock_xlate_fsync(void *ctx, int fd) {
 }
 
 static void test_safari_fsync_atomic_cache_and_ro_fallback(void) {
-    char base[160] = "/tmp/gm_xlate_fsync_XXXXXX";
+    char base[160] = TEST_TMP_ROOT "/gm_xlate_fsync_XXXXXX";
     assert(mkdtemp(base) != NULL);
 
     char out_file[256];
