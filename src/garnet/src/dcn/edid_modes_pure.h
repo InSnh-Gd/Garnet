@@ -194,10 +194,13 @@ inline size_t parseBaseBlock(const uint8_t *base, DetailedTiming *out, size_t ma
                 if (d[4] & 0x04u) minH += 255u;
                 if (d[4] & 0x08u) maxH += 255u;
                 if (minV > 0u && maxV >= minV) {
+                    // 0xFD with d[7]==d[8]==0xFF and no +255 kHz offset bits is an 8-bit
+                    // saturation sentinel on 4K@160+ displays; defer ceiling to maxPixelClockHz.
+                    const bool hSaturated = ((d[4] & 0x0Cu) == 0u) && d[7] == 0xFFu && d[8] == 0xFFu;
                     outLimits->minRefreshMilliHz = minV * 1000u;
                     outLimits->maxRefreshMilliHz = maxV * 1000u;
-                    outLimits->minHHz = minH * 1000u;
-                    outLimits->maxHHz = maxH * 1000u;
+                    outLimits->minHHz = hSaturated ? 0u : (minH * 1000u);
+                    outLimits->maxHHz = hSaturated ? 0u : (maxH * 1000u);
                     outLimits->maxPixelClockHz = static_cast<uint64_t>(d[9]) * 10000000ULL;
                     outLimits->valid = true;
                 }
@@ -425,8 +428,9 @@ inline size_t parseDisplayIdBlock(const uint8_t *ext, DetailedTiming *out, size_
         const size_t body = pos + 3u;
 
         if (tag == wantTag) {
-            // DisplayID 2.0 Type VII rev 0/1/2 share the identical 20-byte timing layout.
-            const uint8_t maxRev = (version >= 0x20u) ? 2u : 0u;
+            // DisplayID 1.2/1.3 Type I rev 0/1 and DisplayID 2.0 Type VII rev 0/1/2
+            // share the identical 20-byte detailed timing layout.
+            const uint8_t maxRev = (version >= 0x20u) ? 2u : 1u;
             if ((rev & 0x07u) > maxRev || bytes == 0u || (bytes % 20u) != 0u) return 0u;
             for (size_t off = 0u; off < bytes && count < maxOut && count < MaxDisplayIdTimings; off += 20u) {
                 const uint8_t *e = ext + body + off;

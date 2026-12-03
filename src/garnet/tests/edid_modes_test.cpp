@@ -336,6 +336,60 @@ int main() {
 		       "K-P1-5: capToFramebuffer=false retains 4K, 3440x1440, and 2560x1440 on 1024x768 console");
 	}
 
+	// DisplayID 1.2 Type I rev=1 (4K@160) + 0xFD 255 kHz saturation sentinel (0xFF/0xFF).
+	{
+		uint8_t edid[256] {};
+		make_base_edid(edid, 1u);
+		// Base DTD 0: 3840x2160@60
+		write_dtd(edid + 54, 533250u, 3840u, 160u, 48u, 32u, 2160u, 62u, 3u, 5u, true, false);
+		// Descriptor 1: 0xFD range limits with v=48..160Hz, h=255..255kHz (saturated 0xFF/0xFF), maxPclk=1400MHz
+		uint8_t *fd = edid + 72;
+		std::memset(fd, 0, 18);
+		fd[3] = 0xFDu; fd[4] = 0x00u; fd[5] = 48u; fd[6] = 160u;
+		fd[7] = 0xFFu; fd[8] = 0xFFu; fd[9] = 140u; fd[10] = 0x01u;
+		fix_checksum(edid);
+
+		// Block 1: DisplayID v1.2 (0x70 0x12) with Type I (tag=0x03) rev=1 3840x2160@160Hz (1380.21MHz)
+		uint8_t *did = edid + 128;
+		did[0] = 0x70u; did[1] = 0x12u; did[2] = 23u; did[3] = 0x03u; did[4] = 0x00u;
+		did[5] = 0x03u; did[6] = 0x01u; did[7] = 20u; // tag=0x03, rev=1, 20 bytes
+		uint8_t *e = did + 8;
+		const uint32_t pclkU = 138021u - 1u; // 1380.21 MHz in 10 kHz units
+		e[0] = static_cast<uint8_t>(pclkU & 0xFFu);
+		e[1] = static_cast<uint8_t>((pclkU >> 8) & 0xFFu);
+		e[2] = static_cast<uint8_t>((pclkU >> 16) & 0xFFu);
+		e[3] = 0x84u; // preferred, progressive
+		const uint16_t ha = 3840u - 1u, hb = 90u - 1u, hso = 48u - 1u, hsw = 32u - 1u;
+		const uint16_t va = 2160u - 1u, vb = 35u - 1u, vso = 3u - 1u, vsw = 5u - 1u;
+		e[4] = static_cast<uint8_t>(ha); e[5] = static_cast<uint8_t>(ha >> 8);
+		e[6] = static_cast<uint8_t>(hb); e[7] = static_cast<uint8_t>(hb >> 8);
+		e[8] = static_cast<uint8_t>(hso); e[9] = static_cast<uint8_t>((hso >> 8) | 0x80u);
+		e[10] = static_cast<uint8_t>(hsw); e[11] = static_cast<uint8_t>(hsw >> 8);
+		e[12] = static_cast<uint8_t>(va); e[13] = static_cast<uint8_t>(va >> 8);
+		e[14] = static_cast<uint8_t>(vb); e[15] = static_cast<uint8_t>(vb >> 8);
+		e[16] = static_cast<uint8_t>(vso); e[17] = static_cast<uint8_t>(vso >> 8);
+		e[18] = static_cast<uint8_t>(vsw); e[19] = static_cast<uint8_t>(vsw >> 8);
+		uint32_t didSum = 0u;
+		for (size_t i = 1u; i < 5u + 23u; ++i) didSum += did[i];
+		did[5u + 23u] = static_cast<uint8_t>((256u - (didSum & 0xFFu)) & 0xFFu);
+		fix_checksum(did);
+
+		rdna4edidmodes::ModeList ml {};
+		(void)rdna4edidmodes::build(edid, sizeof(edid), 3840u, 2160u, 15360u, ml,
+		                            1500000000ULL, /*sameSizeOnly=*/true, /*synthesizeRefreshSteps=*/true);
+		expect(ml.limits.valid && ml.limits.maxHHz == 0u,
+		       "0xFD 0xFF/0xFF saturated H-rate does not cap 4K at 255 kHz");
+		bool has160 = false, has120 = false;
+		for (size_t i = 0u; i < ml.count; ++i) {
+			const uint32_t hz = (ml.modes[i].timing.refreshMilliHz() + 500u) / 1000u;
+			if (ml.modes[i].timing.width == 3840u && hz == 160u &&
+			    ml.modes[i].timing.source == rdna4edidmodes::SourceDisplayId) has160 = true;
+			if (ml.modes[i].timing.width == 3840u && hz == 120u) has120 = true;
+		}
+		expect(has160, "DisplayID v1.2 Type I rev=1 3840x2160@160Hz parsed directly");
+		expect(has120, "synthesized 3840x2160@120Hz admitted when 0xFD H-rate is saturated 0xFF");
+	}
+
 	std::printf("edid_modes_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

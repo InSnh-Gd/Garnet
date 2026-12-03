@@ -250,8 +250,11 @@ bool AMDGarnetPrimaryFramebuffer::programCursorHardwareLocked(bool moveOnly, boo
             cfg.height    = fCursorH;
             cfg.x         = fCursorX;
             cfg.y         = fCursorY;
-            cfg.hotX      = fCursorHotX;
-            cfg.hotY      = fCursorHotY;
+            // IOFramebuffer::setCursorState(x, y) already passes hotspot-adjusted top-left
+            // coordinates (negative at top/left edges); subtracting hotX/hotY again causes
+            // the cursor to jump whenever cursor shapes change.
+            cfg.hotX      = 0u;
+            cfg.hotY      = 0u;
             cfg.pixClkKhz = __atomic_load_n(&fActivePixClkKhz, __ATOMIC_ACQUIRE);
             cfg.enabled   = fCursorVisible;
 
