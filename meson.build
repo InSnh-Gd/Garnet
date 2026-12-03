@@ -234,6 +234,7 @@ inc_gl = include_directories('src/garnet-gl')
 inc_fx = include_directories('src/garnet-fx')
 inc_sdk = include_directories('sdk/include')
 inc_pci_compat_src = include_directories('src/garnet-pci-compat/src')
+inc_shared_latebind = include_directories('shared/latebind')
 
 # Pure-C userspace release libraries exercising x86-64-v3 + LTO/PGO flags on host builds.
 garnet_display_audio_core_release = shared_library(

@@ -357,3 +357,15 @@ pci_bar_compat_test = executable(
   link_args: garnet_host_test_link_args,
 )
 test('pci-bar-compat', pci_bar_compat_test, suite: ['host', 'pci-compat'])
+
+# ---------------------------------------------------------------------------
+# 9. shared/latebind
+# ---------------------------------------------------------------------------
+latebind_contract_test = executable(
+  'test_latebind_contract',
+  files('../../shared/latebind/tests/test_latebind_contract.cpp'),
+  include_directories: inc_shared_latebind,
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+)
+test('test_latebind_contract', latebind_contract_test, suite: ['host', 'latebind'])
