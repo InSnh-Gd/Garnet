@@ -83,6 +83,13 @@ using ShadowPageVerifyFn = kern_return_t (*)(void *ctx,
                                              uint64_t allocSize,
                                              GarnetShadowPageFingerprint *outFp);
 
+// Optional timeline fence resolver callback (resolves producer's syncobj_handle -> export_token).
+// Always invoked OUTSIDE the manager lock.
+using ShadowFenceResolveFn = kern_return_t (*)(void *ctx,
+                                               uint64_t sessionToken,
+                                               uint32_t syncobjHandle,
+                                               uint64_t *outExportToken);
+
 // Optional VRAM pool serialization hooks (lock order: IosurfaceShadowManager::lock_ -> vramLock).
 // Never held across blocking GPU drainFn_ calls; on_change runs while vramLock is held.
 struct ShadowVramLockHooks {
@@ -92,10 +99,19 @@ struct ShadowVramLockHooks {
     void *ctx { nullptr };
 };
 
+struct ShadowPagePins {
+#ifdef KERNEL
+    IOMemoryDescriptor *pages[3] { nullptr, nullptr, nullptr };
+#else
+    uint32_t            pin_count { 0u };
+#endif
+};
+
 struct ShadowSlotRuntime {
     VRAMAllocation vram {};
     bool           from_hi_pool { false };
     uint32_t       gpu_vm_pins { 0u };
+    ShadowPagePins page_pins {};
 };
 
 class IosurfaceShadowManager {
@@ -116,9 +132,10 @@ public:
                               uint32_t nBars,
                               uint64_t dramTop);
 
-    // Optional hooks for host testing (and custom kernel clock/drain wiring).
+    // Optional hooks for host testing (and custom kernel clock/drain/fence wiring).
     void setClockHook(ShadowClockNsFn fn, void *ctx);
     void setPageVerifyHook(ShadowPageVerifyFn fn, void *ctx);
+    void setFenceResolveHook(ShadowFenceResolveFn fn, void *ctx);
 
     bool isCapable() const;
     bool isFullBar() const;
@@ -173,6 +190,7 @@ private:
         bool           from_hi_pool { false };
         uint64_t       last_seqno { 0ull };
         bool           valid { false };
+        ShadowPagePins page_pins {};
     };
 
     struct RetiredShadow {
@@ -180,7 +198,7 @@ private:
         bool           from_hi_pool { false };
         bool           active { false };
         uint32_t       producer_bo_handle { 0u };
-        uint32_t       consumer_bo_handle { 0u };
+        uint32_t       consumer_bo_handles[GARNET_SHADOW_MAX_CONSUMERS] {};
         uint32_t       gpu_vm_pins { 0u };
         uint64_t       last_seqno { 0ull };
     };
@@ -193,7 +211,10 @@ private:
     kern_return_t verifyPageOwnershipUnlocked(const ShadowCaller &caller,
                                               uint64_t hostVa,
                                               uint64_t allocSize,
-                                              GarnetShadowPageFingerprint *outFp) const;
+                                              bool acquirePins,
+                                              GarnetShadowPageFingerprint *outFp,
+                                              ShadowPagePins *outPins = nullptr) const;
+    static void releasePagePinsUnlocked(ShadowPagePins &pins);
 
     bool allocVramBoLocked(GMCContext &gmc, uint64_t boSize,
                            VRAMAllocation *outAlloc, bool *outFromHi);
@@ -215,6 +236,8 @@ private:
     void                *clockCtx_ { nullptr };
     ShadowPageVerifyFn   verifyFn_ { nullptr };
     void                *verifyCtx_ { nullptr };
+    ShadowFenceResolveFn fenceResolveFn_ { nullptr };
+    void                *fenceResolveCtx_ { nullptr };
 
     rdna4native::s1c::PciBar bars_[rdna4native::s1c::kMaxPciBars] {};
     uint32_t             nBars_ { 0u };

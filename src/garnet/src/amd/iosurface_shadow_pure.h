@@ -42,22 +42,28 @@ extern "C" {
 #define GARNET_SEL_IOSURF_SHADOW_SEED   RDNA4N_SEL_IOSURF_SHADOW_SEED
 #endif
 
-/* Bind selector flags (mutually exclusive action bits). */
+/* Bind selector flags (PRODUCER/CONSUMER_WS/UNBIND/CONSUMER action + optional REFAULT_OK modifier on PRODUCER). */
 #define GARNET_SHADOW_F_PRODUCER        1u
 #define GARNET_SHADOW_F_CONSUMER_WS     2u
 #define GARNET_SHADOW_F_UNBIND          4u
-#define GARNET_SHADOW_F_MASK            (GARNET_SHADOW_F_PRODUCER | GARNET_SHADOW_F_CONSUMER_WS | GARNET_SHADOW_F_UNBIND)
+#define GARNET_SHADOW_F_CONSUMER        8u  /* Zero-trust non-WS consumer (must pass page-ownership proof) */
+#define GARNET_SHADOW_F_REFAULT_OK      16u /* Producer modifier: allow purge/re-fault fingerprint refresh */
+#define GARNET_SHADOW_F_ACTION_MASK     (GARNET_SHADOW_F_PRODUCER | GARNET_SHADOW_F_CONSUMER_WS | GARNET_SHADOW_F_UNBIND | GARNET_SHADOW_F_CONSUMER)
+#define GARNET_SHADOW_F_MASK            (GARNET_SHADOW_F_ACTION_MASK | GARNET_SHADOW_F_REFAULT_OK)
 
-/* Seed selector flags (mutually exclusive action bits). */
+/* Seed selector flags (action bits + optional WITH_FENCE modifier on BUMP). */
 #define GARNET_SHADOW_SEED_F_BUMP        1u
 #define GARNET_SHADOW_SEED_F_QUERY       2u
 #define GARNET_SHADOW_SEED_F_DRAM_SYNCED 4u
-#define GARNET_SHADOW_SEED_F_MASK        (GARNET_SHADOW_SEED_F_BUMP | GARNET_SHADOW_SEED_F_QUERY | GARNET_SHADOW_SEED_F_DRAM_SYNCED)
+#define GARNET_SHADOW_SEED_F_WITH_FENCE  8u /* Producer BUMP modifier: attach timeline fence metadata */
+#define GARNET_SHADOW_SEED_F_ACTION_MASK (GARNET_SHADOW_SEED_F_BUMP | GARNET_SHADOW_SEED_F_QUERY | GARNET_SHADOW_SEED_F_DRAM_SYNCED)
+#define GARNET_SHADOW_SEED_F_MASK        (GARNET_SHADOW_SEED_F_ACTION_MASK | GARNET_SHADOW_SEED_F_WITH_FENCE)
 
 /* ---- Architectural limits & policy constants ---- */
 
 #define GARNET_SHADOW_MAX_GLOBAL        32u
 #define GARNET_SHADOW_MAX_PER_SESSION   8u
+#define GARNET_SHADOW_MAX_CONSUMERS     8u
 #define GARNET_SHADOW_PAGE_BYTES        4096ull
 #define GARNET_SHADOW_MIN_BYTES         4096ull
 #define GARNET_SHADOW_MAX_BYTES         (256ull << 20)    /* 256 MiB per shadow */
@@ -119,7 +125,7 @@ struct garnet_iosurf_shadow_bind_out {
     uint32_t status;        /* 4: 0 on success, canonical GARNET_SHADOW_ERR_* on failure */
     uint64_t shadow_seed;   /* 8: current monotonic shadow seed (>= 1 when active) */
     uint64_t bo_size;       /* 16: aligned VRAM BO size in bytes */
-    uint64_t reserved;      /* 24: 0 */
+    uint64_t generation;    /* 24: monotonic generation (bumped on refault/resize/S3) */
 };
 GARNET_SHADOW_STATIC_ASSERT(sizeof(struct garnet_iosurf_shadow_bind_out) == 32u,
                             "garnet_iosurf_shadow_bind_out must be 32 B");
@@ -127,36 +133,46 @@ GARNET_SHADOW_STATIC_ASSERT(offsetof(struct garnet_iosurf_shadow_bind_out, shado
                             "bind_out.shadow_seed at 8");
 GARNET_SHADOW_STATIC_ASSERT(offsetof(struct garnet_iosurf_shadow_bind_out, bo_size) == 16u,
                             "bind_out.bo_size at 16");
-GARNET_SHADOW_STATIC_ASSERT(offsetof(struct garnet_iosurf_shadow_bind_out, reserved) == 24u,
-                            "bind_out.reserved at 24");
+GARNET_SHADOW_STATIC_ASSERT(offsetof(struct garnet_iosurf_shadow_bind_out, generation) == 24u,
+                            "bind_out.generation at 24");
 
 struct garnet_iosurf_shadow_seed_in {
-    uint32_t iosurface_id;  /* 0: non-zero IOSurfaceID */
-    uint32_t flags;         /* 4: GARNET_SHADOW_SEED_F_BUMP=1, QUERY=2, DRAM_SYNCED=4 */
-    uint64_t seqno;         /* 8: GPU submit seqno (BUMP / DRAM_SYNCED); 0 for QUERY */
-    uint64_t reserved;      /* 16: must be 0 */
+    uint32_t iosurface_id;   /* 0: non-zero IOSurfaceID */
+    uint32_t flags;          /* 4: BUMP=1, QUERY=2, DRAM_SYNCED=4 (+ WITH_FENCE=8 on BUMP) */
+    uint64_t seqno;          /* 8: GPU submit seqno (BUMP / DRAM_SYNCED); 0 for QUERY */
+    uint32_t syncobj_handle; /* 16: producer timeline syncobj handle when WITH_FENCE */
+    uint32_t reserved0;      /* 20: must be 0 */
+    uint64_t timeline_value; /* 24: producer timeline value when WITH_FENCE */
 };
-GARNET_SHADOW_STATIC_ASSERT(sizeof(struct garnet_iosurf_shadow_seed_in) == 24u,
-                            "garnet_iosurf_shadow_seed_in must be 24 B");
+GARNET_SHADOW_STATIC_ASSERT(sizeof(struct garnet_iosurf_shadow_seed_in) == 32u,
+                            "garnet_iosurf_shadow_seed_in must be 32 B");
 GARNET_SHADOW_STATIC_ASSERT(offsetof(struct garnet_iosurf_shadow_seed_in, seqno) == 8u,
                             "seed_in.seqno at 8");
-GARNET_SHADOW_STATIC_ASSERT(offsetof(struct garnet_iosurf_shadow_seed_in, reserved) == 16u,
-                            "seed_in.reserved at 16");
+GARNET_SHADOW_STATIC_ASSERT(offsetof(struct garnet_iosurf_shadow_seed_in, syncobj_handle) == 16u,
+                            "seed_in.syncobj_handle at 16");
+GARNET_SHADOW_STATIC_ASSERT(offsetof(struct garnet_iosurf_shadow_seed_in, timeline_value) == 24u,
+                            "seed_in.timeline_value at 24");
 
 struct garnet_iosurf_shadow_seed_out {
-    uint64_t shadow_seed;    /* 0: current monotonic shadow seed */
-    uint64_t last_submit_ns; /* 8: monotonic timestamp (ns) of last producer BUMP */
-    uint32_t dram_coherent;  /* 16: 1 if DRAM IOSurface has been synced up to current seed, else 0 */
-    uint32_t status;         /* 20: 0 on success, canonical GARNET_SHADOW_ERR_* on failure */
+    uint64_t shadow_seed;          /* 0: current monotonic shadow seed */
+    uint64_t last_submit_ns;       /* 8: monotonic timestamp (ns) of last producer BUMP */
+    uint32_t dram_coherent;        /* 16: 1 if DRAM IOSurface has been synced up to current seed, else 0 */
+    uint32_t status;               /* 20: 0 on success, canonical GARNET_SHADOW_ERR_* on failure */
+    uint64_t fence_export_token;   /* 24: timeline export token (0 if none) */
+    uint64_t fence_timeline_value; /* 32: target timeline value for producer->consumer sync */
 };
-GARNET_SHADOW_STATIC_ASSERT(sizeof(struct garnet_iosurf_shadow_seed_out) == 24u,
-                            "garnet_iosurf_shadow_seed_out must be 24 B");
+GARNET_SHADOW_STATIC_ASSERT(sizeof(struct garnet_iosurf_shadow_seed_out) == 40u,
+                            "garnet_iosurf_shadow_seed_out must be 40 B");
 GARNET_SHADOW_STATIC_ASSERT(offsetof(struct garnet_iosurf_shadow_seed_out, last_submit_ns) == 8u,
                             "seed_out.last_submit_ns at 8");
 GARNET_SHADOW_STATIC_ASSERT(offsetof(struct garnet_iosurf_shadow_seed_out, dram_coherent) == 16u,
                             "seed_out.dram_coherent at 16");
 GARNET_SHADOW_STATIC_ASSERT(offsetof(struct garnet_iosurf_shadow_seed_out, status) == 20u,
                             "seed_out.status at 20");
+GARNET_SHADOW_STATIC_ASSERT(offsetof(struct garnet_iosurf_shadow_seed_out, fence_export_token) == 24u,
+                            "seed_out.fence_export_token at 24");
+GARNET_SHADOW_STATIC_ASSERT(offsetof(struct garnet_iosurf_shadow_seed_out, fence_timeline_value) == 32u,
+                            "seed_out.fence_timeline_value at 32");
 
 /* ---- Zero-Trust Physical Page Ownership Fingerprint ---- */
 
@@ -250,24 +266,49 @@ static inline uint64_t garnet_shadow_align_bo_size(uint64_t alloc_size) {
 }
 
 static inline bool garnet_shadow_bind_flags_valid(uint32_t flags) {
-    return flags == GARNET_SHADOW_F_PRODUCER ||
-           flags == GARNET_SHADOW_F_CONSUMER_WS ||
-           flags == GARNET_SHADOW_F_UNBIND;
+    if ((flags & ~GARNET_SHADOW_F_MASK) != 0u) return false;
+    const uint32_t action = flags & GARNET_SHADOW_F_ACTION_MASK;
+    if (action == GARNET_SHADOW_F_PRODUCER) return true;
+    /* REFAULT_OK modifier is only permitted with PRODUCER. */
+    if ((flags & GARNET_SHADOW_F_REFAULT_OK) != 0u) return false;
+    return action == GARNET_SHADOW_F_CONSUMER_WS ||
+           action == GARNET_SHADOW_F_UNBIND ||
+           action == GARNET_SHADOW_F_CONSUMER;
 }
 
 static inline bool garnet_shadow_seed_flags_valid(uint32_t flags) {
-    return flags == GARNET_SHADOW_SEED_F_BUMP ||
-           flags == GARNET_SHADOW_SEED_F_QUERY ||
-           flags == GARNET_SHADOW_SEED_F_DRAM_SYNCED;
+    if ((flags & ~GARNET_SHADOW_SEED_F_MASK) != 0u) return false;
+    const uint32_t action = flags & GARNET_SHADOW_SEED_F_ACTION_MASK;
+    if (action == GARNET_SHADOW_SEED_F_BUMP) return true;
+    if ((flags & GARNET_SHADOW_SEED_F_WITH_FENCE) != 0u) return false;
+    return action == GARNET_SHADOW_SEED_F_QUERY ||
+           action == GARNET_SHADOW_SEED_F_DRAM_SYNCED;
 }
 
 /*
- * WindowServer-only read-only consumer gate: strictly restricted to kRouteBringup
+ * WindowServer-only privileged consumer gate: strictly restricted to kRouteBringup
  * with WindowServer or administrator privilege. Ordinary/sandboxed APP clients
- * on kRouteAccelerator can NEVER satisfy this gate.
+ * on kRouteAccelerator can NEVER satisfy this gate; they must use GARNET_SHADOW_F_CONSUMER
+ * with mandatory physical page-ownership proof.
  */
 static inline bool garnet_shadow_can_consume_ws(uint32_t route, bool is_ws_or_admin) {
     return route == GARNET_SHADOW_ROUTE_BRINGUP && is_ws_or_admin;
+}
+
+static inline uint32_t garnet_shadow_validate_host_range(uint64_t host_va, uint64_t alloc_size) {
+    if (host_va == 0ull || (host_va & (GARNET_SHADOW_PAGE_BYTES - 1ull)) != 0ull) {
+        return GARNET_SHADOW_ERR_BAD_ARG;
+    }
+    if (alloc_size < GARNET_SHADOW_MIN_BYTES ||
+        alloc_size > GARNET_SHADOW_MAX_BYTES ||
+        (alloc_size & (GARNET_SHADOW_PAGE_BYTES - 1ull)) != 0ull) {
+        return GARNET_SHADOW_ERR_BAD_ARG;
+    }
+    if (host_va >= GARNET_SHADOW_USER_VA_MAX ||
+        alloc_size > (GARNET_SHADOW_USER_VA_MAX - host_va)) {
+        return GARNET_SHADOW_ERR_BAD_ARG;
+    }
+    return GARNET_SHADOW_OK;
 }
 
 static inline uint32_t garnet_shadow_validate_bind_in(const struct garnet_iosurf_shadow_bind_in *in) {
@@ -276,40 +317,42 @@ static inline uint32_t garnet_shadow_validate_bind_in(const struct garnet_iosurf
     if (in->iosurface_id == 0u) return GARNET_SHADOW_ERR_BAD_ARG;
     if (!garnet_shadow_bind_flags_valid(in->flags)) return GARNET_SHADOW_ERR_BAD_ARG;
 
-    if (in->flags == GARNET_SHADOW_F_PRODUCER) {
+    const uint32_t action = in->flags & GARNET_SHADOW_F_ACTION_MASK;
+    if (action == GARNET_SHADOW_F_PRODUCER) {
         if (in->width == 0u || in->height == 0u || in->pitch_bytes == 0u) {
             return GARNET_SHADOW_ERR_BAD_ARG;
         }
         if (in->width > GARNET_SHADOW_MAX_DIM || in->height > GARNET_SHADOW_MAX_DIM) {
             return GARNET_SHADOW_ERR_BAD_ARG;
         }
-        if (in->host_va == 0ull ||
-            (in->host_va & (GARNET_SHADOW_PAGE_BYTES - 1ull)) != 0ull) {
-            return GARNET_SHADOW_ERR_BAD_ARG;
-        }
-        if (in->alloc_size < GARNET_SHADOW_MIN_BYTES ||
-            in->alloc_size > GARNET_SHADOW_MAX_BYTES ||
-            (in->alloc_size & (GARNET_SHADOW_PAGE_BYTES - 1ull)) != 0ull) {
-            return GARNET_SHADOW_ERR_BAD_ARG;
-        }
-        /* Reject non-canonical / kernel-half / wrapping host VA ranges. */
-        if (in->host_va >= GARNET_SHADOW_USER_VA_MAX ||
-            in->alloc_size > (GARNET_SHADOW_USER_VA_MAX - in->host_va)) {
-            return GARNET_SHADOW_ERR_BAD_ARG;
-        }
+        const uint32_t rrc = garnet_shadow_validate_host_range(in->host_va, in->alloc_size);
+        if (rrc != GARNET_SHADOW_OK) return rrc;
         /* Overflow-safe check: pitch_bytes * height <= alloc_size. */
         if ((uint64_t)in->pitch_bytes > (in->alloc_size / (uint64_t)in->height)) {
             return GARNET_SHADOW_ERR_BAD_ARG;
         }
+    } else if (action == GARNET_SHADOW_F_CONSUMER) {
+        /* Zero-trust rule: non-WS consumers MUST prove ownership of mapped IOSurface pages. */
+        const uint32_t rrc = garnet_shadow_validate_host_range(in->host_va, in->alloc_size);
+        if (rrc != GARNET_SHADOW_OK) return rrc;
     }
     return GARNET_SHADOW_OK;
 }
 
 static inline uint32_t garnet_shadow_validate_seed_in(const struct garnet_iosurf_shadow_seed_in *in) {
     if (!in) return GARNET_SHADOW_ERR_BAD_ARG;
-    if (in->reserved != 0ull) return GARNET_SHADOW_ERR_BAD_ARG;
+    if (in->reserved0 != 0u) return GARNET_SHADOW_ERR_BAD_ARG;
     if (in->iosurface_id == 0u) return GARNET_SHADOW_ERR_BAD_ARG;
     if (!garnet_shadow_seed_flags_valid(in->flags)) return GARNET_SHADOW_ERR_BAD_ARG;
+    if ((in->flags & GARNET_SHADOW_SEED_F_WITH_FENCE) != 0u) {
+        if (in->syncobj_handle == 0u || in->timeline_value == 0ull) {
+            return GARNET_SHADOW_ERR_BAD_ARG;
+        }
+    } else {
+        if (in->syncobj_handle != 0u || in->timeline_value != 0ull) {
+            return GARNET_SHADOW_ERR_BAD_ARG;
+        }
+    }
     return GARNET_SHADOW_OK;
 }
 
@@ -324,6 +367,13 @@ static inline bool garnet_shadow_quiescence_elapsed(uint64_t last_submit_ns,
 
 /* ---- Bounded LRU Shadow Table State Machine (32 global, 8 per session) ---- */
 
+struct GarnetShadowConsumerSlot {
+    bool     active;
+    bool     is_ws;
+    uint32_t bo_handle;
+    uint64_t session_token;
+};
+
 struct GarnetShadowEntry {
     bool     occupied;
     uint32_t iosurface_id;
@@ -335,17 +385,50 @@ struct GarnetShadowEntry {
     uint64_t bo_size;
     uint64_t vram_gpu_va;
     uint32_t producer_bo_handle;
-    uint32_t consumer_bo_handle;
+    uint32_t consumer_bo_handle;  /* Primary WS consumer handle mirror */
     uint64_t owner_session;
-    uint64_t consumer_session;
+    uint64_t consumer_session;    /* Primary WS consumer session mirror */
     uint32_t consumer_refcnt;
     uint32_t dram_coherent;
     uint64_t shadow_seed;
+    uint64_t generation;
     uint64_t last_submit_ns;
     uint64_t last_seqno;
     uint64_t lru_tick;
+    uint64_t fence_export_token;
+    uint64_t fence_timeline_value;
     struct GarnetShadowPageFingerprint fingerprint;
+    struct GarnetShadowConsumerSlot    consumers[GARNET_SHADOW_MAX_CONSUMERS];
 };
+
+static inline void garnet_shadow_clear_consumers(struct GarnetShadowEntry *e) {
+    if (!e) return;
+    e->consumer_bo_handle = 0u;
+    e->consumer_session   = 0ull;
+    e->consumer_refcnt    = 0u;
+    for (uint32_t c = 0u; c < GARNET_SHADOW_MAX_CONSUMERS; ++c) {
+        e->consumers[c].active        = false;
+        e->consumers[c].is_ws         = false;
+        e->consumers[c].bo_handle     = 0u;
+        e->consumers[c].session_token = 0ull;
+    }
+}
+
+static inline uint32_t garnet_shadow_find_consumer(const struct GarnetShadowEntry *e,
+                                                   uint64_t session_token) {
+    if (!e || session_token == 0ull) return GARNET_SHADOW_SLOT_NONE;
+    for (uint32_t c = 0u; c < GARNET_SHADOW_MAX_CONSUMERS; ++c) {
+        if (e->consumers[c].active && e->consumers[c].session_token == session_token) {
+            return c;
+        }
+    }
+    return GARNET_SHADOW_SLOT_NONE;
+}
+
+static inline bool garnet_shadow_is_bound_consumer(const struct GarnetShadowEntry *e,
+                                                   uint64_t session_token) {
+    return garnet_shadow_find_consumer(e, session_token) != GARNET_SHADOW_SLOT_NONE;
+}
 
 struct GarnetShadowTable {
     bool     full_bar_enabled;
@@ -383,21 +466,22 @@ static inline void garnet_shadow_table_init(struct GarnetShadowTable *t, bool fu
         t->entries[i].alloc_size         = 0ull;
         t->entries[i].bo_size            = 0ull;
         t->entries[i].vram_gpu_va        = 0ull;
-        t->entries[i].producer_bo_handle = 0u;
-        t->entries[i].consumer_bo_handle = 0u;
-        t->entries[i].owner_session      = 0ull;
-        t->entries[i].consumer_session   = 0ull;
-        t->entries[i].consumer_refcnt    = 0u;
-        t->entries[i].dram_coherent      = 0u;
-        t->entries[i].shadow_seed        = 0ull;
-        t->entries[i].last_submit_ns     = 0ull;
-        t->entries[i].last_seqno         = 0ull;
-        t->entries[i].lru_tick           = 0ull;
+        t->entries[i].producer_bo_handle   = 0u;
+        t->entries[i].owner_session        = 0ull;
+        t->entries[i].dram_coherent        = 0u;
+        t->entries[i].shadow_seed          = 0ull;
+        t->entries[i].generation           = 0ull;
+        t->entries[i].last_submit_ns       = 0ull;
+        t->entries[i].last_seqno           = 0ull;
+        t->entries[i].lru_tick             = 0ull;
+        t->entries[i].fence_export_token   = 0ull;
+        t->entries[i].fence_timeline_value = 0ull;
         t->entries[i].fingerprint.first_pa   = 0ull;
         t->entries[i].fingerprint.mid_pa     = 0ull;
         t->entries[i].fingerprint.last_pa    = 0ull;
         t->entries[i].fingerprint.page_count = 0ull;
         t->entries[i].fingerprint.digest     = 0ull;
+        garnet_shadow_clear_consumers(&t->entries[i]);
     }
 }
 
@@ -522,21 +606,22 @@ static inline void garnet_shadow_clear_slot(struct GarnetShadowTable *t, uint32_
     e->alloc_size         = 0ull;
     e->bo_size            = 0ull;
     e->vram_gpu_va        = 0ull;
-    e->producer_bo_handle = 0u;
-    e->consumer_bo_handle = 0u;
-    e->owner_session      = 0ull;
-    e->consumer_session   = 0ull;
-    e->consumer_refcnt    = 0u;
-    e->dram_coherent      = 0u;
-    e->shadow_seed        = 0ull;
-    e->last_submit_ns     = 0ull;
-    e->last_seqno         = 0ull;
-    e->lru_tick           = 0ull;
+    e->producer_bo_handle   = 0u;
+    e->owner_session        = 0ull;
+    e->dram_coherent        = 0u;
+    e->shadow_seed          = 0ull;
+    e->generation           = 0ull;
+    e->last_submit_ns       = 0ull;
+    e->last_seqno           = 0ull;
+    e->lru_tick             = 0ull;
+    e->fence_export_token   = 0ull;
+    e->fence_timeline_value = 0ull;
     e->fingerprint.first_pa   = 0ull;
     e->fingerprint.mid_pa     = 0ull;
     e->fingerprint.last_pa    = 0ull;
     e->fingerprint.page_count = 0ull;
     e->fingerprint.digest     = 0ull;
+    garnet_shadow_clear_consumers(e);
 }
 
 #ifdef __cplusplus

@@ -2,6 +2,7 @@
 
 #include "amdgpu_vram.h"
 #include "garnet_vcn_control_pure.h"
+#include "garnet_vcn_queue_pure.h"
 #include "rdna4_vmid_pool.h"
 #include "vcn_v5_0_0.h"
 #include <IOKit/IOLocks.h>
@@ -42,20 +43,11 @@ struct Device {
     IOLock *lock = nullptr;
     rdna4vmid::Pool vmids;
     uint32_t probeStatus = 0;
-    uint32_t pendingIndex = 0;
     uint64_t userEmitted = 0;
     uint64_t userRetired = 0;
-    uint64_t *pendingFault = nullptr;
-    uintptr_t pendingOwner = 0;
-    uint32_t pendingVmid = 0;
-    uint64_t pendingFlushedTlbSeq = 0;
-    bool pendingFlushed = false;
+    GarnetVcnJobQueue userJobs {};
+    GarnetVcnJobSlot scratchBatch[GARNET_VCN_QUEUE_MAX_INFLIGHT] {};
     bool rebindAllAfterDrain = false;
-    uint64_t jobDeadline = 0;
-    uint64_t pendingAppKey = 0;
-    uint32_t pendingSessSlot = 0;
-    uint32_t pendingSessId = 0;
-    uint64_t pendingSubmitNs = 0;
     garnet_vcn_workload_state_t workload { GARNET_SMU_WORKLOAD_DEFAULT, 0u };
     garnet_vcn_perf_hint_state_t perfHint { 0u, 0u, 0u, 0u };
     uint64_t prefixFullCount = 0;
@@ -73,7 +65,8 @@ struct UserIb { uint64_t va; uint32_t dwords; };
 uint32_t submit_mask(const BringupContext &ctx);
 kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey, uint64_t root, uint64_t tlbSeq,
                           const UserIb &ib, BatchUsage usage, uint32_t &instanceMask, uint64_t &sequence, uint64_t &fault,
-                          uint32_t sessSlot = 0u, uint32_t sessId = 0u);
+                          uint32_t sessSlot = 0u, uint32_t sessId = 0u,
+                          const volatile uint32_t *hostIbWords = nullptr);
 kern_return_t wait_user(BringupContext &ctx, uint64_t seq, const uint64_t &fault, uint64_t timeoutNs, uint64_t out[3],
                         bool (*aliveFn)(void *) = nullptr, void *aliveCtx = nullptr);
 kern_return_t release_user_vmid(BringupContext &ctx, uintptr_t owner);

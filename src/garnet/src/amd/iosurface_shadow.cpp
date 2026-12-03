@@ -198,6 +198,25 @@ void IosurfaceShadowManager::setPageVerifyHook(ShadowPageVerifyFn fn, void *ctx)
     verifyCtx_ = ctx;
 }
 
+void IosurfaceShadowManager::setFenceResolveHook(ShadowFenceResolveFn fn, void *ctx) {
+    fenceResolveFn_ = fn;
+    fenceResolveCtx_ = ctx;
+}
+
+void IosurfaceShadowManager::releasePagePinsUnlocked(ShadowPagePins &pins) {
+#ifdef KERNEL
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        if (pins.pages[i] != nullptr) {
+            pins.pages[i]->complete(kIODirectionOut);
+            pins.pages[i]->release();
+            pins.pages[i] = nullptr;
+        }
+    }
+#else
+    pins.pin_count = 0u;
+#endif
+}
+
 bool IosurfaceShadowManager::isCapable() const {
     return inited_ && table_.full_bar_enabled && !table_.quarantined && !table_.s3_quiesced;
 }
@@ -222,11 +241,14 @@ kern_return_t IosurfaceShadowManager::verifyPageOwnershipUnlocked(
     const ShadowCaller &caller,
     uint64_t hostVa,
     uint64_t allocSize,
-    GarnetShadowPageFingerprint *outFp) const {
+    bool acquirePins,
+    GarnetShadowPageFingerprint *outFp,
+    ShadowPagePins *outPins) const {
     if (!outFp) return kIOReturnBadArgument;
     memset(outFp, 0, sizeof(*outFp));
+    if (outPins) *outPins = ShadowPagePins{};
 
-    // Caller task identity check (mirrors BoImportHost review item B):
+    // Caller task identity check (mirrors BoImportHost):
     // a Mach port passed to a foreign task cannot verify/bind under the original owner.
     if (caller.owning_task == nullptr || caller.current_task != caller.owning_task) {
         return kShadowKrNotPermitted;
@@ -245,63 +267,78 @@ kern_return_t IosurfaceShadowManager::verifyPageOwnershipUnlocked(
             }
         }
         *outFp = fp;
+#ifndef KERNEL
+        if (acquirePins && outPins) outPins->pin_count = 3u;
+#else
+        (void)acquirePins;
+#endif
         return kIOReturnSuccess;
     }
 
 #ifdef KERNEL
-    uint64_t firstOff = 0ull, midOff = 0ull, lastOff = 0ull, pages = 0ull;
-    if (!garnet_shadow_fingerprint_offsets(allocSize, &firstOff, &midOff, &lastOff, &pages)) {
+    uint64_t offs[3] = { 0ull, 0ull, 0ull };
+    uint64_t pages = 0ull;
+    if (!garnet_shadow_fingerprint_offsets(allocSize, &offs[0], &offs[1], &offs[2], &pages)) {
         return kIOReturnBadArgument;
     }
 
-    // Wire caller task's virtual range outside all manager locks, extract 3 physical page
-    // fingerprints (first / middle / last), and immediately complete() + release().
-    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
-        static_cast<mach_vm_address_t>(hostVa),
-        static_cast<mach_vm_size_t>(allocSize),
-        kIODirectionOut,
-        caller.owning_task);
-    if (!md) {
-        return kIOReturnBadArgument;
-    }
-
-    const IOReturn prepRc = md->prepare(kIODirectionOut);
-    if (prepRc != kIOReturnSuccess) {
-        md->release();
-        return kIOReturnBadArgument;
-    }
-
-    IOByteCount seg0 = 0, seg1 = 0, seg2 = 0;
-    const uint64_t pa0 = static_cast<uint64_t>(
-        md->getPhysicalSegment(static_cast<IOByteCount>(firstOff), &seg0, kIOMemoryMapperNone));
-    const uint64_t pa1 = static_cast<uint64_t>(
-        md->getPhysicalSegment(static_cast<IOByteCount>(midOff), &seg1, kIOMemoryMapperNone));
-    const uint64_t pa2 = static_cast<uint64_t>(
-        md->getPhysicalSegment(static_cast<IOByteCount>(lastOff), &seg2, kIOMemoryMapperNone));
-
-    md->complete(kIODirectionOut);
-    md->release();
-
-    if (pa0 == 0ull || pa1 == 0ull || pa2 == 0ull ||
-        seg0 < GARNET_SHADOW_PAGE_BYTES ||
-        seg1 < GARNET_SHADOW_PAGE_BYTES ||
-        seg2 < GARNET_SHADOW_PAGE_BYTES) {
-        return kIOReturnBadArgument;
+    // Wire ONLY the 3 sampled 4 KiB pages (12 KiB total per shadow) outside all manager locks.
+    // When acquirePins is true (producer bind), keep those 3 descriptors prepared while the
+    // shadow is live so IOSurfaceSetPurgeable / swap cannot silently shift sampled physical pages.
+    ShadowPagePins pins {};
+    uint64_t pas[3] = { 0ull, 0ull, 0ull };
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
+            static_cast<mach_vm_address_t>(hostVa + offs[i]),
+            static_cast<mach_vm_size_t>(GARNET_SHADOW_PAGE_BYTES),
+            kIODirectionOut,
+            caller.owning_task);
+        if (!md) {
+            releasePagePinsUnlocked(pins);
+            return kIOReturnBadArgument;
+        }
+        if (md->prepare(kIODirectionOut) != kIOReturnSuccess) {
+            md->release();
+            releasePagePinsUnlocked(pins);
+            return kIOReturnBadArgument;
+        }
+        IOByteCount seg = 0;
+        const uint64_t pa = static_cast<uint64_t>(
+            md->getPhysicalSegment(0, &seg, kIOMemoryMapperNone));
+        if (pa == 0ull || seg < GARNET_SHADOW_PAGE_BYTES) {
+            md->complete(kIODirectionOut);
+            md->release();
+            releasePagePinsUnlocked(pins);
+            return kIOReturnBadArgument;
+        }
+        pas[i] = pa;
+        if (acquirePins && outPins) {
+            pins.pages[i] = md;
+        } else {
+            md->complete(kIODirectionOut);
+            md->release();
+        }
     }
 
     if (nBars_ > 0u) {
-        if (!rdna4native::s1c::import_page_allowed(pa0, bars_, nBars_, dramTop_) ||
-            !rdna4native::s1c::import_page_allowed(pa1, bars_, nBars_, dramTop_) ||
-            !rdna4native::s1c::import_page_allowed(pa2, bars_, nBars_, dramTop_)) {
+        if (!rdna4native::s1c::import_page_allowed(pas[0], bars_, nBars_, dramTop_) ||
+            !rdna4native::s1c::import_page_allowed(pas[1], bars_, nBars_, dramTop_) ||
+            !rdna4native::s1c::import_page_allowed(pas[2], bars_, nBars_, dramTop_)) {
+            releasePagePinsUnlocked(pins);
             return kIOReturnBadArgument;
         }
     }
 
-    if (!garnet_shadow_fingerprint_make(pa0, pa1, pa2, pages, outFp)) {
+    if (!garnet_shadow_fingerprint_make(pas[0], pas[1], pas[2], pages, outFp)) {
+        releasePagePinsUnlocked(pins);
         return kIOReturnBadArgument;
+    }
+    if (acquirePins && outPins) {
+        *outPins = pins;
     }
     return kIOReturnSuccess;
 #else
+    (void)acquirePins;
     // Fail-closed in host builds without a page-ownership verifier hook.
     return kIOReturnUnsupported;
 #endif
@@ -377,20 +414,35 @@ void IosurfaceShadowManager::detachSlotLocked(uint32_t idx, bool forceLeak,
                     retired_[r].from_hi_pool       = rt.from_hi_pool;
                     retired_[r].active             = true;
                     retired_[r].producer_bo_handle = e.producer_bo_handle;
-                    retired_[r].consumer_bo_handle = e.consumer_bo_handle;
+                    for (uint32_t c = 0u; c < GARNET_SHADOW_MAX_CONSUMERS; ++c) {
+                        retired_[r].consumer_bo_handles[c] = e.consumers[c].active
+                                                                 ? e.consumers[c].bo_handle
+                                                                 : 0u;
+                    }
                     retired_[r].gpu_vm_pins        = rt.gpu_vm_pins;
                     retired_[r].last_seqno         = e.last_seqno;
                     break;
                 }
             }
-            // If retired_[] is full, fail-closed: leak VRAM rather than ever causing GPU UAF.
+            if (detached && detachedCount && *detachedCount < detachedCap) {
+                DetachedBacking &d = detached[(*detachedCount)++];
+                d.vram      = VRAMAllocation{};
+                d.valid     = false;
+                d.page_pins = rt.page_pins;
+            }
         } else if (detached && detachedCount && *detachedCount < detachedCap) {
             DetachedBacking &d = detached[(*detachedCount)++];
             d.vram         = rt.vram;
             d.from_hi_pool = rt.from_hi_pool;
             d.last_seqno   = e.last_seqno;
             d.valid        = true;
+            d.page_pins    = rt.page_pins;
         }
+    } else if (detached && detachedCount && *detachedCount < detachedCap) {
+        DetachedBacking &d = detached[(*detachedCount)++];
+        d.vram      = VRAMAllocation{};
+        d.valid     = false;
+        d.page_pins = rt.page_pins;
     }
     rt_[idx] = ShadowSlotRuntime{};
 }
@@ -400,9 +452,11 @@ void IosurfaceShadowManager::drainAndFreeDetached(GMCContext &gmc,
                                                   uint32_t count) {
     if (!items || count == 0u) return;
 
-    // Drain outside lock_ so GPU waits never stall concurrent shadow lookups.
+    // Release 3-page fingerprint pins and drain GPU work outside lock_.
     bool safeToFree[GARNET_SHADOW_MAX_GLOBAL];
     for (uint32_t i = 0u; i < count && i < GARNET_SHADOW_MAX_GLOBAL; ++i) {
+        ShadowPagePins pins = items[i].page_pins;
+        releasePagePinsUnlocked(pins);
         safeToFree[i] = false;
         if (!items[i].valid || items[i].vram.size == 0ull) continue;
         if (drainFn_) {
@@ -465,9 +519,12 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
         return kr;
     }
 
-    // Hard-enforce WindowServer-only consumer role before touching table or locks.
+    const uint32_t action = in.flags & GARNET_SHADOW_F_ACTION_MASK;
+    const bool allowRefault = (in.flags & GARNET_SHADOW_F_REFAULT_OK) != 0u;
+
+    // Hard-enforce WindowServer-only privileged consumer role before touching table or locks.
     const bool canConsumeWs = garnet_shadow_can_consume_ws(caller.route, caller.is_ws_or_admin);
-    if (in.flags == GARNET_SHADOW_F_CONSUMER_WS && !canConsumeWs) {
+    if (action == GARNET_SHADOW_F_CONSUMER_WS && !canConsumeWs) {
         lock_acquire(lock_, &lockHeldDiag_);
         table_.total_refusals_perm++;
         lock_release(lock_, &lockHeldDiag_);
@@ -476,16 +533,22 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
         return kShadowKrNotPermitted;
     }
 
-    // Zero-trust page ownership proof runs OUTSIDE lock_ before producer admission.
+    // Zero-trust page ownership proof runs OUTSIDE lock_ before producer OR non-WS consumer admission.
+    // Every non-WS consumer MUST prove ownership of the physical backing pages matching e.fingerprint.
     GarnetShadowPageFingerprint verifiedFp{};
-    if (in.flags == GARNET_SHADOW_F_PRODUCER) {
+    ShadowPagePins acquiredPins{};
+    bool pinsOwnedByLocal = false;
+    if (action == GARNET_SHADOW_F_PRODUCER || action == GARNET_SHADOW_F_CONSUMER) {
+        const bool wantPins = (action == GARNET_SHADOW_F_PRODUCER);
         const kern_return_t pkr = verifyPageOwnershipUnlocked(
-            caller, in.host_va, in.alloc_size, &verifiedFp);
+            caller, in.host_va, in.alloc_size, wantPins, &verifiedFp,
+            wantPins ? &acquiredPins : nullptr);
         if (pkr != kIOReturnSuccess) {
             out->status = kr_to_pure_rc(pkr);
             leaveActiveOp();
             return pkr;
         }
+        pinsOwnedByLocal = wantPins;
     }
 
     DetachedBacking detached[2] {};
@@ -498,7 +561,7 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
         rc = kShadowKrAborted;
     } else if (table_.s3_quiesced) {
         rc = kIOReturnNotReady;
-    } else if (in.flags == GARNET_SHADOW_F_CONSUMER_WS) {
+    } else if (action == GARNET_SHADOW_F_CONSUMER_WS || action == GARNET_SHADOW_F_CONSUMER) {
         if (!table_.full_bar_enabled) {
             rc = kIOReturnUnsupported;
         } else {
@@ -507,42 +570,77 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
                 rc = kIOReturnNotFound;
             } else {
                 GarnetShadowEntry &e = table_.entries[idx];
-                if (e.consumer_refcnt > 0u && e.consumer_session != caller.session_token) {
-                    // Do not overwrite an active consumer's session token.
+                const bool isWsAction = (action == GARNET_SHADOW_F_CONSUMER_WS);
+                if (!isWsAction &&
+                    (in.alloc_size != e.alloc_size ||
+                     !garnet_shadow_fingerprint_equal(&e.fingerprint, &verifiedFp))) {
+                    // Reject spoofed IOSurfaceID or mismatched physical pages fail-closed.
+                    table_.total_refusals_perm++;
+                    rc = kShadowKrNotPermitted;
+                } else if (isWsAction &&
+                           e.consumer_session != 0ull &&
+                           e.consumer_session != caller.session_token) {
+                    // Preserve exclusive WindowServer consumer slot semantics.
                     rc = kShadowKrBusy;
                 } else {
-                    if (e.consumer_bo_handle == 0u) {
-                        e.consumer_bo_handle = garnet_shadow_alloc_handle(&table_);
+                    uint32_t cslot = garnet_shadow_find_consumer(&e, caller.session_token);
+                    if (cslot == GARNET_SHADOW_SLOT_NONE) {
+                        for (uint32_t c = 0u; c < GARNET_SHADOW_MAX_CONSUMERS; ++c) {
+                            if (!e.consumers[c].active) {
+                                cslot = c;
+                                break;
+                            }
+                        }
                     }
-                    // Idempotent same-session rebind: keep consumer_refcnt == 1 so per-frame
-                    // shadow_seed updates never leak consumer references.
-                    e.consumer_session = caller.session_token;
-                    e.consumer_refcnt  = 1u;
-                    e.lru_tick = ++table_.lru_clock;
+                    if (cslot == GARNET_SHADOW_SLOT_NONE) {
+                        rc = kShadowKrNoResources;
+                    } else {
+                        if (!e.consumers[cslot].active) {
+                            e.consumers[cslot].active        = true;
+                            e.consumers[cslot].is_ws         = isWsAction;
+                            e.consumers[cslot].session_token = caller.session_token;
+                            e.consumers[cslot].bo_handle     = garnet_shadow_alloc_handle(&table_);
+                            e.consumer_refcnt++;
+                        }
+                        if (isWsAction) {
+                            e.consumer_session   = caller.session_token;
+                            e.consumer_bo_handle = e.consumers[cslot].bo_handle;
+                        }
+                        e.lru_tick = ++table_.lru_clock;
 
-                    out->bo_handle   = e.consumer_bo_handle;
-                    out->status      = GARNET_SHADOW_OK;
-                    out->shadow_seed = e.shadow_seed;
-                    out->bo_size     = e.bo_size;
-                    out->reserved    = 0ull;
-                    rc = kIOReturnSuccess;
+                        out->bo_handle   = e.consumers[cslot].bo_handle;
+                        out->status      = GARNET_SHADOW_OK;
+                        out->shadow_seed = e.shadow_seed;
+                        out->bo_size     = e.bo_size;
+                        out->generation  = e.generation;
+                        rc = kIOReturnSuccess;
+                    }
                 }
             }
         }
-    } else if (in.flags == GARNET_SHADOW_F_UNBIND) {
+    } else if (action == GARNET_SHADOW_F_UNBIND) {
         const uint32_t idx = garnet_shadow_find_by_iosurface(&table_, in.iosurface_id);
         if (idx == GARNET_SHADOW_SLOT_NONE) {
             rc = kIOReturnNotFound;
         } else {
             GarnetShadowEntry &e = table_.entries[idx];
+            const uint32_t cslot = garnet_shadow_find_consumer(&e, caller.session_token);
             if (e.owner_session == caller.session_token) {
                 detachSlotLocked(idx, /*forceLeak=*/false, detached, &detachedCount, 2u);
                 garnet_shadow_clear_slot(&table_, idx);
                 out->status = GARNET_SHADOW_OK;
                 rc = kIOReturnSuccess;
-            } else if (canConsumeWs && e.consumer_session == caller.session_token) {
+            } else if (cslot != GARNET_SHADOW_SLOT_NONE) {
+                const bool wasWs = e.consumers[cslot].is_ws;
+                e.consumers[cslot].active        = false;
+                e.consumers[cslot].is_ws         = false;
+                e.consumers[cslot].bo_handle     = 0u;
+                e.consumers[cslot].session_token = 0ull;
                 if (e.consumer_refcnt > 0u) e.consumer_refcnt--;
-                if (e.consumer_refcnt == 0u) e.consumer_session = 0ull;
+                if (wasWs && e.consumer_session == caller.session_token) {
+                    e.consumer_session   = 0ull;
+                    e.consumer_bo_handle = 0u;
+                }
                 out->status = GARNET_SHADOW_OK;
                 rc = kIOReturnSuccess;
             } else {
@@ -551,7 +649,7 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
             }
         }
     } else {
-        // GARNET_SHADOW_F_PRODUCER
+        // GARNET_SHADOW_F_PRODUCER (optional GARNET_SHADOW_F_REFAULT_OK)
         const uint64_t boSize = garnet_shadow_align_bo_size(in.alloc_size);
         const uint32_t existingIdx = garnet_shadow_find_by_iosurface(&table_, in.iosurface_id);
 
@@ -566,17 +664,48 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
                        e.pitch_bytes == in.pitch_bytes &&
                        e.mtl_format == in.mtl_format &&
                        e.alloc_size == in.alloc_size) {
-                // Same session, identical geometry: require exact physical page fingerprint match.
+                // Same session, identical geometry: require exact fingerprint match unless
+                // producer explicitly signals a purgeable re-fault refresh (REFAULT_OK).
                 if (!garnet_shadow_fingerprint_equal(&e.fingerprint, &verifiedFp)) {
-                    table_.total_refusals_perm++;
-                    rc = kShadowKrNotPermitted;
+                    if (!allowRefault) {
+                        table_.total_refusals_perm++;
+                        rc = kShadowKrNotPermitted;
+                    } else {
+                        // Purge/re-fault refresh: replace pinned pages, bump seed + generation,
+                        // and detach stale consumers so they must re-verify physical page ownership.
+                        if (detachedCount < 2u) {
+                            DetachedBacking &d = detached[detachedCount++];
+                            d.vram      = VRAMAllocation{};
+                            d.valid     = false;
+                            d.page_pins = rt_[existingIdx].page_pins;
+                        }
+                        rt_[existingIdx].page_pins = acquiredPins;
+                        pinsOwnedByLocal           = false;
+
+                        e.fingerprint          = verifiedFp;
+                        garnet_shadow_clear_consumers(&e);
+                        e.dram_coherent        = 0u;
+                        e.fence_export_token   = 0ull;
+                        e.fence_timeline_value = 0ull;
+                        e.shadow_seed          = (e.shadow_seed < UINT64_MAX) ? (e.shadow_seed + 1ull) : 1ull;
+                        e.generation           = ++table_.generation;
+                        e.last_submit_ns       = nowNs();
+                        e.lru_tick             = ++table_.lru_clock;
+
+                        out->bo_handle   = e.producer_bo_handle;
+                        out->status      = GARNET_SHADOW_OK;
+                        out->shadow_seed = e.shadow_seed;
+                        out->bo_size     = e.bo_size;
+                        out->generation  = e.generation;
+                        rc = kIOReturnSuccess;
+                    }
                 } else {
                     e.lru_tick = ++table_.lru_clock;
                     out->bo_handle   = e.producer_bo_handle;
                     out->status      = GARNET_SHADOW_OK;
                     out->shadow_seed = e.shadow_seed;
                     out->bo_size     = e.bo_size;
-                    out->reserved    = 0ull;
+                    out->generation  = e.generation;
                     rc = kIOReturnSuccess;
                 }
             } else {
@@ -600,29 +729,32 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
                         rt_[existingIdx].vram         = newVram;
                         rt_[existingIdx].from_hi_pool = newHi;
                         rt_[existingIdx].gpu_vm_pins  = 0u;
+                        rt_[existingIdx].page_pins    = acquiredPins;
+                        pinsOwnedByLocal              = false;
 
-                        e.width              = in.width;
-                        e.height             = in.height;
-                        e.pitch_bytes        = in.pitch_bytes;
-                        e.mtl_format         = in.mtl_format;
-                        e.alloc_size         = in.alloc_size;
-                        e.bo_size            = newVram.size;
-                        e.vram_gpu_va        = newVram.gpu_va;
-                        e.fingerprint        = verifiedFp;
-                        e.producer_bo_handle = garnet_shadow_alloc_handle(&table_);
-                        e.consumer_bo_handle = 0u;
-                        e.consumer_session   = 0u;
-                        e.consumer_refcnt    = 0u;
-                        e.dram_coherent      = 0u;
-                        e.shadow_seed        = (e.shadow_seed < UINT64_MAX) ? (e.shadow_seed + 1ull) : 1ull;
-                        e.last_submit_ns     = nowNs();
-                        e.lru_tick           = ++table_.lru_clock;
+                        e.width                = in.width;
+                        e.height               = in.height;
+                        e.pitch_bytes          = in.pitch_bytes;
+                        e.mtl_format           = in.mtl_format;
+                        e.alloc_size           = in.alloc_size;
+                        e.bo_size              = newVram.size;
+                        e.vram_gpu_va          = newVram.gpu_va;
+                        e.fingerprint          = verifiedFp;
+                        e.producer_bo_handle   = garnet_shadow_alloc_handle(&table_);
+                        garnet_shadow_clear_consumers(&e);
+                        e.dram_coherent        = 0u;
+                        e.fence_export_token   = 0ull;
+                        e.fence_timeline_value = 0ull;
+                        e.shadow_seed          = (e.shadow_seed < UINT64_MAX) ? (e.shadow_seed + 1ull) : 1ull;
+                        e.generation           = ++table_.generation;
+                        e.last_submit_ns       = nowNs();
+                        e.lru_tick             = ++table_.lru_clock;
 
                         out->bo_handle   = e.producer_bo_handle;
                         out->status      = GARNET_SHADOW_OK;
                         out->shadow_seed = e.shadow_seed;
                         out->bo_size     = e.bo_size;
-                        out->reserved    = 0ull;
+                        out->generation  = e.generation;
                         rc = kIOReturnSuccess;
                     }
                 }
@@ -690,35 +822,38 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
                         } else {
                             rt_[slot].vram         = newVram;
                             rt_[slot].from_hi_pool = newHi;
+                            rt_[slot].page_pins    = acquiredPins;
+                            pinsOwnedByLocal       = false;
 
                             GarnetShadowEntry &e = table_.entries[slot];
-                            e.occupied           = true;
-                            e.iosurface_id       = in.iosurface_id;
-                            e.width              = in.width;
-                            e.height             = in.height;
-                            e.pitch_bytes        = in.pitch_bytes;
-                            e.mtl_format         = in.mtl_format;
-                            e.alloc_size         = in.alloc_size;
-                            e.bo_size            = newVram.size;
-                            e.vram_gpu_va        = newVram.gpu_va;
-                            e.producer_bo_handle = garnet_shadow_alloc_handle(&table_);
-                            e.consumer_bo_handle = 0u;
-                            e.owner_session      = caller.session_token;
-                            e.consumer_session   = 0u;
-                            e.consumer_refcnt    = 0u;
-                            e.dram_coherent      = 0u;
-                            e.shadow_seed        = 1ull;
-                            e.last_submit_ns     = nowNs();
-                            e.last_seqno         = 0ull;
-                            e.lru_tick           = ++table_.lru_clock;
-                            e.fingerprint        = verifiedFp;
+                            e.occupied             = true;
+                            e.iosurface_id         = in.iosurface_id;
+                            e.width                = in.width;
+                            e.height               = in.height;
+                            e.pitch_bytes          = in.pitch_bytes;
+                            e.mtl_format           = in.mtl_format;
+                            e.alloc_size           = in.alloc_size;
+                            e.bo_size              = newVram.size;
+                            e.vram_gpu_va          = newVram.gpu_va;
+                            e.producer_bo_handle   = garnet_shadow_alloc_handle(&table_);
+                            garnet_shadow_clear_consumers(&e);
+                            e.owner_session        = caller.session_token;
+                            e.dram_coherent        = 0u;
+                            e.shadow_seed          = 1ull;
+                            e.generation           = table_.generation;
+                            e.last_submit_ns       = nowNs();
+                            e.last_seqno           = 0ull;
+                            e.lru_tick             = ++table_.lru_clock;
+                            e.fence_export_token   = 0ull;
+                            e.fence_timeline_value = 0ull;
+                            e.fingerprint          = verifiedFp;
                             table_.active_count++;
 
                             out->bo_handle   = e.producer_bo_handle;
                             out->status      = GARNET_SHADOW_OK;
                             out->shadow_seed = e.shadow_seed;
                             out->bo_size     = e.bo_size;
-                            out->reserved    = 0ull;
+                            out->generation  = e.generation;
                             rc = kIOReturnSuccess;
                         }
                     }
@@ -730,6 +865,9 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
 
     lock_release(lock_, &lockHeldDiag_);
 
+    if (pinsOwnedByLocal) {
+        releasePagePinsUnlocked(acquiredPins);
+    }
     if (detachedCount > 0u) {
         drainAndFreeDetached(gmc, detached, detachedCount);
     }
@@ -772,6 +910,25 @@ kern_return_t IosurfaceShadowManager::handleSeed(const DeviceContext &dev,
         return kr;
     }
 
+    const uint32_t seedAction = in.flags & GARNET_SHADOW_SEED_F_ACTION_MASK;
+    const bool withFence = (in.flags & GARNET_SHADOW_SEED_F_WITH_FENCE) != 0u;
+    uint64_t resolvedFenceToken = 0ull;
+    if (withFence) {
+        if (!fenceResolveFn_) {
+            out->status = GARNET_SHADOW_ERR_UNSUPP;
+            leaveActiveOp();
+            return kIOReturnUnsupported;
+        }
+        const kern_return_t fkr = fenceResolveFn_(
+            fenceResolveCtx_, caller.session_token, in.syncobj_handle, &resolvedFenceToken);
+        if (fkr != kIOReturnSuccess || resolvedFenceToken == 0ull) {
+            const kern_return_t err = (fkr != kIOReturnSuccess) ? fkr : kIOReturnNotFound;
+            out->status = kr_to_pure_rc(err);
+            leaveActiveOp();
+            return err;
+        }
+    }
+
     const bool canConsumeWs = garnet_shadow_can_consume_ws(caller.route, caller.is_ws_or_admin);
     kern_return_t rc = kIOReturnSuccess;
 
@@ -788,8 +945,9 @@ kern_return_t IosurfaceShadowManager::handleSeed(const DeviceContext &dev,
         } else {
             GarnetShadowEntry &e = table_.entries[idx];
             const bool isOwner = (e.owner_session == caller.session_token);
+            const bool isBoundConsumer = garnet_shadow_is_bound_consumer(&e, caller.session_token);
 
-            if (in.flags == GARNET_SHADOW_SEED_F_BUMP) {
+            if (seedAction == GARNET_SHADOW_SEED_F_BUMP) {
                 if (!isOwner) {
                     table_.total_refusals_perm++;
                     rc = kShadowKrNotPermitted;
@@ -798,39 +956,52 @@ kern_return_t IosurfaceShadowManager::handleSeed(const DeviceContext &dev,
                     e.last_submit_ns = nowNs();
                     if (in.seqno > e.last_seqno) e.last_seqno = in.seqno;
                     e.dram_coherent = 0u;
+                    if (withFence) {
+                        e.fence_export_token   = resolvedFenceToken;
+                        e.fence_timeline_value = in.timeline_value;
+                    } else {
+                        e.fence_export_token   = 0ull;
+                        e.fence_timeline_value = 0ull;
+                    }
                     e.lru_tick = ++table_.lru_clock;
 
-                    out->shadow_seed    = e.shadow_seed;
-                    out->last_submit_ns = e.last_submit_ns;
-                    out->dram_coherent  = e.dram_coherent;
-                    out->status         = GARNET_SHADOW_OK;
+                    out->shadow_seed          = e.shadow_seed;
+                    out->last_submit_ns       = e.last_submit_ns;
+                    out->dram_coherent        = e.dram_coherent;
+                    out->status               = GARNET_SHADOW_OK;
+                    out->fence_export_token   = e.fence_export_token;
+                    out->fence_timeline_value = e.fence_timeline_value;
                     rc = kIOReturnSuccess;
                 }
-            } else if (in.flags == GARNET_SHADOW_SEED_F_DRAM_SYNCED) {
-                if (!isOwner && !canConsumeWs) {
+            } else if (seedAction == GARNET_SHADOW_SEED_F_DRAM_SYNCED) {
+                if (!isOwner && !canConsumeWs && !isBoundConsumer) {
                     table_.total_refusals_perm++;
                     rc = kShadowKrNotPermitted;
                 } else {
                     if (in.seqno == 0ull || in.seqno >= e.last_seqno) {
                         e.dram_coherent = 1u;
                     }
-                    out->shadow_seed    = e.shadow_seed;
-                    out->last_submit_ns = e.last_submit_ns;
-                    out->dram_coherent  = e.dram_coherent;
-                    out->status         = GARNET_SHADOW_OK;
+                    out->shadow_seed          = e.shadow_seed;
+                    out->last_submit_ns       = e.last_submit_ns;
+                    out->dram_coherent        = e.dram_coherent;
+                    out->status               = GARNET_SHADOW_OK;
+                    out->fence_export_token   = e.fence_export_token;
+                    out->fence_timeline_value = e.fence_timeline_value;
                     rc = kIOReturnSuccess;
                 }
             } else {
-                // GARNET_SHADOW_SEED_F_QUERY: owner or WindowServer only.
-                if (!isOwner && !canConsumeWs) {
+                // GARNET_SHADOW_SEED_F_QUERY: owner, WindowServer, or verified bound consumer only.
+                if (!isOwner && !canConsumeWs && !isBoundConsumer) {
                     table_.total_refusals_perm++;
                     rc = kShadowKrNotPermitted;
                 } else {
                     e.lru_tick = ++table_.lru_clock;
-                    out->shadow_seed    = e.shadow_seed;
-                    out->last_submit_ns = e.last_submit_ns;
-                    out->dram_coherent  = e.dram_coherent;
-                    out->status         = GARNET_SHADOW_OK;
+                    out->shadow_seed          = e.shadow_seed;
+                    out->last_submit_ns       = e.last_submit_ns;
+                    out->dram_coherent        = e.dram_coherent;
+                    out->status               = GARNET_SHADOW_OK;
+                    out->fence_export_token   = e.fence_export_token;
+                    out->fence_timeline_value = e.fence_timeline_value;
                     rc = kIOReturnSuccess;
                 }
             }
@@ -871,17 +1042,21 @@ bool IosurfaceShadowManager::pinBoForVm(uint64_t sessionToken, uint32_t boHandle
                 }
                 break;
             }
-            if (e.consumer_refcnt > 0u && e.consumer_session == sessionToken &&
-                e.consumer_bo_handle == boHandle) {
-                if (rt_[i].gpu_vm_pins < UINT32_MAX) {
-                    rt_[i].gpu_vm_pins++;
-                    *outVramGpuVa = e.vram_gpu_va;
-                    *outBoSize    = e.bo_size;
-                    *outReadOnly  = true;
-                    found         = true;
+            for (uint32_t c = 0u; c < GARNET_SHADOW_MAX_CONSUMERS; ++c) {
+                if (e.consumers[c].active &&
+                    e.consumers[c].session_token == sessionToken &&
+                    e.consumers[c].bo_handle == boHandle) {
+                    if (rt_[i].gpu_vm_pins < UINT32_MAX) {
+                        rt_[i].gpu_vm_pins++;
+                        *outVramGpuVa = e.vram_gpu_va;
+                        *outBoSize    = e.bo_size;
+                        *outReadOnly  = true;
+                        found         = true;
+                    }
+                    break;
                 }
-                break;
             }
+            if (found) break;
         }
     }
     lock_release(lock_, &lockHeldDiag_);
@@ -896,7 +1071,11 @@ void IosurfaceShadowManager::bumpVmPin(uint32_t boHandle) {
     for (uint32_t i = 0u; i < GARNET_SHADOW_MAX_GLOBAL; ++i) {
         const GarnetShadowEntry &e = table_.entries[i];
         if (!e.occupied) continue;
-        if (e.producer_bo_handle == boHandle || e.consumer_bo_handle == boHandle) {
+        bool match = (e.producer_bo_handle == boHandle);
+        for (uint32_t c = 0u; !match && c < GARNET_SHADOW_MAX_CONSUMERS; ++c) {
+            if (e.consumers[c].active && e.consumers[c].bo_handle == boHandle) match = true;
+        }
+        if (match) {
             if (rt_[i].gpu_vm_pins < UINT32_MAX) rt_[i].gpu_vm_pins++;
             lock_release(lock_, &lockHeldDiag_);
             leaveActiveOp();
@@ -905,8 +1084,11 @@ void IosurfaceShadowManager::bumpVmPin(uint32_t boHandle) {
     }
     for (uint32_t r = 0u; r < kMaxRetiredShadows; ++r) {
         if (!retired_[r].active) continue;
-        if (retired_[r].producer_bo_handle == boHandle ||
-            retired_[r].consumer_bo_handle == boHandle) {
+        bool match = (retired_[r].producer_bo_handle == boHandle);
+        for (uint32_t c = 0u; !match && c < GARNET_SHADOW_MAX_CONSUMERS; ++c) {
+            if (retired_[r].consumer_bo_handles[c] == boHandle) match = true;
+        }
+        if (match) {
             if (retired_[r].gpu_vm_pins < UINT32_MAX) retired_[r].gpu_vm_pins++;
             break;
         }
@@ -925,7 +1107,11 @@ void IosurfaceShadowManager::unpinBoForVm(GMCContext &gmc, uint32_t boHandle, ui
     for (uint32_t i = 0u; i < GARNET_SHADOW_MAX_GLOBAL; ++i) {
         const GarnetShadowEntry &e = table_.entries[i];
         if (!e.occupied) continue;
-        if (e.producer_bo_handle == boHandle || e.consumer_bo_handle == boHandle) {
+        bool match = (e.producer_bo_handle == boHandle);
+        for (uint32_t c = 0u; !match && c < GARNET_SHADOW_MAX_CONSUMERS; ++c) {
+            if (e.consumers[c].active && e.consumers[c].bo_handle == boHandle) match = true;
+        }
+        if (match) {
             rt_[i].gpu_vm_pins = (rt_[i].gpu_vm_pins > count) ? (rt_[i].gpu_vm_pins - count) : 0u;
             handled = true;
             break;
@@ -934,8 +1120,11 @@ void IosurfaceShadowManager::unpinBoForVm(GMCContext &gmc, uint32_t boHandle, ui
     if (!handled) {
         for (uint32_t r = 0u; r < kMaxRetiredShadows; ++r) {
             if (!retired_[r].active) continue;
-            if (retired_[r].producer_bo_handle == boHandle ||
-                retired_[r].consumer_bo_handle == boHandle) {
+            bool match = (retired_[r].producer_bo_handle == boHandle);
+            for (uint32_t c = 0u; !match && c < GARNET_SHADOW_MAX_CONSUMERS; ++c) {
+                if (retired_[r].consumer_bo_handles[c] == boHandle) match = true;
+            }
+            if (match) {
                 retired_[r].gpu_vm_pins = (retired_[r].gpu_vm_pins > count)
                                               ? (retired_[r].gpu_vm_pins - count)
                                               : 0u;
@@ -978,9 +1167,21 @@ void IosurfaceShadowManager::releaseSession(GMCContext &gmc, uint64_t sessionTok
         if (e.owner_session == sessionToken) {
             detachSlotLocked(i, forceLeak, detached, &detachedCount, GARNET_SHADOW_MAX_GLOBAL);
             garnet_shadow_clear_slot(&table_, i);
-        } else if (e.consumer_session == sessionToken) {
-            e.consumer_session = 0u;
-            e.consumer_refcnt  = 0u;
+        } else {
+            for (uint32_t c = 0u; c < GARNET_SHADOW_MAX_CONSUMERS; ++c) {
+                if (e.consumers[c].active && e.consumers[c].session_token == sessionToken) {
+                    const bool wasWs = e.consumers[c].is_ws;
+                    e.consumers[c].active        = false;
+                    e.consumers[c].is_ws         = false;
+                    e.consumers[c].bo_handle     = 0u;
+                    e.consumers[c].session_token = 0ull;
+                    if (e.consumer_refcnt > 0u) e.consumer_refcnt--;
+                    if (wasWs && e.consumer_session == sessionToken) {
+                        e.consumer_session   = 0ull;
+                        e.consumer_bo_handle = 0u;
+                    }
+                }
+            }
         }
     }
     lock_release(lock_, &lockHeldDiag_);
@@ -995,12 +1196,16 @@ void IosurfaceShadowManager::quarantineOnHang() {
     if (!inited_ || !lock_) return;
 
     __atomic_store_n(&quiescing_, 1u, __ATOMIC_SEQ_CST);
+    ShadowPagePins pinsToRelease[GARNET_SHADOW_MAX_GLOBAL] {};
+    uint32_t pinCount = 0u;
+
     lock_acquire(lock_, &lockHeldDiag_);
     table_.quarantined = true;
     // Fail-closed: drop table visibility and intentionally leak VRAM BOs so a hung GPU
     // can never experience a use-after-free on reallocated shadow pages.
     for (uint32_t i = 0u; i < GARNET_SHADOW_MAX_GLOBAL; ++i) {
         if (table_.entries[i].occupied) {
+            pinsToRelease[pinCount++] = rt_[i].page_pins;
             rt_[i] = ShadowSlotRuntime{};
             garnet_shadow_clear_slot(&table_, i);
         }
@@ -1009,6 +1214,10 @@ void IosurfaceShadowManager::quarantineOnHang() {
         retired_[r] = RetiredShadow{};
     }
     lock_release(lock_, &lockHeldDiag_);
+
+    for (uint32_t i = 0u; i < pinCount; ++i) {
+        releasePagePinsUnlocked(pinsToRelease[i]);
+    }
     SHADOW_LOG("quarantined on GPU hang (active shadows leaked safely)");
 }
 

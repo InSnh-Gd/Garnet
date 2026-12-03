@@ -133,11 +133,16 @@ public:
     kern_return_t s3QuiesceAndDrain(const DeviceContext &dev, uint64_t timeoutUs);
     kern_return_t s3ResumeReprogram(DeviceContext &dev);
 
-    // Read-only diagnostics for host tests and telemetry.
+    // Read-only diagnostics & lock-free per-session seqno page snapshot.
     const GarnetSdmaSlotPool &poolState() const { return pool_; }
     const SdmaSlotRuntime &slotRuntime(uint32_t slot) const { return rt_[slot]; }
     uint64_t globalRetiredSeq() const;
     uint64_t globalEmittedSeq() const;
+    void pollWbProgress();
+    void snapshotSessionSlotsNoLock(uint64_t sessionToken,
+                                    uint32_t *outOwnedMask,
+                                    uint64_t outRptr[GARNET_SDMA_MAX_SLOTS],
+                                    uint64_t outFence[GARNET_SDMA_MAX_SLOTS]) const;
 
 private:
     bool enterActiveOp();
@@ -169,6 +174,9 @@ private:
     volatile uint32_t    inFlight_ { 0u };
     volatile uint64_t    globalRetired_ { 0ull };
     volatile uint64_t    globalEmitted_ { 0ull };
+    volatile uint64_t    slotOwnerToken_[GARNET_SDMA_MAX_SLOTS] {};
+    volatile uint64_t    slotPubRptr_[GARNET_SDMA_MAX_SLOTS] {};
+    volatile uint64_t    slotPubFence_[GARNET_SDMA_MAX_SLOTS] {};
 };
 
 } // namespace sdma_user

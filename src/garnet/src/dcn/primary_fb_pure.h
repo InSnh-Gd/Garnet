@@ -465,14 +465,41 @@ inline bool validateApertureRange(uint64_t bar0Phys, uint64_t bar0Size,
 	return (consolePhys - bar0Phys) <= (bar0Size - consoleLen);
 }
 
-// Kernel workspace starts at vramBase = 16 MiB when RDNA 4 does not own the EFI
-// boot console (GarnetDriverBarRebar.cpp:locateBootFramebuffer). A non-console
-// fallback aperture MUST stay strictly below 16 MiB and never borrow another
-// GPU's PE_state.video dimensions/size into RDNA 4 BAR0.
-constexpr uint64_t kNonConsoleWorkspaceBaseBytes = 16ull << 20;
-constexpr uint64_t kMaxNonConsoleApertureBytes   = kNonConsoleWorkspaceBaseBytes - 65536ull;
-constexpr uint32_t kFallbackConsoleWidth         = 1920u;
-constexpr uint32_t kFallbackConsoleHeight        = 1080u;
+// Early linear display aperture before kernel VRAM workspace (vramBase).
+// Small-BAR (<= 256 MiB BAR0) stays strictly bounded at 16 MiB so visible VRAM
+// pools remain viable; Full-BAR (> 256 MiB BAR0) reserves 64 MiB so 4K (33.18 MiB)
+// and 5K (56.25 MiB) linear scanout modes fit cleanly below vramBase while keeping
+// a 64 KiB cursor guard strictly below vramBase (rdna4rebar::layout_ok).
+constexpr uint64_t kSmallBarMaxBytes               = 256ull << 20;
+constexpr uint64_t kNonConsoleWorkspaceBaseBytes   = 16ull << 20;
+constexpr uint64_t kFullBarWorkspaceBaseBytes      = 64ull << 20;
+constexpr uint64_t kConsoleCursorGuardBytes        = 65536ull;
+constexpr uint64_t kMaxNonConsoleApertureBytes     = kNonConsoleWorkspaceBaseBytes - kConsoleCursorGuardBytes;
+constexpr uint64_t kMaxFullBarConsoleApertureBytes = kFullBarWorkspaceBaseBytes - kConsoleCursorGuardBytes;
+constexpr uint32_t kFallbackConsoleWidth           = 1920u;
+constexpr uint32_t kFallbackConsoleHeight          = 1080u;
+
+constexpr bool isFullBarDisplayAperture(uint64_t bar0Size) {
+	return bar0Size > kSmallBarMaxBytes;
+}
+
+constexpr uint64_t computeEarlyVramBase(uint64_t bar0Size, bool hasBootConsole,
+                                        uint64_t consoleOff, uint64_t consoleBytes) {
+	const uint64_t minBase = isFullBarDisplayAperture(bar0Size)
+	                             ? kFullBarWorkspaceBaseBytes
+	                             : kNonConsoleWorkspaceBaseBytes;
+	if (!hasBootConsole || consoleBytes == 0ull) return minBase;
+	constexpr uint64_t kAlign = 16ull << 20;
+	if (consoleOff > ~0ull - consoleBytes) return minBase;
+	uint64_t endWithGuard = consoleOff + consoleBytes;
+	if (endWithGuard <= ~0ull - kConsoleCursorGuardBytes) {
+		endWithGuard += kConsoleCursorGuardBytes;
+	}
+	if (endWithGuard > ~0ull - (kAlign - 1ull)) return minBase;
+	uint64_t base = (endWithGuard + (kAlign - 1ull)) & ~(kAlign - 1ull);
+	if (base < minBase) base = minBase;
+	return base;
+}
 
 struct BootConsolePlan {
 	bool     valid           { false };
@@ -490,6 +517,11 @@ inline BootConsolePlan planBootConsole(uint64_t bar0Phys, uint64_t bar0Size,
 	BootConsolePlan plan {};
 	if (!bar0Phys || bar0Size < 4096ull) return plan;
 
+	const bool fullBar = isFullBarDisplayAperture(bar0Size);
+	const uint64_t maxFullBarEnd = (kMaxFullBarConsoleApertureBytes <= bar0Size)
+	                                   ? kMaxFullBarConsoleApertureBytes
+	                                   : bar0Size;
+
 	const uint64_t phys = consolePhysicalAddress(videoBaseAddr);
 	if (phys != 0ull && videoWidth > 0u && videoHeight > 0u) {
 		const uint32_t row = (videoRowBytes >= videoWidth * 4u)
@@ -497,8 +529,16 @@ inline BootConsolePlan planBootConsole(uint64_t bar0Phys, uint64_t bar0Size,
 		                         : ((videoWidth * 4u + 255u) & ~255u);
 		const uint64_t rawBytes = static_cast<uint64_t>(row) * static_cast<uint64_t>(videoHeight);
 		if (rawBytes >= 4096ull && rawBytes <= (~0ull - 0xFFFFull)) {
-			const uint64_t len = (rawBytes + 0xFFFFull) & ~0xFFFFull;
+			uint64_t len = (rawBytes + 0xFFFFull) & ~0xFFFFull;
 			if (validateApertureRange(bar0Phys, bar0Size, phys, len)) {
+				const uint64_t consoleOff = phys - bar0Phys;
+				if (fullBar && consoleOff < maxFullBarEnd &&
+				    len < (maxFullBarEnd - consoleOff)) {
+					// Full-BAR: expand small GOP boot aperture (e.g. 1024x768 CSM) up to
+					// 64 MiB - 64 KiB - consoleOff so 4K/5K linear modes fit cleanly below
+					// vramBase = 64 MiB with full cursor guard preserved.
+					len = maxFullBarEnd - consoleOff;
+				}
 				plan.valid           = true;
 				plan.ownsBootConsole = true;
 				plan.consolePhys     = phys;
@@ -511,12 +551,15 @@ inline BootConsolePlan planBootConsole(uint64_t bar0Phys, uint64_t bar0Size,
 		}
 	}
 
-	// Headless or secondary GPU: never borrow another GPU's PE_state.video size.
+	// Headless or secondary GPU: never borrow another GPU's PE_state.video geometry.
 	const uint32_t fbW   = kFallbackConsoleWidth;
 	const uint32_t fbH   = kFallbackConsoleHeight;
 	const uint32_t fbRow = (fbW * 4u + 255u) & ~255u;
-	uint64_t fbLen = (static_cast<uint64_t>(fbRow) * static_cast<uint64_t>(fbH) + 0xFFFFull) & ~0xFFFFull;
-	if (fbLen > kMaxNonConsoleApertureBytes) fbLen = kMaxNonConsoleApertureBytes;
+	uint64_t fbLen = fullBar
+	                     ? maxFullBarEnd
+	                     : ((static_cast<uint64_t>(fbRow) * static_cast<uint64_t>(fbH) + 0xFFFFull) & ~0xFFFFull);
+	const uint64_t maxFallback = fullBar ? kMaxFullBarConsoleApertureBytes : kMaxNonConsoleApertureBytes;
+	if (fbLen > maxFallback) fbLen = maxFallback;
 	if (fbLen > bar0Size) fbLen = bar0Size;
 	if (fbLen < 4096ull) return plan;
 
@@ -566,7 +609,8 @@ inline void buildModeTable(const uint8_t *edidBytes, size_t edidLen,
                            uint64_t maxClockHz = rdna4edidmodes::MaxPixelClockHz,
                            bool sameSizeOnly = false,
                            bool synthesizeRefreshSteps = false,
-                           bool capToFramebuffer = true) {
+                           bool capToFramebuffer = true,
+                           uint64_t maxApertureBytes = 0ull) {
 	if (!out) return;
 	*out = ModeTable {};
 	out->consoleWidth = consoleW ? consoleW : 1920u;
@@ -579,7 +623,7 @@ inline void buildModeTable(const uint8_t *edidBytes, size_t edidLen,
 	                                       out->consoleWidth, out->consoleHeight,
 	                                       out->consoleRowBytes, out->list, maxClockHz,
 	                                       sameSizeOnly, synthesizeRefreshSteps,
-	                                       capToFramebuffer);
+	                                       capToFramebuffer, maxApertureBytes);
 	if (n == 0u) {
 		out->list.modes[0].modeId = 1u;
 		out->list.modes[0].timing =

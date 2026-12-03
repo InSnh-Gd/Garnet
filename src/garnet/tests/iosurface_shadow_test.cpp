@@ -175,16 +175,19 @@ static garnet_iosurf_shadow_bind_in makeProdBind(uint32_t sid, uint64_t hostVa,
 
 static void test_abi_contract_and_pure_helpers() {
     check(RDNA4N_CAP_IOSURF_SHADOW == (1u << 16), "CAP_IOSURF_SHADOW == 1<<16");
+    check(RDNA4N_CAP_IOSURF_MULTI_CONS == (1u << 19), "CAP_IOSURF_MULTI_CONS == 1<<19");
     check(RDNA4N_SEL_IOSURF_SHADOW_BIND == 44u, "SEL_IOSURF_SHADOW_BIND == 44");
     check(RDNA4N_SEL_IOSURF_SHADOW_SEED == 45u, "SEL_IOSURF_SHADOW_SEED == 45");
     check(sizeof(garnet_iosurf_shadow_bind_in) == 48u, "bind_in == 48 B");
     check(sizeof(garnet_iosurf_shadow_bind_out) == 32u, "bind_out == 32 B");
-    check(sizeof(garnet_iosurf_shadow_seed_in) == 24u, "seed_in == 24 B");
-    check(sizeof(garnet_iosurf_shadow_seed_out) == 24u, "seed_out == 24 B");
+    check(sizeof(garnet_iosurf_shadow_seed_in) == 32u, "seed_in == 32 B");
+    check(sizeof(garnet_iosurf_shadow_seed_out) == 40u, "seed_out == 40 B");
     check(GARNET_SHADOW_F_PRODUCER == 1u && GARNET_SHADOW_F_CONSUMER_WS == 2u &&
-          GARNET_SHADOW_F_UNBIND == 4u, "bind flags match contract");
+          GARNET_SHADOW_F_UNBIND == 4u && GARNET_SHADOW_F_CONSUMER == 8u &&
+          GARNET_SHADOW_F_REFAULT_OK == 16u, "bind flags match contract");
     check(GARNET_SHADOW_SEED_F_BUMP == 1u && GARNET_SHADOW_SEED_F_QUERY == 2u &&
-          GARNET_SHADOW_SEED_F_DRAM_SYNCED == 4u, "seed flags match contract");
+          GARNET_SHADOW_SEED_F_DRAM_SYNCED == 4u && GARNET_SHADOW_SEED_F_WITH_FENCE == 8u,
+          "seed flags match contract");
 
     /* 50 ms quiescence math boundary checks. */
     check(!garnet_shadow_quiescence_elapsed(1000ull, 1000ull + 49999999ull, 0ull),
@@ -631,7 +634,7 @@ static void test_s3_quiesce_resume_and_hang_quarantine() {
           "quarantineOnHang intentionally leaks active VRAM BO (zero UAF)");
     check(env.mgr.bindShadow(env.dev, env.gmc, app, makeProdBind(11u, va1), &out) == kShadowKrAborted,
           "bind refused with kIOReturnAborted after hang");
-    garnet_iosurf_shadow_seed_in sIn{ 12u, GARNET_SHADOW_SEED_F_QUERY, 0ull, 0ull };
+    garnet_iosurf_shadow_seed_in sIn{ 12u, GARNET_SHADOW_SEED_F_QUERY, 0ull, 0u, 0u, 0ull };
     garnet_iosurf_shadow_seed_out sOut{};
     check(env.mgr.handleSeed(env.dev, app, sIn, &sOut) == kShadowKrAborted,
           "seed refused with kIOReturnAborted after hang");
@@ -772,10 +775,178 @@ static void test_verifier_concurrency_and_resize_headroom_regressions() {
     }
 }
 
+static void test_multi_consumer_zero_trust_refault_and_fence() {
+    TestEnv env;
+    env.setup(/*fullBar=*/true, 2ull << 30);
+
+    bool sawLockInFence = false;
+    uint32_t fenceResolveCalls = 0u;
+    struct FenceCtx {
+        TestEnv *env;
+        bool *sawLock;
+        uint32_t *calls;
+    } fctx{ &env, &sawLockInFence, &fenceResolveCalls };
+    env.mgr.setFenceResolveHook([](void *ctx, uint64_t sessionToken, uint32_t syncobjHandle,
+                                   uint64_t *outToken) -> kern_return_t {
+        auto *c = static_cast<FenceCtx *>(ctx);
+        (*c->calls)++;
+        if (c->env->mgr.isLockHeldForDiagnostics()) *c->sawLock = true;
+        if (sessionToken != 101ull || syncobjHandle != 7u) return kShadowKrNotPermitted;
+        *outToken = 0x5A5A000000000077ull;
+        return kIOReturnSuccess;
+    }, &fctx);
+
+    ShadowCaller producer = makeAppCaller(101ull, 0xA001u);
+    ShadowCaller premiere = makeAppCaller(301ull, 0xC001u);
+    ShadowCaller safari   = makeAppCaller(302ull, 0xC002u);
+    ShadowCaller attacker = makeAppCaller(666ull, 0xD666u);
+    ShadowCaller ws       = makeWsCaller(88ull, 0x8800u);
+
+    const uint64_t sz = 8ull << 20;
+    const uint64_t vaProd = 0x100000000ull;
+    const uint64_t vaPrem = 0x200000000ull;
+    const uint64_t vaSaf  = 0x300000000ull;
+    const uint64_t vaAtk  = 0x400000000ull;
+
+    // Producer, Premiere, and Safari map the exact same physical IOSurface pages; Attacker maps different pages.
+    env.mapRange(producer.owning_task, vaProd, sz, 0x11000000ull, 0x11400000ull, 0x117FF000ull);
+    env.mapRange(premiere.owning_task, vaPrem, sz, 0x11000000ull, 0x11400000ull, 0x117FF000ull);
+    env.mapRange(safari.owning_task,   vaSaf,  sz, 0x11000000ull, 0x11400000ull, 0x117FF000ull);
+    env.mapRange(attacker.owning_task, vaAtk,  sz, 0x99000000ull, 0x99400000ull, 0x997FF000ull);
+
+    garnet_iosurf_shadow_bind_out pOut{};
+    check(env.mgr.bindShadow(env.dev, env.gmc, producer, makeProdBind(500u, vaProd), &pOut) == kIOReturnSuccess,
+          "producer binds IOSurface 500");
+    const uint64_t gen1 = pOut.generation;
+    check(gen1 >= 1ull, "bind_out reports non-zero generation");
+
+    // 1. Spoofed raw iosurface_id without host_va/alloc_size is refused!
+    garnet_iosurf_shadow_bind_in cBad{};
+    cBad.iosurface_id = 500u;
+    cBad.flags = GARNET_SHADOW_F_CONSUMER;
+    garnet_iosurf_shadow_bind_out cOut{};
+    check(env.mgr.bindShadow(env.dev, env.gmc, attacker, cBad, &cOut) == kIOReturnBadArgument,
+          "non-WS CONSUMER without host_va/alloc_size refused");
+
+    // 2. Spoofed iosurface_id with attacker's own pages fails physical fingerprint check!
+    cBad.host_va = vaAtk;
+    cBad.alloc_size = sz;
+    check(env.mgr.bindShadow(env.dev, env.gmc, attacker, cBad, &cOut) == kShadowKrNotPermitted,
+          "non-WS CONSUMER with mismatched physical pages refused with NotPermitted");
+
+    // 3. Spoofed alloc_size mismatch refused!
+    cBad.host_va = vaPrem;
+    cBad.alloc_size = sz / 2ull;
+    check(env.mgr.bindShadow(env.dev, env.gmc, premiere, cBad, &cOut) == kShadowKrNotPermitted,
+          "non-WS CONSUMER with mismatched alloc_size refused");
+
+    // 4. Verified non-WS consumers (Premiere + Safari) AND WindowServer all attach concurrently!
+    garnet_iosurf_shadow_bind_in cPrem{};
+    cPrem.iosurface_id = 500u;
+    cPrem.flags = GARNET_SHADOW_F_CONSUMER;
+    cPrem.host_va = vaPrem;
+    cPrem.alloc_size = sz;
+    garnet_iosurf_shadow_bind_out premOut{};
+    check(env.mgr.bindShadow(env.dev, env.gmc, premiere, cPrem, &premOut) == kIOReturnSuccess,
+          "verified non-WS consumer Premiere attaches");
+    check(premOut.bo_handle != 0u && premOut.bo_handle != pOut.bo_handle && premOut.generation == gen1,
+          "Premiere gets distinct read-only BO handle and matching generation");
+
+    garnet_iosurf_shadow_bind_in cSaf = cPrem;
+    cSaf.host_va = vaSaf;
+    garnet_iosurf_shadow_bind_out safOut{};
+    check(env.mgr.bindShadow(env.dev, env.gmc, safari, cSaf, &safOut) == kIOReturnSuccess,
+          "verified non-WS consumer Safari attaches concurrently");
+    check(safOut.bo_handle != 0u && safOut.bo_handle != premOut.bo_handle,
+          "Safari gets distinct read-only BO handle");
+
+    garnet_iosurf_shadow_bind_in cWs{};
+    cWs.iosurface_id = 500u;
+    cWs.flags = GARNET_SHADOW_F_CONSUMER_WS;
+    garnet_iosurf_shadow_bind_out wsOut{};
+    check(env.mgr.bindShadow(env.dev, env.gmc, ws, cWs, &wsOut) == kIOReturnSuccess,
+          "WindowServer attaches concurrently alongside non-WS consumers");
+
+    // Verify VM pin enforces read-only for consumers and read-write for producer.
+    uint64_t vmGpuVa = 0ull, vmSz = 0ull;
+    bool ro = false;
+    check(env.mgr.pinBoForVm(premiere.session_token, premOut.bo_handle, &vmGpuVa, &vmSz, &ro) && ro,
+          "non-WS consumer BO pins strictly read-only");
+    env.mgr.unpinBoForVm(env.gmc, premOut.bo_handle, 1u);
+    check(env.mgr.pinBoForVm(producer.session_token, pOut.bo_handle, &vmGpuVa, &vmSz, &ro) && !ro,
+          "producer BO pins read-write");
+    env.mgr.unpinBoForVm(env.gmc, pOut.bo_handle, 1u);
+    // Foreign session cannot pin Premiere's handle.
+    check(!env.mgr.pinBoForVm(attacker.session_token, premOut.bo_handle, &vmGpuVa, &vmSz, &ro),
+          "attacker cannot pin Premiere's consumer BO handle");
+
+    // 5. Producer BUMP with timeline fence binding + dram_coherent preservation!
+    garnet_iosurf_shadow_seed_in sIn{};
+    garnet_iosurf_shadow_seed_out sOut{};
+    sIn.iosurface_id = 500u;
+    sIn.flags = GARNET_SHADOW_SEED_F_BUMP | GARNET_SHADOW_SEED_F_WITH_FENCE;
+    sIn.seqno = 42ull;
+    sIn.syncobj_handle = 7u;
+    sIn.timeline_value = 9001ull;
+    check(env.mgr.handleSeed(env.dev, producer, sIn, &sOut) == kIOReturnSuccess,
+          "producer BUMP with WITH_FENCE succeeds");
+    check(!sawLockInFence && fenceResolveCalls == 1u &&
+          sOut.fence_export_token == 0x5A5A000000000077ull &&
+          sOut.fence_timeline_value == 9001ull &&
+          sOut.dram_coherent == 0u,
+          "fence resolved outside lock and attached to shadow entry");
+
+    // Verified consumer Premiere queries seed and receives fence token + value; attacker is refused.
+    garnet_iosurf_shadow_seed_in qIn{};
+    qIn.iosurface_id = 500u;
+    qIn.flags = GARNET_SHADOW_SEED_F_QUERY;
+    garnet_iosurf_shadow_seed_out qOut{};
+    check(env.mgr.handleSeed(env.dev, premiere, qIn, &qOut) == kIOReturnSuccess &&
+          qOut.fence_export_token == 0x5A5A000000000077ull &&
+          qOut.fence_timeline_value == 9001ull,
+          "verified consumer receives attached timeline fence metadata on QUERY");
+    check(env.mgr.handleSeed(env.dev, attacker, qIn, &qOut) == kShadowKrNotPermitted,
+          "unverified attacker refused QUERY on multi-consumer shadow");
+
+    // Consumer DRAM_SYNCED marks dram_coherent=1 while keeping fence metadata intact.
+    garnet_iosurf_shadow_seed_in dIn{};
+    dIn.iosurface_id = 500u;
+    dIn.flags = GARNET_SHADOW_SEED_F_DRAM_SYNCED;
+    dIn.seqno = 42ull;
+    check(env.mgr.handleSeed(env.dev, premiere, dIn, &qOut) == kIOReturnSuccess &&
+          qOut.dram_coherent == 1u && qOut.fence_export_token == 0x5A5A000000000077ull,
+          "verified consumer DRAM_SYNCED preserves dram_coherent and fence metadata");
+
+    // 6. IOSurfaceSetPurgeable / page re-fault refresh (REFAULT_OK): updates fingerprint,
+    // bumps seed + generation, and detaches stale consumers.
+    const uint64_t vaRefault = 0x180000000ull;
+    env.mapRange(producer.owning_task, vaRefault, sz, 0x55000000ull, 0x55400000ull, 0x557FF000ull);
+    auto rfBind = makeProdBind(500u, vaRefault);
+    rfBind.flags = GARNET_SHADOW_F_PRODUCER | GARNET_SHADOW_F_REFAULT_OK;
+    garnet_iosurf_shadow_bind_out rfOut{};
+    check(env.mgr.bindShadow(env.dev, env.gmc, producer, rfBind, &rfOut) == kIOReturnSuccess,
+          "producer REFAULT_OK rebind after purge/re-fault succeeds");
+    check(rfOut.generation > gen1 && rfOut.shadow_seed > sOut.shadow_seed,
+          "REFAULT_OK bumps generation and shadow_seed");
+    // Stale consumer Premiere is now detached and cannot QUERY until re-verifying against new pages!
+    check(env.mgr.handleSeed(env.dev, premiere, qIn, &qOut) == kShadowKrNotPermitted,
+          "stale consumer detached on REFAULT_OK until re-verification");
+    // Premiere re-binding with stale physical pages fails; re-binding with new re-faulted pages succeeds.
+    check(env.mgr.bindShadow(env.dev, env.gmc, premiere, cPrem, &premOut) == kShadowKrNotPermitted,
+          "consumer attempting rebind with pre-purge physical pages rejected");
+    env.mapRange(premiere.owning_task, vaPrem, sz, 0x55000000ull, 0x55400000ull, 0x557FF000ull);
+    check(env.mgr.bindShadow(env.dev, env.gmc, premiere, cPrem, &premOut) == kIOReturnSuccess &&
+          premOut.generation == rfOut.generation,
+          "consumer re-verifying new re-faulted pages re-attaches cleanly");
+
+    env.teardown();
+}
+
 int main() {
     test_abi_contract_and_pure_helpers();
     test_zero_trust_page_ownership_and_validation();
     test_windowserver_only_enforcement_and_seeds();
+    test_multi_consumer_zero_trust_refault_and_fence();
     test_small_bar_and_headroom_gate();
     test_lru_bounds_per_session_and_global();
     test_s3_quiesce_resume_and_hang_quarantine();

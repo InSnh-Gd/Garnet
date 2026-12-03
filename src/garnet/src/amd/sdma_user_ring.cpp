@@ -114,6 +114,9 @@ kern_return_t SdmaUserRingManager::init(DeviceContext &dev, const SDMAContext &s
     for (uint32_t i = 0u; i < GARNET_SDMA_MAX_SLOTS; ++i) {
         rt_[i] = SdmaSlotRuntime{};
         gartSlotMc_[i] = 0ull;
+        __atomic_store_n(&slotOwnerToken_[i], 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&slotPubRptr_[i], 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&slotPubFence_[i], 0ull, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&quiescing_, 0u, __ATOMIC_SEQ_CST);
     __atomic_store_n(&inFlight_, 0u, __ATOMIC_SEQ_CST);
@@ -143,6 +146,9 @@ void SdmaUserRingManager::shutdown(DeviceContext &dev, GMCContext &gmc) {
             (void)garnet_sdma_pool_release(&pool_, i, 0ull, /*force_teardown=*/true);
         }
         gartSlotMc_[i] = 0ull;
+        __atomic_store_n(&slotOwnerToken_[i], 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&slotPubRptr_[i], 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&slotPubFence_[i], 0ull, __ATOMIC_RELEASE);
     }
     inited_ = false;
     IOLockUnlock(lock_);
@@ -174,6 +180,30 @@ uint64_t SdmaUserRingManager::globalEmittedSeq() const {
     return __atomic_load_n(&globalEmitted_, __ATOMIC_ACQUIRE);
 }
 
+void SdmaUserRingManager::pollWbProgress() {
+    if (!inited_ || !lock_) return;
+    if (!enterActiveOp()) return;
+    IOLockLock(lock_);
+    refreshGlobalRetired();
+    IOLockUnlock(lock_);
+    leaveActiveOp();
+}
+
+void SdmaUserRingManager::snapshotSessionSlotsNoLock(uint64_t sessionToken,
+                                                     uint32_t *outOwnedMask,
+                                                     uint64_t outRptr[GARNET_SDMA_MAX_SLOTS],
+                                                     uint64_t outFence[GARNET_SDMA_MAX_SLOTS]) const {
+    uint32_t mask = 0u;
+    for (uint32_t i = 0u; i < GARNET_SDMA_MAX_SLOTS; ++i) {
+        const uint64_t owner = __atomic_load_n(&slotOwnerToken_[i], __ATOMIC_ACQUIRE);
+        const bool owned = (sessionToken != 0ull && owner == sessionToken);
+        if (owned) mask |= (1u << i);
+        if (outRptr)  outRptr[i]  = owned ? __atomic_load_n(&slotPubRptr_[i], __ATOMIC_ACQUIRE) : 0ull;
+        if (outFence) outFence[i] = owned ? __atomic_load_n(&slotPubFence_[i], __ATOMIC_ACQUIRE) : 0ull;
+    }
+    if (outOwnedMask) *outOwnedMask = mask;
+}
+
 kern_return_t SdmaUserRingManager::queryCaps(const DeviceContext &dev,
                                              garnet_sdma_query_out *out) const {
     if (!out) return kIOReturnBadArgument;
@@ -182,9 +212,7 @@ kern_return_t SdmaUserRingManager::queryCaps(const DeviceContext &dev,
         return kIOReturnNotReady;
     }
     out->abi_version     = RDNA4N_ABI_VERSION;
-    out->flags           = (pool_.active_slots > 0u)
-                               ? (GARNET_SDMA_RING_F_DIRECT_USER | GARNET_SDMA_RING_F_KERNEL_ASYNC)
-                               : 0u;
+    out->flags           = (pool_.active_slots > 0u) ? GARNET_SDMA_RING_F_KERNEL_ASYNC : 0u;
     out->sdma_instances  = sdmaInstances_;
     out->num_queues      = pool_.active_slots;
     out->ring_min_bytes  = GARNET_SDMA_RING_MIN_BYTES;
@@ -205,22 +233,8 @@ kern_return_t SdmaUserRingManager::allocSlotBacking(DeviceContext &dev, GMCConte
     (void)slotIdx;
     rt = SdmaSlotRuntime{};
 
-    if (modeFlags == GARNET_SDMA_RING_F_DIRECT_USER) {
-        // Direct user-space queues run with RB_PRIV=0, RB_VMID=user_vmid; both ring
-        // and writeback pages MUST reside in caller's user-VMID address space (never VMID-0).
-        if (!garnet_sdma_ring_va_valid(callerRingGpuVa, ringBytes) ||
-            !garnet_sdma_wb_va_valid(callerWbGpuVa)) {
-            return kIOReturnBadArgument;
-        }
-        rt.ring_owned_by_kernel = false;
-        rt.wb_bus               = callerWbGpuVa;
-        rt.wb_cpu               = nullptr;
-        rt.ring_size_dwords     = ringBytes / 4u;
-        rt.ring_ptr_mask        = rt.ring_size_dwords - 1u;
-        rt.last_known_rptr_dw   = 0ull;
-        *outRingGpuVa           = callerRingGpuVa;
-        *outWbGpuVa             = callerWbGpuVa;
-        return kIOReturnSuccess;
+    if ((modeFlags & GARNET_SDMA_RING_F_DIRECT_USER) != 0u) {
+        return kSdmaKrNotPermitted;
     }
 
     if (modeFlags != GARNET_SDMA_RING_F_KERNEL_ASYNC ||
@@ -399,7 +413,10 @@ void SdmaUserRingManager::refreshGlobalRetired() {
     for (uint32_t i = 0u; i < pool_.active_slots; ++i) {
         if (!pool_.slots[i].leased || !rt_[i].wb_cpu) continue;
         const uint64_t r = readSlotFenceSeq(i);
+        const uint64_t rptrDw = readSlotRptrDwords(i);
         garnet_sdma_slot_retire_up_to(&pool_.slots[i], r);
+        __atomic_store_n(&slotPubRptr_[i], rptrDw << 2, __ATOMIC_RELEASE);
+        __atomic_store_n(&slotPubFence_[i], pool_.slots[i].retired_seq, __ATOMIC_RELEASE);
     }
     const uint64_t emitted = __atomic_load_n(&globalEmitted_, __ATOMIC_ACQUIRE);
     const uint64_t contig = garnet_sdma_pool_contiguous_retired(&pool_, emitted);
@@ -418,6 +435,7 @@ kern_return_t SdmaUserRingManager::allocUserRing(DeviceContext &dev, GMCContext 
                                                  garnet_sdma_ring_alloc_out *out) {
     if (!inited_ || !out) return kIOReturnBadArgument;
     if (in.abi != RDNA4N_ABI_VERSION) return kIOReturnBadArgument;
+    if ((in.flags & GARNET_SDMA_RING_F_DIRECT_USER) != 0u) return kSdmaKrNotPermitted;
     if (!garnet_sdma_mode_flags_valid(in.flags)) return kIOReturnBadArgument;
     if (dev.graphicsPowerQuarantined() || pool_.quarantined) return kSdmaKrAborted;
     if (!enterActiveOp()) return pool_.quarantined ? kSdmaKrAborted : kIOReturnNotReady;
@@ -431,17 +449,11 @@ kern_return_t SdmaUserRingManager::allocUserRing(DeviceContext &dev, GMCContext 
         rc = kIOReturnNotReady;
     } else if (!garnet_sdma_ring_size_valid(in.ring_size_bytes)) {
         rc = kIOReturnBadArgument;
-    } else if (in.flags == GARNET_SDMA_RING_F_DIRECT_USER &&
-               (!garnet_sdma_ring_va_valid(in.ring_gpu_va, in.ring_size_bytes) ||
-                !garnet_sdma_wb_va_valid(in.wb_gpu_va))) {
-        rc = kIOReturnBadArgument;
-    } else if (in.flags == GARNET_SDMA_RING_F_KERNEL_ASYNC &&
-               (in.ring_gpu_va != 0ull || in.wb_gpu_va != 0ull)) {
+    } else if (in.ring_gpu_va != 0ull || in.wb_gpu_va != 0ull) {
         rc = kIOReturnBadArgument;
     } else {
-        // Pre-validate lease availability using placeholder aligned VAs when kernel allocates VMID-0 backing.
-        const uint64_t probeRingVa = (in.flags == GARNET_SDMA_RING_F_DIRECT_USER) ? in.ring_gpu_va : 0x10000ull;
-        const uint64_t probeWbVa   = (in.flags == GARNET_SDMA_RING_F_DIRECT_USER) ? in.wb_gpu_va : 0x20000ull;
+        const uint64_t probeRingVa = 0x10000ull;
+        const uint64_t probeWbVa   = 0x20000ull;
         GarnetSdmaUserRingDesc desc{};
         const uint32_t lrc = garnet_sdma_pool_lease(&pool_, sessionToken, vmid,
                                                     in.ring_size_bytes, probeRingVa, probeWbVa,
@@ -469,17 +481,21 @@ kern_return_t SdmaUserRingManager::allocUserRing(DeviceContext &dev, GMCContext 
                     freeSlotBacking(dev, gmc, desc.slot_index, rt_[desc.slot_index], /*retainDma=*/false);
                     (void)garnet_sdma_pool_release(&pool_, desc.slot_index, sessionToken, true);
                 } else {
+                    __atomic_store_n(&slotPubRptr_[desc.slot_index], 0ull, __ATOMIC_RELEASE);
+                    __atomic_store_n(&slotPubFence_[desc.slot_index], 0ull, __ATOMIC_RELEASE);
+                    __atomic_store_n(&slotOwnerToken_[desc.slot_index], sessionToken, __ATOMIC_RELEASE);
                     memset(out, 0, sizeof(*out));
                     out->slot_index                = desc.slot_index;
                     out->sdma_instance             = desc.sdma_instance;
                     out->sdma_queue                = desc.sdma_queue;
                     out->vmid                      = desc.vmid;
                     out->ring_size_bytes           = desc.ring_size_bytes;
-                    out->doorbell_dword_index      = desc.doorbell_dword_index;
-                    out->doorbell_page_in_offset   = desc.doorbell_page_in_offset;
+                    /* Kernel rings doorbells exclusively; never export BAR2 offsets to userspace. */
+                    out->doorbell_dword_index      = 0u;
+                    out->doorbell_page_in_offset   = 0u;
                     out->flags                     = desc.flags;
-                    out->ring_gpu_va               = desc.ring_gpu_va;
-                    out->doorbell_bar2_page_offset = desc.doorbell_bar2_page_offset;
+                    out->ring_gpu_va               = 0ull;
+                    out->doorbell_bar2_page_offset = 0ull;
                     out->wb_rptr_offset            = desc.wb_rptr_offset;
                     out->wb_wptr_offset            = desc.wb_wptr_offset;
                     out->wb_fence_offset           = desc.wb_fence_offset;
@@ -522,6 +538,9 @@ kern_return_t SdmaUserRingManager::freeUserRing(DeviceContext &dev, GMCContext &
     }
 
     const bool retain = pool_.quarantined || pool_.slots[slotIndex].unresolved_fence;
+    __atomic_store_n(&slotOwnerToken_[slotIndex], 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&slotPubRptr_[slotIndex], 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&slotPubFence_[slotIndex], 0ull, __ATOMIC_RELEASE);
     freeSlotBacking(dev, gmc, slotIndex, rt_[slotIndex], retain);
     (void)garnet_sdma_pool_release(&pool_, slotIndex, sessionToken, /*force_teardown=*/false);
     IOLockUnlock(lock_);
@@ -885,6 +904,9 @@ bool SdmaUserRingManager::releaseSession(DeviceContext &dev, GMCContext &gmc, ui
         }
         const bool retain = pool_.quarantined || pool_.slots[i].unresolved_fence;
         if (retain) allClean = false;
+        __atomic_store_n(&slotOwnerToken_[i], 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&slotPubRptr_[i], 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&slotPubFence_[i], 0ull, __ATOMIC_RELEASE);
         freeSlotBacking(dev, gmc, i, rt_[i], retain);
         (void)garnet_sdma_pool_release(&pool_, i, sessionToken, /*force_teardown=*/true);
     }

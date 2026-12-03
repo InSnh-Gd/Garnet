@@ -61,6 +61,7 @@
 #include "garnet_timestamp_pure.h"
 #include "garnet_vcn_device.h"
 #include "iosurface_shadow.hpp"
+#include "mes_umq.hpp"
 #include "native_buffer_pure.h"
 #include "native_disp.h"
 #include "native_hostimport_pure.h"
@@ -74,6 +75,9 @@
 #include "sdma_dcc.h"
 #include "sdma_gcr.h"
 #include "sdma_user_ring.hpp"
+#include "session_seqno_page_pure.h"
+#include "timeline_syncobj.hpp"
+#include "vram_pressure_pure.h"
 
 namespace amdgpu {
 
@@ -129,6 +133,7 @@ struct Bo {
     uint8_t                 visCounted  { 0u };
     uint8_t                 budgeted    { 0u };
     uint8_t                 userMapped  { 0u };
+    uint16_t                umqPinCount { 0u };
 };
 
 struct DetachedSysMem {
@@ -210,6 +215,7 @@ struct Session {
     uint64_t  lastSdmaSeq { 0ull };
     uint32_t  sdmaDirectSlotMask { 0u };
     uint32_t  sdmaDirectVmid     { 0u };
+    GarnetUmqVaPinSet umqPins {};
     uint64_t  lastVcnSeq  { 0ull };
     uint64_t  emittedVcn  { 0ull };
     uint64_t  vcnFaultSeq { 0ull };
@@ -229,6 +235,10 @@ struct Session {
     // Lock-free atomic GPU execution-time accounting (ns + mach_absolute_time).
     uint64_t  accumulatedGpuTimeNs { 0ull };
     uint64_t  lastSubmittedAbsTime { 0ull };
+
+    // Per-session isolated 4 KiB read-only writeback seqno page (ABI 2.0).
+    IOBufferMemoryDescriptor  *seqnoMd   { nullptr };
+    rdna4n_session_seqno_page *seqnoPage { nullptr };
 };
 
 // ---- RAII lock helper ------------------------------------------------------
@@ -650,6 +660,11 @@ uint64_t kcq_seq_read();
 IOReturn ring_put_locked(const uint32_t *dw, uint32_t n);
 IOReturn ring_submit(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint32_t *ibBytes,
                      uint32_t nIbs, bool hasFence, uint64_t fenceAddr, uint64_t *outSeq);
+IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint32_t *ibBytes,
+                              uint32_t nIbs, bool hasFence, uint64_t fenceAddr,
+                              const timeline::GpuTimelineOp *waits, uint32_t nWaits,
+                              const timeline::GpuTimelineOp *sigs, uint32_t nSigs,
+                              uint64_t *outSeq);
 IOReturn ring_submit_kernel(uint32_t vmid, uint64_t ibVa, uint32_t ibBytes, uint64_t *outSeq);
 IOReturn own_wait(Session *s, uint64_t timeoutNs);
 IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired);
@@ -661,6 +676,11 @@ void     ring_note_submit_stamp(uint64_t seqno, uint32_t slot, uint64_t nowNs);
 IOReturn kcq_ring_put_locked(const uint32_t *dw, uint32_t n);
 IOReturn kcq_submit(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint32_t *ibBytes,
                     uint32_t nIbs, bool hasFence, uint64_t fenceAddr, uint64_t *outTaggedSeq);
+IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint32_t *ibBytes,
+                             uint32_t nIbs, bool hasFence, uint64_t fenceAddr,
+                             const timeline::GpuTimelineOp *waits, uint32_t nWaits,
+                             const timeline::GpuTimelineOp *sigs, uint32_t nSigs,
+                             uint64_t *outTaggedSeq);
 IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired);
 IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId);
 
@@ -688,9 +708,27 @@ bool     g5_on();
 bool     g5_credit_check(Session *s, uint64_t nowNs);
 void     g5_note_ws_submit(uint64_t nowNs);
 
-// User-space SDMA transfer ring & Tier 2 IOSurface VRAM shadow engines
+// User-space SDMA transfer ring, IOSurface VRAM shadow, timeline syncobj, and seqno page state
 extern sdma_user::SdmaUserRingManager        gSdmaUserRings;
 extern iosurf_shadow::IosurfaceShadowManager gIosurfaceShadow;
+extern timeline::TimelineSyncobjManager      gTimelineMgr;
+extern mes_umq::MesUmqManager                gMesUmq;
+extern rdna4n_session_seqno_page            *gSeqnoPages[kMaxSessions];
+extern uint32_t                              gVramPressureLevel;
+
+inline uint64_t make_session_token(const N1cRef &ref) {
+    return (static_cast<uint64_t>(ref.slot) << 32) | static_cast<uint64_t>(ref.id);
+}
+
+void     n1c_session_seqno_publish_locked(Session *s);
+void     n1c_session_seqno_publish_all_irq_locked();
+void     n1c_timeline_init(BringupContext &ctx);
+void     n1c_timeline_shutdown(BringupContext &ctx);
+void     n1c_timeline_s3_quiesce();
+void     n1c_timeline_s3_resume();
+kern_return_t n1c_dispatch_timeline_hw_job(void *ctx,
+                                           const timeline::TimelineHardwareSubmit &job,
+                                           uint64_t *outSeqno);
 
 void     n1c_sdma_user_init(BringupContext &ctx);
 void     n1c_sdma_user_shutdown(BringupContext &ctx);

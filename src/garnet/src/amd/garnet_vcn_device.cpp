@@ -174,7 +174,7 @@ void poll_user(BringupContext &ctx, uint64_t now);
 
 void arm_next_timer(Device &video) {
     if (video.suspended || !video.timer) return;
-    if (video.jobDeadline) {
+    if (video.userJobs.active_count > 0u) {
         (void)video.timer->setTimeoutMS(2);
         return;
     }
@@ -331,8 +331,7 @@ kern_return_t emit(BringupContext &ctx, uint32_t index, uint32_t vmid, const uin
     auto &instance = ctx.vcn.instances[index];
     const auto ringDwords = kRingBytes / sizeof(uint32_t);
     uint32_t offset = 0;
-    if (instance.retired != instance.emitted ||
-        !reserve_fetch_block(read(dev, instance, RingRead), instance.writePointer, ringDwords, offset))
+    if (!reserve_fetch_block(read(dev, instance, RingRead), instance.writePointer, ringDwords, offset))
         return kIOReturnNotReady;
     bar0_memcpy_to_vram(dev, vram_offset(ctx, instance.memory.ring) + offset * sizeof(uint32_t),
                        packets, sizeof(packets));
@@ -357,70 +356,129 @@ kern_return_t probe_fence(BringupContext &ctx, uint32_t index);
 
 void poll_user(BringupContext &ctx, uint64_t now) {
     auto &video = ctx.vcn;
-    if (video.userEmitted == video.userRetired) return;
-    auto &instance = video.instances[video.pendingIndex];
-    if (!is_retired(ctx, instance)) {
-        if (!video.jobDeadline || now < video.jobDeadline) return;
-        video.jobDeadline = 0;
-        __atomic_store_n(video.pendingFault, video.userEmitted, __ATOMIC_RELEASE);
-        video.pendingFault = nullptr;
-        n1c_video_strike(video.pendingAppKey);
-        AMDGPU_LOG("vcn", "user timeout: idx %u rptr %#x wptr %#x host %#x fence %#x expect %#x retired %llu emitted %llu",
-                   video.pendingIndex, read(*ctx.dev, instance, RingRead), read(*ctx.dev, instance, RingWrite),
+    if (video.userJobs.active_count == 0u) {
+        video.userRetired = video.userJobs.user_retired;
+        return;
+    }
+
+    bool anyProgress = false;
+    uint64_t nowNs = 0ull;
+    for (uint32_t instIdx = 0u; instIdx < GARNET_VCN_QUEUE_MAX_INSTANCES; ++instIdx) {
+        if (video.userJobs.inst_inflight[instIdx] == 0u) continue;
+        auto &instance = video.instances[instIdx];
+        (void)is_retired(ctx, instance);
+        const uint32_t retiredN = garnet_vcn_queue_retire_instance(
+            &video.userJobs, instIdx, instance.retired,
+            video.scratchBatch, GARNET_VCN_QUEUE_MAX_INFLIGHT);
+        if (retiredN > 0u) {
+            anyProgress = true;
+            if (nowNs == 0ull) absolutetime_to_nanoseconds(now, &nowNs);
+            for (uint32_t i = 0u; i < retiredN; ++i) {
+                const auto &job = video.scratchBatch[i];
+                if (job.flushed && job.owner && job.vmid) {
+                    (void)video.vmids.flushComplete(job.owner, job.vmid, job.flushed_tlb_seq);
+                }
+                if (job.sess_id != 0u && job.submit_ns != 0ull) {
+                    const uint64_t deltaNs = garnet_telem::vcn_elapsed_ns(job.submit_ns, nowNs);
+                    if (deltaNs > 0ull) {
+                        n1c_credit_session_gpu_time(job.sess_slot, job.sess_id, deltaNs);
+                    }
+                }
+            }
+            if (video.userJobs.inst_inflight[instIdx] == 0u && !video.suspended && instance.ringEnabled) {
+                uint64_t idleDeadline = 0;
+                clock_interval_to_deadline(kIdleMs, kMillisecondScale, &idleDeadline);
+                instance.idle.arm(idleDeadline);
+            }
+        }
+    }
+
+    for (uint32_t pass = 0u; pass < GARNET_VCN_QUEUE_MAX_INSTANCES; ++pass) {
+        const uint32_t expSlot = garnet_vcn_queue_find_expired(&video.userJobs, now);
+        if (expSlot == GARNET_VCN_SLOT_NONE) break;
+        const GarnetVcnJobSlot offending = video.userJobs.slots[expSlot];
+        const uint32_t instIdx = offending.instance_idx;
+        auto &instance = video.instances[instIdx];
+        n1c_video_strike(offending.app_key);
+        AMDGPU_LOG("vcn", "user timeout: idx %u seq %llu rptr %#x wptr %#x host %#x fence %#x expect %#x retired %llu emitted %llu",
+                   instIdx, static_cast<unsigned long long>(offending.user_seq),
+                   read(*ctx.dev, instance, RingRead), read(*ctx.dev, instance, RingWrite),
                    instance.writePointer, RBAR0_32(*ctx.dev, vram_offset(ctx, instance.memory.fence)),
                    static_cast<uint32_t>(instance.emitted), instance.retired, instance.emitted);
-        const auto status = __atomic_exchange_n(&video.probeStatus, 0, __ATOMIC_ACQ_REL);
-        auto reset = stop_instance(ctx, video.pendingIndex, true);
+        const uint32_t instBit = 1u << instIdx;
+        const uint32_t prevStatus = __atomic_fetch_and(&video.probeStatus, ~instBit, __ATOMIC_ACQ_REL);
+        auto reset = stop_instance(ctx, instIdx, true);
         if (reset == kIOReturnSuccess) {
             instance.retired = instance.emitted;
             WBAR0_32(*ctx.dev, vram_offset(ctx, instance.memory.fence), static_cast<uint32_t>(instance.retired));
             amdgpu_hdp_flush(*ctx.dev);
-            video.userRetired = video.userEmitted;
-            reset = detach_and_forget_vmid(ctx, video.pendingOwner, video.pendingVmid);
-            video.pendingOwner = 0;
-            video.pendingVmid = 0;
-            video.pendingFlushed = false;
-            video.pendingFlushedTlbSeq = 0;
-            video.pendingSessSlot = 0;
-            video.pendingSessId = 0;
-            video.pendingSubmitNs = 0;
-            if (reset == kIOReturnSuccess && !video.suspended && (status & (1u << video.pendingIndex))) {
-                reset = start_instance(ctx, video.pendingIndex, (status & kProbeDpg) != 0);
-                if (reset == kIOReturnSuccess) reset = probe_fence(ctx, video.pendingIndex);
-                if (reset == kIOReturnSuccess) __atomic_store_n(&video.probeStatus, status, __ATOMIC_RELEASE);
+            const uint32_t drainedN = garnet_vcn_queue_drain_instance_on_reset(
+                &video.userJobs, instIdx, offending.owner,
+                video.scratchBatch, GARNET_VCN_QUEUE_MAX_INFLIGHT);
+            bool offendingDetached = false;
+            for (uint32_t i = 0u; i < drainedN; ++i) {
+                const auto &d = video.scratchBatch[i];
+                if (d.fault_ptr) {
+                    const uint64_t prev = __atomic_load_n(d.fault_ptr, __ATOMIC_ACQUIRE);
+                    if (prev == 0ull || d.user_seq < prev) {
+                        __atomic_store_n(d.fault_ptr, d.user_seq, __ATOMIC_RELEASE);
+                    }
+                }
+                if (d.owner == offending.owner && d.vmid == offending.vmid && !offendingDetached) {
+                    reset = detach_and_forget_vmid(ctx, d.owner, d.vmid);
+                    offendingDetached = true;
+                }
             }
+            if (!offendingDetached && offending.owner && offending.vmid) {
+                reset = detach_and_forget_vmid(ctx, offending.owner, offending.vmid);
+            }
+            if (reset == kIOReturnSuccess && !video.suspended && (prevStatus & instBit)) {
+                reset = start_instance(ctx, instIdx, (prevStatus & kProbeDpg) != 0);
+                if (reset == kIOReturnSuccess) reset = probe_fence(ctx, instIdx);
+                if (reset == kIOReturnSuccess) {
+                    __atomic_fetch_or(&video.probeStatus, instBit, __ATOMIC_RELEASE);
+                    uint64_t idleDeadline = 0;
+                    clock_interval_to_deadline(kIdleMs, kMillisecondScale, &idleDeadline);
+                    instance.idle.arm(idleDeadline);
+                }
+            }
+            anyProgress = true;
+        } else {
+            // Reset failed: still drain/fault every job on this dead instance and quarantine
+            // its VMID so the 2 ms poll timer never spins forever re-entering stop_instance().
+            instance.ringEnabled = false;
+            instance.idle.cancel();
+            const uint32_t drainedN = garnet_vcn_queue_drain_instance_on_reset(
+                &video.userJobs, instIdx, offending.owner,
+                video.scratchBatch, GARNET_VCN_QUEUE_MAX_INFLIGHT);
+            for (uint32_t i = 0u; i < drainedN; ++i) {
+                const auto &d = video.scratchBatch[i];
+                if (d.fault_ptr) {
+                    const uint64_t prev = __atomic_load_n(d.fault_ptr, __ATOMIC_ACQUIRE);
+                    if (prev == 0ull || d.user_seq < prev) {
+                        __atomic_store_n(d.fault_ptr, d.user_seq, __ATOMIC_RELEASE);
+                    }
+                }
+                if (d.owner && d.vmid) {
+                    (void)video.vmids.quarantine(d.owner, d.vmid);
+                }
+            }
+            if (offending.owner && offending.vmid) {
+                (void)video.vmids.quarantine(offending.owner, offending.vmid);
+            }
+            anyProgress = true;
         }
-        AMDGPU_LOG("vcn", "instance %u timeout reset: %#x", video.pendingIndex, reset);
+        AMDGPU_LOG("vcn", "instance %u timeout reset: %#x", instIdx, reset);
         n1c_irq_notify();
-        if (instance.retired != instance.emitted) return;
-    } else {
-        if (video.pendingFlushed && video.pendingOwner && video.pendingVmid) {
-            (void)video.vmids.flushComplete(video.pendingOwner, video.pendingVmid, video.pendingFlushedTlbSeq);
-        }
-        if (video.pendingSessId != 0u && video.pendingSubmitNs != 0ull) {
-            uint64_t nowNs = 0ull;
-            absolutetime_to_nanoseconds(now, &nowNs);
-            const uint64_t deltaNs = garnet_telem::vcn_elapsed_ns(video.pendingSubmitNs, nowNs);
-            if (deltaNs > 0ull) {
-                n1c_credit_session_gpu_time(video.pendingSessSlot, video.pendingSessId, deltaNs);
-            }
-        }
+        if (reset != kIOReturnSuccess) break;
     }
-    video.userRetired = video.userEmitted;
-    video.jobDeadline = 0;
-    video.pendingFault = nullptr;
-    video.pendingOwner = 0;
-    video.pendingVmid = 0;
-    video.pendingFlushed = false;
-    video.pendingFlushedTlbSeq = 0;
-    video.pendingSessSlot = 0;
-    video.pendingSessId = 0;
-    video.pendingSubmitNs = 0;
-    if (video.rebindAllAfterDrain) detach_idle_vmids_for_powerdown(ctx);
-    if (!video.suspended && instance.ringEnabled) {
-        uint64_t idleDeadline = 0;
-        clock_interval_to_deadline(kIdleMs, kMillisecondScale, &idleDeadline);
-        instance.idle.arm(idleDeadline);
+
+    video.userRetired = video.userJobs.user_retired;
+    if (video.userJobs.active_count == 0u && video.rebindAllAfterDrain) {
+        detach_idle_vmids_for_powerdown(ctx);
+    }
+    if (anyProgress) {
+        n1c_irq_notify();
     }
 }
 
@@ -516,7 +574,7 @@ kern_return_t detach_and_forget_vmid(BringupContext &ctx, uintptr_t owner, uint3
 
 void detach_idle_vmids_for_powerdown(BringupContext &ctx) {
     auto &video = ctx.vcn;
-    if (video.userEmitted != video.userRetired) {
+    if (video.userJobs.active_count != 0u) {
         video.rebindAllAfterDrain = true;
         return;
     }
@@ -697,7 +755,12 @@ uint32_t submit_mask(const BringupContext &ctx) {
 
 kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey, uint64_t root, uint64_t tlbSeq,
                           const UserIb &ib, BatchUsage usage, uint32_t &instanceMask, uint64_t &sequence, uint64_t &fault,
-                          uint32_t sessSlot, uint32_t sessId) {
+                          uint32_t sessSlot, uint32_t sessId,
+                          const volatile uint32_t *hostIbWords) {
+    if (!garnet_vcn_validate_user_ib(ib.va, ib.dwords)) return kIOReturnBadArgument;
+    if (hostIbWords != nullptr && !garnet_vcn_validate_rb_cmd_buf(hostIbWords, ib.dwords)) {
+        return kIOReturnBadArgument;
+    }
     auto &video = ctx.vcn;
     if (!submit_mask(ctx)) return kIOReturnNotReady;
     IOLockLock(video.lock);
@@ -708,24 +771,26 @@ kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey,
         clock_get_uptime(&now);
         poll_user(ctx, now);
         if (__atomic_load_n(&fault, __ATOMIC_ACQUIRE)) return kIOReturnAborted;
-        if (video.userEmitted != video.userRetired) return kIOReturnBusy;
+        if (garnet_vcn_queue_is_owner_quarantined(&video.userJobs, owner)) return kIOReturnAborted;
+        if (!garnet_vcn_queue_can_submit(&video.userJobs, owner)) return kIOReturnBusy;
         if (!submit_mask(ctx) || ctx.psp.ringUnconfirmed) return kIOReturnNotReady;
-        if (video.userEmitted >= RDNA4N_SEQ_RING_VCN - 1) return kIOReturnNoResources;
+        if (video.userJobs.user_emitted >= RDNA4N_SEQ_RING_VCN - 1) return kIOReturnNoResources;
 
-        const uint32_t eligible = instanceMask ? status & instanceMask : status;
-        uint32_t index = 0;
-        for (; index < 2; ++index) {
-            if (!(eligible & (1u << index))) continue;
-            const auto &fuses = ctx.dev->vcnDiscovery.instances[index];
+        const uint32_t eligible = instanceMask ? (status & instanceMask) : status;
+        uint32_t supportedMask = 0u;
+        for (uint32_t i = 0u; i < GARNET_VCN_QUEUE_MAX_INSTANCES; ++i) {
+            if (!(eligible & (1u << i))) continue;
+            const auto &fuses = ctx.dev->vcnDiscovery.instances[i];
             if (!supports_batch(usage, fuses.directionDisableMask, fuses.codecDisableMask)) continue;
-            break;
+            supportedMask |= (1u << i);
         }
-        if (index == 2) return kIOReturnUnsupported;
+        const uint32_t index = garnet_vcn_queue_pick_instance(&video.userJobs, supportedMask);
+        if (index == GARNET_VCN_SLOT_NONE) return kIOReturnUnsupported;
         auto &instance = video.instances[index];
         if (!instance.ringEnabled) {
             const auto started = start_instance(ctx, index, (status & kProbeDpg) != 0);
             if (started != kIOReturnSuccess) {
-                __atomic_store_n(&video.probeStatus, 0, __ATOMIC_RELEASE);
+                __atomic_fetch_and(&video.probeStatus, ~(1u << index), __ATOMIC_ACQ_REL);
                 return started;
             }
         }
@@ -777,6 +842,7 @@ kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey,
         rc = video.timer->setTimeoutMS(2);
         if (rc != kIOReturnSuccess) return rc;
         rc = emit(ctx, index, grant.vmid, block);
+        if (rc == kIOReturnNotReady) return kIOReturnBusy;
         if (rc != kIOReturnSuccess) return rc;
 
         if (plan.prefix_kind == GARNET_VCN_PREFIX_KIND_FULL39) ++video.prefixFullCount;
@@ -785,21 +851,30 @@ kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey,
 
         if (usage.engines & ((1u << 2) | (1u << 3))) instanceMask = 1u << index;
         instance.idle.cancel();
-        video.pendingIndex = index;
-        video.pendingAppKey = appKey;
-        video.pendingFault = &fault;
-        video.pendingOwner = owner;
-        video.pendingVmid = grant.vmid;
-        video.pendingFlushed = grant.flush && (prefixWords != 0);
-        video.pendingFlushedTlbSeq = video.pendingFlushed ? grant.flushSeq : 0;
-        video.pendingSessSlot = sessSlot;
-        video.pendingSessId = sessId;
+
         uint64_t submitNs = 0ull;
         absolutetime_to_nanoseconds(now, &submitNs);
-        video.pendingSubmitNs = submitNs;
+        uint64_t deadline = 0ull;
+        clock_interval_to_deadline(static_cast<uint32_t>(kJobTimeoutNs / 1000000), kMillisecondScale, &deadline);
+
+        GarnetVcnJobSlot job {};
+        job.occupied        = true;
+        job.flushed         = grant.flush && (prefixWords != 0);
+        job.instance_idx    = index;
+        job.vmid            = grant.vmid;
+        job.sess_slot       = sessSlot;
+        job.sess_id         = sessId;
+        job.hw_seq          = instance.emitted;
+        job.owner           = owner;
+        job.app_key         = appKey;
+        job.flushed_tlb_seq = job.flushed ? grant.flushSeq : 0ull;
+        job.submit_ns       = submitNs;
+        job.deadline_uptime = deadline;
+        job.fault_ptr       = &fault;
+
+        if (!garnet_vcn_queue_enqueue(&video.userJobs, &job, &sequence)) return kIOReturnBusy;
+        video.userEmitted = video.userJobs.user_emitted;
         if (sessId != 0u) n1c_note_session_submit(sessSlot, sessId, now);
-        clock_interval_to_deadline(static_cast<uint32_t>(kJobTimeoutNs / 1000000), kMillisecondScale, &video.jobDeadline);
-        sequence = ++video.userEmitted;
         return kIOReturnSuccess;
     }();
     IOLockUnlock(video.lock);
@@ -820,23 +895,25 @@ kern_return_t wait_user(BringupContext &ctx, uint64_t seq, const uint64_t &fault
         clock_get_uptime(&now);
         IOLockLock(video.lock);
         if (!video.suspended) {
-            const uint64_t previous = video.userRetired;
+            const uint32_t prevActive = video.userJobs.active_count;
             poll_user(ctx, now);
-            if (video.userRetired != previous) arm_next_timer(video);
+            if (video.userJobs.active_count != prevActive) arm_next_timer(video);
         }
+        const bool done = garnet_vcn_queue_seq_done(&video.userJobs, seq);
         const uint64_t retired = video.userRetired;
         const uint64_t emitted = video.userEmitted;
-        const uint64_t jobDeadline = (!video.suspended && emitted != retired) ? video.jobDeadline : 0ull;
+        const uint64_t jobDeadline = (!video.suspended && !done)
+                                         ? garnet_vcn_queue_earliest_deadline(&video.userJobs)
+                                         : 0ull;
         const uint64_t failed = __atomic_load_n(&fault, __ATOMIC_ACQUIRE);
         IOLockUnlock(video.lock);
         if (aliveFn && !aliveFn(aliveCtx)) return kIOReturnNotReady;
         if (seq > emitted) return kIOReturnBadArgument;
         out[1] = retired | RDNA4N_SEQ_RING_VCN;
         out[2] = emitted | RDNA4N_SEQ_RING_VCN;
-        if (seq && seq == failed) return kIOReturnAborted;
+        if (seq && failed && seq >= failed) return kIOReturnAborted;
         absolutetime_to_nanoseconds(now - start, &elapsedNs);
-        const bool busy = seq > retired;
-        if (!busy) {
+        if (done) {
             out[0] = 0;
             return kIOReturnSuccess;
         }
@@ -866,10 +943,16 @@ kern_return_t release_user_vmid(BringupContext &ctx, uintptr_t owner) {
     if (!video.suspended) {
         uint64_t now = 0;
         clock_get_uptime(&now);
-        const uint64_t previous = video.userRetired;
+        const uint32_t prevActive = video.userJobs.active_count;
         poll_user(ctx, now);
-        if (video.userRetired != previous) arm_next_timer(video);
+        if (video.userJobs.active_count != prevActive) arm_next_timer(video);
     }
+    for (uint32_t i = 0u; i < GARNET_VCN_QUEUE_MAX_INFLIGHT; ++i) {
+        if (video.userJobs.slots[i].occupied && video.userJobs.slots[i].owner == owner) {
+            video.userJobs.slots[i].fault_ptr = nullptr;
+        }
+    }
+    garnet_vcn_queue_clear_owner_quarantine(&video.userJobs, owner);
     const uint32_t vmid = video.vmids.vmidOf(owner);
     const auto result = vmid && video.suspended ? kIOReturnNotReady : release_vmid(ctx, owner, vmid);
     if (result != kIOReturnSuccess) (void)video.vmids.quarantine(owner, vmid);
@@ -898,6 +981,9 @@ kern_return_t boot_probe(BringupContext &ctx, bool dpg) {
 
     IOLockLock(video.lock);
     ensure_vt_boot_latched();
+    garnet_vcn_queue_init(&video.userJobs);
+    video.userEmitted = 0;
+    video.userRetired = 0;
     garnet_vcn_workload_init(&video.workload);
     garnet_vcn_perf_hint_init(&video.perfHint);
     video.vmids.init(&vmid_reached, &ctx, rdna4vmid::kMmhubReserved, &detach_victim);
@@ -952,9 +1038,12 @@ kern_return_t quiesce(BringupContext &ctx) {
     if (!video.timer) return kIOReturnSuccess;
     IOLockLock(video.lock);
     video.suspended = true;
-    if (video.userEmitted != video.userRetired) {
-        auto &instance = video.instances[video.pendingIndex];
-        (void)wait_fence(ctx, instance, kJobTimeoutNs);
+    if (video.userJobs.active_count > 0u) {
+        for (uint32_t i = 0u; i < GARNET_VCN_QUEUE_MAX_INSTANCES; ++i) {
+            if (video.userJobs.inst_inflight[i] > 0u) {
+                (void)wait_fence(ctx, video.instances[i], kJobTimeoutNs);
+            }
+        }
         uint64_t now = 0;
         clock_get_uptime(&now);
         poll_user(ctx, now);
@@ -1004,7 +1093,7 @@ kern_return_t teardown(BringupContext &ctx) {
     const auto result = [&]() -> kern_return_t {
         if (ctx.psp.ringUnconfirmed && (video.instances[0].backing.size || video.instances[1].backing.size))
             return kIOReturnTimeout;
-        if (video.userEmitted != video.userRetired) return kIOReturnBusy;
+        if (video.userJobs.active_count != 0u) return kIOReturnBusy;
 
         kern_return_t stoppedResult = kIOReturnSuccess;
         for (uint32_t index = 0; index < 2; ++index) {
@@ -1117,7 +1206,7 @@ kern_return_t run_synthetic_probe(BringupContext &ctx, uint32_t mode, uint64_t *
         uint64_t now = 0;
         clock_get_uptime(&now);
         poll_user(ctx, now);
-        if (video.userEmitted != video.userRetired) return kIOReturnBusy;
+        if (video.userJobs.active_count != 0u) return kIOReturnBusy;
 
         auto &instance = video.instances[instIdx];
         if (!instance.ringEnabled) {

@@ -166,6 +166,7 @@ void GarnetDriver::runStages() {
     if (bringup.reached >= amdgpu::BringupStage::SDMAInit) {
         rdna4_sdmadcc_default();
         amdgpu::n1c_sdma_user_init(bringup);
+        amdgpu::n1c_timeline_init(bringup);
     }
 
     if (kr == kIOReturnSuccess && bringup.reached >= amdgpu::BringupStage::ComputeDispatch) {

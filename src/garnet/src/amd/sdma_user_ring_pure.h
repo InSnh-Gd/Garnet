@@ -374,8 +374,12 @@ static inline bool garnet_sdma_wb_va_valid(uint64_t wb_gpu_va) {
 }
 
 static inline bool garnet_sdma_mode_flags_valid(uint32_t mode_flags) {
-    return mode_flags == GARNET_SDMA_RING_F_DIRECT_USER ||
-           mode_flags == GARNET_SDMA_RING_F_KERNEL_ASYNC;
+    /*
+     * NBIF 6.3.1 S2A_DOORBELL_PORT2_RANGE_SIZE is max 1020 bytes (< 4 KiB),
+     * placing all kernel doorbells in BAR2 Page 0. DIRECT_USER BAR2 mmap is
+     * permanently disabled; only KERNEL_ASYNC is permitted.
+     */
+    return mode_flags == GARNET_SDMA_RING_F_KERNEL_ASYNC;
 }
 
 static inline uint32_t garnet_sdma_validate_desc(const struct GarnetSdmaUserRingDesc *d,
@@ -389,11 +393,9 @@ static inline uint32_t garnet_sdma_validate_desc(const struct GarnetSdmaUserRing
     }
     if (d->session_token == 0ull) return GARNET_SDMA_ERR_NOT_PERM;
     if (!garnet_sdma_vmid_valid_user(d->vmid)) return GARNET_SDMA_ERR_NOT_PRIV;
+    if ((d->flags & GARNET_SDMA_RING_F_DIRECT_USER) != 0u) return GARNET_SDMA_ERR_NOT_PERM;
     if (!garnet_sdma_mode_flags_valid(d->flags)) return GARNET_SDMA_ERR_BAD_ARG;
     if (!garnet_sdma_ring_va_valid(d->ring_gpu_va, d->ring_size_bytes)) {
-        return GARNET_SDMA_ERR_BAD_ARG;
-    }
-    if (d->flags == GARNET_SDMA_RING_F_DIRECT_USER && !garnet_sdma_wb_va_valid(d->wb_gpu_va)) {
         return GARNET_SDMA_ERR_BAD_ARG;
     }
     if (!garnet_sdma_wb_layout_valid(d->wb_rptr_offset, d->wb_wptr_offset,
@@ -411,11 +413,9 @@ static inline uint32_t garnet_sdma_validate_desc(const struct GarnetSdmaUserRing
     }
     const uint64_t expected_off = (uint64_t)d->doorbell_dword_index * 4ull;
     if (d->doorbell_byte_offset != expected_off) return GARNET_SDMA_ERR_BAD_ARG;
-    if (d->doorbell_bar2_page_offset != (expected_off & ~((uint64_t)GARNET_SDMA_PAGE_BYTES - 1ull))) {
-        return GARNET_SDMA_ERR_BAD_ARG;
-    }
-    if (d->doorbell_page_in_offset != (uint32_t)(expected_off & ((uint64_t)GARNET_SDMA_PAGE_BYTES - 1ull))) {
-        return GARNET_SDMA_ERR_BAD_ARG;
+    /* Userspace BAR2 mapping offsets must remain zeroed (fail-closed). */
+    if (d->doorbell_bar2_page_offset != 0ull || d->doorbell_page_in_offset != 0u) {
+        return GARNET_SDMA_ERR_NOT_PERM;
     }
     return GARNET_SDMA_OK;
 }
@@ -585,11 +585,9 @@ static inline uint32_t garnet_sdma_pool_lease(struct GarnetSdmaSlotPool *pool,
     if (pool->active_slots == 0u) return GARNET_SDMA_ERR_UNSUPP;
     if (session_token == 0ull) return GARNET_SDMA_ERR_NOT_PERM;
     if (!garnet_sdma_vmid_valid_user(vmid)) return GARNET_SDMA_ERR_NOT_PRIV;
+    if ((mode_flags & GARNET_SDMA_RING_F_DIRECT_USER) != 0u) return GARNET_SDMA_ERR_NOT_PERM;
     if (!garnet_sdma_mode_flags_valid(mode_flags)) return GARNET_SDMA_ERR_BAD_ARG;
     if (!garnet_sdma_ring_va_valid(ring_gpu_va, ring_size_bytes)) return GARNET_SDMA_ERR_BAD_ARG;
-    if (mode_flags == GARNET_SDMA_RING_F_DIRECT_USER && !garnet_sdma_wb_va_valid(wb_gpu_va)) {
-        return GARNET_SDMA_ERR_BAD_ARG;
-    }
 
     uint32_t chosen = GARNET_SDMA_SLOT_ANY;
     if (preferred_slot != GARNET_SDMA_SLOT_ANY) {
@@ -625,8 +623,9 @@ static inline uint32_t garnet_sdma_pool_lease(struct GarnetSdmaSlotPool *pool,
     desc.wb_timestamp_offset = GARNET_SDMA_WB_TIMESTAMP_OFFSET;
     desc.doorbell_dword_index = hw.doorbell_dword;
     desc.doorbell_byte_offset = db_byte;
-    desc.doorbell_bar2_page_offset = db_byte & ~((uint64_t)GARNET_SDMA_PAGE_BYTES - 1ull);
-    desc.doorbell_page_in_offset = (uint32_t)(db_byte & ((uint64_t)GARNET_SDMA_PAGE_BYTES - 1ull));
+    /* Never export BAR2 doorbell page offsets to userspace (BAR2 Page 0 contains kernel doorbells). */
+    desc.doorbell_bar2_page_offset = 0ull;
+    desc.doorbell_page_in_offset = 0u;
     desc.sdma_instance = hw.instance;
     desc.sdma_queue = hw.queue;
     desc.slot_index = chosen;
