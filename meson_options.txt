@@ -1,0 +1,59 @@
+option(
+  'garnet_lto',
+  type: 'combo',
+  choices: ['thin', 'full', 'none'],
+  value: 'thin',
+  description: 'Link-time optimization mode for userspace release targets (never applied to kernel or ASan test binaries)',
+)
+
+option(
+  'garnet_pgo',
+  type: 'combo',
+  choices: ['off', 'generate', 'use'],
+  value: 'off',
+  description: 'Profile-guided optimization mode for userspace release targets',
+)
+
+option(
+  'garnet_pgo_profdata',
+  type: 'string',
+  value: '',
+  description: 'Path to merged LLVM .profdata file when garnet_pgo=use (or output pattern when garnet_pgo=generate)',
+)
+
+option(
+  'garnet_channel',
+  type: 'combo',
+  choices: ['cutting-edge', 'stable'],
+  value: 'cutting-edge',
+  description: 'Build release channel (cross-checked against VERSION.json)',
+)
+
+option(
+  'garnet_chips',
+  type: 'array',
+  choices: ['navi44', 'navi48'],
+  value: ['navi44', 'navi48'],
+  description: 'Target RDNA 4 ASIC families enabled for kernel builds',
+)
+
+option(
+  'garnet_sign_ca_dir',
+  type: 'string',
+  value: '',
+  description: 'Local AMFIAnchor signing CA directory for macOS anchor signing targets',
+)
+
+option(
+  'garnet_enable_asan',
+  type: 'boolean',
+  value: true,
+  description: 'Enable AddressSanitizer and UndefinedBehaviorSanitizer for host test binaries',
+)
+
+option(
+  'garnet_enable_macos_targets',
+  type: 'feature',
+  value: 'auto',
+  description: 'Enable macOS-only kext, GarnetMetal, Garnet.app, and signing targets on Darwin hosts',
+)
