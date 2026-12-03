@@ -35,6 +35,8 @@ static pthread_mutex_t         g_shadowIoMu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t          g_surfOnce = PTHREAD_ONCE_INIT;
 static io_connect_t            g_shadowConn = IO_OBJECT_NULL;
 static bool                    g_shadowConnTried = false;
+static uint32_t                g_shadowInfoFlags = 0u;
+static uint32_t                g_shadowVramPressure = 0u;
 static gm_radv_import_shadow_bo_fn g_radvImportShadowBo = NULL;
 static gm_shadow_import_slot_t g_shadowImports[GM_VS_CACHE_CAP];
 
@@ -44,6 +46,9 @@ static io_connect_t gm_shadow_ensure_conn_locked(void) {
     g_shadowConnTried = true;
 
     io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching("GarnetDriver"));
+    if (svc == IO_OBJECT_NULL) {
+        svc = IOServiceGetMatchingService(0, IOServiceMatching("GarnetAccelerator"));
+    }
     if (svc == IO_OBJECT_NULL) return IO_OBJECT_NULL;
 
     io_connect_t conn = IO_OBJECT_NULL;
@@ -56,10 +61,27 @@ static io_connect_t gm_shadow_ensure_conn_locked(void) {
     uint32_t helloOutCnt = 4u;
     kr = IOConnectCallScalarMethod(conn, RDNA4N_SEL_HELLO,
                                    helloIn, 2u, helloOut, &helloOutCnt);
-    if (kr != KERN_SUCCESS) {
+    if (kr != KERN_SUCCESS || helloOutCnt < 4u ||
+        (uint32_t)(helloOut[0] & 0xFFFFu) != RDNA4N_ABI_VERSION ||
+        helloOut[3] > 15ull) {
         IOServiceClose(conn);
         return IO_OBJECT_NULL;
     }
+
+    struct rdna4n_info info;
+    memset(&info, 0, sizeof(info));
+    size_t infoSz = sizeof(info);
+    kr = IOConnectCallStructMethod(conn, RDNA4N_SEL_QUERYINFO,
+                                   NULL, 0u, &info, &infoSz);
+    if (kr != KERN_SUCCESS || infoSz != sizeof(info) ||
+        (info.flags & RDNA4N_CAP_IOSURF_SHADOW) == 0u) {
+        IOServiceClose(conn);
+        return IO_OBJECT_NULL;
+    }
+    g_shadowInfoFlags = info.flags;
+    g_shadowVramPressure = (info.flags & RDNA4N_CAP_VRAM_PRESSURE)
+                               ? info.vram_pressure_level
+                               : RDNA4N_VRAM_PRESSURE_NORMAL;
 
     g_shadowConn = conn;
     return g_shadowConn;
@@ -225,13 +247,18 @@ static void gm_surface_init_once(void) {
     bool vsKill = (access("/private/tmp/garnet-no-vram-surf", F_OK) == 0);
     gm_vs_cache_init(&g_vsCache, &RDNA4R.coreDev, &RDNA4P.core, isWs, vsKill);
 
-    /* Tier 2 WindowServer Shared VRAM Shadow consumer: strictly opt-in (default OFF). */
+    /* Tier 2 Shared VRAM Shadow consumer: strictly opt-in (default OFF; ABI 2.0 multi-consumer). */
     const char *presentModeEnv = getenv("GARNET_WSI_PRESENT_MODE");
     const char *consumerEnv = getenv("GARNET_WSI_VRAM_SHADOW_CONSUMER");
     const char *forceDramEnv = getenv("GARNET_WSI_FORCE_DRAM_SYNC");
     const bool forceDram = gm_vs_force_dram_sync_active(forceDramEnv);
+    const bool multiConsCap = RDNA4R.grntProbe.has_iosurf_multi_cons ||
+                              ((g_shadowInfoFlags & RDNA4N_CAP_IOSURF_MULTI_CONS) != 0u);
+    const bool explicitOptIn = (presentModeEnv && strcmp(presentModeEnv, "vram-shadow") == 0) ||
+                               (consumerEnv && strcmp(consumerEnv, "1") == 0);
     const bool shadowOn = gm_vs_shadow_consumer_enabled(isWs, vsKill, presentModeEnv,
-                                                        consumerEnv, forceDramEnv);
+                                                        consumerEnv, forceDramEnv) ||
+                          (!isWs && !vsKill && multiConsCap && !forceDram && explicitOptIn);
     gm_vs_shadow_ops_t shadowOps = {
         .ctx = NULL,
         .shadow_seed = gm_shadow_io_seed,
@@ -239,7 +266,11 @@ static void gm_surface_init_once(void) {
         .import_shadow_bo = gm_shadow_import_bo,
         .release_shadow_img = gm_shadow_release_img,
     };
-    gm_vs_cache_configure_shadow(&g_vsCache, shadowOn, forceDram, &shadowOps);
+    gm_vs_cache_configure_shadow_v2(&g_vsCache, shadowOn, multiConsCap, forceDram, &shadowOps);
+    gm_vs_cache_set_vram_pressure(&g_vsCache,
+                                  RDNA4R.vramPressure.supported
+                                      ? RDNA4R.vramPressure.level
+                                      : g_shadowVramPressure);
 
     gm_impcache_init(&g_impCache, &RDNA4R.coreDev, isWs, 0u);
     gm_ledger_init(&g_ledger);

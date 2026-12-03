@@ -204,8 +204,13 @@ typedef struct {
     uint32_t        bo_handle;
     uint64_t        bo_size;
     uint64_t        seed;
+    uint64_t        generation;
+    uint64_t        fence_token;
+    uint64_t        fence_value;
     uint64_t        last_submit_ns;
     uint32_t        dram_coherent;
+    uint32_t        last_bind_flags;
+    uint64_t        last_bind_host_va;
     uint32_t        query_calls;
     uint32_t        bind_calls;
     uint32_t        unbind_calls;
@@ -232,6 +237,8 @@ static int mock_shadow_seed_cb(void *ctx,
     out->shadow_seed = m->seed;
     out->last_submit_ns = m->last_submit_ns;
     out->dram_coherent = m->dram_coherent;
+    out->fence_export_token = m->fence_token;
+    out->fence_timeline_value = m->fence_value;
     out->status = GARNET_SHADOW_OK;
     return 0;
 }
@@ -246,14 +253,19 @@ static int mock_shadow_bind_cb(void *ctx,
         out->status = GARNET_SHADOW_OK;
         return 0;
     }
-    if (!m->active || in->iosurface_id != m->sid || in->flags != GARNET_SHADOW_F_CONSUMER_WS) {
+    const bool ok_role = (in->flags == GARNET_SHADOW_F_CONSUMER_WS) ||
+                         (in->flags == GARNET_SHADOW_F_CONSUMER && in->host_va != 0ull && in->alloc_size >= 4096ull);
+    if (!m->active || in->iosurface_id != m->sid || !ok_role) {
         out->status = GARNET_SHADOW_ERR_NOT_FOUND;
         return (int)GARNET_SHADOW_ERR_NOT_FOUND;
     }
     m->bind_calls++;
+    m->last_bind_flags = in->flags;
+    m->last_bind_host_va = in->host_va;
     out->bo_handle = m->bo_handle;
     out->bo_size = m->bo_size;
     out->shadow_seed = m->seed;
+    out->generation = m->generation;
     out->status = GARNET_SHADOW_OK;
     return 0;
 }
@@ -516,12 +528,92 @@ static void test_v021_vs_cache_refcnt_eviction_and_unlock_flush(void) {
     mock_vk_destroy(&mock);
 }
 
+static void test_abi20_multi_consumer_shadow_and_pressure(void) {
+    mock_vk_state_t mock;
+    mock_vk_init(&mock);
+    mock_vk_bind_current(&mock);
+
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mock, &plat);
+
+    gm_vk_device_t vkd;
+    assert(gm_vk_device_open(&vkd, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &vkd, 0u);
+
+    /* Non-WindowServer app process using ABI 2.0 multi-consumer shadow. */
+    gm_vram_surf_cache_t vc;
+    gm_vs_cache_init(&vc, &vkd, &pool, false, false);
+    assert(!vc.enabled && !vc.is_ws);
+
+    mock_shadow_ctx_t sctx = {
+        .vkd = &vkd,
+        .active = true,
+        .sid = 707u,
+        .bo_handle = 0x40000033u,
+        .bo_size = 4ull << 20,
+        .seed = 10ull,
+        .generation = 1ull,
+        .fence_token = UINT64_C(0x1122334455667788),
+        .fence_value = 99ull,
+    };
+    gm_vs_shadow_ops_t sops = {
+        .ctx = &sctx,
+        .shadow_seed = mock_shadow_seed_cb,
+        .shadow_bind = mock_shadow_bind_cb,
+        .import_shadow_bo = mock_shadow_import_cb,
+        .release_shadow_img = mock_shadow_release_cb,
+    };
+    gm_vs_cache_configure_shadow_v2(&vc, true, true, false, &sops);
+    assert(vc.shadow_consumer_enabled && vc.shadow_multi_consumer);
+
+    /* Missing page-ownership proof (host_va == 0) is rejected fail-closed. */
+    VkImage img = VK_NULL_HANDLE;
+    uint64_t vs_id = 0ull, seed = 0ull, ftok = 0ull, fval = 0ull;
+    assert(gm_vs_cache_try_bind_shadow_ex(&vc, 707u, 1280u, 720u, 80u,
+                                          0ull, 0ull, "AppConsumer", 1000ull,
+                                          &img, &vs_id, &seed, &ftok, &fval) == VK_ERROR_NOT_PERMITTED_KHR);
+
+    /* Valid 4 KiB-aligned page proof binds with GARNET_SHADOW_F_CONSUMER and returns fence metadata. */
+    assert(gm_vs_cache_try_bind_shadow_ex(&vc, 707u, 1280u, 720u, 80u,
+                                          0x100000ull, 4ull << 20, "AppConsumer", 2000ull,
+                                          &img, &vs_id, &seed, &ftok, &fval) == VK_SUCCESS);
+    assert(img != VK_NULL_HANDLE && seed == 10ull);
+    assert(sctx.last_bind_flags == GARNET_SHADOW_F_CONSUMER && sctx.last_bind_host_va == 0x100000ull);
+    assert(ftok == UINT64_C(0x1122334455667788) && fval == 99ull);
+
+    /* Generation change forces fresh import even when bo_handle is reused. */
+    sctx.seed = 11ull;
+    sctx.generation = 2ull;
+    VkImage img2 = VK_NULL_HANDLE;
+    assert(gm_vs_cache_try_bind_shadow_ex(&vc, 707u, 1280u, 720u, 80u,
+                                          0x100000ull, 4ull << 20, "AppConsumer", 3000ull,
+                                          &img2, &vs_id, &seed, &ftok, &fval) == VK_SUCCESS);
+    assert(img2 != VK_NULL_HANDLE && img2 != img && sctx.import_calls == 2u && sctx.release_calls == 1u);
+
+    /* CRITICAL VRAM pressure suppresses shadow bind and evicts active shadow entry. */
+    gm_vs_cache_set_vram_pressure(&vc, 2u);
+    assert(gm_vs_cache_try_bind_shadow_ex(&vc, 707u, 1280u, 720u, 80u,
+                                          0x100000ull, 4ull << 20, "AppConsumer", 4000ull,
+                                          &img, &vs_id, &seed, &ftok, &fval) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(sctx.unbind_calls == 1u && sctx.release_calls == 2u);
+
+    gm_vs_cache_destroy(&vc);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&vkd);
+    assert(mock_vk_assert_no_leaks(&mock));
+    mock_vk_destroy(&mock);
+}
+
 int main(void) {
     test_ws_vram_surface_cache_and_dcc();
     test_present_hold_condvar_wakeups();
     test_impcache_and_hic_bounds();
     test_ws_shadow_consumer_quiescence_and_capture();
     test_v021_vs_cache_refcnt_eviction_and_unlock_flush();
+    test_abi20_multi_consumer_shadow_and_pressure();
     printf("PASS test-core-surface-display\n");
     return 0;
 }

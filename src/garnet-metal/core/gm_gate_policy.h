@@ -64,15 +64,33 @@ enum {
 #define GM_PATH_DENY_DIR_LEGACY  "/Library/Application Support/RDNA4/native"
 #define GM_PATH_DENY_FILENAME    "app-denylist.txt"
 
-/* 'GRNT' user-client handshake constants. */
-#define GM_GRNT_MAGIC            0x47524E54u
-#define GM_GRNT_SEL_HELLO        0u
-#define GM_GRNT_SEL_QUERYINFO    1u
-#define GM_GRNT_HELLO_MINOR_CAP  (1ull << 8)
-#define GM_GRNT_QUERYINFO_BYTES  192u
-#define GM_GRNT_INFO_FLAG_HUNG   (1u << 0)
-#define GM_GRNT_INFO_FLAG_VIDEO  (1u << 7)
-#define GM_GRNT_INFO_FLAG_READY  (1u << 8)
+/* 'GRNT' user-client handshake constants (ABI 2.0). */
+#define GM_GRNT_MAGIC                  0x47524E54u
+#define GM_GRNT_ABI_VERSION            2u
+#define GM_GRNT_SEL_HELLO              0u
+#define GM_GRNT_SEL_QUERYINFO          1u
+#define GM_GRNT_HELLO_MINOR_CAP        (1ull << 8)
+#define GM_GRNT_QUERYINFO_BYTES        224u
+#define GM_GRNT_INFO_FLAG_HUNG         (1u << 0)
+#define GM_GRNT_INFO_FLAG_VIDEO        (1u << 7)
+#define GM_GRNT_INFO_FLAG_READY        (1u << 8)
+#define GM_GRNT_CAP_IOSURF_SHADOW      (1u << 16)
+#define GM_GRNT_CAP_SEQNO_RO_PAGE      (1u << 17)
+#define GM_GRNT_CAP_TIMELINE_SYNCOBJ   (1u << 18)
+#define GM_GRNT_CAP_IOSURF_MULTI_CONS  (1u << 19)
+#define GM_GRNT_CAP_VRAM_PRESSURE      (1u << 20)
+#define GM_GRNT_CAP_MES_UMQ            (1u << 21)
+#define GM_GRNT_CAP_VCN5_MULTI_SUBMIT  (1u << 22)
+
+#define GM_GRNT_VRAM_PRESSURE_NORMAL   0u
+#define GM_GRNT_VRAM_PRESSURE_WARN     1u
+#define GM_GRNT_VRAM_PRESSURE_CRITICAL 2u
+
+/* Compare (major, minor) cleanly so ABI 2.0 (major == 2, minor == 0) satisfies minor >= N checks. */
+static inline bool gm_gate_abi_at_least(uint32_t major, uint32_t minor,
+                                        uint32_t req_major, uint32_t req_minor) {
+    return (major > req_major) || (major == req_major && minor >= req_minor);
+}
 
 /* Process-scoped Seatbelt latch state. */
 typedef struct {
@@ -88,9 +106,22 @@ typedef struct {
     bool     gpu_hung;
     bool     gpu_ready;
     bool     video_capable;
+    bool     has_iosurf_shadow;
+    bool     has_seqno_ro_page;
+    bool     has_timeline_syncobj;
+    bool     has_iosurf_multi_cons;
+    bool     has_vram_pressure;
+    bool     has_mes_umq;
     uint32_t abi_major;
     uint32_t abi_minor;
+    uint32_t kext_build;
+    uint32_t max_ibs;
+    uint32_t vmid;
     uint32_t info_flags;
+    uint32_t vram_pressure_level;
+    uint32_t vram_pressure_util_permille;
+    uint64_t vram_free_bytes;
+    uint64_t vram_budget_bytes;
 } gm_grnt_probe_t;
 
 /* Full evaluated admission decision for the current process. */
@@ -161,7 +192,7 @@ unsigned gm_gate_vulkan14_requests(bool is_ws,
                                    const char *metalfx_framegen_env,
                                    const char *metal4_env);
 
-/* Probe 'GRNT' kernel handshake (HELLO + QUERYINFO 192-byte info struct). */
+/* Probe 'GRNT' kernel handshake (2-scalar HELLO + QUERYINFO 224-byte ABI 2.0 info struct). */
 bool gm_gate_probe_grnt(const gm_platform_ops_t *plat, gm_grnt_probe_t *out);
 
 /* CoreImage GPU environment policy helper. */

@@ -84,6 +84,7 @@ ${SCRIPT_DIR}/core/gm_command_sched.c
 ${SCRIPT_DIR}/core/gm_render_compute_encode.c
 ${SCRIPT_DIR}/core/gm_sdma_blit.c
 ${SCRIPT_DIR}/core/gm_states_residency.c
+${SCRIPT_DIR}/core/gm_timeline_sync.c
 EOF
 
 OBJC_LIST="${STAGE_ROOT}/objc_srcs.txt"

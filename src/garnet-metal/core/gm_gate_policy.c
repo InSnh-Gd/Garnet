@@ -338,17 +338,26 @@ bool gm_gate_probe_grnt(const gm_platform_ops_t *plat, gm_grnt_probe_t *out) {
     memset(out, 0, sizeof(*out));
     if (!plat || !plat->grnt_call_fn) return false;
 
-    uint64_t hello_in[1] = { GM_GRNT_MAGIC };
-    uint64_t hello_out[4] = { 0 };
+    uint64_t hello_in[2] = { GM_GRNT_ABI_VERSION, GM_GRNT_HELLO_MINOR_CAP };
+    uint64_t hello_out[4] = { 0, 0, 0, 0 };
     uint32_t hello_cnt = 4u;
     if (plat->grnt_call_fn(plat->ctx, GM_GRNT_SEL_HELLO,
-                           hello_in, 1u, hello_out, &hello_cnt, NULL, NULL) != 0) {
+                           hello_in, 2u, hello_out, &hello_cnt, NULL, NULL) != 0) {
         return false;
     }
-    if (hello_cnt < 2u || (hello_out[1] & GM_GRNT_HELLO_MINOR_CAP) == 0ull)
+    if (hello_cnt < 4u) return false;
+
+    const uint32_t abi_major = (uint32_t)(hello_out[0] & 0xFFFFu);
+    const uint32_t abi_minor = (uint32_t)((hello_out[0] >> 16) & 0xFFFFu);
+    const uint64_t vmid = hello_out[3];
+    if (abi_major != GM_GRNT_ABI_VERSION || vmid > 15ull) {
         return false;
-    out->abi_major = (uint32_t)(hello_out[0] & 0xffffffffu);
-    out->abi_minor = (uint32_t)(hello_out[1] & 0xffu);
+    }
+    out->abi_major  = abi_major;
+    out->abi_minor  = abi_minor;
+    out->kext_build = (uint32_t)hello_out[1];
+    out->max_ibs    = (uint32_t)hello_out[2];
+    out->vmid       = (uint32_t)vmid;
 
     uint8_t info_buf[GM_GRNT_QUERYINFO_BYTES];
     memset(info_buf, 0, sizeof(info_buf));
@@ -359,13 +368,41 @@ bool gm_gate_probe_grnt(const gm_platform_ops_t *plat, gm_grnt_probe_t *out) {
     }
     if (info_sz != GM_GRNT_QUERYINFO_BYTES) return false;
 
+    uint32_t info_abi = 0u;
     uint32_t flags = 0u;
+    memcpy(&info_abi, info_buf + 0u, sizeof(info_abi));
     memcpy(&flags, info_buf + 8u, sizeof(flags));
-    out->info_flags    = flags;
-    out->gpu_hung      = (flags & GM_GRNT_INFO_FLAG_HUNG) != 0u;
-    out->gpu_ready     = (flags & GM_GRNT_INFO_FLAG_READY) != 0u;
-    out->video_capable = (flags & GM_GRNT_INFO_FLAG_VIDEO) != 0u;
-    out->ok            = out->gpu_ready && !out->gpu_hung;
+    if (info_abi != GM_GRNT_ABI_VERSION) return false;
+
+    out->info_flags            = flags;
+    out->gpu_hung              = (flags & GM_GRNT_INFO_FLAG_HUNG) != 0u;
+    out->gpu_ready             = (flags & GM_GRNT_INFO_FLAG_READY) != 0u;
+    out->video_capable         = (flags & GM_GRNT_INFO_FLAG_VIDEO) != 0u;
+    out->has_iosurf_shadow     = (flags & GM_GRNT_CAP_IOSURF_SHADOW) != 0u;
+    out->has_seqno_ro_page     = (flags & GM_GRNT_CAP_SEQNO_RO_PAGE) != 0u;
+    out->has_timeline_syncobj  = (flags & GM_GRNT_CAP_TIMELINE_SYNCOBJ) != 0u;
+    out->has_iosurf_multi_cons = (flags & GM_GRNT_CAP_IOSURF_MULTI_CONS) != 0u;
+    out->has_vram_pressure     = (flags & GM_GRNT_CAP_VRAM_PRESSURE) != 0u;
+    out->has_mes_umq           = (flags & GM_GRNT_CAP_MES_UMQ) != 0u;
+
+    uint32_t pressure_lvl = 0u;
+    uint32_t util_permille = 0u;
+    uint64_t vram_free = 0ull;
+    uint64_t vram_budget = 0ull;
+    memcpy(&pressure_lvl, info_buf + 192u, sizeof(pressure_lvl));
+    memcpy(&util_permille, info_buf + 196u, sizeof(util_permille));
+    memcpy(&vram_free, info_buf + 200u, sizeof(vram_free));
+    memcpy(&vram_budget, info_buf + 208u, sizeof(vram_budget));
+    /* Fail closed on unknown pressure enum values. */
+    if (pressure_lvl > GM_GRNT_VRAM_PRESSURE_CRITICAL) {
+        pressure_lvl = GM_GRNT_VRAM_PRESSURE_CRITICAL;
+    }
+    out->vram_pressure_level         = pressure_lvl;
+    out->vram_pressure_util_permille = util_permille;
+    out->vram_free_bytes             = vram_free;
+    out->vram_budget_bytes           = vram_budget;
+
+    out->ok = out->gpu_ready && !out->gpu_hung;
     return out->ok;
 }
 

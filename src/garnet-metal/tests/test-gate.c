@@ -18,7 +18,16 @@ typedef struct {
     int         sandbox_denied;
     int         probe_calls;
     uint32_t    grnt_flags;
-    uint32_t    grnt_magic;
+    uint32_t    grnt_abi_major;
+    uint32_t    grnt_abi_minor;
+    uint32_t    grnt_vmid;
+    uint32_t    grnt_pressure_level;
+    uint32_t    grnt_pressure_permille;
+    uint64_t    grnt_vram_free;
+    uint64_t    grnt_vram_budget;
+    size_t      grnt_query_override_sz;
+    uint32_t    last_hello_in_cnt;
+    uint64_t    last_hello_in[2];
 } fake_gate_ctx_t;
 
 static const char *fake_getenv(void *ctx, const char *name) {
@@ -40,23 +49,43 @@ static int fake_grnt_call(void *ctx, uint32_t sel,
                           const uint64_t *in_s, uint32_t in_cnt,
                           uint64_t *out_s, uint32_t *out_cnt,
                           void *out_struct, size_t *out_struct_sz) {
-    (void)in_s; (void)in_cnt;
     fake_gate_ctx_t *c = (fake_gate_ctx_t *)ctx;
     if (sel == GM_GRNT_SEL_HELLO) {
-        if (!out_s || !out_cnt || *out_cnt < 2u) return -1;
-        out_s[0] = 1ull;
-        out_s[1] = GM_GRNT_HELLO_MINOR_CAP | 1ull;
-        *out_cnt = 2u;
+        c->last_hello_in_cnt = in_cnt;
+        if (in_cnt >= 2u && in_s) {
+            c->last_hello_in[0] = in_s[0];
+            c->last_hello_in[1] = in_s[1];
+        }
+        if (!in_s || in_cnt != 2u || in_s[0] != GM_GRNT_ABI_VERSION ||
+            in_s[1] != GM_GRNT_HELLO_MINOR_CAP) {
+            return -1;
+        }
+        if (!out_s || !out_cnt || *out_cnt < 4u) return -1;
+        uint32_t maj = c->grnt_abi_major ? c->grnt_abi_major : GM_GRNT_ABI_VERSION;
+        out_s[0] = (uint64_t)maj | ((uint64_t)c->grnt_abi_minor << 16);
+        out_s[1] = 2026u;
+        out_s[2] = 64u;
+        out_s[3] = c->grnt_vmid;
+        *out_cnt = 4u;
         return 0;
     }
     if (sel == GM_GRNT_SEL_QUERYINFO) {
-        if (!out_struct || !out_struct_sz || *out_struct_sz < GM_GRNT_QUERYINFO_BYTES) return -1;
-        memset(out_struct, 0, GM_GRNT_QUERYINFO_BYTES);
-        uint32_t *u = (uint32_t *)out_struct;
-        u[0] = c->grnt_magic;
-        u[1] = 1u;
-        u[2] = c->grnt_flags;
-        *out_struct_sz = GM_GRNT_QUERYINFO_BYTES;
+        size_t reply_sz = c->grnt_query_override_sz ? c->grnt_query_override_sz : GM_GRNT_QUERYINFO_BYTES;
+        if (!out_struct || !out_struct_sz || *out_struct_sz < reply_sz) return -1;
+        memset(out_struct, 0, reply_sz);
+        uint8_t *b = (uint8_t *)out_struct;
+        uint32_t maj = c->grnt_abi_major ? c->grnt_abi_major : GM_GRNT_ABI_VERSION;
+        uint32_t build = 2026u;
+        memcpy(b + 0u, &maj, sizeof(maj));
+        memcpy(b + 4u, &build, sizeof(build));
+        memcpy(b + 8u, &c->grnt_flags, sizeof(c->grnt_flags));
+        if (reply_sz >= GM_GRNT_QUERYINFO_BYTES) {
+            memcpy(b + 192u, &c->grnt_pressure_level, sizeof(c->grnt_pressure_level));
+            memcpy(b + 196u, &c->grnt_pressure_permille, sizeof(c->grnt_pressure_permille));
+            memcpy(b + 200u, &c->grnt_vram_free, sizeof(c->grnt_vram_free));
+            memcpy(b + 208u, &c->grnt_vram_budget, sizeof(c->grnt_vram_budget));
+        }
+        *out_struct_sz = reply_sz;
         return 0;
     }
     return -1;
@@ -144,19 +173,59 @@ static void test_killfile_denylist_and_grnt_probe(void) {
     assert(gm_gate_check_kill_file(primary_kill, legacy_kill, false, &used_legacy) == GM_KILL_PRESENT);
     assert(!used_legacy);
 
-    /* 'GRNT' handshake / QUERYINFO gates. */
+    /* 'GRNT' ABI 2.0 handshake (2-scalar HELLO + 224-byte QUERYINFO) & version comparison. */
+    assert(gm_gate_abi_at_least(2u, 0u, 1u, 16u));
+    assert(gm_gate_abi_at_least(2u, 0u, 2u, 0u));
+    assert(!gm_gate_abi_at_least(1u, 17u, 2u, 0u));
+    assert(!gm_gate_abi_at_least(2u, 0u, 2u, 1u));
+
     fake_gate_ctx_t ctx = {
-        .grnt_magic = GM_GRNT_MAGIC,
-        .grnt_flags = GM_GRNT_INFO_FLAG_READY | GM_GRNT_INFO_FLAG_VIDEO,
+        .grnt_abi_major = GM_GRNT_ABI_VERSION,
+        .grnt_abi_minor = 0u,
+        .grnt_vmid = 0u, /* MES dynamic unbound VMID 0 is valid */
+        .grnt_flags = GM_GRNT_INFO_FLAG_READY | GM_GRNT_INFO_FLAG_VIDEO |
+                      GM_GRNT_CAP_SEQNO_RO_PAGE | GM_GRNT_CAP_TIMELINE_SYNCOBJ |
+                      GM_GRNT_CAP_IOSURF_MULTI_CONS | GM_GRNT_CAP_VRAM_PRESSURE |
+                      GM_GRNT_CAP_MES_UMQ,
+        .grnt_pressure_level = GM_GRNT_VRAM_PRESSURE_WARN,
+        .grnt_pressure_permille = 825u,
+        .grnt_vram_free = 2ull << 30,
+        .grnt_vram_budget = 12ull << 30,
     };
     gm_platform_ops_t plat = { .ctx = &ctx, .grnt_call_fn = fake_grnt_call };
     gm_grnt_probe_t probe;
     assert(gm_gate_probe_grnt(&plat, &probe));
+    assert(ctx.last_hello_in_cnt == 2u);
+    assert(ctx.last_hello_in[0] == GM_GRNT_ABI_VERSION);
+    assert(ctx.last_hello_in[1] == GM_GRNT_HELLO_MINOR_CAP);
     assert(probe.ok && probe.gpu_ready && probe.video_capable && !probe.gpu_hung);
+    assert(probe.abi_major == 2u && probe.abi_minor == 0u && probe.vmid == 0u);
+    assert(probe.has_seqno_ro_page && probe.has_timeline_syncobj &&
+           probe.has_iosurf_multi_cons && probe.has_vram_pressure && probe.has_mes_umq);
+    assert(probe.vram_pressure_level == GM_GRNT_VRAM_PRESSURE_WARN);
+    assert(probe.vram_pressure_util_permille == 825u);
+    assert(probe.vram_free_bytes == (2ull << 30) && probe.vram_budget_bytes == (12ull << 30));
 
+    /* Fail closed on hung GPU, ABI 1.x major mismatch, short 192 B QUERYINFO, or bad VMID. */
     ctx.grnt_flags = GM_GRNT_INFO_FLAG_HUNG;
     assert(!gm_gate_probe_grnt(&plat, &probe));
     assert(probe.gpu_hung);
+
+    ctx.grnt_flags = GM_GRNT_INFO_FLAG_READY;
+    ctx.grnt_abi_major = 1u;
+    assert(!gm_gate_probe_grnt(&plat, &probe));
+    ctx.grnt_abi_major = GM_GRNT_ABI_VERSION;
+
+    ctx.grnt_query_override_sz = 192u;
+    assert(!gm_gate_probe_grnt(&plat, &probe));
+    ctx.grnt_query_override_sz = 0u;
+
+    ctx.grnt_vmid = 16u;
+    assert(!gm_gate_probe_grnt(&plat, &probe));
+    ctx.grnt_vmid = 1u;
+    ctx.grnt_pressure_level = 99u; /* unknown level clamps fail-closed to CRITICAL */
+    assert(gm_gate_probe_grnt(&plat, &probe));
+    assert(probe.vram_pressure_level == GM_GRNT_VRAM_PRESSURE_CRITICAL);
 
     unlink(primary_kill);
     unlink(deny_path);

@@ -177,6 +177,7 @@ GARNET_VK_PROC_LIST(GARNET_DECL_VK_PROC)
 #include "core/gm_render_compute_encode.h"
 #include "core/gm_sdma_blit.h"
 #include "core/gm_states_residency.h"
+#include "core/gm_timeline_sync.h"
 
 #include "garnet_devcaps.h"
 #include "garnet_gate.h"
@@ -472,6 +473,11 @@ typedef struct {
     gm_bindless_heap_t    bindlessHeap;
     gm_bindless_heap_t    samplerBindlessHeap;
     gm_cache_tier_plan_t  cachePlan;
+    gm_grnt_probe_t       grntProbe;
+    gm_seqno_page_t       seqnoPage;
+    gm_timeline_sync_t    timelineSync;
+    gm_vram_pressure_state_t vramPressure;
+    gm_umq_session_t      umqSession;
     char                  osVersion[64];
     char                  radvUuid8[16];
 } RDNA4RuntimeFacade;
@@ -722,6 +728,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_fence_wait_serial(uint64_t serial, uint64_t ti
 GARNET_INTERNAL_EXTERN BOOL rdna4_event_is_shared(id ev);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_event_value(id ev);
 GARNET_INTERNAL_EXTERN void rdna4_event_set_value(id ev, uint64_t val);
+GARNET_INTERNAL_EXTERN gm_timeline_wait_rc_t rdna4_event_await_timeline(id ev, uint64_t target, uint64_t timeoutNs);
 GARNET_INTERNAL_EXTERN BOOL rdna4_event_failed(id ev, uint64_t val);
 GARNET_INTERNAL_EXTERN void rdna4_event_fail_signals(NSArray *unsignaled);
 GARNET_INTERNAL_EXTERN void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImageLayout layout);

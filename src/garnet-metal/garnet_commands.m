@@ -79,6 +79,64 @@ GARNET_INTERNAL void rdna4_fence_close(uint64_t serial) {
     if (serial) gm_memory_pool_complete_serial(&RDNA4P.core, serial);
 }
 
+static const void *const kRDNA4EventTimelineKey = &kRDNA4EventTimelineKey;
+
+@interface RDNA4EventTimelineBox : NSObject {
+@public
+    uint32_t _handle;
+}
+@end
+
+@implementation RDNA4EventTimelineBox
+- (void)dealloc {
+    if (_handle != 0u && RDNA4R.timelineSync.capable) {
+        (void)gm_timeline_destroy(&RDNA4R.timelineSync, _handle);
+    }
+}
+@end
+
+static uint32_t rdna4_event_ensure_timeline_handle(id ev) {
+    if (!ev || !RDNA4R.timelineSync.capable) return 0u;
+    @synchronized (ev) {
+        RDNA4EventTimelineBox *box = objc_getAssociatedObject(ev, kRDNA4EventTimelineKey);
+        if (box) return box->_handle;
+        uint64_t cur = rdna4_event_is_shared(ev) ? [(id<MTLSharedEvent>)ev signaledValue] : 0ull;
+        uint32_t h = 0u;
+        if (!gm_timeline_create(&RDNA4R.timelineSync, cur, true, &h) || h == 0u) return 0u;
+        box = [RDNA4EventTimelineBox new];
+        box->_handle = h;
+        objc_setAssociatedObject(ev, kRDNA4EventTimelineKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return h;
+    }
+}
+
+typedef struct {
+    void            *sem_ref;
+    _Atomic int      result_kr;
+    _Atomic uint32_t refs;
+} rdna4_tl_async_waiter_t;
+
+static void rdna4_tl_async_waiter_release(rdna4_tl_async_waiter_t *w) {
+    if (!w) return;
+    if (atomic_fetch_sub_explicit(&w->refs, 1u, memory_order_acq_rel) == 1u) {
+        if (w->sem_ref) {
+            (void)CFBridgingRelease(w->sem_ref);
+            w->sem_ref = NULL;
+        }
+        free(w);
+    }
+}
+
+static void rdna4_tl_async_wake_cb(void *refcon, int kr, uint64_t val) {
+    (void)val;
+    rdna4_tl_async_waiter_t *w = (rdna4_tl_async_waiter_t *)refcon;
+    if (!w) return;
+    atomic_store_explicit(&w->result_kr, kr, memory_order_release);
+    dispatch_semaphore_t sem = (__bridge dispatch_semaphore_t)w->sem_ref;
+    if (sem) dispatch_semaphore_signal(sem);
+    rdna4_tl_async_waiter_release(w);
+}
+
 GARNET_INTERNAL BOOL rdna4_event_is_shared(id ev) {
     return ev && [ev conformsToProtocol:@protocol(MTLSharedEvent)];
 }
@@ -89,7 +147,80 @@ GARNET_INTERNAL uint64_t rdna4_event_value(id ev) {
 }
 
 GARNET_INTERNAL void rdna4_event_set_value(id ev, uint64_t val) {
-    if (rdna4_event_is_shared(ev)) [(id<MTLSharedEvent>)ev setSignaledValue:val];
+    if (rdna4_event_is_shared(ev)) {
+        uint32_t h = rdna4_event_ensure_timeline_handle(ev);
+        if (h != 0u) {
+            (void)gm_timeline_signal(&RDNA4R.timelineSync, h, val, NULL);
+        }
+        [(id<MTLSharedEvent>)ev setSignaledValue:val];
+    }
+}
+
+GARNET_INTERNAL gm_timeline_wait_rc_t rdna4_event_await_timeline(id ev, uint64_t target, uint64_t timeoutNs) {
+    if (!rdna4_event_is_shared(ev)) return GM_TL_WAIT_SATISFIED;
+    if ([(id<MTLSharedEvent>)ev signaledValue] >= target) return GM_TL_WAIT_SATISFIED;
+    if (!RDNA4R.timelineSync.capable) return GM_TL_WAIT_FALLBACK;
+
+    uint32_t h = rdna4_event_ensure_timeline_handle(ev);
+    if (h == 0u) return GM_TL_WAIT_FALLBACK;
+
+    /* Forward direct CPU-side MTLSharedEvent.signaledValue updates into the kernel timeline
+     * so IRQ async waiters wake immediately without polling. */
+    static dispatch_queue_t g_evBridgeQ = nil;
+    static MTLSharedEventListener *g_evBridgeListener = nil;
+    static dispatch_once_t evOnce;
+    dispatch_once(&evOnce, ^{
+        g_evBridgeQ = dispatch_queue_create("org.garnet.metal.event-bridge", DISPATCH_QUEUE_CONCURRENT);
+        g_evBridgeListener = [[MTLSharedEventListener alloc] initWithDispatchQueue:g_evBridgeQ];
+    });
+    if (g_evBridgeListener) {
+        [(id<MTLSharedEvent>)ev notifyListener:g_evBridgeListener atValue:target
+                                         block:^(id<MTLSharedEvent> e, uint64_t v) {
+            (void)e;
+            (void)gm_timeline_signal(&RDNA4R.timelineSync, h, v >= target ? v : target, NULL);
+        }];
+    }
+
+    if ([(id<MTLSharedEvent>)ev signaledValue] >= target) {
+        (void)gm_timeline_signal(&RDNA4R.timelineSync, h, target, NULL);
+        return GM_TL_WAIT_SATISFIED;
+    }
+
+    if (RDNA4R.timelineSync.async_capable) {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        rdna4_tl_async_waiter_t *w = sem ? (rdna4_tl_async_waiter_t *)calloc(1u, sizeof(*w)) : NULL;
+        if (w) {
+            w->sem_ref = (void *)CFBridgingRetain(sem);
+            atomic_init(&w->result_kr, 0);
+            atomic_init(&w->refs, 2u); /* 1 for caller, 1 for Mach wake callback */
+            gm_timeline_wait_rc_t arm = gm_timeline_wait_async(&RDNA4R.timelineSync, h, target,
+                                                               rdna4_tl_async_wake_cb, w);
+            if (arm == GM_TL_WAIT_SATISFIED) {
+                rdna4_tl_async_waiter_release(w); /* callback will not fire */
+                rdna4_tl_async_waiter_release(w);
+                return GM_TL_WAIT_SATISFIED;
+            }
+            if (arm == GM_TL_WAIT_ARMED) {
+                dispatch_time_t dt = (timeoutNs == UINT64_MAX)
+                                         ? DISPATCH_TIME_FOREVER
+                                         : dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeoutNs);
+                long timedOut = dispatch_semaphore_wait(sem, dt);
+                int kr = atomic_load_explicit(&w->result_kr, memory_order_acquire);
+                rdna4_tl_async_waiter_release(w);
+                if (timedOut == 0) {
+                    return ((uint32_t)kr == 0xe00002ebu) ? GM_TL_WAIT_POISONED : GM_TL_WAIT_SATISFIED;
+                }
+                return ([(id<MTLSharedEvent>)ev signaledValue] >= target)
+                           ? GM_TL_WAIT_SATISFIED
+                           : GM_TL_WAIT_TIMEOUT;
+            }
+            rdna4_tl_async_waiter_release(w); /* callback was not armed */
+            rdna4_tl_async_waiter_release(w);
+            if (arm == GM_TL_WAIT_POISONED) return GM_TL_WAIT_POISONED;
+        }
+    }
+
+    return gm_timeline_wait_sync(&RDNA4R.timelineSync, h, target, timeoutNs, NULL);
 }
 
 GARNET_INTERNAL BOOL rdna4_event_failed(id ev, uint64_t val) {

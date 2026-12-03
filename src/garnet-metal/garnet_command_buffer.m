@@ -370,7 +370,8 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
 }
 
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
-    [self encodeWaitForEvent:event value:value timeout:5000u];
+    unsigned int defaultMs = RDNA4R.timelineSync.capable ? 60000u : 5000u;
+    [self encodeWaitForEvent:event value:value timeout:defaultMs];
 }
 
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(unsigned int)timeoutMs {
@@ -429,6 +430,21 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
         uint64_t timeoutNs = (wait.count >= 3) ? [wait[2] unsignedLongLongValue] : UINT64_C(5000000000);
         if (!rdna4_event_is_shared(ev)) continue;
 
+        /* ABI 2.0 fast path: kernel timeline syncobj + IRQ async Mach wake (zero polling). */
+        gm_timeline_wait_rc_t trc = rdna4_event_await_timeline(ev, target, timeoutNs);
+        if (trc == GM_TL_WAIT_SATISFIED) continue;
+        if (trc == GM_TL_WAIT_POISONED) {
+            [self rdna4Fail:rdna4_err(71, @"awaited shared event timeline poisoned")];
+            return NO;
+        }
+        if (trc == GM_TL_WAIT_TIMEOUT) {
+            RDNA4LOG_WARN("RDNA4CommandBuffer %p: kernel timeline timed out waiting for shared event >= %llu",
+                          (__bridge void *)self, (unsigned long long)target);
+            [self rdna4Fail:rdna4_err(71, @"timed out waiting for shared event")];
+            return NO;
+        }
+
+        /* Fail-closed fallback when kernel timeline syncobj is unavailable. */
         uint64_t startNs = rdna4_now();
         for (;;) {
             if (rdna4_event_value(ev) >= target) break;

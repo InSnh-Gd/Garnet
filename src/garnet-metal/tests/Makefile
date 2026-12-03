@@ -22,6 +22,7 @@ CORE_TESTS := \
   test-core-sdma-blit \
   test-core-shader-xlate \
   test-core-surface-display \
+  test-core-timeline-sync \
   test-core-vk-device
 
 NOARG_TESTS := \

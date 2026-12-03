@@ -228,6 +228,179 @@ static int gm_darwin_query_bar0_bytes(void *ctx, uint64_t *out_bar0, uint64_t *o
 }
 #endif
 
+#ifdef __APPLE__
+static gm_platform_ops_t gm_default_platform(void);
+
+static io_connect_t          g_grntConn = IO_OBJECT_NULL;
+static IONotificationPortRef g_grntNotifyPort = NULL;
+static dispatch_queue_t      g_grntNotifyQ = nil;
+static pthread_mutex_t       g_grntMu = PTHREAD_MUTEX_INITIALIZER;
+
+typedef struct {
+    void (*cb)(void *refcon, int kr, uint64_t value);
+    void *refcon;
+} gm_grnt_async_box_t;
+
+static void gm_grnt_mach_async_trampoline(void *refcon, IOReturn result, void **args, uint32_t numArgs) {
+    gm_grnt_async_box_t *box = (gm_grnt_async_box_t *)refcon;
+    if (!box) return;
+    uint64_t val = (args && numArgs > 0u) ? (uint64_t)(uintptr_t)args[0] : 0ull;
+    void (*cb)(void *, int, uint64_t) = box->cb;
+    void *userCtx = box->refcon;
+    free(box);
+    if (cb) cb(userCtx, (int)result, val);
+}
+
+static int gm_darwin_grnt_call(void *ctx, uint32_t selector,
+                               const uint64_t *in_scalar, uint32_t in_cnt,
+                               uint64_t *out_scalar, uint32_t *out_cnt,
+                               void *out_struct, size_t *out_struct_sz) {
+    (void)ctx;
+    if (g_grntConn == IO_OBJECT_NULL) return (int)kIOReturnNotOpen;
+    uint32_t sc = (out_scalar && out_cnt) ? *out_cnt : 0u;
+    size_t st = (out_struct && out_struct_sz) ? *out_struct_sz : 0u;
+    kern_return_t kr = IOConnectCallMethod(
+        g_grntConn, selector,
+        in_cnt ? in_scalar : NULL, in_cnt,
+        NULL, 0u,
+        sc ? out_scalar : NULL, sc ? &sc : NULL,
+        st ? out_struct : NULL, st ? &st : NULL);
+    if (out_cnt) *out_cnt = sc;
+    if (out_struct_sz) *out_struct_sz = st;
+    return (int)kr;
+}
+
+static int gm_darwin_tier_call(void *ctx, uint32_t selector,
+                               const uint64_t *sin, uint32_t nsin,
+                               const void *stin, size_t stinsz,
+                               uint64_t *sout, uint32_t *nsout,
+                               void *stout, size_t *stoutsz) {
+    (void)ctx;
+    if (g_grntConn == IO_OBJECT_NULL) return (int)kIOReturnNotOpen;
+    uint32_t sc = (sout && nsout) ? *nsout : 0u;
+    size_t st = (stout && stoutsz) ? *stoutsz : 0u;
+    kern_return_t kr = IOConnectCallMethod(
+        g_grntConn, selector,
+        nsin ? sin : NULL, nsin,
+        stinsz ? stin : NULL, stinsz,
+        sc ? sout : NULL, sc ? &sc : NULL,
+        st ? stout : NULL, st ? &st : NULL);
+    if (nsout) *nsout = sc;
+    if (stoutsz) *stoutsz = st;
+    return (int)kr;
+}
+
+static int gm_darwin_tier_call_async(void *ctx, uint32_t selector,
+                                     const uint64_t *sin, uint32_t nsin,
+                                     uint64_t *sout, uint32_t *nsout,
+                                     void (*cb)(void *refcon, int kr, uint64_t value),
+                                     void *refcon) {
+    (void)ctx;
+    if (g_grntConn == IO_OBJECT_NULL || !g_grntNotifyPort || !cb) {
+        return (int)kIOReturnNotReady;
+    }
+    gm_grnt_async_box_t *box = (gm_grnt_async_box_t *)calloc(1u, sizeof(*box));
+    if (!box) return (int)kIOReturnNoMemory;
+    box->cb = cb;
+    box->refcon = refcon;
+
+    io_async_ref64_t asyncRef = { 0 };
+    asyncRef[kIOAsyncCalloutFuncIndex] = (uint64_t)(uintptr_t)gm_grnt_mach_async_trampoline;
+    asyncRef[kIOAsyncCalloutRefconIndex] = (uint64_t)(uintptr_t)box;
+    uint32_t sc = (sout && nsout) ? *nsout : 0u;
+    kern_return_t kr = IOConnectCallAsyncScalarMethod(
+        g_grntConn, selector,
+        IONotificationPortGetMachPort(g_grntNotifyPort),
+        asyncRef, kIOAsyncCalloutCount,
+        nsin ? sin : NULL, nsin,
+        sc ? sout : NULL, sc ? &sc : NULL);
+    if (nsout) *nsout = sc;
+    if (kr != KERN_SUCCESS || (sc >= 1u && sout && sout[0] != 0ull)) {
+        /* On error or immediate already-signaled completion, no Mach callout will fire. */
+        free(box);
+    }
+    return (int)kr;
+}
+
+static int gm_darwin_tier_map(void *ctx, uint32_t mem_handle, bool read_only,
+                              void **out_addr, size_t *out_size) {
+    (void)ctx;
+    if (g_grntConn == IO_OBJECT_NULL || !out_addr || !out_size) return (int)kIOReturnBadArgument;
+    if (!gm_grnt_map_handle_allowed(mem_handle)) return (int)kIOReturnNotPermitted;
+    mach_vm_address_t addr = 0;
+    mach_vm_size_t sz = 0;
+    IOOptionBits opts = kIOMapAnywhere | (read_only ? kIOMapReadOnly : 0u);
+    kern_return_t kr = IOConnectMapMemory64(g_grntConn, mem_handle, mach_task_self(), &addr, &sz, opts);
+    if (kr != KERN_SUCCESS) return (int)kr;
+    *out_addr = (void *)(uintptr_t)addr;
+    *out_size = (size_t)sz;
+    return 0;
+}
+
+static int gm_darwin_tier_unmap(void *ctx, uint32_t mem_handle, void *addr) {
+    (void)ctx;
+    if (g_grntConn == IO_OBJECT_NULL || !addr) return (int)kIOReturnBadArgument;
+    return (int)IOConnectUnmapMemory64(g_grntConn, mem_handle, mach_task_self(),
+                                       (mach_vm_address_t)(uintptr_t)addr);
+}
+
+static void gm_darwin_init_grnt_tiers(void) {
+    pthread_mutex_lock(&g_grntMu);
+    if (g_grntConn == IO_OBJECT_NULL) {
+        static const char *const kServices[] = { "GarnetDriver", "GarnetAccelerator" };
+        for (size_t i = 0u; i < 2u && g_grntConn == IO_OBJECT_NULL; ++i) {
+            io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching(kServices[i]));
+            if (svc == IO_OBJECT_NULL) continue;
+            io_connect_t conn = IO_OBJECT_NULL;
+            kern_return_t kr = IOServiceOpen(svc, mach_task_self(), GARNETN_UC_TYPE, &conn);
+            IOObjectRelease(svc);
+            if (kr == KERN_SUCCESS && conn != IO_OBJECT_NULL) {
+                g_grntConn = conn;
+            }
+        }
+    }
+    if (g_grntConn != IO_OBJECT_NULL) {
+        gm_platform_ops_t plat = gm_default_platform();
+        plat.grnt_call_fn = gm_darwin_grnt_call;
+        if (gm_gate_probe_grnt(&plat, &RDNA4R.grntProbe)) {
+            if (!g_grntNotifyPort) {
+                g_grntNotifyPort = IONotificationPortCreate(0);
+                if (g_grntNotifyPort) {
+                    g_grntNotifyQ = dispatch_queue_create("org.garnet.metal.grnt-notify", DISPATCH_QUEUE_SERIAL);
+                    IONotificationPortSetDispatchQueue(g_grntNotifyPort, g_grntNotifyQ);
+                }
+            }
+            gm_grnt_tier_ops_t tops = {
+                .ctx = NULL,
+                .call_method = gm_darwin_tier_call,
+                .call_async_method = g_grntNotifyPort ? gm_darwin_tier_call_async : NULL,
+                .map_memory = gm_darwin_tier_map,
+                .unmap_memory = gm_darwin_tier_unmap,
+                .now_ns = gm_posix_now_ns,
+            };
+            (void)gm_seqno_page_attach(&RDNA4R.seqnoPage, &tops, RDNA4R.grntProbe.info_flags);
+            gm_timeline_sync_init(&RDNA4R.timelineSync, &tops, RDNA4R.grntProbe.info_flags);
+            gm_umq_session_init(&RDNA4R.umqSession, &tops, RDNA4R.grntProbe.info_flags);
+            struct rdna4n_info infoSnap;
+            memset(&infoSnap, 0, sizeof(infoSnap));
+            infoSnap.flags = RDNA4R.grntProbe.info_flags;
+            infoSnap.vram_pressure_level = RDNA4R.grntProbe.vram_pressure_level;
+            infoSnap.vram_pressure_util_permille = RDNA4R.grntProbe.vram_pressure_util_permille;
+            infoSnap.vram_free_bytes = RDNA4R.grntProbe.vram_free_bytes;
+            infoSnap.vram_budget_bytes = RDNA4R.grntProbe.vram_budget_bytes;
+            gm_vram_pressure_update(&RDNA4R.vramPressure, &infoSnap);
+        } else {
+            IOServiceClose(g_grntConn);
+            g_grntConn = IO_OBJECT_NULL;
+            gm_vram_pressure_init(&RDNA4R.vramPressure);
+        }
+    } else {
+        gm_vram_pressure_init(&RDNA4R.vramPressure);
+    }
+    pthread_mutex_unlock(&g_grntMu);
+}
+#endif
+
 static gm_platform_ops_t gm_default_platform(void) {
     gm_platform_ops_t ops = gm_platform_posix_default();
     ops.user_cache_dir_fn = gm_darwin_user_cache_dir;
@@ -1004,6 +1177,14 @@ static void gm_open_radv_once(void) {
     RDNA4P.bmr2 = YES;
     gm_memory_pool_init(&RDNA4P.core, &RDNA4R.coreDev,
                         garnet_pool_recycle_cap(RDNA4R.coreDev.bar.vram_bytes));
+#ifdef __APPLE__
+    gm_darwin_init_grnt_tiers();
+    if (RDNA4R.vramPressure.reap_recycled) {
+        gm_memory_pool_reap(&RDNA4P.core,
+                            atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire),
+                            rdna4_now() + GM_POOL_IDLE_RELEASE_NS + 1ull);
+    }
+#endif
     (void)gm_bytes_pool_init(&RDNA4R.bytesPool, &RDNA4R.coreDev, &RDNA4P.core,
                              GM_BYTES_RING_DEFAULT_CHUNK_BYTES,
                              GM_BYTES_RING_DEFAULT_POOL_CAP);

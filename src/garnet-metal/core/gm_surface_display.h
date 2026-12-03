@@ -119,12 +119,15 @@ typedef struct {
     uint64_t        last_write_ns;
     uint32_t        refcnt;
     bool            occupied;
-    /* Tier 2 Read-Only Shared VRAM Shadow consumer state. */
+    /* Tier 2 Read-Only Shared VRAM Shadow consumer state (ABI 2.0 multi-consumer + fence). */
     bool            is_shadow_ro;
     uint32_t        shadow_bo_handle;
     uint64_t        shadow_bo_size;
     uint64_t        shadow_seed;
+    uint64_t        shadow_generation;
     uint64_t        shadow_last_submit_ns;
+    uint64_t        shadow_fence_token;
+    uint64_t        shadow_fence_value;
     bool            shadow_dram_coherent;
 } gm_vram_surf_entry_t;
 
@@ -133,13 +136,16 @@ typedef struct {
     gm_memory_pool_t    *pool;
     gm_mutex_t           surface_mu; /* Rank 3 (always acquired BEFORE pool_mu Rank 5) */
     bool                 enabled;
+    bool                 is_ws;
     uint64_t             next_id;
     gm_vram_surf_entry_t entries[GM_VS_CACHE_CAP];
     uint64_t             flushes_completed;
     uint64_t             capture_exclusions;
-    /* Tier 2 opt-in WindowServer VRAM Shadow consumer state (default OFF). */
+    /* Tier 2 opt-in VRAM Shadow consumer state (default OFF; ABI 2.0 supports multi-consumer). */
     bool                 shadow_consumer_enabled;
+    bool                 shadow_multi_consumer;
     bool                 shadow_force_dram_sync;
+    bool                 shadow_pressure_critical;
     gm_vs_shadow_ops_t   shadow_ops;
     uint64_t             shadow_last_submit_ns;
     uint64_t             shadow_hits;
@@ -164,17 +170,38 @@ bool gm_vs_shadow_consumer_enabled(bool is_ws,
                                    const char *consumer_env,
                                    const char *force_dram_sync_env);
 
-/* Configure Tier 2 WindowServer shadow consumer callbacks & opt-in flags. */
+/* Configure Tier 2 shadow consumer callbacks & opt-in flags (ABI 2.0 multi-consumer aware). */
 void gm_vs_cache_configure_shadow(gm_vram_surf_cache_t *vc,
                                   bool enabled,
                                   bool force_dram_sync,
                                   const gm_vs_shadow_ops_t *ops);
+void gm_vs_cache_configure_shadow_v2(gm_vram_surf_cache_t *vc,
+                                     bool enabled,
+                                     bool multi_consumer_cap,
+                                     bool force_dram_sync,
+                                     const gm_vs_shadow_ops_t *ops);
+void gm_vs_cache_set_vram_pressure(gm_vram_surf_cache_t *vc, uint32_t pressure_level);
 
 /* Record latest WindowServer compositor submit timestamp for Guardrail #4 (50 ms quiescence). */
 void gm_vs_cache_note_submit(gm_vram_surf_cache_t *vc, uint64_t submit_ns);
 
 /* Query SHADOW_SEED(QUERY) and bind/import read-only VRAM shadow BO when active & opt-in enabled.
- * Immediately falls back to DRAM IOSurface path on capture callers or GARNET_WSI_FORCE_DRAM_SYNC=1. */
+ * Immediately falls back to DRAM IOSurface path on capture callers, CRITICAL VRAM pressure, or
+ * GARNET_WSI_FORCE_DRAM_SYNC=1. Non-WS consumers require multi_consumer_cap + page-ownership proof. */
+VkResult gm_vs_cache_try_bind_shadow_ex(gm_vram_surf_cache_t *vc,
+                                        uint32_t iosurface_id,
+                                        uint32_t width, uint32_t height,
+                                        uint32_t mtl_fmt,
+                                        uint64_t consumer_host_va,
+                                        uint64_t consumer_alloc_size,
+                                        const char *caller_sym,
+                                        uint64_t now_ns,
+                                        VkImage *out_img,
+                                        uint64_t *out_vs_id,
+                                        uint64_t *out_seed,
+                                        uint64_t *out_fence_token,
+                                        uint64_t *out_fence_value);
+
 VkResult gm_vs_cache_try_bind_shadow(gm_vram_surf_cache_t *vc,
                                      uint32_t iosurface_id,
                                      uint32_t width, uint32_t height,
