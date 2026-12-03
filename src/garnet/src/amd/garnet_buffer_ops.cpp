@@ -35,7 +35,7 @@ IOReturn ensure_buffer_ib_locked(Session *s) {
         ScopedLock vp(gVramPoolLock);
         PtMem mem{ s };
         const PtSnap snap = mem.snapshot();
-        const uint64_t lf = leaf_flags(RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_EXECUTABLE, false, false, false);
+        const uint64_t lf = leaf_flags(RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_EXECUTABLE, true, false, false);
         ptRc = pt_map(s->rootPa, kBufferIbVa, 1ull, pa_of_mc(a.gpu_va), lf, mem, false);
         if (ptRc != kOk) {
             pt_unmap(s->rootPa, kBufferIbVa, 1ull, mem);
@@ -271,7 +271,7 @@ IOReturn ensure_clear_pt_locked() {
         const uint64_t root = mem.alloc_page();
         if (root == 0ull) return kIOReturnNoMemory;
         const uint64_t ibLf = leaf_flags(RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_EXECUTABLE,
-                                         false, false, false);
+                                         true, false, false);
         const uint32_t ibPages = kClearIbBytes >> kPageShift;
         const uint32_t prc = pt_map(root, kBufferIbVa, ibPages, pa_of_mc(gClearIbVram.gpu_va), ibLf, mem, false);
         if (prc != kOk) {

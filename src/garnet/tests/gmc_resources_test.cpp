@@ -1,5 +1,6 @@
 #include "amdgpu_gmc.h"
 #include "amdgpu_field_defs.h"
+#include "garnet_native_boot_pure.h"
 #include "rebar_pure.h"
 #include <cstdio>
 #include <map>
@@ -153,6 +154,19 @@ int main() {
                gmc_pdb0_compute_geometry(12u, 0x8000000000ull, 0ull,
                                          0x8200000000ull, 256ull << 20, 512u, geom) == kIOReturnUnsupported,
                "wrong block_size / vram_start / gart_size / zero vram are refused");
+    }
+    // S1b intentional fault-leg safety gate: refuse when CRASH_ON_* or CP halt-on-fault is active.
+    {
+        expect(!rdna4native::fault_leg_allowed(0x00000001u, 0x20400400u),
+               "CP_DEBUG with CPG_UTCL1_ERROR_HALT_DISABLE clear refuses S1b fault leg");
+        expect(rdna4native::fault_leg_allowed(0x00000001u, 0x20408400u),
+               "clean L2 fault cntl + CPG_UTCL1_ERROR_HALT_DISABLE set allows S1b fault leg");
+        expect(!rdna4native::fault_leg_allowed(0x40000001u, 0x20408400u) &&
+               !rdna4native::fault_leg_allowed(0x80000001u, 0x20408400u),
+               "CRASH_ON_NO_RETRY_FAULT or CRASH_ON_RETRY_FAULT refuses S1b fault leg");
+        expect(!rdna4native::fault_leg_allowed(0xFFFFFFFFu, 0x20408400u) &&
+               !rdna4native::fault_leg_allowed(0x00000001u, 0xFFFFFFFFu),
+               "MMIO 0xFFFFFFFF read refuses S1b fault leg");
     }
     std::printf("GMC resources: %u failed; production allocation/register code\n", failures);
     return failures ? 1 : 0;
