@@ -11,6 +11,8 @@ LDFLAGS := -lm -ldl -lpthread
 
 CORE_SRCS := $(wildcard $(SRC)/core/gm_*.c) mock_vk_device.c
 CORE_OBJS := $(addprefix $(BUILD)/core_obj/,$(notdir $(CORE_SRCS:.c=.o)))
+PM4_SRCS  := $(SRC)/pm4/gm_pm4_shader_cache.c $(SRC)/pm4/gm_pm4_compute.c $(SRC)/pm4/gm_pm4_ws2d.c
+PM4_HDRS  := $(SRC)/pm4/gm_pm4_gfx12_defs.h $(SRC)/pm4/gm_pm4_shader_cache.h $(SRC)/pm4/gm_pm4_compute.h $(SRC)/pm4/gm_pm4_ws2d.h
 
 CORE_TESTS := \
   test-core-binding-encode \
@@ -117,7 +119,13 @@ CORE_LINK_TESTS := \
 
 ALL_C_BINS := $(addprefix $(BUILD)/,$(CORE_TESTS) $(NOARG_TESTS) $(SRCDIR_TESTS) $(ASSEMBLED_TESTS))
 
-all: core host assembled py
+all: core pm4 host assembled py
+
+pm4: $(BUILD)/test_pm4_fastpath
+	"$(abspath $(BUILD))/test_pm4_fastpath"
+
+$(BUILD)/test_pm4_fastpath: test_pm4_fastpath.c $(PM4_SRCS) $(PM4_HDRS) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) test_pm4_fastpath.c $(PM4_SRCS) $(LDFLAGS) -o $@
 
 core: $(addprefix $(BUILD)/,$(CORE_TESTS))
 	@set -e; for t in $(CORE_TESTS); do "$(abspath $(BUILD))/$$t"; done
@@ -225,4 +233,4 @@ clean:
 	rm -rf $(BUILD)
 
 .DELETE_ON_ERROR:
-.PHONY: all host assembled py video-device clean vulkan rt-sbt rt-air-raygen rt-air-triangle rt-air-multi rt-air-anyhit rt-air-procedural rt-air-callable metal4-pool metal4-tensor
+.PHONY: all core pm4 host assembled py video-device clean vulkan rt-sbt rt-air-raygen rt-air-triangle rt-air-multi rt-air-anyhit rt-air-procedural rt-air-callable metal4-pool metal4-tensor
