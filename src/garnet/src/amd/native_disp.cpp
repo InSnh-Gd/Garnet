@@ -26,6 +26,7 @@
 #include <libkern/c++/OSMetaClass.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#include <sys/proc.h>
 
 #define DLOG(fmt, ...) AMDGPU_LOG("disp", fmt, ##__VA_ARGS__)
 
@@ -127,6 +128,7 @@ struct KernelEnv {
     bool known_pipe(uint64_t p) { return rdna4disp::pipe_table_find(gD.pipes, cap_n(), p) >= 0; }
     bool armed() { return __atomic_load_n(&gD.armed, __ATOMIC_ACQUIRE) != 0u; }
     bool hung() { return amdgpu::n1c_hung(); }
+    int32_t caller_pid() { return proc_selfpid(); }
 
     rdna4disp::CrashGuard &guard() { return gD.guard; }
     rdna4disp::ReloadWin &rw() { return gD.reload; }
