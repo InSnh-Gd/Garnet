@@ -960,7 +960,7 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
                 }
             }
         }
-        const bool hasTransfer = slot->picture.frame.transfers.count != 0;
+        const bool hasTransfer = (slot != NULL) && slot->picture.frame.transfers.count != 0;
         if (result == VK_SUCCESS && (tuResult.decodeCount || hasTransfer)) {
             if (tuResult.decodeCount) state->initializedDpb = true;
             state->av1 = pendingAv1;
@@ -996,7 +996,6 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
             garnet_vt_ring_abort_slot(&state->ring, &state->imports, slot);
         }
     } else if (result == VK_SUCCESS) {
-        garnet_vt_ring_abort_slot(&state->ring, &state->imports, slot);
         pendingAv1 = state->av1;
         tuResult = summary;
     } else if (slot) {
