@@ -1784,7 +1784,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
             }
 
             /* If another thread drained a Managed dirty range and is submitting its upload CB,
-             * wait for it to publish managed_signal_seq before sampling wait_managed_val. */
+             * wait for it to publish the upload timeline value before sampling wait_managed_val. */
             if (!heldManagedSubmitMu &&
                 atomic_load_explicit(&RDNA4R.managedMgr.prep_active, memory_order_acquire) > 0u &&
                 (_core.touched_count > 0u || _core.needs_global_managed_drain || _core.uses_indirect_argbuf_or_rt)) {

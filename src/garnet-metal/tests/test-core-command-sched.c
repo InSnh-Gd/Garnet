@@ -3,8 +3,8 @@
  * core/gm_command_sched.c:
  * 4-deep bounded multi-CB pipelining & serial-queue kill-switch, submit-time
  * superseded dispCopyVk elision, strict FIFO completion, CB-scoped Managed dirty
- * upload filtering vs fail-closed indirect global drain, narrowed GFX12 barrier
- * dstStage (never ALL_COMMANDS_BIT), NoCopy read-only writeback refusal, and
+ * upload filtering vs fail-closed indirect global drain, queue-scoped upload
+ * barriers, NoCopy read-only writeback refusal, and
  * deferred IOSurface publication for both linear and copy-back surfaces.
  */
 #include <assert.h>
@@ -135,9 +135,8 @@ static void test_cb_scoped_managed_filter_and_gfx12_dst_stage(void) {
     assert(uploaded == 1u && sched.managed_cb_scoped_flushes == 1ull);
     assert(b_touched.dirty.count == 0u && b_untouched.dirty.count == 1u);
 
-    /* Narrowed GFX12 barrier dstStage: strictly COMPUTE_SHADER_BIT (never ALL_COMMANDS_BIT). */
-    assert(mv.last_barrier_dst_stage == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-    assert((mv.last_barrier_dst_stage & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) == 0u);
+    /* A later same-queue draw, transfer or dispatch can consume this graphics upload. */
+    assert(mv.last_barrier_dst_stage == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
 
     /* Non-indirect render segment narrows to VERTEX_INPUT|VERTEX_SHADER|FRAGMENT_SHADER. */
     VkPipelineStageFlags rstage = gm_sched_narrow_dst_stage(GM_SEG_WORK_RENDER_DRAW);
@@ -348,10 +347,19 @@ static void test_timeline_syncobj_export_and_enosys_fallback(void) {
 static PFN_vkQueueSubmit g_real_mock_queue_submit = NULL;
 static uint32_t g_last_submit_cmd_count = 0u;
 static VkCommandBuffer g_last_submit_cmds[4];
+static uint32_t g_last_submit_wait_count;
+static VkSemaphore g_last_submit_wait;
+static uint64_t g_last_submit_wait_value;
 
 static VKAPI_ATTR VkResult VKAPI_CALL mock_capture_queue_submit(
     VkQueue q, uint32_t count, const VkSubmitInfo *submits, VkFence fence) {
     if (count > 0u && submits) {
+        g_last_submit_wait_count = submits[0].waitSemaphoreCount;
+        if (g_last_submit_wait_count) {
+            const VkTimelineSemaphoreSubmitInfo *timeline = submits[0].pNext;
+            g_last_submit_wait = submits[0].pWaitSemaphores[0];
+            g_last_submit_wait_value = timeline->pWaitSemaphoreValues[0];
+        }
         g_last_submit_cmd_count = submits[0].commandBufferCount;
         uint32_t n = g_last_submit_cmd_count < 4u ? g_last_submit_cmd_count : 4u;
         for (uint32_t i = 0u; i < n; ++i) g_last_submit_cmds[i] = submits[0].pCommandBuffers[i];
@@ -400,7 +408,9 @@ static void test_linear_init_preamble_and_compute_queue_stage_mask(void) {
         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
         VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     assert((mv.last_barrier_dst_stage & gfx_mask) == 0u);
-    assert((mv.last_barrier_dst_stage & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) != 0u);
+    assert(mv.last_barrier_dst_stage == (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                        VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT));
 
     /* Single vkQueueSubmit submits [managed_init_cmd, linear_init_cmd, vk_cmd] in exact order. */
     uint32_t submits_before = mv.submit_calls;
@@ -410,6 +420,28 @@ static void test_linear_init_preamble_and_compute_queue_stage_mask(void) {
     assert(g_last_submit_cmds[0] == (VkCommandBuffer)(uintptr_t)0x9102u);
     assert(g_last_submit_cmds[1] == (VkCommandBuffer)(uintptr_t)0x9101u);
     assert(g_last_submit_cmds[2] == (VkCommandBuffer)(uintptr_t)0x9100u);
+
+    /* A different Metal scheduler can share the uploading Vulkan queue. */
+    gm_cmd_sched_t other;
+    assert(gm_cmd_sched_init(&other, &dev, &mmgr, &pool, false) == VK_SUCCESS);
+    assert(dev.compute_q != VK_NULL_HANDLE && dev.compute_q != dev.gfx_q);
+    gm_cb_state_t same, cross;
+    gm_cb_state_init(&same, 78ull, (VkCommandBuffer)(uintptr_t)0x9103u);
+    same.uses_compute_queue = true;
+    assert(gm_cb_touch_managed(&same, &b));
+    assert(gm_cmd_sched_submit(&other, &same) == VK_SUCCESS);
+    assert(g_last_submit_wait_count == 0u);
+
+    gm_cb_state_init(&cross, 79ull, (VkCommandBuffer)(uintptr_t)0x9104u);
+    assert(gm_cb_touch_managed(&cross, &b));
+    assert(gm_cmd_sched_submit(&other, &cross) == VK_SUCCESS);
+    assert(g_last_submit_wait_count == 1u);
+    assert(g_last_submit_wait == mmgr.managed_timeline && g_last_submit_wait_value == 1u);
+    assert(gm_cmd_sched_complete_next_fifo(&other) == &same);
+    assert(gm_cmd_sched_complete_next_fifo(&other) == &cross);
+    gm_cb_state_destroy(&same);
+    gm_cb_state_destroy(&cross);
+    gm_cmd_sched_destroy(&other);
     assert(gm_cmd_sched_complete_next_fifo(&sched) == &cb);
 
     gm_cb_state_destroy(&cb);

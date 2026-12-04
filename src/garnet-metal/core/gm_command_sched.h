@@ -117,7 +117,7 @@ typedef struct {
     uint32_t           compute_tl_khandle; /* Kernel timeline syncobj handle (0 if unavailable) */
     _Atomic uint64_t   gfx_signal_seq;
     _Atomic uint64_t   compute_signal_seq;
-    _Atomic uint64_t   managed_signal_seq;
+    _Atomic uint64_t   managed_upload;
 
     /* Strict FIFO completion queue. */
     gm_cb_state_t     *fifo[GM_QPIPE_MAX_DEPTH];
@@ -162,7 +162,7 @@ void     gm_cmd_sched_destroy(gm_cmd_sched_t *s);
 /* Mark earlier queued CBs targeting the same scanout sid as having superseded dispCopyVk. */
 uint32_t gm_cmd_sched_elide_superseded_disp(gm_cmd_sched_t *s, uint32_t sid, uint64_t newer_order);
 
-/* Prepare Managed dirty uploads (CB-scoped or fail-closed global) and emit narrowed GFX12 barrier. */
+/* Prepare Managed dirty uploads and make them visible to later work on the same queue. */
 uint32_t gm_cmd_sched_prepare_managed_uploads(gm_cmd_sched_t *s, gm_cb_state_t *cb,
                                               VkCommandBuffer upload_cmd);
 

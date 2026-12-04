@@ -70,7 +70,7 @@ void gm_managed_mgr_init(gm_managed_mgr_t *mgr,
     gm_mutex_init(&mgr->mu, GM_LOCK_RANK_POOL, "managed_dirty_mu");
     pthread_mutex_init(&mgr->submit_mu, NULL);
     atomic_init(&mgr->any_dirty_count, 0u);
-    atomic_init(&mgr->managed_signal_seq, 0ull);
+    atomic_init(&mgr->managed_upload, 0ull);
     atomic_init(&mgr->managed_completed_seq, 0ull);
     atomic_init(&mgr->prep_active, 0u);
 

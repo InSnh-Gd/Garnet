@@ -1,7 +1,7 @@
 /*
  * gm_command_sched.c - Pure C11 implementation of 4-deep bounded multi-CB pipelining,
  * superseded dispCopyVk elision, strict FIFO completion, timeline semaphores,
- * CB-scoped Managed dirty filtering, narrowed GFX12 dstStage barriers, and cblog.
+ * CB-scoped Managed dirty filtering, upload barriers, and cblog.
  */
 #include "gm_command_sched.h"
 
@@ -174,7 +174,7 @@ VkResult gm_cmd_sched_init(gm_cmd_sched_t *s, gm_vk_device_t *vkd,
     s->next_cb_id = 1ull;
     atomic_init(&s->gfx_signal_seq, 0ull);
     atomic_init(&s->compute_signal_seq, 0ull);
-    atomic_init(&s->managed_signal_seq, 0ull);
+    atomic_init(&s->managed_upload, 0ull);
 
     s->gfx_timeline     = gm_create_timeline_sem(vkd);
     s->compute_timeline = gm_create_timeline_sem(vkd);
@@ -319,12 +319,11 @@ uint32_t gm_cmd_sched_prepare_managed_uploads(gm_cmd_sched_t *s, gm_cb_state_t *
     }
 
     if (total_ranges > 0u) {
-        VkPipelineStageFlags dst_stage = gm_sched_narrow_dst_stage(cb->segment_work_mask);
-        if (cb->uses_compute_queue) {
-            dst_stage &= (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
-            if (dst_stage == 0u)
-                dst_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
-        }
+        /* Later submissions on this queue can read the upload from different stages. */
+        VkPipelineStageFlags dst_stage = cb->uses_compute_queue
+            ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+               VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)
+            : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         s->last_barrier_dst_stage = dst_stage;
         if (upload_cmd != VK_NULL_HANDLE && s->vkd && s->vkd->vk.cmd_pipeline_barrier) {
             VkMemoryBarrier mb = {
@@ -396,13 +395,16 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
 
     const bool use_global_mgd = (s->managed_mgr != NULL && s->managed_mgr->managed_timeline != VK_NULL_HANDLE);
     VkSemaphore mgd_sem = use_global_mgd ? s->managed_mgr->managed_timeline : s->managed_timeline;
-    _Atomic uint64_t *mgd_seq = use_global_mgd ? &s->managed_mgr->managed_signal_seq : &s->managed_signal_seq;
+    _Atomic uint64_t *managed_upload = use_global_mgd ? &s->managed_mgr->managed_upload : &s->managed_upload;
+    const uint64_t prior_upload = atomic_load_explicit(managed_upload, memory_order_acquire);
+    const uint64_t cur_mgd = prior_upload >> 1u;
+    const VkQueue upload_q = (prior_upload & 1u) ? s->vkd->compute_q : s->vkd->gfx_q;
 
     /* Cross-queue / cross-MTLCommandQueue Managed upload coherency: sample prior global
      * Managed upload timeline before signaling this CB's own upload. */
-    if (mgd_sem != VK_NULL_HANDLE &&
-        (cb->touched_count > 0u || cb->needs_global_managed_drain || cb->uses_indirect_argbuf_or_rt)) {
-        uint64_t cur_mgd = atomic_load_explicit(mgd_seq, memory_order_acquire);
+    if (mgd_sem != VK_NULL_HANDLE && q != upload_q &&
+        (cb->managed_init_cmd != VK_NULL_HANDLE || cb->touched_count > 0u ||
+         cb->needs_global_managed_drain || cb->uses_indirect_argbuf_or_rt)) {
         if (cur_mgd > 0ull) {
             uint64_t done_mgd = use_global_mgd
                 ? atomic_load_explicit(&s->managed_mgr->managed_completed_seq, memory_order_acquire)
@@ -448,7 +450,8 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
         wait_sems[nwaits] = mgd_sem;
         wait_vals[nwaits] = cb->wait_managed_val;
         wait_stages[nwaits] = cb->uses_compute_queue
-            ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
+            ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+               VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)
             : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         nwaits++;
     }
@@ -462,8 +465,10 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
         sig_vals[nsigs] = sig_val;
         nsigs++;
     }
+    uint64_t mseq = 0ull;
     if (cb->managed_init_cmd != VK_NULL_HANDLE && mgd_sem != VK_NULL_HANDLE) {
-        uint64_t mseq = atomic_fetch_add_explicit(mgd_seq, 1ull, memory_order_acq_rel) + 1ull;
+        // Managed preparation serializes upload submissions across both Vulkan queues.
+        mseq = cur_mgd + 1ull;
         sig_sems[nsigs] = mgd_sem;
         sig_vals[nsigs] = mseq;
         nsigs++;
@@ -491,8 +496,10 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
     VkResult r = VK_SUCCESS;
     if (s->vkd->vk.queue_submit)
         r = s->vkd->vk.queue_submit(q, 1u, &si, VK_NULL_HANDLE);
-    if (r == VK_ERROR_DEVICE_LOST) {
-        gm_vk_quarantine(s->vkd, r);
+    if (r != VK_SUCCESS) {
+        // A failed upload has already drained its dirty ranges.
+        if (r == VK_ERROR_DEVICE_LOST || cb->managed_init_cmd != VK_NULL_HANDLE)
+            gm_vk_quarantine(s->vkd, r);
         gm_cb_fail(cb, -EIO);
         gm_mutex_lock(&s->sched_mu);
         if (s->reserved_inflight > 0u) s->reserved_inflight--;
@@ -501,14 +508,9 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
         if (s->pool && cb->submit_serial) gm_memory_pool_complete_serial(s->pool, cb->submit_serial);
         return r;
     }
-    if (r != VK_SUCCESS) {
-        gm_cb_fail(cb, -EIO);
-        gm_mutex_lock(&s->sched_mu);
-        if (s->reserved_inflight > 0u) s->reserved_inflight--;
-        gm_mutex_unlock(&s->sched_mu);
-        gm_mutex_unlock(qmu);
-        if (s->pool && cb->submit_serial) gm_memory_pool_complete_serial(s->pool, cb->submit_serial);
-        return r;
+    if (mseq) {
+        atomic_store_explicit(managed_upload, (mseq << 1u) | (uint64_t)cb->uses_compute_queue,
+                              memory_order_release);
     }
 
     gm_mutex_lock(&s->sched_mu);
