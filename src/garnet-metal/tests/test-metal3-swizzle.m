@@ -292,6 +292,24 @@ int main(int argc, char **argv) {
                 finish(blitCB, @"r8_to_a8_upload");
                 sampleTex(dev, q, pso, alphaView, got, @"r8_to_a8_view");
                 checkVec4(got, expectedAlpha, tol, @"r8_to_a8_view");
+
+                MTLRenderPassDescriptor *clearPass = [MTLRenderPassDescriptor renderPassDescriptor];
+                clearPass.colorAttachments[0].texture = atlas;
+                clearPass.colorAttachments[0].loadAction = MTLLoadActionClear;
+                clearPass.colorAttachments[0].storeAction = MTLStoreActionStore;
+                clearPass.colorAttachments[0].clearColor = MTLClearColorMake(0.2, 0.3, 0.4, 0.8);
+                id<MTLCommandBuffer> clearCB = [q commandBuffer];
+                id<MTLRenderCommandEncoder> clear = [clearCB renderCommandEncoderWithDescriptor:clearPass];
+                require(clear != nil, @"A8 clear encoder missing");
+                [clear endEncoding];
+                finish(clearCB, @"a8_clear");
+                sampleTex(dev, q, pso, atlas, got, @"a8_clear_alpha");
+                const float clearedAlpha[4] = {0.0f, 0.0f, 0.0f, 0.8f};
+                checkVec4(got, clearedAlpha, tol, @"a8_clear_alpha");
+                sampleTex(dev, q, pso, redView, got, @"a8_clear_red_view");
+                const float clearedRed[4] = {0.8f, 0.0f, 0.0f, 1.0f};
+                checkVec4(got, clearedRed, tol, @"a8_clear_red_view");
+                puts("METAL3_SWIZZLE_CASE_PASS a8_attachment_clear");
             }
 
             // Render-target parent (identity swizzle) -> render clear -> swizzled sampling view.

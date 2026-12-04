@@ -364,7 +364,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         double rgba[4] = { ca.clearColor.red, ca.clearColor.green, ca.clearColor.blue, ca.clearColor.alpha };
         memset(&_clears[ci], 0, sizeof(_clears[ci]));
         if (!gm_intfmt_clear_value((uint32_t)t->_pf, rgba, &_clears[ci].color)) {
-            _clears[ci].color.float32[0] = (float)rgba[0];
+            _clears[ci].color.float32[0] = (float)rgba[(f->flags & RDNA4F_A8) ? 3 : 0];
             _clears[ci].color.float32[1] = (float)rgba[1];
             _clears[ci].color.float32[2] = (float)rgba[2];
             _clears[ci].color.float32[3] = (float)rgba[3];

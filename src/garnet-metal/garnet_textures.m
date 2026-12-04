@@ -693,7 +693,6 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
         if (err) *err = rdna4_err(40, @"unsupported texture pixel format");
         return NO;
     }
-    const BOOL isA8 = (d.pixelFormat == MTLPixelFormatA8Unorm);
     BOOL isDS = (rdna4_fmt_ds(d.pixelFormat) != NULL);
     BOOL isBC = ((f->flags & RDNA4F_BC) != 0u);
     BOOL isCube = (d.textureType == MTLTextureTypeCube || d.textureType == MTLTextureTypeCubeArray);
@@ -746,7 +745,7 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
             usage |= VK_IMAGE_USAGE_STORAGE_BIT;
         }
     }
-    if (!isBC && !isA8) {
+    if (!isBC) {
         if (mu & MTLTextureUsageRenderTarget) {
             usage |= isDS ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
                           : (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
@@ -766,7 +765,7 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
         if (mu & MTLTextureUsageShaderWrite) {
             memlessReq |= VK_IMAGE_USAGE_STORAGE_BIT;
         }
-        if (!isA8 && ((mu & MTLTextureUsageRenderTarget) || mu == MTLTextureUsageUnknown)) {
+        if ((mu & MTLTextureUsageRenderTarget) || mu == MTLTextureUsageUnknown) {
             memlessReq |= isDS ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
                                : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         }
@@ -2576,7 +2575,8 @@ static void gm_texel_view_retire_cb(void *arg) {
 - (VkImage)vkImage { return _img; }
 - (VkImageView)vkView { return _view; }
 - (VkImageView)rdna4AttachmentViewLevel:(NSUInteger)level slice:(NSUInteger)slice layerCount:(NSUInteger)layerCount {
-    if (_pf == MTLPixelFormatA8Unorm) return VK_NULL_HANDLE;
+    if (_pf == MTLPixelFormatA8Unorm && !(_vkUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+        return VK_NULL_HANDLE;
     const NSUInteger layers = layerCount ?: 1u;
     const RDNA4Fmt *f = rdna4_fmt(_pf);
     VkComponentMapping cm = rdna4_view_map(f, _swz);
