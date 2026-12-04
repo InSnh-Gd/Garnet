@@ -579,8 +579,12 @@ public struct HostEnvironment: Sendable {
         )
     }
 
+    public static func isSupportedMacOSVersion(_ version: String) -> Bool {
+        version == "15" || version.hasPrefix("15.") || version == "26" || version.hasPrefix("26.")
+    }
+
     public static func isMacOS26Version(_ version: String) -> Bool {
-        version == "26" || version.hasPrefix("26.")
+        isSupportedMacOSVersion(version)
     }
 
     public func readSIPStatus() -> SIPStatusInfo {

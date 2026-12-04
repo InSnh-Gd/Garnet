@@ -1258,6 +1258,9 @@ public enum SystemDiskInstaller {
             for lbl in bootoutLabelsForUninstall(skipRecoveryDaemonBootout: options.skipRecoveryDaemonBootout) {
                 _ = env.runner.run("/bin/launchctl", ["bootout", "system/\(lbl)"])
             }
+            if let guiUID = activeConsoleUIDForUninstall(env: env) {
+                _ = env.runner.run("/bin/launchctl", ["bootout", "gui/\(guiUID)/\(GarnetPaths.cacheJanitorAgentLabel)"])
+            }
         }
 
         let backupsRoot = env.url(forSystemPath: GarnetPaths.backupsDir)
@@ -1357,6 +1360,7 @@ public enum SystemDiskInstaller {
         let clearedIconCaches = clearIconCachesBestEffort(env: env)
         let vulkanCleanupActions = VulkanRoutingManager.performUninstallCleanup(env: env, dryRun: false)
         let openglCleanupActions = OpenGLRoutingManager.performUninstallCleanup(env: env, dryRun: false)
+        removeUserCacheJanitorLaunchAgents(env: env)
         let vulkanRootURL = env.url(forSystemPath: GarnetPaths.vulkanRootDir)
         if let remaining = try? fm.contentsOfDirectory(atPath: vulkanRootURL.path), remaining.isEmpty {
             try? fm.removeItem(at: vulkanRootURL)
@@ -1760,6 +1764,62 @@ public enum SystemDiskInstaller {
         }
         try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
         try fm.copyItem(at: src, to: dst)
+    }
+
+    private static func activeConsoleUIDForUninstall(env: HostEnvironment) -> UInt32? {
+        if env.effectiveUID != 0 {
+            return env.effectiveUID
+        }
+        var st = stat()
+        if stat("/dev/console", &st) == 0 && st.st_uid != 0 {
+            return st.st_uid
+        }
+        if let raw = ProcessInfo.processInfo.environment["SUDO_UID"], let uid = UInt32(raw), uid != 0 {
+            return uid
+        }
+        return nil
+    }
+
+    private static func removeUserCacheJanitorLaunchAgents(env: HostEnvironment) {
+        let fm = FileManager.default
+        let isSandbox = env.sysRoot.path != "/"
+        var candidateHomes: [URL] = []
+        let usersDir = env.url(forSystemPath: "/Users")
+        if let names = try? fm.contentsOfDirectory(atPath: usersDir.path) {
+            for name in names.sorted() {
+                candidateHomes.append(usersDir.appendingPathComponent(name))
+            }
+        }
+        if !isSandbox,
+           let guiUID = activeConsoleUIDForUninstall(env: env),
+           let pw = getpwuid(guiUID),
+           let dirPtr = pw.pointee.pw_dir {
+            let homePath = String(cString: dirPtr)
+            if !homePath.isEmpty {
+                let homeURL = URL(fileURLWithPath: homePath)
+                if !candidateHomes.contains(where: { $0.path == homeURL.path }) {
+                    candidateHomes.append(homeURL)
+                }
+            }
+        }
+        for homeURL in candidateHomes {
+            let libURL = homeURL.appendingPathComponent("Library")
+            let agentsURL = libURL.appendingPathComponent("LaunchAgents")
+            let plistURL = agentsURL.appendingPathComponent("\(GarnetPaths.cacheJanitorAgentLabel).plist")
+            var safe = true
+            for comp in [homeURL, libURL, agentsURL, plistURL] {
+                var st = stat()
+                if lstat(comp.path, &st) != 0 || (st.st_mode & S_IFMT) == S_IFLNK {
+                    safe = false
+                    break
+                }
+            }
+            guard safe else { continue }
+            var pst = stat()
+            if lstat(plistURL.path, &pst) == 0 && (pst.st_mode & S_IFMT) == S_IFREG {
+                _ = unlink(plistURL.path)
+            }
+        }
     }
 
     private static func writeDataReplacingItem(_ data: Data, to dst: URL) throws {

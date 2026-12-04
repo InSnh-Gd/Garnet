@@ -99,6 +99,9 @@ struct InstallView: View {
                         Text(OpenCoreInstallMode.bootkc.displayName).tag(OpenCoreInstallMode.bootkc)
                     }
                     .pickerStyle(.segmented)
+                    .onChange(of: model.selectedInstallMode) {
+                        model.refreshPreflight()
+                    }
 
                     Text(
                         model.selectedInstallMode == .bootkc

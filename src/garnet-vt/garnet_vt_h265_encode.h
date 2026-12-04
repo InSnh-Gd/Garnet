@@ -24,6 +24,8 @@ struct garnet_vt_h265_encode_pic {
     uint8_t setupSlot;
     int8_t l0Slot;
     int8_t l1Slot;
+    bool hasKeepPosRef;
+    uint8_t keepPosRefSlot;
     StdVideoH265PictureType pictureType;
     bool isReference;
     uint8_t temporalId;

@@ -1,5 +1,9 @@
+#ifndef __APPLE__
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#else
+#define _DARWIN_C_SOURCE
+#endif
 #include "garnet_cl_compiler.h"
 #include "garnet_cl_probe_pure.h"
 

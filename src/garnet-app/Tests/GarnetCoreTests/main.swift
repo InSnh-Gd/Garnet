@@ -1146,9 +1146,11 @@ struct GarnetCoreTestsRunner {
         """
         check("SystemEnv decodes hex OSData model", env.readPCIGPUs().first?.model == "AMD Radeon RX 9060 XT")
 
-        // Blocked: macOS 15.x, arm64, VM
+        // macOS 14.x blocked; macOS 15.x accepted alongside 26.x
+        mock.productVersion = "14.7.1"
+        check("Preflight blocks macOS 14", PreflightChecker.run(env: env, payloadURL: fix.payloadDir).overallStatus == .blocked)
         mock.productVersion = "15.7.1"
-        check("Preflight blocks macOS 15", PreflightChecker.run(env: env, payloadURL: fix.payloadDir).overallStatus == .blocked)
+        check("Preflight accepts macOS 15", PreflightChecker.run(env: env, payloadURL: fix.payloadDir).checks.first(where: { $0.name == "macOS Version" })?.passed == true)
         mock.productVersion = "26.8.0"
 
         mock.arch = "arm64"

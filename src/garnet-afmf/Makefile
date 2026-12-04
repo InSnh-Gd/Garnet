@@ -18,7 +18,8 @@ else
 OPT_CFLAGS := -march=x86-64-v3 -flto=thin
 OPT_LDFLAGS := -flto=thin -Wl,-cache_path_lto,$(BUILD)/.lto-cache
 endif
-CFLAGS_COMMON += $(OPT_CFLAGS)
+CFLAGS_COMMON += -arch x86_64 -mmacosx-version-min=14.0 $(OPT_CFLAGS)
+LDFLAGS += -arch x86_64 -mmacosx-version-min=14.0
 SHARED_FLAGS := -dynamiclib $(OPT_LDFLAGS) -install_name @rpath/libgarnet_afmf_layer.dylib
 STAGE_LIB_PATH ?= /Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnet_afmf_layer.dylib
 LDLIBS := -lpthread

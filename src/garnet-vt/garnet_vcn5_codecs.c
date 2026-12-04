@@ -19,6 +19,13 @@
 #include <limits.h>
 #include <string.h>
 
+_Static_assert(GARNET_VCN5_RC_CQP == RENCODE_RATE_CONTROL_METHOD_NONE,
+               "GARNET_VCN5_RC_CQP must match RENCODE_RATE_CONTROL_METHOD_NONE");
+_Static_assert(GARNET_VCN5_RC_VBR == RENCODE_RATE_CONTROL_METHOD_VBR,
+               "GARNET_VCN5_RC_VBR must match RENCODE_RATE_CONTROL_METHOD_VBR");
+_Static_assert(GARNET_VCN5_RC_CBR == RENCODE_RATE_CONTROL_METHOD_CBR,
+               "GARNET_VCN5_RC_CBR must match RENCODE_RATE_CONTROL_METHOD_CBR");
+
 /* ---- Scan Order & Helper Tables (MIT Mesa vl_zscan_normal*) ---- */
 
 static const uint8_t kZscanNormal16[16] = {
@@ -1374,8 +1381,13 @@ size_t garnet_vcn5_serialize_hevc_vps_sps_pps(const struct garnet_vt_h265_encode
     rw_put_se(&pps, 0);                               /* init_qp_minus26 */
     rw_put_bits(&pps, 0u, 1u);                        /* constrained_intra_pred_flag */
     rw_put_bits(&pps, 0u, 1u);                        /* transform_skip_enabled_flag */
-    rw_put_bits(&pps, 1u, 1u);                        /* cu_qp_delta_enabled_flag */
-    rw_put_ue(&pps, 0u);                              /* diff_cu_qp_delta_depth */
+    const uint32_t cu_qp_delta_en = enc ? (enc->pps.flags.cu_qp_delta_enabled_flag ? 1u : 0u) : 1u;
+    const uint32_t diff_cu_qp_delta_depth = enc ? (uint32_t)enc->pps.diff_cu_qp_delta_depth : 0u;
+    const uint32_t lf_across = enc ? (enc->pps.flags.pps_loop_filter_across_slices_enabled_flag ? 1u : 0u) : 1u;
+    rw_put_bits(&pps, cu_qp_delta_en, 1u);            /* cu_qp_delta_enabled_flag */
+    if (cu_qp_delta_en) {
+        rw_put_ue(&pps, diff_cu_qp_delta_depth);      /* diff_cu_qp_delta_depth */
+    }
     rw_put_se(&pps, 0);                               /* pps_cb_qp_offset */
     rw_put_se(&pps, 0);                               /* pps_cr_qp_offset */
     rw_put_bits(&pps, 0u, 1u);                        /* pps_slice_chroma_qp_offsets_present_flag */
@@ -1384,7 +1396,7 @@ size_t garnet_vcn5_serialize_hevc_vps_sps_pps(const struct garnet_vt_h265_encode
     rw_put_bits(&pps, 0u, 1u);                        /* transquant_bypass_enabled_flag */
     rw_put_bits(&pps, 0u, 1u);                        /* tiles_enabled_flag */
     rw_put_bits(&pps, 0u, 1u);                        /* entropy_coding_sync_enabled_flag */
-    rw_put_bits(&pps, 1u, 1u);                        /* pps_loop_filter_across_slices_enabled_flag */
+    rw_put_bits(&pps, lf_across, 1u);                 /* pps_loop_filter_across_slices_enabled_flag */
     rw_put_bits(&pps, 0u, 1u);                        /* deblocking_filter_control_present_flag */
     rw_put_bits(&pps, 0u, 1u);                        /* pps_scaling_list_data_present_flag */
     rw_put_bits(&pps, 0u, 1u);                        /* lists_modification_present_flag */
@@ -1611,13 +1623,18 @@ static bool emit_slice_header_hevc(uint32_t *ib, uint32_t *p, uint32_t max_w,
 
     inst[inst_idx++] = RENCODE_HEVC_HEADER_INST_SLICE_QP_DELTA;
 
-    /* pps_loop_filter_across_slices_enabled_flag = 1, deblocking enabled -> emit 1 bit */
-    bsw_put_bits(&bw, 1u, 1u);         /* slice_loop_filter_across_slices_enabled_flag */
-    bsw_flush_template_word(&bw);
-    inst[inst_idx] = RENCODE_HEADER_INSTRUCTION_COPY;
-    nbits[inst_idx] = bw.bits_output - bits_copied;
-    bits_copied = bw.bits_output;
-    ++inst_idx;
+    const bool lf_across = desc->h265_enc
+                               ? (desc->h265_enc->pps.flags.pps_loop_filter_across_slices_enabled_flag != 0)
+                               : true;
+    if (lf_across) {
+        /* pps_loop_filter_across_slices_enabled_flag = 1, deblocking enabled -> emit 1 bit */
+        bsw_put_bits(&bw, 1u, 1u);         /* slice_loop_filter_across_slices_enabled_flag */
+        bsw_flush_template_word(&bw);
+        inst[inst_idx] = RENCODE_HEADER_INSTRUCTION_COPY;
+        nbits[inst_idx] = bw.bits_output - bits_copied;
+        bits_copied = bw.bits_output;
+        ++inst_idx;
+    }
 
     inst[inst_idx++] = RENCODE_HEADER_INSTRUCTION_END;
     if (bw.overflow || inst_idx > 16u) return false;
@@ -1632,12 +1649,13 @@ static bool emit_slice_header_hevc(uint32_t *ib, uint32_t *p, uint32_t max_w,
     return true;
 }
 
-uint32_t garnet_vcn5_build_encode_init_rc_ib(uint32_t *ib_words, uint32_t max_words,
-                                             enum garnet_vcn5_codec codec,
-                                             uint32_t coded_w, uint32_t coded_h,
-                                             uint32_t pad_w, uint32_t pad_h,
-                                             uint64_t session_ctx_va, uint32_t task_id,
-                                             const struct garnet_vcn5_encode_rc_params *rc_in) {
+static uint32_t build_encode_rc_ib_impl(uint32_t *ib_words, uint32_t max_words,
+                                        enum garnet_vcn5_codec codec,
+                                        uint32_t coded_w, uint32_t coded_h,
+                                        uint32_t pad_w, uint32_t pad_h,
+                                        uint64_t session_ctx_va, uint32_t task_id,
+                                        const struct garnet_vcn5_encode_rc_params *rc_in,
+                                        bool include_session_init) {
     if (!ib_words || max_words < 80u || (session_ctx_va & 255ull)) return 0u;
     if (codec != GARNET_VCN5_CODEC_H264 && codec != GARNET_VCN5_CODEC_HEVC) return 0u;
     if (!coded_w || !coded_h || pad_w >= coded_w || pad_h >= coded_h) return 0u;
@@ -1664,7 +1682,7 @@ uint32_t garnet_vcn5_build_encode_init_rc_ib(uint32_t *ib_words, uint32_t max_wo
     ib_words[p++] = (uint32_t)session_ctx_va;
     ib_words[p++] = 0u;
 
-    /* 0x02 Task Info (feedback = 0 for init) */
+    /* 0x02 Task Info (feedback = 0 for init/reinit) */
     uint32_t task_idx = p;
     ib_words[p++] = 20u;
     ib_words[p++] = GARNET_VCN5_ENC_OP_TASK_INFO;
@@ -1672,9 +1690,11 @@ uint32_t garnet_vcn5_build_encode_init_rc_ib(uint32_t *ib_words, uint32_t max_wo
     ib_words[p++] = task_id;
     ib_words[p++] = 0u;
 
-    /* 0x01000001 OP_INITIALIZE */
-    ib_words[p++] = 8u;
-    ib_words[p++] = GARNET_VCN5_ENC_OP_INITIALIZE;
+    if (include_session_init) {
+        /* 0x01000001 OP_INITIALIZE */
+        ib_words[p++] = 8u;
+        ib_words[p++] = GARNET_VCN5_ENC_OP_INITIALIZE;
+    }
 
     /* 0x03 Session Init (48 bytes) */
     ib_words[p++] = 48u;
@@ -1690,15 +1710,17 @@ uint32_t garnet_vcn5_build_encode_init_rc_ib(uint32_t *ib_words, uint32_t max_wo
     ib_words[p++] = 0u;
     ib_words[p++] = 0u;
 
-    /* 0x09 Quality Params (28 bytes zeros) */
-    ib_words[p++] = 28u;
-    ib_words[p++] = GARNET_VCN5_ENC_OP_QUALITY;
-    for (uint32_t i = 0; i < 5u; ++i) ib_words[p++] = 0u;
+    if (include_session_init) {
+        /* 0x09 Quality Params (28 bytes zeros) */
+        ib_words[p++] = 28u;
+        ib_words[p++] = GARNET_VCN5_ENC_OP_QUALITY;
+        for (uint32_t i = 0; i < 5u; ++i) ib_words[p++] = 0u;
 
-    /* 0x18 Latency (12 bytes) */
-    ib_words[p++] = 12u;
-    ib_words[p++] = GARNET_VCN5_ENC_OP_LATENCY;
-    ib_words[p++] = 0u;
+        /* 0x18 Latency (12 bytes) */
+        ib_words[p++] = 12u;
+        ib_words[p++] = GARNET_VCN5_ENC_OP_LATENCY;
+        ib_words[p++] = 0u;
+    }
 
     /* 0x06 RC Session Init (16 bytes) */
     ib_words[p++] = 16u;
@@ -1734,18 +1756,41 @@ uint32_t garnet_vcn5_build_encode_init_rc_ib(uint32_t *ib_words, uint32_t max_wo
     /* 0x08 RC Per Pic (72 bytes) */
     if (!emit_rc_per_pic(ib_words, &p, max_words, &rc, rc.qp_i)) return 0u;
 
-    /* 0x01000004 INIT_RC + 0x01000005 INIT_RC_VBV + 0x01000006 PRESET_SPEED */
-    if (p + 6u > max_words) return 0u;
+    /* 0x01000004 INIT_RC + 0x01000005 INIT_RC_VBV (+ 0x01000006 PRESET_SPEED on session open) */
+    const uint32_t tail_words = include_session_init ? 6u : 4u;
+    if (p + tail_words > max_words) return 0u;
     ib_words[p++] = 8u;
     ib_words[p++] = GARNET_VCN5_ENC_OP_INIT_RC;
     ib_words[p++] = 8u;
     ib_words[p++] = GARNET_VCN5_ENC_OP_INIT_RC_VBV;
-    ib_words[p++] = 8u;
-    ib_words[p++] = GARNET_VCN5_ENC_OP_PRESET_SPEED;
+    if (include_session_init) {
+        ib_words[p++] = 8u;
+        ib_words[p++] = GARNET_VCN5_ENC_OP_PRESET_SPEED;
+    }
 
     ib_words[3] = p * 4u;
     ib_words[task_idx + 2u] = (p - task_idx) * 4u;
     return p;
+}
+
+uint32_t garnet_vcn5_build_encode_init_rc_ib(uint32_t *ib_words, uint32_t max_words,
+                                             enum garnet_vcn5_codec codec,
+                                             uint32_t coded_w, uint32_t coded_h,
+                                             uint32_t pad_w, uint32_t pad_h,
+                                             uint64_t session_ctx_va, uint32_t task_id,
+                                             const struct garnet_vcn5_encode_rc_params *rc_in) {
+    return build_encode_rc_ib_impl(ib_words, max_words, codec, coded_w, coded_h, pad_w, pad_h,
+                                   session_ctx_va, task_id, rc_in, true);
+}
+
+uint32_t garnet_vcn5_build_encode_reinit_rc_ib(uint32_t *ib_words, uint32_t max_words,
+                                               enum garnet_vcn5_codec codec,
+                                               uint32_t coded_w, uint32_t coded_h,
+                                               uint32_t pad_w, uint32_t pad_h,
+                                               uint64_t session_ctx_va, uint32_t task_id,
+                                               const struct garnet_vcn5_encode_rc_params *rc_in) {
+    return build_encode_rc_ib_impl(ib_words, max_words, codec, coded_w, coded_h, pad_w, pad_h,
+                                   session_ctx_va, task_id, rc_in, false);
 }
 
 uint32_t garnet_vcn5_build_encode_frame_ib(uint32_t *ib_words, uint32_t max_words,
@@ -1885,10 +1930,14 @@ uint32_t garnet_vcn5_build_encode_frame_ib(uint32_t *ib_words, uint32_t max_word
         ib_words[p++] = 0u;           /* reserved (VCN5) */
         ib_words[p++] = cu_qp_delta;
 
+        const bool lf_across = desc->h265_enc
+                                   ? (desc->h265_enc->pps.flags.pps_loop_filter_across_slices_enabled_flag != 0)
+                                   : true;
+
         /* 0x00100003 Deblocking Filter HEVC (36 bytes) */
         ib_words[p++] = 36u;
         ib_words[p++] = GARNET_VCN5_ENC_OP_HEVC_DEBLOCK;
-        ib_words[p++] = 1u;           /* loop_filter_across_slices_enabled */
+        ib_words[p++] = lf_across ? 1u : 0u; /* loop_filter_across_slices_enabled */
         ib_words[p++] = 0u;           /* deblocking_filter_disabled */
         ib_words[p++] = 0u;           /* beta_offset_div2 */
         ib_words[p++] = 0u;           /* tc_offset_div2 */

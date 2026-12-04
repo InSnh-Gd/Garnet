@@ -45,6 +45,7 @@ struct decoder {
     struct garnet_vcn5_session *nativeVcn;
     enum garnet_vcn5_fallback_reason nativeFallback;
     bool nativeActive;
+    bool nativeDecodedAny;
     uint8_t *nativeSample;
     size_t nativeSampleCap;
     struct garnet_vt_session video;
@@ -976,6 +977,19 @@ static void latch_native_decoder_fallback_locked(struct decoder *state,
     }
     state->nativeActive = false;
     if (state->nativeFallback == GARNET_VCN5_FALLBACK_NONE) state->nativeFallback = reason;
+    if (state->nativeDecodedAny) {
+        /* Prior frames populated native VCN DPB, not Vulkan DPB slots; clear valid flags to await next keyframe. */
+        if (state->codec == kCMVideoCodecType_H264) {
+            memset(&state->references, 0, sizeof(state->references));
+        } else if (state->codec == kCMVideoCodecType_HEVC) {
+            memset(&state->hevc, 0, sizeof(state->hevc));
+        } else if (state->codec == kCMVideoCodecType_AV1) {
+            memset(&state->av1, 0, sizeof(state->av1));
+            memset(state->av1.map, UINT8_MAX, sizeof(state->av1.map));
+            memset(state->av1.mirrorMap, UINT8_MAX, sizeof(state->av1.mirrorMap));
+        }
+        state->nativeDecodedAny = false;
+    }
 }
 
 static bool try_native_decode_frame_locked(struct decoder *state, CMSampleBufferRef sample,
@@ -1065,7 +1079,10 @@ static bool try_native_decode_frame_locked(struct decoder *state, CMSampleBuffer
                                              GARNET_VCN5_DEFAULT_TIMEOUT_NS, &done, NULL);
     }
     if (lockedBase && ioSurf) garnet_vt_unlock_iosurface(ioSurf, false);
-    if (st == GARNET_VCN5_OK && done) return true;
+    if (st == GARNET_VCN5_OK && done) {
+        state->nativeDecodedAny = true;
+        return true;
+    }
 
     const enum garnet_vcn5_fallback_reason fb =
         (st == GARNET_VCN5_ERR_TIMEOUT) ? GARNET_VCN5_FALLBACK_TIMEOUT : GARNET_VCN5_FALLBACK_SUBMIT_ERROR;

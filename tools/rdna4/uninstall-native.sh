@@ -431,6 +431,26 @@ restore_managed_bottle_opengl32() {
     done
 }
 
+remove_user_cache_janitor_plists() {
+    local user_home lib_dir agents_dir plist
+    for user_home in "$R"/Users/*; do
+        [ -d "$user_home" ] && [ ! -L "$user_home" ] || continue
+        lib_dir="$user_home/Library"
+        agents_dir="$lib_dir/LaunchAgents"
+        plist="$agents_dir/org.garnet.cache-janitor.plist"
+        [ -d "$lib_dir" ] && [ ! -L "$lib_dir" ] || continue
+        [ -d "$agents_dir" ] && [ ! -L "$agents_dir" ] || continue
+        if [ -L "$plist" ]; then
+            note "skipped symbolic link user LaunchAgent: $plist"
+            continue
+        fi
+        if [ -f "$plist" ]; then
+            rm -f "$plist"
+            note "removed user LaunchAgent: $plist"
+        fi
+    done
+}
+
 if [ "$legacy_only" -eq 0 ]; then
     for d in com.garnet.native-translate; do
         launch_job_loaded "$d" && launchctl bootout "system/$d" >/dev/null 2>&1 || :
@@ -447,9 +467,19 @@ if [ "$legacy_only" -eq 0 ]; then
     if [ -n "$gui_uid" ] && [ "$gui_uid" != 0 ]; then
         launchctl bootout "gui/$gui_uid/com.garnet.vulkan-env" >/dev/null 2>&1 || :
         launchctl bootout "gui/$gui_uid/com.garnet.opengl-env" >/dev/null 2>&1 || :
+        launchctl bootout "gui/$gui_uid/org.garnet.cache-janitor" >/dev/null 2>&1 || :
         for vvar in VK_DRIVER_FILES VK_ICD_FILENAMES LIBVULKAN_PATH GARNET_WSI_PRESENT_MODE GARNET_GL_ZINK; do
             launchctl asuser "$gui_uid" /bin/launchctl unsetenv "$vvar" >/dev/null 2>&1 || :
         done
+        gui_jto=$(launchctl asuser "$gui_uid" /bin/launchctl getenv JAVA_TOOL_OPTIONS 2>/dev/null || :)
+        if [ -n "$gui_jto" ]; then
+            cleaned_gui_jto=$(strip_garnet_java_tool_options "$gui_jto")
+            if [ -z "$cleaned_gui_jto" ]; then
+                launchctl asuser "$gui_uid" /bin/launchctl unsetenv JAVA_TOOL_OPTIONS >/dev/null 2>&1 || :
+            elif [ "$cleaned_gui_jto" != "$gui_jto" ]; then
+                launchctl asuser "$gui_uid" /bin/launchctl setenv JAVA_TOOL_OPTIONS "$cleaned_gui_jto" >/dev/null 2>&1 || :
+            fi
+        fi
     fi
     for vvar in VK_DRIVER_FILES VK_ICD_FILENAMES LIBVULKAN_PATH GARNET_WSI_PRESENT_MODE GARNET_GL_ZINK; do
         launchctl unsetenv "$vvar" >/dev/null 2>&1 || :
@@ -499,6 +529,7 @@ sync
 committed=1
 trap - EXIT
 [ "$legacy_only" -eq 1 ] || restore_managed_bottle_opengl32
+[ "$legacy_only" -eq 1 ] || remove_user_cache_janitor_plists
 [ "$legacy_only" -eq 1 ] || rmdir "$R/Library/Vulkan" >/dev/null 2>&1 || :
 rm -rf "$stage"
 if [ "${#oc_extra_kexts[@]}" -gt 0 ]; then

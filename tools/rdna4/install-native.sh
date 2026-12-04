@@ -42,8 +42,8 @@ work=$(cd "$(dirname "$0")" && pwd)
 product_ver=$(sw_vers -productVersion)
 build_ver=$(sw_vers -buildVersion)
 case "$product_ver" in
-    26|26.*) [ -n "$build_ver" ] || fail "Expected macOS 26.x with build version (got ${product_ver:-unknown} / ${build_ver:-unknown})" ;;
-    *) fail "Unsupported macOS version: ${product_ver:-unknown} (macOS 26.x required)" ;;
+    15|15.*|26|26.*) [ -n "$build_ver" ] || fail "Expected macOS 15.x or 26.x with build version (got ${product_ver:-unknown} / ${build_ver:-unknown})" ;;
+    *) fail "Unsupported macOS version: ${product_ver:-unknown} (macOS 15.x or 26.x required)" ;;
 esac
 cpu_features=$(sysctl -n machdep.cpu.features 2>/dev/null || :)
 vmm=0
@@ -264,7 +264,16 @@ if [ "$install_mode" = bootkc ]; then
     fi
 fi
 
-# Detect AMFIAnchor + GarnetAnchorInjector in both auxkc and bootkc modes so amfi=0x80 is omitted when AMFIAnchor is active.
+# Only omit amfi=0x80 (bootkc_use_anchor=1) when the payload itself is CA-signed
+# (TRUST_ANCHOR_ENABLED=1 / USERSPACE_SIGNING=amfianchor-ca-rcodesign) and carries
+# GarnetAnchorInjector.kext, so installing an ad-hoc payload onto an ESP with old
+# anchor kexts never drops amfi=0x80.
+payload_trust_anchor=$(awk -F= '$1=="TRUST_ANCHOR_ENABLED"{print $2; exit}' "$work/MANIFEST.txt" 2>/dev/null || :)
+payload_userspace_signing=$(awk -F= '$1=="USERSPACE_SIGNING"{print $2; exit}' "$work/MANIFEST.txt" 2>/dev/null || :)
+payload_signed_with_anchor=0
+if [ "$payload_trust_anchor" = 1 ] && { [ -z "$payload_userspace_signing" ] || [ "$payload_userspace_signing" = amfianchor-ca-rcodesign ]; }; then
+    payload_signed_with_anchor=1
+fi
 has_lilu_efi=0
 [ -d "$oc/Kexts/Lilu.kext" ] && [ ! -L "$oc/Kexts/Lilu.kext" ] && has_lilu_efi=1
 has_amfi=0
@@ -274,14 +283,12 @@ if [ -d "$work/optional/AMFIAnchor.kext" ] && [ ! -L "$work/optional/AMFIAnchor.
 elif [ -d "$oc/Kexts/AMFIAnchor.kext" ] && [ ! -L "$oc/Kexts/AMFIAnchor.kext" ]; then
     has_amfi=1
 fi
-has_inj=0
+has_inj_payload=0
 if [ -d "$work/optional/GarnetAnchorInjector.kext" ] && [ ! -L "$work/optional/GarnetAnchorInjector.kext" ]; then
-    has_inj=1
+    has_inj_payload=1
     bootkc_stage_inj_src="$work/optional/GarnetAnchorInjector.kext"
-elif [ -d "$oc/Kexts/GarnetAnchorInjector.kext" ] && [ ! -L "$oc/Kexts/GarnetAnchorInjector.kext" ]; then
-    has_inj=1
 fi
-if [ "$has_lilu_efi" -eq 1 ] && [ "$has_amfi" -eq 1 ] && [ "$has_inj" -eq 1 ]; then
+if [ "$payload_signed_with_anchor" -eq 1 ] && [ "$has_lilu_efi" -eq 1 ] && [ "$has_amfi" -eq 1 ] && [ "$has_inj_payload" -eq 1 ]; then
     bootkc_use_anchor=1
 fi
 

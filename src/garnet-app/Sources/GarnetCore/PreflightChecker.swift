@@ -40,7 +40,7 @@ public struct PreflightReport: Codable, Equatable, Sendable {
 
 public enum PreflightChecker {
     public static let macOSUpdateWarning =
-        "Before installing any macOS Software Update (including minor/point updates), disable Garnet (garnet=0) or uninstall it first. System updates rebuild the Kernel Collection and can invalidate GarnetAccel's 14-class layout fingerprint and IOPCIFamily UUID until a matching variant is verified."
+        "Before installing any macOS Software Update (including minor/point updates), disable Garnet (garnet=0) or uninstall it first. System updates rebuild the Kernel Collection and can invalidate GarnetAccel's 15-class layout fingerprint and IOPCIFamily UUID until a matching variant is verified."
 
     public static func run(env: HostEnvironment, payloadURL: URL, installMode: OpenCoreInstallMode = .auxkc) -> PreflightReport {
         let manifestKV = (try? PayloadVerifier.parseKVFile(at: payloadURL.appendingPathComponent("MANIFEST.txt"))) ?? [:]
@@ -55,13 +55,13 @@ public enum PreflightChecker {
 
         let ver = env.readProductVersion()
         let build = env.readBuildVersion()
-        let osOk = HostEnvironment.isMacOS26Version(ver)
+        let osOk = HostEnvironment.isSupportedMacOSVersion(ver)
         if !osOk { hardFailed = true }
         checks.append(PreflightCheckItem(
             name: "macOS Version",
             passed: osOk,
             level: osOk ? "PASS" : "ERROR",
-            detail: osOk ? "macOS \(ver) (\(build))" : "Requires macOS 26.x, found '\(ver)' (\(build))"
+            detail: osOk ? "macOS \(ver) (\(build))" : "Requires macOS 15.x or 26.x, found '\(ver)' (\(build))"
         ))
 
         let arch = env.readArch()

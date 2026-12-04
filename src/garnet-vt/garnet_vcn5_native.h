@@ -172,8 +172,8 @@ enum garnet_vcn5_direction {
 
 enum garnet_vcn5_rc_mode {
     GARNET_VCN5_RC_CQP = 0,
-    GARNET_VCN5_RC_CBR = 2,
-    GARNET_VCN5_RC_VBR = 3,
+    GARNET_VCN5_RC_VBR = 2,
+    GARNET_VCN5_RC_CBR = 3,
 };
 
 struct garnet_vcn5_encode_rc_params {
@@ -462,6 +462,13 @@ uint32_t garnet_vcn5_build_encode_init_rc_ib(uint32_t *ib_words, uint32_t max_wo
                                              uint32_t pad_w, uint32_t pad_h,
                                              uint64_t session_ctx_va, uint32_t task_id,
                                              const struct garnet_vcn5_encode_rc_params *rc);
+
+uint32_t garnet_vcn5_build_encode_reinit_rc_ib(uint32_t *ib_words, uint32_t max_words,
+                                               enum garnet_vcn5_codec codec,
+                                               uint32_t coded_w, uint32_t coded_h,
+                                               uint32_t pad_w, uint32_t pad_h,
+                                               uint64_t session_ctx_va, uint32_t task_id,
+                                               const struct garnet_vcn5_encode_rc_params *rc);
 
 uint32_t garnet_vcn5_build_encode_frame_ib(uint32_t *ib_words, uint32_t max_words,
                                            const struct garnet_vcn5_encode_frame_desc *desc);

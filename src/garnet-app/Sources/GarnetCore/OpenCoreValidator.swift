@@ -1417,7 +1417,7 @@ public enum OpenCoreValidator {
         let resolvedAmfiMode: OpenCoreAMFIMode
         if let explicit = amfiMode {
             resolvedAmfiMode = explicit
-        } else if (hasInjectorInPayload || hasInjectorInEFI) && hasLiluInEFI && (hasAmfiInPayload || hasAmfiInEFI) {
+        } else if hasInjectorInPayload && hasLiluInEFI && (hasAmfiInPayload || hasAmfiInEFI) {
             resolvedAmfiMode = .anchor
         } else {
             resolvedAmfiMode = .legacy

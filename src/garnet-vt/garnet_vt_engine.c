@@ -24,6 +24,7 @@ struct garnet_vt_decode_engine {
     struct garnet_vcn5_session *nativeSession;
     enum garnet_vcn5_fallback_reason fallbackReason;
     bool nativeActive;
+    bool nativeDecodedAny;
     bool hasVulkanFallback;
     uint32_t fourcc;
     uint32_t bitDepth;
@@ -111,6 +112,14 @@ static void decode_engine_latch_fallback_locked(struct garnet_vt_decode_engine *
     eng->nativeActive = false;
     if (eng->fallbackReason == GARNET_VCN5_FALLBACK_NONE) {
         eng->fallbackReason = reason;
+    }
+    if (eng->nativeDecodedAny) {
+        if (eng->fourcc == 'avc1') {
+            memset(&eng->h264Dpb, 0, sizeof(eng->h264Dpb));
+        } else {
+            memset(&eng->h265Dpb, 0, sizeof(eng->h265Dpb));
+        }
+        eng->nativeDecodedAny = false;
     }
 }
 
@@ -201,13 +210,8 @@ static void decode_engine_free_now(void *session) {
     garnet_vt_release_shared_device(owner);
 }
 
-static VkResult setup_h264_decode_session(struct garnet_vt_decode_engine *eng,
-                                          const uint8_t *const *spsNals, const size_t *spsSizes, size_t spsCount,
-                                          const uint8_t *const *ppsNals, const size_t *ppsSizes, size_t ppsCount) {
-    VkResult res = garnet_vt_h264_parameters_init_many(&eng->h264, spsNals, spsSizes, spsCount,
-                                                       ppsNals, ppsSizes, ppsCount);
-    if (res != VK_SUCCESS) return res;
-    res = garnet_vt_h264_decode_session(&eng->handles, &eng->h264, &eng->video);
+static VkResult setup_h264_decode_session_from_params(struct garnet_vt_decode_engine *eng) {
+    VkResult res = garnet_vt_h264_decode_session(&eng->handles, &eng->h264, &eng->video);
     if (res != VK_SUCCESS) return res;
     const uint32_t count = eng->h264.spsCount ? eng->h264.spsCount : 1u;
     StdVideoH264ProfileIdc profileIdc = eng->h264.spsList[0].profile_idc;
@@ -239,14 +243,18 @@ static VkResult setup_h264_decode_session(struct garnet_vt_decode_engine *eng,
     return VK_SUCCESS;
 }
 
-static VkResult setup_h265_decode_session(struct garnet_vt_decode_engine *eng,
-                                          const uint8_t *const *vpsNals, const size_t *vpsSizes, size_t vpsCount,
+static VkResult setup_h264_decode_session(struct garnet_vt_decode_engine *eng,
                                           const uint8_t *const *spsNals, const size_t *spsSizes, size_t spsCount,
                                           const uint8_t *const *ppsNals, const size_t *ppsSizes, size_t ppsCount) {
-    VkResult res = garnet_vt_h265_parameters_init_many(&eng->h265, vpsNals, vpsSizes, vpsCount,
-                                                       spsNals, spsSizes, spsCount, ppsNals, ppsSizes, ppsCount);
+    VkResult res = garnet_vt_h264_parameters_init_many(&eng->h264, spsNals, spsSizes, spsCount,
+                                                       ppsNals, ppsSizes, ppsCount);
     if (res != VK_SUCCESS) return res;
-    res = garnet_vt_h265_decode_session(&eng->handles, &eng->h265, &eng->video);
+    eng->nativeParamsReady = true;
+    return setup_h264_decode_session_from_params(eng);
+}
+
+static VkResult setup_h265_decode_session_from_params(struct garnet_vt_decode_engine *eng) {
+    VkResult res = garnet_vt_h265_decode_session(&eng->handles, &eng->h265, &eng->video);
     if (res != VK_SUCCESS) return res;
     const uint32_t count = eng->h265.spsCount ? eng->h265.spsCount : 1u;
     VkExtent2D extent = {0, 0};
@@ -276,6 +284,17 @@ static VkResult setup_h265_decode_session(struct garnet_vt_decode_engine *eng,
     eng->sessionReady = true;
     eng->dpbInitialized = false;
     return VK_SUCCESS;
+}
+
+static VkResult setup_h265_decode_session(struct garnet_vt_decode_engine *eng,
+                                          const uint8_t *const *vpsNals, const size_t *vpsSizes, size_t vpsCount,
+                                          const uint8_t *const *spsNals, const size_t *spsSizes, size_t spsCount,
+                                          const uint8_t *const *ppsNals, const size_t *ppsSizes, size_t ppsCount) {
+    VkResult res = garnet_vt_h265_parameters_init_many(&eng->h265, vpsNals, vpsSizes, vpsCount,
+                                                       spsNals, spsSizes, spsCount, ppsNals, ppsSizes, ppsCount);
+    if (res != VK_SUCCESS) return res;
+    eng->nativeParamsReady = true;
+    return setup_h265_decode_session_from_params(eng);
 }
 
 static bool find_annex_b_start(const uint8_t *data, size_t bytes, size_t from,
@@ -578,6 +597,7 @@ VkResult garnet_vt_decode_engine_submit(struct garnet_vt_decode_engine *engine,
             }
         }
         if (nst == GARNET_VCN5_OK && nativeFence != 0ull) {
+            engine->nativeDecodedAny = true;
             *outFence = nativeFence | GARNET_VT_NATIVE_FENCE_BIT;
             pthread_mutex_unlock(&engine->lock);
             return VK_SUCCESS;
@@ -593,6 +613,16 @@ VkResult garnet_vt_decode_engine_submit(struct garnet_vt_decode_engine *engine,
     if (!engine->hasVulkanFallback || engine->poisoned || engine->ring.poisoned) {
         pthread_mutex_unlock(&engine->lock);
         return VK_ERROR_DEVICE_LOST;
+    }
+
+    if (!engine->sessionReady && engine->nativeParamsReady) {
+        const VkResult initRes = (engine->fourcc == 'avc1')
+                                     ? setup_h264_decode_session_from_params(engine)
+                                     : setup_h265_decode_session_from_params(engine);
+        if (initRes != VK_SUCCESS) {
+            pthread_mutex_unlock(&engine->lock);
+            return initRes;
+        }
     }
 
     struct nal_scan_result scan;
@@ -883,6 +913,7 @@ struct garnet_vt_encode_engine {
     int32_t qp;
     uint64_t frameBudgetNs;
     struct garnet_vt_profile profile;
+    VkVideoEncodeProfileRgbConversionInfoVALVE rgbProfile;
     struct garnet_vt_rate_control rate;
     struct garnet_vt_session video;
     struct garnet_vt_dpb_image dpb;
@@ -1112,6 +1143,14 @@ VkResult garnet_vt_encode_engine_create(struct garnet_vt_device *device,
     res = garnet_vt_init_profile(&eng->profile, config->fourcc, VK_QUEUE_VIDEO_ENCODE_BIT_KHR,
                                  VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, depth, avcProf, false);
     if (res != VK_SUCCESS) goto fail;
+    if (rgb) {
+        eng->rgbProfile = (VkVideoEncodeProfileRgbConversionInfoVALVE){
+            .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_PROFILE_RGB_CONVERSION_INFO_VALVE,
+            .pNext = eng->profile.info.pNext,
+            .performEncodeRgbConversion = VK_TRUE,
+        };
+        eng->profile.info.pNext = &eng->rgbProfile;
+    }
 
     VkVideoEncodeH264CapabilitiesKHR avcCaps = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_CAPABILITIES_KHR };
     VkVideoEncodeH265CapabilitiesKHR h265Caps = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR };
@@ -1119,14 +1158,33 @@ VkResult garnet_vt_encode_engine_create(struct garnet_vt_device *device,
         .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR,
         .pNext = hevc ? (void *)&h265Caps : (void *)&avcCaps,
     };
+    VkVideoEncodeRgbConversionCapabilitiesVALVE rgbCaps = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_RGB_CONVERSION_CAPABILITIES_VALVE,
+        .pNext = &encCaps,
+    };
     VkVideoCapabilitiesKHR caps = {
         .sType = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR,
-        .pNext = &encCaps,
+        .pNext = rgb ? (void *)&rgbCaps : (void *)&encCaps,
     };
     PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR query = (PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR)
         eng->handles.getInstanceProcAddr(eng->handles.instance, "vkGetPhysicalDeviceVideoCapabilitiesKHR");
     res = query ? query(eng->handles.physicalDevice, &eng->profile.info, &caps) : VK_ERROR_FEATURE_NOT_PRESENT;
     if (res != VK_SUCCESS) goto fail;
+
+    struct garnet_vt_encode_color color = config->color;
+    color.fullRange = config->fullRange;
+    VkVideoEncodeRgbModelConversionFlagBitsVALVE rgbModel = VK_VIDEO_ENCODE_RGB_MODEL_CONVERSION_YCBCR_709_BIT_VALVE;
+    if (rgb && !garnet_vt_select_rgb_model(rgbCaps.rgbModels, &color.matrixCoefficients, &rgbModel)) {
+        res = VK_ERROR_FORMAT_NOT_SUPPORTED;
+        goto fail;
+    }
+    const VkVideoEncodeSessionRgbConversionCreateInfoVALVE conversion = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_SESSION_RGB_CONVERSION_CREATE_INFO_VALVE,
+        .rgbModel = rgbModel,
+        .rgbRange = VK_VIDEO_ENCODE_RGB_RANGE_COMPRESSION_NARROW_RANGE_BIT_VALVE,
+        .xChromaOffset = VK_VIDEO_ENCODE_RGB_CHROMA_OFFSET_COSITED_EVEN_BIT_VALVE,
+        .yChromaOffset = VK_VIDEO_ENCODE_RGB_CHROMA_OFFSET_COSITED_EVEN_BIT_VALVE,
+    };
 
     if (!garnet_vt_encode_coded_extent(config->fourcc, eng->extent, caps.minCodedExtent, caps.maxCodedExtent,
                                        &eng->codedExtent)) {
@@ -1152,9 +1210,6 @@ VkResult garnet_vt_encode_engine_create(struct garnet_vt_device *device,
     if (res != VK_SUCCESS) goto fail;
     garnet_vt_rate_control_rebind(&eng->rate);
 
-    struct garnet_vt_encode_color color = config->color;
-    color.fullRange = config->fullRange;
-
     struct garnet_vt_h264_encoder h264Params;
     struct garnet_vt_h265_encoder h265Params;
     const void *codecParams = NULL;
@@ -1173,6 +1228,7 @@ VkResult garnet_vt_encode_engine_create(struct garnet_vt_device *device,
     const VkFormat dpbFmt = depth == 10u ? p010 : nv12;
     const VkVideoSessionCreateInfoKHR sinfo = {
         .sType = VK_STRUCTURE_TYPE_VIDEO_SESSION_CREATE_INFO_KHR,
+        .pNext = rgb ? &conversion : NULL,
         .queueFamilyIndex = eng->handles.videoFamily,
         .pVideoProfile = &eng->profile.info,
         .maxCodedExtent = eng->codedExtent,

@@ -192,6 +192,14 @@ VkResult garnet_vt_record_h265_encode_pic(const struct garnet_video_device *devi
                 pic->l0Slot == pic->l1Slot))
         return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
 
+    if (pic->hasKeepPosRef) {
+        if (!isB || pic->keepPosRefSlot >= pic->dpbSlotCount ||
+            pic->keepPosRefSlot == pic->setupSlot ||
+            (int8_t)pic->keepPosRefSlot == pic->l0Slot ||
+            (int8_t)pic->keepPosRefSlot == pic->l1Slot)
+            return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    }
+
     StdVideoH265ShortTermRefPicSet stRps = {0};
     if (!isIdr) {
         const int64_t deltaS0 = (int64_t)pic->poc - (int64_t)pic->dpbRefs[pic->l0Slot].PicOrderCntVal;
@@ -200,11 +208,21 @@ VkResult garnet_vt_record_h265_encode_pic(const struct garnet_video_device *devi
         stRps.delta_poc_s0_minus1[0] = (uint16_t)(deltaS0 - 1);
         stRps.used_by_curr_pic_s0_flag = 1u;
         if (isB) {
-            const int64_t deltaS1 = (int64_t)pic->dpbRefs[pic->l1Slot].PicOrderCntVal - (int64_t)pic->poc;
+            const int64_t l1Poc = (int64_t)pic->dpbRefs[pic->l1Slot].PicOrderCntVal;
+            const int64_t deltaS1 = l1Poc - (int64_t)pic->poc;
             if (deltaS1 <= 0 || deltaS1 > 32768) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
             stRps.num_positive_pics = 1;
             stRps.delta_poc_s1_minus1[0] = (uint16_t)(deltaS1 - 1);
             stRps.used_by_curr_pic_s1_flag = 1u;
+            if (pic->hasKeepPosRef) {
+                const int64_t keepPoc = (int64_t)pic->dpbRefs[pic->keepPosRefSlot].PicOrderCntVal;
+                const int64_t deltaS1Keep = keepPoc - l1Poc;
+                if (deltaS1Keep <= 0 || deltaS1Keep > 32768)
+                    return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+                stRps.num_positive_pics = 2;
+                stRps.delta_poc_s1_minus1[1] = (uint16_t)(deltaS1Keep - 1);
+                /* bit 0 = 1 (l1Slot used), bit 1 = 0 (keepPosRefSlot retained in DPB, unused by curr pic) */
+            }
         }
     }
 

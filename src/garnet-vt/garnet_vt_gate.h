@@ -232,19 +232,24 @@ enum {
     GARNET_VT_PIXFMT_L10R = 0x6c313072u, /* 'l10r' */
 };
 
-static inline uint32_t garnet_vt_encoder_pixel_formats(uint32_t codecFourCC,
-                                                       bool encodeRgb,
-                                                       uint32_t *outFourCCs,
-                                                       uint32_t maxCount) {
+static inline uint32_t garnet_vt_encoder_pixel_formats_for_depth(uint32_t codecFourCC,
+                                                                 bool encodeRgb,
+                                                                 uint32_t requiredDepth,
+                                                                 uint32_t *outFourCCs,
+                                                                 uint32_t maxCount) {
     uint32_t count = 0u;
     const bool tenBitCodec =
         codecFourCC == GARNET_VT_CODEC_FOURCC_HEVC || codecFourCC == GARNET_VT_CODEC_FOURCC_AV1;
-    const uint32_t base[2] = { GARNET_VT_PIXFMT_420V, GARNET_VT_PIXFMT_420F };
-    for (uint32_t i = 0u; i < 2u; ++i) {
-        if (outFourCCs && count < maxCount) outFourCCs[count] = base[i];
-        ++count;
+    const bool allow8 = (requiredDepth == 0u || requiredDepth == 8u);
+    const bool allow10 = tenBitCodec && (requiredDepth == 0u || requiredDepth == 10u);
+    if (allow8) {
+        const uint32_t base[2] = { GARNET_VT_PIXFMT_420V, GARNET_VT_PIXFMT_420F };
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            if (outFourCCs && count < maxCount) outFourCCs[count] = base[i];
+            ++count;
+        }
     }
-    if (tenBitCodec) {
+    if (allow10) {
         const uint32_t tenBit[2] = { GARNET_VT_PIXFMT_X420, GARNET_VT_PIXFMT_XF20 };
         for (uint32_t i = 0u; i < 2u; ++i) {
             if (outFourCCs && count < maxCount) outFourCCs[count] = tenBit[i];
@@ -252,17 +257,26 @@ static inline uint32_t garnet_vt_encoder_pixel_formats(uint32_t codecFourCC,
         }
     }
     if (encodeRgb) {
-        const uint32_t rgb8[2] = { GARNET_VT_PIXFMT_BGRA, GARNET_VT_PIXFMT_RGBA };
-        for (uint32_t i = 0u; i < 2u; ++i) {
-            if (outFourCCs && count < maxCount) outFourCCs[count] = rgb8[i];
-            ++count;
+        if (allow8) {
+            const uint32_t rgb8[2] = { GARNET_VT_PIXFMT_BGRA, GARNET_VT_PIXFMT_RGBA };
+            for (uint32_t i = 0u; i < 2u; ++i) {
+                if (outFourCCs && count < maxCount) outFourCCs[count] = rgb8[i];
+                ++count;
+            }
         }
-        if (tenBitCodec) {
+        if (allow10) {
             if (outFourCCs && count < maxCount) outFourCCs[count] = GARNET_VT_PIXFMT_L10R;
             ++count;
         }
     }
     return count;
+}
+
+static inline uint32_t garnet_vt_encoder_pixel_formats(uint32_t codecFourCC,
+                                                       bool encodeRgb,
+                                                       uint32_t *outFourCCs,
+                                                       uint32_t maxCount) {
+    return garnet_vt_encoder_pixel_formats_for_depth(codecFourCC, encodeRgb, 0u, outFourCCs, maxCount);
 }
 
 static inline uint32_t garnet_vt_h264_level_idc_for_extent(uint32_t width, uint32_t height) {

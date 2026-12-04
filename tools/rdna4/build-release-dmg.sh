@@ -241,7 +241,7 @@ ${QUICKSTART_HEADER}
 快速安装提示（简体中文）
 ${SUPPORTED_GPU_ZH}
 - 在主板 BIOS 中开启 Above 4G Decoding 和 Re-Size BAR，关闭 CSM。
-- 重要提示（macOS 系统更新警告）：在安装任何 macOS 系统更新（包括小版本更新）之前，请先通过启动参数 garnet=0 禁用 Garnet 或先卸载驱动。系统更新会重建 Kernel Collection，可能导致 GarnetAccel 的 14 类布局指纹与 IOPCIFamily UUID 失效，需等待对应版本变体验证后再重新启用。
+- 重要提示（macOS 系统更新警告）：在安装任何 macOS 系统更新（包括小版本更新）之前，请先通过启动参数 garnet=0 禁用 Garnet 或先卸载驱动。系统更新会重建 Kernel Collection，可能导致 GarnetAccel 的 15 类布局指纹与 IOPCIFamily UUID 失效，需等待对应版本变体验证后再重新启用。
 - 首次打开如遇 Gatekeeper 提示，执行：xattr -dr com.apple.quarantine /Applications/Garnet.app 或右键“打开”。
 - 安装模式与严格路径区分：
   * 默认 AuxKC 模式（SIP 0x0003 / <03000000>，保持 SSV 密封）：EFI/OC/Kexts/ 仅放 GarnetPCIBarCompat.kext（Full-BAR 启用）及信任锚模式下的 Lilu -> AMFIAnchor -> GarnetAnchorInjector.kext；Garnet.kext 与 GarnetAccel.kext 仅由 Garnet.app 装入 /Library/Extensions/ 并重建 AuxKC，切勿将 AuxKC 版 kext 放入 EFI。小版本更新后可用 sudo garnetctl rebuild-aux 一键重建 AuxKC。

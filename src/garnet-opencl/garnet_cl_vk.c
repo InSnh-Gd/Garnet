@@ -577,12 +577,15 @@ bool garnet_vk_init(garnet_vk_instance *vk) {
     if (!vk->icd_handle) return false;
 
     PFN_vkGetInstanceProcAddr gipa =
-        (PFN_vkGetInstanceProcAddr)dlsym(vk->icd_handle, "vk_icdGetInstanceProcAddr");
+        (PFN_vkGetInstanceProcAddr)dlsym(vk->icd_handle, "radv_darwin_internal_get_instance_proc_addr");
+    if (!gipa) {
+        gipa = (PFN_vkGetInstanceProcAddr)dlsym(vk->icd_handle, "vk_icdGetInstanceProcAddr");
+    }
     if (!gipa) {
         gipa = (PFN_vkGetInstanceProcAddr)dlsym(vk->icd_handle, "vkGetInstanceProcAddr");
     }
     if (!gipa) {
-        dlclose(vk->icd_handle);
+        /* Opened with RTLD_NODELETE to keep Mesa/RADV resident; never dlclose. */
         vk->icd_handle = NULL;
         return false;
     }
@@ -590,7 +593,6 @@ bool garnet_vk_init(garnet_vk_instance *vk) {
     vk->disp.get_instance_proc_addr = gipa;
     vk->disp.create_instance = (PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance");
     if (!vk->disp.create_instance) {
-        dlclose(vk->icd_handle);
         vk->icd_handle = NULL;
         return false;
     }
@@ -603,9 +605,9 @@ bool garnet_vk_init(garnet_vk_instance *vk) {
         memset(&app, 0, sizeof(app));
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         app.pApplicationName = "Garnet OpenCL 3.0 ICD";
-        app.applicationVersion = VK_MAKE_VERSION(0, 2, 1);
+        app.applicationVersion = VK_MAKE_VERSION(0, 2, 5);
         app.pEngineName = "Garnet";
-        app.engineVersion = VK_MAKE_VERSION(0, 2, 1);
+        app.engineVersion = VK_MAKE_VERSION(0, 2, 5);
         app.apiVersion = api_versions[i];
 
         VkInstanceCreateInfo ici;
@@ -617,7 +619,6 @@ bool garnet_vk_init(garnet_vk_instance *vk) {
         if (res == VK_SUCCESS) break;
     }
     if (res != VK_SUCCESS || !vk->instance) {
-        dlclose(vk->icd_handle);
         vk->icd_handle = NULL;
         return false;
     }

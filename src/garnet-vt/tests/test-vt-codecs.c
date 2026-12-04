@@ -2306,6 +2306,7 @@ static void test_encoder_min_extent_rgba_and_bframe_reorder(void) {
             STD_VIDEO_H265_PICTURE_TYPE_P;
         const struct garnet_vt_h265_encode_pic hp = {
             .dpbSlotCount = 4, .setupSlot = j->setupSlot, .l0Slot = j->l0Slot, .l1Slot = j->l1Slot,
+            .hasKeepPosRef = j->hasKeepPosRef, .keepPosRefSlot = j->keepPosRefSlot,
             .pictureType = pt, .isReference = j->isReference, .temporalId = j->temporalId,
             .poc = (int32_t)j->displayOrder, .initialized = (i > 0), .dpbRefs = hevcRefs,
         };
@@ -2323,6 +2324,17 @@ static void test_encoder_min_extent_rgba_and_bframe_reorder(void) {
                    mock.lastEncH265StRps.num_negative_pics == 1 && mock.lastEncH265StRps.num_positive_pics == 1 &&
                    mock.lastEncH265StRps.delta_poc_s0_minus1[0] == 1 && mock.lastEncH265StRps.delta_poc_s1_minus1[0] == 1 &&
                    mock.lastEncH265L0 == 0 && mock.lastEncH265L1 == 1 && mock.lastEncSetupSlot == 2);
+        } else if (i == 3) {
+            /* Left leaf B(1): L0=IDR(0), L1=B_ref(2), and retains P(4) as unused positive ref (bit 1 = 0). */
+            assert(j->hasKeepPosRef && j->keepPosRefSlot == 1);
+            assert(mock.hasLastEncH265 && mock.lastEncH265SliceType == STD_VIDEO_H265_SLICE_TYPE_B &&
+                   mock.lastEncH265Pic.flags.is_reference == 0 && mock.lastEncH265Pic.TemporalId == 2 &&
+                   mock.lastEncH265StRps.num_negative_pics == 1 && mock.lastEncH265StRps.num_positive_pics == 2 &&
+                   mock.lastEncH265StRps.delta_poc_s0_minus1[0] == 0 &&
+                   mock.lastEncH265StRps.delta_poc_s1_minus1[0] == 0 &&
+                   mock.lastEncH265StRps.delta_poc_s1_minus1[1] == 1 &&
+                   mock.lastEncH265StRps.used_by_curr_pic_s1_flag == 1u &&
+                   mock.lastEncH265L0 == 0 && mock.lastEncH265L1 == 2 && mock.lastEncSetupSlot == 3);
         } else if (i == 4) {
             /* Right leaf B(3) referencing L0=B_ref(2), L1=P(4): delta_s0=1 (-1->0), delta_s1=1 (-1->0), is_ref=0, Tid=2 */
             assert(mock.hasLastEncH265 && mock.lastEncH265SliceType == STD_VIDEO_H265_SLICE_TYPE_B &&

@@ -74,6 +74,7 @@ struct garnet_me_state {
     struct garnet_vcn5_session *nativeVcn;
     enum garnet_vcn5_fallback_reason nativeFallback;
     bool nativeActive;
+    bool nativeDecodedAny;
     struct garnet_vt_session video;
     struct garnet_vt_profile profile;
     struct garnet_vt_av1_parameters av1Parameters;
@@ -189,7 +190,11 @@ static PFN_vkGetInstanceProcAddr open_extension_radv(void **libOut) {
     /* Keep RADV mapped for process lifetime so Mesa's atexit handlers never jump into unmapped text. */
     void *lib = dlopen(path, RTLD_LOCAL | RTLD_NOW | RTLD_FIRST | RTLD_NODELETE);
     if (!lib) return NULL;
-    PFN_vkGetInstanceProcAddr proc = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vk_icdGetInstanceProcAddr");
+    PFN_vkGetInstanceProcAddr proc =
+        (PFN_vkGetInstanceProcAddr)dlsym(lib, "radv_darwin_internal_get_instance_proc_addr");
+    if (!proc) {
+        proc = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vk_icdGetInstanceProcAddr");
+    }
     int (*setService)(const char *) = (int (*)(const char *))dlsym(lib, GARNET_VT_MESA_SETTER);
     if (!proc || !setService || setService(GARNET_VT_SVC_ACCEL) != 0)
         return NULL;
@@ -278,6 +283,12 @@ static void latch_me_native_fallback_locked(struct garnet_me_state *state,
     }
     state->nativeActive = false;
     if (state->nativeFallback == GARNET_VCN5_FALLBACK_NONE) state->nativeFallback = reason;
+    if (state->nativeDecodedAny) {
+        memset(&state->av1, 0, sizeof(state->av1));
+        memset(state->av1.map, UINT8_MAX, sizeof(state->av1.map));
+        memset(state->av1.mirrorMap, UINT8_MAX, sizeof(state->av1.mirrorMap));
+        state->nativeDecodedAny = false;
+    }
 }
 
 static void destroy_me_state_now(void *session) {
@@ -1007,6 +1018,7 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
             }
             if (lockedBase && ioSurf) garnet_vt_unlock_iosurface(ioSurf, false);
             if (nst == GARNET_VCN5_OK && nDone) {
+                state->nativeDecodedAny = true;
                 apply_color_attachments(state, format, buffer);
                 pthread_mutex_unlock(&state->frameLock);
                 completionHandler(buffer, MEDecodeFrameNoStatus, nil);

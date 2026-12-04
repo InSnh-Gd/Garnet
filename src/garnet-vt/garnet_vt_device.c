@@ -525,7 +525,11 @@ static PFN_vkGetInstanceProcAddr open_bundled_radv(struct garnet_vt_device *devi
         !garnet_vt_radv_path(ownImage.dli_fname, path, sizeof(path))) return NULL;
     device->library = dlopen(path, RTLD_LOCAL | RTLD_NOW | RTLD_FIRST | RTLD_NODELETE);
     if (!device->library) return NULL;
-    PFN_vkGetInstanceProcAddr proc = (PFN_vkGetInstanceProcAddr)dlsym(device->library, "vk_icdGetInstanceProcAddr");
+    PFN_vkGetInstanceProcAddr proc =
+        (PFN_vkGetInstanceProcAddr)dlsym(device->library, "radv_darwin_internal_get_instance_proc_addr");
+    if (!proc) {
+        proc = (PFN_vkGetInstanceProcAddr)dlsym(device->library, "vk_icdGetInstanceProcAddr");
+    }
     int (*setService)(const char *) = (int (*)(const char *))dlsym(device->library, GARNET_VT_MESA_SETTER);
     if (!proc || !setService || setService(garnet_vt_mesa_service_for_class(GM_PROC_OTHER))) {
         garnet_vt_close_device(device);

@@ -1846,6 +1846,13 @@ static void test_pr_encoder_pixel_formats_color_and_props(void) {
     assert(garnet_vt_encoder_pixel_formats(GARNET_VT_CODEC_FOURCC_AV1, true, fmts, 7u) == 7u);
     assert(fmts[4] == GARNET_VT_PIXFMT_BGRA && fmts[5] == GARNET_VT_PIXFMT_RGBA &&
            fmts[6] == GARNET_VT_PIXFMT_L10R);
+    /* Depth-filtered formats for HEVC ProfileLevel matching (Main 8-bit vs Main10 10-bit). */
+    assert(garnet_vt_encoder_pixel_formats_for_depth(GARNET_VT_CODEC_FOURCC_HEVC, false, 10u, fmts, 7u) == 2u);
+    assert(fmts[0] == GARNET_VT_PIXFMT_X420 && fmts[1] == GARNET_VT_PIXFMT_XF20);
+    assert(garnet_vt_encoder_pixel_formats_for_depth(GARNET_VT_CODEC_FOURCC_HEVC, true, 10u, fmts, 7u) == 3u);
+    assert(fmts[2] == GARNET_VT_PIXFMT_L10R);
+    assert(garnet_vt_encoder_pixel_formats_for_depth(GARNET_VT_CODEC_FOURCC_HEVC, true, 8u, fmts, 7u) == 4u);
+    assert(fmts[2] == GARNET_VT_PIXFMT_BGRA && fmts[3] == GARNET_VT_PIXFMT_RGBA);
 
     /* Color code point policy: Unspecified (2) is valid with specified=false; Rec.709 (1) has specified=true; 0/>255 fail. */
     bool spec = true;

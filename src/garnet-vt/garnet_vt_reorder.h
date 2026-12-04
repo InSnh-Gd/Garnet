@@ -38,6 +38,8 @@ struct garnet_vt_reorder_job {
     uint8_t setupSlot;
     int8_t l0Slot;
     int8_t l1Slot;
+    bool hasKeepPosRef;
+    uint8_t keepPosRefSlot;
     uint8_t temporalId;
     uint32_t displayOrder;
     uint32_t h264FrameNum;

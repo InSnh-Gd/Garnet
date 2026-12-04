@@ -24,6 +24,7 @@
 #include "garnet_vt_gate.h"
 #include "garnet_vt_h264.h"
 #include "garnet_vt_h265.h"
+#include "garnet_vt_h265_encode.h"
 #include "garnet_vt_av1_decode.h"
 
 /* ---------- Mock 'GRNT' ABI v2.0 Transport with Full Leak & IB Validation ---------- */
@@ -1424,6 +1425,81 @@ static void test_suite2_real_mesa_codec_payloads(void) {
         struct garnet_vt_h264_parameters parsed_h264;
         assert(garnet_vt_h264_parameters_init(&parsed_h264, nals[0], sizes[0], nals[1], sizes[1]) == VK_SUCCESS);
         assert(parsed_h264.sps.profile_idc == 100u && parsed_h264.pps.flags.entropy_coding_mode_flag == 1u);
+
+        /* Verify RC ABI values (VBR=2, CBR=3) and mid-stream RC override emits RC re-init IB before frame IB. */
+        assert(GARNET_VCN5_RC_VBR == 2u && GARNET_VCN5_RC_CBR == 3u);
+        const uint32_t submits_before_rc = g.total_submits;
+        ej.force_keyframe = false;
+        ej.prepend_param_sets = false;
+        ej.has_rc_override = true;
+        ej.rc_override = (struct garnet_vcn5_encode_rc_params){
+            .mode = GARNET_VCN5_RC_VBR,
+            .target_bitrate = 4000000u,
+            .peak_bitrate = 6000000u,
+            .fps_num = 60u,
+            .fps_den = 1u,
+            .qp_i = 24,
+            .qp_p = 24,
+            .min_qp = 1,
+            .max_qp = 51,
+        };
+        uint64_t f2 = 0ull;
+        assert(garnet_vcn5_session_submit_encode(sess, &ej, &f2) == GARNET_VCN5_OK);
+        /* 2 submits: 1 RC re-init control IB + 1 frame encode IB. */
+        assert(g.total_submits == submits_before_rc + 2u);
+        assert(garnet_vcn5_session_query_fence(sess, f2, true, GARNET_VCN5_DEFAULT_TIMEOUT_NS, &done, &enc_bytes) == GARNET_VCN5_OK);
+        assert(done);
+
+        /* Verify HEVC PPS + deblock + slice header respect cu_qp_delta_enabled_flag=0 and lf_across=0. */
+        struct garnet_vt_h265_encoder hevc_enc;
+        assert(garnet_vt_h265_encode_parameters(&hevc_enc, (VkExtent2D){320u, 192u}, 8u,
+                                                STD_VIDEO_H265_LEVEL_IDC_4_0) == VK_SUCCESS);
+        hevc_enc.pps.flags.cu_qp_delta_enabled_flag = 0u;
+        hevc_enc.pps.flags.pps_loop_filter_across_slices_enabled_flag = 0u;
+        uint8_t hevc_hdr[512];
+        const size_t hevc_hdr_n = garnet_vcn5_serialize_hevc_vps_sps_pps(
+            &hevc_enc, 320u, 180u, 8u, 120u, false, hevc_hdr, sizeof(hevc_hdr));
+        assert(hevc_hdr_n > 0u);
+        const uint8_t *hnals[4];
+        size_t hsizes[4];
+        assert(split_annexb_nals(hevc_hdr, hevc_hdr_n, hnals, hsizes) == 3u);
+        struct garnet_vt_h265_parameters parsed_hevc;
+        assert(garnet_vt_h265_parameters_init(&parsed_hevc, hnals, hsizes) == VK_SUCCESS);
+        assert(parsed_hevc.pps.flags.cu_qp_delta_enabled_flag == 0u);
+        assert(parsed_hevc.pps.flags.pps_loop_filter_across_slices_enabled_flag == 0u);
+        uint32_t hevc_ib[1600];
+        struct garnet_vcn5_encode_frame_desc hdesc;
+        memset(&hdesc, 0, sizeof(hdesc));
+        hdesc.codec = GARNET_VCN5_CODEC_HEVC;
+        hdesc.coded_width = 320u; hdesc.coded_height = 192u;
+        hdesc.pad_width = 0u; hdesc.pad_height = 12u;
+        hdesc.bit_depth = 8u;
+        hdesc.pic_type = GARNET_VCN5_ENC_PIC_IDR;
+        hdesc.task_id = 1u;
+        hdesc.allowed_max_bs = 65536u; hdesc.bs_size = 65536u;
+        hdesc.in_luma_pitch = 320u; hdesc.in_chroma_pitch = 160u;
+        hdesc.recon_idx = 0u; hdesc.num_recon_slots = 2u;
+        hdesc.session_ctx_va = 0x100000ull;
+        hdesc.in_luma_va = 0x200000ull; hdesc.in_chroma_va = 0x220000ull;
+        hdesc.bs_va = 0x300000ull; hdesc.fb_va = 0x400000ull;
+        hdesc.dpb_luma_pitch = 512u;
+        hdesc.dpb_luma_va[0] = 0x500000ull; hdesc.dpb_chroma_va[0] = 0x520000ull; hdesc.dpb_meta_va[0] = 0x530000ull;
+        hdesc.dpb_luma_va[1] = 0x600000ull; hdesc.dpb_chroma_va[1] = 0x620000ull; hdesc.dpb_meta_va[1] = 0x630000ull;
+        hdesc.qp = 24;
+        hdesc.h265_enc = &hevc_enc;
+        const uint32_t hevc_ib_dw = garnet_vcn5_build_encode_frame_ib(hevc_ib, 1600u, &hdesc);
+        assert(hevc_ib_dw > 0u);
+        bool saw_hevc_deblock = false;
+        for (uint32_t off = 15u; off + 3u <= hevc_ib_dw; ) {
+            const uint32_t b = hevc_ib[off];
+            const uint32_t op = hevc_ib[off + 1u];
+            if (op == GARNET_VCN5_ENC_OP_HEVC_DEBLOCK) {
+                saw_hevc_deblock = true;
+                assert(hevc_ib[off + 2u] == 0u);
+            }
+            off += b / 4u;
+        }
+        assert(saw_hevc_deblock);
 
         garnet_vcn5_session_close(sess);
         mock_grnt_assert_no_leaks(&g);

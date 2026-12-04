@@ -325,9 +325,24 @@ final class GarnetAppModel: ObservableObject {
         return nil
     }
 
+    func refreshPreflight() {
+        let currentEnv = env
+        let pURL = payloadURL
+        let installMode = selectedInstallMode
+        Task { [weak self] in
+            let pf: PreflightReport? = await Task.detached {
+                guard let u = pURL else { return nil }
+                return PreflightChecker.run(env: currentEnv, payloadURL: u, installMode: installMode)
+            }.value
+            guard let self, self.selectedInstallMode == installMode else { return }
+            self.preflight = pf
+        }
+    }
+
     func refreshAll() {
         let currentEnv = env
         let pURL = payloadURL
+        let installMode = selectedInstallMode
         Task { [weak self] in
             let snap: (vInfo: VerifiedPayloadInfo?, pErr: String?, pf: PreflightReport?, st: RuntimeStatusReport, dl: [DenylistEntry], ap: [AppPerformanceProfile], vk: VulkanRoutingStatus, gl: OpenGLRoutingStatus, fxc: FXConfig, fxp: [FXInstalledPlugin]) = await Task.detached {
                 var vInfo: VerifiedPayloadInfo?
@@ -336,7 +351,7 @@ final class GarnetAppModel: ObservableObject {
                 if let u = pURL {
                     do {
                         vInfo = try PayloadVerifier.verify(payloadURL: u, runner: currentEnv.runner, verifyCodeSignatures: true)
-                        pf = PreflightChecker.run(env: currentEnv, payloadURL: u)
+                        pf = PreflightChecker.run(env: currentEnv, payloadURL: u, installMode: installMode)
                     } catch {
                         pErr = "\(error)"
                     }
