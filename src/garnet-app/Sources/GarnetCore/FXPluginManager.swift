@@ -620,7 +620,7 @@ public enum FXPluginManager {
         let matchedAnchor = authorities.contains { auth in
             let low = auth.lowercased()
             return low.contains("amfianchor") ||
-                   low.contains("garnet code signing") ||
+                   (low.contains("garnet") && (low.contains("code signing") || low.contains("software signing"))) ||
                    low.contains("org.garnet.code-signing")
         }
         return matchedAnchor ? .allAppsAMFIAnchor : .nonLVAppsOnly

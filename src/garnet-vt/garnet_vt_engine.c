@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "garnet_vt_gate.h"
 #include "garnet_vt_h264.h"
 #include "garnet_vt_h264_encode.h"
 #include "garnet_vt_h265.h"
@@ -1014,6 +1015,9 @@ VkResult garnet_vt_encode_engine_create(struct garnet_vt_device *device,
     eng->lockInit = true;
 
     /* Default primary backend: Direct Native VCN 5.0 (unless GARNET_VCN_NATIVE=0 or unsupported). */
+    const uint32_t nativeLevelIdc = hevc
+        ? garnet_vt_h265_level_idc_for_extent(config->width, config->height)
+        : garnet_vt_h264_level_idc_for_extent(config->width, config->height);
     const struct garnet_vcn5_profile_desc nativeProf = {
         .codec = garnet_vcn5_codec_from_fourcc(config->fourcc),
         .direction = GARNET_VCN5_DIR_ENCODE,
@@ -1025,7 +1029,7 @@ VkResult garnet_vt_encode_engine_create(struct garnet_vt_device *device,
         .has_b_frames = false,
         .profile_idc = hevc ? (depth == 10u ? 2u : 1u)
                             : (config->h264Profile ? (uint32_t)config->h264Profile : 100u),
-        .level_idc = hevc ? 120u : 41u,
+        .level_idc = nativeLevelIdc,
         .cabac = !hevc && (config->h264Profile != STD_VIDEO_H264_PROFILE_IDC_BASELINE),
         .rc = {
             .mode = config->averageBitrate
@@ -1059,15 +1063,23 @@ VkResult garnet_vt_encode_engine_create(struct garnet_vt_device *device,
             (eng->extent.height + 15u) & ~15u,
         };
         if (hevc) {
+            const StdVideoH265LevelIdc h265StdLevel =
+                nativeLevelIdc >= 180u ? STD_VIDEO_H265_LEVEL_IDC_6_0
+                                       : (nativeLevelIdc >= 153u ? STD_VIDEO_H265_LEVEL_IDC_5_1
+                                                                 : STD_VIDEO_H265_LEVEL_IDC_4_0);
             if (garnet_vt_h265_encode_parameters_gop(&eng->h265Enc, nativeCoded, eng->extent, depth,
-                                                     STD_VIDEO_H265_LEVEL_IDC_4_0, 2u, 0u, 1u,
+                                                     h265StdLevel, 2u, 0u, 1u,
                                                      &encColor) == VK_SUCCESS)
                 eng->hasNativeEncParams = true;
         } else {
             const StdVideoH264ProfileIdc avcP =
                 config->h264Profile ? config->h264Profile : STD_VIDEO_H264_PROFILE_IDC_HIGH;
+            const StdVideoH264LevelIdc h264StdLevel =
+                nativeLevelIdc >= 60u ? STD_VIDEO_H264_LEVEL_IDC_6_0
+                                      : (nativeLevelIdc >= 51u ? STD_VIDEO_H264_LEVEL_IDC_5_1
+                                                               : STD_VIDEO_H264_LEVEL_IDC_4_1);
             if (garnet_vt_h264_encode_parameters_cropped(&eng->h264Enc, nativeCoded, eng->extent, avcP,
-                                                         STD_VIDEO_H264_LEVEL_IDC_4_1,
+                                                         h264StdLevel,
                                                          avcP != STD_VIDEO_H264_PROFILE_IDC_BASELINE,
                                                          false, 1u, &encColor) == VK_SUCCESS)
                 eng->hasNativeEncParams = true;

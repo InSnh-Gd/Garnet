@@ -11,11 +11,12 @@
 # unrelated extensions are never rewritten. This script never loads a kext.
 set -euo pipefail
 umask 077
-usage() { printf 'Usage: sudo bash install-native.sh [--check] [--mode auxkc|bootkc] [--vm-load-only] ESP_MOUNT\n'; }
+usage() { printf 'Usage: sudo bash install-native.sh [--check] [--mode auxkc|bootkc] [--vm-load-only] [--reset-boot-args] ESP_MOUNT\n'; }
 check=0
 profile=native
 install_mode=auxkc
 vm_load_only=0
+reset_boot_args=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --help) usage; exit 0;;
@@ -28,6 +29,7 @@ while [ "$#" -gt 0 ]; do
             esac
             shift 2;;
         --vm-load-only) vm_load_only=1; profile=vm-load-only; shift;;
+        --reset-boot-args) reset_boot_args=1; shift;;
         --*) usage >&2; exit 2;;
         *) break;;
     esac
@@ -257,28 +259,30 @@ if [ "$install_mode" = bootkc ]; then
     [ "$bootkc_fw_count" -ge 1 ] \
         || fail "Full SIP BootKC mode requires at least one firmware .bin blob under payload/firmware/"
 
-    has_lilu_efi=0
-    [ -d "$oc/Kexts/Lilu.kext" ] && [ ! -L "$oc/Kexts/Lilu.kext" ] && has_lilu_efi=1
-    has_amfi=0
-    if [ -d "$work/optional/AMFIAnchor.kext" ] && [ ! -L "$work/optional/AMFIAnchor.kext" ]; then
-        has_amfi=1
-        bootkc_stage_amfi_src="$work/optional/AMFIAnchor.kext"
-    elif [ -d "$oc/Kexts/AMFIAnchor.kext" ] && [ ! -L "$oc/Kexts/AMFIAnchor.kext" ]; then
-        has_amfi=1
-    fi
-    has_inj=0
-    if [ -d "$work/optional/GarnetAnchorInjector.kext" ] && [ ! -L "$work/optional/GarnetAnchorInjector.kext" ]; then
-        has_inj=1
-        bootkc_stage_inj_src="$work/optional/GarnetAnchorInjector.kext"
-    elif [ -d "$oc/Kexts/GarnetAnchorInjector.kext" ] && [ ! -L "$oc/Kexts/GarnetAnchorInjector.kext" ]; then
-        has_inj=1
-    fi
-    if [ "$has_lilu_efi" -eq 1 ] && [ "$has_amfi" -eq 1 ] && [ "$has_inj" -eq 1 ]; then
-        bootkc_use_anchor=1
-    fi
     if [ -e "$R/Library/Extensions/$GARNET_BUNDLE" ] || [ -e "$R/Library/Extensions/$ACCEL_BUNDLE" ]; then
         legacy_aux_advisory=1
     fi
+fi
+
+# Detect AMFIAnchor + GarnetAnchorInjector in both auxkc and bootkc modes so amfi=0x80 is omitted when AMFIAnchor is active.
+has_lilu_efi=0
+[ -d "$oc/Kexts/Lilu.kext" ] && [ ! -L "$oc/Kexts/Lilu.kext" ] && has_lilu_efi=1
+has_amfi=0
+if [ -d "$work/optional/AMFIAnchor.kext" ] && [ ! -L "$work/optional/AMFIAnchor.kext" ]; then
+    has_amfi=1
+    bootkc_stage_amfi_src="$work/optional/AMFIAnchor.kext"
+elif [ -d "$oc/Kexts/AMFIAnchor.kext" ] && [ ! -L "$oc/Kexts/AMFIAnchor.kext" ]; then
+    has_amfi=1
+fi
+has_inj=0
+if [ -d "$work/optional/GarnetAnchorInjector.kext" ] && [ ! -L "$work/optional/GarnetAnchorInjector.kext" ]; then
+    has_inj=1
+    bootkc_stage_inj_src="$work/optional/GarnetAnchorInjector.kext"
+elif [ -d "$oc/Kexts/GarnetAnchorInjector.kext" ] && [ ! -L "$oc/Kexts/GarnetAnchorInjector.kext" ]; then
+    has_inj=1
+fi
+if [ "$has_lilu_efi" -eq 1 ] && [ "$has_amfi" -eq 1 ] && [ "$has_inj" -eq 1 ]; then
+    bootkc_use_anchor=1
 fi
 
 garnet_entries=$(kernel_indices_bundle "$config" "$GARNET_BUNDLE") \
@@ -373,6 +377,14 @@ if [ "$install_mode" = bootkc ]; then
 else
     kernel_delete_bundle "$next" "$GARNET_BUNDLE" || fail "Cannot remove $GARNET_BUNDLE from Kernel.Add"
     kernel_disable_bundle "$next" "$ACCEL_BUNDLE" || fail "Cannot disable $ACCEL_BUNDLE in Kernel.Add"
+    if [ "$bootkc_use_anchor" -eq 1 ]; then
+        kernel_delete_bundle "$next" Lilu.kext || fail 'Cannot reorder Lilu.kext'
+        kernel_delete_bundle "$next" AMFIAnchor.kext || fail 'Cannot reorder AMFIAnchor.kext'
+        kernel_delete_bundle "$next" GarnetAnchorInjector.kext || fail 'Cannot reorder GarnetAnchorInjector.kext'
+        kernel_insert_entry "$next" 0 Lilu.kext Contents/MacOS/Lilu "" "" "Lilu (required for AMFIAnchor)"
+        kernel_insert_entry "$next" 1 AMFIAnchor.kext Contents/MacOS/AMFIAnchor 20.0.0 25.99.99 "AMFIAnchor trust-anchor engine"
+        kernel_insert_entry "$next" 2 GarnetAnchorInjector.kext "" 24.0.0 25.99.99 "Garnet Root CA trust anchor (codeless)"
+    fi
     note "config: $GARNET_BUNDLE managed via Aux KC (excluded from Kernel.Add)"
 fi
 
@@ -380,10 +392,7 @@ $buddy -c 'Print :NVRAM' "$next" >/dev/null 2>&1 || $buddy -c 'Add :NVRAM dict' 
 $buddy -c 'Print :NVRAM:Add' "$next" >/dev/null 2>&1 || $buddy -c 'Add :NVRAM:Add dict' "$next"
 $buddy -c "Print :NVRAM:Add:$guid" "$next" >/dev/null 2>&1 || $buddy -c "Add :NVRAM:Add:$guid dict" "$next"
 old_args=$($buddy -c "Print :NVRAM:Add:$guid:boot-args" "$next" 2>/dev/null) || old_args=
-args=$(profile_args "$old_args" "$profile")
-if [ "$install_mode" = bootkc ] && [ "$bootkc_use_anchor" -eq 1 ]; then
-    args=$(strip_args "$args")
-fi
+args=$(profile_args "$old_args" "$profile" "$reset_boot_args" "$bootkc_use_anchor")
 if $buddy -c "Print :NVRAM:Add:$guid:boot-args" "$next" >/dev/null 2>&1; then
     $buddy -c "Set :NVRAM:Add:$guid:boot-args $args" "$next"
 elif [ -n "$args" ]; then
@@ -714,13 +723,13 @@ record_path "$oc/Kexts/RDNA4FB.kext"
 record_path "$oc/Kexts/Navi48Bringup.kext"
 if [ "$install_mode" = bootkc ]; then
     record_path "$oc/Kexts/$ACCEL_BUNDLE"
-    [ -z "$bootkc_stage_amfi_src" ] || record_path "$oc/Kexts/AMFIAnchor.kext"
-    [ -z "$bootkc_stage_inj_src" ] || record_path "$oc/Kexts/GarnetAnchorInjector.kext"
     record_path "$GARNET_SUPPORT_ROOT/firmware"
 else
     record_path "$R/Library/Extensions/$GARNET_BUNDLE"
     record_path "$R/Library/Extensions/$ACCEL_BUNDLE"
 fi
+[ -z "$bootkc_stage_amfi_src" ] || record_path "$oc/Kexts/AMFIAnchor.kext"
+[ -z "$bootkc_stage_inj_src" ] || record_path "$oc/Kexts/GarnetAnchorInjector.kext"
 record_path "$R/Library/GPUBundles/$METAL_BUNDLE"
 record_path "$R/Library/GPUBundles/$VADRIVER_BUNDLE"
 for name in native-bundle-check mtlprobe-direct garnettest profile app-denylist.txt; do
@@ -828,8 +837,6 @@ fi
 if [ "$install_mode" = bootkc ]; then
     install_item "$bootkc_garnet_src" "$oc/Kexts/$GARNET_BUNDLE"
     install_item "$bootkc_accel_src" "$oc/Kexts/$ACCEL_BUNDLE"
-    [ -z "$bootkc_stage_amfi_src" ] || install_item "$bootkc_stage_amfi_src" "$oc/Kexts/AMFIAnchor.kext"
-    [ -z "$bootkc_stage_inj_src" ] || install_item "$bootkc_stage_inj_src" "$oc/Kexts/GarnetAnchorInjector.kext"
     fw_dst="$GARNET_SUPPORT_ROOT/firmware"
     [ ! -L "$fw_dst" ] || fail "Refusing symbolic-link firmware target: $fw_dst"
     rm -rf "$fw_dst"
@@ -844,6 +851,10 @@ if [ "$install_mode" = bootkc ]; then
 else
     install_item "$work/$GARNET_BUNDLE" "$R/Library/Extensions/$GARNET_BUNDLE"
     install_item "$work/$ACCEL_BUNDLE" "$R/Library/Extensions/$ACCEL_BUNDLE"
+fi
+if [ "$bootkc_use_anchor" -eq 1 ]; then
+    [ -z "$bootkc_stage_amfi_src" ] || install_item "$bootkc_stage_amfi_src" "$oc/Kexts/AMFIAnchor.kext"
+    [ -z "$bootkc_stage_inj_src" ] || install_item "$bootkc_stage_inj_src" "$oc/Kexts/GarnetAnchorInjector.kext"
 fi
 install_item "$extracted/$METAL_BUNDLE" "$R/Library/GPUBundles/$METAL_BUNDLE"
 chmod 755 "$R/Library/GPUBundles"

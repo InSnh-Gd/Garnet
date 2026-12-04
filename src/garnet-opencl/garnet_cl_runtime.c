@@ -6,6 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef CL_DEVICE_BUILT_IN_KERNELS_WITH_VERSION
+#define CL_DEVICE_BUILT_IN_KERNELS_WITH_VERSION 0x1062
+#endif
+
 static pthread_mutex_t g_init_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_init_attempted = false;
 static bool g_init_ok = false;
@@ -422,12 +426,27 @@ cl_int clGetDeviceInfo(cl_device_id device, cl_device_info param_name, size_t pa
             return garnet_cl_copy_info(vers, sizeof(vers), param_value_size, param_value, param_value_size_ret);
         }
         case CL_DEVICE_OPENCL_C_FEATURES: {
-            static const cl_name_version feats[] = {
-                { CL_MAKE_VERSION(3, 0, 0), "__opencl_c_int64" },
-                { CL_MAKE_VERSION(3, 0, 0), "__opencl_c_images" },
-                { CL_MAKE_VERSION(3, 0, 0), "__opencl_c_3d_image_writes" },
-            };
-            return garnet_cl_copy_info(feats, sizeof(feats), param_value_size, param_value, param_value_size_ret);
+            cl_name_version feats[12];
+            size_t n = 0u;
+#define ADD_FEAT(name_str)                                                     \
+    do {                                                                       \
+        if (n < (sizeof(feats) / sizeof(feats[0]))) {                          \
+            feats[n].version = CL_MAKE_VERSION(3, 0, 0);                       \
+            snprintf(feats[n].name, sizeof(feats[n].name), "%s", (name_str));  \
+            ++n;                                                               \
+        }                                                                      \
+    } while (0)
+            ADD_FEAT("__opencl_c_int64");
+            ADD_FEAT("__opencl_c_images");
+            ADD_FEAT("__opencl_c_3d_image_writes");
+            ADD_FEAT("__opencl_c_atomic_order_acq_rel");
+            ADD_FEAT("__opencl_c_atomic_scope_device");
+            if (vk->has_fp16) ADD_FEAT("__opencl_c_fp16");
+            if (vk->has_fp64) ADD_FEAT("__opencl_c_fp64");
+            if (vk->has_subgroups) ADD_FEAT("__opencl_c_subgroups");
+#undef ADD_FEAT
+            return garnet_cl_copy_info(feats, n * sizeof(feats[0]), param_value_size, param_value,
+                                       param_value_size_ret);
         }
         case CL_DEVICE_EXTENSIONS:
             return garnet_cl_copy_info(vk->extensions_str, strlen(vk->extensions_str) + 1u, param_value_size,
@@ -473,6 +492,8 @@ cl_int clGetDeviceInfo(cl_device_id device, cl_device_info param_name, size_t pa
             static const char s[] = "";
             return garnet_cl_copy_info(s, sizeof(s), param_value_size, param_value, param_value_size_ret);
         }
+        case CL_DEVICE_BUILT_IN_KERNELS_WITH_VERSION:
+            return garnet_cl_copy_info(NULL, 0u, param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_MAX_NUM_SUB_GROUPS:
             RET_VAL(cl_uint,
                     (vk->has_subgroups && vk->subgroup_size > 0u) ? (vk->max_work_group_size / vk->subgroup_size) : 0u);

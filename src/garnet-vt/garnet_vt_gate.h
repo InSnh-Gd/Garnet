@@ -228,6 +228,8 @@ enum {
     GARNET_VT_PIXFMT_X420 = 0x78343230u, /* 'x420' */
     GARNET_VT_PIXFMT_XF20 = 0x78663230u, /* 'xf20' */
     GARNET_VT_PIXFMT_BGRA = 0x42475241u, /* 'BGRA' */
+    GARNET_VT_PIXFMT_RGBA = 0x52474241u, /* 'RGBA' */
+    GARNET_VT_PIXFMT_L10R = 0x6c313072u, /* 'l10r' */
 };
 
 static inline uint32_t garnet_vt_encoder_pixel_formats(uint32_t codecFourCC,
@@ -235,12 +237,14 @@ static inline uint32_t garnet_vt_encoder_pixel_formats(uint32_t codecFourCC,
                                                        uint32_t *outFourCCs,
                                                        uint32_t maxCount) {
     uint32_t count = 0u;
+    const bool tenBitCodec =
+        codecFourCC == GARNET_VT_CODEC_FOURCC_HEVC || codecFourCC == GARNET_VT_CODEC_FOURCC_AV1;
     const uint32_t base[2] = { GARNET_VT_PIXFMT_420V, GARNET_VT_PIXFMT_420F };
     for (uint32_t i = 0u; i < 2u; ++i) {
         if (outFourCCs && count < maxCount) outFourCCs[count] = base[i];
         ++count;
     }
-    if (codecFourCC == GARNET_VT_CODEC_FOURCC_HEVC || codecFourCC == GARNET_VT_CODEC_FOURCC_AV1) {
+    if (tenBitCodec) {
         const uint32_t tenBit[2] = { GARNET_VT_PIXFMT_X420, GARNET_VT_PIXFMT_XF20 };
         for (uint32_t i = 0u; i < 2u; ++i) {
             if (outFourCCs && count < maxCount) outFourCCs[count] = tenBit[i];
@@ -248,10 +252,42 @@ static inline uint32_t garnet_vt_encoder_pixel_formats(uint32_t codecFourCC,
         }
     }
     if (encodeRgb) {
-        if (outFourCCs && count < maxCount) outFourCCs[count] = GARNET_VT_PIXFMT_BGRA;
-        ++count;
+        const uint32_t rgb8[2] = { GARNET_VT_PIXFMT_BGRA, GARNET_VT_PIXFMT_RGBA };
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            if (outFourCCs && count < maxCount) outFourCCs[count] = rgb8[i];
+            ++count;
+        }
+        if (tenBitCodec) {
+            if (outFourCCs && count < maxCount) outFourCCs[count] = GARNET_VT_PIXFMT_L10R;
+            ++count;
+        }
     }
     return count;
+}
+
+static inline uint32_t garnet_vt_h264_level_idc_for_extent(uint32_t width, uint32_t height) {
+    const uint64_t mbs = (uint64_t)((width + 15u) / 16u) * (uint64_t)((height + 15u) / 16u);
+    if (mbs > 36864ull) return 60u;
+    if (mbs > 8192ull) return 51u;
+    return 41u;
+}
+
+static inline uint32_t garnet_vt_h265_level_idc_for_extent(uint32_t width, uint32_t height) {
+    const uint64_t pixels = (uint64_t)width * (uint64_t)height;
+    if (pixels > 8912896ull) return 180u;
+    if (pixels > 2228224ull) return 153u;
+    return 120u;
+}
+
+static inline size_t garnet_vt_native_encode_bs_capacity(uint32_t width, uint32_t height, uint32_t bitDepth) {
+    const uint64_t pixels = (uint64_t)width * (uint64_t)height;
+    if (pixels >= 3840ull * 2160ull) {
+        return (bitDepth >= 10u) ? (16u << 20) : (8u << 20);
+    }
+    if (pixels > 1920ull * 1080ull) {
+        return 8u << 20;
+    }
+    return 4u << 20;
 }
 
 static inline bool garnet_vt_color_code_policy(int32_t codePoint,

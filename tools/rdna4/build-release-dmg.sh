@@ -163,7 +163,7 @@ ${QUICKSTART_HEADER}
    IMPORTANT - macOS Software Update Warning:
    - Before installing any macOS Software Update (including minor/point updates), disable
      Garnet (boot-arg garnet=0) or uninstall it first. macOS updates rebuild the Kernel
-     Collection and can invalidate GarnetAccel's 14-class layout fingerprint and
+     Collection and can invalidate GarnetAccel's 15-class layout fingerprint and
      IOPCIFamily UUID until a matching layout variant is verified.
 
 2. Gatekeeper Launch (Ad-Hoc Signed App)

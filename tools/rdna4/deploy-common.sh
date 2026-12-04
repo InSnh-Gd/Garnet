@@ -56,11 +56,32 @@ strip_args() {  # $1 boot-args -> stdout
     done
     printf '%s\n' "${kept# }"
 }
-profile_args() {  # $1 old boot-args, $2 profile -> stdout
-    local base extra out= tok
-    base=$(strip_args "$1")
+# Drop retired spellings and profile/installer-managed tokens while preserving user opt-in garnet-* flags
+# (e.g. garnet-pat-wc=1, garnet-s3=1, garnet-dual-display=1, garnet-vrr=1, garnet-audio=1, garnet-gfxoff=1, garnet-mes-umq=1).
+strip_install_args() {  # $1 boot-args -> stdout
+    local kept= flag
+    for flag in $1; do
+        case "$flag" in
+            garnet|garnet=*|garnet-stage=*|garnet-apps-all*|rdna4bringup*|rdna4-*|navi48bringup*|navi48-*|amfi=*|-radvesa) ;;
+            *) kept="$kept $flag";;
+        esac
+    done
+    printf '%s\n' "${kept# }"
+}
+profile_args() {  # $1 old boot-args, $2 profile, [$3 reset_boot_args=0|1], [$4 omit_amfi=0|1] -> stdout
+    local base extra out= tok reset=${3:-0} omit_amfi=${4:-0}
+    if [ "$reset" -eq 1 ]; then
+        base=$(strip_args "$1")
+    else
+        base=$(strip_install_args "$1")
+    fi
     case "$2" in
-        native) extra="$RDNA4_ARGS_BASE $RDNA4_ARGS_NATIVE";;
+        native)
+            if [ "$omit_amfi" -eq 1 ]; then
+                extra="$RDNA4_ARGS_BASE"
+            else
+                extra="$RDNA4_ARGS_BASE $RDNA4_ARGS_NATIVE"
+            fi;;
         vm-load-only) extra="$RDNA4_ARGS_BASE $RDNA4_ARGS_VM";;
         *) return 1;;
     esac

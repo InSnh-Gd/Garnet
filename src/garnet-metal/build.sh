@@ -80,8 +80,16 @@ if [ -n "${VK_INC_RAW}" ]; then
 fi
 
 FSR3_ENABLED=0
-if [ -n "${GARNET_FFX_SDK:-}" ] && [ -n "${GARNET_FSR3_SHADERS:-}" ]; then
+FSR_PIN="${REPO_ROOT}/third-party/fidelityfx-fsr3"
+FSR_SDK=""
+FSR_OBJC_FLAGS=""
+if [ -n "${GARNET_FFX_SDK:-}" ] || [ -n "${GARNET_FSR3_SHADERS:-}" ]; then
+    if [ -z "${GARNET_FFX_SDK:-}" ] || [ -z "${GARNET_FSR3_SHADERS:-}" ]; then
+        echo "ERROR: set both GARNET_FFX_SDK and GARNET_FSR3_SHADERS for built-in FSR 3.1" >&2
+        exit 1
+    fi
     FSR3_ENABLED=1
+    FSR_OBJC_FLAGS="-DGARNET_BUILTIN_FSR3=1 -I${STAGE_ROOT}"
 fi
 
 CORE_LIST="${STAGE_ROOT}/core_srcs.txt"
@@ -109,6 +117,7 @@ ${SCRIPT_DIR}/core/gm_hotpath_dispatch.c
 ${SCRIPT_DIR}/pm4/gm_pm4_shader_cache.c
 ${SCRIPT_DIR}/pm4/gm_pm4_compute.c
 ${SCRIPT_DIR}/pm4/gm_pm4_ws2d.c
+${REPO_ROOT}/src/garnet-fx/garnet_plugin_host.c
 EOF
 
 OBJC_LIST="${STAGE_ROOT}/objc_srcs.txt"
@@ -160,7 +169,7 @@ elif [ -n "${VT_LIB}" ]; then
     exit 1
 fi
 if [ "${FSR3_ENABLED}" = "1" ]; then
-    printf '%s\n' "${REPO_ROOT}/src/garnet-fx/garnet_plugin_host.c" >> "${CORE_LIST}"
+    printf '%s\n' "${REPO_ROOT}/src/garnet-fx/garnet_fx_loader.c" >> "${CORE_LIST}"
     printf '%s\n' "${SCRIPT_DIR}/garnet_metalfx.m" "${SCRIPT_DIR}/garnet_fsr3_metal.m" >> "${OBJC_LIST}"
 fi
 
@@ -215,7 +224,54 @@ build_arch() {
     export GM_LAZY="${RDNA4_LAZY}"
     export GM_9D="${RDNA4_9D}"
     export GM_RELEASE="${RDNA4_RELEASE}"
+    export GM_FSR_OBJC_FLAGS="${FSR_OBJC_FLAGS}"
     export GM_ARCH_MARCH GM_CORE_OPT GM_OBJC_OPT GM_LTO_COMPILE
+
+    local minver_flag=""
+    if [ "${arch}" = "x86_64" ]; then
+        minver_flag="-mmacosx-version-min=12.0"
+    fi
+    export GM_MINVER_FLAG="${minver_flag}"
+    local fsr_host="${obj_dir}/fsr3-host"
+    local fsr_dispatch="${obj_dir}/fsr3-dispatch"
+    if [ "${FSR3_ENABLED}" = "1" ]; then
+        set -- -arch "${arch}" -fvisibility=hidden
+        [ -n "${GM_ARCH_MARCH}" ] && set -- "$@" "${GM_ARCH_MARCH}"
+        [ -n "${minver_flag}" ] && set -- "$@" "${minver_flag}"
+        CXX=clang++ bash "${FSR_PIN}/build-host.sh" "${FSR_SDK}" "${fsr_host}" "$@"
+        make -C "${REPO_ROOT}/src/garnet-fx/tests" BUILD="${fsr_dispatch}" FFX_SDK="${FSR_SDK}" \
+            CPPFLAGS="${VK_INC_FLAGS}" \
+            CFLAGS="-std=c11 -O2 -fvisibility=hidden -arch ${arch} ${GM_ARCH_MARCH} ${minver_flag}" \
+            hlsl-runtime
+        export GM_FSR_PIN="${FSR_PIN}"
+        export GM_FSR_HOST="${fsr_host}"
+        for effect in backend upscaler framegen; do
+            sh -c '
+                set -eu
+                effect="$1"
+                # shellcheck disable=SC2086
+                exec clang++ ${GM_VK_INC_FLAGS} -arch "${GM_ARCH}" ${GM_ARCH_MARCH} ${GM_MINVER_FLAG} -std=c++17 \
+                    -O2 -gline-tables-only ${GM_LTO_COMPILE} -Wall -Wextra -Werror -fvisibility=hidden \
+                    -Wno-unknown-pragmas -include "${GM_FSR_PIN}/host-compat.h" \
+                    -isystem "${GM_FSR_HOST}" -isystem "${GM_FSR_HOST}/include" -isystem "${GM_FSR_HOST}/src/shared" \
+                    -I"${GM_REPO_ROOT}/src/garnet-fx" -I"${GM_REPO_ROOT}/sdk/include" \
+                    -c "${GM_REPO_ROOT}/src/garnet-fx/garnet_fsr3_${effect}.cpp" \
+                    -o "${GM_OBJDIR}/garnet_fsr3_${effect}.o"
+            ' _ "${effect}"
+        done
+        for ml_src in garnet_mlfg garnet_mlfg_weights; do
+            sh -c '
+                set -eu
+                ml_src="$1"
+                # shellcheck disable=SC2086
+                exec clang++ ${GM_VK_INC_FLAGS} -arch "${GM_ARCH}" ${GM_ARCH_MARCH} ${GM_MINVER_FLAG} -std=c++17 \
+                    -O2 -gline-tables-only ${GM_LTO_COMPILE} -Wall -Wextra -Werror -fvisibility=hidden \
+                    -I"${GM_REPO_ROOT}/src/garnet-fx" -I"${GM_REPO_ROOT}/sdk/include" \
+                    -c "${GM_REPO_ROOT}/src/garnet-fx/${ml_src}.cpp" \
+                    -o "${GM_OBJDIR}/${ml_src}.o"
+            ' _ "${ml_src}"
+        done
+    fi
 
     xargs -P "${JOBS}" -n 1 sh -c '
         set -eu
@@ -241,7 +297,7 @@ build_arch() {
             -fvisibility=hidden \
             -I"${GM_SCRIPT_DIR}" -I"${GM_SCRIPT_DIR}/core" -I"${GM_SCRIPT_DIR}/pm4" \
             -I"${GM_REPO_ROOT}/src/garnet/src" -I"${GM_REPO_ROOT}/src/garnet-fx" \
-            -I"${GM_REPO_ROOT}/sdk/include" ${GM_VK_INC_FLAGS} \
+            -I"${GM_REPO_ROOT}/sdk/include" ${GM_VK_INC_FLAGS} ${GM_FSR_OBJC_FLAGS} \
             -DGARNET_METAL_MODULAR_BUILD=1 \
             -DRDNA4_LAZY="${GM_LAZY}" -DRDNA4_9D="${GM_9D}" -DRDNA4_RELEASE="${GM_RELEASE}" \
             -c "${src}" -o "${GM_OBJDIR}/${base}.o"
@@ -256,6 +312,9 @@ build_arch() {
     for obj in "${obj_dir}"/*.o; do
         set -- "$@" "${obj}"
     done
+    if [ "${FSR3_ENABLED}" = "1" ]; then
+        set -- "$@" "${fsr_dispatch}/libgarnet-fsr3-dispatch.a" "${fsr_host}/libgarnet-fsr3-host.a"
+    fi
     if [ "${arch}" = "x86_64" ] && [ -n "${RADV_LIB}" ]; then
         set -- "$@" "${RADV_LIB}"
         if [ -n "${XLATE_LIB}" ]; then
@@ -303,6 +362,13 @@ fi
 BUNDLE="${STAGE_ROOT}/GarnetMetal.bundle"
 mkdir -p "${BUNDLE}/Contents/MacOS" "${BUNDLE}/Contents/Resources/spvcache"
 cp "${SCRIPT_DIR}/Info.plist" "${BUNDLE}/Contents/Info.plist"
+
+if [ "${FSR3_ENABLED}" = "1" ]; then
+    FSR_SDK="$(cd "${GARNET_FFX_SDK}" && pwd -P)"
+    bash "${REPO_ROOT}/src/garnet-fx/tests/check-hlsl-formats.sh" "${GARNET_FSR3_SHADERS}"
+    bash "${FSR_PIN}/stage-shaders.sh" "${GARNET_FSR3_SHADERS}" \
+        "${BUNDLE}/Contents/Resources/fsr3" "${STAGE_ROOT}/garnet_fsr3_manifest.inc"
+fi
 
 build_arch x86_64 "${BUNDLE}/Contents/MacOS/GarnetMetal" "${OUT_DIR}/GarnetMetal.bundle.dSYM"
 
