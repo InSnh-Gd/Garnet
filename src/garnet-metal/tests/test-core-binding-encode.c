@@ -38,6 +38,7 @@ static void test_draw_cache_backing_gen_and_continuation(void) {
     gm_draw_cache_t dc;
     gm_draw_cache_reset(&dc);
 
+    assert(!gm_draw_cache_bind_pipeline(&dc, VK_NULL_HANDLE)); /* Shader-object path must never bind NULL VkPipeline */
     assert(gm_draw_cache_bind_pipeline(&dc, (VkPipeline)0x100));
     assert(!gm_draw_cache_bind_pipeline(&dc, (VkPipeline)0x100)); /* Deduped */
 
@@ -154,6 +155,19 @@ static void test_readonly_nocopy_rejection_and_m4_features(void) {
                                       2u, ext, sstr, dstr, 4u, &nreg));
     assert(nreg == 4u);
     assert(mock.copy_buf_calls >= 1u);
+
+    /* Shader-object draw with VK_NULL_HANDLE pipeline must NOT call vkCmdBindPipeline. */
+    gm_draw_cache_t so_dc;
+    gm_draw_cache_reset(&so_dc);
+    gm_stage_slots_t empty_slots;
+    memset(&empty_slots, 0, sizeof(empty_slots));
+    uint32_t bind_before = mock.bind_pipe_calls;
+    uint32_t draw_before = mock.draw_calls;
+    assert(gm_render_record_draw(&vkd, &cb, &so_dc, &empty_slots, &empty_slots,
+                                 0u, 0u, VK_NULL_HANDLE, (VkCommandBuffer)1,
+                                 6u, 1u, 0u, 0u));
+    assert(mock.bind_pipe_calls == bind_before);
+    assert(mock.draw_calls == draw_before + 1u);
 
     /* Metal 4 Suspending / Resuming pass-chain lowering. */
     gm_m4_pass_node_t chain[3] = {

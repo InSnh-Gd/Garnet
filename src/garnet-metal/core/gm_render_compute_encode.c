@@ -157,7 +157,7 @@ bool gm_render_record_draw(gm_vk_device_t *vkd, gm_cb_state_t *cb,
     (void)gm_stage_sync_backing_gen(vert_slots, dc, GM_DIRTY_VSTAGE);
     (void)gm_stage_sync_backing_gen(frag_slots, dc, GM_DIRTY_FSTAGE);
 
-    if (dc && gm_draw_cache_bind_pipeline(dc, pipe) && vkd->vk.cmd_bind_pipeline)
+    if (pipe != VK_NULL_HANDLE && dc && gm_draw_cache_bind_pipeline(dc, pipe) && vkd->vk.cmd_bind_pipeline)
         vkd->vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     if (vkd->vk.cmd_draw)
         vkd->vk.cmd_draw(cmd, vertex_count, instance_count, first_vertex, first_instance);

@@ -73,6 +73,7 @@ typedef struct {
     VkSamplerCreateInfo  last_sampler_ci;
     uint32_t        last_dispatch_grid[3];
     uint32_t        double_free_errors;
+    uint32_t        bind_pipe_calls;
 
     /* Modern GFX12 extension call telemetry. */
     uint32_t        begin_rendering_calls;

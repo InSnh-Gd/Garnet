@@ -824,7 +824,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_queue_submit(VkQueue q, uint32_t cnt, c
 }
 
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_bind_pipe(VkCommandBuffer c, VkPipelineBindPoint bp, VkPipeline p) {
-    (void)c; (void)bp; (void)p;
+    (void)c; (void)bp;
+    if (p == VK_NULL_HANDLE) abort();
+    if (g_mock) g_mock->bind_pipe_calls++;
 }
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_push_desc(VkCommandBuffer c, VkPipelineBindPoint bp, VkPipelineLayout l,
                                                    uint32_t set, uint32_t cnt, const VkWriteDescriptorSet *ws) {

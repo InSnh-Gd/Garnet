@@ -12,6 +12,7 @@ void gm_draw_cache_reset(gm_draw_cache_t *dc) {
 }
 
 bool gm_draw_cache_bind_pipeline(gm_draw_cache_t *dc, VkPipeline pipe) {
+    if (pipe == VK_NULL_HANDLE) return false;
     if (!dc) return true;
     if (!(dc->dirty & GM_DIRTY_PIPE) && dc->bound_pipe == pipe) return false;
     dc->bound_pipe = pipe;
