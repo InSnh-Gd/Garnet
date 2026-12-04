@@ -88,6 +88,8 @@ static void queuedSurfacePublication(id<MTLDevice> device) {
     id<MTLCommandQueue> queue = [device newCommandQueue];
     require(texture && [(id)queue respondsToSelector:@selector(setCompletionQueue:)], "queued publication resources");
     dispatch_queue_t retirement = dispatch_queue_create("garnet.test.retirement", DISPATCH_QUEUE_SERIAL);
+    static char queueKey;
+    dispatch_queue_set_specific(retirement, &queueKey, &queueKey, NULL);
     [(id)queue setCompletionQueue:retirement];
 
     id<MTLCommandBuffer> first = [queue commandBuffer], second = [queue commandBuffer];
@@ -115,6 +117,7 @@ static void queuedSurfacePublication(id<MTLDevice> device) {
     dispatch_semaphore_t finishSecond = dispatch_semaphore_create(0);
     [second addCompletedHandler:^(id<MTLCommandBuffer> cb) {
         (void)cb;
+        require(dispatch_get_specific(&queueKey) == &queueKey, "completion handler queue");
         require(!dispatch_semaphore_wait(finishSecond, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)),
                 "scheduled wait must return before completed handlers finish");
     }];
@@ -129,9 +132,15 @@ static void queuedSurfacePublication(id<MTLDevice> device) {
     [second commit];
     [marker commit];
     [marker waitUntilCompleted];
-    dispatch_resume(retirement);
-    [second waitUntilScheduled];
+    dispatch_semaphore_t handedOff = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [second waitUntilScheduled];
+        dispatch_semaphore_signal(handedOff);
+    });
+    require(!dispatch_semaphore_wait(handedOff, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)),
+            "IOSurface handoff blocked on client completion queue");
     require((visible & 2u) != 0u && surfacePattern(surface, 0x9d), "second handoff did not see its own frame");
+    dispatch_resume(retirement);
     dispatch_semaphore_signal(finishSecond);
     require(marker.status == MTLCommandBufferStatusCompleted && pattern(sentinel, guard, payload, 0x21),
             "GPU executed the queued frames before CPU retirement");

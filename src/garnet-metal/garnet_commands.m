@@ -725,7 +725,7 @@ GARNET_INTERNAL dispatch_queue_t gm_cb_retire_dispatch_queue(void) {
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     if (batchDisabled || !RDNA4R.ok || sigVal == 0ull || sem == VK_NULL_HANDLE ||
         !vk->wait_semaphores || !vk->get_semaphore_counter_value) {
-        dispatch_queue_t retireQ = _completionQueue ?: gm_cb_retire_dispatch_queue();
+        dispatch_queue_t retireQ = gm_cb_retire_dispatch_queue();
         dispatch_async(retireQ, ^{
             [cb rdna4RetireCompletedOnQueue:retireQ];
         });
@@ -739,7 +739,7 @@ GARNET_INTERNAL dispatch_queue_t gm_cb_retire_dispatch_queue(void) {
     entry->_isCompute = isCompute;
 
     BOOL startWaiter = NO;
-    dispatch_queue_t compQ = _completionQueue ?: gm_cb_retire_dispatch_queue();
+    dispatch_queue_t compQ = gm_cb_retire_dispatch_queue();
     pthread_mutex_lock(&_tlWaitMu);
     /* Append in strict Metal commit order across GFX + async compute so completion
      * handlers and FIFO retirement never overtake an earlier CB on the other queue. */

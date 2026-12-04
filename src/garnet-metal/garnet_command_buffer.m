@@ -1860,7 +1860,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
                 pthread_mutex_unlock(&_q->_commitMu);
             } else {
                 pthread_mutex_unlock(&_q->_commitMu);
-                dispatch_queue_t retireQ = _q->_completionQueue ?: gm_cb_retire_dispatch_queue();
+                dispatch_queue_t retireQ = gm_cb_retire_dispatch_queue();
                 dispatch_async(retireQ, ^{
                     [self rdna4RetireCompletedOnQueue:retireQ];
                 });
@@ -1883,7 +1883,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     }
 
     /* Fall back to direct async retirement for PM4 or non-timeline queues. */
-    dispatch_queue_t retireQ = (_q && _q->_completionQueue) ? _q->_completionQueue : gm_cb_retire_dispatch_queue();
+    dispatch_queue_t retireQ = gm_cb_retire_dispatch_queue();
     if (_q) {
         pthread_mutex_lock(&_q->_commitMu);
         if (!_iosHandoff) [self rdna4ChainIOSurfaceHandoff];
@@ -1905,14 +1905,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
 
 - (void)rdna4RetireCompleted {
     pthread_mutex_lock(&_retireMu);
-    while (_retiring && !_completed) {
-        if (pthread_equal(pthread_self(), _retireThread)) {
-            pthread_mutex_unlock(&_retireMu);
-            return;
-        }
-        pthread_cond_wait(&_retireCond, &_retireMu);
-    }
-    if (_completed) {
+    if (_retiring || _completed) {
         pthread_mutex_unlock(&_retireMu);
         return;
     }
@@ -2064,8 +2057,25 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     }
     for (MTLCommandBufferHandler h in schedH) h((id<MTLCommandBuffer>)self);
     if (_iosHandoff) dispatch_group_leave(_iosHandoff);
-    for (MTLCommandBufferHandler h in compH) h((id<MTLCommandBuffer>)self);
     rdna4_vram_pressure_tick(pser, rdna4_now(), NO);
+    dispatch_queue_t callbacks = _q ? _q->_completionQueue : nil;
+    if (callbacks && compH.count) {
+        pthread_mutex_lock(&_retireMu);
+        _retireThread = NULL;
+        pthread_mutex_unlock(&_retireMu);
+        dispatch_async(callbacks, ^{
+            pthread_mutex_lock(&self->_retireMu);
+            self->_retireThread = pthread_self();
+            pthread_mutex_unlock(&self->_retireMu);
+            [self rdna4CompleteWithHandlers:compH];
+        });
+    } else {
+        [self rdna4CompleteWithHandlers:compH];
+    }
+}
+
+- (void)rdna4CompleteWithHandlers:(NSArray *)handlers {
+    for (MTLCommandBufferHandler h in handlers) h((id<MTLCommandBuffer>)self);
     pthread_mutex_lock(&_retireMu);
     _completed = YES;
     _retiring = NO;
@@ -2241,7 +2251,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     if (!_committed) [self commit];
     if (_iosHandoff) {
         pthread_mutex_lock(&_retireMu);
-        BOOL retiringHere = _retiring && pthread_equal(pthread_self(), _retireThread);
+        BOOL retiringHere = _retiring && _retireThread && pthread_equal(pthread_self(), _retireThread);
         pthread_mutex_unlock(&_retireMu);
         if (!retiringHere) dispatch_group_wait(_iosHandoff, DISPATCH_TIME_FOREVER);
     } else if (_scheduleAfterPublish) {
@@ -2253,7 +2263,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     if (!_committed) [self commit];
     if (_asyncCommitted && _retireDoneSem) {
         pthread_mutex_lock(&_retireMu);
-        BOOL retiringHere = _retiring && pthread_equal(pthread_self(), _retireThread);
+        BOOL retiringHere = _retiring && _retireThread && pthread_equal(pthread_self(), _retireThread);
         pthread_mutex_unlock(&_retireMu);
         if (retiringHere) return;
         dispatch_semaphore_wait(_retireDoneSem, DISPATCH_TIME_FOREVER);
@@ -2261,6 +2271,10 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
         return;
     }
     [self rdna4RetireCompleted];
+    pthread_mutex_lock(&_retireMu);
+    while (!_completed && !(_retireThread && pthread_equal(pthread_self(), _retireThread)))
+        pthread_cond_wait(&_retireCond, &_retireMu);
+    pthread_mutex_unlock(&_retireMu);
 }
 
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
