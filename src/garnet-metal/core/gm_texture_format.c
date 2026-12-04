@@ -76,8 +76,7 @@ static const gm_fmt_info_t k_fmt_table[] = {
     { GM_PF_Depth16Unorm,          VK_FORMAT_D16_UNORM,                VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           2, 1, 1, 16, GM_FMT_KIND_DEPTH,   false, GM_ASP_D,  GM_ASP_D,  GM_ASP_D  },
     { GM_PF_Depth32Float,          VK_FORMAT_D32_SFLOAT,               VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           4, 1, 1, 32, GM_FMT_KIND_DEPTH,   false, GM_ASP_D,  GM_ASP_D,  GM_ASP_D  },
     { GM_PF_Stencil8,              VK_FORMAT_S8_UINT,                  VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           1, 1, 1,  8, GM_FMT_KIND_STENCIL, false, GM_ASP_S,  GM_ASP_S,  GM_ASP_S  },
-    { GM_PF_Depth24Unorm_Stencil8, VK_FORMAT_D24_UNORM_S8_UINT,        VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           4, 1, 2, 24, GM_FMT_KIND_DS,      false, GM_ASP_D,  GM_ASP_DS, GM_ASP_DS },
-    { GM_PF_Depth32Float_Stencil8, VK_FORMAT_D32_SFLOAT_S8_UINT,       VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           8, 1, 2, 32, GM_FMT_KIND_DS,      false, GM_ASP_D,  GM_ASP_DS, GM_ASP_DS },
+    { GM_PF_Depth32Float_Stencil8, VK_FORMAT_D32_SFLOAT_S8_UINT,       VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           8, 1, 2, 32, GM_FMT_KIND_DS,      false, GM_ASP_D,  GM_ASP_DS, GM_ASP_D  },
 };
 
 const gm_fmt_info_t *gm_fmt_lookup(uint32_t mtl_pixel_format) {
@@ -107,6 +106,7 @@ bool gm_fmt_is_integer(uint32_t mtl_pixel_format) {
 }
 
 bool gm_fmt_view_compatible(uint32_t base_fmt, uint32_t view_fmt) {
+    if (base_fmt == GM_PF_Depth32Float_Stencil8 && view_fmt == 261u) return true;
     if (base_fmt == view_fmt) return gm_fmt_lookup(base_fmt) != NULL;
     const gm_fmt_info_t *a = gm_fmt_lookup(base_fmt);
     const gm_fmt_info_t *b = gm_fmt_lookup(view_fmt);

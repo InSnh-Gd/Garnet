@@ -15,6 +15,15 @@
 #include <stdio.h>
 #include <string.h>
 
+static uint32_t g_tensor_copy_invocations = 0u;
+static uint32_t g_tensor_copy_regions = 0u;
+static VKAPI_ATTR void VKAPI_CALL count_batched_copy_buf(VkCommandBuffer c, VkBuffer s, VkBuffer d,
+                                                         uint32_t rc, const VkBufferCopy *r) {
+    (void)c; (void)s; (void)d; (void)r;
+    g_tensor_copy_invocations++;
+    g_tensor_copy_regions += rc;
+}
+
 static void test_bindless_fence_gated_recycling(void) {
     gm_bindless_heap_t h;
     assert(gm_bindless_heap_init(&h, 16u) == 0);
@@ -145,16 +154,21 @@ static void test_readonly_nocopy_rejection_and_m4_features(void) {
     assert(mock.dispatch_indirect_calls == 1u);
     assert(cb.status == GM_CB_STATUS_ENQUEUED);
 
-    /* Metal 4 copyFromTensor: emits coalesced vkCmdCopyBuffer regions. */
+    /* Metal 4 copyFromTensor: emits batched vkCmdCopyBuffer regions (4 spans -> 1 call). */
     uint64_t ext[2] = { 8u, 4u };
     uint64_t sstr[2] = { 4u, 32u };
     uint64_t dstr[2] = { 4u, 64u };
     uint32_t nreg = 0u;
+    PFN_vkCmdCopyBuffer saved_copy = vkd.vk.cmd_copy_buffer;
+    g_tensor_copy_invocations = 0u;
+    g_tensor_copy_regions = 0u;
+    vkd.vk.cmd_copy_buffer = count_batched_copy_buf;
     assert(gm_blit_record_tensor_copy(&vkd, &cb, (VkCommandBuffer)1,
                                       (VkBuffer)1, 0u, 1024u, (VkBuffer)2, 0u, 1024u, false,
                                       2u, ext, sstr, dstr, 4u, &nreg));
+    vkd.vk.cmd_copy_buffer = saved_copy;
     assert(nreg == 4u);
-    assert(mock.copy_buf_calls >= 1u);
+    assert(g_tensor_copy_invocations == 1u && g_tensor_copy_regions == 4u);
 
     /* Shader-object draw with VK_NULL_HANDLE pipeline must NOT call vkCmdBindPipeline. */
     gm_draw_cache_t so_dc;

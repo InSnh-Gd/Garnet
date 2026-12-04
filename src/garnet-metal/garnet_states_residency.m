@@ -81,29 +81,26 @@ GARNET_INTERNAL uint64_t rdna4_v4_register_sampler_state(RDNA4SamplerState *smp,
     if (token != 0ull) {
         uint32_t slot = (uint32_t)(token & 0xFFFFFFFFull);
         if (!slot) return 0ull;
-        pthread_mutex_lock(&g_smpRegMu);
-        BOOL already = (smp->_v4ResId == token);
-        if (!already) {
-            smp->_v4ResId = token;
-            if (!g_v4Samplers) g_v4Samplers = [NSMapTable strongToWeakObjectsMapTable];
-            [g_v4Samplers setObject:smp forKey:@((uint64_t)slot)];
+        if (__atomic_load_n(&smp->_v4ResId, __ATOMIC_ACQUIRE) == token) {
+            return token;
         }
-        pthread_mutex_unlock(&g_smpRegMu);
-        if (!already && smp->_smp != VK_NULL_HANDLE) {
+        if (smp->_smp != VK_NULL_HANDLE) {
             rdna4_v4_bindless_write_sampler_triad(slot, smp->_smp,
                                                   smp->_smpCmp ?: smp->_smp,
                                                   smp->_smpInt ?: smp->_smp);
         }
+        pthread_mutex_lock(&g_smpRegMu);
+        if (__atomic_load_n(&smp->_v4ResId, __ATOMIC_RELAXED) != token) {
+            if (!g_v4Samplers) g_v4Samplers = [NSMapTable strongToWeakObjectsMapTable];
+            [g_v4Samplers setObject:smp forKey:@((uint64_t)slot)];
+            __atomic_store_n(&smp->_v4ResId, token, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&g_smpRegMu);
         return token;
     }
 
-    pthread_mutex_lock(&g_smpRegMu);
-    if (smp->_v4ResId) {
-        uint64_t existing = smp->_v4ResId;
-        pthread_mutex_unlock(&g_smpRegMu);
-        return existing;
-    }
-    pthread_mutex_unlock(&g_smpRegMu);
+    uint64_t fast = __atomic_load_n(&smp->_v4ResId, __ATOMIC_ACQUIRE);
+    if (fast) return fast;
 
     uint32_t slot = gm_bindless_heap_alloc(&RDNA4R.samplerBindlessHeap,
                                            atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire));
@@ -120,16 +117,16 @@ GARNET_INTERNAL uint64_t rdna4_v4_register_sampler_state(RDNA4SamplerState *smp,
     }
 
     pthread_mutex_lock(&g_smpRegMu);
-    if (smp->_v4ResId) {
-        uint64_t winner = smp->_v4ResId;
+    uint64_t winner = __atomic_load_n(&smp->_v4ResId, __ATOMIC_RELAXED);
+    if (winner) {
         pthread_mutex_unlock(&g_smpRegMu);
         gm_bindless_heap_retire(&RDNA4R.samplerBindlessHeap, slot,
                                 atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire));
         return winner;
     }
-    smp->_v4ResId = encoded;
     if (!g_v4Samplers) g_v4Samplers = [NSMapTable strongToWeakObjectsMapTable];
     [g_v4Samplers setObject:smp forKey:@((uint64_t)slot)];
+    __atomic_store_n(&smp->_v4ResId, encoded, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_smpRegMu);
 
     return encoded;
@@ -153,7 +150,10 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
     }
 }
 
-@implementation RDNA4SamplerState
+@implementation RDNA4SamplerState {
+    VkSampler _smpAlt;
+    VkSampler _smpAltCmp;
+}
 
 + (void)load {
     const char *n[] = { "MTLSamplerState", "MTLSamplerStateSPI" };
@@ -188,15 +188,20 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
 
 - (void)dealloc {
     pthread_mutex_lock(&g_smpRegMu);
-    uint64_t rid = _v4ResId;
-    _v4ResId = 0ull;
+    uint64_t rid = __atomic_exchange_n(&_v4ResId, 0ull, __ATOMIC_ACQ_REL);
     uint32_t slot = (uint32_t)(rid & 0xFFFFFFFFull);
     if (slot) [g_v4Samplers removeObjectForKey:@((uint64_t)slot)];
+    VkSampler alt = _smpAlt;
+    VkSampler altCmp = _smpAltCmp;
+    _smpAlt = VK_NULL_HANDLE;
+    _smpAltCmp = VK_NULL_HANDLE;
     pthread_mutex_unlock(&g_smpRegMu);
     if (slot) rdna4_v4_release_constexpr_sampler(slot, VK_NULL_HANDLE);
     if (_smp != VK_NULL_HANDLE) gm_sampler_release(&RDNA4R.samplerMgr, _smp);
     if (_smpCmp != VK_NULL_HANDLE) gm_sampler_release(&RDNA4R.samplerMgr, _smpCmp);
     if (_smpInt != VK_NULL_HANDLE) gm_sampler_release(&RDNA4R.samplerMgr, _smpInt);
+    if (alt != VK_NULL_HANDLE) gm_sampler_release(&RDNA4R.samplerMgr, alt);
+    if (altCmp != VK_NULL_HANDLE) gm_sampler_release(&RDNA4R.samplerMgr, altCmp);
 }
 
 - (id)device { return _dev; }
@@ -211,14 +216,35 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
 
 - (VkSampler)rdna4SamplerComparison:(BOOL)cmp normalizedCoordinates:(BOOL)norm error:(NSError **)err {
     (void)err;
-    if (cmp && norm && _smpCmp != VK_NULL_HANDLE) return _smpCmp;
-    if (!cmp && norm && _smp != VK_NULL_HANDLE) return _smp;
+    const BOOL sameNorm = ((norm ? 1u : 0u) == (_key.normalized_coords ? 1u : 0u));
+    if (sameNorm) {
+        if (cmp && _smpCmp != VK_NULL_HANDLE) return _smpCmp;
+        if (!cmp && _smp != VK_NULL_HANDLE) return _smp;
+    }
+    VkSampler *slotPtr = cmp ? &_smpAltCmp : &_smpAlt;
+    pthread_mutex_lock(&g_smpRegMu);
+    VkSampler cached = *slotPtr;
+    pthread_mutex_unlock(&g_smpRegMu);
+    if (cached != VK_NULL_HANDLE) return cached;
+
     gm_sampler_key_t k = _key;
     k.normalized_coords = norm ? 1u : 0u;
     k.is_compare_variant = cmp ? 1u : 0u;
     if (cmp && k.compare_func == 0u) k.compare_func = 1u; /* MTLCompareFunctionLess */
     VkSampler out = VK_NULL_HANDLE;
-    if (RDNA4R.ok && gm_sampler_acquire(&RDNA4R.samplerMgr, &k, &out) == VK_SUCCESS) return out;
+    if (RDNA4R.ok && gm_sampler_acquire(&RDNA4R.samplerMgr, &k, &out) == VK_SUCCESS && out != VK_NULL_HANDLE) {
+        VkSampler drop = VK_NULL_HANDLE;
+        pthread_mutex_lock(&g_smpRegMu);
+        if (*slotPtr != VK_NULL_HANDLE) {
+            drop = out;
+            out = *slotPtr;
+        } else {
+            *slotPtr = out;
+        }
+        pthread_mutex_unlock(&g_smpRegMu);
+        if (drop != VK_NULL_HANDLE) gm_sampler_release(&RDNA4R.samplerMgr, drop);
+        return out;
+    }
     return cmp ? (_smpCmp ?: _smp) : _smp;
 }
 

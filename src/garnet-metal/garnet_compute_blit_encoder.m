@@ -2124,6 +2124,8 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         return;
     }
     [_cb rdna4Retain:t];
+    [_cb rdna4IOWritten:t];
+    rdna4_tex_sync_host_upload(_vkCmd, t);
     const RDNA4Fmt *f = rdna4_fmt(t->_pf);
     VkImageAspectFlags asp = f ? f->barrierAspect : VK_IMAGE_ASPECT_COLOR_BIT;
     VkImageLayout dstLay = rdna4_use_layout(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -2131,8 +2133,12 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     VkImageLayout endLay = rdna4_use_layout(t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     rdna4_tex_to(_vkCmd, t, dstLay);
 
+    const uint32_t baseLevel = (uint32_t)t->_parentLevel;
+    const uint32_t baseSlice = (uint32_t)t->_parentSlice;
+    const uint32_t layerCount = (uint32_t)(t->_arr ?: 1);
+    const uint32_t mipCount = (uint32_t)t->_mips;
     int32_t mw = (int32_t)(t->_w ?: 1), mh = (int32_t)(t->_h ?: 1), md = (int32_t)(t->_d ?: 1);
-    for (uint32_t lv = 1u; lv < (uint32_t)t->_mips; ++lv) {
+    for (uint32_t lv = 1u; lv < mipCount; ++lv) {
         VkImageMemoryBarrier toSrc = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -2142,7 +2148,7 @@ static BOOL gm_sdma_blit_env_disabled(void) {
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .image = t->_img,
-            .subresourceRange = { asp, lv - 1u, 1u, 0u, (uint32_t)(t->_arr ?: 1) },
+            .subresourceRange = { asp, baseLevel + lv - 1u, 1u, baseSlice, layerCount },
         };
         RDNA4R.coreDev.vk.cmd_pipeline_barrier(_vkCmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                                VK_PIPELINE_STAGE_TRANSFER_BIT, 0u,
@@ -2151,9 +2157,9 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         int32_t nh = mh > 1 ? mh / 2 : 1;
         int32_t nd = md > 1 ? md / 2 : 1;
         VkImageBlit blit = {
-            .srcSubresource = { asp, lv - 1u, 0u, (uint32_t)(t->_arr ?: 1) },
+            .srcSubresource = { asp, baseLevel + lv - 1u, baseSlice, layerCount },
             .srcOffsets = { { 0, 0, 0 }, { mw, mh, md } },
-            .dstSubresource = { asp, lv, 0u, (uint32_t)(t->_arr ?: 1) },
+            .dstSubresource = { asp, baseLevel + lv, baseSlice, layerCount },
             .dstOffsets = { { 0, 0, 0 }, { nw, nh, nd } },
         };
         RDNA4R.coreDev.vk.cmd_blit_image(_vkCmd, t->_img, srcLay,
@@ -2161,38 +2167,51 @@ static BOOL gm_sdma_blit_env_disabled(void) {
                                          1u, &blit, VK_FILTER_LINEAR);
         mw = nw; mh = nh; md = nd;
     }
-    VkImageMemoryBarrier lastToSrc = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-        .oldLayout = dstLay,
-        .newLayout = endLay,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = t->_img,
-        .subresourceRange = { asp, (uint32_t)(t->_mips - 1u), 1u, 0u, (uint32_t)(t->_arr ?: 1) },
-    };
-    RDNA4R.coreDev.vk.cmd_pipeline_barrier(_vkCmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                           VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                           0u, 0u, NULL, 0u, NULL, 1u, &lastToSrc);
-    VkImageMemoryBarrier prevToRead = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-        .oldLayout = srcLay,
-        .newLayout = endLay,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = t->_img,
-        .subresourceRange = { asp, 0u, (uint32_t)(t->_mips - 1u), 0u, (uint32_t)(t->_arr ?: 1) },
-    };
-    RDNA4R.coreDev.vk.cmd_pipeline_barrier(_vkCmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                           VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                           0u, 0u, NULL, 0u, NULL, 1u, &prevToRead);
     RDNA4Texture *root = t;
     while (root && root->_parentTex) root = root->_parentTex;
-    if (root) root->_layout = endLay;
-    t->_layout = endLay;
+    /* Transition the blitted subrange back to dstLay first if this is a sub-view, then
+     * transition the whole root image uniformly to endLay so root->_layout stays exact. */
+    VkImageMemoryBarrier prevToEnd = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+        .oldLayout = srcLay,
+        .newLayout = (root && (baseLevel > 0u || baseSlice > 0u || mipCount < root->_mips || layerCount < root->_arr))
+                         ? dstLay : endLay,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = t->_img,
+        .subresourceRange = { asp, baseLevel, mipCount - 1u, baseSlice, layerCount },
+    };
+    RDNA4R.coreDev.vk.cmd_pipeline_barrier(_vkCmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                           VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                           0u, 0u, NULL, 0u, NULL, 1u, &prevToEnd);
+    if (root && (baseLevel > 0u || baseSlice > 0u || mipCount < root->_mips || layerCount < root->_arr)) {
+        root->_layout = dstLay;
+        root->_layoutTracker.current_layout = dstLay;
+        rdna4_tex_mark_written(t);
+        rdna4_tex_to(_vkCmd, root, endLay);
+    } else {
+        VkImageMemoryBarrier lastToEnd = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .oldLayout = dstLay,
+            .newLayout = endLay,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = t->_img,
+            .subresourceRange = { asp, baseLevel + mipCount - 1u, 1u, baseSlice, layerCount },
+        };
+        RDNA4R.coreDev.vk.cmd_pipeline_barrier(_vkCmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                               VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                               0u, 0u, NULL, 0u, NULL, 1u, &lastToEnd);
+        if (root) {
+            root->_layout = endLay;
+            root->_layoutTracker.current_layout = endLay;
+        }
+        t->_layout = endLay;
+    }
     rdna4_tex_mark_written(t);
     _blittedAny = YES;
     _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_BLIT;

@@ -676,35 +676,37 @@ void rdna4_sdmadcc_default(void) {
         RDNA4LOG("sdmadcc: DEFAULT SKIPPED - GC BASE_IDX 0 did not resolve");
         return;
     }
-    amdgpu::ScopedGfxOffGuard gfxGuard(dev);
-    if (!gfxGuard.ok()) {
-        RDNA4LOG("sdmadcc: DEFAULT SKIPPED - GFXOFF guard failed (0x%x)", gfxGuard.status());
-        return;
-    }
-    const uint32_t gcBase0 = dev.ip.getBase(amdgpu::IPBlock::GC, 0);
-    const uint32_t reg0 = gcBase0 + RDNA4_SDMA0_DCC_CNTL_OFF;
-    const uint32_t before = d->mmioRead32(reg0);
-    if (before != 0xFFFFFFFFu) {
-        if (!gSdmaDccCaptured) {
-            gSdmaDccRestore = before;
-            gSdmaDccCaptured = true;
-        }
-        const uint32_t target = rdna4_sdma_dcc_cleared(before);
-        d->mmioWrite32(reg0, target);
-        gSdmaDccDefaultDone = true;
-        (void)d->mmioRead32(reg0);
-    }
-    if (dev.ip.isResolved(amdgpu::IPBlock::SDMA1)) {
-        const uint32_t reg1 = gcBase0 + RDNA4_SDMA1_DCC_CNTL_OFF;
-        const uint32_t before1 = d->mmioRead32(reg1);
-        if (before1 != 0xFFFFFFFFu) {
-            if (!gSdma1DccCaptured) {
-                gSdma1DccRestore = before1;
-                gSdma1DccCaptured = true;
+    {
+        amdgpu::ScopedGfxOffGuard gfxGuard(dev);
+        if (!gfxGuard.ok()) {
+            RDNA4LOG("sdmadcc: DEFAULT SKIPPED - GFXOFF guard failed (0x%x)", gfxGuard.status());
+        } else {
+            const uint32_t gcBase0 = dev.ip.getBase(amdgpu::IPBlock::GC, 0);
+            const uint32_t reg0 = gcBase0 + RDNA4_SDMA0_DCC_CNTL_OFF;
+            const uint32_t before = d->mmioRead32(reg0);
+            if (before != 0xFFFFFFFFu) {
+                if (!gSdmaDccCaptured) {
+                    gSdmaDccRestore = before;
+                    gSdmaDccCaptured = true;
+                }
+                const uint32_t target = rdna4_sdma_dcc_cleared(before);
+                d->mmioWrite32(reg0, target);
+                gSdmaDccDefaultDone = true;
+                (void)d->mmioRead32(reg0);
             }
-            const uint32_t target1 = rdna4_sdma_dcc_cleared(before1);
-            d->mmioWrite32(reg1, target1);
-            (void)d->mmioRead32(reg1);
+            if (dev.ip.isResolved(amdgpu::IPBlock::SDMA1)) {
+                const uint32_t reg1 = gcBase0 + RDNA4_SDMA1_DCC_CNTL_OFF;
+                const uint32_t before1 = d->mmioRead32(reg1);
+                if (before1 != 0xFFFFFFFFu) {
+                    if (!gSdma1DccCaptured) {
+                        gSdma1DccRestore = before1;
+                        gSdma1DccCaptured = true;
+                    }
+                    const uint32_t target1 = rdna4_sdma_dcc_cleared(before1);
+                    d->mmioWrite32(reg1, target1);
+                    (void)d->mmioRead32(reg1);
+                }
+            }
         }
     }
     d->release();
@@ -858,8 +860,17 @@ bool GarnetDriver::start(IOService *provider) {
     bar0Verified = verifyBar0VsMmWindow();
     setProperty("Garnet,ApertureCheck", bar0Verified ? "match" : "mismatch");
     if (!bar0Verified) {
-        RDNA4LOG("start: BAR0 vs MM window verification failed — latching bar0 conflict");
+        RDNA4LOG("start: BAR0 vs MM window verification failed — dropping BAR0 and aborting bringup");
         amdgpu::n1c_latch_bar0_conflict(true);
+        bar0Phys = 0ull;
+        bar0Limit = 0ull;
+        vramBase = 0ull;
+        unmapBars();
+        garnet_boot_deadline_disarm();
+        release_driver_slot(this);
+        gpuIndex = garnet_inst::kInvalidGpuIndex;
+        garnet_boot_cancel(this);
+        return false;
     }
     const uint64_t tAfterBar0 = core_now_ns();
 
