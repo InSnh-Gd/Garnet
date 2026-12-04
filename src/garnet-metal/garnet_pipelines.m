@@ -736,7 +736,7 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
             MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[i];
             if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
             const RDNA4Fmt *f = rdna4_fmt(ca.pixelFormat);
-            if (!f || (f->flags & RDNA4F_BC)) {
+            if (!f || ca.pixelFormat == MTLPixelFormatA8Unorm || (f->flags & (RDNA4F_A8 | RDNA4F_BC))) {
                 if (vk->destroy_shader_module) {
                     if (vsMod != VK_NULL_HANDLE) vk->destroy_shader_module(RDNA4R.dev, vsMod, NULL);
                     if (fsMod != VK_NULL_HANDLE) vk->destroy_shader_module(RDNA4R.dev, fsMod, NULL);

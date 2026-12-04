@@ -937,16 +937,17 @@ static BOOL gm_v4_fill_set0_desc_buf_slice_ex(id dev,
                 int useZero = 0;
                 uint64_t align = (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ? minUboAlign : minSsboAlign;
                 uint64_t maxR  = (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ? maxUboRange : maxSsboRange;
-                if (rdna4x_v4_compute_set0_buf_window(0ull,
+                const uint64_t vkBase = slots->bufs[b->slot_index].vk_offset;
+                if (rdna4x_v4_compute_set0_buf_window(vkBase,
                                                       slots->bufs[b->slot_index].offset,
                                                       slots->bufs[b->slot_index].length,
                                                       align, maxR,
                                                       &vkOff, &vkRng, &residual, &useZero) && !useZero) {
-                    const uint64_t bufLen = slots->bufs[b->slot_index].length;
-                    const uint64_t remLen = (vkOff < bufLen) ? (bufLen - vkOff) : 0ull;
+                    const uint64_t bufEnd = vkBase + slots->bufs[b->slot_index].length;
+                    const uint64_t remLen = (vkOff < bufEnd) ? (bufEnd - vkOff) : 0ull;
                     const uint64_t effRng = vkRng ? vkRng : remLen;
                     if (effRng > 0ull) {
-                        bufVa = slots->bufs[b->slot_index].gpu_va + vkOff;
+                        bufVa = (slots->bufs[b->slot_index].gpu_va - vkBase) + vkOff;
                         rng = (VkDeviceSize)effRng;
                     }
                 }
@@ -1154,7 +1155,7 @@ static BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, id dev,
                 int useZero = 0;
                 uint64_t align = (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ? minUboAlign : minSsboAlign;
                 uint64_t maxR  = (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ? maxUboRange : maxSsboRange;
-                if (rdna4x_v4_compute_set0_buf_window(0ull,
+                if (rdna4x_v4_compute_set0_buf_window(slots->bufs[b->slot_index].vk_offset,
                                                       slots->bufs[b->slot_index].offset,
                                                       slots->bufs[b->slot_index].length,
                                                       align, maxR,
@@ -1584,10 +1585,13 @@ GARNET_INTERNAL BOOL rdna4_v4_bind_set0(RDNA4CommandBuffer *cb, id dev, VkComman
             if (st && b->slot_index < 31u && ((st->bufMask >> b->slot_index) & 1u)) {
                 VkBuffer sb = st->buf[b->slot_index].vkBuf ? st->buf[b->slot_index].vkBuf : st->buf[b->slot_index].buf;
                 if (sb != VK_NULL_HANDLE) {
+                    const uint64_t vkBase = st->buf[b->slot_index].b
+                        ? (uint64_t)[st->buf[b->slot_index].b rdna4VkOffset] : 0ull;
+                    const uint64_t mOff = st->buf[b->slot_index].off;
                     vkb = sb;
-                    off = (VkDeviceSize)st->buf[b->slot_index].off;
+                    off = (VkDeviceSize)(vkBase + mOff);
                     uint64_t len = st->buf[b->slot_index].len;
-                    rng = (len > off) ? (VkDeviceSize)(len - off) : VK_WHOLE_SIZE;
+                    rng = (len > mOff) ? (VkDeviceSize)(len - mOff) : VK_WHOLE_SIZE;
                 }
             }
             if (vkb == VK_NULL_HANDLE) continue;
@@ -1790,6 +1794,7 @@ GARNET_INTERNAL void rdna4_stage_set_buf(gm_stage_slots_t *st, uint32_t idx,
     s->buf_id = (uintptr_t)(__bridge void *)buf;
     s->vk_buf = [buf vkBuffer];
     s->gpu_va = [buf rdna4InternalGpuAddress];
+    s->vk_offset = (uint64_t)[buf rdna4VkOffset];
     s->offset = off;
     s->length = (uint64_t)buf->_len;
     s->backing_gen = [buf rdna4BackingGen];

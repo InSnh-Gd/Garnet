@@ -817,7 +817,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
         gm_cb_note_iosurface_write(&_core, [t rdna4IOSLinear] ? true : false);
     }
     if (![_iow containsObject:t]) [_iow addObject:t];
-    if ((_eventSegments.count > 0u || _isMetal4) && ![_eventDirty containsObject:t]) {
+    if (![_eventDirty containsObject:t]) {
         [_eventDirty addObject:t];
     }
 }
@@ -873,6 +873,10 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
 - (BOOL)rdna4SealCurrentEventSegment {
     if (!_curSegment) return YES;
     if (_recording && _vk != VK_NULL_HANDLE) {
+        if (_eventDirty.count) {
+            [self rdna4FlushEventWrites:_vk];
+            if (_encErr) return NO;
+        }
         if (RDNA4R.ok && RDNA4R.coreDev.vk.end_command_buffer) {
             VkResult er = RDNA4R.coreDev.vk.end_command_buffer(_vk);
             if (er != VK_SUCCESS) {
@@ -1228,10 +1232,15 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
                 return;
             }
         }
-        if (seg->signals.count && !_iowPublished && _iow.count) {
+        if (seg->signals.count && _iow.count) {
             _pser = _pser ? _pser : gm_memory_pool_next_serial(&RDNA4P.core);
             gm_cb_publish_iosurfaces(self, _iow, _pser);
-            _iowPublished = YES;
+            BOOL moreWork = NO;
+            for (NSUInteger j = i + 1u; j < _eventSegments.count; ++j) {
+                RDNA4CommandSegment *nxt = _eventSegments[j];
+                if (nxt && (nxt->_vk != VK_NULL_HANDLE || nxt->hostOnly)) { moreWork = YES; break; }
+            }
+            if (!moreWork) _iowPublished = YES;
         }
         for (NSArray *sig in seg->signals) {
             if (sig.count >= 2) rdna4_event_set_value(sig[0], [sig[1] unsignedLongLongValue]);

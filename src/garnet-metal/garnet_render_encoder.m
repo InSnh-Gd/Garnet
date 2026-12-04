@@ -1176,7 +1176,23 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             .pDependencies = deps,
         };
         if (RDNA4R.coreDev.vk.create_render_pass(RDNA4R.dev, &rpci, NULL, &_contRp) == VK_SUCCESS) {
-            [_cb rdna4DeferFramebuffer:VK_NULL_HANDLE renderPass:_contRp];
+            VkFramebuffer contFb = VK_NULL_HANDLE;
+            if (RDNA4R.coreDev.vk.create_framebuffer) {
+                VkFramebufferCreateInfo fbci = {
+                    .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                    .renderPass = _contRp,
+                    .attachmentCount = _attCount,
+                    .pAttachments = _attViews,
+                    .width = _rtW ?: 1u,
+                    .height = _rtH ?: 1u,
+                    .layers = _rtLayers ?: 1u,
+                };
+                if (RDNA4R.coreDev.vk.create_framebuffer(RDNA4R.dev, &fbci, NULL, &contFb) == VK_SUCCESS &&
+                    contFb != VK_NULL_HANDLE) {
+                    _fb = contFb;
+                }
+            }
+            [_cb rdna4DeferFramebuffer:contFb renderPass:_contRp];
         }
     }
     VkRenderPass useRp = (_contRp != VK_NULL_HANDLE) ? _contRp : _rp;
@@ -1210,6 +1226,13 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     const VkImageLayout want = rdna4_use_layout(t, semWant);
     const uint64_t cbId = _cb ? _cb->_core.cb_id : 0ull;
     const BOOL needUpload = rdna4_tex_needs_host_upload_for_cb(t, cbId);
+    if (trk->_vsOwned && trk->_vsId) {
+        const VkImageLayout liveLay = rdna4_vs_get_layout(trk->_vsId);
+        if (liveLay != VK_IMAGE_LAYOUT_UNDEFINED) {
+            trk->_layout = liveLay;
+            trk->_layoutTracker.current_layout = liveLay;
+        }
+    }
     const VkImageLayout curLay = trk->_layout;
     const BOOL unified = gm_dr_unified_layouts_enabled(&RDNA4R.coreDev) ? YES : NO;
 
@@ -1469,7 +1492,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     if (RDNA4R.coreDev.vk.create_render_pass(RDNA4R.dev, &rpci, NULL, &fresh) == VK_SUCCESS && fresh != VK_NULL_HANDLE) {
         _rp = fresh;
         VkFramebuffer freshFb = VK_NULL_HANDLE;
-        if (_fb == VK_NULL_HANDLE && RDNA4R.coreDev.vk.create_framebuffer) {
+        if (RDNA4R.coreDev.vk.create_framebuffer) {
             VkFramebufferCreateInfo fbci = {
                 .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
                 .renderPass = fresh,
@@ -1497,9 +1520,12 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     }
     uint32_t ci = _colorRefs[colorAttachmentIndex].attachment;
     if (ci < _attCount) {
-        BOOL hasRes = (_resolveRefs[colorAttachmentIndex].attachment != VK_ATTACHMENT_UNUSED);
-        _attDescs[ci].storeOp = hasRes ? VK_ATTACHMENT_STORE_OP_STORE : gm_mtl_store_op(storeAction, NO);
-        [self rdna4RebuildInitialRenderPass];
+        /* Preserve STORE on non-memoryless attachments so mid-pass splits never discard draws. */
+        if (_attDescs[ci].storeOp != VK_ATTACHMENT_STORE_OP_STORE) {
+            BOOL hasRes = (_resolveRefs[colorAttachmentIndex].attachment != VK_ATTACHMENT_UNUSED);
+            _attDescs[ci].storeOp = hasRes ? VK_ATTACHMENT_STORE_OP_STORE : gm_mtl_store_op(storeAction, NO);
+            [self rdna4RebuildInitialRenderPass];
+        }
     }
 }
 
@@ -1515,8 +1541,10 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         return;
     }
     if (_dsRef.attachment >= _attCount) return;
-    _attDescs[_dsRef.attachment].storeOp = gm_mtl_store_op(storeAction, NO);
-    [self rdna4RebuildInitialRenderPass];
+    if (_attDescs[_dsRef.attachment].storeOp != VK_ATTACHMENT_STORE_OP_STORE) {
+        _attDescs[_dsRef.attachment].storeOp = gm_mtl_store_op(storeAction, NO);
+        [self rdna4RebuildInitialRenderPass];
+    }
 }
 
 - (void)setDepthStoreActionOptions:(MTLStoreActionOptions)storeActionOptions { (void)storeActionOptions; }
@@ -1529,8 +1557,10 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         return;
     }
     if (_dsRef.attachment >= _attCount) return;
-    _attDescs[_dsRef.attachment].stencilStoreOp = gm_mtl_store_op(storeAction, NO);
-    [self rdna4RebuildInitialRenderPass];
+    if (_attDescs[_dsRef.attachment].stencilStoreOp != VK_ATTACHMENT_STORE_OP_STORE) {
+        _attDescs[_dsRef.attachment].stencilStoreOp = gm_mtl_store_op(storeAction, NO);
+        [self rdna4RebuildInitialRenderPass];
+    }
 }
 
 - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)storeActionOptions { (void)storeActionOptions; }
@@ -2095,21 +2125,24 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
     }
     _ws2dCandidate = NO;
     if (_vkCmd == VK_NULL_HANDLE) return NO;
-    if (_pso && [_pso fetch] && !_fetch) {
-        _fetch = YES;
-        _useDynamicRendering = NO;
+    const BOOL psoFetch = (_pso && [_pso fetch]) ? YES : NO;
+    if (psoFetch != _fetch) {
+        _fetch = psoFetch;
+        if (_fetch) _useDynamicRendering = NO;
         if (_inPass) [self rdna4EndPass];
+        const VkImageLayout targetLay = (_fetch || RDNA4R.unifiedLayouts)
+            ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         for (uint32_t i = 0u; i < _colorCount && i < 8u; ++i) {
             uint32_t ci = _colorRefs[i].attachment;
             if (ci < _attCount) {
-                _colorRefs[i].layout = VK_IMAGE_LAYOUT_GENERAL;
-                _attDescs[ci].initialLayout = VK_IMAGE_LAYOUT_GENERAL;
-                _attDescs[ci].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+                _colorRefs[i].layout = targetLay;
+                _attDescs[ci].initialLayout = targetLay;
+                _attDescs[ci].finalLayout = targetLay;
             }
         }
         if (!RDNA4R.unifiedLayouts) {
             for (RDNA4Texture *t in _passAtts) {
-                if (![t rdna4IsDS]) rdna4_tex_to(_vkCmd, t, VK_IMAGE_LAYOUT_GENERAL);
+                if (![t rdna4IsDS]) rdna4_tex_to(_vkCmd, t, targetLay);
             }
         }
         if (!_passStartedOnce) {
@@ -2261,7 +2294,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
                     if (mSlot < GM_STAGE_MAX_BUFS && ((_vslots.buf_mask >> mSlot) & 1u) &&
                         _vslots.bufs[mSlot].vk_buf != VK_NULL_HANDLE) {
                         vkb = _vslots.bufs[mSlot].vk_buf;
-                        off = (VkDeviceSize)_vslots.bufs[mSlot].offset;
+                        off = (VkDeviceSize)(_vslots.bufs[mSlot].vk_offset + _vslots.bufs[mSlot].offset);
                         bid = _vslots.bufs[mSlot].buf_id;
                         bgen = _vslots.bufs[mSlot].backing_gen;
                     }
@@ -2407,7 +2440,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
     [_cb rdna4TouchManaged:ib];
     _cb->_core.segment_work_mask |= GM_SEG_WORK_RENDER_DRAW | GM_SEG_WORK_RENDER_INDIRECT;
     if (RDNA4R.coreDev.vk.cmd_draw_indirect) {
-        RDNA4R.coreDev.vk.cmd_draw_indirect(_vkCmd, [ib vkBuffer], (VkDeviceSize)indirectBufferOffset, 1u, 16u);
+        RDNA4R.coreDev.vk.cmd_draw_indirect(_vkCmd, [ib vkBuffer], [ib rdna4VkOffset] + (VkDeviceSize)indirectBufferOffset, 1u, 16u);
     }
 }
 
@@ -2436,9 +2469,10 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
     [_cb rdna4TouchManaged:ib];
     VkIndexType vkit = (indexType == MTLIndexTypeUInt32) ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
     uint32_t gen = [ib rdna4BackingGen];
-    if (gm_draw_cache_bind_ib(&_dc, [ib vkBuffer], (uint64_t)indexBufferOffset, gen, vkit) &&
+    const VkDeviceSize ibVkOff = [ib rdna4VkOffset] + (VkDeviceSize)indexBufferOffset;
+    if (gm_draw_cache_bind_ib(&_dc, [ib vkBuffer], (uint64_t)ibVkOff, gen, vkit) &&
         RDNA4R.coreDev.vk.cmd_bind_index_buffer) {
-        RDNA4R.coreDev.vk.cmd_bind_index_buffer(_vkCmd, [ib vkBuffer], (VkDeviceSize)indexBufferOffset, vkit);
+        RDNA4R.coreDev.vk.cmd_bind_index_buffer(_vkCmd, [ib vkBuffer], ibVkOff, vkit);
     }
     _cb->_core.segment_work_mask |= GM_SEG_WORK_RENDER_DRAW | GM_SEG_WORK_RENDER_INDEX;
     if (RDNA4R.coreDev.vk.cmd_draw_indexed) {
@@ -2458,13 +2492,14 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
     [_cb rdna4TouchManaged:ib];
     [_cb rdna4TouchManaged:ind];
     VkIndexType vkit = (indexType == MTLIndexTypeUInt32) ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
-    if (gm_draw_cache_bind_ib(&_dc, [ib vkBuffer], (uint64_t)indexBufferOffset, [ib rdna4BackingGen], vkit) &&
+    const VkDeviceSize ibVkOff = [ib rdna4VkOffset] + (VkDeviceSize)indexBufferOffset;
+    if (gm_draw_cache_bind_ib(&_dc, [ib vkBuffer], (uint64_t)ibVkOff, [ib rdna4BackingGen], vkit) &&
         RDNA4R.coreDev.vk.cmd_bind_index_buffer) {
-        RDNA4R.coreDev.vk.cmd_bind_index_buffer(_vkCmd, [ib vkBuffer], (VkDeviceSize)indexBufferOffset, vkit);
+        RDNA4R.coreDev.vk.cmd_bind_index_buffer(_vkCmd, [ib vkBuffer], ibVkOff, vkit);
     }
     _cb->_core.segment_work_mask |= GM_SEG_WORK_RENDER_DRAW | GM_SEG_WORK_RENDER_INDEX | GM_SEG_WORK_RENDER_INDIRECT;
     if (RDNA4R.coreDev.vk.cmd_draw_indexed_indirect) {
-        RDNA4R.coreDev.vk.cmd_draw_indexed_indirect(_vkCmd, [ind vkBuffer], (VkDeviceSize)indirectBufferOffset, 1u, 20u);
+        RDNA4R.coreDev.vk.cmd_draw_indexed_indirect(_vkCmd, [ind vkBuffer], [ind rdna4VkOffset] + (VkDeviceSize)indirectBufferOffset, 1u, 20u);
     }
 }
 
@@ -2642,7 +2677,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
         [_cb rdna4TouchManaged:ib];
         _cb->_core.segment_work_mask |= GM_SEG_WORK_RENDER_DRAW | GM_SEG_WORK_RENDER_INDIRECT;
         if (RDNA4R.coreDev.vk.cmd_draw_indirect) {
-            RDNA4R.coreDev.vk.cmd_draw_indirect(_vkCmd, [ib vkBuffer], (VkDeviceSize)indirectBufferOffset,
+            RDNA4R.coreDev.vk.cmd_draw_indirect(_vkCmd, [ib vkBuffer], [ib rdna4VkOffset] + (VkDeviceSize)indirectBufferOffset,
                                                 1u, (uint32_t)sizeof(VkDrawIndirectCommand));
         }
     }
@@ -2682,7 +2717,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
         [_cb rdna4TouchManaged:ib];
         _cb->_core.segment_work_mask |= GM_SEG_WORK_RENDER_DRAW | GM_SEG_WORK_RENDER_INDIRECT;
         if (RDNA4R.coreDev.vk.cmd_draw_indirect) {
-            RDNA4R.coreDev.vk.cmd_draw_indirect(_vkCmd, [ib vkBuffer], (VkDeviceSize)indirectBufferOffset,
+            RDNA4R.coreDev.vk.cmd_draw_indirect(_vkCmd, [ib vkBuffer], [ib rdna4VkOffset] + (VkDeviceSize)indirectBufferOffset,
                                                 1u, (uint32_t)sizeof(VkDrawIndirectCommand));
         }
     }
@@ -2693,15 +2728,20 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 /* ---- Synchronization, residency, counters, and debug ---- */
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
     [_cb rdna4UseResource:resource usage:usage];
+    if ([resource isKindOfClass:RDNA4Texture.class]) {
+        RDNA4Texture *t = (RDNA4Texture *)resource;
+        if (usage & MTLResourceUsageWrite) [_cb rdna4IOWritten:t];
+        [self rdna4TransitionBoundTexture:t];
+    }
 }
 
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
     (void)stages;
-    [_cb rdna4UseResource:resource usage:usage];
+    [self useResource:resource usage:usage];
 }
 
 - (void)useResources:(const id<MTLResource> *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage {
-    for (NSUInteger i = 0; i < count; ++i) [_cb rdna4UseResource:resources[i] usage:usage];
+    for (NSUInteger i = 0; i < count; ++i) [self useResource:resources[i] usage:usage];
 }
 
 - (void)useResources:(const id<MTLResource> *)resources count:(NSUInteger)count
@@ -2711,7 +2751,20 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 }
 
 - (void)useHeap:(id<MTLHeap>)heap {
-    if (heap) { [_cb rdna4Retain:heap]; [_cb rdna4MarkGlobalManagedDrain]; }
+    if (!heap) return;
+    [_cb rdna4Retain:heap];
+    [_cb rdna4MarkGlobalManagedDrain];
+    if ([heap isKindOfClass:RDNA4Heap.class]) {
+        for (id child in [(RDNA4Heap *)heap rdna4LiveResources]) {
+            if ([child isKindOfClass:RDNA4Texture.class]) {
+                RDNA4Texture *t = (RDNA4Texture *)child;
+                if (!__atomic_load_n(&t->_hpAl, __ATOMIC_ACQUIRE)) {
+                    [_cb rdna4TouchLinearTexture:t];
+                    [self rdna4TransitionBoundTexture:t];
+                }
+            }
+        }
+    }
 }
 
 - (void)useHeap:(id<MTLHeap>)heap stages:(MTLRenderStages)stages {

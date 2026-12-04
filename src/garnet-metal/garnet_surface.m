@@ -730,6 +730,7 @@ GARNET_INTERNAL BOOL rdna4_linimg_acquire_hostptr_ex(uint32_t sid, uint32_t plan
     VkImageCreateInfo ici = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .pNext = &extImg,
+        .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
         .imageType = VK_IMAGE_TYPE_2D,
         .format = f->vk,
         .extent = { w ? w : 1u, h ? h : 1u, 1u },
@@ -767,7 +768,9 @@ GARNET_INTERNAL BOOL rdna4_linimg_acquire_hostptr_ex(uint32_t sid, uint32_t plan
     VkMemoryRequirements mr;
     rdna4_requirements2(VK_NULL_HANDLE, img, &mr, NULL, NULL, YES);
     const VkDeviceSize alignedAlloc = (VkDeviceSize)((mr.size + 4095u) & ~4095ull);
-    if (alignedAlloc == 0u || (hostAllocBytes > 0u && alignedAlloc > ((hostAllocBytes + 4095u) & ~4095ull))) {
+    if (alignedAlloc == 0u ||
+        (mr.alignment > 1u && (((uintptr_t)hostBase) % (uintptr_t)mr.alignment) != 0u) ||
+        (hostAllocBytes > 0u && alignedAlloc > ((hostAllocBytes + 4095u) & ~4095ull))) {
         if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
         return NO;
     }

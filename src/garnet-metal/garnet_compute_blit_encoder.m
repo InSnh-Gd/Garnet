@@ -1482,8 +1482,10 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         }
         _cb->_core.segment_work_mask &= ~GARNET_SEG_DIRTY_MANAGED_SYNC;
         if (indirect) {
+            const uint64_t indVkBase = (uint64_t)[indBuf rdna4VkOffset];
             gm_compute_record_indirect_dispatch(&RDNA4R.coreDev, &_cb->_core, _vkCmd,
-                                                [indBuf vkBuffer], (uint64_t)indOff, (uint64_t)indBuf->_len,
+                                                [indBuf vkBuffer], indVkBase + (uint64_t)indOff,
+                                                indVkBase + (uint64_t)indBuf->_len,
                                                 indBuf->_sm == MTLStorageModePrivate);
         } else if (vk->cmd_dispatch) {
             uint32_t gx = exact ? (g[0] / effLocal[0] ?: 1u) : g[0];
@@ -1948,13 +1950,15 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     const BOOL envDisabled = gm_sdma_blit_env_disabled();
     const gm_sdma_blit_caps_t sdmaCaps = gm_sdma_blit_caps_from_device(
         &RDNA4R.coreDev, RDNA4R.sdmaRingFlags, envDisabled ? true : false);
+    const uint64_t srcVkBase = (uint64_t)[sb rdna4VkOffset];
+    const uint64_t dstVkBase = (uint64_t)[db rdna4VkOffset];
     const gm_sdma_copy_req_t copyReq = {
         .src           = [sb vkBuffer],
-        .src_off       = (uint64_t)soff,
-        .src_len       = (uint64_t)sb->_len,
+        .src_off       = srcVkBase + (uint64_t)soff,
+        .src_len       = srcVkBase + (uint64_t)sb->_len,
         .dst           = [db vkBuffer],
-        .dst_off       = (uint64_t)doff,
-        .dst_len       = (uint64_t)db->_len,
+        .dst_off       = dstVkBase + (uint64_t)doff,
+        .dst_len       = dstVkBase + (uint64_t)db->_len,
         .copy_size     = (uint64_t)size,
         .dst_read_only = db->_hostReadOnly ? true : false,
         .src_host_only = (sb->_mem.hostImported && !sb->_mem.devLocal) ? true : false,
@@ -1977,22 +1981,25 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     [db rdna4NotePreEncodeWrite:YES optimalTex:NO];
     [_cb rdna4TouchManaged:db];
     _cb->_core.segment_work_mask &= ~GARNET_SEG_DIRTY_MANAGED_SYNC;
-    if (((range.location & 3u) != 0u || (range.length & 3u) != 0u) && range.length > 0u) {
+    const uint64_t dstVkBase = (uint64_t)[db rdna4VkOffset];
+    const uint64_t dstVkOff = dstVkBase + (uint64_t)range.location;
+    const uint64_t dstVkLen = dstVkBase + (uint64_t)db->_len;
+    if (((dstVkOff & 3u) != 0u || (range.length & 3u) != 0u) && range.length > 0u) {
         uint8_t pat8[8];
         memset(pat8, val, sizeof(pat8));
         RDNA4Buffer *stgBuf = nil;
         NSUInteger stgOff = 0u;
         if ([_cb rdna4Bytes:pat8 length:sizeof(pat8) buffer:&stgBuf offset:&stgOff] && stgBuf) {
             gm_blit_record_fill_buffer_staged(&RDNA4R.coreDev, &_cb->_core, _vkCmd,
-                                              [db vkBuffer], (uint64_t)range.location, (uint64_t)db->_len,
+                                              [db vkBuffer], dstVkOff, dstVkLen,
                                               db->_hostReadOnly ? true : false, (uint64_t)range.length, val,
-                                              [stgBuf vkBuffer], (uint64_t)stgOff);
+                                              [stgBuf vkBuffer], (uint64_t)[stgBuf rdna4VkOffset] + (uint64_t)stgOff);
             _blittedAny = YES;
             return;
         }
     }
     gm_blit_record_fill_buffer(&RDNA4R.coreDev, &_cb->_core, _vkCmd,
-                               [db vkBuffer], (uint64_t)range.location, (uint64_t)db->_len,
+                               [db vkBuffer], dstVkOff, dstVkLen,
                                db->_hostReadOnly ? true : false, (uint64_t)range.length, val);
     _blittedAny = YES;
 }
@@ -2033,14 +2040,23 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     const RDNA4Fmt *f = rdna4_fmt(dt->_pf);
     uint32_t bpp = (f && f->bpp) ? f->bpp : 4u;
     uint32_t bd = (f && f->blockDim) ? f->blockDim : 1u;
+    const BOOL isCompQ = [_cb rdna4CurrentSegmentIsCompute];
+    const BOOL fullLvl0 = (level == 0u && slice == 0u &&
+                           origin.x == 0u && origin.y == 0u && origin.z == 0u &&
+                           size.width == dt->_w && size.height == dt->_h &&
+                           (size.depth ?: 1u) == (dt->_d ?: 1u));
+    if (!fullLvl0) {
+        rdna4_tex_sync_host_upload_for_cb(_vkCmd, dt, isCompQ, _cb ? _cb->_core.cb_id : 0ull);
+    }
     [_cb rdna4TouchLinearTexture:dt];
     VkImageLayout dstLay = rdna4_use_layout(dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    if ([_cb rdna4CurrentSegmentIsCompute]) rdna4_tex_to_compute(_vkCmd, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    if (isCompQ) rdna4_tex_to_compute(_vkCmd, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     else rdna4_tex_to(_vkCmd, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    const BOOL multiDepth = (dt->_tt == MTLTextureType3D && size.depth > 1u);
     VkBufferImageCopy bic = {
-        .bufferOffset = (VkDeviceSize)soff,
+        .bufferOffset = [sb rdna4VkOffset] + (VkDeviceSize)soff,
         .bufferRowLength = bpr ? (uint32_t)((bpr / bpp) * bd) : 0u,
-        .bufferImageHeight = (bpr && bpi) ? (uint32_t)((bpi / bpr) * bd) : 0u,
+        .bufferImageHeight = (multiDepth && bpr && bpi) ? (uint32_t)((bpi / bpr) * bd) : 0u,
         .imageSubresource = {
             .aspectMask = gm_blit_aspect(f, options),
             .mipLevel = (uint32_t)(level + dt->_parentLevel),
@@ -2099,14 +2115,15 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         if (!gm_enc_fallback_to_gfx_if_compute(_cb, &_vkCmd)) return;
     }
     const BOOL isCompQ = [_cb rdna4CurrentSegmentIsCompute];
-    rdna4_tex_sync_host_upload_for_queue(_vkCmd, st, isCompQ);
+    rdna4_tex_sync_host_upload_for_cb(_vkCmd, st, isCompQ, _cb ? _cb->_core.cb_id : 0ull);
     VkImageLayout srcLay = rdna4_use_layout(st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     if (isCompQ) rdna4_tex_to_compute(_vkCmd, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     else rdna4_tex_to(_vkCmd, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    const BOOL multiDepth = (st->_tt == MTLTextureType3D && size.depth > 1u);
     VkBufferImageCopy bic = {
-        .bufferOffset = (VkDeviceSize)doff,
+        .bufferOffset = [db rdna4VkOffset] + (VkDeviceSize)doff,
         .bufferRowLength = bpr ? (uint32_t)((bpr / bpp) * bd) : 0u,
-        .bufferImageHeight = (bpr && bpi) ? (uint32_t)((bpi / bpr) * bd) : 0u,
+        .bufferImageHeight = (multiDepth && bpr && bpi) ? (uint32_t)((bpi / bpr) * bd) : 0u,
         .imageSubresource = {
             .aspectMask = gm_blit_aspect(f, options),
             .mipLevel = (uint32_t)(level + st->_parentLevel),
@@ -2457,7 +2474,7 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     if (csb->_qp != VK_NULL_HANDLE && RDNA4R.coreDev.vk.cmd_copy_query_pool_results) {
         RDNA4R.coreDev.vk.cmd_copy_query_pool_results(
             _vkCmd, csb->_qp, (uint32_t)range.location, (uint32_t)range.length,
-            [db vkBuffer], (VkDeviceSize)destinationOffset, sizeof(uint64_t),
+            [db vkBuffer], [db rdna4VkOffset] + (VkDeviceSize)destinationOffset, sizeof(uint64_t),
             VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
     }
     _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_BLIT;

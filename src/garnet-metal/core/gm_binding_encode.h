@@ -37,6 +37,7 @@ typedef struct {
     uintptr_t        buf_id;
     VkBuffer         vk_buf;
     VkDeviceAddress  gpu_va;
+    uint64_t         vk_offset;
     uint64_t         offset;
     uint64_t         length;
     uint32_t         backing_gen;

@@ -961,7 +961,13 @@ GARNET_INTERNAL BOOL rdna4_tex_needs_host_upload_for_cb(RDNA4Texture *tex, uint6
     if (!tex) return NO;
     tex = gm_tex_root(tex);
     if (!tex || tex->_img == VK_NULL_HANDLE || tex->_gpuDirty) return NO;
-    if (tex->_bufLinear || tex->_iosLinear) return NO;
+    if (tex->_iosLinear) {
+        if (cbId == 0ull || tex->_bufLastUploadCbId != cbId) return YES;
+        return (tex->_ios && IOSurfaceGetSeed(tex->_ios) != tex->_iosLastSeed) ? YES : NO;
+    }
+    if (tex->_bufLinear) {
+        return (!tex->_hostReadOnly && (cbId == 0ull || tex->_bufLastUploadCbId != cbId)) ? YES : NO;
+    }
     if (tex->_ios && !tex->_iosLinear && !tex->_vsOwned &&
         tex->_iosStaging && tex->_iosStaging->_ptr && tex->_iosStaging->_buf != VK_NULL_HANDLE) {
         return tex->_iosInitialDirty || IOSurfaceGetSeed(tex->_ios) != tex->_iosLastSeed;
@@ -990,7 +996,46 @@ GARNET_INTERNAL void rdna4_tex_sync_host_upload_for_cb(VkCommandBuffer cmd, RDNA
     if (tex->_ios && !tex->_vsOwned && tex->_iosId) {
         rdna4_ios_wait_pending_publish(tex->_iosId);
     }
-    if (tex->_bufLinear || tex->_iosLinear) return;
+    if (tex->_iosLinear) {
+        uint32_t curSeed = tex->_ios ? IOSurfaceGetSeed(tex->_ios) : tex->_iosLastSeed;
+        if (cbId == 0ull || tex->_bufLastUploadCbId != cbId || curSeed != tex->_iosLastSeed) {
+            if (RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
+                VkMemoryBarrier mb = {
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                };
+                const VkPipelineStageFlags dstStage = isComputeQueue
+                    ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
+                    : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                RDNA4R.coreDev.vk.cmd_pipeline_barrier(
+                    cmd, VK_PIPELINE_STAGE_HOST_BIT, dstStage,
+                    0u, 1u, &mb, 0u, NULL, 0u, NULL);
+            }
+            tex->_iosLastSeed = curSeed;
+            tex->_bufLastUploadCbId = cbId;
+        }
+        return;
+    }
+    if (tex->_bufLinear) {
+        if (!tex->_hostReadOnly && (cbId == 0ull || tex->_bufLastUploadCbId != cbId)) {
+            if (RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
+                VkMemoryBarrier mb = {
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                };
+                const VkPipelineStageFlags dstStage = isComputeQueue
+                    ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
+                    : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                RDNA4R.coreDev.vk.cmd_pipeline_barrier(
+                    cmd, VK_PIPELINE_STAGE_HOST_BIT, dstStage,
+                    0u, 1u, &mb, 0u, NULL, 0u, NULL);
+            }
+            tex->_bufLastUploadCbId = cbId;
+        }
+        return;
+    }
     if (tex->_ios && !tex->_iosLinear && !tex->_vsOwned &&
         tex->_iosStaging && tex->_iosStaging->_ptr && tex->_iosStaging->_buf != VK_NULL_HANDLE) {
         uint32_t curSeed = IOSurfaceGetSeed(tex->_ios);

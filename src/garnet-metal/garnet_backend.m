@@ -1333,7 +1333,7 @@ static void gm_sync_radv_facade_from_core(void) {
                                  RDNA4R.sampleLocationCounts != 0u) ? YES : NO;
     RDNA4R.a8UnormNative = f->a8_unorm_native ? YES : NO;
     RDNA4R.nullDescriptors = f->null_descriptor ? YES : NO;
-    RDNA4R.unifiedLayouts = f->unified_image_layouts ? YES : NO;
+    RDNA4R.unifiedLayouts = gm_dr_unified_layouts_enabled(&RDNA4R.coreDev) ? YES : NO;
     RDNA4R.dynamicRendering = f->dynamic_rendering ? YES : NO;
     RDNA4R.dynamicRenderingLocalRead = f->dynamic_rendering_local_read ? YES : NO;
     RDNA4R.shaderObject = f->shader_object ? YES : NO;
