@@ -35,6 +35,7 @@ static void cleanup_dir(const char *dir) {
 static void test_per_stage_lifecycle_and_binary_cache(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
+    mock_vk_set_env(&mv, "GARNET_SHADER_OBJECT", "1");
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;
     mock_vk_fill_dispatch(&vk);
@@ -190,6 +191,7 @@ static void test_per_stage_lifecycle_and_binary_cache(void) {
 static void test_lru_eviction_and_eds3_dirty_tracking(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
+    mock_vk_set_env(&mv, "GARNET_SHADER_OBJECT", "1");
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;
     mock_vk_fill_dispatch(&vk);
@@ -350,7 +352,6 @@ static void test_shader_object_kill_switch(void) {
     gm_vk_device_t dev;
     assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
     assert(!dev.feats.shader_object);
-    assert(!dev.feats.extended_dynamic_state3);
     assert(!gm_so_is_enabled(&dev));
     assert(!gm_eds3_is_enabled(&dev));
 
@@ -379,6 +380,7 @@ static void test_shader_object_kill_switch(void) {
 static void test_shader_object_vertex_input_translation_and_emit(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
+    mock_vk_set_env(&mv, "GARNET_SHADER_OBJECT", "1");
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;
     mock_vk_fill_dispatch(&vk);

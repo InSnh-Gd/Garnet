@@ -1003,8 +1003,10 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     const bool gpl_killed = gm_vk_env_eq(&d->plat, "GARNET_GPL", "0") ||
                             (access("/private/tmp/garnet-nogpl", F_OK) == 0);
     const bool dr_killed  = gm_vk_env_eq(&d->plat, "GARNET_DYNAMIC_RENDERING", "0");
-    const bool so_killed  = gm_vk_env_eq(&d->plat, "GARNET_SHADER_OBJECT", "0");
-    const bool db_killed  = gm_vk_env_eq(&d->plat, "GARNET_DESC_BUFFER", "0");
+    /* Experimental multi-CB descriptor-buffer & shader-object paths stay opt-in (=1)
+     * until per-CB descriptor rings and full VUID-086xx state emission land. */
+    const bool so_optin   = gm_vk_env_eq(&d->plat, "GARNET_SHADER_OBJECT", "1");
+    const bool db_optin   = gm_vk_env_eq(&d->plat, "GARNET_DESC_BUFFER", "1");
     const bool eds3_full_hw_ok = (eds3_avail.extendedDynamicState3PolygonMode != VK_FALSE) &&
                                  (eds3_avail.extendedDynamicState3DepthClampEnable != VK_FALSE) &&
                                  (eds3_avail.extendedDynamicState3ColorBlendEnable != VK_FALSE) &&
@@ -1055,9 +1057,9 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
                !dr_killed && vk13_avail.dynamicRendering != VK_FALSE &&
                dr_lr_avail.dynamicRenderingLocalRead != VK_FALSE);
     GM_TRY_EXT(VK_EXT_SHADER_OBJECT_EXTENSION_NAME, ext_so,
-               !so_killed && so_avail.shaderObject != VK_FALSE);
+               so_optin && so_avail.shaderObject != VK_FALSE);
     GM_TRY_EXT(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME, ext_desc_buf,
-               !db_killed && desc_buf_avail.descriptorBuffer != VK_FALSE &&
+               db_optin && desc_buf_avail.descriptorBuffer != VK_FALSE &&
                vk12_avail.bufferDeviceAddress != VK_FALSE);
 #ifdef VK_KHR_PIPELINE_BINARY_EXTENSION_NAME
     GM_TRY_EXT(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME, ext_pbin,
@@ -1120,7 +1122,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_TRY_EXT(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, ext_eds3,
                eds3_avail.extendedDynamicState3PolygonMode != VK_FALSE ||
                eds3_avail.extendedDynamicState3DepthClampEnable != VK_FALSE ||
-               (!so_killed && eds3_full_hw_ok));
+               (so_optin && eds3_full_hw_ok));
     GM_TRY_EXT(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME, ext_bary,
                bary_avail.fragmentShaderBarycentric != VK_FALSE);
     GM_TRY_EXT(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME, ext_rob2,
@@ -1227,14 +1229,14 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT,
         .extendedDynamicState3PolygonMode            = ext_eds3 ? eds3_avail.extendedDynamicState3PolygonMode : VK_FALSE,
         .extendedDynamicState3DepthClampEnable       = ext_eds3 ? eds3_avail.extendedDynamicState3DepthClampEnable : VK_FALSE,
-        .extendedDynamicState3ColorBlendEnable       = (ext_eds3 && !so_killed) ? eds3_avail.extendedDynamicState3ColorBlendEnable : VK_FALSE,
-        .extendedDynamicState3ColorBlendEquation     = (ext_eds3 && !so_killed) ? eds3_avail.extendedDynamicState3ColorBlendEquation : VK_FALSE,
-        .extendedDynamicState3ColorWriteMask         = (ext_eds3 && !so_killed) ? eds3_avail.extendedDynamicState3ColorWriteMask : VK_FALSE,
-        .extendedDynamicState3RasterizationSamples   = (ext_eds3 && !so_killed) ? eds3_avail.extendedDynamicState3RasterizationSamples : VK_FALSE,
-        .extendedDynamicState3SampleMask             = (ext_eds3 && !so_killed) ? eds3_avail.extendedDynamicState3SampleMask : VK_FALSE,
-        .extendedDynamicState3AlphaToCoverageEnable  = (ext_eds3 && !so_killed) ? eds3_avail.extendedDynamicState3AlphaToCoverageEnable : VK_FALSE,
-        .extendedDynamicState3AlphaToOneEnable       = (ext_eds3 && !so_killed) ? eds3_avail.extendedDynamicState3AlphaToOneEnable : VK_FALSE,
-        .extendedDynamicState3LogicOpEnable          = (ext_eds3 && !so_killed) ? eds3_avail.extendedDynamicState3LogicOpEnable : VK_FALSE,
+        .extendedDynamicState3ColorBlendEnable       = (ext_eds3 && so_optin) ? eds3_avail.extendedDynamicState3ColorBlendEnable : VK_FALSE,
+        .extendedDynamicState3ColorBlendEquation     = (ext_eds3 && so_optin) ? eds3_avail.extendedDynamicState3ColorBlendEquation : VK_FALSE,
+        .extendedDynamicState3ColorWriteMask         = (ext_eds3 && so_optin) ? eds3_avail.extendedDynamicState3ColorWriteMask : VK_FALSE,
+        .extendedDynamicState3RasterizationSamples   = (ext_eds3 && so_optin) ? eds3_avail.extendedDynamicState3RasterizationSamples : VK_FALSE,
+        .extendedDynamicState3SampleMask             = (ext_eds3 && so_optin) ? eds3_avail.extendedDynamicState3SampleMask : VK_FALSE,
+        .extendedDynamicState3AlphaToCoverageEnable  = (ext_eds3 && so_optin) ? eds3_avail.extendedDynamicState3AlphaToCoverageEnable : VK_FALSE,
+        .extendedDynamicState3AlphaToOneEnable       = (ext_eds3 && so_optin) ? eds3_avail.extendedDynamicState3AlphaToOneEnable : VK_FALSE,
+        .extendedDynamicState3LogicOpEnable          = (ext_eds3 && so_optin) ? eds3_avail.extendedDynamicState3LogicOpEnable : VK_FALSE,
     };
     VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR dr_lr_en = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR,
@@ -1578,7 +1580,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     d->feats.shader_bfloat16_dot_product      = ext_bf16 && bf16_en.shaderBFloat16DotProduct != VK_FALSE;
     d->feats.shader_float8                    = ext_fp8 && (fp8_en.shaderFloat8 != VK_FALSE ||
                                                             fp8_en.shaderFloat8CooperativeMatrix != VK_FALSE);
-    d->feats.extended_dynamic_state3          = ext_eds3 && !so_killed && eds3_full_hw_ok;
+    d->feats.extended_dynamic_state3          = ext_eds3 && (so_optin ? eds3_full_hw_ok : (eds3_en.extendedDynamicState3PolygonMode != VK_FALSE || eds3_en.extendedDynamicState3DepthClampEnable != VK_FALSE));
     d->feats.eds3_polygon_mode                = ext_eds3 && eds3_en.extendedDynamicState3PolygonMode != VK_FALSE;
     d->feats.eds3_depth_clamp_enable          = ext_eds3 && eds3_en.extendedDynamicState3DepthClampEnable != VK_FALSE;
     d->feats.fragment_shader_barycentric      = ext_bary && bary_en.fragmentShaderBarycentric != VK_FALSE;

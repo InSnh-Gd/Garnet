@@ -536,10 +536,14 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             if (_passStartedOnce) {
                 gm_draw_cache_reset(&_dc);
                 rdna4dc_enc_reset_bound(&_encCache.dc);
+                _boundShaderObj = NO;
+                _boundVsSo = VK_NULL_HANDLE;
+                _boundFsSo = VK_NULL_HANDLE;
             }
             _passStartedOnce = YES;
             _inPass = YES;
             _dynDirty = GARNET_DYN_ALL;
+            gm_draw_dirty_on_pass_begin(&_dd);
             _eds3.dirty_mask = GM_EDS3_DIRTY_ALL;
         }
         return;

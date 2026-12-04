@@ -10,11 +10,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static bool gm_so_env_killed(const gm_vk_device_t *vkd) {
+static bool gm_so_env_optin(const gm_vk_device_t *vkd) {
     const char *v = (vkd && vkd->plat.getenv_fn)
                         ? vkd->plat.getenv_fn(vkd->plat.ctx, "GARNET_SHADER_OBJECT")
                         : getenv("GARNET_SHADER_OBJECT");
-    return v && strcmp(v, "0") == 0;
+    return v && strcmp(v, "1") == 0;
 }
 
 bool gm_so_is_enabled(const gm_vk_device_t *vkd) {
@@ -33,7 +33,7 @@ bool gm_so_is_enabled(const gm_vk_device_t *vkd) {
         !vkd->vk.cmd_set_logic_op_enable) {
         return false;
     }
-    if (gm_so_env_killed(vkd)) return false;
+    if (!gm_so_env_optin(vkd)) return false;
     return true;
 }
 
@@ -50,7 +50,7 @@ bool gm_eds3_is_enabled(const gm_vk_device_t *vkd) {
         !vkd->vk.cmd_set_alpha_to_coverage_enable) {
         return false;
     }
-    if (gm_so_env_killed(vkd)) return false;
+    if (!gm_so_env_optin(vkd)) return false;
     return true;
 }
 

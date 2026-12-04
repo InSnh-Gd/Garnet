@@ -1189,7 +1189,8 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     uint64_t pser = _pser;
     pthread_mutex_unlock(&_retireMu);
 
-    (void)gm_hotpath_reap_completed_serial(&RDNA4R.hotpathRouter, doneSer);
+    uint64_t globalDoneSer = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
+    (void)gm_hotpath_reap_completed_serial(&RDNA4R.hotpathRouter, globalDoneSer);
 
     for (id drawable in drawables) {
         if ([drawable respondsToSelector:@selector(texture)]) {

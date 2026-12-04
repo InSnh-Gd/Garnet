@@ -76,6 +76,8 @@ static void test_modern_radv_and_serial_retirement(void) {
     mock_vk_state_t mock;
     mock_vk_init(&mock);
     mock.expose_lazy_mem_type = true;
+    mock_vk_set_env(&mock, "GARNET_SHADER_OBJECT", "1");
+    mock_vk_set_env(&mock, "GARNET_DESC_BUFFER", "1");
 
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;
@@ -220,6 +222,24 @@ static void test_modern_radv_and_serial_retirement(void) {
 }
 
 static void test_kill_switches_disable_modern_paths(void) {
+    /* Default env (unset): dynamic rendering ON, experimental shader-object & desc-buffer OFF. */
+    {
+        mock_vk_state_t dmock;
+        mock_vk_init(&dmock);
+        gm_vk_dispatch_t dvk;
+        gm_platform_ops_t dplat;
+        mock_vk_fill_dispatch(&dvk);
+        mock_vk_fill_platform(&dmock, &dplat);
+        gm_vk_device_t ddev;
+        assert(gm_vk_device_open(&ddev, &dvk, &dplat, false) == VK_SUCCESS);
+        assert(gm_dr_is_enabled(&ddev));
+        assert(!gm_so_is_enabled(&ddev));
+        assert(!gm_db_is_enabled(&ddev));
+        gm_vk_device_close(&ddev);
+        assert(mock_vk_assert_no_leaks(&dmock));
+        mock_vk_destroy(&dmock);
+    }
+
     mock_vk_state_t mock;
     mock_vk_init(&mock);
     mock_vk_set_env(&mock, "GARNET_DYNAMIC_RENDERING", "0");
@@ -619,6 +639,7 @@ static void test_cb_segment_ordering_and_ib_ring(void) {
 static void test_shader_object_mandatory_procs_and_unbind(void) {
     mock_vk_state_t mock;
     mock_vk_init(&mock);
+    mock_vk_set_env(&mock, "GARNET_SHADER_OBJECT", "1");
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;
     mock_vk_fill_dispatch(&vk);
@@ -673,6 +694,7 @@ static void test_shader_object_mandatory_procs_and_unbind(void) {
 static void test_desc_buffer_exhaustion_blocks_unbound_draw(void) {
     mock_vk_state_t mock;
     mock_vk_init(&mock);
+    mock_vk_set_env(&mock, "GARNET_DESC_BUFFER", "1");
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;
     mock_vk_fill_dispatch(&vk);

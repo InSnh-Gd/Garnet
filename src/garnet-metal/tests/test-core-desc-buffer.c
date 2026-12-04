@@ -16,6 +16,7 @@
 static void test_desc_buffer_alloc_write_and_bind(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
+    mock_vk_set_env(&mv, "GARNET_DESC_BUFFER", "1");
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;
     mock_vk_fill_dispatch(&vk);
@@ -100,6 +101,7 @@ static void test_desc_buffer_alloc_write_and_bind(void) {
 static void test_ring_wraparound_protection_and_stress(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
+    mock_vk_set_env(&mv, "GARNET_DESC_BUFFER", "1");
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;
     mock_vk_fill_dispatch(&vk);
@@ -219,6 +221,7 @@ static void test_automatic_legacy_fallbacks(void) {
     {
         mock_vk_state_t mv;
         mock_vk_init(&mv);
+        mock_vk_set_env(&mv, "GARNET_DESC_BUFFER", "1");
         gm_vk_dispatch_t vk;
         gm_platform_ops_t plat;
         mock_vk_fill_dispatch(&vk);
@@ -241,6 +244,7 @@ static void test_automatic_legacy_fallbacks(void) {
 static void test_smp_ring_classification_combined_and_addr32_hi(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
+    mock_vk_set_env(&mv, "GARNET_DESC_BUFFER", "1");
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;
     mock_vk_fill_dispatch(&vk);

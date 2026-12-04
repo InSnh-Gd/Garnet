@@ -6,11 +6,11 @@
  */
 #include "gm_desc_buffer.h"
 
-static bool gm_db_env_killed(const gm_vk_device_t *vkd) {
+static bool gm_db_env_optin(const gm_vk_device_t *vkd) {
     const char *v = (vkd && vkd->plat.getenv_fn)
                         ? vkd->plat.getenv_fn(vkd->plat.ctx, "GARNET_DESC_BUFFER")
                         : getenv("GARNET_DESC_BUFFER");
-    return v && strcmp(v, "0") == 0;
+    return v && strcmp(v, "1") == 0;
 }
 
 static VkDeviceSize gm_db_align_up(VkDeviceSize v, VkDeviceSize align) {
@@ -35,7 +35,7 @@ bool gm_db_is_enabled(const gm_vk_device_t *vkd) {
         !vkd->vk.cmd_set_descriptor_buffer_offsets) {
         return false;
     }
-    if (gm_db_env_killed(vkd)) return false;
+    if (!gm_db_env_optin(vkd)) return false;
     return true;
 }
 
