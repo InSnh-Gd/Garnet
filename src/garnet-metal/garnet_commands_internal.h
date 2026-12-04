@@ -115,6 +115,7 @@ typedef struct {
     dispatch_queue_t _completionQueue;
     dispatch_queue_t _submissionQueue;
     dispatch_queue_t _eventExecQueue;
+    _Atomic uint32_t _pendingEventCBs;
     BOOL _skipRender;
     BOOL _profilingEnabled;
     BOOL _schedReady;

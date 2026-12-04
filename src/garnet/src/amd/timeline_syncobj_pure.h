@@ -97,6 +97,9 @@ static inline uint32_t garnet_pm4_wait_reg_mem64(uint32_t out[GARNET_PM4_WAIT_RE
 /*
  * Builds an 8-dword PACKET3_RELEASE_MEM (opcode 0x49, 64-bit write, GL2 WB+seq,
  * cache flush+inv TS) updating a timeline WB slot and optionally raising EOP IRQ.
+ * Matches Linux gfx_v12_0_ring_emit_fence (writeback only; cache invalidations
+ * belong exclusively in ACQUIRE_MEM before IB execution so asynchronous EOP
+ * retirement never invalidates live sibling-ring caches).
  */
 static inline uint32_t garnet_pm4_release_mem64(uint32_t out[GARNET_PM4_RELEASE_MEM64_DW],
                                                 uint64_t wb_gpu_addr,
@@ -104,10 +107,9 @@ static inline uint32_t garnet_pm4_release_mem64(uint32_t out[GARNET_PM4_RELEASE_
                                                 bool interrupt) {
     if (!out || wb_gpu_addr == 0ull || (wb_gpu_addr & 7ull) != 0ull) return 0u;
     out[0] = (3u << 30) | (6u << 16) | (0x49u << 8);
-    /* CACHE_FLUSH_AND_INV_TS(0x14) | EVENT_INDEX(5) | GLV_INV(1<<14) | GL1_INV(1<<15) |
-     * GL2_INV(1<<20) | GL2_WB(1<<21) | GCR_SEQ(1<<22) | CACHE_POLICY_BYPASS(3<<25). */
-    out[1] = 0x14u | (5u << 8) | (1u << 14) | (1u << 15) |
-             (1u << 20) | (1u << 21) | (1u << 22) | (3u << 25);
+    /* CACHE_FLUSH_AND_INV_TS(0x14) | EVENT_INDEX(5) | GCR_GL2_WB(1<<21) |
+     * GCR_SEQ(1<<22) | CACHE_POLICY_BYPASS(3<<25). */
+    out[1] = 0x14u | (5u << 8) | (1u << 21) | (1u << 22) | (3u << 25);
     /* DATA_SEL=2 (64-bit) | INT_SEL=(2 if interrupt else 0). */
     out[2] = (2u << 29) | ((interrupt ? 2u : 0u) << 24);
     out[3] = (uint32_t)(wb_gpu_addr & 0xFFFFFFF8ull);
@@ -116,6 +118,33 @@ static inline uint32_t garnet_pm4_release_mem64(uint32_t out[GARNET_PM4_RELEASE_
     out[6] = (uint32_t)(signal_value >> 32);
     out[7] = 0u;
     return GARNET_PM4_RELEASE_MEM64_DW;
+}
+
+/*
+ * Builds a GFX12 ACQUIRE_MEM full-range cache sync (matching Linux gfx_v12_0_emit_mem_sync:
+ * GLI_INV | GL1_INV | GLV_INV | GLK_INV | GLM_INV | GLM_WB | GL2_INV | GL2_WB = 0x0c3b1).
+ * On KGQ (is_compute=false), appends PACKET3_PFP_SYNC_ME (2 dwords) so PFP waits for ME's
+ * WAIT_REG_MEM64 and ACQUIRE_MEM to finish before fetching/executing subsequent IBs.
+ */
+#define GARNET_PM4_ACQUIRE_SYNC_COMPUTE_DW 8u
+#define GARNET_PM4_ACQUIRE_SYNC_GFX_DW     10u
+
+static inline uint32_t garnet_pm4_acquire_mem_sync(uint32_t *out, uint32_t cap, bool is_compute) {
+    const uint32_t need = is_compute ? GARNET_PM4_ACQUIRE_SYNC_COMPUTE_DW : GARNET_PM4_ACQUIRE_SYNC_GFX_DW;
+    if (!out || cap < need) return 0u;
+    out[0] = 0xC0065800u; /* PACKET3(PACKET3_ACQUIRE_MEM, 6) */
+    out[1] = 0u;          /* ENGINE_SEL = ME (0) */
+    out[2] = 0xFFFFFFFFu; /* COHER_SIZE */
+    out[3] = is_compute ? 0x000000FFu : 0x00FFFFFFu; /* COHER_SIZE_HI (MEC [7:0], ME [23:0]) */
+    out[4] = 0u;          /* COHER_BASE_LO */
+    out[5] = 0u;          /* COHER_BASE_HI */
+    out[6] = 10u;         /* POLL_INTERVAL */
+    out[7] = 0x0000C3B1u; /* GCR_CNTL: GL2_WB|GL2_INV|GLM_WB|GLM_INV|GL1_INV|GLV_INV|GLK_INV|GLI_INV */
+    if (!is_compute) {
+        out[8] = 0xC0004200u; /* PACKET3(PACKET3_PFP_SYNC_ME, 0) */
+        out[9] = 0u;
+    }
+    return need;
 }
 
 /* ---- Pure timeline syncobj slab ---- */

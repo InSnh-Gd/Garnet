@@ -116,9 +116,10 @@ IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, co
             if (wn == 0u) return kIOReturnBadArgument;
             k += wn;
         }
-        // Invalidate GL2/GL1/GLV/GLK/GLM/GLI after cross-ring waits so MEC sees prior GFX writes.
-        if (nWaits > 0u) {
-            const uint32_t an = rdna4native::s1c::buffer_build_gl2_inv(pkt + k, 448u - k);
+        // Unconditionally invalidate GL2/GL1/GLV/GLK/GLM/GLI before IB execution so MEC sees
+        // prior GFX/host/CPU-synced writes even when timeline waits were already satisfied (nWaits==0).
+        {
+            const uint32_t an = garnet_pm4_acquire_mem_sync(pkt + k, 448u - k, true);
             if (an == 0u) return kIOReturnBadArgument;
             k += an;
         }

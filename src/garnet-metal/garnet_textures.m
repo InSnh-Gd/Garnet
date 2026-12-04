@@ -697,13 +697,16 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
     uint32_t samples = (uint32_t)(d.sampleCount ?: 1u);
     if (RDNA4R.ok) {
         const VkPhysicalDeviceLimits *lim = &RDNA4R.lim;
-        if (layers > lim->maxImageArrayLayers ||
-            (is1D && d.width > lim->maxImageDimension1D) ||
-            (is3D && (d.width > lim->maxImageDimension3D || d.height > lim->maxImageDimension3D ||
-                      d.depth > lim->maxImageDimension3D)) ||
-            (isCube && d.width > lim->maxImageDimensionCube) ||
-            (!is1D && !is3D && !isCube &&
-             (d.width > lim->maxImageDimension2D || d.height > lim->maxImageDimension2D))) {
+        const uint32_t max1D = (lim->maxImageDimension1D && lim->maxImageDimension1D < 16384u) ? lim->maxImageDimension1D : 16384u;
+        const uint32_t max2D = (lim->maxImageDimension2D && lim->maxImageDimension2D < 16384u) ? lim->maxImageDimension2D : 16384u;
+        const uint32_t max3D = (lim->maxImageDimension3D && lim->maxImageDimension3D < 2048u) ? lim->maxImageDimension3D : 2048u;
+        const uint32_t maxCube = (lim->maxImageDimensionCube && lim->maxImageDimensionCube < 16384u) ? lim->maxImageDimensionCube : 16384u;
+        const uint32_t maxArr = (lim->maxImageArrayLayers && lim->maxImageArrayLayers < 2048u) ? lim->maxImageArrayLayers : 2048u;
+        if (layers > maxArr ||
+            (is1D && d.width > max1D) ||
+            (is3D && (d.width > max3D || d.height > max3D || d.depth > max3D)) ||
+            (isCube && d.width > maxCube) ||
+            (!is1D && !is3D && !isCube && (d.width > max2D || d.height > max2D))) {
             if (err) *err = rdna4_err(40, @"texture dimensions exceed device limits");
             return NO;
         }
@@ -799,6 +802,21 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
     plan->depth = d.depth ?: 1u;
     plan->samples = samples;
     plan->aspects = f->viewAspect;
+    plan->td.kind = (uint32_t)d.textureType;
+    plan->td.layers = layers;
+    plan->td.layersIvar = (uint32_t)(d.arrayLength ? d.arrayLength : 1u);
+    plan->td.samples = samples;
+    switch (d.textureType) {
+        case MTLTextureType1D:             plan->td.viewType = VK_IMAGE_VIEW_TYPE_1D; break;
+        case MTLTextureType1DArray:        plan->td.viewType = VK_IMAGE_VIEW_TYPE_1D_ARRAY; break;
+        case MTLTextureType2DArray:
+        case MTLTextureType2DMultisampleArray:
+                                           plan->td.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY; break;
+        case MTLTextureTypeCube:           plan->td.viewType = VK_IMAGE_VIEW_TYPE_CUBE; break;
+        case MTLTextureTypeCubeArray:      plan->td.viewType = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY; break;
+        case MTLTextureType3D:             plan->td.viewType = VK_IMAGE_VIEW_TYPE_3D; break;
+        default:                           plan->td.viewType = VK_IMAGE_VIEW_TYPE_2D; break;
+    }
     static uint32_t g_concurrentImgQfis[2] = { 0u, 0u };
     const BOOL concurrentImg = garnet_async_compute_use_concurrent_image(
         RDNA4R.asyncComputeOn ? 1 : 0, RDNA4R.qfi, RDNA4R.computeQfi, isDS ? 1 : 0) ? YES : NO;

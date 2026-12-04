@@ -315,14 +315,22 @@ static void test_timeline_monotonic_export_hol_dos_and_pm4() {
           "PM4 WAIT_REG_MEM64 (0x93) encodes 64-bit GEQ memory poll accurately");
 
     uint32_t relPkt[GARNET_PM4_RELEASE_MEM64_DW]{};
-    const uint32_t expectDw1 = 0x14u | (5u << 8) | (1u << 14) | (1u << 15) |
-                               (1u << 20) | (1u << 21) | (1u << 22) | (3u << 25);
+    const uint32_t expectDw1 = 0x14u | (5u << 8) | (1u << 21) | (1u << 22) | (3u << 25);
     check(garnet_pm4_release_mem64(relPkt, 0x123456789ABCDEF0ull, 0x0000000300000099ull, true) == GARNET_PM4_RELEASE_MEM64_DW &&
           relPkt[0] == ((3u << 30) | (6u << 16) | (0x49u << 8)) &&
           relPkt[1] == expectDw1 &&
           relPkt[3] == 0x9ABCDEF0u && relPkt[4] == 0x12345678u &&
           relPkt[5] == 0x00000099u && relPkt[6] == 0x00000003u,
-          "PM4 RELEASE_MEM encodes 64-bit EOP WB write + cache inv + interrupt accurately");
+          "PM4 RELEASE_MEM encodes 64-bit EOP WB write + GL2_WB + interrupt accurately");
+
+    uint32_t acqComp[GARNET_PM4_ACQUIRE_SYNC_COMPUTE_DW]{};
+    uint32_t acqGfx[GARNET_PM4_ACQUIRE_SYNC_GFX_DW]{};
+    check(garnet_pm4_acquire_mem_sync(acqComp, GARNET_PM4_ACQUIRE_SYNC_COMPUTE_DW, true) == GARNET_PM4_ACQUIRE_SYNC_COMPUTE_DW &&
+          acqComp[0] == 0xC0065800u && acqComp[3] == 0x000000FFu && acqComp[7] == 0x0000C3B1u &&
+          garnet_pm4_acquire_mem_sync(acqGfx, GARNET_PM4_ACQUIRE_SYNC_GFX_DW, false) == GARNET_PM4_ACQUIRE_SYNC_GFX_DW &&
+          acqGfx[0] == 0xC0065800u && acqGfx[3] == 0x00FFFFFFu && acqGfx[7] == 0x0000C3B1u &&
+          acqGfx[8] == 0xC0004200u && acqGfx[9] == 0u,
+          "PM4 ACQUIRE_MEM encodes GFX12 GCR_CNTL 0x0c3b1 on MEC and appends PFP_SYNC_ME on KGQ");
 
     TimelineTestHarness h;
     h.setup();

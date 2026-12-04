@@ -298,9 +298,10 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
             if (wn == 0u) return kIOReturnBadArgument;
             k += wn;
         }
-        // Invalidate GL2/GL1/GLV/GLK/GLM/GLI after cross-ring waits so ME sees prior KCQ writes.
-        if (nWaits > 0u) {
-            const uint32_t an = rdna4native::s1c::buffer_build_gl2_inv(pkt + k, 448u - k);
+        // Unconditionally invalidate caches in ME + PFP_SYNC_ME before IB execution so PFP
+        // cannot run ahead of ME WAIT_REG_MEM64 or ACQUIRE_MEM and always sees prior KCQ writes.
+        {
+            const uint32_t an = garnet_pm4_acquire_mem_sync(pkt + k, 448u - k, false);
             if (an == 0u) return kIOReturnBadArgument;
             k += an;
         }

@@ -12,6 +12,7 @@
 #include "garnet_arguments_internal.h"
 #include "garnet_rt_internal.h"
 #include "garnet_sparse_internal.h"
+#include "garnet_buffer_ranges.h"
 #include "garnet_fsr3_metal.h"
 #include "../garnet-fx/garnet_fx_image_plan.h"
 #include <IOSurface/IOSurface.h>
@@ -1305,6 +1306,13 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
             rdna4_host_visibility_barrier(_vk);
         }
 
+        if (_eventSegments.count == 0u && _q && _q->_eventExecQueue &&
+            atomic_load_explicit(&_q->_pendingEventCBs, memory_order_acquire) > 0u) {
+            /* Preserve per-MTLCommandQueue FIFO order: drain in-flight event-segmented CBs
+             * on this queue before submitting a regular CB. */
+            dispatch_sync(_q->_eventExecQueue, ^{});
+        }
+
         /* Dedicated upload command buffer when any dual-copy Managed buffer has dirty ranges,
          * allocated on the same queue family as _vk so [managed_init, linear_init, vk] submit together.
          * Hold managedMgr.submit_mu from dirty drain through vkQueueSubmit so no concurrent CB
@@ -1375,6 +1383,28 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
         }
 
         if (_eventSegments.count > 0u) {
+            if (_uploadVk != VK_NULL_HANDLE) {
+                /* Complete Managed upload BEFORE releasing submit_mu so no concurrent CB on
+                 * another queue can observe any_dirty_count==0 ahead of this upload. */
+                BOOL upComp = (_uploadPool == (_q ? _q->_compPool : VK_NULL_HANDLE) && _uploadPool != VK_NULL_HANDLE);
+                BOOL upOk = [self rdna4SubmitAndWaitSingleCmd:_uploadVk isCompute:upComp];
+                [_q rdna4FreeCmd:_uploadVk pool:_uploadPool];
+                _uploadVk = VK_NULL_HANDLE;
+                _uploadPool = VK_NULL_HANDLE;
+                _core.managed_init_cmd = VK_NULL_HANDLE;
+                if (!upOk) {
+                    if (heldManagedSubmitMu) {
+                        pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
+                        atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+                        heldManagedSubmitMu = NO;
+                    }
+                    [self rdna4Fail:rdna4_err(52, @"managed upload submit failed for event CB")];
+                    [self rdna4FailAllEventSegmentSignalsFrom:0];
+                    gm_cb_signal_available(self);
+                    if (err) *err = _encErr;
+                    return NO;
+                }
+            }
             if (heldManagedSubmitMu) {
                 pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
                 atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
@@ -1396,9 +1426,12 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
                 for (MTLCommandBufferHandler h in _scheduledHandlers) h((id<MTLCommandBuffer>)self);
                 [_scheduledHandlers removeAllObjects];
             }
-            dispatch_queue_t eq = _q->_eventExecQueue ?: gm_cb_retire_dispatch_queue();
+            RDNA4CommandQueue *evQ = _q;
+            if (evQ) atomic_fetch_add_explicit(&evQ->_pendingEventCBs, 1u, memory_order_acq_rel);
+            dispatch_queue_t eq = (evQ && evQ->_eventExecQueue) ? evQ->_eventExecQueue : gm_cb_retire_dispatch_queue();
             dispatch_async(eq, ^{
                 [self rdna4ExecuteEventSegmentsAsync];
+                if (evQ) atomic_fetch_sub_explicit(&evQ->_pendingEventCBs, 1u, memory_order_acq_rel);
             });
             return YES;
         }
@@ -1600,13 +1633,10 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
                 r = gm_cmd_sched_submit(&_q->_sched, &_core);
                 if (r != VK_NOT_READY) break;
                 pthread_mutex_unlock(&_q->_commitMu);
-                if (heldManagedSubmitMu) {
-                    pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
-                    atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
-                    heldManagedSubmitMu = NO;
-                }
                 /* Backpressure: snapshot oldest FIFO entry under sched_mu, wait on OLDEST's
-                 * timeline (oldest->uses_compute_queue, NOT self's!), then pop if still head. */
+                 * timeline (oldest->uses_compute_queue, NOT self's!), then pop if still head.
+                 * Keep heldManagedSubmitMu & prep_active intact until _uploadVk is submitted so
+                 * no concurrent CB overtakes drained dirty ranges. */
                 uint64_t oldestSig = 0ull;
                 bool oldestCompute = false;
                 if (gm_cmd_sched_peek_oldest(&_q->_sched, &oldestSig, &oldestCompute)) {
@@ -1615,11 +1645,6 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
                 } else {
                     struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000L };
                     nanosleep(&ts, NULL);
-                }
-                if (_uploadVk != VK_NULL_HANDLE) {
-                    atomic_fetch_add_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
-                    pthread_mutex_lock(&RDNA4R.managedMgr.submit_mu);
-                    heldManagedSubmitMu = YES;
                 }
                 pthread_mutex_lock(&_q->_commitMu);
             }
@@ -2694,24 +2719,61 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
     for (uint32_t i = 0u; i < n && nw < 64u; ++i) {
         const RDNA4PB *b = &pb[i];
         if (b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
-            uint32_t slot = b->binding < 31u ? b->binding : 0u;
-            RDNA4Buffer *rb = st->buf[slot].b;
-            RDNA4Buffer *useBuf = rb ?: rdna4_dummy_buffer(_dev);
-            VkBuffer vkb = useBuf ? [useBuf vkBuffer] : VK_NULL_HANDLE;
-            VkDeviceSize off = rb ? ((VkDeviceSize)[rb rdna4VkOffset] + (VkDeviceSize)st->buf[slot].off) : 0u;
-            VkDeviceSize rng = 256u;
-            if (rb) {
-                uint64_t len = (uint64_t)[rb length];
-                uint64_t rem = (st->buf[slot].off < len) ? (len - st->buf[slot].off) : 16ull;
-                if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
-                    uint64_t cap = RDNA4R.lim.maxUniformBufferRange ?: 65536ull;
-                    rng = (VkDeviceSize)(rem > cap ? cap : rem);
-                } else {
-                    uint64_t cap = RDNA4R.lim.maxStorageBufferRange ?: rem;
-                    rng = (VkDeviceSize)(rem > cap ? cap : rem);
+            if (b->addressTable) {
+                rdna4_buffer_table addresses = {0};
+                for (uint32_t j = 0u; j < 31u; ++j) {
+                    RDNA4Buffer *sb = st->buf[j].b;
+                    if (!sb) continue;
+                    uint64_t base = [sb gpuAddress];
+                    if (!rdna4_buffer_table_set(&addresses, j, base, [sb length], st->buf[j].off,
+                                                [sb rdna4HostReadOnly])) {
+                        [self rdna4Fail:@"buffer-address table contains an invalid bound resource"];
+                        return NO;
+                    }
+                    [self rdna4RetainEncoded:sb];
                 }
+                RDNA4Buffer *tableBuf = nil;
+                NSUInteger tableOff = 0u;
+                if (![self rdna4Bytes:&addresses length:sizeof(addresses) buffer:&tableBuf offset:&tableOff]) {
+                    return NO;
+                }
+                binfo[nw] = (VkDescriptorBufferInfo){
+                    .buffer = [tableBuf vkBuffer],
+                    .offset = (VkDeviceSize)[tableBuf rdna4VkOffset] + (VkDeviceSize)tableOff,
+                    .range = (VkDeviceSize)sizeof(addresses),
+                };
+            } else if (b->stageResourceMetadata) {
+                uint32_t metaFlags[256] = {0};
+                RDNA4Buffer *metaBuf = nil;
+                NSUInteger metaOff = 0u;
+                if (![self rdna4Bytes:metaFlags length:sizeof(metaFlags) buffer:&metaBuf offset:&metaOff]) {
+                    return NO;
+                }
+                binfo[nw] = (VkDescriptorBufferInfo){
+                    .buffer = [metaBuf vkBuffer],
+                    .offset = (VkDeviceSize)[metaBuf rdna4VkOffset] + (VkDeviceSize)metaOff,
+                    .range = (VkDeviceSize)sizeof(metaFlags),
+                };
+            } else {
+                uint32_t slot = b->binding < 31u ? b->binding : 0u;
+                RDNA4Buffer *rb = st->buf[slot].b;
+                RDNA4Buffer *useBuf = rb ?: rdna4_dummy_buffer(_dev);
+                VkBuffer vkb = useBuf ? [useBuf vkBuffer] : VK_NULL_HANDLE;
+                VkDeviceSize off = rb ? ((VkDeviceSize)[rb rdna4VkOffset] + (VkDeviceSize)st->buf[slot].off) : 0u;
+                VkDeviceSize rng = 256u;
+                if (rb) {
+                    uint64_t len = (uint64_t)[rb length];
+                    uint64_t rem = (st->buf[slot].off < len) ? (len - st->buf[slot].off) : 16ull;
+                    if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+                        uint64_t cap = RDNA4R.lim.maxUniformBufferRange ?: 65536ull;
+                        rng = (VkDeviceSize)(rem > cap ? cap : rem);
+                    } else {
+                        uint64_t cap = RDNA4R.lim.maxStorageBufferRange ?: rem;
+                        rng = (VkDeviceSize)(rem > cap ? cap : rem);
+                    }
+                }
+                binfo[nw] = (VkDescriptorBufferInfo){ .buffer = vkb, .offset = off, .range = rng };
             }
-            binfo[nw] = (VkDescriptorBufferInfo){ .buffer = vkb, .offset = off, .range = rng };
             writes[nw] = (VkWriteDescriptorSet){
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 .dstSet = set, .dstBinding = b->binding, .descriptorCount = 1u,
