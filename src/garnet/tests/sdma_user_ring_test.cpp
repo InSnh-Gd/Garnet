@@ -701,6 +701,15 @@ static void test_s3_quiesce_resume_and_hang_quarantine() {
     check(mgr.allocUserRing(rig.dev, rig.gmc, 0x777ull, 5u, in, &out2) == kIOReturnNotReady,
           "ring alloc refused while S3-quiesced");
 
+    // Rebinding session VMID during S3 resume (while quiesced) must update all slots of that session.
+    mgr.rebindSessionVmid(0x777ull, 9u);
+    check(mgr.poolState().slots[0].vmid == 9u && mgr.poolState().slots[1].vmid == 9u,
+          "rebindSessionVmid updates session slot VMIDs while S3-quiesced");
+    mgr.rebindSessionVmid(0x888ull, 11u);
+    check(mgr.poolState().slots[0].vmid == 9u && mgr.poolState().slots[1].vmid == 9u,
+          "rebindSessionVmid ignores unrelated session tokens");
+    mgr.rebindSessionVmid(0x777ull, 5u);
+
     // S3 resume re-programs NBIF + ext-queue hardware (both KERNEL_ASYNC: RB_PRIV=1, RB_VMID=0, IB_ENABLE=1).
     check(mgr.s3ResumeReprogram(rig.dev) == kIOReturnSuccess && !mgr.isS3Quiesced(),
           "S3 resume re-programs active SDMA ext-queues and clears quiesce");

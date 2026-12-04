@@ -17,13 +17,48 @@ namespace amdgpu {
 
 namespace {
 
+constexpr uint32_t kIH_DOORBELL_RPTR__OFFSET__SHIFT = 0u;
+constexpr uint32_t kIH_DOORBELL_RPTR__OFFSET__MASK  = 0x03FFFFFFu;
+constexpr uint32_t kIH_DOORBELL_RPTR__ENABLE__SHIFT = 28u;
+
 inline uint32_t ih_log2_u32(uint32_t v) {
     uint32_t r = 0u;
     while (v >>= 1) r++;
     return r;
 }
 
-void decode_iv(const uint32_t *dw, IHEntry &e) {
+inline bool ih_doorbell_ready(const DeviceContext &dev, uint32_t *dwordIdxOut) {
+    if (!dev.bar2 || dev.doorbell.num_kernel_doorbells == 0u || dev.doorbell.index.ih == 0u) {
+        return false;
+    }
+    const uint32_t dwordIdx = dev.doorbell.index.ih << 1;
+    const uint64_t byteOff = static_cast<uint64_t>(dwordIdx) * 4ull;
+    if (byteOff > dev.bar2Size || (dev.bar2Size - byteOff) < 4ull) return false;
+    if (dwordIdxOut) *dwordIdxOut = dwordIdx;
+    return true;
+}
+
+inline bool ih_wdoorbell32(const DeviceContext &dev, uint32_t dwordIdx, uint32_t value) {
+    const uint64_t byteOff = static_cast<uint64_t>(dwordIdx) * 4ull;
+    if (!dev.bar2 || byteOff > dev.bar2Size || (dev.bar2Size - byteOff) < 4ull) return false;
+    *reinterpret_cast<volatile uint32_t *>(dev.bar2 + byteOff) = value;
+    storeFence();
+    return true;
+}
+
+inline void ih_set_rptr(const DeviceContext &dev, const IHContext &ih) {
+    uint32_t dbIdx = 0u;
+    if (ih_doorbell_ready(dev, &dbIdx)) {
+        if (ih.wptr_shadow_cpu) {
+            __atomic_store_n(ih.wptr_shadow_cpu + 1, ih.rptr, __ATOMIC_RELEASE);
+            sysmem_wmb();
+        }
+        if (ih_wdoorbell32(dev, dbIdx, ih.rptr)) return;
+    }
+    WREG32(dev, SOC15_REG_OFFSET(dev, IPBlock::OSSSYS, IHRegs::IH_RB_RPTR), ih.rptr);
+}
+
+void decode_iv(const volatile uint32_t *dw, IHEntry &e) {
     e = IHEntry {};
     const uint32_t dw0 = dw[0];
     const uint32_t dw1 = dw[1];
@@ -153,13 +188,20 @@ ih_enable_ring(const DeviceContext &dev, IHContext &ih)
 
     WREG32(dev, rptrReg, 0u);
     WREG32(dev, wptrReg, 0u);
-    WREG32(dev, dbReg, 0u);
+    uint32_t dbVal = 0u;
+    uint32_t dbIdx = 0u;
+    if (ih_doorbell_ready(dev, &dbIdx)) {
+        dbVal = ((dbIdx & kIH_DOORBELL_RPTR__OFFSET__MASK) << kIH_DOORBELL_RPTR__OFFSET__SHIFT) |
+                (1u << kIH_DOORBELL_RPTR__ENABLE__SHIFT);
+    }
+    WREG32(dev, dbReg, dbVal);
     ih.rptr = 0u;
     if (ih.wptr_shadow_cpu) {
         __atomic_store_n(ih.wptr_shadow_cpu, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(ih.wptr_shadow_cpu + 1, 0u, __ATOMIC_RELEASE);
     }
 
-    IH_LOG("ring enabled: dwords=%u cntl=%#010x", ih.ring_size_dwords, cntl);
+    IH_LOG("ring enabled: dwords=%u cntl=%#010x db=%#010x", ih.ring_size_dwords, cntl, dbVal);
     return kIOReturnSuccess;
 }
 
@@ -243,7 +285,7 @@ ih_drain(const DeviceContext &dev, IHContext &ih, IHDispatchFn dispatch, void *u
     uint32_t processed = 0u;
     const uint32_t maxPerDrain = ih.ring_size_bytes / kIHEntryBytes;
     while (ih.rptr != wptr && processed < maxPerDrain) {
-        const uint32_t *dw = &ih.ring_cpu[ih.rptr / 4u];
+        const volatile uint32_t *dw = &ih.ring_cpu[ih.rptr / 4u];
         IHEntry e {};
         decode_iv(dw, e);
         if (dispatch) dispatch(e, user);
@@ -252,7 +294,7 @@ ih_drain(const DeviceContext &dev, IHContext &ih, IHDispatchFn dispatch, void *u
         ih.entries_seen++;
     }
 
-    WREG32(dev, SOC15_REG_OFFSET(dev, IPBlock::OSSSYS, IHRegs::IH_RB_RPTR), ih.rptr);
+    ih_set_rptr(dev, ih);
     return processed;
 }
 
@@ -296,11 +338,11 @@ ih_poll(const DeviceContext &dev, IHContext &ih, IHEntry *outEntries,
         }
 
         if (count > 0u) {
-            WREG32(dev, SOC15_REG_OFFSET(dev, IPBlock::OSSSYS, IHRegs::IH_RB_RPTR), ih.rptr);
+            ih_set_rptr(dev, ih);
             return count;
         }
         if (waitedMs >= timeoutMs) {
-            WREG32(dev, SOC15_REG_OFFSET(dev, IPBlock::OSSSYS, IHRegs::IH_RB_RPTR), ih.rptr);
+            ih_set_rptr(dev, ih);
             return 0u;
         }
         IOSleep(1);

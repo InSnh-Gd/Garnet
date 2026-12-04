@@ -361,7 +361,7 @@ void smu_idle_dpm_start(DeviceContext &dev, SMUContext &smu,
                         IdleDpmBusyFn hwBusyFn, void *hwBusyCtx,
                         IdleDpmBusyFn kcqBusyFn = nullptr, void *kcqBusyCtx = nullptr);
 void smu_idle_dpm_stop(bool unclampGfxclk = true);
-void smu_idle_dpm_note_activity(bool canBlock = true, bool heavy = false);
+void smu_idle_dpm_note_activity(bool canBlock, bool heavy = false);
 void smu_idle_dpm_manual_override(uint32_t state);
 bool smu_idle_dpm_is_low();
 void smu_idle_dpm_kick_async(bool immediate);

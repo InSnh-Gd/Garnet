@@ -165,7 +165,7 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
         messageType == kIOMessageSystemWillRestart) {
         quiesceThermalTelemetry();
         amdgpu::telemetry_v2_arm(false);
-        garnet_primary_fb_block_system_transitions(/*shutdown=*/true);
+        garnet_primary_fb_block_system_transitions(true);
         garnet_primary_fb_disarm_fams2_for_sleep(this);
         rdna4dcn::dmubHandoffSuspend();
         if (pmLock) IOLockLock(pmLock);
@@ -187,7 +187,7 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
             quiesceThermalTelemetry();
             amdgpu::telemetry_v2_arm(false);
             rdna4dcn::autoSecondarySuspendForS3(this);
-            garnet_primary_fb_block_system_transitions(/*shutdown=*/false);
+            garnet_primary_fb_block_system_transitions(true);
             garnet_primary_fb_disarm_fams2_for_sleep(this);
             rdna4dcn::dmubHandoffSuspend();
             if (pmLock) IOLockLock(pmLock);
@@ -195,6 +195,7 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
             (void)amdgpu::gfx_off_power_event(devCtx, bringup.smu, amdgpu::GfxOffPowerEvent::WillSleep);
             if (pmLock) IOLockUnlock(pmLock);
             garnet_primary_fb_drain_system_transitions();
+            garnet_primary_fb_notify_sleep(this, true);
         } else if (messageType == kIOMessageSystemWillNotSleep) {
             if (pmLock) IOLockLock(pmLock);
             const kern_return_t pr = amdgpu::gfx_off_power_event(devCtx, bringup.smu, amdgpu::GfxOffPowerEvent::WillNotSleep);
@@ -208,6 +209,8 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
             }
             if (pmLock) IOLockUnlock(pmLock);
             garnet_primary_fb_resume_system_transitions();
+            rdna4dcn::handoffDalDmub(this);
+            garnet_primary_fb_notify_sleep(this, false);
             rdna4dcn::autoSecondaryResumeFromS3(this);
         } else if (messageType == kIOMessageSystemWillPowerOn) {
             if (pmLock) IOLockLock(pmLock);
@@ -218,9 +221,18 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
             (void)amdgpu::gfx_off_power_event(devCtx, bringup.smu, amdgpu::GfxOffPowerEvent::HasPoweredOn);
             if (amdgpu::smu_display_wake_pin_allowed(bringup.smu)) {
                 (void)amdgpu::smu_repin_uclk_after_wake(devCtx, bringup.smu, bringup.smuVersion);
-                garnet_primary_fb_resume_system_transitions();
             }
+            amdgpu::vcn5::resume(bringup);
+            if (telemThmBaseDw != 0u && mmioBase != nullptr) {
+                __atomic_store_n(&telemReady, 1u, __ATOMIC_RELEASE);
+            }
+            amdgpu::telemetry_v2_arm(true);
+            amdgpu::telemetry_v2_sync_vram(&bringup);
             if (pmLock) IOLockUnlock(pmLock);
+            garnet_primary_fb_resume_system_transitions();
+            rdna4dcn::handoffDalDmub(this);
+            garnet_primary_fb_notify_wake(this);
+            rdna4dcn::autoSecondaryResumeFromS3(this);
         }
         return kIOReturnSuccess;
     }
@@ -285,6 +297,7 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
             (void)s3Machine.abort_suspend_early();
             (void)s3Machine.on_fb_power_on();
             garnet_primary_fb_resume_system_transitions();
+            rdna4dcn::handoffDalDmub(this);
             garnet_primary_fb_notify_wake(this);
             rdna4dcn::autoSecondaryResumeFromS3(this);
         } else {
@@ -301,9 +314,6 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
         (void)amdgpu::gfx_off_power_event(devCtx, bringup.smu, amdgpu::GfxOffPowerEvent::HasPoweredOn);
         const IOReturn rc = performS3Resume();
         garnet_primary_fb_resume_system_transitions();
-        if (rc == kIOReturnSuccess) {
-            garnet_primary_fb_notify_wake(this);
-        }
         amdgpu::runpm_set_s3_inhibit(runPm, false);
         return rc;
     }
@@ -475,6 +485,8 @@ IOReturn GarnetDriver::performS3Resume() {
     setProperty("Garnet,S3Status", "ok");
     IOLockUnlock(pmLock);
 
+    garnet_primary_fb_resume_system_transitions();
+    rdna4dcn::handoffDalDmub(this);
     garnet_primary_fb_notify_wake(this);
     rdna4dcn::autoSecondaryResumeFromS3(this);
     RDNA4LOG("s3: resume complete (restored %llu MiB, aborted=%u)",

@@ -378,8 +378,10 @@ void test_kernel_abi_source_pins(Suite &s, const std::string &root) {
             "RDNA4N_SEL_WAITSEQ preserves raw VCN busy boolean in out[0]");
     s.check(vram.find("RDNA4N_PLACED_CPU_MAPPABLE") != std::string::npos &&
             vram.find("RDNA4N_PLACED_HI_POOL") != std::string::npos &&
-            vram.find("if (options) *options |= kIOMapWriteCombineCache;") != std::string::npos,
-            "BO_CREATE placement_flags and VRAM-only WC mapping enforced");
+            vram.find("kIOMapCacheMask") != std::string::npos &&
+            vram.find("kIOMapInhibitCache") != std::string::npos &&
+            vram.find("kIOMapWriteCombineCache") != std::string::npos,
+            "BO_CREATE placement_flags and VRAM-only cache-mode mapping enforced");
 }
 
 }  // namespace

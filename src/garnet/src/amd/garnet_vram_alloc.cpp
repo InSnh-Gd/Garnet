@@ -76,13 +76,36 @@ IOReturn gtt_alloc_pages(uint64_t size, IOBufferMemoryDescriptor **outMd,
     return kIOReturnSuccess;
 }
 
-void deferred_free_push_locked(const VRAMAllocation &a, bool hi, uint64_t gfxSeq, uint64_t kcqSeq) {
+uint32_t gMappedLeakBos   = 0u;
+uint64_t gMappedLeakBytes = 0ull;
+
+void vram_reclaim_or_defer(const VRAMAllocation &a, bool hi, uint64_t gfxSeq, uint64_t kcqSeq,
+                           bool needWaitForInv) {
     if (a.size == 0ull || !gCtx) return;
-    if (gDeferredFreeCount < kMaxDeferredFrees) {
-        gDeferredFrees[gDeferredFreeCount++] = DeferredVramFree{ a, hi, gfxSeq, kcqSeq };
-        return;
+    uint64_t waitGfx = 0ull;
+    uint64_t waitKcq = 0ull;
+    {
+        ScopedLock vp(gVramPoolLock);
+        deferred_frees_drain_locked(gfx_seq_read(), kcq_seq_read());
+        if (!needWaitForInv && gfx_seq_read() >= gfxSeq && kcq_seq_read() >= kcqSeq) {
+            if (hi) gCtx->gmc.vram_alloc_hi.free(a);
+            else    gCtx->gmc.vram_alloc.free(a);
+            telemetry_v2_sync_vram(gCtx);
+            return;
+        }
+        if (gDeferredFreeCount < kMaxDeferredFrees) {
+            gDeferredFrees[gDeferredFreeCount++] = DeferredVramFree{ a, hi, gfxSeq, kcqSeq };
+            return;
+        }
+        waitGfx = gDeferredFrees[0].retireGfxSeq;
+        waitKcq = gDeferredFrees[0].retireKcqSeq;
     }
-    // Queue full: drain retired entries first; if still full, release immediately if idle.
+
+    // Queue full: wait outside gVramPoolLock for oldest entry to retire so we never drop a range.
+    if (waitGfx > gfx_seq_read()) (void)wait_gfx_seq(waitGfx, kWaitCapNs, nullptr);
+    if (waitKcq > kcq_seq_read()) (void)kcq_wait(waitKcq, kWaitCapNs, nullptr);
+
+    ScopedLock vp(gVramPoolLock);
     deferred_frees_drain_locked(gfx_seq_read(), kcq_seq_read());
     if (gDeferredFreeCount < kMaxDeferredFrees) {
         gDeferredFrees[gDeferredFreeCount++] = DeferredVramFree{ a, hi, gfxSeq, kcqSeq };
@@ -222,7 +245,9 @@ void detached_sys_release(const DetachedSysMem &d, uint32_t mode) {
     if (d.isHost) {
         if (d.hmd) {
             if (host_may_release(mode)) {
-                d.hmd->complete(kIODirectionInOut);
+                const IODirection dir =
+                    (d.hmd->getDirection() == kIODirectionIn) ? kIODirectionIn : kIODirectionInOut;
+                d.hmd->complete(dir);
                 d.hmd->release();
             } else {
                 // Under kRelLeak (HUNG / failed TLB flush): keep pages & array pinned until reboot.
@@ -248,22 +273,30 @@ void detached_sys_release(const DetachedSysMem &d, uint32_t mode) {
 void bo_release_locked(Session *s, uint32_t handle, uint32_t mode, DetachedSysMem *detachedOut) {
     if (!s || handle == 0u || handle >= RDNA4N_MAX_BOS || !s->boUsed[handle]) return;
     Bo &b = s->bo[handle];
-    const bool leak = (mode == kRelLeak) || (b.pinLeak != 0u) || n1c_hung();
+    const uint32_t vmdRefs = b.vmd ? static_cast<uint32_t>(b.vmd->getRetainCount()) : 0u;
+    const bool vramReturnOk = rdna4native::g4::close_vram_return_ok(
+        apps_on(), b.kind == kBoVis, b.vmd != nullptr, vmdRefs);
+    const bool mappedLeak = (b.kind == kBoVis && !vramReturnOk);
+    const bool leak = (mode == kRelLeak) || (b.pinLeak != 0u) || n1c_hung() || mappedLeak;
 
-    // Release BAR0 sub-descriptor if created.
+    // Release our BAR0 sub-descriptor reference; if another task still holds a
+    // mapping (vmdRefs > 1), mappedLeak quarantines the VRAM range until reboot.
     if (b.vmd) {
         b.vmd->release();
         b.vmd = nullptr;
     }
-    if (b.userMapped) {
-        b.userMapped = 0u;
-        uint32_t cur = __atomic_load_n(&gLiveUserBar0Mmaps, __ATOMIC_RELAXED);
-        while (cur > 0u &&
-               !__atomic_compare_exchange_n(&gLiveUserBar0Mmaps, &cur, cur - 1u,
-                                            true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    b.userMapped = 0u;
+
+    if (mappedLeak) {
+        const uint32_t leakedBos = __atomic_add_fetch(&gMappedLeakBos, 1u, __ATOMIC_ACQ_REL);
+        const uint64_t leakedBytes = __atomic_add_fetch(&gMappedLeakBytes, b.size, __ATOMIC_ACQ_REL);
+        RDNA4LOG("n1c: close slot %u BO %u (visible VRAM %llu KiB at mc 0x%llx) still CPU-mapped (%u refs); quarantining range (%u BOs, %llu KiB leaked)",
+                 s->slot, handle, (unsigned long long)(b.size >> 10),
+                 (unsigned long long)b.mc, vmdRefs, leakedBos,
+                 (unsigned long long)(leakedBytes >> 10));
     }
 
-    if (b.budgeted) {
+    if (b.budgeted && !mappedLeak) {
         ScopedLock vp(gVramPoolLock);
         app_budget_drop(s, b.size, b.visCounted != 0u);
         b.budgeted = 0u;
@@ -281,20 +314,33 @@ void bo_release_locked(Session *s, uint32_t handle, uint32_t mode, DetachedSysMe
             uint64_t invSeq = 0ull;
             bool invOk = true;
             if (needGl2Inv) {
-                invOk = (bo_gpu_gl2_inv_async(&invSeq) == kIOReturnSuccess);
+                IOReturn irc = bo_gpu_gl2_inv_async(&invSeq);
+                if (irc != kIOReturnSuccess && !n1c_hung()) {
+                    const uint64_t curGfx = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
+                    if (curGfx > gfx_seq_read()) {
+                        (void)wait_gfx_seq(curGfx, kWaitCapNs, nullptr);
+                    }
+                    irc = bo_gpu_gl2_inv_async(&invSeq);
+                }
+                if (irc != kIOReturnSuccess) {
+                    if (n1c_hung()) {
+                        invOk = false;
+                    } else if (!gCtx->cp.inited) {
+                        invOk = true;
+                    } else {
+                        const uint64_t curGfx = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
+                        const uint64_t curKcq = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
+                        if (curGfx > gfx_seq_read()) (void)wait_gfx_seq(curGfx, kWaitCapNs, nullptr);
+                        if (curKcq > kcq_seq_read()) (void)kcq_wait(curKcq, kWaitCapNs, nullptr);
+                        invOk = !n1c_hung();
+                    }
+                }
             }
             if (invOk) {
                 uint64_t gfxE = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
                 if (invSeq > gfxE) gfxE = invSeq;
                 const uint64_t kcqE = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
-                ScopedLock vp(gVramPoolLock);
-                if (gfx_seq_read() >= gfxE && kcq_seq_read() >= kcqE && !needGl2Inv) {
-                    if (isHi) gCtx->gmc.vram_alloc_hi.free(b.vram);
-                    else      gCtx->gmc.vram_alloc.free(b.vram);
-                    telemetry_v2_sync_vram(gCtx);
-                } else {
-                    deferred_free_push_locked(b.vram, isHi, gfxE, kcqE);
-                }
+                vram_reclaim_or_defer(b.vram, isHi, gfxE, kcqE, needGl2Inv && invSeq != 0ull);
             }
         }
     } else if (b.kind == kBoGtt || b.kind == kBoHost) {
@@ -604,6 +650,20 @@ IOReturn n1c_bo_free(const N1cRef &ref, uint64_t handle64) {
     if (s->bo[handle].umqPinCount > 0u) {
         IOLockUnlock(s->lock);
         return kIOReturnBusy;
+    }
+    if (!n1c_hung()) {
+        const Bo &b0 = s->bo[handle];
+        const uint32_t mrc = rdna4native::g2::bofree_mapping_rc(
+            multi_on(),
+            b0.kind == kBoVis,
+            b0.vmd != nullptr,
+            b0.vmd ? static_cast<uint32_t>(b0.vmd->getRetainCount()) : 0u);
+        if (mrc != kOk) {
+            RDNA4LOG("n1c: BoFree refused (Busy): slot %u BO %u still CPU-mapped (%d refs)",
+                     s->slot, handle, b0.vmd->getRetainCount());
+            IOLockUnlock(s->lock);
+            return static_cast<IOReturn>(mrc);
+        }
     }
 
     // 1. If BO is mapped anywhere in GPU VA space, drain session GPU work, unmap all
@@ -933,27 +993,52 @@ IOReturn n1c_memory_for_handle(const N1cRef &ref, uint32_t handle, IOOptionBits 
         return kIOReturnNotPermitted;
     }
     if (!b.vmd) {
-        b.vmd = IODeviceMemory::withRange(
+        IODeviceMemory *created = IODeviceMemory::withRange(
             static_cast<IOPhysicalAddress>(mapPhys),
             static_cast<IOByteCount>(b.size));
+        if (created && created->getLength() != b.size) {
+            created->release();
+            created = nullptr;
+        }
+        b.vmd = created;
         if (!b.vmd) {
             IOLockUnlock(s->lock);
             return kIOReturnNoMemory;
         }
     }
-    if (!b.userMapped) {
-        b.userMapped = 1u;
-        __atomic_fetch_add(&gLiveUserBar0Mmaps, 1u, __ATOMIC_RELAXED);
-    }
+    b.userMapped = 1u;
     b.vmd->retain();
     *memory = b.vmd;
-    if (options) *options |= kIOMapWriteCombineCache;
+    if (options) {
+        *options = (*options & ~kIOMapCacheMask) |
+                   (b.uc ? kIOMapInhibitCache : kIOMapWriteCombineCache);
+    }
     IOLockUnlock(s->lock);
     return kIOReturnSuccess;
 }
 
 uint32_t n1c_live_user_bar0_mmap_count() {
-    return __atomic_load_n(&gLiveUserBar0Mmaps, __ATOMIC_ACQUIRE);
+    // XNU drops b.vmd's retain count directly on IOConnectUnmapMemory64 without a
+    // kext callback; scan live descriptors under Session::lock for ground truth.
+    uint32_t live = 0u;
+    for (uint32_t i = 0u; i < kMaxSessions; ++i) {
+        Session *s = __atomic_load_n(&gSlot[i], __ATOMIC_ACQUIRE);
+        if (!s || !s->lock) continue;
+        IOLockLock(s->lock);
+        if (__atomic_load_n(&s->open, __ATOMIC_ACQUIRE) && s->boUsed && s->bo) {
+            for (uint32_t h = 1u; h < RDNA4N_MAX_BOS; ++h) {
+                if (!s->boUsed[h]) continue;
+                const Bo &b = s->bo[h];
+                if (b.kind == kBoVis && b.vmd && b.vmd->getRetainCount() > 1) {
+                    ++live;
+                }
+            }
+        }
+        IOLockUnlock(s->lock);
+    }
+    live += __atomic_load_n(&gMappedLeakBos, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&gLiveUserBar0Mmaps, live, __ATOMIC_RELEASE);
+    return live;
 }
 
 // ---- Exclusive kernel VRAM pool helpers (VCN / vramstat / bartest) ---------

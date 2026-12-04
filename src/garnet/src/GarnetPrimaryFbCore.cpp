@@ -33,6 +33,7 @@
 #include "amd/native_disp.h"
 #include "dcn/dcn.hpp"
 #include "dcn/dcn41_det_pure.h"
+#include "dcn/dcn_hdmi_modeset.h"
 #include "dcn/dcn_multihead.h"
 
 #define super IOFramebuffer
@@ -346,9 +347,18 @@ IOReturn AMDGarnetPrimaryFramebuffer::enableController(void) {
     initForPM();
     setupVblAndHpdTimers();
 
+    GarnetDriver *drv = retainOwnerDriver();
     IOLockLock(fFbLock);
     fControllerUp = true;
+    if (drv && fDriverReady) {
+        // Re-evaluate UCLK policy now that fUclkTimer exists (onDriverReady may have run in start()).
+        updateUclkPolicyLocked(drv);
+    }
     IOLockUnlock(fFbLock);
+    if (drv) {
+        syncUclkWatchdog();
+        drv->release();
+    }
 
     RDNA4LOG("primary-fb: enableController ready (%ux%u mode=%d edid=%zu)",
              fConsoleW, fConsoleH, static_cast<int>(fCurrentMode), fEdidLen);
@@ -371,6 +381,22 @@ void AMDGarnetPrimaryFramebuffer::rebuildModeTableLocked() {
     if (canDpSwitch) {
         maxPixClkHz = rdna4modeset::maxSupportedPixelClockHz(
             fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz, /*allowRetrain=*/true, /*allowDsc=*/true, allowOdm);
+    } else if (fActiveOutput.found && !fActiveOutput.isDp && rdna4dcn::hdmiFrlLatchedOn() &&
+               fHdmiCaps.valid && fHdmiCaps.isHdmi && fHdmiCaps.hasHfVsdb &&
+               fHdmiCaps.maxFrlRateCode > 0u) {
+        const uint8_t maxCode = (fHdmiCaps.maxFrlRateCode <= 6u) ? fHdmiCaps.maxFrlRateCode : 6u;
+        const rdna4hdmi::FrlRateSpec spec =
+            rdna4hdmi::frl_rate_spec(rdna4hdmi::frl_rate_from_code(maxCode));
+        uint64_t frlMaxHz = (spec.effectivePayloadKbps / 24ULL) * 1000ULL;
+        if (fMaxDispClkKhz > 0u) {
+            const uint64_t d = (static_cast<uint64_t>(fMaxDispClkKhz) * 1000ULL * 100ULL) / 105ULL;
+            if (d < frlMaxHz) frlMaxHz = d;
+        }
+        if (fMaxDppClkKhz > 0u) {
+            const uint64_t d = (static_cast<uint64_t>(fMaxDppClkKhz) * 1000ULL * 100ULL) / 103ULL;
+            if (d < frlMaxHz) frlMaxHz = d;
+        }
+        if (frlMaxHz > maxPixClkHz) maxPixClkHz = frlMaxHz;
     }
 
     uint32_t sameSizeArg = 0u;
@@ -755,7 +781,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
         __atomic_fetch_sub(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
         return kIOReturnNotReady;
     }
-    if (!pinUclkForModesetLocked(drv)) {
+    if (!depthOnly && !pinUclkForModesetLocked(drv)) {
         RDNA4LOG("primary-fb: modeset refused: UCLK floor not confirmed");
         drv->release();
         IOLockUnlock(fFbLock);
@@ -764,7 +790,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
         __atomic_fetch_sub(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
         return kIOReturnError;
     }
-    if (fFams2.fams2Armed || fFams2.subvpArmed || fFams2.mallTouched || fFams2.dalsmcArmed) {
+    if (!depthOnly && (fFams2.fams2Armed || fFams2.subvpArmed || fFams2.mallTouched || fFams2.dalsmcArmed)) {
         ++fUclkWatchGeneration;
         disarmFams2Locked(drv, rdna4fams2rt::DisarmReason::Modeset, /*pinUclk=*/false);
     }
@@ -954,9 +980,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
         fPowerState = next;
         const bool blank = !rdna4dpms::should_be_on(fPowerState, fConnPower);
         const IOReturn rc = applyDpmsLocked(blank);
-        const bool nowUnblanked = !fDpmsBlanked;
         IOLockUnlock(fFbLock);
-        if (nowUnblanked) scheduleVblTimerIfEnabled();
+        scheduleVblTimerIfEnabled();
         syncUclkWatchdog();
 
         if (goingOn) handleEvent(kIOFBNotifyDidPowerOn, nullptr);
@@ -1020,9 +1045,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
         fConnPower = static_cast<uint32_t>(value);
         const bool blank = !rdna4dpms::should_be_on(fPowerState, fConnPower);
         const IOReturn rc = applyDpmsLocked(blank);
-        const bool nowUnblanked = !fDpmsBlanked;
         IOLockUnlock(fFbLock);
-        if (nowUnblanked) scheduleVblTimerIfEnabled();
+        scheduleVblTimerIfEnabled();
         syncUclkWatchdog();
         return rc;
     }
@@ -1288,12 +1312,14 @@ IOReturn AMDGarnetPrimaryFramebuffer::setProperties(OSObject *properties) {
             IOLockUnlock(fFbLock);
             return kIOReturnBadArgument;
         }
-        rdna4modeset::hdrMetaFromAppleV1(raw64, &fHdrMeta, &fHdrRefWhiteNits);
+        uint32_t refWhite = 203u;
+        rdna4modeset::hdrMetaFromAppleV1(raw64, &fHdrMeta, &refWhite);
+        __atomic_store_n(&fHdrRefWhiteNits, refWhite, __ATOMIC_RELEASE);
         fHdrMetaValid = true;
         fHdrRequested = true;
     } else {
         fHdrMeta = rdna4modeset::defaultBt2020HdrMeta();
-        fHdrRefWhiteNits = 203u;
+        __atomic_store_n(&fHdrRefWhiteNits, 203u, __ATOMIC_RELEASE);
         fHdrMetaValid = false;
         fHdrRequested = false;
     }
@@ -1316,8 +1342,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::doI2CRequest(UInt32 bus, struct IOI2CBusTi
 }
 
 bool AMDGarnetPrimaryFramebuffer::hdrState(uint32_t *refWhiteNitsOut) const {
-    if (refWhiteNitsOut) *refWhiteNitsOut = fHdrRefWhiteNits;
-    return fHdrActive;
+    const bool active = __atomic_load_n(&fHdrActive, __ATOMIC_ACQUIRE);
+    if (refWhiteNitsOut) {
+        *refWhiteNitsOut = active ? __atomic_load_n(&fHdrRefWhiteNits, __ATOMIC_ACQUIRE) : 0u;
+    }
+    return active;
 }
 
 // ---- Cross-module C++ hooks declared in GarnetPrimaryFramebuffer.hpp -------

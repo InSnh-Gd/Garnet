@@ -8,6 +8,7 @@
 #include "agdc_types.h"
 #include "dcn.hpp"
 #include "primary_fb_pure.h"
+#include "../GarnetDisplayNub.hpp"
 #include "../GarnetDriver.hpp"
 #include "../GarnetDriverInternal.hpp"
 #include "../amd/native_agdc_flow.h"
@@ -177,6 +178,24 @@ __attribute__((noinline)) uint32_t agdc_link_config(uint8_t *out, size_t len, ui
     return kr;
 }
 
+uint32_t agdc_collect_fbs(uint64_t fbs[RDNA4_AGDC_MAX_FB], uint32_t dispIdx[RDNA4_AGDC_MAX_FB]) {
+    uint32_t n = 0u;
+    if (gAg.fb) {
+        fbs[n]     = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(gAg.fb));
+        dispIdx[n] = 0u;
+        ++n;
+    }
+    for (uint32_t idx = 1u; idx <= GARNET_DISP_INDEX_MAX && n < RDNA4_AGDC_MAX_FB; ++idx) {
+        if (IOService *sec = GarnetDisplayNub::framebufferOf(idx)) {
+            fbs[n]     = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sec));
+            dispIdx[n] = idx;
+            ++n;
+            sec->release();
+        }
+    }
+    return n;
+}
+
 uint32_t agdc_vendor(void *self, uint32_t cmd, unsigned long *in, unsigned long inLen,
                      unsigned long *outp, unsigned long *outLen, void *args) {
     (void)args;
@@ -185,32 +204,67 @@ uint32_t agdc_vendor(void *self, uint32_t cmd, unsigned long *in, unsigned long 
 
     uint32_t kr = 0xe00002c7u;
     const size_t len = outLen ? static_cast<size_t>(*outLen) : 0u;
+    uint8_t *outBytes = reinterpret_cast<uint8_t *>(outp);
 
     if (cmd == RDNA4_AGDC_CMD_VENDOR_INFO) {
         gAg.vendorInfo++;
-        kr = rdna4_agdc_fill_vendor_info(reinterpret_cast<uint8_t *>(outp), len) ? 0xe00002c2u : 0u;
+        kr = rdna4_agdc_fill_vendor_info(outBytes, len) ? 0xe00002c2u : 0u;
         if (kr) gAg.badLen++;
     } else if (cmd == RDNA4_AGDC_CMD_GPU_CAPABILITY) {
         gAg.gpuCap++;
-        const uint64_t fbs[1] = {reinterpret_cast<uint64_t>(gAg.fb)};
-        kr = (gAg.fb && gAg.pci &&
-              !rdna4_agdc_fill_gpu_capability(reinterpret_cast<uint8_t *>(outp), len,
-                                              reinterpret_cast<uint64_t>(gAg.pci), fbs, 1u))
+        uint64_t fbs[RDNA4_AGDC_MAX_FB] {};
+        uint32_t dispIdx[RDNA4_AGDC_MAX_FB] {};
+        const uint32_t nfb = agdc_collect_fbs(fbs, dispIdx);
+        kr = (nfb > 0u && gAg.pci &&
+              !rdna4_agdc_fill_gpu_capability(outBytes, len,
+                                              reinterpret_cast<uint64_t>(gAg.pci), fbs, nfb))
                  ? 0u
                  : 0xe00002c2u;
         if (kr) gAg.badLen++;
     } else if (cmd == RDNA4_AGDC_CMD_LINK_CONFIG) {
         gAg.linkCfg++;
-        uint32_t lw = 0u, lh = 0u;
-        agdc_endpoint(&lw, &lh);
-        kr = agdc_link_config(reinterpret_cast<uint8_t *>(outp), len, lw, lh);
+        const uint32_t ep = (outBytes && len >= 4u) ? rdna4_agdc_rd32(outBytes, 0u) : 0u;
+        uint64_t fbs[RDNA4_AGDC_MAX_FB] {};
+        uint32_t dispIdx[RDNA4_AGDC_MAX_FB] {};
+        const uint32_t nfb = (ep > 0u) ? agdc_collect_fbs(fbs, dispIdx) : 0u;
+        if (ep > 0u && ep < nfb && dispIdx[ep] > 0u) {
+            uint64_t sw = 0ull, sh = 0ull, stride = 0ull, bytes = 0ull, pixHz = 0ull;
+            uint32_t otg = 0u;
+            if (GarnetDisplayNub::activeRegionForIndex(dispIdx[ep], &sw, &sh, &stride, &bytes) &&
+                sw > 0ull && sh > 0ull) {
+                (void)GarnetDisplayNub::timingForIndex(dispIdx[ep], &otg, &pixHz);
+                rdna4_agdc_timing lt {};
+                rdna4_agdc_timing_for(static_cast<uint32_t>(sw), static_cast<uint32_t>(sh), nullptr, &lt);
+                if (pixHz > 0ull) lt.pixel_clock = pixHz;
+                kr = rdna4_agdc_fill_link_config_t(outBytes, len, &lt) ? 0xe00002c2u : 0u;
+                if (kr) gAg.badLen++;
+            } else {
+                uint32_t lw = 0u, lh = 0u;
+                agdc_endpoint(&lw, &lh);
+                kr = agdc_link_config(outBytes, len, lw, lh);
+            }
+        } else {
+            uint32_t lw = 0u, lh = 0u;
+            agdc_endpoint(&lw, &lh);
+            kr = agdc_link_config(outBytes, len, lw, lh);
+        }
     } else if (cmd == RDNA4_AGDC_CMD_PIPELINE_CAPS) {
         gAg.pipeCaps++;
+        const uint32_t ep = (outBytes && len >= 4u) ? rdna4_agdc_rd32(outBytes, 0u) : 0u;
+        uint64_t fbs[RDNA4_AGDC_MAX_FB] {};
+        uint32_t dispIdx[RDNA4_AGDC_MAX_FB] {};
+        const uint32_t nfb = (ep > 0u) ? agdc_collect_fbs(fbs, dispIdx) : 0u;
         uint32_t w = 0u, h = 0u;
-        agdc_endpoint(&w, &h);
-        kr = rdna4_agdc_fill_pipeline_caps(reinterpret_cast<uint8_t *>(outp), len, w, h)
-                 ? 0xe00002c2u
-                 : 0u;
+        uint64_t sw = 0ull, sh = 0ull, stride = 0ull, bytes = 0ull;
+        if (ep > 0u && ep < nfb && dispIdx[ep] > 0u &&
+            GarnetDisplayNub::activeRegionForIndex(dispIdx[ep], &sw, &sh, &stride, &bytes) &&
+            sw > 0ull && sh > 0ull) {
+            w = static_cast<uint32_t>(sw);
+            h = static_cast<uint32_t>(sh);
+        } else {
+            agdc_endpoint(&w, &h);
+        }
+        kr = rdna4_agdc_fill_pipeline_caps(outBytes, len, w, h) ? 0xe00002c2u : 0u;
         if (kr) gAg.badLen++;
     } else {
         gAg.other++;

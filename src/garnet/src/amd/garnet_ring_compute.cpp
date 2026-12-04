@@ -135,6 +135,8 @@ IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, co
         }
     }
 
+    smu_idle_dpm_note_activity(/*canBlock=*/false, /*heavy=*/true);
+
     uint64_t nowAbs = 0ull;
     clock_get_uptime(&nowAbs);
     n1c_note_session_submit(s->slot, s->id, nowAbs);

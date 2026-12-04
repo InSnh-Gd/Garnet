@@ -178,19 +178,29 @@ void AMDGarnetPrimaryFramebuffer::fireConnectInterrupt() {
 }
 
 void AMDGarnetPrimaryFramebuffer::scheduleVblTimerIfEnabled() {
-    if (!fVblLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) return;
+    if (!fVblLock) return;
     IOTimerEventSource *vblTimer = nullptr;
     uint32_t initUs = 16667u;
+    bool shouldArm = false;
+    const bool stopping = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
+    const bool blanked = (__atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) != 0u);
+    const bool sleeping = (__atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) != 0u);
     IOLockLock(fVblLock);
-    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u &&
-        fVblSlot.used && fVblSlot.enabled && fVblTimer) {
-        initUs = vblInitialTimeoutUs();
+    if (fVblTimer) {
         vblTimer = fVblTimer;
         vblTimer->retain();
+        if (!stopping && !blanked && !sleeping && fVblSlot.used && fVblSlot.enabled) {
+            initUs = vblInitialTimeoutUs();
+            shouldArm = true;
+        }
     }
     IOLockUnlock(fVblLock);
     if (vblTimer) {
-        (void)vblTimer->setTimeoutUS(initUs);
+        if (shouldArm) {
+            (void)vblTimer->setTimeoutUS(initUs);
+        } else {
+            vblTimer->cancelTimeout();
+        }
         vblTimer->release();
     }
 }
@@ -332,7 +342,11 @@ void AMDGarnetPrimaryFramebuffer::onHardwareVbl(uint32_t otg) {
 }
 
 void AMDGarnetPrimaryFramebuffer::onVblTimer() {
-    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !fVblLock) return;
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) != 0u || !fVblLock) {
+        return;
+    }
     const uint64_t nowNs = fb_now_ns();
     const uint32_t periodUs = __atomic_load_n(&fVblPeriodUs, __ATOMIC_ACQUIRE);
 
@@ -344,7 +358,13 @@ void AMDGarnetPrimaryFramebuffer::onVblTimer() {
     IOTimerEventSource *vblTimer = nullptr;
 
     IOLockLock(fVblLock);
-    const bool hwActive = fHwVblArmed && (__atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) == 0u);
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) != 0u) {
+        IOLockUnlock(fVblLock);
+        return;
+    }
+    const bool hwActive = fHwVblArmed;
     const bool suppressed = rdna4vbl::should_suppress_timer(hwActive, nowNs, fLastHwVblNs, periodUs);
     nextUs = rdna4vbl::rearm_timer_us(periodUs, hwActive, suppressed);
     if (!suppressed) {
@@ -461,6 +481,7 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
     bool hdrChanged = false;
     bool hdrActive  = false;
     bool didRecover = false;
+    bool attemptedRecovery = false;
     bool edidUpdated = false;
     GarnetDdcHeadConfig ddcCfg {};
 
@@ -501,6 +522,7 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
 
                 if (!linkHealthy && !fDpmsBlanked) {
                     RDNA4LOG("primary-fb: DP short-HPD detected link drop on otg=%u — retraining", activeOtg());
+                    attemptedRecovery = true;
                     syncHardwareVbl(false, drv);
                     vblDispatchDrain();
                     markCursorNeedsProgram();
@@ -528,6 +550,7 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                     if (!rdna4fbprimary::modeForId(fModes, targetMode, &t)) {
                         targetMode = static_cast<IODisplayModeID>(fModes.activeModeId);
                     }
+                    attemptedRecovery = true;
                     syncHardwareVbl(false, drv);
                     vblDispatchDrain();
                     markCursorNeedsProgram();
@@ -565,6 +588,8 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
     }
     if (didRecover) {
         rdna4disp_on_mode_change();
+    }
+    if (didRecover || attemptedRecovery) {
         if (GarnetDriver *drv = retainOwnerDriver()) {
             syncHardwareVbl(true, drv);
             scheduleVblTimerIfEnabled();
