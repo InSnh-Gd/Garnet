@@ -529,6 +529,101 @@ GARNET_INTERNAL BOOL gm_v4_plan_uses_desc_buf(const rdna4x_v4_bind_plan_t *plan)
     return (gm_v4_plan_desc_buf_kind(plan) != GM_DB_SET_NONE) ? YES : NO;
 }
 
+#define GM_DB_LAYOUT_CACHE_SETS 32u
+#define GM_DB_LAYOUT_CACHE_WAYS 4u
+
+typedef struct {
+    VkDescriptorSetLayout dsl;
+    uint64_t              sig;
+    uint32_t              nset0;
+    VkDeviceSize          setSize;
+    VkDeviceSize          bindOff[RDNA4X_V4_MAX_SET0];
+} gm_db_layout_cache_entry_t;
+
+static gm_db_layout_cache_entry_t g_dbLayoutCache[GM_DB_LAYOUT_CACHE_SETS][GM_DB_LAYOUT_CACHE_WAYS];
+static uint8_t                    g_dbLayoutVictim[GM_DB_LAYOUT_CACHE_SETS];
+static pthread_mutex_t            g_dbLayoutMu = PTHREAD_MUTEX_INITIALIZER;
+
+static uint64_t gm_db_plan_sig(const rdna4x_v4_bind_plan_t *plan) {
+    uint64_t h = 14695981039346656037ull;
+    h ^= (uint64_t)plan->nset0;
+    h *= 1099511628211ull;
+    for (uint32_t i = 0u; i < plan->nset0 && i < RDNA4X_V4_MAX_SET0; ++i) {
+        const rdna4x_v4_set0_binding_t *b = &plan->set0[i];
+        uint64_t v = ((uint64_t)b->binding) |
+                     ((uint64_t)b->vk_type << 16) |
+                     ((uint64_t)(b->count ? b->count : 1u) << 48);
+        h ^= v;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static BOOL gm_v4_desc_buf_layout_query(VkDescriptorSetLayout dsl,
+                                        const rdna4x_v4_bind_plan_t *plan,
+                                        VkDeviceSize *setSizeOut,
+                                        VkDeviceSize bindOffOut[RDNA4X_V4_MAX_SET0]) {
+    if (!RDNA4R.ok || dsl == VK_NULL_HANDLE || !plan ||
+        plan->nset0 == 0u || plan->nset0 > RDNA4X_V4_MAX_SET0) {
+        return NO;
+    }
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    if (!vk->get_descriptor_set_layout_size || !vk->get_descriptor_set_layout_binding_offset) {
+        return NO;
+    }
+
+    const uint64_t sig = gm_db_plan_sig(plan);
+    const uint32_t setIdx = (uint32_t)(((uintptr_t)dsl >> 4) ^ (uintptr_t)sig) & (GM_DB_LAYOUT_CACHE_SETS - 1u);
+
+    pthread_mutex_lock(&g_dbLayoutMu);
+    for (uint32_t w = 0u; w < GM_DB_LAYOUT_CACHE_WAYS; ++w) {
+        const gm_db_layout_cache_entry_t *e = &g_dbLayoutCache[setIdx][w];
+        if (e->dsl == dsl && e->sig == sig && e->nset0 == plan->nset0 && e->setSize > 0u) {
+            if (setSizeOut) *setSizeOut = e->setSize;
+            if (bindOffOut) memcpy(bindOffOut, e->bindOff, (size_t)plan->nset0 * sizeof(VkDeviceSize));
+            pthread_mutex_unlock(&g_dbLayoutMu);
+            return YES;
+        }
+    }
+    pthread_mutex_unlock(&g_dbLayoutMu);
+
+    VkDeviceSize setSize = 0u;
+    vk->get_descriptor_set_layout_size(RDNA4R.dev, dsl, &setSize);
+    if (setSize == 0u) return NO;
+
+    VkDeviceSize offs[RDNA4X_V4_MAX_SET0];
+    for (uint32_t i = 0u; i < plan->nset0; ++i) {
+        VkDeviceSize bo = 0u;
+        vk->get_descriptor_set_layout_binding_offset(RDNA4R.dev, dsl, plan->set0[i].binding, &bo);
+        offs[i] = bo;
+    }
+
+    pthread_mutex_lock(&g_dbLayoutMu);
+    uint32_t dstWay = GM_DB_LAYOUT_CACHE_WAYS;
+    for (uint32_t w = 0u; w < GM_DB_LAYOUT_CACHE_WAYS; ++w) {
+        if (g_dbLayoutCache[setIdx][w].dsl == VK_NULL_HANDLE ||
+            g_dbLayoutCache[setIdx][w].dsl == dsl) {
+            dstWay = w;
+            break;
+        }
+    }
+    if (dstWay >= GM_DB_LAYOUT_CACHE_WAYS) {
+        dstWay = g_dbLayoutVictim[setIdx] & (GM_DB_LAYOUT_CACHE_WAYS - 1u);
+        g_dbLayoutVictim[setIdx] = (uint8_t)((dstWay + 1u) & (GM_DB_LAYOUT_CACHE_WAYS - 1u));
+    }
+    gm_db_layout_cache_entry_t *dst = &g_dbLayoutCache[setIdx][dstWay];
+    dst->dsl = dsl;
+    dst->sig = sig;
+    dst->nset0 = plan->nset0;
+    dst->setSize = setSize;
+    memcpy(dst->bindOff, offs, (size_t)plan->nset0 * sizeof(VkDeviceSize));
+    pthread_mutex_unlock(&g_dbLayoutMu);
+
+    if (setSizeOut) *setSizeOut = setSize;
+    if (bindOffOut) memcpy(bindOffOut, offs, (size_t)plan->nset0 * sizeof(VkDeviceSize));
+    return YES;
+}
+
 GARNET_INTERNAL BOOL rdna4_v4_create_set0_and_layout(const rdna4x_v4_bind_plan_t *plan,
                                                      VkDescriptorSetLayout *dslOut,
                                                      VkPipelineLayout *layoutOut,
@@ -659,6 +754,10 @@ GARNET_INTERNAL BOOL rdna4_v4_create_set0_and_layout(const rdna4x_v4_bind_plan_t
         return NO;
     }
 
+    if (useDescBuf) {
+        (void)gm_v4_desc_buf_layout_query(dsl, plan, NULL, NULL);
+    }
+
     if (dslOut) *dslOut = dsl;
     if (layoutOut) *layoutOut = layout;
     if (pushDescOut) *pushDescOut = usePush;
@@ -703,8 +802,8 @@ GARNET_INTERNAL BOOL gm_v4_fill_set0_desc_buf_slice(id dev,
     if (kind == GM_DB_SET_NONE) return NO;
 
     VkDeviceSize setSize = 0u;
-    vk->get_descriptor_set_layout_size(RDNA4R.dev, dsl, &setSize);
-    if (setSize == 0u) return NO;
+    VkDeviceSize bindOffs[RDNA4X_V4_MAX_SET0];
+    if (!gm_v4_desc_buf_layout_query(dsl, plan, &setSize, bindOffs) || setSize == 0u) return NO;
 
     gm_db_slice_t slice;
     memset(&slice, 0, sizeof(slice));
@@ -738,8 +837,7 @@ GARNET_INTERNAL BOOL gm_v4_fill_set0_desc_buf_slice(id dev,
         rdna4x_v4_stage_inputs_t *inForStage =
             (b->slot_stage == RDNA4X_V4_STAGE_VERTEX) ? vIn :
             (b->slot_stage == RDNA4X_V4_STAGE_FRAGMENT) ? fIn : cIn;
-        VkDeviceSize bindOff = 0u;
-        vk->get_descriptor_set_layout_binding_offset(RDNA4R.dev, dsl, b->binding, &bindOff);
+        const VkDeviceSize bindOff = bindOffs[i];
 
         const VkDescriptorType ty = (VkDescriptorType)b->vk_type;
         if (ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
@@ -907,6 +1005,8 @@ static BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, id dev,
     VkAccelerationStructureKHR asHandles[RDNA4X_V4_MAX_SET0];
     VkWriteDescriptorSetAccelerationStructureKHR asWrites[RDNA4X_V4_MAX_SET0];
     uint32_t nw = 0u;
+    uint32_t asCursor = 0u;
+    BOOL usedRT = NO;
 
     for (uint32_t i = 0u; i < plan->nset0 && nw < RDNA4X_V4_MAX_SET0; ++i) {
         const rdna4x_v4_set0_binding_t *b = &plan->set0[i];
@@ -1049,31 +1149,46 @@ static BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, id dev,
             };
             nw++;
         } else if (ty == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) {
-            VkAccelerationStructureKHR vkAS = VK_NULL_HANDLE;
-            if (accelArr && b->slot_index < 31u) {
-                id asObj = accelArr[b->slot_index];
-                if (asObj && [asObj respondsToSelector:@selector(rdna4VkAccelerationStructure)]) {
-                    vkAS = [(id<GarnetAccelerationStructureRuntimeInternal>)asObj rdna4VkAccelerationStructure];
+            const char *stageName = (b->slot_stage == RDNA4X_V4_STAGE_VERTEX) ? "vertex"
+                                  : (b->slot_stage == RDNA4X_V4_STAGE_FRAGMENT) ? "fragment"
+                                  : "compute";
+            const rdna4rtr_stage_t rtStage = (b->slot_stage == RDNA4X_V4_STAGE_VERTEX) ? RDNA4RTR_STAGE_VERTEX
+                                           : (b->slot_stage == RDNA4X_V4_STAGE_FRAGMENT) ? RDNA4RTR_STAGE_FRAGMENT
+                                           : RDNA4RTR_STAGE_COMPUTE;
+            if (!cb) return NO;
+            if (b->slot_index >= RDNA4RTR_MAX_BUFFER_SLOTS) {
+                [cb rdna4Fail:[NSString stringWithFormat:@"%s accelerationStructure(%u) slot out of range",
+                               stageName, b->slot_index]];
+                return NO;
+            }
+            id asObj = accelArr ? accelArr[b->slot_index] : nil;
+            if (asObj && [asObj respondsToSelector:@selector(rdna4NestingDepth)]) {
+                uint32_t depth = ((uint32_t (*)(id, SEL))objc_msgSend)(asObj, @selector(rdna4NestingDepth));
+                if (depth > 1u && !plan->uses_multi_level_rt) {
+                    [cb rdna4Fail:[NSString stringWithFormat:@"%s accelerationStructure(%u) uses multi-level nesting (depth=%u) without pipeline support",
+                                   stageName, b->slot_index, depth]];
+                    return NO;
                 }
             }
-            if (vkAS == VK_NULL_HANDLE) continue;
-            asHandles[nw] = vkAS;
-            asWrites[nw] = (VkWriteDescriptorSetAccelerationStructureKHR){
-                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
-                .accelerationStructureCount = 1u,
-                .pAccelerationStructures = &asHandles[nw],
-            };
-            writes[nw] = (VkWriteDescriptorSet){
-                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                .pNext = &asWrites[nw],
-                .dstBinding = b->binding,
-                .descriptorCount = 1u,
-                .descriptorType = ty,
-            };
+            RDNA4RTStageSlots rtSlots;
+            memset(&rtSlots, 0, sizeof(rtSlots));
+            rtSlots.as[b->slot_index] = asObj;
+            memset(&writes[nw], 0, sizeof(writes[nw]));
+            if (!rdna4_rt_fill_accel_descriptor(cb, dev, stageName, rtStage,
+                                                RDNA4RTR_BUFFER_BINDING_BASE + b->slot_index, 1u,
+                                                &rtSlots, NULL,
+                                                &writes[nw], &asWrites[nw],
+                                                asHandles, &asCursor, RDNA4X_V4_MAX_SET0)) {
+                return NO;
+            }
+            writes[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[nw].dstBinding = b->binding;
             nw++;
+            usedRT = YES;
         }
     }
 
+    if (usedRT && cb) [cb rdna4MarkIndirectArgbufOrRT];
     if (nw == 0u) return YES;
 
     uint32_t maxPush = RDNA4R.maxPushDesc ? RDNA4R.maxPushDesc : 32u;
@@ -1420,9 +1535,13 @@ GARNET_INTERNAL BOOL rdna4_v4_bind_set0(RDNA4CommandBuffer *cb, id dev, VkComman
                 .pTexelBufferView = &texelViews[nw],
             };
             nw++;
+        } else if (ty == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) {
+            /* RDNA4StageState carries no AS slots; return NO so callers fall back to validated AS binding. */
+            return NO;
         }
     }
 
+    if (bp == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR && cb) [cb rdna4MarkIndirectArgbufOrRT];
     if (nw == 0u) return YES;
     if (pushDesc && vk->cmd_push_descriptor_set) {
         vk->cmd_push_descriptor_set(cmd, bp, layout, 0u, nw, writes);

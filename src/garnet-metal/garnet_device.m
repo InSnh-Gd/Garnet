@@ -23,6 +23,54 @@
 #include <dlfcn.h>
 #include <IOKit/IOKitLib.h>
 #include <pthread.h>
+#include <unistd.h>
+
+GARNET_INTERNAL_EXTERN BOOL rdna4_mtl4_commands_available(NSError * _Nullable * _Nullable error);
+
+/* Immutable pre-open RADV argument-limit snapshot; populated once before Vulkan open. */
+GARNET_INTERNAL rdna4_argument_limit_snapshot RDNA4ALS;
+static dispatch_once_t rdna4_argument_limit_once;
+GARNET_INTERNAL _Atomic int rdna4_argument_limit_full_open_state;
+
+static const char *rdna4_argument_limit_state_name(rdna4_argument_limit_state state) {
+    switch (state) {
+    case RDNA4_ARGUMENT_LIMIT_STATE_READY: return "ready";
+    case RDNA4_ARGUMENT_LIMIT_STATE_UNAVAILABLE: return "unavailable";
+    default: return "uninitialized";
+    }
+}
+
+static const rdna4_radv_darwin_host_facts_v1 *rdna4_argument_limit_host_facts(
+    const rdna4dc_native_memory *nativeMemory,
+    rdna4_radv_darwin_host_facts_v1 *facts) {
+    memset(facts, 0, sizeof(*facts));
+    facts->struct_size = sizeof(*facts);
+    if (!rdna4dc_native_memory_valid(nativeMemory) || !nativeMemory->pool)
+        return NULL;
+    facts->valid_flags = RDNA4_RADV_DARWIN_FACT_VRAM_BYTES;
+    facts->vram_bytes = nativeMemory->pool;
+    return facts;
+}
+
+GARNET_INTERNAL void rdna4_argument_limit_prepare(const rdna4dc_native_memory *nativeMemory) {
+    dispatch_once(&rdna4_argument_limit_once, ^{
+        NSBundle *b = [NSBundle bundleForClass:[GarnetDevice class]];
+        NSString *resPath = b.resourcePath ? [b.resourcePath stringByAppendingPathComponent:@"libvulkan_radeon.dylib"] : nil;
+        NSString *fwPath = b.privateFrameworksPath ? [b.privateFrameworksPath stringByAppendingPathComponent:@"libvulkan_radeon.dylib"] : nil;
+        NSString *path = (resPath.length && access(resPath.fileSystemRepresentation, R_OK) == 0)
+            ? resPath : (fwPath ?: @"libvulkan_radeon.dylib");
+        rdna4_argument_limit_policy policy = rdna4_argument_limit_default_policy();
+        rdna4_radv_darwin_host_facts_v1 facts;
+        const rdna4_radv_darwin_host_facts_v1 *factsInput =
+            rdna4_argument_limit_host_facts(nativeMemory, &facts);
+        rdna4_argument_limit_result result = rdna4_argument_limit_snapshot_init_from_path(
+            &RDNA4ALS, path.fileSystemRepresentation, factsInput, &policy);
+        RDNA4LOG("argument limits: source %s (result %d), export=%u ABI=%u limit=%u",
+                 rdna4_argument_limit_state_name(RDNA4ALS.state), result,
+                 RDNA4ALS.export_present, RDNA4ALS.result_abi_version,
+                 RDNA4ALS.public_sampler_limit);
+    });
+}
 
 #if __has_include(<Metal/MTL4Archive.h>)
 GARNET_INTERNAL_EXTERN id _Nullable rdna4_mtl4_archive_new(id device, NSURL * _Nullable url,
@@ -395,20 +443,34 @@ static MTLRenderPipelineReflection *gm_build_render_reflection(id dev,
     NSData *fData = d.fragmentFunction ? rdna4_function_reflection_data(d.fragmentFunction) : nil;
     Class cls = NSClassFromString(@"MTLRenderPipelineReflectionInternal");
     SEL initSel = sel_registerName("initWithVertexData:fragmentData:serializedVertexDescriptor:device:options:flags:");
-    if (cls && vData.length && [cls instancesRespondToSelector:initSel] &&
-        !rdna4_fn_is_glir(d.vertexFunction) && !(d.fragmentFunction && rdna4_fn_is_glir(d.fragmentFunction))) {
+    const BOOL isGlir = (rdna4_fn_is_glir(d.vertexFunction) ||
+                         (d.fragmentFunction && rdna4_fn_is_glir(d.fragmentFunction))) ? YES : NO;
+    MTLRenderPipelineReflection *reflection = nil;
+    if (cls && vData.length && (!d.fragmentFunction || fData.length) &&
+        [cls instancesRespondToSelector:initSel] && !isGlir) {
         @try {
             id vdescSer = (d.vertexDescriptor && [d.vertexDescriptor respondsToSelector:@selector(newSerializedDescriptor)])
                 ? ((id (*)(id, SEL))objc_msgSend)(d.vertexDescriptor, @selector(newSerializedDescriptor)) : nil;
             GMReflectionFlags flags = { 0 };
             id refl = ((id (*)(id, SEL, NSData *, NSData *, id, id, NSUInteger, GMReflectionFlags))objc_msgSend)(
                 [cls alloc], initSel, vData, fData, vdescSer, dev, options, flags);
-            if (refl) return (MTLRenderPipelineReflection *)refl;
+            if (refl) reflection = (MTLRenderPipelineReflection *)refl;
         } @catch (NSException *ex) {
             (void)ex;
         }
+    } else if (isGlir) {
+        reflection = rdna4_glir_render_reflection(d.vertexFunction, d.fragmentFunction, err);
     }
-    return rdna4_glir_render_reflection(d.vertexFunction, d.fragmentFunction, err);
+    if (!reflection) {
+        if (err && !*err) *err = rdna4_err(102, @"Render function reflection is unavailable");
+        return nil;
+    }
+    if (!rdna4_argument_reflection(d.vertexFunction, rdna4nc_stage_arguments(reflection, RDNA4NC_VERTEX)) ||
+        (d.fragmentFunction && !rdna4_argument_reflection(d.fragmentFunction, rdna4nc_stage_arguments(reflection, RDNA4NC_FRAGMENT)))) {
+        if (err) *err = rdna4_err(102, @"Render argument pointer reflection does not match its encoded layout");
+        return nil;
+    }
+    return reflection;
 }
 
 static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
@@ -420,19 +482,31 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
     NSData *cData = rdna4_function_reflection_data(fn);
     Class cls = NSClassFromString(@"MTLComputePipelineReflectionInternal");
     SEL initSel = sel_registerName("initWithSerializedData:serializedStageInputDescriptor:device:options:flags:");
-    if (cls && cData.length && [cls instancesRespondToSelector:initSel] && !rdna4_fn_is_glir(fn)) {
+    const BOOL isGlir = rdna4_fn_is_glir(fn);
+    MTLComputePipelineReflection *reflection = nil;
+    if (cls && cData.length && [cls instancesRespondToSelector:initSel] && !isGlir) {
         @try {
             id serStage = (stageIn && [stageIn respondsToSelector:@selector(newSerializedDescriptor)])
                 ? ((id (*)(id, SEL))objc_msgSend)(stageIn, @selector(newSerializedDescriptor)) : nil;
             GMReflectionFlags flags = { 0 };
             id refl = ((id (*)(id, SEL, NSData *, id, id, NSUInteger, GMReflectionFlags))objc_msgSend)(
                 [cls alloc], initSel, cData, serStage, dev, options, flags);
-            if (refl) return (MTLComputePipelineReflection *)refl;
+            if (refl) reflection = (MTLComputePipelineReflection *)refl;
         } @catch (NSException *ex) {
             (void)ex;
         }
+    } else if (isGlir) {
+        reflection = rdna4_glir_compute_reflection(fn, err);
     }
-    return rdna4_glir_compute_reflection(fn, err);
+    if (!reflection) {
+        if (err && !*err) *err = rdna4_err(101, @"Compute function reflection is unavailable");
+        return nil;
+    }
+    if (!rdna4_argument_reflection(fn, rdna4nc_stage_arguments(reflection, RDNA4NC_COMPUTE))) {
+        if (err) *err = rdna4_err(101, @"Compute argument pointer reflection does not match its encoded layout");
+        return nil;
+    }
+    return reflection;
 }
 
 /* ---- GarnetDevice Production ObjC ABI Shell ---- */
@@ -466,6 +540,7 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
         _name = gm_query_ioreg_model_name(port);
         _nativeMemoryValid = gm_query_ioreg_native_memory(port, &_nativeMemory);
     }
+    rdna4_argument_limit_prepare(_nativeMemoryValid ? &_nativeMemory : NULL);
 #if !RDNA4_LAZY
     _gpuReady = rdna4_radv_open(NULL);
 #endif
@@ -637,16 +712,45 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
     rdna4dc_caps caps = [self rdna4MemoryCaps];
     return MTLSizeMake(caps.workgroup_size[0], caps.workgroup_size[1], caps.workgroup_size[2]);
 }
-- (NSUInteger)maxThreadgroupMemoryLength { return 65536; }
-- (NSUInteger)minConstantBufferAlignmentBytes { return 256u; }
-- (NSUInteger)iosurfaceTextureAlignmentBytes { return 256u; }
-- (NSUInteger)maxArgumentBufferSamplerCount {
-    return RDNA4R.ok && RDNA4R.lim.maxSamplerAllocationCount
-        ? (NSUInteger)(RDNA4R.lim.maxSamplerAllocationCount < 2048u ? RDNA4R.lim.maxSamplerAllocationCount : 2048u)
-        : 96u;
+- (NSUInteger)maxThreadgroupMemoryLength { return rdna4_device_caps().shared_memory; }
+- (NSUInteger)minConstantBufferAlignmentBytes {
+    NSUInteger alignment = 4u;
+    if (RDNA4R.ok) {
+        if (RDNA4R.lim.minUniformBufferOffsetAlignment > alignment)
+            alignment = (NSUInteger)RDNA4R.lim.minUniformBufferOffsetAlignment;
+        if (RDNA4R.lim.minStorageBufferOffsetAlignment > alignment)
+            alignment = (NSUInteger)RDNA4R.lim.minStorageBufferOffsetAlignment;
+    }
+    return alignment;
 }
-- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
-- (BOOL)areRasterOrderGroupsSupported { return RDNA4R.orderedColorAccess; }
+- (NSUInteger)iosurfaceTextureAlignmentBytes { return 32u; }
+- (NSUInteger)maxArgumentBufferSamplerCount {
+    uint32_t limit = 0u;
+    if (!rdna4_is_ws() &&
+        rdna4_argument_limit_snapshot_public_limit(&RDNA4ALS, &limit) == RDNA4_ARGUMENT_LIMIT_RESULT_OK) {
+        return (NSUInteger)limit;
+    }
+    RDNA4_ONCE("maxArgumentBufferSamplerCount: immutable source unavailable; preserving superclass Tier1 value");
+    Class sc = [MTLIOAccelDevice class];
+    if ([sc instancesRespondToSelector:_cmd]) {
+        struct objc_super sup = { self, sc };
+        return ((NSUInteger (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
+    }
+    return 16u;
+}
+- (MTLArgumentBuffersTier)argumentBuffersSupport {
+    if (rdna4_is_ws()) {
+        Class sc = [MTLIOAccelDevice class];
+        if ([sc instancesRespondToSelector:@selector(argumentBuffersSupport)]) {
+            struct objc_super sup = { self, sc };
+            return ((MTLArgumentBuffersTier (*)(struct objc_super *, SEL))objc_msgSendSuper)(
+                &sup, @selector(argumentBuffersSupport));
+        }
+        return MTLArgumentBuffersTier1;
+    }
+    return MTLArgumentBuffersTier2;
+}
+- (BOOL)areRasterOrderGroupsSupported { return RDNA4R.ok ? RDNA4R.orderedColorAccess : YES; }
 - (BOOL)areBarycentricCoordsSupported { return YES; }
 - (BOOL)supportsShaderBarycentricCoordinates { return YES; }
 - (BOOL)supportsPullModelInterpolation { return YES; }
@@ -662,10 +766,10 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
 - (BOOL)supports32BitMSAA { return YES; }
 - (BOOL)supportsQueryTextureLOD { return YES; }
 - (BOOL)supportsBCTextureCompression { return YES; }
-- (BOOL)isDepth24Stencil8PixelFormatSupported { return YES; }
-- (BOOL)supportsTimestampQueries { return RDNA4R.timestampValidBits > 0u; }
+- (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
+- (BOOL)supportsTimestampQueries { return RDNA4R.ok ? (RDNA4R.timestampValidBits > 0u) : YES; }
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
-- (BOOL)areProgrammableSamplePositionsSupported { return RDNA4R.sampleLocationsExt; }
+- (BOOL)areProgrammableSamplePositionsSupported { return RDNA4R.ok ? RDNA4R.sampleLocationsExt : YES; }
 
 - (void)getDefaultSamplePositions:(MTLSamplePosition *)positions count:(NSUInteger)count {
     if (!positions || !count) return;
@@ -685,7 +789,12 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
 
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
     gm_proc_class_t pc = _ws ? GM_PROC_WS : GM_PROC_OTHER;
-    return gm_gate_supports_family(pc, (uint32_t)gpuFamily, garnet_getenv("GARNET_METAL4", NULL)) ? YES : NO;
+    if (!gm_gate_supports_family(pc, (uint32_t)gpuFamily, garnet_getenv("GARNET_METAL4", NULL)))
+        return NO;
+    if ((uint32_t)gpuFamily == 5002u) {
+        return rdna4_mtl4_commands_available(NULL);
+    }
+    return YES;
 }
 
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet {
@@ -709,7 +818,7 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
 }
 
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count {
-    return count >= 1u && count <= RDNA4AMP_MAX_SUPPORTED_COUNT;
+    return count == 1u;
 }
 
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format {
@@ -847,6 +956,9 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
 /* ---- Heaps, Sparse/PRT, & Size/Align Queries ---- */
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)desc {
     rdna4_radv_open(NULL);
+    if (desc && (NSInteger)desc.type == RDNA4SP_HEAP_SPARSE) {
+        return rdna4_sparse_heap_new(self, desc, NULL);
+    }
     return (id<MTLHeap>)[[RDNA4Heap alloc] initWithDevice:self descriptor:desc];
 }
 
@@ -1123,16 +1235,18 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
                                                            options:(MTLPipelineOption)options
                                                         reflection:(MTLAutoreleasedRenderPipelineReflection *)refl
                                                              error:(NSError **)err {
+    if (err) *err = nil;
     if (refl) *refl = nil;
-    id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:d error:err];
-    if (!pso) return nil;
-    if (refl && ((NSUInteger)options & 3u)) {
-        MTLRenderPipelineReflection *built = gm_build_render_reflection(self, d, (NSUInteger)options, NULL);
-        *refl = built;
-        if (built && [pso respondsToSelector:@selector(rdna4SetReflection:)]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(pso, @selector(rdna4SetReflection:), built);
-        }
+    rdna4_radv_open(NULL);
+    id<MTLRenderPipelineState> pso = (id<MTLRenderPipelineState>)[[RDNA4RenderPipelineState alloc]
+        initWithDevice:self descriptor:d options:(NSUInteger)options noFallback:NO error:err];
+    if (!pso || !((NSUInteger)options & 3u)) return pso;
+    MTLRenderPipelineReflection *built = gm_build_render_reflection(self, d, (NSUInteger)options, err);
+    if (!built) return nil;
+    if ([pso respondsToSelector:@selector(rdna4SetReflection:)]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(pso, @selector(rdna4SetReflection:), built);
     }
+    if (refl) *refl = built;
     return pso;
 }
 
@@ -1231,11 +1345,12 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
         initWithDevice:self descriptor:d options:(NSUInteger)options error:err];
     if (!pso) return nil;
     if (cacheEligible) rdna4_compute_pso_cache_put_labeled(self, fn, d.label, pso);
-    if (refl && ((NSUInteger)options & 3u)) {
+    if ((NSUInteger)options & 3u) {
         MTLComputePipelineReflection *built = gm_build_compute_reflection(
-            self, fn, d.stageInputDescriptor, (NSUInteger)options, NULL);
-        *refl = built;
-        if (built) [pso rdna4SetReflection:built];
+            self, fn, d.stageInputDescriptor, (NSUInteger)options, err);
+        if (!built) return nil;
+        [pso rdna4SetReflection:built];
+        if (refl) *refl = built;
     }
     return (id<MTLComputePipelineState>)pso;
 }
