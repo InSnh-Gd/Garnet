@@ -11,6 +11,7 @@
 #include "amdgpu_cp.h"
 #include "amdgpu_gmc.h"
 #include "amdgpu_log.h"
+#include "amdgpu_smu.h"
 #include "amdgpu_ucode_psp.h"
 #include "../fw/fw_table.h"
 
@@ -633,6 +634,11 @@ kern_return_t cp_map_gfx_kgq_mes(const DeviceContext &dev, CPContext &cp, MESCon
 
 void cp_dump_gfx_hqd(const DeviceContext &dev, const CPContext &cp) {
     if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) return;
+    ScopedGfxOffGuard gfxGuard(dev);
+    if (!gfxGuard.ok()) {
+        CP_LOG("hqd: skipped dump (GFXOFF guard %#x)", gfxGuard.status());
+        return;
+    }
     CP_LOG("hqd: active=%#x mapped=%#x vmid=%#x rptr=%#x wptr=%#x:%08x sw=%#llx stat=%#x me=%#x",
            RREG32(dev, cp_reg(dev, CPRegs::CP_GFX_HQD_ACTIVE)),
            RREG32(dev, cp_reg(dev, CPRegs::CP_GFX_HQD_MAPPED)),

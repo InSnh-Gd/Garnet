@@ -566,8 +566,8 @@ void garnet_primary_fb_notify_sleep(GarnetDriver *, bool) {}
 void garnet_primary_fb_notify_wake(GarnetDriver *) {}
 void garnet_primary_fb_disarm_fams2_for_sleep(GarnetDriver *) {}
 void garnet_primary_fb_disarm_fams2_for_fault() {}
-void garnet_primary_fb_block_system_transitions(bool) {
-    __atomic_store_n(&gLateTransitionsBlocked, true, __ATOMIC_SEQ_CST);
+void garnet_primary_fb_block_system_transitions(bool block) {
+    __atomic_store_n(&gLateTransitionsBlocked, block, __ATOMIC_SEQ_CST);
 }
 void garnet_primary_fb_resume_system_transitions() {
     __atomic_store_n(&gLateTransitionsBlocked, false, __ATOMIC_SEQ_CST);

@@ -524,7 +524,13 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
         return kIOReturnSuccess;
     }
 
-    if (rdna4dcn::bind(drv) == 0u) {
+    const bool bound = (rdna4dcn::bind(drv) == 0u);
+    if (blank && !bound) {
+        drv->release();
+        return kIOReturnNotReady;
+    }
+
+    if (bound) {
         if (!fActiveOutput.found) {
             rdna4aux::ActiveOutput live {};
             (void)detectLiveOutputLocked(drv, &live);
@@ -561,7 +567,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
 
                     if (fHdrActive && fActiveOutput.isDp) {
                         (void)rdna4modeset::exitHdr10Signaling(hw, fActiveOutput, 0u);
-                        fHdrActive = false;
+                        __atomic_store_n(&fHdrActive, false, __ATOMIC_RELEASE);
                     }
                     if (kind == rdna4dpms::OutputKind::Dp) {
                         rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), true);
@@ -586,6 +592,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
             if (!blankOk) {
                 restoreCursorAfterDpms(drv);
                 syncHardwareVbl(true, drv);
+                drv->release();
+                return kIOReturnUnsupported;
             }
         } else {
             // Wake: ensure GPU awake, pin UCLK, restore AUX pads + DPCD D0 + retrain/unblank link.

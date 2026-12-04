@@ -127,6 +127,7 @@ IOReturn n1c_buffer_op(const N1cRef &ref, const rdna4n_buffer_op *in, bool fill,
     const uint32_t rc = buffer_run(env, *in, fill, &seq);
     IOLockUnlock(s->lock);
     if (rc == kOk) {
+        smu_idle_dpm_note_activity(/*canBlock=*/false, /*heavy=*/true);
         *seqOut = seq;
     }
     return static_cast<IOReturn>(rc);

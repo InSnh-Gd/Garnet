@@ -20,6 +20,8 @@
 #include "dcn/dcn.hpp"
 #include "dcn/dcn41_ddc_pad_pure.h"
 #include "dcn/dcn41_modeset.h"
+#include "dcn/dcn_hdmi_modeset.h"
+#include "dcn/dcn_multihead.h"
 #include "dcn/dispread_flow.h"
 #include "dcn/dp_edid_aux.h"
 
@@ -478,10 +480,28 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
     const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
     const bool canDpSwitch = fActiveOutput.found && fActiveOutput.isDp &&
                              fActiveOutput.auxValid && fDpcdCaps.valid;
-    const uint64_t maxPclk = canDpSwitch
-                                 ? rdna4modeset::maxSupportedPixelClockHz(
-                                       fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz, true, true)
-                                 : 600000000ULL;
+    const bool allowOdm = canDpSwitch && rdna4dcn::odmCombineAllowed(/*modeRequired=*/true);
+    uint64_t maxPclk = 600000000ULL;
+    if (canDpSwitch) {
+        maxPclk = rdna4modeset::maxSupportedPixelClockHz(
+            fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz, true, true, allowOdm);
+    } else if (fActiveOutput.found && !fActiveOutput.isDp && rdna4dcn::hdmiFrlLatchedOn() &&
+               fHdmiCaps.valid && fHdmiCaps.isHdmi && fHdmiCaps.hasHfVsdb &&
+               fHdmiCaps.maxFrlRateCode > 0u) {
+        const uint8_t maxCode = (fHdmiCaps.maxFrlRateCode <= 6u) ? fHdmiCaps.maxFrlRateCode : 6u;
+        const rdna4hdmi::FrlRateSpec spec =
+            rdna4hdmi::frl_rate_spec(rdna4hdmi::frl_rate_from_code(maxCode));
+        uint64_t frlMaxHz = (spec.effectivePayloadKbps / 24ULL) * 1000ULL;
+        if (fMaxDispClkKhz > 0u) {
+            const uint64_t d = (static_cast<uint64_t>(fMaxDispClkKhz) * 1000ULL * 100ULL) / 105ULL;
+            if (d < frlMaxHz) frlMaxHz = d;
+        }
+        if (fMaxDppClkKhz > 0u) {
+            const uint64_t d = (static_cast<uint64_t>(fMaxDppClkKhz) * 1000ULL * 100ULL) / 103ULL;
+            if (d < frlMaxHz) frlMaxHz = d;
+        }
+        if (frlMaxHz > maxPclk) maxPclk = frlMaxHz;
+    }
     uint64_t maxBwBps = 17280000000ULL; // HBR2 4-lane default
     if (fDpcdCaps.valid) {
         const uint8_t r = (fDpcdCaps.extMaxLinkRate > fDpcdCaps.maxLinkRate)

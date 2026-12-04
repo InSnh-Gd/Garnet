@@ -63,6 +63,9 @@ inline kern_return_t pure_rc_to_kr(uint32_t rc) {
     }
 }
 
+const SdmaUserRingManager *gBoundMgr = nullptr;
+const DeviceContext       *gBoundDev = nullptr;
+
 // Kernel-owned ring staging write (wraps around power-of-2 ring in BAR0 VRAM).
 inline void ring_emit_dwords(const DeviceContext &dev, const SdmaSlotRuntime &rt,
                              uint64_t &wptrDw, const uint32_t *src, uint32_t count) {
@@ -122,6 +125,8 @@ kern_return_t SdmaUserRingManager::init(DeviceContext &dev, const SDMAContext &s
     __atomic_store_n(&inFlight_, 0u, __ATOMIC_SEQ_CST);
     __atomic_store_n(&globalRetired_, 0ull, __ATOMIC_RELEASE);
     __atomic_store_n(&globalEmitted_, 0ull, __ATOMIC_RELEASE);
+    gBoundMgr = this;
+    gBoundDev = &dev;
     inited_ = true;
     IOLockUnlock(lock_);
 
@@ -149,6 +154,10 @@ void SdmaUserRingManager::shutdown(DeviceContext &dev, GMCContext &gmc) {
         __atomic_store_n(&slotOwnerToken_[i], 0ull, __ATOMIC_RELEASE);
         __atomic_store_n(&slotPubRptr_[i], 0ull, __ATOMIC_RELEASE);
         __atomic_store_n(&slotPubFence_[i], 0ull, __ATOMIC_RELEASE);
+    }
+    if (gBoundMgr == this) {
+        gBoundMgr = nullptr;
+        gBoundDev = nullptr;
     }
     inited_ = false;
     IOLockUnlock(lock_);
@@ -935,15 +944,27 @@ void SdmaUserRingManager::quarantineOnHang(const DeviceContext &dev) {
 
 void SdmaUserRingManager::rebindSessionVmid(uint64_t sessionToken, uint32_t newVmid) {
     if (!inited_ || !lock_ || sessionToken == 0ull || !garnet_sdma_vmid_valid_user(newVmid)) return;
-    if (!enterActiveOp()) return;
+    // Do not gate on enterActiveOp(): S3 resume rebinds VMIDs while quiescing_ == 1 before
+    // s3ResumeReprogram() re-arms hardware. For live DIRECT_USER slots, reprogram RB_VMID.
     IOLockLock(lock_);
     for (uint32_t i = 0u; i < GARNET_SDMA_MAX_SLOTS; ++i) {
-        if (pool_.slots[i].leased && pool_.slots[i].session_token == sessionToken) {
-            pool_.slots[i].vmid = newVmid;
+        if (!pool_.slots[i].leased || pool_.slots[i].session_token != sessionToken) continue;
+        const uint32_t oldVmid = pool_.slots[i].vmid;
+        pool_.slots[i].vmid = newVmid;
+        if (oldVmid != newVmid &&
+            (pool_.slots[i].mode_flags & GARNET_SDMA_RING_F_DIRECT_USER) != 0u &&
+            pool_.slots[i].hw_armed) {
+            if (!pool_.s3_quiesced && !pool_.quarantined && gBoundMgr == this && gBoundDev != nullptr) {
+                const GarnetSdmaSlotHw hw = garnet_sdma_slot_hw(i);
+                (void)sdma_ext_queue_quiesce(*gBoundDev, hw.instance, hw.queue, 50000u);
+                pool_.slots[i].hw_armed = false;
+                (void)programSlotHw(*gBoundDev, i);
+            } else {
+                pool_.slots[i].hw_armed = false;
+            }
         }
     }
     IOLockUnlock(lock_);
-    leaveActiveOp();
 }
 
 kern_return_t SdmaUserRingManager::s3QuiesceAndDrain(const DeviceContext &dev, uint64_t timeoutUs) {
@@ -982,6 +1003,8 @@ kern_return_t SdmaUserRingManager::s3ResumeReprogram(DeviceContext &dev) {
     if (dev.graphicsPowerQuarantined()) return kSdmaKrAborted;
 
     IOLockLock(lock_);
+    gBoundMgr = this;
+    gBoundDev = &dev;
     if (pool_.quarantined) {
         IOLockUnlock(lock_);
         return kSdmaKrAborted;

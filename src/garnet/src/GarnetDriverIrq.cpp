@@ -91,55 +91,59 @@ void GarnetDriver::handleInterrupt(IOInterruptEventSource *, int) {
         return;
     }
 
-    bool wakeWaiters = false;
-    amdgpu::IHEntry entry {};
-    uint32_t drained = 0u;
-    constexpr uint32_t kMaxDrainPerIrq = 256u;
+    struct IrqBatch {
+        GarnetDriver *self;
+        bool          wakeWaiters;
+    } batch { this, false };
 
-    while (drained < kMaxDrainPerIrq && amdgpu::ih_poll(devCtx, bringup.ih, &entry, 1u, 0u) > 0u) {
-        ++drained;
-        ++irqTotal;
+    (void)amdgpu::ih_drain(
+        devCtx, bringup.ih,
+        [](const amdgpu::IHEntry &entry, void *user) {
+            auto *b = static_cast<IrqBatch *>(user);
+            GarnetDriver *self = b->self;
+            ++self->irqTotal;
 
-        const uint8_t clientId = static_cast<uint8_t>(entry.client_id & 0xFFu);
-        const uint8_t srcId    = static_cast<uint8_t>(entry.src_id & 0xFFu);
+            const uint8_t clientId = static_cast<uint8_t>(entry.client_id & 0xFFu);
+            const uint8_t srcId    = static_cast<uint8_t>(entry.src_id & 0xFFu);
 
-        // 1. Display interrupts (DCE -> VBL / HPD callbacks routed per GPU instance).
-        const uint32_t irqGpuIdx = (gpuIndex < garnet_inst::kMaxGarnetGpus) ? gpuIndex : 0u;
-        if (rdna4dcn::ihEntryForGpu(irqGpuIdx, clientId, srcId, entry.src_data[0])) {
-            ++irqDce;
-            continue;
-        }
-
-        // 2. CP EOP (src 181), UTCL2/VM faults (src 0), CP errors (183..185), VCN (src 119).
-        if (srcId == 181u) {
-            ++irqCpEop;
-            wakeWaiters = true;
-        } else if (srcId == 0u) {
-            ++irqVmFaults;
-            wakeWaiters = true;
-            if (irqFaultLogs < kIrqSrc0LogLines) {
-                ++irqFaultLogs;
-                RDNA4LOG("irq: VM fault client=0x%02x vmid=%u ring=%u data0=0x%08x data1=0x%08x",
-                         clientId, entry.vmid, entry.ring_id, entry.src_data[0], entry.src_data[1]);
+            // 1. Display interrupts (DCE -> VBL / HPD callbacks routed per GPU instance).
+            const uint32_t irqGpuIdx = (self->gpuIndex < garnet_inst::kMaxGarnetGpus) ? self->gpuIndex : 0u;
+            if (rdna4dcn::ihEntryForGpu(irqGpuIdx, clientId, srcId, entry.src_data[0])) {
+                ++self->irqDce;
+                return;
             }
-            amdgpu::n1c_handle_utcl2_fault(entry);
-        } else if (srcId >= 183u && srcId <= 185u) {
-            ++irqCpErrors;
-            wakeWaiters = true;
-            if (irqFaultLogs < kIrqSrc0LogLines) {
-                ++irqFaultLogs;
-                RDNA4LOG("irq: CP error src=%u client=0x%02x vmid=%u data0=0x%08x",
-                         srcId, clientId, entry.vmid, entry.src_data[0]);
-            }
-        } else if (rdna4native::irqwait::should_wake_on_vcn_iv(clientId, srcId)) {
-            ++irqVcn;
-            wakeWaiters = true;
-        } else {
-            ++irqOther;
-        }
-    }
 
-    if (wakeWaiters) {
+            // 2. CP EOP (src 181), UTCL2/VM faults (src 0), CP errors (183..185), VCN (src 119).
+            if (srcId == 181u) {
+                ++self->irqCpEop;
+                b->wakeWaiters = true;
+            } else if (srcId == 0u) {
+                ++self->irqVmFaults;
+                b->wakeWaiters = true;
+                if (self->irqFaultLogs < kIrqSrc0LogLines) {
+                    ++self->irqFaultLogs;
+                    RDNA4LOG("irq: VM fault client=0x%02x vmid=%u ring=%u data0=0x%08x data1=0x%08x",
+                             clientId, entry.vmid, entry.ring_id, entry.src_data[0], entry.src_data[1]);
+                }
+                amdgpu::n1c_handle_utcl2_fault(entry);
+            } else if (srcId >= 183u && srcId <= 185u) {
+                ++self->irqCpErrors;
+                b->wakeWaiters = true;
+                if (self->irqFaultLogs < kIrqSrc0LogLines) {
+                    ++self->irqFaultLogs;
+                    RDNA4LOG("irq: CP error src=%u client=0x%02x vmid=%u data0=0x%08x",
+                             srcId, clientId, entry.vmid, entry.src_data[0]);
+                }
+            } else if (rdna4native::irqwait::should_wake_on_vcn_iv(clientId, srcId)) {
+                ++self->irqVcn;
+                b->wakeWaiters = true;
+            } else {
+                ++self->irqOther;
+            }
+        },
+        &batch);
+
+    if (batch.wakeWaiters) {
         amdgpu::n1c_irq_notify();
     }
 }

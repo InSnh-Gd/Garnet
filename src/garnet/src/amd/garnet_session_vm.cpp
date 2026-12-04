@@ -1019,21 +1019,30 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
     return kIOReturnSuccess;
 }
 
-void n1c_unmap_for_close(const N1cRef &ref, IOUserClient *) {
-    Session *s = session_acquire(ref);
-    if (!s) return;
-    if (s->boUsed && s->bo) {
-        for (uint32_t h = 1u; h < RDNA4N_MAX_BOS; ++h) {
-            if (s->boUsed[h] && s->bo[h].userMapped) {
-                s->bo[h].userMapped = 0u;
-                uint32_t cur = __atomic_load_n(&gLiveUserBar0Mmaps, __ATOMIC_RELAXED);
-                while (cur > 0u &&
-                       !__atomic_compare_exchange_n(&gLiveUserBar0Mmaps, &cur, cur - 1u,
-                                                    true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
-            }
+void n1c_unmap_for_close(const N1cRef &ref, IOUserClient *uc) {
+    if (!uc || !apps_on()) return;
+    uint32_t removed = 0u;
+    for (uint32_t h = 1u; h < RDNA4N_MAX_BOS; ++h) {
+        Session *s = session_acquire(ref);
+        if (!s) break;
+        IOMemoryDescriptor *vmd = (s->boUsed && s->bo && s->boUsed[h]) ? s->bo[h].vmd : nullptr;
+        const bool isVis = (vmd != nullptr && s->bo[h].kind == kBoVis);
+        const uint32_t rc = vmd ? static_cast<uint32_t>(vmd->getRetainCount()) : 0u;
+        const uint32_t n = rdna4native::g4::unmap_attempts(true, isVis, vmd != nullptr, rc);
+        if (n != 0u) vmd->retain();
+        IOLockUnlock(s->lock);
+        if (n == 0u) continue;
+        for (uint32_t i = 0u; i < n; ++i) {
+            IOMemoryMap *m = uc->removeMappingForDescriptor(vmd);
+            if (!m) break;
+            m->release();
+            ++removed;
         }
+        vmd->release();
     }
-    IOLockUnlock(s->lock);
+    if (removed != 0u) {
+        RDNA4LOG("n1c: close slot %u: removed %u visible-VRAM CPU mapping(s)", ref.slot, removed);
+    }
 }
 
 void n1c_close(const N1cRef &ref, const char *how) {
@@ -2517,9 +2526,15 @@ IOReturn n1c_sdma_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes,
         sizeof(garnet_sdma_submit_in) + static_cast<size_t>(req.num_ibs) * sizeof(rdna4n_cs_ib));
     if (inBytes != expectBytes) return kIOReturnBadArgument;
 
-    rdna4n_cs_ib ibs[GARNET_SDMA_MAX_IBS_PER_SUBMIT] {};
-    memcpy(ibs, static_cast<const uint8_t *>(inBuf) + sizeof(garnet_sdma_submit_in),
-           static_cast<size_t>(req.num_ibs) * sizeof(rdna4n_cs_ib));
+    const size_t ibsBytes = static_cast<size_t>(req.num_ibs) * sizeof(rdna4n_cs_ib);
+    struct IbsBuf {
+        rdna4n_cs_ib *p;
+        size_t bytes;
+        ~IbsBuf() { if (p) IOFree(p, bytes); }
+    } ibsBuf { static_cast<rdna4n_cs_ib *>(IOMalloc(ibsBytes)), ibsBytes };
+    if (!ibsBuf.p) return kIOReturnNoMemory;
+    rdna4n_cs_ib *ibs = ibsBuf.p;
+    memcpy(ibs, static_cast<const uint8_t *>(inBuf) + sizeof(garnet_sdma_submit_in), ibsBytes);
 
     Session *s = session_acquire(ref);
     if (!s) return kIOReturnNotOpen;
@@ -2562,7 +2577,8 @@ IOReturn n1c_sdma_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes,
 
     // vmid_bind_for_submit() already pinned vmid under gVmidLock against concurrent steal;
     // hand off lifetime tracking to gVmidPool[kDomainSdma] under gVmidLock before releasing the pin.
-    smu_idle_dpm_note_activity();
+    smu_idle_dpm_note_activity(/*canBlock=*/false,
+                               rdna4pwr::idle_dpm_submit_heavy(RDNA4N_HW_IP_SDMA, s->ws));
 
     sdma_user::CrossQueueFenceMap fenceMap {};
     fenceMap.fence_gpu_addr[GARNET_RING_KIND_GFX]     = gCtx->cp.wb_cpu ? (gCtx->cp.wb_bus + kWbOffsetNativeSeq) : 0ull;
