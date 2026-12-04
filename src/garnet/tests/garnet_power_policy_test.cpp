@@ -3,8 +3,24 @@
 #include "amd/garnet_vcn_control_pure.h"
 #include "GarnetUserClientABI.h"
 
+static_assert(static_cast<uint32_t>(kRDNA4SelReadConfig) == static_cast<uint32_t>(kGarnetUcReadConfig),
+              "read config aliases selector 10");
+static_assert(static_cast<uint32_t>(kRDNA4SelGetState) == static_cast<uint32_t>(kGarnetUcGetState),
+              "get state aliases selector 11");
+static_assert(static_cast<uint32_t>(kRDNA4SelReadDcnReg) == static_cast<uint32_t>(kGarnetUcReadDcnReg),
+              "read dcn reg aliases selector 13");
+static_assert(static_cast<uint32_t>(kRDNA4SelGetBootSnapshot) == static_cast<uint32_t>(kGarnetUcGetBootSnapshot),
+              "get boot snapshot aliases selector 14");
+static_assert(static_cast<uint32_t>(kRDNA4SelGetVramStats) == static_cast<uint32_t>(kGarnetUcGetVramStats),
+              "get vram stats aliases selector 16");
+static_assert(static_cast<uint32_t>(kRDNA4SelGetDisplayInfo) == static_cast<uint32_t>(kGarnetUcGetDisplayInfo),
+              "get display info aliases selector 17");
 static_assert(static_cast<uint32_t>(kRDNA4SelComputeTelemetry) == static_cast<uint32_t>(kGarnetUcGetComputeTelemetry),
               "compute telemetry aliases selector 18");
+static_assert(static_cast<uint32_t>(kRDNA4SelGetS3Stats) == static_cast<uint32_t>(kGarnetUcGetS3Stats),
+              "get s3 stats aliases selector 19");
+static_assert(static_cast<uint32_t>(kRDNA4SelGetVcnStats) == static_cast<uint32_t>(kGarnetUcGetVcnStats),
+              "get vcn stats aliases selector 20");
 static_assert(static_cast<uint32_t>(kRDNA4SelComputeProfile) == static_cast<uint32_t>(kGarnetUcComputeProfile),
               "compute profile aliases selector 21");
 static_assert(kRDNA4SelComputeTelemetry == 18, "compute telemetry selector is 18");
@@ -491,6 +507,36 @@ int main() {
 		expect(appBoost == IdleDpmAction::SetAuto, "Low -> single app GFX submit requests SetAuto");
 		gov.commit(appBoost, true);
 		expect(!gov.is_low(), "committed app GFX boost leaves Low");
+
+		// Sustained low-cadence heavy submits (e.g. 1 Hz compute/app GFX) refresh
+		// lastActiveNs via heavy path and stay in Auto past 4000 ms, whereas
+		// misclassified light submits (< 3 / 250 ms) clamp to Low at 4000 ms.
+		IdleDpmGovernor heavyKeep {};
+		heavyKeep.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, 1000ULL * kMs,
+		               kIdleDpmTimeoutNs, /*graceNs=*/0ULL);
+		IdleDpmGovernor lightClamp {};
+		lightClamp.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, 1000ULL * kMs,
+		                kIdleDpmTimeoutNs, /*graceNs=*/0ULL);
+		bool heavyDropped = false;
+		bool lightDropped = false;
+		for (uint64_t step = 1u; step <= 8u; ++step) {
+			const uint64_t now = (1000ULL + step * 1000ULL) * kMs;
+			if (idle_dpm_submit_heavy(kIpCompute, false)) {
+				(void)heavyKeep.on_activity(now);
+			}
+			if (heavyKeep.on_tick(now, false, 1u) == IdleDpmAction::SetLow) {
+				heavyDropped = true;
+			}
+			const IdleDpmAction la = lightClamp.on_tick(now, false, 1u);
+			if (la == IdleDpmAction::SetLow) {
+				lightClamp.commit(la, true);
+				lightDropped = true;
+			}
+		}
+		expect(!heavyDropped && !heavyKeep.is_low(),
+		       "1 Hz heavy compute/app submits refresh idle clock and never clamp to Low");
+		expect(lightDropped && lightClamp.is_low(),
+		       "1 Hz light submits without heavy activity refresh clamp to Low after 4000 ms");
 	}
 
 	// SMU COMPUTE workload (0x20) + DS_GFXCLK guard state machine.

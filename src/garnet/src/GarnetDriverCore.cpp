@@ -863,12 +863,18 @@ bool GarnetDriver::start(IOService *provider) {
     }
     const uint64_t tAfterBar0 = core_now_ns();
 
+    // Install WebKit/VT executable-mmap MACF allowlist hook before long hardware
+    // init (PSP/bring-up/DCN) so early com.apple.WebKit.GPU launches never race it.
+    garnet_boot_deadline_mark(kBootPhaseWebkit);
+    garnet_webkit::install(this);
+
     garnet_boot_deadline_mark(kBootPhaseStagePsp);
     pspSosAlive = stagePSP();
     const uint64_t tAfterPsp = core_now_ns();
 
     if (!assembleDeviceContext()) {
         RDNA4LOG("start: assembleDeviceContext failed");
+        garnet_webkit::uninstall();
         unmapBars();
         garnet_boot_deadline_disarm();
         release_driver_slot(this);
@@ -916,9 +922,17 @@ bool GarnetDriver::start(IOService *provider) {
     }
     const uint64_t tAfterDcn = core_now_ns();
 
-    // Install WebKit/VT executable-mmap MACF allowlist hook before user clients open.
-    garnet_boot_deadline_mark(kBootPhaseWebkit);
-    garnet_webkit::install(this);
+    // Retry WebKit/VT hook once if early BootKC start ran before root VFS mounted.
+    if (OSObject *wkProp = copyProperty("Garnet,WebKitMmapStatus")) {
+        OSString *wkStr = OSDynamicCast(OSString, wkProp);
+        const bool needRetry = (wkStr != nullptr &&
+                                strcmp(wkStr->getCStringNoCopy(), "kernel-open-failed") == 0);
+        wkProp->release();
+        if (needRetry) {
+            garnet_boot_deadline_mark(kBootPhaseWebkit);
+            garnet_webkit::install(this);
+        }
+    }
 
     // Optional BootKC latebind (no-op when GARNET_BOOTKC_LATEBIND=0).
     (void)garnet_latebind::on_driver_ready(this);

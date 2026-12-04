@@ -538,17 +538,19 @@ IOReturn n1c_g1_verb(uint32_t action, uint64_t arg, BringupContext &ctx, uint64_
     // Gate destructive reset triggers (arg == 1 / 2) behind n1c_g1_latched_on().
     if (arg != 0ull) {
         if (!n1c_g1_latched_on()) return kIOReturnUnsupported;
-        if (action != 104u || (arg != 1ull && arg != 2ull)) return kIOReturnBadArgument;
+        if (action != rdna4native::g1::kActHangDiag || (arg != 1ull && arg != 2ull)) {
+            return kIOReturnBadArgument;
+        }
     }
     o[0] = n1c_hung() ? 1ull : 0ull;
     o[1] = gG2Stat.attempts;
     o[2] = gG2Stat.ok;
     o[3] = gKcqResetStat.attempts;
     o[4] = gKcqResetStat.ok;
-    if (action == 104u && arg == 1ull) {
+    if (action == rdna4native::g1::kActHangDiag && arg == 1ull) {
         return g2_recover("g1-diag-trigger", kMaxSessions, 0u);
     }
-    if (action == 104u && arg == 2ull) {
+    if (action == rdna4native::g1::kActHangDiag && arg == 2ull) {
         return kcq_recover("g1-diag-kcq", kMaxSessions, 0u);
     }
     return kIOReturnSuccess;

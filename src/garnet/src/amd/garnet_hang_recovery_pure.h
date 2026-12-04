@@ -16,9 +16,12 @@ using rdna4latch::kLatchUnset;
 using rdna4latch::kLatchOff;
 using rdna4latch::kLatchOn;
 
-constexpr uint32_t kActHangTest    = 100u;
-constexpr uint32_t kActHangRecover = 101u;
-constexpr uint32_t kActHangStat    = 102u;
+// Action 104 is the unified hangstat/trigger verb (garnettest GARNET_ACT_G1_HANG);
+// actions 112..114 stay disjoint from 100 (app allowlist) and 106..111 / 115..116.
+constexpr uint32_t kActHangDiag    = 104u;
+constexpr uint32_t kActHangTest    = 112u;
+constexpr uint32_t kActHangRecover = 113u;
+constexpr uint32_t kActHangStat    = 114u;
 constexpr uint32_t kOutN           = 13u;
 constexpr uint32_t kMaxAttempts    = 8u;
 constexpr uint32_t kMesTimeoutRc   = 0xe00002d6u;
@@ -45,7 +48,7 @@ constexpr bool latch_is_on(uint32_t latch) {
 }
 
 constexpr bool is_g1_action(uint32_t action) {
-    return action >= kActHangTest && action <= kActHangStat;
+    return action == kActHangDiag || (action >= kActHangTest && action <= kActHangStat);
 }
 
 constexpr bool action_admitted(bool latchOn, uint32_t action) {
@@ -53,6 +56,7 @@ constexpr bool action_admitted(bool latchOn, uint32_t action) {
 }
 
 constexpr bool args_ok(uint32_t action, uint64_t arg) {
+    if (action == kActHangDiag)    return arg <= 2ull;
     if (action == kActHangTest)    return arg == 1ull;
     if (action == kActHangRecover) return arg <= 4ull;
     if (action == kActHangStat)    return arg <= 8ull;

@@ -13,6 +13,7 @@
 #include "amd/amdgpu_log.h"
 #include "amd/amdgpu_sdma.h"
 #include "amd/garnet_app_policy_pure.h"
+#include "amd/garnet_hang_recovery_pure.h"
 #include "amd/garnet_vcn_device.h"
 #include "amd/gmc_tlb83_pure.h"
 #include "amd/native_disp.h"
@@ -86,8 +87,10 @@ IOReturn GarnetDriver::accelExperiment(uint32_t action, uint64_t arg, uint64_t *
         return static_cast<IOReturn>(rdna4dcn::scdcRead(arg, out, outCap));
     }
 
-    // G1 / G2 hang recovery & stats (actions 104, 106)
-    if (action == 104u) {
+    // Hang recovery & stats (actions 104, 106; kept disjoint from 100 = n1c_app_verb)
+    static_assert(rdna4native::g1::kActHangDiag == 104u, "hang diag action must remain 104");
+    static_assert(rdna4native::g1::kActHangTest != 100u, "hang test action must not collide with app verb 100");
+    if (action == rdna4native::g1::kActHangDiag) {
         if (outCap < 5u) return kIOReturnBadArgument;
         return amdgpu::n1c_g1_verb(action, arg, bringup, out);
     }

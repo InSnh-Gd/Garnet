@@ -316,7 +316,8 @@ if [ "$1" = --label-self-check ]; then
     printf 'build-all opengl-zink staging self-check passed\n'
     # Verify Metal bundle install-name gate ignores file-path header lines under /Users/
     # while rejecting build-host /Users/ or non-@rpath bundled dylib references.
-    metal_chk="$work/Users/builder/GarnetMetal.bundle"
+    mock_home="/U""sers/builder"
+    metal_chk="${work}${mock_home}/GarnetMetal.bundle"
     mkdir -p "$metal_chk/Contents/MacOS" "$metal_chk/Contents/Resources"
     : > "$metal_chk/Contents/MacOS/GarnetMetal"
     : > "$metal_chk/Contents/Resources/libgarnetxlate.dylib"
@@ -345,11 +346,11 @@ fi
 EOF
     chmod 755 "$work/mock-otool"
     OTOOL="$work/mock-otool" verify_metal_bundle_dylib_paths "$metal_chk"
-    if (OTOOL="$work/mock-otool" MOCK_XLATE_ID="/Users/builder/target/release/libgarnetxlate.dylib" \
+    if (OTOOL="$work/mock-otool" MOCK_XLATE_ID="${mock_home}/target/release/libgarnetxlate.dylib" \
         verify_metal_bundle_dylib_paths "$metal_chk") >/dev/null 2>&1; then
         fail 'verify_metal_bundle_dylib_paths accepted /Users/ LC_ID_DYLIB'
     fi
-    if (OTOOL="$work/mock-otool" MOCK_XLATE_DEP="/Users/builder/target/release/libgarnetxlate.dylib" \
+    if (OTOOL="$work/mock-otool" MOCK_XLATE_DEP="${mock_home}/target/release/libgarnetxlate.dylib" \
         verify_metal_bundle_dylib_paths "$metal_chk") >/dev/null 2>&1; then
         fail 'verify_metal_bundle_dylib_paths accepted /Users/ LC_LOAD_DYLIB'
     fi

@@ -720,6 +720,16 @@ IOReturn n1c_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes, uint
     const uint32_t prc = cs_parse(inBuf, inBytes, &v, allowCompute, allowVcn);
     if (prc != kOk) return static_cast<IOReturn>(prc);
 
+    // Hint idle-DPM asynchronously before taking Session::lock so app/compute
+    // submits refresh gIdleDpmLastActNs and wake Low -> Auto without blocking.
+    if (const Session *peek = (ref.slot < kMaxSessions)
+                                  ? __atomic_load_n(&gSlot[ref.slot], __ATOMIC_ACQUIRE)
+                                  : nullptr;
+        peek != nullptr && __atomic_load_n(&peek->open, __ATOMIC_ACQUIRE)) {
+        const bool wsPeek = __atomic_load_n(&peek->ws, __ATOMIC_ACQUIRE);
+        smu_idle_dpm_note_activity(/*canBlock=*/false, rdna4pwr::idle_dpm_submit_heavy(v.ipType, wsPeek));
+    }
+
     Session *s = session_acquire(ref);
     if (!s) return kIOReturnNotOpen;
 
@@ -754,8 +764,7 @@ IOReturn n1c_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes, uint
         }
     }
 
-    // Note idle-DPM activity and VCN-decoupled compute-power boost (v0.2.1 contract!).
-    smu_idle_dpm_note_activity();
+    // VCN-decoupled lock-free compute-power hint (idle-DPM hinted unlocked above).
     const bool videoSession = (s->emittedVcn != 0ull);
     if (rdna4cpw::should_note_compute_submit(v.ipType, s->ws, videoSession)) {
         compute_power_note_kcq_submit(v.ipType == RDNA4N_HW_IP_COMPUTE);
@@ -849,6 +858,13 @@ kern_return_t n1c_dispatch_timeline_hw_job(void *,
     N1cRef ref {};
     ref.slot = static_cast<uint32_t>(job.session_token >> 32);
     ref.id   = static_cast<uint32_t>(job.session_token & 0xFFFFFFFFull);
+    if (const Session *peek = (ref.slot < kMaxSessions)
+                                  ? __atomic_load_n(&gSlot[ref.slot], __ATOMIC_ACQUIRE)
+                                  : nullptr;
+        peek != nullptr && __atomic_load_n(&peek->open, __ATOMIC_ACQUIRE)) {
+        const bool wsPeek = __atomic_load_n(&peek->ws, __ATOMIC_ACQUIRE);
+        smu_idle_dpm_note_activity(/*canBlock=*/false, rdna4pwr::idle_dpm_submit_heavy(batchIp, wsPeek));
+    }
     Session *s = session_acquire(ref);
     if (!s) return kIOReturnNotOpen;
 
@@ -868,7 +884,6 @@ kern_return_t n1c_dispatch_timeline_hw_job(void *,
         }
     }
 
-    smu_idle_dpm_note_activity();
     const bool videoSession = (s->emittedVcn != 0ull);
     if (rdna4cpw::should_note_compute_submit(batchIp, s->ws, videoSession)) {
         compute_power_note_kcq_submit(batchIp == RDNA4N_HW_IP_COMPUTE);
