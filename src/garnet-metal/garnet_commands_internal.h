@@ -198,7 +198,7 @@ typedef struct {
 - (void)rdna4AttachSharedLogState:(id)logState ringBuffer:(id)ringBuf dictionaries:(NSArray *)dicts;
 - (void)rdna4AttachResidencySnapshot:(RDNA4ResidencySnapshot *)snap;
 - (void)rdna4CollectMetal4SurfaceIDs:(NSMutableSet *)outIds;
-- (void)rdna4PublishMetal4Submission:(BOOL)succeeded;
+- (void)rdna4PublishMetal4Submission:(uint64_t)epoch;
 - (NSArray *)rdna4Metal4FenceUpdates;
 - (NSArray *)rdna4Metal4FenceWaits;
 - (void)rdna4FailMetal4FenceUpdates:(VkResult)fault;
