@@ -2040,7 +2040,9 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		tr.vUpdate  = (gs.vupdateOffsetPixels & 0xffffu) | ((gs.vupdateWidthPixels & 0x3ffu) << 16);
 		tr.vReady   = gs.vreadyOffsetPixels & 0x3fffu;
 		if (gs.pstateKeepoutStartLines > 0u) {
-			tr.pstateReg = gs.pstateKeepoutStartLines & 0x7fffu;
+			tr.pstateReg = (snap.pstateReg & ~0x7fffu) | (gs.pstateKeepoutStartLines & 0x7fffu);
+		} else {
+			tr.pstateReg = (snap.pstateReg & ~0x7fffu) | (tr.pstateReg & 0x7fffu);
 		}
 	}
 

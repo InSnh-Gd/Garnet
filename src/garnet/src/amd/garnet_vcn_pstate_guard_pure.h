@@ -52,6 +52,10 @@ constexpr uint32_t dram_state_force_disallow(uint32_t orig) {
     return (orig & ~kAllowPstateForceMask) | kAllowPstateForceEnableBit;
 }
 
+constexpr uint32_t dram_state_force_allow(uint32_t orig) {
+    return (orig & ~kAllowPstateForceMask) | kAllowPstateForceEnableBit | kAllowPstateForceValueBit;
+}
+
 constexpr uint32_t pstate_vblank_watermark_us(uint32_t hwUclkWmReg) {
     if (hwUclkWmReg == 0xFFFFFFFFu) {
         return rdna4pwr::kUclkUnpinMinVblankUs;
@@ -153,10 +157,10 @@ inline ShortVblankProbe probe_short_vblank(const PstateGuardHw &hw) {
     return out;
 }
 
-// Scoped guard around PPSMC::PowerUpVcn: when any active OTG has short vblank,
-// pins UCLK to top DPM so VCN power-up cannot trigger a mid-active DRAM clock
-// switch, without forcing DCHUBBUB_ARB_DRAM_STATE_CNTL ALLOW_PSTATE_CHANGE=0
-// (which deadlocks SMU 14.0.x PMFW during PPSMC::PowerUpVcn).
+// Scoped guard around PPSMC::PowerUpVcn / PowerDownVcn: when any active OTG has short
+// vblank, pins UCLK to top DPM first and (only after UCLK pin is confirmed) forces
+// DCHUBBUB_ARB_DRAM_STATE_CNTL ALLOW_PSTATE_CHANGE=1 so SMU 14.0.x PMFW's VCN PG handshake
+// completes without deadlocking on short-vblank TTU keepout or triggering a DRAM clock switch.
 class ScopedPowerUpPstateGuard {
 public:
     explicit ScopedPowerUpPstateGuard(const PstateGuardHw &hw) : hw_(hw) {
@@ -173,6 +177,14 @@ public:
         if (orig != 0xFFFFFFFFu) {
             savedReg_ = orig;
             guardedReg_ = orig;
+            // Only force-ALLOW once UCLK is confirmed pinned so PMFW cannot switch UCLK mid-active.
+            if (uclkPinned_ && hw_.writeSeg2) {
+                const uint32_t forced = dram_state_force_allow(orig);
+                if (forced != orig && hw_.writeSeg2(hw_.ctx, kSeg2DramStateCntl, forced)) {
+                    guardedReg_ = forced;
+                    regRestorable_ = true;
+                }
+            }
         }
         engaged_ = true;
     }

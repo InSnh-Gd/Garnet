@@ -622,11 +622,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         [_cb rdna4Fail:[NSString stringWithFormat:@"compute setBuffer: index %lu out of range (max 30)", (unsigned long)idx]];
         return;
     }
-    if (buf && ![buf isKindOfClass:RDNA4Buffer.class]) {
-        [_cb rdna4Fail:@"compute setBuffer: requires an RDNA4Buffer"];
-        return;
-    }
-    RDNA4Buffer *b = (RDNA4Buffer *)buf;
+    RDNA4Buffer *b = [buf isKindOfClass:RDNA4Buffer.class] ? (RDNA4Buffer *)buf : nil;
     if (b && !b->_isRingChunk) {
         /* If an earlier dispatch in this encoder wrote a non-linear buffer-backed 2D texture backed by b,
          * flush image -> parentBuf before b is read/written directly as a compute buffer. */
@@ -770,11 +766,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
                         (unsigned long)idx, (unsigned)(GM_STAGE_MAX_TEXS - 1u)]];
         return;
     }
-    if (tex && ![tex isKindOfClass:RDNA4Texture.class]) {
-        [_cb rdna4Fail:@"compute setTexture: requires an RDNA4Texture"];
-        return;
-    }
-    RDNA4Texture *t = (RDNA4Texture *)tex;
+    RDNA4Texture *t = [tex isKindOfClass:RDNA4Texture.class] ? (RDNA4Texture *)tex : nil;
     if (t) {
         [_cb rdna4Retain:t];
         [_cb rdna4TouchLinearTexture:t];
@@ -803,21 +795,19 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         const VkImageLayout semLay = isStorage
             ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         const VkImageLayout wantLay = root ? rdna4_use_layout(root, semLay) : semLay;
-        /* Fast-path: already in target layout with no host/attachment/transfer dirty state.
-         * Compute-to-compute hazards are enforced at dispatch/encoder boundaries via
-         * _pendingSerialBarrier and _cb->_pendingBarrierMask, avoiding redundant per-texture stalls. */
-        if (root && ![root rdna4IsTexel] && root->_img != VK_NULL_HANDLE &&
+        /* Read-after-read fast-path only: never bypass transitions or _writtenDirty/_gpuDirty
+         * tracking for writable storage textures or textures whose last use was a write. */
+        if (!isStorage && root && ![root rdna4IsTexel] && root->_img != VK_NULL_HANDLE &&
             root->_layout == wantLay && !root->_writtenDirty &&
-            (root->_layoutTracker.last_use == GM_LAYOUT_USE_STORAGE ||
-             root->_layoutTracker.last_use == GM_LAYOUT_USE_SHADER_READ)) {
-            if (isStorage && root->_layoutTracker.last_use != GM_LAYOUT_USE_STORAGE) {
-                gm_dr_tracker_note_use(&root->_layoutTracker, wantLay, GM_LAYOUT_USE_STORAGE);
-            }
+            root->_layoutTracker.last_use == GM_LAYOUT_USE_SHADER_READ) {
             t->_layout = wantLay;
         } else if (isCompQ) {
             rdna4_tex_to_compute(_vkCmd, t, semLay);
         } else {
             rdna4_tex_to(_vkCmd, t, semLay);
+        }
+        if (isStorage) {
+            rdna4_tex_mark_written(t);
         }
     }
     uint64_t rid = t ? rdna4_v4_texture_resource_id(t) : 0ull;
@@ -857,11 +847,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
                         (unsigned long)idx, (unsigned)(GM_STAGE_MAX_SAMPS - 1u)]];
         return;
     }
-    if (samp && ![samp isKindOfClass:RDNA4SamplerState.class]) {
-        [_cb rdna4Fail:@"compute setSamplerState: requires an RDNA4SamplerState"];
-        return;
-    }
-    RDNA4SamplerState *s = (RDNA4SamplerState *)samp;
+    RDNA4SamplerState *s = [samp isKindOfClass:RDNA4SamplerState.class] ? (RDNA4SamplerState *)samp : nil;
     if (s) [_cb rdna4Retain:s];
     uint64_t rid = s ? [s rdna4ResourceId] : 0ull;
     _slots.samp_res_ids[idx] = rid;
@@ -1372,14 +1358,13 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         }
     }
 
-    /* Flush pending barriers from prior render/compute/blit encoders (and serial dispatch-to-dispatch
-     * hazard within this encoder) in a single pipeline barrier, respecting MTLDispatchTypeConcurrent. */
+    /* Flush pending barriers from prior encoders (always strictly ordered in Metal, even for
+     * MTLDispatchTypeConcurrent) plus intra-encoder serial dispatch hazards in a single barrier. */
     {
-        const BOOL isConcurrent = (_dispatchType == MTLDispatchTypeConcurrent);
         const BOOL needSerial = (_dispatchType == MTLDispatchTypeSerial && _pendingSerialBarrier);
         [_cb rdna4FlushPendingBarrierForCompute:_vkCmd
                                    forceCompute:needSerial
-                                     concurrent:(isConcurrent && !indirect)
+                                     concurrent:NO
                                        indirect:indirect];
         _pendingSerialBarrier = NO;
     }
@@ -1776,6 +1761,12 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         (void)[self rdna4FlushNativePM4Compute];
     }
     if (_dispatchedAny) {
+        for (uint32_t i = 0u; i < GM_STAGE_MAX_TEXS; ++i) {
+            RDNA4Texture *t = _st.tex[i];
+            if (t && (t->_usage & MTLTextureUsageShaderWrite)) {
+                rdna4_tex_mark_written(t);
+            }
+        }
         if (_bufTexDirty.count && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok) {
             BOOL needPre = YES;
             BOOL wroteBack = NO;

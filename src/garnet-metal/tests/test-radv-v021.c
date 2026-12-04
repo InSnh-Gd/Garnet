@@ -69,9 +69,10 @@ static void test_hic_eligibility_and_thresholds(void) {
     assert(garnet_radv_v021_hic_enabled(1, 0, NULL) == 0);
     assert(garnet_radv_v021_hic_enabled(0, 1, NULL) == 0);
 
-    // Combined GARNET_NO_HIC=1 / GARNET_HIC=0 kill-switch gate
-    assert(garnet_radv_v021_hic_env_enabled(1, 1, NULL, NULL) == 1);
+    // Combined opt-in GARNET_HIC=1 and kill-switch GARNET_NO_HIC=1 gate
+    assert(garnet_radv_v021_hic_env_enabled(1, 1, NULL, NULL) == 0);
     assert(garnet_radv_v021_hic_env_enabled(1, 1, "0", "1") == 1);
+    assert(garnet_radv_v021_hic_env_enabled(1, 1, NULL, "1") == 1);
     assert(garnet_radv_v021_hic_env_enabled(1, 1, NULL, "0") == 0);
     assert(garnet_radv_v021_hic_env_enabled(1, 1, "1", "1") == 0);
     assert(garnet_radv_v021_hic_env_enabled(1, 0, NULL, "1") == 0);

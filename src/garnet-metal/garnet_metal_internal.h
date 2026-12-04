@@ -925,6 +925,7 @@ static inline void rdna4_lk_scope_cleanup(int *unused) {
 #define RDNA4_LK_SCOPE __attribute__((cleanup(rdna4_lk_scope_cleanup))) int _rdna4_lk_guard = 0
 GARNET_INTERNAL_EXTERN NSData *rdna4_function_reflection_data(id<MTLFunction> fn);
 GARNET_INTERNAL_EXTERN void rdna4_present_iosurface(IOSurfaceRef surf, uint64_t presentSerial);
+GARNET_INTERNAL_EXTERN BOOL rdna4_scanout_is_active(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4_classify_disp_surface(IOSurfaceRef surf, NSUInteger usage,
                                                         NSUInteger texW, NSUInteger texH,
                                                         NSUInteger plane);

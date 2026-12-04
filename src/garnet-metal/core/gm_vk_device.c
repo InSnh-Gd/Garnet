@@ -1056,8 +1056,11 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
             ext_gpl = true;
         }
     }
+    /* Default HIC opt-in (GARNET_HIC=1) until BAR0 host writes invalidate GPU GL2 cleanly. */
     GM_TRY_EXT(VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME, ext_hic,
-               !gm_vk_env_eq(&d->plat, "GARNET_NO_HIC", "1") && hic_avail.hostImageCopy != VK_FALSE);
+               gm_vk_env_eq(&d->plat, "GARNET_HIC", "1") &&
+               !gm_vk_env_eq(&d->plat, "GARNET_NO_HIC", "1") &&
+               hic_avail.hostImageCopy != VK_FALSE);
     GM_TRY_EXT(VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME, ext_uil,
                !gm_vk_env_eq(&d->plat, "GARNET_NO_UNIFIED_LAYOUT", "1") &&
                uil_avail.unifiedImageLayouts != VK_FALSE);

@@ -742,6 +742,9 @@ record_path "$R/Library/GPUBundles/$VADRIVER_BUNDLE"
 for name in native-bundle-check mtlprobe-direct garnettest profile app-denylist.txt; do
     record_path "$support/$name"
 done
+if [ -f "$work/recover-uninstall.sh" ] && [ ! -L "$work/recover-uninstall.sh" ]; then
+    record_path "$support/recover-uninstall.sh"
+fi
 if [ "$has_garnetctl" -eq 1 ]; then
     record_path "$support/garnetctl"
 fi
@@ -885,6 +888,10 @@ done
 if [ "$has_garnetctl" -eq 1 ]; then
     install_item "$work/garnetctl" "$support/garnetctl"
     chmod 755 "$support/garnetctl"
+fi
+if [ -f "$work/recover-uninstall.sh" ] && [ ! -L "$work/recover-uninstall.sh" ]; then
+    install_item "$work/recover-uninstall.sh" "$support/recover-uninstall.sh"
+    chmod 755 "$support/recover-uninstall.sh"
 fi
 printf '%s\n' "$profile" > "$stage/profile"
 install_item "$stage/profile" "$support/profile"

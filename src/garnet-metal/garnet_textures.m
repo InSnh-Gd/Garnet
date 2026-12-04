@@ -729,9 +729,18 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
             usage |= VK_IMAGE_USAGE_STORAGE_BIT;
         }
     }
-    if ((mu == MTLTextureUsageUnknown || (mu & MTLTextureUsageRenderTarget)) && !isBC) {
-        usage |= isDS ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
-                      : (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+    if (!isBC) {
+        if (mu & MTLTextureUsageRenderTarget) {
+            usage |= isDS ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                          : (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+        } else if (mu == MTLTextureUsageUnknown) {
+            const VkFormatFeatureFlags ff = rdna4_fmt_feats(f);
+            if (isDS && (ff & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+                usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+            } else if (!isDS && !is3D && !is1D && (ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+                usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+            }
+        }
     }
 
     if (d.storageMode == MTLStorageModeMemoryless) {
@@ -816,8 +825,14 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
     if (RDNA4R.ok && RDNA4R.coreDev.vk.get_pd_image_format_properties) {
         VkImageFormatProperties ifp;
         memset(&ifp, 0, sizeof(ifp));
+        /* With EXTENDED_USAGE_BIT (e.g. sRGB base + linear storage twin), v1
+         * vkGetPhysicalDeviceImageFormatProperties validates the base format without the twin usage. */
+        const VkImageUsageFlags queryUsage =
+            (flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT)
+                ? (usage & ~VK_IMAGE_USAGE_STORAGE_BIT)
+                : usage;
         VkResult ifr = RDNA4R.coreDev.vk.get_pd_image_format_properties(
-            RDNA4R.pd, f->vk, plan->create.imageType, VK_IMAGE_TILING_OPTIMAL, usage, flags, &ifp);
+            RDNA4R.pd, f->vk, plan->create.imageType, VK_IMAGE_TILING_OPTIMAL, queryUsage, flags, &ifp);
         if (ifr != VK_SUCCESS ||
             plan->create.extent.width > ifp.maxExtent.width ||
             plan->create.extent.height > ifp.maxExtent.height ||

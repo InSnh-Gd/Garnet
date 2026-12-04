@@ -445,7 +445,12 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         geom.applyOdmHook = odm_apply_modeset_hook;
         geom.applyOdmCookie = drv;
         if (dmlSolved) {
-            const auto &sr = dml->result.streams[0];
+            auto &sr = dml->result.streams[0];
+            // When UCLK P-state switching is unsupported (e.g. short-vblank 4K@160Hz), keepout
+            // exceeds vblank and silences hardware ALLOW_PSTATE_CHANGE; fall back to vStartup - 2.
+            if (!dml->result.uclkPstateSupported) {
+                sr.globalSync.pstateKeepoutStartLines = 0u;
+            }
             geom.compbufSegs = dml->result.compbufSegments;
             geom.detSegsPrimary = sr.detSegments[0];
             geom.detSegsPartner = (sr.odmCount >= 2u) ? sr.detSegments[1] : 0u;

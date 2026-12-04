@@ -28,6 +28,7 @@
 #include <sys/kauth.h>
 
 #include "amd/amdgpu_log.h"
+#include "amd/amdgpu_regs.h"
 #include "amd/garnet_boot_watchdog_pure.h"
 #include "amd/garnet_power_policy_pure.h"
 #include "amd/native_disp.h"
@@ -100,6 +101,12 @@ void AMDGarnetPrimaryFramebuffer::clearConsoleVram(uint32_t bytes) {
     }
     if (map) map->release();
     mem->release();
+    if (GarnetDriver *drv = retainOwnerDriver()) {
+        if (auto *dev = drv->deviceContext()) {
+            amdgpu::amdgpu_hdp_flush(*dev);
+        }
+        drv->release();
+    }
 }
 
 void AMDGarnetPrimaryFramebuffer::publishAttrTelemetry() {

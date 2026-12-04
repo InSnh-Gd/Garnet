@@ -125,6 +125,65 @@ bool static_pg(const DeviceContext &dev, const Device::Instance &instance, bool 
     return !on || update(dev, instance, PowerStatus, 0x103, 2 | kPowerGate);
 }
 
+kern_return_t send_vcn_power_msg(const DeviceContext &dev, uint32_t msg, uint32_t index, const char *label) {
+    SmuSeq smuSeq;
+    const bool dmuReady = smuSeq.held && dev.rmmio != nullptr &&
+                          dev.ip.isResolved(IPBlock::DMU, 1) &&
+                          dev.ip.isResolved(IPBlock::DMU, 2);
+    struct GuardCtx {
+        const DeviceContext *dev;
+        uint32_t seg1Base;
+        uint32_t seg2Base;
+    } guardCtx {
+        &dev,
+        dmuReady ? dev.ip.getBase(IPBlock::DMU, 1) : 0u,
+        dmuReady ? dev.ip.getBase(IPBlock::DMU, 2) : 0u,
+    };
+    PstateGuardHw guardHw {};
+    if (dmuReady) {
+        guardHw.ctx = &guardCtx;
+        guardHw.readSeg1 = [](void *c, uint32_t off) -> uint32_t {
+            const auto *g = static_cast<const GuardCtx *>(c);
+            return RREG32(*g->dev, g->seg1Base + off);
+        };
+        guardHw.readSeg2 = [](void *c, uint32_t off) -> uint32_t {
+            const auto *g = static_cast<const GuardCtx *>(c);
+            return RREG32(*g->dev, g->seg2Base + off);
+        };
+        guardHw.writeSeg2 = [](void *c, uint32_t off, uint32_t val) -> bool {
+            const auto *g = static_cast<const GuardCtx *>(c);
+            const uint32_t absReg = g->seg2Base + off;
+            if (absReg == rdna4dcn_hazard::kAbsOdmMemPwrCtrl2 ||
+                static_cast<uint64_t>(absReg) * 4ull + 4ull > g->dev->rmmioSize) {
+                return false;
+            }
+            WREG32(*g->dev, absReg, val);
+            return true;
+        };
+        if (dev.smuOnline && !dev.graphicsPowerQuarantined()) {
+            guardHw.pinUclkTop = [](void *c) -> bool {
+                const auto *g = static_cast<const GuardCtx *>(c);
+                return smu_pin_uclk_top(*g->dev) == kIOReturnSuccess;
+            };
+        }
+    }
+    ScopedPowerUpPstateGuard pstateGuard(guardHw);
+    const kern_return_t result = smu_send_msg_with_param(dev, msg, index << 16, nullptr);
+    pstateGuard.restore();
+    if (pstateGuard.engaged()) {
+        AMDGPU_LOG("vcn", "short-vblank guard on OTG%u (%u us < %u us): uclkPin=%u dramState=%#x->%#x %s=%#x",
+                   pstateGuard.probe().triggerPipe,
+                   pstateGuard.probe().minVblankUs,
+                   pstateGuard.probe().watermarkUs,
+                   pstateGuard.uclkPinned() ? 1u : 0u,
+                   pstateGuard.savedReg(),
+                   pstateGuard.guardedReg(),
+                   label,
+                   result);
+    }
+    return result;
+}
+
 kern_return_t stop_instance(BringupContext &ctx, uint32_t index, bool recovering = false) {
     auto &instance = ctx.vcn.instances[index];
     constexpr uint32_t ringMask = kRingBytes / sizeof(uint32_t) - 1;
@@ -162,7 +221,7 @@ kern_return_t stop_instance(BringupContext &ctx, uint32_t index, bool recovering
         if (!static_pg(dev, instance, false)) return restoreOnErr(kIOReturnTimeout);
         instance.staticPowered = false;
     }
-    const auto result = smu_send_msg_with_param(dev, PPSMC::PowerDownVcn, index << 16, nullptr);
+    const auto result = send_vcn_power_msg(dev, PPSMC::PowerDownVcn, index, "PowerDownVcn");
     if (result != kIOReturnSuccess) return restoreOnErr(result);
     instance.powerUnconfirmed = false;
     instance.ringEnabled = false;
@@ -268,62 +327,7 @@ kern_return_t start_instance(BringupContext &ctx, uint32_t index, bool dpg) {
     if (result != kIOReturnSuccess) return result;
     instance.routed = true;
     instance.powerUnconfirmed = true;
-    {
-        SmuSeq smuSeq;
-        const bool dmuReady = smuSeq.held && dev.rmmio != nullptr &&
-                              dev.ip.isResolved(IPBlock::DMU, 1) &&
-                              dev.ip.isResolved(IPBlock::DMU, 2);
-        struct GuardCtx {
-            const DeviceContext *dev;
-            uint32_t seg1Base;
-            uint32_t seg2Base;
-        } guardCtx {
-            &dev,
-            dmuReady ? dev.ip.getBase(IPBlock::DMU, 1) : 0u,
-            dmuReady ? dev.ip.getBase(IPBlock::DMU, 2) : 0u,
-        };
-        PstateGuardHw guardHw {};
-        if (dmuReady) {
-            guardHw.ctx = &guardCtx;
-            guardHw.readSeg1 = [](void *c, uint32_t off) -> uint32_t {
-                const auto *g = static_cast<const GuardCtx *>(c);
-                return RREG32(*g->dev, g->seg1Base + off);
-            };
-            guardHw.readSeg2 = [](void *c, uint32_t off) -> uint32_t {
-                const auto *g = static_cast<const GuardCtx *>(c);
-                return RREG32(*g->dev, g->seg2Base + off);
-            };
-            guardHw.writeSeg2 = [](void *c, uint32_t off, uint32_t val) -> bool {
-                const auto *g = static_cast<const GuardCtx *>(c);
-                const uint32_t absReg = g->seg2Base + off;
-                if (absReg == rdna4dcn_hazard::kAbsOdmMemPwrCtrl2 ||
-                    static_cast<uint64_t>(absReg) * 4ull + 4ull > g->dev->rmmioSize) {
-                    return false;
-                }
-                WREG32(*g->dev, absReg, val);
-                return true;
-            };
-            if (dev.smuOnline && !dev.graphicsPowerQuarantined()) {
-                guardHw.pinUclkTop = [](void *c) -> bool {
-                    const auto *g = static_cast<const GuardCtx *>(c);
-                    return smu_pin_uclk_top(*g->dev) == kIOReturnSuccess;
-                };
-            }
-        }
-        ScopedPowerUpPstateGuard pstateGuard(guardHw);
-        result = smu_send_msg_with_param(dev, PPSMC::PowerUpVcn, index << 16, nullptr);
-        pstateGuard.restore();
-        if (pstateGuard.engaged()) {
-            AMDGPU_LOG("vcn", "short-vblank guard on OTG%u (%u us < %u us): uclkPin=%u dramState=%#x->%#x PowerUpVcn=%#x",
-                       pstateGuard.probe().triggerPipe,
-                       pstateGuard.probe().minVblankUs,
-                       pstateGuard.probe().watermarkUs,
-                       pstateGuard.uclkPinned() ? 1u : 0u,
-                       pstateGuard.savedReg(),
-                       pstateGuard.guardedReg(),
-                       result);
-        }
-    }
+    result = send_vcn_power_msg(dev, PPSMC::PowerUpVcn, index, "PowerUpVcn");
     if (result != kIOReturnSuccess) {
         if (!otherActive) sync_vcn_perf_hints(ctx, /*forceRestore=*/true);
         return result;

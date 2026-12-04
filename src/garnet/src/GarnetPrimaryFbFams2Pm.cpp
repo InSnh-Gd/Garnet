@@ -17,6 +17,7 @@
 #include "amd/amdgpu_init.h"
 #include "amd/amdgpu_log.h"
 #include "amd/amdgpu_smu.h"
+#include "amd/smu_dal.h"
 #include "amd/garnet_s3_driver_pure.h"
 #include "amd/garnet_s3_pm_pure.h"
 #include "dcn/dcn.hpp"
@@ -270,7 +271,11 @@ bool AMDGarnetPrimaryFramebuffer::pinUclkForModesetLocked(GarnetDriver *driver) 
     if (fUclkFloor == UclkFloor::Pinned && fUclkPinned) return true;
     amdgpu::SmuSeq smu;
     if (!smu.held) return false;
-    if (amdgpu::smu_pin_uclk_top(*driver->deviceContext()) == kIOReturnSuccess) {
+    auto &dev = *driver->deviceContext();
+    if (amdgpu::smu_pin_uclk_top(dev) == kIOReturnSuccess) {
+        // Tell PMFW UCLK P-state switching is disallowed while UCLK is pinned so short-vblank
+        // modes never deadlock SMU P-state handshakes (matches dcn401_clk_mgr.c).
+        (void)amdgpu::smu_dal_set_uclk_pstate_allow(dev, false);
         fUclkFloor  = UclkFloor::Pinned;
         fUclkPinned = true;
         return true;
@@ -291,9 +296,12 @@ void AMDGarnetPrimaryFramebuffer::updateUclkPolicyLocked(GarnetDriver *driver,
     const bool secondaryActive = rdna4dcn::autoSecondaryIsActive();
     if (garnets3::dpms_may_unpin_uclk(fDpmsBlanked, secondaryActive)) {
         amdgpu::SmuSeq smu;
-        if (smu.held && amdgpu::smu_set_uclk_hard_min(*dev, 0u) == kIOReturnSuccess) {
-            fUclkFloor  = UclkFloor::MayBeLowered;
-            fUclkPinned = false;
+        if (smu.held) {
+            (void)amdgpu::smu_dal_set_uclk_pstate_allow(*dev, true);
+            if (amdgpu::smu_set_uclk_hard_min(*dev, 0u) == kIOReturnSuccess) {
+                fUclkFloor  = UclkFloor::MayBeLowered;
+                fUclkPinned = false;
+            }
         }
         return;
     }
@@ -351,6 +359,7 @@ void AMDGarnetPrimaryFramebuffer::updateUclkPolicyLocked(GarnetDriver *driver,
                     if (auto *smuDev = awake_uclk_device(driver, smu)) {
                         fUclkFloor  = UclkFloor::MayBeLowered;
                         fUclkPinned = false;
+                        (void)amdgpu::smu_dal_set_uclk_pstate_allow(*smuDev, true);
                         unpinRc = amdgpu::smu_set_uclk_hard_min(*smuDev, 0u);
                     }
                 }

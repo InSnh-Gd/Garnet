@@ -2818,6 +2818,31 @@ static VkPipelineStageFlags gm_mtl_render_stages_to_vk(MTLRenderStages stages, B
     if (_inPass && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok) {
         if (_useDynamicRendering) {
             (void)gm_dr_end(&RDNA4R.coreDev, _vkCmd);
+            if (RDNA4R.coreDev.vk.cmd_pipeline_barrier && _passAtts.count) {
+                /* Flush CB/DB/DCC attachment writes so a mid-pass split resuming with
+                 * LOAD_OP_LOAD sees coherent prior draw output (matching legacy subpass dep). */
+                VkMemoryBarrier attMb = {
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                     VK_ACCESS_SHADER_READ_BIT,
+                };
+                RDNA4R.coreDev.vk.cmd_pipeline_barrier(
+                    _vkCmd,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                    VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                    VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                    VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                    VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                    VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                    0u, 1u, &attMb, 0u, NULL, 0u, NULL);
+            }
         } else if (RDNA4R.coreDev.vk.cmd_end_render_pass) {
             RDNA4R.coreDev.vk.cmd_end_render_pass(_vkCmd);
         }
@@ -2968,6 +2993,31 @@ static VkPipelineStageFlags gm_mtl_render_stages_to_vk(MTLRenderStages stages, B
     if (_inPass && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok) {
         if (_useDynamicRendering) {
             (void)gm_dr_end(&RDNA4R.coreDev, _vkCmd);
+            if (RDNA4R.coreDev.vk.cmd_pipeline_barrier && _passAtts.count) {
+                /* Flush CB/DB/DCC attachment writes so a mid-pass split resuming with
+                 * LOAD_OP_LOAD sees coherent prior draw output (matching legacy subpass dep). */
+                VkMemoryBarrier attMb = {
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                     VK_ACCESS_SHADER_READ_BIT,
+                };
+                RDNA4R.coreDev.vk.cmd_pipeline_barrier(
+                    _vkCmd,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                    VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                    VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                    VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                    VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                    VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                    0u, 1u, &attMb, 0u, NULL, 0u, NULL);
+            }
         } else if (RDNA4R.coreDev.vk.cmd_end_render_pass) {
             RDNA4R.coreDev.vk.cmd_end_render_pass(_vkCmd);
         }

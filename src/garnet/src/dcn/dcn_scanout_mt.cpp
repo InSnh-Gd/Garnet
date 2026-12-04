@@ -249,6 +249,16 @@ static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, ui
 
 	gScan.restoring = true;
 	const uint64_t savedConsoleMc = gScan.consoleMc;
+	// Clear frozen boot-console VRAM offscreen BEFORE flipping HUBP0 back to savedConsoleMc
+	// so modeset / idle / release restores never flash a stale historical progress bar frame.
+	if (gScan.haveConsole && gScan.consoleBytes != 0ULL && gDcn.dev != nullptr &&
+	    gDcn.dev->bar0 != nullptr && savedConsoleMc >= gDcn.dev->vramMcBase) {
+		const uint64_t off = savedConsoleMc - gDcn.dev->vramMcBase;
+		if (off < gDcn.dev->bar0Size && gScan.consoleBytes <= gDcn.dev->bar0Size - off) {
+			amdgpu::bar0_memset_vram(*gDcn.dev, off, 0u, static_cast<size_t>(gScan.consoleBytes));
+			amdgpu::amdgpu_hdp_flush(*gDcn.dev);
+		}
+	}
 	const uint64_t startNs = now_ns();
 	const uint64_t sessPresents = gScan.tbl.presents;
 	const uint64_t sessLatched = gScan.tbl.latched;

@@ -1179,12 +1179,13 @@ kern_return_t smu_dal_disarm_fams2_subvp(const DeviceContext &dev, bool hadCab) 
         return kIOReturnNoResources;
     }
 
-    const uint32_t msgs[3] = {
+    const uint32_t msgs[4] = {
         kMsgSetAlwaysWaitDmcubResp,
         kMsgIndicateDrrStatus,
+        kMsgSetUclkPstateAllow,
         kMsgSetCabForUclkPstate
     };
-    const uint32_t count = hadCab ? 3u : 2u;
+    const uint32_t count = hadCab ? 4u : 3u;
     kern_return_t firstErr = kIOReturnSuccess;
     for (uint32_t i = 0u; i < count; ++i) {
         DalMsg m {};
@@ -1195,6 +1196,24 @@ kern_return_t smu_dal_disarm_fams2_subvp(const DeviceContext &dev, bool hadCab) 
         }
     }
     return firstErr;
+}
+
+kern_return_t smu_dal_set_uclk_pstate_allow(const DeviceContext &dev, bool allow) {
+    if (ml_at_interrupt_context()) {
+        return kIOReturnNotPermitted;
+    }
+    if (!dev.smuOnline) {
+        return kIOReturnNotReady;
+    }
+
+    uint32_t argReg = 0u, respReg = 0u, msgReg = 0u;
+    resolve_mailbox_regs(dev, argReg, respReg, msgReg);
+    if (!reg_mapped(dev, argReg) || !reg_mapped(dev, respReg) || !reg_mapped(dev, msgReg)) {
+        return kIOReturnNoDevice;
+    }
+
+    DalMsg m {};
+    return raw_send_locked(dev, kMsgSetUclkPstateAllow, allow ? 1u : 0u, 0ull, m);
 }
 
 } // namespace amdgpu

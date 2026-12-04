@@ -1288,11 +1288,14 @@ static bool test_vcn_powerup_short_vblank_guard() {
 
     bool ok = true;
 
-    // 1. Register bit transform: sets bit 5 (FORCE_ENABLE=1), clears bit 4 (FORCE_VALUE=0), preserves other bits.
+    // 1. Register bit transforms: disallow sets bits 5:4 = 10, allow sets bits 5:4 = 11, preserving other bits.
     ok &= check(dram_state_force_disallow(0x00000000u) == 0x00000020u &&
                 dram_state_force_disallow(0x00000030u) == 0x00000020u &&
-                dram_state_force_disallow(0xABCD0013u) == 0xABCD0023u,
-                "dram_state_force_disallow sets FORCE_ENABLE=1, clears FORCE_VALUE=0, preserves unrelated bits");
+                dram_state_force_disallow(0xABCD0013u) == 0xABCD0023u &&
+                dram_state_force_allow(0x00000000u) == 0x00000030u &&
+                dram_state_force_allow(0x00000020u) == 0x00000030u &&
+                dram_state_force_allow(0xABCD0003u) == 0xABCD0033u,
+                "dram_state_force_disallow / dram_state_force_allow toggle bits 5:4 and preserve unrelated bits");
 
     // 2. Headless / all OTGs inactive: guard does not pin UCLK or touch DCHUBBUB_ARB_DRAM_STATE_CNTL.
     {
@@ -1321,34 +1324,55 @@ static bool test_vcn_powerup_short_vblank_guard() {
     }
 
     // 4. Multi-pipe scan: OTG0 long-vblank, OTG2 short-vblank (2560x1440@240Hz -> ~166 us < 350 us).
-    //    Verifies UCLK pin fires on short-vblank without mutating DCHUBBUB_ARB_DRAM_STATE_CNTL
-    //    (forcing ALLOW_PSTATE_CHANGE=0 deadlocks SMU 14.0.x PMFW during PPSMC::PowerUpVcn).
+    //    Verifies UCLK pin fires first, then DRAM_STATE_CNTL is forced ALLOW (bits 5:4 = 11) and
+    //    unconditionally restored on scope exit (never force-disallow, which deadlocks SMU 14.0.x PMFW).
     {
         MockDcn dcn;
-        constexpr uint32_t kOrigReg = 0x00000013u; // FORCE_VALUE=1, SR force bits [1:0]=3
+        constexpr uint32_t kOrigReg = 0x00000013u; // FORCE_VALUE=1, FORCE_ENABLE=0, SR bits [1:0]=3
+        constexpr uint32_t kAllowReg = 0x00000033u; // FORCE_ENABLE=1, FORCE_VALUE=1, SR bits [1:0]=3
         dcn.seg2[kSeg2DramStateCntl] = kOrigReg;
         dcn.setOtgDto(0u, true, 2200u, 1080u, 1125u, 148500000ull);
         dcn.setOtgDto(2u, true, 2640u, 1440u, 1500u, 950000000ull);
         {
             ScopedPowerUpPstateGuard g(dcn.hw());
-            ok &= check(g.engaged() && g.uclkPinAttempted() && g.uclkPinned() && !g.regModified() &&
+            ok &= check(g.engaged() && g.uclkPinAttempted() && g.uclkPinned() && g.regModified() &&
                         g.probe().activePipeMask == ((1u << 0) | (1u << 2)) &&
                         g.probe().triggerPipe == 2u && g.probe().minVblankUs < 350u &&
-                        dcn.seg2[kSeg2DramStateCntl] == kOrigReg,
-                        "short-vblank on non-zero OTG pins UCLK without forcing DRAM_STATE_CNTL disallow");
+                        dcn.seg2[kSeg2DramStateCntl] == kAllowReg,
+                        "short-vblank on non-zero OTG pins UCLK then forces DRAM_STATE_CNTL ALLOW");
             dcn.events.push_back("powerup_fail");
         }
         ok &= check(dcn.seg2[kSeg2DramStateCntl] == kOrigReg &&
-                    dcn.events.size() == 2u &&
+                    dcn.events.size() == 4u &&
                     dcn.events[0] == "pin" &&
-                    dcn.events[1] == "powerup_fail",
-                    "RAII guard pins UCLK before PowerUpVcn and never writes DRAM_STATE_CNTL");
+                    dcn.events[1] == "wr:00000033" &&
+                    dcn.events[2] == "powerup_fail" &&
+                    dcn.events[3] == "wr:00000013",
+                    "RAII guard pins UCLK -> forces ALLOW -> restores orig unconditionally");
+    }
+
+    // 4b. Fail-closed: if pinUclkTop fails, guard must NOT force ALLOW_PSTATE_CHANGE=1.
+    {
+        MockDcn dcn;
+        dcn.pinOk = false;
+        constexpr uint32_t kOrigReg = 0x20001002u;
+        dcn.seg2[kSeg2DramStateCntl] = kOrigReg;
+        dcn.setOtgDto(0u, true, 4000u, 2160u, 2222u, 1408000000ull);
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(g.engaged() && g.uclkPinAttempted() && !g.uclkPinned() && !g.regModified() &&
+                        dcn.seg2[kSeg2DramStateCntl] == kOrigReg,
+                        "short-vblank guard fails closed (no DRAM_STATE_CNTL write) when UCLK pin fails");
+        }
+        ok &= check(dcn.seg2[kSeg2DramStateCntl] == kOrigReg && dcn.events.size() == 1u &&
+                    dcn.events[0] == "pin",
+                    "failed UCLK pin emits no register writes on entry or exit");
     }
 
     // 5. Non-DTO (HDMI PHYPLL) active pipe using HUBPREQ_REF_FREQ_TO_PIX_FREQ fallback + custom HW watermark.
     {
         MockDcn dcn;
-        dcn.seg2[kSeg2DramStateCntl] = 0x00000030u; // previously force-allow
+        dcn.seg2[kSeg2DramStateCntl] = 0x00000030u; // already force-allow -> no-op write
         dcn.seg2[kSeg2UclkPstateWmA] = 450u * kDchubRefclkMhz; // 450 us HW watermark > 350 us floor
         dcn.setOtgDto(3u, true, 3920u, 2160u, 2222u, 0ull); // DP DTO inactive
         // 50 MHz / 600 MHz * 2^19 = 43690 -> vblank = (62*3920*1e6)/600e6 = 405 us (< 450 us HW WM!)
@@ -1361,7 +1385,7 @@ static bool test_vcn_powerup_short_vblank_guard() {
                         "HUBPREQ ref-to-pix fallback and HW UCLK watermark (>350 us) engage UCLK-pin guard on OTG3");
             g.restore();
             ok &= check(dcn.seg2[kSeg2DramStateCntl] == 0x00000030u,
-                        "explicit restore() leaves DRAM_STATE_CNTL untouched and is idempotent");
+                        "explicit restore() leaves already-allow DRAM_STATE_CNTL untouched and is idempotent");
         }
         ok &= check(dcn.events.size() == 1u && dcn.events[0] == "pin",
                     "destructor after explicit restore() does not emit any register write");

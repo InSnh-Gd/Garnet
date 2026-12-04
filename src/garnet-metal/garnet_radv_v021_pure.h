@@ -127,8 +127,7 @@ static inline int garnet_radv_v021_hic_env_enabled(
     const char *hic_env)
 {
     if (!garnet_radv_v021_hic_enabled(ext_supported, full_bar, no_hic_env)) return 0;
-    if (hic_env != NULL && strcmp(hic_env, "0") == 0) return 0;
-    return 1;
+    return (hic_env != NULL && strcmp(hic_env, "1") == 0) ? 1 : 0;
 }
 
 typedef enum {

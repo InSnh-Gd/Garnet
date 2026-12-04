@@ -209,7 +209,9 @@ IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired,
 
         const uint64_t elapsed = (nowNs >= startNs) ? (nowNs - startNs) : 0ull;
         if (elapsed >= capNs) {
-            __atomic_fetch_add(&gKcqTimeoutCount, 1ull, __ATOMIC_RELAXED);
+            if (capNs > 0ull) {
+                __atomic_fetch_add(&gKcqTimeoutCount, 1ull, __ATOMIC_RELAXED);
+            }
             if (capNs >= kHangNs) {
                 return hang_from_wait(1u, kMaxSessions, 0u, "kcq-wait-timeout");
             }

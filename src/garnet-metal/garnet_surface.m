@@ -843,6 +843,7 @@ typedef struct {
     gm_scan_host_imp_t    host_imp[GM_SCANOUT_IMP_CAP];
     uint64_t              presents;
     uint64_t              present_busy;
+    uint64_t              last_presented_serial;
 } gm_scanout_state_ctx_t;
 
 typedef struct {
@@ -1115,6 +1116,7 @@ static void gm_scanout_release_locked(void) {
     }
     g_scan.acquired = false;
     g_scan.gen++;
+    g_scan.last_presented_serial = 0ull;
 }
 
 static void gm_scanout_free_host_imps_locked(void) {
@@ -1149,6 +1151,7 @@ static void gm_scanout_rebind_mode_change_locked(void) {
     g_scan.acquired = false;
     g_scan.state = GM_SCANOUT_UNBOUND;
     g_scan.gen++;
+    g_scan.last_presented_serial = 0ull;
     if (g_scan.fq && RDNA4R.ok && RDNA4R.dev != VK_NULL_HANDLE) {
         struct rdna4n_scan_query q;
         memset(&q, 0, sizeof(q));
@@ -1706,7 +1709,7 @@ static bool gm_scanout_compute_pq_surface_to_slot(IOSurfaceRef surf, uint32_t si
     return ok;
 }
 
-static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid) {
+static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid, uint64_t presentSerial) {
     if (!surf || !RDNA4R.ok || RDNA4R.dev == VK_NULL_HANDLE) return false;
     const uint32_t surfW = (uint32_t)IOSurfaceGetWidth(surf);
     const uint32_t surfH = (uint32_t)IOSurfaceGetHeight(surf);
@@ -1716,6 +1719,10 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid) {
     const garnet_colorspace_t surfCs = gm_scanout_query_iosurface_cs(surf);
 
     pthread_mutex_lock(&g_scanMu);
+    if (presentSerial != 0ull && presentSerial <= g_scan.last_presented_serial) {
+        pthread_mutex_unlock(&g_scanMu);
+        return false;
+    }
     gm_scanout_bind_locked();
     if (g_scan.state == GM_SCANOUT_OFF) {
         pthread_mutex_unlock(&g_scanMu);
@@ -1830,7 +1837,8 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid) {
 
     pthread_mutex_lock(&g_scanMu);
     g_scan.slot_busy[slotIdx] = false;
-    if (!copied || g_scan.state != GM_SCANOUT_ACTIVE || g_scan.gen != gen) {
+    if (!copied || g_scan.state != GM_SCANOUT_ACTIVE || g_scan.gen != gen ||
+        (presentSerial != 0ull && presentSerial <= g_scan.last_presented_serial)) {
         if (g_scan.state == GM_SCANOUT_OFF) gm_scanout_free_slots_locked();
         pthread_mutex_unlock(&g_scanMu);
         return false;
@@ -1841,6 +1849,9 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid) {
     gm_scanout_present_verdict_t pv = gm_scanout_present_verdict(rc);
     if (pv == GM_SCANOUT_PRES_OK) {
         g_scan.presents++;
+        if (presentSerial > g_scan.last_presented_serial) {
+            g_scan.last_presented_serial = presentSerial;
+        }
         pthread_mutex_unlock(&g_scanMu);
         return true;
     }
@@ -1936,6 +1947,13 @@ GARNET_INTERNAL BOOL rdna4_classify_disp_surface(IOSurfaceRef surf, NSUInteger u
     return YES;
 }
 
+GARNET_INTERNAL BOOL rdna4_scanout_is_active(void) {
+    pthread_mutex_lock(&g_scanMu);
+    const BOOL active = (g_scan.state == GM_SCANOUT_ACTIVE && g_scan.acquired) ? YES : NO;
+    pthread_mutex_unlock(&g_scanMu);
+    return active;
+}
+
 GARNET_INTERNAL void rdna4_present_iosurface(IOSurfaceRef surf, uint64_t presentSerial) {
     pthread_once(&g_surfOnce, gm_surface_init_once);
     uint64_t nowNs = rdna4_now();
@@ -1952,11 +1970,14 @@ GARNET_INTERNAL void rdna4_present_iosurface(IOSurfaceRef surf, uint64_t present
     if (!rdna4_is_ws() && !testMode) return;
 
     uint32_t sid = IOSurfaceGetID(surf);
+    if (presentSerial != 0ull) {
+        gm_dispflip_supersede_older(&g_dispFlip, sid, presentSerial);
+    }
     gm_rect_t dmg = { 0, 0, (int32_t)IOSurfaceGetWidth(surf), (int32_t)IOSurfaceGetHeight(surf) };
     int slot = gm_dispflip_acquire_slot(&g_dispFlip, sid, presentSerial, &dmg);
     gm_dispflip_note_frame(&g_dispFlip, false, nowNs);
     if (slot >= 0) {
-        (void)gm_scanout_try_present(surf, sid);
+        (void)gm_scanout_try_present(surf, sid, presentSerial);
         gm_dispflip_complete_slot(&g_dispFlip, slot);
     }
 }

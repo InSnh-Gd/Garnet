@@ -1600,6 +1600,11 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
                 r = gm_cmd_sched_submit(&_q->_sched, &_core);
                 if (r != VK_NOT_READY) break;
                 pthread_mutex_unlock(&_q->_commitMu);
+                if (heldManagedSubmitMu) {
+                    pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
+                    atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+                    heldManagedSubmitMu = NO;
+                }
                 /* Backpressure: snapshot oldest FIFO entry under sched_mu, wait on OLDEST's
                  * timeline (oldest->uses_compute_queue, NOT self's!), then pop if still head. */
                 uint64_t oldestSig = 0ull;
@@ -1610,6 +1615,11 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
                 } else {
                     struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000L };
                     nanosleep(&ts, NULL);
+                }
+                if (_uploadVk != VK_NULL_HANDLE) {
+                    atomic_fetch_add_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+                    pthread_mutex_lock(&RDNA4R.managedMgr.submit_mu);
+                    heldManagedSubmitMu = YES;
                 }
                 pthread_mutex_lock(&_q->_commitMu);
             }
@@ -1927,8 +1937,25 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
 
 - (void)commitAndHold { [self commit]; }
 
-- (void)commitAndWaitUntilSubmitted {
-    [self rdna4Finish:NULL];
+- (BOOL)commitAndWaitUntilSubmitted {
+    const BOOL ws = rdna4_is_ws();
+    BOOL hasDisp = NO;
+    if (ws) {
+        for (RDNA4Texture *t in _iow) {
+            RDNA4Texture *root = t;
+            while (root && root->_parentTex) root = root->_parentTex;
+            if (root && [root rdna4IsDisp]) { hasDisp = YES; break; }
+        }
+    }
+    [self commit];
+    if (ws && hasDisp && !rdna4_scanout_is_active()) {
+        /* When DisplayPipe owns presentation, wait for GPU completion + IOSurface DRAM
+         * writeback so WindowServer never scans out a recycled 3-frames-old surface. */
+        [self waitUntilCompleted];
+    } else {
+        [self waitUntilScheduled];
+    }
+    return [self status] != MTLCommandBufferStatusError;
 }
 
 - (void)waitUntilScheduled {
@@ -2463,7 +2490,7 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
     }
     if (isComputeQueue) {
         dstStage &= (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
-                     VK_PIPELINE_STAGE_HOST_BIT);
+                     VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_HOST_BIT);
         if (dstStage == 0u) dstStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
     }
     VkMemoryBarrier mb = {

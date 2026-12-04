@@ -49,5 +49,6 @@ kern_return_t smu_dal_query_clock_snapshot(const DeviceContext &dev,
 
 kern_return_t smu_dal_arm_fams2_subvp(const DeviceContext &dev, uint32_t cabWays);
 kern_return_t smu_dal_disarm_fams2_subvp(const DeviceContext &dev, bool hadCab);
+kern_return_t smu_dal_set_uclk_pstate_allow(const DeviceContext &dev, bool allow);
 
 } // namespace amdgpu
