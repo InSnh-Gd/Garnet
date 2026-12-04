@@ -1709,7 +1709,7 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
         return nil;
     }
     if (tt == MTLTextureTypeCube && sliceRange.length != 6u) return nil;
-    if (tt == MTLTextureTypeCubeArray && ((sliceRange.length % 6u) != 0u || !RDNA4R.cubeArray)) return nil;
+    if (tt == MTLTextureTypeCubeArray && (sliceRange.length == 0u || (sliceRange.length % 6u) != 0u)) return nil;
     if (tt == MTLTextureType3D && _tt != MTLTextureType3D) return nil;
 
     RDNA4Texture *root = gm_tex_root(self);
