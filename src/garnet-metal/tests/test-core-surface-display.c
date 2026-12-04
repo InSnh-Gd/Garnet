@@ -616,6 +616,61 @@ static void test_abi20_multi_consumer_shadow_and_pressure(void) {
     mock_vk_destroy(&mock);
 }
 
+static void count_flush_one_cb(void *ctx, const gm_vram_surf_entry_t *e) {
+    uint32_t *n = (uint32_t *)ctx;
+    if (n && e && e->opt_img != VK_NULL_HANDLE) (*n)++;
+}
+
+static void test_class1_display_vram_bind_and_layout(void) {
+    mock_vk_state_t mock;
+    mock_vk_init(&mock);
+    mock_vk_bind_current(&mock);
+
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mock, &plat);
+
+    gm_vk_device_t vkd;
+    assert(gm_vk_device_open(&vkd, &vk, &plat, true) == VK_SUCCESS);
+
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &vkd, 64ull << 20);
+
+    gm_vram_surf_cache_t vc;
+    gm_vs_cache_init(&vc, &vkd, &pool, true, false);
+
+    VkImage img1 = VK_NULL_HANDLE, img2 = VK_NULL_HANDLE;
+    uint64_t vs1 = 0ull, vs2 = 0ull;
+    bool is_new = false;
+    VkImageLayout lay = VK_IMAGE_LAYOUT_GENERAL;
+
+    /* First wrap admits immediately (no 2-write delay) and marks is_new = true. */
+    assert(gm_vs_cache_bind_display(&vc, 909u, 3840u, 2160u, 80u, 1000ull,
+                                    &img1, &vs1, &is_new, &lay) == VK_SUCCESS);
+    assert(img1 != VK_NULL_HANDLE && vs1 != 0ull && is_new && lay == VK_IMAGE_LAYOUT_UNDEFINED);
+
+    gm_vs_cache_set_layout(&vc, vs1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    gm_vs_cache_mark_dirty(&vc, vs1, 2000ull);
+    gm_vs_cache_put(&vc, vs1);
+
+    /* Re-wrap returns the exact same persistent VkImage and preserved layout. */
+    assert(gm_vs_cache_bind_display(&vc, 909u, 3840u, 2160u, 80u, 3000ull,
+                                    &img2, &vs2, &is_new, &lay) == VK_SUCCESS);
+    assert(img2 == img1 && vs2 == vs1 && !is_new && lay == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    uint32_t flushed = 0u;
+    assert(gm_vs_cache_flush_one(&vc, vs2, count_flush_one_cb, &flushed));
+    assert(flushed == 1u);
+    gm_vs_cache_put(&vc, vs2);
+
+    gm_vs_cache_destroy(&vc);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&vkd);
+    assert(mock_vk_assert_no_leaks(&mock));
+    mock_vk_destroy(&mock);
+}
+
 int main(void) {
     test_ws_vram_surface_cache_and_dcc();
     test_present_hold_condvar_wakeups();
@@ -623,6 +678,7 @@ int main(void) {
     test_ws_shadow_consumer_quiescence_and_capture();
     test_v021_vs_cache_refcnt_eviction_and_unlock_flush();
     test_abi20_multi_consumer_shadow_and_pressure();
+    test_class1_display_vram_bind_and_layout();
     printf("PASS test-core-surface-display\n");
     return 0;
 }

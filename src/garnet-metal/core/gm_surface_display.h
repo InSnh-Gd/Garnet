@@ -114,6 +114,7 @@ typedef struct {
     uint32_t        height;
     uint32_t        mtl_fmt;
     VkImage         opt_img;
+    VkImageLayout   last_layout;
     gm_mem_alloc_t  vram_mem;
     uint32_t        observed_writes;
     bool            admitted;
@@ -233,6 +234,21 @@ VkResult gm_vs_cache_observe_and_bind(gm_vram_surf_cache_t *vc,
                                       uint64_t now_ns,
                                       VkImage *out_img,
                                       uint64_t *out_vs_id);
+
+/* Bind or immediately admit a Class 1 WindowServer display surface into persistent VRAM. */
+VkResult gm_vs_cache_bind_display(gm_vram_surf_cache_t *vc,
+                                  uint32_t iosurface_id,
+                                  uint32_t width, uint32_t height,
+                                  uint32_t mtl_fmt,
+                                  uint64_t now_ns,
+                                  VkImage *out_img,
+                                  uint64_t *out_vs_id,
+                                  bool *out_is_new,
+                                  VkImageLayout *out_layout);
+void gm_vs_cache_set_layout(gm_vram_surf_cache_t *vc, uint64_t vs_id, VkImageLayout layout);
+bool gm_vs_cache_flush_one(gm_vram_surf_cache_t *vc, uint64_t vs_id,
+                           void (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
+                           void *ctx);
 
 void gm_vs_cache_put(gm_vram_surf_cache_t *vc, uint64_t vs_id);
 void gm_vs_cache_mark_dirty(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint64_t now_ns);

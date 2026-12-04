@@ -246,7 +246,7 @@ void detached_sys_release(const DetachedSysMem &d, uint32_t mode) {
         if (d.hmd) {
             if (host_may_release(mode)) {
                 const IODirection dir =
-                    (d.hmd->getDirection() == kIODirectionIn) ? kIODirectionIn : kIODirectionInOut;
+                    (d.hmd->getDirection() == kIODirectionOut) ? kIODirectionOut : kIODirectionInOut;
                 d.hmd->complete(dir);
                 d.hmd->release();
             } else {
@@ -740,7 +740,8 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
     const uint32_t savedId = s->id;
     IOLockUnlock(s->lock);
 
-    // Wire caller pages with InOut first, falling back to read-only (In).
+    // Wire caller pages with InOut first, falling back to device-read-only (kIODirectionOut)
+    // for read-only CoreAnimation client backing (AssetCatalog icons/glyphs).
     bool hostRo = false;
     IOMemoryDescriptor *hmd = IOMemoryDescriptor::withAddressRange(
         static_cast<mach_vm_address_t>(hostVa), static_cast<mach_vm_size_t>(size),
@@ -750,8 +751,8 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
         if (hmd) { hmd->release(); hmd = nullptr; }
         hmd = IOMemoryDescriptor::withAddressRange(
             static_cast<mach_vm_address_t>(hostVa), static_cast<mach_vm_size_t>(size),
-            kIODirectionIn, task);
-        prepRc = hmd ? hmd->prepare(kIODirectionIn) : kIOReturnNoMemory;
+            kIODirectionOut, task);
+        prepRc = hmd ? hmd->prepare(kIODirectionOut) : kIOReturnNoMemory;
         hostRo = true;
     }
 
@@ -768,7 +769,7 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
 
     uint64_t *pages = static_cast<uint64_t *>(IOMalloc(static_cast<size_t>(chk.pages) * sizeof(uint64_t)));
     if (!pages) {
-        hmd->complete(hostRo ? kIODirectionIn : kIODirectionInOut);
+        hmd->complete(hostRo ? kIODirectionOut : kIODirectionInOut);
         hmd->release();
         rollbackPending();
         return kIOReturnNoMemory;
@@ -787,7 +788,7 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
     const uint32_t crc = collect_pages(seg, size, pages, static_cast<uint32_t>(chk.pages));
     if (crc != kOk) {
         IOFree(pages, static_cast<size_t>(chk.pages) * sizeof(uint64_t));
-        hmd->complete(hostRo ? kIODirectionIn : kIODirectionInOut);
+        hmd->complete(hostRo ? kIODirectionOut : kIODirectionInOut);
         hmd->release();
         rollbackPending();
         return static_cast<IOReturn>(crc);
@@ -800,7 +801,7 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
         const uint64_t firstBad = import_first_refused(pages, chk.pages, gPciBars, gPciBarCount, dramTop);
         if (firstBad < chk.pages) {
             IOFree(pages, static_cast<size_t>(chk.pages) * sizeof(uint64_t));
-            hmd->complete(hostRo ? kIODirectionIn : kIODirectionInOut);
+            hmd->complete(hostRo ? kIODirectionOut : kIODirectionInOut);
             hmd->release();
             rollbackPending();
             return kIOReturnNotPermitted;
@@ -810,7 +811,7 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
         if ((dramTop != 0ull && rdna4_rt_refuse(pages[i], dramTop) != RDNA4_RT_ACCEPT) ||
             !sysmem_ramtop_range_allowed(pages[i], kPage)) {
             IOFree(pages, static_cast<size_t>(chk.pages) * sizeof(uint64_t));
-            hmd->complete(hostRo ? kIODirectionIn : kIODirectionInOut);
+            hmd->complete(hostRo ? kIODirectionOut : kIODirectionInOut);
             hmd->release();
             rollbackPending();
             return kIOReturnNotPermitted;
@@ -828,7 +829,7 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
     if (!alive) {
         IOLockUnlock(s->lock);
         IOFree(pages, static_cast<size_t>(chk.pages) * sizeof(uint64_t));
-        hmd->complete(hostRo ? kIODirectionIn : kIODirectionInOut);
+        hmd->complete(hostRo ? kIODirectionOut : kIODirectionInOut);
         hmd->release();
         return kIOReturnAborted;
     }
@@ -841,7 +842,7 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
         }
         IOLockUnlock(s->lock);
         IOFree(pages, static_cast<size_t>(chk.pages) * sizeof(uint64_t));
-        hmd->complete(hostRo ? kIODirectionIn : kIODirectionInOut);
+        hmd->complete(hostRo ? kIODirectionOut : kIODirectionInOut);
         hmd->release();
         return kIOReturnNoResources;
     }

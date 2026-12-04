@@ -366,6 +366,7 @@ GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImag
             }
         }
         root->_layout = root->_layoutTracker.current_layout;
+        if (root->_vsOwned && root->_vsId) rdna4_vs_set_layout(root->_vsId, root->_layout);
         root->_writtenDirty = NO;
         if (layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
             layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
@@ -404,6 +405,7 @@ GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImag
                                            0u, NULL, 0u, NULL, 1u, &b);
     root->_layout = layout;
     root->_layoutTracker.current_layout = layout;
+    if (root->_vsOwned && root->_vsId) rdna4_vs_set_layout(root->_vsId, layout);
     root->_writtenDirty = NO;
     if (semLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
         semLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
@@ -2624,6 +2626,7 @@ static void gm_texel_view_retire_cb(void *arg) {
     if (root) {
         root->_layout = layout;
         root->_layoutTracker.current_layout = layout;
+        if (root->_vsOwned && root->_vsId) rdna4_vs_set_layout(root->_vsId, layout);
     }
     _layout = layout;
 }

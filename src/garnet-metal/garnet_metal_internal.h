@@ -927,9 +927,19 @@ static inline void rdna4_lk_scope_cleanup(int *unused) {
 }
 #define RDNA4_LK_SCOPE __attribute__((cleanup(rdna4_lk_scope_cleanup))) int _rdna4_lk_guard = 0
 GARNET_INTERNAL_EXTERN NSData *rdna4_function_reflection_data(id<MTLFunction> fn);
+GARNET_INTERNAL_EXTERN uint64_t rdna4_disp_next_commit_seq(void);
 GARNET_INTERNAL_EXTERN int rdna4_disp_commit_begin(uint32_t sid, uint32_t dispMask,
                                                    uint64_t presentSerial, uint64_t commitNs);
 GARNET_INTERNAL_EXTERN void rdna4_disp_cancel_slot(int dfSlot);
+GARNET_INTERNAL_EXTERN BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Texture *tex,
+                                                       int *outSlotIdx, uint32_t *outKslot,
+                                                       uint32_t *outGen);
+GARNET_INTERNAL_EXTERN void rdna4_scanout_present_slot_async(int slotIdx, uint32_t ksl, uint32_t gen,
+                                                             uint32_t dispMask, int dfSlot,
+                                                             uint64_t commitNs, uint64_t presentSerial);
+GARNET_INTERNAL_EXTERN void rdna4_scanout_cancel_slot(int slotIdx);
+GARNET_INTERNAL_EXTERN void rdna4_vs_set_layout(uint64_t vsId, VkImageLayout layout);
+GARNET_INTERNAL_EXTERN void rdna4_vs_flush_one(uint64_t vsId);
 GARNET_INTERNAL_EXTERN void rdna4_ios_begin_pending_publish(uint64_t token, const uint32_t *sids, uint32_t count);
 GARNET_INTERNAL_EXTERN void rdna4_ios_end_pending_publish(uint64_t token);
 GARNET_INTERNAL_EXTERN void rdna4_ios_wait_pending_publish(uint32_t sid);

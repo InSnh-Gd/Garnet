@@ -757,16 +757,21 @@ uint32_t gm_vs_cache_flush_shadow_idle(gm_vram_surf_cache_t *vc,
     return flushed;
 }
 
-VkResult gm_vs_cache_observe_and_bind(gm_vram_surf_cache_t *vc,
+static VkResult gm_vs_cache_bind_impl(gm_vram_surf_cache_t *vc,
                                       uint32_t iosurface_id,
                                       uint32_t width, uint32_t height,
                                       uint32_t mtl_fmt,
                                       const char *caller_sym,
                                       uint64_t now_ns,
+                                      bool immediate_admit,
                                       VkImage *out_img,
-                                      uint64_t *out_vs_id) {
+                                      uint64_t *out_vs_id,
+                                      bool *out_is_new,
+                                      VkImageLayout *out_layout) {
     if (out_img) *out_img = VK_NULL_HANDLE;
     if (out_vs_id) *out_vs_id = 0ull;
+    if (out_is_new) *out_is_new = false;
+    if (out_layout) *out_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (!vc || !vc->enabled || !vc->vkd || !vc->pool || iosurface_id == 0u)
         return VK_ERROR_FEATURE_NOT_PRESENT;
 
@@ -829,12 +834,13 @@ VkResult gm_vs_cache_observe_and_bind(gm_vram_surf_cache_t *vc,
         slot->width = width;
         slot->height = height;
         slot->mtl_fmt = mtl_fmt;
+        slot->last_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         slot->vs_id = vc->next_id++;
     }
 
     slot->observed_writes++;
     slot->last_write_ns = now_ns;
-    if (!slot->admitted && slot->observed_writes < GM_VS_CLASS2_WRITES_ADMIT) {
+    if (!immediate_admit && !slot->admitted && slot->observed_writes < GM_VS_CLASS2_WRITES_ADMIT) {
         gm_mutex_unlock(&vc->surface_mu);
         if (evict_img != VK_NULL_HANDLE || evict_mem.mem != VK_NULL_HANDLE || evict_was_shadow) {
             if (evict_was_shadow) {
@@ -851,6 +857,7 @@ VkResult gm_vs_cache_observe_and_bind(gm_vram_surf_cache_t *vc,
         return VK_INCOMPLETE;
     }
 
+    bool created = false;
     if (slot->opt_img == VK_NULL_HANDLE) {
         /* Pair VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT with VkImageFormatListCreateInfo
          * so RADV preserves GFX12 DCC compression on mutable WindowServer targets. */
@@ -873,7 +880,8 @@ VkResult gm_vs_cache_observe_and_bind(gm_vram_surf_cache_t *vc,
             .samples = VK_SAMPLE_COUNT_1_BIT,
             .tiling = VK_IMAGE_TILING_OPTIMAL,
             .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                     VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
         };
@@ -915,12 +923,16 @@ VkResult gm_vs_cache_observe_and_bind(gm_vram_surf_cache_t *vc,
         }
         slot->opt_img = img;
         slot->vram_mem = vmem;
+        slot->last_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         slot->admitted = true;
+        created = true;
     }
 
     slot->refcnt++;
     if (out_img) *out_img = slot->opt_img;
     if (out_vs_id) *out_vs_id = slot->vs_id;
+    if (out_is_new) *out_is_new = created;
+    if (out_layout) *out_layout = slot->last_layout;
     gm_mutex_unlock(&vc->surface_mu);
 
     if (evict_img != VK_NULL_HANDLE || evict_mem.mem != VK_NULL_HANDLE || evict_was_shadow) {
@@ -936,6 +948,76 @@ VkResult gm_vs_cache_observe_and_bind(gm_vram_surf_cache_t *vc,
         }
     }
     return VK_SUCCESS;
+}
+
+VkResult gm_vs_cache_observe_and_bind(gm_vram_surf_cache_t *vc,
+                                      uint32_t iosurface_id,
+                                      uint32_t width, uint32_t height,
+                                      uint32_t mtl_fmt,
+                                      const char *caller_sym,
+                                      uint64_t now_ns,
+                                      VkImage *out_img,
+                                      uint64_t *out_vs_id) {
+    return gm_vs_cache_bind_impl(vc, iosurface_id, width, height, mtl_fmt, caller_sym,
+                                 now_ns, false, out_img, out_vs_id, NULL, NULL);
+}
+
+VkResult gm_vs_cache_bind_display(gm_vram_surf_cache_t *vc,
+                                  uint32_t iosurface_id,
+                                  uint32_t width, uint32_t height,
+                                  uint32_t mtl_fmt,
+                                  uint64_t now_ns,
+                                  VkImage *out_img,
+                                  uint64_t *out_vs_id,
+                                  bool *out_is_new,
+                                  VkImageLayout *out_layout) {
+    return gm_vs_cache_bind_impl(vc, iosurface_id, width, height, mtl_fmt, NULL,
+                                 now_ns, true, out_img, out_vs_id, out_is_new, out_layout);
+}
+
+void gm_vs_cache_set_layout(gm_vram_surf_cache_t *vc, uint64_t vs_id, VkImageLayout layout) {
+    if (!vc || vs_id == 0ull) return;
+    gm_mutex_lock(&vc->surface_mu);
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        if (vc->entries[i].occupied && vc->entries[i].vs_id == vs_id) {
+            vc->entries[i].last_layout = layout;
+            break;
+        }
+    }
+    gm_mutex_unlock(&vc->surface_mu);
+}
+
+bool gm_vs_cache_flush_one(gm_vram_surf_cache_t *vc, uint64_t vs_id,
+                           void (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
+                           void *ctx) {
+    if (!vc || vs_id == 0ull || !flush_cb) return false;
+    gm_vram_surf_entry_t snap;
+    bool found = false;
+    gm_mutex_lock(&vc->surface_mu);
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        gm_vram_surf_entry_t *e = &vc->entries[i];
+        if (e->occupied && !e->is_shadow_ro && e->admitted && e->vs_id == vs_id) {
+            e->refcnt++;
+            snap = *e;
+            found = true;
+            break;
+        }
+    }
+    gm_mutex_unlock(&vc->surface_mu);
+    if (!found) return false;
+    flush_cb(ctx, &snap);
+    gm_mutex_lock(&vc->surface_mu);
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        gm_vram_surf_entry_t *e = &vc->entries[i];
+        if (e->occupied && e->vs_id == vs_id) {
+            if (e->refcnt > 0u) e->refcnt--;
+            e->dirty_for_ios = false;
+            vc->flushes_completed++;
+            break;
+        }
+    }
+    gm_mutex_unlock(&vc->surface_mu);
+    return true;
 }
 
 void gm_vs_cache_put(gm_vram_surf_cache_t *vc, uint64_t vs_id) {

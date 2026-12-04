@@ -222,6 +222,10 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     uint32_t _dispSid[8];
     uint32_t _dispMask[8];
     int _dispSlot[8];
+    int _dispScanSlot[8];
+    uint32_t _dispScanKsl[8];
+    uint32_t _dispScanGen[8];
+    uint64_t _dispCommitSeq[8];
     uint64_t _dispCommitNs[8];
     uint32_t _nDispWrites;
 }
@@ -252,6 +256,7 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
 - (void)rdna4CBRead:(id)res;
 - (BOOL)rdna4IOFirstTouch:(RDNA4Texture *)tex;
 - (void)rdna4DispNote:(RDNA4Texture *)tex bits:(uint32_t)bits pso:(id)pso;
+- (void)rdna4PrepareDispScanoutForCmd:(VkCommandBuffer)cmd;
 - (void)rdna4NoteDispCommit;
 - (void)rdna4CancelDispSlots;
 - (BOOL)rdna4EncodeOrderedHostAction:(BOOL (^)(NSError **))action error:(NSError **)error;

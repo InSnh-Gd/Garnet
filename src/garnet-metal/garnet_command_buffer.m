@@ -266,26 +266,46 @@ static void gm_cb_publish_iosurfaces(RDNA4CommandBuffer *cb, NSArray *iow, uint6
         if (!it || !it->_ios || ![it rdna4IsDisp]) continue;
         uint32_t dispMask = 0u;
         int dfSlot = -1;
+        int scanSlot = -1;
+        uint32_t scanKsl = RDNA4N_SCAN_NO_SLOT;
+        uint32_t scanGen = 0u;
+        uint64_t commitSeq = 0ull;
         uint64_t commitNs = 0ull;
         if (cb) {
             for (uint32_t di = 0u; di < cb->_nDispWrites; ++di) {
                 if (cb->_dispTex[di] == it) {
                     dispMask = cb->_dispMask[di];
                     dfSlot = cb->_dispSlot[di];
+                    scanSlot = cb->_dispScanSlot[di];
+                    scanKsl = cb->_dispScanKsl[di];
+                    scanGen = cb->_dispScanGen[di];
+                    commitSeq = cb->_dispCommitSeq[di];
                     commitNs = cb->_dispCommitNs[di];
                     cb->_dispSlot[di] = -1;
+                    cb->_dispScanSlot[di] = -1;
                     break;
                 }
             }
         }
         if (dfSlot == -2) continue;
+        const uint64_t effSer = commitSeq ? commitSeq : pser;
+        if (scanSlot >= 0) {
+            /* Fast path: VRAM->visible-VRAM copy already completed inside this CB;
+             * run adaptive Present Hold + scanout_present on dedicated queue (<2 us here). */
+            rdna4_scanout_present_slot_async(scanSlot, scanKsl, scanGen,
+                                             dispMask, dfSlot, commitNs, effSer);
+            continue;
+        }
+        if (it->_vsOwned && it->_vsId && !rdna4_scanout_is_active()) {
+            rdna4_vs_flush_one(it->_vsId);
+        }
         VkBuffer stagingBuf = (![it rdna4IOSLinear] && !it->_vsOwned && it->_iosStaging)
             ? [it->_iosStaging vkBuffer] : VK_NULL_HANDLE;
         size_t stagingLen = (![it rdna4IOSLinear] && !it->_vsOwned && it->_iosStaging)
             ? (size_t)it->_iosStaging->_len : 0u;
         uint32_t stagingBpr = (uint32_t)it->_iosBpr;
         (void)rdna4_present_iosurface_ex(it->_ios, stagingBuf, stagingLen, stagingBpr,
-                                         dispMask, dfSlot, commitNs, pser);
+                                         dispMask, dfSlot, commitNs, effSer);
     }
 }
 
@@ -1485,7 +1505,13 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
                 atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
                 heldManagedSubmitMu = NO;
             }
+            if (_nDispWrites > 0u) {
+                VkCommandBuffer evCmd = (_curSegment && !_curSegment->ended && !_curSegment->hostOnly)
+                    ? _curSegment->_vk : VK_NULL_HANDLE;
+                [self rdna4PrepareDispScanoutForCmd:evCmd];
+            }
             if (![self rdna4SealCurrentEventSegment]) {
+                [self rdna4CancelDispSlots];
                 [self rdna4FailAllEventSegmentSignalsFrom:0];
                 gm_cb_signal_available(self);
                 if (err) *err = _encErr;
@@ -1586,6 +1612,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
                 }
             }
             if (_recording && !_ended && _vk != VK_NULL_HANDLE) {
+                [self rdna4PrepareDispScanoutForCmd:_vk];
                 if (RDNA4R.coreDev.vk.end_command_buffer) {
                     VkResult er = RDNA4R.coreDev.vk.end_command_buffer(_vk);
                     if (er != VK_SUCCESS) {
@@ -1669,6 +1696,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
             gm_hotpath_note_submit_serial(&RDNA4R.hotpathRouter, _pser);
         } else {
             if (_recording && !_ended && _vk != VK_NULL_HANDLE) {
+                [self rdna4PrepareDispScanoutForCmd:_vk];
                 if (RDNA4R.coreDev.vk.end_command_buffer) {
                     VkResult er = RDNA4R.coreDev.vk.end_command_buffer(_vk);
                     if (er != VK_SUCCESS) {
@@ -2421,11 +2449,15 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
         _dispSid[idx] = (uint32_t)IOSurfaceGetID(root->_ios);
         _dispMask[idx] = bits;
         _dispSlot[idx] = -1;
+        _dispScanSlot[idx] = -1;
+        _dispScanKsl[idx] = RDNA4N_SCAN_NO_SLOT;
+        _dispScanGen[idx] = 0u;
+        _dispCommitSeq[idx] = 0ull;
         _dispCommitNs[idx] = 0ull;
     }
 }
 
-- (void)rdna4NoteDispCommit {
+- (void)rdna4PrepareDispScanoutForCmd:(VkCommandBuffer)cmd {
     if (_iow.count > 0u && _eventSegments.count == 0u) {
         uint32_t pubSids[16];
         uint32_t nPub = 0u;
@@ -2438,16 +2470,31 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
         if (nPub > 0u) rdna4_ios_begin_pending_publish(_core.cb_id, pubSids, nPub);
     }
     if (_nDispWrites == 0u || !rdna4_is_ws()) return;
+    if (_dispCommitSeq[0] != 0ull) return;
     const uint64_t commitNs = rdna4_now();
     for (uint32_t i = 0u; i < _nDispWrites; ++i) {
+        const uint64_t seq = rdna4_disp_next_commit_seq();
+        _dispCommitSeq[i] = seq;
         _dispCommitNs[i] = commitNs;
-        _dispSlot[i] = rdna4_disp_commit_begin(_dispSid[i], _dispMask[i], _pser, commitNs);
+        _dispSlot[i] = rdna4_disp_commit_begin(_dispSid[i], _dispMask[i], seq, commitNs);
+        if (_dispSlot[i] != -2 && cmd != VK_NULL_HANDLE && _dispTex[i]) {
+            (void)rdna4_scanout_record_in_cb(cmd, _dispTex[i],
+                                             &_dispScanSlot[i], &_dispScanKsl[i], &_dispScanGen[i]);
+        }
     }
+}
+
+- (void)rdna4NoteDispCommit {
+    [self rdna4PrepareDispScanoutForCmd:VK_NULL_HANDLE];
 }
 
 - (void)rdna4CancelDispSlots {
     rdna4_ios_end_pending_publish(_core.cb_id);
     for (uint32_t i = 0u; i < _nDispWrites; ++i) {
+        if (_dispScanSlot[i] >= 0) {
+            rdna4_scanout_cancel_slot(_dispScanSlot[i]);
+        }
+        _dispScanSlot[i] = -1;
         if (_dispSlot[i] >= 0) {
             rdna4_disp_cancel_slot(_dispSlot[i]);
         }
