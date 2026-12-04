@@ -91,7 +91,7 @@ static inline void gm_cb_signal_available(id cb) {
     }
 }
 
-GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t, BOOL forceSync) {
+GARNET_INTERNAL BOOL rdna4_ios_writeback_for_queue(VkCommandBuffer cmd, RDNA4Texture *t, BOOL forceSync, BOOL isComputeQueue) {
     if (!t) return YES;
     RDNA4Texture *root = t;
     while (root && root->_parentTex) root = root->_parentTex;
@@ -120,7 +120,8 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t
         uint32_t bbpp = (bf && bf->bpp) ? bf->bpp : 4u;
         uint32_t browPixels = (bt->_bufBpr >= bt->_w * bbpp) ? (uint32_t)(bt->_bufBpr / bbpp) : (uint32_t)bt->_w;
         VkImageLayout srcLay = rdna4_use_layout(bt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        rdna4_tex_to(cmd, bt, srcLay);
+        if (isComputeQueue) rdna4_tex_to_compute(cmd, bt, srcLay);
+        else rdna4_tex_to(cmd, bt, srcLay);
         VkBufferImageCopy bbic = {
             .bufferOffset = (VkDeviceSize)bt->_bufOff,
             .bufferRowLength = browPixels,
@@ -142,22 +143,32 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t
             VkMemoryBarrier postMb = {
                 .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                 .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                                 VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
-                                 VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT |
-                                 VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
-                                 VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+                .dstAccessMask = isComputeQueue
+                    ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                       VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                       VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT |
+                       VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT)
+                    : (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                       VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                       VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT |
+                       VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
+                       VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT),
             };
+            const VkPipelineStageFlags postDst = isComputeQueue
+                ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                   VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_HOST_BIT)
+                : (VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                   VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
+                   VK_PIPELINE_STAGE_HOST_BIT);
             RDNA4R.coreDev.vk.cmd_pipeline_barrier(
-                cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
-                VK_PIPELINE_STAGE_HOST_BIT,
+                cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, postDst,
                 0u, 1u, &postMb, 0u, NULL, 0u, NULL);
         } else {
             gm_emit_transfer_to_host_barrier(cmd);
         }
-        rdna4_tex_to(cmd, bt, rdna4_use_layout(bt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+        VkImageLayout endLay = rdna4_use_layout(bt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (isComputeQueue) rdna4_tex_to_compute(cmd, bt, endLay);
+        else rdna4_tex_to(cmd, bt, endLay);
         bt->_gpuDirty = NO;
         t->_gpuDirty = NO;
         return YES;
@@ -171,7 +182,8 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t
     uint32_t bpp = (f && f->bpp) ? f->bpp : 4u;
     uint32_t rowPixels = it->_iosBpr ? (uint32_t)(it->_iosBpr / bpp) : (uint32_t)it->_w;
     VkImageLayout srcLay = rdna4_use_layout(it, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    rdna4_tex_to(cmd, it, srcLay);
+    if (isComputeQueue) rdna4_tex_to_compute(cmd, it, srcLay);
+    else rdna4_tex_to(cmd, it, srcLay);
     VkBufferImageCopy bic = {
         .bufferOffset = 0u,
         .bufferRowLength = rowPixels,
@@ -190,8 +202,21 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t
                                                    it->_iosStaging->_buf, 1u, &bic);
     }
     gm_emit_transfer_to_host_barrier(cmd);
-    rdna4_tex_to(cmd, it, rdna4_use_layout(it, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+    VkImageLayout endLay = rdna4_use_layout(it, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (isComputeQueue) rdna4_tex_to_compute(cmd, it, endLay);
+    else rdna4_tex_to(cmd, it, endLay);
     return YES;
+}
+
+GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t, BOOL forceSync) {
+    if (!t) return YES;
+    if (rdna4nc_drop_write(t->_hostReadOnly ? 1 : 0)) {
+        return NO;
+    }
+    if (![t rdna4IsIOS]) {
+        return rdna4_ios_writeback_for_queue(cmd, t, forceSync, NO);
+    }
+    return rdna4_ios_writeback_for_queue(cmd, t, forceSync, NO);
 }
 
 static void gm_cb_publish_iosurfaces(NSArray *iow, uint64_t pser) {
@@ -714,7 +739,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     NSArray<RDNA4Texture *> *dirty = [_eventDirty copy];
     [_eventDirty removeAllObjects];
     for (RDNA4Texture *t in dirty) {
-        if (!rdna4_ios_writeback_ex(cmd, t, YES)) {
+        if (!rdna4_ios_writeback_for_queue(cmd, t, YES, _core.uses_compute_queue ? YES : NO)) {
             [self rdna4Fail:rdna4_err(51, @"IOSurface write-back destination is read-only")];
             return;
         }
@@ -1246,7 +1271,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
         return NO;
     }
     for (RDNA4Texture *t in _iow) {
-        if (!rdna4_ios_writeback_ex(_vk, t, [t rdna4IsIOS])) {
+        if (!rdna4_ios_writeback_for_queue(_vk, t, [t rdna4IsIOS], _core.uses_compute_queue ? YES : NO)) {
             [self rdna4Fail:rdna4_err(51, @"read-only NoCopy IOSurface writeback refused")];
         }
     }
@@ -1659,9 +1684,11 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
         }
     }
 
+    /* Release _retained resources and advance completed_serial BEFORE user completedHandlers
+     * run so MPS/heap completedHandlers observe freed heap allocations and purgeable state. */
+    [self rdna4PoolDone];
     for (MTLCommandBufferHandler h in schedH) h((id<MTLCommandBuffer>)self);
     for (MTLCommandBufferHandler h in compH) h((id<MTLCommandBuffer>)self);
-    [self rdna4PoolDone];
     rdna4_vram_pressure_tick(pser, rdna4_now(), NO);
     if (_retireDoneSem) dispatch_semaphore_signal(_retireDoneSem);
 }

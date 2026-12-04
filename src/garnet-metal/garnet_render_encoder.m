@@ -1647,6 +1647,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     RDNA4Texture *t = [tex isKindOfClass:RDNA4Texture.class] ? (RDNA4Texture *)tex : nil;
     if (t) {
         [_cb rdna4Retain:t];
+        [_cb rdna4TouchLinearTexture:t];
         if (t->_usage & MTLTextureUsageShaderWrite) [_cb rdna4IOWritten:t];
         [self rdna4TransitionBoundTexture:t];
     }
@@ -1828,6 +1829,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     RDNA4Texture *t = [tex isKindOfClass:RDNA4Texture.class] ? (RDNA4Texture *)tex : nil;
     if (t) {
         [_cb rdna4Retain:t];
+        [_cb rdna4TouchLinearTexture:t];
         if (t->_usage & MTLTextureUsageShaderWrite) [_cb rdna4IOWritten:t];
         [self rdna4TransitionBoundTexture:t];
     }

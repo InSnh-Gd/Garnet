@@ -461,14 +461,15 @@ GARNET_INTERNAL void rdna4_tex_to_compute(VkCommandBuffer cmd, RDNA4Texture *tex
     const VkImageAspectFlags aspect = f ? f->barrierAspect : VK_IMAGE_ASPECT_COLOR_BIT;
     const VkImageLayout oldLay = root->_layout;
     const BOOL isInit = (oldLay == VK_IMAGE_LAYOUT_UNDEFINED || oldLay == VK_IMAGE_LAYOUT_PREINITIALIZED);
-    /* Strictly compute/transfer stages and access flags so async compute queue
-     * submissions never violate Vulkan queue-family stage legality. */
+    /* Strictly compute/transfer/host stages and access flags so async compute queue
+     * submissions never violate Vulkan queue-family stage legality while still
+     * invalidating L2 for prior HIC host writes (root->_writtenDirty). */
     VkPipelineStageFlags srcStage = isInit
         ? (oldLay == VK_IMAGE_LAYOUT_PREINITIALIZED ? VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT)
-        : (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
+        : (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT);
     VkAccessFlags srcAccess = isInit
         ? (oldLay == VK_IMAGE_LAYOUT_PREINITIALIZED ? VK_ACCESS_HOST_WRITE_BIT : 0u)
-        : (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        : (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT);
     VkPipelineStageFlags dstStage = (layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
                                      layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
         ? VK_PIPELINE_STAGE_TRANSFER_BIT
@@ -795,8 +796,9 @@ static void gm_ios_plane_geometry(IOSurfaceRef surf, NSUInteger plane,
     if (baseOut) *baseOut = multi ? IOSurfaceGetBaseAddressOfPlane(surf, plane) : IOSurfaceGetBaseAddress(surf);
 }
 
-static void gm_record_buffer_to_2d_image(VkCommandBuffer cmd, RDNA4Texture *tex,
-                                         VkBuffer srcBuf, VkDeviceSize srcOff, NSUInteger bpr) {
+static void gm_record_buffer_to_2d_image_ex(VkCommandBuffer cmd, RDNA4Texture *tex,
+                                            VkBuffer srcBuf, VkDeviceSize srcOff, NSUInteger bpr,
+                                            BOOL isComputeQueue) {
     if (!cmd || !tex || tex->_img == VK_NULL_HANDLE || srcBuf == VK_NULL_HANDLE || !RDNA4R.ok) return;
     const RDNA4Fmt *f = rdna4_fmt(tex->_pf);
     if (!f || !RDNA4R.coreDev.vk.cmd_copy_buffer_to_image) return;
@@ -805,19 +807,23 @@ static void gm_record_buffer_to_2d_image(VkCommandBuffer cmd, RDNA4Texture *tex,
     if (RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
         VkMemoryBarrier preMb = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                             VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
+            .srcAccessMask = isComputeQueue
+                ? (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT)
+                : (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                   VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT),
             .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
         };
+        const VkPipelineStageFlags preSrc = isComputeQueue
+            ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT)
+            : (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT |
+               VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT);
         RDNA4R.coreDev.vk.cmd_pipeline_barrier(
-            cmd,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT |
-            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            cmd, preSrc, VK_PIPELINE_STAGE_TRANSFER_BIT,
             0u, 1u, &preMb, 0u, NULL, 0u, NULL);
     }
     VkImageLayout dstLay = rdna4_use_layout(tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    rdna4_tex_to(cmd, tex, dstLay);
+    if (isComputeQueue) rdna4_tex_to_compute(cmd, tex, dstLay);
+    else rdna4_tex_to(cmd, tex, dstLay);
     VkBufferImageCopy bic = {
         .bufferOffset = srcOff,
         .bufferRowLength = rowPixels,
@@ -834,15 +840,6 @@ static void gm_record_buffer_to_2d_image(VkCommandBuffer cmd, RDNA4Texture *tex,
     RDNA4R.coreDev.vk.cmd_copy_buffer_to_image(cmd, srcBuf, tex->_img, dstLay, 1u, &bic);
     RDNA4Texture *root = gm_tex_root(tex);
     if (root) root->_writtenDirty = YES;
-}
-
-static BOOL gm_upload_buffer_to_2d_image(RDNA4Texture *tex, VkBuffer srcBuf,
-                                         VkDeviceSize srcOff, NSUInteger bpr) {
-    if (!tex || tex->_img == VK_NULL_HANDLE || srcBuf == VK_NULL_HANDLE || !RDNA4R.ok) return NO;
-    return rdna4_oneshot(NULL, ^(VkCommandBuffer cmd) {
-        gm_record_buffer_to_2d_image(cmd, tex, srcBuf, srcOff, bpr);
-        rdna4_tex_to(cmd, tex, rdna4_use_layout(tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
-    }, NULL);
 }
 
 GARNET_INTERNAL BOOL rdna4_tex_needs_host_upload(RDNA4Texture *tex) {
@@ -863,7 +860,7 @@ GARNET_INTERNAL BOOL rdna4_tex_needs_host_upload(RDNA4Texture *tex) {
     return NO;
 }
 
-GARNET_INTERNAL void rdna4_tex_sync_host_upload(VkCommandBuffer cmd, RDNA4Texture *tex) {
+GARNET_INTERNAL void rdna4_tex_sync_host_upload_for_queue(VkCommandBuffer cmd, RDNA4Texture *tex, BOOL isComputeQueue) {
     if (!cmd || !tex || !RDNA4R.ok) return;
     tex = gm_tex_root(tex);
     if (!tex || tex->_img == VK_NULL_HANDLE || tex->_gpuDirty) return;
@@ -884,7 +881,7 @@ GARNET_INTERNAL void rdna4_tex_sync_host_upload(VkCommandBuffer cmd, RDNA4Textur
                 }
                 IOSurfaceUnlock(tex->_ios, kIOSurfaceLockReadOnly, NULL);
                 if (src && planeBytes > 0u && planeBytes <= tex->_iosStaging->_len) {
-                    gm_record_buffer_to_2d_image(cmd, tex, tex->_iosStaging->_buf, 0u, useBpr);
+                    gm_record_buffer_to_2d_image_ex(cmd, tex, tex->_iosStaging->_buf, 0u, useBpr, isComputeQueue);
                     tex->_iosLastSeed = curSeed;
                     tex->_iosInitialDirty = NO;
                 }
@@ -899,10 +896,14 @@ GARNET_INTERNAL void rdna4_tex_sync_host_upload(VkCommandBuffer cmd, RDNA4Textur
             tex->_bufSyncedGen == curGen) {
             return;
         }
-        gm_record_buffer_to_2d_image(cmd, tex, [tex->_parentBuf vkBuffer], (VkDeviceSize)tex->_bufOff, tex->_bufBpr);
+        gm_record_buffer_to_2d_image_ex(cmd, tex, [tex->_parentBuf vkBuffer], (VkDeviceSize)tex->_bufOff, tex->_bufBpr, isComputeQueue);
         tex->_bufCopyInitialDirty = NO;
         tex->_bufSyncedGen = curGen;
     }
+}
+
+GARNET_INTERNAL void rdna4_tex_sync_host_upload(VkCommandBuffer cmd, RDNA4Texture *tex) {
+    rdna4_tex_sync_host_upload_for_queue(cmd, tex, NO);
 }
 
 @implementation RDNA4Texture
@@ -1524,9 +1525,9 @@ static BOOL gm_buf_tex_linear_imported_enabled(void) {
                     vk->get_image_subresource_layout(RDNA4R.dev, li, &sr, &sl);
                     rdna4_requirements2(VK_NULL_HANDLE, li, &mr, NULL, NULL, YES);
 
-                    /* If default linear pitch differs from caller's bytesPerRow, try explicit
-                     * DRM_FORMAT_MOD_LINEAR (modifier = 0) with exact rowPitch = bpr. */
-                    if (bpr != 0u && sl.rowPitch != (VkDeviceSize)bpr && RDNA4R.drmModExt &&
+                    /* If default linear pitch differs from caller's 256B-aligned bytesPerRow,
+                     * try explicit DRM_FORMAT_MOD_LINEAR (modifier = 0) with exact rowPitch = bpr. */
+                    if (bpr != 0u && (bpr & 255u) == 0u && sl.rowPitch != (VkDeviceSize)bpr && RDNA4R.drmModExt &&
                         vk->get_pd_image_format_properties2) {
                         VkPhysicalDeviceImageDrmFormatModifierInfoEXT modQuery = {
                             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,

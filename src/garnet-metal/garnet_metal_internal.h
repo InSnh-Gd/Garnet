@@ -656,6 +656,7 @@ GARNET_INTERNAL_EXTERN VkDeviceAddress rdna4_vkGetBufferAddress(VkDevice dev,
                                                                 const VkBufferDeviceAddressInfo *info);
 GARNET_INTERNAL_EXTERN BOOL rdna4_oneshot(NSError **err, void (^block)(VkCommandBuffer cmd), BOOL *unresolved);
 GARNET_INTERNAL_EXTERN void rdna4_full_barrier(VkCommandBuffer cmd);
+GARNET_INTERNAL_EXTERN void rdna4_full_barrier_for_queue(VkCommandBuffer cmd, BOOL isComputeQueue);
 GARNET_INTERNAL_EXTERN void rdna4_host_visibility_barrier(VkCommandBuffer cmd);
 GARNET_INTERNAL_EXTERN void rdna4_qlock(void);
 GARNET_INTERNAL_EXTERN void rdna4_qunlock(void);
@@ -836,6 +837,7 @@ GARNET_INTERNAL_EXTERN void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex,
 GARNET_INTERNAL_EXTERN void rdna4_tex_to_compute(VkCommandBuffer cmd, RDNA4Texture *tex, VkImageLayout layout);
 GARNET_INTERNAL_EXTERN void rdna4_tex_mark_written(RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN BOOL rdna4_tex_needs_host_upload(RDNA4Texture *tex);
+GARNET_INTERNAL_EXTERN void rdna4_tex_sync_host_upload_for_queue(VkCommandBuffer cmd, RDNA4Texture *tex, BOOL isComputeQueue);
 GARNET_INTERNAL_EXTERN void rdna4_tex_sync_host_upload(VkCommandBuffer cmd, RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN MTLAccelerationStructureSizes rdna4_rt_device_sizes(id dev, MTLAccelerationStructureDescriptor *descriptor);
 GARNET_INTERNAL_EXTERN VkImageLayout rdna4_use_layout(RDNA4Texture *tex, VkImageLayout wanted);

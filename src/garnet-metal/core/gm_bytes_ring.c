@@ -45,11 +45,15 @@ static gm_bytes_chunk_t *gm_bytes_chunk_create(gm_bytes_pool_t *pool, uint64_t r
         usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     }
 
+    const uint32_t qfis[2] = { vkd->gfx_qfi, vkd->compute_qfi };
+    const bool concurrent_q = (vkd->async_compute_on && vkd->gfx_qfi != vkd->compute_qfi);
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = (VkDeviceSize)chunk_size,
         .usage = usage,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .sharingMode = concurrent_q ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = concurrent_q ? 2u : 0u,
+        .pQueueFamilyIndices = concurrent_q ? qfis : NULL,
     };
     VkBuffer vkb = VK_NULL_HANDLE;
     if (vk->create_buffer(vkd->dev, &bci, NULL, &vkb) != VK_SUCCESS || vkb == VK_NULL_HANDLE)

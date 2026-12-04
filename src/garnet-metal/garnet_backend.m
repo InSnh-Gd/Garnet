@@ -862,6 +862,26 @@ GARNET_INTERNAL void rdna4_full_barrier(VkCommandBuffer cmd) {
                                            1u, &mb, 0u, NULL, 0u, NULL);
 }
 
+GARNET_INTERNAL void rdna4_full_barrier_for_queue(VkCommandBuffer cmd, BOOL isComputeQueue) {
+    if (!isComputeQueue) {
+        rdna4_full_barrier(cmd);
+        return;
+    }
+    if (cmd == VK_NULL_HANDLE || !RDNA4R.coreDev.vk.cmd_pipeline_barrier) return;
+    VkMemoryBarrier mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                         VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                         VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
+                         VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT,
+    };
+    const VkPipelineStageFlags st =
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_HOST_BIT;
+    RDNA4R.coreDev.vk.cmd_pipeline_barrier(cmd, st, st, 0u, 1u, &mb, 0u, NULL, 0u, NULL);
+}
+
 GARNET_INTERNAL void rdna4_host_visibility_barrier(VkCommandBuffer cmd) {
     if (cmd == VK_NULL_HANDLE || !RDNA4R.coreDev.vk.cmd_pipeline_barrier) return;
     VkMemoryBarrier mb = {

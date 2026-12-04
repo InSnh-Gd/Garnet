@@ -357,7 +357,8 @@ int main() {
         }
     }
 
-    // IH v7.0 BAR2 doorbell RPTR programming + batched ih_drain() + MMIO fallback.
+    // IH v7.0 keeps IH_DOORBELL_RPTR disabled (NBIO ih_doorbell_range is not routed) and
+    // commits batched ih_drain() RPTR via BAR5 IH_RB_RPTR MMIO so RPTR_REARM stays reliable.
     {
         DeviceContext ihDev{};
         ihDev.ip.setBase(IPBlock::OSSSYS, 0, 0x200u);
@@ -384,13 +385,14 @@ int main() {
         ih.ring_size_dwords = static_cast<uint32_t>(ihRing.size());
         ih.ptr_mask = ih.ring_size_bytes - 1u;
 
-        check(ih_enable_ring(ihDev, ih) == kIOReturnSuccess, "ih_enable_ring succeeds with BAR2 doorbell");
         const uint32_t dbReg = 0x200u + IHRegs::IH_DOORBELL_RPTR;
         const uint32_t rptrReg = 0x200u + IHRegs::IH_RB_RPTR;
-        check(ihRegs[dbReg] == ((0x178u << 1) | (1u << 28)),
-              "IH_DOORBELL_RPTR programs soc24 DWORD index (0x2F0) with ENABLE bit");
+        ihRegs[dbReg] = 0x12345678u;
+        check(ih_enable_ring(ihDev, ih) == kIOReturnSuccess, "ih_enable_ring succeeds with BAR2 mapped");
+        check(ihRegs[dbReg] == 0u,
+              "IH_DOORBELL_RPTR stays disabled so RPTR_REARM uses MMIO IH_RB_RPTR");
 
-        // Stage 3 IV entries and verify batched ih_drain writes RPTR once via BAR2 doorbell.
+        // Stage 3 IV entries and verify batched ih_drain commits RPTR once via BAR5 MMIO.
         for (uint32_t i = 0u; i < 3u; ++i) {
             ihRing[i * 8u] = 0x0Au | ((181u + i) << 8);
         }
@@ -409,20 +411,20 @@ int main() {
             &dctx);
         const uint32_t dbVal = *reinterpret_cast<const uint32_t *>(ihBar2.data() + ((0x178u << 1) * 4u));
         check(drained == 3u && seenCount == 3u && srcSum == (181u + 182u + 183u) &&
-                  ih.rptr == 3u * kIHEntryBytes && dbVal == 3u * kIHEntryBytes &&
-                  ihShadow[1] == 3u * kIHEntryBytes && ihRegs[rptrReg] == 0xDEADBEEFu,
-              "batched ih_drain dispatches all 3 IVs and publishes RPTR via BAR2 doorbell without BAR5 MMIO");
+                  ih.rptr == 3u * kIHEntryBytes && ihRegs[rptrReg] == 3u * kIHEntryBytes &&
+                  dbVal == 0u,
+              "batched ih_drain dispatches all 3 IVs and commits RPTR via BAR5 MMIO without unrouted BAR2 doorbell");
 
-        // Unmapped BAR2 falls back cleanly to IH_RB_RPTR MMIO with IH_DOORBELL_RPTR=0.
+        // Unmapped BAR2 behaves identically.
         ihDev.bar2 = nullptr;
         ihDev.bar2Size = 0u;
         check(ih_enable_ring(ihDev, ih) == kIOReturnSuccess && ihRegs[dbReg] == 0u,
-              "ih_enable_ring disables IH_DOORBELL_RPTR when BAR2 is unmapped");
+              "ih_enable_ring keeps IH_DOORBELL_RPTR disabled when BAR2 is unmapped");
         ihRing[0] = 0x0Au | (181u << 8);
         ihShadow[0] = kIHEntryBytes;
         const uint32_t drainedMmio = ih_drain(ihDev, ih, nullptr, nullptr);
         check(drainedMmio == 1u && ihRegs[rptrReg] == kIHEntryBytes,
-              "ih_drain falls back to BAR5 IH_RB_RPTR when BAR2 is unmapped");
+              "ih_drain commits BAR5 IH_RB_RPTR when BAR2 is unmapped");
     }
 
     std::printf("sdma_doorbell_test: %d/%d checks passed\n", checks - failures, checks);

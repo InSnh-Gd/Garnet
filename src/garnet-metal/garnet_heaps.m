@@ -221,7 +221,10 @@ GARNET_INTERNAL void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t allocI
     RDNA4LOG_ERR("UNRECOGNIZED selector %s on RDNA4Heap", sel_getName(sel));
     [super doesNotRecognizeSelector:sel];
 }
-- (NSUInteger)currentAllocatedSize { return _backing.size ? (NSUInteger)_backing.size : _size; }
+- (NSUInteger)currentAllocatedSize {
+    if (_purgeState == GM_PURGEABLE_EMPTY && _backing.mem == VK_NULL_HANDLE) return 0u;
+    return _backing.size ? (NSUInteger)_backing.size : _size;
+}
 - (NSUInteger)allocatedSize { return [self currentAllocatedSize]; }
 - (NSUInteger)usedSize {
     pthread_mutex_lock(&_allocMu);
@@ -371,6 +374,8 @@ GARNET_INTERNAL void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t allocI
 
 - (void)rdna4Free:(uint64_t)allocId {
     if (!allocId) return;
+    RDNA4Mem toFree;
+    memset(&toFree, 0, sizeof(toFree));
     pthread_mutex_lock(&_allocMu);
     if (_type == MTLHeapTypePlacement) {
         for (size_t i = 0u; i < _placeCount; ++i) {
@@ -386,8 +391,17 @@ GARNET_INTERNAL void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t allocI
         }
     } else {
         gm_heap_alloc_free(&_alloc, allocId);
+        if (_type == MTLHeapTypeAutomatic && _purgeState == GM_PURGEABLE_EMPTY &&
+            _alloc.count == 0u && _backing.mem != VK_NULL_HANDLE) {
+            toFree = _backing;
+            memset(&_backing, 0, sizeof(_backing));
+            if (_hb) _hb->_mem.mem = VK_NULL_HANDLE;
+        }
     }
     pthread_mutex_unlock(&_allocMu);
+    if (toFree.mem != VK_NULL_HANDLE) {
+        rdna4_mem_free(&toFree);
+    }
 }
 
 - (void)rdna4AbandonBacking:(uint64_t)lease {

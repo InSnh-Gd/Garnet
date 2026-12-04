@@ -723,7 +723,7 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
     }
     return alignment;
 }
-- (NSUInteger)iosurfaceTextureAlignmentBytes { return 32u; }
+- (NSUInteger)iosurfaceTextureAlignmentBytes { return 256u; }
 - (NSUInteger)maxArgumentBufferSamplerCount {
     uint32_t limit = 0u;
     if (!rdna4_is_ws() &&
