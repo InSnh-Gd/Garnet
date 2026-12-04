@@ -226,19 +226,16 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t
     return rdna4_ios_writeback_for_queue(cmd, t, forceSync, NO);
 }
 
-static void gm_cb_publish_iosurfaces(NSArray *iow, uint64_t pser) {
+static void gm_cb_publish_iosurfaces(RDNA4CommandBuffer *cb, NSArray *iow, uint64_t pser) {
     const BOOL isWs = rdna4_is_ws();
+    /* Pass 1: Always publish Path-3 staging snapshots -> IOSurface DRAM first, then wake
+     * any re-wrapping CB waiting on DRAM coherence BEFORE Present Hold runs in Pass 2. */
     for (RDNA4Texture *t in iow) {
         if (!t) continue;
         RDNA4Texture *it = t;
         while (it && it->_parentTex) it = it->_parentTex;
         if (!it || !it->_ios) continue;
-        BOOL presentedByScanout = NO;
-        if (isWs && [it rdna4IsDisp]) {
-            VkImage srcImg = (![it rdna4IOSLinear] && it->_img != VK_NULL_HANDLE) ? it->_img : VK_NULL_HANDLE;
-            presentedByScanout = rdna4_present_iosurface_img(it->_ios, srcImg, it->_layout, pser);
-        }
-        if (!presentedByScanout && ![it rdna4IOSLinear] && it->_iosStaging && it->_iosStaging->_ptr) {
+        if (![it rdna4IOSLinear] && !it->_vsOwned && it->_iosStaging && it->_iosStaging->_ptr) {
             if (IOSurfaceLock(it->_ios, 0, NULL) == kIOReturnSuccess) {
                 size_t np = IOSurfaceGetPlaneCount(it->_ios);
                 BOOL multi = (np > 0u && it->_iosPlane < np);
@@ -257,6 +254,38 @@ static void gm_cb_publish_iosurfaces(NSArray *iow, uint64_t pser) {
                 it->_gpuDirty = NO;
             }
         }
+    }
+    if (cb) rdna4_ios_end_pending_publish(cb->_core.cb_id);
+
+    /* Pass 2: Present final/composite display surfaces after Present Hold & supersede check. */
+    if (!isWs) return;
+    for (RDNA4Texture *t in iow) {
+        if (!t) continue;
+        RDNA4Texture *it = t;
+        while (it && it->_parentTex) it = it->_parentTex;
+        if (!it || !it->_ios || ![it rdna4IsDisp]) continue;
+        uint32_t dispMask = 0u;
+        int dfSlot = -1;
+        uint64_t commitNs = 0ull;
+        if (cb) {
+            for (uint32_t di = 0u; di < cb->_nDispWrites; ++di) {
+                if (cb->_dispTex[di] == it) {
+                    dispMask = cb->_dispMask[di];
+                    dfSlot = cb->_dispSlot[di];
+                    commitNs = cb->_dispCommitNs[di];
+                    cb->_dispSlot[di] = -1;
+                    break;
+                }
+            }
+        }
+        if (dfSlot == -2) continue;
+        VkBuffer stagingBuf = (![it rdna4IOSLinear] && !it->_vsOwned && it->_iosStaging)
+            ? [it->_iosStaging vkBuffer] : VK_NULL_HANDLE;
+        size_t stagingLen = (![it rdna4IOSLinear] && !it->_vsOwned && it->_iosStaging)
+            ? (size_t)it->_iosStaging->_len : 0u;
+        uint32_t stagingBpr = (uint32_t)it->_iosBpr;
+        (void)rdna4_present_iosurface_ex(it->_ios, stagingBuf, stagingLen, stagingBpr,
+                                         dispMask, dfSlot, commitNs, pser);
     }
 }
 
@@ -1175,7 +1204,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
         }
         if (seg->signals.count && !_iowPublished && _iow.count) {
             _pser = _pser ? _pser : gm_memory_pool_next_serial(&RDNA4P.core);
-            gm_cb_publish_iosurfaces(_iow, _pser);
+            gm_cb_publish_iosurfaces(self, _iow, _pser);
             _iowPublished = YES;
         }
         for (NSArray *sig in seg->signals) {
@@ -1316,13 +1345,10 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
         if (err) *err = _encErr;
         return NO;
     }
-    const BOOL skipDispWriteback = (rdna4_is_ws() && rdna4_scanout_is_active()) ? YES : NO;
     for (RDNA4Texture *t in _iow) {
-        if (skipDispWriteback) {
-            RDNA4Texture *root = t;
-            while (root && root->_parentTex) root = root->_parentTex;
-            if (root && [root rdna4IsDisp] && ![root rdna4IOSLinear]) continue;
-        }
+        RDNA4Texture *root = t;
+        while (root && root->_parentTex) root = root->_parentTex;
+        if (root && root->_vsOwned) continue;
         if (!rdna4_ios_writeback_for_queue(_vk, t, [t rdna4IsIOS], _core.uses_compute_queue ? YES : NO)) {
             [self rdna4Fail:rdna4_err(51, @"read-only NoCopy IOSurface writeback refused")];
         }
@@ -1639,6 +1665,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
                 _pm4WsHwIp = RDNA4N_HW_IP_GFX;
             }
             _pser = gm_memory_pool_next_serial(&RDNA4P.core);
+            [self rdna4NoteDispCommit];
             gm_hotpath_note_submit_serial(&RDNA4R.hotpathRouter, _pser);
         } else {
             if (_recording && !_ended && _vk != VK_NULL_HANDLE) {
@@ -1714,6 +1741,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
             for (RDNA4Texture *t in _linearInitTextures) [t rdna4LinearDidSubmit];
             [_q rdna4NoteQueueSubmittedCompute:_core.uses_compute_queue ? YES : NO];
             _pser = _core.submit_serial;
+            [self rdna4NoteDispCommit];
             for (id intent in _argumentIntents) rdna4_argument_sampler_submit(intent, _pser);
             gm_hotpath_note_submit_serial(&RDNA4R.hotpathRouter, _pser);
 
@@ -1817,7 +1845,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     if (_gpuStart <= 0.0) _gpuStart = (nowSec > 1e-6) ? (nowSec - 1e-6) : 1e-6;
     _gpuEnd = (nowSec > _gpuStart) ? nowSec : (_gpuStart + 1e-6);
     if (_iow.count && !_iowPublished) {
-        gm_cb_publish_iosurfaces(_iow, _pser);
+        gm_cb_publish_iosurfaces(self, _iow, _pser);
         _iowPublished = YES;
     }
 
@@ -2013,6 +2041,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     [_eventDirty removeAllObjects];
     [_argumentIntents removeAllObjects];
     [_argumentSummaryAttempts removeAllObjects];
+    [self rdna4CancelDispSlots];
     _privateArenaBuf = nil;
     if (_heapRetained.count > 0u) {
         for (id obj in _heapRetained) {
@@ -2374,7 +2403,58 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     if ([tex rdna4IsIOS]) [self rdna4HoldIOSurfaceUseCount:tex];
     return [tex rdna4LinearNeedsInit];
 }
-- (void)rdna4DispNote:(RDNA4Texture *)tex bits:(uint32_t)bits pso:(id)pso { (void)tex; (void)bits; (void)pso; }
+- (void)rdna4DispNote:(RDNA4Texture *)tex bits:(uint32_t)bits pso:(id)pso {
+    (void)pso;
+    if (!tex || !bits) return;
+    RDNA4Texture *root = tex;
+    while (root && root->_parentTex) root = root->_parentTex;
+    if (!root || ![root rdna4IsDisp] || !root->_ios) return;
+    for (uint32_t i = 0u; i < _nDispWrites; ++i) {
+        if (_dispTex[i] == root) {
+            _dispMask[i] |= bits;
+            return;
+        }
+    }
+    if (_nDispWrites < 8u) {
+        uint32_t idx = _nDispWrites++;
+        _dispTex[idx] = root;
+        _dispSid[idx] = (uint32_t)IOSurfaceGetID(root->_ios);
+        _dispMask[idx] = bits;
+        _dispSlot[idx] = -1;
+        _dispCommitNs[idx] = 0ull;
+    }
+}
+
+- (void)rdna4NoteDispCommit {
+    if (_iow.count > 0u && _eventSegments.count == 0u) {
+        uint32_t pubSids[16];
+        uint32_t nPub = 0u;
+        for (RDNA4Texture *t in _iow) {
+            RDNA4Texture *root = t;
+            while (root && root->_parentTex) root = root->_parentTex;
+            if (!root || !root->_ios || [root rdna4IOSLinear] || root->_vsOwned) continue;
+            if (root->_iosId && nPub < 16u) pubSids[nPub++] = root->_iosId;
+        }
+        if (nPub > 0u) rdna4_ios_begin_pending_publish(_core.cb_id, pubSids, nPub);
+    }
+    if (_nDispWrites == 0u || !rdna4_is_ws()) return;
+    const uint64_t commitNs = rdna4_now();
+    for (uint32_t i = 0u; i < _nDispWrites; ++i) {
+        _dispCommitNs[i] = commitNs;
+        _dispSlot[i] = rdna4_disp_commit_begin(_dispSid[i], _dispMask[i], _pser, commitNs);
+    }
+}
+
+- (void)rdna4CancelDispSlots {
+    rdna4_ios_end_pending_publish(_core.cb_id);
+    for (uint32_t i = 0u; i < _nDispWrites; ++i) {
+        if (_dispSlot[i] >= 0) {
+            rdna4_disp_cancel_slot(_dispSlot[i]);
+        }
+        _dispSlot[i] = -1;
+    }
+    _nDispWrites = 0u;
+}
 
 /* Ordered commit-time host action (used by sparse vkQueueBindSparse and ICB updates):
  * seals preceding GPU commands, queues a hostOnly segment, and runs strictly in encoder
@@ -2539,7 +2619,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
 
 - (void)rdna4RetireMetal4Recording {
     const BOOL ok = (_encErr == nil && _core.status != GM_CB_STATUS_ERROR);
-    if (_iow.count && ok) gm_cb_publish_iosurfaces(_iow, 0ull);
+    if (_iow.count && ok) gm_cb_publish_iosurfaces(self, _iow, 0ull);
     NSArray *internalCompH = _internalCompletedHandlers.count ? [_internalCompletedHandlers copy] : nil;
     [_internalCompletedHandlers removeAllObjects];
     if (ok) {

@@ -927,8 +927,16 @@ static inline void rdna4_lk_scope_cleanup(int *unused) {
 }
 #define RDNA4_LK_SCOPE __attribute__((cleanup(rdna4_lk_scope_cleanup))) int _rdna4_lk_guard = 0
 GARNET_INTERNAL_EXTERN NSData *rdna4_function_reflection_data(id<MTLFunction> fn);
-GARNET_INTERNAL_EXTERN BOOL rdna4_present_iosurface_img(IOSurfaceRef surf, VkImage optImg,
-                                                        VkImageLayout optLayout, uint64_t presentSerial);
+GARNET_INTERNAL_EXTERN int rdna4_disp_commit_begin(uint32_t sid, uint32_t dispMask,
+                                                   uint64_t presentSerial, uint64_t commitNs);
+GARNET_INTERNAL_EXTERN void rdna4_disp_cancel_slot(int dfSlot);
+GARNET_INTERNAL_EXTERN void rdna4_ios_begin_pending_publish(uint64_t token, const uint32_t *sids, uint32_t count);
+GARNET_INTERNAL_EXTERN void rdna4_ios_end_pending_publish(uint64_t token);
+GARNET_INTERNAL_EXTERN void rdna4_ios_wait_pending_publish(uint32_t sid);
+GARNET_INTERNAL_EXTERN BOOL rdna4_present_iosurface_ex(IOSurfaceRef surf, VkBuffer stagingBuf,
+                                                       size_t stagingLen, uint32_t stagingBpr,
+                                                       uint32_t dispMask, int dfSlot,
+                                                       uint64_t commitNs, uint64_t presentSerial);
 GARNET_INTERNAL_EXTERN void rdna4_present_iosurface(IOSurfaceRef surf, uint64_t presentSerial);
 GARNET_INTERNAL_EXTERN BOOL rdna4_scanout_is_active(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4_classify_disp_surface(IOSurfaceRef surf, NSUInteger usage,

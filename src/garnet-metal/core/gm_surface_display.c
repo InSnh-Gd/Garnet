@@ -1261,6 +1261,14 @@ void gm_dispflip_supersede_older(gm_dispflip_t *df, uint32_t sid, uint64_t newer
     gm_mutex_unlock(&df->surface_mu);
 }
 
+bool gm_dispflip_is_superseded(gm_dispflip_t *df, int slot) {
+    if (!df || slot < 0 || (uint32_t)slot >= df->num_slots) return false;
+    gm_mutex_lock(&df->surface_mu);
+    const bool sup = df->inflight[slot] && df->superseded[slot];
+    gm_mutex_unlock(&df->surface_mu);
+    return sup;
+}
+
 void gm_dispflip_note_frame(gm_dispflip_t *df, bool is_comp_commit, uint64_t now_ns) {
     if (!df) return;
     gm_mutex_lock(&df->surface_mu);

@@ -320,6 +320,7 @@ int  gm_dispflip_acquire_slot(gm_dispflip_t *df, uint32_t sid, uint64_t commit_o
 bool gm_dispflip_retry_slot(gm_dispflip_t *df, int slot);
 void gm_dispflip_complete_slot(gm_dispflip_t *df, int slot);
 void gm_dispflip_supersede_older(gm_dispflip_t *df, uint32_t sid, uint64_t newer_commit);
+bool gm_dispflip_is_superseded(gm_dispflip_t *df, int slot);
 void gm_dispflip_note_frame(gm_dispflip_t *df, bool is_comp_commit, uint64_t now_ns);
 
 /* Blocks on hold_cond under surface_mu (never nanosleep); returns 1 if woken by COMP/supersede, 0 on timeout. */

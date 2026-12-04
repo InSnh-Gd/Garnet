@@ -293,6 +293,7 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
     _specDesc = [d copy];
     _ownerToken = rdna4_vft_next_owner_token();
     _hasFrag = (d.fragmentFunction != nil);
+    _dispDrawBits = rdna4df_draw_bits(d.fragmentFunction.name.UTF8String);
     _dpf = d.depthAttachmentPixelFormat;
     _spf = d.stencilAttachmentPixelFormat;
     _dsAsp = 0u;

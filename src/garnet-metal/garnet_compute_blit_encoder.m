@@ -783,6 +783,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         const BOOL isStorage = (t->_usage & MTLTextureUsageShaderWrite) != 0;
         if (isStorage) {
             [_cb rdna4IOWritten:t];
+            if ([t rdna4IsDisp]) [_cb rdna4DispNote:t bits:RDNA4DF_W_COMPUTE pso:nil];
             if (root && root->_parentBuf && ![root rdna4IsTexel] && !root->_hostReadOnly) {
                 if (gm_tex_is_buf_linear(root)) {
                     [root->_parentBuf rdna4NotePreEncodeWrite:YES optimalTex:NO];
@@ -2015,6 +2016,7 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         if (!gm_enc_fallback_to_gfx_if_compute(_cb, &_vkCmd)) return;
     }
     [_cb rdna4IOWritten:dt];
+    if ([dt rdna4IsDisp]) [_cb rdna4DispNote:dt bits:RDNA4DF_W_BLIT pso:nil];
     {
         RDNA4Texture *droot = dt;
         while (droot && droot->_parentTex) droot = droot->_parentTex;
@@ -2148,6 +2150,7 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         if (!gm_enc_fallback_to_gfx_if_compute(_cb, &_vkCmd)) return;
     }
     [_cb rdna4IOWritten:dt];
+    if ([dt rdna4IsDisp]) [_cb rdna4DispNote:dt bits:RDNA4DF_W_BLIT pso:nil];
     {
         RDNA4Texture *sroot = st;
         while (sroot && sroot->_parentTex) sroot = sroot->_parentTex;
@@ -2256,6 +2259,7 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     [_cb rdna4Retain:t];
     [_cb rdna4TouchLinearTexture:t];
     [_cb rdna4IOWritten:t];
+    if ([t rdna4IsDisp]) [_cb rdna4DispNote:t bits:RDNA4DF_W_BLIT pso:nil];
     rdna4_tex_sync_host_upload(_vkCmd, t);
     const RDNA4Fmt *f = rdna4_fmt(t->_pf);
     VkImageAspectFlags asp = f ? f->barrierAspect : VK_IMAGE_ASPECT_COLOR_BIT;

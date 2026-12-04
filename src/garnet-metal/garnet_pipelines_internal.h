@@ -171,6 +171,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     rdna4rtr_reflection_t _rtV;
     rdna4rtr_reflection_t _rtF;
     uint64_t _iftOwnerToken;
+    uint32_t _dispDrawBits;
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d
                     noFallback:(BOOL)nofb error:(NSError **)err;

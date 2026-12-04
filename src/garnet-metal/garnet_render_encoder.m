@@ -244,6 +244,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     VkResolveModeFlagBits _stencilResolveMode;
     VkImageView _attViews[18];
     BOOL _sampleLocEmitted;
+    BOOL _passHasDispAtt;
 }
 
 + (void)load {
@@ -315,6 +316,12 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         colorCount = (uint32_t)(i + 1u);
         [cb rdna4Retain:t];
         [cb rdna4IOWritten:t];
+        if ([t rdna4IsDisp]) {
+            _passHasDispAtt = YES;
+            [cb rdna4DispNote:t
+                         bits:(RDNA4DF_W_PASS | (ca.loadAction == MTLLoadActionClear ? RDNA4DF_W_CLEAR : 0u))
+                          pso:nil];
+        }
         [_passAtts addObject:t];
         if (!_rtW) _rtW = (uint32_t)((t->_w >> ca.level) ?: 1);
         if (!_rtH) _rtH = (uint32_t)((t->_h >> ca.level) ?: 1);
@@ -386,6 +393,10 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             if (rt->_hostReadOnly) _hostWriteDropped = YES;
             [cb rdna4Retain:rt];
             [cb rdna4IOWritten:rt];
+            if ([rt rdna4IsDisp]) {
+                _passHasDispAtt = YES;
+                [cb rdna4DispNote:rt bits:RDNA4DF_W_PASS pso:nil];
+            }
             [_passAtts addObject:rt];
             const RDNA4Fmt *rf = rdna4_fmt(rt->_pf);
             VkImageView resView = [rt rdna4AttachmentViewLevel:ca.resolveLevel slice:ca.resolveSlice layerCount:_rtLayers];
@@ -2324,6 +2335,14 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
         if (gm_occ_on_draw(&_occ, &beginIdx) && beginIdx != UINT32_MAX && RDNA4R.coreDev.vk.cmd_begin_query) {
             VkQueryControlFlags qf = (_occ.mode == GM_VIS_MODE_COUNTING) ? VK_QUERY_CONTROL_PRECISE_BIT : 0u;
             RDNA4R.coreDev.vk.cmd_begin_query(cmd, _occPool, beginIdx, qf);
+        }
+    }
+    if (_passHasDispAtt && _cb) {
+        const uint32_t dbits = _pso
+            ? (_pso->_dispDrawBits | ([_pso rdna4IsRenderFallback] ? RDNA4DF_W_SHADER_FALLBACK : 0u))
+            : (RDNA4DF_W_DRAW_OTHER | RDNA4DF_W_DRAW_COMP);
+        for (RDNA4Texture *att in _passAtts) {
+            if ([att rdna4IsDisp]) [_cb rdna4DispNote:att bits:dbits pso:_pso];
         }
     }
     return YES;

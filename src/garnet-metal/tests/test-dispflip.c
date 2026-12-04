@@ -124,7 +124,24 @@ int main(void) {
 
     /* Superseding older commits for sid 10 marks s0/s1 superseded, leaves sid 11 intact. */
     gm_dispflip_supersede_older(&df, 10u, 5u);
-    assert(df.superseded[s0] && df.superseded[s1] && !df.superseded[s2]);
+    assert(gm_dispflip_is_superseded(&df, s0));
+    assert(gm_dispflip_is_superseded(&df, s1));
+    assert(!gm_dispflip_is_superseded(&df, s2));
+
+    /* Write-class filtering & hold wait window checks. */
+    assert(rdna4df_draw_bits("GPUPass") == RDNA4DF_W_DRAW_FINAL);
+    assert(rdna4df_draw_bits("ColorFillYCbCr") == (RDNA4DF_W_DRAW_OTHER | RDNA4DF_W_DRAW_FILL));
+    assert(rdna4df_draw_bits("UberCompositeFragment") == (RDNA4DF_W_DRAW_OTHER | RDNA4DF_W_DRAW_COMP));
+    assert(rdna4df_should_present(RDNA4DF_W_PASS | RDNA4DF_W_DRAW_FINAL, 0, 0) == 1);
+    assert(rdna4df_should_present(RDNA4DF_W_PASS | RDNA4DF_W_CLEAR, 0, 1) == 0);
+    assert(rdna4df_should_present(RDNA4DF_W_PASS | RDNA4DF_W_DRAW_OTHER | RDNA4DF_W_DRAW_FILL, 0, 1) == 0);
+    assert(rdna4df_should_present(RDNA4DF_W_BLIT, 0, 1) == 0);
+    assert(rdna4df_should_present(RDNA4DF_W_COMPUTE, 0, 1) == 0);
+    assert(rdna4df_should_present(RDNA4DF_W_PASS | RDNA4DF_W_DRAW_COMP, 0, 0) == 0);
+    assert(rdna4df_should_present(RDNA4DF_W_PASS | RDNA4DF_W_DRAW_COMP, 0, 1) == 1);
+    assert(rdna4df_should_present(RDNA4DF_W_PASS | RDNA4DF_W_DRAW_FINAL | RDNA4DF_W_SHADER_FALLBACK, 1, 1) == 0);
+    assert(rdna4df_hold_wait_ns(1000000ull, 2000000ull, 3000000ull) == 2000000ull);
+    assert(rdna4df_hold_wait_ns(1000000ull, 4500000ull, 3000000ull) == 0ull);
 
     /* Retry cap exhaustion at GM_DF_RETRY_CAP. */
     for (uint32_t i = 0u; i < GM_DF_RETRY_CAP; ++i) {

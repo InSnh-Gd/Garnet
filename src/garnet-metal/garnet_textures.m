@@ -957,6 +957,9 @@ GARNET_INTERNAL void rdna4_tex_sync_host_upload_for_queue(VkCommandBuffer cmd, R
     if (!cmd || !tex || !RDNA4R.ok) return;
     tex = gm_tex_root(tex);
     if (!tex || tex->_img == VK_NULL_HANDLE || tex->_gpuDirty) return;
+    if (tex->_ios && !tex->_vsOwned && tex->_iosId) {
+        rdna4_ios_wait_pending_publish(tex->_iosId);
+    }
     if (tex->_bufLinear || tex->_iosLinear) return;
     if (tex->_ios && !tex->_iosLinear && !tex->_vsOwned &&
         tex->_iosStaging && tex->_iosStaging->_ptr && tex->_iosStaging->_buf != VK_NULL_HANDLE) {
