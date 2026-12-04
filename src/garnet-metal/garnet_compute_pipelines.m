@@ -180,7 +180,8 @@ GARNET_INTERNAL RDNA4ComputePipelineState *rdna4_compute_pso_cache_get_labeled(i
 }
 
 GARNET_INTERNAL void rdna4_compute_pso_cache_put_labeled(id dev, id fn, NSString *label, RDNA4ComputePipelineState *pso) {
-    rdna4_compute_pso_cache_put_keyed(dev, fn, label, [pso maxTotalThreadsPerThreadgroup], pso);
+    NSUInteger maxThreads = pso ? [(id<MTLComputePipelineState>)pso maxTotalThreadsPerThreadgroup] : 0u;
+    rdna4_compute_pso_cache_put_keyed(dev, fn, label, maxThreads, pso);
 }
 
 GARNET_INTERNAL RDNA4ComputePipelineState *rdna4_compute_pso_cache_get(id dev, id fn) {

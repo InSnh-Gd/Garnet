@@ -1108,7 +1108,11 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
             }
         }
     }
-    if ((realPso->_tracePipeline || _rt.asMask || _rt.iftMask) && [_cb rdna4CurrentSegmentIsCompute]) {
+    BOOL hasRtAs = NO;
+    for (uint32_t i = 0u; i < 31u; ++i) {
+        if (_rt.as[i]) { hasRtAs = YES; break; }
+    }
+    if ((realPso->_tracePipeline || hasRtAs || _rt.iftMask) && [_cb rdna4CurrentSegmentIsCompute]) {
         if (![self rdna4EnsureGfxForCompute]) return;
     }
 
