@@ -11,6 +11,7 @@
 #include "garnet_shaders_internal.h"
 #include "garnet_glir_bridge.h"
 #include <dlfcn.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -689,22 +690,65 @@ GARNET_INTERNAL NSData *rdna4_fn_bitcode_data(id<MTLFunction> fn) {
     return lowered ?: raw;
 }
 
+static BOOL gm_v4_air_may_have_matmul2d(NSData *air, NSString *name) {
+    if (name.length) {
+        const char *nm = name.UTF8String;
+        if (nm && (strstr(nm, "matmul2d") || strstr(nm, "mpp") || strstr(nm, "tensor_ops"))) {
+            return YES;
+        }
+    }
+    if (!air || air.length < 3u) return NO;
+    const void *bytes = air.bytes;
+    const size_t len = air.length;
+    return (memmem(bytes, len, "matmul2d", 8u) != NULL ||
+            memmem(bytes, len, "tensor_ops", 10u) != NULL ||
+            memmem(bytes, len, "mpp", 3u) != NULL) ? YES : NO;
+}
+
+static uint32_t gm_v4_stage_opt_flags(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
+                                      NSData *air, BOOL *wantMatmulOut) {
+    uint32_t opts = (uint32_t)rdna4_v4_rt_option_flags(fn);
+    const char *wideEnv = garnet_getenv("GARNET_XLATE_V4_WIDE_BUFFERS", NULL);
+    if (wideEnv && strcmp(wideEnv, "1") == 0) opts |= RDNA4X_V4_OPT_WIDE_BUFFERS;
+    const char *noFold = garnet_getenv("GARNET_NO_FOLD_MATMUL2D", NULL);
+    const BOOL noFoldOn = (noFold && strcmp(noFold, "1") == 0) ? YES : NO;
+    const BOOL isKernel = (fn && [fn respondsToSelector:@selector(functionType)] &&
+                           fn.functionType == MTLFunctionTypeKernel) ? YES : NO;
+    if (isKernel && noFoldOn) opts |= RDNA4X_V4_OPT_NO_FOLD_MATMUL2D;
+    opts = rdna4x_v4_apply_fastpath_env(opts, garnet_getenv("GARNET_NATIVE_FASTPATH", NULL));
+    if (wantMatmulOut) {
+        NSString *fnName = (fn && [fn respondsToSelector:@selector(name)]) ? fn.name : nil;
+        *wantMatmulOut = (isKernel &&
+                          (!lctx || (!lctx->deps.count && !lctx->dynlibs.count && !lctx->intersectionFns.count)) &&
+                          !noFoldOn &&
+                          RDNA4R.coreDev.feats.cooperative_matrix &&
+                          gm_v4_air_may_have_matmul2d(air, fnName))
+                         ? YES : NO;
+    }
+    return opts;
+}
+
 GARNET_INTERNAL NSString *rdna4_fn_sha(id<MTLFunction> fn) {
     if (!fn) return @"";
     NSData *bc = rdna4_fn_bitcode_data(fn);
-    NSString *nm = fn.name ?: @"";
+    if (!bc.length) return @"";
+    NSString *nm = ([fn respondsToSelector:@selector(name)] ? fn.name : nil) ?: @"";
+    const char *nmUtf8 = nm.UTF8String ?: "";
+    const uint32_t optFlags = gm_v4_stage_opt_flags(fn, nil, nil, NULL);
+    const BOOL isKernel = ([fn respondsToSelector:@selector(functionType)] &&
+                           fn.functionType == MTLFunctionTypeKernel) ? YES : NO;
+    const uint32_t extraFlags = (isKernel ? 1u : 0u) |
+                                (RDNA4R.coreDev.feats.cooperative_matrix ? 2u : 0u);
     char hex[65];
-    if (bc.length) {
-        gm_sha256_ctx_t ctx;
-        gm_sha256_init(&ctx);
-        gm_sha256_update(&ctx, bc.bytes, bc.length);
-        gm_sha256_update(&ctx, nm.UTF8String, strlen(nm.UTF8String));
-        uint8_t dig[32];
-        gm_sha256_final(&ctx, dig);
-        gm_hex_encode(dig, 32u, hex);
-    } else {
-        gm_sha256_hex(nm.UTF8String, strlen(nm.UTF8String), hex);
-    }
+    gm_sha256_ctx_t ctx;
+    gm_sha256_init(&ctx);
+    gm_sha256_update(&ctx, bc.bytes, bc.length);
+    gm_sha256_update(&ctx, nmUtf8, strlen(nmUtf8));
+    gm_sha256_update(&ctx, &optFlags, sizeof(optFlags));
+    gm_sha256_update(&ctx, &extraFlags, sizeof(extraFlags));
+    uint8_t dig[32];
+    gm_sha256_final(&ctx, dig);
+    gm_hex_encode(dig, 32u, hex);
     return [NSString stringWithUTF8String:hex];
 }
 
@@ -1321,19 +1365,22 @@ static BOOL gm_v4_translate_stage_cached(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
         return NO;
     }
     NSData *air = rdna4_fn_bitcode_data(fn);
-    NSString *sha = (lctx && lctx->lsha.length) ? lctx->lsha : rdna4_fn_sha(fn);
+    if (!air.length) {
+        rdna4x_translation_error(err, @"function missing AIR bitcode");
+        return NO;
+    }
+    NSString *sha = (lctx && lctx->lsha.length == 64u) ? lctx->lsha : rdna4_fn_sha(fn);
+    if (sha.length != 64u) {
+        rdna4x_translation_error(err, @"failed to compute stage cache key");
+        return NO;
+    }
     NSData *cached = rdna4_spv_lookup_raw(sha, NULL, 0u, NULL, NULL, metaDataOut, metaOut);
     if (cached) {
         if (spvOut) *spvOut = cached;
         return YES;
     }
-    uint32_t rtOpts = (uint32_t)rdna4_v4_rt_option_flags(fn);
-    const char *noFold = garnet_getenv("GARNET_NO_FOLD_MATMUL2D", NULL);
-    BOOL wantMatmul = (fn.functionType == MTLFunctionTypeKernel &&
-                       (!lctx || (!lctx->deps.count && !lctx->dynlibs.count && !lctx->intersectionFns.count)) &&
-                       !(noFold && strcmp(noFold, "1") == 0));
-    if (noFold && strcmp(noFold, "1") == 0) rtOpts |= RDNA4X_V4_OPT_NO_FOLD_MATMUL2D;
-    rtOpts = rdna4x_v4_apply_fastpath_env(rtOpts, garnet_getenv("GARNET_NATIVE_FASTPATH", NULL));
+    BOOL wantMatmul = NO;
+    uint32_t rtOpts = gm_v4_stage_opt_flags(fn, lctx, air, &wantMatmul);
     return rdna4x_v4_translate_worker(air, fn.name ?: @"", sha, lctx,
                                       rtOpts, wantMatmul, spvOut, metaDataOut, metaOut, err);
 }
@@ -1341,7 +1388,10 @@ static BOOL gm_v4_translate_stage_cached(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
 static BOOL rdna4x_v4_translate_stage_coalesced(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
                                                 NSData **spvOut, NSData **metaDataOut,
                                                 NSDictionary **metaOut, NSError **err) {
-    NSString *sha = (lctx && lctx->lsha.length) ? lctx->lsha : rdna4_fn_sha(fn);
+    NSString *sha = (lctx && lctx->lsha.length == 64u) ? lctx->lsha : rdna4_fn_sha(fn);
+    if (sha.length != 64u) {
+        return gm_v4_translate_stage_cached(fn, lctx, spvOut, metaDataOut, metaOut, err);
+    }
     char leaderErr[GARNET_XLATE_ERR_MAX] = { 0 };
     uint32_t slot = UINT32_MAX;
     int st = garnet_xlate_inflight_begin(&RDNA4R.xlateCtx.inflight, 'S', sha.UTF8String,
@@ -1612,14 +1662,30 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id descriptor,
         if (vdesc.attribute_count) vdesc.attributes = vattrs;
     }
 
-    NSString *vSha = (vlk && vlk->lsha.length) ? vlk->lsha : rdna4_fn_sha(vs);
-    NSString *fSha = fs ? ((flk && flk->lsha.length) ? flk->lsha : rdna4_fn_sha(fs)) : nil;
-    char pairSha[65] = { 0 };
-    if (rdna4x_v4_render_cache_sha_v2(pairSha, vSha.UTF8String, fSha ? fSha.UTF8String : NULL,
+    uint32_t renderFlags = (uint32_t)(rdna4_v4_rt_option_flags(vs) | (fs ? rdna4_v4_rt_option_flags(fs) : 0ull));
+    const char *wideEnv = garnet_getenv("GARNET_XLATE_V4_WIDE_BUFFERS", NULL);
+    if (wideEnv && strcmp(wideEnv, "1") == 0) renderFlags |= RDNA4X_V4_OPT_WIDE_BUFFERS;
+    renderFlags = rdna4x_v4_apply_fastpath_env(renderFlags, garnet_getenv("GARNET_NATIVE_FASTPATH", NULL));
+
+    NSString *vSha = (vlk && vlk->lsha.length == 64u) ? vlk->lsha : rdna4_fn_sha(vs);
+    NSString *fSha = fs ? ((flk && flk->lsha.length == 64u) ? flk->lsha : rdna4_fn_sha(fs)) : nil;
+    char basePairSha[65] = { 0 };
+    if (vSha.length != 64u || (fs && fSha.length != 64u) ||
+        rdna4x_v4_render_cache_sha_v2(basePairSha, vSha.UTF8String, fSha ? fSha.UTF8String : NULL,
                                       colorFmts, maxColors, depthFmt, stencilFmt, samples,
                                       (vdesc.layout_count || vdesc.attribute_count) ? &vdesc : NULL) != 0) {
         if (err) *err = rdna4_err(41, @"failed to compute ABI v4 render pair cache key");
         return NO;
+    }
+    char pairSha[65] = { 0 };
+    {
+        gm_sha256_ctx_t pctx;
+        gm_sha256_init(&pctx);
+        gm_sha256_update(&pctx, basePairSha, 64u);
+        gm_sha256_update(&pctx, &renderFlags, sizeof(renderFlags));
+        uint8_t pdig[32];
+        gm_sha256_final(&pctx, pdig);
+        gm_hex_encode(pdig, 32u, pairSha);
     }
 
     NSString *vCacheKey = nil, *fCacheKey = nil;
@@ -1698,9 +1764,7 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id descriptor,
     job.prof = rdna4_v4_device_profile();
     job.copts.struct_size = (uint32_t)sizeof(job.copts);
     job.copts.version = RDNA4X_V4_ABI_VERSION;
-    job.copts.flags = (uint32_t)(rdna4_v4_rt_option_flags(vs) | (fs ? rdna4_v4_rt_option_flags(fs) : 0ull));
-    const char *wideEnv = garnet_getenv("GARNET_XLATE_V4_WIDE_BUFFERS", NULL);
-    if (wideEnv && strcmp(wideEnv, "1") == 0) job.copts.flags |= RDNA4X_V4_OPT_WIDE_BUFFERS;
+    job.copts.flags = renderFlags;
     job.copts.raster_samples = samples;
     job.copts.color_format_count = maxColors;
     memcpy(job.copts.color_formats, colorFmts, sizeof(colorFmts));

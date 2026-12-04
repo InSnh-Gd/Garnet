@@ -7,6 +7,7 @@
 #include "gm_shader_object.h"
 
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -222,8 +223,10 @@ static int gm_so_save_binary_blob(const gm_vk_device_t *vkd,
     if (!vkd || !path || !key || !data || len == 0u || len > GM_SO_MAX_BIN_BYTES)
         return -EINVAL;
 
+    static _Atomic uint32_t g_gm_so_tmp_seq = 0u;
+    uint32_t seq = atomic_fetch_add_explicit(&g_gm_so_tmp_seq, 1u, memory_order_relaxed);
     char tmp_path[768];
-    int wn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%u", path, (unsigned)getpid());
+    int wn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%u.%u", path, (unsigned)getpid(), seq);
     if (wn <= 0 || (size_t)wn >= sizeof(tmp_path)) return -ENAMETOOLONG;
 
     (void)unlink(tmp_path);
@@ -439,6 +442,7 @@ VkResult gm_so_get_or_create_stage(gm_so_mgr_t *mgr,
     for (uint32_t i = 0u; i < GM_SO_CACHE_CAP; ++i) {
         if (mgr->entries[i].occupied && gm_so_keys_equal(&mgr->entries[i].key, &key)) {
             mgr->entries[i].lru_tick = ++mgr->lru_clock;
+            mgr->entries[i].refcnt++;
             mgr->mem_hits++;
             *out_shader = mgr->entries[i].shader;
             gm_mutex_unlock(&mgr->mu);
@@ -516,12 +520,12 @@ VkResult gm_so_get_or_create_stage(gm_so_mgr_t *mgr,
     }
 
     /* 5. Insert into bounded LRU cache (deduplicating concurrent compiles).
-     * Never destroy an LRU-evicted VkShaderEXT immediately: defer it to the
-     * serial-tagged retirement queue until the GPU finishes executing in-flight CBs. */
+     * Never evict entries with refcnt > 0; never destroy an LRU-evicted VkShaderEXT
+     * immediately — defer it to the serial-tagged retirement queue until GPU completion. */
     VkShaderEXT destroy_unreferenced_dup = VK_NULL_HANDLE;
     gm_mutex_lock(&mgr->mu);
     int free_idx = -1;
-    int lru_idx = 0;
+    int lru_idx = -1;
     uint64_t lru_min = UINT64_MAX;
     for (uint32_t i = 0u; i < GM_SO_CACHE_CAP; ++i) {
         if (mgr->entries[i].occupied) {
@@ -530,9 +534,10 @@ VkResult gm_so_get_or_create_stage(gm_so_mgr_t *mgr,
                 destroy_unreferenced_dup = shader;
                 shader = mgr->entries[i].shader;
                 mgr->entries[i].lru_tick = ++mgr->lru_clock;
+                mgr->entries[i].refcnt++;
                 goto done_insert;
             }
-            if (mgr->entries[i].lru_tick < lru_min) {
+            if (mgr->entries[i].refcnt == 0u && mgr->entries[i].lru_tick < lru_min) {
                 lru_min = mgr->entries[i].lru_tick;
                 lru_idx = (int)i;
             }
@@ -541,6 +546,15 @@ VkResult gm_so_get_or_create_stage(gm_so_mgr_t *mgr,
         }
     }
     if (free_idx < 0) {
+        if (lru_idx < 0) {
+            /* All cache slots are actively referenced (refcnt > 0); fail closed so caller
+             * falls back to linked-pair or standard VkPipeline without evicting live handles. */
+            gm_mutex_unlock(&mgr->mu);
+            if (mgr->vkd->vk.destroy_shader) {
+                mgr->vkd->vk.destroy_shader(mgr->vkd->dev, shader, NULL);
+            }
+            return VK_ERROR_OUT_OF_POOL_MEMORY;
+        }
         free_idx = lru_idx;
         VkShaderEXT evicted = mgr->entries[free_idx].shader;
         if (!gm_so_retire_push_locked(mgr, evicted, mgr->current_serial)) {
@@ -556,6 +570,7 @@ VkResult gm_so_get_or_create_stage(gm_so_mgr_t *mgr,
     mgr->entries[free_idx].key = key;
     mgr->entries[free_idx].shader = shader;
     mgr->entries[free_idx].lru_tick = ++mgr->lru_clock;
+    mgr->entries[free_idx].refcnt = 1u;
     mgr->entries[free_idx].occupied = true;
 
 done_insert:
@@ -568,6 +583,20 @@ done_insert:
     *out_shader = shader;
     if (out_from_binary_cache) *out_from_binary_cache = from_bin;
     return VK_SUCCESS;
+}
+
+void gm_so_release_stage(gm_so_mgr_t *mgr, VkShaderEXT shader) {
+    if (!mgr || shader == VK_NULL_HANDLE) return;
+    gm_mutex_lock(&mgr->mu);
+    for (uint32_t i = 0u; i < GM_SO_CACHE_CAP; ++i) {
+        if (mgr->entries[i].occupied && mgr->entries[i].shader == shader) {
+            if (mgr->entries[i].refcnt > 0u) {
+                mgr->entries[i].refcnt--;
+            }
+            break;
+        }
+    }
+    gm_mutex_unlock(&mgr->mu);
 }
 
 VkResult gm_so_create_linked_pair(gm_so_mgr_t *mgr,

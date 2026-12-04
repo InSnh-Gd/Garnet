@@ -1273,7 +1273,6 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
     }
     _na = na;
     _pc.nca = na;
-    _useDynamicRendering = gm_dr_is_enabled(&RDNA4R.coreDev) ? YES : NO;
     _argumentTables.fragmentColorAttachments = na;
     rdna4_argument_descriptor_usage descriptorUsage;
     if (!rdna4_argument_descriptor_scan(NULL, rf, na, &descriptorUsage) ||
@@ -1315,6 +1314,7 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
         if (err) *err = rdna4_err(59, @"mesh pipeline framebuffer fetch attachment index out of range or multisampled");
         free(ro); free(rm); free(rf); return nil;
     }
+    _useDynamicRendering = (gm_dr_is_enabled(&RDNA4R.coreDev) && !_fetch) ? YES : NO;
     if (_useDynamicRendering) {
         _rp = VK_NULL_HANDLE;
     } else if (_fetch) {

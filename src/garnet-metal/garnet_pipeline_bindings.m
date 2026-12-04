@@ -519,6 +519,7 @@ GARNET_INTERNAL gm_db_set_kind_t gm_v4_plan_desc_buf_kind(const rdna4x_v4_bind_p
     }
     uint32_t types[RDNA4X_V4_MAX_SET0];
     for (uint32_t i = 0u; i < plan->nset0; ++i) {
+        if (plan->set0[i].count > 1u) return GM_DB_SET_NONE;
         types[i] = plan->set0[i].vk_type;
     }
     return gm_db_classify_set_types(&RDNA4R.descBufMgr, types, plan->nset0,
@@ -542,7 +543,72 @@ typedef struct {
 
 static gm_db_layout_cache_entry_t g_dbLayoutCache[GM_DB_LAYOUT_CACHE_SETS][GM_DB_LAYOUT_CACHE_WAYS];
 static uint8_t                    g_dbLayoutVictim[GM_DB_LAYOUT_CACHE_SETS];
+static VkDescriptorSetLayout     *g_dbDslList = NULL;
+static size_t                     g_dbDslCount = 0u;
+static size_t                     g_dbDslCap = 0u;
 static pthread_mutex_t            g_dbLayoutMu = PTHREAD_MUTEX_INITIALIZER;
+
+static void gm_db_dsl_register(VkDescriptorSetLayout dsl) {
+    if (dsl == VK_NULL_HANDLE) return;
+    pthread_mutex_lock(&g_dbLayoutMu);
+    for (size_t i = 0u; i < g_dbDslCount; ++i) {
+        if (g_dbDslList[i] == dsl) {
+            pthread_mutex_unlock(&g_dbLayoutMu);
+            return;
+        }
+    }
+    if (g_dbDslCount == g_dbDslCap) {
+        size_t nextCap = g_dbDslCap ? (g_dbDslCap * 2u) : 64u;
+        VkDescriptorSetLayout *nl = (VkDescriptorSetLayout *)realloc(
+            g_dbDslList, nextCap * sizeof(VkDescriptorSetLayout));
+        if (nl) {
+            g_dbDslList = nl;
+            g_dbDslCap = nextCap;
+        }
+    }
+    if (g_dbDslCount < g_dbDslCap) {
+        g_dbDslList[g_dbDslCount++] = dsl;
+    }
+    pthread_mutex_unlock(&g_dbLayoutMu);
+}
+
+static BOOL gm_db_dsl_is_registered(VkDescriptorSetLayout dsl) {
+    if (dsl == VK_NULL_HANDLE) return NO;
+    BOOL found = NO;
+    pthread_mutex_lock(&g_dbLayoutMu);
+    for (size_t i = 0u; i < g_dbDslCount; ++i) {
+        if (g_dbDslList[i] == dsl) {
+            found = YES;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_dbLayoutMu);
+    return found;
+}
+
+GARNET_INTERNAL void gm_v4_desc_buf_layout_forget(VkDescriptorSetLayout dsl) {
+    if (dsl == VK_NULL_HANDLE) return;
+    pthread_mutex_lock(&g_dbLayoutMu);
+    for (size_t i = 0u; i < g_dbDslCount; ++i) {
+        if (g_dbDslList[i] == dsl) {
+            g_dbDslList[i] = g_dbDslList[g_dbDslCount - 1u];
+            g_dbDslCount--;
+            break;
+        }
+    }
+    for (uint32_t s = 0u; s < GM_DB_LAYOUT_CACHE_SETS; ++s) {
+        for (uint32_t w = 0u; w < GM_DB_LAYOUT_CACHE_WAYS; ++w) {
+            if (g_dbLayoutCache[s][w].dsl == dsl) {
+                memset(&g_dbLayoutCache[s][w], 0, sizeof(g_dbLayoutCache[s][w]));
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_dbLayoutMu);
+}
+
+static BOOL gm_v4_dsl_uses_desc_buf(VkDescriptorSetLayout dsl, const rdna4x_v4_bind_plan_t *plan) {
+    return (dsl != VK_NULL_HANDLE && gm_db_dsl_is_registered(dsl) && gm_v4_plan_uses_desc_buf(plan)) ? YES : NO;
+}
 
 static uint64_t gm_db_plan_sig(const rdna4x_v4_bind_plan_t *plan) {
     uint64_t h = 14695981039346656037ull;
@@ -624,22 +690,25 @@ static BOOL gm_v4_desc_buf_layout_query(VkDescriptorSetLayout dsl,
     return YES;
 }
 
-GARNET_INTERNAL BOOL rdna4_v4_create_set0_and_layout(const rdna4x_v4_bind_plan_t *plan,
-                                                     VkDescriptorSetLayout *dslOut,
-                                                     VkPipelineLayout *layoutOut,
-                                                     VkSampler *constexprSamps,
-                                                     uint32_t *constexprIdx,
-                                                     BOOL *pushDescOut,
-                                                     NSError **err) {
+GARNET_INTERNAL BOOL rdna4_v4_create_set0_and_layout_ex(const rdna4x_v4_bind_plan_t *plan,
+                                                         BOOL allowDescBuf,
+                                                         VkDescriptorSetLayout *dslOut,
+                                                         VkPipelineLayout *layoutOut,
+                                                         VkSampler *constexprSamps,
+                                                         uint32_t *constexprIdx,
+                                                         BOOL *pushDescOut,
+                                                         BOOL *useDescBufOut,
+                                                         NSError **err) {
     if (dslOut) *dslOut = VK_NULL_HANDLE;
     if (layoutOut) *layoutOut = VK_NULL_HANDLE;
     if (pushDescOut) *pushDescOut = NO;
+    if (useDescBufOut) *useDescBufOut = NO;
     if (!RDNA4R.ok || !plan || !RDNA4R.coreDev.vk.create_descriptor_set_layout ||
         !RDNA4R.coreDev.vk.create_pipeline_layout)
         return NO;
 
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
-    const BOOL useDescBuf = gm_v4_plan_uses_desc_buf(plan);
+    const BOOL useDescBuf = (allowDescBuf && gm_v4_plan_uses_desc_buf(plan)) ? YES : NO;
     uint32_t maxPush = RDNA4R.maxPushDesc ? RDNA4R.maxPushDesc : 32u;
     BOOL usePush = (!useDescBuf && RDNA4R.pushDescExt && RDNA4R.cmdPushDescSet &&
                     rdna4x_v4_can_use_push_desc(1, maxPush, plan)) ? YES : NO;
@@ -755,13 +824,27 @@ GARNET_INTERNAL BOOL rdna4_v4_create_set0_and_layout(const rdna4x_v4_bind_plan_t
     }
 
     if (useDescBuf) {
+        gm_db_dsl_register(dsl);
         (void)gm_v4_desc_buf_layout_query(dsl, plan, NULL, NULL);
     }
 
     if (dslOut) *dslOut = dsl;
     if (layoutOut) *layoutOut = layout;
     if (pushDescOut) *pushDescOut = usePush;
+    if (useDescBufOut) *useDescBufOut = useDescBuf;
     return YES;
+}
+
+GARNET_INTERNAL BOOL rdna4_v4_create_set0_and_layout(const rdna4x_v4_bind_plan_t *plan,
+                                                     VkDescriptorSetLayout *dslOut,
+                                                     VkPipelineLayout *layoutOut,
+                                                     VkSampler *constexprSamps,
+                                                     uint32_t *constexprIdx,
+                                                     BOOL *pushDescOut,
+                                                     NSError **err) {
+    return rdna4_v4_create_set0_and_layout_ex(plan, YES, dslOut, layoutOut,
+                                              constexprSamps, constexprIdx,
+                                              pushDescOut, NULL, err);
 }
 
 static RDNA4Texture *gm_slots_lookup_tex(const gm_stage_slots_t *slots, uint32_t slotIdx, id dev) {
@@ -857,8 +940,13 @@ static BOOL gm_v4_fill_set0_desc_buf_slice_ex(id dev,
                                                       slots->bufs[b->slot_index].length,
                                                       align, maxR,
                                                       &vkOff, &vkRng, &residual, &useZero) && !useZero) {
-                    bufVa = slots->bufs[b->slot_index].gpu_va + vkOff;
-                    rng = vkRng ? (VkDeviceSize)vkRng : (VkDeviceSize)slots->bufs[b->slot_index].length;
+                    const uint64_t bufLen = slots->bufs[b->slot_index].length;
+                    const uint64_t remLen = (vkOff < bufLen) ? (bufLen - vkOff) : 0ull;
+                    const uint64_t effRng = vkRng ? vkRng : remLen;
+                    if (effRng > 0ull) {
+                        bufVa = slots->bufs[b->slot_index].gpu_va + vkOff;
+                        rng = (VkDeviceSize)effRng;
+                    }
                 }
             }
             if (inForStage && b->slot_index < 31u) inForStage->buf_desc_residual[b->slot_index] = residual;
@@ -972,7 +1060,7 @@ GARNET_INTERNAL BOOL gm_v4_fill_set0_desc_buf_slice(id dev,
 static BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, id dev,
                                    VkCommandBuffer cmd, VkPipelineBindPoint bp,
                                    VkPipelineLayout layout, VkDescriptorSetLayout dsl,
-                                   BOOL usePush,
+                                   BOOL usePush, BOOL useDescBuf,
                                    const rdna4x_v4_bind_plan_t *plan,
                                    const gm_stage_slots_t *vSlots,
                                    const gm_stage_slots_t *fSlots,
@@ -990,7 +1078,7 @@ static BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, id dev,
     /* VK_EXT_descriptor_buffer fast path: write raw descriptors directly into the GPU-VA
      * resource (index 0) or sampler/combined (index 1) ring.
      * Fail closed if the ring is exhausted or a descriptor write fails: NEVER run unbound. */
-    if (gm_v4_plan_uses_desc_buf(plan) && dsl != VK_NULL_HANDLE &&
+    if (useDescBuf && dsl != VK_NULL_HANDLE &&
         vk->get_descriptor_set_layout_size && vk->get_descriptor_set_layout_binding_offset) {
         gm_db_slice_t slice;
         uint32_t bufIdx = 0u;
@@ -1287,9 +1375,10 @@ GARNET_INTERNAL BOOL gm_v4_bind_stage_set0_dirty(RDNA4CommandBuffer *cb, id dev,
     if (!cmd || !layout || !plan || !in || !RDNA4R.ok) return NO;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
 
+    const BOOL useDescBuf = gm_v4_dsl_uses_desc_buf(dsl, plan);
     rdna4x_v4_stage_inputs_t inCopy = *in;
     /* Emit Set-0 descriptors FIRST so buf_desc_residual is populated before push packing. */
-    if (!gm_v4_emit_set0_writes(cb, dev, cmd, bp, layout, dsl, usePush, plan,
+    if (!gm_v4_emit_set0_writes(cb, dev, cmd, bp, layout, dsl, usePush, useDescBuf, plan,
                                 (stageKind == RDNA4X_V4_STAGE_VERTEX) ? slots : NULL,
                                 (stageKind == RDNA4X_V4_STAGE_FRAGMENT) ? slots : NULL,
                                 (stageKind == RDNA4X_V4_STAGE_KERNEL) ? slots : NULL,
@@ -1326,7 +1415,7 @@ GARNET_INTERNAL BOOL gm_v4_bind_stage_set0_dirty(RDNA4CommandBuffer *cb, id dev,
 
     /* Bind Set-1 bindless descriptor set once per (layout, set1) on this encoder
      * (never mixed with descriptor-buffer layouts). */
-    if (!gm_v4_plan_uses_desc_buf(plan) &&
+    if (!useDescBuf &&
         (plan->uses_bindless_heap || atomic_load_explicit(&g_bindlessSetFast, memory_order_acquire) != 0u)) {
         VkDescriptorSet blSet = rdna4_v4_bindless_set();
         if (blSet != VK_NULL_HANDLE) {
@@ -1375,10 +1464,11 @@ GARNET_INTERNAL BOOL gm_v4_bind_render_set0_dirty_ex(RDNA4CommandBuffer *cb, id 
     if (!cmd || !layout || !plan || !RDNA4R.ok) return NO;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
 
+    const BOOL useDescBuf = gm_v4_dsl_uses_desc_buf(dsl, plan);
     rdna4x_v4_stage_inputs_t vCopy = vIn ? *vIn : (rdna4x_v4_stage_inputs_t){ 0 };
     rdna4x_v4_stage_inputs_t fCopy = fIn ? *fIn : (rdna4x_v4_stage_inputs_t){ 0 };
 
-    if (!gm_v4_emit_set0_writes(cb, dev, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, dsl, usePush, plan,
+    if (!gm_v4_emit_set0_writes(cb, dev, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, dsl, usePush, useDescBuf, plan,
                                 vSlots, fSlots, NULL,
                                 vIn ? &vCopy : NULL, fIn ? &fCopy : NULL, NULL,
                                 vAccelSlots, fAccelSlots, NULL, colorAttViews)) {
@@ -1420,7 +1510,7 @@ GARNET_INTERNAL BOOL gm_v4_bind_render_set0_dirty_ex(RDNA4CommandBuffer *cb, id 
         }
     }
 
-    if (!gm_v4_plan_uses_desc_buf(plan) &&
+    if (!useDescBuf &&
         (plan->uses_bindless_heap || atomic_load_explicit(&g_bindlessSetFast, memory_order_acquire) != 0u)) {
         VkDescriptorSet blSet = rdna4_v4_bindless_set();
         if (blSet != VK_NULL_HANDLE) {

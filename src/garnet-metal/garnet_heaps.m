@@ -430,26 +430,45 @@ GARNET_INTERNAL void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t allocI
         if (err) *err = rdna4_err(142, @"heap has no Vulkan backing memory");
         return NO;
     }
+    if (_placement.mem_type < 0 || _placement.mem_type >= 32 ||
+        (mr.memoryTypeBits & (1u << (uint32_t)_placement.mem_type)) == 0u) {
+        if (err) *err = rdna4_err(142, @"resource memoryTypeBits incompatible with heap backing memory type");
+        return NO;
+    }
     uint64_t off = 0ull, aid = 0ull;
     uint64_t align = mr.alignment ? (uint64_t)mr.alignment : 4096ull;
+    uint64_t gran = RDNA4R.ok ? (uint64_t)RDNA4R.lim.bufferImageGranularity : 1ull;
+    if (gran > align) align = gran;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void *mapBase = NULL;
     pthread_mutex_lock(&_allocMu);
-    bool ok = gm_heap_alloc_ext(&_alloc, (uint64_t)mr.size, (uint64_t)mr.size, align, &off, &aid);
+    bool ok = (_backing.mem != VK_NULL_HANDLE) &&
+              gm_heap_alloc_ext(&_alloc, (uint64_t)mr.size, (uint64_t)mr.size, align, &off, &aid);
+    if (ok && aid) {
+        mem = _backing.mem;
+        mapBase = _backing.map;
+    }
     pthread_mutex_unlock(&_allocMu);
     if (!ok || !aid) {
         gm_memory_pool_reap(&RDNA4P.core,
                             atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire),
                             rdna4_now());
         pthread_mutex_lock(&_allocMu);
-        ok = gm_heap_alloc_ext(&_alloc, (uint64_t)mr.size, (uint64_t)mr.size, align, &off, &aid);
+        ok = (_backing.mem != VK_NULL_HANDLE) &&
+             gm_heap_alloc_ext(&_alloc, (uint64_t)mr.size, (uint64_t)mr.size, align, &off, &aid);
+        if (ok && aid) {
+            mem = _backing.mem;
+            mapBase = _backing.map;
+        }
         pthread_mutex_unlock(&_allocMu);
     }
-    if (!ok || !aid) {
+    if (!ok || !aid || mem == VK_NULL_HANDLE) {
         if (err) *err = rdna4_err(142, @"heap backing exhausted");
         return NO;
     }
-    if (memOut) *memOut = _backing.mem;
+    if (memOut) *memOut = mem;
     if (offOut) *offOut = off;
-    if (mapOut) *mapOut = _backing.map ? ((uint8_t *)_backing.map + off) : NULL;
+    if (mapOut) *mapOut = mapBase ? ((uint8_t *)mapBase + off) : NULL;
     if (blockOut) *blockOut = aid;
     if (leaseOut) *leaseOut = aid;
     if (rangeOut) *rangeOut = (uint64_t)mr.size;

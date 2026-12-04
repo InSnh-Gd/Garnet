@@ -509,6 +509,20 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
     return reflection;
 }
 
+GARNET_INTERNAL_EXTERN RDNA4ComputePipelineState *rdna4_compute_pso_cache_get_keyed(
+    id dev, id fn, NSString *label, NSUInteger maxThreads);
+GARNET_INTERNAL_EXTERN void rdna4_compute_pso_cache_put_keyed(
+    id dev, id fn, NSString *label, NSUInteger maxThreads, RDNA4ComputePipelineState *pso);
+
+static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
+    if (!lf) return YES;
+    if (lf.functions.count > 0u) return NO;
+    if ([lf respondsToSelector:@selector(binaryFunctions)] && lf.binaryFunctions.count > 0u) return NO;
+    if ([lf respondsToSelector:@selector(privateFunctions)] && lf.privateFunctions.count > 0u) return NO;
+    if ([lf respondsToSelector:@selector(groups)] && lf.groups.count > 0u) return NO;
+    return YES;
+}
+
 /* ---- GarnetDevice Production ObjC ABI Shell ---- */
 @implementation GarnetDevice
 
@@ -712,7 +726,7 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
     rdna4dc_caps caps = [self rdna4MemoryCaps];
     return MTLSizeMake(caps.workgroup_size[0], caps.workgroup_size[1], caps.workgroup_size[2]);
 }
-- (NSUInteger)maxThreadgroupMemoryLength { return rdna4_device_caps().shared_memory; }
+- (NSUInteger)maxThreadgroupMemoryLength { return [self rdna4MemoryCaps].shared_memory; }
 - (NSUInteger)minConstantBufferAlignmentBytes {
     NSUInteger alignment = 4u;
     if (RDNA4R.ok) {
@@ -885,12 +899,16 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
 
 /* ---- Buffers & Textures ---- */
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opts {
+    const NSUInteger sm = (opts >> 4) & 0xFu;
+    if (len == 0u || sm > 2u) return nil;
     rdna4_radv_open(NULL);
     return (id<MTLBuffer>)[[RDNA4Buffer alloc] initWithDevice:self length:len options:opts
                                                         bytes:NULL noCopy:NO readOnly:NO heap:nil];
 }
 
 - (id<MTLBuffer>)newBufferWithBytes:(const void *)ptr length:(NSUInteger)len options:(MTLResourceOptions)opts {
+    const NSUInteger sm = (opts >> 4) & 0xFu;
+    if (len == 0u || sm == MTLStorageModePrivate || sm > 2u) return nil;
     rdna4_radv_open(NULL);
     return (id<MTLBuffer>)[[RDNA4Buffer alloc] initWithDevice:self length:len options:opts
                                                         bytes:ptr noCopy:NO readOnly:NO heap:nil];
@@ -899,6 +917,8 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
 - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)ptr length:(NSUInteger)len
                                   options:(MTLResourceOptions)opts
                               deallocator:(void (^)(void *pointer, NSUInteger length))deallocator {
+    const NSUInteger sm = (opts >> 4) & 0xFu;
+    if (!ptr || len == 0u || sm == MTLStorageModePrivate || sm > 2u) return nil;
     rdna4_radv_open(NULL);
     return (id<MTLBuffer>)[[RDNA4Buffer alloc] initWithDevice:self bytesNoCopy:ptr length:len
                                                       options:opts deallocator:deallocator error:NULL];
@@ -1241,10 +1261,18 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
     id<MTLRenderPipelineState> pso = (id<MTLRenderPipelineState>)[[RDNA4RenderPipelineState alloc]
         initWithDevice:self descriptor:d options:(NSUInteger)options noFallback:NO error:err];
     if (!pso || !((NSUInteger)options & 3u)) return pso;
-    MTLRenderPipelineReflection *built = gm_build_render_reflection(self, d, (NSUInteger)options, err);
-    if (!built) return nil;
-    if ([pso respondsToSelector:@selector(rdna4SetReflection:)]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(pso, @selector(rdna4SetReflection:), built);
+    MTLRenderPipelineReflection *built = [pso respondsToSelector:@selector(reflection)]
+        ? ((MTLRenderPipelineReflection *(*)(id, SEL))objc_msgSend)(pso, @selector(reflection))
+        : nil;
+    if (!built) {
+        built = gm_build_render_reflection(self, d, ((NSUInteger)options | 3u), err);
+        if (!built) return nil;
+        if ([pso respondsToSelector:@selector(rdna4SetReflection:)]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(pso, @selector(rdna4SetReflection:), built);
+            if ([pso respondsToSelector:@selector(reflection)]) {
+                built = ((MTLRenderPipelineReflection *(*)(id, SEL))objc_msgSend)(pso, @selector(reflection)) ?: built;
+            }
+        }
     }
     if (refl) *refl = built;
     return pso;
@@ -1318,16 +1346,31 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
         return nil;
     }
     rdna4_radv_open(NULL);
-    const BOOL cacheEligible = (!options && !refl && !d.linkedFunctions &&
+    const NSUInteger devMaxThreads = rdna4_device_caps().invocations;
+    const NSUInteger reqMaxThreads = d.maxTotalThreadsPerThreadgroup;
+    const NSUInteger effMaxThreads = (reqMaxThreads > 0u && reqMaxThreads < devMaxThreads) ? reqMaxThreads : devMaxThreads;
+    const BOOL cacheEligible = ((((NSUInteger)options & ~3u) == 0u) &&
+                                rdna4_linked_functions_empty(d.linkedFunctions) &&
                                 !d.preloadedLibraries.count &&
                                 !d.binaryArchives.count && !d.stageInputDescriptor &&
                                 !d.supportIndirectCommandBuffers &&
-                                d.maxTotalThreadsPerThreadgroup == 0 &&
-                                !d.threadGroupSizeIsMultipleOfThreadExecutionWidth &&
                                 rdna4_lk_for(fn) == nil) ? YES : NO;
     if (cacheEligible) {
-        RDNA4ComputePipelineState *cached = rdna4_compute_pso_cache_get_labeled(self, fn, d.label);
-        if (cached) return (id<MTLComputePipelineState>)cached;
+        RDNA4ComputePipelineState *cached = rdna4_compute_pso_cache_get_keyed(self, fn, d.label, effMaxThreads);
+        if (cached) {
+            if ((NSUInteger)options & 3u) {
+                MTLComputePipelineReflection *built = [cached reflection];
+                if (!built) {
+                    built = gm_build_compute_reflection(
+                        self, fn, d.stageInputDescriptor, ((NSUInteger)options | 3u), err);
+                    if (!built) return nil;
+                    [cached rdna4SetReflection:built];
+                    built = [cached reflection] ?: built;
+                }
+                if (refl) *refl = built;
+            }
+            return (id<MTLComputePipelineState>)cached;
+        }
     }
     RDNA4_LK_SCOPE;
     rdna4x_linkage_compute(d);
@@ -1344,14 +1387,15 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
     RDNA4ComputePipelineState *pso = [[RDNA4ComputePipelineState alloc]
         initWithDevice:self descriptor:d options:(NSUInteger)options error:err];
     if (!pso) return nil;
-    if (cacheEligible) rdna4_compute_pso_cache_put_labeled(self, fn, d.label, pso);
     if ((NSUInteger)options & 3u) {
+        const NSUInteger reflOpts = cacheEligible ? ((NSUInteger)options | 3u) : (NSUInteger)options;
         MTLComputePipelineReflection *built = gm_build_compute_reflection(
-            self, fn, d.stageInputDescriptor, (NSUInteger)options, err);
+            self, fn, d.stageInputDescriptor, reflOpts, err);
         if (!built) return nil;
         [pso rdna4SetReflection:built];
         if (refl) *refl = built;
     }
+    if (cacheEligible) rdna4_compute_pso_cache_put_keyed(self, fn, d.label, effMaxThreads, pso);
     return (id<MTLComputePipelineState>)pso;
 }
 

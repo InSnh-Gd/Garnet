@@ -399,7 +399,7 @@ GARNET_INTERNAL BOOL garnet_fx_denoised_available(void) {
     return self;
 }
 - (void)dealloc {
-    if (providedEffect) destroyProvided(providedEffect);
+    if (providedEffect && destroyProvided) destroyProvided(providedEffect);
     pairedOwner = nil;
     garnet_fsr3_upscaler_destroy(scaler);
     garnet_fsr3_denoised_destroy(denoised);
@@ -503,7 +503,7 @@ static VkResult garnet_fsr3_upload(void *context, const void *data, size_t bytes
             hostArg.abi_version = GARNET_FX_PROVIDER_ABI_VERSION_1;
             hostArg.struct_size = GARNET_FX_VK_HOST_V1_SIZE;
         }
-        if (create && encodeFn && (state->providedEffect = create(&hostArg, &desc))) {
+        if (create && encodeFn && provider->destroy && (state->providedEffect = create(&hostArg, &desc))) {
             state->provider = provider;
             state->encodeProvided = encodeFn;
             state->destroyProvided = provider->destroy;

@@ -39,18 +39,84 @@ static VkBufferUsageFlags gm_metal_buffer_usage_flags(void) {
     return u;
 }
 
+static uint32_t gm_collect_buffer_qfis(uint32_t qfis[3]) {
+    uint32_t n = 0u;
+    qfis[n++] = RDNA4R.qfi;
+    if (RDNA4R.asyncComputeOn && RDNA4R.computeQfi != RDNA4R.qfi) {
+        qfis[n++] = RDNA4R.computeQfi;
+    }
+    if (RDNA4R.coreDev.async_transfer_on) {
+        uint32_t xq = RDNA4R.coreDev.transfer_qfi;
+        BOOL seen = NO;
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (qfis[i] == xq) { seen = YES; break; }
+        }
+        if (!seen) qfis[n++] = xq;
+    }
+    return n;
+}
+
 GARNET_INTERNAL VkResult rdna4_mem_alloc(uint32_t memType, VkMemoryRequirements mr,
                                          BOOL hostMap, BOOL dedicated,
                                          VkBuffer dedBuf, VkImage dedImg,
                                          RDNA4Mem *out) {
-    (void)dedBuf; (void)dedImg;
     if (!out) return VK_ERROR_INITIALIZATION_FAILED;
     memset(out, 0, sizeof(*out));
     gm_mem_alloc_t a;
-    bool allowSuballoc = (!dedicated && mr.size <= GM_POOL_SUBALLOC_MAX_BYTES);
-    VkResult r = gm_memory_pool_alloc(&RDNA4P.core, memType, (uint64_t)mr.size,
-                                      (uint64_t)(mr.alignment ? mr.alignment : 1u),
-                                      hostMap ? true : false, false, allowSuballoc, &a);
+    memset(&a, 0, sizeof(a));
+    VkResult r = VK_SUCCESS;
+    if (dedicated && (dedBuf != VK_NULL_HANDLE || dedImg != VK_NULL_HANDLE) &&
+        RDNA4R.ok && RDNA4R.coreDev.vk.allocate_memory) {
+        const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+        VkMemoryDedicatedAllocateInfo dai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+            .image = dedImg,
+            .buffer = dedBuf,
+        };
+        VkMemoryAllocateFlagsInfo afi = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+            .pNext = &dai,
+            .flags = RDNA4R.bufferAddress ? VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT : 0u,
+        };
+        VkMemoryAllocateInfo mai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = afi.flags ? (const void *)&afi : (const void *)&dai,
+            .allocationSize = mr.size,
+            .memoryTypeIndex = memType,
+        };
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        r = vk->allocate_memory(RDNA4R.dev, &mai, NULL, &mem);
+        if (r != VK_SUCCESS) {
+            gm_memory_pool_reap(&RDNA4P.core,
+                                atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire),
+                                rdna4_now());
+            r = vk->allocate_memory(RDNA4R.dev, &mai, NULL, &mem);
+        }
+        if (r == VK_SUCCESS) {
+            void *mapped = NULL;
+            if (hostMap && vk->map_memory) {
+                if (vk->map_memory(RDNA4R.dev, mem, 0u, mr.size, 0u, &mapped) != VK_SUCCESS)
+                    mapped = NULL;
+            }
+            bool isDevLocal = (memType < RDNA4R.mp.memoryTypeCount) &&
+                              ((RDNA4R.mp.memoryTypes[memType].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u);
+            if (isDevLocal) gm_memory_pool_account_vram(&RDNA4P.core, (int64_t)mr.size);
+            gm_memory_pool_account_logical(&RDNA4P.core, (int64_t)mr.size);
+            a.mem = mem;
+            a.offset = 0u;
+            a.size = mr.size;
+            a.mem_type = memType;
+            a.is_device_local = isDevLocal;
+            a.is_host_imported = true; /* Prevent generic pool recycling of a dedicated VkDeviceMemory. */
+            a.pooled = false;
+            a.mapped = mapped;
+        }
+    } else {
+        bool allowSuballoc = (!dedicated && mr.size <= GM_POOL_SUBALLOC_MAX_BYTES);
+        r = gm_memory_pool_alloc(&RDNA4P.core, memType, (uint64_t)mr.size,
+                                 (uint64_t)(mr.alignment ? mr.alignment : 1u),
+                                 hostMap ? true : false, false, allowSuballoc, &a);
+    }
     if (r != VK_SUCCESS) {
         RDNA4LOG_WARN("rdna4_mem_alloc failed: r=%d mt=%u size=%llu hostMap=%d ded=%d vram=%llu nret=%zu backlog=%llu nrec=%zu nslabs=%zu sub=%llu comp=%llu",
                       (int)r, memType, (unsigned long long)mr.size, hostMap ? 1 : 0, dedicated ? 1 : 0,
@@ -121,10 +187,12 @@ GARNET_INTERNAL RDNA4Buffer *rdna4_mtl4_lookup_buffer(id dev, uint64_t gpuAddr, 
     RDNA4Buffer *found = nil;
     pthread_mutex_lock(&g_bufRegMu);
     for (RDNA4Buffer *b in g_bufReg) {
-        if (!b || !b->_va) continue;
+        if (!b) continue;
+        const uint64_t va = [b rdna4InternalGpuAddress];
+        if (!va) continue;
         if (dev && b->_dev && b->_dev != dev) continue;
-        if (gpuAddr >= b->_va && gpuAddr <= b->_va + b->_len) {
-            uint64_t off = gpuAddr - b->_va;
+        if (gpuAddr >= va && gpuAddr <= va + b->_len) {
+            uint64_t off = gpuAddr - va;
             if (reqBytes > b->_len || off > b->_len - reqBytes) continue;
             found = b;
             if (outOff) *outOff = (VkDeviceSize)off;
@@ -221,7 +289,7 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     if (!RDNA4R.ok || !RDNA4R.coreDev.vk.create_buffer) return self;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
 
-    if (!heap && _sm == MTLStorageModeManaged) {
+    if (!heap && !noCopy && _sm == MTLStorageModeManaged) {
         if (gm_managed_buf_create(&RDNA4R.managedMgr, (uint64_t)vkLen,
                                   (bytes != NULL && len > 0), bytes, &_managed) != VK_SUCCESS) {
             return nil;
@@ -241,10 +309,11 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     BOOL wantHostImport = (noCopy && bytes != NULL && RDNA4R.coreDev.feats.external_memory_host &&
                            vk->get_mem_host_ptr_props != NULL &&
                            (((uintptr_t)bytes & 4095u) == 0u));
+    const BOOL createdWithExt = wantHostImport;
 
-    const uint32_t qfis[2] = { RDNA4R.qfi, RDNA4R.computeQfi };
-    const BOOL concurrentQ = garnet_async_compute_use_concurrent_buffer(
-        RDNA4R.asyncComputeOn ? 1 : 0, RDNA4R.qfi, RDNA4R.computeQfi) ? YES : NO;
+    uint32_t qfis[3];
+    const uint32_t nQfis = gm_collect_buffer_qfis(qfis);
+    const BOOL concurrentQ = (nQfis > 1u);
 
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -252,7 +321,7 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
         .size = vkLen,
         .usage = gm_metal_buffer_usage_flags(),
         .sharingMode = concurrentQ ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
-        .queueFamilyIndexCount = concurrentQ ? 2u : 0u,
+        .queueFamilyIndexCount = concurrentQ ? nQfis : 0u,
         .pQueueFamilyIndices = concurrentQ ? qfis : NULL,
     };
     if (vk->create_buffer(RDNA4R.dev, &bci, NULL, &_buf) != VK_SUCCESS) {
@@ -355,6 +424,22 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     }
 
     if (!heap && !wantHostImport) {
+        if (noCopy && !ro) {
+            /* Writable NoCopy buffer MUST alias caller memory; fail closed instead of dropping writeback. */
+            vk->destroy_buffer(RDNA4R.dev, _buf, NULL);
+            _buf = VK_NULL_HANDLE;
+            return nil;
+        }
+        if (createdWithExt) {
+            /* Recreate VkBuffer without VkExternalMemoryBufferCreateInfo before binding pooled memory. */
+            vk->destroy_buffer(RDNA4R.dev, _buf, NULL);
+            _buf = VK_NULL_HANDLE;
+            bci.pNext = NULL;
+            if (vk->create_buffer(RDNA4R.dev, &bci, NULL, &_buf) != VK_SUCCESS) {
+                return nil;
+            }
+            rdna4_requirements2(_buf, VK_NULL_HANDLE, &mr, &prefersDed, &requiresDed, NO);
+        }
         if (_sm == MTLStorageModePrivate) {
             int mt = gm_vk_find_mem_type(&RDNA4R.mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0u,
                                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
@@ -439,15 +524,15 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     if (!RDNA4R.ok || !RDNA4R.coreDev.vk.create_buffer || heap->_backing.mem == VK_NULL_HANDLE)
         return nil;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
-    const uint32_t qfis[2] = { RDNA4R.qfi, RDNA4R.computeQfi };
-    const BOOL concurrentQ = garnet_async_compute_use_concurrent_buffer(
-        RDNA4R.asyncComputeOn ? 1 : 0, RDNA4R.qfi, RDNA4R.computeQfi) ? YES : NO;
+    uint32_t qfis[3];
+    const uint32_t nQfis = gm_collect_buffer_qfis(qfis);
+    const BOOL concurrentQ = (nQfis > 1u);
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = vkLen,
         .usage = gm_metal_buffer_usage_flags(),
         .sharingMode = concurrentQ ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
-        .queueFamilyIndexCount = concurrentQ ? 2u : 0u,
+        .queueFamilyIndexCount = concurrentQ ? nQfis : 0u,
         .pQueueFamilyIndices = concurrentQ ? qfis : NULL,
     };
     if (vk->create_buffer(RDNA4R.dev, &bci, NULL, &_buf) != VK_SUCCESS) return nil;
@@ -630,9 +715,13 @@ static void gm_ios_cf_release_cb(void *arg) {
 }
 - (BOOL)rdna4ResourceAliasable { return _aliasable; }
 - (void)rdna4ResourceMakeAliasable {
+    _aliasable = YES;
     if (_hpHeap) {
         uint64_t aid = __atomic_exchange_n(&_heapAllocId, 0ull, __ATOMIC_ACQ_REL);
-        if (aid) [(RDNA4Heap *)_hpHeap rdna4Free:aid];
+        if (aid) {
+            uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
+            rdna4_heap_defer_span_free((RDNA4Heap *)_hpHeap, aid, ser);
+        }
     }
 }
 

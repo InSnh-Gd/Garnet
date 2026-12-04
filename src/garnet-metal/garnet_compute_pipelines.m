@@ -42,11 +42,14 @@ static VkResult rdna4_create_compute_pipeline_guarded(
 static pthread_mutex_t rdna4_icb_compute_reg_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSHashTable *rdna4_icb_compute_reg;
 
+GARNET_INTERNAL_EXTERN void gm_v4_desc_buf_layout_forget(VkDescriptorSetLayout dsl);
+
 #define RDNA4_COMP_PSO_CACHE_CAP 256u
 typedef struct {
     char sha[65];
     char label[128];
     uint8_t hasLabel;
+    NSUInteger maxThreads;
     const void *devPtr;
     CFTypeRef pso;   // retained (+1) via CFBridgingRetain; released outside lock via CFBridgingRelease
     uint64_t lru;
@@ -98,7 +101,8 @@ static BOOL rdna4_comp_pso_label_key(NSString *label, char out[128], uint8_t *ha
     return YES;
 }
 
-GARNET_INTERNAL RDNA4ComputePipelineState *rdna4_compute_pso_cache_get_labeled(id dev, id fn, NSString *label) {
+GARNET_INTERNAL RDNA4ComputePipelineState *rdna4_compute_pso_cache_get_keyed(
+    id dev, id fn, NSString *label, NSUInteger maxThreads) {
     if (!dev || !fn || rdna4_comp_pso_cache_disabled()) return nil;
     char lblKey[128];
     uint8_t hasLbl = 0u;
@@ -107,12 +111,14 @@ GARNET_INTERNAL RDNA4ComputePipelineState *rdna4_compute_pso_cache_get_labeled(i
     if (!sha || sha.length != 64u) return nil;
     const char *key = sha.UTF8String;
     if (!key) return nil;
+    const NSUInteger devMax = rdna4_device_caps().invocations;
+    const NSUInteger effMax = (maxThreads > 0u && maxThreads < devMax) ? maxThreads : devMax;
     const void *devPtr = (__bridge const void *)dev;
     RDNA4ComputePipelineState *hit = nil;
     os_unfair_lock_lock(&rdna4_comp_pso_cache_lock);
     for (uint32_t i = 0; i < RDNA4_COMP_PSO_CACHE_CAP; i++) {
         RDNA4CompPSOCacheSlot *s = &rdna4_comp_pso_cache[i];
-        if (!s->pso || s->devPtr != devPtr || s->hasLabel != hasLbl) continue;
+        if (!s->pso || s->devPtr != devPtr || s->hasLabel != hasLbl || s->maxThreads != effMax) continue;
         if (hasLbl && strcmp(s->label, lblKey) != 0) continue;
         RDNA4ComputePipelineState *cand = (__bridge RDNA4ComputePipelineState *)s->pso;
         if (memcmp(s->sha, key, 64u) == 0 && [cand device] == dev) {
@@ -125,7 +131,8 @@ GARNET_INTERNAL RDNA4ComputePipelineState *rdna4_compute_pso_cache_get_labeled(i
     return hit;
 }
 
-GARNET_INTERNAL void rdna4_compute_pso_cache_put_labeled(id dev, id fn, NSString *label, RDNA4ComputePipelineState *pso) {
+GARNET_INTERNAL void rdna4_compute_pso_cache_put_keyed(
+    id dev, id fn, NSString *label, NSUInteger maxThreads, RDNA4ComputePipelineState *pso) {
     if (!dev || !fn || !pso || ![pso rdna4IsCacheable] || rdna4_comp_pso_cache_disabled()) return;
     char lblKey[128];
     uint8_t hasLbl = 0u;
@@ -134,6 +141,8 @@ GARNET_INTERNAL void rdna4_compute_pso_cache_put_labeled(id dev, id fn, NSString
     if (!sha || sha.length != 64u) return;
     const char *key = sha.UTF8String;
     if (!key) return;
+    const NSUInteger devMax = rdna4_device_caps().invocations;
+    const NSUInteger effMax = (maxThreads > 0u && maxThreads < devMax) ? maxThreads : devMax;
     const void *devPtr = (__bridge const void *)dev;
     CFTypeRef retained = CFBridgingRetain(pso);
     CFTypeRef evicted = NULL;
@@ -144,7 +153,7 @@ GARNET_INTERNAL void rdna4_compute_pso_cache_put_labeled(id dev, id fn, NSString
         RDNA4CompPSOCacheSlot *s = &rdna4_comp_pso_cache[i];
         if (!s->pso) { victim = i; break; }
         RDNA4ComputePipelineState *cand = (__bridge RDNA4ComputePipelineState *)s->pso;
-        if (s->devPtr == devPtr && s->hasLabel == hasLbl &&
+        if (s->devPtr == devPtr && s->hasLabel == hasLbl && s->maxThreads == effMax &&
             (!hasLbl || strcmp(s->label, lblKey) == 0) &&
             memcmp(s->sha, key, 64u) == 0 && [cand device] == dev) {
             victim = i;
@@ -158,11 +167,20 @@ GARNET_INTERNAL void rdna4_compute_pso_cache_put_labeled(id dev, id fn, NSString
     slot->sha[64] = '\0';
     memcpy(slot->label, lblKey, sizeof slot->label);
     slot->hasLabel = hasLbl;
+    slot->maxThreads = effMax;
     slot->devPtr = devPtr;
     slot->pso = retained;
     slot->lru = ++rdna4_comp_pso_cache_seq;
     os_unfair_lock_unlock(&rdna4_comp_pso_cache_lock);
     if (evicted) (void)CFBridgingRelease(evicted);
+}
+
+GARNET_INTERNAL RDNA4ComputePipelineState *rdna4_compute_pso_cache_get_labeled(id dev, id fn, NSString *label) {
+    return rdna4_compute_pso_cache_get_keyed(dev, fn, label, 0u);
+}
+
+GARNET_INTERNAL void rdna4_compute_pso_cache_put_labeled(id dev, id fn, NSString *label, RDNA4ComputePipelineState *pso) {
+    rdna4_compute_pso_cache_put_keyed(dev, fn, label, [pso maxTotalThreadsPerThreadgroup], pso);
 }
 
 GARNET_INTERNAL RDNA4ComputePipelineState *rdna4_compute_pso_cache_get(id dev, id fn) {
@@ -205,6 +223,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     NSUInteger _tmType[3];
     BOOL _tmWrite[3];
     uint32_t _tmCount;
+    NSUInteger _maxThreadsPerThreadgroup;
 }
 - (instancetype)initPlaceholderWithDevice:(id)device function:(id)fn {
     if (!(self = [super init])) return nil;
@@ -215,8 +234,9 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     _variants = [NSMutableDictionary dictionary];
     _pm4Variants = [NSMutableDictionary dictionary];
     _icbVariants = [NSMutableDictionary dictionary];
+    _maxThreadsPerThreadgroup = rdna4_device_caps().invocations;
     NSString *sha = rdna4_fn_sha(fn);
-    if (sha) {
+    if (sha.length == 64u) {
         _hsFn = fn;
         _hsLk = rdna4_lk_for(fn);
         NSString *fnLabel = [fn respondsToSelector:@selector(name)] ? [fn name] : @"?";
@@ -242,6 +262,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     rebuilt->_lbl = _lbl;
     rebuilt->_icb = _icb;
     rebuilt->_icbToken = _icbToken;
+    rebuilt->_maxThreadsPerThreadgroup = _maxThreadsPerThreadgroup;
     if (rebuilt->_icb) rdna4_icb_compute_reg_add(rebuilt);
     uintptr_t retained = (uintptr_t)CFBridgingRetain(rebuilt);
     if (!rdna4hs_install(&_realp, retained)) {
@@ -266,7 +287,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
 - (BOOL)rdna4IsCacheable {
     return !_noop && !_icb &&
            !_vft.present && !_rt.ift.table_count && !_rt.ift.handle_count &&
-           !_tracePipeline && !_reflection;
+           !_tracePipeline;
 }
 - (BOOL)rdna4LumaWorkgroup { return _lumaWorkgroup; }
 - (const RDNA4WorkgroupSpec *)rdna4WorkgroupSpec { return &_wgSpec; }
@@ -317,6 +338,9 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
         if (installedLk) rdna4_lk_install(2, nil);
         if (self) {
             if (descriptor.label) _lbl = [descriptor.label copy];
+            NSUInteger devMax = rdna4_device_caps().invocations;
+            NSUInteger reqMax = descriptor.maxTotalThreadsPerThreadgroup;
+            _maxThreadsPerThreadgroup = (reqMax > 0u && reqMax < devMax) ? reqMax : devMax;
             [self rdna4EnableICBForDescriptor:descriptor];
         }
         return self;
@@ -334,6 +358,9 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     if (installedLk) rdna4_lk_install(2, nil);
     if (self) {
         if (descriptor.label) _lbl = [descriptor.label copy];
+        NSUInteger devMax = rdna4_device_caps().invocations;
+        NSUInteger reqMax = descriptor.maxTotalThreadsPerThreadgroup;
+        _maxThreadsPerThreadgroup = (reqMax > 0u && reqMax < devMax) ? reqMax : devMax;
         [self rdna4EnableICBForDescriptor:descriptor];
     }
     return self;
@@ -499,6 +526,8 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     if (!_sm) return nil;
     _spv = spv;
     _isV4 = YES;
+    _useDescBuf = gm_v4_plan_uses_desc_buf(&_v4Plan);
+    _maxThreadsPerThreadgroup = rdna4_device_caps().invocations;
     _pcOff = _v4Plan.push_range_offset;
     _pcSize = _v4Plan.push_range_size;
     strlcpy(_ep, sp->entry[0] ? sp->entry : "main", sizeof _ep);
@@ -765,8 +794,7 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
                 RDNA4R.minSubgroupSize, RDNA4R.maxSubgroupSize,
                 l, &sgCi, &stageFlags, &chainSg);
         }
-        const BOOL useDescBuf = gm_v4_plan_uses_desc_buf(&_v4Plan);
-        _useDescBuf = useDescBuf;
+        const BOOL useDescBuf = _useDescBuf;
         const BOOL captureBinary = (RDNA4R.pipelineBinary && RDNA4R.pm4CacheReady) ? YES : NO;
         rdna4x_v4_pipeline_flags2_t mlasFlags2;
         const void *pipeNext = rdna4x_v4_fill_mlas_create_flags2(
@@ -974,7 +1002,10 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
         if (_traceDsl) vkDestroyDescriptorSetLayout(RDNA4R.dev, _traceDsl, NULL);
         for (NSValue *v in _variants.allValues) vkDestroyPipeline(RDNA4R.dev, (VkPipeline)v.pointerValue, NULL);
         if (_pl) vkDestroyPipelineLayout(RDNA4R.dev, _pl, NULL);
-        if (_dsl) vkDestroyDescriptorSetLayout(RDNA4R.dev, _dsl, NULL);
+        if (_dsl) {
+            gm_v4_desc_buf_layout_forget(_dsl);
+            vkDestroyDescriptorSetLayout(RDNA4R.dev, _dsl, NULL);
+        }
         if (_emptySet) vkDestroyDescriptorSetLayout(RDNA4R.dev, _emptySet, NULL);
         rdna4_argument_tables_destroy(&_argumentTables);
         for (NSValue *v in _owned) rdna4_destroy_sampler((VkSampler)v.pointerValue, NULL);
@@ -1023,9 +1054,20 @@ RDNA4_DNR(RDNA4ComputePipelineState)
 - (uint32_t)pcOffset { return _pcOff; }
 - (int)mode { return _mode; }
 - (const uint32_t *)nominalLocal { return _local; }
-- (void)rdna4SetReflection:(MTLComputePipelineReflection *)reflection { _reflection = reflection; }
-- (id)reflection { return _reflection; }
-- (NSUInteger)maxTotalThreadsPerThreadgroup { return rdna4_device_caps().invocations; }
+- (void)rdna4SetReflection:(MTLComputePipelineReflection *)reflection {
+    [_lock lock];
+    if (!_reflection) _reflection = reflection;
+    [_lock unlock];
+}
+- (id)reflection {
+    [_lock lock];
+    id r = _reflection;
+    [_lock unlock];
+    return r;
+}
+- (NSUInteger)maxTotalThreadsPerThreadgroup {
+    return _maxThreadsPerThreadgroup ?: rdna4_device_caps().invocations;
+}
 - (void)setLabel:(NSString *)labelText { _lbl = [labelText copy]; }
 - (NSString *)label { return _lbl; }
 - (id)device { return _dev; }

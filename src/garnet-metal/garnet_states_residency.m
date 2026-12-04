@@ -140,13 +140,52 @@ GARNET_INTERNAL uint64_t rdna4_v4_sampler_storage_resource_id(id st) {
     return 0ull;
 }
 
+typedef struct {
+    VkSampler samps[5];
+    uint32_t  count;
+} gm_sampler_retire_ctx_t;
+
+static void gm_sampler_retire_cb(void *arg) {
+    gm_sampler_retire_ctx_t *ctx = (gm_sampler_retire_ctx_t *)arg;
+    if (!ctx) return;
+    for (uint32_t i = 0u; i < ctx->count && i < 5u; ++i) {
+        if (ctx->samps[i] != VK_NULL_HANDLE) {
+            gm_sampler_release(&RDNA4R.samplerMgr, ctx->samps[i]);
+        }
+    }
+    free(ctx);
+}
+
+static void gm_sampler_defer_release(const VkSampler *samps, uint32_t count, uint64_t ser) {
+    if (!samps || count == 0u) return;
+    VkSampler nonNull[5];
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < count && n < 5u; ++i) {
+        if (samps[i] != VK_NULL_HANDLE) nonNull[n++] = samps[i];
+    }
+    if (n == 0u) return;
+    uint64_t comp = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
+    if (ser <= comp) {
+        for (uint32_t i = 0u; i < n; ++i) gm_sampler_release(&RDNA4R.samplerMgr, nonNull[i]);
+        return;
+    }
+    gm_sampler_retire_ctx_t *ctx = (gm_sampler_retire_ctx_t *)malloc(sizeof(*ctx));
+    if (!ctx) {
+        for (uint32_t i = 0u; i < n; ++i) gm_sampler_release(&RDNA4R.samplerMgr, nonNull[i]);
+        return;
+    }
+    ctx->count = n;
+    memcpy(ctx->samps, nonNull, n * sizeof(VkSampler));
+    gm_memory_pool_defer_callback(&RDNA4P.core, gm_sampler_retire_cb, ctx, ser);
+}
+
 GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler samp) {
+    uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
     if (idx != 0u) {
-        uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
         gm_bindless_heap_retire(&RDNA4R.samplerBindlessHeap, idx, ser);
     }
     if (samp != VK_NULL_HANDLE) {
-        gm_sampler_release(&RDNA4R.samplerMgr, samp);
+        gm_sampler_defer_release(&samp, 1u, ser);
     }
 }
 
@@ -196,12 +235,13 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
     _smpAlt = VK_NULL_HANDLE;
     _smpAltCmp = VK_NULL_HANDLE;
     pthread_mutex_unlock(&g_smpRegMu);
-    if (slot) rdna4_v4_release_constexpr_sampler(slot, VK_NULL_HANDLE);
-    if (_smp != VK_NULL_HANDLE) gm_sampler_release(&RDNA4R.samplerMgr, _smp);
-    if (_smpCmp != VK_NULL_HANDLE) gm_sampler_release(&RDNA4R.samplerMgr, _smpCmp);
-    if (_smpInt != VK_NULL_HANDLE) gm_sampler_release(&RDNA4R.samplerMgr, _smpInt);
-    if (alt != VK_NULL_HANDLE) gm_sampler_release(&RDNA4R.samplerMgr, alt);
-    if (altCmp != VK_NULL_HANDLE) gm_sampler_release(&RDNA4R.samplerMgr, altCmp);
+    uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
+    if (slot) gm_bindless_heap_retire(&RDNA4R.samplerBindlessHeap, slot, ser);
+    const VkSampler toRelease[5] = { _smp, _smpCmp, _smpInt, alt, altCmp };
+    _smp = VK_NULL_HANDLE;
+    _smpCmp = VK_NULL_HANDLE;
+    _smpInt = VK_NULL_HANDLE;
+    gm_sampler_defer_release(toRelease, 5u, ser);
 }
 
 - (id)device { return _dev; }

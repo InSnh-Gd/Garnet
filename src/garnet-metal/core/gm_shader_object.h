@@ -77,6 +77,7 @@ typedef struct {
     gm_so_key_t key;
     VkShaderEXT shader;
     uint64_t    lru_tick;
+    uint32_t    refcnt;
     bool        occupied;
 } gm_so_cache_entry_t;
 
@@ -161,11 +162,13 @@ void     gm_so_mgr_set_serial(gm_so_mgr_t *mgr, uint64_t current_serial);
 bool     gm_so_mgr_retire(gm_so_mgr_t *mgr, VkShaderEXT shader, uint64_t retire_serial);
 uint32_t gm_so_mgr_reap(gm_so_mgr_t *mgr, uint64_t completed_serial);
 
-/* Per-stage independent VkShaderEXT fetch/compile with binary disk cache reload & save. */
+/* Per-stage independent VkShaderEXT fetch/compile with binary disk cache reload & save.
+ * Increments entry refcnt on success; callers MUST pair with gm_so_release_stage(). */
 VkResult gm_so_get_or_create_stage(gm_so_mgr_t *mgr,
                                    const gm_so_stage_desc_t *desc,
                                    VkShaderEXT *out_shader,
                                    bool *out_from_binary_cache);
+void     gm_so_release_stage(gm_so_mgr_t *mgr, VkShaderEXT shader);
 
 /* Linked-stage fallback (e.g. VS+FS or Task+Mesh created with LINK_STAGE_BIT_EXT).
  * Caller owns returned handles and destroys them with gm_so_destroy_shader(). */

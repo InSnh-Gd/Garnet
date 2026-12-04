@@ -215,6 +215,7 @@ static void test_lru_eviction_and_eds3_dirty_tracking(void) {
         VkShaderEXT sh = VK_NULL_HANDLE;
         assert(gm_so_get_or_create_stage(&mgr, &d, &sh, NULL) == VK_SUCCESS);
         assert(sh != VK_NULL_HANDLE);
+        gm_so_release_stage(&mgr, sh);
     }
     assert(mgr.evictions == 16u);
     assert(mgr.deferred_retirements == 16u);
@@ -226,6 +227,44 @@ static void test_lru_eviction_and_eds3_dirty_tracking(void) {
     assert(gm_so_mgr_reap(&mgr, 10u) == 16u);
     assert(mgr.reaped_shaders == 16u);
     assert(mock_vk_live_count(&mv, 8u) == GM_SO_CACHE_CAP);
+
+    /* Refcount pin regression: when all GM_SO_CACHE_CAP entries are actively held
+     * (refcnt > 0), LRU eviction MUST refuse to evict them (no UAF on live PSOs). */
+    {
+        gm_so_mgr_t pinned_mgr;
+        gm_so_mgr_init(&pinned_mgr, &dev);
+        VkShaderEXT pinned[GM_SO_CACHE_CAP];
+        for (uint32_t i = 0u; i < GM_SO_CACHE_CAP; ++i) {
+            uint32_t spv[4] = { 0x07230203u, 0x00010500u, 0x10000u + i, i ^ 0xA5A5A5A5u };
+            gm_so_stage_desc_t d = {
+                .stage = GM_SO_STAGE_FRAGMENT,
+                .spirv_words = spv, .spirv_bytes = sizeof(spv),
+                .entry_point = "main", .layout_hash = 0x10000u + i,
+            };
+            assert(gm_so_get_or_create_stage(&pinned_mgr, &d, &pinned[i], NULL) == VK_SUCCESS);
+            assert(pinned[i] != VK_NULL_HANDLE);
+        }
+        uint32_t extra_spv[4] = { 0x07230203u, 0x00010500u, 0x99999u, 0x11111u };
+        gm_so_stage_desc_t extra_d = {
+            .stage = GM_SO_STAGE_FRAGMENT,
+            .spirv_words = extra_spv, .spirv_bytes = sizeof(extra_spv),
+            .entry_point = "main", .layout_hash = 0x99999u,
+        };
+        VkShaderEXT extra_sh = VK_NULL_HANDLE;
+        assert(gm_so_get_or_create_stage(&pinned_mgr, &extra_d, &extra_sh, NULL) == VK_ERROR_OUT_OF_POOL_MEMORY);
+        assert(extra_sh == VK_NULL_HANDLE);
+        assert(pinned_mgr.evictions == 0u);
+        /* Releasing one slot makes it eligible for eviction without touching pinned entries. */
+        gm_so_release_stage(&pinned_mgr, pinned[0]);
+        assert(gm_so_get_or_create_stage(&pinned_mgr, &extra_d, &extra_sh, NULL) == VK_SUCCESS);
+        assert(extra_sh != VK_NULL_HANDLE);
+        assert(pinned_mgr.evictions == 1u);
+        gm_so_release_stage(&pinned_mgr, extra_sh);
+        for (uint32_t i = 1u; i < GM_SO_CACHE_CAP; ++i) {
+            gm_so_release_stage(&pinned_mgr, pinned[i]);
+        }
+        gm_so_mgr_destroy(&pinned_mgr);
+    }
 
     /* Specialization constant collision regression: identical pData bytes with different
      * constantID (or different offset/size) MUST produce distinct keys & VkShaderEXT handles! */

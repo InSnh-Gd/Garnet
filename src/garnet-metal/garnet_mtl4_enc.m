@@ -313,7 +313,7 @@ API_AVAILABLE(macos(26.0))
     if (!garnet_radv_v021_mtl4_v4_fast_eligible(&gate, sp)) return NO;
     if (!rdna4_mtl4_v4_slots_ok(args, 1)) return NO;
     if (args->textures > 0u) {
-        RDNA4Texture * __unsafe_unretained texes[RDNA4MTL4_MAX_TEXTURES];
+        RDNA4Texture *texes[RDNA4MTL4_MAX_TEXTURES];
         uint32_t ntex = 0u;
         for (uint32_t i = 0u; i < args->textures && i < RDNA4MTL4_MAX_TEXTURES; ++i) {
             rdna4mtl4_binding b = {0};
@@ -769,7 +769,7 @@ static const MTLRenderStages rdna4_mtl4_render_stages[] API_AVAILABLE(macos(26.0
     if (!garnet_radv_v021_mtl4_v4_fast_eligible(&gate, sp)) return NO;
     if (!rdna4_mtl4_v4_slots_ok(args, stage == 0u ? 1 : 0)) return NO;
     if (args->textures > 0u) {
-        RDNA4Texture * __unsafe_unretained texes[RDNA4MTL4_MAX_TEXTURES];
+        RDNA4Texture *texes[RDNA4MTL4_MAX_TEXTURES];
         uint32_t ntex = 0u;
         for (uint32_t i = 0u; i < args->textures && i < RDNA4MTL4_MAX_TEXTURES; ++i) {
             rdna4mtl4_binding b = {0};
