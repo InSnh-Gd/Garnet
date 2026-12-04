@@ -1,5 +1,5 @@
 // dcn_audio.h: Kernel runtime controller and IORegistry telemetry publisher for
-// DCN 4.01 DP/HDMI display audio (gated behind opt-in boot-arg `garnet-audio=1`).
+// DCN 4.01 DP/HDMI display audio (default ON; `garnet-audio=0` disables).
 #pragma once
 
 #include <stddef.h>

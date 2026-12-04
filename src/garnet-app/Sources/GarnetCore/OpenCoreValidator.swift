@@ -2287,7 +2287,7 @@ public enum OpenCoreValidator {
           - garnet-fb30=<0|1>     Controls 10-bit RGB30 framebuffer mode (=0 forces 8-bit).
           - garnet-hdradv=<0|1>   Controls HDR capability advertisement (=0 disables HDR advertisement).
           - garnet-hdr10=<0|1>    Controls HDR10 ST2084/BT.2020 signaling (=0 disables HDR10 output).
-          - garnet-audio=1 / =0   Opt-in DCN 4.0.1 DisplayPort/HDMI display audio output (default OFF; =0 disables).
+          - garnet-audio=1 / =0   DCN 4.0.1 DisplayPort/HDMI display audio output (default ON; =0 disables).
           - garnet-vrr=1 / =0     Opt-in DCN 4.0.1 Variable Refresh Rate / FreeSync (default OFF; =0 disables).
           - garnet-hdmi-frl=1 / =0 Opt-in HDMI 2.1 Fixed Rate Link modeset (default OFF; =0 disables).
           - garnet-dual-display=1 / =0 Experimental automatic DP + HDMI simultaneous dual display (default OFF; =0 or removing reverts cleanly; primary DP stays isolated if HDMI is absent or unsupported).

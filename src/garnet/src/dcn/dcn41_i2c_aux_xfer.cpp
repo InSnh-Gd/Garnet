@@ -86,6 +86,7 @@ bool acquire_ddc_fast_lease(uint64_t *tokenOut) {
 struct DcI2cKernelCookie {
     IOLock  *lock = nullptr;
     uint64_t txnToken = 0u;
+    bool     locked = false;
     bool     txnHeld = false;
 };
 
@@ -93,6 +94,7 @@ void i2c_cb_lock(void *c) {
     auto *k = static_cast<DcI2cKernelCookie *>(c);
     if (!k) return;
     if (k->lock) IOLockLock(k->lock);
+    k->locked = true;
     k->txnToken = 0u;
     k->txnHeld = acquire_ddc_fast_lease(&k->txnToken);
 }
@@ -105,6 +107,7 @@ void i2c_cb_unlock(void *c) {
         k->txnToken = 0u;
     }
     k->txnHeld = false;
+    k->locked = false;
     if (k->lock) IOLockUnlock(k->lock);
 }
 
@@ -133,7 +136,7 @@ void common_cb_sleep_ms(void *, uint32_t ms) {
 
 bool i2c_cb_preempted(void *c) {
     const auto *k = static_cast<const DcI2cKernelCookie *>(c);
-    if (!k || !k->txnHeld) return true;
+    if (!k || (k->locked && !k->txnHeld)) return true;
     return __atomic_load_n(&gTransportShuttingDown, __ATOMIC_ACQUIRE) != 0u ||
            !__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE);
 }
@@ -169,6 +172,7 @@ struct DpAuxKernelCookie {
     IOLock  *lock = nullptr;
     uint8_t  auxInst = 0u;
     uint64_t txnToken = 0u;
+    bool     locked = false;
     bool     txnHeld = false;
 };
 
@@ -176,6 +180,7 @@ void aux_cb_lock(void *c) {
     auto *k = static_cast<DpAuxKernelCookie *>(c);
     if (!k) return;
     if (k->lock) IOLockLock(k->lock);
+    k->locked = true;
     k->txnToken = 0u;
     k->txnHeld = acquire_ddc_fast_lease(&k->txnToken);
 }
@@ -188,6 +193,7 @@ void aux_cb_unlock(void *c) {
         k->txnToken = 0u;
     }
     k->txnHeld = false;
+    k->locked = false;
     if (k->lock) IOLockUnlock(k->lock);
 }
 
@@ -208,7 +214,7 @@ bool aux_cb_wr_seg2(void *c, uint32_t off, uint32_t val) {
 
 bool aux_cb_preempted(void *c) {
     const auto *k = static_cast<const DpAuxKernelCookie *>(c);
-    if (!k || !k->txnHeld) return true;
+    if (!k || (k->locked && !k->txnHeld)) return true;
     if (__atomic_load_n(&gTransportShuttingDown, __ATOMIC_ACQUIRE) != 0u ||
         !__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) {
         return true;

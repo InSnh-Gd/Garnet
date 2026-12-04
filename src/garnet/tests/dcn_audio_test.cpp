@@ -87,8 +87,8 @@ void buildCtaAudioExt(uint8_t ext[128], bool basicAudio,
 }
 
 void testBootArgGate() {
-	assert(!rdna4audio::boot_arg_enabled(false, 0u));
-	assert(!rdna4audio::boot_arg_enabled(false, 1u));
+	assert(rdna4audio::boot_arg_enabled(false, 0u));
+	assert(rdna4audio::boot_arg_enabled(false, 1u));
 	assert(!rdna4audio::boot_arg_enabled(true, 0u));
 	assert(rdna4audio::boot_arg_enabled(true, 1u));
 	assert(rdna4audio::boot_arg_enabled(true, 2u));

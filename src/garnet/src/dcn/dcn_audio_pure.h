@@ -13,9 +13,9 @@
 
 namespace rdna4audio {
 
-// ---- Opt-in boot-arg policy (`garnet-audio=1`, default OFF) ----
+// ---- Boot-arg policy (default ON; `garnet-audio=0` disables) ----
 inline bool boot_arg_enabled(bool present, uint32_t value) {
-	return present && value != 0u;
+	return !present || value != 0u;
 }
 
 // ---- DCN 4.01 audio register offsets (DMU segment 2, dcn_4_1_0_offset.h) ----
