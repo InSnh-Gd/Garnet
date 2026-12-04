@@ -251,7 +251,10 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
     }
 }
 
-@implementation RDNA4RenderPipelineState
+@implementation RDNA4RenderPipelineState {
+    BOOL _hasDynStride;
+    BOOL _usesViewportWithCount;
+}
 
 + (void)load {
     const char *n[] = { "MTLRenderPipelineState" };
@@ -1137,10 +1140,15 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
         VkVertexInputBindingDivisorDescriptionEXT vtxDivs[RDNA4X_V4_MAX_VTX_BINDINGS];
         VkVertexInputAttributeDescription vtxAttrs[RDNA4X_V4_MAX_VTX_ATTRS];
         uint32_t nvb = 0u, ndiv = 0u, nva = 0u;
+        BOOL hasDynStride = NO;
         for (uint32_t i = 0u; i < merged.nvtx_bindings && i < RDNA4X_V4_MAX_VTX_BINDINGS; ++i) {
             const uint32_t mSlot = merged.vtx_bindings[i].buffer_index;
             MTLVertexBufferLayoutDescriptor *ld = (d.vertexDescriptor && mSlot < 31u)
                 ? d.vertexDescriptor.layouts[mSlot] : nil;
+            BOOL isDyn = (merged.vtx_bindings[i].dynamic_stride != 0u ||
+                          merged.vtx_bindings[i].stride == RDNA4X_V4_STRIDE_DYNAMIC ||
+                          (ld && ld.stride == MTLBufferLayoutStrideDynamic));
+            if (isDyn) hasDynStride = YES;
             VkVertexInputRate rate = merged.vtx_bindings[i].per_instance
                 ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX;
             if (ld && ld.stepFunction == MTLVertexStepFunctionConstant && RDNA4R.vertexZeroDivisor) {
@@ -1163,7 +1171,7 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
             }
             vtxBinds[nvb++] = (VkVertexInputBindingDescription){
                 .binding = merged.vtx_bindings[i].binding,
-                .stride = merged.vtx_bindings[i].stride,
+                .stride = isDyn ? 0u : merged.vtx_bindings[i].stride,
                 .inputRate = rate,
             };
         }
@@ -1201,9 +1209,14 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
             .pNext = &tdo,
             .patchControlPoints = 1u,
         };
+        const BOOL useVpWithCount = (RDNA4R.coreDev.vk.cmd_set_viewport_with_count != NULL &&
+                                     RDNA4R.coreDev.vk.cmd_set_scissor_with_count != NULL);
+        _usesViewportWithCount = useVpWithCount;
+        _hasDynStride = (hasDynStride && nvb > 0u) ? YES : NO;
         VkPipelineViewportStateCreateInfo vps = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
-            .viewportCount = 1u, .scissorCount = 1u,
+            .viewportCount = useVpWithCount ? 0u : 1u,
+            .scissorCount = useVpWithCount ? 0u : 1u,
         };
         VkPipelineRasterizationStateCreateInfo rs = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
@@ -1249,10 +1262,11 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
             .pAttachments = nColors ? blends : NULL,
         };
 
-        VkDynamicState kDynStates[24];
+        VkDynamicState kDynStates[26];
         uint32_t nDyn = 0u;
-        kDynStates[nDyn++] = VK_DYNAMIC_STATE_VIEWPORT;
-        kDynStates[nDyn++] = VK_DYNAMIC_STATE_SCISSOR;
+        kDynStates[nDyn++] = useVpWithCount ? VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT : VK_DYNAMIC_STATE_VIEWPORT;
+        kDynStates[nDyn++] = useVpWithCount ? VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT : VK_DYNAMIC_STATE_SCISSOR;
+        if (_hasDynStride)                 kDynStates[nDyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
         kDynStates[nDyn++] = VK_DYNAMIC_STATE_BLEND_CONSTANTS;
         kDynStates[nDyn++] = VK_DYNAMIC_STATE_DEPTH_BIAS;
         kDynStates[nDyn++] = VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK;
@@ -1499,6 +1513,8 @@ rpso_insert_cache:
 - (uint32_t)rdna4MaxVertexAmplificationCount { return _maxAmp ? _maxAmp : 1u; }
 - (BOOL)rdna4IsV4 { return (_vbind != nil || _fbind != nil); }
 - (BOOL)rdna4HasAddressRegistry { return _hasAddressRegistry; }
+- (BOOL)rdna4HasDynamicVertexStride { return _hasDynStride; }
+- (BOOL)rdna4UsesViewportWithCount { return _usesViewportWithCount; }
 - (const rdna4x_v4_bind_plan_t *)rdna4V4Plan { return _vbind ? &_vbind->_plan : (_fbind ? &_fbind->_plan : NULL); }
 - (RDNA4RenderPipelineState *)rdna4Real { return self; }
 - (uint32_t)rdna4DSKey:(const RDNA4DSInfo *)dsi {

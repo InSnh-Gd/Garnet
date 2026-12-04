@@ -780,17 +780,18 @@ static RDNA4SamplerState *gm_slots_lookup_samp(const gm_stage_slots_t *slots, ui
     return rid ? rdna4_v4_lookup_sampler(rid, dev) : nil;
 }
 
-GARNET_INTERNAL BOOL gm_v4_fill_set0_desc_buf_slice(id dev,
-                                                    VkDescriptorSetLayout dsl,
-                                                    const rdna4x_v4_bind_plan_t *plan,
-                                                    const gm_stage_slots_t *vSlots,
-                                                    const gm_stage_slots_t *fSlots,
-                                                    const gm_stage_slots_t *cSlots,
-                                                    rdna4x_v4_stage_inputs_t *vIn,
-                                                    rdna4x_v4_stage_inputs_t *fIn,
-                                                    rdna4x_v4_stage_inputs_t *cIn,
-                                                    gm_db_slice_t *outSlice,
-                                                    uint32_t *outBufIdx) {
+static BOOL gm_v4_fill_set0_desc_buf_slice_ex(id dev,
+                                              VkDescriptorSetLayout dsl,
+                                              const rdna4x_v4_bind_plan_t *plan,
+                                              const gm_stage_slots_t *vSlots,
+                                              const gm_stage_slots_t *fSlots,
+                                              const gm_stage_slots_t *cSlots,
+                                              rdna4x_v4_stage_inputs_t *vIn,
+                                              rdna4x_v4_stage_inputs_t *fIn,
+                                              rdna4x_v4_stage_inputs_t *cIn,
+                                              const VkImageView colorAttViews[8],
+                                              gm_db_slice_t *outSlice,
+                                              uint32_t *outBufIdx) {
     if (outSlice) memset(outSlice, 0, sizeof(*outSlice));
     if (outBufIdx) *outBufIdx = 0u;
     if (!RDNA4R.ok || !plan || dsl == VK_NULL_HANDLE || !outSlice) return NO;
@@ -866,22 +867,35 @@ GARNET_INTERNAL BOOL gm_v4_fill_set0_desc_buf_slice(id dev,
                                          ty, bufVa, rng, VK_FORMAT_UNDEFINED)) {
                 return NO;
             }
+        } else if (ty == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+            VkImageView iv = (colorAttViews && b->slot_index < 8u) ? colorAttViews[b->slot_index] : VK_NULL_HANDLE;
+            if (iv == VK_NULL_HANDLE) {
+                RDNA4Texture *dt = rdna4_dummy_texture_read(dev);
+                iv = dt ? dt->_view : VK_NULL_HANDLE;
+            }
+            if (iv == VK_NULL_HANDLE) return NO;
+            if (!gm_db_write_image_desc(&RDNA4R.descBufMgr, &slice, bindOff,
+                                        ty, iv, VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE)) {
+                return NO;
+            }
         } else if (ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
-                   ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
-                   ty == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+                   ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
             RDNA4Texture *tex = gm_slots_lookup_tex(slots, b->slot_index, dev);
             if (!tex || tex->_view == VK_NULL_HANDLE) {
                 tex = (ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
                     ? rdna4_dummy_texture_write(dev) : rdna4_dummy_texture_read(dev);
             }
             if (!tex || tex->_view == VK_NULL_HANDLE) return NO;
+            VkImageView useView = (ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                ? ([tex rdna4StorageViewForMip:0u] ?: tex->_view)
+                : tex->_view;
             VkImageLayout lay = (ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
                 ? VK_IMAGE_LAYOUT_GENERAL
                 : ((tex->_layout == VK_IMAGE_LAYOUT_GENERAL)
                        ? VK_IMAGE_LAYOUT_GENERAL
                        : rdna4_use_layout(tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
             if (!gm_db_write_image_desc(&RDNA4R.descBufMgr, &slice, bindOff,
-                                        ty, tex->_view, lay, VK_NULL_HANDLE)) {
+                                        ty, useView, lay, VK_NULL_HANDLE)) {
                 return NO;
             }
         } else if (ty == VK_DESCRIPTOR_TYPE_SAMPLER) {
@@ -939,6 +953,21 @@ GARNET_INTERNAL BOOL gm_v4_fill_set0_desc_buf_slice(id dev,
     return YES;
 }
 
+GARNET_INTERNAL BOOL gm_v4_fill_set0_desc_buf_slice(id dev,
+                                                    VkDescriptorSetLayout dsl,
+                                                    const rdna4x_v4_bind_plan_t *plan,
+                                                    const gm_stage_slots_t *vSlots,
+                                                    const gm_stage_slots_t *fSlots,
+                                                    const gm_stage_slots_t *cSlots,
+                                                    rdna4x_v4_stage_inputs_t *vIn,
+                                                    rdna4x_v4_stage_inputs_t *fIn,
+                                                    rdna4x_v4_stage_inputs_t *cIn,
+                                                    gm_db_slice_t *outSlice,
+                                                    uint32_t *outBufIdx) {
+    return gm_v4_fill_set0_desc_buf_slice_ex(dev, dsl, plan, vSlots, fSlots, cSlots,
+                                             vIn, fIn, cIn, NULL, outSlice, outBufIdx);
+}
+
 /* Populate Set-0 descriptors for all descriptor types and update buf_desc_residual in stage inputs. */
 static BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, id dev,
                                    VkCommandBuffer cmd, VkPipelineBindPoint bp,
@@ -965,10 +994,10 @@ static BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, id dev,
         vk->get_descriptor_set_layout_size && vk->get_descriptor_set_layout_binding_offset) {
         gm_db_slice_t slice;
         uint32_t bufIdx = 0u;
-        BOOL filled = gm_v4_fill_set0_desc_buf_slice(dev, dsl, plan,
-                                                     vSlots, fSlots, cSlots,
-                                                     vIn, fIn, cIn,
-                                                     &slice, &bufIdx);
+        BOOL filled = gm_v4_fill_set0_desc_buf_slice_ex(dev, dsl, plan,
+                                                        vSlots, fSlots, cSlots,
+                                                        vIn, fIn, cIn, colorAttViews,
+                                                        &slice, &bufIdx);
         if (gm_db_select_draw_path(&RDNA4R.descBufMgr, filled ? true : false) != GM_DB_MODE_DESCRIPTOR_BUFFER) {
             if (cb) {
                 [cb rdna4Fail:rdna4_err(88, @"descriptor buffer ring exhausted or descriptor write failed")];
@@ -1223,6 +1252,17 @@ static BOOL gm_v4_prepare_stage_arg_spill(RDNA4CommandBuffer *cb, id dev,
     }
     if (sp && sp->argument_table_size > 0u && inCopy->arg_table_addr == 0ull && dev) {
         NSUInteger sz = (NSUInteger)((sp->argument_table_size + 15u) & ~15u);
+        if (cb && cb->_bytesRing.pool && sz <= GM_BYTES_RING_INLINE_MAX) {
+            static const uint8_t kArgZero[GM_BYTES_RING_INLINE_MAX];
+            gm_bytes_slice_t sl;
+            uint64_t doneSer = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
+            if (gm_bytes_ring_alloc(&cb->_bytesRing, kArgZero, (uint64_t)sz, doneSer, &sl) &&
+                sl.mapped && sl.gpu_va != 0ull) {
+                inCopy->arg_table_addr = sl.gpu_va;
+                if (argPtrOut) *argPtrOut = (uint8_t *)sl.mapped;
+                return YES;
+            }
+        }
         RDNA4Buffer *ab = [[RDNA4Buffer alloc] initWithDevice:dev length:sz
                                                       options:MTLResourceStorageModeShared
                                                         bytes:NULL noCopy:NO readOnly:NO heap:nil];
@@ -1637,19 +1677,270 @@ GARNET_INTERNAL void rdna4_argument_scan_prepared_destroy(RDNA4ArgumentScanPrepa
     memset(scan, 0, sizeof(*scan));
 }
 
+typedef struct {
+    uint32_t value[RDNA4_AS_ROOTS];
+    size_t count;
+    uint64_t dynamicMask;
+} RDNA4ArgumentScanRoots;
+
+static BOOL rdna4_argument_scan_root_add(RDNA4ArgumentScanRoots *roots,
+                                         uint64_t value,
+                                         NSError **error) {
+    if (value >= RDNA4_AS_ROOTS) {
+        if (error) {
+            *error = rdna4_err(49, [NSString stringWithFormat:@"argument scan root %llu is outside 0..%u",
+                                    (unsigned long long)value, RDNA4_AS_ROOTS - 1u]);
+        }
+        return NO;
+    }
+    for (size_t i = 0; i < roots->count; ++i) {
+        if (roots->value[i] == (uint32_t)value) return YES;
+    }
+    roots->value[roots->count++] = (uint32_t)value;
+    return YES;
+}
+
+static void rdna4_argument_scan_field_add(NSMutableData *fields,
+                                          uint32_t root, uint32_t kind,
+                                          uint64_t offset, uint64_t count,
+                                          uint64_t stride, uint32_t known) {
+    rdna4_argument_scan_reflection_field field = {
+        .root = root,
+        .kind = kind,
+        .count_known = known,
+        .writable = 1,
+        .field_offset = offset,
+        .count = count,
+        .stride = stride ? stride : RDNA4_AS_TOKEN_BYTES,
+    };
+    [fields appendBytes:&field length:sizeof(field)];
+}
+
+static BOOL rdna4_argument_scan_optional_u64(id value, uint64_t *out) {
+    return value && value != [NSNull null] && rdna4_number_u64((__bridge CFTypeRef)value, out);
+}
+
+static BOOL rdna4_argument_scan_optional_stride(id descriptor, id source, uint64_t *stride) {
+    uint64_t candidate = 0;
+    BOOL present = NO;
+    if ([descriptor isKindOfClass:[NSDictionary class]]) {
+        present = rdna4_argument_scan_optional_u64(
+            descriptor[@"array_stride"] ?: descriptor[@"element_stride"] ?: descriptor[@"stride"],
+            &candidate);
+    }
+    if (!present && [source isKindOfClass:[NSDictionary class]]) {
+        present = rdna4_argument_scan_optional_u64(
+            source[@"array_stride"] ?: source[@"element_stride"] ?: source[@"record_stride"] ?: source[@"stride"],
+            &candidate);
+    }
+    if (!present) return YES;
+    if (candidate < RDNA4_AS_TOKEN_BYTES || (candidate % RDNA4_AS_TOKEN_BYTES) != 0u) return NO;
+    *stride = candidate;
+    return YES;
+}
+
+static BOOL rdna4_argument_scan_collect_metadata(NSDictionary *metadata,
+                                                 NSMutableData *fields,
+                                                 RDNA4ArgumentScanRoots *roots,
+                                                 BOOL includeFields,
+                                                 NSError **error) {
+    if (!metadata) return YES;
+    if (![metadata isKindOfClass:[NSDictionary class]]) {
+        if (error) *error = rdna4_err(49, @"argument scan metadata is not an object");
+        return NO;
+    }
+    id bindings = metadata[@"bindings"];
+    if (bindings && ![bindings isKindOfClass:[NSArray class]]) {
+        if (error) *error = rdna4_err(49, @"argument scan bindings are not an array");
+        return NO;
+    }
+    id declaredRoots = metadata[@"argument_buffer_roots"];
+    if (declaredRoots) {
+        uint64_t version = 0, previous = 0;
+        if (![declaredRoots isKindOfClass:[NSArray class]] ||
+            !rdna4_number_u64((__bridge CFTypeRef)metadata[@"trimmed_from_reflection_version"], &version) ||
+            version != 66) {
+            if (error) *error = rdna4_err(49, @"invalid declared argument-buffer roots");
+            return NO;
+        }
+        BOOL first = YES;
+        for (id value in declaredRoots) {
+            uint64_t root = 0;
+            BOOL matched = NO;
+            if (!rdna4_number_u64((__bridge CFTypeRef)value, &root) ||
+                root >= RDNA4_AS_ROOTS || (!first && root <= previous)) {
+                if (error) *error = rdna4_err(49, @"invalid declared argument-buffer root index");
+                return NO;
+            }
+            for (id row in bindings) {
+                uint64_t index = 0, param = 0, set = 0, binding = 0, count = 0;
+                if (![row isKindOfClass:[NSDictionary class]] ||
+                    ![row[@"descriptor"] isKindOfClass:[NSDictionary class]]) continue;
+                id descriptor = row[@"descriptor"];
+                matched |= [row[@"kind"] isEqual:@"Buffer"] &&
+                    rdna4_number_u64((__bridge CFTypeRef)row[@"metal_index"], &index) && index == root &&
+                    rdna4_number_u64((__bridge CFTypeRef)row[@"param_index"], &param) &&
+                    rdna4_number_u64((__bridge CFTypeRef)descriptor[@"set"], &set) && set == 0 &&
+                    rdna4_number_u64((__bridge CFTypeRef)descriptor[@"binding"], &binding) && binding == root &&
+                    rdna4_number_u64((__bridge CFTypeRef)descriptor[@"count"], &count) && count == 1;
+            }
+            if (!matched || !rdna4_argument_scan_root_add(roots, root, error)) {
+                if (error) *error = rdna4_err(49, @"declared argument-buffer root has no matching buffer");
+                return NO;
+            }
+            first = NO;
+            previous = root;
+        }
+    }
+    for (id binding in bindings) {
+        if (![binding isKindOfClass:[NSDictionary class]]) {
+            if (error) *error = rdna4_err(49, @"argument scan contains a non-object binding");
+            return NO;
+        }
+        NSString *bindingKind = binding[@"kind"];
+        if (![bindingKind isKindOfClass:[NSString class]]) continue;
+        uint32_t kind = RDNA4_AS_KIND_UNKNOWN;
+        if ([bindingKind isEqual:@"EmbeddedArgBufferTexture"])
+            kind = RDNA4_AS_KIND_TEXTURE;
+        else if ([bindingKind isEqual:@"EmbeddedArgBufferSampler"])
+            kind = RDNA4_AS_KIND_SAMPLER;
+        else if ([bindingKind isEqual:@"EmbeddedArgBufferBuffer"])
+            kind = RDNA4_AS_KIND_BUFFER;
+        else
+            continue;
+
+        id source = binding[@"embedded_source"];
+        uint64_t root = 0, offset = 0;
+        if (![source isKindOfClass:[NSDictionary class]] ||
+            !rdna4_number_u64((__bridge CFTypeRef)source[@"buffer_index"], &root) ||
+            !rdna4_argument_scan_root_add(roots, root, error)) {
+            if (error) {
+                *error = rdna4_err(49, [NSString stringWithFormat:@"%@ has no valid argument-buffer root",
+                                        bindingKind]);
+            }
+            return NO;
+        }
+        BOOL validOffset = rdna4_number_u64((__bridge CFTypeRef)source[@"field_offset"], &offset) &&
+                           !(offset & (RDNA4_AS_TOKEN_BYTES - 1u));
+        if (!includeFields) continue;
+
+        id descriptor = binding[@"descriptor"];
+        uint64_t count = 0, stride = RDNA4_AS_TOKEN_BYTES;
+        BOOL countKnown = NO;
+        if (kind == RDNA4_AS_KIND_BUFFER &&
+            (![descriptor isKindOfClass:[NSDictionary class]] ||
+             !rdna4_number_u64((__bridge CFTypeRef)descriptor[@"count"], &count))) {
+            count = 1;
+            countKnown = YES;
+        } else if ([descriptor isKindOfClass:[NSDictionary class]] &&
+                   rdna4_number_u64((__bridge CFTypeRef)descriptor[@"count"], &count) && count) {
+            countKnown = YES;
+        }
+        if (!rdna4_argument_scan_optional_stride(descriptor, source, &stride)) countKnown = NO;
+        if (validOffset && countKnown) {
+            rdna4_argument_scan_field_add(fields, (uint32_t)root, kind, offset, count, stride, 1);
+        } else {
+            rdna4_argument_scan_field_add(fields, (uint32_t)root, kind, 0, 0, stride, 0);
+        }
+    }
+
+    id reflectedFields = metadata[@"argument_buffer_fields"];
+    if (reflectedFields && ![reflectedFields isKindOfClass:[NSArray class]]) {
+        if (error) *error = rdna4_err(49, @"argument_buffer_fields is not an array");
+        return NO;
+    }
+    for (id row in reflectedFields) {
+        uint64_t root = 0, offset = 0;
+        if (![row isKindOfClass:[NSDictionary class]] ||
+            !rdna4_number_u64((__bridge CFTypeRef)row[@"buffer_index"], &root) ||
+            !rdna4_argument_scan_root_add(roots, root, error)) {
+            if (error) *error = rdna4_err(49, @"argument_buffer_fields contains an invalid root");
+            return NO;
+        }
+        if (!includeFields) continue;
+        id resourceBufferIndex = row[@"resource_buffer_index"];
+        uint64_t resourceBuffer = 0;
+        BOOL bufferField = resourceBufferIndex && resourceBufferIndex != [NSNull null] &&
+                           rdna4_number_u64((__bridge CFTypeRef)resourceBufferIndex, &resourceBuffer);
+        (void)resourceBuffer;
+        if (!bufferField) continue;
+        id countValue = row[@"array_count"] ?: row[@"element_count"];
+        id strideValue = row[@"array_stride"] ?: row[@"element_stride"] ?:
+                         row[@"record_stride"] ?: row[@"stride"];
+        uint64_t count = 1, stride = RDNA4_AS_TOKEN_BYTES;
+        BOOL countKnown = YES;
+        if (countValue && (!rdna4_argument_scan_optional_u64(countValue, &count) || !count))
+            countKnown = NO;
+        if (strideValue && (!rdna4_argument_scan_optional_u64(strideValue, &stride) ||
+                            stride < RDNA4_AS_TOKEN_BYTES || (stride % RDNA4_AS_TOKEN_BYTES) != 0u))
+            countKnown = NO;
+        if (rdna4_number_u64((__bridge CFTypeRef)row[@"field_offset"], &offset) &&
+            !(offset & (RDNA4_AS_TOKEN_BYTES - 1u)) && countKnown) {
+            rdna4_argument_scan_field_add(fields, (uint32_t)root, RDNA4_AS_KIND_BUFFER,
+                                          offset, count, stride, 1);
+        } else {
+            rdna4_argument_scan_field_add(fields, (uint32_t)root, RDNA4_AS_KIND_UNKNOWN,
+                                          0, 0, stride, 0);
+        }
+    }
+
+    id table = metadata[@"argument_resource_tables"];
+    if (table && ![table isKindOfClass:[NSDictionary class]]) {
+        if (error) *error = rdna4_err(49, @"argument_resource_tables is not an object");
+        return NO;
+    }
+    id tableRoots = [table isKindOfClass:[NSDictionary class]] ? table[@"roots"] : nil;
+    if (tableRoots && ![tableRoots isKindOfClass:[NSArray class]]) {
+        if (error) *error = rdna4_err(49, @"argument_resource_tables.roots is not an array");
+        return NO;
+    }
+    for (id row in tableRoots) {
+        uint64_t root = 0;
+        if (![row isKindOfClass:[NSDictionary class]] ||
+            !rdna4_number_u64((__bridge CFTypeRef)row[@"buffer_index"], &root) ||
+            !rdna4_argument_scan_root_add(roots, root, error)) {
+            if (error) *error = rdna4_err(49, @"argument_resource_tables contains an invalid root");
+            return NO;
+        }
+        roots->dynamicMask |= UINT64_C(1) << (uint32_t)root;
+    }
+    return YES;
+}
+
 GARNET_INTERNAL BOOL rdna4_argument_scan_plan_build(rdna4_argument_scan_reflection_plan *out,
                                                     NSDictionary *pre, NSDictionary *meta,
                                                     const char *stageLabel, NSError **err) {
-    (void)pre; (void)meta; (void)stageLabel;
     if (!out) {
         if (err) *err = rdna4_err(49, @"null argument scan plan output");
         return NO;
     }
     memset(out, 0, sizeof(*out));
-    rdna4_as_status st = rdna4_argument_scan_reflection_plan_build(out, NULL, 0u, NULL, 0u);
+    NSMutableData *fields = [NSMutableData data];
+    RDNA4ArgumentScanRoots roots = { 0 };
+    if (!rdna4_argument_scan_collect_metadata(pre, fields, &roots, YES, err) ||
+        !rdna4_argument_scan_collect_metadata(meta, fields, &roots, NO, err)) {
+        return NO;
+    }
+    for (uint32_t root = 0; root < RDNA4_AS_ROOTS; ++root) {
+        if (roots.dynamicMask & (UINT64_C(1) << root)) {
+            rdna4_argument_scan_field_add(fields, root, RDNA4_AS_KIND_UNKNOWN,
+                                          0, 0, RDNA4_AS_TOKEN_BYTES, 0);
+        }
+    }
+    size_t fieldCount = fields.length / sizeof(rdna4_argument_scan_reflection_field);
+    if (fieldCount * sizeof(rdna4_argument_scan_reflection_field) != fields.length) {
+        if (err) *err = rdna4_err(49, @"argument scan field storage is misaligned");
+        return NO;
+    }
+    rdna4_as_status st = rdna4_argument_scan_reflection_plan_build(
+        out, fields.length ? fields.bytes : NULL, fieldCount,
+        roots.count ? roots.value : NULL, roots.count);
     if (st != RDNA4_AS_OK) {
-        if (err) *err = rdna4_err(49, [NSString stringWithFormat:@"argument scan plan build failed: %s",
-                                       rdna4_argument_scan_status_name(st)]);
+        if (err) {
+            *err = rdna4_err(49, [NSString stringWithFormat:@"%s argument scan plan: %s",
+                                  stageLabel ? stageLabel : "stage",
+                                  rdna4_argument_scan_status_name(st)]);
+        }
         return NO;
     }
     return YES;

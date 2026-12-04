@@ -751,7 +751,10 @@ GARNET_INTERNAL BOOL rdna4_ios_touch(RDNA4CommandBuffer *cb, RDNA4Texture *t,
     if (writable) {
         if (endPass) endPass();
         [cb rdna4IOWritten:t];
-        if (t->_vsId) rdna4_vs_put(t->_vsId);
+        if (t->_vsId) {
+            pthread_once(&g_surfOnce, gm_surface_init_once);
+            gm_vs_cache_mark_dirty(&g_vsCache, t->_vsId, rdna4_now());
+        }
     }
     return YES;
 }
@@ -1840,19 +1843,25 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid) {
 }
 
 GARNET_INTERNAL void rdna4_present_iosurface(IOSurfaceRef surf, uint64_t presentSerial) {
-    if (!surf) return;
     pthread_once(&g_surfOnce, gm_surface_init_once);
-    uint32_t sid = IOSurfaceGetID(surf);
     uint64_t nowNs = rdna4_now();
-    /* Record live WindowServer submit timestamp so Guardrail #4 enforces 50 ms quiescence. */
-    gm_vs_cache_note_submit(&g_vsCache, nowNs);
+    /* Record live WindowServer submit timestamp so 50 ms quiescence is enforced. */
+    if (rdna4_is_ws()) {
+        gm_vs_cache_note_submit(&g_vsCache, nowNs);
+    }
+    if (!surf) return;
+
+    /* Only run scanout flip & adaptive Present Hold when scanout flip is enabled for
+     * WindowServer (or explicit test mode); never stall non-WS client apps 3 ms/frame. */
+    const char *testEnv = garnet_getenv("GARNET_TEST_DISPFLIP", "RDNA4M_TEST_DISPFLIP");
+    const bool testMode = rdna4_allow() && testEnv && strcmp(testEnv, "1") == 0;
+    if (!rdna4_is_ws() && !testMode) return;
+
+    uint32_t sid = IOSurfaceGetID(surf);
     gm_rect_t dmg = { 0, 0, (int32_t)IOSurfaceGetWidth(surf), (int32_t)IOSurfaceGetHeight(surf) };
     int slot = gm_dispflip_acquire_slot(&g_dispFlip, sid, presentSerial, &dmg);
     gm_dispflip_note_frame(&g_dispFlip, false, nowNs);
     if (slot >= 0) {
-        if (g_dispFlip.hold_armed) {
-            (void)gm_dispflip_present_hold_wait(&g_dispFlip, slot, g_dispFlip.hold_window_ns);
-        }
         (void)gm_scanout_try_present(surf, sid);
         gm_dispflip_complete_slot(&g_dispFlip, slot);
     }
