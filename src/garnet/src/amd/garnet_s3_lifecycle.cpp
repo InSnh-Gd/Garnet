@@ -5,6 +5,8 @@
 #include "garnet_s3_lifecycle.hpp"
 #include "amdgpu_log.h"
 #include "amdgpu_smu.h"
+#include "garnet_submit_internal.hpp"
+#include "garnet_vcn_device.h"
 #include "native_s1c.h"
 #include "rebar_pure.h"
 
@@ -414,6 +416,11 @@ static IOReturn runpm_wake_locked(RuntimePmController &ctl, bool skipBacoExit = 
         return crc;
     }
 
+    vcn5::resume(*ctl.bringup);
+    n1c_timeline_s3_resume();
+    (void)n1c_sdma_user_s3_resume(*ctl.bringup);
+    (void)n1c_iosurf_shadow_s3_resume(*ctl.bringup);
+
     ctl.suspended = false;
     ctl.hysteresis.reset();
     ++ctl.wakeCount;
@@ -491,6 +498,30 @@ static void runpm_try_enter_locked(RuntimePmController &ctl) {
         return;
     }
 
+    // Quiesce timelines, user SDMA rings, IOSurface shadows, and VCN mirroring S3 suspend.
+    n1c_timeline_s3_quiesce();
+    const IOReturn sqrc = n1c_sdma_user_s3_quiesce(*ctl.bringup, 200000u);
+    const IOReturn shrc = (sqrc == kIOReturnSuccess)
+                              ? n1c_iosurf_shadow_s3_quiesce(*ctl.bringup, 200000u)
+                              : sqrc;
+    if (shrc != kIOReturnSuccess) {
+        n1c_timeline_s3_resume();
+        (void)n1c_sdma_user_s3_resume(*ctl.bringup);
+        (void)n1c_iosurf_shadow_s3_resume(*ctl.bringup);
+        n1c_pm_abort_suspend(*ctl.bringup);
+        ctl.hysteresis.reset();
+        return;
+    }
+    if (vcn5::quiesce(*ctl.bringup) != kIOReturnSuccess) {
+        vcn5::resume(*ctl.bringup);
+        n1c_timeline_s3_resume();
+        (void)n1c_sdma_user_s3_resume(*ctl.bringup);
+        (void)n1c_iosurf_shadow_s3_resume(*ctl.bringup);
+        n1c_pm_abort_suspend(*ctl.bringup);
+        ctl.hysteresis.reset();
+        return;
+    }
+
     // BACO loses VRAM contents so it evicts via SDMA0; BAMACO retains VRAM self-refresh.
     if (ctl.mode == garnets3::RunPmMode::Baco) {
         uint64_t evictedBytes = 0ull;
@@ -498,6 +529,10 @@ static void runpm_try_enter_locked(RuntimePmController &ctl) {
         const IOReturn erc = n1c_s3_evict_vram(*ctl.bringup, &evictedBytes, &evictedChunks);
         if (erc != kIOReturnSuccess) {
             S3_LOG("runpm: BACO eviction refused (%#x) — staying awake", erc);
+            vcn5::resume(*ctl.bringup);
+            n1c_timeline_s3_resume();
+            (void)n1c_sdma_user_s3_resume(*ctl.bringup);
+            (void)n1c_iosurf_shadow_s3_resume(*ctl.bringup);
             n1c_pm_abort_suspend(*ctl.bringup);
             ctl.hysteresis.reset();
             runpm_publish_status(ctl, "refused:evict-oom");
@@ -509,6 +544,10 @@ static void runpm_try_enter_locked(RuntimePmController &ctl) {
     const kern_return_t hkr = bringup_hw_suspend(*ctl.bringup, /*sendPrepareUnload=*/false);
     if (hkr != kIOReturnSuccess) {
         n1c_s3_discard_evicted();
+        vcn5::resume(*ctl.bringup);
+        n1c_timeline_s3_resume();
+        (void)n1c_sdma_user_s3_resume(*ctl.bringup);
+        (void)n1c_iosurf_shadow_s3_resume(*ctl.bringup);
         n1c_pm_abort_suspend(*ctl.bringup);
         ctl.hysteresis.reset();
         return;

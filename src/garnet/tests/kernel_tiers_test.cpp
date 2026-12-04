@@ -303,15 +303,16 @@ struct TimelineTestHarness {
 };
 
 static void test_timeline_monotonic_export_hol_dos_and_pm4() {
-    // Verify PM4 64-bit WAIT_REG_MEM64 and RELEASE_MEM builders directly.
+    // Verify PM4 64-bit WAIT_REG_MEM64 (opcode 0x93) and RELEASE_MEM builders directly.
     uint32_t waitPkt[GARNET_PM4_WAIT_REG_MEM64_DW]{};
-    check(garnet_pm4_wait_reg_mem64(waitPkt, 0x123456789ABCDEF0ull, 0x0000000200000042ull) == GARNET_PM4_WAIT_REG_MEM64_DW &&
-          waitPkt[0] == ((3u << 30) | (7u << 16) | (kP3_WAIT_REG_MEM64 << 8)) &&
+    check(kP3_WAIT_REG_MEM64 == 0x93u &&
+          garnet_pm4_wait_reg_mem64(waitPkt, 0x123456789ABCDEF0ull, 0x0000000200000042ull) == GARNET_PM4_WAIT_REG_MEM64_DW &&
+          waitPkt[0] == ((3u << 30) | (7u << 16) | (0x93u << 8)) &&
           waitPkt[1] == (5u | (1u << 4)) &&
           waitPkt[2] == 0x9ABCDEF0u && waitPkt[3] == 0x12345678u &&
           waitPkt[4] == 0x00000042u && waitPkt[5] == 0x00000002u &&
           waitPkt[6] == 0xFFFFFFFFu && waitPkt[7] == 0xFFFFFFFFu && waitPkt[8] == 0x0000000Au,
-          "PM4 WAIT_REG_MEM64 encodes 64-bit GEQ memory poll accurately");
+          "PM4 WAIT_REG_MEM64 (0x93) encodes 64-bit GEQ memory poll accurately");
 
     uint32_t relPkt[GARNET_PM4_RELEASE_MEM64_DW]{};
     check(garnet_pm4_release_mem64(relPkt, 0x123456789ABCDEF0ull, 0x0000000300000099ull, true) == GARNET_PM4_RELEASE_MEM64_DW &&

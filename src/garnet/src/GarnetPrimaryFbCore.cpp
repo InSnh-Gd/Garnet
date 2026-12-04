@@ -247,6 +247,8 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
         return false;
     }
 
+    publishEdidProperty();
+    publishTimingRangeProperty();
     if (!super::start(provider)) {
         garnet_registry_release_primary_fb(this);
         fGpuIndex = 0xFFFFFFFFu;
@@ -255,8 +257,6 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     }
 
     setProperty("Garnet,GpuIndex", static_cast<uint64_t>(fGpuIndex), 32);
-    publishEdidProperty();
-    publishTimingRangeProperty();
     if (GarnetDriver *drv = retainOwnerDriver()) {
         onDriverReady(drv);
         drv->release();
@@ -1013,20 +1013,20 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
 }
 
 IOReturn AMDGarnetPrimaryFramebuffer::getAttribute(IOSelect attribute, uintptr_t *value) {
-    if (!value || !fFbLock) return kIOReturnBadArgument;
+    if (!fFbLock) return kIOReturnNotReady;
     if (attribute == kIOHardwareCursorAttribute) {
-        *value = (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u) ? 1u : 0u;
+        if (value) *value = (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u) ? 1u : 0u;
         return kIOReturnSuccess;
     }
     IOLockLock(fFbLock);
     rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 'G', attribute, 0ull);
     if (attribute == kIOPowerAttribute) {
-        *value = fPowerState;
+        if (value) *value = fPowerState;
         IOLockUnlock(fFbLock);
         return kIOReturnSuccess;
     }
     if (attribute == kIOVRAMSaveAttribute) {
-        *value = 0u;
+        if (value) *value = 0u;
         IOLockUnlock(fFbLock);
         return kIOReturnSuccess;
     }
@@ -1074,27 +1074,27 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
 IOReturn AMDGarnetPrimaryFramebuffer::getAttributeForConnection(IOIndex connectIndex,
                                                                 IOSelect attribute,
                                                                 uintptr_t *value) {
-    if (connectIndex != 0 || !value) return kIOReturnBadArgument;
+    if (connectIndex != 0) return kIOReturnBadArgument;
     if (!fFbLock) return kIOReturnNotReady;
     IOLockLock(fFbLock);
     rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 'g', attribute, 0ull);
     if (attribute == kConnectionFlags) {
-        *value = 0u;
+        if (value) *value = 0u;
         IOLockUnlock(fFbLock);
         return kIOReturnSuccess;
     }
     if (attribute == kConnectionCheckEnable || attribute == kConnectionEnable) {
-        *value = fDisplayConnected ? 1u : 0u;
+        if (value) *value = fDisplayConnected ? 1u : 0u;
         IOLockUnlock(fFbLock);
         return kIOReturnSuccess;
     }
     if (attribute == kConnectionSyncEnable) {
-        *value = 0xffu;
+        if (value) *value = 0xffu;
         IOLockUnlock(fFbLock);
         return kIOReturnSuccess;
     }
     if (attribute == kConnectionPower) {
-        *value = fConnPower;
+        if (value) *value = fConnPower;
         IOLockUnlock(fFbLock);
         return kIOReturnSuccess;
     }
@@ -1107,7 +1107,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::getAttributeForConnection(IOIndex connectI
         return kIOReturnUnsupported;
     }
     if (attribute == kConnectionColorMode) {
-        *value = fCurrentDepth == 1 ? 1u : 0u;
+        if (value) *value = fCurrentDepth == 1 ? 1u : 0u;
         IOLockUnlock(fFbLock);
         return kIOReturnSuccess;
     }

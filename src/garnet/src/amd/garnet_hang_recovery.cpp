@@ -256,72 +256,84 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
         return kIOReturnAborted;
     }
 
-    ScopedLock rl(gRingLock);
-    ++gG2Stat.attempts;
-    emitted = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
-
-    auto &dev = *gCtx->dev;
-    auto &cp  = gCtx->cp;
-    auto &mes = gCtx->mes;
-
-    // Reset and re-map KGQ via MES, passing guilty VMID (not hardcoded 0).
-    const kern_return_t resetKr = mes_reset_legacy_gfx_queue(
-        dev, mes, 0u, 0u, resetVmid, cp.mqd_bus, cp.doorbell_index, cp.wptr_gpu_addr);
-    const uint32_t rmFlags = mes_remove_after_reset_flags(resetKr == kIOReturnSuccess, mes.sched_version);
-    const kern_return_t rmKr = mes_remove_hw_queue_flags(
-        dev, mes, kMESQueueType_GFX, 0u, 0u, cp.doorbell_index, rmFlags);
-    if (rmKr != kIOReturnSuccess) {
-        ++gG2Stat.failReset;
-        hang_announce("g2-remove-failed");
-        return kIOReturnAborted;
-    }
-
-    // Refill ring with Type-3 NOPs (never 0x00000000 Type-0 register writes).
-    if (cp.ring_cpu) {
-        auto *ring = static_cast<volatile uint32_t *>(cp.ring_cpu);
-        for (uint32_t i = 0u; i < cp.ring_size_dwords; ++i) {
-            ring[i] = cp_p3_nop1();
-        }
-        sysmem_wmb();
-    }
-    cp.wptr = 0ull;
-    if (cp.rptr_cpu) *cp.rptr_cpu = 0u;
-    if (cp.wb_cpu) {
-        *reinterpret_cast<volatile uint64_t *>(
-            static_cast<uint8_t *>(cp.wb_cpu) + kCPWBOffsetWptr) = 0ull;
-    }
-    if (volatile uint64_t *slot = gfx_seq_slot()) {
-        *slot = emitted;
-        sysmem_wmb();
-    }
-    __atomic_store_n(&gGfxRetired, emitted, __ATOMIC_RELEASE);
-
-    const kern_return_t mqdKr = cp_gfx_mqd_init(dev, cp);
-    const kern_return_t mapKr = (mqdKr == kIOReturnSuccess) ? cp_map_gfx_kgq_mes(dev, cp, mes) : mqdKr;
-    if (mapKr != kIOReturnSuccess) {
-        ++gG2Stat.failMap;
-        hang_announce("g2-remap-failed");
-        return kIOReturnAborted;
-    }
-
-    const kern_return_t probeKr = cp_ring_test(dev, cp, 500000ull);
-    if (probeKr != kIOReturnSuccess) {
-        ++gG2Stat.failProbe;
-        hang_announce("g2-probe-failed");
-        return kIOReturnAborted;
-    }
-
-    const uint64_t recNowNs = n1c_now_ns();
-    __atomic_store_n(&gWc, cp.wptr, __ATOMIC_RELEASE);
+    const char *failTag = nullptr;
     {
-        ScopedLock hl(gHangLock);
-        gHang.hung        = false;
-        gHang.lastRetired = emitted;
-        gHang.tProgress   = recNowNs;
+        ScopedLock rl(gRingLock);
+        ++gG2Stat.attempts;
+        emitted = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
+
+        auto &dev = *gCtx->dev;
+        auto &cp  = gCtx->cp;
+        auto &mes = gCtx->mes;
+
+        // Reset and re-map KGQ via MES, passing guilty VMID (not hardcoded 0).
+        const kern_return_t resetKr = mes_reset_legacy_gfx_queue(
+            dev, mes, 0u, 0u, resetVmid, cp.mqd_bus, cp.doorbell_index, cp.wptr_gpu_addr);
+        const uint32_t rmFlags = mes_remove_after_reset_flags(resetKr == kIOReturnSuccess, mes.sched_version);
+        const kern_return_t rmKr = mes_remove_hw_queue_flags(
+            dev, mes, kMESQueueType_GFX, 0u, 0u, cp.doorbell_index, rmFlags);
+        if (rmKr != kIOReturnSuccess) {
+            ++gG2Stat.failReset;
+            failTag = "g2-remove-failed";
+        }
+
+        if (!failTag) {
+            // Refill ring with Type-3 NOPs (never 0x00000000 Type-0 register writes).
+            if (cp.ring_cpu) {
+                auto *ring = static_cast<volatile uint32_t *>(cp.ring_cpu);
+                for (uint32_t i = 0u; i < cp.ring_size_dwords; ++i) {
+                    ring[i] = cp_p3_nop1();
+                }
+                sysmem_wmb();
+            }
+            cp.wptr = 0ull;
+            if (cp.rptr_cpu) *cp.rptr_cpu = 0u;
+            if (cp.wb_cpu) {
+                *reinterpret_cast<volatile uint64_t *>(
+                    static_cast<uint8_t *>(cp.wb_cpu) + kCPWBOffsetWptr) = 0ull;
+            }
+            if (volatile uint64_t *slot = gfx_seq_slot()) {
+                *slot = emitted;
+                sysmem_wmb();
+            }
+            __atomic_store_n(&gGfxRetired, emitted, __ATOMIC_RELEASE);
+
+            const kern_return_t mqdKr = cp_gfx_mqd_init(dev, cp);
+            const kern_return_t mapKr = (mqdKr == kIOReturnSuccess) ? cp_map_gfx_kgq_mes(dev, cp, mes) : mqdKr;
+            if (mapKr != kIOReturnSuccess) {
+                ++gG2Stat.failMap;
+                failTag = "g2-remap-failed";
+            }
+        }
+
+        if (!failTag) {
+            const kern_return_t probeKr = cp_ring_test(dev, cp, 500000ull);
+            if (probeKr != kIOReturnSuccess) {
+                ++gG2Stat.failProbe;
+                failTag = "g2-probe-failed";
+            }
+        }
+
+        if (!failTag) {
+            const uint64_t recNowNs = n1c_now_ns();
+            __atomic_store_n(&gWc, cp.wptr, __ATOMIC_RELEASE);
+            {
+                ScopedLock hl(gHangLock);
+                gHang.hung        = false;
+                gHang.lastRetired = emitted;
+                gHang.tProgress   = recNowNs;
+            }
+            ++gG2Stat.ok;
+            gmc_clear_vm_faults(dev, gCtx->gmc);
+            garnet_telem::ring_acct_reset(gGfxAcct, emitted, recNowNs);
+        }
     }
-    ++gG2Stat.ok;
-    gmc_clear_vm_faults(dev, gCtx->gmc);
-    garnet_telem::ring_acct_reset(gGfxAcct, emitted, recNowNs);
+
+    // Release gRingLock BEFORE hang_announce / n1c_irq_notify to avoid AB-BA lock inversion.
+    if (failTag) {
+        hang_announce(failTag);
+        return kIOReturnAborted;
+    }
     n1c_irq_notify();
     AMDGPU_LOG("hang", "g2_recover OK why=%s guiltySlot=%u id=%u vmid=%u",
                why ? why : "?", guiltySlot, guiltyId, resetVmid);

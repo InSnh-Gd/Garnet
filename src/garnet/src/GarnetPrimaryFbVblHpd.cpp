@@ -535,8 +535,11 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                     }
                 }
             } else {
-                // Long HPD reconnect: refresh live EDID, rebuild mode table, retrain & restore mode.
-                if (refreshLiveEdidLocked(drv)) {
+                // Long HPD reconnect: bracket live EDID AUX read so DDC/CI yields cleanly.
+                rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), true);
+                const bool refreshed = refreshLiveEdidLocked(drv);
+                rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), false);
+                if (refreshed) {
                     if (fMaxDispClkKhz == 0u || fMaxDppClkKhz == 0u) {
                         queryClockCapsLocked(drv);
                     }

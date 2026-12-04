@@ -319,10 +319,14 @@ void IOAccelGarnetNativeClient::closeSession(const char *how) {
         IOSleep(1);
     }
     rdna4disp_on_ws_client_closed(fRole == kRoleWindowServer);
-    IOUserClient *ownerUc = fDelegateClient ? fDelegateClient : this;
+    IOUserClient *dc = __atomic_exchange_n(&fDelegateClient, nullptr, __ATOMIC_ACQ_REL);
+    IOUserClient *ownerUc = dc ? dc : this;
     amdgpu::n1c_unmap_for_close(ref, ownerUc);
     amdgpu::n1c_close(ref, how);
     fRef = amdgpu::N1cRef{};
+    if (dc) {
+        dc->release();
+    }
 }
 
 IOAccelGarnetNativeClient *IOAccelGarnetNativeClient::create(IOService *provider, task_t task,
@@ -359,6 +363,7 @@ IOAccelGarnetNativeClient *IOAccelGarnetNativeClient::createDelegated(IOService 
         return nullptr;
     }
     nc->fDelegated = true;
+    delegateClient->retain();
     nc->fDelegateClient = delegateClient;
     if (!nc->openSession(provider, task, securityID, kRouteAccelerator)) {
         nc->release();
@@ -369,7 +374,6 @@ IOAccelGarnetNativeClient *IOAccelGarnetNativeClient::createDelegated(IOService 
 
 void IOAccelGarnetNativeClient::closeDelegated(bool releaseSelf) {
     closeSession("submitter-close");
-    fDelegateClient = nullptr;
     if (releaseSelf) release();
 }
 
@@ -420,6 +424,9 @@ void IOAccelGarnetNativeClient::stop(IOService *provider) {
 
 void IOAccelGarnetNativeClient::free(void) {
     closeSession("free");
+    if (IOUserClient *dc = __atomic_exchange_n(&fDelegateClient, nullptr, __ATOMIC_ACQ_REL)) {
+        dc->release();
+    }
     gpu_time_cache_erase(this);
     if (fDriver) {
         fDriver->release();
@@ -672,6 +679,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
     }
 
     case RDNA4N_SEL_SDMA_RING_FREE:
+        if (args->scalarInput[0] > 0xFFFFFFFFull) return kIOReturnBadArgument;
         return amdgpu::n1c_sdma_ring_free(ref, static_cast<uint32_t>(args->scalarInput[0]));
 
     case RDNA4N_SEL_SDMA_SUBMIT: {
@@ -727,13 +735,16 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
     }
 
     case RDNA4N_SEL_TIMELINE_DESTROY:
+        if (args->scalarInput[0] > 0xFFFFFFFFull) return kIOReturnBadArgument;
         return amdgpu::n1c_timeline_destroy(ref, static_cast<uint32_t>(args->scalarInput[0]));
 
     case RDNA4N_SEL_TIMELINE_QUERY:
+        if (args->scalarInput[0] > 0xFFFFFFFFull) return kIOReturnBadArgument;
         return amdgpu::n1c_timeline_query(
             ref, static_cast<uint32_t>(args->scalarInput[0]), args->scalarOutput);
 
     case RDNA4N_SEL_TIMELINE_SIGNAL: {
+        if (args->scalarInput[0] > 0xFFFFFFFFull) return kIOReturnBadArgument;
         uint64_t newVal = 0ull;
         const IOReturn rc = amdgpu::n1c_timeline_signal(
             ref, static_cast<uint32_t>(args->scalarInput[0]), args->scalarInput[1], &newVal);
@@ -752,6 +763,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
     }
 
     case RDNA4N_SEL_TIMELINE_WAIT_ASYNC: {
+        if (args->scalarInput[0] > 0xFFFFFFFFull) return kIOReturnBadArgument;
         if (args->asyncWakePort == MACH_PORT_NULL ||
             args->asyncReference == nullptr ||
             args->asyncReferenceCount < kIOAsyncCalloutCount) {
@@ -792,6 +804,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
     }
 
     case RDNA4N_SEL_TIMELINE_EXPORT: {
+        if (args->scalarInput[0] > 0xFFFFFFFFull) return kIOReturnBadArgument;
         uint64_t tok = 0ull;
         const IOReturn rc = amdgpu::n1c_timeline_export(
             ref, static_cast<uint32_t>(args->scalarInput[0]), &tok);
@@ -826,6 +839,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
     }
 
     case RDNA4N_SEL_UMQ_DESTROY: {
+        if (args->scalarInput[0] > 0xFFFFFFFFull) return kIOReturnBadArgument;
         return amdgpu::n1c_umq_destroy(ref, static_cast<uint32_t>(args->scalarInput[0]));
     }
 

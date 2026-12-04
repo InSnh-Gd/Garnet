@@ -1024,14 +1024,26 @@ kern_return_t boot_probe(BringupContext &ctx, bool dpg) {
     if (!gVideoLock) gVideoLock = IOLockAlloc();
     video.lock = gVideoLock;
     video.workLoop = IOWorkLoop::workLoop();
-    if (!video.lock || !video.workLoop) return kIOReturnNoResources;
+    if (!video.lock || !video.workLoop) {
+        if (video.workLoop) {
+            video.workLoop->release();
+            video.workLoop = nullptr;
+        }
+        return kIOReturnNoResources;
+    }
     video.timer = IOTimerEventSource::timerEventSource(video.workLoop, &idle_timer);
-    if (!video.timer) return kIOReturnNoResources;
+    if (!video.timer) {
+        video.workLoop->release();
+        video.workLoop = nullptr;
+        return kIOReturnNoResources;
+    }
     video.timer->setRefcon(&ctx);
     const auto added = video.workLoop->addEventSource(video.timer);
     if (added != kIOReturnSuccess) {
         video.timer->release();
         video.timer = nullptr;
+        video.workLoop->release();
+        video.workLoop = nullptr;
         return added;
     }
     video.timer->enable();

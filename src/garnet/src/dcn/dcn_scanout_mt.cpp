@@ -767,6 +767,15 @@ uint32_t scanQuery(struct rdna4n_scan_query *o) {
 uint32_t scanAcquire(uint64_t replyOut[2], uint32_t sessionId) {
 	using namespace rdna4scan;
 	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+	for (uint32_t attempt = 1u; !txn.ok && attempt < 10u; ++attempt) {
+		IODelay(200);
+		if (rdna4displaytxn::covers(rdna4peer::kLeaseLocalDisplay, 0u)) {
+			txn.ok = true;
+			txn.token = 0u;
+		} else {
+			txn.ok = rdna4displaytxn::begin(rdna4peer::kLeaseLocalDisplay, 0u, &txn.token);
+		}
+	}
 	if (!txn.ok) {
 		return kBusy;
 	}

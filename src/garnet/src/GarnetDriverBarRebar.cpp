@@ -118,7 +118,8 @@ bool GarnetDriver::consoleWrite(uint64_t consoleOff, const void *src, size_t len
     uint64_t off = 0ull, clen = 0ull;
     if (!consoleGeometry(&off, &clen, nullptr, nullptr, nullptr)) return false;
     if (len == 0u || consoleOff > clen || len > clen - consoleOff) return false;
-    rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+    // Shared fast lease coexists with VBL IRQ / cursor while still serializing against exclusive modeset/S3.
+    rdna4_display_fast_txn txn(false);
     if (!txn.ok) return false;
     return vramWrite(off + consoleOff, src, len);
 }

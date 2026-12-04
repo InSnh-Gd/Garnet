@@ -43,6 +43,10 @@ uint32_t rdna4_tlb83_switch(uint32_t m, uint32_t contRefused, uint32_t *st) {
 IOReturn GarnetDriver::accelExperiment(uint32_t action, uint64_t arg, uint64_t *out, uint32_t outCap) {
     if (!out || outCap == 0u) return kIOReturnBadArgument;
     for (uint32_t i = 0u; i < outCap; ++i) out[i] = 0ull;
+    if (action == 0u) {
+        publishInterruptCounters();
+        return kIOReturnSuccess;
+    }
     amdgpu::ScopedGfxOffGuard gfxGuard(devCtx);
     if (!gfxGuard.ok()) return gfxGuard.status();
 

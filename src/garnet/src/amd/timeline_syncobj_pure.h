@@ -73,15 +73,15 @@ enum GarnetTimelineWaiterState {
 #define GARNET_PM4_RELEASE_MEM64_DW  8u
 
 /*
- * Builds a 9-dword PACKET3_WAIT_REG_MEM64 (opcode 0x5C, ME engine, memory space,
+ * Builds a 9-dword PACKET3_WAIT_REG_MEM64 (opcode 0x93, ME engine, memory space,
  * GE_EQUAL = 5) for an already-submitted bounded-DAG GPU timeline WB slot.
  */
 static inline uint32_t garnet_pm4_wait_reg_mem64(uint32_t out[GARNET_PM4_WAIT_REG_MEM64_DW],
                                                  uint64_t wb_gpu_addr,
                                                  uint64_t target_value) {
     if (!out || wb_gpu_addr == 0ull || (wb_gpu_addr & 7ull) != 0ull) return 0u;
-    /* Type 3 (3<<30), count-1 = 7 (7<<16), opcode = 0x5C (0x5C<<8). */
-    out[0] = (3u << 30) | (7u << 16) | (0x5Cu << 8);
+    /* Type 3 (3<<30), count-1 = 7 (7<<16), opcode = 0x93 (0x93<<8). */
+    out[0] = (3u << 30) | (7u << 16) | (0x93u << 8);
     /* MEM_SPACE=1 (bit 4) | FUNCTION=5 GE_EQUAL (bits 2:0) | ENGINE=0 ME (bit 8). */
     out[1] = (1u << 4) | 5u;
     out[2] = (uint32_t)(wb_gpu_addr & 0xFFFFFFF8ull);

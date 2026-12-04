@@ -918,15 +918,17 @@ bool GarnetDriver::start(IOService *provider) {
     garnet_boot_deadline_mark(kBootPhaseDcnAttach);
     rdna4dcn::attach(this);
 
-    // Publish ready singleton ONLY after hardware bring-up and DCN attach complete
-    // so concurrent AMDGarnetPrimaryFramebuffer::start() never sees half-initialized devCtx.
+    // Mark display peer READY BEFORE exposing gReadyDriver so primary-fb / DDC-AUX
+    // callers observing gReadyDriver immediately see an active display-peer gate.
+    publishDisplayPeer(rdna4peer::kStateReady);
+
+    // Publish ready singleton ONLY after hardware bring-up, DCN attach, and READY peer gate.
     IOLockLock(gInstanceRegistryLock);
     gReadyDriver = this;
     IOLockUnlock(gInstanceRegistryLock);
 
-    // Mark display peer READY, run optional DAL DMUB handoff (garnet-dmcub-fw=1), and
-    // populate the read-only PMFW clock snapshot on default boots whenever SMU is online.
-    publishDisplayPeer(rdna4peer::kStateReady);
+    // Run optional DAL DMUB handoff (garnet-dmcub-fw=1) and populate the read-only
+    // PMFW clock snapshot on default boots whenever SMU is online.
     rdna4dcn::handoffDalDmub(this);
     if (devCtx.smuOnline) {
         (void)rdna4dcn::dcn_dal_refresh_clock_snapshot(this, nullptr);

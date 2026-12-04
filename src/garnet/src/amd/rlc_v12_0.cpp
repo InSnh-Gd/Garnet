@@ -104,8 +104,12 @@ rlc_alloc_csb(GMCContext &gmc, RLCContext &rlc)
                 (unsigned long long)bytes, (unsigned long long)gmc.vram_alloc.bytes_free());
         return kIOReturnNoMemory;
     }
-    rlc.csb_vram_byte_offset = (rlc.clear_state.gpu_va >= gmc.vram_start)
-        ? (rlc.clear_state.gpu_va - gmc.vram_start) : 0ull;
+    if (rlc.clear_state.gpu_va < gmc.vram_start) {
+        gmc.vram_alloc.free(rlc.clear_state);
+        rlc.clear_state = {};
+        return kIOReturnBadArgument;
+    }
+    rlc.csb_vram_byte_offset = rlc.clear_state.gpu_va - gmc.vram_start;
     rlc.inited = true;
     return kIOReturnSuccess;
 }
@@ -159,8 +163,11 @@ rlc_setup_csb_buffer(const DeviceContext &dev, GMCContext &gmc, RLCContext &rlc)
         uint32_t cpu[kMaxCsbDwords];
         memset(cpu, 0, sizeof(cpu));
         rlc_get_csb_buffer(kGfx12_cs_data, cpu);
-        bar0_memcpy_to_vram(dev, rlc.csb_vram_byte_offset, cpu,
-                            static_cast<uint64_t>(rlc.clear_state_dwords) * 4ull);
+        const uint64_t csbBytes = static_cast<uint64_t>(rlc.clear_state_dwords) * 4ull;
+        if (!bar0_range_ok(dev, rlc.csb_vram_byte_offset, csbBytes)) {
+            return kIOReturnBadArgument;
+        }
+        bar0_memcpy_to_vram(dev, rlc.csb_vram_byte_offset, cpu, csbBytes);
         amdgpu_hdp_flush(dev);
         rlc.csb_populated = true;
     }

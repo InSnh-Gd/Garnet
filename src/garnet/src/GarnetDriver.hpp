@@ -290,6 +290,7 @@ private:
     uint64_t                irqVcn         { 0ull };
     uint64_t                irqOther       { 0ull };
     uint32_t                irqFaultLogs   { 0u };
+    uint64_t                irqPublishLastNs { 0ull };
 
     // Lockless cached thermal telemetry (ABI 5, >= 2 s rate limit)
     uint32_t telemThmBaseDw   { 0u };
@@ -308,6 +309,7 @@ private:
     IOLock                      *pmLock       { nullptr };
     IONotifier                  *sleepNotifier { nullptr };
     garnet_s3::S3StateMachine    s3Machine    {};
+    amdgpu::BringupStage         s3SavedStage { amdgpu::BringupStage::None };
     garnets3::PciConfigSnapshot  s3PciSnap    {};
     amdgpu::RuntimePmController  runPm        {};
     bool                         primaryActive { true };

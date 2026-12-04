@@ -230,12 +230,21 @@ IOReturn ring_put_locked(const uint32_t *dw, uint32_t n) {
     ScopedGfxOffGuard gfxGuard(*gCtx->dev);
     if (!gfxGuard.ok()) return gfxGuard.status();
     auto &cp = gCtx->cp;
-    sysmem_rmb();
-    const uint32_t rptr = cp.rptr_cpu ? *cp.rptr_cpu : 0u;
-    const uint32_t freeDw = ring_free64(rptr, cp.wptr, cp.ring_ptr_mask);
-    if (!ring_has_space(freeDw, n)) return kIOReturnBusy;
+    const bool irqOn = n1c_irq_wait_enabled(gCtx);
+    const uint64_t t0 = n1c_now_ns();
+    for (;;) {
+        const uint64_t ep = n1c_irq_epoch();
+        sysmem_rmb();
+        const uint32_t rptr = cp.rptr_cpu ? (*cp.rptr_cpu & cp.ring_ptr_mask) : 0u;
+        const uint32_t freeDw = ring_free64(rptr, cp.wptr, cp.ring_ptr_mask);
+        if (ring_has_space(freeDw, n)) break;
+        if (gCtx->dev->graphicsPowerQuarantined()) return kIOReturnNotReady;
+        const uint64_t el = n1c_now_ns() - t0;
+        if (el >= kWaitCapNs) return kIOReturnBusy;
+        n1c_irq_relax(irqOn, el, kWaitCapNs - el, ep);
+    }
 
-    if (n1c_irq_wait_enabled(gCtx) && rdna4native::irqwait::has_trailing_release_mem(dw, n)) {
+    if (irqOn && rdna4native::irqwait::has_trailing_release_mem(dw, n)) {
         if (n > 8u) (void)cp_ring_write(cp, dw, n - 8u);
         uint32_t tail[8];
         memcpy(tail, dw + (n - 8u), sizeof(tail));

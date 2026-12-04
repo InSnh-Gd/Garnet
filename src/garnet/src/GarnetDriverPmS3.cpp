@@ -219,14 +219,29 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
         } else if (messageType == kIOMessageSystemHasPoweredOn) {
             if (pmLock) IOLockLock(pmLock);
             (void)amdgpu::gfx_off_power_event(devCtx, bringup.smu, amdgpu::GfxOffPowerEvent::HasPoweredOn);
+            bool smuWakeOk = false;
             if (amdgpu::smu_display_wake_pin_allowed(bringup.smu)) {
-                (void)amdgpu::smu_repin_uclk_after_wake(devCtx, bringup.smu, bringup.smuVersion);
+                smuWakeOk = (amdgpu::smu_repin_uclk_after_wake(devCtx, bringup.smu, bringup.smuVersion) == kIOReturnSuccess);
+            }
+            if (!smuWakeOk && devCtx.smuOnline) {
+                amdgpu::SmuSeq smuSeq;
+                if (smuSeq.held) {
+                    smuWakeOk = (amdgpu::smu_test_message(devCtx) == kIOReturnSuccess);
+                }
+            }
+            if (smuWakeOk) {
+                amdgpu::SmuSeq smuSeq;
+                if (smuSeq.held) {
+                    __atomic_store_n(&devCtx.gfxoffPowerQuarantined, false, __ATOMIC_RELEASE);
+                    bringup.smu.sleepPending   = false;
+                    bringup.smu.wakeUnverified = false;
+                }
             }
             amdgpu::vcn5::resume(bringup);
-            if (telemThmBaseDw != 0u && mmioBase != nullptr) {
+            if (telemThmBaseDw != 0u && mmioBase != nullptr && !devCtx.graphicsPowerQuarantined()) {
                 __atomic_store_n(&telemReady, 1u, __ATOMIC_RELEASE);
             }
-            amdgpu::telemetry_v2_arm(true);
+            amdgpu::telemetry_v2_arm(!devCtx.graphicsPowerQuarantined());
             amdgpu::telemetry_v2_sync_vram(&bringup);
             if (pmLock) IOLockUnlock(pmLock);
             garnet_primary_fb_resume_system_transitions();
@@ -238,7 +253,11 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
     }
 
     if (messageType == kIOMessageCanSystemSleep) {
-        if (s3Machine.is_quarantined()) {
+        bool quarantined = false;
+        if (pmLock) IOLockLock(pmLock);
+        quarantined = s3Machine.is_quarantined();
+        if (pmLock) IOLockUnlock(pmLock);
+        if (quarantined) {
             setProperty("Garnet,S3Status", "vetoed-quarantined");
             return kIOReturnAborted;
         }
@@ -268,13 +287,21 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
         garnet_primary_fb_notify_sleep(this, true);
         rdna4dcn::autoSecondarySuspendForS3(this);
         rdna4dcn::dmubHandoffSuspend();
+        if (pmLock) IOLockLock(pmLock);
         (void)s3Machine.on_fb_power_off();
+        if (pmLock) IOLockUnlock(pmLock);
         const IOReturn rc = performS3Suspend();
         if (rc != kIOReturnSuccess) {
             // Unwind display, secondary, DMUB, transition block, and RunPM inhibit so a
             // refused suspend (e.g. low-RAM eviction OOM) never strands a black display.
+            if (pmLock) IOLockLock(pmLock);
             (void)amdgpu::gfx_off_power_event(devCtx, bringup.smu, amdgpu::GfxOffPowerEvent::WillNotSleep);
             (void)s3Machine.on_fb_power_on();
+            if (telemThmBaseDw != 0u && mmioBase != nullptr && !devCtx.graphicsPowerQuarantined()) {
+                __atomic_store_n(&telemReady, 1u, __ATOMIC_RELEASE);
+            }
+            amdgpu::telemetry_v2_arm(!devCtx.graphicsPowerQuarantined());
+            if (pmLock) IOLockUnlock(pmLock);
             rdna4dcn::handoffDalDmub(this);
             garnet_primary_fb_resume_system_transitions();
             garnet_primary_fb_notify_wake(this);
@@ -284,6 +311,8 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
         return rc;
     }
     if (messageType == kIOMessageSystemWillNotSleep) {
+        bool abortedEarly = false;
+        if (pmLock) IOLockLock(pmLock);
         if (s3Machine.state != garnet_s3::S3State::Suspended) {
             (void)amdgpu::gfx_off_power_event(devCtx, bringup.smu, amdgpu::GfxOffPowerEvent::WillNotSleep);
         }
@@ -296,6 +325,14 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
             amdgpu::n1c_pm_abort_suspend(bringup);
             (void)s3Machine.abort_suspend_early();
             (void)s3Machine.on_fb_power_on();
+            if (telemThmBaseDw != 0u && mmioBase != nullptr && !devCtx.graphicsPowerQuarantined()) {
+                __atomic_store_n(&telemReady, 1u, __ATOMIC_RELEASE);
+            }
+            amdgpu::telemetry_v2_arm(!devCtx.graphicsPowerQuarantined());
+            abortedEarly = true;
+        }
+        if (pmLock) IOLockUnlock(pmLock);
+        if (abortedEarly) {
             garnet_primary_fb_resume_system_transitions();
             rdna4dcn::handoffDalDmub(this);
             garnet_primary_fb_notify_wake(this);
@@ -307,13 +344,13 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
         return kIOReturnSuccess;
     }
     if (messageType == kIOMessageSystemWillPowerOn) {
+        if (pmLock) IOLockLock(pmLock);
         (void)amdgpu::gfx_off_power_event(devCtx, bringup.smu, amdgpu::GfxOffPowerEvent::WillPowerOn);
+        if (pmLock) IOLockUnlock(pmLock);
         return kIOReturnSuccess;
     }
     if (messageType == kIOMessageSystemHasPoweredOn) {
-        (void)amdgpu::gfx_off_power_event(devCtx, bringup.smu, amdgpu::GfxOffPowerEvent::HasPoweredOn);
         const IOReturn rc = performS3Resume();
-        garnet_primary_fb_resume_system_transitions();
         amdgpu::runpm_set_s3_inhibit(runPm, false);
         return rc;
     }
@@ -332,13 +369,20 @@ IOReturn GarnetDriver::performS3Suspend() {
         return kIOReturnNotReady;
     }
 
+    auto restoreTelemetryOnAbort = [&]() {
+        if (telemThmBaseDw != 0u && mmioBase != nullptr) {
+            __atomic_store_n(&telemReady, 1u, __ATOMIC_RELEASE);
+        }
+        amdgpu::telemetry_v2_arm(true);
+    };
+
     quiesceThermalTelemetry();
     amdgpu::telemetry_v2_arm(false);
 
     const IOReturn brc = amdgpu::n1c_pm_begin_suspend(bringup, 3000u);
     if (brc != kIOReturnSuccess) {
         (void)s3Machine.refuse_suspend_oom();
-        amdgpu::telemetry_v2_arm(true);
+        restoreTelemetryOnAbort();
         IOLockUnlock(pmLock);
         return brc;
     }
@@ -354,7 +398,7 @@ IOReturn GarnetDriver::performS3Suspend() {
         (void)amdgpu::n1c_iosurf_shadow_s3_resume(bringup);
         amdgpu::n1c_pm_abort_suspend(bringup);
         (void)s3Machine.refuse_suspend_oom();
-        amdgpu::telemetry_v2_arm(true);
+        restoreTelemetryOnAbort();
         IOLockUnlock(pmLock);
         return shrc;
     }
@@ -368,7 +412,7 @@ IOReturn GarnetDriver::performS3Suspend() {
         (void)amdgpu::n1c_iosurf_shadow_s3_resume(bringup);
         amdgpu::n1c_pm_abort_suspend(bringup);
         (void)s3Machine.refuse_suspend_oom();
-        amdgpu::telemetry_v2_arm(true);
+        restoreTelemetryOnAbort();
         IOLockUnlock(pmLock);
         return erc;
     }
@@ -376,11 +420,12 @@ IOReturn GarnetDriver::performS3Suspend() {
 
     (void)amdgpu::s3_snapshot_pci(pciDevice, bar0Size, &s3PciSnap);
     if (irqSource) irqSource->disable();
+    s3SavedStage = bringup.reached;
+    (void)amdgpu::gfx_off_power_event(devCtx, bringup.smu, amdgpu::GfxOffPowerEvent::WillSleep);
     const kern_return_t hkr = amdgpu::bringup_hw_suspend(bringup, /*sendPrepareUnload=*/true);
     if (hkr != kIOReturnSuccess) {
         RDNA4LOG("s3: bringup_hw_suspend returned 0x%x", hkr);
     }
-    (void)amdgpu::gfx_off_power_event(devCtx, bringup.smu, amdgpu::GfxOffPowerEvent::WillSleep);
 
     amdgpu::n1c_pm_finish_suspend();
     (void)s3Machine.finish_suspend();
@@ -428,8 +473,10 @@ IOReturn GarnetDriver::performS3Resume() {
     configurePatWcIfRequested();
     const bool pspOk = coldReinitAfterS3(abortedS3);
     if (pspOk && irqSource) irqSource->enable();
+    const amdgpu::BringupStage resumeTarget =
+        (s3SavedStage != amdgpu::BringupStage::None) ? s3SavedStage : bringup.reached;
     const kern_return_t rkr = pspOk
-        ? amdgpu::bringup_hw_resume(bringup, bringup.reached, /*skipPspStages=*/false)
+        ? amdgpu::bringup_hw_resume(bringup, resumeTarget, /*skipPspStages=*/false)
         : kIOReturnIOError;
     if (rkr != kIOReturnSuccess) {
         if (irqSource) irqSource->disable();
@@ -466,8 +513,33 @@ IOReturn GarnetDriver::performS3Resume() {
         return crc;
     }
 
+    // Re-establish HasPoweredOn / displayWakePhase AFTER bringup_hw_resume (which reset SMU
+    // wake state) so smu_repin_uclk_after_wake runs and verifies live SMU responsiveness.
+    {
+        amdgpu::SmuSeq smuSeq;
+        if (smuSeq.held) {
+            bringup.smu.displayWakeDev   = &devCtx;
+            bringup.smu.displayWakePhase = 2u;
+        }
+    }
+    (void)amdgpu::gfx_off_power_event(devCtx, bringup.smu, amdgpu::GfxOffPowerEvent::HasPoweredOn);
+    bool smuWakeOk = false;
     if (amdgpu::smu_display_wake_pin_allowed(bringup.smu)) {
-        (void)amdgpu::smu_repin_uclk_after_wake(devCtx, bringup.smu, bringup.smuVersion);
+        smuWakeOk = (amdgpu::smu_repin_uclk_after_wake(devCtx, bringup.smu, bringup.smuVersion) == kIOReturnSuccess);
+    }
+    if (!smuWakeOk && devCtx.smuOnline) {
+        amdgpu::SmuSeq smuSeq;
+        if (smuSeq.held) {
+            smuWakeOk = (amdgpu::smu_test_message(devCtx) == kIOReturnSuccess);
+        }
+    }
+    if (smuWakeOk) {
+        amdgpu::SmuSeq smuSeq;
+        if (smuSeq.held) {
+            __atomic_store_n(&devCtx.gfxoffPowerQuarantined, false, __ATOMIC_RELEASE);
+            bringup.smu.sleepPending   = false;
+            bringup.smu.wakeUnverified = false;
+        }
     }
     amdgpu::vcn5::resume(bringup);
     amdgpu::n1c_timeline_s3_resume();
@@ -477,8 +549,10 @@ IOReturn GarnetDriver::performS3Resume() {
     (void)s3Machine.finish_wake();
     (void)s3Machine.on_fb_power_on();
     amdgpu::n1c_pm_resume_open();
-    __atomic_store_n(&telemReady, (telemThmBaseDw != 0u && mmioBase != nullptr) ? 1u : 0u, __ATOMIC_RELEASE);
-    amdgpu::telemetry_v2_arm(true);
+    if (telemThmBaseDw != 0u && mmioBase != nullptr && !devCtx.graphicsPowerQuarantined()) {
+        __atomic_store_n(&telemReady, 1u, __ATOMIC_RELEASE);
+    }
+    amdgpu::telemetry_v2_arm(!devCtx.graphicsPowerQuarantined());
     amdgpu::runpm_refresh_pci_snapshot(runPm, s3PciSnap);
     publishGfxOffProperties();
     setProperty("Garnet,S3State", garnet_s3::s3_state_name(s3Machine.state));

@@ -21,6 +21,7 @@
 #include "amd/rdna4_cap.h"
 #include "amd/rdna4_log.h"
 #include "dcn/dcn.hpp"
+#include "dcn/dcn41_hazard_pure.h"
 #include "dcn41_allow.h"
 
 #define super IOUserClient
@@ -126,6 +127,7 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
     switch (selector) {
     case kRDNA4SelGetInfo: {
         if (args->scalarOutputCount < 6u) return kIOReturnBadArgument;
+        fDriver->publishInterruptCounters();
         args->scalarOutput[0] = RDNA4_UC_ABI_VERSION;
         args->scalarOutput[1] = GARNET_KEXT_BUILD;
         args->scalarOutput[2] = static_cast<uint64_t>(fDriver->vramMB) << 20;
@@ -185,6 +187,8 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
         }
         const uint64_t off = args->scalarInput[0];
         if ((off & 3ull) != 0ull) return kIOReturnBadArgument;
+        amdgpu::ScopedGfxOffGuard gfxOffGuard(*dev);
+        if (!gfxOffGuard.ok()) return gfxOffGuard.status();
         const bool ok = fDriver->vramReadMM(off, static_cast<uint32_t *>(args->structureOutput),
                                             static_cast<uint32_t>(args->structureOutputSize >> 2));
         return ok ? kIOReturnSuccess : kIOReturnIOError;
@@ -192,9 +196,21 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
 
     case kRDNA4SelReadReg: {
         if (args->scalarInputCount < 1u || args->scalarOutputCount < 1u) return kIOReturnBadArgument;
+        const uint64_t reg = args->scalarInput[0];
+        const uint32_t bar5Dwords = static_cast<uint32_t>(fDriver->bar5Size >> 2);
+        if (reg > 0xFFFFFFFFull || bar5Dwords == 0u || reg >= bar5Dwords) {
+            return kIOReturnBadArgument;
+        }
+        const uint32_t reg32 = static_cast<uint32_t>(reg);
+        if (reg32 == rdna4dcn_hazard::kAbsOdmMemPwrCtrl2 ||
+            (dev->ip.isResolved(amdgpu::IPBlock::DMU, 2) &&
+             reg32 == dev->ip.getBase(amdgpu::IPBlock::DMU, 2) + rdna4dcn_hazard::kSeg2OdmMemPwrCtrl2) ||
+            dcn41_allow_classify(reg32, bar5Dwords, nullptr, nullptr) == DCN41_ALLOW_INDIRECT) {
+            return kIOReturnNotPermitted;
+        }
         amdgpu::ScopedGfxOffGuard gfxOffGuard(*dev);
         if (!gfxOffGuard.ok()) return gfxOffGuard.status();
-        args->scalarOutput[0] = fDriver->mmioRead32(static_cast<uint32_t>(args->scalarInput[0]));
+        args->scalarOutput[0] = fDriver->mmioRead32(reg32);
         return kIOReturnSuccess;
     }
 
@@ -233,6 +249,7 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
 
     case kRDNA4SelGetState: {
         if (args->scalarOutputCount < 6u) return kIOReturnBadArgument;
+        fDriver->publishInterruptCounters();
         uint64_t flags = 0ull;
         if (dev->smuOnline)                       flags |= (1ull << 0);
         if (ctx->kgqMapped)                       flags |= (1ull << 1);
