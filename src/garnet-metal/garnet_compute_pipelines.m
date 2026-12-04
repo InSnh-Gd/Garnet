@@ -16,6 +16,7 @@
 #include "garnet_indirect_compute.h"
 #include "garnet_tensor_pure.h"
 #include "garnet_tensor_matrix_pure.h"
+#include "core/gm_shader_xlate.h"
 
 // ---------------------------------------------------------------------------------------------------------------
 // RDNA4ComputePipelineState (11e R2): SPIR-V + meta sidecar from spvcache; ThreadsDynamic modules take the local size as spec ids 0..2.
@@ -527,6 +528,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     if (!_sm) return nil;
     _spv = spv;
     _isV4 = YES;
+    _readonlyBufferSlots = gm_spv_readonly_compute_slots(spv.bytes, spv.length, &_v4Plan);
     _useDescBuf = gm_v4_plan_uses_desc_buf(&_v4Plan);
     _maxThreadsPerThreadgroup = rdna4_device_caps().invocations;
     _pcOff = _v4Plan.push_range_offset;

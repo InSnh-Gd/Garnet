@@ -276,6 +276,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     BOOL _isV4;
     BOOL _tensorMatrix;
     BOOL _usesSubgroup;
+    uint32_t _readonlyBufferSlots;
     rdna4x_v4_bind_plan_t _v4Plan;
     uint32_t _v4ConstexprIdx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
     VkSampler _v4ConstexprSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];

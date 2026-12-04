@@ -76,6 +76,7 @@ typedef struct {
     uint32_t *mem;
     uint32_t *moff;
     uint32_t *mstride;
+    uint8_t  *mnonwritable;
 } gm_spv_id_t;
 
 typedef struct {
@@ -89,6 +90,7 @@ typedef struct {
     int          uses_mlas;
     uint32_t     cap_flags;
     uint32_t     tess_domain;
+    bool         logical_addressing;
 } gm_spv_mod_t;
 
 typedef struct {
@@ -129,6 +131,9 @@ int  gm_spv_parse(const uint32_t *words, size_t count, gm_spv_mod_t *mod,
                   char *why, size_t why_cap);
 void gm_spv_free(gm_spv_mod_t *mod);
 int  gm_spv_reflect(const gm_spv_mod_t *mod, uint32_t stage_slot, gm_spv_refl_t *out);
+struct rdna4x_v4_bind_plan;
+uint32_t gm_spv_readonly_compute_slots(const uint32_t *words, size_t bytes,
+                                      const struct rdna4x_v4_bind_plan *plan);
 
 /* ---- Tier-2 In-Memory Shader Cache ---- */
 typedef struct gm_mc_node {

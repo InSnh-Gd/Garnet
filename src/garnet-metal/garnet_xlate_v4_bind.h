@@ -198,7 +198,7 @@ typedef struct {
     uint32_t offset;
 } rdna4x_v4_vtx_attr_t;
 
-typedef struct {
+typedef struct rdna4x_v4_bind_plan {
     uint32_t abi_version;
     uint32_t push_window;
     uint32_t push_range_offset;

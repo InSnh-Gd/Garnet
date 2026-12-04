@@ -6,6 +6,7 @@
  * fallback, Tier-2 memcache eviction, and WindowServer hot-swap state machine.
  */
 #include "core/gm_shader_xlate.h"
+#include "garnet_xlate_v4_bind.h"
 
 #include <assert.h>
 #include <pthread.h>
@@ -120,6 +121,45 @@ static void test_spv_reflection_and_caps(void) {
     assert(gm_spv_parse(bad, 5u, &mod, why, sizeof(why)) < 0);
     uint32_t huge_bound[5] = { GM_SPV_MAGIC, 0x00010500u, 0u, GM_SPV_MAX_ID_BOUND + 1u, 0u };
     assert(gm_spv_parse(huge_bound, 5u, &mod, why, sizeof(why)) < 0);
+}
+
+static void test_compute_readonly_buffer_slots(void) {
+    uint32_t words[] = {
+        GM_SPV_MAGIC, 0x00010500u, 0u, 10u, 0u,
+        (3u << 16) | 14u, 0u, 1u,             /* Logical GLSL450 */
+        (4u << 16) | 71u, 5u, 34u, 0u,        /* %5 set 0 binding 1 */
+        (4u << 16) | 71u, 5u, 33u, 1u,
+        (4u << 16) | 71u, 8u, 34u, 0u,        /* %8 set 0 binding 2 */
+        (4u << 16) | 71u, 8u, 33u, 2u,
+        (3u << 16) | 71u, 3u, 2u,             /* %3 Block */
+        (3u << 16) | 71u, 6u, 2u,             /* %6 Block */
+        (4u << 16) | 72u, 3u, 0u, 24u,        /* only member of %3 is NonWritable */
+        (4u << 16) | 72u, 6u, 0u, 24u,        /* first of two members of %6 is NonWritable */
+        (4u << 16) | 21u, 2u, 32u, 0u,
+        (3u << 16) | 30u, 3u, 2u,
+        (4u << 16) | 30u, 6u, 2u, 2u,
+        (4u << 16) | 32u, 4u, 12u, 3u,
+        (4u << 16) | 32u, 7u, 12u, 6u,
+        (4u << 16) | 59u, 4u, 5u, 12u,
+        (4u << 16) | 59u, 7u, 8u, 12u,
+    };
+    rdna4x_v4_bind_plan_t plan = {
+        .set0 = {
+            { .binding = 1u, .vk_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .count = 1u,
+              .source_kind = RDNA4X_V4_SET0_SRC_BUFFER, .slot_stage = RDNA4X_V4_STAGE_KERNEL, .slot_index = 3u },
+            { .binding = 2u, .vk_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .count = 1u,
+              .source_kind = RDNA4X_V4_SET0_SRC_BUFFER, .slot_stage = RDNA4X_V4_STAGE_KERNEL, .slot_index = 4u },
+        },
+        .nset0 = 2u,
+        .stages = {{ .stage = RDNA4X_V4_STAGE_KERNEL }}, .nstages = 1u,
+    };
+    assert(gm_spv_readonly_compute_slots(words, sizeof(words), &plan) == (1u << 3));
+
+    plan.set0[1].slot_index = 3u; /* A writable binding aliases the read-only slot. */
+    assert(gm_spv_readonly_compute_slots(words, sizeof(words), &plan) == 0u);
+    plan.set0[1].slot_index = 4u;
+    words[6] = 5348u; /* PhysicalStorageBuffer64 can address the same resource indirectly. */
+    assert(gm_spv_readonly_compute_slots(words, sizeof(words), &plan) == 0u);
 }
 
 #ifdef __APPLE__
@@ -592,6 +632,7 @@ static void test_safari_fsync_atomic_cache_and_ro_fallback(void) {
 }
 
 int main(void) {
+    test_compute_readonly_buffer_slots();
     test_coalescer_16_threads_and_65th_failopen();
     test_worker_pool_clean_shutdown();
     test_spv_reflection_and_caps();

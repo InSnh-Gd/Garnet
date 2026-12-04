@@ -4,6 +4,7 @@
  * persistent worker-pool + 64-slot coalescer coordinator.
  */
 #include "gm_shader_xlate.h"
+#include "../garnet_xlate_v4_bind.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -40,6 +41,7 @@ void gm_spv_free(gm_spv_mod_t *mod) {
             free(mod->id[i].mem);
             free(mod->id[i].moff);
             free(mod->id[i].mstride);
+            free(mod->id[i].mnonwritable);
         }
         free(mod->id);
     }
@@ -91,6 +93,9 @@ int gm_spv_parse(const uint32_t *words, size_t count, gm_spv_mod_t *mod,
         pos += wc;
 
         switch (op) {
+        case 14u: /* OpMemoryModel, Logical addressing */
+            mod->logical_addressing = wc == 3u && ins[1] == 0u;
+            break;
         case 17u: /* OpCapability */
             if (wc >= 2u) {
                 uint32_t cap = ins[1];
@@ -109,8 +114,9 @@ int gm_spv_parse(const uint32_t *words, size_t count, gm_spv_mod_t *mod,
         case 10u: /* OpExtension */
             if (wc >= 2u) {
                 const char *ext = (const char *)&ins[1];
-                if (strstr(ext, "multi_level_acceleration_structure") != NULL ||
-                    strstr(ext, "AMDX_shader_enqueue") != NULL)
+                if (memchr(ext, '\0', (wc - 1u) * sizeof(*ins)) &&
+                    (strstr(ext, "multi_level_acceleration_structure") != NULL ||
+                     strstr(ext, "AMDX_shader_enqueue") != NULL))
                     mod->uses_mlas = 1;
             }
             break;
@@ -255,6 +261,10 @@ int gm_spv_parse(const uint32_t *words, size_t count, gm_spv_mod_t *mod,
             if (m_idx < t->n && t->moff && t->mstride) {
                 if (dec == 35u && wc >= 5u) t->moff[m_idx] = ins[4]; /* Offset */
                 else if (dec == 7u && wc >= 5u) t->mstride[m_idx] = ins[4]; /* MatrixStride */
+                else if (dec == 24u && wc == 4u) { /* NonWritable */
+                    if (!t->mnonwritable) t->mnonwritable = calloc(t->n, 1u);
+                    if (t->mnonwritable) t->mnonwritable[m_idx] = 1u;
+                }
             }
         }
     }
@@ -337,14 +347,58 @@ int gm_spv_reflect(const gm_spv_mod_t *mod, uint32_t stage_slot, gm_spv_refl_t *
         }
 
         gm_spv_bind_t *b = &out->bind[v->set][v->binding];
+        bool readonly = v->nonwritable != 0u;
+        if (dtype == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || dtype == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+            const bool uniform = v->sc == 2u && t->block == 1u;
+            const bool storage = (v->sc == 12u && t->block == 1u) || (v->sc == 2u && t->block == 2u);
+            if (!readonly && storage && t->mnonwritable) {
+                readonly = true;
+                for (uint32_t m = 0u; m < t->n; ++m) readonly &= t->mnonwritable[m] != 0u;
+            }
+            readonly = ptr->sc == v->sc && t->op == 30u && (uniform || (storage && readonly));
+        }
+        // Aliased descriptors must agree before the binding proves read-only.
+        b->writable = !readonly || (b->used && (b->writable || b->type != dtype || b->count != arr_count));
         b->used = 1u;
         b->runtime = is_runtime;
         b->count = arr_count;
         b->type = dtype;
-        b->writable = v->nonwritable ? 0u : 1u;
         b->nonuniform = v->nonuniform;
     }
     return 0;
+}
+
+uint32_t gm_spv_readonly_compute_slots(const uint32_t *words, size_t bytes,
+                                      const rdna4x_v4_bind_plan_t *plan) {
+    const rdna4x_v4_stage_plan_t *stage = rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_KERNEL);
+    if (!stage || stage->argument_table_size || plan->uses_bindless_heap || bytes % sizeof(*words)) return 0u;
+
+    gm_spv_mod_t mod;
+    if (gm_spv_parse(words, bytes / sizeof(*words), &mod, NULL, 0u) != 0) return 0u;
+    // Physical addresses can reach a buffer without going through its descriptor.
+    gm_spv_refl_t *refl = mod.logical_addressing ? malloc(sizeof(*refl)) : NULL;
+    uint32_t readonly = 0u, unknown = 0u;
+    if (refl && gm_spv_reflect(&mod, 0u, refl) == 0) {
+        for (uint32_t i = 0u; i < plan->nset0; ++i) {
+            const rdna4x_v4_set0_binding_t *entry = &plan->set0[i];
+            if (entry->source_kind != RDNA4X_V4_SET0_SRC_BUFFER || entry->slot_index >= 31u) continue;
+            const gm_spv_bind_t *binding = entry->binding < GM_SPV_MAXBIND
+                ? &refl->bind[0][entry->binding] : NULL;
+            const uint32_t bit = 1u << entry->slot_index;
+            if (entry->slot_stage == RDNA4X_V4_STAGE_KERNEL && entry->count == 1u &&
+                binding && binding->used && !binding->runtime && binding->count == 1u && !binding->writable &&
+                binding->type == entry->vk_type &&
+                (binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                 binding->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)) {
+                readonly |= bit;
+            } else {
+                unknown |= bit;
+            }
+        }
+    }
+    free(refl);
+    gm_spv_free(&mod);
+    return readonly & ~unknown;
 }
 
 /* ---- Tier-2 In-Memory Shader Cache ---- */
