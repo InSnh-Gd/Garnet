@@ -65,6 +65,9 @@ struct MockDcn {
 	uint8_t failEqMinRate = 0u;
 	bool injectUnderflow = false;
 	bool injectFrameStall = false;
+	bool detLatchesOnVupdate = false;
+	bool holdDetCurrent = false;
+	uint32_t rejectNextWrite = 0u;
 	bool clobberDigOnPhyDisable = true;
 
 	// AUX state machine (DPCD native read/write over DP_AUX1)
@@ -228,6 +231,7 @@ struct MockDcn {
 		nowUs += us;
 		if (injectFrameStall) return;
 		const uint32_t ob = otg * rdna4modeset::kSeg2OtgStride;
+		if (detLatchesOnVupdate && (regs[kSeg2 + rdna4modeset::kSeg2Otg0Control + ob] & 1u) == 0u) return;
 		const uint64_t hTot = (regs[kSeg2 + rdna4modeset::kSeg2Otg0HTotal + ob] & 0x7fffu) + 1ULL;
 		const uint64_t vTot = (regs[kSeg2 + rdna4modeset::kSeg2Otg0VTotal + ob] & 0x7fffu) + 1ULL;
 		const uint64_t pclk = livePixClkHz();
@@ -239,6 +243,12 @@ struct MockDcn {
 			frameAccum = static_cast<uint64_t>(total % denom);
 			frameCount += static_cast<uint32_t>(frames);
 			regs[kSeg2 + rdna4modeset::kSeg2Otg0StatusFrame + ob] = frameCount;
+			if (detLatchesOnVupdate && !holdDetCurrent && frames != 0u) {
+				for (uint32_t p = 0; p < rdna4det::kNumPipes; ++p) {
+					auto &det = regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + p];
+					det = (det & ~rdna4det::kDetCurMask) | ((det & rdna4det::kDetSizeMask) << rdna4det::kDetCurShift);
+				}
+			}
 		}
 	}
 
@@ -288,15 +298,16 @@ struct MockDcn {
 	}
 
 	uint32_t liveCrbSum() const {
-		uint32_t s = regs.count(kSeg2 + rdna4det::kSeg2CompbufCtrl)
-		                 ? ((regs.at(kSeg2 + rdna4det::kSeg2CompbufCtrl) >> 8) & 0x1fu)
-		                 : 0u;
-		for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) {
-			if (regs.count(kSeg2 + rdna4det::kSeg2Det0Ctrl + p)) {
-				s += (regs.at(kSeg2 + rdna4det::kSeg2Det0Ctrl + p) & 0x1fu);
-			}
+		uint32_t sum = 0u;
+		for (uint32_t block = 0u; block <= rdna4det::kNumPipes; ++block) {
+			const uint32_t reg = block == rdna4det::kNumPipes ? rdna4det::kSeg2CompbufCtrl : rdna4det::kSeg2Det0Ctrl + block;
+			const auto it = regs.find(kSeg2 + reg);
+			if (it == regs.end()) continue;
+			const uint32_t request = it->second & rdna4det::kDetSizeMask;
+			const uint32_t current = (it->second & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift;
+			sum += request > current ? request : current;
 		}
-		return s;
+		return sum;
 	}
 
 	uint32_t rdAbs(uint32_t absDw) {
@@ -308,6 +319,12 @@ struct MockDcn {
 			const uint8_t b = (auxRxIdx < auxRxLen) ? auxRx[auxRxIdx++] : 0u;
 			return static_cast<uint32_t>(b) << 8;
 		}
+		if (absDw == kSeg2 + rdna4modeset::kSeg2Vpg0PacketData + dig * rdna4modeset::kSeg2DigStride) {
+			const uint32_t slot = vpgAccessIdx / 9u;
+			if (slot >= 15u) return 0u;
+			const uint8_t *word = vpgSlots[slot] + (vpgAccessIdx % 9u) * 4u;
+			return word[0] | (uint32_t{word[1]} << 8) | (uint32_t{word[2]} << 16) | (uint32_t{word[3]} << 24);
+		}
 		if (injectUnderflow && absDw == kSeg2 + rdna4modeset::kSeg2OptcInGlobal + otg * rdna4modeset::kSeg2OdmStride) {
 			return regs[absDw] | 0x0400u; // UNDERFLOW_OCCURRED_STATUS
 		}
@@ -315,6 +332,10 @@ struct MockDcn {
 	}
 
 	bool wrAbs(uint32_t absDw, uint32_t val) {
+		if (absDw == rejectNextWrite) {
+			rejectNextWrite = 0u;
+			return false;
+		}
 		if (absDw == 0x52efu) ++hazard52efTouches;
 		if (!absAllowed(absDw)) {
 			++deniedWrites;
@@ -392,7 +413,10 @@ struct MockDcn {
 			const bool isComp = (absDw == kSeg2 + rdna4det::kSeg2CompbufCtrl);
 			const uint32_t req = val & rdna4det::kDetSizeMask;
 			const uint32_t status = isComp ? (regs[absDw] & 0x80040000u) : 0u;
-			regs[absDw] = status | (val & 0x0001001fu) | (req << rdna4det::kDetCurShift);
+			const uint32_t current = (!isComp && detLatchesOnVupdate)
+			                             ? (regs[absDw] & rdna4det::kDetCurMask)
+			                             : (req << rdna4det::kDetCurShift);
+			regs[absDw] = status | (val & 0x0001001fu) | current;
 			const uint32_t sum = liveCrbSum();
 			if (sum > maxLiveCrbSum) maxLiveCrbSum = sum;
 			return true;
@@ -703,7 +727,7 @@ void testFailureRollbacksRestoreExactState() {
 		const uint32_t origHTot = mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0HTotal];
 		const uint32_t origDtoP = mock.regs[kSeg1 + rdna4modeset::kSeg1DpDto0Phase];
 		const uint32_t origHubpB0 = mock.regs[kSeg2 + rdna4modeset::kSeg2HubpReq0Blank0];
-		mock.failLinkEq = true;
+		mock.failEqMinRate = 0x1eu;
 		const auto r = rdna4modeset::applyMode(mock.makeHw(), out, dpcd, t160, 1900000u, 1800000u);
 		assert(r.status == rdna4modeset::kLinkTrainFailed && r.rolledBack);
 		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0HTotal] == origHTot);
@@ -1940,6 +1964,75 @@ __attribute__((noinline)) void testResizeAndOdmRollbackOnFailure() {
 	}
 }
 
+enum class ResizeFault { None, DetTimeout, HubpCommit };
+
+__attribute__((noinline)) void testDscDownsizeWithLiveDetUpdates(bool odm, ResizeFault fault) {
+	using namespace rdna4modeset;
+	MockDcn mock;
+	initUefiGop2kScaledState(mock, odm ? 2u : 0u);
+	const auto hw = mock.makeHw();
+	auto out = makeOut();
+	out.otg = mock.otg;
+	auto dpcd = makeMiMonitorDpcd(0x14u);
+	const auto high = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+	const uint32_t maxDpp = odm ? 1150000u : 1800000u;
+	ModeGeometry geom {};
+	geom.enableResize = true;
+	geom.allowOdmCombine = true;
+	geom.partnerPipe = 3u;
+	geom.pitchPixels = 3840u;
+	geom.compbufSegs = 3u;
+	geom.detSegsPrimary = 9u;
+	geom.detSegsPartner = odm ? 9u : 0u;
+	const auto before = applyMode(hw, out, dpcd, high, 1900000u, maxDpp, true, true, false, 10u, 10u, 0, &geom);
+	assert(before.status == kOk && before.odmCombined == odm && mock.dpcd[0x0160u] == 1u);
+	const uint32_t db = out.dig * kSeg2DigStride;
+	const uint32_t hb = out.otg * kSeg2HubpStride;
+	const uint32_t ob = out.otg * kSeg2OdmStride;
+	const uint32_t dpg = out.otg * kSeg2DpgStride;
+	const uint32_t priorClock = mock.lastDppClkKhz;
+	const uint32_t priorOptc = mock.regs[kSeg2 + kSeg2OptcDataSrcSel + ob];
+	const uint32_t priorDsc = mock.regs[kSeg2 + kSeg2Dscrm0Forward + out.otg];
+	const uint32_t priorPpsWidth = mock.regs[kSeg2 + kSeg2Dscc0Pps0 + out.otg * kSeg2DscStride + 2u];
+	const uint32_t runningDsc = mock.regs[kSeg2 + kSeg2Dp0Gsp11Cntl + db];
+	dpcd.curLinkBwSet = mock.dpcd[0x0100u];
+	dpcd.curDscEnable = mock.dpcd[0x0160u];
+	const auto low = rdna4edidmodes::makeCvtRb2Timing(2560u, 1440u, 60u);
+	geom.pitchPixels = 2560u;
+	geom.compbufSegs = 1u;
+	geom.detSegsPrimary = 20u;
+	geom.detSegsPartner = 0u;
+	mock.detLatchesOnVupdate = true;
+	mock.holdDetCurrent = fault == ResizeFault::DetTimeout;
+	if (fault == ResizeFault::HubpCommit) mock.rejectNextWrite = kSeg2 + kSeg2HubpReq0SurfPitch + hb;
+	const auto result = applyMode(hw, out, dpcd, low, 1900000u, maxDpp, true, true, false, 10u, 10u, 0, &geom);
+	if (fault == ResizeFault::None) {
+		assert(result.status == kOk && !result.odmCombined);
+		assert(mock.dpcd[0x0160u] == 0u);
+		assert(mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + out.otg] == 0x1414u);
+		assert(mock.regs[kSeg2 + kSeg2Hubp0PriVpDim + hb] == ((1440u << 16) | 2560u));
+	} else {
+		assert(result.status == kResyncFailed && result.rolledBack && mock.rejectNextWrite == 0u);
+		assert(result.crbStatus == (fault == ResizeFault::DetTimeout ? rdna4det::kPollTimeout : rdna4det::kOk));
+		assert(mock.dpcd[0x0160u] == 1u && mock.dpcd[0x0120u] == 1u);
+		assert(mock.regs[kSeg2 + kSeg2Dscrm0Forward + out.otg] == priorDsc);
+		assert(mock.regs[kSeg2 + kSeg2Dscc0Pps0 + out.otg * kSeg2DscStride + 2u] == priorPpsWidth);
+		assert(mock.regs[kSeg2 + kSeg2Dp0Gsp11Cntl + db] == runningDsc);
+		assert(mock.regs[kSeg2 + kSeg2OptcDataSrcSel + ob] == priorOptc);
+		assert(mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + out.otg] == 0x0909u);
+		assert(mock.regs[kSeg2 + kSeg2Hubp0PriVpDim + hb] == ((2160u << 16) | (odm ? 1920u : 3840u)));
+		assert(mock.regs[kSeg2 + kSeg2HubpReq0SurfPitch + hb] == 3839u);
+		if (odm) {
+			assert(mock.regs[kSeg2 + kSeg2Dscrm0Forward + 3u] == 0x31u);
+			assert(mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 3u] == 0x0909u);
+		}
+		assert(mock.lastDppClkKhz >= priorClock);
+	}
+	assert((mock.regs[kSeg2 + kSeg2Dp0VidStreamCntl + db] & 0x10001u) == 0x10001u);
+	assert(mock.regs[kSeg2 + kSeg2Dpg0Control + dpg] == 0u);
+	assert(mock.deniedWrites == 0u && mock.maxLiveCrbSum <= rdna4det::kHardwareCrbBudgetSegs);
+}
+
 }  // namespace
 
 int main() {
@@ -1958,6 +2051,11 @@ int main() {
 	testPhysicalResolutionSwitch2kTo4k160AndDownsize();
 	testOdmCombineSwitchTeardownAndNonOtg0();
 	testResizeAndOdmRollbackOnFailure();
+	testDscDownsizeWithLiveDetUpdates(false, ResizeFault::None);
+	testDscDownsizeWithLiveDetUpdates(false, ResizeFault::DetTimeout);
+	testDscDownsizeWithLiveDetUpdates(false, ResizeFault::HubpCommit);
+	testDscDownsizeWithLiveDetUpdates(true, ResizeFault::None);
+	testDscDownsizeWithLiveDetUpdates(true, ResizeFault::HubpCommit);
 	printf("dcn41_modeset_test: ALL PASS\n");
 	return 0;
 }

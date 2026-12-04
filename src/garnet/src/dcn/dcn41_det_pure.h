@@ -305,7 +305,8 @@ inline bool can_coexist_with_secondary(const Hw &hw,
 
 // Caller owns the pipe state and must validate the target allocation against the mode.
 // COMPBUF_RESERVED_SPACE is set at CRB initialization from the pixel chunk size, not here.
-inline Status program_multi_pipe_det(const Hw &hw, const CrbPlan &plan) {
+inline Status program_multi_pipe_det(const Hw &hw, const CrbPlan &plan,
+                                     uint32_t pollUs = kDetPollMaxIters * 10u) {
 	if (!hw.rdSeg2 || !hw.wrSeg2 || plan.status != kOk) return kIoError;
 	if (plan.compbufSegs > kHardwareCrbBudgetSegs) return kSkippedBudget;
 	uint32_t sum = plan.compbufSegs;
@@ -348,7 +349,7 @@ inline Status program_multi_pipe_det(const Hw &hw, const CrbPlan &plan) {
 			const uint32_t write = (comp ? raw[block] & kCompbufIntEnable : 0u) | target;
 			if (!hw.wrSeg2(hw.cookie, reg, write)) return kIoError;
 			bool matched = false;
-			for (uint32_t attempt = 0u; attempt < kDetPollMaxIters; ++attempt) {
+			for (uint32_t elapsed = 0u; elapsed < pollUs; elapsed += 10u) {
 				const uint32_t value = hw.rdSeg2(hw.cookie, reg);
 				if (value == 0xffffffffu || (comp && (value & kCompbufCfgErrMask) != 0u)) return kIoError;
 				if ((value & (kDetSizeMask | kDetCurMask)) == expected) {

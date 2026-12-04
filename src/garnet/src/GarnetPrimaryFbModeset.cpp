@@ -525,8 +525,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                      static_cast<unsigned>(fTrainedLanes), fDscOn ? 1u : 0u,
                      ar.odmCombined ? 1u : 0u, dmlSolved ? 1u : 0u);
         } else {
-            RDNA4LOG("primary-fb: DP modeset FAILED otg=%u %ux%u status=%u rolledBack=%u",
-                     otg, timing.width, timing.height, ar.status, ar.rolledBack ? 1u : 0u);
+            RDNA4LOG("primary-fb: DP modeset FAILED otg=%u %ux%u status=%u rolledBack=%u stage=%s crb=%u dml=%u det=%u/%u compbuf=%u",
+                     otg, timing.width, timing.height, ar.status, ar.rolledBack ? 1u : 0u,
+                     ar.failedStage ? ar.failedStage : "none", static_cast<unsigned>(ar.crbStatus),
+                     dmlSolved ? 1u : 0u, geom.detSegsPrimary, geom.detSegsPartner, geom.compbufSegs);
             rc = (ar.status == rdna4modeset::kUnsupported) ? kIOReturnUnsupported : kIOReturnIOError;
         }
     } else {

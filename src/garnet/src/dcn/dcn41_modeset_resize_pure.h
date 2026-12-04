@@ -627,8 +627,9 @@ struct ResizeSnapshot {
 	bool wasOdmCombine { false };
 	uint32_t prevPartnerPipe { kNoPartnerPipe };
 
-	uint32_t dpgCtrl { 0u }, dpgDim { 0u };
+	uint32_t dpgCtrl { 0u }, dpgDim { 0u }, hubpCtrl { 0u }, hubpBlank0 { 0u };
 	uint32_t otgHTimingCntl { 0u }, otgGlobalCtrl2 { 0u };
+	uint32_t mpcRoute[5] {};
 
 	// Primary HUBP / HUBPREQ
 	uint32_t surfPitch { 0u }, surfPitchC { 0u };
@@ -680,7 +681,15 @@ inline void captureResizeSnapshot(const ResizeIo &io, uint32_t otg, uint32_t opt
 	s->dpgDim = resizeRd(io, 2u, kSeg2Dpg0Dimensions + dpgOff);
 	s->otgHTimingCntl = resizeRd(io, 2u, 0x1b2eu + ob);
 	s->otgGlobalCtrl2 = resizeRd(io, 2u, kSeg2Otg0GlobalCtrl2 + ob);
+	const uint32_t mp = otg * kSeg3MpccStride;
+	s->mpcRoute[0] = resizeRd(io, 3u, kSeg3Mpcc0TopSel + mp);
+	s->mpcRoute[1] = resizeRd(io, 3u, kSeg3Mpcc0BotSel + mp);
+	s->mpcRoute[2] = resizeRd(io, 3u, kSeg3Mpcc0OppId + mp);
+	s->mpcRoute[3] = resizeRd(io, 3u, kSeg3Mpcc0UpdateLockSel + mp);
+	s->mpcRoute[4] = resizeRd(io, 3u, kSeg3MpcOut0Mux + otg * kSeg3MpcOutStride);
 
+	s->hubpCtrl = resizeRd(io, 2u, 0x05f4u + hb);
+	s->hubpBlank0 = resizeRd(io, 2u, 0x063bu + hb);
 	s->surfPitch = resizeRd(io, 2u, kSeg2HubpReq0SurfPitch + hb);
 	s->surfPitchC = resizeRd(io, 2u, kSeg2HubpReq0SurfPitchC + hb);
 	s->priVpStart = resizeRd(io, 2u, kSeg2Hubp0PriVpStart + hb);
@@ -764,15 +773,18 @@ inline void captureResizeSnapshot(const ResizeIo &io, uint32_t otg, uint32_t opt
 	s->valid = true;
 }
 
-inline void restoreResizeSnapshotLocked(const ResizeIo &io, const ResizeSnapshot &s) {
-	if (!s.valid || s.otg >= rdna4det::kNumPipes) return;
+inline bool restoreResizeSnapshotLocked(const ResizeIo &io, const ResizeSnapshot &s, bool restoreRoute) {
+	if (!s.valid || s.otg >= rdna4det::kNumPipes) return false;
 	const uint32_t hb = s.otg * rdna4det::kSeg2HubpStride;
 	const uint32_t dp = s.otg * kSeg2DppStride;
 	const uint32_t dpgOff = s.otg * kSeg2DpgStride;
+	bool ok = true;
 	auto wrIf = [&](uint32_t off, uint32_t val) {
-		if (val != 0xffffffffu) (void)resizeWr(io, 2u, off, val);
+		if (val != 0xffffffffu) ok &= resizeWr(io, 2u, off, val);
 	};
 
+	wrIf(0x05f4u + hb, s.hubpCtrl);
+	wrIf(0x063bu + hb, s.hubpBlank0);
 	wrIf(kSeg2HubpReq0SurfPitch + hb, s.surfPitch);
 	wrIf(kSeg2HubpReq0SurfPitchC + hb, s.surfPitchC);
 	wrIf(kSeg2Hubp0PriVpStart + hb, s.priVpStart);
@@ -839,20 +851,26 @@ inline void restoreResizeSnapshotLocked(const ResizeIo &io, const ResizeSnapshot
 	wrIf(kSeg2Dscl0LbMemoryCtrl + dp, s.lbMemCtrl);
 
 	wrIf(kSeg2Dpg0Dimensions + dpgOff, s.dpgDim);
-	wrIf(kSeg2Dpg0Control + dpgOff, (s.dpgCtrl != 0xffffffffu) ? s.dpgCtrl : 0u);
+	wrIf(kSeg2Dpg0Control + dpgOff, s.dpgCtrl);
+	if (restoreRoute) {
+		const uint32_t mp = s.otg * kSeg3MpccStride;
+		ok &= resizeWr(io, 3u, kSeg3Mpcc0TopSel + mp, s.mpcRoute[0]);
+		ok &= resizeWr(io, 3u, kSeg3Mpcc0BotSel + mp, s.mpcRoute[1]);
+		ok &= resizeWr(io, 3u, kSeg3Mpcc0OppId + mp, s.mpcRoute[2]);
+		ok &= resizeWr(io, 3u, kSeg3Mpcc0UpdateLockSel + mp, s.mpcRoute[3]);
+		ok &= resizeWr(io, 3u, kSeg3MpcOut0Mux + s.otg * kSeg3MpcOutStride, s.mpcRoute[4]);
+	}
+	return ok;
 }
 
-inline void restoreResizeCrb(const ResizeIo &io, const ResizeSnapshot &s) {
-	if (!s.valid || !s.crbCaptured) return;
+inline bool restoreResizeCrb(const ResizeIo &io, const ResizeSnapshot &s, uint32_t pollUs) {
+	if (!s.crbCaptured) return false;
 	uint32_t mask = 0u;
 	for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) {
 		if (s.detSegs[p] > 0u) mask |= (1u << p);
 	}
 	const rdna4det::CrbPlan plan = rdna4det::plan_crb_distribution(mask, s.compbufSegs, s.detSegs, false);
-	if (plan.status == rdna4det::kOk) {
-		const rdna4det::Hw detHw = makeDetHwAdapter(&io);
-		(void)rdna4det::program_multi_pipe_det(detHw, plan);
-	}
+	return rdna4det::program_multi_pipe_det(makeDetHwAdapter(&io), plan, pollUs) == rdna4det::kOk;
 }
 
 } // namespace rdna4modeset
