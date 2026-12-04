@@ -17,7 +17,7 @@ extern "C" {
 #define GM_POOL_GTT_SLAB_BYTES       (1ull << 20)
 #define GM_POOL_MIN_SLAB_BYTES       (512ull << 10)
 #define GM_POOL_SUBALLOC_MAX_BYTES   (256ull << 10)
-#define GM_POOL_RECYCLE_BLOCK_MAX    (128ull << 20)
+#define GM_POOL_RECYCLE_BLOCK_MAX    (256ull << 20)
 #define GM_POOL_RECYCLE_CAP_DEFAULT  (256ull << 20)
 #define GM_POOL_IDLE_RELEASE_NS      UINT64_C(2000000000)
 #define GM_POOL_GROW_BACKOFF_NS      UINT64_C(5000000000)

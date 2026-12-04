@@ -175,15 +175,84 @@ void gm_memory_pool_init(gm_memory_pool_t *p, gm_vk_device_t *vkd, uint64_t recy
     atomic_init(&p->completed_serial, 0ull);
 }
 
-static void gm_pool_destroy_vk_mem(gm_memory_pool_t *p, VkDeviceMemory mem,
-                                   uint64_t size, bool is_device_local, void *mapped) {
-    if (!p || !p->vkd || mem == VK_NULL_HANDLE) return;
-    if (mapped && p->vkd->vk.unmap_memory)
-        p->vkd->vk.unmap_memory(p->vkd->dev, mem);
-    if (p->vkd->vk.free_memory)
-        p->vkd->vk.free_memory(p->vkd->dev, mem, NULL);
+typedef struct {
+    VkImageView    view;
+    VkImage        img;
+    VkBuffer       buf;
+    VkDeviceMemory mem;
+    void          *mapped;
+} gm_vk_destroy_entry_t;
+
+typedef struct {
+    gm_vk_destroy_entry_t  inline_buf[32];
+    gm_vk_destroy_entry_t *heap_buf;
+    size_t                 count;
+    size_t                 cap;
+} gm_vk_destroy_list_t;
+
+static void gm_vk_destroy_list_push(gm_vk_destroy_list_t *dl, gm_vk_destroy_entry_t e) {
+    if (!dl) return;
+    if (e.view == VK_NULL_HANDLE && e.img == VK_NULL_HANDLE &&
+        e.buf == VK_NULL_HANDLE && e.mem == VK_NULL_HANDLE) {
+        return;
+    }
+    if (dl->count < 32u && !dl->heap_buf) {
+        dl->inline_buf[dl->count++] = e;
+        return;
+    }
+    if (dl->count >= dl->cap) {
+        size_t nc = dl->cap ? dl->cap * 2u : 64u;
+        gm_vk_destroy_entry_t *nb = (gm_vk_destroy_entry_t *)malloc(nc * sizeof(*nb));
+        if (!nb) return;
+        if (dl->heap_buf) {
+            memcpy(nb, dl->heap_buf, dl->count * sizeof(*nb));
+            free(dl->heap_buf);
+        } else {
+            memcpy(nb, dl->inline_buf, dl->count * sizeof(*nb));
+        }
+        dl->heap_buf = nb;
+        dl->cap = nc;
+    }
+    dl->heap_buf[dl->count++] = e;
+}
+
+static void gm_vk_destroy_entry_exec(gm_vk_device_t *vkd, const gm_vk_destroy_entry_t *e) {
+    if (!vkd || !e) return;
+    if (e->view != VK_NULL_HANDLE && vkd->vk.destroy_image_view)
+        vkd->vk.destroy_image_view(vkd->dev, e->view, NULL);
+    if (e->img != VK_NULL_HANDLE && vkd->vk.destroy_image)
+        vkd->vk.destroy_image(vkd->dev, e->img, NULL);
+    if (e->buf != VK_NULL_HANDLE && vkd->vk.destroy_buffer)
+        vkd->vk.destroy_buffer(vkd->dev, e->buf, NULL);
+    if (e->mem != VK_NULL_HANDLE) {
+        if (e->mapped && vkd->vk.unmap_memory)
+            vkd->vk.unmap_memory(vkd->dev, e->mem);
+        if (vkd->vk.free_memory)
+            vkd->vk.free_memory(vkd->dev, e->mem, NULL);
+    }
+}
+
+static void gm_vk_destroy_list_run(gm_vk_device_t *vkd, gm_vk_destroy_list_t *dl) {
+    if (!dl || dl->count == 0u) return;
+    gm_vk_destroy_entry_t *arr = dl->heap_buf ? dl->heap_buf : dl->inline_buf;
+    for (size_t i = 0u; i < dl->count; ++i) {
+        gm_vk_destroy_entry_exec(vkd, &arr[i]);
+    }
+    free(dl->heap_buf);
+    dl->heap_buf = NULL;
+    dl->count = 0u;
+    dl->cap = 0u;
+}
+
+static void gm_pool_collect_vk_mem(gm_memory_pool_t *p, VkDeviceMemory mem,
+                                   uint64_t size, bool is_device_local, void *mapped,
+                                   gm_vk_destroy_list_t *dl) {
+    if (!p || mem == VK_NULL_HANDLE) return;
     if (is_device_local)
         atomic_fetch_sub_explicit(&p->vram_alloc_total, size, memory_order_acq_rel);
+    gm_vk_destroy_entry_t e = { .mem = mem, .mapped = mapped };
+    if (dl) gm_vk_destroy_list_push(dl, e);
+    else gm_vk_destroy_entry_exec(p->vkd, &e);
 }
 
 typedef struct {
@@ -232,17 +301,20 @@ static void gm_retire_cb_list_run(gm_retire_cb_list_t *l) {
     l->cap = 0u;
 }
 
-static void gm_pool_destroy_retire_item(gm_memory_pool_t *p, const gm_retire_item_t *it,
-                                        gm_retire_cb_list_t *cbs) {
+static void gm_pool_collect_retire_item(gm_memory_pool_t *p, const gm_retire_item_t *it,
+                                        gm_vk_destroy_list_t *dl, gm_retire_cb_list_t *cbs) {
     if (!p || !it) return;
-    if (it->view != VK_NULL_HANDLE && p->vkd && p->vkd->vk.destroy_image_view)
-        p->vkd->vk.destroy_image_view(p->vkd->dev, it->view, NULL);
-    if (it->img != VK_NULL_HANDLE && p->vkd && p->vkd->vk.destroy_image)
-        p->vkd->vk.destroy_image(p->vkd->dev, it->img, NULL);
-    if (it->buf != VK_NULL_HANDLE && p->vkd && p->vkd->vk.destroy_buffer)
-        p->vkd->vk.destroy_buffer(p->vkd->dev, it->buf, NULL);
-    if (it->mem != VK_NULL_HANDLE)
-        gm_pool_destroy_vk_mem(p, it->mem, it->size, it->is_device_local, NULL);
+    if (it->mem != VK_NULL_HANDLE && it->is_device_local)
+        atomic_fetch_sub_explicit(&p->vram_alloc_total, it->size, memory_order_acq_rel);
+    gm_vk_destroy_entry_t e = {
+        .view = it->view,
+        .img = it->img,
+        .buf = it->buf,
+        .mem = it->mem,
+        .mapped = NULL,
+    };
+    if (dl) gm_vk_destroy_list_push(dl, e);
+    else gm_vk_destroy_entry_exec(p->vkd, &e);
     if (it->cb) {
         if (cbs) gm_retire_cb_list_push(cbs, it->cb, it->cb_ctx);
         else it->cb(it->cb_ctx);
@@ -262,10 +334,11 @@ static void gm_slab_release_span_locked(gm_slab_t *s, uint64_t offset, uint64_t 
 
 void gm_memory_pool_destroy(gm_memory_pool_t *p) {
     if (!p) return;
+    gm_vk_destroy_list_t dlist = { 0 };
     gm_retire_cb_list_t cbs = { 0 };
     gm_mutex_lock(&p->pool_mu);
     for (size_t i = 0u; i < p->nretired; ++i) {
-        gm_pool_destroy_retire_item(p, &p->retired[i], &cbs);
+        gm_pool_collect_retire_item(p, &p->retired[i], &dlist, &cbs);
     }
     free(p->retired);
     p->retired = NULL;
@@ -279,8 +352,8 @@ void gm_memory_pool_destroy(gm_memory_pool_t *p) {
     p->slab_deferred_cap = 0u;
 
     for (size_t i = 0u; i < p->nrecycled; ++i) {
-        gm_pool_destroy_vk_mem(p, p->recycled[i].mem, p->recycled[i].size,
-                               p->recycled[i].is_device_local, p->recycled[i].mapped);
+        gm_pool_collect_vk_mem(p, p->recycled[i].mem, p->recycled[i].size,
+                               p->recycled[i].is_device_local, p->recycled[i].mapped, &dlist);
     }
     free(p->recycled);
     p->recycled = NULL;
@@ -289,8 +362,8 @@ void gm_memory_pool_destroy(gm_memory_pool_t *p) {
 
     for (size_t i = 0u; i < p->nslabs; ++i) {
         if (p->slabs[i].active) {
-            gm_pool_destroy_vk_mem(p, p->slabs[i].mem, p->slabs[i].size,
-                                   p->slabs[i].is_device_local, p->slabs[i].mapped);
+            gm_pool_collect_vk_mem(p, p->slabs[i].mem, p->slabs[i].size,
+                                   p->slabs[i].is_device_local, p->slabs[i].mapped, &dlist);
             gm_heap_alloc_destroy(&p->slabs[i].suballoc);
         }
     }
@@ -298,6 +371,7 @@ void gm_memory_pool_destroy(gm_memory_pool_t *p) {
     p->slabs = NULL;
     p->nslabs = 0u;
     gm_mutex_unlock(&p->pool_mu);
+    gm_vk_destroy_list_run(p->vkd, &dlist);
     gm_retire_cb_list_run(&cbs);
     gm_mutex_destroy(&p->pool_mu);
 }
@@ -348,7 +422,7 @@ static bool gm_mem_type_is_device_local(const gm_vk_device_t *vkd, uint32_t mem_
 }
 
 static void gm_pool_reap_locked(gm_memory_pool_t *p, uint64_t completed, uint64_t now_ns,
-                                gm_retire_cb_list_t *cbs) {
+                                gm_vk_destroy_list_t *dl, gm_retire_cb_list_t *cbs) {
     /* 0. Reclaim completed per-span deferred slab frees (without stalling whole slabs). */
     size_t keep_sd = 0u;
     for (size_t i = 0u; i < p->nslab_deferred; ++i) {
@@ -367,7 +441,7 @@ static void gm_pool_reap_locked(gm_memory_pool_t *p, uint64_t completed, uint64_
     size_t keep = 0u;
     for (size_t i = 0u; i < p->nretired; ++i) {
         if (p->retired[i].retire_serial <= completed) {
-            gm_pool_destroy_retire_item(p, &p->retired[i], cbs);
+            gm_pool_collect_retire_item(p, &p->retired[i], dl, cbs);
             if (p->retire_backlog_bytes >= p->retired[i].size)
                 p->retire_backlog_bytes -= p->retired[i].size;
             else
@@ -389,8 +463,8 @@ static void gm_pool_reap_locked(gm_memory_pool_t *p, uint64_t completed, uint64_
                 p->recycle_bytes -= p->recycled[i].size;
             else
                 p->recycle_bytes = 0ull;
-            gm_pool_destroy_vk_mem(p, p->recycled[i].mem, p->recycled[i].size,
-                                   p->recycled[i].is_device_local, p->recycled[i].mapped);
+            gm_pool_collect_vk_mem(p, p->recycled[i].mem, p->recycled[i].size,
+                                   p->recycled[i].is_device_local, p->recycled[i].mapped, dl);
         } else {
             p->recycled[keep++] = p->recycled[i];
         }
@@ -404,7 +478,7 @@ static void gm_pool_reap_locked(gm_memory_pool_t *p, uint64_t completed, uint64_
         if (s->ready_serial <= completed &&
             now_ns > s->last_used_ns &&
             (now_ns - s->last_used_ns) >= GM_POOL_IDLE_RELEASE_NS) {
-            gm_pool_destroy_vk_mem(p, s->mem, s->size, s->is_device_local, s->mapped);
+            gm_pool_collect_vk_mem(p, s->mem, s->size, s->is_device_local, s->mapped, dl);
             gm_heap_alloc_destroy(&s->suballoc);
             memset(s, 0, sizeof(*s));
         }
@@ -412,7 +486,7 @@ static void gm_pool_reap_locked(gm_memory_pool_t *p, uint64_t completed, uint64_
 }
 
 static bool gm_pool_flush_ready_locked(gm_memory_pool_t *p, uint64_t completed,
-                                       gm_retire_cb_list_t *cbs) {
+                                       gm_vk_destroy_list_t *dl, gm_retire_cb_list_t *cbs) {
     bool freed_any = false;
     size_t keep_sd = 0u;
     for (size_t i = 0u; i < p->nslab_deferred; ++i) {
@@ -431,7 +505,7 @@ static bool gm_pool_flush_ready_locked(gm_memory_pool_t *p, uint64_t completed,
     size_t keep = 0u;
     for (size_t i = 0u; i < p->nretired; ++i) {
         if (p->retired[i].retire_serial <= completed) {
-            gm_pool_destroy_retire_item(p, &p->retired[i], cbs);
+            gm_pool_collect_retire_item(p, &p->retired[i], dl, cbs);
             if (p->retire_backlog_bytes >= p->retired[i].size)
                 p->retire_backlog_bytes -= p->retired[i].size;
             else
@@ -450,8 +524,8 @@ static bool gm_pool_flush_ready_locked(gm_memory_pool_t *p, uint64_t completed,
                 p->recycle_bytes -= p->recycled[i].size;
             else
                 p->recycle_bytes = 0ull;
-            gm_pool_destroy_vk_mem(p, p->recycled[i].mem, p->recycled[i].size,
-                                   p->recycled[i].is_device_local, p->recycled[i].mapped);
+            gm_pool_collect_vk_mem(p, p->recycled[i].mem, p->recycled[i].size,
+                                   p->recycled[i].is_device_local, p->recycled[i].mapped, dl);
             freed_any = true;
         } else {
             p->recycled[keep++] = p->recycled[i];
@@ -462,7 +536,7 @@ static bool gm_pool_flush_ready_locked(gm_memory_pool_t *p, uint64_t completed,
     for (size_t i = 0u; i < p->nslabs; ++i) {
         gm_slab_t *s = &p->slabs[i];
         if (!s->active || s->live_subs != 0u || s->ready_serial > completed) continue;
-        gm_pool_destroy_vk_mem(p, s->mem, s->size, s->is_device_local, s->mapped);
+        gm_pool_collect_vk_mem(p, s->mem, s->size, s->is_device_local, s->mapped, dl);
         gm_heap_alloc_destroy(&s->suballoc);
         memset(s, 0, sizeof(*s));
         freed_any = true;
@@ -473,10 +547,13 @@ static bool gm_pool_flush_ready_locked(gm_memory_pool_t *p, uint64_t completed,
 void gm_memory_pool_reap(gm_memory_pool_t *p, uint64_t completed_serial, uint64_t now_ns) {
     if (!p) return;
     gm_memory_pool_complete_serial(p, completed_serial);
+    gm_vk_destroy_list_t dlist = { 0 };
     gm_retire_cb_list_t cbs = { 0 };
     gm_mutex_lock(&p->pool_mu);
-    gm_pool_reap_locked(p, atomic_load_explicit(&p->completed_serial, memory_order_acquire), now_ns, &cbs);
+    gm_pool_reap_locked(p, atomic_load_explicit(&p->completed_serial, memory_order_acquire),
+                        now_ns, &dlist, &cbs);
     gm_mutex_unlock(&p->pool_mu);
+    gm_vk_destroy_list_run(p->vkd, &dlist);
     gm_retire_cb_list_run(&cbs);
 }
 
@@ -498,9 +575,10 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
     const uint64_t now_ns = p->vkd->plat.now_ns_fn
         ? p->vkd->plat.now_ns_fn(p->vkd->plat.ctx) : gm_posix_now_ns(NULL);
 
+    gm_vk_destroy_list_t dlist = { 0 };
     gm_retire_cb_list_t cbs = { 0 };
     gm_mutex_lock(&p->pool_mu);
-    gm_pool_reap_locked(p, completed, now_ns, &cbs);
+    gm_pool_reap_locked(p, completed, now_ns, &dlist, &cbs);
 
     /* 1. Try slab sub-allocation for small allocations (<= 256 KiB). */
     if (allow_suballoc && size <= GM_POOL_SUBALLOC_MAX_BYTES) {
@@ -524,6 +602,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
                 if (zero_fill && out->mapped) memset(out->mapped, 0, (size_t)size);
                 gm_memory_pool_account_logical(p, (int64_t)size);
                 gm_mutex_unlock(&p->pool_mu);
+                gm_vk_destroy_list_run(p->vkd, &dlist);
                 gm_retire_cb_list_run(&cbs);
                 return VK_SUCCESS;
             }
@@ -567,8 +646,9 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
                         size_t nc = p->slab_cap ? p->slab_cap * 2u : 16u;
                         gm_slab_t *ns = (gm_slab_t *)realloc(p->slabs, nc * sizeof(*ns));
                         if (!ns) {
-                            gm_pool_destroy_vk_mem(p, slab_mem, slab_sz, is_dev_local, mapped);
+                            gm_pool_collect_vk_mem(p, slab_mem, slab_sz, is_dev_local, mapped, &dlist);
                             gm_mutex_unlock(&p->pool_mu);
+                            gm_vk_destroy_list_run(p->vkd, &dlist);
                             gm_retire_cb_list_run(&cbs);
                             return VK_ERROR_OUT_OF_HOST_MEMORY;
                         }
@@ -602,6 +682,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
                     if (zero_fill && out->mapped) memset(out->mapped, 0, (size_t)size);
                     gm_memory_pool_account_logical(p, (int64_t)size);
                     gm_mutex_unlock(&p->pool_mu);
+                    gm_vk_destroy_list_run(p->vkd, &dlist);
                     gm_retire_cb_list_run(&cbs);
                     return VK_SUCCESS;
                 }
@@ -632,11 +713,13 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
         if (zero_fill && out->mapped) memset(out->mapped, 0, (size_t)size);
         gm_memory_pool_account_logical(p, (int64_t)out->size);
         gm_mutex_unlock(&p->pool_mu);
+        gm_vk_destroy_list_run(p->vkd, &dlist);
         gm_retire_cb_list_run(&cbs);
         return VK_SUCCESS;
     }
 
     gm_mutex_unlock(&p->pool_mu);
+    gm_vk_destroy_list_run(p->vkd, &dlist);
     gm_retire_cb_list_run(&cbs);
 
     /* 3. Direct standalone Vulkan allocation. */
@@ -655,11 +738,13 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
     if (r != VK_SUCCESS) {
         /* Reclaim ready recycled standalone blocks and empty slabs before failing, then
          * drain in-flight retirements via vkDeviceWaitIdle if kernel BOs/VRAM are exhausted. */
+        gm_vk_destroy_list_t oom_dl = { 0 };
         gm_retire_cb_list_t oom_cbs = { 0 };
         uint64_t cur_comp = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
         gm_mutex_lock(&p->pool_mu);
-        bool freed_ready = gm_pool_flush_ready_locked(p, cur_comp, &oom_cbs);
+        bool freed_ready = gm_pool_flush_ready_locked(p, cur_comp, &oom_dl, &oom_cbs);
         gm_mutex_unlock(&p->pool_mu);
+        gm_vk_destroy_list_run(p->vkd, &oom_dl);
         gm_retire_cb_list_run(&oom_cbs);
         if (freed_ready) {
             r = p->vkd->vk.allocate_memory(p->vkd->dev, &mai, NULL, &mem);
@@ -674,8 +759,9 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
                 gm_memory_pool_complete_serial(p, sub);
                 uint64_t after_comp = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
                 gm_mutex_lock(&p->pool_mu);
-                bool freed_idle = gm_pool_flush_ready_locked(p, after_comp, &oom_cbs);
+                bool freed_idle = gm_pool_flush_ready_locked(p, after_comp, &oom_dl, &oom_cbs);
                 gm_mutex_unlock(&p->pool_mu);
+                gm_vk_destroy_list_run(p->vkd, &oom_dl);
                 gm_retire_cb_list_run(&oom_cbs);
                 if (freed_idle) {
                     r = p->vkd->vk.allocate_memory(p->vkd->dev, &mai, NULL, &mem);
@@ -705,10 +791,11 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
     return VK_SUCCESS;
 }
 
-static void gm_pool_push_retire_locked(gm_memory_pool_t *p, const gm_retire_item_t *item) {
+static void gm_pool_push_retire_locked(gm_memory_pool_t *p, const gm_retire_item_t *item,
+                                       gm_vk_destroy_list_t *dl) {
     const uint64_t completed = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
     if (item->retire_serial <= completed && !item->cb) {
-        gm_pool_destroy_retire_item(p, item, NULL);
+        gm_pool_collect_retire_item(p, item, dl, NULL);
         return;
     }
     if (p->nretired == p->retire_cap) {
@@ -800,9 +887,8 @@ void gm_memory_pool_free(gm_memory_pool_t *p, gm_mem_alloc_t *alloc, uint64_t re
         }
     }
 
+    gm_vk_destroy_list_t dlist = { 0 };
     if (retire_serial > completed) {
-        if (alloc->mapped && p->vkd && p->vkd->vk.unmap_memory)
-            p->vkd->vk.unmap_memory(p->vkd->dev, alloc->mem);
         gm_retire_item_t it = {
             .mem = alloc->mem,
             .size = alloc->size,
@@ -810,19 +896,25 @@ void gm_memory_pool_free(gm_memory_pool_t *p, gm_mem_alloc_t *alloc, uint64_t re
             .is_device_local = alloc->is_device_local,
             .retire_serial = retire_serial,
         };
-        gm_pool_push_retire_locked(p, &it);
+        void *unmap_ptr = alloc->mapped;
+        VkDeviceMemory unmap_mem = alloc->mem;
+        gm_pool_push_retire_locked(p, &it, &dlist);
         gm_retire_cb_list_t cbs = { 0 };
         if (p->nretired >= 64u || p->retire_backlog_bytes >= GM_POOL_RETIRE_BACKLOG_CAP) {
-            gm_pool_reap_locked(p, completed, now_ns, &cbs);
+            gm_pool_reap_locked(p, completed, now_ns, &dlist, &cbs);
         }
         gm_mutex_unlock(&p->pool_mu);
+        if (unmap_ptr && unmap_mem != VK_NULL_HANDLE && p->vkd && p->vkd->vk.unmap_memory)
+            p->vkd->vk.unmap_memory(p->vkd->dev, unmap_mem);
+        gm_vk_destroy_list_run(p->vkd, &dlist);
         gm_retire_cb_list_run(&cbs);
         memset(alloc, 0, sizeof(*alloc));
         return;
     }
 
-    gm_pool_destroy_vk_mem(p, alloc->mem, alloc->size, alloc->is_device_local, alloc->mapped);
+    gm_pool_collect_vk_mem(p, alloc->mem, alloc->size, alloc->is_device_local, alloc->mapped, &dlist);
     gm_mutex_unlock(&p->pool_mu);
+    gm_vk_destroy_list_run(p->vkd, &dlist);
     memset(alloc, 0, sizeof(*alloc));
 }
 
@@ -838,9 +930,11 @@ void gm_memory_pool_defer_buffer(gm_memory_pool_t *p, VkBuffer buf, VkDeviceMemo
         .is_device_local = is_device_local,
         .retire_serial = retire_serial,
     };
+    gm_vk_destroy_list_t dlist = { 0 };
     gm_mutex_lock(&p->pool_mu);
-    gm_pool_push_retire_locked(p, &it);
+    gm_pool_push_retire_locked(p, &it, &dlist);
     gm_mutex_unlock(&p->pool_mu);
+    gm_vk_destroy_list_run(p->vkd, &dlist);
 }
 
 void gm_memory_pool_defer_image(gm_memory_pool_t *p, VkImage img, VkImageView view,
@@ -856,9 +950,11 @@ void gm_memory_pool_defer_image(gm_memory_pool_t *p, VkImage img, VkImageView vi
         .is_device_local = is_device_local,
         .retire_serial = retire_serial,
     };
+    gm_vk_destroy_list_t dlist = { 0 };
     gm_mutex_lock(&p->pool_mu);
-    gm_pool_push_retire_locked(p, &it);
+    gm_pool_push_retire_locked(p, &it, &dlist);
     gm_mutex_unlock(&p->pool_mu);
+    gm_vk_destroy_list_run(p->vkd, &dlist);
 }
 
 void gm_memory_pool_defer_callback(gm_memory_pool_t *p, gm_retire_cb_fn cb, void *ctx,
@@ -869,18 +965,20 @@ void gm_memory_pool_defer_callback(gm_memory_pool_t *p, gm_retire_cb_fn cb, void
         .cb = cb,
         .cb_ctx = ctx,
     };
+    gm_vk_destroy_list_t dlist = { 0 };
     gm_retire_cb_list_t cbs = { 0 };
     gm_mutex_lock(&p->pool_mu);
     /* Always enqueue FIFO behind earlier defer_buffer/defer_image items so cb NEVER
      * overtakes queued Vulkan handle destruction at the same or earlier serial. */
-    gm_pool_push_retire_locked(p, &it);
+    gm_pool_push_retire_locked(p, &it, &dlist);
     const uint64_t completed = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
     if (retire_serial <= completed) {
         const uint64_t now_ns = (p->vkd && p->vkd->plat.now_ns_fn)
             ? p->vkd->plat.now_ns_fn(p->vkd->plat.ctx) : gm_posix_now_ns(NULL);
-        gm_pool_reap_locked(p, completed, now_ns, &cbs);
+        gm_pool_reap_locked(p, completed, now_ns, &dlist, &cbs);
     }
     gm_mutex_unlock(&p->pool_mu);
+    gm_vk_destroy_list_run(p->vkd, &dlist);
     gm_retire_cb_list_run(&cbs);
 }
 

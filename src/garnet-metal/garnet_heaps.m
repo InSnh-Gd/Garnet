@@ -6,8 +6,17 @@
  */
 #include "garnet_metal_internal.h"
 #include "garnet_resources_internal.h"
+#include "garnet_commands_internal.h"
 #include "garnet_rt_internal.h"
 #include "garnet_heap_backing.h"
+
+@interface RDNA4Heap () {
+    gm_heap_span_t *_placeSpans;
+    size_t          _placeCount;
+    size_t          _placeCap;
+    uint64_t        _placeNextId;
+}
+@end
 
 @implementation RDNA4HeapBacking
 
@@ -63,14 +72,58 @@ typedef struct {
     uint64_t alloc_id;
 } gm_heap_span_retire_t;
 
+static void gm_heap_recompute_placement_used_locked(RDNA4Heap *heap) {
+    if (!heap || heap->_type != MTLHeapTypePlacement) return;
+    if (heap->_placeCount == 0u) {
+        heap->_alloc.used = 0ull;
+        return;
+    }
+    /* Compute merged union of live placement spans so explicit aliasing never double-counts
+     * usedSize, while non-overlapping spans sum their requested sizes accurately. */
+    uint64_t total = 0ull;
+    uint64_t curStart = heap->_placeSpans[0].offset;
+    uint64_t curEnd = curStart + heap->_placeSpans[0].req_size;
+    for (size_t i = 1u; i < heap->_placeCount; ++i) {
+        uint64_t s0 = heap->_placeSpans[i].offset;
+        uint64_t s1 = s0 + heap->_placeSpans[i].req_size;
+        if (s0 <= curEnd) {
+            if (s1 > curEnd) curEnd = s1;
+        } else {
+            total += (curEnd - curStart);
+            curStart = s0;
+            curEnd = s1;
+        }
+    }
+    total += (curEnd - curStart);
+    if (total > (uint64_t)heap->_size) total = (uint64_t)heap->_size;
+    heap->_alloc.used = total;
+}
+
+static uint64_t gm_heap_placement_max_avail_locked(const RDNA4Heap *heap, uint64_t align) {
+    if (!heap || !gm_is_pow2_u64(align)) return 0ull;
+    uint64_t best = 0ull;
+    uint64_t cursor = 0ull;
+    for (size_t i = 0u; i <= heap->_placeCount; ++i) {
+        uint64_t limit = (i < heap->_placeCount) ? heap->_placeSpans[i].offset : (uint64_t)heap->_size;
+        uint64_t cand = gm_align_up_u64(cursor, align);
+        if ((cand != 0ull || cursor == 0ull) && cand < limit) {
+            uint64_t gap = limit - cand;
+            if (gap > best) best = gap;
+        }
+        if (i < heap->_placeCount) {
+            uint64_t end = heap->_placeSpans[i].offset + heap->_placeSpans[i].size;
+            if (end > cursor) cursor = end;
+        }
+    }
+    return best;
+}
+
 static void gm_heap_span_retire_cb(void *arg) {
     gm_heap_span_retire_t *ctx = (gm_heap_span_retire_t *)arg;
     if (!ctx) return;
     RDNA4Heap *heap = (__bridge_transfer RDNA4Heap *)ctx->heap_retained;
     if (heap && ctx->alloc_id) {
-        pthread_mutex_lock(&heap->_allocMu);
-        gm_heap_alloc_free(&heap->_alloc, ctx->alloc_id);
-        pthread_mutex_unlock(&heap->_allocMu);
+        [heap rdna4Free:ctx->alloc_id];
     }
     free(ctx);
 }
@@ -139,6 +192,10 @@ GARNET_INTERNAL void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t allocI
     }
     if (_backing.mem != VK_NULL_HANDLE) rdna4_mem_free(&_backing);
     pthread_mutex_lock(&_allocMu);
+    free(_placeSpans);
+    _placeSpans = NULL;
+    _placeCount = 0u;
+    _placeCap = 0u;
     gm_heap_alloc_destroy(&_alloc);
     pthread_mutex_unlock(&_allocMu);
     pthread_mutex_destroy(&_allocMu);
@@ -177,16 +234,73 @@ GARNET_INTERNAL void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t allocI
 - (void)setLabel:(NSString *)labelText { _lbl = [labelText copy]; }
 
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment {
+    uint64_t al = alignment ? (uint64_t)alignment : 1ull;
     pthread_mutex_lock(&_allocMu);
-    NSUInteger avail = (NSUInteger)gm_heap_alloc_max_avail(&_alloc, (uint64_t)alignment);
+    NSUInteger avail = (_type == MTLHeapTypePlacement)
+        ? (NSUInteger)gm_heap_placement_max_avail_locked(self, al)
+        : (NSUInteger)gm_heap_alloc_max_avail(&_alloc, al);
     pthread_mutex_unlock(&_allocMu);
     return avail;
+}
+
+- (BOOL)rdna4EnsureBackingReady {
+    if (_backing.mem != VK_NULL_HANDLE) return YES;
+    if (!RDNA4R.ok || _size == 0u) return NO;
+    if (_purgeState == GM_PURGEABLE_EMPTY) return NO;
+    pthread_mutex_lock(&_allocMu);
+    if (_backing.mem != VK_NULL_HANDLE) {
+        pthread_mutex_unlock(&_allocMu);
+        return YES;
+    }
+    gm_heap_placement_t plan = _placement;
+    if (!plan.valid || plan.mem_type < 0) {
+        plan = gm_heap_plan_placement(&RDNA4R.coreDev, (uint32_t)_sm, (uint32_t)_type, (uint64_t)_size);
+        _placement = plan;
+    }
+    if (!plan.valid || plan.mem_type < 0) {
+        pthread_mutex_unlock(&_allocMu);
+        return NO;
+    }
+    VkMemoryRequirements mr = {
+        .size = (VkDeviceSize)(plan.rounded_size ? plan.rounded_size : (uint64_t)_size),
+        .alignment = 4096u,
+        .memoryTypeBits = 1u << (uint32_t)plan.mem_type,
+    };
+    RDNA4Mem fresh;
+    memset(&fresh, 0, sizeof(fresh));
+    BOOL ok = (rdna4_mem_alloc((uint32_t)plan.mem_type, mr, plan.host_visible ? YES : NO,
+                               YES, VK_NULL_HANDLE, VK_NULL_HANDLE, &fresh) == VK_SUCCESS &&
+               fresh.mem != VK_NULL_HANDLE);
+    if (ok) {
+        _backing = fresh;
+        if (_hb) _hb->_mem = _backing;
+    }
+    pthread_mutex_unlock(&_allocMu);
+    return ok;
 }
 
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
     uint32_t cur = (uint32_t)_purgeState;
     uint32_t prev = gm_heap_set_purgeable(&cur, (uint32_t)state);
     _purgeState = (NSUInteger)cur;
+    if (state == MTLPurgeableStateEmpty) {
+        /* Reap completed deferred span frees first so idle automatic heaps release VRAM immediately. */
+        gm_memory_pool_reap(&RDNA4P.core,
+                            atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire),
+                            rdna4_now());
+        RDNA4Mem toFree;
+        memset(&toFree, 0, sizeof(toFree));
+        pthread_mutex_lock(&_allocMu);
+        if (_type == MTLHeapTypeAutomatic && _alloc.count == 0u && _backing.mem != VK_NULL_HANDLE) {
+            toFree = _backing;
+            memset(&_backing, 0, sizeof(_backing));
+            if (_hb) _hb->_mem.mem = VK_NULL_HANDLE;
+        }
+        pthread_mutex_unlock(&_allocMu);
+        if (toFree.mem != VK_NULL_HANDLE) {
+            rdna4_mem_free(&toFree);
+        }
+    }
     return (MTLPurgeableState)prev;
 }
 
@@ -222,10 +336,56 @@ GARNET_INTERNAL void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t allocI
     (void)block;
 }
 
+- (uint64_t)rdna4TrackPlacementOffset:(uint64_t)offset extent:(uint64_t)extent reqSize:(uint64_t)reqSize {
+    if (_type != MTLHeapTypePlacement || !reqSize) return 0ull;
+    pthread_mutex_lock(&_allocMu);
+    if (_placeCount == _placeCap) {
+        size_t nc = _placeCap ? _placeCap * 2u : 16u;
+        gm_heap_span_t *ns = (gm_heap_span_t *)realloc(_placeSpans, nc * sizeof(*ns));
+        if (!ns) {
+            pthread_mutex_unlock(&_allocMu);
+            return 0ull;
+        }
+        _placeSpans = ns;
+        _placeCap = nc;
+    }
+    uint64_t pid = ++_placeNextId;
+    gm_heap_span_t sp = {
+        .offset = offset,
+        .size = extent ? extent : reqSize,
+        .req_size = reqSize,
+        .id = pid,
+    };
+    size_t idx = 0u;
+    while (idx < _placeCount && _placeSpans[idx].offset <= offset) idx++;
+    if (idx < _placeCount) {
+        memmove(&_placeSpans[idx + 1u], &_placeSpans[idx], (_placeCount - idx) * sizeof(*_placeSpans));
+    }
+    _placeSpans[idx] = sp;
+    _placeCount++;
+    gm_heap_recompute_placement_used_locked(self);
+    pthread_mutex_unlock(&_allocMu);
+    return pid;
+}
+
 - (void)rdna4Free:(uint64_t)allocId {
     if (!allocId) return;
     pthread_mutex_lock(&_allocMu);
-    gm_heap_alloc_free(&_alloc, allocId);
+    if (_type == MTLHeapTypePlacement) {
+        for (size_t i = 0u; i < _placeCount; ++i) {
+            if (_placeSpans[i].id == allocId) {
+                if (i + 1u < _placeCount) {
+                    memmove(&_placeSpans[i], &_placeSpans[i + 1u],
+                            (_placeCount - i - 1u) * sizeof(*_placeSpans));
+                }
+                _placeCount--;
+                gm_heap_recompute_placement_used_locked(self);
+                break;
+            }
+        }
+    } else {
+        gm_heap_alloc_free(&_alloc, allocId);
+    }
     pthread_mutex_unlock(&_allocMu);
 }
 
@@ -251,7 +411,7 @@ GARNET_INTERNAL void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t allocI
                                  map:(uint8_t **)mapOut block:(uint64_t *)blockOut
                                lease:(uint64_t *)leaseOut rangeSize:(uint64_t *)rangeOut error:(NSError **)err {
     (void)buf; (void)img; (void)dedicated; (void)hostImport;
-    if (_backing.mem == VK_NULL_HANDLE || !mr.size) {
+    if (![self rdna4EnsureBackingReady] || !mr.size) {
         if (err) *err = rdna4_err(142, @"heap has no Vulkan backing memory");
         return NO;
     }
@@ -260,6 +420,14 @@ GARNET_INTERNAL void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t allocI
     pthread_mutex_lock(&_allocMu);
     bool ok = gm_heap_alloc_ext(&_alloc, (uint64_t)mr.size, (uint64_t)mr.size, align, &off, &aid);
     pthread_mutex_unlock(&_allocMu);
+    if (!ok || !aid) {
+        gm_memory_pool_reap(&RDNA4P.core,
+                            atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire),
+                            rdna4_now());
+        pthread_mutex_lock(&_allocMu);
+        ok = gm_heap_alloc_ext(&_alloc, (uint64_t)mr.size, (uint64_t)mr.size, align, &off, &aid);
+        pthread_mutex_unlock(&_allocMu);
+    }
     if (!ok || !aid) {
         if (err) *err = rdna4_err(142, @"heap backing exhausted");
         return NO;
@@ -286,11 +454,12 @@ GARNET_INTERNAL void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t allocI
         if (err) *err = rdna4_err(142, @"placement heap offset or alignment invalid");
         return NO;
     }
+    uint64_t pid = [self rdna4TrackPlacementOffset:(uint64_t)offset extent:(uint64_t)mr.size reqSize:(uint64_t)mr.size];
     if (memOut) *memOut = _backing.mem;
     if (offOut) *offOut = (uint64_t)offset;
     if (mapOut) *mapOut = _backing.map ? ((uint8_t *)_backing.map + offset) : NULL;
-    if (blockOut) *blockOut = 1ull;
-    if (leaseOut) *leaseOut = 0ull;
+    if (blockOut) *blockOut = pid ?: 1ull;
+    if (leaseOut) *leaseOut = pid;
     if (rangeOut) *rangeOut = (uint64_t)mr.size;
     return YES;
 }
@@ -330,6 +499,7 @@ GARNET_INTERNAL void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t allocI
 }
 
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+    if (_type == MTLHeapTypePlacement) return nil;
     MTLResourceOptions eff = (options & ~0xf0u) | (_sm << 4);
     return (id<MTLBuffer>)[[RDNA4Buffer alloc] initWithDevice:_dev length:length options:eff
                                                         bytes:NULL noCopy:NO readOnly:NO heap:self];
@@ -349,7 +519,7 @@ GARNET_INTERNAL void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t allocI
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
-    if (!desc) return nil;
+    if (_type == MTLHeapTypePlacement || !desc) return nil;
     MTLTextureDescriptor *copy = [desc copy];
     copy.storageMode = (MTLStorageMode)_sm;
     return (id<MTLTexture>)[[RDNA4Texture alloc] initWithDevice:_dev descriptor:copy heap:self error:NULL];

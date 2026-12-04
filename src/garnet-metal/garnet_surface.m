@@ -11,6 +11,7 @@
 #include "garnet_resources_internal.h"
 #include "GarnetNativeABI.h"
 #include "garnet_scanout_flip_pure.h"
+#include "garnet_hdr_pq.h"
 #include <IOSurface/IOSurface.h>
 #include <dlfcn.h>
 #include <pthread.h>
@@ -806,6 +807,7 @@ typedef struct {
     uint32_t              ph;
     uint32_t              pitch;
     uint32_t              live_fmt;
+    uint32_t              hdr_active;
     uint64_t              slot_bytes;
     uint64_t              alloc_slot_bytes;
     VkBuffer              buf[RDNA4N_SCAN_MAX_SLOTS];
@@ -817,9 +819,223 @@ typedef struct {
     uint64_t              present_busy;
 } gm_scanout_state_ctx_t;
 
+typedef struct {
+    pthread_mutex_t       pipe_mu;
+    int                   comp_init; /* 0 = uninit, 1 = ready, -1 = failed closed */
+    bool                  use_push_desc;
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout      pipe_layout;
+    VkPipeline            pipe;
+    VkDescriptorPool      desc_pool;
+    VkDescriptorSet       desc_set[RDNA4N_SCAN_MAX_SLOTS];
+    float                 ref_white_nits;
+} gm_scanout_hdr_ctx_t;
+
 static pthread_mutex_t        g_scanMu = PTHREAD_MUTEX_INITIALIZER;
 static gm_scanout_state_ctx_t g_scan;
+static gm_scanout_hdr_ctx_t   g_scanHdr = {
+    .pipe_mu = PTHREAD_MUTEX_INITIALIZER,
+    .ref_white_nits = GARNET_HDR_REF_WHITE_DEFAULT_NITS,
+};
 static dispatch_source_t      g_scanTimer = nil;
+
+static garnet_colorspace_t gm_scanout_query_iosurface_cs(IOSurfaceRef surf) {
+    if (!surf) return GARNET_CS_UNKNOWN;
+    CFTypeRef val = IOSurfaceCopyValue(surf, CFSTR("IOSurfaceColorSpace"));
+    if (!val) return GARNET_CS_UNKNOWN;
+    garnet_colorspace_t cs = GARNET_CS_UNKNOWN;
+    if (CFGetTypeID(val) == CFStringGetTypeID()) {
+        char buf[128];
+        if (CFStringGetCString((CFStringRef)val, buf, (CFIndex)sizeof(buf), kCFStringEncodingUTF8)) {
+            cs = garnet_hdr_parse_colorspace_name(buf);
+        }
+    }
+    CFRelease(val);
+    return cs;
+}
+
+static bool gm_scanout_hdr_ensure_pipeline(void) {
+    pthread_mutex_lock(&g_scanHdr.pipe_mu);
+    if (g_scanHdr.comp_init != 0) {
+        bool ok = (g_scanHdr.comp_init > 0);
+        pthread_mutex_unlock(&g_scanHdr.pipe_mu);
+        return ok;
+    }
+    if (!RDNA4R.ok || RDNA4R.dev == VK_NULL_HANDLE) {
+        pthread_mutex_unlock(&g_scanHdr.pipe_mu);
+        return false;
+    }
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    if (!vk->create_descriptor_set_layout || !vk->create_pipeline_layout ||
+        !vk->create_shader_module || !vk->create_compute_pipelines ||
+        !vk->cmd_bind_pipeline || !vk->cmd_push_constants || !vk->cmd_dispatch) {
+        g_scanHdr.comp_init = -1;
+        pthread_mutex_unlock(&g_scanHdr.pipe_mu);
+        return false;
+    }
+    const bool push = (RDNA4R.pushDescExt && RDNA4R.cmdPushDescSet != NULL);
+    VkDescriptorSetLayoutBinding bindings[2] = {
+        { .binding = 0u, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+        { .binding = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+    };
+    VkDescriptorSetLayoutCreateInfo dslCi = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .flags = push ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0u,
+        .bindingCount = 2u,
+        .pBindings = bindings,
+    };
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    VkShaderModule sm = VK_NULL_HANDLE;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet sets[RDNA4N_SCAN_MAX_SLOTS];
+    memset(sets, 0, sizeof(sets));
+
+    VkResult r = vk->create_descriptor_set_layout(RDNA4R.dev, &dslCi, NULL, &dsl);
+    if (r == VK_SUCCESS) {
+        VkPushConstantRange pcr = {
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+            .offset = 0u,
+            .size = (uint32_t)sizeof(garnet_hdr_pq_pc_t),
+        };
+        VkPipelineLayoutCreateInfo plCi = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = 1u,
+            .pSetLayouts = &dsl,
+            .pushConstantRangeCount = 1u,
+            .pPushConstantRanges = &pcr,
+        };
+        r = vk->create_pipeline_layout(RDNA4R.dev, &plCi, NULL, &pl);
+    }
+    if (r == VK_SUCCESS) {
+        VkShaderModuleCreateInfo smCi = {
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = sizeof(garnet_hdr_pq_comp_spv),
+            .pCode = garnet_hdr_pq_comp_spv,
+        };
+        r = vk->create_shader_module(RDNA4R.dev, &smCi, NULL, &sm);
+    }
+    if (r == VK_SUCCESS) {
+        VkComputePipelineCreateInfo cpCi = {
+            .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .stage = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                .module = sm,
+                .pName = "main",
+            },
+            .layout = pl,
+        };
+        r = vk->create_compute_pipelines(RDNA4R.dev, RDNA4R.pc, 1u, &cpCi, NULL, &pipe);
+    }
+    if (sm != VK_NULL_HANDLE && vk->destroy_shader_module)
+        vk->destroy_shader_module(RDNA4R.dev, sm, NULL);
+    if (r == VK_SUCCESS && !push) {
+        if (!vk->create_descriptor_pool || !vk->allocate_descriptor_sets ||
+            !vk->update_descriptor_sets || !vk->cmd_bind_descriptor_sets) {
+            r = VK_ERROR_FEATURE_NOT_PRESENT;
+        } else {
+            VkDescriptorPoolSize ps = {
+                .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                .descriptorCount = 2u * RDNA4N_SCAN_MAX_SLOTS,
+            };
+            VkDescriptorPoolCreateInfo dpCi = {
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                .maxSets = RDNA4N_SCAN_MAX_SLOTS,
+                .poolSizeCount = 1u,
+                .pPoolSizes = &ps,
+            };
+            r = vk->create_descriptor_pool(RDNA4R.dev, &dpCi, NULL, &pool);
+            if (r == VK_SUCCESS) {
+                VkDescriptorSetLayout layouts[RDNA4N_SCAN_MAX_SLOTS];
+                for (uint32_t i = 0u; i < RDNA4N_SCAN_MAX_SLOTS; ++i) layouts[i] = dsl;
+                VkDescriptorSetAllocateInfo da = {
+                    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                    .descriptorPool = pool,
+                    .descriptorSetCount = RDNA4N_SCAN_MAX_SLOTS,
+                    .pSetLayouts = layouts,
+                };
+                r = vk->allocate_descriptor_sets(RDNA4R.dev, &da, sets);
+            }
+        }
+    }
+    if (r != VK_SUCCESS) {
+        if (pool != VK_NULL_HANDLE && vk->destroy_descriptor_pool)
+            vk->destroy_descriptor_pool(RDNA4R.dev, pool, NULL);
+        if (pipe != VK_NULL_HANDLE && vk->destroy_pipeline)
+            vk->destroy_pipeline(RDNA4R.dev, pipe, NULL);
+        if (pl != VK_NULL_HANDLE && vk->destroy_pipeline_layout)
+            vk->destroy_pipeline_layout(RDNA4R.dev, pl, NULL);
+        if (dsl != VK_NULL_HANDLE && vk->destroy_descriptor_set_layout)
+            vk->destroy_descriptor_set_layout(RDNA4R.dev, dsl, NULL);
+        g_scanHdr.comp_init = -1;
+        pthread_mutex_unlock(&g_scanHdr.pipe_mu);
+        RDNA4LOG_ERR("scanout: HDR10 Compute-PQ pipeline creation failed (vk %d); failing closed", r);
+        return false;
+    }
+    g_scanHdr.use_push_desc = push;
+    g_scanHdr.dsl = dsl;
+    g_scanHdr.pipe_layout = pl;
+    g_scanHdr.pipe = pipe;
+    g_scanHdr.desc_pool = pool;
+    for (uint32_t i = 0u; i < RDNA4N_SCAN_MAX_SLOTS; ++i) g_scanHdr.desc_set[i] = sets[i];
+    g_scanHdr.comp_init = 1;
+    pthread_mutex_unlock(&g_scanHdr.pipe_mu);
+    RDNA4LOG("scanout: HDR10 Compute-PQ pipeline ready (%s)", push ? "push-descriptor" : "slot-descriptor");
+    return true;
+}
+
+static bool gm_scanout_hdr_record_compute_pq(VkCommandBuffer cmd, VkBuffer src, VkDeviceSize srcOffset,
+                                             int slot, VkBuffer dstBuf, uint32_t w, uint32_t h,
+                                             uint32_t dstPitch, uint32_t srcBpr,
+                                             garnet_colorspace_t cs, garnet_scan_action_t action,
+                                             float refWhiteNits) {
+    if (slot < 0 || slot >= (int)RDNA4N_SCAN_MAX_SLOTS || src == VK_NULL_HANDLE ||
+        dstBuf == VK_NULL_HANDLE || srcOffset > UINT32_MAX) {
+        return false;
+    }
+    garnet_hdr_pq_pc_t pc;
+    if (!garnet_hdr_pq_fill_pc(&pc, action, cs, w, h, srcBpr, dstPitch, (uint32_t)srcOffset, refWhiteNits))
+        return false;
+    if (!gm_scanout_hdr_ensure_pipeline())
+        return false;
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    VkDescriptorBufferInfo bi[2] = {
+        { .buffer = src, .offset = 0u, .range = VK_WHOLE_SIZE },
+        { .buffer = dstBuf, .offset = 0u, .range = VK_WHOLE_SIZE },
+    };
+    VkWriteDescriptorSet ws[2] = {
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[0] },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[1] },
+    };
+    vk->cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_scanHdr.pipe);
+    if (g_scanHdr.use_push_desc) {
+        RDNA4R.cmdPushDescSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_scanHdr.pipe_layout, 0u, 2u, ws);
+    } else {
+        ws[0].dstSet = g_scanHdr.desc_set[slot];
+        ws[1].dstSet = g_scanHdr.desc_set[slot];
+        vk->update_descriptor_sets(RDNA4R.dev, 2u, ws, 0u, NULL);
+        vk->cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_scanHdr.pipe_layout,
+                                     0u, 1u, &g_scanHdr.desc_set[slot], 0u, NULL);
+    }
+    vk->cmd_push_constants(cmd, g_scanHdr.pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                           0u, (uint32_t)sizeof(pc), &pc);
+    uint32_t gx = 0u, gy = 0u;
+    garnet_hdr_pq_dispatch_groups(w, h, &gx, &gy);
+    vk->cmd_dispatch(cmd, gx, gy, 1u);
+    if (vk->cmd_pipeline_barrier) {
+        VkMemoryBarrier vis = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+        };
+        vk->cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 0u, 1u, &vis, 0u, NULL, 0u, NULL);
+    }
+    return true;
+}
 
 static void *gm_scanout_radv_dlhandle(void) {
     /* garnet_backend.m opens libvulkan_radeon.dylib with RTLD_LOCAL; resolve via dladdr + RTLD_NOLOAD. */
@@ -919,11 +1135,12 @@ static void gm_scanout_rebind_mode_change_locked(void) {
             g_scan.ph = q.plane_h;
             g_scan.pitch = pitch;
             g_scan.live_fmt = q.hubp_format;
+            g_scan.hdr_active = (q.flags & RDNA4N_SCANQ_HDR10) != 0 ? 1u : 0u;
             g_scan.slot_bytes = slotBytes;
         }
     }
-    RDNA4LOG("scanout: kernel released plane for display mode change; re-bound %ux%u pitch=%u fmt=%u",
-             g_scan.pw, g_scan.ph, g_scan.pitch, g_scan.live_fmt);
+    RDNA4LOG("scanout: kernel released plane for display mode change; re-bound %ux%u pitch=%u fmt=%u hdr=%u",
+             g_scan.pw, g_scan.ph, g_scan.pitch, g_scan.live_fmt, g_scan.hdr_active);
 }
 
 static void gm_scanout_atexit(void) {
@@ -997,10 +1214,11 @@ static void gm_scanout_bind_locked(void) {
     g_scan.ph = q.plane_h;
     g_scan.pitch = pitch;
     g_scan.live_fmt = q.hubp_format;
+    g_scan.hdr_active = (q.flags & RDNA4N_SCANQ_HDR10) != 0 ? 1u : 0u;
     g_scan.slot_bytes = slotBytes;
     g_scan.state = GM_SCANOUT_UNBOUND;
-    RDNA4LOG("scanout: bound %ux%u pitch=%u fmt=%u flags=0x%x slot_bytes=%llu",
-             g_scan.pw, g_scan.ph, g_scan.pitch, g_scan.live_fmt, q.flags,
+    RDNA4LOG("scanout: bound %ux%u pitch=%u fmt=%u hdr=%u flags=0x%x slot_bytes=%llu",
+             g_scan.pw, g_scan.ph, g_scan.pitch, g_scan.live_fmt, g_scan.hdr_active, q.flags,
              (unsigned long long)g_scan.slot_bytes);
 }
 
@@ -1047,7 +1265,8 @@ static bool gm_scanout_alloc_slots_locked(void) {
         VkBufferCreateInfo bci = {
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
             .size = (VkDeviceSize)g_scan.slot_bytes,
-            .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         };
         if (vk->create_buffer(RDNA4R.dev, &bci, NULL, &g_scan.buf[i]) != VK_SUCCESS) {
@@ -1093,6 +1312,7 @@ static bool gm_scanout_acquire_locked(void) {
         g_scan.ph = q.plane_h;
         g_scan.pitch = pitch;
         g_scan.live_fmt = q.hubp_format;
+        g_scan.hdr_active = (q.flags & RDNA4N_SCANQ_HDR10) != 0 ? 1u : 0u;
         g_scan.slot_bytes = slotBytes;
     }
     if (g_scan.alloc_slot_bytes != g_scan.slot_bytes) {
@@ -1270,7 +1490,7 @@ static VkBuffer gm_scanout_acquire_host_buf(uint32_t sid, void *hostBase,
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .pNext = &extBuf,
         .size = alignedSz,
-        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
     };
     VkBuffer buf = VK_NULL_HANDLE;
@@ -1431,6 +1651,35 @@ static bool gm_scanout_copy_surface_to_slot(IOSurfaceRef surf, uint32_t sid,
     return ok;
 }
 
+static bool gm_scanout_compute_pq_surface_to_slot(IOSurfaceRef surf, uint32_t sid,
+                                                  int slotIdx, uint32_t pw, uint32_t ph,
+                                                  uint32_t dstPitch, uint32_t srcBpr,
+                                                  size_t allocSz, garnet_colorspace_t cs,
+                                                  garnet_scan_action_t action,
+                                                  VkBuffer dstBuf) {
+    const size_t srcBytes = (size_t)srcBpr * (size_t)ph;
+    if (srcBytes == 0u || !surf || dstBuf == VK_NULL_HANDLE) return false;
+    if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return false;
+    void *hostBase = IOSurfaceGetBaseAddress(surf);
+    bool ok = false;
+    if (hostBase) {
+        uint32_t impIdx = UINT32_MAX;
+        VkBuffer srcBuf = gm_scanout_acquire_host_buf(sid, hostBase, srcBytes, allocSz, &impIdx);
+        if (srcBuf != VK_NULL_HANDLE) {
+            __block bool recorded = false;
+            BOOL ran = rdna4_oneshot(NULL, ^(VkCommandBuffer cmd) {
+                recorded = gm_scanout_hdr_record_compute_pq(
+                    cmd, srcBuf, 0u, slotIdx, dstBuf, pw, ph, dstPitch, srcBpr,
+                    cs, action, g_scanHdr.ref_white_nits);
+            }, NULL);
+            ok = (ran && recorded);
+            gm_scanout_release_host_buf(impIdx);
+        }
+    }
+    IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+    return ok;
+}
+
 static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid) {
     if (!surf || !RDNA4R.ok || RDNA4R.dev == VK_NULL_HANDLE) return false;
     const uint32_t surfW = (uint32_t)IOSurfaceGetWidth(surf);
@@ -1438,6 +1687,7 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid) {
     const uint32_t surfBpr = (uint32_t)IOSurfaceGetBytesPerRow(surf);
     const size_t surfAlloc = IOSurfaceGetAllocSize(surf);
     const uint32_t surfFourcc = (uint32_t)IOSurfaceGetPixelFormat(surf);
+    const garnet_colorspace_t surfCs = gm_scanout_query_iosurface_cs(surf);
 
     pthread_mutex_lock(&g_scanMu);
     gm_scanout_bind_locked();
@@ -1445,8 +1695,50 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid) {
         pthread_mutex_unlock(&g_scanMu);
         return false;
     }
-    if (!gm_scanout_surface_matches(g_scan.pw, g_scan.ph, g_scan.pitch, g_scan.live_fmt,
-                                    surfW, surfH, surfBpr, surfAlloc, surfFourcc)) {
+
+    garnet_scan_action_t action = garnet_scan_classify(g_scan.live_fmt, g_scan.hdr_active, surfFourcc, surfCs);
+    bool wantComputePq = (action == GARNET_SCAN_COMPUTE_PQ_FP16 || action == GARNET_SCAN_COMPUTE_PQ_W30R);
+    bool geomMatches = false;
+    if (wantComputePq) {
+        const uint32_t needBpp = garnet_fourcc_bpp(surfFourcc);
+        geomMatches = (surfW == g_scan.pw && surfH == g_scan.ph && needBpp != 0u &&
+                       surfBpr >= surfW * needBpp && surfAlloc >= (size_t)surfBpr * (size_t)surfH);
+    } else if (action == GARNET_SCAN_RAW_COPY) {
+        geomMatches = gm_scanout_surface_matches(g_scan.pw, g_scan.ph, g_scan.pitch, g_scan.live_fmt,
+                                                 surfW, surfH, surfBpr, surfAlloc, surfFourcc);
+    }
+    if (!geomMatches && surfW == g_scan.pw && surfH == g_scan.ph && g_scan.fq) {
+        /* Refresh live HUBP format / HDR10 signaling on display-sized mismatch so HDR toggles
+         * take effect without restarting WindowServer. */
+        struct rdna4n_scan_query q;
+        memset(&q, 0, sizeof(q));
+        uint32_t pitch = 0u;
+        uint64_t slotBytes = 0ull;
+        const bool hasRawReg = (g_scan.raw_call != NULL && g_scan.bo_handle != NULL);
+        if (g_scan.fq(RDNA4R.dev, &q) == 0 &&
+            gm_scanout_query_valid(&q, hasRawReg, &pitch, &slotBytes)) {
+            const uint32_t newHdr = (q.flags & RDNA4N_SCANQ_HDR10) != 0 ? 1u : 0u;
+            if (q.hubp_format != g_scan.live_fmt || newHdr != g_scan.hdr_active) {
+                g_scan.live_fmt = q.hubp_format;
+                g_scan.hdr_active = newHdr;
+                if (g_scan.state == GM_SCANOUT_UNBOUND) {
+                    g_scan.pitch = pitch;
+                    g_scan.slot_bytes = slotBytes;
+                }
+                action = garnet_scan_classify(g_scan.live_fmt, g_scan.hdr_active, surfFourcc, surfCs);
+                wantComputePq = (action == GARNET_SCAN_COMPUTE_PQ_FP16 || action == GARNET_SCAN_COMPUTE_PQ_W30R);
+                if (wantComputePq) {
+                    const uint32_t needBpp = garnet_fourcc_bpp(surfFourcc);
+                    geomMatches = (surfW == g_scan.pw && surfH == g_scan.ph && needBpp != 0u &&
+                                   surfBpr >= surfW * needBpp && surfAlloc >= (size_t)surfBpr * (size_t)surfH);
+                } else if (action == GARNET_SCAN_RAW_COPY) {
+                    geomMatches = gm_scanout_surface_matches(g_scan.pw, g_scan.ph, g_scan.pitch, g_scan.live_fmt,
+                                                             surfW, surfH, surfBpr, surfAlloc, surfFourcc);
+                }
+            }
+        }
+    }
+    if (!geomMatches) {
         pthread_mutex_unlock(&g_scanMu);
         return false;
     }
@@ -1455,8 +1747,19 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid) {
             pthread_mutex_unlock(&g_scanMu);
             return false;
         }
-        if (!gm_scanout_surface_matches(g_scan.pw, g_scan.ph, g_scan.pitch, g_scan.live_fmt,
-                                        surfW, surfH, surfBpr, surfAlloc, surfFourcc)) {
+        action = garnet_scan_classify(g_scan.live_fmt, g_scan.hdr_active, surfFourcc, surfCs);
+        wantComputePq = (action == GARNET_SCAN_COMPUTE_PQ_FP16 || action == GARNET_SCAN_COMPUTE_PQ_W30R);
+        if (wantComputePq) {
+            const uint32_t needBpp = garnet_fourcc_bpp(surfFourcc);
+            geomMatches = (surfW == g_scan.pw && surfH == g_scan.ph && needBpp != 0u &&
+                           surfBpr >= surfW * needBpp && surfAlloc >= (size_t)surfBpr * (size_t)surfH);
+        } else if (action == GARNET_SCAN_RAW_COPY) {
+            geomMatches = gm_scanout_surface_matches(g_scan.pw, g_scan.ph, g_scan.pitch, g_scan.live_fmt,
+                                                     surfW, surfH, surfBpr, surfAlloc, surfFourcc);
+        } else {
+            geomMatches = false;
+        }
+        if (!geomMatches) {
             pthread_mutex_unlock(&g_scanMu);
             return false;
         }
@@ -1494,7 +1797,10 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid) {
     const uint32_t gen = g_scan.gen;
     pthread_mutex_unlock(&g_scanMu);
 
-    const bool copied = gm_scanout_copy_surface_to_slot(surf, sid, pw, ph, pitch, surfAlloc, dstBuf, dstMem);
+    const bool copied = wantComputePq
+        ? gm_scanout_compute_pq_surface_to_slot(surf, sid, slotIdx, pw, ph, pitch, surfBpr,
+                                                surfAlloc, surfCs, action, dstBuf)
+        : gm_scanout_copy_surface_to_slot(surf, sid, pw, ph, pitch, surfAlloc, dstBuf, dstMem);
 
     pthread_mutex_lock(&g_scanMu);
     g_scan.slot_busy[slotIdx] = false;

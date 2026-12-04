@@ -101,7 +101,7 @@ typedef struct {
     int                      gtt_mt;
 
     bool                     dualcopy_enabled;  /* GARNET_MANAGED_DUALCOPY != 0 */
-    bool                     adaptive_enabled;  /* GARNET_MANAGED_ADAPTIVE != 0 */
+    bool                     adaptive_enabled;  /* GARNET_MANAGED_ADAPTIVE == 1 (opt-in) */
 
     gm_managed_buf_t        *head;
     gm_managed_buf_t        *tail;

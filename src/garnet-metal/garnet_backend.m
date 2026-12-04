@@ -79,6 +79,7 @@ static BOOL                g_verboseOn = NO;
 static VkCommandPool       g_oneshotPool = VK_NULL_HANDLE;
 static pthread_mutex_t     g_oneshotMu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t            g_lastPcSaveNs = 0;
+static _Atomic size_t      g_cachedPcBlobSz = 0;
 static _Atomic uint64_t    g_lastVramTickNs = 0;
 static _Atomic int         g_vramTickActive = 0;
 static rdna4dc_matrix_caps g_matrixCaps = { 0 };
@@ -133,6 +134,14 @@ static int gm_darwin_bundle_res_dir(void *ctx, char *buf, size_t cap) {
     return 0;
 }
 
+static void gm_pc_refresh_cached_blob_size(void) {
+    if (!RDNA4R.coreDev.cache_path[0]) return;
+    struct stat st;
+    if (stat(RDNA4R.coreDev.cache_path, &st) == 0 && st.st_size > 0) {
+        atomic_store_explicit(&g_cachedPcBlobSz, (size_t)st.st_size, memory_order_relaxed);
+    }
+}
+
 static void gm_darwin_dispatch_bg(void *ctx, void (*fn)(void *), void *arg) {
     (void)ctx;
     if (!fn) return;
@@ -141,6 +150,7 @@ static void gm_darwin_dispatch_bg(void *ctx, void (*fn)(void *), void *arg) {
         (void)setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE);
 #endif
         fn(arg);
+        gm_pc_refresh_cached_blob_size();
     });
 }
 
@@ -810,8 +820,7 @@ GARNET_INTERNAL BOOL rdna4_oneshot(NSError **err, void (^block)(VkCommandBuffer 
 
     VkResult er = vk->end_command_buffer(cmd);
     VkFence fence = VK_NULL_HANDLE;
-    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    VkResult sr = (er == VK_SUCCESS) ? vk->create_fence(RDNA4R.dev, &fci, NULL, &fence) : er;
+    VkResult sr = (er == VK_SUCCESS) ? rdna4_fence_take(&fence) : er;
     BOOL keepLeaked = NO;
     if (sr == VK_SUCCESS) {
         VkSubmitInfo si = {
@@ -829,7 +838,7 @@ GARNET_INTERNAL BOOL rdna4_oneshot(NSError **err, void (^block)(VkCommandBuffer 
                 if (unresolved) *unresolved = YES;
             }
         }
-        if (!keepLeaked) vk->destroy_fence(RDNA4R.dev, fence, NULL);
+        if (!keepLeaked) rdna4_fence_give(fence);
     }
     if (!keepLeaked) vk->free_command_buffers(RDNA4R.dev, g_oneshotPool, 1u, &cmd);
     pthread_mutex_unlock(&g_oneshotMu);
@@ -870,16 +879,16 @@ GARNET_INTERNAL void rdna4_pc_save(const char *reason) {
     if (!RDNA4R.ok || !RDNA4R.cachePlan.disk_writes_allowed || !RDNA4R.cachePlan.pipecache_path[0])
         return;
     (void)gm_pipecache_flush_sync(&RDNA4R.coreDev);
+    gm_pc_refresh_cached_blob_size();
     g_lastPcSaveNs = rdna4_now();
 }
 
 GARNET_INTERNAL void rdna4_pc_maybe_save_after_compile(uint64_t elapsedNs, const char *reason) {
     (void)reason;
     if (!RDNA4R.ok || !RDNA4R.cachePlan.disk_writes_allowed) return;
-    size_t blobSz = 0u;
-    if (RDNA4R.coreDev.vk.get_pipeline_cache_data && RDNA4R.pc != VK_NULL_HANDLE) {
-        (void)RDNA4R.coreDev.vk.get_pipeline_cache_data(RDNA4R.dev, RDNA4R.pc, &blobSz, NULL);
-    }
+    /* Use cached atomic blob size updated on background/sync flush instead of calling
+     * vkGetPipelineCacheData(..., NULL) synchronously on every shader compile. */
+    const size_t blobSz = atomic_load_explicit(&g_cachedPcBlobSz, memory_order_relaxed);
     uint64_t debounceNs = gm_pipecache_save_debounce_ns(blobSz);
     uint64_t now = rdna4_now();
     if (elapsedNs >= GM_PIPECACHE_SLOW_NS || (now - g_lastPcSaveNs) >= debounceNs) {

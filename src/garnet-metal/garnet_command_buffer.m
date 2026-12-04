@@ -9,10 +9,70 @@
 #include "garnet_metal_internal.h"
 #include "garnet_commands_internal.h"
 #include "garnet_pipelines_internal.h"
+#include "garnet_arguments_internal.h"
 #include "garnet_rt_internal.h"
 #include "garnet_sparse_internal.h"
+#include "garnet_fsr3_metal.h"
+#include "../garnet-fx/garnet_fx_image_plan.h"
 #include <IOSurface/IOSurface.h>
 #include <time.h>
+
+@interface GarnetFXRetirement : NSObject {
+@public
+    id owner;
+    garnet_fx_submission_t submission;
+}
+@end
+
+@implementation GarnetFXRetirement
+- (void)dealloc {
+    if (submission.release) submission.release(submission.context);
+}
+@end
+
+static BOOL gm_cb_record_linear_init(VkCommandBuffer cmd, NSArray<RDNA4Texture *> *textures, BOOL isCompute) {
+    if (cmd == VK_NULL_HANDLE || !textures.count || !RDNA4R.ok) return NO;
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    if (!vk->cmd_pipeline_barrier) return NO;
+    BOOL recorded = NO;
+    for (RDNA4Texture *tex in textures) {
+        if (!tex || ![tex rdna4LinearNeedsInit]) continue;
+        RDNA4Texture *root = tex;
+        while (root && root->_parentTex) root = root->_parentTex;
+        if (!root || root->_img == VK_NULL_HANDLE) continue;
+        const RDNA4Fmt *f = rdna4_fmt(root->_pf);
+        VkImageMemoryBarrier b = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT,
+            .dstAccessMask = isCompute
+                ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                   VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT)
+                : (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                   VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                   VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT),
+            .oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = root->_img,
+            .subresourceRange = {
+                .aspectMask = f ? f->barrierAspect : VK_IMAGE_ASPECT_COLOR_BIT,
+                .baseMipLevel = 0u,
+                .levelCount = (uint32_t)(root->_mips ? root->_mips : 1u),
+                .baseArrayLayer = 0u,
+                .layerCount = (uint32_t)(root->_arr ? root->_arr : 1u),
+            },
+        };
+        vk->cmd_pipeline_barrier(
+            cmd,
+            VK_PIPELINE_STAGE_HOST_BIT,
+            isCompute ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
+                      : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            0u, 0u, NULL, 0u, NULL, 1u, &b);
+        recorded = YES;
+    }
+    return recorded;
+}
 
 #ifdef GARNET_METAL_MODULAR_BUILD
 GARNET_INTERNAL_EXTERN void rdna4_vram_pressure_tick(uint64_t completedSerial, uint64_t nowNs, BOOL emergencyOom);
@@ -40,6 +100,11 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t
     }
     if (![t rdna4IsIOS]) {
         RDNA4Texture *bt = root ?: t;
+        if ([bt rdna4BufLinear]) {
+            bt->_gpuDirty = NO;
+            t->_gpuDirty = NO;
+            return YES;
+        }
         if (!forceSync && !bt->_gpuDirty && !t->_gpuDirty) {
             return YES;
         }
@@ -207,6 +272,12 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
     _residencySnaps = [NSMutableArray array];
     _extraSegCmds = [NSMutableArray array];
     _extraSegPools = [NSMutableArray array];
+    _linearInitTextures = [NSMutableArray array];
+    _eventDirty = [NSMutableArray array];
+    _fenceUpdates = [NSMutableArray array];
+    _fenceWaits = [NSMutableArray array];
+    _argumentIntents = [NSMutableArray array];
+    _argumentSummaryAttempts = [NSMutableArray array];
     gm_cb_seg_queue_init(&_segQueue);
     gm_cb_state_init(&_core, rdna4_resource_uid(NULL), VK_NULL_HANDLE);
     gm_bytes_ring_init(&_bytesRing, RDNA4R.bytesPool.initialized ? &RDNA4R.bytesPool : NULL);
@@ -256,7 +327,7 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
     if (_recording && _vk != VK_NULL_HANDLE) return YES;
     if (!_q || !RDNA4R.ok) return NO;
     VkCommandPool pool = VK_NULL_HANDLE;
-    VkCommandBuffer cmd = [_q rdna4AllocCmdFromPool:&pool];
+    VkCommandBuffer cmd = [_q rdna4AllocCmdFromPool:&pool compute:_core.uses_compute_queue ? YES : NO];
     if (cmd == VK_NULL_HANDLE) {
         [self rdna4Fail:rdna4_err(49, @"failed to allocate VkCommandBuffer")];
         return NO;
@@ -276,6 +347,113 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
     _core.vk_cmd = cmd;
     _recording = YES;
     return YES;
+}
+
+- (BOOL)rdna4TrySwitchToComputeQueue {
+    if (!RDNA4R.ok || !RDNA4R.asyncComputeOn || !_q || _isMetal4 || _committed || _ended || _encErr)
+        return NO;
+    if (_q->_compPool == VK_NULL_HANDLE || RDNA4R.coreDev.compute_q == VK_NULL_HANDLE)
+        return NO;
+    if ([_q rdna4QueuePrefersGfx]) return NO;
+    const int hasEvents = (_eventSegments.count > 0u || _pendingEventWaits.count > 0u || _pendingEventSignals.count > 0u) ? 1 : 0;
+    const int hasSync = (_fenceWaits.count > 0u || _fenceUpdates.count > 0u) ? 1 : 0;
+    const int hasWork = (_hasWork || _core.segment_work_mask != 0u || _segQueue.has_pm4) ? 1 : 0;
+    if (!garnet_async_compute_can_switch_segment(
+            RDNA4R.asyncComputeOn ? 1 : 0,
+            rdna4_is_ws() ? 1 : 0,
+            1u,
+            _ended ? 1 : 0,
+            _core.uses_compute_queue ? 1 : 0,
+            hasWork,
+            hasEvents,
+            hasSync,
+            _argumentIntents.count ? 1 : 0,
+            _iow.count ? 1 : 0,
+            0)) {
+        return NO;
+    }
+    VkCommandPool compPool = VK_NULL_HANDLE;
+    VkCommandBuffer compVk = [_q rdna4AllocCmdFromPool:&compPool compute:YES];
+    if (compVk == VK_NULL_HANDLE || compPool != _q->_compPool) {
+        if (compVk != VK_NULL_HANDLE) [_q rdna4FreeCmd:compVk pool:compPool];
+        return NO;
+    }
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    if (RDNA4R.coreDev.vk.begin_command_buffer &&
+        RDNA4R.coreDev.vk.begin_command_buffer(compVk, &bi) != VK_SUCCESS) {
+        [_q rdna4FreeCmd:compVk pool:compPool];
+        return NO;
+    }
+    if (_vk != VK_NULL_HANDLE) {
+        if (_recording && RDNA4R.coreDev.vk.end_command_buffer) {
+            (void)RDNA4R.coreDev.vk.end_command_buffer(_vk);
+        }
+        [_q rdna4FreeCmd:_vk pool:_pool];
+    }
+    _vk = compVk;
+    _pool = compPool;
+    _core.vk_cmd = compVk;
+    _core.uses_compute_queue = true;
+    _recording = YES;
+    _dbRingsBound = NO;
+    return YES;
+}
+
+- (void)rdna4PrepareBlitSegment {
+    if (!_q || _isMetal4) return;
+    const int curComp = _core.uses_compute_queue ? 1 : 0;
+    const int lastComp = [_q rdna4OrderLastWasCompute] ? 1 : 0;
+    const int prefGfx = [_q rdna4QueuePrefersGfx] ? 1 : 0;
+    if (garnet_async_compute_blit_try_compute(curComp, lastComp, prefGfx)) {
+        (void)[self rdna4TrySwitchToComputeQueue];
+    }
+}
+
+- (void)rdna4EnsureGfxSegment {
+    if (_q) [_q rdna4MarkQueueUsedGfx];
+    if (!_core.uses_compute_queue || _isMetal4 || _committed || _ended || _encErr) return;
+    const BOOL pristine = !_hasWork && _core.segment_work_mask == 0u &&
+                          _eventSegments.count == 0u && _fenceWaits.count == 0u &&
+                          _fenceUpdates.count == 0u && _argumentIntents.count == 0u &&
+                          _iow.count == 0u;
+    if (pristine && _q) {
+        VkCommandPool gfxPool = VK_NULL_HANDLE;
+        VkCommandBuffer gfxVk = [_q rdna4AllocCmdFromPool:&gfxPool compute:NO];
+        if (gfxVk != VK_NULL_HANDLE) {
+            VkCommandBufferBeginInfo bi = {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            };
+            if (!RDNA4R.coreDev.vk.begin_command_buffer ||
+                RDNA4R.coreDev.vk.begin_command_buffer(gfxVk, &bi) == VK_SUCCESS) {
+                if (_vk != VK_NULL_HANDLE) {
+                    if (_recording && RDNA4R.coreDev.vk.end_command_buffer) {
+                        (void)RDNA4R.coreDev.vk.end_command_buffer(_vk);
+                    }
+                    [_q rdna4FreeCmd:_vk pool:_pool];
+                }
+                _vk = gfxVk;
+                _pool = gfxPool;
+                _core.vk_cmd = gfxVk;
+                _core.uses_compute_queue = false;
+                _recording = YES;
+                _dbRingsBound = NO;
+                return;
+            }
+            [_q rdna4FreeCmd:gfxVk pool:gfxPool];
+        }
+    }
+    /* Non-pristine compute segment followed by GFX work: seal compute work into an ordered
+     * segment and open a fresh GFX segment so Metal encoder order stays intact. */
+    RDNA4CommandSegment *seg = [self rdna4EnsureEventSegment];
+    seg->_isCompute = YES;
+    if (![self rdna4SealCurrentEventSegment]) return;
+    _core.uses_compute_queue = false;
+    _curSegment = [RDNA4CommandSegment new];
+    [_eventSegments addObject:_curSegment];
 }
 
 - (BOOL)rdna4QueuePM4IB:(const uint32_t *)ibDw length:(uint32_t)lenDw
@@ -330,12 +508,27 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
     if (obj) [_retained addObject:obj];
 }
 
+- (void)rdna4TouchLinearTexture:(RDNA4Texture *)tex {
+    if (!tex) return;
+    RDNA4Texture *root = tex;
+    while (root && root->_parentTex) root = root->_parentTex;
+    if (!root) return;
+    if (root->_parentBuf && root->_parentBuf->_hasManaged) {
+        [self rdna4TouchManaged:root->_parentBuf];
+    }
+    if ([root rdna4LinearNeedsInit] && ![_linearInitTextures containsObject:root]) {
+        [_linearInitTextures addObject:root];
+    }
+}
+
 - (void)rdna4UseResource:(id)resource usage:(NSUInteger)usage {
     (void)usage;
     if (!resource) return;
     [self rdna4Retain:resource];
     if ([resource isKindOfClass:RDNA4Buffer.class]) {
         [self rdna4TouchManaged:(RDNA4Buffer *)resource];
+    } else if ([resource isKindOfClass:RDNA4Texture.class]) {
+        [self rdna4TouchLinearTexture:(RDNA4Texture *)resource];
     } else if ([resource isKindOfClass:NSClassFromString(@"RDNA4IntersectionFunctionTable")] ||
                [resource isKindOfClass:NSClassFromString(@"RDNA4VisibleFunctionTable")]) {
         [self rdna4MarkIndirectArgbufOrRT];
@@ -433,16 +626,18 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     return NO;
 }
 
-/* Only collects non-async textures and heaps when rdna4ResidencyNeedsPerDispatchScan is YES;
- * buffer-only residency sets return nil in O(1) without touching or scanning buffers. */
+/* Returns all declared residency resources (buffers, textures, heaps, acceleration
+ * structures, VFTs, and IFTs) for argument-table and indirect resource preparation;
+ * hot compute dispatch gates via O(1) rdna4ResidencyNeedsPerDispatchScan first. */
 - (NSSet *)rdna4ResidencyDeclaredResources {
-    if (![self rdna4ResidencyNeedsPerDispatchScan]) return nil;
+    if (!_residencySnaps.count) return nil;
     NSMutableSet *out = [NSMutableSet set];
     for (RDNA4ResidencySnapshot *snap in _residencySnaps) {
+        if (snap->_retainedAllocs.count) [out addObjectsFromArray:snap->_retainedAllocs];
         if (snap->_nonAsyncTextures.count) [out addObjectsFromArray:snap->_nonAsyncTextures];
         if (snap->_heaps.count) [out addObjectsFromArray:snap->_heaps];
     }
-    return out;
+    return out.count ? out : nil;
 }
 
 - (void)rdna4IOWritten:(RDNA4Texture *)t {
@@ -450,15 +645,32 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     if (t->_isView && [t.rootResource isKindOfClass:RDNA4Texture.class]) {
         t = (RDNA4Texture *)t.rootResource;
     }
+    [self rdna4TouchLinearTexture:t];
     if ([t rdna4IsIOS]) {
         _scheduleAfterPublish = YES;
         gm_cb_note_iosurface_write(&_core, [t rdna4IOSLinear] ? true : false);
     }
     if (![_iow containsObject:t]) [_iow addObject:t];
+    if ((_eventSegments.count > 0u || _isMetal4) && ![_eventDirty containsObject:t]) {
+        [_eventDirty addObject:t];
+    }
 }
 
 - (void)rdna4FlushEventWrites:(VkCommandBuffer)cmd {
-    (void)cmd;
+    if (!_eventDirty.count) return;
+    [self rdna4FlushPendingBarrierForAll];
+    [self rdna4NotePendingBarrier:GARNET_SEG_DIRTY_FULL];
+    NSArray<RDNA4Texture *> *dirty = [_eventDirty copy];
+    [_eventDirty removeAllObjects];
+    for (RDNA4Texture *t in dirty) {
+        if (!rdna4_ios_writeback_ex(cmd, t, YES)) {
+            [self rdna4Fail:rdna4_err(51, @"IOSurface write-back destination is read-only")];
+            return;
+        }
+    }
+    if (cmd != VK_NULL_HANDLE) {
+        rdna4_host_visibility_barrier(cmd);
+    }
 }
 
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block {
@@ -698,45 +910,64 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
     if (rem.count) rdna4_event_fail_signals(rem);
 }
 
-- (BOOL)rdna4SubmitAndWaitSingleCmd:(VkCommandBuffer)cmd {
+- (BOOL)rdna4SubmitAndWaitSingleCmd:(VkCommandBuffer)cmd isCompute:(BOOL)isCompute {
     if (cmd == VK_NULL_HANDLE || !RDNA4R.ok) return YES;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
-    if (!vk->queue_submit || !vk->create_fence || !vk->wait_for_fences || !vk->destroy_fence)
-        return NO;
-    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    if (!vk->queue_submit || !vk->wait_for_fences) return NO;
     VkFence fence = VK_NULL_HANDLE;
-    if (vk->create_fence(RDNA4R.dev, &fci, NULL, &fence) != VK_SUCCESS || fence == VK_NULL_HANDLE)
+    if (rdna4_fence_take(&fence) != VK_SUCCESS || fence == VK_NULL_HANDLE)
         return NO;
     VkSubmitInfo si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = 1u,
         .pCommandBuffers = &cmd,
     };
-    rdna4_qlock();
-    VkResult sr = vk->queue_submit(RDNA4R.q, 1u, &si, fence);
-    rdna4_qunlock();
+    const BOOL useComp = (isCompute && RDNA4R.asyncComputeOn && RDNA4R.coreDev.compute_q != VK_NULL_HANDLE);
+    VkResult sr = VK_SUCCESS;
+    if (useComp) {
+        rdna4_compute_qlock();
+        sr = vk->queue_submit(RDNA4R.coreDev.compute_q, 1u, &si, fence);
+        rdna4_compute_qunlock();
+    } else {
+        rdna4_qlock();
+        sr = vk->queue_submit(RDNA4R.q, 1u, &si, fence);
+        rdna4_qunlock();
+    }
     if (sr != VK_SUCCESS) {
-        vk->destroy_fence(RDNA4R.dev, fence, NULL);
+        rdna4_fence_give(fence);
         if (sr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(self, sr);
         return NO;
     }
     VkResult wr = vk->wait_for_fences(RDNA4R.dev, 1u, &fence, VK_TRUE, UINT64_C(10000000000));
     if (wr == VK_SUCCESS) {
-        vk->destroy_fence(RDNA4R.dev, fence, NULL);
+        rdna4_fence_give(fence);
         return YES;
     }
     if (wr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(self, wr);
     return NO;
 }
 
+- (BOOL)rdna4SubmitAndWaitSingleCmd:(VkCommandBuffer)cmd {
+    return [self rdna4SubmitAndWaitSingleCmd:cmd isCompute:NO];
+}
+
 - (void)rdna4ExecuteEventSegmentsAsync {
     if (_uploadVk != VK_NULL_HANDLE) {
-        if (![self rdna4SubmitAndWaitSingleCmd:_uploadVk]) {
+        if (![self rdna4SubmitAndWaitSingleCmd:_uploadVk isCompute:(_uploadPool == (_q ? _q->_compPool : VK_NULL_HANDLE) && _uploadPool != VK_NULL_HANDLE)]) {
             [self rdna4Fail:rdna4_err(52, @"managed upload submit failed for event CB")];
             [self rdna4FailAllEventSegmentSignalsFrom:0];
             [self rdna4RetireCompleted];
             return;
         }
+    }
+    if (_linearInitVk != VK_NULL_HANDLE) {
+        if (![self rdna4SubmitAndWaitSingleCmd:_linearInitVk isCompute:(_linearInitPool == (_q ? _q->_compPool : VK_NULL_HANDLE) && _linearInitPool != VK_NULL_HANDLE)]) {
+            [self rdna4Fail:rdna4_err(52, @"linear init submit failed for event CB")];
+            [self rdna4FailAllEventSegmentSignalsFrom:0];
+            [self rdna4RetireCompleted];
+            return;
+        }
+        for (RDNA4Texture *t in _linearInitTextures) [t rdna4LinearDidSubmit];
     }
     for (NSUInteger i = 0; i < _eventSegments.count; ++i) {
         RDNA4CommandSegment *seg = _eventSegments[i];
@@ -745,8 +976,18 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
             [self rdna4RetireCompleted];
             return;
         }
-        if (seg->_vk != VK_NULL_HANDLE) {
-            if (![self rdna4SubmitAndWaitSingleCmd:seg->_vk]) {
+        if (seg->hostOnly) {
+            NSError *actErr = nil;
+            BOOL ok = seg->hostAction ? seg->hostAction(&actErr) : YES;
+            seg->hostAction = nil;
+            if (!ok) {
+                [self rdna4Fail:actErr ?: rdna4_err(66, @"ordered host action failed")];
+                [self rdna4FailAllEventSegmentSignalsFrom:i];
+                [self rdna4RetireCompleted];
+                return;
+            }
+        } else if (seg->_vk != VK_NULL_HANDLE) {
+            if (![self rdna4SubmitAndWaitSingleCmd:seg->_vk isCompute:seg->_isCompute]) {
                 [self rdna4Fail:rdna4_err(52, @"event segment GPU submit/wait failed")];
                 [self rdna4FailAllEventSegmentSignalsFrom:i];
                 [self rdna4RetireCompleted];
@@ -835,10 +1076,9 @@ static int gm_cb_submit_radv_seg(void *ctx, VkCommandBuffer cmd, uint64_t *out_w
     gm_cb_radv_seg_ctx_t *sc = (gm_cb_radv_seg_ctx_t *)ctx;
     if (!sc || !RDNA4R.ok || cmd == VK_NULL_HANDLE) return -1;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
-    if (!vk->create_fence || !vk->queue_submit) return -1;
-    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    if (!vk->queue_submit) return -1;
     VkFence fence = VK_NULL_HANDLE;
-    if (vk->create_fence(RDNA4R.dev, &fci, NULL, &fence) != VK_SUCCESS || fence == VK_NULL_HANDLE)
+    if (rdna4_fence_take(&fence) != VK_SUCCESS || fence == VK_NULL_HANDLE)
         return -1;
     VkSubmitInfo si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -849,7 +1089,7 @@ static int gm_cb_submit_radv_seg(void *ctx, VkCommandBuffer cmd, uint64_t *out_w
     VkResult sr = vk->queue_submit(RDNA4R.coreDev.gfx_q, 1u, &si, fence);
     gm_mutex_unlock(&RDNA4R.coreDev.queue_mu);
     if (sr != VK_SUCCESS) {
-        if (vk->destroy_fence) vk->destroy_fence(RDNA4R.dev, fence, NULL);
+        rdna4_fence_give(fence);
         return -1;
     }
     sc->activeFence = fence;
@@ -866,7 +1106,8 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     if (vk->wait_for_fences) {
         wr = vk->wait_for_fences(RDNA4R.dev, 1u, &fence, VK_TRUE, UINT64_C(5000000000));
     }
-    if (vk->destroy_fence) vk->destroy_fence(RDNA4R.dev, fence, NULL);
+    if (wr == VK_SUCCESS) rdna4_fence_give(fence);
+    else if (vk->destroy_fence) vk->destroy_fence(RDNA4R.dev, fence, NULL);
     if (sc && sc->activeFence == fence) sc->activeFence = VK_NULL_HANDLE;
     return (wr == VK_SUCCESS) ? 0 : -1;
 }
@@ -904,11 +1145,30 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     }
 
     if (_q && RDNA4R.ok) {
+        const BOOL useCompQ = (_core.uses_compute_queue && _eventSegments.count == 0u && !_segQueue.has_pm4) ? YES : NO;
+
+        /* Encode pending argument summary owners into the active recording before closing _vk. */
+        if (_argumentIntents.count > 0u && _recording && !_ended && _vk != VK_NULL_HANDLE) {
+            NSError *sumErr = nil;
+            NSArray *attempts = nil;
+            rdna4_full_barrier(_vk);
+            if (!rdna4_argument_summary_owners_encode(_argumentIntents, _vk, &attempts, &sumErr)) {
+                [self rdna4Fail:sumErr ?: rdna4_err(52, @"argument summary encoding failed")];
+                if (_eventSegments.count) [self rdna4FailAllEventSegmentSignalsFrom:0];
+                rdna4_event_fail_signals(_pendingEventSignals);
+                gm_cb_signal_available(self);
+                if (err) *err = _encErr;
+                return NO;
+            }
+            if (attempts.count) [_argumentSummaryAttempts addObjectsFromArray:attempts];
+            rdna4_host_visibility_barrier(_vk);
+        }
+
         /* Dedicated upload command buffer when any dual-copy Managed buffer has dirty ranges,
-         * keeping managed_init_cmd strictly distinct from _core.vk_cmd. */
+         * allocated on the same queue family as _vk so [managed_init, linear_init, vk] submit together. */
         if (atomic_load_explicit(&RDNA4R.managedMgr.any_dirty_count, memory_order_acquire) > 0u) {
             VkCommandPool upPool = VK_NULL_HANDLE;
-            VkCommandBuffer upCmd = [_q rdna4AllocCmdFromPool:&upPool];
+            VkCommandBuffer upCmd = [_q rdna4AllocCmdFromPool:&upPool compute:useCompQ];
             if (upCmd != VK_NULL_HANDLE) {
                 VkCommandBufferBeginInfo bi = {
                     .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -928,6 +1188,35 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
                     }
                 } else {
                     [_q rdna4FreeCmd:upCmd pool:upPool];
+                }
+            }
+        }
+
+        /* Lazy PREINITIALIZED -> GENERAL linear-image preamble CB submitted together with
+         * [managed_init, linear_init, vk] in a single vkQueueSubmit. */
+        if ([self rdna4NeedsMetal4LinearInit]) {
+            VkCommandPool linPool = VK_NULL_HANDLE;
+            VkCommandBuffer linCmd = [_q rdna4AllocCmdFromPool:&linPool compute:useCompQ];
+            if (linCmd != VK_NULL_HANDLE) {
+                VkCommandBufferBeginInfo bi = {
+                    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                };
+                if (!RDNA4R.coreDev.vk.begin_command_buffer ||
+                    RDNA4R.coreDev.vk.begin_command_buffer(linCmd, &bi) == VK_SUCCESS) {
+                    BOOL rec = gm_cb_record_linear_init(linCmd, _linearInitTextures, useCompQ);
+                    if (RDNA4R.coreDev.vk.end_command_buffer) {
+                        (void)RDNA4R.coreDev.vk.end_command_buffer(linCmd);
+                    }
+                    if (rec) {
+                        _linearInitVk = linCmd;
+                        _linearInitPool = linPool;
+                        _core.linear_init_cmd = linCmd;
+                    } else {
+                        [_q rdna4FreeCmd:linCmd pool:linPool];
+                    }
+                } else {
+                    [_q rdna4FreeCmd:linCmd pool:linPool];
                 }
             }
         }
@@ -1088,12 +1377,16 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
             }
             if (r != VK_SUCCESS) {
                 [self rdna4Fail:rdna4_err(52, [NSString stringWithFormat:@"submit failed: %d", r])];
+                [self rdna4FailMetal4FenceUpdates:r];
                 rdna4_event_fail_signals(_pendingEventSignals);
                 gm_cb_signal_available(self);
                 if (err) *err = _encErr;
                 return NO;
             }
+            for (RDNA4Texture *t in _linearInitTextures) [t rdna4LinearDidSubmit];
+            [_q rdna4NoteQueueSubmittedCompute:_core.uses_compute_queue ? YES : NO];
             _pser = _core.submit_serial;
+            for (id intent in _argumentIntents) rdna4_argument_sampler_submit(intent, _pser);
             gm_hotpath_note_submit_serial(&RDNA4R.hotpathRouter, _pser);
         }
     }
@@ -1107,12 +1400,17 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
         [_scheduledHandlers removeAllObjects];
     }
 
-    /* Schedule async completion retirement so commit-only callers (WindowServer, async Metal)
-     * always publish IOSurfaces, present drawables, signal events, fire handlers, and reclaim pools. */
-    dispatch_queue_t retireQ = (_q && _q->_completionQueue) ? _q->_completionQueue : gm_cb_retire_queue();
-    dispatch_async(retireQ, ^{
-        [self rdna4RetireCompleted];
-    });
+    /* Use per-queue coalesced timeline waiter when submitting on RADV timeline semaphores;
+     * fall back to direct async retirement for PM4 or non-timeline queues. */
+    if (_q && !_hasPm4Submit && _core.signal_val != 0ull) {
+        [_q rdna4EnqueueTimelineRetire:self signalVal:_core.signal_val
+                             isCompute:_core.uses_compute_queue ? YES : NO];
+    } else {
+        dispatch_queue_t retireQ = (_q && _q->_completionQueue) ? _q->_completionQueue : gm_cb_retire_queue();
+        dispatch_async(retireQ, ^{
+            [self rdna4RetireCompleted];
+        });
+    }
     return YES;
 }
 
@@ -1186,8 +1484,31 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     NSArray *compH = [_completedHandlers copy];
     [_completedHandlers removeAllObjects];
     if (_core.status != GM_CB_STATUS_ERROR) _core.status = GM_CB_STATUS_COMPLETED;
+    const BOOL fenceOk = (_encErr == nil && _core.status != GM_CB_STATUS_ERROR);
+    for (RDNA4FenceCheckpoint *cp in _fenceUpdates) {
+        int exp = RDNA4FenceCheckpointPending;
+        if (fenceOk) {
+            if (atomic_compare_exchange_strong_explicit(&cp->state, &exp, RDNA4FenceCheckpointSignaled,
+                                                        memory_order_acq_rel, memory_order_acquire)) {
+                cp->_ready = YES;
+            }
+        } else {
+            atomic_store_explicit(&cp->fault, (int)VK_ERROR_UNKNOWN, memory_order_release);
+            if (atomic_compare_exchange_strong_explicit(&cp->state, &exp, RDNA4FenceCheckpointFailed,
+                                                        memory_order_acq_rel, memory_order_acquire)) {
+                cp->_failed = YES;
+            }
+        }
+    }
+    NSArray *sumAttempts = _argumentSummaryAttempts.count ? [_argumentSummaryAttempts copy] : nil;
+    [_argumentSummaryAttempts removeAllObjects];
     uint64_t pser = _pser;
     pthread_mutex_unlock(&_retireMu);
+
+    if (sumAttempts.count) {
+        NSError *sumFinishErr = nil;
+        (void)rdna4_argument_summary_owners_finish(sumAttempts, fenceOk, &sumFinishErr);
+    }
 
     uint64_t globalDoneSer = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
     (void)gm_hotpath_reap_completed_serial(&RDNA4R.hotpathRouter, globalDoneSer);
@@ -1235,16 +1556,14 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
             if (qp != VK_NULL_HANDLE && vk->destroy_query_pool) vk->destroy_query_pool(RDNA4R.dev, qp, NULL);
         }
         [_deferredQueryPools removeAllObjects];
-        if (_dp != VK_NULL_HANDLE && vk->destroy_descriptor_pool) {
-            vk->destroy_descriptor_pool(RDNA4R.dev, _dp, NULL);
+        if (_dp != VK_NULL_HANDLE) {
+            rdna4_dp_give(_dp);
             _dp = VK_NULL_HANDLE;
         }
         if (_extraDps) {
-            if (vk->destroy_descriptor_pool) {
-                for (uint32_t i = 0u; i < _extraDpCount; ++i) {
-                    if (_extraDps[i] != VK_NULL_HANDLE)
-                        vk->destroy_descriptor_pool(RDNA4R.dev, _extraDps[i], NULL);
-                }
+            for (uint32_t i = 0u; i < _extraDpCount; ++i) {
+                if (_extraDps[i] != VK_NULL_HANDLE)
+                    rdna4_dp_give(_extraDps[i]);
             }
             free(_extraDps);
             _extraDps = NULL;
@@ -1252,12 +1571,13 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
             _extraDpCap = 0u;
         }
     }
-    if (_tailRadvFence != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.destroy_fence) {
-        RDNA4R.coreDev.vk.destroy_fence(RDNA4R.dev, _tailRadvFence, NULL);
+    if (_tailRadvFence != VK_NULL_HANDLE && RDNA4R.ok) {
+        rdna4_fence_give(_tailRadvFence);
         _tailRadvFence = VK_NULL_HANDLE;
     }
     if (_eventSegments.count > 0u && _q) {
         for (RDNA4CommandSegment *seg in _eventSegments) {
+            seg->hostAction = nil;
             if (seg->_vk != VK_NULL_HANDLE) {
                 [_q rdna4FreeCmd:seg->_vk pool:seg->_pool];
                 seg->_vk = VK_NULL_HANDLE;
@@ -1278,6 +1598,12 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
         [_extraSegCmds removeAllObjects];
         [_extraSegPools removeAllObjects];
     }
+    if (_linearInitVk != VK_NULL_HANDLE && _q) {
+        [_q rdna4FreeCmd:_linearInitVk pool:_linearInitPool];
+        _linearInitVk = VK_NULL_HANDLE;
+        _linearInitPool = VK_NULL_HANDLE;
+        _core.linear_init_cmd = VK_NULL_HANDLE;
+    }
     if (_uploadVk != VK_NULL_HANDLE && _q) {
         [_q rdna4FreeCmd:_uploadVk pool:_uploadPool];
         _uploadVk = VK_NULL_HANDLE;
@@ -1289,6 +1615,13 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
         _pool = VK_NULL_HANDLE;
         _core.vk_cmd = VK_NULL_HANDLE;
     }
+    _fxEncoder = nil;
+    _logRingBuf = nil;
+    _logBufferAddr = 0ull;
+    [_linearInitTextures removeAllObjects];
+    [_eventDirty removeAllObjects];
+    [_argumentIntents removeAllObjects];
+    [_argumentSummaryAttempts removeAllObjects];
     _privateArenaBuf = nil;
     [_retained removeAllObjects];
 }
@@ -1326,46 +1659,64 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
 - (void)popDebugGroup {}
 
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
-    return (id<MTLRenderCommandEncoder>)[[RDNA4RenderEncoder alloc] initWithCB:self descriptor:d];
+    [self rdna4EnsureGfxSegment];
+    _hasWork = YES;
+    return [self rdna4TrackFXEncoder:[[RDNA4RenderEncoder alloc] initWithCB:self descriptor:d]];
 }
 
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
-    return (id<MTLComputeCommandEncoder>)[[RDNA4ComputeEncoder alloc] initWithCB:self];
+    (void)[self rdna4TrySwitchToComputeQueue];
+    _hasWork = YES;
+    return [self rdna4TrackFXEncoder:[[RDNA4ComputeEncoder alloc] initWithCB:self]];
 }
 
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType {
-    return (id<MTLComputeCommandEncoder>)[[RDNA4ComputeEncoder alloc] initWithCommandBuffer:self dispatchType:dispatchType];
+    (void)[self rdna4TrySwitchToComputeQueue];
+    _hasWork = YES;
+    return [self rdna4TrackFXEncoder:[[RDNA4ComputeEncoder alloc] initWithCommandBuffer:self dispatchType:dispatchType]];
 }
 
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)desc {
-    return (id<MTLComputeCommandEncoder>)[[RDNA4ComputeEncoder alloc] initWithCommandBuffer:self descriptor:desc];
+    (void)[self rdna4TrySwitchToComputeQueue];
+    _hasWork = YES;
+    return [self rdna4TrackFXEncoder:[[RDNA4ComputeEncoder alloc] initWithCommandBuffer:self descriptor:desc]];
 }
 
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
-    return (id<MTLBlitCommandEncoder>)[[RDNA4BlitEncoder alloc] initWithCB:self];
+    [self rdna4PrepareBlitSegment];
+    _hasWork = YES;
+    return [self rdna4TrackFXEncoder:[[RDNA4BlitEncoder alloc] initWithCB:self]];
 }
 
 - (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)desc {
-    return (id<MTLBlitCommandEncoder>)[[RDNA4BlitEncoder alloc] initWithCommandBuffer:self descriptor:desc];
+    [self rdna4PrepareBlitSegment];
+    _hasWork = YES;
+    return [self rdna4TrackFXEncoder:[[RDNA4BlitEncoder alloc] initWithCommandBuffer:self descriptor:desc]];
 }
 
 - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
+    [self rdna4EnsureGfxSegment];
     (void)[self rdna4EnsureRecording];
-    return (id<MTLAccelerationStructureCommandEncoder>)[[GarnetAccelerationStructureCommandEncoder alloc] initWithCommandBuffer:self descriptor:nil];
+    _hasWork = YES;
+    return [self rdna4TrackFXEncoder:[[GarnetAccelerationStructureCommandEncoder alloc] initWithCommandBuffer:self descriptor:nil]];
 }
 
 - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoderWithDescriptor:(MTLAccelerationStructurePassDescriptor *)desc {
+    [self rdna4EnsureGfxSegment];
     (void)[self rdna4EnsureRecording];
-    return (id<MTLAccelerationStructureCommandEncoder>)[[GarnetAccelerationStructureCommandEncoder alloc] initWithCommandBuffer:self descriptor:desc];
+    _hasWork = YES;
+    return [self rdna4TrackFXEncoder:[[GarnetAccelerationStructureCommandEncoder alloc] initWithCommandBuffer:self descriptor:desc]];
 }
 
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder {
     (void)[self rdna4EnsureRecording];
+    _hasWork = YES;
     return (id<MTLResourceStateCommandEncoder>)rdna4_cb_new_resource_state_encoder(self, nil);
 }
 
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)desc {
     (void)[self rdna4EnsureRecording];
+    _hasWork = YES;
     return (id<MTLResourceStateCommandEncoder>)rdna4_cb_new_resource_state_encoder(self, desc);
 }
 
@@ -1376,6 +1727,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     if (!self) return nil;
     _dev = dev;
     _vk = cmd;
+    _isMetal4 = YES;
     _retainedRefs = YES;
     _recording = (cmd != VK_NULL_HANDLE);
     _retained = [NSMutableArray array];
@@ -1390,6 +1742,16 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     _deferredRps = [NSMutableArray array];
     _deferredQueryPools = [NSMutableArray array];
     _residencySnaps = [NSMutableArray array];
+    _extraSegCmds = [NSMutableArray array];
+    _extraSegPools = [NSMutableArray array];
+    _linearInitTextures = [NSMutableArray array];
+    _eventDirty = [NSMutableArray array];
+    _fenceUpdates = [NSMutableArray array];
+    _fenceWaits = [NSMutableArray array];
+    _argumentIntents = [NSMutableArray array];
+    _argumentSummaryAttempts = [NSMutableArray array];
+    gm_cb_seg_queue_init(&_segQueue);
+    gm_cb_state_init(&_core, rdna4_resource_uid(NULL), cmd);
     gm_bytes_ring_init(&_bytesRing, RDNA4R.bytesPool.initialized ? &RDNA4R.bytesPool : NULL);
     pthread_mutex_init(&_retireMu, NULL);
     return self;
@@ -1402,47 +1764,117 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
 - (void)rdna4UseHeap:(id)heap { if (heap) { [_retained addObject:heap]; [self rdna4MarkGlobalManagedDrain]; } }
 - (void)rdna4UpdateFence:(id<MTLFence>)fence {
     if ([fence isKindOfClass:RDNA4Fence.class]) {
-        atomic_store_explicit(&((RDNA4Fence *)fence)->_serial, _core.cb_id ?: 1ull, memory_order_release);
+        RDNA4Fence *f = (RDNA4Fence *)fence;
+        uint64_t ser = atomic_fetch_add_explicit(&f->_serial, 1ull, memory_order_acq_rel) + 1ull;
+        RDNA4FenceCheckpoint *cp = [RDNA4FenceCheckpoint new];
+        if (cp) {
+            cp->_serial = ser;
+            atomic_init(&cp->state, RDNA4FenceCheckpointPending);
+            atomic_init(&cp->fault, 0);
+            [_fenceUpdates addObject:cp];
+        }
+        [self rdna4RetainEncoded:f];
     }
     if (_vk != VK_NULL_HANDLE) rdna4_full_barrier(_vk);
+    _pendingBarrierMask = 0u;
 }
 - (void)rdna4WaitForFence:(id<MTLFence>)fence {
-    if ([fence isKindOfClass:RDNA4Fence.class]) (void)rdna4_mtl_fence_take((RDNA4Fence *)fence);
+    if ([fence isKindOfClass:RDNA4Fence.class]) {
+        RDNA4Fence *f = (RDNA4Fence *)fence;
+        RDNA4FenceCheckpoint *cp = [f rdna4WaitCheckpoint];
+        if (cp) [_fenceWaits addObject:cp];
+        [self rdna4RetainEncoded:f];
+    }
     if (_vk != VK_NULL_HANDLE) rdna4_full_barrier(_vk);
+    _pendingBarrierMask = 0u;
 }
-- (BOOL)rdna4HasArgumentWrites { return _argumentTable != nil; }
-- (void)rdna4ArgumentCheckpoint {}
+- (BOOL)rdna4HasArgumentWrites {
+    if (_ended) return NO;
+    return (_argumentIntents.count > 0u && rdna4_argument_summary_owners_needed(_argumentIntents)) ||
+           (_argumentTable != nil);
+}
+- (void)rdna4ArgumentCheckpoint {
+    if (_encErr || ![self rdna4HasArgumentWrites]) return;
+    if (_isMetal4) {
+        [self rdna4Fail:@"Metal 4 recording cannot split an argument checkpoint"];
+        return;
+    }
+    if (_recording && _vk != VK_NULL_HANDLE && _argumentIntents.count > 0u) {
+        NSError *sumErr = nil;
+        NSArray *attempts = nil;
+        rdna4_full_barrier(_vk);
+        if (!rdna4_argument_summary_owners_encode(_argumentIntents, _vk, &attempts, &sumErr)) {
+            [self rdna4Fail:sumErr ?: rdna4_err(52, @"argument checkpoint summary encoding failed")];
+            return;
+        }
+        if (attempts.count) [_argumentSummaryAttempts addObjectsFromArray:attempts];
+        [_argumentIntents removeAllObjects];
+        rdna4_host_visibility_barrier(_vk);
+    }
+    RDNA4CommandSegment *seg = [self rdna4EnsureEventSegment];
+    seg->_isCompute = _core.uses_compute_queue ? YES : NO;
+    if (![self rdna4SealCurrentEventSegment]) return;
+    _curSegment = [RDNA4CommandSegment new];
+    [_eventSegments addObject:_curSegment];
+}
 - (void)rdna4ArgumentWriteRanges:(id)buf ranges:(NSArray<NSValue *> *)ranges candidates:(NSSet *)cands {
-    (void)ranges; (void)cands;
-    if (buf) [self rdna4RetainEncoded:buf];
-}
-static VkDescriptorPool gm_cb_create_desc_pool(void) {
-    VkDescriptorPoolSize sizes[] = {
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512u },
-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 128u },
-        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 512u },
-        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128u },
-        { VK_DESCRIPTOR_TYPE_SAMPLER, 128u },
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 128u },
-        { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 64u },
-        { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 64u },
-        { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 32u },
-    };
-    VkDescriptorPoolCreateInfo ci = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = 256u,
-        .poolSizeCount = (uint32_t)(sizeof(sizes) / sizeof(sizes[0])),
-        .pPoolSizes = sizes,
-    };
-    VkDescriptorPool p = VK_NULL_HANDLE;
-    if (vkCreateDescriptorPool(RDNA4R.dev, &ci, NULL, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
-    return p;
+    if (_ended || _committed) {
+        [self rdna4Fail:@"argument write intent has no open command segment"];
+        return;
+    }
+    if (!buf || ![ranges isKindOfClass:[NSArray class]] || !ranges.count) {
+        [self rdna4Fail:@"argument write intent has no ranges"];
+        return;
+    }
+    NSUInteger bufLen = [buf respondsToSelector:@selector(length)] ? [buf length] : 0u;
+    NSMutableArray<NSValue *> *normalized = [NSMutableArray arrayWithCapacity:ranges.count];
+    for (id value in ranges) {
+        if (![value isKindOfClass:[NSValue class]]) {
+            [self rdna4Fail:@"argument write intent has a non-range value"];
+            return;
+        }
+        NSRange range = [(NSValue *)value rangeValue];
+        if (!range.length || range.location > bufLen || range.length > bufLen - range.location) {
+            [self rdna4Fail:@"argument write intent range is invalid"];
+            return;
+        }
+        [normalized addObject:[NSValue valueWithRange:range]];
+    }
+    [normalized sortUsingComparator:^NSComparisonResult(NSValue *left, NSValue *right) {
+        NSRange a = left.rangeValue, b = right.rangeValue;
+        if (a.location != b.location)
+            return a.location < b.location ? NSOrderedAscending : NSOrderedDescending;
+        return a.length < b.length ? NSOrderedAscending :
+               a.length > b.length ? NSOrderedDescending : NSOrderedSame;
+    }];
+    NSMutableArray<NSValue *> *merged = [NSMutableArray arrayWithCapacity:normalized.count];
+    for (NSValue *value in normalized) {
+        NSRange next = value.rangeValue;
+        if (merged.count && next.location <= NSMaxRange(merged.lastObject.rangeValue)) {
+            NSRange cur = merged.lastObject.rangeValue;
+            NSUInteger end = MAX(NSMaxRange(cur), NSMaxRange(next));
+            merged[merged.count - 1u] = [NSValue valueWithRange:NSMakeRange(cur.location, end - cur.location)];
+        } else {
+            [merged addObject:value];
+        }
+    }
+    NSRange first = merged.firstObject.rangeValue;
+    NSRange last = merged.lastObject.rangeValue;
+    NSRange envelope = NSMakeRange(first.location, NSMaxRange(last) - first.location);
+    RDNA4ArgumentWriteIntent *intent = rdna4_argument_sampler_intent_ranges(buf, envelope, merged, cands, NO);
+    if (!intent) {
+        [self rdna4Fail:@"failed to create argument write intent"];
+        return;
+    }
+    [self rdna4RetainArgument:buf];
+    [_argumentIntents addObject:intent];
+    [self rdna4MarkIndirectArgbufOrRT];
 }
 
 - (VkDescriptorSet)rdna4AllocSet:(VkDescriptorSetLayout)l {
     if (!RDNA4R.ok || l == VK_NULL_HANDLE) return VK_NULL_HANDLE;
     if (_dp == VK_NULL_HANDLE) {
-        _dp = gm_cb_create_desc_pool();
+        _dp = rdna4_dp_take();
         if (_dp == VK_NULL_HANDLE) return VK_NULL_HANDLE;
     }
     VkDescriptorSetAllocateInfo ai = {
@@ -1456,14 +1888,14 @@ static VkDescriptorPool gm_cb_create_desc_pool(void) {
     if (r == VK_SUCCESS) return ds;
     if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) return VK_NULL_HANDLE;
 
-    /* Chain a fresh descriptor pool on exhaustion so CBs >256 sets never drop bindings. */
-    VkDescriptorPool nextDp = gm_cb_create_desc_pool();
+    /* Chain a fresh recycled descriptor pool on exhaustion so CBs >256 sets never drop bindings. */
+    VkDescriptorPool nextDp = rdna4_dp_take();
     if (nextDp == VK_NULL_HANDLE) return VK_NULL_HANDLE;
     if (_extraDpCount == _extraDpCap) {
         uint32_t nc = _extraDpCap ? (_extraDpCap * 2u) : 4u;
         VkDescriptorPool *np = (VkDescriptorPool *)realloc(_extraDps, nc * sizeof(*np));
         if (!np) {
-            vkDestroyDescriptorPool(RDNA4R.dev, nextDp, NULL);
+            rdna4_dp_give(nextDp);
             return VK_NULL_HANDLE;
         }
         _extraDps = np;
@@ -1475,16 +1907,96 @@ static VkDescriptorPool gm_cb_create_desc_pool(void) {
     if (vkAllocateDescriptorSets(RDNA4R.dev, &ai, &ds) != VK_SUCCESS) return VK_NULL_HANDLE;
     return ds;
 }
-- (void)rdna4CBRead:(id)res { if (res) [self rdna4RetainEncoded:res]; }
-- (BOOL)rdna4IOFirstTouch:(RDNA4Texture *)tex { (void)tex; return NO; }
-- (void)rdna4DispNote:(RDNA4Texture *)tex bits:(uint32_t)bits pso:(id)pso { (void)tex; (void)bits; (void)pso; }
-- (BOOL)rdna4EncodeOrderedHostAction:(BOOL (^)(NSError **))action error:(NSError **)error {
-    if (!action) return YES;
-    return action(error);
+
+- (void)rdna4CBRead:(id)res {
+    if (!res) return;
+    [self rdna4RetainEncoded:res];
+    if ([res isKindOfClass:RDNA4Texture.class]) {
+        [self rdna4TouchLinearTexture:(RDNA4Texture *)res];
+    } else if ([res isKindOfClass:RDNA4Buffer.class]) {
+        [self rdna4TouchManaged:(RDNA4Buffer *)res];
+    }
 }
-- (BOOL)rdna4NeedsMetal4LinearInit { return NO; }
+- (BOOL)rdna4IOFirstTouch:(RDNA4Texture *)tex {
+    if (!tex) return NO;
+    [self rdna4TouchLinearTexture:tex];
+    return [tex rdna4LinearNeedsInit];
+}
+- (void)rdna4DispNote:(RDNA4Texture *)tex bits:(uint32_t)bits pso:(id)pso { (void)tex; (void)bits; (void)pso; }
+
+/* Ordered commit-time host action (used by sparse vkQueueBindSparse and ICB updates):
+ * seals preceding GPU commands, queues a hostOnly segment, and runs strictly in encoder
+ * order during commit-time segment execution rather than prematurely during encode. */
+- (BOOL)rdna4EncodeOrderedHostAction:(BOOL (^)(NSError **))action error:(NSError **)error {
+    if (_isMetal4) {
+        [self rdna4Fail:@"Metal 4 recording cannot run ordered host actions"];
+        if (error) *error = _encErr;
+        return NO;
+    }
+    if (_committed || _ended) {
+        NSError *failure = rdna4_err(66, @"ordered host action encoded after command-buffer encoding ended");
+        if (error) *error = failure;
+        [self rdna4Fail:failure];
+        return NO;
+    }
+    if (!action) {
+        NSError *failure = rdna4_err(66, @"ordered host action block is nil");
+        if (error) *error = failure;
+        [self rdna4Fail:failure];
+        return NO;
+    }
+    if (_encErr) {
+        if (error) *error = _encErr;
+        return NO;
+    }
+    RDNA4CommandSegment *prevSeg = [self rdna4EnsureEventSegment];
+    prevSeg->_isCompute = _core.uses_compute_queue ? YES : NO;
+    if (![self rdna4SealCurrentEventSegment]) {
+        if (error) *error = _encErr;
+        return NO;
+    }
+    RDNA4CommandSegment *hostSeg = [RDNA4CommandSegment new];
+    if (!hostSeg) {
+        NSError *failure = rdna4_err(66, @"ordered host action allocation failed");
+        if (error) *error = failure;
+        [self rdna4Fail:failure];
+        return NO;
+    }
+    hostSeg->hostOnly = YES;
+    hostSeg->ended = YES;
+    hostSeg->hostAction = [action copy];
+    [_eventSegments addObject:hostSeg];
+    _curSegment = [RDNA4CommandSegment new];
+    [_eventSegments addObject:_curSegment];
+    return YES;
+}
+
+- (BOOL)rdna4NeedsMetal4LinearInit {
+    for (RDNA4Texture *t in _linearInitTextures) {
+        if ([t rdna4LinearNeedsInit]) return YES;
+    }
+    return NO;
+}
+
 - (BOOL)rdna4FinishMetal4RecordingWithLinearInit:(VkCommandBuffer)linearInit {
-    (void)linearInit;
+    _ended = YES;
+    if (_encErr) return NO;
+    if ([self rdna4NeedsMetal4LinearInit]) {
+        if (linearInit == VK_NULL_HANDLE) {
+            [self rdna4Fail:rdna4_err(55, @"Metal 4 linear image initialization missing auxiliary command buffer")];
+            return NO;
+        }
+        (void)gm_cb_record_linear_init(linearInit, _linearInitTextures, _core.uses_compute_queue ? YES : NO);
+        if (RDNA4R.coreDev.vk.end_command_buffer) {
+            VkResult er = RDNA4R.coreDev.vk.end_command_buffer(linearInit);
+            if (er != VK_SUCCESS) {
+                [self rdna4Fail:rdna4_err(55, [NSString stringWithFormat:@"Metal 4 linear init vkEndCommandBuffer = %d", er])];
+                return NO;
+            }
+        }
+        _core.linear_init_cmd = linearInit;
+    }
+    [self rdna4FlushEventWrites:_vk];
     if (_encErr) return NO;
     for (RDNA4Texture *t in _iow) {
         if (!rdna4_ios_writeback_ex(_vk, t, [t rdna4IsIOS])) {
@@ -1492,30 +2004,116 @@ static VkDescriptorPool gm_cb_create_desc_pool(void) {
             return NO;
         }
     }
+    if (_vk != VK_NULL_HANDLE && _argumentIntents.count > 0u) {
+        rdna4_full_barrier(_vk);
+        NSError *sumErr = nil;
+        NSArray *attempts = nil;
+        if (!rdna4_argument_summary_owners_encode(_argumentIntents, _vk, &attempts, &sumErr)) {
+            [self rdna4Fail:sumErr ?: rdna4_err(52, @"Metal 4 argument summary encoding failed")];
+            return NO;
+        }
+        if (attempts.count) [_argumentSummaryAttempts addObjectsFromArray:attempts];
+    }
+    if (_vk != VK_NULL_HANDLE) {
+        rdna4_host_visibility_barrier(_vk);
+    }
     return _encErr == nil;
 }
+
 - (void)rdna4AttachSharedLogState:(id)logState ringBuffer:(id)ringBuf dictionaries:(NSArray *)dicts {
     if (logState) [_retained addObject:logState];
-    if (ringBuf) [_retained addObject:ringBuf];
+    if (ringBuf) {
+        [_retained addObject:ringBuf];
+        if ([ringBuf isKindOfClass:RDNA4Buffer.class]) {
+            _logRingBuf = (RDNA4Buffer *)ringBuf;
+            _logBufferAddr = [_logRingBuf gpuAddress];
+        }
+    }
     if (dicts) [_retained addObject:dicts];
 }
-- (void)rdna4AttachResidencySnapshot:(RDNA4ResidencySnapshot *)snap {
-    if (snap) [_residencySnaps addObject:snap];
+
+- (uint64_t)rdna4LogBufferAddress {
+    if (_logBufferAddr != 0ull) return _logBufferAddr;
+    if (_logRingBuf) {
+        _logBufferAddr = [_logRingBuf gpuAddress];
+    }
+    return _logBufferAddr;
 }
+
+- (void)rdna4AttachResidencySnapshot:(RDNA4ResidencySnapshot *)snap {
+    if (snap) {
+        [_residencySnaps addObject:snap];
+        gm_residency_attach_to_cb(&snap->_core, &_core);
+    }
+}
+
 - (void)rdna4CollectMetal4SurfaceIDs:(NSMutableSet *)outIds {
     if (!outIds) return;
     for (RDNA4Texture *t in _iow) {
         if (t->_iosId) [outIds addObject:@(t->_iosId)];
     }
 }
-- (void)rdna4PublishMetal4Submission:(uint64_t)epoch { (void)epoch; }
-- (NSArray *)rdna4Metal4FenceUpdates { return @[]; }
-- (NSArray *)rdna4Metal4FenceWaits { return @[]; }
-- (void)rdna4FailMetal4FenceUpdates:(VkResult)fault { (void)fault; }
+
+- (void)rdna4PublishMetal4Submission:(uint64_t)epoch {
+    if (_core.linear_init_cmd != VK_NULL_HANDLE) {
+        for (RDNA4Texture *t in _linearInitTextures) {
+            if ([t rdna4LinearNeedsInit]) [t rdna4LinearDidSubmit];
+        }
+        _core.linear_init_cmd = VK_NULL_HANDLE;
+    }
+    for (id intent in _argumentIntents) {
+        rdna4_argument_sampler_submit(intent, epoch);
+    }
+}
+
+- (NSArray *)rdna4Metal4FenceUpdates {
+    return _fenceUpdates ? [_fenceUpdates copy] : @[];
+}
+
+- (NSArray *)rdna4Metal4FenceWaits {
+    return _fenceWaits ? [_fenceWaits copy] : @[];
+}
+
+- (void)rdna4FailMetal4FenceUpdates:(VkResult)fault {
+    for (RDNA4FenceCheckpoint *cp in _fenceUpdates) {
+        int exp = RDNA4FenceCheckpointPending;
+        atomic_store_explicit(&cp->fault, (int)fault, memory_order_release);
+        if (atomic_compare_exchange_strong_explicit(&cp->state, &exp, RDNA4FenceCheckpointFailed,
+                                                    memory_order_acq_rel, memory_order_acquire)) {
+            cp->_failed = YES;
+        }
+    }
+}
+
 - (void)rdna4RetireMetal4Recording {
-    if (_iow.count && !_encErr) gm_cb_publish_iosurfaces(_iow);
+    const BOOL ok = (_encErr == nil && _core.status != GM_CB_STATUS_ERROR);
+    if (_iow.count && ok) gm_cb_publish_iosurfaces(_iow);
+    for (RDNA4FenceCheckpoint *cp in _fenceUpdates) {
+        int exp = RDNA4FenceCheckpointPending;
+        if (ok) {
+            if (atomic_compare_exchange_strong_explicit(&cp->state, &exp, RDNA4FenceCheckpointSignaled,
+                                                        memory_order_acq_rel, memory_order_acquire)) {
+                cp->_ready = YES;
+            }
+        } else {
+            atomic_store_explicit(&cp->fault, (int)VK_ERROR_UNKNOWN, memory_order_release);
+            if (atomic_compare_exchange_strong_explicit(&cp->state, &exp, RDNA4FenceCheckpointFailed,
+                                                        memory_order_acq_rel, memory_order_acquire)) {
+                cp->_failed = YES;
+            }
+        }
+    }
+    if (_argumentSummaryAttempts.count) {
+        NSError *sumErr = nil;
+        (void)rdna4_argument_summary_owners_finish(_argumentSummaryAttempts, ok, &sumErr);
+        [_argumentSummaryAttempts removeAllObjects];
+    }
+    _vk = VK_NULL_HANDLE;
+    _core.vk_cmd = VK_NULL_HANDLE;
+    _core.linear_init_cmd = VK_NULL_HANDLE;
     [self rdna4PoolDone];
 }
+
 - (BOOL)rdna4HasResidency { return _residencySnaps.count > 0; }
 - (BOOL)rdna4HasIOTouches { return _iow.count > 0; }
 - (BOOL)rdna4CurrentSegmentIsCompute { return _core.uses_compute_queue ? YES : NO; }
@@ -1525,14 +2123,233 @@ static VkDescriptorPool gm_cb_create_desc_pool(void) {
         [self rdna4TouchManaged:buf];
     }
 }
-- (void)rdna4FlushPendingBarrierForTransferPreserveNative:(BOOL)preserveNative { (void)preserveNative; }
-- (void)rdna4NotePendingBarrier:(uint32_t)dirtyMask { (void)dirtyMask; }
+
+- (void)rdna4NotePendingBarrier:(uint32_t)dirtyMask {
+    _pendingBarrierMask |= dirtyMask;
+}
+
+static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPipelineStageFlags dstStage,
+                                       VkAccessFlags dstAccess, BOOL isComputeQueue) {
+    if (cmd == VK_NULL_HANDLE || !dirty || !RDNA4R.coreDev.vk.cmd_pipeline_barrier) return;
+    VkPipelineStageFlags srcStage = 0u;
+    VkAccessFlags srcAccess = 0u;
+    if (dirty & GARNET_SEG_DIRTY_FULL) {
+        srcStage = isComputeQueue
+            ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
+            : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        srcAccess = VK_ACCESS_MEMORY_WRITE_BIT;
+    } else {
+        if (dirty & GARNET_SEG_DIRTY_COMPUTE) {
+            srcStage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            srcAccess |= VK_ACCESS_SHADER_WRITE_BIT;
+        }
+        if (dirty & GARNET_SEG_DIRTY_TRANSFER) {
+            srcStage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+            srcAccess |= VK_ACCESS_TRANSFER_WRITE_BIT;
+        }
+        if (!isComputeQueue && (dirty & GARNET_SEG_DIRTY_GRAPHICS)) {
+            srcStage |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+            srcAccess |= VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        }
+        if (!isComputeQueue && (dirty & GARNET_SEG_DIRTY_RT)) {
+            srcStage |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                        VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+            srcAccess |= VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        }
+        if (srcStage == 0u) {
+            srcStage = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            srcAccess = VK_ACCESS_MEMORY_WRITE_BIT;
+        }
+    }
+    if (isComputeQueue) {
+        dstStage &= (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                     VK_PIPELINE_STAGE_HOST_BIT);
+        if (dstStage == 0u) dstStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    }
+    VkMemoryBarrier mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = srcAccess,
+        .dstAccessMask = dstAccess,
+    };
+    RDNA4R.coreDev.vk.cmd_pipeline_barrier(cmd, srcStage, dstStage, 0u, 1u, &mb, 0u, NULL, 0u, NULL);
+}
+
+- (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute concurrent:(BOOL)allowConcurrent {
+    if (cmd == VK_NULL_HANDLE) return;
+    uint32_t dirty = _pendingBarrierMask;
+    if (allowConcurrent) dirty &= ~GARNET_SEG_DIRTY_COMPUTE;
+    if (forceCompute) dirty |= GARNET_SEG_DIRTY_COMPUTE;
+    if (!dirty) return;
+    gm_cb_emit_pending_barrier(
+        cmd, dirty,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT,
+        _core.uses_compute_queue ? YES : NO);
+    _pendingBarrierMask &= ~dirty;
+}
+
+- (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute {
+    [self rdna4FlushPendingBarrierForCompute:cmd forceCompute:forceCompute concurrent:NO];
+}
+
+- (void)rdna4FlushPendingBarrierForTransferPreserveNative:(BOOL)preserveNative {
+    (void)preserveNative;
+    if (!_pendingBarrierMask || _vk == VK_NULL_HANDLE) return;
+    gm_cb_emit_pending_barrier(
+        _vk, _pendingBarrierMask,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+        _core.uses_compute_queue ? YES : NO);
+    _pendingBarrierMask = 0u;
+}
+
+- (void)rdna4FlushPendingBarrierForGraphics {
+    if (!_pendingBarrierMask || _vk == VK_NULL_HANDLE) return;
+    gm_cb_emit_pending_barrier(
+        _vk, _pendingBarrierMask,
+        VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+        VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+        NO);
+    _pendingBarrierMask = 0u;
+}
+
+- (void)rdna4FlushPendingBarrierForAll {
+    if (!_pendingBarrierMask || _vk == VK_NULL_HANDLE) return;
+    gm_cb_emit_pending_barrier(
+        _vk, _pendingBarrierMask,
+        _core.uses_compute_queue
+            ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
+            : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+        _core.uses_compute_queue ? YES : NO);
+    _pendingBarrierMask = 0u;
+}
+
+- (id)rdna4TrackFXEncoder:(id)encoder {
+    if (!rdna4_is_ws()) _fxEncoder = encoder;
+    return encoder;
+}
+
+- (VkResult)rdna4EncodeFX:(const GarnetFXImageBinding *)bindings
+                    count:(NSUInteger)count
+                    fence:(id<MTLFence>)fence
+                  history:(RDNA4Fence *)history
+                    owner:(id)owner
+                   record:(VkResult (^)(VkCommandBuffer, const garnet_fx_image_t *, garnet_fx_submission_t *))record {
+    enum { maxImages = 16 };
+    if (!bindings || !count || count > maxImages || !record || !owner || rdna4_is_ws() ||
+        _ended || _committed || _encErr) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    id device = [self device];
+    if (fence && (![fence isKindOfClass:RDNA4Fence.class] || [fence device] != device)) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    RDNA4Texture *textures[maxImages] = { nil };
+    garnet_fx_image_t images[maxImages];
+    memset(images, 0, sizeof(images));
+    VkImageLayout previous[maxImages] = { VK_IMAGE_LAYOUT_UNDEFINED };
+    VkImageLayout after[maxImages] = { VK_IMAGE_LAYOUT_UNDEFINED };
+    for (NSUInteger index = 0u; index < count; ++index) {
+        id<MTLTexture> texture = bindings[index].texture;
+        VkFormat format = bindings[index].formatOverride;
+        BOOL writable = (format != VK_FORMAT_UNDEFINED);
+        if (!texture && !writable) continue;
+        if (![texture isKindOfClass:RDNA4Texture.class] || [texture device] != device) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        textures[index] = (RDNA4Texture *)texture;
+        if (![textures[index] rdna4FXImage:&images[index] writable:writable] ||
+            (writable && images[index].format != format)) {
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        for (NSUInteger prior = 0u; prior < index; ++prior) {
+            if (!textures[prior] || (!writable && bindings[prior].formatOverride == VK_FORMAT_UNDEFINED)) continue;
+            IOSurfaceRef surf = [textures[index] rdna4UCSurface];
+            if (images[index].image == images[prior].image ||
+                (surf && surf == [textures[prior] rdna4UCSurface])) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        }
+    }
+
+    GarnetFXRetirement *retirement = [GarnetFXRetirement new];
+    if (!retirement) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    retirement->owner = owner;
+
+    id<MTLCommandEncoder> encoder = _fxEncoder;
+    _fxEncoder = nil;
+    [encoder endEncoding];
+    [self rdna4EnsureGfxSegment];
+    if (![self rdna4EnsureRecording]) return VK_ERROR_INITIALIZATION_FAILED;
+    if (fence) [self rdna4WaitForFence:fence];
+    if (history) [self rdna4WaitForFence:history];
+    if (_encErr) return VK_ERROR_INITIALIZATION_FAILED;
+
+    for (NSUInteger index = 0u; index < count; ++index) {
+        if (textures[index]) previous[index] = [textures[index] layout];
+    }
+
+    VkResult result = VK_SUCCESS;
+    for (NSUInteger index = 0u; index < count; ++index) {
+        RDNA4Texture *texture = textures[index];
+        if (!texture) continue;
+        BOOL writable = (bindings[index].formatOverride != VK_FORMAT_UNDEFINED);
+        [self rdna4RetainEncoded:texture];
+        [self rdna4TouchLinearTexture:texture];
+        if (writable) {
+            rdna4_tex_mark_written(texture);
+            [self rdna4IOWritten:texture];
+        } else if (rdna4_tex_needs_host_upload(texture)) {
+            rdna4_tex_sync_host_upload(_vk, texture);
+        }
+        if (_encErr) { result = VK_ERROR_INITIALIZATION_FAILED; break; }
+        images[index].layout = [texture layout];
+        result = garnet_fx_image_plan(&images[index],
+                                      ([texture rdna4IOSLinear] || [texture rdna4BufLinear]) ? true : false,
+                                      bindings[index].formatOverride, &after[index]);
+        if (result != VK_SUCCESS) break;
+    }
+
+    if (result == VK_SUCCESS) {
+        VkCommandBuffer command = [self vk];
+        rdna4_full_barrier(command);
+        for (NSUInteger index = 0u; index < count; ++index) {
+            if (textures[index]) rdna4_tex_to(command, textures[index], images[index].layout);
+        }
+        [self rdna4RetainEncoded:retirement];
+        _hasWork = YES;
+        result = record(command, images, &retirement->submission);
+        if (result == VK_SUCCESS) {
+            for (NSUInteger index = 0u; index < count; ++index) {
+                if (textures[index]) rdna4_tex_to(command, textures[index], after[index]);
+            }
+            rdna4_full_barrier(command);
+            if (fence) [self rdna4UpdateFence:fence];
+            if (history) [self rdna4UpdateFence:history];
+            if (_encErr) result = VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    if (result != VK_SUCCESS) {
+        for (NSUInteger index = 0u; index < count; ++index) {
+            if (textures[index]) [textures[index] setLayout:previous[index]];
+        }
+        [self rdna4Fail:[NSString stringWithFormat:@"MetalFX recording failed (%d)", result]];
+    }
+    return result;
+}
+
 - (BOOL)rdna4FillSet:(VkDescriptorSet)set bindings:(const RDNA4PB *)pb count:(uint32_t)n state:(const RDNA4StageState *)st stage:(const char *)nm {
     (void)nm;
     if (!RDNA4R.ok || set == VK_NULL_HANDLE || !pb || !n || !st) return YES;
     VkWriteDescriptorSet writes[64];
     VkDescriptorBufferInfo binfo[64];
     VkDescriptorImageInfo iinfo[64];
+    VkBufferView tviews[64];
+    VkWriteDescriptorSetAccelerationStructureKHR asw[64];
+    VkAccelerationStructureKHR ash[64];
     uint32_t nw = 0u;
     for (uint32_t i = 0u; i < n && nw < 64u; ++i) {
         const RDNA4PB *b = &pb[i];
@@ -1556,7 +2373,7 @@ static VkDescriptorPool gm_cb_create_desc_pool(void) {
             RDNA4Texture *rt = st->tex[slot] ?: rdna4_dummy_texture(_dev);
             VkImageView iv = rt ? [rt vkView] : VK_NULL_HANDLE;
             VkImageLayout lay = (b->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
-                ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                ? VK_IMAGE_LAYOUT_GENERAL : rdna4_use_layout(rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             iinfo[nw] = (VkDescriptorImageInfo){ .imageView = iv, .imageLayout = lay };
             writes[nw] = (VkWriteDescriptorSet){
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -1564,6 +2381,20 @@ static VkDescriptorPool gm_cb_create_desc_pool(void) {
                 .descriptorType = b->type, .pImageInfo = &iinfo[nw],
             };
             nw++;
+        } else if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+                   b->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
+            uint32_t slot = (b->binding >= 32u && b->binding < 160u) ? (b->binding - 32u) : (b->binding < 128u ? b->binding : 0u);
+            RDNA4Texture *rt = st->tex[slot];
+            VkBufferView bv = (rt && [rt rdna4IsTexel]) ? [rt rdna4TexelView] : VK_NULL_HANDLE;
+            if (bv != VK_NULL_HANDLE) {
+                tviews[nw] = bv;
+                writes[nw] = (VkWriteDescriptorSet){
+                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstSet = set, .dstBinding = b->binding, .descriptorCount = 1u,
+                    .descriptorType = b->type, .pTexelBufferView = &tviews[nw],
+                };
+                nw++;
+            }
         } else if (b->type == VK_DESCRIPTOR_TYPE_SAMPLER) {
             uint32_t slot = (b->binding >= 160u && b->binding < 176u) ? (b->binding - 160u) : (b->binding < 16u ? b->binding : 0u);
             RDNA4SamplerState *rs = st->smp[slot] ?: rdna4_dummy_sampler(_dev);
@@ -1574,6 +2405,28 @@ static VkDescriptorPool gm_cb_create_desc_pool(void) {
                 .descriptorType = b->type, .pImageInfo = &iinfo[nw],
             };
             nw++;
+        } else if (b->type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) {
+            uint32_t slot = b->binding < 31u ? b->binding : 0u;
+            id raw = (id)st->buf[slot].b;
+            VkAccelerationStructureKHR handle = VK_NULL_HANDLE;
+            if (raw && [raw respondsToSelector:@selector(rdna4VkAccelerationStructure)]) {
+                handle = [(GarnetAccelerationStructure *)raw rdna4VkAccelerationStructure];
+            }
+            if (handle != VK_NULL_HANDLE || RDNA4R.nullDescriptors) {
+                ash[nw] = handle;
+                asw[nw] = (VkWriteDescriptorSetAccelerationStructureKHR){
+                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+                    .accelerationStructureCount = 1u,
+                    .pAccelerationStructures = &ash[nw],
+                };
+                writes[nw] = (VkWriteDescriptorSet){
+                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .pNext = &asw[nw],
+                    .dstSet = set, .dstBinding = b->binding, .descriptorCount = 1u,
+                    .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+                };
+                nw++;
+            }
         }
     }
     if (nw > 0u) vkUpdateDescriptorSets(RDNA4R.dev, nw, writes, 0u, NULL);

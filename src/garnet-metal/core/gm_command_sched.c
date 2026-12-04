@@ -167,7 +167,10 @@ VkResult gm_cmd_sched_init(gm_cmd_sched_t *s, gm_vk_device_t *vkd,
     s->pool = pool;
     gm_mutex_init(&s->sched_mu, GM_LOCK_RANK_CACHE, "sched_mu");
     bool serial_kill = force_serial_queue || (access(GM_SERIAL_QUEUE_KILL, F_OK) == 0);
-    s->max_inflight = serial_kill ? 1u : GM_QPIPE_MAX_DEPTH;
+    uint32_t depth = garnet_qp_choose_max_inflight(serial_kill ? 1 : 0, vkd->is_ws ? 1 : 0);
+    if (depth < 1u) depth = 1u;
+    if (depth > GM_QPIPE_MAX_DEPTH) depth = GM_QPIPE_MAX_DEPTH;
+    s->max_inflight = depth;
     s->next_cb_id = 1ull;
     atomic_init(&s->gfx_signal_seq, 0ull);
     atomic_init(&s->compute_signal_seq, 0ull);
@@ -294,6 +297,11 @@ uint32_t gm_cmd_sched_prepare_managed_uploads(gm_cmd_sched_t *s, gm_cb_state_t *
 
     if (total_ranges > 0u) {
         VkPipelineStageFlags dst_stage = gm_sched_narrow_dst_stage(cb->segment_work_mask);
+        if (cb->uses_compute_queue) {
+            dst_stage &= (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
+            if (dst_stage == 0u)
+                dst_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        }
         s->last_barrier_dst_stage = dst_stage;
         if (upload_cmd != VK_NULL_HANDLE && s->vkd && s->vkd->vk.cmd_pipeline_barrier) {
             VkMemoryBarrier mb = {
@@ -340,9 +348,10 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
         gm_mutex_unlock(&s->sched_mu);
     }
 
-    VkCommandBuffer cmds[3];
+    VkCommandBuffer cmds[4];
     uint32_t ncmds = 0u;
     if (cb->managed_init_cmd != VK_NULL_HANDLE) cmds[ncmds++] = cb->managed_init_cmd;
+    if (cb->linear_init_cmd != VK_NULL_HANDLE) cmds[ncmds++] = cb->linear_init_cmd;
     if (cb->vk_cmd != VK_NULL_HANDLE) cmds[ncmds++] = cb->vk_cmd;
     if (cb->has_disp_copy && !cb->disp_copy_superseded && cb->disp_copy_cmd != VK_NULL_HANDLE)
         cmds[ncmds++] = cb->disp_copy_cmd;

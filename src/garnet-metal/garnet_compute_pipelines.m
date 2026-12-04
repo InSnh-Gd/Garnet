@@ -55,6 +55,27 @@ static os_unfair_lock rdna4_comp_pso_cache_lock = OS_UNFAIR_LOCK_INIT;
 static RDNA4CompPSOCacheSlot rdna4_comp_pso_cache[RDNA4_COMP_PSO_CACHE_CAP];
 static uint64_t rdna4_comp_pso_cache_seq;
 
+#define GM_COMPUTE_PSO_FAST_SLOTS 4u
+typedef struct {
+    uint32_t          local[3];
+    uint32_t          tg0;
+    uint32_t          tg_count;
+    uint8_t           multi_region;
+    uint64_t          sparse_lo;
+    uint64_t          sparse_hi;
+    _Atomic uintptr_t pipe;
+} gm_compute_pso_fast_slot_t;
+
+typedef struct {
+    gm_compute_pso_fast_slot_t slots[GM_COMPUTE_PSO_FAST_SLOTS];
+    uint32_t                   count; /* Guarded by _lock on write; slots are write-once with release/acquire. */
+} gm_compute_pso_fast_t;
+
+@interface RDNA4ComputePipelineState () {
+    gm_compute_pso_fast_t _v4FastCache;
+}
+@end
+
 @interface RDNA4ComputePipelineState (GarnetPSOCache)
 - (BOOL)rdna4IsCacheable;
 @end
@@ -686,6 +707,24 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
                  _local[0], _local[1], _local[2], l[0], l[1], l[2]);
         return VK_NULL_HANDLE;
     }
+    /* Lock-free fast-path lookup before NSLock + NSMutableDictionary for common variants
+     * (tgCount <= 1, which covers almost all compute dispatches). Write-once slots with
+     * release/acquire on slot->pipe guarantee race-free reads without locking. */
+    const BOOL fastEligible = (tgCount <= 1u);
+    const uint32_t tg0Val = (tgCount == 1u && tgLens) ? tgLens[0] : 0u;
+    const uint8_t mrFlag = multiRegion ? 1u : 0u;
+    if (fastEligible) {
+        for (uint32_t fi = 0u; fi < GM_COMPUTE_PSO_FAST_SLOTS; ++fi) {
+            const gm_compute_pso_fast_slot_t *fs = &_v4FastCache.slots[fi];
+            uintptr_t fp = atomic_load_explicit(&fs->pipe, memory_order_acquire);
+            if (!fp) break;
+            if (fs->local[0] == l[0] && fs->local[1] == l[1] && fs->local[2] == l[2] &&
+                fs->multi_region == mrFlag && fs->tg_count == tgCount && fs->tg0 == tg0Val &&
+                fs->sparse_lo == sparseLo && fs->sparse_hi == sparseHi) {
+                return (VkPipeline)fp;
+            }
+        }
+    }
     id<NSCopying> k = gm_v4_compute_variant_key(sp, _mode, l, multiRegion, tgLens, tgCount, sparseLo, sparseHi);
     uint64_t compileNs = 0; BOOL compiledOk = NO;
     [_lock lock];
@@ -820,6 +859,31 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
                     _nCompiledLocals++;
                 }
             }
+        }
+    }
+    if (v && fastEligible && _v4FastCache.count < GM_COMPUTE_PSO_FAST_SLOTS) {
+        BOOL dup = NO;
+        for (uint32_t fi = 0u; fi < _v4FastCache.count; ++fi) {
+            const gm_compute_pso_fast_slot_t *fs = &_v4FastCache.slots[fi];
+            if (fs->local[0] == l[0] && fs->local[1] == l[1] && fs->local[2] == l[2] &&
+                fs->multi_region == mrFlag && fs->tg_count == tgCount && fs->tg0 == tg0Val &&
+                fs->sparse_lo == sparseLo && fs->sparse_hi == sparseHi) {
+                dup = YES;
+                break;
+            }
+        }
+        if (!dup) {
+            gm_compute_pso_fast_slot_t *fs = &_v4FastCache.slots[_v4FastCache.count];
+            fs->local[0] = l[0];
+            fs->local[1] = l[1];
+            fs->local[2] = l[2];
+            fs->tg0 = tg0Val;
+            fs->tg_count = tgCount;
+            fs->multi_region = mrFlag;
+            fs->sparse_lo = sparseLo;
+            fs->sparse_hi = sparseHi;
+            atomic_store_explicit(&fs->pipe, (uintptr_t)v.pointerValue, memory_order_release);
+            _v4FastCache.count++;
         }
     }
     [_lock unlock];
