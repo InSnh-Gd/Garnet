@@ -562,9 +562,9 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                         .initialLayout = legacyDsResLay,
                         .finalLayout = legacyDsResLay,
                     };
-                    if (dri < 17u) _attDescs[dri] = _dsResolveAttDesc;
+                    if (dri < 18u) _attDescs[dri] = _dsResolveAttDesc;
                     views[dri] = legacyDsResView;
-                    if (dri < 17u) memset(&_clears[dri], 0, sizeof(_clears[dri]));
+                    if (dri < 18u) memset(&_clears[dri], 0, sizeof(_clears[dri]));
                     _dsResolveRef = (VkAttachmentReference){ dri, legacyDsResLay };
                     _hasDsResolve = YES;
                 }
@@ -1143,7 +1143,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     /* Resuming after a mid-pass split: build a continuation render pass with LOAD_OP_LOAD
      * so prior draws in this encoder are preserved (never re-cleared). */
     if (_contRp == VK_NULL_HANDLE && RDNA4R.coreDev.vk.create_render_pass && _attCount > 0u) {
-        VkAttachmentDescription contAtts[17];
+        VkAttachmentDescription contAtts[18];
         for (uint32_t i = 0u; i < _attCount; ++i) {
             contAtts[i] = _attDescs[i];
             if (_dsRef.attachment != VK_ATTACHMENT_UNUSED && i == _dsRef.attachment) {

@@ -256,10 +256,11 @@ typedef struct {
     void *refcon;
 } gm_grnt_async_box_t;
 
-static void gm_grnt_mach_async_trampoline(void *refcon, IOReturn result, void **args, uint32_t numArgs) {
+static void gm_grnt_mach_async_trampoline(void *refcon, IOReturn result, void *arg0, void *arg1) {
     gm_grnt_async_box_t *box = (gm_grnt_async_box_t *)refcon;
     if (!box) return;
-    uint64_t val = (args && numArgs > 0u) ? (uint64_t)(uintptr_t)args[0] : 0ull;
+    (void)arg1;
+    uint64_t val = (uint64_t)(uintptr_t)arg0;
     void (*cb)(void *, int, uint64_t) = box->cb;
     void *userCtx = box->refcon;
     free(box);

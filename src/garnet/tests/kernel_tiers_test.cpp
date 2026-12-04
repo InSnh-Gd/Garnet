@@ -241,6 +241,9 @@ struct TimelineTestHarness {
             seq = h->nextSeq++;
             h->jobs.push_back(rec);
         }
+        if (job.num_ibs > 0u && job.ibs[0].ip_type == RDNA4N_HW_IP_COMPUTE) {
+            seq |= RDNA4N_SEQ_RING_COMPUTE;
+        }
         if (outSeqno) *outSeqno = seq;
         return kIOReturnSuccess;
     }
@@ -1244,9 +1247,11 @@ void test_timeline_ring_reset_completion() {
     check(h.mgr.query(kSessWs, kcqTl.handle, &kv, &kf) == kIOReturnSuccess && kv == 0ull,
           "GFX ring reset does not prematurely complete KCQ timeline");
 
-    h.mgr.completeOnRingReset(/*ringKind=*/1u, outKcq.seqno);
+    check(rdna4native::s1c::seq_is_compute(outKcq.seqno),
+          "KCQ dispatch returns a ring-tagged seqno");
+    h.mgr.completeOnRingReset(/*ringKind=*/1u, rdna4native::s1c::seq_raw(outKcq.seqno));
     check(h.mgr.query(kSessWs, kcqTl.handle, &kv, &kf) == kIOReturnSuccess && kv == 9ull,
-          "KCQ ring reset advances wiped KCQ timeline WB slot");
+          "tagged KCQ seqno completes against a raw ring-reset seqno");
 
     h.teardown();
 }

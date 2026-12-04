@@ -24,6 +24,10 @@ namespace timeline {
 
 namespace {
 
+constexpr uint64_t tl_seq_raw(uint64_t seq) {
+    return seq & ~(RDNA4N_SEQ_RING_COMPUTE | RDNA4N_SEQ_RING_VCN);
+}
+
 inline kern_return_t pure_rc_to_kr(uint32_t rc) {
     switch (rc) {
     case GARNET_TIMELINE_OK:            return kIOReturnSuccess;
@@ -282,15 +286,16 @@ bool TimelineSyncobjManager::recordDispatchedSignalLocked(uint32_t objIdx, uint3
     if (objIdx >= GARNET_TIMELINE_MAX_GLOBAL) return false;
     auto &o = slab_.objs[objIdx];
     if (!o.occupied || o.obj_id != objId) return false;
+    const uint64_t rawSeqno = tl_seq_raw(seqno);
     if (sigVal > o.pending_gpu_value) {
         o.pending_gpu_value = sigVal;
-        o.pending_gpu_seqno = seqno;
+        o.pending_gpu_seqno = rawSeqno;
         o.pending_ring_kind = (ringKind < 2u) ? ringKind : 0u;
         if (nextDepth > o.dag_depth) o.dag_depth = nextDepth;
     }
     /* If a ring reset already wiped up to seqno while dispatchFn_ was running outside lock_,
      * complete the wiped GPU signal immediately so waiters never stall. */
-    if (ringKind < 2u && seqno != 0ull && seqno <= lastResetSeqno_[ringKind] &&
+    if (ringKind < 2u && rawSeqno != 0ull && rawSeqno <= lastResetSeqno_[ringKind] &&
         !o.poisoned && sigVal > o.signaled_value) {
         o.signaled_value = sigVal;
         if (o.signaled_value >= o.pending_gpu_value) o.dag_depth = 0u;
@@ -1252,6 +1257,7 @@ void TimelineSyncobjManager::drainSession(uint64_t sessionToken) {
 
 void TimelineSyncobjManager::completeOnRingReset(uint32_t ringKind, uint64_t resetSeqno) {
     if (!inited_ || !lock_ || ringKind >= 2u) return;
+    resetSeqno = tl_seq_raw(resetSeqno);
     bool anyAdvanced = false;
     IOLockLock(lock_);
     syncAllHwSlotsLocked();

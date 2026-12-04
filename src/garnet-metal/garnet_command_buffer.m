@@ -368,6 +368,7 @@ static BOOL gm_cb_uc_inflight_enabled(void) {
     _extraSegPools = [NSMutableArray array];
     _linearInitTextures = [NSMutableArray array];
     _eventDirty = [NSMutableArray array];
+    _eventFlushed = [NSMutableSet set];
     _fenceUpdates = [NSMutableArray array];
     _fenceWaits = [NSMutableArray array];
     _argumentIntents = [NSMutableArray array];
@@ -801,7 +802,9 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
         gm_cb_note_iosurface_write(&_core, [t rdna4IOSLinear] ? true : false);
     }
     if (![_iow containsObject:t]) [_iow addObject:t];
-    if (![_eventDirty containsObject:t]) {
+    if ((!t->_vsOwned || (t->_iosStaging && t->_iosStaging->_ptr)) &&
+        ![_eventDirty containsObject:t]) {
+        [_eventFlushed removeObject:t];
         [_eventDirty addObject:t];
     }
 }
@@ -817,6 +820,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
             [self rdna4Fail:rdna4_err(51, @"IOSurface write-back destination is read-only")];
             return;
         }
+        if (cmd != VK_NULL_HANDLE) [_eventFlushed addObject:t];
     }
     if (cmd != VK_NULL_HANDLE) {
         rdna4_host_visibility_barrier(cmd);
@@ -1368,6 +1372,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     for (RDNA4Texture *t in _iow) {
         RDNA4Texture *root = t;
         while (root && root->_parentTex) root = root->_parentTex;
+        if ([_eventFlushed containsObject:t] || (root && [_eventFlushed containsObject:root])) continue;
         if (root && root->_vsOwned) {
             if (root->_vsId && root->_ios) {
                 rdna4_vs_note_write_seed(root->_vsId, IOSurfaceGetSeed(root->_ios));
@@ -2072,6 +2077,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     _logBufferAddr = 0ull;
     [_linearInitTextures removeAllObjects];
     [_eventDirty removeAllObjects];
+    [_eventFlushed removeAllObjects];
     [_argumentIntents removeAllObjects];
     [_argumentSummaryAttempts removeAllObjects];
     [self rdna4CancelDispSlots];
@@ -2250,6 +2256,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     _extraSegPools = [NSMutableArray array];
     _linearInitTextures = [NSMutableArray array];
     _eventDirty = [NSMutableArray array];
+    _eventFlushed = [NSMutableSet set];
     _fenceUpdates = [NSMutableArray array];
     _fenceWaits = [NSMutableArray array];
     _argumentIntents = [NSMutableArray array];
@@ -2583,6 +2590,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     [self rdna4FlushEventWrites:_vk];
     if (_encErr) return NO;
     for (RDNA4Texture *t in _iow) {
+        if ([_eventFlushed containsObject:t]) continue;
         if (!rdna4_ios_writeback_ex(_vk, t, [t rdna4IsIOS])) {
             [self rdna4Fail:rdna4_err(51, @"read-only NoCopy IOSurface writeback refused")];
             return NO;
