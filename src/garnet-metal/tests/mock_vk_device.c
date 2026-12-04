@@ -641,7 +641,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_alloc_mem(VkDevice d, const VkMemoryAll
         }
     }
     void *backing = NULL;
-    if (ai->allocationSize <= (16ull << 20))
+    if (ai->allocationSize <= (160ull << 20))
         backing = calloc(1u, (size_t)ai->allocationSize);
     *out = (VkDeviceMemory)mock_alloc_obj(MOCK_OBJ_MEM, ai->allocationSize, backing);
     return VK_SUCCESS;

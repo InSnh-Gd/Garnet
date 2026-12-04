@@ -925,6 +925,16 @@ static inline void rdna4_lk_scope_cleanup(int *unused) {
 #define RDNA4_LK_SCOPE __attribute__((cleanup(rdna4_lk_scope_cleanup))) int _rdna4_lk_guard = 0
 GARNET_INTERNAL_EXTERN NSData *rdna4_function_reflection_data(id<MTLFunction> fn);
 GARNET_INTERNAL_EXTERN void rdna4_present_iosurface(IOSurfaceRef surf, uint64_t presentSerial);
+GARNET_INTERNAL_EXTERN BOOL rdna4_classify_disp_surface(IOSurfaceRef surf, NSUInteger usage,
+                                                        NSUInteger texW, NSUInteger texH,
+                                                        NSUInteger plane);
+GARNET_INTERNAL_EXTERN BOOL rdna4_linimg_acquire_hostptr_ex(uint32_t sid, uint32_t plane,
+                                                            void *hostBase, size_t hostAllocBytes,
+                                                            uint32_t w, uint32_t h,
+                                                            uint32_t mtlFmt, uint32_t bpr,
+                                                            VkImage *imgOut, VkDeviceMemory *memOut,
+                                                            BOOL *initedOut);
+GARNET_INTERNAL_EXTERN void rdna4_linimg_mark_inited(VkDeviceMemory mem);
 GARNET_INTERNAL_EXTERN id rdna4x_prop(id obj, const char *selName);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_bool_prop(id obj, const char *selName);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_array_nonempty(id obj, const char *key);
@@ -1049,6 +1059,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     BOOL _isView;
     BOOL _framebufferOnly;
     BOOL _lastWriterWasGfxAttachment;
+    BOOL _disp;
     BOOL _dispImgOnly;
     NSUInteger _parentLevel;
     NSUInteger _parentSlice;

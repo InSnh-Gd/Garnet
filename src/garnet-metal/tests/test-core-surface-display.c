@@ -170,14 +170,23 @@ static void test_impcache_and_hic_bounds(void) {
     VkImageCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
     assert(vk.create_image(vkd.dev, &ici, NULL, &img) == VK_SUCCESS);
 
-    gm_imp_key_t k = { .iosurface_id = 77u, .width = 64u, .height = 64u, .mtl_fmt = 80u, .bytes_per_row = 256u };
+    gm_imp_key_t k = { .iosurface_id = 77u, .width = 64u, .height = 64u, .mtl_fmt = 80u, .bytes_per_row = 256u, .host_base = 0x10000u };
     assert(gm_impcache_insert(&ic, &k, mem, img, 1000u));
 
     VkDeviceMemory got_mem = VK_NULL_HANDLE;
     VkImage got_img = VK_NULL_HANDLE;
     bool inited = false;
+    /* Different host_base for same IOSurface ID must miss! */
+    gm_imp_key_t k_diff = k;
+    k_diff.host_base = 0x20000u;
+    assert(!gm_impcache_lookup(&ic, &k_diff, 2000u, &got_mem, &got_img, &inited));
+
     assert(gm_impcache_lookup(&ic, &k, 2000u, &got_mem, &got_img, &inited));
     assert(got_mem == mem && got_img == img && !inited);
+    gm_impcache_mark_inited(&ic, mem);
+    assert(gm_impcache_lookup(&ic, &k, 2000u, &got_mem, &got_img, &inited));
+    assert(got_mem == mem && got_img == img && inited);
+    gm_impcache_unref(&ic, mem, 2000u);
 
     gm_impcache_unref(&ic, mem, 2000u);
     gm_impcache_unref(&ic, mem, 2000u);

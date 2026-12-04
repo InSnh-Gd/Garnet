@@ -353,11 +353,38 @@ static void test_memoryless_planning(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_unified_layout_host_write_and_vertex_stage_sync(void) {
+    gm_image_layout_tracker_t tr;
+    gm_dr_tracker_init(&tr, (VkImage)(uintptr_t)0x9999u, VK_IMAGE_ASPECT_COLOR_BIT, true);
+
+    /* HIC host write updates tracker to GENERAL + HOST_WRITE_BIT -> next SHADER_READ uses
+     * oldLayout=GENERAL (never UNDEFINED), flushes HOST_WRITE_BIT, and includes VERTEX_SHADER_BIT. */
+    gm_dr_tracker_note_use(&tr, VK_IMAGE_LAYOUT_GENERAL, GM_LAYOUT_USE_HOST_WRITE);
+    VkImageMemoryBarrier2 b2;
+    assert(gm_dr_plan_layout_transition(&tr, GM_LAYOUT_USE_SHADER_READ, true, &b2));
+    assert(b2.oldLayout == VK_IMAGE_LAYOUT_GENERAL);
+    assert(b2.newLayout == VK_IMAGE_LAYOUT_GENERAL);
+    assert((b2.srcStageMask & VK_PIPELINE_STAGE_2_HOST_BIT) != 0ull);
+    assert((b2.srcAccessMask & VK_ACCESS_2_HOST_WRITE_BIT) != 0ull);
+    assert((b2.dstStageMask & VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT) != 0ull);
+    assert((b2.dstStageMask & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) != 0ull);
+    assert((b2.dstStageMask & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) != 0ull);
+
+    /* Color attachment write recorded by endEncoding must preserve COLOR_ATTACHMENT_OUTPUT_BIT
+     * + COLOR_ATTACHMENT_WRITE_BIT so subsequent shader read flushes CB/DCC/L2! */
+    gm_dr_tracker_note_use(&tr, VK_IMAGE_LAYOUT_GENERAL, GM_LAYOUT_USE_COLOR_ATT);
+    assert(gm_dr_plan_layout_transition(&tr, GM_LAYOUT_USE_STORAGE, false, &b2));
+    assert((b2.srcStageMask & VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT) != 0ull);
+    assert((b2.srcAccessMask & VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT) != 0ull);
+    assert((b2.dstStageMask & VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT) != 0ull);
+}
+
 int main(void) {
     test_dynamic_rendering_translation_and_msaa();
     test_kill_switch_and_unified_layout_state_machine();
     test_local_read_remapping_and_validation();
     test_memoryless_planning();
+    test_unified_layout_host_write_and_vertex_stage_sync();
     puts("PASS test-core-dynamic-render");
     return 0;
 }

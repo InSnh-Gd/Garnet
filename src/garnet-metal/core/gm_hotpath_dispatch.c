@@ -554,6 +554,7 @@ bool gm_pm4_ib_ring_alloc(gm_pm4_ib_ring_t *ring,
     if (!ring || bytes == 0u) return false;
 
     const uint32_t aligned = (bytes + (GM_PM4_IB_RING_ALIGN - 1u)) & ~(GM_PM4_IB_RING_ALIGN - 1u);
+    if (aligned == 0u) return false;
     gm_mutex_lock(&ring->mu);
     if (ring->capacity == 0u || aligned > ring->capacity ||
         ring->slot_count >= GM_PM4_IB_RING_MAX_LIVE) {
@@ -992,6 +993,14 @@ gm_pm4_status_t gm_cb_seg_queue_execute(gm_cb_seg_queue_t *q,
             pending_radv_token = tok;
         } else {
             if (!r->submit_ops.submit_ib_fn) return GM_PM4_FALLBACK_RADV;
+            if (has_pending_pm4 && pending_pm4_ip != seg->hw_ip_type) {
+                if (!r->submit_ops.wait_seq_fn) return GM_PM4_FALLBACK_RADV;
+                if (r->submit_ops.wait_seq_fn(r->submit_ops.ctx, pending_pm4_ip,
+                                              pending_pm4_seq, timeout_ns) != 0) {
+                    return GM_PM4_ERR_INVALID_ARG;
+                }
+                has_pending_pm4 = false;
+            }
             if (has_pending_radv) {
                 if (!radv_ops || !radv_ops->wait_radv_seg_fn) return GM_PM4_ERR_INVALID_ARG;
                 if (radv_ops->wait_radv_seg_fn(radv_ops->ctx, pending_radv_token) != 0) {

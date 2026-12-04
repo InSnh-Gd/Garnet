@@ -439,6 +439,7 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
         if (s->reserved_inflight > 0u) s->reserved_inflight--;
         gm_mutex_unlock(&s->sched_mu);
         gm_mutex_unlock(qmu);
+        if (s->pool && cb->submit_serial) gm_memory_pool_complete_serial(s->pool, cb->submit_serial);
         return r;
     }
     if (r != VK_SUCCESS) {
@@ -447,13 +448,16 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
         if (s->reserved_inflight > 0u) s->reserved_inflight--;
         gm_mutex_unlock(&s->sched_mu);
         gm_mutex_unlock(qmu);
+        if (s->pool && cb->submit_serial) gm_memory_pool_complete_serial(s->pool, cb->submit_serial);
         return r;
     }
 
     gm_mutex_lock(&s->sched_mu);
     if (s->reserved_inflight > 0u) s->reserved_inflight--;
     uint32_t tail_idx = (s->fifo_head + s->fifo_count) % GM_QPIPE_MAX_DEPTH;
+    cb->retired = false;
     s->fifo[tail_idx] = cb;
+    s->fifo_retired[tail_idx] = false;
     s->fifo_count++;
     s->cur_inflight = s->fifo_count;
     cb->status = GM_CB_STATUS_SCHEDULED;
@@ -463,15 +467,28 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
     return VK_SUCCESS;
 }
 
+static void gm_cmd_sched_drain_retired_head_locked(gm_cmd_sched_t *s) {
+    while (s->fifo_count > 0u && s->fifo_retired[s->fifo_head]) {
+        s->fifo[s->fifo_head] = NULL;
+        s->fifo_retired[s->fifo_head] = false;
+        s->fifo_head = (s->fifo_head + 1u) % GM_QPIPE_MAX_DEPTH;
+        s->fifo_count--;
+    }
+    s->cur_inflight = s->fifo_count;
+}
+
 static gm_cb_state_t *gm_cmd_sched_pop_head_locked(gm_cmd_sched_t *s, uint64_t *out_serial) {
     if (out_serial) *out_serial = 0ull;
+    gm_cmd_sched_drain_retired_head_locked(s);
     if (s->fifo_count == 0u) return NULL;
     gm_cb_state_t *cb = s->fifo[s->fifo_head];
     s->fifo[s->fifo_head] = NULL;
+    s->fifo_retired[s->fifo_head] = false;
     s->fifo_head = (s->fifo_head + 1u) % GM_QPIPE_MAX_DEPTH;
     s->fifo_count--;
-    s->cur_inflight = s->fifo_count;
+    gm_cmd_sched_drain_retired_head_locked(s);
     if (cb) {
+        cb->retired = true;
         if (cb->status != GM_CB_STATUS_ERROR) cb->status = GM_CB_STATUS_COMPLETED;
         if (out_serial) *out_serial = cb->submit_serial;
         s->cblog.cur.completed++;
@@ -493,6 +510,7 @@ bool gm_cmd_sched_peek_oldest(gm_cmd_sched_t *s, uint64_t *out_signal_val,
                               bool *out_uses_compute_queue) {
     if (!s) return false;
     gm_mutex_lock(&s->sched_mu);
+    gm_cmd_sched_drain_retired_head_locked(s);
     if (s->fifo_count == 0u || !s->fifo[s->fifo_head]) {
         gm_mutex_unlock(&s->sched_mu);
         return false;
@@ -510,6 +528,7 @@ gm_cb_state_t *gm_cmd_sched_complete_if_head(gm_cmd_sched_t *s, uint64_t signal_
     uint64_t ser = 0ull;
     gm_cb_state_t *cb = NULL;
     gm_mutex_lock(&s->sched_mu);
+    gm_cmd_sched_drain_retired_head_locked(s);
     if (s->fifo_count > 0u && s->fifo[s->fifo_head]) {
         gm_cb_state_t *head = s->fifo[s->fifo_head];
         if (head->signal_val == signal_val && head->uses_compute_queue == uses_compute_queue) {
@@ -523,29 +542,47 @@ gm_cb_state_t *gm_cmd_sched_complete_if_head(gm_cmd_sched_t *s, uint64_t signal_
 
 uint32_t gm_cmd_sched_complete_up_to(gm_cmd_sched_t *s, const gm_cb_state_t *target) {
     if (!s || !target) return 0u;
-    uint64_t max_ser = 0ull;
-    uint32_t popped = 0u;
+    uint64_t done_sers[GM_QPIPE_MAX_DEPTH];
+    uint32_t ndone = 0u;
+    uint32_t retired_cnt = 0u;
     gm_mutex_lock(&s->sched_mu);
-    bool in_fifo = false;
+    gm_cmd_sched_drain_retired_head_locked(s);
+    uint32_t target_pos = UINT32_MAX;
     for (uint32_t i = 0u; i < s->fifo_count; ++i) {
         uint32_t idx = (s->fifo_head + i) % GM_QPIPE_MAX_DEPTH;
-        if (s->fifo[idx] == target) { in_fifo = true; break; }
-    }
-    while (in_fifo && s->fifo_count > 0u) {
-        gm_cb_state_t *head = s->fifo[s->fifo_head];
-        if (!head || head->uses_compute_queue != target->uses_compute_queue ||
-            head->signal_val > target->signal_val) {
+        if (!s->fifo_retired[idx] && s->fifo[idx] == target) {
+            target_pos = i;
             break;
         }
-        uint64_t ser = 0ull;
-        (void)gm_cmd_sched_pop_head_locked(s, &ser);
-        if (ser > max_ser) max_ser = ser;
-        popped++;
-        if (head == target) break;
+    }
+    if (target_pos != UINT32_MAX) {
+        /* Retire target and any earlier same-queue CBs with signal_val <= target->signal_val,
+         * clearing their FIFO slots immediately so freed gm_cb_state_t* never linger in fifo[]. */
+        for (uint32_t i = 0u; i <= target_pos; ++i) {
+            uint32_t idx = (s->fifo_head + i) % GM_QPIPE_MAX_DEPTH;
+            if (s->fifo_retired[idx] || !s->fifo[idx]) continue;
+            gm_cb_state_t *entry = s->fifo[idx];
+            if (entry == target ||
+                (entry->uses_compute_queue == target->uses_compute_queue &&
+                 entry->signal_val <= target->signal_val)) {
+                entry->retired = true;
+                if (entry->status != GM_CB_STATUS_ERROR) entry->status = GM_CB_STATUS_COMPLETED;
+                if (entry->submit_serial && ndone < GM_QPIPE_MAX_DEPTH)
+                    done_sers[ndone++] = entry->submit_serial;
+                s->fifo[idx] = NULL;
+                s->fifo_retired[idx] = true;
+                s->cblog.cur.completed++;
+                retired_cnt++;
+            }
+        }
+        gm_cmd_sched_drain_retired_head_locked(s);
     }
     gm_mutex_unlock(&s->sched_mu);
-    if (popped > 0u && s->pool && max_ser) gm_memory_pool_complete_serial(s->pool, max_ser);
-    return popped;
+    if (s->pool) {
+        for (uint32_t i = 0u; i < ndone; ++i)
+            gm_memory_pool_complete_serial(s->pool, done_sers[i]);
+    }
+    return retired_cnt;
 }
 
 void gm_cblog_init(gm_cblog_t *log) {

@@ -51,6 +51,31 @@ static inline BOOL gm_tex_is_buf_linear(RDNA4Texture *t) {
     return (t && [t respondsToSelector:@selector(rdna4BufLinear)] && [t rdna4BufLinear]) ? YES : NO;
 }
 
+static inline BOOL gm_tex_incompatible_with_async_compute(RDNA4Texture *t) {
+    if (!t) return NO;
+    RDNA4Texture *root = t;
+    while (root && root->_parentTex) root = root->_parentTex;
+    if (!root) return NO;
+    if (root->_ios != NULL || root->_vsOwned || root->_iosLinear || root->_memoryless)
+        return YES;
+    const int inAtt = garnet_radv_v021_tex_has_gfx_attachment_hazard(
+        RDNA4R.unifiedLayouts ? 1 : 0, (uint32_t)root->_layout,
+        [root rdna4LastWriterWasGfxAttachment] ? 1 : 0);
+    return !garnet_async_compute_texture_ok(
+        [root rdna4IsIOS] ? 1 : 0,
+        [root rdna4IsDS] ? 1 : 0,
+        inAtt) ? YES : NO;
+}
+
+static inline BOOL gm_enc_fallback_to_gfx_if_compute(RDNA4CommandBuffer *cb, VkCommandBuffer *vkCmdOut) {
+    if (!cb || !vkCmdOut) return NO;
+    if (![cb rdna4CurrentSegmentIsCompute]) return (*vkCmdOut != VK_NULL_HANDLE);
+    [cb rdna4EnsureGfxSegment];
+    if (![cb rdna4EnsureRecording]) return NO;
+    *vkCmdOut = [cb vk];
+    return (*vkCmdOut != VK_NULL_HANDLE);
+}
+
 static inline BOOL gm_counter_index_ok(RDNA4CounterSampleBuffer *csb, NSUInteger idx) {
     return (idx == MTLCounterDontSample || idx < (NSUInteger)csb->_state.sample_count) ? YES : NO;
 }
@@ -314,6 +339,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         return NO;
 
     if (!((st->bufMask >> 26u) & 1u) || !st->buf[26].b) return NO;
+    if (st->buf[26].b->_hasManaged && st->buf[26].b->_managed.vram_dirty_for_host) return NO;
     const uint8_t *p26 = (const uint8_t *)[st->buf[26].b contents];
     if (!p26 || st->buf[26].off > st->buf[26].len || st->buf[26].len - st->buf[26].off < 176ull) return NO;
 
@@ -321,6 +347,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     size_t len23 = 0u;
     if (kinfo->has_buf23) {
         if (!((st->bufMask >> 23u) & 1u) || !st->buf[23].b) return NO;
+        if (st->buf[23].b->_hasManaged && st->buf[23].b->_managed.vram_dirty_for_host) return NO;
         p23 = (const uint8_t *)[st->buf[23].b contents];
         if (!p23 || st->buf[23].off > st->buf[23].len || st->buf[23].len - st->buf[23].off < kinfo->buf23_min_bytes)
             return NO;
@@ -738,6 +765,19 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     [self setBytes:bytes length:len atIndex:idx];
 }
 
+- (BOOL)rdna4EnsureGfxForCompute {
+    if (!_cb || ![_cb rdna4CurrentSegmentIsCompute]) return (_vkCmd != VK_NULL_HANDLE);
+    if (_pm4Active) {
+        (void)[self rdna4FlushNativePM4Compute];
+        _pm4Fallback = YES;
+    }
+    [_cb rdna4EnsureGfxSegment];
+    if (![_cb rdna4EnsureRecording]) return NO;
+    _vkCmd = [_cb vk];
+    [self rdna4ResetComputeCache];
+    return (_vkCmd != VK_NULL_HANDLE);
+}
+
 - (void)setTexture:(id<MTLTexture>)tex atIndex:(NSUInteger)idx {
     if (idx >= GM_STAGE_MAX_TEXS) return;
     RDNA4Texture *t = [tex isKindOfClass:RDNA4Texture.class] ? (RDNA4Texture *)tex : nil;
@@ -749,16 +789,26 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         if (root && root->_parentBuf && ![root rdna4IsTexel]) {
             [_cb rdna4TouchManaged:root->_parentBuf];
         }
-        rdna4_tex_sync_host_upload_for_queue(_vkCmd, t, [_cb rdna4CurrentSegmentIsCompute]);
+        if (gm_tex_incompatible_with_async_compute(t)) {
+            if (![self rdna4EnsureGfxForCompute]) return;
+        }
+        const BOOL isCompQ = [_cb rdna4CurrentSegmentIsCompute];
+        rdna4_tex_sync_host_upload_for_queue(_vkCmd, t, isCompQ);
         if (t->_usage & MTLTextureUsageShaderWrite) {
             [_cb rdna4IOWritten:t];
-            if (root && root->_parentBuf && ![root rdna4IsTexel] && !gm_tex_is_buf_linear(root) && !root->_hostReadOnly) {
-                if (!_bufTexDirty) _bufTexDirty = [NSMutableArray array];
-                if (![_bufTexDirty containsObject:root]) [_bufTexDirty addObject:root];
+            if (root && root->_parentBuf && ![root rdna4IsTexel] && !root->_hostReadOnly) {
+                if (gm_tex_is_buf_linear(root)) {
+                    [root->_parentBuf rdna4NotePreEncodeWrite:YES optimalTex:NO];
+                } else {
+                    if (!_bufTexDirty) _bufTexDirty = [NSMutableArray array];
+                    if (![_bufTexDirty containsObject:root]) [_bufTexDirty addObject:root];
+                }
             }
-            rdna4_tex_to_compute(_vkCmd, t, VK_IMAGE_LAYOUT_GENERAL);
+            if (isCompQ) rdna4_tex_to_compute(_vkCmd, t, VK_IMAGE_LAYOUT_GENERAL);
+            else rdna4_tex_to(_vkCmd, t, VK_IMAGE_LAYOUT_GENERAL);
         } else {
-            rdna4_tex_to_compute(_vkCmd, t, rdna4_use_layout(t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+            if (isCompQ) rdna4_tex_to_compute(_vkCmd, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            else rdna4_tex_to(_vkCmd, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         }
     }
     uint64_t rid = t ? rdna4_v4_texture_resource_id(t) : 0ull;
@@ -832,6 +882,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
 - (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)vft atBufferIndex:(NSUInteger)idx {
     if (idx >= 31u) return;
     if (vft) {
+        (void)[self rdna4EnsureGfxForCompute];
         [_cb rdna4Retain:vft];
         [_cb rdna4MarkIndirectArgbufOrRT];
         if ([vft respondsToSelector:@selector(rdna4BackingBuffer)]) {
@@ -851,6 +902,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
 
 - (void)setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)ift atBufferIndex:(NSUInteger)idx {
     if ([_cb rdna4Error]) return;
+    if (ift) (void)[self rdna4EnsureGfxForCompute];
     RDNA4Buffer *backing = nil;
     if (!rdna4_rt_encoder_bind_ift(_cb, _dev, "compute", &_rt, ift, idx, &backing)) return;
     [self setBuffer:backing offset:0 atIndex:idx];
@@ -871,6 +923,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
 
 - (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __unsafe_unretained *)ifts withBufferRange:(NSRange)range {
     if ([_cb rdna4Error]) return;
+    if (ifts && range.length > 0u) (void)[self rdna4EnsureGfxForCompute];
     (void)rdna4_rt_encoder_bind_ifts(_cb, _dev, "compute", &_rt, ifts, range,
                                      ^(RDNA4Buffer *buf, NSUInteger idx) {
                                          [self setBuffer:buf offset:0 atIndex:idx];
@@ -893,6 +946,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
 
 - (void)setAccelerationStructure:(id<MTLAccelerationStructure>)as atBufferIndex:(NSUInteger)idx {
     if ([_cb rdna4Error]) return;
+    if (as) (void)[self rdna4EnsureGfxForCompute];
     if (!rdna4_rt_encoder_bind_accel(_cb, _dev, "compute", &_rt, as, idx)) return;
     if (idx < RDNA4RTR_MAX_BUFFER_SLOTS) {
         _accel[idx] = _rt.as[idx];
@@ -1037,11 +1091,25 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     /* P0 MLX residency fast path: O(1) ZERO-alloc skip when residency sets hold only buffers. */
     if ([_cb rdna4ResidencyNeedsPerDispatchScan]) {
         NSSet *declared = [_cb rdna4ResidencyDeclaredResources];
-        for (id res in declared) {
-            if ([res isKindOfClass:RDNA4Texture.class]) {
-                rdna4_tex_to_compute(_vkCmd, (RDNA4Texture *)res, VK_IMAGE_LAYOUT_GENERAL);
+        if ([_cb rdna4CurrentSegmentIsCompute]) {
+            for (id res in declared) {
+                if ([res isKindOfClass:RDNA4Texture.class] &&
+                    gm_tex_incompatible_with_async_compute((RDNA4Texture *)res)) {
+                    if (![self rdna4EnsureGfxForCompute]) return;
+                    break;
+                }
             }
         }
+        const BOOL isCompQ = [_cb rdna4CurrentSegmentIsCompute];
+        for (id res in declared) {
+            if ([res isKindOfClass:RDNA4Texture.class]) {
+                if (isCompQ) rdna4_tex_to_compute(_vkCmd, (RDNA4Texture *)res, VK_IMAGE_LAYOUT_GENERAL);
+                else rdna4_tex_to(_vkCmd, (RDNA4Texture *)res, VK_IMAGE_LAYOUT_GENERAL);
+            }
+        }
+    }
+    if ((realPso->_tracePipeline || _rt.asMask || _rt.iftMask) && [_cb rdna4CurrentSegmentIsCompute]) {
+        if (![self rdna4EnsureGfxForCompute]) return;
     }
 
     /* Enforce fail-closed read-only NoCopy buffer write checks against ABI v4 Set-0 plan. */
@@ -1286,8 +1354,10 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         }
     }
 
-    /* Flush narrow pending barrier from prior compute/blit encoder on this CB. */
+    /* Flush pending barriers from prior render/compute/blit encoders on this CB BEFORE
+     * WMMA fast-path or standard compute dispatches. */
     {
+        [_cb rdna4FlushPendingBarrierForCompute:_vkCmd forceCompute:NO];
         VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         VkAccessFlags dstAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT;
         if (indirect) {
@@ -1333,7 +1403,9 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
                     wreq.ids[i] = _slots.bufs[i].buf_id;
                 }
             }
-            if ((_st.bufMask >> 4u) & 1u && _st.buf[4].b && [_st.buf[4].b contents]) {
+            if ((_st.bufMask >> 4u) & 1u && _st.buf[4].b &&
+                !(_st.buf[4].b->_hasManaged && _st.buf[4].b->_managed.vram_dirty_for_host) &&
+                [_st.buf[4].b contents]) {
                 wreq.params_ptr = (const uint8_t *)[_st.buf[4].b contents] + _st.buf[4].off;
                 wreq.params_len = (size_t)(_st.buf[4].len > _st.buf[4].off ? (_st.buf[4].len - _st.buf[4].off) : 0ull);
             }
@@ -1415,6 +1487,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     /* 3. RT triangle trace pipeline fast path (when eligible). */
     uint32_t traceExtent[3] = { 0u, 0u, 0u };
     if ([realPso rdna4TraceExtent:g local:nom exact:exact extent:traceExtent]) {
+        if ([_cb rdna4CurrentSegmentIsCompute] && ![self rdna4EnsureGfxForCompute]) return;
         const uint32_t z3[3] = { 0u, 0u, 0u };
         const uint32_t one3[3] = { 1u, 1u, 1u };
         rdna4x_v4_pack_dispatch_region(cin.dispatch_region, z3, one3, traceExtent, 0u);
@@ -1572,12 +1645,14 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         return;
     }
     [_cb rdna4MarkIndirectArgbufOrRT];
+    if (![self rdna4EnsureGfxForCompute]) return;
     if (_pm4Active) {
         (void)[self rdna4FlushNativePM4Compute];
         _pm4Fallback = YES;
         if ([_cb rdna4EnsureRecording]) _vkCmd = [_cb vk];
     }
     if ([_cb rdna4Error]) return;
+    [_cb rdna4FlushPendingBarrierForCompute:_vkCmd forceCompute:NO];
     gm_cb_flush_pending_barrier(_cb, _vkCmd,
                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
                                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
@@ -1659,12 +1734,14 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         return;
     }
     [_cb rdna4MarkIndirectArgbufOrRT];
+    if (![self rdna4EnsureGfxForCompute]) return;
     if (_pm4Active) {
         (void)[self rdna4FlushNativePM4Compute];
         _pm4Fallback = YES;
         if ([_cb rdna4EnsureRecording]) _vkCmd = [_cb vk];
     }
     if ([_cb rdna4Error]) return;
+    [_cb rdna4FlushPendingBarrierForCompute:_vkCmd forceCompute:NO];
     gm_cb_flush_pending_barrier(_cb, _vkCmd,
                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
                                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
@@ -1835,8 +1912,14 @@ static VkImageAspectFlags gm_blit_aspect(const RDNA4Fmt *f, MTLBlitOption option
 }
 
 static BOOL gm_sdma_blit_env_disabled(void) {
-    const char *v = garnet_getenv("GARNET_SDMA_BLIT", NULL);
-    return (v && (strcmp(v, "0") == 0 || strcmp(v, "off") == 0 || strcmp(v, "false") == 0)) ? YES : NO;
+    static BOOL s_disabled = YES;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *v = garnet_getenv("GARNET_SDMA_BLIT", NULL);
+        const BOOL explicitlyOn = (v && (strcmp(v, "1") == 0 || strcmp(v, "on") == 0 || strcmp(v, "true") == 0));
+        s_disabled = (explicitlyOn && RDNA4R.asyncTransferOn) ? NO : YES;
+    });
+    return s_disabled;
 }
 
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)soff
@@ -1922,13 +2005,21 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     [_cb rdna4Retain:sb];
     [_cb rdna4Retain:dt];
     [_cb rdna4TouchManaged:sb];
+    if (gm_tex_incompatible_with_async_compute(dt)) {
+        if (!gm_enc_fallback_to_gfx_if_compute(_cb, &_vkCmd)) return;
+    }
     [_cb rdna4IOWritten:dt];
     {
         RDNA4Texture *droot = dt;
         while (droot && droot->_parentTex) droot = droot->_parentTex;
-        if (droot && droot->_parentBuf && ![droot rdna4IsTexel] && !gm_tex_is_buf_linear(droot) && !droot->_hostReadOnly) {
-            if (!_bufTexDirty) _bufTexDirty = [NSMutableArray array];
-            if (![_bufTexDirty containsObject:droot]) [_bufTexDirty addObject:droot];
+        if (droot && droot->_parentBuf && ![droot rdna4IsTexel] && !droot->_hostReadOnly) {
+            if (gm_tex_is_buf_linear(droot)) {
+                [droot->_parentBuf rdna4NotePreEncodeWrite:YES optimalTex:NO];
+                [_cb rdna4TouchManaged:droot->_parentBuf];
+            } else {
+                if (!_bufTexDirty) _bufTexDirty = [NSMutableArray array];
+                if (![_bufTexDirty containsObject:droot]) [_bufTexDirty addObject:droot];
+            }
         }
     }
     const RDNA4Fmt *f = rdna4_fmt(dt->_pf);
@@ -1936,8 +2027,8 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     uint32_t bd = (f && f->blockDim) ? f->blockDim : 1u;
     [_cb rdna4TouchLinearTexture:dt];
     VkImageLayout dstLay = rdna4_use_layout(dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    if ([_cb rdna4CurrentSegmentIsCompute]) rdna4_tex_to_compute(_vkCmd, dt, dstLay);
-    else rdna4_tex_to(_vkCmd, dt, dstLay);
+    if ([_cb rdna4CurrentSegmentIsCompute]) rdna4_tex_to_compute(_vkCmd, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    else rdna4_tex_to(_vkCmd, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy bic = {
         .bufferOffset = (VkDeviceSize)soff,
         .bufferRowLength = bpr ? (uint32_t)((bpr / bpp) * bd) : 0u,
@@ -1996,11 +2087,14 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         }
     }
     [_cb rdna4TouchLinearTexture:st];
+    if (gm_tex_incompatible_with_async_compute(st)) {
+        if (!gm_enc_fallback_to_gfx_if_compute(_cb, &_vkCmd)) return;
+    }
     const BOOL isCompQ = [_cb rdna4CurrentSegmentIsCompute];
     rdna4_tex_sync_host_upload_for_queue(_vkCmd, st, isCompQ);
     VkImageLayout srcLay = rdna4_use_layout(st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    if (isCompQ) rdna4_tex_to_compute(_vkCmd, st, srcLay);
-    else rdna4_tex_to(_vkCmd, st, srcLay);
+    if (isCompQ) rdna4_tex_to_compute(_vkCmd, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    else rdna4_tex_to(_vkCmd, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy bic = {
         .bufferOffset = (VkDeviceSize)doff,
         .bufferRowLength = bpr ? (uint32_t)((bpr / bpp) * bd) : 0u,
@@ -2044,6 +2138,9 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     }
     [_cb rdna4Retain:st];
     [_cb rdna4Retain:dt];
+    if (gm_tex_incompatible_with_async_compute(st) || gm_tex_incompatible_with_async_compute(dt)) {
+        if (!gm_enc_fallback_to_gfx_if_compute(_cb, &_vkCmd)) return;
+    }
     [_cb rdna4IOWritten:dt];
     {
         RDNA4Texture *sroot = st;
@@ -2053,9 +2150,14 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         }
         RDNA4Texture *droot = dt;
         while (droot && droot->_parentTex) droot = droot->_parentTex;
-        if (droot && droot->_parentBuf && ![droot rdna4IsTexel] && !gm_tex_is_buf_linear(droot) && !droot->_hostReadOnly) {
-            if (!_bufTexDirty) _bufTexDirty = [NSMutableArray array];
-            if (![_bufTexDirty containsObject:droot]) [_bufTexDirty addObject:droot];
+        if (droot && droot->_parentBuf && ![droot rdna4IsTexel] && !droot->_hostReadOnly) {
+            if (gm_tex_is_buf_linear(droot)) {
+                [droot->_parentBuf rdna4NotePreEncodeWrite:YES optimalTex:NO];
+                [_cb rdna4TouchManaged:droot->_parentBuf];
+            } else {
+                if (!_bufTexDirty) _bufTexDirty = [NSMutableArray array];
+                if (![_bufTexDirty containsObject:droot]) [_bufTexDirty addObject:droot];
+            }
         }
     }
     const RDNA4Fmt *sf = rdna4_fmt(st->_pf);
@@ -2065,16 +2167,16 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     const BOOL isCompQ = [_cb rdna4CurrentSegmentIsCompute];
     rdna4_tex_sync_host_upload_for_queue(_vkCmd, st, isCompQ);
     BOOL sameImg = (st->_img == dt->_img);
-    VkImageLayout srcLay = sameImg
-        ? VK_IMAGE_LAYOUT_GENERAL : rdna4_use_layout(st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    VkImageLayout dstLay = sameImg
-        ? VK_IMAGE_LAYOUT_GENERAL : rdna4_use_layout(dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageLayout srcSem = sameImg ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    VkImageLayout dstSem = sameImg ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    VkImageLayout srcLay = rdna4_use_layout(st, srcSem);
+    VkImageLayout dstLay = rdna4_use_layout(dt, dstSem);
     if (isCompQ) {
-        rdna4_tex_to_compute(_vkCmd, st, srcLay);
-        if (!sameImg) rdna4_tex_to_compute(_vkCmd, dt, dstLay);
+        rdna4_tex_to_compute(_vkCmd, st, srcSem);
+        if (!sameImg) rdna4_tex_to_compute(_vkCmd, dt, dstSem);
     } else {
-        rdna4_tex_to(_vkCmd, st, srcLay);
-        if (!sameImg) rdna4_tex_to(_vkCmd, dt, dstLay);
+        rdna4_tex_to(_vkCmd, st, srcSem);
+        if (!sameImg) rdna4_tex_to(_vkCmd, dt, dstSem);
     }
     VkImageCopy ic = {
         .srcSubresource = { gm_blit_aspect(sf, options), (uint32_t)(sLevel + st->_parentLevel), (uint32_t)(sSlice + st->_parentSlice), 1u },
@@ -2154,7 +2256,7 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     VkImageLayout dstLay = rdna4_use_layout(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkImageLayout srcLay = rdna4_use_layout(t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkImageLayout endLay = rdna4_use_layout(t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    rdna4_tex_to(_vkCmd, t, dstLay);
+    rdna4_tex_to(_vkCmd, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
     const uint32_t baseLevel = (uint32_t)t->_parentLevel;
     const uint32_t baseSlice = (uint32_t)t->_parentSlice;
@@ -2211,9 +2313,9 @@ static BOOL gm_sdma_blit_env_disabled(void) {
                                            0u, 0u, NULL, 0u, NULL, 1u, &prevToEnd);
     if (root && (baseLevel > 0u || baseSlice > 0u || mipCount < root->_mips || layerCount < root->_arr)) {
         root->_layout = dstLay;
-        root->_layoutTracker.current_layout = dstLay;
+        gm_dr_tracker_note_use(&root->_layoutTracker, dstLay, GM_LAYOUT_USE_TRANSFER_DST);
         rdna4_tex_mark_written(t);
-        rdna4_tex_to(_vkCmd, root, endLay);
+        rdna4_tex_to(_vkCmd, root, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     } else {
         VkImageMemoryBarrier lastToEnd = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -2231,7 +2333,8 @@ static BOOL gm_sdma_blit_env_disabled(void) {
                                                0u, 0u, NULL, 0u, NULL, 1u, &lastToEnd);
         if (root) {
             root->_layout = endLay;
-            root->_layoutTracker.current_layout = endLay;
+            gm_dr_tracker_note_use(&root->_layoutTracker, endLay, GM_LAYOUT_USE_TRANSFER_DST);
+            root->_lastWriterWasGfxAttachment = NO;
         }
         t->_layout = endLay;
     }
@@ -2247,6 +2350,9 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     } else if ([res isKindOfClass:RDNA4Texture.class]) {
         RDNA4Texture *root = (RDNA4Texture *)res;
         while (root && root->_parentTex) root = root->_parentTex;
+        if (gm_tex_incompatible_with_async_compute(root)) {
+            if (!gm_enc_fallback_to_gfx_if_compute(_cb, &_vkCmd)) return;
+        }
         if (root && root->_parentBuf && [root->_parentBuf isKindOfClass:RDNA4Buffer.class]) {
             if (![root rdna4IsTexel] && !gm_tex_is_buf_linear(root) && root->_gpuDirty &&
                 !root->_hostReadOnly && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok) {
@@ -2266,13 +2372,16 @@ static BOOL gm_sdma_blit_env_disabled(void) {
                     const BOOL isCompQ = [_cb rdna4CurrentSegmentIsCompute];
                     VkMemoryBarrier preMb = {
                         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                        .srcAccessMask = isCompQ
+                            ? (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT)
+                            : (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT),
                         .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
                     };
                     const VkPipelineStageFlags preSrc = isCompQ
                         ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
                         : (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-                           VK_PIPELINE_STAGE_TRANSFER_BIT);
+                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
                     RDNA4R.coreDev.vk.cmd_pipeline_barrier(
                         _vkCmd, preSrc, VK_PIPELINE_STAGE_TRANSFER_BIT,
                         0u, 1u, &preMb, 0u, NULL, 0u, NULL);

@@ -137,6 +137,11 @@ typedef struct {
 
     _Atomic uint64_t     submitted_serial;
     _Atomic uint64_t     completed_serial;
+    uint64_t             active_inline[64];
+    uint64_t            *active_heap;
+    size_t               nactive;
+    size_t               active_cap;
+    uint64_t             max_completed_serial;
 
     uint64_t             recycle_cap_bytes;
     uint64_t             recycle_bytes;

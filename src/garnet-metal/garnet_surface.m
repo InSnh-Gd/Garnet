@@ -510,13 +510,15 @@ GARNET_INTERNAL void rdna4_vs_wait_flush_done(uint64_t vsId) {
                                  gm_surface_flush_cb, NULL);
 }
 
-GARNET_INTERNAL BOOL rdna4_linimg_acquire_hostptr(uint32_t sid, uint32_t plane,
-                                                  void *hostBase, size_t hostAllocBytes,
-                                                  uint32_t w, uint32_t h,
-                                                  uint32_t mtlFmt, uint32_t bpr,
-                                                  VkImage *imgOut, VkDeviceMemory *memOut) {
+GARNET_INTERNAL BOOL rdna4_linimg_acquire_hostptr_ex(uint32_t sid, uint32_t plane,
+                                                     void *hostBase, size_t hostAllocBytes,
+                                                     uint32_t w, uint32_t h,
+                                                     uint32_t mtlFmt, uint32_t bpr,
+                                                     VkImage *imgOut, VkDeviceMemory *memOut,
+                                                     BOOL *initedOut) {
     if (imgOut) *imgOut = VK_NULL_HANDLE;
     if (memOut) *memOut = VK_NULL_HANDLE;
+    if (initedOut) *initedOut = NO;
     if (!RDNA4R.ok || !sid || !hostBase || (((uintptr_t)hostBase & 4095u) != 0u)) return NO;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     if (!RDNA4R.coreDev.feats.external_memory_host || !vk->create_image ||
@@ -532,6 +534,7 @@ GARNET_INTERNAL BOOL rdna4_linimg_acquire_hostptr(uint32_t sid, uint32_t plane,
         .mtl_fmt = mtlFmt,
         .bytes_per_row = bpr,
         .plane = plane,
+        .host_base = (uintptr_t)hostBase,
     };
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkImage img = VK_NULL_HANDLE;
@@ -540,6 +543,7 @@ GARNET_INTERNAL BOOL rdna4_linimg_acquire_hostptr(uint32_t sid, uint32_t plane,
         if (img != VK_NULL_HANDLE && mem != VK_NULL_HANDLE) {
             if (imgOut) *imgOut = img;
             if (memOut) *memOut = mem;
+            if (initedOut) *initedOut = inited ? YES : NO;
             return YES;
         }
     }
@@ -640,6 +644,21 @@ GARNET_INTERNAL BOOL rdna4_linimg_acquire_hostptr(uint32_t sid, uint32_t plane,
     if (imgOut) *imgOut = img;
     if (memOut) *memOut = mem;
     return YES;
+}
+
+GARNET_INTERNAL BOOL rdna4_linimg_acquire_hostptr(uint32_t sid, uint32_t plane,
+                                                  void *hostBase, size_t hostAllocBytes,
+                                                  uint32_t w, uint32_t h,
+                                                  uint32_t mtlFmt, uint32_t bpr,
+                                                  VkImage *imgOut, VkDeviceMemory *memOut) {
+    return rdna4_linimg_acquire_hostptr_ex(sid, plane, hostBase, hostAllocBytes,
+                                           w, h, mtlFmt, bpr, imgOut, memOut, NULL);
+}
+
+GARNET_INTERNAL void rdna4_linimg_mark_inited(VkDeviceMemory mem) {
+    if (mem == VK_NULL_HANDLE) return;
+    pthread_once(&g_surfOnce, gm_surface_init_once);
+    gm_impcache_mark_inited(&g_impCache, mem);
 }
 
 GARNET_INTERNAL BOOL rdna4_linimg_acquire(uint32_t sid, uint32_t w, uint32_t h,
@@ -1844,6 +1863,77 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid) {
     gm_scanout_off_locked("scanout_present hard error");
     pthread_mutex_unlock(&g_scanMu);
     return false;
+}
+
+typedef struct {
+    bool     occupied;
+    uint32_t sid;
+    size_t   w, h, bpr, alloc;
+} gm_disp_pos_cache_t;
+
+static gm_disp_pos_cache_t g_dispPosCache[64];
+static uint32_t            g_dispPosNext = 0u;
+static pthread_mutex_t     g_dispPosMu = PTHREAD_MUTEX_INITIALIZER;
+
+/* Backtrace signal matching 5435c07: only CoreDisplay DisplaySurface::GetMTLTexture
+ * render targets own the live scanout swapchain IOSurfaces. */
+static BOOL rdna4s_bt_signal(void) {
+    NSArray<NSNumber *> *a = [NSThread callStackReturnAddresses];
+    for (NSUInteger i = 0u; i < a.count; ++i) {
+        Dl_info di;
+        void *p = (void *)(uintptr_t)a[i].unsignedLongLongValue;
+        if (!dladdr(p, &di) || !di.dli_sname) continue;
+        if (strstr(di.dli_sname, "DisplaySurface") && strstr(di.dli_sname, "GetMTLTexture")) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+GARNET_INTERNAL BOOL rdna4_classify_disp_surface(IOSurfaceRef surf, NSUInteger usage,
+                                                 NSUInteger texW, NSUInteger texH,
+                                                 NSUInteger plane) {
+    if (!surf || plane > 0u || !(usage & MTLTextureUsageRenderTarget)) return NO;
+    const char *testEnv = garnet_getenv("GARNET_TEST_DISPFLIP", "RDNA4M_TEST_DISPFLIP");
+    const BOOL testMode = (rdna4_allow() && testEnv && strcmp(testEnv, "1") == 0) ? YES : NO;
+    if (!rdna4_is_ws() && !testMode) return NO;
+
+    const size_t sw = IOSurfaceGetWidth(surf);
+    const size_t sh = IOSurfaceGetHeight(surf);
+    if (texW != sw || texH != sh || sw < 1024u || sh < 600u) return NO;
+
+    const uint32_t sid = (uint32_t)IOSurfaceGetID(surf);
+    const size_t bpr = IOSurfaceGetBytesPerRow(surf);
+    const size_t alloc = IOSurfaceGetAllocSize(surf);
+    if (bpr == 0u || alloc < bpr * sh) return NO;
+
+    pthread_mutex_lock(&g_dispPosMu);
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        const gm_disp_pos_cache_t *e = &g_dispPosCache[i];
+        if (e->occupied && e->sid == sid && e->w == sw && e->h == sh &&
+            e->bpr == bpr && e->alloc == alloc) {
+            pthread_mutex_unlock(&g_dispPosMu);
+            return YES;
+        }
+    }
+    pthread_mutex_unlock(&g_dispPosMu);
+
+    if (!testMode && !rdna4s_bt_signal()) return NO;
+
+    /* Cache only positive verdicts so a surface wrapped earlier by a non-display caller
+     * still matches when DisplaySurface::GetMTLTexture wraps it later. */
+    pthread_mutex_lock(&g_dispPosMu);
+    g_dispPosCache[g_dispPosNext] = (gm_disp_pos_cache_t){
+        .occupied = true,
+        .sid = sid,
+        .w = sw,
+        .h = sh,
+        .bpr = bpr,
+        .alloc = alloc,
+    };
+    g_dispPosNext = (g_dispPosNext + 1u) % 64u;
+    pthread_mutex_unlock(&g_dispPosMu);
+    return YES;
 }
 
 GARNET_INTERNAL void rdna4_present_iosurface(IOSurfaceRef surf, uint64_t presentSerial) {

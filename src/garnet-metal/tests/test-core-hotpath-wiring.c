@@ -19,6 +19,7 @@
 
 typedef struct {
     uint32_t submit_count;
+    uint32_t wait_count;
     uint32_t last_hw_ip;
     uint32_t last_len_dw;
     uint64_t next_seq;
@@ -38,7 +39,9 @@ static int mock_submit_ib(void *ctx, uint32_t hw_ip_type, uint32_t ctx_id,
 }
 
 static int mock_wait_seq(void *ctx, uint32_t hw_ip_type, uint64_t seq, uint64_t timeout_ns) {
-    (void)ctx; (void)hw_ip_type; (void)seq; (void)timeout_ns;
+    (void)hw_ip_type; (void)seq; (void)timeout_ns;
+    mock_pm4_transport_t *tr = (mock_pm4_transport_t *)ctx;
+    if (tr) tr->wait_count++;
     return 0;
 }
 
@@ -1075,10 +1078,26 @@ static void test_aco_export_and_gpu_timeline_seg_chain_and_deferred_ring(void) {
     cnt.gfx_completed = 14ull;
     assert(gm_pm4_ib_ring_reclaim_query(&ring, mock_query_tl_counter, &cnt) == 1u);
     assert(ring.in_use == 0u);
+    /* Regression: UINT32_MAX aligned wrap-to-zero must be rejected cleanly. */
+    assert(!gm_pm4_ib_ring_alloc(&ring, UINT32_MAX, &off2, &tok2));
     assert(gm_pm4_ib_ring_alloc(&ring, 512u, &off2, &tok2));
     gm_pm4_ib_ring_abort(&ring, tok2);
     assert(ring.in_use == 0u);
     gm_pm4_ib_ring_destroy(&ring);
+
+    /* Regression: CPU-wait fallback must wait on prior PM4 IP when switching HW IP (COMPUTE -> GFX). */
+    mock_pm4_transport_t xtr = { 0 };
+    gm_hotpath_submit_ops_t xops = { .ctx = &xtr, .submit_ib_fn = mock_submit_ib, .wait_seq_fn = mock_wait_seq };
+    gm_hotpath_router_t xrouter;
+    gm_hotpath_router_init(&xrouter, &dev, NULL, NULL, NULL, 0u, &xops);
+    gm_cb_seg_queue_t xq;
+    gm_cb_seg_queue_init(&xq);
+    assert(gm_cb_seg_push_pm4(&xq, dummy_ib, 2u, RDNA4N_HW_IP_COMPUTE, 1u, false));
+    assert(gm_cb_seg_push_pm4(&xq, dummy_ib, 2u, RDNA4N_HW_IP_GFX, 1u, true));
+    assert(gm_cb_seg_queue_execute(&xq, &xrouter, NULL, UINT64_C(1000000000)) == GM_PM4_OK);
+    assert(xtr.submit_count == 2u && xtr.wait_count == 1u);
+    gm_cb_seg_queue_destroy(&xq);
+    gm_hotpath_router_destroy(&xrouter);
 
     gm_hotpath_router_destroy(&router);
     gm_vk_device_close(&dev);

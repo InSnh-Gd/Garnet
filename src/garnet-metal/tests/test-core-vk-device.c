@@ -354,6 +354,16 @@ static void test_restored_extensions_and_spec_dependencies(void) {
     mv.omit_coop_matrix_maint1 = false;
     mv.omit_bf16_dot_product = false;
 
+    /* WindowServer and GARNET_NO_ASYNC_COMPUTE=1 must disable async_compute_on and pin compute_qfi == gfx_qfi. */
+    assert(gm_vk_device_open(&dev, &vk, &plat, true) == VK_SUCCESS);
+    assert(!dev.async_compute_on && dev.compute_qfi == dev.gfx_qfi);
+    gm_vk_device_close(&dev);
+
+    mock_vk_set_env(&mv, "GARNET_NO_ASYNC_COMPUTE", "1");
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(!dev.async_compute_on && dev.compute_qfi == dev.gfx_qfi);
+    gm_vk_device_close(&dev);
+
     assert(mock_vk_assert_no_leaks(&mv));
     mock_vk_destroy(&mv);
 }

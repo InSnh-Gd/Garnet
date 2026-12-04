@@ -459,14 +459,14 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
     _bgPriority = 4u;  /* MTLGPUPriorityLow */
     _residencySets = [NSMutableArray array];
     _eventExecQueue = dispatch_queue_create("org.garnet.metal.event-exec", DISPATCH_QUEUE_SERIAL);
-    _gfxTlWaiters = [NSMutableArray array];
-    _compTlWaiters = [NSMutableArray array];
+    _tlWaiters = [NSMutableArray array];
     garnet_vkpool_init(&_cmdPool, GARNET_VKPOOL_CMD_CAP);
     garnet_vkpool_init(&_computeCmdPool, GARNET_VKPOOL_CMD_CAP);
     atomic_init(&_orderLastWasCompute, 0);
     atomic_init(&_gfxSticky, 0);
     pthread_mutex_init(&_resMu, NULL);
     pthread_mutex_init(&_poolMu, NULL);
+    pthread_mutex_init(&_commitMu, NULL);
     pthread_mutex_init(&_tlWaitMu, NULL);
     (void)[self rdna4EnsureQueueReady];
     if (desc && [desc respondsToSelector:@selector(label)]) {
@@ -545,6 +545,7 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
         gm_cmd_sched_destroy(&_sched);
     }
     pthread_mutex_destroy(&_tlWaitMu);
+    pthread_mutex_destroy(&_commitMu);
     pthread_mutex_destroy(&_poolMu);
     pthread_mutex_destroy(&_resMu);
 }
@@ -706,7 +707,7 @@ static dispatch_queue_t gm_tl_waiter_dispatch_queue(void) {
     return g_tlWaitQ;
 }
 
-static dispatch_queue_t gm_tl_retire_dispatch_queue(void) {
+GARNET_INTERNAL dispatch_queue_t gm_cb_retire_dispatch_queue(void) {
     static dispatch_queue_t g_tlRetireQ = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -723,7 +724,7 @@ static dispatch_queue_t gm_tl_retire_dispatch_queue(void) {
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     if (batchDisabled || !RDNA4R.ok || sigVal == 0ull || sem == VK_NULL_HANDLE ||
         !vk->wait_semaphores || !vk->get_semaphore_counter_value) {
-        dispatch_queue_t retireQ = _completionQueue ?: gm_tl_retire_dispatch_queue();
+        dispatch_queue_t retireQ = _completionQueue ?: gm_cb_retire_dispatch_queue();
         dispatch_async(retireQ, ^{
             [cb rdna4RetireCompleted];
         });
@@ -737,22 +738,14 @@ static dispatch_queue_t gm_tl_retire_dispatch_queue(void) {
     entry->_isCompute = isCompute;
 
     BOOL startWaiter = NO;
-    dispatch_queue_t compQ = _completionQueue ?: gm_tl_retire_dispatch_queue();
+    dispatch_queue_t compQ = _completionQueue ?: gm_cb_retire_dispatch_queue();
     pthread_mutex_lock(&_tlWaitMu);
-    NSMutableArray<RDNA4TimelineWaitEntry *> *list = isCompute ? _compTlWaiters : _gfxTlWaiters;
-    NSUInteger pos = list.count;
-    while (pos > 0u && list[pos - 1u]->_val > sigVal) pos--;
-    [list insertObject:entry atIndex:pos];
-    if (isCompute) {
-        if (!_compTlWaiterActive) {
-            _compTlWaiterActive = YES;
-            startWaiter = YES;
-        }
-    } else {
-        if (!_gfxTlWaiterActive) {
-            _gfxTlWaiterActive = YES;
-            startWaiter = YES;
-        }
+    /* Append in strict Metal commit order across GFX + async compute so completion
+     * handlers and FIFO retirement never overtake an earlier CB on the other queue. */
+    [_tlWaiters addObject:entry];
+    if (!_tlWaiterActive) {
+        _tlWaiterActive = YES;
+        startWaiter = YES;
     }
     pthread_mutex_unlock(&_tlWaitMu);
     if (!startWaiter) return;
@@ -760,16 +753,17 @@ static dispatch_queue_t gm_tl_retire_dispatch_queue(void) {
     dispatch_async(gm_tl_waiter_dispatch_queue(), ^{
         for (;;) {
             @autoreleasepool {
+                VkSemaphore headSem = VK_NULL_HANDLE;
                 uint64_t headVal = 0ull;
                 pthread_mutex_lock(&self->_tlWaitMu);
-                NSMutableArray<RDNA4TimelineWaitEntry *> *qlist = isCompute ? self->_compTlWaiters : self->_gfxTlWaiters;
-                if (qlist.count == 0u) {
-                    if (isCompute) self->_compTlWaiterActive = NO;
-                    else self->_gfxTlWaiterActive = NO;
+                if (self->_tlWaiters.count == 0u) {
+                    self->_tlWaiterActive = NO;
                     pthread_mutex_unlock(&self->_tlWaitMu);
                     break;
                 }
-                headVal = qlist[0]->_val;
+                RDNA4TimelineWaitEntry *head = self->_tlWaiters[0];
+                headSem = head->_sem;
+                headVal = head->_val;
                 pthread_mutex_unlock(&self->_tlWaitMu);
 
                 VkResult r = VK_SUCCESS;
@@ -777,7 +771,7 @@ static dispatch_queue_t gm_tl_retire_dispatch_queue(void) {
                 if (gm_vk_is_quarantined(&RDNA4R.coreDev)) {
                     r = VK_ERROR_DEVICE_LOST;
                 } else {
-                    VkResult cr = vk->get_semaphore_counter_value(RDNA4R.dev, sem, &curVal);
+                    VkResult cr = vk->get_semaphore_counter_value(RDNA4R.dev, headSem, &curVal);
                     if (cr == VK_ERROR_DEVICE_LOST) {
                         rdna4_quarantine(self, cr);
                         r = cr;
@@ -785,7 +779,7 @@ static dispatch_queue_t gm_tl_retire_dispatch_queue(void) {
                         VkSemaphoreWaitInfo wi = {
                             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
                             .semaphoreCount = 1u,
-                            .pSemaphores = &sem,
+                            .pSemaphores = &headSem,
                             .pValues = &headVal,
                         };
                         r = vk->wait_semaphores(RDNA4R.dev, &wi, UINT64_C(10000000000));
@@ -793,7 +787,7 @@ static dispatch_queue_t gm_tl_retire_dispatch_queue(void) {
                             rdna4_quarantine(self, r);
                         } else if (r == VK_SUCCESS || r == VK_TIMEOUT) {
                             uint64_t afterVal = 0ull;
-                            if (vk->get_semaphore_counter_value(RDNA4R.dev, sem, &afterVal) == VK_SUCCESS &&
+                            if (vk->get_semaphore_counter_value(RDNA4R.dev, headSem, &afterVal) == VK_SUCCESS &&
                                 afterVal > curVal) {
                                 curVal = afterVal;
                             }
@@ -806,14 +800,23 @@ static dispatch_queue_t gm_tl_retire_dispatch_queue(void) {
                 const int waitInt = (r == VK_SUCCESS) ? 0 : (int)r;
                 const int isTimeout = (r == VK_TIMEOUT) ? 1 : 0;
                 pthread_mutex_lock(&self->_tlWaitMu);
-                for (NSUInteger i = 0u; i < qlist.count;) {
-                    RDNA4TimelineWaitEntry *e = qlist[i];
+                while (self->_tlWaiters.count > 0u) {
+                    RDNA4TimelineWaitEntry *e = self->_tlWaiters[0];
+                    if (e->_sem != headSem) {
+                        if (waitInt != 0 && !isTimeout) {
+                            /* Hard error / device lost: drain queued waiters so callers never hang. */
+                            [ready addObject:e];
+                            [self->_tlWaiters removeObjectAtIndex:0u];
+                            continue;
+                        }
+                        break;
+                    }
                     int act = garnet_qp_tl_entry_action(waitInt, isTimeout, headVal, curVal, e->_val);
                     if (act == 1 || act == 2) {
                         [ready addObject:e];
-                        [qlist removeObjectAtIndex:i];
+                        [self->_tlWaiters removeObjectAtIndex:0u];
                     } else {
-                        i++;
+                        break;
                     }
                 }
                 pthread_mutex_unlock(&self->_tlWaitMu);

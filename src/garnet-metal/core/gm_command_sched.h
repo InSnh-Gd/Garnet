@@ -67,6 +67,7 @@ typedef struct gm_cb_state {
     gm_cb_status_t     status;
     int                error_code;
     bool               uses_compute_queue;
+    bool               retired;
     bool               needs_global_managed_drain; /* Managed overflow / residency / heap / BDA -> global drain, PM4-eligible */
     bool               uses_indirect_argbuf_or_rt; /* ICB / argbuf / RT VFT / IFT -> global drain AND PM4-ineligible */
     bool               schedule_after_publish;     /* True for BOTH linear & copy-back IOSurface writes */
@@ -120,6 +121,7 @@ typedef struct {
 
     /* Strict FIFO completion queue. */
     gm_cb_state_t     *fifo[GM_QPIPE_MAX_DEPTH];
+    bool               fifo_retired[GM_QPIPE_MAX_DEPTH];
     uint32_t           fifo_head;
     uint32_t           fifo_count;
 

@@ -358,7 +358,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             rdna4_tex_sync_host_upload(_vkCmd, t);
         }
         VkImageLayout cLay = rdna4_use_layout(t, colorLayout);
-        rdna4_tex_to(_vkCmd, t, cLay);
+        rdna4_tex_to(_vkCmd, t, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 
         uint32_t ci = nAtts++;
         _attDescs[ci] = (VkAttachmentDescription){
@@ -413,7 +413,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             VkImageView resView = [rt rdna4AttachmentViewLevel:ca.resolveLevel slice:ca.resolveSlice layerCount:_rtLayers];
             if (rf && resView != VK_NULL_HANDLE) {
                 VkImageLayout rLay = rdna4_use_layout(rt, colorLayout);
-                rdna4_tex_to(_vkCmd, rt, rLay);
+                rdna4_tex_to(_vkCmd, rt, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
                 uint32_t ri = nAtts++;
                 _attDescs[ri] = (VkAttachmentDescription){
                     .format = rf->vk,
@@ -473,7 +473,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         VkImageView dsView = [dsTex rdna4AttachmentViewLevel:dsLevel slice:dsSlice layerCount:_rtLayers];
         if (dsf && dsView != VK_NULL_HANDLE) {
             VkImageLayout dsLay = rdna4_use_layout(dsTex, dsLayout);
-            rdna4_tex_to(_vkCmd, dsTex, dsLay);
+            rdna4_tex_to(_vkCmd, dsTex, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
             uint32_t di = nAtts++;
             _hasDepthAtt = (depthTex != nil);
             _hasStencilAtt = (stencilTex != nil);
@@ -504,7 +504,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                                                           layerCount:_rtLayers];
                 if (depthResView != VK_NULL_HANDLE) {
                     VkImageLayout drLay = rdna4_use_layout(depthResTex, dsLayout);
-                    rdna4_tex_to(_vkCmd, depthResTex, drLay);
+                    rdna4_tex_to(_vkCmd, depthResTex, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
                     legacyDsResTex = depthResTex;
                     legacyDsResView = depthResView;
                     legacyDsResLay = drLay;
@@ -522,7 +522,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                                                               layerCount:_rtLayers];
                 if (stencilResView != VK_NULL_HANDLE) {
                     VkImageLayout srLay = rdna4_use_layout(stencilResTex, dsLayout);
-                    rdna4_tex_to(_vkCmd, stencilResTex, srLay);
+                    rdna4_tex_to(_vkCmd, stencilResTex, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
                     if (!legacyDsResTex) {
                         legacyDsResTex = stencilResTex;
                         legacyDsResView = stencilResView;
@@ -1166,9 +1166,10 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     RDNA4Texture *trk = root ? root : t;
     const BOOL writable = ((t->_usage & MTLTextureUsageShaderWrite) != 0);
     if (writable) _hasStorageWrite = YES;
-    VkImageLayout want = writable
+    const VkImageLayout semWant = writable
         ? VK_IMAGE_LAYOUT_GENERAL
-        : rdna4_use_layout(t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const VkImageLayout want = rdna4_use_layout(t, semWant);
     const BOOL needUpload = rdna4_tex_needs_host_upload(t);
     const VkImageLayout curLay = trk->_layout;
     const BOOL unified = gm_dr_unified_layouts_enabled(&RDNA4R.coreDev) ? YES : NO;
@@ -1198,7 +1199,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         }
         if (_inPass) [self rdna4EndPass];
         if (needUpload) rdna4_tex_sync_host_upload(_vkCmd, t);
-        rdna4_tex_to(_vkCmd, t, want);
+        rdna4_tex_to(_vkCmd, t, semWant);
         [_passBoundTexs addObject:trk];
         if (writable) [_passWrittenTexs addObject:trk];
         return;
@@ -1210,7 +1211,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     }
     if (_inPass) [self rdna4EndPass];
     if (needUpload) rdna4_tex_sync_host_upload(_vkCmd, t);
-    rdna4_tex_to(_vkCmd, t, want);
+    rdna4_tex_to(_vkCmd, t, semWant);
     [_passBoundTexs addObject:trk];
     if (writable) [_passWrittenTexs addObject:trk];
 }
@@ -1493,9 +1494,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         [_cb rdna4Retain:rt];
         [_cb rdna4IOWritten:rt];
         [_passAtts addObject:rt];
-        const VkImageLayout lay = gm_dr_unified_layouts_enabled(&RDNA4R.coreDev)
-            ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        if (_vkCmd != VK_NULL_HANDLE) rdna4_tex_to(_vkCmd, rt, lay);
+        if (_vkCmd != VK_NULL_HANDLE) rdna4_tex_to(_vkCmd, rt, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     }
     if (_useDynamicRendering) {
         _drDesc.color[idx].resolve_view = rt ? rt->_view : VK_NULL_HANDLE;
@@ -1522,9 +1521,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         }
         [_cb rdna4Retain:rt];
         [_passAtts addObject:rt];
-        const VkImageLayout lay = gm_dr_unified_layouts_enabled(&RDNA4R.coreDev)
-            ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-        if (_vkCmd != VK_NULL_HANDLE) rdna4_tex_to(_vkCmd, rt, lay);
+        if (_vkCmd != VK_NULL_HANDLE) rdna4_tex_to(_vkCmd, rt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     }
     if (_useDynamicRendering) {
         _drDesc.depth.resolve_view = rt ? rt->_view : VK_NULL_HANDLE;
@@ -1551,9 +1548,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         }
         [_cb rdna4Retain:rt];
         [_passAtts addObject:rt];
-        const VkImageLayout lay = gm_dr_unified_layouts_enabled(&RDNA4R.coreDev)
-            ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-        if (_vkCmd != VK_NULL_HANDLE) rdna4_tex_to(_vkCmd, rt, lay);
+        if (_vkCmd != VK_NULL_HANDLE) rdna4_tex_to(_vkCmd, rt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     }
     if (_useDynamicRendering) {
         _drDesc.stencil.resolve_view = rt ? rt->_view : VK_NULL_HANDLE;
@@ -1583,7 +1578,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     RDNA4Buffer *b = [buf isKindOfClass:RDNA4Buffer.class] ? (RDNA4Buffer *)buf : nil;
     if (b && !b->_isRingChunk) {
         [_cb rdna4Retain:b];
-        [b rdna4NotePreEncodeWrite:NO optimalTex:NO];
+        [b rdna4NotePreEncodeWrite:(b->_hasManaged ? YES : NO) optimalTex:NO];
         [_cb rdna4TouchManaged:b];
     }
     if (idx < RDNA4RTR_MAX_BUFFER_SLOTS) {
@@ -1789,7 +1784,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     RDNA4Buffer *b = [buf isKindOfClass:RDNA4Buffer.class] ? (RDNA4Buffer *)buf : nil;
     if (b && !b->_isRingChunk) {
         [_cb rdna4Retain:b];
-        [b rdna4NotePreEncodeWrite:NO optimalTex:NO];
+        [b rdna4NotePreEncodeWrite:(b->_hasManaged ? YES : NO) optimalTex:NO];
         [_cb rdna4TouchManaged:b];
     }
     if (idx < RDNA4RTR_MAX_BUFFER_SLOTS) {
@@ -2828,8 +2823,9 @@ static VkPipelineStageFlags gm_mtl_render_stages_to_vk(MTLRenderStages stages, B
     if (!t) return;
     [_cb rdna4Retain:t];
     if (_vkCmd != VK_NULL_HANDLE && t->_img != VK_NULL_HANDLE) {
-        if (_inPass && t->_layout != l) [self rdna4EndPass];
-        rdna4_tex_to_compute(_vkCmd, t, l);
+        const VkImageLayout effLay = rdna4_use_layout(t, l);
+        if (_inPass && t->_layout != effLay) [self rdna4EndPass];
+        rdna4_tex_to(_vkCmd, t, l);
     }
 }
 
@@ -2850,6 +2846,15 @@ static VkPipelineStageFlags gm_mtl_render_stages_to_vk(MTLRenderStages stages, B
     _inPass = NO;
     for (RDNA4Texture *t in _passAtts) {
         rdna4_tex_mark_written(t);
+        RDNA4Texture *root = t;
+        while (root && root->_parentTex) root = root->_parentTex;
+        if (root) {
+            [root rdna4SetLastWriterWasGfxAttachment:YES];
+            if (root->_layoutTracker.image == root->_img) {
+                gm_dr_tracker_note_use(&root->_layoutTracker, root->_layout,
+                                       [root rdna4IsDS] ? GM_LAYOUT_USE_DEPTH_STENCIL : GM_LAYOUT_USE_COLOR_ATT);
+            }
+        }
     }
     for (RDNA4Texture *t in _passWrittenTexs) {
         rdna4_tex_mark_written(t);
@@ -2991,6 +2996,15 @@ static VkPipelineStageFlags gm_mtl_render_stages_to_vk(MTLRenderStages stages, B
     _inPass = NO;
     for (RDNA4Texture *t in _passAtts) {
         rdna4_tex_mark_written(t);
+        RDNA4Texture *root = t;
+        while (root && root->_parentTex) root = root->_parentTex;
+        if (root) {
+            [root rdna4SetLastWriterWasGfxAttachment:YES];
+            if (root->_layoutTracker.image == root->_img) {
+                gm_dr_tracker_note_use(&root->_layoutTracker, root->_layout,
+                                       [root rdna4IsDS] ? GM_LAYOUT_USE_DEPTH_STENCIL : GM_LAYOUT_USE_COLOR_ATT);
+            }
+        }
     }
     for (RDNA4Texture *t in _passWrittenTexs) {
         rdna4_tex_mark_written(t);
@@ -3000,6 +3014,7 @@ static VkPipelineStageFlags gm_mtl_render_stages_to_vk(MTLRenderStages stages, B
     if (_hasStorageWrite && _vkCmd != VK_NULL_HANDLE) {
         rdna4_full_barrier(_vkCmd);
     }
+    [_cb rdna4NotePendingBarrier:GARNET_SEG_DIRTY_GRAPHICS];
 
     /* Resolve occlusion query results to _visBuf outside render pass with Metal Boolean
      * 0/1 clamping and multi-interval accumulation semantics via gm_occ_resolve(). */

@@ -102,11 +102,10 @@ typedef struct {
     _Atomic int _orderLastWasCompute;
     _Atomic int _gfxSticky;
     pthread_mutex_t _poolMu;
+    pthread_mutex_t _commitMu;
     pthread_mutex_t _tlWaitMu;
-    NSMutableArray<RDNA4TimelineWaitEntry *> *_gfxTlWaiters;
-    NSMutableArray<RDNA4TimelineWaitEntry *> *_compTlWaiters;
-    BOOL _gfxTlWaiterActive;
-    BOOL _compTlWaiterActive;
+    NSMutableArray<RDNA4TimelineWaitEntry *> *_tlWaiters;
+    BOOL _tlWaiterActive;
     NSMutableArray<RDNA4ResidencySet *> *_residencySets;
     pthread_mutex_t _resMu;
     NSUInteger _gpuPriority;
@@ -134,6 +133,8 @@ typedef struct {
 - (void)rdna4EnqueueTimelineRetire:(RDNA4CommandBuffer *)cb signalVal:(uint64_t)sigVal isCompute:(BOOL)isCompute GM_OBJC_DIRECT;
 @end
 
+GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
+
 @interface RDNA4CommandBuffer : _MTLCommandBuffer {
 @public
     RDNA4CommandQueue *_q;
@@ -150,6 +151,7 @@ typedef struct {
     BOOL _ended;
     BOOL _committed;
     BOOL _completed;
+    dispatch_semaphore_t _schedDoneSem;
     uint64_t _pser;
     double _kernelStart;
     double _kernelEnd;

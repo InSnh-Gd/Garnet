@@ -370,25 +370,95 @@ void gm_memory_pool_destroy(gm_memory_pool_t *p) {
     free(p->slabs);
     p->slabs = NULL;
     p->nslabs = 0u;
+
+    free(p->active_heap);
+    p->active_heap = NULL;
+    p->nactive = 0u;
+    p->active_cap = 0u;
     gm_mutex_unlock(&p->pool_mu);
     gm_vk_destroy_list_run(p->vkd, &dlist);
     gm_retire_cb_list_run(&cbs);
     gm_mutex_destroy(&p->pool_mu);
 }
 
-uint64_t gm_memory_pool_next_serial(gm_memory_pool_t *p) {
-    if (!p) return 0ull;
-    return atomic_fetch_add_explicit(&p->submitted_serial, 1ull, memory_order_acq_rel) + 1ull;
-}
-
-void gm_memory_pool_complete_serial(gm_memory_pool_t *p, uint64_t completed) {
-    if (!p) return;
+static void gm_pool_advance_completed_locked(gm_memory_pool_t *p) {
+    uint64_t watermark = p->max_completed_serial;
+    if (p->nactive > 0u) {
+        const uint64_t *arr = p->active_heap ? p->active_heap : p->active_inline;
+        uint64_t min_active = arr[0];
+        for (size_t i = 1u; i < p->nactive; ++i) {
+            if (arr[i] < min_active) min_active = arr[i];
+        }
+        watermark = (min_active > 0ull) ? (min_active - 1ull) : 0ull;
+    }
     uint64_t cur = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
-    while (completed > cur) {
-        if (atomic_compare_exchange_weak_explicit(&p->completed_serial, &cur, completed,
+    while (watermark > cur) {
+        if (atomic_compare_exchange_weak_explicit(&p->completed_serial, &cur, watermark,
                                                   memory_order_acq_rel, memory_order_acquire))
             break;
     }
+}
+
+uint64_t gm_memory_pool_next_serial(gm_memory_pool_t *p) {
+    if (!p) return 0ull;
+    gm_mutex_lock(&p->pool_mu);
+    uint64_t ser = atomic_fetch_add_explicit(&p->submitted_serial, 1ull, memory_order_acq_rel) + 1ull;
+    if (p->active_heap) {
+        if (p->nactive == p->active_cap) {
+            size_t nc = p->active_cap * 2u;
+            uint64_t *na = (uint64_t *)realloc(p->active_heap, nc * sizeof(*na));
+            if (na) {
+                p->active_heap = na;
+                p->active_cap = nc;
+            }
+        }
+        if (p->nactive < p->active_cap) p->active_heap[p->nactive++] = ser;
+    } else if (p->nactive < 64u) {
+        p->active_inline[p->nactive++] = ser;
+    } else {
+        size_t nc = 128u;
+        uint64_t *na = (uint64_t *)malloc(nc * sizeof(*na));
+        if (na) {
+            memcpy(na, p->active_inline, p->nactive * sizeof(*na));
+            p->active_heap = na;
+            p->active_cap = nc;
+            p->active_heap[p->nactive++] = ser;
+        }
+    }
+    gm_mutex_unlock(&p->pool_mu);
+    return ser;
+}
+
+void gm_memory_pool_complete_serial(gm_memory_pool_t *p, uint64_t completed) {
+    if (!p || completed == 0ull) return;
+    gm_mutex_lock(&p->pool_mu);
+    if (completed > p->max_completed_serial)
+        p->max_completed_serial = completed;
+    uint64_t *arr = p->active_heap ? p->active_heap : p->active_inline;
+    for (size_t i = 0u; i < p->nactive; ++i) {
+        if (arr[i] == completed) {
+            arr[i] = arr[p->nactive - 1u];
+            p->nactive--;
+            break;
+        }
+    }
+    gm_pool_advance_completed_locked(p);
+    gm_mutex_unlock(&p->pool_mu);
+}
+
+static void gm_memory_pool_complete_all_up_to(gm_memory_pool_t *p, uint64_t up_to) {
+    if (!p || up_to == 0ull) return;
+    gm_mutex_lock(&p->pool_mu);
+    if (up_to > p->max_completed_serial)
+        p->max_completed_serial = up_to;
+    uint64_t *arr = p->active_heap ? p->active_heap : p->active_inline;
+    size_t keep = 0u;
+    for (size_t i = 0u; i < p->nactive; ++i) {
+        if (arr[i] > up_to) arr[keep++] = arr[i];
+    }
+    p->nactive = keep;
+    gm_pool_advance_completed_locked(p);
+    gm_mutex_unlock(&p->pool_mu);
 }
 
 void gm_memory_pool_account_logical(gm_memory_pool_t *p, int64_t delta_bytes) {
@@ -630,10 +700,18 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
             VkResult r = p->vkd->vk.allocate_memory(p->vkd->dev, &mai, NULL, &slab_mem);
             if (r == VK_SUCCESS) {
                 void *mapped = NULL;
-                if (map_host && p->vkd->vk.map_memory) {
-                    if (p->vkd->vk.map_memory(p->vkd->dev, slab_mem, 0u, slab_sz, 0u, &mapped) != VK_SUCCESS)
+                bool map_ok = true;
+                if (map_host) {
+                    if (!p->vkd->vk.map_memory ||
+                        p->vkd->vk.map_memory(p->vkd->dev, slab_mem, 0u, slab_sz, 0u, &mapped) != VK_SUCCESS ||
+                        !mapped) {
                         mapped = NULL;
+                        map_ok = false;
+                        gm_pool_collect_vk_mem(p, slab_mem, 0ull, false, NULL, &dlist);
+                        p->last_grow_fail_ns[key_idx] = now_ns;
+                    }
                 }
+                if (map_ok) {
                 if (is_dev_local)
                     atomic_fetch_add_explicit(&p->vram_alloc_total, slab_sz, memory_order_acq_rel);
 
@@ -685,6 +763,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
                     gm_vk_destroy_list_run(p->vkd, &dlist);
                     gm_retire_cb_list_run(&cbs);
                     return VK_SUCCESS;
+                }
                 }
             } else {
                 p->last_grow_fail_ns[key_idx] = now_ns;
@@ -749,22 +828,33 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
         if (freed_ready) {
             r = p->vkd->vk.allocate_memory(p->vkd->dev, &mai, NULL, &mem);
         }
-        if (r != VK_SUCCESS && p->vkd->vk.device_wait_idle && !gm_vk_is_quarantined(p->vkd)) {
-            uint64_t sub = atomic_load_explicit(&p->submitted_serial, memory_order_acquire);
+        if (r != VK_SUCCESS && p->vkd->vk.device_wait_idle && !gm_vk_is_quarantined(p->vkd) &&
+            gm_lock_tls()->depth == 0u) {
             gm_mutex_lock(&p->pool_mu);
             bool has_pending = (p->nretired > 0u || p->nrecycled > 0u || p->nslab_deferred > 0u);
             gm_mutex_unlock(&p->pool_mu);
             if (has_pending) {
-                (void)p->vkd->vk.device_wait_idle(p->vkd->dev);
-                gm_memory_pool_complete_serial(p, sub);
-                uint64_t after_comp = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
-                gm_mutex_lock(&p->pool_mu);
-                bool freed_idle = gm_pool_flush_ready_locked(p, after_comp, &oom_dl, &oom_cbs);
-                gm_mutex_unlock(&p->pool_mu);
-                gm_vk_destroy_list_run(p->vkd, &oom_dl);
-                gm_retire_cb_list_run(&oom_cbs);
-                if (freed_idle) {
-                    r = p->vkd->vk.allocate_memory(p->vkd->dev, &mai, NULL, &mem);
+                /* Hold all Vulkan queue locks in fixed canonical order across vkDeviceWaitIdle
+                 * so no concurrent vkQueueSubmit violates Vulkan external queue sync rules. */
+                gm_mutex_lock(&p->vkd->queue_mu);
+                pthread_mutex_lock(&p->vkd->compute_q_mu.mu);
+                pthread_mutex_lock(&p->vkd->transfer_q_mu.mu);
+                uint64_t sub = atomic_load_explicit(&p->submitted_serial, memory_order_acquire);
+                VkResult wr = p->vkd->vk.device_wait_idle(p->vkd->dev);
+                pthread_mutex_unlock(&p->vkd->transfer_q_mu.mu);
+                pthread_mutex_unlock(&p->vkd->compute_q_mu.mu);
+                gm_mutex_unlock(&p->vkd->queue_mu);
+                if (wr == VK_SUCCESS) {
+                    gm_memory_pool_complete_all_up_to(p, sub);
+                    uint64_t after_comp = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
+                    gm_mutex_lock(&p->pool_mu);
+                    bool freed_idle = gm_pool_flush_ready_locked(p, after_comp, &oom_dl, &oom_cbs);
+                    gm_mutex_unlock(&p->pool_mu);
+                    gm_vk_destroy_list_run(p->vkd, &oom_dl);
+                    gm_retire_cb_list_run(&oom_cbs);
+                    if (freed_idle) {
+                        r = p->vkd->vk.allocate_memory(p->vkd->dev, &mai, NULL, &mem);
+                    }
                 }
             }
         }
@@ -772,10 +862,15 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
     if (r != VK_SUCCESS) return r;
 
     void *mapped = NULL;
-    if (map_host && p->vkd->vk.map_memory) {
-        if (p->vkd->vk.map_memory(p->vkd->dev, mem, 0u, size, 0u, &mapped) != VK_SUCCESS)
-            mapped = NULL;
-        if (zero_fill && mapped) memset(mapped, 0, (size_t)size);
+    if (map_host) {
+        if (!p->vkd->vk.map_memory ||
+            p->vkd->vk.map_memory(p->vkd->dev, mem, 0u, size, 0u, &mapped) != VK_SUCCESS ||
+            !mapped) {
+            if (p->vkd->vk.free_memory)
+                p->vkd->vk.free_memory(p->vkd->dev, mem, NULL);
+            return VK_ERROR_MEMORY_MAP_FAILED;
+        }
+        if (zero_fill) memset(mapped, 0, (size_t)size);
     }
     if (is_dev_local)
         atomic_fetch_add_explicit(&p->vram_alloc_total, size, memory_order_acq_rel);
@@ -898,14 +993,19 @@ void gm_memory_pool_free(gm_memory_pool_t *p, gm_mem_alloc_t *alloc, uint64_t re
         };
         void *unmap_ptr = alloc->mapped;
         VkDeviceMemory unmap_mem = alloc->mem;
+        if (unmap_ptr && unmap_mem != VK_NULL_HANDLE && p->vkd && p->vkd->vk.unmap_memory) {
+            /* Unmap BEFORE publishing to p->retired so another reaper cannot vkFreeMemory first. */
+            gm_mutex_unlock(&p->pool_mu);
+            p->vkd->vk.unmap_memory(p->vkd->dev, unmap_mem);
+            gm_mutex_lock(&p->pool_mu);
+        }
         gm_pool_push_retire_locked(p, &it, &dlist);
         gm_retire_cb_list_t cbs = { 0 };
+        uint64_t cur_comp = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
         if (p->nretired >= 64u || p->retire_backlog_bytes >= GM_POOL_RETIRE_BACKLOG_CAP) {
-            gm_pool_reap_locked(p, completed, now_ns, &dlist, &cbs);
+            gm_pool_reap_locked(p, cur_comp, now_ns, &dlist, &cbs);
         }
         gm_mutex_unlock(&p->pool_mu);
-        if (unmap_ptr && unmap_mem != VK_NULL_HANDLE && p->vkd && p->vkd->vk.unmap_memory)
-            p->vkd->vk.unmap_memory(p->vkd->dev, unmap_mem);
         gm_vk_destroy_list_run(p->vkd, &dlist);
         gm_retire_cb_list_run(&cbs);
         memset(alloc, 0, sizeof(*alloc));

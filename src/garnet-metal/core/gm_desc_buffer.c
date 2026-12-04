@@ -74,13 +74,17 @@ static VkResult gm_db_ring_create(gm_vk_device_t *vkd,
     if (is_sampler_ring) usage |= VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
     if (allow_resources) usage |= VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT;
 
+    const uint32_t qfis[2] = { vkd->gfx_qfi, vkd->compute_qfi };
+    const bool concurrent_q = (vkd->async_compute_on && vkd->gfx_qfi != vkd->compute_qfi);
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .pNext = NULL,
         .flags = 0u,
         .size = capacity,
         .usage = usage,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .sharingMode = concurrent_q ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = concurrent_q ? 2u : 0u,
+        .pQueueFamilyIndices = concurrent_q ? qfis : NULL,
     };
     VkResult res = vkd->vk.create_buffer(vkd->dev, &bci, NULL, &r->buffer);
     if (res != VK_SUCCESS || r->buffer == VK_NULL_HANDLE) {
@@ -430,7 +434,15 @@ bool gm_db_alloc_combined_slice(gm_desc_buf_mgr_t *mgr,
 }
 
 static bool gm_db_ring_push_mark_locked(gm_db_ring_t *r, uint64_t serial) {
-    if (r->mark_count >= GM_DB_MAX_FRAMES_IN_FLIGHT) return false;
+    if (r->mark_count >= GM_DB_MAX_FRAMES_IN_FLIGHT) {
+        /* Coalesce into the newest mark so frame_bytes_accum is never leaked across ring reclaim. */
+        uint32_t last_idx = (r->mark_head + r->mark_count - 1u) % GM_DB_MAX_FRAMES_IN_FLIGHT;
+        if (serial > r->marks[last_idx].serial)
+            r->marks[last_idx].serial = serial;
+        r->marks[last_idx].bytes_used += r->frame_bytes_accum;
+        r->frame_bytes_accum = 0u;
+        return true;
+    }
     uint32_t idx = (r->mark_head + r->mark_count) % GM_DB_MAX_FRAMES_IN_FLIGHT;
     r->marks[idx].serial = serial;
     r->marks[idx].bytes_used = r->frame_bytes_accum;
@@ -462,11 +474,6 @@ bool gm_db_end_frame(gm_desc_buf_mgr_t *mgr, uint64_t submit_serial) {
     if (mgr->mode != GM_DB_MODE_DESCRIPTOR_BUFFER) {
         gm_mutex_unlock(&mgr->mu);
         return true;
-    }
-    if (mgr->res_ring.mark_count >= GM_DB_MAX_FRAMES_IN_FLIGHT ||
-        mgr->smp_ring.mark_count >= GM_DB_MAX_FRAMES_IN_FLIGHT) {
-        gm_mutex_unlock(&mgr->mu);
-        return false;
     }
     (void)gm_db_ring_push_mark_locked(&mgr->res_ring, submit_serial);
     (void)gm_db_ring_push_mark_locked(&mgr->smp_ring, submit_serial);

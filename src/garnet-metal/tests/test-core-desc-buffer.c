@@ -321,6 +321,15 @@ static void test_smp_ring_classification_combined_and_addr32_hi(void) {
     wrap.size = 128u;
     assert(!gm_db_slice_va_matches_hi(&wrap, hi));
 
+    /* End-frame coalescing beyond GM_DB_MAX_FRAMES_IN_FLIGHT must not leak frame_bytes_accum. */
+    for (uint32_t f = 1u; f <= GM_DB_MAX_FRAMES_IN_FLIGHT + 4u; ++f) {
+        gm_db_slice_t extra;
+        assert(gm_db_alloc_resource_slice(&mgr, 64u, &extra));
+        assert(gm_db_end_frame(&mgr, 100ull + f));
+    }
+    gm_db_reclaim(&mgr, 200ull);
+    assert(mgr.res_ring.in_use == 0u && mgr.res_ring.mark_count == 0u && mgr.res_ring.frame_bytes_accum == 0u);
+
     gm_db_mgr_destroy(&mgr);
     gm_vk_device_close(&dev);
     assert(mock_vk_assert_no_leaks(&mv));

@@ -10,8 +10,13 @@ static void gm_bytes_chunk_destroy_now(gm_bytes_pool_t *pool, gm_bytes_chunk_t *
         c->user_tag = NULL;
     }
     if (pool && pool->vkd && pool->vkd->ok) {
-        if (c->vk_buf != VK_NULL_HANDLE && pool->vkd->vk.destroy_buffer) {
-            pool->vkd->vk.destroy_buffer(pool->vkd->dev, c->vk_buf, NULL);
+        if (c->vk_buf != VK_NULL_HANDLE) {
+            if (retire_serial != 0ull && pool->mem_pool) {
+                gm_memory_pool_defer_buffer(pool->mem_pool, c->vk_buf, VK_NULL_HANDLE,
+                                            0ull, 0u, false, retire_serial);
+            } else if (pool->vkd->vk.destroy_buffer) {
+                pool->vkd->vk.destroy_buffer(pool->vkd->dev, c->vk_buf, NULL);
+            }
         }
         c->vk_buf = VK_NULL_HANDLE;
     }
@@ -45,14 +50,21 @@ static gm_bytes_chunk_t *gm_bytes_chunk_create(gm_bytes_pool_t *pool, uint64_t r
         usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     }
 
-    const uint32_t qfis[2] = { vkd->gfx_qfi, vkd->compute_qfi };
-    const bool concurrent_q = (vkd->async_compute_on && vkd->gfx_qfi != vkd->compute_qfi);
+    uint32_t qfis[3];
+    uint32_t nqfi = 0u;
+    qfis[nqfi++] = vkd->gfx_qfi;
+    if (vkd->async_compute_on && vkd->compute_qfi != vkd->gfx_qfi)
+        qfis[nqfi++] = vkd->compute_qfi;
+    if (vkd->async_transfer_on && vkd->transfer_qfi != vkd->gfx_qfi &&
+        (!vkd->async_compute_on || vkd->transfer_qfi != vkd->compute_qfi))
+        qfis[nqfi++] = vkd->transfer_qfi;
+    const bool concurrent_q = (nqfi > 1u);
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = (VkDeviceSize)chunk_size,
         .usage = usage,
         .sharingMode = concurrent_q ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
-        .queueFamilyIndexCount = concurrent_q ? 2u : 0u,
+        .queueFamilyIndexCount = concurrent_q ? nqfi : 0u,
         .pQueueFamilyIndices = concurrent_q ? qfis : NULL,
     };
     VkBuffer vkb = VK_NULL_HANDLE;

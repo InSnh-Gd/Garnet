@@ -3,6 +3,7 @@
  * Dual-BAR VRAM policy, Seatbelt-safe VkPipelineCache persistence, and quarantine.
  */
 #include "gm_vk_device.h"
+#include "../garnet_async_compute.h"
 #include "../garnet_video_plan.h"
 
 #include <fcntl.h>
@@ -763,9 +764,15 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     d->gfx_qfi = gfx_qfi;
     d->gfx_timestamp_valid_bits = (gfx_qfi < qf_cnt) ? qfs[gfx_qfi].timestampValidBits : 0u;
     d->gfx_sparse_queue = (gfx_qfi < qf_cnt) && ((qfs[gfx_qfi].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0);
-    d->compute_qfi = (comp_qfi != UINT32_MAX) ? comp_qfi : gfx_qfi;
-    d->async_compute_on = (comp_qfi != UINT32_MAX && !gm_vk_env_eq(&d->plat, "GARNET_NO_ASYNC_COMPUTE", "1"));
-    d->async_transfer_on = (xfer_qfi != UINT32_MAX && !gm_vk_env_eq(&d->plat, "GARNET_NO_ASYNC_SDMA", "1"));
+    d->async_compute_on = (!is_ws && comp_qfi != UINT32_MAX &&
+                           !gm_vk_env_eq(&d->plat, "GARNET_NO_ASYNC_COMPUTE", "1") &&
+                           access(GARNET_NO_ASYNC_COMPUTE_FILE, F_OK) != 0);
+    d->compute_qfi = d->async_compute_on ? comp_qfi : gfx_qfi;
+    /* Dedicated SDMA transfer queue is opt-in: RADV creates an extra queue family and
+     * nothing submits async transfer work unless explicitly enabled via GARNET_ASYNC_SDMA=1. */
+    d->async_transfer_on = (!is_ws && xfer_qfi != UINT32_MAX &&
+                            gm_vk_env_eq(&d->plat, "GARNET_ASYNC_SDMA", "1") &&
+                            !gm_vk_env_eq(&d->plat, "GARNET_NO_ASYNC_SDMA", "1"));
     d->transfer_qfi = d->async_transfer_on ? xfer_qfi : gfx_qfi;
 
     /* Enumerate supported device extensions. */

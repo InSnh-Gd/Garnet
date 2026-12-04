@@ -70,6 +70,7 @@ typedef struct gm_managed_buf {
     bool                     vram_dirty_for_host;
     bool                     in_encode_segment;
     _Atomic uint32_t         encode_refs;
+    bool                     promoting;
     bool                     demoting;
     bool                     destroying;
 

@@ -45,7 +45,8 @@ static bool gm_imp_key_eq(const gm_imp_key_t *a, const gm_imp_key_t *b) {
            a->height == b->height &&
            a->mtl_fmt == b->mtl_fmt &&
            a->bytes_per_row == b->bytes_per_row &&
-           a->plane == b->plane;
+           a->plane == b->plane &&
+           a->host_base == b->host_base;
 }
 
 void gm_impcache_init(gm_impcache_t *c, gm_vk_device_t *vkd, bool is_ws, uint32_t fault_every) {
@@ -151,6 +152,18 @@ bool gm_impcache_insert(gm_impcache_t *c, const gm_imp_key_t *key,
     c->count++;
     gm_mutex_unlock(&c->mu);
     return true;
+}
+
+void gm_impcache_mark_inited(gm_impcache_t *c, VkDeviceMemory mem) {
+    if (!c || !c->entries || mem == VK_NULL_HANDLE) return;
+    gm_mutex_lock(&c->mu);
+    for (uint32_t i = 0u; i < c->cap; ++i) {
+        if (c->entries[i].occupied && c->entries[i].mem == mem) {
+            c->entries[i].inited = true;
+            break;
+        }
+    }
+    gm_mutex_unlock(&c->mu);
 }
 
 void gm_impcache_unref(gm_impcache_t *c, VkDeviceMemory mem, uint64_t now_ns) {

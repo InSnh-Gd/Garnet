@@ -42,12 +42,13 @@ uint32_t gm_surface_row_crc(const uint8_t *base, uint32_t width, uint32_t height
 
 /* ---- IOSurface Import & Linear VkImage Reuse Cache ---- */
 typedef struct {
-    uint32_t iosurface_id;
-    uint32_t width;
-    uint32_t height;
-    uint32_t mtl_fmt;
-    uint32_t bytes_per_row;
-    uint32_t plane;
+    uint32_t  iosurface_id;
+    uint32_t  width;
+    uint32_t  height;
+    uint32_t  mtl_fmt;
+    uint32_t  bytes_per_row;
+    uint32_t  plane;
+    uintptr_t host_base;
 } gm_imp_key_t;
 
 typedef struct {
@@ -79,6 +80,7 @@ bool gm_impcache_lookup(gm_impcache_t *c, const gm_imp_key_t *key, uint64_t now_
                         VkDeviceMemory *out_mem, VkImage *out_img, bool *out_inited);
 bool gm_impcache_insert(gm_impcache_t *c, const gm_imp_key_t *key,
                         VkDeviceMemory mem, VkImage linear_img, uint64_t now_ns);
+void gm_impcache_mark_inited(gm_impcache_t *c, VkDeviceMemory mem);
 void gm_impcache_unref(gm_impcache_t *c, VkDeviceMemory mem, uint64_t now_ns);
 uint32_t gm_impcache_evict_idle(gm_impcache_t *c, uint64_t now_ns);
 

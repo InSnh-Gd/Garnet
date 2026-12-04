@@ -139,7 +139,13 @@ static void test_managed_adaptive_promotion_bda_and_hysteresis(void) {
     assert(gm_managed_demote_to_gtt(&mgr, &b1, 0ull, mv.mock_clock_ns, mock_sync_copy, NULL) == VK_ERROR_NOT_PERMITTED_KHR);
     b1.in_encode_segment = false;
 
-    /* 85%/70% Hysteresis sweep: push vram_alloc_total above 85% high watermark. */
+    /* 85%/70% Hysteresis sweep: push vram_alloc_total above 85% high watermark.
+     * Drain b2's initial promotion upload first (simulating the GPU pass that uploaded & wrote b2);
+     * buffers with unflushed host dirty ranges MUST NOT be demoted (prevents overwriting host writes). */
+    assert(b2.dirty.count > 0u);
+    assert(gm_managed_demote_to_gtt(&mgr, &b2, 0ull, mv.mock_clock_ns, mock_sync_copy, NULL) == VK_ERROR_NOT_PERMITTED_KHR);
+    garnet_managed_range_t drained[4];
+    assert(gm_managed_drain_buf_dirty(&mgr, &b2, drained, 4u) > 0u);
     b2.vram_dirty_for_host = true; /* Pass 2 dirty sync candidate */
     atomic_store(&b3.last_use_serial, 99ull); /* In-flight: MUST be skipped when completed=10 */
     uint64_t high_wm = gm_managed_high_watermark(ws8);
@@ -629,6 +635,28 @@ static void test_eager_managed_vram_bda_init_sync_and_pool_improvements(void) {
         assert(gm_memory_pool_alloc(&pool, 0u, 192ull << 20, 4096ull, false, false, false, &big2) == VK_SUCCESS);
         assert(big2.mem == big_mem);
         gm_memory_pool_free(&pool, &big2, 0ull);
+
+        /* Regression: gm_managed_note_write_then_sync must NOT clear vram_dirty_for_host (Bug 6.3). */
+        eager.vram_dirty_for_host = true;
+        assert(gm_managed_note_write_then_sync(&mgr, &eager, 0ull, mv.mock_clock_ns) == false);
+        assert(eager.vram_dirty_for_host == true);
+
+        /* Regression: out-of-order serial completion must hold completed_serial behind slower active CB. */
+        uint64_t s_slow = gm_memory_pool_next_serial(&pool);
+        uint64_t s_fast = gm_memory_pool_next_serial(&pool);
+        uint64_t before_comp = atomic_load(&pool.completed_serial);
+        gm_memory_pool_complete_serial(&pool, s_fast);
+        assert(atomic_load(&pool.completed_serial) == before_comp);
+        gm_memory_pool_complete_serial(&pool, s_slow);
+        assert(atomic_load(&pool.completed_serial) >= s_fast);
+
+        /* Regression: map_host failure fails closed with VK_ERROR_MEMORY_MAP_FAILED and leaks nothing. */
+        PFN_vkMapMemory saved_map = dev.vk.map_memory;
+        dev.vk.map_memory = NULL;
+        gm_mem_alloc_t bad_map;
+        memset(&bad_map, 0, sizeof(bad_map));
+        assert(gm_memory_pool_alloc(&pool, 2u, 1ull << 20, 4096ull, true, false, false, &bad_map) == VK_ERROR_MEMORY_MAP_FAILED);
+        dev.vk.map_memory = saved_map;
 
         /* Deferred buffer destroy runs vkDestroyBuffer OUTSIDE pool_mu (re-entrant lock check). */
         uint64_t ser = gm_memory_pool_next_serial(&pool);

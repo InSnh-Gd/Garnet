@@ -422,12 +422,64 @@ static void test_linear_init_preamble_and_compute_queue_stage_mask(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_cross_queue_out_of_order_retire_no_uaf_and_serial_watermark(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 32ull << 20);
+    gm_managed_mgr_t mmgr;
+    gm_managed_mgr_init(&mmgr, &dev, &pool, 8ull << 30);
+    gm_cmd_sched_t sched;
+    assert(gm_cmd_sched_init(&sched, &dev, &mmgr, &pool, false) == VK_SUCCESS);
+
+    /* Submit GFX CB1 (serial 1) then Compute CB2 (serial 2). */
+    gm_cb_state_t *cb1 = (gm_cb_state_t *)calloc(1u, sizeof(*cb1));
+    gm_cb_state_t *cb2 = (gm_cb_state_t *)calloc(1u, sizeof(*cb2));
+    gm_cb_state_init(cb1, 101ull, (VkCommandBuffer)(uintptr_t)0x9201u);
+    gm_cb_state_init(cb2, 102ull, (VkCommandBuffer)(uintptr_t)0x9202u);
+    cb1->uses_compute_queue = false;
+    cb2->uses_compute_queue = true;
+    assert(gm_cmd_sched_submit(&sched, cb1) == VK_SUCCESS);
+    assert(gm_cmd_sched_submit(&sched, cb2) == VK_SUCCESS);
+    assert(sched.fifo_count == 2u);
+
+    /* CB2 finishes before CB1: complete_up_to(cb2) clears cb2 from fifo[] so freeing cb2
+     * NEVER causes UAF, and completed_serial stays 0 while cb1 is still running! */
+    assert(gm_cmd_sched_complete_up_to(&sched, cb2) == 1u);
+    assert(cb2->retired && !cb1->retired);
+    assert(atomic_load(&pool.completed_serial) == 0ull);
+    gm_cb_state_destroy(cb2);
+    free(cb2);
+
+    /* Completing cb1 drains both cb1 and the already-retired cb2 slot, advancing completed_serial to 2. */
+    assert(gm_cmd_sched_complete_up_to(&sched, cb1) == 1u);
+    assert(sched.fifo_count == 0u && sched.cur_inflight == 0u);
+    assert(atomic_load(&pool.completed_serial) == 2ull);
+    gm_cb_state_destroy(cb1);
+    free(cb1);
+
+    gm_cmd_sched_destroy(&sched);
+    gm_managed_mgr_destroy(&mmgr);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_pipelining_fifo_and_superseded_dispcopy();
     test_cb_scoped_managed_filter_and_gfx12_dst_stage();
     test_v021_sched_peek_oldest_and_over256_managed_drain();
     test_timeline_syncobj_export_and_enosys_fallback();
     test_linear_init_preamble_and_compute_queue_stage_mask();
+    test_cross_queue_out_of_order_retire_no_uaf_and_serial_watermark();
     puts("PASS test-core-command-sched");
     return 0;
 }
