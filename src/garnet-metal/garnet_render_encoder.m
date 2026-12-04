@@ -12,6 +12,127 @@
 #include "garnet_rt_internal.h"
 #include <string.h>
 
+#define GM_CB_PEND_BARRIER_COMPUTE  (1u << 8)
+#define GM_CB_PEND_BARRIER_TRANSFER (1u << 9)
+
+@interface RDNA4CommandBuffer (GarnetRenderEncoderCrossTU)
+- (uint64_t)rdna4LogBufferAddress;
+- (RDNA4RenderScratch *)rdna4AcquireRenderScratch:(BOOL *)ownedOut;
+- (void)rdna4ReleaseRenderScratch:(RDNA4RenderScratch *)sc owned:(BOOL)owned;
+@end
+
+static inline uint64_t gm_render_log_buffer_addr(RDNA4CommandBuffer *cb) {
+    if (cb && [cb respondsToSelector:@selector(rdna4LogBufferAddress)]) {
+        return [cb rdna4LogBufferAddress];
+    }
+    return 0ull;
+}
+
+static inline void gm_render_flush_pending_barrier(RDNA4CommandBuffer *cb, VkCommandBuffer cmd) {
+    if (!cb || cmd == VK_NULL_HANDLE || !RDNA4R.ok || !RDNA4R.coreDev.vk.cmd_pipeline_barrier) return;
+    const uint32_t pend = cb->_core.segment_work_mask & (GM_CB_PEND_BARRIER_COMPUTE | GM_CB_PEND_BARRIER_TRANSFER);
+    if (!pend) return;
+    VkPipelineStageFlags srcStage = 0u;
+    VkAccessFlags srcAccess = 0u;
+    if (pend & GM_CB_PEND_BARRIER_COMPUTE) {
+        srcStage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        srcAccess |= VK_ACCESS_SHADER_WRITE_BIT;
+    }
+    if (pend & GM_CB_PEND_BARRIER_TRANSFER) {
+        srcStage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+        srcAccess |= VK_ACCESS_TRANSFER_WRITE_BIT;
+    }
+    VkMemoryBarrier mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = srcAccess,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                         VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                         VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
+                         VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+    };
+    RDNA4R.coreDev.vk.cmd_pipeline_barrier(
+        cmd, srcStage,
+        VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+        0u, 1u, &mb, 0u, NULL, 0u, NULL);
+    cb->_core.segment_work_mask &= ~(GM_CB_PEND_BARRIER_COMPUTE | GM_CB_PEND_BARRIER_TRANSFER);
+}
+
+static inline BOOL gm_render_counter_index_ok(RDNA4CounterSampleBuffer *csb, NSUInteger idx) {
+    return (idx == MTLCounterDontSample || idx < (NSUInteger)csb->_state.sample_count) ? YES : NO;
+}
+
+static inline void gm_render_stage_set_buf(RDNA4StageState *st, uint32_t idx, RDNA4Buffer *b, uint64_t off) {
+    if (!st || idx >= 31u) return;
+    if (b) {
+        st->buf[idx].b = b;
+        st->buf[idx].buf = [b vkBuffer];
+        st->buf[idx].vkBuf = [b vkBuffer];
+        st->buf[idx].off = off;
+        st->buf[idx].len = (uint64_t)b->_len;
+        st->buf[idx].va = [b rdna4InternalGpuAddress];
+        st->buf[idx].gen = [b rdna4BackingGen];
+        st->buf[idx].ro = b->_hostReadOnly;
+        st->bufMask |= (1u << idx);
+        if (b->_hostReadOnly) st->roBufMask |= (1u << idx);
+        else st->roBufMask &= ~(1u << idx);
+    } else {
+        memset(&st->buf[idx], 0, sizeof(st->buf[idx]));
+        st->bufMask &= ~(1u << idx);
+        st->roBufMask &= ~(1u << idx);
+    }
+}
+
+static inline void gm_render_stage_set_tex(RDNA4StageState *st, uint32_t idx, RDNA4Texture *t) {
+    if (!st || idx >= 128u) return;
+    st->tex[idx] = t;
+    if (idx < 64u) {
+        if (t) st->texMaskLo |= (1ull << idx);
+        else st->texMaskLo &= ~(1ull << idx);
+    } else {
+        if (t) st->texMaskHi |= (1ull << (idx - 64u));
+        else st->texMaskHi &= ~(1ull << (idx - 64u));
+    }
+}
+
+static inline void gm_render_stage_set_smp(RDNA4StageState *st, uint32_t idx, RDNA4SamplerState *s) {
+    if (!st || idx >= 16u) return;
+    st->smp[idx] = s;
+    if (s) st->smpMask |= (1u << idx);
+    else st->smpMask &= ~(1u << idx);
+}
+
+static void gm_render_stage_seed_from_slots(RDNA4StageState *st, const gm_stage_slots_t *slots, id dev) {
+    if (!st || !slots) return;
+    memset(st, 0, sizeof(*st));
+    for (uint32_t i = 0u; i < GM_STAGE_MAX_BUFS && i < 31u; ++i) {
+        if (((slots->buf_mask >> i) & 1u) && slots->bufs[i].buf_id) {
+            RDNA4Buffer *b = (__bridge RDNA4Buffer *)(void *)(uintptr_t)slots->bufs[i].buf_id;
+            if (b && [b isKindOfClass:RDNA4Buffer.class]) {
+                gm_render_stage_set_buf(st, i, b, slots->bufs[i].offset);
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < GM_STAGE_MAX_TEXS && i < 128u; ++i) {
+        const uint64_t mask = (i < 64u) ? slots->tex_mask_lo : slots->tex_mask_hi;
+        const uint32_t bit = (i < 64u) ? i : (i - 64u);
+        if (((mask >> bit) & 1ull) && slots->tex_res_ids[i]) {
+            RDNA4Texture *t = rdna4_v4_lookup_texture(slots->tex_res_ids[i], dev);
+            if (t) gm_render_stage_set_tex(st, i, t);
+        }
+    }
+    for (uint32_t i = 0u; i < GM_STAGE_MAX_SAMPS && i < 16u; ++i) {
+        if (((slots->samp_mask >> i) & 1u) && slots->samp_res_ids[i]) {
+            RDNA4SamplerState *s = rdna4_v4_lookup_sampler(slots->samp_res_ids[i], dev);
+            if (s) gm_render_stage_set_smp(st, i, s);
+        }
+    }
+}
+
+static inline NSNumber *gm_render_own_key(uint32_t kind, BOOL fragment, NSUInteger index) {
+    return @(((uint64_t)kind << 24) | ((uint64_t)(fragment ? 1u : 0u) << 16) | (uint64_t)(index & 0xFFFFu));
+}
+
 static VkAttachmentLoadOp gm_mtl_load_op(MTLLoadAction a) {
     switch (a) {
     case MTLLoadActionLoad:  return VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -101,7 +222,18 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     return (VkRect2D){ { (int32_t)r.x, (int32_t)r.y }, { (uint32_t)r.width, (uint32_t)r.height } };
 }
 
-@implementation RDNA4RenderEncoder
+@implementation RDNA4RenderEncoder {
+    RDNA4RenderScratch *_sc;
+    BOOL _scOwned;
+    RDNA4RTStageSlots _vRt;
+    RDNA4RTStageSlots _fRt;
+    NSMutableDictionary<NSNumber *, id> *_ownedRes;
+    BOOL _resSnapDirty;
+    RDNA4CounterSampleBuffer *_csbEnd[RDNA4CNT_MAX_PASS_ATTACHMENTS];
+    NSUInteger _csbEndV[RDNA4CNT_MAX_PASS_ATTACHMENTS];
+    NSUInteger _csbEndF[RDNA4CNT_MAX_PASS_ATTACHMENTS];
+    uint32_t _nCsbEnd;
+}
 
 + (void)load {
     const char *n[] = { "MTLRenderCommandEncoder", "MTLCommandEncoder" };
@@ -136,6 +268,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 
     if (!cb || ![cb rdna4EnsureRecording]) return self;
     _vkCmd = [cb vk];
+    gm_render_flush_pending_barrier(cb, _vkCmd);
 
     const bool unifiedLayouts = gm_dr_unified_layouts_enabled(&RDNA4R.coreDev);
     const VkImageLayout colorLayout = unifiedLayouts
@@ -167,6 +300,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         [_passAtts addObject:t];
         if (!_rtW) _rtW = (uint32_t)((t->_w >> ca.level) ?: 1);
         if (!_rtH) _rtH = (uint32_t)((t->_h >> ca.level) ?: 1);
+        if (!_encSamples) _encSamples = (uint32_t)(t->_samples ?: 1u);
 
         const RDNA4Fmt *f = rdna4_fmt(t->_pf);
         VkImageView colorView = [t rdna4AttachmentViewLevel:ca.level slice:ca.slice layerCount:_rtLayers];
@@ -270,7 +404,9 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         const NSUInteger dsSlice = depthTex ? d.depthAttachment.slice : d.stencilAttachment.slice;
         if (!_rtW) _rtW = (uint32_t)((dsTex->_w >> dsLevel) ?: 1);
         if (!_rtH) _rtH = (uint32_t)((dsTex->_h >> dsLevel) ?: 1);
+        if (!_encSamples) _encSamples = (uint32_t)(dsTex->_samples ?: 1u);
         const RDNA4Fmt *dsf = rdna4_fmt(dsTex->_pf);
+        if (dsf) _dsVkFmt = dsf->vk;
         VkImageView dsView = [dsTex rdna4AttachmentViewLevel:dsLevel slice:dsSlice layerCount:_rtLayers];
         if (dsf && dsView != VK_NULL_HANDLE) {
             VkImageLayout dsLay = rdna4_use_layout(dsTex, dsLayout);
@@ -321,7 +457,46 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 
     _attCount = nAtts;
     _colorCount = colorCount;
+    _na = colorCount;
     _hasResolve = hasResolve;
+    if (!_encSamples) _encSamples = 1u;
+
+    if (d && [d respondsToSelector:@selector(getSamplePositions:count:)]) {
+        NSUInteger spc = [d getSamplePositions:NULL count:0];
+        if (spc > 0u) {
+            if (!RDNA4R.sampleLocationsExt || spc != _encSamples || spc > 8u ||
+                !(RDNA4R.sampleLocationCounts & _encSamples)) {
+                RDNA4LOG_WARN("render pass: programmable sample positions count %lu for %u samples unsupported (ext %d counts 0x%x); refused",
+                              (unsigned long)spc, _encSamples, RDNA4R.sampleLocationsExt, RDNA4R.sampleLocationCounts);
+                _ended = YES;
+                [super endEncoding];
+                return nil;
+            }
+            [d getSamplePositions:_samplePos count:spc];
+            _samplePosCount = (uint32_t)spc;
+            _hasSamplePos = YES;
+        }
+    }
+
+    if (d && [d respondsToSelector:@selector(sampleBufferAttachments)]) {
+        MTLRenderPassSampleBufferAttachmentDescriptorArray *sbas = d.sampleBufferAttachments;
+        for (NSUInteger k = 0; sbas && k < RDNA4CNT_MAX_PASS_ATTACHMENTS; ++k) {
+            MTLRenderPassSampleBufferAttachmentDescriptor *att = sbas[k];
+            if (!att || !att.sampleBuffer) continue;
+            RDNA4CounterSampleBuffer *csb = [att.sampleBuffer isKindOfClass:RDNA4CounterSampleBuffer.class]
+                ? (RDNA4CounterSampleBuffer *)att.sampleBuffer : nil;
+            if (!csb || csb->_dev != _dev ||
+                !gm_render_counter_index_ok(csb, att.startOfVertexSampleIndex) ||
+                !gm_render_counter_index_ok(csb, att.endOfVertexSampleIndex) ||
+                !gm_render_counter_index_ok(csb, att.startOfFragmentSampleIndex) ||
+                !gm_render_counter_index_ok(csb, att.endOfFragmentSampleIndex)) {
+                RDNA4LOG_WARN("render pass: sampleBufferAttachments[%lu] invalid; refused", (unsigned long)k);
+                _ended = YES;
+                [super endEncoding];
+                return nil;
+            }
+        }
+    }
 
     if (d.visibilityResultBuffer && [d.visibilityResultBuffer isKindOfClass:RDNA4Buffer.class]) {
         _visBuf = (RDNA4Buffer *)d.visibilityResultBuffer;
@@ -344,6 +519,8 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 
     if (!_rtW) _rtW = 1u;
     if (!_rtH) _rtH = 1u;
+    _w = _rtW;
+    _h = _rtH;
 
     _drDesc.render_area = (VkRect2D){ { 0, 0 }, { _rtW, _rtH } };
     _drDesc.layer_count = _rtLayers ? _rtLayers : 1u;
@@ -441,7 +618,70 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     VkRect2D initSr = gm_mtl_to_vk_scissor(_sr);
     gm_draw_dirty_set_viewports(&_dd, &initVp, 1u);
     gm_draw_dirty_set_scissors(&_dd, &initSr, 1u);
+
+    if (d && [d respondsToSelector:@selector(sampleBufferAttachments)] && _vkCmd != VK_NULL_HANDLE) {
+        MTLRenderPassSampleBufferAttachmentDescriptorArray *sbas = d.sampleBufferAttachments;
+        for (NSUInteger k = 0; sbas && k < RDNA4CNT_MAX_PASS_ATTACHMENTS; ++k) {
+            MTLRenderPassSampleBufferAttachmentDescriptor *att = sbas[k];
+            if (!att || !att.sampleBuffer) continue;
+            RDNA4CounterSampleBuffer *csb = (RDNA4CounterSampleBuffer *)att.sampleBuffer;
+            if (att.startOfVertexSampleIndex != MTLCounterDontSample) {
+                [csb rdna4SampleOnCommandBuffer:_cb vkCommandBuffer:_vkCmd
+                                    sampleIndex:att.startOfVertexSampleIndex barrier:NO
+                                     stageFlags:VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                                            who:"render-pass-start-vertex"];
+            }
+            if (att.startOfFragmentSampleIndex != MTLCounterDontSample) {
+                [csb rdna4SampleOnCommandBuffer:_cb vkCommandBuffer:_vkCmd
+                                    sampleIndex:att.startOfFragmentSampleIndex barrier:NO
+                                     stageFlags:VK_PIPELINE_STAGE_VERTEX_SHADER_BIT
+                                            who:"render-pass-start-fragment"];
+            }
+            if ((att.endOfVertexSampleIndex != MTLCounterDontSample ||
+                 att.endOfFragmentSampleIndex != MTLCounterDontSample) &&
+                _nCsbEnd < RDNA4CNT_MAX_PASS_ATTACHMENTS) {
+                _csbEnd[_nCsbEnd] = csb;
+                _csbEndV[_nCsbEnd] = att.endOfVertexSampleIndex;
+                _csbEndF[_nCsbEnd] = att.endOfFragmentSampleIndex;
+                _nCsbEnd++;
+            }
+        }
+    }
+    _resSnapDirty = YES;
     return self;
+}
+
+- (RDNA4RenderScratch *)rdna4EnsureScratch {
+    if (!_sc) {
+        if (_cb && [_cb respondsToSelector:@selector(rdna4AcquireRenderScratch:)]) {
+            _sc = [_cb rdna4AcquireRenderScratch:&_scOwned];
+        } else {
+            _sc = (RDNA4RenderScratch *)calloc(1u, sizeof(RDNA4RenderScratch));
+            _scOwned = (_sc != NULL);
+        }
+        if (_sc) {
+            gm_render_stage_seed_from_slots(&_sc->sv, &_vslots, _dev);
+            gm_render_stage_seed_from_slots(&_sc->sf, &_fslots, _dev);
+            if (_dcOn) rdna4dc_enc_reset_bound(&_sc->dc);
+        }
+    }
+    return _sc;
+}
+
+- (void)rdna4ReleaseScratch {
+    if (_sc) {
+        if (_cb && [_cb respondsToSelector:@selector(rdna4ReleaseRenderScratch:owned:)]) {
+            [_cb rdna4ReleaseRenderScratch:_sc owned:_scOwned];
+        } else if (_scOwned) {
+            free(_sc);
+        }
+        _sc = NULL;
+        _scOwned = NO;
+    }
+}
+
+- (void)dealloc {
+    [self rdna4ReleaseScratch];
 }
 
 - (instancetype)initWithCommandBuffer:(RDNA4CommandBuffer *)cb descriptor:(MTLRenderPassDescriptor *)d {
@@ -501,6 +741,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 
 - (void)rdna4EnsurePass {
     if (_inPass || _vkCmd == VK_NULL_HANDLE || !RDNA4R.ok) return;
+    gm_render_flush_pending_barrier(_cb, _vkCmd);
 
     /* If a prior KGQ native PM4 pass modified GFX registers, invalidate all cached
      * state so RADV re-emits full pipeline, dynamic state, and descriptor buffer bindings. */
@@ -552,9 +793,40 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     if (_rp == VK_NULL_HANDLE || _fb == VK_NULL_HANDLE) return;
     if (!RDNA4R.coreDev.vk.cmd_begin_render_pass) return;
 
+    VkSampleLocationEXT vkSL[8];
+    if (_hasSamplePos) {
+        for (uint32_t s = 0u; s < _samplePosCount && s < 8u; ++s) {
+            vkSL[s] = (VkSampleLocationEXT){ _samplePos[s].x, _samplePos[s].y };
+        }
+    }
+    VkSampleLocationsInfoEXT slInfo = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT,
+        .sampleLocationsPerPixel = (VkSampleCountFlagBits)(_encSamples ?: 1u),
+        .sampleLocationGridSize = { 1u, 1u },
+        .sampleLocationsCount = _samplePosCount,
+        .pSampleLocations = vkSL,
+    };
+    const BOOL hasDsAtt = (_dsRef.attachment != VK_ATTACHMENT_UNUSED);
+    VkAttachmentSampleLocationsEXT attLoc = {
+        .attachmentIndex = hasDsAtt ? _dsRef.attachment : 0u,
+        .sampleLocationsInfo = slInfo,
+    };
+    VkSubpassSampleLocationsEXT postLoc = {
+        .subpassIndex = 0u,
+        .sampleLocationsInfo = slInfo,
+    };
+    VkRenderPassSampleLocationsBeginInfoEXT rpSL = {
+        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_SAMPLE_LOCATIONS_BEGIN_INFO_EXT,
+        .attachmentInitialSampleLocationsCount = hasDsAtt ? 1u : 0u,
+        .pAttachmentInitialSampleLocations = hasDsAtt ? &attLoc : NULL,
+        .postSubpassSampleLocationsCount = 1u,
+        .pPostSubpassSampleLocations = &postLoc,
+    };
+
     if (!_passStartedOnce) {
         VkRenderPassBeginInfo rpbi = {
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            .pNext = _hasSamplePos ? &rpSL : NULL,
             .renderPass = _rp,
             .framebuffer = _fb,
             .renderArea = { { 0, 0 }, { _rtW ?: 1u, _rtH ?: 1u } },
@@ -611,6 +883,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     VkRenderPass useRp = (_contRp != VK_NULL_HANDLE) ? _contRp : _rp;
     VkRenderPassBeginInfo bi = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .pNext = _hasSamplePos ? &rpSL : NULL,
         .renderPass = useRp,
         .framebuffer = _fb,
         .renderArea = { { 0, 0 }, { _rtW ?: 1u, _rtH ?: 1u } },
@@ -1035,7 +1308,17 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         [b rdna4NotePreEncodeWrite:NO optimalTex:NO];
         [_cb rdna4TouchManaged:b];
     }
+    if (idx < RDNA4RTR_MAX_BUFFER_SLOTS) {
+        _vRt.as[idx] = nil;
+        _vRt.ift[idx] = nil;
+        _vRt.iftMask &= ~(1u << idx);
+        _vAccel[idx] = nil;
+        _vIft[idx] = nil;
+        _vIftMask &= ~(1u << idx);
+    }
     rdna4_stage_set_buf(&_vslots, (uint32_t)idx, b, (uint64_t)off);
+    if (_sc) gm_render_stage_set_buf(&_sc->sv, (uint32_t)idx, b, (uint64_t)off);
+    _resSnapDirty = YES;
 }
 
 - (void)setVertexBuffer:(id<MTLBuffer>)buf offset:(NSUInteger)off attributeStride:(NSUInteger)stride atIndex:(NSUInteger)idx {
@@ -1060,6 +1343,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 
 - (void)setVertexBufferOffset:(NSUInteger)off atIndex:(NSUInteger)idx {
     if (idx < GM_STAGE_MAX_BUFS) _vslots.bufs[idx].offset = (uint64_t)off;
+    if (_sc && idx < 31u) _sc->sv.buf[idx].off = (uint64_t)off;
 }
 
 - (void)setVertexBufferOffset:(NSUInteger)off attributeStride:(NSUInteger)stride atIndex:(NSUInteger)idx {
@@ -1098,6 +1382,8 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         if (rid) _vslots.tex_mask_hi |= (1ull << (idx - 64u));
         else _vslots.tex_mask_hi &= ~(1ull << (idx - 64u));
     }
+    if (_sc) gm_render_stage_set_tex(&_sc->sv, (uint32_t)idx, t);
+    _resSnapDirty = YES;
 }
 
 - (void)setVertexTextures:(const id<MTLTexture> *)texs withRange:(NSRange)range {
@@ -1114,6 +1400,8 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     _vslots.samp_res_ids[idx] = rid;
     if (rid) _vslots.samp_mask |= (1u << idx);
     else _vslots.samp_mask &= ~(1u << idx);
+    if (_sc) gm_render_stage_set_smp(&_sc->sv, (uint32_t)idx, s);
+    _resSnapDirty = YES;
 }
 
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> *)samps withRange:(NSRange)range {
@@ -1158,33 +1446,63 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 }
 
 - (void)setVertexIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)ift atBufferIndex:(NSUInteger)idx {
-    if (idx >= 31u) return;
-    _vIft[idx] = ift;
-    if (ift) {
-        _vIftMask |= (1u << idx);
-        [_cb rdna4Retain:ift];
-        [_cb rdna4MarkIndirectArgbufOrRT];
-        if ([ift respondsToSelector:@selector(rdna4BackingBuffer)]) {
-            id buf = ((id (*)(id, SEL))objc_msgSend)(ift, @selector(rdna4BackingBuffer));
-            [self setVertexBuffer:buf offset:0 atIndex:idx];
-            return;
+    if ([_cb rdna4Error]) return;
+    RDNA4Buffer *backing = nil;
+    if (!rdna4_rt_encoder_bind_ift(_cb, _dev, "vertex", &_vRt, ift, idx, &backing)) return;
+    [self setVertexBuffer:backing offset:0 atIndex:idx];
+    if (idx < RDNA4RTR_MAX_BUFFER_SLOTS) {
+        _vRt.ift[idx] = ift;
+        _vIft[idx] = ift;
+        if (ift) {
+            _vRt.iftMask |= (1u << idx);
+            _vIftMask |= (1u << idx);
+            [_cb rdna4MarkIndirectArgbufOrRT];
+        } else {
+            _vRt.iftMask &= ~(1u << idx);
+            _vIftMask &= ~(1u << idx);
         }
-    } else {
-        _vIftMask &= ~(1u << idx);
+        [self rdna4OwnResource:ift kind:RDNA4_RESOURCE_BUFFER fragment:NO index:idx];
     }
-    [self setVertexBuffer:nil offset:0 atIndex:idx];
 }
 
-- (void)setVertexIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> *)ifts withBufferRange:(NSRange)range {
-    for (NSUInteger i = 0; i < range.length; ++i) {
-        [self setVertexIntersectionFunctionTable:ifts ? ifts[i] : nil atBufferIndex:range.location + i];
-    }
+- (void)setVertexIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __unsafe_unretained *)ifts withBufferRange:(NSRange)range {
+    if ([_cb rdna4Error]) return;
+    (void)rdna4_rt_encoder_bind_ifts(_cb, _dev, "vertex", &_vRt, ifts, range,
+                                     ^(RDNA4Buffer *buf, NSUInteger idx) {
+                                         [self setVertexBuffer:buf offset:0 atIndex:idx];
+                                         id tbl = ifts[idx - range.location];
+                                         if (idx < RDNA4RTR_MAX_BUFFER_SLOTS) {
+                                             self->_vRt.ift[idx] = tbl;
+                                             self->_vIft[idx] = tbl;
+                                             if (tbl) {
+                                                 self->_vRt.iftMask |= (1u << idx);
+                                                 self->_vIftMask |= (1u << idx);
+                                                 [self->_cb rdna4MarkIndirectArgbufOrRT];
+                                             } else {
+                                                 self->_vRt.iftMask &= ~(1u << idx);
+                                                 self->_vIftMask &= ~(1u << idx);
+                                             }
+                                             [self rdna4OwnResource:tbl kind:RDNA4_RESOURCE_BUFFER fragment:NO index:idx];
+                                         }
+                                     });
 }
 
 - (void)setVertexAccelerationStructure:(id<MTLAccelerationStructure>)as atBufferIndex:(NSUInteger)idx {
-    if (idx >= 31u) return;
-    _vAccel[idx] = as;
-    if (as) [_cb rdna4UseResource:as usage:MTLResourceUsageRead];
+    if ([_cb rdna4Error]) return;
+    if (!rdna4_rt_encoder_bind_accel(_cb, _dev, "vertex", &_vRt, as, idx)) return;
+    if (idx < RDNA4RTR_MAX_BUFFER_SLOTS) {
+        _vAccel[idx] = _vRt.as[idx];
+        _vIft[idx] = _vRt.ift[idx];
+        _vIftMask = _vRt.iftMask;
+    }
+    rdna4_stage_set_buf(&_vslots, (uint32_t)idx, nil, 0ull);
+    if (_sc) gm_render_stage_set_buf(&_sc->sv, (uint32_t)idx, nil, 0ull);
+    if (as) {
+        [_cb rdna4MarkIndirectArgbufOrRT];
+        [_cb rdna4UseResource:as usage:MTLResourceUsageRead];
+    }
+    [self rdna4OwnResource:nil kind:RDNA4_RESOURCE_BUFFER fragment:NO index:idx];
+    [self rdna4OwnResource:as kind:RDNA4_RESOURCE_ACCEL fragment:NO index:idx];
 }
 
 /* ---- Fragment stage bindings ---- */
@@ -1195,7 +1513,17 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         [b rdna4NotePreEncodeWrite:NO optimalTex:NO];
         [_cb rdna4TouchManaged:b];
     }
+    if (idx < RDNA4RTR_MAX_BUFFER_SLOTS) {
+        _fRt.as[idx] = nil;
+        _fRt.ift[idx] = nil;
+        _fRt.iftMask &= ~(1u << idx);
+        _fAccel[idx] = nil;
+        _fIft[idx] = nil;
+        _fIftMask &= ~(1u << idx);
+    }
     rdna4_stage_set_buf(&_fslots, (uint32_t)idx, b, (uint64_t)off);
+    if (_sc) gm_render_stage_set_buf(&_sc->sf, (uint32_t)idx, b, (uint64_t)off);
+    _resSnapDirty = YES;
 }
 
 - (void)setFragmentBuffers:(const id<MTLBuffer> *)bufs offsets:(const NSUInteger *)offs withRange:(NSRange)range {
@@ -1206,6 +1534,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 
 - (void)setFragmentBufferOffset:(NSUInteger)off atIndex:(NSUInteger)idx {
     if (idx < GM_STAGE_MAX_BUFS) _fslots.bufs[idx].offset = (uint64_t)off;
+    if (_sc && idx < 31u) _sc->sf.buf[idx].off = (uint64_t)off;
 }
 
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)len atIndex:(NSUInteger)idx {
@@ -1234,6 +1563,8 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         if (rid) _fslots.tex_mask_hi |= (1ull << (idx - 64u));
         else _fslots.tex_mask_hi &= ~(1ull << (idx - 64u));
     }
+    if (_sc) gm_render_stage_set_tex(&_sc->sf, (uint32_t)idx, t);
+    _resSnapDirty = YES;
 }
 
 - (void)setFragmentTextures:(const id<MTLTexture> *)texs withRange:(NSRange)range {
@@ -1250,6 +1581,8 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     _fslots.samp_res_ids[idx] = rid;
     if (rid) _fslots.samp_mask |= (1u << idx);
     else _fslots.samp_mask &= ~(1u << idx);
+    if (_sc) gm_render_stage_set_smp(&_sc->sf, (uint32_t)idx, s);
+    _resSnapDirty = YES;
 }
 
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> *)samps withRange:(NSRange)range {
@@ -1294,33 +1627,63 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 }
 
 - (void)setFragmentIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)ift atBufferIndex:(NSUInteger)idx {
-    if (idx >= 31u) return;
-    _fIft[idx] = ift;
-    if (ift) {
-        _fIftMask |= (1u << idx);
-        [_cb rdna4Retain:ift];
-        [_cb rdna4MarkIndirectArgbufOrRT];
-        if ([ift respondsToSelector:@selector(rdna4BackingBuffer)]) {
-            id buf = ((id (*)(id, SEL))objc_msgSend)(ift, @selector(rdna4BackingBuffer));
-            [self setFragmentBuffer:buf offset:0 atIndex:idx];
-            return;
+    if ([_cb rdna4Error]) return;
+    RDNA4Buffer *backing = nil;
+    if (!rdna4_rt_encoder_bind_ift(_cb, _dev, "fragment", &_fRt, ift, idx, &backing)) return;
+    [self setFragmentBuffer:backing offset:0 atIndex:idx];
+    if (idx < RDNA4RTR_MAX_BUFFER_SLOTS) {
+        _fRt.ift[idx] = ift;
+        _fIft[idx] = ift;
+        if (ift) {
+            _fRt.iftMask |= (1u << idx);
+            _fIftMask |= (1u << idx);
+            [_cb rdna4MarkIndirectArgbufOrRT];
+        } else {
+            _fRt.iftMask &= ~(1u << idx);
+            _fIftMask &= ~(1u << idx);
         }
-    } else {
-        _fIftMask &= ~(1u << idx);
+        [self rdna4OwnResource:ift kind:RDNA4_RESOURCE_BUFFER fragment:YES index:idx];
     }
-    [self setFragmentBuffer:nil offset:0 atIndex:idx];
 }
 
-- (void)setFragmentIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> *)ifts withBufferRange:(NSRange)range {
-    for (NSUInteger i = 0; i < range.length; ++i) {
-        [self setFragmentIntersectionFunctionTable:ifts ? ifts[i] : nil atBufferIndex:range.location + i];
-    }
+- (void)setFragmentIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __unsafe_unretained *)ifts withBufferRange:(NSRange)range {
+    if ([_cb rdna4Error]) return;
+    (void)rdna4_rt_encoder_bind_ifts(_cb, _dev, "fragment", &_fRt, ifts, range,
+                                     ^(RDNA4Buffer *buf, NSUInteger idx) {
+                                         [self setFragmentBuffer:buf offset:0 atIndex:idx];
+                                         id tbl = ifts[idx - range.location];
+                                         if (idx < RDNA4RTR_MAX_BUFFER_SLOTS) {
+                                             self->_fRt.ift[idx] = tbl;
+                                             self->_fIft[idx] = tbl;
+                                             if (tbl) {
+                                                 self->_fRt.iftMask |= (1u << idx);
+                                                 self->_fIftMask |= (1u << idx);
+                                                 [self->_cb rdna4MarkIndirectArgbufOrRT];
+                                             } else {
+                                                 self->_fRt.iftMask &= ~(1u << idx);
+                                                 self->_fIftMask &= ~(1u << idx);
+                                             }
+                                             [self rdna4OwnResource:tbl kind:RDNA4_RESOURCE_BUFFER fragment:YES index:idx];
+                                         }
+                                     });
 }
 
 - (void)setFragmentAccelerationStructure:(id<MTLAccelerationStructure>)as atBufferIndex:(NSUInteger)idx {
-    if (idx >= 31u) return;
-    _fAccel[idx] = as;
-    if (as) [_cb rdna4UseResource:as usage:MTLResourceUsageRead];
+    if ([_cb rdna4Error]) return;
+    if (!rdna4_rt_encoder_bind_accel(_cb, _dev, "fragment", &_fRt, as, idx)) return;
+    if (idx < RDNA4RTR_MAX_BUFFER_SLOTS) {
+        _fAccel[idx] = _fRt.as[idx];
+        _fIft[idx] = _fRt.ift[idx];
+        _fIftMask = _fRt.iftMask;
+    }
+    rdna4_stage_set_buf(&_fslots, (uint32_t)idx, nil, 0ull);
+    if (_sc) gm_render_stage_set_buf(&_sc->sf, (uint32_t)idx, nil, 0ull);
+    if (as) {
+        [_cb rdna4MarkIndirectArgbufOrRT];
+        [_cb rdna4UseResource:as usage:MTLResourceUsageRead];
+    }
+    [self rdna4OwnResource:nil kind:RDNA4_RESOURCE_BUFFER fragment:YES index:idx];
+    [self rdna4OwnResource:as kind:RDNA4_RESOURCE_ACCEL fragment:YES index:idx];
 }
 
 /* Derive writable storage-buffer slot mask from the stage's ABI v4 binding plan so
@@ -1494,6 +1857,20 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
         _dsStateEmitted = _dd.ds_emitted ? YES : NO;
         _dynDirty = 0u;
     }
+    if (_hasSamplePos && rdna4_vkCmdSetSampleLocationsEXT) {
+        VkSampleLocationEXT vkSL[8];
+        for (uint32_t s = 0u; s < _samplePosCount && s < 8u; ++s) {
+            vkSL[s] = (VkSampleLocationEXT){ _samplePos[s].x, _samplePos[s].y };
+        }
+        VkSampleLocationsInfoEXT slInfo = {
+            .sType = VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT,
+            .sampleLocationsPerPixel = (VkSampleCountFlagBits)(_encSamples ?: 1u),
+            .sampleLocationGridSize = { 1u, 1u },
+            .sampleLocationsCount = _samplePosCount,
+            .pSampleLocations = vkSL,
+        };
+        rdna4_vkCmdSetSampleLocationsEXT(cmd, &slInfo);
+    }
 
     uint32_t vWriteMask = _pso ? gm_render_stage_write_mask(_pso->_vbind, RDNA4X_V4_STAGE_VERTEX) : 0u;
     uint32_t fWriteMask = _pso ? gm_render_stage_write_mask(_pso->_fbind, RDNA4X_V4_STAGE_FRAGMENT) : 0u;
@@ -1536,9 +1913,12 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 
             RDNA4Buffer *zb = rdna4_dummy_buffer(_dev);
             uint64_t zeroAddr = zb ? [zb rdna4InternalGpuAddress] : 0ull;
+            uint64_t logAddr = gm_render_log_buffer_addr(_cb);
             rdna4x_v4_stage_inputs_t vin, fin;
             gm_pack_v4_stage_inputs(&_vslots, zeroAddr, 0ull, 0ull, &vin);
             gm_pack_v4_stage_inputs(&_fslots, zeroAddr, 0ull, 0ull, &fin);
+            vin.log_buffer_addr = logAddr;
+            fin.log_buffer_addr = logAddr;
 
             const uint32_t *cIdx = [_pso rdna4V4ConstexprIndices];
             if (cIdx) {
@@ -1929,25 +2309,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
     }
 }
 
-- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)range {
-    if (!icb) return;
-    [_cb rdna4MarkIndirectArgbufOrRT];
-    if ([icb respondsToSelector:@selector(rdna4ExecuteOnEncoder:range:)]) {
-        ((void (*)(id, SEL, id, NSRange))objc_msgSend)(icb, @selector(rdna4ExecuteOnEncoder:range:), self, range);
-    }
-}
-
-- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb
-                 indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer
-           indirectBufferOffset:(NSUInteger)indirectBufferOffset {
-    if (!icb || !indirectRangeBuffer) return;
-    [_cb rdna4MarkIndirectArgbufOrRT];
-    if ([icb respondsToSelector:@selector(rdna4ExecuteICBGPU:indirectBuffer:offset:)]) {
-        ((void (*)(id, SEL, id, id, NSUInteger))objc_msgSend)(
-            icb, @selector(rdna4ExecuteICBGPU:indirectBuffer:offset:),
-            self, indirectRangeBuffer, indirectBufferOffset);
-    }
-}
+/* executeCommandsInBuffer: selectors live in RDNA4RenderEncoder (RDNA4IndirectCommands) in garnet_icb_execute.m. */
 
 /* ---- Synchronization, residency, counters, and debug ---- */
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
@@ -2049,8 +2411,15 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 - (void)insertDebugSignpost:(NSString *)string { (void)string; }
 
 - (void)rdna4OwnResource:(id)object kind:(uint32_t)kind fragment:(BOOL)fragment index:(NSUInteger)index {
-    (void)kind; (void)fragment; (void)index;
-    if (object) [_cb rdna4Retain:object];
+    NSNumber *key = gm_render_own_key(kind, fragment, index);
+    if (object) {
+        if (!_ownedRes) _ownedRes = [NSMutableDictionary dictionary];
+        _ownedRes[key] = object;
+        [_cb rdna4RetainEncoded:object];
+    } else if (_ownedRes) {
+        [_ownedRes removeObjectForKey:key];
+    }
+    _resSnapDirty = YES;
 }
 
 - (void)rdna4NeedTex:(RDNA4Texture *)t layout:(VkImageLayout)l writable:(BOOL)writable {
@@ -2092,8 +2461,38 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 - (void)rdna4SyncResourceSegment {
     gm_draw_cache_reset(&_dc);
     gm_draw_dirty_on_subcb_rollover(&_dd);
+    _resSnapDirty = YES;
 }
-- (void)rdna4SnapshotResources {}
+
+- (void)rdna4SnapshotResources {
+    if (!_cb || !_resSnapDirty) return;
+    if (_pso) [_cb rdna4RetainEncoded:_pso];
+    if (_dsState) [_cb rdna4RetainEncoded:_dsState];
+    if (_visBuf) [_cb rdna4RetainEncoded:_visBuf];
+    if (_tessFactorBuf) [_cb rdna4RetainEncoded:_tessFactorBuf];
+    for (RDNA4Texture *t in _passAtts) [_cb rdna4RetainEncoded:t];
+    for (uint32_t i = 0u; i < GM_STAGE_MAX_BUFS && i < 31u; ++i) {
+        if (((_vslots.buf_mask >> i) & 1u) && _vslots.bufs[i].buf_id) {
+            id vb = (__bridge id)(void *)(uintptr_t)_vslots.bufs[i].buf_id;
+            if (vb) [_cb rdna4RetainEncoded:vb];
+        }
+        if (((_fslots.buf_mask >> i) & 1u) && _fslots.bufs[i].buf_id) {
+            id fb = (__bridge id)(void *)(uintptr_t)_fslots.bufs[i].buf_id;
+            if (fb) [_cb rdna4RetainEncoded:fb];
+        }
+        if (_vAccel[i]) [_cb rdna4RetainEncoded:_vAccel[i]];
+        if (_fAccel[i]) [_cb rdna4RetainEncoded:_fAccel[i]];
+        if (_vIft[i]) [_cb rdna4RetainEncoded:_vIft[i]];
+        if (_fIft[i]) [_cb rdna4RetainEncoded:_fIft[i]];
+    }
+    if (_ownedRes) {
+        for (id obj in [_ownedRes allValues]) {
+            [_cb rdna4RetainEncoded:obj];
+        }
+    }
+    _resSnapDirty = NO;
+}
+
 - (void)rdna4OccDraw {}
 
 - (void)rdna4SetV4DirectArguments:(const rdna4mtl4_arguments *)args fragment:(BOOL)fragment {
@@ -2101,34 +2500,55 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
     gm_stage_slots_t *sl = fragment ? &_fslots : &_vslots;
     for (uint32_t i = 0; i < args->buffers && i < GM_STAGE_MAX_BUFS; ++i) {
         rdna4mtl4_binding bnd = {0};
-        if (rdna4mtl4_argument_read(args, RDNA4MTL4_ADDRESS, i, &bnd) && bnd.value != 0ull &&
+        if (!rdna4mtl4_argument_read(args, RDNA4MTL4_ADDRESS, i, &bnd)) continue;
+        if (bnd.value != 0ull &&
             (bnd.kind == RDNA4MTL4_ADDRESS || bnd.kind == RDNA4MTL4_ADDRESS_STRIDED || bnd.kind == RDNA4MTL4_BUFFER_RESOURCE)) {
-            sl->bufs[i].gpu_va = bnd.value;
-            sl->bufs[i].offset = 0ull;
-            sl->buf_mask |= (1u << i);
+            VkDeviceSize off = 0u;
+            RDNA4Buffer *resolved = rdna4_mtl4_lookup_buffer(_dev, bnd.value, 1ull, &off);
+            if (resolved) {
+                if (fragment) {
+                    [self setFragmentBuffer:(id<MTLBuffer>)resolved offset:(NSUInteger)off atIndex:i];
+                } else if (bnd.kind == RDNA4MTL4_ADDRESS_STRIDED) {
+                    [self setVertexBuffer:(id<MTLBuffer>)resolved offset:(NSUInteger)off
+                          attributeStride:(NSUInteger)bnd.stride atIndex:i];
+                } else {
+                    if (i < 31u) _vbufStrides[i] = 0u;
+                    [self setVertexBuffer:(id<MTLBuffer>)resolved offset:(NSUInteger)off atIndex:i];
+                }
+            } else {
+                if (fragment) [self setFragmentBuffer:nil offset:0 atIndex:i];
+                else {
+                    if (i < 31u) _vbufStrides[i] = (bnd.kind == RDNA4MTL4_ADDRESS_STRIDED) ? (uint32_t)bnd.stride : 0u;
+                    [self setVertexBuffer:nil offset:0 atIndex:i];
+                }
+                sl->bufs[i].gpu_va = bnd.value;
+                sl->bufs[i].offset = 0ull;
+                sl->buf_mask |= (1u << i);
+            }
+        } else {
+            if (fragment) {
+                [self setFragmentBuffer:nil offset:0 atIndex:i];
+            } else {
+                if (i < 31u) _vbufStrides[i] = 0u;
+                [self setVertexBuffer:nil offset:0 atIndex:i];
+            }
         }
     }
     for (uint32_t i = 0; i < args->textures && i < GM_STAGE_MAX_TEXS; ++i) {
         rdna4mtl4_binding bnd = {0};
-        if (rdna4mtl4_argument_read(args, RDNA4MTL4_TEXTURE, i, &bnd) &&
-            bnd.kind == RDNA4MTL4_TEXTURE && bnd.value != 0ull) {
-            RDNA4Texture *t = rdna4_v4_lookup_texture(bnd.value, _dev);
-            if (t) {
-                if (fragment) [self setFragmentTexture:(id<MTLTexture>)t atIndex:i];
-                else [self setVertexTexture:(id<MTLTexture>)t atIndex:i];
-            }
-        }
+        if (!rdna4mtl4_argument_read(args, RDNA4MTL4_TEXTURE, i, &bnd)) continue;
+        RDNA4Texture *t = (bnd.kind == RDNA4MTL4_TEXTURE && bnd.value != 0ull)
+            ? rdna4_v4_lookup_texture(bnd.value, _dev) : nil;
+        if (fragment) [self setFragmentTexture:(id<MTLTexture>)t atIndex:i];
+        else [self setVertexTexture:(id<MTLTexture>)t atIndex:i];
     }
     for (uint32_t i = 0; i < args->samplers && i < GM_STAGE_MAX_SAMPS; ++i) {
         rdna4mtl4_binding bnd = {0};
-        if (rdna4mtl4_argument_read(args, RDNA4MTL4_SAMPLER, i, &bnd) &&
-            bnd.kind == RDNA4MTL4_SAMPLER && bnd.value != 0ull) {
-            RDNA4SamplerState *s = rdna4_v4_lookup_sampler(bnd.value, _dev);
-            if (s) {
-                if (fragment) [self setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:i];
-                else [self setVertexSamplerState:(id<MTLSamplerState>)s atIndex:i];
-            }
-        }
+        if (!rdna4mtl4_argument_read(args, RDNA4MTL4_SAMPLER, i, &bnd)) continue;
+        RDNA4SamplerState *s = (bnd.kind == RDNA4MTL4_SAMPLER && bnd.value != 0ull)
+            ? rdna4_v4_lookup_sampler(bnd.value, _dev) : nil;
+        if (fragment) [self setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:i];
+        else [self setVertexSamplerState:(id<MTLSamplerState>)s atIndex:i];
     }
 }
 
@@ -2136,6 +2556,8 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
     if (_ended) return;
     _ended = YES;
     if (_ws2dLayerCount > 0u && [self rdna4FlushWS2DPM4]) {
+        [self rdna4ReleaseScratch];
+        _ownedRes = nil;
         [super endEncoding];
         return;
     }
@@ -2177,6 +2599,30 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
                 VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
         }
     }
+
+    if (_nCsbEnd) {
+        BOOL cbOk = (_cb && ![_cb rdna4Error] && _vkCmd != VK_NULL_HANDLE);
+        for (uint32_t k = 0u; k < _nCsbEnd; ++k) {
+            RDNA4CounterSampleBuffer *csb = _csbEnd[k];
+            if (cbOk && csb && _csbEndV[k] != MTLCounterDontSample) {
+                [csb rdna4SampleOnCommandBuffer:_cb vkCommandBuffer:_vkCmd
+                                    sampleIndex:_csbEndV[k] barrier:NO
+                                     stageFlags:VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT
+                                            who:"render-pass-end-vertex"];
+            }
+            if (cbOk && csb && _csbEndF[k] != MTLCounterDontSample) {
+                [csb rdna4SampleOnCommandBuffer:_cb vkCommandBuffer:_vkCmd
+                                    sampleIndex:_csbEndF[k] barrier:NO
+                                     stageFlags:VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
+                                            who:"render-pass-end-fragment"];
+            }
+            _csbEnd[k] = nil;
+        }
+        _nCsbEnd = 0u;
+    }
+    [_cb rdna4ArgumentCheckpoint];
+    [self rdna4ReleaseScratch];
+    _ownedRes = nil;
     [super endEncoding];
 }
 
