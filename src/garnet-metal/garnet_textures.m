@@ -107,12 +107,15 @@ static const RDNA4Fmt *gm_fmt_bridge(const gm_fmt_info_t *info) {
 }
 
 GARNET_INTERNAL const RDNA4Fmt *rdna4_fmt(NSUInteger pf) {
-    return gm_fmt_bridge(gm_fmt_image_lookup((uint32_t)pf, RDNA4R.ok && RDNA4R.a8UnormNative, false));
+    return gm_fmt_bridge(gm_fmt_lookup((uint32_t)pf));
 }
 
 static const RDNA4Fmt *gm_fmt_for_desc(MTLTextureDescriptor *d) {
+    /* Sampled A8 atlases share their storage with R8 views. Native A8 can store alpha directly. */
+    const BOOL nativeA8 = RDNA4R.ok && RDNA4R.a8UnormNative &&
+        (d.usage & MTLTextureUsageShaderWrite) && !(d.usage & MTLTextureUsageRenderTarget);
     return gm_fmt_bridge(gm_fmt_image_lookup((uint32_t)d.pixelFormat,
-        RDNA4R.ok && RDNA4R.a8UnormNative, (d.usage & MTLTextureUsagePixelFormatView) != 0u));
+        nativeA8, (d.usage & MTLTextureUsagePixelFormatView) != 0u));
 }
 
 GARNET_INTERNAL const RDNA4Fmt *rdna4_fmt_ds(NSUInteger pf) {
@@ -691,10 +694,6 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
         return NO;
     }
     const BOOL isA8 = (d.pixelFormat == MTLPixelFormatA8Unorm);
-    if (isA8 && (d.usage & MTLTextureUsageRenderTarget)) {
-        if (err) *err = rdna4_err(44, @"A8Unorm render targets are unsupported");
-        return NO;
-    }
     BOOL isDS = (rdna4_fmt_ds(d.pixelFormat) != NULL);
     BOOL isBC = ((f->flags & RDNA4F_BC) != 0u);
     BOOL isCube = (d.textureType == MTLTextureTypeCube || d.textureType == MTLTextureTypeCubeArray);
@@ -1455,7 +1454,6 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d
                      iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane {
     if (!d || !iosurface) return nil;
-    if (d.pixelFormat == MTLPixelFormatA8Unorm && (d.usage & MTLTextureUsageRenderTarget)) return nil;
     const size_t planeCount = IOSurfaceGetPlaneCount(iosurface);
     if (plane >= (planeCount ?: 1u) || d.textureType != MTLTextureType2D ||
         d.depth != 1u || d.arrayLength != 1u || d.mipmapLevelCount != 1u || d.sampleCount != 1u)
@@ -1978,14 +1976,14 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
             viewAspect = f ? f->viewAspect : VK_IMAGE_ASPECT_DEPTH_BIT;
         }
     } else {
-        if (pf != root->_pf && (pf == MTLPixelFormatA8Unorm || root->_pf == MTLPixelFormatA8Unorm) &&
-            !(root->_usage & MTLTextureUsagePixelFormatView)) {
-            return nil;
-        }
         const RDNA4Fmt *rootFmt = root->_fmt ?: rdna4_fmt(root->_pf);
         if (!rootFmt) return nil;
         f = gm_fmt_bridge(gm_fmt_color_view_lookup((uint32_t)root->_pf, rootFmt->vk, (uint32_t)pf));
         if (!f) return nil;
+        if (f->vk != rootFmt->vk && (pf == MTLPixelFormatA8Unorm || root->_pf == MTLPixelFormatA8Unorm) &&
+            !(root->_usage & MTLTextureUsagePixelFormatView)) {
+            return nil;
+        }
         viewAspect = f->viewAspect;
     }
     if (!f) return nil;

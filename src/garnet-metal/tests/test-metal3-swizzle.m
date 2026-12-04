@@ -252,10 +252,10 @@ int main(int argc, char **argv) {
             checkVec4(got, expA8, tol, @"a8_aaa1");
 
             if (!reference) {
-                a8d.usage |= MTLTextureUsagePixelFormatView;
+                a8d.usage |= MTLTextureUsageRenderTarget;
                 a8d.swizzle = MTLTextureSwizzleChannelsDefault;
                 id<MTLTexture> atlas = [dev newTextureWithDescriptor:a8d];
-                require(atlas != nil, @"mutable A8 atlas missing");
+                require(atlas != nil, @"A8 atlas with combined usage missing");
                 const uint8_t rows[4][8] = {
                     {153, 153, 153, 153}, {153, 153, 153, 153},
                     {153, 153, 153, 153}, {153, 153, 153, 153},
@@ -267,16 +267,17 @@ int main(int argc, char **argv) {
                 checkVec4(got, expectedAlpha, tol, @"mutable_a8_alpha");
 
                 id<MTLTexture> redView = [atlas newTextureViewWithPixelFormat:MTLPixelFormatR8Unorm];
-                require(redView != nil, @"R8 view of mutable A8 missing");
+                require(redView != nil, @"R8 view of A8 atlas missing");
                 const float expectedRed[4] = {0.6f, 0.0f, 0.0f, 1.0f};
                 sampleTex(dev, q, pso, redView, got, @"a8_to_r8_view");
                 checkVec4(got, expectedRed, tol, @"a8_to_r8_view");
 
                 a8d.pixelFormat = MTLPixelFormatR8Unorm;
+                a8d.usage = MTLTextureUsageShaderRead;
                 id<MTLTexture> redAtlas = [dev newTextureWithDescriptor:a8d];
-                require(redAtlas != nil, @"mutable R8 atlas missing");
+                require(redAtlas != nil, @"R8 atlas missing");
                 id<MTLTexture> alphaView = [redAtlas newTextureViewWithPixelFormat:MTLPixelFormatA8Unorm];
-                require(alphaView != nil, @"A8 view of mutable R8 missing");
+                require(alphaView != nil, @"A8 view of R8 atlas missing");
                 id<MTLBuffer> staging = [dev newBufferWithLength:4 * 256 options:MTLResourceStorageModeShared];
                 require(staging != nil, @"A8 upload buffer missing");
                 for (NSUInteger row = 0; row < 4; row++)
