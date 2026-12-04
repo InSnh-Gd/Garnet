@@ -17,6 +17,7 @@
 #include <string.h>
 
 @interface RDNA4Texture () {
+@public
     BOOL _bufLinear;
     BOOL _linearSubmitted;
     BOOL _bufCopyInitialDirty;

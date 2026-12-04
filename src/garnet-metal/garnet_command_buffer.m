@@ -1622,8 +1622,10 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     pthread_mutex_unlock(&_retireMu);
 
     if (sumAttempts.count) {
-        NSError *sumFinishErr = nil;
-        (void)rdna4_argument_summary_owners_finish(sumAttempts, fenceOk, &sumFinishErr);
+        for (id attempt in sumAttempts) {
+            NSError *sumFinishErr = nil;
+            (void)rdna4_argument_summary_owners_finish(attempt, fenceOk, pser, &sumFinishErr);
+        }
     }
 
     uint64_t globalDoneSer = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
@@ -2243,8 +2245,10 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
         }
     }
     if (_argumentSummaryAttempts.count) {
-        NSError *sumErr = nil;
-        (void)rdna4_argument_summary_owners_finish(_argumentSummaryAttempts, ok, &sumErr);
+        for (id attempt in _argumentSummaryAttempts) {
+            NSError *sumErr = nil;
+            (void)rdna4_argument_summary_owners_finish(attempt, ok, _pser, &sumErr);
+        }
         [_argumentSummaryAttempts removeAllObjects];
     }
     _vk = VK_NULL_HANDLE;

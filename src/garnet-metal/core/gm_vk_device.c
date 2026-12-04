@@ -463,6 +463,7 @@ static void gm_vk_resolve_device_procs(gm_vk_dispatch_t *vk, VkInstance inst, Vk
     GM_RES_DEV(create_compute_pipelines, PFN_vkCreateComputePipelines, "vkCreateComputePipelines");
     GM_RES_DEV(destroy_pipeline, PFN_vkDestroyPipeline, "vkDestroyPipeline");
     GM_RES_DEV(create_descriptor_pool, PFN_vkCreateDescriptorPool, "vkCreateDescriptorPool");
+    GM_RES_DEV(reset_descriptor_pool, PFN_vkResetDescriptorPool, "vkResetDescriptorPool");
     GM_RES_DEV(destroy_descriptor_pool, PFN_vkDestroyDescriptorPool, "vkDestroyDescriptorPool");
     GM_RES_DEV(allocate_descriptor_sets, PFN_vkAllocateDescriptorSets, "vkAllocateDescriptorSets");
     GM_RES_DEV(update_descriptor_sets, PFN_vkUpdateDescriptorSets, "vkUpdateDescriptorSets");

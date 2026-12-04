@@ -11,6 +11,7 @@
 #include "garnet_heap_backing.h"
 
 @interface RDNA4Heap () {
+@public
     gm_heap_span_t *_placeSpans;
     size_t          _placeCount;
     size_t          _placeCap;

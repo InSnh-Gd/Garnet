@@ -266,6 +266,7 @@ typedef struct gm_vk_dispatch {
     PFN_vkCreateComputePipelines                     create_compute_pipelines;
     PFN_vkDestroyPipeline                            destroy_pipeline;
     PFN_vkCreateDescriptorPool                       create_descriptor_pool;
+    PFN_vkResetDescriptorPool                        reset_descriptor_pool;
     PFN_vkDestroyDescriptorPool                      destroy_descriptor_pool;
     PFN_vkAllocateDescriptorSets                     allocate_descriptor_sets;
     PFN_vkUpdateDescriptorSets                       update_descriptor_sets;

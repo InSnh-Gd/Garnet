@@ -367,14 +367,8 @@ typedef struct {
 #define RDNA4F_A8 (1u << 0)
 #define RDNA4F_BC (1u << 1)
 
-/* Dynamic render state dirty bits (used by native test-gpl.c / test-vkpool.c / render encoder). */
-enum {
-    GARNET_DYN_RAST      = (1u << 0),
-    GARNET_DYN_DEPTH     = (1u << 1),
-    GARNET_DYN_STENCIL_M = (1u << 2),
-    GARNET_DYN_DS_OP     = (1u << 3),
-    GARNET_DYN_ALL       = 0xFFu,
-};
+/* Dynamic render state dirty bits (canonical definitions live in garnet_vkpool.h). */
+#include "garnet_vkpool.h"
 
 /* Global pool facade (read by native .m units). */
 typedef struct {

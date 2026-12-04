@@ -64,15 +64,15 @@ typedef struct {
     uint64_t          sparse_lo;
     uint64_t          sparse_hi;
     _Atomic uintptr_t pipe;
-} gm_compute_pso_fast_slot_t;
+} gm_local_pso_fast_slot_t;
 
 typedef struct {
-    gm_compute_pso_fast_slot_t slots[GM_COMPUTE_PSO_FAST_SLOTS];
-    uint32_t                   count; /* Guarded by _lock on write; slots are write-once with release/acquire. */
-} gm_compute_pso_fast_t;
+    gm_local_pso_fast_slot_t slots[GM_COMPUTE_PSO_FAST_SLOTS];
+    uint32_t                 count; /* Guarded by _lock on write; slots are write-once with release/acquire. */
+} gm_local_pso_fast_t;
 
 @interface RDNA4ComputePipelineState () {
-    gm_compute_pso_fast_t _v4FastCache;
+    gm_local_pso_fast_t _v4FastCache;
 }
 @end
 
@@ -715,7 +715,7 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
     const uint8_t mrFlag = multiRegion ? 1u : 0u;
     if (fastEligible) {
         for (uint32_t fi = 0u; fi < GM_COMPUTE_PSO_FAST_SLOTS; ++fi) {
-            const gm_compute_pso_fast_slot_t *fs = &_v4FastCache.slots[fi];
+            const gm_local_pso_fast_slot_t *fs = &_v4FastCache.slots[fi];
             uintptr_t fp = atomic_load_explicit(&fs->pipe, memory_order_acquire);
             if (!fp) break;
             if (fs->local[0] == l[0] && fs->local[1] == l[1] && fs->local[2] == l[2] &&
@@ -864,7 +864,7 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
     if (v && fastEligible && _v4FastCache.count < GM_COMPUTE_PSO_FAST_SLOTS) {
         BOOL dup = NO;
         for (uint32_t fi = 0u; fi < _v4FastCache.count; ++fi) {
-            const gm_compute_pso_fast_slot_t *fs = &_v4FastCache.slots[fi];
+            const gm_local_pso_fast_slot_t *fs = &_v4FastCache.slots[fi];
             if (fs->local[0] == l[0] && fs->local[1] == l[1] && fs->local[2] == l[2] &&
                 fs->multi_region == mrFlag && fs->tg_count == tgCount && fs->tg0 == tg0Val &&
                 fs->sparse_lo == sparseLo && fs->sparse_hi == sparseHi) {
@@ -873,7 +873,7 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
             }
         }
         if (!dup) {
-            gm_compute_pso_fast_slot_t *fs = &_v4FastCache.slots[_v4FastCache.count];
+            gm_local_pso_fast_slot_t *fs = &_v4FastCache.slots[_v4FastCache.count];
             fs->local[0] = l[0];
             fs->local[1] = l[1];
             fs->local[2] = l[2];
