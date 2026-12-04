@@ -279,6 +279,7 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
 - (BOOL)rdna4TrySwitchToComputeQueue;
 - (void)rdna4PrepareBlitSegment;
 - (void)rdna4EnsureGfxSegment;
+- (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute concurrent:(BOOL)allowConcurrent indirect:(BOOL)indirect;
 - (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute concurrent:(BOOL)allowConcurrent;
 - (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute;
 - (void)rdna4FlushPendingBarrierForGraphics;

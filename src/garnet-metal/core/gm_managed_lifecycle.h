@@ -109,6 +109,13 @@ typedef struct {
     uint32_t                 buf_count;
     _Atomic uint32_t         any_dirty_count;
 
+    /* Device-global Managed upload timeline & drain/submit serialization. */
+    VkSemaphore              managed_timeline;
+    _Atomic uint64_t         managed_signal_seq;
+    _Atomic uint64_t         managed_completed_seq;
+    _Atomic uint32_t         prep_active;
+    pthread_mutex_t          submit_mu;
+
     /* Statistics for verification & telemetry. */
     uint64_t                 promotions_total;
     uint64_t                 demotions_clean;

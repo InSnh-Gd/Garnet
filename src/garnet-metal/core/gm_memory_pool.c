@@ -168,6 +168,7 @@ void gm_memory_pool_init(gm_memory_pool_t *p, gm_vk_device_t *vkd, uint64_t recy
     p->vkd = vkd;
     p->recycle_cap_bytes = recycle_cap ? recycle_cap : GM_POOL_RECYCLE_CAP_DEFAULT;
     gm_mutex_init(&p->pool_mu, GM_LOCK_RANK_POOL, "pool_mu");
+    pthread_mutex_init(&p->serial_mu, NULL);
     atomic_init(&p->alloc_total, 0ull);
     atomic_init(&p->vram_alloc_total, 0ull);
     atomic_init(&p->heap_reserved, 0ull);
@@ -370,26 +371,26 @@ void gm_memory_pool_destroy(gm_memory_pool_t *p) {
     free(p->slabs);
     p->slabs = NULL;
     p->nslabs = 0u;
+    gm_mutex_unlock(&p->pool_mu);
 
+    pthread_mutex_lock(&p->serial_mu);
     free(p->active_heap);
     p->active_heap = NULL;
     p->nactive = 0u;
     p->active_cap = 0u;
-    gm_mutex_unlock(&p->pool_mu);
+    p->min_active_serial = 0ull;
+    pthread_mutex_unlock(&p->serial_mu);
+
     gm_vk_destroy_list_run(p->vkd, &dlist);
     gm_retire_cb_list_run(&cbs);
+    pthread_mutex_destroy(&p->serial_mu);
     gm_mutex_destroy(&p->pool_mu);
 }
 
 static void gm_pool_advance_completed_locked(gm_memory_pool_t *p) {
     uint64_t watermark = p->max_completed_serial;
     if (p->nactive > 0u) {
-        const uint64_t *arr = p->active_heap ? p->active_heap : p->active_inline;
-        uint64_t min_active = arr[0];
-        for (size_t i = 1u; i < p->nactive; ++i) {
-            if (arr[i] < min_active) min_active = arr[i];
-        }
-        watermark = (min_active > 0ull) ? (min_active - 1ull) : 0ull;
+        watermark = (p->min_active_serial > 0ull) ? (p->min_active_serial - 1ull) : 0ull;
     }
     uint64_t cur = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
     while (watermark > cur) {
@@ -401,7 +402,7 @@ static void gm_pool_advance_completed_locked(gm_memory_pool_t *p) {
 
 uint64_t gm_memory_pool_next_serial(gm_memory_pool_t *p) {
     if (!p) return 0ull;
-    gm_mutex_lock(&p->pool_mu);
+    pthread_mutex_lock(&p->serial_mu);
     uint64_t ser = atomic_fetch_add_explicit(&p->submitted_serial, 1ull, memory_order_acq_rel) + 1ull;
     if (p->active_heap) {
         if (p->nactive == p->active_cap) {
@@ -425,40 +426,59 @@ uint64_t gm_memory_pool_next_serial(gm_memory_pool_t *p) {
             p->active_heap[p->nactive++] = ser;
         }
     }
-    gm_mutex_unlock(&p->pool_mu);
+    if (p->nactive == 1u || ser < p->min_active_serial) {
+        p->min_active_serial = ser;
+    }
+    pthread_mutex_unlock(&p->serial_mu);
     return ser;
 }
 
 void gm_memory_pool_complete_serial(gm_memory_pool_t *p, uint64_t completed) {
     if (!p || completed == 0ull) return;
-    gm_mutex_lock(&p->pool_mu);
+    pthread_mutex_lock(&p->serial_mu);
     if (completed > p->max_completed_serial)
         p->max_completed_serial = completed;
     uint64_t *arr = p->active_heap ? p->active_heap : p->active_inline;
+    bool removed = false;
     for (size_t i = 0u; i < p->nactive; ++i) {
         if (arr[i] == completed) {
             arr[i] = arr[p->nactive - 1u];
             p->nactive--;
+            removed = true;
             break;
         }
     }
+    if (p->nactive == 0u) {
+        p->min_active_serial = 0ull;
+    } else if (removed && completed == p->min_active_serial) {
+        uint64_t min_s = arr[0];
+        for (size_t i = 1u; i < p->nactive; ++i) {
+            if (arr[i] < min_s) min_s = arr[i];
+        }
+        p->min_active_serial = min_s;
+    }
     gm_pool_advance_completed_locked(p);
-    gm_mutex_unlock(&p->pool_mu);
+    pthread_mutex_unlock(&p->serial_mu);
 }
 
 static void gm_memory_pool_complete_all_up_to(gm_memory_pool_t *p, uint64_t up_to) {
     if (!p || up_to == 0ull) return;
-    gm_mutex_lock(&p->pool_mu);
+    pthread_mutex_lock(&p->serial_mu);
     if (up_to > p->max_completed_serial)
         p->max_completed_serial = up_to;
     uint64_t *arr = p->active_heap ? p->active_heap : p->active_inline;
     size_t keep = 0u;
+    uint64_t min_s = 0ull;
     for (size_t i = 0u; i < p->nactive; ++i) {
-        if (arr[i] > up_to) arr[keep++] = arr[i];
+        if (arr[i] > up_to) {
+            if (keep == 0u || arr[i] < min_s) min_s = arr[i];
+            arr[keep++] = arr[i];
+        }
     }
     p->nactive = keep;
+    p->min_active_serial = min_s;
     gm_pool_advance_completed_locked(p);
-    gm_mutex_unlock(&p->pool_mu);
+    pthread_mutex_unlock(&p->serial_mu);
 }
 
 void gm_memory_pool_account_logical(gm_memory_pool_t *p, int64_t delta_bytes) {

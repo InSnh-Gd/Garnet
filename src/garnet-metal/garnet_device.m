@@ -764,7 +764,7 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
     }
     return MTLArgumentBuffersTier2;
 }
-- (BOOL)areRasterOrderGroupsSupported { return RDNA4R.ok ? RDNA4R.orderedColorAccess : YES; }
+- (BOOL)areRasterOrderGroupsSupported { return RDNA4R.ok ? RDNA4R.fragInterlock : YES; }
 - (BOOL)areBarycentricCoordsSupported { return YES; }
 - (BOOL)supportsShaderBarycentricCoordinates { return YES; }
 - (BOOL)supportsPullModelInterpolation { return YES; }

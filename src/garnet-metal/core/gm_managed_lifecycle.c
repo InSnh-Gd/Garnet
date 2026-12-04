@@ -68,7 +68,27 @@ void gm_managed_mgr_init(gm_managed_mgr_t *mgr,
     mgr->pool = pool;
     mgr->working_set_bytes = working_set_bytes;
     gm_mutex_init(&mgr->mu, GM_LOCK_RANK_POOL, "managed_dirty_mu");
+    pthread_mutex_init(&mgr->submit_mu, NULL);
     atomic_init(&mgr->any_dirty_count, 0u);
+    atomic_init(&mgr->managed_signal_seq, 0ull);
+    atomic_init(&mgr->managed_completed_seq, 0ull);
+    atomic_init(&mgr->prep_active, 0u);
+
+    if (vkd && vkd->feats.timeline_semaphore && vkd->vk.create_semaphore) {
+        VkSemaphoreTypeCreateInfo tci = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+            .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+            .initialValue = 0ull,
+        };
+        VkSemaphoreCreateInfo sci = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+            .pNext = &tci,
+        };
+        VkSemaphore sem = VK_NULL_HANDLE;
+        if (vkd->vk.create_semaphore(vkd->dev, &sci, NULL, &sem) == VK_SUCCESS) {
+            mgr->managed_timeline = sem;
+        }
+    }
 
     mgr->dualcopy_enabled = !gm_mgr_env_zero(vkd, "GARNET_MANAGED_DUALCOPY");
     /* Eager dual-copy VRAM allocation is default ON for >= 64 KiB Managed buffers;
@@ -103,6 +123,11 @@ void gm_managed_mgr_init(gm_managed_mgr_t *mgr,
 
 void gm_managed_mgr_destroy(gm_managed_mgr_t *mgr) {
     if (!mgr) return;
+    if (mgr->managed_timeline != VK_NULL_HANDLE && mgr->vkd && mgr->vkd->vk.destroy_semaphore) {
+        mgr->vkd->vk.destroy_semaphore(mgr->vkd->dev, mgr->managed_timeline, NULL);
+        mgr->managed_timeline = VK_NULL_HANDLE;
+    }
+    pthread_mutex_destroy(&mgr->submit_mu);
     gm_mutex_destroy(&mgr->mu);
     memset(mgr, 0, sizeof(*mgr));
 }
@@ -310,8 +335,9 @@ VkDeviceAddress gm_managed_pin_bda(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
     uint8_t expected = GM_BDA_UNPINNED;
     if (atomic_compare_exchange_strong_explicit(&buf->bda_pin_state, &expected, GM_BDA_PINNING,
                                                 memory_order_acq_rel, memory_order_acquire)) {
-        /* Wait for any in-flight demotion to settle before freezing GPU VA forever. */
-        if (mgr) {
+        /* Wait for any in-flight demotion to settle before freezing GPU VA forever.
+         * Fast-path: non-dualcopy or sub-threshold buffers never promote/demote. */
+        if (mgr && mgr->dualcopy_enabled && buf->length >= GM_MANAGED_MIN_BYTES) {
             for (;;) {
                 gm_mutex_lock(&mgr->mu);
                 bool busy = buf->demoting || buf->promoting;

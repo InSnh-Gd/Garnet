@@ -1666,15 +1666,24 @@ struct garnet_vcn5_session {
     enum garnet_vcn5_fallback_reason fallback_reason;
 };
 
-static enum garnet_vcn5_status ensure_pooled_bo(struct garnet_vcn5_client *c,
-                                                struct garnet_vcn5_bo *bo,
-                                                uint64_t min_size,
-                                                uint64_t align) {
+static enum garnet_vcn5_status ensure_pooled_bo_flags(struct garnet_vcn5_client *c,
+                                                      struct garnet_vcn5_bo *bo,
+                                                      uint64_t min_size,
+                                                      uint64_t align,
+                                                      uint32_t vm_flags) {
     if (bo->active && bo->size >= min_size) return GARNET_VCN5_OK;
     if (bo->active) garnet_vcn5_bo_free(c, bo);
     return garnet_vcn5_bo_alloc(c, min_size, align, RDNA4N_GEM_DOMAIN_GTT,
                                 RDNA4N_GEM_CPU_ACCESS_REQUIRED,
-                                RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE, bo);
+                                vm_flags, bo);
+}
+
+static enum garnet_vcn5_status ensure_pooled_bo(struct garnet_vcn5_client *c,
+                                                struct garnet_vcn5_bo *bo,
+                                                uint64_t min_size,
+                                                uint64_t align) {
+    return ensure_pooled_bo_flags(c, bo, min_size, align,
+                                  RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE);
 }
 
 static void release_slot_callbacks(struct garnet_vcn5_session_slot *s) {
@@ -1895,7 +1904,8 @@ enum garnet_vcn5_status garnet_vcn5_session_open(const struct garnet_vcn5_profil
     if (st == GARNET_VCN5_OK) {
         st = garnet_vcn5_bo_alloc(client, GARNET_VCN5_SLOT_IB_BYTES, GARNET_VCN5_PAGE_ALIGN,
                                   RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_CPU_ACCESS_REQUIRED,
-                                  RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE,
+                                  RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE |
+                                  RDNA4N_VM_PAGE_EXECUTABLE,
                                   &s->session_ib_bo);
     }
     if (st == GARNET_VCN5_OK && profile->direction == GARNET_VCN5_DIR_DECODE) {
@@ -2199,8 +2209,9 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_decode(struct garnet_vcn5_ses
     const uint64_t bs_alloc = align_up_u64((uint64_t)job->bitstream_bytes + 4096ull, GARNET_VCN5_PAGE_ALIGN);
     const uint64_t tgt_alloc = align_up_u64(target_bytes, GARNET_VCN5_PAGE_ALIGN);
 
-    enum garnet_vcn5_status st = ensure_pooled_bo(session->client, &s->ib_bo,
-                                                  GARNET_VCN5_SLOT_IB_BYTES, GARNET_VCN5_PAGE_ALIGN);
+    enum garnet_vcn5_status st = ensure_pooled_bo_flags(
+        session->client, &s->ib_bo, GARNET_VCN5_SLOT_IB_BYTES, GARNET_VCN5_PAGE_ALIGN,
+        RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE | RDNA4N_VM_PAGE_EXECUTABLE);
     if (st == GARNET_VCN5_OK)
         st = ensure_pooled_bo(session->client, &s->msg_bo, GARNET_VCN5_SLOT_MSG_BYTES, GARNET_VCN5_PAGE_ALIGN);
     if (st == GARNET_VCN5_OK)
@@ -2425,8 +2436,9 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_encode(struct garnet_vcn5_ses
                                  ? (uint32_t)align_up_u64(job->out_bitstream_capacity, GARNET_VCN5_PAGE_ALIGN)
                                  : GARNET_VCN5_ENC_BS_MIN_BYTES;
 
-    enum garnet_vcn5_status st = ensure_pooled_bo(session->client, &s->ib_bo,
-                                                  GARNET_VCN5_SLOT_IB_BYTES, GARNET_VCN5_PAGE_ALIGN);
+    enum garnet_vcn5_status st = ensure_pooled_bo_flags(
+        session->client, &s->ib_bo, GARNET_VCN5_SLOT_IB_BYTES, GARNET_VCN5_PAGE_ALIGN,
+        RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE | RDNA4N_VM_PAGE_EXECUTABLE);
     if (st == GARNET_VCN5_OK)
         st = ensure_pooled_bo(session->client, &s->target_bo, in_total, GARNET_VCN5_PAGE_ALIGN);
     if (st == GARNET_VCN5_OK)

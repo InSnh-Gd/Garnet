@@ -781,6 +781,9 @@ GARNET_INTERNAL id _Nullable rdna4_mtl4_archive_new(id device, NSURL * _Nullable
                                                                                              descriptor:descriptor
                                                                                                   error:error];
 }
+- (nullable id<MTL4PipelineDataSetSerializer>)newPipelineDataSetSerializerWithDescriptor:(MTL4PipelineDataSetSerializerDescriptor *)descriptor API_AVAILABLE(macos(26.0)) {
+    return [self newPipelineDataSetSerializerWithDescriptor:descriptor error:NULL];
+}
 #endif
 @end
 

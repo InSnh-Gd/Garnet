@@ -1306,11 +1306,17 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
         }
 
         /* Dedicated upload command buffer when any dual-copy Managed buffer has dirty ranges,
-         * allocated on the same queue family as _vk so [managed_init, linear_init, vk] submit together. */
+         * allocated on the same queue family as _vk so [managed_init, linear_init, vk] submit together.
+         * Hold managedMgr.submit_mu from dirty drain through vkQueueSubmit so no concurrent CB
+         * on another queue can observe any_dirty_count==0 and overtake an unsubmitted upload. */
+        BOOL heldManagedSubmitMu = NO;
         if (atomic_load_explicit(&RDNA4R.managedMgr.any_dirty_count, memory_order_acquire) > 0u) {
             VkCommandPool upPool = VK_NULL_HANDLE;
             VkCommandBuffer upCmd = [_q rdna4AllocCmdFromPool:&upPool compute:useCompQ];
             if (upCmd != VK_NULL_HANDLE) {
+                atomic_fetch_add_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+                pthread_mutex_lock(&RDNA4R.managedMgr.submit_mu);
+                heldManagedSubmitMu = YES;
                 VkCommandBufferBeginInfo bi = {
                     .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                     .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
@@ -1325,9 +1331,15 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
                         _uploadVk = upCmd;
                         _uploadPool = upPool;
                     } else {
+                        pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
+                        atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+                        heldManagedSubmitMu = NO;
                         [_q rdna4FreeCmd:upCmd pool:upPool];
                     }
                 } else {
+                    pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
+                    atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+                    heldManagedSubmitMu = NO;
                     [_q rdna4FreeCmd:upCmd pool:upPool];
                 }
             }
@@ -1363,6 +1375,11 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
         }
 
         if (_eventSegments.count > 0u) {
+            if (heldManagedSubmitMu) {
+                pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
+                atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+                heldManagedSubmitMu = NO;
+            }
             if (![self rdna4SealCurrentEventSegment]) {
                 [self rdna4FailAllEventSegmentSignalsFrom:0];
                 gm_cb_signal_available(self);
@@ -1402,6 +1419,10 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
                 /* Prepend in reverse order so execution runs: _uploadVk -> _linearInitVk -> segments. */
                 if (_linearInitVk != VK_NULL_HANDLE) {
                     if (!gm_cb_seg_prepend_radv(&_segQueue, _linearInitVk)) {
+                        if (heldManagedSubmitMu) {
+                            pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
+                            atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+                        }
                         [self rdna4Fail:rdna4_err(52, @"failed to enqueue linear init before PM4")];
                         rdna4_event_fail_signals(_pendingEventSignals);
                         if (err) *err = _encErr;
@@ -1410,6 +1431,10 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
                 }
                 if (_uploadVk != VK_NULL_HANDLE) {
                     if (!gm_cb_seg_prepend_radv(&_segQueue, _uploadVk)) {
+                        if (heldManagedSubmitMu) {
+                            pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
+                            atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+                        }
                         [self rdna4Fail:rdna4_err(52, @"failed to enqueue managed upload before PM4")];
                         rdna4_event_fail_signals(_pendingEventSignals);
                         if (err) *err = _encErr;
@@ -1421,16 +1446,29 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
                     uint64_t upTok = 0ull;
                     if (gm_cb_submit_radv_seg(&segCtx, _uploadVk, &upTok) != 0 ||
                         gm_cb_wait_radv_seg(&segCtx, upTok) != 0) {
+                        if (heldManagedSubmitMu) {
+                            pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
+                            atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+                        }
                         [self rdna4Fail:rdna4_err(52, @"managed upload submit before PM4 failed")];
                         rdna4_event_fail_signals(_pendingEventSignals);
                         if (err) *err = _encErr;
                         return NO;
+                    }
+                    if (heldManagedSubmitMu) {
+                        pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
+                        atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+                        heldManagedSubmitMu = NO;
                     }
                 }
                 if (_linearInitVk != VK_NULL_HANDLE) {
                     uint64_t linTok = 0ull;
                     if (gm_cb_submit_radv_seg(&segCtx, _linearInitVk, &linTok) != 0 ||
                         gm_cb_wait_radv_seg(&segCtx, linTok) != 0) {
+                        if (heldManagedSubmitMu) {
+                            pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
+                            atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+                        }
                         [self rdna4Fail:rdna4_err(52, @"linear init submit before PM4 failed")];
                         rdna4_event_fail_signals(_pendingEventSignals);
                         if (err) *err = _encErr;
@@ -1443,6 +1481,10 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
                 if (RDNA4R.coreDev.vk.end_command_buffer) {
                     VkResult er = RDNA4R.coreDev.vk.end_command_buffer(_vk);
                     if (er != VK_SUCCESS) {
+                        if (heldManagedSubmitMu) {
+                            pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
+                            atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+                        }
                         [self rdna4Fail:rdna4_err(52, [NSString stringWithFormat:@"vkEndCommandBuffer failed: %d", er])];
                         rdna4_event_fail_signals(_pendingEventSignals);
                         if (err) *err = _encErr;
@@ -1450,6 +1492,10 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
                     }
                 }
                 if (!gm_cb_seg_push_radv(&_segQueue, _vk)) {
+                    if (heldManagedSubmitMu) {
+                        pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
+                        atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+                    }
                     [self rdna4Fail:rdna4_err(52, @"failed to enqueue trailing RADV segment")];
                     rdna4_event_fail_signals(_pendingEventSignals);
                     gm_cb_signal_available(self);
@@ -1483,6 +1529,11 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
             if (useGpuTl) {
                 pthread_mutex_unlock(&_q->_commitMu);
             }
+            if (heldManagedSubmitMu) {
+                pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
+                atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+                heldManagedSubmitMu = NO;
+            }
             _tailRadvFence = segCtx.activeFence;
             if (qst != GM_PM4_OK) {
                 [self rdna4Fail:rdna4_err(52, [NSString stringWithFormat:@"ordered PM4/RADV submit failed: %d", (int)qst])];
@@ -1512,6 +1563,10 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
                 if (RDNA4R.coreDev.vk.end_command_buffer) {
                     VkResult er = RDNA4R.coreDev.vk.end_command_buffer(_vk);
                     if (er != VK_SUCCESS) {
+                        if (heldManagedSubmitMu) {
+                            pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
+                            atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+                        }
                         [self rdna4Fail:rdna4_err(52, [NSString stringWithFormat:@"vkEndCommandBuffer failed: %d", er])];
                         rdna4_event_fail_signals(_pendingEventSignals);
                         if (err) *err = _encErr;
@@ -1519,6 +1574,15 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
                     }
                 }
                 _ended = YES;
+            }
+
+            /* If another thread drained a Managed dirty range and is submitting its upload CB,
+             * wait for it to publish managed_signal_seq before sampling wait_managed_val. */
+            if (!heldManagedSubmitMu &&
+                atomic_load_explicit(&RDNA4R.managedMgr.prep_active, memory_order_acquire) > 0u &&
+                (_core.touched_count > 0u || _core.needs_global_managed_drain || _core.uses_indirect_argbuf_or_rt)) {
+                pthread_mutex_lock(&RDNA4R.managedMgr.submit_mu);
+                pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
             }
 
             /* Serialize cross-queue wait sampling + gm_cmd_sched_submit + timeline FIFO enqueue
@@ -1548,6 +1612,11 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
                     nanosleep(&ts, NULL);
                 }
                 pthread_mutex_lock(&_q->_commitMu);
+            }
+            if (heldManagedSubmitMu) {
+                pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
+                atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+                heldManagedSubmitMu = NO;
             }
             if (r != VK_SUCCESS) {
                 pthread_mutex_unlock(&_q->_commitMu);
@@ -2411,22 +2480,30 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
     return dirty != 0u;
 }
 
-- (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute concurrent:(BOOL)allowConcurrent {
+- (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute concurrent:(BOOL)allowConcurrent indirect:(BOOL)indirect {
     if (cmd == VK_NULL_HANDLE) return;
     uint32_t dirty = _pendingBarrierMask;
     if (allowConcurrent) dirty &= ~GARNET_SEG_DIRTY_COMPUTE;
     if (forceCompute) dirty |= GARNET_SEG_DIRTY_COMPUTE;
     if (!dirty) return;
+    VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    VkAccessFlags dstAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT;
+    if (indirect) {
+        dstStage |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+        dstAccess |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    }
     gm_cb_emit_pending_barrier(
-        cmd, dirty,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT,
+        cmd, dirty, dstStage, dstAccess,
         _core.uses_compute_queue ? YES : NO);
     _pendingBarrierMask &= ~dirty;
 }
 
+- (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute concurrent:(BOOL)allowConcurrent {
+    [self rdna4FlushPendingBarrierForCompute:cmd forceCompute:forceCompute concurrent:allowConcurrent indirect:NO];
+}
+
 - (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute {
-    [self rdna4FlushPendingBarrierForCompute:cmd forceCompute:forceCompute concurrent:NO];
+    [self rdna4FlushPendingBarrierForCompute:cmd forceCompute:forceCompute concurrent:NO indirect:NO];
 }
 
 - (void)rdna4FlushPendingBarrierForTransferPreserveNative:(BOOL)preserveNative {
@@ -2594,8 +2671,19 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
             RDNA4Buffer *rb = st->buf[slot].b;
             RDNA4Buffer *useBuf = rb ?: rdna4_dummy_buffer(_dev);
             VkBuffer vkb = useBuf ? [useBuf vkBuffer] : VK_NULL_HANDLE;
-            VkDeviceSize off = rb ? (VkDeviceSize)st->buf[slot].off : 0u;
-            VkDeviceSize rng = rb ? VK_WHOLE_SIZE : 256u;
+            VkDeviceSize off = rb ? ((VkDeviceSize)[rb rdna4VkOffset] + (VkDeviceSize)st->buf[slot].off) : 0u;
+            VkDeviceSize rng = 256u;
+            if (rb) {
+                uint64_t len = (uint64_t)[rb length];
+                uint64_t rem = (st->buf[slot].off < len) ? (len - st->buf[slot].off) : 16ull;
+                if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+                    uint64_t cap = RDNA4R.lim.maxUniformBufferRange ?: 65536ull;
+                    rng = (VkDeviceSize)(rem > cap ? cap : rem);
+                } else {
+                    uint64_t cap = RDNA4R.lim.maxStorageBufferRange ?: rem;
+                    rng = (VkDeviceSize)(rem > cap ? cap : rem);
+                }
+            }
             binfo[nw] = (VkDescriptorBufferInfo){ .buffer = vkb, .offset = off, .range = rng };
             writes[nw] = (VkWriteDescriptorSet){
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,

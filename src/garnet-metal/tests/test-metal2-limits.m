@@ -193,7 +193,7 @@ static void testCapabilityQueries(id<MTLDevice> dev) {
     NSUInteger iosAlign = [dev respondsToSelector:@selector(iosurfaceTextureAlignmentBytes)]
         ? ((NSUInteger (*)(id, SEL))objc_msgSend)(dev, @selector(iosurfaceTextureAlignmentBytes))
         : 0;
-    check(iosAlign == 32, @"iosurfaceTextureAlignmentBytes == 32");
+    check(iosAlign == 256, @"iosurfaceTextureAlignmentBytes == 256");
     check(dev.maxBufferLength > 0 && dev.recommendedMaxWorkingSetSize >= dev.maxBufferLength,
           @"L22 maxBufferLength & recommendedMaxWorkingSetSize valid");
 }

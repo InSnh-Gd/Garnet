@@ -683,9 +683,31 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
     BOOL isDS = (rdna4_fmt_ds(d.pixelFormat) != NULL);
     BOOL isBC = ((f->flags & RDNA4F_BC) != 0u);
     BOOL isCube = (d.textureType == MTLTextureTypeCube || d.textureType == MTLTextureTypeCubeArray);
+    BOOL is1D = (d.textureType == MTLTextureType1D || d.textureType == MTLTextureType1DArray);
+    BOOL is3D = (d.textureType == MTLTextureType3D);
+    if (d.width == 0 || d.height == 0 || d.depth == 0 || d.arrayLength == 0 ||
+        (is1D && (d.height != 1 || d.depth != 1)) ||
+        (!is3D && d.depth != 1) ||
+        (isCube && d.width != d.height)) {
+        if (err) *err = rdna4_err(40, @"invalid texture dimensions");
+        return NO;
+    }
     uint32_t layers = (uint32_t)(d.arrayLength ? d.arrayLength : 1u);
     if (isCube) layers *= 6u;
     uint32_t samples = (uint32_t)(d.sampleCount ?: 1u);
+    if (RDNA4R.ok) {
+        const VkPhysicalDeviceLimits *lim = &RDNA4R.lim;
+        if (layers > lim->maxImageArrayLayers ||
+            (is1D && d.width > lim->maxImageDimension1D) ||
+            (is3D && (d.width > lim->maxImageDimension3D || d.height > lim->maxImageDimension3D ||
+                      d.depth > lim->maxImageDimension3D)) ||
+            (isCube && d.width > lim->maxImageDimensionCube) ||
+            (!is1D && !is3D && !isCube &&
+             (d.width > lim->maxImageDimension2D || d.height > lim->maxImageDimension2D))) {
+            if (err) *err = rdna4_err(40, @"texture dimensions exceed device limits");
+            return NO;
+        }
+    }
 
     VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     MTLTextureUsage mu = d.usage;
@@ -791,6 +813,22 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
         .pQueueFamilyIndices = concurrentImg ? g_concurrentImgQfis : NULL,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
+    if (RDNA4R.ok && RDNA4R.coreDev.vk.get_pd_image_format_properties) {
+        VkImageFormatProperties ifp;
+        memset(&ifp, 0, sizeof(ifp));
+        VkResult ifr = RDNA4R.coreDev.vk.get_pd_image_format_properties(
+            RDNA4R.pd, f->vk, plan->create.imageType, VK_IMAGE_TILING_OPTIMAL, usage, flags, &ifp);
+        if (ifr != VK_SUCCESS ||
+            plan->create.extent.width > ifp.maxExtent.width ||
+            plan->create.extent.height > ifp.maxExtent.height ||
+            plan->create.extent.depth > ifp.maxExtent.depth ||
+            plan->create.arrayLayers > ifp.maxArrayLayers ||
+            plan->create.mipLevels > ifp.maxMipLevels ||
+            ((ifp.sampleCounts & (VkSampleCountFlags)samples) == 0u)) {
+            if (err) *err = rdna4_err(40, @"texture descriptor unsupported by device format limits");
+            return NO;
+        }
+    }
     /* Supply VkImageFormatListCreateInfo for sRGB/linear mutable pairs so RADV keeps GFX12 DCC enabled. */
     if ((flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && f->srgb != VK_FORMAT_UNDEFINED &&
         !(mu & MTLTextureUsagePixelFormatView)) {

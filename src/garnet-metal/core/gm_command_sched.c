@@ -237,7 +237,9 @@ uint32_t gm_cmd_sched_elide_superseded_disp(gm_cmd_sched_t *s, uint32_t sid, uin
 }
 
 static uint32_t gm_emit_buf_dirty_copies_locked(gm_cmd_sched_t *s, gm_managed_buf_t *b,
-                                                VkCommandBuffer upload_cmd) {
+                                                VkCommandBuffer upload_cmd,
+                                                bool is_compute_queue,
+                                                bool *emitted_pre_barrier) {
     if (!s || !s->managed_mgr || !b || !b->managed_dual) return 0u;
     uint32_t total = 0u;
     while (b->dirty.count > 0u) {
@@ -245,6 +247,22 @@ static uint32_t gm_emit_buf_dirty_copies_locked(gm_cmd_sched_t *s, gm_managed_bu
         uint32_t n = gm_managed_drain_buf_dirty_locked(s->managed_mgr, b, ranges, GARNET_MANAGED_MAX_RANGES);
         if (n == 0u) break;
         if (upload_cmd != VK_NULL_HANDLE && s->vkd && s->vkd->vk.cmd_copy_buffer) {
+            if (emitted_pre_barrier && !*emitted_pre_barrier && s->vkd->vk.cmd_pipeline_barrier) {
+                /* Pre-transfer WAR/WAW barrier so prior in-flight GPU reads/writes finish before
+                 * shadow->vram copy overwrites VRAM. */
+                VkMemoryBarrier pre = {
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                };
+                VkPipelineStageFlags pre_src = is_compute_queue
+                    ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
+                    : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                s->vkd->vk.cmd_pipeline_barrier(upload_cmd, pre_src,
+                                                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                                0u, 1u, &pre, 0u, NULL, 0u, NULL);
+                *emitted_pre_barrier = true;
+            }
             VkBufferCopy copies[GARNET_MANAGED_MAX_RANGES];
             for (uint32_t i = 0u; i < n; ++i) {
                 copies[i] = (VkBufferCopy){
@@ -262,10 +280,12 @@ static uint32_t gm_emit_buf_dirty_copies_locked(gm_cmd_sched_t *s, gm_managed_bu
 }
 
 static uint32_t gm_emit_buf_dirty_copies(gm_cmd_sched_t *s, gm_managed_buf_t *b,
-                                         VkCommandBuffer upload_cmd) {
+                                         VkCommandBuffer upload_cmd,
+                                         bool is_compute_queue,
+                                         bool *emitted_pre_barrier) {
     if (!s || !s->managed_mgr || !b || !b->managed_dual) return 0u;
     gm_mutex_lock(&s->managed_mgr->mu);
-    uint32_t n = gm_emit_buf_dirty_copies_locked(s, b, upload_cmd);
+    uint32_t n = gm_emit_buf_dirty_copies_locked(s, b, upload_cmd, is_compute_queue, emitted_pre_barrier);
     gm_mutex_unlock(&s->managed_mgr->mu);
     return n;
 }
@@ -277,13 +297,15 @@ uint32_t gm_cmd_sched_prepare_managed_uploads(gm_cmd_sched_t *s, gm_cb_state_t *
         return 0u;
 
     uint32_t total_ranges = 0u;
+    bool emitted_pre = false;
     if (cb->needs_global_managed_drain || cb->uses_indirect_argbuf_or_rt) {
         /* Fail closed: iterate the ENTIRE managed list under managed_mgr->mu (no 256 cap, no UAF). */
         s->managed_global_flushes++;
         gm_mutex_lock(&s->managed_mgr->mu);
         for (gm_managed_buf_t *b = s->managed_mgr->head; b; b = b->next) {
             if (b->managed_dual && b->dirty.count > 0u)
-                total_ranges += gm_emit_buf_dirty_copies_locked(s, b, upload_cmd);
+                total_ranges += gm_emit_buf_dirty_copies_locked(
+                    s, b, upload_cmd, cb->uses_compute_queue, &emitted_pre);
         }
         gm_mutex_unlock(&s->managed_mgr->mu);
     } else {
@@ -291,7 +313,8 @@ uint32_t gm_cmd_sched_prepare_managed_uploads(gm_cmd_sched_t *s, gm_cb_state_t *
         s->managed_cb_scoped_flushes++;
         gm_managed_buf_t **arr = cb->touched_heap ? cb->touched_heap : cb->touched_inline;
         for (uint32_t i = 0u; i < cb->touched_count; ++i) {
-            total_ranges += gm_emit_buf_dirty_copies(s, arr[i], upload_cmd);
+            total_ranges += gm_emit_buf_dirty_copies(
+                s, arr[i], upload_cmd, cb->uses_compute_queue, &emitted_pre);
         }
     }
 
@@ -371,6 +394,40 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
     }
     gm_cb_release_encode_refs(cb);
 
+    const bool use_global_mgd = (s->managed_mgr != NULL && s->managed_mgr->managed_timeline != VK_NULL_HANDLE);
+    VkSemaphore mgd_sem = use_global_mgd ? s->managed_mgr->managed_timeline : s->managed_timeline;
+    _Atomic uint64_t *mgd_seq = use_global_mgd ? &s->managed_mgr->managed_signal_seq : &s->managed_signal_seq;
+
+    /* Cross-queue / cross-MTLCommandQueue Managed upload coherency: sample prior global
+     * Managed upload timeline before signaling this CB's own upload. */
+    if (mgd_sem != VK_NULL_HANDLE &&
+        (cb->touched_count > 0u || cb->needs_global_managed_drain || cb->uses_indirect_argbuf_or_rt)) {
+        uint64_t cur_mgd = atomic_load_explicit(mgd_seq, memory_order_acquire);
+        if (cur_mgd > 0ull) {
+            uint64_t done_mgd = use_global_mgd
+                ? atomic_load_explicit(&s->managed_mgr->managed_completed_seq, memory_order_acquire)
+                : 0ull;
+            if (cur_mgd > done_mgd && s->vkd->vk.get_semaphore_counter_value) {
+                uint64_t hw_val = 0ull;
+                if (s->vkd->vk.get_semaphore_counter_value(s->vkd->dev, mgd_sem, &hw_val) == VK_SUCCESS &&
+                    hw_val > done_mgd) {
+                    done_mgd = hw_val;
+                    if (use_global_mgd) {
+                        uint64_t prev = atomic_load_explicit(&s->managed_mgr->managed_completed_seq,
+                                                             memory_order_relaxed);
+                        while (hw_val > prev &&
+                               !atomic_compare_exchange_weak_explicit(
+                                   &s->managed_mgr->managed_completed_seq, &prev, hw_val,
+                                   memory_order_release, memory_order_relaxed)) {}
+                    }
+                }
+            }
+            if (cur_mgd > done_mgd && cur_mgd > cb->wait_managed_val) {
+                cb->wait_managed_val = cur_mgd;
+            }
+        }
+    }
+
     VkSemaphore wait_sems[3];
     uint64_t wait_vals[3];
     VkPipelineStageFlags wait_stages[3];
@@ -387,10 +444,12 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
         wait_stages[nwaits] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         nwaits++;
     }
-    if (cb->wait_managed_val > 0ull && s->managed_timeline != VK_NULL_HANDLE) {
-        wait_sems[nwaits] = s->managed_timeline;
+    if (cb->wait_managed_val > 0ull && mgd_sem != VK_NULL_HANDLE) {
+        wait_sems[nwaits] = mgd_sem;
         wait_vals[nwaits] = cb->wait_managed_val;
-        wait_stages[nwaits] = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        wait_stages[nwaits] = cb->uses_compute_queue
+            ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
+            : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         nwaits++;
     }
 
@@ -403,9 +462,9 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
         sig_vals[nsigs] = sig_val;
         nsigs++;
     }
-    if (cb->managed_init_cmd != VK_NULL_HANDLE && s->managed_timeline != VK_NULL_HANDLE) {
-        uint64_t mseq = atomic_fetch_add_explicit(&s->managed_signal_seq, 1ull, memory_order_acq_rel) + 1ull;
-        sig_sems[nsigs] = s->managed_timeline;
+    if (cb->managed_init_cmd != VK_NULL_HANDLE && mgd_sem != VK_NULL_HANDLE) {
+        uint64_t mseq = atomic_fetch_add_explicit(mgd_seq, 1ull, memory_order_acq_rel) + 1ull;
+        sig_sems[nsigs] = mgd_sem;
         sig_vals[nsigs] = mseq;
         nsigs++;
     }

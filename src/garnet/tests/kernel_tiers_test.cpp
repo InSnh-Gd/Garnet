@@ -315,11 +315,14 @@ static void test_timeline_monotonic_export_hol_dos_and_pm4() {
           "PM4 WAIT_REG_MEM64 (0x93) encodes 64-bit GEQ memory poll accurately");
 
     uint32_t relPkt[GARNET_PM4_RELEASE_MEM64_DW]{};
+    const uint32_t expectDw1 = 0x14u | (5u << 8) | (1u << 14) | (1u << 15) |
+                               (1u << 20) | (1u << 21) | (1u << 22) | (3u << 25);
     check(garnet_pm4_release_mem64(relPkt, 0x123456789ABCDEF0ull, 0x0000000300000099ull, true) == GARNET_PM4_RELEASE_MEM64_DW &&
           relPkt[0] == ((3u << 30) | (6u << 16) | (0x49u << 8)) &&
+          relPkt[1] == expectDw1 &&
           relPkt[3] == 0x9ABCDEF0u && relPkt[4] == 0x12345678u &&
           relPkt[5] == 0x00000099u && relPkt[6] == 0x00000003u,
-          "PM4 RELEASE_MEM encodes 64-bit EOP WB write + interrupt accurately");
+          "PM4 RELEASE_MEM encodes 64-bit EOP WB write + cache inv + interrupt accurately");
 
     TimelineTestHarness h;
     h.setup();

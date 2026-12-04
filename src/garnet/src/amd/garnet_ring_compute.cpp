@@ -116,6 +116,12 @@ IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, co
             if (wn == 0u) return kIOReturnBadArgument;
             k += wn;
         }
+        // Invalidate GL2/GL1/GLV/GLK/GLM/GLI after cross-ring waits so MEC sees prior GFX writes.
+        if (nWaits > 0u) {
+            const uint32_t an = rdna4native::s1c::buffer_build_gl2_inv(pkt + k, 448u - k);
+            if (an == 0u) return kIOReturnBadArgument;
+            k += an;
+        }
 
         for (uint32_t i = 0u; i < nIbs; ++i) {
             if (k + 4u > 448u) return kIOReturnBadArgument;

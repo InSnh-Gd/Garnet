@@ -104,8 +104,10 @@ static inline uint32_t garnet_pm4_release_mem64(uint32_t out[GARNET_PM4_RELEASE_
                                                 bool interrupt) {
     if (!out || wb_gpu_addr == 0ull || (wb_gpu_addr & 7ull) != 0ull) return 0u;
     out[0] = (3u << 30) | (6u << 16) | (0x49u << 8);
-    /* CACHE_FLUSH_AND_INV_TS(0x14) | EVENT_INDEX(5) | GL2_WB(1<<21) | GCR_SEQ(1<<22) | CACHE_POLICY_BYPASS(3<<25). */
-    out[1] = 0x14u | (5u << 8) | (1u << 21) | (1u << 22) | (3u << 25);
+    /* CACHE_FLUSH_AND_INV_TS(0x14) | EVENT_INDEX(5) | GLV_INV(1<<14) | GL1_INV(1<<15) |
+     * GL2_INV(1<<20) | GL2_WB(1<<21) | GCR_SEQ(1<<22) | CACHE_POLICY_BYPASS(3<<25). */
+    out[1] = 0x14u | (5u << 8) | (1u << 14) | (1u << 15) |
+             (1u << 20) | (1u << 21) | (1u << 22) | (3u << 25);
     /* DATA_SEL=2 (64-bit) | INT_SEL=(2 if interrupt else 0). */
     out[2] = (2u << 29) | ((interrupt ? 2u : 0u) << 24);
     out[3] = (uint32_t)(wb_gpu_addr & 0xFFFFFFF8ull);

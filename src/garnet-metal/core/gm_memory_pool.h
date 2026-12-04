@@ -137,10 +137,12 @@ typedef struct {
 
     _Atomic uint64_t     submitted_serial;
     _Atomic uint64_t     completed_serial;
+    pthread_mutex_t      serial_mu;        /* Leaf lock: active serial tracking (off pool_mu) */
     uint64_t             active_inline[64];
     uint64_t            *active_heap;
     size_t               nactive;
     size_t               active_cap;
+    uint64_t             min_active_serial;
     uint64_t             max_completed_serial;
 
     uint64_t             recycle_cap_bytes;

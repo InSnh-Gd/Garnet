@@ -12,9 +12,6 @@
 #include "garnet_rt_internal.h"
 #include <string.h>
 
-#define GM_CB_PEND_BARRIER_COMPUTE  (1u << 8)
-#define GM_CB_PEND_BARRIER_TRANSFER (1u << 9)
-
 @interface RDNA4CommandBuffer (GarnetRenderEncoderCrossTU)
 - (uint64_t)rdna4LogBufferAddress;
 - (RDNA4RenderScratch *)rdna4AcquireRenderScratch:(BOOL *)ownedOut;
@@ -60,36 +57,6 @@ static inline uint64_t gm_render_log_buffer_addr(RDNA4CommandBuffer *cb) {
         return [cb rdna4LogBufferAddress];
     }
     return 0ull;
-}
-
-static inline void gm_render_flush_pending_barrier(RDNA4CommandBuffer *cb, VkCommandBuffer cmd) {
-    if (!cb || cmd == VK_NULL_HANDLE || !RDNA4R.ok || !RDNA4R.coreDev.vk.cmd_pipeline_barrier) return;
-    const uint32_t pend = cb->_core.segment_work_mask & (GM_CB_PEND_BARRIER_COMPUTE | GM_CB_PEND_BARRIER_TRANSFER);
-    if (!pend) return;
-    VkPipelineStageFlags srcStage = 0u;
-    VkAccessFlags srcAccess = 0u;
-    if (pend & GM_CB_PEND_BARRIER_COMPUTE) {
-        srcStage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-        srcAccess |= VK_ACCESS_SHADER_WRITE_BIT;
-    }
-    if (pend & GM_CB_PEND_BARRIER_TRANSFER) {
-        srcStage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
-        srcAccess |= VK_ACCESS_TRANSFER_WRITE_BIT;
-    }
-    VkMemoryBarrier mb = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-        .srcAccessMask = srcAccess,
-        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                         VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                         VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
-                         VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
-    };
-    RDNA4R.coreDev.vk.cmd_pipeline_barrier(
-        cmd, srcStage,
-        VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
-        0u, 1u, &mb, 0u, NULL, 0u, NULL);
-    cb->_core.segment_work_mask &= ~(GM_CB_PEND_BARRIER_COMPUTE | GM_CB_PEND_BARRIER_TRANSFER);
 }
 
 static inline BOOL gm_render_counter_index_ok(RDNA4CounterSampleBuffer *csb, NSUInteger idx) {
@@ -317,7 +284,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 
     if (!cb || ![cb rdna4EnsureRecording]) return self;
     _vkCmd = [cb vk];
-    gm_render_flush_pending_barrier(cb, _vkCmd);
+    [cb rdna4FlushPendingBarrierForGraphics];
 
     const bool unifiedLayouts = gm_dr_unified_layouts_enabled(&RDNA4R.coreDev);
     const VkImageLayout colorLayout = unifiedLayouts
@@ -1003,7 +970,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 
 - (void)rdna4EnsurePass {
     if (_inPass || _vkCmd == VK_NULL_HANDLE || !RDNA4R.ok) return;
-    gm_render_flush_pending_barrier(_cb, _vkCmd);
+    [_cb rdna4FlushPendingBarrierForGraphics];
 
     /* If a prior KGQ native PM4 pass modified GFX registers, invalidate all cached
      * state so RADV re-emits full pipeline, dynamic state, and descriptor buffer bindings. */
@@ -1283,7 +1250,13 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 
 - (void)setViewports:(const MTLViewport *)vps count:(NSUInteger)count {
     if (!vps || !count) return;
-    NSUInteger n = count > 16 ? 16 : count;
+    const uint32_t maxV = RDNA4R.maxViewports ?: 1u;
+    if (count > maxV || count > 16u) {
+        [_cb rdna4Fail:[NSString stringWithFormat:@"setViewports: count %lu > maxViewports %u",
+                        (unsigned long)count, maxV]];
+        return;
+    }
+    NSUInteger n = count;
     _vp = vps[0];
     _nvp = (uint32_t)n;
     VkViewport vkvs[16];
@@ -1304,7 +1277,13 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 
 - (void)setScissorRects:(const MTLScissorRect *)rects count:(NSUInteger)count {
     if (!rects || !count) return;
-    NSUInteger n = count > 16 ? 16 : count;
+    const uint32_t maxV = RDNA4R.maxViewports ?: 1u;
+    if (count > maxV || count > 16u) {
+        [_cb rdna4Fail:[NSString stringWithFormat:@"setScissorRects: count %lu > maxViewports %u",
+                        (unsigned long)count, maxV]];
+        return;
+    }
+    NSUInteger n = count;
     _sr = rects[0];
     _nsr = (uint32_t)n;
     VkRect2D scs[16];

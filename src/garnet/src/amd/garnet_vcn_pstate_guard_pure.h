@@ -154,12 +154,13 @@ inline ShortVblankProbe probe_short_vblank(const PstateGuardHw &hw) {
 }
 
 // Scoped guard around PPSMC::PowerUpVcn: when any active OTG has short vblank,
-// pins UCLK to top DPM first and forces DCHUBBUB_ARB_DRAM_STATE_CNTL allow-pstate
-// disallow, restoring the original register value unconditionally on scope exit.
+// pins UCLK to top DPM so VCN power-up cannot trigger a mid-active DRAM clock
+// switch, without forcing DCHUBBUB_ARB_DRAM_STATE_CNTL ALLOW_PSTATE_CHANGE=0
+// (which deadlocks SMU 14.0.x PMFW during PPSMC::PowerUpVcn).
 class ScopedPowerUpPstateGuard {
 public:
     explicit ScopedPowerUpPstateGuard(const PstateGuardHw &hw) : hw_(hw) {
-        if (!hw_.readSeg2 || !hw_.writeSeg2) return;
+        if (!hw_.readSeg2) return;
         probe_ = probe_short_vblank(hw_);
         if (!probe_.shortVblank) return;
 
@@ -169,18 +170,11 @@ public:
         }
 
         const uint32_t orig = hw_.readSeg2(hw_.ctx, kSeg2DramStateCntl);
-        if (orig == 0xFFFFFFFFu) return;
-
-        savedReg_ = orig;
-        guardedReg_ = dram_state_force_disallow(orig);
-        if (guardedReg_ != orig) {
-            if (hw_.writeSeg2(hw_.ctx, kSeg2DramStateCntl, guardedReg_)) {
-                regRestorable_ = true;
-                engaged_ = true;
-            }
-        } else {
-            engaged_ = true;
+        if (orig != 0xFFFFFFFFu) {
+            savedReg_ = orig;
+            guardedReg_ = orig;
         }
+        engaged_ = true;
     }
 
     ~ScopedPowerUpPstateGuard() { restore(); }

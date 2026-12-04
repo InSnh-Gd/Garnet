@@ -704,6 +704,10 @@ static void gm_ios_cf_release_cb(void *arg) {
 - (void)rdna4NotePreEncodeWrite:(BOOL)isWrite optimalTex:(BOOL)isOptTex {
     if (isWrite) atomic_fetch_add_explicit(&_writeGen, 1u, memory_order_acq_rel);
     if (_hasManaged) {
+        if (_managed.managed_dual && !RDNA4R.managedMgr.adaptive_enabled) {
+            if (isWrite) _managed.vram_dirty_for_host = true;
+            return;
+        }
         (void)gm_managed_on_pre_encode_touch(&RDNA4R.managedMgr, &_managed,
                                              isWrite ? true : false, isOptTex ? true : false,
                                              rdna4_now());

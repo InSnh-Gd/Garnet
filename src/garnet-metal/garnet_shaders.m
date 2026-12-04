@@ -705,22 +705,40 @@ static BOOL gm_v4_air_may_have_matmul2d(NSData *air, NSString *name) {
             memmem(bytes, len, "mpp", 3u) != NULL) ? YES : NO;
 }
 
+static char gm_fn_sha_assoc_key;
+
+typedef struct {
+    BOOL wideBuffers;
+    BOOL noFoldMatmul2d;
+    uint32_t fastpathOpts;
+} gm_v4_env_flags_t;
+
+static gm_v4_env_flags_t gm_v4_cached_env_flags(void) {
+    static dispatch_once_t once;
+    static gm_v4_env_flags_t cached;
+    dispatch_once(&once, ^{
+        const char *wideEnv = garnet_getenv("GARNET_XLATE_V4_WIDE_BUFFERS", NULL);
+        cached.wideBuffers = (wideEnv && strcmp(wideEnv, "1") == 0) ? YES : NO;
+        const char *noFold = garnet_getenv("GARNET_NO_FOLD_MATMUL2D", NULL);
+        cached.noFoldMatmul2d = (noFold && strcmp(noFold, "1") == 0) ? YES : NO;
+        cached.fastpathOpts = rdna4x_v4_apply_fastpath_env(0u, garnet_getenv("GARNET_NATIVE_FASTPATH", NULL));
+    });
+    return cached;
+}
+
 static uint32_t gm_v4_stage_opt_flags(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
                                       NSData *air, BOOL *wantMatmulOut) {
-    uint32_t opts = (uint32_t)rdna4_v4_rt_option_flags(fn);
-    const char *wideEnv = garnet_getenv("GARNET_XLATE_V4_WIDE_BUFFERS", NULL);
-    if (wideEnv && strcmp(wideEnv, "1") == 0) opts |= RDNA4X_V4_OPT_WIDE_BUFFERS;
-    const char *noFold = garnet_getenv("GARNET_NO_FOLD_MATMUL2D", NULL);
-    const BOOL noFoldOn = (noFold && strcmp(noFold, "1") == 0) ? YES : NO;
+    const gm_v4_env_flags_t env = gm_v4_cached_env_flags();
+    uint32_t opts = (uint32_t)rdna4_v4_rt_option_flags(fn) | env.fastpathOpts;
+    if (env.wideBuffers) opts |= RDNA4X_V4_OPT_WIDE_BUFFERS;
     const BOOL isKernel = (fn && [fn respondsToSelector:@selector(functionType)] &&
                            fn.functionType == MTLFunctionTypeKernel) ? YES : NO;
-    if (isKernel && noFoldOn) opts |= RDNA4X_V4_OPT_NO_FOLD_MATMUL2D;
-    opts = rdna4x_v4_apply_fastpath_env(opts, garnet_getenv("GARNET_NATIVE_FASTPATH", NULL));
+    if (isKernel && env.noFoldMatmul2d) opts |= RDNA4X_V4_OPT_NO_FOLD_MATMUL2D;
     if (wantMatmulOut) {
         NSString *fnName = (fn && [fn respondsToSelector:@selector(name)]) ? fn.name : nil;
         *wantMatmulOut = (isKernel &&
                           (!lctx || (!lctx->deps.count && !lctx->dynlibs.count && !lctx->intersectionFns.count)) &&
-                          !noFoldOn &&
+                          !env.noFoldMatmul2d &&
                           RDNA4R.coreDev.feats.cooperative_matrix &&
                           gm_v4_air_may_have_matmul2d(air, fnName))
                          ? YES : NO;
@@ -730,6 +748,10 @@ static uint32_t gm_v4_stage_opt_flags(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
 
 GARNET_INTERNAL NSString *rdna4_fn_sha(id<MTLFunction> fn) {
     if (!fn) return @"";
+    id cached = objc_getAssociatedObject(fn, &gm_fn_sha_assoc_key);
+    if (cached && [cached isKindOfClass:[NSString class]]) {
+        return (NSString *)cached;
+    }
     NSData *bc = rdna4_fn_bitcode_data(fn);
     if (!bc.length) return @"";
     NSString *nm = ([fn respondsToSelector:@selector(name)] ? fn.name : nil) ?: @"";
@@ -749,7 +771,11 @@ GARNET_INTERNAL NSString *rdna4_fn_sha(id<MTLFunction> fn) {
     uint8_t dig[32];
     gm_sha256_final(&ctx, dig);
     gm_hex_encode(dig, 32u, hex);
-    return [NSString stringWithUTF8String:hex];
+    NSString *out = [NSString stringWithUTF8String:hex];
+    if (out.length == 64u) {
+        objc_setAssociatedObject(fn, &gm_fn_sha_assoc_key, out, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    }
+    return out;
 }
 
 __attribute__((unused)) GARNET_INTERNAL NSString *rdna4x_cached_refusal(NSString *sha) {

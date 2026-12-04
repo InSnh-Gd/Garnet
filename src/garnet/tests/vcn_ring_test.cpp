@@ -1321,7 +1321,8 @@ static bool test_vcn_powerup_short_vblank_guard() {
     }
 
     // 4. Multi-pipe scan: OTG0 long-vblank, OTG2 short-vblank (2560x1440@240Hz -> ~166 us < 350 us).
-    //    Verifies pin-before-disallow ordering, unrelated-bit preservation, and guaranteed restore on scope exit.
+    //    Verifies UCLK pin fires on short-vblank without mutating DCHUBBUB_ARB_DRAM_STATE_CNTL
+    //    (forcing ALLOW_PSTATE_CHANGE=0 deadlocks SMU 14.0.x PMFW during PPSMC::PowerUpVcn).
     {
         MockDcn dcn;
         constexpr uint32_t kOrigReg = 0x00000013u; // FORCE_VALUE=1, SR force bits [1:0]=3
@@ -1330,21 +1331,18 @@ static bool test_vcn_powerup_short_vblank_guard() {
         dcn.setOtgDto(2u, true, 2640u, 1440u, 1500u, 950000000ull);
         {
             ScopedPowerUpPstateGuard g(dcn.hw());
-            ok &= check(g.engaged() && g.uclkPinAttempted() && g.uclkPinned() &&
+            ok &= check(g.engaged() && g.uclkPinAttempted() && g.uclkPinned() && !g.regModified() &&
                         g.probe().activePipeMask == ((1u << 0) | (1u << 2)) &&
                         g.probe().triggerPipe == 2u && g.probe().minVblankUs < 350u &&
-                        dcn.seg2[kSeg2DramStateCntl] == 0x00000023u,
-                        "short-vblank on non-zero OTG pins UCLK and engages force-disallow preserving other bits");
+                        dcn.seg2[kSeg2DramStateCntl] == kOrigReg,
+                        "short-vblank on non-zero OTG pins UCLK without forcing DRAM_STATE_CNTL disallow");
             dcn.events.push_back("powerup_fail");
-            // Simulate early error return via scope exit without manual restore().
         }
         ok &= check(dcn.seg2[kSeg2DramStateCntl] == kOrigReg &&
-                    dcn.events.size() == 4u &&
+                    dcn.events.size() == 2u &&
                     dcn.events[0] == "pin" &&
-                    dcn.events[1] == "wr:00000023" &&
-                    dcn.events[2] == "powerup_fail" &&
-                    dcn.events[3] == "wr:00000013",
-                    "RAII guard enforces pin -> force-disallow -> PowerUpVcn -> exact restore on error path");
+                    dcn.events[1] == "powerup_fail",
+                    "RAII guard pins UCLK before PowerUpVcn and never writes DRAM_STATE_CNTL");
     }
 
     // 5. Non-DTO (HDMI PHYPLL) active pipe using HUBPREQ_REF_FREQ_TO_PIX_FREQ fallback + custom HW watermark.
@@ -1358,15 +1356,15 @@ static bool test_vcn_powerup_short_vblank_guard() {
         {
             ScopedPowerUpPstateGuard g(dcn.hw());
             ok &= check(g.engaged() && g.probe().triggerPipe == 3u &&
-                        g.probe().watermarkUs == 450u &&
-                        dcn.seg2[kSeg2DramStateCntl] == 0x00000020u,
-                        "HUBPREQ ref-to-pix fallback and HW UCLK watermark (>350 us) engage guard on OTG3");
+                        g.probe().watermarkUs == 450u && !g.regModified() &&
+                        dcn.seg2[kSeg2DramStateCntl] == 0x00000030u,
+                        "HUBPREQ ref-to-pix fallback and HW UCLK watermark (>350 us) engage UCLK-pin guard on OTG3");
             g.restore();
             ok &= check(dcn.seg2[kSeg2DramStateCntl] == 0x00000030u,
-                        "explicit restore() returns original force-allow register value and is idempotent");
+                        "explicit restore() leaves DRAM_STATE_CNTL untouched and is idempotent");
         }
-        ok &= check(dcn.events.size() == 3u,
-                    "destructor after explicit restore() does not emit a duplicate register write");
+        ok &= check(dcn.events.size() == 1u && dcn.events[0] == "pin",
+                    "destructor after explicit restore() does not emit any register write");
     }
 
     return ok;

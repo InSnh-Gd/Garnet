@@ -514,7 +514,8 @@ GARNET_INTERNAL void rdna4_v4_bindless_write_sampler(uint32_t slot, VkSampler sa
 }
 
 GARNET_INTERNAL gm_db_set_kind_t gm_v4_plan_desc_buf_kind(const rdna4x_v4_bind_plan_t *plan) {
-    if (!RDNA4R.ok || !plan || plan->nset0 == 0u || plan->nset0 > RDNA4X_V4_MAX_SET0) {
+    if (!RDNA4R.ok || RDNA4R.descBufMgr.mode != GM_DB_MODE_DESCRIPTOR_BUFFER ||
+        !plan || plan->nset0 == 0u || plan->nset0 > RDNA4X_V4_MAX_SET0) {
         return GM_DB_SET_NONE;
     }
     uint32_t types[RDNA4X_V4_MAX_SET0];
@@ -607,7 +608,8 @@ GARNET_INTERNAL void gm_v4_desc_buf_layout_forget(VkDescriptorSetLayout dsl) {
 }
 
 static BOOL gm_v4_dsl_uses_desc_buf(VkDescriptorSetLayout dsl, const rdna4x_v4_bind_plan_t *plan) {
-    return (dsl != VK_NULL_HANDLE && gm_db_dsl_is_registered(dsl) && gm_v4_plan_uses_desc_buf(plan)) ? YES : NO;
+    if (RDNA4R.descBufMgr.mode != GM_DB_MODE_DESCRIPTOR_BUFFER || dsl == VK_NULL_HANDLE) return NO;
+    return (gm_v4_plan_uses_desc_buf(plan) && gm_db_dsl_is_registered(dsl)) ? YES : NO;
 }
 
 static uint64_t gm_db_plan_sig(const rdna4x_v4_bind_plan_t *plan) {
@@ -1689,7 +1691,7 @@ GARNET_INTERNAL BOOL rdna4_stage_dsl(const void *refl, uint32_t set, VkShaderSta
                                      NSDictionary *meta, VkDescriptorSetLayout *dslOut,
                                      void *pbOut, uint32_t *npbOut,
                                      NSMutableArray *ownedSamplers, NSError **err) {
-    (void)refl; (void)set; (void)meta; (void)ownedSamplers;
+    (void)ownedSamplers;
     if (dslOut) *dslOut = VK_NULL_HANDLE;
     if (pbOut) *(void **)pbOut = NULL;
     if (npbOut) *npbOut = 0u;
@@ -1697,18 +1699,82 @@ GARNET_INTERNAL BOOL rdna4_stage_dsl(const void *refl, uint32_t set, VkShaderSta
         if (err) *err = rdna4_err(85, @"RADV device unavailable for stage descriptor set layout");
         return NO;
     }
+
+    const RDNA4sRefl *r = (const RDNA4sRefl *)refl;
+    VkDescriptorSetLayoutBinding *bnd = NULL;
+    RDNA4PB *pb = NULL;
+    uint32_t nb = 0u;
+    if (r && set < 4u) {
+        for (uint32_t i = 0u; i < RDNA4S_MAXBIND; ++i) {
+            if (r->bind[set][i].used) nb++;
+        }
+        if (nb > 0u) {
+            bnd = (VkDescriptorSetLayoutBinding *)calloc(nb, sizeof(*bnd));
+            pb = (RDNA4PB *)calloc(nb, sizeof(*pb));
+            if (!bnd || !pb) {
+                free(bnd);
+                free(pb);
+                if (err) *err = rdna4_err(85, @"out of memory allocating stage descriptor bindings");
+                return NO;
+            }
+            uint32_t k = 0u;
+            for (uint32_t i = 0u; i < RDNA4S_MAXBIND; ++i) {
+                const RDNA4sBind *sb = &r->bind[set][i];
+                if (!sb->used) continue;
+                const uint32_t cnt = sb->count ? sb->count : 1u;
+                bnd[k] = (VkDescriptorSetLayoutBinding){
+                    .binding = i,
+                    .descriptorType = sb->type,
+                    .descriptorCount = cnt,
+                    .stageFlags = stage,
+                };
+                pb[k].binding = i;
+                pb[k].type = sb->type;
+                pb[k].count = cnt;
+                k++;
+            }
+            NSArray *bindingMeta = [meta isKindOfClass:[NSDictionary class]] ? meta[@"bindings"] : nil;
+            if ([bindingMeta isKindOfClass:[NSArray class]]) {
+                for (id entry in bindingMeta) {
+                    if (![entry isKindOfClass:[NSDictionary class]]) continue;
+                    NSDictionary *bd = (NSDictionary *)entry;
+                    NSString *kind = [bd[@"kind"] isKindOfClass:[NSString class]] ? bd[@"kind"] : nil;
+                    NSDictionary *desc = [bd[@"descriptor"] isKindOfClass:[NSDictionary class]] ? bd[@"descriptor"] : nil;
+                    if (!kind || !desc) continue;
+                    uint32_t dset = desc[@"set"] ? [desc[@"set"] unsignedIntValue] : set;
+                    if (dset != set) continue;
+                    uint32_t dbind = [desc[@"binding"] unsignedIntValue];
+                    for (uint32_t j = 0u; j < nb; ++j) {
+                        if (pb[j].binding != dbind) continue;
+                        if ([kind isEqualToString:@"BufferAddressTable"]) {
+                            pb[j].addressTable = 1u;
+                        } else if ([kind isEqualToString:@"StageResourceMetadata"] ||
+                                   [kind isEqualToString:@"SamplerCoordinateFlags"]) {
+                            pb[j].stageResourceMetadata = 1u;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     VkDescriptorSetLayoutCreateInfo ci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 0u,
-        .pBindings = NULL,
+        .bindingCount = nb,
+        .pBindings = bnd,
     };
-    (void)stage;
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
-    if (RDNA4R.coreDev.vk.create_descriptor_set_layout(RDNA4R.dev, &ci, NULL, &dsl) != VK_SUCCESS) {
-        if (err) *err = rdna4_err(85, @"vkCreateDescriptorSetLayout(stage) failed");
+    VkResult vr = RDNA4R.coreDev.vk.create_descriptor_set_layout(RDNA4R.dev, &ci, NULL, &dsl);
+    free(bnd);
+    if (vr != VK_SUCCESS) {
+        free(pb);
+        if (err) *err = rdna4_err(85, [NSString stringWithFormat:@"vkCreateDescriptorSetLayout(stage) = %d", vr]);
         return NO;
     }
     if (dslOut) *dslOut = dsl;
+    if (pbOut) *(RDNA4PB **)pbOut = pb;
+    else free(pb);
+    if (npbOut) *npbOut = nb;
     return YES;
 }
 

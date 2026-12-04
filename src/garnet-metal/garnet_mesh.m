@@ -406,7 +406,8 @@ static BOOL rdna4_mesh_translate_stage(id fn, const char *role, BOOL emulatedPay
             NSString *metaPath = [dir stringByAppendingPathComponent:[k stringByAppendingString:@".meta.json"]];
             NSData *metaData = [NSData dataWithContentsOfFile:metaPath];
             if (!metaData.length || !rdna4x_v4_meta_is_compatible((const char *)metaData.bytes, metaData.length, 0)) continue;
-            NSDictionary *cachedMeta = rdna4_meta_for_spv(spvPath);
+            id cachedObj = [NSJSONSerialization JSONObjectWithData:metaData options:0 error:NULL];
+            NSDictionary *cachedMeta = [cachedObj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)cachedObj : nil;
             if (!cachedMeta) continue;
             rdna4mesh_refl_t parsed = {0};
             if (rdna4_mesh_parse_meta_dict(cachedMeta, &parsed, NULL)) {
@@ -888,7 +889,7 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
         .pDynamicStates = dyn,
     };
     // VK_EXT_mesh_shader VUIDs: pVertexInputState, pInputAssemblyState, and pTessellationState MUST be NULL.
-    const BOOL useDynRender = _useDynamicRendering || gm_dr_is_enabled(&RDNA4R.coreDev);
+    const BOOL useDynRender = _useDynamicRendering;
     VkPipelineRenderingCreateInfo prci;
     memset(&prci, 0, sizeof(prci));
     prci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
