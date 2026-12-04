@@ -11,6 +11,11 @@
 #define GM_ASP_S  VK_IMAGE_ASPECT_STENCIL_BIT
 #define GM_ASP_DS (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
 
+static const gm_fmt_info_t k_fmt_a8_native = {
+    GM_PF_A8Unorm, VK_FORMAT_A8_UNORM_KHR, VK_FORMAT_UNDEFINED, VK_FORMAT_A8_UNORM_KHR,
+    1, 1, 1, 8, GM_FMT_KIND_UNORM, false, GM_ASP_C, GM_ASP_C, GM_ASP_C,
+};
+
 static const gm_fmt_info_t k_fmt_table[] = {
     { GM_PF_A8Unorm,               VK_FORMAT_R8_UNORM,                 VK_FORMAT_UNDEFINED,         VK_FORMAT_R8_UNORM,            1, 1, 1,  8, GM_FMT_KIND_UNORM,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
     { GM_PF_R8Unorm,               VK_FORMAT_R8_UNORM,                 VK_FORMAT_R8_SRGB,           VK_FORMAT_R8_UNORM,            1, 1, 1,  8, GM_FMT_KIND_UNORM,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
@@ -84,6 +89,21 @@ const gm_fmt_info_t *gm_fmt_lookup(uint32_t mtl_pixel_format) {
         if (k_fmt_table[i].mtl_fmt == mtl_pixel_format) return &k_fmt_table[i];
     }
     return NULL;
+}
+
+const gm_fmt_info_t *gm_fmt_image_lookup(uint32_t mtl_pixel_format, bool native_a8, bool pixel_format_view) {
+    /* Native A8 is in Vulkan's separate 8-bit alpha view class. */
+    if (mtl_pixel_format == GM_PF_A8Unorm && native_a8 && !pixel_format_view)
+        return &k_fmt_a8_native;
+    return gm_fmt_lookup(mtl_pixel_format);
+}
+
+const gm_fmt_info_t *gm_fmt_color_view_lookup(uint32_t base_fmt, VkFormat base_vk_fmt,
+                                            uint32_t view_fmt) {
+    if (!gm_fmt_view_compatible(base_fmt, view_fmt)) return NULL;
+    if (base_vk_fmt == VK_FORMAT_A8_UNORM_KHR)
+        return view_fmt == GM_PF_A8Unorm ? &k_fmt_a8_native : NULL;
+    return gm_fmt_lookup(view_fmt);
 }
 
 bool gm_fmt_is_depth(uint32_t mtl_pixel_format) {
@@ -325,14 +345,17 @@ bool gm_tex_linear_over_buffer_ok(uint32_t tex_type, uint32_t mtl_fmt,
 }
 
 bool gm_plane_validate(const gm_plane_geom_t *g, uint32_t bpp, uint64_t *req_bytes_out) {
-    if (!g || bpp == 0u || g->width == 0u || g->height == 0u || g->bytes_per_row == 0ull)
+    if (!g || bpp == 0u || g->bytes_per_element != bpp ||
+        g->texture_width == 0u || g->texture_width > g->width ||
+        g->texture_height == 0u || g->texture_height > g->height)
         return false;
     uint64_t min_row = (uint64_t)g->width * (uint64_t)bpp;
-    if (g->bytes_per_row < min_row) return false;
+    if (g->bytes_per_row < min_row || g->bytes_per_row % bpp != 0u ||
+        g->bytes_per_row / bpp > UINT32_MAX || g->offset % bpp != 0u) return false;
     if ((uint64_t)g->height > UINT64_MAX / g->bytes_per_row) return false;
     uint64_t span = (uint64_t)g->height * g->bytes_per_row;
     if (g->offset > g->total_bytes || span > g->total_bytes - g->offset) return false;
-    if (req_bytes_out) *req_bytes_out = span;
+    if (req_bytes_out) *req_bytes_out = (uint64_t)g->texture_height * g->bytes_per_row;
     return true;
 }
 

@@ -2168,15 +2168,15 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     }
     [_cb rdna4IOWritten:dt];
     if ([dt rdna4IsDisp]) [_cb rdna4DispNote:dt bits:RDNA4DF_W_BLIT pso:nil];
+    RDNA4Texture *droot = dt;
+    while (droot->_parentTex) droot = droot->_parentTex;
     {
         RDNA4Texture *sroot = st;
         while (sroot && sroot->_parentTex) sroot = sroot->_parentTex;
         if (sroot && sroot->_parentBuf && ![sroot rdna4IsTexel]) {
             [_cb rdna4TouchManaged:sroot->_parentBuf];
         }
-        RDNA4Texture *droot = dt;
-        while (droot && droot->_parentTex) droot = droot->_parentTex;
-        if (droot && droot->_parentBuf && ![droot rdna4IsTexel] && !droot->_hostReadOnly) {
+        if (droot->_parentBuf && ![droot rdna4IsTexel] && !droot->_hostReadOnly) {
             if (gm_tex_is_buf_linear(droot)) {
                 [droot->_parentBuf rdna4NotePreEncodeWrite:YES optimalTex:NO];
                 [_cb rdna4TouchManaged:droot->_parentBuf];
@@ -2191,8 +2191,14 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     [_cb rdna4TouchLinearTexture:st];
     [_cb rdna4TouchLinearTexture:dt];
     const BOOL isCompQ = [_cb rdna4CurrentSegmentIsCompute];
-    rdna4_tex_sync_host_upload_for_queue(_vkCmd, st, isCompQ);
+    const uint64_t cbId = _cb->_core.cb_id;
     BOOL sameImg = (st->_img == dt->_img);
+    rdna4_tex_sync_host_upload_for_cb(_vkCmd, st, isCompQ, cbId);
+    const BOOL fullDst = (dLevel + dt->_parentLevel == 0u && dSlice + dt->_parentSlice == 0u &&
+                          dOrigin.x == 0u && dOrigin.y == 0u && dOrigin.z == 0u &&
+                          size.width == droot->_w && size.height == droot->_h && size.depth == droot->_d);
+    if (!sameImg && !fullDst)
+        rdna4_tex_sync_host_upload_for_cb(_vkCmd, droot, isCompQ, cbId);
     VkImageLayout srcSem = sameImg ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     VkImageLayout dstSem = sameImg ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     VkImageLayout srcLay = rdna4_use_layout(st, srcSem);

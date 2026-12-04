@@ -1227,7 +1227,7 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
         MTLRenderPipelineColorAttachmentDescriptor *ca = colorAtts ? colorAtts[i] : nil;
         if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
         const RDNA4Fmt *f = rdna4_fmt(ca.pixelFormat);
-        if (!f || (f->flags & (RDNA4F_A8 | RDNA4F_BC))) {
+        if (!f || ca.pixelFormat == MTLPixelFormatA8Unorm || (f->flags & (RDNA4F_A8 | RDNA4F_BC))) {
             if (err) *err = rdna4_err(43, [NSString stringWithFormat:@"unsupported colour attachment format %lu", (unsigned long)ca.pixelFormat]);
             free(ro); free(rm); free(rf); return nil;
         }

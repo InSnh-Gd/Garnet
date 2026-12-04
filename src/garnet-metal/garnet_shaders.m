@@ -15,6 +15,12 @@
 #include <time.h>
 #include <unistd.h>
 
+__attribute__((constructor)) static void rdna4_cienv_ctor(void) {
+    // Core Image's CIKL parser avoids Metal compiler reflection for string kernels.
+    if (gm_cienv_apply(NULL, true) != 0)
+        RDNA4LOG_ERR("could not set CI_USE_MTL_DAG_FOR_CIKL_SRC");
+}
+
 /* WindowServer bounded exclusive sync-wait state machine (tested by
  * tests/test-windowserver-shader-recovery.sh). */
 static struct {

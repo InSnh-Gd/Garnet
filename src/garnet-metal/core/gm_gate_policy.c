@@ -410,11 +410,11 @@ bool gm_gate_probe_grnt(const gm_platform_ops_t *plat, gm_grnt_probe_t *out) {
 
 int gm_cienv_apply(const gm_platform_ops_t *plat, bool gpu_active) {
     if (!gpu_active) return 0;
-    const char *existing = gm_get_env(plat, "CI_USE_METAL");
-    if (existing && existing[0]) return 0;
+    const char *key = "CI_USE_MTL_DAG_FOR_CIKL_SRC";
+    if (gm_get_env(plat, key)) return 0;
     if (plat && plat->setenv_fn)
-        return plat->setenv_fn(plat->ctx, "CI_USE_METAL", "1", 0);
-    return setenv("CI_USE_METAL", "1", 0);
+        return plat->setenv_fn(plat->ctx, key, "0", 0);
+    return setenv(key, "0", 0);
 }
 
 int gm_dumpacl_prepare_dir(const char *path, uint32_t expected_uid, uint32_t mode_mask) {

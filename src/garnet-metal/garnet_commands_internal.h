@@ -557,6 +557,7 @@ GARNET_INTERNAL_EXTERN void rdna4_fence_close(uint64_t serial);
 GARNET_INTERNAL_EXTERN int rdna4_event_wait_plain(id ev, uint64_t target, uint64_t timeoutNs);
 GARNET_INTERNAL_EXTERN BOOL rdna4_ios_writeback_for_queue(VkCommandBuffer cmd, RDNA4Texture *t, BOOL forceSync, BOOL isComputeQueue);
 GARNET_INTERNAL_EXTERN BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t, BOOL forceSync);
+GARNET_INTERNAL_EXTERN void rdna4_ios_publish_staging(RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN NSArray<id<MTLCounterSet>> *rdna4_device_counter_sets(void);
 GARNET_INTERNAL_EXTERN id<MTLCounterSampleBuffer> rdna4_device_new_counter_sample_buffer(id dev, MTLCounterSampleBufferDescriptor *desc, NSError **err);
 GARNET_INTERNAL_EXTERN void rdna4_device_sample_timestamps(MTLTimestamp *cpuOut, MTLTimestamp *gpuOut);

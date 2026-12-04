@@ -96,6 +96,68 @@ static void exerciseIconWriteback(id<MTLDevice> device, id<MTLTexture> texture,
            (unsigned long)stride);
 }
 
+static void exercisePaddedIOSurface(id<MTLDevice> device) {
+    const NSUInteger width = 308, height = 514, planeWidth = 320, planeHeight = 576;
+    const NSUInteger stride = planeWidth * 4;
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+        (id)kIOSurfaceWidth:@(planeWidth), (id)kIOSurfaceHeight:@(planeHeight),
+        (id)kIOSurfaceBytesPerElement:@4, (id)kIOSurfaceBytesPerRow:@(stride),
+        (id)kIOSurfacePixelFormat:@(0x42475241)});
+    check(surface != NULL, "padded IOSurface allocation");
+    NSMutableData *expected = [NSMutableData dataWithLength:stride * planeHeight];
+    uint8_t *pixels = expected.mutableBytes;
+    memset(pixels, 0xCD, expected.length);
+    for (NSUInteger y = 0; y < height; ++y)
+        for (NSUInteger x = 0; x < width; ++x) {
+            uint8_t *p = pixels + y * stride + x * 4;
+            p[0] = (uint8_t)x;
+            p[1] = (uint8_t)y;
+            p[2] = (uint8_t)((x >> 8) | ((y >> 8) << 1));
+            p[3] = 0xFF;
+        }
+    check(IOSurfaceLock(surface, 0, NULL) == 0, "padded IOSurface lock");
+    memcpy(IOSurfaceGetBaseAddress(surface), pixels, expected.length);
+    IOSurfaceUnlock(surface, 0, NULL);
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
+        MTLPixelFormatBGRA8Unorm width:width height:height mipmapped:NO];
+    td.storageMode = MTLStorageModeManaged;
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> sampled = [device newTextureWithDescriptor:td iosurface:surface plane:0];
+    check(sampled.width == width && sampled.height == height, "sampled IOSurface descriptor extent");
+    gpuRead(device, sampled, pixels, stride, 4);
+
+    td.usage |= MTLTextureUsageRenderTarget;
+    id<MTLTexture> target = [device newTextureWithDescriptor:td iosurface:surface plane:0];
+    check(target.width == width && target.height == height, "writable IOSurface descriptor extent");
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+    check(blit != nil, "padded IOSurface blit encoder");
+    [blit copyFromTexture:sampled sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+              sourceSize:MTLSizeMake(16,1,1) toTexture:target destinationSlice:0 destinationLevel:0
+       destinationOrigin:MTLOriginMake(16,0,0)];
+    [blit endEncoding]; [command commit]; [command waitUntilCompleted];
+    check(command.status == MTLCommandBufferStatusCompleted && !command.error, "padded IOSurface blit");
+    memcpy(pixels + 16 * 4, pixels, 16 * 4);
+    gpuRead(device, target, pixels, stride, 4);
+
+    command = [queue commandBuffer];
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    id<MTLRenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:pass];
+    check(encoder != nil, "padded IOSurface clear encoder");
+    [encoder endEncoding]; [command commit]; [command waitUntilCompleted];
+    check(command.status == MTLCommandBufferStatusCompleted && !command.error, "padded IOSurface clear");
+    for (NSUInteger y = 0; y < height; ++y) memset(pixels + y * stride, 0, width * 4);
+    check(IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == 0, "padded IOSurface read lock");
+    check(!memcmp(IOSurfaceGetBaseAddress(surface), pixels, expected.length), "writeback changed padding or missed pixels");
+    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+    CFRelease(surface);
+}
+
 int main(int argc, const char **argv) { @autoreleasepool {
     if (argc != 3 || (strcmp(argv[2], "readonly") && strcmp(argv[2], "iosurface"))) return 2;
     alarm(45); setvbuf(stdout, NULL, _IONBF, 0);
@@ -130,6 +192,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
         munmap(base,length);
         puts("TEXTURE_HOST_ACCESS_PASS mode=readonly roots=1 views=1 CPU_write=refused CPU_read=exact GPU_read=exact");
     } else {
+        exercisePaddedIOSurface(device);
         const struct { MTLPixelFormat pf; uint32_t fourcc; NSUInteger w,h,row,bpp; } formats[] = {
             {MTLPixelFormatBGRA8Unorm,0x42475241,1446,1250,5824,4},
             {MTLPixelFormatRGBA16Float,0x52476841,330,1507,2816,8},

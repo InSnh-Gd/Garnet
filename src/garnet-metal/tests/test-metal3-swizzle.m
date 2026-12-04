@@ -1,11 +1,7 @@
 // test-metal3-swizzle.m: live RDNA 4 / reference Metal verification
 // (MTLTextureDescriptor.swizzle, newTextureViewWithPixelFormat:...:swizzle:, composition,
 // Zero/One/BGRA/A8/Depth32Float sampling, and illegal swizzle usage refusal).
-// Build on macOS:
-//   clang -arch x86_64 -fobjc-arc -O2 -Wall -Wextra -Werror -framework Foundation -framework Metal src/garnet-metal/test-metal3-swizzle.m -o "$TMPDIR/test-metal3-swizzle"
-// Run:
-//   sudo RDNA4M_ALLOW=1 RDNA4M_TEST_INPROC=1 RDNA4M_TEST_USERCACHE="$TMPDIR/xlcache" "$TMPDIR/test-metal3-swizzle" /path/to/GarnetMetal.bundle
-//   "$TMPDIR/test-metal3-swizzle" --reference
+// Run on macOS with run-metal-test.sh test-metal3-swizzle OUTPUT_DIR -- BUNDLE|--reference.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <objc/message.h>
@@ -114,7 +110,7 @@ int main(int argc, char **argv) {
         if (reference) {
             dev = MTLCreateSystemDefaultDevice();
         } else {
-            setenv("RDNA4M_ALLOW", "1", 1);
+            setenv("GARNET_ALLOW", "1", 1);
             NSError *err = nil;
             if (![[NSBundle bundleWithPath:@(argv[1])] loadAndReturnError:&err])
                 failf([NSString stringWithFormat:@"bundle load: %@", err]);
@@ -254,6 +250,48 @@ int main(int argc, char **argv) {
             sampleTex(dev, q, pso, a8, got, @"a8_aaa1");
             const float expA8[4] = { 0.6f, 0.6f, 0.6f, 1.0f };
             checkVec4(got, expA8, tol, @"a8_aaa1");
+
+            if (!reference) {
+                a8d.usage |= MTLTextureUsagePixelFormatView;
+                a8d.swizzle = MTLTextureSwizzleChannelsDefault;
+                id<MTLTexture> atlas = [dev newTextureWithDescriptor:a8d];
+                require(atlas != nil, @"mutable A8 atlas missing");
+                const uint8_t rows[4][8] = {
+                    {153, 153, 153, 153}, {153, 153, 153, 153},
+                    {153, 153, 153, 153}, {153, 153, 153, 153},
+                };
+                const MTLRegion region = MTLRegionMake2D(0, 0, 4, 4);
+                [atlas replaceRegion:region mipmapLevel:0 withBytes:rows bytesPerRow:sizeof rows[0]];
+                const float expectedAlpha[4] = {0.0f, 0.0f, 0.0f, 0.6f};
+                sampleTex(dev, q, pso, atlas, got, @"mutable_a8_alpha");
+                checkVec4(got, expectedAlpha, tol, @"mutable_a8_alpha");
+
+                id<MTLTexture> redView = [atlas newTextureViewWithPixelFormat:MTLPixelFormatR8Unorm];
+                require(redView != nil, @"R8 view of mutable A8 missing");
+                const float expectedRed[4] = {0.6f, 0.0f, 0.0f, 1.0f};
+                sampleTex(dev, q, pso, redView, got, @"a8_to_r8_view");
+                checkVec4(got, expectedRed, tol, @"a8_to_r8_view");
+
+                a8d.pixelFormat = MTLPixelFormatR8Unorm;
+                id<MTLTexture> redAtlas = [dev newTextureWithDescriptor:a8d];
+                require(redAtlas != nil, @"mutable R8 atlas missing");
+                id<MTLTexture> alphaView = [redAtlas newTextureViewWithPixelFormat:MTLPixelFormatA8Unorm];
+                require(alphaView != nil, @"A8 view of mutable R8 missing");
+                id<MTLBuffer> staging = [dev newBufferWithLength:4 * 256 options:MTLResourceStorageModeShared];
+                require(staging != nil, @"A8 upload buffer missing");
+                for (NSUInteger row = 0; row < 4; row++)
+                    memset((uint8_t *)staging.contents + row * 256, 153, 4);
+                id<MTLCommandBuffer> blitCB = [q commandBuffer];
+                id<MTLBlitCommandEncoder> blit = [blitCB blitCommandEncoder];
+                require(blit != nil, @"A8 upload blit encoder missing");
+                [blit copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:256 sourceBytesPerImage:4 * 256
+                          sourceSize:region.size toTexture:alphaView destinationSlice:0 destinationLevel:0
+                   destinationOrigin:region.origin];
+                [blit endEncoding];
+                finish(blitCB, @"r8_to_a8_upload");
+                sampleTex(dev, q, pso, alphaView, got, @"r8_to_a8_view");
+                checkVec4(got, expectedAlpha, tol, @"r8_to_a8_view");
+            }
 
             // Render-target parent (identity swizzle) -> render clear -> swizzled sampling view.
             MTLTextureDescriptor *rtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm

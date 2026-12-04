@@ -239,23 +239,7 @@ static void gm_cb_publish_iosurfaces(RDNA4CommandBuffer *cb, NSArray *iow, uint6
         while (it && it->_parentTex) it = it->_parentTex;
         if (!it || !it->_ios) continue;
         if (![it rdna4IOSLinear] && !it->_vsOwned && it->_iosStaging && it->_iosStaging->_ptr) {
-            if (IOSurfaceLock(it->_ios, 0, NULL) == kIOReturnSuccess) {
-                size_t np = IOSurfaceGetPlaneCount(it->_ios);
-                BOOL multi = (np > 0u && it->_iosPlane < np);
-                void *dst = multi ? IOSurfaceGetBaseAddressOfPlane(it->_ios, it->_iosPlane)
-                                  : IOSurfaceGetBaseAddress(it->_ios);
-                size_t bpr = multi ? IOSurfaceGetBytesPerRowOfPlane(it->_ios, it->_iosPlane)
-                                   : IOSurfaceGetBytesPerRow(it->_ios);
-                size_t h = multi ? IOSurfaceGetHeightOfPlane(it->_ios, it->_iosPlane)
-                                 : IOSurfaceGetHeight(it->_ios);
-                size_t copyBytes = bpr * h;
-                if (dst && copyBytes && copyBytes <= it->_iosStaging->_len) {
-                    memcpy(dst, it->_iosStaging->_ptr, copyBytes);
-                }
-                IOSurfaceUnlock(it->_ios, 0, NULL);
-                it->_iosLastSeed = IOSurfaceGetSeed(it->_ios);
-                it->_gpuDirty = NO;
-            }
+            rdna4_ios_publish_staging(it);
         }
     }
     if (cb) rdna4_ios_end_pending_publish(cb->_core.cb_id);
@@ -1363,6 +1347,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
 - (BOOL)rdna4Finish:(NSError **)err {
     if (_committed) return _encErr == nil;
     _committed = YES;
+    if (_core.status < GM_CB_STATUS_COMMITTED) _core.status = GM_CB_STATUS_COMMITTED;
     _kernelStart = (double)rdna4_now() * 1e-9;
     if (rdna4_is_ws()) rdna4_present_iosurface(NULL, 0ull);
 

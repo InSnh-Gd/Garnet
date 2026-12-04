@@ -174,6 +174,9 @@ static void run(id<MTLDevice> device) {
     [consumer encodeWaitForEvent:ready value:1]; copy(consumer, src, dst);
     EventCompletion *consumerDone = observe(consumer);
     [consumer commit];
+    require(consumer.status >= MTLCommandBufferStatusCommitted &&
+            consumer.status < MTLCommandBufferStatusError,
+            "commit is visible while the consumer is waiting for its producer");
     id<MTLCommandBuffer> producer = [q1 commandBuffer];
     fill(producer, src, 0xc3);
     [producer encodeSignalEvent:ready value:1];

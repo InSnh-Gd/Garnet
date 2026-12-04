@@ -64,7 +64,7 @@ typedef struct {
 typedef struct gm_cb_state {
     uint64_t           cb_id;
     uint64_t           submit_serial;
-    gm_cb_status_t     status;
+    _Atomic gm_cb_status_t status;
     int                error_code;
     bool               uses_compute_queue;
     bool               retired;

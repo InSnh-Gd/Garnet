@@ -383,7 +383,7 @@ static bool gm_surface_readback_opt_to_ios(const gm_vram_surf_entry_t *e) {
     if (copied && IOSurfaceLock(surf, 0, NULL) == kIOReturnSuccess) {
         void *dst = multi ? IOSurfaceGetBaseAddressOfPlane(surf, 0u) : IOSurfaceGetBaseAddress(surf);
         if (dst) {
-            if (alignedRow) {
+            if (bpr == tightRow) {
                 memcpy(dst, stg->_ptr, total);
             } else {
                 const uint8_t *srcRows = (const uint8_t *)stg->_ptr;

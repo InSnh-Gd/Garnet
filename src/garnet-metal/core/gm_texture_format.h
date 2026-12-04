@@ -151,10 +151,16 @@ typedef struct {
     uint64_t bytes_per_row;
     uint64_t offset;
     uint64_t total_bytes;
+    uint32_t bytes_per_element;
+    uint32_t texture_width;
+    uint32_t texture_height;
 } gm_plane_geom_t;
 
 /* Format lookup and classification. */
 const gm_fmt_info_t *gm_fmt_lookup(uint32_t mtl_pixel_format);
+const gm_fmt_info_t *gm_fmt_image_lookup(uint32_t mtl_pixel_format, bool native_a8, bool pixel_format_view);
+const gm_fmt_info_t *gm_fmt_color_view_lookup(uint32_t base_fmt, VkFormat base_vk_fmt,
+                                            uint32_t view_fmt);
 bool                 gm_fmt_is_depth(uint32_t mtl_pixel_format);
 bool                 gm_fmt_is_stencil(uint32_t mtl_pixel_format);
 bool                 gm_fmt_is_depth_stencil(uint32_t mtl_pixel_format);

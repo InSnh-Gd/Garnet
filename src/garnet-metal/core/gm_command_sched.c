@@ -12,7 +12,7 @@ void gm_cb_state_init(gm_cb_state_t *cb, uint64_t cb_id, VkCommandBuffer vk_cmd)
     memset(cb, 0, sizeof(*cb));
     cb->cb_id = cb_id;
     cb->vk_cmd = vk_cmd;
-    cb->status = GM_CB_STATUS_ENQUEUED;
+    atomic_init(&cb->status, GM_CB_STATUS_ENQUEUED);
 }
 
 static void gm_cb_release_encode_refs(gm_cb_state_t *cb) {
