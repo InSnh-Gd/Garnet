@@ -727,7 +727,7 @@ GARNET_INTERNAL dispatch_queue_t gm_cb_retire_dispatch_queue(void) {
         !vk->wait_semaphores || !vk->get_semaphore_counter_value) {
         dispatch_queue_t retireQ = _completionQueue ?: gm_cb_retire_dispatch_queue();
         dispatch_async(retireQ, ^{
-            [cb rdna4RetireCompleted];
+            [cb rdna4RetireCompletedOnQueue:retireQ];
         });
         return;
     }
@@ -825,7 +825,7 @@ GARNET_INTERNAL dispatch_queue_t gm_cb_retire_dispatch_queue(void) {
                 if (ready.count > 0u) {
                     dispatch_async(compQ, ^{
                         for (RDNA4TimelineWaitEntry *e in ready) {
-                            [e->_cb rdna4RetireCompleted];
+                            [e->_cb rdna4RetireCompletedOnQueue:compQ];
                         }
                     });
                 }

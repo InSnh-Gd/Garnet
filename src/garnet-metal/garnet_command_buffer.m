@@ -184,10 +184,14 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_for_queue(VkCommandBuffer cmd, RDNA4Tex
         t->_gpuDirty = NO;
         return YES;
     }
-    if ([t rdna4IOSLinear]) return YES;
-    RDNA4Texture *it = root ?: t;
-    if (cmd == VK_NULL_HANDLE || it->_img == VK_NULL_HANDLE || !RDNA4R.ok) return YES;
-    if (!it->_iosStaging || it->_iosStaging->_buf == VK_NULL_HANDLE) return YES;
+    return [t rdna4IOSLinear] || root->_vsOwned;
+}
+
+GARNET_INTERNAL BOOL rdna4_ios_record_writeback(VkCommandBuffer cmd, RDNA4Texture *it,
+                                               RDNA4Buffer *staging, BOOL isComputeQueue) {
+    if (!RDNA4R.ok || cmd == VK_NULL_HANDLE || !RDNA4R.coreDev.vk.cmd_copy_image_to_buffer ||
+        !RDNA4R.coreDev.vk.cmd_pipeline_barrier)
+        return NO;
 
     const RDNA4Fmt *f = rdna4_fmt(it->_pf);
     uint32_t bpp = (f && f->bpp) ? f->bpp : 4u;
@@ -196,7 +200,7 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_for_queue(VkCommandBuffer cmd, RDNA4Tex
     if (isComputeQueue) rdna4_tex_to_compute(cmd, it, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     else rdna4_tex_to(cmd, it, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy bic = {
-        .bufferOffset = 0u,
+        .bufferOffset = [staging rdna4VkOffset],
         .bufferRowLength = rowPixels,
         .bufferImageHeight = (uint32_t)it->_h,
         .imageSubresource = {
@@ -208,10 +212,7 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_for_queue(VkCommandBuffer cmd, RDNA4Tex
         .imageOffset = { 0, 0, 0 },
         .imageExtent = { (uint32_t)(it->_w ?: 1), (uint32_t)(it->_h ?: 1), 1u },
     };
-    if (RDNA4R.coreDev.vk.cmd_copy_image_to_buffer) {
-        RDNA4R.coreDev.vk.cmd_copy_image_to_buffer(cmd, it->_img, srcLay,
-                                                   it->_iosStaging->_buf, 1u, &bic);
-    }
+    RDNA4R.coreDev.vk.cmd_copy_image_to_buffer(cmd, it->_img, srcLay, staging->_buf, 1u, &bic);
     gm_emit_transfer_to_host_barrier(cmd);
     if (isComputeQueue) rdna4_tex_to_compute(cmd, it, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     else rdna4_tex_to(cmd, it, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -220,28 +221,23 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_for_queue(VkCommandBuffer cmd, RDNA4Tex
 
 GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t, BOOL forceSync) {
     if (!t) return YES;
-    if (rdna4nc_drop_write(t->_hostReadOnly ? 1 : 0)) {
-        return NO;
-    }
-    if (![t rdna4IsIOS]) {
-        return rdna4_ios_writeback_for_queue(cmd, t, forceSync, NO);
-    }
+    if (rdna4nc_drop_write(t->_hostReadOnly ? 1 : 0)) return NO;
     return rdna4_ios_writeback_for_queue(cmd, t, forceSync, NO);
 }
 
-static void gm_cb_publish_iosurface_staging(NSArray<RDNA4Texture *> *writes) {
-    for (RDNA4Texture *written in writes) {
-        RDNA4Texture *t = written;
-        while (t->_parentTex) t = t->_parentTex;
-        if (t->_ios && ![t rdna4IOSLinear] && !t->_vsOwned && t->_iosStaging && t->_iosStaging->_ptr) {
-            rdna4_ios_publish_staging(t);
+static BOOL gm_cb_publish_iosurface_staging(RDNA4CommandBuffer *cb,
+                                             NSMapTable<RDNA4Texture *, RDNA4Buffer *> *writes) {
+    for (RDNA4Texture *t in writes.keyEnumerator) {
+        if (!rdna4_ios_publish_staging(t, [writes objectForKey:t])) {
+            [cb rdna4Fail:rdna4_err(51, @"IOSurface writeback publication failed")];
+            return NO;
         }
     }
+    return YES;
 }
 
-static void gm_cb_publish_iosurfaces(RDNA4CommandBuffer *cb, NSArray *iow, uint64_t pser) {
-    /* Segmented buffers publish their staging copies as each segment retires. */
-    if (!cb || cb->_eventSegments.count == 0u) gm_cb_publish_iosurface_staging(iow);
+static void gm_cb_publish_iosurfaces(RDNA4CommandBuffer *cb, NSArray *iow, uint64_t pser,
+                                      NSMapTable<RDNA4Texture *, RDNA4Buffer *> *writes) {
     if (cb) rdna4_ios_end_pending_publish(cb->_core.cb_id);
 
     /* Pass 2: Present final/composite display surfaces after Present Hold & supersede check. */
@@ -286,12 +282,9 @@ static void gm_cb_publish_iosurfaces(RDNA4CommandBuffer *cb, NSArray *iow, uint6
         if (it->_vsOwned && it->_vsId && !rdna4_scanout_is_active()) {
             rdna4_vs_flush_one(it->_vsId);
         }
-        VkBuffer stagingBuf = (![it rdna4IOSLinear] && !it->_vsOwned && it->_iosStaging)
-            ? [it->_iosStaging vkBuffer] : VK_NULL_HANDLE;
-        size_t stagingLen = (![it rdna4IOSLinear] && !it->_vsOwned && it->_iosStaging)
-            ? (size_t)it->_iosStaging->_len : 0u;
+        RDNA4Buffer *staging = [writes objectForKey:it];
         uint32_t stagingBpr = (uint32_t)it->_iosBpr;
-        (void)rdna4_present_iosurface_ex(it->_ios, stagingBuf, stagingLen, stagingBpr,
+        (void)rdna4_present_iosurface_ex(it->_ios, staging, stagingBpr,
                                          dispMask, dfSlot, commitNs, effSer);
     }
 }
@@ -809,6 +802,27 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     }
 }
 
+- (BOOL)rdna4RecordWriteback:(RDNA4Texture *)t command:(VkCommandBuffer)cmd forceSync:(BOOL)forceSync {
+    RDNA4Texture *root = t;
+    while (root->_parentTex) root = root->_parentTex;
+    if (!root->_ios || root->_iosLinear || root->_vsOwned) {
+        return rdna4_ios_writeback_for_queue(cmd, t, forceSync, _core.uses_compute_queue);
+    }
+    if (t->_hostReadOnly || root->_hostReadOnly) return NO;
+    RDNA4Buffer *staging = rdna4_ios_new_writeback(root);
+    if (!staging || !rdna4_ios_record_writeback(cmd, root, staging, _core.uses_compute_queue)) return NO;
+    _hasIOSWritebacks = YES;
+
+    if (_curSegment) {
+        if (!_curSegment->iosWritebacks) _curSegment->iosWritebacks = [NSMapTable strongToStrongObjectsMapTable];
+        [_curSegment->iosWritebacks setObject:staging forKey:root];
+    } else {
+        if (!_iosWritebacks) _iosWritebacks = [NSMapTable strongToStrongObjectsMapTable];
+        [_iosWritebacks setObject:staging forKey:root];
+    }
+    return YES;
+}
+
 - (void)rdna4FlushEventWrites:(VkCommandBuffer)cmd {
     if (!_eventDirty.count) return;
     [self rdna4FlushPendingBarrierForAll];
@@ -816,14 +830,13 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     NSArray<RDNA4Texture *> *dirty = [_eventDirty copy];
     [_eventDirty removeAllObjects];
     for (RDNA4Texture *t in dirty) {
-        if (!rdna4_ios_writeback_for_queue(cmd, t, YES, _core.uses_compute_queue ? YES : NO)) {
-            [self rdna4Fail:rdna4_err(51, @"IOSurface write-back destination is read-only")];
+        if (![self rdna4RecordWriteback:t command:cmd forceSync:YES]) {
+            [self rdna4Fail:rdna4_err(51, @"texture writeback recording failed")];
             return;
         }
         if (cmd != VK_NULL_HANDLE) [_eventFlushed addObject:t];
     }
     if (cmd != VK_NULL_HANDLE) {
-        if (_curSegment) _curSegment->writes = dirty;
         rdna4_host_visibility_barrier(cmd);
     }
 }
@@ -944,9 +957,19 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     if (_core.status == GM_CB_STATUS_NOT_ENQUEUED) _core.status = GM_CB_STATUS_ENQUEUED;
 }
 
-- (void)rdna4WaitTimelineVal:(uint64_t)sigVal onComputeQueue:(BOOL)isCompute {
-    if (!_q || !RDNA4R.ok) return;
-    if (gm_vk_is_quarantined(&RDNA4R.coreDev)) return;
+// The caller holds _commitMu so a direct wait cannot retire frames out of submission order.
+- (void)rdna4ChainIOSurfaceHandoff {
+    if (!_hasIOSWritebacks) return;
+    if (!_retireDoneSem) _retireDoneSem = dispatch_semaphore_create(0);
+    _asyncCommitted = YES;
+    _priorIOSurfaceHandoff = _q->_lastIOSurfaceHandoff;
+    _iosHandoff = dispatch_group_create();
+    dispatch_group_enter(_iosHandoff);
+    _q->_lastIOSurfaceHandoff = _iosHandoff;
+}
+
+- (BOOL)rdna4WaitTimelineVal:(uint64_t)sigVal onComputeQueue:(BOOL)isCompute {
+    if (!_q || !RDNA4R.ok || gm_vk_is_quarantined(&RDNA4R.coreDev)) return NO;
     /* Check global GPU hang flag on the RO WB seqno page without a syscall.
      * Do not compare gm_seqno_page_is_retired() against sigVal or _pser: RDNA4R.seqnoPage
      * tracks kernel ring seqnos for g_grntConn, whereas sigVal is a per-queue Vulkan timeline
@@ -955,7 +978,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
         bool hung = false, poisoned = false;
         if (gm_seqno_page_is_faulted(&RDNA4R.seqnoPage, &hung, &poisoned) && hung) {
             rdna4_quarantine(self, VK_ERROR_DEVICE_LOST);
-            return;
+            return NO;
         }
     }
     VkSemaphore sem = isCompute ? _q->_sched.compute_timeline : _q->_sched.gfx_timeline;
@@ -963,10 +986,10 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
         if (RDNA4R.coreDev.vk.get_semaphore_counter_value) {
             uint64_t curVal = 0ull;
             VkResult cr = RDNA4R.coreDev.vk.get_semaphore_counter_value(RDNA4R.dev, sem, &curVal);
-            if (cr == VK_SUCCESS && curVal >= sigVal) return;
+            if (cr == VK_SUCCESS && curVal >= sigVal) return YES;
             if (cr == VK_ERROR_DEVICE_LOST) {
                 rdna4_quarantine(self, cr);
-                return;
+                return NO;
             }
         }
         VkSemaphoreWaitInfo wi = {
@@ -990,21 +1013,21 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
                 }
             }
         }
+        return wr == VK_SUCCESS;
     } else if (RDNA4R.coreDev.vk.queue_wait_idle) {
+        VkResult wr;
         if (isCompute && RDNA4R.coreDev.compute_q != VK_NULL_HANDLE) {
             rdna4_compute_qlock();
-            RDNA4R.coreDev.vk.queue_wait_idle(RDNA4R.coreDev.compute_q);
+            wr = RDNA4R.coreDev.vk.queue_wait_idle(RDNA4R.coreDev.compute_q);
             rdna4_compute_qunlock();
         } else {
             rdna4_qlock();
-            RDNA4R.coreDev.vk.queue_wait_idle(RDNA4R.q);
+            wr = RDNA4R.coreDev.vk.queue_wait_idle(RDNA4R.q);
             rdna4_qunlock();
         }
+        return wr == VK_SUCCESS;
     }
-}
-
-- (void)rdna4WaitTimelineVal:(uint64_t)sigVal {
-    [self rdna4WaitTimelineVal:sigVal onComputeQueue:_core.uses_compute_queue ? YES : NO];
+    return NO;
 }
 
 - (BOOL)rdna4AwaitEventList:(NSArray *)waits {
@@ -1154,6 +1177,11 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
         rdna4_fence_give(fence);
         return YES;
     }
+    if (_hasIOSWritebacks) {
+        _gpuRetireUnresolved = YES;
+        rdna4_quarantine(self, wr);
+        return NO;
+    }
     if (wr == VK_ERROR_DEVICE_LOST) {
         rdna4_quarantine(self, wr);
         if (vk->destroy_fence) vk->destroy_fence(RDNA4R.dev, fence, NULL);
@@ -1220,11 +1248,23 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
                 [self rdna4RetireCompleted];
                 return;
             }
-            gm_cb_publish_iosurface_staging(seg->writes);
+            if (seg->iosWritebacks.count) {
+                if (_priorIOSurfaceHandoff)
+                    dispatch_group_wait(_priorIOSurfaceHandoff, DISPATCH_TIME_FOREVER);
+                if (!gm_cb_publish_iosurface_staging(self, seg->iosWritebacks)) {
+                    [self rdna4FailAllEventSegmentSignalsFrom:i];
+                    [self rdna4RetireCompleted];
+                    return;
+                }
+                if (!_iosWritebacks) _iosWritebacks = [NSMapTable strongToStrongObjectsMapTable];
+                for (RDNA4Texture *t in seg->iosWritebacks.keyEnumerator)
+                    [_iosWritebacks setObject:[seg->iosWritebacks objectForKey:t] forKey:t];
+                seg->iosWritebacks = nil;
+            }
         }
         if (seg->signals.count && _iow.count) {
             _pser = _pser ? _pser : gm_memory_pool_next_serial(&RDNA4P.core);
-            gm_cb_publish_iosurfaces(self, _iow, _pser);
+            gm_cb_publish_iosurfaces(self, _iow, _pser, _iosWritebacks);
             BOOL moreWork = NO;
             for (NSUInteger j = i + 1u; j < _eventSegments.count; ++j) {
                 RDNA4CommandSegment *nxt = _eventSegments[j];
@@ -1340,12 +1380,18 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     VkFence fence = (VkFence)(uintptr_t)wait_token;
     if (!RDNA4R.ok || fence == VK_NULL_HANDLE) return 0;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
-    VkResult wr = VK_SUCCESS;
+    VkResult wr = VK_ERROR_INITIALIZATION_FAILED;
     if (vk->wait_for_fences) {
         wr = vk->wait_for_fences(RDNA4R.dev, 1u, &fence, VK_TRUE, UINT64_C(5000000000));
     }
-    if (wr == VK_SUCCESS) rdna4_fence_give(fence);
-    else if (vk->destroy_fence) vk->destroy_fence(RDNA4R.dev, fence, NULL);
+    if (wr == VK_SUCCESS) {
+        rdna4_fence_give(fence);
+    } else if (sc && sc->cb->_hasIOSWritebacks) {
+        sc->cb->_gpuRetireUnresolved = YES;
+        rdna4_quarantine(sc->cb, wr);
+    } else if (vk->destroy_fence) {
+        vk->destroy_fence(RDNA4R.dev, fence, NULL);
+    }
     if (sc && sc->activeFence == fence) sc->activeFence = VK_NULL_HANDLE;
     return (wr == VK_SUCCESS) ? 0 : -1;
 }
@@ -1357,6 +1403,8 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     _kernelStart = (double)rdna4_now() * 1e-9;
     if (rdna4_is_ws()) rdna4_present_iosurface(NULL, 0ull);
 
+    if (_scheduleAfterPublish && _eventDirty.count && _vk == VK_NULL_HANDLE)
+        (void)[self rdna4EnsureRecording];
     [self rdna4FlushEventWrites:_vk];
     if (_encErr) {
         if (_eventSegments.count) [self rdna4FailAllEventSegmentSignalsFrom:0];
@@ -1381,8 +1429,8 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
             }
             continue;
         }
-        if (!rdna4_ios_writeback_for_queue(_vk, t, [t rdna4IsIOS], _core.uses_compute_queue ? YES : NO)) {
-            [self rdna4Fail:rdna4_err(51, @"read-only NoCopy IOSurface writeback refused")];
+        if (![self rdna4RecordWriteback:t command:_vk forceSync:[t rdna4IsIOS]]) {
+            [self rdna4Fail:rdna4_err(51, @"texture writeback recording failed")];
         }
     }
     if (_encErr) {
@@ -1495,10 +1543,12 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
                  * another queue can observe any_dirty_count==0 ahead of this upload. */
                 BOOL upComp = (_uploadPool == (_q ? _q->_compPool : VK_NULL_HANDLE) && _uploadPool != VK_NULL_HANDLE);
                 BOOL upOk = [self rdna4SubmitAndWaitSingleCmd:_uploadVk isCompute:upComp];
-                [_q rdna4FreeCmd:_uploadVk pool:_uploadPool];
-                _uploadVk = VK_NULL_HANDLE;
-                _uploadPool = VK_NULL_HANDLE;
-                _core.managed_init_cmd = VK_NULL_HANDLE;
+                if (!_gpuRetireUnresolved) {
+                    [_q rdna4FreeCmd:_uploadVk pool:_uploadPool];
+                    _uploadVk = VK_NULL_HANDLE;
+                    _uploadPool = VK_NULL_HANDLE;
+                    _core.managed_init_cmd = VK_NULL_HANDLE;
+                }
                 if (!upOk) {
                     if (heldManagedSubmitMu) {
                         pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
@@ -1540,12 +1590,15 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
                 [_scheduledHandlers removeAllObjects];
             }
             RDNA4CommandQueue *evQ = _q;
-            if (evQ) atomic_fetch_add_explicit(&evQ->_pendingEventCBs, 1u, memory_order_acq_rel);
             dispatch_queue_t eq = (evQ && evQ->_eventExecQueue) ? evQ->_eventExecQueue : gm_cb_retire_dispatch_queue();
+            pthread_mutex_lock(&evQ->_commitMu);
+            [self rdna4ChainIOSurfaceHandoff];
+            atomic_fetch_add_explicit(&evQ->_pendingEventCBs, 1u, memory_order_acq_rel);
             dispatch_async(eq, ^{
                 [self rdna4ExecuteEventSegmentsAsync];
-                if (evQ) atomic_fetch_sub_explicit(&evQ->_pendingEventCBs, 1u, memory_order_acq_rel);
+                atomic_fetch_sub_explicit(&evQ->_pendingEventCBs, 1u, memory_order_acq_rel);
             });
+            pthread_mutex_unlock(&evQ->_commitMu);
             return YES;
         }
 
@@ -1674,6 +1727,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
             gm_pm4_status_t qst = gm_cb_seg_queue_execute(
                 &_segQueue, &RDNA4R.hotpathRouter, &radvOps, UINT64_C(5000000000));
             if (useGpuTl) {
+                if (qst == GM_PM4_OK) [self rdna4ChainIOSurfaceHandoff];
                 pthread_mutex_unlock(&_q->_commitMu);
             }
             if (heldManagedSubmitMu) {
@@ -1683,6 +1737,10 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
             }
             _tailRadvFence = segCtx.activeFence;
             if (qst != GM_PM4_OK) {
+                if (_hasIOSWritebacks && !_gpuRetireUnresolved) {
+                    _gpuRetireUnresolved = YES;
+                    rdna4_quarantine(self, VK_ERROR_DEVICE_LOST);
+                }
                 [self rdna4Fail:rdna4_err(52, [NSString stringWithFormat:@"ordered PM4/RADV submit failed: %d", (int)qst])];
                 rdna4_event_fail_signals(_pendingEventSignals);
                 if (err) *err = _encErr;
@@ -1795,6 +1853,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
                 [_scheduledHandlers removeAllObjects];
                 _schedDoneSem = dispatch_semaphore_create(0);
             }
+            [self rdna4ChainIOSurfaceHandoff];
             if (_core.signal_val != 0ull) {
                 [_q rdna4EnqueueTimelineRetire:self signalVal:_core.signal_val
                                      isCompute:_core.uses_compute_queue ? YES : NO];
@@ -1803,7 +1862,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
                 pthread_mutex_unlock(&_q->_commitMu);
                 dispatch_queue_t retireQ = _q->_completionQueue ?: gm_cb_retire_dispatch_queue();
                 dispatch_async(retireQ, ^{
-                    [self rdna4RetireCompleted];
+                    [self rdna4RetireCompletedOnQueue:retireQ];
                 });
             }
             if (schedH) {
@@ -1825,41 +1884,26 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
 
     /* Fall back to direct async retirement for PM4 or non-timeline queues. */
     dispatch_queue_t retireQ = (_q && _q->_completionQueue) ? _q->_completionQueue : gm_cb_retire_dispatch_queue();
+    if (_q) {
+        pthread_mutex_lock(&_q->_commitMu);
+        if (!_iosHandoff) [self rdna4ChainIOSurfaceHandoff];
+    }
     dispatch_async(retireQ, ^{
-        [self rdna4RetireCompleted];
+        [self rdna4RetireCompletedOnQueue:retireQ];
     });
+    if (_q) pthread_mutex_unlock(&_q->_commitMu);
     return YES;
 }
 
-- (void)rdna4RetireCompleted {
-    pthread_mutex_lock(&_retireMu);
-    if (_completed) {
-        pthread_mutex_unlock(&_retireMu);
+- (void)rdna4RetireCompletedOnQueue:(dispatch_queue_t)queue {
+    if (_priorIOSurfaceHandoff && dispatch_group_wait(_priorIOSurfaceHandoff, DISPATCH_TIME_NOW)) {
+        dispatch_group_notify(_priorIOSurfaceHandoff, queue, ^{ [self rdna4RetireCompleted]; });
         return;
     }
-    pthread_mutex_unlock(&_retireMu);
-    if (_q && RDNA4R.ok && _core.signal_val) {
-        [self rdna4WaitTimelineVal:_core.signal_val];
-    }
-    if (_hasPm4Submit && RDNA4R.ok) {
-        (void)rdna4_pm4_reclaim_ib_ring_timelines();
-    }
-    if (_tailRadvFence != VK_NULL_HANDLE && RDNA4R.ok) {
-        VkFence tf = _tailRadvFence;
-        _tailRadvFence = VK_NULL_HANDLE;
-        (void)gm_cb_wait_radv_seg(NULL, (uint64_t)(uintptr_t)tf);
-    }
-    if (_hasPm4Submit && RDNA4R.hotpathRouter.submit_ops.wait_seq_fn) {
-        void *wctx = RDNA4R.hotpathRouter.submit_ops.ctx;
-        if (_pm4ComputeSeq) {
-            (void)RDNA4R.hotpathRouter.submit_ops.wait_seq_fn(
-                wctx, RDNA4N_HW_IP_COMPUTE, _pm4ComputeSeq, UINT64_C(5000000000));
-        }
-        if (_pm4WsSeq) {
-            (void)RDNA4R.hotpathRouter.submit_ops.wait_seq_fn(
-                wctx, _pm4WsHwIp, _pm4WsSeq, UINT64_C(5000000000));
-        }
-    }
+    [self rdna4RetireCompleted];
+}
+
+- (void)rdna4RetireCompleted {
     pthread_mutex_lock(&_retireMu);
     while (_retiring && !_completed) {
         if (pthread_equal(pthread_self(), _retireThread)) {
@@ -1874,42 +1918,81 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     }
     _retiring = YES;
     _retireThread = pthread_self();
+    pthread_mutex_unlock(&_retireMu);
+    if (_priorIOSurfaceHandoff) dispatch_group_wait(_priorIOSurfaceHandoff, DISPATCH_TIME_FOREVER);
+
+    BOOL gpuDone = !_hasIOSWritebacks || (RDNA4R.ok && !gm_vk_is_quarantined(&RDNA4R.coreDev));
+    if (_q && RDNA4R.ok && _core.signal_val && gpuDone) {
+        gpuDone = [self rdna4WaitTimelineVal:_core.signal_val onComputeQueue:_core.uses_compute_queue];
+    }
+    if (_hasPm4Submit && RDNA4R.ok) {
+        (void)rdna4_pm4_reclaim_ib_ring_timelines();
+    }
+    if (_tailRadvFence != VK_NULL_HANDLE && RDNA4R.ok) {
+        VkFence tf = _tailRadvFence;
+        _tailRadvFence = VK_NULL_HANDLE;
+        gm_cb_radv_seg_ctx_t segCtx = { .cb = self };
+        if (gm_cb_wait_radv_seg(&segCtx, (uint64_t)(uintptr_t)tf) != 0) gpuDone = NO;
+    }
+    if (_hasPm4Submit && RDNA4R.hotpathRouter.submit_ops.wait_seq_fn) {
+        void *wctx = RDNA4R.hotpathRouter.submit_ops.ctx;
+        if (_pm4ComputeSeq) {
+            if (RDNA4R.hotpathRouter.submit_ops.wait_seq_fn(
+                wctx, RDNA4N_HW_IP_COMPUTE, _pm4ComputeSeq, UINT64_C(5000000000)) != 0) gpuDone = NO;
+        }
+        if (_pm4WsSeq) {
+            if (RDNA4R.hotpathRouter.submit_ops.wait_seq_fn(
+                wctx, _pm4WsHwIp, _pm4WsSeq, UINT64_C(5000000000)) != 0) gpuDone = NO;
+        }
+    }
+    if (!gpuDone && _hasIOSWritebacks) {
+        _gpuRetireUnresolved = YES;
+        rdna4_quarantine(self, VK_ERROR_DEVICE_LOST);
+        [self rdna4Fail:rdna4_err(52, @"IOSurface GPU writeback did not retire")];
+    }
+    pthread_mutex_lock(&_retireMu);
     gm_cb_signal_available(self);
 
     /* Drain ONLY FIFO entries up to and including &_core under sched_mu. */
-    if (_q && RDNA4R.ok) {
+    if (_q && RDNA4R.ok && !_gpuRetireUnresolved) {
         (void)gm_cmd_sched_complete_up_to(&_q->_sched, &_core);
     }
 
     double nowSec = (double)rdna4_now() * 1e-9;
     if (_gpuStart <= 0.0) _gpuStart = (nowSec > 1e-6) ? (nowSec - 1e-6) : 1e-6;
     _gpuEnd = (nowSec > _gpuStart) ? nowSec : (_gpuStart + 1e-6);
-    if (_iow.count && !_iowPublished) {
-        gm_cb_publish_iosurfaces(self, _iow, _pser);
-        _iowPublished = YES;
+    if (_iow.count && !_iowPublished && !_encErr) {
+        if (_eventSegments.count || gm_cb_publish_iosurface_staging(self, _iosWritebacks)) {
+            gm_cb_publish_iosurfaces(self, _iow, _pser, _iosWritebacks);
+            _iowPublished = YES;
+        }
     }
+    rdna4_ios_end_pending_publish(_core.cb_id);
 
     /* Apply deferred write-then-sync demotions AFTER this CB's GPU DMA copy has completed. */
     uint64_t doneSer = _pser ? _pser : atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
     uint64_t nowNs = rdna4_now();
-    for (RDNA4Buffer *b in _pendingSyncDemote) {
-        if (b && b->_hasManaged) {
-            (void)gm_managed_note_write_then_sync(&RDNA4R.managedMgr, &b->_managed, doneSer, nowNs);
+    if (!_gpuRetireUnresolved) {
+        for (RDNA4Buffer *b in _pendingSyncDemote) {
+            if (b && b->_hasManaged) {
+                (void)gm_managed_note_write_then_sync(&RDNA4R.managedMgr, &b->_managed, doneSer, nowNs);
+            }
         }
     }
     [_pendingSyncDemote removeAllObjects];
 
     for (NSArray *sig in _pendingEventSignals) {
-        if (sig.count == 2) rdna4_event_set_value(sig[0], [sig[1] unsignedLongLongValue]);
+        if (!_encErr && sig.count == 2) rdna4_event_set_value(sig[0], [sig[1] unsignedLongLongValue]);
     }
+    if (_encErr) rdna4_event_fail_signals(_pendingEventSignals);
     [_pendingEventSignals removeAllObjects];
     [_pendingEventWaits removeAllObjects];
 
-    NSArray *drawables = [_presentDrawables copy];
+    NSArray *drawables = _encErr ? nil : [_presentDrawables copy];
     [_presentDrawables removeAllObjects];
     NSArray *internalCompH = _internalCompletedHandlers.count ? [_internalCompletedHandlers copy] : nil;
     [_internalCompletedHandlers removeAllObjects];
-    NSArray *schedH = _scheduleAfterPublish ? [_scheduledHandlers copy] : nil;
+    NSArray *schedH = (_scheduleAfterPublish && !_encErr) ? [_scheduledHandlers copy] : nil;
     if (_scheduleAfterPublish) [_scheduledHandlers removeAllObjects];
     NSArray *compH = [_completedHandlers copy];
     [_completedHandlers removeAllObjects];
@@ -1942,7 +2025,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
         }
     }
 
-    for (void (^ih)(void) in internalCompH) ih();
+    if (fenceOk) for (void (^ih)(void) in internalCompH) ih();
 
     for (id entry in drawables) {
         id drawable = entry;
@@ -1972,7 +2055,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
 
     /* Release _retained resources and advance completed_serial BEFORE reaping hotpath rings
      * and running user completedHandlers so MPS/heap/PM4 see the updated completed_serial. */
-    [self rdna4PoolDone];
+    if (!_gpuRetireUnresolved) [self rdna4PoolDone];
     uint64_t globalDoneSer = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
     (void)gm_hotpath_reap_completed_serial(&RDNA4R.hotpathRouter, globalDoneSer);
     if (_schedDoneSem) {
@@ -1980,6 +2063,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
         _schedDoneSem = nil;
     }
     for (MTLCommandBufferHandler h in schedH) h((id<MTLCommandBuffer>)self);
+    if (_iosHandoff) dispatch_group_leave(_iosHandoff);
     for (MTLCommandBufferHandler h in compH) h((id<MTLCommandBuffer>)self);
     rdna4_vram_pressure_tick(pser, rdna4_now(), NO);
     pthread_mutex_lock(&_retireMu);
@@ -2080,6 +2164,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     [_linearInitTextures removeAllObjects];
     [_eventDirty removeAllObjects];
     [_eventFlushed removeAllObjects];
+    _iosWritebacks = nil;
     [_argumentIntents removeAllObjects];
     [_argumentSummaryAttempts removeAllObjects];
     [self rdna4CancelDispSlots];
@@ -2121,7 +2206,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
             if (root && [root rdna4IsDisp]) { hasDisp = YES; break; }
         }
     }
-    [self rdna4Finish:NULL];
+    if (![self rdna4Finish:NULL]) rdna4_ios_end_pending_publish(_core.cb_id);
     if (hasDisp && !rdna4_scanout_is_active()) {
         /* While DisplayPipe owns pre-scanout presentation, wait for GPU + IOSurface DRAM
          * writeback before returning so boot progress never scans out stale frames. */
@@ -2154,12 +2239,23 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
 
 - (void)waitUntilScheduled {
     if (!_committed) [self commit];
-    if (_scheduleAfterPublish) [self waitUntilCompleted];
+    if (_iosHandoff) {
+        pthread_mutex_lock(&_retireMu);
+        BOOL retiringHere = _retiring && pthread_equal(pthread_self(), _retireThread);
+        pthread_mutex_unlock(&_retireMu);
+        if (!retiringHere) dispatch_group_wait(_iosHandoff, DISPATCH_TIME_FOREVER);
+    } else if (_scheduleAfterPublish) {
+        [self waitUntilCompleted];
+    }
 }
 
 - (void)waitUntilCompleted {
     if (!_committed) [self commit];
     if (_asyncCommitted && _retireDoneSem) {
+        pthread_mutex_lock(&_retireMu);
+        BOOL retiringHere = _retiring && pthread_equal(pthread_self(), _retireThread);
+        pthread_mutex_unlock(&_retireMu);
+        if (retiringHere) return;
         dispatch_semaphore_wait(_retireDoneSem, DISPATCH_TIME_FOREVER);
         dispatch_semaphore_signal(_retireDoneSem);
         return;
@@ -2593,8 +2689,8 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     if (_encErr) return NO;
     for (RDNA4Texture *t in _iow) {
         if ([_eventFlushed containsObject:t]) continue;
-        if (!rdna4_ios_writeback_ex(_vk, t, [t rdna4IsIOS])) {
-            [self rdna4Fail:rdna4_err(51, @"read-only NoCopy IOSurface writeback refused")];
+        if (![self rdna4RecordWriteback:t command:_vk forceSync:[t rdna4IsIOS]]) {
+            [self rdna4Fail:rdna4_err(51, @"texture writeback recording failed")];
             return NO;
         }
     }
@@ -2680,8 +2776,9 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
 }
 
 - (void)rdna4RetireMetal4Recording {
-    const BOOL ok = (_encErr == nil && _core.status != GM_CB_STATUS_ERROR);
-    if (_iow.count && ok) gm_cb_publish_iosurfaces(self, _iow, 0ull);
+    const BOOL ok = (_encErr == nil && _core.status != GM_CB_STATUS_ERROR) &&
+        gm_cb_publish_iosurface_staging(self, _iosWritebacks);
+    if (_iow.count && ok) gm_cb_publish_iosurfaces(self, _iow, 0ull, _iosWritebacks);
     NSArray *internalCompH = _internalCompletedHandlers.count ? [_internalCompletedHandlers copy] : nil;
     [_internalCompletedHandlers removeAllObjects];
     if (ok) {

@@ -1823,12 +1823,14 @@ static void gm_scanout_release_host_buf(uint32_t slotIdx) {
     pthread_mutex_unlock(&g_scanMu);
 }
 
-static bool gm_scanout_copy_staging_buf_to_slot(VkBuffer srcBuf, size_t copyBytes, VkBuffer dstBuf) {
+static bool gm_scanout_copy_staging_buf_to_slot(RDNA4Buffer *staging, size_t copyBytes,
+                                               VkBuffer dstBuf, BOOL *unresolved) {
+    VkBuffer srcBuf = [staging vkBuffer];
     if (srcBuf == VK_NULL_HANDLE || dstBuf == VK_NULL_HANDLE || copyBytes == 0u) return false;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     if (!vk->cmd_copy_buffer) return false;
     return rdna4_oneshot(NULL, ^(VkCommandBuffer cmd) {
-        VkBufferCopy bc = { .srcOffset = 0u, .dstOffset = 0u, .size = (VkDeviceSize)copyBytes };
+        VkBufferCopy bc = { .srcOffset = [staging rdna4VkOffset], .dstOffset = 0u, .size = (VkDeviceSize)copyBytes };
         vk->cmd_copy_buffer(cmd, srcBuf, dstBuf, 1u, &bc);
         VkMemoryBarrier vis = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -1840,22 +1842,24 @@ static bool gm_scanout_copy_staging_buf_to_slot(VkBuffer srcBuf, size_t copyByte
                                      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                      0u, 1u, &vis, 0u, NULL, 0u, NULL);
         }
-    }, NULL) ? true : false;
+    }, unresolved) ? true : false;
 }
 
 static bool gm_scanout_copy_surface_to_slot(IOSurfaceRef surf, uint32_t sid,
-                                            VkBuffer stagingBuf, size_t stagingLen,
-                                            uint32_t stagingBpr,
+                                            RDNA4Buffer *staging, uint32_t stagingBpr,
                                             uint32_t pw, uint32_t ph, uint32_t pitch,
                                             size_t allocSz,
-                                            VkBuffer dstBuf, VkDeviceMemory dstMem) {
+                                            VkBuffer dstBuf, VkDeviceMemory dstMem, BOOL *unresolved) {
     const size_t copyBytes = (size_t)pitch * (size_t)ph;
     if (copyBytes == 0u) return false;
 
     /* Fast path 0: GPU DMA from CB N's atomic staging snapshot (immune to live VkImage races). */
-    if (stagingBuf != VK_NULL_HANDLE && stagingBpr == pitch && stagingLen >= copyBytes &&
-        gm_scanout_copy_staging_buf_to_slot(stagingBuf, copyBytes, dstBuf)) {
-        return true;
+    if (staging && stagingBpr == pitch && staging->_len >= copyBytes) {
+        if (gm_scanout_copy_staging_buf_to_slot(staging, copyBytes, dstBuf, unresolved)) return true;
+        if (*unresolved) {
+            rdna4_quarantine(staging, VK_ERROR_DEVICE_LOST);
+            return false;
+        }
     }
     /* Fast path 1: GPU VRAM-to-VRAM copy when WindowServer holds the surface in g_vsCache. */
     if (gm_scanout_copy_from_vs_vram(sid, pw, ph, pitch, dstBuf)) return true;
@@ -1968,10 +1972,11 @@ static bool gm_scanout_account_disp_locked(uint32_t sid, uint32_t dispMask) {
 }
 
 static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid,
-                                   VkBuffer stagingBuf, size_t stagingLen,
+                                   RDNA4Buffer *staging,
                                    uint32_t stagingBpr, int dfSlot,
                                    uint64_t presentSerial) {
-    if (!surf || !RDNA4R.ok || RDNA4R.dev == VK_NULL_HANDLE) return false;
+    if (!surf || !RDNA4R.ok || RDNA4R.dev == VK_NULL_HANDLE || gm_vk_is_quarantined(&RDNA4R.coreDev))
+        return false;
     const uint32_t surfW = (uint32_t)IOSurfaceGetWidth(surf);
     const uint32_t surfH = (uint32_t)IOSurfaceGetHeight(surf);
     const uint32_t surfBpr = (uint32_t)IOSurfaceGetBytesPerRow(surf);
@@ -2093,14 +2098,20 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid,
     const uint32_t gen = g_scan.gen;
     pthread_mutex_unlock(&g_scanMu);
 
+    BOOL unresolved = NO;
     const bool copied = wantComputePq
         ? gm_scanout_compute_pq_surface_to_slot(surf, sid, slotIdx, pw, ph, pitch, surfBpr,
                                                 surfAlloc, surfCs, action, dstBuf)
-        : gm_scanout_copy_surface_to_slot(surf, sid, stagingBuf, stagingLen, stagingBpr,
-                                          pw, ph, pitch, surfAlloc, dstBuf, dstMem);
+        : gm_scanout_copy_surface_to_slot(surf, sid, staging, stagingBpr,
+                                          pw, ph, pitch, surfAlloc, dstBuf, dstMem, &unresolved);
 
     const bool supAfterCopy = (dfSlot >= 0 && gm_dispflip_is_superseded(&g_dispFlip, dfSlot));
     pthread_mutex_lock(&g_scanMu);
+    if (unresolved) {
+        gm_scanout_off_locked("IOSurface snapshot copy did not retire");
+        pthread_mutex_unlock(&g_scanMu);
+        return false;
+    }
     g_scan.slot_busy[slotIdx] = false;
     if (!copied || supAfterCopy || g_scan.state != GM_SCANOUT_ACTIVE || g_scan.gen != gen ||
         (presentSerial != 0ull && presentSerial <= g_scan.last_presented_serial)) {
@@ -2554,8 +2565,8 @@ GARNET_INTERNAL void rdna4_ios_wait_pending_publish(uint32_t sid) {
     pthread_mutex_unlock(&g_iosPubMu);
 }
 
-GARNET_INTERNAL BOOL rdna4_present_iosurface_ex(IOSurfaceRef surf, VkBuffer stagingBuf,
-                                                size_t stagingLen, uint32_t stagingBpr,
+GARNET_INTERNAL BOOL rdna4_present_iosurface_ex(IOSurfaceRef surf, RDNA4Buffer *staging,
+                                                uint32_t stagingBpr,
                                                 uint32_t dispMask, int dfSlot,
                                                 uint64_t commitNs, uint64_t presentSerial) {
     pthread_once(&g_surfOnce, gm_surface_init_once);
@@ -2602,7 +2613,7 @@ GARNET_INTERNAL BOOL rdna4_present_iosurface_ex(IOSurfaceRef surf, VkBuffer stag
         }
     }
 
-    BOOL presented = gm_scanout_try_present(surf, sid, stagingBuf, stagingLen, stagingBpr,
+    BOOL presented = gm_scanout_try_present(surf, sid, staging, stagingBpr,
                                             dfSlot, presentSerial) ? YES : NO;
     if (dfSlot >= 0) {
         gm_dispflip_complete_slot(&g_dispFlip, dfSlot);
@@ -2611,6 +2622,6 @@ GARNET_INTERNAL BOOL rdna4_present_iosurface_ex(IOSurfaceRef surf, VkBuffer stag
 }
 
 GARNET_INTERNAL void rdna4_present_iosurface(IOSurfaceRef surf, uint64_t presentSerial) {
-    (void)rdna4_present_iosurface_ex(surf, VK_NULL_HANDLE, 0u, 0u,
+    (void)rdna4_present_iosurface_ex(surf, nil, 0u,
                                      RDNA4DF_W_DRAW_FINAL, -1, 0ull, presentSerial);
 }

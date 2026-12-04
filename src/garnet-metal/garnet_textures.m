@@ -902,13 +902,20 @@ static void gm_ios_plane_geometry(IOSurfaceRef surf, NSUInteger plane,
     if (baseOut) *baseOut = multi ? IOSurfaceGetBaseAddressOfPlane(surf, plane) : IOSurfaceGetBaseAddress(surf);
 }
 
-GARNET_INTERNAL void rdna4_ios_publish_staging(RDNA4Texture *tex) {
-    if (IOSurfaceLock(tex->_ios, 0, NULL) != kIOReturnSuccess) return;
+GARNET_INTERNAL RDNA4Buffer *rdna4_ios_new_writeback(RDNA4Texture *tex) {
+    if (!tex->_iosStaging || tex->_img == VK_NULL_HANDLE) return nil;
+    RDNA4Buffer *staging = [[RDNA4Buffer alloc] initWithDevice:tex->_dev length:tex->_iosStaging->_len
+        options:MTLResourceStorageModeShared | RDNA4_OPT_NOZERO bytes:NULL noCopy:NO readOnly:NO heap:nil];
+    return staging && staging->_ptr && staging->_buf != VK_NULL_HANDLE ? staging : nil;
+}
+
+GARNET_INTERNAL BOOL rdna4_ios_publish_staging(RDNA4Texture *tex, RDNA4Buffer *staging) {
+    if (IOSurfaceLock(tex->_ios, 0, NULL) != kIOReturnSuccess) return NO;
     void *plane = NULL;
     gm_ios_plane_geometry(tex->_ios, tex->_iosPlane, NULL, NULL, NULL, NULL, &plane);
     if (plane) {
         uint8_t *dst = (uint8_t *)plane;
-        const uint8_t *src = (const uint8_t *)tex->_iosStaging->_ptr;
+        const uint8_t *src = (const uint8_t *)staging->_ptr;
         const size_t rowBytes = tex->_w * tex->_fmt->bpp;
         const size_t stride = tex->_iosBpr;
         if (rowBytes == stride) {
@@ -918,11 +925,11 @@ GARNET_INTERNAL void rdna4_ios_publish_staging(RDNA4Texture *tex) {
                 memcpy(dst + y * stride, src + y * stride, rowBytes);
         }
     }
-    IOSurfaceUnlock(tex->_ios, 0, NULL);
-    if (plane) {
-        tex->_iosLastSeed = IOSurfaceGetSeed(tex->_ios);
-        tex->_gpuDirty = NO;
-    }
+    uint32_t seed = 0u;
+    if (IOSurfaceUnlock(tex->_ios, 0, &seed) != kIOReturnSuccess || !plane) return NO;
+    tex->_iosLastSeed = seed;
+    tex->_gpuDirty = NO;
+    return YES;
 }
 
 static void gm_record_buffer_to_2d_image_ex(VkCommandBuffer cmd, RDNA4Texture *tex,
@@ -2142,6 +2149,11 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
         }
     }
 #endif
+    RDNA4Buffer *writeback = nil;
+    if (rootTex && rootTex->_ios && !rootTex->_iosLinear && !rootTex->_vsOwned) {
+        writeback = rdna4_ios_new_writeback(rootTex);
+        if (!writeback) return;
+    }
     const NSUInteger srcRowStride = bytesPerRow ? bytesPerRow : tightRow;
     const NSUInteger srcImgStride = bytesPerImage ? bytesPerImage : (srcRowStride * blockRows);
     RDNA4Buffer *stg = [[RDNA4Buffer alloc] initWithDevice:_dev length:packedTotal
@@ -2169,6 +2181,8 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
         atomic_fetch_add_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
         pthread_mutex_lock(&RDNA4R.managedMgr.submit_mu);
     }
+    __block BOOL recordedWriteback = NO;
+    BOOL unresolved = NO;
     const BOOL copied = rdna4_oneshot(NULL, ^(VkCommandBuffer cmd) {
         /* Flush pending Managed parent buffer shadow writes before partial overwrites or linear writes. */
         if (lockManaged && RDNA4R.coreDev.vk.cmd_copy_buffer) {
@@ -2263,8 +2277,8 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
                 }
             } else if (rootTex->_parentBuf && ![rootTex rdna4IsTexel] && !rootTex->_hostReadOnly) {
                 (void)rdna4_ios_writeback_ex(cmd, rootTex, YES);
-            } else if (rootTex->_ios && !rootTex->_iosLinear && !rootTex->_hostReadOnly) {
-                (void)rdna4_ios_writeback_ex(cmd, rootTex, YES);
+            } else if (writeback) {
+                recordedWriteback = rdna4_ios_record_writeback(cmd, rootTex, writeback, NO);
             }
         }
         if (rootTex && rootTex->_iosLinear) {
@@ -2272,10 +2286,11 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
         } else {
             rdna4_tex_to(cmd, self, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         }
-    }, NULL);
-    if (copied && rootTex && rootTex->_ios && !rootTex->_iosLinear && !rootTex->_hostReadOnly &&
-        rootTex->_iosStaging && rootTex->_iosStaging->_ptr) {
-        rdna4_ios_publish_staging(rootTex);
+    }, &unresolved);
+    if (copied && recordedWriteback) {
+        (void)rdna4_ios_publish_staging(rootTex, writeback);
+    } else if (unresolved && writeback) {
+        rdna4_quarantine(@[self, stg, writeback], VK_ERROR_DEVICE_LOST);
     }
     if (lockManaged) {
         pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
