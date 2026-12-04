@@ -102,23 +102,52 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     NSMutableDictionary *_variants;
     NSMutableArray *_owned;
     BOOL _hasFrag;
+    VkShaderModule _vs;
+    VkShaderModule _tcs;
+    VkShaderModule _tes;
     VkShaderModule _fs;
+    char _vep[128];
     char _fep[128];
     BOOL _rastOff;
     BOOL _alphaToOne;
     BOOL _fetch;
     uint32_t _fetchMax;
     BOOL _icb;
+    uint64_t _icbToken;
+    BOOL _icbGpuReady;
+    BOOL _icbHasVsParams;
+    VkPipelineLayout _icbPl;
+    VkDescriptorSetLayout _icbDsl[2];
+    VkDescriptorSetLayout _icbTessDsl;
+    VkShaderModule _icbVs;
+    VkShaderModule _icbTes;
+    VkShaderModule _icbFs;
+    RDNA4PB *_icbPbV;
+    uint32_t _icbNpbV;
+    RDNA4PB *_icbPbF;
+    uint32_t _icbNpbF;
     NSMutableDictionary *_icbVariants;
+    MTLRenderPipelineDescriptor *_specDesc;
     RDNA4ArgumentTables _argumentTables;
+    BOOL _hasAddressRegistry;
+    BOOL _isTess;
+    rdna4_tess_cfg_t _tessCfg;
+    VkDescriptorSetLayout _tessDsl;
+    uint32_t _tessSet;
+    uint64_t _tessKey;
     VkFormat _dsVk;
     MTLPixelFormat _dpf;
     MTLPixelFormat _spf;
     VkImageAspectFlags _dsAsp;
     uint32_t _maxAmp;
     VkDescriptorSetLayout _dsl[2];
+    RDNA4PB *_pbV;
+    uint32_t _npbV;
     RDNA4PB *_pbF;
     uint32_t _npbF;
+    uint32_t _need[32];
+    uint32_t _nneed;
+    rdna4_argument_scan_reflection_plan _scanV;
     rdna4_argument_scan_reflection_plan _scanF;
     uint32_t _pcs;
     VkShaderStageFlags _pcf;
@@ -145,6 +174,8 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d
                     noFallback:(BOOL)nofb error:(NSError **)err;
+- (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d
+                       options:(NSUInteger)options noFallback:(BOOL)nofb error:(NSError **)err;
 - (id)device;
 - (NSString *)label;
 - (void)setLabel:(NSString *)l;
@@ -344,6 +375,7 @@ GARNET_INTERNAL_EXTERN NSData *rdna4_spv_lookup_raw(id fn, const char *role, uin
 GARNET_INTERNAL_EXTERN NSData *rdna4_spv_set(NSData *spv, uint32_t setIdx);
 GARNET_INTERNAL_EXTERN VkShaderModule rdna4_spv_module(const void *spvBytes, size_t spvLen,
                                                        const char *label, NSError **err);
+GARNET_INTERNAL_EXTERN VkFormat rdna4_vkvfmt(NSUInteger mtlFmt);
 GARNET_INTERNAL_EXTERN NSDictionary *rdna4_meta_for_spv(NSData *spv);
 
 GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_dummy_buffer(id dev);

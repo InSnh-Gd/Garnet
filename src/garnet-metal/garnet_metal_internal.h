@@ -224,6 +224,7 @@ GARNET_VK_PROC_LIST(GARNET_DECL_VK_PROC)
 #include "garnet_residency_set.h"
 #include "garnet_spvrefl.h"
 #include "garnet_argument_capacity.h"
+#include "garnet_argument_limit_snapshot.h"
 #include "garnet_null_shape.h"
 #include "garnet_fencewait.h"
 #include "garnet_res_complete.h"
@@ -625,6 +626,9 @@ GARNET_INTERNAL_EXTERN void rdna4_fence_wait_pending(void *ctx, int slices);
 
 GARNET_INTERNAL_EXTERN RDNA4RuntimeFacade RDNA4R;
 GARNET_INTERNAL_EXTERN RDNA4PoolFacade RDNA4P;
+GARNET_INTERNAL_EXTERN rdna4_argument_limit_snapshot RDNA4ALS;
+GARNET_INTERNAL_EXTERN _Atomic int rdna4_argument_limit_full_open_state;
+GARNET_INTERNAL_EXTERN void rdna4_argument_limit_prepare(const rdna4dc_native_memory *nativeMemory);
 
 GARNET_INTERNAL_EXTERN _Atomic uint64_t rdna4_alloc_total;
 GARNET_INTERNAL_EXTERN _Atomic uint64_t rdna4_vram_alloc_total;

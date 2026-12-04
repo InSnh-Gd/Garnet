@@ -265,9 +265,11 @@ bool gm_gate_supports_family(gm_proc_class_t proc_class,
                              const char *metal4_env) {
     /* M4EX05: never advertise Apple1..10 (MTLGPUFamilyApple1 = 1001 .. Apple10 = 1010). */
     if (mtl_gpu_family >= 1001u && mtl_gpu_family <= 1010u) return false;
-    /* Common1..3 = 3001..3003, Mac2 = 2002, Metal3 = 5001, Metal4 = 5002. */
-    if (mtl_gpu_family == 2002u || mtl_gpu_family == 5001u ||
-        (mtl_gpu_family >= 3001u && mtl_gpu_family <= 3003u)) {
+    /* Mac1..2 = 2001..2002, Common1..3 = 3001..3003, MacCatalyst1..2 = 4001..4002, Metal3 = 5001, Metal4 = 5002. */
+    if ((mtl_gpu_family >= 2001u && mtl_gpu_family <= 2002u) ||
+        (mtl_gpu_family >= 3001u && mtl_gpu_family <= 3003u) ||
+        (mtl_gpu_family >= 4001u && mtl_gpu_family <= 4002u) ||
+        mtl_gpu_family == 5001u) {
         return true;
     }
     if (mtl_gpu_family == 5002u) {
