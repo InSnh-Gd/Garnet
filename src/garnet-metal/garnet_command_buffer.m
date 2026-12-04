@@ -1482,7 +1482,17 @@ static VkDescriptorPool gm_cb_create_desc_pool(void) {
     return action(error);
 }
 - (BOOL)rdna4NeedsMetal4LinearInit { return NO; }
-- (BOOL)rdna4FinishMetal4RecordingWithLinearInit:(VkCommandBuffer)linearInit { (void)linearInit; return _encErr == nil; }
+- (BOOL)rdna4FinishMetal4RecordingWithLinearInit:(VkCommandBuffer)linearInit {
+    (void)linearInit;
+    if (_encErr) return NO;
+    for (RDNA4Texture *t in _iow) {
+        if (!rdna4_ios_writeback_ex(_vk, t, [t rdna4IsIOS])) {
+            [self rdna4Fail:rdna4_err(51, @"read-only NoCopy IOSurface writeback refused")];
+            return NO;
+        }
+    }
+    return _encErr == nil;
+}
 - (void)rdna4AttachSharedLogState:(id)logState ringBuffer:(id)ringBuf dictionaries:(NSArray *)dicts {
     if (logState) [_retained addObject:logState];
     if (ringBuf) [_retained addObject:ringBuf];
@@ -1497,11 +1507,14 @@ static VkDescriptorPool gm_cb_create_desc_pool(void) {
         if (t->_iosId) [outIds addObject:@(t->_iosId)];
     }
 }
-- (void)rdna4PublishMetal4Submission:(BOOL)succeeded { (void)succeeded; }
+- (void)rdna4PublishMetal4Submission:(uint64_t)epoch { (void)epoch; }
 - (NSArray *)rdna4Metal4FenceUpdates { return @[]; }
 - (NSArray *)rdna4Metal4FenceWaits { return @[]; }
 - (void)rdna4FailMetal4FenceUpdates:(VkResult)fault { (void)fault; }
-- (void)rdna4RetireMetal4Recording { [self rdna4PoolDone]; }
+- (void)rdna4RetireMetal4Recording {
+    if (_iow.count && !_encErr) gm_cb_publish_iosurfaces(_iow);
+    [self rdna4PoolDone];
+}
 - (BOOL)rdna4HasResidency { return _residencySnaps.count > 0; }
 - (BOOL)rdna4HasIOTouches { return _iow.count > 0; }
 - (BOOL)rdna4CurrentSegmentIsCompute { return _core.uses_compute_queue ? YES : NO; }
