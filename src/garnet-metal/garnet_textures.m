@@ -2148,6 +2148,8 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
                 }
             } else if (rootTex->_parentBuf && ![rootTex rdna4IsTexel] && !rootTex->_hostReadOnly) {
                 (void)rdna4_ios_writeback_ex(cmd, rootTex, YES);
+            } else if (rootTex->_ios && !rootTex->_iosLinear && !rootTex->_hostReadOnly) {
+                (void)rdna4_ios_writeback_ex(cmd, rootTex, YES);
             }
         }
         if (rootTex && rootTex->_iosLinear) {
@@ -2156,6 +2158,26 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
             rdna4_tex_to(cmd, self, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         }
     }, NULL);
+    if (rootTex && rootTex->_ios && !rootTex->_iosLinear && !rootTex->_hostReadOnly &&
+        rootTex->_iosStaging && rootTex->_iosStaging->_ptr) {
+        if (IOSurfaceLock(rootTex->_ios, 0, NULL) == kIOReturnSuccess) {
+            size_t np = IOSurfaceGetPlaneCount(rootTex->_ios);
+            BOOL multi = (np > 0u && rootTex->_iosPlane < np);
+            void *dst = multi ? IOSurfaceGetBaseAddressOfPlane(rootTex->_ios, rootTex->_iosPlane)
+                              : IOSurfaceGetBaseAddress(rootTex->_ios);
+            size_t bpr = multi ? IOSurfaceGetBytesPerRowOfPlane(rootTex->_ios, rootTex->_iosPlane)
+                               : IOSurfaceGetBytesPerRow(rootTex->_ios);
+            size_t h = multi ? IOSurfaceGetHeightOfPlane(rootTex->_ios, rootTex->_iosPlane)
+                             : IOSurfaceGetHeight(rootTex->_ios);
+            size_t copyBytes = bpr * h;
+            if (dst && copyBytes && copyBytes <= rootTex->_iosStaging->_len) {
+                memcpy(dst, rootTex->_iosStaging->_ptr, copyBytes);
+            }
+            IOSurfaceUnlock(rootTex->_ios, 0, NULL);
+            rootTex->_iosLastSeed = IOSurfaceGetSeed(rootTex->_ios);
+            rootTex->_gpuDirty = NO;
+        }
+    }
     if (lockManaged) {
         pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
         atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);

@@ -182,6 +182,9 @@ static void gm_buf_reg_remove(RDNA4Buffer *b) {
     pthread_mutex_unlock(&g_bufRegMu);
 }
 
+GARNET_INTERNAL void rdna4_buf_reg_add(RDNA4Buffer *b) { gm_buf_reg_add(b); }
+GARNET_INTERNAL void rdna4_buf_reg_remove(RDNA4Buffer *b) { gm_buf_reg_remove(b); }
+
 GARNET_INTERNAL RDNA4Buffer *rdna4_mtl4_lookup_buffer(id dev, uint64_t gpuAddr, uint64_t reqBytes, VkDeviceSize *outOff) {
     if (!gpuAddr) return nil;
     RDNA4Buffer *found = nil;

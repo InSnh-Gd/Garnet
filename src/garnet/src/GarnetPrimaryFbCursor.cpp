@@ -33,8 +33,7 @@ uint32_t resolve_cursor_hubp(GarnetDriver *drv, uint32_t dmuSeg2, uint32_t pipe)
 } // namespace
 
 bool AMDGarnetPrimaryFramebuffer::initCursorSlot(GarnetDriver *driver) {
-    if (!driver || !driver->bringupContext() || !driver->deviceContext() || !fCursorLock) return false;
-    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) return false;
+    if (!fCursorLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) return false;
 
     uint32_t hwCursorArg = 1u;
     if (PE_parse_boot_argn("garnet-hwcursor", &hwCursorArg, sizeof(hwCursorArg)) && hwCursorArg == 0u) {
@@ -49,18 +48,102 @@ bool AMDGarnetPrimaryFramebuffer::initCursorSlot(GarnetDriver *driver) {
     }
     IOLockUnlock(fCursorLock);
 
-    amdgpu::VRAMAllocation a {};
-    if (!amdgpu::n1c_vram_alloc_excl(*driver->bringupContext(),
-                                     rdna4cursor::kCursorSlotBytes,
-                                     rdna4cursor::kCursorSlotAlign, &a)) {
-        return false;
+    // Preferred path (works before super::start() and before GarnetDriver bringup):
+    // reserve the 64 KiB BAR0 slot immediately after the boot console aperture via plan_cursor_slot().
+    IODeviceMemory *slotMem = nullptr;
+    IOMemoryMap *slotMap = nullptr;
+    amdgpu::VRAMAllocation vramAlloc {};
+    uint64_t mcAddr = 0ull;
+    const uint32_t pipe = __atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE);
+
+    if (fPci && pipe < rdna4cursor::kCursorMaxPipes && fBar0Phys && fConsolePhys && fConsoleLen >= 4096ull) {
+        uint32_t lo = 0xFFFFFFFFu;
+        uint32_t hi = 0xFFFFFFFFu;
+        if (driver && driver->deviceContext() && driver->deviceContext()->rmmio) {
+            const auto *dev = driver->deviceContext();
+            const uint32_t dmuSeg2 = dev->ip.isResolved(amdgpu::IPBlock::DMU, 2)
+                                         ? dev->ip.getBase(amdgpu::IPBlock::DMU, 2)
+                                         : rdna4aux::kDefaultDmuSeg2Base;
+            const uint32_t hubp = resolve_cursor_hubp(driver, dmuSeg2, pipe);
+            if (hubp < rdna4cursor::kCursorMaxPipes) {
+                lo = driver->mmioRead32(dmuSeg2 + rdna4cursor::hubp_reg(hubp, rdna4cursor::kSeg2HubpPrimaryAddr));
+                hi = driver->mmioRead32(dmuSeg2 + rdna4cursor::hubp_reg(hubp, rdna4cursor::kSeg2HubpPrimaryAddrHigh));
+            }
+        } else if (IOMemoryMap *bar5Map = fPci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5)) {
+            if (bar5Map->getVirtualAddress() && bar5Map->getLength() >= 0x40000ull) {
+                const auto *rmmio = reinterpret_cast<const volatile uint32_t *>(bar5Map->getVirtualAddress());
+                const uint32_t dwords = static_cast<uint32_t>(bar5Map->getLength() / 4ull);
+                const uint32_t dmuSeg2 = rdna4aux::kDefaultDmuSeg2Base;
+                const uint32_t optcDw = dmuSeg2 + rdna4modeset::kSeg2OptcDataSrcSel + pipe * rdna4cursor::kSeg2OtgStride;
+                const uint32_t optcSrc = (optcDw < dwords) ? rmmio[optcDw] : 0xFFFFFFFFu;
+                const uint32_t hubp = rdna4scan::resolve_hubp_from_optc_src_sel(pipe, optcSrc, rdna4cursor::kCursorMaxPipes);
+                if (hubp < rdna4cursor::kCursorMaxPipes) {
+                    const uint32_t loDw = dmuSeg2 + rdna4cursor::hubp_reg(hubp, rdna4cursor::kSeg2HubpPrimaryAddr);
+                    const uint32_t hiDw = dmuSeg2 + rdna4cursor::hubp_reg(hubp, rdna4cursor::kSeg2HubpPrimaryAddrHigh);
+                    if (loDw < dwords && hiDw < dwords) {
+                        lo = rmmio[loDw];
+                        hi = rmmio[hiDw];
+                    }
+                }
+            }
+            bar5Map->release();
+        }
+        if (lo != 0xFFFFFFFFu && hi != 0xFFFFFFFFu) {
+            const uint64_t primaryMc = (static_cast<uint64_t>(hi & 0xFFFFu) << 32) | lo;
+            uint64_t cursorApertureLimit = fBar0Size;
+            if (driver) {
+                rdna4peer::Snapshot snap {};
+                if (driver->snapshotDisplayState(&snap) && snap.state == rdna4peer::kStateReady &&
+                    snap.bar0Phys == fBar0Phys && snap.vramLimit != 0u && snap.vramLimit < cursorApertureLimit) {
+                    cursorApertureLimit = snap.vramLimit;
+                }
+            }
+            rdna4cursor::CursorSlotPlan plan {};
+            if (primaryMc && rdna4cursor::plan_cursor_slot(fBar0Phys, cursorApertureLimit,
+                                                           fConsolePhys, fConsoleLen, primaryMc, &plan)) {
+                IODeviceMemory *mem = IODeviceMemory::withRange(
+                    static_cast<IOPhysicalAddress>(plan.physAddr), rdna4cursor::kCursorSlotBytes);
+                if (mem) {
+                    IOMemoryMap *map = mem->map();
+                    if (map && map->getVirtualAddress() && map->getLength() >= rdna4cursor::kCursorSlotBytes) {
+                        bzero(reinterpret_cast<void *>(map->getVirtualAddress()), rdna4cursor::kCursorSlotBytes);
+                        slotMem = mem;
+                        slotMap = map;
+                        mcAddr = plan.mcAddr;
+                        RDNA4LOG("primary-fb: hwcursor slot pipe=%u phys=%#llx mc=%#llx size=%u",
+                                 pipe, static_cast<unsigned long long>(plan.physAddr),
+                                 static_cast<unsigned long long>(plan.mcAddr), plan.sizeBytes);
+                    } else {
+                        if (map) map->release();
+                        mem->release();
+                    }
+                }
+            }
+        }
     }
+
+    // Fallback: allocate from driver exclusive VRAM pool once GarnetDriver bringup is online.
+    if (mcAddr == 0ull && driver && driver->bringupContext() && driver->deviceContext()) {
+        if (amdgpu::n1c_vram_alloc_excl(*driver->bringupContext(),
+                                        rdna4cursor::kCursorSlotBytes,
+                                        rdna4cursor::kCursorSlotAlign, &vramAlloc)) {
+            mcAddr = vramAlloc.gpu_va;
+            RDNA4LOG("primary-fb: hwcursor VRAM pool slot pipe=%u mc=%#llx size=%u",
+                     pipe, static_cast<unsigned long long>(mcAddr), rdna4cursor::kCursorSlotBytes);
+        }
+    }
+    if (mcAddr == 0ull) return false;
+
     uint32_t *stage = static_cast<uint32_t *>(IOMalloc(rdna4cursor::kCursorSlotBytes));
     uint32_t *packed = static_cast<uint32_t *>(IOMalloc(rdna4cursor::kCursorSlotBytes));
     if (!stage || !packed) {
         if (stage) IOFree(stage, rdna4cursor::kCursorSlotBytes);
         if (packed) IOFree(packed, rdna4cursor::kCursorSlotBytes);
-        amdgpu::n1c_vram_free_excl(*driver->bringupContext(), a);
+        if (slotMap) slotMap->release();
+        if (slotMem) slotMem->release();
+        if (vramAlloc.size != 0ull && driver && driver->bringupContext()) {
+            amdgpu::n1c_vram_free_excl(*driver->bringupContext(), vramAlloc);
+        }
         return false;
     }
     bzero(stage, rdna4cursor::kCursorSlotBytes);
@@ -70,9 +153,12 @@ bool AMDGarnetPrimaryFramebuffer::initCursorSlot(GarnetDriver *driver) {
     IOLockLock(fCursorLock);
     if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) == 0u &&
         __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
-        fCursorVram   = a;
-        fCursorStage  = stage;
-        fCursorPacked = packed;
+        fCursorVram    = vramAlloc;
+        fCursorSlotMem = slotMem;
+        fCursorSlotMap = slotMap;
+        fCursorMcAddr  = mcAddr;
+        fCursorStage   = stage;
+        fCursorPacked  = packed;
         __atomic_store_n(&fCursorReady, 1u, __ATOMIC_RELEASE);
         published = true;
     }
@@ -81,7 +167,11 @@ bool AMDGarnetPrimaryFramebuffer::initCursorSlot(GarnetDriver *driver) {
     if (!published) {
         IOFree(stage, rdna4cursor::kCursorSlotBytes);
         IOFree(packed, rdna4cursor::kCursorSlotBytes);
-        amdgpu::n1c_vram_free_excl(*driver->bringupContext(), a);
+        if (slotMap) slotMap->release();
+        if (slotMem) slotMem->release();
+        if (vramAlloc.size != 0ull && driver && driver->bringupContext()) {
+            amdgpu::n1c_vram_free_excl(*driver->bringupContext(), vramAlloc);
+        }
         return __atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u;
     }
     return true;
@@ -89,6 +179,8 @@ bool AMDGarnetPrimaryFramebuffer::initCursorSlot(GarnetDriver *driver) {
 
 void AMDGarnetPrimaryFramebuffer::teardownCursorSlot() {
     amdgpu::VRAMAllocation a {};
+    IODeviceMemory *slotMem = nullptr;
+    IOMemoryMap *slotMap = nullptr;
     uint32_t *stage = nullptr;
     uint32_t *packed = nullptr;
     if (fCursorLock) {
@@ -97,6 +189,11 @@ void AMDGarnetPrimaryFramebuffer::teardownCursorSlot() {
         __atomic_store_n(&fCursorReady, 0u, __ATOMIC_RELEASE);
         a = fCursorVram;
         fCursorVram = amdgpu::VRAMAllocation{};
+        slotMem = fCursorSlotMem;
+        fCursorSlotMem = nullptr;
+        slotMap = fCursorSlotMap;
+        fCursorSlotMap = nullptr;
+        fCursorMcAddr = 0ull;
         stage = fCursorStage;
         fCursorStage = nullptr;
         packed = fCursorPacked;
@@ -105,6 +202,8 @@ void AMDGarnetPrimaryFramebuffer::teardownCursorSlot() {
     }
     if (stage) IOFree(stage, rdna4cursor::kCursorSlotBytes);
     if (packed) IOFree(packed, rdna4cursor::kCursorSlotBytes);
+    if (slotMap) slotMap->release();
+    if (slotMem) slotMem->release();
     if (a.size != 0ull) {
         if (GarnetDriver *drv = retainOwnerDriver()) {
             if (drv->bringupContext()) {
@@ -199,7 +298,7 @@ void AMDGarnetPrimaryFramebuffer::markCursorNeedsProgram() {
 }
 
 bool AMDGarnetPrimaryFramebuffer::programCursorHardwareLocked(bool moveOnly, bool visibilityChanged) {
-    if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) == 0u || fCursorVram.gpu_va == 0ull) {
+    if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) == 0u || fCursorMcAddr == 0ull) {
         return false;
     }
     if (fCursorW == 0u || fCursorH == 0u) {
@@ -245,7 +344,7 @@ bool AMDGarnetPrimaryFramebuffer::programCursorHardwareLocked(bool moveOnly, boo
             rdna4cursor::CursorPlaneConfig cfg {};
             cfg.pipe      = pipe;
             cfg.hubp      = hubp;
-            cfg.mcAddr    = fCursorVram.gpu_va;
+            cfg.mcAddr    = fCursorMcAddr;
             cfg.width     = fCursorW;
             cfg.height    = fCursorH;
             cfg.x         = fCursorX;
@@ -340,7 +439,14 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorImage(void *cursorImage) {
     fCursorHotY         = info.cursorHotSpotY;
     fCursorNeedsProgram = true;
 
-    if (drv) {
+    if (fCursorSlotMap && fCursorSlotMap->getVirtualAddress()) {
+        memcpy(reinterpret_cast<void *>(fCursorSlotMap->getVirtualAddress()),
+               fCursorPacked, rdna4cursor::kCursorSlotBytes);
+        amdgpu::storeFence();
+        if (drv && drv->deviceContext()) {
+            (void)amdgpu::gmc_hdp_flush(*drv->deviceContext());
+        }
+    } else if (drv) {
         auto *dev = drv->deviceContext();
         auto *bc  = drv->bringupContext();
         if (dev && bc && fCursorVram.gpu_va >= bc->gmc.vram_start) {

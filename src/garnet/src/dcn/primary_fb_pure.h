@@ -16,6 +16,8 @@ struct ModeTable {
 	uint32_t consoleWidth;
 	uint32_t consoleHeight;
 	uint32_t consoleRowBytes;
+	uint16_t imageWidthMm;
+	uint16_t imageHeightMm;
 	bool fromEdid;
 };
 
@@ -25,6 +27,8 @@ struct ModeInfoSummary {
 	uint32_t refreshFixed16_16;
 	uint32_t maxDepthIndex;
 	uint32_t flags;
+	uint16_t imageWidthMm;
+	uint16_t imageHeightMm;
 };
 
 struct PixelSpec {
@@ -633,6 +637,10 @@ inline void buildModeTable(const uint8_t *edidBytes, size_t edidLen,
 
 	out->fromEdid = (edidBytes != nullptr && edidLen >= rdna4edidmodes::BlockSize &&
 	                 rdna4edidmodes::baseBlockValid(edidBytes));
+	if (out->fromEdid) {
+		(void)rdna4edidmodes::edidPhysicalSizeMm(edidBytes, edidLen,
+		                                         &out->imageWidthMm, &out->imageHeightMm);
+	}
 	out->activeModeId = out->list.modes[0].modeId;
 
 	// Prefer the boot ~60 Hz mode matching the console geometry so initial fCurrentMode matches GOP raster.
@@ -676,6 +684,8 @@ inline bool modeInfoForId(const ModeTable &t, int32_t modeId, ModeInfoSummary *o
 	out->nominalHeight = m.height;
 	out->refreshFixed16_16 = m.refresh1616();
 	out->maxDepthIndex = allow30 ? 1u : 0u;
+	out->imageWidthMm = t.imageWidthMm;
+	out->imageHeightMm = t.imageHeightMm;
 	// Valid | Safe (0x3); Default (0x4) only on activeModeId; Native (0x02000000) on preferred / primary console match.
 	out->flags = 0x3u;
 	if (static_cast<uint32_t>(modeId) == t.activeModeId) {

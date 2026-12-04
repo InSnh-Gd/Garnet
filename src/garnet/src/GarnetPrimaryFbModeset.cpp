@@ -373,35 +373,24 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         }
     }
 
-    // Disarm FAMS2 and confirm UCLK pinned before touching OTG timing or link state.
-    ++fUclkWatchGeneration;
-    if (fFams2.fams2Armed || fFams2.subvpArmed || fFams2.mallTouched || fFams2.dalsmcArmed) {
-        const bool pinned = (fUclkFloor != UclkFloor::MayBeLowered) || pinUclkForModesetLocked(drv);
-        disarmFams2Locked(drv, rdna4fams2rt::DisarmReason::Modeset, /*pinUclk=*/!pinned);
-    } else if (!pinUclkForModesetLocked(drv)) {
-        RDNA4LOG("primary-fb: modeset refused: UCLK floor not confirmed");
-        drv->release();
-        return kIOReturnError;
-    }
+    const bool geomChanged = (targetPx.activeWidth != fConsoleW ||
+                              targetPx.activeHeight != fConsoleH ||
+                              targetPx.bytesPerRow != fConsoleRow);
+    const bool needResizePath = geomChanged || prePlan.useOdmCombine || fOdmCombined;
 
-    rdna4dcn::scanEscapeModeChange("modeset");
-    teardownAudioAndVrrLocked(drv, "modeset");
-
-    const uint32_t otg = activeOtg();
-    const uint32_t refreshMilliHz = timing.refreshMilliHz();
-    IOReturn rc = kIOReturnUnsupported;
-
-    if (fActiveOutput.isDp) {
-        // Run heap-allocated DML2.1 DET/DLG/TTU/GlobalSync solve OUTSIDE rdna4_display_txn
-        // and SmuSeq using the default-boot PMFW clock snapshot (no garnet-dmcub-fw required).
-        struct ModesetDmlScratch {
-            rdna4atom::Board        board;
-            rdna4dal::ClockSnapshot clocks;
-            rdna4dml::Input         input;
-            rdna4dml::Result        result;
-        };
-        auto *dml = static_cast<ModesetDmlScratch *>(IOMalloc(sizeof(ModesetDmlScratch)));
-        bool dmlSolved = false;
+    // Pre-solve DML2.1 resize/ODM geometry BEFORE scanEscapeModeChange so WindowServer
+    // cannot race a scanAcquire() into the gap between scanEscapeModeChange and applyMode.
+    struct ModesetDmlScratch {
+        rdna4atom::Board        board;
+        rdna4dal::ClockSnapshot clocks;
+        rdna4dml::Input         input;
+        rdna4dml::Result        result;
+    };
+    ModesetDmlScratch *dml = nullptr;
+    bool dmlSolved = false;
+    rdna4modeset::ModeGeometry geom {};
+    if (fActiveOutput.isDp && needResizePath) {
+        dml = static_cast<ModesetDmlScratch *>(IOMalloc(sizeof(ModesetDmlScratch)));
         if (dml) {
             bzero(dml, sizeof(*dml));
             const amdgpu::AsicInfo *asic = amdgpu::asic_current();
@@ -434,8 +423,6 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                             dml->result.streams[0].mainHubpRegs[0].valid;
             }
         }
-
-        rdna4modeset::ModeGeometry geom {};
         geom.pitchPixels = targetPitchPixels;
         geom.enableResize = true;
         geom.allowOdmCombine = allowOdm;
@@ -446,8 +433,6 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         geom.applyOdmCookie = drv;
         if (dmlSolved) {
             auto &sr = dml->result.streams[0];
-            // When UCLK P-state switching is unsupported (e.g. short-vblank 4K@160Hz), keepout
-            // exceeds vblank and silences hardware ALLOW_PSTATE_CHANGE; fall back to vStartup - 2.
             if (!dml->result.uclkPstateSupported) {
                 sr.globalSync.pstateKeepoutStartLines = 0u;
             }
@@ -460,7 +445,28 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             geom.ttuPartner = (sr.odmCount >= 2u) ? &sr.lumaTtu[1] : nullptr;
             geom.globalSync = &sr.globalSync;
         }
+    }
 
+    // Disarm FAMS2 and confirm UCLK pinned before touching OTG timing or link state.
+    ++fUclkWatchGeneration;
+    if (fFams2.fams2Armed || fFams2.subvpArmed || fFams2.mallTouched || fFams2.dalsmcArmed) {
+        const bool pinned = (fUclkFloor != UclkFloor::MayBeLowered) || pinUclkForModesetLocked(drv);
+        disarmFams2Locked(drv, rdna4fams2rt::DisarmReason::Modeset, /*pinUclk=*/!pinned);
+    } else if (!pinUclkForModesetLocked(drv)) {
+        if (dml) IOFree(dml, sizeof(ModesetDmlScratch));
+        RDNA4LOG("primary-fb: modeset refused: UCLK floor not confirmed");
+        drv->release();
+        return kIOReturnError;
+    }
+
+    rdna4dcn::scanEscapeModeChange("modeset");
+    teardownAudioAndVrrLocked(drv, "modeset");
+
+    const uint32_t otg = activeOtg();
+    const uint32_t refreshMilliHz = timing.refreshMilliHz();
+    IOReturn rc = kIOReturnUnsupported;
+
+    if (fActiveOutput.isDp) {
         // Bracket DP AUX so in-flight DDC/CI yields cleanly during link training & modeset.
         rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), true);
 
@@ -489,7 +495,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         const rdna4modeset::ApplyResult ar = rdna4modeset::applyMode(
             hw, fActiveOutput, dpcd, timing, fMaxDispClkKhz, fMaxDppClkKhz,
             /*allowRetrain=*/true, /*allowDsc=*/true, forceRetrain,
-            fSinkMaxBpc, fLinkBpcCap, planeDepth, &geom);
+            fSinkMaxBpc, fLinkBpcCap, planeDepth, needResizePath ? &geom : nullptr);
 
         if (ar.status == rdna4modeset::kOk && fActiveOutput.auxValid) {
             rdna4aux::DpcdCaps postCaps {};
@@ -510,6 +516,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                                (ar.tierUsed == rdna4modeset::LinkTier::Hbr3_Dsc12) ||
                                (ar.dscBppX16 != 0u);
             fDscBppX16       = fDscOn ? ar.dscBppX16 : 0u;
+            fOdmCombined     = ar.odmCombined;
             rc = kIOReturnSuccess;
             RDNA4LOG("primary-fb: DP modeset OK otg=%u %ux%u@%u.%03uHz measured=%umHz bpc=%u rate=%#x lanes=%u dsc=%u odm=%u dml=%u",
                      otg, timing.width, timing.height,
@@ -523,6 +530,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             rc = (ar.status == rdna4modeset::kUnsupported) ? kIOReturnUnsupported : kIOReturnIOError;
         }
     } else {
+        if (dml) IOFree(dml, sizeof(ModesetDmlScratch));
         // HDMI 2.0 TMDS / opt-in HDMI 2.1 FRL modeset path via dcn_hdmi_modeset.cpp.
         if (!fHdmiCaps.valid) {
             (void)rdna4hdmiauto::parse_hdmi_cta_caps(fEdid, fEdidLen, &fHdmiCaps);
@@ -563,6 +571,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             fLinkBpc = plan.bpc;
             fDscOn   = false;
             fDscBppX16 = 0u;
+            fOdmCombined = false;
             fHdmiPrior.transport      = plan.transport;
             fHdmiPrior.pixelClockKhz  = plan.pixelClockKhz;
             fHdmiPrior.bpc            = plan.bpc;

@@ -1883,6 +1883,10 @@ static void gm_open_radv_once(void) {
         RDNA4LOG_ERR("failed to load libvulkan_radeon.dylib Vulkan entry points");
         return;
     }
+    /* WindowServer and root tools keep Mesa's default GarnetDriver route for scanout/diag selectors. */
+    if (rdna4_is_ws() || g_admission.proc_class == GM_PROC_ROOT) {
+        vk.radv_set_service_class = NULL;
+    }
 
     gm_platform_ops_t plat = gm_default_platform();
     if (gm_vk_device_open(&RDNA4R.coreDev, &vk, &plat, rdna4_is_ws() ? true : false) != VK_SUCCESS) {

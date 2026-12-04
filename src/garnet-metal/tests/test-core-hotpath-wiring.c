@@ -79,6 +79,8 @@ static void test_modern_radv_and_serial_retirement(void) {
     mock_vk_state_t mock;
     mock_vk_init(&mock);
     mock.expose_lazy_mem_type = true;
+    mock_vk_set_env(&mock, "GARNET_DYNAMIC_RENDERING", "1");
+    mock_vk_set_env(&mock, "GARNET_UNIFIED_LAYOUT", "1");
     mock_vk_set_env(&mock, "GARNET_SHADER_OBJECT", "1");
     mock_vk_set_env(&mock, "GARNET_DESC_BUFFER", "1");
 
@@ -225,7 +227,7 @@ static void test_modern_radv_and_serial_retirement(void) {
 }
 
 static void test_kill_switches_disable_modern_paths(void) {
-    /* Default env (unset): dynamic rendering ON, experimental shader-object & desc-buffer OFF. */
+    /* Default env (unset): dynamic rendering, unified layout, shader-object & desc-buffer stay opt-in OFF. */
     {
         mock_vk_state_t dmock;
         mock_vk_init(&dmock);
@@ -235,7 +237,8 @@ static void test_kill_switches_disable_modern_paths(void) {
         mock_vk_fill_platform(&dmock, &dplat);
         gm_vk_device_t ddev;
         assert(gm_vk_device_open(&ddev, &dvk, &dplat, false) == VK_SUCCESS);
-        assert(gm_dr_is_enabled(&ddev));
+        assert(!gm_dr_is_enabled(&ddev));
+        assert(!gm_dr_unified_layouts_enabled(&ddev));
         assert(!gm_so_is_enabled(&ddev));
         assert(!gm_db_is_enabled(&ddev));
         gm_vk_device_close(&ddev);
@@ -396,6 +399,7 @@ static void test_pm4_compute_and_pipeline_binary_ingestion(void) {
 static void test_pm4_ws2d_modes_and_kgq_reemit_barrier(void) {
     mock_vk_state_t mock;
     mock_vk_init(&mock);
+    mock_vk_set_env(&mock, "GARNET_DYNAMIC_RENDERING", "1");
 
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;

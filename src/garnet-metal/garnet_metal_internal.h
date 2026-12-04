@@ -805,6 +805,8 @@ GARNET_INTERNAL_EXTERN NSData *rdna4_fn_bitcode_data(id<MTLFunction> fn);
 GARNET_INTERNAL_EXTERN BOOL rdna4_number_u64(CFTypeRef value, uint64_t *out);
 
 /* Resource & sync cross-TU helpers. */
+GARNET_INTERNAL_EXTERN void rdna4_buf_reg_add(RDNA4Buffer *b);
+GARNET_INTERNAL_EXTERN void rdna4_buf_reg_remove(RDNA4Buffer *b);
 GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_mtl4_lookup_buffer(id dev, uint64_t gpuAddr, uint64_t reqBytes, VkDeviceSize *outOff);
 GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_mtl4_tensor_matrix_range(RDNA4Buffer *descriptor, NSUInteger type, uint64_t *address, uint64_t *size);
 GARNET_INTERNAL_EXTERN RDNA4Texture *rdna4_v4_lookup_texture(uint64_t resId, id dev);
@@ -925,6 +927,8 @@ static inline void rdna4_lk_scope_cleanup(int *unused) {
 }
 #define RDNA4_LK_SCOPE __attribute__((cleanup(rdna4_lk_scope_cleanup))) int _rdna4_lk_guard = 0
 GARNET_INTERNAL_EXTERN NSData *rdna4_function_reflection_data(id<MTLFunction> fn);
+GARNET_INTERNAL_EXTERN BOOL rdna4_present_iosurface_img(IOSurfaceRef surf, VkImage optImg,
+                                                        VkImageLayout optLayout, uint64_t presentSerial);
 GARNET_INTERNAL_EXTERN void rdna4_present_iosurface(IOSurfaceRef surf, uint64_t presentSerial);
 GARNET_INTERNAL_EXTERN BOOL rdna4_scanout_is_active(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4_classify_disp_surface(IOSurfaceRef surf, NSUInteger usage,

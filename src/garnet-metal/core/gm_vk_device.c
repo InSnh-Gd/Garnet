@@ -655,7 +655,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     }
     snprintf(d->seed_path, sizeof(d->seed_path), "/private/var/tmp/garnet-pipecache.bin");
 
-    if (d->vk.radv_set_service_class)
+    if (!is_ws && d->vk.radv_set_service_class)
         d->vk.radv_set_service_class("GarnetAccelerator");
 
     /* Compute Vulkan 1.4 request mask (WindowServer strictly 0 per M4EX06). */
@@ -1010,7 +1010,10 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
 
     const bool gpl_killed = gm_vk_env_eq(&d->plat, "GARNET_GPL", "0") ||
                             (access("/private/tmp/garnet-nogpl", F_OK) == 0);
-    const bool dr_killed  = gm_vk_env_eq(&d->plat, "GARNET_DYNAMIC_RENDERING", "0");
+    const bool dr_optin   = gm_vk_env_eq(&d->plat, "GARNET_DYNAMIC_RENDERING", "1") &&
+                            !gm_vk_env_eq(&d->plat, "GARNET_DYNAMIC_RENDERING", "0");
+    const bool uil_optin  = gm_vk_env_eq(&d->plat, "GARNET_UNIFIED_LAYOUT", "1") &&
+                            !gm_vk_env_eq(&d->plat, "GARNET_NO_UNIFIED_LAYOUT", "1");
     /* Experimental multi-CB descriptor-buffer & shader-object paths stay opt-in (=1)
      * until per-CB descriptor rings and full VUID-086xx state emission land. */
     const bool so_optin   = gm_vk_env_eq(&d->plat, "GARNET_SHADER_OBJECT", "1");
@@ -1062,10 +1065,10 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
                !gm_vk_env_eq(&d->plat, "GARNET_NO_HIC", "1") &&
                hic_avail.hostImageCopy != VK_FALSE);
     GM_TRY_EXT(VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME, ext_uil,
-               !gm_vk_env_eq(&d->plat, "GARNET_NO_UNIFIED_LAYOUT", "1") &&
+               uil_optin &&
                uil_avail.unifiedImageLayouts != VK_FALSE);
     GM_TRY_EXT(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME, ext_dr_lr,
-               !dr_killed && vk13_avail.dynamicRendering != VK_FALSE &&
+               dr_optin && vk13_avail.dynamicRendering != VK_FALSE &&
                dr_lr_avail.dynamicRenderingLocalRead != VK_FALSE);
     GM_TRY_EXT(VK_EXT_SHADER_OBJECT_EXTENSION_NAME, ext_so,
                so_optin && so_avail.shaderObject != VK_FALSE);
@@ -1178,7 +1181,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         .computeFullSubgroups               = vk13_avail.computeFullSubgroups,
         .synchronization2                   = vk13_avail.synchronization2,
         .shaderZeroInitializeWorkgroupMemory = vk13_avail.shaderZeroInitializeWorkgroupMemory,
-        .dynamicRendering                   = (!dr_killed && vk13_avail.dynamicRendering) ? VK_TRUE : VK_FALSE,
+        .dynamicRendering                   = (dr_optin && vk13_avail.dynamicRendering) ? VK_TRUE : VK_FALSE,
         .shaderIntegerDotProduct            = vk13_avail.shaderIntegerDotProduct,
         .maintenance4                       = vk13_avail.maintenance4,
     };
@@ -1634,7 +1637,8 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
-            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
         d->feats.a8_unorm_native = (a8fp.optimalTilingFeatures & a8_need) == a8_need;
     }
     d->feats.storage_image_ext_formats        = core10_en.shaderStorageImageExtendedFormats != VK_FALSE;

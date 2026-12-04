@@ -153,6 +153,7 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     BOOL _committed;
     BOOL _retiring;
     BOOL _completed;
+    BOOL _iowPublished;
     pthread_t _retireThread;
     pthread_cond_t _retireCond;
     dispatch_semaphore_t _schedDoneSem;

@@ -1688,10 +1688,12 @@ static bool rdna4_sparse_buf_bind_push(const VkSparseMemoryBind *bind, void *ctx
     _spPools = [NSMutableSet set];
     pthread_mutex_init(&_spBufMu, NULL);
     _spBufMuInit = YES;
+    rdna4_buf_reg_add(self);
     return self;
 }
 
 - (void)dealloc {
+    rdna4_buf_reg_remove(self);
     if (_spBufMuInit) pthread_mutex_lock(&_spBufMu);
     rdna4mtl4_sparse_buf_destroy(&_spBufState);
     if (_spBufMuInit) {

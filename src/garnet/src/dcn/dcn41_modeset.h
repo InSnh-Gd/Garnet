@@ -2034,11 +2034,16 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		res.status = kInvalid;
 		return res;
 	}
-	if (geom && geom->globalSync && geom->globalSync->vstartupLines > 0u) {
+	if (resizeActive && geom && geom->globalSync && geom->globalSync->vstartupLines > 0u) {
 		const rdna4dml::GlobalSync &gs = *geom->globalSync;
 		tr.vStartup = gs.vstartupLines & 0x3ffu;
 		tr.vUpdate  = (gs.vupdateOffsetPixels & 0xffffu) | ((gs.vupdateWidthPixels & 0x3ffu) << 16);
 		tr.vReady   = gs.vreadyOffsetPixels & 0x3fffu;
+		const uint32_t vBlankStart = tr.vBlankSE & 0x7fffu;
+		const uint32_t fp2 = (gs.vstartupLines > tr.vBlankEnd + 1u)
+		                         ? (gs.vstartupLines - (tr.vBlankEnd + 1u))
+		                         : 1u;
+		tr.vtgCtrl = (vBlankStart << 16) | (fp2 & 0x7fffu);
 		if (gs.pstateKeepoutStartLines > 0u) {
 			tr.pstateReg = (snap.pstateReg & ~0x7fffu) | (gs.pstateKeepoutStartLines & 0x7fffu);
 		} else {
@@ -2467,8 +2472,10 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		} else if (resizeSnap.wasOdmCombine || geom->detSegsPrimary > 0u) {
 			const rdna4det::CrbPlan crb = rdna4det::plan_single_pipe_crb(
 			    out.otg, geom->compbufSegs, geom->detSegsPrimary);
-			if (crb.status == rdna4det::kOk) {
-				(void)rdna4det::program_multi_pipe_det(detHw, crb);
+			if (crb.status != rdna4det::kOk || rdna4det::program_multi_pipe_det(detHw, crb) != rdna4det::kOk) {
+				res.status = kResyncFailed;
+				rollback();
+				return res;
 			}
 		}
 	}
@@ -2525,7 +2532,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		}
 		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0MasterLock + ob, 1u);
 		if (resizeActive) {
-			for (uint32_t i = 0u; i < 10u; ++i) {
+			for (uint32_t i = 0u; i < 500u; ++i) {
 				const uint32_t lk = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0MasterLock + ob);
 				if (lk == 0xffffffffu || (lk & kOtgLockStatusMask) != 0u) break;
 				hw.delayUs(hw.cookie, 10u);
@@ -2585,6 +2592,21 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 			(void)hw.wrSeg(hw.cookie, 2u, kSeg2HubpReq0Blank0 + hb, dlgBlank);
 		}
 
+		if (resizeActive && geom->globalSync && geom->globalSync->vstartupLines > 0u && tr.hTotalVal > 0u) {
+			const rdna4dml::GlobalSync &gs = *geom->globalSync;
+			const uint32_t linesDelta = (gs.vreadyOffsetPixels + gs.vupdateWidthPixels + gs.vupdateOffsetPixels) / tr.hTotalVal;
+			const bool vreadyAfterVsync = (gs.vstartupLines <= linesDelta) || ((gs.vstartupLines - linesDelta) <= tr.vBlankEnd);
+			auto syncHubpVready = [&](uint32_t pipe) {
+				const uint32_t hOff = kSeg2Hubp0Cntl + pipe * kSeg2HubpStride;
+				const uint32_t cur = hw.rdSeg(hw.cookie, 2u, hOff);
+				if (cur != 0xffffffffu) {
+					const uint32_t next = vreadyAfterVsync ? (cur | (1u << 8)) : (cur & ~(1u << 8));
+					(void)hw.wrSeg(hw.cookie, 2u, hOff, next);
+				}
+			};
+			syncHubpVready(out.otg);
+			if (activeUseOdm && targetPartner < 4u) syncHubpVready(targetPartner);
+		}
 		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb, fmtBitDepthControl(activeBpc));
 		const bool planeOk = (planeDepth < 0) || programPlaneFormatLocked(hw, out.otg, planeDepth);
 		commitOk &= planeOk;
@@ -2609,7 +2631,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		}
 
 		if (resizeActive && commitOk) {
-			for (uint32_t i = 0u; i < 200u; ++i) {
+			for (uint32_t i = 0u; i < 5000u; ++i) {
 				const uint32_t upd = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0PipeUpd + ob);
 				if (upd == 0xffffffffu || (upd & kOtgUpdatePendingMask) == 0u) break;
 				hw.delayUs(hw.cookie, 10u);

@@ -1181,7 +1181,8 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_fmt_props(VkPhysicalDevice pd, VkFormat 
         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
         VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
         VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
-        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
 }
 
 void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {

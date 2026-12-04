@@ -550,6 +550,15 @@ GARNET_INTERNAL BOOL rdna4_linimg_acquire_hostptr_ex(uint32_t sid, uint32_t plan
 
     const RDNA4Fmt *f = rdna4_fmt(mtlFmt);
     if (!f) return NO;
+    if (vk->get_pd_format_properties && RDNA4R.pd != VK_NULL_HANDLE) {
+        VkFormatProperties lfp;
+        memset(&lfp, 0, sizeof(lfp));
+        vk->get_pd_format_properties(RDNA4R.pd, f->vk, &lfp);
+        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                          VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+                                          VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        if ((lfp.linearTilingFeatures & need) != need) return NO;
+    }
 
     VkExternalMemoryImageCreateInfo extImg = {
         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
@@ -692,6 +701,15 @@ GARNET_INTERNAL BOOL rdna4_linimg_acquire(uint32_t sid, uint32_t w, uint32_t h,
 
     const RDNA4Fmt *f = rdna4_fmt(mtlFmt);
     if (!f) return NO;
+    if (vk->get_pd_format_properties && RDNA4R.pd != VK_NULL_HANDLE) {
+        VkFormatProperties lfp;
+        memset(&lfp, 0, sizeof(lfp));
+        vk->get_pd_format_properties(RDNA4R.pd, f->vk, &lfp);
+        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                          VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+                                          VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        if ((lfp.linearTilingFeatures & need) != need) return NO;
+    }
     VkImageCreateInfo ici = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_2D,
@@ -1619,10 +1637,90 @@ static void gm_scanout_release_host_buf(uint32_t slotIdx) {
     pthread_mutex_unlock(&g_scanMu);
 }
 
+static bool gm_scanout_copy_vk_image_to_slot(VkImage srcImg, VkImageLayout curLayout,
+                                             uint32_t pw, uint32_t ph, uint32_t pitch,
+                                             VkBuffer dstBuf) {
+    if (srcImg == VK_NULL_HANDLE || dstBuf == VK_NULL_HANDLE) return false;
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    const VkImageLayout origLay = (curLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
+                                   curLayout != VK_IMAGE_LAYOUT_PREINITIALIZED)
+        ? curLayout
+        : (RDNA4R.unifiedLayouts ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    const VkImageLayout srcLay = RDNA4R.unifiedLayouts
+        ? VK_IMAGE_LAYOUT_GENERAL
+        : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    return rdna4_oneshot(NULL, ^(VkCommandBuffer cmd) {
+        VkImageMemoryBarrier toSrc = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_SHADER_WRITE_BIT |
+                             VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .oldLayout = origLay,
+            .newLayout = srcLay,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = srcImg,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u },
+        };
+        if (vk->cmd_pipeline_barrier) {
+            vk->cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     0u, 0u, NULL, 0u, NULL, 1u, &toSrc);
+        }
+        VkBufferImageCopy bic = {
+            .bufferOffset = 0u,
+            .bufferRowLength = pitch / 4u,
+            .bufferImageHeight = ph,
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
+            .imageOffset = { 0, 0, 0 },
+            .imageExtent = { pw, ph, 1u },
+        };
+        if (vk->cmd_copy_image_to_buffer) {
+            vk->cmd_copy_image_to_buffer(cmd, srcImg, srcLay, dstBuf, 1u, &bic);
+        }
+        VkMemoryBarrier vis = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+        };
+        if (srcLay != origLay) {
+            VkImageMemoryBarrier toBack = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                .oldLayout = srcLay,
+                .newLayout = origLay,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = srcImg,
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u },
+            };
+            if (vk->cmd_pipeline_barrier) {
+                vk->cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                         0u, 1u, &vis, 0u, NULL, 1u, &toBack);
+            }
+        } else if (vk->cmd_pipeline_barrier) {
+            vk->cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                     0u, 1u, &vis, 0u, NULL, 0u, NULL);
+        }
+    }, NULL) ? true : false;
+}
+
 static bool gm_scanout_copy_surface_to_slot(IOSurfaceRef surf, uint32_t sid,
+                                            VkImage optImg, VkImageLayout optLayout,
                                             uint32_t pw, uint32_t ph, uint32_t pitch,
                                             size_t allocSz,
                                             VkBuffer dstBuf, VkDeviceMemory dstMem) {
+    /* Fast path 0: Direct VRAM->visible-VRAM GPU copy from the resident OPTIMAL render target. */
+    if (optImg != VK_NULL_HANDLE &&
+        gm_scanout_copy_vk_image_to_slot(optImg, optLayout, pw, ph, pitch, dstBuf)) {
+        return true;
+    }
     /* Fast path 1: GPU VRAM-to-VRAM copy when WindowServer holds the surface in g_vsCache. */
     if (gm_scanout_copy_from_vs_vram(sid, pw, ph, pitch, dstBuf)) return true;
 
@@ -1709,7 +1807,9 @@ static bool gm_scanout_compute_pq_surface_to_slot(IOSurfaceRef surf, uint32_t si
     return ok;
 }
 
-static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid, uint64_t presentSerial) {
+static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid,
+                                   VkImage optImg, VkImageLayout optLayout,
+                                   uint64_t presentSerial) {
     if (!surf || !RDNA4R.ok || RDNA4R.dev == VK_NULL_HANDLE) return false;
     const uint32_t surfW = (uint32_t)IOSurfaceGetWidth(surf);
     const uint32_t surfH = (uint32_t)IOSurfaceGetHeight(surf);
@@ -1833,7 +1933,7 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid, uint64_t pre
     const bool copied = wantComputePq
         ? gm_scanout_compute_pq_surface_to_slot(surf, sid, slotIdx, pw, ph, pitch, surfBpr,
                                                 surfAlloc, surfCs, action, dstBuf)
-        : gm_scanout_copy_surface_to_slot(surf, sid, pw, ph, pitch, surfAlloc, dstBuf, dstMem);
+        : gm_scanout_copy_surface_to_slot(surf, sid, optImg, optLayout, pw, ph, pitch, surfAlloc, dstBuf, dstMem);
 
     pthread_mutex_lock(&g_scanMu);
     g_scan.slot_busy[slotIdx] = false;
@@ -1954,20 +2054,21 @@ GARNET_INTERNAL BOOL rdna4_scanout_is_active(void) {
     return active;
 }
 
-GARNET_INTERNAL void rdna4_present_iosurface(IOSurfaceRef surf, uint64_t presentSerial) {
+GARNET_INTERNAL BOOL rdna4_present_iosurface_img(IOSurfaceRef surf, VkImage optImg,
+                                                 VkImageLayout optLayout, uint64_t presentSerial) {
     pthread_once(&g_surfOnce, gm_surface_init_once);
     uint64_t nowNs = rdna4_now();
     /* Record live WindowServer submit timestamp so 50 ms quiescence is enforced. */
     if (rdna4_is_ws()) {
         gm_vs_cache_note_submit(&g_vsCache, nowNs);
     }
-    if (!surf) return;
+    if (!surf) return NO;
 
     /* Only run scanout flip & adaptive Present Hold when scanout flip is enabled for
      * WindowServer (or explicit test mode); never stall non-WS client apps 3 ms/frame. */
     const char *testEnv = garnet_getenv("GARNET_TEST_DISPFLIP", "RDNA4M_TEST_DISPFLIP");
     const bool testMode = rdna4_allow() && testEnv && strcmp(testEnv, "1") == 0;
-    if (!rdna4_is_ws() && !testMode) return;
+    if (!rdna4_is_ws() && !testMode) return NO;
 
     uint32_t sid = IOSurfaceGetID(surf);
     if (presentSerial != 0ull) {
@@ -1976,8 +2077,14 @@ GARNET_INTERNAL void rdna4_present_iosurface(IOSurfaceRef surf, uint64_t present
     gm_rect_t dmg = { 0, 0, (int32_t)IOSurfaceGetWidth(surf), (int32_t)IOSurfaceGetHeight(surf) };
     int slot = gm_dispflip_acquire_slot(&g_dispFlip, sid, presentSerial, &dmg);
     gm_dispflip_note_frame(&g_dispFlip, false, nowNs);
+    BOOL presented = NO;
     if (slot >= 0) {
-        (void)gm_scanout_try_present(surf, sid, presentSerial);
+        presented = gm_scanout_try_present(surf, sid, optImg, optLayout, presentSerial) ? YES : NO;
         gm_dispflip_complete_slot(&g_dispFlip, slot);
     }
+    return presented;
+}
+
+GARNET_INTERNAL void rdna4_present_iosurface(IOSurfaceRef surf, uint64_t presentSerial) {
+    (void)rdna4_present_iosurface_img(surf, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED, presentSerial);
 }

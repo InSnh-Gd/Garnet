@@ -105,6 +105,34 @@ inline bool baseBlockValid(const uint8_t *base) {
     return blockChecksumOk(base);
 }
 
+// EDID 1.4 physical screen dimensions in millimeters: prefer the first DTD's exact
+// 12-bit mm size (bytes 12..14) when plausible, falling back to base-block cm (bytes 21..22).
+inline bool edidPhysicalSizeMm(const uint8_t *edid, size_t len,
+                               uint16_t *outWidthMm, uint16_t *outHeightMm) {
+    if (outWidthMm) *outWidthMm = 0u;
+    if (outHeightMm) *outHeightMm = 0u;
+    if (!edid || len < BlockSize || !baseBlockValid(edid)) return false;
+
+    for (size_t i = 0u; i < 4u; ++i) {
+        const uint8_t *d = edid + 54u + i * 18u;
+        if (d[0] == 0u && d[1] == 0u) continue;
+        const uint32_t wMm = static_cast<uint32_t>(d[12]) | ((static_cast<uint32_t>(d[14] & 0xF0u)) << 4);
+        const uint32_t hMm = static_cast<uint32_t>(d[13]) | ((static_cast<uint32_t>(d[14] & 0x0Fu)) << 8);
+        if (wMm >= 100u && wMm <= 3000u && hMm >= 60u && hMm <= 2000u) {
+            if (outWidthMm) *outWidthMm = static_cast<uint16_t>(wMm);
+            if (outHeightMm) *outHeightMm = static_cast<uint16_t>(hMm);
+            return true;
+        }
+    }
+
+    if (edid[21] > 0u && edid[22] > 0u) {
+        if (outWidthMm) *outWidthMm = static_cast<uint16_t>(static_cast<uint32_t>(edid[21]) * 10u);
+        if (outHeightMm) *outHeightMm = static_cast<uint16_t>(static_cast<uint32_t>(edid[22]) * 10u);
+        return true;
+    }
+    return false;
+}
+
 // EDID 1.4 byte 20 (Video Input Definition): bit 7 = digital, bits [6:4] = color bit depth
 // (1->6, 2->8, 3->10, 4->12, 5->14, 6->16; analog / undefined / reserved -> 8 bpc).
 inline uint8_t edidMaxBpc(const uint8_t *edid, size_t len) {

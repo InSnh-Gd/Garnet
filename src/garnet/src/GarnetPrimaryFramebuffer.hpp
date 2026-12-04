@@ -292,6 +292,7 @@ private:
     uint8_t                     fTrainedLanes    { 4u };
     uint16_t                    fDscBppX16       { 0u };
     bool                        fDscOn           { false };
+    bool                        fOdmCombined     { false };
 
     uint8_t                     fEdid[512]    {};
     size_t                      fEdidLen      { 0u };
@@ -354,6 +355,9 @@ private:
 
     // Hardware cursor state (protected by fCursorLock)
     amdgpu::VRAMAllocation      fCursorVram     {};
+    IODeviceMemory             *fCursorSlotMem  { nullptr };
+    IOMemoryMap                *fCursorSlotMap  { nullptr };
+    uint64_t                    fCursorMcAddr   { 0ull };
     uint32_t                   *fCursorStage    { nullptr };
     uint32_t                   *fCursorPacked   { nullptr };
     uint32_t                    fCursorW        { 0u };

@@ -14,17 +14,29 @@
 #include "mock_vk_device.h"
 #include "core/gm_vk_device.h"
 
+static const char *g_last_service_class = NULL;
+static uint32_t g_service_class_calls = 0u;
+static void test_record_service_class(const char *cls) {
+    g_last_service_class = cls;
+    g_service_class_calls++;
+}
+
 static void test_feature_negotiation_and_ws_isolation(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;
     mock_vk_fill_dispatch(&vk);
+    vk.radv_set_service_class = test_record_service_class;
     mock_vk_fill_platform(&mv, &plat);
 
-    /* Ordinary app: Vulkan 1.4 + all 4 mandatory FSR 4.1 parity features enabled. */
+    /* Ordinary app: Vulkan 1.4 + all 4 mandatory FSR 4.1 parity features enabled, GarnetAccelerator route. */
+    g_last_service_class = NULL;
+    g_service_class_calls = 0u;
     gm_vk_device_t dev;
     assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(g_service_class_calls == 1u && g_last_service_class != NULL &&
+           strcmp(g_last_service_class, "GarnetAccelerator") == 0);
     assert(dev.ok);
     assert(dev.vulkan14_paths != 0u);
     assert(dev.feats.vulkan_memory_model && dev.feats.vulkan_memory_model_device_scope);
@@ -41,9 +53,13 @@ static void test_feature_negotiation_and_ws_isolation(void) {
     gm_vk_device_close(&dev);
     assert(mock_vk_assert_no_leaks(&mv));
 
-    /* WindowServer M4EX06: vulkan14_paths == 0, cooperative_matrix & swmmac disabled. */
+    /* WindowServer M4EX06: vulkan14_paths == 0, cooperative_matrix & swmmac disabled,
+     * and keeps Mesa's default GarnetDriver route (never forced onto GarnetAccelerator). */
+    g_last_service_class = NULL;
+    g_service_class_calls = 0u;
     gm_vk_device_t ws;
     assert(gm_vk_device_open(&ws, &vk, &plat, true) == VK_SUCCESS);
+    assert(g_service_class_calls == 0u && g_last_service_class == NULL);
     assert(ws.vulkan14_paths == 0u);
     assert(!ws.feats.cooperative_matrix && !ws.feats.cooperative_matrix_maintenance1 && !ws.feats.garnet_swmmac);
     assert(!ws.feats.shader_bfloat16 && !ws.feats.shader_bfloat16_dot_product);

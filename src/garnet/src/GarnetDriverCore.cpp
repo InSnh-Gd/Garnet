@@ -955,12 +955,14 @@ bool GarnetDriver::start(IOService *provider) {
     garnet_boot_deadline_mark(kBootPhasePmInit);
     initPowerManagement();
 
+    // Notify primary framebuffer BEFORE registerService() so hardware cursor, live EDID,
+    // and VBL IRQ are armed before WindowServer unblocks.
+    garnet_boot_deadline_mark(kBootPhaseFbNotify);
+    garnet_primary_fb_notify_driver_ready(this);
+
     // Hold WindowServer busy right before registerService() until GarnetAccelerator links or caps at 15 s.
     garnet_boot_hold(this);
     registerService();
-
-    garnet_boot_deadline_mark(kBootPhaseFbNotify);
-    garnet_primary_fb_notify_driver_ready(this);
     const uint64_t tBootDone = core_now_ns();
 
     auto deltaMs = [](uint64_t a, uint64_t b) -> uint32_t {

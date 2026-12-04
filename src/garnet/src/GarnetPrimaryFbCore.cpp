@@ -234,11 +234,11 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     fCurrentMode  = static_cast<IODisplayModeID>(fModes.activeModeId);
     fCurrentDepth = 0;
     IOLockUnlock(fFbLock);
-    if (earlyDrv) earlyDrv->release();
 
     // Guard against dual-RDNA4 GPU split-brain: if GarnetDriver already claimed
     // a different IOPCIDevice, decline binding the secondary GPU as primary FB.
     if (IOService *activePci = garnet_driver_pci(); activePci && activePci != fPci) {
+        if (earlyDrv) earlyDrv->release();
         RDNA4LOG("primary-fb: declining secondary RDNA4 GPU (GarnetDriver owns a different PCI device)");
         garnet_boot_deadline_disarm();
         return false;
@@ -248,6 +248,7 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
                                   ? fPci->getRegistryEntryID()
                                   : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fPci));
     if (!garnet_registry_claim_primary_fb(pciRegId, this, &fGpuIndex)) {
+        if (earlyDrv) earlyDrv->release();
         RDNA4LOG("primary-fb: declining RDNA4 GPU framebuffer (registry full or duplicate regId=%#llx)",
                  static_cast<unsigned long long>(pciRegId));
         garnet_boot_deadline_disarm();
@@ -256,6 +257,10 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
 
     publishEdidProperty();
     publishTimingRangeProperty();
+    // Arm the hardware cursor slot BEFORE super::start() so IOGraphicsFamily / WindowServer
+    // see kIOHardwareCursorAttribute == 1 on initial probe (never falling back to SW cursor).
+    (void)initCursorSlot(earlyDrv);
+    if (earlyDrv) earlyDrv->release();
     if (!super::start(provider)) {
         garnet_registry_release_primary_fb(this);
         fGpuIndex = 0xFFFFFFFFu;
@@ -655,6 +660,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::getInformationForDisplayMode(IODisplayMode
     info->nominalHeight = s.nominalHeight;
     info->refreshRate   = static_cast<IOFixed1616>(s.refreshFixed16_16);
     info->maxDepthIndex = static_cast<IOIndex>(s.maxDepthIndex);
+    info->imageWidth    = s.imageWidthMm;
+    info->imageHeight   = s.imageHeightMm;
     info->flags         = kDisplayModeValidFlag | kDisplayModeSafeFlag |
                           kDisplayModeValidForHiResFlag | kDisplayModeAcceleratorBackedFlag;
     if ((s.flags & 0x4u) != 0u) {
@@ -819,7 +826,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
         }
         fCurrentMode  = displayMode;
         fCurrentDepth = appliedDepth;
-        if (depthChanged || geomChanged || !depthOnly) {
+        if (depthChanged || geomChanged) {
             clearConsoleVram(px.bytesPerPlane);
         }
         syncHdr10SignalingLocked(&hdrChanged, &hdrActive);

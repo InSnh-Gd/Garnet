@@ -89,10 +89,12 @@ constexpr uint32_t kSeg2DppStride           = 0x016bu;
 
 // Segment 2 — DPG / OPP / OTG global control
 constexpr uint32_t kSeg2Dpg0Control         = 0x1854u; // DPG0_DPG_CONTROL (stride 0x5a)
+constexpr uint32_t kSeg2Dpg0RampCtrl        = 0x1855u; // DPG0_DPG_RAMP_CONTROL
 constexpr uint32_t kSeg2Dpg0Dimensions      = 0x1856u; // DPG0_DPG_DIMENSIONS
 constexpr uint32_t kSeg2Dpg0ColourR         = 0x1857u; // DPG0_DPG_COLOUR_R_CR
 constexpr uint32_t kSeg2Dpg0ColourG         = 0x1858u; // DPG0_DPG_COLOUR_G_Y
 constexpr uint32_t kSeg2Dpg0ColourB         = 0x1859u; // DPG0_DPG_COLOUR_B_CB
+constexpr uint32_t kSeg2Dpg0OffsetSeg       = 0x185au; // DPG0_DPG_OFFSET_SEGMENT
 constexpr uint32_t kSeg2Dpg0Status          = 0x185bu; // DPG0_DPG_STATUS
 constexpr uint32_t kSeg2DpgStride           = 0x005au;
 constexpr uint32_t kSeg2OppPipe0Control     = 0x188cu; // OPP_PIPE0_OPP_PIPE_CONTROL (stride 0x5a)
@@ -216,9 +218,11 @@ inline bool dpgSetBlank(const ResizeIo &io, uint32_t pipe, bool blank,
 	if (pipe >= rdna4det::kNumPipes) return false;
 	const uint32_t dpgOff = pipe * kSeg2DpgStride;
 	if (blank) {
+		(void)resizeWr(io, 2u, kSeg2Dpg0RampCtrl + dpgOff, 0u);
 		(void)resizeWr(io, 2u, kSeg2Dpg0ColourR + dpgOff, 0u);
 		(void)resizeWr(io, 2u, kSeg2Dpg0ColourG + dpgOff, 0u);
 		(void)resizeWr(io, 2u, kSeg2Dpg0ColourB + dpgOff, 0u);
+		(void)resizeWr(io, 2u, kSeg2Dpg0OffsetSeg + dpgOff, 0u);
 	}
 	if (width > 0u && height > 0u) {
 		if (!dpgSetDimensions(io, pipe, width, height)) return false;
@@ -226,7 +230,7 @@ inline bool dpgSetBlank(const ResizeIo &io, uint32_t pipe, bool blank,
 	if (!resizeWr(io, 2u, kSeg2Dpg0Control + dpgOff, blank ? kDpgSolidBlankCtrl : 0u)) {
 		return false;
 	}
-	for (uint32_t i = 0u; i < 200u; ++i) {
+	for (uint32_t i = 0u; i < 5000u; ++i) {
 		const uint32_t st = resizeRd(io, 2u, kSeg2Dpg0Status + dpgOff);
 		if (st == 0xffffffffu || (st & kDpgPendingMask) == 0u) break;
 		if (io.delayUs) io.delayUs(io.cookie, 10u);

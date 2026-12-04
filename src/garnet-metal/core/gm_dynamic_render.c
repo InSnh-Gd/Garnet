@@ -24,14 +24,16 @@ bool gm_dr_is_enabled(const gm_vk_device_t *vkd) {
     if (!vkd || !vkd->ok) return false;
     if (!vkd->feats.dynamic_rendering) return false;
     if (!vkd->vk.cmd_begin_rendering || !vkd->vk.cmd_end_rendering) return false;
-    if (gm_dr_env_disabled(vkd, "GARNET_DYNAMIC_RENDERING")) return false;
+    if (!gm_dr_env_eq1(vkd, "GARNET_DYNAMIC_RENDERING") ||
+        gm_dr_env_disabled(vkd, "GARNET_DYNAMIC_RENDERING")) return false;
     return true;
 }
 
 bool gm_dr_unified_layouts_enabled(const gm_vk_device_t *vkd) {
     if (!vkd || !vkd->ok) return false;
     if (!vkd->feats.unified_image_layouts) return false;
-    if (gm_dr_env_eq1(vkd, "GARNET_NO_UNIFIED_LAYOUT")) return false;
+    if (!gm_dr_env_eq1(vkd, "GARNET_UNIFIED_LAYOUT") ||
+        gm_dr_env_eq1(vkd, "GARNET_NO_UNIFIED_LAYOUT")) return false;
     return true;
 }
 
@@ -67,6 +69,7 @@ static VkAttachmentStoreOp gm_dr_store_op(gm_mtl_store_action_t act,
     if (wants_resolve) *wants_resolve = false;
     switch (act) {
     case GM_MTL_STORE_STORE:
+    case GM_MTL_STORE_UNKNOWN:
     case GM_MTL_STORE_CUSTOM_SAMPLE_DEPTH:
         if (memoryless) {
             if (pruned_stores) (*pruned_stores)++;
@@ -85,7 +88,6 @@ static VkAttachmentStoreOp gm_dr_store_op(gm_mtl_store_action_t act,
         }
         return VK_ATTACHMENT_STORE_OP_STORE;
     case GM_MTL_STORE_DONT_CARE:
-    case GM_MTL_STORE_UNKNOWN:
     default:
         if (pruned_stores) (*pruned_stores)++;
         return VK_ATTACHMENT_STORE_OP_DONT_CARE;

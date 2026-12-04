@@ -16,6 +16,8 @@
 static void test_dynamic_rendering_translation_and_msaa(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
+    mock_vk_set_env(&mv, "GARNET_DYNAMIC_RENDERING", "1");
+    mock_vk_set_env(&mv, "GARNET_UNIFIED_LAYOUT", "1");
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;
     mock_vk_fill_dispatch(&vk);
@@ -162,6 +164,7 @@ static void test_kill_switch_and_unified_layout_state_machine(void) {
     {
         mock_vk_state_t mv2;
         mock_vk_init(&mv2);
+        mock_vk_set_env(&mv2, "GARNET_UNIFIED_LAYOUT", "1");
         mv2.disable_unified_layout_feat = true;
         gm_vk_dispatch_t vk2;
         gm_platform_ops_t plat2;
@@ -223,6 +226,8 @@ static void test_kill_switch_and_unified_layout_state_machine(void) {
 static void test_local_read_remapping_and_validation(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
+    mock_vk_set_env(&mv, "GARNET_DYNAMIC_RENDERING", "1");
+    mock_vk_set_env(&mv, "GARNET_UNIFIED_LAYOUT", "1");
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;
     mock_vk_fill_dispatch(&vk);

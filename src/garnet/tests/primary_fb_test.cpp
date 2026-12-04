@@ -663,6 +663,39 @@ int main() {
 		       "Small-BAR 2560x1440 GOP console strictly rejects 3840x2160 even with sameSizeOnly=false");
 	}
 
+	// Physical display dimensions from EDID DTD (mm) and base-block bytes 21..22 (cm) fallback.
+	{
+		uint8_t physEdid[256] {};
+		make_sample_edid(physEdid);
+		// Base block: 60 cm x 34 cm = 600 x 340 mm; DTD #0: 597 x 336 mm.
+		physEdid[21] = 60u;
+		physEdid[22] = 34u;
+		uint8_t *d = physEdid + 54;
+		d[12] = 597u & 0xffu;
+		d[13] = 336u & 0xffu;
+		d[14] = static_cast<uint8_t>(((597u >> 8) << 4) | (336u >> 8));
+		fix_checksum(physEdid);
+
+		ModeTable pt {};
+		buildModeTable(physEdid, sizeof(physEdid), 1920u, 1080u, 8192u, &pt);
+		ModeInfoSummary pmi {};
+		expect(modeInfoForId(pt, static_cast<int32_t>(pt.activeModeId), &pmi), "phys modeInfoForId succeeds");
+		expect_u("DTD physical width mm", pmi.imageWidthMm, 597u);
+		expect_u("DTD physical height mm", pmi.imageHeightMm, 336u);
+
+		// Zero DTD mm -> falls back to base-block cm * 10.
+		d[12] = 0u;
+		d[13] = 0u;
+		d[14] = 0u;
+		fix_checksum(physEdid);
+		ModeTable cmTbl {};
+		buildModeTable(physEdid, sizeof(physEdid), 1920u, 1080u, 8192u, &cmTbl);
+		ModeInfoSummary cmMi {};
+		expect(modeInfoForId(cmTbl, static_cast<int32_t>(cmTbl.activeModeId), &cmMi), "cm fallback modeInfoForId succeeds");
+		expect_u("EDID base cm width -> mm", cmMi.imageWidthMm, 600u);
+		expect_u("EDID base cm height -> mm", cmMi.imageHeightMm, 340u);
+	}
+
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

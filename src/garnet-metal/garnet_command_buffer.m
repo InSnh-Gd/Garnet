@@ -233,7 +233,12 @@ static void gm_cb_publish_iosurfaces(NSArray *iow, uint64_t pser) {
         RDNA4Texture *it = t;
         while (it && it->_parentTex) it = it->_parentTex;
         if (!it || !it->_ios) continue;
-        if (![it rdna4IOSLinear] && it->_iosStaging && it->_iosStaging->_ptr) {
+        BOOL presentedByScanout = NO;
+        if (isWs && [it rdna4IsDisp]) {
+            VkImage srcImg = (![it rdna4IOSLinear] && it->_img != VK_NULL_HANDLE) ? it->_img : VK_NULL_HANDLE;
+            presentedByScanout = rdna4_present_iosurface_img(it->_ios, srcImg, it->_layout, pser);
+        }
+        if (!presentedByScanout && ![it rdna4IOSLinear] && it->_iosStaging && it->_iosStaging->_ptr) {
             if (IOSurfaceLock(it->_ios, 0, NULL) == kIOReturnSuccess) {
                 size_t np = IOSurfaceGetPlaneCount(it->_ios);
                 BOOL multi = (np > 0u && it->_iosPlane < np);
@@ -251,9 +256,6 @@ static void gm_cb_publish_iosurfaces(NSArray *iow, uint64_t pser) {
                 it->_iosLastSeed = IOSurfaceGetSeed(it->_ios);
                 it->_gpuDirty = NO;
             }
-        }
-        if (isWs && [it rdna4IsDisp]) {
-            rdna4_present_iosurface(it->_ios, pser);
         }
     }
 }
@@ -1171,12 +1173,17 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
                 return;
             }
         }
+        if (seg->signals.count && !_iowPublished && _iow.count) {
+            _pser = _pser ? _pser : gm_memory_pool_next_serial(&RDNA4P.core);
+            gm_cb_publish_iosurfaces(_iow, _pser);
+            _iowPublished = YES;
+        }
         for (NSArray *sig in seg->signals) {
             if (sig.count >= 2) rdna4_event_set_value(sig[0], [sig[1] unsignedLongLongValue]);
         }
         [seg->signals removeAllObjects];
     }
-    _pser = gm_memory_pool_next_serial(&RDNA4P.core);
+    if (!_pser) _pser = gm_memory_pool_next_serial(&RDNA4P.core);
     gm_hotpath_note_submit_serial(&RDNA4R.hotpathRouter, _pser);
     [self rdna4RetireCompleted];
 }
@@ -1309,7 +1316,13 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
         if (err) *err = _encErr;
         return NO;
     }
+    const BOOL skipDispWriteback = (rdna4_is_ws() && rdna4_scanout_is_active()) ? YES : NO;
     for (RDNA4Texture *t in _iow) {
+        if (skipDispWriteback) {
+            RDNA4Texture *root = t;
+            while (root && root->_parentTex) root = root->_parentTex;
+            if (root && [root rdna4IsDisp] && ![root rdna4IOSLinear]) continue;
+        }
         if (!rdna4_ios_writeback_for_queue(_vk, t, [t rdna4IsIOS], _core.uses_compute_queue ? YES : NO)) {
             [self rdna4Fail:rdna4_err(51, @"read-only NoCopy IOSurface writeback refused")];
         }
@@ -1803,7 +1816,10 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     double nowSec = (double)rdna4_now() * 1e-9;
     if (_gpuStart <= 0.0) _gpuStart = (nowSec > 1e-6) ? (nowSec - 1e-6) : 1e-6;
     _gpuEnd = (nowSec > _gpuStart) ? nowSec : (_gpuStart + 1e-6);
-    if (_iow.count) gm_cb_publish_iosurfaces(_iow, _pser);
+    if (_iow.count && !_iowPublished) {
+        gm_cb_publish_iosurfaces(_iow, _pser);
+        _iowPublished = YES;
+    }
 
     /* Apply deferred write-then-sync demotions AFTER this CB's GPU DMA copy has completed. */
     uint64_t doneSer = _pser ? _pser : atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
@@ -2026,7 +2042,21 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
 }
 
 - (void)commit {
+    const BOOL ws = rdna4_is_ws();
+    BOOL hasDisp = NO;
+    if (ws && !rdna4_scanout_is_active()) {
+        for (RDNA4Texture *t in _iow) {
+            RDNA4Texture *root = t;
+            while (root && root->_parentTex) root = root->_parentTex;
+            if (root && [root rdna4IsDisp]) { hasDisp = YES; break; }
+        }
+    }
     [self rdna4Finish:NULL];
+    if (hasDisp && !rdna4_scanout_is_active()) {
+        /* While DisplayPipe owns pre-scanout presentation, wait for GPU + IOSurface DRAM
+         * writeback before returning so boot progress never scans out stale frames. */
+        [self waitUntilCompleted];
+    }
 }
 
 - (void)commitAndHold { [self commit]; }
