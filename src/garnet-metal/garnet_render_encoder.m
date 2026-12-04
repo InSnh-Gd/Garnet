@@ -329,7 +329,10 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 
         const RDNA4Fmt *f = rdna4_fmt(t->_pf);
         VkImageView colorView = [t rdna4AttachmentViewLevel:ca.level slice:ca.slice layerCount:_rtLayers];
-        if (!f || colorView == VK_NULL_HANDLE) continue;
+        if (!f || colorView == VK_NULL_HANDLE) {
+            [cb rdna4Fail:rdna4_err(43, @"invalid color attachment view")];
+            return nil;
+        }
         const uint32_t attW = (uint32_t)((t->_w >> ca.level) ?: 1);
         const uint32_t attH = (uint32_t)((t->_h >> ca.level) ?: 1);
         const BOOL isIos = [t rdna4IsIOS];
@@ -338,7 +341,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         const BOOL needIosUpload = (ca.loadAction == MTLLoadActionLoad ||
                                     (isIos && (ca.loadAction != MTLLoadActionClear || preserveOutsideClear)));
         if (needIosUpload) {
-            rdna4_tex_sync_host_upload_for_cb(_vkCmd, t, NO, cb ? cb->_core.cb_id : 0ull);
+            rdna4_cb_sync_texture_upload(cb, _vkCmd, t, NO, cb ? cb->_core.cb_id : 0ull);
         }
         const MTLLoadAction effLoadAction = (isIos && ca.loadAction == MTLLoadActionDontCare)
             ? MTLLoadActionLoad : ca.loadAction;
@@ -1225,7 +1228,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     const VkImageLayout want = rdna4_use_layout(t, semWant);
     const uint64_t cbId = _cb ? _cb->_core.cb_id : 0ull;
-    const BOOL needUpload = rdna4_tex_needs_host_upload_for_cb(t, cbId);
+    const BOOL needUpload = rdna4_cb_needs_texture_upload(_cb, t, cbId);
     if (trk->_vsOwned && trk->_vsId) {
         const VkImageLayout liveLay = rdna4_vs_get_layout(trk->_vsId);
         if (liveLay != VK_IMAGE_LAYOUT_UNDEFINED) {
@@ -1260,7 +1263,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             return;
         }
         if (_inPass) [self rdna4EndPass];
-        if (needUpload) rdna4_tex_sync_host_upload_for_cb(_vkCmd, t, NO, cbId);
+        if (needUpload) rdna4_cb_sync_texture_upload(_cb, _vkCmd, t, NO, cbId);
         rdna4_tex_to(_vkCmd, t, semWant);
         [_passBoundTexs addObject:trk];
         if (writable) [_passWrittenTexs addObject:trk];
@@ -1272,7 +1275,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         return;
     }
     if (_inPass) [self rdna4EndPass];
-    if (needUpload) rdna4_tex_sync_host_upload_for_cb(_vkCmd, t, NO, cbId);
+    if (needUpload) rdna4_cb_sync_texture_upload(_cb, _vkCmd, t, NO, cbId);
     rdna4_tex_to(_vkCmd, t, semWant);
     [_passBoundTexs addObject:trk];
     if (writable) [_passWrittenTexs addObject:trk];
@@ -3011,7 +3014,7 @@ static VkPipelineStageFlags gm_mtl_render_stages_to_vk(MTLRenderStages stages, B
     }
     _inPass = NO;
     for (RDNA4Texture *t in _passAtts) {
-        rdna4_tex_mark_written(t);
+        rdna4_cb_mark_texture_written(_cb, t);
         RDNA4Texture *root = t;
         while (root && root->_parentTex) root = root->_parentTex;
         if (root) {
@@ -3023,7 +3026,7 @@ static VkPipelineStageFlags gm_mtl_render_stages_to_vk(MTLRenderStages stages, B
         }
     }
     for (RDNA4Texture *t in _passWrittenTexs) {
-        rdna4_tex_mark_written(t);
+        rdna4_cb_mark_texture_written(_cb, t);
     }
     [_passBoundTexs removeAllObjects];
     [_passWrittenTexs removeAllObjects];
@@ -3194,7 +3197,7 @@ static VkPipelineStageFlags gm_mtl_render_stages_to_vk(MTLRenderStages stages, B
     }
     _inPass = NO;
     for (RDNA4Texture *t in _passAtts) {
-        rdna4_tex_mark_written(t);
+        rdna4_cb_mark_texture_written(_cb, t);
         RDNA4Texture *root = t;
         while (root && root->_parentTex) root = root->_parentTex;
         if (root) {
@@ -3206,7 +3209,7 @@ static VkPipelineStageFlags gm_mtl_render_stages_to_vk(MTLRenderStages stages, B
         }
     }
     for (RDNA4Texture *t in _passWrittenTexs) {
-        rdna4_tex_mark_written(t);
+        rdna4_cb_mark_texture_written(_cb, t);
     }
     [_passBoundTexs removeAllObjects];
     [_passWrittenTexs removeAllObjects];

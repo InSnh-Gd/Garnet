@@ -344,6 +344,14 @@ bool gm_tex_linear_over_buffer_ok(uint32_t tex_type, uint32_t mtl_fmt,
     return true;
 }
 
+void gm_plane_copy_rows(uint8_t *dst, const uint8_t *src, size_t width_bytes, size_t pitch, size_t rows) {
+    if (width_bytes == pitch) {
+        memcpy(dst, src, pitch * rows);
+        return;
+    }
+    for (size_t y = 0; y < rows; ++y) memcpy(dst + pitch * y, src + pitch * y, width_bytes);
+}
+
 bool gm_plane_validate(const gm_plane_geom_t *g, uint32_t bpp, uint64_t *req_bytes_out) {
     if (!g || bpp == 0u || g->bytes_per_element != bpp ||
         g->texture_width == 0u || g->texture_width > g->width ||

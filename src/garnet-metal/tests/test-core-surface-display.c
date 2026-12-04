@@ -147,6 +147,18 @@ static void test_present_hold_condvar_wakeups(void) {
     gm_dispflip_destroy(&df);
 }
 
+typedef struct {
+    mock_vk_state_t *mock;
+    uint32_t         releases;
+    uint32_t         live_at_release;
+} test_imp_owner_t;
+
+static void test_imp_release_owner(void *ctx) {
+    test_imp_owner_t *o = (test_imp_owner_t *)ctx;
+    o->releases++;
+    o->live_at_release = mock_vk_live_count(o->mock, 0u);
+}
+
 static void test_impcache_and_hic_bounds(void) {
     mock_vk_state_t mock;
     mock_vk_init(&mock);
@@ -163,15 +175,21 @@ static void test_impcache_and_hic_bounds(void) {
     gm_impcache_t ic;
     gm_impcache_init(&ic, &vkd, false, 0u);
 
+    const uint32_t live_before = mock_vk_live_count(&mock, 0u);
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 4096u };
     assert(vk.allocate_memory(vkd.dev, &mai, NULL, &mem) == VK_SUCCESS);
     VkImage img = VK_NULL_HANDLE;
     VkImageCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
     assert(vk.create_image(vkd.dev, &ici, NULL, &img) == VK_SUCCESS);
+    assert(mock_vk_live_count(&mock, 0u) == live_before + 2u);
 
     gm_imp_key_t k = { .iosurface_id = 77u, .width = 64u, .height = 64u, .mtl_fmt = 80u, .bytes_per_row = 256u, .host_base = 0x10000u };
-    assert(gm_impcache_insert(&ic, &k, mem, img, 1000u));
+    /* Host-pointer cache entries must supply an owned backing reference. */
+    assert(!gm_impcache_insert(&ic, &k, mem, img, NULL, NULL, 1000u));
+    test_imp_owner_t owner = { .mock = &mock };
+    assert(!gm_impcache_insert(&ic, &k, mem, img, &owner, NULL, 1000u));
+    assert(gm_impcache_insert(&ic, &k, mem, img, &owner, test_imp_release_owner, 1000u));
 
     VkDeviceMemory got_mem = VK_NULL_HANDLE;
     VkImage got_img = VK_NULL_HANDLE;
@@ -190,7 +208,11 @@ static void test_impcache_and_hic_bounds(void) {
 
     gm_impcache_unref(&ic, mem, 2000u);
     gm_impcache_unref(&ic, mem, 2000u);
+    assert(owner.releases == 0u);
     assert(gm_impcache_evict_idle(&ic, 2000u + GM_IMPCACHE_IDLE_NS + 1u) == 1u);
+    /* Image and Vulkan memory must be torn down before releasing host backing ownership. */
+    assert(owner.releases == 1u);
+    assert(owner.live_at_release == live_before);
 
     /* HIC bounds & read-threshold guard. */
     assert(gm_hic_can_transfer(true, false, true, false, 16384u, 64u,

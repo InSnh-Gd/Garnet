@@ -508,6 +508,8 @@ GARNET_INTERNAL_EXTERN void rdna4_compute_pso_cache_put_labeled(id dev, id fn, N
 GARNET_INTERNAL_EXTERN id rdna4_ba_compile_compute_state(id dev, id fn, NSData *spv, NSDictionary *meta,
                                                          NSString *fname, NSError **err);
 GARNET_INTERNAL_EXTERN VkBlendFactor rdna4_bf(MTLBlendFactor f, BOOL *bad);
+GARNET_INTERNAL_EXTERN NSData *rdna4_fragment_attachment_exports(NSData *shader, id attachments, NSError **err);
+GARNET_INTERNAL_EXTERN void rdna4_alpha_attachment_blend(VkPipelineColorBlendAttachmentState *blend);
 GARNET_INTERNAL_EXTERN VkBlendOp rdna4_bo(MTLBlendOperation op, BOOL *bad);
 GARNET_INTERNAL_EXTERN rdna4_as_storage rdna4_argument_scan_storage(MTLStorageMode sm);
 GARNET_INTERNAL_EXTERN const char *rdna4_argument_scan_status_name(rdna4_as_status st);

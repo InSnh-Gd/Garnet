@@ -780,7 +780,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
             if (![self rdna4EnsureGfxForCompute]) return;
         }
         const BOOL isCompQ = [_cb rdna4CurrentSegmentIsCompute];
-        rdna4_tex_sync_host_upload_for_queue(_vkCmd, t, isCompQ);
+        rdna4_cb_sync_texture_upload(_cb, _vkCmd, t, isCompQ, 0ull);
         const BOOL isStorage = (t->_usage & MTLTextureUsageShaderWrite) != 0;
         if (isStorage) {
             [_cb rdna4IOWritten:t];
@@ -809,7 +809,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
             rdna4_tex_to(_vkCmd, t, semLay);
         }
         if (isStorage) {
-            rdna4_tex_mark_written(t);
+            rdna4_cb_mark_texture_written(_cb, t);
         }
     }
     uint64_t rid = t ? rdna4_v4_texture_resource_id(t) : 0ull;
@@ -1794,7 +1794,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         for (uint32_t i = 0u; i < GM_STAGE_MAX_TEXS; ++i) {
             RDNA4Texture *t = _st.tex[i];
             if (t && (t->_usage & MTLTextureUsageShaderWrite)) {
-                rdna4_tex_mark_written(t);
+                rdna4_cb_mark_texture_written(_cb, t);
             }
         }
         if (_bufTexDirty.count && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok) {
@@ -2056,7 +2056,7 @@ static BOOL gm_sdma_blit_env_disabled(void) {
                            size.width == dt->_w && size.height == dt->_h &&
                            (size.depth ?: 1u) == (dt->_d ?: 1u));
     if (!fullLvl0) {
-        rdna4_tex_sync_host_upload_for_cb(_vkCmd, dt, isCompQ, _cb ? _cb->_core.cb_id : 0ull);
+        rdna4_cb_sync_texture_upload(_cb, _vkCmd, dt, isCompQ, _cb ? _cb->_core.cb_id : 0ull);
     }
     [_cb rdna4TouchLinearTexture:dt];
     VkImageLayout dstLay = rdna4_use_layout(dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -2079,7 +2079,7 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     if (RDNA4R.coreDev.vk.cmd_copy_buffer_to_image) {
         RDNA4R.coreDev.vk.cmd_copy_buffer_to_image(_vkCmd, [sb vkBuffer], dt->_img, dstLay, 1u, &bic);
     }
-    rdna4_tex_mark_written(dt);
+    rdna4_cb_mark_texture_written(_cb, dt);
     _blittedAny = YES;
     _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_BLIT;
 }
@@ -2125,7 +2125,7 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         if (!gm_enc_fallback_to_gfx_if_compute(_cb, &_vkCmd)) return;
     }
     const BOOL isCompQ = [_cb rdna4CurrentSegmentIsCompute];
-    rdna4_tex_sync_host_upload_for_cb(_vkCmd, st, isCompQ, _cb ? _cb->_core.cb_id : 0ull);
+    rdna4_cb_sync_texture_upload(_cb, _vkCmd, st, isCompQ, _cb ? _cb->_core.cb_id : 0ull);
     VkImageLayout srcLay = rdna4_use_layout(st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     if (isCompQ) rdna4_tex_to_compute(_vkCmd, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     else rdna4_tex_to(_vkCmd, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -2203,12 +2203,12 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     const BOOL isCompQ = [_cb rdna4CurrentSegmentIsCompute];
     const uint64_t cbId = _cb->_core.cb_id;
     BOOL sameImg = (st->_img == dt->_img);
-    rdna4_tex_sync_host_upload_for_cb(_vkCmd, st, isCompQ, cbId);
+    rdna4_cb_sync_texture_upload(_cb, _vkCmd, st, isCompQ, cbId);
     const BOOL fullDst = (dLevel + dt->_parentLevel == 0u && dSlice + dt->_parentSlice == 0u &&
                           dOrigin.x == 0u && dOrigin.y == 0u && dOrigin.z == 0u &&
                           size.width == droot->_w && size.height == droot->_h && size.depth == droot->_d);
     if (!sameImg && !fullDst)
-        rdna4_tex_sync_host_upload_for_cb(_vkCmd, droot, isCompQ, cbId);
+        rdna4_cb_sync_texture_upload(_cb, _vkCmd, droot, isCompQ, cbId);
     VkImageLayout srcSem = sameImg ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     VkImageLayout dstSem = sameImg ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     VkImageLayout srcLay = rdna4_use_layout(st, srcSem);
@@ -2230,7 +2230,7 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     if (RDNA4R.coreDev.vk.cmd_copy_image) {
         RDNA4R.coreDev.vk.cmd_copy_image(_vkCmd, st->_img, srcLay, dt->_img, dstLay, 1u, &ic);
     }
-    rdna4_tex_mark_written(dt);
+    rdna4_cb_mark_texture_written(_cb, dt);
     _blittedAny = YES;
     _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_BLIT;
 }
@@ -2293,7 +2293,7 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     [_cb rdna4TouchLinearTexture:t];
     [_cb rdna4IOWritten:t];
     if ([t rdna4IsDisp]) [_cb rdna4DispNote:t bits:RDNA4DF_W_BLIT pso:nil];
-    rdna4_tex_sync_host_upload(_vkCmd, t);
+    rdna4_cb_sync_texture_upload(_cb, _vkCmd, t, NO, 0ull);
     const RDNA4Fmt *f = rdna4_fmt(t->_pf);
     VkImageAspectFlags asp = f ? f->barrierAspect : VK_IMAGE_ASPECT_COLOR_BIT;
     VkImageLayout dstLay = rdna4_use_layout(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -2357,7 +2357,7 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     if (root && (baseLevel > 0u || baseSlice > 0u || mipCount < root->_mips || layerCount < root->_arr)) {
         root->_layout = dstLay;
         gm_dr_tracker_note_use(&root->_layoutTracker, dstLay, GM_LAYOUT_USE_TRANSFER_DST);
-        rdna4_tex_mark_written(t);
+        rdna4_cb_mark_texture_written(_cb, t);
         rdna4_tex_to(_vkCmd, root, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     } else {
         VkImageMemoryBarrier lastToEnd = {
@@ -2381,7 +2381,7 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         }
         t->_layout = endLay;
     }
-    rdna4_tex_mark_written(t);
+    rdna4_cb_mark_texture_written(_cb, t);
     _blittedAny = YES;
     _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_BLIT;
 }

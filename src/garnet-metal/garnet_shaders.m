@@ -1638,7 +1638,7 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id descriptor,
         for (uint32_t i = 0u; i < 8u; ++i) {
             MTLRenderPipelineColorAttachmentDescriptor *ca = rpd.colorAttachments[i];
             if (ca && ca.pixelFormat != MTLPixelFormatInvalid) {
-                /* Translator ABI v4 lacks MTLPixelFormatA8Unorm; pass RGBA8Unorm so float4 .a output stays intact for VK_FORMAT_A8_UNORM_KHR. */
+                /* Preserve the fragment alpha for the A8 attachment export. */
                 colorFmts[i] = (ca.pixelFormat == MTLPixelFormatA8Unorm)
                     ? (uint32_t)MTLPixelFormatRGBA8Unorm
                     : (uint32_t)ca.pixelFormat;

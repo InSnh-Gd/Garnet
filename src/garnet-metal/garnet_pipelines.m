@@ -87,6 +87,44 @@ GARNET_INTERNAL VkBlendOp rdna4_bo(MTLBlendOperation op, BOOL *bad) {
     return gm_mtl_blend_op(op);
 }
 
+GARNET_INTERNAL NSData *rdna4_fragment_attachment_exports(NSData *shader, id attachments, NSError **err) {
+    uint32_t mask = 0;
+    for (NSUInteger i = 0; i < 8; i++) {
+        MTLRenderPipelineColorAttachmentDescriptor *attachment = attachments[i];
+        if (attachment.pixelFormat == MTLPixelFormatA8Unorm) mask |= 1u << i;
+    }
+    if (!mask) return shader;
+    size_t count = shader.length / sizeof(uint32_t);
+    uint32_t *patched = NULL;
+    if (!gm_spv_alpha_to_red(shader.bytes, &count, mask, &patched)) {
+        if (err) *err = rdna4_err(43, @"unsupported alpha attachment fragment output");
+        return nil;
+    }
+    return patched ? [NSData dataWithBytesNoCopy:patched length:count * sizeof(*patched) freeWhenDone:YES] : shader;
+}
+
+static VkBlendFactor gm_alpha_factor_on_red(VkBlendFactor factor) {
+    switch (factor) {
+        case VK_BLEND_FACTOR_SRC_COLOR: return VK_BLEND_FACTOR_SRC_ALPHA;
+        case VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        case VK_BLEND_FACTOR_SRC1_COLOR: return VK_BLEND_FACTOR_SRC1_ALPHA;
+        case VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+        case VK_BLEND_FACTOR_DST_ALPHA: return VK_BLEND_FACTOR_DST_COLOR;
+        case VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+        case VK_BLEND_FACTOR_CONSTANT_COLOR: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+        case VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+        case VK_BLEND_FACTOR_SRC_ALPHA_SATURATE: return VK_BLEND_FACTOR_ONE;
+        default: return factor;
+    }
+}
+
+GARNET_INTERNAL void rdna4_alpha_attachment_blend(VkPipelineColorBlendAttachmentState *blend) {
+    blend->colorWriteMask = (blend->colorWriteMask & VK_COLOR_COMPONENT_A_BIT) ? VK_COLOR_COMPONENT_R_BIT : 0;
+    blend->srcColorBlendFactor = gm_alpha_factor_on_red(blend->srcAlphaBlendFactor);
+    blend->dstColorBlendFactor = gm_alpha_factor_on_red(blend->dstAlphaBlendFactor);
+    blend->colorBlendOp = blend->alphaBlendOp;
+}
+
 GARNET_INTERNAL VkRenderPass rdna4_mk_rp_ex(const VkFormat *colorFmts, uint32_t colorCount,
                                             VkFormat dsFmt, uint32_t samples, BOOL fetch) {
     if (!RDNA4R.ok || !RDNA4R.coreDev.vk.create_render_pass) return VK_NULL_HANDLE;
@@ -470,6 +508,8 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
         return nil;
     }
 
+    if (fsSpv && !(fsSpv = rdna4_fragment_attachment_exports(fsSpv, d.colorAttachments, err))) return nil;
+
     /* Parse unified render_pair metadata (or merge separate VS + FS ABI v4 plans). */
     rdna4x_v4_bind_plan_t merged;
     memset(&merged, 0, sizeof(merged));
@@ -736,7 +776,7 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
             MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[i];
             if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
             const RDNA4Fmt *f = rdna4_fmt(ca.pixelFormat);
-            if (!f || ca.pixelFormat == MTLPixelFormatA8Unorm || (f->flags & (RDNA4F_A8 | RDNA4F_BC))) {
+            if (!f || (f->flags & RDNA4F_BC)) {
                 if (vk->destroy_shader_module) {
                     if (vsMod != VK_NULL_HANDLE) vk->destroy_shader_module(RDNA4R.dev, vsMod, NULL);
                     if (fsMod != VK_NULL_HANDLE) vk->destroy_shader_module(RDNA4R.dev, fsMod, NULL);
@@ -792,6 +832,7 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
                     return nil;
                 }
             }
+            if (f->flags & RDNA4F_A8) rdna4_alpha_attachment_blend(&blends[i]);
             _cba[i] = blends[i];
             _pc.caFmt[i] = f->vk;
             _pc.blends[i] = blends[i];

@@ -71,6 +71,14 @@ int main(void) {
     pg.texture_width = 308u;
     assert(!gm_plane_validate(&pg, 2u, &req));
 
+    const uint8_t surface[] = {1, 2, 3, 0xac, 4, 5, 6, 0xdb};
+    uint8_t staging[sizeof surface];
+    memset(staging, 0xcc, sizeof staging);
+    gm_plane_copy_rows(staging, surface, 3, 4, 2);
+    assert(!memcmp(staging, (uint8_t[]){1, 2, 3, 0xcc, 4, 5, 6, 0xcc}, sizeof staging));
+    gm_plane_copy_rows(staging, surface, 4, 4, 2);
+    assert(!memcmp(staging, surface, sizeof staging));
+
     printf("PASS test-host-display\n");
     return 0;
 }

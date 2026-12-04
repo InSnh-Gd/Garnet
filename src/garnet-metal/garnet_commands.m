@@ -458,8 +458,6 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
     _gpuPriority = 2u; /* MTLGPUPriorityNormal */
     _bgPriority = 4u;  /* MTLGPUPriorityLow */
     _residencySets = [NSMutableArray array];
-    _eventExecQueue = dispatch_queue_create("org.garnet.metal.event-exec", DISPATCH_QUEUE_SERIAL);
-    atomic_init(&_pendingEventCBs, 0u);
     _tlWaiters = [NSMutableArray array];
     garnet_vkpool_init(&_cmdPool, GARNET_VKPOOL_CMD_CAP);
     garnet_vkpool_init(&_computeCmdPool, GARNET_VKPOOL_CMD_CAP);

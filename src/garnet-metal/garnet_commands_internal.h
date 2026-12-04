@@ -74,6 +74,8 @@ typedef struct {
     NSMutableArray *waits;
     NSMutableArray *signals;
     NSMapTable<RDNA4Texture *, RDNA4Buffer *> *iosWritebacks;
+    NSMapTable *iosUploads;
+    NSMutableSet<RDNA4Texture *> *iosWritten;
     NSMutableSet *argumentRefs;
     NSMutableArray *argumentPools;
 }
@@ -115,9 +117,8 @@ typedef struct {
     unsigned short _bgPriorityOffset;
     dispatch_queue_t _completionQueue;
     dispatch_queue_t _submissionQueue;
-    dispatch_queue_t _eventExecQueue;
+    dispatch_group_t _lastOrderedCommit;
     dispatch_group_t _lastIOSurfaceHandoff;
-    _Atomic uint32_t _pendingEventCBs;
     BOOL _skipRender;
     BOOL _profilingEnabled;
     BOOL _schedReady;
@@ -152,11 +153,13 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     VkFence _vkFence;
     BOOL _recording;
     BOOL _ended;
-    BOOL _committed;
+    _Atomic bool _committed;
     BOOL _retiring;
     BOOL _completed;
     BOOL _iowPublished;
     BOOL _hasIOSWritebacks;
+    BOOL _hasIOSUploads;
+    BOOL _followsSharedWait;
     BOOL _gpuRetireUnresolved;
     dispatch_group_t _iosHandoff;
     dispatch_group_t _priorIOSurfaceHandoff;
@@ -189,6 +192,8 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     RDNA4CommandSegment *_curSegment;
     NSMutableArray<RDNA4CommandSegment *> *_eventSegments;
     BOOL _asyncCommitted;
+    dispatch_group_t _deferredSubmission;
+    dispatch_group_t _submissionOrder;
     dispatch_semaphore_t _retireDoneSem;
     NSSet *_bufferAddressResources;
     RDNA4Buffer *_argumentTable;
@@ -567,6 +572,11 @@ GARNET_INTERNAL_EXTERN int rdna4_event_wait_plain(id ev, uint64_t target, uint64
 GARNET_INTERNAL_EXTERN BOOL rdna4_ios_writeback_for_queue(VkCommandBuffer cmd, RDNA4Texture *t, BOOL forceSync, BOOL isComputeQueue);
 GARNET_INTERNAL_EXTERN BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t, BOOL forceSync);
 GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_ios_new_writeback(RDNA4Texture *tex);
+GARNET_INTERNAL_EXTERN BOOL rdna4_ios_capture_uploads(RDNA4CommandSegment *segment);
+GARNET_INTERNAL_EXTERN void rdna4_ios_retire_uploads(RDNA4CommandSegment *segment);
+GARNET_INTERNAL_EXTERN void rdna4_cb_mark_texture_written(RDNA4CommandBuffer *cb, RDNA4Texture *tex);
+GARNET_INTERNAL_EXTERN BOOL rdna4_cb_needs_texture_upload(RDNA4CommandBuffer *cb, RDNA4Texture *tex, uint64_t cbId);
+GARNET_INTERNAL_EXTERN void rdna4_cb_sync_texture_upload(RDNA4CommandBuffer *cb, VkCommandBuffer cmd, RDNA4Texture *tex, BOOL compute, uint64_t cbId);
 GARNET_INTERNAL_EXTERN BOOL rdna4_ios_publish_staging(RDNA4Texture *tex, RDNA4Buffer *staging);
 GARNET_INTERNAL_EXTERN BOOL rdna4_ios_record_writeback(VkCommandBuffer cmd, RDNA4Texture *tex,
                                                        RDNA4Buffer *staging, BOOL isComputeQueue);

@@ -195,6 +195,7 @@ bool     gm_tex_linear_over_buffer_ok(uint32_t tex_type, uint32_t mtl_fmt,
 
 /* Plane geometry overflow & bounds validation. */
 bool     gm_plane_validate(const gm_plane_geom_t *g, uint32_t bpp, uint64_t *req_bytes_out);
+void     gm_plane_copy_rows(uint8_t *dst, const uint8_t *src, size_t width_bytes, size_t pitch, size_t rows);
 
 /* Image layout transition barrier masks (supports VK_KHR_unified_image_layouts). */
 gm_layout_barrier_t gm_tex_layout_barrier(VkImageLayout old_layout, VkImageLayout new_layout,

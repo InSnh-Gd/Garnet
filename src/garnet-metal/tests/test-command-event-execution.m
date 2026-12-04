@@ -210,12 +210,30 @@ static void surfaceHandshake(id<MTLDevice> device, id<MTLCommandQueue> queue, BO
     descriptor.storageMode = MTLStorageModeShared;
     descriptor.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     id<MTLTexture> texture = [device newTextureWithDescriptor:descriptor iosurface:surface plane:0];
+    id<MTLTexture> consumer = [device newTextureWithDescriptor:descriptor iosurface:surface plane:0];
     id<MTLBuffer> src = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
     id<MTLBuffer> dst = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
-    require(texture && src.contents && dst.contents, "IOSurface handshake resources");
+    require(texture && consumer && src.contents && dst.contents, "IOSurface handshake resources");
     memset(src.contents, 0x24, 4096); memset(dst.contents, 0x5e, 4096);
     id<MTLSharedEvent> event = [device newSharedEvent];
     require(event != nil, "IOSurface shared event");
+    id<MTLBuffer> aliasBytes = nil;
+    EventCompletion *aliasDone = nil;
+    if (readAgain) {
+        aliasBytes = [device newBufferWithLength:2048 options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> other = [[device newCommandQueue] commandBuffer];
+        [other encodeWaitForEvent:event value:2];
+        /* First use on the consumer queue is beyond a second segment boundary. */
+        [other encodeSignalEvent:[device newEvent] value:1];
+        id<MTLBlitCommandEncoder> blit = [other blitCommandEncoder];
+        require(aliasBytes.contents && blit, "cross-queue IOSurface consumer");
+        [blit copyFromTexture:consumer sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+            sourceSize:MTLSizeMake(64, 8, 1) toBuffer:aliasBytes destinationOffset:0
+            destinationBytesPerRow:256 destinationBytesPerImage:2048];
+        [blit endEncoding];
+        aliasDone = observe(other);
+        [other commit];
+    }
     MTLSharedEventListener *listener = [[MTLSharedEventListener alloc]
         initWithDispatchQueue:dispatch_queue_create("rdna4.event.surface", DISPATCH_QUEUE_SERIAL)];
     __block BOOL sawGPU = NO;
@@ -250,6 +268,10 @@ static void surfaceHandshake(id<MTLDevice> device, id<MTLCommandQueue> queue, BO
     [command commit]; await(done);
     require(sawGPU, "IOSurface CPU notification sees writes at the signal position");
     if (readAgain) require(pattern(dst, 256, 2048, 0x82), "later segment uploads CPU changes to the same IOSurface");
+    if (aliasDone) {
+        await(aliasDone);
+        require(pattern(aliasBytes, 0, 2048, 0x82), "consumer-first IOSurface alias sees the new frame");
+    }
     require(IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess, "final IOSurface CPU lock");
     const uint8_t *base = IOSurfaceGetBaseAddress(surface);
     BOOL preserved = base != NULL;

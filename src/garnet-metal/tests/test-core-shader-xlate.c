@@ -631,7 +631,33 @@ static void test_safari_fsync_atomic_cache_and_ro_fallback(void) {
     (void)rc;
 }
 
+static void test_alpha_attachment_export(void) {
+    const uint32_t shader[] = {
+        GM_SPV_MAGIC, 0x10000, 0, 13, 0,
+        (2u<<16)|17, 1, (3u<<16)|14, 0, 1,
+        (7u<<16)|15, 4, 9, 0x6e69616d, 0, 6, 7,
+        (3u<<16)|16, 9, 7,
+        (4u<<16)|71, 6, 30, 0, (4u<<16)|71, 7, 30, 1,
+        (2u<<16)|19, 1, (3u<<16)|33, 2, 1, (3u<<16)|22, 3, 32,
+        (4u<<16)|23, 4, 3, 4, (4u<<16)|32, 5, 3, 4,
+        (4u<<16)|59, 5, 6, 3, (4u<<16)|59, 5, 7, 3,
+        (3u<<16)|46, 4, 8,
+        (5u<<16)|54, 1, 9, 0, 2, (2u<<16)|248, 10,
+        (3u<<16)|62, 6, 8, (3u<<16)|62, 7, 8, (1u<<16)|253, (1u<<16)|56,
+    };
+    size_t count = sizeof(shader) / sizeof(*shader);
+    uint32_t *patched = NULL;
+    assert(gm_spv_alpha_to_red(shader, &count, 2, &patched));
+    assert(patched && count == sizeof(shader) / sizeof(*shader) + 16);
+    const uint32_t *export = patched + count - 18;
+    assert(export[0] == ((4u<<16)|61) && export[3] == 7);
+    assert(export[4] == ((9u<<16)|79) && export[9] == 3 && export[12] == 3);
+    assert(export[13] == ((3u<<16)|62) && export[14] == 7 && export[15] == export[6]);
+    free(patched);
+}
+
 int main(void) {
+    test_alpha_attachment_export();
     test_compute_readonly_buffer_slots();
     test_coalescer_16_threads_and_65th_failopen();
     test_worker_pool_clean_shutdown();

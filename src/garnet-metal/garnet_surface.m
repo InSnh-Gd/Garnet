@@ -671,7 +671,11 @@ GARNET_INTERNAL void rdna4_vs_wait_flush_done(uint64_t vsId) {
                                  gm_surface_flush_cb, NULL);
 }
 
-GARNET_INTERNAL BOOL rdna4_linimg_acquire_hostptr_ex(uint32_t sid, uint32_t plane,
+static void gm_imp_cf_release(void *p) {
+    if (p) CFRelease((CFTypeRef)p);
+}
+
+GARNET_INTERNAL BOOL rdna4_linimg_acquire_hostptr_ex(IOSurfaceRef surface, uint32_t plane,
                                                      void *hostBase, size_t hostAllocBytes,
                                                      uint32_t w, uint32_t h,
                                                      uint32_t mtlFmt, uint32_t bpr,
@@ -680,7 +684,8 @@ GARNET_INTERNAL BOOL rdna4_linimg_acquire_hostptr_ex(uint32_t sid, uint32_t plan
     if (imgOut) *imgOut = VK_NULL_HANDLE;
     if (memOut) *memOut = VK_NULL_HANDLE;
     if (initedOut) *initedOut = NO;
-    if (!RDNA4R.ok || !sid || !hostBase || (((uintptr_t)hostBase & 4095u) != 0u)) return NO;
+    const uint32_t sid = surface ? IOSurfaceGetID(surface) : 0u;
+    if (!RDNA4R.ok || !surface || !sid || !hostBase || (((uintptr_t)hostBase & 4095u) != 0u)) return NO;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     if (!RDNA4R.coreDev.feats.external_memory_host || !vk->create_image ||
         !vk->get_mem_host_ptr_props || !vk->allocate_memory || !vk->bind_image_memory) {
@@ -809,9 +814,11 @@ GARNET_INTERNAL BOOL rdna4_linimg_acquire_hostptr_ex(uint32_t sid, uint32_t plan
         return NO;
     }
 
-    if (!gm_impcache_insert(&g_impCache, &key, mem, img, rdna4_now())) {
+    CFRetain(surface);
+    if (!gm_impcache_insert(&g_impCache, &key, mem, img, (void *)surface, gm_imp_cf_release, rdna4_now())) {
         if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
         if (vk->free_memory) vk->free_memory(RDNA4R.dev, mem, NULL);
+        CFRelease(surface);
         return NO;
     }
     if (imgOut) *imgOut = img;
@@ -819,12 +826,12 @@ GARNET_INTERNAL BOOL rdna4_linimg_acquire_hostptr_ex(uint32_t sid, uint32_t plan
     return YES;
 }
 
-GARNET_INTERNAL BOOL rdna4_linimg_acquire_hostptr(uint32_t sid, uint32_t plane,
+GARNET_INTERNAL BOOL rdna4_linimg_acquire_hostptr(IOSurfaceRef surface, uint32_t plane,
                                                   void *hostBase, size_t hostAllocBytes,
                                                   uint32_t w, uint32_t h,
                                                   uint32_t mtlFmt, uint32_t bpr,
                                                   VkImage *imgOut, VkDeviceMemory *memOut) {
-    return rdna4_linimg_acquire_hostptr_ex(sid, plane, hostBase, hostAllocBytes,
+    return rdna4_linimg_acquire_hostptr_ex(surface, plane, hostBase, hostAllocBytes,
                                            w, h, mtlFmt, bpr, imgOut, memOut, NULL);
 }
 
@@ -914,7 +921,7 @@ GARNET_INTERNAL BOOL rdna4_linimg_acquire(uint32_t sid, uint32_t w, uint32_t h,
         return NO;
     }
 
-    if (!gm_impcache_insert(&g_impCache, &key, mem, img, rdna4_now())) {
+    if (!gm_impcache_insert(&g_impCache, &key, mem, img, NULL, NULL, rdna4_now())) {
         if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
         if (vk->free_memory) vk->free_memory(RDNA4R.dev, mem, NULL);
         return NO;

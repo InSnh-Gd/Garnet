@@ -59,7 +59,7 @@ GARNET_INTERNAL_EXTERN void rdna4_mem_free(RDNA4Mem *m);
 GARNET_INTERNAL_EXTERN BOOL rdna4_linimg_acquire(uint32_t sid, uint32_t w, uint32_t h,
                                                  uint32_t mtlFmt, uint32_t bpr,
                                                  VkImage *imgOut, VkDeviceMemory *memOut);
-GARNET_INTERNAL_EXTERN BOOL rdna4_linimg_acquire_hostptr(uint32_t sid, uint32_t plane,
+GARNET_INTERNAL_EXTERN BOOL rdna4_linimg_acquire_hostptr(IOSurfaceRef surface, uint32_t plane,
                                                          void *hostBase, size_t hostAllocBytes,
                                                          uint32_t w, uint32_t h,
                                                          uint32_t mtlFmt, uint32_t bpr,

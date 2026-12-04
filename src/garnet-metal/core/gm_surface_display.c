@@ -61,14 +61,17 @@ void gm_impcache_init(gm_impcache_t *c, gm_vk_device_t *vkd, bool is_ws, uint32_
 
 static void gm_imp_release_entry(gm_impcache_t *c, gm_imp_entry_t *e) {
     if (!e->occupied) return;
-    if (c->vkd) {
-        if (e->linear_img != VK_NULL_HANDLE && c->vkd->vk.destroy_image)
-            c->vkd->vk.destroy_image(c->vkd->dev, e->linear_img, NULL);
-        if (e->mem != VK_NULL_HANDLE && c->vkd->vk.free_memory)
-            c->vkd->vk.free_memory(c->vkd->dev, e->mem, NULL);
-    }
+    gm_imp_entry_t dead = *e;
     memset(e, 0, sizeof(*e));
     if (c->count > 0u) c->count--;
+    if (c->vkd) {
+        if (dead.linear_img != VK_NULL_HANDLE && c->vkd->vk.destroy_image)
+            c->vkd->vk.destroy_image(c->vkd->dev, dead.linear_img, NULL);
+        if (dead.mem != VK_NULL_HANDLE && c->vkd->vk.free_memory)
+            c->vkd->vk.free_memory(c->vkd->dev, dead.mem, NULL);
+    }
+    if (dead.owner && dead.release_owner)
+        dead.release_owner(dead.owner);
 }
 
 void gm_impcache_destroy(gm_impcache_t *c) {
@@ -113,8 +116,11 @@ bool gm_impcache_lookup(gm_impcache_t *c, const gm_imp_key_t *key, uint64_t now_
 }
 
 bool gm_impcache_insert(gm_impcache_t *c, const gm_imp_key_t *key,
-                        VkDeviceMemory mem, VkImage linear_img, uint64_t now_ns) {
+                        VkDeviceMemory mem, VkImage linear_img,
+                        void *owner, void (*release_owner)(void *), uint64_t now_ns) {
     if (!c || !key || !c->entries || mem == VK_NULL_HANDLE) return false;
+    if ((owner != NULL) != (release_owner != NULL)) return false;
+    if (key->host_base != 0u && (!owner || !release_owner)) return false;
     gm_mutex_lock(&c->mu);
     int free_slot = -1;
     int lru_slot = -1;
@@ -144,6 +150,8 @@ bool gm_impcache_insert(gm_impcache_t *c, const gm_imp_key_t *key,
         .key = *key,
         .mem = mem,
         .linear_img = linear_img,
+        .owner = owner,
+        .release_owner = release_owner,
         .inited = false,
         .refcnt = 1u,
         .last_used_ns = now_ns,

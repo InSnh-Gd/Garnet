@@ -956,7 +956,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_scanout_is_active(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4_classify_disp_surface(IOSurfaceRef surf, NSUInteger usage,
                                                         NSUInteger texW, NSUInteger texH,
                                                         NSUInteger plane);
-GARNET_INTERNAL_EXTERN BOOL rdna4_linimg_acquire_hostptr_ex(uint32_t sid, uint32_t plane,
+GARNET_INTERNAL_EXTERN BOOL rdna4_linimg_acquire_hostptr_ex(IOSurfaceRef surface, uint32_t plane,
                                                             void *hostBase, size_t hostAllocBytes,
                                                             uint32_t w, uint32_t h,
                                                             uint32_t mtlFmt, uint32_t bpr,
@@ -1076,11 +1076,11 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     VkImageView _view;
     VkImageLayout _layout;
     BOOL _writtenDirty;
-    BOOL _gpuDirty;
+    _Atomic bool _gpuDirty;
     RDNA4Mem _mem;
     IOSurfaceRef _ios;
     uint32_t _iosId;
-    uint32_t _iosLastSeed;
+    _Atomic uint32_t _iosLastSeed;
     NSUInteger _iosPlane;
     NSUInteger _iosBpr;
     BOOL _iosLinear;

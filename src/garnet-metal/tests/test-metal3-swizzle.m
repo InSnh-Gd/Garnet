@@ -125,6 +125,9 @@ int main(int argc, char **argv) {
         NSString *msl =
             @"#include <metal_stdlib>\n"
              "using namespace metal;\n"
+             "vertex float4 cover(uint i [[vertex_id]]) {\n"
+             "    return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0, 1); }\n"
+             "fragment float4 mask() { return float4(0.1, 0, 0, 0.5); }\n"
              "kernel void sample_rgba(texture2d<float> t [[texture(0)]],\n"
              "                        device float4 *out [[buffer(0)]]) {\n"
              "    constexpr sampler s(filter::nearest);\n"
@@ -310,6 +313,32 @@ int main(int argc, char **argv) {
                 const float clearedRed[4] = {0.8f, 0.0f, 0.0f, 1.0f};
                 checkVec4(got, clearedRed, tol, @"a8_clear_red_view");
                 puts("METAL3_SWIZZLE_CASE_PASS a8_attachment_clear");
+
+                MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+                pd.vertexFunction = [lib newFunctionWithName:@"cover"];
+                pd.fragmentFunction = [lib newFunctionWithName:@"mask"];
+                MTLRenderPipelineColorAttachmentDescriptor *attachment = pd.colorAttachments[0];
+                attachment.pixelFormat = MTLPixelFormatA8Unorm;
+                attachment.writeMask = MTLColorWriteMaskAlpha;
+                attachment.blendingEnabled = YES;
+                attachment.sourceAlphaBlendFactor = MTLBlendFactorDestinationAlpha;
+                attachment.destinationAlphaBlendFactor = MTLBlendFactorZero;
+                id<MTLRenderPipelineState> drawMask = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+                require(drawMask != nil, [NSString stringWithFormat:@"A8 draw pipeline: %@", err]);
+                clearPass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                id<MTLCommandBuffer> draw = [q commandBuffer];
+                id<MTLRenderCommandEncoder> render = [draw renderCommandEncoderWithDescriptor:clearPass];
+                [render setRenderPipelineState:drawMask];
+                [render setScissorRect:(MTLScissorRect){1, 1, 2, 2}];
+                [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [render endEncoding];
+                finish(draw, @"a8_blend");
+                uint8_t mask[16];
+                [atlas getBytes:mask bytesPerRow:4 fromRegion:region mipmapLevel:0];
+                for (unsigned y = 0; y < 4; y++) for (unsigned x = 0; x < 4; x++) {
+                    int expected = (x == 1 || x == 2) && (y == 1 || y == 2) ? 102 : 204;
+                    require(abs((int)mask[y * 4 + x] - expected) <= 1, @"A8 coverage, blend or corner changed");
+                }
             }
 
             // Render-target parent (identity swizzle) -> render clear -> swizzled sampling view.

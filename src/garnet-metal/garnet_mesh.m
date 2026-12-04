@@ -1221,13 +1221,17 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
 
     VkAttachmentDescription ads[9];
     VkAttachmentReference refs[8];
-    uint32_t na = 0u, dualSrcUsed = 0u;
+    uint32_t na = 0u, usedColors = 0u, dualSrcUsed = 0u;
     id colorAtts = rdna4x_prop(d, "colorAttachments");
+    if (fsp && !(fsp = rdna4_fragment_attachment_exports(fsp, colorAtts, err))) {
+        free(ro); free(rm); free(rf); return nil;
+    }
     for (NSUInteger i = 0; i < 8; i++) {
         MTLRenderPipelineColorAttachmentDescriptor *ca = colorAtts ? colorAtts[i] : nil;
+        refs[i] = (VkAttachmentReference){ VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED };
         if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
         const RDNA4Fmt *f = rdna4_fmt(ca.pixelFormat);
-        if (!f || ca.pixelFormat == MTLPixelFormatA8Unorm || (f->flags & (RDNA4F_A8 | RDNA4F_BC))) {
+        if (!f || (f->flags & RDNA4F_BC)) {
             if (err) *err = rdna4_err(43, [NSString stringWithFormat:@"unsupported colour attachment format %lu", (unsigned long)ca.pixelFormat]);
             free(ro); free(rm); free(rf); return nil;
         }
@@ -1238,13 +1242,13 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
             if (err) *err = rdna4_err(43, [NSString stringWithFormat:@"unsupported colour attachment format %lu (RADV lacks attachment/blend support)", (unsigned long)ca.pixelFormat]);
             free(ro); free(rm); free(rf); return nil;
         }
-        ads[na] = gm_make_color_attachment_desc(f->vk, _pc.samples);
-        _pc.caFmt[na] = f->vk;
-        refs[na] = (VkAttachmentReference){ na, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+        ads[usedColors] = gm_make_color_attachment_desc(f->vk, _pc.samples);
+        _pc.caFmt[i] = f->vk;
+        refs[i] = (VkAttachmentReference){ usedColors++, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
         VkColorComponentFlags wm = gm_mtl_write_mask_to_vk(ca.writeMask);
         if (!_hasFrag) wm = 0u;
-        else if (rf && !(rf->outmask & (1u << na))) wm = 0u;
-        _cba[na] = (VkPipelineColorBlendAttachmentState){ .colorWriteMask = wm };
+        else if (rf && !(rf->outmask & (1u << i))) wm = 0u;
+        _cba[i] = (VkPipelineColorBlendAttachmentState){ .colorWriteMask = wm };
         if (ca.isBlendingEnabled) {
             BOOL blendBad = NO;
             BOOL (^isDual)(MTLBlendFactor) = ^(MTLBlendFactor bf) {
@@ -1254,23 +1258,24 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
             if (isDual(ca.sourceRGBBlendFactor) || isDual(ca.destinationRGBBlendFactor) ||
                 isDual(ca.sourceAlphaBlendFactor) || isDual(ca.destinationAlphaBlendFactor)) {
                 dualSrcUsed++;
-                if (!RDNA4R.dualSrcBlend || na >= RDNA4R.lim.maxFragmentDualSrcAttachments ||
+                if (!RDNA4R.dualSrcBlend || i >= RDNA4R.lim.maxFragmentDualSrcAttachments ||
                     dualSrcUsed > RDNA4R.lim.maxFragmentDualSrcAttachments)
                     blendBad = YES;
             }
-            _cba[na].blendEnable = VK_TRUE;
-            _cba[na].srcColorBlendFactor = rdna4_bf(ca.sourceRGBBlendFactor, &blendBad);
-            _cba[na].dstColorBlendFactor = rdna4_bf(ca.destinationRGBBlendFactor, &blendBad);
-            _cba[na].srcAlphaBlendFactor = rdna4_bf(ca.sourceAlphaBlendFactor, &blendBad);
-            _cba[na].dstAlphaBlendFactor = rdna4_bf(ca.destinationAlphaBlendFactor, &blendBad);
-            _cba[na].colorBlendOp = rdna4_bo(ca.rgbBlendOperation, &blendBad);
-            _cba[na].alphaBlendOp = rdna4_bo(ca.alphaBlendOperation, &blendBad);
+            _cba[i].blendEnable = VK_TRUE;
+            _cba[i].srcColorBlendFactor = rdna4_bf(ca.sourceRGBBlendFactor, &blendBad);
+            _cba[i].dstColorBlendFactor = rdna4_bf(ca.destinationRGBBlendFactor, &blendBad);
+            _cba[i].srcAlphaBlendFactor = rdna4_bf(ca.sourceAlphaBlendFactor, &blendBad);
+            _cba[i].dstAlphaBlendFactor = rdna4_bf(ca.destinationAlphaBlendFactor, &blendBad);
+            _cba[i].colorBlendOp = rdna4_bo(ca.rgbBlendOperation, &blendBad);
+            _cba[i].alphaBlendOp = rdna4_bo(ca.alphaBlendOperation, &blendBad);
             if (blendBad) {
                 if (err) *err = rdna4_err(56, @"blend factor/operation or dual-source attachment limit not supported");
                 free(ro); free(rm); free(rf); return nil;
             }
         }
-        na++;
+        if (f->flags & RDNA4F_A8) rdna4_alpha_attachment_blend(&_cba[i]);
+        na = (uint32_t)i + 1u;
     }
     _na = na;
     _pc.nca = na;
@@ -1300,8 +1305,8 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
             if (err) *err = rdna4_err(44, [NSString stringWithFormat:@"unsupported depth/stencil attachment: %s", dwhy]);
             free(ro); free(rm); free(rf); return nil;
         }
-        _dsVk = dsf->vk; _dsAsp = df.aspects; nd = 1u; dref.attachment = na;
-        ads[na] = gm_make_ds_attachment_desc(dsf->vk, _pc.samples,
+        _dsVk = dsf->vk; _dsAsp = df.aspects; nd = 1u; dref.attachment = usedColors;
+        ads[usedColors] = gm_make_ds_attachment_desc(dsf->vk, _pc.samples,
                                              (df.aspects & RDNA4DP_ASP_DEPTH) != 0,
                                              (df.aspects & RDNA4DP_ASP_STENCIL) != 0);
     }
@@ -1319,12 +1324,11 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
     if (_useDynamicRendering) {
         _rp = VK_NULL_HANDLE;
     } else if (_fetch) {
-        VkAttachmentReference irefs[8];
         for (uint32_t i = 0; i < na; i++) {
-            ads[i].initialLayout = VK_IMAGE_LAYOUT_GENERAL;
-            ads[i].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+            if (refs[i].attachment == VK_ATTACHMENT_UNUSED) continue;
+            ads[refs[i].attachment].initialLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ads[refs[i].attachment].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
             refs[i].layout = VK_IMAGE_LAYOUT_GENERAL;
-            irefs[i] = (VkAttachmentReference){ i, VK_IMAGE_LAYOUT_GENERAL };
         }
         VkSubpassDescription sp;
         memset(&sp, 0, sizeof(sp));
@@ -1332,7 +1336,7 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
         sp.colorAttachmentCount = na;
         sp.pColorAttachments = na ? refs : NULL;
         sp.inputAttachmentCount = na;
-        sp.pInputAttachments = na ? irefs : NULL;
+        sp.pInputAttachments = na ? refs : NULL;
         sp.pDepthStencilAttachment = nd ? &dref : NULL;
         VkSubpassDependency dep = {
             .srcSubpass = 0u,
@@ -1346,8 +1350,8 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
         VkRenderPassCreateInfo rpc;
         memset(&rpc, 0, sizeof(rpc));
         rpc.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-        rpc.attachmentCount = na + nd;
-        rpc.pAttachments = (na + nd) ? ads : NULL;
+        rpc.attachmentCount = usedColors + nd;
+        rpc.pAttachments = rpc.attachmentCount ? ads : NULL;
         rpc.subpassCount = 1u;
         rpc.pSubpasses = &sp;
         rpc.dependencyCount = 1u;
@@ -1367,8 +1371,8 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
         VkRenderPassCreateInfo rpc;
         memset(&rpc, 0, sizeof(rpc));
         rpc.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-        rpc.attachmentCount = na + nd;
-        rpc.pAttachments = (na + nd) ? ads : NULL;
+        rpc.attachmentCount = usedColors + nd;
+        rpc.pAttachments = rpc.attachmentCount ? ads : NULL;
         rpc.subpassCount = 1u;
         rpc.pSubpasses = &sp;
         VkResult rpr = vkCreateRenderPass(RDNA4R.dev, &rpc, NULL, &_rp);

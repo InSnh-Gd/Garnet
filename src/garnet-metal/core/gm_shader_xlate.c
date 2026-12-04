@@ -34,6 +34,69 @@ static int gm_spv_ensure_struct_arrays(gm_spv_id_t *slot, uint32_t n) {
     return 0;
 }
 
+/* Preserve the logical alpha for blending and alpha-to-coverage. R8 stores lane zero. */
+bool gm_spv_alpha_to_red(const uint32_t *words, size_t *count, uint32_t attachment_mask, uint32_t **patched) {
+    gm_spv_mod_t mod;
+    *patched = NULL;
+    if (gm_spv_parse(words, *count, &mod, NULL, 0) != 0) return false;
+    struct { uint32_t var, type; } outputs[16];
+    size_t n = 0;
+    bool ok = mod.has_ep && mod.ep_model == 4;
+    for (uint32_t id = 1; ok && id < mod.bound; id++) {
+        const gm_spv_id_t *var = &mod.id[id];
+        if (var->op != 59 || var->sc != 3 || var->loc < 0 || var->loc >= 8 ||
+            !(attachment_mask & (1u << var->loc))) continue;
+        const uint32_t type = var->elem < mod.bound ? mod.id[var->elem].elem : mod.bound;
+        ok = type < mod.bound && mod.id[type].op == 23 && mod.id[type].n == 4 && n < 16;
+        if (ok) {
+            outputs[n].var = id;
+            outputs[n++].type = type;
+        }
+    }
+    const uint32_t entry = mod.ep_id;
+    uint32_t next = mod.bound;
+    gm_spv_free(&mod);
+    if (!ok || !n) return ok;
+
+    bool in_entry = false;
+    size_t returns = 0;
+    for (size_t pos = 5; pos < *count; pos += words[pos] >> 16) {
+        const unsigned op = words[pos] & 0xffffu;
+        if (op == 54) in_entry = (words[pos] >> 16) >= 5 && words[pos + 2] == entry;
+        if (op == 253 && in_entry) returns++;
+    }
+    if (!returns) return true;
+    if (returns > (GM_SPV_MAX_ID_BOUND - next) / (2 * n) ||
+        returns > (SIZE_MAX / sizeof(uint32_t) - *count) / (16 * n)) return false;
+    uint32_t *out = malloc((*count + returns * 16 * n) * sizeof(*out));
+    if (!out) return false;
+    memcpy(out, words, 5 * sizeof(*out));
+    size_t used = 5;
+    for (size_t pos = 5; pos < *count; pos += words[pos] >> 16) {
+        const unsigned op = words[pos] & 0xffffu, width = words[pos] >> 16;
+        if (op == 54) in_entry = width >= 5 && words[pos + 2] == entry;
+        if (op == 253 && in_entry) {
+            for (size_t i = 0; i < n; i++) {
+                const uint32_t var = outputs[i].var, type = outputs[i].type;
+                const uint32_t value = next++, swizzled = next++;
+                const uint32_t export_words[] = {
+                    (4u << 16) | 61, type, value, var,                     /* OpLoad */
+                    (9u << 16) | 79, type, swizzled, value, value, 3, 1, 2, 3, /* OpVectorShuffle */
+                    (3u << 16) | 62, var, swizzled,                        /* OpStore */
+                };
+                memcpy(out + used, export_words, sizeof(export_words));
+                used += sizeof(export_words) / sizeof(*out);
+            }
+        }
+        memcpy(out + used, words + pos, width * sizeof(*out));
+        used += width;
+    }
+    out[3] = next;
+    *patched = out;
+    *count = used;
+    return true;
+}
+
 void gm_spv_free(gm_spv_mod_t *mod) {
     if (!mod) return;
     if (mod->id) {

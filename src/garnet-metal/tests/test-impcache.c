@@ -41,7 +41,7 @@ int main(void) {
             .iosurface_id = i, .width = 128u, .height = 128u,
             .mtl_fmt = 80u, .bytes_per_row = 512u, .plane = 0u,
         };
-        assert(gm_impcache_insert(&app_c, &k, m, img, (uint64_t)i * 1000ull));
+        assert(gm_impcache_insert(&app_c, &k, m, img, NULL, NULL, (uint64_t)i * 1000ull));
         gm_impcache_unref(&app_c, m, (uint64_t)i * 1000ull);
     }
     assert(app_c.evictions >= 8u);

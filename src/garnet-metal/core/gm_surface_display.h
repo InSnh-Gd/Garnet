@@ -55,6 +55,8 @@ typedef struct {
     gm_imp_key_t    key;
     VkDeviceMemory  mem;
     VkImage         linear_img;
+    void           *owner;
+    void          (*release_owner)(void *);
     bool            inited;
     uint32_t        refcnt;
     uint64_t        last_used_ns;
@@ -79,7 +81,8 @@ void gm_impcache_destroy(gm_impcache_t *c);
 bool gm_impcache_lookup(gm_impcache_t *c, const gm_imp_key_t *key, uint64_t now_ns,
                         VkDeviceMemory *out_mem, VkImage *out_img, bool *out_inited);
 bool gm_impcache_insert(gm_impcache_t *c, const gm_imp_key_t *key,
-                        VkDeviceMemory mem, VkImage linear_img, uint64_t now_ns);
+                        VkDeviceMemory mem, VkImage linear_img,
+                        void *owner, void (*release_owner)(void *), uint64_t now_ns);
 void gm_impcache_mark_inited(gm_impcache_t *c, VkDeviceMemory mem);
 void gm_impcache_unref(gm_impcache_t *c, VkDeviceMemory mem, uint64_t now_ns);
 uint32_t gm_impcache_evict_idle(gm_impcache_t *c, uint64_t now_ns);
