@@ -10,6 +10,12 @@ static bool gm_mgr_env_zero(const gm_vk_device_t *vkd, const char *key) {
     return v && strcmp(v, "0") == 0;
 }
 
+static bool gm_mgr_env_one(const gm_vk_device_t *vkd, const char *key) {
+    const char *v = (vkd && vkd->plat.getenv_fn)
+        ? vkd->plat.getenv_fn(vkd->plat.ctx, key) : getenv(key);
+    return v && strcmp(v, "1") == 0;
+}
+
 static VkBufferUsageFlags gm_full_managed_usage(const gm_vk_device_t *vkd) {
     VkBufferUsageFlags u =
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
@@ -65,7 +71,9 @@ void gm_managed_mgr_init(gm_managed_mgr_t *mgr,
     atomic_init(&mgr->any_dirty_count, 0u);
 
     mgr->dualcopy_enabled = !gm_mgr_env_zero(vkd, "GARNET_MANAGED_DUALCOPY");
-    mgr->adaptive_enabled = !gm_mgr_env_zero(vkd, "GARNET_MANAGED_ADAPTIVE");
+    /* Eager dual-copy VRAM allocation is default ON for >= 64 KiB Managed buffers;
+     * adaptive lazy promotion is opt-in via GARNET_MANAGED_ADAPTIVE=1. */
+    mgr->adaptive_enabled = gm_mgr_env_one(vkd, "GARNET_MANAGED_ADAPTIVE");
 
     int vram_only = -1, vram_vis = -1, gtt = -1;
     if (vkd) {
@@ -127,11 +135,15 @@ static VkResult gm_create_vk_buf_bound(gm_vk_device_t *vkd,
                                        VkBuffer *out_buf,
                                        gm_mem_alloc_t *out_mem,
                                        VkDeviceAddress *out_va) {
+    const uint32_t qfis[2] = { vkd->gfx_qfi, vkd->compute_qfi };
+    const bool concurrent_q = (vkd->async_compute_on && vkd->gfx_qfi != vkd->compute_qfi);
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = length,
         .usage = gm_full_managed_usage(vkd),
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .sharingMode = concurrent_q ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = concurrent_q ? 2u : 0u,
+        .pQueueFamilyIndices = concurrent_q ? qfis : NULL,
     };
     VkBuffer buf = VK_NULL_HANDLE;
     VkResult r = vkd->vk.create_buffer(vkd->dev, &bci, NULL, &buf);
@@ -145,8 +157,9 @@ static VkResult gm_create_vk_buf_bound(gm_vk_device_t *vkd,
         vkd->vk.get_buffer_memory_requirements(vkd->dev, buf, &mr);
 
     gm_mem_alloc_t mem;
+    const bool allow_suballoc = (length <= GM_POOL_SUBALLOC_MAX_BYTES);
     r = gm_memory_pool_alloc(pool, (uint32_t)mem_type, mr.size, mr.alignment,
-                             map_host, zero_fill, false, &mem);
+                             map_host, zero_fill, allow_suballoc, &mem);
     if (r != VK_SUCCESS) {
         if (vkd->vk.destroy_buffer) vkd->vk.destroy_buffer(vkd->dev, buf, NULL);
         return r;
@@ -213,15 +226,13 @@ VkResult gm_managed_buf_create(gm_managed_mgr_t *mgr,
     gm_mgr_list_push(mgr, out);
     gm_mutex_unlock(&mgr->mu);
 
-    /* When adaptive lazy promotion is disabled (GARNET_MANAGED_ADAPTIVE=0), promote eagerly. */
+    /* Default eager dual-copy VRAM allocation for >= GM_MANAGED_MIN_BYTES (64 KiB) within headroom. */
     if (mgr->dualcopy_enabled && !mgr->adaptive_enabled &&
         length >= GM_MANAGED_MIN_BYTES && mgr->vram_primary_mt >= 0 &&
         mgr->vram_primary_mt != mgr->gtt_mt) {
         uint64_t now_ns = mgr->vkd->plat.now_ns_fn
             ? mgr->vkd->plat.now_ns_fn(mgr->vkd->plat.ctx) : gm_posix_now_ns(NULL);
-        if (gm_managed_promote_vram(mgr, out, now_ns) == VK_SUCCESS && has_init_bytes) {
-            (void)gm_managed_did_modify_range(mgr, out, 0ull, length);
-        }
+        (void)gm_managed_promote_vram(mgr, out, now_ns);
     }
     return VK_SUCCESS;
 }
@@ -300,10 +311,10 @@ VkDeviceAddress gm_managed_pin_bda(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
     if (atomic_compare_exchange_strong_explicit(&buf->bda_pin_state, &expected, GM_BDA_PINNING,
                                                 memory_order_acq_rel, memory_order_acquire)) {
         /* Exclusive winner: perform one-time placement decision before freezing GPU VA forever.
-         * Other threads observe PINNING and wait for PINNED so they never see stale shadow_va
-         * or race a double promotion. */
+         * Promote to VRAM even when init_bytes || host_modified (gm_managed_promote_vram_ex
+         * queues the initial shadow -> vram upload) so initialized BDA buffers never trap in GTT. */
         if (mgr && mgr->dualcopy_enabled && !buf->managed_dual && !buf->in_encode_segment &&
-            buf->length >= GM_MANAGED_MIN_BYTES && !buf->init_bytes && !buf->host_modified) {
+            buf->length >= GM_MANAGED_MIN_BYTES) {
             uint64_t now_ns = (mgr->vkd && mgr->vkd->plat.now_ns_fn)
                 ? mgr->vkd->plat.now_ns_fn(mgr->vkd->plat.ctx) : gm_posix_now_ns(NULL);
             (void)gm_managed_promote_vram_ex(mgr, buf, now_ns, true);
@@ -459,15 +470,12 @@ gm_promote_reason_t gm_managed_on_pre_encode_touch(gm_managed_mgr_t *mgr,
 bool gm_managed_note_write_then_sync(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
                                      uint64_t retire_serial, uint64_t now_ns) {
     if (!mgr || !buf) return false;
-    uint32_t c = atomic_fetch_add_explicit(&buf->write_then_sync_count, 1u, memory_order_acq_rel) + 1u;
-    if (c < 2u) return false;
-    buf->write_then_sync_demoted = true;
-    if (buf->managed_dual && !buf->in_encode_segment &&
-        atomic_load_explicit(&buf->encode_refs, memory_order_acquire) == 0u &&
-        !gm_managed_is_pinned(buf)) {
-        buf->vram_dirty_for_host = false; /* Caller just synced VRAM -> shadow. */
-        return gm_managed_demote_to_gtt(mgr, buf, retire_serial, now_ns, NULL, NULL) == VK_SUCCESS;
-    }
+    (void)retire_serial;
+    (void)now_ns;
+    (void)atomic_fetch_add_explicit(&buf->write_then_sync_count, 1u, memory_order_acq_rel);
+    /* Caller just synced VRAM -> shadow. Do not permanently demote compute buffers to GTT
+     * after synchronizeResource: calls; idle 85%/70% hysteresis handles real VRAM pressure. */
+    buf->vram_dirty_for_host = false;
     return false;
 }
 

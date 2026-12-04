@@ -78,6 +78,7 @@ static void test_vram_counter_isolation_and_heap_placement(void) {
 static void test_managed_adaptive_promotion_bda_and_hysteresis(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
+    mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "1");
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;
     mock_vk_fill_dispatch(&vk);
@@ -230,19 +231,31 @@ static void test_managed_killswitches(void) {
     gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
     assert(!mgr.dualcopy_enabled);
 
+    /* 256 KiB Managed buffer suballocates from a GTT slab and reuses the same slab on free. */
     gm_managed_buf_t b;
     assert(gm_managed_buf_create(&mgr, 256ull << 10, false, NULL, &b) == VK_SUCCESS);
     assert(gm_managed_on_pre_encode_touch(&mgr, &b, true, true, mv.mock_clock_ns) == GM_PROMOTE_NONE);
-    assert(!b.managed_dual);
-    VkDeviceMemory first_shadow_mem = b.shadow_mem.mem;
+    assert(!b.managed_dual && b.shadow_mem.pooled);
+    VkDeviceMemory first_slab_mem = b.shadow_mem.mem;
     gm_managed_buf_destroy(&mgr, &b, 0ull);
-    assert(pool.nrecycled == 1u);
 
-    /* Next 256 KiB Managed buffer reuses the recycled GTT shadow memory without extra allocation. */
     gm_managed_buf_t b2;
     assert(gm_managed_buf_create(&mgr, 256ull << 10, false, NULL, &b2) == VK_SUCCESS);
-    assert(b2.shadow_mem.mem == first_shadow_mem && b2.contents != NULL);
+    assert(b2.shadow_mem.pooled && b2.shadow_mem.mem == first_slab_mem && b2.contents != NULL);
     gm_managed_buf_destroy(&mgr, &b2, 0ull);
+
+    /* 512 KiB Managed buffer (> 256 KiB slab cap) uses standalone GTT memory and recycles cleanly. */
+    gm_managed_buf_t b3;
+    assert(gm_managed_buf_create(&mgr, 512ull << 10, false, NULL, &b3) == VK_SUCCESS);
+    assert(!b3.shadow_mem.pooled);
+    VkDeviceMemory first_shadow_mem = b3.shadow_mem.mem;
+    gm_managed_buf_destroy(&mgr, &b3, 0ull);
+    assert(pool.nrecycled == 1u);
+
+    gm_managed_buf_t b4;
+    assert(gm_managed_buf_create(&mgr, 512ull << 10, false, NULL, &b4) == VK_SUCCESS);
+    assert(b4.shadow_mem.mem == first_shadow_mem && b4.contents != NULL);
+    gm_managed_buf_destroy(&mgr, &b4, 0ull);
     gm_managed_mgr_destroy(&mgr);
     gm_memory_pool_destroy(&pool);
     gm_vk_device_close(&dev);
@@ -550,6 +563,122 @@ static void test_v021_oom_flush_and_wait_idle_retry(void) {
     mock_vk_destroy(&mv);
 }
 
+static gm_memory_pool_t *g_destroy_reentry_pool = NULL;
+static PFN_vkDestroyBuffer g_real_mock_destroy_buffer = NULL;
+static int g_destroy_outside_lock_ok = 0;
+
+static VKAPI_ATTR void VKAPI_CALL mock_reentrant_destroy_buffer(
+    VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) {
+    if (g_destroy_reentry_pool) {
+        /* Acquiring pool_mu inside vkDestroyBuffer proves gm_memory_pool released pool_mu first! */
+        gm_mutex_lock(&g_destroy_reentry_pool->pool_mu);
+        g_destroy_outside_lock_ok++;
+        gm_mutex_unlock(&g_destroy_reentry_pool->pool_mu);
+    }
+    if (g_real_mock_destroy_buffer) g_real_mock_destroy_buffer(d, b, a);
+}
+
+static void test_eager_managed_vram_bda_init_sync_and_pool_improvements(void) {
+    /* 1. Default eager VRAM allocation (>= 64 KiB) with init_bytes queues initial upload,
+     *    and write-then-sync does NOT permanently demote compute buffers to GTT. */
+    {
+        mock_vk_state_t mv;
+        mock_vk_init(&mv);
+        mock_vk_bind_current(&mv);
+        gm_vk_dispatch_t vk;
+        gm_platform_ops_t plat;
+        mock_vk_fill_dispatch(&vk);
+        g_real_mock_destroy_buffer = vk.destroy_buffer;
+        vk.destroy_buffer = mock_reentrant_destroy_buffer;
+        mock_vk_fill_platform(&mv, &plat);
+
+        gm_vk_device_t dev;
+        assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+        gm_memory_pool_t pool;
+        gm_memory_pool_init(&pool, &dev, 512ull << 20);
+        g_destroy_reentry_pool = &pool;
+        g_destroy_outside_lock_ok = 0;
+
+        gm_managed_mgr_t mgr;
+        gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+        assert(mgr.dualcopy_enabled && !mgr.adaptive_enabled);
+
+        uint8_t *init_data = (uint8_t *)calloc(1u, 128ull << 10);
+        assert(init_data != NULL);
+        memset(init_data, 0x3C, 128ull << 10);
+
+        gm_managed_buf_t eager;
+        assert(gm_managed_buf_create(&mgr, 128ull << 10, true, init_data, &eager) == VK_SUCCESS);
+        assert(eager.managed_dual && eager.vram_buf != VK_NULL_HANDLE);
+        assert(eager.dirty.count == 1u && atomic_load(&mgr.any_dirty_count) == 1u);
+        free(init_data);
+
+        /* Multiple synchronizeResource calls MUST NOT permanently demote compute buffer to GTT. */
+        for (int i = 0; i < 4; ++i) {
+            assert(gm_managed_note_write_then_sync(&mgr, &eager, 0ull, mv.mock_clock_ns) == VK_SUCCESS);
+        }
+        assert(eager.managed_dual && !eager.write_then_sync_demoted);
+
+        /* 192 MiB block fits within GM_POOL_RECYCLE_BLOCK_MAX (256 MiB) and recycles cleanly. */
+        assert(GM_POOL_RECYCLE_BLOCK_MAX == (256ull << 20));
+        gm_mem_alloc_t big1, big2;
+        assert(gm_memory_pool_alloc(&pool, 0u, 192ull << 20, 4096ull, false, false, false, &big1) == VK_SUCCESS);
+        VkDeviceMemory big_mem = big1.mem;
+        gm_memory_pool_free(&pool, &big1, 0ull);
+        assert(pool.nrecycled >= 1u);
+        assert(gm_memory_pool_alloc(&pool, 0u, 192ull << 20, 4096ull, false, false, false, &big2) == VK_SUCCESS);
+        assert(big2.mem == big_mem);
+        gm_memory_pool_free(&pool, &big2, 0ull);
+
+        /* Deferred buffer destroy runs vkDestroyBuffer OUTSIDE pool_mu (re-entrant lock check). */
+        uint64_t ser = gm_memory_pool_next_serial(&pool);
+        gm_managed_buf_destroy(&mgr, &eager, ser);
+        gm_memory_pool_complete_serial(&pool, ser);
+        gm_memory_pool_reap(&pool, ser, mv.mock_clock_ns);
+        assert(g_destroy_outside_lock_ok >= 1);
+
+        g_destroy_reentry_pool = NULL;
+        gm_managed_mgr_destroy(&mgr);
+        gm_memory_pool_destroy(&pool);
+        gm_vk_device_close(&dev);
+        assert(mock_vk_assert_no_leaks(&mv));
+        mock_vk_destroy(&mv);
+    }
+
+    /* 2. In opt-in adaptive mode, gm_managed_pin_bda promotes even init_bytes/host_modified buffers. */
+    {
+        mock_vk_state_t mv;
+        mock_vk_init(&mv);
+        mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "1");
+        gm_vk_dispatch_t vk;
+        gm_platform_ops_t plat;
+        mock_vk_fill_dispatch(&vk);
+        mock_vk_fill_platform(&mv, &plat);
+
+        gm_vk_device_t dev;
+        assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+        gm_memory_pool_t pool;
+        gm_memory_pool_init(&pool, &dev, 64ull << 20);
+        gm_managed_mgr_t mgr;
+        gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+        assert(mgr.adaptive_enabled);
+
+        gm_managed_buf_t b;
+        assert(gm_managed_buf_create(&mgr, 128ull << 10, true, NULL, &b) == VK_SUCCESS);
+        assert(!b.managed_dual);
+        assert(gm_managed_did_modify_range(&mgr, &b, 0ull, 4096ull));
+        VkDeviceAddress va = gm_managed_pin_bda(&mgr, &b, GM_BDA_PIN_GPU_ADDRESS);
+        assert(va != 0ull && b.managed_dual && b.dirty.count == 1u);
+
+        gm_managed_buf_destroy(&mgr, &b, 0ull);
+        gm_managed_mgr_destroy(&mgr);
+        gm_memory_pool_destroy(&pool);
+        gm_vk_device_close(&dev);
+        assert(mock_vk_assert_no_leaks(&mv));
+        mock_vk_destroy(&mv);
+    }
+}
+
 int main(void) {
     test_vram_counter_isolation_and_heap_placement();
     test_managed_adaptive_promotion_bda_and_hysteresis();
@@ -559,6 +688,7 @@ int main(void) {
     test_v021_slab_bda_per_span_defer_zerofill_and_dirty_shift();
     test_v021_defer_callback_fifo_ordering_on_completed_serial();
     test_v021_oom_flush_and_wait_idle_retry();
+    test_eager_managed_vram_bda_init_sync_and_pool_improvements();
     puts("PASS test-core-memory-managed");
     return 0;
 }

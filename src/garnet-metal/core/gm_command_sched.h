@@ -1,6 +1,7 @@
 /*
- * gm_command_sched.h - Pure C11 command buffer scheduler: 4-deep bounded multi-CB
- * pipelining, superseded dispCopyVk elision, strict FIFO completion, timeline semaphores,
+ * gm_command_sched.h - Pure C11 command buffer scheduler: bounded multi-CB
+ * pipelining (16-deep compute/app, 4-deep WindowServer, 1-deep serial kill-switch),
+ * superseded dispCopyVk elision, strict FIFO completion, timeline semaphores,
  * CB-scoped Managed dirty upload filtering (+ fail-closed indirect fallback), narrowed
  * GFX12 barrier dstStage, NoCopy read-only writeback refusal, deferred IOSurface
  * publication, and per-CB telemetry ring.
@@ -19,7 +20,7 @@ extern "C" {
 
 #define GM_CB_MAX_TOUCHED_INLINE 32u
 #define GM_CBLOG_RING_CAP        64u
-#define GM_QPIPE_MAX_DEPTH       4u
+#define GM_QPIPE_MAX_DEPTH       16u
 #define GM_SERIAL_QUEUE_KILL     "/private/tmp/garnet-serial-queue"
 
 /* Segment workload flags used to narrow GFX12 barrier dstStageMask. */
@@ -91,16 +92,19 @@ typedef struct gm_cb_state {
     uint64_t           wait_compute_val;
     uint64_t           wait_managed_val;
     uint64_t           signal_val;
+
+    /* Optional linear-image PREINITIALIZED -> GENERAL preamble submitted with managed_init_cmd + vk_cmd. */
+    VkCommandBuffer    linear_init_cmd;
 } gm_cb_state_t;
 
-/* Queue scheduler state (4-deep bounded pipelining + timeline semaphores). */
+/* Queue scheduler state (bounded pipelining + timeline semaphores). */
 typedef struct {
     gm_vk_device_t    *vkd;
     gm_managed_mgr_t  *managed_mgr;
     gm_memory_pool_t  *pool;
     gm_mutex_t         sched_mu;           /* Rank 4: guards fifo/fifo_head/fifo_count/reserved/cblog */
 
-    uint32_t           max_inflight;       /* 4 default; 1 when serial-queue kill-switch active */
+    uint32_t           max_inflight;       /* 16 compute/app, 4 WindowServer, 1 when serial kill-switch active */
     uint32_t           cur_inflight;
     uint32_t           reserved_inflight;
     uint64_t           next_cb_id;

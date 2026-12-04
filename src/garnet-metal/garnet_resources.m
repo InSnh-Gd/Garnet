@@ -7,7 +7,14 @@
  */
 #include "garnet_metal_internal.h"
 #include "garnet_resources_internal.h"
+#include "garnet_commands_internal.h"
+#include "garnet_async_compute.h"
 #include <string.h>
+
+@interface RDNA4Buffer () {
+    _Atomic uint32_t _writeGen;
+}
+@end
 
 static NSHashTable<RDNA4Buffer *> *g_bufReg = nil;
 static pthread_mutex_t g_bufRegMu = PTHREAD_MUTEX_INITIALIZER;
@@ -235,12 +242,18 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
                            vk->get_mem_host_ptr_props != NULL &&
                            (((uintptr_t)bytes & 4095u) == 0u));
 
+    const uint32_t qfis[2] = { RDNA4R.qfi, RDNA4R.computeQfi };
+    const BOOL concurrentQ = garnet_async_compute_use_concurrent_buffer(
+        RDNA4R.asyncComputeOn ? 1 : 0, RDNA4R.qfi, RDNA4R.computeQfi) ? YES : NO;
+
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .pNext = wantHostImport ? &extBufCi : NULL,
         .size = vkLen,
         .usage = gm_metal_buffer_usage_flags(),
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .sharingMode = concurrentQ ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = concurrentQ ? 2u : 0u,
+        .pQueueFamilyIndices = concurrentQ ? qfis : NULL,
     };
     if (vk->create_buffer(RDNA4R.dev, &bci, NULL, &_buf) != VK_SUCCESS) {
         return nil;
@@ -252,12 +265,29 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
 
     if (heap) {
         /* Sub-allocate from heap backing memory (Private -> VRAM, Shared -> cached GTT). */
+        if (![heap rdna4EnsureBackingReady]) {
+            vk->destroy_buffer(RDNA4R.dev, _buf, NULL);
+            _buf = VK_NULL_HANDLE;
+            return nil;
+        }
         uint64_t off = 0, aid = 0;
+        uint64_t align = (uint64_t)(mr.alignment ? mr.alignment : 256u);
         pthread_mutex_lock(&heap->_allocMu);
         bool allocOk = (heap->_backing.mem != VK_NULL_HANDLE) &&
-                       gm_heap_alloc_ext(&heap->_alloc, (uint64_t)mr.size, (uint64_t)mr.size,
-                                         (uint64_t)(mr.alignment ? mr.alignment : 256u), &off, &aid);
+                       gm_heap_alloc_ext(&heap->_alloc, (uint64_t)vkLen, (uint64_t)mr.size,
+                                         align, &off, &aid);
         pthread_mutex_unlock(&heap->_allocMu);
+        if (!allocOk) {
+            /* Reap completed deferred span frees before failing heap sub-allocation. */
+            gm_memory_pool_reap(&RDNA4P.core,
+                                atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire),
+                                rdna4_now());
+            pthread_mutex_lock(&heap->_allocMu);
+            allocOk = (heap->_backing.mem != VK_NULL_HANDLE) &&
+                      gm_heap_alloc_ext(&heap->_alloc, (uint64_t)vkLen, (uint64_t)mr.size,
+                                        align, &off, &aid);
+            pthread_mutex_unlock(&heap->_allocMu);
+        }
         if (!allocOk) {
             vk->destroy_buffer(RDNA4R.dev, _buf, NULL);
             _buf = VK_NULL_HANDLE;
@@ -409,11 +439,16 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     if (!RDNA4R.ok || !RDNA4R.coreDev.vk.create_buffer || heap->_backing.mem == VK_NULL_HANDLE)
         return nil;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    const uint32_t qfis[2] = { RDNA4R.qfi, RDNA4R.computeQfi };
+    const BOOL concurrentQ = garnet_async_compute_use_concurrent_buffer(
+        RDNA4R.asyncComputeOn ? 1 : 0, RDNA4R.qfi, RDNA4R.computeQfi) ? YES : NO;
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = vkLen,
         .usage = gm_metal_buffer_usage_flags(),
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .sharingMode = concurrentQ ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = concurrentQ ? 2u : 0u,
+        .pQueueFamilyIndices = concurrentQ ? qfis : NULL,
     };
     if (vk->create_buffer(RDNA4R.dev, &bci, NULL, &_buf) != VK_SUCCESS) return nil;
     VkMemoryRequirements mr;
@@ -432,7 +467,7 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     _heapOff = offset;
     _hpOff = offset;
     _hpSize = (NSUInteger)mr.size;
-    _heapAllocId = 0ull; /* Placement-bound: explicit offset owned by caller, not automatic allocator. */
+    _heapAllocId = [heap rdna4TrackPlacementOffset:(uint64_t)offset extent:(uint64_t)mr.size reqSize:(uint64_t)len];
     _ptr = heap->_backing.map ? ((uint8_t *)heap->_backing.map + offset) : NULL;
     [heap rdna4TrackResource:self];
     {
@@ -565,14 +600,24 @@ static void gm_ios_cf_release_cb(void *arg) {
     return _hasManaged ? (uint64_t)gm_managed_internal_va(&_managed) : (uint64_t)(_va ?: _gpuAddress);
 }
 
+- (uint32_t)rdna4WriteGen {
+    return atomic_load_explicit(&_writeGen, memory_order_acquire);
+}
+
+- (void)rdna4BumpWriteGen {
+    atomic_fetch_add_explicit(&_writeGen, 1u, memory_order_acq_rel);
+}
+
 - (void)didModifyRange:(NSRange)r {
     rdna4_argument_note_dirty_range(self, r);
+    atomic_fetch_add_explicit(&_writeGen, 1u, memory_order_acq_rel);
     if (_hasManaged) {
         gm_managed_did_modify_range(&RDNA4R.managedMgr, &_managed, (uint64_t)r.location, (uint64_t)r.length);
     }
 }
 
 - (void)rdna4NotePreEncodeWrite:(BOOL)isWrite optimalTex:(BOOL)isOptTex {
+    if (isWrite) atomic_fetch_add_explicit(&_writeGen, 1u, memory_order_acq_rel);
     if (_hasManaged) {
         (void)gm_managed_on_pre_encode_touch(&RDNA4R.managedMgr, &_managed,
                                              isWrite ? true : false, isOptTex ? true : false,

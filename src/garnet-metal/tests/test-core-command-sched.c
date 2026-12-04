@@ -32,10 +32,10 @@ static void test_pipelining_fifo_and_superseded_dispcopy(void) {
 
     gm_cmd_sched_t sched;
     assert(gm_cmd_sched_init(&sched, &dev, &mmgr, &pool, false) == VK_SUCCESS);
-    assert(sched.max_inflight == 4u);
+    assert(sched.max_inflight == 16u);
 
-    gm_cb_state_t cbs[5];
-    for (int i = 0; i < 5; ++i) {
+    gm_cb_state_t cbs[17];
+    for (int i = 0; i < 17; ++i) {
         gm_cb_state_init(&cbs[i], (uint64_t)(i + 1), (VkCommandBuffer)(uintptr_t)(0x5000 + i));
     }
 
@@ -53,20 +53,40 @@ static void test_pipelining_fifo_and_superseded_dispcopy(void) {
     assert(gm_cmd_sched_submit(&sched, &cbs[0]) == VK_SUCCESS);
     assert(gm_cmd_sched_submit(&sched, &cbs[1]) == VK_SUCCESS);
     assert(cbs[0].disp_copy_superseded && sched.disp_copies_elided == 1ull);
-    assert(gm_cmd_sched_submit(&sched, &cbs[2]) == VK_SUCCESS);
-    assert(gm_cmd_sched_submit(&sched, &cbs[3]) == VK_SUCCESS);
-    /* 5th concurrent CB hits 4-deep cap -> VK_NOT_READY. */
-    assert(gm_cmd_sched_submit(&sched, &cbs[4]) == VK_NOT_READY);
+    for (int i = 2; i < 16; ++i) {
+        assert(gm_cmd_sched_submit(&sched, &cbs[i]) == VK_SUCCESS);
+    }
+    /* 17th concurrent CB hits 16-deep non-WS cap -> VK_NOT_READY. */
+    assert(gm_cmd_sched_submit(&sched, &cbs[16]) == VK_NOT_READY);
 
-    /* Strict FIFO completion order. */
-    for (int i = 0; i < 4; ++i) {
+    /* Strict FIFO completion order across all 16 in-flight slots. */
+    for (int i = 0; i < 16; ++i) {
         gm_cb_state_t *done = gm_cmd_sched_complete_next_fifo(&sched);
         assert(done == &cbs[i] && done->status == GM_CB_STATUS_COMPLETED);
     }
     assert(gm_cmd_sched_complete_next_fifo(&sched) == NULL);
 
-    for (int i = 0; i < 5; ++i) gm_cb_state_destroy(&cbs[i]);
+    for (int i = 0; i < 17; ++i) gm_cb_state_destroy(&cbs[i]);
     gm_cmd_sched_destroy(&sched);
+
+    /* WindowServer device caps pipelining at 4-deep. */
+    dev.is_ws = true;
+    assert(gm_cmd_sched_init(&sched, &dev, &mmgr, &pool, false) == VK_SUCCESS);
+    assert(sched.max_inflight == 4u);
+    gm_cb_state_t wscbs[5];
+    for (int i = 0; i < 5; ++i) {
+        gm_cb_state_init(&wscbs[i], (uint64_t)(100 + i), (VkCommandBuffer)(uintptr_t)(0x5500 + i));
+    }
+    for (int i = 0; i < 4; ++i) {
+        assert(gm_cmd_sched_submit(&sched, &wscbs[i]) == VK_SUCCESS);
+    }
+    assert(gm_cmd_sched_submit(&sched, &wscbs[4]) == VK_NOT_READY);
+    for (int i = 0; i < 4; ++i) {
+        assert(gm_cmd_sched_complete_next_fifo(&sched) == &wscbs[i]);
+    }
+    for (int i = 0; i < 5; ++i) gm_cb_state_destroy(&wscbs[i]);
+    gm_cmd_sched_destroy(&sched);
+    dev.is_ws = false;
 
     /* Serial-queue kill-switch forces depth 1. */
     assert(gm_cmd_sched_init(&sched, &dev, &mmgr, &pool, true) == VK_SUCCESS);
@@ -325,11 +345,89 @@ static void test_timeline_syncobj_export_and_enosys_fallback(void) {
     }
 }
 
+static PFN_vkQueueSubmit g_real_mock_queue_submit = NULL;
+static uint32_t g_last_submit_cmd_count = 0u;
+static VkCommandBuffer g_last_submit_cmds[4];
+
+static VKAPI_ATTR VkResult VKAPI_CALL mock_capture_queue_submit(
+    VkQueue q, uint32_t count, const VkSubmitInfo *submits, VkFence fence) {
+    if (count > 0u && submits) {
+        g_last_submit_cmd_count = submits[0].commandBufferCount;
+        uint32_t n = g_last_submit_cmd_count < 4u ? g_last_submit_cmd_count : 4u;
+        for (uint32_t i = 0u; i < n; ++i) g_last_submit_cmds[i] = submits[0].pCommandBuffers[i];
+    }
+    return g_real_mock_queue_submit ? g_real_mock_queue_submit(q, count, submits, fence) : VK_SUCCESS;
+}
+
+static void test_linear_init_preamble_and_compute_queue_stage_mask(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    g_real_mock_queue_submit = vk.queue_submit;
+    vk.queue_submit = mock_capture_queue_submit;
+    g_last_submit_cmd_count = 0u;
+    memset(g_last_submit_cmds, 0, sizeof(g_last_submit_cmds));
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 32ull << 20);
+    gm_managed_mgr_t mmgr;
+    gm_managed_mgr_init(&mmgr, &dev, &pool, 8ull << 30);
+    gm_cmd_sched_t sched;
+    assert(gm_cmd_sched_init(&sched, &dev, &mmgr, &pool, false) == VK_SUCCESS);
+
+    /* Compute-queue managed upload barrier MUST NOT emit graphics stages even if work mask has graphics bits. */
+    gm_managed_buf_t b;
+    assert(gm_managed_buf_create(&mmgr, 128ull << 10, false, NULL, &b) == VK_SUCCESS);
+    assert(b.managed_dual);
+    assert(gm_managed_did_modify_range(&mmgr, &b, 0ull, 4096ull));
+
+    gm_cb_state_t cb;
+    gm_cb_state_init(&cb, 77ull, (VkCommandBuffer)(uintptr_t)0x9100u);
+    cb.uses_compute_queue = true;
+    cb.segment_work_mask = GM_SEG_WORK_COMPUTE | GM_SEG_WORK_RENDER_DRAW | GM_SEG_WORK_BLIT;
+    cb.linear_init_cmd = (VkCommandBuffer)(uintptr_t)0x9101u;
+    assert(gm_cb_touch_managed(&cb, &b));
+
+    uint32_t up = gm_cmd_sched_prepare_managed_uploads(&sched, &cb, (VkCommandBuffer)(uintptr_t)0x9102u);
+    assert(up == 1u);
+    const VkPipelineStageFlags gfx_mask =
+        VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+        VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    assert((mv.last_barrier_dst_stage & gfx_mask) == 0u);
+    assert((mv.last_barrier_dst_stage & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) != 0u);
+
+    /* Single vkQueueSubmit submits [managed_init_cmd, linear_init_cmd, vk_cmd] in exact order. */
+    uint32_t submits_before = mv.submit_calls;
+    assert(gm_cmd_sched_submit(&sched, &cb) == VK_SUCCESS);
+    assert(mv.submit_calls == submits_before + 1u);
+    assert(g_last_submit_cmd_count == 3u);
+    assert(g_last_submit_cmds[0] == (VkCommandBuffer)(uintptr_t)0x9102u);
+    assert(g_last_submit_cmds[1] == (VkCommandBuffer)(uintptr_t)0x9101u);
+    assert(g_last_submit_cmds[2] == (VkCommandBuffer)(uintptr_t)0x9100u);
+    assert(gm_cmd_sched_complete_next_fifo(&sched) == &cb);
+
+    gm_cb_state_destroy(&cb);
+    gm_managed_buf_destroy(&mmgr, &b, 0ull);
+    gm_cmd_sched_destroy(&sched);
+    gm_managed_mgr_destroy(&mmgr);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_pipelining_fifo_and_superseded_dispcopy();
     test_cb_scoped_managed_filter_and_gfx12_dst_stage();
     test_v021_sched_peek_oldest_and_over256_managed_drain();
     test_timeline_syncobj_export_and_enosys_fallback();
+    test_linear_init_preamble_and_compute_queue_stage_mask();
     puts("PASS test-core-command-sched");
     return 0;
 }
