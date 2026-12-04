@@ -142,7 +142,7 @@ GM_RADV_ABI_STATIC_ASSERT(sizeof(radv_darwin_pm4_submit_v1) == 96u,
 
 #endif /* RADV_DARWIN_COMPUTE_PM4_ABI_V1 */
 
-#if defined(GM_HAS_VULKAN) || defined(VK_VERSION_1_0)
+#if defined(VK_VERSION_1_0)
 typedef int (*gm_radv_export_compute_pm4_v1_fn)(VkDevice device, VkPipeline pipeline,
                                                 radv_darwin_compute_pm4_v1 *out);
 typedef int (*gm_radv_export_timeline_syncobj_v1_fn)(VkDevice device, VkSemaphore semaphore,
