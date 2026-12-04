@@ -335,9 +335,23 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
     };
-    BOOL wantHostImport = (noCopy && bytes != NULL && RDNA4R.coreDev.feats.external_memory_host &&
-                           vk->get_mem_host_ptr_props != NULL &&
-                           (((uintptr_t)bytes & 4095u) == 0u));
+    const uint64_t hostAlign = 4096ull;
+    uint64_t hostBaseAddr = 0ull, hostSpan = 0ull, hostDelta = 0ull;
+    BOOL hostRangeOk = NO;
+    if (noCopy && bytes != NULL && RDNA4R.coreDev.feats.external_memory_host &&
+        vk->get_mem_host_ptr_props != NULL) {
+        const uint64_t pAddr = (uint64_t)(uintptr_t)bytes;
+        hostBaseAddr = pAddr & ~(hostAlign - 1ull);
+        hostDelta = pAddr - hostBaseAddr;
+        if (hostDelta <= UINT64_MAX - (uint64_t)vkLen) {
+            const uint64_t rawEnd = hostDelta + (uint64_t)vkLen;
+            if (rawEnd <= UINT64_MAX - (hostAlign - 1ull)) {
+                hostSpan = (rawEnd + (hostAlign - 1ull)) & ~(hostAlign - 1ull);
+                hostRangeOk = (hostSpan > 0ull) ? YES : NO;
+            }
+        }
+    }
+    BOOL wantHostImport = hostRangeOk;
     const BOOL createdWithExt = wantHostImport;
 
     uint32_t qfis[3];
@@ -347,7 +361,7 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .pNext = wantHostImport ? &extBufCi : NULL,
-        .size = vkLen,
+        .size = wantHostImport ? (VkDeviceSize)hostSpan : vkLen,
         .usage = gm_metal_buffer_usage_flags(),
         .sharingMode = concurrentQ ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
         .queueFamilyIndexCount = concurrentQ ? nQfis : 0u,
@@ -406,11 +420,13 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
         _ptr = heap->_backing.map ? ((uint8_t *)heap->_backing.map + off) : NULL;
         [heap rdna4TrackResource:self];
     } else if (wantHostImport) {
+        void *hostBase = (void *)(uintptr_t)hostBaseAddr;
         VkMemoryHostPointerPropertiesEXT hp = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
         };
-        if (vk->get_mem_host_ptr_props(RDNA4R.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-                                       bytes, &hp) == VK_SUCCESS) {
+        if (mr.size <= hostSpan &&
+            vk->get_mem_host_ptr_props(RDNA4R.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                                       hostBase, &hp) == VK_SUCCESS) {
             int mt = gm_vk_find_mem_type(&RDNA4R.mp, mr.memoryTypeBits & hp.memoryTypeBits,
                                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0u);
@@ -418,7 +434,7 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
                 VkImportMemoryHostPointerInfoEXT imp = {
                     .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
                     .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-                    .pHostPointer = (void *)bytes,
+                    .pHostPointer = hostBase,
                 };
                 VkMemoryAllocateFlagsInfo afi = {
                     .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
@@ -428,18 +444,19 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
                 VkMemoryAllocateInfo mai = {
                     .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
                     .pNext = &afi,
-                    .allocationSize = (mr.size + 4095u) & ~4095ull,
+                    .allocationSize = (VkDeviceSize)hostSpan,
                     .memoryTypeIndex = (uint32_t)mt,
                 };
                 if (vk->allocate_memory(RDNA4R.dev, &mai, NULL, &_mem.mem) == VK_SUCCESS &&
                     vk->bind_buffer_memory(RDNA4R.dev, _buf, _mem.mem, 0u) == VK_SUCCESS) {
                     _mem.size = mai.allocationSize;
                     _mem.mt = (uint32_t)mt;
-                    _mem.map = (void *)bytes;
+                    _mem.map = hostBase;
                     _mem.hostImported = YES;
+                    _vkoff = (VkDeviceSize)hostDelta;
                     _ptr = (void *)bytes;
                     _isImported = YES;
-                    if (gm_host_ptr_is_readonly(bytes, len)) _hostReadOnly = YES;
+                    if (gm_host_ptr_is_readonly(hostBase, (size_t)hostSpan)) _hostReadOnly = YES;
                 } else {
                     if (_mem.mem != VK_NULL_HANDLE) vk->free_memory(RDNA4R.dev, _mem.mem, NULL);
                     _mem.mem = VK_NULL_HANDLE;
@@ -465,6 +482,7 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
             vk->destroy_buffer(RDNA4R.dev, _buf, NULL);
             _buf = VK_NULL_HANDLE;
             bci.pNext = NULL;
+            bci.size = vkLen;
             if (vk->create_buffer(RDNA4R.dev, &bci, NULL, &_buf) != VK_SUCCESS) {
                 return nil;
             }
@@ -531,7 +549,8 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
             .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
             .buffer = _buf,
         };
-        _va = rdna4_vkGetBufferAddress(RDNA4R.dev, &bda);
+        VkDeviceAddress baseVa = rdna4_vkGetBufferAddress(RDNA4R.dev, &bda);
+        _va = baseVa ? (baseVa + _vkoff) : 0ull;
     }
     gm_buf_reg_add(self);
     return self;
@@ -590,7 +609,8 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
             .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
             .buffer = _buf,
         };
-        _va = rdna4_vkGetBufferAddress(RDNA4R.dev, &bda);
+        VkDeviceAddress baseVa = rdna4_vkGetBufferAddress(RDNA4R.dev, &bda);
+        _va = baseVa ? (baseVa + _vkoff) : 0ull;
     }
     gm_buf_reg_add(self);
     return self;
@@ -693,8 +713,8 @@ static void gm_ios_cf_release_cb(void *arg) {
 - (void *)contents { return _hasManaged ? _managed.contents : _ptr; }
 - (BOOL)rdna4HostReadOnly { return _hostReadOnly; }
 - (BOOL)rdna4ManagedDual { return _hasManaged && _managed.managed_dual ? YES : NO; }
-/* VkBuffer is already bound at _heapOff via vkBindBufferMemory, so the per-buffer Vulkan offset is 0. */
-- (VkDeviceSize)rdna4VkOffset { return (VkDeviceSize)0u; }
+/* Sub-page imported host buffers carry their delta in _vkoff; all other buffers have _vkoff == 0. */
+- (VkDeviceSize)rdna4VkOffset { return _vkoff; }
 
 - (VkBuffer)vkBuffer {
     return _hasManaged ? _managed.active_buf : (_buf ?: _vkbuf);

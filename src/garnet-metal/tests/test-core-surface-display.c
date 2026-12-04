@@ -651,8 +651,25 @@ static void test_class1_display_vram_bind_and_layout(void) {
     assert(img1 != VK_NULL_HANDLE && vs1 != 0ull && is_new && lay == VK_IMAGE_LAYOUT_UNDEFINED);
 
     gm_vs_cache_set_layout(&vc, vs1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    gm_vs_cache_mark_dirty(&vc, vs1, 2000ull);
+    assert(gm_vs_cache_get_layout(&vc, vs1) == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    gm_vs_cache_set_seed(&vc, vs1, 42u, true, 2000ull);
+    assert(gm_vs_cache_seed_matches(&vc, vs1, 42u));
+    assert(!gm_vs_cache_seed_matches(&vc, vs1, 43u));
     gm_vs_cache_put(&vc, vs1);
+
+    /* Lookup-only hit for read-only WS wrap finds the resident VRAM image + live layout/seed. */
+    VkImage imgRo = VK_NULL_HANDLE;
+    uint64_t vsRo = 0ull;
+    VkImageLayout layRo = VK_IMAGE_LAYOUT_UNDEFINED;
+    uint32_t seedRo = 0u;
+    bool seedValidRo = false;
+    assert(gm_vs_cache_lookup_existing(&vc, 909u, 3840u, 2160u, 80u,
+                                       &imgRo, &vsRo, &layRo, &seedRo, &seedValidRo));
+    assert(imgRo == img1 && vsRo == vs1 && layRo == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+           seedValidRo && seedRo == 42u);
+    assert(!gm_vs_cache_lookup_existing(&vc, 910u, 3840u, 2160u, 80u,
+                                        &imgRo, &vsRo, &layRo, &seedRo, &seedValidRo));
+    gm_vs_cache_put(&vc, vsRo);
 
     /* Re-wrap returns the exact same persistent VkImage and preserved layout. */
     assert(gm_vs_cache_bind_display(&vc, 909u, 3840u, 2160u, 80u, 3000ull,

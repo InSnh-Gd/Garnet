@@ -172,6 +172,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     rdna4rtr_reflection_t _rtF;
     uint64_t _iftOwnerToken;
     uint32_t _dispDrawBits;
+    RDNA4RenderPipelineState *_slVariant;
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d
                     noFallback:(BOOL)nofb error:(NSError **)err;
@@ -181,6 +182,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (NSString *)label;
 - (void)setLabel:(NSString *)l;
 - (VkPipeline)vkPipeline;
+- (VkPipeline)vkPipelineForSampleLocations:(BOOL)wantSampleLoc;
 - (VkPipelineLayout)vkLayout;
 - (VkPipelineLayout)layout;
 - (VkDescriptorSetLayout)dsl:(uint32_t)stage;

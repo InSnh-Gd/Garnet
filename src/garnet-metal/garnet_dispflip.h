@@ -101,6 +101,24 @@ static inline int rdna4df_should_present(uint32_t mask, int presentall, int is_s
     return 0;
 }
 
+static inline uint64_t rdna4df_hold_cap_ns(uint32_t refresh_mhz, uint64_t default_cap_ns) {
+    uint64_t h = default_cap_ns ? default_cap_ns : GM_DF_HOLD_WINDOW_NS;
+    if (refresh_mhz > 0u) {
+        uint64_t half = (UINT64_C(1000000000000) / (uint64_t)refresh_mhz) / 2ull;
+        if (half < UINT64_C(1000000)) half = UINT64_C(1000000);
+        if (h > half) h = half;
+    }
+    return h;
+}
+
+static inline uint64_t rdna4df_retry_delay_ns(uint32_t refresh_mhz) {
+    if (refresh_mhz == 0u) return UINT64_C(16000000);
+    uint64_t period = UINT64_C(1000000000000) / (uint64_t)refresh_mhz;
+    if (period < UINT64_C(2000000)) period = UINT64_C(2000000);
+    if (period > UINT64_C(16000000)) period = UINT64_C(16000000);
+    return period;
+}
+
 static inline uint64_t rdna4df_hold_wait_ns(uint64_t commit_ns, uint64_t now_ns, uint64_t cap_ns) {
     if (commit_ns == 0ull || cap_ns == 0ull || now_ns >= commit_ns + cap_ns) return 0ull;
     uint64_t rem = (commit_ns + cap_ns) - now_ns;

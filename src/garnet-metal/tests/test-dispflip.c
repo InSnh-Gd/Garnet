@@ -142,6 +142,10 @@ int main(void) {
     assert(rdna4df_should_present(RDNA4DF_W_PASS | RDNA4DF_W_DRAW_FINAL | RDNA4DF_W_SHADER_FALLBACK, 1, 1) == 0);
     assert(rdna4df_hold_wait_ns(1000000ull, 2000000ull, 3000000ull) == 2000000ull);
     assert(rdna4df_hold_wait_ns(1000000ull, 4500000ull, 3000000ull) == 0ull);
+    assert(rdna4df_hold_cap_ns(160000u, GM_DF_HOLD_WINDOW_NS) == GM_DF_HOLD_WINDOW_NS);
+    assert(rdna4df_hold_cap_ns(240000u, GM_DF_HOLD_WINDOW_NS) == 2083333ull);
+    assert(rdna4df_retry_delay_ns(160000u) == 6250000ull);
+    assert(rdna4df_retry_delay_ns(0u) == 16000000ull);
 
     /* Retry cap exhaustion at GM_DF_RETRY_CAP. */
     for (uint32_t i = 0u; i < GM_DF_RETRY_CAP; ++i) {

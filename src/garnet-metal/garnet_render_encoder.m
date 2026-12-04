@@ -338,7 +338,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         const BOOL needIosUpload = (ca.loadAction == MTLLoadActionLoad ||
                                     (isIos && (ca.loadAction != MTLLoadActionClear || preserveOutsideClear)));
         if (needIosUpload) {
-            rdna4_tex_sync_host_upload(_vkCmd, t);
+            rdna4_tex_sync_host_upload_for_cb(_vkCmd, t, NO, cb ? cb->_core.cb_id : 0ull);
         }
         const MTLLoadAction effLoadAction = (isIos && ca.loadAction == MTLLoadActionDontCare)
             ? MTLLoadActionLoad : ca.loadAction;
@@ -346,12 +346,14 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         rdna4_tex_to(_vkCmd, t, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 
         uint32_t ci = nAtts++;
+        /* Always STORE non-memoryless attachments so a mid-pass split (texture upload/barrier)
+         * preserves prior draws when the continuation pass resumes with LOAD_OP_LOAD. */
+        const BOOL colorMemless = (t->_sm == MTLStorageModeMemoryless);
         _attDescs[ci] = (VkAttachmentDescription){
             .format = f->vk,
             .samples = (VkSampleCountFlagBits)(t->_samples ?: 1),
             .loadOp = gm_mtl_load_op(effLoadAction),
-            .storeOp = (ca.resolveTexture != nil)
-                ? VK_ATTACHMENT_STORE_OP_STORE : gm_mtl_store_op(ca.storeAction, NO),
+            .storeOp = colorMemless ? gm_mtl_store_op(ca.storeAction, NO) : VK_ATTACHMENT_STORE_OP_STORE,
             .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
             .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
             .initialLayout = cLay,
@@ -375,6 +377,8 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         gm_mtl_store_action_t drColorStore = gm_mtl_store_to_dr(ca.storeAction);
         if (drColorStore == GM_MTL_STORE_MS_RESOLVE && ca.resolveTexture != nil) {
             drColorStore = GM_MTL_STORE_STORE_AND_MS_RESOLVE;
+        } else if (!colorMemless && drColorStore == GM_MTL_STORE_DONT_CARE) {
+            drColorStore = GM_MTL_STORE_STORE;
         }
         _drDesc.color[i] = (gm_dr_color_att_desc_t){
             .view = colorView,
@@ -521,16 +525,20 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                 }
             }
 
+            /* Always STORE non-memoryless depth/stencil attachments so a mid-pass split
+             * (e.g. CoreAnimation binding a buffer-backed texture after writing a rounded-rect
+             * or badge stencil clip mask) never discards stencil/depth before continuation LOAD. */
+            const BOOL dsMemless = (dsTex->_sm == MTLStorageModeMemoryless);
             _attDescs[di] = (VkAttachmentDescription){
                 .format = dsf->vk,
                 .samples = (VkSampleCountFlagBits)(dsTex->_samples ?: 1),
                 .loadOp = gm_continuation_load_op(_hasDepthAtt ? true : false, gm_mtl_load_op(d.depthAttachment.loadAction)),
                 .storeOp = _hasDepthAtt
-                    ? (depthResView != VK_NULL_HANDLE ? VK_ATTACHMENT_STORE_OP_STORE : gm_mtl_store_op(d.depthAttachment.storeAction, NO))
+                    ? (dsMemless ? gm_mtl_store_op(d.depthAttachment.storeAction, NO) : VK_ATTACHMENT_STORE_OP_STORE)
                     : VK_ATTACHMENT_STORE_OP_DONT_CARE,
                 .stencilLoadOp = gm_continuation_load_op(_hasStencilAtt ? true : false, gm_mtl_load_op(d.stencilAttachment.loadAction)),
                 .stencilStoreOp = _hasStencilAtt
-                    ? (stencilResView != VK_NULL_HANDLE ? VK_ATTACHMENT_STORE_OP_STORE : gm_mtl_store_op(d.stencilAttachment.storeAction, NO))
+                    ? (dsMemless ? gm_mtl_store_op(d.stencilAttachment.storeAction, NO) : VK_ATTACHMENT_STORE_OP_STORE)
                     : VK_ATTACHMENT_STORE_OP_DONT_CARE,
                 .initialLayout = dsLay,
                 .finalLayout = dsLay,
@@ -566,6 +574,8 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                 gm_mtl_store_action_t dStore = gm_mtl_store_to_dr(d.depthAttachment.storeAction);
                 if (dStore == GM_MTL_STORE_MS_RESOLVE && depthResView != VK_NULL_HANDLE) {
                     dStore = GM_MTL_STORE_STORE_AND_MS_RESOLVE;
+                } else if (!dsMemless && dStore == GM_MTL_STORE_DONT_CARE) {
+                    dStore = GM_MTL_STORE_STORE;
                 }
                 _drDesc.depth = (gm_dr_depth_att_desc_t){
                     .view = dsView,
@@ -576,7 +586,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                     .store_action = dStore,
                     .resolve_filter = gm_mtl_depth_resolve_filter_to_dr(dResFilter),
                     .clear_depth = (float)d.depthAttachment.clearDepth,
-                    .memoryless = false,
+                    .memoryless = dsMemless ? true : false,
                     .is_read_only = dsTex->_hostReadOnly ? true : false,
                 };
             }
@@ -584,6 +594,8 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                 gm_mtl_store_action_t sStore = gm_mtl_store_to_dr(d.stencilAttachment.storeAction);
                 if (sStore == GM_MTL_STORE_MS_RESOLVE && stencilResView != VK_NULL_HANDLE) {
                     sStore = GM_MTL_STORE_STORE_AND_MS_RESOLVE;
+                } else if (!dsMemless && sStore == GM_MTL_STORE_DONT_CARE) {
+                    sStore = GM_MTL_STORE_STORE;
                 }
                 _drDesc.stencil = (gm_dr_stencil_att_desc_t){
                     .view = dsView,
@@ -593,7 +605,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                     .load_action = gm_mtl_load_to_dr(d.stencilAttachment.loadAction),
                     .store_action = sStore,
                     .clear_stencil = d.stencilAttachment.clearStencil,
-                    .memoryless = false,
+                    .memoryless = dsMemless ? true : false,
                     .is_read_only = dsTex->_hostReadOnly ? true : false,
                 };
             }
@@ -1196,7 +1208,8 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         ? VK_IMAGE_LAYOUT_GENERAL
         : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     const VkImageLayout want = rdna4_use_layout(t, semWant);
-    const BOOL needUpload = rdna4_tex_needs_host_upload(t);
+    const uint64_t cbId = _cb ? _cb->_core.cb_id : 0ull;
+    const BOOL needUpload = rdna4_tex_needs_host_upload_for_cb(t, cbId);
     const VkImageLayout curLay = trk->_layout;
     const BOOL unified = gm_dr_unified_layouts_enabled(&RDNA4R.coreDev) ? YES : NO;
 
@@ -1224,7 +1237,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             return;
         }
         if (_inPass) [self rdna4EndPass];
-        if (needUpload) rdna4_tex_sync_host_upload(_vkCmd, t);
+        if (needUpload) rdna4_tex_sync_host_upload_for_cb(_vkCmd, t, NO, cbId);
         rdna4_tex_to(_vkCmd, t, semWant);
         [_passBoundTexs addObject:trk];
         if (writable) [_passWrittenTexs addObject:trk];
@@ -1236,7 +1249,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         return;
     }
     if (_inPass) [self rdna4EndPass];
-    if (needUpload) rdna4_tex_sync_host_upload(_vkCmd, t);
+    if (needUpload) rdna4_tex_sync_host_upload_for_cb(_vkCmd, t, NO, cbId);
     rdna4_tex_to(_vkCmd, t, semWant);
     [_passBoundTexs addObject:trk];
     if (writable) [_passWrittenTexs addObject:trk];
@@ -2165,7 +2178,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
                 gm_draw_dirty_on_subcb_rollover(&_dd);
                 _dynDirty = GARNET_DYN_ALL;
             }
-            VkPipeline vkp = [_pso vkPipeline];
+            VkPipeline vkp = [_pso vkPipelineForSampleLocations:_hasSamplePos];
             if (vkp != VK_NULL_HANDLE && gm_draw_cache_bind_pipeline(&_dc, vkp) &&
                 RDNA4R.ok && RDNA4R.coreDev.vk.cmd_bind_pipeline) {
                 RDNA4R.coreDev.vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vkp);
@@ -2197,43 +2210,20 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
         _dsStateEmitted = _dd.ds_emitted ? YES : NO;
         _dynDirty = 0u;
     }
-    if (RDNA4R.sampleLocationsExt && rdna4_vkCmdSetSampleLocationsEXT) {
+    if (_hasSamplePos && RDNA4R.sampleLocationsExt && rdna4_vkCmdSetSampleLocationsEXT) {
         const uint32_t samples = _encSamples ?: 1u;
-        if ((RDNA4R.sampleLocationCounts & samples) && (_hasSamplePos || !_sampleLocEmitted)) {
-            static const VkSampleLocationEXT kStdSL1[1] = { { 0.5f, 0.5f } };
-            static const VkSampleLocationEXT kStdSL2[2] = { { 0.75f, 0.75f }, { 0.25f, 0.25f } };
-            static const VkSampleLocationEXT kStdSL4[4] = {
-                { 0.375f, 0.125f }, { 0.875f, 0.375f }, { 0.125f, 0.625f }, { 0.625f, 0.875f }
-            };
-            static const VkSampleLocationEXT kStdSL8[8] = {
-                { 0.5625f, 0.3125f }, { 0.4375f, 0.6875f }, { 0.8125f, 0.5625f }, { 0.3125f, 0.1875f },
-                { 0.1875f, 0.8125f }, { 0.0625f, 0.4375f }, { 0.6875f, 0.9375f }, { 0.9375f, 0.0625f }
-            };
+        if ((RDNA4R.sampleLocationCounts & samples) && !_sampleLocEmitted) {
             VkSampleLocationEXT vkSL[8];
-            const VkSampleLocationEXT *srcSL = kStdSL1;
-            uint32_t cnt = samples;
-            if (_hasSamplePos && _samplePosCount > 0u) {
-                cnt = (_samplePosCount < 8u) ? _samplePosCount : 8u;
-                for (uint32_t s = 0u; s < cnt; ++s) {
-                    vkSL[s] = (VkSampleLocationEXT){ _samplePos[s].x, _samplePos[s].y };
-                }
-                srcSL = vkSL;
-            } else if (samples == 2u) {
-                srcSL = kStdSL2;
-            } else if (samples == 4u) {
-                srcSL = kStdSL4;
-            } else if (samples == 8u) {
-                srcSL = kStdSL8;
-            } else {
-                cnt = 1u;
-                srcSL = kStdSL1;
+            uint32_t cnt = (_samplePosCount > 0u && _samplePosCount < 8u) ? _samplePosCount : (_samplePosCount >= 8u ? 8u : samples);
+            for (uint32_t s = 0u; s < cnt; ++s) {
+                vkSL[s] = (VkSampleLocationEXT){ _samplePos[s].x, _samplePos[s].y };
             }
             VkSampleLocationsInfoEXT slInfo = {
                 .sType = VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT,
                 .sampleLocationsPerPixel = (VkSampleCountFlagBits)samples,
                 .sampleLocationGridSize = { 1u, 1u },
                 .sampleLocationsCount = cnt,
-                .pSampleLocations = srcSL,
+                .pSampleLocations = vkSL,
             };
             rdna4_vkCmdSetSampleLocationsEXT(cmd, &slInfo);
             _sampleLocEmitted = YES;

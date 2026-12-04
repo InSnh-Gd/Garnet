@@ -115,6 +115,8 @@ typedef struct {
     uint32_t        mtl_fmt;
     VkImage         opt_img;
     VkImageLayout   last_layout;
+    uint32_t        last_ios_seed;
+    bool            ios_seed_valid;
     gm_mem_alloc_t  vram_mem;
     uint32_t        observed_writes;
     bool            admitted;
@@ -245,7 +247,20 @@ VkResult gm_vs_cache_bind_display(gm_vram_surf_cache_t *vc,
                                   uint64_t *out_vs_id,
                                   bool *out_is_new,
                                   VkImageLayout *out_layout);
+/* Lookup an already-resident VRAM surface without allocating (for read-only WS wraps). */
+bool gm_vs_cache_lookup_existing(gm_vram_surf_cache_t *vc,
+                                 uint32_t iosurface_id,
+                                 uint32_t width, uint32_t height,
+                                 uint32_t mtl_fmt,
+                                 VkImage *out_img,
+                                 uint64_t *out_vs_id,
+                                 VkImageLayout *out_layout,
+                                 uint32_t *out_ios_seed,
+                                 bool *out_seed_valid);
 void gm_vs_cache_set_layout(gm_vram_surf_cache_t *vc, uint64_t vs_id, VkImageLayout layout);
+VkImageLayout gm_vs_cache_get_layout(gm_vram_surf_cache_t *vc, uint64_t vs_id);
+bool gm_vs_cache_seed_matches(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint32_t ios_seed);
+void gm_vs_cache_set_seed(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint32_t ios_seed, bool mark_dirty, uint64_t now_ns);
 bool gm_vs_cache_flush_one(gm_vram_surf_cache_t *vc, uint64_t vs_id,
                            void (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
                            void *ctx);

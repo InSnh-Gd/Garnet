@@ -127,12 +127,15 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_for_queue(VkCommandBuffer cmd, RDNA4Tex
         parentVk = [bt->_parentBuf vkBuffer];
         const RDNA4Fmt *bf = rdna4_fmt(bt->_pf);
         uint32_t bbpp = (bf && bf->bpp) ? bf->bpp : 4u;
-        uint32_t browPixels = (bt->_bufBpr >= bt->_w * bbpp) ? (uint32_t)(bt->_bufBpr / bbpp) : (uint32_t)bt->_w;
+        uint32_t bbd = (bf && bf->blockDim) ? bf->blockDim : 1u;
+        uint32_t bBlockCols = (uint32_t)((bt->_w + bbd - 1u) / bbd);
+        uint32_t browPixels = (bt->_bufBpr >= (NSUInteger)bBlockCols * bbpp)
+            ? (uint32_t)((bt->_bufBpr / bbpp) * bbd) : (bBlockCols * bbd);
         VkImageLayout srcLay = rdna4_use_layout(bt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         if (isComputeQueue) rdna4_tex_to_compute(cmd, bt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         else rdna4_tex_to(cmd, bt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkBufferImageCopy bbic = {
-            .bufferOffset = (VkDeviceSize)bt->_bufOff,
+            .bufferOffset = [bt->_parentBuf rdna4VkOffset] + (VkDeviceSize)bt->_bufOff,
             .bufferRowLength = browPixels,
             .bufferImageHeight = (uint32_t)(bt->_h ?: 1u),
             .imageSubresource = {
@@ -906,6 +909,9 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
         return;
     }
     [self rdna4Retain:event];
+    if (_nDispWrites > 0u && _recording && _vk != VK_NULL_HANDLE) {
+        [self rdna4PrepareDispScanoutForCmd:_vk];
+    }
     RDNA4CommandSegment *seg = [self rdna4EnsureEventSegment];
     [seg->signals addObject:@[ event, @(value) ]];
     if (![self rdna4SealCurrentEventSegment]) return;
@@ -1368,7 +1374,12 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     for (RDNA4Texture *t in _iow) {
         RDNA4Texture *root = t;
         while (root && root->_parentTex) root = root->_parentTex;
-        if (root && root->_vsOwned) continue;
+        if (root && root->_vsOwned) {
+            if (root->_vsId && root->_ios) {
+                rdna4_vs_note_write_seed(root->_vsId, IOSurfaceGetSeed(root->_ios));
+            }
+            continue;
+        }
         if (!rdna4_ios_writeback_for_queue(_vk, t, [t rdna4IsIOS], _core.uses_compute_queue ? YES : NO)) {
             [self rdna4Fail:rdna4_err(51, @"read-only NoCopy IOSurface writeback refused")];
         }

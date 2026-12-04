@@ -975,12 +975,93 @@ VkResult gm_vs_cache_bind_display(gm_vram_surf_cache_t *vc,
                                  now_ns, true, out_img, out_vs_id, out_is_new, out_layout);
 }
 
+bool gm_vs_cache_lookup_existing(gm_vram_surf_cache_t *vc,
+                                 uint32_t iosurface_id,
+                                 uint32_t width, uint32_t height,
+                                 uint32_t mtl_fmt,
+                                 VkImage *out_img,
+                                 uint64_t *out_vs_id,
+                                 VkImageLayout *out_layout,
+                                 uint32_t *out_ios_seed,
+                                 bool *out_seed_valid) {
+    if (out_img) *out_img = VK_NULL_HANDLE;
+    if (out_vs_id) *out_vs_id = 0ull;
+    if (out_layout) *out_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (out_ios_seed) *out_ios_seed = 0u;
+    if (out_seed_valid) *out_seed_valid = false;
+    if (!vc || !vc->enabled || iosurface_id == 0u) return false;
+    gm_mutex_lock(&vc->surface_mu);
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        gm_vram_surf_entry_t *e = &vc->entries[i];
+        if (!e->occupied || e->is_shadow_ro || !e->admitted || e->opt_img == VK_NULL_HANDLE) continue;
+        if (e->iosurface_id == iosurface_id && e->width == width &&
+            e->height == height && e->mtl_fmt == mtl_fmt) {
+            e->refcnt++;
+            if (out_img) *out_img = e->opt_img;
+            if (out_vs_id) *out_vs_id = e->vs_id;
+            if (out_layout) *out_layout = e->last_layout;
+            if (out_ios_seed) *out_ios_seed = e->last_ios_seed;
+            if (out_seed_valid) *out_seed_valid = e->ios_seed_valid;
+            gm_mutex_unlock(&vc->surface_mu);
+            return true;
+        }
+    }
+    gm_mutex_unlock(&vc->surface_mu);
+    return false;
+}
+
 void gm_vs_cache_set_layout(gm_vram_surf_cache_t *vc, uint64_t vs_id, VkImageLayout layout) {
     if (!vc || vs_id == 0ull) return;
     gm_mutex_lock(&vc->surface_mu);
     for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
         if (vc->entries[i].occupied && vc->entries[i].vs_id == vs_id) {
             vc->entries[i].last_layout = layout;
+            break;
+        }
+    }
+    gm_mutex_unlock(&vc->surface_mu);
+}
+
+VkImageLayout gm_vs_cache_get_layout(gm_vram_surf_cache_t *vc, uint64_t vs_id) {
+    if (!vc || vs_id == 0ull) return VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageLayout lay = VK_IMAGE_LAYOUT_UNDEFINED;
+    gm_mutex_lock(&vc->surface_mu);
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        if (vc->entries[i].occupied && vc->entries[i].vs_id == vs_id) {
+            lay = vc->entries[i].last_layout;
+            break;
+        }
+    }
+    gm_mutex_unlock(&vc->surface_mu);
+    return lay;
+}
+
+bool gm_vs_cache_seed_matches(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint32_t ios_seed) {
+    if (!vc || vs_id == 0ull) return false;
+    bool match = false;
+    gm_mutex_lock(&vc->surface_mu);
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        if (vc->entries[i].occupied && vc->entries[i].vs_id == vs_id) {
+            match = vc->entries[i].ios_seed_valid && vc->entries[i].last_ios_seed == ios_seed;
+            break;
+        }
+    }
+    gm_mutex_unlock(&vc->surface_mu);
+    return match;
+}
+
+void gm_vs_cache_set_seed(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint32_t ios_seed,
+                          bool mark_dirty, uint64_t now_ns) {
+    if (!vc || vs_id == 0ull) return;
+    gm_mutex_lock(&vc->surface_mu);
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        if (vc->entries[i].occupied && vc->entries[i].vs_id == vs_id) {
+            vc->entries[i].last_ios_seed = ios_seed;
+            vc->entries[i].ios_seed_valid = true;
+            if (mark_dirty) {
+                vc->entries[i].dirty_for_ios = true;
+                vc->entries[i].last_write_ns = now_ns;
+            }
             break;
         }
     }

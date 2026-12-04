@@ -1308,7 +1308,11 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
             .depthBiasEnable = (_dpf != MTLPixelFormatInvalid) ? VK_TRUE : VK_FALSE,
             .lineWidth = 1.0f,
         };
-        const BOOL sampleLoc = (RDNA4R.sampleLocationsExt && (RDNA4R.sampleLocationCounts & _pc.samples)) ? YES : NO;
+        /* Match v0.2.0: enable VK_EXT_sample_locations ONLY for pipelines built for a pass
+         * with explicit programmable sample positions (internal option bit 30), never by default. */
+        const BOOL wantSampleLoc = ((options & (1ul << 30)) != 0u) ? YES : NO;
+        const BOOL sampleLoc = (wantSampleLoc && RDNA4R.sampleLocationsExt &&
+                                (RDNA4R.sampleLocationCounts & _pc.samples)) ? YES : NO;
         VkSampleLocationEXT defSL[8];
         for (uint32_t s = 0u; s < _pc.samples && s < 8u; ++s) {
             defSL[s] = (VkSampleLocationEXT){ 0.5f, 0.5f };
@@ -1540,6 +1544,21 @@ rpso_insert_cache:
 - (NSString *)label { return _lbl; }
 - (void)setLabel:(NSString *)l { _lbl = [l copy]; }
 - (VkPipeline)vkPipeline { return (VkPipeline)atomic_load_explicit(&_fast.vk_pipeline, memory_order_acquire); }
+- (VkPipeline)vkPipelineForSampleLocations:(BOOL)wantSampleLoc {
+    if (!wantSampleLoc || !RDNA4R.sampleLocationsExt || !(RDNA4R.sampleLocationCounts & _pc.samples)) {
+        return [self vkPipeline];
+    }
+    RDNA4RenderPipelineState *real = [self rdna4Real];
+    if (real && real != self) return [real vkPipelineForSampleLocations:YES];
+    [_lock lock];
+    if (!_slVariant && _specDesc && _dev) {
+        _slVariant = [[RDNA4RenderPipelineState alloc] initWithDevice:_dev descriptor:_specDesc
+                                                              options:(1ul << 30) noFallback:NO error:NULL];
+    }
+    VkPipeline slPipe = _slVariant ? [_slVariant vkPipeline] : VK_NULL_HANDLE;
+    [_lock unlock];
+    return slPipe != VK_NULL_HANDLE ? slPipe : [self vkPipeline];
+}
 - (VkPipelineLayout)vkLayout { return _pl ?: _fast.layout; }
 - (VkPipelineLayout)layout { return _pl ?: _fast.layout; }
 - (VkDescriptorSetLayout)dsl:(uint32_t)stage { return stage < 2u ? _dsl[stage] : VK_NULL_HANDLE; }
