@@ -62,6 +62,63 @@ static void copy(id<MTLCommandBuffer> command, id<MTLBuffer> src, id<MTLBuffer> 
     [encoder endEncoding];
 }
 
+static BOOL surfacePattern(IOSurfaceRef surface, uint8_t value) {
+    require(IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess, "surface read lock");
+    const uint8_t *base = IOSurfaceGetBaseAddress(surface);
+    BOOL matches = base != NULL;
+    for (NSUInteger i = 0; i < 2048 && matches; ++i) matches = base[i] == value;
+    require(IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess, "surface read unlock");
+    return matches;
+}
+
+static void surfacePublication(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+    NSDictionary *properties = @{ (id)kIOSurfaceWidth: @64, (id)kIOSurfaceHeight: @8,
+        (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @256,
+        (id)kIOSurfaceAllocSize: @4096, (id)kIOSurfacePixelFormat: @0x42475241 };
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+    require(surface != NULL, "publication surface creation");
+    require(IOSurfaceLock(surface, 0, NULL) == kIOReturnSuccess, "publication surface initialization lock");
+    memset(IOSurfaceGetBaseAddress(surface), 0x71, 2048);
+    IOSurfaceUnlock(surface, 0, NULL);
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:64 height:8 mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+    id<MTLTexture> texture = [device newTextureWithDescriptor:desc iosurface:surface plane:0];
+    id<MTLTexture> view = [texture newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+    id<MTLBuffer> source = [device newBufferWithLength:2048 options:MTLResourceStorageModeShared];
+    id<MTLSharedEvent> event = [device newSharedEvent];
+    require(view && source.contents && event, "publication resources");
+    memset(source.contents, 0x53, 2048);
+
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    [command encodeSignalEvent:event value:1];
+    [command encodeWaitForEvent:event value:2];
+    id<MTLBlitCommandEncoder> encoder = [command blitCommandEncoder];
+    require(encoder != nil, "publication blit encoder");
+    [encoder copyFromBuffer:source sourceOffset:0 sourceBytesPerRow:256 sourceBytesPerImage:2048
+                 sourceSize:MTLSizeMake(64, 8, 1) toTexture:view destinationSlice:0 destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [encoder endEncoding];
+    dispatch_semaphore_t observed = dispatch_semaphore_create(0);
+    MTLSharedEventListener *listener = [[MTLSharedEventListener alloc] init];
+    __block BOOL untouched = NO;
+    [event notifyListener:listener atValue:1 block:^(id<MTLSharedEvent> shared, uint64_t value) {
+        (void)value;
+        untouched = surfacePattern(surface, 0x71);
+        shared.signaledValue = 2;
+        dispatch_semaphore_signal(observed);
+    }];
+    EventCompletion *done = observe(command);
+    [command commit];
+    require(!dispatch_semaphore_wait(observed, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)), "publication event notification");
+    await(done);
+    require(untouched, "early signal published a surface written only in a later segment");
+    require(surfacePattern(surface, 0x53), "later view write was not published at completion");
+    CFRelease(surface);
+    puts("EVENT_EXECUTION_CASE_PASS iosurface_publication_at_segment_boundary");
+}
+
 static void surfaceHandshake(id<MTLDevice> device, id<MTLCommandQueue> queue, BOOL readAgain) {
     NSDictionary *properties = @{ (id)kIOSurfaceWidth: @64, (id)kIOSurfaceHeight: @8,
         (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @256,
@@ -130,6 +187,7 @@ static void run(id<MTLDevice> device) {
     id<MTLBuffer> dst = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     id<MTLBuffer> tail = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     require(q1 && q2 && src.contents && dst.contents && tail.contents, "shared resources");
+    surfacePublication(device, q1);
     memset(src.contents, 0xa5, bytes); memset(dst.contents, 0x5a, bytes); memset(tail.contents, 0x6b, bytes);
 
     id<MTLSharedEvent> shared = [device newSharedEvent];
@@ -204,7 +262,7 @@ static void run(id<MTLDevice> device) {
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        if (argc != 2) return 2;
+        if (argc != 2 && (argc != 3 || strcmp(argv[2], "--iosurface-publication"))) return 2;
         setvbuf(stdout, NULL, _IONBF, 0);
         id<MTLDevice> device;
         if (!strcmp(argv[1], "--reference")) device = MTLCreateSystemDefaultDevice();
@@ -216,7 +274,8 @@ int main(int argc, const char *argv[]) {
             device = [[objc_getClass("GarnetDevice") alloc] init];
         }
         require(device != nil, "device creation");
-        run(device);
+        if (argc == 3) surfacePublication(device, [device newCommandQueue]);
+        else run(device);
         _exit(0);
     }
 }

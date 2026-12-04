@@ -229,23 +229,23 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t
     return rdna4_ios_writeback_for_queue(cmd, t, forceSync, NO);
 }
 
-static void gm_cb_publish_iosurfaces(RDNA4CommandBuffer *cb, NSArray *iow, uint64_t pser) {
-    const BOOL isWs = rdna4_is_ws();
-    /* Pass 1: Always publish Path-3 staging snapshots -> IOSurface DRAM first, then wake
-     * any re-wrapping CB waiting on DRAM coherence BEFORE Present Hold runs in Pass 2. */
-    for (RDNA4Texture *t in iow) {
-        if (!t) continue;
-        RDNA4Texture *it = t;
-        while (it && it->_parentTex) it = it->_parentTex;
-        if (!it || !it->_ios) continue;
-        if (![it rdna4IOSLinear] && !it->_vsOwned && it->_iosStaging && it->_iosStaging->_ptr) {
-            rdna4_ios_publish_staging(it);
+static void gm_cb_publish_iosurface_staging(NSArray<RDNA4Texture *> *writes) {
+    for (RDNA4Texture *written in writes) {
+        RDNA4Texture *t = written;
+        while (t->_parentTex) t = t->_parentTex;
+        if (t->_ios && ![t rdna4IOSLinear] && !t->_vsOwned && t->_iosStaging && t->_iosStaging->_ptr) {
+            rdna4_ios_publish_staging(t);
         }
     }
+}
+
+static void gm_cb_publish_iosurfaces(RDNA4CommandBuffer *cb, NSArray *iow, uint64_t pser) {
+    /* Segmented buffers publish their staging copies as each segment retires. */
+    if (!cb || cb->_eventSegments.count == 0u) gm_cb_publish_iosurface_staging(iow);
     if (cb) rdna4_ios_end_pending_publish(cb->_core.cb_id);
 
     /* Pass 2: Present final/composite display surfaces after Present Hold & supersede check. */
-    if (!isWs) return;
+    if (!rdna4_is_ws()) return;
     for (RDNA4Texture *t in iow) {
         if (!t) continue;
         RDNA4Texture *it = t;
@@ -823,6 +823,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
         if (cmd != VK_NULL_HANDLE) [_eventFlushed addObject:t];
     }
     if (cmd != VK_NULL_HANDLE) {
+        if (_curSegment) _curSegment->writes = dirty;
         rdna4_host_visibility_barrier(cmd);
     }
 }
@@ -1219,6 +1220,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
                 [self rdna4RetireCompleted];
                 return;
             }
+            gm_cb_publish_iosurface_staging(seg->writes);
         }
         if (seg->signals.count && _iow.count) {
             _pser = _pser ? _pser : gm_memory_pool_next_serial(&RDNA4P.core);

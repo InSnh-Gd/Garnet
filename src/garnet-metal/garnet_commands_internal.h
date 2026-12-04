@@ -73,6 +73,7 @@ typedef struct {
     BOOL (^hostAction)(NSError **);
     NSMutableArray *waits;
     NSMutableArray *signals;
+    NSArray<RDNA4Texture *> *writes;
     NSMutableSet *argumentRefs;
     NSMutableArray *argumentPools;
 }
