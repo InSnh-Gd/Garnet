@@ -823,6 +823,13 @@ GARNET_INTERNAL BOOL rdna4_oneshot(NSError **err, void (^block)(VkCommandBuffer 
     VkResult sr = (er == VK_SUCCESS) ? rdna4_fence_take(&fence) : er;
     BOOL keepLeaked = NO;
     if (sr == VK_SUCCESS) {
+        /* Drain in-flight async compute work before one-shot GFX copies (replaceRegion:/getBytes:)
+         * so host transfers observe prior MEC writes and never race with live compute dispatches. */
+        if (RDNA4R.asyncComputeOn && RDNA4R.coreDev.compute_q != VK_NULL_HANDLE && vk->queue_wait_idle) {
+            rdna4_compute_qlock();
+            (void)vk->queue_wait_idle(RDNA4R.coreDev.compute_q);
+            rdna4_compute_qunlock();
+        }
         VkSubmitInfo si = {
             .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
             .commandBufferCount = 1u,

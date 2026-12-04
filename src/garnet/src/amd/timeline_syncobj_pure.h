@@ -163,6 +163,7 @@ struct GarnetTimelineObj {
     uint64_t signaled_value;
     uint64_t pending_gpu_value;
     uint64_t pending_gpu_seqno;
+    uint32_t pending_ring_kind; /* 0 = GFX (KGQ), 1 = Compute (KCQ) */
     uint64_t export_token;
 };
 
@@ -212,6 +213,7 @@ static inline void garnet_timeline_slab_init(struct GarnetTimelineSlab *s, uint6
         s->objs[i].signaled_value    = 0ull;
         s->objs[i].pending_gpu_value = 0ull;
         s->objs[i].pending_gpu_seqno = 0ull;
+        s->objs[i].pending_ring_kind = 0u;
         s->objs[i].export_token      = 0ull;
     }
     for (uint32_t i = 0u; i < GARNET_TIMELINE_MAX_GLOBAL * 2u; ++i) {
@@ -347,6 +349,7 @@ static inline void garnet_timeline_clear_obj(struct GarnetTimelineSlab *s, uint3
     o->signaled_value    = 0ull;
     o->pending_gpu_value = 0ull;
     o->pending_gpu_seqno = 0ull;
+    o->pending_ring_kind = 0u;
     o->export_token      = 0ull;
     if (s->active_objs > 0u) s->active_objs--;
 }

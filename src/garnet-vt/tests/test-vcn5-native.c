@@ -2409,14 +2409,15 @@ static void test_suite7_automatic_fallback_zero_leaks(void) {
     garnet_vcn5_set_transport(NULL);
     free(surfBuf);
 
-    /* Confirm encoder pixel formats (including RGBA & 10-bit RGB10 l10r), dynamic levels, 4K bitstream capacity, Unspecified color, & benign properties */
+    /* Confirm encoder pixel formats (8/10-bit profile filtering, l10r when 10-bit locked), dynamic levels, 4K bitstream capacity, Unspecified color, & benign properties */
     uint32_t fmts[7];
     assert(garnet_vt_encoder_pixel_formats(GARNET_VT_CODEC_FOURCC_HEVC, false, fmts, 7u) == 4u);
     assert(fmts[0] == GARNET_VT_PIXFMT_420V && fmts[1] == GARNET_VT_PIXFMT_420F &&
            fmts[2] == GARNET_VT_PIXFMT_X420 && fmts[3] == GARNET_VT_PIXFMT_XF20);
-    assert(garnet_vt_encoder_pixel_formats(GARNET_VT_CODEC_FOURCC_HEVC, true, fmts, 7u) == 7u);
-    assert(fmts[4] == GARNET_VT_PIXFMT_BGRA && fmts[5] == GARNET_VT_PIXFMT_RGBA &&
-           fmts[6] == GARNET_VT_PIXFMT_L10R);
+    assert(garnet_vt_encoder_pixel_formats(GARNET_VT_CODEC_FOURCC_HEVC, true, fmts, 7u) == 5u);
+    assert(fmts[4] == GARNET_VT_PIXFMT_BGRA);
+    assert(garnet_vt_encoder_pixel_formats_for_depth(GARNET_VT_CODEC_FOURCC_HEVC, true, 10u, fmts, 7u) == 3u);
+    assert(fmts[2] == GARNET_VT_PIXFMT_L10R);
     assert(garnet_vt_h264_level_idc_for_extent(1920u, 1080u) == 41u);
     assert(garnet_vt_h264_level_idc_for_extent(3840u, 2160u) == 51u);
     assert(garnet_vt_h264_level_idc_for_extent(7680u, 4320u) == 60u);

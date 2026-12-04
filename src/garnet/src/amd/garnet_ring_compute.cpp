@@ -106,10 +106,20 @@ IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, co
         }
         const uint64_t retired = kcq_seq_read();
         const uint64_t nowNs = n1c_now_ns();
-        nextRaw = __atomic_load_n(&gKcqEmitted, __ATOMIC_RELAXED) + 1ull;
+        const uint64_t prevEmitted = __atomic_load_n(&gKcqEmitted, __ATOMIC_RELAXED);
+        nextRaw = prevEmitted + 1ull;
         taggedSeq = seq_with_ring(nextRaw, true);
 
         uint32_t k = 0u;
+        // MEC MQD enables UNORD_DISPATCH=1: wait for the previous KCQ submit's EOP fence
+        // (Linux gfx_v12_0_ring_emit_pipeline_sync) before ACQUIRE_MEM invalidates GL1/GLV/GL2
+        // and before launching new IBs so consecutive MEC submits never overlap.
+        if (prevEmitted > retired) {
+            if (k + GARNET_PM4_WAIT_REG_MEM64_DW > 448u) return kIOReturnBadArgument;
+            const uint32_t pn = garnet_pm4_wait_reg_mem64(pkt + k, seqAddr, prevEmitted);
+            if (pn == 0u) return kIOReturnBadArgument;
+            k += pn;
+        }
         for (uint32_t i = 0u; i < nWaits; ++i) {
             if (k + GARNET_PM4_WAIT_REG_MEM64_DW > 448u) return kIOReturnBadArgument;
             const uint32_t wn = garnet_pm4_wait_reg_mem64(pkt + k, waits[i].wb_gpu_addr, waits[i].value);
@@ -378,11 +388,12 @@ IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) 
         }
     }
 
-    // Release gKcqRingLock BEFORE hang_announce / n1c_irq_notify to avoid AB-BA lock inversion.
+    // Release gKcqRingLock BEFORE hang_announce / timeline completion / n1c_irq_notify to avoid AB-BA lock inversion.
     if (failTag) {
         hang_announce(failTag);
         return kIOReturnAborted;
     }
+    gTimelineMgr.completeOnRingReset(/*ringKind=*/1u, emitted);
     n1c_irq_notify();
     AMDGPU_LOG("native", "kcq_recover OK why=%s guiltySlot=%u id=%u", why ? why : "?", guiltySlot, guiltyId);
     return kIOReturnSuccess;

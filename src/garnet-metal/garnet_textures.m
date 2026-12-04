@@ -2047,11 +2047,16 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
             }
         }
     }
+    const BOOL lockManaged = (rootTex && rootTex->_parentBuf && rootTex->_parentBuf->_hasManaged &&
+                              rootTex->_parentBuf->_managed.managed_dual &&
+                              [rootTex->_parentBuf rdna4ManagedHasDirty]);
+    if (lockManaged) {
+        atomic_fetch_add_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+        pthread_mutex_lock(&RDNA4R.managedMgr.submit_mu);
+    }
     (void)rdna4_oneshot(NULL, ^(VkCommandBuffer cmd) {
         /* Flush pending Managed parent buffer shadow writes before partial overwrites or linear writes. */
-        if (rootTex && rootTex->_parentBuf && rootTex->_parentBuf->_hasManaged &&
-            rootTex->_parentBuf->_managed.managed_dual && [rootTex->_parentBuf rdna4ManagedHasDirty] &&
-            RDNA4R.coreDev.vk.cmd_copy_buffer) {
+        if (lockManaged && RDNA4R.coreDev.vk.cmd_copy_buffer) {
             garnet_managed_range_t ranges[GARNET_MANAGED_MAX_RANGES];
             uint32_t nr = 0u;
             while ((nr = gm_managed_drain_buf_dirty(&RDNA4R.managedMgr, &rootTex->_parentBuf->_managed,
@@ -2151,6 +2156,10 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
             rdna4_tex_to(cmd, self, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         }
     }, NULL);
+    if (lockManaged) {
+        pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
+        atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+    }
 }
 
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level
@@ -2235,10 +2244,15 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
                                                    options:MTLResourceStorageModeShared
                                                      bytes:NULL noCopy:NO readOnly:NO heap:nil];
     if (!stg || stg->_buf == VK_NULL_HANDLE || !stg->_ptr) return;
+    const BOOL lockManaged = (rootTex && rootTex->_parentBuf && rootTex->_parentBuf->_hasManaged &&
+                              rootTex->_parentBuf->_managed.managed_dual &&
+                              [rootTex->_parentBuf rdna4ManagedHasDirty]);
+    if (lockManaged) {
+        atomic_fetch_add_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+        pthread_mutex_lock(&RDNA4R.managedMgr.submit_mu);
+    }
     BOOL ok = rdna4_oneshot(NULL, ^(VkCommandBuffer cmd) {
-        if (rootTex && rootTex->_parentBuf && rootTex->_parentBuf->_hasManaged &&
-            rootTex->_parentBuf->_managed.managed_dual && [rootTex->_parentBuf rdna4ManagedHasDirty] &&
-            RDNA4R.coreDev.vk.cmd_copy_buffer) {
+        if (lockManaged && RDNA4R.coreDev.vk.cmd_copy_buffer) {
             garnet_managed_range_t ranges[GARNET_MANAGED_MAX_RANGES];
             uint32_t nr = 0u;
             while ((nr = gm_managed_drain_buf_dirty(&RDNA4R.managedMgr, &rootTex->_parentBuf->_managed,
@@ -2310,6 +2324,10 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
             rdna4_tex_to(cmd, self, prev);
         }
     }, NULL);
+    if (lockManaged) {
+        pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
+        atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+    }
     if (!ok) return;
     /* Write only tightRow bytes per row so callers with larger bytesPerRow (e.g. 1x1 readback) never suffer overrun. */
     if (dstRowStride == tightRow && (depth == 1u || dstImgStride == tightImg)) {
@@ -2668,9 +2686,13 @@ static void gm_texel_view_retire_cb(void *arg) {
 - (NSUInteger)resourceIndex { return 0u; }
 - (void *)virtualAddress { return ([self rdna4IsIOS] || [self rdna4BufLinear]) ? [self rdna4IBase] : NULL; }
 - (void)rdna4ResourceMakeAliasable {
-    if (_hpHeap) {
+    __atomic_store_n(&_hpAl, YES, __ATOMIC_RELEASE);
+    if (_hpHeap && __atomic_load_n(&_hpEncodeRefs, __ATOMIC_SEQ_CST) == 0u) {
         uint64_t aid = __atomic_exchange_n(&_heapAllocId, 0ull, __ATOMIC_ACQ_REL);
-        if (aid) [(RDNA4Heap *)_hpHeap rdna4Free:aid];
+        if (aid) {
+            uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
+            rdna4_heap_defer_span_free((RDNA4Heap *)_hpHeap, aid, ser);
+        }
     }
 }
 RDNA4_RESOURCE_SPI_CUSTOM_UID(rdna4_v4_texture_resource_id(self))

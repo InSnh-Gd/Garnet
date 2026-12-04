@@ -1204,10 +1204,58 @@ static void test_vcn5_multi_concurrent_queue_and_quarantine() {
           "owner quarantine clears cleanly on session release");
 }
 
+void test_timeline_ring_reset_completion() {
+    TimelineTestHarness h;
+    h.setup();
+
+    constexpr uint64_t kSessWs = 0x5001ull;
+    rdna4n_timeline_create_out gfxTl{}, kcqTl{};
+    check(h.mgr.create(kSessWs, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &gfxTl) == kIOReturnSuccess &&
+          h.mgr.create(kSessWs, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &kcqTl) == kIOReturnSuccess,
+          "create GFX and KCQ timelines for ring-reset completion test");
+
+    auto gfxPayload = h.buildSubmitPayload(1u, {}, { rdna4n_timeline_dep{ gfxTl.handle, 0u, 7ull } });
+    auto kcqPayload = h.buildSubmitPayload(1u, {}, { rdna4n_timeline_dep{ kcqTl.handle, 0u, 9ull } });
+    // Mark the second payload's IB as RDNA4N_HW_IP_COMPUTE so it targets ringKind=1 (KCQ).
+    auto *kcqHdr = reinterpret_cast<rdna4n_cs_timeline_in *>(kcqPayload.data());
+    auto *kcqIb  = reinterpret_cast<rdna4n_cs_ib *>(
+        kcqPayload.data() + sizeof(rdna4n_cs_timeline_in) +
+        (kcqHdr->num_waits + kcqHdr->num_signals) * sizeof(rdna4n_timeline_dep));
+    kcqIb->ip_type = RDNA4N_HW_IP_COMPUTE;
+
+    rdna4n_cs_timeline_out outGfx{}, outKcq{};
+    check(h.mgr.submitTimeline(kSessWs, gfxPayload.data(), static_cast<uint32_t>(gfxPayload.size()), &outGfx) == kIOReturnSuccess &&
+          h.mgr.submitTimeline(kSessWs, kcqPayload.data(), static_cast<uint32_t>(kcqPayload.size()), &outKcq) == kIOReturnSuccess,
+          "submit in-flight GFX and KCQ timeline signals");
+
+    uint64_t ref[8]{ 0xCC01ull, 0x1000ull, 0x3001ull, 0, 0, 0, 0, 0 };
+    bool already = false;
+    check(h.mgr.registerAsyncWait(kSessWs, gfxTl.handle, 7ull, 0ull, 0xCC01ull, 0x1000ull, 0x3001ull, ref, &already) == kIOReturnSuccess &&
+          !already,
+          "arm async waiter on in-flight GFX timeline signal");
+
+    // Simulate g2_recover wiping GFX ring up to outGfx.seqno: GFX timeline completes and wakes waiter,
+    // while unrelated KCQ timeline remains pending until kcq_recover runs.
+    h.mgr.completeOnRingReset(/*ringKind=*/0u, outGfx.seqno);
+    uint64_t gv = 0ull, gf = 0ull, kv = 0ull, kf = 0ull;
+    check(h.mgr.query(kSessWs, gfxTl.handle, &gv, &gf) == kIOReturnSuccess && gv == 7ull &&
+          h.deliveries.size() == 1u && h.deliveries[0].value == 7ull,
+          "GFX ring reset advances wiped GFX timeline WB slot and wakes waiter");
+    check(h.mgr.query(kSessWs, kcqTl.handle, &kv, &kf) == kIOReturnSuccess && kv == 0ull,
+          "GFX ring reset does not prematurely complete KCQ timeline");
+
+    h.mgr.completeOnRingReset(/*ringKind=*/1u, outKcq.seqno);
+    check(h.mgr.query(kSessWs, kcqTl.handle, &kv, &kf) == kIOReturnSuccess && kv == 9ull,
+          "KCQ ring reset advances wiped KCQ timeline WB slot");
+
+    h.teardown();
+}
+
 int main() {
     test_ro_seqno_page_and_bar2_refusal();
     test_timeline_monotonic_export_hol_dos_and_pm4();
     test_mach_coalescing_and_concurrent_client_close_drain();
+    test_timeline_ring_reset_completion();
     test_iosurface_shadow_timeline_fence_e2e();
     test_vram_pressure_watermarks_all_skus();
     test_timeline_retiring_wb_slot_and_async_non_reentrancy();

@@ -136,6 +136,8 @@ kern_return_t TimelineSyncobjManager::init(DeviceContext &dev, GMCContext &gmc,
     totalSwPromoted_      = 0ull;
     totalSwExpired_       = 0ull;
     totalSwCancelled_     = 0ull;
+    lastResetSeqno_[0]    = 0ull;
+    lastResetSeqno_[1]    = 0ull;
     __atomic_store_n(&inited_, true, __ATOMIC_RELEASE);
     IOLockUnlock(lock_);
 
@@ -272,6 +274,30 @@ void TimelineSyncobjManager::writeWbSlotLocked(uint32_t objIdx, uint64_t value) 
     if (!wbCpu_ || objIdx >= GARNET_TIMELINE_MAX_GLOBAL) return;
     __atomic_store_n(&wbCpu_[objIdx], value, __ATOMIC_RELEASE);
     sysmem_wmb();
+}
+
+bool TimelineSyncobjManager::recordDispatchedSignalLocked(uint32_t objIdx, uint32_t objId,
+                                                          uint64_t sigVal, uint64_t seqno,
+                                                          uint32_t ringKind, uint32_t nextDepth) {
+    if (objIdx >= GARNET_TIMELINE_MAX_GLOBAL) return false;
+    auto &o = slab_.objs[objIdx];
+    if (!o.occupied || o.obj_id != objId) return false;
+    if (sigVal > o.pending_gpu_value) {
+        o.pending_gpu_value = sigVal;
+        o.pending_gpu_seqno = seqno;
+        o.pending_ring_kind = (ringKind < 2u) ? ringKind : 0u;
+        if (nextDepth > o.dag_depth) o.dag_depth = nextDepth;
+    }
+    /* If a ring reset already wiped up to seqno while dispatchFn_ was running outside lock_,
+     * complete the wiped GPU signal immediately so waiters never stall. */
+    if (ringKind < 2u && seqno != 0ull && seqno <= lastResetSeqno_[ringKind] &&
+        !o.poisoned && sigVal > o.signaled_value) {
+        o.signaled_value = sigVal;
+        if (o.signaled_value >= o.pending_gpu_value) o.dag_depth = 0u;
+        writeWbSlotLocked(objIdx, o.signaled_value);
+        return true;
+    }
+    return false;
 }
 
 void TimelineSyncobjManager::syncAllHwSlotsLocked() {
@@ -763,22 +789,20 @@ kern_return_t TimelineSyncobjManager::submitTimeline(uint64_t sessionToken,
     hwJob->num_gpu_sigs = nGpuSigs;
     IOLockUnlock(lock_);
 
+    const uint32_t ringKind =
+        (hwJob->num_ibs > 0u && hwJob->ibs[0].ip_type == RDNA4N_HW_IP_COMPUTE) ? 1u : 0u;
     uint64_t seqno = 0ull;
     const kern_return_t dkr = dispatchFn_(dispatchCtx_, *hwJob, &seqno);
     tl_free(hwJob, sizeof(TimelineHardwareSubmit));
 
+    bool wokeReset = false;
     IOLockLock(lock_);
     if (dkr == kIOReturnSuccess) {
         totalGpuWaitsEmitted_ += nGpuWaits;
         for (uint32_t i = 0u; i < view.num_signals; ++i) {
-            auto &o = slab_.objs[sigObjIdx[i]];
-            if (o.occupied && o.obj_id == sigObjId[i]) {
-                if (sigs[i].value > o.pending_gpu_value) {
-                    o.pending_gpu_value = sigs[i].value;
-                    o.pending_gpu_seqno = seqno;
-                    const uint32_t nextDepth = maxWaitDagDepth + 1u;
-                    if (nextDepth > o.dag_depth) o.dag_depth = nextDepth;
-                }
+            if (recordDispatchedSignalLocked(sigObjIdx[i], sigObjId[i], sigs[i].value,
+                                             seqno, ringKind, maxWaitDagDepth + 1u)) {
+                wokeReset = true;
             }
         }
     }
@@ -789,7 +813,17 @@ kern_return_t TimelineSyncobjManager::submitTimeline(uint64_t sessionToken,
         }
     }
     syncAllHwSlotsLocked();
+    if (wokeReset) {
+        __atomic_fetch_add(&waitWakeToken_, 1u, __ATOMIC_RELEASE);
+#ifdef KERNEL
+        IOLockWakeup(lock_, const_cast<uint32_t *>(&waitWakeToken_), /*oneThread=*/false);
+#endif
+    }
     IOLockUnlock(lock_);
+    if (wokeReset) {
+        deliverReadyWaiters();
+        pumpDeferredJobs();
+    }
 
     if (dkr != kIOReturnSuccess) return dkr;
 
@@ -1034,26 +1068,22 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
         if (swQueuedCount_ > 0u) swQueuedCount_--;
         IOLockUnlock(lock_);
 
+        const uint32_t ringKind =
+            (hwJob->num_ibs > 0u && hwJob->ibs[0].ip_type == RDNA4N_HW_IP_COMPUTE) ? 1u : 0u;
         uint64_t seqno = 0ull;
         const kern_return_t dkr = dispatchFn_(dispatchCtx_, *hwJob, &seqno);
         tl_free(hwJob, sizeof(TimelineHardwareSubmit));
 
+        bool wokeReset = false;
         IOLockLock(lock_);
         if (dkr == kIOReturnSuccess) {
             totalSwPromoted_++;
             totalGpuWaitsEmitted_ += promotedGpuWaits;
             for (uint32_t s = 0u; s < promotedSigCount; ++s) {
-                const uint32_t oi = promotedSigs[s].obj_idx;
-                if (oi < GARNET_TIMELINE_MAX_GLOBAL &&
-                    slab_.objs[oi].occupied &&
-                    slab_.objs[oi].obj_id == promotedSigs[s].obj_id) {
-                    auto &o = slab_.objs[oi];
-                    if (promotedSigs[s].value > o.pending_gpu_value) {
-                        o.pending_gpu_value = promotedSigs[s].value;
-                        o.pending_gpu_seqno = seqno;
-                        const uint32_t nextDepth = promotedMaxDepth + 1u;
-                        if (nextDepth > o.dag_depth) o.dag_depth = nextDepth;
-                    }
+                if (recordDispatchedSignalLocked(promotedSigs[s].obj_idx, promotedSigs[s].obj_id,
+                                                 promotedSigs[s].value, seqno, ringKind,
+                                                 promotedMaxDepth + 1u)) {
+                    wokeReset = true;
                 }
             }
         } else {
@@ -1073,7 +1103,16 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
             }
         }
         syncAllHwSlotsLocked();
+        if (wokeReset) {
+            __atomic_fetch_add(&waitWakeToken_, 1u, __ATOMIC_RELEASE);
+#ifdef KERNEL
+            IOLockWakeup(lock_, const_cast<uint32_t *>(&waitWakeToken_), /*oneThread=*/false);
+#endif
+        }
         IOLockUnlock(lock_);
+        if (wokeReset) {
+            deliverReadyWaiters();
+        }
     }
 }
 
@@ -1209,6 +1248,41 @@ void TimelineSyncobjManager::drainSession(uint64_t sessionToken) {
         }
     }
     IOLockUnlock(lock_);
+}
+
+void TimelineSyncobjManager::completeOnRingReset(uint32_t ringKind, uint64_t resetSeqno) {
+    if (!inited_ || !lock_ || ringKind >= 2u) return;
+    bool anyAdvanced = false;
+    IOLockLock(lock_);
+    syncAllHwSlotsLocked();
+    if (resetSeqno > lastResetSeqno_[ringKind]) {
+        lastResetSeqno_[ringKind] = resetSeqno;
+    }
+    for (uint32_t i = 0u; i < GARNET_TIMELINE_MAX_GLOBAL; ++i) {
+        auto &o = slab_.objs[i];
+        if (!o.occupied || o.poisoned) continue;
+        if (o.pending_ring_kind != ringKind) continue;
+        if (o.pending_gpu_value <= o.signaled_value) continue;
+        if (o.pending_gpu_seqno != 0ull && o.pending_gpu_seqno > resetSeqno) continue;
+        o.signaled_value = o.pending_gpu_value;
+        o.dag_depth = 0u;
+        writeWbSlotLocked(i, o.signaled_value);
+        anyAdvanced = true;
+        if (o.retiring && garnet_timeline_reap_retiring(&slab_, i, o.signaled_value, quarantined_)) {
+            writeWbSlotLocked(i, 0ull);
+        }
+    }
+    if (anyAdvanced) {
+        __atomic_fetch_add(&waitWakeToken_, 1u, __ATOMIC_RELEASE);
+#ifdef KERNEL
+        IOLockWakeup(lock_, const_cast<uint32_t *>(&waitWakeToken_), /*oneThread=*/false);
+#endif
+    }
+    IOLockUnlock(lock_);
+    if (anyAdvanced) {
+        deliverReadyWaiters();
+        pumpDeferredJobs();
+    }
 }
 
 void TimelineSyncobjManager::quarantineOnHang() {

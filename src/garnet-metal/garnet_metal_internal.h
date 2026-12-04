@@ -281,6 +281,7 @@ GARNET_VK_PROC_LIST(GARNET_DECL_VK_PROC)
     uint64_t _hpBlk; \
     BOOL _hpDedicated; \
     BOOL _hpAl; \
+    uint32_t _hpEncodeRefs; \
     BOOL _aliasable; \
     NSUInteger _purgeState; \
     uint64_t _resUid; \
@@ -1127,6 +1128,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
 - (NSUInteger)rdna4Samples;
 - (NSUInteger)rdna4Layers;
 - (BOOL)isCompressed;
+- (BOOL)isSparse;
 - (NSUInteger)bytesPerPixel;
 - (VkImageAspectFlags)rdna4CopyAspect;
 - (void *)rdna4IBase;

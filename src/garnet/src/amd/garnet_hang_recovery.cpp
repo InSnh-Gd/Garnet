@@ -329,11 +329,12 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
         }
     }
 
-    // Release gRingLock BEFORE hang_announce / n1c_irq_notify to avoid AB-BA lock inversion.
+    // Release gRingLock BEFORE hang_announce / timeline completion / n1c_irq_notify to avoid AB-BA lock inversion.
     if (failTag) {
         hang_announce(failTag);
         return kIOReturnAborted;
     }
+    gTimelineMgr.completeOnRingReset(/*ringKind=*/0u, emitted);
     n1c_irq_notify();
     AMDGPU_LOG("hang", "g2_recover OK why=%s guiltySlot=%u id=%u vmid=%u",
                why ? why : "?", guiltySlot, guiltyId, resetVmid);

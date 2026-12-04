@@ -321,6 +321,7 @@ static BOOL gm_cb_uc_inflight_enabled(void) {
     _pendingEventWaits = [NSMutableArray array];
     _pendingSyncDemote = [NSMutableArray array];
     pthread_mutex_init(&_retireMu, NULL);
+    pthread_cond_init(&_retireCond, NULL);
     _deferredFbs = [NSMutableArray array];
     _deferredRps = [NSMutableArray array];
     _deferredQueryPools = [NSMutableArray array];
@@ -354,6 +355,7 @@ static BOOL gm_cb_uc_inflight_enabled(void) {
     [self rdna4PoolDone];
     gm_cb_seg_queue_destroy(&_segQueue);
     gm_cb_state_destroy(&_core);
+    pthread_cond_destroy(&_retireCond);
     pthread_mutex_destroy(&_retireMu);
 }
 
@@ -561,8 +563,29 @@ static BOOL gm_cb_uc_inflight_enabled(void) {
     gm_cb_fail(&_core, (int)_encErr.code);
 }
 
+static inline void gm_cb_track_heap_res(RDNA4CommandBuffer *cb, id obj) {
+    if (!cb || !obj) return;
+    if ([obj isKindOfClass:RDNA4Buffer.class]) {
+        RDNA4Buffer *b = (RDNA4Buffer *)obj;
+        if (b->_hpHeap) {
+            __atomic_fetch_add(&b->_hpEncodeRefs, 1u, __ATOMIC_SEQ_CST);
+            if (!cb->_heapRetained) cb->_heapRetained = [NSMutableArray array];
+            [cb->_heapRetained addObject:b];
+        }
+    } else if ([obj isKindOfClass:RDNA4Texture.class]) {
+        RDNA4Texture *t = (RDNA4Texture *)obj;
+        if (t->_hpHeap) {
+            __atomic_fetch_add(&t->_hpEncodeRefs, 1u, __ATOMIC_SEQ_CST);
+            if (!cb->_heapRetained) cb->_heapRetained = [NSMutableArray array];
+            [cb->_heapRetained addObject:t];
+        }
+    }
+}
+
 - (void)rdna4Retain:(id)obj {
-    if (obj) [_retained addObject:obj];
+    if (!obj) return;
+    gm_cb_track_heap_res(self, obj);
+    [_retained addObject:obj];
 }
 
 - (void)rdna4TouchLinearTexture:(RDNA4Texture *)tex {
@@ -902,8 +925,21 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
             .pSemaphores = &sem,
             .pValues = &sigVal,
         };
-        VkResult wr = RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &wi, UINT64_MAX);
-        if (wr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(self, wr);
+        /* Bound timeline waits so WindowServer never stalls until userspace watchdog kill. */
+        const uint64_t waitNs = rdna4_is_ws() ? UINT64_C(5000000000) : UINT64_C(30000000000);
+        VkResult wr = RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &wi, waitNs);
+        if (wr == VK_ERROR_DEVICE_LOST) {
+            rdna4_quarantine(self, wr);
+        } else if (wr == VK_TIMEOUT) {
+            RDNA4LOG("rdna4WaitTimelineVal timeout sig=%llu compute=%d ws=%d",
+                     (unsigned long long)sigVal, isCompute ? 1 : 0, rdna4_is_ws() ? 1 : 0);
+            if (RDNA4R.seqnoPage.attached) {
+                bool hung = false, poisoned = false;
+                if (gm_seqno_page_is_faulted(&RDNA4R.seqnoPage, &hung, &poisoned) && hung) {
+                    rdna4_quarantine(self, VK_ERROR_DEVICE_LOST);
+                }
+            }
+        }
     } else if (RDNA4R.coreDev.vk.queue_wait_idle) {
         if (isCompute && RDNA4R.coreDev.compute_q != VK_NULL_HANDLE) {
             rdna4_compute_qlock();
@@ -1744,11 +1780,19 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
         }
     }
     pthread_mutex_lock(&_retireMu);
+    while (_retiring && !_completed) {
+        if (pthread_equal(pthread_self(), _retireThread)) {
+            pthread_mutex_unlock(&_retireMu);
+            return;
+        }
+        pthread_cond_wait(&_retireCond, &_retireMu);
+    }
     if (_completed) {
         pthread_mutex_unlock(&_retireMu);
         return;
     }
-    _completed = YES;
+    _retiring = YES;
+    _retireThread = pthread_self();
     gm_cb_signal_available(self);
 
     /* Drain ONLY FIFO entries up to and including &_core under sched_mu. */
@@ -1854,6 +1898,11 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     for (MTLCommandBufferHandler h in schedH) h((id<MTLCommandBuffer>)self);
     for (MTLCommandBufferHandler h in compH) h((id<MTLCommandBuffer>)self);
     rdna4_vram_pressure_tick(pser, rdna4_now(), NO);
+    pthread_mutex_lock(&_retireMu);
+    _completed = YES;
+    _retiring = NO;
+    pthread_cond_broadcast(&_retireCond);
+    pthread_mutex_unlock(&_retireMu);
     if (_retireDoneSem) dispatch_semaphore_signal(_retireDoneSem);
 }
 
@@ -1949,6 +1998,26 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     [_argumentIntents removeAllObjects];
     [_argumentSummaryAttempts removeAllObjects];
     _privateArenaBuf = nil;
+    if (_heapRetained.count > 0u) {
+        for (id obj in _heapRetained) {
+            if ([obj isKindOfClass:RDNA4Buffer.class]) {
+                RDNA4Buffer *b = (RDNA4Buffer *)obj;
+                if (b->_hpHeap && __atomic_fetch_sub(&b->_hpEncodeRefs, 1u, __ATOMIC_SEQ_CST) == 1u &&
+                    __atomic_load_n(&b->_hpAl, __ATOMIC_ACQUIRE)) {
+                    uint64_t aid = __atomic_exchange_n(&b->_heapAllocId, 0ull, __ATOMIC_ACQ_REL);
+                    if (aid) [(RDNA4Heap *)b->_hpHeap rdna4Free:aid];
+                }
+            } else if ([obj isKindOfClass:RDNA4Texture.class]) {
+                RDNA4Texture *t = (RDNA4Texture *)obj;
+                if (t->_hpHeap && __atomic_fetch_sub(&t->_hpEncodeRefs, 1u, __ATOMIC_SEQ_CST) == 1u &&
+                    __atomic_load_n(&t->_hpAl, __ATOMIC_ACQUIRE)) {
+                    uint64_t aid = __atomic_exchange_n(&t->_heapAllocId, 0ull, __ATOMIC_ACQ_REL);
+                    if (aid) [(RDNA4Heap *)t->_hpHeap rdna4Free:aid];
+                }
+            }
+        }
+        [_heapRetained removeAllObjects];
+    }
     [_retained removeAllObjects];
 }
 
@@ -2097,13 +2166,22 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     gm_cb_state_init(&_core, rdna4_resource_uid(NULL), cmd);
     gm_bytes_ring_init(&_bytesRing, RDNA4R.bytesPool.initialized ? &RDNA4R.bytesPool : NULL);
     pthread_mutex_init(&_retireMu, NULL);
+    pthread_cond_init(&_retireCond, NULL);
     return self;
 }
 
 - (VkCommandBuffer)rdna4TrackedVK { return _vk; }
 - (NSError *)rdna4Error { return _encErr; }
-- (void)rdna4RetainEncoded:(id)obj { if (obj) [_retained addObject:obj]; }
-- (void)rdna4RetainArgument:(id)obj { if (obj) [_retained addObject:obj]; }
+- (void)rdna4RetainEncoded:(id)obj {
+    if (!obj) return;
+    gm_cb_track_heap_res(self, obj);
+    [_retained addObject:obj];
+}
+- (void)rdna4RetainArgument:(id)obj {
+    if (!obj) return;
+    gm_cb_track_heap_res(self, obj);
+    [_retained addObject:obj];
+}
 - (void)rdna4UseHeap:(id)heap { if (heap) { [_retained addObject:heap]; [self rdna4MarkGlobalManagedDrain]; } }
 - (void)rdna4UpdateFence:(id<MTLFence>)fence {
     if ([fence isKindOfClass:RDNA4Fence.class]) {

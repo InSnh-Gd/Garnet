@@ -1440,6 +1440,21 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
 
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
 
+    /* Specialize OpImageSparse* residency arms for bound sparse textures. */
+    uint64_t sparseLo = 0ull, sparseHi = 0ull;
+    const rdna4x_v4_stage_plan_t *spKernel = rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_KERNEL);
+    if (spKernel && spKernel->nspec > 0u && (_st.texMaskLo || _st.texMaskHi)) {
+        for (uint32_t si = 0u; si < spKernel->nspec; ++si) {
+            if (spKernel->spec[si].kind == RDNA4X_V4_SPEC_SPARSE_TEXTURE) {
+                const uint32_t idx = spKernel->spec[si].index;
+                if (idx < 128u && _st.tex[idx] && [_st.tex[idx] isSparse]) {
+                    if (idx < 64u) sparseLo |= (1ull << idx);
+                    else sparseHi |= (1ull << (idx - 64u));
+                }
+            }
+        }
+    }
+
     /* 2. Indirect dispatch or fixed-local-size kernel (e.g., cooperative-matrix WMMA matmul2d). */
     if (indirect || [realPso mode] == 0) {
         const uint32_t z3[3] = { 0u, 0u, 0u };
@@ -1454,7 +1469,8 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         if (![self rdna4BindComputeV4Layout:layout dsl:dsl usePush:usePush plan:plan inputs:&cin]) {
             return;
         }
-        VkPipeline pipe = [realPso rdna4V4PipelineForLocal:effLocal multiRegion:NO tgLengths:_tgMemLen tgCount:32u];
+        VkPipeline pipe = [realPso rdna4V4PipelineForLocal:effLocal multiRegion:NO tgLengths:_tgMemLen tgCount:32u
+                                                  sparseLo:sparseLo sparseHi:sparseHi];
         if (pipe == VK_NULL_HANDLE) {
             [_cb rdna4Fail:rdna4_err(63, @"failed to compile ABI v4 compute pipeline variant")];
             return;
@@ -1521,7 +1537,8 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
             return;
         }
         VkPipeline pipe = [realPso rdna4V4PipelineForLocal:regs[r].local multiRegion:multiRegion
-                                                 tgLengths:_tgMemLen tgCount:32u];
+                                                 tgLengths:_tgMemLen tgCount:32u
+                                                  sparseLo:sparseLo sparseHi:sparseHi];
         if (pipe == VK_NULL_HANDLE) {
             [_cb rdna4Fail:rdna4_err(63, @"failed to compile ABI v4 compute pipeline variant")];
             return;

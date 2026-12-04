@@ -720,7 +720,10 @@ static void gm_ios_cf_release_cb(void *arg) {
 - (BOOL)rdna4ResourceAliasable { return _aliasable; }
 - (void)rdna4ResourceMakeAliasable {
     _aliasable = YES;
-    if (_hpHeap) {
+    __atomic_store_n(&_hpAl, YES, __ATOMIC_RELEASE);
+    /* Never free the heap span while any uncommitted/in-flight CB still retains this buffer;
+     * otherwise a concurrent KCQ/KGQ queue can reuse the span and overwrite live tensor data. */
+    if (_hpHeap && __atomic_load_n(&_hpEncodeRefs, __ATOMIC_SEQ_CST) == 0u) {
         uint64_t aid = __atomic_exchange_n(&_heapAllocId, 0ull, __ATOMIC_ACQ_REL);
         if (aid) {
             uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);

@@ -258,13 +258,13 @@ static inline uint32_t garnet_vt_encoder_pixel_formats_for_depth(uint32_t codecF
     }
     if (encodeRgb) {
         if (allow8) {
-            const uint32_t rgb8[2] = { GARNET_VT_PIXFMT_BGRA, GARNET_VT_PIXFMT_RGBA };
-            for (uint32_t i = 0u; i < 2u; ++i) {
-                if (outFourCCs && count < maxCount) outFourCCs[count] = rgb8[i];
-                ++count;
-            }
+            /* Do not advertise synthetic 'RGBA' or mixed 8/10-bit 'l10r' in VT pixel-buffer
+             * attributes; otherwise VideoToolbox falls back to 8-bit '420v' for AV1 P010 when
+             * ProfileLevel is unset. Advertise 'l10r' only when the profile explicitly locks 10-bit. */
+            if (outFourCCs && count < maxCount) outFourCCs[count] = GARNET_VT_PIXFMT_BGRA;
+            ++count;
         }
-        if (allow10) {
+        if (tenBitCodec && requiredDepth == 10u) {
             if (outFourCCs && count < maxCount) outFourCCs[count] = GARNET_VT_PIXFMT_L10R;
             ++count;
         }
