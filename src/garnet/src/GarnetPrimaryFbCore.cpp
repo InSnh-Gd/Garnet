@@ -812,7 +812,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
         }
         fCurrentMode  = displayMode;
         fCurrentDepth = appliedDepth;
-        if (depthChanged || geomChanged) {
+        if (depthChanged || geomChanged || !depthOnly) {
             clearConsoleVram(px.bytesPerPlane);
         }
         syncHdr10SignalingLocked(&hdrChanged, &hdrActive);

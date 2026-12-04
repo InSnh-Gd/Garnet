@@ -96,19 +96,19 @@ constexpr uint8_t link_bpc_cap(bool present, uint32_t value) {
 	return 10u;
 }
 
-// Boot-arg `garnet-fb30` (default ON unless explicitly set to 0; SDR sinks stay 8 bpc via fb30_allowed).
+// Boot-arg `garnet-fb30` (default OFF until paired with 30-bit Metal scanout classify).
 constexpr bool fb30_enabled(bool present, uint32_t value) {
-	return !present || value != 0u;
+	return present && value != 0u;
 }
 
-// Boot-arg `garnet-hdradv` (default ON unless explicitly set to 0; gated on CTA-861 HDR10 sink caps).
+// Boot-arg `garnet-hdradv` (default OFF: opt-in IOFBTimingRange + 'hdrm' acceptance).
 constexpr bool hdradv_enabled(bool present, uint32_t value) {
-	return !present || value != 0u;
+	return present && value != 0u;
 }
 
-// Boot-arg `garnet-hdr10` (default ON unless explicitly set to 0; gated on CTA-861 HDR10 static metadata).
+// Boot-arg `garnet-hdr10` (default OFF: opt-in DCN VSC rev5 + HDR Static Metadata SDP signaling).
 constexpr bool hdr10_enabled(bool present, uint32_t value) {
-	return !present || value != 0u;
+	return present && value != 0u;
 }
 
 // Expose depth index 1 (ARGB2101010) only when gated on and both sink and live/upgradable link carry >=10 bpc.

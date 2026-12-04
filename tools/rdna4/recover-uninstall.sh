@@ -27,6 +27,8 @@ PLISTBUDDY_BIN=${GARNET_PLISTBUDDY_BIN:-/usr/libexec/PlistBuddy}
 WATCHDOG_WAIT_SEC=${GARNET_WATCHDOG_WAIT_SEC:-60}
 WATCHDOG_POLL_SEC=${GARNET_WATCHDOG_POLL_SEC:-2}
 WATCHDOG_DWELL_SEC=${GARNET_WATCHDOG_DWELL_SEC:-15}
+WATCHDOG_DWELL_GRACE_POLLS=${GARNET_WATCHDOG_DWELL_GRACE_POLLS:-5}
+WATCHDOG_WS_U_RETRIES=${GARNET_WATCHDOG_WS_U_RETRIES:-3}
 WATCHDOG_AUTO_REBOOT=${GARNET_WATCHDOG_AUTO_REBOOT:-1}
 
 LOG_FILE=""
@@ -81,7 +83,7 @@ driver_attached() {
 }
 
 windowserver_responsive() {
-    local ws_pids ws_pid ws_state found=0
+    local ws_pids ws_pid ws_state found=0 try
     ws_pids=$("$PGREP_BIN" -x WindowServer 2>/dev/null || true)
     [ -n "$ws_pids" ] || return 1
     for ws_pid in $ws_pids; do
@@ -89,12 +91,27 @@ windowserver_responsive() {
             ''|*[!0-9]*) return 1 ;;
         esac
         found=1
-        ws_state=$("$PS_BIN" -o state= -p "$ws_pid" 2>/dev/null || true)
-        ws_state=$(printf '%s' "$ws_state" | tr -d '[:space:]')
-        # Reject uninterruptible sleep (U), zombie (Z), stopped (T), or gone process.
-        case "$ws_state" in
-            ''|U*|Z*|T*) return 1 ;;
-        esac
+        try=0
+        while :; do
+            ws_state=$("$PS_BIN" -o state= -p "$ws_pid" 2>/dev/null || true)
+            ws_state=$(printf '%s' "$ws_state" | tr -d '[:space:]')
+            # Reject gone, zombie (Z), or stopped (T) immediately; require sustained
+            # uninterruptible sleep (U) across consecutive samples so brief kernel
+            # modeset/IOKit calls do not trigger false watchdog reboots.
+            case "$ws_state" in
+                ''|Z*|T*) return 1 ;;
+                U*)
+                    try=$((try + 1))
+                    if [ "$try" -ge "$WATCHDOG_WS_U_RETRIES" ]; then
+                        return 1
+                    fi
+                    if [ "$WATCHDOG_POLL_SEC" -gt 0 ]; then
+                        sleep 1
+                    fi
+                    ;;
+                *) break ;;
+            esac
+        done
     done
     [ "$found" -eq 1 ]
 }
@@ -406,7 +423,18 @@ run_watchdog_phase() {
     if [ "$WATCHDOG_DWELL_SEC" -gt 0 ]; then
         sleep "$WATCHDOG_DWELL_SEC"
     fi
-    if ! healthy_accelerated_desktop; then
+    local dwell_ok=0 dwell_try=0
+    while [ "$dwell_try" -lt "$WATCHDOG_DWELL_GRACE_POLLS" ]; do
+        if healthy_accelerated_desktop; then
+            dwell_ok=1
+            break
+        fi
+        dwell_try=$((dwell_try + 1))
+        if [ "$dwell_try" -lt "$WATCHDOG_DWELL_GRACE_POLLS" ] && [ "$WATCHDOG_POLL_SEC" -gt 0 ]; then
+            sleep "$WATCHDOG_POLL_SEC"
+        fi
+    done
+    if [ "$dwell_ok" -ne 1 ]; then
         if [ "$standby" -eq 1 ]; then
             prepare_logs || exit 1
         fi

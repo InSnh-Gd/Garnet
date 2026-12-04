@@ -249,9 +249,9 @@ int main() {
 		expect_u("garnet-linkbpc=12 opts into 12", link_bpc_cap(true, 12u), 12u);
 		expect_u("garnet-linkbpc=16 clamps to 12", link_bpc_cap(true, 16u), 12u);
 
-		expect(fb30_enabled(false, 0u), "garnet-fb30 absent defaults ON");
-		expect(!fb30_enabled(true, 0u), "garnet-fb30=0 turns OFF");
-		expect(fb30_enabled(true, 1u), "garnet-fb30=1 stays ON");
+		expect(!fb30_enabled(false, 0u), "garnet-fb30 absent defaults OFF");
+		expect(!fb30_enabled(true, 0u), "garnet-fb30=0 stays OFF");
+		expect(fb30_enabled(true, 1u), "garnet-fb30=1 opts IN");
 
 		expect(!fb30_allowed(false, 10u, 10u), "fb30_allowed false when gate off");
 		expect(!fb30_allowed(true, 8u, 10u), "fb30_allowed false when sink is 8 bpc");
@@ -312,11 +312,11 @@ int main() {
 		       ciHdr.colorimetry == 0x0100u && ciHdr.dynamicRange == 0x0002u,
 		       "timingColorInfoForBpc(10, hdrActive=true) -> RGB444 10bpc BT2020 HDR10");
 
-		// HDR opt-out boot-arg gates default ON (explicit =0 disables).
-		expect(hdradv_enabled(false, 0u) && !hdradv_enabled(true, 0u) && hdradv_enabled(true, 1u),
-		       "garnet-hdradv defaults ON, disables on =0, stays ON on non-zero");
-		expect(hdr10_enabled(false, 0u) && !hdr10_enabled(true, 0u) && hdr10_enabled(true, 1u),
-		       "garnet-hdr10 defaults ON, disables on =0, stays ON on non-zero");
+		// HDR opt-in boot-arg gates default OFF (explicit non-zero opts IN).
+		expect(!hdradv_enabled(false, 0u) && !hdradv_enabled(true, 0u) && hdradv_enabled(true, 1u),
+		       "garnet-hdradv defaults OFF, stays OFF on =0, opts IN on non-zero");
+		expect(!hdr10_enabled(false, 0u) && !hdr10_enabled(true, 0u) && hdr10_enabled(true, 1u),
+		       "garnet-hdr10 defaults OFF, stays OFF on =0, opts IN on non-zero");
 
 		// IOFBTimingRange capability builder honors EDID bpc, link cap, CTA 0x05, CTA 0x06 bit 2.
 		rdna4edidmodes::CtaColorCaps ctaNone {};
