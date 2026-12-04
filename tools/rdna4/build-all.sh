@@ -972,6 +972,13 @@ if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
     if [ -n "$afmf_lib" ]; then
         bash "$repo/tools/rdna4/sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/afmf/libgarnet_afmf_layer.dylib" >&2
     fi
+    for vk_dylib in \
+        "$payload/optional/vulkan/libvulkan.1.dylib" \
+        "$payload/optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib"; do
+        if [ -f "$vk_dylib" ] && [ ! -L "$vk_dylib" ]; then
+            bash "$repo/tools/rdna4/sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$vk_dylib" >&2
+        fi
+    done
     (cd "$extracted" && COPYFILE_DISABLE=1 tar -cf "$payload/GarnetMetal.bundle.tar" GarnetMetal.bundle)
     mkdir -p "$payload/optional"
     python3 "$repo/tools/rdna4/make_anchor_injector.py" generate \
@@ -1217,6 +1224,7 @@ fi
     fi
     printf 'BUILD_METAL_OPTIONS=RDNA4_LAZY=%s RDNA4_9D=%s\n' \
         "${RDNA4_LAZY:-1}" "${RDNA4_9D:-1}"
+    printf 'GARNET_OPT_BASELINE=%s\n' "${GARNET_OPT_BASELINE:-0}"
     if [ -n "${GARNET_FFX_SDK:-}" ]; then
         printf 'BUILD_METAL_FSR3=builtin-hlsl\n'
     fi

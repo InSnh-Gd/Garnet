@@ -1663,6 +1663,48 @@ case_cpu_x86_64_v3_gate() {
     grep -Fq 'PREFLIGHT PASS' "$base/output"
 }
 
+case_auxkc_amfianchor_and_optin_bootargs() {
+    fresh auxkc-amfianchor-optin
+    python3 - "$base" "$guid" <<'PY'
+import plistlib, sys
+from pathlib import Path
+base = Path(sys.argv[1])
+guid = sys.argv[2]
+cfg_path = base / "root/ESP/EFI/OC/config.plist"
+doc = plistlib.loads(cfg_path.read_bytes())
+doc["NVRAM"]["Add"][guid]["boot-args"] = "-v keepsyms=1 garnet-pat-wc=1 garnet-s3=1 garnet-vrr=1 navi48-stage=17 amfi=0x80"
+cfg_path.write_bytes(plistlib.dumps(doc))
+for kname in ("AMFIAnchor.kext", "GarnetAnchorInjector.kext"):
+    (base / "root/ESP/EFI/OC/Kexts" / kname / "Contents").mkdir(parents=True, exist_ok=True)
+PY
+    deploy install --check --mode auxkc
+    boot_line=$(grep '^BOOT_ARGS=' "$base/output")
+    case " ${boot_line#BOOT_ARGS=} " in
+        *" amfi=0x80 "*) echo "FAIL: auxkc with AMFIAnchor injected amfi=0x80: $boot_line" >&2; return 1 ;;
+    esac
+    case " ${boot_line#BOOT_ARGS=} " in
+        *" garnet-pat-wc=1 "*) ;;
+        *) echo "FAIL: user opt-in garnet-pat-wc=1 was stripped: $boot_line" >&2; return 1 ;;
+    esac
+    case " ${boot_line#BOOT_ARGS=} " in
+        *" garnet-s3=1 "*) ;;
+        *) echo "FAIL: user opt-in garnet-s3=1 was stripped: $boot_line" >&2; return 1 ;;
+    esac
+    case " ${boot_line#BOOT_ARGS=} " in
+        *" garnet-vrr=1 "*) ;;
+        *) echo "FAIL: user opt-in garnet-vrr=1 was stripped: $boot_line" >&2; return 1 ;;
+    esac
+    case " ${boot_line#BOOT_ARGS=} " in
+        *" navi48-stage=17 "*) echo "FAIL: legacy navi48-stage=17 not stripped: $boot_line" >&2; return 1 ;;
+    esac
+    deploy install --check --mode auxkc --reset-boot-args
+    boot_reset=$(grep '^BOOT_ARGS=' "$base/output")
+    case " ${boot_reset#BOOT_ARGS=} " in
+        *" garnet-pat-wc=1 "*|*" amfi=0x80 "*)
+            echo "FAIL: --reset-boot-args left garnet-* or amfi=0x80: $boot_reset" >&2; return 1 ;;
+    esac
+}
+
 base=
 failures=0
 run_case() {
@@ -1725,5 +1767,6 @@ run_case z4-opengl-install-and-uninstall case_opengl_install_and_uninstall
 run_case z5-opengl-java-tool-options-preservation case_opengl_java_tool_options_preservation
 run_case z6-opengl-rejections-and-rollback case_opengl_rejections_and_rollback
 run_case z7-cpu-x86_64-v3-gate case_cpu_x86_64_v3_gate
-printf 'DEPLOY_SUITE cases=42 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
+run_case z8-auxkc-amfianchor-and-optin-bootargs case_auxkc_amfianchor_and_optin_bootargs
+printf 'DEPLOY_SUITE cases=43 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
 [ "$failures" -eq 0 ]

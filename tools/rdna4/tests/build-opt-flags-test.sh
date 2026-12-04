@@ -116,4 +116,12 @@ out=$(GARNET_DRY_RUN=1 GARNET_OPT_BASELINE=1 bash "$repo/tools/rdna4/build-nativ
 grep -Fq 'LTO_MODE=off' <<< "$out"
 ! grep -Fq 'x86-64-v3' <<< "$out"
 
-printf 'BUILD_OPT_FLAGS_TEST PASS (11 cases)\n'
+# 12. GarnetMetal build.sh fails closed if only one of GARNET_FFX_SDK / GARNET_FSR3_SHADERS is set
+if GARNET_DRY_RUN=1 GARNET_FFX_SDK="$work/ffx" GARNET_METAL_OUT="$out_dir/metal" \
+   bash "$repo/src/garnet-metal/build.sh" >"$work/err" 2>&1; then
+    echo "FAIL: GarnetMetal build.sh with only GARNET_FFX_SDK unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -Fq 'GARNET_FSR3_SHADERS' "$work/err"
+
+printf 'BUILD_OPT_FLAGS_TEST PASS (12 cases)\n'

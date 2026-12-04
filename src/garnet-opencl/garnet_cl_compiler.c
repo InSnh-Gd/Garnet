@@ -1,3 +1,4 @@
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "garnet_cl_compiler.h"
 #include "garnet_cl_probe_pure.h"
@@ -124,7 +125,8 @@ bool garnet_cl_compiler_available(char *path_out, size_t path_cap) {
         candidates,
         GARNET_CL_PROBE_MAX_CANDIDATES);
     for (size_t i = 0u; i < n; ++i) {
-        if (access(candidates[i], X_OK) == 0) {
+        struct stat st;
+        if (stat(candidates[i], &st) == 0 && S_ISREG(st.st_mode) && access(candidates[i], X_OK) == 0) {
             if (path_out && path_cap > 0u) snprintf(path_out, path_cap, "%s", candidates[i]);
             return true;
         }
@@ -178,12 +180,12 @@ cl_int garnet_cl_compile_opencl_c(const char *source, size_t source_len, const c
 
     char src_path[512];
     char spv_path[512];
-    if (snprintf(src_path, sizeof(src_path), "%s/garnet_cl_src_XXXXXX", tmpdir) >= (int)sizeof(src_path) ||
+    if (snprintf(src_path, sizeof(src_path), "%s/garnet_cl_src_XXXXXX.cl", tmpdir) >= (int)sizeof(src_path) ||
         snprintf(spv_path, sizeof(spv_path), "%s/garnet_cl_spv_XXXXXX", tmpdir) >= (int)sizeof(spv_path)) {
         return CL_OUT_OF_HOST_MEMORY;
     }
 
-    const int src_fd = mkstemp(src_path);
+    const int src_fd = mkstemps(src_path, 3);
     if (src_fd < 0) return CL_BUILD_PROGRAM_FAILURE;
     const int spv_fd = mkstemp(spv_path);
     if (spv_fd < 0) {

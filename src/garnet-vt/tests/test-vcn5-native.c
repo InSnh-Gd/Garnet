@@ -2333,11 +2333,23 @@ static void test_suite7_automatic_fallback_zero_leaks(void) {
     garnet_vcn5_set_transport(NULL);
     free(surfBuf);
 
-    /* Confirm Stage-1 PR encoder pixel formats, Unspecified color, & 9 PR properties still intact! */
-    uint32_t fmts[5];
-    assert(garnet_vt_encoder_pixel_formats(GARNET_VT_CODEC_FOURCC_HEVC, false, fmts, 5u) == 4u);
+    /* Confirm encoder pixel formats (including RGBA & 10-bit RGB10 l10r), dynamic levels, 4K bitstream capacity, Unspecified color, & benign properties */
+    uint32_t fmts[7];
+    assert(garnet_vt_encoder_pixel_formats(GARNET_VT_CODEC_FOURCC_HEVC, false, fmts, 7u) == 4u);
     assert(fmts[0] == GARNET_VT_PIXFMT_420V && fmts[1] == GARNET_VT_PIXFMT_420F &&
            fmts[2] == GARNET_VT_PIXFMT_X420 && fmts[3] == GARNET_VT_PIXFMT_XF20);
+    assert(garnet_vt_encoder_pixel_formats(GARNET_VT_CODEC_FOURCC_HEVC, true, fmts, 7u) == 7u);
+    assert(fmts[4] == GARNET_VT_PIXFMT_BGRA && fmts[5] == GARNET_VT_PIXFMT_RGBA &&
+           fmts[6] == GARNET_VT_PIXFMT_L10R);
+    assert(garnet_vt_h264_level_idc_for_extent(1920u, 1080u) == 41u);
+    assert(garnet_vt_h264_level_idc_for_extent(3840u, 2160u) == 51u);
+    assert(garnet_vt_h264_level_idc_for_extent(7680u, 4320u) == 60u);
+    assert(garnet_vt_h265_level_idc_for_extent(1920u, 1080u) == 120u);
+    assert(garnet_vt_h265_level_idc_for_extent(3840u, 2160u) == 153u);
+    assert(garnet_vt_h265_level_idc_for_extent(7680u, 4320u) == 180u);
+    assert(garnet_vt_native_encode_bs_capacity(1920u, 1080u, 8u) == (4u << 20));
+    assert(garnet_vt_native_encode_bs_capacity(3840u, 2160u, 8u) >= (8u << 20));
+    assert(garnet_vt_native_encode_bs_capacity(3840u, 2160u, 10u) >= (16u << 20));
     bool spec = true; uint8_t code = 0u;
     assert(garnet_vt_color_code_policy(2, &spec, &code) && !spec && code == 2u);
     assert(garnet_vt_is_benign_encoder_property_key("CleanAperture"));

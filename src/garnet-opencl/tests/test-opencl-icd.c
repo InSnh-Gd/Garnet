@@ -136,6 +136,23 @@ static void test_platform_and_device(cl_platform_id *plat_out, cl_device_id *dev
     assert(clGetDeviceInfo(dev, CL_DEVICE_IL_VERSION, sizeof(buf), buf, NULL) == CL_SUCCESS);
     assert(strstr(buf, "SPIR-V") != NULL);
 
+    /* OpenCL 3.0 CL_DEVICE_BUILT_IN_KERNELS_WITH_VERSION (0x1062) and CL_DEVICE_OPENCL_C_FEATURES */
+    size_t bik_sz = 999u;
+    assert(clGetDeviceInfo(dev, 0x1062, 0u, NULL, &bik_sz) == CL_SUCCESS);
+    assert(bik_sz == 0u);
+
+    cl_name_version feats[16];
+    size_t feats_sz = 0u;
+    assert(clGetDeviceInfo(dev, CL_DEVICE_OPENCL_C_FEATURES, sizeof(feats), feats, &feats_sz) == CL_SUCCESS);
+    assert(feats_sz >= 5u * sizeof(cl_name_version));
+    bool found_fp16 = false, found_subgroups = false, found_int64 = false;
+    for (size_t i = 0u; i < feats_sz / sizeof(cl_name_version); ++i) {
+        if (strcmp(feats[i].name, "__opencl_c_fp16") == 0) found_fp16 = true;
+        if (strcmp(feats[i].name, "__opencl_c_subgroups") == 0) found_subgroups = true;
+        if (strcmp(feats[i].name, "__opencl_c_int64") == 0) found_int64 = true;
+    }
+    assert(found_int64 && found_fp16 && found_subgroups);
+
     cl_ulong gmem = 0u, lmem = 0u;
     assert(clGetDeviceInfo(dev, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(gmem), &gmem, NULL) == CL_SUCCESS);
     assert(clGetDeviceInfo(dev, CL_DEVICE_LOCAL_MEM_SIZE, sizeof(lmem), &lmem, NULL) == CL_SUCCESS);

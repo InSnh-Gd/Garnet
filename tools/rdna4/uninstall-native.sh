@@ -93,6 +93,8 @@ current_paths() {
         "$support/mtlprobe-direct" "$support/garnettest" "$support/profile" \
         "$support/garnetctl" \
         "$R/Library/LaunchDaemons/com.garnet.recovery.plist" \
+        "$R/Library/LaunchDaemons/org.garnet.cache-janitor.plist" \
+        "$R/Library/LaunchAgents/org.garnet.cache-janitor.plist" \
         "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist" \
         "$R/Library/LaunchAgents/com.garnet.opengl-env.plist" \
         "$GARNET_SUPPORT_ROOT/vulkan-routing.json" \
@@ -100,9 +102,11 @@ current_paths() {
         "$R/usr/local/bin/radv-app" \
         "$R/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json" \
         "$R/usr/local/share/vulkan/implicit_layer.d/VkLayer_garnet_afmf.json" \
+        "$R/usr/local/lib/libgarnet_afmf_layer.dylib" \
         "$R/usr/local/lib/libVkLayer_garnet_afmf.dylib" \
         "$R/Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json" \
         "$R/Library/Vulkan/implicit_layer.d/VkLayer_garnet_afmf.json" \
+        "$R/Library/Vulkan/lib/libgarnet_afmf_layer.dylib" \
         "$R/Library/Vulkan/icd.d" \
         "$R/Library/Vulkan/lib" \
         "$R/Library/Vulkan/garnet-mvk-bridge" \

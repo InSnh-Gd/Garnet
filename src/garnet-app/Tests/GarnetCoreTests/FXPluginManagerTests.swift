@@ -144,6 +144,10 @@ extension GarnetCoreTestsRunner {
         // 3. Compatibility badge classification
         check("AMFIAnchor CA signature maps to All Apps (AMFIAnchor)",
               FXPluginManager.classifyCompatibilityBadge(signed: true, adHoc: false, authorities: ["Garnet Code Signing AMFIAnchor CA"]) == .allAppsAMFIAnchor)
+        check("Garnet Release Code Signing maps to All Apps (AMFIAnchor)",
+              FXPluginManager.classifyCompatibilityBadge(signed: true, adHoc: false, authorities: ["Garnet Release Code Signing"]) == .allAppsAMFIAnchor)
+        check("Garnet Release Software Signing maps to All Apps (AMFIAnchor)",
+              FXPluginManager.classifyCompatibilityBadge(signed: true, adHoc: false, authorities: ["Garnet Release Software Signing"]) == .allAppsAMFIAnchor)
         check("Ad-hoc signature maps to Steam / CrossOver / Non-LV Apps",
               FXPluginManager.classifyCompatibilityBadge(signed: true, adHoc: true, authorities: []) == .nonLVAppsOnly)
         check("Third-party Developer ID maps to Steam / CrossOver / Non-LV Apps",
