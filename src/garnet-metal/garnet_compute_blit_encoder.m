@@ -781,7 +781,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         }
         const BOOL isCompQ = [_cb rdna4CurrentSegmentIsCompute];
         rdna4_cb_sync_texture_upload(_cb, _vkCmd, t, isCompQ, 0ull);
-        const BOOL isStorage = (t->_usage & MTLTextureUsageShaderWrite) != 0;
+        const BOOL isStorage = rdna4_texture_shader_writable(t);
         if (isStorage) {
             [_cb rdna4IOWritten:t];
             if ([t rdna4IsDisp]) [_cb rdna4DispNote:t bits:RDNA4DF_W_COMPUTE pso:nil];
@@ -813,6 +813,9 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         }
     }
     uint64_t rid = t ? rdna4_v4_texture_resource_id(t) : 0ull;
+    const uint64_t bit = UINT64_C(1) << (idx % 64);
+    if (t && t->_hasStorageUsage && t->_fmt && (t->_fmt->flags & RDNA4F_A8)) _slots.storage_alpha_mask[idx / 64] |= bit;
+    else _slots.storage_alpha_mask[idx / 64] &= ~bit;
     _slots.tex_res_ids[idx] = rid;
     if (t) {
         const rdna4x_v4_xlib *xl = rdna4x_v4_ensure_xlib(NULL);
@@ -1451,6 +1454,9 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
 
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
 
+    const BOOL storageAlpha = !realPso->_indirectStorageImages &&
+        ((realPso->_storageSlots[0] & _slots.storage_alpha_mask[0]) ||
+         (realPso->_storageSlots[1] & _slots.storage_alpha_mask[1]));
     /* Specialize OpImageSparse* residency arms for bound sparse textures. */
     uint64_t sparseLo = 0ull, sparseHi = 0ull;
     const rdna4x_v4_stage_plan_t *spKernel = rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_KERNEL);
@@ -1481,7 +1487,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
             return;
         }
         VkPipeline pipe = [realPso rdna4V4PipelineForLocal:effLocal multiRegion:NO tgLengths:_tgMemLen tgCount:32u
-                                                  sparseLo:sparseLo sparseHi:sparseHi];
+                                                  sparseLo:sparseLo sparseHi:sparseHi storageAlpha:storageAlpha];
         if (pipe == VK_NULL_HANDLE) {
             [_cb rdna4Fail:rdna4_err(63, @"failed to compile ABI v4 compute pipeline variant")];
             return;
@@ -1511,7 +1517,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
 
     /* 3. RT triangle trace pipeline fast path (when eligible). */
     uint32_t traceExtent[3] = { 0u, 0u, 0u };
-    if ([realPso rdna4TraceExtent:g local:nom exact:exact extent:traceExtent]) {
+    if (!storageAlpha && [realPso rdna4TraceExtent:g local:nom exact:exact extent:traceExtent]) {
         if ([_cb rdna4CurrentSegmentIsCompute] && ![self rdna4EnsureGfxForCompute]) return;
         const uint32_t z3[3] = { 0u, 0u, 0u };
         const uint32_t one3[3] = { 1u, 1u, 1u };
@@ -1551,7 +1557,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         }
         VkPipeline pipe = [realPso rdna4V4PipelineForLocal:regs[r].local multiRegion:multiRegion
                                                  tgLengths:_tgMemLen tgCount:32u
-                                                  sparseLo:sparseLo sparseHi:sparseHi];
+                                                  sparseLo:sparseLo sparseHi:sparseHi storageAlpha:storageAlpha];
         if (pipe == VK_NULL_HANDLE) {
             [_cb rdna4Fail:rdna4_err(63, @"failed to compile ABI v4 compute pipeline variant")];
             return;
@@ -1793,7 +1799,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     if (_dispatchedAny) {
         for (uint32_t i = 0u; i < GM_STAGE_MAX_TEXS; ++i) {
             RDNA4Texture *t = _st.tex[i];
-            if (t && (t->_usage & MTLTextureUsageShaderWrite)) {
+            if (t && rdna4_texture_shader_writable(t)) {
                 rdna4_cb_mark_texture_written(_cb, t);
             }
         }

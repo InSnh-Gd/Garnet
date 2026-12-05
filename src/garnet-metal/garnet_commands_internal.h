@@ -117,7 +117,7 @@ typedef struct {
     unsigned short _bgPriorityOffset;
     dispatch_queue_t _completionQueue;
     dispatch_queue_t _submissionQueue;
-    dispatch_group_t _lastOrderedCommit;
+    RDNA4CommandBuffer *_lastOrderedCommit;
     dispatch_group_t _lastIOSurfaceHandoff;
     BOOL _skipRender;
     BOOL _profilingEnabled;
@@ -192,6 +192,7 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     RDNA4CommandSegment *_curSegment;
     NSMutableArray<RDNA4CommandSegment *> *_eventSegments;
     BOOL _asyncCommitted;
+    _Atomic bool _submissionPending;
     dispatch_group_t _deferredSubmission;
     dispatch_group_t _submissionOrder;
     dispatch_semaphore_t _retireDoneSem;

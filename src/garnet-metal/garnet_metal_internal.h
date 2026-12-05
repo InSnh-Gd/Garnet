@@ -818,10 +818,10 @@ GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_register_sampler_state(RDNA4SamplerStat
 GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_sampler_storage_resource_id(id st);
 GARNET_INTERNAL_EXTERN void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler samp);
 GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_texture(uint32_t slot, VkImageView view, VkImageLayout layout, BOOL hasStorage);
-GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_texture_ex(uint32_t slot, VkImageView sampledView, VkImageLayout layout, VkImageView storageView);
+GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_texture_ex(uint32_t slot, VkImageView sampledView, VkImageLayout layout, VkImageView storageView, BOOL alphaInRed);
 GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_texel(uint32_t slot, VkBufferView tv, BOOL writable);
 GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_storage_slot(uint32_t slot, VkImageView storageView);
-GARNET_INTERNAL_EXTERN uint32_t rdna4_v4_bindless_alloc_level_run(const VkImageView *views, uint32_t count,
+GARNET_INTERNAL_EXTERN uint32_t rdna4_v4_bindless_alloc_level_run(const VkImageView *views, uint32_t count, BOOL alphaInRed,
                                                                   uint64_t completedSerial, uint32_t *outRunId);
 GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_retire_level_run(uint32_t runId, uint64_t retireSerial);
 GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_sampler(uint32_t slot, VkSampler sampler);
@@ -1173,6 +1173,11 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
 - (BOOL)rdna4BufLinear;
 - (BOOL)rdna4IsWritableUsage;
 @end
+
+static inline BOOL rdna4_texture_shader_writable(RDNA4Texture *texture) {
+    return (texture->_usage & MTLTextureUsageShaderWrite) ||
+           (texture->_usage == MTLTextureUsageUnknown && texture->_hasStorageUsage);
+}
 
 @interface RDNA4Heap : _MTLHeap {
 @public

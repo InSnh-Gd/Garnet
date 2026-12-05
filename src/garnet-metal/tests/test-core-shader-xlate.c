@@ -656,7 +656,66 @@ static void test_alpha_attachment_export(void) {
     free(patched);
 }
 
-int main(void) {
+static void test_storage_alpha(const char *dump_path) {
+    /* Read descriptor zero and store that value to descriptor one of the same array. */
+    const uint32_t shader[] = {
+        GM_SPV_MAGIC, 0x10300, 0, 23, 0,
+        (2u<<16)|17, 1, (2u<<16)|17, 49,  /* Shader, StorageImageExtendedFormats */
+        (3u<<16)|14, 0, 1, (5u<<16)|15, 5, 15, 0x6e69616d, 0,
+        (6u<<16)|16, 15, 17, 1, 1, 1,
+        (4u<<16)|71, 14, 34, 1, (4u<<16)|71, 14, 33, 1,
+        (2u<<16)|19, 1, (3u<<16)|33, 2, 1,
+        (3u<<16)|22, 3, 32, (4u<<16)|23, 4, 3, 4,
+        (4u<<16)|21, 5, 32, 0, (4u<<16)|23, 6, 5, 2,
+        (4u<<16)|43, 5, 7, 0, (4u<<16)|43, 5, 8, 1, (4u<<16)|43, 5, 9, 2,
+        (9u<<16)|25, 10, 3, 1, 0, 0, 0, 2, 15, /* R8 */
+        (4u<<16)|28, 11, 10, 9, (4u<<16)|32, 12, 0, 11, (4u<<16)|32, 13, 0, 10,
+        (4u<<16)|59, 12, 14, 0, (3u<<16)|46, 6, 17,
+        (5u<<16)|54, 1, 15, 0, 2, (2u<<16)|248, 16,
+        (5u<<16)|65, 13, 18, 14, 7, (4u<<16)|61, 10, 19, 18,
+        (5u<<16)|65, 13, 20, 14, 8, (4u<<16)|61, 10, 21, 20,
+        (5u<<16)|98, 4, 22, 19, 17, (4u<<16)|99, 21, 17, 22,
+        (1u<<16)|253, (1u<<16)|56,
+    };
+    size_t count = sizeof(shader) / sizeof(*shader);
+    uint32_t *out = NULL;
+    assert(gm_spv_storage_alpha(shader, &count, &out) && out);
+    uint32_t raw_read = 0, selected = 0, table = 0, zero_vector = 0, shuffled = 0;
+    unsigned reads = 0, writes = 0, lookups = 0;
+    for (size_t pos = 5; pos < count; pos += out[pos] >> 16) {
+        const uint32_t *i = out + pos;
+        switch (i[0] & 0xffff) {
+        case 71: if (i[2] == 33 && i[3] == GM_A8_FORMAT_BINDING) table = i[1]; break;
+        case 46: if (i[1] == 4) zero_vector = i[2]; break;
+        case 65:
+            if (i[3] == table) assert(i[5] == (lookups++ ? 8u : 7u));
+            break;
+        case 98: raw_read = i[2]; reads++; break;
+        case 79:
+            if (i[3] == zero_vector) {
+                assert(i[4] == raw_read && i[5] == 0 && i[6] == 0 && i[7] == 0 && i[8] == 4);
+            } else {
+                assert(i[3] == 22 && i[5] == 3);
+            }
+            shuffled = i[2];
+            break;
+        case 169:
+            assert(i[4] == shuffled && i[5] == (i[2] == 22 ? raw_read : 22));
+            selected = i[2];
+            break;
+        case 99: assert(i[1] == 21 && i[3] == selected && selected != 22); writes++; break;
+        }
+    }
+    assert(reads == 1 && writes == 1 && lookups == 2 && table && zero_vector);
+    if (dump_path) {
+        FILE *file = fopen(dump_path, "wb");
+        assert(file && fwrite(out, sizeof(*out), count, file) == count && fclose(file) == 0);
+    }
+    free(out);
+}
+
+int main(int argc, char **argv) {
+    test_storage_alpha(argc == 2 ? argv[1] : NULL);
     test_alpha_attachment_export();
     test_compute_readonly_buffer_slots();
     test_coalescer_16_threads_and_65th_failopen();

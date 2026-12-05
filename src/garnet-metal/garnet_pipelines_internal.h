@@ -277,6 +277,8 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     BOOL _tensorMatrix;
     BOOL _usesSubgroup;
     uint32_t _readonlyBufferSlots;
+    uint64_t _storageSlots[2];
+    BOOL _indirectStorageImages;
     rdna4x_v4_bind_plan_t _v4Plan;
     uint32_t _v4ConstexprIdx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
     VkSampler _v4ConstexprSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
@@ -361,7 +363,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect threadgroupBytes:(NSUInteger)bytes;
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect threadgroupElems:(const uint32_t *)elems elemCount:(uint32_t)elemCount;
 - (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t[3])local multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLengths tgCount:(uint32_t)tgCount GM_OBJC_DIRECT;
-- (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t[3])local multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLengths tgCount:(uint32_t)tgCount sparseLo:(uint64_t)sparseLo sparseHi:(uint64_t)sparseHi GM_OBJC_DIRECT;
+- (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t[3])local multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLengths tgCount:(uint32_t)tgCount sparseLo:(uint64_t)sparseLo sparseHi:(uint64_t)sparseHi storageAlpha:(BOOL)storageAlpha GM_OBJC_DIRECT;
 - (BOOL)rdna4V4PM4ExportForLocal:(const uint32_t[3])local multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLengths tgCount:(uint32_t)tgCount outInfo:(radv_darwin_compute_pm4_v1 *)outInfo GM_OBJC_DIRECT;
 - (const RDNA4ArgumentTables *)argumentTables;
 @end
@@ -377,6 +379,7 @@ GARNET_INTERNAL_EXTERN NSData *rdna4_spv_lookup(id fn, const char *role, NSError
 GARNET_INTERNAL_EXTERN NSData *rdna4_spv_lookup_raw(id fn, const char *role, uint32_t flags,
                                                     NSError **err, NSString **fnameOut,
                                                     NSData **metaDataOut, NSDictionary **metaOut);
+GARNET_INTERNAL_EXTERN NSData *rdna4_storage_alpha_shader(NSData *shader, NSError **err);
 GARNET_INTERNAL_EXTERN NSData *rdna4_spv_set(NSData *spv, uint32_t setIdx);
 GARNET_INTERNAL_EXTERN VkShaderModule rdna4_spv_module(const void *spvBytes, size_t spvLen,
                                                        const char *label, NSError **err);
@@ -398,7 +401,7 @@ GARNET_INTERNAL_EXTERN VkDescriptorSet rdna4_v4_bindless_set(void);
 GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_texture(uint32_t slot, VkImageView view,
                                                             VkImageLayout layout, BOOL hasStorage);
 GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_texture_ex(uint32_t slot, VkImageView sampledView,
-                                                               VkImageLayout layout, VkImageView storageView);
+                                                               VkImageLayout layout, VkImageView storageView, BOOL alphaInRed);
 GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_texel(uint32_t slot, VkBufferView tv, BOOL writable);
 GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_storage_slot(uint32_t slot, VkImageView storageView);
 GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_sampler(uint32_t slot, VkSampler sampler);

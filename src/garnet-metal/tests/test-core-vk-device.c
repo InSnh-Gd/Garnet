@@ -333,12 +333,12 @@ static void test_restored_extensions_and_spec_dependencies(void) {
     assert(dev.feats.maintenance5 && dev.feats.a8_unorm_native);
     gm_vk_device_close(&dev);
 
-    /* Without VK_FORMAT_A8_UNORM_KHR optimal RT features, a8_unorm_native must stay false. */
-    mv.omit_a8_unorm = true;
+    /* Without VK_FORMAT_A8_UNORM_KHR optimal storage support, a8_unorm_native must stay false. */
+    mv.omit_a8_storage = true;
     assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
     assert(dev.feats.maintenance5 && !dev.feats.a8_unorm_native);
     gm_vk_device_close(&dev);
-    mv.omit_a8_unorm = false;
+    mv.omit_a8_storage = false;
 
     /* Omitting VK_KHR_deferred_host_operations must gate off accel_struct and ray tracing. */
     mv.omit_deferred_host_ops = true;

@@ -149,6 +149,16 @@ GARNET_INTERNAL NSData *rdna4_spv_lookup(id fn, const char *role, NSError **err,
     return rdna4_spv_lookup_raw(fn, role, 0u, err, fnameOut, NULL, metaOut);
 }
 
+GARNET_INTERNAL NSData *rdna4_storage_alpha_shader(NSData *shader, NSError **err) {
+    size_t count = shader.length / sizeof(uint32_t);
+    uint32_t *patched = NULL;
+    if ((shader.length & 3u) || !gm_spv_storage_alpha(shader.bytes, &count, &patched)) {
+        if (err) *err = rdna4_err(81, @"invalid storage image shader");
+        return nil;
+    }
+    return patched ? [NSData dataWithBytesNoCopy:patched length:count * sizeof(*patched) freeWhenDone:YES] : shader;
+}
+
 GARNET_INTERNAL NSData *rdna4_spv_set(NSData *spv, uint32_t setIdx) {
     if (!spv || spv.length < 20u || (spv.length & 3u) != 0u || setIdx == 0u) return spv;
     NSMutableData *mut = [spv mutableCopy];

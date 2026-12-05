@@ -84,7 +84,7 @@ static void sampleTex(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComputePip
 
 static void checkVec4(const float got[4], const float exp[4], float tol, NSString *tag) {
     for (int i = 0; i < 4; i++) {
-        if (fabsf(got[i] - exp[i]) > tol) {
+        if (!(fabsf(got[i] - exp[i]) <= tol)) {
             failf([NSString stringWithFormat:@"%@: ch %d got %g expected %g (got=[%g,%g,%g,%g] exp=[%g,%g,%g,%g])",
                    tag, i, got[i], exp[i], got[0], got[1], got[2], got[3], exp[0], exp[1], exp[2], exp[3]]);
         }
@@ -96,6 +96,77 @@ static void checkSwzEq(MTLTextureSwizzleChannels got, MTLTextureSwizzleChannels 
             [NSString stringWithFormat:@"%@: swizzle (%u,%u,%u,%u) != expected (%u,%u,%u,%u)",
              tag, (unsigned)got.red, (unsigned)got.green, (unsigned)got.blue, (unsigned)got.alpha,
              (unsigned)exp.red, (unsigned)exp.green, (unsigned)exp.blue, (unsigned)exp.alpha]);
+}
+
+static void checkStorageAlpha(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib) {
+    NSError *err = nil;
+    id<MTLComputePipelineState> writer = [dev newComputePipelineStateWithFunction:
+        [lib newFunctionWithName:@"write_mask"] error:&err];
+    require(writer != nil, [NSString stringWithFormat:@"write_mask pipeline: %@", err]);
+    id<MTLComputePipelineState> reader = [dev newComputePipelineStateWithFunction:
+        [lib newFunctionWithName:@"read_mask"] error:&err];
+    require(reader != nil, [NSString stringWithFormat:@"read_mask pipeline: %@", err]);
+    const MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    const MTLPixelFormat alpha = MTLPixelFormatA8Unorm, red = MTLPixelFormatR8Unorm;
+    const MTLTextureUsage view = MTLTextureUsagePixelFormatView, rt = MTLTextureUsageRenderTarget;
+    const struct { MTLPixelFormat base, format; MTLTextureUsage usage; } cases[] = {
+        {alpha, alpha, rw}, {alpha, alpha, rw | view}, {alpha, alpha, rw | rt},
+        {alpha, alpha, rw | rt | view}, {alpha, alpha, MTLTextureUsageUnknown},
+        {red, alpha, rw | view}, {red, red, rw},
+    };
+    const MTLRegion region = MTLRegionMake2D(0, 0, 4, 1);
+    MTLTextureDescriptor *controlDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:red width:4 height:1 mipmapped:NO];
+    controlDesc.usage = rw;
+    controlDesc.storageMode = MTLStorageModeShared;
+    id<MTLTexture> control = [dev newTextureWithDescriptor:controlDesc];
+    require(control != nil, @"R8 storage control missing");
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:cases[i].base
+            width:4 height:1 mipmapped:NO];
+        d.usage = cases[i].usage;
+        d.storageMode = MTLStorageModeShared;
+        id<MTLTexture> base = [dev newTextureWithDescriptor:d];
+        id<MTLTexture> tex = cases[i].base == cases[i].format ? base : [base newTextureViewWithPixelFormat:cases[i].format];
+        NSString *tag = [NSString stringWithFormat:@"%@ as %@ usage=%lu", cases[i].base == red ? @"R8" : @"A8",
+                         cases[i].format == red ? @"R8" : @"A8", (unsigned long)d.usage];
+        require(tex != nil, tag);
+        uint8_t bytes[4] = {63, 63, 63, 63};
+        [base replaceRegion:region mipmapLevel:0 withBytes:bytes bytesPerRow:4];
+        [control replaceRegion:region mipmapLevel:0 withBytes:bytes bytesPerRow:4];
+        id<MTLBuffer> lanes = [dev newBufferWithLength:16 * sizeof(float) options:MTLResourceStorageModeShared];
+        require(lanes != nil, tag);
+        memset(lanes.contents, 0xa5, lanes.length);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:writer];
+        [enc setTexture:control atIndex:0];
+        [enc setTexture:tex atIndex:70];
+        [enc dispatchThreads:region.size threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [enc endEncoding];
+        finish(cb, tag);
+        [control getBytes:bytes bytesPerRow:4 fromRegion:region mipmapLevel:0];
+        const uint8_t redBytes[4] = {171,171,171,171};
+        require(memcmp(bytes, redBytes, 4) == 0, [tag stringByAppendingString:@" R8 control lost red"]);
+        [base getBytes:bytes bytesPerRow:4 fromRegion:region mipmapLevel:0];
+        const uint8_t *expected = cases[i].format == red ? redBytes : (uint8_t[]){0,0,255,0};
+        require(memcmp(bytes, expected, 4) == 0, [NSString stringWithFormat:@"%@ wrote [%u,%u,%u,%u]",
+                tag, bytes[0], bytes[1], bytes[2], bytes[3]]);
+        cb = [q commandBuffer];
+        enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:reader];
+        [enc setTexture:tex atIndex:0];
+        [enc setBuffer:lanes offset:0 atIndex:0];
+        [enc dispatchThreads:region.size threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [enc endEncoding];
+        finish(cb, tag);
+        for (unsigned x = 0; x < 4; x++) {
+            float val = expected[x] / 255.f;
+            const float rgba[] = {cases[i].format == red ? val : 0, 0, 0, cases[i].format == red ? 1 : val};
+            checkVec4((float *)lanes.contents + x * 4, rgba, 0.001f, tag);
+        }
+        printf("%s bytes=[%u,%u,%u,%u] read lanes PASS\n", tag.UTF8String, bytes[0], bytes[1], bytes[2], bytes[3]);
+    }
+    puts("METAL3_SWIZZLE_CASE_PASS a8_storage_alpha");
 }
 
 int main(int argc, char **argv) {
@@ -128,6 +199,12 @@ int main(int argc, char **argv) {
              "vertex float4 cover(uint i [[vertex_id]]) {\n"
              "    return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0, 1); }\n"
              "fragment float4 mask() { return float4(0.1, 0, 0, 0.5); }\n"
+             "kernel void write_mask(texture2d<float, access::write> control [[texture(0)]],\n"
+             "    texture2d<float, access::write> t [[texture(70)]], uint2 p [[thread_position_in_grid]]) {\n"
+             "    float4 value = float4(0.67, 0.1, 0.1, p.x == 2 ? 1.0 : 0.0);\n"
+             "    t.write(value, p); control.write(value, p); }\n"
+             "kernel void read_mask(texture2d<float, access::read_write> t [[texture(0)]],\n"
+             "    device float4 *out [[buffer(0)]], uint2 p [[thread_position_in_grid]]) { out[p.x] = t.read(p); }\n"
              "kernel void sample_rgba(texture2d<float> t [[texture(0)]],\n"
              "                        device float4 *out [[buffer(0)]]) {\n"
              "    constexpr sampler s(filter::nearest);\n"
@@ -140,6 +217,7 @@ int main(int argc, char **argv) {
         require(fn != nil, @"sample_rgba function missing");
         id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
         require(pso != nil, [NSString stringWithFormat:@"compute pipeline: %@", err]);
+        if (!reference) checkStorageAlpha(dev, q, lib);
 
         const uint8_t rgbaPx[4] = { 51, 102, 153, 204 }; // R=0.2, G=0.4, B=0.6, A=0.8
         const uint8_t bgraPx[4] = { 153, 102, 51, 204 }; // BGRA bytes -> R=0.2, G=0.4, B=0.6, A=0.8
@@ -454,6 +532,8 @@ int main(int argc, char **argv) {
                     @"non-identity swizzle accepted on buffer-backed texture buffer");
             dTexel.swizzle = badCh;
             require([dev newTextureWithDescriptor:dTexel] == nil, @"bad swizzle enum accepted on device texture buffer");
+            require([tbBuf newTextureWithDescriptor:dTexel offset:0 bytesPerRow:0] == nil,
+                    @"bad swizzle enum accepted on buffer-backed texture buffer");
 
             // Writable parent -> swizzled view must be refused.
             MTLTextureDescriptor *dSt = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm

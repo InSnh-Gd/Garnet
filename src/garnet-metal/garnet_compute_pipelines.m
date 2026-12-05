@@ -77,6 +77,7 @@ typedef struct {
 
 @interface RDNA4ComputePipelineState () {
     gm_local_pso_fast_t _v4FastCache;
+    VkShaderModule _storageAlphaModule;
 }
 @end
 
@@ -436,7 +437,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
         return nil;
     }
 
-    const BOOL needsDict = meta != nil ||
+    const BOOL needsDict = meta != nil || _v4Plan.uses_bindless_heap ||
         rdna4x_v4_meta_needs_json_dict((const char *)metaJson.bytes, metaJson.length) != 0;
     if (!meta && needsDict) {
         id parsed = [NSJSONSerialization JSONObjectWithData:metaJson options:0 error:NULL];
@@ -524,6 +525,34 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     }
     if (!rdna4_v4_create_set0_and_layout(&_v4Plan, &_dsl, &_pl, _v4ConstexprSamps, _v4ConstexprIdx, &_pushDesc, err))
         return nil;
+    if (_v4Plan.uses_bindless_heap) {
+        NSDictionary *interface = meta[@"interface"];
+        if (![interface isKindOfClass:NSDictionary.class]) interface = nil;
+        NSArray *slots = interface[@"slots"];
+        NSNumber *unbound = interface[@"unbound_storage_textures"];
+        _indirectStorageImages = ![slots isKindOfClass:NSArray.class] ||
+            ![unbound isKindOfClass:NSNumber.class] || unbound.boolValue;
+        if (!_indirectStorageImages) {
+            for (NSArray *entry in slots) {
+                if (![entry isKindOfClass:NSArray.class] || entry.count != 2 ||
+                    ![entry[0] isKindOfClass:NSDictionary.class] || ![entry[1] isKindOfClass:NSDictionary.class]) {
+                    _indirectStorageImages = YES;
+                    break;
+                }
+                if (![entry[0][@"class"] isEqual:@"Texture"]) continue;
+                NSDictionary *texture = entry[1][@"Texture"];
+                NSNumber *slot = entry[0][@"index"];
+                if (![texture isKindOfClass:NSDictionary.class] || ![texture[@"storage"] isKindOfClass:NSNumber.class] ||
+                    ![slot isKindOfClass:NSNumber.class] || slot.unsignedIntegerValue >= GM_STAGE_MAX_TEXS) {
+                    _indirectStorageImages = YES;
+                    break;
+                }
+                NSUInteger idx = slot.unsignedIntegerValue;
+                if ([texture[@"storage"] boolValue]) _storageSlots[idx / 64] |= UINT64_C(1) << (idx % 64);
+            }
+        }
+        if (_indirectStorageImages && !(spv = rdna4_storage_alpha_shader(spv, err))) return nil;
+    }
     _sm = rdna4_spv_module(spv.bytes, spv.length, "kernel-v4", err);
     if (!_sm) return nil;
     _spv = spv;
@@ -700,10 +729,12 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
                                                const uint32_t *tgLens,
                                                uint32_t tgCount,
                                                uint64_t sparseLo,
-                                               uint64_t sparseHi) {
+                                               uint64_t sparseHi,
+                                               BOOL storageAlpha) {
     uint64_t key = mode ? ((uint64_t)l[0] | ((uint64_t)l[1] << 20) | ((uint64_t)l[2] << 40) |
                            ((uint64_t)(multiRegion ? 1u : 0u) << 62))
                         : 0ull;
+    if (storageAlpha) key |= UINT64_C(1) << 63;
     NSMutableArray *ka = nil;
     for (uint32_t i = 0; i < sp->nspec; i++) {
         if (sp->spec[i].kind == RDNA4X_V4_SPEC_TG_LENGTH) {
@@ -724,9 +755,9 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
 }
 
 - (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t *)l multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLens tgCount:(uint32_t)tgCount {
-    return [self rdna4V4PipelineForLocal:l multiRegion:multiRegion tgLengths:tgLens tgCount:tgCount sparseLo:0ull sparseHi:0ull];
+    return [self rdna4V4PipelineForLocal:l multiRegion:multiRegion tgLengths:tgLens tgCount:tgCount sparseLo:0ull sparseHi:0ull storageAlpha:NO];
 }
-- (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t *)l multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLens tgCount:(uint32_t)tgCount sparseLo:(uint64_t)sparseLo sparseHi:(uint64_t)sparseHi {
+- (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t *)l multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLens tgCount:(uint32_t)tgCount sparseLo:(uint64_t)sparseLo sparseHi:(uint64_t)sparseHi storageAlpha:(BOOL)storageAlpha {
     const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(&_v4Plan, RDNA4X_V4_STAGE_KERNEL);
     if (!sp || !l) return VK_NULL_HANDLE;
     rdna4dc_caps caps = rdna4_device_caps();
@@ -742,7 +773,7 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
     /* Lock-free fast-path lookup before NSLock + NSMutableDictionary for common variants
      * (tgCount <= 1, which covers almost all compute dispatches). Write-once slots with
      * release/acquire on slot->pipe guarantee race-free reads without locking. */
-    const BOOL fastEligible = (tgCount <= 1u);
+    const BOOL fastEligible = !storageAlpha && tgCount <= 1u;
     const uint32_t tg0Val = (tgCount == 1u && tgLens) ? tgLens[0] : 0u;
     const uint8_t mrFlag = multiRegion ? 1u : 0u;
     if (fastEligible) {
@@ -757,7 +788,7 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
             }
         }
     }
-    id<NSCopying> k = gm_v4_compute_variant_key(sp, _mode, l, multiRegion, tgLens, tgCount, sparseLo, sparseHi);
+    id<NSCopying> k = gm_v4_compute_variant_key(sp, _mode, l, multiRegion, tgLens, tgCount, sparseLo, sparseHi, storageAlpha);
     uint64_t compileNs = 0; BOOL compiledOk = NO;
     [_lock lock];
     NSValue *v = _variants[k];
@@ -830,6 +861,15 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
             .pipelineStageCreationFeedbackCount = 1u,
             .pPipelineStageCreationFeedbacks = &stageFb,
         };
+        VkShaderModule module = _sm;
+        if (storageAlpha) {
+            if (!_storageAlphaModule) {
+                NSData *shader = rdna4_storage_alpha_shader(_spv, NULL);
+                if (shader) _storageAlphaModule = shader == _spv ? _sm : rdna4_spv_module(shader.bytes, shader.length, "storage-alpha", NULL);
+            }
+            module = _storageAlphaModule;
+            if (!module) { [_lock unlock]; return VK_NULL_HANDLE; }
+        }
         VkComputePipelineCreateInfo ci = {
             .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
             .pNext = RDNA4R.pipelineCreationFeedback ? &fbInfo : pipeNext,
@@ -840,7 +880,7 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
                 .pNext = chainSg ? &sgCi : NULL,
                 .flags = stageFlags,
                 .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-                .module = _sm,
+                .module = module,
                 .pName = _ep,
                 .pSpecializationInfo = si.mapEntryCount ? &si : NULL,
             },
@@ -928,7 +968,7 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
     if (!sp) return NO;
     VkPipeline p = [self rdna4V4PipelineForLocal:local multiRegion:multiRegion tgLengths:tgLengths tgCount:tgCount];
     if (p == VK_NULL_HANDLE) return NO;
-    id<NSCopying> k = gm_v4_compute_variant_key(sp, _mode, local, multiRegion, tgLengths, tgCount, 0ull, 0ull);
+    id<NSCopying> k = gm_v4_compute_variant_key(sp, _mode, local, multiRegion, tgLengths, tgCount, 0ull, 0ull, NO);
     BOOL ok = NO;
     [_lock lock];
     if (!_pm4Variants) _pm4Variants = [NSMutableDictionary dictionary];
@@ -1012,6 +1052,7 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
         if (_emptySet) vkDestroyDescriptorSetLayout(RDNA4R.dev, _emptySet, NULL);
         rdna4_argument_tables_destroy(&_argumentTables);
         for (NSValue *v in _owned) rdna4_destroy_sampler((VkSampler)v.pointerValue, NULL);
+        if (_storageAlphaModule && _storageAlphaModule != _sm) vkDestroyShaderModule(RDNA4R.dev, _storageAlphaModule, NULL);
         if (_sm) vkDestroyShaderModule(RDNA4R.dev, _sm, NULL);
     }
     rdna4_argument_scan_reflection_plan_destroy(&_scan);

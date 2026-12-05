@@ -164,26 +164,18 @@ static RDNA4Texture *gm_tex_root(RDNA4Texture *t) {
     return t;
 }
 
-static MTLTextureSwizzle gm_compose_swizzle_ch(MTLTextureSwizzle child, MTLTextureSwizzleChannels parent) {
-    switch (child) {
-    case MTLTextureSwizzleZero:  return MTLTextureSwizzleZero;
-    case MTLTextureSwizzleOne:   return MTLTextureSwizzleOne;
-    case MTLTextureSwizzleRed:   return parent.red;
-    case MTLTextureSwizzleGreen: return parent.green;
-    case MTLTextureSwizzleBlue:  return parent.blue;
-    case MTLTextureSwizzleAlpha: return parent.alpha;
-    default:                     return child;
-    }
+static rdna4swz_t gm_texture_swizzle(MTLTextureSwizzleChannels s) {
+    return (rdna4swz_t){s.red, s.green, s.blue, s.alpha};
 }
 
-static MTLTextureSwizzleChannels gm_compose_swizzles(MTLTextureSwizzleChannels parent,
-                                                     MTLTextureSwizzleChannels child) {
-    return (MTLTextureSwizzleChannels){
-        .red   = gm_compose_swizzle_ch(child.red, parent),
-        .green = gm_compose_swizzle_ch(child.green, parent),
-        .blue  = gm_compose_swizzle_ch(child.blue, parent),
-        .alpha = gm_compose_swizzle_ch(child.alpha, parent),
-    };
+static MTLTextureSwizzleChannels gm_descriptor_swizzle(MTLTextureDescriptor *desc) {
+    return [desc respondsToSelector:@selector(swizzle)] ? desc.swizzle : MTLTextureSwizzleChannelsDefault;
+}
+
+static BOOL gm_descriptor_swizzle_valid(MTLTextureDescriptor *desc) {
+    return rdna4swz_check(gm_texture_swizzle(gm_descriptor_swizzle(desc)), desc.usage,
+                          desc.textureType == MTLTextureTypeTextureBuffer ? RDNA4SWZ_FMT_TEXEL : 0,
+                          false, NULL);
 }
 
 GARNET_INTERNAL VkResult rdna4_create_image_view(const VkImageViewCreateInfo *ci,
@@ -618,10 +610,9 @@ GARNET_INTERNAL uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *tex) {
         BOOL hasStorage = (((tex->_usage & MTLTextureUsageShaderWrite) != 0 || tex->_hasStorageUsage) &&
                            !rdna4_fmt_ds(tex->_pf)) ? YES : NO;
         VkImageLayout lay = rdna4_use_layout(
-            tex, (tex->_usage & MTLTextureUsageShaderWrite) ? VK_IMAGE_LAYOUT_GENERAL
-                                                            : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            tex, rdna4_texture_shader_writable(tex) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         VkImageView stv = hasStorage ? [tex rdna4StorageViewForMip:0u] : VK_NULL_HANDLE;
-        rdna4_v4_bindless_write_texture_ex(slot, tex->_view, lay, stv);
+        rdna4_v4_bindless_write_texture_ex(slot, tex->_view, lay, stv, tex->_fmt && (tex->_fmt->flags & RDNA4F_A8));
     }
 
     pthread_mutex_lock(&g_texRegMu);
@@ -661,7 +652,7 @@ GARNET_INTERNAL uint32_t rdna4_v4_texture_level_base(RDNA4Texture *tex) {
     }
     uint64_t compSer = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
     uint32_t runId = 0u;
-    uint32_t base = rdna4_v4_bindless_alloc_level_run(mviews, nlv, compSer, &runId);
+    uint32_t base = rdna4_v4_bindless_alloc_level_run(mviews, nlv, tex->_fmt && (tex->_fmt->flags & RDNA4F_A8), compSer, &runId);
     if (!base || !runId) return slot;
 
     pthread_mutex_lock(&g_texRegMu);
@@ -700,6 +691,10 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
                                                 RDNA4HeapImagePlan *plan, NSError **err) {
     if (!d || !plan) return NO;
     memset(plan, 0, sizeof(*plan));
+    if (!gm_descriptor_swizzle_valid(d)) {
+        if (err) *err = rdna4_err(40, @"unsupported texture descriptor swizzle");
+        return NO;
+    }
     const RDNA4Fmt *f = gm_fmt_for_desc(d);
     if (!f) {
         if (err) *err = rdna4_err(40, @"unsupported texture pixel format");
@@ -1243,7 +1238,7 @@ GARNET_INTERNAL void rdna4_tex_sync_host_upload(VkCommandBuffer cmd, RDNA4Textur
     _usage = d.usage;
     _sm = d.storageMode;
     _opts = d.resourceOptions;
-    _swz = [d respondsToSelector:@selector(swizzle)] ? d.swizzle : MTLTextureSwizzleChannelsDefault;
+    _swz = gm_descriptor_swizzle(d);
     _swizzlePacked = gm_pack_swizzle(_swz);
     _allowGpuOpt = [d respondsToSelector:@selector(allowGPUOptimizedContents)] ? d.allowGPUOptimizedContents : YES;
     _aspects = _fmt ? _fmt->viewAspect : VK_IMAGE_ASPECT_COLOR_BIT;
@@ -1575,7 +1570,7 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
 
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d
                      iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane {
-    if (!d || !iosurface) return nil;
+    if (!d || !iosurface || !gm_descriptor_swizzle_valid(d)) return nil;
     const size_t planeCount = IOSurfaceGetPlaneCount(iosurface);
     if (plane >= (planeCount ?: 1u) || d.textureType != MTLTextureType2D ||
         d.depth != 1u || d.arrayLength != 1u || d.mipmapLevelCount != 1u || d.sampleCount != 1u)
@@ -1777,7 +1772,7 @@ static BOOL gm_buf_tex_linear_imported_enabled(void) {
 
 - (instancetype)initWithBuffer:(RDNA4Buffer *)buf descriptor:(MTLTextureDescriptor *)d
                         offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bpr {
-    if (!buf || !d) return nil;
+    if (!buf || !d || !gm_descriptor_swizzle_valid(d)) return nil;
     if (d.textureType == MTLTextureTypeTextureBuffer) {
         self = [super init];
         if (!self) return nil;
@@ -2138,7 +2133,10 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
         viewUsage &= ~MTLTextureUsageShaderWrite;
     }
 
-    MTLTextureSwizzleChannels effSwz = gm_compose_swizzles(_swz, swizzle);
+    rdna4swz_t composed;
+    if (!rdna4swz_compose(gm_texture_swizzle(_swz), gm_texture_swizzle(swizzle), &composed) ||
+        !rdna4swz_check(composed, root->_usage, 0, true, NULL)) return nil;
+    MTLTextureSwizzleChannels effSwz = MTLTextureSwizzleChannelsMake(composed.r, composed.g, composed.b, composed.a);
     RDNA4Texture *v = [[RDNA4Texture alloc] init];
     if (!v) return nil;
     v->_dev = _dev;

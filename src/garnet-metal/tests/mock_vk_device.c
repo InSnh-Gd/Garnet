@@ -1174,15 +1174,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_release_captured_pipeline_data(
 static VKAPI_ATTR void VKAPI_CALL mv_pd_fmt_props(VkPhysicalDevice pd, VkFormat fmt, VkFormatProperties *p) {
     (void)pd;
     memset(p, 0, sizeof(*p));
-    if (fmt == (VkFormat)1000470001 && g_mock && g_mock->omit_a8_unorm) {
-        return;
-    }
     p->optimalTilingFeatures =
         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
         VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
         VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
         VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
         VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+    if (fmt == (VkFormat)1000470001 && !(g_mock && g_mock->omit_a8_storage))
+        p->optimalTilingFeatures |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
 }
 
 void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {

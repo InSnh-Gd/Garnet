@@ -60,6 +60,7 @@ typedef struct {
     gm_stage_tex_meta_t tex_meta[GM_STAGE_MAX_TEXS];
     uint64_t            tex_mask_lo;
     uint64_t            tex_mask_hi;
+    uint64_t            storage_alpha_mask[2];
     uint64_t            samp_res_ids[GM_STAGE_MAX_SAMPS];
     uint32_t            samp_mask;
     uint32_t            tg_lengths[32];

@@ -40,7 +40,7 @@ typedef struct {
     bool            disable_unified_layout_feat;
     bool            omit_deferred_host_ops;
     bool            omit_pipeline_library;
-    bool            omit_a8_unorm;
+    bool            omit_a8_storage;
     bool            omit_coop_matrix_maint1;
     bool            omit_bf16_dot_product;
     bool            expose_lazy_mem_type;

@@ -97,6 +97,146 @@ bool gm_spv_alpha_to_red(const uint32_t *words, size_t *count, uint32_t attachme
     return true;
 }
 
+/* The ABI indexes all storage images through one descriptor array. Its parallel
+ * format table follows the same index, including indirect handles and mip runs. */
+bool gm_spv_storage_alpha(const uint32_t *words, size_t *count, uint32_t **patched) {
+    *patched = NULL;
+    if (*count < 5 || *count > GM_XLATE_MAX_SPV / 4 || words[0] != GM_SPV_MAGIC) return false;
+    size_t entries = 0, accesses = 0, annotations = 0, functions = 0;
+    for (size_t pos = 5; pos < *count;) {
+        uint32_t op = words[pos] & 0xffff, wc = words[pos] >> 16;
+        if (!wc || wc > *count - pos) return false;
+        if (op == 15) entries++;
+        if (op == 98 || op == 99) accesses++;
+        if (!annotations && op >= 19 && op <= 39) annotations = pos;
+        if (!functions && op == 54) functions = pos;
+        pos += wc;
+    }
+    if (!accesses) return true;
+    gm_spv_mod_t m;
+    if (!annotations || !functions || gm_spv_parse(words, *count, &m, NULL, 0)) return false;
+    uint32_t uint_type = 0, bool_type = 0, bool_vec = 0, vec_type = 0;
+    bool heap = false;
+    for (uint32_t id = 1; id < m.bound; id++) {
+        const gm_spv_id_t *v = &m.id[id];
+        if (v->op == 21 && v->width == 32 && !v->signedness) uint_type = id;
+        if (v->op == 20) bool_type = id;
+        if (v->op == 23 && v->n == 4 && v->elem < m.bound && m.id[v->elem].op == 20) bool_vec = id;
+        if (v->op == 23 && v->n == 4 && v->elem < m.bound && m.id[v->elem].op == 22 &&
+            m.id[v->elem].width == 32) vec_type = id;
+        if (v->op == 59 && v->set == 1 && v->binding == RDNA4X_V4_HEAP_BINDING_STORAGE_IMAGES) heap = true;
+    }
+    if (!heap || !vec_type) { gm_spv_free(&m); return true; }
+    uint32_t next = m.bound;
+    size_t cap = *count + entries + 64 + accesses * 40;
+    uint32_t *out = NULL, *index = NULL;
+    bool ok = false;
+    if (!uint_type || next > GM_SPV_MAX_ID_BOUND - 16 || accesses > (GM_SPV_MAX_ID_BOUND - next - 16) / 8) goto done;
+    out = malloc(cap * sizeof(*out));
+    index = calloc(next, sizeof(*index));
+    if (!out || !index) goto done;
+    bool add_bool = !bool_type;
+    if (add_bool) bool_type = next++;
+    bool add_bool_vec = !bool_vec && words[1] < 0x10400;
+    if (add_bool_vec) bool_vec = next++;
+    uint32_t array = next++, block = next++, block_ptr = next++, word_ptr = next++, table = next++;
+    uint32_t zero = next++, zeros = next++;
+    size_t used = 5, changed = 0;
+    memcpy(out, words, 5 * sizeof(*out));
+#define EMIT(op, ...) do { const uint32_t args[] = {__VA_ARGS__}; \
+    out[used++] = (uint32_t)((1 + sizeof(args)/sizeof(*args)) << 16) | (op); \
+    memcpy(out + used, args, sizeof(args)); used += sizeof(args)/sizeof(*args); } while (0)
+    for (size_t pos = 5; pos < *count;) {
+        const uint32_t *i = words + pos;
+        uint32_t wc = i[0] >> 16, op = i[0] & 0xffff;
+        if (pos == annotations) {
+            EMIT(71, array, 6, 4);                    /* ArrayStride */
+            EMIT(72, block, 0, 35, 0);                /* Offset */
+            EMIT(72, block, 0, 24);                   /* NonWritable */
+            EMIT(71, block, 2);                       /* Block */
+            EMIT(71, table, 34, 1);                   /* DescriptorSet */
+            EMIT(71, table, 33, GM_A8_FORMAT_BINDING);
+        }
+        if (pos == functions) {
+            if (add_bool) EMIT(20, bool_type);
+            if (add_bool_vec) EMIT(23, bool_vec, bool_type, 4);
+            EMIT(29, array, uint_type);               /* OpTypeRuntimeArray */
+            EMIT(30, block, array);
+            EMIT(32, block_ptr, 12, block);           /* StorageBuffer */
+            EMIT(32, word_ptr, 12, uint_type);
+            EMIT(59, block_ptr, table, 12);
+            EMIT(43, uint_type, zero, 0);
+            EMIT(46, vec_type, zeros);                /* OpConstantNull */
+        }
+        if (op == 15 && words[1] >= 0x10400) {
+            if (wc == UINT16_MAX) goto done;
+            memcpy(out + used, i, wc * sizeof(*out));
+            out[used] += 1u << 16;
+            used += wc;
+            out[used++] = table;
+        } else {
+            if ((op == 65 || op == 66) && wc == 5 && i[2] < m.bound && i[3] < m.bound && i[4] < m.bound &&
+                m.id[i[3]].set == 1 && m.id[i[3]].binding == RDNA4X_V4_HEAP_BINDING_STORAGE_IMAGES)
+                index[i[2]] = i[4];
+            if (op == 61 && wc >= 4 && i[1] < m.bound && i[2] < m.bound && i[3] < m.bound) {
+                const gm_spv_id_t *image = &m.id[i[1]];
+                if (image->op == 25 && image->sampled == 2 && image->elem == m.id[vec_type].elem)
+                    index[i[2]] = index[i[3]];
+            }
+            if (op == 83 && wc == 4 && i[2] < m.bound && i[3] < m.bound) index[i[2]] = index[i[3]];
+            bool read = op == 98;
+            uint32_t image = read && wc >= 5 ? i[3] : op == 99 && wc >= 4 ? i[1] : 0;
+            if (image && image < m.bound && index[image]) {
+                uint32_t ptr = next++, flag = next++, cond = next++, converted = next++;
+                EMIT(65, word_ptr, ptr, table, zero, index[image]);
+                EMIT(61, uint_type, flag, ptr);
+                EMIT(171, bool_type, cond, flag, zero); /* OpINotEqual */
+                uint32_t raw = read ? next++ : i[3];
+                if (read) {
+                    if (i[1] != vec_type) goto done;
+                    memcpy(out + used, i, wc * sizeof(*out));
+                    out[used + 2] = raw;
+                    used += wc;
+                    EMIT(79, vec_type, converted, zeros, raw, 0, 0, 0, 4);
+                } else {
+                    EMIT(79, vec_type, converted, raw, raw, 3, 1, 2, 3);
+                }
+                uint32_t value = read ? i[2] : next++;
+                /* SPIR-V before 1.4 requires a vector condition for a vector result. */
+                if (words[1] < 0x10400) {
+                    uint32_t pred = next++;
+                    EMIT(80, bool_vec, pred, cond, cond, cond, cond);
+                    cond = pred;
+                }
+                EMIT(169, vec_type, value, cond, converted, raw);
+                if (!read) {
+                    memcpy(out + used, i, wc * sizeof(*out));
+                    out[used + 3] = value;
+                    used += wc;
+                }
+                changed++;
+            } else {
+                memcpy(out + used, i, wc * sizeof(*out));
+                used += wc;
+            }
+        }
+        pos += wc;
+    }
+#undef EMIT
+    if (changed) {
+        out[3] = next;
+        *count = used;
+        *patched = out;
+        out = NULL;
+    }
+    ok = true;
+done:
+    free(index);
+    free(out);
+    gm_spv_free(&m);
+    return ok;
+}
+
 void gm_spv_free(gm_spv_mod_t *mod) {
     if (!mod) return;
     if (mod->id) {

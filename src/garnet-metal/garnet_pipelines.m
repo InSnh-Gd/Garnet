@@ -508,6 +508,8 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
         return nil;
     }
 
+    if (vsSpv && !(vsSpv = rdna4_storage_alpha_shader(vsSpv, err))) return nil;
+    if (fsSpv && !(fsSpv = rdna4_storage_alpha_shader(fsSpv, err))) return nil;
     if (fsSpv && !(fsSpv = rdna4_fragment_attachment_exports(fsSpv, d.colorAttachments, err))) return nil;
 
     /* Parse unified render_pair metadata (or merge separate VS + FS ABI v4 plans). */

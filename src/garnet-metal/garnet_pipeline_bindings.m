@@ -20,11 +20,11 @@ static RDNA4Texture      *g_dummyTexW = nil;
 static RDNA4SamplerState *g_dummySmpState = nil;
 static VkBufferView       g_dummyTexelViews[3] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
 static VkDescriptorSetLayout g_bindlessLayout = VK_NULL_HANDLE;
-static VkDescriptorPool      g_bindlessPool = VK_NULL_HANDLE;
 static VkDescriptorSet       g_bindlessSet = VK_NULL_HANDLE;
 static _Atomic uintptr_t     g_bindlessSetFast = 0u;
 static rdna4x_v4_heap_caps_t g_bindlessCaps;
 static gm_bindless_heap_t    g_levelRunHeap;
+static RDNA4Buffer          *g_storageFormats;
 static BOOL                  g_levelRunReady = NO;
 static pthread_mutex_t       g_bindMu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -210,27 +210,37 @@ static void gm_ensure_bindless_locked(void) {
     uint32_t maxSTexel  = dl->maxDescriptorSetUpdateAfterBindStorageImages ?: 4096u;
     g_bindlessCaps = rdna4x_v4_clamp_heap_caps(maxSampled, maxStorage, maxSamps, maxUTexel, maxSTexel);
 
-    VkDescriptorSetLayoutBinding bindings[RDNA4X_V4_HEAP_BINDING_COUNT];
-    VkDescriptorBindingFlags bflags[RDNA4X_V4_HEAP_BINDING_COUNT];
+    _Static_assert(GM_A8_FORMAT_BINDING == RDNA4X_V4_HEAP_BINDING_COUNT, "private binding overlaps translator heap");
+    const uint32_t count = RDNA4X_V4_HEAP_BINDING_COUNT + 1;
+    VkDescriptorSetLayoutBinding bindings[RDNA4X_V4_HEAP_BINDING_COUNT + 1];
+    VkDescriptorBindingFlags bflags[RDNA4X_V4_HEAP_BINDING_COUNT + 1] = {0};
     rdna4x_v4_heap_layout_bindings(&g_bindlessCaps, bindings, bflags);
-
+    bindings[GM_A8_FORMAT_BINDING] = (VkDescriptorSetLayoutBinding){
+        .binding = GM_A8_FORMAT_BINDING, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL,
+    };
     VkDescriptorSetLayoutBindingFlagsCreateInfo bfci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
-        .bindingCount = RDNA4X_V4_HEAP_BINDING_COUNT,
+        .bindingCount = count,
         .pBindingFlags = bflags,
     };
     VkDescriptorSetLayoutCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         .pNext = &bfci,
         .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
-        .bindingCount = RDNA4X_V4_HEAP_BINDING_COUNT,
+        .bindingCount = count,
         .pBindings = bindings,
     };
-    if (vk->create_descriptor_set_layout(RDNA4R.dev, &dci, NULL, &g_bindlessLayout) != VK_SUCCESS)
+    RDNA4Buffer *formats = [[RDNA4Buffer alloc] initWithDevice:nil length:g_bindlessCaps.storage_images * sizeof(uint32_t)
+        options:MTLResourceStorageModeShared error:NULL];
+    if (!formats || !formats->_ptr) return;
+    rdna4_buf_reg_remove(formats);
+    VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+    if (vk->create_descriptor_set_layout(RDNA4R.dev, &dci, NULL, &layout) != VK_SUCCESS)
         return;
 
-    VkDescriptorPoolSize ps[RDNA4X_V4_HEAP_BINDING_COUNT];
-    for (uint32_t i = 0u; i < RDNA4X_V4_HEAP_BINDING_COUNT; ++i) {
+    VkDescriptorPoolSize ps[RDNA4X_V4_HEAP_BINDING_COUNT + 1];
+    for (uint32_t i = 0u; i < count; ++i) {
         ps[i] = (VkDescriptorPoolSize){
             .type = bindings[i].descriptorType,
             .descriptorCount = bindings[i].descriptorCount,
@@ -240,27 +250,41 @@ static void gm_ensure_bindless_locked(void) {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
         .maxSets = 1u,
-        .poolSizeCount = RDNA4X_V4_HEAP_BINDING_COUNT,
+        .poolSizeCount = count,
         .pPoolSizes = ps,
     };
-    if (vk->create_descriptor_pool(RDNA4R.dev, &pci, NULL, &g_bindlessPool) != VK_SUCCESS)
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    if (vk->create_descriptor_pool(RDNA4R.dev, &pci, NULL, &pool) != VK_SUCCESS) {
+        vk->destroy_descriptor_set_layout(RDNA4R.dev, layout, NULL);
         return;
+    }
 
     VkDescriptorSetAllocateInfo ai = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .descriptorPool = g_bindlessPool,
+        .descriptorPool = pool,
         .descriptorSetCount = 1u,
-        .pSetLayouts = &g_bindlessLayout,
+        .pSetLayouts = &layout,
     };
-    (void)vk->allocate_descriptor_sets(RDNA4R.dev, &ai, &g_bindlessSet);
-    if (g_bindlessSet != VK_NULL_HANDLE) {
-        if (!g_levelRunReady && g_bindlessCaps.level_run_count > 0u) {
-            if (gm_bindless_heap_init(&g_levelRunHeap, g_bindlessCaps.level_run_count + 1u) == 0) {
-                g_levelRunReady = YES;
-            }
-        }
-        atomic_store_explicit(&g_bindlessSetFast, (uintptr_t)g_bindlessSet, memory_order_release);
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (vk->allocate_descriptor_sets(RDNA4R.dev, &ai, &set) != VK_SUCCESS) {
+        vk->destroy_descriptor_pool(RDNA4R.dev, pool, NULL);
+        vk->destroy_descriptor_set_layout(RDNA4R.dev, layout, NULL);
+        return;
     }
+    g_storageFormats = formats;
+    g_bindlessLayout = layout;
+    g_bindlessSet = set;
+    VkDescriptorBufferInfo info = {g_storageFormats->_buf, g_storageFormats->_vkoff, g_storageFormats->_len};
+    VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_bindlessSet,
+        .dstBinding = GM_A8_FORMAT_BINDING, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .descriptorCount = 1, .pBufferInfo = &info};
+    vk->update_descriptor_sets(RDNA4R.dev, 1, &write, 0, NULL);
+    if (!g_levelRunReady && g_bindlessCaps.level_run_count > 0u) {
+        if (gm_bindless_heap_init(&g_levelRunHeap, g_bindlessCaps.level_run_count + 1u) == 0) {
+            g_levelRunReady = YES;
+        }
+    }
+    atomic_store_explicit(&g_bindlessSetFast, (uintptr_t)set, memory_order_release);
 }
 
 GARNET_INTERNAL VkDescriptorSetLayout rdna4_v4_bindless_layout(void) {
@@ -282,7 +306,7 @@ GARNET_INTERNAL VkDescriptorSet rdna4_v4_bindless_set(void) {
 }
 
 GARNET_INTERNAL void rdna4_v4_bindless_write_texture_ex(uint32_t slot, VkImageView sampledView,
-                                                        VkImageLayout layout, VkImageView storageView) {
+                                                        VkImageLayout layout, VkImageView storageView, BOOL alphaInRed) {
     if (!RDNA4R.ok || (sampledView == VK_NULL_HANDLE && storageView == VK_NULL_HANDLE)) return;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     if (!vk->update_descriptor_sets) return;
@@ -312,6 +336,7 @@ GARNET_INTERNAL void rdna4_v4_bindless_write_texture_ex(uint32_t slot, VkImageVi
             };
         }
         if (storageView != VK_NULL_HANDLE && slot < g_bindlessCaps.storage_images) {
+            ((uint32_t *)g_storageFormats->_ptr)[slot] = alphaInRed;
             writes[nw++] = (VkWriteDescriptorSet){
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 .dstSet = g_bindlessSet,
@@ -331,14 +356,14 @@ GARNET_INTERNAL void rdna4_v4_bindless_write_texture_ex(uint32_t slot, VkImageVi
 
 GARNET_INTERNAL void rdna4_v4_bindless_write_texture(uint32_t slot, VkImageView view,
                                                      VkImageLayout layout, BOOL hasStorage) {
-    rdna4_v4_bindless_write_texture_ex(slot, view, layout, hasStorage ? view : VK_NULL_HANDLE);
+    rdna4_v4_bindless_write_texture_ex(slot, view, layout, hasStorage ? view : VK_NULL_HANDLE, NO);
 }
 
 GARNET_INTERNAL void rdna4_v4_bindless_write_storage_slot(uint32_t slot, VkImageView storageView) {
-    rdna4_v4_bindless_write_texture_ex(slot, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL, storageView);
+    rdna4_v4_bindless_write_texture_ex(slot, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL, storageView, NO);
 }
 
-GARNET_INTERNAL uint32_t rdna4_v4_bindless_alloc_level_run(const VkImageView *views, uint32_t count,
+GARNET_INTERNAL uint32_t rdna4_v4_bindless_alloc_level_run(const VkImageView *views, uint32_t count, BOOL alphaInRed,
                                                            uint64_t completedSerial, uint32_t *outRunId) {
     if (outRunId) *outRunId = 0u;
     if (!RDNA4R.ok || !views || count == 0u) return 0u;
@@ -358,6 +383,7 @@ GARNET_INTERNAL uint32_t rdna4_v4_bindless_alloc_level_run(const VkImageView *vi
             uint32_t nw = 0u;
             for (uint32_t lv = 0u; lv < count; ++lv) {
                 if (views[lv] == VK_NULL_HANDLE || base + lv >= g_bindlessCaps.storage_images) continue;
+                ((uint32_t *)g_storageFormats->_ptr)[base + lv] = alphaInRed;
                 infos[nw] = (VkDescriptorImageInfo){
                     .imageView = views[lv],
                     .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
@@ -711,6 +737,11 @@ GARNET_INTERNAL BOOL rdna4_v4_create_set0_and_layout_ex(const rdna4x_v4_bind_pla
 
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     const BOOL useDescBuf = (allowDescBuf && gm_v4_plan_uses_desc_buf(plan)) ? YES : NO;
+    VkDescriptorSetLayout blLayout = useDescBuf ? VK_NULL_HANDLE : rdna4_v4_bindless_layout();
+    if (plan->uses_bindless_heap && !blLayout) {
+        if (err) *err = rdna4_err(86, @"bindless descriptor heap unavailable");
+        return NO;
+    }
     uint32_t maxPush = RDNA4R.maxPushDesc ? RDNA4R.maxPushDesc : 32u;
     BOOL usePush = (!useDescBuf && RDNA4R.pushDescExt && RDNA4R.cmdPushDescSet &&
                     rdna4x_v4_can_use_push_desc(1, maxPush, plan)) ? YES : NO;
@@ -793,7 +824,6 @@ GARNET_INTERNAL BOOL rdna4_v4_create_set0_and_layout_ex(const rdna4x_v4_bind_pla
         return NO;
     }
 
-    VkDescriptorSetLayout blLayout = useDescBuf ? VK_NULL_HANDLE : rdna4_v4_bindless_layout();
     VkDescriptorSetLayout setLayouts[2] = { dsl, blLayout };
     uint32_t nSetLayouts = (blLayout != VK_NULL_HANDLE) ? 2u : 1u;
 
@@ -2189,7 +2219,7 @@ GARNET_INTERNAL void rdna4_each_tex(const void *pb, uint32_t npb, const RDNA4Sta
         if (!bit) continue;
         RDNA4Texture *t = st->tex[i];
         if (!t) continue;
-        BOOL writable = ((t->_usage & MTLTextureUsageShaderWrite) != 0);
+        BOOL writable = rdna4_texture_shader_writable(t);
         VkImageLayout lay = writable ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         cb(t, lay, writable);
     }
@@ -2211,7 +2241,7 @@ GARNET_INTERNAL void rdna4_argument_stage_resources(NSMutableSet *resources, NSM
         if (!bit) continue;
         RDNA4Texture *t = st->tex[i];
         if (t && resources) [resources addObject:t];
-        if (t && writable && (t->_usage & MTLTextureUsageShaderWrite)) [writable addObject:t];
+        if (t && writable && rdna4_texture_shader_writable(t)) [writable addObject:t];
     }
     if ([extra isKindOfClass:NSSet.class] && resources) [resources unionSet:(NSSet *)extra];
 }

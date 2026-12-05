@@ -1221,7 +1221,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     while (root && root->_parentTex) root = root->_parentTex;
     if ([_passAtts containsObject:t] || (root && [_passAtts containsObject:root])) return;
     RDNA4Texture *trk = root ? root : t;
-    const BOOL writable = ((t->_usage & MTLTextureUsageShaderWrite) != 0);
+    const BOOL writable = rdna4_texture_shader_writable(t);
     if (writable) _hasStorageWrite = YES;
     const VkImageLayout semWant = writable
         ? VK_IMAGE_LAYOUT_GENERAL
@@ -1743,7 +1743,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     if (t) {
         [_cb rdna4Retain:t];
         [_cb rdna4TouchLinearTexture:t];
-        if (t->_usage & MTLTextureUsageShaderWrite) [_cb rdna4IOWritten:t];
+        if (rdna4_texture_shader_writable(t)) [_cb rdna4IOWritten:t];
         [self rdna4TransitionBoundTexture:t];
     }
     uint64_t rid = t ? rdna4_v4_texture_resource_id(t) : 0ull;
@@ -1925,7 +1925,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     if (t) {
         [_cb rdna4Retain:t];
         [_cb rdna4TouchLinearTexture:t];
-        if (t->_usage & MTLTextureUsageShaderWrite) [_cb rdna4IOWritten:t];
+        if (rdna4_texture_shader_writable(t)) [_cb rdna4IOWritten:t];
         [self rdna4TransitionBoundTexture:t];
     }
     uint64_t rid = t ? rdna4_v4_texture_resource_id(t) : 0ull;

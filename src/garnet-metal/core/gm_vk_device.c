@@ -1634,6 +1634,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         /* VK_FORMAT_A8_UNORM_KHR / VK_FORMAT_A8_UNORM = 1000470001 (Vulkan 1.4 / VK_KHR_maintenance5). */
         d->vk.get_pd_format_properties(d->pd, (VkFormat)1000470001, &a8fp);
         const VkFormatFeatureFlags a8_need =
+            VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT |

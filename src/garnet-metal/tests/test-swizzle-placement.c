@@ -156,6 +156,11 @@ static void test_swizzle(void) {
     CHECK("swz check refuses bad enum even on view",
           !rdna4swz_check((rdna4swz_t){ 2, 3, 4, 6 }, RDNA4SWZ_USE_READ, 0, 1, &why) && why != NULL,
           "why=%s", why ? why : "");
+    const rdna4swz_t invalid[] = {{6, 3, 4, 5}, {2, 6, 4, 5}, {2, 3, 255, 5}, {2, 3, 4, 6}};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        CHECK("invalid descriptor channel", !rdna4swz_check(invalid[i], RDNA4SWZ_USE_READ, 0, 0, NULL),
+              "channel=%zu", i);
+    }
 }
 
 static void test_placement_heap(void) {

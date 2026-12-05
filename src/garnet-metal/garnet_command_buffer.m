@@ -1404,6 +1404,36 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     return (wr == VK_SUCCESS) ? 0 : -1;
 }
 
+/* The queue lock protects the pending tail and the registration of its first waiter. */
+static dispatch_group_t gm_cb_submission_group_locked(RDNA4CommandBuffer *cb) {
+    if (!cb->_deferredSubmission) {
+        cb->_deferredSubmission = dispatch_group_create();
+        dispatch_group_enter(cb->_deferredSubmission);
+    }
+    return cb->_deferredSubmission;
+}
+
+static void gm_cb_submitted_locked(RDNA4CommandBuffer *cb) {
+    if (!cb->_submissionOrder && cb->_q->_lastOrderedCommit == cb) cb->_q->_lastOrderedCommit = nil;
+    cb->_submissionPending = false;
+    if (cb->_deferredSubmission) dispatch_group_leave(cb->_deferredSubmission);
+}
+
+static void gm_cb_submitted(RDNA4CommandBuffer *cb) {
+    if (!cb->_q) return;
+    pthread_mutex_lock(&cb->_q->_commitMu);
+    gm_cb_submitted_locked(cb);
+    pthread_mutex_unlock(&cb->_q->_commitMu);
+}
+
+static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
+    if (!cb->_submissionPending) return;
+    pthread_mutex_lock(&cb->_q->_commitMu);
+    dispatch_group_t group = cb->_submissionPending ? gm_cb_submission_group_locked(cb) : nil;
+    pthread_mutex_unlock(&cb->_q->_commitMu);
+    if (group) dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+}
+
 - (BOOL)rdna4Finish:(NSError **)err {
     RDNA4CommandQueue *queue = _q;
     dispatch_group_t prior = nil;
@@ -1414,16 +1444,18 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     }
     BOOL segmented = queue && RDNA4R.ok && _eventSegments.count;
     if (queue) {
-        _deferredSubmission = dispatch_group_create();
-        dispatch_group_enter(_deferredSubmission);
-        _submissionOrder = segmented ? dispatch_group_create() : _deferredSubmission;
-        if (segmented) dispatch_group_enter(_submissionOrder);
+        if (segmented) {
+            _submissionOrder = dispatch_group_create();
+            dispatch_group_enter(_submissionOrder);
+        }
         pthread_mutex_lock(&queue->_commitMu);
-        prior = queue->_lastOrderedCommit;
-        queue->_lastOrderedCommit = _submissionOrder;
+        RDNA4CommandBuffer *tail = queue->_lastOrderedCommit;
+        if (tail) prior = tail->_submissionOrder ?: gm_cb_submission_group_locked(tail);
+        _submissionPending = true;
+        queue->_lastOrderedCommit = self;
         pthread_mutex_unlock(&queue->_commitMu);
     }
-    BOOL deferred = segmented || (prior && dispatch_group_wait(prior, DISPATCH_TIME_NOW));
+    BOOL deferred = segmented || prior != nil;
     if (deferred) {
         _retireDoneSem = dispatch_semaphore_create(0);
         _asyncCommitted = YES;
@@ -1435,7 +1467,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     if (deferred) {
         dispatch_block_t submit = ^{
             if (![self rdna4SubmitCommitted:NULL]) {
-                dispatch_group_leave(self->_deferredSubmission);
+                gm_cb_submitted(self);
                 [self rdna4RetireCompleted];
             }
         };
@@ -1445,7 +1477,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
         return YES;
     }
     BOOL submitted = [self rdna4SubmitCommitted:err];
-    if (!submitted && _deferredSubmission) dispatch_group_leave(_deferredSubmission);
+    if (!submitted) gm_cb_submitted(self);
     return submitted;
 }
 
@@ -1628,8 +1660,8 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
             if (!_scheduleAfterPublish) _core.status = GM_CB_STATUS_SCHEDULED;
             pthread_mutex_lock(&_q->_commitMu);
             [self rdna4ChainIOSurfaceHandoff];
+            gm_cb_submitted_locked(self);
             pthread_mutex_unlock(&_q->_commitMu);
-            dispatch_group_leave(_deferredSubmission);
             if (!_scheduleAfterPublish && _scheduledHandlers.count) {
                 NSArray *handlers = [_scheduledHandlers copy];
                 [_scheduledHandlers removeAllObjects];
@@ -1898,15 +1930,16 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
             if (_core.signal_val != 0ull) {
                 [_q rdna4EnqueueTimelineRetire:self signalVal:_core.signal_val
                                      isCompute:_core.uses_compute_queue ? YES : NO];
+                gm_cb_submitted_locked(self);
                 pthread_mutex_unlock(&_q->_commitMu);
             } else {
+                gm_cb_submitted_locked(self);
                 pthread_mutex_unlock(&_q->_commitMu);
                 dispatch_queue_t retireQ = gm_cb_retire_dispatch_queue();
                 dispatch_async(retireQ, ^{
                     [self rdna4RetireCompletedOnQueue:retireQ];
                 });
             }
-            if (_deferredSubmission) dispatch_group_leave(_deferredSubmission);
             if (schedH) {
                 for (MTLCommandBufferHandler h in schedH) h((id<MTLCommandBuffer>)self);
                 dispatch_semaphore_signal(_schedDoneSem);
@@ -1920,7 +1953,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     _gpuStart = (_kernelEnd > 0.0) ? _kernelEnd : 1e-6;
 
     if (!_scheduleAfterPublish) {
-        if (_deferredSubmission) dispatch_group_leave(_deferredSubmission);
+        gm_cb_submitted(self);
         for (MTLCommandBufferHandler h in _scheduledHandlers) h((id<MTLCommandBuffer>)self);
         [_scheduledHandlers removeAllObjects];
     }
@@ -1931,7 +1964,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
         pthread_mutex_lock(&_q->_commitMu);
         if (!_iosHandoff) [self rdna4ChainIOSurfaceHandoff];
     }
-    if (_deferredSubmission && _scheduleAfterPublish) dispatch_group_leave(_deferredSubmission);
+    if (_q && _scheduleAfterPublish) gm_cb_submitted_locked(self);
     dispatch_async(retireQ, ^{
         [self rdna4RetireCompletedOnQueue:retireQ];
     });
@@ -1956,7 +1989,12 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     _retiring = YES;
     _retireThread = pthread_self();
     pthread_mutex_unlock(&_retireMu);
-    if (_submissionOrder && _submissionOrder != _deferredSubmission) dispatch_group_leave(_submissionOrder);
+    if (_submissionOrder) {
+        pthread_mutex_lock(&_q->_commitMu);
+        if (_q->_lastOrderedCommit == self) _q->_lastOrderedCommit = nil;
+        dispatch_group_leave(_submissionOrder);
+        pthread_mutex_unlock(&_q->_commitMu);
+    }
     if (_priorIOSurfaceHandoff) dispatch_group_wait(_priorIOSurfaceHandoff, DISPATCH_TIME_FOREVER);
 
     const BOOL hasSurfaceTransfers = _hasIOSWritebacks || _hasIOSUploads;
@@ -2295,7 +2333,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
 
 - (void)waitUntilScheduled {
     if (!_committed) [self commit];
-    if (_deferredSubmission) dispatch_group_wait(_deferredSubmission, DISPATCH_TIME_FOREVER);
+    gm_cb_wait_submission(self);
     if (_iosHandoff) {
         pthread_mutex_lock(&_retireMu);
         BOOL retiringHere = _retiring && _retireThread && pthread_equal(pthread_self(), _retireThread);
@@ -2308,7 +2346,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
 
 - (void)waitUntilCompleted {
     if (!_committed) [self commit];
-    if (_deferredSubmission) dispatch_group_wait(_deferredSubmission, DISPATCH_TIME_FOREVER);
+    gm_cb_wait_submission(self);
     if (_asyncCommitted && _retireDoneSem) {
         pthread_mutex_lock(&_retireMu);
         BOOL retiringHere = _retiring && _retireThread && pthread_equal(pthread_self(), _retireThread);
