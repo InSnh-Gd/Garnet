@@ -127,6 +127,14 @@ inline bool telemetry_v2_enabled(const GarnetMetalOps *ops) {
            ops->get_telemetry_v2 != nullptr;
 }
 
+inline bool telemetry_v3_enabled(const GarnetMetalOps *ops) {
+    return ops != nullptr &&
+           ops->abi >= 7u &&
+           ops->size >= GARNET_METAL_OPS_V7 &&
+           cap_has(ops, GARNET_CAP_TELEMETRY_V3) &&
+           ops->get_telemetry_v3 != nullptr;
+}
+
 inline bool submitter_enabled(const GarnetMetalOps *ops) {
     return ops != nullptr &&
            ops->abi >= 6u &&

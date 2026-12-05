@@ -28,7 +28,8 @@ constexpr uint32_t kOpsCaps  = GARNET_CAP_VHOOK |
                                GARNET_CAP_NATIVE_OPEN |
                                GARNET_CAP_PRE_REGISTER |
                                GARNET_CAP_TELEMETRY |
-                               GARNET_CAP_TELEMETRY_V2;
+                               GARNET_CAP_TELEMETRY_V2 |
+                               GARNET_CAP_TELEMETRY_V3;
 
 constexpr uint64_t kKernelMin = 0xFFFFFF8000000000ull;
 

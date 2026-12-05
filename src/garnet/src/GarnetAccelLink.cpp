@@ -686,6 +686,13 @@ int32_t op_submitter_client_memory(void *, void *token, uint32_t type,
     return static_cast<int32_t>(rc);
 }
 
+int32_t op_get_telemetry_v3(void *ctx, GarnetTelemetryV3 *out) {
+    if (!ctx || !out) return static_cast<int32_t>(kIOReturnBadArgument);
+    auto *d = static_cast<Dev *>(ctx);
+    if (d->magic != kDevMagic) return static_cast<int32_t>(kIOReturnBadArgument);
+    return amdgpu::telemetry_v3_read(out);
+}
+
 const GarnetMetalOps gOps = {
     /* magic        */ GARNET_METAL_OPS_MAGIC,
     /* abi          */ GARNET_METAL_ABI,
@@ -718,6 +725,7 @@ const GarnetMetalOps gOps = {
     /* sub_close    */ &op_submitter_close,
     /* sub_extmeth  */ &op_submitter_external_method,
     /* sub_clmem    */ &op_submitter_client_memory,
+    /* get_telem_v3 */ &op_get_telemetry_v3,
 };
 
 const GarnetMetalOps gOpsOff = {
@@ -752,6 +760,7 @@ const GarnetMetalOps gOpsOff = {
     /* sub_close    */ &op_submitter_close,
     /* sub_extmeth  */ &op_submitter_external_method,
     /* sub_clmem    */ &op_submitter_client_memory,
+    /* get_telem_v3 */ &op_get_telemetry_v3,
 };
 
 } // namespace

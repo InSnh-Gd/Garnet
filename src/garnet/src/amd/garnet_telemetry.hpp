@@ -21,6 +21,7 @@ void telemetry_v2_quiesce();
 void telemetry_v2_teardown();
 
 void telemetry_v2_update_vram(uint64_t realVramBytes, uint64_t poolFreeBytes, uint64_t poolUsedBytes);
+void telemetry_v2_update_vram_largest_free(uint64_t largestFreeBytes, uint64_t slabFreeBytes = 0ull);
 void telemetry_v2_sync_vram(const BringupContext *ctx);
 void telemetry_v2_add_sys(uint64_t bytes);
 void telemetry_v2_sub_sys(uint64_t bytes);
@@ -28,5 +29,6 @@ void telemetry_v2_sub_sys(uint64_t bytes);
 // Strictly lockless (<100 ns): seqlock read + atomic memory counters + non-blocking
 // async refresh kickoff when snapshot age >= 1 s.
 int32_t telemetry_v2_read(GarnetTelemetryV2 *out);
+int32_t telemetry_v3_read(GarnetTelemetryV3 *out);
 
 } // namespace amdgpu

@@ -2628,15 +2628,23 @@ IOReturn n1c_sdma_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs
 
     Session *s = session_acquire(ref);
     if (!s) return kIOReturnNotOpen;
+    const uint32_t sessSlot = ref.slot;
+    const uint32_t sessId = s->id;
     IOLockUnlock(s->lock);
 
     if (!gCtx || !gCtx->dev) return kIOReturnNotReady;
     const uint64_t cappedNs = wait_timeout_ns(timeoutNs);
     const uint64_t timeoutUs = (cappedNs + 999ull) / 1000ull;
+    const uint64_t t0Ns = mono_now_ns();
     bool busy = false;
     uint64_t retired = 0ull, emitted = 0ull;
     const kern_return_t kr = gSdmaUserRings.waitSeq(
         *gCtx->dev, targetSeq, timeoutUs, &busy, &retired, &emitted);
+    if (kr == kIOReturnSuccess && !busy) {
+        const uint64_t t1Ns = mono_now_ns();
+        const uint64_t deltaNs = (t1Ns > t0Ns) ? (t1Ns - t0Ns) : 1000ull;
+        n1c_credit_session_gpu_time(sessSlot, sessId, deltaNs);
+    }
     out[0] = busy ? 1ull : 0ull;
     out[1] = retired;
     out[2] = emitted;

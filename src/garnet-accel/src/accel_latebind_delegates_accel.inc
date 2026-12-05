@@ -32,6 +32,7 @@ struct LateAccelExtra {
 
 struct LateSubmitterExtra {
     task_t                  fTask;
+    uint64_t                fOwningPid;
     void                   *fToken;
     volatile SInt32         fOpened;
     volatile SInt32         fReleasing;
@@ -259,6 +260,8 @@ IOReturn late_sub_open_for_accel(IOService *accelSvc, task_t owningTask,
 
     LateSubmitterExtra *se = sub_extra(sub);
     se->fTask = owningTask;
+    const int pid = proc_selfpid();
+    se->fOwningPid = (pid > 0) ? static_cast<uint64_t>(pid) : 0u;
     __atomic_store_n(&se->fToken, token, __ATOMIC_RELEASE);
     __atomic_store_n(&se->fOpened, 1, __ATOMIC_RELEASE);
 
@@ -381,7 +384,7 @@ void late_sub_free(void *self) {
 
 task_t   late_sub_get_owning_task(const void *self) { return sub_extra_const(self)->fTask; }
 uint64_t late_sub_get_gpu_task(const void *)        { return 0u; }
-uint64_t late_sub_get_owning_pid(const void *)      { return 0u; }
+uint64_t late_sub_get_owning_pid(const void *self)  { return sub_extra_const(self)->fOwningPid; }
 uint64_t late_sub_affected_by_reset(void *, bool, unsigned int) { return 0u; }
 uint64_t late_sub_should_noop(void *)               { return 0u; }
 
@@ -1050,6 +1053,37 @@ void late_stats_write_perf(void *self, OSDictionary *dict, bool reset) {
                 late_dict_set_u64(dict, "inUseVidMemoryBytes", t.vram_used_bytes);
             }
             if (t.valid_mask & GARNET_TELEM2_SYS_USED) late_dict_set_u64(dict, "inUseSysMemoryBytes", t.sys_used_bytes);
+        }
+        if (garnetaccel::telemetry_v3_enabled(gLate.ops)) {
+            GarnetTelemetryV3 t3 {};
+            if (gLate.ops->get_telemetry_v3(gLate.ctx, &t3) == 0 && t3.valid_mask != 0u) {
+                if (t3.valid_mask & GARNET_TELEM3_HOTSPOT_TEMP)
+                    late_dict_set_u64(dict, "Hotspot Temperature(C)", static_cast<uint64_t>(static_cast<int64_t>(t3.hotspot_temp_c)));
+                if (t3.valid_mask & GARNET_TELEM3_VRAM_TEMP)
+                    late_dict_set_u64(dict, "VRAM Temperature(C)", static_cast<uint64_t>(static_cast<int64_t>(t3.vram_temp_c)));
+                if (t3.valid_mask & GARNET_TELEM3_VR_TEMP)
+                    late_dict_set_u64(dict, "VR Temperature(C)", static_cast<uint64_t>(static_cast<int64_t>(t3.vr_temp_c)));
+                if (t3.valid_mask & GARNET_TELEM3_SOCKET_POWER)
+                    late_dict_set_u64(dict, "Socket Power(W)", t3.socket_power_w);
+                if (t3.valid_mask & GARNET_TELEM3_VCN_ACTIVITY)
+                    late_dict_set_u64(dict, "VCN Activity(%)", t3.vcn_activity_pct);
+                if (t3.valid_mask & GARNET_TELEM3_UCLK_ACTIVITY)
+                    late_dict_set_u64(dict, "UCLK Activity(%)", t3.uclk_activity_pct);
+                if (t3.valid_mask & GARNET_TELEM3_FCLK)
+                    late_dict_set_u64(dict, "FCLK(MHz)", t3.fclk_mhz);
+                if (t3.valid_mask & GARNET_TELEM3_SOCCLK)
+                    late_dict_set_u64(dict, "SOCCLK(MHz)", t3.socclk_mhz);
+                if (t3.valid_mask & GARNET_TELEM3_DCLK)
+                    late_dict_set_u64(dict, "DCLK(MHz)", t3.dclk_mhz);
+                if (t3.valid_mask & GARNET_TELEM3_VCLK)
+                    late_dict_set_u64(dict, "VCLK(MHz)", t3.vclk_mhz);
+                if (t3.valid_mask & GARNET_TELEM3_PCIE_LINK) {
+                    late_dict_set_u64(dict, "PCIe Gen", t3.pcie_gen);
+                    late_dict_set_u64(dict, "PCIe Width", t3.pcie_width);
+                }
+                if (t3.valid_mask & GARNET_TELEM3_VRAM_LARGEST_FREE)
+                    late_dict_set_u64(dict, "vramLargestFreeBytes", t3.vram_largest_free_bytes);
+            }
         }
         return;
     }

@@ -265,4 +265,163 @@ constexpr uint64_t vcn_elapsed_ns(uint64_t submitNs, uint64_t retireNs) {
     return (submitNs != 0ull && retireNs > submitNs) ? (retireNs - submitNs) : 0ull;
 }
 
+// ---- Telemetry v3 (ABI 7): extended SMU sensors & largest contiguous VRAM free ----
+struct SmuTelemetryV3Input {
+    bool     layoutVerified  { false };
+    bool     valuesPlausible { false };
+    int32_t  hotspotTempC    { 0 };
+    int32_t  vramTempC       { 0 };
+    int32_t  vrTempC         { 0 };
+    uint32_t socketPowerW    { 0u };
+    uint32_t vcnActivityPct  { 0u };
+    uint32_t uclkActivityPct { 0u };
+    uint32_t fclkMhz         { 0u };
+    uint32_t socclkMhz       { 0u };
+    uint32_t dclkMhz         { 0u };
+    uint32_t vclkMhz         { 0u };
+    uint32_t pcieGen         { 0u };
+    uint32_t pcieWidth       { 0u };
+};
+
+inline bool decode_smu_sample_v3(const SmuTelemetryV3Input &in, GarnetTelemetryV3 *out) {
+    if (!out) return false;
+    *out = GarnetTelemetryV3 {};
+    if (!in.layoutVerified || !in.valuesPlausible) return false;
+
+    uint32_t mask = 0u;
+    if (in.hotspotTempC >= garnetthm::kMinPlausibleTempC &&
+        in.hotspotTempC <= garnetthm::kMaxPlausibleTempC) {
+        out->hotspot_temp_c = in.hotspotTempC;
+        mask |= GARNET_TELEM3_HOTSPOT_TEMP;
+    }
+    if (in.vramTempC >= garnetthm::kMinPlausibleTempC &&
+        in.vramTempC <= garnetthm::kMaxPlausibleTempC) {
+        out->vram_temp_c = in.vramTempC;
+        mask |= GARNET_TELEM3_VRAM_TEMP;
+    }
+    if (in.vrTempC >= garnetthm::kMinPlausibleTempC &&
+        in.vrTempC <= garnetthm::kMaxPlausibleTempC) {
+        out->vr_temp_c = in.vrTempC;
+        mask |= GARNET_TELEM3_VR_TEMP;
+    }
+    if (in.socketPowerW > 0u && in.socketPowerW <= kMaxPlausiblePowerW) {
+        out->socket_power_w = in.socketPowerW;
+        mask |= GARNET_TELEM3_SOCKET_POWER;
+    }
+    if (in.vcnActivityPct <= 100u) {
+        out->vcn_activity_pct = in.vcnActivityPct;
+        mask |= GARNET_TELEM3_VCN_ACTIVITY;
+    }
+    if (in.uclkActivityPct <= 100u) {
+        out->uclk_activity_pct = in.uclkActivityPct;
+        mask |= GARNET_TELEM3_UCLK_ACTIVITY;
+    }
+    if (in.fclkMhz <= kMaxPlausibleClockMhz) {
+        out->fclk_mhz = in.fclkMhz;
+        mask |= GARNET_TELEM3_FCLK;
+    }
+    if (in.socclkMhz <= kMaxPlausibleClockMhz) {
+        out->socclk_mhz = in.socclkMhz;
+        mask |= GARNET_TELEM3_SOCCLK;
+    }
+    if (in.dclkMhz <= kMaxPlausibleClockMhz) {
+        out->dclk_mhz = in.dclkMhz;
+        mask |= GARNET_TELEM3_DCLK;
+    }
+    if (in.vclkMhz <= kMaxPlausibleClockMhz) {
+        out->vclk_mhz = in.vclkMhz;
+        mask |= GARNET_TELEM3_VCLK;
+    }
+    if (in.pcieGen >= 1u && in.pcieGen <= 6u && in.pcieWidth >= 1u && in.pcieWidth <= 16u) {
+        out->pcie_gen = in.pcieGen;
+        out->pcie_width = in.pcieWidth;
+        mask |= GARNET_TELEM3_PCIE_LINK;
+    }
+    out->valid_mask = mask;
+    return mask != 0u;
+}
+
+inline void apply_vram_largest_free(GarnetTelemetryV3 *out,
+                                    bool vramKnown,
+                                    uint64_t largestFreeBytes,
+                                    uint64_t slabFreeBytes) {
+    if (!out || !vramKnown) return;
+    out->vram_largest_free_bytes = largestFreeBytes;
+    out->slab_free_bytes = slabFreeBytes;
+    out->valid_mask |= GARNET_TELEM3_VRAM_LARGEST_FREE;
+}
+
+struct TelemetryV3Cache {
+    uint32_t seq             { 0u };
+    uint8_t  hasSample       { 0u };
+    uint32_t validMask       { 0u };
+    int32_t  hotspotTempC    { 0 };
+    int32_t  vramTempC       { 0 };
+    int32_t  vrTempC         { 0 };
+    uint32_t socketPowerW    { 0u };
+    uint32_t vcnActivityPct  { 0u };
+    uint32_t uclkActivityPct { 0u };
+    uint32_t fclkMhz         { 0u };
+    uint32_t socclkMhz       { 0u };
+    uint32_t dclkMhz         { 0u };
+    uint32_t vclkMhz         { 0u };
+    uint32_t pcieGen         { 0u };
+    uint32_t pcieWidth       { 0u };
+};
+
+inline void cache_write_v3(TelemetryV3Cache &c, const GarnetTelemetryV3 &s) {
+    const uint32_t seq = __atomic_load_n(&c.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&c.seq, seq + 1u, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&c.validMask, s.valid_mask, __ATOMIC_RELAXED);
+    __atomic_store_n(&c.hotspotTempC, s.hotspot_temp_c, __ATOMIC_RELAXED);
+    __atomic_store_n(&c.vramTempC, s.vram_temp_c, __ATOMIC_RELAXED);
+    __atomic_store_n(&c.vrTempC, s.vr_temp_c, __ATOMIC_RELAXED);
+    __atomic_store_n(&c.socketPowerW, s.socket_power_w, __ATOMIC_RELAXED);
+    __atomic_store_n(&c.vcnActivityPct, s.vcn_activity_pct, __ATOMIC_RELAXED);
+    __atomic_store_n(&c.uclkActivityPct, s.uclk_activity_pct, __ATOMIC_RELAXED);
+    __atomic_store_n(&c.fclkMhz, s.fclk_mhz, __ATOMIC_RELAXED);
+    __atomic_store_n(&c.socclkMhz, s.socclk_mhz, __ATOMIC_RELAXED);
+    __atomic_store_n(&c.dclkMhz, s.dclk_mhz, __ATOMIC_RELAXED);
+    __atomic_store_n(&c.vclkMhz, s.vclk_mhz, __ATOMIC_RELAXED);
+    __atomic_store_n(&c.pcieGen, s.pcie_gen, __ATOMIC_RELAXED);
+    __atomic_store_n(&c.pcieWidth, s.pcie_width, __ATOMIC_RELAXED);
+    __atomic_store_n(&c.hasSample, static_cast<uint8_t>(1u), __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&c.seq, seq + 2u, __ATOMIC_RELEASE);
+}
+
+inline bool cache_read_v3(const TelemetryV3Cache &c, bool *hasSampleOut, GarnetTelemetryV3 *out) {
+    if (!out) return false;
+    for (unsigned attempt = 0u; attempt < 4u; ++attempt) {
+        const uint32_t s1 = __atomic_load_n(&c.seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1u) continue;
+        const bool has = __atomic_load_n(&c.hasSample, __ATOMIC_RELAXED) != 0u;
+        GarnetTelemetryV3 tmp {};
+        tmp.valid_mask        = __atomic_load_n(&c.validMask, __ATOMIC_RELAXED);
+        tmp.hotspot_temp_c    = __atomic_load_n(&c.hotspotTempC, __ATOMIC_RELAXED);
+        tmp.vram_temp_c       = __atomic_load_n(&c.vramTempC, __ATOMIC_RELAXED);
+        tmp.vr_temp_c         = __atomic_load_n(&c.vrTempC, __ATOMIC_RELAXED);
+        tmp.socket_power_w    = __atomic_load_n(&c.socketPowerW, __ATOMIC_RELAXED);
+        tmp.vcn_activity_pct  = __atomic_load_n(&c.vcnActivityPct, __ATOMIC_RELAXED);
+        tmp.uclk_activity_pct = __atomic_load_n(&c.uclkActivityPct, __ATOMIC_RELAXED);
+        tmp.fclk_mhz          = __atomic_load_n(&c.fclkMhz, __ATOMIC_RELAXED);
+        tmp.socclk_mhz        = __atomic_load_n(&c.socclkMhz, __ATOMIC_RELAXED);
+        tmp.dclk_mhz          = __atomic_load_n(&c.dclkMhz, __ATOMIC_RELAXED);
+        tmp.vclk_mhz          = __atomic_load_n(&c.vclkMhz, __ATOMIC_RELAXED);
+        tmp.pcie_gen          = __atomic_load_n(&c.pcieGen, __ATOMIC_RELAXED);
+        tmp.pcie_width        = __atomic_load_n(&c.pcieWidth, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        const uint32_t s2 = __atomic_load_n(&c.seq, __ATOMIC_ACQUIRE);
+        if (s1 == s2) {
+            if (hasSampleOut) *hasSampleOut = has;
+            *out = tmp;
+            return true;
+        }
+    }
+    if (hasSampleOut) *hasSampleOut = false;
+    *out = GarnetTelemetryV3 {};
+    return false;
+}
+
 } // namespace garnet_telem

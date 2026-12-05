@@ -262,6 +262,18 @@ void test_metal_ops_and_asan_short_buffers() {
     v5Large.abi = 5u;
     check("telemetry_v2_enabled false on abi 5 even with V6 size", !telemetry_v2_enabled(&v5Large));
     check("submitter_enabled false on abi 5 even with V6 size", !submitter_enabled(&v5Large));
+    check("telemetry_v3_enabled false on abi 6", !telemetry_v3_enabled(&v6));
+
+    // ABI 7 telemetry v3 capability gating.
+    GarnetMetalOps v7 = make_valid_ops(7u, GARNET_METAL_OPS_V7);
+    v7.caps = GARNET_CAP_TELEMETRY_V2 | GARNET_CAP_TELEMETRY_V3;
+    v7.get_telemetry_v3 = [](void *, GarnetTelemetryV3 *) -> int32_t { return 0; };
+    check("telemetry_v3_enabled true with ABI 7 cap + fn", telemetry_v3_enabled(&v7));
+    v7.caps = GARNET_CAP_TELEMETRY_V2;
+    check("telemetry_v3_enabled false without V3 cap", !telemetry_v3_enabled(&v7));
+    v7.caps = GARNET_CAP_TELEMETRY_V2 | GARNET_CAP_TELEMETRY_V3;
+    v7.abi = 6u;
+    check("telemetry_v3_enabled false on abi 6 even with V7 size", !telemetry_v3_enabled(&v7));
 
     // nuc_plan and nuc_result: 'GRNT' must NEVER fall through to family.
     check("nuc_plan non-GRNT goes to family",
