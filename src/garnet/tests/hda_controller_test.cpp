@@ -210,7 +210,7 @@ struct MockIo {
 		if (verb == rdna4hda::kVerbGetParameter) {
 			switch (payload) {
 			case 0x0000u: return nid == 0u ? 0x1002AA01u : 0u;
-			case 0x0002u: return nid == 0u ? 0x0300u : 0u;
+			case 0x0002u: return nid == 1u ? 0x00100300u : 0u;
 			case 0x0004u:
 				if (nid == 0u) return (1u << 16) | 1u;
 				if (nid == 1u) return (2u << 16) | 8u;
@@ -317,10 +317,25 @@ void testTopologyAndRoute() {
 	assert(ctl.discoverTopology(&topo).ok());
 	assert(topo.codecAddr == 0u);
 	assert(topo.vendorId == 0x1002AA01u);
-	assert(topo.revisionId == 0x0300u);
+	assert(topo.revisionId == 0x00100300u);
+	assert((topo.revisionId & 0xFF00u) >= 0x0300u);
 	assert(topo.afgNid == 1u);
 	assert(topo.converterCount == 4u);
 	assert(topo.pinCount == 4u);
+
+	// Verify Rev3+ single-slot stereo maps ch0->slot0 (0x777=0x01) and ch1->slot1 (0x785=0x11),
+	// while inactive slots clear to 0x00 rather than 0xF0.
+	assert(rdna4hda::ceaSpeakerAllocation(2u) == 0x00u);
+	assert(rdna4hda::ceaSpeakerAllocation(6u) == 0x0Bu);
+	assert(rdna4hda::ceaSpeakerAllocation(8u) == 0x13u);
+	assert(rdna4hda::atiSlotVerb(0u, true) == rdna4hda::kAtiVerbSetMultichannel01);
+	assert(rdna4hda::atiSlotPayload(0u, 2u, true) == 0x01u);
+	assert(rdna4hda::atiSlotVerb(1u, true) == rdna4hda::kAtiVerbSetMultichannel1);
+	assert(rdna4hda::atiSlotPayload(1u, 2u, true) == 0x11u);
+	assert(rdna4hda::atiSlotPayload(2u, 2u, true) == 0x00u);
+	assert(rdna4hda::atiSlotPayload(7u, 2u, true) == 0x00u);
+	assert(rdna4hda::atiSlotPayload(0u, 2u, false) == 0x01u);
+	assert(rdna4hda::atiSlotPayload(1u, 2u, false) == 0x00u);
 	assert(topo.converters[0].nid == 2u);
 	assert(topo.pins[0].nid == 3u);
 	assert(topo.pins[1].nid == 5u);
@@ -470,13 +485,13 @@ void testFormatEncoding() {
 	assert(rdna4hda::atiSlotVerb(5u, true) == 0x0787u);
 	assert(rdna4hda::atiSlotPayload(0u, 2u, true) == 0x0001u);
 	assert(rdna4hda::atiSlotPayload(1u, 2u, true) == 0x0011u);
-	assert(rdna4hda::atiSlotPayload(2u, 2u, true) == 0x00F0u);
+	assert(rdna4hda::atiSlotPayload(2u, 2u, true) == 0x0000u);
 	assert(rdna4hda::atiSlotPayload(7u, 8u, true) == 0x0071u);
 	// Older paired mapping: one verb covers two slots with an even channel.
 	assert(rdna4hda::atiSlotVerb(1u, false) == 0x0778u);
 	assert(rdna4hda::atiSlotPayload(0u, 2u, false) == 0x0001u);
 	assert(rdna4hda::atiSlotPayload(1u, 4u, false) == 0x0021u);
-	assert(rdna4hda::atiSlotPayload(2u, 4u, false) == 0x00F0u);
+	assert(rdna4hda::atiSlotPayload(2u, 4u, false) == 0x0000u);
 }
 
 void testBdlAndStream() {

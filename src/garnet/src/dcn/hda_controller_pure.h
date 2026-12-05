@@ -99,14 +99,21 @@ constexpr uint16_t kVerbSetCvtCount  = 0x072Du;
 constexpr uint16_t kDig1Enable       = 0x01u;
 
 // AMD/ATI vendor verbs used by the HDMI/DP codec (snd-hda-codec-hdmi).
-constexpr uint32_t kAtiVendorId                = 0x1002AA01u;
-constexpr uint16_t kAtiVerbSetRampRate         = 0x0770u;
-constexpr uint16_t kAtiVerbSetDownmixInfo      = 0x0772u;
-constexpr uint16_t kAtiVerbSetMultichannel01   = 0x0777u;
-constexpr uint16_t kAtiVerbSetMultichannelMode = 0x0789u;
-constexpr uint32_t kAtiMultichannelPaired      = 0u;
-constexpr uint32_t kAtiMultichannelSingle      = 1u;
-constexpr uint16_t kAtiChannelEnable           = 1u;
+constexpr uint32_t kAtiVendorId                  = 0x1002AA01u;
+constexpr uint16_t kAtiVerbSetRampRate           = 0x0770u;
+constexpr uint16_t kAtiVerbSetChannelAllocation  = 0x0771u;
+constexpr uint16_t kAtiVerbSetDownmixInfo        = 0x0772u;
+constexpr uint16_t kAtiVerbSetMultichannel01     = 0x0777u;
+constexpr uint16_t kAtiVerbSetMultichannel1      = 0x0785u;
+constexpr uint16_t kAtiVerbSetMultichannelMode   = 0x0789u;
+constexpr uint16_t kAtiVerbGetChannelAllocation  = 0x0F71u;
+constexpr uint16_t kAtiVerbGetMultichannel01     = 0x0F77u;
+constexpr uint16_t kAtiVerbGetMultichannel23     = 0x0F78u;
+constexpr uint16_t kAtiVerbGetMultichannel1      = 0x0F85u;
+constexpr uint16_t kAtiVerbGetMultichannelMode   = 0x0F89u;
+constexpr uint32_t kAtiMultichannelPaired        = 0u;
+constexpr uint32_t kAtiMultichannelSingle        = 1u;
+constexpr uint16_t kAtiChannelEnable             = 1u;
 
 constexpr uint16_t kParamVendorId    = 0x0000u;
 constexpr uint16_t kParamRevisionId  = 0x0002u;
@@ -256,6 +263,21 @@ inline uint32_t amdPinEndpoint(uint16_t nid) {
 	return static_cast<uint32_t>(nid / 2u - 1u);
 }
 
+// CTA-861 speaker allocation byte for ATI_VERB_SET_CHANNEL_ALLOCATION (0x771).
+inline uint16_t ceaSpeakerAllocation(uint32_t channels) {
+	switch (channels) {
+	case 0u:
+	case 1u:
+	case 2u: return 0x00u; // FL/FR
+	case 3u: return 0x01u; // FL/FR/LFE
+	case 4u: return 0x08u; // FL/FR/RL/RR
+	case 5u: return 0x09u; // FL/FR/LFE/RL/RR
+	case 6u: return 0x0Bu; // FL/FR/LFE/FC/RL/RR (5.1)
+	case 7u: return 0x11u; // FL/FR/LFE/FC/RL/RR/RC
+	default: return 0x13u; // FL/FR/LFE/FC/RL/RR/RLC/RRC (7.1)
+	}
+}
+
 // AMD HDMI/DP slot mapping. Rev3+ codecs map one HDMI slot per stream
 // channel; older codecs map a pair of slots with an even stream channel.
 inline uint16_t atiSlotVerb(uint32_t slot, bool singleSlot) {
@@ -267,11 +289,9 @@ inline uint16_t atiSlotVerb(uint32_t slot, bool singleSlot) {
 
 inline uint16_t atiSlotPayload(uint32_t slot, uint32_t channels, bool singleSlot) {
 	const bool active = singleSlot ? (slot < channels) : (slot < channels / 2u);
-	const uint32_t channel = active
-	                             ? (singleSlot ? slot : slot * 2u)
-	                             : 0x0Fu;
-	return static_cast<uint16_t>((channel << 4) |
-	                             (active ? kAtiChannelEnable : 0u));
+	if (!active) return 0u;
+	const uint32_t channel = singleSlot ? slot : slot * 2u;
+	return static_cast<uint16_t>((channel << 4) | kAtiChannelEnable);
 }
 
 struct StreamConfig {
@@ -498,6 +518,13 @@ public:
 		if (topo->afgNid == 0u) return OpResult::failure(Err::NoAfg);
 		const OpResult powered = setPowerD0(topo->codecAddr, topo->afgNid);
 		if (!powered.ok()) return powered;
+		// HDA 1.0a §7.3.4 defines AC_PAR_REV_ID (0x02) on the Function Group node;
+		// AMD display codecs return 0 on root NID 0 and 0x00100300 on AFG NID 1.
+		uint32_t afgRev = 0u;
+		if (readParams(topo->codecAddr, topo->afgNid, kParamRevisionId, &afgRev).ok() &&
+		    afgRev != 0u && afgRev != 0xFFFFFFFFu) {
+			topo->revisionId = afgRev;
+		}
 
 		uint16_t afgStart = 0u, afgCount = 0u;
 		r = getSubNodes(topo->codecAddr, topo->afgNid, &afgStart, &afgCount);

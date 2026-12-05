@@ -330,8 +330,11 @@ bool GarnetHDAU::configureFormatLocked(uint32_t rateHz, uint32_t channels,
 	fRoute = route;
 	fRouteValid = true;
 	if ((fTopo.vendorId >> 16) == 0x1002u) {
+		const uint16_t ca = rdna4hda::ceaSpeakerAllocation(channels);
 		(void)fCtl.command(fTopo.codecAddr, route.cvtNid,
 		                   rdna4hda::kAtiVerbSetRampRate, 180u, nullptr);
+		(void)fCtl.command(fTopo.codecAddr, route.pinNid,
+		                   rdna4hda::kAtiVerbSetChannelAllocation, ca, nullptr);
 		(void)fCtl.command(fTopo.codecAddr, route.pinNid,
 		                   rdna4hda::kAtiVerbSetDownmixInfo, 0u, nullptr);
 		// Rev3+ codecs use one HDMI slot per stream channel. Older parts
@@ -358,6 +361,18 @@ bool GarnetHDAU::configureFormatLocked(uint32_t rateHz, uint32_t channels,
 				                   nullptr);
 			}
 		}
+		uint32_t modeRb = 0u, slot0Rb = 0u, slot1Rb = 0u;
+		(void)fCtl.command(fTopo.codecAddr, route.pinNid,
+		                   rdna4hda::kAtiVerbGetMultichannelMode, 0u, &modeRb);
+		(void)fCtl.command(fTopo.codecAddr, route.pinNid,
+		                   rdna4hda::kAtiVerbGetMultichannel01, 0u, &slot0Rb);
+		(void)fCtl.command(fTopo.codecAddr, route.pinNid,
+		                   singleSlot ? rdna4hda::kAtiVerbGetMultichannel1
+		                              : rdna4hda::kAtiVerbGetMultichannel23,
+		                   0u, &slot1Rb);
+		HDA_LOG("ati-slots pin=%u rev=%#x single=%u ca=%#x mode=%#x slot0=%#x slot1=%#x\n",
+		        route.pinNid, fTopo.revisionId, singleSlot ? 1u : 0u, ca,
+		        modeRb, slot0Rb, slot1Rb);
 	}
 	fSampleRate = rateHz;
 	fChannels = channels;

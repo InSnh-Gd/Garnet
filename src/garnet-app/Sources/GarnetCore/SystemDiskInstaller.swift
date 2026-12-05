@@ -490,6 +490,26 @@ public enum SystemDiskInstaller {
             try verifyManagedVADriverIdentity(at: vaDriverDstURL)
         }
 
+        let displayAudioSrcURL = payloadRootResolved.appendingPathComponent(GarnetPaths.displayAudioPayloadRelPath)
+        var displayAudioIsDir: ObjCBool = false
+        let hasDisplayAudio = FileManager.default.fileExists(atPath: displayAudioSrcURL.path, isDirectory: &displayAudioIsDir)
+            && displayAudioIsDir.boolValue
+        let displayAudioDstURL = env.url(forSystemPath: GarnetPaths.displayAudioBundlePath)
+        try assertNotSymlink(url: displayAudioDstURL)
+        if hasDisplayAudio {
+            try assertNotSymlink(url: displayAudioSrcURL)
+            try verifyManagedDisplayAudioIdentity(at: displayAudioSrcURL)
+            if useSigVerify {
+                let cs = env.runner.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", displayAudioSrcURL.path])
+                if cs.exitCode != 0 {
+                    throw SystemInstallError.payloadInvalid("optional/GarnetDisplayAudio.driver code signature failed: \(cs.stderr)")
+                }
+            }
+            if FileManager.default.fileExists(atPath: displayAudioDstURL.path) {
+                try verifyManagedDisplayAudioIdentity(at: displayAudioDstURL)
+            }
+        }
+
         var planned: [String] = []
         if !isBootKC {
             planned.append("\(extensionsDir)/Garnet.kext")
@@ -504,6 +524,9 @@ public enum SystemDiskInstaller {
         ])
         if hasVADriver {
             planned.append(GarnetPaths.vaDriverBundlePath)
+        }
+        if hasDisplayAudio {
+            planned.append(GarnetPaths.displayAudioBundlePath)
         }
         for fwName in payloadFwFiles {
             planned.append("\(GarnetPaths.firmwareDir)/\(fwName)")
@@ -770,6 +793,9 @@ public enum SystemDiskInstaller {
             if !payloadFwFiles.isEmpty {
                 dirsToCreate.append(GarnetPaths.firmwareDir)
             }
+            if hasDisplayAudio {
+                dirsToCreate.append(GarnetPaths.audioHalDir)
+            }
             for dirAbs in dirsToCreate {
                 try assertNotSymlink(url: env.url(forSystemPath: dirAbs))
                 try fm.createDirectory(at: env.url(forSystemPath: dirAbs), withIntermediateDirectories: true)
@@ -822,6 +848,9 @@ public enum SystemDiskInstaller {
                 try replaceItem(from: vaSrc, to: vaDriverDstURL)
             } else if fm.fileExists(atPath: vaDriverDstURL.path) {
                 try fm.removeItem(at: vaDriverDstURL)
+            }
+            if hasDisplayAudio {
+                try replaceItem(from: displayAudioSrcURL, to: displayAudioDstURL)
             }
 
             // Copy native support tools & metadata
@@ -1011,6 +1040,9 @@ public enum SystemDiskInstaller {
                 if hasVADriver {
                     chownPaths.append(vaDriverDstURL.path)
                 }
+                if hasDisplayAudio {
+                    chownPaths.append(displayAudioDstURL.path)
+                }
                 if options.installVulkanICD {
                     chownPaths.append(env.url(forSystemPath: GarnetPaths.vulkanRootDir).path)
                     chownPaths.append(env.url(forSystemPath: GarnetPaths.vulkanEnvAgentPath).path)
@@ -1052,6 +1084,20 @@ public enum SystemDiskInstaller {
                     throw SystemInstallError.transactionFailed("chmod go-w,a+rX \(vaDriverDstURL.path) failed: \(vaChmod.stderr)")
                 }
                 try enforceVADriverPermissions(at: vaDriverDstURL)
+            }
+            if hasDisplayAudio {
+                let audioChmod = env.runner.run("/bin/chmod", ["-R", "go-w,a+rX", displayAudioDstURL.path])
+                if audioChmod.exitCode != 0 {
+                    throw SystemInstallError.transactionFailed("chmod go-w,a+rX \(displayAudioDstURL.path) failed: \(audioChmod.stderr)")
+                }
+                try fm.setAttributes(
+                    [.posixPermissions: 0o755],
+                    ofItemAtPath: displayAudioDstURL.appendingPathComponent("Contents/MacOS/\(GarnetPaths.displayAudioExecutableName)").path
+                )
+                try fm.setAttributes(
+                    [.posixPermissions: 0o644],
+                    ofItemAtPath: displayAudioDstURL.appendingPathComponent("Contents/Info.plist").path
+                )
             }
             try fm.setAttributes([.posixPermissions: 0o1777], ofItemAtPath: env.url(forSystemPath: GarnetPaths.xlateDumpDir).path)
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: env.url(forSystemPath: GarnetPaths.spvCacheDir).path)
@@ -1706,6 +1752,23 @@ public enum SystemDiskInstaller {
               (dict["CFBundleExecutable"] as? String) == GarnetPaths.vaDriverExecutableName else {
             throw SystemInstallError.preflightFailed(
                 "Refusing unmanaged bundle at \(bundleURL.path) (expected \(GarnetPaths.vaDriverBundleID))"
+            )
+        }
+    }
+
+    private static func verifyManagedDisplayAudioIdentity(at bundleURL: URL) throws {
+        let plistURL = bundleURL.appendingPathComponent("Contents/Info.plist")
+        let execURL = bundleURL.appendingPathComponent("Contents/MacOS/\(GarnetPaths.displayAudioExecutableName)")
+        try assertNotSymlink(url: bundleURL.appendingPathComponent("Contents"))
+        try assertNotSymlink(url: plistURL)
+        try assertNotSymlink(url: execURL)
+        guard FileManager.default.isExecutableFile(atPath: execURL.path),
+              let data = try? Data(contentsOf: plistURL),
+              let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              (dict["CFBundleIdentifier"] as? String) == GarnetPaths.displayAudioBundleID,
+              (dict["CFBundleExecutable"] as? String) == GarnetPaths.displayAudioExecutableName else {
+            throw SystemInstallError.preflightFailed(
+                "Refusing unmanaged bundle at \(bundleURL.path) (expected \(GarnetPaths.displayAudioBundleID))"
             )
         }
     }
