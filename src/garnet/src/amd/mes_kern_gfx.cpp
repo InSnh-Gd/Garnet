@@ -46,12 +46,14 @@ bool mes_kern_gfx_any_in_flight() {
 }
 
 bool mes_kern_gfx_unmap_idle_for_gfxoff(BringupContext &ctx) {
-    if (!ctx.mes.inited) return true;
+    if (!ctx.mes.inited || !ctx.dev) return true;
     IOLock *lk = __atomic_load_n(&gMesKernGfxLock, __ATOMIC_ACQUIRE);
     if (lk) IOLockLock(lk);
     const bool ok = gMesKernGfxMgr.unmap_idle_for_gfxoff(
-        [&](uint32_t /*idx*/, uint64_t /*doorbellOff*/) -> bool {
-            return true;
+        [&](uint32_t /*idx*/, uint64_t doorbellOff) -> bool {
+            if (doorbellOff == 0ull) return true;
+            return mes_remove_hw_queue_flags(*ctx.dev, ctx.mes, /*GFX*/ 0u, 0u, 0u,
+                                             static_cast<uint32_t>(doorbellOff), 0u) == kIOReturnSuccess;
         });
     if (lk) IOLockUnlock(lk);
     return ok;
@@ -62,12 +64,14 @@ bool mes_kern_gfx_session_affected_by_reset(uint32_t sessionId) {
 }
 
 uint32_t mes_kern_gfx_s3_quiesce(BringupContext &ctx) {
-    if (!ctx.mes.inited) return 0u;
+    if (!ctx.mes.inited || !ctx.dev) return 0u;
     IOLock *lk = __atomic_load_n(&gMesKernGfxLock, __ATOMIC_ACQUIRE);
     if (lk) IOLockLock(lk);
     const uint32_t n = gMesKernGfxMgr.quiesce_for_sleep(
-        [&](uint32_t /*idx*/, uint64_t /*doorbellOff*/) -> bool {
-            return true;
+        [&](uint32_t /*idx*/, uint64_t doorbellOff) -> bool {
+            if (doorbellOff == 0ull) return true;
+            return mes_remove_hw_queue_flags(*ctx.dev, ctx.mes, /*GFX*/ 0u, 0u, 0u,
+                                             static_cast<uint32_t>(doorbellOff), 0u) == kIOReturnSuccess;
         });
     if (lk) IOLockUnlock(lk);
     return n;

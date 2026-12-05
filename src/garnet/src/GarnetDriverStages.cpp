@@ -26,6 +26,8 @@
 #include "amd/garnet_vcn_device.h"
 #include "amd/native_disp.h"
 #include "amd/native_s1b.h"
+#include "amd/garnet_trace_ring.hpp"
+#include "amd/mes_kern_gfx.hpp"
 #include "amd/vbios_rom.h"
 
 namespace {
@@ -396,6 +398,8 @@ void GarnetDriver::runStages() {
         rdna4_sdmadcc_default();
         amdgpu::n1c_sdma_user_init(bringup);
         amdgpu::n1c_timeline_init(bringup);
+        amdgpu::trace_ring_init(&bringup);
+        amdgpu::mes_kern_gfx_init(bringup, 0ull);
     }
 
     if (kr == kIOReturnSuccess && bringup.reached >= amdgpu::BringupStage::ComputeDispatch) {

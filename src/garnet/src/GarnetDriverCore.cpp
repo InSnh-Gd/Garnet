@@ -33,6 +33,8 @@
 #include "amd/amdgpu_sysmem.h"
 #include "amd/garnet_boot_seq_pure.h"
 #include "amd/garnet_submit_internal.hpp"
+#include "amd/garnet_trace_ring.hpp"
+#include "amd/mes_kern_gfx.hpp"
 #include "amd/garnet_telemetry.hpp"
 #include "amd/gmc_tlb83_pure.h"
 #include "amd/native_disp.h"
@@ -1023,10 +1025,12 @@ void GarnetDriver::stop(IOService *provider) {
     teardownInterrupts();
 
     garnet_accel_link::shutdown(this);
+    amdgpu::mes_kern_gfx_shutdown(bringup);
     amdgpu::n1c_sdma_user_shutdown(bringup);
     amdgpu::n1c_shutdown();
     amdgpu::n1c_timeline_shutdown(bringup);
     amdgpu::n1c_iosurf_shadow_shutdown(bringup);
+    amdgpu::trace_ring_teardown();
     if (linkAlive) {
         (void)amdgpu::vcn5::teardown(bringup);
     }

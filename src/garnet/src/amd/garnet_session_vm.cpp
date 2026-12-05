@@ -12,6 +12,7 @@
 #include "amdgpu_asic.h"
 #include "garnet_vcn_control_pure.h"
 #include "garnet_vcn_ring.h"
+#include "garnet_trace_ring.hpp"
 #include "mes_kern_gfx.hpp"
 
 namespace amdgpu {
@@ -2614,6 +2615,7 @@ IOReturn n1c_sdma_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes,
         }
         if (rawSeq > s->lastSdmaSeq) s->lastSdmaSeq = rawSeq;
         n1c_session_seqno_publish_locked(s);
+        trace_ring_emit(RDNA4N_TRACE_EV_SDMA_SUBMIT, 0u, s->id, 0u, rawSeq, vmid, 0ull);
         memcpy(out, &gout, sizeof(*out));
     } else if (!s->ws) {
         ScopedLock vl(gVmidLock);
@@ -2647,6 +2649,7 @@ IOReturn n1c_sdma_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs
         const uint64_t t1Ns = mono_now_ns();
         const uint64_t deltaNs = (t1Ns > t0Ns) ? (t1Ns - t0Ns) : 1000ull;
         n1c_credit_session_gpu_time(sessSlot, sessId, deltaNs);
+        trace_ring_emit(RDNA4N_TRACE_EV_SDMA_RETIRE, 0u, sessId, 0u, retired, deltaNs, 0ull);
     }
     out[0] = busy ? 1ull : 0ull;
     out[1] = retired;

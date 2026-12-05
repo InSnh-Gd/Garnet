@@ -7,6 +7,7 @@
 // accounting.
 
 #include "garnet_submit_internal.hpp"
+#include "garnet_trace_ring.hpp"
 #include "mes_kern_gfx.hpp"
 #include "garnet_vcn_control_pure.h"
 #include "garnet_vcn_ring.h"
@@ -216,8 +217,9 @@ bool n1c_rings_busy() {
     const bool kcqBusy  = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE) > kcq_seq_read();
     const bool vcnBusy  = gCtx->vcn.userEmitted != gCtx->vcn.userRetired;
     const bool sdmaBusy = gSdmaUserRings.globalEmittedSeq() > gSdmaUserRings.globalRetiredSeq();
+    const bool umqBusy  = gMesUmq.activeCount() > 0u;
     const bool mesBusy  = mes_kern_gfx_any_in_flight();
-    return gfxBusy || kcqBusy || vcnBusy || sdmaBusy || mesBusy;
+    return gfxBusy || kcqBusy || vcnBusy || sdmaBusy || umqBusy || mesBusy;
 }
 
 bool n1c_kcq_busy() {
@@ -362,6 +364,7 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
     n1c_note_session_submit(s->slot, s->id, nowAbs);
     s->lastGfxSeq = nextSeq;
     n1c_session_seqno_publish_locked(s);
+    trace_ring_emit(RDNA4N_TRACE_EV_GFX_SUBMIT, 0u, s->id, 0u, nextSeq, vmid, nIbs);
     *outSeq = nextSeq;
     return kIOReturnSuccess;
 }

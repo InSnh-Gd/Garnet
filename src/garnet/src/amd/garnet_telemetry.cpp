@@ -115,8 +115,8 @@ void telemetry_refresh_cb(thread_call_param_t, thread_call_param_t) {
 							in3.uclkActivityPct = smuRes.metrics.AverageUclkActivity;
 							in3.fclkMhz         = smuRes.metrics.CurrClock[SMUClk::FCLK];
 							in3.socclkMhz       = smuRes.metrics.CurrClock[SMUClk::SOCCLK];
-							in3.dclkMhz         = smuRes.metrics.CurrClock[SMUClk::DCLK0];
-							in3.vclkMhz         = smuRes.metrics.CurrClock[SMUClk::VCLK0];
+							in3.dclkMhz         = smuRes.metrics.CurrClock[SMUClk::DCLK_0];
+							in3.vclkMhz         = smuRes.metrics.CurrClock[SMUClk::VCLK_0];
 							in3.pcieGen         = smuRes.metrics.PcieRate;
 							in3.pcieWidth       = smuRes.metrics.PcieWidth;
 							GarnetTelemetryV3 snap3 {};
@@ -252,16 +252,16 @@ void telemetry_v2_sync_vram(const BringupContext *ctx) {
 	uint64_t poolUsed = 0ull;
 	uint64_t largestFree = 0ull;
 	if (ctx->gmc.vram_alloc.is_inited()) {
-		const uint64_t f = ctx->gmc.vram_alloc.bytes_free();
-		poolFree += f;
+		poolFree += ctx->gmc.vram_alloc.bytes_free();
 		poolUsed += ctx->gmc.vram_alloc.bytes_used();
-		if (f > largestFree) largestFree = f;
+		const uint64_t span = ctx->gmc.vram_alloc.largest_free_span();
+		if (span > largestFree) largestFree = span;
 	}
 	if (ctx->gmc.vram_alloc_hi.is_inited()) {
-		const uint64_t f = ctx->gmc.vram_alloc_hi.bytes_free();
-		poolFree += f;
+		poolFree += ctx->gmc.vram_alloc_hi.bytes_free();
 		poolUsed += ctx->gmc.vram_alloc_hi.bytes_used();
-		if (f > largestFree) largestFree = f;
+		const uint64_t span = ctx->gmc.vram_alloc_hi.largest_free_span();
+		if (span > largestFree) largestFree = span;
 	}
 	const uint64_t slabFree = __atomic_load_n(&gMemSlabFree, __ATOMIC_RELAXED);
 	telemetry_v2_update_vram(ctx->gmc.real_vram_size, poolFree + slabFree, poolUsed);

@@ -90,34 +90,44 @@ enum TraceCLI {
         }
 
         var pftrace = Data()
+        appendTrackDescriptors(&pftrace)
         let deadline = Date().addingTimeInterval(durationSec)
         var readBuf = [UInt8](repeating: 0, count: 4096)
         var totalRecords: UInt64 = 0
         var lastDropped: UInt64 = 0
 
-        while Date() < deadline {
+        func drainOnce() -> Int {
             var readSize = readBuf.count
             let rdRc = readBuf.withUnsafeMutableBytes { raw -> kern_return_t in
                 IOConnectCallStructMethod(conn, selTraceRead, nil, 0, raw.baseAddress, &readSize)
             }
-            if rdRc == KERN_SUCCESS, readSize >= 64 {
-                let count = readBuf.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt32.self) }
-                let dropped = readBuf.withUnsafeBytes { $0.load(fromByteOffset: 8, as: UInt64.self) }
-                let ancGpu = readBuf.withUnsafeBytes { $0.load(fromByteOffset: 16, as: UInt64.self) }
-                let ancHost = readBuf.withUnsafeBytes { $0.load(fromByteOffset: 24, as: UInt64.self) }
-                let hadNewDrops = dropped > lastDropped
-                lastDropped = dropped
-                let n = min(Int(count), 63)
-                for idx in 0..<n {
-                    let off = 64 + idx * 64
-                    let rec = readBuf.withUnsafeBytes { $0.load(fromByteOffset: off, as: TraceRecord.self) }
-                    let tsNs = calibrateNs(gpuTicks: rec.gpuTscTicks, hostNs: rec.hostAbsNs,
-                                           ancGpu: ancGpu, ancHost: ancHost)
-                    appendPerfettoPacket(&pftrace, tsNs: tsNs, rec: rec, dropped: hadNewDrops && idx == 0)
-                    totalRecords += 1
-                }
+            guard rdRc == KERN_SUCCESS, readSize >= 64 else { return 0 }
+            let count = readBuf.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt32.self) }
+            let dropped = readBuf.withUnsafeBytes { $0.load(fromByteOffset: 8, as: UInt64.self) }
+            let ancGpu = readBuf.withUnsafeBytes { $0.load(fromByteOffset: 16, as: UInt64.self) }
+            let ancHost = readBuf.withUnsafeBytes { $0.load(fromByteOffset: 24, as: UInt64.self) }
+            let hadNewDrops = dropped > lastDropped
+            lastDropped = dropped
+            let n = min(Int(count), 63)
+            for idx in 0..<n {
+                let off = 64 + idx * 64
+                let rec = readBuf.withUnsafeBytes { $0.load(fromByteOffset: off, as: TraceRecord.self) }
+                let tsNs = calibrateNs(gpuTicks: rec.gpuTscTicks, hostNs: rec.hostAbsNs,
+                                       ancGpu: ancGpu, ancHost: ancHost)
+                appendPerfettoPacket(&pftrace, tsNs: tsNs, rec: rec, dropped: hadNewDrops && idx == 0)
+                totalRecords += 1
             }
-            usleep(10_000)
+            return n
+        }
+
+        while Date() < deadline {
+            if drainOnce() < 63 {
+                usleep(5_000)
+            }
+        }
+        // Final drain pass before disabling to avoid dropping tail events.
+        for _ in 0..<16 {
+            if drainOnce() == 0 { break }
         }
 
         var disIn = TraceCtrlIn(op: traceOpDisable, flags: 0)
@@ -160,11 +170,62 @@ enum TraceCLI {
         out.append(bytes)
     }
 
+    private static func trackUuid(forEventType ev: UInt32, engineId: UInt32) -> UInt64 {
+        switch ev {
+        case 1, 2:   return 0x1000 | UInt64(engineId & 0xFF) // GFX
+        case 3, 4:   return 0x2000 | UInt64(engineId & 0xFF) // KCQ
+        case 5, 6:   return 0x3000 | UInt64(engineId & 0xFF) // SDMA
+        case 7, 8:   return 0x4000 | UInt64(engineId & 0xFF) // VCN
+        case 9, 10:  return 0x5000 | UInt64(engineId & 0xFF) // Display OTG
+        case 11, 12: return 0x6000                           // Power / GFXOFF / DPM
+        default:     return 0x7000
+        }
+    }
+
+    private static func eventName(forType ev: UInt32) -> String {
+        switch ev {
+        case 0:  return "CLOCK_SYNC"
+        case 1:  return "GFX_SUBMIT"
+        case 2:  return "GFX_RETIRE"
+        case 3:  return "KCQ_SUBMIT"
+        case 4:  return "KCQ_RETIRE"
+        case 5:  return "SDMA_SUBMIT"
+        case 6:  return "SDMA_RETIRE"
+        case 7:  return "VCN_SUBMIT"
+        case 8:  return "VCN_RETIRE"
+        case 9:  return "OTG_VBLANK"
+        case 10: return "OTG_FLIP"
+        case 11: return "GFXOFF"
+        case 12: return "DPM"
+        default: return "GPU_EV_\(ev)"
+        }
+    }
+
+    private static func appendTrackDescriptors(_ out: inout Data) {
+        let tracks: [(UInt64, String)] = [
+            (0x1000, "GPU GFX"),
+            (0x2000, "GPU KCQ Compute"),
+            (0x3000, "GPU SDMA"),
+            (0x4000, "GPU VCN0"),
+            (0x4001, "GPU VCN1"),
+            (0x5000, "Display OTG"),
+            (0x6000, "Power GFXOFF/DPM"),
+        ]
+        for (uuid, label) in tracks {
+            var td = Data()
+            writeVarint(&td, (1 << 3) | 0); writeVarint(&td, uuid) // TrackDescriptor.uuid
+            writeBytesField(&td, field: 2, bytes: Data(label.utf8)) // TrackDescriptor.name
+            var pkt = Data()
+            writeBytesField(&pkt, field: 60, bytes: td) // TracePacket.track_descriptor
+            writeBytesField(&out, field: 1, bytes: pkt)
+        }
+    }
+
     private static func appendPerfettoPacket(_ out: inout Data, tsNs: UInt64, rec: TraceRecord, dropped: Bool) {
         var ev = Data()
-        writeVarint(&ev, (9 << 3) | 0); writeVarint(&ev, 3)
-        writeVarint(&ev, (11 << 3) | 0); writeVarint(&ev, (UInt64(rec.eventType) << 16) | UInt64(rec.engineId) | 1)
-        let name = "gpu_ev_\(rec.eventType)"
+        writeVarint(&ev, (9 << 3) | 0); writeVarint(&ev, 3) // TYPE_INSTANT
+        writeVarint(&ev, (11 << 3) | 0); writeVarint(&ev, trackUuid(forEventType: rec.eventType, engineId: rec.engineId))
+        let name = eventName(forType: rec.eventType)
         writeBytesField(&ev, field: 23, bytes: Data(name.utf8))
 
         var pkt = Data()

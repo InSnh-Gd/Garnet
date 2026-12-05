@@ -20,6 +20,9 @@
 #endif
 
 #include "amdgpu_log.h"
+#ifdef KERNEL
+#include "garnet_trace_ring.hpp"
+#endif
 
 namespace amdgpu {
 
@@ -78,6 +81,9 @@ kern_return_t gfxoff_send_allow_locked(const DeviceContext &dev, SMUContext &smu
     const uint64_t elapsedUs = (t1Ns >= t0Ns) ? ((t1Ns - t0Ns) / 1000ull) : 0ull;
 
     smu.gfxoff.commit(rdna4gfxoff::Action::SendAllow, kr == kIOReturnSuccess);
+#ifdef KERNEL
+    trace_ring_emit(RDNA4N_TRACE_EV_GFXOFF, 0u, 0u, 0u, 0ull, 1ull, elapsedUs, kr == kIOReturnSuccess ? 1u : 0u);
+#endif
 
     const uint32_t prevLate        = smu.gfxoff.late_allow_count;
     const bool     wasLateDisabled = smu.gfxoff.late_disabled;

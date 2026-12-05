@@ -20,10 +20,18 @@ namespace amdgpu {
 
 namespace {
 
-IOLock                *gTraceLock    { nullptr };
-BringupContext        *gTraceCtx     { nullptr };
-uint32_t               gTraceEnabled { 0u };
-trace_ring::RingState  gTraceRing    {};
+IOLock                *gTraceLock         { nullptr };
+BringupContext        *gTraceCtx          { nullptr };
+uint32_t               gTraceEnabled      { 0u };
+volatile uint32_t      gTraceEmitInFlight { 0u };
+trace_ring::RingState  gTraceRing         {};
+
+void trace_drain_emitters() {
+    for (uint32_t i = 0u; i < 1000u; ++i) {
+        if (__atomic_load_n(&gTraceEmitInFlight, __ATOMIC_ACQUIRE) == 0u) return;
+        IOSleep(1);
+    }
+}
 
 inline uint64_t trace_host_now_ns() {
     uint64_t t = 0ull, ns = 0ull;
@@ -65,6 +73,7 @@ void trace_ring_teardown() {
     IOLock *lk = __atomic_load_n(&gTraceLock, __ATOMIC_ACQUIRE);
     if (lk) IOLockLock(lk);
     __atomic_store_n(&gTraceEnabled, 0u, __ATOMIC_RELEASE);
+    trace_drain_emitters();
     rdna4n_trace_record *buf = gTraceRing.slots;
     gTraceRing.detach();
     if (lk) IOLockUnlock(lk);
@@ -75,19 +84,22 @@ void trace_ring_emit(uint32_t eventType, uint32_t engineId,
                      uint32_t sessionId, uint32_t pid,
                      uint64_t seqno, uint64_t arg0, uint64_t arg1,
                      uint32_t flags) {
-    if (__atomic_load_n(&gTraceEnabled, __ATOMIC_ACQUIRE) == 0u) return;
-    rdna4n_trace_record rec {};
-    rec.gpu_tsc_ticks = trace_read_smuio_tsc();
-    rec.host_abs_ns   = trace_host_now_ns();
-    rec.seqno         = seqno;
-    rec.arg0          = arg0;
-    rec.arg1          = arg1;
-    rec.event_type    = eventType;
-    rec.engine_id     = engineId;
-    rec.session_id    = sessionId;
-    rec.pid           = pid;
-    rec.flags         = flags;
-    (void)gTraceRing.push(rec);
+    __atomic_fetch_add(&gTraceEmitInFlight, 1u, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&gTraceEnabled, __ATOMIC_ACQUIRE) != 0u) {
+        rdna4n_trace_record rec {};
+        rec.gpu_tsc_ticks = trace_read_smuio_tsc();
+        rec.host_abs_ns   = trace_host_now_ns();
+        rec.seqno         = seqno;
+        rec.arg0          = arg0;
+        rec.arg1          = arg1;
+        rec.event_type    = eventType;
+        rec.engine_id     = engineId;
+        rec.session_id    = sessionId;
+        rec.pid           = pid;
+        rec.flags         = flags;
+        (void)gTraceRing.push(rec);
+    }
+    __atomic_fetch_sub(&gTraceEmitInFlight, 1u, __ATOMIC_RELEASE);
 }
 
 IOReturn n1c_trace_ctrl(bool isAdmin, const rdna4n_trace_ctrl_in *in, rdna4n_trace_ctrl_out *out) {
@@ -119,6 +131,7 @@ IOReturn n1c_trace_ctrl(bool isAdmin, const rdna4n_trace_ctrl_in *in, rdna4n_tra
     }
     case RDNA4N_TRACE_OP_DISABLE: {
         __atomic_store_n(&gTraceEnabled, 0u, __ATOMIC_RELEASE);
+        trace_drain_emitters();
         rdna4n_trace_record *buf = gTraceRing.slots;
         gTraceRing.detach();
         IOLockUnlock(lk);

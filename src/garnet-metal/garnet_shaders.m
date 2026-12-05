@@ -932,17 +932,7 @@ GARNET_INTERNAL BOOL rdna4x_list_exported_symbols_for_module(
 - (NSArray<MTLArgument *> *)fragmentArguments { return _fArgs; }
 - (NSArray<id<MTLBinding>> *)vertexBindings API_AVAILABLE(macos(13.0)) { return (NSArray<id<MTLBinding>> *)_vArgs; }
 - (NSArray<id<MTLBinding>> *)fragmentBindings API_AVAILABLE(macos(13.0)) { return (NSArray<id<MTLBinding>> *)_fArgs; }
-- (NSDictionary *)performanceStatistics {
-    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("GarnetAccelerator"));
-    if (svc == IO_OBJECT_NULL) return nil;
-    CFTypeRef prop = IORegistryEntryCreateCFProperty(svc, CFSTR("PerformanceStatistics"), kCFAllocatorDefault, 0);
-    IOObjectRelease(svc);
-    if (!prop || CFGetTypeID(prop) != CFDictionaryGetTypeID()) {
-        if (prop) CFRelease(prop);
-        return nil;
-    }
-    return CFBridgingRelease(prop);
-}
+- (NSDictionary *)performanceStatistics { return nil; }
 - (NSData *)vertexPluginReturnData { return nil; }
 - (NSData *)fragmentPluginReturnData { return nil; }
 @end
