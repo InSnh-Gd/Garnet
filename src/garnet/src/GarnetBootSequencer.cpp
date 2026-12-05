@@ -4,10 +4,15 @@
 //  accelerator is born armed (or fails/skips/times out at 15 s), so WindowServer's
 //  IOKitWaitQuiet observes the finished accelerator on its first start.
 //
+#ifndef GARNET_BOOTKC_LATEBIND
+#define GARNET_BOOTKC_LATEBIND 0
+#endif
+
 #include "GarnetBootSequencer.hpp"
 #include "GarnetAccelLink.hpp"
 #include "GarnetDisplayNub.hpp"
 #include "GarnetDriver.hpp"
+#include "syskc_latebind.hpp"
 #include "amd/garnet_boot_default_pure.h"
 #include "amd/native_agdc_pure.h"
 #include "amd/native_disp.h"
@@ -38,6 +43,7 @@ namespace {
 static const char kAccelBundleId[] = "org.garnet.accel";
 constexpr uint32_t kPollSliceMs    = 25u;
 constexpr uint32_t kCancelWaitMs   = 1000u;
+constexpr uint32_t kActiveHoldCapMs = garnetboot::hold_cap_ms(GARNET_BOOTKC_LATEBIND != 0);
 
 struct CapTimer {
     GarnetDriver       *driver;   // retained for the cap timer's lifetime
@@ -205,9 +211,9 @@ bool stopped_or_capped() {
 
 uint32_t bounded_wait_ms(uint32_t stepMs) {
     const uint64_t elapsed = elapsed_ms_since(gSeq.tHoldStartNs);
-    if (garnetboot::step_fits(elapsed, stepMs)) return stepMs;
-    if (elapsed >= static_cast<uint64_t>(garnetboot::kHoldCapMs)) return 0u;
-    return static_cast<uint32_t>(static_cast<uint64_t>(garnetboot::kHoldCapMs) - elapsed);
+    if (garnetboot::step_fits_cap(elapsed, stepMs, kActiveHoldCapMs)) return stepMs;
+    if (elapsed >= static_cast<uint64_t>(kActiveHoldCapMs)) return 0u;
+    return static_cast<uint32_t>(static_cast<uint64_t>(kActiveHoldCapMs) - elapsed);
 }
 
 void sleep_slice_ms(uint32_t ms) {
@@ -319,6 +325,26 @@ void boot_thread_main(void *arg, wait_result_t) {
         }
 
         const bool dispOn = garnetboot::display_boot_enabled(rdna4disp_latched_on(), d && d->hasConsoleFramebuffer());
+#if GARNET_BOOTKC_LATEBIND
+        // Wait for deferred SystemKernelExtensions.kc late-binding before checking
+        // primary framebuffer or accelerator readiness.
+        {
+            const uint32_t lbBudget = bounded_wait_ms(garnet_latebind::kDeferredTimeoutMs);
+            garnet_latebind::LateBindStatus lbStatus = garnet_latebind::LateBindStatus::kDisabled;
+            const bool settled = lbBudget > 0u && garnet_latebind::wait_until_settled(lbBudget, &lbStatus);
+            if (!settled || lbStatus != garnet_latebind::LateBindStatus::kOk) {
+                BTLOG("bootkc late-bind did not arm (settled=%u status=%s)",
+                      settled ? 1u : 0u, garnet_latebind::status_name(lbStatus));
+                finalState = garnetboot::State::Failed;
+                finalReason = __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) ? garnetboot::Reason::Stopped
+                            : (__atomic_load_n(&gSeq.holdHeld, __ATOMIC_ACQUIRE) == 0u ? garnetboot::Reason::HoldTimeout : garnetboot::Reason::NoFramebuffer);
+                break;
+            }
+            // Demand-load BootKC org.garnet.accel now that SysKC families are resident.
+            const OSReturn arc = OSKextLoadKextWithIdentifier(kAccelBundleId);
+            BTLOG("bootkc late-bind armed; KPI load %s -> %#x", kAccelBundleId, (unsigned)arc);
+        }
+#endif
         if (dispOn) {
             const uint64_t tFb = now_ns();
             const uint32_t fbBudget = bounded_wait_ms(garnetboot::kFbWaitMs);
@@ -496,7 +522,7 @@ void garnet_boot_hold(GarnetDriver *d) {
         }
     }
     if (!c) {
-        BTLOG("failed to allocate 15 s hold cap timer; releasing busy hold immediately");
+        BTLOG("failed to allocate %u ms hold cap timer; releasing busy hold immediately", (unsigned)kActiveHoldCapMs);
         finish_hold(d, garnetboot::State::Failed, garnetboot::Reason::HoldTimeout);
         return;
     }
@@ -507,7 +533,7 @@ void garnet_boot_hold(GarnetDriver *d) {
 
     __atomic_store_n(&gActiveCap, c, __ATOMIC_RELEASE);
     c->timer->enable();
-    (void)c->timer->setTimeoutMS(garnetboot::kHoldCapMs);
+    (void)c->timer->setTimeoutMS(kActiveHoldCapMs);
 }
 
 void garnet_boot_run(GarnetDriver *d) {

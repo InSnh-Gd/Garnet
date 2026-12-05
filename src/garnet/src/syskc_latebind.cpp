@@ -17,6 +17,9 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include <libkern/OSAtomic.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSymbol.h>
@@ -87,25 +90,48 @@ const OSMetaClass *lookup_metaclass(const char *name) {
 }
 
 struct LateBindState {
-    IOLock          *lock           { nullptr };
-    bool             attempted      { false };
-    bool             armed          { false };
-    LateBindStatus   status         { LateBindStatus::kDisabled };
-    uint64_t         slide          { 0ULL };
-    uint32_t         parentClassSize { 0u };
-    uint32_t         extraOffset    { 0u };
-    uint32_t         instanceBytes  { 0u };
-    const OSMetaClass *fbParentMeta { nullptr };
-    const uintptr_t *fbParentVt     { nullptr };
-    ParentC2Fn       fbParentC2     { nullptr };
-    ParentD2Fn       fbParentD2     { nullptr };
-    HandleEventFn    fbHandleEvent  { nullptr };
+    IOLock          *lock             { nullptr };
+    bool             attempted        { false };
+    bool             armed            { false };
+    bool             compiledLateBind { false };
+    uint32_t         workerRunning    { 0u };
+    uint32_t         stopping         { 0u };
+    int              wakeEvent        { 0 };
+    int              doneEvent        { 0 };
+    LateBindStatus   status           { LateBindStatus::kDisabled };
+    uint64_t         slide            { 0ULL };
+    uint32_t         parentClassSize  { 0u };
+    uint32_t         extraOffset      { 0u };
+    uint32_t         instanceBytes    { 0u };
+    const OSMetaClass *fbParentMeta   { nullptr };
+    const uintptr_t *fbParentVt       { nullptr };
+    ParentC2Fn       fbParentC2       { nullptr };
+    ParentD2Fn       fbParentD2       { nullptr };
+    HandleEventFn    fbHandleEvent    { nullptr };
     uintptr_t        fbLeafVt[kVtStoragePtrs] {};
     alignas(LateMetaClass) uint8_t fbMetaStorage[sizeof(LateMetaClass)] {};
-    LateMetaClass   *fbLeafMeta     { nullptr };
+    LateMetaClass   *fbLeafMeta       { nullptr };
 };
 
 LateBindState gState {};
+
+uint64_t lb_now_ns() {
+    uint64_t t = 0ull, ns = 0ull;
+    clock_get_uptime(&t);
+    absolutetime_to_nanoseconds(t, &ns);
+    return ns;
+}
+
+uint32_t lb_elapsed_ms(uint64_t startNs) {
+    const uint64_t cur = lb_now_ns();
+    return (cur >= startNs) ? static_cast<uint32_t>((cur - startNs) / 1000000ull) : 0u;
+}
+
+void ensure_lb_lock() {
+    if (gState.lock) return;
+    IOLock *l = IOLockAlloc();
+    if (l && !OSCompareAndSwapPtr(nullptr, l, &gState.lock)) IOLockFree(l);
+}
 
 PrimaryFbLateExtra *late_fb_extra(void *self) {
     return reinterpret_cast<PrimaryFbLateExtra *>(static_cast<uint8_t *>(self) + gState.extraOffset);
@@ -185,13 +211,23 @@ void own_text_bounds(uintptr_t anchor, uintptr_t &lo, uintptr_t &hi) {
     hi = anchor + 0x400000u;
 }
 
-LateBindStatus resolve_and_verify_syskc(bool registerClasses) {
-    // Demand-load both SysKC families so dual-anchor KASLR proof never falls back to a single anchor.
-    (void)OSKextLoadKextWithIdentifier(kIOGraphicsBundleID);
-    (void)OSKextLoadKextWithIdentifier(kIOAccel2BundleID);
+void demand_load_syskc_families(bool needGfx, bool needAcc) {
+    if (needGfx) (void)OSKextLoadKextWithIdentifier(kIOGraphicsBundleID);
+    if (needAcc) (void)OSKextLoadKextWithIdentifier(kIOAccel2BundleID);
+}
 
+LateBindStatus resolve_and_verify_syskc(bool registerClasses, bool requestDemandLoad) {
     const OSMetaClass *liveFbMeta = lookup_metaclass("IOFramebuffer");
-    if (!liveFbMeta) return LateBindStatus::kMissingSymbol;
+    const OSMetaClass *liveAccMeta = lookup_metaclass("IOGraphicsAccelerator2");
+    if (requestDemandLoad && (!liveFbMeta || !liveAccMeta)) {
+        demand_load_syskc_families(!liveFbMeta, !liveAccMeta);
+        if (!liveFbMeta)  liveFbMeta  = lookup_metaclass("IOFramebuffer");
+        if (!liveAccMeta) liveAccMeta = lookup_metaclass("IOGraphicsAccelerator2");
+    }
+    // Require both SysKC families before opening SystemKernelExtensions.kc so
+    // dual-anchor KASLR proof never falls back to a single anchor and early-boot
+    // retries avoid repeated 352 MiB vnode reads.
+    if (!liveFbMeta || !liveAccMeta) return LateBindStatus::kMissingSymbol;
 
     const uint32_t liveFbClassSize = liveFbMeta->getClassSize();
     const uint32_t extraOff = (liveFbClassSize + 15u) & ~15u;
@@ -199,7 +235,7 @@ LateBindStatus resolve_and_verify_syskc(bool registerClasses) {
     const LateBindStatus layoutSt = validate_late_instance_layout(liveFbClassSize, extraOff, totalInstBytes);
     if (layoutSt != LateBindStatus::kOk) return layoutSt;
 
-    const OSMetaClass *liveAccMeta = lookup_metaclass("IOGraphicsAccelerator2");
+    // liveAccMeta already verified non-null above.
 
     vfs_context_t ctx = vfs_context_current();
     if (!ctx) return LateBindStatus::kOpenFailed;
@@ -499,6 +535,92 @@ LateBindStatus resolve_and_verify_syskc(bool registerClasses) {
     return LateBindStatus::kOk;
 }
 
+void publish_latebind_outcome(GarnetDriver *driver, LateBindStatus st, bool compiledLateBind, uint32_t waitMs) {
+    if (st == LateBindStatus::kOk) {
+        RDNA4LOG("bootkc-latebind: ARMED (slide=%#llx, mode=%s, wait_ms=%u)",
+                 static_cast<unsigned long long>(gState.slide),
+                 compiledLateBind ? "active" : "diagnostic", waitMs);
+        if (driver) {
+            driver->setProperty("Garnet,BootKCLateBind",
+                                compiledLateBind ? "armed" : "diagnostic-ok");
+        }
+        return;
+    }
+    RDNA4LOG("bootkc-latebind: FAIL-CLOSED (%s, wait_ms=%u) — registering zero late-bound classes",
+             status_name(st), waitMs);
+    if (driver) driver->setProperty("Garnet,BootKCLateBind", status_name(st));
+}
+
+void latebind_worker_main(void *arg, wait_result_t) {
+    GarnetDriver *driver = static_cast<GarnetDriver *>(arg);
+    const uint64_t tStartNs = lb_now_ns();
+    uint32_t lastDemandMs = 0u;
+    bool prevGfxResident = (lookup_metaclass("IOFramebuffer") != nullptr);
+    bool compiled = false;
+    LateBindStatus finalSt = LateBindStatus::kTimedOut;
+
+    IOLockLock(gState.lock);
+    compiled = gState.compiledLateBind;
+    IOLockUnlock(gState.lock);
+
+    for (;;) {
+        if (__atomic_load_n(&gState.stopping, __ATOMIC_ACQUIRE) != 0u) {
+            finalSt = LateBindStatus::kTimedOut;
+            break;
+        }
+        const uint32_t elapsed = lb_elapsed_ms(tStartNs);
+        const bool gfxNow = (lookup_metaclass("IOFramebuffer") != nullptr);
+        const bool accNow = (lookup_metaclass("IOGraphicsAccelerator2") != nullptr);
+        const bool gfxJustArrived = (!prevGfxResident && gfxNow && !accNow);
+        prevGfxResident = gfxNow;
+
+        LateBindStatus attemptSt = LateBindStatus::kMissingSymbol;
+        if (gfxNow && accNow) {
+            IOLockLock(gState.lock);
+            if (!gState.armed && __atomic_load_n(&gState.stopping, __ATOMIC_ACQUIRE) == 0u) {
+                attemptSt = resolve_and_verify_syskc(compiled, /*requestDemandLoad=*/false);
+                if (attemptSt == LateBindStatus::kOk) gState.status = attemptSt;
+            } else if (gState.armed) {
+                attemptSt = LateBindStatus::kOk;
+            }
+            IOLockUnlock(gState.lock);
+        }
+
+        const RetryDecision dec = evaluate_retry_step(attemptSt, elapsed, lastDemandMs, gfxJustArrived);
+        if (dec.action == RetryAction::kDone ||
+            dec.action == RetryAction::kFailClosed ||
+            dec.action == RetryAction::kTimeout) {
+            finalSt = dec.terminalStatus;
+            break;
+        }
+
+        if (dec.requestDemandLoad) {
+            demand_load_syskc_families(!gfxNow, !accNow);
+            lastDemandMs = elapsed;
+        }
+
+        AbsoluteTime deadline = 0;
+        clock_interval_to_deadline(dec.sleepMs, kMillisecondScale, &deadline);
+        IOLockLock(gState.lock);
+        if (__atomic_load_n(&gState.stopping, __ATOMIC_ACQUIRE) == 0u) {
+            (void)IOLockSleepDeadline(gState.lock, &gState.wakeEvent, deadline, THREAD_UNINT);
+        }
+        IOLockUnlock(gState.lock);
+    }
+
+    const uint32_t totalWaitMs = lb_elapsed_ms(tStartNs);
+    IOLockLock(gState.lock);
+    gState.status = finalSt;
+    gState.workerRunning = 0u;
+    IOLockWakeup(gState.lock, &gState.doneEvent, false);
+    IOLockUnlock(gState.lock);
+
+    if (__atomic_load_n(&gState.stopping, __ATOMIC_ACQUIRE) == 0u) {
+        publish_latebind_outcome(driver, finalSt, compiled, totalWaitMs);
+    }
+    if (driver) driver->release();
+}
+
 } // anonymous namespace
 
 bool on_driver_ready(GarnetDriver *driver) {
@@ -512,40 +634,112 @@ bool on_driver_ready(GarnetDriver *driver) {
         return true;
     }
 
-    if (!gState.lock) gState.lock = IOLockAlloc();
-    if (gState.lock) IOLockLock(gState.lock);
+    ensure_lb_lock();
+    if (!gState.lock) {
+        gState.status = LateBindStatus::kReadFailed;
+        if (driver) driver->setProperty("Garnet,BootKCLateBind", status_name(gState.status));
+        return !compiledLateBind;
+    }
+
+    bool spawnWorker = false;
+    IOLockLock(gState.lock);
+    __atomic_store_n(&gState.stopping, 0u, __ATOMIC_RELEASE);
+    gState.compiledLateBind = compiledLateBind;
     if (!gState.attempted) {
         gState.attempted = true;
-        gState.status = resolve_and_verify_syskc(compiledLateBind);
+        const LateBindStatus firstSt = resolve_and_verify_syskc(compiledLateBind, /*requestDemandLoad=*/true);
+        if (firstSt == LateBindStatus::kOk) {
+            gState.status = firstSt;
+        } else if (is_retryable_status(firstSt)) {
+            gState.status = LateBindStatus::kWaitingSysKC;
+            gState.workerRunning = 1u;
+            spawnWorker = true;
+        } else {
+            gState.status = firstSt;
+        }
     }
     const LateBindStatus st = gState.status;
-    if (gState.lock) IOLockUnlock(gState.lock);
+    IOLockUnlock(gState.lock);
 
-    if (st == LateBindStatus::kOk) {
-        RDNA4LOG("bootkc-latebind: ARMED (slide=%#llx, mode=%s)",
-                 static_cast<unsigned long long>(gState.slide),
-                 compiledLateBind ? "active" : "diagnostic");
+    if (spawnWorker) {
+        RDNA4LOG("bootkc-latebind: deferring until IOGraphicsFamily + IOAcceleratorFamily2 load (timeout=%u ms)",
+                 kDeferredTimeoutMs);
         if (driver) {
-            driver->setProperty("Garnet,BootKCLateBind",
-                                compiledLateBind ? "armed" : "diagnostic-ok");
+            driver->setProperty("Garnet,BootKCLateBind", status_name(LateBindStatus::kWaitingSysKC));
+            driver->retain();
         }
+        thread_t th = nullptr;
+        const kern_return_t kr = kernel_thread_start(&latebind_worker_main, driver, &th);
+        if (kr != KERN_SUCCESS) {
+            IOLockLock(gState.lock);
+            gState.status = LateBindStatus::kMissingSymbol;
+            gState.workerRunning = 0u;
+            IOLockWakeup(gState.lock, &gState.doneEvent, false);
+            IOLockUnlock(gState.lock);
+            if (driver) driver->release();
+            publish_latebind_outcome(driver, LateBindStatus::kMissingSymbol, compiledLateBind, 0u);
+            return !compiledLateBind;
+        }
+        thread_deallocate(th);
         return true;
     }
 
-    RDNA4LOG("bootkc-latebind: FAIL-CLOSED (%s) — registering zero late-bound classes",
-             status_name(st));
-    if (driver) driver->setProperty("Garnet,BootKCLateBind", status_name(st));
-    return !compiledLateBind;
+    if (st == LateBindStatus::kWaitingSysKC) {
+        return true;
+    }
+    publish_latebind_outcome(driver, st, compiledLateBind, 0u);
+    return (st == LateBindStatus::kOk) || !compiledLateBind;
+}
+
+bool wait_until_settled(uint32_t maxWaitMs, LateBindStatus *outStatus) {
+    if (!gState.lock) {
+        if (outStatus) *outStatus = gState.status;
+        return true;
+    }
+    const uint64_t t0 = lb_now_ns();
+    IOLockLock(gState.lock);
+    while (gState.workerRunning != 0u && __atomic_load_n(&gState.stopping, __ATOMIC_ACQUIRE) == 0u) {
+        const uint32_t spent = lb_elapsed_ms(t0);
+        if (spent >= maxWaitMs) break;
+        const uint32_t rem = maxWaitMs - spent;
+        AbsoluteTime deadline = 0;
+        clock_interval_to_deadline(rem < 250u ? rem : 250u, kMillisecondScale, &deadline);
+        (void)IOLockSleepDeadline(gState.lock, &gState.doneEvent, deadline, THREAD_UNINT);
+    }
+    const bool settled = (gState.workerRunning == 0u);
+    if (outStatus) *outStatus = gState.status;
+    IOLockUnlock(gState.lock);
+    return settled;
 }
 
 void on_driver_stop() {
-    if (gState.lock) IOLockLock(gState.lock);
+    __atomic_store_n(&gState.stopping, 1u, __ATOMIC_RELEASE);
+    if (!gState.lock) {
+        gState.armed = false;
+        return;
+    }
+    IOLockLock(gState.lock);
+    IOLockWakeup(gState.lock, &gState.wakeEvent, false);
+    if (gState.workerRunning != 0u) {
+        AbsoluteTime deadline = 0;
+        clock_interval_to_deadline(1500u, kMillisecondScale, &deadline);
+        while (gState.workerRunning != 0u) {
+            if (IOLockSleepDeadline(gState.lock, &gState.doneEvent, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+                break;
+            }
+        }
+    }
     gState.armed = false;
-    if (gState.lock) IOLockUnlock(gState.lock);
+    IOLockWakeup(gState.lock, &gState.doneEvent, false);
+    IOLockUnlock(gState.lock);
 }
 
 const char *runtime_status_string() {
-    return status_name(gState.status);
+    if (!gState.lock) return status_name(gState.status);
+    IOLockLock(gState.lock);
+    const LateBindStatus st = gState.status;
+    IOLockUnlock(gState.lock);
+    return status_name(st);
 }
 
 } // namespace garnet_latebind

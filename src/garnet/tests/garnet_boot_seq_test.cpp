@@ -304,6 +304,12 @@ static void test_probe_gate_and_headless_boot() {
 	       "console-owning GPU lands in ARMED");
 	expect(terminal_ready_state(display_boot_enabled(true, false)) == State::ReadyHeadless,
 	       "iGPU-primary + RDNA4-secondary lands in READY_HEADLESS");
+
+	// 4. BootKC vs AuxKC hold cap selection.
+	expect_u("AuxKC hold cap remains 15000 ms", hold_cap_ms(false), kHoldCapMs);
+	expect_u("BootKC late-bind hold cap expands to 50000 ms", hold_cap_ms(true), kBootKcHoldCapMs);
+	expect(step_fits_cap(20000u, 5000u, kBootKcHoldCapMs), "20 s elapsed + 5 s step fits BootKC 50 s cap");
+	expect(!step_fits_cap(46000u, 5000u, kBootKcHoldCapMs), "46 s elapsed + 5 s step exceeds BootKC 50 s cap");
 }
 
 int main() {

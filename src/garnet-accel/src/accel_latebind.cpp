@@ -19,6 +19,9 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include <libkern/OSAtomic.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSOrderedSet.h>
@@ -116,14 +119,43 @@ struct LateClassSlot {
 };
 
 struct AccelLateBindRuntime {
-    IOLock              *lock       { nullptr };
-    bool                 armed      { false };
-    AccelLateBindVerdict verdict    { AccelLateBindVerdict::kDisabled };
-    uint32_t             totalSlots { 0u };
+    IOLock              *lock          { nullptr };
+    bool                 armed         { false };
+    uint32_t             workerRunning { 0u };
+    uint32_t             stopping      { 0u };
+    int                  wakeEvent     { 0 };
+    int                  doneEvent     { 0 };
+    AccelLateBindVerdict verdict       { AccelLateBindVerdict::kDisabled };
+    uint32_t             totalSlots    { 0u };
     LateClassSlot        classes[kAccelClassCount] {};
 };
 
 AccelLateBindRuntime gLate {};
+
+uint64_t accel_lb_now_ns() {
+    uint64_t t = 0ull, ns = 0ull;
+    clock_get_uptime(&t);
+    absolutetime_to_nanoseconds(t, &ns);
+    return ns;
+}
+
+uint32_t accel_lb_elapsed_ms(uint64_t startNs) {
+    const uint64_t cur = accel_lb_now_ns();
+    return (cur >= startNs) ? static_cast<uint32_t>((cur - startNs) / 1000000ull) : 0u;
+}
+
+void ensure_accel_lb_lock() {
+    if (gLate.lock) return;
+    IOLock *l = IOLockAlloc();
+    if (l && !OSCompareAndSwapPtr(nullptr, l, &gLate.lock)) IOLockFree(l);
+}
+
+bool all_parent_metaclasses_resident() {
+    for (uint32_t i = 0u; i < kAccelClassCount; ++i) {
+        if (!lookup_metaclass(kAccel15ClassSpecs[i].parentName)) return false;
+    }
+    return true;
+}
 
 bool aux_killswitch_allows() {
     uint32_t v = 0u;
@@ -173,28 +205,21 @@ bool read_subimage_symtab(vnode_t vp, vfs_context_t ctx, uint64_t fileSize,
     return true;
 }
 
-} // anonymous namespace
-
-bool init_latebind_bootkc() {
-    gLate.armed = false;
-    if (!bootkc_optin_allows()) {
-        gLate.verdict = AccelLateBindVerdict::kDisabled;
-        IOLog("garnetaccel: bootkc-latebind disabled by boot-arg kill switch\n");
-        return false;
+AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
+    if (requestDemandLoad) {
+        if (!lookup_metaclass("IOFramebuffer")) {
+            (void)OSKextLoadKextWithIdentifier(kIOGraphicsBundleID);
+        }
+        if (!lookup_metaclass("IOGraphicsAccelerator2")) {
+            (void)OSKextLoadKextWithIdentifier(kIOAccel2BundleID);
+        }
     }
-
-    // Demand-load SysKC graphics/accelerator families via BootKC KPI.
-    (void)OSKextLoadKextWithIdentifier(kIOGraphicsBundleID);
-    (void)OSKextLoadKextWithIdentifier(kIOAccel2BundleID);
 
     // Every one of the 15 parent OSMetaClass singletons must be resident.
     for (uint32_t i = 0u; i < kAccelClassCount; ++i) {
         const OSMetaClass *mc = lookup_metaclass(kAccel15ClassSpecs[i].parentName);
         if (!mc) {
-            gLate.verdict = AccelLateBindVerdict::kSymbolResolutionFailed;
-            IOLog("garnetaccel: bootkc-latebind FAIL-CLOSED missing parent OSMetaClass %s\n",
-                  kAccel15ClassSpecs[i].parentName);
-            return false;
+            return AccelLateBindVerdict::kSymbolResolutionFailed;
         }
         gLate.classes[i].parentMeta = mc;
     }
@@ -202,8 +227,7 @@ bool init_latebind_bootkc() {
     vfs_context_t ctx = vfs_context_current();
     vnode_t vp = nullptr;
     if (!ctx || vnode_open(kSysKCPath, FREAD | O_NOFOLLOW, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0 || !vp) {
-        gLate.verdict = AccelLateBindVerdict::kSysKcIoFailed;
-        return false;
+        return AccelLateBindVerdict::kSysKcIoFailed;
     }
 
     struct vnode_attr va {};
@@ -211,14 +235,12 @@ bool init_latebind_bootkc() {
     VATTR_WANTED(&va, va_data_size);
     if (vnode_getattr(vp, &va, ctx) != 0 || !VATTR_IS_SUPPORTED(&va, va_data_size)) {
         vnode_close(vp, FREAD, ctx);
-        gLate.verdict = AccelLateBindVerdict::kSysKcIoFailed;
-        return false;
+        return AccelLateBindVerdict::kSysKcIoFailed;
     }
     const uint64_t fileSize = static_cast<uint64_t>(va.va_data_size);
     if (fileSize < 64ULL || fileSize > kMaxSysKCFileBytes) {
         vnode_close(vp, FREAD, ctx);
-        gLate.verdict = AccelLateBindVerdict::kSysKcIoFailed;
-        return false;
+        return AccelLateBindVerdict::kSysKcIoFailed;
     }
 
     const size_t topReadLen = (fileSize < kHdrReadCap) ? static_cast<size_t>(fileSize) : kHdrReadCap;
@@ -232,8 +254,7 @@ bool init_latebind_bootkc() {
     if (topBuf) IOFree(topBuf, topReadLen);
     if (!fsOk) {
         vnode_close(vp, FREAD, ctx);
-        gLate.verdict = AccelLateBindVerdict::kSysKcIoFailed;
-        return false;
+        return AccelLateBindVerdict::kSysKcIoFailed;
     }
 
     SubimageMeta accDiskMeta {}, gfxDiskMeta {};
@@ -251,8 +272,7 @@ bool init_latebind_bootkc() {
     };
     if (!symReadOk) {
         freeSymtabs();
-        gLate.verdict = AccelLateBindVerdict::kSysKcIoFailed;
-        return false;
+        return AccelLateBindVerdict::kSysKcIoFailed;
     }
 
     // Heap-allocate large scratch tables so init_latebind_bootkc stays well under the 4 KiB kernel stack guard.
@@ -264,8 +284,7 @@ bool init_latebind_bootkc() {
     LateBindScratch *sc = static_cast<LateBindScratch *>(IOMalloc(sizeof(LateBindScratch)));
     if (!sc) {
         freeSymtabs();
-        gLate.verdict = AccelLateBindVerdict::kSysKcIoFailed;
-        return false;
+        return AccelLateBindVerdict::kSysKcIoFailed;
     }
     bzero(sc, sizeof(*sc));
     SymbolQuery *accQ = sc->accQ;
@@ -293,8 +312,7 @@ bool init_latebind_bootkc() {
     freeSymtabs();
     if (!symsOk) {
         IOFree(sc, sizeof(*sc));
-        gLate.verdict = AccelLateBindVerdict::kSymbolResolutionFailed;
-        return false;
+        return AccelLateBindVerdict::kSymbolResolutionFailed;
     }
 
     // Gate 1A: Dual-anchor KASLR slide proof across IOAcceleratorFamily2 and IOGraphicsFamily.
@@ -367,14 +385,13 @@ bool init_latebind_bootkc() {
     const AccelLateBindVerdict layV = resolve_15_class_layout(bindings, /*allowDynamicDiscovery=*/(slideOk && uuidOk), resolvedLayout);
     if (layV != AccelLateBindVerdict::kOk) {
         IOFree(sc, sizeof(*sc));
-        gLate.verdict = layV;
         gLate.armed = false;
         IOLog("garnetaccel: bootkc-latebind FAIL-CLOSED layout resolution (%s)\n", verdict_name(layV));
-        return false;
+        return layV;
     }
 
     uintptr_t ownLo = 0u, ownHi = 0u;
-    (void)garnetaccel::text_window(reinterpret_cast<uintptr_t>(&init_latebind_bootkc),
+    (void)garnetaccel::text_window(reinterpret_cast<uintptr_t>(&try_latebind_bootkc_once),
                                    static_cast<uintptr_t>(kmod_info.address),
                                    static_cast<uintptr_t>(kmod_info.size),
                                    &ownLo, &ownHi);
@@ -387,11 +404,12 @@ bool init_latebind_bootkc() {
         bindings, resolvedLayout,
         ownLo, ownHi);
 
-    if (!arm_latebind_from_report(rep, gLate.armed, gLate.verdict)) {
+    AccelLateBindVerdict verdict = AccelLateBindVerdict::kGateCompareFailed;
+    if (!arm_latebind_from_report(rep, gLate.armed, verdict)) {
         IOFree(sc, sizeof(*sc));
         IOLog("garnetaccel: bootkc-latebind FAIL-CLOSED (%s, class=%u, slot=%u)\n",
-              verdict_name(gLate.verdict), rep.failingClassIdx, rep.failingSlot);
-        return false;
+              verdict_name(verdict), rep.failingClassIdx, rep.failingSlot);
+        return verdict;
     }
 
     gLate.totalSlots = resolvedLayout.totalSlots;
@@ -416,15 +434,154 @@ bool init_latebind_bootkc() {
               rep.classesVerified, rep.totalSlotsChecked);
     }
     IOFree(sc, sizeof(*sc));
-    return true;
+    return AccelLateBindVerdict::kOk;
+}
+
+void accel_latebind_worker(void *, wait_result_t) {
+    const uint64_t tStartNs = accel_lb_now_ns();
+    uint32_t lastDemandMs = 0u;
+    bool prevGfxResident = (lookup_metaclass("IOFramebuffer") != nullptr);
+    AccelLateBindVerdict finalV = AccelLateBindVerdict::kTimedOut;
+
+    for (;;) {
+        if (__atomic_load_n(&gLate.stopping, __ATOMIC_ACQUIRE) != 0u) {
+            finalV = AccelLateBindVerdict::kTimedOut;
+            break;
+        }
+        const uint32_t elapsed = accel_lb_elapsed_ms(tStartNs);
+        const bool gfxNow = (lookup_metaclass("IOFramebuffer") != nullptr);
+        const bool accNow = (lookup_metaclass("IOGraphicsAccelerator2") != nullptr);
+        const bool gfxJustArrived = (!prevGfxResident && gfxNow && !accNow);
+        prevGfxResident = gfxNow;
+
+        AccelLateBindVerdict attemptV = AccelLateBindVerdict::kSymbolResolutionFailed;
+        if (all_parent_metaclasses_resident()) {
+            IOLockLock(gLate.lock);
+            if (!gLate.armed && __atomic_load_n(&gLate.stopping, __ATOMIC_ACQUIRE) == 0u) {
+                attemptV = try_latebind_bootkc_once(/*requestDemandLoad=*/false);
+                if (attemptV == AccelLateBindVerdict::kOk) gLate.verdict = attemptV;
+            } else if (gLate.armed) {
+                attemptV = AccelLateBindVerdict::kOk;
+            }
+            IOLockUnlock(gLate.lock);
+        }
+
+        const AccelRetryDecision dec = evaluate_retry_step(attemptV, elapsed, lastDemandMs, gfxJustArrived);
+        if (dec.action == AccelRetryAction::kDone ||
+            dec.action == AccelRetryAction::kFailClosed ||
+            dec.action == AccelRetryAction::kTimeout) {
+            finalV = dec.terminalVerdict;
+            break;
+        }
+
+        if (dec.requestDemandLoad) {
+            if (!gfxNow) (void)OSKextLoadKextWithIdentifier(kIOGraphicsBundleID);
+            if (!accNow) (void)OSKextLoadKextWithIdentifier(kIOAccel2BundleID);
+            lastDemandMs = elapsed;
+        }
+
+        AbsoluteTime deadline = 0;
+        clock_interval_to_deadline(dec.sleepMs, kMillisecondScale, &deadline);
+        IOLockLock(gLate.lock);
+        if (__atomic_load_n(&gLate.stopping, __ATOMIC_ACQUIRE) == 0u) {
+            (void)IOLockSleepDeadline(gLate.lock, &gLate.wakeEvent, deadline, THREAD_UNINT);
+        }
+        IOLockUnlock(gLate.lock);
+    }
+
+    IOLockLock(gLate.lock);
+    gLate.verdict = finalV;
+    gLate.workerRunning = 0u;
+    IOLockWakeup(gLate.lock, &gLate.doneEvent, false);
+    IOLockUnlock(gLate.lock);
+
+    if (finalV != AccelLateBindVerdict::kOk &&
+        __atomic_load_n(&gLate.stopping, __ATOMIC_ACQUIRE) == 0u) {
+        IOLog("garnetaccel: bootkc-latebind FAIL-CLOSED (%s, wait_ms=%u)\n",
+              verdict_name(finalV), accel_lb_elapsed_ms(tStartNs));
+    }
+}
+
+} // anonymous namespace
+
+bool init_latebind_bootkc() {
+    if (!bootkc_optin_allows()) {
+        gLate.armed = false;
+        gLate.verdict = AccelLateBindVerdict::kDisabled;
+        IOLog("garnetaccel: bootkc-latebind disabled by boot-arg kill switch\n");
+        return false;
+    }
+
+    ensure_accel_lb_lock();
+    if (!gLate.lock) {
+        gLate.armed = false;
+        gLate.verdict = AccelLateBindVerdict::kSysKcIoFailed;
+        return false;
+    }
+
+    bool spawnWorker = false;
+    IOLockLock(gLate.lock);
+    __atomic_store_n(&gLate.stopping, 0u, __ATOMIC_RELEASE);
+    gLate.armed = false;
+    const AccelLateBindVerdict firstV = try_latebind_bootkc_once(/*requestDemandLoad=*/true);
+    if (firstV == AccelLateBindVerdict::kOk) {
+        gLate.verdict = firstV;
+    } else if (is_retryable_verdict(firstV)) {
+        gLate.verdict = AccelLateBindVerdict::kWaitingSysKC;
+        gLate.workerRunning = 1u;
+        spawnWorker = true;
+    } else {
+        gLate.verdict = firstV;
+    }
+    const bool ok = gLate.armed;
+    IOLockUnlock(gLate.lock);
+
+    if (spawnWorker) {
+        IOLog("garnetaccel: bootkc-latebind deferring until IOGraphicsFamily + IOAcceleratorFamily2 load (timeout=%u ms)\n",
+              kDeferredTimeoutMs);
+        thread_t th = nullptr;
+        if (kernel_thread_start(&accel_latebind_worker, nullptr, &th) != KERN_SUCCESS) {
+            IOLockLock(gLate.lock);
+            gLate.verdict = AccelLateBindVerdict::kSymbolResolutionFailed;
+            gLate.workerRunning = 0u;
+            IOLockWakeup(gLate.lock, &gLate.doneEvent, false);
+            IOLockUnlock(gLate.lock);
+            return false;
+        }
+        thread_deallocate(th);
+        return true;
+    }
+    return ok;
 }
 
 void shutdown_latebind_bootkc() {
+    __atomic_store_n(&gLate.stopping, 1u, __ATOMIC_RELEASE);
+    if (!gLate.lock) {
+        gLate.armed = false;
+        return;
+    }
+    IOLockLock(gLate.lock);
+    IOLockWakeup(gLate.lock, &gLate.wakeEvent, false);
+    if (gLate.workerRunning != 0u) {
+        AbsoluteTime deadline = 0;
+        clock_interval_to_deadline(1500u, kMillisecondScale, &deadline);
+        while (gLate.workerRunning != 0u) {
+            if (IOLockSleepDeadline(gLate.lock, &gLate.doneEvent, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+                break;
+            }
+        }
+    }
     gLate.armed = false;
+    IOLockWakeup(gLate.lock, &gLate.doneEvent, false);
+    IOLockUnlock(gLate.lock);
 }
 
 const char *latebind_status_name() {
-    return verdict_name(gLate.verdict);
+    if (!gLate.lock) return verdict_name(gLate.verdict);
+    IOLockLock(gLate.lock);
+    const AccelLateBindVerdict v = gLate.verdict;
+    IOLockUnlock(gLate.lock);
+    return verdict_name(v);
 }
 
 } // namespace garnetaccel_latebind

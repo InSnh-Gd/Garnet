@@ -261,6 +261,8 @@ enum class AccelLateBindVerdict : uint32_t {
     kSysKcIoFailed,
     kSymbolResolutionFailed,
     kLayoutUnverified,
+    kWaitingSysKC,
+    kTimedOut,
 };
 
 inline const char *verdict_name(AccelLateBindVerdict v) {
@@ -282,8 +284,57 @@ inline const char *verdict_name(AccelLateBindVerdict v) {
     case AccelLateBindVerdict::kSysKcIoFailed:             return "syskc-io-failed";
     case AccelLateBindVerdict::kSymbolResolutionFailed:    return "symbol-resolution-failed";
     case AccelLateBindVerdict::kLayoutUnverified:          return "layout-unverified";
+    case AccelLateBindVerdict::kWaitingSysKC:              return "waiting-syskc";
+    case AccelLateBindVerdict::kTimedOut:                  return "timeout";
     }
     return "unknown";
+}
+
+constexpr uint32_t kDeferredTimeoutMs    = 45000u;
+constexpr uint32_t kRetryPollMs          = 500u;
+constexpr uint32_t kDemandLoadIntervalMs = 2000u;
+
+// Only transient boot-order readiness errors may retry; every slide, UUID,
+// class-size, vtable, prologue, and gate_compare mismatch fails closed immediately.
+inline bool is_retryable_verdict(AccelLateBindVerdict v) {
+    return v == AccelLateBindVerdict::kSymbolResolutionFailed ||
+           v == AccelLateBindVerdict::kSysKcIoFailed;
+}
+
+enum class AccelRetryAction : uint8_t {
+    kDone = 0,
+    kRetry,
+    kTimeout,
+    kFailClosed,
+};
+
+struct AccelRetryDecision {
+    AccelRetryAction     action            { AccelRetryAction::kFailClosed };
+    AccelLateBindVerdict terminalVerdict   { AccelLateBindVerdict::kDisabled };
+    uint32_t             sleepMs           { 0u };
+    bool                 requestDemandLoad { false };
+};
+
+inline AccelRetryDecision evaluate_retry_step(AccelLateBindVerdict attemptVerdict,
+                                              uint32_t elapsedMs,
+                                              uint32_t lastDemandLoadMs,
+                                              bool gfxJustArrived,
+                                              uint32_t timeoutMs = kDeferredTimeoutMs,
+                                              uint32_t pollMs = kRetryPollMs,
+                                              uint32_t demandIntervalMs = kDemandLoadIntervalMs) {
+    if (attemptVerdict == AccelLateBindVerdict::kOk) {
+        return { AccelRetryAction::kDone, AccelLateBindVerdict::kOk, 0u, false };
+    }
+    if (!is_retryable_verdict(attemptVerdict)) {
+        return { AccelRetryAction::kFailClosed, attemptVerdict, 0u, false };
+    }
+    if (elapsedMs >= timeoutMs) {
+        return { AccelRetryAction::kTimeout, AccelLateBindVerdict::kTimedOut, 0u, false };
+    }
+    const uint32_t rem = timeoutMs - elapsedMs;
+    const uint32_t sleepMs = (rem < pollMs) ? rem : pollMs;
+    const bool cadenceDue = (elapsedMs >= lastDemandLoadMs) && ((elapsedMs - lastDemandLoadMs) >= demandIntervalMs);
+    return { AccelRetryAction::kRetry, AccelLateBindVerdict::kWaitingSysKC, sleepMs, gfxJustArrived || cadenceDue };
 }
 
 // Opt-in activation honoring both garnet-aux=0 and garnet-bootkc=0 kill switches.

@@ -504,6 +504,50 @@ int main() {
               stUnk != LateBindStatus::kOk);
     }
 
+    // 9. Deferred BootKC retry policy: retry transient boot-order misses, fail closed on ABI mismatch, bound at 45 s
+    {
+        check("only kMissingSymbol and kOpenFailed are retryable",
+              is_retryable_status(LateBindStatus::kMissingSymbol)
+              && is_retryable_status(LateBindStatus::kOpenFailed)
+              && !is_retryable_status(LateBindStatus::kUuidMismatch)
+              && !is_retryable_status(LateBindStatus::kSlideMismatch)
+              && !is_retryable_status(LateBindStatus::kClassSizeMismatch)
+              && !is_retryable_status(LateBindStatus::kVtableSlotMismatch));
+
+        // Simulated boot timeline: missing at 0..17 s, IOGraphicsFamily arrives at 17 s -> immediate demand load, armed at 17.5 s.
+        const RetryDecision d0 = evaluate_retry_step(LateBindStatus::kMissingSymbol, 500u, 0u, false);
+        check("early miss defers with kRetry and waiting-syskc",
+              d0.action == RetryAction::kRetry && d0.terminalStatus == LateBindStatus::kWaitingSysKC
+              && d0.sleepMs == kRetryPollMs && !d0.requestDemandLoad);
+
+        const RetryDecision dCad = evaluate_retry_step(LateBindStatus::kMissingSymbol, 2000u, 0u, false);
+        check("demand-load cadence triggers at 2000 ms",
+              dCad.action == RetryAction::kRetry && dCad.requestDemandLoad);
+
+        const RetryDecision dGfx = evaluate_retry_step(LateBindStatus::kMissingSymbol, 17000u, 16500u, true);
+        check("IOGraphicsFamily arrival triggers immediate IOAcceleratorFamily2 demand-load",
+              dGfx.action == RetryAction::kRetry && dGfx.requestDemandLoad);
+
+        const RetryDecision dOk = evaluate_retry_step(LateBindStatus::kOk, 17500u, 17000u, false);
+        check("deferred retry transitions to kDone/kOk once families load",
+              dOk.action == RetryAction::kDone && dOk.terminalStatus == LateBindStatus::kOk);
+
+        // Non-retryable security/ABI mismatch fails closed immediately without waiting for timeout.
+        const RetryDecision dUuid = evaluate_retry_step(LateBindStatus::kUuidMismatch, 1000u, 0u, false);
+        check("UUID mismatch fails closed immediately without retry",
+              dUuid.action == RetryAction::kFailClosed && dUuid.terminalStatus == LateBindStatus::kUuidMismatch);
+
+        // Bounded timeout fails closed cleanly at kDeferredTimeoutMs (45 s).
+        const RetryDecision dTail = evaluate_retry_step(LateBindStatus::kMissingSymbol, kDeferredTimeoutMs - 150u, 44000u, false);
+        check("final sleep clamps to remaining timeout budget",
+              dTail.action == RetryAction::kRetry && dTail.sleepMs == 150u);
+
+        const RetryDecision dTo = evaluate_retry_step(LateBindStatus::kMissingSymbol, kDeferredTimeoutMs, 44000u, false);
+        check("bounded timeout fails closed with kTimedOut",
+              dTo.action == RetryAction::kTimeout && dTo.terminalStatus == LateBindStatus::kTimedOut
+              && strcmp(status_name(dTo.terminalStatus), "timeout") == 0);
+    }
+
     printf("syskc_latebind_test: %d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;
 }

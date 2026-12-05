@@ -12,15 +12,22 @@
 #pragma once
 
 #include <stdint.h>
+#include "syskc_latebind_pure.h"
 
 class GarnetDriver;
 
 namespace garnet_latebind {
 
 // Invoked from GarnetDriver::start() after GPU bring-up & APFS root mount.
-// Returns true when BootKC late-binding is not needed (AuxKC default) or succeeded;
-// returns false on fail-closed gate failure when GARNET_BOOTKC_LATEBIND=1.
+// Returns true when BootKC late-binding is not needed (AuxKC default), armed,
+// or asynchronously waiting for SystemKernelExtensions.kc families to load;
+// returns false on immediate fail-closed gate failure when GARNET_BOOTKC_LATEBIND=1.
 bool on_driver_ready(GarnetDriver *driver);
+
+// Wait up to maxWaitMs for any deferred BootKC late-bind worker to settle.
+// Returns true once settled (or if no worker is active) and writes the current
+// status to outStatus when non-null.
+bool wait_until_settled(uint32_t maxWaitMs, LateBindStatus *outStatus = nullptr);
 
 // Clean teardown on GarnetDriver::stop() / unload path.
 void on_driver_stop();

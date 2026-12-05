@@ -236,6 +236,8 @@ enum class LateBindStatus : uint32_t {
     kOpenFailed,
     kReadFailed,
     kMetaClassRegFailed,
+    kWaitingSysKC,
+    kTimedOut,
 };
 
 inline const char *status_name(LateBindStatus st) {
@@ -271,8 +273,58 @@ inline const char *status_name(LateBindStatus st) {
     case LateBindStatus::kOpenFailed:               return "open-failed";
     case LateBindStatus::kReadFailed:               return "read-failed";
     case LateBindStatus::kMetaClassRegFailed:       return "metaclass-reg-failed";
+    case LateBindStatus::kWaitingSysKC:             return "waiting-syskc";
+    case LateBindStatus::kTimedOut:                 return "timeout";
     }
     return "unknown";
+}
+
+// Bounded deferred retry policy for early BootKC boot before kernelmanagerd
+// finishes indexing SystemKernelExtensions.kc and loading IOGraphicsFamily.
+constexpr uint32_t kDeferredTimeoutMs    = 45000u;
+constexpr uint32_t kRetryPollMs          = 500u;
+constexpr uint32_t kDemandLoadIntervalMs = 2000u;
+
+// Only transient boot-order readiness errors may retry; every slide, UUID,
+// class-size, prologue, vtable, and layout mismatch fails closed immediately.
+inline bool is_retryable_status(LateBindStatus st) {
+    return st == LateBindStatus::kMissingSymbol || st == LateBindStatus::kOpenFailed;
+}
+
+enum class RetryAction : uint8_t {
+    kDone = 0,
+    kRetry,
+    kTimeout,
+    kFailClosed,
+};
+
+struct RetryDecision {
+    RetryAction    action            { RetryAction::kFailClosed };
+    LateBindStatus terminalStatus    { LateBindStatus::kDisabled };
+    uint32_t       sleepMs           { 0u };
+    bool           requestDemandLoad { false };
+};
+
+inline RetryDecision evaluate_retry_step(LateBindStatus attemptStatus,
+                                         uint32_t elapsedMs,
+                                         uint32_t lastDemandLoadMs,
+                                         bool gfxJustArrived,
+                                         uint32_t timeoutMs = kDeferredTimeoutMs,
+                                         uint32_t pollMs = kRetryPollMs,
+                                         uint32_t demandIntervalMs = kDemandLoadIntervalMs) {
+    if (attemptStatus == LateBindStatus::kOk) {
+        return { RetryAction::kDone, LateBindStatus::kOk, 0u, false };
+    }
+    if (!is_retryable_status(attemptStatus)) {
+        return { RetryAction::kFailClosed, attemptStatus, 0u, false };
+    }
+    if (elapsedMs >= timeoutMs) {
+        return { RetryAction::kTimeout, LateBindStatus::kTimedOut, 0u, false };
+    }
+    const uint32_t rem = timeoutMs - elapsedMs;
+    const uint32_t sleepMs = (rem < pollMs) ? rem : pollMs;
+    const bool cadenceDue = (elapsedMs >= lastDemandLoadMs) && ((elapsedMs - lastDemandLoadMs) >= demandIntervalMs);
+    return { RetryAction::kRetry, LateBindStatus::kWaitingSysKC, sleepMs, gfxJustArrived || cadenceDue };
 }
 
 // Opt-in activation gate:

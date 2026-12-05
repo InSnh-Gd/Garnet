@@ -388,6 +388,42 @@ int main() {
         }
     }
 
+    // 7. Deferred BootKC retry policy for GarnetAccel.kext
+    {
+        check("only kSymbolResolutionFailed and kSysKcIoFailed are retryable",
+              is_retryable_verdict(AccelLateBindVerdict::kSymbolResolutionFailed)
+              && is_retryable_verdict(AccelLateBindVerdict::kSysKcIoFailed)
+              && !is_retryable_verdict(AccelLateBindVerdict::kSlideMismatch)
+              && !is_retryable_verdict(AccelLateBindVerdict::kUuidMismatch)
+              && !is_retryable_verdict(AccelLateBindVerdict::kGateCompareFailed)
+              && !is_retryable_verdict(AccelLateBindVerdict::kLayoutUnverified));
+
+        const AccelRetryDecision r0 = evaluate_retry_step(AccelLateBindVerdict::kSymbolResolutionFailed, 500u, 0u, false);
+        check("early missing parent class defers with waiting-syskc",
+              r0.action == AccelRetryAction::kRetry
+              && r0.terminalVerdict == AccelLateBindVerdict::kWaitingSysKC
+              && r0.sleepMs == kRetryPollMs && !r0.requestDemandLoad);
+
+        const AccelRetryDecision rGfx = evaluate_retry_step(AccelLateBindVerdict::kSymbolResolutionFailed, 17000u, 16500u, true);
+        check("IOGraphicsFamily arrival triggers immediate demand-load",
+              rGfx.action == AccelRetryAction::kRetry && rGfx.requestDemandLoad);
+
+        const AccelRetryDecision rOk = evaluate_retry_step(AccelLateBindVerdict::kOk, 17500u, 17000u, false);
+        check("retry succeeds cleanly once families are resident",
+              rOk.action == AccelRetryAction::kDone && rOk.terminalVerdict == AccelLateBindVerdict::kOk);
+
+        const AccelRetryDecision rGate = evaluate_retry_step(AccelLateBindVerdict::kGateCompareFailed, 1000u, 0u, false);
+        check("gate_compare failure fails closed immediately without retry",
+              rGate.action == AccelRetryAction::kFailClosed
+              && rGate.terminalVerdict == AccelLateBindVerdict::kGateCompareFailed);
+
+        const AccelRetryDecision rTo = evaluate_retry_step(AccelLateBindVerdict::kSymbolResolutionFailed, kDeferredTimeoutMs, 44000u, false);
+        check("bounded 45 s timeout fails closed with kTimedOut",
+              rTo.action == AccelRetryAction::kTimeout
+              && rTo.terminalVerdict == AccelLateBindVerdict::kTimedOut
+              && strcmp(verdict_name(rTo.terminalVerdict), "timeout") == 0);
+    }
+
     printf("accel_latebind_test: %d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;
 }
