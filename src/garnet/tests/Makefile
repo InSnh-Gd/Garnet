@@ -300,7 +300,7 @@ $(DCN_TXN_INC): $(SRC)/dcn/dcn_scanout_mt.cpp Makefile | $(BUILD)
 	a=mt.index("static void scan_shutdown_under_txn()"); b=mt.index("\n}  // namespace rdna4dcn", a); p2=mt[a:b]; \
 	Path(sys.argv[2]).write_text("\n\n".join((p1,p1a,p2)))' "$(SRC)/dcn/dcn_scanout_mt.cpp" "$@"
 
-$(BUILD)/dcn_txn_boundary_test: dcn_txn_boundary_test.cpp $(DCN_TXN_INC) | $(BUILD)
+$(BUILD)/dcn_txn_boundary_test: dcn_txn_boundary_test.cpp $(DCN_TXN_INC) $(SRC)/dcn/garnet_display_lease.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(BUILD) dcn_txn_boundary_test.cpp -o $@
 
 $(TLB83_TEST): gfx_tlb83_test.cpp $(TLB83_PINNED_SOURCES) | $(BUILD)

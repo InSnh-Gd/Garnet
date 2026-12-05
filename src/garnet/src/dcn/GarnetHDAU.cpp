@@ -41,15 +41,21 @@ constexpr uint32_t kTelemetryEveryTicks = 125u;
 constexpr uint64_t kDmaMask32 = 0x00000000FFFFF000ull;
 constexpr uint32_t kSdStsErrorMask = 0x18u; // FIFO error | descriptor error
 constexpr uid_t kCoreAudioDaemonUid = 202u;
+constexpr uint16_t kPciStatusReg = 0x06u;
+constexpr uint16_t kPciCapabilitiesPtrReg = 0x34u;
+constexpr uint16_t kPciStatusCapList = 0x0010u;
+constexpr uint8_t kPciCapIdPcie = 0x10u;
+constexpr uint16_t kPcieDeviceControlOffset = 0x08u;
+constexpr uint16_t kPcieDevCtlNoSnoopEnable = 0x0800u;
 
 #define HDA_LOG(fmt, ...) IOLog("GarnetHDAU: " fmt, ##__VA_ARGS__)
 
 bool allocDmaBuffer(IOBufferMemoryDescriptor **outMd, void **outCpu,
-                    uint32_t bytes) {
+                    uint32_t bytes, IOOptionBits cacheMode) {
 	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
 	    kernel_task,
 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous |
-	        kIOMemoryKernelUserShared | kIOMemoryMapperNone,
+	        kIOMemoryKernelUserShared | kIOMemoryMapperNone | cacheMode,
 	    static_cast<mach_vm_size_t>(bytes), kDmaMask32);
 	if (!md) return false;
 	if (md->prepare(kIODirectionInOut) != kIOReturnSuccess) {
@@ -122,6 +128,28 @@ void releaseBuffer(IOBufferMemoryDescriptor *&md) {
 	md = nullptr;
 }
 
+void clearPcieNoSnoop(IOPCIDevice *pci) {
+	if (!pci) return;
+	if ((pci->configRead16(kPciStatusReg) & kPciStatusCapList) == 0u) return;
+	uint32_t cap = pci->configRead16(kPciCapabilitiesPtrReg) & 0xffu;
+	for (uint32_t seen = 0u; seen < 48u && cap >= 0x40u && cap <= 0xF6u &&
+	                       (cap & 3u) == 0u; ++seen) {
+		const uint16_t header = pci->configRead16(static_cast<uint8_t>(cap));
+		if ((header & 0xffu) == kPciCapIdPcie) {
+			const uint16_t devCtl =
+			    pci->configRead16(static_cast<uint8_t>(cap + kPcieDeviceControlOffset));
+			if ((devCtl & kPcieDevCtlNoSnoopEnable) != 0u) {
+				pci->configWrite16(
+				    static_cast<uint8_t>(cap + kPcieDeviceControlOffset),
+				    static_cast<uint16_t>(devCtl & ~kPcieDevCtlNoSnoopEnable));
+				HDA_LOG("cleared PCIe NoSnoopEn\n");
+			}
+			return;
+		}
+		cap = (header >> 8) & 0xffu;
+	}
+}
+
 } // namespace
 
 OSDefineMetaClassAndStructors(GarnetHDAU, IOService)
@@ -170,10 +198,10 @@ bool GarnetHDAU::initBuffers() {
 	void *pcmCpu = nullptr;
 	void *bdlCpu = nullptr;
 	void *ctrlCpu = nullptr;
-	if (!allocDmaBuffer(&fCmdBuf, &cmdCpu, kCmdBytes) ||
-	    !allocDmaBuffer(&fPcmBuf, &pcmCpu, kPcmBytes) ||
-	    !allocDmaBuffer(&fBdlBuf, &bdlCpu, kCtrlBytes) ||
-	    !allocDmaBuffer(&fCtrlBuf, &ctrlCpu, kCtrlBytes)) {
+	if (!allocDmaBuffer(&fCmdBuf, &cmdCpu, kCmdBytes, kIOMapInhibitCache) ||
+	    !allocDmaBuffer(&fPcmBuf, &pcmCpu, kPcmBytes, kIOMapWriteCombineCache) ||
+	    !allocDmaBuffer(&fBdlBuf, &bdlCpu, kCtrlBytes, kIOMapInhibitCache) ||
+	    !allocDmaBuffer(&fCtrlBuf, &ctrlCpu, kCtrlBytes, 0u)) {
 		HDA_LOG("DMA buffer allocation failed\n");
 		return false;
 	}
@@ -802,6 +830,7 @@ bool GarnetHDAU::start(IOService *provider) {
 		teardown();
 		return false;
 	}
+	clearPcieNoSnoop(fPci);
 	const uint16_t command = fPci->configRead16(kIOPCIConfigCommand);
 	fPci->configWrite16(kIOPCIConfigCommand,
 	                    static_cast<uint16_t>(command | kIOPCICommandMemorySpace |
@@ -882,6 +911,7 @@ IOReturn GarnetHDAU::setPowerState(unsigned long powerStateOrdinal,
 				fPci->configWrite16(kIOPCIConfigCommand,
 				                    static_cast<uint16_t>(cmd | kIOPCICommandMemorySpace |
 				                                          kIOPCICommandBusMaster));
+				clearPcieNoSnoop(fPci);
 			}
 			uint16_t codecMask = 0u;
 			(void)fCtl.resetLink(&codecMask);

@@ -4,7 +4,12 @@
 #include <cstdint>
 #include <cstdio>
 
+#include "dcn/garnet_display_lease.h"
+
 #define RDNA4LOG(...) ((void)0)
+
+static_assert(kDisplayLeaseWaitIters == 80u, "exclusive lease budget is 80 x 2 ms");
+static_assert(kDisplayLeaseWaitMs == 160u, "exclusive lease waits 160 ms");
 
 static int gRun;
 static int gFail;

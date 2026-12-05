@@ -507,19 +507,26 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                 rdna4dcn::bind(drv) == 0u) {
                 // DP short HPD pulse (IRQ_HPD): bracket AUX read so DDC/CI yields cleanly.
                 bool linkHealthy = true;
-                rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), true);
+                bool auxHeld = false;
                 {
-                    rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
-                    if (txn.ok) {
+                    rdna4dcn::ScopedAuxExclusive auxTxn(static_cast<uint8_t>(fAuxInst));
+                    auxHeld = auxTxn.held();
+                    if (auxHeld) {
+                        rdna4dcn::ddc_aux_set_modeset_active(
+                            static_cast<uint8_t>(fAuxInst), true);
                         PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-hpd-short",
                                                  fMaxDispClkKhz, fMaxDppClkKhz };
                         const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
                         uint8_t st[3] {};
-                        if (rdna4aux::dpcdRead(hw.auxIo, fActiveOutput.aux, fActiveOutput.hpd, 0x0202u, st, 3u)) {
-                            const uint8_t lanes = (fTrainedLanes >= 1u && fTrainedLanes <= 4u) ? fTrainedLanes : 4u;
+                        if (rdna4aux::dpcdRead(hw.auxIo, fActiveOutput.aux,
+                                               fActiveOutput.hpd, 0x0202u, st, 3u)) {
+                            const uint8_t lanes = (fTrainedLanes >= 1u && fTrainedLanes <= 4u)
+                                                      ? fTrainedLanes
+                                                      : 4u;
                             linkHealthy = (st[2] & 0x01u) != 0u;
                             for (uint8_t l = 0u; l < lanes; ++l) {
-                                const uint8_t nib = (st[l / 2u] >> ((l & 1u) * 4u)) & 0x0fu;
+                                const uint8_t nib =
+                                    (st[l / 2u] >> ((l & 1u) * 4u)) & 0x0fu;
                                 if ((nib & 0x07u) != 0x07u) linkHealthy = false;
                             }
                         } else {
@@ -527,9 +534,7 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                         }
                     }
                 }
-                rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), false);
-
-                if (!linkHealthy && !fDpmsBlanked) {
+                if (auxHeld && !linkHealthy && !fDpmsBlanked) {
                     RDNA4LOG("primary-fb: DP short-HPD detected link drop on otg=%u — retraining", activeOtg());
                     attemptedRecovery = true;
                     syncHardwareVbl(false, drv);
@@ -543,11 +548,23 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                         didRecover = true;
                     }
                 }
+                if (auxHeld) {
+                    rdna4dcn::ddc_aux_set_modeset_active(
+                        static_cast<uint8_t>(fAuxInst), false);
+                }
             } else {
                 // Long HPD reconnect: bracket live EDID AUX read so DDC/CI yields cleanly.
-                rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), true);
-                const bool refreshed = refreshLiveEdidLocked(drv);
-                rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), false);
+                bool auxHeld = false;
+                bool refreshed = false;
+                {
+                    rdna4dcn::ScopedAuxExclusive auxTxn(static_cast<uint8_t>(fAuxInst));
+                    auxHeld = auxTxn.held();
+                    if (auxHeld) {
+                        rdna4dcn::ddc_aux_set_modeset_active(
+                            static_cast<uint8_t>(fAuxInst), true);
+                        refreshed = refreshLiveEdidLocked(drv);
+                    }
+                }
                 if (refreshed) {
                     if (fMaxDispClkKhz == 0u || fMaxDppClkKhz == 0u) {
                         queryClockCapsLocked(drv);
@@ -574,6 +591,10 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                         optimizeDet0AndUclkLocked(drv);
                         didRecover = true;
                     }
+                }
+                if (auxHeld) {
+                    rdna4dcn::ddc_aux_set_modeset_active(
+                        static_cast<uint8_t>(fAuxInst), false);
                 }
             }
         }

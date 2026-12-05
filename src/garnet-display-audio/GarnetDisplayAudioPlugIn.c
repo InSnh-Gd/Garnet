@@ -2478,6 +2478,7 @@ static OSStatus GarnetAudio_DoIOOperation(AudioServerPlugInDriverRef inDriver,
 	}
 	atomic_fetch_sub_explicit(&g_hda.in_flight, 1u, memory_order_release);
 	atomic_fetch_sub_explicit(&rt->rt_in_flight, 1u, memory_order_release);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	return kAudioHardwareNoError;
 }
 

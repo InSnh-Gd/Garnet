@@ -2,8 +2,12 @@
 
 #include <stdint.h>
 
-// Bounded exclusive display-lease acquisition (25 x IOSleep(2)) that advertises
-// writer preference via xWaiters so shared fast-path holders drain promptly.
+constexpr uint32_t kDisplayLeasePollMs = 2u;
+constexpr uint32_t kDisplayLeaseWaitMs = 160u;
+constexpr uint32_t kDisplayLeaseWaitIters = kDisplayLeaseWaitMs / kDisplayLeasePollMs;
+
+// Bounded exclusive display-lease acquisition that advertises writer preference
+// via xWaiters so shared fast-path holders drain within the 120 ms TX deadline.
 struct GarnetExclusiveDisplayTxn {
 	uint64_t token { 0u };
 	bool     ok { false };

@@ -84,6 +84,10 @@ constexpr int kAuxReplyDefer = 2;
 constexpr int kAuxReplyI2cNack = 4;
 constexpr int kAuxReplyI2cDefer = 8;
 
+constexpr bool aux_bus_gated(bool modesetActive, bool dpmsBlanked) {
+    return modesetActive || dpmsBlanked;
+}
+
 // DCN 4.1 DP_AUX0..3 and HPD0..3 DMU seg2 dword offsets (inside dcn41_allow_ranges.h).
 constexpr uint32_t kSeg2AuxBase0 = 0x16b2u;
 constexpr uint32_t kSeg2AuxStride = 0x1cu;
@@ -278,6 +282,34 @@ inline bool decode_set_vcp_snoop(const uint8_t *buf, size_t len, uint8_t *outVcp
     *outValue = static_cast<uint16_t>((static_cast<uint16_t>(buf[4]) << 8) | buf[5]);
     return true;
 }
+
+inline bool decode_ddc_ci_command(const uint8_t *buf, size_t len, uint8_t *outCommand) {
+    if (!buf || !outCommand || len < 3u || buf[0] != kHostAddrWrite ||
+        (buf[1] & 0x80u) == 0u) {
+        return false;
+    }
+    *outCommand = buf[2];
+    return true;
+}
+
+// Shared per-head pacing for DDC/CI writes with asynchronous sink-side effects.
+struct DdcCiPacing {
+    uint64_t nextDdcAllowedMs = 0u;
+
+    void after_set_vcp(uint64_t nowMs) {
+        nextDdcAllowedMs = nowMs + kSetVcpSettleMs;
+    }
+
+    void after_save(uint64_t nowMs) {
+        nextDdcAllowedMs = nowMs + kSaveSettleMs;
+    }
+
+    uint32_t wait_ms(uint64_t nowMs) const {
+        return (nowMs < nextDdcAllowedMs)
+                   ? static_cast<uint32_t>(nextDdcAllowedMs - nowMs)
+                   : 0u;
+    }
+};
 
 // ---- Boot-Arg Policy ---------------------------------------------------------------------------
 
@@ -672,6 +704,7 @@ struct DisplayDdcState {
         else return false;
 
         if (!ch[p].supported) return false;
+        const uint16_t previous = ch[p].cachedValue;
         uint16_t clamped = value;
         if (p == kParamAudioMute) {
             const uint8_t low = static_cast<uint8_t>(value & 0xFFu);
@@ -688,7 +721,7 @@ struct DisplayDdcState {
         ch[p].targetValue = clamped;
         ch[p].lastWriteMs = nowMs;
         if (outUpdated) *outUpdated = p;
-        return true;
+        return clamped != previous;
     }
 };
 

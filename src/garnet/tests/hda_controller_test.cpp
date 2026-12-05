@@ -348,14 +348,30 @@ void testTopologyAndRoute() {
 	assert(route.pinNid == 5u);
 	assert(route.cvtNid == 4u);
 	bool sawFormat = false, sawStream = false, sawPinCtl = false, sawAmp = false, sawPower = false;
+	bool sawDigiOn = false, sawDigiOff = false;
 	for (const Verb &v : io.verbs) {
 		if (v.nid == 4u && v.verb == rdna4hda::kVerbSetFormat && v.payload == 0x0011u) sawFormat = true;
 		if (v.nid == 4u && v.verb == rdna4hda::kVerbSetStreamId && v.payload == 0x0010u) sawStream = true;
 		if (v.nid == 5u && v.verb == rdna4hda::kVerbSetPinCtl && v.payload == 0x40u) sawPinCtl = true;
 		if (v.verb == rdna4hda::kVerbSetAmp && v.payload == 0xB000u) sawAmp = true;
 		if (v.verb == rdna4hda::kVerbSetPower && v.payload == 0u) sawPower = true;
+		if (v.nid == 4u && v.verb == rdna4hda::kVerbSetDigiConvert1 &&
+		    v.payload == rdna4hda::kDig1Enable) sawDigiOn = true;
+		if (v.nid != 4u && v.verb == rdna4hda::kVerbSetDigiConvert1 && v.payload == 0u) {
+			sawDigiOff = true;
+		}
 	}
-	assert(sawFormat && sawStream && sawPinCtl && sawAmp && sawPower);
+	assert(sawFormat && sawStream && sawPinCtl && sawAmp && sawPower && sawDigiOn && sawDigiOff);
+
+	io.verbs.clear();
+	assert(ctl.stopStream(0u).ok());
+	bool sawStopDigiOff = false;
+	for (const Verb &v : io.verbs) {
+		if (v.nid == 4u && v.verb == rdna4hda::kVerbSetDigiConvert1 && v.payload == 0u) {
+			sawStopDigiOff = true;
+		}
+	}
+	assert(sawStopDigiOff);
 }
 
 void testPinSelectionFallbacks() {

@@ -145,6 +145,19 @@ bool hw_wr_azalia(void *, uint32_t seg2Off, uint32_t val) {
     return rdna4dcn::writeAzaliaSeg2(seg2Off, val);
 }
 
+uint32_t read_dp_dto_source_clock_khz(const PrimaryHwCookie *cookie) {
+    if (!cookie || !cookie->drv) return 0u;
+    const uint32_t pll = cookie->drv->mmioRead32(rdna4dal::kRegPllReq);
+    const uint32_t dfs = cookie->drv->mmioRead32(rdna4dal::kRegDpRefDfs);
+    if (pll == 0xffffffffu || dfs == 0xffffffffu) return 0u;
+    const uint32_t vco = rdna4dal::vco_khz(pll);
+    if (vco != 0u && rdna4dal::dfs_did_ok(dfs)) {
+        return rdna4dal::did_khz(vco, dfs);
+    }
+    // Firmware leaves CLK0 clear on some boots; DCN 4.x DPREFCLK is 600 MHz.
+    return pll == 0u ? 600000u : 0u;
+}
+
 } // namespace
 
 rdna4modeset::Hw make_modeset_hw(PrimaryHwCookie *cookie) {
@@ -173,9 +186,12 @@ rdna4ddcpad::DdcPadHw make_ddc_pad_hw(PrimaryHwCookie *cookie) {
 rdna4audio::AudioHw make_audio_hw(PrimaryHwCookie *cookie) {
     rdna4audio::AudioHw hw {};
     hw.cookie       = cookie;
+    hw.rdSeg1       = hw_rd_seg1;
+    hw.wrSeg1       = hw_wr_seg1;
     hw.rdSeg2       = hw_rd_seg2;
     hw.wrSeg2       = hw_wr_seg2;
     hw.wrAzaliaSeg2 = hw_wr_azalia;
+    hw.dpDtoSourceClockKhz = read_dp_dto_source_clock_khz(cookie);
     return hw;
 }
 
@@ -397,6 +413,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     if (!fActiveOutput.found) {
         drv->release();
         return kIOReturnNotReady;
+    }
+    rdna4dcn::ScopedAuxExclusive auxTxn(static_cast<uint8_t>(fAuxInst));
+    if (!auxTxn.held()) {
+        drv->release();
+        return kIOReturnBusy;
     }
 
     rdna4fbprimary::PixelSpec targetPx {};

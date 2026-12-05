@@ -154,6 +154,7 @@ IOReturn GarnetHDAUUserClient::clientMemoryForType(UInt32 type,
 	IOMemoryDescriptor *md = nullptr;
 	if (type == kGarnetHDAUMemoryPcm) {
 		md = fHDAU->copyPcmMemory();
+		*options = (*options & ~kIOMapCacheMask) | kIOMapWriteCombineCache;
 	} else if (type == kGarnetHDAUMemoryControl) {
 		md = fHDAU->copyControlMemory();
 		*options |= kIOMapReadOnly;

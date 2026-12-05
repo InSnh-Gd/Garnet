@@ -551,6 +551,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
                                      : 0u;
 
         if (blank) {
+            if (fActiveOutput.isDp) {
+                rdna4dcn::ddc_aux_set_dpms_blanked(static_cast<uint8_t>(fAuxInst), true);
+            }
+            garnet_ddc_on_dpms(0u, true);
             // Pause HW VBL + drain callbacks, suspend cursor, disarm FAMS2, then blank stream & PHY.
             syncHardwareVbl(false, drv);
             vblDispatchDrain();
@@ -584,14 +588,19 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
                             activeOtg(), false);
                     }
                     if (kind == rdna4dpms::OutputKind::Dp) {
-                        rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), true);
-                        const rdna4dpms::OffResult off =
-                            rdna4dpms::dpStreamOff(hw, fActiveOutput, &fDpmsSavedDp);
-                        rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), false);
-                        blankOk = off.streamBlanked || off.phyDisabled;
-                        RDNA4LOG("primary-fb: DP DPMS OFF otg=%u blanked=%u d3=%u phyOff=%u",
-                                 fActiveOutput.otg, off.streamBlanked ? 1u : 0u,
-                                 off.sinkD3Written ? 1u : 0u, off.phyDisabled ? 1u : 0u);
+                        rdna4dcn::ScopedAuxExclusive auxTxn(static_cast<uint8_t>(fAuxInst));
+                        if (auxTxn.held()) {
+                            rdna4dcn::ddc_aux_set_modeset_active(
+                                static_cast<uint8_t>(fAuxInst), true);
+                            const rdna4dpms::OffResult off =
+                                rdna4dpms::dpStreamOff(hw, fActiveOutput, &fDpmsSavedDp);
+                            rdna4dcn::ddc_aux_set_modeset_active(
+                                static_cast<uint8_t>(fAuxInst), false);
+                            blankOk = off.streamBlanked || off.phyDisabled;
+                            RDNA4LOG("primary-fb: DP DPMS OFF otg=%u blanked=%u d3=%u phyOff=%u",
+                                     fActiveOutput.otg, off.streamBlanked ? 1u : 0u,
+                                     off.sinkD3Written ? 1u : 0u, off.phyDisabled ? 1u : 0u);
+                        }
                     } else if (kind == rdna4dpms::OutputKind::HdmiTmds) {
                         const rdna4dpms::OffResult off =
                             rdna4dpms::hdmiTmdsOff(hw, fActiveOutput, pclkKhz, &fDpmsSavedHdmi);
@@ -604,6 +613,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
                 }
             }
             if (!blankOk) {
+                if (fActiveOutput.isDp) {
+                    rdna4dcn::ddc_aux_set_dpms_blanked(
+                        static_cast<uint8_t>(fAuxInst), false);
+                }
+                garnet_ddc_on_dpms(0u, false);
                 restoreCursorAfterDpms(drv);
                 syncHardwareVbl(true, drv);
                 drv->release();
@@ -628,15 +642,22 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
                         rdna4dpms::classify_output(fActiveOutput, otgCtrl, pclkKhz);
 
                     if (kind == rdna4dpms::OutputKind::Dp) {
-                        rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), true);
-                        const rdna4dpms::DpWakeResult wr =
-                            rdna4dpms::dpStreamWake(hw, fActiveOutput, &padHw, fDpmsSavedDp);
-                        rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), false);
-                        RDNA4LOG("primary-fb: DP DPMS WAKE otg=%u ok=%u d0=%u train=%u unblank=%u uflowFree=%u",
-                                 fActiveOutput.otg, wr.ok ? 1u : 0u, wr.sinkD0Written ? 1u : 0u,
-                                 wr.linkTrained ? 1u : 0u, wr.streamUnblanked ? 1u : 0u,
-                                 wr.underflowFree ? 1u : 0u);
-                        if (!wr.ok) needFullRetrain = true;
+                        rdna4dcn::ScopedAuxExclusive auxTxn(static_cast<uint8_t>(fAuxInst));
+                        if (auxTxn.held()) {
+                            rdna4dcn::ddc_aux_set_modeset_active(
+                                static_cast<uint8_t>(fAuxInst), true);
+                            const rdna4dpms::DpWakeResult wr =
+                                rdna4dpms::dpStreamWake(hw, fActiveOutput, &padHw, fDpmsSavedDp);
+                            rdna4dcn::ddc_aux_set_modeset_active(
+                                static_cast<uint8_t>(fAuxInst), false);
+                            RDNA4LOG("primary-fb: DP DPMS WAKE otg=%u ok=%u d0=%u train=%u unblank=%u uflowFree=%u",
+                                     fActiveOutput.otg, wr.ok ? 1u : 0u, wr.sinkD0Written ? 1u : 0u,
+                                     wr.linkTrained ? 1u : 0u, wr.streamUnblanked ? 1u : 0u,
+                                     wr.underflowFree ? 1u : 0u);
+                            if (!wr.ok) needFullRetrain = true;
+                        } else {
+                            needFullRetrain = true;
+                        }
                     } else if (kind == rdna4dpms::OutputKind::HdmiTmds) {
                         const rdna4dpms::HdmiWakeResult wr =
                             rdna4dpms::hdmiTmdsWake(hw, fActiveOutput, fDpmsSavedHdmi);
@@ -656,6 +677,13 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
             bool hdrChg = false, hdrAct = false;
             syncHdr10SignalingLocked(&hdrChg, &hdrAct);
         }
+    }
+
+    if (!blank) {
+        if (fActiveOutput.isDp) {
+            rdna4dcn::ddc_aux_set_dpms_blanked(static_cast<uint8_t>(fAuxInst), false);
+        }
+        garnet_ddc_on_dpms(0u, false);
     }
 
     fDpmsBlanked = blank;

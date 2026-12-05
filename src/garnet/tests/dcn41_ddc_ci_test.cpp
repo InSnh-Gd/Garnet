@@ -71,6 +71,8 @@ int test_packets_and_checksums() {
     uint16_t snoopVal = 0u;
     CHECK(decode_set_vcp_snoop(setTx, sizeof(setTx), &snoopVcp, &snoopVal));
     CHECK(snoopVcp == kVcpBrightness && snoopVal == 75u);
+    uint8_t command = 0u;
+    CHECK(decode_ddc_ci_command(setTx, sizeof(setTx), &command) && command == kCmdSetVcp);
     setTx[6] ^= 0x01u;
     CHECK(!decode_set_vcp_snoop(setTx, sizeof(setTx), &snoopVcp, &snoopVal));
 
@@ -79,6 +81,8 @@ int test_packets_and_checksums() {
     encode_save_settings(saveTx);
     CHECK(saveTx[0] == 0x51u && saveTx[1] == 0x81u && saveTx[2] == 0x0Cu);
     CHECK(saveTx[3] == xor_checksum(0x6Eu, saveTx, 3u));
+    CHECK(decode_ddc_ci_command(saveTx, sizeof(saveTx), &command) &&
+          command == kCmdSaveSettings);
 
     uint8_t capsTx[kCapsReqTxLen] {};
     encode_caps_req(0x0020u, capsTx);
@@ -253,6 +257,16 @@ int test_coalescing_throttle_and_breaker() {
     ParamId updated = kParamCount;
     CHECK(st.apply_external_set_vcp(kVcpBrightness, 33u, 5000u, &updated));
     CHECK(updated == kParamBrightness && st.ch[kParamBrightness].cachedValue == 33u);
+    CHECK(!st.apply_external_set_vcp(kVcpBrightness, 33u, 5010u, &updated));
+
+    DdcCiPacing pacing {};
+    CHECK(pacing.wait_ms(1000u) == 0u);
+    pacing.after_set_vcp(1000u);
+    CHECK(pacing.wait_ms(1049u) == 1u);
+    CHECK(pacing.wait_ms(1050u) == 0u);
+    pacing.after_save(2000u);
+    CHECK(pacing.wait_ms(2199u) == 1u);
+    CHECK(pacing.wait_ms(2200u) == 0u);
 
     // 3-failure NAK circuit breaker with exponential backoff: 5s -> 30s -> 120s.
     CHECK(st.breaker.allows_io(10000u));
@@ -694,6 +708,11 @@ struct FakeDpAux {
 };
 
 int test_dp_aux_chunking_defer_and_preemption() {
+    CHECK(!aux_bus_gated(false, false));
+    CHECK(aux_bus_gated(true, false));
+    CHECK(aux_bus_gated(false, true));
+    CHECK(aux_bus_gated(true, true));
+
     // 1. Multi-chunk (>16 B) write with partial ACK + 40 ms lock-released delay + 38 B DDC/CI reply.
     FakeDpAux fake {};
     fake.init(/*auxIdx=*/2u, /*hpdIdx=*/2u);

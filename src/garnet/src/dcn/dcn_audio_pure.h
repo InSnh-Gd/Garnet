@@ -38,6 +38,13 @@ constexpr uint32_t kAzIxHotPlugCtrl         = 0x0054u; // AZALIA_F0_CODEC_PIN_CO
 constexpr uint32_t kAzHotPlugClockGatingDis = (1u << 0);  // CLOCK_GATING_DISABLE
 constexpr uint32_t kAzHotPlugClockOnState   = (1u << 4);  // CLOCK_ON_STATE (RO)
 constexpr uint32_t kAzHotPlugAudioEnabled   = (1u << 31); // AUDIO_ENABLED
+constexpr uint32_t kAzSpeakerAllocMask      = 0x0000007fu;
+constexpr uint32_t kAzSpeakerHdmiConnection = (1u << 16);
+constexpr uint32_t kAzSpeakerDpConnection   = (1u << 17);
+constexpr uint32_t kAzDescMaxChannelsMask   = 0x00000007u;
+constexpr uint32_t kAzDescSupportedFreqShift = 8u;
+constexpr uint32_t kAzDescByte2Shift        = 16u;
+constexpr uint32_t kAzDescSupportedFreqStereoShift = 24u;
 
 // AFMT / DIG / HDMI / DP audio registers (DMU segment 2, DIG stride 0x124, inside dcn41_allow_ranges).
 constexpr uint32_t kSeg2DigStride           = rdna4modeset::kSeg2DigStride; // 0x0124u
@@ -47,6 +54,7 @@ constexpr uint32_t kSeg2Afmt0Iec60958_1     = 0x2079u; // AFMT0_AFMT_60958_1
 constexpr uint32_t kSeg2Afmt0PktCtrl        = 0x2082u; // AFMT0_AFMT_AUDIO_PACKET_CONTROL
 constexpr uint32_t kSeg2Afmt0InfoCtrl0      = 0x2083u; // AFMT0_AFMT_INFOFRAME_CONTROL0
 constexpr uint32_t kSeg2Afmt0SrcCtrl        = 0x2085u; // AFMT0_AFMT_AUDIO_SRC_CONTROL
+constexpr uint32_t kSeg2Afmt0MemPwr         = 0x2087u; // AFMT0_AFMT_MEM_PWR
 constexpr uint32_t kSeg2Dig0HdmiAudPktCtrl  = 0x20a0u; // DIG0_HDMI_AUDIO_PACKET_CONTROL
 constexpr uint32_t kSeg2Dig0HdmiAcrPktCtrl  = 0x20a1u; // DIG0_HDMI_ACR_PACKET_CONTROL
 constexpr uint32_t kSeg2Dig0HdmiVbiPktCtrl  = 0x20a2u; // DIG0_HDMI_VBI_PACKET_CONTROL
@@ -72,6 +80,23 @@ constexpr uint32_t kAfmtAudioInfoSource     = (1u << 6);  // AFMT_AUDIO_INFO_SOU
 constexpr uint32_t kAfmtAudioInfoUpdate     = (1u << 7);  // AFMT_AUDIO_INFO_UPDATE
 constexpr uint32_t kAfmtAudioSrcSelectMask  = 0x00000007u;
 constexpr uint32_t kAfmtPktCtrl2ChannelMask = 0x0000ff00u;
+constexpr uint32_t kAfmtPktCtrl2LayoutOvr   = (1u << 0);
+constexpr uint32_t kAfmtPktCtrl2_60958OsfOvr = (1u << 28);
+constexpr uint32_t kAfmtMemPwrDis           = (1u << 0);
+constexpr uint32_t kAfmtMemPwrForceMask     = (1u << 4) | (1u << 5);
+constexpr uint32_t kAfmt60958ChannelNumberMask = 0x0000000fu << 20;
+constexpr uint32_t kAfmt60958ChannelL       = 1u << 20;
+constexpr uint32_t kAfmt60958ChannelR       = 2u << 20;
+
+constexpr uint32_t kSeg1AudioDtoSource      = 0x00abu; // DCCG_AUDIO_DTO_SOURCE
+constexpr uint32_t kSeg1AudioDto0Phase      = 0x00acu;
+constexpr uint32_t kSeg1AudioDto0Module     = 0x00adu;
+constexpr uint32_t kSeg1AudioDto1Phase      = 0x00aeu;
+constexpr uint32_t kSeg1AudioDto1Module     = 0x00afu;
+constexpr uint32_t kAudioDto0SourceMask     = 0x00000007u;
+constexpr uint32_t kAudioDtoSelMask         = 0x00000030u;
+constexpr uint32_t kAudioDtoSelDp1          = 1u << 4;
+constexpr uint32_t kAudioDtoPhase100Hz      = 240000u;
 
 constexpr uint32_t kDpSecStreamEnable       = rdna4modeset::kDpSecStreamEnable; // bit 0
 constexpr uint32_t kDpSecAspEnable          = (1u << 4);  // Audio Stream Packet
@@ -531,8 +556,8 @@ inline void buildIec60958Status(uint32_t sampleRateHz, uint8_t bitsPerSample,
 	else if (bitsPerSample >= 20u) wlCode = 0x0au;
 
 	// Consumer LPCM, copyright asserted (bit 2), category code = general (0x00).
-	if (outCs0) *outCs0 = (1u << 2) | (sfCode << 24);
-	if (outCs1) *outCs1 = wlCode;
+	if (outCs0) *outCs0 = (1u << 2) | kAfmt60958ChannelL | (sfCode << 24);
+	if (outCs1) *outCs1 = wlCode | kAfmt60958ChannelR;
 }
 
 inline uint8_t rateBitForHz(uint32_t sampleRateHz) {
@@ -572,9 +597,12 @@ inline uint32_t selectEndpointForOutput(const rdna4aux::ActiveOutput &out) {
 // Hardware I/O abstraction for display audio programming.
 struct AudioHw {
 	void *cookie;
+	uint32_t (*rdSeg1)(void *cookie, uint32_t seg1Off);
+	bool (*wrSeg1)(void *cookie, uint32_t seg1Off, uint32_t val);          // dcn41_allow_ranges guarded
 	uint32_t (*rdSeg2)(void *cookie, uint32_t seg2Off);
 	bool (*wrSeg2)(void *cookie, uint32_t seg2Off, uint32_t val);          // dcn41_allow_ranges guarded
 	bool (*wrAzaliaSeg2)(void *cookie, uint32_t seg2Off, uint32_t val);    // isAzaliaEndpointSeg2 guarded
+	uint32_t dpDtoSourceClockKhz;
 };
 
 struct ProgramResult {
@@ -600,6 +628,50 @@ inline bool writeAzaliaIndirect(const AudioHw &hw, uint32_t endpoint, uint32_t i
 	return hw.wrAzaliaSeg2(hw.cookie, datReg, data);
 }
 
+inline bool readAzaliaIndirect(const AudioHw &hw, uint32_t endpoint, uint32_t index,
+                              uint32_t *data) {
+	if (!hw.rdSeg2 || !hw.wrAzaliaSeg2 || !data || endpoint >= kMaxAzaliaEndpoints) return false;
+	const uint32_t idxReg = azaliaEpIndexReg(endpoint);
+	const uint32_t datReg = azaliaEpDataReg(endpoint);
+	if (!isAzaliaEndpointSeg2(idxReg) || !isAzaliaEndpointSeg2(datReg)) return false;
+	if (!hw.wrAzaliaSeg2(hw.cookie, idxReg, index & kAzEndpointRegIndexMask)) return false;
+	const uint32_t value = hw.rdSeg2(hw.cookie, datReg);
+	if (value == 0xffffffffu) return false;
+	*data = value;
+	return true;
+}
+
+inline bool programWallDto(const AudioHw &hw, const rdna4aux::ActiveOutput &out,
+                           uint64_t pixelClockHz) {
+	if (!hw.rdSeg1 || !hw.wrSeg1) return false;
+	const uint32_t sourcePrev = hw.rdSeg1(hw.cookie, kSeg1AudioDtoSource);
+	if (sourcePrev == 0xffffffffu) return false;
+
+	if (out.isDp) {
+		if (hw.dpDtoSourceClockKhz == 0u) return false;
+		if (!hw.wrSeg1(hw.cookie, kSeg1AudioDtoSource,
+		               (sourcePrev & ~kAudioDtoSelMask) | kAudioDtoSelDp1)) {
+			return false;
+		}
+		if (!hw.wrSeg1(hw.cookie, kSeg1AudioDto1Module, hw.dpDtoSourceClockKhz * 10u)) {
+			return false;
+		}
+		return hw.wrSeg1(hw.cookie, kSeg1AudioDto1Phase, kAudioDtoPhase100Hz);
+	}
+
+	const uint64_t module = pixelClockHz / 100u;
+	if (module == 0u || module > 0xffffffffull) return false;
+	if (!hw.wrSeg1(hw.cookie, kSeg1AudioDtoSource,
+	               (sourcePrev & ~(kAudioDto0SourceMask | kAudioDtoSelMask)) |
+	                   (out.otg & kAudioDto0SourceMask))) {
+		return false;
+	}
+	if (!hw.wrSeg1(hw.cookie, kSeg1AudioDto0Module, static_cast<uint32_t>(module))) {
+		return false;
+	}
+	return hw.wrSeg1(hw.cookie, kSeg1AudioDto0Phase, kAudioDtoPhase100Hz);
+}
+
 // Program DCN 4.01 Azalia endpoint + AFMT + DP/HDMI audio transport for the active output.
 // Preserves all non-audio bits in DP_SEC_CNTL (DSC PPS, HDR10 GSP0/GSP3, VRR GSP4/GSP5).
 inline ProgramResult configureDisplayAudio(const AudioHw &hw, const rdna4aux::ActiveOutput &out,
@@ -607,7 +679,8 @@ inline ProgramResult configureDisplayAudio(const AudioHw &hw, const rdna4aux::Ac
                                            uint8_t dpLinkRateCode = 0x1eu,
                                            const AudioConfig *overrideCfg = nullptr) {
 	ProgramResult res {};
-	if (!hw.rdSeg2 || !hw.wrSeg2 || !out.found || out.dig >= kMaxDigInstances || !caps.audioSupported) {
+	if (!hw.rdSeg1 || !hw.wrSeg1 || !hw.rdSeg2 || !hw.wrSeg2 ||
+	    !out.found || out.dig >= kMaxDigInstances || !caps.audioSupported) {
 		return res;
 	}
 
@@ -632,25 +705,66 @@ inline ProgramResult configureDisplayAudio(const AudioHw &hw, const rdna4aux::Ac
 	res.dig = out.dig;
 	res.sampleRateHz = cfg.sampleRateHz;
 
-	// 1. Program Azalia F0 codec endpoint SADs, speaker allocation, and audio presence/enable.
+	// 1. Program the DCCG wall-clock DTO before AFMT starts consuming audio.
+	if (!programWallDto(hw, out, pixelClockHz)) return res;
+
+	// 2. Program Azalia F0 codec endpoint SADs, speaker allocation, and audio presence/enable.
 	if (hw.wrAzaliaSeg2) {
-		bool azOk = writeAzaliaIndirect(hw, cfg.endpoint, kAzIxSpeakerAlloc,
-		                                static_cast<uint32_t>(cfg.speakerAlloc));
-		const uint8_t sadLim = (caps.sadCount > 14u) ? 14u : caps.sadCount;
-		for (uint8_t i = 0u; azOk && i < sadLim; ++i) {
-			const uint32_t desc = static_cast<uint32_t>(caps.sads[i].raw[0]) |
-			                      (static_cast<uint32_t>(caps.sads[i].raw[1]) << 8) |
-			                      (static_cast<uint32_t>(caps.sads[i].raw[2]) << 16);
-			azOk = writeAzaliaIndirect(hw, cfg.endpoint, kAzIxAudioDesc0 + i, desc);
+		bool azOk = true;
+		uint32_t hotPlug = 0u;
+		if (!readAzaliaIndirect(hw, cfg.endpoint, kAzIxHotPlugCtrl, &hotPlug)) {
+			azOk = false;
+		} else {
+			azOk = writeAzaliaIndirect(hw, cfg.endpoint, kAzIxHotPlugCtrl,
+			                           hotPlug | kAzHotPlugClockGatingDis);
+		}
+
+		uint32_t speaker = 0u;
+		if (azOk && readAzaliaIndirect(hw, cfg.endpoint, kAzIxSpeakerAlloc, &speaker)) {
+			speaker &= ~(kAzSpeakerAllocMask | kAzSpeakerHdmiConnection |
+			             kAzSpeakerDpConnection);
+			speaker |= static_cast<uint32_t>(cfg.speakerAlloc) & kAzSpeakerAllocMask;
+			speaker |= out.isDp ? kAzSpeakerDpConnection : kAzSpeakerHdmiConnection;
+			azOk = writeAzaliaIndirect(hw, cfg.endpoint, kAzIxSpeakerAlloc, speaker);
+		} else {
+			azOk = false;
+		}
+
+		for (uint32_t format = 1u; azOk && format <= 14u; ++format) {
+			const ShortAudioDesc *sad = nullptr;
+			const uint8_t sadLim = (caps.sadCount > kMaxSads) ? static_cast<uint8_t>(kMaxSads)
+			                                                  : caps.sadCount;
+			for (uint8_t i = 0u; i < sadLim; ++i) {
+				if (caps.sads[i].format == format) {
+					sad = &caps.sads[i];
+					break;
+				}
+			}
+			uint32_t desc = 0u;
+			if (sad) {
+				desc = (static_cast<uint32_t>(sad->maxChannels) - 1u) & kAzDescMaxChannelsMask;
+				desc |= static_cast<uint32_t>(sad->rateMask) << kAzDescSupportedFreqShift;
+				desc |= static_cast<uint32_t>(sad->byte2) << kAzDescByte2Shift;
+				if (sad->format == kFormatLpcm) {
+					desc |= static_cast<uint32_t>(sad->rateMask) <<
+					        kAzDescSupportedFreqStereoShift;
+				}
+			}
+			azOk = writeAzaliaIndirect(hw, cfg.endpoint, kAzIxAudioDesc0 + format - 1u, desc);
 		}
 		if (azOk) {
-			azOk = writeAzaliaIndirect(hw, cfg.endpoint, kAzIxHotPlugCtrl,
-			                           kAzHotPlugAudioEnabled | kAzHotPlugClockGatingDis);
+			uint32_t hotPlugFinal = 0u;
+			azOk = readAzaliaIndirect(hw, cfg.endpoint, kAzIxHotPlugCtrl, &hotPlugFinal);
+			if (azOk) {
+				azOk = writeAzaliaIndirect(
+					hw, cfg.endpoint, kAzIxHotPlugCtrl,
+					(hotPlugFinal | kAzHotPlugAudioEnabled) & ~kAzHotPlugClockGatingDis);
+			}
 		}
 		res.azaliaProgrammed = azOk;
 	}
 
-	// 2. Enable DIG AFMT audio clock, bind AFMT source to endpoint, and configure IEC 60958 + packet ctrl.
+	// 3. Enable DIG AFMT audio clock, bind AFMT source to endpoint, and configure IEC 60958 + packet ctrl.
 	const uint32_t afmtClkPrev = hw.rdSeg2(hw.cookie, kSeg2Dig0AfmtCntl + db);
 	if (afmtClkPrev == 0xffffffffu) return res;
 	if (!hw.wrSeg2(hw.cookie, kSeg2Dig0AfmtCntl + db, afmtClkPrev | kDigAfmtAudioClockEn)) return res;
@@ -667,14 +781,24 @@ inline ProgramResult configureDisplayAudio(const AudioHw &hw, const rdna4aux::Ac
 	if (!hw.wrSeg2(hw.cookie, kSeg2Afmt0Iec60958_0 + db, cs0)) return res;
 	if (!hw.wrSeg2(hw.cookie, kSeg2Afmt0Iec60958_1 + db, cs1)) return res;
 
+	const uint32_t memPwrPrev = hw.rdSeg2(hw.cookie, kSeg2Afmt0MemPwr + db);
+	if (memPwrPrev == 0xffffffffu) return res;
+	if (!hw.wrSeg2(hw.cookie, kSeg2Afmt0MemPwr + db,
+	               (memPwrPrev & ~kAfmtMemPwrForceMask) | kAfmtMemPwrDis)) {
+		return res;
+	}
+
 	// Enable active channel mask in AFMT_AUDIO_PACKET_CONTROL2 (2ch=0x03, 4ch=0x0f, 6ch=0x3f, 8ch=0xff).
 	const uint32_t chPairs = (cfg.channels >= 8u)
 	                             ? 0xffu
 	                             : ((cfg.channels >= 6u) ? 0x3fu : ((cfg.channels >= 4u) ? 0x0fu : 0x03u));
 	const uint32_t pkt2Prev = hw.rdSeg2(hw.cookie, kSeg2Afmt0PktCtrl2 + db);
-	if (pkt2Prev != 0xffffffffu) {
-		(void)hw.wrSeg2(hw.cookie, kSeg2Afmt0PktCtrl2 + db,
-		                (pkt2Prev & ~kAfmtPktCtrl2ChannelMask) | (chPairs << 8));
+	if (pkt2Prev == 0xffffffffu) return res;
+	const uint32_t pkt2Clear = kAfmtPktCtrl2ChannelMask | kAfmtPktCtrl2LayoutOvr |
+	                           kAfmtPktCtrl2_60958OsfOvr;
+	if (!hw.wrSeg2(hw.cookie, kSeg2Afmt0PktCtrl2 + db,
+	               (pkt2Prev & ~pkt2Clear) | (chPairs << 8))) {
+		return res;
 	}
 
 	const uint32_t afmtPktPrev = hw.rdSeg2(hw.cookie, kSeg2Afmt0PktCtrl + db);
@@ -690,7 +814,7 @@ inline ProgramResult configureDisplayAudio(const AudioHw &hw, const rdna4aux::Ac
 	}
 	res.afmtProgrammed = true;
 
-	// 3. Configure DP or HDMI transport audio registers.
+	// 4. Configure DP or HDMI transport audio registers.
 	if (out.isDp) {
 		const uint32_t linkKbps = rdna4aux::linkCodeToRateKbps(dpLinkRateCode);
 		const uint64_t symClkHz = linkKbps ? (static_cast<uint64_t>(linkKbps) * 100ULL) : 810000000ULL;

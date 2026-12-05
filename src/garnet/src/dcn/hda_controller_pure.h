@@ -94,7 +94,9 @@ constexpr uint16_t kVerbSetConnect   = 0x0701u;
 constexpr uint16_t kVerbSetPower     = 0x0705u;
 constexpr uint16_t kVerbSetStreamId  = 0x0706u;
 constexpr uint16_t kVerbSetPinCtl    = 0x0707u;
+constexpr uint16_t kVerbSetDigiConvert1 = 0x070Du;
 constexpr uint16_t kVerbSetCvtCount  = 0x072Du;
+constexpr uint16_t kDig1Enable       = 0x01u;
 
 // AMD/ATI vendor verbs used by the HDMI/DP codec (snd-hda-codec-hdmi).
 constexpr uint32_t kAtiVendorId                = 0x1002AA01u;
@@ -677,6 +679,12 @@ public:
 			              static_cast<uint16_t>(connectSel));
 			if (!r.ok()) return r;
 		}
+		for (uint32_t i = 0u; i < topo.converterCount; ++i) {
+			if (i == cvtIndex) continue;
+			r = writeVerb(topo.codecAddr, topo.converters[i].nid,
+			              kVerbSetDigiConvert1, 0u);
+			if (!r.ok()) return r;
+		}
 		r = writeVerb(topo.codecAddr, cvt, kVerbSetFormat, format);
 		if (!r.ok()) return r;
 		r = writeVerb(topo.codecAddr, cvt, kVerbSetStreamId, channelStreamId(tag, 0u));
@@ -684,8 +692,12 @@ public:
 		r = writeVerb(topo.codecAddr, cvt, kVerbSetCvtCount,
 		              static_cast<uint16_t>(channels > 0u ? channels - 1u : 0u));
 		if (!r.ok()) return r;
+		r = writeVerb(topo.codecAddr, cvt, kVerbSetDigiConvert1, kDig1Enable);
+		if (!r.ok()) return r;
 		r = writeVerb(topo.codecAddr, pin, kVerbSetPinCtl, kPinCtlOutEnable);
 		if (!r.ok()) return r;
+		activeCodec_ = topo.codecAddr;
+		activeCvt_ = cvt;
 		if (out) {
 			out->pinNid = pin;
 			out->cvtNid = cvt;
@@ -786,7 +798,12 @@ public:
 		uint8_t ctl = io_.read8(base + kSdCtl);
 		io_.write8(base + kSdCtl, static_cast<uint8_t>(ctl & ~kSdCtlRun));
 		io_.write8(base + kSdSts, static_cast<uint8_t>(kSdStsMask));
-		return resetStream(streamIndex);
+		OpResult digiClear = OpResult::success();
+		if (activeCvt_ != 0u) {
+			digiClear = writeVerb(activeCodec_, activeCvt_, kVerbSetDigiConvert1, 0u);
+		}
+		const OpResult reset = resetStream(streamIndex);
+		return digiClear.ok() ? reset : digiClear;
 	}
 
 	uint32_t readLpib(uint32_t streamIndex) {
@@ -860,6 +877,8 @@ private:
 	uint16_t corbWp_ { 0u };
 	uint16_t rirbWp_ { 0u };
 	uint16_t lastRirbWp_ { 0u };
+	uint8_t activeCodec_ { 0u };
+	uint16_t activeCvt_ { 0u };
 };
 
 inline void putLe16(uint8_t *p, uint16_t v) {
