@@ -176,6 +176,7 @@ typedef struct {
     bool     use_single_slab;
     bool     host_visible;
     int      mem_type;
+    int      fallback_mem_type;
     uint64_t rounded_size;
 } gm_heap_placement_t;
 
@@ -259,9 +260,10 @@ bool     gm_nocopy_validate_import(const void *host_ptr, uint64_t length,
                                    uint64_t min_host_align, bool read_only,
                                    uint64_t *aligned_bytes_out);
 
-/* Full-BAR GARNET_SHARED_VRAM=1 buffer placement policy (>64 MiB single-buffer support
- * scaling with VRAM size up to half VRAM, e.g. 16 GiB on 32 GiB R9700, with OOM fallback). */
+/* Full-BAR tiered Shared VRAM placement policy (auto >= 4 MiB on non-WindowServer
+ * with bidirectional GTT <-> BAR0 VRAM OOM spill, scaling up to half VRAM). */
 #define GM_SHARED_HOST_IMPORT_THRESHOLD (64ull << 20)
+#define GM_SHARED_VRAM_AUTO_THRESHOLD   (4ull << 20)
 #define GM_SHARED_VRAM_SINGLE_BUF_CAP   (4ull << 30)
 
 static inline uint64_t gm_shared_vram_single_buf_cap(uint64_t vram_bytes) {
@@ -283,6 +285,14 @@ typedef struct {
     bool                     allow_oom_fallback;
 } gm_shared_buf_plan_t;
 
+gm_shared_buf_plan_t gm_buffer_plan_shared_placement_mode(const gm_vk_device_t *vkd,
+                                                          uint64_t vram_used_bytes,
+                                                          uint32_t mem_type_bits,
+                                                          bool in_heap,
+                                                          uint32_t storage_mode,
+                                                          uint64_t length,
+                                                          gm_shared_vram_mode_t mode);
+
 gm_shared_buf_plan_t gm_buffer_plan_shared_placement_bits(const gm_vk_device_t *vkd,
                                                           uint64_t vram_used_bytes,
                                                           uint32_t mem_type_bits,
@@ -297,6 +307,17 @@ gm_shared_buf_plan_t gm_buffer_plan_shared_placement(const gm_vk_device_t *vkd,
                                                      uint32_t storage_mode,
                                                      uint64_t length,
                                                      bool force_shared_vram);
+
+VkResult gm_memory_pool_alloc_shared_buffer_mode(gm_memory_pool_t *p,
+                                                 uint32_t mem_type_bits,
+                                                 bool in_heap,
+                                                 uint32_t storage_mode,
+                                                 uint64_t length,
+                                                 uint64_t align,
+                                                 gm_shared_vram_mode_t mode,
+                                                 bool zero_fill,
+                                                 gm_mem_alloc_t *out,
+                                                 bool *fell_back_out);
 
 VkResult gm_memory_pool_alloc_shared_buffer_ex(gm_memory_pool_t *p,
                                                uint32_t mem_type_bits,

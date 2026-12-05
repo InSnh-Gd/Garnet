@@ -343,6 +343,40 @@ static void test_shared_vram_large_buffer_and_oom_fallback(void) {
     assert(!a2.is_device_local && fell_back);
     gm_memory_pool_free(&pool, &a2, 0ull);
 
+    /* Bidirectional OOM spill: GTT primary spills to BAR0 VRAM when GTT returns OOM. */
+    mv.inject_oom_countdown = 1;
+    gm_mem_alloc_t a_spill;
+    fell_back = false;
+    assert(gm_memory_pool_alloc_shared_buffer_mode(&pool, UINT32_MAX, true, GM_STORAGE_SHARED,
+                                                   (2ull << 20), 4096ull, GM_SHARED_VRAM_AUTO,
+                                                   false, &a_spill, &fell_back) == VK_SUCCESS);
+    assert(a_spill.is_device_local && fell_back);
+    gm_memory_pool_free(&pool, &a_spill, 0ull);
+
+    /* Tiered auto mode on Full-BAR: <4 MiB stays GTT, >=4 MiB (including in_heap) prefers BAR0 VRAM. */
+    gm_shared_buf_plan_t small_auto = gm_buffer_plan_shared_placement_mode(
+        &dev, 0ull, UINT32_MAX, false, GM_STORAGE_SHARED, (1ull << 20), GM_SHARED_VRAM_AUTO);
+    assert(small_auto.strategy == GM_BUF_PLACE_POOL_GTT && small_auto.allow_oom_fallback &&
+           small_auto.vram_host_mem_type >= 0);
+    gm_shared_buf_plan_t large_heap_auto = gm_buffer_plan_shared_placement_mode(
+        &dev, 0ull, UINT32_MAX, true, GM_STORAGE_SHARED, (485ull << 20), GM_SHARED_VRAM_AUTO);
+    assert(large_heap_auto.strategy == GM_BUF_PLACE_VRAM_HOST_FIRST && large_heap_auto.allow_oom_fallback);
+
+    /* Large Shared MTLHeap prefers BAR0 VRAM in auto mode with GTT fallback; WindowServer stays GTT. */
+    dev.bar.shared_vram_mode = GM_SHARED_VRAM_AUTO;
+    gm_heap_placement_t hp_large = gm_heap_plan_placement(&dev, GM_STORAGE_SHARED, GM_HEAP_AUTOMATIC, 64ull << 20);
+    assert(hp_large.valid && hp_large.use_device_local_vram && hp_large.fallback_mem_type >= 0);
+    gm_heap_placement_t hp_small = gm_heap_plan_placement(&dev, GM_STORAGE_SHARED, GM_HEAP_AUTOMATIC, 1ull << 20);
+    assert(hp_small.valid && !hp_small.use_device_local_vram && hp_small.fallback_mem_type >= 0);
+
+    dev.is_ws = true;
+    gm_shared_buf_plan_t ws_auto = gm_buffer_plan_shared_placement_mode(
+        &dev, 0ull, UINT32_MAX, false, GM_STORAGE_SHARED, (485ull << 20), GM_SHARED_VRAM_AUTO);
+    assert(ws_auto.strategy == GM_BUF_PLACE_HOST_IMPORT_GTT && !ws_auto.allow_oom_fallback);
+    gm_heap_placement_t hp_ws = gm_heap_plan_placement(&dev, GM_STORAGE_SHARED, GM_HEAP_AUTOMATIC, 64ull << 20);
+    assert(hp_ws.valid && !hp_ws.use_device_local_vram && hp_ws.fallback_mem_type < 0);
+    dev.is_ws = false;
+
     /* Small-BAR stays strictly on host-import GTT even with GARNET_SHARED_VRAM=1. */
     dev.bar.full_bar = false;
     gm_shared_buf_plan_t small_plan = gm_buffer_plan_shared_placement(

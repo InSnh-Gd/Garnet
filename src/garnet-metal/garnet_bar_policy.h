@@ -41,10 +41,37 @@ static inline garnet_bar_policy_t garnet_bar_choose_policy(int bar0_full_mode,
     return (garnet_bar_policy_t){ full, nosam, cap };
 }
 
-// Pick primary and OOM-spill Vulkan memory types for Shared/Managed buffers.
-// On Full-BAR systems, write-only upload rings (nozero) or explicit GARNET_SHARED_VRAM=1
-// prefer CPU-visible BAR0 VRAM (vram_host_mt) with GTT fallback; ordinary Shared/Managed
-// buffers prefer cached GTT (host_mt) and spill to BAR0 VRAM only on GTT OOM.
+#define GARNET_SHARED_VRAM_AUTO_THRESHOLD (4ULL << 20)
+
+/* Pick primary and OOM-spill Vulkan memory types for Shared/Managed buffers.
+ * env_mode: -1 = auto, 0 = force GTT primary, 1 = force BAR0 VRAM primary.
+ * In auto mode on Full-BAR non-WindowServer processes, buffers >= 4 MiB prefer
+ * CPU-visible BAR0 VRAM with GTT OOM fallback, while smaller buffers stay in
+ * cached GTT to avoid uncached WC BAR0 CPU reads and spill to BAR0 VRAM on GTT OOM. */
+static inline void garnet_bar_choose_shared_memtypes_tiered(int full_bar,
+                                                            int is_ws,
+                                                            int nozero,
+                                                            int env_mode,
+                                                            uint64_t size_bytes,
+                                                            int host_mt,
+                                                            int vram_host_mt,
+                                                            int *primary_out,
+                                                            int *fallback_out) {
+    const int eff_vram = full_bar ? vram_host_mt : -1;
+    const int auto_vram = (!is_ws && env_mode < 0 && size_bytes >= GARNET_SHARED_VRAM_AUTO_THRESHOLD) ? 1 : 0;
+    const int want_vram = (env_mode > 0) || nozero || auto_vram;
+    int primary = -1, fallback = -1;
+    if (eff_vram >= 0 && want_vram) {
+        primary = eff_vram;
+        if (host_mt >= 0 && host_mt != eff_vram) fallback = host_mt;
+    } else {
+        primary = host_mt >= 0 ? host_mt : eff_vram;
+        if (eff_vram >= 0 && eff_vram != primary && !is_ws) fallback = eff_vram;
+    }
+    if (primary_out) *primary_out = primary;
+    if (fallback_out) *fallback_out = fallback;
+}
+
 static inline void garnet_bar_choose_shared_memtypes(int full_bar,
                                                      int nozero,
                                                      int force_shared_vram,
@@ -52,17 +79,10 @@ static inline void garnet_bar_choose_shared_memtypes(int full_bar,
                                                      int vram_host_mt,
                                                      int *primary_out,
                                                      int *fallback_out) {
-    const int eff_vram = full_bar ? vram_host_mt : -1;
-    int primary = -1, fallback = -1;
-    if (eff_vram >= 0 && (nozero || force_shared_vram)) {
-        primary = eff_vram;
-        if (host_mt >= 0 && host_mt != eff_vram) fallback = host_mt;
-    } else {
-        primary = host_mt >= 0 ? host_mt : eff_vram;
-        if (eff_vram >= 0 && eff_vram != primary) fallback = eff_vram;
-    }
-    if (primary_out) *primary_out = primary;
-    if (fallback_out) *fallback_out = fallback;
+    garnet_bar_choose_shared_memtypes_tiered(full_bar, 0, nozero,
+                                             force_shared_vram ? 1 : 0, 0ULL,
+                                             host_mt, vram_host_mt,
+                                             primary_out, fallback_out);
 }
 
 #endif

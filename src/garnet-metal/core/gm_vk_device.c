@@ -64,6 +64,7 @@ gm_bar_policy_t gm_vk_derive_bar_policy(uint64_t bar0_bytes,
         pol.full_bar = false;
         pol.vram_surf_cap = GM_BAR_SMALL_CAP_BYTES;
         pol.shared_vram_opt_in = false;
+        pol.shared_vram_mode = GM_SHARED_VRAM_FORCE_OFF;
         return pol;
     }
 
@@ -73,6 +74,7 @@ gm_bar_policy_t gm_vk_derive_bar_policy(uint64_t bar0_bytes,
     if (scaled > GM_BAR_FULL_MAX_BYTES) scaled = GM_BAR_FULL_MAX_BYTES;
     pol.vram_surf_cap = scaled;
     pol.shared_vram_opt_in = shared_vram_env;
+    pol.shared_vram_mode = shared_vram_env ? GM_SHARED_VRAM_FORCE_ON : GM_SHARED_VRAM_AUTO;
     return pol;
 }
 
@@ -1738,8 +1740,13 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
             }
         }
     }
-    d->bar = gm_vk_derive_bar_policy(bar0_bytes, vram_bytes,
-                                     gm_vk_env_eq(&d->plat, "GARNET_SHARED_VRAM", "1"));
+    const bool sv_on = gm_vk_env_eq(&d->plat, "GARNET_SHARED_VRAM", "1");
+    const bool sv_off = gm_vk_env_eq(&d->plat, "GARNET_SHARED_VRAM", "0");
+    d->bar = gm_vk_derive_bar_policy(bar0_bytes, vram_bytes, sv_on);
+    if (sv_off || is_ws) {
+        d->bar.shared_vram_mode = GM_SHARED_VRAM_FORCE_OFF;
+        if (sv_off) d->bar.shared_vram_opt_in = false;
+    }
 
     /* Create VkPipelineCache seeded from per-process cache (or read-only WS cold seed). */
     if (d->vk.create_pipeline_cache) {

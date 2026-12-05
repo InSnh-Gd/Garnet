@@ -628,29 +628,9 @@ static OSStatus start_decoder(VTVideoDecoderRef object, VTVideoDecoderSession ou
     state->format = (CMVideoFormatDescriptionRef)CFRetain(format);
     state->output = output;
 
-    /* Only VP9 still attempts Direct Native VCN 5.0; AVC/HEVC/AV1 stay on RADV. */
-    const struct garnet_vcn5_profile_desc nativeProf = {
-        .codec = garnet_vcn5_codec_from_fourcc((uint32_t)state->codec),
-        .direction = GARNET_VCN5_DIR_DECODE,
-        .width = extent.width,
-        .height = extent.height,
-        .bit_depth = state->video.bitDepth ? state->video.bitDepth : 8u,
-        .full_range = fullRange,
-        .film_grain = (state->codec == kCMVideoCodecType_AV1) &&
-                      (state->av1Parameters.sequence.flags.film_grain_params_present != 0),
-    };
-    /* RADV retains the reference pictures needed for inter-frame AVC, HEVC and AV1.
-     * Native AV1 repeats reference pixels after the IDR; keep it off until its DPB
-     * tracking produces software-matching inter frames. */
-    if (state->codec == kCMVideoCodecType_H264 || state->codec == kCMVideoCodecType_HEVC ||
-        state->codec == kCMVideoCodecType_AV1) {
-        state->nativeFallback = GARNET_VCN5_FALLBACK_UNSUPPORTED_PROFILE;
-    } else if (garnet_vcn5_session_open(&nativeProf, NULL, &state->nativeVcn, &state->nativeFallback) == GARNET_VCN5_OK) {
-        state->nativeActive = true;
-        state->nativeFallback = GARNET_VCN5_FALLBACK_NONE;
-    } else {
-        state->nativeActive = false;
-    }
+    /* Direct Native VCN 5.0 decode is deferred (ADR-0001); keep decode on RADV Vulkan Video. */
+    state->nativeActive = false;
+    state->nativeFallback = GARNET_VCN5_FALLBACK_UNSUPPORTED_PROFILE;
 
     *storage = state;
     VT_LOG("GARNET_VT start: ok native=%d fb=%s\n", state->nativeActive ? 1 : 0,

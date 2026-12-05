@@ -48,12 +48,19 @@ typedef struct {
     uint64_t fnv1a64;
 } gm_pipecache_hdr_t;
 
+typedef enum {
+    GM_SHARED_VRAM_AUTO      = 0,
+    GM_SHARED_VRAM_FORCE_OFF = 1,
+    GM_SHARED_VRAM_FORCE_ON  = 2,
+} gm_shared_vram_mode_t;
+
 typedef struct {
-    bool     full_bar;
-    uint64_t bar0_bytes;
-    uint64_t vram_bytes;
-    uint64_t vram_surf_cap;
-    bool     shared_vram_opt_in;
+    bool                  full_bar;
+    uint64_t              bar0_bytes;
+    uint64_t              vram_bytes;
+    uint64_t              vram_surf_cap;
+    bool                  shared_vram_opt_in;
+    gm_shared_vram_mode_t shared_vram_mode;
 } gm_bar_policy_t;
 
 typedef struct {

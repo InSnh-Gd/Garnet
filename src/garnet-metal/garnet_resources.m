@@ -737,19 +737,18 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
                 return nil;
             }
         } else {
-            /* Shared buffer placement: cached GTT by default; >64 MiB tries BAR0 VRAM first
-             * ONLY when GARNET_SHARED_VRAM=1 on Full-BAR, falling back to cached GTT on OOM.
-             * Zero-fill when bytes == NULL (unless internal RDNA4_OPT_NOZERO is set) and honor mr.memoryTypeBits. */
+            /* Full-BAR tiered auto placement: >= 4 MiB Shared buffers prefer BAR0 VRAM
+             * with GTT fallback; smaller buffers stay in cached GTT with BAR0 VRAM OOM spill. */
             gm_mem_alloc_t a;
             bool fellBack = false;
             bool wantZero = (bytes == NULL) && !(_opts & RDNA4_OPT_NOZERO);
-            VkResult sr = gm_memory_pool_alloc_shared_buffer_ex(&RDNA4P.core, mr.memoryTypeBits, false,
-                                                                (uint32_t)_sm,
-                                                                (uint64_t)mr.size,
-                                                                (uint64_t)(mr.alignment ? mr.alignment : 256u),
-                                                                RDNA4R.coreDev.bar.shared_vram_opt_in,
-                                                                wantZero,
-                                                                &a, &fellBack);
+            VkResult sr = gm_memory_pool_alloc_shared_buffer_mode(&RDNA4P.core, mr.memoryTypeBits, false,
+                                                                  (uint32_t)_sm,
+                                                                  (uint64_t)mr.size,
+                                                                  (uint64_t)(mr.alignment ? mr.alignment : 256u),
+                                                                  RDNA4R.coreDev.bar.shared_vram_mode,
+                                                                  wantZero,
+                                                                  &a, &fellBack);
             if (sr != VK_SUCCESS) {
                 vk->destroy_buffer(RDNA4R.dev, _buf, NULL);
                 _buf = VK_NULL_HANDLE;

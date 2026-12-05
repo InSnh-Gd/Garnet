@@ -275,6 +275,14 @@ GARNET_INTERNAL void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t allocI
     BOOL ok = (rdna4_mem_alloc((uint32_t)plan.mem_type, mr, plan.host_visible ? YES : NO,
                                YES, VK_NULL_HANDLE, VK_NULL_HANDLE, &fresh) == VK_SUCCESS &&
                fresh.mem != VK_NULL_HANDLE);
+    if (!ok && plan.fallback_mem_type >= 0 && plan.fallback_mem_type != plan.mem_type) {
+        VkMemoryRequirements fbMr = mr;
+        fbMr.memoryTypeBits = 1u << (uint32_t)plan.fallback_mem_type;
+        memset(&fresh, 0, sizeof(fresh));
+        ok = (rdna4_mem_alloc((uint32_t)plan.fallback_mem_type, fbMr, plan.host_visible ? YES : NO,
+                              YES, VK_NULL_HANDLE, VK_NULL_HANDLE, &fresh) == VK_SUCCESS &&
+              fresh.mem != VK_NULL_HANDLE);
+    }
     if (ok) {
         _backing = fresh;
         if (_hb) _hb->_mem = _backing;

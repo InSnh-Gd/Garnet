@@ -1115,6 +1115,7 @@ gm_heap_placement_t gm_heap_plan_placement(const gm_vk_device_t *vkd,
     gm_heap_placement_t out;
     memset(&out, 0, sizeof(out));
     out.mem_type = -1;
+    out.fallback_mem_type = -1;
 
     if (!vkd || requested_size == 0ull) return out;
     if (storage_mode == GM_STORAGE_MEMORYLESS || storage_mode > GM_STORAGE_PRIVATE)
@@ -1140,27 +1141,43 @@ gm_heap_placement_t gm_heap_plan_placement(const gm_vk_device_t *vkd,
         out.use_single_slab = true;
         out.host_visible = false;
         out.mem_type = mt;
+        out.fallback_mem_type = -1;
         out.rounded_size = rounded;
         return out;
     }
 
-    /* Shared / Managed automatic heaps: route strictly to cached host-coherent GTT
-     * (avoiding DEVICE_LOCAL WC BAR0 VRAM so CPU readbacks never suffer 20-60x slowdown). */
-    int mt = gm_vk_find_mem_type(&vkd->mem_props, UINT32_MAX,
-                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                                 VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
-                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (mt < 0) {
-        mt = gm_vk_find_mem_type(&vkd->mem_props, UINT32_MAX,
-                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                                 0u, 0u);
+    int gtt_mt = gm_vk_find_mem_type(&vkd->mem_props, UINT32_MAX,
+                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                     VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (gtt_mt < 0) {
+        gtt_mt = gm_vk_find_mem_type(&vkd->mem_props, UINT32_MAX,
+                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                     0u, 0u);
     }
-    if (mt < 0) return out;
+    int vram_host_mt = -1;
+    if (vkd->bar.full_bar && !vkd->is_ws && storage_mode == GM_STORAGE_SHARED) {
+        vram_host_mt = gm_vk_find_mem_type(&vkd->mem_props, UINT32_MAX,
+                                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0u);
+    }
+    const bool prefer_vram = (vram_host_mt >= 0) &&
+        (rounded <= gm_shared_vram_single_buf_cap(vkd->bar.vram_bytes)) &&
+        (vkd->bar.shared_vram_mode == GM_SHARED_VRAM_FORCE_ON ||
+         (vkd->bar.shared_vram_mode == GM_SHARED_VRAM_AUTO && rounded >= GM_SHARED_VRAM_AUTO_THRESHOLD));
+
+    int primary_mt = prefer_vram ? vram_host_mt : gtt_mt;
+    int fallback_mt = prefer_vram ? gtt_mt : vram_host_mt;
+    if (fallback_mt == primary_mt) fallback_mt = -1;
+    if (primary_mt < 0) return out;
+
     out.valid = true;
-    out.use_device_local_vram = gm_mem_type_is_device_local(vkd, (uint32_t)mt);
+    out.use_device_local_vram = gm_mem_type_is_device_local(vkd, (uint32_t)primary_mt);
     out.use_single_slab = (heap_type == GM_HEAP_PLACEMENT);
     out.host_visible = true;
-    out.mem_type = mt;
+    out.mem_type = primary_mt;
+    out.fallback_mem_type = fallback_mt;
     out.rounded_size = rounded;
     return out;
 }
@@ -1203,13 +1220,14 @@ bool gm_nocopy_validate_import(const void *host_ptr, uint64_t length,
     return true;
 }
 
-gm_shared_buf_plan_t gm_buffer_plan_shared_placement_bits(const gm_vk_device_t *vkd,
+gm_shared_buf_plan_t gm_buffer_plan_shared_placement_mode(const gm_vk_device_t *vkd,
                                                           uint64_t vram_used_bytes,
                                                           uint32_t mem_type_bits,
                                                           bool in_heap,
                                                           uint32_t storage_mode,
                                                           uint64_t length,
-                                                          bool force_shared_vram) {
+                                                          gm_shared_vram_mode_t mode) {
+    (void)in_heap;
     gm_shared_buf_plan_t out = {
         .strategy = (length > GM_SHARED_HOST_IMPORT_THRESHOLD)
             ? GM_BUF_PLACE_HOST_IMPORT_GTT : GM_BUF_PLACE_POOL_GTT,
@@ -1232,23 +1250,8 @@ gm_shared_buf_plan_t gm_buffer_plan_shared_placement_bits(const gm_vk_device_t *
     }
     out.fallback_gtt_mem_type = gtt_mt;
 
-    /* Default GARNET_SHARED_VRAM=0, Small-BAR, heaps, or non-Shared modes keep cached GTT
-     * (never enabling global WC ReBAR CPU reads by default). */
-    if (in_heap || storage_mode != GM_STORAGE_SHARED || !force_shared_vram ||
-        !vkd->bar.full_bar) {
+    if (storage_mode != GM_STORAGE_SHARED || !vkd->bar.full_bar || vkd->is_ws) {
         return out;
-    }
-
-    /* Opt-in GARNET_SHARED_VRAM=1 on Full-BAR: scale single-buffer cap from vram_bytes
-     * (4 GiB on 8G, 8 GiB on 16G, 16 GiB on 32G R9700), bounded by 90% VRAM headroom. */
-    uint64_t single_cap = gm_shared_vram_single_buf_cap(vkd->bar.vram_bytes);
-    if (length > single_cap) return out;
-    uint64_t vram_budget = vkd->bar.vram_bytes ? (vkd->bar.vram_bytes * 9ull) / 10ull : 0ull;
-    if (vram_budget > 0ull) {
-        if (vram_used_bytes >= vram_budget ||
-            length > vram_budget - vram_used_bytes) {
-            return out;
-        }
     }
 
     int vram_host_mt = gm_vk_find_mem_type(&vkd->mem_props, mem_type_bits,
@@ -1258,10 +1261,35 @@ gm_shared_buf_plan_t gm_buffer_plan_shared_placement_bits(const gm_vk_device_t *
                                            0u);
     if (vram_host_mt < 0) return out;
 
-    out.strategy = GM_BUF_PLACE_VRAM_HOST_FIRST;
-    out.vram_host_mem_type = vram_host_mt;
-    out.allow_oom_fallback = true;
+    /* Always record BAR0 VRAM type for bidirectional GTT -> BAR0 VRAM OOM spill on Full-BAR. */
+    uint64_t single_cap = gm_shared_vram_single_buf_cap(vkd->bar.vram_bytes);
+    uint64_t vram_budget = vkd->bar.vram_bytes ? (vkd->bar.vram_bytes * 9ull) / 10ull : 0ull;
+    bool fits_vram = (length <= single_cap) &&
+                     (vram_budget == 0ull ||
+                      (vram_used_bytes < vram_budget && length <= vram_budget - vram_used_bytes));
+    if (fits_vram) {
+        out.vram_host_mem_type = vram_host_mt;
+        out.allow_oom_fallback = true;
+    }
+
+    bool want_vram_first = (mode == GM_SHARED_VRAM_FORCE_ON) ||
+                           (mode == GM_SHARED_VRAM_AUTO && length >= GM_SHARED_VRAM_AUTO_THRESHOLD);
+    if (fits_vram && want_vram_first) {
+        out.strategy = GM_BUF_PLACE_VRAM_HOST_FIRST;
+    }
     return out;
+}
+
+gm_shared_buf_plan_t gm_buffer_plan_shared_placement_bits(const gm_vk_device_t *vkd,
+                                                          uint64_t vram_used_bytes,
+                                                          uint32_t mem_type_bits,
+                                                          bool in_heap,
+                                                          uint32_t storage_mode,
+                                                          uint64_t length,
+                                                          bool force_shared_vram) {
+    gm_shared_vram_mode_t mode = force_shared_vram ? GM_SHARED_VRAM_FORCE_ON : GM_SHARED_VRAM_FORCE_OFF;
+    return gm_buffer_plan_shared_placement_mode(vkd, vram_used_bytes, mem_type_bits,
+                                                in_heap, storage_mode, length, mode);
 }
 
 gm_shared_buf_plan_t gm_buffer_plan_shared_placement(const gm_vk_device_t *vkd,
@@ -1274,6 +1302,57 @@ gm_shared_buf_plan_t gm_buffer_plan_shared_placement(const gm_vk_device_t *vkd,
                                                 in_heap, storage_mode, length, force_shared_vram);
 }
 
+VkResult gm_memory_pool_alloc_shared_buffer_mode(gm_memory_pool_t *p,
+                                                 uint32_t mem_type_bits,
+                                                 bool in_heap,
+                                                 uint32_t storage_mode,
+                                                 uint64_t length,
+                                                 uint64_t align,
+                                                 gm_shared_vram_mode_t mode,
+                                                 bool zero_fill,
+                                                 gm_mem_alloc_t *out,
+                                                 bool *fell_back_out) {
+    if (fell_back_out) *fell_back_out = false;
+    if (!p || !p->vkd || !out || length == 0ull) return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+    uint64_t vram_used = atomic_load_explicit(&p->vram_alloc_total, memory_order_acquire);
+    gm_shared_buf_plan_t plan = gm_buffer_plan_shared_placement_mode(
+        p->vkd, vram_used, mem_type_bits, in_heap, storage_mode, length, mode);
+    const bool suballoc = (length <= GM_POOL_SUBALLOC_MAX_BYTES);
+
+    if (plan.strategy == GM_BUF_PLACE_VRAM_HOST_FIRST && plan.vram_host_mem_type >= 0) {
+        VkResult r = gm_memory_pool_alloc(p, (uint32_t)plan.vram_host_mem_type, length, align,
+                                          true, zero_fill, suballoc, out);
+        if (r == VK_SUCCESS) return VK_SUCCESS;
+        if (r != VK_ERROR_OUT_OF_DEVICE_MEMORY || !plan.allow_oom_fallback ||
+            plan.fallback_gtt_mem_type < 0) {
+            return r;
+        }
+        if (fell_back_out) *fell_back_out = true;
+        return gm_memory_pool_alloc(p, (uint32_t)plan.fallback_gtt_mem_type, length, align,
+                                    true, zero_fill, suballoc, out);
+    }
+
+    if (plan.fallback_gtt_mem_type >= 0) {
+        VkResult r = gm_memory_pool_alloc(p, (uint32_t)plan.fallback_gtt_mem_type, length, align,
+                                          true, zero_fill, suballoc, out);
+        if (r == VK_SUCCESS) return VK_SUCCESS;
+        if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY && plan.allow_oom_fallback &&
+            plan.vram_host_mem_type >= 0 && plan.vram_host_mem_type != plan.fallback_gtt_mem_type) {
+            if (fell_back_out) *fell_back_out = true;
+            return gm_memory_pool_alloc(p, (uint32_t)plan.vram_host_mem_type, length, align,
+                                        true, zero_fill, suballoc, out);
+        }
+        return r;
+    }
+
+    if (plan.vram_host_mem_type >= 0) {
+        return gm_memory_pool_alloc(p, (uint32_t)plan.vram_host_mem_type, length, align,
+                                    true, zero_fill, suballoc, out);
+    }
+    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
 VkResult gm_memory_pool_alloc_shared_buffer_ex(gm_memory_pool_t *p,
                                                uint32_t mem_type_bits,
                                                bool in_heap,
@@ -1284,27 +1363,10 @@ VkResult gm_memory_pool_alloc_shared_buffer_ex(gm_memory_pool_t *p,
                                                bool zero_fill,
                                                gm_mem_alloc_t *out,
                                                bool *fell_back_to_gtt_out) {
-    if (fell_back_to_gtt_out) *fell_back_to_gtt_out = false;
-    if (!p || !p->vkd || !out || length == 0ull) return VK_ERROR_OUT_OF_HOST_MEMORY;
-
-    uint64_t vram_used = atomic_load_explicit(&p->vram_alloc_total, memory_order_acquire);
-    gm_shared_buf_plan_t plan = gm_buffer_plan_shared_placement_bits(
-        p->vkd, vram_used, mem_type_bits, in_heap, storage_mode, length, force_shared_vram);
-
-    if (plan.strategy == GM_BUF_PLACE_VRAM_HOST_FIRST && plan.vram_host_mem_type >= 0) {
-        VkResult r = gm_memory_pool_alloc(p, (uint32_t)plan.vram_host_mem_type, length, align,
-                                          true, zero_fill, length <= GM_POOL_SUBALLOC_MAX_BYTES, out);
-        if (r == VK_SUCCESS) return VK_SUCCESS;
-        if (r != VK_ERROR_OUT_OF_DEVICE_MEMORY || !plan.allow_oom_fallback ||
-            plan.fallback_gtt_mem_type < 0) {
-            return r;
-        }
-        if (fell_back_to_gtt_out) *fell_back_to_gtt_out = true;
-    }
-
-    if (plan.fallback_gtt_mem_type < 0) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    return gm_memory_pool_alloc(p, (uint32_t)plan.fallback_gtt_mem_type, length, align,
-                                true, zero_fill, length <= GM_POOL_SUBALLOC_MAX_BYTES, out);
+    gm_shared_vram_mode_t mode = force_shared_vram ? GM_SHARED_VRAM_FORCE_ON : GM_SHARED_VRAM_FORCE_OFF;
+    return gm_memory_pool_alloc_shared_buffer_mode(p, mem_type_bits, in_heap, storage_mode,
+                                                   length, align, mode, zero_fill,
+                                                   out, fell_back_to_gtt_out);
 }
 
 VkResult gm_memory_pool_alloc_shared_buffer(gm_memory_pool_t *p,
