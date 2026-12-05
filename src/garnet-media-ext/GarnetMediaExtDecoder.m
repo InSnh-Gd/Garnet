@@ -1036,15 +1036,12 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
     }
 
     struct garnet_vt_ring_slot *slot = NULL;
-    struct me_retire_ctx pollCtx = { .state = state, .emit = NULL };
     struct garnet_vt_av1_dpb pendingAv1 = {0};
     struct garnet_vt_av1_tu_result tuResult = { .outputMirrorIndex = -1, .outputDpbSlot = -1 };
     struct garnet_vt_optimal_image *downloadImg = NULL;
 
     if (result == VK_SUCCESS && (summary.decodeCount || needOutputBuffer)) {
-        result = garnet_vt_ring_acquire_slot(device, &state->ring, &state->imports,
-                                             summary.decodeCount != 0, needOutputBuffer,
-                                             GARNET_VT_DEFAULT_TIMEOUT_NS, me_slot_complete, &pollCtx, &slot);
+        result = garnet_vt_ring_begin_free_slot(device, &state->ring, summary.decodeCount != 0, needOutputBuffer, &slot);
         if (result == VK_SUCCESS) {
             result = garnet_vt_ring_ensure_bitstream(device, &state->video, &state->profile.info, slot,
                                                      sampleBytes, GARNET_ME_MAX_SAMPLE_BYTES);
@@ -1214,15 +1211,12 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
     }
 
     struct garnet_vt_ring_slot *slot = NULL;
-    struct me_retire_ctx pollCtx = { .state = state, .emit = NULL };
     struct garnet_vt_vp9_dpb pendingVp9 = {0};
     struct garnet_vt_vp9_tu_result tuResult = { .outputSlot = -1 };
     struct garnet_vt_optimal_image *downloadImg = NULL;
 
     if (result == VK_SUCCESS && (summary.decodeCount || needOutputBuffer)) {
-        result = garnet_vt_ring_acquire_slot(device, &state->ring, &state->imports,
-                                             summary.decodeCount != 0, needOutputBuffer,
-                                             GARNET_VT_DEFAULT_TIMEOUT_NS, me_slot_complete, &pollCtx, &slot);
+        result = garnet_vt_ring_begin_free_slot(device, &state->ring, summary.decodeCount != 0, needOutputBuffer, &slot);
         if (result == VK_SUCCESS && summary.decodeCount) {
             result = garnet_vt_ring_ensure_bitstream(device, &state->video, &state->profile.info, slot,
                                                      sampleBytes + state->video.bitstreamSizeAlignment,

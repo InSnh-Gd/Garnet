@@ -2102,6 +2102,12 @@ static void test_suite5_writeback_drain_and_quarantine(void) {
         assert(dst_buf[dst_y_bytes] == 0xCDu && dst_buf[dst_y_bytes + 1919u] == 0xCDu);
         assert(dst_buf[dst_y_bytes + 1920u * 539u + 1919u] == 0xCDu);
 
+        job.output_buf_bytes--;
+        dst_buf[0] = 0x37;
+        assert(garnet_vcn5_session_submit_decode(sess, &job, &f1) == GARNET_VCN5_ERR_INVALID_ARG);
+        assert(f1 == 0 && dst_buf[0] == 0x37);
+        job.output_buf_bytes++;
+
         /* Oversized dynamic frame exceeding DPB BO capacity must fail closed! */
         job.width = 3840u; job.height = 2160u;
         assert(garnet_vcn5_session_submit_decode(sess, &job, &f1) == GARNET_VCN5_ERR_UNSUPPORTED_PROFILE);

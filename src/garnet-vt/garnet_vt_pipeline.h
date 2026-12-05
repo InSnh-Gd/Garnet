@@ -140,6 +140,10 @@ VkResult garnet_vt_ring_acquire_slot(const struct garnet_video_device *device,
                                      bool video, bool transfer, uint64_t timeoutNs,
                                      garnet_vt_ring_complete_fn completeFn, void *ctx,
                                      struct garnet_vt_ring_slot **outSlot);
+/* For callers with a dedicated completion queue that already waited for a free slot. */
+VkResult garnet_vt_ring_begin_free_slot(const struct garnet_video_device *device,
+                                        struct garnet_vt_ring *ring, bool video, bool transfer,
+                                        struct garnet_vt_ring_slot **outSlot);
 void garnet_vt_ring_abort_slot(struct garnet_vt_ring *ring,
                                struct garnet_vt_import_device *imports,
                                struct garnet_vt_ring_slot *slot);

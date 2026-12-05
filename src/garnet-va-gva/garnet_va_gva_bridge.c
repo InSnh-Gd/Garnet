@@ -1412,7 +1412,9 @@ static int32_t avd_schedule_commands(struct garnet_avd_data_path *dp,
                 return GARNET_AVD_ERR_UNSUPPORTED;
             }
             struct garnet_avd_media_ctx *chCtx = lookup_ctx_slot(dp, ch->mediaContext);
-            if (!chCtx || !chCtx->active || chCtx->route != GARNET_AVD_ROUTE_NV12_POSTPROC) {
+            const bool fusedOutput = chCtx == ctx && route == GARNET_AVD_ROUTE_H264_DECODE &&
+                                     ch->domain == GARNET_AVD_DOMAIN_POSTPROC && ch->functionBit == GARNET_AVD_PP_OUTPUT;
+            if (!chCtx || !chCtx->active || (!fusedOutput && chCtx->route != GARNET_AVD_ROUTE_NV12_POSTPROC)) {
                 pthread_mutex_unlock(&dp->dpLock);
                 return GARNET_AVD_ERR_INVALID_ARG;
             }

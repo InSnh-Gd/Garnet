@@ -9,6 +9,7 @@
  */
 #include "garnet_vcn5_native.h"
 #include "garnet_vcn5_abi.h"
+#include "garnet_vt_rbsp_writer.h"
 #include "garnet_vcn5_av1_cdf.h"
 #include "garnet_vt_h264.h"
 #include "garnet_vt_h265.h"
@@ -161,85 +162,6 @@ static void bsw_flush_template_word(struct vcn5_bs_writer *w) {
         w->shifter = 0u;
         w->bits_in_shifter = 0u;
     }
-}
-
-/* ---- Byte-Oriented RBSP + EPB Annex-B NALU Writer ---- */
-
-struct vcn5_rbsp_writer {
-    uint8_t buf[256];
-    size_t byte_len;
-    uint8_t cur;
-    uint8_t bits;
-    bool overflow;
-};
-
-static void rw_init(struct vcn5_rbsp_writer *w) {
-    memset(w, 0, sizeof(*w));
-}
-
-static void rw_put_bits(struct vcn5_rbsp_writer *w, uint32_t val, uint32_t nbits) {
-    for (uint32_t i = nbits; i > 0u; --i) {
-        w->cur = (uint8_t)((w->cur << 1u) | ((val >> (i - 1u)) & 1u));
-        w->bits++;
-        if (w->bits == 8u) {
-            if (w->byte_len >= sizeof(w->buf)) {
-                w->overflow = true;
-                return;
-            }
-            w->buf[w->byte_len++] = w->cur;
-            w->cur = 0u;
-            w->bits = 0u;
-        }
-    }
-}
-
-static void rw_put_ue(struct vcn5_rbsp_writer *w, uint32_t val) {
-    uint32_t code = val + 1u;
-    uint32_t zeros = 0u;
-    uint32_t tmp = code;
-    while (tmp > 1u) {
-        tmp >>= 1u;
-        ++zeros;
-    }
-    if (zeros) rw_put_bits(w, 0u, zeros);
-    rw_put_bits(w, code, zeros + 1u);
-}
-
-static void rw_put_se(struct vcn5_rbsp_writer *w, int32_t val) {
-    uint32_t code = (val <= 0) ? (uint32_t)(-2 * val) : (uint32_t)(2 * val - 1);
-    rw_put_ue(w, code);
-}
-
-static void rw_trailing_bits(struct vcn5_rbsp_writer *w) {
-    rw_put_bits(w, 1u, 1u);
-    if (w->bits != 0u) rw_put_bits(w, 0u, 8u - w->bits);
-}
-
-/* Emit Annex-B 4-byte start code + NAL header + EPB-escaped RBSP payload. */
-static size_t rw_emit_annex_b_nal(const uint8_t *hdr, size_t hdr_len,
-                                  const struct vcn5_rbsp_writer *rbsp,
-                                  uint8_t *out, size_t cap) {
-    if (!rbsp || rbsp->overflow || !out) return 0u;
-    size_t pos = 0u;
-    if (cap < 4u + hdr_len) return 0u;
-    out[pos++] = 0x00u;
-    out[pos++] = 0x00u;
-    out[pos++] = 0x00u;
-    out[pos++] = 0x01u;
-    for (size_t i = 0; i < hdr_len; ++i) out[pos++] = hdr[i];
-    uint32_t zeros = 0u;
-    for (size_t i = 0; i < rbsp->byte_len; ++i) {
-        uint8_t b = rbsp->buf[i];
-        if (zeros >= 2u && b <= 0x03u) {
-            if (pos >= cap) return 0u;
-            out[pos++] = 0x03u;
-            zeros = 0u;
-        }
-        if (pos >= cap) return 0u;
-        out[pos++] = b;
-        zeros = (b == 0x00u) ? (zeros + 1u) : 0u;
-    }
-    return pos;
 }
 
 /* ---- AVCC / HVCC -> Annex-B & VCL Slice Offset Scanner ---- */
@@ -1161,7 +1083,8 @@ size_t garnet_vcn5_serialize_h264_sps_pps(const struct garnet_vt_h264_encoder *e
 
     /* SPS (NALU type 7, nal_ref_idc 3 -> 0x67) */
     struct vcn5_rbsp_writer sps;
-    rw_init(&sps);
+    uint8_t spsBytes[256];
+    rw_init(&sps, spsBytes, sizeof(spsBytes));
     rw_put_bits(&sps, prof, 8u);
     rw_put_bits(&sps, (prof == 66u) ? 1u : 0u, 1u);   /* constraint_set0 */
     rw_put_bits(&sps, constrained_set1 ? 1u : 0u, 1u);/* constraint_set1 */
@@ -1217,7 +1140,8 @@ size_t garnet_vcn5_serialize_h264_sps_pps(const struct garnet_vt_h264_encoder *e
 
     /* PPS (NALU type 8, nal_ref_idc 3 -> 0x68) */
     struct vcn5_rbsp_writer pps;
-    rw_init(&pps);
+    uint8_t ppsBytes[256];
+    rw_init(&pps, ppsBytes, sizeof(ppsBytes));
     rw_put_ue(&pps, 0u);                              /* pic_parameter_set_id */
     rw_put_ue(&pps, 0u);                              /* seq_parameter_set_id */
     rw_put_bits(&pps, use_cabac ? 1u : 0u, 1u);       /* entropy_coding_mode_flag */
@@ -1249,19 +1173,6 @@ size_t garnet_vcn5_serialize_h264_sps_pps(const struct garnet_vt_h264_encoder *e
     return n1 + n2;
 }
 
-static void rw_hevc_ptl(struct vcn5_rbsp_writer *w, uint32_t profile_idc, uint32_t level_idc) {
-    rw_put_bits(w, 0u, 2u);                           /* general_profile_space */
-    rw_put_bits(w, 0u, 1u);                           /* general_tier_flag */
-    rw_put_bits(w, profile_idc & 31u, 5u);            /* general_profile_idc (1=Main, 2=Main10) */
-    rw_put_bits(w, 1u << (31u - (profile_idc & 31u)), 32u); /* compatibility flags */
-    rw_put_bits(w, 1u, 1u);                           /* general_progressive_source_flag */
-    rw_put_bits(w, 0u, 1u);                           /* general_interlaced_source_flag */
-    rw_put_bits(w, 0u, 1u);                           /* general_non_packed_constraint_flag */
-    rw_put_bits(w, 1u, 1u);                           /* general_frame_only_constraint_flag */
-    rw_put_bits(w, 0u, 32u);                          /* 44 reserved zero bits (32 + 12) */
-    rw_put_bits(w, 0u, 12u);
-    rw_put_bits(w, level_idc & 0xffu, 8u);            /* general_level_idc */
-}
 
 size_t garnet_vcn5_serialize_hevc_vps_sps_pps(const struct garnet_vt_h265_encoder *enc,
                                               uint32_t width, uint32_t height,
@@ -1281,7 +1192,8 @@ size_t garnet_vcn5_serialize_hevc_vps_sps_pps(const struct garnet_vt_h265_encode
 
     /* VPS (NALU type 32 -> 0x40 0x01) */
     struct vcn5_rbsp_writer vps;
-    rw_init(&vps);
+    uint8_t vpsBytes[256];
+    rw_init(&vps, vpsBytes, sizeof(vpsBytes));
     rw_put_bits(&vps, 0u, 4u);                        /* vps_video_parameter_set_id */
     rw_put_bits(&vps, 3u, 2u);                        /* base/internal flags */
     rw_put_bits(&vps, 0u, 6u);                        /* vps_max_layers_minus1 */
@@ -1301,7 +1213,8 @@ size_t garnet_vcn5_serialize_hevc_vps_sps_pps(const struct garnet_vt_h265_encode
 
     /* SPS (NALU type 33 -> 0x42 0x01) */
     struct vcn5_rbsp_writer sps;
-    rw_init(&sps);
+    uint8_t spsBytes[256];
+    rw_init(&sps, spsBytes, sizeof(spsBytes));
     rw_put_bits(&sps, 0u, 4u);                        /* sps_video_parameter_set_id */
     rw_put_bits(&sps, 0u, 3u);                        /* sps_max_sub_layers_minus1 */
     rw_put_bits(&sps, 1u, 1u);                        /* sps_temporal_id_nesting_flag */
@@ -1368,7 +1281,8 @@ size_t garnet_vcn5_serialize_hevc_vps_sps_pps(const struct garnet_vt_h265_encode
 
     /* PPS (NALU type 34 -> 0x44 0x01) */
     struct vcn5_rbsp_writer pps;
-    rw_init(&pps);
+    uint8_t ppsBytes[256];
+    rw_init(&pps, ppsBytes, sizeof(ppsBytes));
     rw_put_ue(&pps, 0u);                              /* pps_pic_parameter_set_id */
     rw_put_ue(&pps, 0u);                              /* pps_seq_parameter_set_id */
     rw_put_bits(&pps, 0u, 1u);                        /* dependent_slice_segments_enabled_flag */

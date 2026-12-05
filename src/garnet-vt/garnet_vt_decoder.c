@@ -639,7 +639,10 @@ static OSStatus start_decoder(VTVideoDecoderRef object, VTVideoDecoderSession ou
         .film_grain = (state->codec == kCMVideoCodecType_AV1) &&
                       (state->av1Parameters.sequence.flags.film_grain_params_present != 0),
     };
-    if (garnet_vcn5_session_open(&nativeProf, NULL, &state->nativeVcn, &state->nativeFallback) == GARNET_VCN5_OK) {
+    /* RADV retains the reference pictures needed for inter-frame AVC and HEVC. */
+    if (state->codec == kCMVideoCodecType_H264 || state->codec == kCMVideoCodecType_HEVC) {
+        state->nativeFallback = GARNET_VCN5_FALLBACK_UNSUPPORTED_PROFILE;
+    } else if (garnet_vcn5_session_open(&nativeProf, NULL, &state->nativeVcn, &state->nativeFallback) == GARNET_VCN5_OK) {
         state->nativeActive = true;
         state->nativeFallback = GARNET_VCN5_FALLBACK_NONE;
     } else {
@@ -893,11 +896,8 @@ static OSStatus decode_vp9_frame(struct decoder *state, VTVideoDecoderFrame fram
     }
 
     struct garnet_vt_ring_slot *slot = NULL;
-    struct decode_retire_ctx pollCtx = { .state = state, .emit = NULL };
     if (result == VK_SUCCESS) {
-        result = garnet_vt_ring_acquire_slot(device, &state->ring, &state->imports,
-                                             summary.decodeCount != 0, summary.hasOutput,
-                                             GARNET_VT_DEFAULT_TIMEOUT_NS, decoder_slot_complete, &pollCtx, &slot);
+        result = garnet_vt_ring_begin_free_slot(device, &state->ring, summary.decodeCount != 0, summary.hasOutput, &slot);
     }
     if (result == VK_SUCCESS && summary.decodeCount) {
         result = garnet_vt_ring_ensure_bitstream(device, &state->video, &state->profile.info, slot,
@@ -1203,14 +1203,11 @@ static OSStatus decode_av1_frame(struct decoder *state, VTVideoDecoderFrame fram
     }
 
     struct garnet_vt_ring_slot *slot = NULL;
-    struct decode_retire_ctx pollCtx = { .state = state, .emit = NULL };
     struct garnet_vt_av1_dpb pendingAv1 = {0};
     struct garnet_vt_av1_tu_result tuResult = { .outputMirrorIndex = -1, .outputDpbSlot = -1 };
     struct garnet_vt_optimal_image *downloadImg = NULL;
     if (result == VK_SUCCESS && (summary.decodeCount || summary.hasOutput)) {
-        result = garnet_vt_ring_acquire_slot(device, &state->ring, &state->imports,
-                                             summary.decodeCount != 0, summary.hasOutput,
-                                             GARNET_VT_DEFAULT_TIMEOUT_NS, decoder_slot_complete, &pollCtx, &slot);
+        result = garnet_vt_ring_begin_free_slot(device, &state->ring, summary.decodeCount != 0, summary.hasOutput, &slot);
         if (result == VK_SUCCESS)
             result = garnet_vt_ring_ensure_bitstream(device, &state->video, &state->profile.info, slot,
                                                      sampleBytes, 32u << 20);
@@ -1338,10 +1335,8 @@ static OSStatus decode_frame(VTVideoDecoderRef object, VTVideoDecoderFrame frame
         return emitted;
     }
     struct garnet_vt_ring_slot *slot = NULL;
-    struct decode_retire_ctx pollCtx = { .state = state, .emit = NULL };
     VkResult result = surfaceOk
-        ? garnet_vt_ring_acquire_slot(device, &state->ring, &state->imports, true, true,
-                                      GARNET_VT_DEFAULT_TIMEOUT_NS, decoder_slot_complete, &pollCtx, &slot)
+        ? garnet_vt_ring_begin_free_slot(device, &state->ring, true, true, &slot)
         : VK_ERROR_FORMAT_NOT_SUPPORTED;
     if (result == VK_SUCCESS) {
         result = garnet_vt_ring_ensure_bitstream(device, &state->video, &state->profile.info, slot,

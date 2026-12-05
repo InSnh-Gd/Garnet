@@ -12,6 +12,7 @@
 #include "garnet_vt_h264.h"
 #include "garnet_vt_h265.h"
 #include "garnet_vt_av1_decode.h"
+#include "garnet_vt_surface_layout.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -1602,10 +1603,9 @@ struct garnet_vcn5_session_slot {
     struct garnet_vcn5_bo fb_bo;
     /* Per-job completion destination */
     void *output_buf;
-    size_t output_buf_bytes;
     uint32_t dst_y_pitch;
     uint32_t dst_uv_pitch;
-    uint32_t dst_chroma_offset;
+    size_t dst_chroma_offset;
     garnet_vcn5_copy_output_fn copy_output_cb;
     garnet_vcn5_release_output_fn release_output_cb;
     void *copy_output_ctx;
@@ -1710,7 +1710,6 @@ static void clear_slot_job_state(struct garnet_vcn5_session_slot *s) {
     s->fence = 0ull;
     s->job_id = 0ull;
     s->output_buf = NULL;
-    s->output_buf_bytes = 0u;
     s->dst_y_pitch = 0u;
     s->dst_uv_pitch = 0u;
     s->dst_chroma_offset = 0u;
@@ -1763,7 +1762,7 @@ static enum garnet_vcn5_status finalize_slot_locked(struct garnet_vcn5_session *
 
     if (!s->is_encode) {
         if (s->target_bo.cpu_ptr != NULL) {
-            if (s->output_buf != NULL && s->output_buf_bytes > 0u) {
+            if (s->output_buf != NULL) {
                 const uint8_t *src = (const uint8_t *)s->target_bo.cpu_ptr;
                 uint8_t *dst = (uint8_t *)s->output_buf;
                 const uint32_t sample_bytes = (s->out_bit_depth >= 10u) ? 2u : 1u;
@@ -1771,28 +1770,20 @@ static enum garnet_vcn5_status finalize_slot_locked(struct garnet_vcn5_session *
                 const uint32_t uv_row_bytes = ((s->out_width + 1u) / 2u) * 2u * sample_bytes;
                 const uint32_t src_y_stride = s->out_y_pitch * sample_bytes;
                 const uint32_t src_uv_stride = s->out_uv_pitch * 2u * sample_bytes;
-                const uint32_t dst_y_stride = s->dst_y_pitch ? s->dst_y_pitch : y_row_bytes;
-                const uint32_t dst_uv_stride = s->dst_uv_pitch ? s->dst_uv_pitch : dst_y_stride;
-                const uint32_t dst_uv_off = s->dst_chroma_offset
-                                                ? s->dst_chroma_offset
-                                                : (dst_y_stride * s->out_height);
+                const size_t dst_y_stride = s->dst_y_pitch;
+                const size_t dst_uv_stride = s->dst_uv_pitch;
+                const size_t dst_uv_off = s->dst_chroma_offset;
                 const uint32_t uv_rows = (s->out_height + 1u) / 2u;
 
                 for (uint32_t r = 0u; r < s->out_height; ++r) {
                     const size_t s_off = (size_t)r * src_y_stride;
                     const size_t d_off = (size_t)r * dst_y_stride;
-                    if (s_off + y_row_bytes <= s->target_bo.size &&
-                        d_off + y_row_bytes <= s->output_buf_bytes) {
-                        memcpy(dst + d_off, src + s_off, y_row_bytes);
-                    }
+                    memcpy(dst + d_off, src + s_off, y_row_bytes);
                 }
                 for (uint32_t r = 0u; r < uv_rows; ++r) {
                     const size_t s_off = (size_t)s->out_chroma_offset + (size_t)r * src_uv_stride;
                     const size_t d_off = (size_t)dst_uv_off + (size_t)r * dst_uv_stride;
-                    if (s_off + uv_row_bytes <= s->target_bo.size &&
-                        d_off + uv_row_bytes <= s->output_buf_bytes) {
-                        memcpy(dst + d_off, src + s_off, uv_row_bytes);
-                    }
+                    memcpy(dst + d_off, src + s_off, uv_row_bytes);
                 }
             } else if (s->copy_output_cb != NULL &&
                        !s->copy_output_cb(s->copy_output_ctx, s->target_bo.cpu_ptr,
@@ -1801,7 +1792,7 @@ static enum garnet_vcn5_status finalize_slot_locked(struct garnet_vcn5_session *
                                           s->out_chroma_offset, s->out_bit_depth)) {
                 final_st = GARNET_VCN5_ERR_WAIT;
             }
-        } else if (s->copy_output_cb != NULL) {
+        } else if (s->output_buf || s->copy_output_cb) {
             final_st = GARNET_VCN5_ERR_WAIT;
         }
     } else {
@@ -2176,6 +2167,33 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_decode(struct garnet_vcn5_ses
         return GARNET_VCN5_ERR_UNSUPPORTED_PROFILE;
     }
 
+    const uint32_t w = job->width ? job->width : session->profile.width;
+    const uint32_t h = job->height ? job->height : session->profile.height;
+    const uint32_t sample_bytes = session->profile.bit_depth >= 10u ? 2u : 1u;
+    if (w > session->profile.width || h > session->profile.height) {
+        if (job->release_output_cb) job->release_output_cb(job->copy_output_ctx);
+        return GARNET_VCN5_ERR_UNSUPPORTED_PROFILE;
+    }
+    struct garnet_vt_layout output = {0};
+    if (job->output_buf) {
+        const uint64_t y_stride = job->y_pitch ? (uint64_t)job->y_pitch * sample_bytes : w * sample_bytes;
+        const uint64_t dst_y = job->output_y_pitch ? job->output_y_pitch : y_stride;
+        const uint64_t uv_stride = job->uv_pitch ? (uint64_t)job->uv_pitch * 2u * sample_bytes : dst_y;
+        const uint64_t dst_uv = job->output_uv_pitch ? job->output_uv_pitch : uv_stride;
+        output = (struct garnet_vt_layout){
+            .format = sample_bytes == 2 ? VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 : VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+            .width = w, .height = h, .bytes = job->output_buf_bytes,
+            .pitch = {(uint32_t)dst_y, (uint32_t)dst_uv},
+        };
+        output.offset[1] = job->output_chroma_offset ? job->output_chroma_offset : job->chroma_offset;
+        if (!output.offset[1]) output.offset[1] = dst_y * h;
+        struct garnet_vt_plane planes[2];
+        if (dst_y > UINT32_MAX || dst_uv > UINT32_MAX || garnet_vt_planes(&output, planes) != 2) {
+            if (job->release_output_cb) job->release_output_cb(job->copy_output_ctx);
+            return GARNET_VCN5_ERR_INVALID_ARG;
+        }
+    }
+
     const int slot_idx = acquire_session_slot(session, job->timeout_ns);
     if (slot_idx < 0) {
         if (job->release_output_cb) job->release_output_cb(job->copy_output_ctx);
@@ -2193,9 +2211,6 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_decode(struct garnet_vcn5_ses
 
     /* Always use exact DPB-matching VCN geometry for target_bo so dpbLumaAlignedSize >=
      * dpbLumaPitch * aligned_h * sample_bytes (garnet_vcn_ring.cpp:929) and DPB DMA stays in bounds. */
-    const uint32_t w = job->width ? job->width : session->profile.width;
-    const uint32_t h = job->height ? job->height : session->profile.height;
-    const uint32_t sample_bytes = (session->profile.bit_depth >= 10u) ? 2u : 1u;
     const uint32_t y_pitch = align_up_u32(w, 256u);
     const uint32_t uv_pitch = y_pitch / 2u;
     const uint32_t aligned_h = align_up_u32(h, 16u);
@@ -2381,10 +2396,9 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_decode(struct garnet_vcn5_ses
     s->fence = fence;
     s->job_id = job_id;
     s->output_buf = job->output_buf;
-    s->output_buf_bytes = job->output_buf_bytes;
-    s->dst_y_pitch = job->output_y_pitch ? job->output_y_pitch : (job->y_pitch ? job->y_pitch * sample_bytes : 0u);
-    s->dst_uv_pitch = job->output_uv_pitch ? job->output_uv_pitch : (job->uv_pitch ? job->uv_pitch * 2u * sample_bytes : 0u);
-    s->dst_chroma_offset = job->output_chroma_offset ? job->output_chroma_offset : job->chroma_offset;
+    s->dst_y_pitch = output.pitch[0];
+    s->dst_uv_pitch = output.pitch[1];
+    s->dst_chroma_offset = (size_t)output.offset[1];
     s->copy_output_cb = job->copy_output_cb;
     s->release_output_cb = job->release_output_cb;
     s->copy_output_ctx = job->copy_output_ctx;

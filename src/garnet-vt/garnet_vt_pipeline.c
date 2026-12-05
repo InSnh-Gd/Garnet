@@ -306,6 +306,15 @@ VkResult garnet_vt_ring_acquire_slot(const struct garnet_video_device *device,
         if (res != VK_SUCCESS) return res;
     }
 
+    return garnet_vt_ring_begin_free_slot(device, ring, video, transfer, outSlot);
+}
+
+VkResult garnet_vt_ring_begin_free_slot(const struct garnet_video_device *device,
+                                        struct garnet_vt_ring *ring, bool video, bool transfer,
+                                        struct garnet_vt_ring_slot **outSlot) {
+    *outSlot = NULL;
+    if (ring->poisoned) return VK_ERROR_DEVICE_LOST;
+    VkResult res = VK_SUCCESS;
     struct garnet_vt_ring_slot *slot = &ring->slots[ring->tail];
     if (slot->state != GARNET_VT_SLOT_FREE) return VK_ERROR_INITIALIZATION_FAILED;
 

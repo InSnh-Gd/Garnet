@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #ifdef GARNET_VA_GVA_WITH_VT
+#include "garnet_va_gva_parameters.h"
 #include <IOSurface/IOSurface.h>
 #include "../garnet-vt/garnet_vt_device.h"
 #include "../garnet-vt/garnet_vt_engine.h"
@@ -55,6 +56,7 @@ struct garnet_apple_vt_dev {
 };
 
 struct garnet_apple_ctx {
+    struct garnet_avd_headers headers;
     struct garnet_va_gva_context_desc desc;
     struct garnet_apple_vt_dev *dev;
     pthread_mutex_t engineLock;
@@ -465,6 +467,7 @@ static int32_t garnet_apple_create_context(void *userCtx,
         cfg.fullRange = (desc->dstFourCC == GARNET_AVD_FOURCC_420F ||
                          desc->dstFourCC == GARNET_AVD_FOURCC_XF20);
         cfg.surfaceOps = garnet_apple_iosurface_ops();
+        cfg.requireVulkan = true;
         const VkResult vr = garnet_vt_decode_engine_create(vtDev, &cfg, &ctx->decodeEngine);
         if (vr != VK_SUCCESS || !ctx->decodeEngine) {
             if (ctx->holdsDecodeRef) {
@@ -612,21 +615,8 @@ static int32_t garnet_apple_submit_command(void *userCtx,
     struct garnet_apple_ctx *ctx = (struct garnet_apple_ctx *)desc->backendContext;
     if (!ctx) return GARNET_AVD_ERR_INVALID_ARG;
 
-    if (desc->route == GARNET_AVD_ROUTE_NV12_POSTPROC) {
-        /* Zero-copy decode writes NV12/P010 directly to the target IOSurface. */
-        pthread_mutex_lock(&dev->lock);
-        uint64_t avdFence = 0ull;
-        struct garnet_apple_fence_entry *fe = vt_dev_alloc_fence_locked(dev, &avdFence);
-        if (!fe) {
-            pthread_mutex_unlock(&dev->lock);
-            return GARNET_AVD_ERR_UNAVAILABLE;
-        }
-        fe->state = GARNET_APPLE_FENCE_RETIRED_OK;
-        fe->ownerCtx = NULL;
-        pthread_mutex_unlock(&dev->lock);
-        *outFence = avdFence;
-        return GARNET_AVD_OK;
-    }
+    /* Chained AVC output is written by decode. A separate conversion needs its own implementation. */
+    if (desc->route == GARNET_AVD_ROUTE_NV12_POSTPROC) return GARNET_AVD_ERR_UNSUPPORTED;
 
     if (desc->route == GARNET_AVD_ROUTE_H264_DECODE ||
         desc->route == GARNET_AVD_ROUTE_HEVC_DECODE) {
@@ -686,15 +676,6 @@ static int32_t garnet_apple_submit_command(void *userCtx,
         memset(&req, 0, sizeof(req));
         req.bitstream = (const uint8_t *)desc->bitstreamData;
         req.bitstreamBytes = desc->bitstreamBytes;
-        /*
-         * AppleGVA delivers Annex-B bitstreams with in-band VPS/SPS/PPS instead
-         * of out-of-band decode-engine configuration; pass nalLengthSize=0 and
-         * sliceOffsets=NULL so garnet-vt's Annex-B scanner auto-initializes the
-         * session on frame 0.
-         */
-        req.nalLengthSize = 0u;
-        req.sliceOffsets = NULL;
-        req.sliceCount = 0u;
         req.outputSurface = &vtSurf;
 
         /* Pre-reserve a fence slot before submitting to VCN so slot exhaustion never orphans GPU work. */
@@ -712,7 +693,38 @@ static int32_t garnet_apple_submit_command(void *userCtx,
 
         uint64_t engineFence = 0ull;
         pthread_mutex_lock(&ctx->engineLock);
-        const VkResult vr = garnet_vt_decode_engine_submit(ctx->decodeEngine, &req, &engineFence);
+        VkResult vr = VK_SUCCESS;
+        struct garnet_avd_headers headers;
+        uint8_t *accessUnit = NULL;
+        if (desc->codecParams) {
+            const bool valid = desc->route == GARNET_AVD_ROUTE_HEVC_DECODE
+                ? garnet_avd_hevc_headers(desc->codecParams, tileW, tileH, ctx->desc.bitDepth, &headers)
+                : garnet_avd_avc_headers(desc->codecParams, tileW, tileH, &headers);
+            if (!valid) {
+                vr = VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            } else {
+                size_t bytes = headers.length[0] + headers.length[1] + headers.length[2];
+                if (!ctx->headers.length[0]) {
+                    accessUnit = malloc(bytes + desc->bitstreamBytes);
+                    if (!accessUnit) vr = VK_ERROR_OUT_OF_HOST_MEMORY;
+                    else {
+                        memcpy(accessUnit, headers.bytes, bytes);
+                        memcpy(accessUnit + bytes, desc->bitstreamData, desc->bitstreamBytes);
+                        req.bitstream = accessUnit;
+                        req.bitstreamBytes = bytes + desc->bitstreamBytes;
+                    }
+                } else if (memcmp(headers.length, ctx->headers.length, sizeof(headers.length)) ||
+                           memcmp(headers.bytes, ctx->headers.bytes, bytes)) {
+                    vr = VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+                }
+            }
+        }
+        if (vr == VK_SUCCESS) vr = garnet_vt_decode_engine_submit(ctx->decodeEngine, &req, &engineFence);
+        if (vr == VK_SUCCESS && accessUnit) {
+            memcpy(ctx->headers.length, headers.length, sizeof(headers.length));
+            memcpy(ctx->headers.bytes, headers.bytes, headers.length[0] + headers.length[1] + headers.length[2]);
+        }
+        free(accessUnit);
         pthread_mutex_unlock(&ctx->engineLock);
         if (ownsSurface) CFRelease(surface);
 

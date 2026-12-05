@@ -445,7 +445,7 @@ VkResult garnet_vt_decode_engine_create(struct garnet_vt_device *device,
         .full_range = config->fullRange,
     };
     enum garnet_vcn5_fallback_reason fbReason = GARNET_VCN5_FALLBACK_NONE;
-    if (garnet_vcn5_session_open(&nativeProf, NULL, &eng->nativeSession, &fbReason) == GARNET_VCN5_OK) {
+    if (!config->requireVulkan && garnet_vcn5_session_open(&nativeProf, NULL, &eng->nativeSession, &fbReason) == GARNET_VCN5_OK) {
         eng->nativeActive = true;
         eng->fallbackReason = GARNET_VCN5_FALLBACK_NONE;
     } else {
