@@ -264,7 +264,7 @@ static void test_gva_registry_boundary(void) {
     assert(!p.publishRendererId && !p.publishCodecTable && !p.publishXDecode && p.codecMask == 0u);
 }
 
-static void test_me_abi_v2_and_native_vcn5_policy(void) {
+static void test_me_abi_v2_policy(void) {
     /* ABI v2.0 resets minor to 0; both garnet_me_abi_version_ok and garnet_gva_abi_ready must accept 2.0
      * while still failing closed on 1.14. */
     assert(garnet_me_abi_version_ok(2u, 0u));
@@ -296,22 +296,6 @@ static void test_me_abi_v2_and_native_vcn5_policy(void) {
     st.abiMinor = 14u;
     assert(!garnet_gva_abi_ready(&st, 7u));
 
-    const uint32_t fullInfo = RDNA4N_CAP_VCN_UNIFIED | RDNA4N_CAP_VCN5_MULTI_SUBMIT;
-    const uint32_t fullVideo = RDNA4N_VIDEO_DECODE | RDNA4N_VIDEO_MULTI_SUBMIT;
-    /* AV1 8-bit and 10-bit non-film-grain route to Native VCN 5.0 when enabled and caps present. */
-    assert(garnet_me_should_try_native_vcn5(GARNET_ME_CODEC_AV1, 8u, false, true, fullInfo, fullVideo, 0u));
-    assert(garnet_me_should_try_native_vcn5(GARNET_ME_CODEC_AV1, 10u, false, true, fullInfo, fullVideo, 0u));
-    /* Kill-switch GARNET_VCN_NATIVE=0 disables native immediately -> Vulkan Video fallback. */
-    assert(!garnet_me_should_try_native_vcn5(GARNET_ME_CODEC_AV1, 8u, false, false, fullInfo, fullVideo, 0u));
-    /* VP9 routes to Vulkan Video fallback. */
-    assert(!garnet_me_should_try_native_vcn5(GARNET_ME_CODEC_VP9, 8u, false, true, fullInfo, fullVideo, 0u));
-    /* Edge profiles (12-bit, film grain) route to Vulkan Video fallback. */
-    assert(!garnet_me_should_try_native_vcn5(GARNET_ME_CODEC_AV1, 12u, false, true, fullInfo, fullVideo, 0u));
-    assert(!garnet_me_should_try_native_vcn5(GARNET_ME_CODEC_AV1, 8u, true, true, fullInfo, fullVideo, 0u));
-    /* Missing ABI v2.0 multi-submit caps or disabled AV1 fuse -> Vulkan Video fallback. */
-    assert(!garnet_me_should_try_native_vcn5(GARNET_ME_CODEC_AV1, 8u, false, true, RDNA4N_CAP_VCN_UNIFIED, fullVideo, 0u));
-    assert(!garnet_me_should_try_native_vcn5(GARNET_ME_CODEC_AV1, 8u, false, true, fullInfo, RDNA4N_VIDEO_DECODE, 0u));
-    assert(!garnet_me_should_try_native_vcn5(GARNET_ME_CODEC_AV1, 8u, false, true, fullInfo, fullVideo, RDNA4N_VIDEO_DISABLE_AV1));
 }
 
 int main(void) {
@@ -321,7 +305,7 @@ int main(void) {
     test_me_frame_outcomes();
     test_gva_version_and_abi_guard();
     test_gva_registry_boundary();
-    test_me_abi_v2_and_native_vcn5_policy();
+    test_me_abi_v2_policy();
     puts("PASS: test-media-ext (all 7 suites)");
     return 0;
 }

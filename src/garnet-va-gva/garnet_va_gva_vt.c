@@ -225,11 +225,14 @@ static IOSurfaceRef resolve_iosurface_target(uint32_t surfaceId, void *surfaceRe
     return NULL;
 }
 
-static pthread_once_t g_xpc_enc_reg_once = PTHREAD_ONCE_INIT;
-static void garnet_va_gva_register_xpc_encoders_once(void) {
+static void garnet_va_gva_register_xpc_vt(void) {
     const char *prog = getprogname();
-    if (!prog || strncmp(prog, "VTEncoderXPCSer", 15u) != 0) return;
-    (void)garnet_vt_register_encoders_v1();
+    if (!prog) return;
+    if (strncmp(prog, "VTDecoderXPCSer", 15u) == 0) {
+        (void)garnet_vt_register_decoders_v1();
+    } else if (strncmp(prog, "VTEncoderXPCSer", 15u) == 0) {
+        (void)garnet_vt_register_encoders_v1();
+    }
 }
 #endif /* GARNET_VA_GVA_WITH_VT */
 
@@ -315,6 +318,13 @@ static bool garnet_apple_probe(void *userCtx,
     *outRendererId = 0u;
     *outAllowEncode = false;
 
+#ifdef GARNET_VA_GVA_WITH_VT
+    /* Idempotent registration when AppleGVA connects inside VideoToolbox's XPC services.
+     * Do this before the probe's kernel checks so a sandboxed decoder service still
+     * gains the rating-1000 decoders even when AppleGVA cannot use the bridge. */
+    garnet_va_gva_register_xpc_vt();
+#endif
+
     char verBuf[64];
     size_t verLen = sizeof(verBuf) - 1u;
     memset(verBuf, 0, sizeof(verBuf));
@@ -371,10 +381,6 @@ static bool garnet_apple_probe(void *userCtx,
             CFRelease(h264EncCaps);
         }
     }
-#ifdef GARNET_VA_GVA_WITH_VT
-    /* Idempotent registration when AppleGVA connects inside VTEncoderXPCService*. */
-    pthread_once(&g_xpc_enc_reg_once, garnet_va_gva_register_xpc_encoders_once);
-#endif
     return true;
 }
 

@@ -782,27 +782,11 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
         .fullRange = fullRange,
     };
 
-    /* Default primary backend: Direct Native VCN 5.0 for AV1 (8/10-bit non-film-grain) when GARNET_VCN_NATIVE != 0. */
-    if (codecType == kCMVideoCodecType_AV1) {
-        const struct garnet_vcn5_profile_desc nativeProf = {
-            .codec = GARNET_VCN5_CODEC_AV1,
-            .direction = GARNET_VCN5_DIR_DECODE,
-            .width = extent.width,
-            .height = extent.height,
-            .bit_depth = state->video.bitDepth,
-            .full_range = fullRange,
-            .film_grain = state->av1Parameters.sequence.flags.film_grain_params_present != 0,
-        };
-        if (garnet_vcn5_session_open(&nativeProf, NULL, &state->nativeVcn, &state->nativeFallback) == GARNET_VCN5_OK) {
-            state->nativeActive = true;
-            state->nativeFallback = GARNET_VCN5_FALLBACK_NONE;
-        } else {
-            state->nativeActive = false;
-        }
-    } else {
-        state->nativeActive = false;
-        state->nativeFallback = GARNET_VCN5_FALLBACK_UNSUPPORTED_PROFILE;
-    }
+    /* RADV Vulkan Video retains the reference pictures needed for inter-frame AV1.
+     * Native AV1 repeats reference pixels after the IDR; keep it off until its DPB
+     * tracking produces software-matching inter frames. */
+    state->nativeActive = false;
+    state->nativeFallback = GARNET_VCN5_FALLBACK_UNSUPPORTED_PROFILE;
 
     pixelBufferManager.pixelBufferAttributes = @{
         (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(cvPixelFormat),
