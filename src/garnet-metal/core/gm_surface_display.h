@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 #define GM_IMPCACHE_WS_CAP          128u
-#define GM_IMPCACHE_APP_CAP         32u
+#define GM_IMPCACHE_APP_CAP         128u
 #define GM_IMPCACHE_IDLE_NS         UINT64_C(2000000000)
 
 #define GM_VS_CACHE_CAP             64u

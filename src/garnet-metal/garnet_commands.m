@@ -6,6 +6,7 @@
 #include "garnet_metal_internal.h"
 #include "garnet_commands_internal.h"
 #include "garnet_pipelines_internal.h"
+#include "garnet_resources_internal.h"
 #include <time.h>
 
 static pthread_mutex_t g_dpPoolMu = PTHREAD_MUTEX_INITIALIZER;
@@ -125,6 +126,7 @@ GARNET_INTERNAL BOOL rdna4_fence_wait_serial(uint64_t serial, uint64_t timeoutNs
     if (!serial) return YES;
     uint64_t start = rdna4_now();
     for (;;) {
+        rdna4_mem_zero_poll();
         if (atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire) >= serial)
             return YES;
         if (gm_vk_is_quarantined(&RDNA4R.coreDev)) return NO;

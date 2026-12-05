@@ -56,6 +56,7 @@ GARNET_INTERNAL_EXTERN RDNA4VramSurfState RDNA4VS;
 
 GARNET_INTERNAL_EXTERN VkResult rdna4_mem_alloc(uint32_t mt, VkMemoryRequirements mr, BOOL map, BOOL dedicated, VkBuffer b, VkImage i, RDNA4Mem *m);
 GARNET_INTERNAL_EXTERN BOOL rdna4_mem_zero_reused(RDNA4Mem *m);
+GARNET_INTERNAL_EXTERN void rdna4_mem_zero_poll(void);
 GARNET_INTERNAL_EXTERN void rdna4_mem_zero_drain(void);
 GARNET_INTERNAL_EXTERN void rdna4_mem_free(RDNA4Mem *m);
 GARNET_INTERNAL_EXTERN BOOL rdna4_linimg_acquire(uint32_t sid, uint32_t w, uint32_t h,

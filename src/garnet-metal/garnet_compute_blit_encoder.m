@@ -1636,10 +1636,35 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
 
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
     [_cb rdna4UseResource:resource usage:usage];
+    if ([resource isKindOfClass:RDNA4Texture.class]) {
+        RDNA4Texture *t = (RDNA4Texture *)resource;
+        if (gm_tex_incompatible_with_async_compute(t)) {
+            if (![self rdna4EnsureGfxForCompute]) return;
+        }
+        const BOOL isCompQ = [_cb rdna4CurrentSegmentIsCompute];
+        rdna4_cb_sync_texture_upload(_cb, _vkCmd, t, isCompQ, _cb ? _cb->_core.cb_id : 0ull);
+        const BOOL writable = ((usage & MTLResourceUsageWrite) != 0u) && rdna4_texture_shader_writable(t);
+        if (writable) {
+            [_cb rdna4IOWritten:t];
+            if ([t rdna4IsDisp]) [_cb rdna4DispNote:t bits:RDNA4DF_W_COMPUTE pso:nil];
+        }
+        const VkImageLayout semLay = writable
+            ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        if (_vkCmd != VK_NULL_HANDLE && ![t rdna4IsTexel] && t->_img != VK_NULL_HANDLE) {
+            if (isCompQ) {
+                rdna4_tex_to_compute(_vkCmd, t, semLay);
+            } else {
+                rdna4_tex_to(_vkCmd, t, semLay);
+            }
+        }
+        if (writable) {
+            rdna4_cb_mark_texture_written(_cb, t);
+        }
+    }
 }
 
 - (void)useResources:(const id<MTLResource> *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage {
-    for (NSUInteger i = 0; i < count; ++i) [_cb rdna4UseResource:resources[i] usage:usage];
+    for (NSUInteger i = 0; i < count; ++i) [self useResource:resources[i] usage:usage];
 }
 
 - (void)useHeap:(id<MTLHeap>)heap {

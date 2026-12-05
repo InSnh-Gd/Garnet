@@ -478,8 +478,9 @@ static VkResult gm_managed_promote_vram_ex(gm_managed_mgr_t *mgr, gm_managed_buf
     atomic_store_explicit(&buf->last_use_ns, now_ns, memory_order_release);
     mgr->promotions_total++;
 
-    /* If host or prior GPU work wrote shadow_buf before promotion, queue full shadow -> vram upload. */
-    if (buf->init_bytes || buf->host_modified || buf->shadow_gpu_written) {
+    /* Queue full shadow -> vram upload when host/GPU wrote shadow_buf or when vram_mem was
+     * recycled from the VRAM pool (so untouched sub-ranges inherit zeroed shadow contents). */
+    if (buf->init_bytes || buf->host_modified || buf->shadow_gpu_written || vmem.reused) {
         const bool was_empty = (buf->dirty.count == 0u);
         int transitioned = garnet_managed_dirty_add(&buf->dirty, buf->length, 0ull, buf->length);
         if (transitioned && was_empty && buf->dirty.count > 0u) {

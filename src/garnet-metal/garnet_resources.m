@@ -164,7 +164,7 @@ static BOOL rdna4_azero_reap_locked(BOOL waitAll, BOOL waitOne, VkResult *faultO
     return YES;
 }
 
-static void rdna4_mem_zero_poll(void) {
+GARNET_INTERNAL void rdna4_mem_zero_poll(void) {
     if (atomic_load_explicit(&g_azeroPending, memory_order_acquire) == 0u) return;
     VkResult fault = VK_SUCCESS;
     pthread_mutex_lock(&g_azeroMu);

@@ -709,6 +709,40 @@ static void test_eager_managed_vram_bda_init_sync_and_pool_improvements(void) {
         assert(mock_vk_assert_no_leaks(&mv));
         mock_vk_destroy(&mv);
     }
+
+    /* 3. Zero-initialized Managed buffer promoted onto recycled VRAM queues full [0, length) upload. */
+    {
+        mock_vk_state_t mv;
+        mock_vk_init(&mv);
+        gm_vk_dispatch_t vk;
+        gm_platform_ops_t plat;
+        mock_vk_fill_dispatch(&vk);
+        mock_vk_fill_platform(&mv, &plat);
+
+        gm_vk_device_t dev;
+        assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+        gm_memory_pool_t pool;
+        gm_memory_pool_init(&pool, &dev, 64ull << 20);
+        gm_managed_mgr_t mgr;
+        gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+
+        gm_managed_buf_t b1, b2;
+        assert(gm_managed_buf_create(&mgr, 128ull << 10, false, NULL, &b1) == VK_SUCCESS);
+        assert(b1.managed_dual && !b1.vram_mem.reused && b1.dirty.count == 0u);
+        gm_managed_buf_destroy(&mgr, &b1, 0ull);
+
+        assert(gm_managed_buf_create(&mgr, 128ull << 10, false, NULL, &b2) == VK_SUCCESS);
+        assert(b2.managed_dual && b2.vram_mem.reused);
+        assert(b2.dirty.count == 1u && b2.dirty.ranges[0].offset == 0ull &&
+               b2.dirty.ranges[0].length == (128ull << 10));
+
+        gm_managed_buf_destroy(&mgr, &b2, 0ull);
+        gm_managed_mgr_destroy(&mgr);
+        gm_memory_pool_destroy(&pool);
+        gm_vk_device_close(&dev);
+        assert(mock_vk_assert_no_leaks(&mv));
+        mock_vk_destroy(&mv);
+    }
 }
 
 int main(void) {

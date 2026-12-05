@@ -1297,6 +1297,8 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
         cur, isWrite ? 1 : 0, RDNA4R.unifiedLayouts ? 1 : 0, &targetLay);
     if (act == GARNET_HIC_LAY_FALLBACK) return NO;
 
+    /* Always drain pending async recycled-VRAM zero-fills before CPU host image transitions or copies. */
+    rdna4_mem_zero_drain();
     /* Drain in-flight GPU work before host transition/transfer when the image may be in use. */
     if (cur != VK_IMAGE_LAYOUT_UNDEFINED || root->_gpuDirty || root->_writtenDirty || !isWrite) {
         const uint64_t subSer = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
@@ -1398,7 +1400,8 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                         hicAcq = (hicMt >= 0 && rdna4_mem_alloc((uint32_t)hicMt, hicMr, NO, NO,
                                                                 VK_NULL_HANDLE, hicImg, &_mem) == VK_SUCCESS);
                     }
-                    if (hicAcq && vk->bind_image_memory(RDNA4R.dev, hicImg, _mem.mem, _mem.off) == VK_SUCCESS) {
+                    if (hicAcq && rdna4_mem_zero_reused(&_mem) &&
+                        vk->bind_image_memory(RDNA4R.dev, hicImg, _mem.mem, _mem.off) == VK_SUCCESS) {
                         image = hicImg;
                         plan.create.usage = hicCi.usage;
                         _vkUsage = hicCi.usage;
@@ -1480,7 +1483,7 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                 if (!acquired && dedicated && !requiresDedicated) {
                     acquired = (mt >= 0 && rdna4_mem_alloc((uint32_t)mt, mr, NO, NO, VK_NULL_HANDLE, image, &_mem) == VK_SUCCESS);
                 }
-                if (!acquired || (_sm == MTLStorageModePrivate && !rdna4_mem_zero_reused(&_mem)) ||
+                if (!acquired || (!_memoryless && !rdna4_mem_zero_reused(&_mem)) ||
                     vk->bind_image_memory(RDNA4R.dev, image, _mem.mem, _mem.off) != VK_SUCCESS) {
                     rdna4_mem_free(&_mem);
                     vk->destroy_image(RDNA4R.dev, image, NULL);
