@@ -30,7 +30,7 @@ The release installer bundles firmware for both Navi 44 and Navi 48 and picks th
 ## Known limits
 
 - **Untested cards**: RX 9060 XT 8 GB and the RX 9070 series (`1002:7550`) have not finished physical hardware testing yet.
-- **Experimental display and audio features**: DisplayPort/HDMI audio (`garnet-audio=1`), VRR/FreeSync (`garnet-vrr=1`), 2:1 ODM combine (`garnet-odm=1`), DisplayPort MST (`garnet-mst=1`), and HDMI 2.1 FRL modesetting (`garnet-hdmi-frl=1`) are opt-in and pending live hardware verification. Multi-display beyond two outputs is still experimental.
+- **Experimental display and audio features**: DisplayPort/HDMI audio (default on; `garnet-audio=0` disables it), VRR/FreeSync (`garnet-vrr=1`), 2:1 ODM combine (`garnet-odm=1`), DisplayPort MST (`garnet-mst=1`), and HDMI 2.1 FRL modesetting (`garnet-hdmi-frl=1`) are pending live hardware verification. Multi-display beyond two outputs is still experimental.
 - **Optional compute APIs**: The standalone OpenCL 3.0 ICD (`src/garnet-opencl`) runs over Vulkan 1.4 and is pending live macOS hardware verification. Apple Silicon-specific Metal families (`Apple1` to `Apple10`) remain out of scope.
 
 ## Installation
@@ -160,7 +160,7 @@ To build with `AMFIAnchor` signing instead of ad-hoc (`amfi=0x80`), create an ou
 - **Hardware targets**: Navi 44 (`1002:7590`, `gfx1200`, `GC 12.0.0`, `MP0 14.0.2`, `SDMA 7.0.0`); Navi 48 (`1002:7550`, `gfx1201`, `GC 12.0.1`, `MP0 14.0.3`, `SDMA 7.0.1`).
 - **Optional and emergency boot arguments** (not needed for normal operation):
   - Disable switches: `garnet=0` (`Garnet.kext`), `garnet-aux=0` (`GarnetAccel.kext`), `garnet-rebar-compat=0` (Full-BAR helper), `garnet-watchdog=0` (boot watchdog), `garnet-apps=0` (Metal limited to `WindowServer`), `garnet-vcn=0` (hardware video), `garnet-vt=0` (VideoToolbox routing).
-  - Opt-in features: `garnet-apps-allowlist=1` (strict app allowlist), `garnet-hdradv=1` + `garnet-hdr10=1` (DP 1.4 HDR10), `garnet-dual-display=1` (experimental DP + HDMI dual display), `garnet-audio=1` (experimental DP/HDMI audio), `garnet-vrr=1` (experimental VRR/FreeSync), `garnet-odm=1` (experimental 2:1 ODM combine), `garnet-mst=1` (experimental DP MST), `garnet-hdmi-frl=1` (experimental HDMI 2.1 FRL modeset), `garnet-gva=1` (legacy AppleGVA), `garnet-s3=1` (ACPI S3 sleep; default `garnet-s3=0` prevents macOS 26 idle-sleep blanking), `garnet-runpm=1` (runtime PM BAMACO/BACO), `garnet-pat-wc=1` (IA32_PAT write-combining).
+  - Opt-in features: `garnet-apps-allowlist=1` (strict app allowlist), `garnet-hdradv=1` + `garnet-hdr10=1` (DP 1.4 HDR10), `garnet-dual-display=1` (experimental DP + HDMI dual display), `garnet-audio=0` (disable default-on DP/HDMI audio), `garnet-vrr=1` (experimental VRR/FreeSync), `garnet-odm=1` (experimental 2:1 ODM combine), `garnet-mst=1` (experimental DP MST), `garnet-hdmi-frl=1` (experimental HDMI 2.1 FRL modeset), `garnet-gva=1` (legacy AppleGVA), `garnet-s3=1` (ACPI S3 sleep; default `garnet-s3=0` prevents macOS 26 idle-sleep blanking), `garnet-runpm=1` (runtime PM BAMACO/BACO), `garnet-pat-wc=1` (IA32_PAT write-combining).
   - Userspace toggles: `GARNET_METAL4=0` disables Metal 4; `GARNET_METALFX_BACKEND=apple` reverts to Apple MetalFX.
 - **More documentation**: [BUILDING.md](BUILDING.md) · [docs/README.md](docs/README.md) · [GLOSSARY.md](GLOSSARY.md) · [CHANGES.md](CHANGES.md) · [tools/rdna4/README.md](tools/rdna4/README.md).
 

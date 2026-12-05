@@ -535,6 +535,19 @@ inline void buildIec60958Status(uint32_t sampleRateHz, uint8_t bitsPerSample,
 	if (outCs1) *outCs1 = wlCode;
 }
 
+inline uint8_t rateBitForHz(uint32_t sampleRateHz) {
+	switch (sampleRateHz) {
+		case 32000u:  return kRateBit32k;
+		case 44100u:  return kRateBit44k1;
+		case 48000u:  return kRateBit48k;
+		case 88200u:  return kRateBit88k2;
+		case 96000u:  return kRateBit96k;
+		case 176400u: return kRateBit176k4;
+		case 192000u: return kRateBit192k;
+		default:      return 0u;
+	}
+}
+
 // Select a preferred LPCM sample rate supported by the sink (prefers 48 kHz -> 44.1 kHz -> 32 kHz -> 96 kHz).
 inline uint32_t choosePreferredSampleRate(const EdidAudioCaps &caps) {
 	if (!caps.audioSupported) return 0u;
@@ -604,7 +617,9 @@ inline ProgramResult configureDisplayAudio(const AudioHw &hw, const rdna4aux::Ac
 	} else {
 		cfg.sampleRateHz = choosePreferredSampleRate(caps);
 		cfg.channels = (caps.maxChannels >= 2u && caps.maxChannels <= 8u) ? caps.maxChannels : 2u;
-		cfg.bitsPerSample = (caps.lpcmBitMask & 0x04u) ? 24u : ((caps.lpcmBitMask & 0x02u) ? 20u : 16u);
+		// The HDA shared-memory HAL path supplies S16 frames, so keep the
+		// IEC 60958 word length in lockstep even if the sink accepts more.
+		cfg.bitsPerSample = 16u;
 		cfg.speakerAlloc = caps.speakerAlloc ? caps.speakerAlloc : 0x01u;
 		cfg.endpoint = selectEndpointForOutput(out);
 	}
@@ -652,8 +667,10 @@ inline ProgramResult configureDisplayAudio(const AudioHw &hw, const rdna4aux::Ac
 	if (!hw.wrSeg2(hw.cookie, kSeg2Afmt0Iec60958_0 + db, cs0)) return res;
 	if (!hw.wrSeg2(hw.cookie, kSeg2Afmt0Iec60958_1 + db, cs1)) return res;
 
-	// Enable active channel mask in AFMT_AUDIO_PACKET_CONTROL2 (2ch=0x03, 6ch=0x3f, 8ch=0xff).
-	const uint32_t chPairs = (cfg.channels >= 8u) ? 0xffu : ((cfg.channels >= 6u) ? 0x3fu : 0x03u);
+	// Enable active channel mask in AFMT_AUDIO_PACKET_CONTROL2 (2ch=0x03, 4ch=0x0f, 6ch=0x3f, 8ch=0xff).
+	const uint32_t chPairs = (cfg.channels >= 8u)
+	                             ? 0xffu
+	                             : ((cfg.channels >= 6u) ? 0x3fu : ((cfg.channels >= 4u) ? 0x0fu : 0x03u));
 	const uint32_t pkt2Prev = hw.rdSeg2(hw.cookie, kSeg2Afmt0PktCtrl2 + db);
 	if (pkt2Prev != 0xffffffffu) {
 		(void)hw.wrSeg2(hw.cookie, kSeg2Afmt0PktCtrl2 + db,

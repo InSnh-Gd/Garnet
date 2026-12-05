@@ -26,6 +26,7 @@
 #include "dcn/dcn41_dpms_pure.h"
 #include "dcn/dcn41_i2c_aux_xfer.hpp"
 #include "dcn/dcn41_modeset.h"
+#include "dcn/GarnetAudioRate.h"
 #include "dcn/dcn_audio.h"
 #include "dcn/dcn_hdmi_modeset.h"
 #include "dcn/dcn_multihead.h"
@@ -248,6 +249,72 @@ void AMDGarnetPrimaryFramebuffer::teardownAudioAndVrrLocked(GarnetDriver *driver
                                   : 0u;
         rdna4dcn::vrrTeardown(this, fVrr, msHw, fActiveOutput, vTot, reason);
     }
+}
+
+IOReturn AMDGarnetPrimaryFramebuffer::message(UInt32 type, IOService *provider, void *argument) {
+    if (type != kGarnetAudioSetRateMessage) {
+        return IOFramebuffer::message(type, provider, argument);
+    }
+    if (!provider || !provider->getProperty("Garnet,HDAVersion")) {
+        return kIOReturnNotPrivileged;
+    }
+    const auto *req = static_cast<const GarnetAudioRateRequest *>(argument);
+    if (!req || req->magic != kGarnetAudioRateMagic ||
+        req->version != kGarnetAudioRateVersion || !fFbLock) {
+        return kIOReturnBadArgument;
+    }
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
+        return kIOReturnNotReady;
+    }
+    IOLockLock(fFbLock);
+    const bool ok = applyAudioRateLocked(req->sample_rate_hz, req->channels, req->endpoint);
+    IOLockUnlock(fFbLock);
+    return ok ? kIOReturnSuccess : kIOReturnNotReady;
+}
+
+bool AMDGarnetPrimaryFramebuffer::applyAudioRateLocked(uint32_t rate_hz, uint32_t channels,
+                                                       uint32_t endpoint) {
+    if (!fAudio.gateEnabled || !fActiveOutput.found ||
+        !fAudio.caps.audioSupported || channels < 2u || channels > 8u ||
+        (channels & 1u) != 0u) {
+        return false;
+    }
+    const uint8_t rate_bit = rdna4audio::rateBitForHz(rate_hz);
+    if (rate_bit == 0u || (fAudio.caps.lpcmRateMask & rate_bit) == 0u) return false;
+    if (endpoint == 0xFFFFFFFFu) endpoint = fAudio.endpoint;
+    if (endpoint != fAudio.endpoint || endpoint >= rdna4audio::kMaxAzaliaEndpoints) {
+        return false;
+    }
+
+    GarnetDriver *drv = retainOwnerDriver();
+    if (!drv) return false;
+    if (rdna4dcn::bind(drv) != 0u) {
+        drv->release();
+        return false;
+    }
+    rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+    if (!txn.ok) {
+        drv->release();
+        return false;
+    }
+    rdna4edidmodes::DetailedTiming timing {};
+    if (!rdna4fbprimary::modeForId(fModes, fCurrentMode, &timing)) {
+        drv->release();
+        return false;
+    }
+    PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-audio-rate",
+                             fMaxDispClkKhz, fMaxDppClkKhz };
+    const rdna4audio::AudioHw audHw = make_audio_hw(&cookie);
+    rdna4audio::AudioConfig cfg {};
+    cfg.sampleRateHz = rate_hz;
+    cfg.channels = static_cast<uint8_t>(channels);
+    cfg.bitsPerSample = 16u;
+    cfg.speakerAlloc = fAudio.caps.speakerAlloc ? fAudio.caps.speakerAlloc : 0x01u;
+    cfg.endpoint = endpoint;
+    const bool ok = rdna4dcn::audioApply(this, fAudio, audHw, fActiveOutput,
+                                         timing.pixelClockHz, fTrainedLinkRate, &cfg);
+    drv->release();
+    return ok;
 }
 
 IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {

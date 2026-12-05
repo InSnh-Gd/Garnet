@@ -30,7 +30,7 @@ Garnet 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon RX 9000 系列（
 ## 已知限制
 
 - **部分显卡待实机验证**：RX 9060 XT 8 GB 以及 RX 9070 系列（`1002:7550`）尚未完成物理机测试。
-- **实验性显示与音频功能**：DisplayPort/HDMI 音频（`garnet-audio=1`）、VRR/FreeSync（`garnet-vrr=1`）、2:1 ODM 合并（`garnet-odm=1`）、DP MST 菊花链（`garnet-mst=1`）和 HDMI 2.1 FRL 模式切换（`garnet-hdmi-frl=1`）均为手动开启项，尚待实机验证；三屏及以上输出仍处于实验阶段。
+- **实验性显示与音频功能**：DisplayPort/HDMI 音频（默认开启；`garnet-audio=0` 可关闭）、VRR/FreeSync（`garnet-vrr=1`）、2:1 ODM 合并（`garnet-odm=1`）、DP MST 菊花链（`garnet-mst=1`）和 HDMI 2.1 FRL 模式切换（`garnet-hdmi-frl=1`）尚待实机验证；三屏及以上输出仍处于实验阶段。
 - **其他计算接口**：基于 Vulkan 1.4 的独立 OpenCL 3.0 ICD（`src/garnet-opencl`）尚待 macOS 实机验证；Apple Silicon 专属 Metal 特性族（`Apple1` 到 `Apple10`）不在支持范围内。
 
 ## 安装指南
@@ -160,7 +160,7 @@ tools/rdna4/build-release-dmg.sh OUT_DIR
 - **芯片目标参考**：Navi 44（`1002:7590`，`gfx1200`、`GC 12.0.0`、`MP0 14.0.2`、`SDMA 7.0.0`）；Navi 48（`1002:7550`，`gfx1201`、`GC 12.0.1`、`MP0 14.0.3`、`SDMA 7.0.1`）。
 - **可选与应急启动参数**（正常开机无需填写）：
   - 关闭开关：`garnet=0`（`Garnet.kext`）、`garnet-aux=0`（`GarnetAccel.kext`）、`garnet-rebar-compat=0`（Full-BAR 辅助）、`garnet-watchdog=0`（看门狗）、`garnet-apps=0`（仅 `WindowServer` 启用 Metal）、`garnet-vcn=0`（硬件视频）、`garnet-vt=0`（VideoToolbox 路由）。
-  - 可选实验开关：`garnet-apps-allowlist=1`（严格应用白名单）、`garnet-hdradv=1` + `garnet-hdr10=1`（DP 1.4 HDR10）、`garnet-dual-display=1`（实验性 DP + HDMI 双屏）、`garnet-audio=1`（实验性 DP/HDMI 音频）、`garnet-vrr=1`（实验性 VRR/FreeSync）、`garnet-odm=1`（实验性 2:1 ODM 合并）、`garnet-mst=1`（实验性 DP MST）、`garnet-hdmi-frl=1`（实验性 HDMI 2.1 FRL 模式切换）、`garnet-gva=1`（传统 AppleGVA）、`garnet-s3=1`（ACPI S3 睡眠，默认 `garnet-s3=0` 阻止 macOS 26 空闲休眠黑屏）、`garnet-runpm=1`（运行时电源管理 BAMACO/BACO）、`garnet-pat-wc=1`（IA32_PAT 写合并）。
+  - 可选实验开关：`garnet-apps-allowlist=1`（严格应用白名单）、`garnet-hdradv=1` + `garnet-hdr10=1`（DP 1.4 HDR10）、`garnet-dual-display=1`（实验性 DP + HDMI 双屏）、`garnet-audio=0`（关闭默认开启的 DP/HDMI 音频）、`garnet-vrr=1`（实验性 VRR/FreeSync）、`garnet-odm=1`（实验性 2:1 ODM 合并）、`garnet-mst=1`（实验性 DP MST）、`garnet-hdmi-frl=1`（实验性 HDMI 2.1 FRL 模式切换）、`garnet-gva=1`（传统 AppleGVA）、`garnet-s3=1`（ACPI S3 睡眠，默认 `garnet-s3=0` 阻止 macOS 26 空闲休眠黑屏）、`garnet-runpm=1`（运行时电源管理 BAMACO/BACO）、`garnet-pat-wc=1`（IA32_PAT 写合并）。
   - 用户态环境变量：`GARNET_METAL4=0` 关闭 Metal 4；`GARNET_METALFX_BACKEND=apple` 回退苹果原版 MetalFX。
 - **更多文档**：[BUILDING.md](BUILDING.md) · [docs/README.md](docs/README.md) · [GLOSSARY.md](GLOSSARY.md) · [CHANGES.md](CHANGES.md) · [tools/rdna4/README.md](tools/rdna4/README.md)。
 

@@ -59,6 +59,7 @@ TESTS += $(BUILD)/vbios_rom_test
 TESTS += $(BUILD)/atom_exec_test
 TESTS += $(BUILD)/garnet_timestamp_test
 TESTS += $(BUILD)/dcn_audio_test
+TESTS += $(BUILD)/hda_controller_test
 TESTS += $(BUILD)/dcn_vrr_test
 TESTS += $(BUILD)/fw_vfs_loader_test
 TESTS += $(BUILD)/syskc_latebind_test
@@ -505,6 +506,9 @@ $(BUILD)/garnet_timestamp_test: garnet_timestamp_test.cpp $(SRC)/amd/garnet_time
 
 $(BUILD)/dcn_audio_test: dcn_audio_test.cpp $(SRC)/dcn/dcn_audio_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn_audio_test.cpp -o $@
+
+$(BUILD)/hda_controller_test: hda_controller_test.cpp $(SRC)/dcn/hda_controller_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) hda_controller_test.cpp -o $@
 
 $(BUILD)/dcn_vrr_test: dcn_vrr_test.cpp $(SRC)/dcn/dcn_vrr_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn_vrr_test.cpp -o $@

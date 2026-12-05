@@ -16,15 +16,17 @@ OPT_CFLAGS := -march=x86-64-v3 -flto=thin
 OPT_LDFLAGS := -flto=thin -Wl,-cache_path_lto,$(BUILD)/.lto-cache
 endif
 
-HOST_CFLAGS := -std=c11 -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer -I.
+HOST_CFLAGS := -std=c11 -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer -I. -I../garnet/src/dcn
 ASAN_FLAGS := -fsanitize=address,undefined -fno-sanitize-recover=all
 
 MACOS_CFLAGS := -target $(TARGET) $(CPPFLAGS) -I. $(CFLAGS) \
-	-std=c11 -O2 $(OPT_CFLAGS) -Wall -Wextra -Werror -fvisibility=hidden
+	-std=c11 -O2 $(OPT_CFLAGS) -Wall -Wextra -Werror -fvisibility=hidden \
+	-I../garnet/src/dcn
 
 CORE_SRCS := garnet_display_audio_core.c
 CORE_HDRS := garnet_display_audio_core.h
 PLUGIN_SRCS := GarnetDisplayAudioPlugIn.c $(CORE_SRCS)
+HDA_HDRS := garnet_display_audio_hda_pure.h ../garnet/src/dcn/GarnetHDAUABI.h
 
 DRIVER := $(BUILD)/GarnetDisplayAudio.driver
 EXEC := $(DRIVER)/Contents/MacOS/GarnetDisplayAudio
@@ -46,13 +48,18 @@ $(BUILD)/test_display_audio_zero_alloc: tests/test_display_audio_core.c $(CORE_S
 		-Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free \
 		tests/test_display_audio_core.c $(CORE_SRCS) -lm -o "$@"
 
+$(BUILD)/test_display_audio_hda: tests/test_display_audio_hda.c garnet_display_audio_hda_pure.h ../garnet/src/dcn/GarnetHDAUABI.h | $(BUILD)
+	$(CC) $(HOST_CFLAGS) $(ASAN_FLAGS) tests/test_display_audio_hda.c -o "$@"
+
 ifeq ($(UNAME_S),Linux)
-host-test: $(BUILD)/test_display_audio_core $(BUILD)/test_display_audio_zero_alloc
+host-test: $(BUILD)/test_display_audio_core $(BUILD)/test_display_audio_zero_alloc $(BUILD)/test_display_audio_hda
 	"$(BUILD)/test_display_audio_core"
 	"$(BUILD)/test_display_audio_zero_alloc"
+	"$(BUILD)/test_display_audio_hda"
 else
-host-test: $(BUILD)/test_display_audio_core
+host-test: $(BUILD)/test_display_audio_core $(BUILD)/test_display_audio_hda
 	"$(BUILD)/test_display_audio_core"
+	"$(BUILD)/test_display_audio_hda"
 endif
 
 test: host-test
@@ -61,7 +68,7 @@ driver: bundle
 
 bundle: $(DRIVER)
 
-$(DRIVER): $(PLUGIN_SRCS) $(CORE_HDRS) Info.plist Makefile
+$(DRIVER): $(PLUGIN_SRCS) $(CORE_HDRS) $(HDA_HDRS) Info.plist Makefile
 	rm -rf "$(DRIVER)"
 	mkdir -p "$(DRIVER)/Contents/MacOS" "$(DRIVER)/Contents/Resources" "$(BUILD)/.lto-cache"
 	cp Info.plist "$(DRIVER)/Contents/Info.plist"

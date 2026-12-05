@@ -65,7 +65,8 @@ class AMDGarnetPrimaryFramebuffer : public IOFramebuffer {
     OSDeclareDefaultStructors(AMDGarnetPrimaryFramebuffer)
 
 public:
-    // Exact IOFramebuffer overrides ONLY (zero new virtual methods -> exact 350-slot vtable).
+    // Exact IOFramebuffer/IOService overrides only (no new virtual slots).
+    IOReturn message(UInt32 type, IOService *provider, void *argument = NULL) APPLE_KEXT_OVERRIDE;
     IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
     bool       start(IOService *provider) APPLE_KEXT_OVERRIDE;
     void       stop(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -178,6 +179,7 @@ private:
     void     syncHdr10SignalingLocked(bool *outHdrChanged, bool *outHdrActive);
     void     syncAudioAndVrrLocked(GarnetDriver *driver, const rdna4edidmodes::DetailedTiming &timing);
     void     teardownAudioAndVrrLocked(GarnetDriver *driver, const char *reason);
+    bool     applyAudioRateLocked(uint32_t rate_hz, uint32_t channels, uint32_t endpoint);
 
     // FAMS2, DET, UCLK pin/watchdog, DPMS, idle sleep (GarnetPrimaryFbFams2Pm.cpp)
     void     initForPM();

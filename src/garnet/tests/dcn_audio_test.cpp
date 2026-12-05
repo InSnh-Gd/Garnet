@@ -432,6 +432,29 @@ void testHardwareProgramAndTeardownMatrix() {
 			}
 		}
 	}
+
+	// Verify 4-channel override enables all 4 channels (0x0f << 8) and 16-bit IEC 60958 word length.
+	{
+		MockAudioRegs mock {};
+		rdna4aux::ActiveOutput out {};
+		out.found = true;
+		out.isDp = true;
+		out.otg = 1u;
+		out.dig = 1u;
+		out.link = 1u;
+		const uint32_t db = 1u * rdna4audio::kSeg2DigStride;
+		const rdna4audio::AudioHw hw { &mock, mockRdSeg2, mockWrSeg2, mockWrAzalia };
+		rdna4audio::AudioConfig cfg4 {};
+		cfg4.sampleRateHz = 96000u;
+		cfg4.channels = 4u;
+		cfg4.bitsPerSample = 16u;
+		cfg4.speakerAlloc = 0x07u;
+		cfg4.endpoint = 1u;
+		const auto r4 = rdna4audio::configureDisplayAudio(hw, out, caps, 594000000ULL, 0x1eu, &cfg4);
+		assert(r4.ok && r4.sampleRateHz == 96000u);
+		assert(((mock.regs[rdna4audio::kSeg2Afmt0PktCtrl2 + db] >> 8) & 0xffu) == 0x0fu);
+		assert(mock.regs[rdna4audio::kSeg2Afmt0Iec60958_1 + db] == 0x02u);
+	}
 }
 
 }  // namespace

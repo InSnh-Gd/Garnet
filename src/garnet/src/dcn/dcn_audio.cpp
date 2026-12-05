@@ -77,7 +77,8 @@ void audioRefreshCapabilities(IOService *fb, AudioRuntimeState &st,
 
 bool audioApply(IOService *fb, AudioRuntimeState &st,
                 const rdna4audio::AudioHw &hw, const rdna4aux::ActiveOutput &out,
-                uint64_t pixelClockHz, uint8_t dpLinkRateCode) {
+                uint64_t pixelClockHz, uint8_t dpLinkRateCode,
+                const rdna4audio::AudioConfig *overrideCfg) {
 	if (!st.gateEnabled) {
 		audioPublishProperties(fb, st);
 		return false;
@@ -89,8 +90,26 @@ bool audioApply(IOService *fb, AudioRuntimeState &st,
 		return false;
 	}
 
+	rdna4audio::AudioConfig savedCfg {};
+	const rdna4audio::AudioConfig *effectiveCfg = overrideCfg;
+	if (!effectiveCfg && st.hasOverride) {
+		const uint8_t rateBit = rdna4audio::rateBitForHz(st.overrideRateHz);
+		if (rateBit != 0u && (st.caps.lpcmRateMask & rateBit) != 0u &&
+		    st.overrideChannels >= 2u && st.overrideChannels <= st.caps.maxChannels) {
+			savedCfg.sampleRateHz = st.overrideRateHz;
+			savedCfg.channels = st.overrideChannels;
+			savedCfg.bitsPerSample = 16u;
+			savedCfg.speakerAlloc = st.caps.speakerAlloc ? st.caps.speakerAlloc : 0x01u;
+			savedCfg.endpoint = rdna4audio::selectEndpointForOutput(out);
+			effectiveCfg = &savedCfg;
+		} else {
+			st.hasOverride = false;
+		}
+	}
+
 	const rdna4audio::ProgramResult r =
-	    rdna4audio::configureDisplayAudio(hw, out, st.caps, pixelClockHz, dpLinkRateCode);
+	    rdna4audio::configureDisplayAudio(hw, out, st.caps, pixelClockHz,
+	                                      dpLinkRateCode, effectiveCfg);
 	if (!r.ok) {
 		st.active = false;
 		snprintf(st.stateText, sizeof(st.stateText),
@@ -99,6 +118,11 @@ bool audioApply(IOService *fb, AudioRuntimeState &st,
 		return false;
 	}
 
+	if (overrideCfg) {
+		st.hasOverride = true;
+		st.overrideRateHz = overrideCfg->sampleRateHz;
+		st.overrideChannels = overrideCfg->channels;
+	}
 	st.active = true;
 	st.azaliaProgrammed = r.azaliaProgrammed;
 	st.endpoint = r.endpoint;
@@ -108,16 +132,18 @@ bool audioApply(IOService *fb, AudioRuntimeState &st,
 	st.acrCts = r.acrCts;
 	st.dpAudN = r.dpAudN;
 
+	const uint32_t activeChannels = effectiveCfg ? effectiveCfg->channels
+	                                             : st.caps.maxChannels;
 	if (out.isDp) {
 		snprintf(st.stateText, sizeof(st.stateText),
 		         "active (DP DIG%u EP%u %uHz %uch N=0x%x eld=%zuB)",
 		         r.dig, r.endpoint, r.sampleRateHz,
-		         static_cast<unsigned>(st.caps.maxChannels), r.dpAudN, st.eld.length);
+		         static_cast<unsigned>(activeChannels), r.dpAudN, st.eld.length);
 	} else {
 		snprintf(st.stateText, sizeof(st.stateText),
 		         "active (HDMI DIG%u EP%u %uHz %uch N=%u CTS=%u eld=%zuB)",
 		         r.dig, r.endpoint, r.sampleRateHz,
-		         static_cast<unsigned>(st.caps.maxChannels), r.acrN, r.acrCts, st.eld.length);
+		         static_cast<unsigned>(activeChannels), r.acrN, r.acrCts, st.eld.length);
 	}
 	::amdgpu::rdna4_logf("primaryfb: display audio %s (azalia=%u)",
 	                     st.stateText, r.azaliaProgrammed ? 1u : 0u);
