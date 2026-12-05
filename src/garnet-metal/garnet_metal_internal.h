@@ -1153,6 +1153,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
 - (BOOL)rdna4TexelWritable;
 - (RDNA4Buffer *)rdna4TexelBuffer;
 - (NSUInteger)rdna4Samples;
+- (void)gmPopulateDescFields:(MTLTextureDescriptor *)descriptor heap:(RDNA4Heap *)heap;
 - (NSUInteger)rdna4Layers;
 - (BOOL)isCompressed;
 - (BOOL)isSparse;

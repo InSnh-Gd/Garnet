@@ -191,6 +191,7 @@ static void run_ml_test(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
         err = nil;
         id<MTL4MachineLearningPipelineState> pso =
             [compiler newMachineLearningPipelineStateWithDescriptor:mlDesc error:&err];
+        if (err) fprintf(stderr, "METAL4_ML compile error: %s\n", err.description.UTF8String);
         require(pso != nil && err == nil, "newMachineLearningPipelineStateWithDescriptor failed");
         require(pso.device == device && [pso.label isEqualToString:@"tiny_mul2"], "ML pipeline metadata mismatch");
         require(pso.reflection != nil && pso.reflection.bindings.count == 2, "ML pipeline reflection bindings mismatch");

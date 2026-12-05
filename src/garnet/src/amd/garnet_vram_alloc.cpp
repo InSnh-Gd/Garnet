@@ -424,10 +424,15 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
         const IOReturn arc = gtt_alloc_pages(p.size, &gmd, &pages, &pageCount);
 
         IOLockLock(s->lock);
+        const bool sessionAlive = session_unchanged(savedId, s->id) && s->open;
+        IOReturn publishRc = sessionAlive ? gpu_gate(s) : kIOReturnAborted;
+        if (publishRc == kIOReturnSuccess && would_exceed(s->gttBytes, p.size, lim.cap)) {
+            publishRc = kIOReturnNoMemory;
+        }
         {
             ScopedLock vp(gVramPoolLock);
             gSysPendingBytes = gSysPendingBytes >= p.size ? (gSysPendingBytes - p.size) : 0ull;
-            if (arc == kIOReturnSuccess && session_unchanged(savedId, s->id) && s->open && !n1c_hung()) {
+            if (arc == kIOReturnSuccess && publishRc == kIOReturnSuccess) {
                 gSysHeldBytes += p.size;
             }
         }
@@ -435,11 +440,11 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
             IOLockUnlock(s->lock);
             return arc;
         }
-        if (!session_unchanged(savedId, s->id) || !s->open || n1c_hung()) {
+        if (publishRc != kIOReturnSuccess) {
             DetachedSysMem d { gmd, nullptr, pages, pageCount, 0ull, false };
             IOLockUnlock(s->lock);
             detached_sys_release(d, kRelNormal);
-            return kIOReturnAborted;
+            return publishRc;
         }
         const uint32_t handle = session_alloc_bo_handle(s);
         if (handle == 0u) {

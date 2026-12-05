@@ -732,7 +732,8 @@ static void test_compiler_linking_stitching_specialization(CertCtx *ctx) {
 
         id<MTLFunctionHandle> hVis = [dynPso functionHandleWithBinaryFunction:binVis];
         id<MTLFunctionHandle> hStitch = [dynPso functionHandleWithBinaryFunction:binStitched];
-        require_ok(hVis && hStitch, "functionHandleWithBinaryFunction: returned nil");
+        require_ok(hVis != nil, "functionHandleWithBinaryFunction: cert_bias.bin returned nil");
+        require_ok(hStitch != nil, "functionHandleWithBinaryFunction: cert_stitched.bin returned nil");
 
         MTLVisibleFunctionTableDescriptor *vftDesc = [MTLVisibleFunctionTableDescriptor new];
         vftDesc.functionCount = 2;

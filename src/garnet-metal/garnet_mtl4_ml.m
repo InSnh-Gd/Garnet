@@ -426,15 +426,44 @@ GARNET_INTERNAL id<MTL4MachineLearningPipelineState> _Nullable rdna4_mtl4_ml_pip
     if (!executable)
         return rdna4_ml_error(error, @"Failed to initialize MPSGraphExecutable from .mtlpackage");
 
+    NSArray<id<MTLBinding>> *nativeBindings = nil;
+    SEL libReflSel = sel_registerName("reflectionForFunctionWithName:");
+    if ([library respondsToSelector:libReflSel]) {
+        id nativeRefl = ((id (*)(id, SEL, id))objc_msgSend)(library, libReflSel, fnName);
+        if ([nativeRefl respondsToSelector:@selector(bindings)])
+            nativeBindings = [(MTL4MachineLearningPipelineReflection *)nativeRefl bindings];
+    }
+
     NSArray *feedTensors = [executable feedTensors];
     NSArray *targetTensors = [executable targetTensors];
-    if (!feedTensors.count || !targetTensors.count ||
-        feedTensors.count > GARNET_MTL4_ML_MAX_TENSORS ||
-        targetTensors.count > GARNET_MTL4_ML_MAX_TENSORS - feedTensors.count)
+    NSUInteger inputs = feedTensors.count;
+    NSUInteger outputs = targetTensors.count;
+    // Deserialized packages can expose their tensor signature only through Metal library reflection.
+    const BOOL reflectedSignature = !inputs || !outputs;
+    if (reflectedSignature && nativeBindings.count <= GARNET_MTL4_ML_MAX_TENSORS) {
+        nativeBindings = [nativeBindings sortedArrayUsingComparator:^NSComparisonResult(id<MTLBinding> a, id<MTLBinding> b) {
+            if (a.index < b.index) return NSOrderedAscending;
+            if (a.index > b.index) return NSOrderedDescending;
+            return NSOrderedSame;
+        }];
+        inputs = outputs = 0u;
+        for (id<MTLBinding> binding in nativeBindings) {
+            if (binding.type != MTLBindingTypeTensor || binding.index != inputs + outputs)
+                return rdna4_ml_error(error, @"Invalid ML library tensor binding index or type");
+            if (binding.access == MTLBindingAccessReadOnly && !outputs)
+                ++inputs;
+            else if (binding.access == MTLBindingAccessWriteOnly)
+                ++outputs;
+            else
+                return rdna4_ml_error(error, @"Invalid ML library tensor binding access or order");
+        }
+    }
+    if (!inputs || !outputs || inputs > GARNET_MTL4_ML_MAX_TENSORS ||
+        outputs > GARNET_MTL4_ML_MAX_TENSORS - inputs)
         return rdna4_ml_error(error, @"Unsupported ML graph feed/target tensor count");
 
-    const uint32_t feedCount = (uint32_t)feedTensors.count;
-    const uint32_t targetCount = (uint32_t)targetTensors.count;
+    const uint32_t feedCount = (uint32_t)inputs;
+    const uint32_t targetCount = (uint32_t)outputs;
 
     // Reject inputDimensions specified for out-of-range buffer indices (>= feedCount).
     for (NSUInteger idx = feedCount; idx < RDNA4MTL4_MAX_BUFFERS; ++idx) {
@@ -449,8 +478,18 @@ GARNET_INTERNAL id<MTL4MachineLearningPipelineState> _Nullable rdna4_mtl4_ml_pip
     for (uint32_t i = 0u; i < feedCount; ++i) {
         uint32_t gRank = 0u, gDtype = 0u;
         int64_t gShape[RDNA4_TENSOR_MAX_RANK] = {0};
-        if (!rdna4_ml_extract_mps_shape(feedTensors[i], &gRank, gShape, &gDtype))
+        if (reflectedSignature) {
+            id<MTLTensorBinding> binding = (id<MTLTensorBinding>)nativeBindings[i];
+            MTLTensorExtents *extents = binding.dimensions;
+            if (!extents || extents.rank > RDNA4_TENSOR_MAX_RANK ||
+                !garnet_mtl4_ml_mtl_to_mps_dtype((uint32_t)binding.tensorDataType, &gDtype, NULL))
+                return rdna4_ml_error(error, @"Invalid ML library input tensor metadata");
+            gRank = (uint32_t)extents.rank;
+            for (uint32_t dim = 0u; dim < gRank; ++dim)
+                gShape[dim] = [extents extentAtDimensionIndex:gRank - 1u - dim];
+        } else if (!rdna4_ml_extract_mps_shape(feedTensors[i], &gRank, gShape, &gDtype)) {
             return rdna4_ml_error(error, @"Invalid MPSGraph feed tensor metadata");
+        }
 
         MTLTensorExtents *ovExtents = [descriptor inputDimensionsAtBufferIndex:(NSInteger)i];
         int64_t ovVals[RDNA4_TENSOR_MAX_RANK] = {0};
@@ -495,7 +534,9 @@ GARNET_INTERNAL id<MTL4MachineLearningPipelineState> _Nullable rdna4_mtl4_ml_pip
             [NSString stringWithFormat:@"Failed to specialize MPSGraphExecutable: %@", ex.reason ?: ex.name]);
     }
 
-    NSArray *outputMeta = (inferredOutputs && inferredOutputs.count == targetCount) ? inferredOutputs : targetTensors;
+    NSArray *outputMeta = inferredOutputs.count == targetCount ? inferredOutputs : targetTensors;
+    if (outputMeta.count != targetCount)
+        return rdna4_ml_error(error, @"MPSGraph did not return the reflected output tensor count");
     for (uint32_t k = 0u; k < targetCount; ++k) {
         uint32_t oRank = 0u, oDtype = 0u;
         int64_t oShape[RDNA4_TENSOR_MAX_RANK] = {0};
@@ -511,14 +552,6 @@ GARNET_INTERNAL id<MTL4MachineLearningPipelineState> _Nullable rdna4_mtl4_ml_pip
     }
 
     // Build reflection bindings (inputs 0..feedCount-1 read-only, outputs feedCount..total-1 write-only).
-    NSArray<id<MTLBinding>> *nativeBindings = nil;
-    SEL libReflSel = sel_registerName("reflectionForFunctionWithName:");
-    if ([library respondsToSelector:libReflSel]) {
-        id nativeRefl = ((id (*)(id, SEL, id))objc_msgSend)(library, libReflSel, fnName);
-        if (nativeRefl && [nativeRefl respondsToSelector:@selector(bindings)])
-            nativeBindings = [(MTL4MachineLearningPipelineReflection *)nativeRefl bindings];
-    }
-
     const uint32_t total = feedCount + targetCount;
     NSMutableArray<id<MTLBinding>> *bindings = [NSMutableArray arrayWithCapacity:total];
     for (uint32_t i = 0u; i < total; ++i) {

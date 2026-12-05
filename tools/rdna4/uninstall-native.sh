@@ -90,7 +90,7 @@ current_paths() {
         "$GARNET_SUPPORT_ROOT/GarnetVideoDecoder.appex" \
         "$GARNET_SUPPORT_ROOT/firmware" \
         "$support/native-bundle-check" \
-        "$support/mtlprobe-direct" "$support/garnettest" "$support/profile" \
+        "$support/mtlprobe-direct" "$support/garnettest" "$support/profile" "$support/MANIFEST.txt" \
         "$support/garnetctl" \
         "$R/Library/LaunchDaemons/com.garnet.recovery.plist" \
         "$R/Library/LaunchDaemons/org.garnet.cache-janitor.plist" \

@@ -440,6 +440,14 @@ case "$GARNET_BUILD_VT" in
 esac
 GARNET_BUILD_VA_GVA=$(resolve_build_va_gva "$RDNA4_RELEASE" "${GARNET_BUILD_VA_GVA:-}") \
     || fail "GARNET_BUILD_VA_GVA must be empty, 0, or 1: ${GARNET_BUILD_VA_GVA:-}"
+GARNET_BUILD_MEDIA_EXT=${GARNET_BUILD_MEDIA_EXT:-0}
+GARNET_BUILD_BOOTKC=${GARNET_BUILD_BOOTKC:-0}
+for flag in GARNET_BUILD_MEDIA_EXT GARNET_BUILD_BOOTKC; do
+    case "${!flag}" in
+        0|1) ;;
+        *) fail "$flag must be 0 or 1";;
+    esac
+done
 GARNET_BUILD_ZINK_GL=${GARNET_BUILD_ZINK_GL:-0}
 case "$GARNET_BUILD_ZINK_GL" in
     0|1) ;;
@@ -522,6 +530,9 @@ if [ -n "${GARNET_AMFIANCHOR_KEXT:-}" ]; then
     [ -n "${GARNET_SIGN_CA_DIR:-}" ] || fail 'GARNET_AMFIANCHOR_KEXT requires GARNET_SIGN_CA_DIR'
     require_dir GARNET_AMFIANCHOR_KEXT "$GARNET_AMFIANCHOR_KEXT"
     GARNET_AMFIANCHOR_KEXT=$(cd "$GARNET_AMFIANCHOR_KEXT" && pwd -P)
+fi
+if [ "$GARNET_BUILD_BOOTKC" = 1 ] && [ -z "${GARNET_SIGN_CA_DIR:-}" ]; then
+    fail 'GARNET_BUILD_BOOTKC=1 requires GARNET_SIGN_CA_DIR'
 fi
 if [ -n "${RDNA4_RECOVER_EFI:-}" ]; then
     require_file RDNA4_RECOVER_EFI "$RDNA4_RECOVER_EFI"
@@ -629,7 +640,7 @@ if [ -z "${GARNET_VT_LIB:-}" ] && [ "${GARNET_BUILD_VT:-}" != 0 ] \
     fi
 fi
 media_ext_appex=
-if [ "${GARNET_BUILD_MEDIA_EXT:-0}" = 1 ] && [ -f "$repo/src/garnet-media-ext/Makefile" ]; then
+if [ "$GARNET_BUILD_MEDIA_EXT" = 1 ]; then
     me_vk_include=$(resolve_vk_include_dir "${GARNET_MESA_SRC:-}" "${vk_flags[@]}") \
         || fail 'GARNET_BUILD_MEDIA_EXT=1 requires GARNET_MESA_SRC or a Vulkan include directory in RDNA4_VK_INC'
     make -C "$repo/src/garnet-media-ext" all "BUILD=$work/media-ext" \
@@ -727,6 +738,14 @@ export GARNET_RADV_LIB GARNET_XLATE_LIB GARNET_VT_LIB RDNA4_VK_INC GARNET_KC_WOR
 make -C "$repo/src/garnet" all "CHIPS=$CHIPS" "MKSDK=$MKSDK" "BUILD=$work/garnet" >&2
 GARNET_MKSDK="$MKSDK" make -C "$repo/src/garnet-accel" all "MKSDK=$MKSDK" \
     "GARNET_LAYOUT_OUT=$GARNET_LAYOUT_OUT" "GARNET_KC_WORK=$GARNET_KC_WORK" "BUILD=$work/accel" >&2
+if [ "$GARNET_BUILD_BOOTKC" = 1 ]; then
+    bootkc_fw_src="$repo/src/garnet/firmware"
+    make -C "$repo/src/garnet" all "CHIPS=$CHIPS" "MKSDK=$MKSDK" "BUILD=$work/bootkc-garnet" \
+        "FW_DIR=$bootkc_fw_src" GARNET_BOOTKC_LATEBIND=1 GARNET_EMBED_FW=0 >&2
+    make -C "$repo/src/garnet-accel" all "MKSDK=$MKSDK" "BUILD=$work/bootkc-accel" \
+        "GARNET_LAYOUT_OUT=$GARNET_LAYOUT_OUT" "GARNET_KC_WORK=$GARNET_KC_WORK" \
+        GARNET_BOOTKC_LATEBIND=1 >&2
+fi
 if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
     make -C "$repo/src/garnet-pci-compat" all "MKSDK=$MKSDK" "BUILD=$work/pcibarcompat" SIGN=1 >&2
 fi
@@ -736,6 +755,15 @@ bash "$repo/tools/rdna4/build-native-tools.sh" "$work/tools" >&2
 payload="$out/payload"
 mkdir "$payload"
 cp -R "$work/garnet/Garnet.kext" "$payload/"
+if [ "$GARNET_BUILD_BOOTKC" = 1 ]; then
+    mkdir -p "$payload/optional/bootkc" "$payload/firmware"
+    cp -R "$work/bootkc-garnet/Garnet.kext" "$work/bootkc-accel/GarnetAccel.kext" "$payload/optional/bootkc/"
+    cp "$work/bootkc-garnet/firmware/manifest.sha256" "$payload/firmware/"
+    while read -r digest blob; do
+        cp "$bootkc_fw_src/$blob" "$payload/firmware/"
+    done < "$payload/firmware/manifest.sha256"
+    (cd "$payload/firmware" && shasum -a 256 -c manifest.sha256 >&2)
+fi
 release_layout_id=
 release_short_id=
 if [ "$RDNA4_RELEASE" = 1 ]; then

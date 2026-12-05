@@ -838,15 +838,9 @@ GARNET_INTERNAL __attribute__((unused)) id rdna4_sparse_heap_new(id dev, MTLHeap
         }
     }
 
+    [self gmPopulateDescFields:d heap:nil];
     _dev = dev;
-    _w = d.width;
-    _h = d.height;
-    _pf = d.pixelFormat;
     _fmt = plan.fmt;
-    _usage = d.usage;
-    _layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    _swz = d.swizzle;
-    _opts = ((NSUInteger)d.storageMode << 4) | (NSUInteger)d.cpuCacheMode | ((NSUInteger)d.hazardTrackingMode << 8);
     _is1D = plan.is1D;
     _arr1D = plan.arr1D;
     _layers = plan.td.layersIvar;

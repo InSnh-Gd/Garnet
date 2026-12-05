@@ -1054,7 +1054,13 @@ void n1c_close(const N1cRef &ref, const char *how) {
     const uint32_t sessId = s->id;
 
     // 1. Wait for this session's in-flight GFX/KCQ/SDMA work to retire before tearing down VM.
-    const IOReturn idleRc = own_wait(s, kWaitCapNs);
+    IOReturn idleRc = own_wait(s, kWaitCapNs);
+    // A successful queue reset reports a timeout to the original waiter. Only
+    // release backing after checking the retirement watermarks and other engines.
+    if (idleRc == kIOReturnTimeout && !n1c_hung() &&
+        s->lastGfxSeq <= gfx_seq_read() && s->lastKcqSeq <= kcq_seq_read()) {
+        idleRc = own_wait(s, kWaitCapNs);
+    }
     bool mustLeak = n1c_hung() || (idleRc != kIOReturnSuccess);
     const uint64_t sessTok = (static_cast<uint64_t>(slot) << 32) | static_cast<uint64_t>(sessId);
 

@@ -291,6 +291,12 @@ fi
 if [ "$payload_signed_with_anchor" -eq 1 ] && [ "$has_lilu_efi" -eq 1 ] && [ "$has_amfi" -eq 1 ] && [ "$has_inj_payload" -eq 1 ]; then
     bootkc_use_anchor=1
 fi
+if [ "$install_mode" = bootkc ]; then
+    [ "$payload_trust_anchor" = 1 ] && [ "$payload_userspace_signing" = amfianchor-ca-rcodesign ] \
+        || fail 'Full SIP BootKC mode requires a CA-signed payload'
+    [ "$bootkc_use_anchor" -eq 1 ] \
+        || fail 'Full SIP BootKC mode requires Lilu, AMFIAnchor and the payload GarnetAnchorInjector'
+fi
 
 garnet_entries=$(kernel_indices_bundle "$config" "$GARNET_BUNDLE") \
     || fail 'Cannot read the OpenCore Kernel.Add list'
@@ -452,6 +458,30 @@ fi
 has_vulkan_icd=0
 has_vulkan_loader=0
 has_vulkan_bridge=0
+audio_src="$work/optional/GarnetDisplayAudio.driver"
+audio_dst="$R/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudio.driver"
+has_display_audio=0
+if [ -e "$audio_src" ] || [ -L "$audio_src" ]; then
+    verify_bundle_identity "$audio_src" org.garnet.GarnetDisplayAudio GarnetDisplayAudio 'payload GarnetDisplayAudio'
+    managed_bundle "$audio_dst" org.garnet.GarnetDisplayAudio GarnetDisplayAudio 'existing GarnetDisplayAudio'
+    codesign --verify --deep --strict "$audio_src" || fail 'GarnetDisplayAudio signature failed'
+    has_display_audio=1
+fi
+
+opencl_src="$work/optional/opencl"
+opencl_lib_dst="$R/usr/local/lib/libgarnetopencl.dylib"
+opencl_icd_dst="$R/etc/OpenCL/vendors/garnet.icd"
+has_opencl=0
+if [ -e "$opencl_src" ] || [ -L "$opencl_src" ]; then
+    [ -d "$opencl_src" ] && [ ! -L "$opencl_src" ] || fail 'Invalid optional/opencl directory'
+    for file in libgarnetopencl.dylib garnet.icd; do
+        [ -f "$opencl_src/$file" ] && [ ! -L "$opencl_src/$file" ] || fail "Invalid optional/opencl/$file"
+    done
+    [ "$(cat "$opencl_src/garnet.icd")" = /usr/local/lib/libgarnetopencl.dylib ] || fail 'Invalid Garnet OpenCL ICD target'
+    codesign --verify --strict "$opencl_src/libgarnetopencl.dylib" || fail 'Garnet OpenCL signature failed'
+    has_opencl=1
+fi
+
 vulkan_icd_src="$work/optional/vulkan/radeon_icd.x86_64.json"
 vulkan_loader_src="$work/optional/vulkan/libvulkan.1.dylib"
 vulkan_bridge_src="$work/optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib"
@@ -617,6 +647,8 @@ if [ "$check" -eq 1 ]; then
         printf 'AUX_REBUILD=remove-retired preserve-foreign add-%s add-%s\n' "$GARNET_BUNDLE" "$ACCEL_BUNDLE"
     fi
     [ "$has_vadriver" -eq 0 ] || printf 'VADRIVER_INSTALL=%s\n' "$R/Library/GPUBundles/$VADRIVER_BUNDLE"
+    [ "$has_display_audio" -eq 0 ] || printf 'DISPLAY_AUDIO_INSTALL=%s\n' "$audio_dst"
+    [ "$has_opencl" -eq 0 ] || printf 'OPENCL_LIB_INSTALL=%s\nOPENCL_ICD_INSTALL=%s\n' "$opencl_lib_dst" "$opencl_icd_dst"
     [ "$has_vulkan_icd" -eq 0 ] || printf 'VULKAN_ICD_INSTALL=%s\nVULKAN_AGENT_INSTALL=%s\n' \
         "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json" \
         "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist"
@@ -739,7 +771,14 @@ fi
 [ -z "$bootkc_stage_inj_src" ] || record_path "$oc/Kexts/GarnetAnchorInjector.kext"
 record_path "$R/Library/GPUBundles/$METAL_BUNDLE"
 record_path "$R/Library/GPUBundles/$VADRIVER_BUNDLE"
-for name in native-bundle-check mtlprobe-direct garnettest profile app-denylist.txt; do
+if [ "$has_display_audio" -eq 1 ]; then
+    record_path "$audio_dst"
+fi
+if [ "$has_opencl" -eq 1 ]; then
+    record_path "$opencl_lib_dst"
+    record_path "$opencl_icd_dst"
+fi
+for name in native-bundle-check mtlprobe-direct garnettest profile app-denylist.txt MANIFEST.txt; do
     record_path "$support/$name"
 done
 if [ -f "$work/recover-uninstall.sh" ] && [ ! -L "$work/recover-uninstall.sh" ]; then
@@ -879,6 +918,16 @@ if [ "$has_vadriver" -eq 1 ]; then
 elif [ -e "$R/Library/GPUBundles/$VADRIVER_BUNDLE" ]; then
     rm -rf "$R/Library/GPUBundles/$VADRIVER_BUNDLE"
 fi
+if [ "$has_display_audio" -eq 1 ]; then
+    ensure_dir "${audio_dst%/*}"
+    install_item "$audio_src" "$audio_dst"
+fi
+if [ "$has_opencl" -eq 1 ]; then
+    ensure_dir "${opencl_lib_dst%/*}"
+    ensure_dir "${opencl_icd_dst%/*}"
+    install_item "$opencl_src/libgarnetopencl.dylib" "$opencl_lib_dst"
+    install_item "$opencl_src/garnet.icd" "$opencl_icd_dst"
+fi
 if [ "$install_mode" = auxkc ]; then
     chmod -R a+rX "$R/Library/Extensions/$GARNET_BUNDLE" "$R/Library/Extensions/$ACCEL_BUNDLE"
 fi
@@ -895,6 +944,7 @@ if [ -f "$work/recover-uninstall.sh" ] && [ ! -L "$work/recover-uninstall.sh" ];
 fi
 printf '%s\n' "$profile" > "$stage/profile"
 install_item "$stage/profile" "$support/profile"
+install_item "$work/MANIFEST.txt" "$support/MANIFEST.txt"
 chmod 644 "$support/profile"
 # Idempotent v0.1.0 -> Garnet app-denylist.txt migration (runs BEFORE remove_legacy moves RDNA4/native).
 if [ ! -e "$support/app-denylist.txt" ]; then

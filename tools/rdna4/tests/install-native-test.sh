@@ -391,6 +391,8 @@ elif mode == "check-plan":
     assert "LEGACY_REMOVE=" + str(esp / "Kexts" / old_fb) in text
     assert "LEGACY_REMOVE=" + str(esp / "Kexts" / old_bringup) in text
 elif mode == "installed":
+    installed_manifest = root / "Library/Application Support/Garnet/native/MANIFEST.txt"
+    assert installed_manifest.read_bytes() == (payload / "MANIFEST.txt").read_bytes()
     lilu_required = sys.argv[3] if len(sys.argv) > 3 else "with-lilu"
     config = load(config_path)
     entries = config["Kernel"]["Add"]
@@ -520,6 +522,13 @@ elif mode == "add-payload-vadriver":
     if len(sys.argv) > 4 and sys.argv[4] == "dup-radv":
         (va / "Contents/Resources/libvulkan_radeon.dylib").write_text("duplicate radv\n")
     write_checksums(payload)
+elif mode == "add-payload-audio-opencl":
+    kext(payload / "optional/GarnetDisplayAudio.driver", "org.garnet.GarnetDisplayAudio", "GarnetDisplayAudio")
+    ocl = payload / "optional/opencl"
+    ocl.mkdir(parents=True)
+    (ocl / "libgarnetopencl.dylib").write_text("fixture library\n")
+    (ocl / "garnet.icd").write_text("/usr/local/lib/libgarnetopencl.dylib\n")
+    write_checksums(payload)
 elif mode == "check-vadriver-installed":
     va = root / "Library/GPUBundles/GarnetVADriver.bundle"
     exe = va / "Contents/MacOS/GarnetVADriver"
@@ -600,6 +609,9 @@ elif mode == "add-bootkc-payload":
         "CFBundleIdentifier": "org.garnet.anchor-injector",
         "OSBundleRequired": "Root",
     })
+    if variant != "unsigned-userspace":
+        with (payload / "MANIFEST.txt").open("a") as stream:
+            stream.write("TRUST_ANCHOR_ENABLED=1\nUSERSPACE_SIGNING=amfianchor-ca-rcodesign\n")
     fw = payload / "firmware"
     shutil.rmtree(fw, ignore_errors=True)
     if variant != "missing-fw":
@@ -1205,17 +1217,17 @@ case_macos_version_gate() {
     unset RDNA4_DEPLOY_TEST_PRODUCT RDNA4_DEPLOY_TEST_BUILD
     assert_check_unchanged
 
-    fresh macos-15x-rejected
+    fresh macos-15x-accepted
     before_check
     export RDNA4_DEPLOY_TEST_PRODUCT=15.7.1 RDNA4_DEPLOY_TEST_BUILD=24G100
-    expect_failure 'Unsupported macOS version: 15.7.1' deploy install --check
+    deploy install --check
     unset RDNA4_DEPLOY_TEST_PRODUCT RDNA4_DEPLOY_TEST_BUILD
     assert_check_unchanged
 
     fresh macos-empty-build-rejected
     before_check
     export RDNA4_DEPLOY_TEST_PRODUCT=26.6.2 RDNA4_DEPLOY_TEST_BUILD=""
-    expect_failure 'Expected macOS 26.x with build version' deploy install --check
+    expect_failure 'Expected macOS 15.x or 26.x with build version' deploy install --check
     unset RDNA4_DEPLOY_TEST_PRODUCT RDNA4_DEPLOY_TEST_BUILD
     assert_check_unchanged
 }
@@ -1302,12 +1314,23 @@ case_bootkc_check() {
 case_bootkc_install_full_sip() {
     fresh bootkc-install
     check add-bootkc-payload valid
+    check add-payload-audio-opencl
     deploy install --mode bootkc
     ! grep -Fq 'Installation failed' "$base/output"
     grep -Fq 'mode=bootkc' "$base/output"
     check check-bootkc-installed
+    cmp "$base/payload/optional/opencl/libgarnetopencl.dylib" "$base/root/usr/local/lib/libgarnetopencl.dylib"
+    cmp "$base/payload/optional/opencl/garnet.icd" "$base/root/etc/OpenCL/vendors/garnet.icd"
+    cmp "$base/payload/optional/GarnetDisplayAudio.driver/Contents/MacOS/GarnetDisplayAudio" \
+        "$base/root/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudio.driver/Contents/MacOS/GarnetDisplayAudio"
 }
 case_bootkc_rejections() {
+    fresh bootkc-unsigned-userspace
+    check add-bootkc-payload unsigned-userspace
+    before_check
+    expect_failure 'Full SIP BootKC mode requires a CA-signed payload' deploy install --check --mode bootkc
+    assert_check_unchanged
+
     fresh bootkc-missing-latebind
     check add-bootkc-payload missing-latebind
     before_check
@@ -1665,6 +1688,7 @@ case_cpu_x86_64_v3_gate() {
 
 case_auxkc_amfianchor_and_optin_bootargs() {
     fresh auxkc-amfianchor-optin
+    check add-bootkc-payload valid
     python3 - "$base" "$guid" <<'PY'
 import plistlib, sys
 from pathlib import Path
@@ -1674,8 +1698,6 @@ cfg_path = base / "root/ESP/EFI/OC/config.plist"
 doc = plistlib.loads(cfg_path.read_bytes())
 doc["NVRAM"]["Add"][guid]["boot-args"] = "-v keepsyms=1 garnet-pat-wc=1 garnet-s3=1 garnet-vrr=1 navi48-stage=17 amfi=0x80"
 cfg_path.write_bytes(plistlib.dumps(doc))
-for kname in ("AMFIAnchor.kext", "GarnetAnchorInjector.kext"):
-    (base / "root/ESP/EFI/OC/Kexts" / kname / "Contents").mkdir(parents=True, exist_ok=True)
 PY
     deploy install --check --mode auxkc
     boot_line=$(grep '^BOOT_ARGS=' "$base/output")

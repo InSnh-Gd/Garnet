@@ -3922,6 +3922,10 @@ struct GarnetCoreTestsRunner {
         mock.csrutilStatus = "System Integrity Protection status: enabled."
         mock.csrutilAuthRootStatus = "Authenticated Root status: enabled\n"
         let env = HostEnvironment(sysRoot: sysRoot, bootKCPath: "/kcs/BootKernelExtensions.kc", systemKCPath: "/kcs/SystemKernelExtensions.kc", runner: mock, effectiveUID: 501)
+        mock.optionsIoreg = "\"boot-args\" = \"-v\""
+        check("Status reports Full SIP without an NVRAM override",
+              env.readSecurityPosture().sipKextFsState == .fullSIP)
+        mock.optionsIoreg = "\"csr-active-config\" = <00000000>\n\"boot-args\" = \"-v\""
         var refusedMissingFw = false
         do {
             _ = try SystemDiskInstaller.install(

@@ -613,6 +613,10 @@ public struct HostEnvironment: Sendable {
             }
         }
 
+        if csrVal == nil && csrutilOut.trimmingCharacters(in: .whitespacesAndNewlines)
+            == "System Integrity Protection status: enabled." {
+            csrVal = 0
+        }
         let kextOffByUtil = csrutilOut.contains("Kext Signing: disabled")
         let fsOffByUtil = csrutilOut.contains("Filesystem Protections: disabled")
         let csrBitsOk = (csrVal ?? 0) & 0x003 == 0x003

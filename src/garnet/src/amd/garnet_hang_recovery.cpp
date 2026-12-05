@@ -194,6 +194,7 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
         ScopedLock rl(gRingLock);
         emitted = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
         const uint64_t retired = gfx_seq_read();
+        if (!isDiag && retired >= emitted) return kIOReturnSuccess;
         priorAttempts = gG2Stat.attempts + gKcqResetStat.attempts;
         if (guiltySlot < kMaxSessions && guiltyId != 0u) {
             guiltyKnown = true;
@@ -259,6 +260,10 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
     const char *failTag = nullptr;
     {
         ScopedLock rl(gRingLock);
+        // The poller and fence waiter can both observe the same stall. Keep
+        // submissions made after the first successful reset on the new queue.
+        if (n1c_hung()) return kIOReturnAborted;
+        if (!isDiag && gfx_seq_read() >= emitted) return kIOReturnSuccess;
         ++gG2Stat.attempts;
         emitted = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
 
@@ -292,12 +297,6 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
                 *reinterpret_cast<volatile uint64_t *>(
                     static_cast<uint8_t *>(cp.wb_cpu) + kCPWBOffsetWptr) = 0ull;
             }
-            if (volatile uint64_t *slot = gfx_seq_slot()) {
-                *slot = emitted;
-                sysmem_wmb();
-            }
-            __atomic_store_n(&gGfxRetired, emitted, __ATOMIC_RELEASE);
-
             const kern_return_t mqdKr = cp_gfx_mqd_init(dev, cp);
             const kern_return_t mapKr = (mqdKr == kIOReturnSuccess) ? cp_map_gfx_kgq_mes(dev, cp, mes) : mqdKr;
             if (mapKr != kIOReturnSuccess) {
@@ -315,6 +314,11 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
         }
 
         if (!failTag) {
+            if (volatile uint64_t *slot = gfx_seq_slot()) {
+                *slot = emitted;
+                sysmem_wmb();
+            }
+            __atomic_store_n(&gGfxRetired, emitted, __ATOMIC_RELEASE);
             const uint64_t recNowNs = n1c_now_ns();
             __atomic_store_n(&gWc, cp.wptr, __ATOMIC_RELEASE);
             {

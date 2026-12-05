@@ -237,6 +237,7 @@ static void testCPUEncodedComputeICB(id<MTLDevice> dev, id<MTLCommandQueue> queu
     id<MTLBuffer> bTG = [dev newBufferWithLength:N * 4 options:MTLResourceStorageModeShared];
     id<MTLBuffer> bPost = [dev newBufferWithLength:N * 4 options:MTLResourceStorageModeShared];
     uint32_t *inP = bIn.contents, *midP = bMid.contents, *tgP = bTG.contents, *postP = bPost.contents;
+    if (!inP || !midP || !tgP || !postP) fail(@"CPU ICB shared buffers unavailable");
     for (uint32_t i = 0; i < N; i++) {
         inP[i] = i + 5u;
         midP[i] = 0xdeadbeefu;
@@ -351,6 +352,7 @@ static void testGPUEncodedComputeICB(id<MTLDevice> dev, id<MTLCommandQueue> queu
     id<MTLBuffer> bAux = [dev newBufferWithLength:N * 4 options:MTLResourceStorageModeShared];
     id<MTLBuffer> bRng = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
     uint32_t *inP = bIn.contents, *midP = bMid.contents, *auxP = bAux.contents;
+    if (!inP || !midP || !auxP || !bRng) fail(@"GPU ICB shared buffers unavailable");
     for (uint32_t i = 0; i < N; i++) {
         inP[i] = i + 11u;
         midP[i] = 0xdeadbeefu;
@@ -369,6 +371,7 @@ static void testGPUEncodedComputeICB(id<MTLDevice> dev, id<MTLCommandQueue> queu
 
     id<MTLArgumentEncoder> ae = [fnEnc newArgumentEncoderWithBufferIndex:0];
     id<MTLBuffer> argBuf = [dev newBufferWithLength:ae.encodedLength options:MTLResourceStorageModeShared];
+    if (!ae || !argBuf) fail(@"GPU ICB argument buffer unavailable");
     [ae setArgumentBuffer:argBuf offset:0];
     [ae setIndirectCommandBuffer:icb atIndex:0];
     [ae setComputePipelineState:psoA atIndex:1];
@@ -439,6 +442,7 @@ static void testGPUEncodedComputeICB(id<MTLDevice> dev, id<MTLCommandQueue> queu
 
     id<MTLArgumentEncoder> iae = [fnInh newArgumentEncoderWithBufferIndex:0];
     id<MTLBuffer> iargBuf = [dev newBufferWithLength:iae.encodedLength options:MTLResourceStorageModeShared];
+    if (!iae || !iargBuf) fail(@"GPU inherit ICB argument buffer unavailable");
     [iae setArgumentBuffer:iargBuf offset:0];
     [iae setIndirectCommandBuffer:inhICB atIndex:0];
 
