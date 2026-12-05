@@ -68,6 +68,8 @@ struct GarnetCLI {
                 return try cmdPlugin(rest)
             case "fx":
                 return try cmdFX(rest)
+            case "trace":
+                return TraceCLI.run(args: rest)
             case "export-pcibarcompat":
                 return try cmdExportPCIBarCompat(rest)
             case "export-recovery-tool":

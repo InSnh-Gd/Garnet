@@ -22,6 +22,7 @@
 #include "GarnetAccelLink.hpp"
 #include "GarnetAppKey.h"
 #include "GarnetDriver.hpp"
+#include "amd/garnet_trace_ring.hpp"
 #include "webkit_mmap_hook.hpp"
 #include "amd/amdgpu_log.h"
 #include "amd/garnet_multisession_pure.h"
@@ -841,6 +842,28 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
     case RDNA4N_SEL_UMQ_DESTROY: {
         if (args->scalarInput[0] > 0xFFFFFFFFull) return kIOReturnBadArgument;
         return amdgpu::n1c_umq_destroy(ref, static_cast<uint32_t>(args->scalarInput[0]));
+    }
+
+    case RDNA4N_SEL_TRACE_CTRL: {
+        rdna4n_trace_ctrl_in in {};
+        rdna4n_trace_ctrl_out out {};
+        memcpy(&in, args->structureInput, sizeof(in));
+        const IOReturn rc = amdgpu::n1c_trace_ctrl(fRole == kRoleAdmin, &in, &out);
+        if (rc == kIOReturnSuccess) {
+            memcpy(args->structureOutput, &out, sizeof(out));
+            args->structureOutputSize = sizeof(out);
+        }
+        return rc;
+    }
+
+    case RDNA4N_SEL_TRACE_READ: {
+        rdna4n_trace_read_out out {};
+        const IOReturn rc = amdgpu::n1c_trace_read(fRole == kRoleAdmin, &out);
+        if (rc == kIOReturnSuccess) {
+            memcpy(args->structureOutput, &out, sizeof(out));
+            args->structureOutputSize = sizeof(out);
+        }
+        return rc;
     }
 
     default:

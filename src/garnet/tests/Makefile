@@ -58,6 +58,7 @@ TESTS += $(BUILD)/dcn41_fams2_runtime_test
 TESTS += $(BUILD)/vbios_rom_test
 TESTS += $(BUILD)/atom_exec_test
 TESTS += $(BUILD)/garnet_timestamp_test
+TESTS += $(BUILD)/garnet_trace_ring_test
 TESTS += $(BUILD)/dcn_audio_test
 TESTS += $(BUILD)/hda_controller_test
 TESTS += $(BUILD)/dcn_vrr_test
@@ -503,6 +504,9 @@ $(BUILD)/garnet_baco_test: garnet_baco_test.cpp $(SRC)/amd/garnet_baco_pure.h | 
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/garnet_timestamp_test: garnet_timestamp_test.cpp $(SRC)/amd/garnet_timestamp_pure.h $(SRC)/amd/amdgpu_ip.h $(SRC)/GarnetNativeABI.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
+
+$(BUILD)/garnet_trace_ring_test: garnet_trace_ring_test.cpp $(SRC)/amd/garnet_trace_ring_pure.h $(SRC)/GarnetNativeABI.h $(SRC)/GarnetNativeClient.hpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/dcn_audio_test: dcn_audio_test.cpp $(SRC)/dcn/dcn_audio_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
