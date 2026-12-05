@@ -434,6 +434,7 @@ void AMDGarnetPrimaryFramebuffer::onHardwareHpd(uint32_t hpd, bool isShortPulse,
             isPrimary = true;
             fHpdPendingSense = senseHigh ? 1u : 0u;
             fHpdPendingShort = isShortPulse;
+            if (!senseHigh) fHpdSawDisconnect = true;
             if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u && fHpdTimer) {
                 hpdTimer = fHpdTimer;
                 hpdTimer->retain();
@@ -470,11 +471,14 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
 
     bool connected = true;
     bool isShort = false;
+    bool sawDisconnect = false;
     uint32_t hpdPin = 0u;
 
     IOLockLock(fHpdLock);
     connected = (fHpdPendingSense != 0u);
     isShort   = fHpdPendingShort;
+    sawDisconnect = fHpdSawDisconnect;
+    fHpdSawDisconnect = false;
     hpdPin    = __atomic_load_n(&fHpdPin, __ATOMIC_ACQUIRE);
     IOLockUnlock(fHpdLock);
 
@@ -486,6 +490,11 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
     GarnetDdcHeadConfig ddcCfg {};
 
     IOLockLock(fFbLock);
+    const bool wasConnected = fDisplayConnected;
+    const bool onlineEdge = rdna4hpd::hpd_online_edge(connected, wasConnected, sawDisconnect);
+    // A reconnect edge is a full reconnect even if the monitor only emitted an
+    // IRQ_HPD after the preceding unplug was coalesced into this debounce.
+    if (onlineEdge) isShort = false;
     fDisplayConnected = connected;
     __atomic_store_n(&fDisplayConnectedAtomic, connected ? 1u : 0u, __ATOMIC_RELEASE);
 
@@ -600,6 +609,13 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
         }
         reprogramCursorAfterModeset();
         syncUclkWatchdog();
+    }
+
+    // Never leave a reconnected or retrained link on the previous connector's
+    // all-zero fade-to-black LUT.
+    if (__atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) == 0u &&
+        rdna4hpd::hpd_should_reset_gamma(connected, onlineEdge, isShort, attemptedRecovery)) {
+        syncGammaForDisplayTransition(true);
     }
 
     fireConnectInterrupt();

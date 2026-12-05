@@ -577,6 +577,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
                     if (fHdrActive && fActiveOutput.isDp) {
                         (void)rdna4modeset::exitHdr10Signaling(hw, fActiveOutput, 0u);
                         __atomic_store_n(&fHdrActive, false, __ATOMIC_RELEASE);
+                        // syncHdr10SignalingLocked() early-returns when both sides are
+                        // already false, so release the gamma controller lock here or
+                        // every post-DPMS SDR gamma update stays HDR10_LOCKED.
+                        (void)garnet::dcn::sharedDisplayGammaController().setHdr10Active(
+                            activeOtg(), false);
                     }
                     if (kind == rdna4dpms::OutputKind::Dp) {
                         rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), true);

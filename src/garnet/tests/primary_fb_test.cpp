@@ -85,6 +85,19 @@ void make_sample_edid(uint8_t edid[256]) {
 int main() {
 	using namespace rdna4fbprimary;
 
+	// IOFramebuffer/CoreDisplay gamma capability published before start().
+	const GammaPublication gamma = gammaPublication();
+	expect_u("IOFramebuffer gamma sample width", gamma.dataWidthBits, 16u);
+	expect_u("IOFramebuffer gamma entry count", gamma.entryCount, 256u);
+	expect(gamma.entryCount > 0u && gamma.entryCount <= 1024u,
+	       "gamma entry count is accepted by IOFramebuffer::extSetGammaTable");
+	expect_u("IOFramebuffer gamma header bytes", gamma.headerBytes, 0u);
+	expect_u("default per-channel gamma scale is 1.0 in 16.16", gamma.scaleOneQ16, 0x10000u);
+	expect_u("raw 3x256x16-bit gamma payload bytes",
+	         static_cast<uint64_t>(gamma.dataWidthBits / 8u) * gamma.entryCount * 3u, 1536u);
+	expect(((0xffffu * static_cast<uint64_t>(gamma.scaleOneQ16)) >> 16) == 0xffffu,
+	       "1.0 gamma scale preserves full-scale 16-bit samples");
+
 	expect_u("physical console flag is excluded from scanout address",
 	         consolePhysicalAddress(0xa0000001ull), 0xa0000000ull);
 	expect_u("both console address flag bits are excluded",

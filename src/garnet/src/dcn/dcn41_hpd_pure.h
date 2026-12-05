@@ -126,6 +126,19 @@ constexpr bool hpd_sense_connected(uint32_t statusReg) {
 	return statusReg != 0xffffffffu && (statusReg & kHpdConnectedMask) == kHpdConnectedMask;
 }
 
+// A reconnect is any offline->online edge, including a short IRQ_HPD whose
+// preceding disconnect was coalesced into the same debounce window.
+constexpr bool hpd_online_edge(bool connected, bool wasConnected, bool sawDisconnect) {
+	return connected && (!wasConnected || sawDisconnect);
+}
+
+// Gamma state is connector-scoped. Re-evaluate it on every reconnect edge,
+// long HPD, or failed link recovery; benign IRQ_HPD keeps Night Shift live.
+constexpr bool hpd_should_reset_gamma(bool connected, bool onlineEdge, bool isShort,
+                                      bool attemptedRecovery) {
+	return connected && (onlineEdge || !isShort || attemptedRecovery);
+}
+
 // DIG_FIFO_CTRL0 helpers.
 constexpr bool dig_fifo_has_error(uint32_t regVal) {
 	return regVal == 0xffffffffu || (regVal & kDigFifoErrorMask) != 0u;

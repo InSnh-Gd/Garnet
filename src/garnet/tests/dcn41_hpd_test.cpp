@@ -645,6 +645,38 @@ void test_watchdog_tick_and_linkloss_d0() {
 	       "Reason::LinkLoss wakes sink D0 and flags retrain on 0x2000001d");
 }
 
+void test_offline_to_online_gamma_reset_edge() {
+	using namespace rdna4hpd;
+
+	// Benign IRQ_HPD while the link stayed up must not discard Night Shift.
+	const bool benignEdge = hpd_online_edge(true, true, false);
+	expect(!benignEdge, "short HPD while connected is not an offline->online edge");
+	expect(!hpd_should_reset_gamma(true, benignEdge, true, false),
+	       "benign short HPD preserves the live SDR gamma snapshot");
+
+	// A short pulse after an unplug coalesced into the same debounce is a reconnect.
+	const bool coalescedEdge = hpd_online_edge(true, true, true);
+	expect(coalescedEdge, "short HPD after a latched disconnect reports an online edge");
+	expect(hpd_should_reset_gamma(true, coalescedEdge, true, false),
+	       "coalesced unplug/replug resets the stale connector gamma");
+
+	// A reconnect already reported as offline is also an online edge.
+	const bool reportedEdge = hpd_online_edge(true, false, false);
+	expect(reportedEdge, "offline -> online report is a reconnect edge");
+	expect(hpd_should_reset_gamma(true, reportedEdge, true, false),
+	       "reported reconnect resets gamma even when DPMS skipped retraining");
+
+	// Long HPD and failed short-HPD recovery always invalidate the old connector state.
+	expect(hpd_should_reset_gamma(true, false, false, false),
+	       "long HPD reconnect resets gamma");
+	expect(hpd_should_reset_gamma(true, false, true, true),
+	       "short HPD link recovery resets gamma");
+
+	// Unplug itself must leave the fade-to-black table alone; the reset happens online.
+	expect(!hpd_should_reset_gamma(false, false, false, false),
+	       "unplug does not reprogram the disconnected pipe");
+}
+
 }  // namespace
 
 int main() {
@@ -657,6 +689,7 @@ int main() {
 	test_hpd_irq_storm_guard();
 	test_hpd_interrupt_dest_routing();
 	test_watchdog_tick_and_linkloss_d0();
+	test_offline_to_online_gamma_reset_edge();
 	std::printf("dcn41_hpd_test: %d checks, %d failed\n", gChecks, gFail);
 	return gFail ? 1 : 0;
 }

@@ -159,6 +159,7 @@ private:
     void                attachDdcUnlocked();
     void                detachDdcUnlocked();
     void                publishAttrTelemetry();
+    void                syncGammaForDisplayTransition(bool reconnect);
 
     // EDID & AUX/I2C readback (GarnetPrimaryFbEdidAux.cpp)
     bool detectLiveOutputLocked(GarnetDriver *driver, rdna4aux::ActiveOutput *out);
@@ -330,6 +331,7 @@ private:
     uint32_t                    fConnectInFlight { 0u };
     uint32_t                    fHpdPendingSense { 1u };
     bool                        fHpdPendingShort { false };
+    bool                        fHpdSawDisconnect { false };
     rdna4vbl::RateStormGuard    fVblStorm       {};
     rdna4vbl::RateStormGuard    fHpdStorm[rdna4hpd::kMaxHpdPins] {};
 

@@ -67,6 +67,23 @@ uint64_t fb_now_ns() {
     return ns;
 }
 
+constexpr char kIOFBRedGammaScaleKey[] = "IOFBRedGammaScale";
+constexpr char kIOFBGreenGammaScaleKey[] = "IOFBGreenGammaScale";
+constexpr char kIOFBBlueGammaScaleKey[] = "IOFBBlueGammaScale";
+
+const char *gammaScalePropertyKey(IOSelect attribute) {
+    switch (attribute) {
+    case kIOFBRedGammaScaleAttribute:
+        return kIOFBRedGammaScaleKey;
+    case kIOFBGreenGammaScaleAttribute:
+        return kIOFBGreenGammaScaleKey;
+    case kIOFBBlueGammaScaleAttribute:
+        return kIOFBBlueGammaScaleKey;
+    default:
+        return nullptr;
+    }
+}
+
 } // namespace garnet_primary_fb_internal
 
 using namespace garnet_primary_fb_internal;
@@ -257,6 +274,17 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
 
     publishEdidProperty();
     publishTimingRangeProperty();
+    // IOFramebuffer::start() reads these before the first setGammaTable().
+    // CoreDisplay also probes the per-channel gamma-scale properties when it
+    // rebuilds a display; extGetAttribute() returns kIOReturnNotReadable when
+    // they are absent, leaving the recreated plane without gamma capabilities.
+    const rdna4fbprimary::GammaPublication gamma = rdna4fbprimary::gammaPublication();
+    setProperty(kIOFBGammaWidthKey, static_cast<uint64_t>(gamma.dataWidthBits), 32);
+    setProperty(kIOFBGammaCountKey, static_cast<uint64_t>(gamma.entryCount), 32);
+    setProperty("IOFBGammaHeaderSize", static_cast<uint64_t>(gamma.headerBytes), 32);
+    setProperty(kIOFBRedGammaScaleKey, static_cast<uint64_t>(gamma.scaleOneQ16), 32);
+    setProperty(kIOFBGreenGammaScaleKey, static_cast<uint64_t>(gamma.scaleOneQ16), 32);
+    setProperty(kIOFBBlueGammaScaleKey, static_cast<uint64_t>(gamma.scaleOneQ16), 32);
     // Arm the hardware cursor slot BEFORE super::start() so IOGraphicsFamily / WindowServer
     // see kIOHardwareCursorAttribute == 1 on initial probe (never falling back to SW cursor).
     (void)initCursorSlot(earlyDrv);
@@ -682,6 +710,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::getPixelInformation(IODisplayModeID displa
                                                           IOPixelAperture aperture,
                                                           IOPixelInformation *pixelInfo) {
     if (!pixelInfo || !fFbLock || depth < 0) return kIOReturnBadArgument;
+    static_assert(kFramebufferSupportsGammaCorrection == DCN41_GAMMA_IOFB_PIXEL_FLAG,
+                  "IOGraphics gamma capability bit drift");
     bzero(pixelInfo, sizeof(*pixelInfo));
     IOLockLock(fFbLock);
     const bool allow30 = allow30BitLocked();
@@ -700,6 +730,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::getPixelInformation(IODisplayModeID displa
     pixelInfo->componentMasks[0] = spec.componentMasks[0];
     pixelInfo->componentMasks[1] = spec.componentMasks[1];
     pixelInfo->componentMasks[2] = spec.componentMasks[2];
+    pixelInfo->flags            = DCN41_GAMMA_IOFB_PIXEL_FLAG;
     memcpy(pixelInfo->pixelFormat, spec.pixelFormat, sizeof(pixelInfo->pixelFormat));
     pixelInfo->activeWidth       = spec.activeWidth;
     pixelInfo->activeHeight      = spec.activeHeight;
@@ -979,6 +1010,11 @@ IOItemCount AMDGarnetPrimaryFramebuffer::getConnectionCount(void) {
 
 IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t value) {
     if (!fFbLock) return kIOReturnNotReady;
+    if (const char *gammaKey = gammaScalePropertyKey(attribute)) {
+        return setProperty(gammaKey, static_cast<uint64_t>(value), 32)
+                   ? kIOReturnSuccess
+                   : kIOReturnNotWritable;
+    }
     if (attribute == kIOPowerAttribute) {
         const uint32_t next = static_cast<uint32_t>(value);
         IOLockLock(fFbLock);
@@ -991,10 +1027,14 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
         if (goingOff) handleEvent(kIOFBNotifyWillPowerOff, nullptr);
 
         IOLockLock(fFbLock);
+        const bool wasBlank = fDpmsBlanked;
         fPowerState = next;
         const bool blank = !rdna4dpms::should_be_on(fPowerState, fConnPower);
         const IOReturn rc = applyDpmsLocked(blank);
         IOLockUnlock(fFbLock);
+        if (!blank && wasBlank && rc == kIOReturnSuccess) {
+            syncGammaForDisplayTransition(false);
+        }
         scheduleVblTimerIfEnabled();
         syncUclkWatchdog();
 
@@ -1032,6 +1072,12 @@ IOReturn AMDGarnetPrimaryFramebuffer::getAttribute(IOSelect attribute, uintptr_t
         if (value) *value = (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u) ? 1u : 0u;
         return kIOReturnSuccess;
     }
+    if (const char *gammaKey = gammaScalePropertyKey(attribute)) {
+        OSNumber *num = OSDynamicCast(OSNumber, getProperty(gammaKey));
+        if (!num) return kIOReturnNotReadable;
+        if (value) *value = num->unsigned32BitValue();
+        return kIOReturnSuccess;
+    }
     IOLockLock(fFbLock);
     rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 'G', attribute, 0ull);
     if (attribute == kIOPowerAttribute) {
@@ -1056,10 +1102,14 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
     IOLockLock(fFbLock);
     rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 's', attribute, static_cast<uint64_t>(value));
     if (attribute == kConnectionPower) {
+        const bool wasBlank = fDpmsBlanked;
         fConnPower = static_cast<uint32_t>(value);
         const bool blank = !rdna4dpms::should_be_on(fPowerState, fConnPower);
         const IOReturn rc = applyDpmsLocked(blank);
         IOLockUnlock(fFbLock);
+        if (!blank && wasBlank && rc == kIOReturnSuccess) {
+            syncGammaForDisplayTransition(false);
+        }
         scheduleVblTimerIfEnabled();
         syncUclkWatchdog();
         return rc;
@@ -1291,6 +1341,31 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCLUTWithEntries(IOColorEntry *colors, U
         return kIOReturnSuccess;
     }
     return gamma_status_to_ioreturn(st);
+}
+
+void AMDGarnetPrimaryFramebuffer::syncGammaForDisplayTransition(bool reconnect) {
+    const uint32_t pipe = activeOtg();
+    GarnetDriver *drv = retainOwnerDriver();
+    if (drv) {
+        if (rdna4dcn::bind(drv) == 0u) {
+            rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+            if (txn.ok) {
+                if (reconnect) {
+                    (void)garnet::dcn::sharedDisplayGammaController().resetForHpdReconnect(pipe);
+                } else {
+                    (void)garnet::dcn::sharedDisplayGammaController().restorePipeAfterResume(pipe);
+                }
+            }
+        }
+        drv->release();
+        return;
+    }
+
+    if (reconnect) {
+        (void)garnet::dcn::sharedDisplayGammaController().resetForHpdReconnect(pipe);
+    } else {
+        (void)garnet::dcn::sharedDisplayGammaController().restorePipeAfterResume(pipe);
+    }
 }
 
 IOReturn AMDGarnetPrimaryFramebuffer::setProperties(OSObject *properties) {

@@ -36,6 +36,17 @@ extern "C" {
 #define DCN41_GAMMA_CSC_COEFF_COUNT   12u
 #define DCN41_GAMMA_CSC_REG_COUNT     6u
 
+/* IOFramebuffer gamma capability advertised to CoreDisplay/WindowServer:
+ * raw 16-bit RGB samples, one table entry per hardware PWL knot, no header. */
+#define DCN41_GAMMA_IOFB_WIDTH_BITS   16u
+#define DCN41_GAMMA_IOFB_ENTRY_COUNT  DCN41_GAMMA_PWL_ENTRIES
+#define DCN41_GAMMA_IOFB_HEADER_BYTES 0u
+/* IOFBRedGammaScale/Green/Blue use 16.16 fixed point; 1.0 is the neutral value
+ * reported before CoreDisplay programs a thermal/colour compensation scale. */
+#define DCN41_GAMMA_IOFB_SCALE_ONE_Q16 0x00010000u
+/* IOPixelInformation.flags capability bit exposed to CoreDisplay. */
+#define DCN41_GAMMA_IOFB_PIXEL_FLAG   0x00040000u
+
 /* ---- DCN 4.1 DMU Segment Bases (for allowlist verification) ---- */
 #define DCN41_GAMMA_SEG2_IDX          2u
 #define DCN41_GAMMA_SEG3_IDX          3u
@@ -214,12 +225,46 @@ typedef struct dcn41_csc_encoded {
     bool clamped;
 } dcn41_csc_encoded_t;
 
+/* True only when every RGB output sample is zero. A real SDR curve always has
+ * a non-zero endpoint; an all-zero table is the WindowServer fade-to-black
+ * table and must never be replayed after HPD/DPMS/S3. */
+static inline bool dcn41_gamma_pwl_is_black(const dcn41_gamma_pwl_t *pwl) {
+    if (pwl == NULL) {
+        return false;
+    }
+    for (uint32_t c = 0u; c < 3u; ++c) {
+        if (pwl->start_sample16[c] != 0u) {
+            return false;
+        }
+        for (uint32_t k = 0u; k < DCN41_GAMMA_PWL_ENTRIES; ++k) {
+            if (pwl->base16[c][k] != 0u) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static inline bool dcn41_csc_is_black(const dcn41_csc_encoded_t *csc) {
+    if (csc == NULL) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < DCN41_GAMMA_CSC_COEFF_COUNT; ++i) {
+        if (csc->coeff_s3_13[i] != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Per-pipe gamma & post-CSC state including S3 snapshot and HDR10 lock guard. */
 typedef struct dcn41_gamma_pipe_state {
     bool hdr10_active;
     bool quiesced;
-    bool ogam_valid;
-    bool csc_valid;
+    bool ogam_valid;            /* last_pwl holds a non-black SDR LUT */
+    bool csc_valid;             /* last_csc holds a non-black SDR matrix */
+    bool ogam_black;            /* most recent submitted LUT was all-zero */
+    bool csc_black;             /* most recent submitted matrix was all-zero */
     uint8_t active_ogam_bank;   /* 0 = RAMA, 1 = RAMB */
     uint8_t active_csc_bank;    /* 0 = RAMA, 1 = RAMB */
     dcn41_gamma_pwl_t last_pwl;
@@ -227,6 +272,8 @@ typedef struct dcn41_gamma_pipe_state {
     uint64_t ogam_updates;
     uint64_t csc_updates;
     uint64_t bypass_switches;
+    uint64_t black_fades;
+    uint64_t hpd_resets;
     uint64_t hdr10_refusals;
     uint64_t s3_restores;
 } dcn41_gamma_pipe_state_t;

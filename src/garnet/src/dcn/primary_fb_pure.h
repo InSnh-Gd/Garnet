@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "dcn41_gamma_pure.h"
 #include "display_state_pure.h"
 #include "edid_modes_pure.h"
 
@@ -70,6 +71,21 @@ struct PlaneFormatSpec {
 	uint32_t cnvcFmt;
 	bool is2bit;
 };
+
+// IOFramebuffer gamma contract read by IOFramebuffer::start() and CoreDisplay:
+// raw 16-bit RGB samples, one entry per DCN PWL knot, no legacy GammaTbl header,
+// and a neutral 16.16 per-channel scale until WindowServer programs one.
+struct GammaPublication {
+	uint32_t dataWidthBits;
+	uint32_t entryCount;
+	uint32_t headerBytes;
+	uint32_t scaleOneQ16;
+};
+
+constexpr GammaPublication gammaPublication() {
+	return { DCN41_GAMMA_IOFB_WIDTH_BITS, DCN41_GAMMA_IOFB_ENTRY_COUNT,
+	         DCN41_GAMMA_IOFB_HEADER_BYTES, DCN41_GAMMA_IOFB_SCALE_ONE_Q16 };
+}
 
 // Exact IOGraphicsTypes.h pixel format strings: IO32BitDirectPixels (depth 0) and kIO30BitDirectPixels (depth 1).
 inline constexpr char kPixelFmt32[] = "--------RRRRRRRRGGGGGGGGBBBBBBBB";
