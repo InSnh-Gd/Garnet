@@ -12,6 +12,7 @@
 #include "amdgpu_asic.h"
 #include "garnet_vcn_control_pure.h"
 #include "garnet_vcn_ring.h"
+#include "mes_kern_gfx.hpp"
 
 namespace amdgpu {
 
@@ -2378,11 +2379,13 @@ void n1c_sdma_user_shutdown(BringupContext &ctx) {
 
 IOReturn n1c_sdma_user_s3_quiesce(BringupContext &ctx, uint64_t timeoutUs) {
     if (!ctx.dev) return kIOReturnSuccess;
+    (void)mes_kern_gfx_s3_quiesce(ctx);
     return gSdmaUserRings.s3QuiesceAndDrain(*ctx.dev, timeoutUs);
 }
 
 IOReturn n1c_sdma_user_s3_resume(BringupContext &ctx) {
     if (!ctx.dev) return kIOReturnSuccess;
+    mes_kern_gfx_s3_resume(ctx);
     return gSdmaUserRings.s3ResumeReprogram(*ctx.dev);
 }
 

@@ -36,6 +36,7 @@ struct LateSubmitterExtra {
     void                   *fToken;
     volatile SInt32         fOpened;
     volatile SInt32         fReleasing;
+    volatile SInt32         fAffectedByReset;
     mutable volatile SInt32 fInFlight;
     OSNumber               *fLastSubmittedNum;
     OSNumber               *fAccumGpuTimeNum;
@@ -385,7 +386,9 @@ void late_sub_free(void *self) {
 task_t   late_sub_get_owning_task(const void *self) { return sub_extra_const(self)->fTask; }
 uint64_t late_sub_get_gpu_task(const void *)        { return 0u; }
 uint64_t late_sub_get_owning_pid(const void *self)  { return sub_extra_const(self)->fOwningPid; }
-uint64_t late_sub_affected_by_reset(void *, bool, unsigned int) { return 0u; }
+uint64_t late_sub_affected_by_reset(void *self, bool, unsigned int) {
+    return __atomic_load_n(&sub_extra_const(self)->fAffectedByReset, __ATOMIC_ACQUIRE) ? 1u : 0u;
+}
 uint64_t late_sub_should_noop(void *)               { return 0u; }
 
 // ---- GarnetAccelerator ([0]) ----

@@ -307,6 +307,7 @@ private:
     void                   *fToken            { nullptr };
     volatile SInt32         fOpened           { 0 };
     volatile SInt32         fReleasing        { 0 };
+    volatile SInt32         fAffectedByReset  { 0 };
     mutable volatile SInt32 fInFlight         { 0 };
     OSNumber               *fLastSubmittedNum { nullptr };
     OSNumber               *fAccumGpuTimeNum  { nullptr };
@@ -1227,7 +1228,7 @@ uint64_t IOAccelGarnetSubmitter::getOwningTaskPid() const {
 }
 
 uint64_t IOAccelGarnetSubmitter::affectedByHardwareReset(bool, unsigned int) {
-    return 0u;
+    return __atomic_load_n(&fAffectedByReset, __ATOMIC_ACQUIRE) ? 1u : 0u;
 }
 
 uint64_t IOAccelGarnetSubmitter::shouldHardwareCommandNooped() {

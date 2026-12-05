@@ -28,7 +28,7 @@ static std::string slurp(const std::string &path) {
 static void test_boot_policy() {
     using namespace rdna4gfxoff;
     check(kGfxOffIdleDelayMs == 1000u, "idle hysteresis default is 1000 ms");
-    check(!gfxoff_hw_opt_in(false, 0u), "absent boot-arg keeps GFXOFF opt-in off");
+    check(gfxoff_hw_opt_in(false, 0u), "absent boot-arg defaults guarded GFXOFF on");
     check(!gfxoff_hw_opt_in(true, 0u), "garnet-gfxoff=0 disables opt-in");
     check(gfxoff_hw_opt_in(true, 1u), "garnet-gfxoff=1 opts in");
     check(!gfxoff_hw_opt_in(true, 2u), "an unrecognized boot value leaves hardware GFXOFF off");
