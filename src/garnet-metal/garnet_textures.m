@@ -1480,7 +1480,8 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                 if (!acquired && dedicated && !requiresDedicated) {
                     acquired = (mt >= 0 && rdna4_mem_alloc((uint32_t)mt, mr, NO, NO, VK_NULL_HANDLE, image, &_mem) == VK_SUCCESS);
                 }
-                if (!acquired || vk->bind_image_memory(RDNA4R.dev, image, _mem.mem, _mem.off) != VK_SUCCESS) {
+                if (!acquired || (_sm == MTLStorageModePrivate && !rdna4_mem_zero_reused(&_mem)) ||
+                    vk->bind_image_memory(RDNA4R.dev, image, _mem.mem, _mem.off) != VK_SUCCESS) {
                     rdna4_mem_free(&_mem);
                     vk->destroy_image(RDNA4R.dev, image, NULL);
                     return nil;

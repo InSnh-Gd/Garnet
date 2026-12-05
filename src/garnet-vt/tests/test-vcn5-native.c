@@ -1942,6 +1942,14 @@ static void test_suite5_writeback_drain_and_quarantine(void) {
         assert(atomic_load(&owner.locks) == 1u && atomic_load(&owner.unlocks) == 1u);
         assert(atomic_load(&owner.retains) == atomic_load(&owner.releases) && atomic_load(&owner.retains) >= 1u);
 
+        owner.buf = NULL;
+        uint64_t failedFence = 0ull;
+        assert(garnet_vt_decode_engine_submit(eng, &req, &failedFence) == VK_SUCCESS);
+        assert(garnet_vt_decode_engine_query_fence(eng, failedFence, true, 0u, &fst) != VK_SUCCESS);
+        assert(fst == GARNET_VT_FENCE_ERROR);
+        assert(atomic_load(&owner.locks) == 2u && atomic_load(&owner.unlocks) == 1u);
+        assert(atomic_load(&owner.retains) == atomic_load(&owner.releases));
+
         garnet_vt_decode_engine_destroy(eng);
         garnet_vcn5_set_transport(NULL);
         free(surfBuf);

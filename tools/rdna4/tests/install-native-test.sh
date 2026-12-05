@@ -164,6 +164,11 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def assert_mode(path, expected):
+    actual = path.stat().st_mode & 0o7777
+    assert actual == expected, f"{path.relative_to(root)}: mode {actual:04o}, expected {expected:04o}"
+
+
 def write_checksums(payload_dir):
     files = sorted(path for path in payload_dir.rglob("*")
                    if path.is_file() and path.name != "SHA256SUMS")
@@ -393,6 +398,7 @@ elif mode == "check-plan":
 elif mode == "installed":
     installed_manifest = root / "Library/Application Support/Garnet/native/MANIFEST.txt"
     assert installed_manifest.read_bytes() == (payload / "MANIFEST.txt").read_bytes()
+    assert_mode(installed_manifest, 0o644)
     lilu_required = sys.argv[3] if len(sys.argv) > 3 else "with-lilu"
     config = load(config_path)
     entries = config["Kernel"]["Add"]
@@ -523,12 +529,25 @@ elif mode == "add-payload-vadriver":
         (va / "Contents/Resources/libvulkan_radeon.dylib").write_text("duplicate radv\n")
     write_checksums(payload)
 elif mode == "add-payload-audio-opencl":
-    kext(payload / "optional/GarnetDisplayAudio.driver", "org.garnet.GarnetDisplayAudio", "GarnetDisplayAudio")
+    exe = kext(payload / "optional/GarnetDisplayAudio.driver", "org.garnet.GarnetDisplayAudio", "GarnetDisplayAudio")
+    exe.chmod(0o700)
     ocl = payload / "optional/opencl"
     ocl.mkdir(parents=True)
     (ocl / "libgarnetopencl.dylib").write_text("fixture library\n")
     (ocl / "garnet.icd").write_text("/usr/local/lib/libgarnetopencl.dylib\n")
     write_checksums(payload)
+elif mode == "check-audio-opencl-modes":
+    hal = root / "Library/Audio/Plug-Ins/HAL"
+    audio = hal / "GarnetDisplayAudio.driver"
+    for directory in (hal.parent.parent, hal.parent, hal, audio, audio / "Contents",
+                      audio / "Contents/MacOS", root / "usr/local", root / "usr/local/lib",
+                      root / "etc/OpenCL", root / "etc/OpenCL/vendors"):
+        assert_mode(directory, 0o755)
+    assert_mode(audio / "Contents/MacOS/GarnetDisplayAudio", 0o755)
+    assert_mode(audio / "Contents/Info.plist", 0o644)
+    assert_mode(root / "usr/local/lib/libgarnetopencl.dylib", 0o755)
+    assert_mode(root / "etc/OpenCL/vendors/garnet.icd", 0o644)
+    assert_mode(support / "MANIFEST.txt", 0o644)
 elif mode == "check-vadriver-installed":
     va = root / "Library/GPUBundles/GarnetVADriver.bundle"
     exe = va / "Contents/MacOS/GarnetVADriver"
@@ -1323,6 +1342,10 @@ case_bootkc_install_full_sip() {
     cmp "$base/payload/optional/opencl/garnet.icd" "$base/root/etc/OpenCL/vendors/garnet.icd"
     cmp "$base/payload/optional/GarnetDisplayAudio.driver/Contents/MacOS/GarnetDisplayAudio" \
         "$base/root/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudio.driver/Contents/MacOS/GarnetDisplayAudio"
+    check check-audio-opencl-modes
+    chmod 700 "$base/root/etc/OpenCL" "$base/root/etc/OpenCL/vendors"
+    deploy install --mode bootkc
+    check check-audio-opencl-modes
 }
 case_bootkc_rejections() {
     fresh bootkc-unsigned-userspace

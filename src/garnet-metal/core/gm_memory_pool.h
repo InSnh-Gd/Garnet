@@ -77,6 +77,7 @@ typedef struct {
     bool           is_host_imported;
     bool           is_read_only;
     bool           pooled;
+    bool           reused;
     uint32_t       slab_idx;
     void          *mapped;
 } gm_mem_alloc_t;
@@ -111,6 +112,7 @@ typedef struct {
     bool            is_device_local;
     uint64_t        last_used_ns;
     uint64_t        ready_serial;
+    uint64_t        used_end;
     gm_heap_alloc_t suballoc;
     uint32_t        live_subs;
     bool            active;

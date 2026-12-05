@@ -404,6 +404,9 @@ static void test_v021_slab_bda_per_span_defer_zerofill_and_dirty_shift(void) {
     assert(rctx.ran == 0);
     gm_memory_pool_reap(&pool, 100ull, mv.mock_clock_ns);
     assert(rctx.ran == 1);
+    assert(gm_memory_pool_alloc(&pool, 0u, 4096ull, 256ull, false, false, true, &s1) == VK_SUCCESS);
+    assert(s1.slab_idx == slab0 && s1.offset == 0u && s1.reused);
+    gm_memory_pool_free(&pool, &s1, 0ull);
 
     /* 4. Recycled shared buffer with zero_fill=true zeros stale bytes. */
     gm_mem_alloc_t g1, g2;
@@ -633,6 +636,7 @@ static void test_eager_managed_vram_bda_init_sync_and_pool_improvements(void) {
         gm_memory_pool_free(&pool, &big1, 0ull);
         assert(pool.nrecycled >= 1u);
         assert(gm_memory_pool_alloc(&pool, 0u, 192ull << 20, 4096ull, false, false, false, &big2) == VK_SUCCESS);
+        assert(big2.reused);
         assert(big2.mem == big_mem);
         gm_memory_pool_free(&pool, &big2, 0ull);
 

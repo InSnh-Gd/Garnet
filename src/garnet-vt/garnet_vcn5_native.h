@@ -344,7 +344,7 @@ struct garnet_vcn5_encode_frame_desc {
 
 /* ---- High-Level Decode / Encode Job Submission Structs ---- */
 
-typedef void (*garnet_vcn5_copy_output_fn)(void *cb_ctx,
+typedef bool (*garnet_vcn5_copy_output_fn)(void *cb_ctx,
                                            const uint8_t *src_plane,
                                            uint32_t width,
                                            uint32_t height,

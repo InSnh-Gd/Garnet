@@ -1794,13 +1794,15 @@ static enum garnet_vcn5_status finalize_slot_locked(struct garnet_vcn5_session *
                         memcpy(dst + d_off, src + s_off, uv_row_bytes);
                     }
                 }
-            } else if (s->copy_output_cb != NULL) {
-                s->copy_output_cb(s->copy_output_ctx,
-                                  (const uint8_t *)s->target_bo.cpu_ptr,
-                                  s->out_width, s->out_height,
-                                  s->out_y_pitch, s->out_uv_pitch,
-                                  s->out_chroma_offset, s->out_bit_depth);
+            } else if (s->copy_output_cb != NULL &&
+                       !s->copy_output_cb(s->copy_output_ctx, s->target_bo.cpu_ptr,
+                                          s->out_width, s->out_height,
+                                          s->out_y_pitch, s->out_uv_pitch,
+                                          s->out_chroma_offset, s->out_bit_depth)) {
+                final_st = GARNET_VCN5_ERR_WAIT;
             }
+        } else if (s->copy_output_cb != NULL) {
+            final_st = GARNET_VCN5_ERR_WAIT;
         }
     } else {
         if (!s->fb_bo.cpu_ptr || !s->bs_bo.cpu_ptr) {

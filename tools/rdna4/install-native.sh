@@ -695,6 +695,8 @@ cp "$manifest" "$backup/build-manifest.txt"
 rollback_targets=()
 rollback_backups=()
 rollback_dirs=()
+rollback_mode_paths=()
+rollback_mode_values=()
 rollback_symlink_paths=()
 rollback_symlink_prev=()
 record_path() {  # path
@@ -744,7 +746,20 @@ ensure_dir() {  # path
     mkdir -p "$path"
     # Bash 3.2 treats an empty array expansion as unset under nounset.
     if [ "${#missing[@]}" -gt 0 ]; then
-        for p in "${missing[@]}"; do rollback_dirs+=("$p"); done
+        rollback_dirs+=("${missing[@]}")
+        for p in "${missing[@]}"; do
+            chmod 755 "$p"
+        done
+    fi
+}
+repair_private_install_dir() {
+    local path=$1 mode
+    [ ! -L "$path" ] || fail "Refusing symbolic-link directory: $path"
+    mode=$(stat -c '%a' "$path" 2>/dev/null || stat -f '%Lp' "$path")
+    if [ "$mode" = 700 ]; then
+        rollback_mode_paths+=("$path")
+        rollback_mode_values+=("$mode")
+        chmod 755 "$path"
     fi
 }
 install_item() {  # source target
@@ -823,6 +838,11 @@ rollback() {
                 if [ -n "${rollback_symlink_prev[j]}" ]; then
                     ln -s "${rollback_symlink_prev[j]}" "${rollback_symlink_paths[j]}"
                 fi
+            done
+        fi
+        if [ "${#rollback_mode_paths[@]}" -gt 0 ]; then
+            for ((j=${#rollback_mode_paths[@]}-1; j>=0; j--)); do
+                chmod "${rollback_mode_values[j]}" "${rollback_mode_paths[j]}"
             done
         fi
         if [ -f "$backup/legacy-map.tsv" ]; then
@@ -920,13 +940,25 @@ elif [ -e "$R/Library/GPUBundles/$VADRIVER_BUNDLE" ]; then
 fi
 if [ "$has_display_audio" -eq 1 ]; then
     ensure_dir "${audio_dst%/*}"
+    repair_private_install_dir "$R/Library/Audio"
+    repair_private_install_dir "$R/Library/Audio/Plug-Ins"
+    repair_private_install_dir "${audio_dst%/*}"
     install_item "$audio_src" "$audio_dst"
+    chmod -R u=rwX,go=rX "$audio_dst"
+    chmod 755 "$audio_dst/Contents/MacOS/GarnetDisplayAudio"
+    chmod 644 "$audio_dst/Contents/Info.plist"
 fi
 if [ "$has_opencl" -eq 1 ]; then
     ensure_dir "${opencl_lib_dst%/*}"
     ensure_dir "${opencl_icd_dst%/*}"
+    repair_private_install_dir "$R/usr/local"
+    repair_private_install_dir "${opencl_lib_dst%/*}"
+    repair_private_install_dir "$R/etc/OpenCL"
+    repair_private_install_dir "${opencl_icd_dst%/*}"
     install_item "$opencl_src/libgarnetopencl.dylib" "$opencl_lib_dst"
     install_item "$opencl_src/garnet.icd" "$opencl_icd_dst"
+    chmod 755 "$opencl_lib_dst"
+    chmod 644 "$opencl_icd_dst"
 fi
 if [ "$install_mode" = auxkc ]; then
     chmod -R a+rX "$R/Library/Extensions/$GARNET_BUNDLE" "$R/Library/Extensions/$ACCEL_BUNDLE"
@@ -945,7 +977,7 @@ fi
 printf '%s\n' "$profile" > "$stage/profile"
 install_item "$stage/profile" "$support/profile"
 install_item "$work/MANIFEST.txt" "$support/MANIFEST.txt"
-chmod 644 "$support/profile"
+chmod 644 "$support/profile" "$support/MANIFEST.txt"
 # Idempotent v0.1.0 -> Garnet app-denylist.txt migration (runs BEFORE remove_legacy moves RDNA4/native).
 if [ ! -e "$support/app-denylist.txt" ]; then
     if [ -L "$LEGACY_RDNA4_SUPPORT_DIR/app-denylist.txt" ]; then

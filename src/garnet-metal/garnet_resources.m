@@ -193,6 +193,43 @@ GARNET_INTERNAL void rdna4_mem_free(RDNA4Mem *m) {
                           memory_order_release);
 }
 
+GARNET_INTERNAL BOOL rdna4_mem_zero_reused(RDNA4Mem *m) {
+    if (!m->core.reused) return YES;
+    if (m->map) {
+        memset(m->map, 0, (size_t)m->size);
+        return YES;
+    }
+
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    if (!vk->cmd_fill_buffer) return NO;
+    const VkBufferCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = m->size,
+        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    };
+    VkBuffer buffer = VK_NULL_HANDLE;
+    if (vk->create_buffer(RDNA4R.dev, &info, NULL, &buffer) != VK_SUCCESS) return NO;
+    VkMemoryRequirements req;
+    vk->get_buffer_memory_requirements(RDNA4R.dev, buffer, &req);
+    BOOL unresolved = NO;
+    BOOL cleared = NO;
+    if ((req.memoryTypeBits & (1u << m->mt)) && req.size <= m->size &&
+        m->off % req.alignment == 0 && m->size % 4u == 0 &&
+        vk->bind_buffer_memory(RDNA4R.dev, buffer, m->mem, m->off) == VK_SUCCESS) {
+        cleared = rdna4_oneshot(NULL, ^(VkCommandBuffer cmd) {
+            vk->cmd_fill_buffer(cmd, buffer, 0, VK_WHOLE_SIZE, 0);
+            rdna4_full_barrier(cmd);
+        }, &unresolved);
+    }
+    if (unresolved) {
+        /* Both handles must survive an unresolved GPU write. */
+        memset(m, 0, sizeof(*m));
+    } else {
+        vk->destroy_buffer(RDNA4R.dev, buffer, NULL);
+    }
+    return cleared;
+}
+
 static void gm_buf_reg_add(RDNA4Buffer *b) {
     if (!b) return;
     pthread_mutex_lock(&g_bufRegMu);
@@ -493,7 +530,9 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
                                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
             if (mt < 0) mt = rdna4_find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             if (mt < 0 ||
-                rdna4_mem_alloc((uint32_t)mt, mr, NO, requiresDed, _buf, VK_NULL_HANDLE, &_mem) != VK_SUCCESS) {
+                rdna4_mem_alloc((uint32_t)mt, mr, NO, requiresDed, _buf, VK_NULL_HANDLE, &_mem) != VK_SUCCESS ||
+                (!bytes && !(_opts & RDNA4_OPT_NOZERO) && !rdna4_mem_zero_reused(&_mem))) {
+                rdna4_mem_free(&_mem);
                 vk->destroy_buffer(RDNA4R.dev, _buf, NULL);
                 _buf = VK_NULL_HANDLE;
                 return nil;

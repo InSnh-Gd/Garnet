@@ -687,6 +687,8 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
                 out->mem_type = mem_type;
                 out->is_device_local = s->is_device_local;
                 out->pooled = true;
+                out->reused = off < s->used_end;
+                if (off + size > s->used_end) s->used_end = off + size;
                 out->slab_idx = (uint32_t)i;
                 out->mapped = s->mapped ? ((uint8_t *)s->mapped + off) : NULL;
                 if (zero_fill && out->mapped) memset(out->mapped, 0, (size_t)size);
@@ -769,6 +771,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
                 uint64_t off = 0ull, span_id = 0ull;
                 if (gm_heap_alloc_ext(&s->suballoc, size, size, align, &off, &span_id)) {
                     s->live_subs = 1u;
+                    s->used_end = off + size;
                     out->mem = s->mem;
                     out->offset = off;
                     out->size = size;
@@ -804,6 +807,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
         out->mem_type = mem_type;
         out->is_device_local = rb->is_device_local;
         out->pooled = false;
+        out->reused = true;
         out->mapped = rb->mapped;
         if (p->recycle_bytes >= rb->size) p->recycle_bytes -= rb->size;
         else p->recycle_bytes = 0ull;

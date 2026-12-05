@@ -61,39 +61,34 @@ struct native_surface_writeback {
     struct garnet_vt_layout layout;
 };
 
-static void native_writeback_surface_cb(void *cb_ctx, const uint8_t *src_plane,
+static bool native_writeback_surface_cb(void *cb_ctx, const uint8_t *src_plane,
                                         uint32_t width, uint32_t height,
                                         uint32_t y_pitch, uint32_t uv_pitch,
                                         uint32_t chroma_offset, uint32_t bit_depth) {
     struct native_surface_writeback *wb = (struct native_surface_writeback *)cb_ctx;
-    if (!wb || !wb->lockSurface || !wb->owner || !src_plane) return;
-    uint8_t *dst_base = (uint8_t *)wb->lockSurface(wb->owner, false);
-    if (!dst_base) return;
-
     const uint32_t sampleBytes = (bit_depth >= 10u) ? 2u : 1u;
     const uint32_t copyW = wb->layout.width && wb->layout.width < width ? wb->layout.width : width;
     const uint32_t copyH = wb->layout.height && wb->layout.height < height ? wb->layout.height : height;
-    const size_t yRowBytes = (size_t)copyW * sampleBytes;
-    const size_t srcYStride = (size_t)y_pitch * sampleBytes;
-    const size_t dstYStride = wb->layout.pitch[0];
-    if (dstYStride >= yRowBytes && wb->layout.offset[0] + (uint64_t)copyH * dstYStride <= wb->layout.bytes) {
-        uint8_t *dstY = dst_base + wb->layout.offset[0];
-        for (uint32_t r = 0; r < copyH; ++r)
-            memcpy(dstY + (size_t)r * dstYStride, src_plane + (size_t)r * srcYStride, yRowBytes);
-    }
+    struct garnet_vt_layout layout = wb->layout;
+    layout.width = copyW;
+    layout.height = copyH;
+    struct garnet_vt_plane planes[2];
+    if (garnet_vt_planes(&layout, planes) != 2u || planes[0].element != sampleBytes)
+        return false;
 
-    const uint32_t uvH = (copyH + 1u) / 2u;
-    const size_t uvRowBytes = (size_t)((copyW + 1u) / 2u) * 2u * sampleBytes;
-    const size_t srcUvStride = (size_t)uv_pitch * 2u * sampleBytes;
-    const size_t dstUvStride = wb->layout.pitch[1];
-    if (dstUvStride >= uvRowBytes && wb->layout.offset[1] + (uint64_t)uvH * dstUvStride <= wb->layout.bytes) {
-        const uint8_t *srcUV = src_plane + chroma_offset;
-        uint8_t *dstUV = dst_base + wb->layout.offset[1];
-        for (uint32_t r = 0; r < uvH; ++r)
-            memcpy(dstUV + (size_t)r * dstUvStride, srcUV + (size_t)r * srcUvStride, uvRowBytes);
+    uint8_t *dst_base = wb->lockSurface(wb->owner, false);
+    if (!dst_base) return false;
+    const size_t srcPitch[] = { (size_t)y_pitch * sampleBytes, (size_t)uv_pitch * 2u * sampleBytes };
+    const uint8_t *src[] = { src_plane, src_plane + chroma_offset };
+    for (unsigned i = 0; i < 2u; ++i) {
+        const struct garnet_vt_plane *p = &planes[i];
+        uint8_t *dst = dst_base + layout.offset[i];
+        for (uint32_t r = 0; r < p->height; ++r)
+            memcpy(dst + (size_t)r * layout.pitch[i], src[i] + (size_t)r * srcPitch[i], (size_t)p->rowBytes);
     }
 
     if (wb->unlockSurface) wb->unlockSurface(wb->owner, false);
+    return true;
 }
 
 static void native_release_surface_cb(void *cb_ctx) {
