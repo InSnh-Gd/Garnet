@@ -39,11 +39,13 @@ constexpr char kSysKCPath[]                = "/System/Library/KernelCollections/
 constexpr char kIOGraphicsBundleID[]       = "com.apple.iokit.IOGraphicsFamily";
 constexpr char kIOAccel2BundleID[]         = "com.apple.iokit.IOAcceleratorFamily2";
 
-// Exact 2 non-virtual SysKC direct-call symbols required from IOAcceleratorFamily2.
+// Non-virtual SysKC direct-call symbols required from IOAcceleratorFamily2 and IOGraphicsFamily.
 constexpr char kSymInitConfigStructure[] =
     "__ZN22IOGraphicsAccelerator225initializeConfigStructureEv";
 constexpr char kSymIOAccelTaskInit[] =
     "__ZN11IOAccelTask4initEP22IOGraphicsAccelerator2jPP16IORangeAllocator";
+constexpr char kSymIOFramebufferHandleEvent[] =
+    "__ZN13IOFramebuffer11handleEventEiPv";
 
 enum AccelOwnerFamily : uint8_t {
     kOwnerIOAccel2    = 0,
@@ -258,6 +260,8 @@ enum class AccelLateBindVerdict : uint32_t {
     kNonVirtualPrologueInvalid,
     kSynthBufferInvalid,
     kGateCompareFailed,
+    kVtablePureMismatch,
+    kMetaClassRegFailed,
     kSysKcIoFailed,
     kSymbolResolutionFailed,
     kLayoutUnverified,
@@ -281,6 +285,8 @@ inline const char *verdict_name(AccelLateBindVerdict v) {
     case AccelLateBindVerdict::kNonVirtualPrologueInvalid: return "nonvirtual-prologue-invalid";
     case AccelLateBindVerdict::kSynthBufferInvalid:        return "synth-buffer-invalid";
     case AccelLateBindVerdict::kGateCompareFailed:         return "gate-compare-failed";
+    case AccelLateBindVerdict::kVtablePureMismatch:        return "vtable-pure-mismatch";
+    case AccelLateBindVerdict::kMetaClassRegFailed:        return "metaclass-reg-failed";
     case AccelLateBindVerdict::kSysKcIoFailed:             return "syskc-io-failed";
     case AccelLateBindVerdict::kSymbolResolutionFailed:    return "symbol-resolution-failed";
     case AccelLateBindVerdict::kLayoutUnverified:          return "layout-unverified";
@@ -343,6 +349,10 @@ inline bool bootkc_accel_enabled(bool compiledLateBind, bool auxOn,
     if (!auxOn) return false;
     if (bootkcArgPresent && bootkcArgValue == 0u) return false;
     return compiledLateBind || (bootkcArgPresent && bootkcArgValue != 0u);
+}
+
+inline bool is_valid_syskc_disk_addr(uint64_t addr) {
+    return (addr > 0ULL && addr < kMaxSysKCFileBytes) || (addr >= kKernelCanonicalMin);
 }
 
 inline bool valid_prologue(const uint8_t bytes[4], uint64_t addr, uint64_t textLo, uint64_t textHi) {
@@ -434,7 +444,7 @@ inline bool parse_fileset_entry(const uint8_t *hdrBuf, size_t hdrLen,
             const uint32_t nameOff = read_le32(hdrBuf + off + 24u);
             if (nameOff >= 24u && nameOff < cmdsize &&
                 cstr_equals_bounded(hdrBuf + off + nameOff, static_cast<size_t>(cmdsize - nameOff), targetBundleID)) {
-                if (fileoff + 32ULL > fileSize || vmaddr < kKernelCanonicalMin) return false;
+                if (fileoff + 32ULL > fileSize || !is_valid_syskc_disk_addr(vmaddr)) return false;
                 out.vmaddr = vmaddr;
                 out.fileoff = fileoff;
                 return true;
@@ -492,7 +502,7 @@ inline bool parse_subimage_meta(const uint8_t *hdrBuf, size_t hdrLen,
                 cstr_equals_bounded(segName, 16u, "__TEXT_EXEC")) {
                 const uint64_t vmaddr = read_le64(hdrBuf + off + 24u);
                 const uint64_t vmsize = read_le64(hdrBuf + off + 32u);
-                if (vmsize > 0ULL && vmaddr >= kKernelCanonicalMin &&
+                if (vmsize > 0ULL && is_valid_syskc_disk_addr(vmaddr) &&
                     (!out.hasTextSeg || cstr_equals_bounded(segName, 16u, "__TEXT_EXEC"))) {
                     out.textVmAddr = vmaddr;
                     out.textVmSize = vmsize;
@@ -525,7 +535,7 @@ inline bool resolve_symtab_queries(const uint8_t *nlistBuf, uint32_t nsyms,
         const uint8_t ntype = ent[4u];
         const uint64_t nval = read_le64(ent + 8u);
         if ((ntype & 0xE0u) != 0u || (ntype & 0x0Eu) == 0u) continue;
-        if (strx >= strsize || nval < kKernelCanonicalMin) continue;
+        if (strx >= strsize || !is_valid_syskc_disk_addr(nval)) continue;
         const size_t avail = static_cast<size_t>(strsize - strx);
         for (uint32_t q = 0u; q < nQueries; ++q) {
             if (queries[q].found || !queries[q].name) continue;
@@ -544,8 +554,8 @@ inline bool verify_dual_anchor_slide(uint64_t liveGfxMeta, uint64_t diskGfxMeta,
                                      uint64_t liveAccMeta, uint64_t diskAccMeta,
                                      uint64_t &outSlide) {
     outSlide = 0ULL;
-    if (liveGfxMeta < kKernelCanonicalMin || diskGfxMeta < kKernelCanonicalMin ||
-        liveAccMeta < kKernelCanonicalMin || diskAccMeta < kKernelCanonicalMin) {
+    if (liveGfxMeta < kKernelCanonicalMin || !is_valid_syskc_disk_addr(diskGfxMeta) ||
+        liveAccMeta < kKernelCanonicalMin || !is_valid_syskc_disk_addr(diskAccMeta)) {
         return false;
     }
     const uint64_t sGfx = liveGfxMeta - diskGfxMeta;
@@ -581,6 +591,54 @@ inline bool resolve_vtable_slot_by_symbol(const uint8_t *nlistBuf, uint32_t nsym
         }
     }
     return matches == 1u;
+}
+
+inline bool find_unique_pure_virtual_addr(const uintptr_t *liveVtWithHdr, uint32_t nslots,
+                                          uint64_t ownerTextLo, uint64_t ownerTextHi,
+                                          uint32_t expectedPureCount, uintptr_t &outPureAddr) {
+    outPureAddr = 0u;
+    if (!liveVtWithHdr || nslots == 0u || nslots > kMaxClassSlots || expectedPureCount == 0u) {
+        return false;
+    }
+    const uintptr_t *slots = liveVtWithHdr + kVtableHeaderPtrs;
+    uint32_t uniqueCandidates = 0u;
+    for (uint32_t i = 0u; i < nslots; ++i) {
+        const uintptr_t cand = slots[i];
+        if (cand == 0u || (static_cast<uint64_t>(cand) >= ownerTextLo && static_cast<uint64_t>(cand) < ownerTextHi)) {
+            continue;
+        }
+        bool seenEarlier = false;
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (slots[j] == cand) { seenEarlier = true; break; }
+        }
+        if (seenEarlier) continue;
+        uint32_t hits = 0u;
+        for (uint32_t j = i; j < nslots; ++j) {
+            if (slots[j] == cand) ++hits;
+        }
+        if (hits == expectedPureCount) {
+            outPureAddr = cand;
+            ++uniqueCandidates;
+        }
+    }
+    return uniqueCandidates == 1u && outPureAddr != 0u;
+}
+
+inline bool discover_pure_virtual_slots(const uintptr_t *liveVtWithHdr, uint32_t nslots,
+                                        uintptr_t pureVirtualAddr, uint16_t *outSlots,
+                                        uint32_t maxOut, uint32_t &outCount) {
+    outCount = 0u;
+    if (!liveVtWithHdr || nslots == 0u || nslots > kMaxClassSlots || pureVirtualAddr == 0u) {
+        return false;
+    }
+    const uintptr_t *slots = liveVtWithHdr + kVtableHeaderPtrs;
+    for (uint32_t i = 0u; i < nslots; ++i) {
+        if (slots[i] == pureVirtualAddr) {
+            if (!outSlots || outCount >= maxOut) return false;
+            outSlots[outCount++] = static_cast<uint16_t>(i);
+        }
+    }
+    return true;
 }
 
 struct ObservedClassBinding {
@@ -713,7 +771,8 @@ inline AccelLateBindReport verify_and_synthesize_all_15_classes_for_layout(
     const NonVirtualFnCheck &taskInitFn,
     const ObservedClassBinding bindings[kAccelClassCount],
     const AccelResolvedLayout &layout,
-    uintptr_t ownTextLo, uintptr_t ownTextHi) {
+    uintptr_t ownTextLo, uintptr_t ownTextHi,
+    uintptr_t pureVirtualAddr = 0u) {
 
     AccelLateBindReport rep {};
     if (!layout.valid || layout.totalSlots == 0u) {
@@ -791,6 +850,19 @@ inline AccelLateBindReport verify_and_synthesize_all_15_classes_for_layout(
             return rep;
         }
 
+        if (pureVirtualAddr != 0u) {
+            uint32_t pureCount = 0u;
+            for (uint32_t s = 0u; s < clsLay.nSlots; ++s) {
+                if (famSlots[s] == pureVirtualAddr) ++pureCount;
+            }
+            if (pureCount != clsLay.pureSlots) {
+                rep.verdict = AccelLateBindVerdict::kVtablePureMismatch;
+                rep.failingClassIdx = c;
+                rep.failingSlot = pureCount;
+                return rep;
+            }
+        }
+
         const size_t needPtrs = static_cast<size_t>(clsLay.nSlots) + kVtableHeaderPtrs + 1u;
         if (!obs.synthVtWithHdr || obs.synthCapPtrs < needPtrs ||
             (obs.numOverrides > 0u && (!obs.overrideSlots || !obs.overrideFns))) {
@@ -811,7 +883,27 @@ inline AccelLateBindReport verify_and_synthesize_all_15_classes_for_layout(
                 rep.failingSlot = slot;
                 return rep;
             }
+            for (uint32_t prev = 0u; prev < k; ++prev) {
+                if (obs.overrideSlots[prev] == slot) {
+                    rep.verdict = AccelLateBindVerdict::kGateCompareFailed;
+                    rep.failingClassIdx = c;
+                    rep.failingSlot = slot;
+                    return rep;
+                }
+            }
             obs.synthVtWithHdr[kVtableHeaderPtrs + slot] = obs.overrideFns[k];
+        }
+
+        if (pureVirtualAddr != 0u) {
+            const uintptr_t *synthSlots = obs.synthVtWithHdr + kVtableHeaderPtrs;
+            for (uint32_t s = 0u; s < clsLay.nSlots; ++s) {
+                if (synthSlots[s] == pureVirtualAddr) {
+                    rep.verdict = AccelLateBindVerdict::kVtablePureMismatch;
+                    rep.failingClassIdx = c;
+                    rep.failingSlot = s;
+                    return rep;
+                }
+            }
         }
 
         // Run the exact same garnetaccel::gate_compare() used by the AuxKC runtime layout gate.
@@ -854,7 +946,8 @@ inline AccelLateBindReport verify_and_synthesize_all_15_classes(
     const NonVirtualFnCheck &initCfgFn,
     const NonVirtualFnCheck &taskInitFn,
     const ObservedClassBinding bindings[kAccelClassCount],
-    uintptr_t ownTextLo, uintptr_t ownTextHi) {
+    uintptr_t ownTextLo, uintptr_t ownTextHi,
+    uintptr_t pureVirtualAddr = 0u) {
 
     AccelResolvedLayout refLayout {};
     const AccelBuildLayout &lay = kVerifiedBuildLayouts[kVerifiedBuildLayoutCount - 1u];
@@ -870,7 +963,8 @@ inline AccelLateBindReport verify_and_synthesize_all_15_classes(
         gfxTextLo, gfxTextHi,
         initCfgFn, taskInitFn,
         bindings, refLayout,
-        ownTextLo, ownTextHi);
+        ownTextLo, ownTextHi,
+        pureVirtualAddr);
 }
 
 // Fail-closed arming gate: runtime late-binding may ONLY transition to armed == true

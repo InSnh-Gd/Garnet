@@ -8,8 +8,6 @@
 
 #include "GarnetPrimaryFramebufferInternal.hpp"
 
-#if !GARNET_BOOTKC_LATEBIND
-
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <pexpert/pexpert.h>
@@ -459,7 +457,7 @@ void AMDGarnetPrimaryFramebuffer::teardownUclkWatchdog() {
 }
 
 void AMDGarnetPrimaryFramebuffer::uclkWatchdogTrampoline(OSObject *target, IOTimerEventSource *) {
-    auto *fb = OSDynamicCast(AMDGarnetPrimaryFramebuffer, target);
+    auto *fb = castPrimaryFb(target);
     if (fb) fb->onUclkWatchdog();
 }
 
@@ -931,5 +929,3 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
     }
     syncUclkWatchdog();
 }
-
-#endif /* !GARNET_BOOTKC_LATEBIND */

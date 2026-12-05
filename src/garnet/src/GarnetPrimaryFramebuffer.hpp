@@ -34,8 +34,6 @@ void     garnet_primary_fb_notify_hpd(uint32_t hpd, bool isShortPulse, bool sens
 void     garnet_primary_fb_notify_vbl_for_gpu(uint32_t gpuIdx, uint32_t otg);
 void     garnet_primary_fb_notify_hpd_for_gpu(uint32_t gpuIdx, uint32_t hpd, bool isShortPulse, bool senseHigh);
 
-#if !GARNET_BOOTKC_LATEBIND
-
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
@@ -61,10 +59,34 @@ void     garnet_primary_fb_notify_hpd_for_gpu(uint32_t gpuIdx, uint32_t hpd, boo
 #include "dcn/dp_edid_aux.h"
 #include "dcn/primary_fb_pure.h"
 
-class AMDGarnetPrimaryFramebuffer : public IOFramebuffer {
+#if GARNET_BOOTKC_LATEBIND
+#define GARNET_FB_BASE_CLASS IOService
+#define GARNET_FB_OVERRIDE
+#else
+#define GARNET_FB_BASE_CLASS IOFramebuffer
+#define GARNET_FB_OVERRIDE APPLE_KEXT_OVERRIDE
+#endif
+
+namespace garnet_primary_fb_internal {
+struct SuperAccess;
+}
+
+class AMDGarnetPrimaryFramebuffer : public GARNET_FB_BASE_CLASS {
+#if !GARNET_BOOTKC_LATEBIND
     OSDeclareDefaultStructors(AMDGarnetPrimaryFramebuffer)
+#else
+public:
+    static constexpr uint32_t kLateParentReserveBytes = 512u;
+    static void *operator new(size_t, void *p) noexcept { return p; }
+    using IOService::operator delete;
+    explicit AMDGarnetPrimaryFramebuffer(const OSMetaClass *meta) : IOService(meta) {}
+private:
+    uint8_t fLateFbParentPad[kLateParentReserveBytes - sizeof(IOService)] {};
+#endif
 
 public:
+    friend struct garnet_primary_fb_internal::SuperAccess;
+
     // Exact IOFramebuffer/IOService overrides only (no new virtual slots).
     IOReturn message(UInt32 type, IOService *provider, void *argument = NULL) APPLE_KEXT_OVERRIDE;
     IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
@@ -72,60 +94,60 @@ public:
     void       stop(IOService *provider) APPLE_KEXT_OVERRIDE;
     void       free(void) APPLE_KEXT_OVERRIDE;
 
-    IOReturn        enableController(void) APPLE_KEXT_OVERRIDE;
-    bool            isConsoleDevice(void) APPLE_KEXT_OVERRIDE;
-    const char     *getPixelFormats(void) APPLE_KEXT_OVERRIDE;
-    IOItemCount     getDisplayModeCount(void) APPLE_KEXT_OVERRIDE;
-    IOReturn        getDisplayModes(IODisplayModeID *allDisplayModes) APPLE_KEXT_OVERRIDE;
+    IOReturn        enableController(void) GARNET_FB_OVERRIDE;
+    bool            isConsoleDevice(void) GARNET_FB_OVERRIDE;
+    const char     *getPixelFormats(void) GARNET_FB_OVERRIDE;
+    IOItemCount     getDisplayModeCount(void) GARNET_FB_OVERRIDE;
+    IOReturn        getDisplayModes(IODisplayModeID *allDisplayModes) GARNET_FB_OVERRIDE;
     IOReturn        getInformationForDisplayMode(IODisplayModeID displayMode,
-                                                 IODisplayModeInformation *info) APPLE_KEXT_OVERRIDE;
+                                                 IODisplayModeInformation *info) GARNET_FB_OVERRIDE;
     UInt64          getPixelFormatsForDisplayMode(IODisplayModeID displayMode,
-                                                  IOIndex depth) APPLE_KEXT_OVERRIDE;
+                                                  IOIndex depth) GARNET_FB_OVERRIDE;
     IOReturn        getPixelInformation(IODisplayModeID displayMode, IOIndex depth,
                                         IOPixelAperture aperture,
-                                        IOPixelInformation *pixelInfo) APPLE_KEXT_OVERRIDE;
+                                        IOPixelInformation *pixelInfo) GARNET_FB_OVERRIDE;
     IOReturn        getCurrentDisplayMode(IODisplayModeID *displayMode,
-                                          IOIndex *depth) APPLE_KEXT_OVERRIDE;
+                                          IOIndex *depth) GARNET_FB_OVERRIDE;
     IOReturn        getStartupDisplayMode(IODisplayModeID *displayMode,
-                                          IOIndex *depth) APPLE_KEXT_OVERRIDE;
-    IOReturn        setDisplayMode(IODisplayModeID displayMode, IOIndex depth) APPLE_KEXT_OVERRIDE;
-    IODeviceMemory *getApertureRange(IOPixelAperture aperture) APPLE_KEXT_OVERRIDE;
-    IODeviceMemory *getVRAMRange(void) APPLE_KEXT_OVERRIDE;
+                                          IOIndex *depth) GARNET_FB_OVERRIDE;
+    IOReturn        setDisplayMode(IODisplayModeID displayMode, IOIndex depth) GARNET_FB_OVERRIDE;
+    IODeviceMemory *getApertureRange(IOPixelAperture aperture) GARNET_FB_OVERRIDE;
+    IODeviceMemory *getVRAMRange(void) GARNET_FB_OVERRIDE;
     IOReturn        getTimingInfoForDisplayMode(IODisplayModeID displayMode,
-                                                IOTimingInformation *info) APPLE_KEXT_OVERRIDE;
+                                                IOTimingInformation *info) GARNET_FB_OVERRIDE;
     IOReturn        validateDetailedTiming(void *description,
-                                           IOByteCount descripSize) APPLE_KEXT_OVERRIDE;
-    IOReturn        setDetailedTimings(OSArray *array) APPLE_KEXT_OVERRIDE;
-    IOItemCount     getConnectionCount(void) APPLE_KEXT_OVERRIDE;
-    IOReturn        setAttribute(IOSelect attribute, uintptr_t value) APPLE_KEXT_OVERRIDE;
-    IOReturn        getAttribute(IOSelect attribute, uintptr_t *value) APPLE_KEXT_OVERRIDE;
+                                           IOByteCount descripSize) GARNET_FB_OVERRIDE;
+    IOReturn        setDetailedTimings(OSArray *array) GARNET_FB_OVERRIDE;
+    IOItemCount     getConnectionCount(void) GARNET_FB_OVERRIDE;
+    IOReturn        setAttribute(IOSelect attribute, uintptr_t value) GARNET_FB_OVERRIDE;
+    IOReturn        getAttribute(IOSelect attribute, uintptr_t *value) GARNET_FB_OVERRIDE;
     IOReturn        setAttributeForConnection(IOIndex connectIndex, IOSelect attribute,
-                                              uintptr_t value) APPLE_KEXT_OVERRIDE;
+                                              uintptr_t value) GARNET_FB_OVERRIDE;
     IOReturn        getAttributeForConnection(IOIndex connectIndex, IOSelect attribute,
-                                              uintptr_t *value) APPLE_KEXT_OVERRIDE;
-    bool            hasDDCConnect(IOIndex connectIndex) APPLE_KEXT_OVERRIDE;
+                                              uintptr_t *value) GARNET_FB_OVERRIDE;
+    bool            hasDDCConnect(IOIndex connectIndex) GARNET_FB_OVERRIDE;
     IOReturn        getDDCBlock(IOIndex connectIndex, UInt32 blockNumber,
                                 IOSelect blockType, IOOptionBits options,
-                                UInt8 *data, IOByteCount *length) APPLE_KEXT_OVERRIDE;
+                                UInt8 *data, IOByteCount *length) GARNET_FB_OVERRIDE;
     IOReturn        setCLUTWithEntries(IOColorEntry *colors, UInt32 index,
-                                       UInt32 numEntries, IOOptionBits options) APPLE_KEXT_OVERRIDE;
+                                       UInt32 numEntries, IOOptionBits options) GARNET_FB_OVERRIDE;
     IOReturn        setGammaTable(UInt32 channelCount, UInt32 dataCount,
-                                  UInt32 dataWidth, void *data) APPLE_KEXT_OVERRIDE;
+                                  UInt32 dataWidth, void *data) GARNET_FB_OVERRIDE;
     IOReturn        setGammaTable(UInt32 channelCount, UInt32 dataCount,
-                                  UInt32 dataWidth, void *data, bool syncToVBL) APPLE_KEXT_OVERRIDE;
-    IOReturn        setCursorImage(void *cursorImage) APPLE_KEXT_OVERRIDE;
-    IOReturn        setCursorState(SInt32 x, SInt32 y, bool visible) APPLE_KEXT_OVERRIDE;
+                                  UInt32 dataWidth, void *data, bool syncToVBL) GARNET_FB_OVERRIDE;
+    IOReturn        setCursorImage(void *cursorImage) GARNET_FB_OVERRIDE;
+    IOReturn        setCursorState(SInt32 x, SInt32 y, bool visible) GARNET_FB_OVERRIDE;
     IOReturn        setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
     IOReturn        registerForInterruptType(IOSelect interruptType, IOFBInterruptProc proc,
                                              OSObject *target, void *ref,
-                                             void **interruptRef) APPLE_KEXT_OVERRIDE;
+                                             void **interruptRef) GARNET_FB_OVERRIDE;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Woverloaded-virtual"
-    IOReturn        unregisterInterrupt(void *interruptRef) APPLE_KEXT_OVERRIDE;
+    IOReturn        unregisterInterrupt(void *interruptRef) GARNET_FB_OVERRIDE;
 #pragma clang diagnostic pop
-    IOReturn        setInterruptState(void *interruptRef, UInt32 state) APPLE_KEXT_OVERRIDE;
+    IOReturn        setInterruptState(void *interruptRef, UInt32 state) GARNET_FB_OVERRIDE;
     IOReturn        doI2CRequest(UInt32 bus, struct IOI2CBusTiming *timing,
-                                 struct IOI2CRequest *request) APPLE_KEXT_OVERRIDE;
+                                 struct IOI2CRequest *request) GARNET_FB_OVERRIDE;
 
     // Non-virtual lifecycle & subsystem helpers across the 6 Primary FB TUs.
     void     onDriverReady(GarnetDriver *driver);
@@ -377,6 +399,7 @@ private:
     bool                        fDpmsSavedCursorVisible { false };
 };
 
-#endif /* !GARNET_BOOTKC_LATEBIND */
+#undef GARNET_FB_BASE_CLASS
+#undef GARNET_FB_OVERRIDE
 
 #endif /* GarnetPrimaryFramebuffer_hpp */

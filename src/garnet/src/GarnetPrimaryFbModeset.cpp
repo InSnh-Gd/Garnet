@@ -8,8 +8,6 @@
 
 #include "GarnetPrimaryFramebufferInternal.hpp"
 
-#if !GARNET_BOOTKC_LATEBIND
-
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
 #include <string.h>
@@ -269,7 +267,7 @@ void AMDGarnetPrimaryFramebuffer::teardownAudioAndVrrLocked(GarnetDriver *driver
 
 IOReturn AMDGarnetPrimaryFramebuffer::message(UInt32 type, IOService *provider, void *argument) {
     if (type != kGarnetAudioSetRateMessage) {
-        return IOFramebuffer::message(type, provider, argument);
+        return fbSuperMessage(this, type, provider, argument);
     }
     if (!provider || !provider->getProperty("Garnet,HDAVersion")) {
         return kIOReturnNotPrivileged;
@@ -799,5 +797,3 @@ void AMDGarnetPrimaryFramebuffer::syncHdr10SignalingLocked(bool *outHdrChanged, 
         (void)garnet::dcn::sharedDisplayGammaController().setHdr10Active(activeOtg(), fHdrActive);
     }
 }
-
-#endif /* !GARNET_BOOTKC_LATEBIND */

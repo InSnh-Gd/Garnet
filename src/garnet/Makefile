@@ -95,7 +95,6 @@ CORE_CPP_SRCS := \
 	src/syskc_latebind.cpp \
 	src/webkit_mmap_hook.cpp
 
-ifeq ($(GARNET_BOOTKC_LATEBIND),0)
 FB_CPP_SRCS := \
 	src/GarnetPrimaryFbCore.cpp \
 	src/GarnetPrimaryFbEdidAux.cpp \
@@ -103,9 +102,6 @@ FB_CPP_SRCS := \
 	src/GarnetPrimaryFbFams2Pm.cpp \
 	src/GarnetPrimaryFbVblHpd.cpp \
 	src/GarnetPrimaryFbCursor.cpp
-else
-FB_CPP_SRCS :=
-endif
 
 AMD_CPP_SRCS := $(sort $(wildcard src/amd/*.cpp))
 VCN_CPP_SRCS := $(sort $(wildcard src/vcn/*.cpp))
@@ -342,7 +338,9 @@ $(PLIST_OUT): Info.plist | $(MACOS_DIR)
 ifeq ($(GARNET_BOOTKC_LATEBIND),1)
 	@python3 -c 'import plistlib; from pathlib import Path; \
 		p = plistlib.loads(Path("Info.plist").read_bytes()); \
-		p.get("IOKitPersonalities", {}).pop("AMDGarnetPrimaryFramebuffer", None); \
+		pers = p.get("IOKitPersonalities", {}); \
+		fb = pers.pop("AMDGarnetPrimaryFramebuffer", None); \
+		pers.__setitem__("GarnetBootFramebufferHold", {**fb, "IOClass": "GarnetBootFramebufferHold", "IOProbeScore": 100000}) if isinstance(fb, dict) else None; \
 		p.get("OSBundleLibraries", {}).pop("com.apple.iokit.IOGraphicsFamily", None); \
 		p["GarnetBootKCLateBind"] = True; \
 		Path("$@").write_bytes(plistlib.dumps(p))'

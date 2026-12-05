@@ -5,34 +5,50 @@
 //  zero-overhead no-op unless diagnostic boot-arg `garnet-bootkc=1` is passed.
 //  When GARNET_BOOTKC_LATEBIND=1, it resolves IOGraphicsFamily from
 //  SystemKernelExtensions.kc after APFS root mount, verifies KASLR slide,
-//  live LC_UUID, IOFramebuffer class size (464), 350-slot vtable + prologues,
-//  synthesizes the runtime vtable, and registers AMDGarnetPrimaryFramebuffer
-//  via OSMetaClass::preModLoad/postModLoad without static IOGraphicsFamily links.
+//  live LC_UUID, IOFramebuffer / IOI2CInterface vtables + prologues,
+//  synthesizes runtime vtables, registers AMDGarnetPrimaryFramebuffer and
+//  GarnetI2CInterface via OSMetaClass::preModLoad/postModLoad, and publishes
+//  the AMDGarnetPrimaryFramebuffer personality into IOCatalogue.
 //
 #pragma once
 
 #include <stdint.h>
+#include <IOKit/IOReturn.h>
 #include "syskc_latebind_pure.h"
 
 class GarnetDriver;
+class IOService;
+class OSArray;
+class OSMetaClass;
+class OSObject;
 
 namespace garnet_latebind {
 
-// Invoked from GarnetDriver::start() after GPU bring-up & APFS root mount.
-// Returns true when BootKC late-binding is not needed (AuxKC default), armed,
-// or asynchronously waiting for SystemKernelExtensions.kc families to load;
-// returns false on immediate fail-closed gate failure when GARNET_BOOTKC_LATEBIND=1.
 bool on_driver_ready(GarnetDriver *driver);
-
-// Wait up to maxWaitMs for any deferred BootKC late-bind worker to settle.
-// Returns true once settled (or if no worker is active) and writes the current
-// status to outStatus when non-null.
 bool wait_until_settled(uint32_t maxWaitMs, LateBindStatus *outStatus = nullptr);
-
-// Clean teardown on GarnetDriver::stop() / unload path.
 void on_driver_stop();
-
-// Human-readable status string published to IORegistry ("Garnet,BootKCLateBind").
 const char *runtime_status_string();
+
+// Runtime parent dispatch helpers used by AMDGarnetPrimaryFramebuffer & GarnetDisplayDdc
+// when compiled with GARNET_BOOTKC_LATEBIND=1 (zero static SysKC symbol imports).
+bool     parent_fb_start(void *self, IOService *provider);
+void     parent_fb_stop(void *self, IOService *provider);
+void     parent_fb_free(void *self);
+IOReturn parent_fb_message(void *self, uint32_t type, IOService *provider, void *argument);
+IOReturn parent_fb_set_properties(void *self, OSObject *properties);
+IOReturn parent_fb_validate_detailed_timing(void *self, void *description, uint64_t descripSize);
+IOReturn parent_fb_set_detailed_timings(void *self, OSArray *array);
+IOReturn parent_fb_set_attribute(void *self, uint32_t attribute, uintptr_t value);
+IOReturn parent_fb_get_attribute(void *self, uint32_t attribute, uintptr_t *value);
+IOReturn parent_fb_set_attribute_for_connection(void *self, int32_t connectIndex,
+                                                uint32_t attribute, uintptr_t value);
+IOReturn parent_fb_get_attribute_for_connection(void *self, int32_t connectIndex,
+                                                uint32_t attribute, uintptr_t *value);
+IOReturn parent_fb_handle_event(void *self, int event, void *info);
+bool     parent_fb_convert_cursor_image(void *self, void *cursorImage, void *desc, void *info);
+
+IOService *create_late_i2c_interface(uint32_t headIndex, uint64_t interfaceId, bool isDp);
+bool       register_late_i2c_interface(IOService *i2cObj, uint64_t interfaceId);
+const OSMetaClass *primary_fb_metaclass();
 
 } // namespace garnet_latebind

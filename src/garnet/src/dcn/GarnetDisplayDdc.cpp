@@ -5,23 +5,11 @@
 // coalesced thread_call worker, Dekker S3/HPD/unload quiesce barrier, and lifecycle facade.
 
 #include "GarnetDisplayDdc.hpp"
-
-#if GARNET_BOOTKC_LATEBIND
-
-bool garnet_ddc_attach_display(IOFramebuffer *, const GarnetDdcHeadConfig &) { return false; }
-void garnet_ddc_detach_display(uint32_t) {}
-void garnet_ddc_on_hpd(uint32_t, bool, const GarnetDdcHeadConfig *) {}
-void garnet_ddc_on_s3_suspend(uint32_t) {}
-void garnet_ddc_on_s3_resume(uint32_t) {}
-void garnet_ddc_on_dpms(uint32_t, bool) {}
-void garnet_ddc_set_hdr_active(uint32_t, bool) {}
-IOReturn garnet_ddc_do_i2c_request(uint32_t, IOI2CRequest *) { return kIOReturnUnsupported; }
-void garnet_ddc_detach_all() {}
-
-#else  // !GARNET_BOOTKC_LATEBIND
-
 #include "dcn41_i2c_aux_xfer.hpp"
 #include "../amd/rdna4_log.h"
+#if GARNET_BOOTKC_LATEBIND
+#include "../syskc_latebind.hpp"
+#endif
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -53,7 +41,11 @@ rdna4ddc::BootPolicy read_boot_policy() {
     const bool hasI2c = PE_parse_boot_argn("garnet-i2c", &i2cVal, sizeof(i2cVal));
     const bool hasDdc = PE_parse_boot_argn("garnet-ddc", &ddcVal, sizeof(ddcVal));
     const bool hasEdm = PE_parse_boot_argn("garnet-ddc-edm", &edmVal, sizeof(edmVal));
-    return rdna4ddc::compute_boot_policy(hasI2c, i2cVal, hasDdc, ddcVal, hasEdm, edmVal);
+    rdna4ddc::BootPolicy pol = rdna4ddc::compute_boot_policy(hasI2c, i2cVal, hasDdc, ddcVal, hasEdm, edmVal);
+#if GARNET_BOOTKC_LATEBIND
+    pol.ddcParamHandlerEnabled = false;
+#endif
+    return pol;
 }
 
 IOReturn xfer_status_to_ioreturn(rdna4ddc::XferStatus st) {
@@ -95,10 +87,12 @@ struct HeadSlot {
     bool workerActive = false;
     bool dpmsBlanked = false;
 
-    IOFramebuffer *fb = nullptr;
+    IOService *fb = nullptr;
+    IOService *i2cIface = nullptr;
+#if !GARNET_BOOTKC_LATEBIND
     IODisplay *display = nullptr;
-    GarnetI2CInterface *i2cIface = nullptr;
     GarnetDisplayParameterHandler *paramHandler = nullptr;
+#endif
     thread_call_t workerCall = nullptr;
 };
 
@@ -194,6 +188,7 @@ void quiesce_head(HeadSlot &h) {
     }
 }
 
+#if !GARNET_BOOTKC_LATEBIND
 const OSSymbol *param_id_to_symbol(rdna4ddc::ParamId p) {
     switch (p) {
         case rdna4ddc::kParamBrightness:    return gIODisplayBrightnessKey;
@@ -238,8 +233,10 @@ OSDictionary *build_verified_params_locked(const HeadSlot &h) {
     }
     return dict;
 }
+#endif
 
 void publish_params_to_display(HeadSlot &h) {
+#if !GARNET_BOOTKC_LATEBIND
     IOLock *lk = ensure_head_lock(h);
     if (!lk) return;
 
@@ -281,9 +278,13 @@ void publish_params_to_display(HeadSlot &h) {
     }
     if (fresh) fresh->release();
     if (disp) disp->release();
+#else
+    (void)h;
+#endif
 }
 
 void sync_cached_param_to_display(HeadSlot &h, rdna4ddc::ParamId p, uint16_t val) {
+#if !GARNET_BOOTKC_LATEBIND
     const OSSymbol *sym = param_id_to_symbol(p);
     if (!sym) return;
     IOLock *lk = ensure_head_lock(h);
@@ -310,6 +311,11 @@ void sync_cached_param_to_display(HeadSlot &h, rdna4ddc::ParamId p, uint16_t val
     }
     if (fresh) fresh->release();
     if (disp) disp->release();
+#else
+    (void)h;
+    (void)p;
+    (void)val;
+#endif
 }
 
 bool run_hardware_probe(uint32_t headIndex, HeadSlot &h) {
@@ -665,6 +671,7 @@ IOReturn execute_i2c_request_for_head(uint32_t headIndex, IOI2CRequest *request,
 
 }  // namespace
 
+#if !GARNET_BOOTKC_LATEBIND
 // ---- GarnetI2CInterface ------------------------------------------------------------------------
 
 OSDefineMetaClassAndStructors(GarnetI2CInterface, IOI2CInterface)
@@ -832,10 +839,21 @@ void GarnetDisplayParameterHandler::stop(IOService *provider) {
     }
     IODisplayParameterHandler::stop(provider);
 }
+#endif  // !GARNET_BOOTKC_LATEBIND
+
+IOReturn garnet_ddc_late_i2c_start_io(uint32_t headIndex, IOI2CRequest *request) {
+    return execute_i2c_request_for_head(headIndex, request, /*fromUserspace=*/true);
+}
+
+void garnet_ddc_late_i2c_stop(uint32_t headIndex) {
+    if (headIndex < rdna4ddc::kMaxHeads) {
+        quiesce_head(gHeads[headIndex]);
+    }
+}
 
 // ---- Lifecycle Facade --------------------------------------------------------------------------
 
-bool garnet_ddc_attach_display(IOFramebuffer *fb, const GarnetDdcHeadConfig &cfg) {
+bool garnet_ddc_attach_display(IOService *fb, const GarnetDdcHeadConfig &cfg) {
     if (!fb || cfg.headIndex >= rdna4ddc::kMaxHeads) return false;
 
     rdna4dcn::ddc_transport_init();
@@ -885,6 +903,27 @@ bool garnet_ddc_attach_display(IOFramebuffer *fb, const GarnetDdcHeadConfig &cfg
     h.quiesce.rearm();
 
     // Attach zero-fbLock GarnetI2CInterface and publish IOFBI2CInterfaceIDs (omitting IOFBI2CInterfaceInfo).
+#if GARNET_BOOTKC_LATEBIND
+    IOService *i2c = garnet_latebind::create_late_i2c_interface(cfg.headIndex, ifaceId, cfg.isDp);
+    if (i2c) {
+        if (i2c->attach(fb)) {
+            (void)garnet_latebind::register_late_i2c_interface(i2c, ifaceId);
+            if (OSArray *ids = OSArray::withCapacity(1u)) {
+                if (OSNumber *num = OSNumber::withNumber(ifaceId, 64u)) {
+                    ids->setObject(num);
+                    num->release();
+                    fb->setProperty(kIOFBI2CInterfaceIDsKey, ids);
+                }
+                ids->release();
+            }
+            IOLockLock(lk);
+            h.i2cIface = i2c;
+            IOLockUnlock(lk);
+        } else {
+            i2c->release();
+        }
+    }
+#else
     GarnetI2CInterface *i2c = GarnetI2CInterface::withHead(cfg.headIndex, ifaceId, cfg.isDp);
     if (i2c) {
         if (i2c->attach(fb)) {
@@ -919,6 +958,7 @@ bool garnet_ddc_attach_display(IOFramebuffer *fb, const GarnetDdcHeadConfig &cfg
             }
         }
     }
+#endif
 
     if (policy.ddcParamHandlerEnabled) {
         schedule_head_worker(h, 0u);
@@ -942,10 +982,12 @@ void garnet_ddc_detach_display(uint32_t headIndex) {
 
     quiesce_head(h);
 
-    IOFramebuffer *fb = nullptr;
+    IOService *fb = nullptr;
+    IOService *i2c = nullptr;
+#if !GARNET_BOOTKC_LATEBIND
     IODisplay *disp = nullptr;
-    GarnetI2CInterface *i2c = nullptr;
     GarnetDisplayParameterHandler *handler = nullptr;
+#endif
     thread_call_t call = nullptr;
 
     IOLockLock(lk);
@@ -954,10 +996,12 @@ void garnet_ddc_detach_display(uint32_t headIndex) {
     h.probePending = false;
     h.paramsPublished = false;
     h.ddc.reset_for_disconnect();
-    fb = h.fb;           h.fb = nullptr;
-    disp = h.display;    h.display = nullptr;
-    i2c = h.i2cIface;    h.i2cIface = nullptr;
+    fb = h.fb;        h.fb = nullptr;
+    i2c = h.i2cIface; h.i2cIface = nullptr;
+#if !GARNET_BOOTKC_LATEBIND
+    disp = h.display;         h.display = nullptr;
     handler = h.paramHandler; h.paramHandler = nullptr;
+#endif
     call = __atomic_exchange_n(&h.workerCall, nullptr, __ATOMIC_ACQ_REL);
     IOLockUnlock(lk);
 
@@ -965,10 +1009,12 @@ void garnet_ddc_detach_display(uint32_t headIndex) {
         (void)thread_call_cancel(call);
         (void)thread_call_free(call);
     }
+#if !GARNET_BOOTKC_LATEBIND
     if (handler) {
         if (fb) handler->detach(fb);
         handler->release();
     }
+#endif
     if (i2c) {
         if (fb) {
             fb->removeProperty(kIOFBI2CInterfaceIDsKey);
@@ -976,7 +1022,9 @@ void garnet_ddc_detach_display(uint32_t headIndex) {
         }
         i2c->release();
     }
+#if !GARNET_BOOTKC_LATEBIND
     if (disp) disp->release();
+#endif
     if (fb) fb->release();
 }
 
@@ -1104,5 +1152,3 @@ void garnet_ddc_detach_all() {
     }
     rdna4dcn::ddc_transport_shutdown();
 }
-
-#endif  // !GARNET_BOOTKC_LATEBIND

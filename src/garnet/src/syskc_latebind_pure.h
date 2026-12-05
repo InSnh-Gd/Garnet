@@ -41,33 +41,68 @@ constexpr char kIOAccel2BundleID[]     = "com.apple.iokit.IOAcceleratorFamily2";
 constexpr uint32_t kIOFramebufferClassSize = 464u;
 constexpr uint32_t kIOFramebufferNSlots    = 350u;
 
-// Mangled C++ ABI symbols required from IOGraphicsFamily for late-bound primary framebuffer.
-constexpr char kSymIOFramebufferMeta[]             = "__ZN13IOFramebuffer10gMetaClassE";
-constexpr char kSymIOFramebufferVtable[]           = "__ZTV13IOFramebuffer";
-constexpr char kSymIOFramebufferC2[]               = "__ZN13IOFramebufferC2EPK11OSMetaClass";
-constexpr char kSymIOFramebufferD2[]               = "__ZN13IOFramebufferD2Ev";
-constexpr char kSymIOFramebufferHandleEvent[]      = "__ZN13IOFramebuffer11handleEventEiPv";
-constexpr char kSymIOFramebufferD1[]               = "__ZN13IOFramebufferD1Ev";
-constexpr char kSymIOFramebufferD0[]               = "__ZN13IOFramebufferD0Ev";
-constexpr char kSymIOFramebufferGetMetaClass[]     = "__ZNK13IOFramebuffer12getMetaClassEv";
-constexpr char kSymIOFramebufferProbe[]            = "__ZN13IOFramebuffer5probeEP9IOServicePi";
-constexpr char kSymIOFramebufferStart[]            = "__ZN13IOFramebuffer5startEP9IOService";
-constexpr char kSymIOFramebufferGetVRAMRange[]     = "__ZN13IOFramebuffer12getVRAMRangeEv";
-constexpr char kSymIOFramebufferEnableController[] = "__ZN13IOFramebuffer16enableControllerEv";
-constexpr char kSymIOFramebufferSetDisplayMode[]   = "__ZN13IOFramebuffer14setDisplayModeEii";
+// Mangled C++ ABI symbols required from IOGraphicsFamily for late-bound primary framebuffer & DDC.
+constexpr char kSymIOFramebufferMeta[]              = "__ZN13IOFramebuffer10gMetaClassE";
+constexpr char kSymIOFramebufferVtable[]            = "__ZTV13IOFramebuffer";
+constexpr char kSymIOFramebufferC2[]                = "__ZN13IOFramebufferC2EPK11OSMetaClass";
+constexpr char kSymIOFramebufferD2[]                = "__ZN13IOFramebufferD2Ev";
+constexpr char kSymIOFramebufferHandleEvent[]       = "__ZN13IOFramebuffer11handleEventEiPv";
+constexpr char kSymIOFramebufferD1[]                = "__ZN13IOFramebufferD1Ev";
+constexpr char kSymIOFramebufferD0[]                = "__ZN13IOFramebufferD0Ev";
+constexpr char kSymIOFramebufferGetMetaClass[]      = "__ZNK13IOFramebuffer12getMetaClassEv";
+constexpr char kSymIOFramebufferFree[]              = "__ZN13IOFramebuffer4freeEv";
+constexpr char kSymIOFramebufferSetProperties[]     = "__ZN13IOFramebuffer13setPropertiesEP8OSObject";
+constexpr char kSymIOFramebufferProbe[]             = "__ZN13IOFramebuffer5probeEP9IOServicePi";
+constexpr char kSymIOFramebufferStart[]             = "__ZN13IOFramebuffer5startEP9IOService";
+constexpr char kSymIOFramebufferStop[]              = "__ZN13IOFramebuffer4stopEP9IOService";
+constexpr char kSymIOFramebufferMessage[]           = "__ZN13IOFramebuffer7messageEjP9IOServicePv";
+constexpr char kSymIOFramebufferDoI2CRequest[]      = "__ZN13IOFramebuffer12doI2CRequestEjP14IOI2CBusTimingP12IOI2CRequest";
+constexpr char kSymIOFramebufferSetGammaTable5[]    = "__ZN13IOFramebuffer13setGammaTableEjjjPvb";
+constexpr char kSymIOFramebufferIsConsoleDevice[]   = "__ZN13IOFramebuffer15isConsoleDeviceEv";
+constexpr char kSymIOFramebufferGetVRAMRange[]      = "__ZN13IOFramebuffer12getVRAMRangeEv";
+constexpr char kSymIOFramebufferEnableController[]  = "__ZN13IOFramebuffer16enableControllerEv";
+constexpr char kSymIOFramebufferSetDisplayMode[]    = "__ZN13IOFramebuffer14setDisplayModeEii";
+constexpr char kSymIOFramebufferGetStartupMode[]    = "__ZN13IOFramebuffer21getStartupDisplayModeEPiS0_";
+constexpr char kSymIOFramebufferSetCLUT[]           = "__ZN13IOFramebuffer18setCLUTWithEntriesEP12IOColorEntryjjj";
+constexpr char kSymIOFramebufferSetGammaTable4[]    = "__ZN13IOFramebuffer13setGammaTableEjjjPv";
+constexpr char kSymIOFramebufferSetAttribute[]      = "__ZN13IOFramebuffer12setAttributeEjm";
+constexpr char kSymIOFramebufferGetAttribute[]      = "__ZN13IOFramebuffer12getAttributeEjPm";
+constexpr char kSymIOFramebufferGetTimingInfo[]     = "__ZN13IOFramebuffer27getTimingInfoForDisplayModeEiP19IOTimingInformation";
+constexpr char kSymIOFramebufferValidateTiming[]    = "__ZN13IOFramebuffer22validateDetailedTimingEPvy";
+constexpr char kSymIOFramebufferSetDetailedTimings[]= "__ZN13IOFramebuffer18setDetailedTimingsEP7OSArray";
+constexpr char kSymIOFramebufferGetConnectionCount[]= "__ZN13IOFramebuffer18getConnectionCountEv";
+constexpr char kSymIOFramebufferSetAttrForConn[]    = "__ZN13IOFramebuffer25setAttributeForConnectionEijm";
+constexpr char kSymIOFramebufferGetAttrForConn[]    = "__ZN13IOFramebuffer25getAttributeForConnectionEijPm";
+constexpr char kSymIOFramebufferSetCursorImage[]    = "__ZN13IOFramebuffer14setCursorImageEPv";
+constexpr char kSymIOFramebufferSetCursorState[]    = "__ZN13IOFramebuffer14setCursorStateEiib";
+constexpr char kSymIOFramebufferHasDDCConnect[]     = "__ZN13IOFramebuffer13hasDDCConnectEi";
+constexpr char kSymIOFramebufferGetDDCBlock[]       = "__ZN13IOFramebuffer11getDDCBlockEijjjPhPy";
+constexpr char kSymIOFramebufferRegisterInterrupt[] = "__ZN13IOFramebuffer24registerForInterruptTypeEjPFvP8OSObjectPvES1_S2_PS2_";
+constexpr char kSymIOFramebufferUnregisterInterrupt[]= "__ZN13IOFramebuffer19unregisterInterruptEPv";
+constexpr char kSymIOFramebufferSetInterruptState[] = "__ZN13IOFramebuffer17setInterruptStateEPvj";
+
+// Mangled C++ ABI symbols for late-bound GarnetI2CInterface (IOI2CInterface).
+constexpr char kSymIOI2CInterfaceMeta[]             = "__ZN14IOI2CInterface10gMetaClassE";
+constexpr char kSymIOI2CInterfaceVtable[]           = "__ZTV14IOI2CInterface";
+constexpr char kSymIOI2CInterfaceC2[]               = "__ZN14IOI2CInterfaceC2EPK11OSMetaClass";
+constexpr char kSymIOI2CInterfaceD2[]               = "__ZN14IOI2CInterfaceD2Ev";
+constexpr char kSymIOI2CInterfaceRegisterI2C[]      = "__ZN14IOI2CInterface11registerI2CEy";
 
 // Anchor symbol from IOAcceleratorFamily2 for dual-anchor KASLR slide proof.
-constexpr char kSymIOGraphicsAccel2Meta[]          = "__ZN22IOGraphicsAccelerator210gMetaClassE";
+constexpr char kSymIOGraphicsAccel2Meta[]           = "__ZN22IOGraphicsAccelerator210gMetaClassE";
 
 // Verified baseline slot indices for macOS 26.x fallback table (25G83 / 25G332).
 constexpr uint16_t kPrimaryFbSlotD1                   = 0u;
 constexpr uint16_t kPrimaryFbSlotD0                   = 1u;
 constexpr uint16_t kPrimaryFbSlotGetMetaClass         = 7u;
 constexpr uint16_t kPrimaryFbSlotFree                 = 18u;
-constexpr uint16_t kPrimaryFbSlotSetProperties        = 90u;
+constexpr uint16_t kPrimaryFbSlotSetProperties        = 96u;
 constexpr uint16_t kPrimaryFbSlotProbe                = 183u;
 constexpr uint16_t kPrimaryFbSlotStart                = 184u;
 constexpr uint16_t kPrimaryFbSlotStop                 = 185u;
+constexpr uint16_t kPrimaryFbSlotMessage              = 230u;
+constexpr uint16_t kPrimaryFbSlotDoI2CRequest         = 271u;
+constexpr uint16_t kPrimaryFbSlotSetGammaTable5       = 273u;
 constexpr uint16_t kPrimaryFbSlotIsConsoleDevice      = 305u;
 constexpr uint16_t kPrimaryFbSlotGetApertureRange     = 309u;
 constexpr uint16_t kPrimaryFbSlotGetVRAMRange         = 310u;
@@ -81,6 +116,8 @@ constexpr uint16_t kPrimaryFbSlotGetPixelInfo         = 317u;
 constexpr uint16_t kPrimaryFbSlotGetCurrentMode       = 318u;
 constexpr uint16_t kPrimaryFbSlotSetDisplayMode       = 319u;
 constexpr uint16_t kPrimaryFbSlotGetStartupMode       = 322u;
+constexpr uint16_t kPrimaryFbSlotSetCLUTWithEntries   = 323u;
+constexpr uint16_t kPrimaryFbSlotSetGammaTable4       = 324u;
 constexpr uint16_t kPrimaryFbSlotSetAttribute         = 325u;
 constexpr uint16_t kPrimaryFbSlotGetAttribute         = 326u;
 constexpr uint16_t kPrimaryFbSlotGetTimingInfo        = 327u;
@@ -89,12 +126,15 @@ constexpr uint16_t kPrimaryFbSlotSetDetailedTimings   = 329u;
 constexpr uint16_t kPrimaryFbSlotGetConnectionCount   = 330u;
 constexpr uint16_t kPrimaryFbSlotSetAttrForConn       = 331u;
 constexpr uint16_t kPrimaryFbSlotGetAttrForConn       = 332u;
+constexpr uint16_t kPrimaryFbSlotSetCursorImage       = 334u;
+constexpr uint16_t kPrimaryFbSlotSetCursorState       = 335u;
 constexpr uint16_t kPrimaryFbSlotHasDDCConnect        = 344u;
 constexpr uint16_t kPrimaryFbSlotGetDDCBlock          = 345u;
 constexpr uint16_t kPrimaryFbSlotRegisterInterrupt    = 346u;
 constexpr uint16_t kPrimaryFbSlotUnregisterInterrupt  = 347u;
 constexpr uint16_t kPrimaryFbSlotSetInterruptState    = 348u;
 
+constexpr uint32_t kPrimaryFbOverrideCount = 41u;
 constexpr uint32_t kIOFramebufferPureCount = 8u;
 constexpr uint16_t kIOFramebufferPureSlots[kIOFramebufferPureCount] = {
     kPrimaryFbSlotGetApertureRange,
@@ -111,8 +151,15 @@ struct PrimaryFbSlotMap {
     uint16_t d1;
     uint16_t d0;
     uint16_t getMetaClass;
+    uint16_t free;
+    uint16_t setProperties;
     uint16_t probe;
     uint16_t start;
+    uint16_t stop;
+    uint16_t message;
+    uint16_t doI2CRequest;
+    uint16_t setGammaTable5;
+    uint16_t isConsoleDevice;
     uint16_t getApertureRange;
     uint16_t getVRAMRange;
     uint16_t enableController;
@@ -124,6 +171,24 @@ struct PrimaryFbSlotMap {
     uint16_t getPixelInfo;
     uint16_t getCurrentMode;
     uint16_t setDisplayMode;
+    uint16_t getStartupMode;
+    uint16_t setCLUTWithEntries;
+    uint16_t setGammaTable4;
+    uint16_t setAttribute;
+    uint16_t getAttribute;
+    uint16_t getTimingInfo;
+    uint16_t validateTiming;
+    uint16_t setDetailedTimings;
+    uint16_t getConnectionCount;
+    uint16_t setAttrForConn;
+    uint16_t getAttrForConn;
+    uint16_t setCursorImage;
+    uint16_t setCursorState;
+    uint16_t hasDDCConnect;
+    uint16_t getDDCBlock;
+    uint16_t registerInterrupt;
+    uint16_t unregisterInterrupt;
+    uint16_t setInterruptState;
 };
 
 struct MacOSBuildId {
@@ -170,8 +235,15 @@ constexpr PrimaryFbSlotMap kBaselineIOFramebufferSlots = {
     kPrimaryFbSlotD1,
     kPrimaryFbSlotD0,
     kPrimaryFbSlotGetMetaClass,
+    kPrimaryFbSlotFree,
+    kPrimaryFbSlotSetProperties,
     kPrimaryFbSlotProbe,
     kPrimaryFbSlotStart,
+    kPrimaryFbSlotStop,
+    kPrimaryFbSlotMessage,
+    kPrimaryFbSlotDoI2CRequest,
+    kPrimaryFbSlotSetGammaTable5,
+    kPrimaryFbSlotIsConsoleDevice,
     kPrimaryFbSlotGetApertureRange,
     kPrimaryFbSlotGetVRAMRange,
     kPrimaryFbSlotEnableController,
@@ -183,6 +255,24 @@ constexpr PrimaryFbSlotMap kBaselineIOFramebufferSlots = {
     kPrimaryFbSlotGetPixelInfo,
     kPrimaryFbSlotGetCurrentMode,
     kPrimaryFbSlotSetDisplayMode,
+    kPrimaryFbSlotGetStartupMode,
+    kPrimaryFbSlotSetCLUTWithEntries,
+    kPrimaryFbSlotSetGammaTable4,
+    kPrimaryFbSlotSetAttribute,
+    kPrimaryFbSlotGetAttribute,
+    kPrimaryFbSlotGetTimingInfo,
+    kPrimaryFbSlotValidateTiming,
+    kPrimaryFbSlotSetDetailedTimings,
+    kPrimaryFbSlotGetConnectionCount,
+    kPrimaryFbSlotSetAttrForConn,
+    kPrimaryFbSlotGetAttrForConn,
+    kPrimaryFbSlotSetCursorImage,
+    kPrimaryFbSlotSetCursorState,
+    kPrimaryFbSlotHasDDCConnect,
+    kPrimaryFbSlotGetDDCBlock,
+    kPrimaryFbSlotRegisterInterrupt,
+    kPrimaryFbSlotUnregisterInterrupt,
+    kPrimaryFbSlotSetInterruptState,
 };
 
 constexpr IOFramebufferBuildLayout kVerifiedIOFramebufferLayouts[] = {
@@ -339,6 +429,10 @@ inline bool is_canonical_kernel_addr(uint64_t addr) {
     return addr >= kKernelCanonicalMin;
 }
 
+inline bool is_valid_syskc_disk_addr(uint64_t addr) {
+    return (addr > 0ULL && addr < kMaxSysKCFileBytes) || is_canonical_kernel_addr(addr);
+}
+
 inline uint32_t read_le32(const uint8_t *p) {
     return static_cast<uint32_t>(p[0])
          | (static_cast<uint32_t>(p[1]) << 8)
@@ -416,7 +510,7 @@ inline LateBindStatus parse_fileset_entry(const uint8_t *hdrBuf, size_t hdrLen,
             if (nameOff >= 24u && nameOff < cmdsize) {
                 const size_t avail = static_cast<size_t>(cmdsize - nameOff);
                 if (cstr_equals_bounded(hdrBuf + off + nameOff, avail, targetBundleID)) {
-                    if (fileoff + 32ULL > fileSize || !is_canonical_kernel_addr(vmaddr)) {
+                    if (fileoff + 32ULL > fileSize || !is_valid_syskc_disk_addr(vmaddr)) {
                         return LateBindStatus::kInvalidHeader;
                     }
                     out.vmaddr = vmaddr;
@@ -485,7 +579,7 @@ inline LateBindStatus parse_subimage_meta(const uint8_t *hdrBuf, size_t hdrLen,
                 cstr_equals_bounded(segName, 16u, "__TEXT_EXEC")) {
                 const uint64_t vmaddr = read_le64(hdrBuf + off + 24u);
                 const uint64_t vmsize = read_le64(hdrBuf + off + 32u);
-                if (vmsize > 0ULL && is_canonical_kernel_addr(vmaddr)) {
+                if (vmsize > 0ULL && is_valid_syskc_disk_addr(vmaddr)) {
                     // Prefer __TEXT_EXEC if present, otherwise __TEXT.
                     if (!out.hasTextSeg || cstr_equals_bounded(segName, 16u, "__TEXT_EXEC")) {
                         out.textVmAddr = vmaddr;
@@ -535,7 +629,7 @@ inline LateBindStatus resolve_symtab_queries(const uint8_t *nlistBuf, uint32_t n
         // Skip stab/debug entries and undefined entries.
         if ((ntype & 0xE0u) != 0u) continue;
         if ((ntype & 0x0Eu) == 0u) continue;
-        if (strx >= strsize || !is_canonical_kernel_addr(nval)) continue;
+        if (strx >= strsize || !is_valid_syskc_disk_addr(nval)) continue;
 
         const size_t avail = static_cast<size_t>(strsize - strx);
         for (uint32_t q = 0u; q < nQueries; ++q) {
@@ -556,8 +650,8 @@ inline LateBindStatus verify_dual_anchor_slide(uint64_t liveGfxMeta, uint64_t di
                                                uint64_t liveAccMeta, uint64_t diskAccMeta,
                                                uint64_t &outSlide) {
     outSlide = 0ULL;
-    if (!is_canonical_kernel_addr(liveGfxMeta) || !is_canonical_kernel_addr(diskGfxMeta) ||
-        !is_canonical_kernel_addr(liveAccMeta) || !is_canonical_kernel_addr(diskAccMeta)) {
+    if (!is_canonical_kernel_addr(liveGfxMeta) || !is_valid_syskc_disk_addr(diskGfxMeta) ||
+        !is_canonical_kernel_addr(liveAccMeta) || !is_valid_syskc_disk_addr(diskAccMeta)) {
         return LateBindStatus::kNonCanonicalAddress;
     }
     const uint64_t slideGfx = liveGfxMeta - diskGfxMeta;
@@ -576,7 +670,7 @@ inline LateBindStatus verify_dual_anchor_slide(uint64_t liveGfxMeta, uint64_t di
 inline LateBindStatus verify_single_anchor_slide(uint64_t liveMeta, uint64_t diskMeta,
                                                  uint64_t &outSlide) {
     outSlide = 0ULL;
-    if (!is_canonical_kernel_addr(liveMeta) || !is_canonical_kernel_addr(diskMeta)) {
+    if (!is_canonical_kernel_addr(liveMeta) || !is_valid_syskc_disk_addr(diskMeta)) {
         return LateBindStatus::kNonCanonicalAddress;
     }
     const uint64_t slide = liveMeta - diskMeta;
@@ -936,32 +1030,30 @@ inline LateBindStatus resolve_ioframebuffer_layout(const uint8_t *nlistBuf, uint
     }
 
     // 1. Primary path: dynamic LC_SYMTAB symbol-to-slot resolution (handles shifted macOS 26.x builds).
+    // Note: IOFramebuffer inherits IOService::probe rather than defining IOFramebuffer::probe on real
+    // SystemKernelExtensions.kc, so resolve the 7 always-present IOFramebuffer anchor methods first
+    // and resolve optional concrete override methods individually with structural-offset fallback.
     if (nlistBuf && strBuf && nsyms > 0u && strsize > 0u) {
-        VtableSymbolSlotQuery sq[8] = {
+        VtableSymbolSlotQuery sq[7] = {
             { kSymIOFramebufferD1,               0u, false },
             { kSymIOFramebufferD0,               0u, false },
             { kSymIOFramebufferGetMetaClass,     0u, false },
-            { kSymIOFramebufferProbe,            0u, false },
             { kSymIOFramebufferStart,            0u, false },
             { kSymIOFramebufferGetVRAMRange,     0u, false },
             { kSymIOFramebufferEnableController, 0u, false },
             { kSymIOFramebufferSetDisplayMode,   0u, false },
         };
         if (resolve_vtable_slots_from_symtab(nlistBuf, nsyms, strBuf, strsize, slide,
-                                             liveVtWithHdr, measuredSlots, sq, 8u) == LateBindStatus::kOk) {
+                                             liveVtWithHdr, measuredSlots, sq, 7u) == LateBindStatus::kOk) {
             const uint16_t d1 = sq[0].slot;
             const uint16_t d0 = sq[1].slot;
             const uint16_t gmc = sq[2].slot;
-            const uint16_t probe = sq[3].slot;
-            const uint16_t start = sq[4].slot;
-            const uint16_t getVram = sq[5].slot;
-            const uint16_t enableCtl = sq[6].slot;
-            const uint16_t setMode = sq[7].slot;
+            const uint16_t start = sq[3].slot;
+            const uint16_t getVram = sq[4].slot;
+            const uint16_t enableCtl = sq[5].slot;
+            const uint16_t setMode = sq[6].slot;
 
-            // Verify IOFramebuffer structural invariants around the 8 pure virtual slots:
-            // getApertureRange == getVRAMRange - 1, enableController == getVRAMRange + 1,
-            // and the remaining 7 pure virtuals are contiguous between enableController and setDisplayMode.
-            if (d1 != 0u || d0 != 1u || getVram == 0u ||
+            if (d1 != 0u || d0 != 1u || start == 0u || getVram < 6u ||
                 enableCtl != static_cast<uint16_t>(getVram + 1u) ||
                 setMode != static_cast<uint16_t>(enableCtl + 8u)) {
                 return LateBindStatus::kVtableSlotMismatch;
@@ -981,27 +1073,76 @@ inline LateBindStatus resolve_ioframebuffer_layout(const uint8_t *nlistBuf, uint
                 out.pureSlots[i] = expectedPure[i];
             }
 
+            auto resolveOpt = [&](const char *sym, int32_t fallbackVal, uint16_t &dst) -> bool {
+                VtableSymbolSlotQuery oq[1] = { { sym, 0u, false } };
+                const LateBindStatus ost = resolve_vtable_slots_from_symtab(
+                    nlistBuf, nsyms, strBuf, strsize, slide, liveVtWithHdr, measuredSlots, oq, 1u);
+                if (ost == LateBindStatus::kOk) {
+                    dst = oq[0].slot;
+                    return true;
+                }
+                if (ost != LateBindStatus::kMissingSymbol) return false;
+                if (fallbackVal < 0 || static_cast<uint32_t>(fallbackVal) >= measuredSlots) return false;
+                dst = static_cast<uint16_t>(fallbackVal);
+                return true;
+            };
+
+            const int32_t svcShift  = static_cast<int32_t>(start) - static_cast<int32_t>(kPrimaryFbSlotStart);
+            const int32_t fbShift   = static_cast<int32_t>(getVram) - static_cast<int32_t>(kPrimaryFbSlotGetVRAMRange);
+            const int32_t tailShift = static_cast<int32_t>(setMode) - static_cast<int32_t>(kPrimaryFbSlotSetDisplayMode);
+
+            PrimaryFbSlotMap m {};
+            m.d1                  = d1;
+            m.d0                  = d0;
+            m.getMetaClass        = gmc;
+            m.start               = start;
+            m.getApertureRange    = expectedPure[0];
+            m.getVRAMRange        = getVram;
+            m.enableController    = enableCtl;
+            m.getPixelFormats     = expectedPure[1];
+            m.getDisplayModeCount = expectedPure[2];
+            m.getDisplayModes     = expectedPure[3];
+            m.getInfoForMode      = expectedPure[4];
+            m.getPixelFmtsForMode = expectedPure[5];
+            m.getPixelInfo        = expectedPure[6];
+            m.getCurrentMode      = expectedPure[7];
+            m.setDisplayMode      = setMode;
+
+            if (!resolveOpt(kSymIOFramebufferFree, static_cast<int32_t>(kPrimaryFbSlotFree), m.free) ||
+                !resolveOpt(kSymIOFramebufferSetProperties, static_cast<int32_t>(kPrimaryFbSlotSetProperties) + svcShift, m.setProperties) ||
+                !resolveOpt(kSymIOFramebufferProbe, static_cast<int32_t>(start) - 1, m.probe) ||
+                !resolveOpt(kSymIOFramebufferStop, static_cast<int32_t>(start) + 1, m.stop) ||
+                !resolveOpt(kSymIOFramebufferMessage, static_cast<int32_t>(kPrimaryFbSlotMessage) + svcShift, m.message) ||
+                !resolveOpt(kSymIOFramebufferDoI2CRequest, static_cast<int32_t>(kPrimaryFbSlotDoI2CRequest) + fbShift, m.doI2CRequest) ||
+                !resolveOpt(kSymIOFramebufferSetGammaTable5, static_cast<int32_t>(kPrimaryFbSlotSetGammaTable5) + fbShift, m.setGammaTable5) ||
+                !resolveOpt(kSymIOFramebufferIsConsoleDevice, static_cast<int32_t>(kPrimaryFbSlotIsConsoleDevice) + fbShift, m.isConsoleDevice) ||
+                !resolveOpt(kSymIOFramebufferGetStartupMode, static_cast<int32_t>(kPrimaryFbSlotGetStartupMode) + tailShift, m.getStartupMode) ||
+                !resolveOpt(kSymIOFramebufferSetCLUT, static_cast<int32_t>(kPrimaryFbSlotSetCLUTWithEntries) + tailShift, m.setCLUTWithEntries) ||
+                !resolveOpt(kSymIOFramebufferSetGammaTable4, static_cast<int32_t>(kPrimaryFbSlotSetGammaTable4) + tailShift, m.setGammaTable4) ||
+                !resolveOpt(kSymIOFramebufferSetAttribute, static_cast<int32_t>(kPrimaryFbSlotSetAttribute) + tailShift, m.setAttribute) ||
+                !resolveOpt(kSymIOFramebufferGetAttribute, static_cast<int32_t>(kPrimaryFbSlotGetAttribute) + tailShift, m.getAttribute) ||
+                !resolveOpt(kSymIOFramebufferGetTimingInfo, static_cast<int32_t>(kPrimaryFbSlotGetTimingInfo) + tailShift, m.getTimingInfo) ||
+                !resolveOpt(kSymIOFramebufferValidateTiming, static_cast<int32_t>(kPrimaryFbSlotValidateTiming) + tailShift, m.validateTiming) ||
+                !resolveOpt(kSymIOFramebufferSetDetailedTimings, static_cast<int32_t>(kPrimaryFbSlotSetDetailedTimings) + tailShift, m.setDetailedTimings) ||
+                !resolveOpt(kSymIOFramebufferGetConnectionCount, static_cast<int32_t>(kPrimaryFbSlotGetConnectionCount) + tailShift, m.getConnectionCount) ||
+                !resolveOpt(kSymIOFramebufferSetAttrForConn, static_cast<int32_t>(kPrimaryFbSlotSetAttrForConn) + tailShift, m.setAttrForConn) ||
+                !resolveOpt(kSymIOFramebufferGetAttrForConn, static_cast<int32_t>(kPrimaryFbSlotGetAttrForConn) + tailShift, m.getAttrForConn) ||
+                !resolveOpt(kSymIOFramebufferSetCursorImage, static_cast<int32_t>(kPrimaryFbSlotSetCursorImage) + tailShift, m.setCursorImage) ||
+                !resolveOpt(kSymIOFramebufferSetCursorState, static_cast<int32_t>(kPrimaryFbSlotSetCursorState) + tailShift, m.setCursorState) ||
+                !resolveOpt(kSymIOFramebufferHasDDCConnect, static_cast<int32_t>(kPrimaryFbSlotHasDDCConnect) + tailShift, m.hasDDCConnect) ||
+                !resolveOpt(kSymIOFramebufferGetDDCBlock, static_cast<int32_t>(kPrimaryFbSlotGetDDCBlock) + tailShift, m.getDDCBlock) ||
+                !resolveOpt(kSymIOFramebufferRegisterInterrupt, static_cast<int32_t>(kPrimaryFbSlotRegisterInterrupt) + tailShift, m.registerInterrupt) ||
+                !resolveOpt(kSymIOFramebufferUnregisterInterrupt, static_cast<int32_t>(kPrimaryFbSlotUnregisterInterrupt) + tailShift, m.unregisterInterrupt) ||
+                !resolveOpt(kSymIOFramebufferSetInterruptState, static_cast<int32_t>(kPrimaryFbSlotSetInterruptState) + tailShift, m.setInterruptState)) {
+                return LateBindStatus::kVtableSlotMismatch;
+            }
+
             out.classSize = liveClassSize;
             out.nslots = measuredSlots;
             out.fromDynamicResolver = true;
             out.hasMatchedBuild = false;
             out.matchedBuild = MacOSBuildId {};
-            out.slots.d1                  = d1;
-            out.slots.d0                  = d0;
-            out.slots.getMetaClass        = gmc;
-            out.slots.probe               = probe;
-            out.slots.start               = start;
-            out.slots.getApertureRange    = expectedPure[0];
-            out.slots.getVRAMRange        = getVram;
-            out.slots.enableController    = enableCtl;
-            out.slots.getPixelFormats     = expectedPure[1];
-            out.slots.getDisplayModeCount = expectedPure[2];
-            out.slots.getDisplayModes     = expectedPure[3];
-            out.slots.getInfoForMode      = expectedPure[4];
-            out.slots.getPixelFmtsForMode = expectedPure[5];
-            out.slots.getPixelInfo        = expectedPure[6];
-            out.slots.getCurrentMode      = expectedPure[7];
-            out.slots.setDisplayMode      = setMode;
+            out.slots = m;
             return LateBindStatus::kOk;
         }
     }
@@ -1037,6 +1178,49 @@ inline LateBindStatus resolve_ioframebuffer_layout(const uint8_t *nlistBuf, uint
     }
 
     return LateBindStatus::kVtableSlotMismatch;
+}
+
+struct IOI2CResolvedLayout {
+    uint32_t classSize    { 0u };
+    uint32_t nslots       { 0u };
+    uint16_t d1           { 0u };
+    uint16_t d0           { 1u };
+    uint16_t getMetaClass { 7u };
+    uint16_t stop         { 185u };
+    uint16_t startIO      { 0u };
+};
+
+// Resolve IOI2CInterface's live vtable layout dynamically (startIO is its sole pure-virtual slot).
+inline LateBindStatus resolve_ioi2cinterface_layout(const uintptr_t *liveVtWithHdr,
+                                                    uint32_t liveClassSize,
+                                                    uintptr_t pureVirtualAddr,
+                                                    uint16_t ioServiceStopSlot,
+                                                    IOI2CResolvedLayout &out) {
+    out = IOI2CResolvedLayout {};
+    if (liveClassSize < 0x88u || liveClassSize > 512u || (liveClassSize & 7u) != 0u) {
+        return LateBindStatus::kClassSizeMismatch;
+    }
+    uint32_t measuredSlots = 0u;
+    LateBindStatus st = measure_vtable_slots(liveVtWithHdr, 250u, kMaxVtableSlots, measuredSlots);
+    if (st != LateBindStatus::kOk) return st;
+
+    uint16_t foundPure[2] {};
+    uint32_t pureCount = 0u;
+    st = discover_pure_virtual_slots(liveVtWithHdr, measuredSlots, pureVirtualAddr, foundPure, 2u, pureCount);
+    if (st != LateBindStatus::kOk || pureCount != 1u) {
+        return LateBindStatus::kVtablePureMismatch;
+    }
+    if (ioServiceStopSlot == 0u || ioServiceStopSlot >= measuredSlots || foundPure[0] == ioServiceStopSlot) {
+        return LateBindStatus::kVtableSlotMismatch;
+    }
+    out.classSize    = liveClassSize;
+    out.nslots       = measuredSlots;
+    out.d1           = 0u;
+    out.d0           = 1u;
+    out.getMetaClass = 7u;
+    out.stop         = ioServiceStopSlot;
+    out.startIO      = foundPure[0];
+    return LateBindStatus::kOk;
 }
 
 } // namespace garnet_latebind

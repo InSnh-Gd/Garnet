@@ -548,6 +548,107 @@ int main() {
               && strcmp(status_name(dTo.terminalStatus), "timeout") == 0);
     }
 
+    // 10. Full 41-slot PrimaryFbSlotMap (inherited IOService::probe, setProperties=96) & IOI2CInterface layout
+    {
+        const SyntheticSubimage realKcImg = build_subimage(
+            gfxUuid, kGfxVm, 0x40000ULL, 0x2000u, 0x3000u,
+            {
+                { kSymIOFramebufferD1,               static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 0u]) - kSlide },
+                { kSymIOFramebufferD0,               static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 1u]) - kSlide },
+                { kSymIOFramebufferGetMetaClass,     static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 7u]) - kSlide },
+                { kSymIOFramebufferSetProperties,    static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 96u]) - kSlide },
+                { kSymIOFramebufferStart,            static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 184u]) - kSlide },
+                { kSymIOFramebufferGetVRAMRange,     static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 310u]) - kSlide },
+                { kSymIOFramebufferEnableController, static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 311u]) - kSlide },
+                { kSymIOFramebufferSetDisplayMode,   static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 319u]) - kSlide },
+            });
+        PrimaryFbResolvedLayout realLay {};
+        const LateBindStatus realSt = resolve_ioframebuffer_layout(
+            realKcImg.nlist.data(), static_cast<uint32_t>(realKcImg.nlist.size() / 16u),
+            realKcImg.strtab.data(), static_cast<uint32_t>(realKcImg.strtab.size()),
+            kSlide, parentVt.data(), 464u, kPureAddr, realLay);
+        check("41-slot resolver handles inherited IOService::probe and setProperties=96",
+              realSt == LateBindStatus::kOk && realLay.fromDynamicResolver
+              && realLay.slots.setProperties == 96u
+              && realLay.slots.probe == 183u
+              && realLay.slots.start == 184u
+              && realLay.slots.stop == 185u
+              && realLay.slots.doI2CRequest == 271u
+              && realLay.slots.setInterruptState == 348u);
+
+        const PrimaryFbSlotMap &s = realLay.slots;
+        const uint16_t all41Slots[kPrimaryFbOverrideCount] = {
+            s.d1, s.d0, s.getMetaClass, s.free, s.setProperties, s.probe, s.start, s.stop,
+            s.message, s.doI2CRequest, s.setGammaTable5, s.isConsoleDevice,
+            s.getApertureRange, s.getVRAMRange, s.enableController, s.getPixelFormats,
+            s.getDisplayModeCount, s.getDisplayModes, s.getInfoForMode, s.getPixelFmtsForMode,
+            s.getPixelInfo, s.getCurrentMode, s.setDisplayMode, s.getStartupMode,
+            s.setCLUTWithEntries, s.setGammaTable4, s.setAttribute, s.getAttribute,
+            s.getTimingInfo, s.validateTiming, s.setDetailedTimings, s.getConnectionCount,
+            s.setAttrForConn, s.getAttrForConn, s.setCursorImage, s.setCursorState,
+            s.hasDDCConnect, s.getDDCBlock, s.registerInterrupt, s.unregisterInterrupt,
+            s.setInterruptState,
+        };
+        SlotPatch patches41[kPrimaryFbOverrideCount] {};
+        for (uint32_t i = 0u; i < kPrimaryFbOverrideCount; ++i) {
+            patches41[i] = { all41Slots[i], kOwnLo + 0x100u + i * 0x20u };
+        }
+        std::vector<uintptr_t> leaf41(350u + kVtableHeaderPtrs + 1u, 0u);
+        uint32_t fail41 = 0u;
+        check("synthesize_vtable applies all 41 distinct AMDGarnetPrimaryFramebuffer overrides cleanly",
+              synthesize_vtable(leaf41.data(), leaf41.size(), parentVt.data(), 350u,
+                                patches41, kPrimaryFbOverrideCount, kOwnLo, kOwnHi, &fail41, kPureAddr) == LateBindStatus::kOk);
+
+        // IOI2CInterface layout resolution (sole pure-virtual startIO slot)
+        constexpr uint32_t kI2cSlots = 268u;
+        std::vector<uintptr_t> i2cVt(kI2cSlots + kVtableHeaderPtrs + 1u, 0u);
+        for (uint32_t i = 0u; i < kI2cSlots; ++i) {
+            i2cVt[kVtableHeaderPtrs + i] = static_cast<uintptr_t>(kGfxVm + kSlide + 0x8000ULL + i * 16ULL);
+        }
+        i2cVt[kVtableHeaderPtrs + 266u] = kPureAddr;
+        i2cVt[kVtableHeaderPtrs + kI2cSlots] = 0u;
+
+        IOI2CResolvedLayout i2cLay {};
+        check("resolve_ioi2cinterface_layout discovers startIO pure slot",
+              resolve_ioi2cinterface_layout(i2cVt.data(), 144u, kPureAddr, 185u, i2cLay) == LateBindStatus::kOk
+              && i2cLay.nslots == kI2cSlots && i2cLay.startIO == 266u && i2cLay.stop == 185u);
+
+        const SlotPatch i2cPatches[5] = {
+            { i2cLay.d1,           kOwnLo + 0x900u },
+            { i2cLay.d0,           kOwnLo + 0x920u },
+            { i2cLay.getMetaClass, kOwnLo + 0x940u },
+            { i2cLay.stop,         kOwnLo + 0x960u },
+            { i2cLay.startIO,      kOwnLo + 0x980u },
+        };
+        std::vector<uintptr_t> i2cLeaf(kI2cSlots + kVtableHeaderPtrs + 1u, 0u);
+        check("synthesize_vtable patches all 5 GarnetI2CInterface slots cleanly",
+              synthesize_vtable(i2cLeaf.data(), i2cLeaf.size(), i2cVt.data(), kI2cSlots,
+                                i2cPatches, 5u, kOwnLo, kOwnHi, nullptr, kPureAddr) == LateBindStatus::kOk);
+
+        i2cVt[kVtableHeaderPtrs + 267u] = kPureAddr;
+        check("planted negative: IOI2CInterface with 2 pure slots fails closed",
+              resolve_ioi2cinterface_layout(i2cVt.data(), 144u, kPureAddr, 185u, i2cLay) == LateBindStatus::kVtablePureMismatch);
+
+        // Zero-based SystemKernelExtensions.kc VM offsets (macOS 26 kmutil MH_FILESET format)
+        constexpr uint64_t kZeroBaseGfxVm = 0x14CE4000ULL;
+        constexpr uint64_t kZeroBaseAccVm = 0x14B65000ULL;
+        constexpr uint64_t kZeroBaseSlide = 0xFFFFFF7F80000000ULL;
+        const std::vector<uint8_t> zbFs = build_fileset_header({
+            { kIOAccel2BundleID,   kZeroBaseAccVm, 0x14B65000ULL },
+            { kIOGraphicsBundleID, kZeroBaseGfxVm, 0x14CE4000ULL },
+        });
+        FilesetEntrySlice zbGfx {}, zbAcc {};
+        uint64_t zbSlide = 0ULL;
+        check("zero-based KC VM offsets parse and compute dual-anchor slide cleanly",
+              parse_fileset_entry(zbFs.data(), zbFs.size(), 0x20000000ULL, kIOGraphicsBundleID, zbGfx) == LateBindStatus::kOk
+              && parse_fileset_entry(zbFs.data(), zbFs.size(), 0x20000000ULL, kIOAccel2BundleID, zbAcc) == LateBindStatus::kOk
+              && verify_dual_anchor_slide(kZeroBaseGfxVm + 0x3F040ULL + kZeroBaseSlide, kZeroBaseGfxVm + 0x3F040ULL,
+                                          kZeroBaseAccVm + 0x815F0ULL + kZeroBaseSlide, kZeroBaseAccVm + 0x815F0ULL,
+                                          zbSlide) == LateBindStatus::kOk
+              && zbSlide == kZeroBaseSlide
+              && !is_valid_syskc_disk_addr(0ULL));
+    }
+
     printf("syskc_latebind_test: %d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;
 }

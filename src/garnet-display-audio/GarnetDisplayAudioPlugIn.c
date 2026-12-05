@@ -625,54 +625,66 @@ static size_t discover_eligible_displays(struct garnet_audio_display_desc *out_d
 		}
 
 		CFDictionaryRef params = NULL;
-		if (IODisplayCopyParameters(svc, kNilOptions, &params) != KERN_SUCCESS || params == NULL) {
-			if (params != NULL) {
-				CFRelease(params);
-			}
-			IOObjectRelease(svc);
-			continue;
-		}
+		(void)IODisplayCopyParameters(svc, kNilOptions, &params);
 
-		CFDictionaryRef vol_dict =
-		    (CFDictionaryRef)CFDictionaryGetValue(params, CFSTR("speaker-volume"));
-		if (vol_dict != NULL && CFGetTypeID(vol_dict) == CFDictionaryGetTypeID()) {
-			uint32_t vmin = 0u, vmax = 0u, vcur = 0u;
-			if (cf_dict_get_u32(vol_dict, CFSTR("min"), &vmin) &&
+		uint32_t vmin = 0u, vmax = 0u, vcur = 0u;
+		bool has_vcp_vol = false;
+		if (params != NULL) {
+			CFDictionaryRef vol_dict =
+			    (CFDictionaryRef)CFDictionaryGetValue(params, CFSTR("speaker-volume"));
+			if (vol_dict != NULL && CFGetTypeID(vol_dict) == CFDictionaryGetTypeID() &&
+			    cf_dict_get_u32(vol_dict, CFSTR("min"), &vmin) &&
 			    cf_dict_get_u32(vol_dict, CFSTR("max"), &vmax) && vmax > vmin) {
 				if (!cf_dict_get_u32(vol_dict, CFSTR("value"), &vcur)) {
 					vcur = vmin;
 				}
-				struct garnet_audio_display_desc *d = &out_descs[found];
-				memset(d, 0, sizeof(*d));
-				d->registry_id = reg_id;
-				d->display_id = (uint32_t)(reg_id & 0xFFFFFFFFu);
-				d->hda_endpoint_id = UINT32_MAX;
-				d->supports_speaker_volume = true;
-				d->vcp_min = vmin;
-				d->vcp_max = vmax;
-				d->vcp_current = vcur;
-				d->nominal_sample_rate = GARNET_AUDIO_DEFAULT_RATE_HZ;
-				d->max_channels = GARNET_AUDIO_MIN_CHANNELS;
-
-				CFDictionaryRef mute_dict = (CFDictionaryRef)CFDictionaryGetValue(
-				    params, CFSTR("audio-mute-and-screen-blank"));
-				if (mute_dict != NULL && CFGetTypeID(mute_dict) == CFDictionaryGetTypeID()) {
-					uint32_t mval = GARNET_AUDIO_VCP_MUTE_OFF;
-					d->supports_mute_vcp = true;
-					if (cf_dict_get_u32(mute_dict, CFSTR("value"), &mval)) {
-						d->initial_muted = (mval == GARNET_AUDIO_VCP_MUTE_ON);
-					}
-				}
-
-				extract_display_name(svc, d->name, sizeof(d->name));
-				populate_framebuffer_metadata(svc, d);
-				if (d->max_channels >= GARNET_AUDIO_MIN_CHANNELS) {
-					found++;
-				}
+				has_vcp_vol = true;
 			}
 		}
 
-		CFRelease(params);
+		struct garnet_audio_display_desc *d = &out_descs[found];
+		memset(d, 0, sizeof(*d));
+		d->registry_id = reg_id;
+		d->display_id = (uint32_t)(reg_id & 0xFFFFFFFFu);
+		d->hda_endpoint_id = UINT32_MAX;
+		d->nominal_sample_rate = GARNET_AUDIO_DEFAULT_RATE_HZ;
+		d->max_channels = GARNET_AUDIO_MIN_CHANNELS;
+		extract_display_name(svc, d->name, sizeof(d->name));
+		populate_framebuffer_metadata(svc, d);
+
+		if (has_vcp_vol) {
+			d->supports_speaker_volume = true;
+			d->vcp_min = vmin;
+			d->vcp_max = vmax;
+			d->vcp_current = vcur;
+			CFDictionaryRef mute_dict = (CFDictionaryRef)CFDictionaryGetValue(
+			    params, CFSTR("audio-mute-and-screen-blank"));
+			if (mute_dict != NULL && CFGetTypeID(mute_dict) == CFDictionaryGetTypeID()) {
+				uint32_t mval = GARNET_AUDIO_VCP_MUTE_OFF;
+				d->supports_mute_vcp = true;
+				if (cf_dict_get_u32(mute_dict, CFSTR("value"), &mval)) {
+					d->initial_muted = (mval == GARNET_AUDIO_VCP_MUTE_ON);
+				}
+			}
+			if (d->max_channels >= GARNET_AUDIO_MIN_CHANNELS) {
+				found++;
+			}
+		} else if (d->hda_endpoint_id != UINT32_MAX &&
+		           d->max_channels >= GARNET_AUDIO_MIN_CHANNELS) {
+			/* Full SIP BootKC mode omits IODisplayParameterHandler; expose active
+			 * GarnetHDAU DP/HDMI endpoints and route volume/mute via IOI2CInterface. */
+			d->supports_speaker_volume = true;
+			d->vcp_min = 0u;
+			d->vcp_max = 100u;
+			d->vcp_current = 50u;
+			d->supports_mute_vcp = true;
+			d->initial_muted = false;
+			found++;
+		}
+
+		if (params != NULL) {
+			CFRelease(params);
+		}
 		IOObjectRelease(svc);
 	}
 

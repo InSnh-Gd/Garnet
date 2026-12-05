@@ -424,6 +424,113 @@ int main() {
               && strcmp(verdict_name(rTo.terminalVerdict), "timeout") == 0);
     }
 
+    // 8. Pure-virtual slot discovery & full 51-pure-slot runtime delegation gate
+    {
+        constexpr uintptr_t kPureVirt = static_cast<uintptr_t>(0xFFFFFF8000210000ULL);
+        Fixture14 fx;
+        std::vector<uint16_t> ovrS[kAccelClassCount];
+        std::vector<uintptr_t> ovrF[kAccelClassCount];
+
+        for (uint32_t c = 0u; c < kAccelClassCount; ++c) {
+            const uint32_t pureN = kAccel15ClassSpecs[c].expectedPureSlots;
+            ovrS[c] = { 0u, 1u, 7u };
+            ovrF[c] = {
+                Fixture14::kOwnLo + 0x100u + c * 0x400u,
+                Fixture14::kOwnLo + 0x110u + c * 0x400u,
+                Fixture14::kOwnLo + 0x120u + c * 0x400u,
+            };
+            for (uint32_t p = 0u; p < pureN; ++p) {
+                const uint16_t ps = static_cast<uint16_t>(35u + p);
+                fx.famVt[c][kVtableHeaderPtrs + ps] = kPureVirt;
+                ovrS[c].push_back(ps);
+                ovrF[c].push_back(Fixture14::kOwnLo + 0x200u + c * 0x400u + p * 8u);
+            }
+            fx.bindings[c].overrideSlots = ovrS[c].data();
+            fx.bindings[c].overrideFns   = ovrF[c].data();
+            fx.bindings[c].numOverrides  = static_cast<uint32_t>(ovrS[c].size());
+        }
+
+        uintptr_t foundPure = 0u;
+        check("find_unique_pure_virtual_addr locates ___cxa_pure_virtual from IOGraphicsAccelerator2",
+              find_unique_pure_virtual_addr(fx.bindings[0].liveVtWithHdr,
+                                            kAccel15ClassSpecs[0].expectedNSlots,
+                                            Fixture14::kAccTextLo, Fixture14::kAccTextHi,
+                                            kAccel15ClassSpecs[0].expectedPureSlots,
+                                            foundPure) && foundPure == kPureVirt);
+
+        uint16_t accPureSlots[17] {};
+        uint32_t accPureCount = 0u;
+        check("discover_pure_virtual_slots enumerates all 17 IOGraphicsAccelerator2 pure slots",
+              discover_pure_virtual_slots(fx.bindings[0].liveVtWithHdr,
+                                          kAccel15ClassSpecs[0].expectedNSlots,
+                                          foundPure, accPureSlots, 17u, accPureCount)
+              && accPureCount == 17u && accPureSlots[0] == 35u && accPureSlots[16] == 51u);
+
+        const AccelLateBindReport repOk = verify_and_synthesize_all_15_classes(
+            true, true,
+            Fixture14::kAccTextLo, Fixture14::kAccTextHi,
+            Fixture14::kGfxTextLo, Fixture14::kGfxTextHi,
+            fx.initCfg, fx.taskInit, fx.bindings,
+            Fixture14::kOwnLo, Fixture14::kOwnHi,
+            foundPure);
+        check("15-class delegation with all 51 pure virtuals overridden passes gate",
+              repOk.verdict == AccelLateBindVerdict::kOk && repOk.readyToRegister);
+
+        // Planted negative: drop last pure override on GarnetFramebuffer (class 14)
+        fx.bindings[14].numOverrides -= 1u;
+        const AccelLateBindReport repUnpatched = verify_and_synthesize_all_15_classes(
+            true, true,
+            Fixture14::kAccTextLo, Fixture14::kAccTextHi,
+            Fixture14::kGfxTextLo, Fixture14::kGfxTextHi,
+            fx.initCfg, fx.taskInit, fx.bindings,
+            Fixture14::kOwnLo, Fixture14::kOwnHi,
+            foundPure);
+        check("planted negative: unpatched pure-virtual slot fails closed with kVtablePureMismatch",
+              repUnpatched.verdict == AccelLateBindVerdict::kVtablePureMismatch
+              && repUnpatched.failingClassIdx == 14u && !repUnpatched.readyToRegister);
+        fx.bindings[14].numOverrides += 1u;
+
+        // Planted negative: extra pure virtual in parent vtable fails closed
+        fx.famVt[2][kVtableHeaderPtrs + 20u] = kPureVirt; // GarnetTask expects 0 pure virtuals
+        const AccelLateBindReport repExtraPure = verify_and_synthesize_all_15_classes(
+            true, true,
+            Fixture14::kAccTextLo, Fixture14::kAccTextHi,
+            Fixture14::kGfxTextLo, Fixture14::kGfxTextHi,
+            fx.initCfg, fx.taskInit, fx.bindings,
+            Fixture14::kOwnLo, Fixture14::kOwnHi,
+            foundPure);
+        check("planted negative: unexpected parent pure-virtual count fails closed",
+              repExtraPure.verdict == AccelLateBindVerdict::kVtablePureMismatch
+              && repExtraPure.failingClassIdx == 2u && !repExtraPure.readyToRegister);
+        fx.famVt[2][kVtableHeaderPtrs + 20u] = static_cast<uintptr_t>(Fixture14::kAccTextLo + 0x8888ULL);
+
+        // Planted negative: duplicate override slot rejected
+        ovrS[2].push_back(7u);
+        ovrF[2].push_back(Fixture14::kOwnLo + 0x999u);
+        fx.bindings[2].overrideSlots = ovrS[2].data();
+        fx.bindings[2].overrideFns   = ovrF[2].data();
+        fx.bindings[2].numOverrides  = static_cast<uint32_t>(ovrS[2].size());
+        const AccelLateBindReport repDup = verify_and_synthesize_all_15_classes(
+            true, true,
+            Fixture14::kAccTextLo, Fixture14::kAccTextHi,
+            Fixture14::kGfxTextLo, Fixture14::kGfxTextHi,
+            fx.initCfg, fx.taskInit, fx.bindings,
+            Fixture14::kOwnLo, Fixture14::kOwnHi,
+            foundPure);
+        check("planted negative: duplicate override slot fails closed",
+              repDup.verdict == AccelLateBindVerdict::kGateCompareFailed
+              && repDup.failingClassIdx == 2u && repDup.failingSlot == 7u && !repDup.readyToRegister);
+
+        uint64_t zbSlide = 0ULL;
+        check("zero-based KC VM offsets compute page-aligned dual-anchor slide cleanly",
+              is_valid_syskc_disk_addr(0x14B65000ULL)
+              && !is_valid_syskc_disk_addr(0ULL)
+              && verify_dual_anchor_slide(0xFFFFFF7F94D23040ULL, 0x14D23040ULL,
+                                          0xFFFFFF7F94BE65F0ULL, 0x14BE65F0ULL,
+                                          zbSlide)
+              && zbSlide == 0xFFFFFF7F80000000ULL);
+    }
+
     printf("accel_latebind_test: %d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;
 }

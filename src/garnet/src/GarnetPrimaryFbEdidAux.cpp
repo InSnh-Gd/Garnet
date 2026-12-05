@@ -8,8 +8,6 @@
 
 #include "GarnetPrimaryFramebufferInternal.hpp"
 
-#if !GARNET_BOOTKC_LATEBIND
-
 #include <IOKit/IOLib.h>
 #include <IOKit/graphics/IOGraphicsTypes.h>
 #include <kern/clock.h>
@@ -616,5 +614,3 @@ IOReturn AMDGarnetPrimaryFramebuffer::getDDCBlock(IOIndex connectIndex, UInt32 b
     *length = rdna4edidmodes::BlockSize;
     return kIOReturnSuccess;
 }
-
-#endif /* !GARNET_BOOTKC_LATEBIND */

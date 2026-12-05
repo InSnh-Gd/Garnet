@@ -9,8 +9,6 @@
 
 #include "GarnetPrimaryFramebufferInternal.hpp"
 
-#if !GARNET_BOOTKC_LATEBIND
-
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOUserClient.h>
@@ -37,9 +35,9 @@
 #include "dcn/dcn_hdmi_modeset.h"
 #include "dcn/dcn_multihead.h"
 
-#define super IOFramebuffer
-
+#if !GARNET_BOOTKC_LATEBIND
 OSDefineMetaClassAndStructors(AMDGarnetPrimaryFramebuffer, IOFramebuffer)
+#endif
 
 namespace garnet_primary_fb_internal {
 
@@ -289,7 +287,7 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     // see kIOHardwareCursorAttribute == 1 on initial probe (never falling back to SW cursor).
     (void)initCursorSlot(earlyDrv);
     if (earlyDrv) earlyDrv->release();
-    if (!super::start(provider)) {
+    if (!fbSuperStart(this, provider)) {
         garnet_registry_release_primary_fb(this);
         fGpuIndex = 0xFFFFFFFFu;
         garnet_boot_deadline_disarm();
@@ -335,7 +333,7 @@ void AMDGarnetPrimaryFramebuffer::stop(IOService *provider) {
     garnet_registry_release_primary_fb(this);
     fGpuIndex = 0xFFFFFFFFu;
 
-    super::stop(provider);
+    fbSuperStop(this, provider);
 }
 
 void AMDGarnetPrimaryFramebuffer::free(void) {
@@ -345,7 +343,7 @@ void AMDGarnetPrimaryFramebuffer::free(void) {
     if (fHpdLock)    { IOLockFree(fHpdLock);    fHpdLock    = nullptr; }
     if (fVblLock)    { IOLockFree(fVblLock);    fVblLock    = nullptr; }
     if (fFbLock)     { IOLockFree(fFbLock);     fFbLock     = nullptr; }
-    super::free();
+    fbSuperFree(this);
 }
 
 bool AMDGarnetPrimaryFramebuffer::captureBootConsole() {
@@ -962,7 +960,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::validateDetailedTiming(void *description, 
         IOLockUnlock(fFbLock);
         publishAttrTelemetry();
     }
-    return super::validateDetailedTiming(description, descripSize);
+    return fbSuperValidateDetailedTiming(this, description, descripSize);
 }
 
 IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
@@ -1001,7 +999,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
             garnet_ddc_set_hdr_active(0u, hdrActive);
         }
     }
-    return super::setDetailedTimings(array);
+    return fbSuperSetDetailedTimings(this, array);
 }
 
 IOItemCount AMDGarnetPrimaryFramebuffer::getConnectionCount(void) {
@@ -1024,7 +1022,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
 
         const bool goingOff = (next < 2u && prev >= 2u);
         const bool goingOn  = (next >= 2u && prev < 2u);
-        if (goingOff) handleEvent(kIOFBNotifyWillPowerOff, nullptr);
+        if (goingOff) (void)fbParentHandleEvent(this, kIOFBNotifyWillPowerOff, nullptr);
 
         IOLockLock(fFbLock);
         const bool wasBlank = fDpmsBlanked;
@@ -1038,7 +1036,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
         scheduleVblTimerIfEnabled();
         syncUclkWatchdog();
 
-        if (goingOn) handleEvent(kIOFBNotifyDidPowerOn, nullptr);
+        if (goingOn) (void)fbParentHandleEvent(this, kIOFBNotifyDidPowerOn, nullptr);
         return rc;
     }
 
@@ -1047,7 +1045,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
     IOLockUnlock(fFbLock);
 
     if (attribute == kIOFBHDRMetaDataAttribute) {
-        if (!fHdrAdvOn) return super::setAttribute(attribute, value);
+        if (!fHdrAdvOn) return fbSuperSetAttribute(this, attribute, value);
         // Reject non-zero scalar pointers from setAttribute; callers must use setProperties("Garnet,HdrMetaV1").
         if (value != 0u) return kIOReturnUnsupported;
         bool hdrChanged = false, hdrActive = false;
@@ -1063,7 +1061,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
         }
         return kIOReturnSuccess;
     }
-    return super::setAttribute(attribute, value);
+    return fbSuperSetAttribute(this, attribute, value);
 }
 
 IOReturn AMDGarnetPrimaryFramebuffer::getAttribute(IOSelect attribute, uintptr_t *value) {
@@ -1091,7 +1089,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::getAttribute(IOSelect attribute, uintptr_t
         return kIOReturnSuccess;
     }
     IOLockUnlock(fFbLock);
-    return super::getAttribute(attribute, value);
+    return fbSuperGetAttribute(this, attribute, value);
 }
 
 IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectIndex,
@@ -1117,7 +1115,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
     IOLockUnlock(fFbLock);
 
     if (attribute == kIOFBHDRMetaDataAttribute) {
-        if (!fHdrAdvOn) return super::setAttributeForConnection(connectIndex, attribute, value);
+        if (!fHdrAdvOn) return fbSuperSetAttributeForConnection(this, connectIndex, attribute, value);
         if (value != 0u) return kIOReturnUnsupported;
         bool hdrChanged = false, hdrActive = false;
         IOLockLock(fFbLock);
@@ -1132,7 +1130,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
         }
         return kIOReturnSuccess;
     }
-    return super::setAttributeForConnection(connectIndex, attribute, value);
+    return fbSuperSetAttributeForConnection(this, connectIndex, attribute, value);
 }
 
 IOReturn AMDGarnetPrimaryFramebuffer::getAttributeForConnection(IOIndex connectIndex,
@@ -1176,7 +1174,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::getAttributeForConnection(IOIndex connectI
         return kIOReturnSuccess;
     }
     IOLockUnlock(fFbLock);
-    return super::getAttributeForConnection(connectIndex, attribute, value);
+    return fbSuperGetAttributeForConnection(this, connectIndex, attribute, value);
 }
 
 static IOReturn gamma_status_to_ioreturn(dcn41_gamma_status_t st) {
@@ -1371,7 +1369,7 @@ void AMDGarnetPrimaryFramebuffer::syncGammaForDisplayTransition(bool reconnect) 
 IOReturn AMDGarnetPrimaryFramebuffer::setProperties(OSObject *properties) {
     OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
     OSObject *hdrObj = dict ? dict->getObject("Garnet,HdrMetaV1") : nullptr;
-    if (!hdrObj) return super::setProperties(properties);
+    if (!hdrObj) return fbSuperSetProperties(this, properties);
     if (!fFbLock) return kIOReturnNotReady;
 
     // Require root + Administrator privilege at the IORegistry boundary.
@@ -1539,5 +1537,3 @@ void garnet_primary_fb_notify_hpd_for_gpu(uint32_t gpuIdx, uint32_t hpd, bool is
         fb->release();
     }
 }
-
-#endif /* !GARNET_BOOTKC_LATEBIND */

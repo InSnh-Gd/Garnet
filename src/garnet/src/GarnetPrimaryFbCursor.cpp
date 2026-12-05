@@ -7,8 +7,6 @@
 
 #include "GarnetPrimaryFramebufferInternal.hpp"
 
-#if !GARNET_BOOTKC_LATEBIND
-
 #include <IOKit/IOLib.h>
 #include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
 #include <IOKit/graphics/IOGraphicsTypes.h>
@@ -420,7 +418,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorImage(void *cursorImage) {
     info.minorVersion       = kHardwareCursorInfoMinorVersion;
     info.hardwareCursorData = reinterpret_cast<UInt8 *>(fCursorStage);
 
-    const bool conv = convertCursorImage(cursorImage, &desc, &info);
+    const bool conv = garnet_primary_fb_internal::fbParentConvertCursorImage(this, cursorImage, &desc, &info);
     if (!conv || info.cursorWidth == 0u || info.cursorHeight == 0u ||
         info.cursorWidth > rdna4cursor::kCursorMaxDim ||
         info.cursorHeight > rdna4cursor::kCursorMaxDim) {
@@ -522,5 +520,3 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorState(SInt32 x, SInt32 y, bool vi
     }
     return ok ? kIOReturnSuccess : kIOReturnError;
 }
-
-#endif /* !GARNET_BOOTKC_LATEBIND */

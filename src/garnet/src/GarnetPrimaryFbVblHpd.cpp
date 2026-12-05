@@ -8,8 +8,6 @@
 
 #include "GarnetPrimaryFramebufferInternal.hpp"
 
-#if !GARNET_BOOTKC_LATEBIND
-
 #include <pexpert/pexpert.h>
 
 #include "amd/amdgpu_log.h"
@@ -282,12 +280,12 @@ void AMDGarnetPrimaryFramebuffer::armHardwareHpdIfReady(GarnetDriver *driver) {
 }
 
 void AMDGarnetPrimaryFramebuffer::vblTimerTrampoline(OSObject *target, IOTimerEventSource *) {
-    auto *fb = OSDynamicCast(AMDGarnetPrimaryFramebuffer, target);
+    auto *fb = castPrimaryFb(target);
     if (fb) fb->onVblTimer();
 }
 
 void AMDGarnetPrimaryFramebuffer::hpdTimerTrampoline(OSObject *target, IOTimerEventSource *) {
-    auto *fb = OSDynamicCast(AMDGarnetPrimaryFramebuffer, target);
+    auto *fb = castPrimaryFb(target);
     if (fb) fb->onHpdTimer();
 }
 
@@ -802,5 +800,3 @@ IOReturn AMDGarnetPrimaryFramebuffer::setInterruptState(void *interruptRef, UInt
 
     return kIOReturnBadArgument;
 }
-
-#endif /* !GARNET_BOOTKC_LATEBIND */
