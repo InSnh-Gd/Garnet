@@ -7,6 +7,7 @@
  * handlers, and deferred framebuffer/renderpass/query-pool/descriptor-pool reclamation.
  */
 #include "garnet_metal_internal.h"
+#include "garnet_resources_internal.h"
 #include "garnet_commands_internal.h"
 #include "garnet_pipelines_internal.h"
 #include "garnet_arguments_internal.h"
@@ -1864,6 +1865,9 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
                 pthread_mutex_lock(&RDNA4R.managedMgr.submit_mu);
                 pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
             }
+
+            /* Ensure any async recycled-VRAM zero-fills submitted on RDNA4R.q are visible before MEC compute runs. */
+            if (_core.uses_compute_queue) rdna4_mem_zero_drain();
 
             /* Serialize cross-queue wait sampling + gm_cmd_sched_submit + timeline FIFO enqueue
              * per RDNA4CommandQueue so Metal FIFO order is preserved across GFX + compute_q. */

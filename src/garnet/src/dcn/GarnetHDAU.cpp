@@ -91,8 +91,9 @@ bool mapDmaAddress(IODMACommand **outCmd, IOBufferMemoryDescriptor *md,
 	IODMACommand::Segment64 seg {};
 	UInt32 segments = 1;
 	const kern_return_t kr = cmd->gen64IOVMSegments(&offset, &seg, &segments);
-	if (kr != kIOReturnSuccess || segments != 1 || offset != 0 ||
-	    seg.fLength < length || seg.fIOVMAddr == 0ull) {
+	if (kr != kIOReturnSuccess || segments != 1 || offset < length ||
+	    seg.fLength < length || seg.fIOVMAddr == 0ull ||
+	    (seg.fIOVMAddr & 127ull) != 0ull) {
 		HDA_LOG("DMA map failed kr=%#x segs=%u off=%llu len=%llu/%llu\n",
 		        kr, segments, (unsigned long long)offset,
 		        (unsigned long long)seg.fLength, (unsigned long long)length);

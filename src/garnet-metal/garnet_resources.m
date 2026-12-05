@@ -82,11 +82,112 @@ static uint32_t gm_collect_buffer_qfis(uint32_t qfis[3]) {
     return n;
 }
 
+#define RDNA4_AZERO_MAX_INFLIGHT 16u
+typedef struct {
+    VkCommandBuffer cmd;
+    VkBuffer        buf;
+    VkFence         fence;
+    uint64_t        serial;
+} RDNA4AsyncZeroSlot;
+
+static pthread_mutex_t    g_azeroMu = PTHREAD_MUTEX_INITIALIZER;
+static VkCommandPool      g_azeroPool = VK_NULL_HANDLE;
+static RDNA4AsyncZeroSlot g_azeroSlots[RDNA4_AZERO_MAX_INFLIGHT];
+static uint32_t           g_azeroCount = 0u;
+static _Atomic uint32_t   g_azeroPending = 0u;
+static _Atomic uint64_t   g_privFillAlign = 0ull;
+
+static uint64_t rdna4_private_fill_align(void) {
+    uint64_t cached = atomic_load_explicit(&g_privFillAlign, memory_order_acquire);
+    if (cached != 0ull) return cached;
+
+    uint64_t align = 16ull;
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    if (RDNA4R.ok && RDNA4R.dev != VK_NULL_HANDLE &&
+        vk->create_buffer && vk->get_buffer_memory_requirements && vk->destroy_buffer) {
+        const VkBufferCreateInfo info = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = 16ull,
+            .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        };
+        VkBuffer probe = VK_NULL_HANDLE;
+        if (vk->create_buffer(RDNA4R.dev, &info, NULL, &probe) == VK_SUCCESS) {
+            VkMemoryRequirements req;
+            vk->get_buffer_memory_requirements(RDNA4R.dev, probe, &req);
+            vk->destroy_buffer(RDNA4R.dev, probe, NULL);
+            if (req.alignment > align && gm_is_pow2_u64((uint64_t)req.alignment))
+                align = (uint64_t)req.alignment;
+            if (req.size > align && gm_is_pow2_u64((uint64_t)req.size))
+                align = (uint64_t)req.size;
+        }
+    }
+    atomic_store_explicit(&g_privFillAlign, align, memory_order_release);
+    return align;
+}
+
+static BOOL rdna4_azero_reap_locked(BOOL waitAll, BOOL waitOne, VkResult *faultOut) {
+    if (faultOut) *faultOut = VK_SUCCESS;
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    if (!RDNA4R.ok || RDNA4R.dev == VK_NULL_HANDLE || !vk->wait_for_fences) return NO;
+
+    BOOL reaped = NO;
+    while (g_azeroCount > 0u) {
+        RDNA4AsyncZeroSlot slot = g_azeroSlots[0];
+        const BOOL shouldWait = waitAll || (waitOne && !reaped);
+        const uint64_t timeout = shouldWait ? UINT64_C(10000000000) : 0ull;
+        VkResult wr = vk->wait_for_fences(RDNA4R.dev, 1u, &slot.fence, VK_TRUE, timeout);
+        if (wr == VK_TIMEOUT && !shouldWait) break;
+
+        if (g_azeroCount > 1u) {
+            memmove(&g_azeroSlots[0], &g_azeroSlots[1],
+                    (g_azeroCount - 1u) * sizeof(g_azeroSlots[0]));
+        }
+        g_azeroCount--;
+        atomic_store_explicit(&g_azeroPending, g_azeroCount, memory_order_release);
+
+        if (wr == VK_SUCCESS) {
+            if (slot.buf != VK_NULL_HANDLE && vk->destroy_buffer)
+                vk->destroy_buffer(RDNA4R.dev, slot.buf, NULL);
+            if (slot.cmd != VK_NULL_HANDLE && g_azeroPool != VK_NULL_HANDLE && vk->free_command_buffers)
+                vk->free_command_buffers(RDNA4R.dev, g_azeroPool, 1u, &slot.cmd);
+            if (slot.fence != VK_NULL_HANDLE)
+                rdna4_fence_give(slot.fence);
+            if (slot.serial != 0ull)
+                gm_memory_pool_complete_serial(&RDNA4P.core, slot.serial);
+            reaped = YES;
+        } else {
+            /* Timeout or device lost: leak handles rather than risking GPU UAF. */
+            if (faultOut) *faultOut = wr;
+            return NO;
+        }
+    }
+    return YES;
+}
+
+static void rdna4_mem_zero_poll(void) {
+    if (atomic_load_explicit(&g_azeroPending, memory_order_acquire) == 0u) return;
+    VkResult fault = VK_SUCCESS;
+    pthread_mutex_lock(&g_azeroMu);
+    (void)rdna4_azero_reap_locked(NO, NO, &fault);
+    pthread_mutex_unlock(&g_azeroMu);
+    if (fault == VK_ERROR_DEVICE_LOST) rdna4_quarantine(nil, fault);
+}
+
+GARNET_INTERNAL void rdna4_mem_zero_drain(void) {
+    if (atomic_load_explicit(&g_azeroPending, memory_order_acquire) == 0u) return;
+    VkResult fault = VK_SUCCESS;
+    pthread_mutex_lock(&g_azeroMu);
+    (void)rdna4_azero_reap_locked(YES, NO, &fault);
+    pthread_mutex_unlock(&g_azeroMu);
+    if (fault == VK_ERROR_DEVICE_LOST) rdna4_quarantine(nil, fault);
+}
+
 GARNET_INTERNAL VkResult rdna4_mem_alloc(uint32_t memType, VkMemoryRequirements mr,
                                          BOOL hostMap, BOOL dedicated,
                                          VkBuffer dedBuf, VkImage dedImg,
                                          RDNA4Mem *out) {
     if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    rdna4_mem_zero_poll();
     memset(out, 0, sizeof(*out));
     gm_mem_alloc_t a;
     memset(&a, 0, sizeof(a));
@@ -138,9 +239,17 @@ GARNET_INTERNAL VkResult rdna4_mem_alloc(uint32_t memType, VkMemoryRequirements 
             a.mapped = mapped;
         }
     } else {
-        bool allowSuballoc = (!dedicated && mr.size <= GM_POOL_SUBALLOC_MAX_BYTES);
-        r = gm_memory_pool_alloc(&RDNA4P.core, memType, (uint64_t)mr.size,
-                                 (uint64_t)(mr.alignment ? mr.alignment : 1u),
+        uint64_t allocSize = (uint64_t)mr.size;
+        uint64_t allocAlign = (uint64_t)(mr.alignment ? mr.alignment : 1u);
+        if (!hostMap) {
+            /* Pad Private spans to TRANSFER_DST buffer alignment so D32S8/unaligned images can always be zero-filled on reuse. */
+            const uint64_t fillAlign = rdna4_private_fill_align();
+            allocSize = gm_align_up_u64(allocSize, fillAlign);
+            if (allocSize == 0ull) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            if (allocAlign < fillAlign) allocAlign = fillAlign;
+        }
+        bool allowSuballoc = (!dedicated && allocSize <= GM_POOL_SUBALLOC_MAX_BYTES);
+        r = gm_memory_pool_alloc(&RDNA4P.core, memType, allocSize, allocAlign,
                                  hostMap ? true : false, false, allowSuballoc, &a);
     }
     if (r != VK_SUCCESS) {
@@ -172,6 +281,7 @@ GARNET_INTERNAL VkResult rdna4_mem_alloc(uint32_t memType, VkMemoryRequirements 
 
 GARNET_INTERNAL void rdna4_mem_free(RDNA4Mem *m) {
     if (!m || m->mem == VK_NULL_HANDLE) return;
+    rdna4_mem_zero_poll();
     gm_mem_alloc_t a = m->core;
     if (a.mem == VK_NULL_HANDLE) {
         a.mem = m->mem;
@@ -199,9 +309,16 @@ GARNET_INTERNAL BOOL rdna4_mem_zero_reused(RDNA4Mem *m) {
         memset(m->map, 0, (size_t)m->size);
         return YES;
     }
+    if (!RDNA4R.ok || RDNA4R.dev == VK_NULL_HANDLE || gm_vk_is_quarantined(&RDNA4R.coreDev))
+        return NO;
 
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
-    if (!vk->cmd_fill_buffer) return NO;
+    if (!vk->cmd_fill_buffer || !vk->create_buffer || !vk->get_buffer_memory_requirements ||
+        !vk->bind_buffer_memory || !vk->destroy_buffer || !vk->create_command_pool ||
+        !vk->allocate_command_buffers || !vk->begin_command_buffer || !vk->end_command_buffer ||
+        !vk->queue_submit || !vk->wait_for_fences || !vk->free_command_buffers)
+        return NO;
+
     const VkBufferCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = m->size,
@@ -211,23 +328,105 @@ GARNET_INTERNAL BOOL rdna4_mem_zero_reused(RDNA4Mem *m) {
     if (vk->create_buffer(RDNA4R.dev, &info, NULL, &buffer) != VK_SUCCESS) return NO;
     VkMemoryRequirements req;
     vk->get_buffer_memory_requirements(RDNA4R.dev, buffer, &req);
-    BOOL unresolved = NO;
-    BOOL cleared = NO;
-    if ((req.memoryTypeBits & (1u << m->mt)) && req.size <= m->size &&
-        m->off % req.alignment == 0 && m->size % 4u == 0 &&
-        vk->bind_buffer_memory(RDNA4R.dev, buffer, m->mem, m->off) == VK_SUCCESS) {
-        cleared = rdna4_oneshot(NULL, ^(VkCommandBuffer cmd) {
-            vk->cmd_fill_buffer(cmd, buffer, 0, VK_WHOLE_SIZE, 0);
-            rdna4_full_barrier(cmd);
-        }, &unresolved);
-    }
-    if (unresolved) {
-        /* Both handles must survive an unresolved GPU write. */
-        memset(m, 0, sizeof(*m));
-    } else {
+    if (!(req.memoryTypeBits & (1u << m->mt)) || req.size > m->size ||
+        (req.alignment != 0ull && (m->off % req.alignment) != 0ull) || (m->size % 4u) != 0u ||
+        vk->bind_buffer_memory(RDNA4R.dev, buffer, m->mem, m->off) != VK_SUCCESS) {
         vk->destroy_buffer(RDNA4R.dev, buffer, NULL);
+        return NO;
     }
-    return cleared;
+
+    VkResult fault = VK_SUCCESS;
+    VkResult sr = VK_SUCCESS;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+
+    pthread_mutex_lock(&g_azeroMu);
+    if (g_azeroPool == VK_NULL_HANDLE && vk->create_command_pool) {
+        const VkCommandPoolCreateInfo pci = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
+            .queueFamilyIndex = RDNA4R.qfi,
+        };
+        if (vk->create_command_pool(RDNA4R.dev, &pci, NULL, &g_azeroPool) != VK_SUCCESS) {
+            pthread_mutex_unlock(&g_azeroMu);
+            vk->destroy_buffer(RDNA4R.dev, buffer, NULL);
+            return NO;
+        }
+    }
+
+    (void)rdna4_azero_reap_locked(NO, NO, &fault);
+    if (fault == VK_SUCCESS && g_azeroCount >= RDNA4_AZERO_MAX_INFLIGHT) {
+        if (!rdna4_azero_reap_locked(NO, YES, &fault)) {
+            pthread_mutex_unlock(&g_azeroMu);
+            vk->destroy_buffer(RDNA4R.dev, buffer, NULL);
+            if (fault == VK_ERROR_DEVICE_LOST) rdna4_quarantine(nil, fault);
+            return NO;
+        }
+    }
+    if (fault != VK_SUCCESS) {
+        pthread_mutex_unlock(&g_azeroMu);
+        vk->destroy_buffer(RDNA4R.dev, buffer, NULL);
+        if (fault == VK_ERROR_DEVICE_LOST) rdna4_quarantine(nil, fault);
+        return NO;
+    }
+
+    const VkCommandBufferAllocateInfo ai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = g_azeroPool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1u,
+    };
+    const VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    if (vk->allocate_command_buffers(RDNA4R.dev, &ai, &cmd) != VK_SUCCESS) {
+        pthread_mutex_unlock(&g_azeroMu);
+        vk->destroy_buffer(RDNA4R.dev, buffer, NULL);
+        return NO;
+    }
+    if (vk->begin_command_buffer(cmd, &bi) != VK_SUCCESS) {
+        vk->free_command_buffers(RDNA4R.dev, g_azeroPool, 1u, &cmd);
+        pthread_mutex_unlock(&g_azeroMu);
+        vk->destroy_buffer(RDNA4R.dev, buffer, NULL);
+        return NO;
+    }
+    vk->cmd_fill_buffer(cmd, buffer, 0, VK_WHOLE_SIZE, 0);
+    rdna4_full_barrier(cmd);
+    sr = vk->end_command_buffer(cmd);
+    if (sr == VK_SUCCESS) sr = rdna4_fence_take(&fence);
+
+    uint64_t ser = 0ull;
+    if (sr == VK_SUCCESS) {
+        ser = gm_memory_pool_next_serial(&RDNA4P.core);
+        const VkSubmitInfo si = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1u,
+            .pCommandBuffers = &cmd,
+        };
+        rdna4_qlock();
+        sr = vk->queue_submit(RDNA4R.q, 1u, &si, fence);
+        rdna4_qunlock();
+    }
+    if (sr == VK_SUCCESS) {
+        g_azeroSlots[g_azeroCount++] = (RDNA4AsyncZeroSlot){
+            .cmd = cmd,
+            .buf = buffer,
+            .fence = fence,
+            .serial = ser,
+        };
+        atomic_store_explicit(&g_azeroPending, g_azeroCount, memory_order_release);
+        pthread_mutex_unlock(&g_azeroMu);
+        return YES;
+    }
+
+    if (ser != 0ull) gm_memory_pool_complete_serial(&RDNA4P.core, ser);
+    if (fence != VK_NULL_HANDLE) rdna4_fence_give(fence);
+    vk->free_command_buffers(RDNA4R.dev, g_azeroPool, 1u, &cmd);
+    pthread_mutex_unlock(&g_azeroMu);
+    vk->destroy_buffer(RDNA4R.dev, buffer, NULL);
+    if (sr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(nil, sr);
+    return NO;
 }
 
 static void gm_buf_reg_add(RDNA4Buffer *b) {
