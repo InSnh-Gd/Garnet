@@ -171,7 +171,7 @@ static VkResult gm_shadow_import_bo(void *ctx,
         .mipLevels = 1u,
         .arrayLayers = 1u,
         .samples = VK_SAMPLE_COUNT_1_BIT,
-        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .tiling = VK_IMAGE_TILING_LINEAR,
         .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
@@ -546,14 +546,20 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
         return NO;
     }
 
-    /* Opt-in Tier 2 WindowServer read-only VRAM shadow path (default OFF unless enabled). */
+    /* Tier 2 WindowServer read-only VRAM shadow path with GPU timeline fence handoff. */
     if (g_vsCache.shadow_consumer_enabled && !g_vsCache.shadow_force_dram_sync) {
         uint64_t shadowSeed = 0ull;
-        VkResult sr = gm_vs_cache_try_bind_shadow(&g_vsCache, tex->_iosId,
-                                                  (uint32_t)tex->_w, (uint32_t)tex->_h,
-                                                  (uint32_t)tex->_pf, callerSym, nowNs,
-                                                  &optImg, &vsId, &shadowSeed);
+        uint64_t fenceToken = 0ull;
+        uint64_t fenceValue = 0ull;
+        VkResult sr = gm_vs_cache_try_bind_shadow_ex(&g_vsCache, tex->_iosId,
+                                                     (uint32_t)tex->_w, (uint32_t)tex->_h,
+                                                     (uint32_t)tex->_pf, 0ull, 0ull,
+                                                     callerSym, nowNs,
+                                                     &optImg, &vsId, &shadowSeed,
+                                                     &fenceToken, &fenceValue);
         if (sr == VK_SUCCESS && vsId != 0ull && optImg != VK_NULL_HANDLE) {
+            tex->_shadowFenceToken = fenceToken;
+            tex->_shadowFenceValue = fenceValue;
             gm_surface_attach_opt_img(tex, optImg, vsId,
                                       RDNA4R.unifiedLayouts ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             return YES;

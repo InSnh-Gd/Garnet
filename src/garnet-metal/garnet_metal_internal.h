@@ -1080,6 +1080,8 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     RDNA4Mem _mem;
     IOSurfaceRef _ios;
     uint32_t _iosId;
+    uint64_t _shadowFenceToken;
+    uint64_t _shadowFenceValue;
     _Atomic uint32_t _iosLastSeed;
     NSUInteger _iosPlane;
     NSUInteger _iosBpr;
