@@ -1418,6 +1418,98 @@ int main() {
 		expect(!modeForId(sdrOnlyTbl, static_cast<int32_t>(builtinHdr10SiblingId(idDid160)), nullptr) &&
 		       !modeIsHdr10(sdrOnlyTbl, static_cast<int32_t>(builtinHdr10SiblingId(idDid160))),
 		       "disabled gate rejects built-in HDR10 sibling ID");
+
+		// Built-in timing wire-info gating: only DisplayID / CVT-RB2 modes (when allowBuiltinHdr10 is active)
+		// emit CoreDisplay wire colorimetry (NativeRGB/BT709/BT2020) and >165 MHz numLinks=2. Standard
+		// EDID/CTA/Console built-in modes keep legacy numLinks=1 + SDR/sRGB (0x0002) from live linkBpc so
+		// they never shadow CoreDisplay's installed 0x80001xxx catalog (including Default 0x80001000).
+		expect_u("activeModeId selects Block 0 4K@60Hz DTD", hdrTbl.activeModeId, idEdid60);
+		ModeInfoSummary miActive {};
+		expect(modeInfoForId(hdrTbl, static_cast<int32_t>(idEdid60), &miActive, /*allow30=*/true) &&
+		       (miActive.flags & 0x4u) != 0u && (miActive.flags & 0x02000000u) != 0u,
+		       "activeModeId carries Default (0x4) and Native flags in modeInfoForId");
+
+		BuiltinTimingWireInfo wEdid60Dp {}, wEdid60Hdmi {}, wVic120Dp {}, wEdid60Link10 {};
+		expect(builtinTimingWireInfoForMode(hdrTbl, static_cast<int32_t>(idEdid60),
+		                                    10u, 8u, 10u, /*canUpgradeLinkBpc=*/true, /*isDp=*/true, &wEdid60Dp),
+		       "builtinTimingWireInfoForMode resolves Block 0 EDID 4K@60Hz (DP)");
+		expect(wEdid60Dp.numLinks == 1u &&
+		       wEdid60Dp.color.pixelEncoding == 0x0001u &&
+		       wEdid60Dp.color.bitsPerColorComponent == 0x0002u &&
+		       wEdid60Dp.color.colorimetry == 0x0002u &&
+		       wEdid60Dp.color.dynamicRange == 0x0001u,
+		       "Block 0 EDID 4K@60Hz keeps legacy numLinks=1 / 8bpc / sRGB / SDR (never shadows 0x80001000)");
+		expect(builtinTimingWireInfoForMode(hdrTbl, static_cast<int32_t>(idEdid60),
+		                                    10u, 8u, 10u, /*canUpgradeLinkBpc=*/true, /*isDp=*/false, &wEdid60Hdmi) &&
+		       wEdid60Hdmi.numLinks == 1u && wEdid60Hdmi.color.colorimetry == 0x0002u,
+		       "Block 0 EDID 4K@60Hz on HDMI also keeps legacy numLinks=1 / sRGB (never shadows HDMI BT709)");
+		expect(builtinTimingWireInfoForMode(hdrTbl, static_cast<int32_t>(idEdid60),
+		                                    10u, 10u, 10u, /*canUpgradeLinkBpc=*/true, /*isDp=*/true, &wEdid60Link10) &&
+		       wEdid60Link10.numLinks == 1u && wEdid60Link10.color.bitsPerColorComponent == 0x0004u &&
+		       wEdid60Link10.color.colorimetry == 0x0002u,
+		       "Block 0 EDID 4K@60Hz at 10-bpc link still keeps numLinks=1 / sRGB");
+		expect(builtinTimingWireInfoForMode(hdrTbl, static_cast<int32_t>(idVic120),
+		                                    10u, 8u, 10u, /*canUpgradeLinkBpc=*/true, /*isDp=*/true, &wVic120Dp) &&
+		       wVic120Dp.numLinks == 1u && wVic120Dp.color.bitsPerColorComponent == 0x0002u &&
+		       wVic120Dp.color.colorimetry == 0x0002u && wVic120Dp.color.dynamicRange == 0x0001u,
+		       "CTA VIC 118 4K@120Hz keeps legacy numLinks=1 / sRGB (preserves installed 4K@120Hz SDR+HDR10)");
+
+		// Console-fallback built-in mode also keeps legacy numLinks=1 / sRGB.
+		ModeTable consTbl {};
+		buildModeTable(nullptr, 0u, 3840u, 2160u, 3840u * 4u, &consTbl,
+		               1600000000ULL, false, false, true, kMaxFullBarConsoleApertureBytes,
+		               /*allowBuiltinHdr10=*/true);
+		BuiltinTimingWireInfo wCons {};
+		expect(builtinTimingWireInfoForMode(consTbl, 1, 10u, 8u, 10u, true, true, &wCons) &&
+		       wCons.numLinks == 1u && wCons.color.colorimetry == 0x0002u && wCons.color.dynamicRange == 0x0001u,
+		       "console fallback mode keeps legacy numLinks=1 / sRGB");
+
+		// DisplayID 2.0 (4K@160Hz) and CVT-RB2 (4K@144Hz) SDR + HDR10 siblings populate full wire format.
+		const uint32_t wirePairs[2] = { idDid160, idCvt144 };
+		for (uint32_t baseId : wirePairs) {
+			BuiltinTimingWireInfo wSdrDp {}, wHdrDp {}, wSdrHdmi {}, wHdrHdmi {};
+			expect(builtinTimingWireInfoForMode(hdrTbl, static_cast<int32_t>(baseId),
+			                                    10u, 8u, 10u, true, true, &wSdrDp) &&
+			       wSdrDp.numLinks == 2u && wSdrDp.color.pixelEncoding == 0x0001u &&
+			       wSdrDp.color.bitsPerColorComponent == 0x0004u &&
+			       wSdrDp.color.colorimetry == 0x0001u && wSdrDp.color.dynamicRange == 0x0001u,
+			       "DisplayID/CVT-RB2 SDR base populates DP numLinks=2 / 10bpc / NativeRGB / SDR");
+			expect(builtinTimingWireInfoForMode(hdrTbl, static_cast<int32_t>(builtinHdr10SiblingId(baseId)),
+			                                    10u, 8u, 10u, true, true, &wHdrDp) &&
+			       wHdrDp.numLinks == 2u && wHdrDp.color.pixelEncoding == 0x0001u &&
+			       wHdrDp.color.bitsPerColorComponent == 0x0004u &&
+			       wHdrDp.color.colorimetry == 0x0001u && wHdrDp.color.dynamicRange == 0x0002u,
+			       "DisplayID/CVT-RB2 HDR10 sibling populates DP numLinks=2 / 10bpc / NativeRGB / HDR10");
+			expect(builtinTimingWireInfoForMode(hdrTbl, static_cast<int32_t>(baseId),
+			                                    10u, 8u, 10u, true, false, &wSdrHdmi) &&
+			       wSdrHdmi.numLinks == 2u && wSdrHdmi.color.colorimetry == 0x0080u &&
+			       wSdrHdmi.color.dynamicRange == 0x0001u,
+			       "DisplayID/CVT-RB2 SDR base populates HDMI numLinks=2 / BT709 / SDR");
+			expect(builtinTimingWireInfoForMode(hdrTbl, static_cast<int32_t>(builtinHdr10SiblingId(baseId)),
+			                                    10u, 8u, 10u, true, false, &wHdrHdmi) &&
+			       wHdrHdmi.numLinks == 2u && wHdrHdmi.color.colorimetry == 0x0100u &&
+			       wHdrHdmi.color.dynamicRange == 0x0002u,
+			       "DisplayID/CVT-RB2 HDR10 sibling populates HDMI numLinks=2 / BT2020 / HDR10");
+		}
+
+		// When allowBuiltinHdr10 is disabled, DisplayID/CVT-RB2 also stay on pre-sibling legacy wire format;
+		// installed mode IDs (0x80001xxx) and unknown IDs fail closed.
+		BuiltinTimingWireInfo wDidSdrOnly {};
+		expect(builtinTimingWireInfoForMode(sdrOnlyTbl, static_cast<int32_t>(idDid160),
+		                                    10u, 8u, 10u, true, true, &wDidSdrOnly) &&
+		       wDidSdrOnly.numLinks == 1u && wDidSdrOnly.color.colorimetry == 0x0002u &&
+		       wDidSdrOnly.color.bitsPerColorComponent == 0x0002u,
+		       "allowBuiltinHdr10=false keeps DisplayID modes on legacy numLinks=1 / sRGB");
+
+		InstalledMode inst4k60 {};
+		inst4k60.modeId = 0x80001000u;
+		inst4k60.timing = hdrTbl.list.modes[0].timing;
+		expect(upsertInstalledMode(hdrTbl, inst4k60), "upsert installed 0x80001000");
+		BuiltinTimingWireInfo wUnused {};
+		expect(!builtinTimingWireInfoForMode(hdrTbl, static_cast<int32_t>(0x80001000u),
+		                                     10u, 8u, 10u, true, true, &wUnused) &&
+		       !builtinTimingWireInfoForMode(hdrTbl, 9999, 10u, 8u, 10u, true, true, &wUnused),
+		       "builtinTimingWireInfoForMode rejects installed and unknown mode IDs");
 	}
 
 	// Opt-in garnet-scaler=1 (kIOFBScalerInfoKey + scaled InstalledMode validation & echo):

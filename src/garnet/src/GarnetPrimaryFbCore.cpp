@@ -1116,11 +1116,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::getTimingInfoForDisplayMode(IODisplayModeI
 
     rdna4fbprimary::InstalledMode im {};
     rdna4fbprimary::TimingSpec ts {};
+    rdna4fbprimary::BuiltinTimingWireInfo builtinWire {};
     bool isInstalled = false;
-    bool isBuiltinHdr10 = false;
-    bool isDp = true;
     bool ok = false;
-    uint8_t effBpc = 8u;
 
     IOLockLock(fFbLock);
     isInstalled = rdna4fbprimary::installedModeForId(fModes, displayMode, &im);
@@ -1128,13 +1126,14 @@ IOReturn AMDGarnetPrimaryFramebuffer::getTimingInfoForDisplayMode(IODisplayModeI
         ok = true;
     } else {
         ok = rdna4fbprimary::timingSpecForMode(fModes, displayMode, &ts);
-        isBuiltinHdr10 = ok && rdna4fbprimary::modeIsHdr10(fModes, displayMode);
-        isDp = fActiveOutput.found ? fActiveOutput.isDp : fIsDp;
-        const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
-        const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30BitLocked(), fLinkBpcCap);
-        const uint8_t effLinkBpc =
-            rdna4fbprimary::effective30BitLinkBpc(canUpgradeLinkBpcLocked(), fLinkBpc, colorCap);
-        effBpc = (sinkBpc < effLinkBpc) ? sinkBpc : effLinkBpc;
+        if (ok) {
+            const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
+            const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30BitLocked(), fLinkBpcCap);
+            const bool isDp = fActiveOutput.found ? fActiveOutput.isDp : fIsDp;
+            ok = rdna4fbprimary::builtinTimingWireInfoForMode(
+                fModes, displayMode, sinkBpc, fLinkBpc, colorCap,
+                canUpgradeLinkBpcLocked(), isDp, &builtinWire);
+        }
     }
     IOLockUnlock(fFbLock);
     if (!ok) return kIOReturnBadArgument;
@@ -1197,12 +1196,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::getTimingInfoForDisplayMode(IODisplayModeI
     d.verticalSyncPulseWidth   = ts.vSyncWidth;
     d.horizontalSyncConfig     = ts.hPositive ? kIOSyncPositivePolarity : 0u;
     d.verticalSyncConfig       = ts.vPositive ? kIOSyncPositivePolarity : 0u;
-    d.numLinks                 = rdna4fbprimary::builtinTimingNumLinks(ts.pixelClockHz);
-    const auto ci = rdna4fbprimary::builtinTimingColorInfo(effBpc, isDp, isBuiltinHdr10);
-    d.pixelEncoding            = ci.pixelEncoding;
-    d.bitsPerColorComponent    = ci.bitsPerColorComponent;
-    d.colorimetry              = ci.colorimetry;
-    d.dynamicRange             = ci.dynamicRange;
+    d.numLinks                 = builtinWire.numLinks;
+    d.pixelEncoding            = builtinWire.color.pixelEncoding;
+    d.bitsPerColorComponent    = builtinWire.color.bitsPerColorComponent;
+    d.colorimetry              = builtinWire.color.colorimetry;
+    d.dynamicRange             = builtinWire.color.dynamicRange;
     return kIOReturnSuccess;
 }
 

@@ -1486,6 +1486,44 @@ inline bool timingSpecForMode(const ModeTable &t, int32_t modeId, TimingSpec *ou
 	return true;
 }
 
+struct BuiltinTimingWireInfo {
+	uint32_t numLinks;
+	TimingColorInfo color;
+};
+
+// Restrict CoreDisplay wire colorimetry (NativeRGB/BT709/BT2020) and >165 MHz numLinks=2
+// strictly to DisplayID / CVT-RB2 built-in modes when HDR10 siblings are active; standard
+// EDID/CTA/Console built-in modes keep the pre-sibling legacy values (numLinks=1, SDR/sRGB
+// from live linkBpc) so they never shadow CoreDisplay's installed 0x80001xxx catalog
+// (including Default mode 0x80001000).
+inline bool builtinTimingWireInfoForMode(const ModeTable &t,
+                                         int32_t modeId,
+                                         uint8_t sinkBpc,
+                                         uint8_t linkBpc,
+                                         uint8_t colorCap,
+                                         bool canUpgradeLinkBpc,
+                                         bool isDp,
+                                         BuiltinTimingWireInfo *out) {
+	if (!out) return false;
+	rdna4edidmodes::DetailedTiming dt {};
+	if (!modeForId(t, modeId, &dt)) return false;
+	if (installedModeForId(t, modeId, nullptr)) return false;
+
+	if (t.allowBuiltinHdr10 && modeEligibleForBuiltinHdr10(dt)) {
+		const bool isHdr10 = modeIsHdr10(t, modeId);
+		const uint8_t effLinkBpc = effective30BitLinkBpc(canUpgradeLinkBpc, linkBpc, colorCap);
+		const uint8_t effBpc = (sinkBpc < effLinkBpc) ? sinkBpc : effLinkBpc;
+		out->numLinks = builtinTimingNumLinks(dt.pixelClockHz);
+		out->color = builtinTimingColorInfo(effBpc, isDp, isHdr10);
+		return true;
+	}
+
+	const uint8_t legacyBpc = (linkBpc < colorCap) ? linkBpc : colorCap;
+	out->numLinks = 1u;
+	out->color = timingColorInfoForBpc(legacyBpc, /*hdrActive=*/false);
+	return true;
+}
+
 inline bool sliceDdcBlock(const uint8_t *edid, size_t edidLen, uint32_t blockNumber,
                           uint8_t out[rdna4edidmodes::BlockSize]) {
 	if (!edid || !out || blockNumber == 0u) return false;
