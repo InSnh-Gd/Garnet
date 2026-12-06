@@ -1,5 +1,5 @@
 /*
- * test-host-memory.c - Clean-room C11 behavioral tests for gm_memory_pool:
+ * test-host-memory.c - C11 behavioral tests for gm_memory_pool:
  * first-fit logical heap allocator (alloc/free/coalesce/maxAvailable/overflow),
  * slab sub-allocator (4 MiB VRAM / 1 MiB GTT / 256 KiB sub-max / 256 MiB recycle
  * cap / idle release / fence-gated retirement), NoCopy alignment & RO checks.

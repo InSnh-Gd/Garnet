@@ -1,5 +1,5 @@
 /*
- * test-counters-amp.c - Clean-room C11 behavioral tests for garnet_counters.h:
+ * test-counters-amp.c - C11 behavioral tests for garnet_counters.h:
  * counter sampling point gating, descriptor validation, sample-index & range
  * bounds, 64x64->128 tick-to-ns conversion without overflow, and availability
  * pair resolution.

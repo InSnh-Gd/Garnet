@@ -108,7 +108,7 @@ static void test_as_reflection_json(void) {
     CHECK(rdna4rtr_parse_as_json(arr_empty, strlen(arr_empty), &r) == RDNA4RTR_OK &&
           r.present == 0u && r.count == 0u, "empty acceleration_structures -> present=0");
 
-    // Full 0077-schema document with Descriptor (Instance + Primitive) and BDA (`u64_device_address`).
+    // Full RT AS reflection document with Descriptor (Instance + Primitive) and BDA (`u64_device_address`).
     const char *valid_doc =
         "{"
         "  \"entry_point\": \"rt_kernel\","
@@ -144,7 +144,7 @@ static void test_as_reflection_json(void) {
         "    }"
         "  ]"
         "}";
-    CHECK(rdna4rtr_parse_as_json(valid_doc, strlen(valid_doc), &r) == RDNA4RTR_OK, "valid 0077 AS JSON parses");
+    CHECK(rdna4rtr_parse_as_json(valid_doc, strlen(valid_doc), &r) == RDNA4RTR_OK, "valid RT AS JSON parses");
     CHECK(r.present == 1u && r.count == 3u && r.descriptor_count == 2u && r.bda_count == 1u,
           "AS counts: 3 total, 2 descriptor, 1 BDA");
     CHECK(r.entries[0].kind == RDNA4RTR_AS_KIND_INSTANCE && r.entries[0].mode == RDNA4RTR_AS_BIND_DESCRIPTOR &&
@@ -528,7 +528,7 @@ static void test_ift_encoder_and_dispatch_sim(void) {
     CHECK(rdna4rtr_ift_set_opaque_curve(&t, rt_u32(99u), RDNA4RTR_SIG_NONE) == RDNA4RTR_ERR_BOUNDS,
           "opaque curve OOB returns BOUNDS");
 
-    // Encode to buffer matching 0077 ABI: [6, 1, 2, 3, 0, 0, 0].
+    // Encode to buffer matching IFT ABI: [6, 1, 2, 3, 0, 0, 0].
     uint32_t words[8];
     size_t written = 0;
     CHECK(rdna4rtr_ift_encode(&t, words, 6u, &written) == RDNA4RTR_ERR_BOUNDS, "undersized encode buffer rejected");
@@ -537,7 +537,7 @@ static void test_ift_encoder_and_dispatch_sim(void) {
           words[4] == 0u && words[5] == 0u && words[6] == 0u,
           "encoded IFT buffer matches [slot_count, handle_ids...]");
 
-    // 0077 dispatch simulation: instancing SBT + geom + fto, non-instancing, negative fto clamp, OOB.
+    // IFT dispatch simulation: instancing SBT + geom + fto, non-instancing, negative fto clamp, OOB.
     rdna4rtr_ift_simulate_dispatch(words, written, 1, 1u, 1u, 0, 1, &dr);
     CHECK(dr.computed_slot == 2u && dr.handle_id == 3u && !dr.out_of_bounds && dr.action == RDNA4RTR_DISPATCH_CALL_HANDLE,
           "instancing SBT(1)+geom(1)+fto(0) -> slot 2 handle 3");

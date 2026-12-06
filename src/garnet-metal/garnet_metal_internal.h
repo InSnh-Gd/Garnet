@@ -642,7 +642,7 @@ GARNET_INTERNAL_EXTERN struct rdna4t1_global T1;
 GARNET_INTERNAL_EXTERN BOOL rdna4_heap_reserve_capacity(uint64_t bytes, uint64_t budget);
 
 /* Core runtime helpers (GARNET_INTERNAL_EXTERN). */
-GARNET_INTERNAL_EXTERN const char *garnet_getenv(const char *primary, const char *fallback);
+GARNET_INTERNAL_EXTERN const char *garnet_getenv(const char *name);
 GARNET_INTERNAL_EXTERN BOOL rdna4_is_ws(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4_allow(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4_headless(uint32_t port);

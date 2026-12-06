@@ -1,5 +1,5 @@
 /*
- * garnet_dispflip.h - Clean-room compatibility shim delegating to core/gm_surface_display.h.
+ * garnet_dispflip.h - Compatibility shim delegating to core/gm_surface_display.h.
  */
 #ifndef GARNET_DISPFLIP_H
 #define GARNET_DISPFLIP_H

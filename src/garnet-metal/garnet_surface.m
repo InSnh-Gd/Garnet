@@ -657,7 +657,7 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
 
     /* Always bind to an already-resident VRAM entry first (including read-only WindowServer
      * wraps of active display surfaces) so compositing never samples stale DRAM behind VRAM. */
-    const char *wsVramEnv = garnet_getenv("GARNET_WS_VRAM_SURF", NULL);
+    const char *wsVramEnv = garnet_getenv("GARNET_WS_VRAM_SURF");
     const BOOL vsAllowed = (!wsVramEnv || strcmp(wsVramEnv, "0") != 0) ? YES : NO;
     const uint32_t curSeed = IOSurfaceGetSeed(tex->_ios);
     const VkImageLayout initLay = RDNA4R.unifiedLayouts
@@ -1504,7 +1504,7 @@ static void gm_scanout_bind_locked(void) {
         g_scan.kslot[i] = RDNA4N_SCAN_NO_SLOT;
     }
 
-    const char *testEnv = garnet_getenv("GARNET_TEST_DISPFLIP", "RDNA4M_TEST_DISPFLIP");
+    const char *testEnv = garnet_getenv("GARNET_TEST_DISPFLIP");
     const bool testMode = rdna4_allow() && testEnv && strcmp(testEnv, "1") == 0;
     const bool noflipFile = (access(GM_SCANOUT_NOFLIP_FILE, F_OK) == 0);
     const char *flipEnv = getenv("GARNET_SCANOUT_FLIP");
@@ -2440,7 +2440,7 @@ GARNET_INTERNAL BOOL rdna4_classify_disp_surface(IOSurfaceRef surf, NSUInteger u
                                                  NSUInteger texW, NSUInteger texH,
                                                  NSUInteger plane) {
     if (!surf || plane > 0u || !(usage & MTLTextureUsageRenderTarget)) return NO;
-    const char *testEnv = garnet_getenv("GARNET_TEST_DISPFLIP", "RDNA4M_TEST_DISPFLIP");
+    const char *testEnv = garnet_getenv("GARNET_TEST_DISPFLIP");
     const BOOL testMode = (rdna4_allow() && testEnv && strcmp(testEnv, "1") == 0) ? YES : NO;
     if (!rdna4_is_ws() && !testMode) return NO;
 
@@ -2746,7 +2746,7 @@ GARNET_INTERNAL void rdna4_scanout_present_slot_async(int slotIdx, uint32_t ksl,
 GARNET_INTERNAL int rdna4_disp_commit_begin(uint32_t sid, uint32_t dispMask,
                                             uint64_t presentSerial, uint64_t commitNs) {
     pthread_once(&g_surfOnce, gm_surface_init_once);
-    const char *testEnv = garnet_getenv("GARNET_TEST_DISPFLIP", "RDNA4M_TEST_DISPFLIP");
+    const char *testEnv = garnet_getenv("GARNET_TEST_DISPFLIP");
     const bool testMode = rdna4_allow() && testEnv && strcmp(testEnv, "1") == 0;
     if (!rdna4_is_ws() && !testMode) return -1;
 
@@ -2861,7 +2861,7 @@ GARNET_INTERNAL BOOL rdna4_present_iosurface_ex(IOSurfaceRef surf, RDNA4Buffer *
 
     /* Only run scanout flip & adaptive Present Hold when scanout flip is enabled for
      * WindowServer (or explicit test mode); never stall non-WS client apps 3 ms/frame. */
-    const char *testEnv = garnet_getenv("GARNET_TEST_DISPFLIP", "RDNA4M_TEST_DISPFLIP");
+    const char *testEnv = garnet_getenv("GARNET_TEST_DISPFLIP");
     const bool testMode = rdna4_allow() && testEnv && strcmp(testEnv, "1") == 0;
     if (!rdna4_is_ws() && !testMode) {
         if (dfSlot >= 0) gm_dispflip_complete_slot(&g_dispFlip, dfSlot);

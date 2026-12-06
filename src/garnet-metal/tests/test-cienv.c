@@ -1,5 +1,5 @@
 /*
- * test-cienv.c - Clean-room C11 behavioral tests for CoreImage GPU env policy
+ * test-cienv.c - C11 behavioral tests for CoreImage GPU env policy
  * (gm_cienv_apply / garnet_cienv.h).
  */
 #include "garnet_cienv.h"

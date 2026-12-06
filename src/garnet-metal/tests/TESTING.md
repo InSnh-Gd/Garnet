@@ -921,7 +921,7 @@ done
 Host pure-C suite (`host-cpu`, run via `make -C src/garnet-metal/tests host`
 under Clang ASan + UBSan) validates the `.grdl`
 dynamic library container codec (atomic roundtrip, magic/version/SHA-256/truncation/tamper
-rejection), Stage 2 linked cache-key determinism, VFT buffer encoding &
+rejection), dynamic-library linked cache-key determinism, VFT buffer encoding &
 OOB-clamping simulation, `visible_function_tables` JSON reflection parsing, Footnote 10
 mesh vs render function-pointer/RT exclusion, and source pins (`test-dynlib-vft.c`,
 `test-gate.c`):

@@ -340,7 +340,6 @@ static void *open_vulkan_loader(const char *override_path, const char **used_pat
         override_path,
         env_path,
         "/usr/local/lib/libvulkan.1.dylib",
-        "/opt/homebrew/lib/libvulkan.1.dylib",
         "libvulkan.1.dylib",
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/vulkan/libvulkan_radeon.dylib",
         "/Library/Frameworks/GarnetVulkan/libvulkan_radeon.dylib",
@@ -2381,7 +2380,7 @@ int main(int argc, const char **argv) {
             VK_CHECK(vk.CreateQueryPool(dev, &qpci, NULL, &tsPool), "vkCreateQueryPool(timestamp)");
         }
 
-        // Phase 1: Initial 640x360 render, present, and readback oracle.
+        // Step 1: Initial 640x360 render, present, and readback oracle.
         if (phase1_mc26) {
             if (render_phase_mc26(&vk, dev, gfxQ, presQ, &sb, &ot, mc26Pipe, mc26PipeLayout,
                                   &uboBuf, &vboBuf, &iboBuf, &instBuf, &readbackBuf,
@@ -2398,7 +2397,7 @@ int main(int argc, const char **argv) {
             }
         }
 
-        // Phase 2: Live window + CAMetalLayer + swapchain resize to 854x480 (Minecraft default).
+        // Step 2: Live window + CAMetalLayer + swapchain resize to 854x480 (Minecraft default).
         const uint32_t resW = 854, resH = 480;
         VK_CHECK(vk.DeviceWaitIdle(dev), "vkDeviceWaitIdle(pre-resize)");
         [window setContentSize:NSMakeSize(resW, resH)];

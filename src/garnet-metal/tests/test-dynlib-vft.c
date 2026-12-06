@@ -1,6 +1,6 @@
 // test-dynlib-vft.c: Pure-C host verification suite for Metal 3 dynamic libraries
-// ('.grdl' container + Stage 2 SHA + exported symbol JSON) and visible function tables (
-// patch 0074 buffer layout + 'visible_function_tables' JSON parser + Footnote 10 exclusion +
+// ('.grdl' container + link SHA + exported symbol JSON) and visible function tables (
+// VFT buffer layout + 'visible_function_tables' JSON parser + Footnote 10 exclusion +
 // runtime source pins).
 //
 // Build & run on Linux or macOS:
@@ -449,7 +449,7 @@ static void test_vft_buffer_encoder(void) {
 
     CHECK(rdna4vft_encode_buffer(&t, buf, 5, &written) == RDNA4VFT_OK, "encode populated VFT");
     CHECK(buf[0] == 4u && buf[1] == 1u && buf[2] == 2u && buf[3] == 3u && buf[4] == 0u,
-          "encoded words match 0074 ABI");
+          "encoded words match VFT ABI");
     CHECK(rdna4vft_simulate_lookup(buf, 5, 0) == 1u, "lookup slot 0 -> 1");
     CHECK(rdna4vft_simulate_lookup(buf, 5, 1) == 2u, "lookup slot 1 -> 2");
     CHECK(rdna4vft_simulate_lookup(buf, 5, 2) == 3u, "lookup slot 2 -> 3");
@@ -483,7 +483,7 @@ static void test_vft_buffer_encoder(void) {
 }
 
 static void test_vft_reflection_json(void) {
-    // 1. Realistic Stage 2 compute reflection JSON with descriptor object & null descriptor
+    // 1. Realistic compute VFT reflection JSON with descriptor object & null descriptor
     const char *compute_json =
         "{"
         "  \"stage\": \"compute\","
@@ -510,7 +510,7 @@ static void test_vft_reflection_json(void) {
     rdna4vft_reflection_t r;
     rdna4vft_refl_init(&r);
     CHECK(rdna4vft_parse_reflection_json(compute_json, strlen(compute_json), &r) == RDNA4VFT_OK,
-          "parse Stage 2 compute VFT reflection JSON");
+          "parse compute VFT reflection JSON");
     CHECK(r.present == 1u, "VFT metadata present");
     CHECK(r.abi_version == 1u && r.header_words == 1u, "ABI version and header_words == 1");
     CHECK(r.table_count == 2u, "2 VFT table bindings parsed");
@@ -661,7 +661,7 @@ static void test_source_pins(const char *src_dir) {
         CHECK(strstr(rt, "rdna4x_list_exported_symbols_for_module") != NULL, "runtime symbol enumeration helper");
         CHECK(strstr(rt, "rdna4x_parse_vft_from_meta") != NULL, "runtime VFT reflection helper");
         CHECK(strstr(rt, "rdna4x_v4_translate_worker") != NULL, "runtime ABI v4 worker compile helper");
-        CHECK(strstr(rt, "rdna4dl_stage2_link_sha") != NULL, "runtime uses Stage 2 link SHA");
+        CHECK(strstr(rt, "rdna4dl_stage2_link_sha") != NULL, "runtime uses dynamic-library link SHA");
         CHECK(strstr(rt, "rdna4vft_parse_reflection_json") != NULL, "runtime parses VFT reflection JSON");
         CHECK(strstr(rt, "\"preloadedLibraries\"") != NULL, "runtime inspects compute preloadedLibraries");
         CHECK(strstr(rt, "\"vertexPreloadedLibraries\"") != NULL, "runtime inspects vertexPreloadedLibraries");
@@ -717,7 +717,7 @@ static void test_source_pins(const char *src_dir) {
         CHECK(strstr(impl, "- (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained *)functionTables") != NULL,
               "implements setVisibleFunctionTables:withBufferRange:");
         CHECK(strstr(impl, "RDNA4_RESOURCE_SPI") != NULL, "includes RDNA4_RESOURCE_SPI (gpuResourceID + MTLResource)");
-        CHECK(strstr(impl, "rdna4vft_encode_buffer") != NULL, "uses pure-C 0074 VFT buffer encoder");
+        CHECK(strstr(impl, "rdna4vft_encode_buffer") != NULL, "uses pure-C VFT buffer encoder");
         CHECK(strstr(impl, "rdna4vft_check_footnote10") != NULL, "enforces Footnote 10 mutual exclusion");
         CHECK(strstr(impl, "_backing.contents") == NULL && strstr(impl, "_backing.length") == NULL,
               "uses message syntax on RDNA4Buffer (avoids undeclared property error)");

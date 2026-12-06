@@ -1,5 +1,5 @@
 /*
- * test-dispflip.c - Clean-room C11 behavioral tests for gm_dispflip_t:
+ * test-dispflip.c - C11 behavioral tests for gm_dispflip_t:
  * multi-slot scanout acquire/retry/supersede/complete, damage-rect union/clamp,
  * adaptive Present Hold decay after 8 single-pass frames and COMP re-arm, and
  * display-commit invalidation via garnet_display_commits.h.

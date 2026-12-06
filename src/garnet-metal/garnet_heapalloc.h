@@ -1,5 +1,5 @@
 /*
- * garnet_heapalloc.h - Clean-room compatibility shim delegating to core/gm_memory_pool.h.
+ * garnet_heapalloc.h - Compatibility shim delegating to core/gm_memory_pool.h.
  */
 #ifndef GARNET_HEAPALLOC_H
 #define GARNET_HEAPALLOC_H

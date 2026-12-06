@@ -1,5 +1,5 @@
 /*
- * test-occ.c - Clean-room C11 behavioral tests for gm_occ_t occlusion query
+ * test-occ.c - C11 behavioral tests for gm_occ_t occlusion query
  * pool state machine: Boolean vs Counting modes, alignment/bounds validation,
  * query-slot exhaustion transitioning to dead state, and resolve semantics.
  */

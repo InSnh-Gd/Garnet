@@ -1,4 +1,4 @@
-/* garnet_scanabi.h - Clean-room compatibility shim for scanout ABI constants. */
+/* garnet_scanabi.h - Compatibility shim for scanout ABI constants. */
 #ifndef GARNET_SCANABI_H
 #define GARNET_SCANABI_H
 #include "core/gm_surface_display.h"

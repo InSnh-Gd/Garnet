@@ -1,5 +1,5 @@
 /*
- * garnet_cblog.h - Clean-room compatibility shim delegating to core/gm_command_sched.h.
+ * garnet_cblog.h - Compatibility shim delegating to core/gm_command_sched.h.
  */
 #ifndef GARNET_CBLOG_H
 #define GARNET_CBLOG_H

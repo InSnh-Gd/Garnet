@@ -155,7 +155,7 @@ enum {
 };
 
 // =================================================================================================
-// 1. Lazy VK_EXT_mesh_shader proc loader & garnetxlate Stage 3 FFI resolver
+// 1. Lazy VK_EXT_mesh_shader proc loader & garnetxlate mesh/object FFI resolver
 // =================================================================================================
 
 typedef struct {
@@ -259,7 +259,7 @@ static BOOL rdna4_mesh_parse_meta_dict(NSDictionary *meta, rdna4mesh_refl_t *out
 }
 
 // =================================================================================================
-// 3. Stage 3 mesh/object translation + cache key helper (64 MiB worker stack)
+// 3. Mesh/object shader translation + cache key helper (64 MiB worker stack)
 // =================================================================================================
 
 static NSString *rdna4_mesh_stage_cache_key(const char *role, NSString *entrySha,
@@ -2015,7 +2015,7 @@ static BOOL rdna4_mesh_update_emul_descriptors(VkDescriptorSet ds, uint32_t emul
                 [_cb rdna4Fail:@"indirect emulated object+mesh requires VkPhysicalDeviceFeatures.multiDrawIndirect"];
                 return;
             }
-            // shortcut: emulated indirect Object+Mesh caps GPU-written object groups to
+            // Emulated indirect Object+Mesh caps GPU-written object groups to
             // RDNA4MESH_EMUL_INDIRECT_MAX_GROUPS (1024) until kext MEC gang submit enables taskShader=true.
             pst = rdna4mesh_plan_emulated_indirect_draw(
                 payloadStride, caps.buffer_length, RDNA4R.lim.maxStorageBufferRange,

@@ -1,5 +1,5 @@
 /*
- * garnet_impcache.h - Clean-room compatibility shim delegating to core/gm_surface_display.h.
+ * garnet_impcache.h - Compatibility shim delegating to core/gm_surface_display.h.
  */
 #ifndef GARNET_IMPCACHE_H
 #define GARNET_IMPCACHE_H

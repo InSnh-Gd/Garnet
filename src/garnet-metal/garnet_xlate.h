@@ -1,5 +1,5 @@
 /*
- * garnet_xlate.h - Clean-room compatibility shim delegating to core/gm_shader_xlate.h.
+ * garnet_xlate.h - Compatibility shim delegating to core/gm_shader_xlate.h.
  */
 #ifndef GARNET_XLATE_H
 #define GARNET_XLATE_H

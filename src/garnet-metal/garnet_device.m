@@ -787,7 +787,7 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
     gm_proc_class_t pc = _ws ? GM_PROC_WS : GM_PROC_OTHER;
-    if (!gm_gate_supports_family(pc, (uint32_t)gpuFamily, garnet_getenv("GARNET_METAL4", NULL)))
+    if (!gm_gate_supports_family(pc, (uint32_t)gpuFamily, garnet_getenv("GARNET_METAL4")))
         return NO;
     if ((uint32_t)gpuFamily == 5002u) {
         return rdna4_mtl4_commands_available(NULL);
@@ -1238,7 +1238,7 @@ static BOOL gm_msl_has_invalid_rog_index(NSString *source) {
 
     /* Optional disk AIR metallib lookup before invoking Apple's MSL compiler. */
     id<MTLLibrary> lib = nil;
-    const BOOL diskOff = garnet_msl_disk_cache_disabled(garnet_getenv("GARNET_NO_MSL_DISK_CACHE", NULL)) ? YES : NO;
+    const BOOL diskOff = garnet_msl_disk_cache_disabled(garnet_getenv("GARNET_NO_MSL_DISK_CACHE")) ? YES : NO;
     if (!diskOff && _mslCacheDir[0] == '/') {
         uint8_t *raw = NULL;
         size_t rawLen = 0u;

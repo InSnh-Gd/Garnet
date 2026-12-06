@@ -1,5 +1,5 @@
 /*
- * test-impcache.c - Clean-room C11 behavioral tests for gm_impcache_t:
+ * test-impcache.c - C11 behavioral tests for gm_impcache_t:
  * WS vs app capacities, hit/miss/eviction, 2.0 s idle expiration, linear
  * VkImage reuse matching (width, height, format, pitch), unref & teardown.
  */

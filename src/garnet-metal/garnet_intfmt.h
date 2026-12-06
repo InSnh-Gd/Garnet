@@ -1,5 +1,5 @@
 /*
- * garnet_intfmt.h - Clean-room compatibility shim delegating to core/gm_texture_format.h.
+ * garnet_intfmt.h - Compatibility shim delegating to core/gm_texture_format.h.
  */
 #ifndef GARNET_INTFMT_H
 #define GARNET_INTFMT_H

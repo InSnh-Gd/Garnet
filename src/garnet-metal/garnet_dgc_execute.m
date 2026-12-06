@@ -852,7 +852,7 @@ static RDNA4DGCPreprocessBuffer *rdna4_dgc_alloc_preprocess_buffer(VkDeviceSize 
     VkPipeline packPipe = VK_NULL_HANDLE;
     if (!rdna4_icb_get_dgc_packer(YES, &packDsl, &packPl, &packPipe)) return NO;
 
-    /* shortcut: RADV IES requires VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT on ICB compute pipelines, wire when rdna4PrepareICBGPUVariant is re-enabled */
+    /* RADV IES requires VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT on ICB compute pipelines (wire when rdna4PrepareICBGPUVariant is re-enabled). */
     RDNA4DGCExecutionSet *iesObj = rdna4_dgc_get_ies(bucketVkPipe, nb);
     if (!iesObj) return NO;
 

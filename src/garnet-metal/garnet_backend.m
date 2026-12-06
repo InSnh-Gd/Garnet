@@ -467,10 +467,9 @@ static void gm_init_gate_once(void) {
     gm_query_os_version(RDNA4R.osVersion, sizeof(RDNA4R.osVersion));
 }
 
-GARNET_INTERNAL const char *garnet_getenv(const char *primary, const char *fallback) {
-    const char *v = primary ? getenv(primary) : NULL;
-    if (v && v[0]) return v;
-    return fallback ? getenv(fallback) : NULL;
+GARNET_INTERNAL const char *garnet_getenv(const char *name) {
+    const char *v = name ? getenv(name) : NULL;
+    return (v && v[0]) ? v : NULL;
 }
 
 GARNET_INTERNAL BOOL rdna4_is_ws(void) {
@@ -1839,7 +1838,7 @@ static void gm_open_radv_once(void) {
         freeBytes = (uint64_t)svfs.f_bavail * (uint64_t)svfs.f_frsize;
     }
 
-    const char *noDiskEnv = garnet_getenv("GARNET_NO_DISK_CACHE", NULL);
+    const char *noDiskEnv = garnet_getenv("GARNET_NO_DISK_CACHE");
     bool noDisk = (noDiskEnv && strcmp(noDiskEnv, "1") == 0);
 
     /* Pre-open cache tier plan: enforce WindowServer & low-space MESA_SHADER_CACHE_DISABLE=true
@@ -1872,7 +1871,7 @@ static void gm_open_radv_once(void) {
 
     gm_cache_plan_tiers(rdna4_is_ws() ? true : false, rdna4x_sandboxed() ? true : false,
                         noDisk, getenv("HOME"), userCacheDir[0] ? userCacheDir : NULL,
-                        garnet_getenv("GARNET_PCACHE_DIR", NULL), getprogname(),
+                        garnet_getenv("GARNET_PCACHE_DIR"), getprogname(),
                         preXlateKey, radvUuid8, getenv("MESA_SHADER_CACHE_MAX_SIZE"),
                         freeBytes, &RDNA4R.cachePlan);
 
@@ -1932,7 +1931,7 @@ static void gm_open_radv_once(void) {
     gm_hex_encode(profFp, sizeof(profFp), liveXlateKey);
     gm_cache_plan_tiers(rdna4_is_ws() ? true : false, rdna4x_sandboxed() ? true : false,
                         noDisk, getenv("HOME"), userCacheDir[0] ? userCacheDir : NULL,
-                        garnet_getenv("GARNET_PCACHE_DIR", NULL), getprogname(),
+                        garnet_getenv("GARNET_PCACHE_DIR"), getprogname(),
                         liveXlateKey, RDNA4R.radvUuid8[0] ? RDNA4R.radvUuid8 : radvUuid8,
                         getenv("MESA_SHADER_CACHE_MAX_SIZE"), freeBytes, &RDNA4R.cachePlan);
 

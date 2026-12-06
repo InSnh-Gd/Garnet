@@ -1,5 +1,5 @@
 /*
- * test-depth.c - Clean-room C11 behavioral tests for gm_texture_format depth,
+ * test-depth.c - C11 behavioral tests for gm_texture_format depth,
  * stencil, MSAA sample validation, compare ops, stencil ops, and store actions.
  */
 #include "core/gm_texture_format.h"

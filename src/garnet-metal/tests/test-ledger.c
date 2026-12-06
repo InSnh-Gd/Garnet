@@ -1,5 +1,5 @@
 /*
- * test-ledger.c - Clean-room C11 behavioral tests for gm_ledger_t:
+ * test-ledger.c - C11 behavioral tests for gm_ledger_t:
  * insertion, lookup, touch/untouch active-use refcounts, duplicate/missing
  * handling, and release accounting.
  */

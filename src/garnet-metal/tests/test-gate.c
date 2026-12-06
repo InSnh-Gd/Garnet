@@ -1,5 +1,5 @@
 /*
- * test-gate.c - Clean-room C11 behavioral tests for gm_gate_policy:
+ * test-gate.c - C11 behavioral tests for gm_gate_policy:
  * process classification, root UID decline unless GARNET_ALLOW=1, Seatbelt
  * latch, denylist & kill-file primary + legacy fallback, WindowServer M4EX06
  * lock-out, MetalFX/FG routing, Vulkan 1.4 request gating, and 'GRNT' probe.

@@ -1,5 +1,5 @@
 /*
- * test-pipeline-fallback.c - Clean-room C11 behavioral tests for WindowServer
+ * test-pipeline-fallback.c - C11 behavioral tests for WindowServer
  * hot-swap fallback state machine (gm_hotswap_entry_t / garnet_hotswap.h).
  */
 #include "garnet_hotswap.h"

@@ -570,7 +570,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
 
     if (!isWmma) {
         const rdna4rtr_pipeline_mode_t rtMode = rdna4rtr_parse_pipeline_mode(
-            rdna4_is_ws() ? true : false, garnet_getenv("GARNET_RT_PIPELINE", NULL));
+            rdna4_is_ws() ? true : false, garnet_getenv("GARNET_RT_PIPELINE"));
         if (RDNA4R.tracePipeline &&
             rdna4rtr_rt_pipeline_mlas_allowed(_v4Plan.uses_multi_level_rt != 0u, RDNA4R.multiLevelRayTracing ? 1 : 0) &&
             rtMode != RDNA4RTR_PIPELINE_OFF) {

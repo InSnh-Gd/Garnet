@@ -1,5 +1,5 @@
 /*
- * test-host-display.c - Clean-room C11 behavioral tests for pitch alignment,
+ * test-host-display.c - C11 behavioral tests for pitch alignment,
  * texture transfer bounds, display commit tracking, CRC32 row-sampled diff,
  * and plane geometry overflow/bounds checks.
  */

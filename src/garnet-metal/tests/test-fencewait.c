@@ -1,5 +1,5 @@
 /*
- * test-fencewait.c - Clean-room C11 behavioral tests for cross-CB ordered fence
+ * test-fencewait.c - C11 behavioral tests for cross-CB ordered fence
  * completion, 4-deep bounded scheduler ordering, and fail-closed fault termination.
  */
 #include "mock_vk_device.h"

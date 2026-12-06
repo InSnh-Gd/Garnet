@@ -367,7 +367,7 @@ GARNET_INTERNAL BOOL rdna4x_stage2_link_collect(id linkedFns, id preloadedLibs,
 }
 
 GARNET_INTERNAL NSString *rdna4x_xlib_path(void) {
-    const char *envPath = garnet_getenv("GARNET_XLATE_LIB", NULL);
+    const char *envPath = garnet_getenv("GARNET_XLATE_LIB");
     if (envPath && envPath[0]) return [NSString stringWithUTF8String:envPath];
     NSBundle *b = [NSBundle bundleForClass:GarnetDevice.class];
     NSString *rp = b.resourcePath ? [b.resourcePath stringByAppendingPathComponent:@GM_XLATE_V4_LIB_NAME] : nil;
@@ -664,7 +664,7 @@ GARNET_INTERNAL NSData *rdna4_fn_bitcode_data(id<MTLFunction> fn) {
 
     id plugObj = rdna4x_prop(fn, "pluginData");
     NSData *plug = [plugObj isKindOfClass:NSData.class] ? (NSData *)plugObj : nil;
-    const int disabled = garnet_glir_is_disabled(garnet_getenv("GARNET_NO_GLIR_BRIDGE", NULL));
+    const int disabled = garnet_glir_is_disabled(garnet_getenv("GARNET_NO_GLIR_BRIDGE"));
     const garnet_glir_action_t act = garnet_glir_classify(
         raw.bytes, raw.length, bt,
         plug.length ? plug.bytes : NULL, plug.length, disabled);
@@ -723,11 +723,11 @@ static gm_v4_env_flags_t gm_v4_cached_env_flags(void) {
     static dispatch_once_t once;
     static gm_v4_env_flags_t cached;
     dispatch_once(&once, ^{
-        const char *wideEnv = garnet_getenv("GARNET_XLATE_V4_WIDE_BUFFERS", NULL);
+        const char *wideEnv = garnet_getenv("GARNET_XLATE_V4_WIDE_BUFFERS");
         cached.wideBuffers = (wideEnv && strcmp(wideEnv, "1") == 0) ? YES : NO;
-        const char *noFold = garnet_getenv("GARNET_NO_FOLD_MATMUL2D", NULL);
+        const char *noFold = garnet_getenv("GARNET_NO_FOLD_MATMUL2D");
         cached.noFoldMatmul2d = (noFold && strcmp(noFold, "1") == 0) ? YES : NO;
-        cached.fastpathOpts = rdna4x_v4_apply_fastpath_env(0u, garnet_getenv("GARNET_NATIVE_FASTPATH", NULL));
+        cached.fastpathOpts = rdna4x_v4_apply_fastpath_env(0u, garnet_getenv("GARNET_NATIVE_FASTPATH"));
     });
     return cached;
 }
@@ -847,7 +847,7 @@ GARNET_INTERNAL BOOL rdna4x_list_exported_symbols_for_module(
     return YES;
 }
 
-/* ---- Clean-Room ABI v4 AIR Reflection Classes ---- */
+/* ---- ABI v4 AIR Reflection Classes ---- */
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
@@ -1698,9 +1698,9 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id descriptor,
     }
 
     uint32_t renderFlags = (uint32_t)(rdna4_v4_rt_option_flags(vs) | (fs ? rdna4_v4_rt_option_flags(fs) : 0ull));
-    const char *wideEnv = garnet_getenv("GARNET_XLATE_V4_WIDE_BUFFERS", NULL);
+    const char *wideEnv = garnet_getenv("GARNET_XLATE_V4_WIDE_BUFFERS");
     if (wideEnv && strcmp(wideEnv, "1") == 0) renderFlags |= RDNA4X_V4_OPT_WIDE_BUFFERS;
-    renderFlags = rdna4x_v4_apply_fastpath_env(renderFlags, garnet_getenv("GARNET_NATIVE_FASTPATH", NULL));
+    renderFlags = rdna4x_v4_apply_fastpath_env(renderFlags, garnet_getenv("GARNET_NATIVE_FASTPATH"));
 
     NSString *vSha = (vlk && vlk->lsha.length == 64u) ? vlk->lsha : rdna4_fn_sha(vs);
     NSString *fSha = fs ? ((flk && flk->lsha.length == 64u) ? flk->lsha : rdna4_fn_sha(fs)) : nil;
@@ -1843,7 +1843,7 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id descriptor,
     return ok;
 }
 
-/* ---- Stage 2 Dynamic-Library / Visible-Function Linkage Context ---- */
+/* ---- Dynamic-Library / Visible-Function Linkage Context ---- */
 static void gm_extract_name_sha_arrays(NSArray<NSDictionary *> *items,
                                        const char ***namesOut, const char ***shasOut,
                                        size_t *countOut, NSMutableArray<NSString *> *keepAlive) {

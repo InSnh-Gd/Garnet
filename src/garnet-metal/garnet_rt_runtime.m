@@ -108,13 +108,13 @@ __attribute__((unused)) static BOOL rdna4_rt_runtime_translator_stage3_ready(voi
 // probed GFX12 Vulkan capabilities and always keeps stage3Ok gating.
 GARNET_INTERNAL BOOL rdna4_rt_curves_enabled(void) {
     if (!rdna4_allow()) return NO;
-    const char *v = garnet_getenv("GARNET_RT_CURVES", NULL);
+    const char *v = garnet_getenv("GARNET_RT_CURVES");
     return (v && v[0] && v[0] != '0') ? YES : NO;
 }
 
 GARNET_INTERNAL BOOL rdna4_rt_motion_enabled(void) {
     if (rdna4_is_ws()) return NO;
-    const char *v = garnet_getenv("GARNET_RT_MOTION", NULL);
+    const char *v = garnet_getenv("GARNET_RT_MOTION");
     if (v && v[0] == '0' && v[1] == '\0') return NO;
     return YES;
 }

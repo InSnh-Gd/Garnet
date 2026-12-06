@@ -1,5 +1,5 @@
 /*
- * gm_live_fixture.h - Clean-room shared helper for live macOS Metal test fixtures.
+ * gm_live_fixture.h - Shared helper for live macOS Metal test fixtures.
  */
 #ifndef GM_LIVE_FIXTURE_H
 #define GM_LIVE_FIXTURE_H

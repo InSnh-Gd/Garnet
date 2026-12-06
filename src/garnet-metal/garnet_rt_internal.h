@@ -41,9 +41,9 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_rt_motion_enabled(void);
     rdna4rtr_ift_table_t _table;
     uint8_t *_handleKinds; // indexed by handle_id (1.._table.max_handle_id), 0xFF = invalid
     RDNA4Buffer *_backing;
-    // shortcut: 0077 Stage 3 lowers intersection function data through shader buffer bindings and
-    // argument buffers; table-attached buffers/VFTs are validated, stored, and retained here until
-    // metal2vulkan adds per-IFT buffer-table lowering (upgrade to a secondary BDA sidecar buffer then).
+    // Raytracing lowering currently passes intersection function data through shader buffer bindings
+    // and argument buffers; table-attached buffers/VFTs are validated, stored, and retained here
+    // until metal2vulkan adds per-IFT buffer-table lowering (upgrade to a secondary BDA sidecar buffer then).
     RDNA4Buffer *_attachedBuffers[RDNA4RTR_MAX_ATTACH_BUFFERS];
     NSUInteger _attachedBufferOffsets[RDNA4RTR_MAX_ATTACH_BUFFERS];
     id _nestedVFTs[RDNA4RTR_MAX_NESTED_VFTS];

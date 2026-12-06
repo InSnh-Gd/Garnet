@@ -1,5 +1,5 @@
 /*
- * garnet_census.h - Clean-room runtime Metal protocol conformance census helper.
+ * garnet_census.h - Runtime Metal protocol conformance census helper.
  * Inactive unless GARNET_CENSUS=1 is explicitly set in the process environment.
  */
 #ifndef GARNET_CENSUS_H

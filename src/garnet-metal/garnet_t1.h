@@ -1,4 +1,4 @@
-/* garnet_t1.h - Clean-room compatibility shim delegating to core/gm_vk_device.h. */
+/* garnet_t1.h - Compatibility shim delegating to core/gm_vk_device.h. */
 #ifndef GARNET_T1_H
 #define GARNET_T1_H
 

@@ -1,5 +1,5 @@
 /*
- * test-texdesc.c - Clean-room C11 behavioral tests for gm_texture_format:
+ * test-texdesc.c - C11 behavioral tests for gm_texture_format:
  * texture descriptor bounds, mip caps, MSAA sample validation, pixel format
  * view compatibility classes, view slice/mip bounds, swizzle rules, and
  * linear-over-buffer eligibility.

@@ -1,5 +1,5 @@
 /*
- * garnet_vram_surf.h - Clean-room compatibility shim delegating to core/gm_surface_display.h.
+ * garnet_vram_surf.h - Compatibility shim delegating to core/gm_surface_display.h.
  */
 #ifndef GARNET_VRAM_SURF_H
 #define GARNET_VRAM_SURF_H

@@ -1,5 +1,5 @@
 /*
- * test-ioalias.c - Clean-room C11 behavioral tests for IOSurface byte-range
+ * test-ioalias.c - C11 behavioral tests for IOSurface byte-range
  * alias detection (gm_surface_display / gm_ioalias_t).
  */
 #include "core/gm_surface_display.h"

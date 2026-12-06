@@ -1,5 +1,5 @@
 /*
- * garnet_xlate_v4.h - Clean-room ABI v4 translator C header & dynamic loader shim.
+ * garnet_xlate_v4.h - ABI v4 translator C header & dynamic loader shim.
  * Synchronized with crates/garnetxlate/garnetxlate.h (ABI v4, SWMMAC bit 38, WMMA_VERSION=2).
  */
 #ifndef GARNET_XLATE_V4_H

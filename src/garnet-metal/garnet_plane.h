@@ -1,4 +1,4 @@
-/* garnet_plane.h - Clean-room compatibility shim delegating to core/gm_texture_format.h. */
+/* garnet_plane.h - Compatibility shim delegating to core/gm_texture_format.h. */
 #ifndef GARNET_PLANE_H
 #define GARNET_PLANE_H
 #include "core/gm_texture_format.h"
