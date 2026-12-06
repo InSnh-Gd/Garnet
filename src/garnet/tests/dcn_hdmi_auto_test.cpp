@@ -116,10 +116,15 @@ struct MockCrbHw {
 	uint32_t deniedWrites = 0u;
 	static constexpr uint32_t kSeg2 = 0x34c0u;
 
-	void init(uint32_t compSegs, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3) {
+	void init(uint32_t compSegs, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3,
+	          uint32_t activeOtg = 0u) {
 		regs.clear();
 		maxLiveSum = 0u;
 		deniedWrites = 0u;
+		for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) {
+			regs[rdna4det::kSeg2Otg0Control + p * rdna4det::kSeg2OtgStride] =
+				(p == activeOtg) ? rdna4det::kOtgActiveMask : 0u;
+		}
 		regs[rdna4det::kSeg2CompbufCtrl] = 0x00040000u | (compSegs << 8) | compSegs;
 		regs[rdna4det::kSeg2Det0Ctrl + 0u] = (d0 << 8) | d0;
 		regs[rdna4det::kSeg2Det0Ctrl + 1u] = (d1 << 8) | d1;
@@ -503,7 +508,7 @@ void test_dynamic_crb_det_arbitration() {
 		       "dynamic CRB arbitration partitions 21 segments across arbitrary primary=1 + secondary=3");
 
 		MockCrbHw hw;
-		hw.init(1u, 3u, 9u, 3u, 3u);
+		hw.init(1u, 3u, 9u, 3u, 3u, /*activeOtg=*/1u);
 		expect(rdna4det::can_coexist_with_secondary(hw.hw(), 1u, 3u, 3u, 6u),
 		       "dcn41_det_pure::can_coexist_with_secondary validates live non-OTG0 primary");
 		expect(rdna4det::program_multi_pipe_det(hw.hw(), alloc.plan) == rdna4det::kOk &&

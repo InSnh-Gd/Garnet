@@ -104,8 +104,9 @@ uint64_t hw_now_us(void *) {
 }
 
 void hw_delay_us(void *, uint32_t us) {
-    if (us >= 2000u) IOSleep(us / 1000u);
-    else IODelay(us);
+    if (us >= 1000u) IOSleep(us / 1000u);
+    const uint32_t rem = us % 1000u;
+    if (rem > 0u) IODelay(rem);
 }
 
 void hw_sleep_ms(void *, uint32_t ms) {

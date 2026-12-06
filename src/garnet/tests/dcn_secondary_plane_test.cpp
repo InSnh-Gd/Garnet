@@ -54,6 +54,9 @@ struct MockPlaneHw {
 	bool dpgPendingStuck = false;
 	bool drainTimeout = false;
 	bool domainStartsOff = false;
+	uint32_t detLatchDelayUs = 0u;
+	uint32_t detSecSegs = 3u;
+	uint32_t elapsedUs = 0u;
 
 	static uint64_t key(uint32_t seg, uint32_t off) {
 		return (static_cast<uint64_t>(seg) << 32) | off;
@@ -104,7 +107,9 @@ struct MockPlaneHw {
 		regs[key(2u, rdna4det::kSeg2CompbufCtrl)] = compVal;
 		const uint32_t priSegs = detOverflow ? 18u : detPri;
 		regs[key(2u, rdna4det::kSeg2Det0Ctrl + primaryPipe)] = (priSegs << 8) | priSegs;
-		regs[key(2u, rdna4det::kSeg2Det0Ctrl + pipe)] = (detSec << 8) | detSec;
+		detSecSegs = detSec;
+		elapsedUs = 0u;
+		regs[key(2u, rdna4det::kSeg2Det0Ctrl + pipe)] = (detLatchDelayUs > 0u) ? detSec : ((detSec << 8) | detSec);
 
 		regs[key(2u, kSeg2Hubp0Cntl + hb)] = kHubpNoOutstandingReq;
 		regs[key(2u, kSeg2Hubp0ClkCntl + hb)] = 0u;
@@ -122,6 +127,10 @@ struct MockPlaneHw {
 				if (seg == 2u && off == rdna4dcn_hazard::kSeg2OdmMemPwrCtrl2) {
 					++m->hazardTouches;
 					return 0xFFFFFFFFu;
+				}
+				if (seg == 2u && off == rdna4det::kSeg2Det0Ctrl + m->pipe &&
+				    m->detLatchDelayUs > 0u && m->elapsedUs >= m->detLatchDelayUs) {
+					m->regs[key(seg, off)] = (m->detSecSegs << 8) | m->detSecSegs;
 				}
 				auto it = m->regs.find(key(seg, off));
 				return (it != m->regs.end()) ? it->second : 0u;
@@ -212,7 +221,9 @@ struct MockPlaneHw {
 				m->regs[key(seg, off)] = val;
 				return true;
 			},
-			[](void *, uint32_t) {},
+			[](void *c, uint32_t us) {
+				static_cast<MockPlaneHw *>(c)->elapsedUs += us;
+			},
 		};
 	}
 
@@ -441,6 +452,17 @@ void test_flip_and_blank() {
 
 	mock.drainTimeout = true;
 	expect(!set_secondary_plane_blank(mock.hw(), 1u, true), "blank fails closed if NO_OUTSTANDING_REQ times out");
+
+	// Step 6c: secondary DET_SIZE_CURRENT starting at 0 and latching 17 ms later (60 Hz VUPDATE)
+	// must pass via polling rather than failing single-shot DetBudgetMismatch.
+	MockPlaneHw delayed;
+	delayed.detLatchDelayUs = 17000u;
+	delayed.init(1u, 1u, /*primaryPipe=*/0u, /*detPri=*/10u, /*detSec=*/6u);
+	BringupConfig delayedCfg = makeValidConfig(1u, 1u);
+	delayedCfg.plannedDetSegs = 6u;
+	const BringupResult dr = bringup_secondary_plane(delayed.hw(), delayedCfg);
+	expect(dr.status == Status::Ok && dr.observedDetCur == 6u,
+	       "Step 6c polls DET_SIZE_CURRENT across delayed 60 Hz VUPDATE latch");
 }
 
 } // namespace

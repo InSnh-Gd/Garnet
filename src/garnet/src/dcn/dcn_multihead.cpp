@@ -57,7 +57,9 @@ bool mh_wr_seg2(void *cookie, uint32_t seg2Off, uint32_t val) {
 }
 
 void mh_delay_us(void *, uint32_t us) {
-	dcn_udelay(nullptr, us);
+	if (us >= 1000u) IOSleep(us / 1000u);
+	const uint32_t rem = us % 1000u;
+	if (rem > 0u) dcn_udelay(nullptr, rem);
 }
 
 } // namespace
@@ -181,7 +183,15 @@ rdna4det::Status applyMultiHeadCrbPlan(GarnetDriver *owner, const rdna4multi::Mu
 	hw.rdSeg2 = mh_rd_seg2;
 	hw.wrSeg2 = mh_wr_seg2;
 	hw.delayUs = mh_delay_us;
-	return rdna4det::program_multi_pipe_det(hw, plan.crbPlan);
+	rdna4det::DetDiag diag {};
+	const rdna4det::Status st = rdna4det::program_multi_pipe_det(
+		hw, plan.crbPlan, rdna4det::kDetPollBudgetUs, &diag);
+	if (st != rdna4det::kOk) {
+		RDNA4LOG("multihead: CRB/DET failed status=%u block=%u phase=%s target=%u raw=%#x->%#x otg=%#x compbuf=%#x",
+		         static_cast<unsigned>(st), diag.failedBlock, diag.growPhase ? "grow" : "shrink",
+		         diag.targetSegs, diag.rawBefore, diag.rawAfter, diag.otgCtrl, diag.compbufAfter);
+	}
+	return st;
 }
 
 } // namespace rdna4dcn

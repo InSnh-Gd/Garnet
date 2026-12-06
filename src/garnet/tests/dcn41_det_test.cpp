@@ -460,6 +460,161 @@ int main() {
 		       "ODM exit never exceeds 21 CRB segments");
 	}
 
+	// 11. Inactive secondary pipe DET programming (Phase 0 & Phase 1), 2:1 ODM partner pipe
+	//     detection, 60 Hz delayed active shrink (25 ms within 50 ms budget), and DetDiag.
+	{
+		struct DualDisplayMock {
+			std::unordered_map<uint32_t, uint32_t> regs;
+			uint32_t elapsedUs = 0u;
+			uint32_t delayCalls = 0u;
+			uint32_t pendingPipe = UINT32_MAX;
+			uint32_t pendingTarget = 0u;
+			uint32_t latchAtUs = 0u;
+			bool inactiveKeepsZeroCur = true;
+
+			void init() {
+				regs.clear();
+				elapsedUs = 0u;
+				delayCalls = 0u;
+				pendingPipe = UINT32_MAX;
+				pendingTarget = 0u;
+				latchAtUs = 0u;
+				inactiveKeepsZeroCur = true;
+				regs[kSeg2Otg0Control + 0u * kSeg2OtgStride] = kOtgActiveMask;
+				regs[kSeg2Otg0Control + 1u * kSeg2OtgStride] = 0u;
+				regs[kSeg2Otg0Control + 2u * kSeg2OtgStride] = 0u;
+				regs[kSeg2Otg0Control + 3u * kSeg2OtgStride] = 0u;
+				regs[kSeg2Optc0DataSrcSel + 0u * kSeg2OdmStride] = 0u;
+				regs[kSeg2CompbufCtrl] = 0x00040505u;
+				regs[kSeg2Det0Ctrl + 0u] = 0x00001010u; // active primary 16 segs
+				regs[kSeg2Det0Ctrl + 1u] = 0x00000000u; // cold-off secondary
+				regs[kSeg2Det0Ctrl + 2u] = 0x00000000u;
+				regs[kSeg2Det0Ctrl + 3u] = 0x00000000u;
+			}
+
+			uint32_t rd(uint32_t off) {
+				if (pendingPipe < kNumPipes && off == kSeg2Det0Ctrl + pendingPipe &&
+				    elapsedUs >= latchAtUs) {
+					regs[off] = (pendingTarget << kDetCurShift) | pendingTarget;
+					pendingPipe = UINT32_MAX;
+				}
+				auto it = regs.find(off);
+				return (it != regs.end()) ? it->second : 0u;
+			}
+
+			bool wr(uint32_t off, uint32_t val) {
+				if (off == kSeg2CompbufCtrl) {
+					const uint32_t req = val & kDetSizeMask;
+					const uint32_t st = regs[off] & 0x80040000u;
+					regs[off] = st | (val & 0x0001001fu) | (req << kDetCurShift);
+					return true;
+				}
+				if (off >= kSeg2Det0Ctrl && off < kSeg2Det0Ctrl + kNumPipes) {
+					const uint32_t pipe = off - kSeg2Det0Ctrl;
+					const uint32_t req = val & kDetSizeMask;
+					const bool otgOn = (regs[kSeg2Otg0Control + pipe * kSeg2OtgStride] & kOtgActiveMask) != 0u;
+					if (pipe == pendingPipe) {
+						// Active pipe shrink latches only after latchAtUs (simulating 60 Hz VUPDATE).
+						regs[off] = (regs[off] & kDetCurMask) | req;
+						pendingTarget = req;
+						return true;
+					}
+					if (!otgOn && inactiveKeepsZeroCur) {
+						// Real DCN 4.01 silicon: inactive pipe accepts SIZE while SIZE_CURRENT stays 0.
+						regs[off] = req;
+						return true;
+					}
+					regs[off] = (req << kDetCurShift) | req;
+					return true;
+				}
+				regs[off] = val;
+				return true;
+			}
+
+			Hw hw() {
+				return Hw {
+					this,
+					[](void *c, uint32_t off) -> uint32_t { return static_cast<DualDisplayMock *>(c)->rd(off); },
+					[](void *c, uint32_t off, uint32_t val) -> bool { return static_cast<DualDisplayMock *>(c)->wr(off, val); },
+					[](void *c, uint32_t us) {
+						auto *m = static_cast<DualDisplayMock *>(c);
+						m->elapsedUs += us;
+						++m->delayCalls;
+					},
+				};
+			}
+		};
+
+		// (a1) Phase-1 grow on inactive secondary pipe (0 -> 6) with DET1_SIZE_CURRENT staying 0,
+		//      combined with 60 Hz active primary shrink (16 -> 10) latching at 25 ms.
+		{
+			DualDisplayMock dm;
+			dm.init();
+			dm.pendingPipe = 0u;
+			dm.latchAtUs = 25000u; // 25 ms (> old 20 ms limit, within new 50 ms budget)
+			const auto dualPlan = plan_crb_distribution(0x3u, 5u, { 10u, 6u, 0u, 0u });
+			DetDiag diag {};
+			expect(program_multi_pipe_det(dm.hw(), dualPlan, kDetPollBudgetUs, &diag) == kOk,
+			       "60 Hz primary shrink at 25 ms + inactive secondary grow (0->6, cur==0) succeeds");
+			expect(dm.regs[kSeg2Det0Ctrl + 0u] == 0x00000A0Au &&
+			       dm.regs[kSeg2Det0Ctrl + 1u] == 0x00000006u,
+			       "primary DET0 latched 0xA0A and inactive secondary DET1 accepted 0x0006");
+			expect(dm.delayCalls < 200u, "adaptive 10 us -> 1000 us stepping avoids 2500 busy-spin ticks");
+		}
+
+		// (a2) Phase-0 inactive secondary pipe: UEFI 0x0003 -> target=3 and 0x0008 -> target=6.
+		{
+			DualDisplayMock dm;
+			dm.init();
+			dm.regs[kSeg2Det0Ctrl + 0u] = 0x00000909u;
+			dm.regs[kSeg2Det0Ctrl + 1u] = 0x00000003u; // UEFI inactive size=3, cur=0
+			const auto keep3 = plan_crb_distribution(0x3u, 5u, { 13u, 3u, 0u, 0u });
+			expect(program_multi_pipe_det(dm.hw(), keep3) == kOk &&
+			       dm.regs[kSeg2Det0Ctrl + 1u] == 0x00000003u,
+			       "Phase-0 inactive pipe 0x0003 -> target=3 succeeds without timeout");
+
+			dm.init();
+			dm.regs[kSeg2Det0Ctrl + 0u] = 0x00000808u;
+			dm.regs[kSeg2Det0Ctrl + 1u] = 0x00000008u; // inactive size=8, cur=0 -> shrink to 6
+			const auto shrink6 = plan_crb_distribution(0x3u, 5u, { 10u, 6u, 0u, 0u });
+			expect(program_multi_pipe_det(dm.hw(), shrink6) == kOk &&
+			       dm.regs[kSeg2Det0Ctrl + 1u] == 0x00000006u,
+			       "Phase-0 inactive pipe 0x0008 -> target=6 succeeds with cur=0 <= target");
+		}
+
+		// (b) 2:1 ODM partner pipe: OTG1==0, ODM0_OPTC_DATA_SOURCE_SELECT routes pipe 1 ->
+		//     pipe 1 MUST be treated as active and fail closed if DET1_SIZE_CURRENT stalls at 0!
+		{
+			DualDisplayMock dm;
+			dm.init();
+			dm.regs[kSeg2Optc0DataSrcSel + 0u * kSeg2OdmStride] = 1u | (0u << 16u) | (1u << 20u);
+			const auto odmPlan = plan_odm_split_crb(0u, 1u, 5u);
+			DetDiag diag {};
+			expect(program_multi_pipe_det(dm.hw(), odmPlan, kDetPollBudgetUs, &diag) == kPollTimeout,
+			       "2:1 ODM partner pipe (OTG1=0) is treated as active and fails closed when DET1_CUR stalls");
+			expect(diag.failedBlock == 1u && diag.growPhase && diag.targetSegs == 8u &&
+			       diag.rawBefore == 0u && diag.rawAfter == 8u && diag.otgCtrl == 0u &&
+			       diag.compbufAfter == 0x00040505u,
+			       "DetDiag captures exact ODM partner failure block, phase, target, raw regs, and otgCtrl");
+		}
+
+		// (c) Stalled inactive target=0 shrink (cur=3 > target=0) still fails closed before grow
+		//     and populates DetDiag accurately.
+		{
+			MockDet m;
+			m.initLiveRx9060Xt();
+			m.stallDet2 = true;
+			const auto single21 = plan_crb_distribution(0x1u, 5u, { 16u, 0u, 0u, 0u });
+			DetDiag diag {};
+			expect(program_multi_pipe_det(m.makeHw(), single21, kDetPollBudgetUs, &diag) == kPollTimeout,
+			       "stalled inactive DET2 target=0 (cur=3) fails closed with kPollTimeout");
+			expect(diag.failedBlock == 2u && !diag.growPhase && diag.targetSegs == 0u &&
+			       diag.rawBefore == 0x00000003u && diag.rawAfter == 0x00000300u &&
+			       diag.otgCtrl == 0u,
+			       "DetDiag records exact shrink-phase failure metadata on stalled DET2");
+		}
+	}
+
 	std::printf("dcn41_det_test: %d checks, %d failed\n", gChecks, gFail);
 	return gFail ? 1 : 0;
 }

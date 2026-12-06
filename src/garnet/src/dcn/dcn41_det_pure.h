@@ -37,6 +37,7 @@ constexpr uint32_t kSeg2HubpReq0Ttu1     = 0x0624u; // HUBPREQ0_DCN_SURF0_TTU_CN
 constexpr uint32_t kSeg2HubpStride       = 0x00dcu; // HUBPREQ instance stride
 
 constexpr uint32_t kSeg2Optc0Global     = 0x1acau; // ODM0_OPTC_INPUT_GLOBAL_CONTROL (abs 0x4f8a)
+constexpr uint32_t kSeg2Optc0DataSrcSel = 0x1acbu; // ODM0_OPTC_DATA_SOURCE_SELECT (abs 0x4f8b)
 constexpr uint32_t kSeg2OdmStride       = 0x0010u; // ODM/OPTC instance stride
 constexpr uint32_t kSeg2Otg0Control     = 0x1b43u; // OTG0_OTG_CONTROL (abs 0x5003, stride 0x80)
 constexpr uint32_t kSeg2OtgStride       = 0x0080u;
@@ -68,7 +69,8 @@ constexpr uint32_t kHardwareCrbBudgetSegs = 21u;       // DCN4_01_CRB_SIZE_KB (1
 constexpr uint32_t kDisp2DetSegs          = 3u;
 constexpr uint32_t kUefiCrbBudgetSegs     = 13u;
 constexpr uint32_t kTargetDet0Segs        = 9u;
-constexpr uint32_t kDetPollMaxIters       = 2000u;     // 20 ms at 10 us/step
+constexpr uint32_t kDetPollMaxIters       = 2000u;     // legacy 20 ms step count
+constexpr uint32_t kDetPollBudgetUs       = 50000u;    // 50 ms (~3 frames @ 60 Hz)
 
 struct Hw {
 	void *cookie { nullptr };
@@ -97,14 +99,28 @@ struct ExpandResult {
 	uint32_t det0After { 0u };
 };
 
-inline bool wait_crb_current(const Hw &hw, uint32_t reg, uint32_t wantSegs) {
-	for (uint32_t i = 0u; i < kDetPollMaxIters; ++i) {
+struct DetDiag {
+	uint32_t failedBlock  { 0xFFFFFFFFu }; // 0..3 = DET0..3, 4 = COMPBUF
+	bool     growPhase    { false };
+	uint32_t targetSegs   { 0u };
+	uint32_t rawBefore    { 0u };
+	uint32_t rawAfter     { 0u };
+	uint32_t otgCtrl      { 0u };
+	uint32_t compbufAfter { 0u };
+};
+
+inline bool wait_crb_current(const Hw &hw, uint32_t reg, uint32_t wantSegs,
+                             uint32_t pollUs = kDetPollBudgetUs) {
+	uint32_t elapsed = 0u;
+	for (;;) {
 		const uint32_t v = hw.rdSeg2(hw.cookie, reg);
 		if (v == 0xffffffffu) return false;
 		if (((v & kDetCurMask) >> kDetCurShift) == wantSegs) return true;
-		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
+		if (elapsed >= pollUs) return false;
+		const uint32_t step = (elapsed < 1000u) ? 10u : 1000u;
+		if (hw.delayUs) hw.delayUs(hw.cookie, step);
+		elapsed += step;
 	}
-	return false;
 }
 
 inline bool wait_det_current(const Hw &hw, uint32_t pipe, uint32_t wantSegs) {
@@ -306,7 +322,9 @@ inline bool can_coexist_with_secondary(const Hw &hw,
 // Caller owns the pipe state and must validate the target allocation against the mode.
 // COMPBUF_RESERVED_SPACE is set at CRB initialization from the pixel chunk size, not here.
 inline Status program_multi_pipe_det(const Hw &hw, const CrbPlan &plan,
-                                     uint32_t pollUs = kDetPollMaxIters * 10u) {
+                                     uint32_t pollUs = kDetPollBudgetUs,
+                                     DetDiag *diag = nullptr) {
+	if (diag) *diag = DetDiag {};
 	if (!hw.rdSeg2 || !hw.wrSeg2 || plan.status != kOk) return kIoError;
 	if (plan.compbufSegs > kHardwareCrbBudgetSegs) return kSkippedBudget;
 	uint32_t sum = plan.compbufSegs;
@@ -316,6 +334,44 @@ inline Status program_multi_pipe_det(const Hw &hw, const CrbPlan &plan,
 	}
 	if (sum > kHardwareCrbBudgetSegs) return kSkippedBudget;
 
+	// Discover live active pipes, including 2:1 / 4:1 ODM combine partner pipes whose
+	// own OTG is disabled while an active OTG pulls pixel segments from them.
+	uint32_t otgCtrl[kNumPipes] {};
+	bool pipeActive[kNumPipes] {};
+	for (uint32_t p = 0u; p < kNumPipes; ++p) {
+		otgCtrl[p] = hw.rdSeg2(hw.cookie, kSeg2Otg0Control + p * kSeg2OtgStride);
+		if (otgCtrl[p] == 0xffffffffu) {
+			if (diag) {
+				diag->failedBlock = p;
+				diag->otgCtrl = otgCtrl[p];
+			}
+			return kIoError;
+		}
+		if ((otgCtrl[p] & kOtgActiveMask) != 0u) {
+			pipeActive[p] = true;
+		}
+	}
+	for (uint32_t p = 0u; p < kNumPipes; ++p) {
+		if ((otgCtrl[p] & kOtgActiveMask) == 0u) continue;
+		const uint32_t srcSel = hw.rdSeg2(hw.cookie, kSeg2Optc0DataSrcSel + p * kSeg2OdmStride);
+		if (srcSel == 0xffffffffu) {
+			if (diag) {
+				diag->failedBlock = p;
+				diag->otgCtrl = otgCtrl[p];
+			}
+			return kIoError;
+		}
+		const uint32_t segCountMinus1 = srcSel & 3u;
+		if (segCountMinus1 != 0u) {
+			for (uint32_t s = 0u; s <= segCountMinus1; ++s) {
+				const uint32_t segPipe = (srcSel >> (16u + s * 4u)) & 0xFu;
+				if (segPipe < kNumPipes) {
+					pipeActive[segPipe] = true;
+				}
+			}
+		}
+	}
+
 	uint32_t raw[kNumPipes + 1u] {};
 	uint32_t allocated[kNumPipes + 1u] {};
 	uint32_t liveSum = 0u;
@@ -323,7 +379,17 @@ inline Status program_multi_pipe_det(const Hw &hw, const CrbPlan &plan,
 		const bool comp = block == kNumPipes;
 		const uint32_t reg = comp ? kSeg2CompbufCtrl : kSeg2Det0Ctrl + block;
 		raw[block] = hw.rdSeg2(hw.cookie, reg);
-		if (raw[block] == 0xffffffffu || (comp && (raw[block] & kCompbufCfgErrMask) != 0u)) return kIoError;
+		if (raw[block] == 0xffffffffu || (comp && (raw[block] & kCompbufCfgErrMask) != 0u)) {
+			if (diag) {
+				diag->failedBlock = block;
+				diag->targetSegs = comp ? plan.compbufSegs : plan.detSegs[block];
+				diag->rawBefore = raw[block];
+				diag->rawAfter = raw[block];
+				diag->otgCtrl = comp ? 0u : otgCtrl[block];
+				diag->compbufAfter = comp ? raw[block] : 0u;
+			}
+			return kIoError;
+		}
 		const uint32_t request = raw[block] & kDetSizeMask;
 		const uint32_t current = (raw[block] & kDetCurMask) >> kDetCurShift;
 		if (plan.disp2Preserved && block < 3u) {
@@ -335,6 +401,28 @@ inline Status program_multi_pipe_det(const Hw &hw, const CrbPlan &plan,
 	}
 	if (liveSum > kHardwareCrbBudgetSegs) return kSkippedBudget;
 
+	auto det_value_ok = [&](uint32_t block, uint32_t value, uint32_t target) -> bool {
+		const bool comp = (block == kNumPipes);
+		if (comp || pipeActive[block]) {
+			return (value & (kDetSizeMask | kDetCurMask)) == (target | (target << kDetCurShift));
+		}
+		const uint32_t cur = (value & kDetCurMask) >> kDetCurShift;
+		return (value & kDetSizeMask) == target && cur <= target;
+	};
+
+	auto fill_diag = [&](uint32_t block, bool grow, uint32_t target,
+	                     uint32_t afterVal, uint32_t compVal) {
+		if (!diag) return;
+		const bool comp = (block == kNumPipes);
+		diag->failedBlock = block;
+		diag->growPhase = grow;
+		diag->targetSegs = target;
+		diag->rawBefore = raw[block];
+		diag->rawAfter = afterVal;
+		diag->otgCtrl = comp ? 0u : otgCtrl[block];
+		diag->compbufAfter = compVal;
+	};
+
 	// Shrinking must be confirmed before any growth can reuse the released segments.
 	for (uint32_t phase = 0u; phase < 2u; ++phase) {
 		const bool grow = phase == 1u;
@@ -343,30 +431,53 @@ inline Status program_multi_pipe_det(const Hw &hw, const CrbPlan &plan,
 			const bool comp = block == kNumPipes;
 			const uint32_t target = comp ? plan.compbufSegs : plan.detSegs[block];
 			if ((target > allocated[block]) != grow) continue;
-			const uint32_t expected = target | (target << kDetCurShift);
-			if ((raw[block] & (kDetSizeMask | kDetCurMask)) == expected) continue;
+			if (det_value_ok(block, raw[block], target)) continue;
 			const uint32_t reg = comp ? kSeg2CompbufCtrl : kSeg2Det0Ctrl + block;
 			const uint32_t write = (comp ? raw[block] & kCompbufIntEnable : 0u) | target;
-			if (!hw.wrSeg2(hw.cookie, reg, write)) return kIoError;
+			if (!hw.wrSeg2(hw.cookie, reg, write)) {
+				fill_diag(block, grow, target, raw[block], hw.rdSeg2(hw.cookie, kSeg2CompbufCtrl));
+				return kIoError;
+			}
 			bool matched = false;
-			for (uint32_t elapsed = 0u; elapsed < pollUs; elapsed += 10u) {
+			uint32_t lastVal = raw[block];
+			uint32_t elapsed = 0u;
+			for (;;) {
 				const uint32_t value = hw.rdSeg2(hw.cookie, reg);
-				if (value == 0xffffffffu || (comp && (value & kCompbufCfgErrMask) != 0u)) return kIoError;
-				if ((value & (kDetSizeMask | kDetCurMask)) == expected) {
+				lastVal = value;
+				if (value == 0xffffffffu || (comp && (value & kCompbufCfgErrMask) != 0u)) {
+					fill_diag(block, grow, target, value,
+					          comp ? value : hw.rdSeg2(hw.cookie, kSeg2CompbufCtrl));
+					return kIoError;
+				}
+				if (det_value_ok(block, value, target)) {
 					matched = true;
 					break;
 				}
-				if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
+				if (elapsed >= pollUs) break;
+				const uint32_t step = (elapsed < 1000u) ? 10u : 1000u;
+				if (hw.delayUs) hw.delayUs(hw.cookie, step);
+				elapsed += step;
 			}
-			if (!matched) return kPollTimeout;
+			if (!matched) {
+				fill_diag(block, grow, target, lastVal,
+				          comp ? lastVal : hw.rdSeg2(hw.cookie, kSeg2CompbufCtrl));
+				return kPollTimeout;
+			}
 			if (!comp) {
 				const uint32_t compValue = hw.rdSeg2(hw.cookie, kSeg2CompbufCtrl);
-				if (compValue == UINT32_MAX || (compValue & kCompbufCfgErrMask) != 0u) return kIoError;
+				if (compValue == UINT32_MAX || (compValue & kCompbufCfgErrMask) != 0u) {
+					fill_diag(block, grow, target, lastVal, compValue);
+					return kIoError;
+				}
 			}
 		}
 	}
 	const uint32_t compAfter = hw.rdSeg2(hw.cookie, kSeg2CompbufCtrl);
-	return (compAfter != 0xffffffffu && (compAfter & kCompbufCfgErrMask) == 0u) ? kOk : kIoError;
+	if (compAfter == 0xffffffffu || (compAfter & kCompbufCfgErrMask) != 0u) {
+		fill_diag(kNumPipes, true, plan.compbufSegs, compAfter, compAfter);
+		return kIoError;
+	}
+	return kOk;
 }
 
 struct WatermarkSet {

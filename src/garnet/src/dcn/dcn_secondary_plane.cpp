@@ -58,7 +58,9 @@ bool sec_wr_seg(void *, uint32_t segIdx, uint32_t off, uint32_t val) {
 }
 
 void sec_delay_us(void *, uint32_t us) {
-	dcn_udelay(nullptr, us);
+	if (us >= 1000u) IOSleep(us / 1000u);
+	const uint32_t rem = us % 1000u;
+	if (rem > 0u) dcn_udelay(nullptr, rem);
 }
 
 rdna4secplane::PlaneHw make_hw() {

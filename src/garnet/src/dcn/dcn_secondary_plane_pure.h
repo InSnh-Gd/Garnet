@@ -717,8 +717,20 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &hw, const BringupCon
 	}
 	if (!earliestOk) return fail(Status::EarliestMismatch);
 
-	// 6c. Verify DET_CUR within CRB 21-segment budget and >= plannedDetSegs.
-	if (!verify_det_within_budget(hw, cfg.pipe, cfg.plannedDetSegs, &res.observedDetCur)) {
+	// 6c. Poll DET_CUR up to kDetPollBudgetUs (50 ms = ~3 frames @ 60 Hz) so a newly enabled
+	// secondary OTG has time to latch DET_SIZE_CURRENT on VUPDATE with CONFIG_ERROR == 0.
+	bool detOk = false;
+	for (uint32_t elapsed = 0u; ; ) {
+		if (verify_det_within_budget(hw, cfg.pipe, cfg.plannedDetSegs, &res.observedDetCur)) {
+			detOk = true;
+			break;
+		}
+		if (elapsed >= rdna4det::kDetPollBudgetUs) break;
+		const uint32_t step = (elapsed < 1000u) ? 10u : 1000u;
+		if (hw.delayUs) hw.delayUs(hw.cookie, step);
+		elapsed += step;
+	}
+	if (!detOk) {
 		return fail(Status::DetBudgetMismatch);
 	}
 
