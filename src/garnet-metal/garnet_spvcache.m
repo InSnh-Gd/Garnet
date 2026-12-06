@@ -250,7 +250,7 @@ __attribute__((unused)) static void rdna4hs_complete_rebuild(RDNA4HSEntryBox *e,
 GARNET_INTERNAL NSArray<NSString *> *rdna4_spv_dirs(void) {
     NSMutableArray<NSString *> *dirs = [NSMutableArray array];
     NSString *u = rdna4x_v4_user_dir();
-    if (u.length) [dirs addObject:u];
+    if ([u hasPrefix:@"/"]) [dirs addObject:u];
     NSBundle *b = [NSBundle bundleForClass:GarnetDevice.class];
     if (b.resourcePath.length) {
         [dirs addObject:[b.resourcePath stringByAppendingPathComponent:@"spvcache"]];
