@@ -1,6 +1,7 @@
 #ifdef GARNET_METAL_MODULAR_BUILD
 #include "garnet_metal_internal.h"
 #include "garnet_commands_internal.h"
+#include "garnet_resources_internal.h"
 #include "garnet_logstate.h"
 #endif
 
@@ -1161,13 +1162,22 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
                 for (uint32_t r = 0; r < runCount && result == VK_SUCCESS; ++r) {
                     const BOOL isComp = runs[r].family == RDNA4MTL4_FAM_COMPUTE &&
                         RDNA4R.asyncComputeOn && RDNA4R.computeQ != VK_NULL_HANDLE;
+                    VkSemaphore azSem = VK_NULL_HANDLE;
+                    uint64_t azVal = 0ull;
+                    if (isComp) {
+                        BOOL needCpuDrain = NO;
+                        if (!rdna4_mem_zero_get_gpu_wait(&azSem, &azVal, NULL, &needCpuDrain) && needCpuDrain) {
+                            rdna4_mem_zero_drain();
+                        }
+                    }
                     const VkFence runFence = (r + 1u == runCount) ? fence : VK_NULL_HANDLE;
                     VkTimelineSemaphoreSubmitInfo tsi = {
                         .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
                     };
-                    VkPipelineStageFlags waitStage = isComp
-                        ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
-                        : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                    VkSemaphore waitSems[2];
+                    uint64_t waitVals[2];
+                    VkPipelineStageFlags waitStages[2];
+                    uint32_t nw = 0u;
                     VkSubmitInfo si = {
                         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                         .commandBufferCount = runs[r].count,
@@ -1178,16 +1188,34 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
                         ord = garnet_async_qorder_next(&self->_order, isComp ? 1 : 0);
                         tsi.signalSemaphoreValueCount = 1u;
                         tsi.pSignalSemaphoreValues = &ord.signal_value;
-                        si.pNext = &tsi;
                         si.signalSemaphoreCount = 1u;
                         si.pSignalSemaphores = &self->_orderSem;
                         if (ord.wait_value > 0u) {
-                            tsi.waitSemaphoreValueCount = 1u;
-                            tsi.pWaitSemaphoreValues = &ord.wait_value;
-                            si.waitSemaphoreCount = 1u;
-                            si.pWaitSemaphores = &self->_orderSem;
-                            si.pWaitDstStageMask = &waitStage;
+                            waitSems[nw] = self->_orderSem;
+                            waitVals[nw] = ord.wait_value;
+                            waitStages[nw] = isComp
+                                ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
+                                : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                            nw++;
                         }
+                    }
+                    if (isComp && azSem != VK_NULL_HANDLE && azVal != 0ull) {
+                        waitSems[nw] = azSem;
+                        waitVals[nw] = azVal;
+                        waitStages[nw] = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                         VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                         VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+                        nw++;
+                    }
+                    if (nw > 0u) {
+                        tsi.waitSemaphoreValueCount = nw;
+                        tsi.pWaitSemaphoreValues = waitVals;
+                        si.waitSemaphoreCount = nw;
+                        si.pWaitSemaphores = waitSems;
+                        si.pWaitDstStageMask = waitStages;
+                    }
+                    if (nw > 0u || si.signalSemaphoreCount > 0u) {
+                        si.pNext = &tsi;
                     }
                     if (isComp) rdna4_compute_qlock();
                     else rdna4_qlock();

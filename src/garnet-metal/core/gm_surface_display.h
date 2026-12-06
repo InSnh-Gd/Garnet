@@ -174,6 +174,8 @@ typedef struct {
     uint64_t        shadow_fence_value;
     uint32_t        shadow_pitch_bytes;
     bool            shadow_dram_coherent;
+    bool            shadow_retired;
+    bool            shadow_unbind_on_retire;
 } gm_vram_surf_entry_t;
 
 typedef struct {
@@ -226,6 +228,60 @@ bool gm_vs_shadow_consumer_enabled_v2(bool is_ws,
                                       const char *consumer_env,
                                       const char *zero_copy_env,
                                       const char *force_dram_sync_env);
+
+/* Non-WindowServer explicit opt-in shadow consumer gate (honors all opt-out env kill-switches). */
+bool gm_vs_shadow_nonws_consumer_enabled(bool kill_flag,
+                                         bool full_bar,
+                                         bool multi_cons_cap,
+                                         const char *present_mode_env,
+                                         const char *consumer_env,
+                                         const char *zero_copy_env,
+                                         const char *force_dram_sync_env);
+
+/* ---- Refcounted LRU Cache for Imported Producer GPU Timeline Fences ---- */
+#define GM_SHADOW_FENCE_CACHE_CAP 32u
+
+typedef int  (*gm_shadow_fence_import_fn)(void *ctx, uint64_t export_token, VkSemaphore *out_sem);
+typedef void (*gm_shadow_fence_destroy_fn)(void *ctx, VkSemaphore sem);
+
+typedef struct {
+    bool        occupied;
+    uint64_t    export_token;
+    VkSemaphore sem;
+    uint64_t    last_use;
+    uint32_t    refcnt;
+} gm_shadow_fence_slot_t;
+
+typedef struct gm_shadow_fence_cache gm_shadow_fence_cache_t;
+
+typedef struct gm_shadow_fence_reap {
+    uint64_t                     export_token;
+    VkSemaphore                  sem;
+    bool                         canceled;
+    gm_shadow_fence_cache_t     *cache;
+    struct gm_shadow_fence_reap *next;
+} gm_shadow_fence_reap_t;
+
+struct gm_shadow_fence_cache {
+    gm_memory_pool_t          *pool;
+    void                      *cb_ctx;
+    gm_shadow_fence_import_fn  import_fn;
+    gm_shadow_fence_destroy_fn destroy_fn;
+    pthread_mutex_t            import_mu;
+    pthread_mutex_t            cache_mu;
+    gm_shadow_fence_slot_t     slots[GM_SHADOW_FENCE_CACHE_CAP];
+    uint64_t                   clock;
+    gm_shadow_fence_reap_t    *pending_reap;
+};
+
+void        gm_shadow_fence_cache_init(gm_shadow_fence_cache_t *c,
+                                       gm_memory_pool_t *pool,
+                                       void *cb_ctx,
+                                       gm_shadow_fence_import_fn import_fn,
+                                       gm_shadow_fence_destroy_fn destroy_fn);
+void        gm_shadow_fence_cache_destroy(gm_shadow_fence_cache_t *c);
+VkSemaphore gm_shadow_fence_cache_acquire(gm_shadow_fence_cache_t *c, uint64_t export_token);
+void        gm_shadow_fence_cache_release(gm_shadow_fence_cache_t *c, uint64_t export_token);
 
 /* Configure Tier 2 shadow consumer callbacks & opt-in flags (ABI 2.0 multi-consumer aware). */
 void gm_vs_cache_configure_shadow(gm_vram_surf_cache_t *vc,

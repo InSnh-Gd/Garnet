@@ -1222,6 +1222,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     if ([_passAtts containsObject:t] || (root && [_passAtts containsObject:root])) return;
     RDNA4Texture *trk = root ? root : t;
     if (trk->_shadowWaitSem != VK_NULL_HANDLE && trk->_shadowWaitVal != 0ull) {
+        [_cb rdna4Retain:trk];
         [_cb rdna4AddExternalTimelineWait:trk->_shadowWaitSem
                                     value:trk->_shadowWaitVal
                                     stage:VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |

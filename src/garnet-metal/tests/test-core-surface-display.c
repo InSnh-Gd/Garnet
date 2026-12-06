@@ -423,6 +423,8 @@ static void test_ws_shadow_consumer_quiescence_and_capture(void) {
                                        &img, &vs_id, &seed) == VK_SUCCESS);
     assert(img == first_img && seed == 1ull);
     assert(vc.shadow_hits == 1u && sctx.bind_calls == 1u && sctx.import_calls == 1u);
+    gm_vs_cache_put(&vc, vs_id);
+    gm_vs_cache_put(&vc, vs_id);
 
     /* Producer bumps seed (same BO handle) -> rebinds shadow_seed without re-importing VkImage. */
     sctx.seed = 2ull;
@@ -432,8 +434,9 @@ static void test_ws_shadow_consumer_quiescence_and_capture(void) {
                                        &img, &vs_id, &seed) == VK_SUCCESS);
     assert(img == first_img && seed == 2ull);
     assert(sctx.bind_calls == 2u && sctx.import_calls == 1u);
+    gm_vs_cache_put(&vc, vs_id);
 
-    /* Producer resizes (new BO handle) -> re-imports VkImage and releases old image cleanly. */
+    /* Producer resizes (new BO handle) -> re-imports VkImage and releases old unreferenced image cleanly. */
     sctx.seed = 3ull;
     sctx.bo_handle = 0x40000020u;
     sctx.last_submit_ns = 130000000ull;
@@ -442,6 +445,7 @@ static void test_ws_shadow_consumer_quiescence_and_capture(void) {
                                        &img, &vs_id, &seed) == VK_SUCCESS);
     assert(img != VK_NULL_HANDLE && img != first_img && seed == 3ull);
     assert(sctx.import_calls == 2u && sctx.release_calls == 1u);
+    gm_vs_cache_put(&vc, vs_id);
 
     /* Guardrail #4: 50 ms quiescence prevents flush during active WindowServer compositing. */
     gm_vs_cache_note_submit(&vc, 140000000ull);
@@ -472,6 +476,7 @@ static void test_ws_shadow_consumer_quiescence_and_capture(void) {
     assert(gm_vs_cache_try_bind_shadow(&vc, 501u, 1920u, 1080u, 80u,
                                        "WindowServerComposite", 251000000ull,
                                        &img, &vs_id, &seed) == VK_SUCCESS);
+    gm_vs_cache_put(&vc, vs_id);
     gm_vs_cache_note_submit(&vc, 252000000ull);
     assert(gm_vs_cache_flush_shadow_idle(&vc, 253000000ull, true, on_vs_shadow_flush_ok, &fc) == 1u);
     assert(fc.flushed_count == 2u && sctx.dram_sync_calls == 2u);
@@ -630,6 +635,7 @@ static void test_abi20_multi_consumer_shadow_and_pressure(void) {
     assert(img != VK_NULL_HANDLE && seed == 10ull);
     assert(sctx.last_bind_flags == GARNET_SHADOW_F_CONSUMER && sctx.last_bind_host_va == 0x100000ull);
     assert(ftok == UINT64_C(0x1122334455667788) && fval == 99ull);
+    gm_vs_cache_put(&vc, vs_id);
 
     /* Generation change forces fresh import even when bo_handle is reused. */
     sctx.seed = 11ull;
@@ -639,6 +645,7 @@ static void test_abi20_multi_consumer_shadow_and_pressure(void) {
                                           0x100000ull, 4ull << 20, "AppConsumer", 3000ull,
                                           &img2, &vs_id, &seed, &ftok, &fval) == VK_SUCCESS);
     assert(img2 != VK_NULL_HANDLE && img2 != img && sctx.import_calls == 2u && sctx.release_calls == 1u);
+    gm_vs_cache_put(&vc, vs_id);
 
     /* CRITICAL VRAM pressure suppresses shadow bind and evicts active shadow entry. */
     gm_vs_cache_set_vram_pressure(&vc, 2u);
@@ -838,6 +845,170 @@ static void test_fullbar_default_on_atomic_bind_pitch_and_concurrent_miss(void) 
     mock_vk_destroy(&mock);
 }
 
+typedef struct {
+    uint32_t    import_calls;
+    uint32_t    destroy_calls;
+    VkSemaphore last_destroyed;
+    uintptr_t   next_sem;
+} mock_fence_cache_ctx_t;
+
+static int mock_fence_import_cb(void *ctx, uint64_t token, VkSemaphore *out_sem) {
+    mock_fence_cache_ctx_t *m = (mock_fence_cache_ctx_t *)ctx;
+    (void)token;
+    m->import_calls++;
+    m->next_sem += 0x10u;
+    *out_sem = (VkSemaphore)(uintptr_t)m->next_sem;
+    return 0;
+}
+
+static void mock_fence_destroy_cb(void *ctx, VkSemaphore sem) {
+    mock_fence_cache_ctx_t *m = (mock_fence_cache_ctx_t *)ctx;
+    m->destroy_calls++;
+    m->last_destroyed = sem;
+}
+
+static void test_shadow_refcnt_deferred_retire_fence_lru_and_nonws_gates(void) {
+    /* 1. Non-WS explicit opt-in must honor all kill-switches (iosurface/metal/zero_copy=0/force_dram=1). */
+    assert(!gm_vs_shadow_nonws_consumer_enabled(false, true, true, NULL, NULL, NULL, NULL));
+    assert(gm_vs_shadow_nonws_consumer_enabled(false, true, true, "vram-shadow", NULL, NULL, NULL));
+    assert(gm_vs_shadow_nonws_consumer_enabled(false, true, true, NULL, "1", NULL, NULL));
+    assert(!gm_vs_shadow_nonws_consumer_enabled(false, true, true, "iosurface", "1", NULL, NULL));
+    assert(!gm_vs_shadow_nonws_consumer_enabled(false, true, true, "metal", "1", NULL, NULL));
+    assert(!gm_vs_shadow_nonws_consumer_enabled(false, true, true, "vram-shadow", "1", "0", NULL));
+    assert(!gm_vs_shadow_nonws_consumer_enabled(false, true, true, "vram-shadow", "0", NULL, NULL));
+    assert(!gm_vs_shadow_nonws_consumer_enabled(false, true, true, "vram-shadow", "1", NULL, "1"));
+    assert(!gm_vs_shadow_nonws_consumer_enabled(false, false, true, "vram-shadow", "1", NULL, NULL));
+
+    mock_vk_state_t mock;
+    mock_vk_init(&mock);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mock, &plat);
+
+    gm_vk_device_t vkd;
+    assert(gm_vk_device_open(&vkd, &vk, &plat, true) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &vkd, 64ull << 20);
+
+    /* 2. Shadow QUERY miss & capture eviction while refcnt > 0 never synchronously destroy VkImage. */
+    gm_vram_surf_cache_t vc;
+    gm_vs_cache_init(&vc, &vkd, &pool, true, false);
+    mock_shadow_ctx_t sctx = {
+        .vkd = &vkd,
+        .active = true,
+        .sid = 901u,
+        .bo_handle = 0x60000001u,
+        .bo_size = 4096ull * 64ull,
+        .seed = 1ull,
+        .generation = 1ull,
+        .pitch_bytes = 4096u,
+        .last_submit_ns = 1000000ull,
+    };
+    gm_vs_shadow_ops_t sops = {
+        .ctx = &sctx,
+        .shadow_seed = mock_shadow_seed_cb,
+        .shadow_bind = mock_shadow_bind_cb,
+        .import_shadow_bo = mock_shadow_import_cb,
+        .release_shadow_img = mock_shadow_release_cb,
+    };
+    gm_vs_cache_configure_shadow_v2(&vc, true, false, false, &sops);
+
+    VkImage img1 = VK_NULL_HANDLE;
+    uint64_t vs1 = 0ull, seed1 = 0ull;
+    assert(gm_vs_cache_try_bind_shadow(&vc, 901u, 64u, 64u, 80u, "WindowServer",
+                                       2000000ull, &img1, &vs1, &seed1) == VK_SUCCESS);
+    assert(img1 != VK_NULL_HANDLE && vs1 != 0ull && sctx.release_calls == 0u);
+
+    /* Producer disappears (QUERY miss) while texture still holds refcnt == 1 -> tombstoned, 0 destroys. */
+    sctx.active = false;
+    VkImage img_miss = VK_NULL_HANDLE;
+    uint64_t vs_miss = 0ull, seed_miss = 0ull;
+    assert(gm_vs_cache_try_bind_shadow(&vc, 901u, 64u, 64u, 80u, "WindowServer",
+                                       3000000ull, &img_miss, &vs_miss, &seed_miss) ==
+           VK_ERROR_FEATURE_NOT_PRESENT);
+    assert(sctx.release_calls == 0u);
+
+    /* Advance submitted_serial to simulate in-flight GPU work; dropping refcnt to 0 still defers release! */
+    uint64_t ser1 = gm_memory_pool_next_serial(&pool);
+    gm_vs_cache_put(&vc, vs1);
+    assert(sctx.release_calls == 0u);
+
+    /* Completing + reaping ser1 executes the deferred shadow image destroy cleanly. */
+    gm_memory_pool_complete_serial(&pool, ser1);
+    gm_memory_pool_reap(&pool, ser1, 4000000ull);
+    assert(sctx.release_calls == 1u && sctx.unbind_calls == 0u);
+
+    /* Capture eviction while refcnt > 0 also tombstones and defers UNBIND + image destroy. */
+    sctx.active = true;
+    sctx.seed = 2ull;
+    VkImage img2 = VK_NULL_HANDLE;
+    uint64_t vs2 = 0ull, seed2 = 0ull;
+    assert(gm_vs_cache_try_bind_shadow(&vc, 901u, 64u, 64u, 80u, "WindowServer",
+                                       5000000ull, &img2, &vs2, &seed2) == VK_SUCCESS);
+    assert(gm_vs_cache_try_bind_shadow(&vc, 901u, 64u, 64u, 80u, "SCStreamCapture",
+                                       6000000ull, &img_miss, &vs_miss, &seed_miss) ==
+           VK_ERROR_NOT_PERMITTED_KHR);
+    assert(sctx.release_calls == 1u && sctx.unbind_calls == 0u);
+    uint64_t ser2 = gm_memory_pool_next_serial(&pool);
+    gm_vs_cache_put(&vc, vs2);
+    assert(sctx.release_calls == 1u && sctx.unbind_calls == 0u);
+    gm_memory_pool_complete_serial(&pool, ser2);
+    gm_memory_pool_reap(&pool, ser2, 7000000ull);
+    assert(sctx.release_calls == 2u && sctx.unbind_calls == 1u);
+
+    gm_vs_cache_destroy(&vc);
+
+    /* 3. Refcounted shadow fence cache: never evicts pinned (refcnt > 0) semaphores; revives pending-reap. */
+    mock_fence_cache_ctx_t fctx;
+    memset(&fctx, 0, sizeof(fctx));
+    gm_shadow_fence_cache_t fc;
+    gm_shadow_fence_cache_init(&fc, &pool, &fctx, mock_fence_import_cb, mock_fence_destroy_cb);
+
+    VkSemaphore sems[GM_SHADOW_FENCE_CACHE_CAP];
+    for (uint32_t i = 0u; i < GM_SHADOW_FENCE_CACHE_CAP; ++i) {
+        sems[i] = gm_shadow_fence_cache_acquire(&fc, (uint64_t)(i + 1u));
+        assert(sems[i] != VK_NULL_HANDLE);
+    }
+    assert(fctx.import_calls == GM_SHADOW_FENCE_CACHE_CAP && fctx.destroy_calls == 0u);
+
+    /* All 32 slots pinned (refcnt == 1) -> token 33 fails closed with 0 imports and 0 evictions. */
+    assert(gm_shadow_fence_cache_acquire(&fc, 33ull) == VK_NULL_HANDLE);
+    assert(fctx.import_calls == GM_SHADOW_FENCE_CACHE_CAP && fctx.destroy_calls == 0u);
+
+    /* Releasing token 1 allows token 33 to evict ONLY token 1 (deferred to submitted_serial + 1). */
+    gm_shadow_fence_cache_release(&fc, 1ull);
+    VkSemaphore sem33 = gm_shadow_fence_cache_acquire(&fc, 33ull);
+    assert(sem33 != VK_NULL_HANDLE);
+    assert(fctx.import_calls == GM_SHADOW_FENCE_CACHE_CAP + 1u && fctx.destroy_calls == 0u);
+
+    /* Release token 2 and revive token 1 before its deferred reap runs -> 0 new import, cancels destroy! */
+    gm_shadow_fence_cache_release(&fc, 2ull);
+    VkSemaphore rev1 = gm_shadow_fence_cache_acquire(&fc, 1ull);
+    assert(rev1 == sems[0]);
+    assert(fctx.import_calls == GM_SHADOW_FENCE_CACHE_CAP + 1u && fctx.destroy_calls == 0u);
+
+    /* Advance & complete serial past submitted_serial + 1 -> ONLY token 2's semaphore is destroyed! */
+    uint64_t fser = gm_memory_pool_next_serial(&pool);
+    gm_memory_pool_complete_serial(&pool, fser);
+    gm_memory_pool_reap(&pool, fser, 9000000ull);
+    assert(fctx.destroy_calls == 1u && fctx.last_destroyed == sems[1]);
+
+    /* Release remaining held tokens and tear down cleanly (0 leaks). */
+    gm_shadow_fence_cache_release(&fc, 1ull);
+    gm_shadow_fence_cache_release(&fc, 33ull);
+    for (uint32_t i = 2u; i < GM_SHADOW_FENCE_CACHE_CAP; ++i) {
+        gm_shadow_fence_cache_release(&fc, (uint64_t)(i + 1u));
+    }
+    gm_shadow_fence_cache_destroy(&fc);
+    assert(fctx.destroy_calls == GM_SHADOW_FENCE_CACHE_CAP + 1u);
+
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&vkd);
+    assert(mock_vk_assert_no_leaks(&mock));
+    mock_vk_destroy(&mock);
+}
+
 int main(void) {
     test_ws_vram_surface_cache_and_dcc();
     test_present_hold_condvar_wakeups();
@@ -847,6 +1018,7 @@ int main(void) {
     test_abi20_multi_consumer_shadow_and_pressure();
     test_class1_display_vram_bind_and_layout();
     test_fullbar_default_on_atomic_bind_pitch_and_concurrent_miss();
+    test_shadow_refcnt_deferred_retire_fence_lru_and_nonws_gates();
     printf("PASS test-core-surface-display\n");
     return 0;
 }

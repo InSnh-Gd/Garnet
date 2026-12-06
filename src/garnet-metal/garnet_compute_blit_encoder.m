@@ -51,6 +51,7 @@ static inline void gm_cb_attach_shadow_tex_wait(RDNA4CommandBuffer *cb, RDNA4Tex
     RDNA4Texture *root = t;
     while (root && root->_parentTex) root = root->_parentTex;
     if (root && root->_shadowWaitSem != VK_NULL_HANDLE && root->_shadowWaitVal != 0ull) {
+        [cb rdna4Retain:root];
         [cb rdna4AddExternalTimelineWait:root->_shadowWaitSem
                                    value:root->_shadowWaitVal
                                    stage:stage];

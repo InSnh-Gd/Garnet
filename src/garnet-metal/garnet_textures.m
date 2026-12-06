@@ -2638,6 +2638,10 @@ static void gm_linimg_retire_cb(void *arg) {
 - (void)dealloc {
     rdna4_v4_texture_release(self);
     if (_vsId) rdna4_vs_put(_vsId);
+    if (_shadowFenceHeld && _shadowFenceToken) {
+        rdna4_shadow_fence_release(_shadowFenceToken);
+        _shadowFenceHeld = NO;
+    }
     uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
     if (_texelView != VK_NULL_HANDLE && RDNA4R.ok && g_vkDestroyBufferView) {
         gm_memory_pool_defer_callback(&RDNA4P.core, gm_texel_view_retire_cb,

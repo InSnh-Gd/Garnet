@@ -78,6 +78,7 @@ GARNET_INTERNAL_EXTERN void rdna4_linimg_flush(void);
 GARNET_INTERNAL_EXTERN void rdna4_baseless_note(RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN void rdna4_vs_wait_flush_done(uint64_t vsId);
 GARNET_INTERNAL_EXTERN void rdna4_vs_put(uint64_t vsId);
+GARNET_INTERNAL_EXTERN void rdna4_shadow_fence_release(uint64_t exportToken);
 GARNET_INTERNAL_EXTERN BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym);
 
 #endif /* GARNET_RESOURCES_INTERNAL_H */

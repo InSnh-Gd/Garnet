@@ -35,28 +35,12 @@ typedef VkResult (*gm_radv_import_shadow_bo_fn)(VkDevice device,
                                                 uint64_t bo_size,
                                                 VkDeviceMemory *out_mem);
 
-#define GM_SHADOW_FENCE_CACHE_CAP 32u
-
 typedef struct {
     bool           occupied;
     uint32_t       bo_handle;
     VkImage        img;
     VkDeviceMemory mem;
 } gm_shadow_import_slot_t;
-
-typedef struct {
-    bool        occupied;
-    uint64_t    export_token;
-    VkSemaphore sem;
-    uint64_t    last_use;
-} gm_shadow_fence_slot_t;
-
-typedef struct gm_shadow_fence_reap {
-    uint64_t                     export_token;
-    VkSemaphore                  sem;
-    bool                         canceled;
-    struct gm_shadow_fence_reap *next;
-} gm_shadow_fence_reap_t;
 
 static gm_vram_surf_cache_t       g_vsCache;
 static gm_impcache_t              g_impCache;
@@ -67,161 +51,35 @@ static pthread_once_t             g_surfOnce = PTHREAD_ONCE_INIT;
 static gm_radv_rdna4n_call_fn     g_radvRdna4nCall = NULL;
 static gm_radv_import_shadow_bo_fn g_radvImportShadowBo = NULL;
 static gm_shadow_import_slot_t    g_shadowImports[GM_VS_CACHE_CAP];
-
-static pthread_mutex_t            g_shadowFenceImportMu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t            g_shadowFenceMu = PTHREAD_MUTEX_INITIALIZER;
-static gm_shadow_fence_slot_t     g_shadowFenceCache[GM_SHADOW_FENCE_CACHE_CAP];
-static uint64_t                   g_shadowFenceClock = 0ull;
-static gm_shadow_fence_reap_t    *g_shadowFencePendingReap = NULL;
+static gm_shadow_fence_cache_t    g_shadowFences;
 
 static void *gm_scanout_radv_dlhandle(void);
+static void  gm_surface_init_once(void);
 
-static void gm_shadow_fence_reap_cb(void *arg) {
-    gm_shadow_fence_reap_t *node = (gm_shadow_fence_reap_t *)arg;
-    if (!node) return;
-    VkSemaphore toDestroy = VK_NULL_HANDLE;
-    pthread_mutex_lock(&g_shadowFenceMu);
-    if (!node->canceled) {
-        gm_shadow_fence_reap_t **pp = &g_shadowFencePendingReap;
-        while (*pp) {
-            if (*pp == node) {
-                *pp = node->next;
-                break;
-            }
-            pp = &(*pp)->next;
-        }
-        toDestroy = node->sem;
-    }
-    pthread_mutex_unlock(&g_shadowFenceMu);
-    if (toDestroy != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.destroy_semaphore) {
-        RDNA4R.coreDev.vk.destroy_semaphore(RDNA4R.dev, toDestroy, NULL);
-    }
-    free(node);
+static int gm_shadow_fence_import_cb(void *ctx, uint64_t token, VkSemaphore *outSem) {
+    (void)ctx;
+    if (!RDNA4R.ok || !RDNA4R.coreDev.vk.radv_import_timeline_syncobj_v1 || !outSem)
+        return -ENOSYS;
+    return RDNA4R.coreDev.vk.radv_import_timeline_syncobj_v1(RDNA4R.dev, token, outSem);
 }
 
-static bool gm_shadow_fence_insert_locked(uint64_t token,
-                                          VkSemaphore sem,
-                                          gm_shadow_fence_reap_t **evictOut) {
-    if (evictOut) *evictOut = NULL;
-    int freeIdx = -1;
-    int lruIdx = 0;
-    uint64_t oldest = UINT64_MAX;
-    for (uint32_t i = 0u; i < GM_SHADOW_FENCE_CACHE_CAP; ++i) {
-        if (!g_shadowFenceCache[i].occupied) {
-            if (freeIdx < 0) freeIdx = (int)i;
-            continue;
-        }
-        if (g_shadowFenceCache[i].last_use < oldest) {
-            oldest = g_shadowFenceCache[i].last_use;
-            lruIdx = (int)i;
-        }
+static void gm_shadow_fence_destroy_cb(void *ctx, VkSemaphore sem) {
+    (void)ctx;
+    if (sem != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.destroy_semaphore) {
+        RDNA4R.coreDev.vk.destroy_semaphore(RDNA4R.dev, sem, NULL);
     }
-    int slot = freeIdx;
-    if (slot < 0) {
-        gm_shadow_fence_reap_t *node = (gm_shadow_fence_reap_t *)malloc(sizeof(*node));
-        if (!node) return false;
-        node->export_token = g_shadowFenceCache[lruIdx].export_token;
-        node->sem = g_shadowFenceCache[lruIdx].sem;
-        node->canceled = false;
-        node->next = g_shadowFencePendingReap;
-        g_shadowFencePendingReap = node;
-        if (evictOut) *evictOut = node;
-        slot = lruIdx;
-    }
-    g_shadowFenceCache[slot] = (gm_shadow_fence_slot_t){
-        .occupied = true,
-        .export_token = token,
-        .sem = sem,
-        .last_use = ++g_shadowFenceClock,
-    };
-    return true;
 }
 
-static void gm_shadow_fence_defer_reap(gm_shadow_fence_reap_t *evictNode) {
-    if (!evictNode) return;
-    /* Retire after submitted_serial + 1 so any currently encoding CB holding sem finishes first. */
-    uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire) + 1ull;
-    gm_memory_pool_defer_callback(&RDNA4P.core, gm_shadow_fence_reap_cb, evictNode, ser);
-}
-
-static VkSemaphore gm_shadow_fence_lookup_or_import(uint64_t token) {
+static VkSemaphore gm_shadow_fence_acquire(uint64_t token) {
     if (token == 0ull || !RDNA4R.ok) return VK_NULL_HANDLE;
+    pthread_once(&g_surfOnce, gm_surface_init_once);
+    return gm_shadow_fence_cache_acquire(&g_shadowFences, token);
+}
 
-    /* Fast path: O(1) active cache hit (steady state is 1 persistent timeline per swapchain). */
-    pthread_mutex_lock(&g_shadowFenceMu);
-    for (uint32_t i = 0u; i < GM_SHADOW_FENCE_CACHE_CAP; ++i) {
-        if (g_shadowFenceCache[i].occupied && g_shadowFenceCache[i].export_token == token) {
-            g_shadowFenceCache[i].last_use = ++g_shadowFenceClock;
-            VkSemaphore hit = g_shadowFenceCache[i].sem;
-            pthread_mutex_unlock(&g_shadowFenceMu);
-            return hit;
-        }
-    }
-    pthread_mutex_unlock(&g_shadowFenceMu);
-
-    /* Slow path: serialize miss/revival/import so two threads never race with -EEXIST. */
-    gm_shadow_fence_reap_t *evictNode = NULL;
-    pthread_mutex_lock(&g_shadowFenceImportMu);
-    pthread_mutex_lock(&g_shadowFenceMu);
-    for (uint32_t i = 0u; i < GM_SHADOW_FENCE_CACHE_CAP; ++i) {
-        if (g_shadowFenceCache[i].occupied && g_shadowFenceCache[i].export_token == token) {
-            g_shadowFenceCache[i].last_use = ++g_shadowFenceClock;
-            VkSemaphore hit = g_shadowFenceCache[i].sem;
-            pthread_mutex_unlock(&g_shadowFenceMu);
-            pthread_mutex_unlock(&g_shadowFenceImportMu);
-            return hit;
-        }
-    }
-    /* Check pending-reap list before calling TIMELINE_IMPORT: revive existing VkSemaphore to
-     * avoid -EEXIST against a still-registered deduplicated kernel timeline handle. */
-    for (gm_shadow_fence_reap_t **pp = &g_shadowFencePendingReap; *pp; pp = &(*pp)->next) {
-        gm_shadow_fence_reap_t *node = *pp;
-        if (!node->canceled && node->export_token == token && node->sem != VK_NULL_HANDLE) {
-            VkSemaphore revived = node->sem;
-            /* Unlink node BEFORE insert_locked, which may prepend an eviction node to head. */
-            *pp = node->next;
-            node->next = NULL;
-            if (!gm_shadow_fence_insert_locked(token, revived, &evictNode)) {
-                node->next = g_shadowFencePendingReap;
-                g_shadowFencePendingReap = node;
-                pthread_mutex_unlock(&g_shadowFenceMu);
-                pthread_mutex_unlock(&g_shadowFenceImportMu);
-                return VK_NULL_HANDLE;
-            }
-            node->canceled = true;
-            pthread_mutex_unlock(&g_shadowFenceMu);
-            pthread_mutex_unlock(&g_shadowFenceImportMu);
-            gm_shadow_fence_defer_reap(evictNode);
-            return revived;
-        }
-    }
-    pthread_mutex_unlock(&g_shadowFenceMu);
-
-    if (!RDNA4R.coreDev.vk.radv_import_timeline_syncobj_v1) {
-        pthread_mutex_unlock(&g_shadowFenceImportMu);
-        return VK_NULL_HANDLE;
-    }
-
-    VkSemaphore imported = VK_NULL_HANDLE;
-    int rc = RDNA4R.coreDev.vk.radv_import_timeline_syncobj_v1(RDNA4R.dev, token, &imported);
-    if (rc != 0 || imported == VK_NULL_HANDLE) {
-        pthread_mutex_unlock(&g_shadowFenceImportMu);
-        return VK_NULL_HANDLE;
-    }
-
-    pthread_mutex_lock(&g_shadowFenceMu);
-    bool stored = gm_shadow_fence_insert_locked(token, imported, &evictNode);
-    pthread_mutex_unlock(&g_shadowFenceMu);
-    pthread_mutex_unlock(&g_shadowFenceImportMu);
-
-    if (!stored) {
-        if (RDNA4R.coreDev.vk.destroy_semaphore) {
-            RDNA4R.coreDev.vk.destroy_semaphore(RDNA4R.dev, imported, NULL);
-        }
-        return VK_NULL_HANDLE;
-    }
-    gm_shadow_fence_defer_reap(evictNode);
-    return imported;
+GARNET_INTERNAL void rdna4_shadow_fence_release(uint64_t exportToken) {
+    if (exportToken == 0ull) return;
+    pthread_once(&g_surfOnce, gm_surface_init_once);
+    gm_shadow_fence_cache_release(&g_shadowFences, exportToken);
 }
 
 static int gm_shadow_io_seed(void *ctx,
@@ -430,6 +288,8 @@ static void gm_surface_init_once(void) {
     bool isWs = rdna4_is_ws() ? true : false;
     bool vsKill = (access("/private/tmp/garnet-no-vram-surf", F_OK) == 0);
     gm_vs_cache_init(&g_vsCache, &RDNA4R.coreDev, &RDNA4P.core, isWs, vsKill);
+    gm_shadow_fence_cache_init(&g_shadowFences, &RDNA4P.core, NULL,
+                               gm_shadow_fence_import_cb, gm_shadow_fence_destroy_cb);
 
     /* Resolve RADV same-session shadow symbols once from RADV's RTLD_LOCAL library handle. */
     void *radvLib = gm_scanout_radv_dlhandle();
@@ -452,13 +312,13 @@ static void gm_surface_init_once(void) {
                                    RDNA4R.coreDev.vk.radv_import_timeline_syncobj_v1 != NULL;
     const bool multiConsCap = RDNA4R.grntProbe.has_iosurf_multi_cons &&
                               hasShadowCap && hasTimelineBridge;
-    const bool explicitOptIn = (presentModeEnv && strcmp(presentModeEnv, "vram-shadow") == 0) ||
-                               (consumerEnv && strcmp(consumerEnv, "1") == 0);
     const bool shadowOn = gm_vs_shadow_consumer_enabled_v2(isWs, vsKill, fullBar,
                                                            hasShadowCap, hasTimelineBridge,
                                                            presentModeEnv, consumerEnv,
                                                            zeroCopyEnv, forceDramEnv) ||
-                          (!isWs && !vsKill && fullBar && multiConsCap && !forceDram && explicitOptIn);
+                          (!isWs && gm_vs_shadow_nonws_consumer_enabled(vsKill, fullBar, multiConsCap,
+                                                                        presentModeEnv, consumerEnv,
+                                                                        zeroCopyEnv, forceDramEnv));
     gm_vs_shadow_ops_t shadowOps = {
         .ctx = NULL,
         .shadow_seed = gm_shadow_io_seed,
@@ -481,8 +341,9 @@ static bool gm_surface_readback_opt_to_ios(const gm_vram_surf_entry_t *e) {
     if (!e || !e->iosurface_id || e->opt_img == VK_NULL_HANDLE || !RDNA4R.ok) return false;
     /* Ensure producer GPU copy into VRAM shadow has completed before reading back to host DRAM. */
     if (e->is_shadow_ro && e->shadow_fence_token != 0ull && e->shadow_fence_value != 0ull) {
-        VkSemaphore wsem = gm_shadow_fence_lookup_or_import(e->shadow_fence_token);
+        VkSemaphore wsem = gm_shadow_fence_acquire(e->shadow_fence_token);
         if (wsem == VK_NULL_HANDLE || !RDNA4R.coreDev.vk.wait_semaphores) {
+            if (wsem != VK_NULL_HANDLE) rdna4_shadow_fence_release(e->shadow_fence_token);
             return false;
         }
         uint64_t waitVal = e->shadow_fence_value;
@@ -494,6 +355,7 @@ static bool gm_surface_readback_opt_to_ios(const gm_vram_surf_entry_t *e) {
         };
         const uint64_t waitNs = rdna4_is_ws() ? UINT64_C(2000000000) : UINT64_C(5000000000);
         VkResult wr = RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &wi, waitNs);
+        rdna4_shadow_fence_release(e->shadow_fence_token);
         if (wr != VK_SUCCESS) {
             if (wr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(nil, wr);
             return false;
@@ -774,7 +636,7 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
         if (sr == VK_SUCCESS && vsId != 0ull && optImg != VK_NULL_HANDLE) {
             VkSemaphore wsem = VK_NULL_HANDLE;
             if (fenceToken != 0ull && fenceValue != 0ull) {
-                wsem = gm_shadow_fence_lookup_or_import(fenceToken);
+                wsem = gm_shadow_fence_acquire(fenceToken);
                 if (wsem == VK_NULL_HANDLE) {
                     /* Fail closed to Tier 1 DRAM: never sample unsynchronized VRAM. */
                     gm_vs_cache_put(&g_vsCache, vsId);
@@ -786,6 +648,7 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
             tex->_shadowWaitSem = wsem;
             tex->_shadowWaitVal = (wsem != VK_NULL_HANDLE) ? fenceValue : 0ull;
             tex->_isShadowRo = YES;
+            tex->_shadowFenceHeld = (wsem != VK_NULL_HANDLE) ? YES : NO;
             gm_surface_attach_opt_img(tex, optImg, vsId,
                                       RDNA4R.unifiedLayouts ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             return YES;
