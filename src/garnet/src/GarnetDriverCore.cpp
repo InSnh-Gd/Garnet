@@ -725,6 +725,7 @@ IOService *GarnetDriver::probe(IOService *provider, SInt32 *score) {
     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci) return nullptr;
     if (!garnet_probe_admit_pci(pci, "GarnetDriver::probe", &asicInfo, &pciDeviceId, &pciRevId)) {
+        garnet_latebind::release_boot_fb_hold_for_pci(pci, /*triggerRematch=*/true);
         return nullptr;
     }
     pciVendor = 0x1002u;
@@ -734,17 +735,28 @@ IOService *GarnetDriver::probe(IOService *provider, SInt32 *score) {
 
 bool GarnetDriver::start(IOService *provider) {
     if (!super::start(provider)) return false;
+    IOPCIDevice *provPci = OSDynamicCast(IOPCIDevice, provider);
+    auto releaseBootHoldOnFail = [&]() {
+        if (provPci) {
+            garnet_latebind::release_boot_fb_hold_for_pci(provPci, /*triggerRematch=*/true);
+        }
+    };
     if (provider && provider->getProperty("Garnet,TeardownQuarantined")) {
         RDNA4LOG("start: refusing quarantined PCI provider — cold reset required");
+        releaseBootHoldOnFail();
         return false;
     }
     ensure_driver_locks();
     if (!gInstanceRegistryLock || !gWatchdogLock || !gBootDeadlineLock ||
-        !gVramMmLock || !gMmIndexWindowLock) return false;
+        !gVramMmLock || !gMmIndexWindowLock) {
+        releaseBootHoldOnFail();
+        return false;
+    }
 
-    pciDevice = OSDynamicCast(IOPCIDevice, provider);
+    pciDevice = provPci;
     if (!pciDevice) return false;
     if (!garnet_probe_admit_pci(pciDevice, "GarnetDriver::start", &asicInfo, &pciDeviceId, &pciRevId)) {
+        releaseBootHoldOnFail();
         return false;
     }
     pciVendor = 0x1002u;
@@ -767,6 +779,7 @@ bool GarnetDriver::start(IOService *provider) {
         if (!claimed) {
             RDNA4LOG("start: declining secondary RDNA4 GPU 1002:%04x rev 0x%02x (active GPU gate / duplicate regId=%#llx)",
                      pciDeviceId, pciRevId, static_cast<unsigned long long>(regId));
+            releaseBootHoldOnFail();
             return false;
         }
         gpuIndex = claimedIdx;
@@ -783,6 +796,7 @@ bool GarnetDriver::start(IOService *provider) {
         RDNA4LOG("start: parked by boot watchdog before hardware bring-up");
         release_driver_slot(this);
         gpuIndex = garnet_inst::kInvalidGpuIndex;
+        releaseBootHoldOnFail();
         return false;
     }
     garnet_boot_deadline_arm(kBootPhaseDriverStart);
@@ -793,6 +807,7 @@ bool GarnetDriver::start(IOService *provider) {
         garnet_boot_deadline_disarm();
         release_driver_slot(this);
         gpuIndex = garnet_inst::kInvalidGpuIndex;
+        releaseBootHoldOnFail();
         return false;
     }
 
@@ -842,6 +857,7 @@ bool GarnetDriver::start(IOService *provider) {
         release_driver_slot(this);
         gpuIndex = garnet_inst::kInvalidGpuIndex;
         garnet_boot_cancel(this);
+        releaseBootHoldOnFail();
         return false;
     }
 
@@ -859,6 +875,7 @@ bool GarnetDriver::start(IOService *provider) {
         release_driver_slot(this);
         gpuIndex = garnet_inst::kInvalidGpuIndex;
         garnet_boot_cancel(this);
+        releaseBootHoldOnFail();
         return false;
     }
     const uint64_t tAfterDisc = core_now_ns();
@@ -878,6 +895,7 @@ bool GarnetDriver::start(IOService *provider) {
         release_driver_slot(this);
         gpuIndex = garnet_inst::kInvalidGpuIndex;
         garnet_boot_cancel(this);
+        releaseBootHoldOnFail();
         return false;
     }
     const uint64_t tAfterBar0 = core_now_ns();
@@ -899,6 +917,7 @@ bool GarnetDriver::start(IOService *provider) {
         release_driver_slot(this);
         gpuIndex = garnet_inst::kInvalidGpuIndex;
         garnet_boot_cancel(this);
+        releaseBootHoldOnFail();
         return false;
     }
 

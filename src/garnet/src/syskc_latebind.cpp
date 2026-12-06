@@ -132,6 +132,7 @@ struct LateBindState {
     bool               compiledLateBind     { false };
     uint32_t           personalityPublished { 0u };
     uint32_t           holdReleased         { 0u };
+    BootFbHoldTracker  holdTracker          {};
     uint32_t           workerRunning        { 0u };
     uint32_t           stopping             { 0u };
     int                wakeEvent            { 0 };
@@ -966,19 +967,23 @@ bool set_dict_str(OSDictionary *dict, const char *key, const char *val) {
     return ok;
 }
 
-// Terminate only our own pure-IOService GarnetBootFramebufferHold placeholder;
-// never call terminate() on Apple's IONDRVFramebuffer (IOFramebuffer::stop traps on early boot).
-void release_boot_fb_hold(GarnetDriver *driver, bool triggerRematch) {
-    __atomic_store_n(&gState.holdReleased, 1u, __ATOMIC_RELEASE);
-    if (!driver) return;
-    IOPCIDevice *pci = driver->pci();
+uint64_t pci_hold_key(IOPCIDevice *pci) {
+    if (!pci) return 0u;
+    const uint64_t regId = pci->getRegistryEntryID();
+    return regId ? regId : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pci));
+}
+
+// Terminate only our own pure-IOService GarnetBootFramebufferHold placeholder on
+// the specific PCI provider; never call terminate() on Apple's IONDRVFramebuffer
+// (IOFramebuffer::stop traps on early boot).
+void terminate_boot_fb_hold_on_pci(IOPCIDevice *pci, bool triggerRematch) {
     if (!pci) return;
     OSIterator *it = pci->getChildIterator(gIOServicePlane);
     if (!it) return;
     IOService *hold = nullptr;
     while (OSObject *obj = it->getNextObject()) {
         IOService *svc = OSDynamicCast(IOService, obj);
-        if (!svc || svc == driver) continue;
+        if (!svc) continue;
         if (svc->metaCast("GarnetBootFramebufferHold") != nullptr) {
             svc->retain();
             hold = svc;
@@ -994,6 +999,21 @@ void release_boot_fb_hold(GarnetDriver *driver, bool triggerRematch) {
             pci->registerService();
         }
     }
+}
+
+void release_boot_fb_hold(GarnetDriver *driver, bool triggerRematch) {
+    ensure_lb_lock();
+    if (gState.lock) {
+        IOLockLock(gState.lock);
+        gState.holdTracker.release_global();
+        if (driver && driver->pci()) {
+            (void)gState.holdTracker.release_pci(pci_hold_key(driver->pci()));
+        }
+        IOLockUnlock(gState.lock);
+    }
+    __atomic_store_n(&gState.holdReleased, 1u, __ATOMIC_RELEASE);
+    if (!driver) return;
+    terminate_boot_fb_hold_on_pci(driver->pci(), triggerRematch);
 }
 
 void publish_primary_fb_personality(GarnetDriver *driver) {
@@ -1153,6 +1173,9 @@ bool on_driver_ready(GarnetDriver *driver) {
     if (!bootkc_latebind_active(compiledLateBind, argPresent, bootArgVal)) {
         gState.status = LateBindStatus::kDisabled;
         if (driver) driver->setProperty("Garnet,BootKCLateBind", "disabled");
+        if (compiledLateBind) {
+            release_boot_fb_hold(driver, /*triggerRematch=*/true);
+        }
         return true;
     }
 
@@ -1160,6 +1183,9 @@ bool on_driver_ready(GarnetDriver *driver) {
     if (!gState.lock) {
         gState.status = LateBindStatus::kReadFailed;
         if (driver) driver->setProperty("Garnet,BootKCLateBind", status_name(gState.status));
+        if (compiledLateBind) {
+            release_boot_fb_hold(driver, /*triggerRematch=*/true);
+        }
         return !compiledLateBind;
     }
 
@@ -1194,6 +1220,9 @@ bool on_driver_ready(GarnetDriver *driver) {
             gState.workerRunning = 0u;
             IOLockWakeup(gState.lock, &gState.doneEvent, false);
             IOLockUnlock(gState.lock);
+            if (compiledLateBind) {
+                release_boot_fb_hold(driver, /*triggerRematch=*/true);
+            }
             if (driver) driver->release();
             publish_latebind_outcome(driver, LateBindStatus::kMissingSymbol, compiledLateBind, 0u);
             return !compiledLateBind;
@@ -1427,9 +1456,38 @@ const OSMetaClass *primary_fb_metaclass() {
     return gState.fbLeafMeta;
 }
 
-bool is_boot_fb_hold_released() {
-    return __atomic_load_n(&gState.holdReleased, __ATOMIC_ACQUIRE) != 0u ||
-           __atomic_load_n(&gState.armed, __ATOMIC_ACQUIRE);
+void release_boot_fb_hold_for_pci(IOPCIDevice *pci, bool triggerRematch) {
+#if GARNET_BOOTKC_LATEBIND
+    if (!pci) return;
+    ensure_lb_lock();
+    const uint64_t key = pci_hold_key(pci);
+    if (gState.lock) {
+        IOLockLock(gState.lock);
+        (void)gState.holdTracker.release_pci(key);
+        IOLockUnlock(gState.lock);
+    } else {
+        __atomic_store_n(&gState.holdReleased, 1u, __ATOMIC_RELEASE);
+    }
+    terminate_boot_fb_hold_on_pci(pci, triggerRematch);
+#else
+    (void)pci;
+    (void)triggerRematch;
+#endif
+}
+
+bool is_boot_fb_hold_released_for_pci(IOPCIDevice *pci) {
+    if (__atomic_load_n(&gState.holdReleased, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&gState.armed, __ATOMIC_ACQUIRE)) {
+        return true;
+    }
+    const uint64_t key = pci_hold_key(pci);
+    ensure_lb_lock();
+    if (!gState.lock) return false;
+    IOLockLock(gState.lock);
+    const bool released = gState.holdTracker.is_released(
+        key, __atomic_load_n(&gState.armed, __ATOMIC_ACQUIRE));
+    IOLockUnlock(gState.lock);
+    return released;
 }
 
 } // namespace garnet_latebind
@@ -1452,11 +1510,17 @@ IOService *GarnetBootFramebufferHold::probe(IOService *provider, SInt32 *score) 
     if (PE_parse_boot_argn("garnet-disp", &v, sizeof(v)) && v == 0u) return nullptr;
     v = 1u;
     if (PE_parse_boot_argn("garnet-bootkc", &v, sizeof(v)) && v == 0u) return nullptr;
-    if (garnet_latebind::is_boot_fb_hold_released()) return nullptr;
+    IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+    if (!pci) return nullptr;
+    if (pci->getProperty("Garnet,TeardownQuarantined")) return nullptr;
+    if (!garnet_probe_admit_pci(pci, "GarnetBootFramebufferHold::probe")) return nullptr;
+    if (garnet_latebind::is_boot_fb_hold_released_for_pci(pci)) return nullptr;
     return IOService::probe(provider, score);
 }
 
 bool GarnetBootFramebufferHold::start(IOService *provider) {
+    IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+    if (!pci || garnet_latebind::is_boot_fb_hold_released_for_pci(pci)) return false;
     if (!IOService::start(provider)) return false;
     setProperty("Garnet,BootFbHold", true);
     RDNA4LOG("bootkc-latebind: GarnetBootFramebufferHold guarding IOFramebuffer slot on PCI provider");

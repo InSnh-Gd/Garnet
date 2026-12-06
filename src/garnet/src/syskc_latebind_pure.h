@@ -1299,4 +1299,49 @@ inline LateBindStatus resolve_iodisplay_param_handler_layout(const uintptr_t *li
     return LateBindStatus::kOk;
 }
 
+// Per-PCI-device BootKC framebuffer hold tracker.
+// Allows early decline/failure on one GPU (e.g. secondary RDNA4 GPU, watchdog park,
+// kicker silicon, or BAR failure) to yield cleanly to VESA fallback without disrupting
+// another admitted GPU's hold.
+constexpr uint32_t kMaxBootFbHoldSlots = 16u;
+
+struct BootFbHoldTracker {
+    bool     globalReleased { false };
+    uint32_t releasedCount  { 0u };
+    uint64_t releasedKeys[kMaxBootFbHoldSlots] {};
+
+    void reset() {
+        globalReleased = false;
+        releasedCount = 0u;
+        for (uint32_t i = 0u; i < kMaxBootFbHoldSlots; ++i) releasedKeys[i] = 0u;
+    }
+
+    void release_global() {
+        globalReleased = true;
+    }
+
+    bool release_pci(uint64_t pciKey) {
+        if (pciKey == 0u) return false;
+        for (uint32_t i = 0u; i < releasedCount; ++i) {
+            if (releasedKeys[i] == pciKey) return true;
+        }
+        if (releasedCount < kMaxBootFbHoldSlots) {
+            releasedKeys[releasedCount++] = pciKey;
+            return true;
+        }
+        // Fail open to VESA recovery rather than leaving an unreleasable hold.
+        globalReleased = true;
+        return true;
+    }
+
+    bool is_released(uint64_t pciKey, bool armed) const {
+        if (globalReleased || armed) return true;
+        if (pciKey == 0u) return false;
+        for (uint32_t i = 0u; i < releasedCount; ++i) {
+            if (releasedKeys[i] == pciKey) return true;
+        }
+        return false;
+    }
+};
+
 } // namespace garnet_latebind

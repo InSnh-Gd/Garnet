@@ -793,6 +793,36 @@ int main() {
                                           zbSlide) == LateBindStatus::kOk
               && zbSlide == kZeroBaseSlide
               && !is_valid_syskc_disk_addr(0ULL));
+
+        // 11. Per-PCI BootFbHoldTracker: multi-GPU isolation, armed override, overflow fail-open
+        {
+            BootFbHoldTracker tr {};
+            constexpr uint64_t kGpu0 = 0x100000100ULL;
+            constexpr uint64_t kGpu1 = 0x100000200ULL;
+            check("BootFbHoldTracker starts unreleased for both GPUs",
+                  !tr.is_released(kGpu0, false) && !tr.is_released(kGpu1, false));
+            check("releasing secondary GPU1 leaves primary GPU0 hold active",
+                  tr.release_pci(kGpu1)
+                  && tr.is_released(kGpu1, false)
+                  && !tr.is_released(kGpu0, false));
+            check("duplicate GPU1 release is idempotent",
+                  tr.release_pci(kGpu1) && tr.releasedCount == 1u);
+            check("armed=true releases all GPUs regardless of per-PCI table",
+                  tr.is_released(kGpu0, true) && !tr.is_released(kGpu0, false));
+            tr.release_global();
+            check("global release yields hold for all PCI devices",
+                  tr.is_released(kGpu0, false) && tr.is_released(0x999ULL, false));
+
+            tr.reset();
+            for (uint32_t i = 0u; i < kMaxBootFbHoldSlots; ++i) {
+                (void)tr.release_pci(0x2000ULL + i);
+            }
+            check("table at exact capacity still keeps untracked GPU held",
+                  !tr.globalReleased && !tr.is_released(0x9999ULL, false));
+            (void)tr.release_pci(0x3000ULL);
+            check("overflow fails open to VESA recovery",
+                  tr.globalReleased && tr.is_released(0x9999ULL, false));
+        }
     }
 
     printf("syskc_latebind_test: %d passed, %d failed\n", gPass, gFail);

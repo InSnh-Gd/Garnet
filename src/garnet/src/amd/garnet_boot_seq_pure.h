@@ -100,15 +100,20 @@ constexpr Reason precheck(const Pre &p) {
     return Reason::None;
 }
 
-constexpr uint32_t kHoldCapMs       = 15000u;
-constexpr uint32_t kBootKcHoldCapMs = 50000u;
-constexpr uint32_t kFbWaitMs        = 5000u;
-constexpr uint32_t kWranglerWaitMs  = 3000u;
-constexpr uint32_t kAccelWaitMs     = 2000u;
-constexpr uint32_t kAccelLoadWaitMs = 3000u;
+constexpr uint32_t kHoldCapMs             = 15000u;
+constexpr uint32_t kBootKcHoldCapMs       = 50000u;
+constexpr uint32_t kFbWaitMs              = 5000u;
+constexpr uint32_t kWranglerWaitMs        = 3000u;
+constexpr uint32_t kAccelWaitMs           = 2000u;
+constexpr uint32_t kAccelLoadWaitMs       = 3000u;
+constexpr uint32_t kBootKcAccelLoadWaitMs = 45000u;
 
 constexpr uint32_t hold_cap_ms(bool bootKcLateBind) {
     return bootKcLateBind ? kBootKcHoldCapMs : kHoldCapMs;
+}
+
+constexpr uint32_t accel_load_wait_ms(bool bootKcLateBind) {
+    return bootKcLateBind ? kBootKcAccelLoadWaitMs : kAccelLoadWaitMs;
 }
 
 constexpr bool link_admits(State s, bool holdHeld) {

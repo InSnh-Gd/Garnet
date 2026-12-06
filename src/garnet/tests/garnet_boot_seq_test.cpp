@@ -116,8 +116,13 @@ static void test_precheck() {
 static void test_step_fits_and_link_admits() {
 	using namespace garnetboot;
 	expect(kHoldCapMs == 15000u && kFbWaitMs == 5000u && kWranglerWaitMs == 3000u &&
-	       kAccelWaitMs == 2000u && kAccelLoadWaitMs == 3000u,
+	       kAccelWaitMs == 2000u && kAccelLoadWaitMs == 3000u &&
+	       kBootKcHoldCapMs == 50000u && kBootKcAccelLoadWaitMs == 45000u,
 	       "budget constants match hold cap");
+	expect(accel_load_wait_ms(false) == kAccelLoadWaitMs &&
+	       accel_load_wait_ms(true) == kBootKcAccelLoadWaitMs &&
+	       kBootKcAccelLoadWaitMs <= kBootKcHoldCapMs,
+	       "BootKC accel load wait accommodates 45s latebind worker within BootKC hold cap");
 	expect(kFbWaitMs + kWranglerWaitMs + kAccelWaitMs + kAccelLoadWaitMs < kHoldCapMs,
 	       "sum of step budgets fits strictly inside hold cap");
 

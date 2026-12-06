@@ -18,6 +18,7 @@
 #include "syskc_latebind_pure.h"
 
 class GarnetDriver;
+class IOPCIDevice;
 class IOService;
 class OSArray;
 class OSDictionary;
@@ -42,6 +43,8 @@ bool on_driver_ready(GarnetDriver *driver);
 bool wait_until_settled(uint32_t maxWaitMs, LateBindStatus *outStatus = nullptr);
 void on_driver_stop();
 const char *runtime_status_string();
+void release_boot_fb_hold_for_pci(IOPCIDevice *pci, bool triggerRematch = true);
+bool is_boot_fb_hold_released_for_pci(IOPCIDevice *pci);
 
 // Runtime parent dispatch helpers used by AMDGarnetPrimaryFramebuffer & GarnetDisplayDdc
 // when compiled with GARNET_BOOTKC_LATEBIND=1 (zero static SysKC symbol imports).

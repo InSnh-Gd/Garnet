@@ -425,10 +425,12 @@ void boot_thread_main(void *arg, wait_result_t) {
         const uint32_t w1 = bounded_wait_ms(garnetboot::kAccelWaitMs);
         bool done = w1 > 0u && wait_accel_done(w1, &accelOk);
         if (!done && !stopped_or_capped()) {
-            const uint32_t w2 = bounded_wait_ms(garnetboot::kAccelLoadWaitMs);
+            const uint32_t w2 = bounded_wait_ms(
+                garnetboot::accel_load_wait_ms(GARNET_BOOTKC_LATEBIND != 0));
             if (w2 > 0u) {
                 const OSReturn lrc = OSKextLoadKextWithIdentifier(kAccelBundleId);
-                BTLOG("KPI kext load fallback for %s -> %#x", kAccelBundleId, (unsigned)lrc);
+                BTLOG("KPI kext load fallback for %s -> %#x (wait=%u ms)",
+                      kAccelBundleId, (unsigned)lrc, (unsigned)w2);
                 garnet_accel_link::rematch(d);
                 done = wait_accel_done(w2, &accelOk);
             }

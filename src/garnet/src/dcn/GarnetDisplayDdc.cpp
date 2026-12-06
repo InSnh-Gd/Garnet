@@ -1178,12 +1178,16 @@ void garnet_ddc_detach_display(uint32_t headIndex) {
         (void)thread_call_free(call);
     }
     if (handler) {
-        if (fb) handler->detach(fb);
+        (void)handler->terminate(kIOServiceRequired | kIOServiceSynchronous);
+        if (fb && handler->getProvider() == fb) handler->detach(fb);
         handler->release();
     }
     if (i2c) {
         if (fb) {
             fb->removeProperty(kIOFBI2CInterfaceIDsKey);
+        }
+        (void)i2c->terminate(kIOServiceRequired | kIOServiceSynchronous);
+        if (fb && i2c->getProvider() == fb) {
             i2c->detach(fb);
         }
         i2c->release();

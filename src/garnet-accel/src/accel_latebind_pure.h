@@ -20,6 +20,11 @@ constexpr uint32_t kMaxClassSlots          = 512u;
 constexpr uint32_t kMinClassSlots          = 32u;
 constexpr uint32_t kMinParentClassSize     = 0x40u;
 constexpr uint32_t kMaxParentClassSize     = 16384u;
+// Verified IOGraphicsAccelerator2 instance size and embedded IOAccelConfig offset/size
+// (late_accel_probe writes IOAccelConfig directly at +0xc88; fail closed on size drift).
+constexpr uint32_t kIOGraphicsAccel2VerifiedParentSize = 0x0dd8u;
+constexpr uint32_t kIOAccelConfigOffset                = 0x0c88u;
+constexpr uint32_t kIOAccelConfigSize                  = 0x0090u;
 constexpr uint64_t kKernelCanonicalMin     = 0xFFFFFF7F00000000ULL;
 constexpr uint64_t kPageMask               = 0xFFFULL;
 constexpr uint64_t kMaxSysKCFileBytes      = 512ULL * 1024ULL * 1024ULL;
@@ -593,6 +598,30 @@ inline bool resolve_vtable_slot_by_symbol(const uint8_t *nlistBuf, uint32_t nsym
     return matches == 1u;
 }
 
+// Resolve a vtable slot by LC_SYMTAB symbol. Under dynamic KC discovery (unrecognized
+// macOS build), fail closed whenever symbol resolution misses instead of falling back
+// to verified-table slot indices or delta arithmetic.
+inline bool resolve_vtable_slot_checked(const uint8_t *nlistBuf, uint32_t nsyms,
+                                        const uint8_t *strBuf, uint32_t strsize,
+                                        uint64_t slide,
+                                        const uintptr_t *liveVtWithHdr, uint32_t nslots,
+                                        const char *symName,
+                                        bool fromDynamicDiscovery,
+                                        int32_t verifiedFallbackSlot,
+                                        uint16_t &outSlot) {
+    outSlot = 0u;
+    if (nlistBuf && strBuf && resolve_vtable_slot_by_symbol(
+            nlistBuf, nsyms, strBuf, strsize, slide, liveVtWithHdr, nslots, symName, outSlot)) {
+        return true;
+    }
+    if (fromDynamicDiscovery) return false;
+    if (verifiedFallbackSlot < 0 || static_cast<uint32_t>(verifiedFallbackSlot) >= nslots) {
+        return false;
+    }
+    outSlot = static_cast<uint16_t>(verifiedFallbackSlot);
+    return true;
+}
+
 inline bool find_unique_pure_virtual_addr(const uintptr_t *liveVtWithHdr, uint32_t nslots,
                                           uint64_t ownerTextLo, uint64_t ownerTextHi,
                                           uint32_t expectedPureCount, uintptr_t &outPureAddr) {
@@ -744,8 +773,13 @@ inline AccelLateBindVerdict resolve_15_class_layout(const ObservedClassBinding b
     }
 
     // 2. Dynamic KC layout discovery path for arbitrary macOS 26.x builds.
+    // Fail closed if IOGraphicsAccelerator2 (class 0) size drifted, because
+    // late_accel_probe populates IOAccelConfig at fixed offset +0xc88.
     if (!allowDynamicDiscovery) {
         return AccelLateBindVerdict::kLayoutUnverified;
+    }
+    if (bindings[0].liveClassSize != kIOGraphicsAccel2VerifiedParentSize) {
+        return AccelLateBindVerdict::kClassSizeMismatch;
     }
     out.valid = true;
     out.fromDynamicDiscovery = true;

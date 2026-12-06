@@ -307,7 +307,9 @@ int main() {
                 ovrF[c][0] = Fixture14::kOwnLo + 0x100u + c * 0x40u;
                 ovrF[c][1] = Fixture14::kOwnLo + 0x110u + c * 0x40u;
                 ovrF[c][2] = Fixture14::kOwnLo + 0x120u + c * 0x40u;
-                bDyn[c].liveClassSize = kAccel15ClassSpecs[c].expectedParentSize + 8u;
+                bDyn[c].liveClassSize = (c == 0u)
+                    ? kIOGraphicsAccel2VerifiedParentSize
+                    : (kAccel15ClassSpecs[c].expectedParentSize + 8u);
                 bDyn[c].liveVtWithHdr = famDyn[c].data();
                 bDyn[c].c2Addr = tLo + 0x2000ULL + c * 0x40ULL;
                 memcpy(bDyn[c].c2Prologue, goodPrologue, 4u);
@@ -385,6 +387,35 @@ int main() {
                                                  kSlide, famDyn[11].data(),
                                                  dynRes.classes[11].nSlots,
                                                  "__ZN18IOAccelDisplayPipe7missingEv", foundSlot));
+
+            // Dynamic discovery MUST fail closed on missing symbol (never fall back to verified slot).
+            uint16_t checkedSlot = 0xFFFFu;
+            check("resolve_vtable_slot_checked fails closed on missing symbol under dynamic discovery",
+                  !resolve_vtable_slot_checked(nlist.data(), 1u, strtab.data(),
+                                               static_cast<uint32_t>(strtab.size()),
+                                               kSlide, famDyn[11].data(),
+                                               dynRes.classes[11].nSlots,
+                                               "__ZN18IOAccelDisplayPipe7missingEv",
+                                               /*fromDynamicDiscovery=*/true,
+                                               /*verifiedFallbackSlot=*/277, checkedSlot));
+            check("resolve_vtable_slot_checked permits verified fallback only on verified builds",
+                  resolve_vtable_slot_checked(nlist.data(), 1u, strtab.data(),
+                                              static_cast<uint32_t>(strtab.size()),
+                                              kSlide, famDyn[11].data(),
+                                              dynRes.classes[11].nSlots,
+                                              "__ZN18IOAccelDisplayPipe7missingEv",
+                                              /*fromDynamicDiscovery=*/false,
+                                              /*verifiedFallbackSlot=*/277, checkedSlot)
+                  && checkedSlot == 277u);
+
+            // Dynamic discovery MUST fail closed when IOGraphicsAccelerator2 (+0xc88) class size drifts.
+            bDyn[0].liveClassSize = kIOGraphicsAccel2VerifiedParentSize + 8u;
+            AccelResolvedLayout driftRes {};
+            check("planted negative: dynamic discovery rejects IOGraphicsAccelerator2 size drift",
+                  resolve_15_class_layout(bDyn, /*allowDynamic=*/true, driftRes) ==
+                      AccelLateBindVerdict::kClassSizeMismatch
+                  && !driftRes.valid);
+            bDyn[0].liveClassSize = kIOGraphicsAccel2VerifiedParentSize;
         }
     }
 

@@ -436,7 +436,8 @@ bool late_accel_configure(void *self, void *pci) {
 IOService *late_accel_probe(void *self, IOService *provider, SInt32 *score) {
     if (late_aux_killed() || !__atomic_load_n(&gLate.armed, __ATOMIC_ACQUIRE)) return nullptr;
     if (!provider || !provider->metaCast("IOPCIDevice")) return nullptr;
-    if (gLate.classes[kClsAccelerator].parentSize < 0xc88u + 0x90u || !gLate.initConfigFn) {
+    if (gLate.classes[kClsAccelerator].parentSize != kIOGraphicsAccel2VerifiedParentSize ||
+        !gLate.initConfigFn) {
         return nullptr;
     }
 
@@ -457,7 +458,8 @@ IOService *late_accel_probe(void *self, IOService *provider, SInt32 *score) {
     }
 
     gLate.initConfigFn(self);
-    if (ops->populate_config(static_cast<uint8_t *>(self) + 0xc88u, 0x90u) != 0) {
+    if (ops->populate_config(static_cast<uint8_t *>(self) + kIOAccelConfigOffset,
+                             kIOAccelConfigSize) != 0) {
         drv->release();
         return nullptr;
     }

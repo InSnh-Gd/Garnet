@@ -326,24 +326,18 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
         const uint8_t *st = isAcc ? accStr : gfxStr;
         const uint32_t ss = isAcc ? accStrSize : gfxStrSize;
         const uint32_t nslots = resolvedLayout.classes[clsIdx].nSlots;
-        uint16_t found = 0u;
-        if (nl && st && resolve_vtable_slot_by_symbol(
-                nl, ns, st, ss, slide, bindings[clsIdx].liveVtWithHdr, nslots, sym, found)) {
-            dst = found;
-            return true;
-        }
-        if (fallback < 0 || static_cast<uint32_t>(fallback) >= nslots) return false;
-        dst = static_cast<uint16_t>(fallback);
-        return true;
+        return resolve_vtable_slot_checked(
+            nl, ns, st, ss, slide, bindings[clsIdx].liveVtWithHdr, nslots,
+            sym, resolvedLayout.fromDynamicDiscovery, fallback, dst);
     };
 
     const int32_t accDelta  = static_cast<int32_t>(resolvedLayout.classes[kClsAccelerator].nSlots) - 350;
-    const int32_t shucDelta = static_cast<int32_t>(resolvedLayout.classes[kClsSharedUC].nSlots) - 308;
     const int32_t cmdqDelta = static_cast<int32_t>(resolvedLayout.classes[kClsCommandQueue].nSlots) - 337;
     const int32_t pipeDelta = static_cast<int32_t>(resolvedLayout.classes[kClsDisplayPipe].nSlots) - 306;
 
     if (!resolveSym(kClsAccelerator, "__ZN22IOGraphicsAccelerator24freeEv", 18, outSlots.accelFree) ||
         !resolveSym(kClsAccelerator, "__ZN22IOGraphicsAccelerator25startEP9IOService", 184, outSlots.accelStart) ||
+        !resolveSym(kClsAccelerator, "__ZN22IOGraphicsAccelerator24stopEP9IOService", 185, outSlots.accelStop) ||
         !resolveSym(kClsAccelerator, "__ZN22IOGraphicsAccelerator213newUserClientEP4taskPvjPP12IOUserClient", 239, outSlots.accelNewUC4) ||
         !resolveSym(kClsAccelerator, "__ZN22IOGraphicsAccelerator219newSharedUserClientEv", 322 + accDelta, outSlots.accelNewSharedUC) ||
         !resolveSym(kClsAccelerator, "__ZN22IOGraphicsAccelerator214newDisplayPipeEv", 329 + accDelta, outSlots.accelNewDisplayPipe) ||
@@ -352,11 +346,11 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
         return false;
     }
     if (outSlots.accelStart == 0u || outSlots.accelNewUC4 == 0u ||
-        static_cast<uint32_t>(outSlots.accelStart + 1u) >= resolvedLayout.classes[kClsAccelerator].nSlots) {
+        outSlots.accelStop != static_cast<uint16_t>(outSlots.accelStart + 1u) ||
+        static_cast<uint32_t>(outSlots.accelStop) >= resolvedLayout.classes[kClsAccelerator].nSlots) {
         return false;
     }
     outSlots.accelProbe  = static_cast<uint16_t>(outSlots.accelStart - 1u);
-    outSlots.accelStop   = static_cast<uint16_t>(outSlots.accelStart + 1u);
     outSlots.accelNewUC5 = static_cast<uint16_t>(outSlots.accelNewUC4 - 1u);
 
     if (!resolveSym(kClsEventMachine, "__ZN24IOAccelEventMachineFast24initEP22IOGraphicsAccelerator2ji", 35, outSlots.emInit) ||
@@ -367,8 +361,21 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
         return false;
     }
 
+    // externalMethod / clientClose / clientMemoryForType live in IOUserClient's base
+    // slot range (never shifted by leaf tail deltas). Resolve each by symbol across
+    // IOUserClient subclasses and fail closed on mismatch under dynamic discovery.
+    uint16_t shucCloseSlot = 0u;
+    uint16_t cmdqCloseSlot = 0u;
+    uint16_t ctxMemSlot = 0u;
     if (!resolveSym(kClsSharedUC, "__ZN24IOAccelSharedUserClient214externalMethodEjP25IOExternalMethodArgumentsP24IOExternalMethodDispatchP8OSObjectPv",
-                    266 + shucDelta, outSlots.sharedUcExtMethod)) {
+                    266, outSlots.sharedUcExtMethod) ||
+        !resolveSym(kClsSharedUC, "__ZN24IOAccelSharedUserClient211clientCloseEv",
+                    286, shucCloseSlot) ||
+        !resolveSym(kClsCommandQueue, "__ZN19IOAccelCommandQueue11clientCloseEv",
+                    286, cmdqCloseSlot) ||
+        !resolveSym(kCls2DContext, "__ZN15IOAccelContext219clientMemoryForTypeEjPjPP18IOMemoryDescriptor",
+                    292, ctxMemSlot) ||
+        shucCloseSlot != cmdqCloseSlot) {
         return false;
     }
 
@@ -383,11 +390,13 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
         !resolveSym(kClsCommandQueue, "__ZN19IOAccelCommandQueue27processSegmentKernelCommandEP26IOAccelSegmentResourceListPK20IOAccelKernelCommandS4_",
                     321 + cmdqDelta, outSlots.cmdqProcSegCmd) ||
         !resolveSym(kClsCommandQueue, "__ZN19IOAccelCommandQueue16parseSegmentListEP14IOAccelShared2PK32IOAccelSegmentResourceListHeaderP18IOAccelDeviceShmem",
-                    326 + cmdqDelta, outSlots.cmdqParseSegList)) {
+                    326 + cmdqDelta, outSlots.cmdqParseSegList) ||
+        !resolveSym(kClsCommandQueue, "__ZN19IOAccelCommandQueue22canSubmitCommandBufferEv",
+                    335 + cmdqDelta, outSlots.cmdqCanSubmit) ||
+        !resolveSym(kClsCommandQueue, "__ZN19IOAccelCommandQueue24pauseSubmitCommandBufferEv",
+                    336 + cmdqDelta, outSlots.cmdqPauseSubmit)) {
         return false;
     }
-    outSlots.cmdqCanSubmit   = static_cast<uint16_t>(cmdqNSlots - 2u);
-    outSlots.cmdqPauseSubmit = static_cast<uint16_t>(cmdqNSlots - 1u);
 
     if (!resolveSym(kClsDisplayPipe, "__ZN18IOAccelDisplayPipe23initFramebufferResourceEjP16IOAccelResource2", 267 + pipeDelta, outSlots.pipeInitFbRes) ||
         !resolveSym(kClsDisplayPipe, "__ZN18IOAccelDisplayPipe18performTransactionEP30IOAccelDisplayPipeTransaction2", 277 + pipeDelta, outSlots.pipePerformTxn) ||
@@ -405,17 +414,25 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
         !resolveSym(kClsSubmitter, "__ZN17IOAccelSubmitter24stopEP9IOService", 185, outSlots.subStop)) {
         return false;
     }
+    const uint32_t subNSlots = resolvedLayout.classes[kClsSubmitter].nSlots;
     const int32_t subSerCand = static_cast<int32_t>(outSlots.subStart) - 89;
-    const int32_t subCloseCand = static_cast<int32_t>(outSlots.sharedUcExtMethod) + 20;
-    const int32_t subMemCand = static_cast<int32_t>(outSlots.sharedUcExtMethod) + 26;
-    if (subSerCand < 0 || subMemCand < 0 ||
-        static_cast<uint32_t>(subMemCand) >= resolvedLayout.classes[kClsSubmitter].nSlots) {
+    if (outSlots.subStart != outSlots.accelStart || outSlots.subStop != outSlots.accelStop ||
+        subSerCand < 0 ||
+        static_cast<uint32_t>(outSlots.accelProbe) >= subNSlots ||
+        static_cast<uint32_t>(subSerCand) >= subNSlots ||
+        static_cast<uint32_t>(outSlots.sharedUcExtMethod) >= subNSlots ||
+        static_cast<uint32_t>(shucCloseSlot) >= subNSlots ||
+        static_cast<uint32_t>(ctxMemSlot) >= subNSlots ||
+        bindings[kClsAccelerator].liveVtWithHdr[kVtableHeaderPtrs + outSlots.accelProbe] !=
+            bindings[kClsSubmitter].liveVtWithHdr[kVtableHeaderPtrs + outSlots.accelProbe] ||
+        bindings[kClsAccelerator].liveVtWithHdr[kVtableHeaderPtrs + static_cast<uint32_t>(subSerCand)] !=
+            bindings[kClsSubmitter].liveVtWithHdr[kVtableHeaderPtrs + static_cast<uint32_t>(subSerCand)]) {
         return false;
     }
     outSlots.subSerializeProps   = static_cast<uint16_t>(subSerCand);
     outSlots.subExtMethod        = outSlots.sharedUcExtMethod;
-    outSlots.subClientClose      = static_cast<uint16_t>(subCloseCand);
-    outSlots.subClientMemForType = static_cast<uint16_t>(subMemCand);
+    outSlots.subClientClose      = shucCloseSlot;
+    outSlots.subClientMemForType = ctxMemSlot;
 
     if (!resolveSym(kClsFramebuffer, "__ZN13IOFramebuffer5startEP9IOService", 184, outSlots.fbStart) ||
         !resolveSym(kClsFramebuffer, "__ZN13IOFramebuffer12getVRAMRangeEv", static_cast<int32_t>(ov->fbPure[0]) + 1, outSlots.fbGetVRAMRange) ||
