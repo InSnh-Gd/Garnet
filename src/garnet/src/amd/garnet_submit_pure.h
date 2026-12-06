@@ -105,8 +105,61 @@ constexpr uint64_t kWaitCapNs         = RDNA4N_WAIT_CAP_NS;
 constexpr uint32_t kRingSlackDwords   = 16u;
 constexpr uint32_t kWbOffsetNativeSeq  = 0x0C0u;
 constexpr uint32_t kWbOffsetComputeSeq = 0x0C8u;
-constexpr uint32_t kWbOffsetGfxHdpSync = 0x100u;
-constexpr uint32_t kWbOffsetKcqHdpSync = 0x108u;
+
+enum HdpInvRing : uint32_t {
+    kHdpRingGfx   = 0u,
+    kHdpRingKcq   = 1u,
+    kHdpRingSdma  = 2u,
+    kHdpRingVcn   = 3u,
+    kHdpRingCount = 4u,
+};
+
+// Deduplicates host-CPU NBIF 6.3.1 HDP 7.0 read-cache invalidation across IRQ handlers,
+// RO seqno page publishers, and wait paths. Callers MUST invoke mark_invalidated*()
+// strictly AFTER amdgpu_hdp_invalidate() finishes so concurrent waiters establish a
+// release->acquire happens-before edge over the completed MMIO invalidation barrier.
+struct HdpInvTracker {
+    uint64_t covered[kHdpRingCount] {};
+
+    void reset() {
+        for (uint32_t i = 0u; i < kHdpRingCount; ++i) {
+            __atomic_store_n(&covered[i], 0ull, __ATOMIC_RELEASE);
+        }
+    }
+
+    bool needs_invalidate(uint32_t ring, uint64_t retired) const {
+        if (ring >= kHdpRingCount || retired == 0ull) return false;
+        return retired > __atomic_load_n(&covered[ring], __ATOMIC_ACQUIRE);
+    }
+
+    bool needs_invalidate_any(uint64_t gfxRet, uint64_t kcqRet,
+                              uint64_t sdmaRet, uint64_t vcnRet) const {
+        return needs_invalidate(kHdpRingGfx, gfxRet) ||
+               needs_invalidate(kHdpRingKcq, kcqRet) ||
+               needs_invalidate(kHdpRingSdma, sdmaRet) ||
+               needs_invalidate(kHdpRingVcn, vcnRet);
+    }
+
+    void mark_invalidated(uint32_t ring, uint64_t retired) {
+        if (ring >= kHdpRingCount || retired == 0ull) return;
+        uint64_t cur = __atomic_load_n(&covered[ring], __ATOMIC_RELAXED);
+        while (retired > cur) {
+            if (__atomic_compare_exchange_n(&covered[ring], &cur, retired,
+                                            /*weak=*/true, __ATOMIC_RELEASE,
+                                            __ATOMIC_RELAXED)) {
+                break;
+            }
+        }
+    }
+
+    void mark_invalidated_all(uint64_t gfxRet, uint64_t kcqRet,
+                              uint64_t sdmaRet, uint64_t vcnRet) {
+        mark_invalidated(kHdpRingGfx, gfxRet);
+        mark_invalidated(kHdpRingKcq, kcqRet);
+        mark_invalidated(kHdpRingSdma, sdmaRet);
+        mark_invalidated(kHdpRingVcn, vcnRet);
+    }
+};
 constexpr uint64_t kHuge2mBytes       = 2ull << 20;
 constexpr uint64_t kHuge2mPages       = kHuge2mBytes / kPage;
 constexpr uint32_t kIbNeedFlags       = RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_EXECUTABLE;

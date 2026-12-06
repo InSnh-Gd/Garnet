@@ -124,6 +124,7 @@ kern_return_t TimelineSyncobjManager::init(DeviceContext &dev, GMCContext &gmc,
     }
 
     IOLockLock(lock_);
+    dev_ = &dev;
     garnet_timeline_slab_init(&slab_, nowNs() ^ 0x47524E54544C3230ull);
     garnet_timeline_waiters_init(&waiters_);
     memset(swQueue_, 0, sizeof(DeferredSubmitSlot) * GARNET_TIMELINE_SWQ_MAX_GLOBAL);
@@ -158,9 +159,11 @@ void TimelineSyncobjManager::shutdown(DeviceContext &dev, GMCContext &gmc) {
     if (lock_) {
         IOLockLock(lock_);
         __atomic_store_n(&inited_, false, __ATOMIC_SEQ_CST);
+        dev_ = nullptr;
         IOLockUnlock(lock_);
     } else {
         __atomic_store_n(&inited_, false, __ATOMIC_SEQ_CST);
+        dev_ = nullptr;
     }
 #ifdef KERNEL
     if (progressCall_) {
@@ -305,18 +308,30 @@ bool TimelineSyncobjManager::recordDispatchedSignalLocked(uint32_t objIdx, uint3
     return false;
 }
 
+void TimelineSyncobjManager::invalidateHdpIfNeededLocked(bool hwAdvanced) {
+    if (!hwAdvanced || !dev_ || !dev_->rmmio || s3Quiesced_ ||
+        dev_->graphicsPowerQuarantined()) {
+        return;
+    }
+    amdgpu_hdp_invalidate(*dev_);
+}
+
 void TimelineSyncobjManager::syncAllHwSlotsLocked() {
     if (!wbCpu_) return;
     sysmem_rmb();
+    bool anyAdvanced = false;
     for (uint32_t i = 0u; i < GARNET_TIMELINE_MAX_GLOBAL; ++i) {
         if (!slab_.objs[i].occupied) continue;
         const uint64_t hwVal = __atomic_load_n(&wbCpu_[i], __ATOMIC_ACQUIRE);
-        (void)garnet_timeline_sync_hw_value(&slab_.objs[i], hwVal);
+        if (garnet_timeline_sync_hw_value(&slab_.objs[i], hwVal)) {
+            anyAdvanced = true;
+        }
         if (slab_.objs[i].retiring &&
             garnet_timeline_reap_retiring(&slab_, i, hwVal, quarantined_)) {
             writeWbSlotLocked(i, 0ull);
         }
     }
+    invalidateHdpIfNeededLocked(anyAdvanced);
 }
 
 bool TimelineSyncobjManager::sessionHasDeferredJobLocked(uint64_t sessionToken) const {
@@ -410,8 +425,9 @@ kern_return_t TimelineSyncobjManager::query(uint64_t sessionToken, uint32_t loca
     const uint32_t objIdx = slab_.handles[hi].obj_idx;
     if (wbCpu_) {
         sysmem_rmb();
-        (void)garnet_timeline_sync_hw_value(
+        const bool advanced = garnet_timeline_sync_hw_value(
             &slab_.objs[objIdx], __atomic_load_n(&wbCpu_[objIdx], __ATOMIC_ACQUIRE));
+        invalidateHdpIfNeededLocked(advanced);
     }
     const auto &o = slab_.objs[objIdx];
     *outValue = o.signaled_value;
@@ -479,8 +495,9 @@ kern_return_t TimelineSyncobjManager::waitSync(uint64_t sessionToken,
         const uint32_t objIdx = slab_.handles[hi].obj_idx;
         if (wbCpu_) {
             sysmem_rmb();
-            (void)garnet_timeline_sync_hw_value(
+            const bool advanced = garnet_timeline_sync_hw_value(
                 &slab_.objs[objIdx], __atomic_load_n(&wbCpu_[objIdx], __ATOMIC_ACQUIRE));
+            invalidateHdpIfNeededLocked(advanced);
         }
         const auto &o = slab_.objs[objIdx];
         out->current_value = o.signaled_value;
@@ -546,8 +563,9 @@ kern_return_t TimelineSyncobjManager::registerAsyncWait(uint64_t sessionToken,
     const uint32_t objIdx = slab_.handles[hi].obj_idx;
     if (wbCpu_) {
         sysmem_rmb();
-        (void)garnet_timeline_sync_hw_value(
+        const bool advanced = garnet_timeline_sync_hw_value(
             &slab_.objs[objIdx], __atomic_load_n(&wbCpu_[objIdx], __ATOMIC_ACQUIRE));
+        invalidateHdpIfNeededLocked(advanced);
     }
     const auto &o = slab_.objs[objIdx];
     if (o.poisoned) {

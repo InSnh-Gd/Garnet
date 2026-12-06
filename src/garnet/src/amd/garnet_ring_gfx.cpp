@@ -173,11 +173,40 @@ uint64_t n1c_irq_epoch() {
     return __atomic_load_n(&gIrqEpoch, __ATOMIC_ACQUIRE);
 }
 
+void n1c_hdp_invalidate_ring(uint32_t ringIdx, uint64_t retired) {
+    if (!gCtx || !gCtx->dev || !gCtx->dev->rmmio ||
+        gCtx->dev->graphicsPowerQuarantined()) {
+        return;
+    }
+    if (!gHdpInvTracker.needs_invalidate(ringIdx, retired)) return;
+    amdgpu_hdp_invalidate(*gCtx->dev);
+    gHdpInvTracker.mark_invalidated(ringIdx, retired);
+}
+
+void n1c_hdp_invalidate_all(uint64_t gfxRet, uint64_t kcqRet,
+                            uint64_t sdmaRet, uint64_t vcnRet) {
+    if (!gCtx || !gCtx->dev || !gCtx->dev->rmmio ||
+        gCtx->dev->graphicsPowerQuarantined()) {
+        return;
+    }
+    if (!gHdpInvTracker.needs_invalidate_any(gfxRet, kcqRet, sdmaRet, vcnRet)) return;
+    amdgpu_hdp_invalidate(*gCtx->dev);
+    gHdpInvTracker.mark_invalidated_all(gfxRet, kcqRet, sdmaRet, vcnRet);
+}
+
 void n1c_irq_notify() {
     const uint64_t nowNs = n1c_now_ns();
-    account_retired_gfx(gfx_seq_read(), nowNs);
-    account_retired_kcq(kcq_seq_read(), nowNs);
+    const uint64_t gfxRet = gfx_seq_read();
+    const uint64_t kcqRet = kcq_seq_read();
+    account_retired_gfx(gfxRet, nowNs);
+    account_retired_kcq(kcqRet, nowNs);
     gSdmaUserRings.pollWbProgress();
+    const uint64_t sdmaRet = gSdmaUserRings.globalRetiredSeq();
+    const uint64_t vcnRet  = gCtx ? gCtx->vcn.userRetired : 0ull;
+
+    // Invalidate host HDP 7.0 read cache once per newly retired batch strictly
+    // BEFORE publishing RO seqno pages or waking waiting userspace threads.
+    n1c_hdp_invalidate_all(gfxRet, kcqRet, sdmaRet, vcnRet);
 
     __atomic_fetch_add(&gIrqEpoch, 1ull, __ATOMIC_RELEASE);
     if (gWaitLock) {
@@ -273,24 +302,11 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
     if (nWaits > RDNA4N_TIMELINE_MAX_DEPS || nSigs > RDNA4N_TIMELINE_MAX_DEPS) return kIOReturnBadArgument;
     if ((nWaits > 0u && !waits) || (nSigs > 0u && !sigs)) return kIOReturnBadArgument;
 
-    constexpr uint32_t kGfxPktCap = 480u;
+    constexpr uint32_t kGfxPktCap = 448u;
     uint32_t pkt[kGfxPktCap];
     const uint64_t seqAddr = gCtx->cp.wb_bus + kWbOffsetNativeSeq;
-    const uint64_t hdpSyncAddr = gCtx->cp.wb_bus + kWbOffsetGfxHdpSync;
-    if ((seqAddr & 7ull) != 0ull || (hdpSyncAddr & 7ull) != 0ull) return kIOReturnBadArgument;
+    if ((seqAddr & 7ull) != 0ull) return kIOReturnBadArgument;
     if (hasFence && (fenceAddr & 7ull) != 0ull) return kIOReturnBadArgument;
-
-    const DeviceContext &dev = *gCtx->dev;
-    const bool hasNbioHdp = dev.ip.isResolved(IPBlock::NBIO, 2);
-    const uint32_t hdpReqReg = hasNbioHdp
-        ? SOC15_REG_OFFSET_BIDX(dev, IPBlock::NBIO, 2, NBIORegs::BIF_BX_PF0_GPU_HDP_FLUSH_REQ)
-        : 0u;
-    const uint32_t hdpDoneReg = hasNbioHdp
-        ? SOC15_REG_OFFSET_BIDX(dev, IPBlock::NBIO, 2, NBIORegs::BIF_BX_PF0_GPU_HDP_FLUSH_DONE)
-        : 0u;
-    const uint32_t hdpInvReg = hasNbioHdp
-        ? SOC15_REG_OFFSET_BIDX(dev, IPBlock::NBIO, 2, NBIORegs::BIF_BX_PF0_HDP_MEM_COHERENCY_INVALIDATE_ONLY_CNTL)
-        : 0u;
 
     uint64_t nextSeq = 0ull;
     {
@@ -322,14 +338,6 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
             if (an == 0u) return kIOReturnBadArgument;
             k += an;
         }
-        // Pre-IB GPU-side HDP flush (Linux gfx_v12_0_ring_emit_hdp_flush, PFP + CP0).
-        if (hasNbioHdp) {
-            if (k + GARNET_PM4_HDP_FLUSH_DW > kGfxPktCap) return kIOReturnBadArgument;
-            const uint32_t hn = garnet_pm4_hdp_flush(
-                pkt + k, hdpReqReg, hdpDoneReg, NBIORegs::kGPU_HDP_FLUSH_CP0_MASK, true);
-            if (hn == 0u) return kIOReturnBadArgument;
-            k += hn;
-        }
 
         // 3. INDIRECT_BUFFER per IB
         for (uint32_t i = 0u; i < nIbs; ++i) {
@@ -338,27 +346,6 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
             pkt[k++] = static_cast<uint32_t>(ibVa[i] & 0xFFFFFFFFull);
             pkt[k++] = static_cast<uint32_t>(ibVa[i] >> 32);
             pkt[k++] = (ibBytes[i] >> 2) | (vmid << 24);
-        }
-
-        // 3b. Post-IB HDP 7.0 / NBIF 6.3.1 read-cache invalidation strictly after EOP GL2
-        // writeback and PFP_SYNC_ME so CPU BAR0 reads never observe stale HDP lines.
-        if (hasNbioHdp) {
-            constexpr uint32_t kPostHdpDw =
-                GARNET_PM4_RELEASE_MEM64_DW + GARNET_PM4_WAIT_REG_MEM64_DW +
-                GARNET_PM4_PFP_SYNC_ME_DW + GARNET_PM4_WRITE_REG32_DW + GARNET_PM4_HDP_FLUSH_DW;
-            if (k + kPostHdpDw > kGfxPktCap) return kIOReturnBadArgument;
-            k += garnet_pm4_release_mem64(pkt + k, hdpSyncAddr, nextSeq, false);
-            const uint32_t wn = garnet_pm4_wait_reg_mem64(pkt + k, hdpSyncAddr, nextSeq);
-            if (wn == 0u) return kIOReturnBadArgument;
-            k += wn;
-            k += garnet_pm4_pfp_sync_me(pkt + k);
-            const uint32_t in = garnet_pm4_write_reg32(pkt + k, hdpInvReg, 0u, true);
-            if (in == 0u) return kIOReturnBadArgument;
-            k += in;
-            const uint32_t hn = garnet_pm4_hdp_flush(
-                pkt + k, hdpReqReg, hdpDoneReg, NBIORegs::kGPU_HDP_FLUSH_CP0_MASK, true);
-            if (hn == 0u) return kIOReturnBadArgument;
-            k += hn;
         }
 
         // 4. Optional user fence
@@ -421,22 +408,8 @@ IOReturn ring_submit(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint
 IOReturn ring_submit_kernel(uint32_t vmid, uint64_t ibVa, uint32_t ibBytes, uint64_t *outSeq) {
     if (!outSeq || !gCtx || !gCtx->dev || !gCtx->cp.inited) return kIOReturnNotReady;
     if (!vmid_ok(vmid)) return kIOReturnBadArgument;
-    uint32_t pkt[64];
+    uint32_t pkt[32];
     const uint64_t seqAddr = gCtx->cp.wb_bus + kWbOffsetNativeSeq;
-    const uint64_t hdpSyncAddr = gCtx->cp.wb_bus + kWbOffsetGfxHdpSync;
-    if ((seqAddr & 7ull) != 0ull || (hdpSyncAddr & 7ull) != 0ull) return kIOReturnBadArgument;
-
-    const DeviceContext &dev = *gCtx->dev;
-    const bool hasNbioHdp = dev.ip.isResolved(IPBlock::NBIO, 2);
-    const uint32_t hdpReqReg = hasNbioHdp
-        ? SOC15_REG_OFFSET_BIDX(dev, IPBlock::NBIO, 2, NBIORegs::BIF_BX_PF0_GPU_HDP_FLUSH_REQ)
-        : 0u;
-    const uint32_t hdpDoneReg = hasNbioHdp
-        ? SOC15_REG_OFFSET_BIDX(dev, IPBlock::NBIO, 2, NBIORegs::BIF_BX_PF0_GPU_HDP_FLUSH_DONE)
-        : 0u;
-    const uint32_t hdpInvReg = hasNbioHdp
-        ? SOC15_REG_OFFSET_BIDX(dev, IPBlock::NBIO, 2, NBIORegs::BIF_BX_PF0_HDP_MEM_COHERENCY_INVALIDATE_ONLY_CNTL)
-        : 0u;
 
     uint64_t nextSeq = 0ull;
     {
@@ -445,29 +418,9 @@ IOReturn ring_submit_kernel(uint32_t vmid, uint64_t ibVa, uint32_t ibBytes, uint
         const uint64_t nowNs = n1c_now_ns();
         nextSeq = __atomic_load_n(&gGfxEmitted, __ATOMIC_RELAXED) + 1ull;
 
-        uint32_t n = 0u;
-        if (hasNbioHdp) {
-            pkt[n++] = cp_p3(kP3_CONTEXT_CONTROL, 1u);
-            pkt[n++] = 0x80000000u;
-            pkt[n++] = 0u;
-            n += garnet_pm4_hdp_flush(
-                pkt + n, hdpReqReg, hdpDoneReg, NBIORegs::kGPU_HDP_FLUSH_CP0_MASK, true);
-            pkt[n++] = cp_p3(kP3_INDIRECT_BUFFER, 2u);
-            pkt[n++] = static_cast<uint32_t>(ibVa & 0xFFFFFFFFull);
-            pkt[n++] = static_cast<uint32_t>(ibVa >> 32);
-            pkt[n++] = (ibBytes >> 2) | (vmid << 24);
-            n += garnet_pm4_release_mem64(pkt + n, hdpSyncAddr, nextSeq, false);
-            n += garnet_pm4_wait_reg_mem64(pkt + n, hdpSyncAddr, nextSeq);
-            n += garnet_pm4_pfp_sync_me(pkt + n);
-            n += garnet_pm4_write_reg32(pkt + n, hdpInvReg, 0u, true);
-            n += garnet_pm4_hdp_flush(
-                pkt + n, hdpReqReg, hdpDoneReg, NBIORegs::kGPU_HDP_FLUSH_CP0_MASK, true);
-            n += garnet_pm4_release_mem64(pkt + n, seqAddr, nextSeq, false);
-        } else {
-            n = build_submit(pkt, 64u, &ibVa, &ibBytes, 1u, vmid,
-                             false, 0ull, seqAddr, nextSeq);
-            if (n == 0u) return kIOReturnBadArgument;
-        }
+        const uint32_t n = build_submit(pkt, 32u, &ibVa, &ibBytes, 1u, vmid,
+                                        false, 0ull, seqAddr, nextSeq);
+        if (n == 0u) return kIOReturnBadArgument;
 
         const IOReturn prc = ring_put_locked(pkt, n);
         if (prc != kIOReturnSuccess) return prc;
@@ -501,6 +454,7 @@ IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired,
         account_retired_gfx(retired, nowNs);
 
         if (retired >= target) {
+            n1c_hdp_invalidate_ring(kHdpRingGfx, retired);
             ScopedLock hl(gHangLock);
             hang_note(gHang, retired, __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE), nowNs);
             return kIOReturnSuccess;
@@ -1069,6 +1023,9 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs, uin
         };
         uint64_t vout[3] {};
         const IOReturn vrc = vcn5::wait_user(*gCtx, raw, s->vcnFaultSeq, wait_timeout_ns(timeoutNs), vout, alive, &wctx);
+        if (vrc == kIOReturnSuccess && vout[0] == 0ull) {
+            n1c_hdp_invalidate_ring(kHdpRingVcn, seq_raw(vout[1]));
+        }
         out[0] = vout[0];
         out[1] = vout[1];
         out[2] = vout[2];
@@ -1101,6 +1058,9 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs, uin
 
             const uint64_t curEmitted = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
             const uint64_t curRetired = kcq_seq_read();
+            if (raw != 0ull && curRetired >= raw) {
+                n1c_hdp_invalidate_ring(kHdpRingKcq, curRetired);
+            }
             out[0] = (raw == 0ull || curRetired >= raw) ? 0ull : 1ull;
             out[1] = seq_with_ring(curRetired, true);
             out[2] = seq_with_ring(curEmitted, true);
@@ -1142,6 +1102,9 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs, uin
 
         const uint64_t curEmitted = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
         const uint64_t curRetired = gfx_seq_read();
+        if (resolved != 0ull && curRetired >= resolved) {
+            n1c_hdp_invalidate_ring(kHdpRingGfx, curRetired);
+        }
         out[0] = (resolved == 0ull || curRetired >= resolved) ? 0ull : 1ull;
         out[1] = curRetired;
         out[2] = curEmitted;

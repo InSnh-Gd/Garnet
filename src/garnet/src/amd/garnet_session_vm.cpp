@@ -111,6 +111,7 @@ timeline::TimelineSyncobjManager      gTimelineMgr     {};
 mes_umq::MesUmqManager                gMesUmq          {};
 rdna4n_session_seqno_page            *gSeqnoPages[kMaxSessions] {};
 uint32_t                              gVramPressureLevel { RDNA4N_VRAM_PRESSURE_NORMAL };
+rdna4native::s1c::HdpInvTracker       gHdpInvTracker     {};
 
 namespace {
 
@@ -1313,6 +1314,7 @@ void n1c_shutdown() {
             }
         }
     }
+    gHdpInvTracker.reset();
     gCtx = nullptr;
 }
 
@@ -2281,6 +2283,9 @@ void n1c_session_seqno_publish_locked(Session *s) {
     gSdmaUserRings.snapshotSessionSlotsNoLock(
         sessTok, &snap.owned_sdma_slot_mask, snap.sdma_slot_rptr, snap.sdma_slot_fence);
     snap.now_ns                  = n1c_now_ns();
+    // Invalidate HDP 7.0 read cache strictly BEFORE exposing newly retired seqnos in RO seqnoPage.
+    n1c_hdp_invalidate_all(snap.global_gfx_retired, snap.global_compute_retired,
+                           snap.global_sdma_retired, snap.global_vcn_retired);
     garnet_seqno_page_publish(s->seqnoPage, &snap);
 }
 
@@ -2291,6 +2296,8 @@ void n1c_session_seqno_publish_all_irq_locked() {
     const uint64_t vcnRet  = gCtx ? gCtx->vcn.userRetired : 0ull;
     const bool hung        = n1c_hung();
     const uint64_t nowNs   = n1c_now_ns();
+
+    n1c_hdp_invalidate_all(gfxRet, cmpRet, sdmaRet, vcnRet);
 
     for (uint32_t i = 0u; i < kMaxSessions; ++i) {
         rdna4n_session_seqno_page *page = gSeqnoPages[i];
@@ -2651,13 +2658,20 @@ IOReturn n1c_sdma_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs
     const kern_return_t kr = gSdmaUserRings.waitSeq(
         *gCtx->dev, targetSeq, timeoutUs, &busy, &retired, &emitted);
     if (kr == kIOReturnSuccess && !busy) {
+        const uint64_t retiredRaw = garnet_seq_raw(retired);
+        const uint64_t targetRaw  = garnet_seq_raw(targetSeq);
+        if (targetRaw > retiredRaw && gCtx->dev->rmmio && !gCtx->dev->graphicsPowerQuarantined()) {
+            // Out-of-order multi-slot SDMA completion ahead of an older in-flight slot:
+            // invalidate HDP directly without advancing the contiguous SDMA watermark.
+            amdgpu_hdp_invalidate(*gCtx->dev);
+        }
+        n1c_hdp_invalidate_ring(kHdpRingSdma, retiredRaw);
+
         uint64_t deltaNs = 0ull;
         uint64_t newlyRetired = 0ull;
         bool shouldCredit = false;
         if (Session *s2 = session_acquire(ref)) {
-            const uint64_t retiredRaw = garnet_seq_raw(retired);
-            const uint64_t targetRaw  = garnet_seq_raw(targetSeq);
-            const uint64_t doneRaw    = (targetRaw > retiredRaw) ? targetRaw : retiredRaw;
+            const uint64_t doneRaw = (targetRaw > retiredRaw) ? targetRaw : retiredRaw;
             newlyRetired = (doneRaw < s2->lastSdmaSeq) ? doneRaw : s2->lastSdmaSeq;
             if (newlyRetired > s2->lastSdmaAccountedSeq) {
                 s2->lastSdmaAccountedSeq = newlyRetired;

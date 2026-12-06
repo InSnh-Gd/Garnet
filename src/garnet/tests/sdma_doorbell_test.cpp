@@ -131,15 +131,11 @@ int main() {
     timed.wptr = 0;
     const auto timedOut = sdma_copy_linear_test(dev, timed, 0x10000u, 0x14000u, 4, 0);
     check(timedOut == kIOReturnTimeout, "a kicked copy without a writeback fence times out");
-    check(ring[0] == 0x34000008u &&
-              ring[1] == ((0x100u + NBIORegs::BIF_BX_PF0_GPU_HDP_FLUSH_DONE) << 2) &&
-              ring[2] == ((0x100u + NBIORegs::BIF_BX_PF0_GPU_HDP_FLUSH_REQ) << 2) &&
-              ring[3] == NBIORegs::kGPU_HDP_FLUSH_SDMA0_MASK &&
-              ring[14] == 14u &&
-              ring[15] == ((0x100u + NBIORegs::BIF_BX_PF0_HDP_MEM_COHERENCY_INVALIDATE_ONLY_CNTL) << 2) &&
-              ring[16] == 0u &&
-              ring[17] == 0x34000008u,
-          "Queue0 linear copy stages pre-copy HDP flush, post-copy 0x00FA invalidate, and completion handshake before fence");
+    const uint32_t copyHdr = SDMA_PKT_HEADER_OP(SDMA_OP_COPY) |
+                             SDMA_PKT_HEADER_SUB_OP(SDMA_SUBOP_COPY_LINEAR) |
+                             SDMA_PKT_HEADER_CPV(1);
+    check(ring[0] == copyHdr && ring[1] == 3u && ring[11] == 0xDEC0FFEEu && timed.wptr == 12u,
+          "Queue0 linear copy stages lean 12-DW copy+fence without in-ring HDP stalls");
     check(!sdma_doorbells_proven(dev, sdma) && sdma_ring_write(dev, timed, packet, 2) == 0,
           "a missing fence revokes admission and prevents reuse of the ring");
 

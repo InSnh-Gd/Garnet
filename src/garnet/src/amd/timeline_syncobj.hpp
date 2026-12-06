@@ -210,6 +210,7 @@ private:
     };
 
     uint64_t nowNs() const;
+    void invalidateHdpIfNeededLocked(bool hwAdvanced);
     void syncAllHwSlotsLocked();
     void writeWbSlotLocked(uint32_t objIdx, uint64_t value);
     bool recordDispatchedSignalLocked(uint32_t objIdx, uint32_t objId, uint64_t sigVal,
@@ -223,8 +224,9 @@ private:
     static void progressCallTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 #endif
 
-    IOLock *lock_ { nullptr };
-    bool    inited_ { false };
+    IOLock        *lock_        { nullptr };
+    DeviceContext *dev_         { nullptr };
+    bool           inited_      { false };
     bool    quarantined_ { false };
     bool    s3Quiesced_ { false };
 #ifdef KERNEL

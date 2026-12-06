@@ -376,24 +376,8 @@ kern_return_t sdma_copy_linear_test(const DeviceContext &dev, SDMAInstance &inst
     const uint64_t fenceGpu = inst.wb_bus + kSDMAWBFenceOffset;
     constexpr uint32_t kFenceValue = 0xDEC0FFEEu;
 
-    const bool hasNbioHdp = dev.ip.isResolved(IPBlock::NBIO, 2);
-    const uint32_t hdpReqReg = hasNbioHdp
-        ? SOC15_REG_OFFSET_BIDX(dev, IPBlock::NBIO, 2, NBIORegs::BIF_BX_PF0_GPU_HDP_FLUSH_REQ)
-        : 0u;
-    const uint32_t hdpDoneReg = hasNbioHdp
-        ? SOC15_REG_OFFSET_BIDX(dev, IPBlock::NBIO, 2, NBIORegs::BIF_BX_PF0_GPU_HDP_FLUSH_DONE)
-        : 0u;
-    const uint32_t hdpInvReg = hasNbioHdp
-        ? SOC15_REG_OFFSET_BIDX(dev, IPBlock::NBIO, 2, NBIORegs::BIF_BX_PF0_HDP_MEM_COHERENCY_INVALIDATE_ONLY_CNTL)
-        : 0u;
-    const uint32_t hdpMask = NBIORegs::kGPU_HDP_FLUSH_SDMA0_MASK << inst.instance;
-
-    uint32_t pkt[32];
+    uint32_t pkt[16];
     uint32_t n = 0;
-    if (hasNbioHdp) {
-        const uint32_t hn = garnet_sdma_pkt_hdp_flush(pkt + n, hdpReqReg, hdpDoneReg, hdpMask);
-        n += hn;
-    }
     pkt[n++] = SDMA_PKT_HEADER_OP(SDMA_OP_COPY)
              | SDMA_PKT_HEADER_SUB_OP(SDMA_SUBOP_COPY_LINEAR)
              | SDMA_PKT_HEADER_CPV(1);
@@ -404,10 +388,6 @@ kern_return_t sdma_copy_linear_test(const DeviceContext &dev, SDMAInstance &inst
     pkt[n++] = static_cast<uint32_t>(dst_bus);
     pkt[n++] = static_cast<uint32_t>(dst_bus >> 32);
     pkt[n++] = 0u;
-    if (hasNbioHdp) {
-        n += garnet_sdma_pkt_wreg(pkt + n, hdpInvReg, 0u);
-        n += garnet_sdma_pkt_hdp_flush(pkt + n, hdpReqReg, hdpDoneReg, hdpMask);
-    }
     pkt[n++] = sdma_fence_header();
     pkt[n++] = static_cast<uint32_t>(fenceGpu);
     pkt[n++] = static_cast<uint32_t>(fenceGpu >> 32);
@@ -420,6 +400,7 @@ kern_return_t sdma_copy_linear_test(const DeviceContext &dev, SDMAInstance &inst
     uint64_t elapsed = 0;
     while (true) {
         if (sdma_wb_read32(dev, inst, kSDMAWBFenceOffset) == kFenceValue) {
+            amdgpu_hdp_invalidate(dev);
             return kIOReturnSuccess;
         }
         if (elapsed >= timeout_us) break;

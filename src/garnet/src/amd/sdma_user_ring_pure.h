@@ -767,12 +767,10 @@ static inline bool garnet_sdma_eval_deps_ready(const struct GarnetSdmaCrossQueue
 
 #define GARNET_SDMA_PKT_NOP_DW          1u
 #define GARNET_SDMA_PKT_TRAP_DW         2u
-#define GARNET_SDMA_PKT_WREG_DW         3u
 #define GARNET_SDMA_PKT_FENCE_DW        4u
 #define GARNET_SDMA_PKT_GCR_REQ_DW      5u
 #define GARNET_SDMA_PKT_INDIRECT_DW     6u
 #define GARNET_SDMA_PKT_POLL_REGMEM_DW  6u
-#define GARNET_SDMA_PKT_HDP_FLUSH_DW    6u
 
 #define GARNET_SDMA_OP_NOP              0u
 #define GARNET_SDMA_OP_INDIRECT         4u
@@ -780,45 +778,10 @@ static inline bool garnet_sdma_eval_deps_ready(const struct GarnetSdmaCrossQueue
 #define GARNET_SDMA_OP_TRAP             6u
 #define GARNET_SDMA_OP_POLL_REGMEM      8u
 #define GARNET_SDMA_OP_TIMESTAMP        13u
-#define GARNET_SDMA_OP_SRBM_WRITE       14u
 #define GARNET_SDMA_OP_GCR_REQ          17u
 
-#define GARNET_SDMA_POLL_FUNC_EQ        3u
 #define GARNET_SDMA_POLL_FUNC_GE        5u
-#define GARNET_SDMA_POLL_HDP_FLUSH_BIT  (1u << 26)
 #define GARNET_SDMA_POLL_MEM_BIT        (1u << 31)
-#define GARNET_SDMA_REG_DWORD_MAX       0x3FFFFu
-
-static inline uint32_t garnet_sdma_pkt_hdp_flush(uint32_t out[GARNET_SDMA_PKT_HDP_FLUSH_DW],
-                                                 uint32_t req_reg_dword,
-                                                 uint32_t done_reg_dword,
-                                                 uint32_t ref_and_mask) {
-    if (!out || req_reg_dword == 0u || done_reg_dword == 0u || ref_and_mask == 0u ||
-        req_reg_dword > GARNET_SDMA_REG_DWORD_MAX || done_reg_dword > GARNET_SDMA_REG_DWORD_MAX) {
-        return 0u;
-    }
-    /* Exact Linux sdma_v7_0_ring_emit_hdp_flush: DONE<<2 in dw1, REQ<<2 in dw2. */
-    out[0] = GARNET_SDMA_OP_POLL_REGMEM |
-             GARNET_SDMA_POLL_HDP_FLUSH_BIT |
-             ((GARNET_SDMA_POLL_FUNC_EQ & 0x7u) << 28);
-    out[1] = done_reg_dword << 2;
-    out[2] = req_reg_dword << 2;
-    out[3] = ref_and_mask;
-    out[4] = ref_and_mask;
-    out[5] = 10u | (0xFFFu << 16);
-    return GARNET_SDMA_PKT_HDP_FLUSH_DW;
-}
-
-static inline uint32_t garnet_sdma_pkt_wreg(uint32_t out[GARNET_SDMA_PKT_WREG_DW],
-                                            uint32_t reg_dword,
-                                            uint32_t value) {
-    if (!out || reg_dword == 0u || reg_dword > GARNET_SDMA_REG_DWORD_MAX) return 0u;
-    /* Exact Linux sdma_v7_0_ring_emit_wreg: opcode 14 (no BYTE_EN), byte offset reg<<2. */
-    out[0] = GARNET_SDMA_OP_SRBM_WRITE;
-    out[1] = reg_dword << 2;
-    out[2] = value;
-    return GARNET_SDMA_PKT_WREG_DW;
-}
 
 static inline uint32_t garnet_sdma_pkt_poll_regmem(uint32_t out[GARNET_SDMA_PKT_POLL_REGMEM_DW],
                                                    uint64_t fence_gpu_addr,

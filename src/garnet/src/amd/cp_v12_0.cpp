@@ -462,6 +462,9 @@ kern_return_t cp_submit_write_data_test(DeviceContext &dev, GMCContext &gmc,
     }
     uint32_t fence = 0;
     const kern_return_t r = cp_submit_eop_test(dev, cp, timeout_us, &fence);
+    if (r == kIOReturnSuccess) {
+        amdgpu_hdp_invalidate(dev);
+    }
     const uint32_t got = RBAR0_32(dev, off);
     gmc.vram_alloc.free(slot);
     if (r != kIOReturnSuccess) return r;

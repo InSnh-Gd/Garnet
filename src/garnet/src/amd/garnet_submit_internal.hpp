@@ -738,11 +738,15 @@ extern timeline::TimelineSyncobjManager      gTimelineMgr;
 extern mes_umq::MesUmqManager                gMesUmq;
 extern rdna4n_session_seqno_page            *gSeqnoPages[kMaxSessions];
 extern uint32_t                              gVramPressureLevel;
+extern rdna4native::s1c::HdpInvTracker       gHdpInvTracker;
 
 inline uint64_t make_session_token(const N1cRef &ref) {
     return (static_cast<uint64_t>(ref.slot) << 32) | static_cast<uint64_t>(ref.id);
 }
 
+void     n1c_hdp_invalidate_ring(uint32_t ringIdx, uint64_t retired);
+void     n1c_hdp_invalidate_all(uint64_t gfxRet, uint64_t kcqRet,
+                                uint64_t sdmaRet, uint64_t vcnRet);
 void     n1c_session_seqno_publish_locked(Session *s);
 void     n1c_session_seqno_publish_all_irq_locked();
 void     n1c_timeline_init(BringupContext &ctx);
