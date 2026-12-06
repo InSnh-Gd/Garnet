@@ -359,7 +359,7 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
         if (!desktopMetalBackedLocked()) {
             RDNA4LOG("primary-fb: desktop Metal acceleration disabled/unavailable "
                      "(safe=%u metal=%u/%u aux=%u/%u disp=%u/%u ws=%u/%u stage=%u/%u native=%u/%u bootUnavail=%u); "
-                     "gating 30-bit FB and accelerator-backed mode flag off",
+                     "gating 30-bit FB, scaled HiDPI, and accelerator-backed mode flag off",
                      fDesktopMetalGate.safeMode ? 1u : 0u,
                      fDesktopMetalGate.garnetMetalPresent ? 1u : 0u, fDesktopMetalGate.garnetMetalVal,
                      fDesktopMetalGate.garnetAuxPresent ? 1u : 0u, fDesktopMetalGate.garnetAuxVal,
@@ -643,8 +643,8 @@ void AMDGarnetPrimaryFramebuffer::rebuildModeTableLocked() {
         rdna4fbprimary::effective30BitLinkBpc(canUpgradeLinkBpcLocked(), fLinkBpc, colorCap);
     const bool allowBuiltinHdr10 = rdna4fbprimary::allowBuiltinHdr10ForCaps(
         fHdrAdvOn, fHdr10Gate, allow30, fCtaCaps, sinkBpc, effLinkBpc);
-    uint32_t scalerArg = 0u;
-    const bool allowScaledModes = rdna4fbprimary::scaler_enabled(
+    uint32_t scalerArg = 1u;
+    const bool allowScaledModes = desktopMetalBackedLocked() && rdna4fbprimary::scaler_enabled(
         PE_parse_boot_argn("garnet-scaler", &scalerArg, sizeof(scalerArg)), scalerArg);
     rdna4fbprimary::buildModeTable(
         fEdidLen >= rdna4edidmodes::BlockSize ? fEdid : nullptr,
@@ -884,7 +884,7 @@ void AMDGarnetPrimaryFramebuffer::onAccelUnavailable(GarnetDriver *driver) {
     if (shouldPublish) {
         publishTimingRangeProperty();
         RDNA4LOG("primary-fb: boot sequence finished without armed accelerator; "
-                 "gating 30-bit FB and accelerator-backed mode flag off");
+                 "gating 30-bit FB, scaled HiDPI, and accelerator-backed mode flag off");
         if (controllerUp && connected) {
             fireConnectInterrupt();
         }
@@ -1340,7 +1340,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::validateDetailedTiming(void *description, 
     vcaps.allow30Bit             = allow30;
     vcaps.dscSupported           = fActiveOutput.found && fActiveOutput.isDp &&
                                    fDpcdCaps.valid && fDpcdCaps.dscSupported;
-    vcaps.allowScaledModes       = fModes.allowScaledModes;
+    vcaps.allowScaledModes       = desktopMetal && fModes.allowScaledModes;
 
     ok = rdna4fbprimary::validateDetailedTimingCandidate(cand, vcaps, &validated);
     consW = fModes.consoleWidth;
@@ -1442,7 +1442,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
     vcaps.allow30Bit             = allow30;
     vcaps.dscSupported           = fActiveOutput.found && fActiveOutput.isDp &&
                                    fDpcdCaps.valid && fDpcdCaps.dscSupported;
-    vcaps.allowScaledModes       = fModes.allowScaledModes;
+    vcaps.allowScaledModes       = desktopMetalBackedLocked() && fModes.allowScaledModes;
 
     for (unsigned int i = 0u; i < n && i < 1024u && fModes.installedCount < rdna4fbprimary::kMaxInstalledModes; ++i) {
         OSData *d = OSDynamicCast(OSData, array->getObject(i));

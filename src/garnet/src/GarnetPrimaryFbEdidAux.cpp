@@ -493,7 +493,7 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
     const bool allow30 = allow30BitLocked();
     const bool allowHdr10 = fHdrAdvOn && fHdr10Gate && allow30;
     publishRange = fHdrAdvOn;
-    publishScaler = fModes.allowScaledModes;
+    publishScaler = desktopMetalBackedLocked() && fModes.allowScaledModes;
 
     uint64_t maxPclk = 600000000ULL;
     uint64_t maxBwBps = 17280000000ULL; // HBR2 4-lane DP default

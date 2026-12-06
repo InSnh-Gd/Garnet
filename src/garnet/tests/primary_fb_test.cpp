@@ -1512,15 +1512,16 @@ int main() {
 		       "builtinTimingWireInfoForMode rejects installed and unknown mode IDs");
 	}
 
-	// Opt-in garnet-scaler=1 (kIOFBScalerInfoKey + scaled InstalledMode validation & echo):
-	// strictly OFF by default; when opted in, exposes 7680x4320 up/down-sample caps without StretchOnly,
-	// accepts CoreDisplay scale-resolutions-4k modes (3008x1692..6720x3780) on 3840x2160 wire timing,
-	// reports scaled nominalWidth/Height while keeping pixelSpecForMode bound to physical hActive x vActive.
+	// Default-on garnet-scaler (kIOFBScalerInfoKey + scaled InstalledMode validation & echo):
+	// enabled by default when desktop Metal is backed (`garnet-scaler=0` disables), exposes 7680x4320
+	// up/down-sample caps without StretchOnly, accepts CoreDisplay scale-resolutions-4k modes
+	// (3008x1692..6720x3780) on 3840x2160 wire timing, reports scaled nominalWidth/Height while
+	// keeping pixelSpecForMode bound to physical hActive x vActive.
 	{
-		expect(!scaler_enabled(false, 0u), "garnet-scaler default OFF when absent (val=0)");
-		expect(!scaler_enabled(false, 1u), "garnet-scaler default OFF when absent (val=1)");
-		expect(!scaler_enabled(true, 0u), "garnet-scaler=0 keeps scaler disabled");
-		expect(scaler_enabled(true, 1u), "garnet-scaler=1 enables opt-in scaler");
+		expect(scaler_enabled(false, 0u), "garnet-scaler default ON when absent (val=0)");
+		expect(scaler_enabled(false, 1u), "garnet-scaler default ON when absent (val=1)");
+		expect(!scaler_enabled(true, 0u), "garnet-scaler=0 disables scaler");
+		expect(scaler_enabled(true, 1u), "garnet-scaler=1 keeps scaler enabled");
 
 		const ScalerInfoSpec sc = buildScalerInfoSpec();
 		expect_u("IODisplayScalerInformation version == 0", sc.version, 0u);
@@ -1562,9 +1563,9 @@ int main() {
 
 		InstalledMode im {};
 		expect(!validateDetailedTimingCandidate(sc5k, vcaps, &im),
-		       "garnet-scaler=0 (default) rejects 5120x2880 scaled mode on 3840x2160");
+		       "garnet-scaler=0 (kill switch) rejects 5120x2880 scaled mode on 3840x2160");
 
-		// Opt-in enabled: accept 3008x1692 (upsample), 5120x2880, 6016x3384, 6720x3780 (downsample)
+		// Default-on enabled: accept 3008x1692 (upsample), 5120x2880, 6016x3384, 6720x3780 (downsample)
 		// including HDR10 scaled variants, while still binding aperture & pixelSpec to 3840x2160!
 		vcaps.allowScaledModes = true;
 		const uint32_t scaledPairs[][2] = {
@@ -1729,7 +1730,7 @@ int main() {
 		expect(desktop_metal_accel_allowed(absentZeros),
 		       "absent boot-args ignore zero default values and remain enabled");
 
-		// End-to-end FB 30-bit/8-bit coupling when desktopMetal is gated off on a 10-bpc sink.
+		// End-to-end FB 30-bit/8-bit and scaled HiDPI coupling when desktopMetal is gated off.
 		const bool allow30WhenMetalOff = desktop_metal_accel_allowed(g) && fb30_allowed(true, 10u, 10u);
 		expect(!allow30WhenMetalOff, "gated-off desktop Metal forces allow30=false even on 10-bpc sink/link");
 		expect_u("gated-off desktop Metal caps color link bpc at 8",
@@ -1737,6 +1738,29 @@ int main() {
 		expect(std::strcmp(pixelFormatsList(allow30WhenMetalOff), kPixelFmt32) == 0 &&
 		       pixelFormatsList(allow30WhenMetalOff)[std::strlen(kPixelFmt32) + 1u] == '\0',
 		       "gated-off desktop Metal exposes only IO32BitDirectPixels");
+
+		const bool allowScaledFullMetal =
+		    desktop_metal_accel_allowed(defaultFullMetal) && scaler_enabled(false, 1u);
+		const bool allowScaledMetalOffDefault =
+		    desktop_metal_accel_allowed(g) && scaler_enabled(false, 1u);
+		const bool allowScaledMetalOffExplicit =
+		    desktop_metal_accel_allowed(g) && scaler_enabled(true, 1u);
+		const bool allowScaledKillSwitch =
+		    desktop_metal_accel_allowed(defaultFullMetal) && scaler_enabled(true, 0u);
+		expect(allowScaledFullMetal,
+		       "default Full-Metal boot with absent garnet-scaler permits scaled HiDPI");
+		expect(!allowScaledMetalOffDefault && !allowScaledMetalOffExplicit,
+		       "gated-off desktop Metal disables scaled HiDPI even with default-on or garnet-scaler=1");
+		expect(!allowScaledKillSwitch,
+		       "garnet-scaler=0 disables scaled HiDPI on Full-Metal boot");
+
+		ModeTable metalOffTbl {};
+		uint8_t dummyEdid2[128] {};
+		buildModeTable(dummyEdid2, 0u, 3840u, 2160u, 3840u * 4u, &metalOffTbl,
+		               2720000000ULL, false, false, true, kMaxFullBarConsoleApertureBytes,
+		               false, allowScaledMetalOffDefault);
+		expect(!metalOffTbl.allowScaledModes,
+		       "buildModeTable keeps allowScaledModes=false when desktop Metal is gated off");
 	}
 
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);

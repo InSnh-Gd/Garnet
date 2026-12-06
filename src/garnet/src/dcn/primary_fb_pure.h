@@ -17,7 +17,8 @@ constexpr uint32_t kDetailedTimingModeIdBit = 0x80000000u;
 // (bit 31 stays 0 so it never collides with CoreDisplay's 0x80001xxx installed IDs).
 constexpr uint32_t kBuiltinHdrModeFlag = 0x00010000u;
 
-// IODisplayScalerInformation limits published when opt-in `garnet-scaler=1` is active:
+// IODisplayScalerInformation limits published when scaled HiDPI is active
+// (default ON when desktop Metal is backed; `garnet-scaler=0` disables):
 // up/down-sampling up to 7680x4320 (covers scale-resolutions-4k through 6720x3780 plus 5K/6K/8K),
 // without StretchOnly (0x1), Inset (0x10), or Rotate (0x20).
 constexpr uint32_t kScalerMaxHorizontalPixels = 7680u;
@@ -200,7 +201,7 @@ constexpr bool fb30_enabled(bool present, uint32_t value) {
 constexpr uint32_t kDesktopMetalMinStage = 17u;
 
 // Boot-arg and runtime boot-sequencer inputs controlling whether WindowServer desktop
-// Metal acceleration is available to back 30-bit FB / kDisplayModeAcceleratorBackedFlag.
+// Metal acceleration is available to back 30-bit FB / scaled HiDPI / kDisplayModeAcceleratorBackedFlag.
 struct DesktopMetalGateIn {
 	bool     safeMode;
 	bool     garnetMetalPresent;
@@ -243,10 +244,10 @@ constexpr bool hdr10_enabled(bool present, uint32_t value) {
 	return !present || value != 0u;
 }
 
-// Boot-arg `garnet-scaler` (default OFF; opt-in `garnet-scaler=1` publishes kIOFBScalerInfoKey
-// and accepts CoreDisplay scale-resolutions-4k scaled detailed timings).
+// Boot-arg `garnet-scaler` (default ON unless explicitly set to 0; publishes kIOFBScalerInfoKey
+// and accepts CoreDisplay scale-resolutions-4k scaled detailed timings when desktop Metal is backed).
 constexpr bool scaler_enabled(bool present, uint32_t value) {
-	return present && value != 0u;
+	return !present || value != 0u;
 }
 
 // Expose depth index 1 (ARGB2101010) only when gated on and both sink and live/upgradable link carry >=10 bpc.
