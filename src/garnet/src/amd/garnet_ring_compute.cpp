@@ -11,6 +11,11 @@ namespace amdgpu {
 
 namespace {
 
+// Guarded strictly by gKcqRingLock; tracks last successfully queued KCQ submit
+// to allow on-chip CS_PARTIAL_FLUSH for back-to-back same-session/same-VMID submits.
+uint32_t gKcqLastSessionId = 0u;
+uint32_t gKcqLastVmid      = 0u;
+
 uint32_t kcq_ring_write_locked(ComputeQueue &cq, const uint32_t *src, uint32_t dwords) {
     uint32_t *ring = static_cast<uint32_t *>(cq.ring_cpu);
     const uint32_t mask = cq.ring_ptr_mask;
@@ -111,14 +116,24 @@ IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, co
         taggedSeq = seq_with_ring(nextRaw, true);
 
         uint32_t k = 0u;
-        // MEC MQD enables UNORD_DISPATCH=1: wait for the previous KCQ submit's EOP fence
-        // (Linux gfx_v12_0_ring_emit_pipeline_sync) before ACQUIRE_MEM invalidates GL1/GLV/GL2
-        // and before launching new IBs so consecutive MEC submits never overlap.
+        // MEC MQD enables UNORD_DISPATCH=1: serialize consecutive submits before ACQUIRE_MEM
+        // invalidates GL1/GLV/GL2. Consecutive same-session/same-VMID submits with no external
+        // waits drain compute waves on-chip via CS_PARTIAL_FLUSH; cross-session, cross-VMID,
+        // post-recovery, or wait-bearing submits keep full WAIT_REG_MEM64 isolation.
         if (prevEmitted > retired) {
-            if (k + GARNET_PM4_WAIT_REG_MEM64_DW > 448u) return kIOReturnBadArgument;
-            const uint32_t pn = garnet_pm4_wait_reg_mem64(pkt + k, seqAddr, prevEmitted);
-            if (pn == 0u) return kIOReturnBadArgument;
-            k += pn;
+            if (garnet_kcq_can_use_onchip_pipe_sync(prevEmitted, retired,
+                                                    gKcqLastSessionId, s->id,
+                                                    gKcqLastVmid, vmid, nWaits)) {
+                if (k + GARNET_PM4_CS_PARTIAL_FLUSH_DW > 448u) return kIOReturnBadArgument;
+                const uint32_t pn = garnet_pm4_cs_partial_flush(pkt + k);
+                if (pn == 0u) return kIOReturnBadArgument;
+                k += pn;
+            } else {
+                if (k + GARNET_PM4_WAIT_REG_MEM64_DW > 448u) return kIOReturnBadArgument;
+                const uint32_t pn = garnet_pm4_wait_reg_mem64(pkt + k, seqAddr, prevEmitted);
+                if (pn == 0u) return kIOReturnBadArgument;
+                k += pn;
+            }
         }
         for (uint32_t i = 0u; i < nWaits; ++i) {
             if (k + GARNET_PM4_WAIT_REG_MEM64_DW > 448u) return kIOReturnBadArgument;
@@ -160,6 +175,8 @@ IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, co
         const IOReturn prc = kcq_ring_put_locked(pkt, k);
         if (prc != kIOReturnSuccess) return prc;
 
+        gKcqLastSessionId = s->id;
+        gKcqLastVmid      = vmid;
         __atomic_store_n(&gKcqEmitted, nextRaw, __ATOMIC_RELEASE);
         __atomic_fetch_add(&gKcqSubmitCount, 1ull, __ATOMIC_RELAXED);
         rdna4native::g2::owner_note(gKcqOwners, nextRaw, static_cast<uint8_t>(s->slot), s->id,
@@ -312,6 +329,8 @@ IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) 
     const char *failTag = nullptr;
     {
         ScopedLock rl(gKcqRingLock);
+        gKcqLastSessionId = 0u;
+        gKcqLastVmid      = 0u;
         ++gKcqResetStat.attempts;
         emitted = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
 

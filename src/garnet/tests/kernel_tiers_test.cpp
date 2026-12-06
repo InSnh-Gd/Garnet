@@ -335,6 +335,21 @@ static void test_timeline_monotonic_export_hol_dos_and_pm4() {
           acqGfx[8] == 0xC0004200u && acqGfx[9] == 0u,
           "PM4 ACQUIRE_MEM encodes GFX12 GCR_CNTL 0x0c3b1 on MEC and appends PFP_SYNC_ME on KGQ");
 
+    uint32_t csFlush[GARNET_PM4_CS_PARTIAL_FLUSH_DW]{};
+    check(garnet_pm4_cs_partial_flush(nullptr) == 0u &&
+          garnet_pm4_cs_partial_flush(csFlush) == GARNET_PM4_CS_PARTIAL_FLUSH_DW &&
+          csFlush[0] == 0xC0004600u && csFlush[1] == 0x00000407u,
+          "PM4 EVENT_WRITE(CS_PARTIAL_FLUSH) encodes {0xC0004600, 0x00000407}");
+
+    check(garnet_kcq_can_use_onchip_pipe_sync(10ull, 9ull, 42u, 42u, 3u, 3u, 0u) &&
+          !garnet_kcq_can_use_onchip_pipe_sync(9ull, 9ull, 42u, 42u, 3u, 3u, 0u) &&
+          !garnet_kcq_can_use_onchip_pipe_sync(10ull, 9ull, 42u, 42u, 3u, 3u, 1u) &&
+          !garnet_kcq_can_use_onchip_pipe_sync(10ull, 9ull, 0u, 0u, 3u, 3u, 0u) &&
+          !garnet_kcq_can_use_onchip_pipe_sync(10ull, 9ull, 42u, 42u, 0u, 0u, 0u) &&
+          !garnet_kcq_can_use_onchip_pipe_sync(10ull, 9ull, 42u, 43u, 3u, 3u, 0u) &&
+          !garnet_kcq_can_use_onchip_pipe_sync(10ull, 9ull, 42u, 42u, 3u, 4u, 0u),
+          "KCQ on-chip CS_PARTIAL_FLUSH allowed ONLY for consecutive same-session same-VMID nWaits==0 submits");
+
     TimelineTestHarness h;
     h.setup();
 
@@ -384,6 +399,12 @@ static void test_timeline_monotonic_export_hol_dos_and_pm4() {
     check(h.mgr.importHandle(kSessB, 501u, false, token, &importedH, &importedV) == kIOReturnSuccess &&
           importedH != 0u && importedV == 35ull,
           "same-UID session B imports timeline and sees value 35");
+    constexpr uint64_t kSessWs = 0x8800ull;
+    uint32_t wsImportedH = 0u;
+    uint64_t wsImportedV = 0ull;
+    check(h.mgr.importHandle(kSessWs, 88u, true, token, &wsImportedH, &wsImportedV) == kIOReturnSuccess &&
+          wsImportedH != 0u && wsImportedV == 35ull,
+          "WindowServer bringup session (uid 88, isWsOrAdmin=true) imports cross-UID producer timeline");
 
     // 3. HoL-DoS Prevention: Session A submits waiting on unsignaled future CPU value (100).
     //    MUST NOT emit GPU WAIT_REG_MEM64 onto shared ring; MUST defer in SW queue!

@@ -147,6 +147,30 @@ static inline uint32_t garnet_pm4_acquire_mem_sync(uint32_t *out, uint32_t cap, 
     return need;
 }
 
+#define GARNET_PM4_CS_PARTIAL_FLUSH_DW 2u
+
+static inline uint32_t garnet_pm4_cs_partial_flush(uint32_t out[GARNET_PM4_CS_PARTIAL_FLUSH_DW]) {
+    if (!out) return 0u;
+    out[0] = (3u << 30) | (0u << 16) | (0x46u << 8); /* 0xC0004600: PACKET3(EVENT_WRITE, 0) */
+    out[1] = 7u | (4u << 8);                         /* 0x00000407: CS_PARTIAL_FLUSH | EVENT_INDEX=4 */
+    return GARNET_PM4_CS_PARTIAL_FLUSH_DW;
+}
+
+static inline bool garnet_kcq_can_use_onchip_pipe_sync(uint64_t prev_emitted,
+                                                       uint64_t retired,
+                                                       uint32_t prev_session_id,
+                                                       uint32_t cur_session_id,
+                                                       uint32_t prev_vmid,
+                                                       uint32_t cur_vmid,
+                                                       uint32_t n_waits) {
+    return prev_emitted > retired &&
+           n_waits == 0u &&
+           prev_session_id != 0u &&
+           prev_vmid != 0u &&
+           prev_session_id == cur_session_id &&
+           prev_vmid == cur_vmid;
+}
+
 /* ---- Pure timeline syncobj slab ---- */
 
 struct GarnetTimelineObj {
