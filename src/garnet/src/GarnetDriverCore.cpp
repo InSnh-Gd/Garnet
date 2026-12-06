@@ -694,7 +694,10 @@ void rdna4_sdmadcc_default(void) {
                 const uint32_t target = rdna4_sdma_dcc_cleared(before);
                 d->mmioWrite32(reg0, target);
                 gSdmaDccDefaultDone = true;
-                (void)d->mmioRead32(reg0);
+                const uint32_t rb0 = d->mmioRead32(reg0);
+                RDNA4LOG("sdmadcc: DEFAULT SDMA0_DCC_CNTL %#010x -> %#010x (mask %#x), read back %#010x %s",
+                         before, target, (unsigned)RDNA4_DCC_NOPTE_COMP_EN_MASK, rb0,
+                         (rb0 == target) ? "MATCH" : "MISMATCH");
             }
             if (dev.ip.isResolved(amdgpu::IPBlock::SDMA1)) {
                 const uint32_t reg1 = gcBase0 + RDNA4_SDMA1_DCC_CNTL_OFF;
@@ -706,7 +709,10 @@ void rdna4_sdmadcc_default(void) {
                     }
                     const uint32_t target1 = rdna4_sdma_dcc_cleared(before1);
                     d->mmioWrite32(reg1, target1);
-                    (void)d->mmioRead32(reg1);
+                    const uint32_t rb1 = d->mmioRead32(reg1);
+                    RDNA4LOG("sdmadcc: DEFAULT SDMA1_DCC_CNTL %#010x -> %#010x (mask %#x), read back %#010x %s",
+                             before1, target1, (unsigned)RDNA4_DCC_NOPTE_COMP_EN_MASK, rb1,
+                             (rb1 == target1) ? "MATCH" : "MISMATCH");
                 }
             }
         }

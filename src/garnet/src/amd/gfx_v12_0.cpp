@@ -349,6 +349,12 @@ gfx_init_compute_vmid(const DeviceContext &dev)
         return kIOReturnNotReady;
     }
 
+    // RDNA 4 default per-VMID apertures (SHARED=0x1, PRIVATE=0x2) so FLAT_*
+    // addresses in low GPU VA space [0x0000_xxxx_xxxx] do not alias LDS/scratch.
+    constexpr uint32_t kDefaultSHMemBases =
+        (0x1u << SH_MEM_BASES__SHARED_BASE__SHIFT) |
+        (0x2u << SH_MEM_BASES__PRIVATE_BASE__SHIFT);
+
     const uint32_t shCfgReg  = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::SH_MEM_CONFIG, GFXRegs::SH_MEM_CONFIG);
     const uint32_t shBaseReg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::SH_MEM_BASES,  GFXRegs::SH_MEM_BASES);
     const uint32_t spiReg    = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::SPI_GDBG_PER_VMID_CNTL, GFXRegs::SPI_GDBG_PER_VMID_CNTL);
@@ -356,10 +362,12 @@ gfx_init_compute_vmid(const DeviceContext &dev)
     for (uint32_t vmid = 8u; vmid < 16u; ++vmid) {
         gfx_select_me_pipe_q(dev, 0u, 0u, 0u, vmid);
         WREG32(dev, shCfgReg,  kDefaultSHMemConfig);
-        WREG32(dev, shBaseReg, 0u);
+        WREG32(dev, shBaseReg, kDefaultSHMemBases);
         WREG32(dev, spiReg,    SPI_GDBG_PER_VMID_CNTL__TRAP_EN_MASK);
     }
     gfx_select_me_pipe_q(dev, 0u, 0u, 0u, 0u);
+    GFX_LOG("init_compute_vmid: VMIDs 8..15 SH_MEM_CONFIG@%#x=%#010x SH_MEM_BASES@%#x=%#010x",
+            shCfgReg, kDefaultSHMemConfig, shBaseReg, kDefaultSHMemBases);
     return kIOReturnSuccess;
 }
 
@@ -387,14 +395,21 @@ gfx_constants_init(const DeviceContext &dev, GFXConfig &cfg)
     r = gfx_get_cu_info(dev, cfg);
     if (r != kIOReturnSuccess) return r;
 
+    constexpr uint32_t kDefaultSHMemBases =
+        (0x1u << SH_MEM_BASES__SHARED_BASE__SHIFT) |
+        (0x2u << SH_MEM_BASES__PRIVATE_BASE__SHIFT);
     const uint32_t shCfgReg  = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::SH_MEM_CONFIG, GFXRegs::SH_MEM_CONFIG);
     const uint32_t shBaseReg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::SH_MEM_BASES,  GFXRegs::SH_MEM_BASES);
-    for (uint32_t vmid = 0u; vmid < 16u; ++vmid) {
+    for (uint32_t vmid = 0u; vmid < 8u; ++vmid) {
         gfx_select_me_pipe_q(dev, 0u, 0u, 0u, vmid);
-        WREG32(dev, shCfgReg,  kDefaultSHMemConfig);
-        WREG32(dev, shBaseReg, 0u);
+        WREG32(dev, shCfgReg, kDefaultSHMemConfig);
+        if (vmid != 0u) {
+            WREG32(dev, shBaseReg, kDefaultSHMemBases);
+        }
     }
     gfx_select_me_pipe_q(dev, 0u, 0u, 0u, 0u);
+    GFX_LOG("constants_init: VMIDs 0..7 SH_MEM_CONFIG@%#x=%#010x, VMIDs 1..7 SH_MEM_BASES@%#x=%#010x",
+            shCfgReg, kDefaultSHMemConfig, shBaseReg, kDefaultSHMemBases);
 
     r = gfx_init_compute_vmid(dev);
     if (r != kIOReturnSuccess) return r;

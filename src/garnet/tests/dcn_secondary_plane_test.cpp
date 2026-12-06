@@ -55,8 +55,15 @@ struct MockPlaneHw {
 	bool drainTimeout = false;
 	bool domainStartsOff = false;
 	uint32_t detLatchDelayUs = 0u;
+	uint32_t flipLatchDelayUs = 0u;
+	uint32_t earliestLatchDelayUs = 0u;
+	uint32_t dpgLatchDelayUs = 0u;
 	uint32_t detSecSegs = 3u;
 	uint32_t elapsedUs = 0u;
+	uint32_t sleepStepCount = 0u;
+	uint64_t pendingFlipTargetMc = 0ULL;
+	uint32_t flipWriteStartUs = 0u;
+	uint32_t dpgWriteStartUs = 0u;
 
 	static uint64_t key(uint32_t seg, uint32_t off) {
 		return (static_cast<uint64_t>(seg) << 32) | off;
@@ -109,6 +116,10 @@ struct MockPlaneHw {
 		regs[key(2u, rdna4det::kSeg2Det0Ctrl + primaryPipe)] = (priSegs << 8) | priSegs;
 		detSecSegs = detSec;
 		elapsedUs = 0u;
+		sleepStepCount = 0u;
+		pendingFlipTargetMc = 0ULL;
+		flipWriteStartUs = 0u;
+		dpgWriteStartUs = 0u;
 		regs[key(2u, rdna4det::kSeg2Det0Ctrl + pipe)] = (detLatchDelayUs > 0u) ? detSec : ((detSec << 8) | detSec);
 
 		regs[key(2u, kSeg2Hubp0Cntl + hb)] = kHubpNoOutstandingReq;
@@ -123,14 +134,35 @@ struct MockPlaneHw {
 		return rdna4secplane::PlaneHw {
 			this,
 			[](void *c, uint32_t seg, uint32_t off) -> uint32_t {
+				using namespace rdna4secplane;
 				auto *m = static_cast<MockPlaneHw *>(c);
 				if (seg == 2u && off == rdna4dcn_hazard::kSeg2OdmMemPwrCtrl2) {
 					++m->hazardTouches;
 					return 0xFFFFFFFFu;
 				}
+				const uint32_t hb = m->pipe * kSeg2HubpStride;
+				const uint32_t dpgB = m->otg * kSeg2DpgStride;
 				if (seg == 2u && off == rdna4det::kSeg2Det0Ctrl + m->pipe &&
 				    m->detLatchDelayUs > 0u && m->elapsedUs >= m->detLatchDelayUs) {
 					m->regs[key(seg, off)] = (m->detSecSegs << 8) | m->detSecSegs;
+				}
+				if (seg == 2u && off == kSeg2HubpReq0FlipCtrl + hb &&
+				    !m->flipStuck && m->flipLatchDelayUs > 0u &&
+				    m->elapsedUs >= m->flipWriteStartUs + m->flipLatchDelayUs) {
+					m->regs[key(seg, off)] = 0u;
+				}
+				if (seg == 2u && (off == kSeg2HubpReq0EarliestLo + hb || off == kSeg2HubpReq0EarliestHi + hb) &&
+				    !m->earliestMismatch && m->earliestLatchDelayUs > 0u &&
+				    m->elapsedUs >= m->flipWriteStartUs + m->earliestLatchDelayUs) {
+					m->regs[key(2u, kSeg2HubpReq0EarliestLo + hb)] =
+					    static_cast<uint32_t>(m->pendingFlipTargetMc & 0xFFFFFFFFULL);
+					m->regs[key(2u, kSeg2HubpReq0EarliestHi + hb)] =
+					    static_cast<uint32_t>((m->pendingFlipTargetMc >> 32) & 0xFFFFULL);
+				}
+				if (seg == 2u && off == kSeg2Dpg0Status + dpgB &&
+				    !m->dpgPendingStuck && m->dpgLatchDelayUs > 0u &&
+				    m->elapsedUs >= m->dpgWriteStartUs + m->dpgLatchDelayUs) {
+					m->regs[key(seg, off)] = 0u;
 				}
 				auto it = m->regs.find(key(seg, off));
 				return (it != m->regs.end()) ? it->second : 0u;
@@ -187,10 +219,14 @@ struct MockPlaneHw {
 				if (seg == 2u && off == kSeg2HubpReq0PriAddrLo + hb) {
 					m->regs[key(seg, off)] = val;
 					const uint32_t hi = m->regs[key(2u, kSeg2HubpReq0PriAddrHi + hb)];
-					if (m->flipStuck) {
+					m->pendingFlipTargetMc = (static_cast<uint64_t>(hi & 0xFFFFu) << 32) | val;
+					m->flipWriteStartUs = m->elapsedUs;
+					if (m->flipStuck || m->flipLatchDelayUs > 0u) {
 						m->regs[key(2u, kSeg2HubpReq0FlipCtrl + hb)] = kFlipPendingMask;
 					} else {
 						m->regs[key(2u, kSeg2HubpReq0FlipCtrl + hb)] = 0u;
+					}
+					if (!m->flipStuck && m->earliestLatchDelayUs == 0u) {
 						if (m->earliestMismatch) {
 							m->regs[key(2u, kSeg2HubpReq0EarliestLo + hb)] = val ^ 0x10000u;
 							m->regs[key(2u, kSeg2HubpReq0EarliestHi + hb)] = hi;
@@ -210,7 +246,9 @@ struct MockPlaneHw {
 				}
 				if (seg == 2u && off == kSeg2Dpg0Control + dpgB) {
 					m->regs[key(seg, off)] = val;
-					m->regs[key(2u, kSeg2Dpg0Status + dpgB)] = m->dpgPendingStuck ? kDpgPendingMask : 0u;
+					m->dpgWriteStartUs = m->elapsedUs;
+					m->regs[key(2u, kSeg2Dpg0Status + dpgB)] =
+					    (m->dpgPendingStuck || (val == 0u && m->dpgLatchDelayUs > 0u)) ? kDpgPendingMask : 0u;
 					return true;
 				}
 				if (seg == 3u && off == kSeg3Mpcc0Control + mb) {
@@ -222,7 +260,9 @@ struct MockPlaneHw {
 				return true;
 			},
 			[](void *c, uint32_t us) {
-				static_cast<MockPlaneHw *>(c)->elapsedUs += us;
+				auto *m = static_cast<MockPlaneHw *>(c);
+				m->elapsedUs += us;
+				if (us >= 1000u) ++m->sleepStepCount;
 			},
 		};
 	}
@@ -453,16 +493,25 @@ void test_flip_and_blank() {
 	mock.drainTimeout = true;
 	expect(!set_secondary_plane_blank(mock.hw(), 1u, true), "blank fails closed if NO_OUTSTANDING_REQ times out");
 
-	// Step 6c: secondary DET_SIZE_CURRENT starting at 0 and latching 17 ms later (60 Hz VUPDATE)
-	// must pass via polling rather than failing single-shot DetBudgetMismatch.
+	// Steps 6a/6b/6c/7 and flip_secondary_plane: 25 ms delayed VUPDATE latches (> old 20 ms cap)
+	// must all succeed within the 50 ms adaptive budget using 1 ms sleep steps.
 	MockPlaneHw delayed;
-	delayed.detLatchDelayUs = 17000u;
+	delayed.flipLatchDelayUs = 25000u;
+	delayed.earliestLatchDelayUs = 28000u;
+	delayed.detLatchDelayUs = 30000u;
+	delayed.dpgLatchDelayUs = 25000u;
 	delayed.init(1u, 1u, /*primaryPipe=*/0u, /*detPri=*/10u, /*detSec=*/6u);
 	BringupConfig delayedCfg = makeValidConfig(1u, 1u);
 	delayedCfg.plannedDetSegs = 6u;
 	const BringupResult dr = bringup_secondary_plane(delayed.hw(), delayedCfg);
-	expect(dr.status == Status::Ok && dr.observedDetCur == 6u,
-	       "Step 6c polls DET_SIZE_CURRENT across delayed 60 Hz VUPDATE latch");
+	expect(dr.status == Status::Ok && dr.observedDetCur == 6u &&
+	       dr.observedEarliestMc == delayedCfg.buffers.mcA && delayed.sleepStepCount >= 40u,
+	       "Steps 6a/6b/6c/7 adaptively poll delayed 25+ ms VUPDATE latches within 50 ms budget");
+
+	const uint32_t sleepsBeforeFlip = delayed.sleepStepCount;
+	expect(flip_secondary_plane(delayed.hw(), 1u, delayedCfg.buffers.mcB) &&
+	       delayed.sleepStepCount > sleepsBeforeFlip,
+	       "flip_secondary_plane adaptively polls delayed 28 ms flip within 50 ms budget");
 }
 
 } // namespace

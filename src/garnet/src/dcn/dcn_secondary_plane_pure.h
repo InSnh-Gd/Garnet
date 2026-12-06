@@ -23,6 +23,7 @@ constexpr uint32_t kMaxPitchBytes       = 65536u;
 constexpr uint64_t kMaxFrameBytes       = 256ULL << 20;
 constexpr uint32_t kDefaultRefClkKhz    = 100000u;
 constexpr uint32_t kPollMaxIters        = 2000u; // 20 ms at 10 us/step
+constexpr uint32_t kVupdateFastPollUs   = 2000u; // 10 us fast phase before 1 ms sleep phase
 constexpr uint32_t kLockPollIters       = 100u;
 constexpr uint32_t kUnderflowDwellUs    = 1000u;
 
@@ -209,6 +210,19 @@ inline uint32_t safe_rd(const PlaneHw &hw, uint32_t segIdx, uint32_t off) {
 inline bool safe_wr(const PlaneHw &hw, uint32_t segIdx, uint32_t off, uint32_t val) {
 	if (!hw.wrSeg || is_hazard_seg(segIdx, off)) return false;
 	return hw.wrSeg(hw.cookie, segIdx, off, val);
+}
+
+// Adaptive VUPDATE poll: 10 us fast phase for the first 2 ms, then 1000 us sleep
+// phase up to kDetPollBudgetUs (50 ms = ~3 frames at 60 Hz).
+template <typename Pred>
+inline bool poll_vupdate_adaptive(const PlaneHw &hw, Pred &&ready) {
+	for (uint32_t elapsed = 0u; ; ) {
+		if (ready()) return true;
+		if (elapsed >= rdna4det::kDetPollBudgetUs) return false;
+		const uint32_t step = (elapsed < kVupdateFastPollUs) ? 10u : 1000u;
+		if (hw.delayUs) hw.delayUs(hw.cookie, step);
+		elapsed += step;
+	}
 }
 
 inline bool ranges_overlap(uint64_t aStart, uint64_t aLen, uint64_t bStart, uint64_t bLen) {
@@ -688,48 +702,29 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &hw, const BringupCon
 	commitOk &= safe_wr(hw, 2u, kSeg2Otg0MasterLock + ob, 0u);
 	if (!commitOk) return fail(Status::ProgrammingFailed);
 
-	// 6a. Verify FLIP_PENDING == 0.
-	bool flipSettled = false;
-	for (uint32_t i = 0u; i < kPollMaxIters; ++i) {
+	// 6a. Verify FLIP_PENDING == 0 (50 ms adaptive poll across VUPDATE).
+	const bool flipSettled = poll_vupdate_adaptive(hw, [&]() {
 		const uint32_t fc = safe_rd(hw, 2u, kSeg2HubpReq0FlipCtrl + hb);
-		if (fc != 0xFFFFFFFFu && (fc & kFlipPendingMask) == 0u) {
-			flipSettled = true;
-			break;
-		}
-		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
-	}
+		return fc != 0xFFFFFFFFu && (fc & kFlipPendingMask) == 0u;
+	});
 	if (!flipSettled) return fail(Status::FlipPendingTimeout);
 
-	// 6b. Verify EARLIEST_INUSE == mcA.
-	bool earliestOk = false;
-	for (uint32_t i = 0u; i < kPollMaxIters; ++i) {
+	// 6b. Verify EARLIEST_INUSE == mcA (50 ms adaptive poll across VUPDATE).
+	const bool earliestOk = poll_vupdate_adaptive(hw, [&]() {
 		const uint32_t lo = safe_rd(hw, 2u, kSeg2HubpReq0EarliestLo + hb);
 		const uint32_t hi = safe_rd(hw, 2u, kSeg2HubpReq0EarliestHi + hb);
-		if (lo != 0xFFFFFFFFu && hi != 0xFFFFFFFFu) {
-			const uint64_t curMc = (static_cast<uint64_t>(hi & 0xFFFFu) << 32) | lo;
-			res.observedEarliestMc = curMc;
-			if (curMc == cfg.buffers.mcA) {
-				earliestOk = true;
-				break;
-			}
-		}
-		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
-	}
+		if (lo == 0xFFFFFFFFu || hi == 0xFFFFFFFFu) return false;
+		const uint64_t curMc = (static_cast<uint64_t>(hi & 0xFFFFu) << 32) | lo;
+		res.observedEarliestMc = curMc;
+		return curMc == cfg.buffers.mcA;
+	});
 	if (!earliestOk) return fail(Status::EarliestMismatch);
 
 	// 6c. Poll DET_CUR up to kDetPollBudgetUs (50 ms = ~3 frames @ 60 Hz) so a newly enabled
 	// secondary OTG has time to latch DET_SIZE_CURRENT on VUPDATE with CONFIG_ERROR == 0.
-	bool detOk = false;
-	for (uint32_t elapsed = 0u; ; ) {
-		if (verify_det_within_budget(hw, cfg.pipe, cfg.plannedDetSegs, &res.observedDetCur)) {
-			detOk = true;
-			break;
-		}
-		if (elapsed >= rdna4det::kDetPollBudgetUs) break;
-		const uint32_t step = (elapsed < 1000u) ? 10u : 1000u;
-		if (hw.delayUs) hw.delayUs(hw.cookie, step);
-		elapsed += step;
-	}
+	const bool detOk = poll_vupdate_adaptive(hw, [&]() {
+		return verify_det_within_budget(hw, cfg.pipe, cfg.plannedDetSegs, &res.observedDetCur);
+	});
 	if (!detOk) {
 		return fail(Status::DetBudgetMismatch);
 	}
@@ -759,19 +754,14 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &hw, const BringupCon
 		return fail(Status::UnderflowDetected);
 	}
 
-	// 7. Disable DPG and confirm DPG_DOUBLE_BUFFER_PENDING == 0.
+	// 7. Disable DPG and confirm DPG_DOUBLE_BUFFER_PENDING == 0 (50 ms adaptive poll).
 	if (!safe_wr(hw, 2u, kSeg2Dpg0Control + dpgB, 0u)) {
 		return fail(Status::DpgPendingTimeout);
 	}
-	bool dpgClear = false;
-	for (uint32_t i = 0u; i < kPollMaxIters; ++i) {
+	const bool dpgClear = poll_vupdate_adaptive(hw, [&]() {
 		const uint32_t st = safe_rd(hw, 2u, kSeg2Dpg0Status + dpgB);
-		if (st != 0xFFFFFFFFu && (st & kDpgPendingMask) == 0u) {
-			dpgClear = true;
-			break;
-		}
-		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
-	}
+		return st != 0xFFFFFFFFu && (st & kDpgPendingMask) == 0u;
+	});
 	if (!dpgClear) return fail(Status::DpgPendingTimeout);
 
 	res.status = Status::Ok;
@@ -789,18 +779,17 @@ inline bool flip_secondary_plane(const PlaneHw &hw, uint32_t pipe, uint64_t targ
 	    !safe_wr(hw, 2u, kSeg2HubpReq0PriAddrLo + hb, static_cast<uint32_t>(targetMc & 0xFFFFFFFFULL))) {
 		return false;
 	}
-	for (uint32_t i = 0u; i < kPollMaxIters; ++i) {
+	return poll_vupdate_adaptive(hw, [&]() {
 		const uint32_t fc = safe_rd(hw, 2u, kSeg2HubpReq0FlipCtrl + hb);
 		const uint32_t lo = safe_rd(hw, 2u, kSeg2HubpReq0EarliestLo + hb);
 		const uint32_t hi = safe_rd(hw, 2u, kSeg2HubpReq0EarliestHi + hb);
-		if (fc != 0xFFFFFFFFu && (fc & kFlipPendingMask) == 0u &&
-		    lo != 0xFFFFFFFFu && hi != 0xFFFFFFFFu) {
-			const uint64_t cur = (static_cast<uint64_t>(hi & 0xFFFFu) << 32) | lo;
-			if (cur == targetMc) return true;
+		if (fc == 0xFFFFFFFFu || (fc & kFlipPendingMask) != 0u ||
+		    lo == 0xFFFFFFFFu || hi == 0xFFFFFFFFu) {
+			return false;
 		}
-		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
-	}
-	return false;
+		const uint64_t cur = (static_cast<uint64_t>(hi & 0xFFFFu) << 32) | lo;
+		return cur == targetMc;
+	});
 }
 
 inline bool set_secondary_plane_blank(const PlaneHw &hw, uint32_t pipe, bool blank) {

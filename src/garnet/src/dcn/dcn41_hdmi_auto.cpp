@@ -256,7 +256,15 @@ bool probe_secondary_hdmi_sink(const rdna4hdmiauto::SecondaryRoute &cand,
 	*scdcOut = rdna4hdmiauto::ScdcProbe {};
 	*modeOut = rdna4hdmiauto::HdmiNegotiatedMode {};
 
-	const uint32_t es = dcn_ddc_edid_read(cand.ddcLine, edid);
+	uint32_t es = RDNA4DR_BUSY;
+	{
+		rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+		if (!txn.ok) {
+			modeOut->reason = rdna4hdmiauto::Reason::Busy;
+			return false;
+		}
+		es = dcn_ddc_edid_read(cand.ddcLine, edid);
+	}
 	if (es != RDNA4DR_OK || !rdna4edidmodes::baseBlockValid(edid)) {
 		RDNA4LOG("dual-display: DDC%u EDID read failed (status %u)", cand.ddcLine, es);
 		modeOut->reason = rdna4hdmiauto::Reason::BadEdid;

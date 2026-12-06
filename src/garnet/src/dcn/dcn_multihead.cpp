@@ -106,14 +106,16 @@ bool dpMstLatchedOn() {
 	return rdna4multi::mst_latch_is_on(l);
 }
 
-rdna4multi::MallProfile activeMallProfile(GarnetDriver *owner) {
+namespace {
+
+rdna4multi::MallProfile mall_profile_from_snapshot(GarnetDriver *owner,
+                                                   const rdna4dal::ClockSnapshot *snap) {
 	const amdgpu::AsicInfo *asic = amdgpu::asic_current();
 	if (!asic) return rdna4multi::MallProfile {};
 
 	uint32_t channels = 0u;
-	rdna4dal::ClockSnapshot snap {};
-	if (dcn_dal_clock_snapshot(&snap) && snap.umcChannels >= 2u) {
-		channels = snap.umcChannels;
+	if (snap && snap->umcChannels >= 2u) {
+		channels = snap->umcChannels;
 	} else if (owner && owner->deviceContext()) {
 		const auto *dev = owner->deviceContext();
 		channels = rdna4multi::fallback_umc_channels(asic->id, dev->pciDeviceId, dev->pciRevId);
@@ -122,19 +124,33 @@ rdna4multi::MallProfile activeMallProfile(GarnetDriver *owner) {
 	return rdna4multi::query_mall_profile(asic->id, channels);
 }
 
+} // namespace
+
+rdna4multi::MallProfile activeMallProfile(GarnetDriver *owner) {
+	rdna4dal::ClockSnapshot snap {};
+	const bool haveSnap = dcn_dal_clock_snapshot(&snap);
+	return mall_profile_from_snapshot(owner, haveSnap ? &snap : nullptr);
+}
+
 rdna4multi::MultiHeadPlan planMultiHeadTopology(GarnetDriver *owner,
                                                 const rdna4multi::DisplayRequest requests[rdna4multi::kMaxDisplays],
                                                 uint32_t requestCount,
                                                 uint32_t maxDispClkKhz,
                                                 uint32_t maxDppClkKhz,
                                                 uint32_t compbufSegs) {
+	rdna4dal::ClockSnapshot snap {};
+	const bool haveSnap = dcn_dal_refresh_clock_snapshot(owner, &snap);
+	const uint32_t dispCount = (haveSnap && snap.dispclk.count <= rdna4dal::kDpmMaxLevels) ? snap.dispclk.count : 0u;
+	const uint32_t dppCount  = (haveSnap && snap.dppclk.count  <= rdna4dal::kDpmMaxLevels) ? snap.dppclk.count  : 0u;
+
 	rdna4multi::AllocatorConfig cfg {};
-	cfg.maxDispClkKhz = maxDispClkKhz;
-	cfg.maxDppClkKhz = maxDppClkKhz ? maxDppClkKhz : rdna4multi::kSingleDppDefaultMaxClkKhz;
+	cfg.maxDispClkKhz = rdna4multi::resolve_max_clock_khz(maxDispClkKhz, snap.dispclk.kHz, dispCount, 0u);
+	cfg.maxDppClkKhz  = rdna4multi::resolve_max_clock_khz(maxDppClkKhz,  snap.dppclk.kHz,  dppCount,
+	                                                      rdna4multi::kSingleDppDefaultMaxClkKhz);
 	cfg.allowOdmCombine = odmCombineLatchedOn();
 	cfg.allowMst = dpMstLatchedOn();
 	cfg.compbufSegs = compbufSegs;
-	cfg.mall = activeMallProfile(owner);
+	cfg.mall = mall_profile_from_snapshot(owner, haveSnap ? &snap : nullptr);
 	return rdna4multi::allocate_pipes(requests, requestCount, cfg);
 }
 

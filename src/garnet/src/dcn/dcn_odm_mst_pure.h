@@ -262,6 +262,21 @@ inline uint32_t ceil_div_u32(uint64_t num, uint64_t den) {
 	return den ? static_cast<uint32_t>((num + den - 1ULL) / den) : 0u;
 }
 
+// Resolve a clock ceiling from explicit caller override -> live DPM level table -> fallback.
+inline uint32_t resolve_max_clock_khz(uint32_t explicitKhz,
+                                      const uint32_t *levelsKhz,
+                                      uint32_t levelCount,
+                                      uint32_t fallbackKhz) {
+	if (explicitKhz != 0u) return explicitKhz;
+	uint32_t best = 0u;
+	if (levelsKhz && levelCount > 0u) {
+		for (uint32_t i = 0u; i < levelCount; ++i) {
+			if (levelsKhz[i] > best) best = levelsKhz[i];
+		}
+	}
+	return best ? best : fallbackKhz;
+}
+
 inline uint32_t required_single_dpp_clk_khz(uint32_t pixelClockKhz) {
 	return ceil_div_u32(static_cast<uint64_t>(pixelClockKhz) * 103ULL, 100ULL);
 }

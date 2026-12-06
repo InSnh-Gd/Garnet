@@ -8,8 +8,8 @@
 #include <stdint.h>
 
 /* GC v12.0.0/12.0.1 BASE_IDX 0 dword offsets for SDMA0/1_DCC_CNTL. */
-#define RDNA4_SDMA0_DCC_CNTL_OFF        0x0D98u
-#define RDNA4_SDMA1_DCC_CNTL_OFF        0x0F98u
+#define RDNA4_SDMA0_DCC_CNTL_OFF        0x0034u
+#define RDNA4_SDMA1_DCC_CNTL_OFF        0x0634u
 
 /* SDMA0_DCC_CNTL bitmasks:
  *   bit 0      : DCC_FORCE_BYPASS

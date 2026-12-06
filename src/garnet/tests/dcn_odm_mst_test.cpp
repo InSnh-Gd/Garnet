@@ -510,6 +510,39 @@ void test_dp_mst_sideband_and_vcpi() {
 	       "MST allocation refused when garnet-mst != 1");
 }
 
+void test_live_clock_ceiling_resolution_4k120() {
+	const uint32_t dpmLevels[3] = { 600000u, 1400000u, 2000000u };
+	expect(rdna4multi::resolve_max_clock_khz(0u, dpmLevels, 3u, rdna4multi::kSingleDppDefaultMaxClkKhz) == 2000000u,
+	       "live DPM snapshot ceiling overrides conservative 1150 MHz default");
+	expect(rdna4multi::resolve_max_clock_khz(1800000u, dpmLevels, 3u, rdna4multi::kSingleDppDefaultMaxClkKhz) == 1800000u,
+	       "explicit non-zero caller clock ceiling wins over snapshot");
+	expect(rdna4multi::resolve_max_clock_khz(0u, nullptr, 0u, rdna4multi::kSingleDppDefaultMaxClkKhz) ==
+	           rdna4multi::kSingleDppDefaultMaxClkKhz,
+	       "absent snapshot falls back to conservative 1150 MHz default");
+
+	// 4K@120Hz primary (1188 MHz) + 1440p@60Hz secondary (248.88 MHz) with live 2000 MHz
+	// DISPCLK/DPPCLK must succeed in 1:1 bypass without requiring ODM combine.
+	rdna4multi::AllocatorConfig liveCfg {};
+	liveCfg.maxDispClkKhz = rdna4multi::resolve_max_clock_khz(0u, dpmLevels, 3u, 0u);
+	liveCfg.maxDppClkKhz  = rdna4multi::resolve_max_clock_khz(0u, dpmLevels, 3u, rdna4multi::kSingleDppDefaultMaxClkKhz);
+	liveCfg.allowOdmCombine = false;
+	liveCfg.compbufSegs = 1u;
+	liveCfg.mall = rdna4multi::query_mall_profile(amdgpu::AsicId::Navi48, 32u);
+
+	rdna4multi::DisplayRequest reqs[4] {};
+	reqs[0] = make_sst_req(1u, 0u, 3840u, 2160u, 1188000u, true, 0u);
+	reqs[1] = make_sst_req(2u, 1u, 2560u, 1440u, 248880u, false, 1u);
+	const auto livePlan = rdna4multi::allocate_pipes(reqs, 2u, liveCfg);
+	expect(livePlan.status == rdna4multi::AllocStatus::Ok && livePlan.totalPipesUsed == 2u &&
+	       !livePlan.heads[0].odmCombine && !livePlan.heads[1].odmCombine,
+	       "4K@120Hz + 1440p@60Hz succeeds without ODM when live 2000 MHz DPPCLK snapshot is populated");
+
+	// 4K@240Hz (2199 MHz > 2000 MHz) still requires ODM combine fail-closed when allowOdmCombine=false.
+	reqs[0].pixelClockKhz = 2199000u;
+	expect(rdna4multi::allocate_pipes(reqs, 2u, liveCfg).status == rdna4multi::AllocStatus::OdmRequiredButDisabled,
+	       "4K@240Hz still requires ODM combine even with 2000 MHz live DPPCLK");
+}
+
 } // namespace
 
 int main() {
@@ -517,6 +550,7 @@ int main() {
 	test_multihead_1_2_3_4_allocations();
 	test_odm_combine_planning_dml_and_regs();
 	test_dp_mst_sideband_and_vcpi();
+	test_live_clock_ceiling_resolution_4k120();
 	std::printf("dcn_odm_mst_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }
