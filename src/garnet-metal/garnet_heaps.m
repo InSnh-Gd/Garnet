@@ -167,6 +167,10 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
         if (ok) eff.mem_type = plan->fallback_mem_type;
     }
     if (!ok) return NO;
+    if (!rdna4_mem_zero_reused(&fresh)) {
+        rdna4_mem_free(&fresh);
+        return NO;
+    }
     eff.use_device_local_vram = fresh.devLocal ? true : false;
     *outMem = fresh;
     if (effPlanOut) *effPlanOut = eff;
