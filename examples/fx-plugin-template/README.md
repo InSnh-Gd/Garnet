@@ -1,6 +1,6 @@
 # Garnet FX Plugin Reference Template (MIT)
 
-Minimal clean-room C11 plugin implementing `garnet_plugin_v1` and `garnet.framegen.v1` from `sdk/include/`.
+Minimal standalone C11 plugin implementing `garnet_plugin_v1` and `garnet.framegen.v1` from `sdk/include/`.
 
 ## Build
 

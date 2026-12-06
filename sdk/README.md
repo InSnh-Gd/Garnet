@@ -1,6 +1,6 @@
 # Garnet FX Plugin SDK (`v1`)
 
-Clean-room MIT C ABI for external MetalFX and AFMF effect plugins.
+Standalone MIT C ABI for external MetalFX and AFMF effect plugins.
 
 ## Headers
 
@@ -51,4 +51,4 @@ Plugins live in the user directory `~/Library/Application Support/Garnet/Plugins
 
 ## Reference Template
 
-See [examples/fx-plugin-template/](../examples/fx-plugin-template/) for a buildable clean-room MIT template plugin.
+See [examples/fx-plugin-template/](../examples/fx-plugin-template/) for a buildable MIT template plugin.

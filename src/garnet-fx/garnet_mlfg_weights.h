@@ -74,7 +74,7 @@ float garnet_mlfg_f16_to_f32(uint16_t bits);
 uint8_t garnet_mlfg_f32_to_e4m3(float value);
 float garnet_mlfg_e4m3_to_f32(uint8_t bits);
 
-/* Populate deterministic clean-room analytical/identity baseline weights. */
+/* Populate deterministic analytical/identity baseline weights. */
 void garnet_mlfg_weights_init_baseline(garnet_mlfg_weights_t *out);
 
 /* Serialize validated weights into endian-safe SHA-256-sealed 'GMLF' container bytes.

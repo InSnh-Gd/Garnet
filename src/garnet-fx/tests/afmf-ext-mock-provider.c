@@ -1,4 +1,4 @@
-/* Clean-room mock external ABI v2 provider advertising color-only AFMF + 2x-4x MFG. */
+/* Standalone mock external ABI v2 provider advertising color-only AFMF + 2x-4x MFG. */
 #define VK_NO_PROTOTYPES
 #include "garnet_fx_provider.h"
 

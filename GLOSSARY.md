@@ -5,7 +5,7 @@ Shared naming and domain terms across the Garnet RDNA 4 driver stack for x86_64 
 ## Hardware and naming
 
 **Garnet**:
-Standalone driver stack identity used for bundles (`Garnet.kext`, `GarnetAccel.kext`, `GarnetMetal.bundle`, `GarnetPCIBarCompat.kext`, `GarnetRecover.efi`, `GarnetAnchorInjector.kext`, `Garnet.app`), bundle IDs (`org.garnet.*`), boot arguments (`garnet-*`), CLI tools (`garnetctl`, `garnettest`), and user-client type `'GRNT'`.
+Standalone driver stack identity used for bundles (`Garnet.kext`, `GarnetAccel.kext`, `GarnetMetal.bundle`, `GarnetPCIBarCompat.kext`, `GarnetRecover.efi`, `GarnetAnchorInjector.kext`, `GarnetDisplayAudio.driver`, `GarnetVideoDecoder.appex`, `GarnetVADriver.bundle`, `Garnet.app`), bundle IDs (`org.garnet.*`), boot arguments (`garnet-*`), CLI tools (`garnetctl`, `garnettest`), and user-client type `'GRNT'`.
 
 **RDNA4**:
 Shared GPU-family name used for cross-chip driver code, register logic, and documentation under `docs/rdna4/` and `tools/rdna4/`.
@@ -30,10 +30,10 @@ Standalone primary kernel extension built from `src/garnet/` (`Garnet.kext`, `or
 _Avoid_: driver (ambiguous)
 
 **Accelerator kext**:
-Auxiliary Kernel Collection extension built from `src/garnet-accel/` (`GarnetAccel.kext`, `org.garnet.accel`), attaching `GarnetAccelerator` directly to the GPU's `IOPCIDevice` via `IOPropertyMatch` (`Garnet,AccelLink`) and verified against target `IOAcceleratorFamily2` vtable layouts via `tools/ioaccel-layout/`.
+Kernel extension built from `src/garnet-accel/` (`GarnetAccel.kext`, `org.garnet.accel`) deployed in AuxKC (`/Library/Extensions`, SIP `0x0003`) or Full SIP (`0x00000000`) BootKC late-bind mode (`EFI/OC/Kexts/`), attaching `GarnetAccelerator` directly to the GPU's `IOPCIDevice` via `IOPropertyMatch` (`Garnet,AccelLink`) and verified against target `IOAcceleratorFamily2` vtable layouts via `tools/ioaccel-layout/`.
 
 **PCI BAR compat kext**:
-Optional early OpenCore kernel extension built from `src/garnet-pci-compat/` (`GarnetPCIBarCompat.kext`, `org.garnet.pcibarcompat`) that enables 64-bit Full-BAR (`8 GiB` / `16 GiB`) allocation after verifying `IOPCIFamily`.
+Optional early OpenCore kernel extension built from `src/garnet-pci-compat/` (`GarnetPCIBarCompat.kext`, `org.garnet.pcibarcompat`) that enables 64-bit Full-BAR (`8 GiB` / `16 GiB` / `32 GiB`) allocation after verifying `IOPCIFamily`.
 
 **Recovery EFI tool**:
 Standalone x86_64 UEFI binary (`GarnetRecover.efi`, built from `src/garnet-recover-efi/` and installed into `EFI/OC/Tools/`). Option `[1]` triggers one-shot safe boot via UEFI NVRAM with zero ESP writes. Option `[2]` restores a validated `config.plist.garnet-pre-garnet` baseline on the booted ESP (saving `config.plist.garnet-before-recover` first) before arming `com.garnet.recovery` to uninstall system-disk files on the next boot; without a valid baseline it leaves the ESP untouched.

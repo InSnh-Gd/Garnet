@@ -76,7 +76,7 @@ The detour executes under `mp_rendezvous_no_intrs` with interrupts disabled, per
 - **`GarnetAccel.kext` (`org.garnet.accel`)**: Thin accelerator client communicating strictly through `rdna4.display.peer.v1`. Holds zero direct BAR mappings, `writeRegister` calls, or raw descriptor ownership over the GPU aperture.
 - **`GarnetPCIBarCompat.kext` (`org.garnet.pcibarcompat`)**: Operates strictly at PCI enumeration (`IOPCIFamily` `IOPCIRange` sizing) and owns zero VRAM allocations, MMIO mappings, or runtime GPU state.
 
-### Full-BAR Aperture (8 / 16 GiB) vs. Validated VRAM vs. Reserves
+### Full-BAR Aperture (8 / 16 / 32 GiB) vs. Validated VRAM vs. Reserves
 
 ```text
 0x0000_0000_0000 ──┬─────────────────────────────────────────────────────────┐
@@ -90,9 +90,9 @@ The detour executes under `mp_rendezvous_no_intrs` with interrupts disabled, per
                    │   - kVramHiTailReserve       = 512 MiB                  │
                    │   - kAppleArenaCarveReserve  = 256 MiB                  │
                    │   - kVramHiTotalReserve      = 768 MiB                  │
-~8112 / 16304 MiB ─┼─────────────────────────────────────────────────────────┤
+~8112/16304/32688 ─┼─────────────────────────────────────────────────────────┤
                    │ Unbacked High Aperture Tail (clamped / excluded)        │
-8 / 16 GiB (End) ──┴─────────────────────────────────────────────────────────┘
+8 / 16 / 32 GiB  ──┴─────────────────────────────────────────────────────────┘
 ```
 
 - **BAR0 aperture**: `GarnetPCIBarCompat` preserves the firmware-sized, power-of-two PCIe range. RX 9070 GRE has 12 GiB of VRAM. With a 16 GiB BAR0, Garnet excludes the unbacked tail from allocation and CPU access.
@@ -122,11 +122,11 @@ Before accepting live 8 GB operation on a physical RX 9060 XT 8 GB card:
 
 ---
 
-## 6. RX 9070 series (`1002:7550`) physical verification
+## 6. RX 9070 series (`1002:7550`) & AI PRO R9700 (`1002:7551`) physical verification
 
-`Garnet-<version>-RDNA4-macOS26.dmg` includes Navi 48 firmware. Physical acceptance is pending. Turn on **Enable experimental Navi 48 support** in `Garnet.app` or pass `--experimental-navi48` to `garnetctl install`. The installer blocks `1002:7551` (AI PRO R9700).
+`Garnet-<version>-RDNA4-macOS26.dmg` includes Navi 48 firmware. Physical acceptance is pending. Turn on **Enable experimental Navi 48 support** in `Garnet.app` or pass `--experimental-navi48` to `garnetctl install` for RX 9070 series (`1002:7550`) and non-kicker AI PRO R9700 (`1002:7551`, 32 GB). The installer blocks only kicker `1002:7551 rev 0xC8` (AI PRO R9600D).
 
-Run the checklist on RX 9070 XT (`0xC0`, 64 CU, 16 GB), RX 9070 (`0xC3`, 56 CU, 16 GB), and RX 9070 GRE (`0xC2`, 48 CU, 12 GB) as cards become available.
+Run the checklist on RX 9070 XT (`0xC0`, 64 CU, 16 GB), RX 9070 (`0xC3`, 56 CU, 16 GB), RX 9070 GRE (`0xC2`, 48 CU, 12 GB), and non-kicker AI PRO R9700 (`1002:7551`, 32 GB) as cards become available.
 
 1. Boot `GarnetDriver` and `GarnetAccel`. Confirm GC 12.0.1, PSP and SMU 14.0.3, SDMA 7.0.1, and `native-s1b POSITIVE PASS` with no GCVM or IH faults. Compare the harvested CU count and VRAM size with the board's SKU.
 2. In Full-BAR mode, check `PreservedBar0Bytes` against the firmware aperture and run `garnettest accel bartest 0`. For a 16 GiB BAR0 on RX 9070 GRE, confirm the transfer tests stay inside its 12 GiB of VRAM. Verify Small-BAR recovery with `garnettest accel bartest 1`.
@@ -134,6 +134,6 @@ Run the checklist on RX 9070 XT (`0xC0`, 64 CU, 16 GB), RX 9070 (`0xC3`, 56 CU, 
 4. In `garnettest metrics` and `ioreg`, confirm `SMU,DriverIfVersion` is `0x33`, the metrics layout passes validation, and temperatures, clocks, power, and fan readings are plausible. Check the thermal clamp under load.
 5. Check DisplayPort and HDMI, high-refresh DSC, hardware cursor, HPD input switching, and DPMS sleep and wake.
 6. With `garnet-gfxoff=1`, verify `VDD_GFX` drops at idle. After wake, check `CP_RB_WPTR_POLL_CNTL`, MES queue progress, and KGQ hang recovery.
-7. With `garnet-dmcub-fw=1 garnet-subvp=1 garnet-subvp-stage=4`, check the display MALL budget and verify UCLK switching without display underflows or SMU timeouts. The host fixtures use 16 and 12 ATOM channels for 256-bit and 192-bit boards. The display path budgets 64 MiB and 32 MiB respectively because it rounds the channel count down to a power of two.
+7. With `garnet-dmcub-fw=1 garnet-subvp=1 garnet-subvp-stage=4`, check the display MALL budget and verify UCLK switching without display underflows or SMU timeouts. The MALL decoder maps 256-bit Navi 48 boards (32 UMC half-channels) to 64 MiB and 192-bit RX 9070 GRE boards (`rev 0xC2`, 24 UMC half-channels) to 48 MiB.
 
 For rendering corruption or queue hangs, test with `garnet-dcc=0` or `garnet-async-compute=0` to isolate the failure. Use the [Small-BAR recovery steps](#independent-disable--recovery) if the large aperture prevents a clean boot.

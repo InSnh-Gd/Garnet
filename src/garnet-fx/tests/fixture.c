@@ -187,7 +187,7 @@ VkResult garnet_fx_provider_init(const garnet_fx_vk_host_t *host, garnet_fx_prov
         .provider_capabilities = GARNET_FX_PROV_CAP_FP8_WMMA | GARNET_FX_PROV_CAP_PAIRED_SCALER |
                                  GARNET_FX_PROV_CAP_DYNAMIC_RESOLUTION | GARNET_FX_PROV_CAP_METAL4_FX,
         .provider_version_id = 0x80040102u,
-        .provider_name = "cleanroom-fixture-v2",
+        .provider_name = "garnet-fixture-v2",
         .configure = configure_fx,
     };
     return VK_SUCCESS;

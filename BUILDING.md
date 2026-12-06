@@ -36,7 +36,9 @@
   vcn_5_0_0.bin
   ```
 
-  `make` embeds both chips by default (`CHIPS="navi48 navi44"`). Setting `CHIPS=navi44` builds a kext containing only Navi 44 firmware; unsupported chips are stubbed out and refused at probe time. The Makefile stops with a list if any required blob is missing, and `fetch-firmware.sh` verifies SHA-256 digests against the tested revision. Re-run `tools/fetch-firmware.sh` on older build trees to copy `dcn_4_0_1_dmcub.bin`; embedding it leaves VBIOS in control (`garnet-dmcub-fw=1` currently runs read-only preflight, not a firmware load).
+  `make` embeds both chips by default (`CHIPS="navi48 navi44"`). Setting `CHIPS=navi44` builds a kext containing only Navi 44 firmware; unsupported chips are stubbed out and refused at probe time. The Makefile stops with a list if any required blob is missing, and `fetch-firmware.sh` verifies SHA-256 digests against the tested revision. Re-run `tools/fetch-firmware.sh` on older build trees to copy `dcn_4_0_1_dmcub.bin`; by default VBIOS remains in control, while opt-in `garnet-dmcub-fw=1` runs the fail-closed VBIOS-to-DAL DMUB firmware handoff.
+
+  For Full SIP (`0x00000000`) BootKC injection, pass `GARNET_BOOTKC_LATEBIND=1 GARNET_EMBED_FW=0` to `make -C src/garnet` and `GARNET_BOOTKC_LATEBIND=1` to `make -C src/garnet-accel`. That keeps `Garnet.kext` small enough for OpenCore BootKC injection and writes `$(BUILD)/firmware/manifest.sha256` for externalized firmware staging under `/Library/Application Support/Garnet/firmware/`.
 
 ## Build `Garnet.kext` on macOS
 
@@ -85,7 +87,7 @@ All layers share the standalone Garnet identity (`Garnet` / `org.garnet.driver`,
 
 ## Full matched payload (`Garnet`, `GarnetAccel`, `GarnetMetal`, `GarnetRecover.efi`)
 
-`tools/rdna4/build-all.sh OUT_DIR` builds a single matched, signed standalone Garnet payload for `tools/rdna4/install-native.sh` (see [tools/rdna4/README.md](tools/rdna4/README.md) for full options and safety notes). Pass:
+`tools/rdna4/build-all.sh OUT_DIR` builds a single matched, signed standalone Garnet payload for `tools/rdna4/install-native.sh` and `tools/rdna4/build-release-dmg.sh` (see [tools/rdna4/README.md](tools/rdna4/README.md) for full options and safety notes). In release mode it also builds and stages the companion userspace targets (`src/garnet-display-audio`, `src/garnet-media-ext`, `src/garnet-va-gva`, `src/garnet-gl`, `src/garnet-opencl`, `src/garnet-afmf`, and Full SIP BootKC kexts under `optional/bootkc/` with externalized `firmware/`). Pass:
 
 - `MKSDK`: `MacKernelSDK` directory
 - `GARNET_KC_WORK`: directory holding `kc/` (`BootKernelExtensions.kc`, `SystemKernelExtensions.kc`) and carved `kexts/` from the target macOS build

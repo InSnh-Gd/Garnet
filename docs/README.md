@@ -32,7 +32,13 @@ Documentation for the standalone Garnet RDNA 4 driver stack on x86_64 macOS. Can
 | [STRUCTURE.md](../src/garnet-metal/STRUCTURE.md) | Module layout of `src/garnet-metal/` |
 | [TESTING.md](../src/garnet-metal/tests/TESTING.md) | Host regression suites, offline gates, and live verification modes for `GarnetMetal` |
 | [argument-summary/README.md](../src/garnet-metal/argument-summary/README.md) | Compute-assisted argument-buffer pointer summary shader and bridge API |
+| [src/garnet-display-audio/README.md](../src/garnet-display-audio/README.md) | DP/HDMI CoreAudio HAL plug-in (`GarnetDisplayAudio.driver`) and kernel `GarnetHDAU` |
+| [src/garnet-media-ext/README.md](../src/garnet-media-ext/README.md) | System-wide AV1/VP9 MediaExtension decoder (`GarnetVideoDecoder.appex`) |
+| [src/garnet-va-gva/README.md](../src/garnet-va-gva/README.md) | Legacy AppleGVA H.264/HEVC bridge (`GarnetVADriver.bundle`) |
 | [src/garnet-fx/README.md](../src/garnet-fx/README.md) | Native MetalFX provider ABI, FSR 3.1/FSR 4 routing, and WMMA tests |
+| [src/garnet-afmf/README.md](../src/garnet-afmf/README.md) | Opt-in Vulkan 1.4 optical-flow frame-generation layer (`VK_LAYER_GARNET_afmf`) |
+| [sdk/README.md](../sdk/README.md) | Public C11 ABI (`v1`) and `.garnetfx` bundle contract for external FX plugins |
+| [docs/adr/0001-defer-vcn5-native-decode.md](adr/0001-defer-vcn5-native-decode.md) | Architecture decision record on deferring native VCN 5.0 decode in favor of Vulkan Video |
 | [third-party/fidelityfx-fsr3/README.md](../third-party/fidelityfx-fsr3/README.md) | Pinned FidelityFX FSR 3.1 shader and host-library build instructions |
 | [deps/deps.lock](../deps/deps.lock) | Pinned Mesa RADV Darwin and metal2vulkan forks; see [BUILDING.md](../BUILDING.md) for setup |
 | [tests/radv/](../tests/radv/) | RADV host ABI, runtime, and selector tests against the pinned Mesa checkout |

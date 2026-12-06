@@ -75,6 +75,17 @@ pinned descriptors before returning the reservation. Normal retirement frees
 held bytes, while `HUNG`/quarantine retains both pinned pages and accounting
 until reboot.
 
+### Full-BAR Shared buffer VRAM residency (`GARNET_SHARED_VRAM`)
+
+On Full-BAR hosts, non-`WindowServer` `MTLStorageModeShared` buffers and heaps
+at or above 1.5 MiB can reside directly in CPU-visible BAR0 VRAM under a 90%
+VRAM budget, falling back automatically to host-cached GTT if VRAM headroom is
+exhausted. Internal readback/staging buffers and Small-BAR hosts always stay in
+host-cached GTT. `GARNET_SHARED_VRAM=1` prefers BAR0 VRAM first for Shared
+allocations on Full-BAR, while `GARNET_SHARED_VRAM=0` acts as a hard kill-switch
+that forces Shared allocations onto host GTT with zero BAR0 spill (unrecognized
+non-empty values fail closed).
+
 ## Verification
 
 - **Kernel memory & host-budget tests**: `make -C src/garnet/tests all` (covers

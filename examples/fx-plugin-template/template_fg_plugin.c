@@ -1,5 +1,5 @@
 /*
- * Garnet Clean-Room MIT Reference Frame Generation Plugin Template
+ * Garnet MIT Reference Frame Generation Plugin Template
  *
  * Implements garnet_plugin_v1 + garnet.framegen.v1 with zero hot-path allocations,
  * dynamic required_host_features (non-FP8), and async submission retirement.

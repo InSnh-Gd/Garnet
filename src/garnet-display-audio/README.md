@@ -6,13 +6,13 @@
 
 ## Fail-Closed Discovery and Opt-Out
 
-Audio devices are created only for external displays that advertise hardware speaker volume support (`speaker-volume` with `max > min` in `IODisplayParameters`) and have both an open `GarnetHDAU` user-client mapping and an active or ready DCN `Garnet,AudioState` on the ancestor framebuffer. Displays without DDC speaker volume support or with `Garnet,AudioState` reporting `off`, `unsupported`, `inactive`, or `error` are excluded.
+Audio devices are created only for external displays that have both an open `GarnetHDAU` user-client mapping and an active or ready DCN `Garnet,AudioState` on the ancestor framebuffer. When `IODisplayParameters` exposes `speaker-volume` (`max > min`), those DDC ranges are used directly; in Full SIP BootKC mode (or when `IODisplayParameters` omits `speaker-volume`), active `GarnetHDAU` endpoints are still exposed and probe `VCP 0x62` / `VCP 0x8D` over `IOI2CInterface` when DDC is enabled. Displays with `Garnet,AudioState` reporting `off`, `unsupported`, `inactive`, or `error` are excluded.
 
 Hotplug notifications (`kIOMatchedNotification` / `kIOTerminatedNotification` on `AppleDisplay` and `GarnetHDAU`) reconcile the device list on a serial dispatch queue and notify `coreaudiod` via `kAudioPlugInPropertyDeviceList`.
 
-Device exposure fails closed to zero devices when any opt-out is set:
+Device exposure fails closed to zero devices when audio is opted out:
 
-- Kernel boot arguments: `garnet-ddc=0` or `garnet-i2c=0` (or `garnet-audio=0` via `Garnet,AudioState`)
+- Kernel boot argument: `garnet-audio=0` (sets `Garnet,AudioState` inactive; `garnet-ddc=0` and `garnet-i2c=0` disable DDC volume/mute I/O only and do not block PCM playback)
 - Environment variable: `GARNET_DISPLAY_AUDIO=0` (`0`, `false`, `off`, or `no`)
 - Preference domain: `defaults write org.garnet.display-audio Disabled -bool true`
 
@@ -42,7 +42,7 @@ CoreAudio volume and mute controls map onto monitor hardware state in `garnet_di
 5. Programs output stream descriptor `SDx` (`x = GCAP.ISS`) with an 8-entry BDL over the 192 KiB cyclic PCM buffer (24 KiB periods) and starts `SDxCTL.RUN`.
 6. Tracks `SDxLPIB` wraps on a 2 ms timer while running, updating both IORegistry telemetry and the seqlock-protected control page's ring-wrap zero timestamps (`zero_sample_time`, `zero_host_time`).
 
-Before starting the HDA stream, `GarnetHDAU` sends `GarnetAudioRateRequest` to the sibling GPU's `AMDGarnetPrimaryFramebuffer` so DCN Azalia, IEC 60958 word length/rate, AFMT channel mask, and DP/HDMI ACR timing update in lockstep. In `--mode bootkc` builds (which omit `AMDGarnetPrimaryFramebuffer`), the HAL creates no device without `Garnet,AudioState`, preventing silent fallback outputs.
+Before starting the HDA stream, `GarnetHDAU` sends `GarnetAudioRateRequest` to the sibling GPU's `AMDGarnetPrimaryFramebuffer` so DCN Azalia, IEC 60958 word length/rate, AFMT channel mask, and DP/HDMI ACR timing update in lockstep. In `--mode bootkc` builds, `Garnet.kext` late-binds `AMDGarnetPrimaryFramebuffer` and exposes full DP/HDMI audio through `GarnetHDAU` with direct `IOI2CInterface` probing for DDC volume/mute controls.
 
 ### Userspace PCM path
 
@@ -70,7 +70,7 @@ sudo killall coreaudiod
 
 ## Offline Host Tests
 
-The pure C11 state machine, volume/mute curves, coalescing debouncer, HPD fail-closed visibility, lock-free ring buffer, and HDA float-to-S16/ring/seqlock helpers run on Linux or macOS under ASan and UBSan (plus linker-wrapped allocation trapping on Linux):
+The pure C11 state machine, volume/mute curves, coalescing debouncer, HPD fail-closed visibility, ELD fallback parser, and HDA float-to-S16/ring/seqlock helpers run on Linux or macOS under ASan and UBSan (plus linker-wrapped allocation trapping on Linux):
 
 ```bash
 make -C src/garnet-display-audio host-test

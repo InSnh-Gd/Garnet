@@ -19,11 +19,12 @@ below matches the scripts directly.
   `legacy_moves` / `legacy_deletes` / `remove_legacy`; `AUX_OURS` (`org.garnet.accel` plus retired
   managed IDs `com.rdna4.accelprobe com.rdna4.bringup com.hackintosh.RDNA4FB
   com.navi48.accelprobe org.garnet.driver`) and `rebuild_aux`.
-  `AUX_OURS` names managed components to exclude when preserving foreign Aux KC extensions. The
-  current delivery installs both `Garnet.kext` and `GarnetAccel.kext` into
-  `/Library/Extensions` and adds both to the Aux KC without a `Lilu.kext` dependency.
-  `Garnet.kext` inherits `IOFramebuffer` (`IOGraphicsFamily`), which exists only in
-  `SystemKernelExtensions.kc` on macOS 26.x and cannot be prelinked into OpenCore's `BootKC`.
+  `AUX_OURS` names managed components to exclude when preserving foreign Aux KC extensions. In
+  AuxKC mode (`SIP 0x0003`), the installer places `Garnet.kext` and `GarnetAccel.kext` into
+  `/Library/Extensions` and adds both to the Aux KC without a `Lilu.kext` dependency. In Full SIP
+  (`0x00000000`) BootKC mode (`--mode bootkc`), late-binding builds (`GARNET_BOOTKC_LATEBIND=1
+  GARNET_EMBED_FW=0`) inject `Garnet.kext` and `GarnetAccel.kext` from `EFI/OC/Kexts/` without an
+  AuxKC, while externalized firmware is staged under `/Library/Application Support/Garnet/firmware/`.
   Retired pre-Garnet `RDNA4*`/`Navi48*`
   artefacts are backup-and-remove only after bundle identity verification. Never run directly.
 - `fetch-deps.sh OUT_DIR`: fetches the commits in [`deps/deps.lock`](../../deps/deps.lock)
@@ -70,18 +71,22 @@ below matches the scripts directly.
 - `build-native-tools.sh OUT_DIR`: builds the signed x86_64 userspace tools
   (`native-bundle-check`, `mtlprobe-direct`,
   `garnettest`) without writing into the repo.
-- `install-native.sh [--check] [--vm-load-only] ESP_MOUNT`: installs a standalone
-  `build-all.sh` payload. `--check` prints `PREFLIGHT PASS`, `BOOT_ARGS`,
+- `install-native.sh [--check] [--vm-load-only] [--mode auxkc|bootkc] ESP_MOUNT`: installs a
+  standalone `build-all.sh` payload. `--check` prints `PREFLIGHT PASS`, `BOOT_ARGS`,
   `LEGACY_BOOT_ARGS_DROPPED` and `LEGACY_REMOVE` lines and changes nothing.
-  Both `Garnet.kext` (`org.garnet.driver`) and `GarnetAccel.kext` (`org.garnet.accel`) install into
-  `/Library/Extensions` and join the Aux KC without requiring `Lilu.kext`, while any retired
-  ESP copy of `Garnet.kext` is removed from `EFI/OC/Kexts/` and `Kernel.Add`. Foreign Aux KC
-  extensions are preserved. The installer copies `/Library/GPUBundles/GarnetMetal.bundle` and
-  `garnettest`/tools,
-  refuses to overwrite mismatched same-name bundles, backs up and retires legacy
+  In default AuxKC mode (`SIP 0x0003`), both `Garnet.kext` (`org.garnet.driver`) and
+  `GarnetAccel.kext` (`org.garnet.accel`) install into `/Library/Extensions` and join the Aux KC
+  without requiring `Lilu.kext`, while any retired ESP copy of `Garnet.kext` is removed from
+  `EFI/OC/Kexts/` and `Kernel.Add`. In Full SIP BootKC mode (`--mode bootkc`, `SIP 0x00000000`),
+  late-bind kexts from `optional/bootkc/` are installed to `EFI/OC/Kexts/`, externalized firmware
+  from `firmware/` is staged to `/Library/Application Support/Garnet/firmware/`, and no AuxKC is
+  created. Foreign Aux KC extensions are preserved. The installer copies
+  `/Library/GPUBundles/GarnetMetal.bundle` and `garnettest`/tools (plus optional display audio and
+  AppleGVA bundles), refuses to overwrite mismatched same-name bundles, backs up and retires legacy
   `RDNA4*`/`Navi48*` components (plus retired `com.garnet.native`, `activate-native.sh`, and
-  `publish-metal`) after verifying their identities, sets
-  `boot-args` and `csr-active-config` (`AwAAAA==` = 0x0003, SSV sealed), and keeps both in `NVRAM.Delete`.
+  `publish-metal`) after verifying their identities, sets `boot-args` and `csr-active-config`
+  (`AwAAAA==` = 0x0003 for AuxKC, or `AAAAAA==` = 0x00000000 for Full SIP BootKC), and keeps both
+  in `NVRAM.Delete`.
   Shader translation runs in-process via `libgarnetxlate.dylib` (retired
   `com.garnet.native-translate` daemons and sockets are unloaded and removed on install/upgrade);
   GPU acceleration comes up directly via IOKit without a boot-activation LaunchDaemon. `--vm-load-only` is preflight-only
@@ -120,6 +125,10 @@ below matches the scripts directly.
   unified logs for desktop apps (`Discord`, `Spotlight`, `Weather`, `coreaudiod`, `ReportCrash`,
   `GarnetMetal`, and kernel `Garnet:` entries), recent crash reports, and installed payload metadata
   into a `.tar.gz` archive on the Desktop (or `OUT_DIR`).
+- `curate-ws-spvcache.sh`: maintainer curation helper for pairing `.spv` payloads with tracked
+  `.meta.json` sidecars under `src/garnet-metal/spvcache/`.
+- `build-vulkan-loader.sh`: builds the Khronos `libvulkan.1.dylib` loader from upstream source when
+  packaging optional Vulkan ICD support.
 
 ## Payload layout (`build-all.sh` output)
 
@@ -128,7 +137,11 @@ below matches the scripts directly.
 `garnettest`, `install-native.sh`, `uninstall-native.sh`, `deploy-common.sh`,
 `collect-installed.sh`, `recover-uninstall.sh`,
 `com.garnet.recovery.plist`,
-optional `optional/GarnetRecover.efi` and `optional/GarnetAnchorInjector.kext`,
+optional `optional/GarnetRecover.efi`, `optional/GarnetAnchorInjector.kext`,
+`optional/GarnetDisplayAudio.driver`, `optional/GarnetVADriver.bundle`, `optional/bootkc/`,
+`optional/gl/`, `optional/opencl/`, `optional/afmf/`, and `firmware/` (BootKC externalized
+firmware + `manifest.sha256`), plus sibling `OUT_DIR/GarnetVideoDecoder.appex` (embedded into
+`Garnet.app/Contents/PlugIns/` by `build-release-dmg.sh`),
 `LOCAL-SOURCE-MANIFEST.txt`, `MANIFEST.txt`, `SHA256SUMS`.
 
 The Metal bundle carries `libvulkan_radeon.dylib`, `libgarnetxlate.dylib`, and (when supplied via
@@ -148,12 +161,19 @@ enforces completeness):
   `GARNET_FFX_SDK` and `GARNET_FSR3_SHADERS` are set)
 - `variants/index.json` (`garnet-accel-variants-v2`, `metalAbi: 4`), top-level `layout-fingerprint.json`, and
   `variants/<shortId>/{GarnetAccel.kext,layout-fingerprint.json}`
-- `optional/GarnetPCIBarCompat.kext` (users install into OpenCore `EFI/OC/Kexts/` for Full-BAR (8/16 GiB))
+- `optional/bootkc/{Garnet.kext,GarnetAccel.kext}` and `firmware/{*.bin,manifest.sha256}` (Full SIP
+  `0x00000000` BootKC late-bind kexts with externalized firmware)
+- `optional/GarnetPCIBarCompat.kext` (installed into OpenCore `EFI/OC/Kexts/` for Full-BAR 8/16/32 GiB)
+- `optional/GarnetDisplayAudio.driver` (DP/HDMI CoreAudio HAL plug-in)
+- `optional/GarnetVADriver.bundle` (legacy AppleGVA H.264/HEVC bridge, default ON unless `garnet-gva=0`)
+- `optional/gl/` (optional Zink OpenGL-on-Vulkan runtime libraries and test harness)
+- `optional/opencl/` and `optional/afmf/` (optional OpenCL 3.0 ICD and Vulkan AFMF layer)
 - `optional/vulkan/radeon_icd.x86_64.json` and `optional/vulkan/radv-app.sh` (optional, default OFF)
+- Sibling `OUT_DIR/GarnetVideoDecoder.appex` (system-wide AV1/VP9 MediaExtension embedded into `Garnet.app`)
 - `default-app-denylist.txt` (template initialized to `/Library/Application Support/Garnet/native/app-denylist.txt`)
 - `MANIFEST.txt` includes `RELEASE_MODE=1`, `TARGET_SILICON` (`navi44`, `navi48`, or `rdna4`),
-  `TARGET_PCI_IDS` (`1002:7590`, `1002:7550`, or `1002:7590,1002:7550`), `DEFAULT_LAYOUT_ID=<sha256>`,
-  and `AMD_FIRMWARE_LICENSE=LICENSE.amdgpu`.
+  `TARGET_PCI_IDS` (`1002:7590`, `1002:7550,1002:7551`, or `1002:7590,1002:7550,1002:7551`),
+  `DEFAULT_LAYOUT_ID=<sha256>`, and `AMD_FIRMWARE_LICENSE=LICENSE.amdgpu`.
 
 ## Build identity and recovery tests
 
