@@ -1114,7 +1114,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::getTimingInfoForDisplayMode(IODisplayModeI
         info->appleTimingID               = im.appleTimingId ? im.appleTimingId : kIOTimingIDInvalid;
         d.__reservedA[0]                  = im.modeId;
         d.__reservedA[1]                  = im.appleTimingId;
-        d.signalConfig                    = im.signalConfig ? im.signalConfig : kIODigitalSignal;
+        d.signalConfig                    = im.signalConfig;
         d.signalLevels                    = im.signalLevels;
         d.pixelClock                      = im.timing.pixelClockHz;
         d.minPixelClock                   = im.minPixelClockHz ? im.minPixelClockHz : im.timing.pixelClockHz;
@@ -1145,7 +1145,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::getTimingInfoForDisplayMode(IODisplayModeI
     }
 
     info->appleTimingID        = kIOTimingIDInvalid;
-    d.signalConfig             = kIODigitalSignal;
+    // Leave signalConfig=0 for progressive digital timings: CoreDisplay CheckTimingWithRange rejects bit 0 (kIODigitalSignal).
+    d.signalConfig             = 0u;
     d.pixelClock               = ts.pixelClockHz;
     d.minPixelClock            = ts.pixelClockHz;
     d.maxPixelClock            = ts.pixelClockHz;
@@ -1231,7 +1232,6 @@ IOReturn AMDGarnetPrimaryFramebuffer::validateDetailedTiming(void *description, 
 
     if (v2Local.minPixelClock == 0ull) v2Local.minPixelClock = validated.minPixelClockHz;
     if (v2Local.maxPixelClock == 0ull) v2Local.maxPixelClock = validated.maxPixelClockHz;
-    if (v2Local.signalConfig == 0u)    v2Local.signalConfig  = kIODigitalSignal;
     if (v2Local.numLinks == 0u)        v2Local.numLinks      = 1u;
     memcpy(v2Bytes, &v2Local, sizeof(v2Local));
 

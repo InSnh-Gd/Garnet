@@ -488,6 +488,7 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
     publishRange = fHdrAdvOn;
 
     uint64_t maxPclk = 600000000ULL;
+    uint64_t maxBwBps = isDp ? 17280000000ULL : 14400000000ULL; // HBR2 4-lane DP / HDMI 2.0 TMDS default
     if (canDpSwitch) {
         maxPclk = rdna4modeset::maxSupportedPixelClockHz(
             fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz, true, true, allowOdm);
@@ -497,6 +498,7 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
         const uint8_t maxCode = (fHdmiCaps.maxFrlRateCode <= 6u) ? fHdmiCaps.maxFrlRateCode : 6u;
         const rdna4hdmi::FrlRateSpec spec =
             rdna4hdmi::frl_rate_spec(rdna4hdmi::frl_rate_from_code(maxCode));
+        if (spec.effectivePayloadKbps > 0ULL) maxBwBps = spec.effectivePayloadKbps * 1000ULL;
         uint64_t frlMaxHz = (spec.effectivePayloadKbps / 24ULL) * 1000ULL;
         if (fMaxDispClkKhz > 0u) {
             const uint64_t d = (static_cast<uint64_t>(fMaxDispClkKhz) * 1000ULL * 100ULL) / 105ULL;
@@ -508,8 +510,7 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
         }
         if (frlMaxHz > maxPclk) maxPclk = frlMaxHz;
     }
-    uint64_t maxBwBps = 17280000000ULL; // HBR2 4-lane default
-    if (fDpcdCaps.valid) {
+    if (isDp && fDpcdCaps.valid) {
         const uint8_t r = (fDpcdCaps.extMaxLinkRate > fDpcdCaps.maxLinkRate)
                               ? fDpcdCaps.extMaxLinkRate : fDpcdCaps.maxLinkRate;
         const uint8_t l = (fDpcdCaps.extMaxLaneCount > fDpcdCaps.maxLaneCount)
@@ -517,15 +518,15 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
         const uint64_t kbps = rdna4aux::payloadKbps8b10b(r, l);
         if (kbps > 0ULL) maxBwBps = kbps * 1000ULL;
     }
+    const uint8_t gatedColorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap);
     const rdna4fbprimary::TimingRangeCaps caps =
         rdna4fbprimary::buildTimingRangeCaps(
-            sinkBpc, rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap),
-            fCtaCaps, maxPclk, maxBwBps, allowHdr10);
+            sinkBpc, gatedColorCap, fCtaCaps, maxPclk, maxBwBps, allowHdr10);
 
     // Build live primary display snapshot for GarnetAGDC (0x980 / 0x921 / 0x0941).
     rdna4edidmodes::DetailedTiming curTiming {};
     const bool haveCur = rdna4fbprimary::modeForId(fModes, fCurrentMode, &curTiming);
-    const uint8_t agdcColorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap);
+    const uint8_t agdcColorCap = gatedColorCap;
     const uint8_t reportBpc = (fLinkBpc < agdcColorCap) ? fLinkBpc : agdcColorCap;
     const rdna4fbprimary::TimingColorInfo activeColor =
         rdna4fbprimary::timingColorInfoForBpc(reportBpc, fHdrActive);
@@ -557,47 +558,98 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
     agdcSnap.max_pipes          = rdna4det::kNumPipes;
 
     if (publishRange) {
-        tr.version                   = kIOTimingRangeV2;
-        tr.minPixelClock             = 25000000ULL;
-        tr.maxPixelClock             = caps.maxPixelClockHz;
-        tr.supportedSyncFlags        = kIORangeSupportsSeparateSyncs;
-        tr.supportedSignalLevels     = kIORangeSupportsSignal_0700_0300;
-        tr.minFrameRate              = (fModes.list.limits.valid && fModes.list.limits.minRefreshMilliHz >= 1000u)
-                                           ? (fModes.list.limits.minRefreshMilliHz / 1000u) : 24u;
-        tr.maxFrameRate              = (fModes.list.limits.valid && fModes.list.limits.maxRefreshMilliHz >= 1000u)
-                                           ? (fModes.list.limits.maxRefreshMilliHz / 1000u) : 240u;
-        tr.maxHorizontalTotal        = 16384u;
-        tr.maxVerticalTotal          = 8192u;
-        tr.minHorizontalActiveClocks = 640u;
-        tr.maxHorizontalActiveClocks = 7680u;
-        tr.minHorizontalBlankingClocks = 40u;
-        tr.maxHorizontalBlankingClocks = 4096u;
-        tr.minVerticalActiveClocks   = 480u;
-        tr.maxVerticalActiveClocks   = 4320u;
-        tr.minVerticalBlankingClocks = 16u;
-        tr.maxVerticalBlankingClocks = 2048u;
-        tr.supportedPixelEncoding         = caps.supportedPixelEncoding;
-        tr.supportedBitsPerColorComponent = caps.supportedBitsPerColorComponent;
-        tr.supportedColorimetryModes      = caps.supportedColorimetryModes;
-        tr.supportedDynamicRangeModes     = caps.supportedDynamicRangeModes;
-        tr.maxBandwidth                   = caps.maxBandwidthBps;
+        static_assert(sizeof(IODisplayTimingRangeV2) == 312u,
+                      "IODisplayTimingRangeV2 size drift");
+        static_assert(__builtin_offsetof(IODisplayTimingRangeV2, charSizeHorizontalActive) == 0x60u,
+                      "IODisplayTimingRangeV2 charSizeHorizontalActive offset drift");
+        static_assert(__builtin_offsetof(IODisplayTimingRangeV2, charSizeVerticalTotal) == 0x6du,
+                      "IODisplayTimingRangeV2 charSizeVerticalTotal offset drift");
+        static_assert(__builtin_offsetof(IODisplayTimingRangeV2, minHorizontalSyncOffsetClocks) == 0x80u,
+                      "IODisplayTimingRangeV2 minHorizontalSyncOffsetClocks offset drift");
+        static_assert(__builtin_offsetof(IODisplayTimingRangeV2, supportedColorimetryModes) == 0xe8u,
+                      "IODisplayTimingRangeV2 supportedColorimetryModes offset drift");
+        static_assert(__builtin_offsetof(IODisplayTimingRangeV2, dscMaxSlicePerLine) == 0x10cu,
+                      "IODisplayTimingRangeV2 dscMaxSlicePerLine offset drift");
 
-        if (fDpcdCaps.valid && fDpcdCaps.dscSupported) {
-            const uint8_t colorCap  = rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap);
-            const uint8_t effBpc    = (sinkBpc < colorCap) ? sinkBpc : colorCap;
-            tr.dscMinSliceHeight    = 8u;
-            tr.dscMaxSliceHeight    = 120u;
-            tr.dscMinSliceWidth     = 320u;
-            tr.dscMaxSliceWidth     = rdna4aux::dscMaxSliceWidthPx(fDpcdCaps.dscMaxSliceWidth);
-            tr.dscMinSlicePerLine   = 1u;
-            tr.dscMaxSlicePerLine   = 4u;
-            tr.dscMinBPC            = 8u;
-            tr.dscMaxBPC            = effBpc;
-            tr.dscMinBPP            = 8u;
-            tr.dscMaxBPP            = 15u;
-            tr.dscVBR               = 0u;
-            tr.dscBlockPredEnable   = (fDpcdCaps.dscBlockPred & 1u);
-        }
+        const bool dscCap = isDp && fDpcdCaps.valid && fDpcdCaps.dscSupported;
+        const rdna4fbprimary::TimingRangeV2Spec s = rdna4fbprimary::buildTimingRangeV2Spec(
+            caps, fModes.list.limits, dscCap, sinkBpc, gatedColorCap,
+            dscCap ? rdna4aux::dscMaxSliceWidthPx(fDpcdCaps.dscMaxSliceWidth) : 0u,
+            dscCap && ((fDpcdCaps.dscBlockPred & 1u) != 0u));
+
+        tr.version                        = s.version;
+        tr.minPixelClock                  = s.minPixelClock;
+        tr.maxPixelClock                  = s.maxPixelClock;
+        tr.maxPixelError                  = s.maxPixelError;
+        tr.supportedSyncFlags             = s.supportedSyncFlags;
+        tr.supportedSignalLevels          = s.supportedSignalLevels;
+        tr.supportedSignalConfigs         = s.supportedSignalConfigs;
+        tr.minFrameRate                   = s.minFrameRate;
+        tr.maxFrameRate                   = s.maxFrameRate;
+        tr.minLineRate                    = s.minLineRate;
+        tr.maxLineRate                    = s.maxLineRate;
+        tr.maxHorizontalTotal             = s.maxHorizontalTotal;
+        tr.maxVerticalTotal               = s.maxVerticalTotal;
+        tr.charSizeHorizontalActive       = s.charSizeHorizontalActive;
+        tr.charSizeHorizontalBlanking     = s.charSizeHorizontalBlanking;
+        tr.charSizeHorizontalSyncOffset   = s.charSizeHorizontalSyncOffset;
+        tr.charSizeHorizontalSyncPulse    = s.charSizeHorizontalSyncPulse;
+        tr.charSizeVerticalActive         = s.charSizeVerticalActive;
+        tr.charSizeVerticalBlanking       = s.charSizeVerticalBlanking;
+        tr.charSizeVerticalSyncOffset     = s.charSizeVerticalSyncOffset;
+        tr.charSizeVerticalSyncPulse      = s.charSizeVerticalSyncPulse;
+        tr.charSizeHorizontalBorderLeft   = s.charSizeHorizontalBorderLeft;
+        tr.charSizeHorizontalBorderRight  = s.charSizeHorizontalBorderRight;
+        tr.charSizeVerticalBorderTop      = s.charSizeVerticalBorderTop;
+        tr.charSizeVerticalBorderBottom   = s.charSizeVerticalBorderBottom;
+        tr.charSizeHorizontalTotal        = s.charSizeHorizontalTotal;
+        tr.charSizeVerticalTotal          = s.charSizeVerticalTotal;
+        tr.minHorizontalActiveClocks      = s.minHorizontalActiveClocks;
+        tr.maxHorizontalActiveClocks      = s.maxHorizontalActiveClocks;
+        tr.minHorizontalBlankingClocks    = s.minHorizontalBlankingClocks;
+        tr.maxHorizontalBlankingClocks    = s.maxHorizontalBlankingClocks;
+        tr.minHorizontalSyncOffsetClocks  = s.minHorizontalSyncOffsetClocks;
+        tr.maxHorizontalSyncOffsetClocks  = s.maxHorizontalSyncOffsetClocks;
+        tr.minHorizontalPulseWidthClocks  = s.minHorizontalPulseWidthClocks;
+        tr.maxHorizontalPulseWidthClocks  = s.maxHorizontalPulseWidthClocks;
+        tr.minVerticalActiveClocks        = s.minVerticalActiveClocks;
+        tr.maxVerticalActiveClocks        = s.maxVerticalActiveClocks;
+        tr.minVerticalBlankingClocks      = s.minVerticalBlankingClocks;
+        tr.maxVerticalBlankingClocks      = s.maxVerticalBlankingClocks;
+        tr.minVerticalSyncOffsetClocks    = s.minVerticalSyncOffsetClocks;
+        tr.maxVerticalSyncOffsetClocks    = s.maxVerticalSyncOffsetClocks;
+        tr.minVerticalPulseWidthClocks    = s.minVerticalPulseWidthClocks;
+        tr.maxVerticalPulseWidthClocks    = s.maxVerticalPulseWidthClocks;
+        tr.minHorizontalBorderLeft        = s.minHorizontalBorderLeft;
+        tr.maxHorizontalBorderLeft        = s.maxHorizontalBorderLeft;
+        tr.minHorizontalBorderRight       = s.minHorizontalBorderRight;
+        tr.maxHorizontalBorderRight       = s.maxHorizontalBorderRight;
+        tr.minVerticalBorderTop           = s.minVerticalBorderTop;
+        tr.maxVerticalBorderTop           = s.maxVerticalBorderTop;
+        tr.minVerticalBorderBottom        = s.minVerticalBorderBottom;
+        tr.maxVerticalBorderBottom        = s.maxVerticalBorderBottom;
+        tr.maxNumLinks                    = s.maxNumLinks;
+        tr.minLink0PixelClock             = s.minLink0PixelClock;
+        tr.maxLink0PixelClock             = s.maxLink0PixelClock;
+        tr.minLink1PixelClock             = s.minLink1PixelClock;
+        tr.maxLink1PixelClock             = s.maxLink1PixelClock;
+        tr.supportedPixelEncoding         = s.supportedPixelEncoding;
+        tr.supportedBitsPerColorComponent = s.supportedBitsPerColorComponent;
+        tr.supportedColorimetryModes      = s.supportedColorimetryModes;
+        tr.supportedDynamicRangeModes     = s.supportedDynamicRangeModes;
+        tr.maxBandwidth                   = s.maxBandwidth;
+        tr.dscMinSliceHeight              = s.dscMinSliceHeight;
+        tr.dscMaxSliceHeight              = s.dscMaxSliceHeight;
+        tr.dscMinSliceWidth               = s.dscMinSliceWidth;
+        tr.dscMaxSliceWidth               = s.dscMaxSliceWidth;
+        tr.dscMinSlicePerLine             = s.dscMinSlicePerLine;
+        tr.dscMaxSlicePerLine             = s.dscMaxSlicePerLine;
+        tr.dscMinBPC                      = s.dscMinBPC;
+        tr.dscMaxBPC                      = s.dscMaxBPC;
+        tr.dscMinBPP                      = s.dscMinBPP;
+        tr.dscMaxBPP                      = s.dscMaxBPP;
+        tr.dscVBR                         = s.dscVBR;
+        tr.dscBlockPredEnable             = s.dscBlockPredEnable;
     }
     IOLockUnlock(fFbLock);
 

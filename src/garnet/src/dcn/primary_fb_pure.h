@@ -11,7 +11,7 @@
 
 namespace rdna4fbprimary {
 
-constexpr size_t kMaxInstalledModes = 64u;
+constexpr size_t kMaxInstalledModes = 128u;
 constexpr uint32_t kDetailedTimingModeIdBit = 0x80000000u;
 
 // IOGraphicsTypes.h kConnectionColorMode / kConnectionColorModesSupported values.
@@ -290,6 +290,91 @@ struct TimingRangeCaps {
 	uint64_t maxBandwidthBps;
 };
 
+// Complete host-testable specification for IODisplayTimingRangeV2 ("IOFBTimingRange").
+// Every field checked by CoreDisplay InstallTimingWithOneWireFormat (fbRange_b),
+// ValidateTiming (charSizeHorizontalSyncPulse div), CheckTimingWithRange (fbRange_a,
+// incl. all 14 charSize* divisors and sync/line-rate bounds), and DSC variant generation.
+struct TimingRangeV2Spec {
+	uint32_t version;
+	uint64_t minPixelClock;
+	uint64_t maxPixelClock;
+	uint32_t maxPixelError;
+	uint32_t supportedSyncFlags;
+	uint32_t supportedSignalLevels;
+	uint32_t supportedSignalConfigs;
+	uint32_t minFrameRate;
+	uint32_t maxFrameRate;
+	uint32_t minLineRate;
+	uint32_t maxLineRate;
+	uint32_t maxHorizontalTotal;
+	uint32_t maxVerticalTotal;
+	uint8_t  charSizeHorizontalActive;
+	uint8_t  charSizeHorizontalBlanking;
+	uint8_t  charSizeHorizontalSyncOffset;
+	uint8_t  charSizeHorizontalSyncPulse;
+	uint8_t  charSizeVerticalActive;
+	uint8_t  charSizeVerticalBlanking;
+	uint8_t  charSizeVerticalSyncOffset;
+	uint8_t  charSizeVerticalSyncPulse;
+	uint8_t  charSizeHorizontalBorderLeft;
+	uint8_t  charSizeHorizontalBorderRight;
+	uint8_t  charSizeVerticalBorderTop;
+	uint8_t  charSizeVerticalBorderBottom;
+	uint8_t  charSizeHorizontalTotal;
+	uint8_t  charSizeVerticalTotal;
+	uint32_t minHorizontalActiveClocks;
+	uint32_t maxHorizontalActiveClocks;
+	uint32_t minHorizontalBlankingClocks;
+	uint32_t maxHorizontalBlankingClocks;
+	uint32_t minHorizontalSyncOffsetClocks;
+	uint32_t maxHorizontalSyncOffsetClocks;
+	uint32_t minHorizontalPulseWidthClocks;
+	uint32_t maxHorizontalPulseWidthClocks;
+	uint32_t minVerticalActiveClocks;
+	uint32_t maxVerticalActiveClocks;
+	uint32_t minVerticalBlankingClocks;
+	uint32_t maxVerticalBlankingClocks;
+	uint32_t minVerticalSyncOffsetClocks;
+	uint32_t maxVerticalSyncOffsetClocks;
+	uint32_t minVerticalPulseWidthClocks;
+	uint32_t maxVerticalPulseWidthClocks;
+	uint32_t minHorizontalBorderLeft;
+	uint32_t maxHorizontalBorderLeft;
+	uint32_t minHorizontalBorderRight;
+	uint32_t maxHorizontalBorderRight;
+	uint32_t minVerticalBorderTop;
+	uint32_t maxVerticalBorderTop;
+	uint32_t minVerticalBorderBottom;
+	uint32_t maxVerticalBorderBottom;
+	uint32_t maxNumLinks;
+	uint32_t minLink0PixelClock;
+	uint32_t maxLink0PixelClock;
+	uint32_t minLink1PixelClock;
+	uint32_t maxLink1PixelClock;
+	uint16_t supportedPixelEncoding;
+	uint16_t supportedBitsPerColorComponent;
+	uint16_t supportedColorimetryModes;
+	uint16_t supportedDynamicRangeModes;
+	uint64_t maxBandwidth;
+	uint32_t dscMinSliceHeight;
+	uint32_t dscMaxSliceHeight;
+	uint32_t dscMinSliceWidth;
+	uint32_t dscMaxSliceWidth;
+	uint32_t dscMinSlicePerLine;
+	uint32_t dscMaxSlicePerLine;
+	uint16_t dscMinBPC;
+	uint16_t dscMaxBPC;
+	uint16_t dscMinBPP;
+	uint16_t dscMaxBPP;
+	uint8_t  dscVBR;
+	uint8_t  dscBlockPredEnable;
+};
+
+constexpr uint16_t kRangeColorimetrySdrBase =
+	0x0001u /* kIORangeColorimetryNativeRGB (required by CoreDisplay DP SDR/HDR10) */ |
+	0x0002u /* kIORangeColorimetrysRGB */ |
+	0x0080u /* kIORangeColorimetryBT709 (required by CoreDisplay HDMI SDR) */;
+
 inline TimingRangeCaps buildTimingRangeCaps(uint8_t sinkMaxBpc, uint8_t linkBpcCap,
                                             const rdna4edidmodes::CtaColorCaps &cta,
                                             uint64_t maxPixelClockHz, uint64_t maxBandwidthBps,
@@ -298,7 +383,7 @@ inline TimingRangeCaps buildTimingRangeCaps(uint8_t sinkMaxBpc, uint8_t linkBpcC
 	uint16_t bpcMask = 0x0002u; // kIORangeBitsPerColorComponent8
 	if (effBpc >= 10u) bpcMask |= 0x0004u; // kIORangeBitsPerColorComponent10
 	if (effBpc >= 12u) bpcMask |= 0x0008u; // kIORangeBitsPerColorComponent12
-	uint16_t colorMask = 0x0002u; // kIORangeColorimetrysRGB
+	uint16_t colorMask = kRangeColorimetrySdrBase;
 	if (cta.bt2020rgb) colorMask |= 0x0100u; // kIORangeColorimetryBT2020
 	uint16_t dynMask = 0x0001u; // kIORangeDynamicRangeSDR
 	if (allowHdr10 && ctaHdr10Supported(cta) && effBpc >= 10u) {
@@ -312,6 +397,104 @@ inline TimingRangeCaps buildTimingRangeCaps(uint8_t sinkMaxBpc, uint8_t linkBpcC
 		maxPixelClockHz,
 		maxBandwidthBps,
 	};
+}
+
+inline TimingRangeV2Spec buildTimingRangeV2Spec(const TimingRangeCaps &caps,
+                                                const rdna4edidmodes::Limits &limits,
+                                                bool dscSupported,
+                                                uint8_t sinkMaxBpc,
+                                                uint8_t gatedLinkBpcCap,
+                                                uint32_t dscMaxSliceWidthPx,
+                                                bool dscBlockPredEnable) {
+	TimingRangeV2Spec s {};
+	const uint64_t minPclk = 25000000ULL;
+	const uint64_t maxPclk = (caps.maxPixelClockHz >= minPclk) ? caps.maxPixelClockHz : minPclk;
+	uint32_t maxHz = 240u;
+	if (limits.valid && limits.maxRefreshMilliHz > 238000u) {
+		const uint32_t edidMax = limits.maxRefreshMilliHz / 1000u + 2u;
+		maxHz = (edidMax > 480u) ? 480u : edidMax;
+	}
+
+	s.version                       = 2u; // kIOTimingRangeV2
+	s.minPixelClock                 = minPclk;
+	s.maxPixelClock                 = maxPclk;
+	s.maxPixelError                 = 0u;
+	s.supportedSyncFlags            = 0x00000001u; // kIORangeSupportsSeparateSyncs (never VRR bit 0x10)
+	s.supportedSignalLevels         = 0x00000001u; // kIORangeSupportsSignal_0700_0300
+	s.supportedSignalConfigs        = 0u;          // progressive only (no interlaced, no MAT)
+	s.minFrameRate                  = 20u;         // DCN 4.01 GPU floor (allows 24/30Hz CTA & 47.95Hz floor div)
+	s.maxFrameRate                  = maxHz;
+	s.minLineRate                   = 10000u;      // 10 kHz (covers 480p@24Hz = 12.6 kHz, 640x480@60 = 31.5 kHz)
+	s.maxLineRate                   = 1000000u;    // 1 MHz  (covers 4K@160Hz = 352 kHz, 4K@240Hz/8K@120Hz = 540 kHz)
+	s.maxHorizontalTotal            = 16384u;
+	s.maxVerticalTotal              = 8192u;
+	// All 14 charSize* divisors MUST be non-zero (CoreDisplay executes x86 `div` on every byte without zero checks).
+	s.charSizeHorizontalActive      = 1u;
+	s.charSizeHorizontalBlanking    = 1u;
+	s.charSizeHorizontalSyncOffset  = 1u;
+	s.charSizeHorizontalSyncPulse   = 1u;
+	s.charSizeVerticalActive        = 1u;
+	s.charSizeVerticalBlanking      = 1u;
+	s.charSizeVerticalSyncOffset    = 1u;
+	s.charSizeVerticalSyncPulse     = 1u;
+	s.charSizeHorizontalBorderLeft  = 1u;
+	s.charSizeHorizontalBorderRight = 1u;
+	s.charSizeVerticalBorderTop     = 1u;
+	s.charSizeVerticalBorderBottom  = 1u;
+	s.charSizeHorizontalTotal       = 1u;
+	s.charSizeVerticalTotal         = 1u;
+	s.minHorizontalActiveClocks     = 320u;
+	s.maxHorizontalActiveClocks     = 7680u;
+	s.minHorizontalBlankingClocks   = 16u;
+	s.maxHorizontalBlankingClocks   = 4096u;
+	s.minHorizontalSyncOffsetClocks = 0u;
+	s.maxHorizontalSyncOffsetClocks = 4096u;
+	s.minHorizontalPulseWidthClocks = 1u;
+	s.maxHorizontalPulseWidthClocks = 4096u;
+	s.minVerticalActiveClocks       = 200u;
+	s.maxVerticalActiveClocks       = 4320u;
+	s.minVerticalBlankingClocks     = 4u;
+	s.maxVerticalBlankingClocks     = 2048u;
+	s.minVerticalSyncOffsetClocks   = 0u;
+	s.maxVerticalSyncOffsetClocks   = 2048u;
+	s.minVerticalPulseWidthClocks   = 1u;
+	s.maxVerticalPulseWidthClocks   = 2048u;
+	s.minHorizontalBorderLeft       = 0u;
+	s.maxHorizontalBorderLeft       = 0u;
+	s.minHorizontalBorderRight      = 0u;
+	s.maxHorizontalBorderRight      = 0u;
+	s.minVerticalBorderTop          = 0u;
+	s.maxVerticalBorderTop          = 0u;
+	s.minVerticalBorderBottom       = 0u;
+	s.maxVerticalBorderBottom       = 0u;
+	s.maxNumLinks                   = 1u;
+	s.minLink0PixelClock            = static_cast<uint32_t>(minPclk / 1000ULL);
+	const uint64_t maxLink0Khz      = maxPclk / 1000ULL;
+	s.maxLink0PixelClock            = (maxLink0Khz > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(maxLink0Khz);
+	s.minLink1PixelClock            = 0u;
+	s.maxLink1PixelClock            = 0u;
+	s.supportedPixelEncoding         = caps.supportedPixelEncoding;
+	s.supportedBitsPerColorComponent = caps.supportedBitsPerColorComponent;
+	s.supportedColorimetryModes      = caps.supportedColorimetryModes;
+	s.supportedDynamicRangeModes     = caps.supportedDynamicRangeModes;
+	s.maxBandwidth                   = caps.maxBandwidthBps;
+
+	if (dscSupported) {
+		const uint8_t effBpc = (sinkMaxBpc < gatedLinkBpcCap) ? sinkMaxBpc : gatedLinkBpcCap;
+		s.dscMinSliceHeight   = 8u;
+		s.dscMaxSliceHeight   = 120u;
+		s.dscMinSliceWidth    = 320u;
+		s.dscMaxSliceWidth    = (dscMaxSliceWidthPx >= 320u) ? dscMaxSliceWidthPx : 2560u;
+		s.dscMinSlicePerLine  = 1u;
+		s.dscMaxSlicePerLine  = 4u;
+		s.dscMinBPC           = 8u;
+		s.dscMaxBPC           = (effBpc >= 8u) ? effBpc : 8u;
+		s.dscMinBPP           = 8u;
+		s.dscMaxBPP           = 15u;
+		s.dscVBR              = 0u;
+		s.dscBlockPredEnable  = dscBlockPredEnable ? 1u : 0u;
+	}
+	return s;
 }
 
 // Host-testable representation of an IODetailedTimingInformationV2 candidate passed to
@@ -424,17 +607,12 @@ inline bool validateDetailedTimingCandidate(const DetailedTimingCandidate &in,
 	dt.source       = rdna4edidmodes::SourceEdid;
 
 	const uint32_t refreshMHz = dt.refreshMilliHz();
-	if (refreshMHz < 23000u || refreshMHz > 241000u) return false;
-	if (caps.limits.valid) {
-		const uint32_t minAllowed = (caps.limits.minRefreshMilliHz > 1000u)
-		                                ? (caps.limits.minRefreshMilliHz - 1000u)
-		                                : 0u;
-		const uint32_t maxAllowed = caps.limits.maxRefreshMilliHz + 1000u;
-		if (refreshMHz < minAllowed || refreshMHz > maxAllowed) return false;
-		if (caps.limits.maxPixelClockHz > 0ull && in.pixelClockHz > caps.limits.maxPixelClockHz) {
-			return false;
-		}
-	}
+	const uint32_t maxRefreshMHz = (caps.limits.valid && caps.limits.maxRefreshMilliHz > 240000u)
+	                                   ? ((caps.limits.maxRefreshMilliHz + 1000u <= 481000u)
+	                                          ? (caps.limits.maxRefreshMilliHz + 1000u)
+	                                          : 481000u)
+	                                   : 241000u;
+	if (refreshMHz < 20000u || refreshMHz > maxRefreshMHz) return false;
 
 	// Validate pixel encoding: RGB444 (0x0001) or unspecified (0).
 	const uint16_t enc = (in.pixelEncoding == 0u) ? 0x0001u : in.pixelEncoding;
@@ -459,18 +637,23 @@ inline bool validateDetailedTimingCandidate(const DetailedTimingCandidate &in,
 	if ((caps.supportedBpc & bpc) == 0u) return false;
 	if (isHdr10 && bpc < 0x0004u) return false;
 
-	// Validate colorimetry: SDR permits NativeRGB/sRGB/DCI-P3 (and BT.2020 if sink supports it);
-	// HDR10 requires BT.2020 (0x0100).
+	// Validate colorimetry: single bit supported by sink/range.
+	// CoreDisplay uses NativeRGB (0x0001) for DP SDR/HDR10 and BT709 (0x0080) / BT2020 (0x0100) for HDMI SDR/HDR10.
 	uint16_t col = in.colorimetry;
 	if (col == 0u) {
-		col = isHdr10 ? 0x0100u : 0x0002u;
+		col = isHdr10 ? 0x0100u : 0x0001u;
+	} else if ((col & (col - 1u)) != 0u) {
+		return false;
 	}
 	if (isHdr10) {
-		if (col != 0x0100u || (caps.supportedColorimetry & 0x0100u) == 0u) return false;
+		if ((col != 0x0001u && col != 0x0100u) ||
+		    (caps.supportedColorimetry & col) == 0u ||
+		    (caps.supportedColorimetry & 0x0100u) == 0u) {
+			return false;
+		}
 	} else {
-		if (col == 0x0100u) {
-			if ((caps.supportedColorimetry & 0x0100u) == 0u) return false;
-		} else if (col != 0x0001u && col != 0x0002u && col != 0x0004u) {
+		if ((col & ~(0x0001u | 0x0002u | 0x0004u | 0x0040u | 0x0080u | 0x0100u)) != 0u ||
+		    (caps.supportedColorimetry & col) == 0u) {
 			return false;
 		}
 	}
@@ -482,7 +665,7 @@ inline bool validateDetailedTimingCandidate(const DetailedTimingCandidate &in,
 		out->modeId                    = in.modeId;
 		out->appleTimingId             = in.appleTimingId;
 		out->timing                    = dt;
-		out->signalConfig              = in.signalConfig ? in.signalConfig : 1u;
+		out->signalConfig              = in.signalConfig;
 		out->signalLevels              = in.signalLevels;
 		out->minPixelClockHz           = in.minPixelClockHz ? in.minPixelClockHz : in.pixelClockHz;
 		out->maxPixelClockHz           = in.maxPixelClockHz ? in.maxPixelClockHz : in.pixelClockHz;
