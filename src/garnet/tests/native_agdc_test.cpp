@@ -129,17 +129,135 @@ void test_wire_builders(Suite &s) {
     s.check(rdna4_agdc_fill_gpu_capability(cap, sizeof(cap), 0xffffff9000001000ull, fbs, 2u) == 0 &&
             rdna4_agdc_rd32(cap, 0x00u) == 0x6u &&
             rdna4_agdc_rd32(cap, 0x20u) == 2u &&
+            rdna4_agdc_rd32(cap, 0x2cu) == 2u &&
             rdna4_agdc_rd32(cap, 0x30u) == 2u,
-            "gpu capability encodes endpoint bitmask and count");
+            "gpu capability legacy wrapper encodes endpoint bitmask and count");
 
+    // 0x980 extended: single DP HDR10+DSC display + secondary HDMI SDR display (multi-SKU generic).
+    rdna4_agdc_port_state ports[2] {};
+    ports[0].valid              = 1u;
+    ports[0].connected          = 1u;
+    ports[0].is_dp              = 1u;
+    ports[0].has_aux            = 1u;
+    ports[0].has_ddc            = 1u;
+    ports[0].dsc_supported      = 1u;
+    ports[0].dsc_active         = 1u;
+    ports[0].hdr_capable        = 1u;
+    ports[0].hdr_active         = 1u;
+    ports[0].sink_max_bpc       = 10u;
+    ports[0].active_bpc         = 10u;
+    ports[0].trained_link_rate  = 0x1eu; // HBR3
+    ports[0].trained_lanes      = 4u;
+    ports[0].h_positive         = 1u;
+    ports[0].v_positive         = 0u;
+    ports[0].pixel_encoding     = 0x0001u; // RGB444
+    ports[0].bits_per_component = 0x0004u; // 10bpc
+    ports[0].colorimetry        = 0x0100u; // BT2020
+    ports[0].dynamic_range      = 0x0002u; // HDR10
+    ports[0].dsc_bpp_x16        = 128u;
+    ports[0].dsc_slice_h        = 108u;
+    ports[0].dsc_slice_w        = 960u;
+    ports[0].max_pipes          = 4u;
+
+    ports[1].valid              = 1u;
+    ports[1].connected          = 1u;
+    ports[1].is_dp              = 0u; // HDMI
+    ports[1].has_aux            = 0u;
+    ports[1].has_ddc            = 1u;
+    ports[1].h_positive         = 1u;
+    ports[1].v_positive         = 1u;
+    ports[1].pixel_encoding     = 0x0001u;
+    ports[1].bits_per_component = 0x0002u; // 8bpc
+    ports[1].colorimetry        = 0x0002u; // sRGB
+    ports[1].dynamic_range      = 0x0001u; // SDR
+
+    s.check(rdna4_agdc_fill_gpu_capability_ex(cap, sizeof(cap), 0xffffff9000001000ull, fbs, ports, 2u, 4u) == 0 &&
+            rdna4_agdc_rd64(cap, 0x00u) == 0x6ull && // ports 1 and 2
+            rdna4_agdc_rd64(cap, 0x08u) == 0x0ull && // mstPorts
+            rdna4_agdc_rd64(cap, 0x10u) == 0x6ull && // ddcPorts (DP+HDMI)
+            rdna4_agdc_rd64(cap, 0x18u) == 0x2ull && // auxPorts (DP port 1 only)
+            rdna4_agdc_rd32(cap, 0x20u) == 1u &&     // dviStreams (HDMI port 2)
+            rdna4_agdc_rd32(cap, 0x24u) == 1u &&     // dpStreams (DP port 1)
+            rdna4_agdc_rd32(cap, 0x28u) == 0u &&     // mstStreams
+            rdna4_agdc_rd32(cap, 0x2cu) == 4u &&     // maxStreams
+            rdna4_agdc_rd32(cap, 0x30u) == 2u,       // numFBs
+            "0x980 encodes live DP+HDMI streams, AUX/DDC port masks, and maxStreams");
+
+    // 0x980 single DP-only display reports dp:1 dvi:0 aux:0x2 ddc:0x2 max:4.
+    s.check(rdna4_agdc_fill_gpu_capability_ex(cap, sizeof(cap), 0xffffff9000001000ull, fbs, ports, 1u, 4u) == 0 &&
+            rdna4_agdc_rd64(cap, 0x00u) == 0x2ull &&
+            rdna4_agdc_rd64(cap, 0x18u) == 0x2ull &&
+            rdna4_agdc_rd32(cap, 0x20u) == 0u &&
+            rdna4_agdc_rd32(cap, 0x24u) == 1u &&
+            rdna4_agdc_rd32(cap, 0x2cu) == 4u,
+            "0x980 single DP display reports dp:1 dvi:0 aux:port1 max:4");
+
+    // 0x921 link config: live timing, associated port/stream, flags, polarity, HDR10 color/bpc, DSC.
     rdna4_agdc_raster liveR {2560u, 1440u, 2720u, 1525u, 48u, 32u, 3u, 5u, 597180000ull};
     rdna4_agdc_timing lt {};
     rdna4_agdc_link_timing(2560u, 1440u, &stub_raster_cb, &liveR, &lt);
     uint8_t lc[RDNA4_AGDC_LINK_CONFIG_LEN] {};
     s.check(lt.live == 1u && lt.h_blank == 160u && lt.v_blank == 85u &&
-            rdna4_agdc_fill_link_config_t(lc, sizeof(lc), &lt) == 0 &&
-            rdna4_agdc_rd32(lc, 0x44u) == 2560u && rdna4_agdc_rd32(lc, 0x54u) == 1440u,
-            "link config uses live OTG raster when dimensions match");
+            rdna4_agdc_fill_link_config_ex(lc, sizeof(lc), 0u, &lt, &ports[0]) == 0 &&
+            rdna4_agdc_rd32(lc, 0x00u) == 0u &&
+            rdna4_agdc_rd32(lc, 0x04u) == 0xffffffffu &&
+            rdna4_agdc_rd64(lc, 0x08u) == (RDNA4_AGDC_LINK_FLAG_ONLINE | RDNA4_AGDC_LINK_FLAG_MAY_GROUP | RDNA4_AGDC_LINK_FLAG_ASSOC) &&
+            rdna4_agdc_rd32(lc, 0x24u) == 1u &&
+            rdna4_agdc_rd32(lc, 0x44u) == 2560u && rdna4_agdc_rd32(lc, 0x54u) == 1440u &&
+            rdna4_agdc_rd32(lc, 0x74u) == 1u && rdna4_agdc_rd32(lc, 0x7cu) == 0u &&
+            rdna4_agdc_rd32(lc, 0x84u) == 1u &&
+            rdna4_agdc_rd16(lc, 0x8cu) == 0x0001u && // RGB444
+            rdna4_agdc_rd16(lc, 0x8eu) == 0x0004u && // 10bpc
+            rdna4_agdc_rd16(lc, 0x90u) == 0x0100u && // BT2020
+            rdna4_agdc_rd16(lc, 0x92u) == 0x0002u && // HDR10
+            rdna4_agdc_rd16(lc, 0x94u) == 128u &&    // DSC bpp_x16
+            rdna4_agdc_rd32(lc, 0xa4u) == 1u &&      // address.port = 1
+            rdna4_agdc_rd32(lc, 0xa8u) == 0u &&      // address.stream = 0
+            rdna4_agdc_rd32(lc, 0xacu) == RDNA4_AGDC_STREAM_ENABLED,
+            "0x921 encodes associated DP HDR10/10bpc/BT2020/DSC stream and flags");
+
+    // 0x921 secondary FB (index 1 -> port 2, SDR 8bpc) and disconnected FB (stream Released, unassociated).
+    s.check(rdna4_agdc_fill_link_config_ex(lc, sizeof(lc), 1u, &lt, &ports[1]) == 0 &&
+            rdna4_agdc_rd32(lc, 0x00u) == 1u &&
+            rdna4_agdc_rd16(lc, 0x8eu) == 0x0002u &&
+            rdna4_agdc_rd16(lc, 0x90u) == 0x0002u &&
+            rdna4_agdc_rd16(lc, 0x92u) == 0x0001u &&
+            rdna4_agdc_rd32(lc, 0xa4u) == 2u &&
+            rdna4_agdc_rd32(lc, 0xacu) == RDNA4_AGDC_STREAM_ENABLED,
+            "0x921 preserves secondary fbIndex, port 2, and SDR 8bpc colorimetry");
+
+    rdna4_agdc_port_state disconn = ports[0];
+    disconn.connected = 0u;
+    s.check(rdna4_agdc_fill_link_config_ex(lc, sizeof(lc), 0u, &lt, &disconn) == 0 &&
+            rdna4_agdc_rd64(lc, 0x08u) == RDNA4_AGDC_LINK_FLAG_MAY_GROUP &&
+            rdna4_agdc_rd32(lc, 0xa4u) == 0u &&
+            rdna4_agdc_rd32(lc, 0xacu) == RDNA4_AGDC_STREAM_RELEASED,
+            "0x921 reports unassociated/Released when display is disconnected");
+
+    // 0x0941 port capabilities: DP HBR3+DSC+HDR10 (port 1), HDMI SDR (port 2), aggregate (port 0), out-of-range (port 3).
+    uint8_t pcaps[RDNA4_AGDC_PORT_CAPS_LEN] {};
+    const uint32_t dpExpectedFeats = RDNA4_AGDC_PORT_FEAT_DP_BASE | RDNA4_AGDC_PORT_FEAT_HBR3 |
+                                     RDNA4_AGDC_PORT_FEAT_HBR2 | RDNA4_AGDC_PORT_FEAT_DSC |
+                                     RDNA4_AGDC_PORT_FEAT_HDR;
+    s.check(rdna4_agdc_fill_port_caps(pcaps, sizeof(pcaps), 1u, ports, 2u) == 0 &&
+            rdna4_agdc_rd32(pcaps, 0x00u) == 1u &&
+            rdna4_agdc_rd32(pcaps, 0x08u) == dpExpectedFeats &&
+            rdna4_agdc_rd32(pcaps, 0x0cu) == RDNA4_AGDC_PORT_ENC_RGB444,
+            "0x0941 port 1 reports DP HBR3+DSC+HDR features and RGB444 encoding");
+    s.check(rdna4_agdc_fill_port_caps(pcaps, sizeof(pcaps), 2u, ports, 2u) == 0 &&
+            rdna4_agdc_rd32(pcaps, 0x00u) == 2u &&
+            rdna4_agdc_rd32(pcaps, 0x08u) == 0u &&
+            rdna4_agdc_rd32(pcaps, 0x0cu) == RDNA4_AGDC_PORT_ENC_RGB444,
+            "0x0941 port 2 HDMI SDR reports zero DP/HDR features and RGB444 encoding");
+    s.check(rdna4_agdc_fill_port_caps(pcaps, sizeof(pcaps), 0u, ports, 2u) == 0 &&
+            rdna4_agdc_rd32(pcaps, 0x00u) == 0u &&
+            rdna4_agdc_rd32(pcaps, 0x08u) == dpExpectedFeats &&
+            rdna4_agdc_rd32(pcaps, 0x0cu) == RDNA4_AGDC_PORT_ENC_RGB444,
+            "0x0941 port 0 aggregates features across all active ports");
+    s.check(rdna4_agdc_fill_port_caps(pcaps, sizeof(pcaps), 3u, ports, 2u) == 2,
+            "0x0941 rejects out-of-range port with not-found code 2");
+    s.check(rdna4_agdc_fill_port_caps(pcaps, sizeof(pcaps) - 4u, 0u, ports, 2u) == 1,
+            "0x0941 rejects wrong buffer length with bad-arg code 1");
 
     uint8_t pc[RDNA4_AGDC_PIPELINE_CAPS_LEN] {};
     rdna4_le32(pc, 0x04u, RDNA4_AGDC_IB_TYPE);

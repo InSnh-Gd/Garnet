@@ -262,9 +262,9 @@ int main() {
 		expect_u("garnet-linkbpc=12 opts into 12", link_bpc_cap(true, 12u), 12u);
 		expect_u("garnet-linkbpc=16 clamps to 12", link_bpc_cap(true, 16u), 12u);
 
-		expect(!fb30_enabled(false, 0u), "garnet-fb30 absent defaults OFF");
-		expect(!fb30_enabled(true, 0u), "garnet-fb30=0 stays OFF");
-		expect(fb30_enabled(true, 1u), "garnet-fb30=1 opts IN");
+		expect(fb30_enabled(false, 0u), "garnet-fb30 absent defaults ON");
+		expect(!fb30_enabled(true, 0u), "garnet-fb30=0 opts OUT");
+		expect(fb30_enabled(true, 1u), "garnet-fb30=1 stays ON");
 
 		expect(!fb30_allowed(false, 10u, 10u), "fb30_allowed false when gate off");
 		expect(!fb30_allowed(true, 8u, 10u), "fb30_allowed false when sink is 8 bpc");
@@ -325,13 +325,54 @@ int main() {
 		       ciHdr.colorimetry == 0x0100u && ciHdr.dynamicRange == 0x0002u,
 		       "timingColorInfoForBpc(10, hdrActive=true) -> RGB444 10bpc BT2020 HDR10");
 
-		// HDR opt-in boot-arg gates default OFF (explicit non-zero opts IN).
-		expect(!hdradv_enabled(false, 0u) && !hdradv_enabled(true, 0u) && hdradv_enabled(true, 1u),
-		       "garnet-hdradv defaults OFF, stays OFF on =0, opts IN on non-zero");
-		expect(!hdr10_enabled(false, 0u) && !hdr10_enabled(true, 0u) && hdr10_enabled(true, 1u),
-		       "garnet-hdr10 defaults OFF, stays OFF on =0, opts IN on non-zero");
+		// HDR opt-out boot-arg gates default ON (explicit =0 opts OUT).
+		expect(hdradv_enabled(false, 0u) && !hdradv_enabled(true, 0u) && hdradv_enabled(true, 1u),
+		       "garnet-hdradv defaults ON, opts OUT on =0, stays ON on non-zero");
+		expect(hdr10_enabled(false, 0u) && !hdr10_enabled(true, 0u) && hdr10_enabled(true, 1u),
+		       "garnet-hdr10 defaults ON, opts OUT on =0, stays ON on non-zero");
 
-		// IOFBTimingRange capability builder honors EDID bpc, link cap, CTA 0x05, CTA 0x06 bit 2.
+		// Connection color attributes ('cyuv', 'colr', ' bpc', '\0grd', '\0dpd'):
+		// 'cyuv' must always report kIODisplayColorModeRGB (0x1), never Reserved (0x0).
+		expect_u("connectionColorMode always returns RGB (0x1)", connectionColorMode(), kColorModeRGB);
+		expect_u("connectionColorModesSupported returns RGB (0x1)", connectionColorModesSupported(), kColorModeRGB);
+		expect_u("connectionColorDepthsSupported(8,10) -> 8bpc only", connectionColorDepthsSupported(8u, 10u), kRgbBpcBits8);
+		expect_u("connectionColorDepthsSupported(10,10) -> 8|10bpc", connectionColorDepthsSupported(10u, 10u),
+		         kRgbBpcBits8 | kRgbBpcBits10);
+		expect_u("connectionColorDepthsSupported(12,10) -> 8|10bpc", connectionColorDepthsSupported(12u, 10u),
+		         kRgbBpcBits8 | kRgbBpcBits10);
+		expect_u("connectionColorDepthsSupported(12,12) -> 8|10|12bpc", connectionColorDepthsSupported(12u, 12u),
+		         kRgbBpcBits8 | kRgbBpcBits10 | kRgbBpcBits12);
+		expect_u("connectionColorDepthsSupported(10,8) -> 8bpc only", connectionColorDepthsSupported(10u, 8u), kRgbBpcBits8);
+		expect_u("gatedColorLinkBpcCap(false, 10) caps at 8 bpc for garnet-fb30=0",
+		         gatedColorLinkBpcCap(false, 10u), 8u);
+		expect_u("gatedColorLinkBpcCap(false, 12) caps at 8 bpc for garnet-fb30=0",
+		         gatedColorLinkBpcCap(false, 12u), 8u);
+		expect_u("gatedColorLinkBpcCap(true, 10) preserves 10 bpc",
+		         gatedColorLinkBpcCap(true, 10u), 10u);
+		expect_u("garnet-fb30=0 caps ' bpc' at 8bpc on 10bpc DP monitor",
+		         connectionColorDepthsSupported(10u, effective30BitLinkBpc(true, 8u, gatedColorLinkBpcCap(false, 10u))),
+		         kRgbBpcBits8);
+		expect_u("controllerDepthsSupported(8) -> 8bpc", controllerDepthsSupported(8u), kRgbBpcBits8);
+		expect_u("controllerDepthsSupported(10) -> 8|10bpc", controllerDepthsSupported(10u),
+		         kRgbBpcBits8 | kRgbBpcBits10);
+		expect_u("controllerDepthsSupported(12) -> 8|10|12bpc", controllerDepthsSupported(12u),
+		         kRgbBpcBits8 | kRgbBpcBits10 | kRgbBpcBits12);
+		expect_u("controllerColorDepth(8) -> 8bpc bit", controllerColorDepth(8u), kRgbBpcBits8);
+		expect_u("controllerColorDepth(10) -> 10bpc bit", controllerColorDepth(10u), kRgbBpcBits10);
+		expect_u("controllerColorDepth(12) -> 12bpc bit", controllerColorDepth(12u), kRgbBpcBits12);
+		expect(connectionColorModeRequestAllowed(kColorModeRGB) &&
+		       connectionColorModeRequestAllowed(kColorModeAuto) &&
+		       !connectionColorModeRequestAllowed(kColorModeReserved) &&
+		       !connectionColorModeRequestAllowed(0x00000010u) &&
+		       !connectionColorModeRequestAllowed(0x00000100u),
+		       "setAttributeForConnection('cyuv') accepts RGB/Auto and rejects Reserved/YCbCr");
+		expect(connectionColorDepthRequestAllowed(kRgbBpcBits8, kRgbBpcBits8 | kRgbBpcBits10) &&
+		       connectionColorDepthRequestAllowed(kRgbBpcBits10, kRgbBpcBits8 | kRgbBpcBits10) &&
+		       !connectionColorDepthRequestAllowed(0u, kRgbBpcBits8 | kRgbBpcBits10) &&
+		       !connectionColorDepthRequestAllowed(kRgbBpcBits12, kRgbBpcBits8 | kRgbBpcBits10),
+		       "setAttributeForConnection(' bpc'/'\\0dpd') accepts supported bits and rejects unsupported");
+
+		// IOFBTimingRange capability builder honors EDID bpc, link cap, CTA 0x05 BT.2020, CTA 0x06 PQ + SMD Type 1.
 		rdna4edidmodes::CtaColorCaps ctaNone {};
 		const TimingRangeCaps trSdr = buildTimingRangeCaps(8u, 10u, ctaNone, 600000000ULL, 17280000000ULL);
 		expect(trSdr.supportedPixelEncoding == 0x0001u &&
@@ -341,6 +382,19 @@ int main() {
 		       "8 bpc SDR sink TimingRange exposes RGB444 / 8bpc / sRGB / SDR only");
 
 		rdna4edidmodes::CtaColorCaps ctaHdr { true, 0x05u, 0x01u, 0x60u, 0x60u, 0x04u };
+		const TimingRangeCaps trHdr8bpcSink = buildTimingRangeCaps(8u, 10u, ctaHdr, 600000000ULL, 17280000000ULL);
+		expect(trHdr8bpcSink.supportedDynamicRangeModes == 0x0001u,
+		       "8 bpc sink never advertises HDR10 even if CTA block lists PQ");
+		rdna4edidmodes::CtaColorCaps ctaNoSmd { true, 0x05u, 0x00u, 0x60u, 0x60u, 0x04u };
+		expect(buildTimingRangeCaps(10u, 10u, ctaNoSmd, 600000000ULL, 17280000000ULL).supportedDynamicRangeModes == 0x0001u,
+		       "missing CTA-861 SMD Type 1 keeps TimingRange SDR-only");
+		rdna4edidmodes::CtaColorCaps ctaNoBt2020 { false, 0x05u, 0x01u, 0x60u, 0x60u, 0x04u };
+		expect(buildTimingRangeCaps(10u, 10u, ctaNoBt2020, 600000000ULL, 17280000000ULL).supportedDynamicRangeModes == 0x0001u,
+		       "missing CTA-861 BT.2020 RGB keeps TimingRange SDR-only");
+		expect(buildTimingRangeCaps(10u, 10u, ctaHdr, 600000000ULL, 17280000000ULL, /*allowHdr10=*/false)
+		           .supportedDynamicRangeModes == 0x0001u,
+		       "allowHdr10=false escape hatch keeps TimingRange SDR-only");
+
 		const TimingRangeCaps trHdr10 = buildTimingRangeCaps(12u, 10u, ctaHdr, 1600000000ULL, 25920000000ULL);
 		expect(trHdr10.supportedPixelEncoding == 0x0001u &&
 		       trHdr10.supportedBitsPerColorComponent == (0x0002u | 0x0004u) &&
@@ -351,21 +405,154 @@ int main() {
 		expect(trHdr12.supportedBitsPerColorComponent == (0x0002u | 0x0004u | 0x0008u),
 		       "12 bpc HDR sink with cap=12 exposes 8|10|12 bpc");
 
-		// Exhaustive 5-variable truth table for hdr10_preconditions_met.
+		// Exhaustive truth table for hdr10_preconditions_met (gate, bt2020, PQ EOTF, SMD Type 1, bpc, depth, req).
 		for (int g = 0; g < 2; ++g) {
-			for (int e = 0; e < 2; ++e) {
-				for (int b = 0; b < 2; ++b) {
-					for (int d = 0; d < 2; ++d) {
-						for (int r = 0; r < 2; ++r) {
-							rdna4edidmodes::CtaColorCaps c {};
-							c.eotfMask = e ? 0x04u : 0x01u;
-							const bool got = hdr10_preconditions_met(g != 0, c, b ? 10u : 8u, d, r != 0);
-							const bool want = (g && e && b && d == 1 && r);
-							expect(got == want, "hdr10_preconditions_met matches exact conjunction");
+			for (int c20 = 0; c20 < 2; ++c20) {
+				for (int e = 0; e < 2; ++e) {
+					for (int smd = 0; smd < 2; ++smd) {
+						for (int b = 0; b < 2; ++b) {
+							for (int d = 0; d < 2; ++d) {
+								for (int r = 0; r < 2; ++r) {
+									rdna4edidmodes::CtaColorCaps c {};
+									c.bt2020rgb = (c20 != 0);
+									c.eotfMask  = e ? 0x04u : 0x01u;
+									c.smdMask   = smd ? 0x01u : 0x00u;
+									const bool got = hdr10_preconditions_met(g != 0, c, b ? 10u : 8u, d, r != 0);
+									const bool want = (g && c20 && e && smd && b && d == 1 && r);
+									expect(got == want, "hdr10_preconditions_met matches exact conjunction");
+								}
+							}
 						}
 					}
 				}
 			}
+		}
+
+		// Programmable detailed timing validation & installation (CoreDisplay IOFBInstallMode / HDR10 protocol).
+		{
+			DetailedTimingValidationCaps hdrCaps {};
+			hdrCaps.maxPixelClockHz        = 1600000000ULL;
+			hdrCaps.maxApertureBytes       = kMaxFullBarConsoleApertureBytes;
+			hdrCaps.consoleWidth           = 3840u;
+			hdrCaps.consoleHeight          = 2160u;
+			hdrCaps.consoleRowBytes        = 3840u * 4u;
+			hdrCaps.limits.valid           = true;
+			hdrCaps.limits.minRefreshMilliHz = 48000u;
+			hdrCaps.limits.maxRefreshMilliHz = 160000u;
+			hdrCaps.limits.maxPixelClockHz = 1600000000ULL;
+			hdrCaps.supportedPixelEncoding = trHdr10.supportedPixelEncoding;
+			hdrCaps.supportedBpc           = trHdr10.supportedBitsPerColorComponent;
+			hdrCaps.supportedColorimetry   = trHdr10.supportedColorimetryModes;
+			hdrCaps.supportedDynamicRange  = trHdr10.supportedDynamicRangeModes;
+			hdrCaps.allow30Bit             = true;
+			hdrCaps.dscSupported           = true;
+
+			DetailedTimingCandidate hdrCand {};
+			hdrCand.modeId                 = 0x80000005u;
+			hdrCand.signalConfig           = 1u;
+			hdrCand.pixelClockHz           = 533250000ULL;
+			hdrCand.hActive                = 3840u;
+			hdrCand.hBlank                 = 160u;
+			hdrCand.hSyncOffset            = 48u;
+			hdrCand.hSyncWidth             = 32u;
+			hdrCand.vActive                = 2160u;
+			hdrCand.vBlank                 = 62u;
+			hdrCand.vSyncOffset            = 3u;
+			hdrCand.vSyncWidth             = 5u;
+			hdrCand.hSyncConfig            = 1u;
+			hdrCand.vSyncConfig            = 0u;
+			hdrCand.pixelEncoding          = 0x0001u;
+			hdrCand.bitsPerColorComponent  = 0x0004u;
+			hdrCand.colorimetry            = 0x0100u;
+			hdrCand.dynamicRange           = 0x0002u;
+
+			InstalledMode hdrMode {};
+			expect(validateDetailedTimingCandidate(hdrCand, hdrCaps, &hdrMode) &&
+			       hdrMode.isHdr10() && hdrMode.modeId == 0x80000005u &&
+			       hdrMode.color.colorimetry == 0x0100u && hdrMode.color.bitsPerColorComponent == 0x0004u,
+			       "valid 4K60 10bpc BT2020 HDR10 programmable timing accepted");
+
+			// Negative rejections: SDR-only sink, allow30Bit=false, 8bpc HDR10, sRGB HDR10, interlaced, rotated, scaled, YCbCr, 8K aperture overflow.
+			DetailedTimingValidationCaps sdrCaps = hdrCaps;
+			sdrCaps.supportedDynamicRange = 0x0001u;
+			expect(!validateDetailedTimingCandidate(hdrCand, sdrCaps, nullptr),
+			       "HDR10 timing rejected when sink is SDR-only");
+			DetailedTimingValidationCaps no30Caps = hdrCaps;
+			no30Caps.allow30Bit = false;
+			no30Caps.supportedBpc = buildTimingRangeCaps(10u, gatedColorLinkBpcCap(false, 10u), ctaHdr, 1600000000ULL, 0ULL, false).supportedBitsPerColorComponent;
+			no30Caps.supportedDynamicRange = 0x0001u;
+			expect(!validateDetailedTimingCandidate(hdrCand, no30Caps, nullptr),
+			       "HDR10 timing rejected when allow30Bit=false");
+			DetailedTimingCandidate sdr10Cand = hdrCand;
+			sdr10Cand.colorimetry = 0x0002u;
+			sdr10Cand.dynamicRange = 0x0001u;
+			sdr10Cand.bitsPerColorComponent = 0x0004u;
+			expect(!validateDetailedTimingCandidate(sdr10Cand, no30Caps, nullptr),
+			       "10bpc SDR timing rejected when garnet-fb30=0 caps TimingRange to 8bpc");
+
+			DetailedTimingCandidate bad = hdrCand;
+			bad.bitsPerColorComponent = 0x0002u;
+			expect(!validateDetailedTimingCandidate(bad, hdrCaps, nullptr), "8bpc HDR10 timing rejected");
+			bad = hdrCand; bad.colorimetry = 0x0002u;
+			expect(!validateDetailedTimingCandidate(bad, hdrCaps, nullptr), "sRGB HDR10 timing rejected");
+			bad = hdrCand; bad.signalConfig = 0x00000005u;
+			expect(!validateDetailedTimingCandidate(bad, hdrCaps, nullptr), "interlaced timing rejected");
+			bad = hdrCand; bad.scalerFlags = 0x00000030u;
+			expect(!validateDetailedTimingCandidate(bad, hdrCaps, nullptr), "rotated timing rejected");
+			bad = hdrCand; bad.horizontalScaled = 1920u;
+			expect(!validateDetailedTimingCandidate(bad, hdrCaps, nullptr), "hardware-scaled timing rejected");
+			bad = hdrCand; bad.pixelEncoding = 0x0004u;
+			expect(!validateDetailedTimingCandidate(bad, hdrCaps, nullptr), "YCbCr pixelEncoding rejected");
+			bad = hdrCand; bad.dynamicRange = 0x0004u;
+			expect(!validateDetailedTimingCandidate(bad, hdrCaps, nullptr), "unsupported dynamicRange rejected");
+			bad = hdrCand; bad.hActive = 7680u; bad.vActive = 4320u;
+			expect(!validateDetailedTimingCandidate(bad, hdrCaps, nullptr), "8K timing rejected on 64 MiB aperture");
+			bad = hdrCand; bad.dscCompressedBitsPerPixel = 128u;
+			DetailedTimingValidationCaps noDsc = hdrCaps; noDsc.dscSupported = false;
+			expect(!validateDetailedTimingCandidate(bad, noDsc, nullptr), "DSC timing rejected when link has no DSC");
+
+			// Install SDR + HDR10 programmable modes (with bit 31 set, negative as int32_t!) into ModeTable.
+			DetailedTimingCandidate sdrCand = hdrCand;
+			sdrCand.modeId = 0x80000001u;
+			sdrCand.bitsPerColorComponent = 0x0002u;
+			sdrCand.colorimetry = 0x0002u;
+			sdrCand.dynamicRange = 0x0001u;
+			InstalledMode sdrMode {};
+			expect(validateDetailedTimingCandidate(sdrCand, hdrCaps, &sdrMode) && !sdrMode.isHdr10(),
+			       "valid 4K60 SDR programmable timing accepted");
+
+			ModeTable ptbl = tbl;
+			size_t slot0 = 99u, slot1 = 99u, slotDup = 99u;
+			expect(upsertInstalledMode(ptbl, sdrMode, &slot0) && upsertInstalledMode(ptbl, hdrMode, &slot1) &&
+			       slot0 == 0u && slot1 == 1u && ptbl.installedCount == 2u,
+			       "upsertInstalledMode stores SDR and HDR10 programmable modes at sequential slots");
+			expect(upsertInstalledMode(ptbl, hdrMode, &slotDup) && slotDup == 1u && ptbl.installedCount == 2u,
+			       "upsertInstalledMode deduplicates existing modeId in-place");
+
+			const int32_t hdrId = static_cast<int32_t>(0x80000005u);
+			const int32_t sdrId = static_cast<int32_t>(0x80000001u);
+			expect(hdrId < 0, "programmable mode ID has bit 31 set (negative as SInt32)");
+			expect(modeIsHdr10(ptbl, hdrId) && !modeIsHdr10(ptbl, sdrId) && !modeIsHdr10(ptbl, 1),
+			       "modeIsHdr10 identifies only installed HDR10 programmable modes");
+
+			rdna4edidmodes::DetailedTiming resolved {};
+			expect(modeForId(ptbl, hdrId, &resolved) && resolved.width == 3840u && resolved.height == 2160u,
+			       "modeForId resolves negative SInt32 programmable mode ID");
+			ModeInfoSummary hdrInfo {};
+			expect(modeInfoForId(ptbl, hdrId, &hdrInfo, /*allow30=*/true) &&
+			       hdrInfo.maxDepthIndex == 1u && (hdrInfo.flags & 0x4u) == 0u,
+			       "HDR10 programmable mode exposes depth 1 and never claims Default flag");
+			PixelSpec hdrPx {};
+			expect(pixelSpecForMode(ptbl, hdrId, 1, true, &hdrPx, /*allow30=*/true) &&
+			       hdrPx.bitsPerComponent == 10u && hdrPx.activeWidth == 3840u,
+			       "pixelSpecForMode resolves 30-bit pixel spec for HDR10 programmable mode");
+			expect(!modeForId(ptbl, static_cast<int32_t>(0x80000099u), &resolved),
+			       "unknown negative mode ID still rejected");
+
+			clearInstalledModes(ptbl);
+			expect(ptbl.installedCount == 0u && !modeForId(ptbl, hdrId, &resolved) &&
+			       modeForId(ptbl, static_cast<int32_t>(ptbl.activeModeId), &resolved),
+			       "clearInstalledModes removes programmable modes while preserving base EDID modes");
 		}
 
 		// Effective 30-bit link bpc: DP modeset can upgrade from GOP 8 bpc up to linkBpcCap;

@@ -3,7 +3,7 @@
 //
 // Pure AppleGraphicsDeviceControl (AGDC) vendor wire constants and reply builders
 // for GarnetAGDC (commands 0x1 vendor info, 0x980 GPU capability, 0x921 link config,
-// and 0x711 pipeline capabilities).
+// 0x941 port capabilities, and 0x711 pipeline capabilities).
 
 #ifndef GARNET_DCN_AGDC_TYPES_H
 #define GARNET_DCN_AGDC_TYPES_H
@@ -18,13 +18,71 @@ extern "C" {
 #define RDNA4_AGDC_CMD_VENDOR_INFO    0x1u
 #define RDNA4_AGDC_CMD_GPU_CAPABILITY 0x980u
 #define RDNA4_AGDC_CMD_LINK_CONFIG    0x921u
+#define RDNA4_AGDC_CMD_PORT_CAPS      0x941u
 #define RDNA4_AGDC_CMD_PIPELINE_CAPS  0x711u
 
 #define RDNA4_AGDC_VENDOR_INFO_LEN    0x2cu
 #define RDNA4_AGDC_GPU_CAP_LEN        0xdcu
 #define RDNA4_AGDC_LINK_CONFIG_LEN    0xb0u
+#define RDNA4_AGDC_PORT_CAPS_LEN      0x30u
 #define RDNA4_AGDC_PIPELINE_CAPS_LEN  0x196cu
 #define RDNA4_AGDC_MAX_FB             7u
+
+// AGDCLinkConfig_t.flags bits (verified against AGDCDiagnose / AMDRadeonX6000).
+#define RDNA4_AGDC_LINK_FLAG_ONLINE    0x01ull
+#define RDNA4_AGDC_LINK_FLAG_MAY_GROUP 0x02ull
+#define RDNA4_AGDC_LINK_FLAG_FIXED     0x04ull
+#define RDNA4_AGDC_LINK_FLAG_ASSOC     0x08ull
+#define RDNA4_AGDC_LINK_FLAG_GROUPED   0x10ull
+
+// AGDCLinkConfig_t.streamState values (verified against AGDCDiagnose).
+#define RDNA4_AGDC_STREAM_RELEASED     0u
+#define RDNA4_AGDC_STREAM_ENABLED      1u
+#define RDNA4_AGDC_STREAM_DISABLED     0x80000000u
+
+// AGDCPortCapability_t feature & pixel-encoding flags (verified against AMDRadeonX6000).
+#define RDNA4_AGDC_PORT_FEAT_DP_BASE   0x00000003u
+#define RDNA4_AGDC_PORT_FEAT_MST       0x00000008u
+#define RDNA4_AGDC_PORT_FEAT_HBR3      0x00000010u
+#define RDNA4_AGDC_PORT_FEAT_DSC       0x00001400u
+#define RDNA4_AGDC_PORT_FEAT_HBR2      0x00020004u
+#define RDNA4_AGDC_PORT_FEAT_HDR       0x01000000u
+#define RDNA4_AGDC_PORT_ENC_RGB444     0x00000001u
+
+// Per-endpoint live display state shared from primary/secondary framebuffers to GarnetAGDC.
+typedef struct {
+    uint8_t  valid;
+    uint8_t  connected;
+    uint8_t  is_dp;
+    uint8_t  has_aux;
+    uint8_t  has_ddc;
+    uint8_t  mst_supported;
+    uint8_t  dsc_supported;
+    uint8_t  dsc_active;
+    uint8_t  hdr_capable;
+    uint8_t  hdr_active;
+    uint8_t  sink_max_bpc;
+    uint8_t  active_bpc;
+    uint8_t  trained_link_rate; // DPCD rate code (0x06/0x0a/0x14/0x1e) or 0 for HDMI
+    uint8_t  trained_lanes;     // DP lane count (1/2/4) or 0 for HDMI
+    uint8_t  h_positive;
+    uint8_t  v_positive;
+    uint16_t pixel_encoding;     // IOGraphicsTypes: 0x0001 = RGB444
+    uint16_t bits_per_component; // IOGraphicsTypes: 0x0002=8, 0x0004=10, 0x0008=12
+    uint16_t colorimetry;        // IOGraphicsTypes: 0x0002=sRGB, 0x0100=BT2020
+    uint16_t dynamic_range;      // IOGraphicsTypes: 0x0001=SDR, 0x0002=HDR10
+    uint16_t dsc_bpp_x16;
+    uint16_t dsc_slice_h;
+    uint16_t dsc_slice_w;
+    uint16_t reserved0;
+    uint32_t max_pipes;          // Controller pipe count (0 -> default to nfb)
+} rdna4_agdc_port_state;
+
+static inline void rdna4_le16(uint8_t *p, uint32_t off, uint16_t v)
+{
+    p[off]      = (uint8_t)v;
+    p[off + 1u] = (uint8_t)(v >> 8);
+}
 
 static inline void rdna4_le32(uint8_t *p, uint32_t off, uint32_t v)
 {
@@ -40,10 +98,21 @@ static inline void rdna4_le64(uint8_t *p, uint32_t off, uint64_t v)
     rdna4_le32(p, off + 4u, (uint32_t)(v >> 32));
 }
 
+static inline uint16_t rdna4_agdc_rd16(const uint8_t *p, uint32_t off)
+{
+    return (uint16_t)((uint32_t)p[off] | ((uint32_t)p[off + 1u] << 8));
+}
+
 static inline uint32_t rdna4_agdc_rd32(const uint8_t *p, uint32_t off)
 {
     return (uint32_t)p[off] | ((uint32_t)p[off + 1u] << 8) |
            ((uint32_t)p[off + 2u] << 16) | ((uint32_t)p[off + 3u] << 24);
+}
+
+static inline uint64_t rdna4_agdc_rd64(const uint8_t *p, uint32_t off)
+{
+    return (uint64_t)rdna4_agdc_rd32(p, off) |
+           ((uint64_t)rdna4_agdc_rd32(p, off + 4u) << 32);
 }
 
 static inline int rdna4_agdc_fill_vendor_info(uint8_t *out, size_t len)
@@ -57,22 +126,100 @@ static inline int rdna4_agdc_fill_vendor_info(uint8_t *out, size_t len)
     return 0;
 }
 
-static inline int rdna4_agdc_fill_gpu_capability(uint8_t *out, size_t len, uint64_t pci,
-                                                 const uint64_t *fbs, uint32_t nfb)
+static inline int rdna4_agdc_fill_gpu_capability_ex(uint8_t *out, size_t len, uint64_t pci,
+                                                    const uint64_t *fbs,
+                                                    const rdna4_agdc_port_state *ports,
+                                                    uint32_t nfb, uint32_t max_pipes)
 {
     if (!out || len != RDNA4_AGDC_GPU_CAP_LEN || nfb == 0u || nfb > RDNA4_AGDC_MAX_FB || !fbs) {
         return 1;
     }
     for (size_t i = 0; i < len; i++) out[i] = 0;
-    uint64_t mask = 0;
+    uint64_t port_mask = 0ull;
+    uint64_t mst_mask  = 0ull;
+    uint64_t ddc_mask  = 0ull;
+    uint64_t aux_mask  = 0ull;
+    uint32_t dvi_streams = 0u;
+    uint32_t dp_streams  = 0u;
+    uint32_t mst_streams = 0u;
     for (uint32_t i = 0; i < nfb; i++) {
-        mask |= (uint64_t)2u << i;
+        const uint64_t pbit = (uint64_t)2u << i; /* 1-based port bit: FB i -> port (i+1) */
+        port_mask |= pbit;
         rdna4_le64(out, 0x3cu + 8u * i, fbs[i]);
+        if (ports && ports[i].valid) {
+            if (ports[i].has_ddc) ddc_mask |= pbit;
+            if (ports[i].is_dp) {
+                dp_streams++;
+                if (ports[i].has_aux) aux_mask |= pbit;
+                if (ports[i].mst_supported) {
+                    mst_mask |= pbit;
+                    mst_streams++;
+                }
+            } else {
+                dvi_streams++;
+            }
+        } else {
+            ddc_mask |= pbit;
+            dvi_streams++;
+        }
     }
-    rdna4_le64(out, 0x00u, mask);
-    rdna4_le32(out, 0x20u, nfb);
+    const uint32_t max_streams = (max_pipes >= nfb) ? max_pipes : nfb;
+    rdna4_le64(out, 0x00u, port_mask);
+    rdna4_le64(out, 0x08u, mst_mask);
+    rdna4_le64(out, 0x10u, ddc_mask);
+    rdna4_le64(out, 0x18u, aux_mask);
+    rdna4_le32(out, 0x20u, dvi_streams);
+    rdna4_le32(out, 0x24u, dp_streams);
+    rdna4_le32(out, 0x28u, mst_streams);
+    rdna4_le32(out, 0x2cu, max_streams);
     rdna4_le32(out, 0x30u, nfb);
     rdna4_le64(out, 0x34u, pci);
+    return 0;
+}
+
+static inline int rdna4_agdc_fill_gpu_capability(uint8_t *out, size_t len, uint64_t pci,
+                                                 const uint64_t *fbs, uint32_t nfb)
+{
+    return rdna4_agdc_fill_gpu_capability_ex(out, len, pci, fbs, 0, nfb, nfb);
+}
+
+static inline uint32_t rdna4_agdc_port_features_for(const rdna4_agdc_port_state *ps)
+{
+    if (!ps || !ps->valid) return 0u;
+    uint32_t feats = 0u;
+    if (ps->is_dp) {
+        feats |= RDNA4_AGDC_PORT_FEAT_DP_BASE;
+        if (ps->mst_supported) feats |= RDNA4_AGDC_PORT_FEAT_MST;
+        if (ps->trained_link_rate >= 0x1eu) feats |= RDNA4_AGDC_PORT_FEAT_HBR3;
+        if (ps->trained_link_rate >= 0x14u) feats |= RDNA4_AGDC_PORT_FEAT_HBR2;
+        if (ps->dsc_supported) feats |= RDNA4_AGDC_PORT_FEAT_DSC;
+    }
+    if (ps->hdr_capable) feats |= RDNA4_AGDC_PORT_FEAT_HDR;
+    return feats;
+}
+
+/* Returns 0 on success, 1 on bad buffer/args, 2 when requested port is out of range. */
+static inline int rdna4_agdc_fill_port_caps(uint8_t *out, size_t len, uint32_t port,
+                                            const rdna4_agdc_port_state *ports, uint32_t nports)
+{
+    if (!out || len != RDNA4_AGDC_PORT_CAPS_LEN || nports == 0u || nports > RDNA4_AGDC_MAX_FB) {
+        return 1;
+    }
+    if (port > nports) return 2;
+    for (size_t i = 0; i < len; i++) out[i] = 0;
+
+    uint32_t feats = 0u;
+    uint32_t penc  = RDNA4_AGDC_PORT_ENC_RGB444;
+    if (port == 0u) {
+        for (uint32_t i = 0u; i < nports; ++i) {
+            if (ports) feats |= rdna4_agdc_port_features_for(&ports[i]);
+        }
+    } else if (ports) {
+        feats = rdna4_agdc_port_features_for(&ports[port - 1u]);
+    }
+    rdna4_le32(out, 0x00u, port);
+    rdna4_le32(out, 0x08u, feats);
+    rdna4_le32(out, 0x0cu, penc);
     return 0;
 }
 
@@ -147,11 +294,29 @@ static inline void rdna4_agdc_link_timing(uint32_t lw, uint32_t lh,
     rdna4_agdc_timing_for(lw, lh, ok ? &lr : 0, lt);
 }
 
-static inline int rdna4_agdc_fill_link_config_t(uint8_t *out, size_t len,
-                                                const rdna4_agdc_timing *t)
+static inline int rdna4_agdc_fill_link_config_ex(uint8_t *out, size_t len, uint32_t fb_index,
+                                                 const rdna4_agdc_timing *t,
+                                                 const rdna4_agdc_port_state *ps)
 {
     if (!out || !t || len != RDNA4_AGDC_LINK_CONFIG_LEN) return 1;
     for (size_t i = 0; i < len; i++) out[i] = 0;
+
+    const uint8_t connected = (!ps || !ps->valid || ps->connected) ? 1u : 0u;
+    const uint64_t flags = connected
+                               ? (RDNA4_AGDC_LINK_FLAG_ONLINE | RDNA4_AGDC_LINK_FLAG_MAY_GROUP |
+                                  RDNA4_AGDC_LINK_FLAG_ASSOC)
+                               : RDNA4_AGDC_LINK_FLAG_MAY_GROUP;
+    const uint16_t enc = (ps && ps->valid && ps->pixel_encoding) ? ps->pixel_encoding : 0x0001u;
+    const uint16_t bpc = (ps && ps->valid && ps->bits_per_component) ? ps->bits_per_component : 0x0002u;
+    const uint16_t col = (ps && ps->valid && ps->colorimetry) ? ps->colorimetry : 0x0002u;
+    const uint16_t dyn = (ps && ps->valid && ps->dynamic_range) ? ps->dynamic_range : 0x0001u;
+    const uint32_t hpos = (!ps || !ps->valid || ps->h_positive) ? 1u : 0u;
+    const uint32_t vpos = (!ps || !ps->valid || ps->v_positive) ? 1u : 0u;
+
+    rdna4_le32(out, 0x00u, fb_index);
+    rdna4_le32(out, 0x04u, 0xffffffffu); /* ungrouped (-1) */
+    rdna4_le64(out, 0x08u, flags);
+    rdna4_le32(out, 0x24u, 1u); /* kIODigitalSignal */
     rdna4_le64(out, 0x2cu, t->pixel_clock);
     rdna4_le64(out, 0x34u, t->pixel_clock);
     rdna4_le64(out, 0x3cu, t->pixel_clock);
@@ -163,7 +328,28 @@ static inline int rdna4_agdc_fill_link_config_t(uint8_t *out, size_t len,
     rdna4_le32(out, 0x58u, t->v_blank);
     rdna4_le32(out, 0x5cu, t->v_sync_off);
     rdna4_le32(out, 0x60u, t->v_sync_w);
+    rdna4_le32(out, 0x74u, hpos);
+    rdna4_le32(out, 0x7cu, vpos);
+    rdna4_le32(out, 0x84u, 1u); /* numLinks */
+    rdna4_le16(out, 0x8cu, enc);
+    rdna4_le16(out, 0x8eu, bpc);
+    rdna4_le16(out, 0x90u, col);
+    rdna4_le16(out, 0x92u, dyn);
+    if (ps && ps->valid && ps->dsc_active) {
+        rdna4_le16(out, 0x94u, ps->dsc_bpp_x16);
+        rdna4_le16(out, 0x96u, ps->dsc_slice_h);
+        rdna4_le16(out, 0x98u, ps->dsc_slice_w);
+    }
+    rdna4_le32(out, 0xa4u, connected ? (fb_index + 1u) : 0u);
+    rdna4_le32(out, 0xa8u, 0u);
+    rdna4_le32(out, 0xacu, connected ? RDNA4_AGDC_STREAM_ENABLED : RDNA4_AGDC_STREAM_RELEASED);
     return 0;
+}
+
+static inline int rdna4_agdc_fill_link_config_t(uint8_t *out, size_t len,
+                                                const rdna4_agdc_timing *t)
+{
+    return rdna4_agdc_fill_link_config_ex(out, len, 0u, t, 0);
 }
 
 static inline int rdna4_agdc_fill_link_config(uint8_t *out, size_t len, uint32_t w, uint32_t h)

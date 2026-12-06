@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "amd/amdgpu_log.h"
+#include "dcn/agdc_service.hpp"
 #include "dcn/dcn.hpp"
 #include "dcn/dcn41_ddc_pad_pure.h"
 #include "dcn/dcn41_modeset.h"
@@ -469,16 +470,23 @@ void AMDGarnetPrimaryFramebuffer::publishEdidProperty() {
 }
 
 void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
-    if (!fHdrAdvOn || !fFbLock) return;
+    if (!fFbLock) return;
 
     IODisplayTimingRangeV2 tr {};
     bzero(&tr, sizeof(tr));
+    rdna4_agdc_port_state agdcSnap {};
+    bool publishRange = false;
 
     IOLockLock(fFbLock);
     const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
+    const bool isDp = fActiveOutput.found ? fActiveOutput.isDp : fIsDp;
     const bool canDpSwitch = fActiveOutput.found && fActiveOutput.isDp &&
                              fActiveOutput.auxValid && fDpcdCaps.valid;
     const bool allowOdm = canDpSwitch && rdna4dcn::odmCombineAllowed(/*modeRequired=*/true);
+    const bool allow30 = allow30BitLocked();
+    const bool allowHdr10 = fHdrAdvOn && fHdr10Gate && allow30;
+    publishRange = fHdrAdvOn;
+
     uint64_t maxPclk = 600000000ULL;
     if (canDpSwitch) {
         maxPclk = rdna4modeset::maxSupportedPixelClockHz(
@@ -510,50 +518,95 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
         if (kbps > 0ULL) maxBwBps = kbps * 1000ULL;
     }
     const rdna4fbprimary::TimingRangeCaps caps =
-        rdna4fbprimary::buildTimingRangeCaps(sinkBpc, fLinkBpcCap, fCtaCaps, maxPclk, maxBwBps);
+        rdna4fbprimary::buildTimingRangeCaps(
+            sinkBpc, rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap),
+            fCtaCaps, maxPclk, maxBwBps, allowHdr10);
 
-    tr.version                   = kIOTimingRangeV2;
-    tr.minPixelClock             = 25000000ULL;
-    tr.maxPixelClock             = caps.maxPixelClockHz;
-    tr.supportedSyncFlags        = kIORangeSupportsSeparateSyncs;
-    tr.supportedSignalLevels     = kIORangeSupportsSignal_0700_0300;
-    tr.minFrameRate              = (fModes.list.limits.valid && fModes.list.limits.minRefreshMilliHz >= 1000u)
-                                       ? (fModes.list.limits.minRefreshMilliHz / 1000u) : 24u;
-    tr.maxFrameRate              = (fModes.list.limits.valid && fModes.list.limits.maxRefreshMilliHz >= 1000u)
-                                       ? (fModes.list.limits.maxRefreshMilliHz / 1000u) : 240u;
-    tr.maxHorizontalTotal        = 16384u;
-    tr.maxVerticalTotal          = 8192u;
-    tr.minHorizontalActiveClocks = 640u;
-    tr.maxHorizontalActiveClocks = 7680u;
-    tr.minHorizontalBlankingClocks = 40u;
-    tr.maxHorizontalBlankingClocks = 4096u;
-    tr.minVerticalActiveClocks   = 480u;
-    tr.maxVerticalActiveClocks   = 4320u;
-    tr.minVerticalBlankingClocks = 16u;
-    tr.maxVerticalBlankingClocks = 2048u;
-    tr.supportedPixelEncoding         = caps.supportedPixelEncoding;
-    tr.supportedBitsPerColorComponent = caps.supportedBitsPerColorComponent;
-    tr.supportedColorimetryModes      = caps.supportedColorimetryModes;
-    tr.supportedDynamicRangeModes     = caps.supportedDynamicRangeModes;
-    tr.maxBandwidth                   = caps.maxBandwidthBps;
+    // Build live primary display snapshot for GarnetAGDC (0x980 / 0x921 / 0x0941).
+    rdna4edidmodes::DetailedTiming curTiming {};
+    const bool haveCur = rdna4fbprimary::modeForId(fModes, fCurrentMode, &curTiming);
+    const uint8_t agdcColorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap);
+    const uint8_t reportBpc = (fLinkBpc < agdcColorCap) ? fLinkBpc : agdcColorCap;
+    const rdna4fbprimary::TimingColorInfo activeColor =
+        rdna4fbprimary::timingColorInfoForBpc(reportBpc, fHdrActive);
+    agdcSnap.valid             = 1u;
+    agdcSnap.connected         = fDisplayConnected ? 1u : 0u;
+    agdcSnap.is_dp             = isDp ? 1u : 0u;
+    agdcSnap.has_aux           = (isDp && (!fActiveOutput.found || fActiveOutput.auxValid)) ? 1u : 0u;
+    agdcSnap.has_ddc           = (!isDp || fEdidLen >= rdna4edidmodes::BlockSize) ? 1u : 0u;
+    agdcSnap.mst_supported     = 0u;
+    agdcSnap.dsc_supported     = (isDp && fDpcdCaps.valid && fDpcdCaps.dscSupported) ? 1u : 0u;
+    agdcSnap.dsc_active        = fDscOn ? 1u : 0u;
+    agdcSnap.hdr_capable       = ((caps.supportedDynamicRangeModes & 0x0002u) != 0u) ? 1u : 0u;
+    agdcSnap.hdr_active        = fHdrActive ? 1u : 0u;
+    agdcSnap.sink_max_bpc      = sinkBpc;
+    agdcSnap.active_bpc        = reportBpc;
+    agdcSnap.trained_link_rate = isDp ? (fTrainedLinkRate ? fTrainedLinkRate
+                                                          : (fDpcdCaps.valid ? fDpcdCaps.maxLinkRate : 0x14u))
+                                      : 0u;
+    agdcSnap.trained_lanes     = isDp ? (fTrainedLanes ? fTrainedLanes
+                                                       : (fDpcdCaps.valid ? fDpcdCaps.maxLaneCount : 4u))
+                                      : 0u;
+    agdcSnap.h_positive         = (!haveCur || curTiming.hPositive) ? 1u : 0u;
+    agdcSnap.v_positive         = (!haveCur || curTiming.vPositive) ? 1u : 0u;
+    agdcSnap.pixel_encoding     = activeColor.pixelEncoding;
+    agdcSnap.bits_per_component = activeColor.bitsPerColorComponent;
+    agdcSnap.colorimetry        = activeColor.colorimetry;
+    agdcSnap.dynamic_range      = activeColor.dynamicRange;
+    agdcSnap.dsc_bpp_x16        = fDscOn ? fDscBppX16 : 0u;
+    agdcSnap.max_pipes          = rdna4det::kNumPipes;
 
-    if (fDpcdCaps.valid && fDpcdCaps.dscSupported) {
-        const uint8_t effBpc    = (sinkBpc < fLinkBpcCap) ? sinkBpc : fLinkBpcCap;
-        tr.dscMinSliceHeight    = 8u;
-        tr.dscMaxSliceHeight    = 120u;
-        tr.dscMinSliceWidth     = 320u;
-        tr.dscMaxSliceWidth     = rdna4aux::dscMaxSliceWidthPx(fDpcdCaps.dscMaxSliceWidth);
-        tr.dscMinSlicePerLine   = 1u;
-        tr.dscMaxSlicePerLine   = 4u;
-        tr.dscMinBPC            = 8u;
-        tr.dscMaxBPC            = effBpc;
-        tr.dscMinBPP            = 8u;
-        tr.dscMaxBPP            = 15u;
-        tr.dscVBR               = 0u;
-        tr.dscBlockPredEnable   = (fDpcdCaps.dscBlockPred & 1u);
+    if (publishRange) {
+        tr.version                   = kIOTimingRangeV2;
+        tr.minPixelClock             = 25000000ULL;
+        tr.maxPixelClock             = caps.maxPixelClockHz;
+        tr.supportedSyncFlags        = kIORangeSupportsSeparateSyncs;
+        tr.supportedSignalLevels     = kIORangeSupportsSignal_0700_0300;
+        tr.minFrameRate              = (fModes.list.limits.valid && fModes.list.limits.minRefreshMilliHz >= 1000u)
+                                           ? (fModes.list.limits.minRefreshMilliHz / 1000u) : 24u;
+        tr.maxFrameRate              = (fModes.list.limits.valid && fModes.list.limits.maxRefreshMilliHz >= 1000u)
+                                           ? (fModes.list.limits.maxRefreshMilliHz / 1000u) : 240u;
+        tr.maxHorizontalTotal        = 16384u;
+        tr.maxVerticalTotal          = 8192u;
+        tr.minHorizontalActiveClocks = 640u;
+        tr.maxHorizontalActiveClocks = 7680u;
+        tr.minHorizontalBlankingClocks = 40u;
+        tr.maxHorizontalBlankingClocks = 4096u;
+        tr.minVerticalActiveClocks   = 480u;
+        tr.maxVerticalActiveClocks   = 4320u;
+        tr.minVerticalBlankingClocks = 16u;
+        tr.maxVerticalBlankingClocks = 2048u;
+        tr.supportedPixelEncoding         = caps.supportedPixelEncoding;
+        tr.supportedBitsPerColorComponent = caps.supportedBitsPerColorComponent;
+        tr.supportedColorimetryModes      = caps.supportedColorimetryModes;
+        tr.supportedDynamicRangeModes     = caps.supportedDynamicRangeModes;
+        tr.maxBandwidth                   = caps.maxBandwidthBps;
+
+        if (fDpcdCaps.valid && fDpcdCaps.dscSupported) {
+            const uint8_t colorCap  = rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap);
+            const uint8_t effBpc    = (sinkBpc < colorCap) ? sinkBpc : colorCap;
+            tr.dscMinSliceHeight    = 8u;
+            tr.dscMaxSliceHeight    = 120u;
+            tr.dscMinSliceWidth     = 320u;
+            tr.dscMaxSliceWidth     = rdna4aux::dscMaxSliceWidthPx(fDpcdCaps.dscMaxSliceWidth);
+            tr.dscMinSlicePerLine   = 1u;
+            tr.dscMaxSlicePerLine   = 4u;
+            tr.dscMinBPC            = 8u;
+            tr.dscMaxBPC            = effBpc;
+            tr.dscMinBPP            = 8u;
+            tr.dscMaxBPP            = 15u;
+            tr.dscVBR               = 0u;
+            tr.dscBlockPredEnable   = (fDpcdCaps.dscBlockPred & 1u);
+        }
     }
     IOLockUnlock(fFbLock);
 
+    rdna4dcn::agdcUpdatePrimaryDisplayState(agdcSnap);
+
+    if (!publishRange) {
+        removeProperty(kIOFBTimingRangeKey);
+        return;
+    }
     if (OSData *d = OSData::withBytes(&tr, static_cast<unsigned int>(sizeof(tr)))) {
         setProperty(kIOFBTimingRangeKey, d);
         d->release();

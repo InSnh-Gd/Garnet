@@ -64,13 +64,23 @@ const char *agdc_class_name(const OSObject *obj) {
 }
 
 IOLock *gAgdcLock = nullptr;
-inline void agdc_lock_init() {
-    if (!gAgdcLock) {
+inline IOLock *agdc_lock_get() {
+    return __atomic_load_n(&gAgdcLock, __ATOMIC_ACQUIRE);
+}
+inline IOLock *agdc_lock_init() {
+    IOLock *lk = agdc_lock_get();
+    if (!lk) {
         IOLock *nl = IOLockAlloc();
-        if (nl && !__sync_bool_compare_and_swap(&gAgdcLock, static_cast<IOLock *>(nullptr), nl)) {
+        IOLock *expected = nullptr;
+        if (nl && !__atomic_compare_exchange_n(&gAgdcLock, &expected, nl, false,
+                                               __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
             IOLockFree(nl);
+            lk = expected;
+        } else {
+            lk = nl;
         }
     }
+    return lk;
 }
 
 volatile uint32_t gAgPublishBusy = 0u;
@@ -83,11 +93,13 @@ struct {
     AgdcD2Fn d2;
     AgdcOpDeleteFn opDelete;
     uint64_t regId;
-    uint64_t calls, vendorInfo, gpuCap, linkCfg, pipeCaps, other, badLen, logged;
+    uint64_t calls, vendorInfo, gpuCap, linkCfg, portCaps, pipeCaps, other, badLen, logged;
     uint32_t cmdSeen[16];
     uint64_t cmdCount[16];
     rdna4fbprimary::AgdcUnknownRing unknownSeen;
 } gAg {};
+
+rdna4_agdc_port_state gAgPrimary {};
 
 struct AgdcVrrSnap {
     bool valid;
@@ -99,6 +111,51 @@ struct AgdcVrrSnap {
 };
 
 AgdcVrrSnap gAgVrr {};
+
+rdna4_agdc_port_state agdc_snapshot_primary_state() {
+    rdna4_agdc_port_state ps {};
+    IOLock *lk = agdc_lock_get();
+    if (lk) IOLockLock(lk);
+    ps = gAgPrimary;
+    if (lk) IOLockUnlock(lk);
+    return ps;
+}
+
+uint32_t agdc_read_req_u32(const unsigned long *in, unsigned long inLen,
+                           const uint8_t *outBytes, size_t outLen) {
+    if (in && agdc_kptr(in) && inLen >= 4u) {
+        return rdna4_agdc_rd32(reinterpret_cast<const uint8_t *>(in), 0u);
+    }
+    if (outBytes && outLen >= 4u) {
+        return rdna4_agdc_rd32(outBytes, 0u);
+    }
+    return 0u;
+}
+
+void agdc_build_port_states(const uint32_t dispIdx[RDNA4_AGDC_MAX_FB], uint32_t nfb,
+                            rdna4_agdc_port_state out[RDNA4_AGDC_MAX_FB],
+                            uint32_t *outMaxPipes) {
+    const rdna4_agdc_port_state primary = agdc_snapshot_primary_state();
+    uint32_t maxPipes = (primary.valid && primary.max_pipes > 0u) ? primary.max_pipes : nfb;
+    for (uint32_t i = 0u; i < nfb && i < RDNA4_AGDC_MAX_FB; ++i) {
+        if (dispIdx[i] == 0u) {
+            out[i] = primary;
+        } else {
+            rdna4_agdc_port_state sec {};
+            sec.valid              = 1u;
+            sec.connected          = 1u;
+            sec.has_ddc            = 1u;
+            sec.h_positive         = 1u;
+            sec.v_positive         = 1u;
+            sec.pixel_encoding     = 0x0001u;
+            sec.bits_per_component = 0x0002u;
+            sec.colorimetry        = 0x0002u;
+            sec.dynamic_range      = 0x0001u;
+            out[i] = sec;
+        }
+    }
+    if (outMaxPipes) *outMaxPipes = maxPipes;
+}
 
 void agdc_apply_vrr_props(IOService *obj, const char *rangeText, const char *stateText,
                           uint32_t minHz, uint32_t maxHz, bool active) {
@@ -118,14 +175,15 @@ void agdc_publish_unknown_seen(uint32_t cmd, const unsigned long *in,
     const size_t avail = inBytes ? static_cast<size_t>(inLen) : 0u;
     char buf[512];
     IOService *target = nullptr;
-    if (gAgdcLock) IOLockLock(gAgdcLock);
+    IOLock *lk = agdc_lock_get();
+    if (lk) IOLockLock(lk);
     rdna4fbprimary::agdcRecordUnknown(gAg.unknownSeen, cmd, static_cast<uint32_t>(inLen),
                                       static_cast<uint32_t>(outLen), inBytes, avail);
     rdna4fbprimary::formatAgdcSeen(gAg.unknownSeen, buf, sizeof(buf));
     target = gAg.obj;
     if (target && agdc_kptr(target)) target->retain();
     else target = nullptr;
-    if (gAgdcLock) IOLockUnlock(gAgdcLock);
+    if (lk) IOLockUnlock(lk);
     if (target) {
         target->setProperty("Garnet,AgdcSeen", buf);
         target->release();
@@ -165,15 +223,19 @@ uint32_t agdc_live_raster(void *ctx, rdna4_agdc_raster *lr) {
                                 &lr->pixel_clock_hz);
 }
 
-__attribute__((noinline)) uint32_t agdc_link_config(uint8_t *out, size_t len, uint32_t lw, uint32_t lh) {
+__attribute__((noinline)) uint32_t agdc_link_config(uint8_t *out, size_t len, uint32_t fbIndex,
+                                                    uint32_t lw, uint32_t lh,
+                                                    const rdna4_agdc_port_state *ps) {
     rdna4_agdc_timing lt {};
     rdna4_agdc_link_timing(lw, lh, &agdc_live_raster, nullptr, &lt);
-    const uint32_t kr = rdna4_agdc_fill_link_config_t(out, len, &lt) ? 0xe00002c2u : 0u;
+    const uint32_t kr = rdna4_agdc_fill_link_config_ex(out, len, fbIndex, &lt, ps) ? 0xe00002c2u : 0u;
     if (kr) gAg.badLen++;
     if (gAg.linkCfg == 1u) {
-        AGDCLOG("LINKCFG endpoint %ux%u pixelClock %llu blank %u/%u live=%u",
-                lt.w, lt.h, static_cast<unsigned long long>(lt.pixel_clock),
-                lt.h_blank, lt.v_blank, lt.live);
+        AGDCLOG("LINKCFG fb=%u endpoint %ux%u pixelClock %llu blank %u/%u live=%u bpc=%#x dyn=%#x",
+                fbIndex, lt.w, lt.h, static_cast<unsigned long long>(lt.pixel_clock),
+                lt.h_blank, lt.v_blank, lt.live,
+                (ps && ps->valid) ? static_cast<unsigned>(ps->bits_per_component) : 0x2u,
+                (ps && ps->valid) ? static_cast<unsigned>(ps->dynamic_range) : 0x1u);
     }
     return kr;
 }
@@ -214,20 +276,28 @@ uint32_t agdc_vendor(void *self, uint32_t cmd, unsigned long *in, unsigned long 
         gAg.gpuCap++;
         uint64_t fbs[RDNA4_AGDC_MAX_FB] {};
         uint32_t dispIdx[RDNA4_AGDC_MAX_FB] {};
+        rdna4_agdc_port_state ports[RDNA4_AGDC_MAX_FB] {};
+        uint32_t maxPipes = 0u;
         const uint32_t nfb = agdc_collect_fbs(fbs, dispIdx);
+        agdc_build_port_states(dispIdx, nfb, ports, &maxPipes);
         kr = (nfb > 0u && gAg.pci &&
-              !rdna4_agdc_fill_gpu_capability(outBytes, len,
-                                              reinterpret_cast<uint64_t>(gAg.pci), fbs, nfb))
+              !rdna4_agdc_fill_gpu_capability_ex(outBytes, len,
+                                                 reinterpret_cast<uint64_t>(gAg.pci),
+                                                 fbs, ports, nfb, maxPipes))
                  ? 0u
                  : 0xe00002c2u;
         if (kr) gAg.badLen++;
     } else if (cmd == RDNA4_AGDC_CMD_LINK_CONFIG) {
         gAg.linkCfg++;
-        const uint32_t ep = (outBytes && len >= 4u) ? rdna4_agdc_rd32(outBytes, 0u) : 0u;
+        const uint32_t ep = agdc_read_req_u32(in, inLen, outBytes, len);
         uint64_t fbs[RDNA4_AGDC_MAX_FB] {};
         uint32_t dispIdx[RDNA4_AGDC_MAX_FB] {};
-        const uint32_t nfb = (ep > 0u) ? agdc_collect_fbs(fbs, dispIdx) : 0u;
-        if (ep > 0u && ep < nfb && dispIdx[ep] > 0u) {
+        rdna4_agdc_port_state ports[RDNA4_AGDC_MAX_FB] {};
+        const uint32_t nfb = agdc_collect_fbs(fbs, dispIdx);
+        agdc_build_port_states(dispIdx, nfb, ports, nullptr);
+        if (nfb > 0u && ep >= nfb) {
+            kr = 0xe00002f0u;
+        } else if (ep > 0u && ep < nfb && dispIdx[ep] > 0u) {
             uint64_t sw = 0ull, sh = 0ull, stride = 0ull, bytes = 0ull, pixHz = 0ull;
             uint32_t otg = 0u;
             if (GarnetDisplayNub::activeRegionForIndex(dispIdx[ep], &sw, &sh, &stride, &bytes) &&
@@ -236,21 +306,40 @@ uint32_t agdc_vendor(void *self, uint32_t cmd, unsigned long *in, unsigned long 
                 rdna4_agdc_timing lt {};
                 rdna4_agdc_timing_for(static_cast<uint32_t>(sw), static_cast<uint32_t>(sh), nullptr, &lt);
                 if (pixHz > 0ull) lt.pixel_clock = pixHz;
-                kr = rdna4_agdc_fill_link_config_t(outBytes, len, &lt) ? 0xe00002c2u : 0u;
+                kr = rdna4_agdc_fill_link_config_ex(outBytes, len, ep, &lt, &ports[ep])
+                         ? 0xe00002c2u
+                         : 0u;
                 if (kr) gAg.badLen++;
             } else {
                 uint32_t lw = 0u, lh = 0u;
                 agdc_endpoint(&lw, &lh);
-                kr = agdc_link_config(outBytes, len, lw, lh);
+                kr = agdc_link_config(outBytes, len, ep, lw, lh, &ports[ep]);
             }
         } else {
             uint32_t lw = 0u, lh = 0u;
             agdc_endpoint(&lw, &lh);
-            kr = agdc_link_config(outBytes, len, lw, lh);
+            kr = agdc_link_config(outBytes, len, 0u, lw, lh, (nfb > 0u) ? &ports[0] : nullptr);
+        }
+    } else if (cmd == RDNA4_AGDC_CMD_PORT_CAPS) {
+        gAg.portCaps++;
+        const uint32_t port = agdc_read_req_u32(in, inLen, outBytes, len);
+        uint64_t fbs[RDNA4_AGDC_MAX_FB] {};
+        uint32_t dispIdx[RDNA4_AGDC_MAX_FB] {};
+        rdna4_agdc_port_state ports[RDNA4_AGDC_MAX_FB] {};
+        const uint32_t nfb = agdc_collect_fbs(fbs, dispIdx);
+        agdc_build_port_states(dispIdx, nfb, ports, nullptr);
+        const int prc = rdna4_agdc_fill_port_caps(outBytes, len, port, ports, nfb);
+        if (prc == 0) {
+            kr = 0u;
+        } else if (prc == 2) {
+            kr = 0xe00002f0u;
+        } else {
+            kr = 0xe00002c2u;
+            gAg.badLen++;
         }
     } else if (cmd == RDNA4_AGDC_CMD_PIPELINE_CAPS) {
         gAg.pipeCaps++;
-        const uint32_t ep = (outBytes && len >= 4u) ? rdna4_agdc_rd32(outBytes, 0u) : 0u;
+        const uint32_t ep = agdc_read_req_u32(in, inLen, outBytes, len);
         uint64_t fbs[RDNA4_AGDC_MAX_FB] {};
         uint32_t dispIdx[RDNA4_AGDC_MAX_FB] {};
         const uint32_t nfb = (ep > 0u) ? agdc_collect_fbs(fbs, dispIdx) : 0u;
@@ -267,6 +356,8 @@ uint32_t agdc_vendor(void *self, uint32_t cmd, unsigned long *in, unsigned long 
         kr = rdna4_agdc_fill_pipeline_caps(outBytes, len, w, h) ? 0xe00002c2u : 0u;
         if (kr) gAg.badLen++;
     } else {
+        // Selectors such as 0x0003 and 0x2001 are not implemented by AMDRadeonX6000 either;
+        // fail closed with kIOReturnUnsupported and keep telemetry in Garnet,AgdcSeen.
         gAg.other++;
         agdc_publish_unknown_seen(cmd, in, inLen, len);
     }
@@ -371,9 +462,10 @@ uint32_t agdc_build(const OSMetaClass *mc, const rdna4agdc::AgdcResolved &r,
     obj->setProperty("Garnet,AGDC", kAgdcToken);
 
     AgdcVrrSnap vrrSnap {};
-    IOLockLock(gAgdcLock);
+    IOLock *lk = agdc_lock_get();
+    if (lk) IOLockLock(lk);
     vrrSnap = gAgVrr;
-    IOLockUnlock(gAgdcLock);
+    if (lk) IOLockUnlock(lk);
     if (vrrSnap.valid) {
         agdc_apply_vrr_props(obj, vrrSnap.rangeText, vrrSnap.stateText,
                              vrrSnap.minHz, vrrSnap.maxHz, vrrSnap.active);
@@ -387,17 +479,17 @@ uint32_t agdc_build(const OSMetaClass *mc, const rdna4agdc::AgdcResolved &r,
 
     // Publish gAg.obj under leaf lock, then invoke start() UNLOCKED because
     // AppleGraphicsDeviceControl::start() synchronously dispatches agdc_vendor().
-    IOLockLock(gAgdcLock);
+    if (lk) IOLockLock(lk);
     gAg.obj = obj;
-    IOLockUnlock(gAgdcLock);
+    if (lk) IOLockUnlock(lk);
 
     const bool ok = obj->start(provider);
     gAg.startOk = ok ? 1u : 0u;
     if (!ok) {
         AGDCLOG("start(provider %p) returned false - detaching", provider);
-        IOLockLock(gAgdcLock);
+        if (lk) IOLockLock(lk);
         gAg.obj = nullptr;
-        IOLockUnlock(gAgdcLock);
+        if (lk) IOLockUnlock(lk);
         obj->detach(provider);
         obj->release();
         agdc_reset_failed_build(copy);
@@ -508,8 +600,7 @@ uint32_t rdna4_agdc_native_control(uint64_t arg, uint64_t *out, unsigned count) 
         agdc_fill_out(rdna4agdc::kPublished, out, count);
         return rdna4agdc::kPublished;
     }
-    agdc_lock_init();
-    if (!gAgdcLock) {
+    if (!agdc_lock_init()) {
         agdc_fill_out(rdna4agdc::kAlloc, out, count);
         return rdna4agdc::kAlloc;
     }
@@ -536,9 +627,9 @@ namespace rdna4dcn {
 
 void agdcPublishVrrProperties(const char *rangeText, const char *stateText,
                               uint32_t minHz, uint32_t maxHz, bool active) {
-    agdc_lock_init();
+    IOLock *lk = agdc_lock_init();
     IOService *target = nullptr;
-    if (gAgdcLock) IOLockLock(gAgdcLock);
+    if (lk) IOLockLock(lk);
     gAgVrr.valid  = true;
     gAgVrr.active = active;
     gAgVrr.minHz  = minHz;
@@ -548,11 +639,18 @@ void agdcPublishVrrProperties(const char *rangeText, const char *stateText,
     target = gAg.obj;
     if (target && agdc_kptr(target)) target->retain();
     else target = nullptr;
-    if (gAgdcLock) IOLockUnlock(gAgdcLock);
+    if (lk) IOLockUnlock(lk);
     if (target) {
         agdc_apply_vrr_props(target, rangeText, stateText, minHz, maxHz, active);
         target->release();
     }
+}
+
+void agdcUpdatePrimaryDisplayState(const rdna4_agdc_port_state &state) {
+    IOLock *lk = agdc_lock_init();
+    if (lk) IOLockLock(lk);
+    gAgPrimary = state;
+    if (lk) IOLockUnlock(lk);
 }
 
 } // namespace rdna4dcn

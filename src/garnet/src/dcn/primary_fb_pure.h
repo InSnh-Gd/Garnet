@@ -11,8 +11,51 @@
 
 namespace rdna4fbprimary {
 
+constexpr size_t kMaxInstalledModes = 64u;
+constexpr uint32_t kDetailedTimingModeIdBit = 0x80000000u;
+
+// IOGraphicsTypes.h kConnectionColorMode / kConnectionColorModesSupported values.
+constexpr uint32_t kColorModeReserved = 0x00000000u;
+constexpr uint32_t kColorModeRGB      = 0x00000001u;
+constexpr uint32_t kColorModeAuto     = 0x10000000u;
+
+// IOGraphicsTypes.h kConnectionColorDepthsSupported / kConnectionControllerColorDepth bits.
+constexpr uint32_t kRgbBpcBits6       = 0x00000001u;
+constexpr uint32_t kRgbBpcBits8       = 0x00000002u;
+constexpr uint32_t kRgbBpcBits10      = 0x00000004u;
+constexpr uint32_t kRgbBpcBits12      = 0x00000008u;
+
+struct TimingColorInfo {
+	uint16_t pixelEncoding;
+	uint16_t bitsPerColorComponent;
+	uint16_t colorimetry;
+	uint16_t dynamicRange;
+};
+
+struct InstalledMode {
+	uint32_t modeId;
+	uint32_t appleTimingId;
+	rdna4edidmodes::DetailedTiming timing;
+	uint32_t signalConfig;
+	uint32_t signalLevels;
+	uint64_t minPixelClockHz;
+	uint64_t maxPixelClockHz;
+	uint32_t numLinks;
+	uint32_t verticalBlankingExtension;
+	TimingColorInfo color;
+	uint16_t dscCompressedBitsPerPixel;
+	uint16_t dscSliceHeight;
+	uint16_t dscSliceWidth;
+	uint16_t vBlankMaxStretch;
+	uint16_t vBlankMaxShrink;
+
+	bool isHdr10() const { return (color.dynamicRange & 0x0002u) != 0u; }
+};
+
 struct ModeTable {
 	rdna4edidmodes::ModeList list;
+	InstalledMode installed[kMaxInstalledModes];
+	size_t installedCount;
 	uint32_t activeModeId;
 	uint32_t consoleWidth;
 	uint32_t consoleHeight;
@@ -57,13 +100,6 @@ struct TimingSpec {
 	uint32_t vSyncWidth;
 	bool hPositive;
 	bool vPositive;
-};
-
-struct TimingColorInfo {
-	uint16_t pixelEncoding;
-	uint16_t bitsPerColorComponent;
-	uint16_t colorimetry;
-	uint16_t dynamicRange;
 };
 
 struct PlaneFormatSpec {
@@ -116,19 +152,20 @@ constexpr uint8_t link_bpc_cap(bool present, uint32_t value) {
 	return 10u;
 }
 
-// Boot-arg `garnet-fb30` (default OFF until paired with 30-bit Metal scanout classify).
+// Boot-arg `garnet-fb30` (default ON unless explicitly set to 0; strictly gated on EDID >=10 bpc
+// + link >=10 bpc via fb30_allowed, paired with garnet-metal garnet_scan_classify ARGB2101010 scanout).
 constexpr bool fb30_enabled(bool present, uint32_t value) {
-	return present && value != 0u;
+	return !present || value != 0u;
 }
 
-// Boot-arg `garnet-hdradv` (default OFF: opt-in IOFBTimingRange + 'hdrm' acceptance).
+// Boot-arg `garnet-hdradv` (default ON unless explicitly set to 0; strictly gated on CTA-861 HDR10 caps).
 constexpr bool hdradv_enabled(bool present, uint32_t value) {
-	return present && value != 0u;
+	return !present || value != 0u;
 }
 
-// Boot-arg `garnet-hdr10` (default OFF: opt-in DCN VSC rev5 + HDR Static Metadata SDP signaling).
+// Boot-arg `garnet-hdr10` (default ON unless explicitly set to 0; strictly gated on CTA-861 HDR10 static metadata).
 constexpr bool hdr10_enabled(bool present, uint32_t value) {
-	return present && value != 0u;
+	return !present || value != 0u;
 }
 
 // Expose depth index 1 (ARGB2101010) only when gated on and both sink and live/upgradable link carry >=10 bpc.
@@ -141,6 +178,53 @@ constexpr bool fb30_allowed(bool gateOn, uint8_t sinkMaxBpc, uint8_t linkBpc) {
 constexpr uint8_t effective30BitLinkBpc(bool canUpgradeDpLink, uint8_t activeLinkBpc, uint8_t linkBpcCap) {
 	if (canUpgradeDpLink) return linkBpcCap;
 	return (activeLinkBpc < linkBpcCap) ? activeLinkBpc : linkBpcCap;
+}
+
+// Cap advertised color/timing bpc at 8 when 30-bit FB depth is disabled (e.g., garnet-fb30=0)
+// so ' bpc', IOFBTimingRange, and validateDetailedTiming stay strictly consistent.
+constexpr uint8_t gatedColorLinkBpcCap(bool allow30, uint8_t linkBpcCap) {
+	if (allow30) return linkBpcCap;
+	return (linkBpcCap < 8u) ? linkBpcCap : 8u;
+}
+
+// Connection color-mode / color-depth attributes (IOGraphicsTypes.h):
+// Garnet always drives RGB444; 'cyuv' must report kIODisplayColorModeRGB (0x1), never Reserved (0x0).
+constexpr uint32_t connectionColorMode() {
+	return kColorModeRGB;
+}
+
+constexpr uint32_t connectionColorModesSupported() {
+	return kColorModeRGB;
+}
+
+constexpr uint32_t connectionColorDepthsSupported(uint8_t sinkMaxBpc, uint8_t effLinkBpc) {
+	const uint8_t eff = (sinkMaxBpc < effLinkBpc) ? sinkMaxBpc : effLinkBpc;
+	uint32_t mask = kRgbBpcBits8;
+	if (eff >= 10u) mask |= kRgbBpcBits10;
+	if (eff >= 12u) mask |= kRgbBpcBits12;
+	return mask;
+}
+
+constexpr uint32_t controllerDepthsSupported(uint8_t linkBpcCap) {
+	uint32_t mask = kRgbBpcBits8;
+	if (linkBpcCap >= 10u) mask |= kRgbBpcBits10;
+	if (linkBpcCap >= 12u) mask |= kRgbBpcBits12;
+	return mask;
+}
+
+constexpr uint32_t controllerColorDepth(uint8_t activeLinkBpc) {
+	if (activeLinkBpc >= 12u) return kRgbBpcBits12;
+	if (activeLinkBpc >= 10u) return kRgbBpcBits10;
+	return kRgbBpcBits8;
+}
+
+constexpr bool connectionColorModeRequestAllowed(uint64_t value) {
+	return value == kColorModeRGB || value == kColorModeAuto;
+}
+
+constexpr bool connectionColorDepthRequestAllowed(uint64_t value, uint32_t supportedMask) {
+	return value != 0ull && value <= 0xFFFFFFFFull &&
+	       (static_cast<uint32_t>(value) & ~supportedMask) == 0u;
 }
 
 // Exact-size validation for privileged OSData HDR static metadata ("Garnet,HdrMetaV1", 64-byte IOFBHDRMetaDataV1).
@@ -158,10 +242,15 @@ constexpr HdrMetaPayloadAction classifyHdrMetaPayload(bool isData, size_t dataLe
 	return HdrMetaPayloadAction::Invalid;
 }
 
-// All preconditions required to drive live DP 1.4 HDR10 signaling (PQ + optional VSC BT.2020).
+// Strict CTA-861 HDR10 capability gate: BT.2020 RGB + SMPTE ST.2084 PQ EOTF + Static Metadata Type 1.
+constexpr bool ctaHdr10Supported(const rdna4edidmodes::CtaColorCaps &cta) {
+	return cta.bt2020rgb && ((cta.eotfMask & 0x04u) != 0u) && ((cta.smdMask & 0x01u) != 0u);
+}
+
+// All preconditions required to drive live DP 1.4 / HDMI HDR10 signaling (PQ + BT.2020 + SMD Type 1).
 constexpr bool hdr10_preconditions_met(bool hdr10Gate, const rdna4edidmodes::CtaColorCaps &cta,
                                        uint8_t linkBpc, int32_t depth, bool hdrRequested) {
-	return hdr10Gate && ((cta.eotfMask & 0x04u) != 0u) && linkBpc >= 10u && depth == 1 && hdrRequested;
+	return hdr10Gate && ctaHdr10Supported(cta) && linkBpc >= 10u && depth == 1 && hdrRequested;
 }
 
 inline bool planeFormatForDepth(int32_t depth, PlaneFormatSpec *out) {
@@ -203,7 +292,8 @@ struct TimingRangeCaps {
 
 inline TimingRangeCaps buildTimingRangeCaps(uint8_t sinkMaxBpc, uint8_t linkBpcCap,
                                             const rdna4edidmodes::CtaColorCaps &cta,
-                                            uint64_t maxPixelClockHz, uint64_t maxBandwidthBps) {
+                                            uint64_t maxPixelClockHz, uint64_t maxBandwidthBps,
+                                            bool allowHdr10 = true) {
 	const uint8_t effBpc = (sinkMaxBpc < linkBpcCap) ? sinkMaxBpc : linkBpcCap;
 	uint16_t bpcMask = 0x0002u; // kIORangeBitsPerColorComponent8
 	if (effBpc >= 10u) bpcMask |= 0x0004u; // kIORangeBitsPerColorComponent10
@@ -211,7 +301,9 @@ inline TimingRangeCaps buildTimingRangeCaps(uint8_t sinkMaxBpc, uint8_t linkBpcC
 	uint16_t colorMask = 0x0002u; // kIORangeColorimetrysRGB
 	if (cta.bt2020rgb) colorMask |= 0x0100u; // kIORangeColorimetryBT2020
 	uint16_t dynMask = 0x0001u; // kIORangeDynamicRangeSDR
-	if ((cta.eotfMask & 0x04u) != 0u) dynMask |= 0x0002u; // kIORangeDynamicRangeHDR10
+	if (allowHdr10 && ctaHdr10Supported(cta) && effBpc >= 10u) {
+		dynMask |= 0x0002u; // kIORangeDynamicRangeHDR10
+	}
 	return TimingRangeCaps {
 		0x0001u, // kIORangePixelEncodingRGB444
 		bpcMask,
@@ -220,6 +312,190 @@ inline TimingRangeCaps buildTimingRangeCaps(uint8_t sinkMaxBpc, uint8_t linkBpcC
 		maxPixelClockHz,
 		maxBandwidthBps,
 	};
+}
+
+// Host-testable representation of an IODetailedTimingInformationV2 candidate passed to
+// validateDetailedTiming() / setDetailedTimings() (modeId lives in __reservedA[0]).
+struct DetailedTimingCandidate {
+	uint32_t modeId;
+	uint32_t appleTimingId;
+	uint32_t horizontalScaledInset;
+	uint32_t verticalScaledInset;
+	uint32_t scalerFlags;
+	uint32_t horizontalScaled;
+	uint32_t verticalScaled;
+	uint32_t signalConfig;
+	uint32_t signalLevels;
+	uint64_t pixelClockHz;
+	uint64_t minPixelClockHz;
+	uint64_t maxPixelClockHz;
+	uint32_t hActive;
+	uint32_t hBlank;
+	uint32_t hSyncOffset;
+	uint32_t hSyncWidth;
+	uint32_t vActive;
+	uint32_t vBlank;
+	uint32_t vSyncOffset;
+	uint32_t vSyncWidth;
+	uint32_t hSyncConfig;
+	uint32_t vSyncConfig;
+	uint32_t numLinks;
+	uint32_t verticalBlankingExtension;
+	uint16_t pixelEncoding;
+	uint16_t bitsPerColorComponent;
+	uint16_t colorimetry;
+	uint16_t dynamicRange;
+	uint16_t dscCompressedBitsPerPixel;
+	uint16_t dscSliceHeight;
+	uint16_t dscSliceWidth;
+	uint16_t vBlankMaxStretch;
+	uint16_t vBlankMaxShrink;
+};
+
+struct DetailedTimingValidationCaps {
+	uint64_t maxPixelClockHz;
+	uint64_t maxApertureBytes;
+	uint32_t consoleWidth;
+	uint32_t consoleHeight;
+	uint32_t consoleRowBytes;
+	rdna4edidmodes::Limits limits;
+	uint16_t supportedPixelEncoding;
+	uint16_t supportedBpc;
+	uint16_t supportedColorimetry;
+	uint16_t supportedDynamicRange;
+	bool allow30Bit;
+	bool dscSupported;
+};
+
+inline bool validateDetailedTimingCandidate(const DetailedTimingCandidate &in,
+                                            const DetailedTimingValidationCaps &caps,
+                                            InstalledMode *out) {
+	// Reject interlaced, rotated, or hardware-scaled modes (DCN path drives unscaled progressive raster).
+	if ((in.signalConfig & 0x00000004u) != 0u) return false;
+	if ((in.scalerFlags & 0x000000f0u) != 0u) return false;
+	if (in.horizontalScaledInset != 0u || in.verticalScaledInset != 0u) return false;
+	if ((in.horizontalScaled != 0u && in.horizontalScaled != in.hActive) ||
+	    (in.verticalScaled != 0u && in.verticalScaled != in.vActive)) {
+		return false;
+	}
+
+	if (in.hActive < 320u || in.hActive > rdna4edidmodes::MaxModeWidth ||
+	    in.vActive < 200u || in.vActive > rdna4edidmodes::MaxModeHeight) {
+		return false;
+	}
+	if (in.hBlank == 0u || in.vBlank == 0u || in.hSyncWidth == 0u || in.vSyncWidth == 0u) {
+		return false;
+	}
+	if (static_cast<uint64_t>(in.hSyncOffset) + static_cast<uint64_t>(in.hSyncWidth) > in.hBlank ||
+	    static_cast<uint64_t>(in.vSyncOffset) + static_cast<uint64_t>(in.vSyncWidth) > in.vBlank) {
+		return false;
+	}
+
+	const uint64_t clkCap = (caps.maxPixelClockHz > 0ull && caps.maxPixelClockHz <= rdna4edidmodes::MaxPixelClockHz)
+	                            ? caps.maxPixelClockHz
+	                            : rdna4edidmodes::MaxPixelClockHz;
+	if (in.pixelClockHz < 25000000ull || in.pixelClockHz > clkCap) return false;
+
+	// Ensure linear framebuffer surface fits inside the reserved VRAM aperture.
+	const uint64_t minRow = static_cast<uint64_t>(in.hActive) * 4ull;
+	const uint64_t rowBytes = (in.hActive == caps.consoleWidth && in.vActive == caps.consoleHeight &&
+	                           caps.consoleRowBytes >= minRow)
+	                              ? static_cast<uint64_t>(caps.consoleRowBytes)
+	                              : ((minRow + 255ull) & ~255ull);
+	if (rowBytes == 0ull || rowBytes > UINT32_MAX) return false;
+	const uint64_t planeBytes = rowBytes * static_cast<uint64_t>(in.vActive);
+	if (planeBytes == 0ull || planeBytes > UINT32_MAX) return false;
+	if (caps.maxApertureBytes > 0ull && planeBytes > caps.maxApertureBytes) return false;
+
+	rdna4edidmodes::DetailedTiming dt {};
+	dt.pixelClockHz = in.pixelClockHz;
+	dt.width        = in.hActive;
+	dt.height       = in.vActive;
+	dt.hBlank       = in.hBlank;
+	dt.hSyncOffset  = in.hSyncOffset;
+	dt.hSyncWidth   = in.hSyncWidth;
+	dt.vBlank       = in.vBlank;
+	dt.vSyncOffset  = in.vSyncOffset;
+	dt.vSyncWidth   = in.vSyncWidth;
+	dt.hPositive    = (in.hSyncConfig & 1u) != 0u;
+	dt.vPositive    = (in.vSyncConfig & 1u) != 0u;
+	dt.interlaced   = false;
+	dt.preferred    = false;
+	dt.source       = rdna4edidmodes::SourceEdid;
+
+	const uint32_t refreshMHz = dt.refreshMilliHz();
+	if (refreshMHz < 23000u || refreshMHz > 241000u) return false;
+	if (caps.limits.valid) {
+		const uint32_t minAllowed = (caps.limits.minRefreshMilliHz > 1000u)
+		                                ? (caps.limits.minRefreshMilliHz - 1000u)
+		                                : 0u;
+		const uint32_t maxAllowed = caps.limits.maxRefreshMilliHz + 1000u;
+		if (refreshMHz < minAllowed || refreshMHz > maxAllowed) return false;
+		if (caps.limits.maxPixelClockHz > 0ull && in.pixelClockHz > caps.limits.maxPixelClockHz) {
+			return false;
+		}
+	}
+
+	// Validate pixel encoding: RGB444 (0x0001) or unspecified (0).
+	const uint16_t enc = (in.pixelEncoding == 0u) ? 0x0001u : in.pixelEncoding;
+	if (enc != 0x0001u || (caps.supportedPixelEncoding & enc) == 0u) return false;
+
+	// Validate dynamic range: SDR (0 / 0x0001) or HDR10 (0x0002, strictly gated).
+	const uint16_t dyn = (in.dynamicRange == 0u) ? 0x0001u : in.dynamicRange;
+	const bool isHdr10 = (dyn == 0x0002u);
+	if (dyn != 0x0001u && !isHdr10) return false;
+	if (isHdr10 && ((caps.supportedDynamicRange & 0x0002u) == 0u || !caps.allow30Bit)) {
+		return false;
+	}
+
+	// Validate bits per color component: single supported bit, >= 10 bpc required for HDR10.
+	uint16_t bpc = in.bitsPerColorComponent;
+	if (bpc == 0u) {
+		bpc = isHdr10 ? 0x0004u : 0x0002u;
+	} else {
+		if ((bpc & (bpc - 1u)) != 0u) return false;
+		if ((bpc & ~(0x0002u | 0x0004u | 0x0008u)) != 0u) return false;
+	}
+	if ((caps.supportedBpc & bpc) == 0u) return false;
+	if (isHdr10 && bpc < 0x0004u) return false;
+
+	// Validate colorimetry: SDR permits NativeRGB/sRGB/DCI-P3 (and BT.2020 if sink supports it);
+	// HDR10 requires BT.2020 (0x0100).
+	uint16_t col = in.colorimetry;
+	if (col == 0u) {
+		col = isHdr10 ? 0x0100u : 0x0002u;
+	}
+	if (isHdr10) {
+		if (col != 0x0100u || (caps.supportedColorimetry & 0x0100u) == 0u) return false;
+	} else {
+		if (col == 0x0100u) {
+			if ((caps.supportedColorimetry & 0x0100u) == 0u) return false;
+		} else if (col != 0x0001u && col != 0x0002u && col != 0x0004u) {
+			return false;
+		}
+	}
+
+	if (in.dscCompressedBitsPerPixel != 0u && !caps.dscSupported) return false;
+
+	if (out) {
+		*out = InstalledMode {};
+		out->modeId                    = in.modeId;
+		out->appleTimingId             = in.appleTimingId;
+		out->timing                    = dt;
+		out->signalConfig              = in.signalConfig ? in.signalConfig : 1u;
+		out->signalLevels              = in.signalLevels;
+		out->minPixelClockHz           = in.minPixelClockHz ? in.minPixelClockHz : in.pixelClockHz;
+		out->maxPixelClockHz           = in.maxPixelClockHz ? in.maxPixelClockHz : in.pixelClockHz;
+		out->numLinks                  = in.numLinks ? in.numLinks : 1u;
+		out->verticalBlankingExtension = in.verticalBlankingExtension;
+		out->color                     = TimingColorInfo { enc, bpc, col, dyn };
+		out->dscCompressedBitsPerPixel = in.dscCompressedBitsPerPixel;
+		out->dscSliceHeight            = in.dscSliceHeight;
+		out->dscSliceWidth             = in.dscSliceWidth;
+		out->vBlankMaxStretch          = in.vBlankMaxStretch;
+		out->vBlankMaxShrink           = in.vBlankMaxShrink;
+	}
+	return true;
 }
 
 // ---- Behavior-neutral telemetry rings (exported read-only as Garnet,FbAttrSeen / Garnet,AgdcSeen) ----
@@ -674,14 +950,59 @@ inline void buildModeTable(const uint8_t *edidBytes, size_t edidLen,
 	}
 }
 
+inline void clearInstalledModes(ModeTable &t) {
+	t.installedCount = 0u;
+}
+
+inline bool upsertInstalledMode(ModeTable &t, const InstalledMode &im, size_t *outSlot = nullptr) {
+	if (im.modeId == 0u) return false;
+	for (size_t i = 0u; i < t.installedCount; ++i) {
+		if (t.installed[i].modeId == im.modeId) {
+			t.installed[i] = im;
+			if (outSlot) *outSlot = i;
+			return true;
+		}
+	}
+	if (t.installedCount >= kMaxInstalledModes) return false;
+	const size_t slot = t.installedCount++;
+	t.installed[slot] = im;
+	if (outSlot) *outSlot = slot;
+	return true;
+}
+
+inline bool installedModeForId(const ModeTable &t, int32_t modeId, InstalledMode *out) {
+	const uint32_t uid = static_cast<uint32_t>(modeId);
+	if (uid == 0u) return false;
+	for (size_t i = 0u; i < t.installedCount; ++i) {
+		if (t.installed[i].modeId == uid) {
+			if (out) *out = t.installed[i];
+			return true;
+		}
+	}
+	return false;
+}
+
+inline bool modeIsHdr10(const ModeTable &t, int32_t modeId) {
+	InstalledMode im {};
+	return installedModeForId(t, modeId, &im) && im.isHdr10();
+}
+
 inline bool modeForId(const ModeTable &t, int32_t modeId,
                       rdna4edidmodes::DetailedTiming *out,
                       uint32_t *outIdx = nullptr) {
-	if (modeId < 1) return false;
+	const uint32_t uid = static_cast<uint32_t>(modeId);
+	if (uid == 0u) return false;
 	for (size_t i = 0u; i < t.list.count; ++i) {
-		if (t.list.modes[i].modeId == static_cast<uint32_t>(modeId)) {
+		if (t.list.modes[i].modeId == uid) {
 			if (out) *out = t.list.modes[i].timing;
 			if (outIdx) *outIdx = static_cast<uint32_t>(i);
+			return true;
+		}
+	}
+	for (size_t i = 0u; i < t.installedCount; ++i) {
+		if (t.installed[i].modeId == uid) {
+			if (out) *out = t.installed[i].timing;
+			if (outIdx) *outIdx = static_cast<uint32_t>(t.list.count + i);
 			return true;
 		}
 	}
@@ -695,6 +1016,9 @@ inline bool modeInfoForId(const ModeTable &t, int32_t modeId, ModeInfoSummary *o
 	uint32_t idx = 0u;
 	if (!modeForId(t, modeId, &m, &idx)) return false;
 
+	InstalledMode im {};
+	const bool isInstalled = installedModeForId(t, modeId, &im);
+
 	*out = ModeInfoSummary {};
 	out->nominalWidth = m.width;
 	out->nominalHeight = m.height;
@@ -702,12 +1026,12 @@ inline bool modeInfoForId(const ModeTable &t, int32_t modeId, ModeInfoSummary *o
 	out->maxDepthIndex = allow30 ? 1u : 0u;
 	out->imageWidthMm = t.imageWidthMm;
 	out->imageHeightMm = t.imageHeightMm;
-	// Valid | Safe (0x3); Default (0x4) only on activeModeId; Native (0x02000000) on preferred / primary console match.
+	// Valid | Safe (0x3); Default (0x4) only on activeModeId (never HDR10); Native (0x02000000) on preferred/console match.
 	out->flags = 0x3u;
-	if (static_cast<uint32_t>(modeId) == t.activeModeId) {
+	if (!isInstalled && static_cast<uint32_t>(modeId) == t.activeModeId) {
 		out->flags |= 0x4u;
 	}
-	if (m.preferred || (t.fromEdid && idx == 0u) ||
+	if (m.preferred || (!isInstalled && t.fromEdid && idx == 0u) ||
 	    (m.width == t.consoleWidth && m.height == t.consoleHeight)) {
 		out->flags |= 0x02000000u;
 	}
