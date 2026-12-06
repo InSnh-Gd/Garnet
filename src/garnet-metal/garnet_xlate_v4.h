@@ -424,12 +424,66 @@ static inline int rdna4x_v4_store_cache_entry(const char *dir, gm_xlate_memcache
     return rc == 0 ? 0 : -1;
 }
 
-static inline int rdna4x_v4_translate_stage_to_cache(
+static inline int rdna4x_v4_copy_translated_output(const uint8_t *spv, size_t spv_len,
+                                                   const uint8_t *meta, size_t meta_len,
+                                                   uint8_t **out_spv, size_t *out_spv_len,
+                                                   uint8_t **out_meta, size_t *out_meta_len,
+                                                   char *err, size_t err_cap) {
+    if (out_spv) *out_spv = NULL;
+    if (out_spv_len) *out_spv_len = 0u;
+    if (out_meta) *out_meta = NULL;
+    if (out_meta_len) *out_meta_len = 0u;
+    if (!spv || spv_len < 20u || (spv_len & 3u) != 0u || spv_len > GM_XLATE_MAX_SPV) {
+        if (err && err_cap) snprintf(err, err_cap, "translator returned invalid SPIR-V size");
+        return -1;
+    }
+    uint32_t magic = 0u;
+    memcpy(&magic, spv, sizeof(magic));
+    if (magic != GM_SPV_MAGIC) {
+        if (err && err_cap) snprintf(err, err_cap, "translator returned invalid SPIR-V magic");
+        return -1;
+    }
+    if (meta_len > GM_XLATE_MAX_META) {
+        if (err && err_cap) snprintf(err, err_cap, "translator returned oversized metadata");
+        return -1;
+    }
+    if (out_spv) {
+        uint8_t *sc = (uint8_t *)malloc(spv_len);
+        if (!sc) {
+            if (err && err_cap) snprintf(err, err_cap, "out of memory copying translated SPIR-V");
+            return -1;
+        }
+        memcpy(sc, spv, spv_len);
+        uint8_t *mc_b = NULL;
+        if (out_meta && meta && meta_len > 0u) {
+            mc_b = (uint8_t *)malloc(meta_len);
+            if (!mc_b) {
+                free(sc);
+                if (err && err_cap) snprintf(err, err_cap, "out of memory copying translated metadata");
+                return -1;
+            }
+            memcpy(mc_b, meta, meta_len);
+        }
+        *out_spv = sc;
+        if (out_spv_len) *out_spv_len = spv_len;
+        if (out_meta) *out_meta = mc_b;
+        if (out_meta_len) *out_meta_len = mc_b ? meta_len : 0u;
+    }
+    return 0;
+}
+
+static inline int rdna4x_v4_translate_stage_to_cache_out(
     const rdna4x_v4_xlib *xl, const char *dir, gm_xlate_memcache_t *mc,
     const char *sha, const uint8_t *air, size_t air_len, const char *entry,
     const rdna4x_v4_linked_t *linked, size_t nlinked,
     const rdna4x_v4_device_profile_t *prof, const rdna4x_v4_compile_options_t *opts,
+    uint8_t **out_spv, size_t *out_spv_len,
+    uint8_t **out_meta, size_t *out_meta_len,
     char *err, size_t err_cap) {
+    if (out_spv) *out_spv = NULL;
+    if (out_spv_len) *out_spv_len = 0u;
+    if (out_meta) *out_meta = NULL;
+    if (out_meta_len) *out_meta_len = 0u;
     if (!xl || !xl->translate_stage || !xl->freep || !air || !air_len || !prof) return -1;
     uint8_t *spv = NULL, *meta = NULL;
     size_t spv_len = 0u, meta_len = 0u;
@@ -437,16 +491,43 @@ static inline int rdna4x_v4_translate_stage_to_cache(
                                  linked, nlinked, prof, opts,
                                  &spv, &spv_len, &meta, &meta_len, err, err_cap);
     if (rc != 0) return rc;
-    int sr = rdna4x_v4_store_cache_entry(dir, mc, sha, spv, spv_len, meta, meta_len, "v4", err, err_cap);
+    int cr = rdna4x_v4_copy_translated_output(spv, spv_len, meta, meta_len,
+                                              out_spv, out_spv_len, out_meta, out_meta_len,
+                                              err, err_cap);
+    int sr = 0;
+    if (cr == 0) {
+        sr = rdna4x_v4_store_cache_entry(dir, mc, sha, spv, spv_len, meta, meta_len, "v4",
+                                         out_spv ? NULL : err, out_spv ? 0u : err_cap);
+    }
     if (spv) xl->freep(spv, spv_len);
     if (meta) xl->freep(meta, meta_len);
-    return sr;
+    if (cr != 0) return cr;
+    /* Direct-output callers already own valid translated bytes even if disk/memcache store failed. */
+    return out_spv ? 0 : sr;
 }
 
-static inline int rdna4x_v4_translate_matmul2d_to_cache(
+static inline int rdna4x_v4_translate_stage_to_cache(
     const rdna4x_v4_xlib *xl, const char *dir, gm_xlate_memcache_t *mc,
     const char *sha, const uint8_t *air, size_t air_len, const char *entry,
-    const rdna4x_v4_device_profile_t *prof, char *err, size_t err_cap) {
+    const rdna4x_v4_linked_t *linked, size_t nlinked,
+    const rdna4x_v4_device_profile_t *prof, const rdna4x_v4_compile_options_t *opts,
+    char *err, size_t err_cap) {
+    return rdna4x_v4_translate_stage_to_cache_out(
+        xl, dir, mc, sha, air, air_len, entry, linked, nlinked, prof, opts,
+        NULL, NULL, NULL, NULL, err, err_cap);
+}
+
+static inline int rdna4x_v4_translate_matmul2d_to_cache_out(
+    const rdna4x_v4_xlib *xl, const char *dir, gm_xlate_memcache_t *mc,
+    const char *sha, const uint8_t *air, size_t air_len, const char *entry,
+    const rdna4x_v4_device_profile_t *prof,
+    uint8_t **out_spv, size_t *out_spv_len,
+    uint8_t **out_meta, size_t *out_meta_len,
+    char *err, size_t err_cap) {
+    if (out_spv) *out_spv = NULL;
+    if (out_spv_len) *out_spv_len = 0u;
+    if (out_meta) *out_meta = NULL;
+    if (out_meta_len) *out_meta_len = 0u;
     if (!xl || !xl->translate_matmul2d || !xl->freep || !air || !air_len || !prof) return -1;
     if ((prof->feature_flags & RDNA4X_V4_FEAT_COOPERATIVE_MATRIX) == 0ull) return -1;
     uint8_t *spv = NULL, *meta = NULL;
@@ -454,10 +535,27 @@ static inline int rdna4x_v4_translate_matmul2d_to_cache(
     int rc = xl->translate_matmul2d(air, air_len, (const uint8_t *)entry, entry ? strlen(entry) : 0u,
                                     prof, &spv, &spv_len, &meta, &meta_len, err, err_cap);
     if (rc != 0) return rc;
-    int sr = rdna4x_v4_store_cache_entry(dir, mc, sha, spv, spv_len, meta, meta_len, "mm2d", err, err_cap);
+    int cr = rdna4x_v4_copy_translated_output(spv, spv_len, meta, meta_len,
+                                              out_spv, out_spv_len, out_meta, out_meta_len,
+                                              err, err_cap);
+    int sr = 0;
+    if (cr == 0) {
+        sr = rdna4x_v4_store_cache_entry(dir, mc, sha, spv, spv_len, meta, meta_len, "mm2d",
+                                         out_spv ? NULL : err, out_spv ? 0u : err_cap);
+    }
     if (spv) xl->freep(spv, spv_len);
     if (meta) xl->freep(meta, meta_len);
-    return sr;
+    if (cr != 0) return cr;
+    return out_spv ? 0 : sr;
+}
+
+static inline int rdna4x_v4_translate_matmul2d_to_cache(
+    const rdna4x_v4_xlib *xl, const char *dir, gm_xlate_memcache_t *mc,
+    const char *sha, const uint8_t *air, size_t air_len, const char *entry,
+    const rdna4x_v4_device_profile_t *prof, char *err, size_t err_cap) {
+    return rdna4x_v4_translate_matmul2d_to_cache_out(
+        xl, dir, mc, sha, air, air_len, entry, prof,
+        NULL, NULL, NULL, NULL, err, err_cap);
 }
 
 #endif /* GARNET_XLATE_V4_H */

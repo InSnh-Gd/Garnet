@@ -407,30 +407,68 @@ static void test_v4_store_self_heal_and_memcache_fallback(void) {
     assert(lstat(spvPath, &st) == 0 && st.st_size == (off_t)sizeof spvWords);
     assert(lstat(metaPath, &st) == 0 && st.st_size == (off_t)strlen(meta));
 
+    /* Write-through: successful disk store ALSO populates Tier-2 memcache immediately. */
+    uint8_t *wtSpv = NULL, *wtMeta = NULL;
+    size_t wtSpvLen = 0, wtMetaLen = 0;
+    assert(rdna4x_memcache_get(&mc, sha, &wtSpv, &wtSpvLen, &wtMeta, &wtMetaLen, NULL, 0u) > 0);
+    assert(wtSpvLen == sizeof spvWords && memcmp(wtSpv, spvWords, sizeof spvWords) == 0);
+    assert(wtMetaLen == strlen(meta) && memcmp(wtMeta, meta, strlen(meta)) == 0);
+    free(wtSpv);
+    free(wtMeta);
+
     /* 2. Uncreatable disk path (regular file blocking dir) falls back to memcache instead of failing. */
+    const char *sha2 = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
     char blocker[RDNA4X_PATH_MAX], blockedDir[RDNA4X_PATH_MAX];
     assert(snprintf(blocker, sizeof blocker, "%s/blocker", root) < (int)sizeof blocker);
     assert(snprintf(blockedDir, sizeof blockedDir, "%s/leaf", blocker) < (int)sizeof blockedDir);
     FILE *bf = fopen(blocker, "wb");
     assert(bf != NULL);
     fclose(bf);
-    assert(rdna4x_v4_store_cache_entry(blockedDir, &mc, sha,
+    assert(rdna4x_v4_store_cache_entry(blockedDir, &mc, sha2,
                                        (const uint8_t *)spvWords, sizeof spvWords,
                                        (const uint8_t *)meta, strlen(meta),
                                        "ABI v4", err, sizeof err) == 0);
     uint8_t *gotSpv = NULL, *gotMeta = NULL;
     size_t gotSpvLen = 0, gotMetaLen = 0;
-    assert(rdna4x_memcache_get(&mc, sha, &gotSpv, &gotSpvLen, &gotMeta, &gotMetaLen, NULL, 0u) > 0);
+    assert(rdna4x_memcache_get(&mc, sha2, &gotSpv, &gotSpvLen, &gotMeta, &gotMetaLen, NULL, 0u) > 0);
     assert(gotSpvLen == sizeof spvWords && memcmp(gotSpv, spvWords, sizeof spvWords) == 0);
     assert(gotMetaLen == strlen(meta) && memcmp(gotMeta, meta, strlen(meta)) == 0);
     free(gotSpv);
     free(gotMeta);
 
     /* Without memcache fallback, uncreatable disk path still fails cleanly. */
-    assert(rdna4x_v4_store_cache_entry(blockedDir, NULL, sha,
+    assert(rdna4x_v4_store_cache_entry(blockedDir, NULL, sha2,
                                        (const uint8_t *)spvWords, sizeof spvWords,
                                        (const uint8_t *)meta, strlen(meta),
                                        "ABI v4", err, sizeof err) == -1);
+
+    /* 3. Direct-output translation succeeds even when BOTH disk and memcache store are unavailable. */
+    rdna4x_v4_xlib xl;
+    memset(&xl, 0, sizeof xl);
+    xl.translate_matmul2d = fake_matmul2d_ok;
+    xl.freep = fake_v4_free;
+    rdna4x_v4_device_profile_t prof;
+    memset(&prof, 0, sizeof prof);
+    prof.feature_flags = RDNA4X_V4_FEAT_COOPERATIVE_MATRIX;
+    static const uint8_t air[8] = { 'B', 'C', 0xc0, 0xde, 1, 2, 3, 4 };
+    uint8_t *dirSpv = NULL, *dirMeta = NULL;
+    size_t dirSpvLen = 0, dirMetaLen = 0;
+    assert(rdna4x_v4_translate_matmul2d_to_cache_out(&xl, blockedDir, NULL, sha2,
+                                                     air, sizeof air, "mm", &prof,
+                                                     &dirSpv, &dirSpvLen, &dirMeta, &dirMetaLen,
+                                                     err, sizeof err) == 0);
+    assert(dirSpv != NULL && dirSpvLen == 20u && dirMeta != NULL && dirMetaLen > 10u);
+    free(dirSpv);
+    free(dirMeta);
+
+    /* Corrupt SPIR-V magic fails closed in direct-output copy helper. */
+    static const uint32_t badSpv[5] = { 0xdeadbeefu, 0x00010500u, 0u, 1u, 0u };
+    uint8_t *badOut = NULL;
+    size_t badOutLen = 0;
+    assert(rdna4x_v4_copy_translated_output((const uint8_t *)badSpv, sizeof badSpv,
+                                            NULL, 0u, &badOut, &badOutLen, NULL, NULL,
+                                            err, sizeof err) != 0);
+    assert(badOut == NULL && badOutLen == 0u);
 
     rdna4x_memcache_destroy(&mc);
     rm_tree(root);

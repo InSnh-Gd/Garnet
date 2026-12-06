@@ -12,6 +12,7 @@
 #include "garnet_pipelines_internal.h"
 #include "garnet_shaders_internal.h"
 #include <dlfcn.h>
+#include <limits.h>
 #ifdef __APPLE__
 #include <IOKit/IOKitLib.h>
 #endif
@@ -96,22 +97,40 @@ static void gm_query_os_version(char *out, size_t cap) {
     snprintf(out, cap, "unknown");
 }
 
+static void gm_darwin_canonicalize_dir(const char *raw, char *buf, size_t cap) {
+    char resolved[PATH_MAX];
+    if (raw && raw[0] == '/' && realpath(raw, resolved) != NULL) {
+        snprintf(buf, cap, "%s", resolved);
+    } else if (raw) {
+        snprintf(buf, cap, "%s", raw);
+    }
+}
+
 static int gm_darwin_user_cache_dir(void *ctx, char *buf, size_t cap) {
     (void)ctx;
     if (!buf || !cap) return -1;
     const char *testUc = getenv("GARNET_TEST_USERCACHE");
     if (testUc && testUc[0]) {
-        snprintf(buf, cap, "%s", testUc);
+        gm_darwin_canonicalize_dir(testUc, buf, cap);
         return 0;
     }
 #ifdef _CS_DARWIN_USER_CACHE_DIR
-    size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, buf, cap);
-    if (n > 0u && n < cap) return 0;
+    char raw[PATH_MAX];
+    size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, raw, sizeof(raw));
+    if (n > 0u && n < sizeof(raw)) {
+        /* Resolve macOS /var -> /private/var symlink so gm_cache_mkdir_p_nosym succeeds. */
+        gm_darwin_canonicalize_dir(raw, buf, cap);
+        return 0;
+    }
 #endif
     const char *home = getenv("HOME");
     if (home && home[0]) {
-        snprintf(buf, cap, "%s/Library/Caches", home);
-        return 0;
+        char rawHome[PATH_MAX];
+        int hn = snprintf(rawHome, sizeof(rawHome), "%s/Library/Caches", home);
+        if (hn > 0 && (size_t)hn < sizeof(rawHome)) {
+            gm_darwin_canonicalize_dir(rawHome, buf, cap);
+            return 0;
+        }
     }
     return -1;
 }
@@ -120,7 +139,7 @@ static int gm_darwin_temp_dir(void *ctx, char *buf, size_t cap) {
     (void)ctx;
     if (!buf || !cap) return -1;
     const char *t = getenv("TMPDIR");
-    snprintf(buf, cap, "%s", (t && t[0]) ? t : "/tmp");
+    gm_darwin_canonicalize_dir((t && t[0]) ? t : "/private/tmp", buf, cap);
     return 0;
 }
 

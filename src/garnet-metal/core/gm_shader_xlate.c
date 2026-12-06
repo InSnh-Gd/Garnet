@@ -877,7 +877,10 @@ int gm_xlate_store_cache_entry(const char *dir, gm_xlate_memcache_t *mc,
     if (disk_rc == 0) {
         disk_rc = gm_xlate_write_atomic_ex(spv_path, spv, spv_len, fsync_fn, fsync_ctx);
     }
-    if (disk_rc == 0) return 0;
+    if (disk_rc == 0) {
+        if (mc) (void)gm_xlate_memcache_put(mc, sha, spv, spv_len, meta, meta_len);
+        return 0;
+    }
 
     if (mc) {
         int mr = gm_xlate_memcache_put(mc, sha, spv, spv_len, meta, meta_len);
@@ -1296,16 +1299,16 @@ int gm_shader_xlate_ctx_init(gm_shader_xlate_ctx_t *ctx, long ncpu, size_t stack
                              bool hide_bundle_spv) {
     if (!ctx) return -EINVAL;
     memset(ctx, 0, sizeof(*ctx));
-    uint32_t workers = garnet_xlate_pool_worker_count(ncpu);
-    if (garnet_xlate_pool_init(&ctx->pool, workers, stack_bytes) != 0)
-        return -ENOMEM;
-    ctx->pool_ready = true;
     garnet_xlate_inflight_init(&ctx->inflight);
     gm_xlate_memcache_init(&ctx->memcache, GM_XLATE_MEMCACHE_CAP);
     (void)gm_xlate_modpool_init(&ctx->modpool, GM_XLATE_MODPOOL_DEFAULT_CAP);
     ctx->hide_bundle_spv = hide_bundle_spv;
     if (disk_dir) snprintf(ctx->disk_dir, sizeof(ctx->disk_dir), "%s", disk_dir);
     if (bundle_seed_dir) snprintf(ctx->bundle_seed_dir, sizeof(ctx->bundle_seed_dir), "%s", bundle_seed_dir);
+    uint32_t workers = garnet_xlate_pool_worker_count(ncpu);
+    if (garnet_xlate_pool_init(&ctx->pool, workers, stack_bytes) != 0)
+        return -ENOMEM;
+    ctx->pool_ready = true;
     return 0;
 }
 

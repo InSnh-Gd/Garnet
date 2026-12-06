@@ -11,6 +11,7 @@
 #include "garnet_shaders_internal.h"
 #include "garnet_glir_bridge.h"
 #include <dlfcn.h>
+#include <limits.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -512,14 +513,22 @@ GARNET_INTERNAL NSString *rdna4x_v4_user_dir(void) {
     if (RDNA4R.cachePlan.xlate_dir[0] == '/') {
         return [NSString stringWithUTF8String:RDNA4R.cachePlan.xlate_dir];
     }
-    char outDir[GM_XLATE_PATH_MAX];
+    if (RDNA4R.cachePlan.use_memcache_only ||
+        strcmp(RDNA4R.cachePlan.xlate_dir, GM_XLATE_MEMCACHE_DIR) == 0) {
+        return @GM_XLATE_MEMCACHE_DIR;
+    }
+    char outDir[GM_XLATE_PATH_MAX] = { 0 };
     uint8_t fpBytes[32];
     char fpSha[65];
     (void)rdna4x_v4_profile_fingerprint(fpBytes);
     gm_hex_encode(fpBytes, sizeof(fpBytes), fpSha);
-    gm_xlate_select_disk_cache(getenv("TMPDIR") ?: "/tmp", "/tmp",
+    const char *tmpEnv = getenv("TMPDIR");
+    char tmpReal[PATH_MAX];
+    const char *tmpBase = (tmpEnv && tmpEnv[0]) ? tmpEnv : "/private/tmp";
+    if (tmpBase[0] == '/' && realpath(tmpBase, tmpReal) != NULL) tmpBase = tmpReal;
+    gm_xlate_select_disk_cache(tmpBase, "/private/tmp",
                                GM_XLATE_V4_CACHE_SUB, fpSha, outDir, sizeof(outDir));
-    return [NSString stringWithUTF8String:outDir];
+    return outDir[0] ? [NSString stringWithUTF8String:outDir] : @GM_XLATE_MEMCACHE_DIR;
 }
 
 GARNET_INTERNAL int rdna4x_run_on_worker_stack(void *(*fn)(void *), void *arg) {
@@ -1186,9 +1195,62 @@ typedef struct {
     size_t nlinked;
     const rdna4x_v4_device_profile_t *prof;
     const rdna4x_v4_compile_options_t *copts;
+    uint8_t *outSpv;
+    size_t outSpvLen;
+    uint8_t *outMeta;
+    size_t outMetaLen;
     char ebuf[256];
     int rc;
 } GMXlateStageJob;
+
+static void gm_xlate_stage_job_free_out(GMXlateStageJob *j) {
+    if (!j) return;
+    free(j->outSpv);
+    free(j->outMeta);
+    j->outSpv = NULL;
+    j->outSpvLen = 0u;
+    j->outMeta = NULL;
+    j->outMetaLen = 0u;
+}
+
+static BOOL gm_xlate_stage_job_take_nsdata(GMXlateStageJob *j, NSString *sha,
+                                           NSData **spvOut, NSData **metaDataOut,
+                                           NSDictionary **metaOut, NSError **err) {
+    NSData *spvData = nil;
+    NSData *metaData = nil;
+    if (j && j->outSpv && j->outSpvLen >= 20u) {
+        spvData = [NSData dataWithBytesNoCopy:j->outSpv length:j->outSpvLen freeWhenDone:YES];
+        j->outSpv = NULL;
+        j->outSpvLen = 0u;
+        if (j->outMeta && j->outMetaLen > 0u) {
+            metaData = [NSData dataWithBytesNoCopy:j->outMeta length:j->outMetaLen freeWhenDone:YES];
+            j->outMeta = NULL;
+            j->outMetaLen = 0u;
+        } else {
+            free(j->outMeta);
+            j->outMeta = NULL;
+            j->outMetaLen = 0u;
+        }
+        if (metaDataOut) *metaDataOut = metaData;
+        if (metaOut) {
+            *metaOut = nil;
+            if (metaData.length) {
+                id parsed = [NSJSONSerialization JSONObjectWithData:metaData options:0 error:NULL];
+                if ([parsed isKindOfClass:NSDictionary.class]) *metaOut = (NSDictionary *)parsed;
+            }
+        }
+        if (spvOut) *spvOut = spvData;
+        return YES;
+    }
+    gm_xlate_stage_job_free_out(j);
+    spvData = rdna4_spv_lookup_raw(sha, NULL, 0u, NULL, NULL, metaDataOut, metaOut);
+    if (!spvData) {
+        rdna4x_translation_error(err, @"ABI v4 translation output missing from cache");
+        return NO;
+    }
+    if (spvOut) *spvOut = spvData;
+    return YES;
+}
 
 static int gm_v4_mod_create_cb(const uint8_t *air, size_t air_len, void **out_handle,
                                char *err, size_t err_cap, void *user_ctx) {
@@ -1221,6 +1283,7 @@ static int gm_v4_acquire_air_module(const rdna4x_v4_xlib *xl,
 
 static void *gm_xlate_stage_job_fn(void *arg) {
     GMXlateStageJob *j = (GMXlateStageJob *)arg;
+    gm_xlate_stage_job_free_out(j);
     if (RDNA4R.xlateCtx.modpool.initialized && j->xl &&
         j->xl->module_create && j->xl->module_destroy && j->xl->translate_stage_modules &&
         j->xl->freep && j->air && j->airLen) {
@@ -1257,9 +1320,16 @@ static void *gm_xlate_stage_job_fn(void *arg) {
                     depHandles, j->nlinked, j->prof, j->copts,
                     &spv, &spvLen, &meta, &metaLen, j->ebuf, sizeof(j->ebuf));
                 if (j->rc == 0) {
-                    j->rc = rdna4x_v4_store_cache_entry(j->cacheDir, &RDNA4R.xlateCtx.memcache,
-                                                        j->sha, spv, spvLen, meta, metaLen,
-                                                        "v4-mod", j->ebuf, sizeof(j->ebuf));
+                    j->rc = rdna4x_v4_copy_translated_output(
+                        spv, spvLen, meta, metaLen,
+                        &j->outSpv, &j->outSpvLen, &j->outMeta, &j->outMetaLen,
+                        j->ebuf, sizeof(j->ebuf));
+                    if (j->rc == 0) {
+                        /* Best-effort write-through to disk + memcache; caller already owns outSpv. */
+                        (void)rdna4x_v4_store_cache_entry(j->cacheDir, &RDNA4R.xlateCtx.memcache,
+                                                          j->sha, spv, spvLen, meta, metaLen,
+                                                          "v4-mod", NULL, 0u);
+                    }
                 }
                 if (spv) j->xl->freep(spv, spvLen);
                 if (meta) j->xl->freep(meta, metaLen);
@@ -1275,18 +1345,23 @@ static void *gm_xlate_stage_job_fn(void *arg) {
             if (depsOk) return NULL;
         }
     }
-    j->rc = rdna4x_v4_translate_stage_to_cache(j->xl, j->cacheDir, &RDNA4R.xlateCtx.memcache,
-                                               j->sha, j->air, j->airLen, j->entry,
-                                               j->linked, j->nlinked, j->prof, j->copts,
-                                               j->ebuf, sizeof(j->ebuf));
+    j->rc = rdna4x_v4_translate_stage_to_cache_out(
+        j->xl, j->cacheDir, &RDNA4R.xlateCtx.memcache,
+        j->sha, j->air, j->airLen, j->entry,
+        j->linked, j->nlinked, j->prof, j->copts,
+        &j->outSpv, &j->outSpvLen, &j->outMeta, &j->outMetaLen,
+        j->ebuf, sizeof(j->ebuf));
     return NULL;
 }
 
 static void *gm_xlate_matmul2d_job_fn(void *arg) {
     GMXlateStageJob *j = (GMXlateStageJob *)arg;
-    j->rc = rdna4x_v4_translate_matmul2d_to_cache(j->xl, j->cacheDir, &RDNA4R.xlateCtx.memcache,
-                                                  j->sha, j->air, j->airLen, j->entry,
-                                                  j->prof, j->ebuf, sizeof(j->ebuf));
+    gm_xlate_stage_job_free_out(j);
+    j->rc = rdna4x_v4_translate_matmul2d_to_cache_out(
+        j->xl, j->cacheDir, &RDNA4R.xlateCtx.memcache,
+        j->sha, j->air, j->airLen, j->entry, j->prof,
+        &j->outSpv, &j->outSpvLen, &j->outMeta, &j->outMetaLen,
+        j->ebuf, sizeof(j->ebuf));
     return NULL;
 }
 
@@ -1330,23 +1405,19 @@ static BOOL rdna4x_v4_translate_worker(NSData *air, NSString *entry, NSString *s
         (void)rdna4x_run_on_worker_stack(gm_xlate_matmul2d_job_fn, &job);
     }
     if (job.rc != 0) {
+        gm_xlate_stage_job_free_out(&job);
         job.ebuf[0] = '\0';
         (void)rdna4x_run_on_worker_stack(gm_xlate_stage_job_fn, &job);
     }
     free(linkedArr);
 
     if (job.rc != 0) {
+        gm_xlate_stage_job_free_out(&job);
         rdna4x_translation_error(err, [NSString stringWithUTF8String:job.ebuf[0] ? job.ebuf : "ABI v4 translation failed"]);
         return NO;
     }
 
-    NSData *spvData = rdna4_spv_lookup_raw(sha, NULL, 0u, NULL, NULL, metaDataOut, metaOut);
-    if (!spvData) {
-        rdna4x_translation_error(err, @"ABI v4 translation output missing from cache");
-        return NO;
-    }
-    if (spvOut) *spvOut = spvData;
-    return YES;
+    return gm_xlate_stage_job_take_nsdata(&job, sha, spvOut, metaDataOut, metaOut, err);
 }
 
 GARNET_INTERNAL BOOL rdna4x_v4_translate_matmul2d(id<MTLFunction> fn,
@@ -1383,13 +1454,11 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_matmul2d(id<MTLFunction> fn,
     job.rc = -1;
     (void)rdna4x_run_on_worker_stack(gm_xlate_matmul2d_job_fn, &job);
     if (job.rc != 0) {
+        gm_xlate_stage_job_free_out(&job);
         rdna4x_translation_error(err, [NSString stringWithUTF8String:job.ebuf[0] ? job.ebuf : "matmul2d translation failed"]);
         return NO;
     }
-    NSData *spv = rdna4_spv_lookup_raw(sha, NULL, 0u, NULL, NULL, metaDataOut, metaOut);
-    if (!spv) return NO;
-    if (spvOut) *spvOut = spv;
-    return YES;
+    return gm_xlate_stage_job_take_nsdata(&job, sha, spvOut, metaDataOut, metaOut, err);
 }
 
 static BOOL gm_v4_translate_stage_cached(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
