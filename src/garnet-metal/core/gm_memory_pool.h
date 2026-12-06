@@ -58,6 +58,7 @@ typedef struct {
 typedef struct {
     uint64_t        size;
     uint64_t        used;
+    uint64_t        high_water;
     uint64_t        next_id;
     gm_heap_span_t *spans;
     union {
@@ -66,6 +67,14 @@ typedef struct {
     };
     size_t          cap;
 } gm_heap_alloc_t;
+
+/* Heap-level useHeap/useResidencySet alias deferral gate (guarded by heap _allocMu on slow path). */
+typedef struct {
+    _Atomic uint32_t use_refs;
+    uint64_t        *deferred_ids;
+    size_t           deferred_count;
+    size_t           deferred_cap;
+} gm_heap_alias_gate_t;
 
 /* Sub-allocated or standalone Vulkan memory handle. */
 typedef struct {
@@ -197,12 +206,23 @@ static inline uint64_t gm_align_up_u64(uint64_t value, uint64_t align) {
 /* Logical heap allocator API (used by Placement/Automatic heaps and rdna4ha_* shim). */
 void     gm_heap_alloc_init(gm_heap_alloc_t *ha, uint64_t size);
 void     gm_heap_alloc_destroy(gm_heap_alloc_t *ha);
+bool     gm_heap_alloc_ext_ex(gm_heap_alloc_t *ha, uint64_t req_size, uint64_t extent,
+                              uint64_t align, uint64_t *offset_out, uint64_t *id_out,
+                              bool *reused_out);
 bool     gm_heap_alloc_ext(gm_heap_alloc_t *ha, uint64_t req_size, uint64_t extent,
                            uint64_t align, uint64_t *offset_out, uint64_t *id_out);
 bool     gm_heap_alloc_at(gm_heap_alloc_t *ha, uint64_t offset, uint64_t req_size,
                           uint64_t extent, uint64_t align, uint64_t *id_out);
 bool     gm_heap_alloc_free(gm_heap_alloc_t *ha, uint64_t id);
+void     gm_heap_alloc_reset_high_water(gm_heap_alloc_t *ha);
 uint64_t gm_heap_alloc_max_avail(const gm_heap_alloc_t *ha, uint64_t align);
+void     gm_heap_alias_gate_init(gm_heap_alias_gate_t *g);
+void     gm_heap_alias_gate_destroy(gm_heap_alias_gate_t *g);
+void     gm_heap_alias_gate_acquire(gm_heap_alias_gate_t *g);
+bool     gm_heap_alias_gate_release_begin(gm_heap_alias_gate_t *g);
+bool     gm_heap_alias_gate_try_defer_locked(gm_heap_alias_gate_t *g, uint64_t alloc_id);
+bool     gm_heap_alias_gate_take_deferred_locked(gm_heap_alias_gate_t *g,
+                                                 uint64_t **ids_out, size_t *count_out);
 bool     gm_heap_query_extent(uint64_t mr_size, uint64_t mr_align, uint64_t gran,
                               int host_import, uint64_t host_align,
                               uint64_t *size_out, uint64_t *align_out);

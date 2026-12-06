@@ -1725,7 +1725,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
 }
 
 - (void)useHeap:(id<MTLHeap>)heap {
-    if (heap) { [_cb rdna4Retain:heap]; [_cb rdna4MarkGlobalManagedDrain]; }
+    if (heap) [_cb rdna4UseHeap:heap];
 }
 
 - (void)useHeaps:(const id<MTLHeap> *)heaps count:(NSUInteger)count {

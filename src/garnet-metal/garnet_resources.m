@@ -112,7 +112,7 @@ static void rdna4_azero_advance_completed(uint64_t val) {
                                                    memory_order_release, memory_order_relaxed)) {}
 }
 
-static uint64_t rdna4_private_fill_align(void) {
+GARNET_INTERNAL uint64_t rdna4_private_fill_align(void) {
     uint64_t cached = atomic_load_explicit(&g_privFillAlign, memory_order_acquire);
     if (cached != 0ull) return cached;
 
@@ -998,7 +998,7 @@ static void gm_ios_cf_release_cb(void *arg) {
             if (deferBuf != VK_NULL_HANDLE && RDNA4R.ok) {
                 gm_memory_pool_defer_buffer(&RDNA4P.core, deferBuf, VK_NULL_HANDLE, 0ull, 0u, false, ser);
             }
-            if (aid) rdna4_heap_defer_span_free((RDNA4Heap *)_hpHeap, aid, ser);
+            if (aid) [(RDNA4Heap *)_hpHeap rdna4ReleaseAliasSpan:aid immediateIfIdle:NO];
         } else if (!_hpHeap && _mem.mem != VK_NULL_HANDLE) {
             if (_isImported && RDNA4R.ok) {
                 gm_memory_pool_defer_buffer(&RDNA4P.core, deferBuf, _mem.mem,
@@ -1117,8 +1117,7 @@ static void gm_ios_cf_release_cb(void *arg) {
     if (_hpHeap && __atomic_load_n(&_hpEncodeRefs, __ATOMIC_SEQ_CST) == 0u) {
         uint64_t aid = __atomic_exchange_n(&_heapAllocId, 0ull, __ATOMIC_ACQ_REL);
         if (aid) {
-            uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
-            rdna4_heap_defer_span_free((RDNA4Heap *)_hpHeap, aid, ser);
+            [(RDNA4Heap *)_hpHeap rdna4ReleaseAliasSpan:aid immediateIfIdle:NO];
         }
     }
 }

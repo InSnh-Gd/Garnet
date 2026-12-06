@@ -175,6 +175,7 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     NSMutableArray *_iow;
     NSMutableArray *_retained;
     NSMutableArray *_heapRetained;
+    NSMutableArray<RDNA4Heap *> *_usedHeaps;
     NSMutableArray *_scheduledHandlers;
     NSMutableArray *_completedHandlers;
     NSMutableArray *_presentDrawables;

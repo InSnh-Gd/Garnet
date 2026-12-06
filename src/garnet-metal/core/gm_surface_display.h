@@ -163,6 +163,9 @@ typedef struct {
     uint64_t        last_write_ns;
     uint32_t        refcnt;
     bool            occupied;
+    /* Optional retained IOSurface owner (prevents kernel IOSurfaceID reuse while cached). */
+    void           *ios_owner;
+    void          (*ios_release)(void *);
     /* Tier 2 Read-Only Shared VRAM Shadow consumer state (ABI 2.0 multi-consumer + fence). */
     bool            is_shadow_ro;
     uint32_t        shadow_bo_handle;
@@ -344,6 +347,16 @@ VkResult gm_vs_cache_observe_and_bind(gm_vram_surf_cache_t *vc,
                                       uint64_t now_ns,
                                       VkImage *out_img,
                                       uint64_t *out_vs_id);
+VkResult gm_vs_cache_observe_and_bind_owned(gm_vram_surf_cache_t *vc,
+                                            uint32_t iosurface_id,
+                                            uint32_t width, uint32_t height,
+                                            uint32_t mtl_fmt,
+                                            const char *caller_sym,
+                                            uint64_t now_ns,
+                                            void *ios_owner,
+                                            void (*ios_release)(void *),
+                                            VkImage *out_img,
+                                            uint64_t *out_vs_id);
 
 /* Bind or immediately admit a Class 1 WindowServer display surface into persistent VRAM. */
 VkResult gm_vs_cache_bind_display(gm_vram_surf_cache_t *vc,
@@ -355,6 +368,17 @@ VkResult gm_vs_cache_bind_display(gm_vram_surf_cache_t *vc,
                                   uint64_t *out_vs_id,
                                   bool *out_is_new,
                                   VkImageLayout *out_layout);
+VkResult gm_vs_cache_bind_display_owned(gm_vram_surf_cache_t *vc,
+                                        uint32_t iosurface_id,
+                                        uint32_t width, uint32_t height,
+                                        uint32_t mtl_fmt,
+                                        uint64_t now_ns,
+                                        void *ios_owner,
+                                        void (*ios_release)(void *),
+                                        VkImage *out_img,
+                                        uint64_t *out_vs_id,
+                                        bool *out_is_new,
+                                        VkImageLayout *out_layout);
 /* Lookup an already-resident VRAM surface without allocating (for read-only WS wraps). */
 bool gm_vs_cache_lookup_existing(gm_vram_surf_cache_t *vc,
                                  uint32_t iosurface_id,

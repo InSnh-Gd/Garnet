@@ -201,6 +201,7 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
     atomic_init(&_liveTextureCount, 0u);
     _purgeState = GM_PURGEABLE_NON_VOLATILE;
     gm_heap_alloc_init(&_alloc, (uint64_t)_size);
+    gm_heap_alias_gate_init(&_aliasGate);
     _hb = [RDNA4HeapBacking new];
 
     /* Allocate Vulkan backing memory using budgeted Dual-BAR placement with OOM fallback. */
@@ -228,6 +229,7 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
     _placeSpans = NULL;
     _placeCount = 0u;
     _placeCap = 0u;
+    gm_heap_alias_gate_destroy(&_aliasGate);
     gm_heap_alloc_destroy(&_alloc);
     pthread_mutex_unlock(&_allocMu);
     pthread_mutex_destroy(&_allocMu);
@@ -321,6 +323,7 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
         if (_type == MTLHeapTypeAutomatic && _alloc.count == 0u && _backing.mem != VK_NULL_HANDLE) {
             toFree = _backing;
             memset(&_backing, 0, sizeof(_backing));
+            gm_heap_alloc_reset_high_water(&_alloc);
             if (_hb) _hb->_mem.mem = VK_NULL_HANDLE;
         }
         pthread_mutex_unlock(&_allocMu);
@@ -444,12 +447,44 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
             _alloc.count == 0u && _backing.mem != VK_NULL_HANDLE) {
             toFree = _backing;
             memset(&_backing, 0, sizeof(_backing));
+            gm_heap_alloc_reset_high_water(&_alloc);
             if (_hb) _hb->_mem.mem = VK_NULL_HANDLE;
         }
     }
     pthread_mutex_unlock(&_allocMu);
     if (toFree.mem != VK_NULL_HANDLE) {
         rdna4_mem_free(&toFree);
+    }
+}
+
+- (void)rdna4UseHeapAcquire {
+    gm_heap_alias_gate_acquire(&_aliasGate);
+}
+
+- (void)rdna4UseHeapRelease {
+    if (!gm_heap_alias_gate_release_begin(&_aliasGate)) return;
+    uint64_t *ids = NULL;
+    size_t count = 0u;
+    pthread_mutex_lock(&_allocMu);
+    (void)gm_heap_alias_gate_take_deferred_locked(&_aliasGate, &ids, &count);
+    pthread_mutex_unlock(&_allocMu);
+    for (size_t i = 0u; i < count; ++i) {
+        if (ids[i]) [self rdna4Free:ids[i]];
+    }
+    free(ids);
+}
+
+- (void)rdna4ReleaseAliasSpan:(uint64_t)allocId immediateIfIdle:(BOOL)immediate {
+    if (!allocId) return;
+    pthread_mutex_lock(&_allocMu);
+    bool deferred = gm_heap_alias_gate_try_defer_locked(&_aliasGate, allocId);
+    pthread_mutex_unlock(&_allocMu);
+    if (deferred) return;
+    if (immediate) {
+        [self rdna4Free:allocId];
+    } else {
+        uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
+        rdna4_heap_defer_span_free(self, allocId, ser);
     }
 }
 

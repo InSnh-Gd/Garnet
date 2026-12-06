@@ -1009,6 +1009,111 @@ static void test_shadow_refcnt_deferred_retire_fence_lru_and_nonws_gates(void) {
     mock_vk_destroy(&mock);
 }
 
+typedef struct {
+    gm_vram_surf_cache_t *vc;
+    uint32_t              id;
+    uint32_t              release_calls;
+    bool                  unlocked_ok;
+} mock_vs_ios_owner_t;
+
+static void mock_vs_ios_owner_release(void *arg) {
+    mock_vs_ios_owner_t *o = (mock_vs_ios_owner_t *)arg;
+    /* Re-entering surface_mu via gm_vs_cache_lookup_existing proves release runs OUTSIDE surface_mu. */
+    if (o->vc) {
+        (void)gm_vs_cache_lookup_existing(o->vc, 0u, 0u, 0u, 0u, NULL, NULL, NULL, NULL, NULL);
+        o->unlocked_ok = true;
+    }
+    o->release_calls++;
+}
+
+static void test_vs_cache_ios_owner_retain_evict_and_destroy(void) {
+    mock_vk_state_t mock;
+    mock_vk_init(&mock);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mock, &plat);
+
+    gm_vk_device_t vkd;
+    assert(gm_vk_device_open(&vkd, &vk, &plat, true) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &vkd, 64ull << 20);
+    gm_vram_surf_cache_t vc;
+    gm_vs_cache_init(&vc, &vkd, &pool, true, false);
+
+    /* 1. Rejected bind (capture caller / unsupported size) releases incoming owner cleanly. */
+    mock_vs_ios_owner_t rej_owner = { .vc = &vc, .id = 1u };
+    VkImage img = VK_NULL_HANDLE;
+    uint64_t vs_id = 0ull;
+    assert(gm_vs_cache_observe_and_bind_owned(&vc, 100u, 256u, 256u, 80u, "SCStreamCapture",
+                                              1000ull, &rej_owner, mock_vs_ios_owner_release,
+                                              &img, &vs_id) == VK_ERROR_NOT_PERMITTED_KHR);
+    assert(rej_owner.release_calls == 1u && rej_owner.unlocked_ok);
+    mock_vs_ios_owner_t small_owner = { .vc = &vc, .id = 2u };
+    assert(gm_vs_cache_bind_display_owned(&vc, 101u, 128u, 128u, 80u, 1100ull,
+                                          &small_owner, mock_vs_ios_owner_release,
+                                          &img, &vs_id, NULL, NULL) == VK_ERROR_FEATURE_NOT_PRESENT);
+    assert(small_owner.release_calls == 1u && small_owner.unlocked_ok);
+
+    /* 2. Initial display bind retains owner; re-bind of same surface releases duplicate owner only. */
+    mock_vs_ios_owner_t owners[GM_VS_CACHE_CAP + 2u];
+    memset(owners, 0, sizeof(owners));
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP + 2u; ++i) {
+        owners[i].vc = &vc;
+        owners[i].id = i + 10u;
+    }
+
+    bool is_new = false;
+    VkImageLayout lay = VK_IMAGE_LAYOUT_UNDEFINED;
+    assert(gm_vs_cache_bind_display_owned(&vc, 500u, 256u, 256u, 80u, 2000ull,
+                                          &owners[0], mock_vs_ios_owner_release,
+                                          &img, &vs_id, &is_new, &lay) == VK_SUCCESS);
+    assert(is_new && owners[0].release_calls == 0u);
+
+    mock_vs_ios_owner_t dup_owner = { .vc = &vc, .id = 999u };
+    uint64_t vs_id2 = 0ull;
+    assert(gm_vs_cache_bind_display_owned(&vc, 500u, 256u, 256u, 80u, 2100ull,
+                                          &dup_owner, mock_vs_ios_owner_release,
+                                          &img, &vs_id2, &is_new, &lay) == VK_SUCCESS);
+    assert(!is_new && vs_id2 == vs_id);
+    assert(dup_owner.release_calls == 1u && dup_owner.unlocked_ok);
+    assert(owners[0].release_calls == 0u);
+    gm_vs_cache_put(&vc, vs_id);
+    gm_vs_cache_put(&vc, vs_id2);
+    /* Still cached (refcnt == 0) so IOSurface owner remains retained to block kernel ID reuse! */
+    assert(owners[0].release_calls == 0u);
+
+    /* 3. Fill remaining cache slots, then bind one more to trigger LRU eviction of slot 0. */
+    for (uint32_t i = 1u; i < GM_VS_CACHE_CAP; ++i) {
+        uint64_t id_i = 0ull;
+        assert(gm_vs_cache_bind_display_owned(&vc, 500u + i, 256u, 256u, 80u,
+                                              3000ull + (uint64_t)i * 100ull,
+                                              &owners[i], mock_vs_ios_owner_release,
+                                              &img, &id_i, &is_new, &lay) == VK_SUCCESS);
+        gm_vs_cache_put(&vc, id_i);
+        assert(owners[i].release_calls == 0u);
+    }
+
+    uint64_t evict_id = 0ull;
+    assert(gm_vs_cache_bind_display_owned(&vc, 900u, 256u, 256u, 80u, 90000ull,
+                                          &owners[GM_VS_CACHE_CAP], mock_vs_ios_owner_release,
+                                          &img, &evict_id, &is_new, &lay) == VK_SUCCESS);
+    gm_vs_cache_put(&vc, evict_id);
+    assert(owners[0].release_calls == 1u && owners[0].unlocked_ok);
+    assert(owners[GM_VS_CACHE_CAP].release_calls == 0u);
+
+    /* 4. Destroying cache releases every remaining retained IOSurface owner outside surface_mu. */
+    gm_vs_cache_destroy(&vc);
+    for (uint32_t i = 0u; i <= GM_VS_CACHE_CAP; ++i) {
+        assert(owners[i].release_calls == 1u);
+    }
+
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&vkd);
+    assert(mock_vk_assert_no_leaks(&mock));
+    mock_vk_destroy(&mock);
+}
+
 int main(void) {
     test_ws_vram_surface_cache_and_dcc();
     test_present_hold_condvar_wakeups();
@@ -1019,6 +1124,7 @@ int main(void) {
     test_class1_display_vram_bind_and_layout();
     test_fullbar_default_on_atomic_bind_pitch_and_concurrent_miss();
     test_shadow_refcnt_deferred_retire_fence_lru_and_nonws_gates();
+    test_vs_cache_ios_owner_retain_evict_and_destroy();
     printf("PASS test-core-surface-display\n");
     return 0;
 }

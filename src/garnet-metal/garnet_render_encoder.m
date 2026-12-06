@@ -2743,8 +2743,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 
 - (void)useHeap:(id<MTLHeap>)heap {
     if (!heap) return;
-    [_cb rdna4Retain:heap];
-    [_cb rdna4MarkGlobalManagedDrain];
+    [_cb rdna4UseHeap:heap];
     if ([heap isKindOfClass:RDNA4Heap.class]) {
         for (id child in [(RDNA4Heap *)heap rdna4LiveResources]) {
             if ([child isKindOfClass:RDNA4Texture.class]) {

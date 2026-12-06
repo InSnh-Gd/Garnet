@@ -37,8 +37,10 @@ static bool gm_heap_insert_span(gm_heap_alloc_t *ha, size_t idx, gm_heap_span_t 
     return true;
 }
 
-bool gm_heap_alloc_ext(gm_heap_alloc_t *ha, uint64_t req_size, uint64_t extent,
-                       uint64_t align, uint64_t *offset_out, uint64_t *id_out) {
+bool gm_heap_alloc_ext_ex(gm_heap_alloc_t *ha, uint64_t req_size, uint64_t extent,
+                          uint64_t align, uint64_t *offset_out, uint64_t *id_out,
+                          bool *reused_out) {
+    if (reused_out) *reused_out = false;
     if (!ha || req_size == 0ull || extent == 0ull || !gm_is_pow2_u64(align))
         return false;
     if (extent > ha->size) return false;
@@ -56,8 +58,12 @@ bool gm_heap_alloc_ext(gm_heap_alloc_t *ha, uint64_t req_size, uint64_t extent,
                 .id = ha->next_id++,
             };
             if (!gm_heap_insert_span(ha, i, sp)) return false;
+            const bool reused = (cand < ha->high_water);
+            const uint64_t end = cand + extent;
+            if (end > ha->high_water) ha->high_water = end;
             if (offset_out) *offset_out = cand;
             if (id_out) *id_out = sp.id;
+            if (reused_out) *reused_out = reused;
             return true;
         }
         if (i < ha->count) {
@@ -66,6 +72,11 @@ bool gm_heap_alloc_ext(gm_heap_alloc_t *ha, uint64_t req_size, uint64_t extent,
         }
     }
     return false;
+}
+
+bool gm_heap_alloc_ext(gm_heap_alloc_t *ha, uint64_t req_size, uint64_t extent,
+                       uint64_t align, uint64_t *offset_out, uint64_t *id_out) {
+    return gm_heap_alloc_ext_ex(ha, req_size, extent, align, offset_out, id_out, NULL);
 }
 
 bool gm_heap_alloc_at(gm_heap_alloc_t *ha, uint64_t offset, uint64_t req_size,
@@ -95,6 +106,7 @@ bool gm_heap_alloc_at(gm_heap_alloc_t *ha, uint64_t offset, uint64_t req_size,
         .id = ha->next_id++,
     };
     if (!gm_heap_insert_span(ha, insert_at, sp)) return false;
+    if (end > ha->high_water) ha->high_water = end;
     if (id_out) *id_out = sp.id;
     return true;
 }
@@ -113,6 +125,67 @@ bool gm_heap_alloc_free(gm_heap_alloc_t *ha, uint64_t id) {
         }
     }
     return false;
+}
+
+void gm_heap_alloc_reset_high_water(gm_heap_alloc_t *ha) {
+    if (!ha) return;
+    ha->high_water = 0ull;
+}
+
+void gm_heap_alias_gate_init(gm_heap_alias_gate_t *g) {
+    if (!g) return;
+    atomic_init(&g->use_refs, 0u);
+    g->deferred_ids = NULL;
+    g->deferred_count = 0u;
+    g->deferred_cap = 0u;
+}
+
+void gm_heap_alias_gate_destroy(gm_heap_alias_gate_t *g) {
+    if (!g) return;
+    free(g->deferred_ids);
+    g->deferred_ids = NULL;
+    g->deferred_count = 0u;
+    g->deferred_cap = 0u;
+    atomic_store_explicit(&g->use_refs, 0u, memory_order_relaxed);
+}
+
+void gm_heap_alias_gate_acquire(gm_heap_alias_gate_t *g) {
+    if (!g) return;
+    atomic_fetch_add_explicit(&g->use_refs, 1u, memory_order_seq_cst);
+}
+
+bool gm_heap_alias_gate_release_begin(gm_heap_alias_gate_t *g) {
+    if (!g) return false;
+    uint32_t prev = atomic_fetch_sub_explicit(&g->use_refs, 1u, memory_order_seq_cst);
+    return prev == 1u;
+}
+
+bool gm_heap_alias_gate_try_defer_locked(gm_heap_alias_gate_t *g, uint64_t alloc_id) {
+    if (!g || alloc_id == 0ull) return false;
+    if (atomic_load_explicit(&g->use_refs, memory_order_seq_cst) == 0u) return false;
+    if (g->deferred_count == g->deferred_cap) {
+        size_t ncap = g->deferred_cap ? (g->deferred_cap * 2u) : 16u;
+        uint64_t *nids = (uint64_t *)realloc(g->deferred_ids, ncap * sizeof(*nids));
+        if (!nids) return true; /* Fail closed: never free span prematurely under OOM. */
+        g->deferred_ids = nids;
+        g->deferred_cap = ncap;
+    }
+    g->deferred_ids[g->deferred_count++] = alloc_id;
+    return true;
+}
+
+bool gm_heap_alias_gate_take_deferred_locked(gm_heap_alias_gate_t *g,
+                                             uint64_t **ids_out, size_t *count_out) {
+    if (ids_out) *ids_out = NULL;
+    if (count_out) *count_out = 0u;
+    if (!g || g->deferred_count == 0u) return false;
+    if (atomic_load_explicit(&g->use_refs, memory_order_seq_cst) != 0u) return false;
+    if (ids_out) *ids_out = g->deferred_ids;
+    if (count_out) *count_out = g->deferred_count;
+    g->deferred_ids = NULL;
+    g->deferred_count = 0u;
+    g->deferred_cap = 0u;
+    return true;
 }
 
 uint64_t gm_heap_alloc_max_avail(const gm_heap_alloc_t *ha, uint64_t align) {

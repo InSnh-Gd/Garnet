@@ -856,6 +856,80 @@ static void test_eager_managed_vram_bda_init_sync_and_pool_improvements(void) {
     }
 }
 
+static void test_heap_reuse_highwater_and_alias_gate(void) {
+    /* 1. Automatic heap high-water tracks recycled spans across alloc/free/reset. */
+    gm_heap_alloc_t ha;
+    gm_heap_alloc_init(&ha, 1ull << 20);
+    uint64_t off1 = 0, id1 = 0, off2 = 0, id2 = 0, off3 = 0, id3 = 0;
+    bool reused = true;
+
+    assert(gm_heap_alloc_ext_ex(&ha, 64ull << 10, 64ull << 10, 4096ull, &off1, &id1, &reused));
+    assert(off1 == 0ull && !reused && ha.high_water == (64ull << 10));
+
+    assert(gm_heap_alloc_ext_ex(&ha, 64ull << 10, 64ull << 10, 4096ull, &off2, &id2, &reused));
+    assert(off2 == (64ull << 10) && !reused && ha.high_water == (128ull << 10));
+
+    /* Freeing span 1 and reallocating at offset 0 MUST report reused == true (requires zero-fill). */
+    assert(gm_heap_alloc_free(&ha, id1));
+    assert(gm_heap_alloc_ext_ex(&ha, 32ull << 10, 32ull << 10, 4096ull, &off3, &id3, &reused));
+    assert(off3 == 0ull && reused && ha.high_water == (128ull << 10));
+
+    /* Allocating past high_water (offset 128 KiB) is virgin backing (reused == false). */
+    uint64_t off4 = 0, id4 = 0;
+    assert(gm_heap_alloc_ext_ex(&ha, 64ull << 10, 64ull << 10, 4096ull, &off4, &id4, &reused));
+    assert(off4 == (128ull << 10) && !reused && ha.high_water == (192ull << 10));
+
+    /* Resetting high-water after MTLPurgeableStateEmpty backing reallocation clears reuse flag. */
+    assert(gm_heap_alloc_free(&ha, id2));
+    assert(gm_heap_alloc_free(&ha, id3));
+    assert(gm_heap_alloc_free(&ha, id4));
+    gm_heap_alloc_reset_high_water(&ha);
+    assert(ha.high_water == 0ull);
+    assert(gm_heap_alloc_ext_ex(&ha, 64ull << 10, 64ull << 10, 4096ull, &off1, &id1, &reused));
+    assert(off1 == 0ull && !reused);
+    gm_heap_alloc_destroy(&ha);
+
+    /* 2. Heap-level useHeap/useResidencySet alias deferral gate blocks premature reuse. */
+    gm_heap_alias_gate_t gate;
+    gm_heap_alias_gate_init(&gate);
+
+    /* Idle heap: try_defer_locked returns false (caller may release span directly). */
+    assert(!gm_heap_alias_gate_try_defer_locked(&gate, 100ull));
+
+    /* Two CBs acquire useHeap: all 20 makeAliasable spans stay deferred past realloc growth. */
+    gm_heap_alias_gate_acquire(&gate);
+    gm_heap_alias_gate_acquire(&gate);
+    for (uint64_t aid = 1ull; aid <= 20ull; ++aid) {
+        assert(gm_heap_alias_gate_try_defer_locked(&gate, aid));
+    }
+    assert(gate.deferred_count == 20u);
+
+    /* First CB finishes: use_refs drops 2 -> 1, spans MUST remain deferred. */
+    assert(!gm_heap_alias_gate_release_begin(&gate));
+    uint64_t *ids = NULL;
+    size_t count = 0u;
+    assert(!gm_heap_alias_gate_take_deferred_locked(&gate, &ids, &count));
+    assert(ids == NULL && count == 0u);
+
+    /* Second CB finishes (1 -> 0), but a third CB re-acquires before take_deferred -> still protected! */
+    assert(gm_heap_alias_gate_release_begin(&gate));
+    gm_heap_alias_gate_acquire(&gate);
+    assert(!gm_heap_alias_gate_take_deferred_locked(&gate, &ids, &count));
+    assert(ids == NULL && count == 0u);
+
+    /* Third CB finishes (1 -> 0): all 20 deferred alloc IDs drain cleanly in order. */
+    assert(gm_heap_alias_gate_release_begin(&gate));
+    assert(gm_heap_alias_gate_take_deferred_locked(&gate, &ids, &count));
+    assert(ids != NULL && count == 20u);
+    for (size_t i = 0u; i < 20u; ++i) {
+        assert(ids[i] == (uint64_t)(i + 1u));
+    }
+    free(ids);
+    assert(gate.deferred_count == 0u);
+    assert(!gm_heap_alias_gate_try_defer_locked(&gate, 999ull));
+    gm_heap_alias_gate_destroy(&gate);
+}
+
 int main(void) {
     test_vram_counter_isolation_and_heap_placement();
     test_managed_adaptive_promotion_bda_and_hysteresis();
@@ -866,6 +940,7 @@ int main(void) {
     test_v021_defer_callback_fifo_ordering_on_completed_serial();
     test_v021_oom_flush_and_wait_idle_retry();
     test_eager_managed_vram_bda_init_sync_and_pool_improvements();
+    test_heap_reuse_highwater_and_alias_gate();
     puts("PASS test-core-memory-managed");
     return 0;
 }

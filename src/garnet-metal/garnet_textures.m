@@ -1438,12 +1438,28 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                     vk->destroy_image(RDNA4R.dev, image, NULL);
                     return nil;
                 }
+                const BOOL autoHeap = (heap->_type == MTLHeapTypeAutomatic);
                 uint64_t off = 0, aid = 0;
+                bool reused = false;
                 uint64_t align = (uint64_t)(mr.alignment ?: 4096u);
+                uint64_t gran = RDNA4R.ok ? (uint64_t)RDNA4R.lim.bufferImageGranularity : 1ull;
+                if (gran > align && gm_is_pow2_u64(gran)) align = gran;
+                uint64_t allocSz = (uint64_t)mr.size;
+                if (autoHeap) {
+                    const uint64_t fillAlign = rdna4_private_fill_align();
+                    if (fillAlign > align && gm_is_pow2_u64(fillAlign)) align = fillAlign;
+                    if (fillAlign > 1ull) {
+                        uint64_t padded = gm_align_up_u64(allocSz, fillAlign);
+                        if (padded >= allocSz && padded <= (uint64_t)heap->_size) allocSz = padded;
+                    }
+                }
+                RDNA4Mem slice;
+                memset(&slice, 0, sizeof(slice));
                 pthread_mutex_lock(&heap->_allocMu);
                 bool allocOk = (heap->_backing.mem != VK_NULL_HANDLE) &&
-                               gm_heap_alloc_ext(&heap->_alloc, (uint64_t)mr.size, (uint64_t)mr.size,
-                                                 align, &off, &aid);
+                               gm_heap_alloc_ext_ex(&heap->_alloc, (uint64_t)mr.size, allocSz,
+                                                    align, &off, &aid, &reused);
+                if (allocOk) slice = heap->_backing;
                 pthread_mutex_unlock(&heap->_allocMu);
                 if (!allocOk) {
                     gm_memory_pool_reap(&RDNA4P.core,
@@ -1451,12 +1467,26 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                                         rdna4_now());
                     pthread_mutex_lock(&heap->_allocMu);
                     allocOk = (heap->_backing.mem != VK_NULL_HANDLE) &&
-                              gm_heap_alloc_ext(&heap->_alloc, (uint64_t)mr.size, (uint64_t)mr.size,
-                                                align, &off, &aid);
+                              gm_heap_alloc_ext_ex(&heap->_alloc, (uint64_t)mr.size, allocSz,
+                                                   align, &off, &aid, &reused);
+                    if (allocOk) slice = heap->_backing;
                     pthread_mutex_unlock(&heap->_allocMu);
                 }
+                if (allocOk && autoHeap && reused && slice.mem != VK_NULL_HANDLE) {
+                    slice.off += (VkDeviceSize)off;
+                    slice.size = (VkDeviceSize)allocSz;
+                    slice.map = slice.map ? ((uint8_t *)slice.map + off) : NULL;
+                    slice.core.offset = slice.off;
+                    slice.core.size = slice.size;
+                    slice.core.reused = true;
+                    if (!rdna4_mem_zero_reused(&slice)) {
+                        allocOk = false;
+                    }
+                } else if (allocOk) {
+                    slice.off += (VkDeviceSize)off;
+                }
                 if (!allocOk ||
-                    vk->bind_image_memory(RDNA4R.dev, image, heap->_backing.mem, (VkDeviceSize)off) != VK_SUCCESS) {
+                    vk->bind_image_memory(RDNA4R.dev, image, slice.mem, slice.off) != VK_SUCCESS) {
                     if (aid) {
                         pthread_mutex_lock(&heap->_allocMu);
                         gm_heap_alloc_free(&heap->_alloc, aid);
@@ -2707,7 +2737,7 @@ static void gm_linimg_retire_cb(void *arg) {
         }
         if (_hpHeap && _heapAllocId) {
             uint64_t aid = __atomic_exchange_n(&_heapAllocId, 0ull, __ATOMIC_ACQ_REL);
-            if (aid) rdna4_heap_defer_span_free((RDNA4Heap *)_hpHeap, aid, ser);
+            if (aid) [(RDNA4Heap *)_hpHeap rdna4ReleaseAliasSpan:aid immediateIfIdle:NO];
         } else if (!_hpHeap && _mem.mem != VK_NULL_HANDLE) {
             rdna4_mem_free(&_mem);
         }
@@ -2997,8 +3027,7 @@ static void gm_linimg_retire_cb(void *arg) {
     if (_hpHeap && __atomic_load_n(&_hpEncodeRefs, __ATOMIC_SEQ_CST) == 0u) {
         uint64_t aid = __atomic_exchange_n(&_heapAllocId, 0ull, __ATOMIC_ACQ_REL);
         if (aid) {
-            uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
-            rdna4_heap_defer_span_free((RDNA4Heap *)_hpHeap, aid, ser);
+            [(RDNA4Heap *)_hpHeap rdna4ReleaseAliasSpan:aid immediateIfIdle:NO];
         }
     }
 }

@@ -619,10 +619,18 @@ static inline void gm_cb_track_heap_res(RDNA4CommandBuffer *cb, id obj) {
         }
     } else if ([obj isKindOfClass:RDNA4Texture.class]) {
         RDNA4Texture *t = (RDNA4Texture *)obj;
-        if (t->_hpHeap) {
+        for (int depth = 0; t && t->_parentTex && depth < 16; ++depth) {
+            t = t->_parentTex;
+        }
+        if (t && t->_hpHeap) {
             __atomic_fetch_add(&t->_hpEncodeRefs, 1u, __ATOMIC_SEQ_CST);
             if (!cb->_heapRetained) cb->_heapRetained = [NSMutableArray array];
             [cb->_heapRetained addObject:t];
+        } else if (t && t->_parentBuf && t->_parentBuf->_hpHeap) {
+            RDNA4Buffer *b = t->_parentBuf;
+            __atomic_fetch_add(&b->_hpEncodeRefs, 1u, __ATOMIC_SEQ_CST);
+            if (!cb->_heapRetained) cb->_heapRetained = [NSMutableArray array];
+            [cb->_heapRetained addObject:b];
         }
     }
 }
@@ -667,8 +675,7 @@ static inline void gm_cb_track_heap_res(RDNA4CommandBuffer *cb, id obj) {
     if (![residencySet isKindOfClass:RDNA4ResidencySet.class]) return;
     RDNA4ResidencySnapshot *snap = [(RDNA4ResidencySet *)residencySet rdna4Snapshot];
     if (snap) {
-        [_residencySnaps addObject:snap];
-        gm_residency_attach_to_cb(&snap->_core, &_core);
+        [self rdna4AttachResidencySnapshot:snap];
     }
 }
 
@@ -2453,18 +2460,24 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
                 if (b->_hpHeap && __atomic_fetch_sub(&b->_hpEncodeRefs, 1u, __ATOMIC_SEQ_CST) == 1u &&
                     __atomic_load_n(&b->_hpAl, __ATOMIC_ACQUIRE)) {
                     uint64_t aid = __atomic_exchange_n(&b->_heapAllocId, 0ull, __ATOMIC_ACQ_REL);
-                    if (aid) [(RDNA4Heap *)b->_hpHeap rdna4Free:aid];
+                    if (aid) [(RDNA4Heap *)b->_hpHeap rdna4ReleaseAliasSpan:aid immediateIfIdle:YES];
                 }
             } else if ([obj isKindOfClass:RDNA4Texture.class]) {
                 RDNA4Texture *t = (RDNA4Texture *)obj;
                 if (t->_hpHeap && __atomic_fetch_sub(&t->_hpEncodeRefs, 1u, __ATOMIC_SEQ_CST) == 1u &&
                     __atomic_load_n(&t->_hpAl, __ATOMIC_ACQUIRE)) {
                     uint64_t aid = __atomic_exchange_n(&t->_heapAllocId, 0ull, __ATOMIC_ACQ_REL);
-                    if (aid) [(RDNA4Heap *)t->_hpHeap rdna4Free:aid];
+                    if (aid) [(RDNA4Heap *)t->_hpHeap rdna4ReleaseAliasSpan:aid immediateIfIdle:YES];
                 }
             }
         }
         [_heapRetained removeAllObjects];
+    }
+    if (_usedHeaps.count > 0u) {
+        for (RDNA4Heap *h in _usedHeaps) {
+            [h rdna4UseHeapRelease];
+        }
+        [_usedHeaps removeAllObjects];
     }
     [_retained removeAllObjects];
 }
@@ -2662,7 +2675,17 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
     gm_cb_track_heap_res(self, obj);
     [_retained addObject:obj];
 }
-- (void)rdna4UseHeap:(id)heap { if (heap) { [_retained addObject:heap]; [self rdna4MarkGlobalManagedDrain]; } }
+- (void)rdna4UseHeap:(id)heap {
+    if (!heap) return;
+    [_retained addObject:heap];
+    [self rdna4MarkGlobalManagedDrain];
+    if ([heap isKindOfClass:RDNA4Heap.class]) {
+        RDNA4Heap *h = (RDNA4Heap *)heap;
+        [h rdna4UseHeapAcquire];
+        if (!_usedHeaps) _usedHeaps = [NSMutableArray array];
+        [_usedHeaps addObject:h];
+    }
+}
 - (void)rdna4UpdateFence:(id<MTLFence>)fence {
     if ([fence isKindOfClass:RDNA4Fence.class]) {
         RDNA4Fence *f = (RDNA4Fence *)fence;
@@ -3018,6 +3041,11 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
     if (snap) {
         [_residencySnaps addObject:snap];
         gm_residency_attach_to_cb(&snap->_core, &_core);
+        for (RDNA4Heap *h in snap->_heaps) {
+            [h rdna4UseHeapAcquire];
+            if (!_usedHeaps) _usedHeaps = [NSMutableArray array];
+            [_usedHeaps addObject:h];
+        }
     }
 }
 

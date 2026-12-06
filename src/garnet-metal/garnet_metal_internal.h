@@ -1208,6 +1208,7 @@ static inline BOOL rdna4_texture_shader_writable(RDNA4Texture *texture) {
     _Atomic uint32_t _liveTextureCount;
     pthread_mutex_t _allocMu;
     gm_heap_alloc_t _alloc;
+    gm_heap_alias_gate_t _aliasGate;
     gm_heap_placement_t _placement;
     RDNA4Mem _backing;
     RDNA4HeapBacking *_hb;
@@ -1237,6 +1238,9 @@ GARNET_INTERNAL_EXTERN void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t
 - (void)rdna4CloseBackingHandle:(uint64_t)block;
 - (void)rdna4AbandonBacking:(uint64_t)lease;
 - (void)rdna4Free:(uint64_t)allocId;
+- (void)rdna4UseHeapAcquire;
+- (void)rdna4UseHeapRelease;
+- (void)rdna4ReleaseAliasSpan:(uint64_t)allocId immediateIfIdle:(BOOL)immediate;
 - (BOOL)rdna4ReserveRequirements:(VkMemoryRequirements)mr offset:(NSUInteger *)offOut id:(uint64_t *)idOut;
 - (BOOL)rdna4AcquireBackingForBuffer:(VkBuffer)buf image:(VkImage)img requirements:(VkMemoryRequirements)mr
                            dedicated:(BOOL)dedicated hostImport:(BOOL)hostImport

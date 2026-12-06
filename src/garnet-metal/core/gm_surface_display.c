@@ -245,7 +245,12 @@ void gm_vs_cache_destroy(gm_vram_surf_cache_t *vc) {
         uint32_t bo_handle;
         VkImage  img;
     } shadow_drops[GM_VS_CACHE_CAP];
+    struct {
+        void *owner;
+        void (*release)(void *);
+    } owner_drops[GM_VS_CACHE_CAP];
     uint32_t drop_count = 0u;
+    uint32_t owner_drop_count = 0u;
     gm_vs_shadow_ops_t ops_copy;
 
     gm_mutex_lock(&vc->surface_mu);
@@ -253,6 +258,11 @@ void gm_vs_cache_destroy(gm_vram_surf_cache_t *vc) {
     for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
         gm_vram_surf_entry_t *e = &vc->entries[i];
         if (!e->occupied) continue;
+        if (e->ios_owner && e->ios_release && owner_drop_count < GM_VS_CACHE_CAP) {
+            owner_drops[owner_drop_count].owner = e->ios_owner;
+            owner_drops[owner_drop_count].release = e->ios_release;
+            owner_drop_count++;
+        }
         if (e->is_shadow_ro) {
             if (drop_count < GM_VS_CACHE_CAP) {
                 shadow_drops[drop_count].iosurface_id = e->iosurface_id;
@@ -270,6 +280,9 @@ void gm_vs_cache_destroy(gm_vram_surf_cache_t *vc) {
     }
     gm_mutex_unlock(&vc->surface_mu);
 
+    for (uint32_t i = 0u; i < owner_drop_count; ++i) {
+        owner_drops[i].release(owner_drops[i].owner);
+    }
     for (uint32_t i = 0u; i < drop_count; ++i) {
         gm_vs_release_shadow_outside_lock(&ops_copy, shadow_drops[i].iosurface_id,
                                           shadow_drops[i].bo_handle, shadow_drops[i].img);
@@ -896,6 +909,34 @@ uint32_t gm_vs_cache_flush_shadow_idle(gm_vram_surf_cache_t *vc,
     return flushed;
 }
 
+static void gm_vs_release_evicted_outside_lock(gm_vram_surf_cache_t *vc,
+                                               const gm_vs_shadow_ops_t *ops,
+                                               bool evict_was_shadow,
+                                               uint32_t evict_sid,
+                                               uint32_t evict_bo,
+                                               VkImage evict_img,
+                                               const gm_mem_alloc_t *evict_mem,
+                                               void *evict_owner,
+                                               void (*evict_release)(void *)) {
+    if (evict_owner && evict_release) {
+        evict_release(evict_owner);
+    }
+    if (evict_img != VK_NULL_HANDLE || (evict_mem && evict_mem->mem != VK_NULL_HANDLE) || evict_was_shadow) {
+        if (evict_was_shadow) {
+            gm_vs_defer_shadow_release(vc, ops, evict_sid, evict_bo, evict_img);
+        } else {
+            uint64_t sub = atomic_load_explicit(&vc->pool->submitted_serial, memory_order_acquire);
+            if (evict_mem && evict_mem->mem != VK_NULL_HANDLE)
+                gm_memory_pool_account_logical(vc->pool, -(int64_t)evict_mem->size);
+            gm_memory_pool_defer_image(vc->pool, evict_img, VK_NULL_HANDLE,
+                                       evict_mem ? evict_mem->mem : VK_NULL_HANDLE,
+                                       evict_mem ? evict_mem->size : 0ull,
+                                       evict_mem ? evict_mem->mem_type : 0u,
+                                       evict_mem ? evict_mem->is_device_local : false, sub);
+        }
+    }
+}
+
 static VkResult gm_vs_cache_bind_impl(gm_vram_surf_cache_t *vc,
                                       uint32_t iosurface_id,
                                       uint32_t width, uint32_t height,
@@ -903,6 +944,8 @@ static VkResult gm_vs_cache_bind_impl(gm_vram_surf_cache_t *vc,
                                       const char *caller_sym,
                                       uint64_t now_ns,
                                       bool immediate_admit,
+                                      void *ios_owner,
+                                      void (*ios_release)(void *),
                                       VkImage *out_img,
                                       uint64_t *out_vs_id,
                                       bool *out_is_new,
@@ -911,19 +954,30 @@ static VkResult gm_vs_cache_bind_impl(gm_vram_surf_cache_t *vc,
     if (out_vs_id) *out_vs_id = 0ull;
     if (out_is_new) *out_is_new = false;
     if (out_layout) *out_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (!vc || !vc->enabled || !vc->vkd || !vc->pool || iosurface_id == 0u)
+    if ((ios_owner != NULL) != (ios_release != NULL)) {
+        if (ios_owner && ios_release) ios_release(ios_owner);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (!vc || !vc->enabled || !vc->vkd || !vc->pool || iosurface_id == 0u) {
+        if (ios_owner && ios_release) ios_release(ios_owner);
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
 
     if (gm_vs_caller_is_capture(caller_sym)) {
         vc->capture_exclusions++;
+        if (ios_owner && ios_release) ios_release(ios_owner);
         return VK_ERROR_NOT_PERMITTED_KHR;
     }
-    if (width < GM_VS_CLASS2_MIN_DIM || height < GM_VS_CLASS2_MIN_DIM)
+    if (width < GM_VS_CLASS2_MIN_DIM || height < GM_VS_CLASS2_MIN_DIM) {
+        if (ios_owner && ios_release) ios_release(ios_owner);
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
 
     const gm_fmt_info_t *fmt = gm_fmt_lookup(mtl_fmt);
-    if (!fmt || fmt->block_dim != 1u || gm_fmt_is_depth_stencil(mtl_fmt))
+    if (!fmt || fmt->block_dim != 1u || gm_fmt_is_depth_stencil(mtl_fmt)) {
+        if (ios_owner && ios_release) ios_release(ios_owner);
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
 
     /* Lock order: surface_mu (Rank 3) BEFORE pool_mu (Rank 5 inside gm_memory_pool_alloc). */
     gm_mutex_lock(&vc->surface_mu);
@@ -953,6 +1007,9 @@ static VkResult gm_vs_cache_bind_impl(gm_vram_surf_cache_t *vc,
     VkImage evict_img = VK_NULL_HANDLE;
     gm_mem_alloc_t evict_mem;
     memset(&evict_mem, 0, sizeof(evict_mem));
+    void *evict_owner = NULL;
+    void (*evict_release)(void *) = NULL;
+    void *unused_owner = ios_owner;
     if (!slot) {
         if (empty) {
             slot = empty;
@@ -962,9 +1019,12 @@ static VkResult gm_vs_cache_bind_impl(gm_vram_surf_cache_t *vc,
             evict_bo = lru_evict->shadow_bo_handle;
             evict_img = lru_evict->opt_img;
             evict_mem = lru_evict->vram_mem;
+            evict_owner = lru_evict->ios_owner;
+            evict_release = lru_evict->ios_release;
             slot = lru_evict;
         } else {
             gm_mutex_unlock(&vc->surface_mu);
+            if (unused_owner && ios_release) ios_release(unused_owner);
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         }
         memset(slot, 0, sizeof(*slot));
@@ -977,22 +1037,19 @@ static VkResult gm_vs_cache_bind_impl(gm_vram_surf_cache_t *vc,
         slot->vs_id = vc->next_id++;
     }
 
+    if (!slot->ios_owner && unused_owner && ios_release) {
+        slot->ios_owner = unused_owner;
+        slot->ios_release = ios_release;
+        unused_owner = NULL;
+    }
+
     slot->observed_writes++;
     slot->last_write_ns = now_ns;
     if (!immediate_admit && !slot->admitted && slot->observed_writes < GM_VS_CLASS2_WRITES_ADMIT) {
         gm_mutex_unlock(&vc->surface_mu);
-        if (evict_img != VK_NULL_HANDLE || evict_mem.mem != VK_NULL_HANDLE || evict_was_shadow) {
-            if (evict_was_shadow) {
-                gm_vs_defer_shadow_release(vc, &ops_copy, evict_sid, evict_bo, evict_img);
-            } else {
-                uint64_t sub = atomic_load_explicit(&vc->pool->submitted_serial, memory_order_acquire);
-                if (evict_mem.mem != VK_NULL_HANDLE)
-                    gm_memory_pool_account_logical(vc->pool, -(int64_t)evict_mem.size);
-                gm_memory_pool_defer_image(vc->pool, evict_img, VK_NULL_HANDLE, evict_mem.mem,
-                                           evict_mem.size, evict_mem.mem_type,
-                                           evict_mem.is_device_local, sub);
-            }
-        }
+        if (unused_owner && ios_release) ios_release(unused_owner);
+        gm_vs_release_evicted_outside_lock(vc, &ops_copy, evict_was_shadow, evict_sid, evict_bo,
+                                           evict_img, &evict_mem, evict_owner, evict_release);
         return VK_INCOMPLETE;
     }
 
@@ -1028,6 +1085,9 @@ static VkResult gm_vs_cache_bind_impl(gm_vram_surf_cache_t *vc,
         VkResult r = vc->vkd->vk.create_image(vc->vkd->dev, &ici, NULL, &img);
         if (r != VK_SUCCESS) {
             gm_mutex_unlock(&vc->surface_mu);
+            if (unused_owner && ios_release) ios_release(unused_owner);
+            gm_vs_release_evicted_outside_lock(vc, &ops_copy, evict_was_shadow, evict_sid, evict_bo,
+                                               evict_img, &evict_mem, evict_owner, evict_release);
             return r;
         }
         VkMemoryRequirements mr;
@@ -1043,6 +1103,9 @@ static VkResult gm_vs_cache_bind_impl(gm_vram_surf_cache_t *vc,
         if (vram_mt < 0) {
             vc->vkd->vk.destroy_image(vc->vkd->dev, img, NULL);
             gm_mutex_unlock(&vc->surface_mu);
+            if (unused_owner && ios_release) ios_release(unused_owner);
+            gm_vs_release_evicted_outside_lock(vc, &ops_copy, evict_was_shadow, evict_sid, evict_bo,
+                                               evict_img, &evict_mem, evict_owner, evict_release);
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         }
         gm_mem_alloc_t vmem;
@@ -1051,6 +1114,9 @@ static VkResult gm_vs_cache_bind_impl(gm_vram_surf_cache_t *vc,
         if (r != VK_SUCCESS) {
             vc->vkd->vk.destroy_image(vc->vkd->dev, img, NULL);
             gm_mutex_unlock(&vc->surface_mu);
+            if (unused_owner && ios_release) ios_release(unused_owner);
+            gm_vs_release_evicted_outside_lock(vc, &ops_copy, evict_was_shadow, evict_sid, evict_bo,
+                                               evict_img, &evict_mem, evict_owner, evict_release);
             return r;
         }
         r = vc->vkd->vk.bind_image_memory(vc->vkd->dev, img, vmem.mem, vmem.offset);
@@ -1058,6 +1124,9 @@ static VkResult gm_vs_cache_bind_impl(gm_vram_surf_cache_t *vc,
             gm_memory_pool_free(vc->pool, &vmem, 0ull);
             vc->vkd->vk.destroy_image(vc->vkd->dev, img, NULL);
             gm_mutex_unlock(&vc->surface_mu);
+            if (unused_owner && ios_release) ios_release(unused_owner);
+            gm_vs_release_evicted_outside_lock(vc, &ops_copy, evict_was_shadow, evict_sid, evict_bo,
+                                               evict_img, &evict_mem, evict_owner, evict_release);
             return r;
         }
         slot->opt_img = img;
@@ -1074,18 +1143,9 @@ static VkResult gm_vs_cache_bind_impl(gm_vram_surf_cache_t *vc,
     if (out_layout) *out_layout = slot->last_layout;
     gm_mutex_unlock(&vc->surface_mu);
 
-    if (evict_img != VK_NULL_HANDLE || evict_mem.mem != VK_NULL_HANDLE || evict_was_shadow) {
-        if (evict_was_shadow) {
-            gm_vs_defer_shadow_release(vc, &ops_copy, evict_sid, evict_bo, evict_img);
-        } else {
-            uint64_t sub = atomic_load_explicit(&vc->pool->submitted_serial, memory_order_acquire);
-            if (evict_mem.mem != VK_NULL_HANDLE)
-                gm_memory_pool_account_logical(vc->pool, -(int64_t)evict_mem.size);
-            gm_memory_pool_defer_image(vc->pool, evict_img, VK_NULL_HANDLE, evict_mem.mem,
-                                       evict_mem.size, evict_mem.mem_type,
-                                       evict_mem.is_device_local, sub);
-        }
-    }
+    if (unused_owner && ios_release) ios_release(unused_owner);
+    gm_vs_release_evicted_outside_lock(vc, &ops_copy, evict_was_shadow, evict_sid, evict_bo,
+                                       evict_img, &evict_mem, evict_owner, evict_release);
     return VK_SUCCESS;
 }
 
@@ -1098,7 +1158,22 @@ VkResult gm_vs_cache_observe_and_bind(gm_vram_surf_cache_t *vc,
                                       VkImage *out_img,
                                       uint64_t *out_vs_id) {
     return gm_vs_cache_bind_impl(vc, iosurface_id, width, height, mtl_fmt, caller_sym,
-                                 now_ns, false, out_img, out_vs_id, NULL, NULL);
+                                 now_ns, false, NULL, NULL, out_img, out_vs_id, NULL, NULL);
+}
+
+VkResult gm_vs_cache_observe_and_bind_owned(gm_vram_surf_cache_t *vc,
+                                            uint32_t iosurface_id,
+                                            uint32_t width, uint32_t height,
+                                            uint32_t mtl_fmt,
+                                            const char *caller_sym,
+                                            uint64_t now_ns,
+                                            void *ios_owner,
+                                            void (*ios_release)(void *),
+                                            VkImage *out_img,
+                                            uint64_t *out_vs_id) {
+    return gm_vs_cache_bind_impl(vc, iosurface_id, width, height, mtl_fmt, caller_sym,
+                                 now_ns, false, ios_owner, ios_release,
+                                 out_img, out_vs_id, NULL, NULL);
 }
 
 VkResult gm_vs_cache_bind_display(gm_vram_surf_cache_t *vc,
@@ -1111,7 +1186,23 @@ VkResult gm_vs_cache_bind_display(gm_vram_surf_cache_t *vc,
                                   bool *out_is_new,
                                   VkImageLayout *out_layout) {
     return gm_vs_cache_bind_impl(vc, iosurface_id, width, height, mtl_fmt, NULL,
-                                 now_ns, true, out_img, out_vs_id, out_is_new, out_layout);
+                                 now_ns, true, NULL, NULL, out_img, out_vs_id, out_is_new, out_layout);
+}
+
+VkResult gm_vs_cache_bind_display_owned(gm_vram_surf_cache_t *vc,
+                                        uint32_t iosurface_id,
+                                        uint32_t width, uint32_t height,
+                                        uint32_t mtl_fmt,
+                                        uint64_t now_ns,
+                                        void *ios_owner,
+                                        void (*ios_release)(void *),
+                                        VkImage *out_img,
+                                        uint64_t *out_vs_id,
+                                        bool *out_is_new,
+                                        VkImageLayout *out_layout) {
+    return gm_vs_cache_bind_impl(vc, iosurface_id, width, height, mtl_fmt, NULL,
+                                 now_ns, true, ios_owner, ios_release,
+                                 out_img, out_vs_id, out_is_new, out_layout);
 }
 
 bool gm_vs_cache_lookup_existing(gm_vram_surf_cache_t *vc,

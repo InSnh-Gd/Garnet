@@ -490,11 +490,14 @@ static bool gm_surface_shadow_flush_cb(void *ctx, const gm_vram_surf_entry_t *e)
     return gm_surface_readback_opt_to_ios(e);
 }
 
-static void gm_surface_upload_ios_to_opt(RDNA4Texture *tex, VkImage optImg, VkImageLayout endLay) {
-    if (!tex || !tex->_ios || optImg == VK_NULL_HANDLE || !RDNA4R.ok) return;
+static void gm_imp_cf_release(void *p);
+
+static BOOL gm_surface_upload_ios_to_opt(RDNA4Texture *tex, VkImage optImg, VkImageLayout endLay) {
+    if (!tex || !tex->_ios || optImg == VK_NULL_HANDLE || !RDNA4R.ok) return NO;
+    if (!RDNA4R.coreDev.vk.cmd_pipeline_barrier || !RDNA4R.coreDev.vk.cmd_copy_buffer_to_image) return NO;
     const RDNA4Fmt *f = rdna4_fmt(tex->_pf);
-    if (!f || !f->bpp) return;
-    if (IOSurfaceLock(tex->_ios, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return;
+    if (!f || !f->bpp) return NO;
+    if (IOSurfaceLock(tex->_ios, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return NO;
     const size_t np = IOSurfaceGetPlaneCount(tex->_ios);
     const BOOL multi = (np > 0u && tex->_iosPlane < np);
     void *src = multi ? IOSurfaceGetBaseAddressOfPlane(tex->_ios, tex->_iosPlane)
@@ -509,16 +512,18 @@ static void gm_surface_upload_ios_to_opt(RDNA4Texture *tex, VkImage optImg, VkIm
                                       options:MTLResourceStorageModeShared | RDNA4_OPT_HOST_CACHED
                                         bytes:NULL noCopy:NO readOnly:NO heap:nil]
         : nil;
+    BOOL copied = NO;
     if (stg && stg->_ptr && stg->_buf != VK_NULL_HANDLE) {
         memcpy(stg->_ptr, src, total);
+        copied = YES;
     }
     IOSurfaceUnlock(tex->_ios, kIOSurfaceLockReadOnly, NULL);
-    if (!stg || stg->_buf == VK_NULL_HANDLE) return;
+    if (!copied) return NO;
 
     const uint32_t rowPixels = (uint32_t)(bpr / f->bpp);
     const VkImageLayout dstLay = RDNA4R.unifiedLayouts
         ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    (void)rdna4_oneshot(NULL, ^(VkCommandBuffer cmd) {
+    return rdna4_oneshot(NULL, ^(VkCommandBuffer cmd) {
         VkImageMemoryBarrier toDst = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .srcAccessMask = 0u,
@@ -530,11 +535,9 @@ static void gm_surface_upload_ios_to_opt(RDNA4Texture *tex, VkImage optImg, VkIm
             .image = optImg,
             .subresourceRange = { f->barrierAspect, 0u, 1u, 0u, 1u },
         };
-        if (RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
-            RDNA4R.coreDev.vk.cmd_pipeline_barrier(cmd,
-                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                0u, 0u, NULL, 0u, NULL, 1u, &toDst);
-        }
+        RDNA4R.coreDev.vk.cmd_pipeline_barrier(cmd,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0u, 0u, NULL, 0u, NULL, 1u, &toDst);
         VkBufferImageCopy bic = {
             .bufferOffset = 0u,
             .bufferRowLength = rowPixels,
@@ -543,9 +546,7 @@ static void gm_surface_upload_ios_to_opt(RDNA4Texture *tex, VkImage optImg, VkIm
             .imageOffset = { 0, 0, 0 },
             .imageExtent = { (uint32_t)w, (uint32_t)h, 1u },
         };
-        if (RDNA4R.coreDev.vk.cmd_copy_buffer_to_image) {
-            RDNA4R.coreDev.vk.cmd_copy_buffer_to_image(cmd, stg->_buf, optImg, dstLay, 1u, &bic);
-        }
+        RDNA4R.coreDev.vk.cmd_copy_buffer_to_image(cmd, stg->_buf, optImg, dstLay, 1u, &bic);
         VkImageMemoryBarrier toEnd = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -558,11 +559,9 @@ static void gm_surface_upload_ios_to_opt(RDNA4Texture *tex, VkImage optImg, VkIm
             .image = optImg,
             .subresourceRange = { f->barrierAspect, 0u, 1u, 0u, 1u },
         };
-        if (RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
-            RDNA4R.coreDev.vk.cmd_pipeline_barrier(cmd,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                0u, 0u, NULL, 0u, NULL, 1u, &toEnd);
-        }
+        RDNA4R.coreDev.vk.cmd_pipeline_barrier(cmd,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            0u, 0u, NULL, 0u, NULL, 1u, &toEnd);
     }, NULL);
 }
 
@@ -672,7 +671,10 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
                                         &cachedLay, &cachedSeed, &seedValid) &&
             vsId != 0ull && optImg != VK_NULL_HANDLE) {
             if (!seedValid || cachedSeed != curSeed) {
-                gm_surface_upload_ios_to_opt(tex, optImg, initLay);
+                if (!gm_surface_upload_ios_to_opt(tex, optImg, initLay)) {
+                    gm_vs_cache_put(&g_vsCache, vsId);
+                    return NO;
+                }
                 gm_vs_cache_set_layout(&g_vsCache, vsId, initLay);
                 gm_vs_cache_set_seed(&g_vsCache, vsId, curSeed, false, nowNs);
                 cachedLay = initLay;
@@ -691,13 +693,17 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
     if (tex->_disp && wantWrite && tex->_pf != MTLPixelFormatA8Unorm && vsAllowed) {
         bool isNew = false;
         VkImageLayout cachedLay = VK_IMAGE_LAYOUT_UNDEFINED;
-        VkResult dr = gm_vs_cache_bind_display(&g_vsCache, tex->_iosId,
-                                               (uint32_t)tex->_w, (uint32_t)tex->_h,
-                                               (uint32_t)tex->_pf, nowNs,
-                                               &optImg, &vsId, &isNew, &cachedLay);
+        VkResult dr = gm_vs_cache_bind_display_owned(&g_vsCache, tex->_iosId,
+                                                     (uint32_t)tex->_w, (uint32_t)tex->_h,
+                                                     (uint32_t)tex->_pf, nowNs,
+                                                     (void *)CFRetain(tex->_ios), gm_imp_cf_release,
+                                                     &optImg, &vsId, &isNew, &cachedLay);
         if (dr == VK_SUCCESS && vsId != 0ull && optImg != VK_NULL_HANDLE) {
             if (isNew || !gm_vs_cache_seed_matches(&g_vsCache, vsId, curSeed)) {
-                gm_surface_upload_ios_to_opt(tex, optImg, initLay);
+                if (!gm_surface_upload_ios_to_opt(tex, optImg, initLay)) {
+                    gm_vs_cache_put(&g_vsCache, vsId);
+                    return NO;
+                }
                 gm_vs_cache_set_layout(&g_vsCache, vsId, initLay);
                 gm_vs_cache_set_seed(&g_vsCache, vsId, curSeed, false, nowNs);
                 cachedLay = initLay;
@@ -714,10 +720,12 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
         return NO;
     }
 
-    VkResult r = gm_vs_cache_observe_and_bind(&g_vsCache, tex->_iosId,
-                                              (uint32_t)tex->_w, (uint32_t)tex->_h,
-                                              (uint32_t)tex->_pf, callerSym,
-                                              nowNs, &optImg, &vsId);
+    VkResult r = gm_vs_cache_observe_and_bind_owned(&g_vsCache, tex->_iosId,
+                                                    (uint32_t)tex->_w, (uint32_t)tex->_h,
+                                                    (uint32_t)tex->_pf, callerSym,
+                                                    nowNs,
+                                                    (void *)CFRetain(tex->_ios), gm_imp_cf_release,
+                                                    &optImg, &vsId);
     if (r != VK_SUCCESS || vsId == 0ull || optImg == VK_NULL_HANDLE) return NO;
 
     gm_surface_attach_opt_img(tex, optImg, vsId,
