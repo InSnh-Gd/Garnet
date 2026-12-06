@@ -454,17 +454,24 @@ static void test_cross_queue_poll_regmem_wraparound_and_cycles() {
           mgr.slotRuntime(sout.slot_index).last_poll_regmem_count == 2u,
           "emitted exactly 2 GPU-side SDMA_OP_POLL_REGMEM waits (skipped retired VCN dep)");
 
-    // Inspect exact dwords staged into ring VRAM:
+    // Inspect exact dwords staged into ring VRAM (NBIO seg2 base = 0x100):
     //   [0..5]   POLL_REGMEM (GFX fence addr, ref=9)
     //   [6..11]  POLL_REGMEM (Compute fence addr, ref=18)
-    //   [12..16] GCR_REQ (vmid=4) -> wptr=17
-    //   [17]     NOP alignment pad so INDIRECT tail lands on 8-DW boundary (24)
-    //   [18..23] INDIRECT (va=0x1000000, exact ib_dwords=16, vmid=4)
-    //   [24..27] FENCE (user fence 0x30001000, val=1)
-    //   [28..31] FENCE (kernel WB fence, val=1)
-    //   [32..33] TRAP
+    //   [12..17] Pre-IB HDP_FLUSH (DONE=0x207<<2, REQ=0x206<<2, mask=SDMA0=0x400)
+    //   [18..22] GCR_REQ (vmid=4) -> wptr=23
+    //   [23..25] 3 alignment NOPs so INDIRECT tail lands on 8-DW boundary (32)
+    //   [26..31] INDIRECT (va=0x1000000, exact ib_dwords=16, vmid=4)
+    //   [32..34] Post-IB SDMA_OP_SRBM_WRITE (NBIO seg2 0x00FA -> 0x1FA<<2, val=0)
+    //   [35..40] Post-IB HDP_FLUSH (DONE=0x207<<2, REQ=0x206<<2, mask=SDMA0=0x400)
+    //   [41..44] FENCE (user fence 0x30001000, val=1)
+    //   [45..48] FENCE (kernel WB fence, val=1)
+    //   [49..50] TRAP
     const SdmaSlotRuntime &rt = mgr.slotRuntime(sout.slot_index);
     const uint32_t expectPollHdr = GARNET_SDMA_OP_POLL_REGMEM | (5u << 28) | (1u << 31);
+    const uint32_t expectHdpHdr = GARNET_SDMA_OP_POLL_REGMEM | GARNET_SDMA_POLL_HDP_FLUSH_BIT | (3u << 28);
+    const uint32_t expectReqDw  = 0x100u + NBIORegs::BIF_BX_PF0_GPU_HDP_FLUSH_REQ;
+    const uint32_t expectDoneDw = 0x100u + NBIORegs::BIF_BX_PF0_GPU_HDP_FLUSH_DONE;
+    const uint32_t expectInvDw  = 0x100u + NBIORegs::BIF_BX_PF0_HDP_MEM_COHERENCY_INVALIDATE_ONLY_CNTL;
     check(rig.ringDword(rt, 0) == expectPollHdr &&
           rig.ringDword(rt, 1) == 0xF0001080u &&
           rig.ringDword(rt, 2) == 0u &&
@@ -475,28 +482,60 @@ static void test_cross_queue_poll_regmem_wraparound_and_cycles() {
           rig.ringDword(rt, 7) == 0xF0002080u &&
           rig.ringDword(rt, 9) == 18u,
           "Compute->SDMA SDMA_OP_POLL_REGMEM packet matches Compute fence address and ref=18");
-    check(rig.ringDword(rt, 12) == GARNET_SDMA_OP_GCR_REQ &&
-          rig.ringDword(rt, 14) == 0xC3A10000u &&
-          rig.ringDword(rt, 16) == (4u << 24),
+    check(rig.ringDword(rt, 12) == expectHdpHdr &&
+          rig.ringDword(rt, 13) == (expectDoneDw << 2) &&
+          rig.ringDword(rt, 14) == (expectReqDw << 2) &&
+          rig.ringDword(rt, 15) == NBIORegs::kGPU_HDP_FLUSH_SDMA0_MASK &&
+          rig.ringDword(rt, 16) == NBIORegs::kGPU_HDP_FLUSH_SDMA0_MASK &&
+          rig.ringDword(rt, 17) == (10u | (0xFFFu << 16)),
+          "Pre-IB SDMA HDP flush targets NBIF 6.3.1 DONE<<2 / REQ<<2 with SDMA0 mask");
+    check(rig.ringDword(rt, 18) == GARNET_SDMA_OP_GCR_REQ &&
+          rig.ringDword(rt, 20) == 0xC3A10000u &&
+          rig.ringDword(rt, 22) == (4u << 24),
           "SDMA_OP_GCR_REQ emitted with user VMID=4");
-    check(rig.ringDword(rt, 17) == GARNET_SDMA_OP_NOP,
-          "1 alignment NOP emitted before SDMA_OP_INDIRECT to align tail to 8-DW boundary (dw 24)");
-    check(rig.ringDword(rt, 18) == (GARNET_SDMA_OP_INDIRECT | (4u << 16)) &&
-          rig.ringDword(rt, 19) == 0x01000000u &&
-          rig.ringDword(rt, 21) == 16u,
+    check(rig.ringDword(rt, 23) == GARNET_SDMA_OP_NOP &&
+          rig.ringDword(rt, 24) == GARNET_SDMA_OP_NOP &&
+          rig.ringDword(rt, 25) == GARNET_SDMA_OP_NOP,
+          "3 alignment NOPs emitted before SDMA_OP_INDIRECT to align tail to 8-DW boundary (dw 32)");
+    check(rig.ringDword(rt, 26) == (GARNET_SDMA_OP_INDIRECT | (4u << 16)) &&
+          rig.ringDword(rt, 27) == 0x01000000u &&
+          rig.ringDword(rt, 29) == 16u,
           "SDMA_OP_INDIRECT emitted with IB VA, exact ib_dwords=16, and VMID=4");
-    check(rig.ringDword(rt, 24) == (GARNET_SDMA_OP_FENCE | (3u << 16)) &&
-          rig.ringDword(rt, 25) == 0x30001000u &&
-          rig.ringDword(rt, 27) == 1u,
+    check(rig.ringDword(rt, 32) == GARNET_SDMA_OP_SRBM_WRITE &&
+          rig.ringDword(rt, 33) == (expectInvDw << 2) &&
+          rig.ringDword(rt, 34) == 0u,
+          "Post-IB SDMA_OP_SRBM_WRITE invalidates NBIF 6.3.1 HDP read cache (0x00FA << 2) before fences");
+    check(rig.ringDword(rt, 35) == expectHdpHdr &&
+          rig.ringDword(rt, 36) == (expectDoneDw << 2) &&
+          rig.ringDword(rt, 37) == (expectReqDw << 2) &&
+          rig.ringDword(rt, 38) == NBIORegs::kGPU_HDP_FLUSH_SDMA0_MASK,
+          "Post-IB SDMA HDP completion handshake emitted before user/kernel fences");
+    check(rig.ringDword(rt, 41) == (GARNET_SDMA_OP_FENCE | (3u << 16)) &&
+          rig.ringDword(rt, 42) == 0x30001000u &&
+          rig.ringDword(rt, 44) == 1u,
           "user SDMA_OP_FENCE emitted before kernel seqno");
-    check(rig.ringDword(rt, 28) == (GARNET_SDMA_OP_FENCE | (3u << 16)) &&
-          rig.ringDword(rt, 31) == 1u,
+    check(rig.ringDword(rt, 45) == (GARNET_SDMA_OP_FENCE | (3u << 16)) &&
+          rig.ringDword(rt, 48) == 1u,
           "kernel seqno SDMA_OP_FENCE emitted with value 1");
-    check(rig.ringDword(rt, 32) == GARNET_SDMA_OP_TRAP &&
-          rig.ringDword(rt, 33) == 3u,
+    check(rig.ringDword(rt, 49) == GARNET_SDMA_OP_TRAP &&
+          rig.ringDword(rt, 50) == 3u,
           "SDMA_OP_TRAP emitted at batch tail");
-    check(sout.wptr_bytes == 34ull * 4ull && rig.readDoorbell64(0x202u) == 34ull * 4ull,
+    check(sout.wptr_bytes == 51ull * 4ull && rig.readDoorbell64(0x202u) == 51ull * 4ull,
           "BAR2 doorbell 0x202 kicked with exact 64-bit WPTR byte offset");
+
+    // Verify MMIO amdgpu_hdp_invalidate() targets NBIF 6.3.1 0x00FA (and falls back cleanly).
+    rig.regs[expectInvDw] = 0xDEADBEEFu;
+    amdgpu_hdp_invalidate(rig.dev);
+    check(rig.regs[expectInvDw] == 0u,
+          "amdgpu_hdp_invalidate writes 0 to NBIF 6.3.1 BIF_BX_PF0_HDP_MEM_COHERENCY_INVALIDATE_ONLY_CNTL");
+    {
+        DeviceContext fallbackDev = rig.dev;
+        fallbackDev.ip.setBase(IPBlock::NBIO, 2, 0xFFFFFFFFu);
+        rig.regs[TestRig::kFlushReg] = 0xCAFEBABEu;
+        amdgpu_hdp_invalidate(fallbackDev);
+        check(rig.regs[TestRig::kFlushReg] == 0u,
+              "amdgpu_hdp_invalidate falls back to cached HDP flush remap when NBIO seg2 unresolved");
+    }
 
     // WaitSeq before fence retires reports busy; once WB fence updates to 1, waitSeq retires!
     bool busy = false;
@@ -619,7 +658,7 @@ static void test_cross_queue_poll_regmem_wraparound_and_cycles() {
         }
         if (r == kIOReturnSuccess) ++okSubmits;
     }
-    check(hitBackpressure && okSubmits > 200u,
+    check(hitBackpressure && okSubmits > 100u,
           "full-ring backpressure returns kIOReturnNoSpace before overwriting unread packets");
 
     // Advance RPTR and retire fence in writeback to trigger wraparound past 4096 dwords!

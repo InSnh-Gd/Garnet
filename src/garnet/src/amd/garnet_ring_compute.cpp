@@ -11,11 +11,6 @@ namespace amdgpu {
 
 namespace {
 
-// Guarded strictly by gKcqRingLock; tracks last successfully queued KCQ submit
-// to allow on-chip CS_PARTIAL_FLUSH for back-to-back same-session/same-VMID submits.
-uint32_t gKcqLastSessionId = 0u;
-uint32_t gKcqLastVmid      = 0u;
-
 uint32_t kcq_ring_write_locked(ComputeQueue &cq, const uint32_t *src, uint32_t dwords) {
     uint32_t *ring = static_cast<uint32_t *>(cq.ring_cpu);
     const uint32_t mask = cq.ring_ptr_mask;
@@ -96,10 +91,24 @@ IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, co
     if (nWaits > RDNA4N_TIMELINE_MAX_DEPS || nSigs > RDNA4N_TIMELINE_MAX_DEPS) return kIOReturnBadArgument;
     if ((nWaits > 0u && !waits) || (nSigs > 0u && !sigs)) return kIOReturnBadArgument;
 
-    uint32_t pkt[448];
+    constexpr uint32_t kKcqPktCap = 480u;
+    uint32_t pkt[kKcqPktCap];
     const uint64_t seqAddr = gCtx->kcq.wb_bus + kWbOffsetComputeSeq;
-    if ((seqAddr & 7ull) != 0ull) return kIOReturnBadArgument;
+    const uint64_t hdpSyncAddr = gCtx->kcq.wb_bus + kWbOffsetKcqHdpSync;
+    if ((seqAddr & 7ull) != 0ull || (hdpSyncAddr & 7ull) != 0ull) return kIOReturnBadArgument;
     if (hasFence && (fenceAddr & 7ull) != 0ull) return kIOReturnBadArgument;
+
+    const DeviceContext &dev = *gCtx->dev;
+    const bool hasNbioHdp = dev.ip.isResolved(IPBlock::NBIO, 2);
+    const uint32_t hdpReqReg = hasNbioHdp
+        ? SOC15_REG_OFFSET_BIDX(dev, IPBlock::NBIO, 2, NBIORegs::BIF_BX_PF0_GPU_HDP_FLUSH_REQ)
+        : 0u;
+    const uint32_t hdpDoneReg = hasNbioHdp
+        ? SOC15_REG_OFFSET_BIDX(dev, IPBlock::NBIO, 2, NBIORegs::BIF_BX_PF0_GPU_HDP_FLUSH_DONE)
+        : 0u;
+    const uint32_t hdpInvReg = hasNbioHdp
+        ? SOC15_REG_OFFSET_BIDX(dev, IPBlock::NBIO, 2, NBIORegs::BIF_BX_PF0_HDP_MEM_COHERENCY_INVALIDATE_ONLY_CNTL)
+        : 0u;
 
     uint64_t nextRaw = 0ull;
     uint64_t taggedSeq = 0ull;
@@ -116,67 +125,83 @@ IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, co
         taggedSeq = seq_with_ring(nextRaw, true);
 
         uint32_t k = 0u;
-        // MEC MQD enables UNORD_DISPATCH=1: serialize consecutive submits before ACQUIRE_MEM
-        // invalidates GL1/GLV/GL2. Consecutive same-session/same-VMID submits with no external
-        // waits drain compute waves on-chip via CS_PARTIAL_FLUSH; cross-session, cross-VMID,
-        // post-recovery, or wait-bearing submits keep full WAIT_REG_MEM64 isolation.
+        // MEC MQD enables UNORD_DISPATCH=1: wait for the previous KCQ submit's EOP fence
+        // (matching Linux gfx_v12_0_ring_emit_pipeline_sync) before ACQUIRE_MEM invalidates
+        // caches and before launching new IBs so consecutive MEC submits never race EOP WB.
         if (prevEmitted > retired) {
-            if (garnet_kcq_can_use_onchip_pipe_sync(prevEmitted, retired,
-                                                    gKcqLastSessionId, s->id,
-                                                    gKcqLastVmid, vmid, nWaits)) {
-                if (k + GARNET_PM4_CS_PARTIAL_FLUSH_DW > 448u) return kIOReturnBadArgument;
-                const uint32_t pn = garnet_pm4_cs_partial_flush(pkt + k);
-                if (pn == 0u) return kIOReturnBadArgument;
-                k += pn;
-            } else {
-                if (k + GARNET_PM4_WAIT_REG_MEM64_DW > 448u) return kIOReturnBadArgument;
-                const uint32_t pn = garnet_pm4_wait_reg_mem64(pkt + k, seqAddr, prevEmitted);
-                if (pn == 0u) return kIOReturnBadArgument;
-                k += pn;
-            }
+            const uint32_t pn = garnet_kcq_emit_pipeline_sync(
+                pkt + k, kKcqPktCap - k, seqAddr, prevEmitted, retired);
+            if (pn == 0u) return kIOReturnBadArgument;
+            k += pn;
         }
         for (uint32_t i = 0u; i < nWaits; ++i) {
-            if (k + GARNET_PM4_WAIT_REG_MEM64_DW > 448u) return kIOReturnBadArgument;
+            if (k + GARNET_PM4_WAIT_REG_MEM64_DW > kKcqPktCap) return kIOReturnBadArgument;
             const uint32_t wn = garnet_pm4_wait_reg_mem64(pkt + k, waits[i].wb_gpu_addr, waits[i].value);
             if (wn == 0u) return kIOReturnBadArgument;
             k += wn;
         }
+        // Pre-IB GPU-side HDP flush (Linux gfx_v12_0_ring_emit_hdp_flush, ME + CP2).
+        if (hasNbioHdp) {
+            if (k + GARNET_PM4_HDP_FLUSH_DW > kKcqPktCap) return kIOReturnBadArgument;
+            const uint32_t hn = garnet_pm4_hdp_flush(
+                pkt + k, hdpReqReg, hdpDoneReg, NBIORegs::kGPU_HDP_FLUSH_CP2_MASK, false);
+            if (hn == 0u) return kIOReturnBadArgument;
+            k += hn;
+        }
         // Unconditionally invalidate GL2/GL1/GLV/GLK/GLM/GLI before IB execution so MEC sees
         // prior GFX/host/CPU-synced writes even when timeline waits were already satisfied (nWaits==0).
         {
-            const uint32_t an = garnet_pm4_acquire_mem_sync(pkt + k, 448u - k, true);
+            const uint32_t an = garnet_pm4_acquire_mem_sync(pkt + k, kKcqPktCap - k, true);
             if (an == 0u) return kIOReturnBadArgument;
             k += an;
         }
 
         for (uint32_t i = 0u; i < nIbs; ++i) {
-            if (k + 4u > 448u) return kIOReturnBadArgument;
+            if (k + 4u > kKcqPktCap) return kIOReturnBadArgument;
             pkt[k++] = cp_p3(kP3_INDIRECT_BUFFER, 2u);
             pkt[k++] = static_cast<uint32_t>(ibVa[i] & 0xFFFFFFFFull);
             pkt[k++] = static_cast<uint32_t>(ibVa[i] >> 32);
             pkt[k++] = kP3_INDIRECT_BUFFER_VALID | (ibBytes[i] >> 2) | (vmid << 24);
         }
 
+        // Post-IB HDP 7.0 / NBIF 6.3.1 read-cache invalidation strictly after EOP GL2 writeback
+        // and before signaling user/timeline/kernel fences so CPU BAR0 reads never see stale lines.
+        if (hasNbioHdp) {
+            constexpr uint32_t kPostHdpDw =
+                GARNET_PM4_RELEASE_MEM64_DW + GARNET_PM4_WAIT_REG_MEM64_DW +
+                GARNET_PM4_WRITE_REG32_DW + GARNET_PM4_HDP_FLUSH_DW;
+            if (k + kPostHdpDw > kKcqPktCap) return kIOReturnBadArgument;
+            k += garnet_pm4_release_mem64(pkt + k, hdpSyncAddr, nextRaw, false);
+            const uint32_t wn = garnet_pm4_wait_reg_mem64(pkt + k, hdpSyncAddr, nextRaw);
+            if (wn == 0u) return kIOReturnBadArgument;
+            k += wn;
+            const uint32_t in = garnet_pm4_write_reg32(pkt + k, hdpInvReg, 0u, false);
+            if (in == 0u) return kIOReturnBadArgument;
+            k += in;
+            const uint32_t hn = garnet_pm4_hdp_flush(
+                pkt + k, hdpReqReg, hdpDoneReg, NBIORegs::kGPU_HDP_FLUSH_CP2_MASK, false);
+            if (hn == 0u) return kIOReturnBadArgument;
+            k += hn;
+        }
+
         if (hasFence) {
-            if (k + GARNET_PM4_RELEASE_MEM64_DW > 448u) return kIOReturnBadArgument;
+            if (k + GARNET_PM4_RELEASE_MEM64_DW > kKcqPktCap) return kIOReturnBadArgument;
             k += garnet_pm4_release_mem64(pkt + k, fenceAddr, taggedSeq, false);
         }
 
         for (uint32_t i = 0u; i < nSigs; ++i) {
-            if (k + GARNET_PM4_RELEASE_MEM64_DW > 448u) return kIOReturnBadArgument;
+            if (k + GARNET_PM4_RELEASE_MEM64_DW > kKcqPktCap) return kIOReturnBadArgument;
             const uint32_t sn = garnet_pm4_release_mem64(pkt + k, sigs[i].wb_gpu_addr, sigs[i].value, false);
             if (sn == 0u) return kIOReturnBadArgument;
             k += sn;
         }
 
-        if (k + GARNET_PM4_RELEASE_MEM64_DW > 448u) return kIOReturnBadArgument;
+        if (k + GARNET_PM4_RELEASE_MEM64_DW > kKcqPktCap) return kIOReturnBadArgument;
         k += garnet_pm4_release_mem64(pkt + k, seqAddr, nextRaw, false);
 
         const IOReturn prc = kcq_ring_put_locked(pkt, k);
         if (prc != kIOReturnSuccess) return prc;
 
-        gKcqLastSessionId = s->id;
-        gKcqLastVmid      = vmid;
         __atomic_store_n(&gKcqEmitted, nextRaw, __ATOMIC_RELEASE);
         __atomic_fetch_add(&gKcqSubmitCount, 1ull, __ATOMIC_RELAXED);
         rdna4native::g2::owner_note(gKcqOwners, nextRaw, static_cast<uint8_t>(s->slot), s->id,
@@ -329,8 +354,6 @@ IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) 
     const char *failTag = nullptr;
     {
         ScopedLock rl(gKcqRingLock);
-        gKcqLastSessionId = 0u;
-        gKcqLastVmid      = 0u;
         ++gKcqResetStat.attempts;
         emitted = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
 

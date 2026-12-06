@@ -881,6 +881,7 @@ bool GarnetHDAU::start(IOService *provider) {
 	      kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
 	};
 	PMinit();
+	if (fPci) fPci->joinPMtree(this);
 	(void)registerPowerDriver(this, powerStates, 2);
 	(void)changePowerStateTo(1ul);
 	fPmInited = true;

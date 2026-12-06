@@ -9,7 +9,12 @@ constexpr uint32_t kCursorMaxDim = 128u;
 constexpr uint32_t kCursorPitch = 128u;
 constexpr uint32_t kCursorPixels = 16384u;
 constexpr uint32_t kCursorSlotBytes = 65536u;
+constexpr uint32_t kCursorNumBuffers = 2u;
+constexpr uint32_t kCursorTotalBytes = kCursorSlotBytes * kCursorNumBuffers;
 constexpr uint32_t kCursorSlotAlign = 65536u;
+constexpr uint32_t kOtgUpdateLockStatusBit = (1u << 8); // OTG_MASTER_UPDATE_LOCK.UPDATE_LOCK_STATUS[8]
+constexpr uint32_t kOtgLockPollIters = 64u;
+constexpr uint32_t kOtgLockPollDelayUs = 10u;
 constexpr uint32_t kCursorMaxPipes = 4u;
 constexpr uint32_t kCursorSramBytes = 16384u;
 constexpr uint32_t kMallBlockBytes = 65536u;
@@ -65,7 +70,18 @@ struct CursorHw {
     void *cookie = nullptr;
     uint32_t (*rdSeg2)(void *, uint32_t) = nullptr;
     bool (*wrSeg2)(void *, uint32_t, uint32_t) = nullptr;
+    void (*delayUs)(void *, uint32_t) = nullptr;
 };
+
+constexpr uint8_t cursor_next_slot(uint8_t activeSlot, uint32_t totalBytes) {
+    return (totalBytes >= kCursorTotalBytes) ? static_cast<uint8_t>((activeSlot ^ 1u) & 1u) : 0u;
+}
+constexpr uint64_t cursor_slot_byte_offset(uint8_t slot) {
+    return static_cast<uint64_t>(slot & 1u) * kCursorSlotBytes;
+}
+constexpr uint64_t cursor_slot_mc_addr(uint64_t baseMcAddr, uint8_t slot, uint32_t totalBytes) {
+    return baseMcAddr + ((totalBytes >= kCursorTotalBytes) ? cursor_slot_byte_offset(slot) : 0ull);
+}
 
 constexpr uint32_t cursor_pitch_for_width(uint32_t width) { return width >= 1u && width <= 64u ? 64u : 128u; }
 constexpr uint32_t mall_cursor_bytes(bool enabled, uint32_t width, uint32_t height) {
@@ -141,10 +157,13 @@ inline bool plan_cursor_slot(uint64_t bar0Phys, uint64_t bar0Size, uint64_t cons
     const uint64_t phys = bar0Phys + slotOffset;
     const uint64_t mc = hubpPrimaryMc - consoleOff + slotOffset;
     if (phys > max - kCursorSlotBytes || mc > max - kCursorSlotBytes) return false;
+    const bool fitDouble = (kCursorTotalBytes <= bar0Size - slotOffset) &&
+                           (phys <= max - kCursorTotalBytes) &&
+                           (mc <= max - kCursorTotalBytes);
     out->slotOffset = slotOffset;
     out->physAddr = phys;
     out->mcAddr = mc;
-    out->sizeBytes = kCursorSlotBytes;
+    out->sizeBytes = fitDouble ? kCursorTotalBytes : kCursorSlotBytes;
     return true;
 }
 
@@ -217,12 +236,28 @@ inline bool cursor_set_visibility(const CursorHw &hw, uint32_t pipe, bool enable
     return cursor_write_visibility(hw, pipe, enabled, width) && mallOk;
 }
 
+inline bool lock_otg_master_update(const CursorHw &hw, uint32_t lockReg) {
+    if (!hw.wrSeg2(hw.cookie, lockReg, 1u)) return false;
+    if (hw.rdSeg2) {
+        for (uint32_t i = 0u; i < kOtgLockPollIters; ++i) {
+            const uint32_t st = hw.rdSeg2(hw.cookie, lockReg);
+            if (st == UINT32_MAX) {
+                (void)hw.wrSeg2(hw.cookie, lockReg, 0u);
+                return false;
+            }
+            if ((st & kOtgUpdateLockStatusBit) != 0u) break;
+            if (hw.delayUs) hw.delayUs(hw.cookie, kOtgLockPollDelayUs);
+        }
+    }
+    return true;
+}
+
 inline bool program_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg) {
     const uint32_t hubp = cursor_hubp_pipe(cfg);
     if (cfg.pipe >= kCursorMaxPipes || hubp >= kCursorMaxPipes || cfg.width < 1u || cfg.width > kCursorMaxDim ||
         cfg.height < 1u || cfg.height > kCursorMaxDim || !cfg.mcAddr || !hw.rdSeg2 || !hw.wrSeg2) return false;
     const uint32_t lock = otg_reg(cfg.pipe, kSeg2OtgMasterUpdateLock);
-    if (!hw.wrSeg2(hw.cookie, lock, 1u)) return false;
+    if (!lock_otg_master_update(hw, lock)) return false;
     bool ok = clear_cursor_mall(hw, hubp);
     const uint32_t addr = hubp_reg(hubp, kSeg2HubpCursorAddr);
     const uint32_t settings = hubp_reg(hubp, kSeg2HubpCursorSettings);
@@ -258,10 +293,11 @@ inline bool move_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg, 
     const uint32_t hubp = cursor_hubp_pipe(cfg);
     if (cfg.pipe >= kCursorMaxPipes || hubp >= kCursorMaxPipes || cfg.width < 1u || cfg.width > kCursorMaxDim ||
         cfg.height < 1u || cfg.height > kCursorMaxDim || !hw.wrSeg2 || (visibilityChanged && !hw.rdSeg2)) return false;
-    // Pure position updates write HUBP cursor regs directly (matches DCN 4.01 hubp401_cursor_set_position);
-    // locking OTG_MASTER_UPDATE_LOCK on every mouse move races VUPDATE and drops frame latches.
+    // Bracket CUR_POS / CUR_HOT / CUR_DST_OFF (and any visibility change) inside
+    // OTG_MASTER_UPDATE_LOCK with UPDATE_LOCK_STATUS polling so high-refresh VUPDATE
+    // never latches torn position vs hotspot coordinates across scanlines.
     const uint32_t lock = otg_reg(cfg.pipe, kSeg2OtgMasterUpdateLock);
-    if (visibilityChanged && !hw.wrSeg2(hw.cookie, lock, 1u)) return false;
+    if (!lock_otg_master_update(hw, lock)) return false;
     bool ok = true;
     if (visibilityChanged) ok = clear_cursor_mall(hw, hubp);
     EncodedPos pos {};
@@ -276,16 +312,15 @@ inline bool move_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg, 
             if (ok) ok = cursor_write_visibility(hw, hubp, true, cfg.width);
         }
         if (!cfg.enabled) ok = cursor_write_visibility(hw, hubp, false, cfg.width) && ok;
-        const bool unlockOk = hw.wrSeg2(hw.cookie, lock, 0u);
-        return ok && unlockOk;
     }
-    return ok;
+    const bool unlockOk = hw.wrSeg2(hw.cookie, lock, 0u);
+    return ok && unlockOk;
 }
 
 inline bool disable_cursor_plane(const CursorHw &hw, uint32_t pipe) {
     if (pipe >= kCursorMaxPipes || !hw.rdSeg2 || !hw.wrSeg2) return false;
     const uint32_t lock = otg_reg(pipe, kSeg2OtgMasterUpdateLock);
-    if (!hw.wrSeg2(hw.cookie, lock, 1u)) return false;
+    if (!lock_otg_master_update(hw, lock)) return false;
     const bool ok = cursor_set_visibility(hw, pipe, false);
     const bool unlockOk = hw.wrSeg2(hw.cookie, lock, 0u);
     return ok && unlockOk;

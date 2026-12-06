@@ -21,7 +21,7 @@ constexpr uint32_t kFullBarRebarCode = 15u;               // 1 MiB << 15 = 32 Gi
 constexpr uint64_t kLimitAlign       = 64ull * kKiB;      // vramLimit alignment
 constexpr uint64_t kLimitSlack       = 64ull * kMiB;      // Slack kept below VRAM - hiReserve for hi-pool
 constexpr uint64_t kVisAllocOffset   = 0x01800000ull;     // 24 MiB above vramBase (matches kGMCVRAMAllocOffset)
-constexpr uint64_t kCursorBytes      = 64ull * kKiB;      // Boot cursor guard immediately after console
+constexpr uint64_t kCursorBytes      = 128ull * kKiB;     // Double-buffered (2x64 KiB) boot cursor guard after console
 constexpr uint64_t kNoConsole        = ~0ull;             // Sentinel when boot console is not in BAR0
 constexpr uint32_t kExtCapRebar      = 0x0015u;           // PCIe Extended Capability ID: Resizable BAR
 constexpr uint32_t kMaxRebarEntries  = 6u;

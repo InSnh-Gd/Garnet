@@ -335,20 +335,47 @@ static void test_timeline_monotonic_export_hol_dos_and_pm4() {
           acqGfx[8] == 0xC0004200u && acqGfx[9] == 0u,
           "PM4 ACQUIRE_MEM encodes GFX12 GCR_CNTL 0x0c3b1 on MEC and appends PFP_SYNC_ME on KGQ");
 
-    uint32_t csFlush[GARNET_PM4_CS_PARTIAL_FLUSH_DW]{};
-    check(garnet_pm4_cs_partial_flush(nullptr) == 0u &&
-          garnet_pm4_cs_partial_flush(csFlush) == GARNET_PM4_CS_PARTIAL_FLUSH_DW &&
-          csFlush[0] == 0xC0004600u && csFlush[1] == 0x00000407u,
-          "PM4 EVENT_WRITE(CS_PARTIAL_FLUSH) encodes {0xC0004600, 0x00000407}");
+    uint32_t pipeSync[GARNET_PM4_WAIT_REG_MEM64_DW]{};
+    check(garnet_kcq_emit_pipeline_sync(pipeSync, GARNET_PM4_WAIT_REG_MEM64_DW, 0x00001234567890C8ull, 9ull, 9ull) == 0u &&
+          garnet_kcq_emit_pipeline_sync(pipeSync, GARNET_PM4_WAIT_REG_MEM64_DW - 1u, 0x00001234567890C8ull, 10ull, 9ull) == 0u &&
+          garnet_kcq_emit_pipeline_sync(pipeSync, GARNET_PM4_WAIT_REG_MEM64_DW, 0x00001234567890C8ull, 10ull, 9ull) == GARNET_PM4_WAIT_REG_MEM64_DW &&
+          pipeSync[0] == ((3u << 30) | (7u << 16) | (0x93u << 8)) &&
+          pipeSync[1] == ((1u << 4) | 5u) &&
+          pipeSync[2] == 0x567890C8u && pipeSync[3] == 0x00001234u &&
+          pipeSync[4] == 10u && pipeSync[5] == 0u,
+          "KCQ pipeline sync always emits WAIT_REG_MEM64(seqAddr, prevEmitted) when prevEmitted > retired");
 
-    check(garnet_kcq_can_use_onchip_pipe_sync(10ull, 9ull, 42u, 42u, 3u, 3u, 0u) &&
-          !garnet_kcq_can_use_onchip_pipe_sync(9ull, 9ull, 42u, 42u, 3u, 3u, 0u) &&
-          !garnet_kcq_can_use_onchip_pipe_sync(10ull, 9ull, 42u, 42u, 3u, 3u, 1u) &&
-          !garnet_kcq_can_use_onchip_pipe_sync(10ull, 9ull, 0u, 0u, 3u, 3u, 0u) &&
-          !garnet_kcq_can_use_onchip_pipe_sync(10ull, 9ull, 42u, 42u, 0u, 0u, 0u) &&
-          !garnet_kcq_can_use_onchip_pipe_sync(10ull, 9ull, 42u, 43u, 3u, 3u, 0u) &&
-          !garnet_kcq_can_use_onchip_pipe_sync(10ull, 9ull, 42u, 42u, 3u, 4u, 0u),
-          "KCQ on-chip CS_PARTIAL_FLUSH allowed ONLY for consecutive same-session same-VMID nWaits==0 submits");
+    uint32_t pfpSync[GARNET_PM4_PFP_SYNC_ME_DW]{};
+    check(garnet_pm4_pfp_sync_me(nullptr) == 0u &&
+          garnet_pm4_pfp_sync_me(pfpSync) == GARNET_PM4_PFP_SYNC_ME_DW &&
+          pfpSync[0] == 0xC0004200u && pfpSync[1] == 0u,
+          "PM4 PFP_SYNC_ME encodes {0xC0004200, 0}");
+
+    uint32_t wregGfx[GARNET_PM4_WRITE_REG32_DW]{};
+    uint32_t wregKcq[GARNET_PM4_WRITE_REG32_DW]{};
+    check(garnet_pm4_write_reg32(wregGfx, 0u, 0u, true) == 0u &&
+          garnet_pm4_write_reg32(wregGfx, GARNET_PM4_REG_ADDR_MAX + 1u, 0u, true) == 0u &&
+          garnet_pm4_write_reg32(wregGfx, 0x0E1Au, 0u, true) == GARNET_PM4_WRITE_REG32_DW &&
+          wregGfx[0] == 0xC0033700u && wregGfx[1] == 0x40100000u &&
+          wregGfx[2] == 0x0E1Au && wregGfx[3] == 0u && wregGfx[4] == 0u &&
+          garnet_pm4_write_reg32(wregKcq, 0x0E1Au, 0u, false) == GARNET_PM4_WRITE_REG32_DW &&
+          wregKcq[0] == 0xC0033700u && wregKcq[1] == 0x00100000u &&
+          wregKcq[2] == 0x0E1Au && wregKcq[3] == 0u && wregKcq[4] == 0u,
+          "PM4 WRITE_DATA encodes NBIF 6.3.1 HDP invalidate register write for KGQ (PFP) and KCQ (ME)");
+
+    uint32_t hdpGfx[GARNET_PM4_HDP_FLUSH_DW]{};
+    uint32_t hdpKcq[GARNET_PM4_HDP_FLUSH_DW]{};
+    check(garnet_pm4_hdp_flush(hdpGfx, 0u, 0x0E27u, 1u, true) == 0u &&
+          garnet_pm4_hdp_flush(hdpGfx, 0x0E26u, 0x0E27u, 0u, true) == 0u &&
+          garnet_pm4_hdp_flush(hdpGfx, 0x0E26u, 0x0E27u, 0x1u, true) == GARNET_PM4_HDP_FLUSH_DW &&
+          hdpGfx[0] == 0xC0053C00u && hdpGfx[1] == 0x00000143u &&
+          hdpGfx[2] == 0x0E26u && hdpGfx[3] == 0x0E27u &&
+          hdpGfx[4] == 0x1u && hdpGfx[5] == 0x1u && hdpGfx[6] == 0x20u &&
+          garnet_pm4_hdp_flush(hdpKcq, 0x0E26u, 0x0E27u, 0x4u, false) == GARNET_PM4_HDP_FLUSH_DW &&
+          hdpKcq[0] == 0xC0053C00u && hdpKcq[1] == 0x00000043u &&
+          hdpKcq[2] == 0x0E26u && hdpKcq[3] == 0x0E27u &&
+          hdpKcq[4] == 0x4u && hdpKcq[5] == 0x4u && hdpKcq[6] == 0x20u,
+          "PM4 WAIT_REG_MEM(OP=1) encodes NBIF 6.3.1 GPU_HDP_FLUSH_REQ/DONE for KGQ (PFP/CP0) and KCQ (ME/CP2)");
 
     TimelineTestHarness h;
     h.setup();

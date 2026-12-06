@@ -973,11 +973,11 @@ inline bool validateApertureRange(uint64_t bar0Phys, uint64_t bar0Size,
 // Small-BAR (<= 256 MiB BAR0) stays strictly bounded at 16 MiB so visible VRAM
 // pools remain viable; Full-BAR (> 256 MiB BAR0) reserves 64 MiB so 4K (33.18 MiB)
 // and 5K (56.25 MiB) linear scanout modes fit cleanly below vramBase while keeping
-// a 64 KiB cursor guard strictly below vramBase (rdna4rebar::layout_ok).
+// a 128 KiB double-buffered cursor guard strictly below vramBase (rdna4rebar::layout_ok).
 constexpr uint64_t kSmallBarMaxBytes               = 256ull << 20;
 constexpr uint64_t kNonConsoleWorkspaceBaseBytes   = 16ull << 20;
 constexpr uint64_t kFullBarWorkspaceBaseBytes      = 64ull << 20;
-constexpr uint64_t kConsoleCursorGuardBytes        = 65536ull;
+constexpr uint64_t kConsoleCursorGuardBytes        = 131072ull;
 constexpr uint64_t kMaxNonConsoleApertureBytes     = kNonConsoleWorkspaceBaseBytes - kConsoleCursorGuardBytes;
 constexpr uint64_t kMaxFullBarConsoleApertureBytes = kFullBarWorkspaceBaseBytes - kConsoleCursorGuardBytes;
 constexpr uint32_t kFallbackConsoleWidth           = 1920u;
@@ -1039,8 +1039,8 @@ inline BootConsolePlan planBootConsole(uint64_t bar0Phys, uint64_t bar0Size,
 				if (fullBar && consoleOff < maxFullBarEnd &&
 				    len < (maxFullBarEnd - consoleOff)) {
 					// Full-BAR: expand small GOP boot aperture (e.g. 1024x768 CSM) up to
-					// 64 MiB - 64 KiB - consoleOff so 4K/5K linear modes fit cleanly below
-					// vramBase = 64 MiB with full cursor guard preserved.
+					// 64 MiB - 128 KiB - consoleOff so 4K/5K linear modes fit cleanly below
+					// vramBase = 64 MiB with full double-buffered cursor guard preserved.
 					len = maxFullBarEnd - consoleOff;
 				}
 				plan.valid           = true;

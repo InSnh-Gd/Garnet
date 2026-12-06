@@ -384,6 +384,8 @@ private:
     IODeviceMemory             *fCursorSlotMem  { nullptr };
     IOMemoryMap                *fCursorSlotMap  { nullptr };
     uint64_t                    fCursorMcAddr   { 0ull };
+    uint32_t                    fCursorSlotTotalBytes { 0u };
+    uint8_t                     fCursorActiveSlot { 0u };
     uint32_t                   *fCursorStage    { nullptr };
     uint32_t                   *fCursorPacked   { nullptr };
     uint32_t                    fCursorW        { 0u };

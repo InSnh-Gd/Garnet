@@ -32,13 +32,37 @@ struct MockCursorHw {
 	std::vector<uint32_t> reads;
 	uint32_t writeAttempts { 0u };
 	uint32_t failOnWriteNum { 0u }; // 0 = never fail
+	uint32_t lockStatusDelayPolls { 0u }; // polls returning bit8=0 before asserting bit8=1
+	uint32_t lockStatusPollsSeen { 0u };
+	uint32_t delayCalls { 0u };
+	bool     deadLockRead { false };
+
+	static bool isOtgMasterLock(uint32_t seg2Off) {
+		for (uint32_t p = 0u; p < rdna4cursor::kCursorMaxPipes; ++p) {
+			if (seg2Off == rdna4cursor::otg_reg(p, rdna4cursor::kSeg2OtgMasterUpdateLock)) return true;
+		}
+		return false;
+	}
 
 	static uint32_t rd(void *cookie, uint32_t seg2Off) {
 		auto *self = static_cast<MockCursorHw *>(cookie);
 		const uint32_t absDw = kSeg2Base + seg2Off;
 		check(!dcn41_is_read_hazard(absDw), "cursor register read must not hit read hazard");
 		self->reads.push_back(seg2Off);
-		return (seg2Off < 0x4000u) ? self->regs[seg2Off] : 0xffffffffu;
+		if (seg2Off >= 0x4000u) return 0xffffffffu;
+		if (isOtgMasterLock(seg2Off)) {
+			if (self->deadLockRead) return 0xffffffffu;
+			uint32_t val = self->regs[seg2Off];
+			if ((val & 1u) != 0u) {
+				if (self->lockStatusPollsSeen < self->lockStatusDelayPolls) {
+					++self->lockStatusPollsSeen;
+					return val & ~rdna4cursor::kOtgUpdateLockStatusBit;
+				}
+				return val | rdna4cursor::kOtgUpdateLockStatusBit;
+			}
+			return val & ~rdna4cursor::kOtgUpdateLockStatusBit;
+		}
+		return self->regs[seg2Off];
 	}
 
 	static bool wr(void *cookie, uint32_t seg2Off, uint32_t value) {
@@ -53,12 +77,22 @@ struct MockCursorHw {
 			return false;
 		}
 		self->writes.push_back(RegWrite { seg2Off, value });
-		if (seg2Off < 0x4000u) self->regs[seg2Off] = value;
+		if (seg2Off < 0x4000u) {
+			self->regs[seg2Off] = value;
+			if (isOtgMasterLock(seg2Off) && (value & 1u) != 0u) {
+				self->lockStatusPollsSeen = 0u;
+			}
+		}
 		return true;
 	}
 
+	static void delay(void *cookie, uint32_t /*us*/) {
+		auto *self = static_cast<MockCursorHw *>(cookie);
+		++self->delayCalls;
+	}
+
 	rdna4cursor::CursorHw hw() {
-		return rdna4cursor::CursorHw { this, &MockCursorHw::rd, &MockCursorHw::wr };
+		return rdna4cursor::CursorHw { this, &MockCursorHw::rd, &MockCursorHw::wr, &MockCursorHw::delay };
 	}
 
 	void clearLog() {
@@ -66,6 +100,10 @@ struct MockCursorHw {
 		reads.clear();
 		writeAttempts = 0u;
 		failOnWriteNum = 0u;
+		lockStatusDelayPolls = 0u;
+		lockStatusPollsSeen = 0u;
+		delayCalls = 0u;
+		deadLockRead = false;
 	}
 };
 
@@ -283,40 +321,52 @@ void test_move_visibility_only_controls() {
 	cfg.pixClkKhz = 594000u;
 	cfg.enabled = true;
 
-	// Pure move (visibilityChanged=false): Pos, Hot, DstOff ONLY -> 3 writes, 0 OTG lock writes, 0 reads.
+	// Pure move (visibilityChanged=false): lock, Pos, Hot, DstOff, unlock -> 5 writes, 0 control writes.
 	check(rdna4cursor::move_cursor_plane(mock.hw(), cfg, false), "move without visibility change");
-	check(mock.writes.size() == 3u, "3 writes on pure move");
-	check(mock.reads.empty(), "pure move performs zero MMIO reads");
-	check(mock.writes.size() == 3u &&
-	          mock.writes[0].offset == rdna4cursor::kSeg2HubpCursorPosition &&
-	          mock.writes[1].offset == rdna4cursor::kSeg2HubpCursorHotSpot &&
-	          mock.writes[2].offset == rdna4cursor::kSeg2HubpCursorDstOffset,
-	      "pure move writes Position, HotSpot, and DstOffset only");
-	uint32_t otgLockWrites = 0u;
+	check(mock.writes.size() == 5u, "5 writes on pure move (OTG lock + Pos/Hot/DstOff + OTG unlock)");
+	check(mock.reads.size() == 1u && mock.reads[0] == rdna4cursor::kSeg2OtgMasterUpdateLock,
+	      "pure move polls OTG_MASTER_UPDATE_LOCK.UPDATE_LOCK_STATUS");
+	check(mock.writes.size() == 5u &&
+	          mock.writes[0].offset == rdna4cursor::kSeg2OtgMasterUpdateLock && mock.writes[0].value == 1u &&
+	          mock.writes[1].offset == rdna4cursor::kSeg2HubpCursorPosition &&
+	          mock.writes[2].offset == rdna4cursor::kSeg2HubpCursorHotSpot &&
+	          mock.writes[3].offset == rdna4cursor::kSeg2HubpCursorDstOffset &&
+	          mock.writes[4].offset == rdna4cursor::kSeg2OtgMasterUpdateLock && mock.writes[4].value == 0u,
+	      "pure move brackets Position, HotSpot, and DstOffset inside OTG_MASTER_UPDATE_LOCK");
 	bool wroteCtrl = false;
 	for (const auto &w : mock.writes) {
-		if (w.offset == rdna4cursor::kSeg2OtgMasterUpdateLock) ++otgLockWrites;
 		if (w.offset == rdna4cursor::kSeg2HubpCursorControl ||
 		    w.offset == rdna4cursor::kSeg2DppCursorCmControl) {
 			wroteCtrl = true;
 		}
 	}
-	check(otgLockWrites == 0u, "pure move emits 0 writes to OTG_MASTER_UPDATE_LOCK");
 	check(!wroteCtrl, "pure move never writes control registers");
 
-	// Pure move succeeds even without rdSeg2 and never touches OTG lock on write error.
+	// Pure move succeeds even without rdSeg2 and always unlocks on intermediate write failure.
 	mock.clearLog();
 	rdna4cursor::CursorHw writeOnlyHw = mock.hw();
 	writeOnlyHw.rdSeg2 = nullptr;
 	check(rdna4cursor::move_cursor_plane(writeOnlyHw, cfg, false), "pure move works with write-only CursorHw");
 	mock.clearLog();
-	mock.failOnWriteNum = 2u;
+	mock.failOnWriteNum = 3u;
 	check(!rdna4cursor::move_cursor_plane(mock.hw(), cfg, false), "pure move fails on injected write error");
-	otgLockWrites = 0u;
-	for (const auto &w : mock.writes) {
-		if (w.offset == rdna4cursor::kSeg2OtgMasterUpdateLock) ++otgLockWrites;
-	}
-	check(otgLockWrites == 0u, "failed pure move still emits 0 writes to OTG_MASTER_UPDATE_LOCK");
+	check(mock.writes.back().offset == rdna4cursor::kSeg2OtgMasterUpdateLock &&
+	          mock.writes.back().value == 0u,
+	      "failed pure move still releases OTG_MASTER_UPDATE_LOCK");
+
+	// Delayed UPDATE_LOCK_STATUS poll spins via delayUs until bit 8 latches; dead bus fails closed.
+	mock.clearLog();
+	mock.lockStatusDelayPolls = 3u;
+	check(rdna4cursor::move_cursor_plane(mock.hw(), cfg, false), "pure move succeeds after delayed lock status");
+	check(mock.delayCalls == 3u && mock.reads.size() == 4u,
+	      "lock_otg_master_update polls UPDATE_LOCK_STATUS and invokes delayUs until bit 8 sets");
+	mock.clearLog();
+	mock.deadLockRead = true;
+	check(!rdna4cursor::move_cursor_plane(mock.hw(), cfg, false), "dead OTG lock read fails closed");
+	check(mock.writes.size() == 2u &&
+	          mock.writes.front().offset == rdna4cursor::kSeg2OtgMasterUpdateLock && mock.writes.front().value == 1u &&
+	          mock.writes.back().offset == rdna4cursor::kSeg2OtgMasterUpdateLock && mock.writes.back().value == 0u,
+	      "dead OTG lock read immediately unlocks without touching HUBP cursor registers");
 
 	// Move WITH visibility change: lock, Pos, Hot, DstOff, CursorCtrl, CmCtrl, unlock -> 7 writes.
 	mock.clearLog();
@@ -408,7 +458,27 @@ void test_plan_cursor_slot() {
 	check(plan.slotOffset == 0x800000ull, "64K aligned after console");
 	check(plan.physAddr == 0x1000800000ull, "physAddr matches");
 	check(plan.mcAddr == 0x8000800000ull, "mcAddr matches");
-	check(plan.sizeBytes == rdna4cursor::kCursorSlotBytes, "size is 64 KiB");
+	check(plan.sizeBytes == rdna4cursor::kCursorTotalBytes, "double-buffered reservation is 128 KiB (2x64 KiB)");
+
+	// Tight BAR0 with room for exactly one 64 KiB slot falls back cleanly to single-buffered 64 KiB.
+	rdna4cursor::CursorSlotPlan singlePlan {};
+	check(rdna4cursor::plan_cursor_slot(0x1000000000ull, 0x810000ull,
+	                                    0x1000010000ull, 0x7e9000ull,
+	                                    0x8000010000ull, &singlePlan),
+	      "tight BAR0 with 64 KiB tail succeeds with single-buffer fallback");
+	check(singlePlan.sizeBytes == rdna4cursor::kCursorSlotBytes, "tight BAR0 falls back to 64 KiB");
+
+	// Double-buffer ping-pong slot alternation and MC address calculation.
+	check(rdna4cursor::cursor_next_slot(0u, rdna4cursor::kCursorTotalBytes) == 1u &&
+	      rdna4cursor::cursor_next_slot(1u, rdna4cursor::kCursorTotalBytes) == 0u &&
+	      rdna4cursor::cursor_slot_byte_offset(0u) == 0ull &&
+	      rdna4cursor::cursor_slot_byte_offset(1u) == rdna4cursor::kCursorSlotBytes &&
+	      rdna4cursor::cursor_slot_mc_addr(plan.mcAddr, 0u, plan.sizeBytes) == plan.mcAddr &&
+	      rdna4cursor::cursor_slot_mc_addr(plan.mcAddr, 1u, plan.sizeBytes) == plan.mcAddr + rdna4cursor::kCursorSlotBytes,
+	      "double-buffered cursor ping-pongs between slot 0 and slot 1 (+64 KiB)");
+	check(rdna4cursor::cursor_next_slot(0u, rdna4cursor::kCursorSlotBytes) == 0u &&
+	      rdna4cursor::cursor_slot_mc_addr(singlePlan.mcAddr, 1u, singlePlan.sizeBytes) == singlePlan.mcAddr,
+	      "single-buffered fallback stays pinned to slot 0");
 
 	// Refusal cases
 	check(!rdna4cursor::plan_cursor_slot(0x1000000000ull, 0x20000000ull,
@@ -478,11 +548,15 @@ void test_cross_mapped_otg_hubp_cursor() {
 	cfg.x = 400;
 	cfg.y = 200;
 	check(rdna4cursor::move_cursor_plane(mock.hw(), cfg, false), "cross-mapped move succeeds");
-	check(mock.writes.size() == 3u &&
-	          mock.writes[0].offset == rdna4cursor::hubp_reg(hubp, rdna4cursor::kSeg2HubpCursorPosition) &&
-	          mock.writes[1].offset == rdna4cursor::hubp_reg(hubp, rdna4cursor::kSeg2HubpCursorHotSpot) &&
-	          mock.writes[2].offset == rdna4cursor::hubp_reg(hubp, rdna4cursor::kSeg2HubpCursorDstOffset),
-	      "cross-mapped pure move writes HUBP1 position registers only without touching OTG2 lock");
+	check(mock.writes.size() == 5u &&
+	          mock.writes[0].offset == rdna4cursor::otg_reg(otg, rdna4cursor::kSeg2OtgMasterUpdateLock) &&
+	          mock.writes[0].value == 1u &&
+	          mock.writes[1].offset == rdna4cursor::hubp_reg(hubp, rdna4cursor::kSeg2HubpCursorPosition) &&
+	          mock.writes[2].offset == rdna4cursor::hubp_reg(hubp, rdna4cursor::kSeg2HubpCursorHotSpot) &&
+	          mock.writes[3].offset == rdna4cursor::hubp_reg(hubp, rdna4cursor::kSeg2HubpCursorDstOffset) &&
+	          mock.writes[4].offset == rdna4cursor::otg_reg(otg, rdna4cursor::kSeg2OtgMasterUpdateLock) &&
+	          mock.writes[4].value == 0u,
+	      "cross-mapped pure move brackets HUBP1 position writes inside OTG2 master update lock");
 	check(mock.regs[rdna4cursor::hubp_reg(hubp, rdna4cursor::kSeg2HubpCursorPosition)] != 0u &&
 	          mock.regs[rdna4cursor::hubp_reg(otg, rdna4cursor::kSeg2HubpCursorPosition)] == 0u,
 	      "cross-mapped move updates HUBP1 position only");

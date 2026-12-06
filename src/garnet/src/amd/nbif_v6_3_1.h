@@ -28,6 +28,24 @@
 #define regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL               0x00f5u
 #define regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL_BASE_IDX      2u
 
+#define regBIF_BX_PF0_HDP_REG_COHERENCY_FLUSH_CNTL                  0x00f6u
+#define regBIF_BX_PF0_HDP_REG_COHERENCY_FLUSH_CNTL_BASE_IDX         2u
+
+#define regBIF_BX_PF0_HDP_MEM_COHERENCY_FLUSH_CNTL                  0x00f7u
+#define regBIF_BX_PF0_HDP_MEM_COHERENCY_FLUSH_CNTL_BASE_IDX         2u
+
+#define regBIF_BX_PF0_HDP_MEM_COHERENCY_FLUSH_ONLY_CNTL             0x00f9u
+#define regBIF_BX_PF0_HDP_MEM_COHERENCY_FLUSH_ONLY_CNTL_BASE_IDX    2u
+
+#define regBIF_BX_PF0_HDP_MEM_COHERENCY_INVALIDATE_ONLY_CNTL          0x00fau
+#define regBIF_BX_PF0_HDP_MEM_COHERENCY_INVALIDATE_ONLY_CNTL_BASE_IDX 2u
+
+#define regBIF_BX_PF0_GPU_HDP_FLUSH_REQ                             0x0106u
+#define regBIF_BX_PF0_GPU_HDP_FLUSH_REQ_BASE_IDX                    2u
+
+#define regBIF_BX_PF0_GPU_HDP_FLUSH_DONE                            0x0107u
+#define regBIF_BX_PF0_GPU_HDP_FLUSH_DONE_BASE_IDX                   2u
+
 #define regBIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL                         0x012du
 #define regBIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL_BASE_IDX                2u
 

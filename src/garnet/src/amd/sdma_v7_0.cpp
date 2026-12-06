@@ -15,6 +15,7 @@
 #include "amdgpu_smu.h"
 #include "garnet_gfxoff_pure.h"
 #include "nbif_v6_3_1.h"
+#include "sdma_user_ring_pure.h"
 
 #define SDMA_LOG(fmt, ...) AMDGPU_LOG("sdma", fmt, ##__VA_ARGS__)
 
@@ -375,8 +376,24 @@ kern_return_t sdma_copy_linear_test(const DeviceContext &dev, SDMAInstance &inst
     const uint64_t fenceGpu = inst.wb_bus + kSDMAWBFenceOffset;
     constexpr uint32_t kFenceValue = 0xDEC0FFEEu;
 
-    uint32_t pkt[12];
+    const bool hasNbioHdp = dev.ip.isResolved(IPBlock::NBIO, 2);
+    const uint32_t hdpReqReg = hasNbioHdp
+        ? SOC15_REG_OFFSET_BIDX(dev, IPBlock::NBIO, 2, NBIORegs::BIF_BX_PF0_GPU_HDP_FLUSH_REQ)
+        : 0u;
+    const uint32_t hdpDoneReg = hasNbioHdp
+        ? SOC15_REG_OFFSET_BIDX(dev, IPBlock::NBIO, 2, NBIORegs::BIF_BX_PF0_GPU_HDP_FLUSH_DONE)
+        : 0u;
+    const uint32_t hdpInvReg = hasNbioHdp
+        ? SOC15_REG_OFFSET_BIDX(dev, IPBlock::NBIO, 2, NBIORegs::BIF_BX_PF0_HDP_MEM_COHERENCY_INVALIDATE_ONLY_CNTL)
+        : 0u;
+    const uint32_t hdpMask = NBIORegs::kGPU_HDP_FLUSH_SDMA0_MASK << inst.instance;
+
+    uint32_t pkt[32];
     uint32_t n = 0;
+    if (hasNbioHdp) {
+        const uint32_t hn = garnet_sdma_pkt_hdp_flush(pkt + n, hdpReqReg, hdpDoneReg, hdpMask);
+        n += hn;
+    }
     pkt[n++] = SDMA_PKT_HEADER_OP(SDMA_OP_COPY)
              | SDMA_PKT_HEADER_SUB_OP(SDMA_SUBOP_COPY_LINEAR)
              | SDMA_PKT_HEADER_CPV(1);
@@ -387,6 +404,10 @@ kern_return_t sdma_copy_linear_test(const DeviceContext &dev, SDMAInstance &inst
     pkt[n++] = static_cast<uint32_t>(dst_bus);
     pkt[n++] = static_cast<uint32_t>(dst_bus >> 32);
     pkt[n++] = 0u;
+    if (hasNbioHdp) {
+        n += garnet_sdma_pkt_wreg(pkt + n, hdpInvReg, 0u);
+        n += garnet_sdma_pkt_hdp_flush(pkt + n, hdpReqReg, hdpDoneReg, hdpMask);
+    }
     pkt[n++] = sdma_fence_header();
     pkt[n++] = static_cast<uint32_t>(fenceGpu);
     pkt[n++] = static_cast<uint32_t>(fenceGpu >> 32);
@@ -435,6 +456,7 @@ kern_return_t sdma_vram_copy_test(DeviceContext &dev, GMCContext &gmc, SDMAInsta
     const kern_return_t kr = sdma_copy_linear_test(dev, inst, src.gpu_va, dst.gpu_va, kTestBytes, 500000u);
     uint32_t bad = 0;
     if (kr == kIOReturnSuccess) {
+        amdgpu_hdp_invalidate(dev);
         for (uint32_t i = 0; i < kTestBytes / 4u; ++i) {
             if (RBAR0_32(dev, dstOff + static_cast<uint64_t>(i) * 4ull) != (0x5A3C0000u ^ i)) {
                 ++bad;
@@ -478,6 +500,7 @@ kern_return_t sdma_vram_copy_sweep(DeviceContext &dev, GMCContext &gmc, SDMAInst
         amdgpu_hdp_flush(dev);
         rc = sdma_copy_linear_test(dev, inst, src.gpu_va, dst.gpu_va, sz, 500000u);
         if (rc != kIOReturnSuccess) break;
+        amdgpu_hdp_invalidate(dev);
         for (uint32_t i = 0; i < sz / 4u; ++i) {
             if (RBAR0_32(dev, dstOff + static_cast<uint64_t>(i) * 4ull) != (seed ^ i)) {
                 rc = kIOReturnIOError;

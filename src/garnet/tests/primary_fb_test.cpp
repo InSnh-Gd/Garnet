@@ -932,21 +932,21 @@ int main() {
 		expect(sec5kFull.valid && !sec5kFull.ownsBootConsole,
 		       "Full-BAR: foreign 5K EFI console does not claim boot console ownership");
 		expect_u("Full-BAR: fallback binds BAR0 base", sec5kFull.consolePhys, rdna4Bar0);
-		expect_u("Full-BAR: fallback aperture is 64 MiB - 64 KiB", sec5kFull.consoleLen, kMaxFullBarConsoleApertureBytes);
+		expect_u("Full-BAR: fallback aperture is 64 MiB - 128 KiB", sec5kFull.consoleLen, kMaxFullBarConsoleApertureBytes);
 		expect_u("Full-BAR: fallback never borrows foreign width", sec5kFull.width, 1920u);
 		expect_u("Full-BAR: fallback never borrows foreign height", sec5kFull.height, 1080u);
 		const uint64_t fullNonConsBase = computeEarlyVramBase(rdna4Bar0Full, false, 0ull, 0ull);
 		expect_u("Full-BAR: non-console vramBase is 64 MiB", fullNonConsBase, 64ull << 20);
 		expect(sec5kFull.consoleLen + kConsoleCursorGuardBytes <= fullNonConsBase,
-		       "Full-BAR: non-console aperture + 64 KiB cursor guard fits <= 64 MiB vramBase");
+		       "Full-BAR: non-console aperture + 128 KiB cursor guard fits <= 64 MiB vramBase");
 
-		// Full-BAR (16 GiB) with small 1024x768 CSM GOP console: expands consoleLen to 64 MiB - 64 KiB
+		// Full-BAR (16 GiB) with small 1024x768 CSM GOP console: expands consoleLen to 64 MiB - 128 KiB
 		// so 4K/5K linear scanout modes fit cleanly below vramBase = 64 MiB AND rdna4rebar::layout_ok passes.
 		const BootConsolePlan ownCsmFull = planBootConsole(
 			rdna4Bar0, rdna4Bar0Full, rdna4Bar0, 1024u, 768u, 1024u * 4u);
 		expect(ownCsmFull.valid && ownCsmFull.ownsBootConsole,
 		       "Full-BAR: in-BAR0 1024x768 CSM console retains ownership");
-		expect_u("Full-BAR: CSM consoleLen expands to 64 MiB - 64 KiB",
+		expect_u("Full-BAR: CSM consoleLen expands to 64 MiB - 128 KiB",
 		         ownCsmFull.consoleLen, kMaxFullBarConsoleApertureBytes);
 		const uint64_t csmVramBase = computeEarlyVramBase(rdna4Bar0Full, true, 0ull, ownCsmFull.consoleLen);
 		expect_u("Full-BAR: CSM vramBase is 64 MiB", csmVramBase, 64ull << 20);
@@ -954,7 +954,7 @@ int main() {
 		expect(rdna4rebar::aperture_points(csmVramBase, 15472ull << 20, rdna4Bar0Full, pts) &&
 		       rdna4rebar::layout_ok(0ull, ownCsmFull.consoleLen, csmVramBase, pts,
 		                             csmVramBase + rdna4rebar::kVisAllocOffset, 15472ull << 20),
-		       "Full-BAR: 64 MiB early aperture + 64 KiB cursor guard satisfies rdna4rebar::layout_ok");
+		       "Full-BAR: 64 MiB early aperture + 128 KiB cursor guard satisfies rdna4rebar::layout_ok");
 
 		// When RDNA4 itself owns a 4K EFI console inside its BAR0 at +1 MiB, preserve phys/geometry
 		// and ensure vramBase >= 64 MiB with cursor guard strictly below vramBase.
@@ -965,7 +965,7 @@ int main() {
 		expect_u("Full-BAR: own 4K consolePhys preserved", own4k.consolePhys, rdna4Bar0 + 0x100000ull);
 		expect_u("Full-BAR: own 4K width preserved", own4k.width, 3840u);
 		expect_u("Full-BAR: own 4K height preserved", own4k.height, 2160u);
-		expect_u("Full-BAR: own 4K at +1 MiB expands up to 64 MiB - 64 KiB - 1 MiB",
+		expect_u("Full-BAR: own 4K at +1 MiB expands up to 64 MiB - 128 KiB - 1 MiB",
 		         own4k.consoleLen, kMaxFullBarConsoleApertureBytes - 0x100000ull);
 		const uint64_t own4kBase = computeEarlyVramBase(rdna4Bar0Full, true, 0x100000ull, own4k.consoleLen);
 		expect_u("Full-BAR: own 4K at +1 MiB vramBase stays 64 MiB", own4kBase, 64ull << 20);

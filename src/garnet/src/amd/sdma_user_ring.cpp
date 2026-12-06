@@ -735,11 +735,23 @@ kern_return_t SdmaUserRingManager::submitAsyncIb(DeviceContext &dev, GMCContext 
 
                 if (rc == kIOReturnSuccess) {
                     const bool emitGcr = (req.flags & GARNET_SDMA_SUBMIT_F_GCR_SYNC) != 0u;
+                    const bool hasNbioHdp = dev.ip.isResolved(IPBlock::NBIO, 2);
+                    const uint32_t hdpReqReg = hasNbioHdp
+                        ? SOC15_REG_OFFSET_BIDX(dev, IPBlock::NBIO, 2, NBIORegs::BIF_BX_PF0_GPU_HDP_FLUSH_REQ)
+                        : 0u;
+                    const uint32_t hdpDoneReg = hasNbioHdp
+                        ? SOC15_REG_OFFSET_BIDX(dev, IPBlock::NBIO, 2, NBIORegs::BIF_BX_PF0_GPU_HDP_FLUSH_DONE)
+                        : 0u;
+                    const uint32_t hdpInvReg = hasNbioHdp
+                        ? SOC15_REG_OFFSET_BIDX(dev, IPBlock::NBIO, 2, NBIORegs::BIF_BX_PF0_HDP_MEM_COHERENCY_INVALIDATE_ONLY_CNTL)
+                        : 0u;
                     // Account for up to 7 alignment NOPs before each 6-DW SDMA_OP_INDIRECT.
                     const uint32_t needDw =
                         pollCount * GARNET_SDMA_PKT_POLL_REGMEM_DW +
+                        (hasNbioHdp ? GARNET_SDMA_PKT_HDP_FLUSH_DW : 0u) +
                         (emitGcr ? GARNET_SDMA_PKT_GCR_REQ_DW : 0u) +
                         req.num_ibs * (7u + GARNET_SDMA_PKT_INDIRECT_DW) +
+                        (hasNbioHdp ? (GARNET_SDMA_PKT_WREG_DW + GARNET_SDMA_PKT_HDP_FLUSH_DW) : 0u) +
                         (hasUserFence ? GARNET_SDMA_PKT_FENCE_DW : 0u) +
                         GARNET_SDMA_PKT_FENCE_DW +
                         GARNET_SDMA_PKT_TRAP_DW;
@@ -754,6 +766,7 @@ kern_return_t SdmaUserRingManager::submitAsyncIb(DeviceContext &dev, GMCContext 
                         rc = kIOReturnNoSpace;
                     } else {
                         const GarnetSdmaSlotHw hw = garnet_sdma_slot_hw(slotIdx);
+                        const uint32_t hdpMask = NBIORegs::kGPU_HDP_FLUSH_SDMA0_MASK << hw.instance;
                         uint64_t wptrDw = slot.wptr_dw;
                         uint32_t emittedPolls = 0u;
 
@@ -766,6 +779,14 @@ kern_return_t SdmaUserRingManager::submitAsyncIb(DeviceContext &dev, GMCContext 
                                                         refLo, 0xFFFFFFFFu, 10u, 0xFFFu);
                             ring_emit_dwords(dev, rt, wptrDw, pkt, GARNET_SDMA_PKT_POLL_REGMEM_DW);
                             ++emittedPolls;
+                        }
+
+                        // 1b. Pre-IB GPU-side HDP flush (Linux sdma_v7_0_ring_emit_hdp_flush).
+                        if (hasNbioHdp) {
+                            uint32_t pkt[GARNET_SDMA_PKT_HDP_FLUSH_DW];
+                            if (garnet_sdma_pkt_hdp_flush(pkt, hdpReqReg, hdpDoneReg, hdpMask) != 0u) {
+                                ring_emit_dwords(dev, rt, wptrDw, pkt, GARNET_SDMA_PKT_HDP_FLUSH_DW);
+                            }
                         }
 
                         // 2. Optional GL2 WB+INV cache rinse for user VMID.
@@ -785,6 +806,19 @@ kern_return_t SdmaUserRingManager::submitAsyncIb(DeviceContext &dev, GMCContext 
                             uint32_t pkt[GARNET_SDMA_PKT_INDIRECT_DW];
                             garnet_sdma_pkt_indirect(pkt, ibs[i].va_start, ibs[i].ib_bytes / 4u, vmid);
                             ring_emit_dwords(dev, rt, wptrDw, pkt, GARNET_SDMA_PKT_INDIRECT_DW);
+                        }
+
+                        // 3b. Post-IB HDP 7.0 / NBIF 6.3.1 read-cache invalidation + completion handshake
+                        // strictly after in-order DMA IBs and before signaling user/kernel fences.
+                        if (hasNbioHdp) {
+                            uint32_t wpkt[GARNET_SDMA_PKT_WREG_DW];
+                            if (garnet_sdma_pkt_wreg(wpkt, hdpInvReg, 0u) != 0u) {
+                                ring_emit_dwords(dev, rt, wptrDw, wpkt, GARNET_SDMA_PKT_WREG_DW);
+                            }
+                            uint32_t hpkt[GARNET_SDMA_PKT_HDP_FLUSH_DW];
+                            if (garnet_sdma_pkt_hdp_flush(hpkt, hdpReqReg, hdpDoneReg, hdpMask) != 0u) {
+                                ring_emit_dwords(dev, rt, wptrDw, hpkt, GARNET_SDMA_PKT_HDP_FLUSH_DW);
+                            }
                         }
 
                         // 4. Optional user fence before kernel seqno.

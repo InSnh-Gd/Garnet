@@ -360,6 +360,28 @@ static inline void amdgpu_hdp_flush(const DeviceContext &ctx) {
     (void)RREG32(ctx, BootstrapRegs::RCC_CONFIG_MEMSIZE);
 }
 
+// HDP 7.0 delegates read-cache invalidation to NBIF 6.3.1 (NBIO BASE_IDX 2):
+// BIF_BX_PF0_HDP_MEM_COHERENCY_INVALIDATE_ONLY_CNTL (0x00FA), with fallback
+// to the remapped combined flush+invalidate register if NBIO seg2 is unresolved.
+static inline uint32_t amdgpu_hdp_resolve_invalidate_dword(const DeviceContext &ctx) {
+    if (ctx.ip.isResolved(IPBlock::NBIO, 2)) {
+        const uint32_t dword = SOC15_REG_OFFSET_BIDX(
+            ctx, IPBlock::NBIO, 2, NBIORegs::BIF_BX_PF0_HDP_MEM_COHERENCY_INVALIDATE_ONLY_CNTL);
+        if (dword != 0u && static_cast<uint64_t>(dword) * 4ull + 4ull <= ctx.rmmioSize) {
+            return dword;
+        }
+    }
+    return amdgpu_hdp_resolve_flush_dword(ctx);
+}
+
+static inline void amdgpu_hdp_invalidate(const DeviceContext &ctx) {
+    const uint32_t invDword = amdgpu_hdp_resolve_invalidate_dword(ctx);
+    if (invDword != 0u) {
+        WREG32(ctx, invDword, 0u);
+    }
+    (void)RREG32(ctx, BootstrapRegs::RCC_CONFIG_MEMSIZE);
+}
+
 // ---- Polling helpers ----
 
 // Canonical sleep-based poll preserved for callers expecting fixed 1 ms step accounting.

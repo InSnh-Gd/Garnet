@@ -420,6 +420,18 @@ namespace NBIORegs {
     constexpr uint32_t kDOORBELL_SELFRING_GPA_APER_SIZE_SHIFT = 0x8u;
     constexpr uint32_t kDOORBELL_SELFRING_GPA_APER_SIZE_MASK  = 0x000FFF00u;
 
+    constexpr uint32_t BIF_BX_PF0_HDP_REG_COHERENCY_FLUSH_CNTL            = 0x00F6u;
+    constexpr uint32_t BIF_BX_PF0_HDP_MEM_COHERENCY_FLUSH_CNTL            = 0x00F7u;
+    constexpr uint32_t BIF_BX_PF0_HDP_MEM_COHERENCY_FLUSH_ONLY_CNTL       = 0x00F9u;
+    constexpr uint32_t BIF_BX_PF0_HDP_MEM_COHERENCY_INVALIDATE_ONLY_CNTL  = 0x00FAu;
+    constexpr uint32_t BIF_BX_PF0_GPU_HDP_FLUSH_REQ                       = 0x0106u;
+    constexpr uint32_t BIF_BX_PF0_GPU_HDP_FLUSH_DONE                      = 0x0107u;
+
+    constexpr uint32_t kGPU_HDP_FLUSH_CP0_MASK                            = (1u << 0);
+    constexpr uint32_t kGPU_HDP_FLUSH_CP2_MASK                            = (1u << 2);
+    constexpr uint32_t kGPU_HDP_FLUSH_SDMA0_MASK                          = (1u << 10);
+    constexpr uint32_t kGPU_HDP_FLUSH_SDMA1_MASK                          = (1u << 11);
+
     constexpr uint32_t BIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL  = 0x012Du;
     constexpr uint32_t BIF_BX0_REMAP_HDP_REG_FLUSH_CNTL  = 0x012Eu;
     constexpr uint32_t v7_11_REMAP_HDP_MEM_FLUSH_CNTL    = 0x8E4Du;

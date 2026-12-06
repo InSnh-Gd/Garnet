@@ -47,11 +47,13 @@ bool AMDGarnetPrimaryFramebuffer::initCursorSlot(GarnetDriver *driver) {
     IOLockUnlock(fCursorLock);
 
     // Preferred path (works before super::start() and before GarnetDriver bringup):
-    // reserve the 64 KiB BAR0 slot immediately after the boot console aperture via plan_cursor_slot().
+    // reserve the double-buffered 128 KiB (2x64 KiB) BAR0 slot after the boot console
+    // aperture via plan_cursor_slot(), bounded strictly below early vramBase.
     IODeviceMemory *slotMem = nullptr;
     IOMemoryMap *slotMap = nullptr;
     amdgpu::VRAMAllocation vramAlloc {};
     uint64_t mcAddr = 0ull;
+    uint32_t slotTotalBytes = 0u;
     const uint32_t pipe = __atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE);
 
     if (fPci && pipe < rdna4cursor::kCursorMaxPipes && fBar0Phys && fConsolePhys && fConsoleLen >= 4096ull) {
@@ -89,6 +91,11 @@ bool AMDGarnetPrimaryFramebuffer::initCursorSlot(GarnetDriver *driver) {
         if (lo != 0xFFFFFFFFu && hi != 0xFFFFFFFFu) {
             const uint64_t primaryMc = (static_cast<uint64_t>(hi & 0xFFFFu) << 32) | lo;
             uint64_t cursorApertureLimit = fBar0Size;
+            const uint64_t earlyVramBase = rdna4fbprimary::computeEarlyVramBase(
+                fBar0Size, fOwnsBootConsole, fConsolePhys - fBar0Phys, fConsoleLen);
+            if (earlyVramBase != 0ull && earlyVramBase < cursorApertureLimit) {
+                cursorApertureLimit = earlyVramBase;
+            }
             if (driver) {
                 rdna4peer::Snapshot snap {};
                 if (driver->snapshotDisplayState(&snap) && snap.state == rdna4peer::kStateReady &&
@@ -100,14 +107,15 @@ bool AMDGarnetPrimaryFramebuffer::initCursorSlot(GarnetDriver *driver) {
             if (primaryMc && rdna4cursor::plan_cursor_slot(fBar0Phys, cursorApertureLimit,
                                                            fConsolePhys, fConsoleLen, primaryMc, &plan)) {
                 IODeviceMemory *mem = IODeviceMemory::withRange(
-                    static_cast<IOPhysicalAddress>(plan.physAddr), rdna4cursor::kCursorSlotBytes);
+                    static_cast<IOPhysicalAddress>(plan.physAddr), plan.sizeBytes);
                 if (mem) {
                     IOMemoryMap *map = mem->map();
-                    if (map && map->getVirtualAddress() && map->getLength() >= rdna4cursor::kCursorSlotBytes) {
-                        bzero(reinterpret_cast<void *>(map->getVirtualAddress()), rdna4cursor::kCursorSlotBytes);
+                    if (map && map->getVirtualAddress() && map->getLength() >= plan.sizeBytes) {
+                        bzero(reinterpret_cast<void *>(map->getVirtualAddress()), plan.sizeBytes);
                         slotMem = mem;
                         slotMap = map;
                         mcAddr = plan.mcAddr;
+                        slotTotalBytes = plan.sizeBytes;
                         RDNA4LOG("primary-fb: hwcursor slot pipe=%u phys=%#llx mc=%#llx size=%u",
                                  pipe, static_cast<unsigned long long>(plan.physAddr),
                                  static_cast<unsigned long long>(plan.mcAddr), plan.sizeBytes);
@@ -120,14 +128,21 @@ bool AMDGarnetPrimaryFramebuffer::initCursorSlot(GarnetDriver *driver) {
         }
     }
 
-    // Fallback: allocate from driver exclusive VRAM pool once GarnetDriver bringup is online.
+    // Fallback: allocate double-buffered (128 KiB, fallback 64 KiB) slot from exclusive VRAM pool.
     if (mcAddr == 0ull && driver && driver->bringupContext() && driver->deviceContext()) {
-        if (amdgpu::n1c_vram_alloc_excl(*driver->bringupContext(),
-                                        rdna4cursor::kCursorSlotBytes,
-                                        rdna4cursor::kCursorSlotAlign, &vramAlloc)) {
+        uint32_t allocBytes = rdna4cursor::kCursorTotalBytes;
+        bool allocated = amdgpu::n1c_vram_alloc_excl(
+            *driver->bringupContext(), allocBytes, rdna4cursor::kCursorSlotAlign, &vramAlloc);
+        if (!allocated) {
+            allocBytes = rdna4cursor::kCursorSlotBytes;
+            allocated = amdgpu::n1c_vram_alloc_excl(
+                *driver->bringupContext(), allocBytes, rdna4cursor::kCursorSlotAlign, &vramAlloc);
+        }
+        if (allocated) {
             mcAddr = vramAlloc.gpu_va;
+            slotTotalBytes = allocBytes;
             RDNA4LOG("primary-fb: hwcursor VRAM pool slot pipe=%u mc=%#llx size=%u",
-                     pipe, static_cast<unsigned long long>(mcAddr), rdna4cursor::kCursorSlotBytes);
+                     pipe, static_cast<unsigned long long>(mcAddr), slotTotalBytes);
         }
     }
     if (mcAddr == 0ull) return false;
@@ -151,12 +166,14 @@ bool AMDGarnetPrimaryFramebuffer::initCursorSlot(GarnetDriver *driver) {
     IOLockLock(fCursorLock);
     if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) == 0u &&
         __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
-        fCursorVram    = vramAlloc;
-        fCursorSlotMem = slotMem;
-        fCursorSlotMap = slotMap;
-        fCursorMcAddr  = mcAddr;
-        fCursorStage   = stage;
-        fCursorPacked  = packed;
+        fCursorVram           = vramAlloc;
+        fCursorSlotMem        = slotMem;
+        fCursorSlotMap        = slotMap;
+        fCursorMcAddr         = mcAddr;
+        fCursorSlotTotalBytes = slotTotalBytes;
+        fCursorActiveSlot     = 0u;
+        fCursorStage          = stage;
+        fCursorPacked         = packed;
         __atomic_store_n(&fCursorReady, 1u, __ATOMIC_RELEASE);
         published = true;
     }
@@ -192,6 +209,8 @@ void AMDGarnetPrimaryFramebuffer::teardownCursorSlot() {
         slotMap = fCursorSlotMap;
         fCursorSlotMap = nullptr;
         fCursorMcAddr = 0ull;
+        fCursorSlotTotalBytes = 0u;
+        fCursorActiveSlot = 0u;
         stage = fCursorStage;
         fCursorStage = nullptr;
         packed = fCursorPacked;
@@ -244,6 +263,7 @@ void AMDGarnetPrimaryFramebuffer::disableCursorLocked(GarnetDriver *driver) {
                 ctx->drv->mmioWrite32(ctx->seg2 + seg2Off, val);
                 return true;
             };
+            hw.delayUs = [](void *, uint32_t us) { IODelay(us); };
             const uint32_t hubp = resolve_cursor_hubp(drv, dmuSeg2, pipe);
             if (hubp < rdna4cursor::kCursorMaxPipes) {
                 rdna4cursor::CursorPlaneConfig cfg {};
@@ -336,13 +356,14 @@ bool AMDGarnetPrimaryFramebuffer::programCursorHardwareLocked(bool moveOnly, boo
             ctx->drv->mmioWrite32(ctx->seg2 + seg2Off, val);
             return true;
         };
+        hw.delayUs = [](void *, uint32_t us) { IODelay(us); };
 
         const uint32_t hubp = resolve_cursor_hubp(drv, dmuSeg2, pipe);
         if (hubp < rdna4cursor::kCursorMaxPipes) {
             rdna4cursor::CursorPlaneConfig cfg {};
             cfg.pipe      = pipe;
             cfg.hubp      = hubp;
-            cfg.mcAddr    = fCursorMcAddr;
+            cfg.mcAddr    = rdna4cursor::cursor_slot_mc_addr(fCursorMcAddr, fCursorActiveSlot, fCursorSlotTotalBytes);
             cfg.width     = fCursorW;
             cfg.height    = fCursorH;
             cfg.x         = fCursorX;
@@ -434,22 +455,28 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorImage(void *cursorImage) {
     fCursorHotY         = info.cursorHotSpotY;
     fCursorNeedsProgram = true;
 
-    if (fCursorSlotMap && fCursorSlotMap->getVirtualAddress()) {
-        memcpy(reinterpret_cast<void *>(fCursorSlotMap->getVirtualAddress()),
+    const uint8_t nextSlot = rdna4cursor::cursor_next_slot(fCursorActiveSlot, fCursorSlotTotalBytes);
+    const uint64_t slotOff = rdna4cursor::cursor_slot_byte_offset(nextSlot);
+    if (fCursorSlotMap && fCursorSlotMap->getVirtualAddress() &&
+        fCursorSlotMap->getLength() >= slotOff + rdna4cursor::kCursorSlotBytes) {
+        memcpy(reinterpret_cast<uint8_t *>(fCursorSlotMap->getVirtualAddress()) + slotOff,
                fCursorPacked, rdna4cursor::kCursorSlotBytes);
         amdgpu::storeFence();
         if (drv && drv->deviceContext()) {
             (void)amdgpu::gmc_hdp_flush(*drv->deviceContext());
         }
+        fCursorActiveSlot = nextSlot;
     } else if (drv) {
         auto *dev = drv->deviceContext();
         auto *bc  = drv->bringupContext();
-        if (dev && bc && fCursorVram.gpu_va >= bc->gmc.vram_start) {
-            const uint64_t off = fCursorVram.gpu_va - bc->gmc.vram_start;
+        if (dev && bc && fCursorVram.gpu_va >= bc->gmc.vram_start &&
+            fCursorVram.size >= slotOff + rdna4cursor::kCursorSlotBytes) {
+            const uint64_t off = (fCursorVram.gpu_va - bc->gmc.vram_start) + slotOff;
             if (amdgpu::bar0_range_ok(*dev, off, rdna4cursor::kCursorSlotBytes)) {
                 amdgpu::bar0_memcpy_to_vram(*dev, off, fCursorPacked, rdna4cursor::kCursorSlotBytes);
                 amdgpu::storeFence();
                 (void)amdgpu::gmc_hdp_flush(*dev);
+                fCursorActiveSlot = nextSlot;
             }
         }
     }

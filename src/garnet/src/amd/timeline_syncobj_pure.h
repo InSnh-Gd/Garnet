@@ -147,28 +147,72 @@ static inline uint32_t garnet_pm4_acquire_mem_sync(uint32_t *out, uint32_t cap, 
     return need;
 }
 
-#define GARNET_PM4_CS_PARTIAL_FLUSH_DW 2u
+#define GARNET_PM4_PFP_SYNC_ME_DW   2u
+#define GARNET_PM4_WRITE_REG32_DW   5u
+#define GARNET_PM4_HDP_FLUSH_DW     7u
+#define GARNET_PM4_REG_ADDR_MAX     0x3FFFFu
 
-static inline uint32_t garnet_pm4_cs_partial_flush(uint32_t out[GARNET_PM4_CS_PARTIAL_FLUSH_DW]) {
+static inline uint32_t garnet_pm4_pfp_sync_me(uint32_t out[GARNET_PM4_PFP_SYNC_ME_DW]) {
     if (!out) return 0u;
-    out[0] = (3u << 30) | (0u << 16) | (0x46u << 8); /* 0xC0004600: PACKET3(EVENT_WRITE, 0) */
-    out[1] = 7u | (4u << 8);                         /* 0x00000407: CS_PARTIAL_FLUSH | EVENT_INDEX=4 */
-    return GARNET_PM4_CS_PARTIAL_FLUSH_DW;
+    out[0] = 0xC0004200u; /* PACKET3(PACKET3_PFP_SYNC_ME, 0) */
+    out[1] = 0u;
+    return GARNET_PM4_PFP_SYNC_ME_DW;
 }
 
-static inline bool garnet_kcq_can_use_onchip_pipe_sync(uint64_t prev_emitted,
-                                                       uint64_t retired,
-                                                       uint32_t prev_session_id,
-                                                       uint32_t cur_session_id,
-                                                       uint32_t prev_vmid,
-                                                       uint32_t cur_vmid,
-                                                       uint32_t n_waits) {
-    return prev_emitted > retired &&
-           n_waits == 0u &&
-           prev_session_id != 0u &&
-           prev_vmid != 0u &&
-           prev_session_id == cur_session_id &&
-           prev_vmid == cur_vmid;
+/*
+ * Builds a 5-dword PACKET3_WRITE_DATA (opcode 0x37, DST_SEL=0 MMREG, WR_CONFIRM=1)
+ * matching Linux gfx_v12_0_ring_emit_wreg (PFP engine on KGQ, ME/MEC engine on KCQ).
+ */
+static inline uint32_t garnet_pm4_write_reg32(uint32_t out[GARNET_PM4_WRITE_REG32_DW],
+                                              uint32_t reg_dword,
+                                              uint32_t value,
+                                              bool use_pfp) {
+    if (!out || reg_dword == 0u || reg_dword > GARNET_PM4_REG_ADDR_MAX) return 0u;
+    out[0] = (3u << 30) | (3u << 16) | (0x37u << 8); /* PACKET3(PACKET3_WRITE_DATA, 3) */
+    out[1] = (use_pfp ? (1u << 30) : 0u) | (1u << 20); /* ENGINE_SEL | WR_CONFIRM | DST_SEL=0 */
+    out[2] = reg_dword;
+    out[3] = 0u;
+    out[4] = value;
+    return GARNET_PM4_WRITE_REG32_DW;
+}
+
+/*
+ * Builds a 7-dword PACKET3_WAIT_REG_MEM (opcode 0x3C, OPERATION=1 reg_write_reg_wait,
+ * MEM_SPACE=0 register, FUNCTION=3 equal) targeting NBIF 6.3.1 GPU_HDP_FLUSH_REQ/DONE,
+ * matching Linux gfx_v12_0_ring_emit_hdp_flush (PFP+CP0 on KGQ, ME+CP2 on KCQ).
+ */
+static inline uint32_t garnet_pm4_hdp_flush(uint32_t out[GARNET_PM4_HDP_FLUSH_DW],
+                                            uint32_t req_reg_dword,
+                                            uint32_t done_reg_dword,
+                                            uint32_t ref_and_mask,
+                                            bool use_pfp) {
+    if (!out || req_reg_dword == 0u || done_reg_dword == 0u || ref_and_mask == 0u ||
+        req_reg_dword > GARNET_PM4_REG_ADDR_MAX || done_reg_dword > GARNET_PM4_REG_ADDR_MAX) {
+        return 0u;
+    }
+    out[0] = (3u << 30) | (5u << 16) | (0x3Cu << 8); /* PACKET3(PACKET3_WAIT_REG_MEM, 5) */
+    out[1] = (use_pfp ? (1u << 8) : 0u) | (1u << 6) | 3u; /* ENGINE | OP=1(HDP) | MEM=0 | FUNC=3(==) */
+    out[2] = req_reg_dword;
+    out[3] = done_reg_dword;
+    out[4] = ref_and_mask;
+    out[5] = ref_and_mask;
+    out[6] = 0x20u; /* poll interval */
+    return GARNET_PM4_HDP_FLUSH_DW;
+}
+
+/*
+ * Emits MEC inter-submit pipeline sync matching Linux gfx_v12_0_ring_emit_pipeline_sync.
+ * With CP_HQD_PQ_CONTROL.UNORD_DISPATCH=1, consecutive KCQ submits must wait on the
+ * previous submit's EOP RELEASE_MEM fence via WAIT_REG_MEM64 before ACQUIRE_MEM and IBs.
+ */
+static inline uint32_t garnet_kcq_emit_pipeline_sync(uint32_t *out,
+                                                     uint32_t cap,
+                                                     uint64_t seq_addr,
+                                                     uint64_t prev_emitted,
+                                                     uint64_t retired) {
+    if (prev_emitted <= retired) return 0u;
+    if (!out || cap < GARNET_PM4_WAIT_REG_MEM64_DW) return 0u;
+    return garnet_pm4_wait_reg_mem64(out, seq_addr, prev_emitted);
 }
 
 /* ---- Pure timeline syncobj slab ---- */

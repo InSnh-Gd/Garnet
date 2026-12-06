@@ -34,7 +34,7 @@ int main() {
     constexpr uint32_t flushRegister = 0x0fe0u;
     registers[0x100u + NBIORegs::BIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL] = flushRegister * 4u;
     untouched = registers;
-    std::array<uint32_t, 16> ring{};
+    std::array<uint32_t, 64> ring{};
     std::array<uint32_t, kSDMAWBPageBytes / sizeof(uint32_t)> wb{};
     alignas(uint64_t) std::array<uint8_t, 32> bar2{};
     dev.rmmio = registers.data();
@@ -72,7 +72,7 @@ int main() {
     constexpr unsigned wptrLo = kSDMAWBWptrOffset / sizeof(uint32_t);
     constexpr unsigned externalWptrLo = kSDMAWBExtWptrOffset / sizeof(uint32_t);
 
-    check(sdma_ring_write(dev, instance, packet, 2) == 0 && instance.wptr == 19 && ring[3] == 0,
+    check(sdma_ring_write(dev, instance, packet, 2) == 0 && instance.wptr == 19 && ring[19] == 0,
           "unmapped BAR2 refuses Queue0 packet staging without advancing its write pointer");
     check(sdma_kick_doorbell(dev, instance) != kIOReturnSuccess && wb[wptrLo] == 0 && registers == untouched,
           "unmapped BAR2 refuses Queue0 kick without publishing writeback or touching GC");
@@ -92,7 +92,7 @@ int main() {
     instance.doorbell_index = 6;
     instance.wptr = 0x40000013ULL;
     registers = untouched;
-    check(sdma_ring_write(dev, instance, packet, 2) == 2 && instance.wptr == 0x40000015ULL && ring[3] == 0x1248u,
+    check(sdma_ring_write(dev, instance, packet, 2) == 2 && instance.wptr == 0x40000015ULL && ring[19] == 0x1248u,
           "operational BAR2 permits Queue0 packet staging");
     registers = untouched;
     uint64_t doorbell = 0;
@@ -131,6 +131,15 @@ int main() {
     timed.wptr = 0;
     const auto timedOut = sdma_copy_linear_test(dev, timed, 0x10000u, 0x14000u, 4, 0);
     check(timedOut == kIOReturnTimeout, "a kicked copy without a writeback fence times out");
+    check(ring[0] == 0x34000008u &&
+              ring[1] == ((0x100u + NBIORegs::BIF_BX_PF0_GPU_HDP_FLUSH_DONE) << 2) &&
+              ring[2] == ((0x100u + NBIORegs::BIF_BX_PF0_GPU_HDP_FLUSH_REQ) << 2) &&
+              ring[3] == NBIORegs::kGPU_HDP_FLUSH_SDMA0_MASK &&
+              ring[14] == 14u &&
+              ring[15] == ((0x100u + NBIORegs::BIF_BX_PF0_HDP_MEM_COHERENCY_INVALIDATE_ONLY_CNTL) << 2) &&
+              ring[16] == 0u &&
+              ring[17] == 0x34000008u,
+          "Queue0 linear copy stages pre-copy HDP flush, post-copy 0x00FA invalidate, and completion handshake before fence");
     check(!sdma_doorbells_proven(dev, sdma) && sdma_ring_write(dev, timed, packet, 2) == 0,
           "a missing fence revokes admission and prevents reuse of the ring");
 
