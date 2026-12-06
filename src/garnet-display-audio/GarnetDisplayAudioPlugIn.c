@@ -7,7 +7,6 @@
 
 #ifdef __APPLE__
 
-#include <Availability.h>
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -28,21 +27,13 @@
 #include <string.h>
 #include <sys/sysctl.h>
 
-#if !defined(__MAC_OS_X_VERSION_MAX_ALLOWED) || (__MAC_OS_X_VERSION_MAX_ALLOWED < 120000)
-#define kAudioObjectPropertyElementMain kAudioObjectPropertyElementMaster
-#define kIOMainPortDefault kIOMasterPortDefault
-#endif
-
 enum {
-	GARNET_RT_RING_FRAMES = 4096u,
 	GARNET_SAFETY_OFFSET_FRAMES = 64u,
 	GARNET_CONFIG_CHANGE_SAMPLE_RATE = 1u,
 	GARNET_CONFIG_CHANGE_FORMAT = 2u,
 };
 
 struct garnet_rt_slot {
-	struct garnet_audio_rt_ring ring;
-	float storage[GARNET_RT_RING_FRAMES * GARNET_AUDIO_MAX_CHANNELS];
 	_Atomic uint32_t io_running;
 	_Atomic uint32_t rt_in_flight;
 	_Atomic uint32_t hda_active;
@@ -204,13 +195,6 @@ static void garnet_hda_disconnect(void) {
 	g_hda.control_bytes = 0u;
 	memset(&g_hda.info, 0, sizeof(g_hda.info));
 	atomic_store_explicit(&g_hda.active_slot, -1, memory_order_release);
-}
-
-static void garnet_hda_mark_terminated(void) {
-	garnet_hda_disconnect();
-	for (uint32_t slot = 0u; slot < GARNET_AUDIO_MAX_DISPLAYS; ++slot) {
-		atomic_store_explicit(&g_rt_slots[slot].hda_active, 0u, memory_order_release);
-	}
 }
 
 static bool garnet_hda_start_slot(uint32_t slot,
@@ -915,8 +899,6 @@ static void refresh_displays_on_ddc_queue(bool notify) {
 		if ((res.added_mask & (1u << slot)) != 0u) {
 			const struct garnet_audio_device_state *dev = &snaps[slot];
 			quiesce_rt_slot(&g_rt_slots[slot]);
-			garnet_audio_rt_ring_init(&g_rt_slots[slot].ring, g_rt_slots[slot].storage,
-			                          GARNET_RT_RING_FRAMES, dev->max_channels);
 			atomic_store_explicit(&g_rt_slots[slot].sample_rate_hz, dev->nominal_sample_rate,
 			                      memory_order_release);
 			atomic_store_explicit(&g_rt_slots[slot].channels, dev->max_channels,
@@ -980,7 +962,7 @@ static void hda_notification_callback(void *refcon, io_iterator_t iterator) {
 	}
 	if (iterator == g_hda_terminated_iter) {
 		pthread_mutex_lock(&g_hda_lock);
-		garnet_hda_mark_terminated();
+		garnet_hda_disconnect();
 		pthread_mutex_unlock(&g_hda_lock);
 	}
 	refresh_displays_on_ddc_queue(true);
@@ -1237,8 +1219,6 @@ static OSStatus GarnetAudio_PerformDeviceConfigurationChange(AudioServerPlugInDr
 		const bool was_running = (g_io_client_counts[slot] > 0u);
 		quiesce_rt_slot(&g_rt_slots[slot]);
 		garnet_hda_stop_slot(slot);
-		garnet_audio_rt_ring_init(&g_rt_slots[slot].ring, g_rt_slots[slot].storage,
-		                          GARNET_RT_RING_FRAMES, snap.max_channels);
 		atomic_store_explicit(&g_rt_slots[slot].sample_rate_hz, snap.nominal_sample_rate,
 		                      memory_order_release);
 		atomic_store_explicit(&g_rt_slots[slot].channels, snap.max_channels,
@@ -2313,8 +2293,6 @@ static OSStatus GarnetAudio_StartIO(AudioServerPlugInDriverRef inDriver,
 	bool started_first = false;
 	if (g_io_client_counts[slot] == 0u) {
 		quiesce_rt_slot(&g_rt_slots[slot]);
-		garnet_audio_rt_ring_init(&g_rt_slots[slot].ring, g_rt_slots[slot].storage,
-		                          GARNET_RT_RING_FRAMES, snap.max_channels);
 		atomic_store_explicit(&g_rt_slots[slot].sample_rate_hz, snap.nominal_sample_rate,
 		                      memory_order_release);
 		atomic_store_explicit(&g_rt_slots[slot].channels, snap.max_channels, memory_order_release);
@@ -2363,7 +2341,6 @@ static OSStatus GarnetAudio_StopIO(AudioServerPlugInDriverRef inDriver,
 			quiesce_rt_slot(&g_rt_slots[slot]);
 			garnet_hda_stop_slot(slot);
 			atomic_store_explicit(&g_rt_slots[slot].write_initialized, 0u, memory_order_release);
-			garnet_audio_rt_ring_reset(&g_rt_slots[slot].ring);
 			stopped_last = true;
 		}
 	}

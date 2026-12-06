@@ -24,7 +24,7 @@ MACOS_CFLAGS := -target $(TARGET) $(CPPFLAGS) -I. $(CFLAGS) \
 	-I../garnet/src/dcn
 
 CORE_SRCS := garnet_display_audio_core.c
-CORE_HDRS := garnet_display_audio_core.h
+CORE_HDRS := garnet_display_audio_core.h garnet_display_audio_eld_pure.h
 PLUGIN_SRCS := GarnetDisplayAudioPlugIn.c $(CORE_SRCS)
 HDA_HDRS := garnet_display_audio_hda_pure.h ../garnet/src/dcn/GarnetHDAUABI.h
 

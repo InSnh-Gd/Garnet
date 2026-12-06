@@ -4,7 +4,6 @@
 #ifndef GARNET_DISPLAY_AUDIO_CORE_H
 #define GARNET_DISPLAY_AUDIO_CORE_H
 
-#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -170,20 +169,6 @@ struct garnet_audio_core {
 	uint32_t active_count;
 };
 
-/* Lock-free SPSC PCM ring buffer for real-time DoIOOperation passthrough. */
-struct garnet_audio_rt_ring {
-	float *samples;
-	uint32_t capacity_frames;
-	uint32_t frame_mask;
-	uint32_t channels;
-	_Atomic uint32_t write_pos;
-	_Atomic uint32_t read_pos;
-	_Atomic uint64_t overruns;
-	_Atomic uint64_t underruns;
-	_Atomic uint64_t frames_written;
-	_Atomic uint64_t frames_read;
-};
-
 void garnet_audio_policy_default(struct garnet_audio_policy *policy);
 bool garnet_audio_parse_boot_args_disabled(const char *boot_args);
 bool garnet_audio_parse_env_opt_out(const char *env_val);
@@ -240,16 +225,6 @@ uint64_t garnet_audio_next_due_ms(const struct garnet_audio_core *core, uint64_t
                                   bool *out_has_pending);
 void garnet_audio_complete_flush(struct garnet_audio_core *core, uint32_t slot, uint64_t now_ms,
                                  bool success);
-
-bool garnet_audio_rt_ring_init(struct garnet_audio_rt_ring *ring, float *storage,
-                               uint32_t capacity_frames, uint32_t channels);
-void garnet_audio_rt_ring_reset(struct garnet_audio_rt_ring *ring);
-uint32_t garnet_audio_rt_ring_available_read(const struct garnet_audio_rt_ring *ring);
-uint32_t garnet_audio_rt_ring_available_write(const struct garnet_audio_rt_ring *ring);
-uint32_t garnet_audio_rt_ring_write(struct garnet_audio_rt_ring *ring, const float *interleaved_pcm,
-                                    uint32_t frame_count);
-uint32_t garnet_audio_rt_ring_read(struct garnet_audio_rt_ring *ring, float *out_interleaved_pcm,
-                                   uint32_t frame_count);
 
 #ifdef __cplusplus
 }

@@ -6,6 +6,7 @@
 
 #include <assert.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -465,64 +466,15 @@ static void test_hpd_fail_closed_and_opt_out_policy(void) {
 	g_tests_passed++;
 }
 
-static void test_rt_ring_and_zero_alloc_invariants(void) {
-	float bad_buf[64];
-	struct garnet_audio_rt_ring ring;
-	/* Non-power-of-two capacity and out-of-range channels must fail closed. */
-	assert(!garnet_audio_rt_ring_init(&ring, bad_buf, 30u, 2u));
-	assert(!garnet_audio_rt_ring_init(&ring, bad_buf, 16u, 1u));
-	assert(!garnet_audio_rt_ring_init(&ring, bad_buf, 16u, 9u));
-	assert(!garnet_audio_rt_ring_init(&ring, NULL, 16u, 2u));
-
-	/* Valid 64-frame stereo ring buffer with pre-allocated stack storage. */
-	float storage[64u * 2u];
-	assert(garnet_audio_rt_ring_init(&ring, storage, 64u, 2u));
-
+static void test_zero_alloc_invariants(void) {
 	struct garnet_audio_core core;
 	garnet_audio_core_init(&core, NULL);
 	struct garnet_audio_display_desc desc = make_desc(0x7007u, "RT Monitor", true, true, 100u, 45u);
 	garnet_audio_reconcile_displays(&core, &desc, 1u);
 
-	float src[48u * 2u];
-	float dst[64u * 2u];
-	for (uint32_t i = 0u; i < 48u * 2u; ++i) {
-		src[i] = (float)(i + 1u) * 0.0025f;
-	}
-
-	/* Enforce zero heap allocations across RT audio I/O and HAL control callbacks. */
+	/* Enforce zero heap allocations across HAL control callbacks. */
 	alloc_trap_begin();
 
-	/* Write 48 frames, read 32, write 48 again to force ring wraparound. */
-	assert(garnet_audio_rt_ring_write(&ring, src, 48u) == 48u);
-	assert(garnet_audio_rt_ring_available_read(&ring) == 48u);
-	assert(garnet_audio_rt_ring_read(&ring, dst, 32u) == 32u);
-	assert(memcmp(dst, src, 32u * 2u * sizeof(float)) == 0);
-
-	/* Second 48-frame write wraps across the 64-frame boundary with bit-exact preservation. */
-	assert(garnet_audio_rt_ring_write(&ring, src, 48u) == 48u);
-	assert(garnet_audio_rt_ring_available_read(&ring) == 64u);
-
-	/* Overrun when ring is full accounts dropped frames without corrupting unread PCM. */
-	assert(garnet_audio_rt_ring_write(&ring, src, 10u) == 0u);
-	assert(atomic_load_explicit(&ring.overruns, memory_order_relaxed) == 10u);
-
-	/* Drain remaining 16 frames from first write + 48 frames from second write. */
-	assert(garnet_audio_rt_ring_read(&ring, dst, 16u) == 16u);
-	assert(memcmp(dst, src + 32u * 2u, 16u * 2u * sizeof(float)) == 0);
-	assert(garnet_audio_rt_ring_read(&ring, dst, 48u) == 48u);
-	assert(memcmp(dst, src, 48u * 2u * sizeof(float)) == 0);
-
-	/* Underrun fills missing frames cleanly with silence (0.0f). */
-	for (uint32_t i = 0u; i < 8u * 2u; ++i) {
-		dst[i] = 1.0f;
-	}
-	assert(garnet_audio_rt_ring_read(&ring, dst, 8u) == 0u);
-	assert(atomic_load_explicit(&ring.underruns, memory_order_relaxed) == 8u);
-	for (uint32_t i = 0u; i < 8u * 2u; ++i) {
-		assert(dst[i] == 0.0f);
-	}
-
-	/* HAL property set/get/poll/complete must also perform zero heap allocations. */
 	struct garnet_audio_hw_cmd cmd;
 	assert(garnet_audio_set_volume_scalar(&core, 0u, 0.72f, 500u, NULL));
 	assert(garnet_audio_set_mute(&core, 0u, true, 505u, NULL));
@@ -792,7 +744,7 @@ int main(void) {
 	test_rapid_coalescing_and_settle_pacing();
 	test_nak_circuit_breaker_and_recovery();
 	test_hpd_fail_closed_and_opt_out_policy();
-	test_rt_ring_and_zero_alloc_invariants();
+	test_zero_alloc_invariants();
 	test_format_change_utf8_truncation_and_gpu_filter();
 	test_eld_monitor_name_fallback();
 	test_ddcci_vcp_framing_and_reply_decode();

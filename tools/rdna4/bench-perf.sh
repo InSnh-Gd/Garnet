@@ -16,8 +16,8 @@ Usage: bench-perf.sh <label> --host user@ip [--modes "60 160"] [--idle-secs 15] 
   <label>           Run label (e.g. baseline, post-fix)
   --modes           Space-separated refresh rates to sample (default: "60 160")
   --idle-secs       Idle sampling duration per mode in seconds (default: 15)
-  --host            SSH target (required, or set GARNET_TEST_HOST / RDNA4_TEST_HOST / RDNA4_SSH_TARGET)
-  --key             SSH key path (default: ${RDNA4_SSH_KEY:-$HOME/.ssh/id_ed25519})
+  --host            SSH target (required, or set GARNET_TEST_HOST)
+  --key             SSH key path (default: ${GARNET_SSH_KEY:-$HOME/.ssh/id_ed25519})
 EOF
 }
 
@@ -30,8 +30,8 @@ LABEL=$1
 shift
 MODES="60 160"
 IDLE_SECS=15
-HOST="${GARNET_TEST_HOST:-${RDNA4_TEST_HOST:-${RDNA4_SSH_TARGET:-}}}"
-SSH_KEY="${RDNA4_SSH_KEY:-$HOME/.ssh/id_ed25519}"
+HOST="${GARNET_TEST_HOST:-}"
+SSH_KEY="${GARNET_SSH_KEY:-$HOME/.ssh/id_ed25519}"
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
