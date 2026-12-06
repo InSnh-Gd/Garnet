@@ -710,7 +710,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
 
     /* Fail-closed fallback for payloads > 4096 B or ring pool unavailability. */
     RDNA4Buffer *b = [[RDNA4Buffer alloc] initWithDevice:_dev length:len
-                                                 options:MTLResourceStorageModeShared
+                                                 options:MTLResourceStorageModeShared | RDNA4_OPT_HOST_CACHED
                                                    bytes:bytes noCopy:NO readOnly:NO heap:nil];
     if (!b) return NO;
     [self rdna4Retain:b];

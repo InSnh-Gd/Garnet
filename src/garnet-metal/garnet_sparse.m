@@ -1970,7 +1970,7 @@ RDNA4_DNR(RDNA4ResourceStateEncoder)
                 }
                 RDNA4Buffer *stg = [[RDNA4Buffer alloc] initWithDevice:[op->indirectBuf device]
                                                                 length:sizeof(rawArgs)
-                                                               options:MTLResourceStorageModeShared
+                                                               options:MTLResourceStorageModeShared | RDNA4_OPT_HOST_CACHED
                                                                  error:actionErr];
                 if (!stg || ![stg contents]) {
                     if (actionErr && !*actionErr)

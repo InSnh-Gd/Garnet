@@ -583,7 +583,7 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
 
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
     if (_type == MTLHeapTypePlacement) return nil;
-    MTLResourceOptions eff = (options & ~0xf0u) | (_sm << 4);
+    MTLResourceOptions eff = ((options & ~RDNA4_OPT_INTERNAL_MASK) & ~0xf0u) | (_sm << 4);
     return (id<MTLBuffer>)[[RDNA4Buffer alloc] initWithDevice:_dev length:length options:eff
                                                         bytes:NULL noCopy:NO readOnly:NO heap:self];
 }
@@ -591,7 +591,7 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
                               offset:(NSUInteger)offset {
     if (_type != MTLHeapTypePlacement || offset > _size || length > _size - offset) return nil;
-    MTLResourceOptions eff = (options & ~0xf0u) | (_sm << 4);
+    MTLResourceOptions eff = ((options & ~RDNA4_OPT_INTERNAL_MASK) & ~0xf0u) | (_sm << 4);
     return (id<MTLBuffer>)[[RDNA4Buffer alloc] initWithDevice:_dev length:length options:eff
                                                          heap:self placementOffset:offset];
 }

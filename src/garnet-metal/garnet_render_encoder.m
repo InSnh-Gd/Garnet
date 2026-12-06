@@ -3243,7 +3243,7 @@ static VkPipelineStageFlags gm_mtl_render_stages_to_vk(MTLRenderStages stages, B
         if (_visBuf->_ptr != NULL) {
             NSUInteger stgBytes = (NSUInteger)_occ.used_queries * sizeof(uint64_t);
             RDNA4Buffer *occStg = [[RDNA4Buffer alloc] initWithDevice:_dev length:stgBytes
-                                                              options:MTLResourceStorageModeShared
+                                                              options:MTLResourceStorageModeShared | RDNA4_OPT_HOST_CACHED
                                                                 bytes:NULL noCopy:NO readOnly:NO heap:nil];
             if (occStg && occStg->_buf != VK_NULL_HANDLE && occStg->_ptr != NULL) {
                 [_cb rdna4Retain:occStg];

@@ -490,7 +490,7 @@ rdna4_argument_summary_owner_capture(
     if (dictionaryBytes) {
         dictionary = [[RDNA4Buffer alloc]
             initWithDevice:buffer.device length:dictionaryBytes
-                   options:MTLResourceStorageModeShared
+                   options:MTLResourceStorageModeShared | RDNA4_OPT_HOST_CACHED
                      error:&allocationError];
         if (!dictionary) {
             if (error) *error = allocationError ?:
@@ -515,7 +515,7 @@ rdna4_argument_summary_owner_capture(
         sizeof(uint32_t);
     RDNA4Buffer *output = [[RDNA4Buffer alloc]
         initWithDevice:buffer.device length:outputBytes
-               options:MTLResourceStorageModeShared
+               options:MTLResourceStorageModeShared | RDNA4_OPT_HOST_CACHED
                  error:&allocationError];
     if (!output) {
         if (error) *error = allocationError ?:

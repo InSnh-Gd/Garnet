@@ -518,7 +518,7 @@ static bool gm_surface_readback_opt_to_ios(const gm_vram_surf_entry_t *e) {
     if (!total || !f->bpp || !w || !h || bpr < tightRow || h > surfH) { CFRelease(surf); return false; }
 
     RDNA4Buffer *stg = [[RDNA4Buffer alloc] initWithDevice:nil length:total
-                                                   options:MTLResourceStorageModeShared
+                                                   options:MTLResourceStorageModeShared | RDNA4_OPT_HOST_CACHED
                                                      bytes:NULL noCopy:NO readOnly:NO heap:nil];
     if (!stg || stg->_buf == VK_NULL_HANDLE || !stg->_ptr) {
         CFRelease(surf);
@@ -644,7 +644,7 @@ static void gm_surface_upload_ios_to_opt(RDNA4Texture *tex, VkImage optImg, VkIm
     const size_t total = bpr * h;
     RDNA4Buffer *stg = (src && total > 0u && (bpr % f->bpp) == 0u)
         ? [[RDNA4Buffer alloc] initWithDevice:tex->_dev length:total
-                                      options:MTLResourceStorageModeShared
+                                      options:MTLResourceStorageModeShared | RDNA4_OPT_HOST_CACHED
                                         bytes:NULL noCopy:NO readOnly:NO heap:nil]
         : nil;
     if (stg && stg->_ptr && stg->_buf != VK_NULL_HANDLE) {

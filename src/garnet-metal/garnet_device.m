@@ -900,6 +900,7 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 
 /* ---- Buffers & Textures ---- */
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opts {
+    opts &= ~RDNA4_OPT_INTERNAL_MASK;
     const NSUInteger sm = (opts >> 4) & 0xFu;
     if (len == 0u || sm > 2u) return nil;
     rdna4_radv_open(NULL);
@@ -908,6 +909,7 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 }
 
 - (id<MTLBuffer>)newBufferWithBytes:(const void *)ptr length:(NSUInteger)len options:(MTLResourceOptions)opts {
+    opts &= ~RDNA4_OPT_INTERNAL_MASK;
     const NSUInteger sm = (opts >> 4) & 0xFu;
     if (len == 0u || sm == MTLStorageModePrivate || sm > 2u) return nil;
     rdna4_radv_open(NULL);
@@ -918,6 +920,7 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)ptr length:(NSUInteger)len
                                   options:(MTLResourceOptions)opts
                               deallocator:(void (^)(void *pointer, NSUInteger length))deallocator {
+    opts &= ~RDNA4_OPT_INTERNAL_MASK;
     const NSUInteger sm = (opts >> 4) & 0xFu;
     if (!ptr || len == 0u || sm == MTLStorageModePrivate || sm > 2u) return nil;
     rdna4_radv_open(NULL);

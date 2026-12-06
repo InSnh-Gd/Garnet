@@ -912,7 +912,8 @@ static void gm_ios_plane_geometry(IOSurfaceRef surf, NSUInteger plane,
 GARNET_INTERNAL RDNA4Buffer *rdna4_ios_new_writeback(RDNA4Texture *tex) {
     if (!tex->_iosStaging || tex->_img == VK_NULL_HANDLE) return nil;
     RDNA4Buffer *staging = [[RDNA4Buffer alloc] initWithDevice:tex->_dev length:tex->_iosStaging->_len
-        options:MTLResourceStorageModeShared | RDNA4_OPT_NOZERO bytes:NULL noCopy:NO readOnly:NO heap:nil];
+        options:MTLResourceStorageModeShared | RDNA4_OPT_NOZERO | RDNA4_OPT_HOST_CACHED
+          bytes:NULL noCopy:NO readOnly:NO heap:nil];
     return staging && staging->_ptr && staging->_buf != VK_NULL_HANDLE ? staging : nil;
 }
 
@@ -1755,7 +1756,8 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
             if (IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return nil;
         }
         if (!_iosStaging) _iosStaging = [[RDNA4Buffer alloc] initWithDevice:_dev length:stageSz
-            options:MTLResourceStorageModeShared | RDNA4_OPT_NOZERO bytes:NULL noCopy:NO readOnly:NO heap:nil];
+            options:MTLResourceStorageModeShared | RDNA4_OPT_NOZERO | RDNA4_OPT_HOST_CACHED
+              bytes:NULL noCopy:NO readOnly:NO heap:nil];
         if (RDNA4R.ok && (!_iosStaging || !_iosStaging->_ptr || !_iosStaging->_buf)) return nil;
         if (_iosStaging && _iosStaging->_ptr && _iosStaging->_buf != VK_NULL_HANDLE &&
             _img != VK_NULL_HANDLE) {
@@ -2291,7 +2293,7 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
     const NSUInteger srcRowStride = bytesPerRow ? bytesPerRow : tightRow;
     const NSUInteger srcImgStride = bytesPerImage ? bytesPerImage : (srcRowStride * blockRows);
     RDNA4Buffer *stg = [[RDNA4Buffer alloc] initWithDevice:_dev length:packedTotal
-                                                   options:MTLResourceStorageModeShared
+                                                   options:MTLResourceStorageModeShared | RDNA4_OPT_HOST_CACHED
                                                      bytes:NULL noCopy:NO readOnly:NO heap:nil];
     if (!stg || stg->_buf == VK_NULL_HANDLE || !stg->_ptr) return;
     /* Pack rows tightly so Vulkan never reads past tightRow on caller's last row or misaligns odd strides. */
@@ -2511,7 +2513,7 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
     const NSUInteger dstRowStride = bytesPerRow ? bytesPerRow : tightRow;
     const NSUInteger dstImgStride = bytesPerImage ? bytesPerImage : (dstRowStride * blockRows);
     RDNA4Buffer *stg = [[RDNA4Buffer alloc] initWithDevice:_dev length:packedTotal
-                                                   options:MTLResourceStorageModeShared
+                                                   options:MTLResourceStorageModeShared | RDNA4_OPT_HOST_CACHED
                                                      bytes:NULL noCopy:NO readOnly:NO heap:nil];
     if (!stg || stg->_buf == VK_NULL_HANDLE || !stg->_ptr) return;
     const BOOL lockManaged = (rootTex && rootTex->_parentBuf && rootTex->_parentBuf->_hasManaged &&

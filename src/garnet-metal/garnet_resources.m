@@ -835,16 +835,20 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
                 return nil;
             }
         } else {
-            /* Full-BAR tiered auto placement: >= 1.5 MiB Shared buffers prefer BAR0 VRAM
-             * with GTT fallback; smaller buffers stay in cached GTT with BAR0 VRAM OOM spill. */
+            /* Full-BAR tiered auto placement: >= 1.5 MiB user Shared buffers prefer BAR0 VRAM
+             * with GTT fallback; internal CPU-readback/staging buffers tagged RDNA4_OPT_HOST_CACHED
+             * always stay in HOST_CACHED GTT even under AUTO or GARNET_SHARED_VRAM=1. */
             gm_mem_alloc_t a;
             bool fellBack = false;
             bool wantZero = (bytes == NULL) && !(_opts & RDNA4_OPT_NOZERO);
+            gm_shared_vram_mode_t svMode = (_opts & RDNA4_OPT_HOST_CACHED)
+                ? GM_SHARED_VRAM_FORCE_OFF
+                : RDNA4R.coreDev.bar.shared_vram_mode;
             VkResult sr = gm_memory_pool_alloc_shared_buffer_mode(&RDNA4P.core, mr.memoryTypeBits, false,
                                                                   (uint32_t)_sm,
                                                                   (uint64_t)mr.size,
                                                                   (uint64_t)(mr.alignment ? mr.alignment : 256u),
-                                                                  RDNA4R.coreDev.bar.shared_vram_mode,
+                                                                  svMode,
                                                                   wantZero,
                                                                   &a, &fellBack);
             if (sr != VK_SUCCESS) {

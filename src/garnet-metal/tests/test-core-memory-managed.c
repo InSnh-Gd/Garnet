@@ -399,6 +399,43 @@ static void test_shared_vram_large_buffer_and_oom_fallback(void) {
     assert(hp_ws.valid && !hp_ws.use_device_local_vram && hp_ws.fallback_mem_type < 0);
     dev.is_ws = false;
 
+    /* Internal CPU-readback/staging buffers (RDNA4_OPT_HOST_CACHED -> GM_SHARED_VRAM_FORCE_OFF)
+     * must stay strictly in HOST_CACHED GTT even for >= 1536 KiB (e.g. 7860 KiB writeback) under
+     * both AUTO and FORCE_ON device policies, while user >= 1536 KiB Shared buffers still land in
+     * BAR0 VRAM. */
+    {
+        const uint64_t staging_bytes = 7860ull << 10;
+        const gm_shared_vram_mode_t saved_mode = dev.bar.shared_vram_mode;
+        const gm_shared_vram_mode_t dev_modes[2] = { GM_SHARED_VRAM_AUTO, GM_SHARED_VRAM_FORCE_ON };
+        for (size_t mi = 0u; mi < 2u; ++mi) {
+            dev.bar.shared_vram_mode = dev_modes[mi];
+            uint64_t vram_before = atomic_load(&pool.vram_alloc_total);
+            gm_mem_alloc_t stg_alloc;
+            bool stg_fb = false;
+            assert(gm_memory_pool_alloc_shared_buffer_mode(
+                &pool, UINT32_MAX, false, GM_STORAGE_SHARED, staging_bytes, 256ull,
+                GM_SHARED_VRAM_FORCE_OFF, false, &stg_alloc, &stg_fb) == VK_SUCCESS);
+            assert(!stg_alloc.is_device_local && !stg_fb);
+            assert((dev.mem_props.memoryTypes[stg_alloc.mem_type].propertyFlags &
+                    VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0u);
+            assert(atomic_load(&pool.vram_alloc_total) == vram_before);
+
+            gm_mem_alloc_t user_alloc;
+            bool user_fb = false;
+            assert(gm_memory_pool_alloc_shared_buffer_mode(
+                &pool, UINT32_MAX, false, GM_STORAGE_SHARED, staging_bytes, 256ull,
+                dev.bar.shared_vram_mode, false, &user_alloc, &user_fb) == VK_SUCCESS);
+            assert(user_alloc.is_device_local && !user_fb);
+            if (!user_alloc.reused) {
+                assert(atomic_load(&pool.vram_alloc_total) == vram_before + staging_bytes);
+            }
+
+            gm_memory_pool_free(&pool, &user_alloc, 0ull);
+            gm_memory_pool_free(&pool, &stg_alloc, 0ull);
+        }
+        dev.bar.shared_vram_mode = saved_mode;
+    }
+
     /* Small-BAR stays strictly on host-import GTT even with GARNET_SHARED_VRAM=1. */
     dev.bar.full_bar = false;
     gm_shared_buf_plan_t small_plan = gm_buffer_plan_shared_placement(

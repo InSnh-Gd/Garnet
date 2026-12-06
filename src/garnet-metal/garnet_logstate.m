@@ -158,7 +158,7 @@ static void rdna4_logstate_emit_callback(
     NSError *bufErr = nil;
     RDNA4Buffer *ring = [[RDNA4Buffer alloc] initWithDevice:device
                                                      length:(NSUInteger)plan.alloc_bytes
-                                                    options:MTLResourceStorageModeShared
+                                                    options:MTLResourceStorageModeShared | RDNA4_OPT_HOST_CACHED
                                                       error:&bufErr];
     if (!ring || ![ring contents] || ![ring gpuAddress]) {
         if (error) *error = rdna4_logstate_make_error(RDNA4_LOGSTATE_ERR_INVALID_SIZE,
@@ -270,7 +270,7 @@ static void rdna4_logstate_emit_callback(
     if (needAlloc) {
         RDNA4Buffer *extra = [[RDNA4Buffer alloc] initWithDevice:_dev
                                                           length:(NSUInteger)_allocBytes
-                                                         options:MTLResourceStorageModeShared
+                                                         options:MTLResourceStorageModeShared | RDNA4_OPT_HOST_CACHED
                                                            error:NULL];
         if (extra && [extra contents] && [extra gpuAddress] &&
             rdna4_logstate_ring_init([extra contents], (size_t)_allocBytes, _capacity, _minLevel, 0u)) {

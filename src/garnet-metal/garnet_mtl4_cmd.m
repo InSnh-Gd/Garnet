@@ -215,8 +215,10 @@ API_AVAILABLE(macos(26.0))
     _copy = (PFN_vkCmdCopyQueryPoolResults)vkGetDeviceProcAddr(RDNA4R.dev, "vkCmdCopyQueryPoolResults");
     if (!RDNA4R.timestampValidBits || !_timestamp || !_copy || !vkCreateQueryPool || !vkDestroyQueryPool ||
         !vkCmdResetQueryPool) return nil;
-    _buffer = (RDNA4Buffer *)[device newBufferWithLength:count * sizeof(MTL4TimestampHeapEntry)
-        options:MTLResourceStorageModeShared];
+    _buffer = [[RDNA4Buffer alloc] initWithDevice:device
+                                           length:count * sizeof(MTL4TimestampHeapEntry)
+                                          options:MTLResourceStorageModeShared | RDNA4_OPT_HOST_CACHED
+                                            error:NULL];
     if (![_buffer contents]) return nil;
     const VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
         .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = (uint32_t)count};

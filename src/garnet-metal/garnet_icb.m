@@ -1685,7 +1685,9 @@ GARNET_INTERNAL BOOL rdna4_icb_get_expander(VkDescriptorSetLayout *outDsl, VkPip
     }
     NSUInteger recordCount = _records.count;
     size_t stgBytes = RDNA4_ICB_HEADER_BYTES + (size_t)recordCount * RDNA4_ICB_SLOT_BYTES;
-    RDNA4Buffer *stg = [[RDNA4Buffer alloc] initWithDevice:_dev length:stgBytes options:0 error:&err];
+    RDNA4Buffer *stg = [[RDNA4Buffer alloc] initWithDevice:_dev length:stgBytes
+                                                   options:MTLResourceStorageModeShared | RDNA4_OPT_HOST_CACHED
+                                                     error:&err];
     if (!stg || !stg.contents) {
         pthread_mutex_unlock(&_mu);
         return 0;
@@ -1771,7 +1773,9 @@ GARNET_INTERNAL BOOL rdna4_icb_get_expander(VkDescriptorSetLayout *outDsl, VkPip
     RDNA4Buffer *stg = nil;
     VkBufferCopy *copies = NULL;
     if (nRec) {
-        stg = [[RDNA4Buffer alloc] initWithDevice:_dev length:nRec * RDNA4_ICB_SLOT_BYTES options:0 error:err];
+        stg = [[RDNA4Buffer alloc] initWithDevice:_dev length:nRec * RDNA4_ICB_SLOT_BYTES
+                                          options:MTLResourceStorageModeShared | RDNA4_OPT_HOST_CACHED
+                                            error:err];
         copies = calloc(nRec, sizeof *copies);
         if (!stg || !stg.contents || !copies) {
             free(copies);
