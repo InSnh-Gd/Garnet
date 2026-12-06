@@ -1023,7 +1023,7 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs, uin
         };
         uint64_t vout[3] {};
         const IOReturn vrc = vcn5::wait_user(*gCtx, raw, s->vcnFaultSeq, wait_timeout_ns(timeoutNs), vout, alive, &wctx);
-        if (vrc == kIOReturnSuccess && vout[0] == 0ull) {
+        if (vrc == kIOReturnSuccess) {
             n1c_hdp_invalidate_ring(kHdpRingVcn, seq_raw(vout[1]));
         }
         out[0] = vout[0];
@@ -1058,9 +1058,7 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs, uin
 
             const uint64_t curEmitted = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
             const uint64_t curRetired = kcq_seq_read();
-            if (raw != 0ull && curRetired >= raw) {
-                n1c_hdp_invalidate_ring(kHdpRingKcq, curRetired);
-            }
+            n1c_hdp_invalidate_ring(kHdpRingKcq, curRetired);
             out[0] = (raw == 0ull || curRetired >= raw) ? 0ull : 1ull;
             out[1] = seq_with_ring(curRetired, true);
             out[2] = seq_with_ring(curEmitted, true);
@@ -1102,9 +1100,7 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs, uin
 
         const uint64_t curEmitted = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
         const uint64_t curRetired = gfx_seq_read();
-        if (resolved != 0ull && curRetired >= resolved) {
-            n1c_hdp_invalidate_ring(kHdpRingGfx, curRetired);
-        }
+        n1c_hdp_invalidate_ring(kHdpRingGfx, curRetired);
         out[0] = (resolved == 0ull || curRetired >= resolved) ? 0ull : 1ull;
         out[1] = curRetired;
         out[2] = curEmitted;

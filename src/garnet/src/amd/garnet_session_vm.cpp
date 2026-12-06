@@ -1383,6 +1383,7 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     o->pt_used        = static_cast<uint64_t>(s->ptPages) * kPage;
     o->seq_emitted    = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
     o->seq_retired    = gfx_seq_read();
+    n1c_hdp_invalidate_ring(kHdpRingGfx, o->seq_retired);
     o->va_low_first   = kVaFirst;
     o->va_low_last    = 0x00007FFFFFFFFFFFull;
     o->va_high_first  = 0xFFFF800000000000ull;
@@ -2657,34 +2658,36 @@ IOReturn n1c_sdma_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs
     uint64_t retired = 0ull, emitted = 0ull;
     const kern_return_t kr = gSdmaUserRings.waitSeq(
         *gCtx->dev, targetSeq, timeoutUs, &busy, &retired, &emitted);
-    if (kr == kIOReturnSuccess && !busy) {
+    if (kr == kIOReturnSuccess) {
         const uint64_t retiredRaw = garnet_seq_raw(retired);
-        const uint64_t targetRaw  = garnet_seq_raw(targetSeq);
-        if (targetRaw > retiredRaw && gCtx->dev->rmmio && !gCtx->dev->graphicsPowerQuarantined()) {
-            // Out-of-order multi-slot SDMA completion ahead of an older in-flight slot:
-            // invalidate HDP directly without advancing the contiguous SDMA watermark.
-            amdgpu_hdp_invalidate(*gCtx->dev);
-        }
         n1c_hdp_invalidate_ring(kHdpRingSdma, retiredRaw);
+        if (!busy) {
+            const uint64_t targetRaw = garnet_seq_raw(targetSeq);
+            if (targetRaw > retiredRaw && gCtx->dev->rmmio && !gCtx->dev->graphicsPowerQuarantined()) {
+                // Out-of-order multi-slot SDMA completion ahead of an older in-flight slot:
+                // invalidate HDP directly without advancing the contiguous SDMA watermark.
+                amdgpu_hdp_invalidate(*gCtx->dev);
+            }
 
-        uint64_t deltaNs = 0ull;
-        uint64_t newlyRetired = 0ull;
-        bool shouldCredit = false;
-        if (Session *s2 = session_acquire(ref)) {
-            const uint64_t doneRaw = (targetRaw > retiredRaw) ? targetRaw : retiredRaw;
-            newlyRetired = (doneRaw < s2->lastSdmaSeq) ? doneRaw : s2->lastSdmaSeq;
-            if (newlyRetired > s2->lastSdmaAccountedSeq) {
-                s2->lastSdmaAccountedSeq = newlyRetired;
-                deltaNs = garnet_telem::vcn_elapsed_ns(s2->lastSdmaSubmitNs, n1c_now_ns());
-                shouldCredit = true;
+            uint64_t deltaNs = 0ull;
+            uint64_t newlyRetired = 0ull;
+            bool shouldCredit = false;
+            if (Session *s2 = session_acquire(ref)) {
+                const uint64_t doneRaw = (targetRaw > retiredRaw) ? targetRaw : retiredRaw;
+                newlyRetired = (doneRaw < s2->lastSdmaSeq) ? doneRaw : s2->lastSdmaSeq;
+                if (newlyRetired > s2->lastSdmaAccountedSeq) {
+                    s2->lastSdmaAccountedSeq = newlyRetired;
+                    deltaNs = garnet_telem::vcn_elapsed_ns(s2->lastSdmaSubmitNs, n1c_now_ns());
+                    shouldCredit = true;
+                }
+                IOLockUnlock(s2->lock);
             }
-            IOLockUnlock(s2->lock);
-        }
-        if (shouldCredit) {
-            if (deltaNs > 0ull) {
-                n1c_credit_session_gpu_time(sessSlot, sessId, deltaNs);
+            if (shouldCredit) {
+                if (deltaNs > 0ull) {
+                    n1c_credit_session_gpu_time(sessSlot, sessId, deltaNs);
+                }
+                trace_ring_emit(RDNA4N_TRACE_EV_SDMA_RETIRE, 0u, sessId, 0u, newlyRetired, deltaNs, 0ull);
             }
-            trace_ring_emit(RDNA4N_TRACE_EV_SDMA_RETIRE, 0u, sessId, 0u, newlyRetired, deltaNs, 0ull);
         }
     }
     out[0] = busy ? 1ull : 0ull;
