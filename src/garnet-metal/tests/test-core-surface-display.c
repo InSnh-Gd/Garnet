@@ -1055,6 +1055,17 @@ static void test_vs_cache_ios_owner_retain_evict_and_destroy(void) {
                                           &img, &vs_id, NULL, NULL) == VK_ERROR_FEATURE_NOT_PRESENT);
     assert(small_owner.release_calls == 1u && small_owner.unlocked_ok);
 
+    /* 1b. Vulkan allocation failure clears the unadmitted slot and releases ios_owner outside lock. */
+    mock_vs_ios_owner_t oom_owner = { .vc = &vc, .id = 3u };
+    mock.inject_oom_countdown = 1;
+    assert(gm_vs_cache_bind_display_owned(&vc, 102u, 256u, 256u, 80u, 1200ull,
+                                          &oom_owner, mock_vs_ios_owner_release,
+                                          &img, &vs_id, NULL, NULL) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(oom_owner.release_calls == 1u && oom_owner.unlocked_ok);
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        assert(!vc.entries[i].occupied);
+    }
+
     /* 2. Initial display bind retains owner; re-bind of same surface releases duplicate owner only. */
     mock_vs_ios_owner_t owners[GM_VS_CACHE_CAP + 2u];
     memset(owners, 0, sizeof(owners));

@@ -1054,6 +1054,7 @@ static VkResult gm_vs_cache_bind_impl(gm_vram_surf_cache_t *vc,
     }
 
     bool created = false;
+    VkResult fail_rc = VK_SUCCESS;
     if (slot->opt_img == VK_NULL_HANDLE) {
         /* Pair VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT with VkImageFormatListCreateInfo
          * so RADV preserves GFX12 DCC compression on mutable WindowServer targets. */
@@ -1084,11 +1085,8 @@ static VkResult gm_vs_cache_bind_impl(gm_vram_surf_cache_t *vc,
         VkImage img = VK_NULL_HANDLE;
         VkResult r = vc->vkd->vk.create_image(vc->vkd->dev, &ici, NULL, &img);
         if (r != VK_SUCCESS) {
-            gm_mutex_unlock(&vc->surface_mu);
-            if (unused_owner && ios_release) ios_release(unused_owner);
-            gm_vs_release_evicted_outside_lock(vc, &ops_copy, evict_was_shadow, evict_sid, evict_bo,
-                                               evict_img, &evict_mem, evict_owner, evict_release);
-            return r;
+            fail_rc = r;
+            goto fail_alloc;
         }
         VkMemoryRequirements mr;
         memset(&mr, 0, sizeof(mr));
@@ -1102,32 +1100,23 @@ static VkResult gm_vs_cache_bind_impl(gm_vram_surf_cache_t *vc,
                                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0u, 0u);
         if (vram_mt < 0) {
             vc->vkd->vk.destroy_image(vc->vkd->dev, img, NULL);
-            gm_mutex_unlock(&vc->surface_mu);
-            if (unused_owner && ios_release) ios_release(unused_owner);
-            gm_vs_release_evicted_outside_lock(vc, &ops_copy, evict_was_shadow, evict_sid, evict_bo,
-                                               evict_img, &evict_mem, evict_owner, evict_release);
-            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            fail_rc = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            goto fail_alloc;
         }
         gm_mem_alloc_t vmem;
         r = gm_memory_pool_alloc(vc->pool, (uint32_t)vram_mt, mr.size, mr.alignment,
                                  false, false, false, &vmem);
         if (r != VK_SUCCESS) {
             vc->vkd->vk.destroy_image(vc->vkd->dev, img, NULL);
-            gm_mutex_unlock(&vc->surface_mu);
-            if (unused_owner && ios_release) ios_release(unused_owner);
-            gm_vs_release_evicted_outside_lock(vc, &ops_copy, evict_was_shadow, evict_sid, evict_bo,
-                                               evict_img, &evict_mem, evict_owner, evict_release);
-            return r;
+            fail_rc = r;
+            goto fail_alloc;
         }
         r = vc->vkd->vk.bind_image_memory(vc->vkd->dev, img, vmem.mem, vmem.offset);
         if (r != VK_SUCCESS) {
             gm_memory_pool_free(vc->pool, &vmem, 0ull);
             vc->vkd->vk.destroy_image(vc->vkd->dev, img, NULL);
-            gm_mutex_unlock(&vc->surface_mu);
-            if (unused_owner && ios_release) ios_release(unused_owner);
-            gm_vs_release_evicted_outside_lock(vc, &ops_copy, evict_was_shadow, evict_sid, evict_bo,
-                                               evict_img, &evict_mem, evict_owner, evict_release);
-            return r;
+            fail_rc = r;
+            goto fail_alloc;
         }
         slot->opt_img = img;
         slot->vram_mem = vmem;
@@ -1147,6 +1136,22 @@ static VkResult gm_vs_cache_bind_impl(gm_vram_surf_cache_t *vc,
     gm_vs_release_evicted_outside_lock(vc, &ops_copy, evict_was_shadow, evict_sid, evict_bo,
                                        evict_img, &evict_mem, evict_owner, evict_release);
     return VK_SUCCESS;
+
+fail_alloc: {
+        void *failed_owner = NULL;
+        void (*failed_release)(void *) = NULL;
+        if (!slot->admitted && slot->opt_img == VK_NULL_HANDLE) {
+            failed_owner = slot->ios_owner;
+            failed_release = slot->ios_release;
+            memset(slot, 0, sizeof(*slot));
+        }
+        gm_mutex_unlock(&vc->surface_mu);
+        if (failed_owner && failed_release) failed_release(failed_owner);
+        if (unused_owner && ios_release) ios_release(unused_owner);
+        gm_vs_release_evicted_outside_lock(vc, &ops_copy, evict_was_shadow, evict_sid, evict_bo,
+                                           evict_img, &evict_mem, evict_owner, evict_release);
+        return fail_rc;
+    }
 }
 
 VkResult gm_vs_cache_observe_and_bind(gm_vram_surf_cache_t *vc,
