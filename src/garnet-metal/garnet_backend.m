@@ -1194,6 +1194,7 @@ static BOOL gm_populate_radv_dispatch_preopen(void *h, gm_vk_dispatch_t *vk) {
     GM_LOAD_SYM(h, radv_set_service_class, "radv_darwin_set_service_class");
     GM_LOAD_SYM(h, radv_export_compute_pm4_v1, "radv_darwin_export_compute_pm4_v1");
     GM_LOAD_SYM(h, radv_export_timeline_syncobj_v1, "radv_darwin_export_timeline_syncobj_v1");
+    GM_LOAD_SYM(h, radv_import_timeline_syncobj_v1, "radv_darwin_import_timeline_syncobj_v1");
     GM_LOAD_SYM(h, radv_submit_compute_pm4_v1, "radv_darwin_submit_compute_pm4_v1");
     GM_LOAD_SYM(h, radv_wait_seqno_v1, "radv_darwin_wait_seqno_v1");
     return vk->create_instance != NULL;

@@ -739,6 +739,46 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     return NO;
 }
 
+- (void)rdna4EnumerateResidencyTextures:(void (^)(RDNA4Texture *tex, BOOL *stop))block {
+    if (!block || !_residencySnaps.count) return;
+    BOOL stop = NO;
+    for (RDNA4ResidencySnapshot *snap in _residencySnaps) {
+        if (snap->_nonAsyncTextures.count) {
+            for (RDNA4Texture *tex in snap->_nonAsyncTextures) {
+                block(tex, &stop);
+                if (stop) return;
+            }
+        }
+        if (snap->_heaps.count) {
+            for (RDNA4Heap *h in snap->_heaps) {
+                if (![h rdna4HasLiveTextures]) continue;
+                NSArray *liveTex = [h rdna4LiveTextures];
+                for (RDNA4Texture *tex in liveTex) {
+                    block(tex, &stop);
+                    if (stop) return;
+                }
+            }
+        }
+    }
+}
+
+- (void)rdna4AddExternalTimelineWait:(VkSemaphore)sem value:(uint64_t)val stage:(VkPipelineStageFlags)stage {
+    if (sem == VK_NULL_HANDLE || val == 0ull) return;
+    if (gm_cb_add_ext_timeline_wait(&_core, sem, val, stage)) return;
+    /* Overflow past GM_CB_MAX_EXT_WAITS (5): fail closed with synchronous wait. */
+    if (RDNA4R.ok && RDNA4R.coreDev.vk.wait_semaphores) {
+        VkSemaphoreWaitInfo wi = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            .semaphoreCount = 1u,
+            .pSemaphores = &sem,
+            .pValues = &val,
+        };
+        const uint64_t waitNs = rdna4_is_ws() ? UINT64_C(5000000000) : UINT64_C(30000000000);
+        VkResult wr = RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &wi, waitNs);
+        if (wr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(self, wr);
+    }
+}
+
 /* Returns all declared residency resources (buffers, textures, heaps, acceleration
  * structures, VFTs, and IFTs) for argument-table and indirect resource preparation;
  * hot compute dispatch gates via O(1) rdna4ResidencyNeedsPerDispatchScan first. */
@@ -1110,15 +1150,24 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
 
     const BOOL useComp = (isCompute && RDNA4R.asyncComputeOn && RDNA4R.coreDev.compute_q != VK_NULL_HANDLE);
 
+    VkSemaphore azSem = VK_NULL_HANDLE;
+    uint64_t azVal = 0ull;
+    if (useComp) {
+        BOOL needCpuDrain = NO;
+        if (!rdna4_mem_zero_get_gpu_wait(&azSem, &azVal, NULL, &needCpuDrain) && needCpuDrain) {
+            rdna4_mem_zero_drain();
+        }
+    }
+
     /* Hold _commitMu + queue lock BEFORE sampling cross-queue waits and incrementing
      * *_signal_seq so Vulkan timeline signal values are strictly monotonic in submit order. */
     if (_q) pthread_mutex_lock(&_q->_commitMu);
     if (useComp) rdna4_compute_qlock();
     else rdna4_qlock();
 
-    VkSemaphore waitSems[2];
-    uint64_t waitVals[2];
-    VkPipelineStageFlags waitStages[2];
+    VkSemaphore waitSems[8];
+    uint64_t waitVals[8];
+    VkPipelineStageFlags waitStages[8];
     uint32_t nw = 0u;
     VkSemaphore sigSem = VK_NULL_HANDLE;
     uint64_t sigVal = 0ull;
@@ -1135,6 +1184,42 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
             waitSems[nw] = _q->_sched.compute_timeline;
             waitVals[nw] = compSeq;
             waitStages[nw] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            nw++;
+        }
+        if (useComp && azSem != VK_NULL_HANDLE && azVal != 0ull && nw < 8u) {
+            waitSems[nw] = azSem;
+            waitVals[nw] = azVal;
+            waitStages[nw] = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                             VK_PIPELINE_STAGE_TRANSFER_BIT |
+                             VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+            nw++;
+        }
+        for (uint32_t ei = 0u; ei < _core.ext_wait_count && nw < 8u; ++ei) {
+            VkSemaphore es = _core.ext_wait_sems[ei];
+            uint64_t ev = _core.ext_wait_vals[ei];
+            if (es == VK_NULL_HANDLE || ev == 0ull) continue;
+            BOOL dup = NO;
+            for (uint32_t j = 0u; j < nw; ++j) {
+                if (waitSems[j] == es) {
+                    if (ev > waitVals[j]) waitVals[j] = ev;
+                    dup = YES;
+                    break;
+                }
+            }
+            if (dup) continue;
+            VkPipelineStageFlags st = _core.ext_wait_stages[ei]
+                ? _core.ext_wait_stages[ei] : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            if (useComp) {
+                st &= ~(VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+                        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                        VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
+                if (st == 0u) st = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+            }
+            waitSems[nw] = es;
+            waitVals[nw] = ev;
+            waitStages[nw] = st;
             nw++;
         }
         if (useComp && _q->_sched.compute_timeline != VK_NULL_HANDLE) {
@@ -1168,7 +1253,12 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     VkResult sr = vk->queue_submit(useComp ? RDNA4R.coreDev.compute_q : RDNA4R.q, 1u, &si, fence);
     if (useComp) rdna4_compute_qunlock();
     else rdna4_qunlock();
-    if (_q) pthread_mutex_unlock(&_q->_commitMu);
+    if (_q) {
+        if (sr == VK_SUCCESS && sigSem != VK_NULL_HANDLE) {
+            [_q rdna4NoteQueueSubmittedCompute:useComp];
+        }
+        pthread_mutex_unlock(&_q->_commitMu);
+    }
     if (sr != VK_SUCCESS) {
         rdna4_fence_give(fence);
         if (sr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(self, sr);
@@ -1295,6 +1385,8 @@ typedef struct {
     RDNA4CommandBuffer *cb;
     gm_cmd_sched_t     *sched;
     VkFence             activeFence;
+    VkSemaphore         extraWaitSem;
+    uint32_t            extraWaitKhandle;
 } gm_cb_radv_seg_ctx_t;
 
 static uint64_t gm_cb_next_tl_val(void *ctx, bool is_compute) {
@@ -1326,6 +1418,9 @@ static int gm_cb_submit_radv_seg_timeline(void *ctx,
             wsem = sc->sched->compute_timeline;
         } else if (waits[i].syncobj_handle == sc->sched->gfx_tl_khandle) {
             wsem = sc->sched->gfx_timeline;
+        } else if (sc->extraWaitKhandle != 0u &&
+                   waits[i].syncobj_handle == sc->extraWaitKhandle) {
+            wsem = sc->extraWaitSem;
         }
         if (wsem == VK_NULL_HANDLE) return -1;
         waitSems[nw] = wsem;
@@ -1784,12 +1879,41 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
                 _recording = NO;
                 _ended = YES;
             }
+            if (_core.ext_wait_count > 0u && RDNA4R.coreDev.vk.wait_semaphores) {
+                VkSemaphoreWaitInfo ewi = {
+                    .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+                    .semaphoreCount = _core.ext_wait_count,
+                    .pSemaphores = _core.ext_wait_sems,
+                    .pValues = _core.ext_wait_vals,
+                };
+                const uint64_t waitNs = rdna4_is_ws() ? UINT64_C(5000000000) : UINT64_C(30000000000);
+                VkResult ewr = RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &ewi, waitNs);
+                if (ewr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(self, ewr);
+            }
+            VkSemaphore azSem = VK_NULL_HANDLE;
+            uint64_t azVal = 0ull;
+            uint32_t azKh = 0u;
+            BOOL azNeedCpuDrain = NO;
+            const BOOL azHasGpuWait = rdna4_mem_zero_get_gpu_wait(&azSem, &azVal, &azKh, &azNeedCpuDrain);
+            if (!useGpuTl) {
+                if (azHasGpuWait || azNeedCpuDrain) rdna4_mem_zero_drain();
+            } else if (!azHasGpuWait && azNeedCpuDrain) {
+                rdna4_mem_zero_drain();
+            }
+
             gm_cb_seg_radv_ops_t radvOps;
             memset(&radvOps, 0, sizeof(radvOps));
             radvOps.ctx = &segCtx;
             radvOps.submit_radv_seg_fn = gm_cb_submit_radv_seg;
             radvOps.wait_radv_seg_fn = gm_cb_wait_radv_seg;
             if (useGpuTl) {
+                if (azHasGpuWait && azKh != 0u && azSem != VK_NULL_HANDLE && azVal != 0ull) {
+                    segCtx.extraWaitSem = azSem;
+                    segCtx.extraWaitKhandle = azKh;
+                    radvOps.initial_extra_wait_khandle = azKh;
+                    radvOps.initial_extra_wait_val = azVal;
+                    radvOps.initial_extra_wait_sem = azSem;
+                }
                 pthread_mutex_lock(&_q->_commitMu);
                 radvOps.gfx_tl_khandle = _q->_sched.gfx_tl_khandle;
                 radvOps.compute_tl_khandle = _q->_sched.compute_tl_khandle;
@@ -1801,7 +1925,12 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
             gm_pm4_status_t qst = gm_cb_seg_queue_execute(
                 &_segQueue, &RDNA4R.hotpathRouter, &radvOps, UINT64_C(5000000000));
             if (useGpuTl) {
-                if (qst == GM_PM4_OK) [self rdna4ChainIOSurfaceHandoff];
+                if (qst == GM_PM4_OK) {
+                    if (_segQueue.last_tl_valid) {
+                        [_q rdna4NoteQueueSubmittedCompute:_segQueue.last_tl_is_compute ? YES : NO];
+                    }
+                    [self rdna4ChainIOSurfaceHandoff];
+                }
                 pthread_mutex_unlock(&_q->_commitMu);
             }
             if (heldManagedSubmitMu) {
@@ -1866,12 +1995,37 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
                 pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
             }
 
-            /* Ensure any async recycled-VRAM zero-fills submitted on RDNA4R.q are visible before MEC compute runs. */
-            if (_core.uses_compute_queue) rdna4_mem_zero_drain();
+            const BOOL isEmptyCmd =
+                (_core.managed_init_cmd == VK_NULL_HANDLE &&
+                 _core.linear_init_cmd == VK_NULL_HANDLE &&
+                 _core.vk_cmd == VK_NULL_HANDLE &&
+                 !(_core.has_disp_copy && !_core.disp_copy_superseded && _core.disp_copy_cmd != VK_NULL_HANDLE));
+
+            /* Order async recycled-VRAM zero-fills on RDNA4R.q before MEC compute runs via GPU
+             * timeline wait (falling back to CPU drain on wait-slot overflow or missing timeline). */
+            if (_core.uses_compute_queue && !isEmptyCmd) {
+                VkSemaphore azSem = VK_NULL_HANDLE;
+                uint64_t azVal = 0ull;
+                BOOL needCpuDrain = NO;
+                if (rdna4_mem_zero_get_gpu_wait(&azSem, &azVal, NULL, &needCpuDrain)) {
+                    if (!gm_cb_add_ext_timeline_wait(&_core, azSem, azVal,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                            VK_PIPELINE_STAGE_TRANSFER_BIT |
+                            VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)) {
+                        rdna4_mem_zero_drain();
+                    }
+                } else if (needCpuDrain) {
+                    rdna4_mem_zero_drain();
+                }
+            }
 
             /* Serialize cross-queue wait sampling + gm_cmd_sched_submit + timeline FIFO enqueue
              * per RDNA4CommandQueue so Metal FIFO order is preserved across GFX + compute_q. */
             pthread_mutex_lock(&_q->_commitMu);
+            if (isEmptyCmd && [_q rdna4OrderLastWasCompute] &&
+                atomic_load_explicit(&_q->_sched.compute_signal_seq, memory_order_acquire) > 0ull) {
+                _core.uses_compute_queue = true;
+            }
             VkResult r = VK_SUCCESS;
             for (;;) {
                 if (!_core.uses_compute_queue) {

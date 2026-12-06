@@ -58,6 +58,12 @@ GARNET_INTERNAL_EXTERN VkResult rdna4_mem_alloc(uint32_t mt, VkMemoryRequirement
 GARNET_INTERNAL_EXTERN BOOL rdna4_mem_zero_reused(RDNA4Mem *m);
 GARNET_INTERNAL_EXTERN void rdna4_mem_zero_poll(void);
 GARNET_INTERNAL_EXTERN void rdna4_mem_zero_drain(void);
+/* Returns YES if caller must attach GPU timeline wait (*outSem, *outVal) (and optional *outKhandle).
+ * Sets *needCpuDrainOut = YES if pending fills exist without an exported GPU timeline (fail-closed). */
+GARNET_INTERNAL_EXTERN BOOL rdna4_mem_zero_get_gpu_wait(VkSemaphore *outSem,
+                                                        uint64_t *outVal,
+                                                        uint32_t *outKhandle,
+                                                        BOOL *needCpuDrainOut);
 GARNET_INTERNAL_EXTERN void rdna4_mem_free(RDNA4Mem *m);
 GARNET_INTERNAL_EXTERN BOOL rdna4_linimg_acquire(uint32_t sid, uint32_t w, uint32_t h,
                                                  uint32_t mtlFmt, uint32_t bpr,

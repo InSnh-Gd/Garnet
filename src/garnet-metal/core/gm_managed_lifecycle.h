@@ -111,6 +111,7 @@ typedef struct {
 
     /* Device-global Managed upload timeline & drain/submit serialization. */
     VkSemaphore              managed_timeline;
+    uint32_t                 managed_tl_khandle; /* Kernel timeline syncobj handle (0 if unavailable) */
     _Atomic uint64_t         managed_upload; /* Timeline value in bits 63:1, compute queue in bit 0. */
     _Atomic uint64_t         managed_completed_seq;
     _Atomic uint32_t         prep_active;

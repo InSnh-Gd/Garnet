@@ -1221,6 +1221,14 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     while (root && root->_parentTex) root = root->_parentTex;
     if ([_passAtts containsObject:t] || (root && [_passAtts containsObject:root])) return;
     RDNA4Texture *trk = root ? root : t;
+    if (trk->_shadowWaitSem != VK_NULL_HANDLE && trk->_shadowWaitVal != 0ull) {
+        [_cb rdna4AddExternalTimelineWait:trk->_shadowWaitSem
+                                    value:trk->_shadowWaitVal
+                                    stage:VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                          VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                                          VK_PIPELINE_STAGE_TRANSFER_BIT];
+        _ws2dCandidate = NO;
+    }
     const BOOL writable = rdna4_texture_shader_writable(t);
     if (writable) _hasStorageWrite = YES;
     const VkImageLayout semWant = writable
@@ -2958,6 +2966,16 @@ static VkPipelineStageFlags gm_mtl_render_stages_to_vk(MTLRenderStages stages, B
 - (void)rdna4Need:(RDNA4Texture *)t layout:(VkImageLayout)l {
     if (!t) return;
     [_cb rdna4Retain:t];
+    RDNA4Texture *root = t;
+    while (root && root->_parentTex) root = root->_parentTex;
+    if (root && root->_shadowWaitSem != VK_NULL_HANDLE && root->_shadowWaitVal != 0ull) {
+        [_cb rdna4AddExternalTimelineWait:root->_shadowWaitSem
+                                    value:root->_shadowWaitVal
+                                    stage:VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                          VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                                          VK_PIPELINE_STAGE_TRANSFER_BIT];
+        _ws2dCandidate = NO;
+    }
     if (_vkCmd != VK_NULL_HANDLE && t->_img != VK_NULL_HANDLE) {
         const VkImageLayout effLay = rdna4_use_layout(t, l);
         if (_inPass && t->_layout != effLay) [self rdna4EndPass];

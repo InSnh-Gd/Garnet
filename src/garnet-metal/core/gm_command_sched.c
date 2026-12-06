@@ -95,6 +95,25 @@ void gm_cb_mark_indirect_argbuf_or_rt(gm_cb_state_t *cb) {
     }
 }
 
+bool gm_cb_add_ext_timeline_wait(gm_cb_state_t *cb, VkSemaphore sem, uint64_t val,
+                                 VkPipelineStageFlags stage) {
+    if (!cb || sem == VK_NULL_HANDLE || val == 0ull) return true;
+    VkPipelineStageFlags eff_stage = stage ? stage : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    for (uint32_t i = 0u; i < cb->ext_wait_count; ++i) {
+        if (cb->ext_wait_sems[i] == sem) {
+            if (val > cb->ext_wait_vals[i]) cb->ext_wait_vals[i] = val;
+            cb->ext_wait_stages[i] |= eff_stage;
+            return true;
+        }
+    }
+    if (cb->ext_wait_count >= GM_CB_MAX_EXT_WAITS) return false;
+    cb->ext_wait_sems[cb->ext_wait_count] = sem;
+    cb->ext_wait_vals[cb->ext_wait_count] = val;
+    cb->ext_wait_stages[cb->ext_wait_count] = eff_stage;
+    cb->ext_wait_count++;
+    return true;
+}
+
 bool gm_cmd_sched_has_gpu_timeline_bridge(const gm_cmd_sched_t *s) {
     return s != NULL &&
            s->gfx_timeline != VK_NULL_HANDLE &&
@@ -378,6 +397,41 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
     if (cb->has_disp_copy && !cb->disp_copy_superseded && cb->disp_copy_cmd != VK_NULL_HANDLE)
         cmds[ncmds++] = cb->disp_copy_cmd;
 
+    /* Empty command buffers with no external waits do not submit a 0-CB wait/signal
+     * ioctl; they inherit the active queue's current timeline point and preserve FIFO order. */
+    if (ncmds == 0u && cb->ext_wait_count == 0u) {
+        uint64_t comp_cur = atomic_load_explicit(&s->compute_signal_seq, memory_order_acquire);
+        uint64_t gfx_cur  = atomic_load_explicit(&s->gfx_signal_seq, memory_order_acquire);
+        if (cb->uses_compute_queue) {
+            cb->signal_val = comp_cur ? comp_cur : cb->wait_compute_val;
+            if (cb->signal_val == 0ull && (gfx_cur || cb->wait_gfx_val)) {
+                cb->uses_compute_queue = false;
+                cb->signal_val = gfx_cur ? gfx_cur : cb->wait_gfx_val;
+            }
+        } else {
+            cb->signal_val = gfx_cur ? gfx_cur : cb->wait_gfx_val;
+            if (cb->signal_val == 0ull && (comp_cur || cb->wait_compute_val)) {
+                cb->uses_compute_queue = true;
+                cb->signal_val = comp_cur ? comp_cur : cb->wait_compute_val;
+            }
+        }
+        cb->submit_serial = s->pool ? gm_memory_pool_next_serial(s->pool) : cb->signal_val;
+        gm_cb_release_encode_refs(cb);
+        gm_mutex_lock(&s->sched_mu);
+        if (s->reserved_inflight > 0u) s->reserved_inflight--;
+        uint32_t tail_idx = (s->fifo_head + s->fifo_count) % GM_QPIPE_MAX_DEPTH;
+        cb->retired = false;
+        s->fifo[tail_idx] = cb;
+        s->fifo_retired[tail_idx] = false;
+        s->fifo_count++;
+        s->cur_inflight = s->fifo_count;
+        cb->status = GM_CB_STATUS_SCHEDULED;
+        s->cblog.cur.submitted++;
+        gm_mutex_unlock(&s->sched_mu);
+        gm_mutex_unlock(qmu);
+        return VK_SUCCESS;
+    }
+
     uint64_t sig_val = cb->uses_compute_queue
         ? (atomic_fetch_add_explicit(&s->compute_signal_seq, 1ull, memory_order_acq_rel) + 1ull)
         : (atomic_fetch_add_explicit(&s->gfx_signal_seq, 1ull, memory_order_acq_rel) + 1ull);
@@ -430,9 +484,9 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
         }
     }
 
-    VkSemaphore wait_sems[3];
-    uint64_t wait_vals[3];
-    VkPipelineStageFlags wait_stages[3];
+    VkSemaphore wait_sems[8];
+    uint64_t wait_vals[8];
+    VkPipelineStageFlags wait_stages[8];
     uint32_t nwaits = 0u;
     if (cb->wait_gfx_val > 0ull && s->gfx_timeline != VK_NULL_HANDLE) {
         wait_sems[nwaits] = s->gfx_timeline;
@@ -453,6 +507,24 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
             ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
                VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)
             : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        nwaits++;
+    }
+    for (uint32_t i = 0u; i < cb->ext_wait_count && nwaits < 8u; ++i) {
+        if (cb->ext_wait_sems[i] == VK_NULL_HANDLE || cb->ext_wait_vals[i] == 0ull) continue;
+        VkPipelineStageFlags st = cb->ext_wait_stages[i]
+            ? cb->ext_wait_stages[i]
+            : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        if (cb->uses_compute_queue) {
+            st &= ~(VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+                    VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                    VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
+            if (st == 0u) st = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        }
+        wait_sems[nwaits] = cb->ext_wait_sems[i];
+        wait_vals[nwaits] = cb->ext_wait_vals[i];
+        wait_stages[nwaits] = st;
         nwaits++;
     }
 

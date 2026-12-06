@@ -87,6 +87,12 @@ void gm_managed_mgr_init(gm_managed_mgr_t *mgr,
         VkSemaphore sem = VK_NULL_HANDLE;
         if (vkd->vk.create_semaphore(vkd->dev, &sci, NULL, &sem) == VK_SUCCESS) {
             mgr->managed_timeline = sem;
+            if (vkd->vk.radv_export_timeline_syncobj_v1) {
+                uint32_t kh = 0u;
+                if (vkd->vk.radv_export_timeline_syncobj_v1(vkd->dev, sem, &kh) == 0 && kh != 0u) {
+                    mgr->managed_tl_khandle = kh;
+                }
+            }
         }
     }
 

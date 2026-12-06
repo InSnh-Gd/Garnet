@@ -19,6 +19,7 @@ extern "C" {
 #endif
 
 #define GM_CB_MAX_TOUCHED_INLINE 32u
+#define GM_CB_MAX_EXT_WAITS      5u /* 3 internal (gfx+compute+managed) + 5 external = 8 == RDNA4N_TIMELINE_MAX_DEPS */
 #define GM_CBLOG_RING_CAP        64u
 #define GM_QPIPE_MAX_DEPTH       16u
 #define GM_SERIAL_QUEUE_KILL     "/private/tmp/garnet-serial-queue"
@@ -94,6 +95,12 @@ typedef struct gm_cb_state {
     uint64_t           wait_managed_val;
     uint64_t           signal_val;
 
+    /* External GPU timeline waits (e.g., cross-session shadow fences, async-zero timeline). */
+    VkSemaphore          ext_wait_sems[GM_CB_MAX_EXT_WAITS];
+    uint64_t             ext_wait_vals[GM_CB_MAX_EXT_WAITS];
+    VkPipelineStageFlags ext_wait_stages[GM_CB_MAX_EXT_WAITS];
+    uint32_t             ext_wait_count;
+
     /* Optional linear-image PREINITIALIZED -> GENERAL preamble submitted with managed_init_cmd + vk_cmd. */
     VkCommandBuffer    linear_init_cmd;
 } gm_cb_state_t;
@@ -142,6 +149,8 @@ void gm_cb_fail(gm_cb_state_t *cb, int err_code);
 bool gm_cb_touch_managed(gm_cb_state_t *cb, gm_managed_buf_t *buf);
 void gm_cb_mark_global_managed_drain(gm_cb_state_t *cb);
 void gm_cb_mark_indirect_argbuf_or_rt(gm_cb_state_t *cb);
+bool gm_cb_add_ext_timeline_wait(gm_cb_state_t *cb, VkSemaphore sem, uint64_t val,
+                                 VkPipelineStageFlags stage);
 bool gm_cmd_sched_has_gpu_timeline_bridge(const gm_cmd_sched_t *s);
 
 /* IOSurface write registration: sets schedule_after_publish = true for BOTH linear & copy-back. */

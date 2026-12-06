@@ -147,6 +147,8 @@ typedef int (*gm_radv_export_compute_pm4_v1_fn)(VkDevice device, VkPipeline pipe
                                                 radv_darwin_compute_pm4_v1 *out);
 typedef int (*gm_radv_export_timeline_syncobj_v1_fn)(VkDevice device, VkSemaphore semaphore,
                                                      uint32_t *out_syncobj_handle);
+typedef int (*gm_radv_import_timeline_syncobj_v1_fn)(VkDevice device, uint64_t export_token,
+                                                     VkSemaphore *out_semaphore);
 typedef int (*gm_radv_submit_compute_pm4_v1_fn)(VkDevice device, VkQueue queue,
                                                 const radv_darwin_pm4_submit_v1 *req);
 typedef int (*gm_radv_wait_seqno_v1_fn)(VkDevice device, uint32_t queue_class,

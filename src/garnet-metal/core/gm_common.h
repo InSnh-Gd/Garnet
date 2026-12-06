@@ -374,6 +374,7 @@ typedef struct gm_vk_dispatch {
     void (*radv_set_service_class)(const char *service_class);
     gm_radv_export_compute_pm4_v1_fn       radv_export_compute_pm4_v1;
     gm_radv_export_timeline_syncobj_v1_fn  radv_export_timeline_syncobj_v1;
+    gm_radv_import_timeline_syncobj_v1_fn  radv_import_timeline_syncobj_v1;
     gm_radv_submit_compute_pm4_v1_fn       radv_submit_compute_pm4_v1;
     gm_radv_wait_seqno_v1_fn               radv_wait_seqno_v1;
 } gm_vk_dispatch_t;

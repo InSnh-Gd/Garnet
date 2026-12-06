@@ -1,10 +1,11 @@
 /*
  * garnet_surface.m - Production ObjC ABI shell over core/gm_surface_display:
- * WindowServer OPTIMAL VRAM surface pool (gm_vram_surf_cache_t), Tier 2 opt-in
- * Shared VRAM Shadow consumer (selectors 44/45 with 50 ms quiescence & capture
- * exclusion fallback), IOSurface import & linear VkImage cache (gm_impcache_t),
- * resource ledger (gm_ledger_t), multi-slot display flip state machine
- * (gm_dispflip_t), and adaptive Present Hold.
+ * WindowServer OPTIMAL VRAM surface pool (gm_vram_surf_cache_t), Tier 2 Full-BAR
+ * Shared VRAM Shadow consumer (same-session RADV selectors 44/45 with atomic 64 B
+ * bind metadata, GPU timeline fence cache, 50 ms quiescence & capture exclusion),
+ * IOSurface import & linear VkImage cache (gm_impcache_t), resource ledger
+ * (gm_ledger_t), multi-slot display flip state machine (gm_dispflip_t), and
+ * adaptive Present Hold.
  */
 #include "garnet_metal_internal.h"
 #include "garnet_commands_internal.h"
@@ -14,13 +15,27 @@
 #include "garnet_hdr_pq.h"
 #include <IOSurface/IOSurface.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
 #include <unistd.h>
+
+typedef int (*gm_radv_rdna4n_call_fn)(VkDevice device,
+                                      uint32_t sel,
+                                      const uint64_t *sin,
+                                      uint32_t nsin,
+                                      const void *stin,
+                                      size_t stinsz,
+                                      uint64_t *sout,
+                                      uint32_t *nsout,
+                                      void *stout,
+                                      size_t *stoutsz);
 
 typedef VkResult (*gm_radv_import_shadow_bo_fn)(VkDevice device,
                                                 uint32_t bo_handle,
                                                 uint64_t bo_size,
                                                 VkDeviceMemory *out_mem);
+
+#define GM_SHADOW_FENCE_CACHE_CAP 32u
 
 typedef struct {
     bool           occupied;
@@ -29,106 +44,212 @@ typedef struct {
     VkDeviceMemory mem;
 } gm_shadow_import_slot_t;
 
-static gm_vram_surf_cache_t    g_vsCache;
-static gm_impcache_t           g_impCache;
-static gm_ledger_t             g_ledger;
-static gm_dispflip_t           g_dispFlip;
-static pthread_mutex_t         g_surfMu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t         g_shadowIoMu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_once_t          g_surfOnce = PTHREAD_ONCE_INIT;
-static io_connect_t            g_shadowConn = IO_OBJECT_NULL;
-static bool                    g_shadowConnTried = false;
-static uint32_t                g_shadowInfoFlags = 0u;
-static uint32_t                g_shadowVramPressure = 0u;
+typedef struct {
+    bool        occupied;
+    uint64_t    export_token;
+    VkSemaphore sem;
+    uint64_t    last_use;
+} gm_shadow_fence_slot_t;
+
+typedef struct gm_shadow_fence_reap {
+    uint64_t                     export_token;
+    VkSemaphore                  sem;
+    bool                         canceled;
+    struct gm_shadow_fence_reap *next;
+} gm_shadow_fence_reap_t;
+
+static gm_vram_surf_cache_t       g_vsCache;
+static gm_impcache_t              g_impCache;
+static gm_ledger_t                g_ledger;
+static gm_dispflip_t              g_dispFlip;
+static pthread_mutex_t            g_surfMu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t             g_surfOnce = PTHREAD_ONCE_INIT;
+static gm_radv_rdna4n_call_fn     g_radvRdna4nCall = NULL;
 static gm_radv_import_shadow_bo_fn g_radvImportShadowBo = NULL;
-static gm_shadow_import_slot_t g_shadowImports[GM_VS_CACHE_CAP];
+static gm_shadow_import_slot_t    g_shadowImports[GM_VS_CACHE_CAP];
 
-static io_connect_t gm_shadow_ensure_conn_locked(void) {
-    if (g_shadowConn != IO_OBJECT_NULL) return g_shadowConn;
-    if (g_shadowConnTried) return IO_OBJECT_NULL;
-    g_shadowConnTried = true;
+static pthread_mutex_t            g_shadowFenceImportMu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t            g_shadowFenceMu = PTHREAD_MUTEX_INITIALIZER;
+static gm_shadow_fence_slot_t     g_shadowFenceCache[GM_SHADOW_FENCE_CACHE_CAP];
+static uint64_t                   g_shadowFenceClock = 0ull;
+static gm_shadow_fence_reap_t    *g_shadowFencePendingReap = NULL;
 
-    static const char *const kServices[] = { "GarnetDriver", "GarnetAccelerator" };
-    io_connect_t conn = IO_OBJECT_NULL;
-    for (size_t i = 0u; i < 2u && conn == IO_OBJECT_NULL; ++i) {
-        io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching(kServices[i]));
-        if (svc == IO_OBJECT_NULL) continue;
-        io_connect_t cand = IO_OBJECT_NULL;
-        kern_return_t kr = IOServiceOpen(svc, mach_task_self(), GARNETN_UC_TYPE, &cand);
-        IOObjectRelease(svc);
-        if (kr == KERN_SUCCESS && cand != IO_OBJECT_NULL) {
-            conn = cand;
+static void *gm_scanout_radv_dlhandle(void);
+
+static void gm_shadow_fence_reap_cb(void *arg) {
+    gm_shadow_fence_reap_t *node = (gm_shadow_fence_reap_t *)arg;
+    if (!node) return;
+    VkSemaphore toDestroy = VK_NULL_HANDLE;
+    pthread_mutex_lock(&g_shadowFenceMu);
+    if (!node->canceled) {
+        gm_shadow_fence_reap_t **pp = &g_shadowFencePendingReap;
+        while (*pp) {
+            if (*pp == node) {
+                *pp = node->next;
+                break;
+            }
+            pp = &(*pp)->next;
+        }
+        toDestroy = node->sem;
+    }
+    pthread_mutex_unlock(&g_shadowFenceMu);
+    if (toDestroy != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.destroy_semaphore) {
+        RDNA4R.coreDev.vk.destroy_semaphore(RDNA4R.dev, toDestroy, NULL);
+    }
+    free(node);
+}
+
+static bool gm_shadow_fence_insert_locked(uint64_t token,
+                                          VkSemaphore sem,
+                                          gm_shadow_fence_reap_t **evictOut) {
+    if (evictOut) *evictOut = NULL;
+    int freeIdx = -1;
+    int lruIdx = 0;
+    uint64_t oldest = UINT64_MAX;
+    for (uint32_t i = 0u; i < GM_SHADOW_FENCE_CACHE_CAP; ++i) {
+        if (!g_shadowFenceCache[i].occupied) {
+            if (freeIdx < 0) freeIdx = (int)i;
+            continue;
+        }
+        if (g_shadowFenceCache[i].last_use < oldest) {
+            oldest = g_shadowFenceCache[i].last_use;
+            lruIdx = (int)i;
         }
     }
-    if (conn == IO_OBJECT_NULL) return IO_OBJECT_NULL;
+    int slot = freeIdx;
+    if (slot < 0) {
+        gm_shadow_fence_reap_t *node = (gm_shadow_fence_reap_t *)malloc(sizeof(*node));
+        if (!node) return false;
+        node->export_token = g_shadowFenceCache[lruIdx].export_token;
+        node->sem = g_shadowFenceCache[lruIdx].sem;
+        node->canceled = false;
+        node->next = g_shadowFencePendingReap;
+        g_shadowFencePendingReap = node;
+        if (evictOut) *evictOut = node;
+        slot = lruIdx;
+    }
+    g_shadowFenceCache[slot] = (gm_shadow_fence_slot_t){
+        .occupied = true,
+        .export_token = token,
+        .sem = sem,
+        .last_use = ++g_shadowFenceClock,
+    };
+    return true;
+}
 
-    uint64_t helloIn[2] = { RDNA4N_ABI_VERSION, RDNA4N_HELLO_F_MINOR };
-    uint64_t helloOut[4] = { 0, 0, 0, 0 };
-    uint32_t helloOutCnt = 4u;
-    kern_return_t kr = IOConnectCallScalarMethod(conn, RDNA4N_SEL_HELLO,
-                                                 helloIn, 2u, helloOut, &helloOutCnt);
-    if (kr != KERN_SUCCESS || helloOutCnt < 4u ||
-        (uint32_t)(helloOut[0] & 0xFFFFu) != RDNA4N_ABI_VERSION ||
-        helloOut[3] > 15ull) {
-        IOServiceClose(conn);
-        return IO_OBJECT_NULL;
+static void gm_shadow_fence_defer_reap(gm_shadow_fence_reap_t *evictNode) {
+    if (!evictNode) return;
+    /* Retire after submitted_serial + 1 so any currently encoding CB holding sem finishes first. */
+    uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire) + 1ull;
+    gm_memory_pool_defer_callback(&RDNA4P.core, gm_shadow_fence_reap_cb, evictNode, ser);
+}
+
+static VkSemaphore gm_shadow_fence_lookup_or_import(uint64_t token) {
+    if (token == 0ull || !RDNA4R.ok) return VK_NULL_HANDLE;
+
+    /* Fast path: O(1) active cache hit (steady state is 1 persistent timeline per swapchain). */
+    pthread_mutex_lock(&g_shadowFenceMu);
+    for (uint32_t i = 0u; i < GM_SHADOW_FENCE_CACHE_CAP; ++i) {
+        if (g_shadowFenceCache[i].occupied && g_shadowFenceCache[i].export_token == token) {
+            g_shadowFenceCache[i].last_use = ++g_shadowFenceClock;
+            VkSemaphore hit = g_shadowFenceCache[i].sem;
+            pthread_mutex_unlock(&g_shadowFenceMu);
+            return hit;
+        }
+    }
+    pthread_mutex_unlock(&g_shadowFenceMu);
+
+    /* Slow path: serialize miss/revival/import so two threads never race with -EEXIST. */
+    gm_shadow_fence_reap_t *evictNode = NULL;
+    pthread_mutex_lock(&g_shadowFenceImportMu);
+    pthread_mutex_lock(&g_shadowFenceMu);
+    for (uint32_t i = 0u; i < GM_SHADOW_FENCE_CACHE_CAP; ++i) {
+        if (g_shadowFenceCache[i].occupied && g_shadowFenceCache[i].export_token == token) {
+            g_shadowFenceCache[i].last_use = ++g_shadowFenceClock;
+            VkSemaphore hit = g_shadowFenceCache[i].sem;
+            pthread_mutex_unlock(&g_shadowFenceMu);
+            pthread_mutex_unlock(&g_shadowFenceImportMu);
+            return hit;
+        }
+    }
+    /* Check pending-reap list before calling TIMELINE_IMPORT: revive existing VkSemaphore to
+     * avoid -EEXIST against a still-registered deduplicated kernel timeline handle. */
+    for (gm_shadow_fence_reap_t **pp = &g_shadowFencePendingReap; *pp; pp = &(*pp)->next) {
+        gm_shadow_fence_reap_t *node = *pp;
+        if (!node->canceled && node->export_token == token && node->sem != VK_NULL_HANDLE) {
+            VkSemaphore revived = node->sem;
+            /* Unlink node BEFORE insert_locked, which may prepend an eviction node to head. */
+            *pp = node->next;
+            node->next = NULL;
+            if (!gm_shadow_fence_insert_locked(token, revived, &evictNode)) {
+                node->next = g_shadowFencePendingReap;
+                g_shadowFencePendingReap = node;
+                pthread_mutex_unlock(&g_shadowFenceMu);
+                pthread_mutex_unlock(&g_shadowFenceImportMu);
+                return VK_NULL_HANDLE;
+            }
+            node->canceled = true;
+            pthread_mutex_unlock(&g_shadowFenceMu);
+            pthread_mutex_unlock(&g_shadowFenceImportMu);
+            gm_shadow_fence_defer_reap(evictNode);
+            return revived;
+        }
+    }
+    pthread_mutex_unlock(&g_shadowFenceMu);
+
+    if (!RDNA4R.coreDev.vk.radv_import_timeline_syncobj_v1) {
+        pthread_mutex_unlock(&g_shadowFenceImportMu);
+        return VK_NULL_HANDLE;
     }
 
-    struct rdna4n_info info;
-    memset(&info, 0, sizeof(info));
-    size_t infoSz = sizeof(info);
-    kr = IOConnectCallStructMethod(conn, RDNA4N_SEL_QUERYINFO,
-                                   NULL, 0u, &info, &infoSz);
-    if (kr != KERN_SUCCESS || infoSz != sizeof(info) ||
-        (info.flags & RDNA4N_CAP_IOSURF_SHADOW) == 0u) {
-        IOServiceClose(conn);
-        return IO_OBJECT_NULL;
+    VkSemaphore imported = VK_NULL_HANDLE;
+    int rc = RDNA4R.coreDev.vk.radv_import_timeline_syncobj_v1(RDNA4R.dev, token, &imported);
+    if (rc != 0 || imported == VK_NULL_HANDLE) {
+        pthread_mutex_unlock(&g_shadowFenceImportMu);
+        return VK_NULL_HANDLE;
     }
-    g_shadowInfoFlags = info.flags;
-    g_shadowVramPressure = (info.flags & RDNA4N_CAP_VRAM_PRESSURE)
-                               ? info.vram_pressure_level
-                               : RDNA4N_VRAM_PRESSURE_NORMAL;
 
-    g_shadowConn = conn;
-    return g_shadowConn;
+    pthread_mutex_lock(&g_shadowFenceMu);
+    bool stored = gm_shadow_fence_insert_locked(token, imported, &evictNode);
+    pthread_mutex_unlock(&g_shadowFenceMu);
+    pthread_mutex_unlock(&g_shadowFenceImportMu);
+
+    if (!stored) {
+        if (RDNA4R.coreDev.vk.destroy_semaphore) {
+            RDNA4R.coreDev.vk.destroy_semaphore(RDNA4R.dev, imported, NULL);
+        }
+        return VK_NULL_HANDLE;
+    }
+    gm_shadow_fence_defer_reap(evictNode);
+    return imported;
 }
 
 static int gm_shadow_io_seed(void *ctx,
                              const struct garnet_iosurf_shadow_seed_in *in,
                              struct garnet_iosurf_shadow_seed_out *out) {
     (void)ctx;
-    if (!in || !out) return (int)kIOReturnBadArgument;
-    pthread_mutex_lock(&g_shadowIoMu);
-    io_connect_t conn = gm_shadow_ensure_conn_locked();
-    if (conn == IO_OBJECT_NULL) {
-        pthread_mutex_unlock(&g_shadowIoMu);
-        return (int)kIOReturnNotReady;
-    }
+    if (!in || !out) return -EINVAL;
+    if (!RDNA4R.ok || RDNA4R.dev == VK_NULL_HANDLE || !g_radvRdna4nCall) return -ENOSYS;
     size_t outSz = sizeof(*out);
-    kern_return_t kr = IOConnectCallStructMethod(conn, RDNA4N_SEL_IOSURF_SHADOW_SEED,
-                                                 in, sizeof(*in), out, &outSz);
-    pthread_mutex_unlock(&g_shadowIoMu);
-    if (kr != KERN_SUCCESS) return (int)kr;
-    return (outSz == sizeof(*out)) ? 0 : (int)kIOReturnIPCError;
+    int rc = g_radvRdna4nCall(RDNA4R.dev, RDNA4N_SEL_IOSURF_SHADOW_SEED,
+                              NULL, 0u, in, sizeof(*in),
+                              NULL, NULL, out, &outSz);
+    if (rc != 0) return rc;
+    return (outSz == sizeof(*out)) ? 0 : -EIO;
 }
 
 static int gm_shadow_io_bind(void *ctx,
                              const struct garnet_iosurf_shadow_bind_in *in,
-                             struct garnet_iosurf_shadow_bind_out *out) {
+                             gm_shadow_bind_out_v2_t *out) {
     (void)ctx;
-    if (!in || !out) return (int)kIOReturnBadArgument;
-    pthread_mutex_lock(&g_shadowIoMu);
-    io_connect_t conn = gm_shadow_ensure_conn_locked();
-    if (conn == IO_OBJECT_NULL) {
-        pthread_mutex_unlock(&g_shadowIoMu);
-        return (int)kIOReturnNotReady;
-    }
+    if (!in || !out) return -EINVAL;
+    if (!RDNA4R.ok || RDNA4R.dev == VK_NULL_HANDLE || !g_radvRdna4nCall) return -ENOSYS;
     size_t outSz = sizeof(*out);
-    kern_return_t kr = IOConnectCallStructMethod(conn, RDNA4N_SEL_IOSURF_SHADOW_BIND,
-                                                 in, sizeof(*in), out, &outSz);
-    pthread_mutex_unlock(&g_shadowIoMu);
-    if (kr != KERN_SUCCESS) return (int)kr;
-    return (outSz == sizeof(*out)) ? 0 : (int)kIOReturnIPCError;
+    int rc = g_radvRdna4nCall(RDNA4R.dev, RDNA4N_SEL_IOSURF_SHADOW_BIND,
+                              NULL, 0u, in, sizeof(*in),
+                              NULL, NULL, out, &outSz);
+    if (rc != 0) return rc;
+    return (outSz == sizeof(*out)) ? 0 : -EIO;
 }
 
 static VkResult gm_shadow_import_bo(void *ctx,
@@ -137,30 +258,22 @@ static VkResult gm_shadow_import_bo(void *ctx,
                                     uint32_t width,
                                     uint32_t height,
                                     uint32_t mtl_fmt,
+                                    uint32_t expected_bytes_per_row,
                                     VkImage *out_img) {
     (void)ctx;
     if (out_img) *out_img = VK_NULL_HANDLE;
     if (!RDNA4R.ok || bo_handle == 0u || bo_size == 0u || !out_img) {
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (!g_radvImportShadowBo) {
-        g_radvImportShadowBo = (gm_radv_import_shadow_bo_fn)dlsym(
-            RTLD_DEFAULT, "radv_darwin_import_shadow_bo");
-    }
-    if (!g_radvImportShadowBo || !RDNA4R.coreDev.vk.create_image ||
-        !RDNA4R.coreDev.vk.bind_image_memory) {
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    if (!g_radvImportShadowBo || !vk->create_image || !vk->bind_image_memory ||
+        !vk->get_image_subresource_layout) {
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
 
     const RDNA4Fmt *fmt = rdna4_fmt(mtl_fmt);
     if (!fmt || fmt->blockDim != 1u || gm_fmt_is_depth_stencil(mtl_fmt)) {
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    }
-
-    VkDeviceMemory mem = VK_NULL_HANDLE;
-    VkResult r = g_radvImportShadowBo(RDNA4R.dev, bo_handle, bo_size, &mem);
-    if (r != VK_SUCCESS || mem == VK_NULL_HANDLE) {
-        return (r != VK_SUCCESS) ? r : VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
 
     VkImageCreateInfo ici = {
@@ -177,21 +290,90 @@ static VkResult gm_shadow_import_bo(void *ctx,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
     VkImage img = VK_NULL_HANDLE;
-    r = RDNA4R.coreDev.vk.create_image(RDNA4R.dev, &ici, NULL, &img);
-    if (r != VK_SUCCESS) {
-        if (RDNA4R.coreDev.vk.free_memory) {
-            RDNA4R.coreDev.vk.free_memory(RDNA4R.dev, mem, NULL);
-        }
-        return r;
+    VkResult r = vk->create_image(RDNA4R.dev, &ici, NULL, &img);
+    if (r != VK_SUCCESS || img == VK_NULL_HANDLE) {
+        return (r != VK_SUCCESS) ? r : VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
-    r = RDNA4R.coreDev.vk.bind_image_memory(RDNA4R.dev, img, mem, 0u);
+
+    VkSubresourceLayout sl;
+    memset(&sl, 0, sizeof(sl));
+    VkImageSubresource sr = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u };
+    vk->get_image_subresource_layout(RDNA4R.dev, img, &sr, &sl);
+    VkMemoryRequirements mr;
+    memset(&mr, 0, sizeof(mr));
+    rdna4_requirements2(VK_NULL_HANDLE, img, &mr, NULL, NULL, YES);
+
+    /* If default linear row pitch differs from producer's 256B-aligned shadow pitch,
+     * recreate with explicit DRM_FORMAT_MOD_LINEAR (modifier 0) and exact rowPitch. */
+    if (expected_bytes_per_row != 0u && sl.rowPitch != (VkDeviceSize)expected_bytes_per_row &&
+        (expected_bytes_per_row & 255u) == 0u && RDNA4R.drmModExt &&
+        vk->get_pd_image_format_properties2) {
+        VkPhysicalDeviceImageDrmFormatModifierInfoEXT modQuery = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+            .drmFormatModifier = 0ull,
+            .sharingMode = ici.sharingMode,
+        };
+        VkPhysicalDeviceImageFormatInfo2 fmtQuery = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+            .pNext = &modQuery,
+            .format = ici.format,
+            .type = ici.imageType,
+            .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+            .usage = ici.usage,
+            .flags = ici.flags,
+        };
+        VkImageFormatProperties2 fmtProps = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+        };
+        VkResult mqr = vk->get_pd_image_format_properties2(RDNA4R.pd, &fmtQuery, &fmtProps);
+        if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
+        img = VK_NULL_HANDLE;
+        if (mqr == VK_SUCCESS) {
+            VkSubresourceLayout planeLayout = {
+                .offset = 0u,
+                .size = 0u,
+                .rowPitch = (VkDeviceSize)expected_bytes_per_row,
+            };
+            VkImageDrmFormatModifierExplicitCreateInfoEXT modInfo = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+                .drmFormatModifier = 0ull,
+                .drmFormatModifierPlaneCount = 1u,
+                .pPlaneLayouts = &planeLayout,
+            };
+            VkImageCreateInfo explicitIc = ici;
+            explicitIc.pNext = &modInfo;
+            explicitIc.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+            if (vk->create_image(RDNA4R.dev, &explicitIc, NULL, &img) == VK_SUCCESS &&
+                img != VK_NULL_HANDLE) {
+                VkImageSubresource explicitSr = { VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, 0u, 0u };
+                memset(&sl, 0, sizeof(sl));
+                vk->get_image_subresource_layout(RDNA4R.dev, img, &explicitSr, &sl);
+                memset(&mr, 0, sizeof(mr));
+                rdna4_requirements2(VK_NULL_HANDLE, img, &mr, NULL, NULL, YES);
+            }
+        }
+    }
+
+    if (img == VK_NULL_HANDLE || sl.offset != 0u ||
+        (expected_bytes_per_row != 0u && sl.rowPitch != (VkDeviceSize)expected_bytes_per_row) ||
+        mr.size == 0u || mr.size > bo_size || mr.alignment > 65536u) {
+        if (img != VK_NULL_HANDLE && vk->destroy_image) {
+            vk->destroy_image(RDNA4R.dev, img, NULL);
+        }
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    r = g_radvImportShadowBo(RDNA4R.dev, bo_handle, bo_size, &mem);
+    if (r != VK_SUCCESS || mem == VK_NULL_HANDLE) {
+        if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
+        return (r != VK_SUCCESS) ? r : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+
+    r = vk->bind_image_memory(RDNA4R.dev, img, mem, 0u);
     if (r != VK_SUCCESS) {
-        if (RDNA4R.coreDev.vk.destroy_image) {
-            RDNA4R.coreDev.vk.destroy_image(RDNA4R.dev, img, NULL);
-        }
-        if (RDNA4R.coreDev.vk.free_memory) {
-            RDNA4R.coreDev.vk.free_memory(RDNA4R.dev, mem, NULL);
-        }
+        if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
+        if (vk->free_memory) vk->free_memory(RDNA4R.dev, mem, NULL);
         return r;
     }
 
@@ -209,12 +391,8 @@ static VkResult gm_shadow_import_bo(void *ctx,
     }
     pthread_mutex_unlock(&g_surfMu);
     if (!stored) {
-        if (RDNA4R.coreDev.vk.destroy_image) {
-            RDNA4R.coreDev.vk.destroy_image(RDNA4R.dev, img, NULL);
-        }
-        if (RDNA4R.coreDev.vk.free_memory) {
-            RDNA4R.coreDev.vk.free_memory(RDNA4R.dev, mem, NULL);
-        }
+        if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
+        if (vk->free_memory) vk->free_memory(RDNA4R.dev, mem, NULL);
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
 
@@ -253,18 +431,34 @@ static void gm_surface_init_once(void) {
     bool vsKill = (access("/private/tmp/garnet-no-vram-surf", F_OK) == 0);
     gm_vs_cache_init(&g_vsCache, &RDNA4R.coreDev, &RDNA4P.core, isWs, vsKill);
 
-    /* Tier 2 Shared VRAM Shadow consumer: strictly opt-in (default OFF; ABI 2.0 multi-consumer). */
+    /* Resolve RADV same-session shadow symbols once from RADV's RTLD_LOCAL library handle. */
+    void *radvLib = gm_scanout_radv_dlhandle();
+    g_radvRdna4nCall = (gm_radv_rdna4n_call_fn)dlsym(radvLib, "radv_darwin_rdna4n_call");
+    g_radvImportShadowBo = (gm_radv_import_shadow_bo_fn)dlsym(radvLib, "radv_darwin_import_shadow_bo");
+
+    /* Tier 2 Shared VRAM Shadow consumer: default ON for Full-BAR WindowServer with GPU timeline
+     * fence handoff; Small-BAR stays Tier 1 iosurface, and non-WS multi-consumer remains opt-in. */
     const char *presentModeEnv = getenv("GARNET_WSI_PRESENT_MODE");
     const char *consumerEnv = getenv("GARNET_WSI_VRAM_SHADOW_CONSUMER");
+    const char *zeroCopyEnv = getenv("GARNET_WSI_ZERO_COPY");
     const char *forceDramEnv = getenv("GARNET_WSI_FORCE_DRAM_SYNC");
     const bool forceDram = gm_vs_force_dram_sync_active(forceDramEnv);
-    const bool multiConsCap = RDNA4R.grntProbe.has_iosurf_multi_cons ||
-                              ((g_shadowInfoFlags & RDNA4N_CAP_IOSURF_MULTI_CONS) != 0u);
+    const bool fullBar = RDNA4R.coreDev.bar.full_bar;
+    const bool hasShadowCap = RDNA4R.grntProbe.has_iosurf_shadow &&
+                              g_radvRdna4nCall != NULL &&
+                              g_radvImportShadowBo != NULL;
+    const bool hasTimelineBridge = RDNA4R.grntProbe.has_timeline_syncobj &&
+                                   RDNA4R.coreDev.feats.timeline_semaphore &&
+                                   RDNA4R.coreDev.vk.radv_import_timeline_syncobj_v1 != NULL;
+    const bool multiConsCap = RDNA4R.grntProbe.has_iosurf_multi_cons &&
+                              hasShadowCap && hasTimelineBridge;
     const bool explicitOptIn = (presentModeEnv && strcmp(presentModeEnv, "vram-shadow") == 0) ||
                                (consumerEnv && strcmp(consumerEnv, "1") == 0);
-    const bool shadowOn = gm_vs_shadow_consumer_enabled(isWs, vsKill, presentModeEnv,
-                                                        consumerEnv, forceDramEnv) ||
-                          (!isWs && !vsKill && multiConsCap && !forceDram && explicitOptIn);
+    const bool shadowOn = gm_vs_shadow_consumer_enabled_v2(isWs, vsKill, fullBar,
+                                                           hasShadowCap, hasTimelineBridge,
+                                                           presentModeEnv, consumerEnv,
+                                                           zeroCopyEnv, forceDramEnv) ||
+                          (!isWs && !vsKill && fullBar && multiConsCap && !forceDram && explicitOptIn);
     gm_vs_shadow_ops_t shadowOps = {
         .ctx = NULL,
         .shadow_seed = gm_shadow_io_seed,
@@ -276,7 +470,7 @@ static void gm_surface_init_once(void) {
     gm_vs_cache_set_vram_pressure(&g_vsCache,
                                   RDNA4R.vramPressure.supported
                                       ? RDNA4R.vramPressure.level
-                                      : g_shadowVramPressure);
+                                      : RDNA4N_VRAM_PRESSURE_NORMAL);
 
     gm_impcache_init(&g_impCache, &RDNA4R.coreDev, isWs, 0u);
     gm_ledger_init(&g_ledger);
@@ -285,6 +479,26 @@ static void gm_surface_init_once(void) {
 
 static bool gm_surface_readback_opt_to_ios(const gm_vram_surf_entry_t *e) {
     if (!e || !e->iosurface_id || e->opt_img == VK_NULL_HANDLE || !RDNA4R.ok) return false;
+    /* Ensure producer GPU copy into VRAM shadow has completed before reading back to host DRAM. */
+    if (e->is_shadow_ro && e->shadow_fence_token != 0ull && e->shadow_fence_value != 0ull) {
+        VkSemaphore wsem = gm_shadow_fence_lookup_or_import(e->shadow_fence_token);
+        if (wsem == VK_NULL_HANDLE || !RDNA4R.coreDev.vk.wait_semaphores) {
+            return false;
+        }
+        uint64_t waitVal = e->shadow_fence_value;
+        VkSemaphoreWaitInfo wi = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            .semaphoreCount = 1u,
+            .pSemaphores = &wsem,
+            .pValues = &waitVal,
+        };
+        const uint64_t waitNs = rdna4_is_ws() ? UINT64_C(2000000000) : UINT64_C(5000000000);
+        VkResult wr = RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &wi, waitNs);
+        if (wr != VK_SUCCESS) {
+            if (wr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(nil, wr);
+            return false;
+        }
+    }
     IOSurfaceRef surf = IOSurfaceLookup(e->iosurface_id);
     if (!surf) return false;
     const RDNA4Fmt *f = rdna4_fmt(e->mtl_fmt);
@@ -558,8 +772,20 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
                                                      &optImg, &vsId, &shadowSeed,
                                                      &fenceToken, &fenceValue);
         if (sr == VK_SUCCESS && vsId != 0ull && optImg != VK_NULL_HANDLE) {
+            VkSemaphore wsem = VK_NULL_HANDLE;
+            if (fenceToken != 0ull && fenceValue != 0ull) {
+                wsem = gm_shadow_fence_lookup_or_import(fenceToken);
+                if (wsem == VK_NULL_HANDLE) {
+                    /* Fail closed to Tier 1 DRAM: never sample unsynchronized VRAM. */
+                    gm_vs_cache_put(&g_vsCache, vsId);
+                    return NO;
+                }
+            }
             tex->_shadowFenceToken = fenceToken;
             tex->_shadowFenceValue = fenceValue;
+            tex->_shadowWaitSem = wsem;
+            tex->_shadowWaitVal = (wsem != VK_NULL_HANDLE) ? fenceValue : 0ull;
+            tex->_isShadowRo = YES;
             gm_surface_attach_opt_img(tex, optImg, vsId,
                                       RDNA4R.unifiedLayouts ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             return YES;

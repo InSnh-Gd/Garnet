@@ -130,10 +130,13 @@ typedef struct {
     int (*wait_radv_seg_fn)(void *ctx, uint64_t wait_token);
 
     /* Optional GPU timeline syncobj bridge (zero CPU waits when populated). */
-    uint32_t gfx_tl_khandle;
-    uint32_t compute_tl_khandle;
-    uint64_t initial_gfx_wait_val;
-    uint64_t initial_compute_wait_val;
+    uint32_t    gfx_tl_khandle;
+    uint32_t    compute_tl_khandle;
+    uint64_t    initial_gfx_wait_val;
+    uint64_t    initial_compute_wait_val;
+    uint32_t    initial_extra_wait_khandle;
+    uint64_t    initial_extra_wait_val;
+    VkSemaphore initial_extra_wait_sem;
     uint64_t (*next_tl_val_fn)(void *ctx, bool is_compute);
     int (*submit_radv_seg_timeline_fn)(void *ctx,
                                        VkCommandBuffer cmd,

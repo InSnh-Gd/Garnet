@@ -82,20 +82,35 @@ static uint32_t gm_collect_buffer_qfis(uint32_t qfis[3]) {
     return n;
 }
 
-#define RDNA4_AZERO_MAX_INFLIGHT 16u
+#define RDNA4_AZERO_MAX_INFLIGHT 64u
 typedef struct {
     VkCommandBuffer cmd;
     VkBuffer        buf;
     VkFence         fence;
     uint64_t        serial;
+    uint64_t        azeroSeq;
 } RDNA4AsyncZeroSlot;
 
 static pthread_mutex_t    g_azeroMu = PTHREAD_MUTEX_INITIALIZER;
 static VkCommandPool      g_azeroPool = VK_NULL_HANDLE;
+static VkSemaphore        g_azeroSem = VK_NULL_HANDLE; /* guarded by g_azeroMu on lazy init */
+static uint32_t           g_azeroKhandle = 0u;         /* exported kernel timeline handle */
+static bool               g_azeroSemTried = false;
 static RDNA4AsyncZeroSlot g_azeroSlots[RDNA4_AZERO_MAX_INFLIGHT];
 static uint32_t           g_azeroCount = 0u;
 static _Atomic uint32_t   g_azeroPending = 0u;
+static _Atomic uintptr_t  g_azeroSemAtomic = 0u;       /* lockless read after publish */
+static _Atomic uint32_t   g_azeroKhandleAtomic = 0u;
+static _Atomic uint64_t   g_azeroSubmittedSeq = 0ull;  /* updated under g_azeroMu ONLY on VK_SUCCESS */
+static _Atomic uint64_t   g_azeroCompletedSeq = 0ull;  /* advanced on fence reap / HW counter probe */
 static _Atomic uint64_t   g_privFillAlign = 0ull;
+
+static void rdna4_azero_advance_completed(uint64_t val) {
+    uint64_t prev = atomic_load_explicit(&g_azeroCompletedSeq, memory_order_relaxed);
+    while (val > prev &&
+           !atomic_compare_exchange_weak_explicit(&g_azeroCompletedSeq, &prev, val,
+                                                   memory_order_release, memory_order_relaxed)) {}
+}
 
 static uint64_t rdna4_private_fill_align(void) {
     uint64_t cached = atomic_load_explicit(&g_privFillAlign, memory_order_acquire);
@@ -154,6 +169,8 @@ static BOOL rdna4_azero_reap_locked(BOOL waitAll, BOOL waitOne, VkResult *faultO
                 rdna4_fence_give(slot.fence);
             if (slot.serial != 0ull)
                 gm_memory_pool_complete_serial(&RDNA4P.core, slot.serial);
+            if (slot.azeroSeq != 0ull)
+                rdna4_azero_advance_completed(slot.azeroSeq);
             reaped = YES;
         } else {
             /* Timeout or device lost: leak handles rather than risking GPU UAF. */
@@ -180,6 +197,43 @@ GARNET_INTERNAL void rdna4_mem_zero_drain(void) {
     (void)rdna4_azero_reap_locked(YES, NO, &fault);
     pthread_mutex_unlock(&g_azeroMu);
     if (fault == VK_ERROR_DEVICE_LOST) rdna4_quarantine(nil, fault);
+}
+
+GARNET_INTERNAL BOOL rdna4_mem_zero_get_gpu_wait(VkSemaphore *outSem,
+                                                 uint64_t *outVal,
+                                                 uint32_t *outKhandle,
+                                                 BOOL *needCpuDrainOut) {
+    if (outSem) *outSem = VK_NULL_HANDLE;
+    if (outVal) *outVal = 0ull;
+    if (outKhandle) *outKhandle = 0u;
+    if (needCpuDrainOut) *needCpuDrainOut = NO;
+
+    VkSemaphore sem = (VkSemaphore)atomic_load_explicit(&g_azeroSemAtomic, memory_order_acquire);
+    uint32_t kh = atomic_load_explicit(&g_azeroKhandleAtomic, memory_order_acquire);
+    if (sem == VK_NULL_HANDLE || kh == 0u) {
+        if (atomic_load_explicit(&g_azeroPending, memory_order_acquire) != 0u) {
+            if (needCpuDrainOut) *needCpuDrainOut = YES;
+        }
+        return NO;
+    }
+
+    uint64_t sub = atomic_load_explicit(&g_azeroSubmittedSeq, memory_order_acquire);
+    uint64_t done = atomic_load_explicit(&g_azeroCompletedSeq, memory_order_acquire);
+    if (sub <= done) return NO;
+
+    if (RDNA4R.ok && RDNA4R.coreDev.vk.get_semaphore_counter_value) {
+        uint64_t hwVal = 0ull;
+        if (RDNA4R.coreDev.vk.get_semaphore_counter_value(RDNA4R.dev, sem, &hwVal) == VK_SUCCESS &&
+            hwVal >= sub) {
+            rdna4_azero_advance_completed(hwVal);
+            return NO;
+        }
+    }
+
+    if (outSem) *outSem = sem;
+    if (outVal) *outVal = sub;
+    if (outKhandle) *outKhandle = kh;
+    return YES;
 }
 
 GARNET_INTERNAL VkResult rdna4_mem_alloc(uint32_t memType, VkMemoryRequirements mr,
@@ -353,6 +407,34 @@ GARNET_INTERNAL BOOL rdna4_mem_zero_reused(RDNA4Mem *m) {
             return NO;
         }
     }
+    if (!g_azeroSemTried) {
+        g_azeroSemTried = true;
+        if (RDNA4R.coreDev.feats.timeline_semaphore &&
+            vk->create_semaphore && vk->radv_export_timeline_syncobj_v1) {
+            VkSemaphoreTypeCreateInfo tci = {
+                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+                .initialValue = 0ull,
+            };
+            VkSemaphoreCreateInfo sci = {
+                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+                .pNext = &tci,
+            };
+            VkSemaphore sem = VK_NULL_HANDLE;
+            if (vk->create_semaphore(RDNA4R.dev, &sci, NULL, &sem) == VK_SUCCESS &&
+                sem != VK_NULL_HANDLE) {
+                uint32_t kh = 0u;
+                if (vk->radv_export_timeline_syncobj_v1(RDNA4R.dev, sem, &kh) == 0 && kh != 0u) {
+                    g_azeroSem = sem;
+                    g_azeroKhandle = kh;
+                    atomic_store_explicit(&g_azeroKhandleAtomic, kh, memory_order_release);
+                    atomic_store_explicit(&g_azeroSemAtomic, (uintptr_t)sem, memory_order_release);
+                } else if (vk->destroy_semaphore) {
+                    vk->destroy_semaphore(RDNA4R.dev, sem, NULL);
+                }
+            }
+        }
+    }
 
     (void)rdna4_azero_reap_locked(NO, NO, &fault);
     if (fault == VK_SUCCESS && g_azeroCount >= RDNA4_AZERO_MAX_INFLIGHT) {
@@ -397,13 +479,25 @@ GARNET_INTERNAL BOOL rdna4_mem_zero_reused(RDNA4Mem *m) {
     if (sr == VK_SUCCESS) sr = rdna4_fence_take(&fence);
 
     uint64_t ser = 0ull;
+    uint64_t nextVal = 0ull;
     if (sr == VK_SUCCESS) {
         ser = gm_memory_pool_next_serial(&RDNA4P.core);
-        const VkSubmitInfo si = {
+        VkTimelineSemaphoreSubmitInfo tsi = {
+            .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        };
+        VkSubmitInfo si = {
             .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
             .commandBufferCount = 1u,
             .pCommandBuffers = &cmd,
         };
+        if (g_azeroSem != VK_NULL_HANDLE) {
+            nextVal = atomic_load_explicit(&g_azeroSubmittedSeq, memory_order_relaxed) + 1ull;
+            tsi.signalSemaphoreValueCount = 1u;
+            tsi.pSignalSemaphoreValues = &nextVal;
+            si.pNext = &tsi;
+            si.signalSemaphoreCount = 1u;
+            si.pSignalSemaphores = &g_azeroSem;
+        }
         rdna4_qlock();
         sr = vk->queue_submit(RDNA4R.q, 1u, &si, fence);
         rdna4_qunlock();
@@ -414,7 +508,11 @@ GARNET_INTERNAL BOOL rdna4_mem_zero_reused(RDNA4Mem *m) {
             .buf = buffer,
             .fence = fence,
             .serial = ser,
+            .azeroSeq = nextVal,
         };
+        if (nextVal != 0ull) {
+            atomic_store_explicit(&g_azeroSubmittedSeq, nextVal, memory_order_release);
+        }
         atomic_store_explicit(&g_azeroPending, g_azeroCount, memory_order_release);
         pthread_mutex_unlock(&g_azeroMu);
         return YES;
@@ -737,7 +835,7 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
                 return nil;
             }
         } else {
-            /* Full-BAR tiered auto placement: >= 4 MiB Shared buffers prefer BAR0 VRAM
+            /* Full-BAR tiered auto placement: >= 1.5 MiB Shared buffers prefer BAR0 VRAM
              * with GTT fallback; smaller buffers stay in cached GTT with BAR0 VRAM OOM spill. */
             gm_mem_alloc_t a;
             bool fellBack = false;

@@ -879,7 +879,7 @@ gm_pm4_status_t gm_cb_seg_queue_execute(gm_cb_seg_queue_t *q,
 
         for (uint32_t i = 0u; i < q->count; ++i) {
             const gm_cb_seg_t *seg = &q->items[i];
-            radv_darwin_timeline_dep_v1 waits[2];
+            radv_darwin_timeline_dep_v1 waits[3];
             uint32_t nwaits = 0u;
             if (last_valid) {
                 waits[nwaits++] = (radv_darwin_timeline_dep_v1){
@@ -902,6 +902,14 @@ gm_pm4_status_t gm_cb_seg_queue_execute(gm_cb_seg_queue_t *q,
                         .syncobj_handle = radv_ops->compute_tl_khandle,
                         .flags = 0u,
                         .value = radv_ops->initial_compute_wait_val,
+                    };
+                }
+                if (radv_ops->initial_extra_wait_khandle != 0u &&
+                    radv_ops->initial_extra_wait_val > 0ull) {
+                    waits[nwaits++] = (radv_darwin_timeline_dep_v1){
+                        .syncobj_handle = radv_ops->initial_extra_wait_khandle,
+                        .flags = 0u,
+                        .value = radv_ops->initial_extra_wait_val,
                     };
                 }
             }

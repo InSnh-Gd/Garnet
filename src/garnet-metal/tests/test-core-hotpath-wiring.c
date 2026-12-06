@@ -869,8 +869,8 @@ typedef struct {
         bool     is_pm4;
         uint32_t hw_ip;
         uint32_t wait_count;
-        uint32_t wait_khs[2];
-        uint64_t wait_vals[2];
+        uint32_t wait_khs[3];
+        uint64_t wait_vals[3];
         uint32_t sig_kh;
         uint64_t sig_val;
     } log[16];
@@ -893,7 +893,7 @@ static int mock_tl_submit_radv(void *ctx, VkCommandBuffer cmd,
     tc->log[idx].is_pm4 = false;
     tc->log[idx].hw_ip = RDNA4N_HW_IP_GFX;
     tc->log[idx].wait_count = num_waits;
-    for (uint32_t i = 0u; i < num_waits && i < 2u; ++i) {
+    for (uint32_t i = 0u; i < num_waits && i < 3u; ++i) {
         tc->log[idx].wait_khs[i] = waits[i].syncobj_handle;
         tc->log[idx].wait_vals[i] = waits[i].value;
     }
@@ -914,7 +914,7 @@ static int mock_tl_submit_pm4(void *ctx, uint32_t hw_ip, uint32_t ctx_id,
     tc->log[idx].is_pm4 = true;
     tc->log[idx].hw_ip = hw_ip;
     tc->log[idx].wait_count = num_waits;
-    for (uint32_t i = 0u; i < num_waits && i < 2u; ++i) {
+    for (uint32_t i = 0u; i < num_waits && i < 3u; ++i) {
         tc->log[idx].wait_khs[i] = waits[i].syncobj_handle;
         tc->log[idx].wait_vals[i] = waits[i].value;
     }
@@ -1051,6 +1051,62 @@ static void test_aco_export_and_gpu_timeline_seg_chain_and_deferred_ring(void) {
     assert(q.last_pm4_seq[RDNA4N_HW_IP_COMPUTE] == 0ull);
     assert(q.last_pm4_tl_val[RDNA4N_HW_IP_COMPUTE] == 22ull);
     gm_cb_seg_queue_destroy(&q);
+
+    /* 2b. initial_extra_wait_khandle (e.g. async-zero timeline) attaches ONLY to segment 0
+     *     for both PM4 seg-0 and RADV seg-0 mixed CBs alongside gfx/compute initial waits. */
+    {
+        mock_tl_chain_t tc_extra;
+        memset(&tc_extra, 0, sizeof(tc_extra));
+        tc_extra.gfx_seq = 30ull;
+        tc_extra.compute_seq = 40ull;
+        sops.ctx = &tc_extra;
+        router.submit_ops = sops;
+
+        gm_cb_seg_radv_ops_t erops;
+        memset(&erops, 0, sizeof(erops));
+        erops.ctx = &tc_extra;
+        erops.wait_radv_seg_fn = mock_tl_cpu_wait_fail;
+        erops.gfx_tl_khandle = 0x501u;
+        erops.compute_tl_khandle = 0x502u;
+        erops.initial_gfx_wait_val = 30ull;
+        erops.initial_compute_wait_val = 40ull;
+        erops.initial_extra_wait_khandle = 0x503u;
+        erops.initial_extra_wait_val = 77ull;
+        erops.next_tl_val_fn = mock_tl_next_val;
+        erops.submit_radv_seg_timeline_fn = mock_tl_submit_radv;
+
+        /* Case A: PM4 segment 0 followed by RADV segment 1. */
+        gm_cb_seg_queue_t q_pm4;
+        gm_cb_seg_queue_init(&q_pm4);
+        assert(gm_cb_seg_push_pm4(&q_pm4, dummy_ib, 8u, RDNA4N_HW_IP_COMPUTE, 0u, false));
+        assert(gm_cb_seg_push_radv(&q_pm4, (VkCommandBuffer)(uintptr_t)0x201u));
+        assert(gm_cb_seg_queue_execute(&q_pm4, &router, &erops, 5000000000ull) == GM_PM4_OK);
+        assert(tc_extra.log_count == 2u);
+        assert(tc_extra.log[0].is_pm4 && tc_extra.log[0].wait_count == 3u);
+        assert(tc_extra.log[0].wait_khs[0] == 0x501u && tc_extra.log[0].wait_vals[0] == 30ull);
+        assert(tc_extra.log[0].wait_khs[1] == 0x502u && tc_extra.log[0].wait_vals[1] == 40ull);
+        assert(tc_extra.log[0].wait_khs[2] == 0x503u && tc_extra.log[0].wait_vals[2] == 77ull);
+        assert(!tc_extra.log[1].is_pm4 && tc_extra.log[1].wait_count == 1u);
+        assert(tc_extra.log[1].wait_khs[0] == 0x502u && tc_extra.log[1].wait_vals[0] == 41ull);
+        gm_cb_seg_queue_destroy(&q_pm4);
+
+        /* Case B: RADV segment 0 followed by PM4 segment 1. */
+        tc_extra.log_count = 0u;
+        gm_cb_seg_queue_t q_radv;
+        gm_cb_seg_queue_init(&q_radv);
+        assert(gm_cb_seg_push_radv(&q_radv, (VkCommandBuffer)(uintptr_t)0x202u));
+        assert(gm_cb_seg_push_pm4(&q_radv, dummy_ib, 8u, RDNA4N_HW_IP_COMPUTE, 0u, false));
+        assert(gm_cb_seg_queue_execute(&q_radv, &router, &erops, 5000000000ull) == GM_PM4_OK);
+        assert(tc_extra.log_count == 2u);
+        assert(!tc_extra.log[0].is_pm4 && tc_extra.log[0].wait_count == 3u);
+        assert(tc_extra.log[0].wait_khs[2] == 0x503u && tc_extra.log[0].wait_vals[2] == 77ull);
+        assert(tc_extra.log[1].is_pm4 && tc_extra.log[1].wait_count == 1u);
+        assert(tc_extra.log[1].wait_khs[0] == 0x501u && tc_extra.log[1].wait_vals[0] == tc_extra.log[0].sig_val);
+        gm_cb_seg_queue_destroy(&q_radv);
+
+        sops.ctx = &tc;
+        router.submit_ops = sops;
+    }
 
     /* 3. pm4IbRing safe reclamation for DEFERRED (out_seqno == 0) slots via timeline counter progress. */
     gm_pm4_ib_ring_t ring;

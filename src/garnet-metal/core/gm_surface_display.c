@@ -216,6 +216,7 @@ void gm_vs_cache_init(gm_vram_surf_cache_t *vc, gm_vk_device_t *vkd,
     vc->is_ws = is_ws;
     vc->next_id = 1ull;
     gm_mutex_init(&vc->surface_mu, GM_LOCK_RANK_SURFACE, "surface_mu");
+    pthread_mutex_init(&vc->shadow_bind_mu, NULL);
 }
 
 static void gm_vs_release_shadow_outside_lock(const gm_vs_shadow_ops_t *ops,
@@ -228,7 +229,7 @@ static void gm_vs_release_shadow_outside_lock(const gm_vs_shadow_ops_t *ops,
     }
     if (iosurface_id != 0u && ops->shadow_bind) {
         struct garnet_iosurf_shadow_bind_in unbind_in;
-        struct garnet_iosurf_shadow_bind_out unbind_out;
+        gm_shadow_bind_out_v2_t unbind_out;
         memset(&unbind_in, 0, sizeof(unbind_in));
         memset(&unbind_out, 0, sizeof(unbind_out));
         unbind_in.iosurface_id = iosurface_id;
@@ -273,6 +274,7 @@ void gm_vs_cache_destroy(gm_vram_surf_cache_t *vc) {
         gm_vs_release_shadow_outside_lock(&ops_copy, shadow_drops[i].iosurface_id,
                                           shadow_drops[i].bo_handle, shadow_drops[i].img);
     }
+    pthread_mutex_destroy(&vc->shadow_bind_mu);
     gm_mutex_destroy(&vc->surface_mu);
 }
 
@@ -301,6 +303,30 @@ bool gm_vs_shadow_consumer_enabled(bool is_ws,
                               strcmp(present_mode_env, "vram-shadow") == 0);
     const bool flag_opt_in = (consumer_env != NULL && strcmp(consumer_env, "1") == 0);
     return mode_opt_in || flag_opt_in;
+}
+
+bool gm_vs_shadow_consumer_enabled_v2(bool is_ws,
+                                      bool kill_flag,
+                                      bool full_bar,
+                                      bool has_shadow_cap,
+                                      bool has_timeline_bridge,
+                                      const char *present_mode_env,
+                                      const char *consumer_env,
+                                      const char *zero_copy_env,
+                                      const char *force_dram_sync_env) {
+    if (!is_ws || kill_flag || !full_bar || !has_shadow_cap || !has_timeline_bridge)
+        return false;
+    if (gm_vs_force_dram_sync_active(force_dram_sync_env))
+        return false;
+    if (zero_copy_env != NULL && strcmp(zero_copy_env, "0") == 0)
+        return false;
+    if (consumer_env != NULL && strcmp(consumer_env, "0") == 0)
+        return false;
+    if (present_mode_env != NULL &&
+        (strcmp(present_mode_env, "iosurface") == 0 ||
+         strcmp(present_mode_env, "metal") == 0))
+        return false;
+    return true;
 }
 
 void gm_vs_cache_configure_shadow_v2(gm_vram_surf_cache_t *vc,
@@ -503,10 +529,7 @@ VkResult gm_vs_cache_try_bind_shadow_ex(gm_vram_surf_cache_t *vc,
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
 
-    /* Step 2: Fast-path cache hit when shadow_seed & geometry are unchanged. */
-    uint32_t cached_bo_handle = 0u;
-    uint64_t cached_generation = 0ull;
-    VkImage cached_img = VK_NULL_HANDLE;
+    /* Step 2: Fast-path cache hit when shadow_seed & geometry are unchanged (no shadow_bind_mu). */
     gm_mutex_lock(&vc->surface_mu);
     for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
         gm_vram_surf_entry_t *e = &vc->entries[i];
@@ -529,18 +552,48 @@ VkResult gm_vs_cache_try_bind_shadow_ex(gm_vram_surf_cache_t *vc,
             gm_mutex_unlock(&vc->surface_mu);
             return VK_SUCCESS;
         }
+        break;
+    }
+    gm_mutex_unlock(&vc->surface_mu);
+
+    /* Step 3: Serialize miss/rebind path under shadow_bind_mu so concurrent threads never
+     * duplicate SHADOW_BIND + import_shadow_bo or race on dangling cached handles. */
+    pthread_mutex_lock(&vc->shadow_bind_mu);
+
+    uint32_t cached_bo_handle = 0u;
+    uint64_t cached_generation = 0ull;
+    uint32_t cached_pitch = 0u;
+    VkImage cached_img = VK_NULL_HANDLE;
+    gm_mutex_lock(&vc->surface_mu);
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        gm_vram_surf_entry_t *e = &vc->entries[i];
+        if (!e->occupied || !e->is_shadow_ro || e->iosurface_id != iosurface_id) continue;
+        if (e->width == width && e->height == height && e->mtl_fmt == mtl_fmt &&
+            e->shadow_seed >= q_out.shadow_seed && e->opt_img != VK_NULL_HANDLE) {
+            e->last_write_ns = now_ns;
+            e->refcnt++;
+            vc->shadow_hits++;
+            if (out_img) *out_img = e->opt_img;
+            if (out_vs_id) *out_vs_id = e->vs_id;
+            if (out_seed) *out_seed = e->shadow_seed;
+            if (out_fence_token) *out_fence_token = e->shadow_fence_token;
+            if (out_fence_value) *out_fence_value = e->shadow_fence_value;
+            gm_mutex_unlock(&vc->surface_mu);
+            pthread_mutex_unlock(&vc->shadow_bind_mu);
+            return VK_SUCCESS;
+        }
         if (e->width == width && e->height == height && e->mtl_fmt == mtl_fmt) {
             cached_bo_handle = e->shadow_bo_handle;
             cached_generation = e->shadow_generation;
+            cached_pitch = e->shadow_pitch_bytes;
             cached_img = e->opt_img;
         }
         break;
     }
     gm_mutex_unlock(&vc->surface_mu);
 
-    /* Step 3: Seed changed or miss -> bind read-only shadow BO outside lock. */
     struct garnet_iosurf_shadow_bind_in b_in;
-    struct garnet_iosurf_shadow_bind_out b_out;
+    gm_shadow_bind_out_v2_t b_out;
     memset(&b_in, 0, sizeof(b_in));
     memset(&b_out, 0, sizeof(b_out));
     b_in.iosurface_id = iosurface_id;
@@ -552,7 +605,8 @@ VkResult gm_vs_cache_try_bind_shadow_ex(gm_vram_surf_cache_t *vc,
         b_in.alloc_size = consumer_alloc_size;
     }
     if (ops_copy.shadow_bind(ops_copy.ctx, &b_in, &b_out) != 0 ||
-        b_out.status != GARNET_SHADOW_OK || b_out.bo_handle == 0u) {
+        b_out.status != GARNET_SHADOW_OK || b_out.bo_handle == 0u || b_out.shadow_seed == 0ull) {
+        pthread_mutex_unlock(&vc->shadow_bind_mu);
         gm_mutex_lock(&vc->surface_mu);
         vc->shadow_dram_fallbacks++;
         gm_mutex_unlock(&vc->surface_mu);
@@ -563,14 +617,17 @@ VkResult gm_vs_cache_try_bind_shadow_ex(gm_vram_surf_cache_t *vc,
     bool reused_existing_img = false;
     if (b_out.bo_handle == cached_bo_handle &&
         b_out.generation == cached_generation &&
+        b_out.pitch_bytes == cached_pitch &&
         cached_img != VK_NULL_HANDLE) {
         imported_img = cached_img;
         reused_existing_img = true;
     } else if (ops_copy.import_shadow_bo) {
         VkResult ir = ops_copy.import_shadow_bo(ops_copy.ctx, b_out.bo_handle, b_out.bo_size,
-                                                width, height, mtl_fmt, &imported_img);
+                                                width, height, mtl_fmt, b_out.pitch_bytes,
+                                                &imported_img);
         if (ir != VK_SUCCESS || imported_img == VK_NULL_HANDLE) {
             gm_vs_release_shadow_outside_lock(&ops_copy, iosurface_id, 0u, VK_NULL_HANDLE);
+            pthread_mutex_unlock(&vc->shadow_bind_mu);
             gm_mutex_lock(&vc->surface_mu);
             vc->shadow_dram_fallbacks++;
             gm_mutex_unlock(&vc->surface_mu);
@@ -579,13 +636,14 @@ VkResult gm_vs_cache_try_bind_shadow_ex(gm_vram_surf_cache_t *vc,
     } else {
         /* Headless/unit fallback when no custom import callback is supplied. */
         gm_vs_release_shadow_outside_lock(&ops_copy, iosurface_id, 0u, VK_NULL_HANDLE);
+        pthread_mutex_unlock(&vc->shadow_bind_mu);
         gm_mutex_lock(&vc->surface_mu);
         vc->shadow_dram_fallbacks++;
         gm_mutex_unlock(&vc->surface_mu);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
 
-    /* Step 4: Commit updated read-only shadow entry under surface_mu. */
+    /* Step 4: Commit atomic 64 B shadow metadata under surface_mu, then release outside locks. */
     uint32_t old_bo = 0u;
     VkImage old_img = VK_NULL_HANDLE;
     uint32_t evict_sid = 0u;
@@ -609,6 +667,16 @@ VkResult gm_vs_cache_try_bind_shadow_ex(gm_vram_surf_cache_t *vc,
             lru_shadow = e;
         }
     }
+    if (vc->shadow_force_dram_sync || vc->shadow_pressure_critical ||
+        (reused_existing_img && (!slot || slot->opt_img != cached_img))) {
+        gm_mutex_unlock(&vc->surface_mu);
+        pthread_mutex_unlock(&vc->shadow_bind_mu);
+        if (!reused_existing_img && ops_copy.release_shadow_img) {
+            ops_copy.release_shadow_img(ops_copy.ctx, b_out.bo_handle, imported_img);
+        }
+        gm_vs_release_shadow_outside_lock(&ops_copy, iosurface_id, 0u, VK_NULL_HANDLE);
+        return VK_ERROR_NOT_PERMITTED_KHR;
+    }
     if (!slot) {
         if (empty) {
             slot = empty;
@@ -619,6 +687,7 @@ VkResult gm_vs_cache_try_bind_shadow_ex(gm_vram_surf_cache_t *vc,
             slot = lru_shadow;
         } else {
             gm_mutex_unlock(&vc->surface_mu);
+            pthread_mutex_unlock(&vc->shadow_bind_mu);
             if (!reused_existing_img && ops_copy.release_shadow_img) {
                 ops_copy.release_shadow_img(ops_copy.ctx, b_out.bo_handle, imported_img);
             }
@@ -642,12 +711,13 @@ VkResult gm_vs_cache_try_bind_shadow_ex(gm_vram_surf_cache_t *vc,
     slot->opt_img = imported_img;
     slot->shadow_bo_handle = b_out.bo_handle;
     slot->shadow_bo_size = b_out.bo_size;
-    slot->shadow_seed = (b_out.shadow_seed >= q_out.shadow_seed) ? b_out.shadow_seed : q_out.shadow_seed;
+    slot->shadow_seed = b_out.shadow_seed;
     slot->shadow_generation = b_out.generation;
-    slot->shadow_last_submit_ns = q_out.last_submit_ns;
-    slot->shadow_fence_token = q_out.fence_export_token;
-    slot->shadow_fence_value = q_out.fence_timeline_value;
-    slot->shadow_dram_coherent = (q_out.dram_coherent != 0u);
+    slot->shadow_last_submit_ns = b_out.last_submit_ns;
+    slot->shadow_fence_token = b_out.fence_export_token;
+    slot->shadow_fence_value = b_out.fence_timeline_value;
+    slot->shadow_pitch_bytes = b_out.pitch_bytes;
+    slot->shadow_dram_coherent = (b_out.dram_coherent != 0u);
     slot->dirty_for_ios = !slot->shadow_dram_coherent;
     slot->last_write_ns = now_ns;
     slot->refcnt++;
@@ -659,6 +729,7 @@ VkResult gm_vs_cache_try_bind_shadow_ex(gm_vram_surf_cache_t *vc,
     if (out_fence_token) *out_fence_token = slot->shadow_fence_token;
     if (out_fence_value) *out_fence_value = slot->shadow_fence_value;
     gm_mutex_unlock(&vc->surface_mu);
+    pthread_mutex_unlock(&vc->shadow_bind_mu);
 
     if (old_img != VK_NULL_HANDLE || evict_sid != 0u) {
         gm_vs_defer_shadow_release(vc, &ops_copy, evict_sid, old_bo, old_img);

@@ -306,7 +306,9 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
 - (void)rdna4MarkGlobalManagedDrain;
 - (void)rdna4MarkIndirectArgbufOrRT;
 - (BOOL)rdna4ResidencyNeedsPerDispatchScan GM_OBJC_DIRECT;
+- (void)rdna4EnumerateResidencyTextures:(void (^)(RDNA4Texture *tex, BOOL *stop))block GM_OBJC_DIRECT;
 - (NSSet *)rdna4ResidencyDeclaredResources;
+- (void)rdna4AddExternalTimelineWait:(VkSemaphore)sem value:(uint64_t)val stage:(VkPipelineStageFlags)stage GM_OBJC_DIRECT;
 - (BOOL)rdna4QueuePM4IB:(const uint32_t *)ibDw length:(uint32_t)lenDw
                    hwIp:(uint32_t)hwIp ctxId:(uint32_t)ctxId isKgq:(BOOL)isKgq;
 - (uint64_t)rdna4LogBufferAddress;
