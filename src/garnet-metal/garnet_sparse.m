@@ -56,7 +56,7 @@
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)off;
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d atOffset:(NSUInteger)off;
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)al;
-- (NSUInteger)setPurgeableState:(NSUInteger)st;
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)st;
 - (id)device;
 - (NSString *)label;
 - (void)setLabel:(NSString *)l;
@@ -340,7 +340,7 @@ static const rdna4_sparse_vk_fn_t *rdna4_sparse_vk_fns(void) {
             fns.queueBindSparse = (PFN_vkQueueBindSparse)vkGetDeviceProcAddr(RDNA4R.dev, "vkQueueBindSparse");
             fns.getImageSparseMemReqs = (PFN_vkGetImageSparseMemoryRequirements)vkGetDeviceProcAddr(RDNA4R.dev, "vkGetImageSparseMemoryRequirements");
         }
-        if (rdna4_gipa && RDNA4R.inst) {
+        if (RDNA4R.coreDev.vk.get_instance_proc_addr != NULL && RDNA4R.inst) {
             if (!fns.queueBindSparse)
                 fns.queueBindSparse = (PFN_vkQueueBindSparse)rdna4_gipa(RDNA4R.inst, "vkQueueBindSparse");
             if (!fns.getImageSparseMemReqs)
@@ -678,7 +678,7 @@ RDNA4_DNR(RDNA4SparseHeap)
     (void)alignBytes;
     return [_pool availableBytes];
 }
-- (NSUInteger)setPurgeableState:(NSUInteger)nextState {
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)nextState {
     NSUInteger prev = _purge;
     if (nextState >= 2 && nextState <= 4) _purge = nextState;
     return prev;

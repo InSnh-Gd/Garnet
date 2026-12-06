@@ -294,7 +294,7 @@ static RDNA4DGCCommandsLayout *rdna4_dgc_get_icl(VkPipelineLayout pl,
 static RDNA4DGCPreprocessBuffer *rdna4_dgc_alloc_preprocess_buffer(VkDeviceSize reqSize,
                                                                    VkDeviceSize reqAlign,
                                                                    uint32_t reqMemTypeBits) {
-    if (!reqSize || !RDNA4R.bufferAddress || !rdna4_vkGetBufferAddress) return nil;
+    if (!reqSize || !RDNA4R.bufferAddress || RDNA4R.coreDev.vk.get_buffer_device_address == NULL) return nil;
     uint64_t wantSize = garnet_dgc_preprocess_scratch_size((uint64_t)reqSize, (uint64_t)reqAlign, 256u);
     if (!wantSize) return nil;
 
@@ -785,7 +785,7 @@ static RDNA4DGCPreprocessBuffer *rdna4_dgc_alloc_preprocess_buffer(VkDeviceSize 
         RDNA4R.vkCmdExecuteGeneratedCommandsEXT(cmd, VK_TRUE, &genInfos[b]);
     }
     if (_dcOn) rdna4dc_enc_reset_bound(&icbSc->dc);
-    _drawDirty = GARNET_DRAW_DIRTY_ALL;
+    gm_draw_dirty_on_subcb_rollover(&_dd);
     _cleanFastOk = NO;
     _vbDirtyMask = ~0u;
     return YES;

@@ -808,6 +808,8 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
     return YES;
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet {
     /* Legacy macOS feature sets: macOS_GPUFamily1_v1 (10000) .. macOS_GPUFamily2_v1 (10005),
      * including macOS_ReadWriteTextureTier2 (10002). */
@@ -819,6 +821,7 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 - (BOOL)deviceSupportsFeatureSet:(MTLFeatureSet)featureSet {
     return [self supportsFeatureSet:featureSet];
 }
+#pragma clang diagnostic pop
 
 - (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount {
     return sampleCount == 1 || sampleCount == 2 || sampleCount == 4 || sampleCount == 8;
@@ -881,7 +884,7 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 /* ---- Command Queues ---- */
 - (id<MTLCommandQueue>)newCommandQueue {
     rdna4_radv_open(NULL);
-    return (id<MTLCommandQueue>)[[RDNA4CommandQueue alloc] initWithDevice:self];
+    return (id<MTLCommandQueue>)[[RDNA4CommandQueue alloc] initWithDevice:(id<MTLDevice>)self];
 }
 
 - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCount {
@@ -891,7 +894,7 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 
 - (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)descriptor {
     rdna4_radv_open(NULL);
-    return (id<MTLCommandQueue>)[[RDNA4CommandQueue alloc] initWithDevice:self descriptor:descriptor];
+    return (id<MTLCommandQueue>)[[RDNA4CommandQueue alloc] initWithDevice:(id<MTLDevice>)self descriptor:descriptor];
 }
 
 /* ---- Buffers & Textures ---- */
@@ -1300,7 +1303,7 @@ static BOOL gm_msl_has_invalid_rog_index(NSString *source) {
     if (@available(macOS 26.0, *)) {
         BOOL handled = NO;
         id<MTLLibrary> mlLib = rdna4_mtl4_ml_load_library_url(
-            self, url,
+            (id<MTLDevice>)self, url,
             ^id<MTLLibrary> _Nullable(NSError * _Nullable * _Nullable superErr) {
                 return [super newLibraryWithURL:url error:superErr];
             },

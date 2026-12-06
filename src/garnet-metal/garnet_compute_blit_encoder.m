@@ -749,7 +749,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     RDNA4Buffer *b = nil;
     NSUInteger off = 0;
     if ([_cb rdna4Bytes:bytes length:len buffer:&b offset:&off]) {
-        [self setBuffer:b offset:off atIndex:idx];
+        [self setBuffer:(id<MTLBuffer>)b offset:off atIndex:idx];
     }
 }
 
@@ -933,7 +933,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     if (ift) (void)[self rdna4EnsureGfxForCompute];
     RDNA4Buffer *backing = nil;
     if (!rdna4_rt_encoder_bind_ift(_cb, _dev, "compute", &_rt, ift, idx, &backing)) return;
-    [self setBuffer:backing offset:0 atIndex:idx];
+    [self setBuffer:(id<MTLBuffer>)backing offset:0 atIndex:idx];
     if (idx < RDNA4RTR_MAX_BUFFER_SLOTS) {
         _rt.ift[idx] = ift;
         _ift[idx] = ift;
@@ -954,7 +954,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     if (ifts && range.length > 0u) (void)[self rdna4EnsureGfxForCompute];
     (void)rdna4_rt_encoder_bind_ifts(_cb, _dev, "compute", &_rt, ifts, range,
                                      ^(RDNA4Buffer *buf, NSUInteger idx) {
-                                         [self setBuffer:buf offset:0 atIndex:idx];
+                                         [self setBuffer:(id<MTLBuffer>)buf offset:0 atIndex:idx];
                                          id tbl = ifts[idx - range.location];
                                          if (idx < RDNA4RTR_MAX_BUFFER_SLOTS) {
                                              self->_rt.ift[idx] = tbl;

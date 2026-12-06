@@ -176,11 +176,11 @@ static BOOL rdna4_mesh_resolve_vk_funcs(void) {
             RDNA4MeshFn.cmdDrawMeshTasksIndirectEXT = (PFN_vkCmdDrawMeshTasksIndirectEXT)
                 vkGetDeviceProcAddr(RDNA4R.dev, "vkCmdDrawMeshTasksIndirectEXT");
         }
-        if (!RDNA4MeshFn.cmdDrawMeshTasksEXT && rdna4_gipa && RDNA4R.inst) {
+        if (!RDNA4MeshFn.cmdDrawMeshTasksEXT && RDNA4R.coreDev.vk.get_instance_proc_addr != NULL && RDNA4R.inst) {
             RDNA4MeshFn.cmdDrawMeshTasksEXT = (PFN_vkCmdDrawMeshTasksEXT)
                 rdna4_gipa(RDNA4R.inst, "vkCmdDrawMeshTasksEXT");
         }
-        if (!RDNA4MeshFn.cmdDrawMeshTasksIndirectEXT && rdna4_gipa && RDNA4R.inst) {
+        if (!RDNA4MeshFn.cmdDrawMeshTasksIndirectEXT && RDNA4R.coreDev.vk.get_instance_proc_addr != NULL && RDNA4R.inst) {
             RDNA4MeshFn.cmdDrawMeshTasksIndirectEXT = (PFN_vkCmdDrawMeshTasksIndirectEXT)
                 rdna4_gipa(RDNA4R.inst, "vkCmdDrawMeshTasksIndirectEXT");
         }
@@ -606,14 +606,6 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
 // =================================================================================================
 // 4. RDNA4MeshRenderPipelineState (subclass of RDNA4RenderPipelineState)
 // =================================================================================================
-
-#ifndef RDNA4_HAS_MESH_PIPELINE_QUERY
-
-@implementation RDNA4RenderPipelineState (RDNA4MeshQuery)
-- (BOOL)rdna4IsMeshPipeline { return NO; }
-@end
-#endif
-
 
 @implementation RDNA4MeshRenderPipelineState
 
@@ -2159,7 +2151,7 @@ static BOOL rdna4_mesh_update_emul_descriptors(VkDescriptorSet ds, uint32_t emul
 
     if (_dcOn) rdna4dc_enc_reset_bound(&encSc->dc);
     gm_draw_cache_reset(&_dc);
-    _drawDirty = YES;
+    gm_draw_dirty_on_subcb_rollover(&_dd);
     _cleanFastOk = NO;
     _vbDirtyMask = ~0u;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxPipe);

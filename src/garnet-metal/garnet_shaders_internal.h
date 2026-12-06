@@ -186,7 +186,7 @@
 - (NSUInteger)heapOffset;
 - (BOOL)isAliasable;
 - (void)makeAliasable;
-- (NSUInteger)setPurgeableState:(NSUInteger)st;
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)st;
 - (BOOL)isPurgeable;
 - (int)setOwnerWithIdentity:(uint32_t)o;
 - (BOOL)doesAliasResource:(id)o;

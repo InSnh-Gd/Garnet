@@ -646,7 +646,7 @@ static inline void gm_cb_track_heap_res(RDNA4CommandBuffer *cb, id obj) {
     }
 }
 
-- (void)rdna4UseResource:(id)resource usage:(NSUInteger)usage {
+- (void)rdna4UseResource:(id)resource usage:(MTLResourceUsage)usage {
     (void)usage;
     if (!resource) return;
     [self rdna4Retain:resource];
@@ -3280,7 +3280,7 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
     [self rdna4EnsureGfxSegment];
     if (![self rdna4EnsureRecording]) return VK_ERROR_INITIALIZATION_FAILED;
     if (fence) [self rdna4WaitForFence:fence];
-    if (history) [self rdna4WaitForFence:history];
+    if (history) [self rdna4WaitForFence:(id<MTLFence>)history];
     if (_encErr) return VK_ERROR_INITIALIZATION_FAILED;
 
     for (NSUInteger index = 0u; index < count; ++index) {
@@ -3323,7 +3323,7 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
             }
             rdna4_full_barrier(command);
             if (fence) [self rdna4UpdateFence:fence];
-            if (history) [self rdna4UpdateFence:history];
+            if (history) [self rdna4UpdateFence:(id<MTLFence>)history];
             if (_encErr) result = VK_ERROR_INITIALIZATION_FAILED;
         }
     }

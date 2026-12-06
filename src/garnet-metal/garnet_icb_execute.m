@@ -27,10 +27,12 @@
 #define RDNA4_ICB_STAGE_DECL() RDNA4RenderScratch *const icbSc = [self rdna4EnsureScratch]
 #define RDNA4_ICB_SV (icbSc->sv)
 #define RDNA4_ICB_SF (icbSc->sf)
+#define RDNA4_ICB_SET_BUF(st, idx, buf, off) gm_render_stage_set_buf((st), (uint32_t)(idx), (buf), (uint64_t)(off))
 #else
 #define RDNA4_ICB_STAGE_DECL() ((void)0)
 #define RDNA4_ICB_SV (_sv)
 #define RDNA4_ICB_SF (_sf)
+#define RDNA4_ICB_SET_BUF(st, idx, buf, off) rdna4_stage_set_buf((st), (idx), (buf), (off))
 #endif
 - (BOOL)rdna4ICBInheritedBuffersSatisfyPipeline:(id)pipeline {
     if (![pipeline isKindOfClass:[RDNA4RenderPipelineState class]]) return NO;
@@ -75,7 +77,7 @@
         if (index >= 31 || !bind.buffer || [bind.buffer device] != device ||
             bind.offset > bind.buffer.length)
             return NO;
-        rdna4_stage_set_buf(&vertex, index, bind.buffer, bind.offset);
+        RDNA4_ICB_SET_BUF(&vertex, index, bind.buffer, bind.offset);
     }
     for (NSNumber *slot in record.fragmentBinds) {
         NSUInteger index = slot.unsignedIntegerValue;
@@ -83,7 +85,7 @@
         if (index >= 31 || !bind.buffer || [bind.buffer device] != device ||
             bind.offset > bind.buffer.length)
             return NO;
-        rdna4_stage_set_buf(&fragment, index, bind.buffer, bind.offset);
+        RDNA4_ICB_SET_BUF(&fragment, index, bind.buffer, bind.offset);
     }
 #ifdef VK_VERSION_1_0
     if ([use rdna4IsTessellation]) {
@@ -111,8 +113,8 @@
 - (void)rdna4ICBClearExplicitBuffers {
     RDNA4_ICB_STAGE_DECL();
     for (NSUInteger i = 0; i < 31; ++i) {
-        rdna4_stage_set_buf(&RDNA4_ICB_SV, i, nil, 0);
-        rdna4_stage_set_buf(&RDNA4_ICB_SF, i, nil, 0);
+        RDNA4_ICB_SET_BUF(&RDNA4_ICB_SV, i, nil, 0);
+        RDNA4_ICB_SET_BUF(&RDNA4_ICB_SF, i, nil, 0);
     }
 }
 - (void)rdna4ICBRetainResource:(id)resource {
@@ -576,7 +578,7 @@
         }
     }
     if (_dcOn) rdna4dc_enc_reset_bound(&icbSc->dc);
-    _drawDirty = GARNET_DRAW_DIRTY_ALL;
+    gm_draw_dirty_on_subcb_rollover(&_dd);
     _cleanFastOk = NO;
     _vbDirtyMask = ~0u;
 }
@@ -633,7 +635,7 @@
         if (parentVertex.buf[bi].b) [self rdna4OwnResource:parentVertex.buf[bi].b kind:RDNA4_RESOURCE_BUFFER fragment:NO index:bi];
         if (parentFragment.buf[bi].b) [self rdna4OwnResource:parentFragment.buf[bi].b kind:RDNA4_RESOURCE_BUFFER fragment:YES index:bi];
     }
-    _drawDirty = GARNET_DRAW_DIRTY_ALL;
+    gm_draw_dirty_on_subcb_rollover(&_dd);
     _cleanFastOk = NO;
     _vbDirtyMask = ~0u;
     _tessFactorBuf = parentTessBuf;
@@ -711,7 +713,7 @@ static void rdna4_icb_add_local(const rdna4dc_caps *caps, uint32_t (*locals)[3],
         if (index >= 31 || !bind.buffer || [bind.buffer device] != device ||
             bind.offset > bind.buffer.length)
             return NO;
-        rdna4_stage_set_buf(&kernel, index, bind.buffer, bind.offset);
+        RDNA4_ICB_SET_BUF(&kernel, index, bind.buffer, bind.offset);
     }
     return rdna4icb_stage_buffers_ok([use pb], [use npb], &kernel, device);
 }

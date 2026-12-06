@@ -56,8 +56,6 @@ typedef struct {
     size_t count;
 } RDNA4ArgumentScanPrepared;
 
-#define GARNET_DRAW_DIRTY_ALL 0xFFFFFFFFu
-
 typedef struct {
     rdna4dc_enc dc;
 } RDNA4RenderEncCache;
@@ -290,9 +288,6 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
 - (void)rdna4FlushManagedBuffer:(RDNA4Buffer *)buf endPass:(void (^)(void))endPass;
 - (void)rdna4FlushPendingBarrierForTransferPreserveNative:(BOOL)preserveNative;
 - (void)rdna4NotePendingBarrier:(uint32_t)dirtyMask GM_OBJC_DIRECT;
-- (BOOL)rdna4PrepareArguments:(const RDNA4ArgumentTables *)tables resources:(NSSet *)resources writable:(NSSet *)writable scan:(const RDNA4ArgumentScanPrepared *)scan textures:(void (^)(RDNA4Texture *, VkImageLayout, BOOL))prepare;
-- (void)rdna4BindArguments:(const RDNA4ArgumentTables *)tables point:(VkPipelineBindPoint)point layout:(VkPipelineLayout)layout;
-- (void)rdna4CopyArgumentSets:(VkDescriptorSet [3])outSets;
 - (BOOL)rdna4FillSet:(VkDescriptorSet)set bindings:(const RDNA4PB *)pb count:(uint32_t)n state:(const RDNA4StageState *)st stage:(const char *)nm;
 - (BOOL)rdna4Bytes:(const void *)bytes length:(NSUInteger)len buffer:(RDNA4Buffer * __strong *)bufOut offset:(NSUInteger *)offOut;
 - (void)rdna4IOWritten:(RDNA4Texture *)t;
@@ -322,6 +317,12 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
 - (void)rdna4FlushPendingBarrierForAll;
 - (id)rdna4TrackFXEncoder:(id)encoder;
 - (void)rdna4TouchLinearTexture:(RDNA4Texture *)tex;
+@end
+
+@interface RDNA4CommandBuffer (RDNA4ArgumentCommands)
+- (BOOL)rdna4PrepareArguments:(const RDNA4ArgumentTables *)tables resources:(NSSet *)resources writable:(NSSet *)writable scan:(const RDNA4ArgumentScanPrepared *)scan textures:(void (^)(RDNA4Texture *, VkImageLayout, BOOL))prepare;
+- (void)rdna4BindArguments:(const RDNA4ArgumentTables *)tables point:(VkPipelineBindPoint)point layout:(VkPipelineLayout)layout;
+- (void)rdna4CopyArgumentSets:(VkDescriptorSet [3])outSets;
 @end
 
 @interface RDNA4Texture (GarnetCommandsInternal)
@@ -366,7 +367,6 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     id _roReflection;
     BOOL _ended;
     BOOL _dcOn;
-    BOOL _drawDirty;
     BOOL _hasSamplePos;
     BOOL _fetch;
     BOOL _cleanFastOk;
@@ -636,6 +636,27 @@ static inline void gm_emit_transfer_to_host_barrier(VkCommandBuffer cmd) {
     mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     RDNA4R.coreDev.vk.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                                            0u, 1u, &mb, 0u, NULL, 0u, NULL);
+}
+
+static inline void gm_render_stage_set_buf(RDNA4StageState *st, uint32_t idx, RDNA4Buffer *b, uint64_t off) {
+    if (!st || idx >= 31u) return;
+    if (b) {
+        st->buf[idx].b = b;
+        st->buf[idx].buf = [b vkBuffer];
+        st->buf[idx].vkBuf = [b vkBuffer];
+        st->buf[idx].off = off;
+        st->buf[idx].len = (uint64_t)b->_len;
+        st->buf[idx].va = [b rdna4InternalGpuAddress];
+        st->buf[idx].gen = [b rdna4BackingGen];
+        st->buf[idx].ro = b->_hostReadOnly;
+        st->bufMask |= (1u << idx);
+        if (b->_hostReadOnly) st->roBufMask |= (1u << idx);
+        else st->roBufMask &= ~(1u << idx);
+    } else {
+        memset(&st->buf[idx], 0, sizeof(st->buf[idx]));
+        st->bufMask &= ~(1u << idx);
+        st->roBufMask &= ~(1u << idx);
+    }
 }
 
 #endif /* __OBJC__ */

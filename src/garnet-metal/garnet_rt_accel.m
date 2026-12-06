@@ -108,13 +108,13 @@ GARNET_INTERNAL BOOL rdna4_rt_resolve_funcs(void) {
             vkGetDeviceProcAddr(RDNA4R.dev, "vkCmdWriteAccelerationStructuresPropertiesKHR");
         RDNA4RTFn.cmdCopyQueryPoolResults = (PFN_vkCmdCopyQueryPoolResults)
             vkGetDeviceProcAddr(RDNA4R.dev, "vkCmdCopyQueryPoolResults");
-        if (!RDNA4RTFn.cmdCopyQueryPoolResults && rdna4_gipa && RDNA4R.inst) {
+        if (!RDNA4RTFn.cmdCopyQueryPoolResults && RDNA4R.coreDev.vk.get_instance_proc_addr != NULL && RDNA4R.inst) {
             RDNA4RTFn.cmdCopyQueryPoolResults = (PFN_vkCmdCopyQueryPoolResults)
                 rdna4_gipa(RDNA4R.inst, "vkCmdCopyQueryPoolResults");
         }
         RDNA4RTFn.cmdUpdateBuffer = (PFN_vkCmdUpdateBuffer)
             vkGetDeviceProcAddr(RDNA4R.dev, "vkCmdUpdateBuffer");
-        if (!RDNA4RTFn.cmdUpdateBuffer && rdna4_gipa && RDNA4R.inst) {
+        if (!RDNA4RTFn.cmdUpdateBuffer && RDNA4R.coreDev.vk.get_instance_proc_addr != NULL && RDNA4R.inst) {
             RDNA4RTFn.cmdUpdateBuffer = (PFN_vkCmdUpdateBuffer)
                 rdna4_gipa(RDNA4R.inst, "vkCmdUpdateBuffer");
         }
@@ -122,7 +122,7 @@ GARNET_INTERNAL BOOL rdna4_rt_resolve_funcs(void) {
                           RDNA4RTFn.getASAddress && RDNA4RTFn.cmdBuildAS && RDNA4RTFn.cmdCopyAS &&
                           RDNA4RTFn.cmdWriteASProps && RDNA4RTFn.cmdCopyQueryPoolResults &&
                           vkCreateQueryPool && vkDestroyQueryPool && vkCmdResetQueryPool &&
-                          rdna4_vkGetBufferAddress;
+                          (RDNA4R.coreDev.vk.get_buffer_device_address != NULL);
         if (!RDNA4RTFn.ready)
             RDNA4LOG_WARN("rt-accel: one or more VK_KHR_acceleration_structure entry points are missing");
     });
@@ -687,7 +687,7 @@ GARNET_INTERNAL BOOL rdna4_rt_cmd_write_buf_bytes(
 }
 
 static BOOL rdna4_rt_prim_table_ensure_locked(NSError **err) {
-    if (!RDNA4R.ok || !RDNA4R.dev || !RDNA4R.bufferAddress || !rdna4_vkGetBufferAddress) {
+    if (!RDNA4R.ok || !RDNA4R.dev || !RDNA4R.bufferAddress || RDNA4R.coreDev.vk.get_buffer_device_address == NULL) {
         if (err) *err = rdna4_err(146, @"RT primitive data table requires Vulkan buffer device address");
         return NO;
     }
@@ -945,7 +945,7 @@ static BOOL rdna4_rt_prim_pool_push(const rdna4rt_buf_pool_entry_t *entry) {
                  entryStride:(uint32_t)entryStride refOffset:(uint32_t)refOffset error:(NSError **)err {
     self = [super init];
     if (!self) return nil;
-    if (!totalBytes || !RDNA4R.ok || !RDNA4R.dev || !rdna4_vkGetBufferAddress) {
+    if (!totalBytes || !RDNA4R.ok || !RDNA4R.dev || RDNA4R.coreDev.vk.get_buffer_device_address == NULL) {
         if (err) *err = rdna4_err(146, @"GarnetASPrimData: invalid size or Vulkan device unavailable");
         return nil;
     }

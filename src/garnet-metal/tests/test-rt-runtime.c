@@ -1162,7 +1162,7 @@ static void test_source_pins(void) {
     char *cmds = read_source_file("src/garnet-metal/garnet_command_buffer.m", "garnet_command_buffer.m");
     CHECK(cmds != NULL, "read garnet_command_buffer.m for useResource RT pins");
     if (cmds) {
-        const char *ur = strstr(cmds, "- (void)rdna4UseResource:(id)resource usage:(NSUInteger)usage");
+        const char *ur = strstr(cmds, "- (void)rdna4UseResource:(id)resource usage:(MTLResourceUsage)usage");
         CHECK(ur != NULL, "found rdna4UseResource:usage:");
         if (ur) {
             char seg[1600];

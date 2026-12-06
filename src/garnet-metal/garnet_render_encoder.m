@@ -63,27 +63,6 @@ static inline BOOL gm_render_counter_index_ok(RDNA4CounterSampleBuffer *csb, NSU
     return (idx == MTLCounterDontSample || idx < (NSUInteger)csb->_state.sample_count) ? YES : NO;
 }
 
-static inline void gm_render_stage_set_buf(RDNA4StageState *st, uint32_t idx, RDNA4Buffer *b, uint64_t off) {
-    if (!st || idx >= 31u) return;
-    if (b) {
-        st->buf[idx].b = b;
-        st->buf[idx].buf = [b vkBuffer];
-        st->buf[idx].vkBuf = [b vkBuffer];
-        st->buf[idx].off = off;
-        st->buf[idx].len = (uint64_t)b->_len;
-        st->buf[idx].va = [b rdna4InternalGpuAddress];
-        st->buf[idx].gen = [b rdna4BackingGen];
-        st->buf[idx].ro = b->_hostReadOnly;
-        st->bufMask |= (1u << idx);
-        if (b->_hostReadOnly) st->roBufMask |= (1u << idx);
-        else st->roBufMask &= ~(1u << idx);
-    } else {
-        memset(&st->buf[idx], 0, sizeof(st->buf[idx]));
-        st->bufMask &= ~(1u << idx);
-        st->roBufMask &= ~(1u << idx);
-    }
-}
-
 static inline void gm_render_stage_set_tex(RDNA4StageState *st, uint32_t idx, RDNA4Texture *t) {
     if (!st || idx >= 128u) return;
     st->tex[idx] = t;
@@ -1737,7 +1716,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     RDNA4Buffer *b = nil;
     NSUInteger off = 0;
     if ([_cb rdna4Bytes:bytes length:len buffer:&b offset:&off]) {
-        [self setVertexBuffer:b offset:off atIndex:idx];
+        [self setVertexBuffer:(id<MTLBuffer>)b offset:off atIndex:idx];
     }
 }
 
@@ -1832,7 +1811,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     if ([_cb rdna4Error]) return;
     RDNA4Buffer *backing = nil;
     if (!rdna4_rt_encoder_bind_ift(_cb, _dev, "vertex", &_vRt, ift, idx, &backing)) return;
-    [self setVertexBuffer:backing offset:0 atIndex:idx];
+    [self setVertexBuffer:(id<MTLBuffer>)backing offset:0 atIndex:idx];
     if (idx < RDNA4RTR_MAX_BUFFER_SLOTS) {
         _vRt.ift[idx] = ift;
         _vIft[idx] = ift;
@@ -1852,7 +1831,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     if ([_cb rdna4Error]) return;
     (void)rdna4_rt_encoder_bind_ifts(_cb, _dev, "vertex", &_vRt, ifts, range,
                                      ^(RDNA4Buffer *buf, NSUInteger idx) {
-                                         [self setVertexBuffer:buf offset:0 atIndex:idx];
+                                         [self setVertexBuffer:(id<MTLBuffer>)buf offset:0 atIndex:idx];
                                          id tbl = ifts[idx - range.location];
                                          if (idx < RDNA4RTR_MAX_BUFFER_SLOTS) {
                                              self->_vRt.ift[idx] = tbl;
@@ -1924,7 +1903,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     RDNA4Buffer *b = nil;
     NSUInteger off = 0;
     if ([_cb rdna4Bytes:bytes length:len buffer:&b offset:&off]) {
-        [self setFragmentBuffer:b offset:off atIndex:idx];
+        [self setFragmentBuffer:(id<MTLBuffer>)b offset:off atIndex:idx];
     }
 }
 
@@ -2014,7 +1993,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     if ([_cb rdna4Error]) return;
     RDNA4Buffer *backing = nil;
     if (!rdna4_rt_encoder_bind_ift(_cb, _dev, "fragment", &_fRt, ift, idx, &backing)) return;
-    [self setFragmentBuffer:backing offset:0 atIndex:idx];
+    [self setFragmentBuffer:(id<MTLBuffer>)backing offset:0 atIndex:idx];
     if (idx < RDNA4RTR_MAX_BUFFER_SLOTS) {
         _fRt.ift[idx] = ift;
         _fIft[idx] = ift;
@@ -2034,7 +2013,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     if ([_cb rdna4Error]) return;
     (void)rdna4_rt_encoder_bind_ifts(_cb, _dev, "fragment", &_fRt, ifts, range,
                                      ^(RDNA4Buffer *buf, NSUInteger idx) {
-                                         [self setFragmentBuffer:buf offset:0 atIndex:idx];
+                                         [self setFragmentBuffer:(id<MTLBuffer>)buf offset:0 atIndex:idx];
                                          id tbl = ifts[idx - range.location];
                                          if (idx < RDNA4RTR_MAX_BUFFER_SLOTS) {
                                              self->_fRt.ift[idx] = tbl;

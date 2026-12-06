@@ -306,7 +306,7 @@ typedef struct {
                 ((void (*)(id, SEL))objc_msgSend)(self, @selector(rdna4ResourceMakeAliasable)); \
         } \
     } \
-    - (NSUInteger)setPurgeableState:(NSUInteger)st { \
+    - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)st { \
         uint32_t cur = (uint32_t)_purgeState; \
         uint32_t prev = gm_heap_set_purgeable(&cur, (uint32_t)st); \
         _purgeState = (NSUInteger)cur; \
@@ -1166,9 +1166,9 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
 - (BOOL)rdna4IsTexel;
 - (BOOL)rdna4TexelWritable;
 - (RDNA4Buffer *)rdna4TexelBuffer;
-- (NSUInteger)rdna4Samples;
+- (uint32_t)rdna4Samples;
 - (void)gmPopulateDescFields:(MTLTextureDescriptor *)descriptor heap:(RDNA4Heap *)heap;
-- (NSUInteger)rdna4Layers;
+- (uint32_t)rdna4Layers;
 - (BOOL)isCompressed;
 - (BOOL)isSparse;
 - (NSUInteger)bytesPerPixel;
