@@ -18,7 +18,6 @@
 #include "amd/amdgpu_smu.h"
 #include "amd/garnet_vcn_device.h"
 #include "amd/native_s1c.h"
-#include "amd/rdna4_cap.h"
 #include "amd/rdna4_log.h"
 #include "dcn/dcn.hpp"
 #include "dcn/dcn41_hazard_pure.h"

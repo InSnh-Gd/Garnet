@@ -1,6 +1,6 @@
 //
-//  GarnetDriverInternal.hpp — private internal bridge between GarnetDriver.cpp
-//  and sibling core implementation modules (dcn/scanout_sdma.cpp, etc.).
+//  GarnetDriverInternal.hpp — private internal bridge between GarnetDriverCore.cpp
+//  and sibling core implementation modules (dcn/dcn_scanout_mt.cpp, etc.).
 //
 #ifndef GarnetDriverInternal_hpp
 #define GarnetDriverInternal_hpp

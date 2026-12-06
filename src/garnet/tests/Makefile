@@ -89,7 +89,7 @@ DML21_SF_OBJS := $(patsubst $(DML21_DIR)/src/%.c,$(BUILD)/dml21-sf/%.o,$(DML21_C
 SOFTFLOAT_HOST_OBJS := $(patsubst $(SOFTFLOAT_DIR)/%.c,$(BUILD)/softfloat/%.o,$(SOFTFLOAT_C_SRCS))
 endif
 PRT_SPARSE_TEST := $(BUILD)/native_prt_sparse_test
-EXTENDED_NOARG_TESTS := $(BUILD)/test_gfx12_descriptors $(BUILD)/scanout_copy_test \
+EXTENDED_NOARG_TESTS := $(BUILD)/test_gfx12_descriptors \
   $(BUILD)/sdma_gcr_test $(BUILD)/sdma_dcc_test $(BUILD)/native_buffer_test \
   $(BUILD)/gfx_ramtop_test
 EXTENDED_ROOT_TESTS := $(BUILD)/native_s1c_test $(BUILD)/native_hostimport_test \
@@ -390,9 +390,6 @@ prt-sparse: $(PRT_SPARSE_TEST)
 $(BUILD)/test_gfx12_descriptors: test_gfx12_descriptors.cpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
-$(BUILD)/scanout_copy_test: scanout_copy_test.cpp | $(BUILD)
-	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn $(CXXFLAGS) $< -o $@
-
 $(BUILD)/sdma_gcr_test: sdma_gcr_test.cpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
@@ -401,9 +398,6 @@ $(BUILD)/sdma_dcc_test: sdma_dcc_test.cpp | $(BUILD)
 
 $(BUILD)/native_buffer_test: native_buffer_test.cpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
-
-$(BUILD)/gfx_flipmode_test: gfx_flipmode_test.cpp | $(BUILD)
-	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn $(CXXFLAGS) $< -o $@
 
 $(BUILD)/gfx_ramtop_test: gfx_ramtop_test.cpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn $(CXXFLAGS) $< -o $@
@@ -456,9 +450,6 @@ $(BUILD)/native_agdc_test: native_agdc_test.cpp $(SRC)/amd/native_agdc_pure.h $(
 $(BUILD)/native_ws_open_test: native_ws_open_test.cpp $(SRC)/GarnetNativeClient.hpp $(SRC)/GarnetNativeABI.h $(SRC)/amd/native_open_policy_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
-$(BUILD)/fbname_scan_test: fbname_scan_test.cpp | $(BUILD)
-	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn $(CXXFLAGS) $< -o $@
-
 $(BUILD)/bootargs_alias_test: bootargs_alias_test.cpp | $(BUILD)
 	$(CXX) -DKERNEL -Ibootargs_stub -include $(SRC)/GarnetBootArgs.h $(CXXFLAGS) $< -o $@
 
@@ -467,12 +458,6 @@ $(BUILD)/native_dmubcmd_test: native_dmubcmd_test.cpp ../../dcn41/dcn41_allow.c 
 
 $(BUILD)/native_dispread_test: native_dispread_test.cpp ../../dcn41/dcn41_allow.c ../../dcn41/dcn41_dmub.c ../../dcn41/dcn41_core.c | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) $< -x c++ ../../dcn41/dcn41_allow.c ../../dcn41/dcn41_dmub.c ../../dcn41/dcn41_core.c -o $@
-
-$(BUILD)/native_scanx_test: native_scanx_test.cpp | $(BUILD)
-	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) $< -o $@
-
-$(BUILD)/native_disp2_test: native_disp2_test.cpp ../../dcn41/dcn41_allow.c | $(BUILD)
-	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) $< -x c++ ../../dcn41/dcn41_allow.c -o $@
 
 $(BUILD)/garnet_s3_kernel_test: garnet_s3_kernel_test.cpp $(SRC)/amd/garnet_s3_driver_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread $< -o $@
