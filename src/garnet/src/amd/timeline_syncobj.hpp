@@ -124,7 +124,6 @@ public:
                        TimelineAsyncReleaseFn releaseFn,
                        void *ctx);
     void setClockHook(TimelineClockNsFn fn, void *ctx);
-    void setDispatchHook(TimelineDispatchFn fn, void *ctx);
 
     bool isReady() const;
     bool isQuarantined() const;

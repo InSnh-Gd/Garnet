@@ -1489,24 +1489,4 @@ IOReturn n1c_scan_release(const N1cRef &ref, uint64_t out[2]) {
     return static_cast<IOReturn>(rc);
 }
 
-IOReturn n1c_dal_step(const N1cRef &, uint64_t, uint64_t, rdna4n_dal_result *out) {
-    if (out) bzero(out, sizeof(*out));
-    return kIOReturnUnsupported;
-}
-
-IOReturn n1c_mode_trial(const N1cRef &, uint64_t, uint64_t, uint64_t, rdna4n_mode_result *out) {
-    if (out) bzero(out, sizeof(*out));
-    return kIOReturnUnsupported;
-}
-
-IOReturn n1c_mode_hold(const N1cRef &, uint64_t, uint64_t, rdna4n_mode_result *out) {
-    if (out) bzero(out, sizeof(*out));
-    return kIOReturnUnsupported;
-}
-
-IOReturn n1c_mode_release(const N1cRef &, uint64_t, rdna4n_mode_result *out) {
-    if (out) bzero(out, sizeof(*out));
-    return kIOReturnUnsupported;
-}
-
 } // namespace amdgpu

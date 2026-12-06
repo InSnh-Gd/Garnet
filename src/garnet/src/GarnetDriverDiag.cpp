@@ -29,17 +29,6 @@ bool n1c_kill_switch();
 void n1c_set_kill_switch(bool on);
 } // namespace amdgpu
 
-uint32_t rdna4_tlb83_switch(uint32_t m, uint32_t contRefused, uint32_t *st) {
-    const uint32_t want = rdna4_tlb83_mode_of_m(m);
-    if (contRefused) { *st = 5u; return __atomic_load_n(&amdgpu::gTlb83On, __ATOMIC_ACQUIRE); }
-    else if (want == RDNA4_TLB83_M_BAD) { *st = 11u; return __atomic_load_n(&amdgpu::gTlb83On, __ATOMIC_ACQUIRE); }
-    if (want == RDNA4_TLB83_M_READ) { *st = 0u; return __atomic_load_n(&amdgpu::gTlb83On, __ATOMIC_ACQUIRE); }
-    if (want == RDNA4_TLB83_ON && !amdgpu::gTlb83Lock) { *st = 12u; return __atomic_load_n(&amdgpu::gTlb83On, __ATOMIC_ACQUIRE); }
-    __atomic_store_n(&amdgpu::gTlb83On, want, __ATOMIC_RELEASE);
-    *st = 0u;
-    return want;
-}
-
 IOReturn GarnetDriver::accelExperiment(uint32_t action, uint64_t arg, uint64_t *out, uint32_t outCap) {
     if (!out || outCap == 0u) return kIOReturnBadArgument;
     for (uint32_t i = 0u; i < outCap; ++i) out[i] = 0ull;

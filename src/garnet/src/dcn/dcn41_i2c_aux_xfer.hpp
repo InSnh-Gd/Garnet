@@ -28,7 +28,6 @@ void ddc_transport_shutdown();
 // Modeset and HPD paths bracket AUX traffic with active=true/false so in-flight
 // DP AUX DDC/CI yields immediately without delaying link training or hotplug.
 void ddc_aux_set_modeset_active(uint8_t auxInst, bool active);
-bool ddc_aux_is_modeset_active(uint8_t auxInst);
 void ddc_aux_set_dpms_blanked(uint8_t auxInst, bool blanked);
 
 class ScopedAuxExclusive {

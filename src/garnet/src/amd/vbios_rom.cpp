@@ -55,15 +55,6 @@ bool probe_rom_declared_size(const uint8_t *hdr, size_t avail, size_t &outSize) 
 
 } // namespace
 
-const char *vbios_source_name(VbiosSource src) {
-    switch (src) {
-    case VbiosSource::Vfct:         return "vfct";
-    case VbiosSource::ExpansionRom: return "pci-exp-rom";
-    case VbiosSource::SmuioMmio:    return "smuio-mmio";
-    default:                        return "none";
-    }
-}
-
 EarlyReadyResult vbios_wait_early_ready(const EarlyReadyOps &ops,
                                         uint32_t timeoutMs,
                                         uint32_t pollIntervalMs) {

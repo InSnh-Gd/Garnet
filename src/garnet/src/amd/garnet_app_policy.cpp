@@ -21,8 +21,6 @@ uint64_t                    gAllowList[rdna4native::g4::kMaxEntries]     {};
 uint64_t                    gDenyList[rdna4native::g4::kMaxDenyEntries]  {};
 rdna4native::g4::StrikeTab  gStrikes                                     {};
 
-uint64_t gLogGateWord    { 0ull };
-
 uint64_t gAliasCount30   { 0ull };
 uint64_t gAliasCount31   { 0ull };
 uint64_t gAliasCount39   { 0ull };
@@ -120,20 +118,6 @@ IOReturn n1c_mark_app(const N1cRef &ref, uint64_t key) {
     s->appKey = key;
     IOLockUnlock(s->lock);
     return kIOReturnSuccess;
-}
-
-bool n1c_log_gate(uint32_t *suppressed) {
-    const uint64_t sec = n1c_now_ns() / 1000000000ull;
-    uint64_t w = __atomic_load_n(&gLogGateWord, __ATOMIC_ACQUIRE);
-    for (;;) {
-        bool admit = false;
-        uint32_t sup = 0u;
-        const uint64_t nw = rdna4native::g4::log_gate_step(w, sec, &admit, &sup);
-        if (__atomic_compare_exchange_n(&gLogGateWord, &w, nw, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            if (suppressed) *suppressed = sup;
-            return admit;
-        }
-    }
 }
 
 void n1c_video_strike(uint64_t appKey) {
@@ -256,7 +240,7 @@ void g5_note_ws_submit(uint64_t nowNs) {
     gG5State.lastWsNs = nowNs;
 }
 
-bool g5_credit_check_ex(Session *s, uint64_t nowNs, uint32_t ringFreeDw, uint32_t needDw) {
+static bool g5_credit_check_ex(Session *s, uint64_t nowNs, uint32_t ringFreeDw, uint32_t needDw) {
     if (!s || s->ws) return true;
     const uint64_t emitted = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
     const uint64_t retired = gfx_seq_read();

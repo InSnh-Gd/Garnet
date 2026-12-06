@@ -333,7 +333,6 @@ void cp_set_eop_interrupt(const DeviceContext &dev, bool enable);
 
 kern_return_t cp_gfx_mqd_init(const DeviceContext &dev, CPContext &cp);
 kern_return_t cp_map_gfx_kgq_mes(const DeviceContext &dev, CPContext &cp, MESContext &mes);
-void cp_dump_gfx_hqd(const DeviceContext &dev, const CPContext &cp);
 
 kern_return_t cp_init_full(DeviceContext &dev, GMCContext &gmc, CPContext &cp,
                            bool legacyRb = false);

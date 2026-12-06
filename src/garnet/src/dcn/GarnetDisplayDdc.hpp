@@ -95,6 +95,5 @@ bool garnet_ddc_late_param_do_data_set(uint32_t headIndex, const OSSymbol *param
                                        OSData *value);
 bool garnet_ddc_late_param_do_update(uint32_t headIndex);
 void garnet_ddc_late_param_stop(uint32_t headIndex);
-void garnet_ddc_detach_all();
 
 #endif  // GARNET_DISPLAY_DDC_HPP

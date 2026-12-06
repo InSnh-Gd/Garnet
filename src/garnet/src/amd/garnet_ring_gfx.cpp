@@ -94,66 +94,6 @@ void account_retired_kcq(uint64_t retiredSeq, uint64_t nowNs) {
         });
 }
 
-bool n1c_read_session_gpu_time(const N1cRef &ref, uint64_t *outGpuNs) {
-    if (!outGpuNs) return false;
-    *outGpuNs = 0ull;
-    if (ref.slot >= kMaxSessions || ref.id == 0u) return false;
-    Session *s = gSlot[ref.slot];
-    if (!s || !s->open || s->id != ref.id) return false;
-
-    const uint64_t nowNs = n1c_now_ns();
-    account_retired_gfx(gfx_seq_read(), nowNs);
-    account_retired_kcq(kcq_seq_read(), nowNs);
-    *outGpuNs = __atomic_load_n(&s->accumulatedGpuTimeNs, __ATOMIC_RELAXED);
-    return true;
-}
-
-void n1c_read_gpu_utilization(uint32_t *outUtilPct, uint64_t *outTotalBusyNs) {
-    const uint64_t nowNs = n1c_now_ns();
-    account_retired_gfx(gfx_seq_read(), nowNs);
-    account_retired_kcq(kcq_seq_read(), nowNs);
-
-    const uint64_t totalBusy = __atomic_load_n(&gGpuTotalBusyNs, __ATOMIC_RELAXED);
-    if (outTotalBusyNs) *outTotalBusyNs = totalBusy;
-    if (outUtilPct) {
-        uint64_t winStart = __atomic_load_n(&gGpuBusyWindowStartNs, __ATOMIC_RELAXED);
-        if (winStart == 0ull || nowNs <= winStart) {
-            __atomic_store_n(&gGpuBusyWindowStartNs, nowNs, __ATOMIC_RELAXED);
-            *outUtilPct = n1c_rings_busy() ? 100u : 0u;
-        } else {
-            const uint64_t elapsed = nowNs - winStart;
-            const uint64_t winBusy = __atomic_load_n(&gGpuBusyWindowNs, __ATOMIC_RELAXED);
-            uint64_t pct = (elapsed > 0ull) ? ((winBusy * 100ull) / elapsed) : 0ull;
-            if (pct > 100ull) pct = 100ull;
-            if (elapsed >= 1000000000ull) {
-                __atomic_store_n(&gGpuBusyWindowStartNs, nowNs, __ATOMIC_RELAXED);
-                __atomic_store_n(&gGpuBusyWindowNs, 0ull, __ATOMIC_RELAXED);
-            }
-            *outUtilPct = static_cast<uint32_t>(pct);
-        }
-    }
-}
-
-bool n1c_read_pid_busy(int32_t pid, uint64_t *outBusyNs) {
-    if (!outBusyNs || pid <= 0) return false;
-    const uint64_t nowNs = n1c_now_ns();
-    account_retired_gfx(gfx_seq_read(), nowNs);
-    account_retired_kcq(kcq_seq_read(), nowNs);
-
-    uint64_t sum = 0ull;
-    bool found = false;
-    for (uint32_t i = 0u; i < kMaxSessions; ++i) {
-        Session *s = gSlot[i];
-        if (!s || !s->open) continue;
-        if (s->ownerPid == pid) {
-            sum += __atomic_load_n(&s->accumulatedGpuTimeNs, __ATOMIC_RELAXED);
-            found = true;
-        }
-    }
-    *outBusyNs = sum;
-    return found;
-}
-
 // ---- IRQ wait primitives ---------------------------------------------------
 bool n1c_irq_wait_enabled(const BringupContext *ctx) {
     uint32_t v = __atomic_load_n(&gIrqWaitLatch, __ATOMIC_ACQUIRE);

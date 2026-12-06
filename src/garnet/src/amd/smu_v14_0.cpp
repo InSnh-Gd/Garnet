@@ -135,10 +135,6 @@ void smu_lock_exit() {
     if (lock) IOLockUnlock(lock);
 }
 
-bool smu_has_pending_reply() {
-    return gPpsmcPending;
-}
-
 kern_return_t smu_drain_pending_reply_locked(const DeviceContext &dev) {
     if (!gPpsmcPending) return kIOReturnSuccess;
     if (gPpsmcPendingDev != &dev) return kIOReturnBusy;
@@ -168,14 +164,6 @@ kern_return_t smu_drain_pending_reply_locked(const DeviceContext &dev) {
 
 static kern_return_t uclk_wait_pending_reply(const DeviceContext &dev) {
     return smu_drain_pending_reply_locked(dev);
-}
-
-bool smu_is_alive(const DeviceContext &dev) {
-    uint32_t msgReg = 0u, paramReg = 0u, respReg = 0u;
-    resolve_ppsmc_regs(dev, msgReg, paramReg, respReg);
-    if (!smu_reg_mapped(dev, respReg)) return false;
-    const uint32_t resp = RREG32(dev, respReg);
-    return resp != 0u && resp != 0xFFFFFFFFu;
 }
 
 kern_return_t smu_send_msg_with_param(const DeviceContext &dev, uint32_t msg,
@@ -510,11 +498,6 @@ kern_return_t smu_hw_init(DeviceContext &dev, SMUContext &smu, uint64_t driverTa
     smu.dpmEnabled  = true;
     SMU_LOG("hw_init: SMU ver=0x%08x driver_if=0x%x", smu.smuVersion, smu.driverIfVersion);
     return kIOReturnSuccess;
-}
-
-void smu_hw_fini(const DeviceContext &dev, SMUContext &smu) {
-    (void)smu_teardown_unclamp_gfxclk(dev, smu);
-    smu.initialized = false;
 }
 
 // ---- S3 / Mode-1 Reset / Runtime PM BACO-BAMACO ----

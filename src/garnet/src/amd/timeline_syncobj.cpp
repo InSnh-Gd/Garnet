@@ -254,11 +254,6 @@ void TimelineSyncobjManager::setClockHook(TimelineClockNsFn fn, void *ctx) {
     clockCtx_ = ctx;
 }
 
-void TimelineSyncobjManager::setDispatchHook(TimelineDispatchFn fn, void *ctx) {
-    dispatchFn_  = fn;
-    dispatchCtx_ = ctx;
-}
-
 bool TimelineSyncobjManager::isReady() const {
     return inited_ && !quarantined_ && !s3Quiesced_ && wbCpu_ != nullptr;
 }

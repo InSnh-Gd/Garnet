@@ -255,11 +255,6 @@ void ddc_aux_set_modeset_active(uint8_t auxInst, bool active) {
     __atomic_store_n(&gAuxModesetActive[auxInst], active ? 1u : 0u, __ATOMIC_RELEASE);
 }
 
-bool ddc_aux_is_modeset_active(uint8_t auxInst) {
-    if (auxInst >= rdna4ddc::kMaxAuxInsts) return true;
-    return __atomic_load_n(&gAuxModesetActive[auxInst], __ATOMIC_ACQUIRE) != 0u;
-}
-
 void ddc_aux_set_dpms_blanked(uint8_t auxInst, bool blanked) {
     if (auxInst >= rdna4ddc::kMaxAuxInsts) return;
     __atomic_store_n(&gAuxDpmsBlanked[auxInst], blanked ? 1u : 0u, __ATOMIC_RELEASE);

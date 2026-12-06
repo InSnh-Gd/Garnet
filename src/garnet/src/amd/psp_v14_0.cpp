@@ -607,21 +607,6 @@ kern_return_t psp_load_toc_subbin(DeviceContext &dev, PSPContext &psp,
     return kIOReturnSuccess;
 }
 
-kern_return_t psp_load_toc(DeviceContext &dev, PSPContext &psp,
-                           const uint8_t *tocBin, uint32_t tocSize,
-                           uint32_t *outTmrSize, uint32_t *outRespStatus) {
-    if (tocBin == nullptr || tocSize < sizeof(common_firmware_header)) return kIOReturnBadArgument;
-    common_firmware_header hdr {};
-    memcpy(&hdr, tocBin, sizeof(hdr));
-    if (hdr.ucode_array_offset_bytes == 0u ||
-        hdr.ucode_array_offset_bytes > tocSize ||
-        hdr.ucode_size_bytes > tocSize - hdr.ucode_array_offset_bytes) {
-        return kIOReturnBadArgument;
-    }
-    return psp_load_toc_subbin(dev, psp, tocBin + hdr.ucode_array_offset_bytes,
-                               hdr.ucode_size_bytes, outTmrSize, outRespStatus);
-}
-
 kern_return_t psp_rlc_autoload_start(DeviceContext &dev, PSPContext &psp) {
     if (!psp.ringCreated) return kIOReturnNotReady;
     uint8_t cmd_buf[kPSPGfxCmdRespSize];
@@ -676,47 +661,6 @@ kern_return_t psp_fw_buf_stage(DeviceContext &dev, PSPContext &psp,
 
     psp.fwBufBumpOffset = slotOff + slotSz;
     *outMcAddr = psp.fwBufBaseMC + slotOff;
-    return kIOReturnSuccess;
-}
-
-kern_return_t psp_parse_ta_microcode(DeviceContext &dev, PSPContext &psp,
-                                     const uint8_t *ta_data, uint64_t ta_size) {
-    psp.asd = PSPContext::ASDContext {};
-    if (ta_data == nullptr || ta_size < sizeof(common_firmware_header)) return kIOReturnBadArgument;
-
-    common_firmware_header hdr {};
-    memcpy(&hdr, ta_data, sizeof(hdr));
-    if (hdr.ucode_array_offset_bytes > ta_size) return kIOReturnBadArgument;
-    if (hdr.header_version_major != 2u) return kIOReturnUnsupported;
-    if (ta_size < sizeof(ta_firmware_header_v2_0)) return kIOReturnBadArgument;
-
-    uint32_t count = 0;
-    memcpy(&count, ta_data + sizeof(common_firmware_header), sizeof(count));
-    if (count == 0u || count > 64u) return kIOReturnBadArgument;
-    const uint64_t arr_end = sizeof(ta_firmware_header_v2_0) +
-                             static_cast<uint64_t>(count) * sizeof(psp_fw_bin_desc);
-    if (arr_end > ta_size) return kIOReturnBadArgument;
-
-    const uint8_t *ucode_base = ta_data + hdr.ucode_array_offset_bytes;
-    const uint8_t *desc_bytes = ta_data + sizeof(ta_firmware_header_v2_0);
-
-    for (uint32_t i = 0; i < count; ++i) {
-        psp_fw_bin_desc d {};
-        memcpy(&d, desc_bytes + i * sizeof(psp_fw_bin_desc), sizeof(d));
-        if (d.fw_type != TA_FW_TYPE_PSP_ASD || d.size_bytes == 0u) continue;
-        if (static_cast<uint64_t>(hdr.ucode_array_offset_bytes) + d.offset_bytes + d.size_bytes > ta_size) {
-            return kIOReturnBadArgument;
-        }
-        uint64_t mc = 0;
-        const kern_return_t r = psp_fw_buf_stage(dev, psp, ucode_base + d.offset_bytes, d.size_bytes, &mc);
-        if (r != kIOReturnSuccess) return r;
-
-        psp.asd.parsed        = true;
-        psp.asd.size_bytes    = d.size_bytes;
-        psp.asd.fw_version    = d.fw_version;
-        psp.asd.ucode_mc_addr = mc;
-        return kIOReturnSuccess;
-    }
     return kIOReturnSuccess;
 }
 

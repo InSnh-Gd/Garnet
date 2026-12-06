@@ -70,7 +70,6 @@ IOLock                *gLinkLock   { nullptr };
 GarnetDriver          *gOwner      { nullptr }; // borrowed until shutdown; retained locally across pre_register/open
 IOService             *gAccel      { nullptr }; // retained from pre_register until unlink/shutdown
 volatile uint32_t      gLinked     { 0u };
-volatile uint32_t      gEverLinked { 0u };
 volatile uint32_t      gReadyNo    { 0u };
 
 // Static singleton storage so concurrent lock-free readers never observe freed memory.
@@ -559,7 +558,6 @@ int32_t op_pre_register(void *ctx, void *accelVoid) {
         }
         accel->setProperty("Garnet,DisplayActive", kOSBooleanTrue);
         __atomic_store_n(&gLinked, 1u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gEverLinked, 1u, __ATOMIC_RELEASE);
         garnet_boot_note_pre_register(garnetboot::Reason::None, msArm, pipes);
     } else {
         if (!garnet_boot_linking()) {
@@ -574,7 +572,6 @@ int32_t op_pre_register(void *ctx, void *accelVoid) {
         }
         accel->setProperty("Garnet,DisplayActive", kOSBooleanFalse);
         __atomic_store_n(&gLinked, 1u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gEverLinked, 1u, __ATOMIC_RELEASE);
         garnet_boot_note_pre_register(garnetboot::Reason::None, 0ull, 0u);
     }
 
@@ -832,39 +829,10 @@ void hung_latched() {
     }
 }
 
-bool set_accel_data(const char *key, const void *b, uint32_t n) {
-    if (!key || !b || n == 0u || !gLinkLock) return false;
-    OSData *d = OSData::withBytes(b, n);
-    if (!d) return false;
-    IOLockLock(gLinkLock);
-    IOService *acc = gAccel;
-    if (acc) acc->retain();
-    IOLockUnlock(gLinkLock);
-    const bool ok = acc && acc->setProperty(key, d);
-    if (acc) acc->release();
-    d->release();
-    return ok;
-}
-
-bool set_accel_number(const char *key, uint64_t v) {
-    if (!key || !gLinkLock) return false;
-    IOLockLock(gLinkLock);
-    IOService *acc = gAccel;
-    if (acc) acc->retain();
-    IOLockUnlock(gLinkLock);
-    const bool ok = acc && acc->setProperty(key, v, 32);
-    if (acc) acc->release();
-    return ok;
-}
-
 bool ready() {
     return __atomic_load_n(&gLinked, __ATOMIC_ACQUIRE) != 0u &&
            __atomic_load_n(&gReadyNo, __ATOMIC_ACQUIRE) == 0u &&
            !amdgpu::n1c_hung();
-}
-
-bool ever_linked() {
-    return __atomic_load_n(&gEverLinked, __ATOMIC_ACQUIRE) != 0u;
 }
 
 void shutdown(GarnetDriver *d) {

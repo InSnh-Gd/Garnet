@@ -131,8 +131,6 @@ enum class VbiosPostDecision : uint8_t {
     Indeterminate    = 2,
 };
 
-const char *vbios_source_name(VbiosSource src);
-
 // Bounded early-boot poll for PSP bootloader readiness and non-zero VRAM size.
 // Completes in one read with zero sleeps when already ready.
 EarlyReadyResult vbios_wait_early_ready(const EarlyReadyOps &ops,

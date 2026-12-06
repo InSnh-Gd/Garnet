@@ -92,8 +92,5 @@ kern_return_t ih_init_full(DeviceContext &dev, IHContext &ih);
 void          ih_fini(const DeviceContext &dev, IHContext &ih);
 uint32_t      ih_drain(const DeviceContext &dev, IHContext &ih,
                        IHDispatchFn dispatch, void *user);
-uint32_t      ih_poll(const DeviceContext &dev, IHContext &ih,
-                      IHEntry *outEntries, uint32_t maxEntries,
-                      uint32_t timeoutMs = 0);
 
 } // namespace amdgpu

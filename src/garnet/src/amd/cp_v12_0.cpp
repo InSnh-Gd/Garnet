@@ -635,25 +635,6 @@ kern_return_t cp_map_gfx_kgq_mes(const DeviceContext &dev, CPContext &cp, MESCon
     return kIOReturnSuccess;
 }
 
-void cp_dump_gfx_hqd(const DeviceContext &dev, const CPContext &cp) {
-    if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) return;
-    ScopedGfxOffGuard gfxGuard(dev);
-    if (!gfxGuard.ok()) {
-        CP_LOG("hqd: skipped dump (GFXOFF guard %#x)", gfxGuard.status());
-        return;
-    }
-    CP_LOG("hqd: active=%#x mapped=%#x vmid=%#x rptr=%#x wptr=%#x:%08x sw=%#llx stat=%#x me=%#x",
-           RREG32(dev, cp_reg(dev, CPRegs::CP_GFX_HQD_ACTIVE)),
-           RREG32(dev, cp_reg(dev, CPRegs::CP_GFX_HQD_MAPPED)),
-           RREG32(dev, cp_reg(dev, CPRegs::CP_GFX_HQD_VMID)),
-           RREG32(dev, cp_reg(dev, CPRegs::CP_GFX_HQD_RPTR)),
-           RREG32(dev, cp_reg(dev, CPRegs::CP_GFX_HQD_WPTR_HI)),
-           RREG32(dev, cp_reg(dev, CPRegs::CP_GFX_HQD_WPTR)),
-           (unsigned long long)cp.wptr,
-           RREG32(dev, cp_reg(dev, CPRegs::CP_STAT)),
-           RREG32(dev, cp_reg(dev, CPRegs::CP_ME_CNTL)));
-}
-
 uint64_t cp_rs64_start_pc(FwId id) {
     const FwBlob *blob = fw_get(id);
     if (!blob || !blob->data || blob->size < sizeof(gfx_firmware_header_v2_0)) {

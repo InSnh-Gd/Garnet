@@ -1326,10 +1326,3 @@ void garnet_ddc_set_hdr_active(uint32_t headIndex, bool hdr10Active) {
 IOReturn garnet_ddc_do_i2c_request(uint32_t headIndex, IOI2CRequest *request) {
     return execute_i2c_request_for_head(headIndex, request, /*fromUserspace=*/false);
 }
-
-void garnet_ddc_detach_all() {
-    for (uint32_t i = 0u; i < rdna4ddc::kMaxHeads; ++i) {
-        garnet_ddc_detach_display(i);
-    }
-    rdna4dcn::ddc_transport_shutdown();
-}

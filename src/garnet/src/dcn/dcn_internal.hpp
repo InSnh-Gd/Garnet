@@ -53,7 +53,6 @@ namespace rdna4dcn {
 
 inline constexpr uint32_t kDceLogBudget = 12u;
 inline constexpr uint64_t kDceStormCap = 200000ULL;
-inline constexpr int32_t kVTotalDeltaLines = 20;
 
 // DCN 4.1 instance-0 register offsets within BASE_IDX 2 (DMU seg2).
 enum : uint32_t {
@@ -65,13 +64,6 @@ enum : uint32_t {
     kOffVmidSettings = 0x0609u,
     kOffSurfControl  = 0x0612u,
     kOffFlipControl  = 0x0613u,
-    kOffCrcCntl      = 0x1b65u,
-    kOffCrcWinAX     = 0x1b66u,
-    kOffCrcWinAY     = 0x1b67u,
-    kOffCrcWinBX     = 0x1b68u,
-    kOffCrcWinBY     = 0x1b69u,
-    kOffCrcDataRG    = 0x1b6au,
-    kOffCrcDataB     = 0x1b6bu,
 };
 
 struct ScanGeom {
@@ -127,32 +119,9 @@ struct DcnState {
     uint64_t lastEntryNs { 0ULL };
     uint32_t logBudget { 0u };
 
-    // Diagnostic plane flip state.
-    bool flipPrepared { false };
-    uint64_t origMc { 0ULL };
-    uint64_t testMc { 0ULL };
-    uint64_t testVramOff { 0ULL };
-    uint64_t testBytes { 0ULL };
-    uint32_t fbWidth { 0u };
-    uint32_t fbHeight { 0u };
-    uint32_t fbPitchPx { 0u };
-    uint32_t fbPixFmt { 0u };
-    uint32_t fbSwMode { 0xFFFFFFFFu };
-    uint32_t flipHubp { 0u };
-    uint32_t flipOtg { 0u };
-    bool flipHeld { false };
-    uint32_t heldFrames { 0u };
-    uint32_t heldFrameCap { 0u };
-    uint64_t flipsIn { 0ULL };
-    uint64_t flipsOut { 0ULL };
-    uint64_t watchdogRestores { 0ULL };
-
-    // Boot-time OTG timing capture for same-mode verification and restore.
+    // Boot-time OTG timing capture.
     bool goldenValid { false };
     struct dcn41_otg_timing golden {};
-    uint64_t retimings { 0ULL };
-    uint64_t retimingStalls { 0ULL };
-    uint64_t goldenRestores { 0ULL };
 };
 
 // Lock hierarchy: native client lock -> gScan.lock (never reversed).
@@ -227,7 +196,6 @@ void recoverVupdateAckUnderTxn(uint32_t pipeIdx, bool verifyPending);
 void publishDalClockSnapshot(GarnetDriver *drv);
 void dcn_dal_clear_clock_snapshot();
 uint32_t dcn_ddc_edid_read(uint32_t lineIdx, uint8_t edidOut[256]);
-void dcn_log_dp_preflight(uint32_t pipeIdx, const rdna4dp::Timing &modeTiming, const char *reason);
 
 } // namespace rdna4dcn
 

@@ -853,8 +853,8 @@ uint32_t scanAcquire(uint64_t replyOut[2], uint32_t sessionId) {
 			rc = kBusy;
 			break;
 		}
-		if (gDcn.flipHeld || gDcn.srcEnabled) {
-			RDNA4LOG("rdna4scan: acquire refused: diagnostic flip or DCN IRQ already active");
+		if (gDcn.srcEnabled) {
+			RDNA4LOG("rdna4scan: acquire refused: DCN IRQ already active");
 			rc = kBusy;
 			break;
 		}

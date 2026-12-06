@@ -126,12 +126,6 @@ rdna4multi::MallProfile mall_profile_from_snapshot(GarnetDriver *owner,
 
 } // namespace
 
-rdna4multi::MallProfile activeMallProfile(GarnetDriver *owner) {
-	rdna4dal::ClockSnapshot snap {};
-	const bool haveSnap = dcn_dal_clock_snapshot(&snap);
-	return mall_profile_from_snapshot(owner, haveSnap ? &snap : nullptr);
-}
-
 rdna4multi::MultiHeadPlan planMultiHeadTopology(GarnetDriver *owner,
                                                 const rdna4multi::DisplayRequest requests[rdna4multi::kMaxDisplays],
                                                 uint32_t requestCount,

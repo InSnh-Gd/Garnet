@@ -194,7 +194,6 @@ kern_return_t nbif_v6_3_1_sdma_doorbell_range(DeviceContext &dev, int instance,
 kern_return_t nbif_v6_3_1_vcn_doorbell_range(DeviceContext &dev, uint32_t instance,
                                              bool useDoorbell);
 kern_return_t nbif_v6_3_1_remap_hdp_registers(DeviceContext &dev);
-uint32_t      nbif_v6_3_1_read_hdp_remap(DeviceContext &dev);
 kern_return_t nbif_v6_3_1_init_registers(DeviceContext &dev);
 kern_return_t nbif_v6_3_1_doorbell_path_init(DeviceContext &dev, uint64_t bar2Phys);
 

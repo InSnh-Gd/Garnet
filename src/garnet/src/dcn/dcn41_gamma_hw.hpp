@@ -84,9 +84,6 @@ public:
     // Read a snapshot of pipe state (metadata + counters + active bank).
     bool getPipeState(uint32_t pipe, dcn41_gamma_pipe_state_t *outState) const;
 
-    // Reset all software pipe snapshots (for clean test or unload teardown).
-    void resetState();
-
 private:
     void lock() const;
     void unlock() const;

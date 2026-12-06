@@ -867,17 +867,6 @@ uint32_t rdna4disp_birth_arm(IOService *accel, uint64_t out[13],
     return rdna4disp::kOk;
 }
 
-void rdna4disp_reload_open(void) {
-    if (!rdna4disp_latched_on()) return;
-    KernelEnv env;
-    rdna4disp::reload_open_flow(env);
-}
-
-bool rdna4disp_arm(bool enable) {
-    KernelEnv env;
-    return rdna4disp::arm_flow(env, enable ? 1ull : 0ull) == rdna4disp::kOk;
-}
-
 bool rdna4disp_refresh_pipes(void) {
     if (!rdna4disp_latched_on() || !rdna4disp_pipe_adopted()) return false;
     KernelEnv env;

@@ -627,13 +627,5 @@ bool DisplayGammaController::getPipeState(uint32_t pipe, dcn41_gamma_pipe_state_
     return true;
 }
 
-void DisplayGammaController::resetState() {
-    lock();
-    for (uint32_t p = 0u; p < DCN41_GAMMA_MAX_PIPES; ++p) {
-        dcn41_gamma_pipe_state_init(&fPipes[p]);
-    }
-    unlock();
-}
-
 }  // namespace dcn
 }  // namespace garnet

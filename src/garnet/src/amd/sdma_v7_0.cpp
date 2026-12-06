@@ -734,10 +734,6 @@ kern_return_t sdma_srbm_self_test(DeviceContext &dev, GMCContext &gmc, SDMAInsta
     return landed ? kIOReturnSuccess : kIOReturnIOError;
 }
 
-uint32_t sdma_active_engine_count(const DeviceContext &dev) {
-    return sdma_active_instance_count(dev);
-}
-
 bool sdma_ext_doorbell_in_nbif_range(const DeviceContext &dev, uint32_t doorbell_dword) {
     if (!sdma_doorbell_ready(dev, doorbell_dword, nullptr)) return false;
     const DoorbellIndex &idx = dev.doorbell.index;

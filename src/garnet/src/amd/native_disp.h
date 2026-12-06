@@ -43,9 +43,7 @@ void     rdna4disp_on_mode_change(void);
 void     rdna4disp_on_unlink(void);
 void     rdna4disp_shutdown(void);
 
-// State queries and operator reload/arm helpers.
-void     rdna4disp_reload_open(void);
-bool     rdna4disp_arm(bool enable);
+// State queries and pipe refresh helper.
 bool     rdna4disp_refresh_pipes(void);
 bool     rdna4disp_pipe_adopted(void);
 bool     rdna4disp_is_armed(void);

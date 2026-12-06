@@ -30,15 +30,6 @@ struct ComputeTestResult {
     uint32_t observed[kComputeThreadsX] = {};
 };
 
-// Embedded GFX12 Wave32 store-magic shader (writes kComputeMagic + lane_id to s[0:1] + lane_id * 4).
-const uint8_t *compute_store_magic_code(uint32_t *outBytes);
-
-// Build a GFX12 PM4 compute dispatch IB targeting codeVa and resultVa.
-// Returns the number of dwords written, or 0 if capacity/alignment is insufficient.
-uint32_t compute_build_va_dispatch_ib(const DeviceContext &dev, uint32_t *out,
-                                      uint32_t capacity, uint64_t codeVa,
-                                      uint64_t resultVa);
-
 // End-to-end kernel compute dispatch self-test through the GFX/CP ring.
 kern_return_t compute_dispatch_test(DeviceContext &dev, GMCContext &gmc,
                                     CPContext &cp, ComputeTestResult *out,

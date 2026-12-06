@@ -241,11 +241,6 @@ void telemetry_v2_update_vram(uint64_t realVramBytes, uint64_t poolFreeBytes, ui
 	__atomic_store_n(&gMemVramKnown, 1u, __ATOMIC_RELEASE);
 }
 
-void telemetry_v2_update_vram_largest_free(uint64_t largestFreeBytes, uint64_t slabFreeBytes) {
-	__atomic_store_n(&gMemLargestFree, largestFreeBytes, __ATOMIC_RELAXED);
-	__atomic_store_n(&gMemSlabFree, slabFreeBytes, __ATOMIC_RELAXED);
-}
-
 void telemetry_v2_sync_vram(const BringupContext *ctx) {
 	if (ctx == nullptr || ctx->gmc.real_vram_size == 0ull) return;
 	uint64_t poolFree = 0ull;

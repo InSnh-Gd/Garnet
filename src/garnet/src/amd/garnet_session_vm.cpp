@@ -40,7 +40,6 @@ VRAMAllocation  gPt[kArenaReserve]     {};
 uint16_t        gPtFree[kArenaReserve] {};
 uint32_t        gPtN            { 0u };
 uint32_t        gPtFreeN        { 0u };
-uint64_t        gPtGlobalBytes  { 0ull };
 uint64_t        gGlobalPrtMaps  { 0ull };
 
 rdna4vmid::Pool gVmidPool       {};
@@ -324,13 +323,6 @@ uint64_t host_cap_now() {
 }
 
 // ---- Session lookup & O(1) BO / MRU IB helpers -----------------------------
-Session *session_lookup_locked(const N1cRef &ref) {
-    if (ref.slot >= kMaxSessions || ref.id == 0u) return nullptr;
-    Session *s = gSlot[ref.slot];
-    if (!s || !s->open || s->id != ref.id) return nullptr;
-    return s;
-}
-
 Session *session_acquire(const N1cRef &ref) {
     if (ref.slot >= kMaxSessions || ref.id == 0u) return nullptr;
     Session *s = nullptr;

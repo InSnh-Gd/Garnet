@@ -16,9 +16,6 @@ bool odmCombineLatchedOn();
 bool odmCombineAllowed(bool modeRequired = false);
 bool dpMstLatchedOn();
 
-// Query dynamic MALL/CRB profile from active ASIC (Navi 44 16-ch/32 MiB or Navi 48 32-ch/64 MiB).
-rdna4multi::MallProfile activeMallProfile(GarnetDriver *owner);
-
 // Plan dynamic 1..4-head pipe allocation across DCN 4.01 pipes (OTG/HUBP/DPP/MPCC/OPP/DIG),
 // honoring garnet-odm=1 and garnet-mst=1 latches and dynamic MALL/CRB budgets.
 rdna4multi::MultiHeadPlan planMultiHeadTopology(GarnetDriver *owner,

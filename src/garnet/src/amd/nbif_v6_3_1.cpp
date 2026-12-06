@@ -403,19 +403,6 @@ kern_return_t nbif_v6_3_1_remap_hdp_registers(DeviceContext &dev) {
     return kr;
 }
 
-uint32_t nbif_v6_3_1_read_hdp_remap(DeviceContext &dev) {
-    uint32_t aMem = 0;
-    if (!nbif_resolve(dev, kRegRemapHdpMem, aMem)) {
-        return 0xFFFFFFFFu;
-    }
-    const uint32_t val = nbif_read_raw(dev, aMem);
-    static volatile uint32_t sLogged = 0;
-    if (__atomic_exchange_n(&sLogged, 1u, __ATOMIC_ACQ_REL) == 0u) {
-        NBIF_LOG("hdp mem flush remap=%#010x", val);
-    }
-    return val;
-}
-
 // 7. Clear STRAP_NO_SOFT_RESET_DEV0_F2 via SMN
 kern_return_t nbif_v6_3_1_init_registers(DeviceContext &dev) {
     uint32_t aStrap = 0;

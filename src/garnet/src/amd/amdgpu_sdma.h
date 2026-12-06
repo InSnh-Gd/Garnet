@@ -377,7 +377,6 @@ struct SDMAExtQueueConfig {
     bool     enable_ib;
 };
 
-uint32_t sdma_active_engine_count(const DeviceContext &dev);
 bool sdma_ext_doorbell_in_nbif_range(const DeviceContext &dev, uint32_t doorbell_dword);
 kern_return_t sdma_ext_queue_program(const DeviceContext &dev, uint32_t instance,
                                      uint32_t queue_idx, const SDMAExtQueueConfig &cfg);

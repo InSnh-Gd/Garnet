@@ -314,12 +314,4 @@ bool compute_power_needs_poll() {
 	       __atomic_load_n(&gCpwSnapLastKcqNs, __ATOMIC_ACQUIRE);
 }
 
-void compute_power_snapshot(ComputePowerSnapshot *out) {
-	if (out == nullptr) return;
-	out->workloadApplied = __atomic_load_n(&gCpwSnapApplied, __ATOMIC_ACQUIRE);
-	out->mode            = __atomic_load_n(&gCpwSnapMode, __ATOMIC_ACQUIRE);
-	out->active          = __atomic_load_n(&gCpwSnapActive, __ATOMIC_ACQUIRE);
-	out->dsState         = __atomic_load_n(&gCpwSnapDs, __ATOMIC_ACQUIRE);
-}
-
 }  // namespace amdgpu

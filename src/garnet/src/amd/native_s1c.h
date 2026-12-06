@@ -58,7 +58,6 @@ void     n1c_close(const N1cRef &ref, const char *how);
 void     n1c_unmap_for_close(const N1cRef &ref, IOUserClient *uc);
 IOReturn n1c_mark_app(const N1cRef &ref, uint64_t key);
 bool     n1c_app_allowed(const char *comm, bool *struckOut, bool *deniedOut, bool *strictOut);
-bool     n1c_log_gate(uint32_t *suppressed);
 void     n1c_video_strike(uint64_t appKey);
 
 // ---- Native user-client selectors (ABI 1.x) --------------------------------
@@ -80,10 +79,6 @@ IOReturn n1c_scan_register(const N1cRef &ref, const rdna4n_scan_reg *in, uint64_
 IOReturn n1c_scan_present(const N1cRef &ref, uint64_t slotIdx, uint64_t flags, uint64_t out[3]);
 IOReturn n1c_scan_status(const N1cRef &ref, rdna4n_scan_status *out);
 IOReturn n1c_scan_release(const N1cRef &ref, uint64_t out[2]);
-IOReturn n1c_dal_step(const N1cRef &ref, uint64_t step, uint64_t flags, rdna4n_dal_result *out);
-IOReturn n1c_mode_trial(const N1cRef &ref, uint64_t row, uint64_t dwellMs, uint64_t flags, rdna4n_mode_result *out);
-IOReturn n1c_mode_hold(const N1cRef &ref, uint64_t maxMs, uint64_t flags, rdna4n_mode_result *out);
-IOReturn n1c_mode_release(const N1cRef &ref, uint64_t flags, rdna4n_mode_result *out);
 
 // Host import, buffer copy/fill, video info, GPU timestamp.
 IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
@@ -146,9 +141,6 @@ uint32_t n1c_reclaim_quarantined_vmids();
 // ---- Per-session GPU time accounting & compute telemetry -------------------
 void     n1c_note_session_submit(uint32_t slot, uint32_t sessId, uint64_t nowNs);
 void     n1c_credit_session_gpu_time(uint32_t slot, uint32_t sessId, uint64_t deltaNs);
-bool     n1c_read_session_gpu_time(const N1cRef &ref, uint64_t *outGpuNs);
-void     n1c_read_gpu_utilization(uint32_t *outUtilPct, uint64_t *outTotalBusyNs);
-bool     n1c_read_pid_busy(int32_t pid, uint64_t *outBusyNs);
 void     n1c_compute_telemetry_counts(uint64_t *kcqSubmits, uint64_t *gfxSubmits,
                                       uint64_t *kcqEmitted, uint64_t *kcqRetired);
 void     n1c_compute_telemetry_detail(uint64_t *kcqWaits, uint64_t *kcqTimeouts,

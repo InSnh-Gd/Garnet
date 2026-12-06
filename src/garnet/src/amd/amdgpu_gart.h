@@ -43,15 +43,4 @@ struct GARTContext {
 
 kern_return_t gart_init(DeviceContext &dev, GMCContext &gmc, GARTContext &gart);
 
-kern_return_t gart_bind_sysmem(DeviceContext &dev, GARTContext &gart,
-                               uint64_t sizeBytes, uint64_t alignment,
-                               GARTBinding *outBinding);
-
-kern_return_t gart_bind_existing(DeviceContext &dev, GARTContext &gart,
-                                 uint64_t busAddr, uint64_t sizeBytes,
-                                 GARTBinding *binding);
-
-kern_return_t gart_unbind(DeviceContext &dev, GARTContext &gart,
-                          GARTBinding *binding);
-
 } // namespace amdgpu

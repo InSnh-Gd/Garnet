@@ -275,7 +275,6 @@ struct SMUContext {
 };
 
 // ---- Core PPSMC mailbox & bringup (smu_v14_0.cpp) ----
-bool          smu_is_alive(const DeviceContext &dev);
 kern_return_t smu_send_msg_with_param(const DeviceContext &dev, uint32_t msg,
                                       uint32_t param, uint32_t *readArg = nullptr);
 kern_return_t smu_send_msg(const DeviceContext &dev, uint32_t msg);
@@ -295,7 +294,6 @@ kern_return_t smu_repin_uclk_after_wake(const DeviceContext &dev, SMUContext &sm
                                         uint32_t expectedSmuVersion);
 
 kern_return_t smu_hw_init(DeviceContext &dev, SMUContext &smu, uint64_t driverTableMc = 0);
-void          smu_hw_fini(const DeviceContext &dev, SMUContext &smu);
 
 // ---- S3 / Mode-1 Reset / Runtime PM BACO-BAMACO (smu_v14_0.cpp) ----
 kern_return_t smu_prepare_mp1_for_unload(const DeviceContext &dev);
@@ -366,7 +364,6 @@ void smu_idle_dpm_start(DeviceContext &dev, SMUContext &smu,
                         IdleDpmBusyFn kcqBusyFn = nullptr, void *kcqBusyCtx = nullptr);
 void smu_idle_dpm_stop(bool unclampGfxclk = true);
 void smu_idle_dpm_note_activity(bool canBlock, bool heavy = false);
-void smu_idle_dpm_manual_override(uint32_t state);
 bool smu_idle_dpm_is_low();
 void smu_idle_dpm_kick_async(bool immediate);
 void smu_idle_dpm_arm_poll();
@@ -383,11 +380,9 @@ void          compute_power_on_resume();
 void          compute_power_stop(bool detach);
 bool          compute_power_needs_immediate_tick();
 bool          compute_power_needs_poll();
-void          compute_power_snapshot(ComputePowerSnapshot *out);
 
 // Internal pending-reply helper shared with smu_v14_0_power.cpp.
 kern_return_t smu_drain_pending_reply_locked(const DeviceContext &dev);
-bool          smu_has_pending_reply();
 void         *smu_driver_table_cpu(const DeviceContext &dev, size_t *outSize);
 
 } // namespace amdgpu

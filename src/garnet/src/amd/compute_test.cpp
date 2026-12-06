@@ -124,17 +124,6 @@ uint32_t build_dispatch_ib(const DeviceContext &dev, uint32_t *out,
 
 } // namespace
 
-const uint8_t *compute_store_magic_code(uint32_t *outBytes) {
-    if (outBytes) *outBytes = static_cast<uint32_t>(fw_shader_store_magic_size);
-    return fw_shader_store_magic;
-}
-
-uint32_t compute_build_va_dispatch_ib(const DeviceContext &dev, uint32_t *out,
-                                      uint32_t capacity, uint64_t codeVa,
-                                      uint64_t userDataPtr) {
-    return build_dispatch_ib(dev, out, capacity, codeVa, userDataPtr, false);
-}
-
 kern_return_t compute_dispatch_test(DeviceContext &dev, GMCContext &gmc,
                                     CPContext &cp, ComputeTestResult *out,
                                     bool hsaAbi) {

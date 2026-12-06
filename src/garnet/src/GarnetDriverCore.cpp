@@ -289,14 +289,6 @@ IOService *garnet_driver_pci(void) {
     return pci;
 }
 
-IOService *garnet_driver_service(void) {
-    if (!gInstanceRegistryLock) return nullptr;
-    IOLockLock(gInstanceRegistryLock);
-    GarnetDriver *d = primary_driver_unlocked();
-    IOLockUnlock(gInstanceRegistryLock);
-    return d;
-}
-
 bool rdna4_console_region(uint64_t *off, uint64_t *len, uint32_t *w, uint32_t *h, uint32_t *rowBytes) {
     GarnetDriver *d = retain_active_driver();
     if (!d) return false;
@@ -450,7 +442,7 @@ void garnet_boot_deadline_arm(uint32_t phase) {
     if (gBootDeadlineLock) IOLockUnlock(gBootDeadlineLock);
 }
 
-void garnet_boot_deadline_mark(uint32_t phase) {
+static void garnet_boot_deadline_mark(uint32_t phase) {
     __atomic_store_n(&gBootDeadlinePhase, phase, __ATOMIC_RELEASE);
 }
 
@@ -470,16 +462,6 @@ void garnet_boot_deadline_disarm(void) {
     if (gBootDeadlineLock) IOLockUnlock(gBootDeadlineLock);
 }
 
-IOService *garnet_driver_for_index_retained(uint32_t gpuIdx) {
-    if (!gInstanceRegistryLock) return nullptr;
-    IOLockLock(gInstanceRegistryLock);
-    GarnetDriver *d = static_cast<GarnetDriver *>(gGpuRegistry.driverAt(gpuIdx));
-    if (d && d != gReadyDriver) d = nullptr;
-    if (d) d->retain();
-    IOLockUnlock(gInstanceRegistryLock);
-    return d;
-}
-
 IOService *garnet_driver_for_pci_reg_id_retained(uint64_t pciRegId) {
     if (!gInstanceRegistryLock || pciRegId == 0ull) return nullptr;
     IOLockLock(gInstanceRegistryLock);
@@ -488,14 +470,6 @@ IOService *garnet_driver_for_pci_reg_id_retained(uint64_t pciRegId) {
     if (d) d->retain();
     IOLockUnlock(gInstanceRegistryLock);
     return d;
-}
-
-uint32_t garnet_driver_count(void) {
-    if (!gInstanceRegistryLock) return 0u;
-    IOLockLock(gInstanceRegistryLock);
-    const uint32_t count = gGpuRegistry.activeDriverCount();
-    IOLockUnlock(gInstanceRegistryLock);
-    return count;
 }
 
 bool garnet_registry_claim_primary_fb(uint64_t pciRegId, IOService *fb, uint32_t *outIdx) {
@@ -605,22 +579,6 @@ bool garnet_probe_admit_pci(IOPCIDevice *pci, const char *who,
     return true;
 }
 
-uint32_t rdna4_gc_base(void) {
-    GarnetDriver *d = retain_active_driver();
-    if (!d) return 0u;
-    const uint32_t base = d->deviceContext() ? d->deviceContext()->ip.getBase(amdgpu::IPBlock::GC, 0) : 0u;
-    d->release();
-    return base;
-}
-
-uint32_t rdna4_reg_read32(uint32_t reg) {
-    GarnetDriver *d = retain_active_driver();
-    if (!d) return 0xFFFFFFFFu;
-    const uint32_t val = d->mmioRead32(reg);
-    d->release();
-    return val;
-}
-
 bool rdna4_vram_read_mm(uint64_t vramOffset, uint32_t *dst, uint32_t dwords) {
     GarnetDriver *d = retain_active_driver();
     if (!d) return false;
@@ -635,17 +593,6 @@ bool rdna4_vram_write_mm(uint64_t vramOffset, const uint32_t *src, uint32_t dwor
     const bool ok = d->vramWriteMM(vramOffset, src, dwords);
     d->release();
     return ok;
-}
-
-uint32_t rdna4_vram_apple_dest_check(uint64_t off, uint64_t len) {
-    GarnetDriver *d = retain_active_driver();
-    if (!d || len == 0ull || off > ~0ull - len) {
-        if (d) d->release();
-        return 1u;
-    }
-    const uint32_t rc = (d->bar0Limit != 0ull && off + len > d->bar0Limit) ? 2u : 0u;
-    d->release();
-    return rc;
 }
 
 static volatile uint32_t gSdmaDccDefaultDone { 0u };

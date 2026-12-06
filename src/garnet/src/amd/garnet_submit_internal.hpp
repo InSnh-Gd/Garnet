@@ -289,7 +289,6 @@ extern VRAMAllocation   gPt[kArenaReserve];
 extern uint16_t         gPtFree[kArenaReserve];
 extern uint32_t         gPtN;
 extern uint32_t         gPtFreeN;
-extern uint64_t         gPtGlobalBytes;
 extern uint64_t         gGlobalPrtMaps;
 
 // VMID pool, UTCL2 quarantine table, & GART user-fence windows.
@@ -639,7 +638,6 @@ struct PtMem {
 bool     n1c_ensure_locks();
 bool     n1c_kill_switch();
 void     n1c_set_kill_switch(bool on);
-Session *session_lookup_locked(const N1cRef &ref);
 Session *session_acquire(const N1cRef &ref); // acquires Session::lock on match (caller unlocks)
 void     session_invalidate_exec_hints(Session *s);
 void     session_sync_prt(Session *s);

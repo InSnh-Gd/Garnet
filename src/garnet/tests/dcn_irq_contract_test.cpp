@@ -1,7 +1,7 @@
 // Behavioral contract test for the real ihEntry() body in dcn/dcn.cpp.
 // The Makefile extracts only that function; everything it calls is a fake
-// here.  A successful call must hold the local-display lease while the
-// watchdog restore, scanIrq(), fallback ACK and storm disable run.  A refused
+// here.  A successful call must hold the local-display lease while
+// scanIrq(), fallback ACK and storm disable run.  A refused
 // lease must consume the entry without any of those paths or ACK statistics.
 #include "dcn/dcn41_hpd_pure.h"
 #include "dcn/dcn41_vbl_irq_pure.h"
@@ -76,10 +76,6 @@ struct DcnState {
 	uint64_t firstEntryNs { 0 };
 	uint64_t lastEntryNs { 0 };
 	uint32_t logBudget { 0 };
-	bool flipHeld { false };
-	uint32_t heldFrames { 0 };
-	uint32_t heldFrameCap { 0 };
-	uint64_t watchdogRestores { 0 };
 	bool srcEnabled { false };
 	bool stormTripped { false };
 	uint8_t srcKind { 0 };
@@ -104,7 +100,6 @@ static struct {
 } gScan;
 
 static uint32_t gScanCalls;
-static uint32_t gWatchdogCalls;
 static uint32_t gAckCalls;
 static uint32_t gIrqSetCalls;
 static uint32_t gPrimaryVblCalls;
@@ -142,12 +137,6 @@ static struct dcn41_irq dcn41_ih_to_irq(uint32_t, uint32_t, uint32_t) {
 	return gFakeIrq;
 }
 
-static void flip_restore(const char *) {
-	gWatchdogCalls++;
-	expect(gLeaseActive, "watchdog plane restore runs under the acquired lease");
-	gDcn.flipHeld = false;
-}
-
 static bool scanIrq(const struct dcn41_irq &, uint64_t, int *ar) {
 	gScanCalls++;
 	expect(gLeaseActive, "scanIrq runs under the acquired lease");
@@ -175,7 +164,7 @@ static void reset_world() {
 	gDcn = DcnState {};
 	gScan.active = 0;
 	gScan.otg = 0;
-	gScanCalls = gWatchdogCalls = gAckCalls = gIrqSetCalls = 0;
+	gScanCalls = gAckCalls = gIrqSetCalls = 0;
 	gPrimaryVblCalls = gPrimaryVblLastOtg = 0;
 	gPrimaryHpdCalls = gPrimaryHpdLastPin = 0;
 	gPrimaryHpdLastShort = gPrimaryHpdLastSense = false;
@@ -204,16 +193,11 @@ static void contract_checks() {
 	reset_world();
 	gDcn.armed = true;
 	gScan.active = 1u;
-	gDcn.flipHeld = true;
-	gDcn.heldFrames = 0u;
-	gDcn.heldFrameCap = 0u;
 	expect(ihEntry(DCN41_IH_CLIENT_DCE, 7u, 8u),
 	       "a leased DCN entry is consumed");
 	expect(gTxnBegins == 1u && gTxnEnds == 1u && !gLeaseActive && gLastFastAckPriority,
 	       "the successful path creates and releases exactly one ACK-priority fast lease");
 	expect(gScanCalls == 1u, "an active scanout path calls scanIrq once");
-	expect(gWatchdogCalls == 1u && gDcn.watchdogRestores == 1u,
-	       "the VUPDATE watchdog restore runs once");
 	expect(gAckCalls == 0u, "scanIrq owns the ACK when it handles the entry");
 	expect(gDcn.dceByKind[DCN41_IRQ_VUPDATE_NO_LOCK] == 1u,
 	       "a successfully acknowledged entry keeps the normal kind count");
@@ -239,9 +223,6 @@ static void contract_checks() {
 	reset_world();
 	gTxnAllowed = false;
 	gDcn.armed = true;
-	gDcn.flipHeld = true;
-	gDcn.heldFrames = 1u;
-	gDcn.heldFrameCap = 0u;
 	gDcn.dceEntries = kDceStormCap + 1u;
 	gDcn.srcEnabled = true;
 	gDcn.srcKind = DCN41_IRQ_VSTARTUP;
@@ -251,10 +232,8 @@ static void contract_checks() {
 	       "a refused lease consumes the DCN entry");
 	expect(gTxnBegins == 1u && gTxnEnds == 0u && !gLeaseActive,
 	       "the refused path attempts one lease and holds none");
-	expect(gScanCalls == 0u && gWatchdogCalls == 0u && gAckCalls == 0u &&
-	       gIrqSetCalls == 0u,
-	       "a refused lease performs no ACK, plane, scanIrq or source write");
-	expect(gDcn.flipHeld, "a refused lease does not pretend the plane was restored");
+	expect(gScanCalls == 0u && gAckCalls == 0u && gIrqSetCalls == 0u,
+	       "a refused lease performs no ACK, scanIrq or source write");
 	expect(gDcn.dceEntries == entryBefore + 1u && gDcn.irqRefusals == 1u,
 	       "the refused entry has its own count");
 	expect(gDcn.irqRefusalLogs == 1u, "the refused entry has its own bounded log count");

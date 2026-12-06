@@ -11,9 +11,7 @@ namespace amdgpu {
 
 constexpr uint32_t kRdna4LogRingBytes = 2u * 1024u * 1024u;
 
-void     rdna4_log_init();
 void     rdna4_log_fini();
-void     rdna4_log_reset();
 void     rdna4_logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 uint32_t rdna4_log_read(uint32_t offset, void *dst, uint32_t maxBytes,
                         uint64_t *outTotalWritten = nullptr,

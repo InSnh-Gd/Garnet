@@ -86,14 +86,6 @@ bool mes_kern_gfx_unmap_idle_for_gfxoff(BringupContext &ctx) {
     return ready;
 }
 
-bool mes_kern_gfx_session_affected_by_reset(uint32_t sessionId) {
-    IOLock *lk = __atomic_load_n(&gMesKernGfxLock, __ATOMIC_ACQUIRE);
-    if (lk) IOLockLock(lk);
-    const bool affected = gMesKernGfxMgr.session_affected_by_reset(sessionId);
-    if (lk) IOLockUnlock(lk);
-    return affected;
-}
-
 uint32_t mes_kern_gfx_s3_quiesce(BringupContext &ctx) {
     if (!mes_gfx_pipe_ready(ctx) || !ctx.dev) return 0u;
     IOLock *lk = __atomic_load_n(&gMesKernGfxLock, __ATOMIC_ACQUIRE);

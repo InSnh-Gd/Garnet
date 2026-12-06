@@ -1145,18 +1145,6 @@ void smu_idle_dpm_note_activity(bool canBlock, bool heavy) {
     if (needRearm) smu_idle_dpm_arm_timer_ms(kIdleDpmPollMs);
 }
 
-void smu_idle_dpm_manual_override(uint32_t state) {
-    SmuSeq seq;
-    if (!seq.held) return;
-    if (gIdleDpmSmu) {
-        gIdleDpmSmu->idleDpm.on_manual_override(state);
-    }
-    __atomic_store_n(&gIdleDpmInLow, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gIdleDpmWantBoost, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gIdleDpmLightSubmits, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gIdleDpmLowProbeArmed, 0u, __ATOMIC_RELEASE);
-}
-
 bool smu_idle_dpm_is_low() {
     return __atomic_load_n(&gIdleDpmInLow, __ATOMIC_ACQUIRE) != 0u;
 }
