@@ -153,6 +153,29 @@ void scanShutdown();
 bool modeTrialBusy();
 uint32_t scanGeneration();
 bool scanActive();
+uint32_t planeFormatForOtg(uint32_t otg);
+uint32_t primaryPlaneFormat();
+void displayTransitionBegin();
+void displayTransitionEnd();
+bool displayTransitionBusy();
+
+struct ScopedDisplayTransition {
+    bool active { false };
+    ScopedDisplayTransition() {
+        displayTransitionBegin();
+        active = true;
+    }
+    void release() {
+        if (active) {
+            displayTransitionEnd();
+            active = false;
+        }
+    }
+    ~ScopedDisplayTransition() { release(); }
+    ScopedDisplayTransition(const ScopedDisplayTransition &) = delete;
+    ScopedDisplayTransition &operator=(const ScopedDisplayTransition &) = delete;
+};
+
 bool vblSample(uint64_t *periodNsOut, uint64_t *delayNsOut, uint64_t *nowAbsOut);
 void scanEscape(const char *reason);
 void scanEscapeModeChange(const char *reason);

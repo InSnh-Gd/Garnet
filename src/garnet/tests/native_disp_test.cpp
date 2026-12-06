@@ -80,6 +80,8 @@ struct MockEnv {
     bool isArmed = false;
     bool isHung = false;
     bool scanOwned = false;
+    bool transitionBusy = false;
+    uint32_t primaryPlaneFmt = kPlaneFmtARGB8888;
     bool hasAccel = true;
     bool adoptBusy = false;
     bool requestProbeOk = true;
@@ -279,6 +281,12 @@ struct MockEnv {
 
     bool scan_active(uint64_t pipe) {
         return pipe_map_disp_index(pipeMap, pipe) == 0u ? scanOwned : false;
+    }
+    bool transition_busy(uint64_t pipe) {
+        return pipe_map_disp_index(pipeMap, pipe) == 0u ? transitionBusy : false;
+    }
+    uint32_t plane_format(uint64_t pipe) {
+        return pipe_map_disp_index(pipeMap, pipe) == 0u ? primaryPlaneFmt : kPlaneFmtARGB8888;
     }
     void note_scan_owned_submit() { scanSkippedSubmits++; }
     void note_null_pipe() { nullPipeNotes++; }
@@ -793,6 +801,121 @@ void test_crash_guard_same_pid_vs_restart_loop(Suite &s) {
             "third distinct WindowServer PID within window trips kAdGuard auto-disarm");
 }
 
+void test_format_conversion_and_transition_guard(Suite &s) {
+    // 1. Exact pure integer BGRA8 <-> ARGB2101010 ('l10r') conversions.
+    s.check(bgra8_to_l10r(0x00000000u) == 0x00000000u, "bgra8_to_l10r transparent black");
+    s.check(bgra8_to_l10r(0xFF000000u) == 0xC0000000u,
+            "bgra8_to_l10r opaque black maps to pure 10-bit black (0 red)");
+    s.check(bgra8_to_l10r(0xFFFF0000u) == 0xFFF00000u, "bgra8_to_l10r pure red");
+    s.check(bgra8_to_l10r(0xFF00FF00u) == 0xC00FFC00u, "bgra8_to_l10r pure green");
+    s.check(bgra8_to_l10r(0xFF0000FFu) == 0xC00003FFu, "bgra8_to_l10r pure blue");
+    s.check(bgra8_to_l10r(0xFFFFFFFFu) == 0xFFFFFFFFu, "bgra8_to_l10r pure white");
+    s.check(bgra8_to_l10r(0xFF804020u) == ((3u << 30) | (0x202u << 20) | (0x101u << 10) | 0x080u),
+            "bgra8_to_l10r bit-replicates mid-range RGB");
+
+    s.check(l10r_to_bgra8(0x00000000u) == 0x00000000u, "l10r_to_bgra8 transparent black");
+    s.check(l10r_to_bgra8(0xC0000000u) == 0xFF000000u, "l10r_to_bgra8 opaque black");
+    s.check(l10r_to_bgra8(0xFFF00000u) == 0xFFFF0000u, "l10r_to_bgra8 pure red");
+    s.check(l10r_to_bgra8(0xC00FFC00u) == 0xFF00FF00u, "l10r_to_bgra8 pure green");
+    s.check(l10r_to_bgra8(0xC00003FFu) == 0xFF0000FFu, "l10r_to_bgra8 pure blue");
+    s.check(l10r_to_bgra8(0xFFFFFFFFu) == 0xFFFFFFFFu, "l10r_to_bgra8 pure white");
+
+    // 2. Format admission matrix.
+    s.check(copy_op_for_formats(kFmtBGRA, kPlaneFmtARGB8888) == kCopyRaw &&
+            copy_op_for_formats(kFmtL10R, kPlaneFmtARGB2101010) == kCopyRaw &&
+            copy_op_for_formats(kFmtBGRA, kPlaneFmtARGB2101010) == kCopyBgraToL10r &&
+            copy_op_for_formats(kFmtL10R, kPlaneFmtARGB8888) == kCopyL10rToBgra,
+            "copy_op_for_formats routes matching and cross-depth BGRA/l10r pairs");
+    s.check(copy_op_for_formats(kFmtBGRA, 0u) == kCopyReject &&
+            copy_op_for_formats(kFmtBGRA, 14u) == kCopyReject &&
+            copy_op_for_formats(0x52476841u, kPlaneFmtARGB2101010) == kCopyReject &&
+            copy_op_for_formats(0x77333072u, kPlaneFmtARGB2101010) == kCopyReject,
+            "copy_op_for_formats fails closed on unknown plane or surface formats");
+
+    MockEnv env;
+    env.setupDefaultObjects();
+    s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk,
+            "adopt and arm for format/transition tests");
+    uint64_t ret = 0ull;
+    const uint64_t args279[1] = { env.txnAddr };
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, args279, 1u, &ret) == 1,
+            "submitTransaction prepares MD");
+
+    auto fillPixels = [&](const uint32_t *pattern, size_t nPat) {
+        uint8_t *src = env.mem.locate(env.srcAddr, sizeof(env.consoleBuf));
+        const size_t totalPx = sizeof(env.consoleBuf) / 4u;
+        for (size_t i = 0u; i < totalPx; ++i) {
+            const uint32_t v = pattern[i % nPat];
+            std::memcpy(src + i * 4u, &v, 4u);
+        }
+    };
+    auto readConsolePx = [&](size_t idx) -> uint32_t {
+        uint32_t v = 0u;
+        std::memcpy(&v, env.consoleBuf + idx * 4u, 4u);
+        return v;
+    };
+
+    // 3. BGRA8 source onto live 10-bit plane (fmt=10) converts in-place (0xFF000000 -> 0xC0000000).
+    const uint32_t bgraPat[5] = { 0xFF000000u, 0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0xFFFFFFFFu };
+    const uint32_t l10rPat[5] = { 0xC0000000u, 0xFFF00000u, 0xC00FFC00u, 0xC00003FFu, 0xFFFFFFFFu };
+    fillPixels(bgraPat, 5u);
+    env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtBGRA);
+    env.primaryPlaneFmt = kPlaneFmtARGB2101010;
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfCopied && env.consoleWrites == 8u,
+            "BGRA8 onto fmt=10 plane succeeds via in-place conversion");
+    bool convOk = true;
+    for (size_t i = 0u; i < sizeof(env.consoleBuf) / 4u; ++i) {
+        if (readConsolePx(i) != l10rPat[i % 5u]) { convOk = false; break; }
+    }
+    s.check(convOk, "BGRA8 -> ARGB2101010 wrote exact 10-bit black/R/G/B/white pixels");
+
+    // 4. 'l10r' source onto live 10-bit plane (fmt=10) performs direct raw copy.
+    fillPixels(l10rPat, 5u);
+    std::memset(env.consoleBuf, 0, sizeof(env.consoleBuf));
+    env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtL10R);
+    env.primaryPlaneFmt = kPlaneFmtARGB2101010;
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfCopied,
+            "l10r onto fmt=10 plane succeeds via raw copy");
+    s.check(std::memcmp(env.consoleBuf, env.mem.locate(env.srcAddr, sizeof(env.consoleBuf)),
+                        sizeof(env.consoleBuf)) == 0,
+            "l10r raw copy preserves exact 10-bit bytes");
+
+    // 5. 'l10r' source onto live 8-bit plane (fmt=8) converts 10->8 in-place.
+    std::memset(env.consoleBuf, 0, sizeof(env.consoleBuf));
+    env.primaryPlaneFmt = kPlaneFmtARGB8888;
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfCopied,
+            "l10r onto fmt=8 plane succeeds via 10->8 conversion");
+    bool downOk = true;
+    for (size_t i = 0u; i < sizeof(env.consoleBuf) / 4u; ++i) {
+        if (readConsolePx(i) != bgraPat[i % 5u]) { downOk = false; break; }
+    }
+    s.check(downOk, "l10r -> BGRA8 wrote exact 8-bit black/R/G/B/white pixels");
+
+    // 6. Active modeset/depth transition skips console_write (kPfTransition) while still stamping VBL.
+    const uint64_t writesBefore = env.consoleWrites;
+    const uint32_t vblsBefore = env.vblWroteCount;
+    env.transitionBusy = true;
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfTransition && env.consoleWrites == writesBefore &&
+            env.vblWroteCount == vblsBefore + 1u,
+            "transition_busy skips console writes while still stamping VBL");
+    env.transitionBusy = false;
+
+    // 7. Unknown plane format and unsupported source FourCC fail closed with kPfFormat.
+    env.primaryPlaneFmt = 0u;
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfFormat && env.consoleWrites == writesBefore,
+            "unknown live plane format fails closed with kPfFormat");
+    env.primaryPlaneFmt = kPlaneFmtARGB2101010;
+    env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, 0x52476841u); // 'RGhA'
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfFormat && env.consoleWrites == writesBefore,
+            "unsupported source format ('RGhA') fails closed with kPfFormat");
+}
+
 }  // namespace
 
 int main() {
@@ -802,6 +925,7 @@ int main() {
     test_adopt_null_pipe_refusal(s);
     test_multipipe_adopt_present_and_vbl(s);
     test_crash_guard_same_pid_vs_restart_loop(s);
+    test_format_conversion_and_transition_guard(s);
     std::printf("native_disp_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

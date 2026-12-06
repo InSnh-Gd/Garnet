@@ -454,11 +454,89 @@ constexpr uint32_t submit_result(bool statusKnown, uint32_t txnStatus) {
 constexpr uint64_t iscomplete_result() { return 1ull; }
 
 constexpr uint32_t kFmtBGRA = 0x42475241u; // 'BGRA' (kCVPixelFormatType_32BGRA)
+constexpr uint32_t kFmtL10R = 0x6C313072u; // 'l10r' (kCVPixelFormatType_ARGB2101010LEPacked)
+constexpr uint32_t kPlaneFmtARGB8888    = 8u;
+constexpr uint32_t kPlaneFmtARGB2101010 = 10u;
+
+enum CopyOp : uint32_t {
+    kCopyReject     = 0u,
+    kCopyRaw        = 1u,
+    kCopyBgraToL10r = 2u,
+    kCopyL10rToBgra = 3u,
+};
+
+constexpr CopyOp copy_op_for_formats(uint32_t srcFmt, uint32_t planeFmt) {
+    if (planeFmt == kPlaneFmtARGB8888) {
+        if (srcFmt == kFmtBGRA) return kCopyRaw;
+        if (srcFmt == kFmtL10R) return kCopyL10rToBgra;
+        return kCopyReject;
+    }
+    if (planeFmt == kPlaneFmtARGB2101010) {
+        if (srcFmt == kFmtL10R) return kCopyRaw;
+        if (srcFmt == kFmtBGRA) return kCopyBgraToL10r;
+        return kCopyReject;
+    }
+    return kCopyReject;
+}
 
 constexpr bool source_admitted(uint64_t baseOffset, uint32_t planeCount,
-                               uint32_t pixelFormat, uint32_t bytesPerElement) {
-    return baseOffset == 0ull && planeCount <= 1u &&
-           pixelFormat == kFmtBGRA && bytesPerElement == 4u;
+                               uint32_t pixelFormat, uint32_t bytesPerElement,
+                               uint32_t planeFmt = kPlaneFmtARGB8888) {
+    return baseOffset == 0ull && planeCount <= 1u && bytesPerElement == 4u &&
+           copy_op_for_formats(pixelFormat, planeFmt) != kCopyReject;
+}
+
+// Pure integer 8-bit ARGB8888 ('BGRA' LE: A[31:24] R[23:16] G[15:8] B[7:0]) ->
+// 10-bit ARGB2101010 ('l10r' LE: A[31:30] R[29:20] G[19:10] B[9:0]).
+constexpr uint32_t bgra8_to_l10r(uint32_t px) {
+    const uint32_t a2  = (px >> 30) & 0x3u;
+    const uint32_t r8  = (px >> 16) & 0xFFu;
+    const uint32_t g8  = (px >> 8)  & 0xFFu;
+    const uint32_t b8  =  px        & 0xFFu;
+    const uint32_t r10 = (r8 << 2) | (r8 >> 6);
+    const uint32_t g10 = (g8 << 2) | (g8 >> 6);
+    const uint32_t b10 = (b8 << 2) | (b8 >> 6);
+    return (a2 << 30) | (r10 << 20) | (g10 << 10) | b10;
+}
+
+// Pure integer 10-bit ARGB2101010 ('l10r' LE) -> 8-bit ARGB8888 ('BGRA' LE).
+constexpr uint32_t l10r_to_bgra8(uint32_t px) {
+    const uint32_t a2 = (px >> 30) & 0x3u;
+    const uint32_t a8 = a2 * 0x55u;
+    const uint32_t r8 = (px >> 22) & 0xFFu;
+    const uint32_t g8 = (px >> 12) & 0xFFu;
+    const uint32_t b8 = (px >> 2)  & 0xFFu;
+    return (a8 << 24) | (r8 << 16) | (g8 << 8) | b8;
+}
+
+inline void convert_row_inplace(uint8_t *buf, uint64_t pixelCount, CopyOp op) {
+    if (op == kCopyBgraToL10r) {
+        for (uint64_t i = 0ull; i < pixelCount; ++i) {
+            uint8_t *p = buf + i * 4ull;
+            const uint32_t src = static_cast<uint32_t>(p[0]) |
+                                 (static_cast<uint32_t>(p[1]) << 8) |
+                                 (static_cast<uint32_t>(p[2]) << 16) |
+                                 (static_cast<uint32_t>(p[3]) << 24);
+            const uint32_t dst = bgra8_to_l10r(src);
+            p[0] = static_cast<uint8_t>(dst & 0xFFu);
+            p[1] = static_cast<uint8_t>((dst >> 8) & 0xFFu);
+            p[2] = static_cast<uint8_t>((dst >> 16) & 0xFFu);
+            p[3] = static_cast<uint8_t>((dst >> 24) & 0xFFu);
+        }
+    } else if (op == kCopyL10rToBgra) {
+        for (uint64_t i = 0ull; i < pixelCount; ++i) {
+            uint8_t *p = buf + i * 4ull;
+            const uint32_t src = static_cast<uint32_t>(p[0]) |
+                                 (static_cast<uint32_t>(p[1]) << 8) |
+                                 (static_cast<uint32_t>(p[2]) << 16) |
+                                 (static_cast<uint32_t>(p[3]) << 24);
+            const uint32_t dst = l10r_to_bgra8(src);
+            p[0] = static_cast<uint8_t>(dst & 0xFFu);
+            p[1] = static_cast<uint8_t>((dst >> 8) & 0xFFu);
+            p[2] = static_cast<uint8_t>((dst >> 16) & 0xFFu);
+            p[3] = static_cast<uint8_t>((dst >> 24) & 0xFFu);
+        }
+    }
 }
 
 constexpr uint32_t kScratchBytes = 16384u;
@@ -526,7 +604,8 @@ enum PerfReason : uint32_t {
     kPfDstWrite     = 18u,
     kPfNotPrepared  = 19u,
     kPfScanOwned    = 20u,
-    kPfCount        = 21u,
+    kPfTransition   = 21u,
+    kPfCount        = 22u,
 };
 
 constexpr const char *perf_name(uint32_t r) {
@@ -551,6 +630,7 @@ constexpr const char *perf_name(uint32_t r) {
          : r == kPfDstWrite    ? "console write refused"
          : r == kPfNotPrepared ? "descriptor not prepared by submit"
          : r == kPfScanOwned   ? "scanout plane owned by native client"
+         : r == kPfTransition  ? "display mode/depth transition in progress"
          : "unknown";
 }
 

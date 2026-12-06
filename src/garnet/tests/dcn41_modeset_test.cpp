@@ -69,6 +69,10 @@ struct MockDcn {
 	bool holdDetCurrent = false;
 	uint32_t rejectNextWrite = 0u;
 	bool clobberDigOnPhyDisable = true;
+	uint32_t otgLockDelayPolls = 0u;
+	bool otgLockStuck = false;
+	uint32_t otgLockPollsRemaining = 0u;
+	uint32_t otgLockPollsSeen = 0u;
 
 	// AUX state machine (DPCD native read/write over DP_AUX1)
 	uint8_t auxTx[20] {};
@@ -328,6 +332,24 @@ struct MockDcn {
 		if (injectUnderflow && absDw == kSeg2 + rdna4modeset::kSeg2OptcInGlobal + otg * rdna4modeset::kSeg2OdmStride) {
 			return regs[absDw] | 0x0400u; // UNDERFLOW_OCCURRED_STATUS
 		}
+		for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) {
+			if (absDw == kSeg2 + rdna4modeset::kSeg2Otg0MasterLock + p * rdna4modeset::kSeg2OtgStride) {
+				uint32_t cur = regs.count(absDw) ? regs[absDw] : 0u;
+				if ((cur & 1u) != 0u) {
+					++otgLockPollsSeen;
+					if (otgLockStuck) {
+						return 1u; // LOCK=1, UPDATE_LOCK_STATUS=0 (stuck)
+					}
+					if (otgLockPollsRemaining > 0u) {
+						--otgLockPollsRemaining;
+						return 1u; // LOCK=1, status not latched yet
+					}
+					regs[absDw] = 0x00000101u;
+					return 0x00000101u;
+				}
+				return cur;
+			}
+		}
 		return regs.count(absDw) ? regs[absDw] : 0u;
 	}
 
@@ -399,7 +421,13 @@ struct MockDcn {
 		}
 		for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) {
 			if (absDw == kSeg2 + rdna4modeset::kSeg2Otg0MasterLock + p * rdna4modeset::kSeg2OtgStride) {
-				regs[absDw] = (val & 1u) ? 0x00000101u : 0x00000000u; // mirror UPDATE_LOCK_STATUS
+				if (val & 1u) {
+					otgLockPollsRemaining = otgLockDelayPolls;
+					regs[absDw] = (otgLockStuck || otgLockDelayPolls > 0u) ? 0x00000001u : 0x00000101u;
+				} else {
+					otgLockPollsRemaining = 0u;
+					regs[absDw] = 0x00000000u;
+				}
 				return true;
 			}
 			if (absDw == kSeg2 + rdna4modeset::kSeg2Otg0Control + p * rdna4modeset::kSeg2OtgStride) {
@@ -1505,18 +1533,36 @@ void testTenBitSdrLinkAndPlaneFormat() {
 		assert(mock.deniedWrites == 0u);
 	}
 
-	// 5. Atomic depth-only programPlaneFormat on OTG0 and non-zero OTG2 (all writes inside allow ranges).
+	// 5. Atomic depth-only programPlaneFormat on OTG0 and non-zero OTG2 (all writes inside allow ranges),
+	//    verifying UPDATE_LOCK_STATUS polling and fail-closed timeout without mutating HUBP/CNVC.
 	{
 		for (uint32_t pipe : { 0u, 2u }) {
 			MockDcn mock;
 			mock.otg = pipe;
 			mock.initLiveMiMonitor4k60();
+			const uint32_t pOb = pipe * rdna4modeset::kSeg2OtgStride;
 			const uint32_t pHb = pipe * rdna4modeset::kSeg2HubpStride;
 			const uint32_t pCb = pipe * rdna4modeset::kSeg2CnvcStride;
+
+			// Delayed UPDATE_LOCK_STATUS (3 polls) must be waited on before programming format.
+			mock.otgLockDelayPolls = 3u;
+			mock.otgLockPollsSeen = 0u;
 			assert(rdna4modeset::programPlaneFormat(mock.makeHw(), pipe, 1));
+			assert(mock.otgLockPollsSeen == 4u);
 			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + pHb] & 0x7fu) == 10u);
 			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + pCb] & 0x17fu) == 10u);
 			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0Alpha2BitLut + pCb] == 0xffaa5500u);
+			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0MasterLock + pOb] == 0u);
+
+			// Stuck UPDATE_LOCK_STATUS fails closed, unlocks OTG, and leaves HUBP/CNVC untouched.
+			mock.otgLockDelayPolls = 0u;
+			mock.otgLockStuck = true;
+			assert(!rdna4modeset::programPlaneFormat(mock.makeHw(), pipe, 0));
+			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0MasterLock + pOb] == 0u);
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + pHb] & 0x7fu) == 10u);
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + pCb] & 0x17fu) == 10u);
+
+			mock.otgLockStuck = false;
 			assert(rdna4modeset::programPlaneFormat(mock.makeHw(), pipe, 0));
 			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + pHb] & 0x7fu) == 8u);
 			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + pCb] & 0x17fu) == 8u);

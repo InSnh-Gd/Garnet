@@ -1694,6 +1694,20 @@ inline bool programPlaneFormat(const Hw &hw, uint32_t otg, int32_t depth) {
 	if (origSurf == 0xffffffffu || origPix == 0xffffffffu || origCtl == 0xffffffffu) return false;
 
 	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Otg0MasterLock + ob, 1u)) return false;
+	bool lockHeld = false;
+	for (uint32_t us = 0u; us < 5000u; us += 10u) {
+		const uint32_t st = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0MasterLock + ob);
+		if (st == 0xffffffffu) break;
+		if ((st & kOtgLockStatusMask) == kOtgLockStatusMask) {
+			lockHeld = true;
+			break;
+		}
+		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
+	}
+	if (!lockHeld) {
+		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0MasterLock + ob, 0u);
+		return false;
+	}
 	const bool ok = programPlaneFormatLocked(hw, otg, depth);
 	if (!ok) {
 		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Hubp0SurfConfig + hb, origSurf);

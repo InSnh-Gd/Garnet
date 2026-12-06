@@ -960,9 +960,6 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
     const bool needDpLinkUpgrade = ((depth == 1 || targetIsHdr10) &&
                                     fActiveOutput.found && fActiveOutput.isDp && fLinkBpc < 10u);
     const bool depthOnly         = (displayMode == fCurrentMode && depth != fCurrentDepth && !needDpLinkUpgrade);
-    const bool depthChanged      = (depth != fCurrentDepth);
-    const bool geomChanged       = (px.activeWidth != fConsoleW || px.activeHeight != fConsoleH ||
-                                    px.bytesPerRow != fConsoleRow);
 
     // Pause HW VBL and drain callbacks, mark cursor for reprogram, and disarm FAMS2 before modeset.
     syncHardwareVbl(false);
@@ -1001,26 +998,29 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
     }
 
     IOReturn rc = kIOReturnSuccess;
-    if (depthOnly) {
-        rc = applyPlaneDepthOnlyLocked(depth);
-    } else {
-        rc = applyHardwareModeLocked(displayMode, depth, /*forceRetrain=*/false,
-                                     /*deferPostModePolicy=*/true);
+    {
+        rdna4dcn::ScopedDisplayTransition transGuard;
+        if (depthOnly) {
+            rc = applyPlaneDepthOnlyLocked(depth);
+        } else {
+            rc = applyHardwareModeLocked(displayMode, depth, /*forceRetrain=*/false,
+                                         /*deferPostModePolicy=*/true);
+        }
+
+        if (rc == kIOReturnSuccess) {
+            // Keep plane depth and fCurrentDepth consistent if DP modeset fell back from 10 to 8 bpc.
+            const IOIndex appliedDepth = (depth == 1 && fLinkBpc < 10u) ? 0 : depth;
+            if (appliedDepth != depth) {
+                (void)applyPlaneDepthOnlyLocked(appliedDepth);
+            }
+            fCurrentMode  = displayMode;
+            fCurrentDepth = appliedDepth;
+        }
     }
 
     bool hdrChanged = false, hdrActive = false;
     rdna4_agdc_port_state agdcSnap {};
     if (rc == kIOReturnSuccess) {
-        // Keep plane depth and fCurrentDepth consistent if DP modeset fell back from 10 to 8 bpc.
-        const IOIndex appliedDepth = (depth == 1 && fLinkBpc < 10u) ? 0 : depth;
-        if (appliedDepth != depth) {
-            (void)applyPlaneDepthOnlyLocked(appliedDepth);
-        }
-        fCurrentMode  = displayMode;
-        fCurrentDepth = appliedDepth;
-        if (depthChanged || geomChanged) {
-            clearConsoleVram(px.bytesPerPlane);
-        }
         syncHdr10SignalingLocked(&hdrChanged, &hdrActive);
         if (!depthOnly) {
             optimizeDet0AndUclkLocked(drv);

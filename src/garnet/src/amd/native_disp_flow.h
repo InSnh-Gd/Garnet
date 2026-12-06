@@ -427,6 +427,7 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
     *bytesOut = 0ull;
     if (!e.armed()) return kPfDisarmed;
     if (e.scan_active(pipe)) return kPfScanOwned;
+    if (e.transition_busy(pipe)) return kPfTransition;
     uint64_t surf = 0ull, res = 0ull;
     const uint32_t lr = plane0_locate(e, txn, &surf, &res);
     if (lr != 0u) return lr;
@@ -452,7 +453,11 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
     if (!sysmem_md(e, sm, &s.smLen, &md)) return kPfBadSrc;
     e.note_source(s);
 
-    if (!source_admitted(s.base, s.planes, s.fmt, s.bpe)) return kPfFormat;
+    const uint32_t planeFmt = e.plane_format(pipe);
+    const CopyOp copyOp = copy_op_for_formats(s.fmt, planeFmt);
+    if (!source_admitted(s.base, s.planes, s.fmt, s.bpe, planeFmt) || copyOp == kCopyReject) {
+        return kPfFormat;
+    }
     if (!geometry_agrees(s.sw, s.sh, s.sbpr, s.rw, s.rh, s.rbpr)) return kPfMismatch;
 
     ConsoleInfo c {};
@@ -485,8 +490,19 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
         reason = kPfNoScratch;
     } else {
         for (uint64_t y = 0ull; y < s.sh; ++y) {
+            if (e.transition_busy(pipe)) {
+                reason = kPfTransition;
+                break;
+            }
             if (!e.src_read(md, y * s.sbpr, buf, row)) {
                 reason = kPfSrcRead;
+                break;
+            }
+            if (copyOp != kCopyRaw) {
+                convert_row_inplace(buf, s.sw, copyOp);
+            }
+            if (e.transition_busy(pipe)) {
+                reason = kPfTransition;
                 break;
             }
             if (!e.console_write(pipe, y * c.stride, buf, row)) {

@@ -242,6 +242,21 @@ struct KernelEnv {
     bool scan_active(uint64_t pipe) {
         return disp_index_for_pipe(pipe) == 0u ? rdna4dcn::scanActive() : false;
     }
+    bool transition_busy(uint64_t pipe) {
+        return disp_index_for_pipe(pipe) == 0u ? rdna4dcn::displayTransitionBusy() : false;
+    }
+    uint32_t plane_format(uint64_t pipe) {
+        const uint32_t dispIdx = disp_index_for_pipe(pipe);
+        if (dispIdx == 0u) {
+            return rdna4dcn::primaryPlaneFormat();
+        }
+        uint32_t otg = 0u;
+        if (GarnetDisplayNub::timingForIndex(dispIdx, &otg, nullptr)) {
+            const uint32_t fmt = rdna4dcn::planeFormatForOtg(otg);
+            if (fmt != 0u) return fmt;
+        }
+        return rdna4disp::kPlaneFmtARGB8888;
+    }
     void note_scan_owned_submit() { __atomic_add_fetch(&gD.submitScanSkipped, 1ull, __ATOMIC_RELAXED); }
 
     void note_null_pipe() {

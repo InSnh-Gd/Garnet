@@ -460,6 +460,47 @@ bool scanActive() {
 	return __atomic_load_n(&gScan.active, __ATOMIC_SEQ_CST) != 0u;
 }
 
+static volatile uint32_t gDisplayTransitionCount = 0u;
+
+void displayTransitionBegin() {
+	__atomic_fetch_add(&gDisplayTransitionCount, 1u, __ATOMIC_SEQ_CST);
+}
+
+void displayTransitionEnd() {
+	__atomic_fetch_sub(&gDisplayTransitionCount, 1u, __ATOMIC_SEQ_CST);
+}
+
+bool displayTransitionBusy() {
+	return __atomic_load_n(&gDisplayTransitionCount, __ATOMIC_SEQ_CST) != 0u;
+}
+
+uint32_t planeFormatForOtg(uint32_t otg) {
+	if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) || otg >= DCN41_NUM_PIPES) {
+		return 0u;
+	}
+	const uint32_t hubp = resolve_hubp_for_otg(otg);
+	if (hubp >= DCN41_NUM_PIPES) {
+		return 0u;
+	}
+	const uint32_t surfCfg = dcn_rreg(&gDcn, hubp_reg(kOffSurfConfig, hubp));
+	return (surfCfg == UINT32_MAX) ? 0u : (surfCfg & 0x7Fu);
+}
+
+uint32_t primaryPlaneFormat() {
+	if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) {
+		return 0u;
+	}
+	uint32_t otg = garnet_primary_fb_active_otg();
+	if (otg >= DCN41_NUM_PIPES) {
+		const int lit = lit_otg();
+		if (lit < 0 || lit >= static_cast<int>(DCN41_NUM_PIPES)) {
+			return 0u;
+		}
+		otg = static_cast<uint32_t>(lit);
+	}
+	return planeFormatForOtg(otg);
+}
+
 namespace {
 struct VblCache {
 	uint64_t atNs;

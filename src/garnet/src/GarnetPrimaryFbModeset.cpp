@@ -359,8 +359,18 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
             (void)detectLiveOutputLocked(drv, &live);
         }
         const uint32_t otg = activeOtg();
+        rdna4dcn::ScopedDisplayTransition transGuard;
         rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
         if (txn.ok) {
+            rdna4dcn::scanEscapeModeChange("depth-change");
+            const uint64_t clearBytes64 =
+                (fConsoleRow != 0u && fConsoleH != 0u)
+                    ? static_cast<uint64_t>(fConsoleRow) * static_cast<uint64_t>(fConsoleH)
+                    : fConsoleLen;
+            const uint32_t clearBytes = (clearBytes64 > 0xFFFFFFFFull)
+                                            ? 0xFFFFFFFFu
+                                            : static_cast<uint32_t>(clearBytes64);
+            clearConsoleVram(clearBytes);
             PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-depth", fMaxDispClkKhz, fMaxDppClkKhz };
             const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
             if (rdna4modeset::programPlaneFormat(hw, otg, static_cast<int32_t>(depth))) {
@@ -546,8 +556,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         return kIOReturnError;
     }
 
-    // Hold one exclusive display lease from scanEscapeModeChange through modeset
-    // programming so userspace cannot race a scanAcquire() onto the old mode.
+    // Hold display transition guard + one exclusive display lease from scanEscapeModeChange
+    // through console clear and modeset programming so neither rdna4scan nor
+    // IOAccelDisplayPipe can race stale-format writes across format/geometry changes.
+    rdna4dcn::ScopedDisplayTransition transGuard;
     rdna4_display_txn modeTxn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
     if (!modeTxn.ok) {
         if (dml) IOFree(dml, sizeof(ModesetDmlScratch));
@@ -558,11 +570,24 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     rdna4dcn::scanEscapeModeChange("modeset");
     teardownAudioAndVrrLocked(drv, "modeset");
 
+    const bool needConsoleClear = (depth != fCurrentDepth) ||
+                                  (targetPx.activeWidth != fConsoleW ||
+                                   targetPx.activeHeight != fConsoleH ||
+                                   targetPx.bytesPerRow != fConsoleRow);
+    const uint64_t curPlaneBytes = static_cast<uint64_t>(fConsoleRow) * static_cast<uint64_t>(fConsoleH);
+    const uint64_t clearBytes64 = (targetPlaneBytes > curPlaneBytes) ? targetPlaneBytes : curPlaneBytes;
+    const uint32_t clearBytes = (clearBytes64 > 0xFFFFFFFFull)
+                                    ? 0xFFFFFFFFu
+                                    : static_cast<uint32_t>(clearBytes64);
+
     const uint32_t otg = activeOtg();
     const uint32_t refreshMilliHz = timing.refreshMilliHz();
     IOReturn rc = kIOReturnUnsupported;
 
     if (fActiveOutput.isDp) {
+        if (needConsoleClear) {
+            clearConsoleVram(clearBytes);
+        }
         // Bracket DP AUX so in-flight DDC/CI yields cleanly during link training & modeset.
         rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), true);
 
@@ -638,6 +663,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             drv->release();
             return kIOReturnUnsupported;
         }
+        if (needConsoleClear) {
+            clearConsoleVram(clearBytes);
+        }
 
         rdna4hdmi::HdmiRoute route {};
         route.otg     = fActiveOutput.otg;
@@ -705,8 +733,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         __atomic_store_n(&fActivePixClkKhz, pclkKhz, __ATOMIC_RELEASE);
     }
 
-    // Release the display lease strictly before SMU/DML/audio/VRR policy work.
+    // Release the display lease and transition guard strictly before SMU/DML/audio/VRR policy work.
     modeTxn.release();
+    transGuard.release();
 
     if (rc == kIOReturnSuccess) {
         syncAudioAndVrrLocked(drv, timing);
