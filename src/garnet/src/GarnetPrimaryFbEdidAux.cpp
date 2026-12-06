@@ -272,6 +272,12 @@ bool AMDGarnetPrimaryFramebuffer::detectLiveOutputLocked(GarnetDriver *driver, r
                 fDscOn = (caps.curDscEnable & 1u) != 0u;
             }
         }
+    } else if (live.dig < 4u) {
+        const uint32_t db = live.dig * rdna4modeset::kSeg2DigStride;
+        const uint32_t hdmiCtrl = mmio.rdSeg(2u, rdna4hdmi::kSeg2Dig0HdmiControl + db);
+        if (hdmiCtrl != 0xFFFFFFFFu) {
+            fLinkBpc = rdna4hdmi::decode_hdmi_control_bpc(hdmiCtrl);
+        }
     }
 
     if (out) *out = live;
@@ -497,6 +503,7 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
         maxPclk = rdna4modeset::maxSupportedPixelClockHz(
             fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz, true, true, allowOdm);
     } else if (fActiveOutput.found && !fActiveOutput.isDp && rdna4dcn::hdmiFrlLatchedOn() &&
+               rdna4dcn::hdmiFrlPhyReady() &&
                fHdmiCaps.valid && fHdmiCaps.isHdmi && fHdmiCaps.hasHfVsdb &&
                fHdmiCaps.maxFrlRateCode > 0u) {
         const uint8_t maxCode = (fHdmiCaps.maxFrlRateCode <= 6u) ? fHdmiCaps.maxFrlRateCode : 6u;

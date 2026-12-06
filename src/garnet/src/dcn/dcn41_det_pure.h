@@ -150,8 +150,20 @@ inline ExpandResult expand_single_pipe_det(const Hw &hw, uint32_t activeOtg,
 		}
 	}
 
-	// 2. Check CRB budget against max(COMPBUF_SIZE, COMPBUF_SIZE_CURRENT) and DET<activeOtg>_SIZE_CURRENT.
-	const uint32_t activeDetReg = kSeg2Det0Ctrl + activeOtg;
+	// 1b. Resolve the active HUBP/DET pipe feeding activeOtg and refuse if ODM combine is active
+	//     (shrinking an ODM partner pipe's DET to 0 would starve a live split-pipe display).
+	const uint32_t srcSel = hw.rdSeg2(hw.cookie, kSeg2Optc0DataSrcSel + activeOtg * kSeg2OdmStride);
+	if (srcSel == 0xffffffffu) { res.status = kIoError; return res; }
+	if ((srcSel & 3u) != 0u) { res.status = kSkippedMultiPipe; return res; }
+	uint32_t activePipe = activeOtg;
+	if (srcSel != 0u) {
+		const uint32_t seg0 = (srcSel >> 16u) & 0x0Fu;
+		if (seg0 >= kNumPipes) { res.status = kSkippedMultiPipe; return res; }
+		activePipe = seg0;
+	}
+
+	// 2. Check CRB budget against max(COMPBUF_SIZE, COMPBUF_SIZE_CURRENT) and DET<activePipe>_SIZE_CURRENT.
+	const uint32_t activeDetReg = kSeg2Det0Ctrl + activePipe;
 	const uint32_t compRaw = hw.rdSeg2(hw.cookie, kSeg2CompbufCtrl);
 	const uint32_t detRaw  = hw.rdSeg2(hw.cookie, activeDetReg);
 	if (compRaw == 0xffffffffu || (compRaw & kCompbufCfgErrMask) != 0u || detRaw == 0xffffffffu) {
@@ -174,7 +186,7 @@ inline ExpandResult expand_single_pipe_det(const Hw &hw, uint32_t activeOtg,
 
 	// 3. Shrink all inactive pipes to 0 FIRST so total CRB segments never exceed budget.
 	for (uint32_t p = 0u; p < kNumPipes; ++p) {
-		if (p == activeOtg) continue;
+		if (p == activePipe) continue;
 		const uint32_t reg = kSeg2Det0Ctrl + p;
 		const uint32_t cur = hw.rdSeg2(hw.cookie, reg);
 		if (cur == 0xffffffffu) { res.status = kIoError; return res; }
@@ -190,13 +202,13 @@ inline ExpandResult expand_single_pipe_det(const Hw &hw, uint32_t activeOtg,
 		}
 	}
 
-	// 4. Grow DET<activeOtg> to targetSegs and wait for hardware DET_SIZE_CURRENT commit.
+	// 4. Grow DET<activePipe> to targetSegs and wait for hardware DET_SIZE_CURRENT commit.
 	const uint32_t nextDet = (detRaw & ~kDetSizeMask) | (targetSegs & kDetSizeMask);
 	if (!hw.wrSeg2(hw.cookie, activeDetReg, nextDet)) {
 		res.status = kIoError;
 		return res;
 	}
-	if (!wait_det_current(hw, activeOtg, targetSegs)) {
+	if (!wait_det_current(hw, activePipe, targetSegs)) {
 		const uint32_t after = hw.rdSeg2(hw.cookie, activeDetReg);
 		if (after != 0xffffffffu) res.det0After = (after & kDetCurMask) >> kDetCurShift;
 		res.status = kPollTimeout;
@@ -334,8 +346,8 @@ inline Status program_multi_pipe_det(const Hw &hw, const CrbPlan &plan,
 	}
 	if (sum > kHardwareCrbBudgetSegs) return kSkippedBudget;
 
-	// Discover live active pipes, including 2:1 / 4:1 ODM combine partner pipes whose
-	// own OTG is disabled while an active OTG pulls pixel segments from them.
+	// Discover live active HUBP/DET pipes, including cross-mapped single pipes (HUBP != OTG)
+	// and 2:1 / 4:1 ODM combine partner pipes whose own OTG is disabled.
 	uint32_t otgCtrl[kNumPipes] {};
 	bool pipeActive[kNumPipes] {};
 	for (uint32_t p = 0u; p < kNumPipes; ++p) {
@@ -346,9 +358,6 @@ inline Status program_multi_pipe_det(const Hw &hw, const CrbPlan &plan,
 				diag->otgCtrl = otgCtrl[p];
 			}
 			return kIoError;
-		}
-		if ((otgCtrl[p] & kOtgActiveMask) != 0u) {
-			pipeActive[p] = true;
 		}
 	}
 	for (uint32_t p = 0u; p < kNumPipes; ++p) {
@@ -361,13 +370,20 @@ inline Status program_multi_pipe_det(const Hw &hw, const CrbPlan &plan,
 			}
 			return kIoError;
 		}
-		const uint32_t segCountMinus1 = srcSel & 3u;
-		if (segCountMinus1 != 0u) {
+		if (srcSel == 0u) {
+			pipeActive[p] = true;
+		} else {
+			const uint32_t segCountMinus1 = srcSel & 3u;
+			bool anyMapped = false;
 			for (uint32_t s = 0u; s <= segCountMinus1; ++s) {
 				const uint32_t segPipe = (srcSel >> (16u + s * 4u)) & 0xFu;
 				if (segPipe < kNumPipes) {
 					pipeActive[segPipe] = true;
+					anyMapped = true;
 				}
+			}
+			if (!anyMapped) {
+				pipeActive[p] = true;
 			}
 		}
 	}

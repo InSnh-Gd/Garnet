@@ -98,6 +98,7 @@ uint64_t compute_max_pixel_clock_hz(const rdna4aux::ActiveOutput &activeOut,
         maxPclk = rdna4modeset::maxSupportedPixelClockHz(
             dpcd, maxDispClkKhz, maxDppClkKhz, true, true, allowOdm);
     } else if (activeOut.found && !activeOut.isDp && rdna4dcn::hdmiFrlLatchedOn() &&
+               rdna4dcn::hdmiFrlPhyReady() &&
                hdmiCaps.valid && hdmiCaps.isHdmi && hdmiCaps.hasHfVsdb &&
                hdmiCaps.maxFrlRateCode > 0u) {
         const uint8_t maxCode = (hdmiCaps.maxFrlRateCode <= 6u) ? hdmiCaps.maxFrlRateCode : 6u;
@@ -236,8 +237,9 @@ GarnetDriver *AMDGarnetPrimaryFramebuffer::retainOwnerDriver() const {
 
 bool AMDGarnetPrimaryFramebuffer::allow30BitLocked() const {
     const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
-    const bool canUpgradeDp = fActiveOutput.found && fActiveOutput.isDp;
-    const uint8_t effLinkBpc = rdna4fbprimary::effective30BitLinkBpc(canUpgradeDp, fLinkBpc, fLinkBpcCap);
+    const bool canUpgradeLink = fActiveOutput.found &&
+                                (fActiveOutput.isDp || !fHdmiCaps.valid || fHdmiCaps.isHdmi);
+    const uint8_t effLinkBpc = rdna4fbprimary::effective30BitLinkBpc(canUpgradeLink, fLinkBpc, fLinkBpcCap);
     return rdna4fbprimary::fb30_allowed(fAllow30Bit, sinkBpc, effLinkBpc);
 }
 
@@ -560,6 +562,7 @@ void AMDGarnetPrimaryFramebuffer::rebuildModeTableLocked() {
         maxPixClkHz = rdna4modeset::maxSupportedPixelClockHz(
             fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz, /*allowRetrain=*/true, /*allowDsc=*/true, allowOdm);
     } else if (fActiveOutput.found && !fActiveOutput.isDp && rdna4dcn::hdmiFrlLatchedOn() &&
+               rdna4dcn::hdmiFrlPhyReady() &&
                fHdmiCaps.valid && fHdmiCaps.isHdmi && fHdmiCaps.hasHfVsdb &&
                fHdmiCaps.maxFrlRateCode > 0u) {
         const uint8_t maxCode = (fHdmiCaps.maxFrlRateCode <= 6u) ? fHdmiCaps.maxFrlRateCode : 6u;
@@ -961,9 +964,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
         return kIOReturnSuccess;
     }
 
-    const bool needDpLinkUpgrade = ((depth == 1 || targetIsHdr10) &&
-                                    fActiveOutput.found && fActiveOutput.isDp && fLinkBpc < 10u);
-    const bool depthOnly         = (displayMode == fCurrentMode && depth != fCurrentDepth && !needDpLinkUpgrade);
+    const bool needLinkUpgrade = ((depth == 1 || targetIsHdr10) &&
+                                  fActiveOutput.found && fLinkBpc < 10u);
+    const bool depthOnly       = (displayMode == fCurrentMode && depth != fCurrentDepth && !needLinkUpgrade);
 
     // Pause HW VBL and drain callbacks, mark cursor for reprogram, and disarm FAMS2 before modeset.
     syncHardwareVbl(false);

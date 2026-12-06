@@ -504,14 +504,14 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
             if (isShort && fActiveOutput.found && fActiveOutput.isDp && fActiveOutput.auxValid &&
                 rdna4dcn::bind(drv) == 0u) {
                 // DP short HPD pulse (IRQ_HPD): bracket AUX read so DDC/CI yields cleanly.
+                const uint8_t lockedAux = static_cast<uint8_t>(fAuxInst);
                 bool linkHealthy = true;
                 bool auxHeld = false;
                 {
-                    rdna4dcn::ScopedAuxExclusive auxTxn(static_cast<uint8_t>(fAuxInst));
+                    rdna4dcn::ScopedAuxExclusive auxTxn(lockedAux);
                     auxHeld = auxTxn.held();
                     if (auxHeld) {
-                        rdna4dcn::ddc_aux_set_modeset_active(
-                            static_cast<uint8_t>(fAuxInst), true);
+                        rdna4dcn::ddc_aux_set_modeset_active(lockedAux, true);
                         PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-hpd-short",
                                                  fMaxDispClkKhz, fMaxDppClkKhz };
                         const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
@@ -547,19 +547,19 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                     }
                 }
                 if (auxHeld) {
-                    rdna4dcn::ddc_aux_set_modeset_active(
-                        static_cast<uint8_t>(fAuxInst), false);
+                    rdna4dcn::ddc_aux_set_modeset_active(lockedAux, false);
                 }
             } else {
                 // Long HPD reconnect: bracket live EDID AUX read so DDC/CI yields cleanly.
+                // Capture lockedAux before refreshLiveEdidLocked(), which may update fAuxInst.
+                const uint8_t lockedAux = static_cast<uint8_t>(fAuxInst);
                 bool auxHeld = false;
                 bool refreshed = false;
                 {
-                    rdna4dcn::ScopedAuxExclusive auxTxn(static_cast<uint8_t>(fAuxInst));
+                    rdna4dcn::ScopedAuxExclusive auxTxn(lockedAux);
                     auxHeld = auxTxn.held();
                     if (auxHeld) {
-                        rdna4dcn::ddc_aux_set_modeset_active(
-                            static_cast<uint8_t>(fAuxInst), true);
+                        rdna4dcn::ddc_aux_set_modeset_active(lockedAux, true);
                         refreshed = refreshLiveEdidLocked(drv);
                     }
                 }
@@ -591,8 +591,7 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                     }
                 }
                 if (auxHeld) {
-                    rdna4dcn::ddc_aux_set_modeset_active(
-                        static_cast<uint8_t>(fAuxInst), false);
+                    rdna4dcn::ddc_aux_set_modeset_active(lockedAux, false);
                 }
             }
         }

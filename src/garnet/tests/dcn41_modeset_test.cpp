@@ -1569,6 +1569,67 @@ void testTenBitSdrLinkAndPlaneFormat() {
 			assert(!rdna4modeset::programPlaneFormat(mock.makeHw(), pipe, 2));
 			assert(mock.deniedWrites == 0u);
 		}
+
+		// Cross-mapped single pipe (OTG2 fed by HUBP1): programPlaneFormat(otg=2) must update
+		// HUBP1/CNVC1 under OTG2's master lock and leave HUBP2/CNVC2 untouched.
+		{
+			MockDcn mock;
+			mock.otg = 2u;
+			mock.initLiveMiMonitor4k60();
+			const uint32_t hb1 = 1u * rdna4modeset::kSeg2HubpStride;
+			const uint32_t cb1 = 1u * rdna4modeset::kSeg2CnvcStride;
+			const uint32_t hb2 = 2u * rdna4modeset::kSeg2HubpStride;
+			const uint32_t cb2 = 2u * rdna4modeset::kSeg2CnvcStride;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2HubpRet0Control + hb1] = 0x00000032u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb1] = 8u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb1] = 8u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0FmtCntl + cb1] = 0u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2OptcDataSrcSel + 2u * rdna4modeset::kSeg2OdmStride] = 0xFFF10000u;
+
+			assert(rdna4modeset::programPlaneFormat(mock.makeHw(), 2u, 1));
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb1] & 0x7fu) == 10u);
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb1] & 0x17fu) == 10u);
+			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0Alpha2BitLut + cb1] == 0xffaa5500u);
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb2] & 0x7fu) == 8u);
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb2] & 0x17fu) == 8u);
+			assert(mock.deniedWrites == 0u);
+		}
+
+		// 2:1 ODM combine (OTG0 fed by HUBP0 + HUBP1): programPlaneFormat(otg=0) must update
+		// BOTH primary and partner HUBP/CNVC atomically, and roll back HUBP0 if HUBP1 fails.
+		{
+			MockDcn mock;
+			mock.otg = 0u;
+			mock.initLiveMiMonitor4k60();
+			const uint32_t hb0 = 0u;
+			const uint32_t cb0 = 0u;
+			const uint32_t hb1 = 1u * rdna4modeset::kSeg2HubpStride;
+			const uint32_t cb1 = 1u * rdna4modeset::kSeg2CnvcStride;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2HubpRet0Control + hb1] = 0x00000032u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb1] = 8u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb1] = 8u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0FmtCntl + cb1] = 0u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2OptcDataSrcSel] = 1u | (0u << 16u) | (1u << 20u);
+
+			assert(rdna4modeset::programPlaneFormat(mock.makeHw(), 0u, 1));
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb0] & 0x7fu) == 10u);
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb1] & 0x7fu) == 10u);
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb0] & 0x17fu) == 10u);
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb1] & 0x17fu) == 10u);
+			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0Alpha2BitLut + cb1] == 0xffaa5500u);
+
+			// Partner HUBPRET_CONTROL unreadable (0xffffffff) -> fails and rolls back HUBP0.
+			mock.regs[kSeg2 + rdna4modeset::kSeg2HubpRet0Control + hb1] = 0xffffffffu;
+			assert(!rdna4modeset::programPlaneFormat(mock.makeHw(), 0u, 0));
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb0] & 0x7fu) == 10u);
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb0] & 0x17fu) == 10u);
+			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0MasterLock] == 0u);
+
+			// Explicitly unmapped OPTC_DATA_SOURCE_SELECT (0xFFFF0000) fails closed.
+			mock.regs[kSeg2 + rdna4modeset::kSeg2OptcDataSrcSel] = 0xFFFF0000u;
+			assert(!rdna4modeset::programPlaneFormat(mock.makeHw(), 0u, 0));
+			assert(mock.deniedWrites == 0u);
+		}
 	}
 }
 

@@ -541,6 +541,27 @@ void test_live_clock_ceiling_resolution_4k120() {
 	reqs[0].pixelClockKhz = 2199000u;
 	expect(rdna4multi::allocate_pipes(reqs, 2u, liveCfg).status == rdna4multi::AllocStatus::OdmRequiredButDisabled,
 	       "4K@240Hz still requires ODM combine even with 2000 MHz live DPPCLK");
+
+	// Live 2:1 ODM primary (preferredOtg=0, preferredPartnerPipe=2, non-adjacent partner) alongside a
+	// secondary display must preserve BOTH primary pipes (0 + 2) and assign secondary to a disjoint pipe (1).
+	liveCfg.allowOdmCombine = true;
+	reqs[0].forceOdm2to1 = true;
+	reqs[0].preferredOtg = 0u;
+	reqs[0].preferredPartnerPipe = 2u;
+	reqs[0].hasDmlDet = true;
+	reqs[0].dmlDetSegs[0] = 6u;
+	reqs[0].dmlDetSegs[1] = 6u;
+	reqs[1].preferredOtg = 2u; // collides with primary's live partner pipe -> must be relocated!
+	reqs[1].hasDmlDet = true;
+	reqs[1].dmlDetSegs[0] = 3u;
+	const auto odmDualPlan = rdna4multi::allocate_pipes(reqs, 2u, liveCfg);
+	expect(odmDualPlan.status == rdna4multi::AllocStatus::Ok &&
+	       odmDualPlan.heads[0].odmCombine &&
+	       odmDualPlan.heads[0].otg == 0u && odmDualPlan.heads[0].partnerPipe == 2u &&
+	       odmDualPlan.heads[1].otg != 0u && odmDualPlan.heads[1].otg != 2u &&
+	       odmDualPlan.crbPlan.detSegs[0] == 6u && odmDualPlan.crbPlan.detSegs[2] == 6u &&
+	       odmDualPlan.crbPlan.detSegs[odmDualPlan.heads[1].hubp] == 3u,
+	       "secondary avoids primary live 2:1 ODM partner pipe and accounts for both primary DETs");
 }
 
 } // namespace

@@ -99,6 +99,12 @@ struct FakeHdmiHw {
 	uint8_t lastPhyAction { 0u };
 	uint8_t lastPhyRate { 0u };
 	uint8_t lastPhyFfe { 0u };
+	uint32_t writeCount { 0u };
+	struct Gen0Write {
+		uint32_t frame;
+		uint32_t val;
+	};
+	std::vector<Gen0Write> gen0Writes;
 
 	static uint32_t segBase(uint32_t segIdx) {
 		return (segIdx < 5u) ? dcn41_allow_expected_segs[segIdx] : 0xFFFFFFFFu;
@@ -215,6 +221,17 @@ struct FakeHdmiHw {
 			++s->vpgIndex;
 		}
 		s->regs[absDw] = val;
+		++s->writeCount;
+		if (absDw == seg2 + rdna4hdmi::kSeg2Dig0HdmiGenPktCtrl0 + db) {
+			if (s->activeFramePeriodUs > 0ULL && s->nowUsVal >= s->lastFrameUs) {
+				const uint64_t adv = (s->nowUsVal - s->lastFrameUs) / s->activeFramePeriodUs;
+				if (adv > 0ULL) {
+					s->frameCounter += static_cast<uint32_t>(adv);
+					s->lastFrameUs += adv * s->activeFramePeriodUs;
+				}
+			}
+			s->gen0Writes.push_back({ s->frameCounter, val });
+		}
 		return true;
 	}
 
@@ -571,6 +588,98 @@ void test_runtime_refresh_switching_and_rollback() {
 		const auto res = switch_hdmi_mode(hw.iface(), route, t1080p120, plan, prior4k60, avi);
 		expect(res.status == HdmiSwitchStatus::Underflow && res.rolledBack,
 		       "OPTC underflow triggers rollback");
+	}
+
+	// 5. decode_hdmi_control_bpc covers 8/10/12/16 bpc and disabled/unreadable values.
+	{
+		expect(decode_hdmi_control_bpc(0xFFFFFFFFu) == 8u, "unreadable HDMI_CONTROL -> 8 bpc");
+		expect(decode_hdmi_control_bpc(kHdmiCtrlPacketGenV1) == 8u, "deep color disabled -> 8 bpc");
+		expect(decode_hdmi_control_bpc(kHdmiCtrlDeepColorEnBit | (1u << kHdmiCtrlDeepColorShift)) == 10u,
+		       "HDMI_CONTROL deep color code 1 -> 10 bpc");
+		expect(decode_hdmi_control_bpc(kHdmiCtrlDeepColorEnBit | (2u << kHdmiCtrlDeepColorShift)) == 12u,
+		       "HDMI_CONTROL deep color code 2 -> 12 bpc");
+		expect(decode_hdmi_control_bpc(kHdmiCtrlDeepColorEnBit | (3u << kHdmiCtrlDeepColorShift)) == 16u,
+		       "HDMI_CONTROL deep color code 3 -> 16 bpc");
+	}
+
+	// 6. Null frlPhyOp fails closed on FRL plan BEFORE blanking OTG (zero MMIO writes).
+	{
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t4k60);
+		auto iface = hw.iface();
+		iface.frlPhyOp = nullptr;
+		const auto plan = plan_hdmi_mode(t4k120, caps21, scdcOk, 10u, true, true);
+		AviInfoParams avi {};
+		avi.colorimetry = HdmiColorimetry::Bt2020Rgb;
+		const auto res = switch_hdmi_mode(iface, route, t4k120, plan, prior4k60, avi);
+		const uint32_t seg2 = dcn41_allow_expected_segs[2];
+		const uint32_t ob = route.otg * rdna4modeset::kSeg2OtgStride;
+		expect(res.status == HdmiSwitchStatus::FrlTrainFailed && !res.rolledBack &&
+		       hw.writeCount == 0u && (hw.regs[seg2 + rdna4modeset::kSeg2Otg0Control + ob] & 1u) == 1u,
+		       "null frlPhyOp fails closed before blanking OTG");
+	}
+
+	// 7. HDR10 -> SDR switch_hdmi_mode transmits EOTF=0 SDR DRM InfoFrame across >= 2 live frames
+	//    before clearing GENERIC3_SEND/CONT.
+	{
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t4k60);
+		hw.activeFramePeriodUs = 8333ULL; // 120 Hz
+		const uint32_t seg2 = dcn41_allow_expected_segs[2];
+		const uint32_t db = route.dig * rdna4modeset::kSeg2DigStride;
+		hw.regs[seg2 + kSeg2Dig0HdmiGenPktCtrl0 + db] =
+		    kHdmiGen0SendBit | kHdmiGen0ContBit | kHdmiGen3SendBit | kHdmiGen3ContBit;
+		const auto plan = plan_hdmi_mode(t1080p120, caps21, scdcOk, 8u, false, false);
+		AviInfoParams avi {};
+		avi.colorimetry = HdmiColorimetry::DefaultSrgb;
+		const auto res = switch_hdmi_mode(hw.iface(), route, t1080p120, plan, prior4k60, avi);
+		expect(res.status == HdmiSwitchStatus::Ok, "HDR10 -> SDR switch succeeds");
+		uint8_t sdrBytes[36] {};
+		hw.extract_vpg_slot(kVpgSlotHdrSmd, sdrBytes);
+		expect(verify_cta_infoframe_checksum(sdrBytes) && sdrBytes[4u + 1u] == 0u,
+		       "VPG slot 3 holds valid SDR EOTF=0 DRM InfoFrame on HDR exit");
+		expect(hw.gen0Writes.size() >= 2u &&
+		       (hw.gen0Writes[0].val & (kHdmiGen3SendBit | kHdmiGen3ContBit)) ==
+		           (kHdmiGen3SendBit | kHdmiGen3ContBit) &&
+		       (hw.gen0Writes.back().val & (kHdmiGen3SendBit | kHdmiGen3ContBit)) == 0u &&
+		       (hw.gen0Writes.back().frame - hw.gen0Writes[0].frame) >= 2u,
+		       "HDR10 exit holds GENERIC3 active for >= 2 live frames to deliver EOTF=0 before clearing");
+	}
+
+	// 8. Live-OTG sync_hdmi_hdr10_signaling enter + exit transmits EOTF=0 across >= 2 frames.
+	{
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t4k60);
+		hw.activeFramePeriodUs = 8333ULL;
+		rdna4modeset::Hw mhw {};
+		mhw.cookie = &hw;
+		mhw.rdSeg = FakeHdmiHw::rd;
+		mhw.wrSeg = FakeHdmiHw::wr;
+		mhw.nowUs = FakeHdmiHw::now;
+		mhw.delayUs = FakeHdmiHw::delay;
+
+		const auto pqMeta = rdna4modeset::defaultBt2020HdrMeta(1000u, 50u, 1000u, 400u);
+		expect(sync_hdmi_hdr10_signaling(mhw, route.otg, route.dig, true, pqMeta),
+		       "sync_hdmi_hdr10_signaling enter succeeds");
+		const uint32_t seg2 = dcn41_allow_expected_segs[2];
+		const uint32_t db = route.dig * rdna4modeset::kSeg2DigStride;
+		expect((hw.regs[seg2 + kSeg2Dig0HdmiGenPktCtrl0 + db] & (kHdmiGen3SendBit | kHdmiGen3ContBit)) ==
+		           (kHdmiGen3SendBit | kHdmiGen3ContBit),
+		       "HDR10 enter enables GENERIC3_SEND | GENERIC3_CONT");
+
+		hw.gen0Writes.clear();
+		expect(sync_hdmi_hdr10_signaling(mhw, route.otg, route.dig, false, pqMeta),
+		       "sync_hdmi_hdr10_signaling exit succeeds");
+		uint8_t sdrBytes[36] {};
+		hw.extract_vpg_slot(kVpgSlotHdrSmd, sdrBytes);
+		expect(verify_cta_infoframe_checksum(sdrBytes) && sdrBytes[4u + 1u] == 0u,
+		       "live exit uploads valid EOTF=0 DRM InfoFrame");
+		expect(hw.gen0Writes.size() == 2u &&
+		       (hw.gen0Writes[0].val & (kHdmiGen3SendBit | kHdmiGen3ContBit)) ==
+		           (kHdmiGen3SendBit | kHdmiGen3ContBit) &&
+		       (hw.gen0Writes[1].val & (kHdmiGen3SendBit | kHdmiGen3ContBit)) == 0u &&
+		       (hw.gen0Writes[1].frame - hw.gen0Writes[0].frame) >= 2u,
+		       "live HDR10 exit transmits EOTF=0 for >= 2 frames before clearing GENERIC3");
 	}
 }
 

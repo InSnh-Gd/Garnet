@@ -24,7 +24,7 @@ namespace {
 
 uint32_t resolve_cursor_hubp(GarnetDriver *drv, uint32_t dmuSeg2, uint32_t pipe) {
     const uint32_t optcSrc = drv->mmioRead32(
-        dmuSeg2 + rdna4modeset::kSeg2OptcDataSrcSel + pipe * rdna4cursor::kSeg2OtgStride);
+        dmuSeg2 + rdna4modeset::kSeg2OptcDataSrcSel + pipe * rdna4modeset::kSeg2OdmStride);
     return rdna4scan::resolve_hubp_from_optc_src_sel(pipe, optcSrc, rdna4cursor::kCursorMaxPipes);
 }
 
@@ -72,7 +72,7 @@ bool AMDGarnetPrimaryFramebuffer::initCursorSlot(GarnetDriver *driver) {
                 const auto *rmmio = reinterpret_cast<const volatile uint32_t *>(bar5Map->getVirtualAddress());
                 const uint32_t dwords = static_cast<uint32_t>(bar5Map->getLength() / 4ull);
                 const uint32_t dmuSeg2 = rdna4aux::kDefaultDmuSeg2Base;
-                const uint32_t optcDw = dmuSeg2 + rdna4modeset::kSeg2OptcDataSrcSel + pipe * rdna4cursor::kSeg2OtgStride;
+                const uint32_t optcDw = dmuSeg2 + rdna4modeset::kSeg2OptcDataSrcSel + pipe * rdna4modeset::kSeg2OdmStride;
                 const uint32_t optcSrc = (optcDw < dwords) ? rmmio[optcDw] : 0xFFFFFFFFu;
                 const uint32_t hubp = rdna4scan::resolve_hubp_from_optc_src_sel(pipe, optcSrc, rdna4cursor::kCursorMaxPipes);
                 if (hubp < rdna4cursor::kCursorMaxPipes) {

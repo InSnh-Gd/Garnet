@@ -201,6 +201,16 @@ inline uint8_t hdmi_deep_color_code(uint8_t bpc) {
 	return 0u;
 }
 
+inline uint8_t decode_hdmi_control_bpc(uint32_t hdmiCtrl) {
+	if (hdmiCtrl == 0xFFFFFFFFu || (hdmiCtrl & kHdmiCtrlDeepColorEnBit) == 0u) return 8u;
+	switch ((hdmiCtrl & kHdmiCtrlDeepColorMask) >> kHdmiCtrlDeepColorShift) {
+		case 1u: return 10u;
+		case 2u: return 12u;
+		case 3u: return 16u;
+		default: return 8u;
+	}
+}
+
 inline uint32_t hdmi_tmds_char_rate_khz(uint32_t pixelClockKhz, uint8_t bpc) {
 	return static_cast<uint32_t>((static_cast<uint64_t>(pixelClockKhz) * static_cast<uint64_t>(bpc) + 7ULL) / 8ULL);
 }
@@ -806,6 +816,10 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 		res.status = HdmiSwitchStatus::InvalidArgs;
 		return res;
 	}
+	if (plan.transport == HdmiTransport::HdmiFrl && !hw.frlPhyOp) {
+		res.status = HdmiSwitchStatus::FrlTrainFailed;
+		return res;
+	}
 
 	const uint32_t otgOff = route.otg * rdna4modeset::kSeg2OtgStride;
 	const uint32_t odmOff = route.otg * rdna4modeset::kSeg2OdmStride;
@@ -1047,6 +1061,8 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 	}
 
 	// 5. Upload CTA-861 AVI + HDR10 Static Metadata InfoFrames (HDMI modes only).
+	const bool leavingHdr10 = (plan.transport != HdmiTransport::DviTmds) &&
+	                          !plan.hdr10 && ((snap.hdmiGen0 & kHdmiGen3SendBit) != 0u);
 	if (plan.transport != HdmiTransport::DviTmds) {
 		uint8_t aviPkt[36] {};
 		pack_hdmi_avi_infoframe(avi, aviPkt);
@@ -1073,13 +1089,18 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 			gen0 |= kHdmiGen3SendBit | kHdmiGen3ContBit;
 			res.hdrInfoUploaded = true;
 		} else {
-			// Emit SDR EOTF=0 packet in slot 3 before clearing GENERIC3_SEND when leaving HDR.
+			// Upload SDR EOTF=0 packet in slot 3. When exiting active HDR10, keep GENERIC3
+			// enabled across >= 2 live frames after OTG unblanks so the sink actually receives
+			// EOTF=0 before disabling slot 3.
 			rdna4modeset::HdrMeta sdrMeta {};
 			sdrMeta.eotf = rdna4modeset::kHdrEotfSdr;
 			sdrMeta.metadataType = 0u;
 			uint8_t sdrPkt[36] {};
 			pack_hdmi_hdr_infoframe(sdrMeta, sdrPkt);
 			(void)detail::upload_vpg_hdmi_packet(hw, route.dig, kVpgSlotHdrSmd, sdrPkt);
+			if (leavingHdr10) {
+				gen0 |= kHdmiGen3SendBit | kHdmiGen3ContBit;
+			}
 		}
 		(void)safe_wr(hw, 2u, kSeg2Dig0HdmiGenPktCtrl0 + digBase, gen0);
 		(void)safe_wr(hw, 2u, kSeg2Dig0HdmiGenPktCtrl1 + digBase, 2u);            // AVI line ref = 2
@@ -1117,6 +1138,22 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 		return res;
 	}
 	(void)safe_rmw(hw, 2u, kSeg2Dig0HdmiGc + digBase, kHdmiGcAvMuteBit, 0u);
+
+	if (leavingHdr10) {
+		const uint32_t fStart = rd2(rdna4modeset::kSeg2Otg0StatusFrame + otgOff);
+		const uint64_t tStart = hw.nowUs(hw.cookie);
+		if (fStart != 0xFFFFFFFFu) {
+			for (;;) {
+				const uint32_t fNow = rd2(rdna4modeset::kSeg2Otg0StatusFrame + otgOff);
+				if (fNow == 0xFFFFFFFFu || static_cast<uint32_t>(fNow - fStart) >= 2u) break;
+				const uint64_t tNow = hw.nowUs(hw.cookie);
+				if (tNow < tStart || (tNow - tStart) >= 60000ULL) break;
+				hw.delayUs(hw.cookie, 1000u);
+			}
+		}
+		(void)safe_rmw(hw, 2u, kSeg2Dig0HdmiGenPktCtrl0 + digBase,
+		               kHdmiGen3SendBit | kHdmiGen3ContBit, 0u);
+	}
 
 	// 7. Clear transition underflow latch (never touching bit 0 soft reset) and verify live frame rate.
 	uint32_t optcG = rd2(rdna4modeset::kSeg2OptcInGlobal + odmOff);
@@ -1172,6 +1209,62 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 	res.activeTransport = plan.transport;
 	res.status = HdmiSwitchStatus::Ok;
 	return res;
+}
+
+// Enter or exit HDMI HDR10 signaling on a live OTG without performing a full link modeset.
+// When exiting HDR10, transmits the SDR EOTF=0 DRM InfoFrame for >= 2 live frames before
+// clearing GENERIC3_SEND/CONT so HDMI sinks cleanly leave PQ HDR mode.
+inline bool sync_hdmi_hdr10_signaling(const rdna4modeset::Hw &hw,
+                                      uint32_t otg,
+                                      uint32_t dig,
+                                      bool wantHdr,
+                                      const rdna4modeset::HdrMeta &hdrMeta) {
+	if (!hw.rdSeg || !hw.wrSeg || otg >= 4u || dig >= 4u) return false;
+	const uint32_t db = dig * rdna4modeset::kSeg2DigStride;
+	const uint32_t ob = otg * rdna4modeset::kSeg2OtgStride;
+
+	rdna4modeset::HdrMeta meta = wantHdr ? hdrMeta : rdna4modeset::HdrMeta {};
+	if (!wantHdr) {
+		meta.eotf = rdna4modeset::kHdrEotfSdr;
+		meta.metadataType = 0u;
+	}
+	uint8_t drmPkt[36] {};
+	pack_hdmi_hdr_infoframe(meta, drmPkt);
+	uint8_t aviPkt[36] {};
+	AviInfoParams avi {};
+	avi.encoding    = HdmiPixelEncoding::Rgb444;
+	avi.colorimetry = wantHdr ? HdmiColorimetry::Bt2020Rgb : HdmiColorimetry::DefaultSrgb;
+	avi.quantRange  = HdmiQuantRange::Full;
+	pack_hdmi_avi_infoframe(avi, aviPkt);
+
+	const bool aviOk = rdna4modeset::uploadVpgGenericPacket(hw, dig, kVpgSlotAvi, aviPkt);
+	const bool drmOk = rdna4modeset::uploadVpgGenericPacket(hw, dig, kVpgSlotHdrSmd, drmPkt);
+	const uint32_t gen0 = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db);
+	if (!aviOk || !drmOk || gen0 == 0xFFFFFFFFu) return false;
+
+	const uint32_t hdrBits = kHdmiGen3SendBit | kHdmiGen3ContBit;
+	const uint32_t aviBits = kHdmiGen0SendBit | kHdmiGen0ContBit;
+	if (wantHdr) {
+		return hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db, gen0 | aviBits | hdrBits);
+	}
+
+	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db, gen0 | aviBits | hdrBits)) {
+		return false;
+	}
+	if (hw.nowUs && hw.delayUs) {
+		const uint32_t fStart = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Otg0StatusFrame + ob);
+		const uint64_t tStart = hw.nowUs(hw.cookie);
+		if (fStart != 0xFFFFFFFFu) {
+			for (;;) {
+				const uint32_t fNow = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Otg0StatusFrame + ob);
+				if (fNow == 0xFFFFFFFFu || static_cast<uint32_t>(fNow - fStart) >= 2u) break;
+				const uint64_t tNow = hw.nowUs(hw.cookie);
+				if (tNow < tStart || (tNow - tStart) >= 60000ULL) break;
+				hw.delayUs(hw.cookie, 1000u);
+			}
+		}
+	}
+	return hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db, (gen0 | aviBits) & ~hdrBits);
 }
 
 } // namespace rdna4hdmi

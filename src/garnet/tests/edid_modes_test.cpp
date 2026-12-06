@@ -226,6 +226,44 @@ int main() {
 			const uint8_t got = rdna4edidmodes::edidMaxBpc(base, 128u);
 			expect(got == want, "edidMaxBpc matches EDID 1.4 byte 20 spec for every byte value");
 		}
+
+		// CTA-861 HDMI 1.4 VSDB (OUI 0x000C03) Deep Color fallback when EDID byte 20 depth is undefined (0).
+		uint8_t hdmiEdid[256] {};
+		hdmiEdid[0] = 0x00u;
+		for (size_t i = 1u; i <= 6u; ++i) hdmiEdid[i] = 0xffu;
+		hdmiEdid[7] = 0x00u;
+		hdmiEdid[20] = 0x80u; // Digital, color bit depth undefined (common on HDMI sinks)
+		hdmiEdid[126] = 1u;
+		fix_checksum(hdmiEdid);
+		uint8_t *cta = hdmiEdid + 128u;
+		cta[0] = 0x02u;
+		cta[1] = 0x03u;
+		cta[2] = 12u; // dtdStart = 4 + (1 + 7)
+		// HDMI 1.4 VSDB: tag=3, len=7, OUI=0x000C03 (LE: 03 0C 00), PA=10 00, byte 6 = DC flags, byte 7 = max TMDS
+		cta[4] = (3u << 5) | 7u;
+		cta[5] = 0x03u; cta[6] = 0x0Cu; cta[7] = 0x00u;
+		cta[8] = 0x10u; cta[9] = 0x00u;
+		cta[10] = 0x10u; // DC_30bit (10 bpc)
+		cta[11] = 68u;   // 340 MHz
+		fix_checksum(cta);
+		expect_u("HDMI VSDB DC_30bit yields 10 bpc when byte 20 depth is undefined",
+		         rdna4edidmodes::edidMaxBpc(hdmiEdid, sizeof(hdmiEdid)), 10u);
+
+		cta[10] = 0x30u; // DC_30bit | DC_36bit (12 bpc)
+		fix_checksum(cta);
+		expect_u("HDMI VSDB DC_36bit yields 12 bpc",
+		         rdna4edidmodes::edidMaxBpc(hdmiEdid, sizeof(hdmiEdid)), 12u);
+
+		cta[10] = 0x70u; // DC_48bit (16 bpc)
+		fix_checksum(cta);
+		expect_u("HDMI VSDB DC_48bit yields 16 bpc",
+		         rdna4edidmodes::edidMaxBpc(hdmiEdid, sizeof(hdmiEdid)), 16u);
+
+		// Analog base input ignores CTA HDMI VSDB Deep Color flags.
+		hdmiEdid[20] = 0x00u;
+		fix_checksum(hdmiEdid);
+		expect_u("analog EDID ignores HDMI VSDB Deep Color",
+		         rdna4edidmodes::edidMaxBpc(hdmiEdid, sizeof(hdmiEdid)), 8u);
 	}
 
 	// CTA-861 extended data blocks 0x05 (Colorimetry) and 0x06 (HDR Static Metadata).

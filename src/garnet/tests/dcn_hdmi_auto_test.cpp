@@ -544,6 +544,35 @@ void test_dynamic_crb_det_arbitration() {
 		       arbitrate_dual_display_crb(col).reason == Reason::PrimaryCollision,
 		       "same primary and secondary pipe rejected as PrimaryCollision");
 	}
+
+	// 5. Primary 2:1 ODM topology decode and dual-DET CRB coexistence budget check.
+	{
+		const auto idTopo = decode_primary_pipe_topology(0u, 0u);
+		expect(idTopo.primaryPipe == 0u && !idTopo.odmActive && idTopo.partnerPipe == 0xFFFFFFFFu,
+		       "zero OPTC_DATA_SOURCE_SELECT decodes as 1:1 identity primary");
+
+		const auto crossTopo = decode_primary_pipe_topology(2u, 0xFFF10000u);
+		expect(crossTopo.primaryPipe == 1u && !crossTopo.odmActive,
+		       "cross-mapped OTG2 -> HUBP1 decodes primaryPipe=1");
+
+		const auto odmTopo = decode_primary_pipe_topology(0u, 1u | (0u << 16u) | (1u << 20u));
+		expect(odmTopo.primaryPipe == 0u && odmTopo.odmActive && odmTopo.partnerPipe == 1u,
+		       "live 2:1 ODM on OTG0 decodes primaryPipe=0 partnerPipe=1");
+
+		uint32_t priCur = 0u, partnerCur = 0u;
+		// compbuf=5 + pri=6 + partner=6 + sec=3 = 20 <= 21 -> fits!
+		expect(primary_det_compatible_for_secondary(0x00000606u, true, 0x00000606u, 0x00040505u,
+		                                            3u, 3u, &priCur, &partnerCur) &&
+		       priCur == 6u && partnerCur == 6u,
+		       "2:1 ODM primary (6+6) + compbuf(5) + secondary(3) = 20 <= 21 accepted");
+		// compbuf=5 + pri=7 + partner=7 + sec=3 = 22 > 21 -> rejected fail-closed!
+		expect(!primary_det_compatible_for_secondary(0x00000707u, true, 0x00000707u, 0x00040505u,
+		                                             3u, 3u, &priCur, &partnerCur),
+		       "2:1 ODM primary (7+7) + compbuf(5) + secondary(3) = 22 > 21 rejected");
+		// Unstable partner DET (req != cur) -> rejected fail-closed!
+		expect(!primary_det_compatible_for_secondary(0x00000606u, true, 0x00000306u, 0x00040505u, 3u, 3u),
+		       "in-flight ODM partner DET transition rejected");
+	}
 }
 
 void test_dpms_hpd_s3_state_machine_and_isolation() {

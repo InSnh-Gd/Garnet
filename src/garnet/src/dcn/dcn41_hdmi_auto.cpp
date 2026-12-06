@@ -160,12 +160,16 @@ bool sec_dp_dmub_submit(void *cookie, const uint32_t cmdDwords[16]) {
 	return dmubSubmitRaw(c ? c->drv : nullptr, cmdDwords);
 }
 
+void sec_dp_sleep_ms(void *, uint32_t ms) {
+	if (ms > 0u) IOSleep(ms);
+}
+
 rdna4aux::Io make_sec_aux_io(SecDpHwCookie *cookie) {
 	return rdna4aux::Io { cookie, sec_dp_rd_seg2, sec_dp_wr_seg2, sec_dp_now_us, sec_dp_delay_us };
 }
 
 rdna4ddcpad::DdcPadHw make_sec_pad_hw(SecDpHwCookie *cookie) {
-	return rdna4ddcpad::DdcPadHw { cookie, sec_dp_rd_seg2, sec_dp_wr_seg2, sec_dp_delay_us };
+	return rdna4ddcpad::DdcPadHw { cookie, sec_dp_rd_seg2, sec_dp_wr_seg2, sec_dp_sleep_ms };
 }
 
 rdna4modeset::Hw make_sec_dp_hw(SecDpHwCookie *cookie) {
@@ -556,12 +560,39 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 				}
 			}
 		}
+		const uint32_t priOptcSrc = (primaryOtg < DCN41_NUM_PIPES)
+		    ? dcn_rreg(&gDcn, gDcn.seg[2] + rdna4modeset::kSeg2OptcDataSrcSel +
+		                          primaryOtg * rdna4modeset::kSeg2OdmStride)
+		    : 0u;
+		const rdna4hdmiauto::PrimaryPipeTopology priTopo =
+		    rdna4hdmiauto::decode_primary_pipe_topology(primaryOtg, priOptcSrc);
+
 		uint8_t priBpc = 8u;
+		bool priDscActive = false;
+		uint8_t priDscSlicesH = 0u;
+		uint16_t priDscBppX16 = 0u;
 		if (priFound && priOut.isDp && priDig < 4u) {
 			const uint32_t pf = dcn_rreg(
 			    &gDcn, gDcn.seg[2] + rdna4modeset::kSeg2Dp0PixelFormat + priDig * rdna4modeset::kSeg2DigStride);
 			if (pf != 0xFFFFFFFFu) {
 				priBpc = rdna4modeset::decodeDpPixelFormatBpc(pf);
+				if ((pf & 1u) != 0u && priTopo.primaryPipe < DCN41_NUM_PIPES) {
+					const uint32_t dscBase = priTopo.primaryPipe * rdna4modeset::kSeg2DscStride;
+					const uint32_t dscCfg0 = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4modeset::kSeg2Dscc0Cfg0 + dscBase);
+					const uint32_t dscPps1 = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4modeset::kSeg2Dscc0Pps0 + dscBase + 1u);
+					if (dscCfg0 != 0xFFFFFFFFu && dscPps1 != 0xFFFFFFFFu) {
+						const uint32_t perOpp = ((dscCfg0 >> 4u) & 3u) + 1u;
+						priDscActive = true;
+						priDscSlicesH = static_cast<uint8_t>(priTopo.odmActive ? (perOpp * 2u) : perOpp);
+						priDscBppX16 = static_cast<uint16_t>(dscPps1 & 0x3FFu);
+					}
+				}
+			}
+		} else if (priFound && !priOut.isDp && priDig < 4u) {
+			const uint32_t hdmiCtrl = dcn_rreg(
+			    &gDcn, gDcn.seg[2] + rdna4hdmi::kSeg2Dig0HdmiControl + priDig * rdna4modeset::kSeg2DigStride);
+			if (hdmiCtrl != 0xFFFFFFFFu) {
+				priBpc = rdna4hdmi::decode_hdmi_control_bpc(hdmiCtrl);
 			}
 		}
 		const rdna4hdmiauto::PrimaryLiveTiming priLive = rdna4hdmiauto::normalize_primary_live_timing(
@@ -629,17 +660,27 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 			}
 
 			// 2. Plan dynamic 2-head pipe/CRB topology through dcn_multihead.cpp.
-			const uint32_t priDetRaw = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4det::kSeg2Det0Ctrl + primaryOtg);
+			const uint32_t priDetPipe = (priTopo.primaryPipe < DCN41_NUM_PIPES) ? priTopo.primaryPipe : primaryOtg;
+			const uint32_t priDetRaw = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4det::kSeg2Det0Ctrl + priDetPipe);
+			const uint32_t partnerDetRaw = priTopo.odmActive
+			    ? dcn_rreg(&gDcn, gDcn.seg[2] + rdna4det::kSeg2Det0Ctrl + priTopo.partnerPipe)
+			    : 0u;
 			const uint32_t compRaw   = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4det::kSeg2CompbufCtrl);
-			if (!rdna4hdmiauto::det0_compatible_for_secondary(priDetRaw, compRaw,
-			                                                  rdna4hdmiauto::kMinSecondaryDetSegs,
-			                                                  rdna4hdmiauto::kMinPrimaryDetSegs)) {
-				RDNA4LOG("dual-display: CRB/DET budget incompatible (priDet=%#010x compbuf=%#010x); keeping primary isolated",
-				         priDetRaw, compRaw);
+			uint32_t priCur = 0u;
+			uint32_t partnerCur = 0u;
+			if (!rdna4hdmiauto::primary_det_compatible_for_secondary(priDetRaw,
+			                                                         priTopo.odmActive,
+			                                                         partnerDetRaw,
+			                                                         compRaw,
+			                                                         rdna4hdmiauto::kMinSecondaryDetSegs,
+			                                                         rdna4hdmiauto::kMinPrimaryDetSegs,
+			                                                         &priCur,
+			                                                         &partnerCur)) {
+				RDNA4LOG("dual-display: CRB/DET budget incompatible (priDet=%#010x partnerDet=%#010x odm=%u compbuf=%#010x); keeping primary isolated",
+				         priDetRaw, partnerDetRaw, priTopo.odmActive ? 1u : 0u, compRaw);
 				lastFail = rdna4hdmiauto::Reason::CrbBudgetInsufficient;
 				continue;
 			}
-			const uint32_t priCur = (priDetRaw & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift;
 			const uint32_t compEff = ((compRaw & rdna4det::kDetSizeMask) > ((compRaw & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift))
 			                             ? (compRaw & rdna4det::kDetSizeMask)
 			                             : ((compRaw & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift);
@@ -649,7 +690,8 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 			reqs[0].displayId = 1u;
 			reqs[0].dig = (priDig < 4u) ? priDig : rdna4multi::kPipeNone;
 			reqs[0].hpd = (priHpd < 4u) ? priHpd : 0u;
-			reqs[0].preferredOtg = primaryOtg;
+			reqs[0].preferredOtg = priDetPipe;
+			reqs[0].preferredPartnerPipe = priTopo.odmActive ? priTopo.partnerPipe : rdna4multi::kPipeNone;
 			reqs[0].pinnedPrimary = true;
 			reqs[0].isDp = priLive.isDp;
 			reqs[0].width = priLive.width;
@@ -658,14 +700,39 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 			reqs[0].vTotal = priLive.vTotal;
 			reqs[0].pixelClockKhz = priLive.pixelClockKhz;
 			reqs[0].bpc = priLive.bpc;
+			reqs[0].forceOdm2to1 = priTopo.odmActive;
+			if (priDscActive && priDscSlicesH > 0u) {
+				rdna4multi::DisplayRequest probeDsc = reqs[0];
+				probeDsc.dscEnabled = true;
+				probeDsc.dscSlicesH = priDscSlicesH;
+				probeDsc.dscBppX16 = priDscBppX16;
+				if (rdna4multi::validate_dsc_odm_alignment(probeDsc, priTopo.odmActive, nullptr)) {
+					reqs[0].dscEnabled = true;
+					reqs[0].dscSlicesH = priDscSlicesH;
+					reqs[0].dscBppX16 = priDscBppX16;
+				}
+			}
 			reqs[0].hasDmlDet = true;
 			reqs[0].dmlDetSegs[0] = priCur;
+			reqs[0].dmlDetSegs[1] = priTopo.odmActive ? partnerCur : 0u;
 
+			uint32_t secPrefOtg = cand.otg;
+			if (secPrefOtg == primaryOtg || secPrefOtg == priDetPipe ||
+			    (priTopo.odmActive && secPrefOtg == priTopo.partnerPipe)) {
+				secPrefOtg = rdna4multi::kPipeNone;
+				for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) {
+					if (p != primaryOtg && p != priDetPipe &&
+					    (!priTopo.odmActive || p != priTopo.partnerPipe)) {
+						secPrefOtg = p;
+						break;
+					}
+				}
+			}
 			reqs[1].active = true;
 			reqs[1].displayId = 2u;
 			reqs[1].dig = cand.dig;
 			reqs[1].hpd = cand.hpd;
-			reqs[1].preferredOtg = cand.otg;
+			reqs[1].preferredOtg = secPrefOtg;
 			reqs[1].pinnedPrimary = false;
 			reqs[1].isDp = cand.isDp;
 			reqs[1].width = mode.timing.width;
@@ -692,7 +759,8 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 
 			// 3. Enforce single HDMI FRL encoder limit across dual-HDMI outputs.
 			const bool allowFrl = !cand.isDp && rdna4hdmiauto::allow_secondary_hdmi_frl(
-			    frlBudget, primaryIsHdmiFrl, static_cast<uint8_t>(priDig), cand.dig, hdmiFrlLatchedOn());
+			    frlBudget, primaryIsHdmiFrl, static_cast<uint8_t>(priDig), cand.dig,
+			    hdmiFrlLatchedOn() && hdmiFrlPhyReady());
 
 			// 4. Execute isolated secondary bringup + plane + GarnetDisplayNub publication.
 			bool routeNubOk = false;

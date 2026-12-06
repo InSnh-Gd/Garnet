@@ -147,7 +147,7 @@ rdna4multi::MultiHeadPlan planMultiHeadTopology(GarnetDriver *owner,
 	cfg.maxDispClkKhz = rdna4multi::resolve_max_clock_khz(maxDispClkKhz, snap.dispclk.kHz, dispCount, 0u);
 	cfg.maxDppClkKhz  = rdna4multi::resolve_max_clock_khz(maxDppClkKhz,  snap.dppclk.kHz,  dppCount,
 	                                                      rdna4multi::kSingleDppDefaultMaxClkKhz);
-	cfg.allowOdmCombine = odmCombineLatchedOn();
+	cfg.allowOdmCombine = odmCombineAllowed(/*modeRequired=*/true);
 	cfg.allowMst = dpMstLatchedOn();
 	cfg.compbufSegs = compbufSegs;
 	cfg.mall = mall_profile_from_snapshot(owner, haveSnap ? &snap : nullptr);

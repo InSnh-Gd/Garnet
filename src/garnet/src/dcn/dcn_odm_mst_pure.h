@@ -189,6 +189,7 @@ struct DisplayRequest {
 	uint32_t dig { kPipeNone };          // Physical DIG/link index 0..3, or kPipeNone for auto
 	uint32_t hpd { 0u };
 	uint32_t preferredOtg { kPipeNone }; // Preferred OTG/pipe (e.g. console primary OTG0)
+	uint32_t preferredPartnerPipe { kPipeNone }; // Optional live 2:1 ODM partner pipe to preserve
 	bool pinnedPrimary { false };        // Keep preferredOtg if valid and free
 	bool isDp { true };
 	bool isMst { false };                // Stream carried over DP MST parent DIG
@@ -394,6 +395,10 @@ inline MultiHeadPlan allocate_pipes(const DisplayRequest requests[kMaxDisplays],
 			plan.status = AllocStatus::InvalidArgs;
 			return plan;
 		}
+		if (r.preferredPartnerPipe != kPipeNone && r.preferredPartnerPipe >= kMaxPipes) {
+			plan.status = AllocStatus::InvalidArgs;
+			return plan;
+		}
 		activeIndices[activeCount++] = i;
 	}
 	if (activeCount == 0u) {
@@ -522,9 +527,14 @@ inline MultiHeadPlan allocate_pipes(const DisplayRequest requests[kMaxDisplays],
 		}
 		uint32_t p1 = kPipeNone;
 		if (odm) {
-			// Prefer adjacent pipe (p0 ^ 1) for locality when available.
-			p1 = allocFreePipe((p0 ^ 1u) < kMaxPipes ? (p0 ^ 1u) : kPipeNone);
-			if (p1 == kPipeNone) {
+			// Preserve an explicit live partner pipe when requested; otherwise prefer adjacent (p0 ^ 1).
+			const uint32_t wantPartner =
+			    (r.preferredPartnerPipe < kMaxPipes)
+			        ? r.preferredPartnerPipe
+			        : (((p0 ^ 1u) < kMaxPipes) ? (p0 ^ 1u) : kPipeNone);
+			p1 = allocFreePipe(wantPartner);
+			if (p1 == kPipeNone ||
+			    (r.pinnedPrimary && r.preferredPartnerPipe < kMaxPipes && p1 != r.preferredPartnerPipe)) {
 				plan.status = AllocStatus::InsufficientPipes;
 				return plan;
 			}

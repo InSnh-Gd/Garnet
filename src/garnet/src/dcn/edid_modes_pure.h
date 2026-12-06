@@ -133,23 +133,6 @@ inline bool edidPhysicalSizeMm(const uint8_t *edid, size_t len,
     return false;
 }
 
-// EDID 1.4 byte 20 (Video Input Definition): bit 7 = digital, bits [6:4] = color bit depth
-// (1->6, 2->8, 3->10, 4->12, 5->14, 6->16; analog / undefined / reserved -> 8 bpc).
-inline uint8_t edidMaxBpc(const uint8_t *edid, size_t len) {
-    if (!edid || len < BlockSize || !baseBlockValid(edid)) return 8u;
-    const uint8_t input = edid[20];
-    if ((input & 0x80u) == 0u) return 8u;
-    switch ((input >> 4) & 0x07u) {
-        case 1u: return 6u;
-        case 2u: return 8u;
-        case 3u: return 10u;
-        case 4u: return 12u;
-        case 5u: return 14u;
-        case 6u: return 16u;
-        default: return 8u;
-    }
-}
-
 inline size_t readExtensions(const uint8_t *edid, size_t bytes, size_t *outBlockIndices = nullptr) {
     if (!edid || bytes < BlockSize || !baseBlockValid(edid)) return 0u;
     if (outBlockIndices) outBlockIndices[0] = 0u;
@@ -165,6 +148,53 @@ inline size_t readExtensions(const uint8_t *edid, size_t bytes, size_t *outBlock
         ++validCount;
     }
     return validCount;
+}
+
+// EDID 1.4 byte 20 (Video Input Definition): bit 7 = digital, bits [6:4] = color bit depth
+// (1->6, 2->8, 3->10, 4->12, 5->14, 6->16; analog / undefined / reserved -> 8 bpc).
+// For digital sinks that omit byte 20 depth (EDID 1.3 / many HDMI displays) or advertise higher
+// Deep Color in CTA-861 HDMI 1.4 VSDB (OUI 0x000C03 byte 6 DC_30bit/DC_36bit/DC_48bit),
+// take the maximum supported RGB deep-color depth.
+inline uint8_t edidMaxBpc(const uint8_t *edid, size_t len) {
+    if (!edid || len < BlockSize || !baseBlockValid(edid)) return 8u;
+    const uint8_t input = edid[20];
+    if ((input & 0x80u) == 0u) return 8u;
+    uint8_t baseBpc = 8u;
+    switch ((input >> 4) & 0x07u) {
+        case 1u: baseBpc = 6u; break;
+        case 2u: baseBpc = 8u; break;
+        case 3u: baseBpc = 10u; break;
+        case 4u: baseBpc = 12u; break;
+        case 5u: baseBpc = 14u; break;
+        case 6u: baseBpc = 16u; break;
+        default: baseBpc = 8u; break;
+    }
+    uint8_t hdmiVsdbBpc = 0u;
+    size_t blockIndices[MaxBlocks] {};
+    const size_t validBlocks = readExtensions(edid, len, blockIndices);
+    for (size_t b = 1u; b < validBlocks; ++b) {
+        const uint8_t *ext = edid + blockIndices[b] * BlockSize;
+        if (ext[0] != 0x02u) continue;
+        const size_t dtdStart = ext[2];
+        if (dtdStart <= 4u || dtdStart > BlockSize - 1u) continue;
+        size_t pos = 4u;
+        while (pos < dtdStart) {
+            const uint8_t hdr = ext[pos];
+            const uint8_t tag = static_cast<uint8_t>((hdr >> 5) & 0x07u);
+            const size_t dbLen = static_cast<size_t>(hdr & 0x1Fu);
+            if (pos + 1u + dbLen > dtdStart) break;
+            if (tag == 3u && dbLen >= 6u && readLe24(ext + pos + 1u) == 0x000C03u) {
+                const uint8_t dcFlags = ext[pos + 6u];
+                uint8_t dcBpc = 0u;
+                if ((dcFlags & 0x40u) != 0u) dcBpc = 16u;      // DC_48bit
+                else if ((dcFlags & 0x20u) != 0u) dcBpc = 12u; // DC_36bit
+                else if ((dcFlags & 0x10u) != 0u) dcBpc = 10u; // DC_30bit
+                if (dcBpc > hdmiVsdbBpc) hdmiVsdbBpc = dcBpc;
+            }
+            pos += 1u + dbLen;
+        }
+    }
+    return (hdmiVsdbBpc > baseBpc) ? hdmiVsdbBpc : baseBpc;
 }
 
 inline bool parseDtd(const uint8_t *d, bool preferred, DetailedTiming &out) {

@@ -60,7 +60,13 @@ uint64_t hdmi_clock_us(void *) {
 }
 
 void hdmi_spin_us(void *, uint32_t microsecs) {
-    dcn_udelay(nullptr, microsecs);
+    if (microsecs >= 1000u) {
+        IOSleep(microsecs / 1000u);
+    }
+    const uint32_t rem = microsecs % 1000u;
+    if (rem > 0u) {
+        dcn_udelay(nullptr, rem);
+    }
 }
 
 bool hdmi_send_dmub(void *, const uint32_t cmdWords[16]) {
@@ -238,13 +244,20 @@ bool hdmiFrlLatchedOn() {
     return rdna4hdmi::hdmi_frl_latch_is_on(state);
 }
 
+bool hdmiFrlPhyReady() {
+    // HPO FRL PHY backend (ops.frlPhyOp) is not wired yet; fail closed so FRL >600 MHz
+    // timings are neither advertised nor attempted until PHY training is implemented.
+    return false;
+}
+
 rdna4hdmi::HdmiModePlan planHdmiRuntimeMode(const rdna4edidmodes::DetailedTiming &target,
                                             const rdna4hdmiauto::HdmiSinkCaps &caps,
                                             const rdna4hdmiauto::ScdcProbe &scdc,
                                             uint8_t bpc,
                                             bool hdr10,
                                             uint16_t dscBppX16) {
-    return rdna4hdmi::plan_hdmi_mode(target, caps, scdc, bpc, hdr10, hdmiFrlLatchedOn(), dscBppX16);
+    return rdna4hdmi::plan_hdmi_mode(target, caps, scdc, bpc, hdr10,
+                                     hdmiFrlLatchedOn() && hdmiFrlPhyReady(), dscBppX16);
 }
 
 rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
@@ -259,9 +272,10 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
         out.status = rdna4hdmi::HdmiSwitchStatus::InvalidArgs;
         return out;
     }
-    if (plan.transport == rdna4hdmi::HdmiTransport::HdmiFrl && !hdmiFrlLatchedOn()) {
-        RDNA4LOG("hdmi-modeset: refusing HDMI 2.1 FRL on OTG%u DIG%u without garnet-hdmi-frl=1",
-                 route.otg, route.dig);
+    if (plan.transport == rdna4hdmi::HdmiTransport::HdmiFrl &&
+        (!hdmiFrlLatchedOn() || !hdmiFrlPhyReady())) {
+        RDNA4LOG("hdmi-modeset: refusing HDMI 2.1 FRL on OTG%u DIG%u (optIn=%u phyReady=%u)",
+                 route.otg, route.dig, hdmiFrlLatchedOn() ? 1u : 0u, hdmiFrlPhyReady() ? 1u : 0u);
         out.status = rdna4hdmi::HdmiSwitchStatus::FrlTrainFailed;
         return out;
     }

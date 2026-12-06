@@ -14,6 +14,9 @@ namespace rdna4dcn {
 // Opt-in boot-arg latch for HDMI 2.1 FRL modeset (garnet-hdmi-frl=1, default OFF).
 bool hdmiFrlLatchedOn();
 
+// True only when the runtime HPO HDMI 2.1 FRL PHY backend is wired and ready to train links.
+bool hdmiFrlPhyReady();
+
 // Plan an HDMI 2.0 TMDS or HDMI 2.1 FRL mode using pure-integer bandwidth checks.
 rdna4hdmi::HdmiModePlan planHdmiRuntimeMode(const rdna4edidmodes::DetailedTiming &target,
                                             const rdna4hdmiauto::HdmiSinkCaps &caps,

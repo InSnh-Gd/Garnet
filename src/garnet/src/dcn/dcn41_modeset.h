@@ -1656,13 +1656,40 @@ inline bool configureDscHardware(const Hw &hw, const rdna4aux::ActiveOutput &out
 	return rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, 0x0160u, &dscOn, 1u);
 }
 
-// Program HUBP + DPP/CNVC surface pixel format for depth 0 (ARGB8888, fmt 8) or depth 1 (ARGB2101010, fmt 10).
-// Caller must hold OTG_MASTER_UPDATE_LOCK for `otg`. Preserves HUBPRET crossbar (non-swapped ARGB order).
-inline bool programPlaneFormatLocked(const Hw &hw, uint32_t otg, int32_t depth) {
-	if (!hw.rdSeg || !hw.wrSeg || otg >= 4u || (depth != 0 && depth != 1)) return false;
+// Resolve all HUBP/CNVC pipe indices feeding `otg` from ODM<otg>_OPTC_DATA_SOURCE_SELECT.
+// Handles 1:1 identity, cross-mapped HUBP != OTG, and 2:1 / 4:1 ODM combine partner pipes.
+// Returns 0 (fail-closed) when OPTC_DATA_SOURCE_SELECT explicitly unmaps all segments (0xFFFF0000).
+inline uint32_t resolveOtgHubpPipes(const Hw &hw, uint32_t otg, uint32_t pipesOut[4]) {
+	if (!pipesOut || otg >= 4u) return 0u;
+	const uint32_t srcSel = hw.rdSeg
+	                            ? hw.rdSeg(hw.cookie, 2u, kSeg2OptcDataSrcSel + otg * kSeg2OdmStride)
+	                            : 0u;
+	if (srcSel == 0u || srcSel == 0xffffffffu) {
+		pipesOut[0] = otg;
+		return 1u;
+	}
+	const uint32_t segCountMinus1 = srcSel & 3u;
+	uint32_t count = 0u;
+	for (uint32_t s = 0u; s <= segCountMinus1; ++s) {
+		const uint32_t p = (srcSel >> (16u + s * 4u)) & 0x0Fu;
+		if (p == 0x0Fu || p >= 4u) continue;
+		bool seen = false;
+		for (uint32_t k = 0u; k < count; ++k) {
+			if (pipesOut[k] == p) { seen = true; break; }
+		}
+		if (!seen && count < 4u) pipesOut[count++] = p;
+	}
+	return count;
+}
+
+// Program a single HUBP + DPP/CNVC pipe's surface pixel format for depth 0 (ARGB8888, fmt 8) or
+// depth 1 (ARGB2101010, fmt 10). Caller must hold OTG_MASTER_UPDATE_LOCK for the owning OTG.
+// Preserves HUBPRET crossbar (non-swapped ARGB order).
+inline bool programPlaneFormatLocked(const Hw &hw, uint32_t pipe, int32_t depth) {
+	if (!hw.rdSeg || !hw.wrSeg || pipe >= 4u || (depth != 0 && depth != 1)) return false;
 	const uint32_t fmt = (depth == 1) ? 10u : 8u;
-	const uint32_t hb = otg * kSeg2HubpStride;
-	const uint32_t cb = otg * kSeg2CnvcStride;
+	const uint32_t hb = pipe * kSeg2HubpStride;
+	const uint32_t cb = pipe * kSeg2CnvcStride;
 
 	// Verify HUBPRET_CONTROL is live; both ARGB8888 and ARGB2101010 share non-swapped B=2/R=3 crossbar.
 	if (hw.rdSeg(hw.cookie, 2u, kSeg2HubpRet0Control + hb) == 0xffffffffu) return false;
@@ -1682,17 +1709,30 @@ inline bool programPlaneFormatLocked(const Hw &hw, uint32_t otg, int32_t depth) 
 }
 
 // Atomic depth-only plane format transition under OTG_MASTER_UPDATE_LOCK (no link retrain).
+// Programs every HUBP/CNVC pipe feeding `otg` (including cross-mapped HUBP and 2:1 ODM partners).
 inline bool programPlaneFormat(const Hw &hw, uint32_t otg, int32_t depth) {
 	if (!hw.rdSeg || !hw.wrSeg || otg >= 4u || (depth != 0 && depth != 1)) return false;
-	const uint32_t ob = otg * kSeg2OtgStride;
-	const uint32_t hb = otg * kSeg2HubpStride;
-	const uint32_t cb = otg * kSeg2CnvcStride;
-	const uint32_t origSurf = hw.rdSeg(hw.cookie, 2u, kSeg2Hubp0SurfConfig + hb);
-	const uint32_t origPix  = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0PixFmt + cb);
-	const uint32_t origCtl  = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0FmtCntl + cb);
-	const uint32_t origLut  = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0Alpha2BitLut + cb);
-	if (origSurf == 0xffffffffu || origPix == 0xffffffffu || origCtl == 0xffffffffu) return false;
+	uint32_t pipes[4] {};
+	const uint32_t nPipes = resolveOtgHubpPipes(hw, otg, pipes);
+	if (nPipes == 0u) return false;
 
+	uint32_t origSurf[4] {};
+	uint32_t origPix[4] {};
+	uint32_t origCtl[4] {};
+	uint32_t origLut[4] {};
+	for (uint32_t i = 0u; i < nPipes; ++i) {
+		const uint32_t hb = pipes[i] * kSeg2HubpStride;
+		const uint32_t cb = pipes[i] * kSeg2CnvcStride;
+		origSurf[i] = hw.rdSeg(hw.cookie, 2u, kSeg2Hubp0SurfConfig + hb);
+		origPix[i]  = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0PixFmt + cb);
+		origCtl[i]  = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0FmtCntl + cb);
+		origLut[i]  = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0Alpha2BitLut + cb);
+		if (origSurf[i] == 0xffffffffu || origPix[i] == 0xffffffffu || origCtl[i] == 0xffffffffu) {
+			return false;
+		}
+	}
+
+	const uint32_t ob = otg * kSeg2OtgStride;
 	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Otg0MasterLock + ob, 1u)) return false;
 	bool lockHeld = false;
 	for (uint32_t us = 0u; us < 5000u; us += 10u) {
@@ -1708,12 +1748,21 @@ inline bool programPlaneFormat(const Hw &hw, uint32_t otg, int32_t depth) {
 		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0MasterLock + ob, 0u);
 		return false;
 	}
-	const bool ok = programPlaneFormatLocked(hw, otg, depth);
+	bool ok = true;
+	for (uint32_t i = 0u; ok && i < nPipes; ++i) {
+		ok = programPlaneFormatLocked(hw, pipes[i], depth);
+	}
 	if (!ok) {
-		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Hubp0SurfConfig + hb, origSurf);
-		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0PixFmt + cb, origPix);
-		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0FmtCntl + cb, origCtl);
-		if (origLut != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0Alpha2BitLut + cb, origLut);
+		for (uint32_t i = 0u; i < nPipes; ++i) {
+			const uint32_t hb = pipes[i] * kSeg2HubpStride;
+			const uint32_t cb = pipes[i] * kSeg2CnvcStride;
+			(void)hw.wrSeg(hw.cookie, 2u, kSeg2Hubp0SurfConfig + hb, origSurf[i]);
+			(void)hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0PixFmt + cb, origPix[i]);
+			(void)hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0FmtCntl + cb, origCtl[i]);
+			if (origLut[i] != 0xffffffffu) {
+				(void)hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0Alpha2BitLut + cb, origLut[i]);
+			}
+		}
 	}
 	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0MasterLock + ob, 0u);
 	return ok;
@@ -2799,7 +2848,19 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 			if (activeUseOdm && targetPartner < 4u) syncHubpVready(targetPartner);
 		}
 		commitOk &= hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb, fmtBitDepthControl(activeBpc));
-		const bool planeOk = (planeDepth < 0) || programPlaneFormatLocked(hw, out.otg, planeDepth);
+		bool planeOk = true;
+		if (planeDepth >= 0) {
+			if (resizeActive) {
+				planeOk = programPlaneFormatLocked(hw, out.otg, planeDepth);
+			} else {
+				uint32_t pipes[4] {};
+				const uint32_t nPipes = resolveOtgHubpPipes(hw, out.otg, pipes);
+				planeOk = (nPipes > 0u);
+				for (uint32_t i = 0u; planeOk && i < nPipes; ++i) {
+					planeOk = programPlaneFormatLocked(hw, pipes[i], planeDepth);
+				}
+			}
+		}
 		commitOk &= planeOk;
 		if (!planeOk && !res.failedStage) res.failedStage = "plane-format";
 

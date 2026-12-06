@@ -613,6 +613,49 @@ int main() {
 			       diag.otgCtrl == 0u,
 			       "DetDiag records exact shrink-phase failure metadata on stalled DET2");
 		}
+
+		// (d) expand_single_pipe_det respects cross-mapped HUBP != OTG and refuses 2:1 ODM combine.
+		{
+			MockDet m;
+			m.initLiveRx9060Xt();
+			for (uint32_t p = 0u; p < kNumPipes; ++p) {
+				m.regs[kSeg2 + kSeg2Otg0Control + p * kSeg2OtgStride] = (p == 2u) ? 0x00010001u : 0u;
+				m.regs[kSeg2 + kSeg2Det0Ctrl + p] = (p == 1u) ? 0x00000303u : 0x00000003u;
+			}
+			// OTG2 fed by HUBP1 -> must grow DET1 to 9 and shrink DET0/2/3 to 0.
+			m.regs[kSeg2 + kSeg2Optc0DataSrcSel + 2u * kSeg2OdmStride] = 0xFFF10000u;
+			const auto rCross = expand_single_pipe_det(m.makeHw(), 2u);
+			expect(rCross.status == kOk && rCross.det0Before == 3u && rCross.det0After == 9u &&
+			       m.regs[kSeg2 + kSeg2Det0Ctrl + 1u] == 0x00000909u &&
+			       m.regs[kSeg2 + kSeg2Det0Ctrl + 2u] == 0u,
+			       "expand_single_pipe_det grows cross-mapped DET1 instead of OTG2's index");
+
+			// 2:1 ODM combine active on OTG0 -> must skip untouched (never zero ODM partner DET1).
+			MockDet odm;
+			odm.initLiveRx9060Xt();
+			odm.regs[kSeg2 + kSeg2Optc0DataSrcSel] = 1u | (0u << 16u) | (1u << 20u);
+			const auto rOdm = expand_single_pipe_det(odm.makeHw(), 0u);
+			expect(rOdm.status == kSkippedMultiPipe && odm.writeOrder.empty(),
+			       "expand_single_pipe_det refuses active 2:1 ODM combine without touching partner DET");
+		}
+
+		// (e) program_multi_pipe_det recognizes cross-mapped single-pipe OTG2 -> HUBP1 as active on pipe 1.
+		{
+			DualDisplayMock dm;
+			dm.init();
+			dm.regs[kSeg2Otg0Control + 0u * kSeg2OtgStride] = 0u;
+			dm.regs[kSeg2Otg0Control + 2u * kSeg2OtgStride] = 0x00010001u;
+			dm.regs[kSeg2Optc0DataSrcSel + 2u * kSeg2OdmStride] = 0xFFF10000u; // OTG2 -> HUBP1
+			dm.regs[kSeg2Det0Ctrl + 0u] = 0u;
+			dm.regs[kSeg2Det0Ctrl + 1u] = 0x00000303u;
+			dm.regs[kSeg2Det0Ctrl + 2u] = 0u;
+			// Grow DET1 to 10 while DET1_SIZE_CURRENT stalls at 3 (DualDisplayMock does not commit pipe 1).
+			const auto planCross = plan_crb_distribution(0x2u, 5u, { 0u, 10u, 0u, 0u });
+			DetDiag diag {};
+			expect(program_multi_pipe_det(dm.hw(), planCross, kDetPollBudgetUs, &diag) == kPollTimeout &&
+			       diag.failedBlock == 1u && diag.growPhase,
+			       "cross-mapped single-pipe HUBP1 (OTG2 lit, OTG1 off) is strictly polled as active");
+		}
 	}
 
 	std::printf("dcn41_det_test: %d checks, %d failed\n", gChecks, gFail);

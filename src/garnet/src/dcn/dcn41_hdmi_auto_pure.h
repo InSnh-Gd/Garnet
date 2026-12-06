@@ -967,6 +967,71 @@ inline bool det0_compatible_for_secondary(uint32_t primaryDetRaw,
 	return (compEff + priCur + secondarySegs) <= rdna4det::kHardwareCrbBudgetSegs;
 }
 
+struct PrimaryPipeTopology {
+	uint32_t primaryPipe { 0u };
+	uint32_t partnerPipe { 0xFFFFFFFFu };
+	bool odmActive { false };
+};
+
+// Decode primary HUBP and optional 2:1 ODM combine partner pipe from ODM<primaryOtg>_OPTC_DATA_SOURCE_SELECT.
+inline PrimaryPipeTopology decode_primary_pipe_topology(uint32_t primaryOtg, uint32_t optcSrcSel) {
+	PrimaryPipeTopology topo {};
+	topo.primaryPipe = primaryOtg;
+	if (primaryOtg >= rdna4det::kNumPipes || optcSrcSel == 0u || optcSrcSel == 0xFFFFFFFFu) {
+		return topo;
+	}
+	const uint32_t segCountMinus1 = optcSrcSel & 3u;
+	const uint32_t seg0 = (optcSrcSel >> 16u) & 0x0Fu;
+	if (seg0 < rdna4det::kNumPipes) {
+		topo.primaryPipe = seg0;
+	}
+	if (segCountMinus1 >= 1u) {
+		const uint32_t seg1 = (optcSrcSel >> 20u) & 0x0Fu;
+		if (seg1 < rdna4det::kNumPipes && seg1 != topo.primaryPipe) {
+			topo.odmActive = true;
+			topo.partnerPipe = seg1;
+		}
+	}
+	return topo;
+}
+
+// Budget-checked CRB coexistence validator that accounts for both primary DET and any live
+// 2:1 ODM combine partner DET so secondary bringup never oversubscribes the 21-segment CRB.
+inline bool primary_det_compatible_for_secondary(uint32_t primaryDetRaw,
+                                                 bool partnerActive,
+                                                 uint32_t partnerDetRaw,
+                                                 uint32_t compbufRaw,
+                                                 uint32_t secondarySegs = kMinSecondaryDetSegs,
+                                                 uint32_t primaryMinSegs = kMinPrimaryDetSegs,
+                                                 uint32_t *priCurOut = nullptr,
+                                                 uint32_t *partnerCurOut = nullptr) {
+	if (priCurOut) *priCurOut = 0u;
+	if (partnerCurOut) *partnerCurOut = 0u;
+	if (primaryDetRaw == 0xFFFFFFFFu || compbufRaw == 0xFFFFFFFFu) return false;
+	if ((compbufRaw & rdna4det::kCompbufCfgErrMask) != 0u) return false;
+	const uint32_t compProg = compbufRaw & rdna4det::kDetSizeMask;
+	const uint32_t compCur  = (compbufRaw & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift;
+	const uint32_t compEff  = (compProg > compCur) ? compProg : compCur;
+	const uint32_t priProg  = primaryDetRaw & rdna4det::kDetSizeMask;
+	const uint32_t priCur   = (primaryDetRaw & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift;
+	if (priProg != priCur || priCur < primaryMinSegs || secondarySegs < kMinSecondaryDetSegs) {
+		return false;
+	}
+	uint32_t partnerCur = 0u;
+	if (partnerActive) {
+		if (partnerDetRaw == 0xFFFFFFFFu) return false;
+		const uint32_t partnerProg = partnerDetRaw & rdna4det::kDetSizeMask;
+		partnerCur = (partnerDetRaw & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift;
+		if (partnerProg != partnerCur || partnerCur < primaryMinSegs) return false;
+	}
+	if ((compEff + priCur + partnerCur + secondarySegs) > rdna4det::kHardwareCrbBudgetSegs) {
+		return false;
+	}
+	if (priCurOut) *priCurOut = priCur;
+	if (partnerCurOut) *partnerCurOut = partnerCur;
+	return true;
+}
+
 // ---- Live primary display timing normalization for multi-head planning ----
 struct PrimaryLiveTiming {
 	bool     isDp          { true };
