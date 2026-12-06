@@ -125,6 +125,7 @@ typedef struct {
     _Atomic uint64_t   gfx_signal_seq;
     _Atomic uint64_t   compute_signal_seq;
     _Atomic uint64_t   managed_upload;
+    _Atomic uint32_t   event_segments_in_flight;
 
     /* Strict FIFO completion queue. */
     gm_cb_state_t     *fifo[GM_QPIPE_MAX_DEPTH];
@@ -152,6 +153,13 @@ void gm_cb_mark_indirect_argbuf_or_rt(gm_cb_state_t *cb);
 bool gm_cb_add_ext_timeline_wait(gm_cb_state_t *cb, VkSemaphore sem, uint64_t val,
                                  VkPipelineStageFlags stage);
 bool gm_cmd_sched_has_gpu_timeline_bridge(const gm_cmd_sched_t *s);
+
+static inline void gm_cmd_sched_event_segments_begin(gm_cmd_sched_t *s) {
+    if (s) atomic_fetch_add_explicit(&s->event_segments_in_flight, 1u, memory_order_acq_rel);
+}
+static inline void gm_cmd_sched_event_segments_end(gm_cmd_sched_t *s) {
+    if (s) atomic_fetch_sub_explicit(&s->event_segments_in_flight, 1u, memory_order_acq_rel);
+}
 
 /* IOSurface write registration: sets schedule_after_publish = true for BOTH linear & copy-back. */
 void gm_cb_note_iosurface_write(gm_cb_state_t *cb, bool is_linear);

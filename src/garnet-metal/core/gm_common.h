@@ -46,6 +46,15 @@
 extern "C" {
 #endif
 
+/* Flush x86_64 write-combining (WC) buffers before cross-core reads or GPU doorbells. */
+static inline void gm_wc_sfence(void) {
+#if defined(__x86_64__) || defined(__amd64__) || defined(_M_X64)
+    __asm__ volatile("sfence" ::: "memory");
+#else
+    atomic_thread_fence(memory_order_release);
+#endif
+}
+
 /* Acyclic lock hierarchy (Ranks 1..5). Lower rank must always be acquired before higher rank. */
 typedef enum {
     GM_LOCK_RANK_NONE     = 0,

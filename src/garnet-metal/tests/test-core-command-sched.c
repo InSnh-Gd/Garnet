@@ -602,6 +602,54 @@ static void test_empty_cb_skip_and_ext_timeline_waits(void) {
     assert(gm_cmd_sched_complete_next_fifo(&sched) == &ext_cb);
     gm_cb_state_destroy(&ext_cb);
 
+    /* 4. Empty CB with wait_managed_val > 0 must NOT skip submission (must wait on managed_timeline). */
+    const uint32_t subs_before_mgd = mv.submit_calls;
+    const uint64_t gfx_before_mgd = atomic_load(&sched.gfx_signal_seq);
+    gm_cb_state_t empty_mgd;
+    gm_cb_state_init(&empty_mgd, 5ull, VK_NULL_HANDLE);
+    empty_mgd.uses_compute_queue = false;
+    empty_mgd.wait_managed_val = 7ull;
+    g_last_submit_wait_count = 0u;
+    assert(gm_cmd_sched_submit(&sched, &empty_mgd) == VK_SUCCESS);
+    assert(mv.submit_calls == subs_before_mgd + 1u);
+    assert(empty_mgd.signal_val == gfx_before_mgd + 1ull);
+    assert(atomic_load(&sched.gfx_signal_seq) == gfx_before_mgd + 1ull);
+    assert(g_last_submit_wait_count == 1u);
+    assert(g_last_submit_waits[0] == mmgr.managed_timeline && g_last_submit_wait_vals[0] == 7ull);
+    assert(gm_cmd_sched_complete_next_fifo(&sched) == &empty_mgd);
+    gm_cb_state_destroy(&empty_mgd);
+
+    /* 5. Empty CB while async event_segments are in flight must NOT skip submission; once
+     *    event_segments_in_flight drops back to 0, empty-CB skip resumes cleanly. */
+    gm_cmd_sched_event_segments_begin(&sched);
+    assert(atomic_load(&sched.event_segments_in_flight) == 1u);
+    const uint32_t subs_before_ev = mv.submit_calls;
+    const uint64_t gfx_before_ev = atomic_load(&sched.gfx_signal_seq);
+    gm_cb_state_t empty_ev;
+    gm_cb_state_init(&empty_ev, 6ull, VK_NULL_HANDLE);
+    empty_ev.uses_compute_queue = false;
+    assert(gm_cmd_sched_submit(&sched, &empty_ev) == VK_SUCCESS);
+    assert(mv.submit_calls == subs_before_ev + 1u);
+    assert(empty_ev.signal_val == gfx_before_ev + 1ull);
+    assert(gm_cmd_sched_complete_next_fifo(&sched) == &empty_ev);
+    gm_cb_state_destroy(&empty_ev);
+
+    gm_cmd_sched_event_segments_end(&sched);
+    assert(atomic_load(&sched.event_segments_in_flight) == 0u);
+    const uint32_t subs_after_ev = mv.submit_calls;
+    const uint64_t gfx_after_ev = atomic_load(&sched.gfx_signal_seq);
+    gm_cb_state_t empty_skip_again;
+    gm_cb_state_init(&empty_skip_again, 7ull, VK_NULL_HANDLE);
+    empty_skip_again.uses_compute_queue = false;
+    assert(gm_cmd_sched_submit(&sched, &empty_skip_again) == VK_SUCCESS);
+    assert(mv.submit_calls == subs_after_ev);
+    assert(empty_skip_again.signal_val == gfx_after_ev);
+    assert(gm_cmd_sched_complete_next_fifo(&sched) == &empty_skip_again);
+    gm_cb_state_destroy(&empty_skip_again);
+
+    /* Exercise portable WC store fence helper cleanly under ASan/UBSan. */
+    gm_wc_sfence();
+
     gm_cmd_sched_destroy(&sched);
     gm_managed_mgr_destroy(&mmgr);
     gm_memory_pool_destroy(&pool);

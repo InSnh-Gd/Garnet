@@ -1133,7 +1133,17 @@ GARNET_INTERNAL void rdna4_tex_sync_host_upload_for_cb(VkCommandBuffer cmd, RDNA
     }
     if (tex->_iosLinear) {
         uint32_t curSeed = tex->_ios ? IOSurfaceGetSeed(tex->_ios) : tex->_iosLastSeed;
-        if (cbId == 0ull || tex->_bufLastUploadCbId != cbId || curSeed != tex->_iosLastSeed) {
+        const BOOL seedChanged = (tex->_ios != NULL && curSeed != tex->_iosLastSeed);
+        if (cbId == 0ull || tex->_bufLastUploadCbId != cbId || seedChanged) {
+            BOOL seedSynced = !seedChanged;
+            if (seedChanged) {
+                uint32_t lockedSeed = curSeed;
+                if (IOSurfaceLock(tex->_ios, kIOSurfaceLockReadOnly, &lockedSeed) == kIOReturnSuccess) {
+                    IOSurfaceUnlock(tex->_ios, kIOSurfaceLockReadOnly, NULL);
+                    curSeed = lockedSeed;
+                    seedSynced = YES;
+                }
+            }
             if (RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
                 VkMemoryBarrier mb = {
                     .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -1147,7 +1157,7 @@ GARNET_INTERNAL void rdna4_tex_sync_host_upload_for_cb(VkCommandBuffer cmd, RDNA
                     cmd, VK_PIPELINE_STAGE_HOST_BIT, dstStage,
                     0u, 1u, &mb, 0u, NULL, 0u, NULL);
             }
-            tex->_iosLastSeed = curSeed;
+            if (seedSynced) tex->_iosLastSeed = curSeed;
             tex->_bufLastUploadCbId = cbId;
         }
         return;
@@ -2264,6 +2274,7 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
                     .pRegions = &hicReg,
                 };
                 if (RDNA4R.coreDev.vk.copy_memory_to_image(RDNA4R.dev, &hicInfo) == VK_SUCCESS) {
+                    gm_wc_sfence();
                     if (rootTex) {
                         const RDNA4Fmt *rf = rdna4_fmt(rootTex->_pf);
                         const VkImageAspectFlags asp = rf ? rf->barrierAspect : VK_IMAGE_ASPECT_COLOR_BIT;

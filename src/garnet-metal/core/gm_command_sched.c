@@ -194,6 +194,7 @@ VkResult gm_cmd_sched_init(gm_cmd_sched_t *s, gm_vk_device_t *vkd,
     atomic_init(&s->gfx_signal_seq, 0ull);
     atomic_init(&s->compute_signal_seq, 0ull);
     atomic_init(&s->managed_upload, 0ull);
+    atomic_init(&s->event_segments_in_flight, 0u);
 
     s->gfx_timeline     = gm_create_timeline_sem(vkd);
     s->compute_timeline = gm_create_timeline_sem(vkd);
@@ -397,9 +398,11 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
     if (cb->has_disp_copy && !cb->disp_copy_superseded && cb->disp_copy_cmd != VK_NULL_HANDLE)
         cmds[ncmds++] = cb->disp_copy_cmd;
 
-    /* Empty command buffers with no external waits do not submit a 0-CB wait/signal
-     * ioctl; they inherit the active queue's current timeline point and preserve FIFO order. */
-    if (ncmds == 0u && cb->ext_wait_count == 0u) {
+    /* Empty command buffers with no external/managed waits and no in-flight async
+     * event-segment CBs do not submit a 0-CB wait/signal ioctl; they inherit the
+     * active queue's current timeline point and preserve FIFO order. */
+    if (ncmds == 0u && cb->ext_wait_count == 0u && cb->wait_managed_val == 0ull &&
+        atomic_load_explicit(&s->event_segments_in_flight, memory_order_acquire) == 0u) {
         uint64_t comp_cur = atomic_load_explicit(&s->compute_signal_seq, memory_order_acquire);
         uint64_t gfx_cur  = atomic_load_explicit(&s->gfx_signal_seq, memory_order_acquire);
         if (cb->uses_compute_queue) {
@@ -566,6 +569,8 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
     };
 
     VkResult r = VK_SUCCESS;
+    if (s->vkd->bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF)
+        gm_wc_sfence();
     if (s->vkd->vk.queue_submit)
         r = s->vkd->vk.queue_submit(q, 1u, &si, VK_NULL_HANDLE);
     if (r != VK_SUCCESS) {

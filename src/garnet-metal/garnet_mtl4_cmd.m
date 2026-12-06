@@ -1098,6 +1098,7 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
             surfaceSeq = rdna4mtl4_surface_begin(&rdna4_mtl4_surfaces, sids, sidCount, &surfaceOverflowed);
             pthread_mutex_unlock(&rdna4_mtl4_surfaces_lock);
         }
+        if (RDNA4R.coreDev.bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF) gm_wc_sfence();
         dispatch_async(_work, ^{
             VkFence fence = VK_NULL_HANDLE;
             VkResult result = (VkResult)atomic_load(&self->_fault);
@@ -1221,6 +1222,8 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
                     else rdna4_qlock();
                     result = (VkResult)atomic_load(&rdna4_submit_fault);
                     if (result == VK_SUCCESS) {
+                        if (RDNA4R.coreDev.bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF)
+                            gm_wc_sfence();
                         if (r == 0 && timing.queries) earliest = rdna4_now();
                         result = vkQueueSubmit(isComp ? RDNA4R.computeQ : RDNA4R.q, 1, &si, runFence);
                         if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST) submitted = YES;

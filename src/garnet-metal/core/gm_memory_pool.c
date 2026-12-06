@@ -691,7 +691,10 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
                 if (off + size > s->used_end) s->used_end = off + size;
                 out->slab_idx = (uint32_t)i;
                 out->mapped = s->mapped ? ((uint8_t *)s->mapped + off) : NULL;
-                if (zero_fill && out->mapped) memset(out->mapped, 0, (size_t)size);
+                if (zero_fill && out->mapped) {
+                    memset(out->mapped, 0, (size_t)size);
+                    if (s->is_device_local) gm_wc_sfence();
+                }
                 gm_memory_pool_account_logical(p, (int64_t)size);
                 gm_mutex_unlock(&p->pool_mu);
                 gm_vk_destroy_list_run(p->vkd, &dlist);
@@ -780,7 +783,10 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
                     out->pooled = true;
                     out->slab_idx = (uint32_t)slot;
                     out->mapped = s->mapped ? ((uint8_t *)s->mapped + off) : NULL;
-                    if (zero_fill && out->mapped) memset(out->mapped, 0, (size_t)size);
+                    if (zero_fill && out->mapped) {
+                        memset(out->mapped, 0, (size_t)size);
+                        if (is_dev_local) gm_wc_sfence();
+                    }
                     gm_memory_pool_account_logical(p, (int64_t)size);
                     gm_mutex_unlock(&p->pool_mu);
                     gm_vk_destroy_list_run(p->vkd, &dlist);
@@ -813,7 +819,10 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
         else p->recycle_bytes = 0ull;
         p->recycled[i] = p->recycled[p->nrecycled - 1u];
         p->nrecycled--;
-        if (zero_fill && out->mapped) memset(out->mapped, 0, (size_t)size);
+        if (zero_fill && out->mapped) {
+            memset(out->mapped, 0, (size_t)size);
+            if (out->is_device_local) gm_wc_sfence();
+        }
         gm_memory_pool_account_logical(p, (int64_t)out->size);
         gm_mutex_unlock(&p->pool_mu);
         gm_vk_destroy_list_run(p->vkd, &dlist);
@@ -894,7 +903,10 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
                 p->vkd->vk.free_memory(p->vkd->dev, mem, NULL);
             return VK_ERROR_MEMORY_MAP_FAILED;
         }
-        if (zero_fill) memset(mapped, 0, (size_t)size);
+        if (zero_fill) {
+            memset(mapped, 0, (size_t)size);
+            if (is_dev_local) gm_wc_sfence();
+        }
     }
     if (is_dev_local)
         atomic_fetch_add_explicit(&p->vram_alloc_total, size, memory_order_acq_rel);

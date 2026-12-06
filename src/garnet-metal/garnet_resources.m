@@ -361,6 +361,7 @@ GARNET_INTERNAL BOOL rdna4_mem_zero_reused(RDNA4Mem *m) {
     if (!m->core.reused) return YES;
     if (m->map) {
         memset(m->map, 0, (size_t)m->size);
+        if (m->devLocal) gm_wc_sfence();
         return YES;
     }
     if (!RDNA4R.ok || RDNA4R.dev == VK_NULL_HANDLE || gm_vk_is_quarantined(&RDNA4R.coreDev))
@@ -880,6 +881,7 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
         }
         if (bytes && len && _ptr) {
             memcpy(_ptr, bytes, len);
+            if (_mem.devLocal) gm_wc_sfence();
         }
     }
 
