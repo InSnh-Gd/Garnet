@@ -978,7 +978,8 @@ ARC release coverage):
   (up to 16 KiB), object/mesh buffer/texture/sampler binding, `privateFunctions`
   linkage, Footnote 10 mesh + function-pointer rejection, and `MTLGPUFamilyApple6 == NO`.
 - `test-metal3-raytracing.m`: capability assertions (`supportsRaytracing`,
-  `supportsRaytracingFromRender`, `supportsPrimitiveMotionBlur == NO`), compute
+  `supportsRaytracingFromRender`, `supportsPrimitiveMotionBlur` default ON and
+  disabled only by `GARNET_RT_MOTION=0`), compute
   & fragment ray-query traversal against triangle/AABB BLAS + compacted/refit
   TLAS via direct `setAccelerationStructure:` / `setFragmentAccelerationStructure:`
   and Tier 2 argument-buffer 64-bit BDA (`setAccelerationStructure:atIndex:`),

@@ -56,7 +56,7 @@ addressing (`M02`/`M03`).
 
 | ID | Requirement | Implementation / coverage | Oracle criteria |
 | --- | --- | --- | --- |
-| T01 | 1D, 1D array, 2D, 2D array, 3D, cube, cube array (spec 5.10.1 to 5.10.7) | `garnet_texdesc.h`, `test-vkimage.c`, `texture-view` | Unique values per layer/face/depth/mip, legal views, rejected incompatible subresources |
+| T01 | 1D, 1D array, 2D, 2D array, 3D, cube, cube array (spec 5.10.1 to 5.10.7) | `garnet_texdesc.h`, `test-texdesc.c`, `test-texture-view.m` | Unique values per layer/face/depth/mip, legal views, rejected incompatible subresources |
 | T02 | `sample`, `sample_compare`, `gather`, explicit gradients/LOD/bias/offsets, queries | `argument-image-operations`, `argument-gather-cube`, `argument-fragment-flow` | Per-operation reference values, mip/array selection, border handling, dimension queries |
 | T03 | Filters, anisotropy, LOD clamps, border colors, comparison functions | `sampler-patterns`, `sampler-binding` | Distinguishable patterns for every state including border and depth comparisons |
 | T04 | Linear/buffer textures, texture/buffer copies, mip generation, MSAA blits | `test-texture-transfer-bounds`, `test-blit-buffer-layout`, `buffer-blit` | Copied texels, padding guards, row/image pitches, nonzero origins |
@@ -69,8 +69,8 @@ addressing (`M02`/`M03`).
 | ID | Requirement | Implementation / coverage | Oracle criteria |
 | --- | --- | --- | --- |
 | R01 | Direct/indexed/indirect primitives, base vertex/instance, instancing, stepping | `renderbox`, `indirect`, execution suite | Geometry/IDs, nonzero offsets/base instances, index types, overflow rejection |
-| R02 | Depth/stencil tests, masks, front/back ops, bias/clamp, depth/stencil views | `garnet_depth.h`, `test-vkdepth.c` | Overlapping primitives match exact depth/stencil/color reference |
-| R03 | Blending (including dual-source), write masks, sRGB, wide-color | Render pipeline blend mapping, `test-independent-blend.py` | Per-channel reference for every blend op/factor, dual-source, and disabled channels |
+| R02 | Depth/stencil tests, masks, front/back ops, bias/clamp, depth/stencil views | `garnet_depth.h`, `test-depth.c` | Overlapping primitives match exact depth/stencil/color reference |
+| R03 | Blending (including dual-source), write masks, sRGB, wide-color | Render pipeline blend mapping, `test-metal2-formats-render.m` | Per-channel reference for every blend op/factor, dual-source, and disabled channels |
 | R04 | MSAA color/depth/stencil resolve, store+resolve, programmable sample positions, deferred store | `garnet_depth.h`, `blit-subresources`, `VK_EXT_sample_locations` | Coverage/sample values and preserved/resolved attachments across supported sample counts |
 | R05 | Layered rendering (including MSAA layers), multiple viewports/scissors | Image arrays, viewport/scissor state | Distinct layer/viewport patterns and clipping with zero cross-layer leakage |
 | R06 | Counting occlusion and visibility query offsets | `garnet_occ.h`, `test-occ.c`, `occlusion-semantics` | Visible/occluded sample counts, accumulation order, upper-offset (`256 KiB`) rejection |
@@ -103,7 +103,7 @@ addressing (`M02`/`M03`).
 | --- | --- | --- | --- |
 | I01 | CPU ICB render commands, descriptor constraints, ranges, reset and reuse | `garnet_icb.m`, `test-icb` | Equivalent direct draw/indexed/patch commands, empty/reset slots, range boundaries |
 | I02 | MSL 2.1 GPU encoding/copying ICB commands (spec 5.16) | metal2vulkan, `garnetx_lower_icb_stage`, `test-icb-spv`, `test-icb-gpu` | GPU producer changes rendered output/parameters with `cpu_readback=0` and preserved slot order |
-| I03 | Pipeline/buffer inheritance, explicit state, barriers, command resource lifetime | `test-icb-lifecycle` (`-O0`/`-O2`), `test-icb-transactions.sh` | Dependent draw order, distinct states, early release, event and heap interactions |
+| I03 | Pipeline/buffer inheritance, explicit state, barriers, command resource lifetime | `test-icb-lifecycle` (`-O0`/`-O2`), `run-metal-test.sh test-icb-transactions` (`test-icb-transactions.m`) | Dependent draw order, distinct states, early release, event and heap interactions |
 | I04 | Partial-submit failure, error status, and retirement | Segment quarantine and `rdna4RetainEncoded:` | Later failure never replays accepted commands and retains backing until safe retirement |
 
 MSL 2.1 section 5.16 covers ICB render commands; compute ICBs are tracked

@@ -35,7 +35,7 @@ Garnet 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon RX 9000 系列（
 | Vulkan 1.4 WSI | 可选安装 RADV Vulkan 驱动（`libvulkan_radeon.dylib`），支持 `VK_EXT_metal_surface`，Full-BAR 下默认启用 `vram-shadow` 零拷贝呈现（`GARNET_WSI_PRESENT_MODE=vram-shadow`；设置 `GARNET_WSI_ZERO_COPY=0` 可回退到 Metal blit）。 |
 | 硬件视频 | VCN 5.0 VideoToolbox 加速（`libgarnetvt.dylib`）支持 H.264、HEVC、AV1、VP9 解码及 H.264、HEVC（I/P/B 帧）、AV1 编码；`GarnetVideoDecoder.appex` 提供系统级 AV1/VP9 媒体扩展；`GarnetVADriver.bundle` 默认开启（`garnet-gva=0` 可关闭），供传统 AppleGVA H.264/HEVC 应用使用。 |
 | MetalFX 超分与插帧 | 内置 1,485 个 AMD FidelityFX FSR 3.1.6 着色器，驱动 `MTLFXSpatialScaler`、`MTLFXTemporalScaler`、`MTLFXFrameInterpolator` 与 `MTL4FX`，并通过公开 C11 插件 SDK（`sdk/`）支持外部 FSR 4 与帧生成插件。 |
-| 应用与命令行管理 | `Garnet.app`（包含 Install / Uninstall、OpenCore Assistant、Status & Denylist、Apps & Tuning 标签页）与 `garnetctl` 25 个子命令，覆盖 `verify`、`rebuild-aux`、`app-profile`、`vulkan`、`opengl`、`cache`、`plugin`、`fx` 及 `trace`（Perfetto protobuf 实时抓取）。 |
+| 应用与命令行管理 | `Garnet.app`（包含 Install / Uninstall、OpenCore Assistant、Status & Denylist、Apps & Tuning、Vulkan & OpenGL、MetalFX & Plugins 六个标签页）与 `garnetctl` 25 个子命令，覆盖 `verify`、`rebuild-aux`、`app-profile`、`vulkan`、`opengl`、`cache`、`plugin`、`fx` 及 `trace`（Perfetto protobuf 实时抓取）。 |
 
 ## 可选与实验性功能
 
@@ -46,7 +46,7 @@ Garnet 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon RX 9000 系列（
 | Zink OpenGL 4.6 | `src/garnet-gl`、`garnetctl opengl` | 面向 macOS 与 Wine/CrossOver 应用的 OpenGL-on-Vulkan 路由。 |
 | OpenCL 3.0 | `src/garnet-opencl` | 基于 Vulkan 1.4 的独立 OpenCL 3.0 ICD，尚未完成 macOS 实机测试。 |
 | Vulkan AFMF | `src/garnet-afmf`、`GARNET_AFMF=1` | 按需开启的 Vulkan 1.4 光流帧生成隐式层（`VK_LAYER_GARNET_afmf`）。 |
-| 显示实验开关 | `garnet-scaler=1`、`garnet-vrr=1`、`garnet-odm=1`、`garnet-mst=1`、`garnet-dual-display=1`、`garnet-hdmi-frl=1` | HiDPI 缩放合成（`garnet-scaler=1`）、VRR/FreeSync、2:1 ODM 合并、DP MST、DP+HDMI 双屏以及 HDMI 2.1 FRL（PHY 训练未实现前默认关闭拦截）。 |
+| 显示开关 | `garnet-scaler=1`、`garnet-vrr=1`、`garnet-odm=1`（`=0` 关闭；模式需要 2:1 ODM 时自动启用）、`garnet-mst=1`、`garnet-dual-display=1`、`garnet-hdmi-frl=1` | HiDPI 缩放合成（`garnet-scaler=1`）、VRR/FreeSync、2:1 ODM 合并（模式需要时自动启用，`=1` 强制开启，`=0` 关闭）、DP MST、DP+HDMI 双屏以及 HDMI 2.1 FRL（PHY 训练未实现前默认关闭拦截）。 |
 | 电源与队列实验开关 | `garnet-s3=1`、`garnet-gfxoff=1`、`garnet-runpm=1`、`garnet-mes-umq=1`、`garnet-jpeg=1` | ACPI S3 睡眠、GFXOFF 空闲门控、BAMACO/BACO 运行时电源管理、每会话 MES 12.1 用户态队列与 VCN 5.0 硬件 JPEG 解码。 |
 | 未验证型号与核显共存 | `--experimental-navi48`、BIOS `Primary Display = PCIe / PEG` | 上表所列未实机验证的 Navi 44/48 型号，以及安装章节说明的单 RDNA 4 独显加无头核显配置。 |
 
@@ -232,7 +232,7 @@ tools/rdna4/build-release-dmg.sh OUT_DIR/payload OUT_DIR/dmg
 | 分类 | 参数与环境变量 |
 | --- | --- |
 | 应急与功能关闭开关 | `garnet=0`（`Garnet.kext`）、`garnet-aux=0`（`GarnetAccel.kext`）、`garnet-rebar-compat=0`（Full-BAR 辅助）、`garnet-watchdog=0`（看门狗）、`garnet-apps=0`（仅 `WindowServer` 启用 Metal）、`garnet-vcn=0`（VCN 5.0）、`garnet-vt=0`（VideoToolbox 路由）、`garnet-gva=0`（AppleGVA `GarnetVADriver.bundle`）、`garnet-fb30=0`（强制 8 位 SDR）、`garnet-hdradv=0` / `garnet-hdr10=0`（关闭 HDR10）、`garnet-audio=0`（DP/HDMI 音频）、`garnet-ddc=0` / `garnet-i2c=0`（仅关闭 DDC/CI 显示器控制，PCM 音频不受影响）、`garnet-ddc-edm=0`（关闭“系统设置”亮度能力标记） |
-| 按需实验启动参数 | `garnet-apps-allowlist=1`（严格应用白名单）、`garnet-scaler=1`（CoreDisplay HiDPI 缩放合成）、`garnet-dual-display=1`（DP+HDMI 双屏）、`garnet-vrr=1`（VRR/FreeSync）、`garnet-odm=1`（2:1 ODM 合并）、`garnet-mst=1`（DP MST）、`garnet-hdmi-frl=1`（HDMI 2.1 FRL，当前默认拦截）、`garnet-s3=1`（ACPI S3 睡眠）、`garnet-gfxoff=1`（GFXOFF 空闲门控）、`garnet-runpm=1`（BAMACO/BACO 运行时电源管理）、`garnet-mes-umq=1`（MES 12.1 用户态队列）、`garnet-jpeg=1`（VCN 5.0 JPEG 解码）、`garnet-pat-wc=1`（IA32_PAT 写合并） |
+| 按需实验与覆盖启动参数 | `garnet-apps-allowlist=1`（严格应用白名单）、`garnet-scaler=1`（CoreDisplay HiDPI 缩放合成）、`garnet-dual-display=1`（DP+HDMI 双屏）、`garnet-vrr=1`（VRR/FreeSync）、`garnet-odm=1` / `=0`（2:1 ODM 合并；模式需要时自动启用）、`garnet-mst=1`（DP MST）、`garnet-hdmi-frl=1`（HDMI 2.1 FRL，当前默认拦截）、`garnet-s3=1`（ACPI S3 睡眠）、`garnet-gfxoff=1`（GFXOFF 空闲门控）、`garnet-runpm=1`（BAMACO/BACO 运行时电源管理）、`garnet-mes-umq=1`（MES 12.1 用户态队列）、`garnet-jpeg=1`（VCN 5.0 JPEG 解码）、`garnet-pat-wc=1`（IA32_PAT 写合并） |
 | 用户态环境变量 | `GARNET_SHARED_VRAM=auto`（Full-BAR 默认值；`=0` 强制主机 GTT，`=1` 强制 BAR0 显存）、`GARNET_WSI_PRESENT_MODE=vram-shadow`（Full-BAR 默认值；可用 `iosurface` 或 `metal` 覆盖）、`GARNET_WSI_ZERO_COPY=0`（关闭零拷贝与 `vram-shadow` 回退 Metal blit）、`GARNET_METAL4=0`（关闭 Metal 4）、`GARNET_NO_DGC=1`（关闭 Vulkan 设备生成命令）、`GARNET_METALFX_BACKEND=apple`（回退苹果原版 MetalFX）、`GARNET_DISPLAY_AUDIO=0`（禁用 HAL 音频插件）、`GARNET_AFMF=1`（开启 Vulkan AFMF 隐式层） |
 
 更多文档：[BUILDING.md](BUILDING.md)、[docs/README.md](docs/README.md)、[GLOSSARY.md](GLOSSARY.md)、[CHANGES.md](CHANGES.md)、[tools/rdna4/README.md](tools/rdna4/README.md)、[ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md)。

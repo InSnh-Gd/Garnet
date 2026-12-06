@@ -1,8 +1,8 @@
 # Garnet GPU examples
 
-This directory contains standalone graphics and neural-rendering demos that run on RDNA 4 hardware while exercising formats and compute patterns designed for next-generation GPUs. Nothing under `examples/` links into `Garnet.kext`, `GarnetMetal.bundle`, or release DMGs, and no large binary assets are checked into Git.
+This directory contains three standalone graphics and neural-rendering demos for RDNA 4 hardware plus a reference MetalFX frame-generation plugin template. Nothing under `examples/` links into `Garnet.kext`, `GarnetMetal.bundle`, or release DMGs, and no large binary assets are checked into Git.
 
-All three demos generate deterministic procedural scenes and materials at runtime, accept optional external `.obj` meshes or `.ppm` textures, and run in both headless benchmark mode (`--headless`) and interactive native macOS Cocoa window mode (`--window`, built with stock Xcode Command Line Tools without Homebrew or GLFW).
+The three GPU demos (`dgf-mesh/`, `ntbc-decode/`, `gi-nrc-shootout/`) generate deterministic procedural scenes and materials at runtime, accept optional external `.obj` meshes or `.ppm` textures, and run in both headless benchmark mode (`--headless`) and interactive native macOS Cocoa window mode (`--window`, built with stock Xcode Command Line Tools without Homebrew or GLFW).
 
 ## Demos
 
@@ -30,6 +30,10 @@ Rasterization mesh-shader decoding runs at full hardware speed on RDNA 4 (~2.8 B
 - Mode B (batched WMMA online NRC): 4-level spatial hash-grid encoding plus a 2-hidden-layer 64-wide bias-free MLP (`32 -> 64 -> 64 -> 16`) trained online each frame from suffix rays with Adam and EMA shadow weights (`shaders/nrc_infer_wmma.comp`, `shaders/nrc_train_online.comp`).
 
 The shootout reports `ms/frame`, cache VRAM footprint, pre-jump and post-jump PSNR and MSE against the reference path tracer, and recovery frames after an abrupt lighting change.
+
+### 4. `fx-plugin-template/`: reference MetalFX frame-generation plugin
+
+A minimal C11 plugin bundle implementing the public Garnet plugin ABI v1 (`sdk/include/garnet_plugin_v1.h`, `sdk/include/garnet_framegen_v1.h`). It demonstrates symbol export, bundle layout (`*.garnetfx`), zero-allocation frame-generation hooks, and installation through `garnetctl plugin` or the `Garnet.app` MetalFX & Plugins tab. See [fx-plugin-template/README.md](fx-plugin-template/README.md) for build and packaging instructions.
 
 ## Building and running
 
