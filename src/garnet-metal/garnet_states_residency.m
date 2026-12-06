@@ -426,7 +426,13 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
 }
 
 - (BOOL)rdna4NeedsPerDispatchScan {
-    return gm_residency_needs_per_dispatch_scan(&_core) ? YES : NO;
+    BOOL anyHeapTex = NO;
+    if (_core.has_heaps && _heaps.count) {
+        for (RDNA4Heap *h in _heaps) {
+            if ([h rdna4HasLiveTextures]) { anyHeapTex = YES; break; }
+        }
+    }
+    return gm_residency_needs_per_dispatch_scan_ex(&_core, anyHeapTex) ? YES : NO;
 }
 
 - (uint64_t)rdna4Generation {
@@ -520,6 +526,7 @@ static gm_res_alloc_kind_t gm_classify_alloc(id obj) {
 
     RDNA4ResidencySnapshot *snap = [RDNA4ResidencySnapshot new];
     gm_residency_init(&snap->_core);
+    (void)gm_residency_reserve(&snap->_core, (uint32_t)_committedObjs.count);
     snap->_core.generation = _set.generation;
 
     NSMutableArray *nonAsyncTex = nil;
@@ -527,7 +534,7 @@ static gm_res_alloc_kind_t gm_classify_alloc(id obj) {
     for (NSNumber *k in _committedObjs) {
         id obj = _committedObjs[k];
         gm_res_alloc_kind_t kind = gm_classify_alloc(obj);
-        gm_residency_add_typed(&snap->_core, (uintptr_t)k.unsignedLongLongValue, kind);
+        gm_residency_add_typed_unique(&snap->_core, (uintptr_t)k.unsignedLongLongValue, kind);
         if (kind == GM_RES_KIND_TEXTURE_NON_ASYNC) {
             if (!nonAsyncTex) nonAsyncTex = [NSMutableArray array];
             [nonAsyncTex addObject:obj];

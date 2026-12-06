@@ -116,10 +116,14 @@ void gm_depth_stencil_build(uint32_t depth_compare_fn, bool depth_write,
 
 void gm_residency_init(gm_residency_snapshot_t *rs);
 void gm_residency_destroy(gm_residency_snapshot_t *rs);
+bool gm_residency_reserve(gm_residency_snapshot_t *rs, uint32_t capacity);
 bool gm_residency_add_typed(gm_residency_snapshot_t *rs, uintptr_t alloc_id, gm_res_alloc_kind_t kind);
+bool gm_residency_add_typed_unique(gm_residency_snapshot_t *rs, uintptr_t alloc_id, gm_res_alloc_kind_t kind);
 bool gm_residency_add(gm_residency_snapshot_t *rs, uintptr_t alloc_id);
 bool gm_residency_remove(gm_residency_snapshot_t *rs, uintptr_t alloc_id);
 bool gm_residency_needs_per_dispatch_scan(const gm_residency_snapshot_t *rs);
+bool gm_residency_needs_per_dispatch_scan_ex(const gm_residency_snapshot_t *rs,
+                                             bool any_heap_has_textures);
 bool gm_residency_list_needs_per_dispatch_scan(const gm_residency_snapshot_t *const *sets,
                                                uint32_t set_count);
 void gm_residency_attach_to_cb(const gm_residency_snapshot_t *rs, gm_cb_state_t *cb);

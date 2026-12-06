@@ -1740,12 +1740,23 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
             }
         }
     }
-    const bool sv_on = gm_vk_env_eq(&d->plat, "GARNET_SHARED_VRAM", "1");
-    const bool sv_off = gm_vk_env_eq(&d->plat, "GARNET_SHARED_VRAM", "0");
+    const char *sv_env = gm_vk_env_str(&d->plat, "GARNET_SHARED_VRAM");
+    bool sv_on = false;
+    bool sv_off = false;
+    if (sv_env && sv_env[0] != '\0') {
+        if (strcmp(sv_env, "1") == 0) {
+            sv_on = true;
+        } else if (strcmp(sv_env, "0") == 0) {
+            sv_off = true;
+        } else if (strcmp(sv_env, "auto") != 0) {
+            /* Fail closed on unrecognized non-empty GARNET_SHARED_VRAM values. */
+            sv_off = true;
+        }
+    }
     d->bar = gm_vk_derive_bar_policy(bar0_bytes, vram_bytes, sv_on);
     if (sv_off || is_ws) {
         d->bar.shared_vram_mode = GM_SHARED_VRAM_FORCE_OFF;
-        if (sv_off) d->bar.shared_vram_opt_in = false;
+        d->bar.shared_vram_opt_in = false;
     }
 
     /* Create VkPipelineCache seeded from per-process cache (or read-only WS cold seed). */

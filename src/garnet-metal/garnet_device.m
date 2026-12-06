@@ -1520,7 +1520,10 @@ static BOOL gm_msl_has_invalid_rog_index(NSString *source) {
 }
 
 - (NSDictionary *)performanceStatistics {
-    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("GarnetAccelerator"));
+    CFMutableDictionaryRef match = _regId
+        ? IORegistryEntryIDMatching(_regId)
+        : IOServiceMatching("GarnetAccelerator");
+    io_service_t svc = match ? IOServiceGetMatchingService(kIOMainPortDefault, match) : IO_OBJECT_NULL;
     if (svc == IO_OBJECT_NULL) return nil;
     CFTypeRef prop = IORegistryEntryCreateCFProperty(svc, CFSTR("PerformanceStatistics"), kCFAllocatorDefault, 0);
     IOObjectRelease(svc);

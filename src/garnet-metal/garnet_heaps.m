@@ -1,8 +1,8 @@
 /*
  * garnet_heaps.m - Production RDNA4Heap & RDNA4HeapBacking ObjC ABI shell over
  * core/gm_memory_pool and garnet_heap_backing.h.
- * Routes MTLHeapTypeAutomatic Private heaps strictly to DEVICE_LOCAL VRAM and
- * Shared/Managed heaps strictly to cached GTT (never global WC ReBAR CPU reads).
+ * Routes Private heaps to DEVICE_LOCAL VRAM and Shared/Managed heaps to cached GTT
+ * or budgeted Full-BAR BAR0 VRAM (>= 1.5 MiB Shared non-WS) with OOM fallback.
  */
 #include "garnet_metal_internal.h"
 #include "garnet_resources_internal.h"
@@ -143,6 +143,36 @@ GARNET_INTERNAL void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t allocI
     gm_memory_pool_defer_callback(&RDNA4P.core, gm_heap_span_retire_cb, ctx, retireSerial);
 }
 
+static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fallbackSize,
+                                  RDNA4Mem *outMem, gm_heap_placement_t *effPlanOut) {
+    if (!plan || !plan->valid || plan->mem_type < 0 || !outMem) return NO;
+    gm_heap_placement_t eff = *plan;
+    VkMemoryRequirements mr = {
+        .size = (VkDeviceSize)(plan->rounded_size ? plan->rounded_size : fallbackSize),
+        .alignment = 4096u,
+        .memoryTypeBits = 1u << (uint32_t)plan->mem_type,
+    };
+    RDNA4Mem fresh;
+    memset(&fresh, 0, sizeof(fresh));
+    BOOL ok = (rdna4_mem_alloc((uint32_t)plan->mem_type, mr, plan->host_visible ? YES : NO,
+                               YES, VK_NULL_HANDLE, VK_NULL_HANDLE, &fresh) == VK_SUCCESS &&
+               fresh.mem != VK_NULL_HANDLE);
+    if (!ok && plan->fallback_mem_type >= 0 && plan->fallback_mem_type != plan->mem_type) {
+        VkMemoryRequirements fbMr = mr;
+        fbMr.memoryTypeBits = 1u << (uint32_t)plan->fallback_mem_type;
+        memset(&fresh, 0, sizeof(fresh));
+        ok = (rdna4_mem_alloc((uint32_t)plan->fallback_mem_type, fbMr, plan->host_visible ? YES : NO,
+                              YES, VK_NULL_HANDLE, VK_NULL_HANDLE, &fresh) == VK_SUCCESS &&
+              fresh.mem != VK_NULL_HANDLE);
+        if (ok) eff.mem_type = plan->fallback_mem_type;
+    }
+    if (!ok) return NO;
+    eff.use_device_local_vram = fresh.devLocal ? true : false;
+    *outMem = fresh;
+    if (effPlanOut) *effPlanOut = eff;
+    return YES;
+}
+
 @implementation RDNA4Heap
 
 + (void)load {
@@ -162,26 +192,23 @@ GARNET_INTERNAL void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t allocI
     _type = desc.type;
     _lbl = nil;
     _members = [NSHashTable weakObjectsHashTable];
+    _liveTextures = [NSHashTable hashTableWithOptions:
+        NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality];
+    atomic_init(&_liveTextureCount, 0u);
     _purgeState = GM_PURGEABLE_NON_VOLATILE;
     gm_heap_alloc_init(&_alloc, (uint64_t)_size);
     _hb = [RDNA4HeapBacking new];
 
-    /* Allocate Vulkan backing memory: Private -> DEVICE_LOCAL VRAM, Shared/Managed -> cached GTT. */
+    /* Allocate Vulkan backing memory using budgeted Dual-BAR placement with OOM fallback. */
     if (RDNA4R.ok && _size > 0) {
-        gm_heap_placement_t plan = gm_heap_plan_placement(&RDNA4R.coreDev, (uint32_t)_sm,
-                                                          (uint32_t)_type, (uint64_t)_size);
-        _placement = plan;
-        if (!plan.valid || plan.mem_type < 0) return nil;
-        VkMemoryRequirements mr = {
-            .size = (VkDeviceSize)(plan.rounded_size ? plan.rounded_size : (uint64_t)_size),
-            .alignment = 4096u,
-            .memoryTypeBits = 1u << (uint32_t)plan.mem_type,
-        };
-        if (rdna4_mem_alloc((uint32_t)plan.mem_type, mr, plan.host_visible ? YES : NO,
-                            YES, VK_NULL_HANDLE, VK_NULL_HANDLE, &_backing) != VK_SUCCESS ||
-            _backing.mem == VK_NULL_HANDLE) {
+        uint64_t vramUsed = atomic_load_explicit(&RDNA4P.core.vram_alloc_total, memory_order_acquire);
+        gm_heap_placement_t plan = gm_heap_plan_placement_budgeted(
+            &RDNA4R.coreDev, vramUsed, (uint32_t)_sm, (uint32_t)_type, (uint64_t)_size);
+        gm_heap_placement_t effPlan = plan;
+        if (!gm_heap_alloc_backing(&plan, (uint64_t)_size, &_backing, &effPlan)) {
             return nil;
         }
+        _placement = effPlan;
         _hb->_mem = _backing;
     }
     return self;
@@ -258,32 +285,16 @@ GARNET_INTERNAL void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t allocI
     }
     gm_heap_placement_t plan = _placement;
     if (!plan.valid || plan.mem_type < 0) {
-        plan = gm_heap_plan_placement(&RDNA4R.coreDev, (uint32_t)_sm, (uint32_t)_type, (uint64_t)_size);
-        _placement = plan;
+        uint64_t vramUsed = atomic_load_explicit(&RDNA4P.core.vram_alloc_total, memory_order_acquire);
+        plan = gm_heap_plan_placement_budgeted(&RDNA4R.coreDev, vramUsed,
+                                               (uint32_t)_sm, (uint32_t)_type, (uint64_t)_size);
     }
-    if (!plan.valid || plan.mem_type < 0) {
-        pthread_mutex_unlock(&_allocMu);
-        return NO;
-    }
-    VkMemoryRequirements mr = {
-        .size = (VkDeviceSize)(plan.rounded_size ? plan.rounded_size : (uint64_t)_size),
-        .alignment = 4096u,
-        .memoryTypeBits = 1u << (uint32_t)plan.mem_type,
-    };
     RDNA4Mem fresh;
     memset(&fresh, 0, sizeof(fresh));
-    BOOL ok = (rdna4_mem_alloc((uint32_t)plan.mem_type, mr, plan.host_visible ? YES : NO,
-                               YES, VK_NULL_HANDLE, VK_NULL_HANDLE, &fresh) == VK_SUCCESS &&
-               fresh.mem != VK_NULL_HANDLE);
-    if (!ok && plan.fallback_mem_type >= 0 && plan.fallback_mem_type != plan.mem_type) {
-        VkMemoryRequirements fbMr = mr;
-        fbMr.memoryTypeBits = 1u << (uint32_t)plan.fallback_mem_type;
-        memset(&fresh, 0, sizeof(fresh));
-        ok = (rdna4_mem_alloc((uint32_t)plan.fallback_mem_type, fbMr, plan.host_visible ? YES : NO,
-                              YES, VK_NULL_HANDLE, VK_NULL_HANDLE, &fresh) == VK_SUCCESS &&
-              fresh.mem != VK_NULL_HANDLE);
-    }
+    gm_heap_placement_t effPlan = plan;
+    BOOL ok = gm_heap_alloc_backing(&plan, (uint64_t)_size, &fresh, &effPlan);
     if (ok) {
+        _placement = effPlan;
         _backing = fresh;
         if (_hb) _hb->_mem = _backing;
     }
@@ -321,8 +332,34 @@ GARNET_INTERNAL void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t allocI
     @autoreleasepool {
         @synchronized (self) {
             [_members addObject:resource];
+            if ([resource isKindOfClass:RDNA4Texture.class]) {
+                [_liveTextures addObject:resource];
+                atomic_fetch_add_explicit(&_liveTextureCount, 1u, memory_order_release);
+            }
         }
     }
+}
+
+- (void)rdna4UntrackTexture {
+    /* ARC clears weak NSHashTable entries on -dealloc; never message the deallocating texture. */
+    uint32_t cur = atomic_load_explicit(&_liveTextureCount, memory_order_acquire);
+    while (cur > 0u &&
+           !atomic_compare_exchange_weak_explicit(&_liveTextureCount, &cur, cur - 1u,
+                                                   memory_order_acq_rel, memory_order_acquire)) {}
+}
+
+- (BOOL)rdna4HasLiveTextures {
+    return atomic_load_explicit(&_liveTextureCount, memory_order_acquire) > 0u;
+}
+
+- (NSArray *)rdna4LiveTextures {
+    NSArray *snapshot = nil;
+    @autoreleasepool {
+        @synchronized (self) {
+            snapshot = _liveTextures.allObjects;
+        }
+    }
+    return snapshot;
 }
 
 - (NSArray *)rdna4LiveResources {

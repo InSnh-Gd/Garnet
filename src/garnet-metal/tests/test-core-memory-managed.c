@@ -343,31 +343,53 @@ static void test_shared_vram_large_buffer_and_oom_fallback(void) {
     assert(!a2.is_device_local && fell_back);
     gm_memory_pool_free(&pool, &a2, 0ull);
 
-    /* Bidirectional OOM spill: GTT primary spills to BAR0 VRAM when GTT returns OOM. */
+    /* Bidirectional OOM spill: GTT primary (<1.5 MiB) spills to BAR0 VRAM when GTT returns OOM. */
     mv.inject_oom_countdown = 1;
     gm_mem_alloc_t a_spill;
     fell_back = false;
     assert(gm_memory_pool_alloc_shared_buffer_mode(&pool, UINT32_MAX, true, GM_STORAGE_SHARED,
-                                                   (2ull << 20), 4096ull, GM_SHARED_VRAM_AUTO,
+                                                   (1ull << 20), 4096ull, GM_SHARED_VRAM_AUTO,
                                                    false, &a_spill, &fell_back) == VK_SUCCESS);
     assert(a_spill.is_device_local && fell_back);
     gm_memory_pool_free(&pool, &a_spill, 0ull);
 
-    /* Tiered auto mode on Full-BAR: <4 MiB stays GTT, >=4 MiB (including in_heap) prefers BAR0 VRAM. */
+    /* Tiered auto mode on Full-BAR: <1.5 MiB stays GTT, >=1.5 MiB (incl. 2 MiB & in_heap) prefers BAR0 VRAM. */
     gm_shared_buf_plan_t small_auto = gm_buffer_plan_shared_placement_mode(
         &dev, 0ull, UINT32_MAX, false, GM_STORAGE_SHARED, (1ull << 20), GM_SHARED_VRAM_AUTO);
     assert(small_auto.strategy == GM_BUF_PLACE_POOL_GTT && small_auto.allow_oom_fallback &&
            small_auto.vram_host_mem_type >= 0);
+    gm_shared_buf_plan_t two_mib_auto = gm_buffer_plan_shared_placement_mode(
+        &dev, 0ull, UINT32_MAX, false, GM_STORAGE_SHARED, (2ull << 20), GM_SHARED_VRAM_AUTO);
+    assert(two_mib_auto.strategy == GM_BUF_PLACE_VRAM_HOST_FIRST && two_mib_auto.allow_oom_fallback);
     gm_shared_buf_plan_t large_heap_auto = gm_buffer_plan_shared_placement_mode(
         &dev, 0ull, UINT32_MAX, true, GM_STORAGE_SHARED, (485ull << 20), GM_SHARED_VRAM_AUTO);
     assert(large_heap_auto.strategy == GM_BUF_PLACE_VRAM_HOST_FIRST && large_heap_auto.allow_oom_fallback);
 
-    /* Large Shared MTLHeap prefers BAR0 VRAM in auto mode with GTT fallback; WindowServer stays GTT. */
+    /* Hard GARNET_SHARED_VRAM=0 kill-switch (FORCE_OFF): zero BAR0 spill on both buffers and heaps. */
+    gm_shared_buf_plan_t off_plan = gm_buffer_plan_shared_placement_mode(
+        &dev, 0ull, UINT32_MAX, false, GM_STORAGE_SHARED, (2ull << 20), GM_SHARED_VRAM_FORCE_OFF);
+    assert(off_plan.strategy == GM_BUF_PLACE_POOL_GTT && !off_plan.allow_oom_fallback &&
+           off_plan.vram_host_mem_type < 0);
+    dev.bar.shared_vram_mode = GM_SHARED_VRAM_FORCE_OFF;
+    gm_heap_placement_t hp_off = gm_heap_plan_placement(&dev, GM_STORAGE_SHARED, GM_HEAP_AUTOMATIC, 64ull << 20);
+    assert(hp_off.valid && !hp_off.use_device_local_vram && hp_off.fallback_mem_type < 0);
+
+    /* Large Shared MTLHeap prefers BAR0 VRAM in auto mode with GTT fallback, bounded by 90% budget & single_cap. */
     dev.bar.shared_vram_mode = GM_SHARED_VRAM_AUTO;
     gm_heap_placement_t hp_large = gm_heap_plan_placement(&dev, GM_STORAGE_SHARED, GM_HEAP_AUTOMATIC, 64ull << 20);
     assert(hp_large.valid && hp_large.use_device_local_vram && hp_large.fallback_mem_type >= 0);
     gm_heap_placement_t hp_small = gm_heap_plan_placement(&dev, GM_STORAGE_SHARED, GM_HEAP_AUTOMATIC, 1ull << 20);
     assert(hp_small.valid && !hp_small.use_device_local_vram && hp_small.fallback_mem_type >= 0);
+    gm_heap_placement_t hp_2m = gm_heap_plan_placement(&dev, GM_STORAGE_SHARED, GM_HEAP_AUTOMATIC, 2ull << 20);
+    assert(hp_2m.valid && hp_2m.use_device_local_vram && hp_2m.fallback_mem_type >= 0);
+    /* Over 90% VRAM budget (16 GiB * 0.9 = 14.4 GiB): neither primary nor fallback targets BAR0 VRAM. */
+    gm_heap_placement_t hp_over_budget = gm_heap_plan_placement_budgeted(
+        &dev, (14ull << 30) + (512ull << 20), GM_STORAGE_SHARED, GM_HEAP_AUTOMATIC, 64ull << 20);
+    assert(hp_over_budget.valid && !hp_over_budget.use_device_local_vram && hp_over_budget.fallback_mem_type < 0);
+    /* Over single_cap (8 GiB on 16 GiB VRAM): stays GTT with no BAR0 fallback. */
+    gm_heap_placement_t hp_over_cap = gm_heap_plan_placement_budgeted(
+        &dev, 0ull, GM_STORAGE_SHARED, GM_HEAP_AUTOMATIC, 9ull << 30);
+    assert(hp_over_cap.valid && !hp_over_cap.use_device_local_vram && hp_over_cap.fallback_mem_type < 0);
 
     dev.is_ws = true;
     gm_shared_buf_plan_t ws_auto = gm_buffer_plan_shared_placement_mode(
@@ -385,6 +407,24 @@ static void test_shared_vram_large_buffer_and_oom_fallback(void) {
 
     gm_memory_pool_destroy(&pool);
     gm_vk_device_close(&dev);
+
+    /* Strict GARNET_SHARED_VRAM env parsing: invalid value fails closed, and is_ws clears opt_in. */
+    mock_vk_set_env(&mv, "GARNET_SHARED_VRAM", "off");
+    gm_vk_device_t dev_bad_env;
+    assert(gm_vk_device_open(&dev_bad_env, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev_bad_env.bar.full_bar);
+    assert(dev_bad_env.bar.shared_vram_mode == GM_SHARED_VRAM_FORCE_OFF);
+    assert(!dev_bad_env.bar.shared_vram_opt_in);
+    gm_vk_device_close(&dev_bad_env);
+
+    mock_vk_set_env(&mv, "GARNET_SHARED_VRAM", "1");
+    gm_vk_device_t dev_ws_env;
+    assert(gm_vk_device_open(&dev_ws_env, &vk, &plat, true) == VK_SUCCESS);
+    assert(dev_ws_env.bar.full_bar);
+    assert(dev_ws_env.bar.shared_vram_mode == GM_SHARED_VRAM_FORCE_OFF);
+    assert(!dev_ws_env.bar.shared_vram_opt_in);
+    gm_vk_device_close(&dev_ws_env);
+
     assert(mock_vk_assert_no_leaks(&mv));
     mock_vk_destroy(&mv);
 }

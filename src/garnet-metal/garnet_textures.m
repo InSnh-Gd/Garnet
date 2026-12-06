@@ -1458,6 +1458,7 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                 _hpSize = (NSUInteger)mr.size;
                 _heapAllocId = aid;
                 [heap rdna4TrackResource:self];
+                _trackedHeapTex = YES;
             } else {
                 int mt = -1;
                 if (_sm == MTLStorageModeMemoryless) {
@@ -1551,6 +1552,7 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
     _hpSize = (NSUInteger)mr.size;
     _heapAllocId = [heap rdna4TrackPlacementOffset:(uint64_t)offset extent:(uint64_t)mr.size reqSize:(uint64_t)mr.size];
     [heap rdna4TrackResource:self];
+    _trackedHeapTex = YES;
     _img = image;
     {
         VkImageViewCreateInfo vci = {
@@ -2680,6 +2682,10 @@ static void gm_linimg_retire_cb(void *arg) {
         if ((deferImg != VK_NULL_HANDLE || deferView != VK_NULL_HANDLE) && RDNA4R.ok) {
             gm_memory_pool_defer_image(&RDNA4P.core, deferImg, deferView,
                                        VK_NULL_HANDLE, 0ull, 0u, false, ser);
+        }
+        if (_trackedHeapTex && _hpHeap) {
+            [(RDNA4Heap *)_hpHeap rdna4UntrackTexture];
+            _trackedHeapTex = NO;
         }
         if (_hpHeap && _heapAllocId) {
             uint64_t aid = __atomic_exchange_n(&_heapAllocId, 0ull, __ATOMIC_ACQ_REL);

@@ -241,7 +241,13 @@ void     gm_memory_pool_reap(gm_memory_pool_t *p, uint64_t completed_serial, uin
 void     gm_memory_pool_account_logical(gm_memory_pool_t *p, int64_t delta_bytes);
 void     gm_memory_pool_account_vram(gm_memory_pool_t *p, int64_t delta_bytes);
 
-/* Heap placement policy: enforces Private -> DEVICE_LOCAL VRAM, Shared/Managed -> cached GTT. */
+/* Heap placement policy: Private -> DEVICE_LOCAL VRAM; Shared/Managed -> cached GTT,
+ * or Full-BAR BAR0 VRAM for large non-WS Shared heaps within budget (with GTT fallback). */
+gm_heap_placement_t gm_heap_plan_placement_budgeted(const gm_vk_device_t *vkd,
+                                                    uint64_t vram_used_bytes,
+                                                    uint32_t storage_mode,
+                                                    uint32_t heap_type,
+                                                    uint64_t requested_size);
 gm_heap_placement_t gm_heap_plan_placement(const gm_vk_device_t *vkd,
                                            uint32_t storage_mode,
                                            uint32_t heap_type,
@@ -260,10 +266,10 @@ bool     gm_nocopy_validate_import(const void *host_ptr, uint64_t length,
                                    uint64_t min_host_align, bool read_only,
                                    uint64_t *aligned_bytes_out);
 
-/* Full-BAR tiered Shared VRAM placement policy (auto >= 4 MiB on non-WindowServer
+/* Full-BAR tiered Shared VRAM placement policy (auto >= 1.5 MiB on non-WindowServer
  * with bidirectional GTT <-> BAR0 VRAM OOM spill, scaling up to half VRAM). */
 #define GM_SHARED_HOST_IMPORT_THRESHOLD (64ull << 20)
-#define GM_SHARED_VRAM_AUTO_THRESHOLD   (4ull << 20)
+#define GM_SHARED_VRAM_AUTO_THRESHOLD   (1536ull << 10)
 #define GM_SHARED_VRAM_SINGLE_BUF_CAP   (4ull << 30)
 
 static inline uint64_t gm_shared_vram_single_buf_cap(uint64_t vram_bytes) {

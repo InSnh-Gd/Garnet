@@ -12,7 +12,7 @@ Userspace VideoToolbox and MediaExtension decoders also contain an experimental 
 
 1. **Zero hit rate in `VTVideoDecoder`**: `src/garnet-vt/garnet_vt_decoder.c` skips H.264, HEVC, and AV1 (commenting that only VP9 attempts the native path), while `src/garnet-vt/garnet_vcn5_native.c` rejects VP9 in its `default:` branch. No codec actually executes on the native path.
 2. **AV1 inter-frame DPB corruption**: `src/garnet-media-ext/GarnetMediaExtDecoder.m` pins `nativeActive = false` because native AV1 inter-frame DPB reference tracking repeats reference pixels after an IDR frame (recorded in commit `267ceaa`).
-3. **CPU writeback bottleneck**: `src/garnet-vt/garnet_vt_engine.c` and `src/garnet-vt/garnet_vt_encoder.c` still lock output `IOSurface` planes on the CPU, copy rows with `memcpy`, and wait synchronously on fences.
+3. **CPU writeback bottleneck**: `src/garnet-vt/garnet_vt_engine.c` and `src/garnet-vt/garnet_vt_decoder.c` still lock output `IOSurface` planes on the CPU, copy rows with `memcpy`, and wait synchronously on fences.
 
 ## Decision
 

@@ -1108,10 +1108,11 @@ void gm_memory_pool_defer_callback(gm_memory_pool_t *p, gm_retire_cb_fn cb, void
 
 /* ---- MTLHeapTypeAutomatic VRAM vs Cached-GTT Separation & Placement Validation ---- */
 
-gm_heap_placement_t gm_heap_plan_placement(const gm_vk_device_t *vkd,
-                                           uint32_t storage_mode,
-                                           uint32_t heap_type,
-                                           uint64_t requested_size) {
+gm_heap_placement_t gm_heap_plan_placement_budgeted(const gm_vk_device_t *vkd,
+                                                    uint64_t vram_used_bytes,
+                                                    uint32_t storage_mode,
+                                                    uint32_t heap_type,
+                                                    uint64_t requested_size) {
     gm_heap_placement_t out;
     memset(&out, 0, sizeof(out));
     out.mem_type = -1;
@@ -1156,14 +1157,23 @@ gm_heap_placement_t gm_heap_plan_placement(const gm_vk_device_t *vkd,
                                      0u, 0u);
     }
     int vram_host_mt = -1;
-    if (vkd->bar.full_bar && !vkd->is_ws && storage_mode == GM_STORAGE_SHARED) {
+    if (vkd->bar.full_bar && !vkd->is_ws && storage_mode == GM_STORAGE_SHARED &&
+        vkd->bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF) {
         vram_host_mt = gm_vk_find_mem_type(&vkd->mem_props, UINT32_MAX,
                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
-                                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0u);
+                                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                           0u, 0u);
     }
-    const bool prefer_vram = (vram_host_mt >= 0) &&
-        (rounded <= gm_shared_vram_single_buf_cap(vkd->bar.vram_bytes)) &&
+    const uint64_t single_cap = gm_shared_vram_single_buf_cap(vkd->bar.vram_bytes);
+    const uint64_t vram_budget = vkd->bar.vram_bytes ? (vkd->bar.vram_bytes * 9ull) / 10ull : 0ull;
+    const bool fits_vram = (vram_host_mt >= 0) &&
+                           (rounded <= single_cap) &&
+                           (vram_budget == 0ull ||
+                            (vram_used_bytes < vram_budget && rounded <= vram_budget - vram_used_bytes));
+    if (!fits_vram) vram_host_mt = -1;
+
+    const bool prefer_vram = fits_vram &&
         (vkd->bar.shared_vram_mode == GM_SHARED_VRAM_FORCE_ON ||
          (vkd->bar.shared_vram_mode == GM_SHARED_VRAM_AUTO && rounded >= GM_SHARED_VRAM_AUTO_THRESHOLD));
 
@@ -1180,6 +1190,13 @@ gm_heap_placement_t gm_heap_plan_placement(const gm_vk_device_t *vkd,
     out.fallback_mem_type = fallback_mt;
     out.rounded_size = rounded;
     return out;
+}
+
+gm_heap_placement_t gm_heap_plan_placement(const gm_vk_device_t *vkd,
+                                           uint32_t storage_mode,
+                                           uint32_t heap_type,
+                                           uint64_t requested_size) {
+    return gm_heap_plan_placement_budgeted(vkd, 0ull, storage_mode, heap_type, requested_size);
 }
 
 bool gm_heap_validate_subresource(uint32_t heap_type, uint32_t heap_storage,
@@ -1250,18 +1267,20 @@ gm_shared_buf_plan_t gm_buffer_plan_shared_placement_mode(const gm_vk_device_t *
     }
     out.fallback_gtt_mem_type = gtt_mt;
 
-    if (storage_mode != GM_STORAGE_SHARED || !vkd->bar.full_bar || vkd->is_ws) {
+    if (storage_mode != GM_STORAGE_SHARED || !vkd->bar.full_bar || vkd->is_ws ||
+        mode == GM_SHARED_VRAM_FORCE_OFF) {
         return out;
     }
 
     int vram_host_mt = gm_vk_find_mem_type(&vkd->mem_props, mem_type_bits,
                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
-                                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                           0u,
                                            0u);
     if (vram_host_mt < 0) return out;
 
-    /* Always record BAR0 VRAM type for bidirectional GTT -> BAR0 VRAM OOM spill on Full-BAR. */
+    /* Record BAR0 VRAM type for bidirectional GTT <-> BAR0 VRAM OOM spill in AUTO / FORCE_ON. */
     uint64_t single_cap = gm_shared_vram_single_buf_cap(vkd->bar.vram_bytes);
     uint64_t vram_budget = vkd->bar.vram_bytes ? (vkd->bar.vram_bytes * 9ull) / 10ull : 0ull;
     bool fits_vram = (length <= single_cap) &&

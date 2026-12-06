@@ -287,6 +287,26 @@ static void test_residency_o1_buffer_only_fast_path(void) {
     assert(!cb.uses_indirect_argbuf_or_rt);
 
     gm_residency_destroy(&rs);
+
+    /* Pre-sized unique commit + heap-texture-aware O(1) scan gate. */
+    gm_residency_snapshot_t rs_u;
+    gm_residency_init(&rs_u);
+    assert(gm_residency_reserve(&rs_u, 2001u));
+    assert(rs_u.cap >= 2001u);
+    for (uintptr_t i = 1u; i <= 2000u; ++i) {
+        assert(gm_residency_add_typed_unique(&rs_u, i, GM_RES_KIND_BUFFER));
+    }
+    assert(gm_residency_add_typed_unique(&rs_u, 0x40001u, GM_RES_KIND_HEAP));
+    assert(rs_u.count == 2001u && rs_u.buffer_count == 2000u && rs_u.heap_count == 1u);
+    assert(rs_u.has_heaps && !rs_u.has_non_async_textures);
+    /* Legacy scan stays true for heaps; _ex skips scan when all resident heaps are buffer-only. */
+    assert(gm_residency_needs_per_dispatch_scan(&rs_u));
+    assert(!gm_residency_needs_per_dispatch_scan_ex(&rs_u, false));
+    assert(gm_residency_needs_per_dispatch_scan_ex(&rs_u, true));
+    /* Non-async texture still triggers per-dispatch scan even with buffer-only heaps. */
+    assert(gm_residency_add_typed_unique(&rs_u, 0x50001u, GM_RES_KIND_TEXTURE_NON_ASYNC));
+    assert(gm_residency_needs_per_dispatch_scan_ex(&rs_u, false));
+    gm_residency_destroy(&rs_u);
 }
 
 static void test_v021_unaligned_fill_and_constexpr_sampler_mgr(void) {

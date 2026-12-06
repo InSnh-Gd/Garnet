@@ -267,10 +267,7 @@ void gm_residency_destroy(gm_residency_snapshot_t *rs) {
     memset(rs, 0, sizeof(*rs));
 }
 
-static bool gm_residency_side_push(uintptr_t **arr, uint32_t *count, uint32_t *cap, uintptr_t id) {
-    for (uint32_t i = 0u; i < *count; ++i) {
-        if ((*arr)[i] == id) return true;
-    }
+static bool gm_residency_side_push_unique(uintptr_t **arr, uint32_t *count, uint32_t *cap, uintptr_t id) {
     if (*count == *cap) {
         uint32_t nc = *cap ? (*cap * 2u) : 8u;
         uintptr_t *na = (uintptr_t *)realloc(*arr, nc * sizeof(*na));
@@ -280,6 +277,13 @@ static bool gm_residency_side_push(uintptr_t **arr, uint32_t *count, uint32_t *c
     }
     (*arr)[(*count)++] = id;
     return true;
+}
+
+static bool gm_residency_side_push(uintptr_t **arr, uint32_t *count, uint32_t *cap, uintptr_t id) {
+    for (uint32_t i = 0u; i < *count; ++i) {
+        if ((*arr)[i] == id) return true;
+    }
+    return gm_residency_side_push_unique(arr, count, cap, id);
 }
 
 static void gm_residency_side_remove(uintptr_t *arr, uint32_t *count, uintptr_t id) {
@@ -292,29 +296,38 @@ static void gm_residency_side_remove(uintptr_t *arr, uint32_t *count, uintptr_t 
     }
 }
 
-bool gm_residency_add_typed(gm_residency_snapshot_t *rs, uintptr_t alloc_id, gm_res_alloc_kind_t kind) {
-    if (!rs || !alloc_id) return false;
-    for (uint32_t i = 0u; i < rs->count; ++i) {
-        if (rs->allocations[i] == alloc_id) return true;
-    }
+bool gm_residency_reserve(gm_residency_snapshot_t *rs, uint32_t capacity) {
+    if (!rs) return false;
+    if (capacity <= rs->cap) return true;
+    uintptr_t *na = (uintptr_t *)realloc(rs->allocations, capacity * sizeof(*na));
+    if (!na) return false;
+    rs->allocations = na;
+    uint8_t *nk = (uint8_t *)realloc(rs->kinds, capacity * sizeof(*nk));
+    if (!nk) return false;
+    rs->kinds = nk;
+    rs->cap = capacity;
+    return true;
+}
+
+static bool gm_residency_append_entry(gm_residency_snapshot_t *rs, uintptr_t alloc_id,
+                                      gm_res_alloc_kind_t kind, bool unique) {
     if (rs->count == rs->cap) {
         uint32_t nc = rs->cap ? rs->cap * 2u : 16u;
-        uintptr_t *na = (uintptr_t *)realloc(rs->allocations, nc * sizeof(*na));
-        if (!na) return false;
-        rs->allocations = na;
-        uint8_t *nk = (uint8_t *)realloc(rs->kinds, nc * sizeof(*nk));
-        if (!nk) return false;
-        rs->kinds = nk;
-        rs->cap = nc;
+        if (!gm_residency_reserve(rs, nc)) return false;
     }
     if (kind == GM_RES_KIND_TEXTURE_NON_ASYNC) {
-        if (!gm_residency_side_push(&rs->non_async_textures, &rs->non_async_tex_count,
-                                    &rs->non_async_tex_cap, alloc_id))
-            return false;
+        bool ok = unique
+            ? gm_residency_side_push_unique(&rs->non_async_textures, &rs->non_async_tex_count,
+                                            &rs->non_async_tex_cap, alloc_id)
+            : gm_residency_side_push(&rs->non_async_textures, &rs->non_async_tex_count,
+                                     &rs->non_async_tex_cap, alloc_id);
+        if (!ok) return false;
         rs->has_non_async_textures = true;
     } else if (kind == GM_RES_KIND_HEAP) {
-        if (!gm_residency_side_push(&rs->heaps, &rs->heap_count, &rs->heap_cap, alloc_id))
-            return false;
+        bool ok = unique
+            ? gm_residency_side_push_unique(&rs->heaps, &rs->heap_count, &rs->heap_cap, alloc_id)
+            : gm_residency_side_push(&rs->heaps, &rs->heap_count, &rs->heap_cap, alloc_id);
+        if (!ok) return false;
         rs->has_heaps = true;
     } else if (kind == GM_RES_KIND_BUFFER) {
         rs->buffer_count++;
@@ -324,6 +337,19 @@ bool gm_residency_add_typed(gm_residency_snapshot_t *rs, uintptr_t alloc_id, gm_
     rs->count++;
     rs->generation++;
     return true;
+}
+
+bool gm_residency_add_typed(gm_residency_snapshot_t *rs, uintptr_t alloc_id, gm_res_alloc_kind_t kind) {
+    if (!rs || !alloc_id) return false;
+    for (uint32_t i = 0u; i < rs->count; ++i) {
+        if (rs->allocations[i] == alloc_id) return true;
+    }
+    return gm_residency_append_entry(rs, alloc_id, kind, false);
+}
+
+bool gm_residency_add_typed_unique(gm_residency_snapshot_t *rs, uintptr_t alloc_id, gm_res_alloc_kind_t kind) {
+    if (!rs || !alloc_id) return false;
+    return gm_residency_append_entry(rs, alloc_id, kind, true);
 }
 
 bool gm_residency_add(gm_residency_snapshot_t *rs, uintptr_t alloc_id) {
@@ -357,6 +383,12 @@ bool gm_residency_remove(gm_residency_snapshot_t *rs, uintptr_t alloc_id) {
 bool gm_residency_needs_per_dispatch_scan(const gm_residency_snapshot_t *rs) {
     if (!rs) return false;
     return rs->has_non_async_textures || rs->has_heaps;
+}
+
+bool gm_residency_needs_per_dispatch_scan_ex(const gm_residency_snapshot_t *rs,
+                                             bool any_heap_has_textures) {
+    if (!rs) return false;
+    return rs->has_non_async_textures || (rs->has_heaps && any_heap_has_textures);
 }
 
 bool gm_residency_list_needs_per_dispatch_scan(const gm_residency_snapshot_t *const *sets,

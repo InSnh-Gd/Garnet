@@ -1082,6 +1082,9 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     uint32_t _iosId;
     uint64_t _shadowFenceToken;
     uint64_t _shadowFenceValue;
+    VkSemaphore _shadowWaitSem;
+    uint64_t _shadowWaitVal;
+    BOOL _isShadowRo;
     _Atomic uint32_t _iosLastSeed;
     NSUInteger _iosPlane;
     NSUInteger _iosBpr;
@@ -1110,6 +1113,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     uint64_t _vsId;
     _Atomic uint64_t _v4ResId;
     uint64_t _heapAllocId;
+    BOOL _trackedHeapTex;
     RDNA4_RES_IVARS
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d heap:(RDNA4Heap *)heap error:(NSError **)err;
@@ -1192,6 +1196,8 @@ static inline BOOL rdna4_texture_shader_writable(RDNA4Texture *texture) {
     NSUInteger _hz;
     NSUInteger _type;
     NSHashTable *_members;
+    NSHashTable *_liveTextures;
+    _Atomic uint32_t _liveTextureCount;
     pthread_mutex_t _allocMu;
     gm_heap_alloc_t _alloc;
     gm_heap_placement_t _placement;
@@ -1214,6 +1220,9 @@ GARNET_INTERNAL_EXTERN void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options atOffset:(NSUInteger)offset;
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc atOffset:(NSUInteger)offset;
 - (void)rdna4TrackResource:(id)resource;
+- (void)rdna4UntrackTexture;
+- (BOOL)rdna4HasLiveTextures GM_OBJC_DIRECT;
+- (NSArray *)rdna4LiveTextures;
 - (void)rdna4EvictRetiredBlocksLocked;
 - (NSArray *)rdna4LiveResources;
 - (BOOL)rdna4Block:(uint64_t)block offset:(NSUInteger)off size:(NSUInteger)sz aliases:(id)other;
