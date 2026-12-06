@@ -75,7 +75,6 @@ struct garnet_vt_reorder_queue {
 bool garnet_vt_reorder_codec_supported(uint32_t fourcc);
 uint32_t garnet_vt_reorder_dpb_slots_for_max_b(uint32_t maxBFrames);
 bool garnet_vt_reorder_init(struct garnet_vt_reorder_queue *q, uint32_t fourcc, uint32_t maxBFrames);
-void garnet_vt_reorder_reset(struct garnet_vt_reorder_queue *q);
 
 /*
  * Push one input frame in display order. Writes 0..GARNET_VT_REORDER_MAX_EMIT

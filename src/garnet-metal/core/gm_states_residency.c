@@ -403,10 +403,6 @@ bool gm_residency_add_typed_unique(gm_residency_snapshot_t *rs, uintptr_t alloc_
     return gm_residency_append_entry(rs, alloc_id, kind, true);
 }
 
-bool gm_residency_add(gm_residency_snapshot_t *rs, uintptr_t alloc_id) {
-    return gm_residency_add_typed(rs, alloc_id, GM_RES_KIND_BUFFER);
-}
-
 bool gm_residency_remove(gm_residency_snapshot_t *rs, uintptr_t alloc_id) {
     if (!rs || !alloc_id) return false;
     for (uint32_t i = 0u; i < rs->count; ++i) {

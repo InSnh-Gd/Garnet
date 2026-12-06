@@ -164,7 +164,6 @@ const gm_fmt_info_t *gm_fmt_color_view_lookup(uint32_t base_fmt, VkFormat base_v
 bool                 gm_fmt_is_depth(uint32_t mtl_pixel_format);
 bool                 gm_fmt_is_stencil(uint32_t mtl_pixel_format);
 bool                 gm_fmt_is_depth_stencil(uint32_t mtl_pixel_format);
-bool                 gm_fmt_is_integer(uint32_t mtl_pixel_format);
 bool                 gm_fmt_view_compatible(uint32_t base_fmt, uint32_t view_fmt);
 
 /* Integer render target clear saturation & color write-mask mapping. */

@@ -144,8 +144,7 @@ gm_pm4_status_t gm_pm4_compute_encoder_init_growable(gm_pm4_compute_encoder_t *e
                                                      uint32_t initial_cap_dw,
                                                      uint32_t max_dw);
 
-/* Reset encoder state (reuses buffer without freeing); destroy frees heap IB if growable. */
-void gm_pm4_compute_encoder_reset(gm_pm4_compute_encoder_t *enc);
+/* Destroy frees heap IB if growable. */
 void gm_pm4_compute_encoder_destroy(gm_pm4_compute_encoder_t *enc);
 
 /* State binding APIs (dirty-tracked; no PM4 emitted until dispatch). */
@@ -155,10 +154,6 @@ gm_pm4_status_t gm_pm4_compute_set_threads(gm_pm4_compute_encoder_t *enc,
                                            uint32_t threads_x,
                                            uint32_t threads_y,
                                            uint32_t threads_z);
-gm_pm4_status_t gm_pm4_compute_set_start(gm_pm4_compute_encoder_t *enc,
-                                         uint32_t start_x,
-                                         uint32_t start_y,
-                                         uint32_t start_z);
 gm_pm4_status_t gm_pm4_compute_set_bda_arg(gm_pm4_compute_encoder_t *enc,
                                            uint32_t sgpr_index,
                                            uint64_t gpu_va);

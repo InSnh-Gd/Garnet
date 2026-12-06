@@ -122,10 +122,6 @@ static void rdna4_gl_surfaces_install(void) {
     pthread_once(&g_glOnce, gm_gl_resolve_skylight);
 }
 
-static BOOL rdna4gl_is_garnet_service(io_service_t svc) {
-    return svc ? (IOObjectConformsTo(svc, "GarnetAccelerator") ? YES : NO) : NO;
-}
-
 static void rdna4gl_release_retired(void *retired[RDNA4GL_NUM_BUFFERS], unsigned n) {
     for (unsigned i = 0u; i < n; ++i) {
         if (retired[i]) CFRelease((IOSurfaceRef)retired[i]);
@@ -147,15 +143,6 @@ static void rdna4gl_ensure_buffers_locked(rdna4gl_slot *slot) {
     unsigned nret = 0u;
     rdna4gl_install_buffers(slot, (void *)b0, (void *)b1, retired, &nret);
     rdna4gl_release_retired(retired, nret);
-}
-
-static uint64_t rdna4_gl_create_surface(io_service_t svc, uint32_t sid) {
-    if (!rdna4gl_is_garnet_service(svc)) return 0ull;
-    uint64_t conn = 0ull;
-    pthread_mutex_lock(&g_glSurfMu);
-    (void)rdna4gl_create(&g_glSurfTab, sid, &conn);
-    pthread_mutex_unlock(&g_glSurfMu);
-    return conn;
 }
 
 static void rdna4gl_destroy_surface(uint64_t conn) {

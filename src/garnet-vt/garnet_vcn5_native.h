@@ -428,11 +428,6 @@ bool garnet_vcn5_profile_supported(const struct garnet_vcn5_profile_desc *desc,
 /* Override default transport (pass NULL to restore platform default). */
 void garnet_vcn5_set_transport(const struct garnet_vcn5_transport *transport);
 
-bool garnet_vcn5_probe_available(const struct garnet_vcn5_transport *transport_opt,
-                                 struct rdna4n_info *info_out,
-                                 struct rdna4n_video_info *video_out,
-                                 enum garnet_vcn5_fallback_reason *reason_out);
-
 /* ---- Unified-Ring IB & Real Codec Message Builders & Validators ---- */
 
 uint32_t garnet_vcn5_build_common_fence_ib(uint32_t *ib_words, uint32_t max_words,
@@ -586,7 +581,6 @@ enum garnet_vcn5_status garnet_vcn5_client_flush(struct garnet_vcn5_client *clie
 void garnet_vcn5_client_get_stats(const struct garnet_vcn5_client *client,
                                   struct garnet_vcn5_stats *out_stats);
 
-const struct rdna4n_info *garnet_vcn5_client_info(const struct garnet_vcn5_client *client);
 const struct rdna4n_video_info *garnet_vcn5_client_video_info(const struct garnet_vcn5_client *client);
 
 /* ---- High-Level Native VCN 5.0 Decode/Encode Session (Multi-Concurrent, Zero-Leak) ---- */
@@ -615,9 +609,6 @@ enum garnet_vcn5_status garnet_vcn5_session_query_fence(struct garnet_vcn5_sessi
 
 enum garnet_vcn5_status garnet_vcn5_session_flush(struct garnet_vcn5_session *session,
                                                   uint64_t timeout_ns);
-
-void garnet_vcn5_session_get_stats(const struct garnet_vcn5_session *session,
-                                   struct garnet_vcn5_stats *out_stats);
 
 #ifdef __cplusplus
 }

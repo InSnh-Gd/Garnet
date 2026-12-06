@@ -1043,30 +1043,6 @@ static bool probe_connection(const struct garnet_vcn5_transport *t, uint64_t con
     return true;
 }
 
-bool garnet_vcn5_probe_available(const struct garnet_vcn5_transport *transport_opt,
-                                 struct rdna4n_info *info_out,
-                                 struct rdna4n_video_info *video_out,
-                                 enum garnet_vcn5_fallback_reason *reason_out) {
-    if (reason_out) *reason_out = GARNET_VCN5_FALLBACK_NONE;
-    if (!garnet_vcn5_native_enabled()) {
-        if (reason_out) *reason_out = GARNET_VCN5_FALLBACK_ENV_DISABLED;
-        return false;
-    }
-    struct garnet_vcn5_transport t;
-    if (!resolve_transport(transport_opt, &t)) {
-        if (reason_out) *reason_out = GARNET_VCN5_FALLBACK_OPEN_FAILED;
-        return false;
-    }
-    uint64_t conn = 0ull;
-    if (t.open_session(t.user_ctx, GARNET_VCN5_SERVICE_NAME, &conn) != 0 || conn == 0ull) {
-        if (reason_out) *reason_out = GARNET_VCN5_FALLBACK_OPEN_FAILED;
-        return false;
-    }
-    const bool ok = probe_connection(&t, conn, info_out, video_out, reason_out);
-    t.close_session(t.user_ctx, conn);
-    return ok;
-}
-
 enum garnet_vcn5_status garnet_vcn5_client_open(const struct garnet_vcn5_transport *transport_opt,
                                                 struct garnet_vcn5_client **out_client,
                                                 enum garnet_vcn5_fallback_reason *out_reason) {
@@ -1574,10 +1550,6 @@ void garnet_vcn5_client_get_stats(const struct garnet_vcn5_client *client,
     out_stats->total_busy_retries = client->total_busy_retries;
     out_stats->fallback_reason = client->fallback_reason;
     pthread_mutex_unlock((pthread_mutex_t *)&client->lock);
-}
-
-const struct rdna4n_info *garnet_vcn5_client_info(const struct garnet_vcn5_client *client) {
-    return client ? &client->info : NULL;
 }
 
 const struct rdna4n_video_info *garnet_vcn5_client_video_info(const struct garnet_vcn5_client *client) {
@@ -2777,17 +2749,4 @@ enum garnet_vcn5_status garnet_vcn5_session_flush(struct garnet_vcn5_session *se
             garnet_vcn5_session_query_fence(session, fence, true, eff_timeout, &done, &enc_b);
         if (st != GARNET_VCN5_OK) return st;
     }
-}
-
-void garnet_vcn5_session_get_stats(const struct garnet_vcn5_session *session,
-                                   struct garnet_vcn5_stats *out_stats) {
-    if (!out_stats) return;
-    memset(out_stats, 0, sizeof(*out_stats));
-    if (!session || !session->client) return;
-    garnet_vcn5_client_get_stats(session->client, out_stats);
-    pthread_mutex_lock((pthread_mutex_t *)&session->lock);
-    if (session->fallback_reason != GARNET_VCN5_FALLBACK_NONE) {
-        out_stats->fallback_reason = session->fallback_reason;
-    }
-    pthread_mutex_unlock((pthread_mutex_t *)&session->lock);
 }

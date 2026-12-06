@@ -123,7 +123,6 @@ void gm_residency_destroy(gm_residency_snapshot_t *rs);
 bool gm_residency_reserve(gm_residency_snapshot_t *rs, uint32_t capacity);
 bool gm_residency_add_typed(gm_residency_snapshot_t *rs, uintptr_t alloc_id, gm_res_alloc_kind_t kind);
 bool gm_residency_add_typed_unique(gm_residency_snapshot_t *rs, uintptr_t alloc_id, gm_res_alloc_kind_t kind);
-bool gm_residency_add(gm_residency_snapshot_t *rs, uintptr_t alloc_id);
 bool gm_residency_remove(gm_residency_snapshot_t *rs, uintptr_t alloc_id);
 bool gm_residency_needs_per_dispatch_scan(const gm_residency_snapshot_t *rs);
 bool gm_residency_needs_per_dispatch_scan_ex(const gm_residency_snapshot_t *rs,

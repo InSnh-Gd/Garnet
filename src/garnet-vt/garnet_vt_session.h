@@ -104,9 +104,6 @@ struct garnet_vt_commands {
     uint64_t nextSignal;
 };
 
-VkResult garnet_vt_create_commands(const struct garnet_video_device *device, struct garnet_vt_commands *commands);
-VkResult garnet_vt_begin_commands(const struct garnet_video_device *device, const struct garnet_vt_commands *commands);
-VkResult garnet_vt_end_commands(const struct garnet_video_device *device, const struct garnet_vt_commands *commands);
 VkResult garnet_vt_begin_selected_commands(const struct garnet_video_device *device, const struct garnet_vt_commands *commands,
                                            bool video, bool transfer);
 VkResult garnet_vt_end_selected_commands(const struct garnet_video_device *device, const struct garnet_vt_commands *commands,

@@ -282,9 +282,6 @@ void gm_pm4_ib_ring_abort(gm_pm4_ib_ring_t *ring, uint32_t slot_token);
 uint32_t gm_pm4_ib_ring_reclaim(gm_pm4_ib_ring_t *ring,
                                 uint32_t hw_ip_type,
                                 uint64_t completed_seq);
-uint32_t gm_pm4_ib_ring_reclaim_timeline(gm_pm4_ib_ring_t *ring,
-                                         uint32_t tl_khandle,
-                                         uint64_t completed_val);
 typedef bool (*gm_pm4_tl_query_fn)(void *ctx, uint32_t tl_khandle, uint64_t *out_completed_val);
 uint32_t gm_pm4_ib_ring_reclaim_query(gm_pm4_ib_ring_t *ring,
                                       gm_pm4_tl_query_fn query_fn,

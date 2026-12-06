@@ -424,10 +424,6 @@ lacks `robustness2`, and a provisional module also exposed the VM host's
 `ArgumentBufferTextures/NotImplemented` pipeline path (do not retry that known
 fatal path as an ordinary regression).
 
-**Independent attachment blending.** `CC=clang python3 src/garnet-metal/tests/test-independent-blend.py -I/path/to/vulkan/include`
-compiles the production device-feature setup and checks that it requests
-`independentBlend` when advertised, without requiring a Vulkan device.
-
 **CPU Vulkan sampler replay.** Build and run against a Linux CPU Vulkan ICD (refuses non-CPU devices):
 
 ```sh
@@ -511,10 +507,6 @@ cases check both the injected reason and underlying error (render failures
 preserve cache-miss code 41 and stage timeout code 9 within the three-second
 application deadline).
 
-`test-render-daemon-miss.sh` runs on macOS without a GPU device. It checks that
-render cache misses queue and wait for only the missing stages, retain cached
-stages, and leave in-process requests out of the daemon queue.
-
 `test-render-fallback.m` exercises the production render placeholder and watcher
 in an isolated MoltenVK VM bundle (`sudo test-render-fallback VM_TEST_BUNDLE EMPTY_CACHE_DIRECTORY`).
 Checks that a cold miss preserves 1024 existing pixels, then publishes translated
@@ -563,8 +555,8 @@ checks the accepted Present ID, the latched slot and its hardware fetch address
 before and after the readback. If a newer frame replaces it, the pixels remain
 available for comparison but are not verified scanout evidence. Legacy top
 captures have no latch binding. Verify offline with the simulated scanout tests.
-- `test-present-capture.sh SOURCE OUTPUT`
-- `test-crc-observer.sh SOURCE OUTPUT`
+- `run-metal-test.sh test-present-capture`
+- `run-metal-test.sh test-crc-observer`
 - `analyze-present-capture.py CAPTURE_DIRECTORY --output REPORT.json`
   (regression: `test-present-analysis.py`)
 

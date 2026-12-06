@@ -699,27 +699,6 @@ uint32_t gm_pm4_ib_ring_reclaim(gm_pm4_ib_ring_t *ring,
     return freed;
 }
 
-uint32_t gm_pm4_ib_ring_reclaim_timeline(gm_pm4_ib_ring_t *ring,
-                                         uint32_t tl_khandle,
-                                         uint64_t completed_val) {
-    if (!ring || tl_khandle == 0u) return 0u;
-    uint32_t freed = 0u;
-    gm_mutex_lock(&ring->mu);
-    while (ring->slot_count > 0u) {
-        gm_pm4_ib_slot_t *s = &ring->slots[ring->slot_head];
-        if (!s->occupied || !s->committed) break;
-        const bool is_aborted = (!s->deferred && s->tl_khandle == 0u && s->seq == 0ull);
-        if (!is_aborted) {
-            if (s->tl_khandle != tl_khandle) break;
-            if (s->tl_signal_val > completed_val) break;
-        }
-        gm_pm4_ib_ring_pop_head_locked(ring);
-        freed++;
-    }
-    gm_mutex_unlock(&ring->mu);
-    return freed;
-}
-
 uint32_t gm_pm4_ib_ring_reclaim_query(gm_pm4_ib_ring_t *ring,
                                       gm_pm4_tl_query_fn query_fn,
                                       void *ctx) {

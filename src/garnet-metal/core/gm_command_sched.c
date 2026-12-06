@@ -248,14 +248,6 @@ static uint32_t gm_cmd_sched_elide_superseded_disp_locked(gm_cmd_sched_t *s, uin
     return elided;
 }
 
-uint32_t gm_cmd_sched_elide_superseded_disp(gm_cmd_sched_t *s, uint32_t sid, uint64_t newer_order) {
-    if (!s || sid == 0u) return 0u;
-    gm_mutex_lock(&s->sched_mu);
-    uint32_t elided = gm_cmd_sched_elide_superseded_disp_locked(s, sid, newer_order);
-    gm_mutex_unlock(&s->sched_mu);
-    return elided;
-}
-
 static uint32_t gm_emit_buf_dirty_copies_locked(gm_cmd_sched_t *s, gm_managed_buf_t *b,
                                                 VkCommandBuffer upload_cmd,
                                                 bool is_compute_queue,

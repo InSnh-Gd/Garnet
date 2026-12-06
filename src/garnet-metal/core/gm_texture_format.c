@@ -120,11 +120,6 @@ bool gm_fmt_is_depth_stencil(uint32_t mtl_pixel_format) {
     return gm_fmt_is_depth(mtl_pixel_format) || gm_fmt_is_stencil(mtl_pixel_format);
 }
 
-bool gm_fmt_is_integer(uint32_t mtl_pixel_format) {
-    const gm_fmt_info_t *f = gm_fmt_lookup(mtl_pixel_format);
-    return f && (f->kind == GM_FMT_KIND_UINT || f->kind == GM_FMT_KIND_SINT);
-}
-
 bool gm_fmt_view_compatible(uint32_t base_fmt, uint32_t view_fmt) {
     if (base_fmt == GM_PF_Depth32Float_Stencil8 && view_fmt == 261u) return true;
     if (base_fmt == view_fmt) return gm_fmt_lookup(base_fmt) != NULL;

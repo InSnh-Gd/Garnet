@@ -416,11 +416,6 @@ gm_pm4_status_t gm_pm4_compute_encoder_init_growable(gm_pm4_compute_encoder_t *e
     return GM_PM4_OK;
 }
 
-void gm_pm4_compute_encoder_reset(gm_pm4_compute_encoder_t *enc) {
-    if (!enc) return;
-    reset_tracking(enc);
-}
-
 void gm_pm4_compute_encoder_destroy(gm_pm4_compute_encoder_t *enc) {
     if (!enc) return;
     if (enc->growable) {
@@ -606,17 +601,6 @@ gm_pm4_status_t gm_pm4_compute_set_threads(gm_pm4_compute_encoder_t *enc,
     enc->pending_threads[0] = threads_x;
     enc->pending_threads[1] = threads_y;
     enc->pending_threads[2] = threads_z;
-    return GM_PM4_OK;
-}
-
-gm_pm4_status_t gm_pm4_compute_set_start(gm_pm4_compute_encoder_t *enc,
-                                         uint32_t start_x,
-                                         uint32_t start_y,
-                                         uint32_t start_z) {
-    if (!enc) return GM_PM4_ERR_INVALID_ARG;
-    enc->pending_start[0] = start_x;
-    enc->pending_start[1] = start_y;
-    enc->pending_start[2] = start_z;
     return GM_PM4_OK;
 }
 

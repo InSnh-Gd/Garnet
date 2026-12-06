@@ -11,39 +11,11 @@ static bool is_encode(VkVideoCodecOperationFlagsKHR operation) {
                          VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR)) != 0;
 }
 
-static VkResult make_commands(const struct garnet_video_device *device, uint32_t family, VkCommandPool *pool, VkCommandBuffer *commands) {
-    const VkCommandPoolCreateInfo info = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family };
-    VkResult result = DeviceProc(vkCreateCommandPool)(device->device, &info, NULL, pool);
-    if (result == VK_SUCCESS) {
-        const VkCommandBufferAllocateInfo allocation = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            .commandPool = *pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
-        result = DeviceProc(vkAllocateCommandBuffers)(device->device, &allocation, commands);
-    }
-    return result;
-}
-
 void garnet_vt_destroy_commands(const struct garnet_video_device *device, struct garnet_vt_commands *commands) {
     if (commands->timeline) DeviceProc(vkDestroySemaphore)(device->device, commands->timeline, NULL);
     if (commands->transferPool) DeviceProc(vkDestroyCommandPool)(device->device, commands->transferPool, NULL);
     if (commands->videoPool) DeviceProc(vkDestroyCommandPool)(device->device, commands->videoPool, NULL);
     *commands = (struct garnet_vt_commands){0};
-}
-
-VkResult garnet_vt_create_commands(const struct garnet_video_device *device, struct garnet_vt_commands *commands) {
-    *commands = (struct garnet_vt_commands){0};
-    if (!DeviceProc(vkCreateCommandPool) || !DeviceProc(vkDestroyCommandPool) || !DeviceProc(vkAllocateCommandBuffers) ||
-        !DeviceProc(vkResetCommandPool) || !DeviceProc(vkBeginCommandBuffer) || !DeviceProc(vkEndCommandBuffer) ||
-        !DeviceProc(vkCreateSemaphore) || !DeviceProc(vkDestroySemaphore)) return VK_ERROR_FEATURE_NOT_PRESENT;
-    VkResult result = make_commands(device, device->videoFamily, &commands->videoPool, &commands->video);
-    if (result == VK_SUCCESS && device->graphicsQueue)
-        result = make_commands(device, device->graphicsFamily, &commands->transferPool, &commands->transfer);
-    const VkSemaphoreTypeCreateInfo type = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
-        .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE };
-    const VkSemaphoreCreateInfo info = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &type };
-    if (result == VK_SUCCESS) result = DeviceProc(vkCreateSemaphore)(device->device, &info, NULL, &commands->timeline);
-    if (result == VK_SUCCESS) commands->nextSignal = 1;
-    else garnet_vt_destroy_commands(device, commands);
-    return result;
 }
 
 VkResult garnet_vt_begin_selected_commands(const struct garnet_video_device *device, const struct garnet_vt_commands *commands,
@@ -68,14 +40,6 @@ VkResult garnet_vt_end_selected_commands(const struct garnet_video_device *devic
     if (transfer && commands->transfer) result = DeviceProc(vkEndCommandBuffer)(commands->transfer);
     if (result == VK_SUCCESS && video) result = DeviceProc(vkEndCommandBuffer)(commands->video);
     return result;
-}
-
-VkResult garnet_vt_begin_commands(const struct garnet_video_device *device, const struct garnet_vt_commands *commands) {
-    return garnet_vt_begin_selected_commands(device, commands, true, true);
-}
-
-VkResult garnet_vt_end_commands(const struct garnet_video_device *device, const struct garnet_vt_commands *commands) {
-    return garnet_vt_end_selected_commands(device, commands, true, true);
 }
 
 VkResult garnet_vt_init_profile(struct garnet_vt_profile *profile, uint32_t fourcc, VkQueueFlagBits direction,

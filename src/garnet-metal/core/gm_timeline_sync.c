@@ -95,22 +95,6 @@ uint64_t gm_seqno_page_read_retired(const gm_seqno_page_t *sp, gm_seqno_ring_t r
     }
 }
 
-uint64_t gm_seqno_page_read_emitted(const gm_seqno_page_t *sp, gm_seqno_ring_t ring) {
-    if (!sp || !sp->attached || !sp->page) return 0ull;
-    switch (ring) {
-    case GM_SEQNO_RING_GFX:
-        return __atomic_load_n(&sp->page->gfx_emitted, __ATOMIC_ACQUIRE);
-    case GM_SEQNO_RING_COMPUTE:
-        return __atomic_load_n(&sp->page->compute_emitted, __ATOMIC_ACQUIRE);
-    case GM_SEQNO_RING_SDMA:
-        return __atomic_load_n(&sp->page->sdma_emitted, __ATOMIC_ACQUIRE);
-    case GM_SEQNO_RING_VCN:
-        return __atomic_load_n(&sp->page->vcn_emitted, __ATOMIC_ACQUIRE);
-    default:
-        return 0ull;
-    }
-}
-
 bool gm_seqno_page_is_retired(const gm_seqno_page_t *sp, uint64_t tagged_seqno) {
     if (!sp || !sp->attached || !sp->page || tagged_seqno == RDNA4N_SEQ_LAST) return false;
     gm_seqno_ring_t ring = GM_SEQNO_RING_GFX;
