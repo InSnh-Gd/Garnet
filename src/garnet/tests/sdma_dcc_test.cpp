@@ -70,6 +70,13 @@ void test_dcc_bitfields_and_ops(Suite &s) {
     s.check(RDNA4_SDMA0_DCC_CNTL_OFF == 0x0034u && RDNA4_SDMA1_DCC_CNTL_OFF == 0x0634u &&
             RDNA4_SDMA1_DCC_CNTL_OFF != RDNA4_SDMA0_DCC_CNTL_OFF,
             "SDMA0 (0x0034) and Navi 48 SDMA1 (0x0634) DCC register offsets match GC 12.0.x");
+
+    // Multi-SDMA completion gate (Navi 44 single SDMA0 vs Navi 48 SDMA0+SDMA1)
+    s.check(rdna4_sdma_dcc_all_applied(1u, 0u, 0u) == 1u &&
+            rdna4_sdma_dcc_all_applied(0u, 0u, 0u) == 0u &&
+            rdna4_sdma_dcc_all_applied(1u, 1u, 0u) == 0u &&
+            rdna4_sdma_dcc_all_applied(1u, 1u, 1u) == 1u,
+            "SDMA DCC completion requires SDMA0 on Navi 44 and both SDMA0+SDMA1 on Navi 48");
 }
 
 }  // namespace

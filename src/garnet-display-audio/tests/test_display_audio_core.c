@@ -375,6 +375,8 @@ static void test_hpd_fail_closed_and_opt_out_policy(void) {
 	/* Boot-arg and env opt-out token parsers. */
 	assert(garnet_audio_parse_boot_args_disabled("debug=0x100 garnet-ddc=0 keepsyms=1"));
 	assert(garnet_audio_parse_boot_args_disabled("garnet-i2c=0"));
+	assert(!garnet_audio_parse_boot_args_disabled("garnet-ddc=0 garnet-ddc=1"));
+	assert(garnet_audio_parse_boot_args_disabled("garnet-ddc=1 garnet-ddc=0"));
 	assert(!garnet_audio_parse_boot_args_disabled("garnet-ddc=1 garnet-ddc=01 xgarnet-ddc=0"));
 	assert(!garnet_audio_parse_boot_args_disabled(NULL));
 
@@ -440,10 +442,21 @@ static void test_hpd_fail_closed_and_opt_out_policy(void) {
 	assert(!core.devices[0].active);
 	assert(core.devices[1].active && core.devices[1].target_vcp == 200u);
 
-	/* Policy opt-out (garnet-ddc=0) immediately hides all proxy devices fail-closed. */
+	/* garnet-ddc=0 / garnet-i2c=0 disables DDC I/O without hiding CoreAudio PCM devices. */
+	struct garnet_audio_policy ddc_off;
+	garnet_audio_policy_default(&ddc_off);
+	ddc_off.ddc_disabled = true;
+	assert(!garnet_audio_core_set_policy(&core, &ddc_off));
+	assert(core.active_count == 1u);
+	assert(garnet_audio_set_volume_scalar(&core, 1u, 0.25f, 1000u, NULL));
+	struct garnet_audio_hw_cmd suppressed_cmd;
+	assert(!garnet_audio_poll_flush(&core, 1u, 5000u, &suppressed_cmd));
+	assert(!core.devices[1].dirty);
+
+	/* Explicit plugin opt-out (GARNET_DISPLAY_AUDIO=0 / pref Disabled) still hides devices fail-closed. */
 	struct garnet_audio_policy opt_out;
 	garnet_audio_policy_default(&opt_out);
-	opt_out.ddc_disabled = true;
+	opt_out.opt_out = true;
 	assert(garnet_audio_core_set_policy(&core, &opt_out));
 	assert(core.active_count == 0u);
 	r = garnet_audio_reconcile_displays(&core, snap, 4u);

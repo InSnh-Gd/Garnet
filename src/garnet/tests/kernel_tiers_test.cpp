@@ -850,8 +850,10 @@ struct FakeUmqRemoveCall {
 struct FakeUmqHw {
     uint32_t addCalls    { 0u };
     uint32_t removeCalls { 0u };
+    int32_t  gfxOffDisallowDepth { 0 };
     kern_return_t nextAddRc    { kIOReturnSuccess };
     kern_return_t nextRemoveRc { kIOReturnSuccess };
+    kern_return_t nextGfxOffRc { kIOReturnSuccess };
     std::vector<MESAddQueueInput>  adds;
     std::vector<FakeUmqRemoveCall> removes;
 
@@ -868,6 +870,14 @@ struct FakeUmqHw {
         self->removeCalls++;
         self->removes.push_back(FakeUmqRemoveCall{ queueType, pipeId, queueId, doorbellOffset, flags });
         return self->nextRemoveRc;
+    }
+    static kern_return_t gfxOffCtrl(void *ctx, bool allow) {
+        auto *self = static_cast<FakeUmqHw *>(ctx);
+        if (!allow && self->nextGfxOffRc != kIOReturnSuccess) {
+            return self->nextGfxOffRc;
+        }
+        self->gfxOffDisallowDepth += allow ? -1 : 1;
+        return kIOReturnSuccess;
     }
 };
 
@@ -907,6 +917,7 @@ static void test_mes_umq_exclusive_doorbell_pages() {
     ops.ctx         = &hw;
     ops.addQueue    = &FakeUmqHw::addQueue;
     ops.removeQueue = &FakeUmqHw::removeQueue;
+    ops.gfxOffCtrl  = &FakeUmqHw::gfxOffCtrl;
 
     MesUmqManager mgr;
     mgr.setHwOps(ops);
@@ -937,6 +948,8 @@ static void test_mes_umq_exclusive_doorbell_pages() {
     }
     check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, in0, &out0) == kIOReturnSuccess,
           "session 0 creates GFX MES UMQ");
+    check(hw.gfxOffDisallowDepth == 1 && mgr.activeCount() == 1u,
+          "live GFX UMQ acquires GFXOFF disallow guard and updates atomic activeCount");
     check(out0.queue_id != 0u &&
           out0.doorbell_page_index == 1u &&
           out0.doorbell_bar2_byte_offset == 0x1000ull &&
@@ -1065,15 +1078,17 @@ static void test_mes_umq_exclusive_doorbell_pages() {
     const uint32_t remsBeforeS3 = hw.removeCalls;
     mgr.s3Quiesce(dev, mes);
     check(hw.removeCalls == remsBeforeS3 + 2u &&
+          hw.gfxOffDisallowDepth == 0 &&
           mgr.lookupSessionDoorbellPage(0x9001ull, &dbOff, &dbLen) != kIOReturnSuccess,
-          "s3Quiesce unmaps active UMQs and blocks BAR2 lookup while suspended");
+          "s3Quiesce unmaps active UMQs, releases GFXOFF holds, and blocks BAR2 lookup while suspended");
     // Simulate VRAM wipe across S3 to prove s3Resume repopulates GFX12 MQD before MES_ADD_QUEUE.
     std::memset(fakeBar0.data(), 0, fakeBar0.size());
     mgr.s3Resume(dev, gmc, mes);
     check(hw.addCalls == addsBeforeS3 + 2u &&
+          hw.gfxOffDisallowDepth == 2 &&
           mgr.lookupSessionDoorbellPage(0x9001ull, &dbOff, &dbLen) == kIOReturnSuccess &&
           mgr.lookupSessionDoorbellPage(0x9002ull, &dbOff, &dbLen) == kIOReturnSuccess,
-          "s3Resume re-adds active UMQs and restores BAR2 lookup cleanly");
+          "s3Resume re-acquires GFXOFF holds, re-adds active UMQs, and restores BAR2 lookup cleanly");
     {
         const uint64_t mqdOff = hw.adds[0].mqd_addr - gmc.vram_start;
         uint32_t mqdActive = 0u;
@@ -1086,17 +1101,35 @@ static void test_mes_umq_exclusive_doorbell_pages() {
     hw.nextAddRc = kIOReturnTimeout;
     mgr.s3Resume(dev, gmc, mes);
     hw.nextAddRc = kIOReturnSuccess;
-    check(mgr.activeCount() == 0u && gmc.vram_alloc.bytes_free() == initialFreeVram,
-          "failed s3Resume releases stale UMQ slots and frees VRAM instead of wedging sessions");
+    check(mgr.activeCount() == 0u && hw.gfxOffDisallowDepth == 0 &&
+          gmc.vram_alloc.bytes_free() == initialFreeVram,
+          "failed s3Resume releases stale UMQ slots, GFXOFF holds, and VRAM instead of wedging sessions");
+
+    // Failed GFXOFF disallow refuses UMQ creation fail-closed without calling MES_ADD_QUEUE.
+    {
+        const uint32_t addsBeforeFail = hw.addCalls;
+        hw.nextGfxOffRc = kIOReturnNotReady;
+        rdna4n_umq_create_out gfxFailOut{};
+        check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, in0, &gfxFailOut) == kIOReturnNotReady &&
+              hw.addCalls == addsBeforeFail &&
+              hw.gfxOffDisallowDepth == 0 &&
+              mgr.activeCount() == 0u &&
+              gmc.vram_alloc.bytes_free() == initialFreeVram,
+              "UMQ creation fails closed if GFXOFF cannot be disallowed");
+        hw.nextGfxOffRc = kIOReturnSuccess;
+    }
 
     // Re-create session 0 (clean close) and session 1 (failed MES_REMOVE_QUEUE -> mustLeak = true!).
     check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, in0, &out0) == kIOReturnSuccess &&
-          mgr.createQueue(dev, gmc, mes, 1u, 0x9002ull, 1002u, 0x222200000ull, in1, &out1) == kIOReturnSuccess,
+          mgr.createQueue(dev, gmc, mes, 1u, 0x9002ull, 1002u, 0x222200000ull, in1, &out1) == kIOReturnSuccess &&
+          hw.gfxOffDisallowDepth == 2 && mgr.activeCount() == 2u,
           "sessions recover cleanly after failed S3 resume and create fresh UMQs");
 
     const uint32_t remsBeforeClose0 = hw.removeCalls;
     check(mgr.releaseSession(dev, gmc, mes, 0x9001ull) == true,
           "clean releaseSession returns true (no mustLeak)");
+    check(hw.gfxOffDisallowDepth == 1 && mgr.activeCount() == 1u,
+          "clean releaseSession releases session 0 GFXOFF hold and decrements atomic activeCount");
     check(hw.removeCalls == remsBeforeClose0 + 1u &&
           hw.removes.back().doorbellOffset == 0x400u &&
           hw.removes.back().flags == 0u,

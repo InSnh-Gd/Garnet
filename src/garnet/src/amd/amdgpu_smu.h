@@ -328,6 +328,8 @@ struct GfxOffTelemetry {
     const char *disabledReason = "none";
 };
 using GfxOffTelemetryFn = void (*)(void *ctx, const GfxOffTelemetry &snap);
+using GfxOffBusyFn      = bool (*)(void *ctx);
+using GfxOffPreAllowFn  = bool (*)(void *ctx);
 
 kern_return_t gfx_off_boot_init(const DeviceContext &dev, SMUContext &smu,
                                 bool bootArgPresent, uint32_t bootArgValue,
@@ -337,6 +339,8 @@ kern_return_t gfx_off_teardown(const DeviceContext &dev, SMUContext &smu);
 kern_return_t gfx_off_power_event(DeviceContext &dev, SMUContext &smu, GfxOffPowerEvent ev);
 void          gfx_off_s3_reset(DeviceContext &dev, SMUContext &smu);
 void          gfx_off_set_telemetry_cb(GfxOffTelemetryFn fn, void *ctx);
+void          gfx_off_set_activity_hooks(GfxOffBusyFn busyFn, void *busyCtx,
+                                         GfxOffPreAllowFn preAllowFn, void *preAllowCtx);
 bool          gfx_off_telemetry_snapshot(const SMUContext &smu, GfxOffTelemetry *out);
 SMUContext   *gfx_off_active_context();
 

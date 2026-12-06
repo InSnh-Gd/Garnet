@@ -78,4 +78,8 @@ static inline uint32_t rdna4_sdma_dcc_default_on(uint32_t bootArgPresent, uint32
     return 1u;
 }
 
+static inline uint32_t rdna4_sdma_dcc_all_applied(uint32_t sdma0Ok, uint32_t hasSdma1, uint32_t sdma1Ok) {
+    return (sdma0Ok != 0u && (!hasSdma1 || sdma1Ok != 0u)) ? 1u : 0u;
+}
+
 #endif /* RDNA4_SDMA_DCC_H */

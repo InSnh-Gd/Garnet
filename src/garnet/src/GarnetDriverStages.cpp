@@ -439,6 +439,7 @@ bool GarnetDriver::coldReinitAfterS3(bool abortedS3) {
             RDNA4LOG("s3: Mode-1 reset after aborted S3 FAILED — failing closed to quarantine");
             return false;
         }
+        rdna4_sdmadcc_reset();
         garnets3::WakeVerifyResult postMode1Res = garnets3::WakeVerifyResult::Ok;
         if (!amdgpu::s3_restore_and_verify_pci(pciDevice, s3PciSnap, &postMode1Res)) {
             RDNA4LOG("s3: post-Mode1 PCI/ReBAR restore FAILED (%s) — failing closed",

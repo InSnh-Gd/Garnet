@@ -37,6 +37,7 @@ struct MesUmqHwOps {
     kern_return_t (*removeQueue)(void *ctx, uint32_t queueType, uint32_t pipeId,
                                  uint32_t queueId, uint32_t doorbellOffset,
                                  uint32_t flags) { nullptr };
+    kern_return_t (*gfxOffCtrl)(void *ctx, bool allow) { nullptr };
     void *ctx { nullptr };
 };
 
@@ -110,6 +111,8 @@ private:
                                const MESAddQueueInput &in);
     kern_return_t callRemoveQueue(const DeviceContext &dev, MESContext &mes,
                                   uint32_t queueType, uint32_t doorbellOffset);
+    kern_return_t callGfxOffCtrl(const DeviceContext &dev, bool allow, bool *didAct);
+    void syncActiveCountLocked();
     bool allocBacking(const DeviceContext &dev, GMCContext &gmc, UmqSlotBacking &b);
     void populateMqdVramLocked(const DeviceContext &dev, const GMCContext &gmc,
                                const GarnetUmqEntry &entry, const UmqSlotBacking &b);
@@ -118,11 +121,13 @@ private:
     IOLock          *lock_ { nullptr };
     bool             inited_ { false };
     uint64_t         bar2Size_ { 0ull };
+    volatile uint32_t activeCountAtomic_ { 0u };
     MesUmqHwOps      hwOps_ {};
     MesUmqVramHooks  vramHooks_ {};
     GarnetUmqTable   table_ {};
     UmqSlotBacking   backing_[GARNET_UMQ_MAX_SLOTS] {};
     MESAddQueueInput savedMesIn_[GARNET_UMQ_MAX_SLOTS] {};
+    bool             gfxOffHeld_[GARNET_UMQ_MAX_SLOTS] {};
     uint32_t         mqdScratch_[1024] {};
 };
 

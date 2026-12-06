@@ -156,6 +156,7 @@ void ensure_park_root_locked() {
     storeFence();
     gParkRootVram = a;
     gParkRootPa = pa_of_mc(a.gpu_va);
+    mes_kern_gfx_set_park_root(gParkRootPa);
 }
 
 bool gfx_vmid_reached_cb(void *, uint32_t domain, uint64_t seq) {

@@ -47,6 +47,7 @@ bool     rdna4_vram_read_mm(uint64_t vramOffset, uint32_t *dst, uint32_t dwords)
 bool     rdna4_vram_write_mm(uint64_t vramOffset, const uint32_t *src, uint32_t dwords);
 uint32_t rdna4_vram_apple_dest_check(uint64_t off, uint64_t len);
 void     rdna4_sdmadcc_default(void);
+void     rdna4_sdmadcc_reset(void);
 bool     rdna4_console_region(uint64_t *off, uint64_t *len, uint32_t *w, uint32_t *h, uint32_t *rowBytes);
 bool     rdna4_bar0_write_combined(void);
 bool     rdna4_console_write(uint64_t consoleOff, const void *src, size_t len);

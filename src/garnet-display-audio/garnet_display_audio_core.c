@@ -70,7 +70,8 @@ static uint32_t pick_nominal_rate(uint32_t rate_mask, uint32_t requested_hz) {
 }
 
 static bool policy_allows_devices(const struct garnet_audio_policy *policy) {
-	return !policy->ddc_disabled && !policy->opt_out;
+	/* garnet-ddc=0 / garnet-i2c=0 only disable DDC volume/mute I/O, never PCM playback. */
+	return !policy->opt_out;
 }
 
 static bool desc_is_eligible(const struct garnet_audio_display_desc *desc) {
@@ -198,9 +199,10 @@ void garnet_audio_policy_default(struct garnet_audio_policy *policy) {
 	policy->max_db = GARNET_AUDIO_DEFAULT_MAX_DB;
 }
 
-static bool boot_arg_token_present(const char *boot_args, const char *token) {
-	const size_t tok_len = strlen(token);
+static int boot_arg_last_flag_value(const char *boot_args, const char *key) {
+	const size_t key_len = strlen(key);
 	const char *p = boot_args;
+	int state = -1; /* -1 = absent, 0 = explicitly 0, 1 = non-zero */
 	while (*p != '\0') {
 		while (*p != '\0' && isspace((unsigned char)*p)) {
 			++p;
@@ -210,19 +212,25 @@ static bool boot_arg_token_present(const char *boot_args, const char *token) {
 			++p;
 		}
 		const size_t len = (size_t)(p - start);
-		if (len == tok_len && memcmp(start, token, tok_len) == 0) {
-			return true;
+		if (len > key_len + 1u && memcmp(start, key, key_len) == 0 && start[key_len] == '=') {
+			const char *val = start + key_len + 1u;
+			const size_t vlen = len - key_len - 1u;
+			if (vlen == 1u && val[0] == '0') {
+				state = 0;
+			} else {
+				state = 1;
+			}
 		}
 	}
-	return false;
+	return state;
 }
 
 bool garnet_audio_parse_boot_args_disabled(const char *boot_args) {
 	if (boot_args == NULL || boot_args[0] == '\0') {
 		return false;
 	}
-	return boot_arg_token_present(boot_args, "garnet-ddc=0") ||
-	       boot_arg_token_present(boot_args, "garnet-i2c=0");
+	return boot_arg_last_flag_value(boot_args, "garnet-ddc") == 0 ||
+	       boot_arg_last_flag_value(boot_args, "garnet-i2c") == 0;
 }
 
 static bool streq_ci(const char *a, const char *b) {
@@ -456,6 +464,13 @@ bool garnet_audio_core_set_policy(struct garnet_audio_core *core,
 	}
 	sanitize_policy(&core->policy, policy);
 	if (policy_allows_devices(&core->policy)) {
+		if (core->policy.ddc_disabled) {
+			for (uint32_t i = 0u; i < GARNET_AUDIO_MAX_DISPLAYS; ++i) {
+				if (core->devices[i].active) {
+					core->devices[i].dirty = false;
+				}
+			}
+		}
 		return false;
 	}
 	bool topology_changed = false;
@@ -828,6 +843,10 @@ bool garnet_audio_poll_flush(struct garnet_audio_core *core, uint32_t slot, uint
 	}
 
 	struct garnet_audio_device_state *dev = &core->devices[slot];
+	if (core->policy.ddc_disabled) {
+		dev->dirty = false;
+		return false;
+	}
 	if (!dev->dirty || dev->in_flight) {
 		return false;
 	}

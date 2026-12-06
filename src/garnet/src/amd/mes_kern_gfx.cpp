@@ -48,6 +48,15 @@ void mes_kern_gfx_init(BringupContext &ctx, uint64_t parkRootPa) {
     if (lk) IOLockUnlock(lk);
 }
 
+void mes_kern_gfx_set_park_root(uint64_t parkRootPa) {
+    if (parkRootPa == 0ull) return;
+    ensure_mes_kern_gfx_lock();
+    IOLock *lk = __atomic_load_n(&gMesKernGfxLock, __ATOMIC_ACQUIRE);
+    if (lk) IOLockLock(lk);
+    gMesKernGfxMgr.parkRootPa = parkRootPa;
+    if (lk) IOLockUnlock(lk);
+}
+
 void mes_kern_gfx_shutdown(BringupContext &ctx) {
     (void)mes_kern_gfx_s3_quiesce(ctx);
 }
@@ -63,45 +72,16 @@ bool mes_kern_gfx_any_in_flight() {
 bool mes_kern_gfx_unmap_idle_for_gfxoff(BringupContext &ctx) {
     if (!mes_gfx_pipe_ready(ctx) || !ctx.dev) return true;
     IOLock *lk = __atomic_load_n(&gMesKernGfxLock, __ATOMIC_ACQUIRE);
-    UnmapSnap snaps[mes_kern_gfx::kMaxDynamicQueues] {};
-    uint32_t nSnaps = 0u;
     if (lk) IOLockLock(lk);
-    if (gMesKernGfxMgr.any_in_flight()) {
-        if (lk) IOLockUnlock(lk);
-        return false;
-    }
-    for (uint32_t i = 0u; i < mes_kern_gfx::kMaxDynamicQueues; ++i) {
-        const auto &q = gMesKernGfxMgr.slots[i];
-        if (q.state == mes_kern_gfx::QueueState::Mapped) {
-            snaps[nSnaps++] = UnmapSnap{ i, q.sessionId, q.doorbellOffset };
-        }
-    }
-    if (lk) IOLockUnlock(lk);
-    if (nSnaps == 0u) return true;
-
-    // Issue MES REMOVE_QUEUE outside gMesKernGfxLock to avoid lock-order inversion
-    // with ScopedGfxOffGuard -> SmuSeq.
-    bool removed[mes_kern_gfx::kMaxDynamicQueues] {};
-    bool allRemoved = true;
-    for (uint32_t k = 0u; k < nSnaps; ++k) {
-        const bool ok = (snaps[k].doorbellOffset == 0ull) ||
-                        (mes_remove_hw_queue_flags(*ctx.dev, ctx.mes, /*GFX*/ 0u, 0u, 0u,
-                                                   static_cast<uint32_t>(snaps[k].doorbellOffset), 0u) == kIOReturnSuccess);
-        removed[k] = ok;
-        if (!ok) allRemoved = false;
-    }
-
-    if (lk) IOLockLock(lk);
-    for (uint32_t k = 0u; k < nSnaps; ++k) {
-        if (!removed[k]) continue;
-        auto &q = gMesKernGfxMgr.slots[snaps[k].idx];
-        if (q.state == mes_kern_gfx::QueueState::Mapped &&
-            q.sessionId == snaps[k].sessionId &&
-            !q.has_in_flight()) {
-            q.state = mes_kern_gfx::QueueState::Unmapped;
-        }
-    }
-    const bool ready = allRemoved && !gMesKernGfxMgr.any_in_flight() && (gMesKernGfxMgr.mapped_count() == 0u);
+    // Hold gMesKernGfxLock across MES REMOVE_QUEUE so no concurrent submit can
+    // slip onto a queue being unmapped. Lock order is strictly acyclic:
+    // gGfxOffWL -> gMesKernGfxLock -> SmuSeq (SmuSeq never acquires gMesKernGfxLock).
+    const bool ready = gMesKernGfxMgr.unmap_idle_for_gfxoff(
+        [&](uint32_t, uint64_t dbOff) -> bool {
+            if (dbOff == 0ull) return true;
+            return mes_remove_hw_queue_flags(*ctx.dev, ctx.mes, /*GFX*/ 0u, 0u, 0u,
+                                             static_cast<uint32_t>(dbOff), 0u) == kIOReturnSuccess;
+        });
     if (lk) IOLockUnlock(lk);
     return ready;
 }

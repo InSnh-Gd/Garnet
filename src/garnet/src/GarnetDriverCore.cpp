@@ -648,21 +648,25 @@ uint32_t rdna4_vram_apple_dest_check(uint64_t off, uint64_t len) {
     return rc;
 }
 
-static bool gSdmaDccDefaultDone { false };
+static volatile uint32_t gSdmaDccDefaultDone { 0u };
 static bool gSdmaDccCaptured { false };
 static uint32_t gSdmaDccRestore { 0u };
 static bool gSdma1DccCaptured { false };
 static uint32_t gSdma1DccRestore { 0u };
 
+void rdna4_sdmadcc_reset(void) {
+    __atomic_store_n(&gSdmaDccDefaultDone, 0u, __ATOMIC_RELEASE);
+}
+
 void rdna4_sdmadcc_default(void) {
-    if (gSdmaDccDefaultDone) {
-        RDNA4LOG("sdmadcc: DEFAULT already handled earlier this boot - no second write");
+    if (__atomic_load_n(&gSdmaDccDefaultDone, __ATOMIC_ACQUIRE) != 0u) {
+        RDNA4LOG("sdmadcc: DEFAULT already handled for current hardware epoch - no second write");
         return;
     }
     uint32_t ba = 1u;
     const bool present = PE_parse_boot_argn("garnet-sdmadcc", &ba, sizeof(ba));
     if (!rdna4_sdma_dcc_default_on(present, ba)) {
-        gSdmaDccDefaultDone = true;
+        __atomic_store_n(&gSdmaDccDefaultDone, 1u, __ATOMIC_RELEASE);
         RDNA4LOG("sdmadcc: DEFAULT SKIPPED - garnet-sdmadcc=0");
         return;
     }
@@ -686,6 +690,7 @@ void rdna4_sdmadcc_default(void) {
             const uint32_t gcBase0 = dev.ip.getBase(amdgpu::IPBlock::GC, 0);
             const uint32_t reg0 = gcBase0 + RDNA4_SDMA0_DCC_CNTL_OFF;
             const uint32_t before = d->mmioRead32(reg0);
+            uint32_t sdma0Ok = 0u;
             if (before != 0xFFFFFFFFu) {
                 if (!gSdmaDccCaptured) {
                     gSdmaDccRestore = before;
@@ -693,13 +698,15 @@ void rdna4_sdmadcc_default(void) {
                 }
                 const uint32_t target = rdna4_sdma_dcc_cleared(before);
                 d->mmioWrite32(reg0, target);
-                gSdmaDccDefaultDone = true;
+                sdma0Ok = 1u;
                 const uint32_t rb0 = d->mmioRead32(reg0);
                 RDNA4LOG("sdmadcc: DEFAULT SDMA0_DCC_CNTL %#010x -> %#010x (mask %#x), read back %#010x %s",
                          before, target, (unsigned)RDNA4_DCC_NOPTE_COMP_EN_MASK, rb0,
                          (rb0 == target) ? "MATCH" : "MISMATCH");
             }
-            if (dev.ip.isResolved(amdgpu::IPBlock::SDMA1)) {
+            const bool hasSdma1 = dev.ip.isResolved(amdgpu::IPBlock::SDMA1);
+            uint32_t sdma1Ok = 0u;
+            if (hasSdma1) {
                 const uint32_t reg1 = gcBase0 + RDNA4_SDMA1_DCC_CNTL_OFF;
                 const uint32_t before1 = d->mmioRead32(reg1);
                 if (before1 != 0xFFFFFFFFu) {
@@ -709,11 +716,15 @@ void rdna4_sdmadcc_default(void) {
                     }
                     const uint32_t target1 = rdna4_sdma_dcc_cleared(before1);
                     d->mmioWrite32(reg1, target1);
+                    sdma1Ok = 1u;
                     const uint32_t rb1 = d->mmioRead32(reg1);
                     RDNA4LOG("sdmadcc: DEFAULT SDMA1_DCC_CNTL %#010x -> %#010x (mask %#x), read back %#010x %s",
                              before1, target1, (unsigned)RDNA4_DCC_NOPTE_COMP_EN_MASK, rb1,
                              (rb1 == target1) ? "MATCH" : "MISMATCH");
                 }
+            }
+            if (rdna4_sdma_dcc_all_applied(sdma0Ok, hasSdma1 ? 1u : 0u, sdma1Ok) != 0u) {
+                __atomic_store_n(&gSdmaDccDefaultDone, 1u, __ATOMIC_RELEASE);
             }
         }
     }
@@ -1035,6 +1046,8 @@ void GarnetDriver::stop(IOService *provider) {
     quiesceThermalTelemetry();
     amdgpu::telemetry_v2_teardown();
     amdgpu::gfx_off_set_telemetry_cb(nullptr, nullptr);
+    amdgpu::gfx_off_set_activity_hooks(nullptr, nullptr, nullptr, nullptr);
+    rdna4_sdmadcc_reset();
     teardownPowerManagement();
 
     // Disarm FAMS2 and discard any staged S3 eviction buffers before tearing down engines.

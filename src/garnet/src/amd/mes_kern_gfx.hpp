@@ -13,6 +13,7 @@ namespace amdgpu {
 struct BringupContext;
 
 void     mes_kern_gfx_init(BringupContext &ctx, uint64_t parkRootPa);
+void     mes_kern_gfx_set_park_root(uint64_t parkRootPa);
 void     mes_kern_gfx_shutdown(BringupContext &ctx);
 bool     mes_kern_gfx_any_in_flight();
 bool     mes_kern_gfx_unmap_idle_for_gfxoff(BringupContext &ctx);

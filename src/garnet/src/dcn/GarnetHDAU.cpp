@@ -769,6 +769,7 @@ IOService *GarnetHDAU::copyAudioFramebuffer() const {
 	OSDictionary *match = IOService::serviceMatching("AMDGarnetPrimaryFramebuffer");
 	if (!match) return nullptr;
 	OSIterator *iter = IOService::getMatchingServices(match);
+	match->release();
 	if (!iter) return nullptr;
 	IOService *candidate = nullptr;
 	while (OSObject *object = iter->getNextObject()) {
@@ -791,8 +792,8 @@ bool GarnetHDAU::applyDisplayAudioRate(uint32_t rateHz, uint32_t channels,
                                        uint32_t endpoint) {
 	IOService *fb = copyAudioFramebuffer();
 	if (!fb) {
-		// BootKC late-bind omits AMDGarnetPrimaryFramebuffer; the HAL creates
-		// no device without Garnet,AudioState, so StartIO stays independent.
+		// If no primary framebuffer is attached yet, leave the current DCN audio
+		// rate unchanged so StartIO stays independent.
 		HDA_LOG("no display framebuffer; DCN rate %u left unchanged\n", rateHz);
 		return true;
 	}

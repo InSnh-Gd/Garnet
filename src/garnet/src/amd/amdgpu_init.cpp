@@ -18,11 +18,13 @@
 #include "amdgpu_ucode_psp.h"
 #include "cp_pm4_gfx12.h"
 #include "garnet_power_policy_pure.h"
+#include "mes_kern_gfx.hpp"
 #include "nbif_v6_3_1.h"
 
 #define INIT_LOG(fmt, ...) AMDGPU_LOG("init", fmt, ##__VA_ARGS__)
 
 void rdna4_sdmadcc_default(void);
+void rdna4_sdmadcc_reset(void);
 
 namespace amdgpu {
 
@@ -35,6 +37,11 @@ static bool idle_dpm_hw_busy(void *) {
 
 static bool idle_dpm_kcq_busy(void *) {
     return n1c_kcq_busy();
+}
+
+static bool gfxoff_pre_allow_cb(void *ctx) {
+    auto *b = static_cast<BringupContext *>(ctx);
+    return !b || mes_kern_gfx_unmap_idle_for_gfxoff(*b);
 }
 
 const char *stage_name(BringupStage s) {
@@ -191,6 +198,7 @@ static void apply_cg_and_gfxoff(BringupContext &ctx,
                            !dev.graphicsPowerQuarantined();
 
     bool armed = false;
+    gfx_off_set_activity_hooks(&idle_dpm_hw_busy, nullptr, &gfxoff_pre_allow_cb, &ctx);
     if (goOptIn && goSafe) {
         (void)gfx_off_boot_init(dev, ctx.smu, goPresent, goArg, &armed);
         ctx.gfxOffAllowed = armed;
@@ -399,6 +407,7 @@ static kern_return_t run_stage(BringupContext &ctx, BringupStage s) {
         if (gr != kIOReturnSuccess) return gr;
         const kern_return_t r = sdma_init_full(dev, ctx.psp, ctx.gmc, ctx.sdma);
         if (r != kIOReturnSuccess) return r;
+        rdna4_sdmadcc_reset();
         rdna4_sdmadcc_default();
         const kern_return_t cr = sdma_vram_copy_test(dev, ctx.gmc, ctx.sdma.instance[0], &ctx.sdmaCopy);
         ctx.sdmaCopyPassed = (cr == kIOReturnSuccess);
@@ -822,6 +831,7 @@ kern_return_t bringup_hw_resume(BringupContext &ctx, BringupStage target, bool s
         if (gr != kIOReturnSuccess) return gr;
         const kern_return_t r = sdma_init_full(dev, ctx.psp, ctx.gmc, ctx.sdma);
         if (r != kIOReturnSuccess) return r;
+        rdna4_sdmadcc_reset();
         rdna4_sdmadcc_default();
     }
     if (static_cast<uint32_t>(target) >= static_cast<uint32_t>(BringupStage::PM4Test)) {

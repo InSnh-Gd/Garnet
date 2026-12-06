@@ -603,7 +603,7 @@ static bool read_ddcci_vcp_via_i2c(io_service_t display_service, uint8_t vcp_cod
                                    uint16_t *out_cur, uint16_t *out_max);
 
 static size_t discover_eligible_displays(struct garnet_audio_display_desc *out_descs,
-                                         size_t max_descs) {
+                                         size_t max_descs, bool allow_ddc_probe) {
 	size_t found = 0u;
 	io_iterator_t iter = IO_OBJECT_NULL;
 	CFMutableDictionaryRef match = IOServiceMatching("AppleDisplay");
@@ -683,17 +683,19 @@ static size_t discover_eligible_displays(struct garnet_audio_display_desc *out_d
 			d->supports_mute_vcp = false;
 			d->initial_muted = false;
 
-			uint16_t cur62 = 0u, max62 = 0u;
-			if (read_ddcci_vcp_via_i2c(svc, GARNET_AUDIO_VCP_SPEAKER_VOLUME, &cur62, &max62)) {
-				d->vcp_max = max62;
-				d->vcp_current = cur62;
-			}
-			uint16_t cur8d = 0u;
-			if (read_ddcci_vcp_via_i2c(svc, GARNET_AUDIO_VCP_MUTE, &cur8d, NULL)) {
-				const uint8_t low = (uint8_t)(cur8d & 0xFFu);
-				if (low == GARNET_AUDIO_VCP_MUTE_ON || low == GARNET_AUDIO_VCP_MUTE_OFF) {
-					d->supports_mute_vcp = true;
-					d->initial_muted = (low == GARNET_AUDIO_VCP_MUTE_ON);
+			if (allow_ddc_probe) {
+				uint16_t cur62 = 0u, max62 = 0u;
+				if (read_ddcci_vcp_via_i2c(svc, GARNET_AUDIO_VCP_SPEAKER_VOLUME, &cur62, &max62)) {
+					d->vcp_max = max62;
+					d->vcp_current = cur62;
+				}
+				uint16_t cur8d = 0u;
+				if (read_ddcci_vcp_via_i2c(svc, GARNET_AUDIO_VCP_MUTE, &cur8d, NULL)) {
+					const uint8_t low = (uint8_t)(cur8d & 0xFFu);
+					if (low == GARNET_AUDIO_VCP_MUTE_ON || low == GARNET_AUDIO_VCP_MUTE_OFF) {
+						d->supports_mute_vcp = true;
+						d->initial_muted = (low == GARNET_AUDIO_VCP_MUTE_ON);
+					}
 				}
 			}
 			found++;
@@ -876,12 +878,13 @@ static void refresh_displays_on_ddc_queue(bool notify) {
 
 	struct garnet_audio_display_desc descs[GARNET_AUDIO_MAX_DISPLAYS];
 	size_t count = 0u;
-	if (!policy.ddc_disabled && !policy.opt_out) {
+	if (!policy.opt_out) {
 		pthread_mutex_lock(&g_hda_lock);
 		const bool hda_ok = garnet_hda_connect();
 		pthread_mutex_unlock(&g_hda_lock);
 		if (hda_ok) {
-			count = discover_eligible_displays(descs, GARNET_AUDIO_MAX_DISPLAYS);
+			count = discover_eligible_displays(descs, GARNET_AUDIO_MAX_DISPLAYS,
+			                                   !policy.ddc_disabled);
 		}
 	}
 

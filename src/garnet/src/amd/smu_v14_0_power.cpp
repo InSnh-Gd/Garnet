@@ -17,6 +17,7 @@
 #ifdef KERNEL
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
+#include <kern/thread.h>
 #endif
 
 #include "amdgpu_log.h"
@@ -36,10 +37,14 @@ uint64_t power_now_ns() {
 }
 
 // ---- Active GFXOFF guard state ----
-const DeviceContext *gGfxOffDev      = nullptr;
-SMUContext          *gGfxOffSmu      = nullptr;
-GfxOffTelemetryFn    gGfxOffTelemFn  = nullptr;
-void                *gGfxOffTelemCtx = nullptr;
+const DeviceContext *gGfxOffDev         = nullptr;
+SMUContext          *gGfxOffSmu         = nullptr;
+GfxOffTelemetryFn    gGfxOffTelemFn     = nullptr;
+void                *gGfxOffTelemCtx    = nullptr;
+GfxOffBusyFn         gGfxOffBusyFn      = nullptr;
+void                *gGfxOffBusyCtx     = nullptr;
+GfxOffPreAllowFn     gGfxOffPreAllowFn  = nullptr;
+void                *gGfxOffPreAllowCtx = nullptr;
 
 struct GfxOffNotify {
     GfxOffTelemetryFn fn  = nullptr;
@@ -112,6 +117,7 @@ kern_return_t gfxoff_send_allow_locked(const DeviceContext &dev, SMUContext &smu
 IOLock *volatile    gGfxOffTimerLock = nullptr;
 IOWorkLoop         *gGfxOffWL        = nullptr;
 IOTimerEventSource *gGfxOffTimer     = nullptr;
+thread_t volatile   gGfxOffCbThread  = nullptr;
 
 IOLock *gfxoff_timer_lock() {
     IOLock *cur = __atomic_load_n(&gGfxOffTimerLock, __ATOMIC_ACQUIRE);
@@ -125,7 +131,55 @@ IOLock *gfxoff_timer_lock() {
     return __atomic_load_n(&gGfxOffTimerLock, __ATOMIC_ACQUIRE);
 }
 
-void gfxoff_idle_timer_cb(OSObject *, IOTimerEventSource *) {
+void gfxoff_idle_timer_cb(OSObject *, IOTimerEventSource *sender) {
+    GfxOffBusyFn     busyFn      = nullptr;
+    void            *busyCtx     = nullptr;
+    GfxOffPreAllowFn preAllowFn  = nullptr;
+    void            *preAllowCtx = nullptr;
+    {
+        SmuSeq seq;
+        if (!seq.held) return;
+        if (!gGfxOffDev || !gGfxOffSmu) return;
+        if (!gGfxOffDev->smuOnline || gGfxOffDev->graphicsPowerQuarantined() ||
+            gGfxOffSmu->sleepPending || gGfxOffSmu->wakeUnverified) {
+            gGfxOffSmu->gfxoff.pending_allow = false;
+            return;
+        }
+        busyFn      = gGfxOffBusyFn;
+        busyCtx     = gGfxOffBusyCtx;
+        preAllowFn  = gGfxOffPreAllowFn;
+        preAllowCtx = gGfxOffPreAllowCtx;
+    }
+
+    // Check active rings/UMQs and unmap idle dynamic MES GFX queues strictly outside
+    // SmuSeq; mark callback thread so nested gfx_off_ctrl skips gGfxOffTimerLock.
+    __atomic_store_n(&gGfxOffCbThread, current_thread(), __ATOMIC_RELEASE);
+    const bool busy = (busyFn != nullptr && busyFn(busyCtx)) ||
+                      (preAllowFn != nullptr && !preAllowFn(preAllowCtx));
+    __atomic_store_n(&gGfxOffCbThread, nullptr, __ATOMIC_RELEASE);
+
+    if (busy) {
+        bool rearm = false;
+        {
+            SmuSeq seq;
+            if (seq.held && gGfxOffDev && gGfxOffSmu &&
+                gGfxOffDev->smuOnline && !gGfxOffDev->graphicsPowerQuarantined() &&
+                !gGfxOffSmu->sleepPending && !gGfxOffSmu->wakeUnverified &&
+                gGfxOffSmu->gfxoff.hw_enabled && !gGfxOffSmu->gfxoff.faulted &&
+                !gGfxOffSmu->gfxoff.late_disabled &&
+                gGfxOffSmu->gfxoff.pending_allow &&
+                gGfxOffSmu->gfxoff.disallow_count == 0u) {
+                gGfxOffSmu->gfxoff.allow_deadline =
+                    power_now_ns() + static_cast<uint64_t>(rdna4gfxoff::kGfxOffIdleDelayMs) * 1000000ull;
+                rearm = true;
+            }
+        }
+        if (rearm && sender) {
+            (void)sender->setTimeoutMS(rdna4gfxoff::kGfxOffIdleDelayMs);
+        }
+        return;
+    }
+
     GfxOffNotify notify {};
     {
         SmuSeq seq;
@@ -145,13 +199,20 @@ void gfxoff_idle_timer_cb(OSObject *, IOTimerEventSource *) {
     gfxoff_flush_notify(notify);
 }
 
-// Always called OUTSIDE SmuSeq so the workloop gate is never acquired under SmuSeq.
+// Always called OUTSIDE SmuSeq; release gGfxOffTimerLock before touching the
+// workloop timer so gGfxOffTimerLock never nests over gGfxOffWL.
 void gfxoff_sync_timer(SMUContext &smu) {
+    if (__atomic_load_n(&gGfxOffCbThread, __ATOMIC_ACQUIRE) == current_thread()) {
+        return;
+    }
     IOLock *tl = __atomic_load_n(&gGfxOffTimerLock, __ATOMIC_ACQUIRE);
     if (!tl) return;
+    IOTimerEventSource *timer = nullptr;
+    bool wantArm = false;
     IOLockLock(tl);
     if (gGfxOffTimer) {
-        bool wantArm = false;
+        timer = gGfxOffTimer;
+        timer->retain();
         {
             SmuSeq seq;
             if (seq.held && gGfxOffSmu == &smu && gGfxOffDev != nullptr) {
@@ -161,13 +222,16 @@ void gfxoff_sync_timer(SMUContext &smu) {
                           !smu.wakeUnverified && gGfxOffDev->smuOnline;
             }
         }
-        if (wantArm) {
-            (void)gGfxOffTimer->setTimeoutMS(rdna4gfxoff::kGfxOffIdleDelayMs);
-        } else {
-            gGfxOffTimer->cancelTimeout();
-        }
     }
     IOLockUnlock(tl);
+    if (timer) {
+        if (wantArm) {
+            (void)timer->setTimeoutMS(rdna4gfxoff::kGfxOffIdleDelayMs);
+        } else {
+            timer->cancelTimeout();
+        }
+        timer->release();
+    }
 }
 
 void gfxoff_setup_timer() {
@@ -715,8 +779,12 @@ kern_return_t gfx_off_teardown(const DeviceContext &dev, SMUContext &smu) {
         }
 
         if (result == kIOReturnSuccess && gGfxOffSmu == &smu) {
-            gGfxOffDev = nullptr;
-            gGfxOffSmu = nullptr;
+            gGfxOffDev         = nullptr;
+            gGfxOffSmu         = nullptr;
+            gGfxOffBusyFn      = nullptr;
+            gGfxOffBusyCtx     = nullptr;
+            gGfxOffPreAllowFn  = nullptr;
+            gGfxOffPreAllowCtx = nullptr;
         }
     }
     // Destroy workloop timer outside SmuSeq to avoid AB-BA deadlock with timer callback.
@@ -844,6 +912,16 @@ void gfx_off_set_telemetry_cb(GfxOffTelemetryFn fn, void *ctx) {
     if (!seq.held) return;
     gGfxOffTelemFn  = fn;
     gGfxOffTelemCtx = ctx;
+}
+
+void gfx_off_set_activity_hooks(GfxOffBusyFn busyFn, void *busyCtx,
+                                GfxOffPreAllowFn preAllowFn, void *preAllowCtx) {
+    SmuSeq seq;
+    if (!seq.held) return;
+    gGfxOffBusyFn      = busyFn;
+    gGfxOffBusyCtx     = busyCtx;
+    gGfxOffPreAllowFn  = preAllowFn;
+    gGfxOffPreAllowCtx = preAllowCtx;
 }
 
 bool gfx_off_telemetry_snapshot(const SMUContext &smu, GfxOffTelemetry *out) {
