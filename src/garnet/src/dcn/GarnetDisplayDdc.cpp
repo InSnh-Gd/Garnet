@@ -325,6 +325,15 @@ OSDictionary *build_merged_params_dict(OSDictionary *existingDict,
     return fresh;
 }
 
+void remove_capability_tag(IOService *target) {
+    if (!target) return;
+    if (const OSSymbol *capKey = display_key_capability_string()) {
+        target->removeProperty(capKey);
+    } else {
+        target->removeProperty("IODisplayCapabilityString");
+    }
+}
+
 void publish_params_to_display(HeadSlot &h, bool includeCapabilityTag = true) {
     IOLock *lk = ensure_head_lock(h);
     if (!lk) return;
@@ -358,17 +367,9 @@ void publish_params_to_display(HeadSlot &h, bool includeCapabilityTag = true) {
 
     if (!disp) return;
 
-    auto removeCapabilityTag = [](IOService *target) {
-        if (const OSSymbol *capKey = display_key_capability_string()) {
-            target->removeProperty(capKey);
-        } else {
-            target->removeProperty("IODisplayCapabilityString");
-        }
-    };
-
     if (!snap.hasAny) {
         if (clearStaleEdm) {
-            removeCapabilityTag(disp);
+            remove_capability_tag(disp);
         }
         disp->release();
         return;
@@ -388,7 +389,7 @@ void publish_params_to_display(HeadSlot &h, bool includeCapabilityTag = true) {
             edmData->release();
         }
     } else if (clearStaleEdm) {
-        removeCapabilityTag(disp);
+        remove_capability_tag(disp);
     }
 
     const OSSymbol *paramsKey = display_key_parameters();
@@ -568,9 +569,13 @@ void ddc_worker_trampoline(thread_call_param_t p0, thread_call_param_t) {
             }
             IOLockLock(io);
             const bool ready = wait_for_ddc_slot(h) && !h.quiesce.is_stopping();
-            const bool verified = ready && run_hardware_probe(headIndex, h);
+            if (ready) {
+                (void)run_hardware_probe(headIndex, h);
+            }
             IOLockUnlock(io);
-            if (verified) publish_params_to_display(h);
+            if (ready && !h.quiesce.is_stopping()) {
+                publish_params_to_display(h);
+            }
             if (!ready) break;
             continue;
         }
@@ -1183,7 +1188,10 @@ void garnet_ddc_detach_display(uint32_t headIndex) {
         }
         i2c->release();
     }
-    if (disp) disp->release();
+    if (disp) {
+        remove_capability_tag(disp);
+        disp->release();
+    }
     if (fb) fb->release();
 }
 
@@ -1195,11 +1203,21 @@ void garnet_ddc_on_hpd(uint32_t headIndex, bool connected, const GarnetDdcHeadCo
 
     if (!connected) {
         quiesce_head(h);
+        IOService *disp = nullptr;
         IOLockLock(lk);
         h.ddc.reset_for_disconnect();
         h.paramsPublished = false;
+        h.paramsSignature = 0u;
         h.probePending = false;
+        if (h.display) {
+            disp = h.display;
+            disp->retain();
+        }
         IOLockUnlock(lk);
+        if (disp) {
+            remove_capability_tag(disp);
+            disp->release();
+        }
         return;
     }
 
