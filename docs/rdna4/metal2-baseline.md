@@ -19,9 +19,9 @@ static discovery stays fail-closed:
 | Multi-gigabyte buffers | 64-bit BDA (`buffer_address_table_version = 2`) with explicit bounded descriptor windows (see [large-buffer-backing.md](large-buffer-backing.md)) |
 | Host-system imports | Independent bounded system-RAM ledger (installed RAM minus 2 GiB reserve), preserving 64 MiB per-import NoCopy rules (see [memory-reports.md](memory-reports.md)) |
 | Argument buffers | Tier 2 layout/reflection, all-stage dynamic arrays, and GPU-produced resource references |
-| Tessellation & ICBs | Hardware triangle/quad post-tessellation pipelines plus CPU and GPU render/compute ICB execution |
-| Heaps & sync | Real `VkDeviceMemory`-backed automatic and placement heaps, segment-split events, and checkpoint fences (see [automatic-heaps.md](automatic-heaps.md), [command-events.md](command-events.md)) |
-| Metal 3 & hardware RT | Runtime-gated capabilities (mesh/object shaders, ray queries, acceleration structures, IFT/VFT, binary archives, dynamic libraries, residency sets, sparse/PRT) documented in [metal3-matrix.md](metal3-matrix.md) |
+| Tessellation and ICBs | Hardware triangle/quad post-tessellation pipelines plus CPU and GPU render/compute ICB execution |
+| Heaps and sync | Real `VkDeviceMemory`-backed automatic and placement heaps, segment-split events, and checkpoint fences (see [automatic-heaps.md](automatic-heaps.md), [command-events.md](command-events.md)) |
+| Metal 3 and hardware RT | Runtime-gated capabilities (mesh/object shaders, ray queries, acceleration structures, IFT/VFT, binary archives, dynamic libraries, residency sets, sparse/PRT) documented in [metal3-matrix.md](metal3-matrix.md) |
 
 ## Null-descriptor fallback
 
@@ -53,14 +53,20 @@ alignment and `bufferImageGranularity` padding) from charged Vulkan requirement
 bytes (`resource.allocatedSize` / `heap.usedSize`). For example, a 1000-byte
 buffer can report a 1008-byte 16-aligned placement extent while charging 1000
 bytes to `usedSize`. Tests should query `maxAvailableSizeWithAlignment:` rather
-than assuming a budget-only contiguous remainder. `A8Unorm` sampled heap
-textures share the normal texture path; `A8Unorm` render targets remain
-rejected.
+than assuming a budget-only contiguous remainder.
+
+`A8Unorm` textures, including heap-backed textures, support sampling, storage
+access, and render targets. When the Vulkan backend exposes
+`VK_FORMAT_A8_UNORM_KHR` (Vulkan 1.4 / `VK_KHR_maintenance5`), `GarnetMetal`
+uses `VK_FORMAT_A8_UNORM_KHR` natively for non-view-reinterpreted `A8Unorm`
+textures; otherwise it backs them with `VK_FORMAT_R8_UNORM` and maps alpha-lane
+reads, writes, write masks, and blending through the red channel across
+graphics, mesh, and compute pipelines.
 
 ## Regression suites
 
-- Offline host C11 (ASan/UBSan), assembled-device source-pin, and Python suites:
-  `make -C src/garnet-metal/tests all`
+- Offline C11 core, PM4, and host suites (ASan/UBSan), assembled-device
+  source-pin checks, and Python suites: `make -C src/garnet-metal/tests all`
 - Tier 2 macOS compatibility and execution harness:
   `python3 src/garnet-metal/tests/run-compatibility.py` (supports `vm` and
   `live` target modes; see [TESTING.md](../../src/garnet-metal/tests/TESTING.md))

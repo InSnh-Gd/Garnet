@@ -1,7 +1,7 @@
 # Metal 2 capability and acceptance matrix
 
 This matrix defines the `Mac2` (`MTLFeatureSet_macOS_GPUFamily2_v1`, MSL
-2.0–2.1) and 8 GiB large-memory baseline for `GarnetMetal.bundle`. Metal 3
+2.0 to 2.1) and 8 GiB large-memory baseline for `GarnetMetal.bundle`. Metal 3
 extensions (`MTLGPUFamilyMetal3`, ray tracing, mesh shaders, placement heaps,
 sparse/PRT, binary archives, dynamic libraries) are tracked separately in
 [metal3-matrix.md](metal3-matrix.md).
@@ -12,13 +12,11 @@ tests, and VM software runs verify intermediate layers only.
 
 ## Reference target and specifications
 
-- **OS / SDK baseline**: x86_64 macOS 26.x (`25G332` verified baseline), SDK 26.5.
-- **Feature target**: `MTLFeatureSet_macOS_GPUFamily2_v1` (`10005`) /
-  `MTLGPUFamilyMac2` (`2002`), with MSL 2.0 and 2.1 (language tests set
-  `MTLCompileOptions.languageVersion` explicitly).
-- **Reference anchors**: Apple *Metal Feature Set Tables* (Mac2 column, filtered
-  to the macOS 10.14 / MSL 2.1 boundary), Apple *Metal Shading Language
-  Specification* v2.1, and macOS SDK `MTLDevice.h` / `MTLLibrary.h` headers.
+| Item | Definition |
+| --- | --- |
+| OS and SDK baseline | x86_64 macOS 26.x (`25G332` verified baseline), SDK 26.5 |
+| Feature target | `MTLFeatureSet_macOS_GPUFamily2_v1` (`10005`) / `MTLGPUFamilyMac2` (`2002`), with MSL 2.0 and 2.1 (language tests set `MTLCompileOptions.languageVersion` explicitly) |
+| Reference anchors | Apple *Metal Feature Set Tables* (Mac2 column, filtered to the macOS 10.14 / MSL 2.1 boundary), Apple *Metal Shading Language Specification* v2.1, and macOS SDK `MTLDevice.h` / `MTLLibrary.h` headers |
 
 ## Execution matrix
 
@@ -31,11 +29,11 @@ explicit reference tolerances.
 | ID | Requirement | Implementation / coverage | Oracle criteria |
 | --- | --- | --- | --- |
 | C01 | Source vertex, fragment, kernel; MSL 2.0 and 2.1 (spec 4.1, 6.4) | AIR compiler, `library-source`, execution suite | Compile each explicit version and render/dispatch nonconstant inputs; invalid source returns `NSError` |
-| C02 | Scalar/vector/packed/matrix/aggregate layout, conversions, operators (spec 2.1–2.11, 2.14–3.2) | Translator fixtures, reflection | Layout/stride/bit-pattern round trips and matrix output vs CPU reference |
+| C02 | Scalar/vector/packed/matrix/aggregate layout, conversions, operators (spec 2.1 to 2.11, 2.14 to 3.2) | Translator fixtures, reflection | Layout/stride/bit-pattern round trips and matrix output vs CPU reference |
 | C03 | Device, constant, threadgroup, thread pointers/references/arrays (spec 4.2) | `gpu-pointer`, `garnetxlate` pointer lowering | Runtime indexing through helpers and nested fields, aliasing, legal readonly reads; invalid permissions rejected |
 | C04 | Function constants, optional arguments, stage inputs (spec 4.10) | `pipeline-reflection`, `test-cold-pipelines` | Distinct specializations produce distinct outputs in cold and warm cache; missing required constants fail |
 | C05 | Uniform type, stage attributes, interpolation, vertex/fragment linkage (spec 2.13, 4.3, 4.5, 4.9) | AIR metadata, execution suite | Flat/perspective/centroid/sample inputs and built-ins match reference; invalid linkage fails |
-| C06 | Common, integer, relational, math, matrix, geometric library functions (spec 5.2–5.7) | Translator corpus, `test-metal2-msl-probe.m` | Overloads checked across finite, sign, NaN/Inf, and conversion edges |
+| C06 | Common, integer, relational, math, matrix, geometric library functions (spec 5.2 to 5.7) | Translator corpus, `test-metal2-msl-probe.m` | Overloads checked across finite, sign, NaN/Inf, and conversion edges |
 | C07 | Translation failure, bounded wait, cache identity | `garnet_shaders.m`, `test-cold-pipelines` | Refusal and deadline bounds preserved; incompatible address modes/constants/stages never share cache keys |
 
 ### 2. Compute and memory model (`K01..K07`)
@@ -58,13 +56,13 @@ addressing (`M02`/`M03`).
 
 | ID | Requirement | Implementation / coverage | Oracle criteria |
 | --- | --- | --- | --- |
-| T01 | 1D, 1D array, 2D, 2D array, 3D, cube, cube array (spec 5.10.1–5.10.7) | `garnet_texdesc.h`, `test-vkimage.c`, `texture-view` | Unique values per layer/face/depth/mip, legal views, rejected incompatible subresources |
+| T01 | 1D, 1D array, 2D, 2D array, 3D, cube, cube array (spec 5.10.1 to 5.10.7) | `garnet_texdesc.h`, `test-vkimage.c`, `texture-view` | Unique values per layer/face/depth/mip, legal views, rejected incompatible subresources |
 | T02 | `sample`, `sample_compare`, `gather`, explicit gradients/LOD/bias/offsets, queries | `argument-image-operations`, `argument-gather-cube`, `argument-fragment-flow` | Per-operation reference values, mip/array selection, border handling, dimension queries |
 | T03 | Filters, anisotropy, LOD clamps, border colors, comparison functions | `sampler-patterns`, `sampler-binding` | Distinguishable patterns for every state including border and depth comparisons |
 | T04 | Linear/buffer textures, texture/buffer copies, mip generation, MSAA blits | `test-texture-transfer-bounds`, `test-blit-buffer-layout`, `buffer-blit` | Copied texels, padding guards, row/image pitches, nonzero origins |
 | T05 | Shader texture writes / read-writes and synchronization (spec 5.10.15, RW Tier 2) | Storage-image lowering | Read-modify-write followed by dependent sampling for every reported RW format |
 | T06 | All format/capability pairs in the format table below | `test-intfmt.c`, `test-depth.c`, `test-metal2-formats-render.m` | Creation, sample, write/render/blend/MSAA/resolve per advertised bit; unsupported bits reject |
-| T07 | BC1–BC7 families (signed, float, sRGB) and compressed volumes | BC format mapping, `test-metal2-formats-render.m` | Decoded reference blocks across mips, layers, and volumes; compressed writes reject |
+| T07 | BC1 to BC7 families (signed, float, sRGB) and compressed volumes | BC format mapping, `test-metal2-formats-render.m` | Decoded reference blocks across mips, layers, and volumes; compressed writes reject |
 
 ### 4. Rendering (`R01..R09`)
 
@@ -108,7 +106,7 @@ addressing (`M02`/`M03`).
 | I03 | Pipeline/buffer inheritance, explicit state, barriers, command resource lifetime | `test-icb-lifecycle` (`-O0`/`-O2`), `test-icb-transactions.sh` | Dependent draw order, distinct states, early release, event and heap interactions |
 | I04 | Partial-submit failure, error status, and retirement | Segment quarantine and `rdna4RetainEncoded:` | Later failure never replays accepted commands and retains backing until safe retirement |
 
-MSL 2.1 section 5.16 covers ICB **render** commands; compute ICBs are tracked
+MSL 2.1 section 5.16 covers ICB render commands; compute ICBs are tracked
 in [metal3-matrix.md](metal3-matrix.md) (`X03`).
 
 ### 8. Heaps and synchronization (`H01..H05`)
@@ -153,8 +151,8 @@ Device-dependent queries always reflect actual backend-probed limits.
 | L23 | RW texture tier, sample counts, Depth24 support | Runtime-probed (`Tier2`, `1/2/4/8`, `Depth24Stencil8 == NO`) |
 
 Tier 2 indirectly referenced resource counts are governed by actual encoder
-length, array capacity, and backend descriptor limits (`A02`), not capped at
-31/128/16.
+length, array capacity, and backend descriptor limits (`A02`), rather than the
+direct 31/128/16 caps.
 
 ## Pixel-format capability matrix (`F01..F33`)
 
@@ -164,7 +162,7 @@ read/sample operations subject to type, stage, and read-write-tier rules.
 
 | Format ID | Formats | Mac2 capability bits |
 | --- | --- | --- |
-| F01 | `A8Unorm` | F |
+| F01 | `A8Unorm` | F (Garnet also supports native render targets and storage access via `VK_FORMAT_A8_UNORM_KHR`, with `VK_FORMAT_R8_UNORM` alpha-lane fallback) |
 | F02 | `R8Unorm`, `R8Snorm` | All |
 | F03 | `R8Uint`, `R8Sint` | W C M |
 | F04 | `R16Unorm`, `R16Snorm`, `R16Float` | All |
@@ -216,21 +214,22 @@ Small-BAR or Full-BAR mode (see [large-buffer-backing.md](large-buffer-backing.m
 
 ## Mac2 device capability queries
 
-- **Advertised `YES` (when backend-supported)**: `supportsFamily:`
-  (`MTLGPUFamilyMac2`, `Common1..3`), `supportsFeatureSet:` /
-  `deviceSupportsFeatureSet:` (`macOS_GPUFamily1_v1..v4`,
-  `macOS_ReadWriteTextureTier2`, `macOS_GPUFamily2_v1`), `argumentBuffersSupport`
-  (`Tier2` for apps), `readWriteTextureSupport` (`Tier2`),
-  `supportsBCTextureCompression` (`textureCompressionBC`),
-  `supports32BitFloatFiltering`, `supports32BitMSAA`,
-  `areRasterOrderGroupsSupported` (`fragmentShaderPixelInterlock`),
-  `areProgrammableSamplePositionsSupported` (`VK_EXT_sample_locations`),
-  `supportsTextureSampleCount:` / `supportsSampleCount:` (`1,2,4,8`),
-  `supportsQueryTextureLOD`, `supportsUnalignedVertexFetch`,
-  `minimumTextureBufferAlignmentForPixelFormat:` /
-  `minimumLinearTextureAlignmentForPixelFormat:` (`256`), and
-  `supportsVertexAmplificationCount:` (`1` baseline).
-- **Metal 3 selectors** (`supportsFamily:(Metal3)`, ray tracing, function
-  pointers, pull-model interpolation, barycentrics, dynamic libraries, binary
-  archives, sparse/PRT, mesh shaders) are governed by the runtime-probed rules
-  and explicit Apple Silicon exclusions in [metal3-matrix.md](metal3-matrix.md).
+When backend-supported, `GarnetMetal` advertises `YES` for `supportsFamily:`
+(`MTLGPUFamilyMac2`, `Common1..3`), `supportsFeatureSet:` and
+`deviceSupportsFeatureSet:` (`macOS_GPUFamily1_v1..v4`,
+`macOS_ReadWriteTextureTier2`, `macOS_GPUFamily2_v1`), `argumentBuffersSupport`
+(`Tier2` for apps), `readWriteTextureSupport` (`Tier2`),
+`supportsBCTextureCompression` (`textureCompressionBC`),
+`supports32BitFloatFiltering`, `supports32BitMSAA`,
+`areRasterOrderGroupsSupported` (`fragmentShaderPixelInterlock`),
+`areProgrammableSamplePositionsSupported` (`VK_EXT_sample_locations`),
+`supportsTextureSampleCount:` and `supportsSampleCount:` (`1,2,4,8`),
+`supportsQueryTextureLOD`, `supportsUnalignedVertexFetch`,
+`minimumTextureBufferAlignmentForPixelFormat:` and
+`minimumLinearTextureAlignmentForPixelFormat:` (`256`), and
+`supportsVertexAmplificationCount:` (`1` baseline).
+
+Metal 3 selectors (`supportsFamily:(Metal3)`, ray tracing, function pointers,
+pull-model interpolation, barycentrics, dynamic libraries, binary archives,
+sparse/PRT, and mesh shaders) follow the runtime-probed rules and Apple Silicon
+exclusions in [metal3-matrix.md](metal3-matrix.md).
