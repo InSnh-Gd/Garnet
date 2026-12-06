@@ -73,13 +73,27 @@ static void test_hysteresis_and_coalescing() {
           "re-acquire during 1000 ms window cancels deferred allow with zero SMU traffic");
     check(g.disallow_ops == 0u, "zero DisallowGfxOff sent during coalesced burst");
 
-    // Release again, then let delayed timer fire
+    // Release again, then simulate a nested callback guard pushing allow_deadline forward
     a = g.request(true, true);
     check(a == Action::ScheduleAllow && g.pending_allow, "second 1->0 schedules timer");
-    g.allow_deadline = 250u;
-    check(g.on_idle_timer(true, 249u) == Action::None && g.pending_allow,
+    g.allow_deadline = 1000000000ull + 250000000ull;
+    check(g.on_idle_timer(true, 1000000000ull) == Action::None && g.pending_allow,
           "callback blocked before cancellation cannot consume the newer deadline");
-    a = g.on_idle_timer(true, 250u);
+    check(g.pending_allow_rearm_ms(true, 1000000000ull) == 250u,
+          "pending_allow_rearm_ms returns exact remaining ms when allow_deadline is in the future");
+    check(g.pending_allow_rearm_ms(true, g.allow_deadline - 1ull) == 1u,
+          "pending_allow_rearm_ms rounds sub-millisecond remainder up to 1 ms");
+    check(g.pending_allow_rearm_ms(true, g.allow_deadline - 1000001ull) == 2u,
+          "pending_allow_rearm_ms rounds fractional milliseconds up");
+    g.allow_deadline = UINT64_MAX;
+    check(g.pending_allow_rearm_ms(true, 0ull) == kGfxOffIdleDelayMs,
+          "pending_allow_rearm_ms clamps huge future deadlines safely without overflow");
+    check(g.pending_allow_rearm_ms(false, 0ull) == 0u,
+          "pending_allow_rearm_ms returns 0 when SMU is offline");
+    g.allow_deadline = 1250000000ull;
+    check(g.pending_allow_rearm_ms(true, 1250000000ull) == 0u,
+          "pending_allow_rearm_ms returns 0 once allow_deadline is reached");
+    a = g.on_idle_timer(true, 1250000000ull);
     check(a == Action::SendAllow && !g.pending_allow, "idle timer triggers SendAllow");
     g.commit(a, true);
     check(!g.hw_disallowed && g.allow_ops == 1u, "AllowGfxOff committed after idle delay");
@@ -89,7 +103,9 @@ static void test_hysteresis_and_coalescing() {
     check(a == Action::SendDisallow, "next 0->1 after allow sends DisallowGfxOff");
     g.commit(a, true);
     check(g.disallow_count == 1u && g.hw_disallowed && g.disallow_ops == 1u, "disallowed committed");
-    check(g.on_idle_timer(true, 300u) == Action::None, "stale timer ignored while guard held");
+    check(g.on_idle_timer(true, 1300000000ull) == Action::None, "stale timer ignored while guard held");
+    check(g.pending_allow_rearm_ms(true, 0ull) == 0u,
+          "pending_allow_rearm_ms returns 0 while disallow_count > 0");
 }
 
 static void test_underflow_and_fault_latch() {

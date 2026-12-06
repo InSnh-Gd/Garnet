@@ -235,11 +235,15 @@ GarnetDriver *AMDGarnetPrimaryFramebuffer::retainOwnerDriver() const {
     return static_cast<GarnetDriver *>(garnet_driver_for_pci_reg_id_retained(regId));
 }
 
+bool AMDGarnetPrimaryFramebuffer::canUpgradeLinkBpcLocked() const {
+    return rdna4fbprimary::canUpgradeLinkBpc(
+        fActiveOutput.found, fActiveOutput.isDp, fHdmiCaps.valid, fHdmiCaps.isHdmi);
+}
+
 bool AMDGarnetPrimaryFramebuffer::allow30BitLocked() const {
     const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
-    const bool canUpgradeLink = fActiveOutput.found &&
-                                (fActiveOutput.isDp || !fHdmiCaps.valid || fHdmiCaps.isHdmi);
-    const uint8_t effLinkBpc = rdna4fbprimary::effective30BitLinkBpc(canUpgradeLink, fLinkBpc, fLinkBpcCap);
+    const uint8_t effLinkBpc =
+        rdna4fbprimary::effective30BitLinkBpc(canUpgradeLinkBpcLocked(), fLinkBpc, fLinkBpcCap);
     return rdna4fbprimary::fb30_allowed(fAllow30Bit, sinkBpc, effLinkBpc);
 }
 
@@ -1516,10 +1520,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
     if (attribute == kConnectionColorDepthsSupported ||
         attribute == kConnectionControllerColorDepth) {
         const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
-        const bool canUpgradeDp = fActiveOutput.found && fActiveOutput.isDp;
         const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30BitLocked(), fLinkBpcCap);
         const uint8_t effLinkBpc =
-            rdna4fbprimary::effective30BitLinkBpc(canUpgradeDp, fLinkBpc, colorCap);
+            rdna4fbprimary::effective30BitLinkBpc(canUpgradeLinkBpcLocked(), fLinkBpc, colorCap);
         const uint32_t mask = (attribute == kConnectionControllerColorDepth)
                                   ? rdna4fbprimary::controllerDepthsSupported(colorCap)
                                   : rdna4fbprimary::connectionColorDepthsSupported(sinkBpc, effLinkBpc);
@@ -1602,10 +1605,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::getAttributeForConnection(IOIndex connectI
     }
     if (attribute == kConnectionColorDepthsSupported) {
         const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
-        const bool canUpgradeDp = fActiveOutput.found && fActiveOutput.isDp;
         const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30BitLocked(), fLinkBpcCap);
         const uint8_t effLinkBpc =
-            rdna4fbprimary::effective30BitLinkBpc(canUpgradeDp, fLinkBpc, colorCap);
+            rdna4fbprimary::effective30BitLinkBpc(canUpgradeLinkBpcLocked(), fLinkBpc, colorCap);
         if (value) *value = rdna4fbprimary::connectionColorDepthsSupported(sinkBpc, effLinkBpc);
         IOLockUnlock(fFbLock);
         return kIOReturnSuccess;

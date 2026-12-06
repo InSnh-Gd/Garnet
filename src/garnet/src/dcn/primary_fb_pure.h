@@ -173,10 +173,16 @@ constexpr bool fb30_allowed(bool gateOn, uint8_t sinkMaxBpc, uint8_t linkBpc) {
 	return gateOn && sinkMaxBpc >= 10u && linkBpc >= 10u;
 }
 
-// On DP outputs where modeset can upgrade the link from GOP 8 bpc up to linkBpcCap,
+// True when modeset can upgrade link bpc from UEFI GOP 8 bpc up to linkBpcCap
+// (DisplayPort outputs and HDMI outputs, excluding DVI sinks).
+constexpr bool canUpgradeLinkBpc(bool outputFound, bool isDp, bool hdmiCapsValid, bool isHdmi) {
+	return outputFound && (isDp || !hdmiCapsValid || isHdmi);
+}
+
+// On outputs where modeset can upgrade the link from GOP 8 bpc up to linkBpcCap,
 // use linkBpcCap so 30-bit depth is advertised before the first 10-bit modeset.
-constexpr uint8_t effective30BitLinkBpc(bool canUpgradeDpLink, uint8_t activeLinkBpc, uint8_t linkBpcCap) {
-	if (canUpgradeDpLink) return linkBpcCap;
+constexpr uint8_t effective30BitLinkBpc(bool canUpgradeLink, uint8_t activeLinkBpc, uint8_t linkBpcCap) {
+	if (canUpgradeLink) return linkBpcCap;
 	return (activeLinkBpc < linkBpcCap) ? activeLinkBpc : linkBpcCap;
 }
 

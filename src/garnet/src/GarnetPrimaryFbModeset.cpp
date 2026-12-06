@@ -659,13 +659,20 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             fHdr10Gate, fCtaCaps, wantBpc, static_cast<int32_t>(depth), fHdrRequested);
 
         const rdna4hdmi::HdmiModePlan plan = rdna4dcn::planHdmiRuntimeMode(
-            timing, fHdmiCaps, fScdcProbe, wantBpc, wantHdr, /*dscBppX16=*/0u);
+            timing, fHdmiCaps, fScdcProbe, wantBpc, wantHdr, /*dscBppX16=*/0u,
+            /*allowSdrBpcFallback=*/true);
         if (plan.status != rdna4hdmi::HdmiPlanStatus::Ok) {
-            RDNA4LOG("primary-fb: HDMI plan rejected %ux%u@%u.%03uHz bpc=%u (planStatus=%u)",
+            RDNA4LOG("primary-fb: HDMI plan rejected %ux%u@%u.%03uHz bpc=%u hdr=%u (planStatus=%u)",
                      timing.width, timing.height, refreshMilliHz / 1000u, refreshMilliHz % 1000u,
-                     static_cast<unsigned>(wantBpc), static_cast<uint32_t>(plan.status));
+                     static_cast<unsigned>(wantBpc), wantHdr ? 1u : 0u,
+                     static_cast<uint32_t>(plan.status));
             drv->release();
             return kIOReturnUnsupported;
+        }
+        if (plan.bpc < wantBpc) {
+            RDNA4LOG("primary-fb: HDMI SDR %ux%u@%u.%03uHz fell back %u->%u bpc TMDS",
+                     timing.width, timing.height, refreshMilliHz / 1000u, refreshMilliHz % 1000u,
+                     static_cast<unsigned>(wantBpc), static_cast<unsigned>(plan.bpc));
         }
         if (needConsoleClear) {
             clearConsoleVram(clearBytes);

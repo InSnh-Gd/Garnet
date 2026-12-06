@@ -197,6 +197,22 @@ struct GuardState {
         return Action::SendAllow;
     }
 
+    // Remaining milliseconds (> 0) to re-arm the idle timer when on_idle_timer()
+    // returned Action::None because allow_deadline moved into the future (for
+    // example from a nested guard inside a timer callback). Returns 0 otherwise.
+    uint32_t pending_allow_rearm_ms(bool smuReady, uint64_t now) const {
+        if (kill_switch || !hw_enabled || faulted || late_disabled ||
+            !pending_allow || disallow_count > 0u || !hw_disallowed || !smuReady) {
+            return 0u;
+        }
+        if (now >= allow_deadline) return 0u;
+        const uint64_t maxRemNs = static_cast<uint64_t>(kGfxOffIdleDelayMs) * 1000000ull;
+        const uint64_t remNs = allow_deadline - now;
+        if (remNs >= maxRemNs) return kGfxOffIdleDelayMs;
+        const uint32_t remMs = static_cast<uint32_t>((remNs + 999999ull) / 1000000ull);
+        return (remMs != 0u) ? remMs : 1u;
+    }
+
     void commit(Action action, bool smuOk) {
         if (action == Action::SendDisallow) {
             if (smuOk) {

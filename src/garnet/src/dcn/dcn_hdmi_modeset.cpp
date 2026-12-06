@@ -255,9 +255,14 @@ rdna4hdmi::HdmiModePlan planHdmiRuntimeMode(const rdna4edidmodes::DetailedTiming
                                             const rdna4hdmiauto::ScdcProbe &scdc,
                                             uint8_t bpc,
                                             bool hdr10,
-                                            uint16_t dscBppX16) {
-    return rdna4hdmi::plan_hdmi_mode(target, caps, scdc, bpc, hdr10,
-                                     hdmiFrlLatchedOn() && hdmiFrlPhyReady(), dscBppX16);
+                                            uint16_t dscBppX16,
+                                            bool allowSdrBpcFallback) {
+    const bool allowFrl = hdmiFrlLatchedOn() && hdmiFrlPhyReady();
+    if (allowSdrBpcFallback) {
+        return rdna4hdmi::plan_hdmi_mode_with_sdr_fallback(
+            target, caps, scdc, bpc, hdr10, allowFrl, dscBppX16);
+    }
+    return rdna4hdmi::plan_hdmi_mode(target, caps, scdc, bpc, hdr10, allowFrl, dscBppX16);
 }
 
 rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,

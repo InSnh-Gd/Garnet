@@ -173,6 +173,7 @@ private:
 
     // Core & peer registration (GarnetPrimaryFbCore.cpp)
     bool                captureBootConsole();
+    bool                canUpgradeLinkBpcLocked() const;
     bool                allow30BitLocked() const;
     void                clearConsoleVram(uint32_t bytes);
     void                rebuildModeTableLocked();

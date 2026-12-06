@@ -846,12 +846,35 @@ int main() {
 			       "clearInstalledModes removes programmable modes while preserving base EDID modes");
 		}
 
-		// Effective 30-bit link bpc: DP modeset can upgrade from GOP 8 bpc up to linkBpcCap;
-		// non-DP stays clamped to min(activeLinkBpc, linkBpcCap).
+		// Effective 30-bit link bpc: DP and HDMI outputs can upgrade from GOP 8 bpc up to linkBpcCap;
+		// DVI and undetected outputs stay clamped to min(activeLinkBpc, linkBpcCap).
+		expect(canUpgradeLinkBpc(true, true, true, false), "DP output can upgrade link bpc");
+		expect(canUpgradeLinkBpc(true, false, true, true), "HDMI sink can upgrade link bpc");
+		expect(canUpgradeLinkBpc(true, false, false, false), "unparsed non-DP output stays upgradable");
+		expect(!canUpgradeLinkBpc(true, false, true, false), "DVI sink cannot upgrade link bpc");
+		expect(!canUpgradeLinkBpc(false, true, true, true), "missing output cannot upgrade link bpc");
 		expect_u("DP GOP 8 bpc allows 10 bpc upgrade cap", effective30BitLinkBpc(true, 8u, 10u), 10u);
 		expect_u("DP 12 bpc cap preserved", effective30BitLinkBpc(true, 8u, 12u), 12u);
-		expect_u("non-DP GOP 8 bpc stays 8 bpc", effective30BitLinkBpc(false, 8u, 10u), 8u);
-		expect_u("non-DP 10 bpc active clamped by cap", effective30BitLinkBpc(false, 10u, 8u), 8u);
+		expect_u("non-upgradable GOP 8 bpc stays 8 bpc", effective30BitLinkBpc(false, 8u, 10u), 8u);
+		expect_u("non-upgradable 10 bpc active clamped by cap", effective30BitLinkBpc(false, 10u, 8u), 8u);
+		{
+			// 10-bit HDMI sink booted at 8-bpc must advertise and accept 10-bpc on kConnectionColorDepthsSupported.
+			const bool hdmiUp = canUpgradeLinkBpc(true, false, true, true);
+			const uint8_t hdmiEff = effective30BitLinkBpc(hdmiUp, 8u, gatedColorLinkBpcCap(true, 10u));
+			const uint32_t hdmiMask = connectionColorDepthsSupported(10u, hdmiEff);
+			expect_u("10-bit HDMI sink booted at 8 bpc advertises 8+10 bpc",
+			         hdmiMask, kRgbBpcBits8 | kRgbBpcBits10);
+			expect(connectionColorDepthRequestAllowed(kRgbBpcBits10, hdmiMask),
+			       "10-bit HDMI sink accepts 10-bpc kConnectionColorDepthsSupported request");
+
+			// DVI sink stays 8-bpc only and rejects 10-bpc requests.
+			const bool dviUp = canUpgradeLinkBpc(true, false, true, false);
+			const uint8_t dviEff = effective30BitLinkBpc(dviUp, 8u, gatedColorLinkBpcCap(false, 10u));
+			const uint32_t dviMask = connectionColorDepthsSupported(10u, dviEff);
+			expect_u("DVI sink booted at 8 bpc advertises 8 bpc only", dviMask, kRgbBpcBits8);
+			expect(!connectionColorDepthRequestAllowed(kRgbBpcBits10, dviMask),
+			       "DVI sink rejects 10-bpc kConnectionColorDepthsSupported request");
+		}
 
 		// Privileged OSData HDR metadata payload classification (exact 64B apply, 0B/false clear, reject others).
 		expect(classifyHdrMetaPayload(true, 64u, false) == HdrMetaPayloadAction::Apply,

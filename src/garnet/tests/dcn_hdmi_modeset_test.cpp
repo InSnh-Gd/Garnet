@@ -393,6 +393,50 @@ void test_hdmi_rate_selector_all_modes() {
 	const auto caps32g = make_hdmi21_caps(4u, 600000u);
 	expect(plan_hdmi_mode(t4k120, caps32g, scdcOk, 10u, true, true).status == HdmiPlanStatus::ExceedsLinkBandwidth,
 	       "4K120 10bpc rejected on 32G FRL sink");
+
+	// 8. SDR 10->8 bpc TMDS fallback when 10-bpc exceeds TMDS/SCDC ceiling (HDR10 stays strictly fail-closed)
+	const auto p4k60Sdr10Fb = plan_hdmi_mode_with_sdr_fallback(t4k60, caps21, scdcOk, 10u, false, false);
+	expect(p4k60Sdr10Fb.status == HdmiPlanStatus::Ok &&
+	       p4k60Sdr10Fb.transport == HdmiTransport::HdmiTmds &&
+	       p4k60Sdr10Fb.bpc == 8u && !p4k60Sdr10Fb.hdr10 &&
+	       p4k60Sdr10Fb.scrambling && p4k60Sdr10Fb.scdcTmdsConfig == 0x03u,
+	       "HDMI 2.0 4K60 SDR 10-bpc falls back cleanly to 8-bpc scrambled TMDS when FRL disabled");
+
+	rdna4hdmiauto::HdmiSinkCaps caps14 {};
+	caps14.valid = true;
+	caps14.isHdmi = true;
+	caps14.hasHfVsdb = false;
+	caps14.scdcPresent = false;
+	caps14.maxTmdsClockKhz = 340000u;
+	caps14.maxFrlRateCode = 0u;
+	const auto t4k30 = make_timing(3840u, 2160u, 560u, 90u, 297000000ULL);
+	const auto p4k30Sdr10Fb = plan_hdmi_mode_with_sdr_fallback(t4k30, caps14, noScdc, 10u, false, false);
+	expect(p4k30Sdr10Fb.status == HdmiPlanStatus::Ok &&
+	       p4k30Sdr10Fb.transport == HdmiTransport::HdmiTmds &&
+	       p4k30Sdr10Fb.bpc == 8u && !p4k30Sdr10Fb.scrambling &&
+	       p4k30Sdr10Fb.scdcTmdsConfig == 0x00u,
+	       "HDMI 1.4 4K30 SDR 10-bpc falls back cleanly to 8-bpc TMDS");
+
+	// HDMI 2.0 4K30 without readable SCDC (371.25 MHz 10-bpc > 340 MHz) falls back to 297 MHz 8-bpc TMDS
+	const auto p4k30NoScdcFb = plan_hdmi_mode_with_sdr_fallback(t4k30, caps21, noScdc, 10u, false, false);
+	expect(p4k30NoScdcFb.status == HdmiPlanStatus::Ok && p4k30NoScdcFb.bpc == 8u && !p4k30NoScdcFb.scrambling,
+	       "HDMI 2.0 4K30 SDR 10-bpc without SCDC falls back to 8-bpc TMDS");
+
+	// Lower-clock SDR 10-bpc mode that fits within TMDS stays at 10-bpc (no unnecessary fallback)
+	const auto p1080Sdr10 = plan_hdmi_mode_with_sdr_fallback(t1080p60, caps21, scdcOk, 10u, false, false);
+	expect(p1080Sdr10.status == HdmiPlanStatus::Ok && p1080Sdr10.transport == HdmiTransport::HdmiTmds &&
+	       p1080Sdr10.bpc == 10u,
+	       "1080p60 SDR 10-bpc stays at 10-bpc TMDS without falling back");
+
+	// HDR10 must NEVER fall back to 8-bpc when FRL is disabled
+	const auto p4k60HdrNoFb = plan_hdmi_mode_with_sdr_fallback(t4k60, caps21, scdcOk, 10u, true, false);
+	expect(p4k60HdrNoFb.status == HdmiPlanStatus::FrlDisabled,
+	       "4K60 HDR10 10-bpc remains strictly fail-closed when FRL disabled");
+
+	// Mode exceeding even 8-bpc TMDS (4K120 @ 1188 MHz) still rejects when FRL disabled
+	const auto p4k120NoFb = plan_hdmi_mode_with_sdr_fallback(t4k120, caps21, scdcOk, 10u, false, false);
+	expect(p4k120NoFb.status == HdmiPlanStatus::FrlDisabled,
+	       "4K120 SDR still fails closed when even 8-bpc exceeds TMDS ceiling");
 }
 
 void test_cta_infoframe_packers() {

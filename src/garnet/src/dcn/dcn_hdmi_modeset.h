@@ -23,7 +23,8 @@ rdna4hdmi::HdmiModePlan planHdmiRuntimeMode(const rdna4edidmodes::DetailedTiming
                                             const rdna4hdmiauto::ScdcProbe &scdc,
                                             uint8_t bpc,
                                             bool hdr10,
-                                            uint16_t dscBppX16 = 0u);
+                                            uint16_t dscBppX16 = 0u,
+                                            bool allowSdrBpcFallback = false);
 
 // Execute a runtime HDMI refresh-rate / transport switch on bound DCN 4.01 hardware
 // under a display transaction, with automatic rollback on FRL training or timing failure.

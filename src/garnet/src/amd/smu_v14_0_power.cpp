@@ -181,6 +181,7 @@ void gfxoff_idle_timer_cb(OSObject *, IOTimerEventSource *sender) {
     }
 
     GfxOffNotify notify {};
+    uint32_t rearmMs = 0u;
     {
         SmuSeq seq;
         if (!seq.held) return;
@@ -190,11 +191,17 @@ void gfxoff_idle_timer_cb(OSObject *, IOTimerEventSource *sender) {
             gGfxOffSmu->gfxoff.pending_allow = false;
             return;
         }
+        const uint64_t now = power_now_ns();
         const rdna4gfxoff::Action act =
-            gGfxOffSmu->gfxoff.on_idle_timer(gGfxOffDev->smuOnline, power_now_ns());
+            gGfxOffSmu->gfxoff.on_idle_timer(gGfxOffDev->smuOnline, now);
         if (act == rdna4gfxoff::Action::SendAllow) {
             (void)gfxoff_send_allow_locked(*gGfxOffDev, *gGfxOffSmu, &notify);
+        } else {
+            rearmMs = gGfxOffSmu->gfxoff.pending_allow_rearm_ms(gGfxOffDev->smuOnline, now);
         }
+    }
+    if (rearmMs != 0u && sender) {
+        (void)sender->setTimeoutMS(rearmMs);
     }
     gfxoff_flush_notify(notify);
 }
@@ -208,11 +215,14 @@ void gfxoff_sync_timer(SMUContext &smu) {
     IOLock *tl = __atomic_load_n(&gGfxOffTimerLock, __ATOMIC_ACQUIRE);
     if (!tl) return;
     IOTimerEventSource *timer = nullptr;
+    IOWorkLoop         *wl    = nullptr;
     bool wantArm = false;
     IOLockLock(tl);
-    if (gGfxOffTimer) {
+    if (gGfxOffTimer && gGfxOffWL) {
         timer = gGfxOffTimer;
+        wl    = gGfxOffWL;
         timer->retain();
+        wl->retain();
         {
             SmuSeq seq;
             if (seq.held && gGfxOffSmu == &smu && gGfxOffDev != nullptr) {
@@ -231,6 +241,9 @@ void gfxoff_sync_timer(SMUContext &smu) {
             timer->cancelTimeout();
         }
         timer->release();
+    }
+    if (wl) {
+        wl->release();
     }
 }
 

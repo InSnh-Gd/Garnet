@@ -328,6 +328,24 @@ inline HdmiModePlan plan_hdmi_mode(const rdna4edidmodes::DetailedTiming &timing,
 	return p;
 }
 
+// Plan an HDMI mode, falling back to 8-bpc TMDS for SDR requests when >8-bpc exceeds
+// TMDS/SCDC link limits (e.g. HDMI 2.0 4K60 or HDMI 1.4 4K30). HDR10 requests stay
+// strictly fail-closed at >=10 bpc.
+inline HdmiModePlan plan_hdmi_mode_with_sdr_fallback(const rdna4edidmodes::DetailedTiming &timing,
+                                                     const rdna4hdmiauto::HdmiSinkCaps &caps,
+                                                     const rdna4hdmiauto::ScdcProbe &scdc,
+                                                     uint8_t bpc,
+                                                     bool hdr10,
+                                                     bool allowFrl,
+                                                     uint16_t dscBppX16 = 0u) {
+	const HdmiModePlan primary = plan_hdmi_mode(timing, caps, scdc, bpc, hdr10, allowFrl, dscBppX16);
+	if (primary.status == HdmiPlanStatus::Ok || hdr10 || bpc <= 8u) {
+		return primary;
+	}
+	const HdmiModePlan sdr8 = plan_hdmi_mode(timing, caps, scdc, 8u, false, allowFrl, dscBppX16);
+	return (sdr8.status == HdmiPlanStatus::Ok) ? sdr8 : primary;
+}
+
 // ---- CTA-861 AVI InfoFrame & HDR10 Static Metadata InfoFrame packers ----
 
 enum class HdmiPixelEncoding : uint8_t {
