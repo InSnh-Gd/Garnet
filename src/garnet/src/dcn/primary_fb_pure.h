@@ -13,6 +13,9 @@ namespace rdna4fbprimary {
 
 constexpr size_t kMaxInstalledModes = 256u;
 constexpr uint32_t kDetailedTimingModeIdBit = 0x80000000u;
+// Positive non-colliding sibling mode ID flag for built-in DisplayID / CVT-RB2 HDR10 modes
+// (bit 31 stays 0 so it never collides with CoreDisplay's 0x80000000|... installed IDs).
+constexpr uint32_t kBuiltinHdrModeFlag = 0x00010000u;
 
 // IOGraphicsTypes.h kConnectionColorMode / kConnectionColorModesSupported values.
 constexpr uint32_t kColorModeReserved = 0x00000000u;
@@ -63,6 +66,7 @@ struct ModeTable {
 	uint16_t imageWidthMm;
 	uint16_t imageHeightMm;
 	bool fromEdid;
+	bool allowBuiltinHdr10;
 };
 
 struct ModeInfoSummary {
@@ -284,6 +288,63 @@ constexpr TimingColorInfo timingColorInfoForBpc(uint8_t bpc, bool hdrActive = fa
 		hdrActive ? uint16_t(0x0100u) : uint16_t(0x0002u), // kIOColorimetryBT2020 : kIOColorimetrysRGB
 		hdrActive ? uint16_t(0x0002u) : uint16_t(0x0001u), // kIODynamicRangeHDR10 : kIODynamicRangeSDR
 	};
+}
+
+// Built-in driver timing numLinks and wire colorimetry matching CoreDisplay expectations:
+// >165 MHz requires numLinks=2; DP uses NativeRGB (0x0001) for SDR/HDR10 while HDMI uses
+// BT709 (0x0080) for SDR and BT2020 (0x0100) for HDR10.
+constexpr uint32_t builtinTimingNumLinks(uint64_t pixelClockHz) {
+	return (pixelClockHz > 165000000ULL) ? 2u : 1u;
+}
+
+constexpr TimingColorInfo builtinTimingColorInfo(uint8_t effBpc, bool isDp, bool hdr10) {
+	if (hdr10) {
+		return TimingColorInfo {
+			0x0001u,                                       // kIOPixelEncodingRGB444
+			0x0004u,                                       // kIOBitsPerColorComponent10
+			isDp ? uint16_t(0x0001u) : uint16_t(0x0100u),  // NativeRGB (DP) : BT2020 (HDMI)
+			0x0002u,                                       // kIODynamicRangeHDR10
+		};
+	}
+	const uint16_t bpcMask = (effBpc >= 12u) ? 0x0008u
+	                       : (effBpc >= 10u) ? 0x0004u
+	                       : (effBpc <= 6u)  ? 0x0001u
+	                                         : 0x0002u;
+	return TimingColorInfo {
+		0x0001u,                                           // kIOPixelEncodingRGB444
+		bpcMask,
+		isDp ? uint16_t(0x0001u) : uint16_t(0x0080u),      // NativeRGB (DP) : BT709 (HDMI)
+		0x0001u,                                           // kIODynamicRangeSDR
+	};
+}
+
+// Gate built-in HDR10 sibling mode IDs strictly on HDR10 caps, 30-bit depth, and >=10 bpc sink/link.
+constexpr bool allowBuiltinHdr10ForCaps(bool hdrAdvOn, bool hdr10Gate, bool allow30,
+                                        const rdna4edidmodes::CtaColorCaps &cta,
+                                        uint8_t sinkMaxBpc, uint8_t linkBpcCap) {
+	const uint8_t effBpc = (sinkMaxBpc < linkBpcCap) ? sinkMaxBpc : linkBpcCap;
+	return hdrAdvOn && hdr10Gate && allow30 && ctaHdr10Supported(cta) && effBpc >= 10u;
+}
+
+// Only emit built-in HDR10 siblings for DisplayID and synthesized CVT-RB2 modes (timings CoreDisplay
+// does not install from EDID Block 0/1 CTA into 0x80001xxx).
+constexpr bool modeEligibleForBuiltinHdr10(const rdna4edidmodes::DetailedTiming &dt) {
+	return dt.source == rdna4edidmodes::SourceDisplayId ||
+	       dt.source == rdna4edidmodes::SourceCvtRb2;
+}
+
+constexpr bool isBuiltinHdr10ModeId(uint32_t uid) {
+	return (uid & kDetailedTimingModeIdBit) == 0u &&
+	       (uid & kBuiltinHdrModeFlag) != 0u &&
+	       (uid & ~kBuiltinHdrModeFlag) != 0u;
+}
+
+constexpr uint32_t builtinHdr10SiblingId(uint32_t baseModeId) {
+	return baseModeId | kBuiltinHdrModeFlag;
+}
+
+constexpr uint32_t builtinHdr10BaseId(uint32_t hdrModeId) {
+	return hdrModeId & ~kBuiltinHdrModeFlag;
 }
 
 // Pure capability masks for IODisplayTimingRangeV2 ("IOFBTimingRange") matching IOGraphicsTypes.h.
@@ -1120,9 +1181,11 @@ inline void buildModeTable(const uint8_t *edidBytes, size_t edidLen,
                            bool sameSizeOnly = false,
                            bool synthesizeRefreshSteps = false,
                            bool capToFramebuffer = true,
-                           uint64_t maxApertureBytes = 0ull) {
+                           uint64_t maxApertureBytes = 0ull,
+                           bool allowBuiltinHdr10 = false) {
 	if (!out) return;
 	memset(out, 0, sizeof(*out));
+	out->allowBuiltinHdr10 = allowBuiltinHdr10;
 	out->consoleWidth = consoleW ? consoleW : 1920u;
 	out->consoleHeight = consoleH ? consoleH : 1080u;
 	out->consoleRowBytes = (consoleRowBytes >= out->consoleWidth * 4u)
@@ -1196,9 +1259,56 @@ inline bool installedModeForId(const ModeTable &t, int32_t modeId, InstalledMode
 	return false;
 }
 
+inline bool findBuiltinHdr10Mode(const ModeTable &t, uint32_t uid,
+                                 rdna4edidmodes::DetailedTiming *out,
+                                 uint32_t *outIdx = nullptr) {
+	if (!t.allowBuiltinHdr10 || !isBuiltinHdr10ModeId(uid)) return false;
+	const uint32_t baseId = builtinHdr10BaseId(uid);
+	for (size_t i = 0u; i < t.list.count; ++i) {
+		if (t.list.modes[i].modeId == baseId) {
+			if (!modeEligibleForBuiltinHdr10(t.list.modes[i].timing)) return false;
+			if (out) *out = t.list.modes[i].timing;
+			if (outIdx) *outIdx = static_cast<uint32_t>(i);
+			return true;
+		}
+	}
+	return false;
+}
+
+inline size_t displayModeCount(const ModeTable &t) {
+	size_t count = t.list.count;
+	if (!t.allowBuiltinHdr10) return count;
+	for (size_t i = 0u; i < t.list.count; ++i) {
+		const uint32_t id = t.list.modes[i].modeId;
+		if (id != 0u && (id & (kDetailedTimingModeIdBit | kBuiltinHdrModeFlag)) == 0u &&
+		    modeEligibleForBuiltinHdr10(t.list.modes[i].timing)) {
+			++count;
+		}
+	}
+	return count;
+}
+
+inline size_t copyDisplayModeIds(const ModeTable &t, int32_t *outIds, size_t maxOut) {
+	if (!outIds || maxOut == 0u) return 0u;
+	size_t written = 0u;
+	for (size_t i = 0u; i < t.list.count && written < maxOut; ++i) {
+		outIds[written++] = static_cast<int32_t>(t.list.modes[i].modeId);
+	}
+	if (!t.allowBuiltinHdr10) return written;
+	for (size_t i = 0u; i < t.list.count && written < maxOut; ++i) {
+		const uint32_t id = t.list.modes[i].modeId;
+		if (id != 0u && (id & (kDetailedTimingModeIdBit | kBuiltinHdrModeFlag)) == 0u &&
+		    modeEligibleForBuiltinHdr10(t.list.modes[i].timing)) {
+			outIds[written++] = static_cast<int32_t>(builtinHdr10SiblingId(id));
+		}
+	}
+	return written;
+}
+
 inline bool modeIsHdr10(const ModeTable &t, int32_t modeId) {
 	InstalledMode im {};
-	return installedModeForId(t, modeId, &im) && im.isHdr10();
+	if (installedModeForId(t, modeId, &im)) return im.isHdr10();
+	return findBuiltinHdr10Mode(t, static_cast<uint32_t>(modeId), nullptr, nullptr);
 }
 
 inline bool modeForId(const ModeTable &t, int32_t modeId,
@@ -1213,6 +1323,7 @@ inline bool modeForId(const ModeTable &t, int32_t modeId,
 			return true;
 		}
 	}
+	if (findBuiltinHdr10Mode(t, uid, out, outIdx)) return true;
 	for (size_t i = 0u; i < t.installedCount; ++i) {
 		if (t.installed[i].modeId == uid) {
 			if (out) *out = t.installed[i].timing;
@@ -1232,6 +1343,8 @@ inline bool modeInfoForId(const ModeTable &t, int32_t modeId, ModeInfoSummary *o
 
 	InstalledMode im {};
 	const bool isInstalled = installedModeForId(t, modeId, &im);
+	const bool isBuiltinHdr = !isInstalled &&
+	                          findBuiltinHdr10Mode(t, static_cast<uint32_t>(modeId), nullptr, nullptr);
 
 	*out = ModeInfoSummary {};
 	out->nominalWidth = m.width;
@@ -1242,10 +1355,10 @@ inline bool modeInfoForId(const ModeTable &t, int32_t modeId, ModeInfoSummary *o
 	out->imageHeightMm = t.imageHeightMm;
 	// Valid | Safe (0x3); Default (0x4) only on activeModeId (never HDR10); Native (0x02000000) on preferred/console match.
 	out->flags = 0x3u;
-	if (!isInstalled && static_cast<uint32_t>(modeId) == t.activeModeId) {
+	if (!isInstalled && !isBuiltinHdr && static_cast<uint32_t>(modeId) == t.activeModeId) {
 		out->flags |= 0x4u;
 	}
-	if (m.preferred || (!isInstalled && t.fromEdid && idx == 0u) ||
+	if (m.preferred || (!isInstalled && !isBuiltinHdr && t.fromEdid && idx == 0u) ||
 	    (m.width == t.consoleWidth && m.height == t.consoleHeight)) {
 		out->flags |= 0x02000000u;
 	}

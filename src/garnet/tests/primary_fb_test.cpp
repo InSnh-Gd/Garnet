@@ -1210,6 +1210,216 @@ int main() {
 		expect_u("EDID base cm height -> mm", cmMi.imageHeightMm, 340u);
 	}
 
+	// Built-in HDR10 sibling mode IDs for DisplayID 2.0 (4K@160Hz) and synthesized CVT-RB2 (4K@144Hz):
+	// positive non-colliding IDs (bit 31 = 0), strictly gated on HDR10 caps + 30-bit depth,
+	// never marking HDR10 siblings Default, with exact DP/HDMI colorimetry and >165 MHz numLinks=2.
+	{
+		uint8_t edid3[384] {};
+		static constexpr uint8_t kHdr[8] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
+		std::memcpy(edid3, kHdr, 8);
+		edid3[18] = 1; edid3[19] = 4;
+		edid3[20] = 0xb5u; // Digital DP, 10 bpc
+		edid3[126] = 2u;   // 2 extension blocks: CTA (block 1) + DisplayID 2.0 (block 2)
+		// Block 0 DTD #0 (preferred): 3840x2160@60 (533.25 MHz)
+		uint8_t *d0 = edid3 + 54;
+		const uint16_t clk4k60 = 53325u;
+		d0[0] = static_cast<uint8_t>(clk4k60 & 0xffu); d0[1] = static_cast<uint8_t>(clk4k60 >> 8);
+		d0[2] = 3840u & 0xffu; d0[3] = 160u & 0xffu; d0[4] = ((3840u >> 8) << 4) | (160u >> 8);
+		d0[5] = 2160u & 0xffu; d0[6] = 62u & 0xffu;  d0[7] = ((2160u >> 8) << 4) | (62u >> 8);
+		d0[8] = 48u; d0[9] = 32u; d0[10] = (3u << 4) | 5u; d0[17] = 0x1au;
+		// Block 0 Range Limits (0xFD): 48..160 Hz, maxH = 352 kHz, maxClk = 1600 MHz
+		uint8_t *rl = edid3 + 72;
+		rl[3] = 0xfdu; rl[4] = 0x0cu; rl[5] = 48u; rl[6] = 160u;
+		rl[7] = 30u;   rl[8] = 97u;   rl[9] = 160u;
+		fix_checksum(edid3);
+
+		// Block 1 CTA-861: VIC 118 (4K@120Hz) + BT.2020 RGB + HDR10 Static Metadata (PQ + SMD Type 1).
+		uint8_t *cta = edid3 + 128;
+		cta[0] = 0x02u; cta[1] = 0x03u; cta[3] = 0xf1u;
+		size_t p = 4u;
+		cta[p++] = 0x41u; cta[p++] = 118u;                                   // Video DB: VIC 118
+		cta[p++] = 0xe3u; cta[p++] = 0x05u; cta[p++] = 0xc0u; cta[p++] = 0u; // Colorimetry DB: BT2020 RGB
+		cta[p++] = 0xe6u; cta[p++] = 0x06u; cta[p++] = 0x05u; cta[p++] = 0x01u;
+		cta[p++] = 0x60u; cta[p++] = 0x60u; cta[p++] = 0x04u;                // HDR SMD DB: PQ + SMD1
+		cta[2] = static_cast<uint8_t>(p);
+		fix_checksum(cta);
+
+		// Block 2 DisplayID 2.0 Type VII (0x22): 3840x2160@160Hz (1408 MHz = 4000*2200*160).
+		uint8_t *did = edid3 + 256;
+		did[0] = 0x70u; did[1] = 0x20u; did[2] = 23u; did[3] = 0x05u; did[4] = 0x00u;
+		did[5] = 0x22u; did[6] = 0x02u; did[7] = 20u;
+		const uint32_t pclkUnits = 1408000u - 1u;
+		did[8]  = static_cast<uint8_t>(pclkUnits & 0xffu);
+		did[9]  = static_cast<uint8_t>((pclkUnits >> 8) & 0xffu);
+		did[10] = static_cast<uint8_t>((pclkUnits >> 16) & 0xffu);
+		did[11] = 0x04u; // progressive
+		const uint32_t wM1 = 3839u, hbM1 = 159u, hsoPol = 47u | 0x8000u, hswM1 = 31u;
+		const uint32_t hM1 = 2159u, vbM1 = 39u,  vsoPol = 2u,            vswM1 = 4u;
+		did[12] = wM1 & 0xffu;    did[13] = (wM1 >> 8) & 0xffu;
+		did[14] = hbM1 & 0xffu;   did[15] = (hbM1 >> 8) & 0xffu;
+		did[16] = hsoPol & 0xffu; did[17] = (hsoPol >> 8) & 0xffu;
+		did[18] = hswM1 & 0xffu;  did[19] = (hswM1 >> 8) & 0xffu;
+		did[20] = hM1 & 0xffu;    did[21] = (hM1 >> 8) & 0xffu;
+		did[22] = vbM1 & 0xffu;   did[23] = (vbM1 >> 8) & 0xffu;
+		did[24] = vsoPol & 0xffu; did[25] = (vsoPol >> 8) & 0xffu;
+		did[26] = vswM1 & 0xffu;  did[27] = (vswM1 >> 8) & 0xffu;
+		uint32_t innerSum = 0u;
+		for (size_t k = 1u; k < 28u; ++k) innerSum += did[k];
+		did[28] = static_cast<uint8_t>((256u - (innerSum & 0xffu)) & 0xffu);
+		fix_checksum(did);
+
+		rdna4edidmodes::CtaColorCaps ctaCaps {};
+		rdna4edidmodes::parseCtaColorCaps(edid3, sizeof(edid3), &ctaCaps);
+		const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(edid3, sizeof(edid3));
+		expect_u("3-block EDID reports 10 bpc", sinkBpc, 10u);
+		expect(ctaHdr10Supported(ctaCaps), "3-block EDID parses CTA HDR10 caps");
+
+		// Capability gate matrix: only full HDR10 + 30-bit + >=10 bpc enables built-in HDR10 siblings.
+		const rdna4edidmodes::CtaColorCaps sdrCta {};
+		rdna4edidmodes::CtaColorCaps noPqCta = ctaCaps; noPqCta.eotfMask = 0x01u;
+		rdna4edidmodes::CtaColorCaps noBtCta = ctaCaps; noBtCta.bt2020rgb = false;
+		rdna4edidmodes::CtaColorCaps noSmdCta = ctaCaps; noSmdCta.smdMask = 0u;
+		expect(allowBuiltinHdr10ForCaps(true, true, true, ctaCaps, 10u, 10u),
+		       "allowBuiltinHdr10ForCaps enables when all HDR10 + 30-bit gates pass");
+		expect(!allowBuiltinHdr10ForCaps(true, true, true, sdrCta, 10u, 10u),
+		       "10-bit SDR-only sink emits 0 built-in HDR10 siblings");
+		expect(!allowBuiltinHdr10ForCaps(true, true, true, noPqCta, 10u, 10u),
+		       "missing PQ EOTF emits 0 built-in HDR10 siblings");
+		expect(!allowBuiltinHdr10ForCaps(true, true, true, noBtCta, 10u, 10u),
+		       "missing BT.2020 RGB emits 0 built-in HDR10 siblings");
+		expect(!allowBuiltinHdr10ForCaps(true, true, true, noSmdCta, 10u, 10u),
+		       "missing SMD Type 1 emits 0 built-in HDR10 siblings");
+		expect(!allowBuiltinHdr10ForCaps(true, true, true, ctaCaps, 8u, 10u),
+		       "8-bit sink emits 0 built-in HDR10 siblings");
+		expect(!allowBuiltinHdr10ForCaps(true, true, true, ctaCaps, 10u, 8u),
+		       "garnet-linkbpc=8 emits 0 built-in HDR10 siblings");
+		expect(!allowBuiltinHdr10ForCaps(true, true, false, ctaCaps, 10u, 10u),
+		       "garnet-fb30=0 emits 0 built-in HDR10 siblings");
+		expect(!allowBuiltinHdr10ForCaps(false, true, true, ctaCaps, 10u, 10u),
+		       "garnet-hdradv=0 emits 0 built-in HDR10 siblings");
+		expect(!allowBuiltinHdr10ForCaps(true, false, true, ctaCaps, 10u, 10u),
+		       "garnet-hdr10=0 emits 0 built-in HDR10 siblings");
+
+		ModeTable hdrTbl {};
+		buildModeTable(edid3, sizeof(edid3), 3840u, 2160u, 3840u * 4u, &hdrTbl,
+		               1600000000ULL, /*sameSizeOnly=*/false, /*synthesizeRefreshSteps=*/true,
+		               /*capToFramebuffer=*/true, kMaxFullBarConsoleApertureBytes,
+		               /*allowBuiltinHdr10=*/true);
+
+		uint32_t idEdid60 = 0u, idVic120 = 0u, idDid160 = 0u, idCvt144 = 0u;
+		size_t eligibleCount = 0u;
+		for (size_t i = 0u; i < hdrTbl.list.count; ++i) {
+			const auto &m = hdrTbl.list.modes[i];
+			if (modeEligibleForBuiltinHdr10(m.timing)) ++eligibleCount;
+			const uint32_t hz = m.timing.refreshMilliHz();
+			if (m.timing.source == rdna4edidmodes::SourceEdid && hz >= 59000u && hz <= 61000u) idEdid60 = m.modeId;
+			if (m.timing.source == rdna4edidmodes::SourceCtaVic && hz >= 119000u && hz <= 121000u) idVic120 = m.modeId;
+			if (m.timing.source == rdna4edidmodes::SourceDisplayId && hz >= 159000u && hz <= 161000u) idDid160 = m.modeId;
+			if (m.timing.source == rdna4edidmodes::SourceCvtRb2 && hz >= 143000u && hz <= 145000u) idCvt144 = m.modeId;
+		}
+		expect(idEdid60 != 0u && idVic120 != 0u && idDid160 != 0u && idCvt144 != 0u,
+		       "3-block EDID table contains 4K@60 (EDID), 4K@120 (CTA VIC), 4K@160 (DisplayID), and 4K@144 (CVT-RB2)");
+
+		const size_t totalCnt = displayModeCount(hdrTbl);
+		expect_u("displayModeCount = base + eligible DisplayID/CVT-RB2 HDR10 siblings",
+		         totalCnt, hdrTbl.list.count + eligibleCount);
+
+		int32_t ids[128] {};
+		const size_t copied = copyDisplayModeIds(hdrTbl, ids, 128u);
+		expect_u("copyDisplayModeIds writes exact displayModeCount entries", copied, totalCnt);
+		bool sawHdr160 = false, sawHdr144 = false, sawHdr60 = false, sawHdr120 = false, allPositiveUnique = true;
+		for (size_t i = 0u; i < copied; ++i) {
+			if (ids[i] <= 0 || (static_cast<uint32_t>(ids[i]) & kDetailedTimingModeIdBit) != 0u) {
+				allPositiveUnique = false;
+			}
+			for (size_t j = i + 1u; j < copied; ++j) {
+				if (ids[i] == ids[j]) allPositiveUnique = false;
+			}
+			if (static_cast<uint32_t>(ids[i]) == builtinHdr10SiblingId(idDid160)) sawHdr160 = true;
+			if (static_cast<uint32_t>(ids[i]) == builtinHdr10SiblingId(idCvt144)) sawHdr144 = true;
+			if (static_cast<uint32_t>(ids[i]) == builtinHdr10SiblingId(idEdid60)) sawHdr60 = true;
+			if (static_cast<uint32_t>(ids[i]) == builtinHdr10SiblingId(idVic120)) sawHdr120 = true;
+		}
+		expect(allPositiveUnique, "all built-in SDR and HDR10 mode IDs are positive, unique, and bit31=0");
+		expect(sawHdr160 && sawHdr144, "4K@160Hz (DisplayID) and 4K@144Hz (CVT-RB2) emit HDR10 sibling IDs");
+		expect(!sawHdr60 && !sawHdr120, "Block 0 EDID and Block 1 CTA VIC modes do NOT emit duplicate built-in HDR10 siblings");
+
+		// Probe non-eligible sibling IDs: must fail closed across all lookup helpers.
+		const int32_t badEdidHdr = static_cast<int32_t>(builtinHdr10SiblingId(idEdid60));
+		const int32_t badVicHdr  = static_cast<int32_t>(builtinHdr10SiblingId(idVic120));
+		expect(!modeForId(hdrTbl, badEdidHdr, nullptr) && !modeIsHdr10(hdrTbl, badEdidHdr) &&
+		       !modeForId(hdrTbl, badVicHdr, nullptr) && !modeIsHdr10(hdrTbl, badVicHdr),
+		       "non-DisplayID/non-CVT sibling IDs fail closed");
+
+		// Verify 4K@160Hz and 4K@144Hz HDR10 sibling pairing (geometry match + flags + depth + pixelSpec).
+		const uint32_t checkPairs[2] = { idDid160, idCvt144 };
+		for (uint32_t baseId : checkPairs) {
+			const int32_t sdrId = static_cast<int32_t>(baseId);
+			const int32_t hdrId = static_cast<int32_t>(builtinHdr10SiblingId(baseId));
+			expect(!modeIsHdr10(hdrTbl, sdrId) && modeIsHdr10(hdrTbl, hdrId),
+			       "built-in SDR base is non-HDR10 and sibling is HDR10");
+
+			TimingSpec tsSdr {}, tsHdr {};
+			expect(timingSpecForMode(hdrTbl, sdrId, &tsSdr) && timingSpecForMode(hdrTbl, hdrId, &tsHdr),
+			       "timingSpecForMode resolves both SDR base and HDR10 sibling");
+			expect(tsSdr.pixelClockHz == tsHdr.pixelClockHz &&
+			       tsSdr.hActive == tsHdr.hActive && tsSdr.hBlank == tsHdr.hBlank &&
+			       tsSdr.hSyncOffset == tsHdr.hSyncOffset && tsSdr.hSyncWidth == tsHdr.hSyncWidth &&
+			       tsSdr.vActive == tsHdr.vActive && tsSdr.vBlank == tsHdr.vBlank &&
+			       tsSdr.vSyncOffset == tsHdr.vSyncOffset && tsSdr.vSyncWidth == tsHdr.vSyncWidth &&
+			       tsSdr.hPositive == tsHdr.hPositive && tsSdr.vPositive == tsHdr.vPositive,
+			       "HDR10 sibling timing is bit-identical to SDR base for DetailedTimingsEqual");
+			expect_u("4K high-refresh built-in timing uses numLinks=2", builtinTimingNumLinks(tsHdr.pixelClockHz), 2u);
+
+			ModeInfoSummary miHdr {};
+			expect(modeInfoForId(hdrTbl, hdrId, &miHdr, /*allow30=*/true),
+			       "modeInfoForId resolves HDR10 sibling");
+			expect_u("HDR10 sibling nominalWidth = 3840", miHdr.nominalWidth, 3840u);
+			expect_u("HDR10 sibling nominalHeight = 2160", miHdr.nominalHeight, 2160u);
+			expect_u("HDR10 sibling maxDepthIndex = 1", miHdr.maxDepthIndex, 1u);
+			expect((miHdr.flags & 0x4u) == 0u, "HDR10 sibling NEVER sets kDisplayModeDefaultFlag");
+			expect((miHdr.flags & 0x02000000u) != 0u, "native 4K HDR10 sibling sets kDisplayModeNativeFlag");
+
+			PixelSpec pxHdr {};
+			expect(pixelSpecForMode(hdrTbl, hdrId, 1, true, &pxHdr, /*allow30=*/true) &&
+			       pxHdr.bitsPerComponent == 10u && pxHdr.activeWidth == 3840u && pxHdr.activeHeight == 2160u,
+			       "pixelSpecForMode accepts 10-bit depth=1 on HDR10 sibling");
+		}
+		expect_u("<=165 MHz built-in timing uses numLinks=1", builtinTimingNumLinks(148500000ULL), 1u);
+		expect_u("165 MHz exact boundary uses numLinks=1", builtinTimingNumLinks(165000000ULL), 1u);
+		expect_u(">165 MHz built-in timing uses numLinks=2", builtinTimingNumLinks(165000001ULL), 2u);
+
+		// Verify exact DP vs HDMI built-in wire colorimetry and dynamic range.
+		const TimingColorInfo dpSdr10  = builtinTimingColorInfo(10u, /*isDp=*/true,  /*hdr10=*/false);
+		const TimingColorInfo dpHdr10  = builtinTimingColorInfo(10u, /*isDp=*/true,  /*hdr10=*/true);
+		const TimingColorInfo hdmiSdr8 = builtinTimingColorInfo(8u,  /*isDp=*/false, /*hdr10=*/false);
+		const TimingColorInfo hdmiHdr  = builtinTimingColorInfo(10u, /*isDp=*/false, /*hdr10=*/true);
+		expect(dpSdr10.pixelEncoding == 0x0001u && dpSdr10.bitsPerColorComponent == 0x0004u &&
+		       dpSdr10.colorimetry == 0x0001u && dpSdr10.dynamicRange == 0x0001u,
+		       "DP 10-bit built-in SDR reports RGB444 / 10bpc / NativeRGB / SDR");
+		expect(dpHdr10.pixelEncoding == 0x0001u && dpHdr10.bitsPerColorComponent == 0x0004u &&
+		       dpHdr10.colorimetry == 0x0001u && dpHdr10.dynamicRange == 0x0002u,
+		       "DP built-in HDR10 reports RGB444 / 10bpc / NativeRGB / HDR10");
+		expect(hdmiSdr8.pixelEncoding == 0x0001u && hdmiSdr8.bitsPerColorComponent == 0x0002u &&
+		       hdmiSdr8.colorimetry == 0x0080u && hdmiSdr8.dynamicRange == 0x0001u,
+		       "HDMI 8-bit built-in SDR reports RGB444 / 8bpc / BT709 / SDR");
+		expect(hdmiHdr.pixelEncoding == 0x0001u && hdmiHdr.bitsPerColorComponent == 0x0004u &&
+		       hdmiHdr.colorimetry == 0x0100u && hdmiHdr.dynamicRange == 0x0002u,
+		       "HDMI built-in HDR10 reports RGB444 / 10bpc / BT2020 / HDR10");
+
+		// Disabled gate (SDR monitor / escape hatch): 0 HDR10 siblings exposed and sibling lookup rejected.
+		ModeTable sdrOnlyTbl {};
+		buildModeTable(edid3, sizeof(edid3), 3840u, 2160u, 3840u * 4u, &sdrOnlyTbl,
+		               1600000000ULL, /*sameSizeOnly=*/false, /*synthesizeRefreshSteps=*/true,
+		               /*capToFramebuffer=*/true, kMaxFullBarConsoleApertureBytes,
+		               /*allowBuiltinHdr10=*/false);
+		expect_u("disabled gate emits 0 built-in HDR10 siblings",
+		         displayModeCount(sdrOnlyTbl), sdrOnlyTbl.list.count);
+		expect(!modeForId(sdrOnlyTbl, static_cast<int32_t>(builtinHdr10SiblingId(idDid160)), nullptr) &&
+		       !modeIsHdr10(sdrOnlyTbl, static_cast<int32_t>(builtinHdr10SiblingId(idDid160))),
+		       "disabled gate rejects built-in HDR10 sibling ID");
+	}
+
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

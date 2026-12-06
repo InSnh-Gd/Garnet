@@ -590,6 +590,13 @@ void AMDGarnetPrimaryFramebuffer::rebuildModeTableLocked() {
     // Allow physical resolution switches on DP whenever the linear surface fits inside fConsoleLen;
     // keep HDMI and explicit garnet-same-size=1 locked to the boot console dimensions.
     const bool sameSizeOnly = forceSameSize || !canDpSwitch;
+    const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
+    const bool allow30 = allow30BitLocked();
+    const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap);
+    const uint8_t effLinkBpc =
+        rdna4fbprimary::effective30BitLinkBpc(canUpgradeLinkBpcLocked(), fLinkBpc, colorCap);
+    const bool allowBuiltinHdr10 = rdna4fbprimary::allowBuiltinHdr10ForCaps(
+        fHdrAdvOn, fHdr10Gate, allow30, fCtaCaps, sinkBpc, effLinkBpc);
     rdna4fbprimary::buildModeTable(
         fEdidLen >= rdna4edidmodes::BlockSize ? fEdid : nullptr,
         fEdidLen,
@@ -599,7 +606,8 @@ void AMDGarnetPrimaryFramebuffer::rebuildModeTableLocked() {
         sameSizeOnly,
         /*synthesizeRefreshSteps=*/synth,
         /*capToFramebuffer=*/true,
-        /*maxApertureBytes=*/fConsoleLen);
+        /*maxApertureBytes=*/fConsoleLen,
+        allowBuiltinHdr10);
 
     rdna4edidmodes::DetailedTiming act {};
     if (rdna4fbprimary::modeForId(fModes, static_cast<IODisplayModeID>(fModes.activeModeId), &act)) {
@@ -707,7 +715,7 @@ void AMDGarnetPrimaryFramebuffer::onDriverReady(GarnetDriver *driver) {
     IOLockLock(fFbLock);
     fDriverReady = true;
     const size_t prevEdidLen = fEdidLen;
-    const size_t prevModeCount = fModes.list.count;
+    const size_t prevModeCount = rdna4fbprimary::displayModeCount(fModes);
     const size_t prevInstalledCount = fModes.installedCount;
 
     if (fMaxDispClkKhz == 0u || fMaxDppClkKhz == 0u) {
@@ -723,7 +731,7 @@ void AMDGarnetPrimaryFramebuffer::onDriverReady(GarnetDriver *driver) {
         rebuildModeTableLocked();
         fCurrentMode = static_cast<IODisplayModeID>(fModes.activeModeId);
         edidChanged = (prevEdidLen < rdna4edidmodes::BlockSize) ||
-                      (fModes.list.count != prevModeCount) ||
+                      (rdna4fbprimary::displayModeCount(fModes) != prevModeCount) ||
                       (prevInstalledCount != 0u);
     } else {
         rdna4aux::ActiveOutput liveOut {};
@@ -734,7 +742,9 @@ void AMDGarnetPrimaryFramebuffer::onDriverReady(GarnetDriver *driver) {
             if (!rdna4fbprimary::modeForId(fModes, fCurrentMode, &tmp)) {
                 fCurrentMode = static_cast<IODisplayModeID>(fModes.activeModeId);
             }
-            if (fModes.list.count != prevModeCount || prevInstalledCount != 0u) edidChanged = true;
+            if (rdna4fbprimary::displayModeCount(fModes) != prevModeCount || prevInstalledCount != 0u) {
+                edidChanged = true;
+            }
         }
     }
 
@@ -806,17 +816,16 @@ const char *AMDGarnetPrimaryFramebuffer::getPixelFormats(void) {
 IOItemCount AMDGarnetPrimaryFramebuffer::getDisplayModeCount(void) {
     if (!fFbLock) return 1u;
     IOLockLock(fFbLock);
-    const IOItemCount cnt = static_cast<IOItemCount>(fModes.list.count ? fModes.list.count : 1u);
+    const size_t cnt = rdna4fbprimary::displayModeCount(fModes);
     IOLockUnlock(fFbLock);
-    return cnt;
+    return static_cast<IOItemCount>(cnt ? cnt : 1u);
 }
 
 IOReturn AMDGarnetPrimaryFramebuffer::getDisplayModes(IODisplayModeID *allDisplayModes) {
     if (!allDisplayModes || !fFbLock) return kIOReturnBadArgument;
     IOLockLock(fFbLock);
-    for (size_t i = 0u; i < fModes.list.count; ++i) {
-        allDisplayModes[i] = static_cast<IODisplayModeID>(fModes.list.modes[i].modeId);
-    }
+    const size_t cnt = rdna4fbprimary::displayModeCount(fModes);
+    (void)rdna4fbprimary::copyDisplayModeIds(fModes, allDisplayModes, cnt);
     IOLockUnlock(fFbLock);
     return kIOReturnSuccess;
 }
@@ -1104,6 +1113,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::getTimingInfoForDisplayMode(IODisplayModeI
     rdna4fbprimary::InstalledMode im {};
     rdna4fbprimary::TimingSpec ts {};
     bool isInstalled = false;
+    bool isBuiltinHdr10 = false;
+    bool isDp = true;
     bool ok = false;
     uint8_t effBpc = 8u;
 
@@ -1113,8 +1124,13 @@ IOReturn AMDGarnetPrimaryFramebuffer::getTimingInfoForDisplayMode(IODisplayModeI
         ok = true;
     } else {
         ok = rdna4fbprimary::timingSpecForMode(fModes, displayMode, &ts);
+        isBuiltinHdr10 = ok && rdna4fbprimary::modeIsHdr10(fModes, displayMode);
+        isDp = fActiveOutput.found ? fActiveOutput.isDp : fIsDp;
+        const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
         const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30BitLocked(), fLinkBpcCap);
-        effBpc = (fLinkBpc < colorCap) ? fLinkBpc : colorCap;
+        const uint8_t effLinkBpc =
+            rdna4fbprimary::effective30BitLinkBpc(canUpgradeLinkBpcLocked(), fLinkBpc, colorCap);
+        effBpc = (sinkBpc < effLinkBpc) ? sinkBpc : effLinkBpc;
     }
     IOLockUnlock(fFbLock);
     if (!ok) return kIOReturnBadArgument;
@@ -1171,9 +1187,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::getTimingInfoForDisplayMode(IODisplayModeI
     d.verticalSyncPulseWidth   = ts.vSyncWidth;
     d.horizontalSyncConfig     = ts.hPositive ? kIOSyncPositivePolarity : 0u;
     d.verticalSyncConfig       = ts.vPositive ? kIOSyncPositivePolarity : 0u;
-    d.numLinks                 = 1u;
-    // Built-in base modes always report SDR/sRGB; HDR10 modes live in installed programmable timings.
-    const auto ci = rdna4fbprimary::timingColorInfoForBpc(effBpc, /*hdrActive=*/false);
+    d.numLinks                 = rdna4fbprimary::builtinTimingNumLinks(ts.pixelClockHz);
+    const auto ci = rdna4fbprimary::builtinTimingColorInfo(effBpc, isDp, isBuiltinHdr10);
     d.pixelEncoding            = ci.pixelEncoding;
     d.bitsPerColorComponent    = ci.bitsPerColorComponent;
     d.colorimetry              = ci.colorimetry;
