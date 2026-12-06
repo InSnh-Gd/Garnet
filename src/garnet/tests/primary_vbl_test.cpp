@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
 //
-// primary_vbl_test.cpp: Clean-room behavioral and production-source verification
+// primary_vbl_test.cpp: Behavioral and production-source verification
 // for AMDGarnetPrimaryFramebuffer VBL IRQ/timer handover, UCLK/FAMS2/DET0 policy,
 // S3/wake transition guards, and lock-free DDC/CI facade call discipline.
 
@@ -118,11 +118,11 @@ void test_production_fb_and_ddc_contracts(const std::string &garnetDir) {
     expect(fbAll.find("garnet_ddc_do_i2c_request(") != std::string::npos,
            "PrimaryFb calls garnet_ddc_do_i2c_request");
 
-    // 3. Retired GarnetDisplayNub is completely gone from PrimaryFb and Driver.
+    // 3. Secondary-only GarnetDisplayNub is not referenced by PrimaryFb or Driver.
     expect(fbAll.find("GarnetDisplayNub") == std::string::npos,
-           "PrimaryFb has zero references to retired GarnetDisplayNub");
+           "PrimaryFb has zero references to secondary-only GarnetDisplayNub");
     expect(drvAll.find("GarnetDisplayNub") == std::string::npos,
-           "GarnetDriver has zero references to retired GarnetDisplayNub");
+           "GarnetDriver has zero references to secondary-only GarnetDisplayNub");
 
     // 4. GarnetDriverPmS3 calls primary FB system-transition hooks and quiesces thermal telemetry.
     expect(drvAll.find("garnet_primary_fb_block_system_transitions(") != std::string::npos &&
@@ -133,18 +133,18 @@ void test_production_fb_and_ddc_contracts(const std::string &garnetDir) {
     expect(drvAll.find("quiesceThermalTelemetry()") != std::string::npos,
            "GarnetDriver PM/S3 quiesces thermal telemetry before sleep/shutdown");
 
-    // 5. K-P1-4 pure HUBP resolution & session ownership helpers.
+    // 5. OPTC-to-HUBP cross-mapping resolution and scanout session ownership guards.
     expect(rdna4scan::resolve_hubp_from_optc_src_sel(2u, 0u) == 2u,
-           "K-P1-4: unprogrammed OPTC_DATA_SOURCE_SELECT falls back 1:1 to otg");
+           "unprogrammed OPTC_DATA_SOURCE_SELECT falls back 1:1 to otg");
     expect(rdna4scan::resolve_hubp_from_optc_src_sel(2u, 0xFFF10000u) == 1u,
-           "K-P1-4: OPTC_DATA_SOURCE_SELECT resolves cross-mapped HUBP1 on OTG2");
+           "OPTC_DATA_SOURCE_SELECT resolves cross-mapped HUBP1 on OTG2");
     expect(rdna4scan::resolve_hubp_from_optc_src_sel(2u, 0xFFFF0000u) == 0xFFFFFFFFu,
-           "K-P1-4: disconnected OPTC_SEG0_SRC_SEL (0xF) rejected");
+           "disconnected OPTC_SEG0_SRC_SEL (0xF) rejected");
     expect(rdna4scan::resolve_hubp_from_optc_src_sel(4u, 0u) == 0xFFFFFFFFu,
-           "K-P1-4: out-of-range OTG rejected");
-    expect(rdna4scan::scan_session_authorized(7u, 7u), "K-P1-4: matching owner session authorized");
-    expect(!rdna4scan::scan_session_authorized(7u, 8u), "K-P1-4: foreign session denied");
-    expect(rdna4scan::scan_session_authorized(7u, 0u), "K-P1-4: kernel/legacy sessionId=0 allowed");
+           "out-of-range OTG rejected");
+    expect(rdna4scan::scan_session_authorized(7u, 7u), "matching owner session authorized");
+    expect(!rdna4scan::scan_session_authorized(7u, 8u), "foreign session denied");
+    expect(rdna4scan::scan_session_authorized(7u, 0u), "kernel/legacy sessionId=0 allowed");
 }
 
 void test_scanout_modechange_status_report() {

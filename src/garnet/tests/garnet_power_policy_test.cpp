@@ -355,7 +355,7 @@ int main() {
 		       "healthy Stage 17 with garnet-gfx-cg=0 disables CG and SDMA1 CG");
 	}
 
-	// Exact live RX 9060 XT defaults -> upstream GFX12 gated values
+	// Default Navi 44 reset values -> upstream GFX12 gated values
 	expect(gfx12_cgtt_mgcg_override(0x000007FFu, true) == 0x00000040u,
 	       "RLC_CGTT_MGCG_OVERRIDE 0x7FF -> 0x40 (all upstream GFX12 overrides cleared, MGLS untouched)");
 	expect(gfx12_cgtt_mgcg_override(0x00000040u, false) == 0x00000767u,

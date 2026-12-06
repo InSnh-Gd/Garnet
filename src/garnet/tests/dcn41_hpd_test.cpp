@@ -539,7 +539,7 @@ void test_hpd_interrupt_dest_routing() {
 	expect(hpd_interrupt_dest_mask(4u) == 0u, "out-of-range HPD pin returns 0 mask");
 
 	MockHpdHw mock;
-	mock.regs[kSeg2 + kSeg2HpdInterruptDest] = 0x00000202u; // Exact UEFI GOP state on RX 9060 XT
+	mock.regs[kSeg2 + kSeg2HpdInterruptDest] = 0x00000202u; // Reference Navi 44 UEFI GOP state
 	const auto r1 = route_hpd_to_host(mock.makeSeg2Hw(), 1u);
 	expect(r1.ok && r1.changed && r1.hostRouted && r1.before == 0x00000202u && r1.after == 0x00000000u,
 	       "route_hpd_to_host clears HPD1/HPD1_RX from 0x0202 -> 0x0000");

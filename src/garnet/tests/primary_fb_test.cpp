@@ -592,7 +592,7 @@ int main() {
 			expect_u("Broken maxNumLinks=1 reproduces fbRange_a (0x23) failure on 1920x1080@100 (297 MHz, numLinks=2)",
 			         simCoreDisplayRangeCheck(brokenSingleLink, t1080p100), 0x23u);
 
-			// Full validation caps matching live RX 9060 XT + 64 MiB console aperture + 4K@160/240 DSC.
+			// Full validation caps matching Navi 44 + 64 MiB console aperture + 4K@160/240 DSC.
 			DetailedTimingValidationCaps vcapsHdr {};
 			vcapsHdr.maxPixelClockHz        = trHdr10.maxPixelClockHz;
 			vcapsHdr.maxApertureBytes       = 67043328ULL; // live 64 MiB console VRAM aperture

@@ -1,5 +1,5 @@
 //
-//  GarnetPCIBarCompat.cpp — Early Root PCI BAR0 compatibility kext for RDNA4 on macOS 25G332.
+//  GarnetPCIBarCompat.cpp — Early Root PCI BAR0 compatibility kext for RDNA4 on macOS 26.x.
 //
 //  Installs a bounded prologue hook on IOPCIConfigurator::probeBaseAddressRegister inside
 //  kmod_start (~405 ms before PCI configuration) and restores original bytes in _antimain.

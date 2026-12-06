@@ -309,8 +309,8 @@ static void shutdown_barrier_checks() {
 }
 
 static void watchdog_checks() {
-	// Legacy modetrial and disp2/scanX watchdogs were retired in Task 3.1;
-	// live DP scan_watchdog coverage runs in scan_watchdog_checks().
+	// Legacy modetrial and disp2/scanX watchdogs are retired; replaced by direct scanout.
+	// Active DP scan_watchdog coverage runs in scan_watchdog_checks().
 }
 
 static void scan_watchdog_checks() {

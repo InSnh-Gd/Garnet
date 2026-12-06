@@ -1,4 +1,4 @@
-// garnet_irq_wait_pure.h — Pure C++17 policy for MSI CP EOP IRQ-driven fence wakeups.
+// garnet_irq_wait_pure.h — MSI CP EOP IRQ-driven fence wakeup policy.
 // Host-tested under ASan+UBSan by tests/garnet_irq_wait_test.cpp.
 #pragma once
 

@@ -1,4 +1,4 @@
-// Host ASan+UBSan regression tests for garnet_irq_wait_pure.h (Stage 2A).
+// Host ASan+UBSan regression tests for garnet_irq_wait_pure.h.
 #include "garnet_irq_wait_pure.h"
 #include "amdgpu_pm4.h"
 #include "cp_pm4_gfx12.h"

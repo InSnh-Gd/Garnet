@@ -49,7 +49,7 @@ struct MockDet {
 		stallDet2 = false;
 		injectUnderflow = false;
 		maxLiveCrbSum = 0u;
-		// Live RX 9060 XT boot readings:
+		// Reference Navi 44 boot readings:
 		regs[kSeg2 + rdna4det::kSeg2Otg0Control] = 0x00010001u;
 		regs[kSeg2 + rdna4det::kSeg2Otg0Control + 1u * rdna4det::kSeg2OtgStride] = 0u;
 		regs[kSeg2 + rdna4det::kSeg2Otg0Control + 2u * rdna4det::kSeg2OtgStride] = 0u;
@@ -125,7 +125,7 @@ struct MockDet {
 int main() {
 	using namespace rdna4det;
 
-	// 1. Live RX 9060 XT boot state expands DET0 3 -> 9 (576 KiB), shrinking DET1..3 first.
+	// 1. Reference Navi 44 boot state expands DET0 3 -> 9 (576 KiB), shrinking DET1..3 first.
 	{
 		MockDet m;
 		m.initLiveRx9060Xt();

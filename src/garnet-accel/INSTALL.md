@@ -9,7 +9,7 @@ NEVER `kmutil install --update-all`
 1. Remove any previous `GarnetAccel*.kext` from `/Library/Extensions/` once rebooted safely, and stage `build/GarnetAccel.kext` as `/Library/Extensions/GarnetAccel.kext`.
 2. Verify ownership (`root:wheel`), `755` permissions, `xattr -cr`, and run `verify.sh` after boot (`GarnetDriver` offers `Garnet,AccelLink` directly on `IOPCIDevice`).
 
-## 0.0.7 (M6 Stage 1a: multi-display framebuffer latch `garnet-m6=1`)
+## 0.0.7 (multi-display framebuffer latch `garnet-m6=1`)
 
 1. Back up the pre-install Aux KC to `backup/auxkc-pre-0.0.7` before modifying `/Library/Extensions/`.
 2. Move `/Library/Extensions/GarnetAccel-0.0.6.kext` out of `/Library/Extensions/` and install the new build at `/Library/Extensions/GarnetAccel-0.0.7.kext`:

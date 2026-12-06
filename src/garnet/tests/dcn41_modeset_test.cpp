@@ -1,7 +1,7 @@
 // Host unit & simulated-DCN4.1 regression tests for dcn41_modeset.h.
 // Covers: 3-tier mode planning (Current8bpc / Hbr3_8bpc / Hbr3_Dsc12),
 // VESA DSC 1.2a integer RC + 128B PPS packing, OTG/VTG/MSA/DP_DTO golden
-// verification against live RX 9060 XT + Mi Monitor 4K@60Hz capture,
+// verification against reference Navi 44 4K@60Hz timing registers,
 // end-to-end 4K@60->75->120->160->60Hz switches with HUBP DLG/TTU scaling
 // and DIG FE<->BE re-binding, failure rollbacks (CR/EQ fail, underflow,
 // frame stall), and strict dcn41_allow_ranges.h enforcement on every write.
@@ -99,7 +99,7 @@ struct MockDcn {
 		const uint32_t fb = otg * rdna4modeset::kSeg2FmtStride;
 		const uint32_t odmB = otg * rdna4modeset::kSeg2OdmStride;
 
-		// Exact hardware-captured RX 9060 XT + Mi Monitor 4K@60Hz registers
+		// Reference Navi 44 4K@60Hz CVT-RB2 registers
 		regs[kSeg1 + rdna4modeset::kSeg1DpDto0Phase + otg * 4u]  = 533250000u;
 		regs[kSeg1 + rdna4modeset::kSeg1DpDto0Modulo + otg * 4u] = 720000000u;
 		regs[kSeg1 + rdna4modeset::kSeg1OtgPixRateDiv]           = 0x00000000u;
@@ -559,7 +559,7 @@ rdna4aux::ActiveOutput makeOut() {
 
 void testPlanModeTiers() {
 	const auto dpcd = makeMiMonitorDpcd(0x14u); // booted on HBR2
-	// RX 9060 XT real SMU DPM ceilings: DISPCLK ~1900 MHz, DPPCLK ~1800 MHz
+	// Reference Navi 44 SMU DPM ceilings: DISPCLK ~1900 MHz, DPPCLK ~1800 MHz
 	constexpr uint32_t kDispMax = 1900000u;
 	constexpr uint32_t kDppMax  = 1800000u;
 
@@ -627,7 +627,7 @@ void testDscParamsAndPps() {
 }
 
 void testTimingRegsMatchesHardware4k60Golden() {
-	// Exact Mi Monitor 4K@60Hz timing captured on live RX 9060 XT
+	// Reference Navi 44 4K@60Hz CVT-RB2 timing fixture
 	rdna4edidmodes::DetailedTiming t {};
 	t.pixelClockHz = 533250000ULL;
 	t.width = 3840u;
@@ -796,7 +796,7 @@ void testFailureRollbacksRestoreExactState() {
 		assert(mock.deniedWrites == 0u);
 	}
 
-	// Case D (Stage 3B): forceRetrain=true retrains DP link & rebinds DIG even on same rate (DPMS wake)
+	// Case D: forceRetrain=true retrains DP link & rebinds DIG even on same rate (DPMS wake)
 	{
 		MockDcn mock;
 		mock.initLiveMiMonitor4k60();
@@ -817,7 +817,7 @@ void testFailureRollbacksRestoreExactState() {
 		assert(mock.deniedWrites == 0u);
 	}
 
-	// Case E (Stage 3B review C3): forceRetrain=true with link training failure does NOT roll back & unblank dead PHY
+	// Case E: forceRetrain=true with link training failure does NOT roll back & unblank dead PHY
 	{
 		MockDcn mock;
 		mock.initLiveMiMonitor4k60();

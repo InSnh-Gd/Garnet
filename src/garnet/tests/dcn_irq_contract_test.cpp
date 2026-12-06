@@ -248,7 +248,7 @@ static void contract_checks() {
 	expect(gDcn.irqAckRecoveryNeeded,
 	       "a refused lease arms the watchdog ACK-recovery flag");
 
-	// Stage 3A: primary VBL on VUPDATE_NO_LOCK dispatches AFTER releasing rdna4_display_txn
+	// Primary VBL on VUPDATE_NO_LOCK dispatches AFTER releasing rdna4_display_txn
 	// and works both standalone (gScan.active == 0) and shared with native scanout (gScan.active == 1).
 	reset_world();
 	gDcn.armed = true;
@@ -276,7 +276,7 @@ static void contract_checks() {
 	expect(gScanCalls == 1u && gAckCalls == 0u && gPrimaryVblCalls == 1u && gPrimaryVblLastOtg == 0u,
 	       "shared VUPDATE_NO_LOCK serves scanIrq under lease AND notifies primary FB outside lease");
 
-	// Stage 3A: primary VBL rate-based storm guard (> 1000/s) disables inside lease and skips notify.
+	// Primary VBL rate-based storm guard (> 1000/s) disables inside lease and skips notify.
 	reset_world();
 	gDcn.armed = true;
 	gDcn.primaryVblEnabled = true;
@@ -330,7 +330,7 @@ static void contract_checks() {
 	       "HPD storm guard disables both HPD and HPD_RX inside lease");
 	expect(gPrimaryHpdCalls == 0u, "storm-tripping HPD suppresses FB notification");
 
-	// K-P1-6: All 4 HPD pins (0..3) armed via primaryHpdMask deliver IRQs for non-primary pins,
+	// All 4 HPD pins (0..3) armed via primaryHpdMask deliver IRQs for non-primary pins,
 	// and storm trip on one pin masks only that pin while keeping remaining pins armed and delivering IRQs.
 	reset_world();
 	gDcn.armed = true;
@@ -365,7 +365,7 @@ static void contract_checks() {
 	expect(gPrimaryHpdCalls == 3u && gPrimaryHpdLastPin == 3u && gDcn.primaryHpdMask == 0x0Bu,
 	       "HPD3 still fires cleanly after HPD2 storm trip");
 
-	// K-P1-4: Non-OTG0 scanout preserves shared VUPDATE_NO_LOCK IRQ when primary VBL storm trips.
+	// Non-OTG0 scanout preserves shared VUPDATE_NO_LOCK IRQ when primary VBL storm trips.
 	reset_world();
 	gDcn.armed = true;
 	gScan.active = 1u;

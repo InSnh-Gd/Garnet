@@ -1186,7 +1186,7 @@ bool primaryHpdIrqSet(GarnetDriver *owner, uint32_t hpd, bool enable) {
         }
 
         if (enable) {
-            // K-P1-6: Route ALL 4 HPD pins (0..3) to host IH instead of firmware DMCUB
+            // Route all 4 HPD pins (0..3) to host IH instead of firmware DMCUB
             // so hotplug on ports 1..3 (after headless boot or dual-display) delivers IH IRQs.
             const uint32_t destReg = gDcn.seg[2] + rdna4hpd::kSeg2HpdInterruptDest;
             const uint32_t beforeDest = dcn_rreg(&gDcn, destReg);
