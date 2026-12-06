@@ -286,13 +286,18 @@ static void gm_cb_publish_iosurfaces(RDNA4CommandBuffer *cb, NSArray *iow, uint6
                                              dispMask, dfSlot, commitNs, effSer);
             continue;
         }
-        if (it->_vsOwned && it->_vsId && !rdna4_scanout_is_active()) {
+        BOOL flushedVs = NO;
+        if (it->_vsOwned && it->_vsId && rdna4_scanout_needs_vs_flush(it->_ios)) {
             rdna4_vs_flush_one(it->_vsId);
+            flushedVs = YES;
         }
         RDNA4Buffer *staging = [writes objectForKey:it];
         uint32_t stagingBpr = (uint32_t)it->_iosBpr;
-        (void)rdna4_present_iosurface_ex(it->_ios, staging, stagingBpr,
-                                         dispMask, dfSlot, commitNs, effSer);
+        BOOL presented = rdna4_present_iosurface_ex(it->_ios, staging, stagingBpr,
+                                                    dispMask, dfSlot, commitNs, effSer);
+        if (!presented && !flushedVs && it->_vsOwned && it->_vsId) {
+            rdna4_vs_flush_one(it->_vsId);
+        }
     }
 }
 

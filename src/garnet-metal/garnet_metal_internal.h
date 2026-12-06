@@ -959,6 +959,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_present_iosurface_ex(IOSurfaceRef surf, RDNA4B
                                                        uint64_t commitNs, uint64_t presentSerial);
 GARNET_INTERNAL_EXTERN void rdna4_present_iosurface(IOSurfaceRef surf, uint64_t presentSerial);
 GARNET_INTERNAL_EXTERN BOOL rdna4_scanout_is_active(void);
+GARNET_INTERNAL_EXTERN BOOL rdna4_scanout_needs_vs_flush(IOSurfaceRef surf);
 GARNET_INTERNAL_EXTERN BOOL rdna4_classify_disp_surface(IOSurfaceRef surf, NSUInteger usage,
                                                         NSUInteger texW, NSUInteger texH,
                                                         NSUInteger plane);

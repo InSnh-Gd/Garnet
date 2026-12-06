@@ -185,6 +185,7 @@ static void test_classify_truth_table(void) {
                     } else if (lf == 10u) {
                         if (!hdr) {
                             if (fc == RDNA4S_FOURCC_L10R) expect = GARNET_SCAN_RAW_COPY;
+                            else if (fc == RDNA4S_FOURCC_BGRA) expect = GARNET_SCAN_BGRA_TO_L10R;
                         } else {
                             if (fc == RDNA4S_FOURCC_L10R && cs == GARNET_CS_ITUR_2100_PQ)
                                 expect = GARNET_SCAN_RAW_COPY;
@@ -241,6 +242,13 @@ static void test_geom_and_push_constants(void) {
               garnet_hdr_src_geom_ok(GARNET_SCAN_COMPUTE_PQ_FP16, w, h, w * 8u + 2u, (uint64_t)(w * 8u + 2u) * h, w, h, dp) == 0);
         CHECK("geom w30r passes",
               garnet_hdr_src_geom_ok(GARNET_SCAN_COMPUTE_PQ_W30R, w, h, w * 4u, (uint64_t)w * 4u * h, w, h, dp) == 1);
+        CHECK("geom bgra-to-l10r passes with exact or padded 4B pitch",
+              garnet_hdr_src_geom_ok(GARNET_SCAN_BGRA_TO_L10R, w, h, dp, (uint64_t)dp * h, w, h, dp) == 1 &&
+              garnet_hdr_src_geom_ok(GARNET_SCAN_BGRA_TO_L10R, w, h, w * 4u + 64u,
+                                     (uint64_t)(w * 4u + 64u) * h, w, h, dp) == 1 &&
+              garnet_hdr_src_geom_ok(GARNET_SCAN_BGRA_TO_L10R, w, h, dp, (uint64_t)dp * h - 1u, w, h, dp) == 0 &&
+              garnet_hdr_src_geom_ok(GARNET_SCAN_BGRA_TO_L10R, w, h, w * 4u + 2u,
+                                     (uint64_t)(w * 4u + 2u) * h, w, h, dp) == 0);
 
         garnet_hdr_pq_pc_t pc;
         CHECK("fill_pc fp16 valid",
@@ -249,6 +257,12 @@ static void test_geom_and_push_constants(void) {
               pc.width == w && pc.height == h && pc.srcPitchBytes == fp16_bpr &&
               pc.dstPitchBytes == dp && pc.mode == GARNET_HDR_PQ_MODE_FP16 &&
               pc.refWhiteNits == 203.0f && pc.srcOffsetBytes == 4096u && pc.reserved == 0u);
+        CHECK("fill_pc bgra-to-l10r accepts GARNET_CS_UNKNOWN with mode 2",
+              garnet_hdr_pq_fill_pc(&pc, GARNET_SCAN_BGRA_TO_L10R, GARNET_CS_UNKNOWN,
+                                    w, h, dp, dp, 0u, 0.0f) == 1 &&
+              pc.width == w && pc.height == h && pc.srcPitchBytes == dp &&
+              pc.dstPitchBytes == dp && pc.mode == GARNET_HDR_PQ_MODE_BGRA8_TO_L10R &&
+              pc.srcOffsetBytes == 0u && pc.reserved == 0u);
     }
 
     garnet_hdr_pq_pc_t bad;
@@ -257,7 +271,9 @@ static void test_geom_and_push_constants(void) {
           garnet_hdr_pq_fill_pc(&bad, GARNET_SCAN_COMPUTE_PQ_FP16, GARNET_CS_ITUR_2100_PQ, 64u, 64u, 512u, 256u, 0u, 203.0f) == 0 &&
           garnet_hdr_pq_fill_pc(&bad, GARNET_SCAN_COMPUTE_PQ_FP16, GARNET_CS_EXT_LINEAR_SRGB, 64u, 64u, 256u, 256u, 0u, 203.0f) == 0 &&
           garnet_hdr_pq_fill_pc(&bad, GARNET_SCAN_COMPUTE_PQ_W30R, GARNET_CS_EXT_LINEAR_SRGB, 64u, 64u, 256u, 256u, 2u, 203.0f) == 0 &&
-          garnet_hdr_pq_fill_pc(&bad, GARNET_SCAN_COMPUTE_PQ_W30R, GARNET_CS_EXT_LINEAR_SRGB, 0u, 64u, 256u, 256u, 0u, 203.0f) == 0);
+          garnet_hdr_pq_fill_pc(&bad, GARNET_SCAN_COMPUTE_PQ_W30R, GARNET_CS_EXT_LINEAR_SRGB, 0u, 64u, 256u, 256u, 0u, 203.0f) == 0 &&
+          garnet_hdr_pq_fill_pc(&bad, GARNET_SCAN_BGRA_TO_L10R, GARNET_CS_UNKNOWN, 64u, 64u, 252u, 256u, 0u, 0.0f) == 0 &&
+          garnet_hdr_pq_fill_pc(&bad, GARNET_SCAN_BGRA_TO_L10R, GARNET_CS_UNKNOWN, 64u, 64u, 256u, 256u, 2u, 0.0f) == 0);
 
     uint32_t gx = 0u, gy = 0u;
     garnet_hdr_pq_dispatch_groups(1u, 9u, &gx, &gy);
@@ -266,6 +282,43 @@ static void test_geom_and_push_constants(void) {
     CHECK("dispatch groups 3840x2160 -> 480x270", gx == 480u && gy == 270u);
     garnet_hdr_pq_dispatch_groups(0u, 0u, &gx, &gy);
     CHECK("dispatch groups 0x0 -> 0x0", gx == 0u && gy == 0u);
+}
+
+static void test_bgra8_to_l10r_goldens(void) {
+    CHECK("bgra-to-l10r action metadata",
+          garnet_scan_action_uses_compute(GARNET_SCAN_BGRA_TO_L10R) == 1 &&
+          !strcmp(garnet_hdr_action_name(GARNET_SCAN_BGRA_TO_L10R), "bgra-to-l10r"));
+    CHECK("bgra-to-l10r opaque black -> 0xC0000000",
+          garnet_bgra8_to_l10r_pixel(0xFF000000u) == 0xC0000000u);
+    CHECK("bgra-to-l10r opaque white -> 0xFFFFFFFF",
+          garnet_bgra8_to_l10r_pixel(0xFFFFFFFFu) == 0xFFFFFFFFu);
+    CHECK("bgra-to-l10r transparent black -> 0x00000000",
+          garnet_bgra8_to_l10r_pixel(0x00000000u) == 0x00000000u);
+    CHECK("bgra-to-l10r primary R/G/B exact",
+          garnet_bgra8_to_l10r_pixel(0xFFFF0000u) == 0xFFF00000u &&
+          garnet_bgra8_to_l10r_pixel(0xFF00FF00u) == 0xC00FFC00u &&
+          garnet_bgra8_to_l10r_pixel(0xFF0000FFu) == 0xC00003FFu);
+    CHECK("bgra-to-l10r 2-bit alpha extraction",
+          (garnet_bgra8_to_l10r_pixel(0x3F000000u) >> 30) == 0u &&
+          (garnet_bgra8_to_l10r_pixel(0x40000000u) >> 30) == 1u &&
+          (garnet_bgra8_to_l10r_pixel(0x80000000u) >> 30) == 2u &&
+          (garnet_bgra8_to_l10r_pixel(0xC0000000u) >> 30) == 3u);
+
+    unsigned all_ok = 1u;
+    uint32_t prev = 0u;
+    for (uint32_t c8 = 0u; c8 < 256u; ++c8) {
+        uint32_t expect10 = (c8 << 2u) | (c8 >> 6u);
+        uint32_t px = garnet_bgra8_to_l10r_pixel(0xFF000000u | (c8 << 16u) | (c8 << 8u) | c8);
+        uint32_t r10 = (px >> 20u) & 0x3FFu;
+        uint32_t g10 = (px >> 10u) & 0x3FFu;
+        uint32_t b10 =  px         & 0x3FFu;
+        if ((px >> 30u) != 3u || r10 != expect10 || g10 != expect10 || b10 != expect10 || r10 < prev) {
+            all_ok = 0u;
+            break;
+        }
+        prev = r10;
+    }
+    CHECK("bgra-to-l10r 256-level bit expansion exact & monotonic", all_ok == 1u);
 }
 
 static void test_embedded_spv_sanity(void) {
@@ -277,9 +330,10 @@ static void test_embedded_spv_sanity(void) {
           garnet_hdr_pq_comp_spv[1] >= 0x00010000u && garnet_hdr_pq_comp_spv[1] <= 0x00010600u &&
           garnet_hdr_pq_comp_spv[3] > 0u && garnet_hdr_pq_comp_spv[4] == 0u);
 
-    // Walk every SPIR-V instruction verifying stream integrity, GLCompute entry point, and 8x8x1 LocalSize.
+    // Walk every SPIR-V instruction verifying stream integrity, GLCompute entry point,
+    // 8x8x1 LocalSize, and absence of NonWritable/NonReadable aliasing decorations for in-place src==dst.
     size_t i = 5u;
-    int saw_entry_glcompute = 0, saw_local_8x8x1 = 0, stream_ok = 1;
+    int saw_entry_glcompute = 0, saw_local_8x8x1 = 0, saw_alias_qual = 0, stream_ok = 1;
     while (i < nwords) {
         uint32_t insn = garnet_hdr_pq_comp_spv[i];
         uint32_t wc = insn >> 16;
@@ -290,16 +344,25 @@ static void test_embedded_spv_sanity(void) {
         if (op == 16u /* OpExecutionMode */ && wc == 6u && garnet_hdr_pq_comp_spv[i + 2u] == 17u /* LocalSize */ &&
             garnet_hdr_pq_comp_spv[i + 3u] == 8u && garnet_hdr_pq_comp_spv[i + 4u] == 8u && garnet_hdr_pq_comp_spv[i + 5u] == 1u)
             saw_local_8x8x1 = 1;
+        if ((op == 71u /* OpDecorate */ && wc >= 3u &&
+             (garnet_hdr_pq_comp_spv[i + 2u] == 24u /* NonWritable */ ||
+              garnet_hdr_pq_comp_spv[i + 2u] == 25u /* NonReadable */)) ||
+            (op == 72u /* OpMemberDecorate */ && wc >= 4u &&
+             (garnet_hdr_pq_comp_spv[i + 3u] == 24u /* NonWritable */ ||
+              garnet_hdr_pq_comp_spv[i + 3u] == 25u /* NonReadable */)))
+            saw_alias_qual = 1;
         i += wc;
     }
     CHECK("spv instruction stream intact", stream_ok == 1 && i == nwords);
     CHECK("spv declares GLCompute entry and LocalSize 8x8x1", saw_entry_glcompute == 1 && saw_local_8x8x1 == 1);
+    CHECK("spv drops NonWritable/NonReadable for in-place src==dst", saw_alias_qual == 0);
 }
 
 int main(void) {
     test_st2084_goldens();
     test_primaries_matrices();
     test_w30r_and_f16();
+    test_bgra8_to_l10r_goldens();
     test_classify_truth_table();
     test_geom_and_push_constants();
     test_embedded_spv_sanity();

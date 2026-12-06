@@ -1534,10 +1534,21 @@ static void gm_scanout_bind_locked(void) {
     uint32_t pitch = 0u;
     uint64_t slotBytes = 0ull;
     const bool hasRawReg = (g_scan.raw_call != NULL && g_scan.bo_handle != NULL);
-    if (rc != 0 || !gm_scanout_query_valid(&q, hasRawReg, &pitch, &slotBytes)) {
+    if (rc != 0) {
+        gm_scanout_acq_verdict_t av = gm_scanout_acquire_verdict(
+            rc, &g_scan.transient_fails, GM_SCAN_MAX_TRANSIENT_ACQUIRE);
+        if (av == GM_SCANOUT_ACQ_RETRY) {
+            g_scan.bound = false;
+            return;
+        }
+        gm_scanout_off_locked("scanout_query failed");
+        return;
+    }
+    if (!gm_scanout_query_valid(&q, hasRawReg, &pitch, &slotBytes)) {
         gm_scanout_off_locked("scanout_query unsupported or invalid plane geometry");
         return;
     }
+    g_scan.transient_fails = 0u;
     g_scan.pw = q.plane_w;
     g_scan.ph = q.plane_h;
     g_scan.pitch = pitch;
@@ -2018,14 +2029,143 @@ static bool gm_scanout_copy_surface_to_slot(IOSurfaceRef surf, uint32_t sid,
     return ok;
 }
 
+static bool gm_scanout_compute_from_vs_vram(uint32_t sid, int slotIdx, uint32_t pw, uint32_t ph,
+                                            uint32_t pitch, garnet_colorspace_t cs,
+                                            garnet_scan_action_t action, VkBuffer dstBuf) {
+    if (action != GARNET_SCAN_BGRA_TO_L10R && action != GARNET_SCAN_COMPUTE_PQ_W30R)
+        return false;
+    if (!gm_scanout_hdr_ensure_pipeline()) return false;
+    garnet_hdr_pq_pc_t pcCheck;
+    if (!garnet_hdr_pq_fill_pc(&pcCheck, action, cs, pw, ph, pitch, pitch, 0u, g_scanHdr.ref_white_nits))
+        return false;
+
+    VkImage optImg = VK_NULL_HANDLE;
+    uint64_t vsId = 0ull;
+    VkImageLayout origLay = VK_IMAGE_LAYOUT_UNDEFINED;
+    gm_mutex_lock(&g_vsCache.surface_mu);
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        gm_vram_surf_entry_t *e = &g_vsCache.entries[i];
+        if (e->occupied && e->iosurface_id == sid && e->opt_img != VK_NULL_HANDLE &&
+            e->width == pw && e->height == ph) {
+            e->refcnt++;
+            optImg = e->opt_img;
+            vsId = e->vs_id;
+            origLay = e->last_layout;
+            break;
+        }
+    }
+    gm_mutex_unlock(&g_vsCache.surface_mu);
+    if (optImg == VK_NULL_HANDLE) return false;
+
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    const VkImageLayout srcLay = RDNA4R.unifiedLayouts
+        ? VK_IMAGE_LAYOUT_GENERAL
+        : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    if (origLay == VK_IMAGE_LAYOUT_UNDEFINED || origLay == VK_IMAGE_LAYOUT_PREINITIALIZED) {
+        origLay = RDNA4R.unifiedLayouts ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    __block bool recorded = false;
+    BOOL ran = rdna4_oneshot(NULL, ^(VkCommandBuffer cmd) {
+        VkImageMemoryBarrier toSrc = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_SHADER_WRITE_BIT |
+                             VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .oldLayout = origLay,
+            .newLayout = srcLay,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = optImg,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u },
+        };
+        if (vk->cmd_pipeline_barrier) {
+            vk->cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     0u, 0u, NULL, 0u, NULL, 1u, &toSrc);
+        }
+        VkBufferImageCopy bic = {
+            .bufferOffset = 0u,
+            .bufferRowLength = pitch / 4u,
+            .bufferImageHeight = ph,
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
+            .imageOffset = { 0, 0, 0 },
+            .imageExtent = { pw, ph, 1u },
+        };
+        if (vk->cmd_copy_image_to_buffer) {
+            vk->cmd_copy_image_to_buffer(cmd, optImg, srcLay, dstBuf, 1u, &bic);
+        }
+        if (vk->cmd_pipeline_barrier) {
+            VkMemoryBarrier xferToComp = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            };
+            if (srcLay != origLay) {
+                VkImageMemoryBarrier toOrig = {
+                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                    .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                    .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                     VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                    .oldLayout = srcLay,
+                    .newLayout = origLay,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = optImg,
+                    .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u },
+                };
+                vk->cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                         0u, 1u, &xferToComp, 0u, NULL, 1u, &toOrig);
+            } else {
+                vk->cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                         0u, 1u, &xferToComp, 0u, NULL, 0u, NULL);
+            }
+        }
+        recorded = gm_scanout_hdr_record_compute_pq(
+            cmd, dstBuf, 0u, slotIdx, dstBuf, pw, ph, pitch, pitch,
+            cs, action, g_scanHdr.ref_white_nits);
+    }, NULL);
+    gm_vs_cache_put(&g_vsCache, vsId);
+    return (ran && recorded);
+}
+
 static bool gm_scanout_compute_pq_surface_to_slot(IOSurfaceRef surf, uint32_t sid,
+                                                  RDNA4Buffer *staging, uint32_t stagingBpr,
                                                   int slotIdx, uint32_t pw, uint32_t ph,
                                                   uint32_t dstPitch, uint32_t srcBpr,
                                                   size_t allocSz, garnet_colorspace_t cs,
                                                   garnet_scan_action_t action,
-                                                  VkBuffer dstBuf) {
+                                                  VkBuffer dstBuf, BOOL *unresolved) {
     const size_t srcBytes = (size_t)srcBpr * (size_t)ph;
     if (srcBytes == 0u || !surf || dstBuf == VK_NULL_HANDLE) return false;
+    if (!gm_scanout_hdr_ensure_pipeline()) return false;
+
+    const uint64_t bpp = (action == GARNET_SCAN_COMPUTE_PQ_FP16) ? 8u : 4u;
+    if (staging && stagingBpr >= pw * bpp && (stagingBpr & 3u) == 0u &&
+        staging->_len >= (size_t)stagingBpr * (size_t)ph) {
+        VkBuffer stgBuf = [staging vkBuffer];
+        VkDeviceSize stgOff = [staging rdna4VkOffset];
+        if (stgBuf != VK_NULL_HANDLE && stgOff <= UINT32_MAX && (stgOff & 3u) == 0u) {
+            __block bool recorded = false;
+            BOOL ran = rdna4_oneshot(NULL, ^(VkCommandBuffer cmd) {
+                recorded = gm_scanout_hdr_record_compute_pq(
+                    cmd, stgBuf, stgOff, slotIdx, dstBuf, pw, ph, dstPitch, stagingBpr,
+                    cs, action, g_scanHdr.ref_white_nits);
+            }, unresolved);
+            if (ran && recorded) return true;
+            if (unresolved && *unresolved) {
+                rdna4_quarantine(staging, VK_ERROR_DEVICE_LOST);
+                return false;
+            }
+        }
+    }
+    if (gm_scanout_compute_from_vs_vram(sid, slotIdx, pw, ph, dstPitch, cs, action, dstBuf)) {
+        return true;
+    }
+
     if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return false;
     void *hostBase = IOSurfaceGetBaseAddress(surf);
     bool ok = false;
@@ -2045,6 +2185,67 @@ static bool gm_scanout_compute_pq_surface_to_slot(IOSurfaceRef surf, uint32_t si
     }
     IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
     return ok;
+}
+
+static bool gm_scanout_present_action_ok(garnet_scan_action_t action,
+                                         uint32_t surfW, uint32_t surfH,
+                                         uint32_t surfBpr, size_t surfAlloc,
+                                         uint32_t surfFourcc) {
+    if (action == GARNET_SCAN_RAW_COPY) {
+        return gm_scanout_surface_matches(g_scan.pw, g_scan.ph, g_scan.pitch, g_scan.live_fmt,
+                                          surfW, surfH, surfBpr, surfAlloc, surfFourcc);
+    }
+    if (garnet_scan_action_uses_compute(action)) {
+        return garnet_hdr_src_geom_ok(action, surfW, surfH, surfBpr, (uint64_t)surfAlloc,
+                                      g_scan.pw, g_scan.ph, g_scan.pitch) != 0;
+    }
+    return false;
+}
+
+static bool gm_scanout_in_cb_action_ok(garnet_scan_action_t action,
+                                       uint32_t surfW, uint32_t surfH,
+                                       uint32_t surfBpr, size_t surfAlloc,
+                                       uint32_t surfFourcc) {
+    if (action == GARNET_SCAN_RAW_COPY) {
+        return gm_scanout_surface_matches(g_scan.pw, g_scan.ph, g_scan.pitch, g_scan.live_fmt,
+                                          surfW, surfH, surfBpr, surfAlloc, surfFourcc);
+    }
+    if (action == GARNET_SCAN_BGRA_TO_L10R || action == GARNET_SCAN_COMPUTE_PQ_W30R) {
+        return garnet_hdr_src_geom_ok(action, surfW, surfH, surfBpr, (uint64_t)surfAlloc,
+                                      g_scan.pw, g_scan.ph, g_scan.pitch) != 0;
+    }
+    return false;
+}
+
+static bool gm_scanout_refresh_query_locked(uint32_t surfW, uint32_t surfH) {
+    if (!g_scan.fq) return false;
+    if (g_scan.state != GM_SCANOUT_UNBOUND && (surfW != g_scan.pw || surfH != g_scan.ph))
+        return false;
+    struct rdna4n_scan_query q;
+    memset(&q, 0, sizeof(q));
+    uint32_t pitch = 0u;
+    uint64_t slotBytes = 0ull;
+    const bool hasRawReg = (g_scan.raw_call != NULL && g_scan.bo_handle != NULL);
+    if (g_scan.fq(RDNA4R.dev, &q) != 0 ||
+        !gm_scanout_query_valid(&q, hasRawReg, &pitch, &slotBytes)) {
+        return false;
+    }
+    const uint32_t newHdr = (q.flags & RDNA4N_SCANQ_HDR10) != 0 ? 1u : 0u;
+    const bool geomChanged = (g_scan.state == GM_SCANOUT_UNBOUND) &&
+        (q.plane_w != g_scan.pw || q.plane_h != g_scan.ph ||
+         pitch != g_scan.pitch || slotBytes != g_scan.slot_bytes);
+    if (!geomChanged && q.hubp_format == g_scan.live_fmt && newHdr == g_scan.hdr_active)
+        return false;
+    if (g_scan.state == GM_SCANOUT_UNBOUND) {
+        g_scan.pw = q.plane_w;
+        g_scan.ph = q.plane_h;
+        g_scan.pitch = pitch;
+        g_scan.slot_bytes = slotBytes;
+        g_scan.refresh_mhz = q.refresh_mhz;
+    }
+    g_scan.live_fmt = q.hubp_format;
+    g_scan.hdr_active = newHdr;
+    return true;
 }
 
 static bool gm_scanout_account_disp_locked(uint32_t sid, uint32_t dispMask) {
@@ -2094,52 +2295,16 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid,
         return false;
     }
     gm_scanout_bind_locked();
-    if (g_scan.state == GM_SCANOUT_OFF) {
+    if (!g_scan.bound || g_scan.state == GM_SCANOUT_OFF) {
         pthread_mutex_unlock(&g_scanMu);
         return false;
     }
 
     garnet_scan_action_t action = garnet_scan_classify(g_scan.live_fmt, g_scan.hdr_active, surfFourcc, surfCs);
-    bool wantComputePq = (action == GARNET_SCAN_COMPUTE_PQ_FP16 || action == GARNET_SCAN_COMPUTE_PQ_W30R);
-    bool geomMatches = false;
-    if (wantComputePq) {
-        const uint32_t needBpp = garnet_fourcc_bpp(surfFourcc);
-        geomMatches = (surfW == g_scan.pw && surfH == g_scan.ph && needBpp != 0u &&
-                       surfBpr >= surfW * needBpp && surfAlloc >= (size_t)surfBpr * (size_t)surfH);
-    } else if (action == GARNET_SCAN_RAW_COPY) {
-        geomMatches = gm_scanout_surface_matches(g_scan.pw, g_scan.ph, g_scan.pitch, g_scan.live_fmt,
-                                                 surfW, surfH, surfBpr, surfAlloc, surfFourcc);
-    }
-    if (!geomMatches && surfW == g_scan.pw && surfH == g_scan.ph && g_scan.fq) {
-        /* Refresh live HUBP format / HDR10 signaling on display-sized mismatch so HDR toggles
-         * take effect without restarting WindowServer. */
-        struct rdna4n_scan_query q;
-        memset(&q, 0, sizeof(q));
-        uint32_t pitch = 0u;
-        uint64_t slotBytes = 0ull;
-        const bool hasRawReg = (g_scan.raw_call != NULL && g_scan.bo_handle != NULL);
-        if (g_scan.fq(RDNA4R.dev, &q) == 0 &&
-            gm_scanout_query_valid(&q, hasRawReg, &pitch, &slotBytes)) {
-            const uint32_t newHdr = (q.flags & RDNA4N_SCANQ_HDR10) != 0 ? 1u : 0u;
-            if (q.hubp_format != g_scan.live_fmt || newHdr != g_scan.hdr_active) {
-                g_scan.live_fmt = q.hubp_format;
-                g_scan.hdr_active = newHdr;
-                if (g_scan.state == GM_SCANOUT_UNBOUND) {
-                    g_scan.pitch = pitch;
-                    g_scan.slot_bytes = slotBytes;
-                }
-                action = garnet_scan_classify(g_scan.live_fmt, g_scan.hdr_active, surfFourcc, surfCs);
-                wantComputePq = (action == GARNET_SCAN_COMPUTE_PQ_FP16 || action == GARNET_SCAN_COMPUTE_PQ_W30R);
-                if (wantComputePq) {
-                    const uint32_t needBpp = garnet_fourcc_bpp(surfFourcc);
-                    geomMatches = (surfW == g_scan.pw && surfH == g_scan.ph && needBpp != 0u &&
-                                   surfBpr >= surfW * needBpp && surfAlloc >= (size_t)surfBpr * (size_t)surfH);
-                } else if (action == GARNET_SCAN_RAW_COPY) {
-                    geomMatches = gm_scanout_surface_matches(g_scan.pw, g_scan.ph, g_scan.pitch, g_scan.live_fmt,
-                                                             surfW, surfH, surfBpr, surfAlloc, surfFourcc);
-                }
-            }
-        }
+    bool geomMatches = gm_scanout_present_action_ok(action, surfW, surfH, surfBpr, surfAlloc, surfFourcc);
+    if (!geomMatches && gm_scanout_refresh_query_locked(surfW, surfH)) {
+        action = garnet_scan_classify(g_scan.live_fmt, g_scan.hdr_active, surfFourcc, surfCs);
+        geomMatches = gm_scanout_present_action_ok(action, surfW, surfH, surfBpr, surfAlloc, surfFourcc);
     }
     if (!geomMatches) {
         pthread_mutex_unlock(&g_scanMu);
@@ -2151,22 +2316,13 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid,
             return false;
         }
         action = garnet_scan_classify(g_scan.live_fmt, g_scan.hdr_active, surfFourcc, surfCs);
-        wantComputePq = (action == GARNET_SCAN_COMPUTE_PQ_FP16 || action == GARNET_SCAN_COMPUTE_PQ_W30R);
-        if (wantComputePq) {
-            const uint32_t needBpp = garnet_fourcc_bpp(surfFourcc);
-            geomMatches = (surfW == g_scan.pw && surfH == g_scan.ph && needBpp != 0u &&
-                           surfBpr >= surfW * needBpp && surfAlloc >= (size_t)surfBpr * (size_t)surfH);
-        } else if (action == GARNET_SCAN_RAW_COPY) {
-            geomMatches = gm_scanout_surface_matches(g_scan.pw, g_scan.ph, g_scan.pitch, g_scan.live_fmt,
-                                                     surfW, surfH, surfBpr, surfAlloc, surfFourcc);
-        } else {
-            geomMatches = false;
-        }
+        geomMatches = gm_scanout_present_action_ok(action, surfW, surfH, surfBpr, surfAlloc, surfFourcc);
         if (!geomMatches) {
             pthread_mutex_unlock(&g_scanMu);
             return false;
         }
     }
+    const bool wantCompute = (garnet_scan_action_uses_compute(action) != 0);
 
     struct rdna4n_scan_status st;
     memset(&st, 0, sizeof(st));
@@ -2201,9 +2357,10 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid,
     pthread_mutex_unlock(&g_scanMu);
 
     BOOL unresolved = NO;
-    const bool copied = wantComputePq
-        ? gm_scanout_compute_pq_surface_to_slot(surf, sid, slotIdx, pw, ph, pitch, surfBpr,
-                                                surfAlloc, surfCs, action, dstBuf)
+    const bool copied = wantCompute
+        ? gm_scanout_compute_pq_surface_to_slot(surf, sid, staging, stagingBpr, slotIdx,
+                                                pw, ph, pitch, surfBpr, surfAlloc, surfCs,
+                                                action, dstBuf, &unresolved)
         : gm_scanout_copy_surface_to_slot(surf, sid, staging, stagingBpr,
                                           pw, ph, pitch, surfAlloc, dstBuf, dstMem, &unresolved);
 
@@ -2332,6 +2489,19 @@ GARNET_INTERNAL BOOL rdna4_scanout_is_active(void) {
     return active;
 }
 
+GARNET_INTERNAL BOOL rdna4_scanout_needs_vs_flush(IOSurfaceRef surf) {
+    if (!surf) return YES;
+    const uint32_t fourcc = (uint32_t)IOSurfaceGetPixelFormat(surf);
+    const garnet_colorspace_t cs = gm_scanout_query_iosurface_cs(surf);
+    pthread_mutex_lock(&g_scanMu);
+    const bool active = (g_scan.state == GM_SCANOUT_ACTIVE && g_scan.acquired);
+    const garnet_scan_action_t action = active
+        ? garnet_scan_classify(g_scan.live_fmt, g_scan.hdr_active, fourcc, cs)
+        : GARNET_SCAN_REJECT;
+    pthread_mutex_unlock(&g_scanMu);
+    return (!active || action != GARNET_SCAN_RAW_COPY) ? YES : NO;
+}
+
 static _Atomic uint64_t g_dispCommitSeq = 0ull;
 
 static dispatch_queue_t gm_scanout_present_queue(void) {
@@ -2371,35 +2541,15 @@ GARNET_INTERNAL BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Textur
 
     pthread_mutex_lock(&g_scanMu);
     gm_scanout_bind_locked();
-    if (g_scan.state == GM_SCANOUT_OFF) {
+    if (!g_scan.bound || g_scan.state == GM_SCANOUT_OFF) {
         pthread_mutex_unlock(&g_scanMu);
         return NO;
     }
     garnet_scan_action_t action = garnet_scan_classify(g_scan.live_fmt, g_scan.hdr_active, surfFourcc, surfCs);
-    bool geomMatches = (action == GARNET_SCAN_RAW_COPY) &&
-        gm_scanout_surface_matches(g_scan.pw, g_scan.ph, g_scan.pitch, g_scan.live_fmt,
-                                   surfW, surfH, surfBpr, surfAlloc, surfFourcc);
-    if (!geomMatches && surfW == g_scan.pw && surfH == g_scan.ph && g_scan.fq) {
-        struct rdna4n_scan_query q;
-        memset(&q, 0, sizeof(q));
-        uint32_t pitch = 0u;
-        uint64_t slotBytes = 0ull;
-        const bool hasRawReg = (g_scan.raw_call != NULL && g_scan.bo_handle != NULL);
-        if (g_scan.fq(RDNA4R.dev, &q) == 0 && gm_scanout_query_valid(&q, hasRawReg, &pitch, &slotBytes)) {
-            const uint32_t newHdr = (q.flags & RDNA4N_SCANQ_HDR10) != 0 ? 1u : 0u;
-            if (q.hubp_format != g_scan.live_fmt || newHdr != g_scan.hdr_active) {
-                g_scan.live_fmt = q.hubp_format;
-                g_scan.hdr_active = newHdr;
-                if (g_scan.state == GM_SCANOUT_UNBOUND) {
-                    g_scan.pitch = pitch;
-                    g_scan.slot_bytes = slotBytes;
-                }
-                action = garnet_scan_classify(g_scan.live_fmt, g_scan.hdr_active, surfFourcc, surfCs);
-                geomMatches = (action == GARNET_SCAN_RAW_COPY) &&
-                    gm_scanout_surface_matches(g_scan.pw, g_scan.ph, g_scan.pitch, g_scan.live_fmt,
-                                               surfW, surfH, surfBpr, surfAlloc, surfFourcc);
-            }
-        }
+    bool geomMatches = gm_scanout_in_cb_action_ok(action, surfW, surfH, surfBpr, surfAlloc, surfFourcc);
+    if (!geomMatches && gm_scanout_refresh_query_locked(surfW, surfH)) {
+        action = garnet_scan_classify(g_scan.live_fmt, g_scan.hdr_active, surfFourcc, surfCs);
+        geomMatches = gm_scanout_in_cb_action_ok(action, surfW, surfH, surfBpr, surfAlloc, surfFourcc);
     }
     if (!geomMatches) {
         pthread_mutex_unlock(&g_scanMu);
@@ -2411,14 +2561,13 @@ GARNET_INTERNAL BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Textur
             return NO;
         }
         action = garnet_scan_classify(g_scan.live_fmt, g_scan.hdr_active, surfFourcc, surfCs);
-        geomMatches = (action == GARNET_SCAN_RAW_COPY) &&
-            gm_scanout_surface_matches(g_scan.pw, g_scan.ph, g_scan.pitch, g_scan.live_fmt,
-                                       surfW, surfH, surfBpr, surfAlloc, surfFourcc);
+        geomMatches = gm_scanout_in_cb_action_ok(action, surfW, surfH, surfBpr, surfAlloc, surfFourcc);
         if (!geomMatches) {
             pthread_mutex_unlock(&g_scanMu);
             return NO;
         }
     }
+    const bool needCompute = (action == GARNET_SCAN_BGRA_TO_L10R || action == GARNET_SCAN_COMPUTE_PQ_W30R);
     struct rdna4n_scan_status st;
     memset(&st, 0, sizeof(st));
     int rc = g_scan.fs(RDNA4R.dev, &st);
@@ -2449,8 +2598,18 @@ GARNET_INTERNAL BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Textur
     const uint32_t gen = g_scan.gen;
     pthread_mutex_unlock(&g_scanMu);
 
-    /* Record pure VRAM -> visible-VRAM copy directly inside CB so GPU FIFO order is exact
-     * and retireQ never runs a blocking rdna4_oneshot or 33 MB CPU memcpy. */
+    if (needCompute) {
+        garnet_hdr_pq_pc_t pcCheck;
+        if (!garnet_hdr_pq_fill_pc(&pcCheck, action, surfCs, pw, ph, pitch, pitch, 0u, g_scanHdr.ref_white_nits) ||
+            !gm_scanout_hdr_ensure_pipeline()) {
+            /* Fail closed: never flip unconverted BGRA/w30r bytes into an ARGB2101010 slot. */
+            rdna4_scanout_cancel_slot(slotIdx);
+            return NO;
+        }
+    }
+
+    /* Record pure VRAM -> visible-VRAM copy (and optional in-place 4-Bpp compute convert)
+     * directly inside CB so GPU FIFO order is exact and retireQ never runs a 33 MB CPU copy. */
     const VkImageLayout srcLay = rdna4_use_layout(tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     rdna4_tex_to(cmd, tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy bic = {
@@ -2462,13 +2621,31 @@ GARNET_INTERNAL BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Textur
         .imageExtent = { pw, ph, 1u },
     };
     vk->cmd_copy_image_to_buffer(cmd, tex->_img, srcLay, dstBuf, 1u, &bic);
-    VkMemoryBarrier vis = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
-    };
-    vk->cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             0u, 1u, &vis, 0u, NULL, 0u, NULL);
+    if (needCompute) {
+        VkMemoryBarrier xferToComp = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        };
+        vk->cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 0u, 1u, &xferToComp, 0u, NULL, 0u, NULL);
+        if (!gm_scanout_hdr_record_compute_pq(cmd, dstBuf, 0u, slotIdx, dstBuf,
+                                              pw, ph, pitch, pitch, surfCs,
+                                              action, g_scanHdr.ref_white_nits)) {
+            rdna4_tex_to(cmd, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            rdna4_scanout_cancel_slot(slotIdx);
+            return NO;
+        }
+    } else {
+        VkMemoryBarrier vis = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+        };
+        vk->cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 0u, 1u, &vis, 0u, NULL, 0u, NULL);
+    }
     rdna4_tex_to(cmd, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
     if (outSlotIdx) *outSlotIdx = slotIdx;
