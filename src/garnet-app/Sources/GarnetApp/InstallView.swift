@@ -164,7 +164,7 @@ struct InstallView: View {
                 Section("Uninstall") {
                     Toggle("Also remove saved app-denylist.txt", isOn: $model.removeDenylistOnUninstall)
                     Text(
-                        model.useBootKCExperimental
+                        model.selectedInstallMode == .bootkc
                             ? "Removes Garnet Data-volume bundles, staged firmware, and legacy v0.1.0 runtime files from \(GarnetPaths.nativeSupportDir) and system directories (AuxKC is rebuilt only if Garnet AuxKC kexts are installed). Use OpenCore Assistant -> Restore OpenCore… on your mounted EFI before rebooting to remove BootKC kexts and revert OpenCore entries."
                             : "Removes Garnet components and legacy v0.1.0 runtime files from \(GarnetPaths.nativeSupportDir) and system directories, then rebuilds AuxKC. Use OpenCore Assistant -> Restore OpenCore… on your mounted EFI before rebooting to revert OpenCore entries."
                     )
@@ -200,7 +200,7 @@ struct InstallView: View {
             }
             .formStyle(.grouped)
             .confirmationDialog(
-                model.useBootKCExperimental
+                model.selectedInstallMode == .bootkc
                     ? "Remove Garnet bundles and staged firmware from this Mac? Use OpenCore Assistant -> Restore OpenCore… to remove BootKC kexts from EFI."
                     : "Remove Garnet from macOS system disk and rebuild AuxKC?",
                 isPresented: $showUninstallConfirm

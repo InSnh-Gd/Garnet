@@ -23,7 +23,7 @@ final class GarnetAppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegat
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMainMenu()
         showMainWindow()
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         model.refreshAll()
     }
 
@@ -242,10 +242,6 @@ final class GarnetAppModel: ObservableObject {
 
     @Published var installVulkanICD: Bool = false
     @Published var selectedInstallMode: OpenCoreInstallMode = .auxkc
-    var useBootKCExperimental: Bool {
-        get { selectedInstallMode == .bootkc }
-        set { selectedInstallMode = newValue ? .bootkc : .auxkc }
-    }
     @Published var allowExperimentalNavi48: Bool = false
     @Published var removeDenylistOnUninstall: Bool = false
     @Published var isBusy: Bool = false

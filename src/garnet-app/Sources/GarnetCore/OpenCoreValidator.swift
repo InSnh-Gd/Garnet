@@ -1444,7 +1444,7 @@ public enum OpenCoreValidator {
 
         let wasAlreadyGarnetConfigured = looksAlreadyGarnetConfigured(root)
         let willInstallRecover: Bool
-        if let payloadURL, let recSrc = recoverInPayload, fm.fileExists(atPath: recSrc.path) {
+        if let recSrc = recoverInPayload, fm.fileExists(atPath: recSrc.path) {
             willInstallRecover = true
             applyRecoveryToolEntry(to: &root)
         } else {
@@ -2160,12 +2160,6 @@ public enum OpenCoreValidator {
         kept.append(contentsOf: baseRequiredBootArgs)
         if amfiMode == .legacy {
             kept.append("amfi=0x80")
-        }
-        switch mode {
-        case .full:
-            break
-        case .modeSmall:
-            break
         }
         kept.append(contentsOf: powerOptions.resolved().bootArgTokens)
         return kept.joined(separator: " ")

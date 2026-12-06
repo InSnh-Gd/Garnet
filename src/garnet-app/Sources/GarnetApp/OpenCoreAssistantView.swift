@@ -45,9 +45,6 @@ struct OpenCoreAssistantView: View {
                                 Text(part.displayLabel).tag(part.deviceIdentifier)
                             }
                         }
-                        .onChange(of: model.selectedEFIDeviceID) { _ in
-                            model.syncActiveConfigToSelectedEFI()
-                        }
 
                         HStack(spacing: 10) {
                             if let part = model.selectedEFIPartition {
@@ -476,11 +473,11 @@ struct OpenCoreAssistantView: View {
                                 OpenCoreValidator.sampleConfigSnippet(
                                     mode: model.selectedOCMode,
                                     amfiMode: model.selectedAMFIMode,
-                                    installMode: selectedInstallMode
+                                    installMode: model.selectedInstallMode
                                 ),
                                 forType: .string
                             )
-                            copiedBanner = "Copied \(model.selectedOCMode.displayName) (\(model.selectedAMFIMode.displayName), \(selectedInstallMode.displayName)) snippet"
+                            copiedBanner = "Copied \(model.selectedOCMode.displayName) (\(model.selectedAMFIMode.displayName), \(model.selectedInstallMode.displayName)) snippet"
                         }
                         if let copiedBanner {
                             Text(copiedBanner).font(.caption).foregroundColor(.green)
@@ -492,7 +489,7 @@ struct OpenCoreAssistantView: View {
                             OpenCoreValidator.sampleConfigSnippet(
                                 mode: model.selectedOCMode,
                                 amfiMode: model.selectedAMFIMode,
-                                installMode: selectedInstallMode
+                                installMode: model.selectedInstallMode
                             )
                         )
                             .font(.system(.caption, design: .monospaced))
@@ -521,10 +518,6 @@ struct OpenCoreAssistantView: View {
                 copiedBanner = nil
             }
         }
-    }
-
-    private var selectedInstallMode: OpenCoreInstallMode {
-        model.selectedInstallMode
     }
 
     @ViewBuilder

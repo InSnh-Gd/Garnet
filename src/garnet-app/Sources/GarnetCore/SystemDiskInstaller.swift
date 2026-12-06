@@ -365,7 +365,7 @@ public enum SystemDiskInstaller {
 
     public static func install(payloadURL: URL, options: InstallOptions, env: HostEnvironment) throws -> InstallPlanResult {
         let isSandbox = env.sysRoot.path != "/"
-        let useSigVerify = options.verifyCodeSignatures && (!isSandbox || options.verifyCodeSignatures)
+        let useSigVerify = options.verifyCodeSignatures
 
         let verified: VerifiedPayloadInfo
         do {

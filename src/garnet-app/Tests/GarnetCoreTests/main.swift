@@ -3254,7 +3254,7 @@ struct GarnetCoreTestsRunner {
               && !decodedLegacy.explicitlyDisabled && decodedLegacy.state == .registeredNotEnabled)
     }
 
-    static func runOptionalReal25G332Checks() throws {
+    static func runOptionalRealKCChecks() throws {
         let envMap = ProcessInfo.processInfo.environment
         guard let kcDir = envMap["GARNET_REAL_KC_DIR"], !kcDir.isEmpty,
               let payloadPath = envMap["GARNET_TEST_PAYLOAD"], !payloadPath.isEmpty else {
@@ -3264,12 +3264,12 @@ struct GarnetCoreTestsRunner {
         let sysKC = URL(fileURLWithPath: kcDir).appendingPathComponent("SystemKernelExtensions.kc").path
         let payloadURL = URL(fileURLWithPath: payloadPath)
 
-        print("Running real 25G332 KC verification against \(kcDir) & \(payloadPath)...")
+        print("Running real KC verification against \(kcDir) & \(payloadPath)...")
         let match = try MachOKCVerifier.matchVariant(variantsDirPayload: payloadURL, bootKCPath: bootKC, systemKCPath: sysKC)
-        check("Real 25G332 KC layout matches payload variant", match.matched && match.observations.count == 13, detail: match.summary)
+        check("Real KC layout matches payload variant", match.matched && match.observations.count == 13, detail: match.summary)
 
         let barCompat = PCIBarCompatCheck.checkBootKC(path: bootKC)
-        check("Real 25G332 BootKC IOPCIFamily exact-uuid matches", barCompat.compatible && barCompat.mode == .exactUUID && barCompat.entryHdrOffsetHex == "0x3712e", detail: "\(barCompat.status) \(barCompat.iopciFamilyUUID ?? "nil")")
+        check("Real BootKC IOPCIFamily exact-uuid matches", barCompat.compatible && barCompat.mode == .exactUUID && barCompat.entryHdrOffsetHex == "0x3712e", detail: "\(barCompat.status) \(barCompat.iopciFamilyUUID ?? "nil")")
     }
 
     static func runWatchdogTests(tempRoot: URL) {
@@ -4026,7 +4026,7 @@ struct GarnetCoreTestsRunner {
             try runOpenGLRoutingTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runCacheJanitorTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runFXPluginManagerTests(tempRoot: tempRoot)
-            try runOptionalReal25G332Checks()
+            try runOptionalRealKCChecks()
         } catch {
             failed += 1
             fputs("UNCAUGHT TEST EXCEPTION: \(error)\n", stderr)
