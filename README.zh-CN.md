@@ -29,7 +29,7 @@ Garnet 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon RX 9000 系列（
 | 模块 | 默认启用内容 |
 | --- | --- |
 | 安装与安全 | 主推 Full SIP（`0x00000000`）BootKC 模式，不在 `/Library/Extensions` 写入任何 kext，GPU 扩展包放在 `/Library/GPUBundles`，固件外置并校验 SHA-256；同时保留 AuxKC（`SIP 0x0003`）兼容回退模式。保留 OpenCore 原有 `SecureBootModel`，检测到 `Lilu.kext` 与 CA 签名载荷时自动选择 `AMFIAnchor`，并附带自动启动看门狗与 `GarnetRecover.efi`（支持 macOS 安全模式 `-x` 自动绕过）。 |
-| Metal 2/3/4 与 OpenGL 4.1 | `GarnetMetal.bundle` 采用纯 C11 核心与 PM4 后端，应用默认启用 Metal 4（`WindowServer` 保持 Metal 3），Full-BAR 下默认启用 `GARNET_SHARED_VRAM=auto`，内部回读暂存缓冲使用主机缓存内存以加快 IOSurface GPU 到 CPU 回读，补全 `AppleMetalOpenGLRenderer` 管线反射与间接 stage-in SPI 选择子以支持基于 Metal 的 OpenGL 4.1 应用，同时提供硬件光线追踪（含动态模糊）与 GFX12 WMMA 矩阵计算。 |
+| Metal 2/3/4 与 OpenGL 4.1 | `GarnetMetal.bundle` 采用纯 C11 核心与 RADV Vulkan 后端（另有按需实验性的 `GARNET_NATIVE_PM4` 直发快路径），应用默认启用 Metal 4（`WindowServer` 保持 Metal 3），Full-BAR 下默认启用 `GARNET_SHARED_VRAM=auto`，内部回读暂存缓冲使用主机缓存内存以加快 IOSurface GPU 到 CPU 回读，补全 `AppleMetalOpenGLRenderer` 管线反射与间接 stage-in SPI 选择子以支持基于 Metal 的 OpenGL 4.1 应用，同时提供硬件光线追踪（含动态模糊）与 GFX12 WMMA 矩阵计算。 |
 | 显示与硬件光标 | DCN 4.01 搭配 DML 2.1 时钟规划与 DSC，按显示器 EDID 能力默认开启 10 位 SDR 与 DP/HDMI HDR10（DisplayPort 原生 HDR10 已在实机验证至 4K@120Hz），默认开启 CoreDisplay HiDPI 缩放合成（`garnet-scaler=0` 可关闭），支持通过 DDC/CI 在“系统设置”与控制中心调节亮度（`garnet-ddc-edm`），并启用 128 KiB 双缓冲 128x128 硬件光标。 |
 | 显示音频 | `GarnetDisplayAudio.driver` CoreAudio HAL 插件配合内核 `GarnetHDAU`（`1002:ab40`）提供 DP/HDMI 音频输出，默认开启，且已与 `garnet-ddc=0`、`garnet-i2c=0` 解耦。 |
 | Vulkan 1.4 WSI | 可选安装 RADV Vulkan 驱动（`libvulkan_radeon.dylib`），支持 `VK_EXT_metal_surface`，Full-BAR 下默认启用 `vram-shadow` 零拷贝呈现（`GARNET_WSI_PRESENT_MODE=vram-shadow`；设置 `GARNET_WSI_ZERO_COPY=0` 可回退到 Metal blit）。 |
@@ -180,7 +180,7 @@ tools/rdna4/build-release-dmg.sh OUT_DIR/payload OUT_DIR/dmg
 | `src/garnet-accel` | macOS `IOAcceleratorFamily2` 对接驱动（`GarnetAccel.kext`） |
 | `src/garnet-pci-compat` | OpenCore 早期 Full-BAR 辅助扩展（`GarnetPCIBarCompat.kext`） |
 | `src/garnet-recover-efi` | 独立 UEFI OpenCore 启动菜单恢复工具（`GarnetRecover.efi`） |
-| `src/garnet-metal` | `GarnetMetal.bundle`（纯 C11 核心、PM4 后端、Metal 2/3/4、光追与 OpenGL 桥接） |
+| `src/garnet-metal` | `GarnetMetal.bundle`（纯 C11 核心、RADV Vulkan 后端、可选 PM4 快路径、Metal 2/3/4、光追与 OpenGL 桥接） |
 | `src/garnet-display-audio` | DP/HDMI 显示音频 CoreAudio HAL 插件（`GarnetDisplayAudio.driver`） |
 | `src/garnet-gl` | 可选 Zink OpenGL 4.6 路由库与测试 |
 | `src/garnet-vt` | 进程内 VideoToolbox Vulkan Video 桥接库（`libgarnetvt.dylib`） |

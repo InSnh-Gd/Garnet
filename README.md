@@ -29,7 +29,7 @@ The default Garnet `v0.2.5` stack enables the components below out of the box wi
 | Area | Included by default |
 | --- | --- |
 | Install and security | Primary Full SIP (`0x00000000`) BootKC mode with zero `/Library/Extensions` kexts, bundles in `/Library/GPUBundles`, and external SHA-256 firmware, plus AuxKC (`SIP 0x0003`) compatibility fallback. Preserves OpenCore `SecureBootModel`, auto-selects `AMFIAnchor` when `Lilu.kext` and a CA-signed payload are present, and ships an automatic boot watchdog plus `GarnetRecover.efi` (with Safe Mode `-x` bypass). |
-| Metal 2/3/4 and OpenGL 4.1 | Pure C11 core and PM4 backend in `GarnetMetal.bundle`, Metal 4 on by default for apps (`WindowServer` stays on Metal 3), `GARNET_SHARED_VRAM=auto` on Full-BAR, host-cached staging buffers for IOSurface GPU-to-CPU readback, complete `AppleMetalOpenGLRenderer` pipeline-reflection and indirect stage-in SPI selectors for OpenGL 4.1 apps on Metal, hardware ray tracing with motion blur, and GFX12 WMMA matrix compute. |
+| Metal 2/3/4 and OpenGL 4.1 | Pure C11 core on top of the RADV Vulkan backend in `GarnetMetal.bundle` (plus an opt-in `GARNET_NATIVE_PM4` fast path), Metal 4 on by default for apps (`WindowServer` stays on Metal 3), `GARNET_SHARED_VRAM=auto` on Full-BAR, host-cached staging buffers for IOSurface GPU-to-CPU readback, complete `AppleMetalOpenGLRenderer` pipeline-reflection and indirect stage-in SPI selectors for OpenGL 4.1 apps on Metal, hardware ray tracing with motion blur, and GFX12 WMMA matrix compute. |
 | Display and cursor | DCN 4.01 with DML 2.1 clock planning, DSC, default-on 10-bit SDR and DP/HDMI HDR10 gated by sink EDID (native HDR10 verified live over DisplayPort up to 4K@120Hz), default-on CoreDisplay scaled HiDPI synthesis (`garnet-scaler=0` disables), DDC/CI System Settings and Control Center brightness slider (`garnet-ddc-edm`), and a 128 KiB double-buffered 128x128 hardware cursor. |
 | Display audio | `GarnetDisplayAudio.driver` CoreAudio HAL plug-in paired with kernel `GarnetHDAU` (`1002:ab40`) for DP/HDMI audio playback, enabled by default and decoupled from `garnet-ddc=0` and `garnet-i2c=0`. |
 | Vulkan 1.4 WSI | Optional RADV Vulkan driver (`libvulkan_radeon.dylib`) with `VK_EXT_metal_surface` and Full-BAR default-on `vram-shadow` zero-copy presentation (`GARNET_WSI_PRESENT_MODE=vram-shadow`; set `GARNET_WSI_ZERO_COPY=0` to fall back to Metal blit). |
@@ -180,7 +180,7 @@ To build with `AMFIAnchor` signing instead of ad-hoc (`amfi=0x80`), generate an 
 | `src/garnet-accel` | macOS `IOAcceleratorFamily2` integration kext (`GarnetAccel.kext`) |
 | `src/garnet-pci-compat` | Early OpenCore Full-BAR helper (`GarnetPCIBarCompat.kext`) |
 | `src/garnet-recover-efi` | Standalone UEFI OpenCore Picker recovery tool (`GarnetRecover.efi`) |
-| `src/garnet-metal` | `GarnetMetal.bundle` (pure C11 core, PM4 backend, Metal 2/3/4, ray tracing, OpenGL bridge) |
+| `src/garnet-metal` | `GarnetMetal.bundle` (pure C11 core on RADV Vulkan, opt-in PM4 fast path, Metal 2/3/4, ray tracing, OpenGL bridge) |
 | `src/garnet-display-audio` | CoreAudio HAL plug-in for DP/HDMI audio (`GarnetDisplayAudio.driver`) |
 | `src/garnet-gl` | Optional Zink OpenGL 4.6 routing libraries and tests |
 | `src/garnet-vt` | In-process VideoToolbox Vulkan Video bridge (`libgarnetvt.dylib`) |
