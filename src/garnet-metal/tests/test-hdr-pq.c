@@ -197,12 +197,19 @@ static void test_classify_truth_table(void) {
                     }
                     garnet_scan_action_t got = garnet_scan_classify(lf, hdr, fc, cs);
                     if (got != expect) mismatches++;
+                    garnet_scan_action_t got0 = garnet_scan_classify_ex(lf, hdr, 0u, fc, cs);
+                    if (got0 != expect) mismatches++;
+                    garnet_scan_action_t expect1 =
+                        (expect == GARNET_SCAN_BGRA_TO_L10R) ? GARNET_SCAN_REJECT : expect;
+                    garnet_scan_action_t got1 = garnet_scan_classify_ex(lf, hdr, 1u, fc, cs);
+                    if (got1 != expect1) mismatches++;
                     total++;
                 }
             }
         }
     }
-    CHECK("exhaustive 504-case classify truth table", total == 504u && mismatches == 0u);
+    CHECK("exhaustive 504-case classify and native-l10r latch truth table",
+          total == 504u && mismatches == 0u);
 
     // Colorspace name parser checks (fail-closed on non-linear extended sRGB, HLG, unknown, NULL).
     CHECK("parse kCGColorSpace names",

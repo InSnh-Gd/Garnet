@@ -102,6 +102,46 @@ static void test_scanout_flip_state_and_fallbacks(void) {
     assert(gm_scanout_pick_reusable_slot(&st, kslots, localBusy, RDNA4N_SCAN_MAX_SLOTS, 0u) == 1);
     localBusy[1] = true;
     assert(gm_scanout_pick_reusable_slot(&st, kslots, localBusy, RDNA4N_SCAN_MAX_SLOTS, 0u) == -1);
+
+    /* Stale-serial rejection: newer retired frame supersedes older retrying frame. */
+    assert(gm_scanout_serial_is_current(0ull, 10ull, 12ull));
+    assert(!gm_scanout_serial_is_current(10ull, 10ull, 10ull));
+    assert(!gm_scanout_serial_is_current(9ull, 10ull, 10ull));
+    assert(gm_scanout_serial_is_current(11ull, 10ull, 11ull));
+    assert(!gm_scanout_serial_is_current(11ull, 10ull, 12ull));
+    assert(gm_scanout_serial_is_current(12ull, 10ull, 12ull));
+
+    /* Retry-slot reclamation: prefer idle slot; reclaim sleeping retry slot only when tight;
+     * never reclaim in-flight non-retry busy slot or kernel INUSE/PENDING slot. */
+    bool retryBusy[RDNA4N_SCAN_MAX_SLOTS] = { false, false, false };
+    bool reclaimed = false;
+    assert(gm_scanout_pick_reusable_or_retry_slot(&st, kslots, localBusy, retryBusy,
+                                                  RDNA4N_SCAN_MAX_SLOTS, 0u, &reclaimed) == -1);
+    assert(!reclaimed);
+    retryBusy[0] = true; /* INUSE in kernel: must NOT reclaim. */
+    retryBusy[2] = true; /* PENDING in kernel: must NOT reclaim. */
+    assert(gm_scanout_pick_reusable_or_retry_slot(&st, kslots, localBusy, retryBusy,
+                                                  RDNA4N_SCAN_MAX_SLOTS, 0u, &reclaimed) == -1);
+    assert(!reclaimed);
+    retryBusy[1] = true; /* REUSABLE in kernel and only sleeping in retry: reclaim cleanly. */
+    assert(gm_scanout_pick_reusable_or_retry_slot(&st, kslots, localBusy, retryBusy,
+                                                  RDNA4N_SCAN_MAX_SLOTS, 0u, &reclaimed) == 1);
+    assert(reclaimed);
+    /* When an idle reusable slot exists, prefer it over reclaiming a retry slot. */
+    st.slot[2].flags = RDNA4N_SCANSLOT_REUSABLE;
+    retryBusy[2] = false;
+    assert(gm_scanout_pick_reusable_or_retry_slot(&st, kslots, localBusy, retryBusy,
+                                                  RDNA4N_SCAN_MAX_SLOTS, 0u, &reclaimed) == 2);
+    assert(!reclaimed);
+
+    /* Secondary BGRA status probe rate-limiting: zero ioctls when 'l10r' is recent or
+     * a poll just ran within 50 ms; re-enables once both exceed cooldown. */
+    const uint64_t cd = UINT64_C(50000000);
+    assert(!gm_scanout_should_poll_bgra_status(100000000ull, 80000000ull, 0ull, cd));
+    assert(gm_scanout_should_poll_bgra_status(130000000ull, 80000000ull, 0ull, cd));
+    assert(!gm_scanout_should_poll_bgra_status(150000000ull, 80000000ull, 130000000ull, cd));
+    assert(gm_scanout_should_poll_bgra_status(180000000ull, 80000000ull, 130000000ull, cd));
+    assert(gm_scanout_should_poll_bgra_status(180000000ull, 0ull, 0ull, cd));
 }
 
 int main(void) {

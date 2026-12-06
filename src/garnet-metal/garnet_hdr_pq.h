@@ -174,6 +174,20 @@ static inline garnet_scan_action_t garnet_scan_classify(uint32_t live_fmt, uint3
     return GARNET_SCAN_REJECT;
 }
 
+/* Generation-aware scanout classification: once native 10-bit 'l10r' is active on
+ * an SDR ARGB2101010 plane (hdr_active == 0), reject secondary 8-bit 'BGRA' surfaces
+ * so dual-format WindowServer surfaces never contend for HUBP0 scanout slots. */
+static inline garnet_scan_action_t garnet_scan_classify_ex(uint32_t live_fmt,
+                                                           uint32_t hdr_active,
+                                                           uint32_t native_l10r_active,
+                                                           uint32_t fourcc,
+                                                           garnet_colorspace_t cs) {
+    const garnet_scan_action_t act = garnet_scan_classify(live_fmt, hdr_active, fourcc, cs);
+    if (act == GARNET_SCAN_BGRA_TO_L10R && native_l10r_active)
+        return GARNET_SCAN_REJECT;
+    return act;
+}
+
 static inline int garnet_hdr_src_geom_ok(garnet_scan_action_t action, uint32_t w, uint32_t h,
                                          uint32_t src_bpr, uint64_t alloc,
                                          uint32_t plane_w, uint32_t plane_h, uint32_t dst_pitch) {

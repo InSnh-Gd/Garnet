@@ -162,4 +162,53 @@ static inline int gm_scanout_pick_reusable_slot(const struct rdna4n_scan_status 
     return -1;
 }
 
+/* Returns true if present_serial is still the newest retired frame eligible to flip.
+ * Any frame older than last_presented_serial or latest_ready_serial is dropped immediately
+ * instead of flipping stale pixels or colliding with a newer frame. */
+static inline bool gm_scanout_serial_is_current(uint64_t present_serial,
+                                                uint64_t last_presented_serial,
+                                                uint64_t latest_ready_serial) {
+    if (present_serial == 0ull) return true;
+    if (present_serial <= last_presented_serial) return false;
+    if (latest_ready_serial != 0ull && present_serial < latest_ready_serial) return false;
+    return true;
+}
+
+/* Picks an idle reusable slot first; if none are free, reclaims a reusable slot whose
+ * GPU copy already completed and is only sleeping on a stale kBusy present retry. */
+static inline int gm_scanout_pick_reusable_or_retry_slot(const struct rdna4n_scan_status *st,
+                                                         const uint32_t kslots[RDNA4N_SCAN_MAX_SLOTS],
+                                                         const bool local_busy[RDNA4N_SCAN_MAX_SLOTS],
+                                                         const bool retry_busy[RDNA4N_SCAN_MAX_SLOTS],
+                                                         uint32_t num_slots,
+                                                         uint32_t rr_cursor,
+                                                         bool *out_reclaimed_retry) {
+    if (out_reclaimed_retry) *out_reclaimed_retry = false;
+    int idx = gm_scanout_pick_reusable_slot(st, kslots, local_busy, num_slots, rr_cursor);
+    if (idx >= 0 || !local_busy || !retry_busy) return idx;
+    if (num_slots == 0u || num_slots > RDNA4N_SCAN_MAX_SLOTS) return -1;
+    bool effective_busy[RDNA4N_SCAN_MAX_SLOTS];
+    for (uint32_t i = 0u; i < num_slots; ++i) {
+        effective_busy[i] = local_busy[i] && !retry_busy[i];
+    }
+    idx = gm_scanout_pick_reusable_slot(st, kslots, effective_busy, num_slots, rr_cursor);
+    if (idx >= 0 && out_reclaimed_retry) *out_reclaimed_retry = true;
+    return idx;
+}
+
+/* Rate-limits kernel scanStatus mode-change probes on secondary 'BGRA' commits while
+ * native 10-bit 'l10r' is latched: zero ioctls in steady-state dual-format rendering
+ * (when 'l10r' was seen recently), while still rebinding promptly after depth=1 -> depth=0. */
+static inline bool gm_scanout_should_poll_bgra_status(uint64_t now_ns,
+                                                      uint64_t last_l10r_ns,
+                                                      uint64_t last_poll_ns,
+                                                      uint64_t cooldown_ns) {
+    if (cooldown_ns == 0ull) return true;
+    if (last_l10r_ns != 0ull && now_ns >= last_l10r_ns && (now_ns - last_l10r_ns) < cooldown_ns)
+        return false;
+    if (last_poll_ns != 0ull && now_ns >= last_poll_ns && (now_ns - last_poll_ns) < cooldown_ns)
+        return false;
+    return true;
+}
+
 #endif /* GARNET_SCANOUT_FLIP_PURE_H */

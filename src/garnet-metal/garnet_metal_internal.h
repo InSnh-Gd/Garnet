@@ -936,7 +936,7 @@ static inline void rdna4_lk_scope_cleanup(int *unused) {
 #define RDNA4_LK_SCOPE __attribute__((cleanup(rdna4_lk_scope_cleanup))) int _rdna4_lk_guard = 0
 GARNET_INTERNAL_EXTERN NSData *rdna4_function_reflection_data(id<MTLFunction> fn);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_disp_next_commit_seq(void);
-GARNET_INTERNAL_EXTERN int rdna4_disp_commit_begin(uint32_t sid, uint32_t dispMask,
+GARNET_INTERNAL_EXTERN int rdna4_disp_commit_begin(IOSurfaceRef surf, uint32_t sid, uint32_t dispMask,
                                                    uint64_t presentSerial, uint64_t commitNs);
 GARNET_INTERNAL_EXTERN void rdna4_disp_cancel_slot(int dfSlot);
 GARNET_INTERNAL_EXTERN BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Texture *tex,

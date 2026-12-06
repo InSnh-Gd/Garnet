@@ -243,7 +243,7 @@ static BOOL gm_cb_publish_iosurface_staging(RDNA4CommandBuffer *cb,
     return YES;
 }
 
-static void gm_cb_publish_iosurfaces(RDNA4CommandBuffer *cb, NSArray *iow, uint64_t pser,
+static void gm_cb_publish_iosurfaces(RDNA4CommandBuffer *cb, NSArray *iow,
                                       NSMapTable<RDNA4Texture *, RDNA4Buffer *> *writes) {
     if (cb) rdna4_ios_end_pending_publish(cb->_core.cb_id);
 
@@ -278,7 +278,7 @@ static void gm_cb_publish_iosurfaces(RDNA4CommandBuffer *cb, NSArray *iow, uint6
             }
         }
         if (dfSlot == -2) continue;
-        const uint64_t effSer = commitSeq ? commitSeq : pser;
+        const uint64_t effSer = commitSeq ? commitSeq : rdna4_disp_next_commit_seq();
         if (scanSlot >= 0) {
             /* Fast path: VRAM->visible-VRAM copy already completed inside this CB;
              * run adaptive Present Hold + scanout_present on dedicated queue (<2 us here). */
@@ -295,7 +295,7 @@ static void gm_cb_publish_iosurfaces(RDNA4CommandBuffer *cb, NSArray *iow, uint6
         uint32_t stagingBpr = (uint32_t)it->_iosBpr;
         BOOL presented = rdna4_present_iosurface_ex(it->_ios, staging, stagingBpr,
                                                     dispMask, dfSlot, commitNs, effSer);
-        if (!presented && !flushedVs && it->_vsOwned && it->_vsId) {
+        if (!presented && !flushedVs && it->_vsOwned && it->_vsId && !rdna4_scanout_is_active()) {
             rdna4_vs_flush_one(it->_vsId);
         }
     }
@@ -1376,7 +1376,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
         }
         if (seg->signals.count && _iow.count) {
             _pser = _pser ? _pser : gm_memory_pool_next_serial(&RDNA4P.core);
-            gm_cb_publish_iosurfaces(self, _iow, _pser, _iosWritebacks);
+            gm_cb_publish_iosurfaces(self, _iow, _iosWritebacks);
             BOOL moreWork = NO;
             for (NSUInteger j = i + 1u; j < _eventSegments.count; ++j) {
                 RDNA4CommandSegment *nxt = _eventSegments[j];
@@ -2219,7 +2219,7 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
     _gpuEnd = (nowSec > _gpuStart) ? nowSec : (_gpuStart + 1e-6);
     if (_iow.count && !_iowPublished && !_encErr) {
         if (_eventSegments.count || gm_cb_publish_iosurface_staging(self, _iosWritebacks)) {
-            gm_cb_publish_iosurfaces(self, _iow, _pser, _iosWritebacks);
+            gm_cb_publish_iosurfaces(self, _iow, _iosWritebacks);
             _iowPublished = YES;
         }
     }
@@ -2297,7 +2297,7 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
             id tex = ((id (*)(id, SEL))objc_msgSend)(drawable, @selector(texture));
             if ([tex isKindOfClass:RDNA4Texture.class]) {
                 IOSurfaceRef surf = [(RDNA4Texture *)tex rdna4UCSurface];
-                if (surf) rdna4_present_iosurface(surf, pser);
+                if (surf) rdna4_present_iosurface(surf, rdna4_disp_next_commit_seq());
             }
         }
         if (presKind == 1 && [drawable respondsToSelector:@selector(presentAtTime:)]) {
@@ -2869,7 +2869,8 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
         const uint64_t seq = rdna4_disp_next_commit_seq();
         _dispCommitSeq[i] = seq;
         _dispCommitNs[i] = commitNs;
-        _dispSlot[i] = rdna4_disp_commit_begin(_dispSid[i], _dispMask[i], seq, commitNs);
+        _dispSlot[i] = rdna4_disp_commit_begin(_dispTex[i] ? _dispTex[i]->_ios : NULL,
+                                               _dispSid[i], _dispMask[i], seq, commitNs);
         if (_dispSlot[i] != -2 && cmd != VK_NULL_HANDLE && _dispTex[i]) {
             (void)rdna4_scanout_record_in_cb(cmd, _dispTex[i],
                                              &_dispScanSlot[i], &_dispScanKsl[i], &_dispScanGen[i]);
@@ -3061,7 +3062,7 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
 - (void)rdna4RetireMetal4Recording {
     const BOOL ok = (_encErr == nil && _core.status != GM_CB_STATUS_ERROR) &&
         gm_cb_publish_iosurface_staging(self, _iosWritebacks);
-    if (_iow.count && ok) gm_cb_publish_iosurfaces(self, _iow, 0ull, _iosWritebacks);
+    if (_iow.count && ok) gm_cb_publish_iosurfaces(self, _iow, _iosWritebacks);
     NSArray *internalCompH = _internalCompletedHandlers.count ? [_internalCompletedHandlers copy] : nil;
     [_internalCompletedHandlers removeAllObjects];
     if (ok) {
