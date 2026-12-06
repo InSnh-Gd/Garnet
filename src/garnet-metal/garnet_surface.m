@@ -2908,9 +2908,10 @@ static void gm_scanout_present_slot_try(int slotIdx, uint32_t ksl, uint32_t gen,
                 gm_scanout_serial_is_current(presentSerial, g_scan.last_presented_serial,
                                              g_scan.latest_ready_serial)) {
                 scheduleRetry = true;
-                uint64_t halfPeriod = rdna4df_retry_delay_ns(g_scan.refresh_mhz) / 2ull;
-                if (halfPeriod < UINT64_C(2000000)) halfPeriod = UINT64_C(2000000);
-                retryDelayNs = halfPeriod;
+                /* Wait one full VBL period so the pending flip is guaranteed latched on retry #1
+                 * instead of waking mid-frame for a duplicate kBusy refusal; latest_ready_serial
+                 * and slot_retry reclamation still drop/reclaim immediately if a newer frame arrives. */
+                retryDelayNs = rdna4df_retry_delay_ns(g_scan.refresh_mhz);
                 g_scan.slot_retry[slotIdx] = true;
                 nextRetryTok = ++g_scan.slot_retry_gen[slotIdx];
             }
