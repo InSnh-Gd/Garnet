@@ -19,7 +19,7 @@
 #include <libkern/c++/OSCollectionIterator.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
-#include <libkern/c++/OSString.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
 
@@ -38,7 +38,7 @@ uint64_t ddc_now_ms() {
 rdna4ddc::BootPolicy read_boot_policy() {
     uint32_t i2cVal = 1u;
     uint32_t ddcVal = 1u;
-    uint32_t edmVal = 0u;
+    uint32_t edmVal = 1u;
     const bool hasI2c = PE_parse_boot_argn("garnet-i2c", &i2cVal, sizeof(i2cVal));
     const bool hasDdc = PE_parse_boot_argn("garnet-ddc", &ddcVal, sizeof(ddcVal));
     const bool hasEdm = PE_parse_boot_argn("garnet-ddc-edm", &edmVal, sizeof(edmVal));
@@ -332,22 +332,64 @@ void publish_params_to_display(HeadSlot &h, bool includeCapabilityTag = true) {
     IOService *disp = nullptr;
     rdna4ddc::VerifiedParamsSnapshot snap {};
     bool tagEdm = false;
+    bool clearStaleEdm = false;
 
     IOLockLock(lk);
     if (h.display && h.policy.ddcParamHandlerEnabled) {
         snap = rdna4ddc::snapshot_verified_params(h.ddc);
         if (!snap.hasAny) {
+            const bool wasPublished = h.paramsPublished;
             h.paramsPublished = false;
             h.paramsSignature = 0u;
+            if (includeCapabilityTag || wasPublished) {
+                disp = h.display;
+                disp->retain();
+                clearStaleEdm = true;
+            }
         } else if (!h.paramsPublished || snap.signature != h.paramsSignature) {
             disp = h.display;
             disp->retain();
-            tagEdm = includeCapabilityTag && h.policy.edmCapabilityTag;
+            tagEdm = includeCapabilityTag && h.policy.edmCapabilityTag &&
+                     snap.entries[rdna4ddc::kParamBrightness].supported;
+            clearStaleEdm = includeCapabilityTag && !tagEdm;
         }
     }
     IOLockUnlock(lk);
 
     if (!disp) return;
+
+    auto removeCapabilityTag = [](IOService *target) {
+        if (const OSSymbol *capKey = display_key_capability_string()) {
+            target->removeProperty(capKey);
+        } else {
+            target->removeProperty("IODisplayCapabilityString");
+        }
+    };
+
+    if (!snap.hasAny) {
+        if (clearStaleEdm) {
+            removeCapabilityTag(disp);
+        }
+        disp->release();
+        return;
+    }
+
+    // Publish IODisplayCapabilityString as OSData BEFORE IODisplayParameters so
+    // corebrightnessd's _DSIICDeviceNew -> _setEDMStatus reads a CFData payload
+    // without a boot race (OSString causes CFDataGetBytePtr(NULL) crash).
+    if (tagEdm) {
+        static constexpr char kEdmCap[] = "(model(EDM))";
+        if (OSData *edmData = OSData::withBytes(kEdmCap, sizeof(kEdmCap) - 1u)) {
+            if (const OSSymbol *capKey = display_key_capability_string()) {
+                disp->setProperty(capKey, edmData);
+            } else {
+                disp->setProperty("IODisplayCapabilityString", edmData);
+            }
+            edmData->release();
+        }
+    } else if (clearStaleEdm) {
+        removeCapabilityTag(disp);
+    }
 
     const OSSymbol *paramsKey = display_key_parameters();
     OSObject *existingObj = paramsKey ? disp->copyProperty(paramsKey) : nullptr;
@@ -359,14 +401,6 @@ void publish_params_to_display(HeadSlot &h, bool includeCapabilityTag = true) {
         bool published = false;
         if (paramsKey) {
             published = disp->setProperty(paramsKey, fresh);
-        }
-        if (tagEdm) {
-            if (const OSSymbol *capKey = display_key_capability_string()) {
-                if (OSString *edmStr = OSString::withCString("model(EDM)")) {
-                    disp->setProperty(capKey, edmStr);
-                    edmStr->release();
-                }
-            }
         }
         if (published) {
             IOLockLock(lk);

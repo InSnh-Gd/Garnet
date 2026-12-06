@@ -316,19 +316,19 @@ struct DdcCiPacing {
 struct BootPolicy {
     bool i2cEnabled = true;
     bool ddcParamHandlerEnabled = true;
-    bool edmCapabilityTag = false;
+    bool edmCapabilityTag = true;
 };
 
 // garnet-i2c=0 disables both GarnetI2CInterface and GarnetDisplayParameterHandler.
 // garnet-ddc=0 disables GarnetDisplayParameterHandler while keeping GarnetI2CInterface active.
-// garnet-ddc-edm=0/1 toggles "model(EDM)" in IODisplayCapabilityString.
+// garnet-ddc-edm=0/1 toggles "(model(EDM))" OSData in IODisplayCapabilityString (default ON).
 constexpr BootPolicy compute_boot_policy(bool hasI2cArg, uint32_t i2cVal,
                                          bool hasDdcArg, uint32_t ddcVal,
                                          bool hasEdmArg, uint32_t edmVal) {
     BootPolicy p {};
     p.i2cEnabled = (!hasI2cArg || i2cVal != 0u);
     p.ddcParamHandlerEnabled = p.i2cEnabled && (!hasDdcArg || ddcVal != 0u);
-    p.edmCapabilityTag = (hasEdmArg && edmVal != 0u);
+    p.edmCapabilityTag = p.ddcParamHandlerEnabled && (!hasEdmArg || edmVal != 0u);
     return p;
 }
 

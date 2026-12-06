@@ -880,23 +880,23 @@ int test_dekker_quiesce_barrier() {
 }
 
 int test_boot_arg_policy() {
-    // Default: both GarnetI2CInterface and GarnetDisplayParameterHandler enabled, EDM tag off.
+    // Default: GarnetI2CInterface, GarnetDisplayParameterHandler, and EDM capability tag all enabled.
     const BootPolicy def = compute_boot_policy(false, 0u, false, 0u, false, 0u);
-    CHECK(def.i2cEnabled && def.ddcParamHandlerEnabled && !def.edmCapabilityTag);
+    CHECK(def.i2cEnabled && def.ddcParamHandlerEnabled && def.edmCapabilityTag);
 
-    // garnet-ddc=0: disables native parameter handler while keeping GarnetI2CInterface active!
+    // garnet-ddc=0: disables native parameter handler and EDM tag while keeping GarnetI2CInterface active.
     const BootPolicy ddcOff = compute_boot_policy(false, 0u, true, 0u, false, 0u);
     CHECK(ddcOff.i2cEnabled && !ddcOff.ddcParamHandlerEnabled && !ddcOff.edmCapabilityTag);
 
-    // garnet-i2c=0: full kill switch (disables both even if garnet-ddc=1).
+    // garnet-i2c=0: full kill switch (disables I2C, parameter handler, and EDM even if garnet-ddc=1).
     const BootPolicy i2cOff = compute_boot_policy(true, 0u, true, 1u, false, 0u);
-    CHECK(!i2cOff.i2cEnabled && !i2cOff.ddcParamHandlerEnabled);
+    CHECK(!i2cOff.i2cEnabled && !i2cOff.ddcParamHandlerEnabled && !i2cOff.edmCapabilityTag);
 
-    // garnet-ddc-edm=1 / 0: toggles IODisplayCapabilityString "model(EDM)" test tag.
+    // garnet-ddc-edm=1 / 0: toggles IODisplayCapabilityString "(model(EDM))" OSData tag.
     const BootPolicy edmOn = compute_boot_policy(false, 0u, false, 0u, true, 1u);
     const BootPolicy edmOff = compute_boot_policy(false, 0u, false, 0u, true, 0u);
     CHECK(edmOn.i2cEnabled && edmOn.ddcParamHandlerEnabled && edmOn.edmCapabilityTag);
-    CHECK(!edmOff.edmCapabilityTag);
+    CHECK(edmOff.i2cEnabled && edmOff.ddcParamHandlerEnabled && !edmOff.edmCapabilityTag);
 
     return 0;
 }
