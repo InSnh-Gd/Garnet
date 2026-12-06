@@ -933,6 +933,7 @@ GARNET_INTERNAL BOOL rdna4x_list_exported_symbols_for_module(
 - (NSArray<id<MTLBinding>> *)vertexBindings API_AVAILABLE(macos(13.0)) { return (NSArray<id<MTLBinding>> *)_vArgs; }
 - (NSArray<id<MTLBinding>> *)fragmentBindings API_AVAILABLE(macos(13.0)) { return (NSArray<id<MTLBinding>> *)_fArgs; }
 - (NSDictionary *)performanceStatistics { return nil; }
+- (GMReflectionFlags)usageFlags { GMReflectionFlags f = { 0 }; return f; }
 - (NSData *)vertexPluginReturnData { return nil; }
 - (NSData *)fragmentPluginReturnData { return nil; }
 @end
@@ -952,6 +953,8 @@ GARNET_INTERNAL BOOL rdna4x_list_exported_symbols_for_module(
 }
 - (NSArray<MTLArgument *> *)arguments { return _cArgs; }
 - (NSArray<id<MTLBinding>> *)bindings API_AVAILABLE(macos(13.0)) { return (NSArray<id<MTLBinding>> *)_cArgs; }
+- (NSDictionary *)performanceStatistics { return nil; }
+- (GMReflectionFlags)usageFlags { GMReflectionFlags f = { 0 }; return f; }
 - (NSData *)pluginReturnData { return nil; }
 @end
 

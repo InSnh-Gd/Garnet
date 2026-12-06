@@ -88,10 +88,6 @@ typedef struct {
     unsigned int patch;
 } GMTargetArchVersion;
 
-typedef struct {
-    uint64_t bits;
-} GMReflectionFlags;
-
 /* Non-Apple synthetic target architecture IDs so MTLLoader slice lookup fails cleanly
  * instead of aborting when -targetDeviceArchitecture is queried on a discrete GPU. */
 #define GM_TARGET_ARCH_CPUTYPE  0x47524E54u

@@ -385,6 +385,10 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
 - (id)device { return _dev; }
 - (NSString *)label { return _lbl; }
 - (void)setLabel:(NSString *)l { _lbl = [l copy]; }
+- (BOOL)readsDepth { return gm_depth_stencil_reads_depth(&_state) ? YES : NO; }
+- (BOOL)writesDepth { return gm_depth_stencil_writes_depth(&_state) ? YES : NO; }
+- (BOOL)readsStencil { return gm_depth_stencil_reads_stencil(&_state) ? YES : NO; }
+- (BOOL)writesStencil { return gm_depth_stencil_writes_stencil(&_state) ? YES : NO; }
 - (const gm_depth_stencil_state_t *)rdna4State { return &_state; }
 - (const RDNA4DSInfo *)rdna4Info { return &_info; }
 

@@ -2973,6 +2973,7 @@ static void gm_linimg_retire_cb(void *arg) {
 - (void)didModifyData {}
 - (BOOL)canGenerateMipmapLevels { return _levels > 1u; }
 - (void)generateMipmapLevel:(NSUInteger)level slice:(NSUInteger)slice { (void)level; (void)slice; }
+- (uint32_t)swizzleKey { return _swizzlePacked; }
 - (NSUInteger)numFaces { return (_tt == MTLTextureTypeCube || _tt == MTLTextureTypeCubeArray) ? 6u : 1u; }
 - (NSUInteger)resourceIndex { return 0u; }
 - (void *)virtualAddress { return ([self rdna4IsIOS] || [self rdna4BufLinear]) ? [self rdna4IBase] : NULL; }

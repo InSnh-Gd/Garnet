@@ -1010,6 +1010,30 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     _lastPushValid = NO;
 }
 
+- (void)setStageInRegionWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer
+                      indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    if (!indirectBuffer || ![indirectBuffer isKindOfClass:RDNA4Buffer.class]) {
+        _hasStageInRegion = NO;
+        _lastPushValid = NO;
+        return;
+    }
+    RDNA4Buffer *b = (RDNA4Buffer *)indirectBuffer;
+    [_cb rdna4Retain:b];
+    [_cb rdna4TouchManaged:b];
+    const void *ptr = [b contents];
+    if (ptr && indirectBufferOffset <= b->_len &&
+        b->_len - indirectBufferOffset >= 6u * sizeof(uint32_t)) {
+        uint32_t args[6];
+        memcpy(args, (const uint8_t *)ptr + indirectBufferOffset, sizeof(args));
+        _stageInRegion = MTLRegionMake3D(args[0], args[1], args[2], args[3], args[4], args[5]);
+        _hasStageInRegion = YES;
+    } else {
+        RDNA4_ONCE("setStageInRegionWithIndirectBuffer: private or out-of-range indirect buffer ignored");
+        _hasStageInRegion = NO;
+    }
+    _lastPushValid = NO;
+}
+
 - (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height { (void)width; (void)height; }
 
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer

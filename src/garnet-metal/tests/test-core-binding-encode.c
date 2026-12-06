@@ -442,12 +442,80 @@ static void test_v021_unaligned_fill_and_constexpr_sampler_mgr(void) {
     mock_vk_destroy(&mock);
 }
 
+static void test_depth_stencil_access_queries(void) {
+    gm_depth_stencil_state_t ds;
+
+    /* Always + no write + no stencil -> neither reads nor writes depth/stencil. */
+    gm_depth_stencil_build(7u /* MTLCompareFunctionAlways */, false, NULL, NULL, &ds);
+    assert(!gm_depth_stencil_reads_depth(&ds));
+    assert(!gm_depth_stencil_writes_depth(&ds));
+    assert(!gm_depth_stencil_reads_stencil(&ds));
+    assert(!gm_depth_stencil_writes_stencil(&ds));
+
+    /* Never + no write -> does not read depth or write depth. */
+    gm_depth_stencil_build(0u /* MTLCompareFunctionNever */, false, NULL, NULL, &ds);
+    assert(!gm_depth_stencil_reads_depth(&ds));
+    assert(!gm_depth_stencil_writes_depth(&ds));
+
+    /* Less + write -> reads and writes depth. */
+    gm_depth_stencil_build(1u /* MTLCompareFunctionLess */, true, NULL, NULL, &ds);
+    assert(gm_depth_stencil_reads_depth(&ds));
+    assert(gm_depth_stencil_writes_depth(&ds));
+
+    /* Always + write -> writes depth without reading depth. */
+    gm_depth_stencil_build(7u /* MTLCompareFunctionAlways */, true, NULL, NULL, &ds);
+    assert(!gm_depth_stencil_reads_depth(&ds));
+    assert(gm_depth_stencil_writes_depth(&ds));
+
+    /* Stencil present with Always + KEEP ops -> no stencil read or write. */
+    gm_stencil_desc_t nop_st = {
+        .compare_fn = 7u, /* Always */
+        .stencil_fail_op = 0u, /* Keep */
+        .depth_fail_op = 0u,
+        .depth_stencil_pass_op = 0u,
+        .read_mask = 0xFFu,
+        .write_mask = 0xFFu,
+    };
+    gm_depth_stencil_build(7u, false, &nop_st, NULL, &ds);
+    assert(!gm_depth_stencil_reads_stencil(&ds));
+    assert(!gm_depth_stencil_writes_stencil(&ds));
+
+    /* Stencil compare Equal with non-zero read_mask -> reads stencil; write_mask=0 -> no write. */
+    gm_stencil_desc_t cmp_st = nop_st;
+    cmp_st.compare_fn = 2u; /* Equal */
+    cmp_st.write_mask = 0u;
+    gm_depth_stencil_build(7u, false, &cmp_st, NULL, &ds);
+    assert(gm_depth_stencil_reads_stencil(&ds));
+    assert(!gm_depth_stencil_writes_stencil(&ds));
+
+    /* Stencil Always + REPLACE with write_mask != 0 -> writes stencil without reading existing. */
+    gm_stencil_desc_t rep_st = nop_st;
+    rep_st.depth_stencil_pass_op = 2u; /* Replace */
+    gm_depth_stencil_build(7u, false, NULL, &rep_st, &ds);
+    assert(!gm_depth_stencil_reads_stencil(&ds));
+    assert(gm_depth_stencil_writes_stencil(&ds));
+
+    /* Stencil Always + INCREMENT_CLAMP with write_mask != 0 -> both reads and writes stencil. */
+    gm_stencil_desc_t inc_st = nop_st;
+    inc_st.depth_stencil_pass_op = 3u; /* IncrementClamp */
+    gm_depth_stencil_build(7u, false, NULL, &inc_st, &ds);
+    assert(gm_depth_stencil_reads_stencil(&ds));
+    assert(gm_depth_stencil_writes_stencil(&ds));
+
+    /* NULL fails closed cleanly. */
+    assert(!gm_depth_stencil_reads_depth(NULL));
+    assert(!gm_depth_stencil_writes_depth(NULL));
+    assert(!gm_depth_stencil_reads_stencil(NULL));
+    assert(!gm_depth_stencil_writes_stencil(NULL));
+}
+
 int main(void) {
     test_bindless_fence_gated_recycling();
     test_draw_cache_backing_gen_and_continuation();
     test_readonly_nocopy_rejection_and_m4_features();
     test_residency_o1_buffer_only_fast_path();
     test_v021_unaligned_fill_and_constexpr_sampler_mgr();
+    test_depth_stencil_access_queries();
     printf("PASS test-core-binding-encode\n");
     return 0;
 }

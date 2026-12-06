@@ -188,6 +188,18 @@ static BOOL gm_ioreg_read_u64(io_registry_entry_t entry, CFStringRef key, uint64
     return ok;
 }
 
+static void gm_darwin_service_order(const char *out[2]) {
+    /* Non-WindowServer non-root callers (especially sandboxed apps) probe GarnetAccelerator first
+     * so Seatbelt does not log a benign denial on GarnetDriver before falling back cleanly. */
+    if (!rdna4_is_ws() && geteuid() != 0) {
+        out[0] = "GarnetAccelerator";
+        out[1] = "GarnetDriver";
+    } else {
+        out[0] = "GarnetDriver";
+        out[1] = "GarnetAccelerator";
+    }
+}
+
 static int gm_darwin_query_bar0_bytes(void *ctx, uint64_t *out_bar0, uint64_t *out_vram) {
     (void)ctx;
     if (out_bar0) *out_bar0 = 0ull;
@@ -195,7 +207,8 @@ static int gm_darwin_query_bar0_bytes(void *ctx, uint64_t *out_bar0, uint64_t *o
     uint64_t bar0 = 0ull;
     uint64_t vram = 0ull;
 
-    static const char *const kServices[] = { "GarnetDriver", "GarnetAccelerator" };
+    const char *kServices[2];
+    gm_darwin_service_order(kServices);
     for (size_t i = 0u; i < 2u; ++i) {
         CFMutableDictionaryRef match = IOServiceMatching(kServices[i]);
         if (!match) continue;
@@ -363,7 +376,8 @@ static int gm_darwin_tier_unmap(void *ctx, uint32_t mem_handle, void *addr) {
 static void gm_darwin_init_grnt_tiers(void) {
     pthread_mutex_lock(&g_grntMu);
     if (g_grntConn == IO_OBJECT_NULL) {
-        static const char *const kServices[] = { "GarnetDriver", "GarnetAccelerator" };
+        const char *kServices[2];
+        gm_darwin_service_order(kServices);
         for (size_t i = 0u; i < 2u && g_grntConn == IO_OBJECT_NULL; ++i) {
             io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching(kServices[i]));
             if (svc == IO_OBJECT_NULL) continue;
@@ -506,7 +520,8 @@ static BOOL gm_darwin_probe_grnt_snapshot(gm_grnt_probe_t *out) {
         *out = RDNA4R.grntProbe;
         return YES;
     }
-    static const char *const kServices[] = { "GarnetDriver", "GarnetAccelerator" };
+    const char *kServices[2];
+    gm_darwin_service_order(kServices);
     for (size_t i = 0u; i < 2u; ++i) {
         io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching(kServices[i]));
         if (svc == IO_OBJECT_NULL) continue;

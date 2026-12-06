@@ -254,6 +254,57 @@ void gm_depth_stencil_build(uint32_t depth_compare_fn, bool depth_write,
     out->back  = gm_build_stencil_face(back);
 }
 
+static bool gm_stencil_op_reads_existing(VkStencilOp op) {
+    return op == VK_STENCIL_OP_INVERT ||
+           op == VK_STENCIL_OP_INCREMENT_AND_CLAMP ||
+           op == VK_STENCIL_OP_DECREMENT_AND_CLAMP ||
+           op == VK_STENCIL_OP_INCREMENT_AND_WRAP ||
+           op == VK_STENCIL_OP_DECREMENT_AND_WRAP;
+}
+
+static bool gm_stencil_face_reads(const VkStencilOpState *f) {
+    if (!f) return false;
+    if (f->compareOp != VK_COMPARE_OP_ALWAYS && f->compareOp != VK_COMPARE_OP_NEVER &&
+        f->compareMask != 0u) {
+        return true;
+    }
+    if (f->writeMask != 0u &&
+        (gm_stencil_op_reads_existing(f->failOp) ||
+         gm_stencil_op_reads_existing(f->passOp) ||
+         gm_stencil_op_reads_existing(f->depthFailOp))) {
+        return true;
+    }
+    return false;
+}
+
+static bool gm_stencil_face_writes(const VkStencilOpState *f) {
+    if (!f || f->writeMask == 0u) return false;
+    return f->failOp != VK_STENCIL_OP_KEEP ||
+           f->passOp != VK_STENCIL_OP_KEEP ||
+           f->depthFailOp != VK_STENCIL_OP_KEEP;
+}
+
+bool gm_depth_stencil_reads_depth(const gm_depth_stencil_state_t *st) {
+    if (!st) return false;
+    return st->depth_compare_op != VK_COMPARE_OP_ALWAYS &&
+           st->depth_compare_op != VK_COMPARE_OP_NEVER;
+}
+
+bool gm_depth_stencil_writes_depth(const gm_depth_stencil_state_t *st) {
+    if (!st) return false;
+    return st->depth_write_enable;
+}
+
+bool gm_depth_stencil_reads_stencil(const gm_depth_stencil_state_t *st) {
+    if (!st || !st->stencil_test_enable) return false;
+    return gm_stencil_face_reads(&st->front) || gm_stencil_face_reads(&st->back);
+}
+
+bool gm_depth_stencil_writes_stencil(const gm_depth_stencil_state_t *st) {
+    if (!st || !st->stencil_test_enable) return false;
+    return gm_stencil_face_writes(&st->front) || gm_stencil_face_writes(&st->back);
+}
+
 void gm_residency_init(gm_residency_snapshot_t *rs) {
     if (rs) memset(rs, 0, sizeof(*rs));
 }

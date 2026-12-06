@@ -113,6 +113,10 @@ void gm_depth_stencil_build(uint32_t depth_compare_fn, bool depth_write,
                             const gm_stencil_desc_t *front,
                             const gm_stencil_desc_t *back,
                             gm_depth_stencil_state_t *out);
+bool gm_depth_stencil_reads_depth(const gm_depth_stencil_state_t *st);
+bool gm_depth_stencil_writes_depth(const gm_depth_stencil_state_t *st);
+bool gm_depth_stencil_reads_stencil(const gm_depth_stencil_state_t *st);
+bool gm_depth_stencil_writes_stencil(const gm_depth_stencil_state_t *st);
 
 void gm_residency_init(gm_residency_snapshot_t *rs);
 void gm_residency_destroy(gm_residency_snapshot_t *rs);
