@@ -249,6 +249,20 @@ typedef struct {
     uint32_t             cache_max_bytes;
 } gm_vk_device_t;
 
+typedef struct {
+    uint64_t rebar_bar0_bytes; /* Explicit ReBAR,BAR0,CurrentMB << 20 (0 if absent) */
+    uint64_t vram_total_bytes; /* Explicit VRAM,totalMB / VRAM,totalsize (0 if absent) */
+    uint64_t caps_visible;     /* Garnet,MemoryCaps.visible fallback (0 if absent) */
+    uint64_t caps_physical;    /* Garnet,MemoryCaps.physical fallback (0 if absent) */
+} gm_bar0_probe_sample_t;
+
+/* Resolve BAR0/VRAM sizes across service samples so explicit ReBAR,BAR0,CurrentMB always
+ * beats a reserve-adjusted Garnet,MemoryCaps.visible fallback from another service. */
+bool gm_vk_resolve_bar0_samples(const gm_bar0_probe_sample_t *samples,
+                                size_t count,
+                                uint64_t *out_bar0,
+                                uint64_t *out_vram);
+
 /* Derive Dual-BAR policy from IORegistry BAR0/VRAM discovery (fails closed to Small-BAR). */
 gm_bar_policy_t gm_vk_derive_bar_policy(uint64_t bar0_bytes,
                                         uint64_t vram_bytes,

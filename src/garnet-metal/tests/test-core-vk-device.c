@@ -384,12 +384,62 @@ static void test_restored_extensions_and_spec_dependencies(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_bar0_sample_resolution_prefers_rebar_property(void) {
+    uint64_t bar0 = 0ull, vram = 0ull;
+
+    /* GarnetAccelerator (lacking ReBAR,BAR0,CurrentMB, reporting reserve-adjusted MemoryCaps.visible
+     * < physical) followed by GarnetDriver (publishing ReBAR,BAR0,CurrentMB = 16384 MiB):
+     * explicit ReBAR,BAR0,CurrentMB must win so Full-BAR & GM_SHARED_VRAM_AUTO stay enabled. */
+    const gm_bar0_probe_sample_t accel_first[2] = {
+        { .rebar_bar0_bytes = 0ull, .vram_total_bytes = 0ull,
+          .caps_visible = 15384ull << 20, .caps_physical = 16304ull << 20 },
+        { .rebar_bar0_bytes = 16384ull << 20, .vram_total_bytes = 16384ull << 20,
+          .caps_visible = 0ull, .caps_physical = 0ull },
+    };
+    assert(gm_vk_resolve_bar0_samples(accel_first, 2u, &bar0, &vram));
+    assert(bar0 == (16384ull << 20) && vram == (16384ull << 20));
+    gm_bar_policy_t fb = gm_vk_derive_bar_policy(bar0, vram, false);
+    assert(fb.full_bar && fb.shared_vram_mode == GM_SHARED_VRAM_AUTO);
+
+    /* GarnetDriver first with ReBAR,BAR0,CurrentMB and MemoryCaps.physical fallback. */
+    const gm_bar0_probe_sample_t drv_first[1] = {
+        { .rebar_bar0_bytes = 16384ull << 20, .vram_total_bytes = 0ull,
+          .caps_visible = 15384ull << 20, .caps_physical = 16304ull << 20 },
+    };
+    assert(gm_vk_resolve_bar0_samples(drv_first, 1u, &bar0, &vram));
+    assert(bar0 == (16384ull << 20) && vram == (16304ull << 20));
+    fb = gm_vk_derive_bar_policy(bar0, vram, false);
+    assert(fb.full_bar && fb.shared_vram_mode == GM_SHARED_VRAM_AUTO);
+
+    /* Reserve-adjusted caps_visible < caps_physical alone (no ReBAR property) still fails closed. */
+    const gm_bar0_probe_sample_t caps_only[1] = {
+        { .rebar_bar0_bytes = 0ull, .vram_total_bytes = 0ull,
+          .caps_visible = 15384ull << 20, .caps_physical = 16304ull << 20 },
+    };
+    assert(gm_vk_resolve_bar0_samples(caps_only, 1u, &bar0, &vram));
+    assert(bar0 == (15384ull << 20) && vram == (16304ull << 20));
+    gm_bar_policy_t sb = gm_vk_derive_bar_policy(bar0, vram, true);
+    assert(!sb.full_bar && sb.shared_vram_mode == GM_SHARED_VRAM_FORCE_OFF && !sb.shared_vram_opt_in);
+
+    /* True Small-BAR (256 MiB ReBAR) fails closed regardless of service order. */
+    const gm_bar0_probe_sample_t small_bar[1] = {
+        { .rebar_bar0_bytes = 256ull << 20, .vram_total_bytes = 16384ull << 20,
+          .caps_visible = 256ull << 20, .caps_physical = 16304ull << 20 },
+    };
+    assert(gm_vk_resolve_bar0_samples(small_bar, 1u, &bar0, &vram));
+    sb = gm_vk_derive_bar_policy(bar0, vram, true);
+    assert(!sb.full_bar && sb.shared_vram_mode == GM_SHARED_VRAM_FORCE_OFF);
+
+    assert(!gm_vk_resolve_bar0_samples(NULL, 0u, &bar0, &vram));
+}
+
 int main(void) {
     test_feature_negotiation_and_ws_isolation();
     test_pipecache_seatbelt_fsync_and_quarantine();
     test_three_stage_icd_proc_resolution();
     test_v021_features_subgroups_and_multiheap_vram();
     test_restored_extensions_and_spec_dependencies();
+    test_bar0_sample_resolution_prefers_rebar_property();
     puts("PASS test-core-vk-device");
     return 0;
 }

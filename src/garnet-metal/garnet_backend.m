@@ -204,28 +204,32 @@ static int gm_darwin_query_bar0_bytes(void *ctx, uint64_t *out_bar0, uint64_t *o
     (void)ctx;
     if (out_bar0) *out_bar0 = 0ull;
     if (out_vram) *out_vram = 0ull;
-    uint64_t bar0 = 0ull;
-    uint64_t vram = 0ull;
 
-    const char *kServices[2];
-    gm_darwin_service_order(kServices);
+    /* IORegistry reads are allowed inside App Sandbox (only IOServiceOpen is gated by Seatbelt).
+     * Keep GarnetDriver first so ReBAR,BAR0,CurrentMB is read directly instead of stopping on
+     * GarnetAccelerator's reserve-adjusted Garnet,MemoryCaps.visible fallback. */
+    static const char *const kServices[2] = { "GarnetDriver", "GarnetAccelerator" };
+    gm_bar0_probe_sample_t samples[2];
+    memset(samples, 0, sizeof(samples));
+    size_t nsamples = 0u;
+
     for (size_t i = 0u; i < 2u; ++i) {
         CFMutableDictionaryRef match = IOServiceMatching(kServices[i]);
         if (!match) continue;
         io_service_t svc = IOServiceGetMatchingService(0, match);
         if (svc == IO_OBJECT_NULL) continue;
 
+        gm_bar0_probe_sample_t *s = &samples[nsamples++];
         uint64_t val = 0ull;
-        if (bar0 == 0ull && gm_ioreg_read_u64(svc, CFSTR("ReBAR,BAR0,CurrentMB"), &val)) {
-            bar0 = val << 20;
+        if (gm_ioreg_read_u64(svc, CFSTR("ReBAR,BAR0,CurrentMB"), &val)) {
+            s->rebar_bar0_bytes = val << 20;
         }
-        if (vram == 0ull && gm_ioreg_read_u64(svc, CFSTR("VRAM,totalMB"), &val)) {
-            vram = val << 20;
+        if (gm_ioreg_read_u64(svc, CFSTR("VRAM,totalMB"), &val)) {
+            s->vram_total_bytes = val << 20;
+        } else if (gm_ioreg_read_u64(svc, CFSTR("VRAM,totalsize"), &val)) {
+            s->vram_total_bytes = val;
         }
-        if (vram == 0ull && gm_ioreg_read_u64(svc, CFSTR("VRAM,totalsize"), &val)) {
-            vram = val;
-        }
-        if (bar0 == 0ull || vram == 0ull) {
+        if (s->rebar_bar0_bytes == 0ull || s->vram_total_bytes == 0ull) {
             CFTypeRef caps = IORegistryEntrySearchCFProperty(
                 svc, kIOServicePlane, CFSTR(RDNA4DC_MEMORY_CAPS_PROPERTY),
                 kCFAllocatorDefault, kIORegistryIterateParents);
@@ -233,26 +237,27 @@ static int gm_darwin_query_bar0_bytes(void *ctx, uint64_t *out_bar0, uint64_t *o
                 if (CFGetTypeID(caps) == CFDictionaryGetTypeID()) {
                     @autoreleasepool {
                         NSDictionary *dict = (__bridge NSDictionary *)caps;
-                        if (bar0 == 0ull) {
-                            uint64_t vis = [dict[@"visible"] unsignedLongLongValue];
-                            if (vis > 0ull) bar0 = vis;
-                        }
-                        if (vram == 0ull) {
-                            uint64_t phys = [dict[@"physical"] unsignedLongLongValue];
-                            if (phys > 0ull) vram = phys;
-                        }
+                        uint64_t vis = [dict[@"visible"] unsignedLongLongValue];
+                        uint64_t phys = [dict[@"physical"] unsignedLongLongValue];
+                        if (vis > 0ull) s->caps_visible = vis;
+                        if (phys > 0ull) s->caps_physical = phys;
                     }
                 }
                 CFRelease(caps);
             }
         }
         IOObjectRelease(svc);
-        if (bar0 > 0ull && vram > 0ull) break;
+        if (s->rebar_bar0_bytes > 0ull && (s->vram_total_bytes > 0ull || s->caps_physical > 0ull)) {
+            break;
+        }
     }
 
+    uint64_t bar0 = 0ull;
+    uint64_t vram = 0ull;
+    bool ok = gm_vk_resolve_bar0_samples(samples, nsamples, &bar0, &vram);
     if (out_bar0) *out_bar0 = bar0;
     if (out_vram) *out_vram = vram;
-    return (bar0 > 0ull || vram > 0ull) ? 0 : -1;
+    return ok ? 0 : -1;
 }
 #endif
 

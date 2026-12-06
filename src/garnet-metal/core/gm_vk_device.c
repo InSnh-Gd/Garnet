@@ -50,6 +50,34 @@ static bool gm_vk_add_ext_unique(const char **en_exts, uint32_t *n_exts, uint32_
     return true;
 }
 
+bool gm_vk_resolve_bar0_samples(const gm_bar0_probe_sample_t *samples,
+                                size_t count,
+                                uint64_t *out_bar0,
+                                uint64_t *out_vram) {
+    if (out_bar0) *out_bar0 = 0ull;
+    if (out_vram) *out_vram = 0ull;
+    if (!samples || count == 0u) return false;
+
+    uint64_t bar0 = 0ull;
+    uint64_t vram = 0ull;
+    for (size_t i = 0u; i < count; ++i) {
+        if (bar0 == 0ull && samples[i].rebar_bar0_bytes > 0ull)
+            bar0 = samples[i].rebar_bar0_bytes;
+        if (vram == 0ull && samples[i].vram_total_bytes > 0ull)
+            vram = samples[i].vram_total_bytes;
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        if (bar0 == 0ull && samples[i].caps_visible > 0ull)
+            bar0 = samples[i].caps_visible;
+        if (vram == 0ull && samples[i].caps_physical > 0ull)
+            vram = samples[i].caps_physical;
+    }
+
+    if (out_bar0) *out_bar0 = bar0;
+    if (out_vram) *out_vram = vram;
+    return (bar0 > 0ull || vram > 0ull);
+}
+
 gm_bar_policy_t gm_vk_derive_bar_policy(uint64_t bar0_bytes,
                                         uint64_t vram_bytes,
                                         bool shared_vram_env) {
