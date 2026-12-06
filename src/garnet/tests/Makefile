@@ -281,7 +281,7 @@ $(BUILD)/dcn41_dmub_boot_test: dcn41_dmub_boot_test.cpp $(SRC)/dcn/dcn41_dmub_bo
 $(BUILD)/primary_fb_test: primary_fb_test.cpp $(SRC)/dcn/primary_fb_pure.h $(SRC)/dcn/edid_modes_pure.h $(SRC)/dcn/display_state_pure.h $(SRC)/amd/rebar_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) primary_fb_test.cpp -o $@
 
-$(BUILD)/primary_vbl_test: primary_vbl_test.cpp garnet_version_check.h $(PRIMARY_FB_SRCS) $(DRIVER_SRCS) $(SRC)/dcn/dcn41_fams2_runtime_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/primary_fb_pure.h $(SRC)/dcn/edid_modes_pure.h | $(BUILD)
+$(BUILD)/primary_vbl_test: primary_vbl_test.cpp garnet_version_check.h $(PRIMARY_FB_SRCS) $(DRIVER_SRCS) $(SRC)/GarnetNativeABI.h $(SRC)/dcn/scanout_pure.h $(SRC)/dcn/dcn41_fams2_runtime_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/primary_fb_pure.h $(SRC)/dcn/edid_modes_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -pthread primary_vbl_test.cpp -o $@
 
 DCN_IRQ_INC := $(BUILD)/dcn_irq_actual.inc
@@ -297,8 +297,9 @@ $(DCN_TXN_INC): $(SRC)/dcn/dcn_scanout_mt.cpp Makefile | $(BUILD)
 	a=mt.index("static bool scan_poll_locked("); b=mt.index("\n// The interrupt path", a); assert "dcn41_irq_ack" not in mt[a:b], "scan_poll_locked must stay read-only (called by unleased scanStatus)"; \
 	a=mt.index("uint32_t scanBoGone("); b=mt.index("\nbool modeTrialBusy()", a); p1=mt[a:b]; \
 	a=mt.index("static void scan_watchdog_loop("); b=mt.index("uint32_t scanGeneration(", a); p1a=mt[a:b]; \
+	a=mt.index("void scanEscapeModeChange("); b=mt.index("\nvoid scanLogState()", a); p1b=mt[a:b]; \
 	a=mt.index("static void scan_shutdown_under_txn()"); b=mt.index("\n}  // namespace rdna4dcn", a); p2=mt[a:b]; \
-	Path(sys.argv[2]).write_text("\n\n".join((p1,p1a,p2)))' "$(SRC)/dcn/dcn_scanout_mt.cpp" "$@"
+	Path(sys.argv[2]).write_text("\n\n".join((p1,p1a,p1b,p2)))' "$(SRC)/dcn/dcn_scanout_mt.cpp" "$@"
 
 $(BUILD)/dcn_txn_boundary_test: dcn_txn_boundary_test.cpp $(DCN_TXN_INC) $(SRC)/dcn/garnet_display_lease.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(BUILD) dcn_txn_boundary_test.cpp -o $@

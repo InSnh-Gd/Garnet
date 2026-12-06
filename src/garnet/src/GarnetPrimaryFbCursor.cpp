@@ -394,13 +394,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorImage(void *cursorImage) {
         return kIOReturnUnsupported;
     }
 
-    if (!cursorImage) {
-        disableCursorLocked(drv);
-        IOLockUnlock(fCursorLock);
-        if (drv) drv->release();
-        return kIOReturnUnsupported;
-    }
-
+    // cursorImage is an opaque (void *)(uintptr_t)frame index: frame 0 is both
+    // the primary desktop cursor and IOFramebuffer::postOpen()'s capability probe.
+    // Always forward it to convertCursorImage(), which validates the handle and
+    // returns false during probing or for unsupported oversized cursors.
     // Zero staging buffer before convertCursorImage so trailing pixels stay transparent.
     bzero(fCursorStage, rdna4cursor::kCursorSlotBytes);
 

@@ -545,6 +545,15 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         return kIOReturnError;
     }
 
+    // Hold one exclusive display lease from scanEscapeModeChange through modeset
+    // programming so userspace cannot race a scanAcquire() onto the old mode.
+    rdna4_display_txn modeTxn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+    if (!modeTxn.ok) {
+        if (dml) IOFree(dml, sizeof(ModesetDmlScratch));
+        drv->release();
+        return kIOReturnBusy;
+    }
+
     rdna4dcn::scanEscapeModeChange("modeset");
     teardownAudioAndVrrLocked(drv, "modeset");
 
@@ -555,14 +564,6 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     if (fActiveOutput.isDp) {
         // Bracket DP AUX so in-flight DDC/CI yields cleanly during link training & modeset.
         rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), true);
-
-        rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
-        if (!txn.ok) {
-            rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), false);
-            if (dml) IOFree(dml, sizeof(ModesetDmlScratch));
-            drv->release();
-            return kIOReturnBusy;
-        }
 
         PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-modeset", fMaxDispClkKhz, fMaxDppClkKhz };
         const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
@@ -701,7 +702,12 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         }
         const uint32_t pclkKhz = static_cast<uint32_t>((timing.pixelClockHz + 500ull) / 1000ull);
         __atomic_store_n(&fActivePixClkKhz, pclkKhz, __ATOMIC_RELEASE);
+    }
 
+    // Release the display lease strictly before SMU/DML/audio/VRR policy work.
+    modeTxn.release();
+
+    if (rc == kIOReturnSuccess) {
         syncAudioAndVrrLocked(drv, timing);
         if (!deferPostModePolicy) {
             configureDmlFams2AndDetLocked(drv, &timing, fDscOn);

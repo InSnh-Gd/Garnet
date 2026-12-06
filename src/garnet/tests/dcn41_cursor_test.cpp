@@ -469,6 +469,30 @@ void test_cross_mapped_otg_hubp_cursor() {
 	check(!rdna4cursor::program_cursor_plane(mock.hw(), cfg), "out-of-range hubp rejected");
 }
 
+void test_hidpi_converted_cursor_and_top_left_coords() {
+	// IOFramebuffer::convertCursorImage converts a 56x80 HiDPI pointer (frame 0) into a
+	// 64x128 tightly-packed ARGB surface and passes hotspot-adjusted top-left coordinates
+	// to setCursorState(x, y, visible).
+	std::vector<uint32_t> converted(64u * 128u, 0u);
+	converted[0] = 0xff102030u;
+	converted[79u * 64u + 55u] = 0x80ffffffu;
+	std::vector<uint32_t> packed(rdna4cursor::kCursorPixels, 0xdeadbeefu);
+	rdna4cursor::pack_cursor_surface(converted.data(), 64u, 128u, packed.data());
+	check(packed[0] == 0xff102030u &&
+	      packed[79u * 64u + 55u] == 0x80808080u &&
+	      packed[80u * 64u] == 0u,
+	      "64x128 converted HiDPI cursor packs at 64-px pitch with premultiplied alpha");
+	check(((rdna4cursor::cursor_control_word(true, 64u) >> 16) & 3u) == 0u,
+	      "64x128 converted HiDPI cursor selects PITCH=0 (64 px)");
+
+	// Hotspot already subtracted by IOFramebuffer: hotX=0, hotY=0 preserves exact top-left
+	// coordinates and encodes negative top/left edge overhang into HW hotspot registers.
+	rdna4cursor::EncodedPos pos {};
+	rdna4cursor::encode_cursor_position(-6, -10, 64u, 128u, 0u, 0u, 1408000u, &pos);
+	check(pos.px == 0u && pos.py == 0u && pos.hx == 6u && pos.hy == 10u,
+	      "negative top-left coordinates from setCursorState clip via HW hotspot without double subtraction");
+}
+
 } // namespace
 
 int main() {
@@ -479,6 +503,7 @@ int main() {
 	test_pack_64x128_hidpi_and_premult();
 	test_plan_cursor_slot();
 	test_cross_mapped_otg_hubp_cursor();
+	test_hidpi_converted_cursor_and_top_left_coords();
 	std::printf("dcn41_cursor_test: %d checks, %d failed\n", gChecks, gFails);
 	return gFails ? 1 : 0;
 }

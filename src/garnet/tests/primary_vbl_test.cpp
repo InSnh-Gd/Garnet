@@ -5,6 +5,7 @@
 // for AMDGarnetPrimaryFramebuffer VBL IRQ/timer handover, UCLK/FAMS2/DET0 policy,
 // S3/wake transition guards, and lock-free DDC/CI facade call discipline.
 
+#include "GarnetNativeABI.h"
 #include "dcn/dcn41_vbl_irq_pure.h"
 #include "dcn/dcn41_det_pure.h"
 #include "dcn/dcn41_dpms_pure.h"
@@ -146,6 +147,57 @@ void test_production_fb_and_ddc_contracts(const std::string &garnetDir) {
     expect(rdna4scan::scan_session_authorized(7u, 0u), "K-P1-4: kernel/legacy sessionId=0 allowed");
 }
 
+void test_scanout_modechange_status_report() {
+    auto eval = [](bool acq, bool rest, bool mcRest, bool mcRel, bool storm, bool want) {
+        return rdna4scan::status_report_state(
+            acq, rest, mcRest, mcRel, storm, want,
+            RDNA4N_SCANST_RESTORING, RDNA4N_SCANST_STORM,
+            RDNA4N_SCANST_WANT_RESTORE, RDNA4N_SCANST_MODE_CHANGE);
+    };
+
+    // Steady-state active scanout.
+    auto r = eval(true, false, false, false, false, false);
+    expect(r.acquired == 1u && r.flags == 0u,
+           "steady active scanout reports acquired=1 flags=0");
+
+    // In-flight mode-change restore must report MODE_CHANGE without RESTORING
+    // so clients rebind after modeset instead of failing closed.
+    r = eval(true, true, true, false, false, false);
+    expect(r.acquired == 0u && r.flags == RDNA4N_SCANST_MODE_CHANGE &&
+           (r.flags & RDNA4N_SCANST_RESTORING) == 0u,
+           "in-flight mode-change restore reports acquired=0 MODE_CHANGE without RESTORING");
+
+    // Completed verified mode-change restore keeps reporting MODE_CHANGE.
+    r = eval(false, false, false, true, false, false);
+    expect(r.acquired == 0u && r.flags == RDNA4N_SCANST_MODE_CHANGE,
+           "verified mode-change release reports acquired=0 MODE_CHANGE");
+
+    // Failed mode-change verification clears modeChangeRelease -> fail closed.
+    r = eval(false, false, false, false, false, false);
+    expect(r.acquired == 0u && r.flags == 0u,
+           "unverified mode-change release fails closed with acquired=0 flags=0");
+
+    // IRQ storm or fault-queued restore during mode-change restore stays fail-closed.
+    r = eval(true, true, true, false, true, true);
+    expect(r.acquired == 1u &&
+           (r.flags & (RDNA4N_SCANST_RESTORING | RDNA4N_SCANST_STORM | RDNA4N_SCANST_WANT_RESTORE)) ==
+               (RDNA4N_SCANST_RESTORING | RDNA4N_SCANST_STORM | RDNA4N_SCANST_WANT_RESTORE) &&
+           (r.flags & RDNA4N_SCANST_MODE_CHANGE) == 0u,
+           "storm during mode-change restore fails closed with RESTORING|STORM|WANT_RESTORE");
+
+    r = eval(true, true, true, false, false, true);
+    expect(r.acquired == 1u &&
+           (r.flags & (RDNA4N_SCANST_RESTORING | RDNA4N_SCANST_WANT_RESTORE)) ==
+               (RDNA4N_SCANST_RESTORING | RDNA4N_SCANST_WANT_RESTORE) &&
+           (r.flags & RDNA4N_SCANST_MODE_CHANGE) == 0u,
+           "fault wantRestore during mode-change restore fails closed");
+
+    // Non-mode-change restore (watchdog / BO teardown / release) stays fail-closed.
+    r = eval(true, true, false, false, false, false);
+    expect(r.acquired == 1u && r.flags == RDNA4N_SCANST_RESTORING,
+           "non-mode-change restore reports acquired=1 RESTORING");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -153,6 +205,7 @@ int main(int argc, char **argv) {
     test_vbl_timer_and_storm_guard();
     test_uclk_and_fams2_policy();
     test_production_fb_and_ddc_contracts(garnetDir);
+    test_scanout_modechange_status_report();
     std::printf("primary_vbl_test: %d checks, %d failed\n", gChecks, gFail);
     return gFail == 0 ? 0 : 1;
 }

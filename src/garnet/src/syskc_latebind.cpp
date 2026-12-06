@@ -256,17 +256,16 @@ OSObject *late_fb_alloc(const OSMetaClass *meta) {
     bzero(mem, gState.fbInstanceBytes);
     new (mem) AMDGarnetPrimaryFramebuffer(meta);
     garnet_ioservice_d2(mem);
-    meta->instanceDestructed();
     bzero(mem, AMDGarnetPrimaryFramebuffer::kLateParentReserveBytes);
     gState.fbParentC2(mem, meta);
     if (*reinterpret_cast<const uintptr_t **>(mem) != (gState.fbParentVt + kVtableHeaderPtrs)) {
         RDNA4LOG("bootkc-latebind: IOFramebuffer::C2 wrote unexpected vptr");
         if (gState.fbParentD2) gState.fbParentD2(mem);
-        meta->instanceDestructed();
         garnet_osobject_delete(mem, gState.fbInstanceBytes);
         return nullptr;
     }
     *reinterpret_cast<uintptr_t **>(mem) = gState.fbLeafVt + kVtableHeaderPtrs;
+    meta->instanceConstructed();
     return reinterpret_cast<OSObject *>(mem);
 #else
     (void)meta;
@@ -312,11 +311,11 @@ OSObject *late_i2c_alloc(const OSMetaClass *meta) {
     if (*reinterpret_cast<const uintptr_t **>(mem) != (gState.i2cParentVt + kVtableHeaderPtrs)) {
         RDNA4LOG("bootkc-latebind: IOI2CInterface::C2 wrote unexpected vptr");
         if (gState.i2cParentD2) gState.i2cParentD2(mem);
-        meta->instanceDestructed();
         garnet_osobject_delete(mem, gState.i2cInstanceBytes);
         return nullptr;
     }
     *reinterpret_cast<uintptr_t **>(mem) = gState.i2cLeafVt + kVtableHeaderPtrs;
+    meta->instanceConstructed();
     return reinterpret_cast<OSObject *>(mem);
 }
 

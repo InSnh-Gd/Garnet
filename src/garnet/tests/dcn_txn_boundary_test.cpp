@@ -62,16 +62,27 @@ static bool held() { return gParentHeld || gLeaseHeld || gFastHeld; }
 
 struct rdna4_display_txn {
 	bool ok { false };
+	bool owns { false };
 	explicit rdna4_display_txn(uint32_t) {
 		expect(!gFastHeld, "exclusive display txn must never be acquired while fast txn is still held");
+		if (gParentHeld) {
+			ok = true;
+			return;
+		}
 		gTxnBegins++;
 		ok = gTxnAllowed;
-		if (ok) gLeaseHeld = true;
+		if (ok) {
+			owns = true;
+			gLeaseHeld = true;
+		}
 	}
 	void release() {
 		if (ok) {
-			gTxnEnds++;
-			gLeaseHeld = false;
+			if (owns) {
+				gTxnEnds++;
+				gLeaseHeld = false;
+				owns = false;
+			}
 			ok = false;
 		}
 	}
@@ -187,13 +198,21 @@ static void garnet_primary_fb_disarm_fams2_for_fault() {
 	expect(!rdna4displaytxn::held(), "FAMS2 fault disarm runs strictly after txn.release()");
 	gScanFams2FaultDisarms++;
 }
+static void clear_pending_fams2_fault() {
+	if (__atomic_exchange_n(&gScanFams2FaultPending, 0u, __ATOMIC_ACQ_REL) != 0u) {
+		garnet_primary_fb_disarm_fams2_for_fault();
+	}
+}
 static uint32_t gLastFlipPendingHubp = 0xFFFFFFFFu;
+static bool gLastRestoreModeChange = false;
 static int dcn41_hubp_is_flip_pending(dcn41_state *, uint32_t hubp, bool *, uint64_t *) {
 	gLastFlipPendingHubp = hubp;
 	return 0;
 }
-static uint32_t scan_restore(const char *, bool, uint32_t, uint64_t *) {
+static uint32_t scan_restore(const char *, bool, uint32_t, uint64_t *,
+                             uint32_t = 0u, bool modeChange = false) {
 	gRestoreCalls++;
+	gLastRestoreModeChange = modeChange;
 	gRestoreSawFastReleased = !gFastHeld && (gLeaseHeld || gParentHeld);
 	if (gRestoreSetsFams2Fault) __atomic_store_n(&gScanFams2FaultPending, 1u, __ATOMIC_RELEASE);
 	return 0u;
@@ -221,6 +240,7 @@ static void reset_world() {
 	rdna4dcn::gPhantomBusy = false;
 	rdna4dcn::gRestoreSetsFams2Fault = false;
 	rdna4dcn::gScanFams2FaultPending = 0u;
+	rdna4dcn::gLastRestoreModeChange = false;
 	gSleepHook = nullptr;
 	gSleepHookPersistent = false;
 	rdna4dcn::gScan = rdna4dcn::ScanGlobals {};
@@ -415,12 +435,34 @@ static void scan_watchdog_checks() {
 	       "scanBoGone reads flip-pending state from parameterized gScan.hubp (HUBP3)");
 }
 
+static void mode_change_escape_checks() {
+	// Standalone call acquires/releases one exclusive txn, marks restore as modeChange,
+	// and disarms any pending FAMS2 fault strictly after txn release.
+	reset_world();
+	rdna4dcn::gRestoreSetsFams2Fault = true;
+	rdna4dcn::scanEscapeModeChange("modeset");
+	expect(gTxnBegins == 1u && gTxnEnds == 1u && gRestoreCalls == 1u &&
+	       rdna4dcn::gLastRestoreModeChange && rdna4dcn::gScanFams2FaultDisarms == 1u,
+	       "standalone scanEscapeModeChange passes modeChange=true and disarms FAMS2 fault after txn release");
+
+	// Nested under a parent modeset display lease: rides the parent lease without
+	// calling begin() and never disarms FAMS2 while the parent lease is held.
+	reset_world();
+	gParentHeld = true;
+	rdna4dcn::gRestoreSetsFams2Fault = true;
+	rdna4dcn::scanEscapeModeChange("modeset");
+	expect(gTxnBegins == 0u && gTxnEnds == 0u && gRestoreCalls == 1u &&
+	       rdna4dcn::gLastRestoreModeChange && rdna4dcn::gScanFams2FaultDisarms == 0u,
+	       "nested scanEscapeModeChange rides parent modeset lease and skips SMU fault disarm while lease is held");
+}
+
 int main() {
 	bo_gone_checks();
 	shutdown_checks();
 	shutdown_barrier_checks();
 	watchdog_checks();
 	scan_watchdog_checks();
+	mode_change_escape_checks();
 	std::printf("dcn_txn_boundary_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail == 0 ? 0 : 1;
 }

@@ -130,7 +130,6 @@ OSObject *late_alloc_instance(const OSMetaClass *meta, uint32_t clsIdx) {
     cs.parentC2(mem, meta);
     if (*reinterpret_cast<const uintptr_t **>(mem) != (cs.parentVt + kVtableHeaderPtrs)) {
         if (cs.parentD2) cs.parentD2(mem);
-        meta->instanceDestructed();
         garnetaccel_osobject_delete(mem, cs.instanceBytes);
         return nullptr;
     }
@@ -140,6 +139,7 @@ OSObject *late_alloc_instance(const OSMetaClass *meta, uint32_t clsIdx) {
         fe->fPowerState = 2u;
         fe->fConnPower = 1u;
     }
+    meta->instanceConstructed();
     return reinterpret_cast<OSObject *>(mem);
 }
 

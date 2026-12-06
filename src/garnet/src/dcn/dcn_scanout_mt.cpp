@@ -181,7 +181,7 @@ bool scanIrq(const struct dcn41_irq &irq, uint64_t nowNs, int *ar) {
 }
 
 static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, uint64_t *out,
-                             uint32_t expectOwnerSessionId = 0u) {
+                             uint32_t expectOwnerSessionId = 0u, bool modeChange = false) {
 	using namespace rdna4scan;
 	IOLock *mtx = gScan.lock;
 	if (mtx == nullptr) {
@@ -221,6 +221,10 @@ static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, ui
 		                (dcn41_hubp_require_linear(&gDcn.d, hubpIdx) == DCN41_OK) &&
 		                (dcn41_hubp_read_primary_addr(&gDcn.d, hubpIdx, &curMc) == DCN41_OK) &&
 		                (curMc == gScan.consoleMc);
+		if (modeChange && ok && !gScan.acquired && !gScan.restoreFailed &&
+		    !gScan.storm.tripped && !gScan.wantRestore && gScan.wdRestores == 0ULL) {
+			gScan.modeChangeRelease = true;
+		}
 		IOLockUnlock(mtx);
 		if (out) {
 			out[0] = ok ? 1ULL : 0ULL;
@@ -239,6 +243,10 @@ static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, ui
 		if (gScan.haveConsole && primaryReadable) {
 			gScan.restoreFailed = !alreadyClean;
 		}
+		if (modeChange && !gScan.acquired && !gScan.restoreFailed &&
+		    !gScan.storm.tripped && !gScan.wantRestore && gScan.wdRestores == 0ULL) {
+			gScan.modeChangeRelease = true;
+		}
 		IOLockUnlock(mtx);
 		if (out) {
 			out[0] = alreadyClean ? 1ULL : 0ULL;
@@ -248,6 +256,7 @@ static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, ui
 	}
 
 	gScan.restoring = true;
+	gScan.modeChangeRestoring = modeChange && (gScan.wdRestores == 0ULL);
 	const uint64_t savedConsoleMc = gScan.consoleMc;
 	// Clear frozen boot-console VRAM offscreen BEFORE flipping HUBP0 back to savedConsoleMc
 	// so modeset / idle / release restores never flash a stale historical progress bar frame.
@@ -328,9 +337,12 @@ static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, ui
 	}
 
 	table_init(gScan.tbl, savedConsoleMc, gScan.consoleBytes);
+	const bool priorWantRestore = gScan.wantRestore;
 	gScan.acquired = false;
 	gScan.ownerSessionId = 0u;
-	gScan.modeChangeRelease = false;
+	gScan.modeChangeRelease = modeChange && verified && !gScan.storm.tripped &&
+	                          !priorWantRestore && (gScan.wdRestores == 0ULL);
+	gScan.modeChangeRestoring = false;
 	gScan.wantRestore = false;
 	gScan.wantWhy = nullptr;
 	gScan.restores += 1ULL;
@@ -629,17 +641,11 @@ void scanEscapeModeChange(const char *reason) {
 		RDNA4LOG("rdna4scan: mode-change escape (%s) refused: display lease busy", reason ? reason : "?");
 		return;
 	}
-	(void)scan_restore(reason, true, 0u, nullptr);
-	IOLock *mtx = gScan.lock;
-	if (mtx != nullptr) {
-		IOLockLock(mtx);
-		if (!gScan.acquired && !gScan.restoreFailed && !gScan.storm.tripped) {
-			gScan.modeChangeRelease = true;
-		}
-		IOLockUnlock(mtx);
-	}
+	(void)scan_restore(reason, true, 0u, nullptr, 0u, /*modeChange=*/true);
 	txn.release();
-	clear_pending_fams2_fault();
+	if (!rdna4displaytxn::held()) {
+		clear_pending_fams2_fault();
+	}
 }
 
 void scanLogState() {
@@ -937,6 +943,7 @@ uint32_t scanAcquire(uint64_t replyOut[2], uint32_t sessionId) {
 		gScan.acquires += 1ULL;
 		gScan.acquired = true;
 		gScan.modeChangeRelease = false;
+		gScan.modeChangeRestoring = false;
 		__atomic_store_n(&gScan.active, 1u, __ATOMIC_SEQ_CST);
 
 		thread_t wdThread = nullptr;
@@ -1256,13 +1263,19 @@ uint32_t scanStatus(struct rdna4n_scan_status *o) {
 
 	auto &rep = *o;
 	const auto &tbl = gScan.tbl;
-	rep.acquired = gScan.acquired ? 1u : 0u;
-	uint32_t stFlags = 0u;
-	if (gScan.restoring) stFlags |= RDNA4N_SCANST_RESTORING;
-	if (gScan.storm.tripped) stFlags |= RDNA4N_SCANST_STORM;
-	if (gScan.wantRestore) stFlags |= RDNA4N_SCANST_WANT_RESTORE;
-	if (!gScan.acquired && gScan.modeChangeRelease) stFlags |= RDNA4N_SCANST_MODE_CHANGE;
-	rep.flags = stFlags;
+	const StatusReport stRep = status_report_state(
+		gScan.acquired,
+		gScan.restoring,
+		gScan.modeChangeRestoring,
+		gScan.modeChangeRelease,
+		gScan.storm.tripped,
+		gScan.wantRestore,
+		RDNA4N_SCANST_RESTORING,
+		RDNA4N_SCANST_STORM,
+		RDNA4N_SCANST_WANT_RESTORE,
+		RDNA4N_SCANST_MODE_CHANGE);
+	rep.acquired = stRep.acquired;
+	rep.flags = stRep.flags;
 
 	rep.front_slot = tbl.front;
 	rep.pending_slot = tbl.pendActive ? tbl.pendSlot : kNoSlot;

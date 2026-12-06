@@ -162,6 +162,7 @@ struct ScanState {
     volatile uint32_t active { 0u };
     bool acquired { false };
     bool restoring { false };
+    bool modeChangeRestoring { false };
     bool modeChangeRelease { false };
     bool haveConsole { false };
     bool geomWarned { false };
