@@ -384,6 +384,15 @@ static int rdna4_stitch_container(const rdna4_stitch_arg *args, int count,
     return 1;
 }
 
+#define RDNA4_REFLECTION_OPT_STITCHING 0x20000000u
+
+/* Only stitching queries (0x20000000) or visible functions expect an MTLPSBIN container.
+ * Standard input-stage reflection callers (e.g. MTLInputStageReflectionDeserializer)
+ * abort if handed an MTLPSBIN error blob instead of NULL on missing AIR reflection. */
+static inline int rdna4_reflection_wants_stitch(uint64_t options, int is_visible) {
+    return ((options & (uint64_t)RDNA4_REFLECTION_OPT_STITCHING) != 0ull || is_visible != 0) ? 1 : 0;
+}
+
 static int rdna4_stitch_reflection(const uint8_t *airr, size_t airr_size,
                                  const char *function_name,
                                  uint8_t **output, size_t *output_size) {

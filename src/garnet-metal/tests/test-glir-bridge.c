@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "garnet_glir_bridge.h"
+#include "garnet_stitch_reflection.h"
 
 /* ---- Mock LLVM-C + OGLCodeGen ops for lifecycle & disposal-order testing ---- */
 typedef enum {
@@ -406,6 +407,45 @@ static void test_reflection_classifiers(void) {
     assert(garnet_glir_parse_tex_type(NULL) == GARNET_GLIR_TEX_2D);
 }
 
+static void test_reflection_stitch_policy_and_opencl_layout(void) {
+    /* 1. RDNA4ReflectionCompiler stitching gate: ONLY stitching bit or visible functions want MTLPSBIN. */
+    assert(rdna4_reflection_wants_stitch(0u, 0) == 0);
+    assert(rdna4_reflection_wants_stitch(0x3u, 0) == 0);
+    assert(rdna4_reflection_wants_stitch(RDNA4_REFLECTION_OPT_STITCHING, 0) == 1);
+    assert(rdna4_reflection_wants_stitch(0u, 1) == 1);
+    assert(rdna4_reflection_wants_stitch(RDNA4_REFLECTION_OPT_STITCHING | 0x3u, 1) == 1);
+
+    /* Malformed AIRR fails closed without leaking output. */
+    const uint8_t bogus[8] = { '{', '"', 'a', 'b', 'i', '"', ':', '4' };
+    uint8_t *out = NULL;
+    size_t out_len = 0u;
+    assert(rdna4_stitch_reflection(bogus, sizeof(bogus), NULL, &out, &out_len) == 0);
+    assert(out == NULL && out_len == 0u);
+
+    /* 2. OpenCL hidden buffer table matches libgarnetxlate OPENCL_MODE ABI exactly. */
+    size_t n = 0u;
+    const garnet_opencl_hidden_buf_t *bufs = garnet_opencl_hidden_bufs(&n);
+    assert(bufs != NULL && n == 3u);
+    assert(strcmp(bufs[0].name, "__global_offset_and_num_dims") == 0 &&
+           bufs[0].index == 0u && bufs[0].access == GARNET_GLIR_ACCESS_READ &&
+           bufs[0].data_type == GARNET_GLIR_DTYPE_UINT && bufs[0].align == 4u && bufs[0].data_size == 4u);
+    assert(strcmp(bufs[1].name, "__printf_buffer") == 0 &&
+           bufs[1].index == 1u && bufs[1].access == GARNET_GLIR_ACCESS_READ_WRITE &&
+           bufs[1].data_type == GARNET_GLIR_DTYPE_CHAR && bufs[1].align == 1u && bufs[1].data_size == 1u);
+    assert(strcmp(bufs[2].name, "__image_order_data_type_table") == 0 &&
+           bufs[2].index == 2u && bufs[2].access == GARNET_GLIR_ACCESS_READ &&
+           bufs[2].data_type == GARNET_GLIR_DTYPE_UINT && bufs[2].align == 4u && bufs[2].data_size == 4u);
+
+    /* 3. Only MTLArgumentTypeBuffer indices shift by +3 in OpenCL mode; other kinds stay unshifted. */
+    assert(garnet_opencl_map_arg_index(GARNET_GLIR_ARG_BUFFER, 0u, 1) == 3u);
+    assert(garnet_opencl_map_arg_index(GARNET_GLIR_ARG_BUFFER, 5u, 1) == 8u);
+    assert(garnet_opencl_map_arg_index(GARNET_GLIR_ARG_BUFFER, 0u, 0) == 0u);
+    assert(garnet_opencl_map_arg_index(GARNET_GLIR_ARG_TEXTURE, 0u, 1) == 0u);
+    assert(garnet_opencl_map_arg_index(GARNET_GLIR_ARG_SAMPLER, 2u, 1) == 2u);
+    assert(garnet_opencl_map_arg_index(GARNET_GLIR_ARG_THREADGROUP, 1u, 1) == 1u);
+    assert(garnet_opencl_map_arg_index(GARNET_GLIR_ARG_BUFFER, UINT32_MAX, 1) == UINT32_MAX);
+}
+
 int main(void) {
     test_magic_and_output_validation();
     test_classification_and_killswitch();
@@ -413,6 +453,7 @@ int main(void) {
     test_lowering_lifecycle_and_disposal_order();
     test_loader_fail_closed();
     test_reflection_classifiers();
+    test_reflection_stitch_policy_and_opencl_layout();
     puts("test-glir-bridge: PASS");
     return 0;
 }

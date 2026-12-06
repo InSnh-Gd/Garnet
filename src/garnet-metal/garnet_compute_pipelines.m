@@ -50,6 +50,7 @@ typedef struct {
     char sha[65];
     char label[128];
     uint8_t hasLabel;
+    uint8_t openCLMode;
     NSUInteger maxThreads;
     const void *devPtr;
     CFTypeRef pso;   // retained (+1) via CFBridgingRetain; released outside lock via CFBridgingRelease
@@ -103,13 +104,14 @@ static BOOL rdna4_comp_pso_label_key(NSString *label, char out[128], uint8_t *ha
     return YES;
 }
 
-GARNET_INTERNAL RDNA4ComputePipelineState *rdna4_compute_pso_cache_get_keyed(
-    id dev, id fn, NSString *label, NSUInteger maxThreads) {
+GARNET_INTERNAL RDNA4ComputePipelineState *rdna4_compute_pso_cache_get_keyed_ex(
+    id dev, id fn, NSString *label, NSUInteger maxThreads, BOOL openCLMode) {
     if (!dev || !fn || rdna4_comp_pso_cache_disabled()) return nil;
     char lblKey[128];
     uint8_t hasLbl = 0u;
     if (!rdna4_comp_pso_label_key(label, lblKey, &hasLbl)) return nil;
-    NSString *sha = rdna4_fn_sha(fn);
+    const uint8_t oclFlag = openCLMode ? 1u : 0u;
+    NSString *sha = rdna4_fn_sha_with_opts(fn, openCLMode ? RDNA4X_V4_OPT_OPENCL_MODE : 0u);
     if (!sha || sha.length != 64u) return nil;
     const char *key = sha.UTF8String;
     if (!key) return nil;
@@ -120,7 +122,8 @@ GARNET_INTERNAL RDNA4ComputePipelineState *rdna4_compute_pso_cache_get_keyed(
     os_unfair_lock_lock(&rdna4_comp_pso_cache_lock);
     for (uint32_t i = 0; i < RDNA4_COMP_PSO_CACHE_CAP; i++) {
         RDNA4CompPSOCacheSlot *s = &rdna4_comp_pso_cache[i];
-        if (!s->pso || s->devPtr != devPtr || s->hasLabel != hasLbl || s->maxThreads != effMax) continue;
+        if (!s->pso || s->devPtr != devPtr || s->hasLabel != hasLbl ||
+            s->openCLMode != oclFlag || s->maxThreads != effMax) continue;
         if (hasLbl && strcmp(s->label, lblKey) != 0) continue;
         RDNA4ComputePipelineState *cand = (__bridge RDNA4ComputePipelineState *)s->pso;
         if (memcmp(s->sha, key, 64u) == 0 && [cand device] == dev) {
@@ -133,13 +136,14 @@ GARNET_INTERNAL RDNA4ComputePipelineState *rdna4_compute_pso_cache_get_keyed(
     return hit;
 }
 
-GARNET_INTERNAL void rdna4_compute_pso_cache_put_keyed(
-    id dev, id fn, NSString *label, NSUInteger maxThreads, RDNA4ComputePipelineState *pso) {
+GARNET_INTERNAL void rdna4_compute_pso_cache_put_keyed_ex(
+    id dev, id fn, NSString *label, NSUInteger maxThreads, BOOL openCLMode, RDNA4ComputePipelineState *pso) {
     if (!dev || !fn || !pso || ![pso rdna4IsCacheable] || rdna4_comp_pso_cache_disabled()) return;
     char lblKey[128];
     uint8_t hasLbl = 0u;
     if (!rdna4_comp_pso_label_key(label, lblKey, &hasLbl)) return;
-    NSString *sha = rdna4_fn_sha(fn);
+    const uint8_t oclFlag = openCLMode ? 1u : 0u;
+    NSString *sha = rdna4_fn_sha_with_opts(fn, openCLMode ? RDNA4X_V4_OPT_OPENCL_MODE : 0u);
     if (!sha || sha.length != 64u) return;
     const char *key = sha.UTF8String;
     if (!key) return;
@@ -155,8 +159,8 @@ GARNET_INTERNAL void rdna4_compute_pso_cache_put_keyed(
         RDNA4CompPSOCacheSlot *s = &rdna4_comp_pso_cache[i];
         if (!s->pso) { victim = i; break; }
         RDNA4ComputePipelineState *cand = (__bridge RDNA4ComputePipelineState *)s->pso;
-        if (s->devPtr == devPtr && s->hasLabel == hasLbl && s->maxThreads == effMax &&
-            (!hasLbl || strcmp(s->label, lblKey) == 0) &&
+        if (s->devPtr == devPtr && s->hasLabel == hasLbl && s->openCLMode == oclFlag &&
+            s->maxThreads == effMax && (!hasLbl || strcmp(s->label, lblKey) == 0) &&
             memcmp(s->sha, key, 64u) == 0 && [cand device] == dev) {
             victim = i;
             break;
@@ -169,12 +173,23 @@ GARNET_INTERNAL void rdna4_compute_pso_cache_put_keyed(
     slot->sha[64] = '\0';
     memcpy(slot->label, lblKey, sizeof slot->label);
     slot->hasLabel = hasLbl;
+    slot->openCLMode = oclFlag;
     slot->maxThreads = effMax;
     slot->devPtr = devPtr;
     slot->pso = retained;
     slot->lru = ++rdna4_comp_pso_cache_seq;
     os_unfair_lock_unlock(&rdna4_comp_pso_cache_lock);
     if (evicted) (void)CFBridgingRelease(evicted);
+}
+
+GARNET_INTERNAL RDNA4ComputePipelineState *rdna4_compute_pso_cache_get_keyed(
+    id dev, id fn, NSString *label, NSUInteger maxThreads) {
+    return rdna4_compute_pso_cache_get_keyed_ex(dev, fn, label, maxThreads, NO);
+}
+
+GARNET_INTERNAL void rdna4_compute_pso_cache_put_keyed(
+    id dev, id fn, NSString *label, NSUInteger maxThreads, RDNA4ComputePipelineState *pso) {
+    rdna4_compute_pso_cache_put_keyed_ex(dev, fn, label, maxThreads, NO, pso);
 }
 
 GARNET_INTERNAL RDNA4ComputePipelineState *rdna4_compute_pso_cache_get_labeled(id dev, id fn, NSString *label) {

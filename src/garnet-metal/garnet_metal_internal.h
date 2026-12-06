@@ -807,6 +807,7 @@ static inline void rdna4pc_derive_key_v3(uint32_t vendor_id, uint32_t device_id,
 GARNET_INTERNAL_EXTERN NSError *rdna4_err(NSInteger code, NSString *msg);
 GARNET_INTERNAL_EXTERN void rdna4_add_protocols(Class cls, const char * const *names, size_t count, const char *tag);
 GARNET_INTERNAL_EXTERN NSString *rdna4_fn_sha(id<MTLFunction> fn);
+GARNET_INTERNAL_EXTERN NSString *rdna4_fn_sha_with_opts(id<MTLFunction> fn, uint32_t extraOptFlags);
 GARNET_INTERNAL_EXTERN NSData *rdna4_fn_bitcode_data(id<MTLFunction> fn);
 GARNET_INTERNAL_EXTERN BOOL rdna4_number_u64(CFTypeRef value, uint64_t *out);
 
@@ -922,6 +923,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_v4_translate_matmul2d(id<MTLFunction> fn,
 GARNET_INTERNAL_EXTERN BOOL rdna4_fn_is_glir(id fn);
 GARNET_INTERNAL_EXTERN MTLRenderPipelineReflection *rdna4_glir_render_reflection(id vfn, id ffn, NSError **err);
 GARNET_INTERNAL_EXTERN MTLComputePipelineReflection *rdna4_glir_compute_reflection(id cfn, NSError **err);
+GARNET_INTERNAL_EXTERN MTLComputePipelineReflection *rdna4_glir_compute_reflection_ex(id cfn, BOOL openCLMode, NSError **err);
 GARNET_INTERNAL_EXTERN void rdna4x_linkage_compute(id desc);
 GARNET_INTERNAL_EXTERN void rdna4x_linkage_render(id desc);
 GARNET_INTERNAL_EXTERN void rdna4_lk_install(uint32_t stage, RDNA4LinkCtx *ctx);

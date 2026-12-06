@@ -34,6 +34,7 @@
     BOOL useStage2;
     BOOL useStage3;
     BOOL requireStage2;
+    BOOL openCLMode;
     NSError *linkageError;
 }
 @end

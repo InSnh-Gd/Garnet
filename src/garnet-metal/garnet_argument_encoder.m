@@ -79,9 +79,7 @@ GARNET_INTERNAL void rdna4_argbuf_icb_snapshot(RDNA4Buffer *buf, NSMutableSet *i
     rdna4_argbuf_icb_snapshot_walk(buf, icbs, psos, visited);
 }
 
-#define RDNA4_REFLECTION_STITCHING 0x20000000u
-
-// Metal's metadata completion ignores status, so errors need readable data too.
+// Metal's stitching metadata completion ignores status, so stitching errors need readable data too.
 static dispatch_data_t rdna4_reflection_error_data(void) {
     static dispatch_data_t reply;
     static dispatch_once_t once;
@@ -115,9 +113,10 @@ _Static_assert(sizeof(RDNA4CompilerCacheStats) == 8, "MTLCompiler cache stats AB
     (void)sync; (void)archives;
     if (!completion) return;
     NSData *data = rdna4_function_reflection_data(function);
-    BOOL visible = [function respondsToSelector:@selector(functionType)] &&
+    const BOOL visible = [function respondsToSelector:@selector(functionType)] &&
         [(id<MTLFunction>)function functionType] == MTLFunctionTypeVisible;
-    if (data && ((options & RDNA4_REFLECTION_STITCHING) || visible)) {
+    const BOOL wantStitch = rdna4_reflection_wants_stitch((uint64_t)options, visible ? 1 : 0) != 0;
+    if (data && wantStitch) {
         uint8_t *bytes = NULL;
         size_t length = 0;
         if (rdna4_stitch_reflection(data.bytes, data.length, NULL, &bytes, &length)) {
@@ -132,11 +131,11 @@ _Static_assert(sizeof(RDNA4CompilerCacheStats) == 8, "MTLCompiler cache stats AB
         return;
     }
     if (!data) {
-        completion(1, rdna4_reflection_error_data(), @"Function has no AIR reflection data");
+        completion(1, wantStitch ? rdna4_reflection_error_data() : NULL, @"Function has no AIR reflection data");
         return;
     }
     dispatch_data_t result = dispatch_data_create(data.bytes, data.length, NULL, ^{ (void)data; });
-    completion(result ? 0 : 1, result ?: rdna4_reflection_error_data(),
+    completion(result ? 0 : 1, result,
                result ? nil : @"Failed to create AIR reflection data");
 }
 - (void)reflectionWithFunction:(id)function options:(NSUInteger)options

@@ -460,15 +460,16 @@ static MTLRenderPipelineReflection *gm_build_render_reflection(id dev,
 static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
                                                                  id<MTLFunction> fn,
                                                                  MTLStageInputOutputDescriptor *stageIn,
+                                                                 BOOL openCLMode,
                                                                  NSUInteger options,
                                                                  NSError **err) {
     if (!fn || !(options & 3u)) return nil;
-    NSData *cData = rdna4_function_reflection_data(fn);
+    NSData *cData = openCLMode ? nil : rdna4_function_reflection_data(fn);
     Class cls = NSClassFromString(@"MTLComputePipelineReflectionInternal");
     SEL initSel = sel_registerName("initWithSerializedData:serializedStageInputDescriptor:device:options:flags:");
     const BOOL isGlir = rdna4_fn_is_glir(fn);
     MTLComputePipelineReflection *reflection = nil;
-    if (cls && cData.length && [cls instancesRespondToSelector:initSel] && !isGlir) {
+    if (cls && cData.length && [cls instancesRespondToSelector:initSel] && !isGlir && !openCLMode) {
         @try {
             id serStage = (stageIn && [stageIn respondsToSelector:@selector(newSerializedDescriptor)])
                 ? ((id (*)(id, SEL))objc_msgSend)(stageIn, @selector(newSerializedDescriptor)) : nil;
@@ -479,8 +480,8 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
         } @catch (NSException *ex) {
             (void)ex;
         }
-    } else if (isGlir) {
-        reflection = rdna4_glir_compute_reflection(fn, err);
+    } else if (openCLMode || isGlir || !cData.length) {
+        reflection = rdna4_glir_compute_reflection_ex(fn, openCLMode, err);
     }
     if (!reflection) {
         if (err && !*err) *err = rdna4_err(101, @"Compute function reflection is unavailable");
@@ -493,10 +494,10 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
     return reflection;
 }
 
-GARNET_INTERNAL_EXTERN RDNA4ComputePipelineState *rdna4_compute_pso_cache_get_keyed(
-    id dev, id fn, NSString *label, NSUInteger maxThreads);
-GARNET_INTERNAL_EXTERN void rdna4_compute_pso_cache_put_keyed(
-    id dev, id fn, NSString *label, NSUInteger maxThreads, RDNA4ComputePipelineState *pso);
+GARNET_INTERNAL_EXTERN RDNA4ComputePipelineState *rdna4_compute_pso_cache_get_keyed_ex(
+    id dev, id fn, NSString *label, NSUInteger maxThreads, BOOL openCLMode);
+GARNET_INTERNAL_EXTERN void rdna4_compute_pso_cache_put_keyed_ex(
+    id dev, id fn, NSString *label, NSUInteger maxThreads, BOOL openCLMode, RDNA4ComputePipelineState *pso);
 
 static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
     if (!lf) return YES;
@@ -1405,6 +1406,7 @@ static BOOL gm_msl_has_invalid_rog_index(NSString *source) {
     const NSUInteger devMaxThreads = rdna4_device_caps().invocations;
     const NSUInteger reqMaxThreads = d.maxTotalThreadsPerThreadgroup;
     const NSUInteger effMaxThreads = (reqMaxThreads > 0u && reqMaxThreads < devMaxThreads) ? reqMaxThreads : devMaxThreads;
+    const BOOL openCLMode = rdna4x_bool_prop(d, "openCLModeEnabled");
     const BOOL cacheEligible = ((((NSUInteger)options & ~3u) == 0u) &&
                                 rdna4_linked_functions_empty(d.linkedFunctions) &&
                                 !d.preloadedLibraries.count &&
@@ -1412,13 +1414,14 @@ static BOOL gm_msl_has_invalid_rog_index(NSString *source) {
                                 !d.supportIndirectCommandBuffers &&
                                 rdna4_lk_for(fn) == nil) ? YES : NO;
     if (cacheEligible) {
-        RDNA4ComputePipelineState *cached = rdna4_compute_pso_cache_get_keyed(self, fn, d.label, effMaxThreads);
+        RDNA4ComputePipelineState *cached = rdna4_compute_pso_cache_get_keyed_ex(
+            self, fn, d.label, effMaxThreads, openCLMode);
         if (cached) {
             if ((NSUInteger)options & 3u) {
                 MTLComputePipelineReflection *built = [cached reflection];
                 if (!built) {
                     built = gm_build_compute_reflection(
-                        self, fn, d.stageInputDescriptor, ((NSUInteger)options | 3u), err);
+                        self, fn, d.stageInputDescriptor, openCLMode, ((NSUInteger)options | 3u), err);
                     if (!built) return nil;
                     [cached rdna4SetReflection:built];
                     built = [cached reflection] ?: built;
@@ -1446,12 +1449,14 @@ static BOOL gm_msl_has_invalid_rog_index(NSString *source) {
     if ((NSUInteger)options & 3u) {
         const NSUInteger reflOpts = cacheEligible ? ((NSUInteger)options | 3u) : (NSUInteger)options;
         MTLComputePipelineReflection *built = gm_build_compute_reflection(
-            self, fn, d.stageInputDescriptor, reflOpts, err);
+            self, fn, d.stageInputDescriptor, openCLMode, reflOpts, err);
         if (!built) return nil;
         [pso rdna4SetReflection:built];
         if (refl) *refl = built;
     }
-    if (cacheEligible) rdna4_compute_pso_cache_put_keyed(self, fn, d.label, effMaxThreads, pso);
+    if (cacheEligible) {
+        rdna4_compute_pso_cache_put_keyed_ex(self, fn, d.label, effMaxThreads, openCLMode, pso);
+    }
     return (id<MTLComputePipelineState>)pso;
 }
 
