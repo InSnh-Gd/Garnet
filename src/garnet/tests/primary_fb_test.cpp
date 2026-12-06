@@ -431,18 +431,30 @@ int main() {
 				       s.minVerticalBlankingClocks == 4u && s.maxVerticalBlankingClocks == 2048u &&
 				       s.minVerticalSyncOffsetClocks == 0u && s.maxVerticalSyncOffsetClocks == 2048u &&
 				       s.minVerticalPulseWidthClocks == 1u && s.maxVerticalPulseWidthClocks == 2048u, tag);
-				expect(s.maxNumLinks == 1u &&
+				const uint32_t wantLinks = (s.maxPixelClock > 165000000ULL) ? 2u : 1u;
+				expect(s.maxNumLinks == wantLinks &&
 				       s.minLink0PixelClock == 25000u &&
-				       s.maxLink0PixelClock == static_cast<uint32_t>(s.maxPixelClock / 1000ULL), tag);
+				       s.maxLink0PixelClock == static_cast<uint32_t>(s.maxPixelClock / 1000ULL) &&
+				       s.minLink1PixelClock == ((wantLinks >= 2u) ? 25000u : 0u) &&
+				       s.maxLink1PixelClock == ((wantLinks >= 2u) ? s.maxLink0PixelClock : 0u), tag);
 			};
 
-			// Mirror CoreDisplay InstallTimingWithOneWireFormat (fbRange_b) + CheckTimingWithRange (fbRange_a).
-			auto simCoreDisplayRangeCheck = [](const TimingRangeV2Spec &r, const DetailedTimingCandidate &t) -> int {
+			// Mirror CoreDisplay InstallTimingWithOneWireFormat (fbRange_b) + InstallTimingImpl (numLinks) +
+			// CheckTimingWithRange (fbRange_a, 0x7ff805366b58 -> ValidateTiming 0xe00002e2).
+			// singleLinkMaxPclkHz mirrors connect+0x118: 165 MHz on DP/DVI (0x7ff805368eb7), HDMI VSDB max_tmds on HDMI.
+			auto simCoreDisplayRangeCheck = [](const TimingRangeV2Spec &r, DetailedTimingCandidate t,
+			                                   uint64_t singleLinkMaxPclkHz = 165000000ULL) -> int {
 				// fbRange_b wire-format bitmask checks (InstallTimingWithOneWireFormat 0x7ff80536df64..0x7ff80536e02c).
 				if ((t.pixelEncoding & r.supportedPixelEncoding) == 0u) return -1;
 				if ((t.bitsPerColorComponent & r.supportedBitsPerColorComponent) == 0u) return -2;
 				if ((t.colorimetry & r.supportedColorimetryModes) == 0u) return -3;
 				if ((t.dynamicRange & r.supportedDynamicRangeModes) == 0u) return -4;
+				// InstallTimingImpl (0x7ff80536cd75..0x7ff80536cdb2): assigns numLinks=2 whenever pixelClock > singleLinkMaxPclk.
+				if (singleLinkMaxPclkHz == 0ull) {
+					t.numLinks = 0u;
+				} else {
+					t.numLinks = (t.pixelClockHz > singleLinkMaxPclkHz) ? 2u : 1u;
+				}
 				// CheckTimingWithRange (0x7ff805366b58): signalConfig, links, totals, pclk, line/frame rate, bounds, 14 charSize divs.
 				if ((t.signalConfig & 0x1u) != 0u) return 0x01;
 				if ((t.signalConfig & 0x4u) != 0u && (r.supportedSignalConfigs & 0x0cu) == 0u) return 0x22;
@@ -491,8 +503,9 @@ int main() {
 			verifyCommonRange(specSdr, "8-bit SDR non-DSC TimingRangeV2Spec complete");
 			expect(specSdr.dscMaxSlicePerLine == 0u && specSdr.dscMaxBPC == 0u &&
 			       specSdr.supportedBitsPerColorComponent == 0x0002u &&
-			       specSdr.supportedDynamicRangeModes == 0x0001u,
-			       "8-bit SDR non-DSC leaves DSC zeroed and advertises 8bpc SDR only");
+			       specSdr.supportedDynamicRangeModes == 0x0001u &&
+			       specSdr.maxFrameRate == 480u,
+			       "8-bit SDR non-DSC leaves DSC zeroed, advertises 8bpc SDR only, and allows up to 480Hz when 0xFD absent");
 
 			// 2. 10-bit HDR10 DP+DSC sink (e.g. 4K@160Hz, EDID VRR range 48-160Hz).
 			rdna4edidmodes::Limits lim4k160 {};
@@ -532,11 +545,30 @@ int main() {
 			expect_u("extreme refresh capped at 480Hz",
 			         buildTimingRangeV2Spec(trHdr10, lim600, true, 10u, 10u, 2560u, true).maxFrameRate, 480u);
 
-			// 5. Simulate CoreDisplay fbRange_b + CheckTimingWithRange across real DP/HDMI/DSC/CTA timings!
+			// 4b. Non-FRL HDMI / DVI TMDS limit helper (165 MHz DVI -> 1 link, 340 MHz HDMI 1.4 -> 2 links, 600 MHz HDMI 2.0 -> 2 links).
+			uint64_t pclkOut = 0ull, bwOut = 0ull;
+			hdmiNonFrlTimingLimits(true, 165000u, &pclkOut, &bwOut);
+			expect(pclkOut == 165000000ULL && bwOut == 3960000000ULL, "DVI 165MHz TMDS limits");
+			const TimingRangeCaps trDvi = buildTimingRangeCaps(8u, 8u, rdna4edidmodes::CtaColorCaps {}, pclkOut, bwOut, false);
+			const TimingRangeV2Spec specDvi = buildTimingRangeV2Spec(trDvi, limSdr, false, 8u, 8u, 0u, false);
+			verifyCommonRange(specDvi, "DVI 165MHz TimingRangeV2Spec reports maxNumLinks=1");
+			expect_u("DVI 165MHz maxNumLinks is 1", specDvi.maxNumLinks, 1u);
+
+			hdmiNonFrlTimingLimits(true, 340000u, &pclkOut, &bwOut);
+			expect(pclkOut == 340000000ULL && bwOut == 8160000000ULL, "HDMI 1.4 340MHz TMDS limits");
+			hdmiNonFrlTimingLimits(true, 600000u, &pclkOut, &bwOut);
+			expect(pclkOut == 600000000ULL && bwOut == 14400000000ULL, "HDMI 2.0 600MHz TMDS limits");
+			hdmiNonFrlTimingLimits(false, 0u, &pclkOut, &bwOut);
+			expect(pclkOut == 600000000ULL && bwOut == 14400000000ULL, "Unparsed HDMI fallback defaults to 600MHz / 14.4Gbps");
+
+			// 5. Simulate CoreDisplay fbRange_b + InstallTimingImpl (numLinks) + CheckTimingWithRange (fbRange_a)
+			//    + validateDetailedTimingCandidate across the live 148.5 vs 297 MHz boundary up to 4K@240 & 5120x2160!
 			auto mkCand = [](uint32_t w, uint32_t hb, uint32_t hso, uint32_t hsp,
 			                 uint32_t h, uint32_t vb, uint32_t vso, uint32_t vsp,
-			                 uint64_t pclk, uint16_t bpc, uint16_t col, uint16_t dyn) {
+			                 uint64_t pclk, uint16_t bpc, uint16_t col, uint16_t dyn,
+			                 uint16_t dscBpp = 0u) {
 				DetailedTimingCandidate c {};
+				c.modeId = 0x80001000u;
 				c.signalConfig = 0u;
 				c.pixelClockHz = pclk;
 				c.hActive = w; c.hBlank = hb; c.hSyncOffset = hso; c.hSyncWidth = hsp;
@@ -545,26 +577,88 @@ int main() {
 				c.bitsPerColorComponent = bpc;
 				c.colorimetry = col;
 				c.dynamicRange = dyn;
+				c.dscCompressedBitsPerPixel = dscBpp;
 				return c;
 			};
-			expect_u("CoreDisplay range accepts 640x480@60 SDR_RGB__8_Native",
-			         simCoreDisplayRangeCheck(specHdrDsc, mkCand(640, 160, 16, 96, 480, 45, 10, 2, 25175000ULL, 0x0002u, 0x0001u, 0x0001u)), 0u);
-			expect_u("CoreDisplay range accepts 1920x1080@24 CTA SDR_RGB__8_Native despite 48Hz VRR min",
-			         simCoreDisplayRangeCheck(specHdrDsc, mkCand(1920, 830, 638, 44, 1080, 45, 4, 5, 74250000ULL, 0x0002u, 0x0001u, 0x0001u)), 0u);
-			expect_u("CoreDisplay range accepts 3840x2160@60 SDR_RGB__8_Native",
-			         simCoreDisplayRangeCheck(specHdrDsc, mkCand(3840, 160, 48, 32, 2160, 62, 3, 5, 533250000ULL, 0x0002u, 0x0001u, 0x0001u)), 0u);
-			expect_u("CoreDisplay range accepts 3840x2160@60 HDR10_RGB_10_Native (DP)",
-			         simCoreDisplayRangeCheck(specHdrDsc, mkCand(3840, 160, 48, 32, 2160, 62, 3, 5, 533250000ULL, 0x0004u, 0x0001u, 0x0002u)), 0u);
-			expect_u("CoreDisplay range accepts 3840x2160@160 DSC HDR10_RGB_10_Native (DP)",
-			         simCoreDisplayRangeCheck(specHdrDsc, mkCand(3840, 160, 48, 32, 2160, 40, 3, 5, 1408000000ULL, 0x0004u, 0x0001u, 0x0002u)), 0u);
-			expect_u("CoreDisplay range accepts 3840x2160@60 SDR_RGB__8_BT709 (HDMI)",
-			         simCoreDisplayRangeCheck(specHdrDsc, mkCand(3840, 560, 176, 88, 2160, 90, 8, 10, 594000000ULL, 0x0002u, 0x0080u, 0x0001u)), 0u);
-			expect_u("CoreDisplay range accepts 3840x2160@60 HDR10_RGB_10_BT2020 (HDMI)",
-			         simCoreDisplayRangeCheck(specHdrDsc, mkCand(3840, 560, 176, 88, 2160, 90, 8, 10, 594000000ULL, 0x0004u, 0x0100u, 0x0002u)), 0u);
+
+			// Regression proof: maxNumLinks=1 reproduces the exact CoreDisplay 165 MHz single-link boundary:
+			// 1080p@60 (148.5 MHz, numLinks=1) PASS vs 1080p@100 (297.0 MHz, numLinks=2) FAIL 0x23 (fbRange_a 0xe00002e2)!
+			TimingRangeV2Spec brokenSingleLink = specHdrDsc;
+			brokenSingleLink.maxNumLinks = 1u;
+			const DetailedTimingCandidate t1080p60 = mkCand(1920, 280, 88, 44, 1080, 45, 4, 5, 148500000ULL, 0x0004u, 0x0001u, 0x0002u);
+			const DetailedTimingCandidate t1080p100 = mkCand(1920, 720, 528, 44, 1080, 45, 4, 5, 297000000ULL, 0x0004u, 0x0001u, 0x0002u);
+			expect_u("Broken maxNumLinks=1 passes 1920x1080@60 (148.5 MHz, numLinks=1)",
+			         simCoreDisplayRangeCheck(brokenSingleLink, t1080p60), 0u);
+			expect_u("Broken maxNumLinks=1 reproduces fbRange_a (0x23) failure on 1920x1080@100 (297 MHz, numLinks=2)",
+			         simCoreDisplayRangeCheck(brokenSingleLink, t1080p100), 0x23u);
+
+			// Full validation caps matching live RX 9060 XT + 64 MiB console aperture + 4K@160/240 DSC.
+			DetailedTimingValidationCaps vcapsHdr {};
+			vcapsHdr.maxPixelClockHz        = trHdr10.maxPixelClockHz;
+			vcapsHdr.maxApertureBytes       = 67043328ULL; // live 64 MiB console VRAM aperture
+			vcapsHdr.consoleWidth           = 3840u;
+			vcapsHdr.consoleHeight          = 2160u;
+			vcapsHdr.consoleRowBytes        = 3840u * 4u;
+			vcapsHdr.limits                 = lim4k160;
+			vcapsHdr.supportedPixelEncoding = trHdr10.supportedPixelEncoding;
+			vcapsHdr.supportedBpc           = trHdr10.supportedBitsPerColorComponent;
+			vcapsHdr.supportedColorimetry   = trHdr10.supportedColorimetryModes;
+			vcapsHdr.supportedDynamicRange  = trHdr10.supportedDynamicRangeModes;
+			vcapsHdr.allow30Bit             = true;
+			vcapsHdr.dscSupported           = true;
+
+			auto checkBoth = [&](const TimingRangeV2Spec &spec, const DetailedTimingValidationCaps &vc,
+			                     const DetailedTimingCandidate &cand, uint64_t slMax, const char *label) {
+				expect_u(label, simCoreDisplayRangeCheck(spec, cand, slMax), 0u);
+				DetailedTimingCandidate drvCand = cand;
+				drvCand.numLinks = (cand.pixelClockHz > slMax) ? 2u : 1u;
+				InstalledMode out {};
+				expect(validateDetailedTimingCandidate(drvCand, vc, &out), label);
+			};
+
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(640, 160, 16, 96, 480, 45, 10, 2, 25175000ULL, 0x0002u, 0x0001u, 0x0001u),
+			          165000000ULL, "CoreDisplay+Driver accept 640x480@60 SDR_RGB__8_Native");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(1920, 830, 638, 44, 1080, 45, 4, 5, 74250000ULL, 0x0002u, 0x0001u, 0x0001u),
+			          165000000ULL, "CoreDisplay+Driver accept 1920x1080@24 CTA SDR_RGB__8_Native despite 48Hz VRR min");
+			checkBoth(specHdrDsc, vcapsHdr, t1080p60, 165000000ULL, "CoreDisplay+Driver accept 1920x1080@60 HDR10_RGB_10_Native");
+			checkBoth(specHdrDsc, vcapsHdr, t1080p100, 165000000ULL, "CoreDisplay+Driver accept 1920x1080@100 (297 MHz, numLinks=2) HDR10_RGB_10_Native");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(1920, 280, 88, 44, 1080, 45, 4, 5, 297000000ULL, 0x0004u, 0x0001u, 0x0002u),
+			          165000000ULL, "CoreDisplay+Driver accept 1920x1080@120 (297 MHz, numLinks=2) HDR10_RGB_10_Native");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(2560, 160, 48, 32, 1440, 85, 3, 5, 497750000ULL, 0x0004u, 0x0001u, 0x0002u),
+			          165000000ULL, "CoreDisplay+Driver accept 2560x1440@120 (497.75 MHz) HDR10_RGB_10_Native");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(3840, 160, 48, 32, 2160, 62, 3, 5, 533250000ULL, 0x0002u, 0x0001u, 0x0001u),
+			          165000000ULL, "CoreDisplay+Driver accept 3840x2160@60 (533.25 MHz) SDR_RGB__8_Native");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(3840, 160, 48, 32, 2160, 62, 3, 5, 533250000ULL, 0x0004u, 0x0001u, 0x0002u),
+			          165000000ULL, "CoreDisplay+Driver accept 3840x2160@60 (533.25 MHz) HDR10_RGB_10_Native (DP)");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(3840, 560, 176, 88, 2160, 90, 8, 10, 1188000000ULL, 0x0004u, 0x0001u, 0x0002u),
+			          165000000ULL, "CoreDisplay+Driver accept 3840x2160@120 (1188 MHz) HDR10_RGB_10_Native (DP)");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(3840, 160, 48, 32, 2160, 40, 3, 5, 1408000000ULL, 0x0004u, 0x0001u, 0x0002u),
+			          165000000ULL, "CoreDisplay+Driver accept 3840x2160@160 DSC (1408 MHz, bpp=0) HDR10_RGB_10_Native (DP)");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(3840, 160, 48, 32, 2160, 40, 3, 5, 1408000000ULL, 0x0004u, 0x0001u, 0x0002u, 128u),
+			          165000000ULL, "CoreDisplay+Driver accept 3840x2160@160 DSC (1408 MHz, bpp=8.0) HDR10_RGB_10_Native (DP)");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(3840, 80, 8, 32, 2160, 122, 3, 5, 2145600000ULL, 0x0004u, 0x0001u, 0x0002u, 128u),
+			          165000000ULL, "CoreDisplay+Driver accept 3840x2160@240 DSC (2.15 GHz) HDR10_RGB_10_Native (DP)");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(5120, 160, 48, 32, 2160, 62, 3, 5, 1407000000ULL, 0x0004u, 0x0001u, 0x0002u, 128u),
+			          165000000ULL, "CoreDisplay+Driver accept 5120x2160@120 ultrawide DSC HDR10_RGB_10_Native (DP)");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(3840, 560, 176, 88, 2160, 90, 8, 10, 594000000ULL, 0x0002u, 0x0080u, 0x0001u),
+			          340000000ULL, "CoreDisplay+Driver accept 3840x2160@60 (594 MHz, numLinks=2) SDR_RGB__8_BT709 (HDMI)");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(3840, 560, 176, 88, 2160, 90, 8, 10, 594000000ULL, 0x0004u, 0x0100u, 0x0002u),
+			          340000000ULL, "CoreDisplay+Driver accept 3840x2160@60 (594 MHz, numLinks=2) HDR10_RGB_10_BT2020 (HDMI)");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(3840, 560, 176, 88, 2160, 90, 8, 10, 1188000000ULL, 0x0004u, 0x0100u, 0x0002u),
+			          340000000ULL, "CoreDisplay+Driver accept 3840x2160@120 (1188 MHz) HDR10_RGB_10_BT2020 (HDMI 2.1 FRL)");
+
+			// DisplayID-only 360Hz monitor (limits.valid == false) accepted by both TimingRange and validator.
+			rdna4edidmodes::Limits noFdLimits {};
+			DetailedTimingValidationCaps vcapsNoFd = vcapsHdr;
+			vcapsNoFd.limits = noFdLimits;
+			const TimingRangeV2Spec specNoFd = buildTimingRangeV2Spec(trHdr10, noFdLimits, true, 10u, 10u, 2560u, true);
+			checkBoth(specNoFd, vcapsNoFd, mkCand(1920, 160, 48, 32, 1080, 112, 3, 5, 892000000ULL, 0x0004u, 0x0001u, 0x0002u),
+			          165000000ULL, "DisplayID-only 360Hz timing accepted without Block 0 0xFD range limits");
+
 			expect(simCoreDisplayRangeCheck(specNo30, mkCand(3840, 160, 48, 32, 2160, 62, 3, 5, 533250000ULL, 0x0004u, 0x0001u, 0x0002u)) != 0,
 			       "CoreDisplay range declines HDR10_RGB_10_Native when garnet-fb30=0");
-			expect_u("CoreDisplay range still accepts SDR_RGB__8_Native when garnet-fb30=0",
-			         simCoreDisplayRangeCheck(specNo30, mkCand(3840, 160, 48, 32, 2160, 62, 3, 5, 533250000ULL, 0x0002u, 0x0001u, 0x0001u)), 0u);
+			expect_u("CoreDisplay range still accepts 4K@160 SDR_RGB__8_Native (numLinks=2) when garnet-fb30=0",
+			         simCoreDisplayRangeCheck(specNo30, mkCand(3840, 160, 48, 32, 2160, 40, 3, 5, 1408000000ULL, 0x0002u, 0x0001u, 0x0001u)), 0u);
 		}
 
 		// Exhaustive truth table for hdr10_preconditions_met (gate, bt2020, PQ EOTF, SMD Type 1, bpc, depth, req).

@@ -90,6 +90,10 @@ uint64_t compute_max_pixel_clock_hz(const rdna4aux::ActiveOutput &activeOut,
     const bool canDpSwitch = activeOut.found && activeOut.isDp && activeOut.auxValid && dpcd.valid;
     const bool allowOdm = canDpSwitch && rdna4dcn::odmCombineAllowed(/*modeRequired=*/true);
     uint64_t maxPclk = 600000000ULL;
+    if (activeOut.found && !activeOut.isDp) {
+        rdna4fbprimary::hdmiNonFrlTimingLimits(
+            hdmiCaps.valid, hdmiCaps.maxTmdsClockKhz, &maxPclk, nullptr);
+    }
     if (canDpSwitch) {
         maxPclk = rdna4modeset::maxSupportedPixelClockHz(
             dpcd, maxDispClkKhz, maxDppClkKhz, true, true, allowOdm);
@@ -1282,7 +1286,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
     bool sawAny = false;
     bool resetCurrent = false;
     rdna4_agdc_port_state agdcSnap {};
-    OSData *acceptedObjs[rdna4fbprimary::kMaxInstalledModes] {};
+    uint16_t acceptedSrcIdx[rdna4fbprimary::kMaxInstalledModes];
+    for (size_t k = 0u; k < rdna4fbprimary::kMaxInstalledModes; ++k) acceptedSrcIdx[k] = 0xFFFFu;
     size_t acceptedCount = 0u;
     const unsigned int n = array->getCount();
 
@@ -1313,7 +1318,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
     vcaps.dscSupported           = fActiveOutput.found && fActiveOutput.isDp &&
                                    fDpcdCaps.valid && fDpcdCaps.dscSupported;
 
-    for (unsigned int i = 0u; i < n && i < 256u && fModes.installedCount < rdna4fbprimary::kMaxInstalledModes; ++i) {
+    for (unsigned int i = 0u; i < n && i < 512u && fModes.installedCount < rdna4fbprimary::kMaxInstalledModes; ++i) {
         OSData *d = OSDynamicCast(OSData, array->getObject(i));
         if (!d || !d->getBytesNoCopy()) continue;
         const unsigned int dlen = d->getLength();
@@ -1341,7 +1346,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
             im.modeId != 0u &&
             rdna4fbprimary::upsertInstalledMode(fModes, im, &slot) &&
             slot < rdna4fbprimary::kMaxInstalledModes) {
-            acceptedObjs[slot] = d;
+            acceptedSrcIdx[slot] = static_cast<uint16_t>(i);
         }
     }
     acceptedCount = fModes.installedCount;
@@ -1361,7 +1366,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
     if (acceptedCount > 0u) {
         if (OSArray *filtered = OSArray::withCapacity(static_cast<unsigned int>(acceptedCount))) {
             for (size_t k = 0u; k < acceptedCount; ++k) {
-                if (acceptedObjs[k]) filtered->setObject(acceptedObjs[k]);
+                if (acceptedSrcIdx[k] < n) {
+                    if (OSObject *obj = array->getObject(acceptedSrcIdx[k])) {
+                        filtered->setObject(obj);
+                    }
+                }
             }
             if (filtered->getCount() > 0u) {
                 setProperty(kIOFBDetailedTimingsKey, filtered);
@@ -1816,7 +1825,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setProperties(OSObject *properties) {
                                                            kIOClientPrivilegeAdministrator) ==
                           kIOReturnSuccess);
     if (!isAdmin) return kIOReturnNotPrivileged;
-    if (!fHdrAdvOn) return kIOReturnUnsupported;
+    if (!fHdrAdvOn || !fHdr10Gate) return kIOReturnUnsupported;
 
     const OSData *data = OSDynamicCast(OSData, hdrObj);
     const OSBoolean *b = OSDynamicCast(OSBoolean, hdrObj);
@@ -1832,6 +1841,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::setProperties(OSObject *properties) {
         return kIOReturnNotReady;
     }
     if (act == rdna4fbprimary::HdrMetaPayloadAction::Apply && data && data->getLength() == 64u) {
+        if (!allow30BitLocked()) {
+            IOLockUnlock(fFbLock);
+            return kIOReturnUnsupported;
+        }
         const uint8_t *raw64 = static_cast<const uint8_t *>(data->getBytesNoCopy());
         if (!raw64) {
             IOLockUnlock(fFbLock);

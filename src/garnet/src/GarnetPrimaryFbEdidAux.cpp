@@ -488,7 +488,11 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
     publishRange = fHdrAdvOn;
 
     uint64_t maxPclk = 600000000ULL;
-    uint64_t maxBwBps = isDp ? 17280000000ULL : 14400000000ULL; // HBR2 4-lane DP / HDMI 2.0 TMDS default
+    uint64_t maxBwBps = 17280000000ULL; // HBR2 4-lane DP default
+    if (!isDp) {
+        rdna4fbprimary::hdmiNonFrlTimingLimits(
+            fHdmiCaps.valid, fHdmiCaps.maxTmdsClockKhz, &maxPclk, &maxBwBps);
+    }
     if (canDpSwitch) {
         maxPclk = rdna4modeset::maxSupportedPixelClockHz(
             fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz, true, true, allowOdm);
@@ -566,8 +570,14 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
                       "IODisplayTimingRangeV2 charSizeVerticalTotal offset drift");
         static_assert(__builtin_offsetof(IODisplayTimingRangeV2, minHorizontalSyncOffsetClocks) == 0x80u,
                       "IODisplayTimingRangeV2 minHorizontalSyncOffsetClocks offset drift");
+        static_assert(__builtin_offsetof(IODisplayTimingRangeV2, maxNumLinks) == 0xd0u,
+                      "IODisplayTimingRangeV2 maxNumLinks offset drift");
+        static_assert(__builtin_offsetof(IODisplayTimingRangeV2, maxLink0PixelClock) == 0xd8u,
+                      "IODisplayTimingRangeV2 maxLink0PixelClock offset drift");
         static_assert(__builtin_offsetof(IODisplayTimingRangeV2, supportedColorimetryModes) == 0xe8u,
                       "IODisplayTimingRangeV2 supportedColorimetryModes offset drift");
+        static_assert(__builtin_offsetof(IODisplayTimingRangeV2, maxBandwidth) == 0xf0u,
+                      "IODisplayTimingRangeV2 maxBandwidth offset drift");
         static_assert(__builtin_offsetof(IODisplayTimingRangeV2, dscMaxSlicePerLine) == 0x10cu,
                       "IODisplayTimingRangeV2 dscMaxSlicePerLine offset drift");
 

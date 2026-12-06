@@ -11,7 +11,7 @@
 
 namespace rdna4fbprimary {
 
-constexpr size_t kMaxInstalledModes = 128u;
+constexpr size_t kMaxInstalledModes = 256u;
 constexpr uint32_t kDetailedTimingModeIdBit = 0x80000000u;
 
 // IOGraphicsTypes.h kConnectionColorMode / kConnectionColorModesSupported values.
@@ -399,6 +399,22 @@ inline TimingRangeCaps buildTimingRangeCaps(uint8_t sinkMaxBpc, uint8_t linkBpcC
 	};
 }
 
+// Non-FRL HDMI / DVI TMDS ceiling for TimingRange & validateDetailedTiming:
+// honors EDID HDMI 1.4/2.0 VSDB maxTmdsClockKhz (165 MHz DVI, 300/340 MHz HDMI 1.4, 600 MHz HDMI 2.0)
+// and falls back to 600 MHz / 14.4 Gbps when EDID HDMI caps have not been parsed yet.
+inline void hdmiNonFrlTimingLimits(bool hdmiCapsValid, uint32_t maxTmdsClockKhz,
+                                   uint64_t *outMaxPclkHz, uint64_t *outMaxBwBps) {
+	uint64_t pclkHz = 600000000ULL;
+	if (hdmiCapsValid && maxTmdsClockKhz > 0u) {
+		uint32_t khz = maxTmdsClockKhz;
+		if (khz < 165000u) khz = 165000u;
+		if (khz > 600000u) khz = 600000u;
+		pclkHz = static_cast<uint64_t>(khz) * 1000ULL;
+	}
+	if (outMaxPclkHz) *outMaxPclkHz = pclkHz;
+	if (outMaxBwBps)  *outMaxBwBps  = pclkHz * 24ULL;
+}
+
 inline TimingRangeV2Spec buildTimingRangeV2Spec(const TimingRangeCaps &caps,
                                                 const rdna4edidmodes::Limits &limits,
                                                 bool dscSupported,
@@ -409,10 +425,13 @@ inline TimingRangeV2Spec buildTimingRangeV2Spec(const TimingRangeCaps &caps,
 	TimingRangeV2Spec s {};
 	const uint64_t minPclk = 25000000ULL;
 	const uint64_t maxPclk = (caps.maxPixelClockHz >= minPclk) ? caps.maxPixelClockHz : minPclk;
-	uint32_t maxHz = 240u;
-	if (limits.valid && limits.maxRefreshMilliHz > 238000u) {
-		const uint32_t edidMax = limits.maxRefreshMilliHz / 1000u + 2u;
-		maxHz = (edidMax > 480u) ? 480u : edidMax;
+	uint32_t maxHz = 480u;
+	if (limits.valid) {
+		maxHz = 240u;
+		if (limits.maxRefreshMilliHz > 238000u) {
+			const uint32_t edidMax = limits.maxRefreshMilliHz / 1000u + 2u;
+			maxHz = (edidMax > 480u) ? 480u : edidMax;
+		}
 	}
 
 	s.version                       = 2u; // kIOTimingRangeV2
@@ -467,12 +486,15 @@ inline TimingRangeV2Spec buildTimingRangeV2Spec(const TimingRangeCaps &caps,
 	s.maxVerticalBorderTop          = 0u;
 	s.minVerticalBorderBottom       = 0u;
 	s.maxVerticalBorderBottom       = 0u;
-	s.maxNumLinks                   = 1u;
+	// CoreDisplay InstallTimingImpl assigns numLinks=2 to every digital timing >165 MHz (DP) or
+	// >HDMI VSDB max_tmds_clock, and CheckTimingWithRange rejects numLinks > maxNumLinks with 0x23
+	// -> ValidateTiming 0xe00002e2 ("fbRange_a"). Advertise 2 links whenever maxPclk > 165 MHz.
+	s.maxNumLinks                   = (maxPclk > 165000000ULL) ? 2u : 1u;
 	s.minLink0PixelClock            = static_cast<uint32_t>(minPclk / 1000ULL);
 	const uint64_t maxLink0Khz      = maxPclk / 1000ULL;
 	s.maxLink0PixelClock            = (maxLink0Khz > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(maxLink0Khz);
-	s.minLink1PixelClock            = 0u;
-	s.maxLink1PixelClock            = 0u;
+	s.minLink1PixelClock            = (s.maxNumLinks >= 2u) ? s.minLink0PixelClock : 0u;
+	s.maxLink1PixelClock            = (s.maxNumLinks >= 2u) ? s.maxLink0PixelClock : 0u;
 	s.supportedPixelEncoding         = caps.supportedPixelEncoding;
 	s.supportedBitsPerColorComponent = caps.supportedBitsPerColorComponent;
 	s.supportedColorimetryModes      = caps.supportedColorimetryModes;
@@ -607,11 +629,14 @@ inline bool validateDetailedTimingCandidate(const DetailedTimingCandidate &in,
 	dt.source       = rdna4edidmodes::SourceEdid;
 
 	const uint32_t refreshMHz = dt.refreshMilliHz();
-	const uint32_t maxRefreshMHz = (caps.limits.valid && caps.limits.maxRefreshMilliHz > 240000u)
-	                                   ? ((caps.limits.maxRefreshMilliHz + 1000u <= 481000u)
-	                                          ? (caps.limits.maxRefreshMilliHz + 1000u)
-	                                          : 481000u)
-	                                   : 241000u;
+	uint32_t maxRefreshMHz = 481000u;
+	if (caps.limits.valid) {
+		maxRefreshMHz = (caps.limits.maxRefreshMilliHz > 240000u)
+		                    ? ((caps.limits.maxRefreshMilliHz + 1000u <= 481000u)
+		                           ? (caps.limits.maxRefreshMilliHz + 1000u)
+		                           : 481000u)
+		                    : 241000u;
+	}
 	if (refreshMHz < 20000u || refreshMHz > maxRefreshMHz) return false;
 
 	// Validate pixel encoding: RGB444 (0x0001) or unspecified (0).
@@ -1091,7 +1116,7 @@ inline void buildModeTable(const uint8_t *edidBytes, size_t edidLen,
                            bool capToFramebuffer = true,
                            uint64_t maxApertureBytes = 0ull) {
 	if (!out) return;
-	*out = ModeTable {};
+	memset(out, 0, sizeof(*out));
 	out->consoleWidth = consoleW ? consoleW : 1920u;
 	out->consoleHeight = consoleH ? consoleH : 1080u;
 	out->consoleRowBytes = (consoleRowBytes >= out->consoleWidth * 4u)
