@@ -2654,7 +2654,10 @@ IOReturn n1c_sdma_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs
         uint64_t newlyRetired = 0ull;
         bool shouldCredit = false;
         if (Session *s2 = session_acquire(ref)) {
-            newlyRetired = (retired < s2->lastSdmaSeq) ? retired : s2->lastSdmaSeq;
+            const uint64_t retiredRaw = garnet_seq_raw(retired);
+            const uint64_t targetRaw  = garnet_seq_raw(targetSeq);
+            const uint64_t doneRaw    = (targetRaw > retiredRaw) ? targetRaw : retiredRaw;
+            newlyRetired = (doneRaw < s2->lastSdmaSeq) ? doneRaw : s2->lastSdmaSeq;
             if (newlyRetired > s2->lastSdmaAccountedSeq) {
                 s2->lastSdmaAccountedSeq = newlyRetired;
                 deltaNs = garnet_telem::vcn_elapsed_ns(s2->lastSdmaSubmitNs, n1c_now_ns());
