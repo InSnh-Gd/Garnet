@@ -149,6 +149,10 @@ void test_allowlist_and_program_all_pipes() {
 
 		const uint32_t mallReg = rdna4cursor::hubp_reg(pipe, rdna4cursor::kSeg2HubpMallConfig);
 		mock.regs[mallReg] = 0xffu;
+		const uint32_t cmCtlReg = rdna4cursor::dpp_reg(pipe, rdna4cursor::kSeg2DppCmControl);
+		const uint32_t cmHdrReg = rdna4cursor::dpp_reg(pipe, rdna4cursor::kSeg2DppCmHdrMultCoef);
+		mock.regs[cmCtlReg] = 0x101u; // Realistic GOP/reset CM_BYPASS=1 (+ pending bit)
+		mock.regs[cmHdrReg] = 0u;
 
 		rdna4cursor::CursorPlaneConfig cfg {};
 		cfg.pipe = pipe;
@@ -174,6 +178,16 @@ void test_allowlist_and_program_all_pipes() {
 		// USE_MALL_FOR_CURSOR (bit 2) cleared, other bits preserved.
 		check(mock.regs[mallReg] == 0xfbu, "USE_MALL_FOR_CURSOR=0 cleared via RMW");
 
+		// CM_CONTROL.CM_BYPASS cleared and CM sub-blocks initialized to identity on all pipes.
+		check(mock.regs[cmCtlReg] == 0x100u, "CM_CONTROL.CM_BYPASS cleared while preserving upper bits");
+		check(mock.regs[cmHdrReg] == rdna4cursor::kCmHdrMultOne, "CM_HDR_MULT_COEF programmed to 1.0");
+		check(mock.regs[rdna4cursor::dpp_reg(pipe, rdna4cursor::kSeg2DppCmPostCscControl)] == 0u &&
+		      mock.regs[rdna4cursor::dpp_reg(pipe, rdna4cursor::kSeg2DppCmBiasCrR)] == 0u &&
+		      mock.regs[rdna4cursor::dpp_reg(pipe, rdna4cursor::kSeg2DppCmBiasYgCbB)] == 0u &&
+		      mock.regs[rdna4cursor::dpp_reg(pipe, rdna4cursor::kSeg2DppCmDealpha)] == 0u &&
+		      mock.regs[rdna4cursor::dpp_reg(pipe, rdna4cursor::kSeg2DppCmGamcorControl)] == 0u,
+		      "CM sub-blocks reset to identity bypass");
+
 		// CURSOR_SETTINGS CHUNK_HDL_ADJUST=3
 		check(mock.regs[rdna4cursor::hubp_reg(pipe, rdna4cursor::kSeg2HubpCursorSettings)] == (3u << 8),
 		      "CHUNK_HDL_ADJUST=3");
@@ -183,12 +197,15 @@ void test_allowlist_and_program_all_pipes() {
 		check(mock.regs[rdna4cursor::hubp_reg(pipe, rdna4cursor::kSeg2HubpCursorControl)] == wantCtrl64,
 		      "CURSOR_CONTROL fields match EN=1 REQ_MODE=1 ARGB PITCH=64 LINES=8 for 64-wide cursor");
 
-		// Verify >64 wide selects PITCH=1 (128 px).
+		// Verify >64 wide selects PITCH=1 (128 px) and 1-based CURSOR_SIZE.
 		cfg.width = 96u;
 		check(rdna4cursor::program_cursor_plane(mock.hw(), cfg), "program_cursor_plane 96-wide succeeds");
 		const uint32_t wantCtrl128 = 1u | (1u << 2) | (2u << 8) | (1u << 16) | (2u << 24);
 		check(mock.regs[rdna4cursor::hubp_reg(pipe, rdna4cursor::kSeg2HubpCursorControl)] == wantCtrl128,
 		      "CURSOR_CONTROL fields match PITCH=128 for >64-wide cursor");
+		check(mock.regs[rdna4cursor::hubp_reg(pipe, rdna4cursor::kSeg2HubpCursorSize)] ==
+		          (128u | (96u << 16)),
+		      "cursor size encodes 1-based 96x128");
 		cfg.width = 64u;
 		check(rdna4cursor::program_cursor_plane(mock.hw(), cfg), "restore 64-wide cursor");
 
@@ -198,10 +215,10 @@ void test_allowlist_and_program_all_pipes() {
 		check(mock.regs[rdna4cursor::hubp_reg(pipe, rdna4cursor::kSeg2HubpCursorAddrHigh)] == 0x80u,
 		      "cursor addr high");
 
-		// Size (64x128 -> h-1=127, w-1=63)
+		// Size (DCN 4.01 1-based 9-bit fields: height=128, width=64)
 		check(mock.regs[rdna4cursor::hubp_reg(pipe, rdna4cursor::kSeg2HubpCursorSize)] ==
-		          ((128u - 1u) | ((64u - 1u) << 16)),
-		      "cursor size encodes 64x128");
+		          (128u | (64u << 16)),
+		      "cursor size encodes 1-based 64x128");
 
 		// DPP scale/matrix/control
 		check(mock.regs[rdna4cursor::dpp_reg(pipe, rdna4cursor::kSeg2DppCursorCmScaleGY)] == 0x3c00u,
@@ -422,6 +439,8 @@ void test_cross_mapped_otg_hubp_cursor() {
 	const uint32_t hubp = 1u;
 	const uint32_t mallReg = rdna4cursor::hubp_reg(hubp, rdna4cursor::kSeg2HubpMallConfig);
 	mock.regs[mallReg] = 0x07u;
+	mock.regs[rdna4cursor::dpp_reg(hubp, rdna4cursor::kSeg2DppCmControl)] = 0x1u;
+	mock.regs[rdna4cursor::dpp_reg(otg, rdna4cursor::kSeg2DppCmControl)] = 0x1u;
 
 	rdna4cursor::CursorPlaneConfig cfg {};
 	cfg.pipe = otg;
@@ -444,6 +463,9 @@ void test_cross_mapped_otg_hubp_cursor() {
 	          mock.writes.back().value == 0u,
 	      "cross-mapped cursor unlocks OTG2");
 	check(mock.regs[mallReg] == 0x03u, "cross-mapped cursor clears MALL bit on HUBP1");
+	check(mock.regs[rdna4cursor::dpp_reg(hubp, rdna4cursor::kSeg2DppCmControl)] == 0u &&
+	          mock.regs[rdna4cursor::dpp_reg(otg, rdna4cursor::kSeg2DppCmControl)] == 0x1u,
+	      "cross-mapped cursor clears CM_BYPASS on DPP1 and does not touch DPP2");
 	check(mock.regs[rdna4cursor::hubp_reg(hubp, rdna4cursor::kSeg2HubpCursorAddr)] == 0x017ea000u &&
 	          mock.regs[rdna4cursor::hubp_reg(otg, rdna4cursor::kSeg2HubpCursorAddr)] == 0u,
 	      "cross-mapped cursor writes HUBP1 addr and does not touch HUBP2");
@@ -493,6 +515,151 @@ void test_hidpi_converted_cursor_and_top_left_coords() {
 	      "negative top-left coordinates from setCursorState clip via HW hotspot without double subtraction");
 }
 
+void test_cm_bypass_enable_for_cursor() {
+	using namespace rdna4cursor;
+	MockCursorHw mock;
+	CursorPlaneConfig cfg {};
+	cfg.pipe = 0u;
+	cfg.mcAddr = 0x008003ff0000ull;
+	cfg.width = 64u;
+	cfg.height = 128u;
+	cfg.x = 500;
+	cfg.y = 400;
+	cfg.pixClkKhz = 1408000u;
+	cfg.enabled = true;
+
+	// Dirty CM sub-blocks + GOP CM_BYPASS=1 + upper reserved bits in CM_HDR_MULT_COEF.
+	mock.regs[kSeg2DppCmControl] = 0x1u;
+	mock.regs[kSeg2DppCmPostCscControl] = 3u;
+	mock.regs[kSeg2DppCmBiasCrR] = 0x1234u;
+	mock.regs[kSeg2DppCmBiasYgCbB] = 0x5678u;
+	mock.regs[kSeg2DppCmDealpha] = 3u;
+	mock.regs[kSeg2DppCmGamcorControl] = 2u;
+	mock.regs[kSeg2DppCmHdrMultCoef] = 0xfff80000u;
+
+	check(program_cursor_plane(mock.hw(), cfg), "program_cursor_plane clears GOP CM_BYPASS=1");
+	check(mock.regs[kSeg2DppCmControl] == 0u, "CM_CONTROL.CM_BYPASS cleared to 0");
+	check(mock.regs[kSeg2DppCmPostCscControl] == 0u &&
+	      mock.regs[kSeg2DppCmBiasCrR] == 0u &&
+	      mock.regs[kSeg2DppCmBiasYgCbB] == 0u &&
+	      mock.regs[kSeg2DppCmDealpha] == 0u &&
+	      mock.regs[kSeg2DppCmGamcorControl] == 0u,
+	      "all CM sub-blocks initialized to identity before leaving CM bypass");
+	check(mock.regs[kSeg2DppCmHdrMultCoef] == 0xfff9f000u,
+	      "CM_HDR_MULT_COEF preserves upper bits [31:19] and sets 1.0 (0x1f000) in [18:0]");
+
+	// Verify ordering: lock=1 -> all 6 CM sub-blocks -> CM_CONTROL=0 -> unlock=0.
+	int idxLock = -1, idxUnlock = -1, idxCmCtl = -1, idxLastSub = -1;
+	int subCount = 0;
+	for (size_t i = 0; i < mock.writes.size(); ++i) {
+		const uint32_t off = mock.writes[i].offset;
+		if (off == kSeg2OtgMasterUpdateLock && mock.writes[i].value == 1u && idxLock < 0)
+			idxLock = static_cast<int>(i);
+		if (off == kSeg2OtgMasterUpdateLock && mock.writes[i].value == 0u)
+			idxUnlock = static_cast<int>(i);
+		if (off == kSeg2DppCmControl) idxCmCtl = static_cast<int>(i);
+		if (off == kSeg2DppCmPostCscControl || off == kSeg2DppCmBiasCrR ||
+		    off == kSeg2DppCmBiasYgCbB || off == kSeg2DppCmDealpha ||
+		    off == kSeg2DppCmGamcorControl || off == kSeg2DppCmHdrMultCoef) {
+			++subCount;
+			idxLastSub = static_cast<int>(i);
+		}
+	}
+	check(subCount == 6 && idxLock == 0 && idxLastSub > idxLock &&
+	      idxCmCtl > idxLastSub && idxUnlock > idxCmCtl,
+	      "CM sub-blocks written strictly before clearing CM_BYPASS inside OTG update lock");
+
+	// When CM_BYPASS is already 0, active CM_POST_CSC (e.g. Night Shift) and CM regs are untouched.
+	mock.clearLog();
+	mock.regs[kSeg2DppCmPostCscControl] = 1u;
+	mock.regs[kSeg2DppCmHdrMultCoef] = 0x12345u;
+	check(program_cursor_plane(mock.hw(), cfg), "re-program with CM_BYPASS=0 succeeds");
+	bool wroteAnyCm = false;
+	for (const auto &w : mock.writes) {
+		if (w.offset >= kSeg2DppCmControl && w.offset <= kSeg2DppCmDealpha) wroteAnyCm = true;
+	}
+	check(!wroteAnyCm && mock.regs[kSeg2DppCmPostCscControl] == 1u &&
+	      mock.regs[kSeg2DppCmHdrMultCoef] == 0x12345u,
+	      "already-enabled CM preserves CM_POST_CSC and emits zero CM writes");
+
+	// Hiding cursor via move_cursor_plane or disable_cursor_plane never re-enables CM_BYPASS.
+	mock.clearLog();
+	cfg.enabled = false;
+	check(move_cursor_plane(mock.hw(), cfg, true), "hide cursor leaves CM enabled");
+	check(disable_cursor_plane(mock.hw(), 0u), "disable cursor leaves CM enabled");
+	check(mock.regs[kSeg2DppCmControl] == 0u && mock.regs[kSeg2DppCmPostCscControl] == 1u,
+	      "hiding/disabling cursor does not set CM_BYPASS or disturb CM_POST_CSC");
+
+	// Programming hidden cursor while CM_BYPASS=1 leaves CM_BYPASS=1; later show via
+	// move_cursor_plane(visibilityChanged=true) clears CM_BYPASS and initializes CM.
+	mock.clearLog();
+	mock.regs[kSeg2DppCmControl] = 0x1u;
+	mock.regs[kSeg2DppCmHdrMultCoef] = 0u;
+	cfg.enabled = false;
+	check(program_cursor_plane(mock.hw(), cfg), "program disabled cursor leaves CM_BYPASS=1");
+	check(mock.regs[kSeg2DppCmControl] == 0x1u, "disabled program does not clear CM_BYPASS");
+	mock.clearLog();
+	cfg.enabled = true;
+	check(move_cursor_plane(mock.hw(), cfg, true), "show via move_cursor_plane clears CM_BYPASS=1");
+	check(mock.regs[kSeg2DppCmControl] == 0u &&
+	      mock.regs[kSeg2DppCmHdrMultCoef] == kCmHdrMultOne &&
+	      (mock.regs[kSeg2HubpCursorControl] & 1u) == 1u &&
+	      (mock.regs[kSeg2DppCursorCmControl] & 1u) == 1u,
+	      "show via move_cursor_plane initializes CM, clears CM_BYPASS, and enables cursor");
+
+	// Dead CM_CONTROL (0xFFFFFFFF) fails closed on both program and visibility-show, releases lock.
+	mock.clearLog();
+	mock.regs[kSeg2DppCmControl] = 0xffffffffu;
+	mock.regs[kSeg2HubpCursorControl] = cursor_control_word(false, 64u);
+	mock.regs[kSeg2DppCursorCmControl] = cursor_cm_control_word(false);
+	check(!program_cursor_plane(mock.hw(), cfg), "dead CM_CONTROL fails closed in program_cursor_plane");
+	check(mock.regs[kSeg2DppCmControl] == 0xffffffffu &&
+	      mock.regs[kSeg2OtgMasterUpdateLock] == 0u &&
+	      (mock.regs[kSeg2HubpCursorControl] & 1u) == 0u &&
+	      (mock.regs[kSeg2DppCursorCmControl] & 1u) == 0u,
+	      "dead CM_CONTROL leaves cursor disabled and releases OTG lock");
+	mock.clearLog();
+	check(!move_cursor_plane(mock.hw(), cfg, true), "dead CM_CONTROL fails closed in move_cursor_plane");
+	check(mock.regs[kSeg2OtgMasterUpdateLock] == 0u &&
+	      (mock.regs[kSeg2HubpCursorControl] & 1u) == 0u &&
+	      (mock.regs[kSeg2DppCursorCmControl] & 1u) == 0u,
+	      "dead CM_CONTROL in visibility-show leaves cursor disabled and releases OTG lock");
+
+	// Dead CM_HDR_MULT_COEF (0xFFFFFFFF) with CM_BYPASS=1 fails closed without clearing CM_BYPASS.
+	mock.clearLog();
+	mock.regs[kSeg2DppCmControl] = 0x1u;
+	mock.regs[kSeg2DppCmHdrMultCoef] = 0xffffffffu;
+	check(!program_cursor_plane(mock.hw(), cfg), "dead CM_HDR_MULT_COEF fails closed");
+	check(mock.regs[kSeg2DppCmControl] == 0x1u &&
+	      mock.regs[kSeg2DppCmHdrMultCoef] == 0xffffffffu &&
+	      mock.regs[kSeg2OtgMasterUpdateLock] == 0u &&
+	      (mock.regs[kSeg2HubpCursorControl] & 1u) == 0u,
+	      "dead CM_HDR_MULT_COEF leaves CM_BYPASS=1, cursor disabled, and lock released");
+
+	// Injected write failure during CM sub-block init never clears CM_BYPASS and releases lock.
+	mock.clearLog();
+	mock.regs[kSeg2DppCmControl] = 0x1u;
+	mock.regs[kSeg2DppCmHdrMultCoef] = 0u;
+	mock.failOnWriteNum = 11u; // lock(1) + 7 HUBP regs(2..8) + post_csc(9) + bias_cr(10) + bias_yg(11)
+	check(!program_cursor_plane(mock.hw(), cfg), "write error during CM sub-block init fails closed");
+	check(mock.regs[kSeg2DppCmControl] == 0x1u &&
+	      mock.regs[kSeg2OtgMasterUpdateLock] == 0u &&
+	      (mock.regs[kSeg2HubpCursorControl] & 1u) == 0u,
+	      "CM sub-block write failure leaves CM_BYPASS=1, cursor disabled, and OTG lock released");
+
+	// Edge sizes for 1-based CURSOR_SIZE: 1x1 and 128x128.
+	mock.clearLog();
+	mock.regs[kSeg2DppCmControl] = 0u;
+	cfg.width = 1u;
+	cfg.height = 1u;
+	check(program_cursor_plane(mock.hw(), cfg), "1x1 cursor programs cleanly");
+	check(mock.regs[kSeg2HubpCursorSize] == (1u | (1u << 16)), "1x1 CURSOR_SIZE is non-zero 1-based");
+	cfg.width = 128u;
+	cfg.height = 128u;
+	check(program_cursor_plane(mock.hw(), cfg), "128x128 cursor programs cleanly");
+	check(mock.regs[kSeg2HubpCursorSize] == (128u | (128u << 16)), "128x128 CURSOR_SIZE is 1-based");
+}
+
 } // namespace
 
 int main() {
@@ -504,6 +671,7 @@ int main() {
 	test_plan_cursor_slot();
 	test_cross_mapped_otg_hubp_cursor();
 	test_hidpi_converted_cursor_and_top_left_coords();
+	test_cm_bypass_enable_for_cursor();
 	std::printf("dcn41_cursor_test: %d checks, %d failed\n", gChecks, gFails);
 	return gFails ? 1 : 0;
 }

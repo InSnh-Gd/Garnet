@@ -16,6 +16,9 @@ constexpr uint32_t kMallBlockBytes = 65536u;
 constexpr uint32_t kMallUseForCursorBit = 0x4u;
 constexpr uint32_t kCursorSettingsDefault = 0x300u;
 constexpr uint32_t kFp16One = 0x3c00u;
+constexpr uint32_t kCmControlBypassBit = 0x1u;
+constexpr uint32_t kCmHdrMultMask = 0x7ffffu;
+constexpr uint32_t kCmHdrMultOne = 0x1f000u;
 
 constexpr uint32_t kSeg2HubpStride = 0xdcu;
 constexpr uint32_t kSeg2DppStride = 0x16bu;
@@ -35,6 +38,13 @@ constexpr uint32_t kSeg2DppCursorCmControl = 0x0cf1u;
 constexpr uint32_t kSeg2DppCursorCmScaleGY = 0x0cf4u;
 constexpr uint32_t kSeg2DppCursorCmScaleRB = 0x0cf5u;
 constexpr uint32_t kSeg2DppCursorCmMatrix = 0x0cf6u;
+constexpr uint32_t kSeg2DppCmControl = 0x0d67u;
+constexpr uint32_t kSeg2DppCmPostCscControl = 0x0d68u;
+constexpr uint32_t kSeg2DppCmBiasCrR = 0x0d75u;
+constexpr uint32_t kSeg2DppCmBiasYgCbB = 0x0d76u;
+constexpr uint32_t kSeg2DppCmGamcorControl = 0x0d77u;
+constexpr uint32_t kSeg2DppCmHdrMultCoef = 0x0dc1u;
+constexpr uint32_t kSeg2DppCmDealpha = 0x0dc5u;
 constexpr uint32_t kSeg2OtgMasterUpdateLock = 0x1b89u;
 
 struct CursorSlotPlan { uint64_t slotOffset = 0, physAddr = 0, mcAddr = 0; uint32_t sizeBytes = 0; };
@@ -160,6 +170,42 @@ inline bool clear_cursor_mall(const CursorHw &hw, uint32_t pipe) {
     if (value == UINT32_MAX) return false;
     return !(value & kMallUseForCursorBit) || hw.wrSeg2(hw.cookie, reg, value & ~kMallUseForCursorBit);
 }
+// On DCN 4.01, cursor composition (CM_CUR0) lives inside the DPP Color Management
+// block; leaving CM_CONTROL.CM_BYPASS = 1 (UEFI GOP / reset default) bypasses CM_CUR0
+// and makes the cursor invisible. When CM_BYPASS is set, initialize CM sub-blocks to
+// identity before clearing CM_BYPASS last (under the caller's OTG update lock). When
+// CM_BYPASS is already 0, leave CM registers untouched to preserve CM_POST_CSC state.
+inline bool ensure_cursor_cm_enabled(const CursorHw &hw, uint32_t pipe) {
+    const uint32_t cmCtlReg = dpp_reg(pipe, kSeg2DppCmControl);
+    const uint32_t cmCtl = hw.rdSeg2(hw.cookie, cmCtlReg);
+    if (cmCtl == UINT32_MAX) return false;
+    if (!(cmCtl & kCmControlBypassBit)) return true;
+    const uint32_t hdrReg = dpp_reg(pipe, kSeg2DppCmHdrMultCoef);
+    const uint32_t hdrVal = hw.rdSeg2(hw.cookie, hdrReg);
+    if (hdrVal == UINT32_MAX) return false;
+    const uint32_t regs[] = {
+        dpp_reg(pipe, kSeg2DppCmPostCscControl),
+        dpp_reg(pipe, kSeg2DppCmBiasCrR),
+        dpp_reg(pipe, kSeg2DppCmBiasYgCbB),
+        dpp_reg(pipe, kSeg2DppCmDealpha),
+        dpp_reg(pipe, kSeg2DppCmGamcorControl),
+        hdrReg,
+        cmCtlReg,
+    };
+    const uint32_t vals[] = {
+        0u,
+        0u,
+        0u,
+        0u,
+        0u,
+        (hdrVal & ~kCmHdrMultMask) | kCmHdrMultOne,
+        cmCtl & ~kCmControlBypassBit,
+    };
+    for (uint32_t i = 0u; i < sizeof(regs) / sizeof(regs[0]); ++i) {
+        if (!hw.wrSeg2(hw.cookie, regs[i], vals[i])) return false;
+    }
+    return true;
+}
 inline bool cursor_write_visibility(const CursorHw &hw, uint32_t pipe, bool enabled, uint32_t width = kCursorMaxDim) {
     const bool hubpOk = hw.wrSeg2(hw.cookie, hubp_reg(pipe, kSeg2HubpCursorControl), cursor_control_word(enabled, width));
     const bool dppOk = hw.wrSeg2(hw.cookie, dpp_reg(pipe, kSeg2DppCursorCmControl), cursor_cm_control_word(enabled));
@@ -186,10 +232,13 @@ inline bool program_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cf
     const uint32_t regs[] = { settings, addr, addr + 1u, size,
         hubp_reg(hubp, kSeg2HubpCursorPosition), hubp_reg(hubp, kSeg2HubpCursorHotSpot),
         hubp_reg(hubp, kSeg2HubpCursorDstOffset) };
+    // DCN 4.01 CURSOR_SIZE uses 1-based 9-bit width/height (dcn32_hubp.c hubp32_cursor_set_attributes).
     const uint32_t vals[] = { kCursorSettingsDefault, (uint32_t)cfg.mcAddr, (uint32_t)(cfg.mcAddr >> 32) & 0xffffu,
-        (cfg.height - 1u) | ((cfg.width - 1u) << 16), pos.posReg, pos.hotReg, pos.dstOffset };
+        (cfg.height & 0x1ffu) | ((cfg.width & 0x1ffu) << 16), pos.posReg, pos.hotReg, pos.dstOffset };
     for (uint32_t i = 0; ok && i < sizeof(regs) / sizeof(regs[0]); ++i)
         ok = hw.wrSeg2(hw.cookie, regs[i], vals[i]);
+    if (cfg.enabled && ok)
+        ok = ensure_cursor_cm_enabled(hw, hubp);
     if (cfg.enabled && ok)
         ok = hw.wrSeg2(hw.cookie, hubp_reg(hubp, kSeg2HubpCursorControl), cursor_control_word(true, cfg.width));
     if (ok)
@@ -222,8 +271,10 @@ inline bool move_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg, 
     const uint32_t vals[] = { pos.posReg, pos.hotReg, pos.dstOffset };
     for (uint32_t i = 0; ok && i < 3u; ++i) ok = hw.wrSeg2(hw.cookie, regs[i], vals[i]);
     if (visibilityChanged) {
-        if (cfg.enabled && ok)
-            ok = cursor_write_visibility(hw, hubp, true, cfg.width) && ok;
+        if (cfg.enabled && ok) {
+            ok = ensure_cursor_cm_enabled(hw, hubp);
+            if (ok) ok = cursor_write_visibility(hw, hubp, true, cfg.width);
+        }
         if (!cfg.enabled) ok = cursor_write_visibility(hw, hubp, false, cfg.width) && ok;
         const bool unlockOk = hw.wrSeg2(hw.cookie, lock, 0u);
         return ok && unlockOk;
