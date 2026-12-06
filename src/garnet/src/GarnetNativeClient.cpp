@@ -319,6 +319,9 @@ void IOAccelGarnetNativeClient::closeSession(const char *how) {
     while (__atomic_load_n(&fInFlight, __ATOMIC_SEQ_CST) != 0u) {
         IOSleep(1);
     }
+    if (fRole == kRoleAdmin) {
+        amdgpu::trace_ring_on_client_close(this);
+    }
     rdna4disp_on_ws_client_closed(fRole == kRoleWindowServer);
     IOUserClient *dc = __atomic_exchange_n(&fDelegateClient, nullptr, __ATOMIC_ACQ_REL);
     IOUserClient *ownerUc = dc ? dc : this;
@@ -450,7 +453,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         return kIOReturnBadArgument;
     }
 
-    if (rawSelector >= RDNA4N_SEL_COUNT_2_0) {
+    if (rawSelector >= RDNA4N_SEL_COUNT_2_1) {
         return kIOReturnUnsupported;
     }
 
@@ -704,13 +707,17 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
     }
 
     case RDNA4N_SEL_IOSURF_SHADOW_BIND: {
+        if (sos != garnet::native_abi::kShadowBindOutV1Bytes &&
+            sos != sizeof(rdna4n_iosurf_shadow_bind_out)) {
+            return kIOReturnBadArgument;
+        }
         rdna4n_iosurf_shadow_bind_in in {};
         rdna4n_iosurf_shadow_bind_out out {};
         memcpy(&in, args->structureInput, sizeof(in));
         const bool isWsOrAdmin = (fRole == kRoleWindowServer || fRole == kRoleAdmin);
         const IOReturn rc = amdgpu::n1c_iosurf_shadow_bind(ref, fTask, fRoute, isWsOrAdmin, &in, &out);
-        memcpy(args->structureOutput, &out, sizeof(out));
-        args->structureOutputSize = sizeof(out);
+        memcpy(args->structureOutput, &out, sos);
+        args->structureOutputSize = sos;
         return rc;
     }
 
@@ -814,9 +821,10 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
     }
 
     case RDNA4N_SEL_TIMELINE_IMPORT: {
-        const bool isAdmin = (fRole == kRoleAdmin);
+        const bool isWsOrAdmin = (fRole == kRoleAdmin) ||
+                                 (fRole == kRoleWindowServer && fRoute == kRouteBringup);
         return amdgpu::n1c_timeline_import(
-            ref, fUid, isAdmin, args->scalarInput[0], args->scalarOutput);
+            ref, fUid, isWsOrAdmin, args->scalarInput[0], args->scalarOutput);
     }
 
     case RDNA4N_SEL_SUBMIT_TIMELINE: {
@@ -848,7 +856,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         rdna4n_trace_ctrl_in in {};
         rdna4n_trace_ctrl_out out {};
         memcpy(&in, args->structureInput, sizeof(in));
-        const IOReturn rc = amdgpu::n1c_trace_ctrl(fRole == kRoleAdmin, &in, &out);
+        const IOReturn rc = amdgpu::n1c_trace_ctrl(fRole == kRoleAdmin, this, &in, &out);
         if (rc == kIOReturnSuccess) {
             memcpy(args->structureOutput, &out, sizeof(out));
             args->structureOutputSize = sizeof(out);
@@ -857,12 +865,14 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
     }
 
     case RDNA4N_SEL_TRACE_READ: {
-        rdna4n_trace_read_out out {};
-        const IOReturn rc = amdgpu::n1c_trace_read(fRole == kRoleAdmin, &out);
+        auto *out = static_cast<rdna4n_trace_read_out *>(IOMalloc(sizeof(rdna4n_trace_read_out)));
+        if (!out) return kIOReturnNoMemory;
+        const IOReturn rc = amdgpu::n1c_trace_read(fRole == kRoleAdmin, this, out);
         if (rc == kIOReturnSuccess) {
-            memcpy(args->structureOutput, &out, sizeof(out));
-            args->structureOutputSize = sizeof(out);
+            memcpy(args->structureOutput, out, sizeof(*out));
+            args->structureOutputSize = sizeof(*out);
         }
+        IOFree(out, sizeof(*out));
         return rc;
     }
 

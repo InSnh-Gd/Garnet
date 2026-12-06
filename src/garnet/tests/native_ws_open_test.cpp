@@ -120,6 +120,17 @@ void test_open_and_selector_policy(Suite &s) {
     s.check(selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_SDMA_QUERY, true),
             "video helper allowed SDMA query");
 
+    // ABI 2.1 trace ring selectors (57..58): admin-only on kRouteBringup.
+    s.check(selector_permitted(kRouteBringup, true, false, RDNA4N_SEL_TRACE_CTRL, false) &&
+            selector_permitted(kRouteBringup, true, false, RDNA4N_SEL_TRACE_READ, false),
+            "admin on kRouteBringup allowed TRACE_CTRL and TRACE_READ");
+    s.check(!selector_permitted(kRouteBringup, false, false, RDNA4N_SEL_TRACE_CTRL, false) &&
+            !selector_permitted(kRouteBringup, false, false, RDNA4N_SEL_TRACE_READ, false) &&
+            !selector_permitted(kRouteAccelerator, true, false, RDNA4N_SEL_TRACE_CTRL, false) &&
+            !selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_TRACE_CTRL, false) &&
+            !selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_TRACE_READ, true),
+            "WS, accelerator route, apps, and video helpers blocked from TRACE_CTRL/TRACE_READ");
+
     // Canonical selector aliasing
     s.check(canonical_app_selector(RDNA4N_SEL_BOCREATE_APP) == RDNA4N_SEL_BOCREATE &&
             canonical_app_selector(RDNA4N_SEL_BO_IMPORT_HOST_APP) == RDNA4N_SEL_BO_IMPORT_HOST &&
@@ -132,9 +143,9 @@ void test_open_and_selector_policy(Suite &s) {
             !import_caller_ok(nullptr, &task_a), "import_caller_ok enforces exact task match");
 }
 
-void test_selector_wire_contract_0_to_54(Suite &s) {
-    // Every slot 0..54 must self-identify its exact selector index.
-    for (uint32_t i = 0u; i < RDNA4N_SEL_COUNT_2_0; ++i) {
+void test_selector_wire_contract_0_to_58(Suite &s) {
+    // Every slot 0..58 must self-identify its exact selector index.
+    for (uint32_t i = 0u; i < RDNA4N_SEL_COUNT_2_1; ++i) {
         s.check(kSelectorWireTable[i].selector == i, "wire table index matches selector number");
     }
 
@@ -301,9 +312,14 @@ void test_selector_wire_contract_0_to_54(Suite &s) {
 
     // 44..45: Multi-consumer zero-trust IOSurface shared VRAM shadow selectors (ABI 2.0)
     s.check(selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u,
+                                  sizeof(rdna4n_iosurf_shadow_bind_in), kShadowBindOutV1Bytes, true, true) &&
+            selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u,
                                   sizeof(rdna4n_iosurf_shadow_bind_in), sizeof(rdna4n_iosurf_shadow_bind_out), true, true) &&
-            !selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u, 24u, sizeof(rdna4n_iosurf_shadow_bind_out), true, true),
-            "sel 44 IOSURF_SHADOW_BIND exact (0,0,48,32)");
+            !selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u, 24u, sizeof(rdna4n_iosurf_shadow_bind_out), true, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u, sizeof(rdna4n_iosurf_shadow_bind_in), 24u, true, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u, sizeof(rdna4n_iosurf_shadow_bind_in), 48u, true, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u, sizeof(rdna4n_iosurf_shadow_bind_in), 72u, true, true),
+            "sel 44 IOSURF_SHADOW_BIND accepts 32 B and 64 B output and rejects truncated/oversized outputs");
     s.check(selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_SEED, 0u, 0u,
                                   sizeof(rdna4n_iosurf_shadow_seed_in), sizeof(rdna4n_iosurf_shadow_seed_out), true, true) &&
             !selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_SEED, 0u, 0u, sizeof(rdna4n_iosurf_shadow_seed_in), 24u, true, true),
@@ -351,10 +367,20 @@ void test_selector_wire_contract_0_to_54(Suite &s) {
             !selector_wire_args_ok(RDNA4N_SEL_UMQ_DESTROY, 0u, 0u, 0u, 0u, false, false),
             "sel 56 UMQ_DESTROY exact (1,0,0,0)");
 
-    // Bounds rejection >= 57
-    s.check(!selector_wire_args_ok(RDNA4N_SEL_COUNT_2_0, 0u, 0u, 0u, 0u, false, false) &&
+    // 57..58: Admin-only GPU timeline trace ring selectors (ABI 2.1)
+    s.check(selector_wire_args_ok(RDNA4N_SEL_TRACE_CTRL, 0u, 0u,
+                                  sizeof(rdna4n_trace_ctrl_in), sizeof(rdna4n_trace_ctrl_out), true, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_TRACE_CTRL, 0u, 0u, 4u, sizeof(rdna4n_trace_ctrl_out), true, true),
+            "sel 57 TRACE_CTRL exact (0,0,8,40)");
+    s.check(selector_wire_args_ok(RDNA4N_SEL_TRACE_READ, 0u, 0u,
+                                  0u, sizeof(rdna4n_trace_read_out), false, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_TRACE_READ, 0u, 0u, 0u, 64u, false, true),
+            "sel 58 TRACE_READ exact (0,0,0,4096)");
+
+    // Bounds rejection >= 59 (RDNA4N_SEL_COUNT_2_1)
+    s.check(!selector_wire_args_ok(RDNA4N_SEL_COUNT_2_1, 0u, 0u, 0u, 0u, false, false) &&
             !selector_wire_args_ok(0xFFFFFFFFu, 0u, 0u, 0u, 0u, false, false),
-            "selectors >= 57 rejected");
+            "selectors >= 59 rejected");
 }
 
 void test_kernel_abi_source_pins(Suite &s, const std::string &root) {
@@ -390,7 +416,7 @@ int main(int argc, char **argv) {
     const std::string root = (argc > 1 && argv[1] && argv[1][0] != '\0') ? argv[1] : "../../..";
     Suite s;
     test_open_and_selector_policy(s);
-    test_selector_wire_contract_0_to_54(s);
+    test_selector_wire_contract_0_to_58(s);
     test_kernel_abi_source_pins(s, root);
     std::printf("native_ws_open_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;

@@ -179,7 +179,7 @@ static void test_abi_contract_and_pure_helpers() {
     check(RDNA4N_SEL_IOSURF_SHADOW_BIND == 44u, "SEL_IOSURF_SHADOW_BIND == 44");
     check(RDNA4N_SEL_IOSURF_SHADOW_SEED == 45u, "SEL_IOSURF_SHADOW_SEED == 45");
     check(sizeof(garnet_iosurf_shadow_bind_in) == 48u, "bind_in == 48 B");
-    check(sizeof(garnet_iosurf_shadow_bind_out) == 32u, "bind_out == 32 B");
+    check(sizeof(garnet_iosurf_shadow_bind_out) == 64u, "bind_out == 64 B");
     check(sizeof(garnet_iosurf_shadow_seed_in) == 32u, "seed_in == 32 B");
     check(sizeof(garnet_iosurf_shadow_seed_out) == 40u, "seed_out == 40 B");
     check(GARNET_SHADOW_F_PRODUCER == 1u && GARNET_SHADOW_F_CONSUMER_WS == 2u &&
@@ -938,6 +938,63 @@ static void test_multi_consumer_zero_trust_refault_and_fence() {
     check(env.mgr.bindShadow(env.dev, env.gmc, premiere, cPrem, &premOut) == kIOReturnSuccess &&
           premOut.generation == rfOut.generation,
           "consumer re-verifying new re-faulted pages re-attaches cleanly");
+
+    // 7. Atomic 64 B bind_out metadata, global monotonic seeds across UNBIND->BIND,
+    // and 256B linear stride over 64B host IOSurface backing (1000x800 BGRA).
+    {
+        env.fakeNowNs = 3456789000ull;
+        sIn.flags = GARNET_SHADOW_SEED_F_BUMP | GARNET_SHADOW_SEED_F_WITH_FENCE;
+        sIn.seqno = 99ull;
+        sIn.syncobj_handle = 7u;
+        sIn.timeline_value = 9002ull;
+        check(env.mgr.handleSeed(env.dev, producer, sIn, &sOut) == kIOReturnSuccess,
+              "producer BUMP #2 with WITH_FENCE succeeds");
+        const uint64_t seedBeforeUnbind = sOut.shadow_seed;
+
+        garnet_iosurf_shadow_bind_out wsAtomic{};
+        check(env.mgr.bindShadow(env.dev, env.gmc, ws, cWs, &wsAtomic) == kIOReturnSuccess,
+              "WS CONSUMER_WS bind returns atomic 64 B metadata");
+        check(wsAtomic.shadow_seed == seedBeforeUnbind &&
+              wsAtomic.fence_export_token == 0x5A5A000000000077ull &&
+              wsAtomic.fence_timeline_value == 9002ull &&
+              wsAtomic.last_submit_ns == 3456789000ull &&
+              wsAtomic.pitch_bytes == 7680u &&
+              wsAtomic.dram_coherent == 0u,
+              "WS bind_out carries atomic seed, fence token/value, timestamp, pitch, and dram_coherent");
+
+        garnet_iosurf_shadow_bind_in unbindIn{};
+        unbindIn.iosurface_id = 500u;
+        unbindIn.flags = GARNET_SHADOW_F_UNBIND;
+        garnet_iosurf_shadow_bind_out unbindOut{};
+        check(env.mgr.bindShadow(env.dev, env.gmc, producer, unbindIn, &unbindOut) == kIOReturnSuccess,
+              "producer UNBIND succeeds");
+
+        garnet_iosurf_shadow_bind_out rebindOut{};
+        check(env.mgr.bindShadow(env.dev, env.gmc, producer, makeProdBind(500u, vaProd), &rebindOut) == kIOReturnSuccess,
+              "fresh producer BIND after UNBIND succeeds");
+        check(rebindOut.shadow_seed > seedBeforeUnbind,
+              "BIND->BUMP->UNBIND->BIND produces strictly monotonic global shadow_seed");
+
+        const uint64_t va1000 = 0x500000000ull;
+        const uint64_t hostAlloc1000 = 3227648ull; /* align4096(4032 * 800) */
+        env.mapRange(producer.owning_task, va1000, hostAlloc1000, 0x61000000ull, 0x61180000ull, 0x61313000ull);
+        auto non256Bind = makeProdBind(501u, va1000, 1000u, 800u, 4096u, hostAlloc1000);
+        garnet_iosurf_shadow_bind_out non256Out{};
+        check(env.mgr.bindShadow(env.dev, env.gmc, producer, non256Bind, &non256Out) == kIOReturnSuccess,
+              "1000x800 256B-aligned shadow stride over 64B host IOSurface succeeds");
+        check(non256Out.bo_size == 3276800ull && non256Out.pitch_bytes == 4096u,
+              "non-256B shadow allocates bo_size=align64K(max(alloc_size, linearBytes)) and reports pitch_bytes");
+
+        const uint64_t va4k = 0x510000000ull;
+        env.mapRange(producer.owning_task, va4k, 4096ull, 0x62000000ull, 0x62000000ull, 0x62000000ull);
+        auto ampBind = makeProdBind(502u, va4k, 1024u, 1024u, 4096u, 4096ull);
+        garnet_iosurf_shadow_bind_out ampOut{};
+        check(env.mgr.bindShadow(env.dev, env.gmc, producer, ampBind, &ampOut) == kIOReturnBadArgument,
+              "4 KiB host alloc cannot amplify into 4 MiB linear shadow BO");
+        auto tinyPitch = makeProdBind(503u, va1000, 1000u, 800u, 512u, hostAlloc1000);
+        check(env.mgr.bindShadow(env.dev, env.gmc, producer, tinyPitch, &ampOut) == kIOReturnBadArgument,
+              "pitch_bytes < width rejected");
+    }
 
     env.teardown();
 }

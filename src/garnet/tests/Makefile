@@ -438,7 +438,7 @@ $(BUILD)/pat_diag_test: pat_diag_test.cpp $(SRC)/amd/pat_diag_pure.h | $(BUILD)
 $(BUILD)/thm_telemetry_test: thm_telemetry_test.cpp $(SRC)/amd/thm_telemetry_pure.h $(SRC)/amd/amdgpu_ip.h $(SRC)/GarnetMetalOps.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
-$(BUILD)/garnet_telemetry_test: garnet_telemetry_test.cpp $(SRC)/amd/garnet_telemetry_pure.h $(SRC)/amd/thm_telemetry_pure.h $(SRC)/amd/garnet_multisession_pure.h $(SRC)/GarnetMetalOps.h | $(BUILD)
+$(BUILD)/garnet_telemetry_test: garnet_telemetry_test.cpp $(SRC)/amd/garnet_telemetry_pure.h $(SRC)/amd/thm_telemetry_pure.h $(SRC)/amd/garnet_multisession_pure.h $(SRC)/amd/amdgpu_vram.h $(SRC)/GarnetMetalOps.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread $< -o $@
 
 $(BUILD)/garnet_boot_seq_test: garnet_boot_seq_test.cpp $(SRC)/amd/garnet_boot_seq_pure.h $(SRC)/amd/garnet_boot_default_pure.h $(SRC)/amd/garnet_boot_watchdog_pure.h $(SRC)/amd/native_disp_pure.h | $(BUILD)
@@ -508,7 +508,7 @@ $(BUILD)/garnet_timestamp_test: garnet_timestamp_test.cpp $(SRC)/amd/garnet_time
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/garnet_trace_ring_test: garnet_trace_ring_test.cpp $(SRC)/amd/garnet_trace_ring_pure.h $(SRC)/GarnetNativeABI.h $(SRC)/GarnetNativeClient.hpp | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread $< -o $@
 
 $(BUILD)/dcn_audio_test: dcn_audio_test.cpp $(SRC)/dcn/dcn_audio_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn_audio_test.cpp -o $@

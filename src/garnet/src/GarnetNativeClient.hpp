@@ -52,6 +52,14 @@ constexpr SelectorWireSpec make_var_stin(uint32_t sel, uint32_t canon, bool acti
     return SelectorWireSpec{ sel, canon, true, active, sic, soc, soc, sisMin, sisMax, sos, sos, false };
 }
 
+constexpr SelectorWireSpec make_opt_stout(uint32_t sel, uint32_t canon, bool active,
+                                          uint32_t sic, uint32_t soc,
+                                          uint32_t sis, uint32_t sosMin, uint32_t sosMax) {
+    return SelectorWireSpec{ sel, canon, true, active, sic, soc, soc, sis, sis, sosMin, sosMax, false };
+}
+
+constexpr uint32_t kShadowBindOutV1Bytes = 32u;
+
 constexpr SelectorWireSpec make_readregs(uint32_t sel) {
     return SelectorWireSpec{ sel, sel, true, true, 3u, 0u, 0u, 0u, 0u, 4u, 64u, true };
 }
@@ -121,7 +129,7 @@ constexpr SelectorWireSpec kSelectorWireTable[RDNA4N_SEL_COUNT_2_1] = {
     /* 41 */ make_fixed(RDNA4N_SEL_SDMA_RING_FREE, RDNA4N_SEL_SDMA_RING_FREE, true, 1u, 0u, 0u, 0u),
     /* 42 */ make_var_stin(RDNA4N_SEL_SDMA_SUBMIT, RDNA4N_SEL_SDMA_SUBMIT, true, 0u, 0u, kSdmaSubmitStructInMin, kSdmaSubmitStructInMax, sizeof(rdna4n_sdma_submit_out)),
     /* 43 */ make_fixed(RDNA4N_SEL_SDMA_QUERY, RDNA4N_SEL_SDMA_QUERY, true, 0u, 0u, 0u, sizeof(rdna4n_sdma_query_out)),
-    /* 44 */ make_fixed(RDNA4N_SEL_IOSURF_SHADOW_BIND, RDNA4N_SEL_IOSURF_SHADOW_BIND, true, 0u, 0u, sizeof(rdna4n_iosurf_shadow_bind_in), sizeof(rdna4n_iosurf_shadow_bind_out)),
+    /* 44 */ make_opt_stout(RDNA4N_SEL_IOSURF_SHADOW_BIND, RDNA4N_SEL_IOSURF_SHADOW_BIND, true, 0u, 0u, sizeof(rdna4n_iosurf_shadow_bind_in), kShadowBindOutV1Bytes, sizeof(rdna4n_iosurf_shadow_bind_out)),
     /* 45 */ make_fixed(RDNA4N_SEL_IOSURF_SHADOW_SEED, RDNA4N_SEL_IOSURF_SHADOW_SEED, true, 0u, 0u, sizeof(rdna4n_iosurf_shadow_seed_in), sizeof(rdna4n_iosurf_shadow_seed_out)),
     /* 46 */ make_fixed(RDNA4N_SEL_TIMELINE_CREATE, RDNA4N_SEL_TIMELINE_CREATE, true, 0u, 0u, sizeof(rdna4n_timeline_create_in), sizeof(rdna4n_timeline_create_out)),
     /* 47 */ make_fixed(RDNA4N_SEL_TIMELINE_DESTROY, RDNA4N_SEL_TIMELINE_DESTROY, true, 1u, 0u, 0u, 0u),
@@ -156,7 +164,7 @@ constexpr bool selector_wire_args_ok(uint32_t rawSel,
         if (si1 < 1ull || si1 > 16ull) return false;
         if (sos != static_cast<uint32_t>(si1) * 4u) return false;
     } else {
-        if (sos < sp.structOutMin || sos > sp.structOutMax) return false;
+        if (sos != sp.structOutMin && sos != sp.structOutMax) return false;
     }
     if (sos > 0u && !hasStOut) return false;
     return true;

@@ -1009,6 +1009,7 @@ struct GarnetCLI {
           plugin remove <plugin-id> [--plugins-dir <dir>] [--json]
           fx status [--app <bundle-id-or-exec>] [--config <path>] [--json]
           fx set [--upscaler auto|fsr3|apple|off] [--framegen auto|fsr3|mlfg|plugin|off] [--plugin <id>] [--app <id>] [--clear-app <id>] [--config <path>] [--json]
+          trace [--duration <seconds>] [--out <file.pftrace>]
           export-pcibarcompat [--payload <dir>] --out <dest-dir> [--json]
           export-recovery-tool [--payload <dir>] --out <dest-dir> [--json]
           export-anchor-injector [--payload <dir>] --out <dest-dir> [--json]

@@ -9,11 +9,13 @@
 #include "garnet_timestamp_pure.h"
 #include "amdgpu_init.h"
 #include "amdgpu_ip.h"
+#include "amdgpu_regs.h"
 #include "native_s1c.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <kern/clock.h>
+#include <libkern/OSAtomic.h>
 #include <string.h>
 
 namespace amdgpu {
@@ -22,15 +24,19 @@ namespace {
 
 IOLock                *gTraceLock         { nullptr };
 BringupContext        *gTraceCtx          { nullptr };
+const void            *gTraceOwnerClient  { nullptr };
 uint32_t               gTraceEnabled      { 0u };
 volatile uint32_t      gTraceEmitInFlight { 0u };
 trace_ring::RingState  gTraceRing         {};
 
-void trace_drain_emitters() {
+// Dekker drain partner for trace_ring_emit: callers must have stored gTraceEnabled=0
+// with __ATOMIC_SEQ_CST before calling. Never free the ring buffer if this returns false.
+bool trace_drain_emitters() {
     for (uint32_t i = 0u; i < 1000u; ++i) {
-        if (__atomic_load_n(&gTraceEmitInFlight, __ATOMIC_ACQUIRE) == 0u) return;
+        if (__atomic_load_n(&gTraceEmitInFlight, __ATOMIC_SEQ_CST) == 0u) return true;
         IOSleep(1);
     }
+    return __atomic_load_n(&gTraceEmitInFlight, __ATOMIC_SEQ_CST) == 0u;
 }
 
 inline uint64_t trace_host_now_ns() {
@@ -43,12 +49,14 @@ inline uint64_t trace_host_now_ns() {
 // Reads always-on SMUIO Golden TSC (100 MHz); never touches GC-domain RLC_REFCLK.
 inline uint64_t trace_read_smuio_tsc() {
     BringupContext *ctx = __atomic_load_n(&gTraceCtx, __ATOMIC_ACQUIRE);
-    if (!ctx || !ctx->dev || !ctx->dev->rmmio) return 0ull;
-    const uint32_t smuioSeg1 = ctx->dev->ip_bases.smuio_seg1;
-    const size_t rmmioBytes = static_cast<size_t>(ctx->dev->rmmio_size);
+    if (!ctx || !ctx->dev) return 0ull;
+    const DeviceContext &dev = *ctx->dev;
+    if (!dev.rmmio) return 0ull;
+    const uint32_t smuioSeg1 = dev.ip.isResolved(IPBlock::SMUIO, 1) ? dev.ip.getBase(IPBlock::SMUIO, 1) : 0u;
     const auto r = timestamp::read_gpu_timestamp_64(
-        true, n1c_hung(), false, smuioSeg1, rmmioBytes,
-        [&](uint32_t regDw) -> uint32_t { return ctx->dev->rmmio[regDw]; });
+        !ctx->hwSuspended, n1c_hung(), dev.graphicsPowerQuarantined(),
+        smuioSeg1, dev.rmmioSize,
+        [&dev](uint32_t regDw) -> uint32_t { return RREG32(dev, regDw); });
     return (r.status == timestamp::Status::Ok) ? r.ticks : 0ull;
 }
 
@@ -72,11 +80,35 @@ void trace_ring_teardown() {
     ensure_trace_lock();
     IOLock *lk = __atomic_load_n(&gTraceLock, __ATOMIC_ACQUIRE);
     if (lk) IOLockLock(lk);
-    __atomic_store_n(&gTraceEnabled, 0u, __ATOMIC_RELEASE);
-    trace_drain_emitters();
-    rdna4n_trace_record *buf = gTraceRing.slots;
-    gTraceRing.detach();
+    __atomic_store_n(&gTraceEnabled, 0u, __ATOMIC_SEQ_CST);
+    trace_ring::RingSlot *buf = nullptr;
+    if (trace_drain_emitters()) {
+        __atomic_store_n(&gTraceCtx, nullptr, __ATOMIC_RELEASE);
+        gTraceOwnerClient = nullptr;
+        buf = gTraceRing.slots;
+        gTraceRing.detach();
+    }
     if (lk) IOLockUnlock(lk);
+    if (buf) IOFree(buf, trace_ring::kRingBytes);
+}
+
+void trace_ring_on_client_close(const void *ownerTag) {
+    if (!ownerTag) return;
+    IOLock *lk = __atomic_load_n(&gTraceLock, __ATOMIC_ACQUIRE);
+    if (!lk) return;
+    IOLockLock(lk);
+    if (gTraceOwnerClient != ownerTag) {
+        IOLockUnlock(lk);
+        return;
+    }
+    __atomic_store_n(&gTraceEnabled, 0u, __ATOMIC_SEQ_CST);
+    trace_ring::RingSlot *buf = nullptr;
+    if (trace_drain_emitters()) {
+        gTraceOwnerClient = nullptr;
+        buf = gTraceRing.slots;
+        gTraceRing.detach();
+    }
+    IOLockUnlock(lk);
     if (buf) IOFree(buf, trace_ring::kRingBytes);
 }
 
@@ -84,8 +116,9 @@ void trace_ring_emit(uint32_t eventType, uint32_t engineId,
                      uint32_t sessionId, uint32_t pid,
                      uint64_t seqno, uint64_t arg0, uint64_t arg1,
                      uint32_t flags) {
-    __atomic_fetch_add(&gTraceEmitInFlight, 1u, __ATOMIC_ACQ_REL);
-    if (__atomic_load_n(&gTraceEnabled, __ATOMIC_ACQUIRE) != 0u) {
+    if (__atomic_load_n(&gTraceEnabled, __ATOMIC_ACQUIRE) == 0u) return;
+    __atomic_fetch_add(&gTraceEmitInFlight, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gTraceEnabled, __ATOMIC_SEQ_CST) != 0u) {
         rdna4n_trace_record rec {};
         rec.gpu_tsc_ticks = trace_read_smuio_tsc();
         rec.host_abs_ns   = trace_host_now_ns();
@@ -99,22 +132,29 @@ void trace_ring_emit(uint32_t eventType, uint32_t engineId,
         rec.flags         = flags;
         (void)gTraceRing.push(rec);
     }
-    __atomic_fetch_sub(&gTraceEmitInFlight, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_sub(&gTraceEmitInFlight, 1u, __ATOMIC_SEQ_CST);
 }
 
-IOReturn n1c_trace_ctrl(bool isAdmin, const rdna4n_trace_ctrl_in *in, rdna4n_trace_ctrl_out *out) {
+IOReturn n1c_trace_ctrl(bool isAdmin, const void *ownerTag,
+                        const rdna4n_trace_ctrl_in *in, rdna4n_trace_ctrl_out *out) {
     if (!isAdmin) return kIOReturnNotPrivileged;
-    if (!in || !out) return kIOReturnBadArgument;
+    if (!in || !out || !ownerTag) return kIOReturnBadArgument;
     bzero(out, sizeof(*out));
     ensure_trace_lock();
     IOLock *lk = __atomic_load_n(&gTraceLock, __ATOMIC_ACQUIRE);
     if (!lk) return kIOReturnNoMemory;
 
     IOLockLock(lk);
+    if (in->op != RDNA4N_TRACE_OP_STATUS &&
+        gTraceOwnerClient != nullptr && gTraceOwnerClient != ownerTag) {
+        IOLockUnlock(lk);
+        return kIOReturnExclusiveAccess;
+    }
+
     switch (in->op) {
     case RDNA4N_TRACE_OP_ENABLE: {
         if (!gTraceRing.slots) {
-            auto *buf = static_cast<rdna4n_trace_record *>(IOMalloc(trace_ring::kRingBytes));
+            auto *buf = static_cast<trace_ring::RingSlot *>(IOMalloc(trace_ring::kRingBytes));
             if (!buf) {
                 IOLockUnlock(lk);
                 return kIOReturnNoMemory;
@@ -126,14 +166,19 @@ IOReturn n1c_trace_ctrl(bool isAdmin, const rdna4n_trace_ctrl_in *in, rdna4n_tra
             anc.tscHz       = RDNA4N_TRACE_TSC_HZ;
             gTraceRing.attach(buf, trace_ring::kRingEntries, anc);
         }
-        __atomic_store_n(&gTraceEnabled, 1u, __ATOMIC_RELEASE);
+        gTraceOwnerClient = ownerTag;
+        __atomic_store_n(&gTraceEnabled, 1u, __ATOMIC_SEQ_CST);
         break;
     }
     case RDNA4N_TRACE_OP_DISABLE: {
-        __atomic_store_n(&gTraceEnabled, 0u, __ATOMIC_RELEASE);
-        trace_drain_emitters();
-        rdna4n_trace_record *buf = gTraceRing.slots;
+        __atomic_store_n(&gTraceEnabled, 0u, __ATOMIC_SEQ_CST);
+        if (!trace_drain_emitters()) {
+            IOLockUnlock(lk);
+            return kIOReturnBusy;
+        }
+        trace_ring::RingSlot *buf = gTraceRing.slots;
         gTraceRing.detach();
+        gTraceOwnerClient = nullptr;
         IOLockUnlock(lk);
         if (buf) IOFree(buf, trace_ring::kRingBytes);
         out->enabled = 0u;
@@ -142,6 +187,12 @@ IOReturn n1c_trace_ctrl(bool isAdmin, const rdna4n_trace_ctrl_in *in, rdna4n_tra
         return kIOReturnSuccess;
     }
     case RDNA4N_TRACE_OP_RESET: {
+        const uint32_t wasEnabled = __atomic_load_n(&gTraceEnabled, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&gTraceEnabled, 0u, __ATOMIC_SEQ_CST);
+        if (!trace_drain_emitters()) {
+            IOLockUnlock(lk);
+            return kIOReturnBusy;
+        }
         if (gTraceRing.slots) {
             trace_ring::DualClockAnchor anc {};
             anc.gpuTscTicks = trace_read_smuio_tsc();
@@ -149,6 +200,7 @@ IOReturn n1c_trace_ctrl(bool isAdmin, const rdna4n_trace_ctrl_in *in, rdna4n_tra
             anc.tscHz       = RDNA4N_TRACE_TSC_HZ;
             gTraceRing.attach(gTraceRing.slots, trace_ring::kRingEntries, anc);
         }
+        __atomic_store_n(&gTraceEnabled, wasEnabled, __ATOMIC_SEQ_CST);
         break;
     }
     case RDNA4N_TRACE_OP_STATUS:
@@ -168,15 +220,19 @@ IOReturn n1c_trace_ctrl(bool isAdmin, const rdna4n_trace_ctrl_in *in, rdna4n_tra
     return kIOReturnSuccess;
 }
 
-IOReturn n1c_trace_read(bool isAdmin, rdna4n_trace_read_out *out) {
+IOReturn n1c_trace_read(bool isAdmin, const void *ownerTag, rdna4n_trace_read_out *out) {
     if (!isAdmin) return kIOReturnNotPrivileged;
-    if (!out) return kIOReturnBadArgument;
+    if (!out || !ownerTag) return kIOReturnBadArgument;
     bzero(out, sizeof(*out));
     ensure_trace_lock();
     IOLock *lk = __atomic_load_n(&gTraceLock, __ATOMIC_ACQUIRE);
     if (!lk) return kIOReturnNotReady;
 
     IOLockLock(lk);
+    if (gTraceOwnerClient != nullptr && gTraceOwnerClient != ownerTag) {
+        IOLockUnlock(lk);
+        return kIOReturnExclusiveAccess;
+    }
     if (!gTraceRing.slots) {
         IOLockUnlock(lk);
         return kIOReturnNotReady;

@@ -434,13 +434,18 @@ struct rdna4n_iosurf_shadow_bind_in {
 RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_iosurf_shadow_bind_in) == 48, "rdna4n_iosurf_shadow_bind_in must be 48 B");
 
 struct rdna4n_iosurf_shadow_bind_out {
-    uint32_t bo_handle;
-    uint32_t status;
-    uint64_t shadow_seed;
-    uint64_t bo_size;
-    uint64_t generation;
+    uint32_t bo_handle;            /* offset  0: per-caller-session shadow BO handle */
+    uint32_t status;               /* offset  4: 0 on success; canonical GARNET_SHADOW_ERR_* on error */
+    uint64_t shadow_seed;          /* offset  8: strictly monotonic global seed */
+    uint64_t bo_size;              /* offset 16: allocated shadow VRAM BO size in bytes */
+    uint64_t generation;           /* offset 24: monotonic global generation */
+    uint64_t fence_export_token;   /* offset 32: kernel timeline syncobj export token (0 if none) */
+    uint64_t fence_timeline_value; /* offset 40: timeline value signaled by producer copy (0 if none) */
+    uint64_t last_submit_ns;       /* offset 48: host monotonic timestamp of last producer seed */
+    uint32_t pitch_bytes;          /* offset 56: canonical 256B-aligned linear row pitch in bytes */
+    uint32_t dram_coherent;        /* offset 60: 1 if host IOSurface DRAM already mirrors VRAM */
 };
-RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_iosurf_shadow_bind_out) == 32, "rdna4n_iosurf_shadow_bind_out must be 32 B");
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_iosurf_shadow_bind_out) == 64, "rdna4n_iosurf_shadow_bind_out must be 64 B");
 
 struct rdna4n_iosurf_shadow_seed_in {
     uint32_t iosurface_id;

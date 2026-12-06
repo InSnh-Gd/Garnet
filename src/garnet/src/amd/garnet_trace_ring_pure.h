@@ -15,8 +15,15 @@
 
 namespace amdgpu::trace_ring {
 
+// Cache-line isolated Vyukov bounded MPSC slot (seq published with release after rec write).
+struct alignas(64) RingSlot {
+    uint64_t            seq { 0ull };
+    rdna4n_trace_record rec {};
+};
+static_assert(sizeof(RingSlot) == 128u, "RingSlot must be 128 B");
+
 constexpr uint32_t kRingBytes   = 4u * 1024u * 1024u;
-constexpr uint32_t kRingEntries = kRingBytes / RDNA4N_TRACE_RECORD_BYTES; // 65536
+constexpr uint32_t kRingEntries = kRingBytes / sizeof(RingSlot); // 32768
 constexpr uint32_t kRingMask    = kRingEntries - 1u;
 
 static_assert((kRingEntries & (kRingEntries - 1u)) == 0u, "kRingEntries must be power of 2");
@@ -27,84 +34,113 @@ struct DualClockAnchor {
     uint64_t tscHz       { RDNA4N_TRACE_TSC_HZ };
 };
 
-// Convert a 100 MHz SMUIO Golden TSC tick sample to calibrated host nanoseconds
-// using 128-bit integer math (no floating point in kernel).
+// Pure 64-bit tick-to-nanosecond conversion (avoids ___udivti3 in kernel TUs).
+inline uint64_t scale_ticks_to_ns_u64(uint64_t deltaTicks, uint64_t tscHz) {
+    if (tscHz == 0ull) return 0ull;
+    if (tscHz == RDNA4N_TRACE_TSC_HZ) {
+        constexpr uint64_t kMax100MhzTicks = UINT64_MAX / 10ull;
+        return (deltaTicks <= kMax100MhzTicks) ? (deltaTicks * 10ull) : UINT64_MAX;
+    }
+    constexpr uint64_t kNsPerSec = 1000000000ull;
+    constexpr uint64_t kMulLimit = UINT64_MAX / kNsPerSec;
+    const uint64_t wholeSec = deltaTicks / tscHz;
+    if (wholeSec > kMulLimit) return UINT64_MAX;
+    const uint64_t wholeNs = wholeSec * kNsPerSec;
+    uint64_t rem = deltaTicks % tscHz;
+    uint64_t hz = tscHz;
+    while (rem > kMulLimit && hz > 1ull) {
+        rem >>= 1u;
+        hz >>= 1u;
+    }
+    const uint64_t fracNs = (hz > 0ull) ? ((rem * kNsPerSec) / hz) : 0ull;
+    return (wholeNs <= UINT64_MAX - fracNs) ? (wholeNs + fracNs) : UINT64_MAX;
+}
+
+// Convert a SMUIO Golden TSC tick sample to calibrated host nanoseconds.
 inline uint64_t gpu_tsc_to_host_ns(const DualClockAnchor &a, uint64_t gpuTicks) {
     if (a.tscHz == 0ull || gpuTicks == 0ull) return a.hostAbsNs;
     if (gpuTicks >= a.gpuTscTicks) {
-        const uint64_t deltaTicks = gpuTicks - a.gpuTscTicks;
-        const uint64_t deltaNs = static_cast<uint64_t>(
-            (static_cast<unsigned __int128>(deltaTicks) * 1000000000ull) / a.tscHz);
-        return a.hostAbsNs + deltaNs;
+        const uint64_t deltaNs = scale_ticks_to_ns_u64(gpuTicks - a.gpuTscTicks, a.tscHz);
+        return (a.hostAbsNs <= UINT64_MAX - deltaNs) ? (a.hostAbsNs + deltaNs) : UINT64_MAX;
     }
-    const uint64_t deltaTicks = a.gpuTscTicks - gpuTicks;
-    const uint64_t deltaNs = static_cast<uint64_t>(
-        (static_cast<unsigned __int128>(deltaTicks) * 1000000000ull) / a.tscHz);
+    const uint64_t deltaNs = scale_ticks_to_ns_u64(a.gpuTscTicks - gpuTicks, a.tscHz);
     return (a.hostAbsNs > deltaNs) ? (a.hostAbsNs - deltaNs) : 0ull;
 }
 
-// Single-consumer / multi-producer lock-free ring buffer backed by caller-owned storage.
+// Bounded MPSC lock-free ring buffer (Vyukov per-slot sequence) backed by caller-owned storage.
 struct RingState {
-    rdna4n_trace_record *slots      { nullptr };
-    uint32_t             capacity   { 0u };
-    uint32_t             mask       { 0u };
-    uint64_t             writeIdx   { 0ull };
-    uint64_t             readIdx    { 0ull };
-    uint64_t             dropped    { 0ull };
-    DualClockAnchor      anchor     {};
+    RingSlot       *slots    { nullptr };
+    uint32_t        capacity { 0u };
+    uint32_t        mask     { 0u };
+    uint64_t        writeIdx { 0ull };
+    uint64_t        readIdx  { 0ull };
+    uint64_t        dropped  { 0ull };
+    DualClockAnchor anchor   {};
 
-    void attach(rdna4n_trace_record *buf, uint32_t entries, const DualClockAnchor &anc) {
-        slots = buf;
+    void attach(RingSlot *buf, uint32_t entries, const DualClockAnchor &anc) {
+        if (!buf || entries == 0u || (entries & (entries - 1u)) != 0u) {
+            detach();
+            return;
+        }
+        for (uint32_t i = 0u; i < entries; ++i) {
+            buf[i].rec = rdna4n_trace_record {};
+            __atomic_store_n(&buf[i].seq, static_cast<uint64_t>(i), __ATOMIC_RELAXED);
+        }
+        slots    = buf;
         capacity = entries;
-        mask = (entries > 0u) ? (entries - 1u) : 0u;
+        mask     = entries - 1u;
+        anchor   = anc;
         __atomic_store_n(&writeIdx, 0ull, __ATOMIC_RELEASE);
         __atomic_store_n(&readIdx, 0ull, __ATOMIC_RELEASE);
         __atomic_store_n(&dropped, 0ull, __ATOMIC_RELEASE);
-        anchor = anc;
     }
 
     void detach() {
-        slots = nullptr;
+        slots    = nullptr;
         capacity = 0u;
-        mask = 0u;
+        mask     = 0u;
     }
 
     bool push(const rdna4n_trace_record &rec) {
         if (!slots || capacity == 0u) return false;
-        uint64_t w = __atomic_load_n(&writeIdx, __ATOMIC_ACQUIRE);
+        uint64_t pos = __atomic_load_n(&writeIdx, __ATOMIC_RELAXED);
         for (;;) {
-            const uint64_t r = __atomic_load_n(&readIdx, __ATOMIC_ACQUIRE);
-            if (w - r >= static_cast<uint64_t>(capacity)) {
+            RingSlot &slot = slots[static_cast<uint32_t>(pos) & mask];
+            const uint64_t seq = __atomic_load_n(&slot.seq, __ATOMIC_ACQUIRE);
+            const int64_t diff = static_cast<int64_t>(seq - pos);
+            if (diff == 0) {
+                if (__atomic_compare_exchange_n(&writeIdx, &pos, pos + 1ull, true,
+                                                __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                    slot.rec = rec;
+                    __atomic_store_n(&slot.seq, pos + 1ull, __ATOMIC_RELEASE);
+                    return true;
+                }
+            } else if (diff < 0) {
                 __atomic_fetch_add(&dropped, 1ull, __ATOMIC_RELAXED);
                 return false;
-            }
-            if (__atomic_compare_exchange_n(&writeIdx, &w, w + 1ull, true,
-                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                break;
+            } else {
+                pos = __atomic_load_n(&writeIdx, __ATOMIC_RELAXED);
             }
         }
-        slots[static_cast<uint32_t>(w) & mask] = rec;
-        return true;
     }
 
     uint32_t pop_batch(rdna4n_trace_record *out, uint32_t maxCount) {
         if (!slots || !out || maxCount == 0u || capacity == 0u) return 0u;
-        uint64_t r = __atomic_load_n(&readIdx, __ATOMIC_ACQUIRE);
-        const uint64_t w = __atomic_load_n(&writeIdx, __ATOMIC_ACQUIRE);
-        if (w <= r) return 0u;
-        uint64_t avail = w - r;
-        if (avail > static_cast<uint64_t>(capacity)) {
-            const uint64_t skip = avail - static_cast<uint64_t>(capacity);
-            r += skip;
-            avail = capacity;
+        uint64_t r = __atomic_load_n(&readIdx, __ATOMIC_RELAXED);
+        uint32_t popped = 0u;
+        while (popped < maxCount) {
+            RingSlot &slot = slots[static_cast<uint32_t>(r) & mask];
+            const uint64_t seq = __atomic_load_n(&slot.seq, __ATOMIC_ACQUIRE);
+            const int64_t diff = static_cast<int64_t>(seq - (r + 1ull));
+            if (diff < 0) break;
+            out[popped++] = slot.rec;
+            __atomic_store_n(&slot.seq, r + static_cast<uint64_t>(capacity), __ATOMIC_RELEASE);
+            ++r;
         }
-        const uint32_t n = (avail < static_cast<uint64_t>(maxCount))
-            ? static_cast<uint32_t>(avail) : maxCount;
-        for (uint32_t i = 0u; i < n; ++i) {
-            out[i] = slots[static_cast<uint32_t>(r + i) & mask];
+        if (popped > 0u) {
+            __atomic_store_n(&readIdx, r, __ATOMIC_RELEASE);
         }
-        __atomic_store_n(&readIdx, r + n, __ATOMIC_RELEASE);
-        return n;
+        return popped;
     }
 
     uint64_t dropped_count() const {

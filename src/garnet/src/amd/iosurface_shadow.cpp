@@ -99,6 +99,20 @@ inline uint32_t kr_to_pure_rc(kern_return_t kr) {
     return static_cast<uint32_t>(kr);
 }
 
+inline void fillBindOutLocked(const GarnetShadowEntry &e, uint32_t handle,
+                              garnet_iosurf_shadow_bind_out *out) {
+    out->bo_handle            = handle;
+    out->status               = GARNET_SHADOW_OK;
+    out->shadow_seed          = e.shadow_seed;
+    out->bo_size              = e.bo_size;
+    out->generation           = e.generation;
+    out->fence_export_token   = e.fence_export_token;
+    out->fence_timeline_value = e.fence_timeline_value;
+    out->last_submit_ns       = e.last_submit_ns;
+    out->pitch_bytes          = e.pitch_bytes;
+    out->dram_coherent        = e.dram_coherent;
+}
+
 inline void lock_acquire(IOLock *l, volatile uint32_t *diag) {
     IOLockLock(l);
     __atomic_store_n(diag, 1u, __ATOMIC_RELEASE);
@@ -650,11 +664,7 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
                         }
                         e.lru_tick = ++table_.lru_clock;
 
-                        out->bo_handle   = e.consumers[cslot].bo_handle;
-                        out->status      = GARNET_SHADOW_OK;
-                        out->shadow_seed = e.shadow_seed;
-                        out->bo_size     = e.bo_size;
-                        out->generation  = e.generation;
+                        fillBindOutLocked(e, e.consumers[cslot].bo_handle, out);
                         rc = kIOReturnSuccess;
                     }
                 }
@@ -692,7 +702,9 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
         }
     } else {
         // GARNET_SHADOW_F_PRODUCER (optional GARNET_SHADOW_F_REFAULT_OK)
-        const uint64_t boSize = garnet_shadow_align_bo_size(in.alloc_size);
+        const uint64_t linearBytes = static_cast<uint64_t>(in.pitch_bytes) * static_cast<uint64_t>(in.height);
+        const uint64_t boReqBytes = (linearBytes > in.alloc_size) ? linearBytes : in.alloc_size;
+        const uint64_t boSize = garnet_shadow_align_bo_size(boReqBytes);
         const uint32_t existingIdx = garnet_shadow_find_by_iosurface(&table_, in.iosurface_id);
 
         if (existingIdx != GARNET_SHADOW_SLOT_NONE) {
@@ -729,25 +741,17 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
                         e.dram_coherent        = 0u;
                         e.fence_export_token   = 0ull;
                         e.fence_timeline_value = 0ull;
-                        e.shadow_seed          = (e.shadow_seed < UINT64_MAX) ? (e.shadow_seed + 1ull) : 1ull;
+                        e.shadow_seed          = garnet_shadow_next_seed(&table_);
                         e.generation           = ++table_.generation;
                         e.last_submit_ns       = nowNs();
                         e.lru_tick             = ++table_.lru_clock;
 
-                        out->bo_handle   = e.producer_bo_handle;
-                        out->status      = GARNET_SHADOW_OK;
-                        out->shadow_seed = e.shadow_seed;
-                        out->bo_size     = e.bo_size;
-                        out->generation  = e.generation;
+                        fillBindOutLocked(e, e.producer_bo_handle, out);
                         rc = kIOReturnSuccess;
                     }
                 } else {
                     e.lru_tick = ++table_.lru_clock;
-                    out->bo_handle   = e.producer_bo_handle;
-                    out->status      = GARNET_SHADOW_OK;
-                    out->shadow_seed = e.shadow_seed;
-                    out->bo_size     = e.bo_size;
-                    out->generation  = e.generation;
+                    fillBindOutLocked(e, e.producer_bo_handle, out);
                     rc = kIOReturnSuccess;
                 }
             } else {
@@ -811,16 +815,12 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
                             e.dram_coherent        = 0u;
                             e.fence_export_token   = 0ull;
                             e.fence_timeline_value = 0ull;
-                            e.shadow_seed          = (e.shadow_seed < UINT64_MAX) ? (e.shadow_seed + 1ull) : 1ull;
+                            e.shadow_seed          = garnet_shadow_next_seed(&table_);
                             e.generation           = ++table_.generation;
                             e.last_submit_ns       = nowNs();
                             e.lru_tick             = ++table_.lru_clock;
 
-                            out->bo_handle   = e.producer_bo_handle;
-                            out->status      = GARNET_SHADOW_OK;
-                            out->shadow_seed = e.shadow_seed;
-                            out->bo_size     = e.bo_size;
-                            out->generation  = e.generation;
+                            fillBindOutLocked(e, e.producer_bo_handle, out);
                             rc = kIOReturnSuccess;
                         }
                     }
@@ -938,7 +938,7 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
                                 garnet_shadow_clear_consumers(&e);
                                 e.owner_session        = caller.session_token;
                                 e.dram_coherent        = 0u;
-                                e.shadow_seed          = 1ull;
+                                e.shadow_seed          = garnet_shadow_next_seed(&table_);
                                 e.generation           = table_.generation;
                                 e.last_submit_ns       = nowNs();
                                 e.last_seqno           = 0ull;
@@ -948,11 +948,7 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
                                 e.fingerprint          = verifiedFp;
                                 table_.active_count++;
 
-                                out->bo_handle   = e.producer_bo_handle;
-                                out->status      = GARNET_SHADOW_OK;
-                                out->shadow_seed = e.shadow_seed;
-                                out->bo_size     = e.bo_size;
-                                out->generation  = e.generation;
+                                fillBindOutLocked(e, e.producer_bo_handle, out);
                                 rc = kIOReturnSuccess;
                             }
                         }
@@ -1052,7 +1048,7 @@ kern_return_t IosurfaceShadowManager::handleSeed(const DeviceContext &dev,
                     table_.total_refusals_perm++;
                     rc = kShadowKrNotPermitted;
                 } else {
-                    e.shadow_seed = (e.shadow_seed < UINT64_MAX) ? (e.shadow_seed + 1ull) : 1ull;
+                    e.shadow_seed = garnet_shadow_next_seed(&table_);
                     e.last_submit_ns = nowNs();
                     if (in.seqno > e.last_seqno) e.last_seqno = in.seqno;
                     e.dram_coherent = 0u;
