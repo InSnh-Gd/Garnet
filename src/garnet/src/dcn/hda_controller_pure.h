@@ -104,16 +104,20 @@ constexpr uint16_t kAtiVerbSetRampRate           = 0x0770u;
 constexpr uint16_t kAtiVerbSetChannelAllocation  = 0x0771u;
 constexpr uint16_t kAtiVerbSetDownmixInfo        = 0x0772u;
 constexpr uint16_t kAtiVerbSetMultichannel01     = 0x0777u;
+constexpr uint16_t kAtiVerbSetHbrControl         = 0x077Cu;
 constexpr uint16_t kAtiVerbSetMultichannel1      = 0x0785u;
 constexpr uint16_t kAtiVerbSetMultichannelMode   = 0x0789u;
 constexpr uint16_t kAtiVerbGetChannelAllocation  = 0x0F71u;
 constexpr uint16_t kAtiVerbGetMultichannel01     = 0x0F77u;
 constexpr uint16_t kAtiVerbGetMultichannel23     = 0x0F78u;
+constexpr uint16_t kAtiVerbGetHbrControl         = 0x0F7Cu;
 constexpr uint16_t kAtiVerbGetMultichannel1      = 0x0F85u;
 constexpr uint16_t kAtiVerbGetMultichannelMode   = 0x0F89u;
 constexpr uint32_t kAtiMultichannelPaired        = 0u;
 constexpr uint32_t kAtiMultichannelSingle        = 1u;
 constexpr uint16_t kAtiChannelEnable             = 1u;
+constexpr uint32_t kAtiHbrCapable                = 0x01u;
+constexpr uint32_t kAtiHbrEnable                 = 0x10u;
 
 constexpr uint16_t kParamVendorId    = 0x0000u;
 constexpr uint16_t kParamRevisionId  = 0x0002u;
@@ -276,6 +280,14 @@ inline uint16_t ceaSpeakerAllocation(uint32_t channels) {
 	case 7u: return 0x11u; // FL/FR/LFE/FC/RL/RR/RC
 	default: return 0x13u; // FL/FR/LFE/FC/RL/RR/RLC/RRC (7.1)
 	}
+}
+
+inline bool isAmdCodec(const Topology &topo) {
+	return (topo.vendorId >> 16) == 0x1002u;
+}
+
+inline bool isAmdSingleSlotCodec(const Topology &topo) {
+	return isAmdCodec(topo) && (topo.revisionId & 0xFF00u) >= 0x0300u;
 }
 
 // AMD HDMI/DP slot mapping. Rev3+ codecs map one HDMI slot per stream
@@ -678,6 +690,24 @@ public:
 		return OpResult::success();
 	}
 
+	// Initialize AMD display pins to known-good downmix and slot-mapping mode
+	// after codec discovery or link reset (matches Linux atihdmi_init).
+	OpResult initAmdPins(const Topology &topo) {
+		if (!isAmdCodec(topo)) return OpResult::success();
+		const bool singleSlot = isAmdSingleSlotCodec(topo);
+		for (uint32_t i = 0u; i < topo.pinCount; ++i) {
+			const uint16_t pin = topo.pins[i].nid;
+			OpResult r = writeVerb(topo.codecAddr, pin, kAtiVerbSetDownmixInfo, 0u);
+			if (!r.ok()) return r;
+			if (singleSlot) {
+				r = writeVerb(topo.codecAddr, pin, kAtiVerbSetMultichannelMode,
+				              static_cast<uint16_t>(kAtiMultichannelSingle));
+				if (!r.ok()) return r;
+			}
+		}
+		return OpResult::success();
+	}
+
 	OpResult configureRoute(const Topology &topo, uint32_t pinIndex, uint32_t cvtIndex,
 	                        uint32_t connectSel, uint16_t format, uint8_t tag,
 	                        uint8_t channels, Route *out) {
@@ -707,21 +737,60 @@ public:
 			if (!r.ok()) return r;
 		}
 		for (uint32_t i = 0u; i < topo.converterCount; ++i) {
-			if (i == cvtIndex) continue;
 			r = writeVerb(topo.codecAddr, topo.converters[i].nid,
 			              kVerbSetDigiConvert1, 0u);
 			if (!r.ok()) return r;
 		}
-		r = writeVerb(topo.codecAddr, cvt, kVerbSetFormat, format);
-		if (!r.ok()) return r;
-		r = writeVerb(topo.codecAddr, cvt, kVerbSetStreamId, channelStreamId(tag, 0u));
-		if (!r.ok()) return r;
 		r = writeVerb(topo.codecAddr, cvt, kVerbSetCvtCount,
 		              static_cast<uint16_t>(channels > 0u ? channels - 1u : 0u));
 		if (!r.ok()) return r;
-		r = writeVerb(topo.codecAddr, cvt, kVerbSetDigiConvert1, kDig1Enable);
+		// Program AMD slot mapping and speaker allocation before enabling the
+		// pin or digital converter so InfoFrame/channel latches never capture
+		// reset-default single-slot state.
+		if (isAmdCodec(topo)) {
+			const bool singleSlot = isAmdSingleSlotCodec(topo);
+			r = writeVerb(topo.codecAddr, pin, kAtiVerbSetDownmixInfo, 0u);
+			if (!r.ok()) return r;
+			r = writeVerb(topo.codecAddr, pin, kAtiVerbSetMultichannelMode,
+			              static_cast<uint16_t>(singleSlot ? kAtiMultichannelSingle
+			                                               : kAtiMultichannelPaired));
+			if (!r.ok()) return r;
+			if (singleSlot) {
+				for (uint32_t slot = 0u; slot < 8u; ++slot) {
+					r = writeVerb(topo.codecAddr, pin, atiSlotVerb(slot, true),
+					              atiSlotPayload(slot, channels, true));
+					if (!r.ok()) return r;
+				}
+			} else {
+				for (uint32_t pair = 0u; pair < 4u; ++pair) {
+					r = writeVerb(topo.codecAddr, pin, atiSlotVerb(pair, false),
+					              atiSlotPayload(pair, channels, false));
+					if (!r.ok()) return r;
+				}
+			}
+			r = writeVerb(topo.codecAddr, pin, kAtiVerbSetChannelAllocation,
+			              ceaSpeakerAllocation(channels));
+			if (!r.ok()) return r;
+			if (singleSlot) {
+				r = writeVerb(topo.codecAddr, cvt, kAtiVerbSetRampRate, 180u);
+				if (!r.ok()) return r;
+			}
+			uint32_t hbrCtl = 0u;
+			if (command(topo.codecAddr, pin, kAtiVerbGetHbrControl, 0u, &hbrCtl).ok() &&
+			    hbrCtl != 0xFFFFFFFFu && (hbrCtl & kAtiHbrCapable) != 0u &&
+			    (hbrCtl & kAtiHbrEnable) != 0u) {
+				r = writeVerb(topo.codecAddr, pin, kAtiVerbSetHbrControl,
+				              static_cast<uint16_t>((hbrCtl & ~kAtiHbrEnable) & 0xFFu));
+				if (!r.ok()) return r;
+			}
+		}
+		r = writeVerb(topo.codecAddr, cvt, kVerbSetStreamId, channelStreamId(tag, 0u));
+		if (!r.ok()) return r;
+		r = writeVerb(topo.codecAddr, cvt, kVerbSetFormat, format);
 		if (!r.ok()) return r;
 		r = writeVerb(topo.codecAddr, pin, kVerbSetPinCtl, kPinCtlOutEnable);
+		if (!r.ok()) return r;
+		r = writeVerb(topo.codecAddr, cvt, kVerbSetDigiConvert1, kDig1Enable);
 		if (!r.ok()) return r;
 		activeCodec_ = topo.codecAddr;
 		activeCvt_ = cvt;

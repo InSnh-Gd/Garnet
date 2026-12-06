@@ -42,6 +42,8 @@ struct MockIo {
 	bool connListEnabled { false };
 	uint32_t connListLen { 0u };
 	uint32_t connListWord { 0u };
+	uint32_t revisionId { 0x00100300u };
+	uint32_t hbrControl { 0u };
 	std::vector<Verb> verbs;
 
 	MockIo() {
@@ -210,7 +212,7 @@ struct MockIo {
 		if (verb == rdna4hda::kVerbGetParameter) {
 			switch (payload) {
 			case 0x0000u: return nid == 0u ? 0x1002AA01u : 0u;
-			case 0x0002u: return nid == 1u ? 0x00100300u : 0u;
+			case 0x0002u: return nid == 1u ? revisionId : 0u;
 			case 0x0004u:
 				if (nid == 0u) return (1u << 16) | 1u;
 				if (nid == 1u) return (2u << 16) | 8u;
@@ -242,6 +244,7 @@ struct MockIo {
 			return 0u; // actual D0
 		}
 		if (verb == rdna4hda::kVerbGetConfigDef) return 0u;
+		if (verb == rdna4hda::kAtiVerbGetHbrControl) return hbrControl;
 		if (verb < 0x0800u) {
 			verbs.push_back(Verb{nid, verb, payload});
 		}
@@ -570,6 +573,126 @@ void testBadLayoutsAndStatus() {
 	assert(ctl.readStreamStatus(0u) == 0x18u);
 }
 
+void testAmdPinInitAndRouteVerbOrdering() {
+	auto findVerb = [](const std::vector<Verb> &verbs, uint16_t nid, uint16_t verb,
+	                   uint16_t payload) -> int {
+		for (size_t i = 0u; i < verbs.size(); ++i) {
+			if (verbs[i].nid == nid && verbs[i].verb == verb && verbs[i].payload == payload) {
+				return static_cast<int>(i);
+			}
+		}
+		return -1;
+	};
+
+	// Rev3+ single-slot stereo with latched HBR_ENABLE bit.
+	{
+		MockIo io;
+		io.revisionId = 0x00100A00u;
+		io.hbrControl = rdna4hda::kAtiHbrCapable | rdna4hda::kAtiHbrEnable;
+		rdna4hda::Controller<MockIo> ctl(io);
+		uint32_t corb[256] {};
+		uint32_t rirb[512] {};
+		io.corb = corb;
+		io.rirb = rirb;
+		assert(ctl.probe(nullptr).ok());
+		assert(ctl.initCommandRings(0x1000u, 0x2000u, corb, rirb).ok());
+
+		rdna4hda::Topology topo {};
+		assert(ctl.discoverTopology(&topo).ok());
+		assert(rdna4hda::isAmdSingleSlotCodec(topo));
+
+		io.verbs.clear();
+		assert(ctl.initAmdPins(topo).ok());
+		for (uint32_t i = 0u; i < topo.pinCount; ++i) {
+			const uint16_t pin = topo.pins[i].nid;
+			assert(findVerb(io.verbs, pin, rdna4hda::kAtiVerbSetDownmixInfo, 0u) >= 0);
+			assert(findVerb(io.verbs, pin, rdna4hda::kAtiVerbSetMultichannelMode,
+			                rdna4hda::kAtiMultichannelSingle) >= 0);
+		}
+
+		io.verbs.clear();
+		rdna4hda::Route route {};
+		const uint16_t fmt = rdna4hda::pcmFormat(48000u, 16u, 2u);
+		assert(ctl.configureRoute(topo, 1u, 1u, 0u, fmt, 1u, 2u, &route).ok());
+
+		const int idxDigiClear = findVerb(io.verbs, 4u, rdna4hda::kVerbSetDigiConvert1, 0u);
+		const int idxCvtCount = findVerb(io.verbs, 4u, rdna4hda::kVerbSetCvtCount, 1u);
+		const int idxDownmix = findVerb(io.verbs, 5u, rdna4hda::kAtiVerbSetDownmixInfo, 0u);
+		const int idxMode = findVerb(io.verbs, 5u, rdna4hda::kAtiVerbSetMultichannelMode,
+		                             rdna4hda::kAtiMultichannelSingle);
+		const int idxSlot0 = findVerb(io.verbs, 5u, rdna4hda::kAtiVerbSetMultichannel01, 0x01u);
+		const int idxSlot1 = findVerb(io.verbs, 5u, rdna4hda::kAtiVerbSetMultichannel1, 0x11u);
+		const int idxSlot7 = findVerb(io.verbs, 5u, rdna4hda::atiSlotVerb(7u, true), 0x00u);
+		const int idxCa = findVerb(io.verbs, 5u, rdna4hda::kAtiVerbSetChannelAllocation, 0x00u);
+		const int idxRamp = findVerb(io.verbs, 4u, rdna4hda::kAtiVerbSetRampRate, 180u);
+		const int idxHbr = findVerb(io.verbs, 5u, rdna4hda::kAtiVerbSetHbrControl,
+		                            rdna4hda::kAtiHbrCapable);
+		const int idxStream = findVerb(io.verbs, 4u, rdna4hda::kVerbSetStreamId, 0x10u);
+		const int idxFmt = findVerb(io.verbs, 4u, rdna4hda::kVerbSetFormat, fmt);
+		const int idxPinCtl = findVerb(io.verbs, 5u, rdna4hda::kVerbSetPinCtl,
+		                               rdna4hda::kPinCtlOutEnable);
+		const int idxDigiOn = findVerb(io.verbs, 4u, rdna4hda::kVerbSetDigiConvert1,
+		                               rdna4hda::kDig1Enable);
+
+		assert(idxDigiClear >= 0 && idxCvtCount > idxDigiClear);
+		assert(idxDownmix > idxCvtCount && idxMode > idxDownmix);
+		assert(idxSlot0 > idxMode && idxSlot1 > idxSlot0 && idxSlot7 > idxSlot1);
+		assert(idxCa > idxSlot7);
+		assert(idxRamp > idxCa && idxHbr > idxRamp);
+		assert(idxStream > idxHbr && idxFmt > idxStream);
+		assert(idxPinCtl > idxFmt && idxDigiOn > idxPinCtl);
+
+		// 6-channel 5.1 layout programs slots 0..5 before CA=0x0B and pin/converter enable.
+		io.verbs.clear();
+		const uint16_t fmt6 = rdna4hda::pcmFormat(48000u, 16u, 6u);
+		assert(ctl.configureRoute(topo, 1u, 1u, 0u, fmt6, 1u, 6u, &route).ok());
+		const int idxSlot5 = findVerb(io.verbs, 5u, rdna4hda::atiSlotVerb(5u, true), 0x51u);
+		const int idxSlot6 = findVerb(io.verbs, 5u, rdna4hda::atiSlotVerb(6u, true), 0x00u);
+		const int idxCa6 = findVerb(io.verbs, 5u, rdna4hda::kAtiVerbSetChannelAllocation, 0x0Bu);
+		const int idxPin6 = findVerb(io.verbs, 5u, rdna4hda::kVerbSetPinCtl,
+		                             rdna4hda::kPinCtlOutEnable);
+		assert(idxSlot5 >= 0 && idxSlot6 > idxSlot5 && idxCa6 > idxSlot6 && idxPin6 > idxCa6);
+	}
+
+	// Pre-Rev3 paired mapping does not set SINGLE mode or Rev3 ramp rate.
+	{
+		MockIo io;
+		io.revisionId = 0x00100100u;
+		rdna4hda::Controller<MockIo> ctl(io);
+		uint32_t corb[256] {};
+		uint32_t rirb[512] {};
+		io.corb = corb;
+		io.rirb = rirb;
+		assert(ctl.probe(nullptr).ok());
+		assert(ctl.initCommandRings(0x1000u, 0x2000u, corb, rirb).ok());
+
+		rdna4hda::Topology topo {};
+		assert(ctl.discoverTopology(&topo).ok());
+		assert(rdna4hda::isAmdCodec(topo) && !rdna4hda::isAmdSingleSlotCodec(topo));
+
+		io.verbs.clear();
+		assert(ctl.initAmdPins(topo).ok());
+		assert(findVerb(io.verbs, 5u, rdna4hda::kAtiVerbSetDownmixInfo, 0u) >= 0);
+		assert(findVerb(io.verbs, 5u, rdna4hda::kAtiVerbSetMultichannelMode,
+		                rdna4hda::kAtiMultichannelSingle) < 0);
+
+		io.verbs.clear();
+		const uint16_t fmt = rdna4hda::pcmFormat(48000u, 16u, 2u);
+		assert(ctl.configureRoute(topo, 1u, 1u, 0u, fmt, 1u, 2u, nullptr).ok());
+		const int idxMode = findVerb(io.verbs, 5u, rdna4hda::kAtiVerbSetMultichannelMode,
+		                             rdna4hda::kAtiMultichannelPaired);
+		const int idxPair0 = findVerb(io.verbs, 5u, rdna4hda::atiSlotVerb(0u, false), 0x01u);
+		const int idxPair3 = findVerb(io.verbs, 5u, rdna4hda::atiSlotVerb(3u, false), 0x00u);
+		const int idxCa = findVerb(io.verbs, 5u, rdna4hda::kAtiVerbSetChannelAllocation, 0x00u);
+		const int idxPin = findVerb(io.verbs, 5u, rdna4hda::kVerbSetPinCtl,
+		                            rdna4hda::kPinCtlOutEnable);
+		assert(idxMode >= 0 && idxPair0 > idxMode && idxPair3 > idxPair0);
+		assert(idxCa > idxPair3 && idxPin > idxCa);
+		assert(findVerb(io.verbs, 4u, rdna4hda::kAtiVerbSetRampRate, 180u) < 0);
+		assert(findVerb(io.verbs, 5u, rdna4hda::kAtiVerbSetHbrControl, 0u) < 0);
+	}
+}
+
 } // namespace
 
 int main() {
@@ -583,6 +706,7 @@ int main() {
 	testBdlAndStream();
 	testMultiSkuStreamIndex();
 	testBadLayoutsAndStatus();
+	testAmdPinInitAndRouteVerbOrdering();
 	printf("hda_controller_test: PASS\n");
 	return 0;
 }

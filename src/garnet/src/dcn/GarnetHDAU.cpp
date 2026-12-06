@@ -265,6 +265,7 @@ bool GarnetHDAU::initCodec() {
 		        (unsigned)r.err, r.detail);
 		return false;
 	}
+	(void)fCtl.initAmdPins(fTopo);
 	HDA_LOG("codec addr=%u vendor=%#x afg=%u cvts=%u pins=%u\n",
 	        fTopo.codecAddr, fTopo.vendorId, fTopo.afgNid,
 	        fTopo.converterCount, fTopo.pinCount);
@@ -329,39 +330,11 @@ bool GarnetHDAU::configureFormatLocked(uint32_t rateHz, uint32_t channels,
 	route.presence = presence;
 	fRoute = route;
 	fRouteValid = true;
-	if ((fTopo.vendorId >> 16) == 0x1002u) {
-		const uint16_t ca = rdna4hda::ceaSpeakerAllocation(channels);
-		(void)fCtl.command(fTopo.codecAddr, route.cvtNid,
-		                   rdna4hda::kAtiVerbSetRampRate, 180u, nullptr);
+	if (rdna4hda::isAmdCodec(fTopo)) {
+		const bool singleSlot = rdna4hda::isAmdSingleSlotCodec(fTopo);
+		uint32_t caRb = 0u, modeRb = 0u, slot0Rb = 0u, slot1Rb = 0u, hbrRb = 0u;
 		(void)fCtl.command(fTopo.codecAddr, route.pinNid,
-		                   rdna4hda::kAtiVerbSetChannelAllocation, ca, nullptr);
-		(void)fCtl.command(fTopo.codecAddr, route.pinNid,
-		                   rdna4hda::kAtiVerbSetDownmixInfo, 0u, nullptr);
-		// Rev3+ codecs use one HDMI slot per stream channel. Older parts
-		// pair two slots, so keep both mappings available.
-		const bool singleSlot = (fTopo.revisionId & 0xFF00u) >= 0x0300u;
-		(void)fCtl.command(fTopo.codecAddr, route.pinNid,
-		                   rdna4hda::kAtiVerbSetMultichannelMode,
-		                   static_cast<uint16_t>(singleSlot
-		                                             ? rdna4hda::kAtiMultichannelSingle
-		                                             : rdna4hda::kAtiMultichannelPaired),
-		                   nullptr);
-		if (singleSlot) {
-			for (uint32_t slot = 0u; slot < 8u; ++slot) {
-				(void)fCtl.command(fTopo.codecAddr, route.pinNid,
-				                   rdna4hda::atiSlotVerb(slot, true),
-				                   rdna4hda::atiSlotPayload(slot, channels, true),
-				                   nullptr);
-			}
-		} else {
-			for (uint32_t pair = 0u; pair < 4u; ++pair) {
-				(void)fCtl.command(fTopo.codecAddr, route.pinNid,
-				                   rdna4hda::atiSlotVerb(pair, false),
-				                   rdna4hda::atiSlotPayload(pair, channels, false),
-				                   nullptr);
-			}
-		}
-		uint32_t modeRb = 0u, slot0Rb = 0u, slot1Rb = 0u;
+		                   rdna4hda::kAtiVerbGetChannelAllocation, 0u, &caRb);
 		(void)fCtl.command(fTopo.codecAddr, route.pinNid,
 		                   rdna4hda::kAtiVerbGetMultichannelMode, 0u, &modeRb);
 		(void)fCtl.command(fTopo.codecAddr, route.pinNid,
@@ -370,9 +343,11 @@ bool GarnetHDAU::configureFormatLocked(uint32_t rateHz, uint32_t channels,
 		                   singleSlot ? rdna4hda::kAtiVerbGetMultichannel1
 		                              : rdna4hda::kAtiVerbGetMultichannel23,
 		                   0u, &slot1Rb);
-		HDA_LOG("ati-slots pin=%u rev=%#x single=%u ca=%#x mode=%#x slot0=%#x slot1=%#x\n",
-		        route.pinNid, fTopo.revisionId, singleSlot ? 1u : 0u, ca,
-		        modeRb, slot0Rb, slot1Rb);
+		(void)fCtl.command(fTopo.codecAddr, route.pinNid,
+		                   rdna4hda::kAtiVerbGetHbrControl, 0u, &hbrRb);
+		HDA_LOG("ati-slots pin=%u rev=%#x single=%u ca=%#x mode=%#x slot0=%#x slot1=%#x hbr=%#x\n",
+		        route.pinNid, fTopo.revisionId, singleSlot ? 1u : 0u, caRb,
+		        modeRb, slot0Rb, slot1Rb, hbrRb);
 	}
 	fSampleRate = rateHz;
 	fChannels = channels;
@@ -688,6 +663,7 @@ bool GarnetHDAU::userStart(const struct garnet_hda_start *request,
 		    codecMask == 0u ||
 		    !fCtl.initCommandRings(fCmdPhys, fCmdPhys + kRirbOffset, fCorb, fRirb).ok() ||
 		    !fCtl.discoverTopology(&fTopo, codecMask).ok() ||
+		    !fCtl.initAmdPins(fTopo).ok() ||
 		    !configureFormatLocked(request->sample_rate_hz, request->channels,
 		                           request->bits_per_sample, hint)) {
 			fCodecMask = codecMask;
@@ -934,7 +910,9 @@ IOReturn GarnetHDAU::setPowerState(unsigned long powerStateOrdinal,
 			(void)fCtl.initCommandRings(fCmdPhys, fCmdPhys + kRirbOffset,
 			                            fCorb, fRirb);
 			if (fCodecMask != 0u) {
-				(void)fCtl.discoverTopology(&fTopo, fCodecMask);
+				if (fCtl.discoverTopology(&fTopo, fCodecMask).ok()) {
+					(void)fCtl.initAmdPins(fTopo);
+				}
 			}
 			fRouteValid = false;
 			fSuspended = false;

@@ -190,6 +190,11 @@ bool garnet_audio_parse_env_opt_out(const char *env_val);
 bool garnet_audio_is_garnet_framebuffer_class(const char *class_name);
 bool garnet_audio_is_rdna4_pci_ids(uint32_t vendor_id, uint32_t device_id);
 
+void garnet_audio_ddcci_encode_get_vcp(uint8_t vcp_code, uint8_t out[5]);
+void garnet_audio_ddcci_encode_set_vcp(uint8_t vcp_code, uint16_t value, uint8_t out[7]);
+bool garnet_audio_ddcci_decode_vcp_reply(const uint8_t *buf, size_t len, uint8_t expected_vcp,
+                                         uint16_t *out_cur, uint16_t *out_max);
+
 float garnet_audio_scalar_to_db(float scalar, float min_db, float max_db);
 float garnet_audio_db_to_scalar(float db, float min_db, float max_db);
 uint32_t garnet_audio_scalar_to_vcp(float scalar, uint32_t vcp_min, uint32_t vcp_max);

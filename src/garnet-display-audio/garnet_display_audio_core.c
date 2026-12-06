@@ -260,6 +260,64 @@ bool garnet_audio_is_rdna4_pci_ids(uint32_t vendor_id, uint32_t device_id) {
 	       (device_id >= 0x7590u && device_id <= 0x759Fu);
 }
 
+static uint8_t ddcci_xor_checksum(uint8_t seed, const uint8_t *buf, size_t len) {
+	uint8_t chk = seed;
+	for (size_t i = 0u; i < len; ++i) {
+		chk ^= buf[i];
+	}
+	return chk;
+}
+
+void garnet_audio_ddcci_encode_get_vcp(uint8_t vcp_code, uint8_t out[5]) {
+	if (out == NULL) {
+		return;
+	}
+	out[0] = 0x51u;
+	out[1] = 0x82u;
+	out[2] = 0x01u;
+	out[3] = vcp_code;
+	out[4] = ddcci_xor_checksum(0x6Eu, out, 4u);
+}
+
+void garnet_audio_ddcci_encode_set_vcp(uint8_t vcp_code, uint16_t value, uint8_t out[7]) {
+	if (out == NULL) {
+		return;
+	}
+	out[0] = 0x51u;
+	out[1] = 0x84u;
+	out[2] = 0x03u;
+	out[3] = vcp_code;
+	out[4] = (uint8_t)((value >> 8) & 0xFFu);
+	out[5] = (uint8_t)(value & 0xFFu);
+	out[6] = ddcci_xor_checksum(0x6Eu, out, 6u);
+}
+
+bool garnet_audio_ddcci_decode_vcp_reply(const uint8_t *buf, size_t len, uint8_t expected_vcp,
+                                         uint16_t *out_cur, uint16_t *out_max) {
+	if (buf == NULL || len < 11u) {
+		return false;
+	}
+	if (buf[0] != 0x6Eu || buf[1] != 0x88u || buf[2] != 0x02u || buf[3] != 0x00u ||
+	    buf[4] != expected_vcp) {
+		return false;
+	}
+	if (buf[10] != ddcci_xor_checksum(0x50u, buf, 10u)) {
+		return false;
+	}
+	const uint16_t max_val = (uint16_t)(((uint16_t)buf[6] << 8) | buf[7]);
+	const uint16_t cur_val = (uint16_t)(((uint16_t)buf[8] << 8) | buf[9]);
+	if (max_val == 0u || cur_val > max_val) {
+		return false;
+	}
+	if (out_cur != NULL) {
+		*out_cur = cur_val;
+	}
+	if (out_max != NULL) {
+		*out_max = max_val;
+	}
+	return true;
+}
+
 float garnet_audio_scalar_to_db(float scalar, float min_db, float max_db) {
 	if (isnan(min_db) || isnan(max_db) || max_db <= min_db) {
 		min_db = GARNET_AUDIO_DEFAULT_MIN_DB;

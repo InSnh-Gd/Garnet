@@ -699,6 +699,78 @@ static void test_eld_monitor_name_fallback(void) {
 	g_tests_passed++;
 }
 
+static void test_ddcci_vcp_framing_and_reply_decode(void) {
+	alloc_trap_begin();
+
+	uint8_t get62[5];
+	garnet_audio_ddcci_encode_get_vcp(GARNET_AUDIO_VCP_SPEAKER_VOLUME, get62);
+	assert(get62[0] == 0x51u && get62[1] == 0x82u && get62[2] == 0x01u && get62[3] == 0x62u);
+	assert(get62[4] == (uint8_t)(0x6Eu ^ 0x51u ^ 0x82u ^ 0x01u ^ 0x62u));
+
+	uint8_t set62[7];
+	garnet_audio_ddcci_encode_set_vcp(GARNET_AUDIO_VCP_SPEAKER_VOLUME, 75u, set62);
+	assert(set62[0] == 0x51u && set62[1] == 0x84u && set62[2] == 0x03u && set62[3] == 0x62u);
+	assert(set62[4] == 0x00u && set62[5] == 75u);
+	assert(set62[6] == (uint8_t)(0x6Eu ^ 0x51u ^ 0x84u ^ 0x03u ^ 0x62u ^ 0x00u ^ 75u));
+
+	/* Valid VCP 0x62 reply: max=100, cur=75. */
+	uint8_t rep[11] = { 0x6Eu, 0x88u, 0x02u, 0x00u, 0x62u, 0x00u, 0x00u, 0x64u, 0x00u, 0x4Bu, 0x00u };
+	uint8_t chk = 0x50u;
+	for (size_t i = 0u; i < 10u; ++i) {
+		chk ^= rep[i];
+	}
+	rep[10] = chk;
+	uint16_t cur = 0u, maxv = 0u;
+	assert(garnet_audio_ddcci_decode_vcp_reply(rep, sizeof(rep), 0x62u, &cur, &maxv));
+	assert(cur == 75u && maxv == 100u);
+
+	/* Valid VCP 0x8D unmuted reply: max=2, cur=2. */
+	uint8_t rep8d[11] = { 0x6Eu, 0x88u, 0x02u, 0x00u, 0x8Du, 0x01u, 0x00u, 0x02u, 0x00u, 0x02u, 0x00u };
+	chk = 0x50u;
+	for (size_t i = 0u; i < 10u; ++i) {
+		chk ^= rep8d[i];
+	}
+	rep8d[10] = chk;
+	assert(garnet_audio_ddcci_decode_vcp_reply(rep8d, sizeof(rep8d), 0x8Du, &cur, NULL));
+	assert(cur == GARNET_AUDIO_VCP_MUTE_OFF);
+
+	/* Unsupported VCP reply (resultCode=1) must fail closed so mute falls back to 0x62=0. */
+	rep8d[3] = 0x01u;
+	chk = 0x50u;
+	for (size_t i = 0u; i < 10u; ++i) {
+		chk ^= rep8d[i];
+	}
+	rep8d[10] = chk;
+	assert(!garnet_audio_ddcci_decode_vcp_reply(rep8d, sizeof(rep8d), 0x8Du, &cur, NULL));
+
+	/* Bad checksum, mismatched VCP, truncated reply, zero max, and cur > max fail closed. */
+	rep[10] ^= 0x01u;
+	assert(!garnet_audio_ddcci_decode_vcp_reply(rep, sizeof(rep), 0x62u, &cur, &maxv));
+	rep[10] ^= 0x01u;
+	assert(!garnet_audio_ddcci_decode_vcp_reply(rep, sizeof(rep), 0x10u, &cur, &maxv));
+	assert(!garnet_audio_ddcci_decode_vcp_reply(rep, 10u, 0x62u, &cur, &maxv));
+
+	rep[7] = 0x00u; /* max=0 */
+	chk = 0x50u;
+	for (size_t i = 0u; i < 10u; ++i) {
+		chk ^= rep[i];
+	}
+	rep[10] = chk;
+	assert(!garnet_audio_ddcci_decode_vcp_reply(rep, sizeof(rep), 0x62u, &cur, &maxv));
+
+	rep[7] = 0x32u; /* max=50 < cur=75 */
+	chk = 0x50u;
+	for (size_t i = 0u; i < 10u; ++i) {
+		chk ^= rep[i];
+	}
+	rep[10] = chk;
+	assert(!garnet_audio_ddcci_decode_vcp_reply(rep, sizeof(rep), 0x62u, &cur, &maxv));
+	assert(!garnet_audio_ddcci_decode_vcp_reply(NULL, sizeof(rep), 0x62u, &cur, &maxv));
+
+	assert(alloc_trap_end() == 0u);
+	g_tests_passed++;
+}
+
 int main(void) {
 	test_scalar_db_vcp_roundtrip();
 	test_vcp_8d_mute_and_volume_up_unmute();
@@ -710,6 +782,7 @@ int main(void) {
 	test_rt_ring_and_zero_alloc_invariants();
 	test_format_change_utf8_truncation_and_gpu_filter();
 	test_eld_monitor_name_fallback();
+	test_ddcci_vcp_framing_and_reply_decode();
 
 	printf("garnet-display-audio: %d/%d test suites passed\n", g_tests_passed, g_tests_passed);
 	return 0;

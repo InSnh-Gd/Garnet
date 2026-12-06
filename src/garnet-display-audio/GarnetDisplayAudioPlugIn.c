@@ -599,6 +599,9 @@ static bool is_garnet_display_service(io_service_t display_service) {
 	return matched;
 }
 
+static bool read_ddcci_vcp_via_i2c(io_service_t display_service, uint8_t vcp_code,
+                                   uint16_t *out_cur, uint16_t *out_max);
+
 static size_t discover_eligible_displays(struct garnet_audio_display_desc *out_descs,
                                          size_t max_descs) {
 	size_t found = 0u;
@@ -671,14 +674,28 @@ static size_t discover_eligible_displays(struct garnet_audio_display_desc *out_d
 			}
 		} else if (d->hda_endpoint_id != UINT32_MAX &&
 		           d->max_channels >= GARNET_AUDIO_MIN_CHANNELS) {
-			/* Full SIP BootKC mode omits IODisplayParameterHandler; expose active
-			 * GarnetHDAU DP/HDMI endpoints and route volume/mute via IOI2CInterface. */
+			/* Full SIP BootKC omits IODisplayParameterHandler; expose active
+			 * GarnetHDAU DP/HDMI endpoints and probe VCP 0x62 / 0x8D over IOI2CInterface. */
 			d->supports_speaker_volume = true;
 			d->vcp_min = 0u;
 			d->vcp_max = 100u;
 			d->vcp_current = 50u;
-			d->supports_mute_vcp = true;
+			d->supports_mute_vcp = false;
 			d->initial_muted = false;
+
+			uint16_t cur62 = 0u, max62 = 0u;
+			if (read_ddcci_vcp_via_i2c(svc, GARNET_AUDIO_VCP_SPEAKER_VOLUME, &cur62, &max62)) {
+				d->vcp_max = max62;
+				d->vcp_current = cur62;
+			}
+			uint16_t cur8d = 0u;
+			if (read_ddcci_vcp_via_i2c(svc, GARNET_AUDIO_VCP_MUTE, &cur8d, NULL)) {
+				const uint8_t low = (uint8_t)(cur8d & 0xFFu);
+				if (low == GARNET_AUDIO_VCP_MUTE_ON || low == GARNET_AUDIO_VCP_MUTE_OFF) {
+					d->supports_mute_vcp = true;
+					d->initial_muted = (low == GARNET_AUDIO_VCP_MUTE_ON);
+				}
+			}
 			found++;
 		}
 
@@ -692,48 +709,80 @@ static size_t discover_eligible_displays(struct garnet_audio_display_desc *out_d
 	return found;
 }
 
-static bool send_ddcci_vcp_via_i2c(io_service_t display_service, uint8_t vcp_code, uint16_t value) {
+static IOI2CConnectRef open_display_i2c_connect(io_service_t display_service) {
 	io_registry_entry_t fb = find_ancestor_framebuffer(display_service);
 	if (fb == IO_OBJECT_NULL) {
-		return false;
+		return NULL;
 	}
 
 	IOItemCount bus_count = 0u;
 	if (IOFBGetI2CInterfaceCount(fb, &bus_count) != KERN_SUCCESS || bus_count == 0u) {
 		IOObjectRelease(fb);
-		return false;
+		return NULL;
 	}
 
 	io_service_t i2c_svc = IO_OBJECT_NULL;
 	if (IOFBCopyI2CInterfaceForBus(fb, 0u, &i2c_svc) != KERN_SUCCESS ||
 	    i2c_svc == IO_OBJECT_NULL) {
 		IOObjectRelease(fb);
-		return false;
+		return NULL;
 	}
 	IOObjectRelease(fb);
 
 	IOI2CConnectRef connect = NULL;
-	if (IOI2CInterfaceOpen(i2c_svc, kNilOptions, &connect) != KERN_SUCCESS || connect == NULL) {
-		IOObjectRelease(i2c_svc);
-		return false;
+	if (IOI2CInterfaceOpen(i2c_svc, kNilOptions, &connect) != KERN_SUCCESS) {
+		connect = NULL;
 	}
 	IOObjectRelease(i2c_svc);
+	return connect;
+}
 
-	/* VESA DDC/CI 1.1 Set VCP Feature (0x03) frame to slave 0x6E. */
-	uint8_t payload[7] = {
-		0x51u,
-		0x84u,
-		0x03u,
-		vcp_code,
-		(uint8_t)((value >> 8) & 0xFFu),
-		(uint8_t)(value & 0xFFu),
-		0x00u,
-	};
-	uint8_t chk = 0x6Eu;
-	for (size_t i = 0u; i < 6u; ++i) {
-		chk ^= payload[i];
+static bool read_ddcci_vcp_via_i2c(io_service_t display_service, uint8_t vcp_code,
+                                   uint16_t *out_cur, uint16_t *out_max) {
+	IOI2CConnectRef connect = open_display_i2c_connect(display_service);
+	if (connect == NULL) {
+		return false;
 	}
-	payload[6] = chk;
+
+	uint8_t tx[5];
+	uint8_t rx[16];
+	memset(rx, 0, sizeof(rx));
+	garnet_audio_ddcci_encode_get_vcp(vcp_code, tx);
+
+	IOI2CRequest req;
+	memset(&req, 0, sizeof(req));
+	req.commFlags = 0u;
+	req.sendAddress = 0x6Eu;
+	req.sendTransactionType = kIOI2CSimpleTransactionType;
+	req.sendBuffer = (vm_address_t)tx;
+	req.sendBytes = (UInt32)sizeof(tx);
+	req.replyAddress = 0x6Fu;
+	req.replyTransactionType = kIOI2CDDCciReplyTransactionType;
+	req.replyBuffer = (vm_address_t)rx;
+	req.replyBytes = (UInt32)sizeof(rx);
+	const uint64_t delay_ns = 40ull * NSEC_PER_MSEC;
+	req.minReplyDelay = (g_timebase.numer != 0u)
+	                        ? (delay_ns * (uint64_t)g_timebase.denom) / (uint64_t)g_timebase.numer
+	                        : delay_ns;
+
+	const kern_return_t kr = IOI2CSendRequest(connect, kNilOptions, &req);
+	IOI2CInterfaceClose(connect, kNilOptions);
+	if (kr != KERN_SUCCESS || req.result != KERN_SUCCESS) {
+		return false;
+	}
+	const size_t reply_len =
+	    (req.replyBytes <= sizeof(rx)) ? (size_t)req.replyBytes : sizeof(rx);
+	return garnet_audio_ddcci_decode_vcp_reply(rx, reply_len, vcp_code, out_cur, out_max);
+}
+
+static bool send_ddcci_vcp_via_i2c(io_service_t display_service, uint8_t vcp_code, uint16_t value) {
+	IOI2CConnectRef connect = open_display_i2c_connect(display_service);
+	if (connect == NULL) {
+		return false;
+	}
+
+	uint8_t payload[7];
+	garnet_audio_ddcci_encode_set_vcp(vcp_code, value, payload);
 
 	IOI2CRequest req;
 	memset(&req, 0, sizeof(req));
