@@ -1,14 +1,21 @@
 # Metal compatibility checks
 
-## Quick start (host offline tests & macOS fixtures)
+## Quick start (host offline tests and macOS fixtures)
 
 All `GarnetMetal` tests, fixtures, and runners live under `src/garnet-metal/tests/`:
 
 ```sh
-# Offline host C11 (ASan+UBSan), assembled-device source-pin, and Python suites (no GPU):
+# Run all five offline suites (no GPU): core, pm4, host, assembled, and py
 make -C src/garnet-metal/tests all
 
-# Standalone macOS Objective-C mock/VM fixtures (replaces individual thin test-*.sh wrappers):
+# Or run individual offline suites:
+make -C src/garnet-metal/tests core       # 15 pure C11 core/* suites against mock_vk_device (ASan+UBSan)
+make -C src/garnet-metal/tests pm4        # GFX12 compute and WS2D PM4 fast-path suite (test_pm4_fastpath)
+make -C src/garnet-metal/tests host       # 56 pure C11 unit and contract suites (NOARG_TESTS + SRCDIR_TESTS)
+make -C src/garnet-metal/tests assembled  # GarnetDevice.m assembly + 4 assembled suites + test-gl-surface
+make -C src/garnet-metal/tests py         # Python runner, reflection, present-capture, objc-direct, and recovery checks
+
+# Standalone macOS Objective-C mock/VM fixtures:
 bash src/garnet-metal/tests/run-metal-test.sh [--vk-inc DIR] [--iokit] [--quartz] \
   TEST_NAME OUTPUT_DIR [-- TEST_ARGS...]
 ```
@@ -41,19 +48,9 @@ lifecycle fixtures, test both `-O0` and `-O2`: temporary Objective-C owners are 
 before weak-reference/accounting assertions, and C factories used by weak lifetime
 checks declare retained returns.
 
----
-
 ## Compositor and WindowServer diagnostics
 
-`test-compositor-observation.m` verifies read-only compositor diagnostics
-and cached policy fields. Compile it with Foundation on x86_64 macOS. It must
-print `COMPOSITOR_OBSERVATION_PASS gpu_execution=0 server_callbacks_tested=0`
-and does not invoke WindowServer-only CoreDisplay accessors. In a live
-WindowServer session, the observer logs the cached policy and main display
-accelerator on the main queue at 3 and 15 seconds after device creation without
-changing policy, mutating framework memory, or submitting GPU work.
-
-`test-ca-sw-flatten.m` separately diagnoses the QuartzCore software compositor
+`test-ca-sw-flatten.m` diagnoses the QuartzCore software compositor
 assertion seen at desktop login on macOS 26.x (`25G332`). It loads no Garnet
 bundle and submits no GPU work. Compile it with Foundation, QuartzCore, and
 CoreGraphics. On the supported QuartzCore image, `--raw` aborts at
@@ -281,17 +278,17 @@ eight Shared/Private/null-slot/resource-selection dispatches and all guards
 remain. The analysis VM passes 2D/array on both endpoints and cube/cube-array
 on the candidate. Cube references remain compile/capture evidence only.
 
-The null reflection runner consumes prebuilt `fixtures/null-shapes-abi9.spv`
-and `fixtures/null-shapes-invalid.spv`; it needs no assembler at runtime. To
-regenerate them during development from the checked-in assembly:
+The null reflection runner consumes `.spv` binaries assembled from the checked-in
+`fixtures/null-shapes-abi9.spvasm` and `fixtures/null-shapes-invalid.spvasm` files.
+Assemble them with `spirv-as` before running `test-null-shape-reflection.c`:
 
 ```sh
 cd src/garnet-metal/tests
 spirv-as --target-env vulkan1.2 fixtures/null-shapes-abi9.spvasm \
-  -o fixtures/null-shapes-abi9.spv
+  -o "$TMPDIR/null-shapes-abi9.spv"
 spirv-as --target-env vulkan1.2 fixtures/null-shapes-invalid.spvasm \
-  -o fixtures/null-shapes-invalid.spv
-spirv-val --target-env vulkan1.2 fixtures/null-shapes-abi9.spv
+  -o "$TMPDIR/null-shapes-invalid.spv"
+spirv-val --target-env vulkan1.2 "$TMPDIR/null-shapes-abi9.spv"
 ```
 
 The valid fixture passes Vulkan 1.2 validation. The malformed multisample-1D
@@ -373,11 +370,11 @@ consumers, dropped application references and 128 unrelated live samplers.
 `arguments-layout` checks layouts and setter boundaries (`gpu_execution=0`);
 `arguments-dispatch` checks writes and guard regions on the GPU. Reflection and
 stitching cases inspect compiler metadata without submitting commands. Archive
-modes check rejection; `archive-fallback` additionally compiles source in the
+modes check rejection; `archive-fallback` also compiles source in the
 same process and checks cold/warm dispatch output. NoCopy probes preserve the
 read-only write gate; never set `RDNA4_TEST_RO_GPU_WRITE=1`.
 
-The reference argument checks run eight layouts and fourteen valid A7 cases.
+The reference argument checks run eight layouts and fourteen valid encoder cases.
 Four exploratory `bulk.*` calls pass mixed types or missing IDs to Apple's
 encoder and abort under `MTL_ERROR_MODE=assert`; they are not valid reference
 operations. The RDNA4 eighteen-case survey still tests their atomic rejection.
@@ -517,9 +514,7 @@ shaders and repaints only 64 pixels through the original pipeline object while
 RGBA16Float IOSurface (2816-byte stride): off by default, bounded to 2 snapshots
 per geometry and 64 MiB per process, skipping display surfaces and writing on its
 own queue. `/private/var/tmp/garnet-observe` (root-owned) recreates CRC/frame
-trace markers and `/private/tmp/garnet-surfaces` after boot cleanup;
-`tools/rdna4/tests/render-observe-test.sh` checks two simulated boots and symlink
-refusal.
+trace markers and `/private/tmp/garnet-surfaces` after boot cleanup.
 
 For a short desktop interaction trace, the optional `/private/tmp/garnet-cblog`
 log records command-buffer submission (`S`), retired path-(b) host copies (`W`),
@@ -588,21 +583,20 @@ and readback for BGRA8 1446x1250/5824, RGBA16Float 330x1507/2816 and A8
 1698x1248/1792 via the VM IOSurface copy path.
 
 Automatic-heap sizing, backing, aliasing and GPU checks are documented in
-`docs/rdna4/automatic-heaps.md`. `run-metal-test.sh test-heap-execution` uses simulated Vulkan;
-`test-heap-gpu.sh` builds a GPU data oracle (`--reference` / candidate), both run
-serially in the existing VM.
+`docs/rdna4/automatic-heaps.md`. `run-metal-test.sh test-heap-execution` uses simulated Vulkan,
+and `run-metal-test.sh test-heap-gpu` builds `test-heap-gpu.m` as a GPU data oracle
+(`--reference` / candidate); run both serially in the existing VM.
 
 **Live target mode.** Only after offline/VM validation and explicit installation
 approval, use `run-compatibility.py` with `live` on the target bench. Live mode
-rejects mock and VM selection, requires PCI `1002:7590`, requires the native-kext
+rejects mock and VM selection, requires a supported RDNA 4 GPU (`1002:7590`,
+`1002:7550`, or non-kicker `1002:7551`), requires the native-kext
 ABI handshake and rejects software/VM backend names in logs (`reflection-only`
 passes do not count as live GPU execution). Both large-addressing groups reject
 VM mode before opening a bundle or creating output and await hardware validation.
 The VM's CPU `machdep.cpu.features` must contain `VMM` (`kern.hv_vmm_present`
 does not reliably identify this VM); keep VM tests serial and never passthrough
-the RX 9060 XT into the analysis VM.
-
----
+the RDNA 4 GPU into the analysis VM.
 
 ## Standalone OpenGL-on-Metal surface bridge (`host-cpu`)
 
@@ -616,8 +610,6 @@ source pins on the assembled `GarnetDevice.m` output (`supportsUnalignedVertexFe
 Run on the dev host after assembling `GarnetDevice.m` with `assemble-device.py`;
 it validates CPU invariants and source wiring rather than live macOS WindowServer
 or OpenGL runtime execution.
-
----
 
 ## Hardware tessellation (`offline-metadata` and `live`)
 
@@ -674,11 +666,11 @@ culling, zero-CP patches, and negative validation checks):
 clang -arch x86_64 -fobjc-arc -O2 -Wall -Wextra -Werror \
   -framework Foundation -framework Metal \
   src/garnet-metal/tests/test-tessellation.m -o "$TMPDIR/test-tessellation"
-sudo RDNA4M_ALLOW=1 RDNA4M_TEST_INPROC=1 RDNA4M_TEST_USERCACHE="$TMPDIR/xlcache" \
+sudo GARNET_ALLOW=1 GARNET_TEST_USERCACHE="$TMPDIR/xlcache" \
   "$TMPDIR/test-tessellation" /path/to/GarnetMetal.bundle
 ```
 
-## Indirect Command Buffers
+## Indirect command buffers
 
 Offline SPIR-V expander generator validation and host-only transaction semantics
 (no Vulkan headers or GPU submission required for `test-icb-transactions.m`):
@@ -714,14 +706,14 @@ clang -arch x86_64 -fobjc-arc -O2 -Wall -Wextra -Werror \
   src/garnet-metal/tests/test-icb-lifecycle.m -o "$TMPDIR/test-icb-lifecycle-o2"
 
 for b in test-icb test-icb-gpu test-icb-lifecycle-o0 test-icb-lifecycle-o2; do
-  sudo RDNA4M_ALLOW=1 RDNA4M_TEST_INPROC=1 RDNA4M_TEST_USERCACHE="$TMPDIR/xlcache" \
+  sudo GARNET_ALLOW=1 GARNET_TEST_USERCACHE="$TMPDIR/xlcache" \
     "$TMPDIR/$b" /path/to/GarnetMetal.bundle
 done
 ```
 
-## Metal 2 Formats, MSL 2.1, and Limits
+## Metal 2 formats, MSL 2.1, and limits
 
-Host pure-C checks for occlusion 256 KiB boundary (`L20`), depth/stencil target
+Host pure-C checks for the 256 KiB occlusion boundary, depth/stencil target
 validation, integer clears/formats, texture descriptors, Wave32 `threadExecutionWidth`,
 and Mac2 feature sets / capability source pins (`make -C src/garnet-metal/tests host assembled`):
 
@@ -748,12 +740,12 @@ Live RX 9060 XT Objective-C verification suites (build with Xcode CLT on macOS):
 for t in test-metal2-formats-render test-metal2-msl-probe test-metal2-limits; do
   clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Foundation -framework Metal \
     "src/garnet-metal/tests/$t.m" -o "$TMPDIR/$t"
-  sudo RDNA4M_ALLOW=1 RDNA4M_TEST_INPROC=1 RDNA4M_TEST_USERCACHE="$TMPDIR/xlcache" \
+  sudo GARNET_ALLOW=1 GARNET_TEST_USERCACHE="$TMPDIR/xlcache" \
     "$TMPDIR/$t" /path/to/GarnetMetal.bundle
 done
 ```
 
-## Metal 3 Texture Swizzle and Placement Heaps
+## Metal 3 texture swizzle and placement heaps
 
 Host pure-C checks (`host-cpu`, ASan + UBSan) cover swizzle composition
 (including parent/view composition, `Zero`/`One` constants, `BGRA`, `A8Unorm`,
@@ -785,12 +777,12 @@ clang -arch x86_64 -fobjc-arc -O2 -Wall -Wextra -Werror \
   src/garnet-metal/tests/test-metal3-placement-heap.m -o "$TMPDIR/test-metal3-placement-heap-o2"
 
 for b in test-metal3-swizzle test-metal3-placement-heap-o0 test-metal3-placement-heap-o2; do
-  sudo RDNA4M_ALLOW=1 RDNA4M_TEST_INPROC=1 RDNA4M_TEST_USERCACHE="$TMPDIR/xlcache" \
+  sudo GARNET_ALLOW=1 GARNET_TEST_USERCACHE="$TMPDIR/xlcache" \
     "$TMPDIR/$b" /path/to/GarnetMetal.bundle
 done
 ```
 
-## Metal 3 Barycentrics/Pull-Model, Counters/Amp, MSL 3 Atomics, Binary Archives, I/O Queue, and Residency Sets
+## Metal 3 barycentrics, counters, MSL 3 atomics, binary archives, I/O queue, and residency sets
 
 Host pure-C suites (`host-cpu`, run via `make -C src/garnet-metal/tests host`
 under Clang ASan + UBSan) cover timestamp counter sampling & vertex amplification
@@ -851,12 +843,12 @@ for b in test-metal3-bary-pull test-metal3-counters-amp test-metal3-msl3-atomics
          test-metal3-binary-archive-O0 test-metal3-binary-archive-O2 \
          test-metal3-io-queue-O0 test-metal3-io-queue-O2 \
          test-metal3-residency-set-O0 test-metal3-residency-set-O2; do
-  sudo RDNA4M_ALLOW=1 RDNA4M_TEST_INPROC=1 RDNA4M_TEST_USERCACHE="$TMPDIR/xlcache" \
+  sudo GARNET_ALLOW=1 GARNET_TEST_USERCACHE="$TMPDIR/xlcache" \
     "$TMPDIR/$b" /path/to/GarnetMetal.bundle
 done
 ```
 
-## Metal 3 Compute ICBs, Sparse/PRT Textures, and Ray Tracing Acceleration Structures
+## Metal 3 compute ICBs, sparse/PRT textures, and ray tracing acceleration structures
 
 Host pure-C suites (`host-cpu`, run via `make -C src/garnet-metal/tests host`
 under Clang ASan + UBSan) cover compute ICB 640-byte ABI, command validation,
@@ -911,12 +903,12 @@ done
 
 for b in test-metal3-compute-icb test-metal3-sparse-prt \
          test-metal3-rt-accel-O0 test-metal3-rt-accel-O2; do
-  sudo RDNA4M_ALLOW=1 RDNA4M_TEST_INPROC=1 RDNA4M_TEST_USERCACHE="$TMPDIR/xlcache" \
+  sudo GARNET_ALLOW=1 GARNET_TEST_USERCACHE="$TMPDIR/xlcache" \
     "$TMPDIR/$b" /path/to/GarnetMetal.bundle
 done
 ```
 
-## Metal 3 Dynamic Libraries & Visible Function Tables
+## Metal 3 dynamic libraries and visible function tables
 
 Host pure-C suite (`host-cpu`, run via `make -C src/garnet-metal/tests host`
 under Clang ASan + UBSan) validates the `.grdl`
@@ -956,12 +948,12 @@ done
 
 for b in test-metal3-dynamic-lib-O0 test-metal3-dynamic-lib-O2 \
          test-metal3-function-tables-O0 test-metal3-function-tables-O2; do
-  sudo RDNA4M_ALLOW=1 RDNA4M_TEST_INPROC=1 RDNA4M_TEST_USERCACHE="$TMPDIR/xlcache" \
+  sudo GARNET_ALLOW=1 GARNET_TEST_USERCACHE="$TMPDIR/xlcache" \
     "$TMPDIR/$b" /path/to/GarnetMetal.bundle
 done
 ```
 
-## Metal 3 Mesh Shaders & Ray Tracing Runtime / IFT
+## Metal 3 mesh shaders and ray tracing runtime / IFT
 
 Host pure-C suites (`host-cpu`, run via `make -C src/garnet-metal/tests host`
 under Clang ASan + UBSan) validate mesh descriptor/threadgroup/emulated-payload
@@ -1005,7 +997,7 @@ done
 
 for b in test-metal3-mesh-shaders \
          test-metal3-raytracing-O0 test-metal3-raytracing-O2; do
-  sudo RDNA4M_ALLOW=1 RDNA4M_TEST_INPROC=1 RDNA4M_TEST_USERCACHE="$TMPDIR/xlcache" \
+  sudo GARNET_ALLOW=1 GARNET_TEST_USERCACHE="$TMPDIR/xlcache" \
     "$TMPDIR/$b" /path/to/GarnetMetal.bundle
 done
 ```

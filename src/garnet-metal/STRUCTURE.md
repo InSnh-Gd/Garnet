@@ -1,34 +1,58 @@
-# GarnetMetal Architecture & File Layout
+# GarnetMetal architecture and file layout
 
-`GarnetMetal.bundle` is split into two distinct architectural layers:
+`GarnetMetal.bundle` separates its runtime into three parts:
 
-1. **Pure C11 Core (`core/gm_*.{h,c}`)** — Platform-independent runtime logic compiled with `-std=c11 -Wall -Wextra -Werror -fvisibility=hidden` and zero Objective-C or Cocoa/Foundation dependencies. Every C11 core module compiles and runs offline on Linux under AddressSanitizer and UndefinedBehaviorSanitizer against the deterministic mock Vulkan driver (`tests/mock_vk_device.{h,c}`).
-2. **Thin Objective-C ABI Shell (`garnet_*.m`) + Native Metal 3/4/RT/MetalFX Units** — Slim Cocoa/Metal selector dispatchers translating Apple's Objective-C Metal protocol calls directly into flat C11 core structs and preserving the `RDNA4R` runtime facade consumed by the native Metal 3/4, Ray Tracing, MetalFX/FSR3, ICB, IOQueue, Dynamic Library/VFT, and Argument Buffer modules.
+1. Pure C11 core (`core/gm_*.{h,c}`): 20 `.c` and 22 `.h` files compiled with `-std=c11 -Wall -Wextra -Werror -fvisibility=hidden` and zero Objective-C or Cocoa/Foundation dependencies. Every C11 core module compiles and runs offline on Linux under AddressSanitizer and UndefinedBehaviorSanitizer against the mock Vulkan driver (`tests/mock_vk_device.{h,c}`).
+2. Native GFX12 PM4 fast-path builders (`pm4/gm_pm4_*.{h,c}`): 3 `.c` and 4 `.h` pure C11 files implementing opt-in direct compute and WindowServer 2D PM4 packet emission (`GARNET_NATIVE_PM4`) with progressive fallback to RADV.
+3. Thin Objective-C ABI shell (`garnet_*.m`) and Metal 3/4, Ray Tracing, MetalFX/FSR 3.1.6, ICB, IOQueue, Dynamic Library/VFT, and Argument Buffer units: Cocoa/Metal selector dispatchers translating Apple's Objective-C Metal protocol calls into the flat C11 core structs while maintaining the `RDNA4R` runtime facade.
 
-## Pure C11 Core Modules (`core/`)
+## Pure C11 core modules (`core/`)
 
 | Module | Responsibilities |
 | --- | --- |
-| `core/gm_common.h` | Acyclic lock-rank validator (Ranks 1–5), injectable `gm_vk_dispatch_t` Vulkan vtable, `gm_platform_ops_t` OS hooks, SHA-256, and FNV-1a 64. |
-| `core/gm_gate_policy.{h,c}` | Process classification, Seatbelt probe latch, primary + legacy denylist/kill-file checks, WindowServer feature isolation, MetalFX/FG routing, Vulkan 1.4 request mask, `'GRNT'` probe, CoreImage env helper, and dump directory ACL guard. |
-| `core/gm_vk_device.{h,c}` | Vulkan 1.3/1.4 device lifecycle and feature negotiation, Dual-BAR Small-BAR/Full-BAR policy, Seatbelt-safe non-fatal `fsync` `VkPipelineCache` framing and async coalesced persistence, T1 + pipeline feedback telemetry, and `VK_ERROR_DEVICE_LOST` quarantine latch. |
-| `core/gm_memory_pool.{h,c}` | Slab sub-allocator, dedicated `_Atomic uint64_t` `vram_alloc_total` accounting isolated from host GTT allocations, fence-ordered deferred retirement, logical first-fit heap allocator, `MTLHeapTypeAutomatic` Private VRAM vs tiered Full-BAR Shared BAR0 VRAM (>= 1.5 MiB non-WS with 90% VRAM budget and OOM GTT fallback; `GARNET_SHARED_VRAM=0` hard kill-switch), `MTLHeapTypePlacement` validation, and `NoCopy` alignment checks. |
-| `core/gm_managed_lifecycle.{h,c}` | Dedicated VRAM headroom calculation, internal vs external 6-site BDA pinning split, monotonic `backing_gen`, immutable `contents` + full-usage cached-GTT shadow, hybrid adaptive lazy promotion triggers, and 85%/70% hysteresis idle VRAM shadow-demotion with anti-thrash cooldown. |
-| `core/gm_texture_format.{h,c}` | Metal-to-Vulkan pixel format table, depth/stencil/MSAA validation, integer render-target clear saturation and write-mask mapping, descriptor/view/swizzle checks, layout transition barriers (including unified image layouts), and Host Image Copy bounds guards. |
+| `core/gm_common.h` | Acyclic lock-rank validator (Ranks 1 to 5), injectable `gm_vk_dispatch_t` Vulkan vtable, `gm_platform_ops_t` OS hooks, SHA-256, and FNV-1a 64. |
+| `core/gm_radv_darwin_abi.h` | Standalone C11/C++11 mirror of the Mesa RADV Darwin compute PM4 ACO shader export and GPU timeline syncobj submission ABI (v1) so host tests compile without Mesa headers. |
+| `core/gm_gate_policy.{h,c}` | Process classification, Seatbelt probe latch, primary and legacy denylist/kill-file checks, WindowServer feature isolation, MetalFX/FG routing, Vulkan 1.4 request mask, `'GRNT'` probe, CoreImage env helper, and dump directory ACL guard. |
+| `core/gm_vk_device.{h,c}` | Vulkan 1.3/1.4 device lifecycle and feature negotiation, Dual-BAR Small-BAR/Full-BAR policy, tiered `GARNET_SHARED_VRAM=auto` configuration, Seatbelt-safe non-fatal `fsync` `VkPipelineCache` framing and async coalesced persistence, telemetry, and `VK_ERROR_DEVICE_LOST` quarantine latch. |
+| `core/gm_memory_pool.{h,c}` | Slab sub-allocator, dedicated `_Atomic uint64_t` `vram_alloc_total` accounting isolated from host GTT allocations, fence-ordered deferred retirement, logical first-fit heap allocator, `MTLHeapTypeAutomatic` Private VRAM vs tiered Full-BAR Shared BAR0 VRAM (>= 1.5 MiB non-WS with 90% VRAM budget and OOM GTT fallback; `GARNET_SHARED_VRAM=0` kill-switch), `RDNA4_OPT_HOST_CACHED` staging placement, `MTLHeapTypePlacement` validation, and `NoCopy` alignment checks. |
+| `core/gm_managed_lifecycle.{h,c}` | Dedicated VRAM headroom calculation, internal vs external 6-site BDA pinning split, monotonic `backing_gen`, immutable `contents` plus full-usage cached-GTT shadow, hybrid adaptive lazy promotion triggers, and 85%/70% hysteresis idle VRAM shadow-demotion with anti-thrash cooldown. |
+| `core/gm_bytes_ring.{h,c}` | Per-command-buffer linear staging ring backed by pooled `HOST_VISIBLE \| HOST_COHERENT` Vulkan slab chunks for `setVertexBytes:`, `setFragmentBytes:`, and `setBytes:` with 256-byte offset alignment, automatic chunk growth, and GPU-serial chunk retirement. |
+| `core/gm_texture_format.{h,c}` | Metal-to-Vulkan pixel format table (including native `A8Unorm` render targets), depth/stencil/MSAA validation, integer render-target clear saturation and write-mask mapping, descriptor/view/swizzle checks, layout transition barriers (including unified image layouts), and Host Image Copy bounds guards. |
 | `core/gm_surface_display.{h,c}` | CRC32 and row-sampled diff signatures, IOSurface import and linear `VkImage` reuse cache, WindowServer `OPTIMAL` VRAM surface cache (GFX12 DCC format lists, capture exclusion, Class 2 write-observed admission, 50 ms idle flush), byte-range alias detector, resource ledger, multi-slot scanout flip, and adaptive condvar Present Hold. |
 | `core/gm_shader_xlate.{h,c}` | ABI v4 `libgarnetxlate` coordinator, persistent 64 MiB-stack worker pool and 64-slot coalescer, Tier-2 memcache, `O_NOFOLLOW` atomic disk cache and LRU trim, SPIR-V binary reflection, and WindowServer hot-swap state machine. |
-| `core/gm_pipeline_core.{h,c}` | Flat C11 PSO state structs, 256-entry Render PSO LRU, C11 open-addressing compute specialization hash table, GPL cache + `"GRBA"` archive merge, graphics-only opt-in async PSO, WindowServer pre-warm planner, and CoreML/MPS/MPSGraph WMMA dispatch hook (`gm_wmma_dispatch_hook`). |
+| `core/gm_pipeline_core.{h,c}` | Flat C11 PSO state structs, 256-entry Render PSO LRU, open-addressing compute specialization hash table, GPL cache plus `"GRBA"` archive merge, graphics-only opt-in async PSO, WindowServer pre-warm planner, and CoreML/MPS/MPSGraph WMMA dispatch hook (`gm_wmma_dispatch_hook`). |
+| `core/gm_dynamic_render.{h,c}` | `VK_KHR_dynamic_rendering`, `VK_KHR_unified_image_layouts`, `VK_KHR_dynamic_rendering_local_read`, and `MTLStorageModeMemoryless` planning helpers. |
+| `core/gm_shader_object.{h,c}` | Opt-in `VK_EXT_shader_object` per-stage lifecycle, disk-cacheable `VK_SHADER_CODE_TYPE_BINARY_EXT` fast-reload, linked-stage fallback, and `VK_EXT_extended_dynamic_state3` dirty-tracked emission table. |
+| `core/gm_desc_buffer.{h,c}` | Opt-in `VK_EXT_descriptor_buffer` GPU-VA ring allocator, direct `vkGetDescriptorEXT` writer, alignment and wraparound checks, and fail-closed fallback to Set-0/Set-1 descriptor pools. |
 | `core/gm_binding_encode.{h,c}` | ABI v4 Set-0 packing using non-pinning internal VAs, fence-gated Set-1 bindless heap slot recycling, draw-state dirty-mask and `backing_gen` deduplication cache, push-constant deduplication, continuation `LOAD_OP_LOAD` suppression, and read-only `NoCopy` stage checks. |
-| `core/gm_command_sched.{h,c}` | 4-deep bounded multi-CB pipelining (plus serial-queue kill-switch), superseded display-copy elision, strict FIFO completion, timeline semaphores, CB-scoped `Managed` dirty upload filtering with fail-closed indirect-addressing fallback, narrowed GFX12 barrier `dstStage`, read-only `NoCopy` writeback refusal, deferred IOSurface publication, and per-CB telemetry ring. |
+| `core/gm_draw_dirty.{h,c}` | Per-encoder hot-draw dynamic-state and Set-1 bindless descriptor dirty tracker that elides duplicate `vkCmdSet*` and Set-1 `vkCmdBindDescriptorSets` calls while invalidating on render-pass begin, sub-CB rollover, and pipeline or layout changes. |
+| `core/gm_command_sched.{h,c}` | Bounded multi-CB pipelining (16-deep compute/app, 4-deep WindowServer, 1-deep serial kill-switch), superseded display-copy elision, strict FIFO completion, timeline semaphores, CB-scoped `Managed` dirty upload filtering with fail-closed indirect-addressing fallback, narrowed GFX12 barrier `dstStage`, read-only `NoCopy` writeback refusal, deferred IOSurface publication, and per-CB telemetry ring. |
 | `core/gm_render_compute_encode.{h,c}` | Occlusion query pool state machine, Metal 4 `Suspending`/`Resuming` pass-chain lowering, render/compute/blit recording with read-only `NoCopy` command-buffer failure, integrated WMMA compute hook, `copyFromTensor:`, and `Private` indirect dispatch support. |
+| `core/gm_sdma_blit.{h,c}` | Async SDMA 7.0 native blit/copy planner, multi-chunk segmenter (>= 1 MiB and > 16 MiB aligned non-overlapping buffer copies), and Vulkan transfer queue submission helper with fallback for small, unaligned, or overlapping copies. |
 | `core/gm_states_residency.{h,c}` | Hardware sampler deduplication and budget tracking, depth-stencil Vulkan state builder, and generation-stamped residency snapshots with O(1) buffer-only per-dispatch skip and dedicated non-async texture/heap side arrays. |
+| `core/gm_timeline_sync.{h,c}` | `'GRNT'` ABI 2.0/2.1 kernel client helpers: 64-bit timeline syncobj and IRQ async Mach notify (selectors 46 to 54), per-session 4 KiB read-only seqno page reader (`0x80000001`), VRAM pressure watermark checks, and MES 12.1 UMQ capability validation (refusing BAR2 Page 0 `0x80000002`). |
+| `core/gm_hotpath_dispatch.{h,c}` | Runtime router coordinating RADV graphics (dynamic rendering, shader objects, descriptor buffers, memoryless attachments) with opt-in native GFX12 compute PM4 and WS2D PM4 paths, ordered per-CB RADV/PM4 commit segmentation, IB ring allocation, serial retirement, and KGQ-to-RADV state re-emission. |
 
-## Portable Metal Shader Headers
+## Native GFX12 PM4 modules (`pm4/`)
 
-- `garnet_wmma_ext.h` — Portable MSL dense FP8 WMMA helper targeting GFX12 cooperative matrix lowering.
-- `garnet_sparse_wmma.h` — Portable MSL 2:4 structured-sparse WMMA helper targeting GFX12 `v_swmmac` lowering.
+| Module | Responsibilities |
+| --- | --- |
+| `pm4/gm_pm4_gfx12_defs.h` | AMD GFX12 (`gfx1200` / `gfx1201`) PM4 Type-3 packet opcodes, register byte offsets, bitfields, and status codes shared by the compute and WS2D builders. |
+| `pm4/gm_pm4_shader_cache.{h,c}` | Shared RADV/ACO GFX12 shader binary feeder (`ELF64` / `VK_KHR_pipeline_binary` / `libaco`), single-BO VRAM code-heap suballocator, persistent SHA-256 disk cache, and `GARNET_NATIVE_PM4` kill-switch. |
+| `pm4/gm_pm4_compute.{h,c}` | Direct GFX12 KCQ/UMQ compute PM4 IB builder bypassing `VkCommandBuffer` and `VkDescriptorSet`, with dirty-state elision, bounds-checked IB growth, per-encoder RADV fallback classification, and `RDNA4N_SEL_SUBMIT` framing. |
+| `pm4/gm_pm4_ws2d.{h,c}` | WindowServer 2D composite PM4 path with strict per-pass eligibility checks (falling back to RADV for blur, custom CoreImage/QuartzCore filters, 3D transforms, unsupported blends/formats, MSAA/MRT, or depth/stencil) and direct scanout metadata planning. |
 
-## Building & Offline Testing
+## Portable Metal shader headers
 
-- **Linux host ASan+UBSan regression suite**: `make -C src/garnet-metal/tests CC=clang all`
-- **macOS modular bundle build**: `src/garnet-metal/build.sh`
+- `garnet_wmma_ext.h`: portable MSL dense FP8 WMMA helper targeting GFX12 cooperative matrix lowering.
+- `garnet_sparse_wmma.h`: portable MSL 2:4 structured-sparse WMMA helper targeting GFX12 `v_swmmac` lowering.
+
+## Building and offline testing
+
+Run the Linux or macOS host ASan+UBSan regression suite (`core`, `pm4`, `host`, `assembled`, and `py` targets):
+
+```sh
+make -C src/garnet-metal/tests CC=clang all
+```
+
+Build the modular macOS bundle with `src/garnet-metal/build.sh`.
