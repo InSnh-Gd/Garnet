@@ -444,7 +444,7 @@ void poll_user(BringupContext &ctx, uint64_t now) {
                     const uint64_t deltaNs = garnet_telem::vcn_elapsed_ns(job.submit_ns, nowNs);
                     if (deltaNs > 0ull) {
                         n1c_credit_session_gpu_time(job.sess_slot, job.sess_id, deltaNs);
-                        trace_ring_emit(RDNA4N_TRACE_EV_VCN_RETIRE, index, job.sess_id, 0u, job.user_seq, deltaNs, 0ull);
+                        trace_ring_emit(RDNA4N_TRACE_EV_VCN_RETIRE, instIdx, job.sess_id, 0u, job.user_seq, deltaNs, 0ull);
                     }
                 }
             }

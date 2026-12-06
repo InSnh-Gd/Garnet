@@ -220,6 +220,8 @@ struct Session {
     uint64_t  lastGfxSeq  { 0ull };
     uint64_t  lastKcqSeq  { 0ull };
     uint64_t  lastSdmaSeq { 0ull };
+    uint64_t  lastSdmaSubmitNs     { 0ull };
+    uint64_t  lastSdmaAccountedSeq { 0ull };
     uint32_t  sdmaDirectSlotMask { 0u };
     uint32_t  sdmaDirectVmid     { 0u };
     GarnetUmqVaPinSet umqPins {};

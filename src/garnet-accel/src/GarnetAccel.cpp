@@ -22,6 +22,7 @@
 #include <libkern/c++/OSSymbol.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
+#include <sys/proc.h>
 
 #include "GarnetDisplayOps.h"
 #include "GarnetMetalOps.h"

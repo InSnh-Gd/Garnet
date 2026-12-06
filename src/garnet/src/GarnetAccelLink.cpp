@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
 //
-// GarnetAccelLink.cpp: GarnetMetalOps ABI 6 table (216 bytes) connecting
+// GarnetAccelLink.cpp: GarnetMetalOps ABI 7 table (224 bytes) connecting
 // Garnet.kext to GarnetAccel.kext (IOAccelerator2), live IOAccelDisplayPipe
 // hooks & birth-arming pre_register, structured AppleGVA IORegistry publishing,
-// ABI 5/6 telemetry hooks, and IOAccelSubmitter2 delegation.
+// ABI 5/6/7 telemetry hooks, and IOAccelSubmitter2 delegation.
 
 #include "GarnetAccelLink.hpp"
 
@@ -686,10 +686,15 @@ int32_t op_submitter_client_memory(void *, void *token, uint32_t type,
     return static_cast<int32_t>(rc);
 }
 
-int32_t op_get_telemetry_v3(void *ctx, GarnetTelemetryV3 *out) {
-    if (!ctx || !out) return static_cast<int32_t>(kIOReturnBadArgument);
-    auto *d = static_cast<Dev *>(ctx);
-    if (d->magic != kDevMagic) return static_cast<int32_t>(kIOReturnBadArgument);
+int32_t op_get_telemetry_v3(void *ctx, struct GarnetTelemetryV3 *out) {
+    if (!out) return static_cast<int32_t>(kIOReturnBadArgument);
+    Dev *d = static_cast<Dev *>(ctx);
+    if (!d || d != __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&d->magic, __ATOMIC_ACQUIRE) != kDevMagic ||
+        __atomic_load_n(&gLinked, __ATOMIC_ACQUIRE) == 0u) {
+        *out = GarnetTelemetryV3 {};
+        return static_cast<int32_t>(kIOReturnNotReady);
+    }
     return amdgpu::telemetry_v3_read(out);
 }
 

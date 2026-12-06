@@ -2,7 +2,7 @@
 // 1000 ms delayed-idle AllowGfxOff hysteresis, and SDMA7 zero-MMIO doorbell policy.
 //
 // Boot-arg policy (`garnet-gfxoff`):
-//   absent          -> guarded hardware AllowGfxOff defaults ON
+//   absent          -> guarded hardware AllowGfxOff remains OFF (explicit opt-in required)
 //   garnet-gfxoff=0 -> explicit emergency kill-switch: forces GFXOFF off and blocks arming
 //   garnet-gfxoff=1 -> explicit hardware AllowGfxOff protected by balanced Disallow/Allow refcount
 //
@@ -28,9 +28,9 @@ inline bool gfxoff_kill_switch_active(bool present, uint32_t value) {
     return present && value == 0u;
 }
 
-// Guarded GFXOFF is enabled by default unless explicitly disabled or given an unrecognized value.
+// Guarded GFXOFF is opt-in (aligned with rdna4pwr::gfxoff_opt_in).
 inline bool gfxoff_hw_opt_in(bool present, uint32_t value) {
-    return !present || value == 1u;
+    return present && value == 1u;
 }
 
 // Pure SDMA7 doorbell policy: when BAR2 covers [offs, offs + 8), sysmem wptr +

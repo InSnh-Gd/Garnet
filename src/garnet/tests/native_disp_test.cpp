@@ -506,7 +506,7 @@ struct MockEnv {
 void test_pure_helpers(Suite &s) {
     const OpsShape on = ops_shape(true);
     const OpsShape off = ops_shape(false);
-    s.check(on.abi == GARNET_METAL_ABI && on.size == GARNET_METAL_OPS_V6 && on.dispFlags == GARNET_DISP_F_ON,
+    s.check(on.abi == GARNET_METAL_ABI && on.size == GARNET_METAL_OPS_V7 && on.dispFlags == GARNET_DISP_F_ON,
             "ops_shape(true) enables GARNET_DISP_F_ON");
     s.check(off.abi == GARNET_METAL_ABI && off.dispFlags == 0u,
             "ops_shape(false) clears dispFlags");

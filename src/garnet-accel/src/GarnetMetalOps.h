@@ -145,7 +145,7 @@ struct GarnetTelemetryV3 {
 
 #define GARNET_DISP_F_ON       (1u << 0)
 
-/* ---- Append-only accelerator operations table (ABI 1..6) ---- */
+/* ---- Append-only accelerator operations table (ABI 1..7) ---- */
 struct GarnetMetalOps {
     uint32_t magic;
     uint32_t abi;

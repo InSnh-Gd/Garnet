@@ -67,7 +67,8 @@ struct Manager {
     // Allocate a kernel-managed MES GFX queue slot for a regular app session.
     // WindowServer keeps its dedicated high-priority queue and VMID 8.
     int32_t alloc_session(uint32_t sessionSlot, uint32_t sessionId,
-                          uint64_t ptRootPa, bool isWs) {
+                          uint64_t ptRootPa, bool isWs,
+                          uint64_t doorbellOffset = 0ull) {
         if (!mesEnabled || sessionId == 0u || ptRootPa == 0ull) return -1;
         if (isWs) return -1; // WindowServer stays on dedicated VMID 8 high-priority path
         for (uint32_t i = 0u; i < kMaxDynamicQueues; ++i) {
@@ -79,15 +80,30 @@ struct Manager {
                 q.sessionSlot    = sessionSlot;
                 q.isWindowServer = false;
                 q.ptRootPa       = ptRootPa;
+                q.doorbellOffset = doorbellOffset;
                 return static_cast<int32_t>(i);
             }
         }
         return -1;
     }
 
-    void free_session(uint32_t idx) {
-        if (idx >= kMaxDynamicQueues) return;
+    // Refuse freeing a still-mapped slot without unmapping it from MES first.
+    bool free_session(uint32_t idx) {
+        if (idx >= kMaxDynamicQueues) return false;
+        if (slots[idx].state == QueueState::Mapped) return false;
         slots[idx] = QueueSlot {};
+        return true;
+    }
+
+    template <class RemoveQueueFn>
+    bool free_session(uint32_t idx, RemoveQueueFn removeFn) {
+        if (idx >= kMaxDynamicQueues) return false;
+        QueueSlot &q = slots[idx];
+        if (q.state == QueueState::Mapped) {
+            if (!removeFn(idx, q.doorbellOffset)) return false;
+        }
+        q = QueueSlot {};
+        return true;
     }
 
     // True ONLY when at least one mapped queue has actual in-flight work
@@ -149,7 +165,9 @@ struct Manager {
         if (!resetFn(idx, q.doorbellOffset)) {
             return ResetDisposition::GlobalRecovery;
         }
-        (void)removeFn(idx, q.doorbellOffset);
+        if (!removeFn(idx, q.doorbellOffset)) {
+            return ResetDisposition::GlobalRecovery;
+        }
         q.ptRootPa        = parkRootPa;
         q.swWptr          = q.hwRptr;
         q.retiredSeq      = q.emittedSeq;
@@ -177,9 +195,10 @@ struct Manager {
         for (uint32_t i = 0u; i < kMaxDynamicQueues; ++i) {
             QueueSlot &q = slots[i];
             if (q.state == QueueState::Mapped) {
-                (void)removeFn(i, q.doorbellOffset);
-                q.state = QueueState::Unmapped;
-                ++unmapped;
+                if (removeFn(i, q.doorbellOffset)) {
+                    q.state = QueueState::Unmapped;
+                    ++unmapped;
+                }
             }
         }
         return unmapped;

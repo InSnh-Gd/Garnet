@@ -289,17 +289,20 @@ inline bool decode_smu_sample_v3(const SmuTelemetryV3Input &in, GarnetTelemetryV
     if (!in.layoutVerified || !in.valuesPlausible) return false;
 
     uint32_t mask = 0u;
-    if (in.hotspotTempC >= garnetthm::kMinPlausibleTempC &&
+    if (in.hotspotTempC != 0 &&
+        in.hotspotTempC >= garnetthm::kMinPlausibleTempC &&
         in.hotspotTempC <= garnetthm::kMaxPlausibleTempC) {
         out->hotspot_temp_c = in.hotspotTempC;
         mask |= GARNET_TELEM3_HOTSPOT_TEMP;
     }
-    if (in.vramTempC >= garnetthm::kMinPlausibleTempC &&
+    if (in.vramTempC != 0 &&
+        in.vramTempC >= garnetthm::kMinPlausibleTempC &&
         in.vramTempC <= garnetthm::kMaxPlausibleTempC) {
         out->vram_temp_c = in.vramTempC;
         mask |= GARNET_TELEM3_VRAM_TEMP;
     }
-    if (in.vrTempC >= garnetthm::kMinPlausibleTempC &&
+    if (in.vrTempC != 0 &&
+        in.vrTempC >= garnetthm::kMinPlausibleTempC &&
         in.vrTempC <= garnetthm::kMaxPlausibleTempC) {
         out->vr_temp_c = in.vrTempC;
         mask |= GARNET_TELEM3_VR_TEMP;

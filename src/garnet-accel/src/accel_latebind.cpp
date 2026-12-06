@@ -47,6 +47,7 @@
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include <sys/fcntl.h>
+#include <sys/proc.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
 

@@ -41,7 +41,7 @@ static void test_boot_default() {
 	expect(on_unless_zero(true, 2u), "explicit =2 enables");
 	expect(on_unless_zero(true, 0xFFFFFFFFu), "explicit =0xFFFFFFFF enables");
 
-	// Display latch and ABI 5 ops shape agree with default-ON and 168-byte table.
+	// Display latch and ABI 7 ops shape agree with default-ON and 224-byte table.
 	expect_u("disp latch absent -> ON", rdna4disp::latch_value(false, 0u), rdna4disp::kLatchOn);
 	expect_u("disp latch =0 -> OFF", rdna4disp::latch_value(true, 0u), rdna4disp::kLatchOff);
 	expect_u("disp latch =1 -> ON", rdna4disp::latch_value(true, 1u), rdna4disp::kLatchOn);
@@ -50,10 +50,10 @@ static void test_boot_default() {
 	const rdna4disp::OpsShape onShape = rdna4disp::ops_shape(true);
 	const rdna4disp::OpsShape offShape = rdna4disp::ops_shape(false);
 	expect_u("ops_shape(true) abi", onShape.abi, GARNET_METAL_ABI);
-	expect_u("ops_shape(true) size", onShape.size, GARNET_METAL_OPS_V6);
+	expect_u("ops_shape(true) size", onShape.size, GARNET_METAL_OPS_V7);
 	expect_u("ops_shape(true) dispFlags", onShape.dispFlags, GARNET_DISP_F_ON);
 	expect_u("ops_shape(false) abi", offShape.abi, GARNET_METAL_ABI);
-	expect_u("ops_shape(false) size", offShape.size, GARNET_METAL_OPS_V6);
+	expect_u("ops_shape(false) size", offShape.size, GARNET_METAL_OPS_V7);
 	expect_u("ops_shape(false) dispFlags", offShape.dispFlags, 0u);
 }
 

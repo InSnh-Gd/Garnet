@@ -898,6 +898,8 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
     chosen->lastGfxSeq = 0ull;
     chosen->lastKcqSeq = 0ull;
     chosen->lastSdmaSeq = 0ull;
+    chosen->lastSdmaSubmitNs = 0ull;
+    chosen->lastSdmaAccountedSeq = 0ull;
     chosen->sdmaDirectSlotMask = 0u;
     chosen->sdmaDirectVmid = 0u;
     chosen->lastVcnSeq = 0ull;
@@ -2613,7 +2615,10 @@ IOReturn n1c_sdma_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes,
             gVmidPool.noteSubmit(vmid, rdna4vmid::kDomainSdma, rawSeq);
             gVmidPool.endSubmit(vmid);
         }
-        if (rawSeq > s->lastSdmaSeq) s->lastSdmaSeq = rawSeq;
+        if (rawSeq > s->lastSdmaSeq) {
+            s->lastSdmaSeq = rawSeq;
+            s->lastSdmaSubmitNs = n1c_now_ns();
+        }
         n1c_session_seqno_publish_locked(s);
         trace_ring_emit(RDNA4N_TRACE_EV_SDMA_SUBMIT, 0u, s->id, 0u, rawSeq, vmid, 0ull);
         memcpy(out, &gout, sizeof(*out));
@@ -2640,16 +2645,29 @@ IOReturn n1c_sdma_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs
     if (!gCtx || !gCtx->dev) return kIOReturnNotReady;
     const uint64_t cappedNs = wait_timeout_ns(timeoutNs);
     const uint64_t timeoutUs = (cappedNs + 999ull) / 1000ull;
-    const uint64_t t0Ns = mono_now_ns();
     bool busy = false;
     uint64_t retired = 0ull, emitted = 0ull;
     const kern_return_t kr = gSdmaUserRings.waitSeq(
         *gCtx->dev, targetSeq, timeoutUs, &busy, &retired, &emitted);
     if (kr == kIOReturnSuccess && !busy) {
-        const uint64_t t1Ns = mono_now_ns();
-        const uint64_t deltaNs = (t1Ns > t0Ns) ? (t1Ns - t0Ns) : 1000ull;
-        n1c_credit_session_gpu_time(sessSlot, sessId, deltaNs);
-        trace_ring_emit(RDNA4N_TRACE_EV_SDMA_RETIRE, 0u, sessId, 0u, retired, deltaNs, 0ull);
+        uint64_t deltaNs = 0ull;
+        uint64_t newlyRetired = 0ull;
+        bool shouldCredit = false;
+        if (Session *s2 = session_acquire(ref)) {
+            newlyRetired = (retired < s2->lastSdmaSeq) ? retired : s2->lastSdmaSeq;
+            if (newlyRetired > s2->lastSdmaAccountedSeq) {
+                s2->lastSdmaAccountedSeq = newlyRetired;
+                deltaNs = garnet_telem::vcn_elapsed_ns(s2->lastSdmaSubmitNs, n1c_now_ns());
+                shouldCredit = true;
+            }
+            IOLockUnlock(s2->lock);
+        }
+        if (shouldCredit) {
+            if (deltaNs > 0ull) {
+                n1c_credit_session_gpu_time(sessSlot, sessId, deltaNs);
+            }
+            trace_ring_emit(RDNA4N_TRACE_EV_SDMA_RETIRE, 0u, sessId, 0u, newlyRetired, deltaNs, 0ull);
+        }
     }
     out[0] = busy ? 1ull : 0ull;
     out[1] = retired;

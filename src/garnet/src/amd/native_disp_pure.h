@@ -121,7 +121,7 @@ struct OpsShape {
 };
 
 constexpr OpsShape ops_shape(bool dispOn) {
-    return OpsShape{ GARNET_METAL_ABI, GARNET_METAL_OPS_V6, dispOn ? GARNET_DISP_F_ON : 0u };
+    return OpsShape{ GARNET_METAL_ABI, GARNET_METAL_OPS_V7, dispOn ? GARNET_DISP_F_ON : 0u };
 }
 
 // IOAccelDisplayPipe::init calls createResource(NULL, 0x40) unconditionally, so
