@@ -725,6 +725,99 @@ struct DisplayDdcState {
     }
 };
 
+// ---- IODisplayParameters Snapshot & Non-Destructive Merge --------------------------------------
+
+constexpr char kDisplayParamKeyBrightness[]    = "brightness";
+constexpr char kDisplayParamKeyContrast[]      = "contrast";
+constexpr char kDisplayParamKeySpeakerVolume[] = "speaker-volume";
+constexpr char kDisplayParamKeyAudioMute[]     = "audio-mute-and-screen-blank";
+constexpr char kDisplayParamKeyCommit[]        = "commit";
+
+inline bool ddc_cstr_eq(const char *a, const char *b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (*a != *b) return false;
+        ++a;
+        ++b;
+    }
+    return *a == *b;
+}
+
+inline const char *param_id_to_key_name(ParamId p) {
+    switch (p) {
+        case kParamBrightness:    return kDisplayParamKeyBrightness;
+        case kParamContrast:      return kDisplayParamKeyContrast;
+        case kParamSpeakerVolume: return kDisplayParamKeySpeakerVolume;
+        case kParamAudioMute:     return kDisplayParamKeyAudioMute;
+        default:                  return nullptr;
+    }
+}
+
+inline bool is_managed_ddc_param_key(const char *keyName) {
+    return ddc_cstr_eq(keyName, kDisplayParamKeyBrightness) ||
+           ddc_cstr_eq(keyName, kDisplayParamKeyContrast) ||
+           ddc_cstr_eq(keyName, kDisplayParamKeySpeakerVolume) ||
+           ddc_cstr_eq(keyName, kDisplayParamKeyAudioMute) ||
+           ddc_cstr_eq(keyName, kDisplayParamKeyCommit);
+}
+
+struct VerifiedParamEntry {
+    ParamId param     = kParamBrightness;
+    bool    supported = false;
+    int32_t minValue  = 0;
+    int32_t maxValue  = 0;
+    int32_t value     = 0;
+};
+
+struct VerifiedParamsSnapshot {
+    VerifiedParamEntry entries[kParamCount] {};
+    uint32_t signature = 0u;
+    bool     hasAny    = false;
+};
+
+inline VerifiedParamsSnapshot snapshot_verified_params(const DisplayDdcState &ddc) {
+    VerifiedParamsSnapshot snap {};
+    uint32_t sig = 2166136261u;
+    for (uint32_t i = 0u; i < kParamCount; ++i) {
+        const auto p = static_cast<ParamId>(i);
+        const VcpChannelState &ch = ddc.ch[i];
+        snap.entries[i].param = p;
+        snap.entries[i].supported = ch.supported;
+        sig = (sig ^ static_cast<uint32_t>(ch.supported)) * 16777619u;
+        if (!ch.supported) continue;
+        snap.hasAny = true;
+        snap.entries[i].minValue = (p == kParamAudioMute) ? static_cast<int32_t>(kAudioMuteOn) : 0;
+        snap.entries[i].maxValue = static_cast<int32_t>(ch.maxValue);
+        snap.entries[i].value    = static_cast<int32_t>(ch.cachedValue);
+        sig = (sig ^ static_cast<uint32_t>(ch.maxValue)) * 16777619u;
+        sig = (sig ^ static_cast<uint32_t>(ch.cachedValue)) * 16777619u;
+    }
+    snap.signature = sig;
+    return snap;
+}
+
+// Populate a fresh private IODisplayParameters dictionary by preserving non-DDC entries
+// (e.g. AppleDisplay bgsc/ggsc/rgsc/vblm/ownr) and recreating only verified DDC entries.
+template <typename PreserveExistingFn, typename SetParamFn, typename SetCommitFn>
+inline bool populate_merged_display_params(const VerifiedParamsSnapshot &snap,
+                                           PreserveExistingFn &&preserveNonDdcExisting,
+                                           SetParamFn &&setVerifiedParam,
+                                           SetCommitFn &&setCommitParam) {
+    if (!snap.hasAny) return false;
+    if (!preserveNonDdcExisting()) return false;
+    bool anyAdded = false;
+    for (uint32_t i = 0u; i < kParamCount; ++i) {
+        const VerifiedParamEntry &e = snap.entries[i];
+        if (!e.supported) continue;
+        if (setVerifiedParam(e)) {
+            anyAdded = true;
+        }
+    }
+    if (!anyAdded) return false;
+    (void)setCommitParam();
+    return true;
+}
+
 // ---- Pure DCN 4.1 Transport Request & Hardware Callbacks ---------------------------------------
 
 struct TransportReq {

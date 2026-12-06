@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -899,6 +901,122 @@ int test_boot_arg_policy() {
     return 0;
 }
 
+int test_display_params_preserve_non_ddc_on_republish() {
+    struct FakeParamEntry {
+        int32_t minVal = 0;
+        int32_t maxVal = 0;
+        int32_t value = 0;
+        uint32_t generation = 0u;
+    };
+    using FakeParamDict = std::map<std::string, FakeParamEntry>;
+
+    // Classifier separates Garnet-managed DDC keys from AppleDisplay/framebuffer keys.
+    CHECK(is_managed_ddc_param_key("brightness"));
+    CHECK(is_managed_ddc_param_key("contrast"));
+    CHECK(is_managed_ddc_param_key("speaker-volume"));
+    CHECK(is_managed_ddc_param_key("audio-mute-and-screen-blank"));
+    CHECK(is_managed_ddc_param_key("commit"));
+    CHECK(!is_managed_ddc_param_key("bgsc"));
+    CHECK(!is_managed_ddc_param_key("ggsc"));
+    CHECK(!is_managed_ddc_param_key("rgsc"));
+    CHECK(!is_managed_ddc_param_key("vblm"));
+    CHECK(!is_managed_ddc_param_key("ownr"));
+    CHECK(!is_managed_ddc_param_key(nullptr));
+
+    // Existing AppleDisplay IODisplayParameters populated before DDC probe completes.
+    const FakeParamDict initialLive = {
+        { "bgsc", { 0, 65536, 65536, 1u } },
+        { "ggsc", { 0, 65536, 65536, 1u } },
+        { "rgsc", { 0, 65536, 65536, 1u } },
+        { "vblm", { 0, 196608, 65536, 1u } },
+        { "ownr", { 0, 0, 12345, 1u } },
+    };
+
+    auto runMerge = [](const FakeParamDict &liveBefore, const DisplayDdcState &st,
+                       uint32_t gen, FakeParamDict &freshOut) -> bool {
+        freshOut.clear();
+        const VerifiedParamsSnapshot snap = snapshot_verified_params(st);
+        return populate_merged_display_params(
+            snap,
+            [&]() -> bool {
+                for (const auto &kv : liveBefore) {
+                    if (is_managed_ddc_param_key(kv.first.c_str())) continue;
+                    freshOut[kv.first] = kv.second;
+                }
+                return true;
+            },
+            [&](const VerifiedParamEntry &e) -> bool {
+                const char *k = param_id_to_key_name(e.param);
+                if (!k) return false;
+                freshOut[k] = { e.minValue, e.maxValue, e.value, gen };
+                return true;
+            },
+            [&]() -> bool {
+                freshOut[kDisplayParamKeyCommit] = { 0, 1, 0, gen };
+                return true;
+            });
+    };
+
+    // 1. Non-DDC monitor must never publish or clobber AppleDisplay's existing params.
+    DisplayDdcState ddc {};
+    FakeParamDict published {};
+    CHECK(!runMerge(initialLive, ddc, 2u, published));
+    CHECK(published.empty());
+
+    // 2. Verified VCPs merge with existing bgsc/ggsc/rgsc/vblm/ownr without losing any non-DDC entry.
+    VcpReply rBr { true, 0u, kVcpBrightness, 0u, 100u, 40u };
+    VcpReply rCt { true, 0u, kVcpContrast, 0u, 100u, 75u };
+    VcpReply rVol { true, 0u, kVcpSpeakerVolume, 0u, 100u, 60u };
+    VcpReply rMuteUnsupported { false, 1u, kVcpAudioMute, 0u, 0u, 0u };
+    CHECK(ddc.apply_continuous_probe(kParamBrightness, rBr, 1000u));
+    CHECK(ddc.apply_continuous_probe(kParamContrast, rCt, 1000u));
+    CHECK(ddc.apply_continuous_probe(kParamSpeakerVolume, rVol, 1000u));
+    CHECK(ddc.apply_mute_probe(rMuteUnsupported, 1000u));
+
+    const VerifiedParamsSnapshot snap1 = snapshot_verified_params(ddc);
+    CHECK(snap1.hasAny);
+    CHECK(runMerge(initialLive, ddc, 2u, published));
+    CHECK(published.count("bgsc") == 1u && published["bgsc"].maxVal == 65536 && published["bgsc"].generation == 1u);
+    CHECK(published.count("ggsc") == 1u && published["ggsc"].maxVal == 65536 && published["ggsc"].generation == 1u);
+    CHECK(published.count("rgsc") == 1u && published["rgsc"].maxVal == 65536 && published["rgsc"].generation == 1u);
+    CHECK(published.count("vblm") == 1u && published["vblm"].maxVal == 196608 && published["vblm"].generation == 1u);
+    CHECK(published.count("ownr") == 1u && published["ownr"].value == 12345 && published["ownr"].generation == 1u);
+    CHECK(published.count("brightness") == 1u && published["brightness"].value == 40 && published["brightness"].generation == 2u);
+    CHECK(published.count("contrast") == 1u && published["contrast"].value == 75 && published["contrast"].generation == 2u);
+    CHECK(published.count("speaker-volume") == 1u && published["speaker-volume"].value == 60 && published["speaker-volume"].generation == 2u);
+    CHECK(published.count("audio-mute-and-screen-blank") == 1u && published["audio-mute-and-screen-blank"].minVal == kAudioMuteOn);
+    CHECK(published.count("commit") == 1u && published["commit"].maxVal == 1);
+
+    // 3. Republish after external SetVCP snoop builds fresh private DDC entries, leaves previous
+    //    published dictionary untouched, and continues preserving bgsc/ggsc/rgsc/vblm/ownr.
+    ParamId updatedParam = kParamCount;
+    CHECK(ddc.apply_external_set_vcp(kVcpBrightness, 55u, 2000u, &updatedParam));
+    CHECK(updatedParam == kParamBrightness);
+    const VerifiedParamsSnapshot snap2 = snapshot_verified_params(ddc);
+    CHECK(snap2.signature != snap1.signature);
+
+    FakeParamDict republished {};
+    CHECK(runMerge(published, ddc, 3u, republished));
+    CHECK(published["brightness"].value == 40 && published["brightness"].generation == 2u);
+    CHECK(republished["brightness"].value == 55 && republished["brightness"].generation == 3u);
+    CHECK(republished["bgsc"].maxVal == 65536 && republished["ggsc"].maxVal == 65536 &&
+          republished["rgsc"].maxVal == 65536 && republished["vblm"].maxVal == 196608 &&
+          republished["ownr"].value == 12345);
+
+    // 4. Reprobe dropping a previously supported VCP removes the stale DDC key while preserving non-DDC entries.
+    VcpReply rCtUnsupported { false, 1u, kVcpContrast, 0u, 0u, 0u };
+    CHECK(!ddc.apply_continuous_probe(kParamContrast, rCtUnsupported, 3000u));
+    FakeParamDict reprobed {};
+    CHECK(runMerge(republished, ddc, 4u, reprobed));
+    CHECK(reprobed.count("contrast") == 0u);
+    CHECK(reprobed.count("brightness") == 1u && reprobed["brightness"].generation == 4u);
+    CHECK(reprobed.count("bgsc") == 1u && reprobed.count("ggsc") == 1u &&
+          reprobed.count("rgsc") == 1u && reprobed.count("vblm") == 1u &&
+          reprobed.count("ownr") == 1u);
+
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -909,6 +1027,7 @@ int main() {
     if (test_dp_aux_chunking_defer_and_preemption() != 0) return 1;
     if (test_dekker_quiesce_barrier() != 0) return 1;
     if (test_boot_arg_policy() != 0) return 1;
+    if (test_display_params_preserve_non_ddc_on_republish() != 0) return 1;
 
     std::printf("dcn41_ddc_ci_test: PASS (%u checks)\n", gChecks);
     return 0;

@@ -16,6 +16,7 @@
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSCollectionIterator.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
@@ -41,11 +42,7 @@ rdna4ddc::BootPolicy read_boot_policy() {
     const bool hasI2c = PE_parse_boot_argn("garnet-i2c", &i2cVal, sizeof(i2cVal));
     const bool hasDdc = PE_parse_boot_argn("garnet-ddc", &ddcVal, sizeof(ddcVal));
     const bool hasEdm = PE_parse_boot_argn("garnet-ddc-edm", &edmVal, sizeof(edmVal));
-    rdna4ddc::BootPolicy pol = rdna4ddc::compute_boot_policy(hasI2c, i2cVal, hasDdc, ddcVal, hasEdm, edmVal);
-#if GARNET_BOOTKC_LATEBIND
-    pol.ddcParamHandlerEnabled = false;
-#endif
-    return pol;
+    return rdna4ddc::compute_boot_policy(hasI2c, i2cVal, hasDdc, ddcVal, hasEdm, edmVal);
 }
 
 IOReturn xfer_status_to_ioreturn(rdna4ddc::XferStatus st) {
@@ -89,10 +86,8 @@ struct HeadSlot {
 
     IOService *fb = nullptr;
     IOService *i2cIface = nullptr;
-#if !GARNET_BOOTKC_LATEBIND
-    IODisplay *display = nullptr;
-    GarnetDisplayParameterHandler *paramHandler = nullptr;
-#endif
+    IOService *display = nullptr;
+    IOService *paramHandler = nullptr;
     thread_call_t workerCall = nullptr;
 };
 
@@ -124,18 +119,6 @@ IOLock *ensure_io_lock(HeadSlot &h) {
     }
     IOLockFree(fresh);
     return expected;
-}
-
-uint32_t verified_params_signature(const rdna4ddc::DisplayDdcState &ddc) {
-    uint32_t sig = 2166136261u;
-    for (uint32_t i = 0u; i < rdna4ddc::kParamCount; ++i) {
-        const rdna4ddc::VcpChannelState &ch = ddc.ch[i];
-        sig = (sig ^ static_cast<uint32_t>(ch.supported)) * 16777619u;
-        if (!ch.supported) continue;
-        sig = (sig ^ static_cast<uint32_t>(ch.maxValue)) * 16777619u;
-        sig = (sig ^ static_cast<uint32_t>(ch.cachedValue)) * 16777619u;
-    }
-    return sig;
 }
 
 // Caller holds ioLock. The pacing deadline is updated under lock after each DDC write.
@@ -188,134 +171,220 @@ void quiesce_head(HeadSlot &h) {
     }
 }
 
-#if !GARNET_BOOTKC_LATEBIND
+const OSSymbol *display_key_parameters() {
+#if GARNET_BOOTKC_LATEBIND
+    return garnet_latebind::late_display_key(garnet_latebind::DisplayKeyId::kParameters);
+#else
+    return gIODisplayParametersKey;
+#endif
+}
+
+const OSSymbol *display_key_brightness() {
+#if GARNET_BOOTKC_LATEBIND
+    return garnet_latebind::late_display_key(garnet_latebind::DisplayKeyId::kBrightness);
+#else
+    return gIODisplayBrightnessKey;
+#endif
+}
+
+const OSSymbol *display_key_contrast() {
+#if GARNET_BOOTKC_LATEBIND
+    return garnet_latebind::late_display_key(garnet_latebind::DisplayKeyId::kContrast);
+#else
+    return gIODisplayContrastKey;
+#endif
+}
+
+const OSSymbol *display_key_speaker_volume() {
+#if GARNET_BOOTKC_LATEBIND
+    return garnet_latebind::late_display_key(garnet_latebind::DisplayKeyId::kSpeakerVolume);
+#else
+    return gIODisplaySpeakerVolumeKey;
+#endif
+}
+
+const OSSymbol *display_key_audio_mute() {
+#if GARNET_BOOTKC_LATEBIND
+    return garnet_latebind::late_display_key(garnet_latebind::DisplayKeyId::kAudioMute);
+#else
+    return gIODisplayAudioMuteAndScreenBlankKey;
+#endif
+}
+
+const OSSymbol *display_key_commit() {
+#if GARNET_BOOTKC_LATEBIND
+    return garnet_latebind::late_display_key(garnet_latebind::DisplayKeyId::kParametersCommit);
+#else
+    return gIODisplayParametersCommitKey;
+#endif
+}
+
+const OSSymbol *display_key_capability_string() {
+#if GARNET_BOOTKC_LATEBIND
+    return garnet_latebind::late_display_key(garnet_latebind::DisplayKeyId::kCapabilityString);
+#else
+    return gIODisplayCapabilityStringKey;
+#endif
+}
+
+bool display_add_parameter(OSDictionary *dict, const OSSymbol *sym, SInt32 minVal, SInt32 maxVal) {
+#if GARNET_BOOTKC_LATEBIND
+    return garnet_latebind::late_display_add_parameter(dict, sym, minVal, maxVal);
+#else
+    return IODisplay::addParameter(dict, sym, minVal, maxVal);
+#endif
+}
+
+bool display_set_parameter(OSDictionary *dict, const OSSymbol *sym, SInt32 val) {
+#if GARNET_BOOTKC_LATEBIND
+    return garnet_latebind::late_display_set_parameter(dict, sym, val);
+#else
+    return IODisplay::setParameter(dict, sym, val);
+#endif
+}
+
 const OSSymbol *param_id_to_symbol(rdna4ddc::ParamId p) {
     switch (p) {
-        case rdna4ddc::kParamBrightness:    return gIODisplayBrightnessKey;
-        case rdna4ddc::kParamContrast:      return gIODisplayContrastKey;
-        case rdna4ddc::kParamSpeakerVolume: return gIODisplaySpeakerVolumeKey;
-        case rdna4ddc::kParamAudioMute:     return gIODisplayAudioMuteAndScreenBlankKey;
+        case rdna4ddc::kParamBrightness:    return display_key_brightness();
+        case rdna4ddc::kParamContrast:      return display_key_contrast();
+        case rdna4ddc::kParamSpeakerVolume: return display_key_speaker_volume();
+        case rdna4ddc::kParamAudioMute:     return display_key_audio_mute();
         default:                            return nullptr;
     }
 }
 
-// Build a fresh IODisplayParameters dictionary containing ONLY hardware-verified VCPs.
-// Non-DDC monitors/TVs/KVMs produce nullptr so no fake sliders are exposed.
-OSDictionary *build_verified_params_locked(const HeadSlot &h) {
-    if (!h.ddc.has_any_verified_param()) return nullptr;
-    OSDictionary *dict = OSDictionary::withCapacity(8u);
-    if (!dict) return nullptr;
-
-    bool anyAdded = false;
-    for (uint32_t i = 0u; i < rdna4ddc::kParamCount; ++i) {
-        const auto p = static_cast<rdna4ddc::ParamId>(i);
-        const rdna4ddc::VcpChannelState &ch = h.ddc.ch[i];
-        if (!ch.supported) continue;
-        const OSSymbol *sym = param_id_to_symbol(p);
-        if (!sym) continue;
-        const SInt32 minVal = (p == rdna4ddc::kParamAudioMute) ? rdna4ddc::kAudioMuteOn : 0;
-        const SInt32 maxVal = static_cast<SInt32>(ch.maxValue);
-        if (IODisplay::addParameter(dict, sym, minVal, maxVal)) {
-            (void)IODisplay::setParameter(dict, sym, static_cast<SInt32>(ch.cachedValue));
-            anyAdded = true;
-        }
+bool is_managed_ddc_param_symbol(const OSSymbol *sym) {
+    if (!sym) return false;
+    if (sym == display_key_brightness() ||
+        sym == display_key_contrast() ||
+        sym == display_key_speaker_volume() ||
+        sym == display_key_audio_mute() ||
+        sym == display_key_commit()) {
+        return true;
     }
+    return rdna4ddc::is_managed_ddc_param_key(sym->getCStringNoCopy());
+}
 
-    if (!anyAdded) {
-        dict->release();
+// Build a fresh private IODisplayParameters dictionary that preserves existing non-DDC
+// entries (such as AppleDisplay bgsc/ggsc/rgsc/vblm/ownr) and creates fresh private
+// sub-dictionaries for hardware-verified DDC/CI parameters without mutating the live dict.
+OSDictionary *build_merged_params_dict(OSDictionary *existingDict,
+                                       const rdna4ddc::VerifiedParamsSnapshot &snap) {
+    if (!snap.hasAny) return nullptr;
+    const unsigned int cap = (existingDict ? existingDict->getCount() : 0u) + 8u;
+    OSDictionary *fresh = OSDictionary::withCapacity(cap);
+    if (!fresh) return nullptr;
+
+    auto preserveNonDdcExisting = [&]() -> bool {
+        if (!existingDict) return true;
+        OSCollectionIterator *it = OSCollectionIterator::withCollection(existingDict);
+        if (!it) return false;
+        bool copiedOk = false;
+        for (uint32_t attempt = 0u; attempt < 3u; ++attempt) {
+            if (attempt > 0u) {
+                fresh->flushCollection();
+                it->reset();
+            }
+            while (OSObject *keyObj = it->getNextObject()) {
+                const OSSymbol *k = OSDynamicCast(OSSymbol, keyObj);
+                if (!k || is_managed_ddc_param_symbol(k)) continue;
+                if (OSObject *val = existingDict->getObject(k)) {
+                    (void)fresh->setObject(k, val);
+                }
+            }
+            if (it->isValid()) {
+                copiedOk = true;
+                break;
+            }
+        }
+        it->release();
+        return copiedOk;
+    };
+
+    auto setVerifiedParam = [&](const rdna4ddc::VerifiedParamEntry &e) -> bool {
+        const OSSymbol *sym = param_id_to_symbol(e.param);
+        if (!sym) return false;
+        if (!display_add_parameter(fresh, sym, e.minValue, e.maxValue)) return false;
+        (void)display_set_parameter(fresh, sym, e.value);
+        return true;
+    };
+
+    auto setCommitParam = [&]() -> bool {
+        const OSSymbol *commitKey = display_key_commit();
+        if (!commitKey) return false;
+        if (!display_add_parameter(fresh, commitKey, 0, 1)) return false;
+        (void)display_set_parameter(fresh, commitKey, 0);
+        return true;
+    };
+
+    if (!rdna4ddc::populate_merged_display_params(
+            snap, preserveNonDdcExisting, setVerifiedParam, setCommitParam)) {
+        fresh->release();
         return nullptr;
     }
-
-    if (gIODisplayParametersCommitKey) {
-        if (IODisplay::addParameter(dict, gIODisplayParametersCommitKey, 0, 1)) {
-            (void)IODisplay::setParameter(dict, gIODisplayParametersCommitKey, 0);
-        }
-    }
-    return dict;
+    return fresh;
 }
-#endif
 
-void publish_params_to_display(HeadSlot &h) {
-#if !GARNET_BOOTKC_LATEBIND
+void publish_params_to_display(HeadSlot &h, bool includeCapabilityTag = true) {
     IOLock *lk = ensure_head_lock(h);
     if (!lk) return;
 
-    IODisplay *disp = nullptr;
-    OSDictionary *fresh = nullptr;
+    IOService *disp = nullptr;
+    rdna4ddc::VerifiedParamsSnapshot snap {};
     bool tagEdm = false;
 
     IOLockLock(lk);
     if (h.display && h.policy.ddcParamHandlerEnabled) {
-        const uint32_t sig = verified_params_signature(h.ddc);
-        if (h.paramsPublished && sig == h.paramsSignature) {
-            IOLockUnlock(lk);
-            return;
-        }
-        fresh = build_verified_params_locked(h);
-        if (fresh) {
-            disp = h.display;
-            disp->retain();
-            h.paramsPublished = true;
-            h.paramsSignature = sig;
-            tagEdm = h.policy.edmCapabilityTag;
-        } else {
+        snap = rdna4ddc::snapshot_verified_params(h.ddc);
+        if (!snap.hasAny) {
             h.paramsPublished = false;
             h.paramsSignature = 0u;
+        } else if (!h.paramsPublished || snap.signature != h.paramsSignature) {
+            disp = h.display;
+            disp->retain();
+            tagEdm = includeCapabilityTag && h.policy.edmCapabilityTag;
         }
     }
     IOLockUnlock(lk);
 
-    if (disp && fresh) {
-        if (gIODisplayParametersKey) {
-            disp->setProperty(gIODisplayParametersKey, fresh);
+    if (!disp) return;
+
+    const OSSymbol *paramsKey = display_key_parameters();
+    OSObject *existingObj = paramsKey ? disp->copyProperty(paramsKey) : nullptr;
+    OSDictionary *existingDict = OSDynamicCast(OSDictionary, existingObj);
+    OSDictionary *fresh = build_merged_params_dict(existingDict, snap);
+    if (existingObj) existingObj->release();
+
+    if (fresh) {
+        bool published = false;
+        if (paramsKey) {
+            published = disp->setProperty(paramsKey, fresh);
         }
-        if (tagEdm && gIODisplayCapabilityStringKey) {
-            if (OSString *edmStr = OSString::withCString("model(EDM)")) {
-                disp->setProperty(gIODisplayCapabilityStringKey, edmStr);
-                edmStr->release();
+        if (tagEdm) {
+            if (const OSSymbol *capKey = display_key_capability_string()) {
+                if (OSString *edmStr = OSString::withCString("model(EDM)")) {
+                    disp->setProperty(capKey, edmStr);
+                    edmStr->release();
+                }
             }
         }
+        if (published) {
+            IOLockLock(lk);
+            if (h.display == disp &&
+                rdna4ddc::snapshot_verified_params(h.ddc).signature == snap.signature) {
+                h.paramsPublished = true;
+                h.paramsSignature = snap.signature;
+            }
+            IOLockUnlock(lk);
+        }
+        fresh->release();
     }
-    if (fresh) fresh->release();
-    if (disp) disp->release();
-#else
-    (void)h;
-#endif
+    disp->release();
 }
 
-void sync_cached_param_to_display(HeadSlot &h, rdna4ddc::ParamId p, uint16_t val) {
-#if !GARNET_BOOTKC_LATEBIND
-    const OSSymbol *sym = param_id_to_symbol(p);
-    if (!sym) return;
-    IOLock *lk = ensure_head_lock(h);
-    if (!lk) return;
-
-    IODisplay *disp = nullptr;
-    OSDictionary *fresh = nullptr;
-    IOLockLock(lk);
-    const uint32_t sig = verified_params_signature(h.ddc);
-    if (h.display && (!h.paramsPublished || sig != h.paramsSignature)) {
-        fresh = build_verified_params_locked(h);
-    }
-    if (fresh) {
-        (void)IODisplay::setParameter(fresh, sym, static_cast<SInt32>(val));
-        disp = h.display;
-        disp->retain();
-        h.paramsPublished = true;
-        h.paramsSignature = sig;
-    }
-    IOLockUnlock(lk);
-
-    if (disp && fresh && gIODisplayParametersKey) {
-        disp->setProperty(gIODisplayParametersKey, fresh);
-    }
-    if (fresh) fresh->release();
-    if (disp) disp->release();
-#else
-    (void)h;
-    (void)p;
-    (void)val;
-#endif
+void sync_cached_param_to_display(HeadSlot &h, rdna4ddc::ParamId p, uint16_t) {
+    if (!param_id_to_symbol(p)) return;
+    publish_params_to_display(h, /*includeCapabilityTag=*/false);
 }
 
 bool run_hardware_probe(uint32_t headIndex, HeadSlot &h) {
@@ -669,6 +738,137 @@ IOReturn execute_i2c_request_for_head(uint32_t headIndex, IOI2CRequest *request,
     return kIOReturnSuccess;
 }
 
+bool param_handler_set_display(uint32_t headIndex, IOService *display) {
+    if (!display || headIndex >= rdna4ddc::kMaxHeads) return false;
+    HeadSlot &h = gHeads[headIndex];
+    if (!h.policy.ddcParamHandlerEnabled) return false;
+
+    IOLock *lk = ensure_head_lock(h);
+    if (!lk) return false;
+
+    bool haveVerified = false;
+    IOService *oldDisp = nullptr;
+    IOLockLock(lk);
+    if (h.display != display) {
+        oldDisp = h.display;
+        h.display = display;
+        h.display->retain();
+        h.paramsPublished = false;
+        h.paramsSignature = 0u;
+    }
+    haveVerified = h.ddc.has_any_verified_param();
+    if (!haveVerified) {
+        h.probePending = true;
+    }
+    IOLockUnlock(lk);
+
+    if (oldDisp) oldDisp->release();
+
+    if (haveVerified) {
+        publish_params_to_display(h);
+    } else {
+        schedule_head_worker(h, 0u);
+    }
+    return true;
+}
+
+bool param_handler_do_integer_set(uint32_t headIndex, OSDictionary *params,
+                                  const OSSymbol *paramName, uint32_t value) {
+    if (!paramName || headIndex >= rdna4ddc::kMaxHeads) return false;
+    HeadSlot &h = gHeads[headIndex];
+    if (!h.policy.ddcParamHandlerEnabled || h.quiesce.is_stopping()) return false;
+
+    IOLock *lk = ensure_head_lock(h);
+    if (!lk) return false;
+
+    const uint64_t nowMs = ddc_now_ms();
+    const OSSymbol *commitKey = display_key_commit();
+    if (commitKey && paramName == commitKey) {
+        IOLockLock(lk);
+        const bool ok = h.ddc.request_commit(nowMs);
+        IOLockUnlock(lk);
+        if (ok) {
+            schedule_head_worker(h, rdna4ddc::kSaveDebounceMs);
+        }
+        return ok;
+    }
+
+    rdna4ddc::ParamId pid = rdna4ddc::kParamCount;
+    if (paramName == display_key_brightness()) pid = rdna4ddc::kParamBrightness;
+    else if (paramName == display_key_contrast()) pid = rdna4ddc::kParamContrast;
+    else if (paramName == display_key_speaker_volume()) pid = rdna4ddc::kParamSpeakerVolume;
+    else if (paramName == display_key_audio_mute()) pid = rdna4ddc::kParamAudioMute;
+    else return false;
+
+    uint16_t clamped = 0u;
+    uint32_t newSig = 0u;
+    IOLockLock(lk);
+    const bool accepted = h.ddc.request_set_param(pid, value, nowMs, &clamped);
+    if (accepted) {
+        newSig = rdna4ddc::snapshot_verified_params(h.ddc).signature;
+    }
+    IOLockUnlock(lk);
+
+    if (!accepted) return false;
+    if (params && display_set_parameter(params, paramName, static_cast<SInt32>(clamped))) {
+        IOLockLock(lk);
+        if (h.paramsPublished && rdna4ddc::snapshot_verified_params(h.ddc).signature == newSig) {
+            h.paramsSignature = newSig;
+        }
+        IOLockUnlock(lk);
+    }
+    schedule_head_worker(h, 0u);
+    return true;
+}
+
+bool param_handler_do_data_set(uint32_t, const OSSymbol *, OSData *) {
+    return false;
+}
+
+bool param_handler_do_update(uint32_t headIndex) {
+    if (headIndex >= rdna4ddc::kMaxHeads) return false;
+    HeadSlot &h = gHeads[headIndex];
+    if (!h.policy.ddcParamHandlerEnabled || h.quiesce.is_stopping()) return false;
+
+    IOLock *lk = ensure_head_lock(h);
+    if (!lk) return false;
+
+    const uint64_t nowMs = ddc_now_ms();
+    bool needRefresh = false;
+    IOLockLock(lk);
+    for (uint32_t i = 0u; i < rdna4ddc::kParamCount; ++i) {
+        if (h.ddc.should_refresh_read_cache(static_cast<rdna4ddc::ParamId>(i), nowMs)) {
+            needRefresh = true;
+            break;
+        }
+    }
+    if (needRefresh) {
+        h.probePending = true;
+    }
+    IOLockUnlock(lk);
+
+    if (needRefresh) {
+        schedule_head_worker(h, 0u);
+    }
+    return true;
+}
+
+void param_handler_stop_head(uint32_t headIndex) {
+    if (headIndex >= rdna4ddc::kMaxHeads) return;
+    HeadSlot &h = gHeads[headIndex];
+    quiesce_head(h);
+    IOService *disp = nullptr;
+    if (IOLock *lk = ensure_head_lock(h)) {
+        IOLockLock(lk);
+        disp = h.display;
+        h.display = nullptr;
+        h.paramsPublished = false;
+        h.paramsSignature = 0u;
+        IOLockUnlock(lk);
+    }
+    if (disp) disp->release();
+}
+
 }  // namespace
 
 #if !GARNET_BOOTKC_LATEBIND
@@ -725,118 +925,24 @@ GarnetDisplayParameterHandler *GarnetDisplayParameterHandler::withHead(uint32_t 
 }
 
 bool GarnetDisplayParameterHandler::setDisplay(IODisplay *display) {
-    if (!display || fHeadIndex >= rdna4ddc::kMaxHeads) return false;
-    HeadSlot &h = gHeads[fHeadIndex];
-    if (!h.policy.ddcParamHandlerEnabled) return false;
-
-    IOLock *lk = ensure_head_lock(h);
-    if (!lk) return false;
-
-    bool haveVerified = false;
-    IOLockLock(lk);
-    if (h.display != display) {
-        if (h.display) h.display->release();
-        h.display = display;
-        h.display->retain();
-        h.paramsPublished = false;
-    }
-    haveVerified = h.ddc.has_any_verified_param();
-    if (!haveVerified) {
-        h.probePending = true;
-    }
-    IOLockUnlock(lk);
-
-    if (haveVerified) {
-        publish_params_to_display(h);
-    } else {
-        schedule_head_worker(h, 0u);
-    }
-    return true;
+    return param_handler_set_display(fHeadIndex, display);
 }
 
 bool GarnetDisplayParameterHandler::doIntegerSet(OSDictionary *params, const OSSymbol *paramName,
                                                  UInt32 value) {
-    if (!paramName || fHeadIndex >= rdna4ddc::kMaxHeads) return false;
-    HeadSlot &h = gHeads[fHeadIndex];
-    if (!h.policy.ddcParamHandlerEnabled || h.quiesce.is_stopping()) return false;
-
-    IOLock *lk = ensure_head_lock(h);
-    if (!lk) return false;
-
-    const uint64_t nowMs = ddc_now_ms();
-    if (paramName == gIODisplayParametersCommitKey) {
-        IOLockLock(lk);
-        const bool ok = h.ddc.request_commit(nowMs);
-        IOLockUnlock(lk);
-        if (ok) {
-            schedule_head_worker(h, rdna4ddc::kSaveDebounceMs);
-        }
-        return ok;
-    }
-
-    rdna4ddc::ParamId pid = rdna4ddc::kParamCount;
-    if (paramName == gIODisplayBrightnessKey) pid = rdna4ddc::kParamBrightness;
-    else if (paramName == gIODisplayContrastKey) pid = rdna4ddc::kParamContrast;
-    else if (paramName == gIODisplaySpeakerVolumeKey) pid = rdna4ddc::kParamSpeakerVolume;
-    else if (paramName == gIODisplayAudioMuteAndScreenBlankKey) pid = rdna4ddc::kParamAudioMute;
-    else return false;
-
-    uint16_t clamped = 0u;
-    IOLockLock(lk);
-    const bool accepted = h.ddc.request_set_param(pid, value, nowMs, &clamped);
-    IOLockUnlock(lk);
-
-    if (!accepted) return false;
-    if (params) {
-        (void)IODisplay::setParameter(params, paramName, static_cast<SInt32>(clamped));
-    }
-    schedule_head_worker(h, 0u);
-    return true;
+    return param_handler_do_integer_set(fHeadIndex, params, paramName, value);
 }
 
-bool GarnetDisplayParameterHandler::doDataSet(const OSSymbol *, OSData *) {
-    return false;
+bool GarnetDisplayParameterHandler::doDataSet(const OSSymbol *paramName, OSData *value) {
+    return param_handler_do_data_set(fHeadIndex, paramName, value);
 }
 
 bool GarnetDisplayParameterHandler::doUpdate(void) {
-    if (fHeadIndex >= rdna4ddc::kMaxHeads) return false;
-    HeadSlot &h = gHeads[fHeadIndex];
-    if (!h.policy.ddcParamHandlerEnabled || h.quiesce.is_stopping()) return false;
-
-    IOLock *lk = ensure_head_lock(h);
-    if (!lk) return false;
-
-    const uint64_t nowMs = ddc_now_ms();
-    bool needRefresh = false;
-    IOLockLock(lk);
-    for (uint32_t i = 0u; i < rdna4ddc::kParamCount; ++i) {
-        if (h.ddc.should_refresh_read_cache(static_cast<rdna4ddc::ParamId>(i), nowMs)) {
-            needRefresh = true;
-            break;
-        }
-    }
-    if (needRefresh) {
-        h.probePending = true;
-    }
-    IOLockUnlock(lk);
-
-    if (needRefresh) {
-        schedule_head_worker(h, 0u);
-    }
-    return true;
+    return param_handler_do_update(fHeadIndex);
 }
 
 void GarnetDisplayParameterHandler::stop(IOService *provider) {
-    if (fHeadIndex < rdna4ddc::kMaxHeads) {
-        HeadSlot &h = gHeads[fHeadIndex];
-        quiesce_head(h);
-        if (IOLock *lk = ensure_head_lock(h)) {
-            IOLockLock(lk);
-            if (h.display) { h.display->release(); h.display = nullptr; }
-            h.paramsPublished = false;
-            IOLockUnlock(lk);
-        }
-    }
+    param_handler_stop_head(fHeadIndex);
     IODisplayParameterHandler::stop(provider);
 }
 #endif  // !GARNET_BOOTKC_LATEBIND
@@ -849,6 +955,28 @@ void garnet_ddc_late_i2c_stop(uint32_t headIndex) {
     if (headIndex < rdna4ddc::kMaxHeads) {
         quiesce_head(gHeads[headIndex]);
     }
+}
+
+bool garnet_ddc_late_param_set_display(uint32_t headIndex, IOService *display) {
+    return param_handler_set_display(headIndex, display);
+}
+
+bool garnet_ddc_late_param_do_integer_set(uint32_t headIndex, OSDictionary *params,
+                                          const OSSymbol *paramName, uint32_t value) {
+    return param_handler_do_integer_set(headIndex, params, paramName, value);
+}
+
+bool garnet_ddc_late_param_do_data_set(uint32_t headIndex, const OSSymbol *paramName,
+                                       OSData *value) {
+    return param_handler_do_data_set(headIndex, paramName, value);
+}
+
+bool garnet_ddc_late_param_do_update(uint32_t headIndex) {
+    return param_handler_do_update(headIndex);
+}
+
+void garnet_ddc_late_param_stop(uint32_t headIndex) {
+    param_handler_stop_head(headIndex);
 }
 
 // ---- Lifecycle Facade --------------------------------------------------------------------------
@@ -943,10 +1071,15 @@ bool garnet_ddc_attach_display(IOService *fb, const GarnetDdcHeadConfig &cfg) {
             i2c->release();
         }
     }
+#endif
 
     // Attach GarnetDisplayParameterHandler unless disabled by garnet-ddc=0.
     if (policy.ddcParamHandlerEnabled) {
+#if GARNET_BOOTKC_LATEBIND
+        IOService *handler = garnet_latebind::create_late_display_param_handler(cfg.headIndex);
+#else
         GarnetDisplayParameterHandler *handler = GarnetDisplayParameterHandler::withHead(cfg.headIndex);
+#endif
         if (handler) {
             if (handler->attach(fb)) {
                 handler->registerService();
@@ -958,7 +1091,6 @@ bool garnet_ddc_attach_display(IOService *fb, const GarnetDdcHeadConfig &cfg) {
             }
         }
     }
-#endif
 
     if (policy.ddcParamHandlerEnabled) {
         schedule_head_worker(h, 0u);
@@ -984,10 +1116,8 @@ void garnet_ddc_detach_display(uint32_t headIndex) {
 
     IOService *fb = nullptr;
     IOService *i2c = nullptr;
-#if !GARNET_BOOTKC_LATEBIND
-    IODisplay *disp = nullptr;
-    GarnetDisplayParameterHandler *handler = nullptr;
-#endif
+    IOService *disp = nullptr;
+    IOService *handler = nullptr;
     thread_call_t call = nullptr;
 
     IOLockLock(lk);
@@ -995,13 +1125,12 @@ void garnet_ddc_detach_display(uint32_t headIndex) {
     h.dpmsBlanked = false;
     h.probePending = false;
     h.paramsPublished = false;
+    h.paramsSignature = 0u;
     h.ddc.reset_for_disconnect();
-    fb = h.fb;        h.fb = nullptr;
-    i2c = h.i2cIface; h.i2cIface = nullptr;
-#if !GARNET_BOOTKC_LATEBIND
+    fb = h.fb;                h.fb = nullptr;
+    i2c = h.i2cIface;         h.i2cIface = nullptr;
     disp = h.display;         h.display = nullptr;
     handler = h.paramHandler; h.paramHandler = nullptr;
-#endif
     call = __atomic_exchange_n(&h.workerCall, nullptr, __ATOMIC_ACQ_REL);
     IOLockUnlock(lk);
 
@@ -1009,12 +1138,10 @@ void garnet_ddc_detach_display(uint32_t headIndex) {
         (void)thread_call_cancel(call);
         (void)thread_call_free(call);
     }
-#if !GARNET_BOOTKC_LATEBIND
     if (handler) {
         if (fb) handler->detach(fb);
         handler->release();
     }
-#endif
     if (i2c) {
         if (fb) {
             fb->removeProperty(kIOFBI2CInterfaceIDsKey);
@@ -1022,9 +1149,7 @@ void garnet_ddc_detach_display(uint32_t headIndex) {
         }
         i2c->release();
     }
-#if !GARNET_BOOTKC_LATEBIND
     if (disp) disp->release();
-#endif
     if (fb) fb->release();
 }
 

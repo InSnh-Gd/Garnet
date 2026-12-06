@@ -88,6 +88,22 @@ constexpr char kSymIOI2CInterfaceC2[]               = "__ZN14IOI2CInterfaceC2EPK
 constexpr char kSymIOI2CInterfaceD2[]               = "__ZN14IOI2CInterfaceD2Ev";
 constexpr char kSymIOI2CInterfaceRegisterI2C[]      = "__ZN14IOI2CInterface11registerI2CEy";
 
+// Mangled C++ ABI symbols for late-bound GarnetDisplayParameterHandler (IODisplayParameterHandler)
+// and IODisplay parameter helpers / registry keys.
+constexpr char kSymIODisplayParamHandlerMeta[]      = "__ZN25IODisplayParameterHandler10gMetaClassE";
+constexpr char kSymIODisplayParamHandlerVtable[]    = "__ZTV25IODisplayParameterHandler";
+constexpr char kSymIODisplayParamHandlerC2[]        = "__ZN25IODisplayParameterHandlerC2EPK11OSMetaClass";
+constexpr char kSymIODisplayParamHandlerD2[]        = "__ZN25IODisplayParameterHandlerD2Ev";
+constexpr char kSymIODisplayAddParameter[]          = "__ZN9IODisplay12addParameterEP12OSDictionaryPK8OSSymbolii";
+constexpr char kSymIODisplaySetParameter[]          = "__ZN9IODisplay12setParameterEP12OSDictionaryPK8OSSymboli";
+constexpr char kSymIODisplayParametersKey[]         = "_gIODisplayParametersKey";
+constexpr char kSymIODisplayBrightnessKey[]         = "_gIODisplayBrightnessKey";
+constexpr char kSymIODisplayContrastKey[]           = "_gIODisplayContrastKey";
+constexpr char kSymIODisplaySpeakerVolumeKey[]      = "_gIODisplaySpeakerVolumeKey";
+constexpr char kSymIODisplayAudioMuteKey[]          = "_gIODisplayAudioMuteAndScreenBlankKey";
+constexpr char kSymIODisplayParametersCommitKey[]   = "_gIODisplayParametersCommitKey";
+constexpr char kSymIODisplayCapabilityStringKey[]   = "_gIODisplayCapabilityStringKey";
+
 // Anchor symbol from IOAcceleratorFamily2 for dual-anchor KASLR slide proof.
 constexpr char kSymIOGraphicsAccel2Meta[]           = "__ZN22IOGraphicsAccelerator210gMetaClassE";
 
@@ -1220,6 +1236,66 @@ inline LateBindStatus resolve_ioi2cinterface_layout(const uintptr_t *liveVtWithH
     out.getMetaClass = 7u;
     out.stop         = ioServiceStopSlot;
     out.startIO      = foundPure[0];
+    return LateBindStatus::kOk;
+}
+
+constexpr uint32_t kIODisplayParamHandlerPureCount     = 4u;
+constexpr uint32_t kIODisplayParamHandlerOverrideCount = 8u;
+
+struct IODisplayParamHandlerResolvedLayout {
+    uint32_t classSize    { 0u };
+    uint32_t nslots       { 0u };
+    uint16_t d1           { 0u };
+    uint16_t d0           { 1u };
+    uint16_t getMetaClass { 7u };
+    uint16_t stop         { 185u };
+    uint16_t setDisplay   { 0u };
+    uint16_t doIntegerSet { 0u };
+    uint16_t doDataSet    { 0u };
+    uint16_t doUpdate     { 0u };
+};
+
+// Resolve IODisplayParameterHandler's live vtable layout dynamically: its four contiguous
+// pure-virtual slots are setDisplay, doIntegerSet, doDataSet, and doUpdate in ABI order.
+inline LateBindStatus resolve_iodisplay_param_handler_layout(const uintptr_t *liveVtWithHdr,
+                                                             uint32_t liveClassSize,
+                                                             uintptr_t pureVirtualAddr,
+                                                             uint16_t ioServiceStopSlot,
+                                                             IODisplayParamHandlerResolvedLayout &out) {
+    out = IODisplayParamHandlerResolvedLayout {};
+    if (liveClassSize < 0x88u || liveClassSize > 512u || (liveClassSize & 7u) != 0u) {
+        return LateBindStatus::kClassSizeMismatch;
+    }
+    uint32_t measuredSlots = 0u;
+    LateBindStatus st = measure_vtable_slots(liveVtWithHdr, 250u, kMaxVtableSlots, measuredSlots);
+    if (st != LateBindStatus::kOk) return st;
+
+    uint16_t foundPure[kIODisplayParamHandlerPureCount + 1u] {};
+    uint32_t pureCount = 0u;
+    st = discover_pure_virtual_slots(liveVtWithHdr, measuredSlots, pureVirtualAddr,
+                                     foundPure, kIODisplayParamHandlerPureCount + 1u, pureCount);
+    if (st != LateBindStatus::kOk || pureCount != kIODisplayParamHandlerPureCount) {
+        return LateBindStatus::kVtablePureMismatch;
+    }
+    if (foundPure[1] != static_cast<uint16_t>(foundPure[0] + 1u) ||
+        foundPure[2] != static_cast<uint16_t>(foundPure[0] + 2u) ||
+        foundPure[3] != static_cast<uint16_t>(foundPure[0] + 3u)) {
+        return LateBindStatus::kVtablePureMismatch;
+    }
+    if (ioServiceStopSlot <= 7u || ioServiceStopSlot >= foundPure[0] || ioServiceStopSlot >= measuredSlots) {
+        return LateBindStatus::kVtableSlotMismatch;
+    }
+
+    out.classSize    = liveClassSize;
+    out.nslots       = measuredSlots;
+    out.d1           = 0u;
+    out.d0           = 1u;
+    out.getMetaClass = 7u;
+    out.stop         = ioServiceStopSlot;
+    out.setDisplay   = foundPure[0];
+    out.doIntegerSet = foundPure[1];
+    out.doDataSet    = foundPure[2];
+    out.doUpdate     = foundPure[3];
     return LateBindStatus::kOk;
 }
 

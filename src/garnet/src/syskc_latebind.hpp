@@ -5,10 +5,11 @@
 //  zero-overhead no-op unless diagnostic boot-arg `garnet-bootkc=1` is passed.
 //  When GARNET_BOOTKC_LATEBIND=1, it resolves IOGraphicsFamily from
 //  SystemKernelExtensions.kc after APFS root mount, verifies KASLR slide,
-//  live LC_UUID, IOFramebuffer / IOI2CInterface vtables + prologues,
-//  synthesizes runtime vtables, registers AMDGarnetPrimaryFramebuffer and
-//  GarnetI2CInterface via OSMetaClass::preModLoad/postModLoad, and publishes
-//  the AMDGarnetPrimaryFramebuffer personality into IOCatalogue.
+//  live LC_UUID, IOFramebuffer / IOI2CInterface / IODisplayParameterHandler
+//  vtables + prologues, synthesizes runtime vtables, registers
+//  AMDGarnetPrimaryFramebuffer, GarnetI2CInterface, and
+//  GarnetDisplayParameterHandler via OSMetaClass::preModLoad/postModLoad,
+//  and publishes the AMDGarnetPrimaryFramebuffer personality into IOCatalogue.
 //
 #pragma once
 
@@ -19,10 +20,23 @@
 class GarnetDriver;
 class IOService;
 class OSArray;
+class OSDictionary;
 class OSMetaClass;
 class OSObject;
+class OSSymbol;
 
 namespace garnet_latebind {
+
+enum class DisplayKeyId : uint8_t {
+    kParameters = 0,
+    kBrightness,
+    kContrast,
+    kSpeakerVolume,
+    kAudioMute,
+    kParametersCommit,
+    kCapabilityString,
+    kCount,
+};
 
 bool on_driver_ready(GarnetDriver *driver);
 bool wait_until_settled(uint32_t maxWaitMs, LateBindStatus *outStatus = nullptr);
@@ -47,8 +61,14 @@ IOReturn parent_fb_get_attribute_for_connection(void *self, int32_t connectIndex
 IOReturn parent_fb_handle_event(void *self, int event, void *info);
 bool     parent_fb_convert_cursor_image(void *self, void *cursorImage, void *desc, void *info);
 
-IOService *create_late_i2c_interface(uint32_t headIndex, uint64_t interfaceId, bool isDp);
-bool       register_late_i2c_interface(IOService *i2cObj, uint64_t interfaceId);
+IOService      *create_late_i2c_interface(uint32_t headIndex, uint64_t interfaceId, bool isDp);
+bool            register_late_i2c_interface(IOService *i2cObj, uint64_t interfaceId);
+IOService      *create_late_display_param_handler(uint32_t headIndex);
+bool            late_display_add_parameter(OSDictionary *params, const OSSymbol *paramName,
+                                           int32_t minVal, int32_t maxVal);
+bool            late_display_set_parameter(OSDictionary *params, const OSSymbol *paramName,
+                                           int32_t value);
+const OSSymbol *late_display_key(DisplayKeyId key);
 const OSMetaClass *primary_fb_metaclass();
 
 } // namespace garnet_latebind

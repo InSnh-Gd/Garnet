@@ -629,6 +629,152 @@ int main() {
         check("planted negative: IOI2CInterface with 2 pure slots fails closed",
               resolve_ioi2cinterface_layout(i2cVt.data(), 144u, kPureAddr, 185u, i2cLay) == LateBindStatus::kVtablePureMismatch);
 
+        // 11. IODisplayParameterHandler symbols, 280-slot dynamic layout, synthesis, and negative controls
+        {
+            const uint64_t kDiskParamBase = kGfxVm + 0x10000ULL;
+            const SyntheticSubimage paramImg = build_subimage(
+                gfxUuid, kGfxVm, 0x30000ULL, 0x2000u, 0x3000u,
+                {
+                    { kSymIODisplayParamHandlerMeta,    kDiskParamBase + 0x0000ULL },
+                    { kSymIODisplayParamHandlerVtable,  kDiskParamBase + 0x0040ULL },
+                    { kSymIODisplayParamHandlerC2,      kDiskParamBase + 0x0100ULL },
+                    { kSymIODisplayParamHandlerD2,      kDiskParamBase + 0x0120ULL },
+                    { kSymIODisplayAddParameter,        kDiskParamBase + 0x0200ULL },
+                    { kSymIODisplaySetParameter,        kDiskParamBase + 0x0280ULL },
+                    { kSymIODisplayParametersKey,       kDiskParamBase + 0x1000ULL },
+                    { kSymIODisplayBrightnessKey,       kDiskParamBase + 0x1008ULL },
+                    { kSymIODisplayContrastKey,         kDiskParamBase + 0x1010ULL },
+                    { kSymIODisplaySpeakerVolumeKey,    kDiskParamBase + 0x1018ULL },
+                    { kSymIODisplayAudioMuteKey,        kDiskParamBase + 0x1020ULL },
+                    { kSymIODisplayParametersCommitKey, kDiskParamBase + 0x1028ULL },
+                    { kSymIODisplayCapabilityStringKey, kDiskParamBase + 0x1030ULL },
+                });
+            SymbolQuery paramSyms[13] = {
+                { kSymIODisplayParamHandlerMeta,    0ULL, false },
+                { kSymIODisplayParamHandlerVtable,  0ULL, false },
+                { kSymIODisplayParamHandlerC2,      0ULL, false },
+                { kSymIODisplayParamHandlerD2,      0ULL, false },
+                { kSymIODisplayAddParameter,        0ULL, false },
+                { kSymIODisplaySetParameter,        0ULL, false },
+                { kSymIODisplayParametersKey,       0ULL, false },
+                { kSymIODisplayBrightnessKey,       0ULL, false },
+                { kSymIODisplayContrastKey,         0ULL, false },
+                { kSymIODisplaySpeakerVolumeKey,    0ULL, false },
+                { kSymIODisplayAudioMuteKey,        0ULL, false },
+                { kSymIODisplayParametersCommitKey, 0ULL, false },
+                { kSymIODisplayCapabilityStringKey, 0ULL, false },
+            };
+            check("resolve_symtab_queries resolves all 13 IODisplayParameterHandler and IODisplay symbols",
+                  resolve_symtab_queries(paramImg.nlist.data(),
+                                         static_cast<uint32_t>(paramImg.nlist.size() / 16u),
+                                         paramImg.strtab.data(),
+                                         static_cast<uint32_t>(paramImg.strtab.size()),
+                                         paramSyms, 13u) == LateBindStatus::kOk
+                  && paramSyms[0].diskAddr == kDiskParamBase
+                  && paramSyms[4].diskAddr == kDiskParamBase + 0x0200ULL
+                  && paramSyms[12].diskAddr == kDiskParamBase + 0x1030ULL);
+
+            constexpr uint32_t kParamSlots = 280u;
+            std::vector<uintptr_t> paramVt(kParamSlots + kVtableHeaderPtrs + 1u, 0u);
+            for (uint32_t i = 0u; i < kParamSlots; ++i) {
+                paramVt[kVtableHeaderPtrs + i] = static_cast<uintptr_t>(kGfxVm + kSlide + 0x9000ULL + i * 16ULL);
+            }
+            for (uint32_t s = 266u; s <= 269u; ++s) {
+                paramVt[kVtableHeaderPtrs + s] = kPureAddr;
+            }
+            paramVt[kVtableHeaderPtrs + kParamSlots] = 0u;
+
+            IODisplayParamHandlerResolvedLayout pLay {};
+            check("resolve_iodisplay_param_handler_layout discovers all 4 contiguous pure slots (266..269)",
+                  resolve_iodisplay_param_handler_layout(paramVt.data(), 136u, kPureAddr, 185u, pLay) == LateBindStatus::kOk
+                  && pLay.classSize == 136u
+                  && pLay.nslots == kParamSlots
+                  && pLay.d1 == 0u && pLay.d0 == 1u && pLay.getMetaClass == 7u && pLay.stop == 185u
+                  && pLay.setDisplay == 266u
+                  && pLay.doIntegerSet == 267u
+                  && pLay.doDataSet == 268u
+                  && pLay.doUpdate == 269u);
+
+            const VtableSlotCheck paramPureChecks[kIODisplayParamHandlerPureCount] = {
+                { pLay.setDisplay,   0ULL, true },
+                { pLay.doIntegerSet, 0ULL, true },
+                { pLay.doDataSet,    0ULL, true },
+                { pLay.doUpdate,     0ULL, true },
+            };
+            const ParentClassSpec paramSpec = {
+                "GarnetDisplayParameterHandler", "IODisplayParameterHandler",
+                pLay.classSize, pLay.nslots,
+            };
+            check("verify_parent_vtable passes for 136-byte / 280-slot IODisplayParameterHandler",
+                  verify_parent_vtable(paramVt.data(), 136u, paramSpec,
+                                       paramPureChecks, kIODisplayParamHandlerPureCount, kPureAddr).status == LateBindStatus::kOk);
+
+            const SlotPatch paramPatches[kIODisplayParamHandlerOverrideCount] = {
+                { pLay.d1,           kOwnLo + 0xA00u },
+                { pLay.d0,           kOwnLo + 0xA20u },
+                { pLay.getMetaClass, kOwnLo + 0xA40u },
+                { pLay.stop,         kOwnLo + 0xA60u },
+                { pLay.setDisplay,   kOwnLo + 0xA80u },
+                { pLay.doIntegerSet, kOwnLo + 0xAA0u },
+                { pLay.doDataSet,    kOwnLo + 0xAC0u },
+                { pLay.doUpdate,     kOwnLo + 0xAE0u },
+            };
+            std::vector<uintptr_t> paramLeaf(kParamSlots + kVtableHeaderPtrs + 1u, 0u);
+            check("synthesize_vtable patches all 8 GarnetDisplayParameterHandler slots with 0 pure slots left",
+                  synthesize_vtable(paramLeaf.data(), paramLeaf.size(), paramVt.data(), kParamSlots,
+                                    paramPatches, kIODisplayParamHandlerOverrideCount,
+                                    kOwnLo, kOwnHi, nullptr, kPureAddr) == LateBindStatus::kOk
+                  && paramLeaf[kVtableHeaderPtrs + pLay.setDisplay] == kOwnLo + 0xA80u
+                  && paramLeaf[kVtableHeaderPtrs + pLay.doUpdate] == kOwnLo + 0xAE0u
+                  && paramLeaf[kVtableHeaderPtrs + 270u] == paramVt[kVtableHeaderPtrs + 270u]);
+
+            uint32_t paramFailSlot = 0u;
+            check("planted negative: missing doUpdate patch leaves pure slot and fails closed",
+                  synthesize_vtable(paramLeaf.data(), paramLeaf.size(), paramVt.data(), kParamSlots,
+                                    paramPatches, kIODisplayParamHandlerOverrideCount - 1u,
+                                    kOwnLo, kOwnHi, &paramFailSlot, kPureAddr) == LateBindStatus::kSynthPureRemaining
+                  && paramFailSlot == pLay.doUpdate);
+
+            // Shifted build (+4 IOService slots -> 284 slots, stop=189, pure 270..273)
+            constexpr uint32_t kShiftedParamSlots = 284u;
+            std::vector<uintptr_t> shiftedParamVt(kShiftedParamSlots + kVtableHeaderPtrs + 1u, 0u);
+            for (uint32_t i = 0u; i < kShiftedParamSlots; ++i) {
+                shiftedParamVt[kVtableHeaderPtrs + i] = static_cast<uintptr_t>(kGfxVm + kSlide + 0xC000ULL + i * 16ULL);
+            }
+            for (uint32_t s = 270u; s <= 273u; ++s) {
+                shiftedParamVt[kVtableHeaderPtrs + s] = kPureAddr;
+            }
+            IODisplayParamHandlerResolvedLayout shiftedLay {};
+            check("resolve_iodisplay_param_handler_layout handles shifted vtable (284 slots, 270..273)",
+                  resolve_iodisplay_param_handler_layout(shiftedParamVt.data(), 144u, kPureAddr, 189u, shiftedLay) == LateBindStatus::kOk
+                  && shiftedLay.stop == 189u
+                  && shiftedLay.setDisplay == 270u
+                  && shiftedLay.doIntegerSet == 271u
+                  && shiftedLay.doDataSet == 272u
+                  && shiftedLay.doUpdate == 273u);
+
+            // Negative controls: non-contiguous pure slots, 5 pure slots, bad class size, colliding stop slot
+            {
+                auto gapVt = paramVt;
+                gapVt[kVtableHeaderPtrs + 269u] = static_cast<uintptr_t>(kGfxVm + kSlide + 0x9990ULL);
+                gapVt[kVtableHeaderPtrs + 270u] = kPureAddr;
+                check("planted negative: non-contiguous IODisplayParameterHandler pure slots fail closed",
+                      resolve_iodisplay_param_handler_layout(gapVt.data(), 136u, kPureAddr, 185u, pLay) == LateBindStatus::kVtablePureMismatch);
+            }
+            {
+                auto extraPureVt = paramVt;
+                extraPureVt[kVtableHeaderPtrs + 270u] = kPureAddr;
+                check("planted negative: 5 pure slots in IODisplayParameterHandler fails closed",
+                      resolve_iodisplay_param_handler_layout(extraPureVt.data(), 136u, kPureAddr, 185u, pLay) == LateBindStatus::kVtablePureMismatch);
+            }
+            check("planted negative: undersized IODisplayParameterHandler class fails closed",
+                  resolve_iodisplay_param_handler_layout(paramVt.data(), 128u, kPureAddr, 185u, pLay) == LateBindStatus::kClassSizeMismatch);
+            check("planted negative: stop slot colliding with pure block fails closed",
+                  resolve_iodisplay_param_handler_layout(paramVt.data(), 136u, kPureAddr, 266u, pLay) == LateBindStatus::kVtableSlotMismatch);
+            check("validate_late_instance_layout passes for 136-byte IODisplayParameterHandler + extra",
+                  validate_late_instance_layout(136u, 144u, 152u) == LateBindStatus::kOk);
+        }
+
         // Zero-based SystemKernelExtensions.kc VM offsets (macOS 26 kmutil MH_FILESET format)
         constexpr uint64_t kZeroBaseGfxVm = 0x14CE4000ULL;
         constexpr uint64_t kZeroBaseAccVm = 0x14B65000ULL;
