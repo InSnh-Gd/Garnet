@@ -11,11 +11,35 @@
 
 namespace rdna4fbprimary {
 
-constexpr size_t kMaxInstalledModes = 256u;
+constexpr size_t kMaxInstalledModes = 512u;
 constexpr uint32_t kDetailedTimingModeIdBit = 0x80000000u;
 // Positive non-colliding sibling mode ID flag for built-in DisplayID / CVT-RB2 HDR10 modes
-// (bit 31 stays 0 so it never collides with CoreDisplay's 0x80000000|... installed IDs).
+// (bit 31 stays 0 so it never collides with CoreDisplay's 0x80001xxx installed IDs).
 constexpr uint32_t kBuiltinHdrModeFlag = 0x00010000u;
+
+// IODisplayScalerInformation limits published when opt-in `garnet-scaler=1` is active:
+// up/down-sampling up to 7680x4320 (covers scale-resolutions-4k through 6720x3780 plus 5K/6K/8K),
+// without StretchOnly (0x1), Inset (0x10), or Rotate (0x20).
+constexpr uint32_t kScalerMaxHorizontalPixels = 7680u;
+constexpr uint32_t kScalerMaxVerticalPixels   = 4320u;
+constexpr uint32_t kScalerFeatureUpSample     = 0x00000002u; // kIOScaleCanUpSamplePixels
+constexpr uint32_t kScalerFeatureDownSample   = 0x00000004u; // kIOScaleCanDownSamplePixels
+
+struct ScalerInfoSpec {
+	uint32_t version;
+	uint32_t scalerFeatures;
+	uint32_t maxHorizontalPixels;
+	uint32_t maxVerticalPixels;
+};
+
+constexpr ScalerInfoSpec buildScalerInfoSpec() {
+	return ScalerInfoSpec {
+		0u,
+		kScalerFeatureUpSample | kScalerFeatureDownSample,
+		kScalerMaxHorizontalPixels,
+		kScalerMaxVerticalPixels,
+	};
+}
 
 // IOGraphicsTypes.h kConnectionColorMode / kConnectionColorModesSupported values.
 constexpr uint32_t kColorModeReserved = 0x00000000u;
@@ -39,6 +63,9 @@ struct InstalledMode {
 	uint32_t modeId;
 	uint32_t appleTimingId;
 	rdna4edidmodes::DetailedTiming timing;
+	uint32_t horizontalScaled;
+	uint32_t verticalScaled;
+	uint32_t scalerFlags;
 	uint32_t signalConfig;
 	uint32_t signalLevels;
 	uint64_t minPixelClockHz;
@@ -53,6 +80,12 @@ struct InstalledMode {
 	uint16_t vBlankMaxShrink;
 
 	bool isHdr10() const { return (color.dynamicRange & 0x0002u) != 0u; }
+	uint32_t nominalWidth() const { return horizontalScaled ? horizontalScaled : timing.width; }
+	uint32_t nominalHeight() const { return verticalScaled ? verticalScaled : timing.height; }
+	bool isScaled() const {
+		return (horizontalScaled != 0u && horizontalScaled != timing.width) ||
+		       (verticalScaled != 0u && verticalScaled != timing.height);
+	}
 };
 
 struct ModeTable {
@@ -67,6 +100,7 @@ struct ModeTable {
 	uint16_t imageHeightMm;
 	bool fromEdid;
 	bool allowBuiltinHdr10;
+	bool allowScaledModes;
 };
 
 struct ModeInfoSummary {
@@ -170,6 +204,12 @@ constexpr bool hdradv_enabled(bool present, uint32_t value) {
 // Boot-arg `garnet-hdr10` (default ON unless explicitly set to 0; strictly gated on CTA-861 HDR10 static metadata).
 constexpr bool hdr10_enabled(bool present, uint32_t value) {
 	return !present || value != 0u;
+}
+
+// Boot-arg `garnet-scaler` (default OFF; opt-in `garnet-scaler=1` publishes kIOFBScalerInfoKey
+// and accepts CoreDisplay scale-resolutions-4k scaled detailed timings).
+constexpr bool scaler_enabled(bool present, uint32_t value) {
+	return present && value != 0u;
 }
 
 // Expose depth index 1 (ARGB2101010) only when gated on and both sink and live/upgradable link carry >=10 bpc.
@@ -637,18 +677,34 @@ struct DetailedTimingValidationCaps {
 	uint16_t supportedDynamicRange;
 	bool allow30Bit;
 	bool dscSupported;
+	bool allowScaledModes;
 };
 
 inline bool validateDetailedTimingCandidate(const DetailedTimingCandidate &in,
                                             const DetailedTimingValidationCaps &caps,
                                             InstalledMode *out) {
-	// Reject interlaced, rotated, or hardware-scaled modes (DCN path drives unscaled progressive raster).
+	// Always reject interlaced, rotated, or inset modes.
 	if ((in.signalConfig & 0x00000004u) != 0u) return false;
 	if ((in.scalerFlags & 0x000000f0u) != 0u) return false;
 	if (in.horizontalScaledInset != 0u || in.verticalScaledInset != 0u) return false;
-	if ((in.horizontalScaled != 0u && in.horizontalScaled != in.hActive) ||
-	    (in.verticalScaled != 0u && in.verticalScaled != in.vActive)) {
-		return false;
+
+	const bool hasHScale = (in.horizontalScaled != 0u && in.horizontalScaled != in.hActive);
+	const bool hasVScale = (in.verticalScaled != 0u && in.verticalScaled != in.vActive);
+	if (hasHScale || hasVScale) {
+		if (!caps.allowScaledModes) return false;
+		if (in.horizontalScaled == 0u || in.verticalScaled == 0u) return false;
+		if (in.horizontalScaled < 320u || in.horizontalScaled > kScalerMaxHorizontalPixels ||
+		    in.verticalScaled < 200u || in.verticalScaled > kScalerMaxVerticalPixels) {
+			return false;
+		}
+		if ((in.scalerFlags & ~0x00000001u) != 0u) return false;
+	} else {
+		if ((in.horizontalScaled != 0u) != (in.verticalScaled != 0u)) return false;
+		if (in.horizontalScaled != 0u && caps.allowScaledModes) {
+			if ((in.scalerFlags & ~0x00000001u) != 0u) return false;
+		} else if (in.scalerFlags != 0u) {
+			return false;
+		}
 	}
 
 	if (in.hActive < 320u || in.hActive > rdna4edidmodes::MaxModeWidth ||
@@ -757,6 +813,9 @@ inline bool validateDetailedTimingCandidate(const DetailedTimingCandidate &in,
 		out->modeId                    = in.modeId;
 		out->appleTimingId             = in.appleTimingId;
 		out->timing                    = dt;
+		out->horizontalScaled          = in.horizontalScaled;
+		out->verticalScaled            = in.verticalScaled;
+		out->scalerFlags               = in.scalerFlags;
 		out->signalConfig              = in.signalConfig;
 		out->signalLevels              = in.signalLevels;
 		out->minPixelClockHz           = in.minPixelClockHz ? in.minPixelClockHz : in.pixelClockHz;
@@ -1182,10 +1241,12 @@ inline void buildModeTable(const uint8_t *edidBytes, size_t edidLen,
                            bool synthesizeRefreshSteps = false,
                            bool capToFramebuffer = true,
                            uint64_t maxApertureBytes = 0ull,
-                           bool allowBuiltinHdr10 = false) {
+                           bool allowBuiltinHdr10 = false,
+                           bool allowScaledModes = false) {
 	if (!out) return;
 	memset(out, 0, sizeof(*out));
 	out->allowBuiltinHdr10 = allowBuiltinHdr10;
+	out->allowScaledModes = allowScaledModes;
 	out->consoleWidth = consoleW ? consoleW : 1920u;
 	out->consoleHeight = consoleH ? consoleH : 1080u;
 	out->consoleRowBytes = (consoleRowBytes >= out->consoleWidth * 4u)
@@ -1347,19 +1408,21 @@ inline bool modeInfoForId(const ModeTable &t, int32_t modeId, ModeInfoSummary *o
 	                          findBuiltinHdr10Mode(t, static_cast<uint32_t>(modeId), nullptr, nullptr);
 
 	*out = ModeInfoSummary {};
-	out->nominalWidth = m.width;
-	out->nominalHeight = m.height;
+	out->nominalWidth = isInstalled ? im.nominalWidth() : m.width;
+	out->nominalHeight = isInstalled ? im.nominalHeight() : m.height;
 	out->refreshFixed16_16 = m.refresh1616();
 	out->maxDepthIndex = allow30 ? 1u : 0u;
 	out->imageWidthMm = t.imageWidthMm;
 	out->imageHeightMm = t.imageHeightMm;
-	// Valid | Safe (0x3); Default (0x4) only on activeModeId (never HDR10); Native (0x02000000) on preferred/console match.
+	// Valid | Safe (0x3); Default (0x4) only on activeModeId (never HDR10); Native (0x02000000) on unscaled preferred/console match.
 	out->flags = 0x3u;
 	if (!isInstalled && !isBuiltinHdr && static_cast<uint32_t>(modeId) == t.activeModeId) {
 		out->flags |= 0x4u;
 	}
-	if (m.preferred || (!isInstalled && !isBuiltinHdr && t.fromEdid && idx == 0u) ||
-	    (m.width == t.consoleWidth && m.height == t.consoleHeight)) {
+	const bool isScaled = isInstalled && im.isScaled();
+	if (!isScaled &&
+	    (m.preferred || (!isInstalled && !isBuiltinHdr && t.fromEdid && idx == 0u) ||
+	     (m.width == t.consoleWidth && m.height == t.consoleHeight))) {
 		out->flags |= 0x02000000u;
 	}
 	return true;

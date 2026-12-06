@@ -597,6 +597,9 @@ void AMDGarnetPrimaryFramebuffer::rebuildModeTableLocked() {
         rdna4fbprimary::effective30BitLinkBpc(canUpgradeLinkBpcLocked(), fLinkBpc, colorCap);
     const bool allowBuiltinHdr10 = rdna4fbprimary::allowBuiltinHdr10ForCaps(
         fHdrAdvOn, fHdr10Gate, allow30, fCtaCaps, sinkBpc, effLinkBpc);
+    uint32_t scalerArg = 0u;
+    const bool allowScaledModes = rdna4fbprimary::scaler_enabled(
+        PE_parse_boot_argn("garnet-scaler", &scalerArg, sizeof(scalerArg)), scalerArg);
     rdna4fbprimary::buildModeTable(
         fEdidLen >= rdna4edidmodes::BlockSize ? fEdid : nullptr,
         fEdidLen,
@@ -607,7 +610,8 @@ void AMDGarnetPrimaryFramebuffer::rebuildModeTableLocked() {
         /*synthesizeRefreshSteps=*/synth,
         /*capToFramebuffer=*/true,
         /*maxApertureBytes=*/fConsoleLen,
-        allowBuiltinHdr10);
+        allowBuiltinHdr10,
+        allowScaledModes);
 
     rdna4edidmodes::DetailedTiming act {};
     if (rdna4fbprimary::modeForId(fModes, static_cast<IODisplayModeID>(fModes.activeModeId), &act)) {
@@ -1138,9 +1142,15 @@ IOReturn AMDGarnetPrimaryFramebuffer::getTimingInfoForDisplayMode(IODisplayModeI
     info->flags = kIODetailedTimingValid;
     auto &d = info->detailedInfo.v2;
     if (isInstalled) {
+        if (im.isScaled()) {
+            info->flags |= kIOScalingInfoValid;
+        }
         info->appleTimingID               = im.appleTimingId ? im.appleTimingId : kIOTimingIDInvalid;
         d.__reservedA[0]                  = im.modeId;
         d.__reservedA[1]                  = im.appleTimingId;
+        d.scalerFlags                     = im.scalerFlags;
+        d.horizontalScaled                = im.horizontalScaled;
+        d.verticalScaled                  = im.verticalScaled;
         d.signalConfig                    = im.signalConfig;
         d.signalLevels                    = im.signalLevels;
         d.pixelClock                      = im.timing.pixelClockHz;
@@ -1245,6 +1255,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::validateDetailedTiming(void *description, 
     vcaps.allow30Bit             = allow30;
     vcaps.dscSupported           = fActiveOutput.found && fActiveOutput.isDp &&
                                    fDpcdCaps.valid && fDpcdCaps.dscSupported;
+    vcaps.allowScaledModes       = fModes.allowScaledModes;
 
     ok = rdna4fbprimary::validateDetailedTimingCandidate(cand, vcaps, &validated);
     consW = fModes.consoleWidth;
@@ -1264,18 +1275,24 @@ IOReturn AMDGarnetPrimaryFramebuffer::validateDetailedTiming(void *description, 
     if (isModeDesc) {
         auto *modeDesc = static_cast<IOFBDisplayModeDescription *>(description);
         bzero(&modeDesc->info, sizeof(modeDesc->info));
-        modeDesc->info.nominalWidth  = validated.timing.width;
-        modeDesc->info.nominalHeight = validated.timing.height;
+        modeDesc->info.nominalWidth  = validated.nominalWidth();
+        modeDesc->info.nominalHeight = validated.nominalHeight();
         modeDesc->info.refreshRate   = static_cast<IOFixed1616>(validated.timing.refresh1616());
         modeDesc->info.maxDepthIndex = allow30 ? 1 : 0;
         modeDesc->info.imageWidth    = imgW;
         modeDesc->info.imageHeight   = imgH;
         modeDesc->info.flags         = kDisplayModeValidFlag | kDisplayModeSafeFlag |
                                        kDisplayModeValidForHiResFlag | kDisplayModeAcceleratorBackedFlag;
-        if (validated.timing.width == consW && validated.timing.height == consH) {
+        if (!validated.isScaled() &&
+            validated.timing.width == consW && validated.timing.height == consH) {
             modeDesc->info.flags |= kDisplayModeNativeFlag;
         }
         modeDesc->timingInfo.flags |= kIODetailedTimingValid;
+        if (validated.isScaled()) {
+            modeDesc->timingInfo.flags |= kIOScalingInfoValid;
+        } else {
+            modeDesc->timingInfo.flags &= ~kIOScalingInfoValid;
+        }
     }
     return kIOReturnSuccess;
 }
@@ -1339,8 +1356,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
     vcaps.allow30Bit             = allow30;
     vcaps.dscSupported           = fActiveOutput.found && fActiveOutput.isDp &&
                                    fDpcdCaps.valid && fDpcdCaps.dscSupported;
+    vcaps.allowScaledModes       = fModes.allowScaledModes;
 
-    for (unsigned int i = 0u; i < n && i < 512u && fModes.installedCount < rdna4fbprimary::kMaxInstalledModes; ++i) {
+    for (unsigned int i = 0u; i < n && i < 1024u && fModes.installedCount < rdna4fbprimary::kMaxInstalledModes; ++i) {
         OSData *d = OSDynamicCast(OSData, array->getObject(i));
         if (!d || !d->getBytesNoCopy()) continue;
         const unsigned int dlen = d->getLength();

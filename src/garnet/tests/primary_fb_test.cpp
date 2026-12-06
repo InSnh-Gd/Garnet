@@ -1420,6 +1420,159 @@ int main() {
 		       "disabled gate rejects built-in HDR10 sibling ID");
 	}
 
+	// Opt-in garnet-scaler=1 (kIOFBScalerInfoKey + scaled InstalledMode validation & echo):
+	// strictly OFF by default; when opted in, exposes 7680x4320 up/down-sample caps without StretchOnly,
+	// accepts CoreDisplay scale-resolutions-4k modes (3008x1692..6720x3780) on 3840x2160 wire timing,
+	// reports scaled nominalWidth/Height while keeping pixelSpecForMode bound to physical hActive x vActive.
+	{
+		expect(!scaler_enabled(false, 0u), "garnet-scaler default OFF when absent (val=0)");
+		expect(!scaler_enabled(false, 1u), "garnet-scaler default OFF when absent (val=1)");
+		expect(!scaler_enabled(true, 0u), "garnet-scaler=0 keeps scaler disabled");
+		expect(scaler_enabled(true, 1u), "garnet-scaler=1 enables opt-in scaler");
+
+		const ScalerInfoSpec sc = buildScalerInfoSpec();
+		expect_u("IODisplayScalerInformation version == 0", sc.version, 0u);
+		expect_u("IODisplayScalerInformation features == UpSample|DownSample (0x6)", sc.scalerFeatures, 0x6u);
+		expect((sc.scalerFeatures & 0x1u) == 0u, "IODisplayScalerInformation never sets StretchOnly (0x1)");
+		expect((sc.scalerFeatures & 0x30u) == 0u, "IODisplayScalerInformation never advertises Inset/Rotate");
+		expect_u("IODisplayScalerInformation maxHorizontalPixels == 7680", sc.maxHorizontalPixels, 7680u);
+		expect_u("IODisplayScalerInformation maxVerticalPixels == 4320", sc.maxVerticalPixels, 4320u);
+		expect_u("kMaxInstalledModes raised to 512", kMaxInstalledModes, 512u);
+
+		DetailedTimingValidationCaps vcaps {};
+		vcaps.maxPixelClockHz        = 2720000000ULL;
+		vcaps.maxApertureBytes       = kMaxFullBarConsoleApertureBytes; // 63.875 MiB (< 6016x3384 77.66 MiB!)
+		vcaps.consoleWidth           = 3840u;
+		vcaps.consoleHeight          = 2160u;
+		vcaps.consoleRowBytes        = 3840u * 4u;
+		vcaps.supportedPixelEncoding = 0x0001u;
+		vcaps.supportedBpc           = 0x0006u;
+		vcaps.supportedColorimetry   = kRangeColorimetrySdrBase | 0x0100u;
+		vcaps.supportedDynamicRange  = 0x0003u;
+		vcaps.allow30Bit             = true;
+		vcaps.dscSupported           = true;
+		vcaps.allowScaledModes       = false;
+
+		DetailedTimingCandidate sc5k {};
+		sc5k.modeId                = 0x80001100u;
+		sc5k.horizontalScaled      = 5120u;
+		sc5k.verticalScaled        = 2880u;
+		sc5k.scalerFlags           = 0u;
+		sc5k.pixelClockHz          = 1188000000ULL;
+		sc5k.hActive               = 3840u; sc5k.hBlank = 560u; sc5k.hSyncOffset = 176u; sc5k.hSyncWidth = 88u;
+		sc5k.vActive               = 2160u; sc5k.vBlank = 90u;  sc5k.vSyncOffset = 8u;   sc5k.vSyncWidth = 10u;
+		sc5k.hSyncConfig           = 1u;    sc5k.vSyncConfig = 1u;
+		sc5k.numLinks              = 2u;
+		sc5k.pixelEncoding         = 0x0001u;
+		sc5k.bitsPerColorComponent = 0x0004u;
+		sc5k.colorimetry           = 0x0001u; // DP NativeRGB
+		sc5k.dynamicRange          = 0x0001u; // SDR
+
+		InstalledMode im {};
+		expect(!validateDetailedTimingCandidate(sc5k, vcaps, &im),
+		       "garnet-scaler=0 (default) rejects 5120x2880 scaled mode on 3840x2160");
+
+		// Opt-in enabled: accept 3008x1692 (upsample), 5120x2880, 6016x3384, 6720x3780 (downsample)
+		// including HDR10 scaled variants, while still binding aperture & pixelSpec to 3840x2160!
+		vcaps.allowScaledModes = true;
+		const uint32_t scaledPairs[][2] = {
+			{ 3008u, 1692u },
+			{ 5120u, 2880u },
+			{ 6016u, 3384u },
+			{ 6720u, 3780u },
+		};
+		ModeTable scTbl {};
+		uint8_t dummyEdid[128] {};
+		buildModeTable(dummyEdid, 0u, 3840u, 2160u, 3840u * 4u, &scTbl,
+		               2720000000ULL, false, false, true, kMaxFullBarConsoleApertureBytes,
+		               false, /*allowScaledModes=*/true);
+		expect(scTbl.allowScaledModes, "buildModeTable stores allowScaledModes=true");
+
+		uint32_t nextId = 0x80001100u;
+		for (const auto &pair : scaledPairs) {
+			DetailedTimingCandidate c = sc5k;
+			c.modeId = nextId++;
+			c.horizontalScaled = pair[0];
+			c.verticalScaled   = pair[1];
+			InstalledMode outSdr {};
+			expect(validateDetailedTimingCandidate(c, vcaps, &outSdr),
+			       "garnet-scaler=1 accepts scale-resolutions-4k SDR scaled mode within 64 MiB physical aperture");
+			expect(outSdr.isScaled() &&
+			       outSdr.horizontalScaled == pair[0] && outSdr.verticalScaled == pair[1] &&
+			       outSdr.nominalWidth() == pair[0] && outSdr.nominalHeight() == pair[1] &&
+			       outSdr.timing.width == 3840u && outSdr.timing.height == 2160u,
+			       "scaled InstalledMode preserves horizontalScaled/verticalScaled and physical 3840x2160 timing");
+			expect(upsertInstalledMode(scTbl, outSdr), "upsert scaled SDR InstalledMode succeeds");
+
+			ModeInfoSummary mi {};
+			expect(modeInfoForId(scTbl, static_cast<int32_t>(outSdr.modeId), &mi, /*allow30=*/true),
+			       "modeInfoForId resolves scaled InstalledMode");
+			expect_u("scaled modeInfoForId nominalWidth matches horizontalScaled", mi.nominalWidth, pair[0]);
+			expect_u("scaled modeInfoForId nominalHeight matches verticalScaled", mi.nominalHeight, pair[1]);
+			expect((mi.flags & 0x02000000u) == 0u && (mi.flags & 0x4u) == 0u,
+			       "scaled InstalledMode is neither Native nor Default");
+
+			PixelSpec px {};
+			expect(pixelSpecForMode(scTbl, static_cast<int32_t>(outSdr.modeId), 1, true, &px, /*allow30=*/true),
+			       "pixelSpecForMode resolves scaled InstalledMode");
+			expect_u("scaled pixelSpec activeWidth stays physical 3840", px.activeWidth, 3840u);
+			expect_u("scaled pixelSpec activeHeight stays physical 2160", px.activeHeight, 2160u);
+			expect(static_cast<uint64_t>(px.bytesPerPlane) <= kMaxFullBarConsoleApertureBytes,
+			       "scaled pixelSpec plane bytes stay within 64 MiB physical aperture");
+
+			// Paired scaled HDR10 variant (dynamicRange=2) also accepted and marked HDR10.
+			c.modeId = nextId++;
+			c.dynamicRange = 0x0002u;
+			InstalledMode outHdr {};
+			expect(validateDetailedTimingCandidate(c, vcaps, &outHdr) && outHdr.isHdr10() &&
+			       upsertInstalledMode(scTbl, outHdr) &&
+			       modeIsHdr10(scTbl, static_cast<int32_t>(outHdr.modeId)) &&
+			       !modeIsHdr10(scTbl, static_cast<int32_t>(outSdr.modeId)),
+			       "scaled HDR10 variant validated and distinguished from scaled SDR");
+		}
+
+		// Reject rotation, non-zero insets, half-scaled axes, out-of-range scaled dimensions, and interlaced.
+		DetailedTimingCandidate bad = sc5k;
+		bad.scalerFlags = 0x10u; // kIOScaleSwapAxes / rotate
+		expect(!validateDetailedTimingCandidate(bad, vcaps, &im), "scaled mode rejects rotation flags");
+		bad = sc5k; bad.scalerFlags = 0x20u;
+		expect(!validateDetailedTimingCandidate(bad, vcaps, &im), "scaled mode rejects invertX rotation flag");
+		bad = sc5k; bad.horizontalScaledInset = 16u;
+		expect(!validateDetailedTimingCandidate(bad, vcaps, &im), "scaled mode rejects horizontalScaledInset");
+		bad = sc5k; bad.verticalScaledInset = 8u;
+		expect(!validateDetailedTimingCandidate(bad, vcaps, &im), "scaled mode rejects verticalScaledInset");
+		bad = sc5k; bad.verticalScaled = 0u;
+		expect(!validateDetailedTimingCandidate(bad, vcaps, &im), "scaled mode rejects half-specified verticalScaled=0");
+		bad = sc5k; bad.horizontalScaled = 8192u;
+		expect(!validateDetailedTimingCandidate(bad, vcaps, &im), "scaled mode rejects horizontalScaled > 7680");
+		bad = sc5k; bad.verticalScaled = 4800u;
+		expect(!validateDetailedTimingCandidate(bad, vcaps, &im), "scaled mode rejects verticalScaled > 4320");
+		bad = sc5k; bad.signalConfig = 0x4u;
+		expect(!validateDetailedTimingCandidate(bad, vcaps, &im), "scaled mode rejects interlaced timing");
+		// 1:1 horizontalScaled==hActive with kIOScaleStretchToFit allowed when scaler enabled, rejected when off or unscaled 0x0.
+		DetailedTimingCandidate oneToOne = sc5k;
+		oneToOne.horizontalScaled = 3840u; oneToOne.verticalScaled = 2160u; oneToOne.scalerFlags = 0x1u;
+		expect(validateDetailedTimingCandidate(oneToOne, vcaps, &im) && !im.isScaled(),
+		       "garnet-scaler=1 accepts 1:1 stretch flag as unscaled mode");
+		DetailedTimingValidationCaps vcapsOff = vcaps;
+		vcapsOff.allowScaledModes = false;
+		expect(!validateDetailedTimingCandidate(oneToOne, vcapsOff, &im),
+		       "garnet-scaler=0 rejects 1:1 stretch flag");
+		bad = sc5k; bad.horizontalScaled = 0u; bad.verticalScaled = 0u; bad.scalerFlags = 0x1u;
+		expect(!validateDetailedTimingCandidate(bad, vcaps, &im),
+		       "scalerFlags=0x1 rejected when horizontalScaled/verticalScaled are 0");
+
+		// Verify 512-mode installed table capacity (>256 modes without truncation).
+		clearInstalledModes(scTbl);
+		for (uint32_t k = 0u; k < 320u; ++k) {
+			InstalledMode m {};
+			m.modeId = 0x80002000u + k;
+			m.timing.width = 3840u; m.timing.height = 2160u;
+			expect(upsertInstalledMode(scTbl, m), "upsertInstalledMode accepts >256 scaled+HDR modes up to 512");
+		}
+		expect_u("installedCount reaches 320 without 256 truncation", scTbl.installedCount, 320u);
+	}
+
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

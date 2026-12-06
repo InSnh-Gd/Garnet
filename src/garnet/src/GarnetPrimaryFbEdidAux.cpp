@@ -482,6 +482,7 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
     bzero(&tr, sizeof(tr));
     rdna4_agdc_port_state agdcSnap {};
     bool publishRange = false;
+    bool publishScaler = false;
 
     IOLockLock(fFbLock);
     const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
@@ -492,6 +493,7 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
     const bool allow30 = allow30BitLocked();
     const bool allowHdr10 = fHdrAdvOn && fHdr10Gate && allow30;
     publishRange = fHdrAdvOn;
+    publishScaler = fModes.allowScaledModes;
 
     uint64_t maxPclk = 600000000ULL;
     uint64_t maxBwBps = 17280000000ULL; // HBR2 4-lane DP default
@@ -674,11 +676,33 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
 
     if (!publishRange) {
         removeProperty(kIOFBTimingRangeKey);
-        return;
-    }
-    if (OSData *d = OSData::withBytes(&tr, static_cast<unsigned int>(sizeof(tr)))) {
+    } else if (OSData *d = OSData::withBytes(&tr, static_cast<unsigned int>(sizeof(tr)))) {
         setProperty(kIOFBTimingRangeKey, d);
         d->release();
+    }
+
+    static_assert(sizeof(IODisplayScalerInformation) == 48u,
+                  "IODisplayScalerInformation size drift");
+    static_assert(__builtin_offsetof(IODisplayScalerInformation, scalerFeatures) == 0x10u,
+                  "IODisplayScalerInformation scalerFeatures offset drift");
+    static_assert(__builtin_offsetof(IODisplayScalerInformation, maxHorizontalPixels) == 0x14u,
+                  "IODisplayScalerInformation maxHorizontalPixels offset drift");
+    static_assert(__builtin_offsetof(IODisplayScalerInformation, maxVerticalPixels) == 0x18u,
+                  "IODisplayScalerInformation maxVerticalPixels offset drift");
+    if (publishScaler) {
+        IODisplayScalerInformation si {};
+        bzero(&si, sizeof(si));
+        const rdna4fbprimary::ScalerInfoSpec ss = rdna4fbprimary::buildScalerInfoSpec();
+        si.version             = ss.version;
+        si.scalerFeatures      = ss.scalerFeatures;
+        si.maxHorizontalPixels = ss.maxHorizontalPixels;
+        si.maxVerticalPixels   = ss.maxVerticalPixels;
+        if (OSData *sd = OSData::withBytes(&si, static_cast<unsigned int>(sizeof(si)))) {
+            setProperty(kIOFBScalerInfoKey, sd);
+            sd->release();
+        }
+    } else {
+        removeProperty(kIOFBScalerInfoKey);
     }
 }
 
