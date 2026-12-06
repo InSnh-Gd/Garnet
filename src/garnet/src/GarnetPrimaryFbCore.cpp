@@ -25,6 +25,8 @@
 #include <string.h>
 #include <sys/kauth.h>
 
+#include "GarnetBootSequencer.hpp"
+#include "amd/amdgpu_init.h"
 #include "amd/amdgpu_log.h"
 #include "amd/amdgpu_regs.h"
 #include "amd/garnet_boot_watchdog_pure.h"
@@ -240,7 +242,17 @@ bool AMDGarnetPrimaryFramebuffer::canUpgradeLinkBpcLocked() const {
         fActiveOutput.found, fActiveOutput.isDp, fHdmiCaps.valid, fHdmiCaps.isHdmi);
 }
 
+static_assert(rdna4fbprimary::kDesktopMetalMinStage == static_cast<uint32_t>(amdgpu::BringupStage::ComputeDispatch),
+              "kDesktopMetalMinStage must match BringupStage::ComputeDispatch");
+
+bool AMDGarnetPrimaryFramebuffer::desktopMetalBackedLocked() const {
+    rdna4fbprimary::DesktopMetalGateIn gate = fDesktopMetalGate;
+    gate.accelUnavailable = fAccelUnavailable || garnet_boot_accel_unavailable();
+    return rdna4fbprimary::desktop_metal_accel_allowed(gate);
+}
+
 bool AMDGarnetPrimaryFramebuffer::allow30BitLocked() const {
+    if (!desktopMetalBackedLocked()) return false;
     const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
     const uint8_t effLinkBpc =
         rdna4fbprimary::effective30BitLinkBpc(canUpgradeLinkBpcLocked(), fLinkBpc, fLinkBpcCap);
@@ -324,6 +336,40 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     arg = 1u;
     fAllow30Bit = rdna4fbprimary::fb30_enabled(
         PE_parse_boot_argn("garnet-fb30", &arg, sizeof(arg)), arg);
+    {
+        static constexpr char kSafeModeBootArg[] = "-x";
+        uint32_t safeArg = 0u, metalArg = 1u, auxArg = 1u, dispArg = 1u, wsArg = 1u;
+        uint32_t stageArg = rdna4fbprimary::kDesktopMetalMinStage, nativeArg = 1u;
+        fDesktopMetalGate = {};
+        fDesktopMetalGate.safeMode               = PE_parse_boot_argn(kSafeModeBootArg, &safeArg, sizeof(safeArg));
+        fDesktopMetalGate.garnetMetalPresent     = PE_parse_boot_argn("garnet-metal", &metalArg, sizeof(metalArg));
+        fDesktopMetalGate.garnetMetalVal         = metalArg;
+        fDesktopMetalGate.garnetAuxPresent       = PE_parse_boot_argn("garnet-aux", &auxArg, sizeof(auxArg));
+        fDesktopMetalGate.garnetAuxVal           = auxArg;
+        fDesktopMetalGate.garnetMetalDispPresent = PE_parse_boot_argn("garnet-metal-disp", &dispArg, sizeof(dispArg));
+        fDesktopMetalGate.garnetMetalDispVal     = dispArg;
+        fDesktopMetalGate.garnetMetalWsPresent   = PE_parse_boot_argn("garnet-metal-ws", &wsArg, sizeof(wsArg));
+        fDesktopMetalGate.garnetMetalWsVal       = wsArg;
+        fDesktopMetalGate.garnetStagePresent     = PE_parse_boot_argn("garnet-stage", &stageArg, sizeof(stageArg));
+        fDesktopMetalGate.garnetStageVal         = stageArg;
+        fDesktopMetalGate.garnetNativePresent    = PE_parse_boot_argn("garnet-native", &nativeArg, sizeof(nativeArg));
+        fDesktopMetalGate.garnetNativeVal        = nativeArg;
+        fDesktopMetalGate.accelUnavailable       = false;
+        fAccelUnavailable                        = garnet_boot_accel_unavailable();
+        if (!desktopMetalBackedLocked()) {
+            RDNA4LOG("primary-fb: desktop Metal acceleration disabled/unavailable "
+                     "(safe=%u metal=%u/%u aux=%u/%u disp=%u/%u ws=%u/%u stage=%u/%u native=%u/%u bootUnavail=%u); "
+                     "gating 30-bit FB and accelerator-backed mode flag off",
+                     fDesktopMetalGate.safeMode ? 1u : 0u,
+                     fDesktopMetalGate.garnetMetalPresent ? 1u : 0u, fDesktopMetalGate.garnetMetalVal,
+                     fDesktopMetalGate.garnetAuxPresent ? 1u : 0u, fDesktopMetalGate.garnetAuxVal,
+                     fDesktopMetalGate.garnetMetalDispPresent ? 1u : 0u, fDesktopMetalGate.garnetMetalDispVal,
+                     fDesktopMetalGate.garnetMetalWsPresent ? 1u : 0u, fDesktopMetalGate.garnetMetalWsVal,
+                     fDesktopMetalGate.garnetStagePresent ? 1u : 0u, fDesktopMetalGate.garnetStageVal,
+                     fDesktopMetalGate.garnetNativePresent ? 1u : 0u, fDesktopMetalGate.garnetNativeVal,
+                     fAccelUnavailable ? 1u : 0u);
+        }
+    }
     arg = 1u;
     fHdrAdvOn = rdna4fbprimary::hdradv_enabled(
         PE_parse_boot_argn("garnet-hdradv", &arg, sizeof(arg)), arg);
@@ -808,6 +854,43 @@ void AMDGarnetPrimaryFramebuffer::onDriverReady(GarnetDriver *driver) {
     }
 }
 
+void AMDGarnetPrimaryFramebuffer::onAccelUnavailable(GarnetDriver *driver) {
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !fFbLock) return;
+    if (fPci && driver && driver->pci() && driver->pci() != fPci) return;
+
+    bool shouldPublish = false;
+    bool controllerUp = false;
+    bool connected = false;
+    IOLockLock(fFbLock);
+    const bool bootAllowed = rdna4fbprimary::desktop_metal_accel_allowed(fDesktopMetalGate);
+    if (!fAccelUnavailable) {
+        fAccelUnavailable = true;
+        if (bootAllowed) {
+            if (!fHdrMetaValid) {
+                fHdrRequested = false;
+            }
+            rebuildModeTableLocked();
+            rdna4edidmodes::DetailedTiming tmp {};
+            if (!rdna4fbprimary::modeForId(fModes, fCurrentMode, &tmp)) {
+                fCurrentMode = static_cast<IODisplayModeID>(fModes.activeModeId);
+            }
+            shouldPublish = true;
+            controllerUp = fControllerUp;
+            connected = fDisplayConnected;
+        }
+    }
+    IOLockUnlock(fFbLock);
+
+    if (shouldPublish) {
+        publishTimingRangeProperty();
+        RDNA4LOG("primary-fb: boot sequence finished without armed accelerator; "
+                 "gating 30-bit FB and accelerator-backed mode flag off");
+        if (controllerUp && connected) {
+            fireConnectInterrupt();
+        }
+    }
+}
+
 // ---- IOFramebuffer mode, pixel, aperture, attribute, gamma, I2C methods ----
 const char *AMDGarnetPrimaryFramebuffer::getPixelFormats(void) {
     if (!fFbLock) return rdna4fbprimary::pixelFormatsList(false);
@@ -839,6 +922,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::getInformationForDisplayMode(IODisplayMode
     if (!info || !fFbLock) return kIOReturnBadArgument;
     bzero(info, sizeof(*info));
     IOLockLock(fFbLock);
+    const bool desktopMetal = desktopMetalBackedLocked();
     const bool allow30 = allow30BitLocked();
     rdna4fbprimary::ModeInfoSummary s {};
     const bool ok = rdna4fbprimary::modeInfoForId(fModes, displayMode, &s, allow30);
@@ -852,7 +936,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::getInformationForDisplayMode(IODisplayMode
     info->imageWidth    = s.imageWidthMm;
     info->imageHeight   = s.imageHeightMm;
     info->flags         = kDisplayModeValidFlag | kDisplayModeSafeFlag |
-                          kDisplayModeValidForHiResFlag | kDisplayModeAcceleratorBackedFlag;
+                          kDisplayModeValidForHiResFlag |
+                          (desktopMetal ? kDisplayModeAcceleratorBackedFlag : 0u);
     if ((s.flags & 0x4u) != 0u) {
         info->flags |= kDisplayModeDefaultFlag;
     }
@@ -1220,6 +1305,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::validateDetailedTiming(void *description, 
 
     rdna4fbprimary::InstalledMode validated {};
     bool ok = false;
+    bool desktopMetal = false;
     bool allow30 = false;
     uint32_t consW = 0u, consH = 0u;
     uint16_t imgW = 0u, imgH = 0u;
@@ -1231,6 +1317,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::validateDetailedTiming(void *description, 
         v2Local.pixelEncoding, v2Local.bitsPerColorComponent, v2Local.colorimetry, v2Local.dynamicRange);
 
     const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
+    desktopMetal = desktopMetalBackedLocked();
     allow30 = allow30BitLocked();
     const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap);
     const bool allowHdr10 = fHdrAdvOn && fHdr10Gate && allow30;
@@ -1280,7 +1367,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::validateDetailedTiming(void *description, 
         modeDesc->info.imageWidth    = imgW;
         modeDesc->info.imageHeight   = imgH;
         modeDesc->info.flags         = kDisplayModeValidFlag | kDisplayModeSafeFlag |
-                                       kDisplayModeValidForHiResFlag | kDisplayModeAcceleratorBackedFlag;
+                                       kDisplayModeValidForHiResFlag |
+                                       (desktopMetal ? kDisplayModeAcceleratorBackedFlag : 0u);
         if (!validated.isScaled() &&
             validated.timing.width == consW && validated.timing.height == consH) {
             modeDesc->info.flags |= kDisplayModeNativeFlag;
@@ -1932,6 +2020,15 @@ bool AMDGarnetPrimaryFramebuffer::hdrState(uint32_t *refWhiteNitsOut) const {
 void garnet_primary_fb_notify_driver_ready(GarnetDriver *driver) {
     if (AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb_for_driver(driver)) {
         fb->onDriverReady(driver);
+        fb->release();
+    }
+}
+
+void garnet_primary_fb_notify_accel_unavailable(GarnetDriver *driver) {
+    AMDGarnetPrimaryFramebuffer *fb =
+        driver ? retain_primary_fb_for_driver(driver) : retain_primary_fb();
+    if (fb) {
+        fb->onAccelUnavailable(driver);
         fb->release();
     }
 }

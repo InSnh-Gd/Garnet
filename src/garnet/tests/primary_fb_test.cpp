@@ -1665,6 +1665,80 @@ int main() {
 		expect_u("installedCount reaches 320 without 256 truncation", scTbl.installedCount, 320u);
 	}
 
+	// Desktop Metal acceleration gate (desktop_metal_accel_allowed):
+	// gates 30-bit FB (allow30BitLocked) and kDisplayModeAcceleratorBackedFlag so non-Metal
+	// software WindowServer stays on 8-bit depth=0 IO32BitDirectPixels (preventing R<->B swap).
+	{
+		const DesktopMetalGateIn defaultFullMetal {};
+		expect(desktop_metal_accel_allowed(defaultFullMetal),
+		       "default Full-Metal boot (all kill switches absent) permits desktop Metal acceleration");
+
+		DesktopMetalGateIn explicitOn {};
+		explicitOn.garnetMetalPresent     = true; explicitOn.garnetMetalVal     = 1u;
+		explicitOn.garnetAuxPresent       = true; explicitOn.garnetAuxVal       = 1u;
+		explicitOn.garnetMetalDispPresent = true; explicitOn.garnetMetalDispVal = 1u;
+		explicitOn.garnetMetalWsPresent   = true; explicitOn.garnetMetalWsVal   = 1u;
+		explicitOn.garnetStagePresent     = true; explicitOn.garnetStageVal     = kDesktopMetalMinStage;
+		explicitOn.garnetNativePresent    = true; explicitOn.garnetNativeVal    = 1u;
+		expect(desktop_metal_accel_allowed(explicitOn),
+		       "explicitly enabled Metal/aux/disp/ws/stage=17/native permits desktop Metal acceleration");
+
+		DesktopMetalGateIn stageAbove = explicitOn;
+		stageAbove.garnetStageVal = kDesktopMetalMinStage + 1u;
+		expect(desktop_metal_accel_allowed(stageAbove),
+		       "garnet-stage > ComputeDispatch (17) still permits desktop Metal acceleration");
+
+		DesktopMetalGateIn g = explicitOn;
+		g.safeMode = true;
+		expect(!desktop_metal_accel_allowed(g), "safe mode (-x) disables desktop Metal gate");
+
+		g = explicitOn; g.garnetMetalVal = 0u;
+		expect(!desktop_metal_accel_allowed(g), "garnet-metal=0 disables desktop Metal gate");
+
+		g = explicitOn; g.garnetAuxVal = 0u;
+		expect(!desktop_metal_accel_allowed(g), "garnet-aux=0 disables desktop Metal gate");
+
+		g = explicitOn; g.garnetMetalDispVal = 0u;
+		expect(!desktop_metal_accel_allowed(g), "garnet-metal-disp=0 disables desktop Metal gate");
+
+		g = explicitOn; g.garnetMetalWsVal = 0u;
+		expect(!desktop_metal_accel_allowed(g), "garnet-metal-ws=0 disables desktop Metal gate");
+
+		g = explicitOn; g.garnetStageVal = 0u;
+		expect(!desktop_metal_accel_allowed(g), "garnet-stage=0 disables desktop Metal gate");
+
+		g = explicitOn; g.garnetStageVal = kDesktopMetalMinStage - 1u;
+		expect(!desktop_metal_accel_allowed(g),
+		       "garnet-stage=16 (< ComputeDispatch=17) disables desktop Metal gate");
+
+		g = explicitOn; g.garnetNativeVal = 0u;
+		expect(!desktop_metal_accel_allowed(g), "garnet-native=0 disables desktop Metal gate");
+
+		g = explicitOn; g.accelUnavailable = true;
+		expect(!desktop_metal_accel_allowed(g),
+		       "runtime bootseq accelUnavailable=true disables desktop Metal gate");
+
+		// Verify absent boot-args with zero values in unused fields still evaluate true.
+		DesktopMetalGateIn absentZeros {};
+		absentZeros.garnetMetalVal     = 0u;
+		absentZeros.garnetAuxVal       = 0u;
+		absentZeros.garnetMetalDispVal = 0u;
+		absentZeros.garnetMetalWsVal   = 0u;
+		absentZeros.garnetStageVal     = 0u;
+		absentZeros.garnetNativeVal    = 0u;
+		expect(desktop_metal_accel_allowed(absentZeros),
+		       "absent boot-args ignore zero default values and remain enabled");
+
+		// End-to-end FB 30-bit/8-bit coupling when desktopMetal is gated off on a 10-bpc sink.
+		const bool allow30WhenMetalOff = desktop_metal_accel_allowed(g) && fb30_allowed(true, 10u, 10u);
+		expect(!allow30WhenMetalOff, "gated-off desktop Metal forces allow30=false even on 10-bpc sink/link");
+		expect_u("gated-off desktop Metal caps color link bpc at 8",
+		         gatedColorLinkBpcCap(allow30WhenMetalOff, 10u), 8u);
+		expect(std::strcmp(pixelFormatsList(allow30WhenMetalOff), kPixelFmt32) == 0 &&
+		       pixelFormatsList(allow30WhenMetalOff)[std::strlen(kPixelFmt32) + 1u] == '\0',
+		       "gated-off desktop Metal exposes only IO32BitDirectPixels");
+	}
+
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

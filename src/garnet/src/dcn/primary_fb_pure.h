@@ -196,6 +196,43 @@ constexpr bool fb30_enabled(bool present, uint32_t value) {
 	return !present || value != 0u;
 }
 
+// Minimum BringupStage (ComputeDispatch = 17) required for desktop Metal acceleration.
+constexpr uint32_t kDesktopMetalMinStage = 17u;
+
+// Boot-arg and runtime boot-sequencer inputs controlling whether WindowServer desktop
+// Metal acceleration is available to back 30-bit FB / kDisplayModeAcceleratorBackedFlag.
+struct DesktopMetalGateIn {
+	bool     safeMode;
+	bool     garnetMetalPresent;
+	uint32_t garnetMetalVal;
+	bool     garnetAuxPresent;
+	uint32_t garnetAuxVal;
+	bool     garnetMetalDispPresent;
+	uint32_t garnetMetalDispVal;
+	bool     garnetMetalWsPresent;
+	uint32_t garnetMetalWsVal;
+	bool     garnetStagePresent;
+	uint32_t garnetStageVal;
+	bool     garnetNativePresent;
+	uint32_t garnetNativeVal;
+	bool     accelUnavailable;
+};
+
+// True only when boot-args permit desktop Metal compositing (WindowServer + GarnetAccel
+// display pipe + full bringup stage + native VM) and runtime boot sequencing has not
+// exited without arming GarnetAccel.
+constexpr bool desktop_metal_accel_allowed(const DesktopMetalGateIn &in) {
+	if (in.safeMode) return false;
+	if (in.garnetMetalPresent && in.garnetMetalVal == 0u) return false;
+	if (in.garnetAuxPresent && in.garnetAuxVal == 0u) return false;
+	if (in.garnetMetalDispPresent && in.garnetMetalDispVal == 0u) return false;
+	if (in.garnetMetalWsPresent && in.garnetMetalWsVal == 0u) return false;
+	if (in.garnetStagePresent && in.garnetStageVal < kDesktopMetalMinStage) return false;
+	if (in.garnetNativePresent && in.garnetNativeVal == 0u) return false;
+	if (in.accelUnavailable) return false;
+	return true;
+}
+
 // Boot-arg `garnet-hdradv` (default ON unless explicitly set to 0; strictly gated on CTA-861 HDR10 caps).
 constexpr bool hdradv_enabled(bool present, uint32_t value) {
 	return !present || value != 0u;

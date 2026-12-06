@@ -19,6 +19,7 @@ class GarnetDriver;
 // Cross-module primary framebuffer lifecycle hooks (stubbed in syskc_latebind.cpp
 // when GARNET_BOOTKC_LATEBIND=1).
 void     garnet_primary_fb_notify_driver_ready(GarnetDriver *driver);
+void     garnet_primary_fb_notify_accel_unavailable(GarnetDriver *driver);
 void     garnet_primary_fb_notify_sleep(GarnetDriver *driver, bool enteringSleep);
 void     garnet_primary_fb_notify_wake(GarnetDriver *driver);
 void     garnet_primary_fb_disarm_fams2_for_sleep(GarnetDriver *driver);
@@ -151,6 +152,7 @@ public:
 
     // Non-virtual lifecycle & subsystem helpers across the 6 Primary FB TUs.
     void     onDriverReady(GarnetDriver *driver);
+    void     onAccelUnavailable(GarnetDriver *driver);
     void     onSystemSleep(GarnetDriver *driver, bool enteringSleep);
     void     onSystemWake(GarnetDriver *driver);
     void     disarmFams2ForSleep(GarnetDriver *driver);
@@ -174,6 +176,7 @@ private:
     // Core & peer registration (GarnetPrimaryFbCore.cpp)
     bool                captureBootConsole();
     bool                canUpgradeLinkBpcLocked() const;
+    bool                desktopMetalBackedLocked() const;
     bool                allow30BitLocked() const;
     void                clearConsoleVram(uint32_t bytes);
     void                rebuildModeTableLocked();
@@ -326,6 +329,8 @@ private:
     uint8_t                     fSinkMaxBpc   { 8u };
     uint8_t                     fLinkBpc      { 8u };
     uint8_t                     fLinkBpcCap   { 10u };
+    rdna4fbprimary::DesktopMetalGateIn fDesktopMetalGate {};
+    bool                        fAccelUnavailable { false };
     bool                        fAllow30Bit   { false };
     bool                        fHdrAdvOn     { false };
     bool                        fHdr10Gate    { false };

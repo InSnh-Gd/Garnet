@@ -12,6 +12,7 @@
 #include "GarnetAccelLink.hpp"
 #include "GarnetDisplayNub.hpp"
 #include "GarnetDriver.hpp"
+#include "GarnetPrimaryFramebuffer.hpp"
 #include "syskc_latebind.hpp"
 #include "amd/garnet_boot_default_pure.h"
 #include "amd/native_agdc_pure.h"
@@ -55,6 +56,7 @@ struct SeqState {
     IOLock   *lock;
     uint32_t  holdHeld;        // 1 -> 0 via garnetboot::release_once only
     uint32_t  stateAtomic;     // garnetboot::State mirror for lockless link_admits
+    uint32_t  accelUnavailable; // 1 once hold releases in a non-Armed terminal state
     garnetboot::State  state;
     garnetboot::Reason reason;
     garnetboot::Reason preRegReason;
@@ -182,14 +184,20 @@ void finish_hold(GarnetDriver *d, garnetboot::State finalState, garnetboot::Reas
         snap.reason = finalReason;
     }
     publish_status(d, snap);
-    if (wonRelease && d) {
-        d->adjustBusy(-1);
-        BTLOG("state=%s reason=%s msReady=%llu msFbPeer=%llu msAgdc=%llu msMatch=%llu msArm=%llu msHold=%llu pipes=%u",
-              garnetboot::state_token(snap.state), garnetboot::reason_token(snap.reason),
-              (unsigned long long)snap.msReady, (unsigned long long)snap.msFbPeer,
-              (unsigned long long)snap.msAgdc, (unsigned long long)snap.msMatch,
-              (unsigned long long)snap.msArm, (unsigned long long)snap.msHold,
-              (unsigned)snap.pipes);
+    if (wonRelease) {
+        if (snap.state != garnetboot::State::Armed) {
+            __atomic_store_n(&gSeq.accelUnavailable, 1u, __ATOMIC_RELEASE);
+            garnet_primary_fb_notify_accel_unavailable(d);
+        }
+        if (d) {
+            d->adjustBusy(-1);
+            BTLOG("state=%s reason=%s msReady=%llu msFbPeer=%llu msAgdc=%llu msMatch=%llu msArm=%llu msHold=%llu pipes=%u",
+                  garnetboot::state_token(snap.state), garnetboot::reason_token(snap.reason),
+                  (unsigned long long)snap.msReady, (unsigned long long)snap.msFbPeer,
+                  (unsigned long long)snap.msAgdc, (unsigned long long)snap.msMatch,
+                  (unsigned long long)snap.msArm, (unsigned long long)snap.msHold,
+                  (unsigned)snap.pipes);
+        }
     }
 }
 
@@ -498,6 +506,7 @@ void garnet_boot_hold(GarnetDriver *d) {
     gSeq.accelOk = 0;
     gSeq.preRegReason = garnetboot::Reason::None;
     __atomic_store_n(&gSeq.cancelReq, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSeq.accelUnavailable, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gSeq.holdHeld, 1u, __ATOMIC_RELEASE);
     set_state_locked(garnetboot::State::Holding, garnetboot::Reason::None);
     IOLockUnlock(gSeq.lock);
@@ -564,7 +573,11 @@ void garnet_boot_run(GarnetDriver *d) {
 }
 
 void garnet_boot_cancel(GarnetDriver *d) {
-    if (!gSeq.lock) return;
+    if (!gSeq.lock) {
+        __atomic_store_n(&gSeq.accelUnavailable, 1u, __ATOMIC_RELEASE);
+        garnet_primary_fb_notify_accel_unavailable(d);
+        return;
+    }
     __atomic_store_n(&gSeq.cancelReq, 1u, __ATOMIC_RELEASE);
 
     IOLockLock(gSeq.lock);
@@ -581,6 +594,11 @@ void garnet_boot_cancel(GarnetDriver *d) {
 
     if (__atomic_load_n(&gSeq.holdHeld, __ATOMIC_ACQUIRE) != 0u) {
         finish_hold(d, garnetboot::State::Failed, garnetboot::Reason::Stopped);
+    } else if (static_cast<garnetboot::State>(__atomic_load_n(&gSeq.stateAtomic, __ATOMIC_ACQUIRE)) !=
+                   garnetboot::State::Armed &&
+               __atomic_load_n(&gSeq.accelUnavailable, __ATOMIC_ACQUIRE) == 0u) {
+        __atomic_store_n(&gSeq.accelUnavailable, 1u, __ATOMIC_RELEASE);
+        garnet_primary_fb_notify_accel_unavailable(d);
     }
     disarm_cap();
     rdna4dcn::autoSecondaryShutdown();
@@ -590,6 +608,10 @@ bool garnet_boot_linking(void) {
     const auto s = static_cast<garnetboot::State>(__atomic_load_n(&gSeq.stateAtomic, __ATOMIC_ACQUIRE));
     const bool held = __atomic_load_n(&gSeq.holdHeld, __ATOMIC_ACQUIRE) != 0u;
     return garnetboot::link_admits(s, held);
+}
+
+bool garnet_boot_accel_unavailable(void) {
+    return __atomic_load_n(&gSeq.accelUnavailable, __ATOMIC_ACQUIRE) != 0u;
 }
 
 void garnet_boot_on_accel_started(bool ok) {
