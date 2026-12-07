@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "amd/garnet_boot_default_pure.h"
 #include "amd/garnet_latch_pure.h"
 #include "dcn41_atom_pure.h"
 #include "dcn41_det_pure.h"
@@ -32,14 +33,14 @@ constexpr uint32_t kVupdateOffset = 680u;
 constexpr uint32_t kVupdateWidth  = 320u;
 constexpr uint32_t kVreadyOffset  = 300u;
 
-// ---- Unified boot-arg policy (garnet-dual-display=1, default OFF) ----
+// ---- Unified boot-arg policy (garnet-dual-display default ON; =0 disables) ----
 
 using rdna4latch::kLatchUnset;
 using rdna4latch::kLatchOff;
 using rdna4latch::kLatchOn;
 
 inline bool dual_display_boot_enabled(bool present, uint32_t value) {
-	return present && value == 1u;
+	return garnetboot::on_unless_zero(present, value);
 }
 
 inline uint32_t dual_display_latch_value(bool present, uint32_t value) {
@@ -48,6 +49,14 @@ inline uint32_t dual_display_latch_value(bool present, uint32_t value) {
 
 inline bool dual_display_latch_is_on(uint32_t latch) {
 	return latch == kLatchOn;
+}
+
+// Explicit garnet-dmubcmd=0 overrides default-ON garnet-dual-display so users can
+// independently disable DMUB command submission without disabling dual-display.
+inline bool dmub_cmd_effective(bool dmubArgPresent, uint32_t dmubArgVal, bool dualDisplayOn) {
+	if (dmubArgPresent && dmubArgVal == 0u) return false;
+	if (dmubArgPresent && dmubArgVal == 1u) return true;
+	return dualDisplayOn;
 }
 
 struct EffectiveDualFlags {
@@ -62,26 +71,29 @@ struct EffectiveDualFlags {
 	bool suppressSinglePipeFams2 { false };
 };
 
-// When garnet-dual-display=1 is active, imply the full secondary HDMI pipeline
-// without requiring 5 separate manual boot-args. When OFF, preserve exact legacy
-// per-arg behavior so single-display DP boots have zero behavior change.
+// When garnet-dual-display is enabled (default ON unless =0), imply secondary display
+// plumbing without neutralizing pre-boot m6 safety checks or starving single-monitor
+// DET0/FAMS2 before a secondary pipe is actually active. Explicit garnet-dmubcmd=0
+// still disables DMUB commands.
 inline EffectiveDualFlags effective_dual_flags(bool dualDisplayOn,
                                                bool legacyDisp2,
                                                bool legacyFb2,
                                                bool legacyM6,
                                                bool legacyM6Flip,
                                                bool legacyM6Flip1,
-                                               bool legacyDmubCmd) {
+                                               bool legacyDmubCmd,
+                                               bool dmubCmdExplicitOff = false,
+                                               bool secondaryActive = false) {
 	EffectiveDualFlags f {};
 	f.dualDisplay = dualDisplayOn;
 	f.disp2       = dualDisplayOn || legacyDisp2;
 	f.fb2         = dualDisplayOn || legacyFb2;
-	f.m6          = dualDisplayOn || legacyM6;
+	f.m6          = legacyM6;
 	f.m6Flip      = dualDisplayOn || legacyM6Flip;
 	f.m6Flip1     = dualDisplayOn || legacyM6Flip1;
-	f.dmubCmd     = dualDisplayOn || legacyDmubCmd;
-	f.suppressSinglePipeDet0  = f.disp2;
-	f.suppressSinglePipeFams2 = f.disp2;
+	f.dmubCmd     = !dmubCmdExplicitOff && (dualDisplayOn || legacyDmubCmd);
+	f.suppressSinglePipeDet0  = legacyDisp2 || (dualDisplayOn && secondaryActive);
+	f.suppressSinglePipeFams2 = legacyDisp2 || (dualDisplayOn && secondaryActive);
 	return f;
 }
 
@@ -1030,6 +1042,111 @@ inline bool primary_det_compatible_for_secondary(uint32_t primaryDetRaw,
 	if (priCurOut) *priCurOut = priCur;
 	if (partnerCurOut) *partnerCurOut = partnerCur;
 	return true;
+}
+
+struct PrimaryDetShrinkPlan {
+	bool feasible { false };
+	bool needsShrink { false };
+	uint32_t compbufSegs { 0u };
+	uint32_t targetPrimarySegs { 0u };
+	uint32_t targetPartnerSegs { 0u };
+	rdna4det::CrbPlan crbPlan {};
+};
+
+// Compute whether an active primary pipe (single-pipe or 2:1 ODM combine) must shrink
+// its single-monitor expanded DET allocation before secondary bringup so
+// compbuf + primary + partner + secondary fits inside the 21-segment CRB budget.
+inline PrimaryDetShrinkPlan plan_primary_det_shrink_for_secondary(
+    uint32_t primaryPipe,
+    uint32_t primaryDetRaw,
+    bool partnerActive,
+    uint32_t partnerPipe,
+    uint32_t partnerDetRaw,
+    uint32_t compbufRaw,
+    uint32_t secondarySegs = kMinSecondaryDetSegs,
+    uint32_t primaryMinSegs = kMinPrimaryDetSegs) {
+	PrimaryDetShrinkPlan out {};
+	if (primaryPipe >= rdna4det::kNumPipes ||
+	    primaryDetRaw == 0xFFFFFFFFu || compbufRaw == 0xFFFFFFFFu ||
+	    (compbufRaw & rdna4det::kCompbufCfgErrMask) != 0u ||
+	    secondarySegs < kMinSecondaryDetSegs || primaryMinSegs < kMinPrimaryDetSegs) {
+		return out;
+	}
+	if (partnerActive && (partnerPipe >= rdna4det::kNumPipes || partnerPipe == primaryPipe ||
+	                      partnerDetRaw == 0xFFFFFFFFu)) {
+		return out;
+	}
+
+	const uint32_t compProg = compbufRaw & rdna4det::kDetSizeMask;
+	const uint32_t compCur  = (compbufRaw & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift;
+	const uint32_t compEff  = (compProg > compCur) ? compProg : compCur;
+	const uint32_t priProg  = primaryDetRaw & rdna4det::kDetSizeMask;
+	const uint32_t priCur   = (primaryDetRaw & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift;
+	if (priProg != priCur || priCur < primaryMinSegs) return out;
+
+	uint32_t partnerCur = 0u;
+	if (partnerActive) {
+		const uint32_t partnerProg = partnerDetRaw & rdna4det::kDetSizeMask;
+		partnerCur = (partnerDetRaw & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift;
+		if (partnerProg != partnerCur || partnerCur < primaryMinSegs) return out;
+	}
+
+	if (compEff + secondarySegs >= rdna4det::kHardwareCrbBudgetSegs) return out;
+	const uint32_t maxPrimaryTotal = rdna4det::kHardwareCrbBudgetSegs - compEff - secondarySegs;
+
+	out.compbufSegs = compEff;
+	if ((priCur + partnerCur) <= maxPrimaryTotal) {
+		out.feasible = true;
+		out.needsShrink = false;
+		out.targetPrimarySegs = priCur;
+		out.targetPartnerSegs = partnerCur;
+		return out;
+	}
+
+	if (!partnerActive) {
+		if (maxPrimaryTotal < primaryMinSegs) return out;
+		out.targetPrimarySegs = maxPrimaryTotal;
+		out.crbPlan = rdna4det::plan_single_pipe_crb(primaryPipe, compEff, maxPrimaryTotal);
+	} else {
+		const uint32_t half = maxPrimaryTotal / 2u;
+		if (half < primaryMinSegs) return out;
+		out.targetPrimarySegs = half;
+		out.targetPartnerSegs = half;
+		out.crbPlan = rdna4det::plan_odm_split_crb(primaryPipe, partnerPipe, compEff, half, half);
+	}
+	if (out.crbPlan.status != rdna4det::kOk) return out;
+	out.feasible = true;
+	out.needsShrink = true;
+	return out;
+}
+
+// Cleanly disable a secondary OTG after plane teardown (never touching primaryOtg)
+// so single-monitor DET0 expansion sees only the primary OTG active.
+inline bool disable_secondary_otg(const rdna4det::Hw &hw,
+                                  uint32_t secOtg,
+                                  uint32_t primaryOtg,
+                                  uint32_t pollUs = rdna4det::kDetPollBudgetUs) {
+	if (!hw.rdSeg2 || !hw.wrSeg2 || secOtg >= rdna4det::kNumPipes || secOtg == primaryOtg) {
+		return false;
+	}
+	const uint32_t reg = rdna4det::kSeg2Otg0Control + secOtg * rdna4det::kSeg2OtgStride;
+	const uint32_t cur = hw.rdSeg2(hw.cookie, reg);
+	if (cur == 0xFFFFFFFFu) return false;
+	if ((cur & rdna4det::kOtgActiveMask) == 0u) return true;
+
+	const uint32_t next = (cur & ~0x301u) | (2u << 8);
+	if (!hw.wrSeg2(hw.cookie, reg, next)) return false;
+
+	uint32_t elapsed = 0u;
+	for (;;) {
+		const uint32_t v = hw.rdSeg2(hw.cookie, reg);
+		if (v == 0xFFFFFFFFu) return false;
+		if ((v & rdna4det::kOtgActiveMask) == 0u) return true;
+		if (elapsed >= pollUs) return false;
+		const uint32_t step = (elapsed < 1000u) ? 10u : 1000u;
+		if (hw.delayUs) hw.delayUs(hw.cookie, step);
+		elapsed += step;
+	}
 }
 
 // ---- Live primary display timing normalization for multi-head planning ----

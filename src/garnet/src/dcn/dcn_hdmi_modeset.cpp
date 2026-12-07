@@ -361,6 +361,9 @@ bool dmubSubmitRaw(GarnetDriver *drv, const uint32_t cmdWords[16]) {
         memcpy(pkt.payload, &cmdWords[1], 60u);
         return dcn_dal_dmub_submit_batch(&pkt, 1u, 200000u) == DCN41_OK;
     }
+    if (dcn_dal_dmub_faulted()) {
+        return false;
+    }
 
     if (gLr.state != RDNA4LR_READY || !dcn_hw_ready()) {
         return false;

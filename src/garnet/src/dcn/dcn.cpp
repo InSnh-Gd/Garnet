@@ -44,16 +44,16 @@ volatile uint32_t gDualDisplayLatch = rdna4hdmiauto::kLatchUnset;
 bool dualDisplayLatchedOn() {
     uint32_t state = __atomic_load_n(&gDualDisplayLatch, __ATOMIC_ACQUIRE);
     if (state == rdna4hdmiauto::kLatchUnset) {
-        uint32_t argVal = 0u;
+        uint32_t argVal = 1u;
         const bool found = PE_parse_boot_argn("garnet-dual-display", &argVal, sizeof(argVal));
+        const uint32_t latched = rdna4hdmiauto::dual_display_latch_value(found, argVal);
         uint32_t expected = rdna4hdmiauto::kLatchUnset;
-        __atomic_compare_exchange_n(&gDualDisplayLatch, &expected,
-                                    rdna4hdmiauto::dual_display_latch_value(found, argVal),
-                                    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-        state = __atomic_load_n(&gDualDisplayLatch, __ATOMIC_ACQUIRE);
-        if (rdna4hdmiauto::dual_display_latch_is_on(state)) {
-            RDNA4LOG("dual-display: boot-arg garnet-dual-display=1 enabled automatic secondary HDMI");
+        if (__atomic_compare_exchange_n(&gDualDisplayLatch, &expected, latched,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) &&
+            !rdna4hdmiauto::dual_display_latch_is_on(latched)) {
+            RDNA4LOG("dual-display: boot-arg garnet-dual-display=0 disabled automatic secondary display");
         }
+        state = __atomic_load_n(&gDualDisplayLatch, __ATOMIC_ACQUIRE);
     }
     return rdna4hdmiauto::dual_display_latch_is_on(state);
 }
@@ -65,16 +65,20 @@ bool dm_latched_on() {
     if (state == RDNA4DM_LATCH_UNSET) {
         uint32_t v = 0u;
         const bool present = PE_parse_boot_argn("garnet-dmubcmd", &v, sizeof(v));
+        const bool dualOn = dualDisplayLatchedOn();
+        const bool eff = rdna4hdmiauto::dmub_cmd_effective(present, v, dualOn);
+        const uint32_t latched = eff ? RDNA4DM_LATCH_ON : RDNA4DM_LATCH_OFF;
         uint32_t expected = RDNA4DM_LATCH_UNSET;
-        __atomic_compare_exchange_n(&gDmLatch, &expected,
-                                    rdna4dm_latch_value(present ? 1 : 0, v),
-                                    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        if (__atomic_compare_exchange_n(&gDmLatch, &expected, latched,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            RDNA4LOG("dmubcmd: boot-arg garnet-dmubcmd %s (dual=%u) -> %s",
+                     present ? (v == 0u ? "=0" : (v == 1u ? "=1" : "!=1")) : "absent",
+                     dualOn ? 1u : 0u,
+                     eff ? "enabled" : "off");
+        }
         state = __atomic_load_n(&gDmLatch, __ATOMIC_ACQUIRE);
-        RDNA4LOG("dmubcmd: boot-arg garnet-dmubcmd %s -> %s",
-                 present ? (v == 1u ? "=1" : "!=1") : "absent",
-                 rdna4dm_latch_is_on(state) ? "enabled" : "off");
     }
-    return rdna4dm_latch_is_on(state) || dualDisplayLatchedOn();
+    return rdna4dm_latch_is_on(state);
 }
 
 uint32_t dcn_rreg(void *ctx, uint32_t regDword) {

@@ -45,9 +45,10 @@ amdgpu::vcn5::IbMappings makeMappings(MockJpegState *st) {
 
 bool testBootGateAndRingPackets() {
     bool ok = true;
-    ok &= check(garnet_jpeg_boot_default(0, 0) == 0u, "garnet-jpeg defaults OFF when boot-arg absent");
-    ok &= check(garnet_jpeg_boot_default(1, 0) == 0u, "garnet-jpeg=0 keeps hardware JPEG disabled");
-    ok &= check(garnet_jpeg_boot_default(1, 1) == 1u, "garnet-jpeg=1 opts in to hardware JPEG");
+    ok &= check(garnet_jpeg_boot_default(0, 0) == 1u, "garnet-jpeg defaults ON when boot-arg absent");
+    ok &= check(garnet_jpeg_boot_default(1, 0) == 0u, "garnet-jpeg=0 disables hardware JPEG");
+    ok &= check(garnet_jpeg_boot_default(1, 1) == 1u, "garnet-jpeg=1 keeps hardware JPEG enabled");
+    ok &= check(garnet_jpeg_boot_default(1, 2) == 1u, "garnet-jpeg=2 keeps hardware JPEG enabled");
     ok &= check(garnet_jpeg_hw_admit(0, 1, 0, 0) == 0, "JPEG hw admit fails closed when opt-in is off");
     ok &= check(garnet_jpeg_hw_admit(1, 0, 0, 0) == 0, "JPEG hw admit fails closed when VCN is not ready");
     ok &= check(garnet_jpeg_hw_admit(1, 1, 1, 0) == 0, "JPEG hw admit fails closed when suspended");

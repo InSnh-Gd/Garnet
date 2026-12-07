@@ -255,7 +255,7 @@ struct OpenCoreAssistantView: View {
                     }
                 }
 
-                Section("Experimental Dual Display (DP + HDMI)") {
+                Section("Automatic Dual Display (DP + HDMI)") {
                     Toggle(isOn: Binding(
                         get: { model.experimentalDualDisplayEnabled },
                         set: { newValue in
@@ -265,15 +265,15 @@ struct OpenCoreAssistantView: View {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
                                 Text("Automatic DP + HDMI Dual Display")
-                                Text("Experimental")
+                                Text("Default ON")
                                     .font(.caption2.weight(.semibold))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 1)
-                                    .background(Color.orange.opacity(0.18))
-                                    .foregroundColor(.orange)
+                                    .background(Color.green.opacity(0.18))
+                                    .foregroundColor(.green)
                                     .cornerRadius(4)
                             }
-                            Text("Automatically discovers and brings up a secondary HDMI monitor alongside primary DisplayPort (garnet-dual-display=1), while cleaning up legacy manual dual-display boot-args. Primary DP stays isolated if HDMI is absent or unsupported.")
+                            Text("Enabled by default without boot-args: automatically discovers and brings up a secondary HDMI/DP monitor alongside primary DisplayPort while keeping full single-monitor DET0/UCLK power savings when no second monitor is connected. Disabling writes garnet-dual-display=0.")
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                         }
@@ -292,7 +292,7 @@ struct OpenCoreAssistantView: View {
                     if let res = model.dualDisplayToggleResult {
                         VStack(alignment: .leading, spacing: 4) {
                             Label(
-                                "Reboot required — Dual Display \(res.enabled ? "enabled (garnet-dual-display=1)" : "disabled") in \(URL(fileURLWithPath: res.configPath).lastPathComponent).",
+                                "Reboot required — Dual Display \(res.enabled ? "enabled (default ON)" : "disabled (garnet-dual-display=0)") in \(URL(fileURLWithPath: res.configPath).lastPathComponent).",
                                 systemImage: "arrow.triangle.2.circlepath.circle.fill"
                             )
                             .font(.caption)
@@ -348,8 +348,8 @@ struct OpenCoreAssistantView: View {
                         }
                     )) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Display Power Firmware (DAL DMUB)")
-                            Text("Enables AMD's display power firmware (DMUB) for hardware-assisted display power management. Required for high-refresh memory power saving.")
+                            Text("Display Power Firmware (DAL DMUB — Default ON)")
+                            Text("Enabled by default for hardware-assisted display power management (disabling writes garnet-dmcub-fw=0 and retains VBIOS DMUB).")
                                 .font(.caption2).foregroundColor(.secondary)
                         }
                     }

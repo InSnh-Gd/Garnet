@@ -298,9 +298,10 @@ bool wait_accel_done(uint32_t budgetMs, bool *outOk) {
 
 garnetboot::Pre read_precheck(GarnetDriver *d) {
     garnetboot::Pre p {};
-    uint32_t mv = 0, av = 0;
+    uint32_t mv = 0, av = 0, m6v = 0;
     const bool mp = PE_parse_boot_argn("garnet-metal", &mv, sizeof(mv));
     const bool ap = PE_parse_boot_argn("garnet-aux", &av, sizeof(av));
+    const bool m6p = PE_parse_boot_argn("garnet-m6", &m6v, sizeof(m6v));
     const amdgpu::BringupContext *ctx = d ? d->bringupContext() : nullptr;
     const amdgpu::NativeS1bState &s1b = amdgpu::native_s1b_state();
     p.metalOn   = garnetboot::on_unless_zero(mp, mv);
@@ -309,7 +310,7 @@ garnetboot::Pre read_precheck(GarnetDriver *d) {
     p.hung      = amdgpu::n1c_hung();
     p.auxOn     = garnetboot::on_unless_zero(ap, av);
     p.dispNub   = GarnetDisplayNub::anyPublished();
-    p.m6        = rdna4dcn::dualDisplayLatchedOn();
+    p.m6        = garnetboot::m6_preboot_override(m6p, m6v);
     return p;
 }
 
@@ -471,7 +472,7 @@ void boot_thread_main(void *arg, wait_result_t) {
     disarm_cap();
 
     // After primary display + AGDC + GarnetAccel arm cleanly and the boot hold is released,
-    // trigger bounded non-blocking automatic secondary display bringup (inert unless garnet-dual-display=1).
+    // trigger bounded non-blocking automatic secondary display bringup (default ON; inert when garnet-dual-display=0).
     if (d && finalState == garnetboot::State::Armed &&
         __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) == 0u) {
         rdna4dcn::autoBringupSecondary(d);

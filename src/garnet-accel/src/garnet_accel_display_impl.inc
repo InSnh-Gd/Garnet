@@ -40,13 +40,12 @@ bool GarnetMemoryMap::updateGPUPageTable() {
 bool GarnetFramebuffer::start(IOService *provider) {
     const bool auxOn = !garnet_aux_killed();
 
-    uint32_t dualVal = 0u, mwsVal = 0u, m6Val = 0u;
+    uint32_t dualVal = 1u, mwsVal = 0u, m6Val = 0u;
     const bool dualPresent = PE_parse_boot_argn("garnet-dual-display", &dualVal, sizeof(dualVal));
     const bool mwsPresent  = PE_parse_boot_argn("garnet-metal-ws", &mwsVal, sizeof(mwsVal));
     const bool m6Present   = PE_parse_boot_argn("garnet-m6", &m6Val, sizeof(m6Val));
-    const bool m6Active    = garnetaccel::m6_on(m6Present, m6Val) || (dualPresent && dualVal == 1u);
-    const bool mwsBlocks   = garnetaccel::fb_metal_ws_blocks(
-        mwsPresent && garnetaccel::metal_ws_on(mwsPresent, mwsVal), m6Active);
+    const bool mwsBlocks   = garnetaccel::fb_secondary_blocked(
+        dualPresent, dualVal, mwsPresent, mwsVal, m6Present, m6Val);
 
     const bool isNub = provider != nullptr &&
                        provider->getMetaClass() != nullptr &&

@@ -178,28 +178,36 @@ struct MockCrbHw {
 void test_unified_policy() {
 	using namespace rdna4hdmiauto;
 
-	// Default OFF on absent, 0, or non-1 values.
-	expect(!dual_display_boot_enabled(false, 0u), "absent garnet-dual-display is OFF");
-	expect(!dual_display_boot_enabled(false, 1u), "absent with stale value 1 is OFF");
-	expect(!dual_display_boot_enabled(true, 0u), "garnet-dual-display=0 is OFF");
-	expect(!dual_display_boot_enabled(true, 2u), "garnet-dual-display=2 is OFF");
-	expect(!dual_display_boot_enabled(true, 0xFFFFFFFFu), "garnet-dual-display=0xFFFFFFFF is OFF");
+	// Default ON on absent or nonzero; explicit =0 disables.
+	expect(dual_display_boot_enabled(false, 0u), "absent garnet-dual-display defaults ON");
+	expect(dual_display_boot_enabled(false, 1u), "absent with stale value 1 defaults ON");
+	expect(!dual_display_boot_enabled(true, 0u), "garnet-dual-display=0 disables");
+	expect(dual_display_boot_enabled(true, 2u), "garnet-dual-display=2 stays ON");
+	expect(dual_display_boot_enabled(true, 0xFFFFFFFFu), "garnet-dual-display=0xFFFFFFFF stays ON");
 	expect(dual_display_boot_enabled(true, 1u), "garnet-dual-display=1 is ON");
 
-	expect(dual_display_latch_value(false, 1u) == kLatchOff &&
+	expect(dual_display_latch_value(false, 0u) == kLatchOn &&
 	       dual_display_latch_value(true, 0u) == kLatchOff &&
 	       dual_display_latch_value(true, 1u) == kLatchOn &&
 	       dual_display_latch_is_on(kLatchOn) &&
 	       !dual_display_latch_is_on(kLatchOff) &&
 	       !dual_display_latch_is_on(kLatchUnset),
-	       "dual-display latch transitions strictly match boot-arg policy");
+	       "dual-display latch transitions strictly match default-ON / =0 policy");
 
-	// Single-display default (all OFF): zero legacy flags implied, DET0/FAMS2 untouched.
+	// Independent garnet-dmubcmd=0 override beats default-ON garnet-dual-display.
+	expect(dmub_cmd_effective(false, 0u, true), "absent garnet-dmubcmd enabled when dual-display ON");
+	expect(!dmub_cmd_effective(false, 0u, false), "absent garnet-dmubcmd off when dual-display OFF");
+	expect(!dmub_cmd_effective(true, 0u, true), "explicit garnet-dmubcmd=0 disables even with dual-display ON");
+	expect(!dmub_cmd_effective(true, 0u, false), "explicit garnet-dmubcmd=0 stays off when dual-display OFF");
+	expect(dmub_cmd_effective(true, 1u, false), "explicit garnet-dmubcmd=1 enables even when dual-display OFF");
+	expect(dmub_cmd_effective(true, 1u, true), "explicit garnet-dmubcmd=1 enables when dual-display ON");
+
+	// Disabled (garnet-dual-display=0): zero legacy flags implied, DET0/FAMS2 untouched.
 	const auto offFlags = effective_dual_flags(false, false, false, false, false, false, false);
 	expect(!offFlags.dualDisplay && !offFlags.disp2 && !offFlags.fb2 && !offFlags.m6 &&
 	       !offFlags.m6Flip && !offFlags.m6Flip1 && !offFlags.dmubCmd &&
 	       !offFlags.suppressSinglePipeDet0 && !offFlags.suppressSinglePipeFams2,
-	       "default OFF keeps all secondary pipelines off and leaves primary DET0/FAMS2 untouched");
+	       "garnet-dual-display=0 keeps secondary pipelines off and leaves primary DET0/FAMS2 untouched");
 
 	// Legacy manual flags still pass through unchanged when garnet-dual-display is OFF.
 	const auto legacyFlags = effective_dual_flags(false, true, false, true, false, true, false);
@@ -208,12 +216,19 @@ void test_unified_policy() {
 	       legacyFlags.suppressSinglePipeDet0 && legacyFlags.suppressSinglePipeFams2,
 	       "legacy manual boot-args preserve exact per-arg behavior when unified flag is OFF");
 
-	// Unified garnet-dual-display=1 implies full secondary pipeline in one boot-arg.
-	const auto onFlags = effective_dual_flags(true, false, false, false, false, false, false);
-	expect(onFlags.dualDisplay && onFlags.disp2 && onFlags.fb2 && onFlags.m6 &&
-	       onFlags.m6Flip && onFlags.m6Flip1 && onFlags.dmubCmd &&
-	       onFlags.suppressSinglePipeDet0 && onFlags.suppressSinglePipeFams2,
-	       "garnet-dual-display=1 implies disp2+fb2+m6+m6flip+m6flip1+dmubcmd and suppresses single-pipe DET0/FAMS2");
+	// Default-ON single-monitor (no active secondary): preserves single-pipe DET0/FAMS2 and keeps m6 decoupled.
+	const auto singleOnFlags = effective_dual_flags(true, false, false, false, false, false, false,
+	                                                /*dmubCmdExplicitOff=*/false, /*secondaryActive=*/false);
+	expect(singleOnFlags.dualDisplay && singleOnFlags.disp2 && singleOnFlags.fb2 && !singleOnFlags.m6 &&
+	       singleOnFlags.m6Flip && singleOnFlags.m6Flip1 && singleOnFlags.dmubCmd &&
+	       !singleOnFlags.suppressSinglePipeDet0 && !singleOnFlags.suppressSinglePipeFams2,
+	       "default-ON dual-display with no active secondary preserves single-pipe DET0/FAMS2 and keeps m6 decoupled");
+
+	// Explicit garnet-dmubcmd=0 overrides dmubCmd while dual-display is active.
+	const auto dmubOffFlags = effective_dual_flags(true, false, false, false, false, false, false,
+	                                               /*dmubCmdExplicitOff=*/true, /*secondaryActive=*/true);
+	expect(!dmubOffFlags.dmubCmd && dmubOffFlags.suppressSinglePipeDet0 && dmubOffFlags.suppressSinglePipeFams2,
+	       "explicit garnet-dmubcmd=0 overrides dmubCmd; active secondary suppresses single-pipe DET0/FAMS2");
 }
 
 void test_edid_scdc_mode_negotiation() {
@@ -1076,6 +1091,133 @@ void test_atombios_routing_dp_and_frl_budget() {
 	}
 }
 
+void test_dynamic_det_handoff_roundtrip() {
+	using namespace rdna4hdmiauto;
+
+	auto detReg = [](uint32_t segs) -> uint32_t {
+		return (segs & rdna4det::kDetSizeMask) | ((segs & rdna4det::kDetSizeMask) << rdna4det::kDetCurShift);
+	};
+
+	// 1. Single-monitor DML2.1 expanded DET0=17 + compbuf=4 needs shrink to 14 for secondary=3.
+	{
+		const auto plan = plan_primary_det_shrink_for_secondary(
+		    0u, detReg(17u), false, 0xFFFFFFFFu, 0u, detReg(4u), 3u, 3u);
+		expect(plan.feasible && plan.needsShrink && plan.targetPrimarySegs == 14u &&
+		       plan.targetPartnerSegs == 0u && plan.compbufSegs == 4u &&
+		       plan.crbPlan.status == rdna4det::kOk && plan.crbPlan.detSegs[0] == 14u &&
+		       plan.crbPlan.detSegs[1] == 0u,
+		       "DET0=17 + compbuf=4 plans shrink to 14 segs for secondary=3");
+	}
+
+	// 2. Legacy 9-seg DET0 + compbuf=4 already fits secondary=3 without shrink.
+	{
+		const auto plan = plan_primary_det_shrink_for_secondary(
+		    0u, detReg(9u), false, 0xFFFFFFFFu, 0u, detReg(4u), 3u, 3u);
+		expect(plan.feasible && !plan.needsShrink && plan.targetPrimarySegs == 9u,
+		       "DET0=9 + compbuf=4 fits secondary=3 with zero shrink writes");
+	}
+
+	// 3. 2:1 ODM combine (DET0=8, DET1=8, compbuf=4) shrinks symmetrically to 7+7 to fit secondary=3.
+	{
+		const auto plan = plan_primary_det_shrink_for_secondary(
+		    0u, detReg(8u), true, 1u, detReg(8u), detReg(4u), 3u, 3u);
+		expect(plan.feasible && plan.needsShrink && plan.targetPrimarySegs == 7u &&
+		       plan.targetPartnerSegs == 7u && plan.crbPlan.status == rdna4det::kOk &&
+		       plan.crbPlan.detSegs[0] == 7u && plan.crbPlan.detSegs[1] == 7u,
+		       "2:1 ODM DET0=8+DET1=8 + compbuf=4 shrinks symmetrically to 7+7 for secondary=3");
+	}
+
+	// 4. Infeasible CRB budget and COMPBUF CONFIG_ERROR fail closed.
+	{
+		const auto noRoom = plan_primary_det_shrink_for_secondary(
+		    0u, detReg(3u), false, 0xFFFFFFFFu, 0u, detReg(16u), 3u, 3u);
+		expect(!noRoom.feasible, "compbuf=16 + secondary=3 leaves <3 primary segs and fails closed");
+		const auto cfgErr = plan_primary_det_shrink_for_secondary(
+		    0u, detReg(17u), false, 0xFFFFFFFFu, 0u, detReg(4u) | rdna4det::kCompbufCfgErrMask, 3u, 3u);
+		expect(!cfgErr.feasible, "COMPBUF CONFIG_ERROR fails closed");
+	}
+
+	// 5. Full single -> dual shrink -> dual CRB -> unplug OTG disable -> single re-expand round-trip.
+	struct MockCrbHw {
+		std::unordered_map<uint32_t, uint32_t> regs;
+		uint32_t rd(uint32_t off) const {
+			auto it = regs.find(off);
+			return (it != regs.end()) ? it->second : 0u;
+		}
+		bool wr(uint32_t off, uint32_t val) {
+			if (off == rdna4det::kSeg2CompbufCtrl ||
+			    (off >= rdna4det::kSeg2Det0Ctrl && off < rdna4det::kSeg2Det0Ctrl + rdna4det::kNumPipes)) {
+				const uint32_t req = val & rdna4det::kDetSizeMask;
+				val = (val & ~rdna4det::kDetCurMask) | (req << rdna4det::kDetCurShift);
+			} else if (off >= rdna4det::kSeg2Otg0Control &&
+			           ((off - rdna4det::kSeg2Otg0Control) % rdna4det::kSeg2OtgStride) == 0u) {
+				if ((val & 1u) != 0u) val |= (1u << 16);
+				else val &= ~(1u << 16);
+			}
+			regs[off] = val;
+			return true;
+		}
+	} hwState;
+
+	hwState.regs[rdna4det::kSeg2Otg0Control + 0u * rdna4det::kSeg2OtgStride] = rdna4det::kOtgActiveMask;
+	hwState.regs[rdna4det::kSeg2Otg0Control + 1u * rdna4det::kSeg2OtgStride] = 0u;
+	hwState.regs[rdna4det::kSeg2Optc0DataSrcSel + 0u * rdna4det::kSeg2OdmStride] = 0xfff00000u;
+	hwState.regs[rdna4det::kSeg2CompbufCtrl] = detReg(4u);
+	hwState.regs[rdna4det::kSeg2Det0Ctrl + 0u] = detReg(17u);
+	hwState.regs[rdna4det::kSeg2Det0Ctrl + 1u] = detReg(0u);
+
+	rdna4det::Hw hw {};
+	hw.cookie = &hwState;
+	hw.rdSeg2 = [](void *c, uint32_t off) -> uint32_t { return static_cast<MockCrbHw *>(c)->rd(off); };
+	hw.wrSeg2 = [](void *c, uint32_t off, uint32_t val) -> bool { return static_cast<MockCrbHw *>(c)->wr(off, val); };
+	hw.delayUs = [](void *, uint32_t) {};
+
+	// Step A: Pre-shrink primary DET0 (17 -> 14) before bringing up secondary OTG1.
+	expect(!primary_det_compatible_for_secondary(hwState.rd(rdna4det::kSeg2Det0Ctrl), false, 0u,
+	                                             hwState.rd(rdna4det::kSeg2CompbufCtrl), 3u, 3u),
+	       "expanded DET0=17 is not directly compatible with secondary before shrink");
+	const auto shrink = plan_primary_det_shrink_for_secondary(
+	    0u, hwState.rd(rdna4det::kSeg2Det0Ctrl), false, 0xFFFFFFFFu, 0u,
+	    hwState.rd(rdna4det::kSeg2CompbufCtrl), 3u, 3u);
+	expect(shrink.feasible && shrink.needsShrink &&
+	       rdna4det::program_multi_pipe_det(hw, shrink.crbPlan) == rdna4det::kOk,
+	       "program_multi_pipe_det shrinks DET0 17 -> 14 cleanly");
+	uint32_t priCur = 0u;
+	expect(primary_det_compatible_for_secondary(hwState.rd(rdna4det::kSeg2Det0Ctrl), false, 0u,
+	                                            hwState.rd(rdna4det::kSeg2CompbufCtrl), 3u, 3u, &priCur) &&
+	       priCur == 14u,
+	       "post-shrink DET0=14 passes primary_det_compatible_for_secondary");
+
+	// Step B: Bring up secondary CRB (DET0=14, DET1=3, COMPBUF=4) and light OTG1.
+	DualCrbRequest dreq {};
+	dreq.primaryPipe = 0u;
+	dreq.secondaryPipe = 1u;
+	dreq.compbufSegs = 4u;
+	dreq.primaryPreferredSegs = priCur;
+	dreq.secondaryPreferredSegs = 3u;
+	const auto alloc = arbitrate_dual_display_crb(dreq);
+	expect(alloc.ok && rdna4det::program_multi_pipe_det(hw, alloc.plan) == rdna4det::kOk,
+	       "dual-pipe CRB bringup commits DET0=14 + DET1=3");
+	hwState.wr(rdna4det::kSeg2Otg0Control + 1u * rdna4det::kSeg2OtgStride, (2u << 8) | 1u);
+	expect((hwState.rd(rdna4det::kSeg2Otg0Control + 1u * rdna4det::kSeg2OtgStride) & rdna4det::kOtgActiveMask) != 0u,
+	       "secondary OTG1 is active");
+
+	// Step C: Unplug secondary -> refuse touching primary OTG0, cleanly disable OTG1.
+	expect(!disable_secondary_otg(hw, 0u, 0u), "disable_secondary_otg refuses touching primary OTG");
+	expect(disable_secondary_otg(hw, 1u, 0u), "disable_secondary_otg cleanly turns off secondary OTG1");
+	expect((hwState.rd(rdna4det::kSeg2Otg0Control + 1u * rdna4det::kSeg2OtgStride) & rdna4det::kOtgActiveMask) == 0u &&
+	       (hwState.rd(rdna4det::kSeg2Otg0Control + 0u * rdna4det::kSeg2OtgStride) & rdna4det::kOtgActiveMask) != 0u,
+	       "secondary OTG1 disabled while primary OTG0 stays lit");
+
+	// Step D: Re-expand primary DET0 back to full single-monitor 17-seg budget (reclaiming DET1 -> 0).
+	const auto reclaimPlan = rdna4det::plan_single_pipe_crb(0u, 4u, 17u);
+	expect(reclaimPlan.status == rdna4det::kOk &&
+	       rdna4det::program_multi_pipe_det(hw, reclaimPlan) == rdna4det::kOk &&
+	       ((hwState.rd(rdna4det::kSeg2Det0Ctrl + 0u) & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift) == 17u &&
+	       ((hwState.rd(rdna4det::kSeg2Det0Ctrl + 1u) & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift) == 0u,
+	       "unplug reclaims DET1->0 and restores primary single-monitor DET0=17");
+}
+
 } // namespace
 
 int main() {
@@ -1085,6 +1227,7 @@ int main() {
 	test_dynamic_crb_det_arbitration();
 	test_dpms_hpd_s3_state_machine_and_isolation();
 	test_atombios_routing_dp_and_frl_budget();
+	test_dynamic_det_handoff_roundtrip();
 	std::printf("dcn_hdmi_auto_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

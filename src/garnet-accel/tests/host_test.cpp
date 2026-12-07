@@ -169,6 +169,31 @@ void test_boot_arg_gates() {
     check("fb_metal_ws_blocks when m6 off", fb_metal_ws_blocks(true, false));
     check("fb_metal_ws_blocks cleared when m6 on", !fb_metal_ws_blocks(true, true));
     check("fb_metal_ws_blocks false when metal-ws absent", !fb_metal_ws_blocks(false, false));
+
+    check("dual_display_enabled absent defaults ON", dual_display_enabled(false, 0u));
+    check("dual_display_enabled =0 disables", !dual_display_enabled(true, 0u));
+    check("dual_display_enabled =1 stays ON", dual_display_enabled(true, 1u));
+
+    // Secondary FB boot-arg decoupling matrix:
+    // - default boot (no boot-args) allows secondary FB
+    // - garnet-dual-display=0 blocks secondary FB
+    // - explicit garnet-metal-ws=1 is NOT neutralized by default-ON absent garnet-dual-display
+    // - explicit garnet-dual-display=1 or garnet-m6=1 overrides explicit garnet-metal-ws=1
+    // - explicit garnet-metal-ws=0 does not block secondary FB
+    check("fb_secondary_blocked default boot allows secondary FB",
+          !fb_secondary_blocked(false, 1u, false, 0u, false, 0u));
+    check("fb_secondary_blocked garnet-dual-display=0 blocks secondary FB",
+          fb_secondary_blocked(true, 0u, false, 0u, false, 0u));
+    check("fb_secondary_blocked explicit garnet-metal-ws=1 NOT neutralized by default-ON dual-display",
+          fb_secondary_blocked(false, 1u, true, 1u, false, 0u));
+    check("fb_secondary_blocked explicit garnet-dual-display=1 overrides garnet-metal-ws=1",
+          !fb_secondary_blocked(true, 1u, true, 1u, false, 0u));
+    check("fb_secondary_blocked explicit garnet-m6=1 overrides garnet-metal-ws=1",
+          !fb_secondary_blocked(false, 1u, true, 1u, true, 1u));
+    check("fb_secondary_blocked explicit garnet-m6=1 overrides garnet-dual-display=0",
+          !fb_secondary_blocked(true, 0u, false, 0u, true, 1u));
+    check("fb_secondary_blocked explicit garnet-metal-ws=0 allows secondary FB",
+          !fb_secondary_blocked(false, 1u, true, 0u, false, 0u));
 }
 
 void test_metal_ops_and_asan_short_buffers() {

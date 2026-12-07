@@ -3,7 +3,7 @@
 //
 // dcn41_hdmi_auto.cpp: Automatic AtomBIOS-routed secondary DP/HDMI display
 // bringup, secondary scanout plane + GarnetDisplayNub publication, HPD hotplug,
-// and S3 suspend/resume lifecycle (behind garnet-dual-display=1, default OFF).
+// and S3 suspend/resume lifecycle (default ON; garnet-dual-display=0 disables).
 #include "dcn41_hdmi_auto.h"
 #include "dcn_internal.hpp"
 #include "dcn41_hdmi_auto_pure.h"
@@ -185,6 +185,22 @@ rdna4modeset::Hw make_sec_dp_hw(SecDpHwCookie *cookie) {
 	return hw;
 }
 
+void disable_secondary_otg_hw(GarnetDriver *owner, uint32_t secOtg, uint32_t primaryOtg) {
+	if (!owner || secOtg >= DCN41_NUM_PIPES || secOtg == primaryOtg ||
+	    garnet_primary_fb_transitions_blocked() || bind(owner) != 0u) {
+		return;
+	}
+	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+	if (!txn.ok) return;
+	rdna4det::Hw hw {};
+	hw.rdSeg2 = sec_dp_rd_seg2;
+	hw.wrSeg2 = sec_dp_wr_seg2;
+	hw.delayUs = sec_dp_delay_us;
+	if (!rdna4hdmiauto::disable_secondary_otg(hw, secOtg, primaryOtg)) {
+		RDNA4LOG("dual-display: OTG%u disable timed out during secondary teardown", secOtg);
+	}
+}
+
 void teardown_active_secondary(GarnetDriver *owner, bool refreshPipes) {
 	uint32_t dispIdx = 0u;
 	uint32_t secOtg = 0xFFFFFFFFu;
@@ -205,6 +221,9 @@ void teardown_active_secondary(GarnetDriver *owner, bool refreshPipes) {
 			(void)rdna4disp_refresh_pipes();
 		}
 		(void)teardownSecondaryPlane(owner, dispIdx);
+	}
+	if (secOtg < DCN41_NUM_PIPES) {
+		disable_secondary_otg_hw(owner, secOtg, garnet_primary_fb_active_otg());
 	}
 }
 
@@ -491,6 +510,9 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 	rdna4hdmiauto::Reason pubFail = rdna4hdmiauto::Reason::Ok;
 	const bool ready = publish_secondary_plane_and_nub(
 	    owner, route, *secPipe, primaryOtg, mode, edid, edidLen, GARNET_DISP_INDEX, &pubFail);
+	if (!ready) {
+		disable_secondary_otg_hw(owner, secPipe->otg, primaryOtg);
+	}
 	if (hubpAndNubReadyOut) *hubpAndNubReadyOut = ready;
 	return ready ? rdna4hdmiauto::Reason::Ok : pubFail;
 }
@@ -618,6 +640,7 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 		    priFound && !priOut.isDp && priLive.pixelClockKhz > rdna4hdmiauto::kHdmiTmdsSafeCeilingKhz;
 
 		bool anyConnected = false;
+		bool preparedPrimary = false;
 		bool broughtUp = false;
 		bool hubpAndNubReady = false;
 		rdna4hdmiauto::Reason lastFail = rdna4hdmiauto::Reason::Unplugged;
@@ -659,7 +682,17 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 				continue;
 			}
 
-			// 2. Plan dynamic 2-head pipe/CRB topology through dcn_multihead.cpp.
+			// 2. Prepare primary FB (disarm FAMS2/SubVP, pin UCLK, shrink expanded single-monitor
+			//    DET0) before checking CRB compatibility and planning 2-head pipe/CRB topology.
+			if (!preparedPrimary) {
+				if (!garnet_primary_fb_prepare_for_secondary(owner, rdna4hdmiauto::kMinSecondaryDetSegs)) {
+					RDNA4LOG("dual-display: primary FB prepare for secondary failed; keeping primary isolated");
+					lastFail = rdna4hdmiauto::Reason::CrbBudgetInsufficient;
+					break;
+				}
+				preparedPrimary = true;
+			}
+
 			const uint32_t priDetPipe = (priTopo.primaryPipe < DCN41_NUM_PIPES) ? priTopo.primaryPipe : primaryOtg;
 			const uint32_t priDetRaw = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4det::kSeg2Det0Ctrl + priDetPipe);
 			const uint32_t partnerDetRaw = priTopo.odmActive
@@ -797,6 +830,9 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 			strlcpy(gAutoModeStr, "none", sizeof(gAutoModeStr));
 		}
 		IOLockUnlock(gAutoLock);
+		if ((preparedPrimary || anyConnected) && !broughtUp) {
+			garnet_primary_fb_notify_secondary_inactive(owner);
+		}
 	} while (false);
 
 	publish_sm_properties(owner);
@@ -885,6 +921,7 @@ void autoSecondaryOnHpd(GarnetDriver *owner, uint32_t hpd, bool senseHigh) {
 	if (act == rdna4hdmiauto::HpdAction::Teardown) {
 		teardown_active_secondary(owner, /*refreshPipes=*/true);
 		publish_sm_properties(owner);
+		garnet_primary_fb_notify_secondary_inactive(owner);
 	} else if (act == rdna4hdmiauto::HpdAction::ScheduleReprobe) {
 		spawn_auto_worker(owner, debounceMs, /*isHpdReprobe=*/true);
 	}

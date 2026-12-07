@@ -112,7 +112,7 @@ void AMDGarnetPrimaryFramebuffer::disarmFams2Locked(GarnetDriver *driver,
 }
 
 void AMDGarnetPrimaryFramebuffer::configureDetForActivePipe(GarnetDriver *driver, uint32_t targetDetSegs) {
-    if (!driver || !fDet0Allowed || rdna4dcn::dualDisplayLatchedOn()) return;
+    if (!driver || !fDet0Allowed || rdna4dcn::autoSecondaryIsActive()) return;
     if (rdna4dcn::bind(driver) != 0u) return;
     const uint32_t otg = activeOtg();
     const uint32_t segs = targetDetSegs ? targetDetSegs : rdna4det::kTargetDet0Segs;
@@ -257,7 +257,7 @@ void AMDGarnetPrimaryFramebuffer::configureDmlFams2AndDetLocked(
     }
 
     if (arm.outcome == rdna4fams2rt::ArmOutcome::kLegacyFallback &&
-        fDet0Allowed && !fDet0Expanded && !rdna4dcn::dualDisplayLatchedOn()) {
+        fDet0Allowed && !fDet0Expanded && !rdna4dcn::autoSecondaryIsActive()) {
         rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
         if (txn.ok) {
             const rdna4det::ExpandResult er =
@@ -282,6 +282,121 @@ void AMDGarnetPrimaryFramebuffer::optimizeDet0AndUclkLocked(GarnetDriver *driver
     const bool dscEnabled = fDscOn || ((fDpcdCaps.curDscEnable & 1u) != 0u);
     configureDmlFams2AndDetLocked(driver, haveTiming ? &timing : nullptr, dscEnabled);
     updateUclkPolicyLocked(driver, haveTiming ? &timing : nullptr, dscEnabled);
+}
+
+bool AMDGarnetPrimaryFramebuffer::prepareForSecondaryDisplay(GarnetDriver *driver,
+                                                             uint32_t secondarySegs) {
+    if (!driver || !fFbLock || !fPci ||
+        __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u ||
+        garnet_primary_fb_transitions_blocked()) {
+        return false;
+    }
+
+    bool ok = true;
+    IOLockLock(fFbLock);
+    if (!fPci || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u ||
+        garnet_primary_fb_transitions_blocked()) {
+        IOLockUnlock(fFbLock);
+        return false;
+    }
+
+    // 1. Pin UCLK strictly outside any display lease so SmuSeq never nests inside rdna4_display_txn.
+    auto *dev = driver->deviceContext();
+    if (dev && dev->smuOnline && fUclkFloor != UclkFloor::Pinned) {
+        if (!pinUclkForModesetLocked(driver)) {
+            IOLockUnlock(fFbLock);
+            return false;
+        }
+    }
+
+    // 2. Disarm FAMS2 / SubVP before shrinking primary DET or activating a second pipe.
+    if (fFams2.fams2Armed || fFams2.subvpArmed || fFams2.mallTouched || fFams2.dalsmcArmed) {
+        disarmFams2Locked(driver, rdna4fams2rt::DisarmReason::Modeset, /*pinUclk=*/false);
+    }
+    ++fUclkWatchGeneration;
+
+    // 3. Shrink expanded single-monitor DET if needed so primary + secondary fit within 21 CRB segs.
+    const uint32_t otg = activeOtg();
+    if (otg < rdna4det::kNumPipes && rdna4dcn::bind(driver) == 0u) {
+        rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+        if (!txn.ok) {
+            ok = false;
+        } else {
+            PrimaryHwCookie cookie { driver, &fActiveOutput, "primaryfb-sec-prep", fMaxDispClkKhz, fMaxDppClkKhz };
+            const rdna4det::Hw detHw = make_det_hw(&cookie);
+            const uint32_t optcSrc = detHw.rdSeg2(
+                detHw.cookie, rdna4det::kSeg2Optc0DataSrcSel + otg * rdna4det::kSeg2OdmStride);
+            const rdna4hdmiauto::PrimaryPipeTopology topo =
+                rdna4hdmiauto::decode_primary_pipe_topology(otg, optcSrc);
+            const uint32_t priPipe = (topo.primaryPipe < rdna4det::kNumPipes) ? topo.primaryPipe : otg;
+            const uint32_t priDetRaw = detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2Det0Ctrl + priPipe);
+            const uint32_t partnerDetRaw = topo.odmActive
+                ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2Det0Ctrl + topo.partnerPipe)
+                : 0u;
+            const uint32_t compRaw = detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2CompbufCtrl);
+            const uint32_t secReq = (secondarySegs >= rdna4hdmiauto::kMinSecondaryDetSegs)
+                ? secondarySegs : rdna4hdmiauto::kMinSecondaryDetSegs;
+
+            const rdna4hdmiauto::PrimaryDetShrinkPlan shrink =
+                rdna4hdmiauto::plan_primary_det_shrink_for_secondary(
+                    priPipe, priDetRaw, topo.odmActive, topo.partnerPipe, partnerDetRaw,
+                    compRaw, secReq, rdna4hdmiauto::kMinPrimaryDetSegs);
+            if (!shrink.feasible) {
+                RDNA4LOG("primary-fb: cannot shrink DET%u for secondary display "
+                         "(pri=%#010x partner=%#010x odm=%u compbuf=%#010x)",
+                         priPipe, priDetRaw, partnerDetRaw, topo.odmActive ? 1u : 0u, compRaw);
+                ok = false;
+            } else if (shrink.needsShrink) {
+                rdna4det::DetDiag diag {};
+                const rdna4det::Status st = rdna4det::program_multi_pipe_det(
+                    detHw, shrink.crbPlan, rdna4det::kDetPollBudgetUs, &diag);
+                if (st != rdna4det::kOk) {
+                    RDNA4LOG("primary-fb: DET%u shrink for secondary failed status=%u block=%u "
+                             "target=%u raw=%#x->%#x compbuf=%#x",
+                             priPipe, static_cast<unsigned>(st), diag.failedBlock, diag.targetSegs,
+                             diag.rawBefore, diag.rawAfter, diag.compbufAfter);
+                    ok = false;
+                } else {
+                    fDet0Expanded = (shrink.targetPrimarySegs >= rdna4det::kTargetDet0Segs);
+                    fFams2.mainDetSegs = shrink.targetPrimarySegs;
+                    RDNA4LOG("primary-fb: shrank DET%u for secondary display -> %u segs "
+                             "(partner=%u compbuf=%u)",
+                             priPipe, shrink.targetPrimarySegs, shrink.targetPartnerSegs,
+                             shrink.compbufSegs);
+                }
+            }
+        }
+    } else {
+        ok = false;
+    }
+
+    IOLockUnlock(fFbLock);
+    syncUclkWatchdog();
+    return ok;
+}
+
+void AMDGarnetPrimaryFramebuffer::onSecondaryDisplayInactive(GarnetDriver *driver) {
+    if (!driver || !fFbLock || !fPci ||
+        __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u ||
+        garnet_primary_fb_transitions_blocked()) {
+        return;
+    }
+
+    bool reoptimized = false;
+    IOLockLock(fFbLock);
+    if (fPci && fControllerUp && fDriverReady && !fDpmsBlanked &&
+        __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u &&
+        !garnet_primary_fb_transitions_blocked() &&
+        !rdna4dcn::autoSecondaryIsActive()) {
+        fDet0Expanded = false;
+        optimizeDet0AndUclkLocked(driver);
+        reoptimized = true;
+    }
+    IOLockUnlock(fFbLock);
+
+    if (reoptimized) {
+        syncUclkWatchdog();
+    }
 }
 
 bool AMDGarnetPrimaryFramebuffer::pinUclkForModesetLocked(GarnetDriver *driver) {
@@ -343,7 +458,8 @@ void AMDGarnetPrimaryFramebuffer::updateUclkPolicyLocked(GarnetDriver *driver,
     const rdna4pwr::Fams2ModeProof fams2Proof = currentFams2ProofLocked();
     const uint32_t otg = activeOtg();
 
-    const bool safe = !fUclkUnpinTripped && !fVrr.active && otg < rdna4det::kNumPipes &&
+    const bool safe = !secondaryActive && !fUclkUnpinTripped && !fVrr.active &&
+                      otg < rdna4det::kNumPipes &&
                       rdna4pwr::uclk_unpin_safe_for_mode(
                           fUclkForcePin, fDet0Expanded, dscEnabled, detBufUs, vbUs, fams2Proof);
 

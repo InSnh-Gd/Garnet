@@ -80,12 +80,12 @@ int main(int argc, char **argv) {
     expect(!entry_valid(2u) && !entry_valid(3u) && !entry_valid(0x11u), "reserved PAT values rejected");
     expect_u("out-of-range index returns 0xFF", entry_raw(wcPat, 8u), 0xFFu);
 
-    // Opt-in boot-arg gating (strict default OFF unless garnet-pat-wc=1)
-    expect(!pat_wc_opt_in(false, 0u), "absent garnet-pat-wc defaults OFF");
-    expect(!pat_wc_opt_in(false, 1u), "absent garnet-pat-wc with value 1 stays OFF");
-    expect(!pat_wc_opt_in(true, 0u), "garnet-pat-wc=0 stays OFF");
-    expect(!pat_wc_opt_in(true, 2u), "garnet-pat-wc=2 stays OFF");
-    expect(pat_wc_opt_in(true, 1u), "garnet-pat-wc=1 opts in");
+    // Default-ON boot-arg gating (explicit garnet-pat-wc=0 disables)
+    expect(pat_wc_opt_in(false, 0u), "absent garnet-pat-wc defaults ON");
+    expect(pat_wc_opt_in(false, 1u), "absent garnet-pat-wc with value 1 defaults ON");
+    expect(!pat_wc_opt_in(true, 0u), "garnet-pat-wc=0 disables");
+    expect(pat_wc_opt_in(true, 2u), "garnet-pat-wc=2 stays ON");
+    expect(pat_wc_opt_in(true, 1u), "garnet-pat-wc=1 stays ON");
 
     // Bit-exact PA6 replacement + PA0..PA5/PA7 preservation across degraded PAT values
     const uint64_t degradedCases[] = {

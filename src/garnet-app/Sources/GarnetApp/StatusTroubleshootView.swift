@@ -295,7 +295,7 @@ struct StatusTroubleshootView: View {
                                     Text("IA32_PAT WC (garnet-pat-wc):").bold()
                                     Text(pat)
                                         .font(.system(.caption, design: .monospaced))
-                                    Text("Opt-in all-core PA6=WC override; remove or set garnet-pat-wc=0 to revert.")
+                                    Text("Default ON all-core PA6=WC write-combining; set garnet-pat-wc=0 to disable.")
                                         .foregroundColor(.secondary)
                                 }
                             }
@@ -642,9 +642,9 @@ struct StatusTroubleshootView: View {
             }
         case "dmub":
             switch badge {
-            case "Active": return "Display power firmware active. Required for memory power saving."
-            case "Fallback": return "Fell back to default VBIOS display firmware. Uncheck in OpenCore Assistant if unneeded."
-            default: return "Enable in the OpenCore Assistant tab for hardware-assisted display power management."
+            case "Active": return "Display power firmware active (default ON). Enables hardware-assisted display power management."
+            case "Fallback": return "Fell back to VBIOS display firmware. Uncheck in OpenCore Assistant (sets garnet-dmcub-fw=0) if unneeded."
+            default: return "Disabled (garnet-dmcub-fw=0) or kept on VBIOS fallback. Re-enable in OpenCore Assistant for default-ON DAL DMUB."
             }
         case "subvp":
             switch badge {
