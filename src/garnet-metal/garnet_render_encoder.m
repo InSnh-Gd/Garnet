@@ -22,6 +22,7 @@
 @interface RDNA4RenderPipelineState (GarnetRenderEncoderDynCrossTU)
 - (BOOL)rdna4HasDynamicVertexStride;
 - (BOOL)rdna4UsesViewportWithCount;
+- (VkPipeline)rdna4VkPipelineForDynamicRendering:(BOOL)dynRender sampleLocations:(BOOL)wantSampleLoc;
 @end
 
 static PFN_vkCreateRenderPass2 g_vkCreateRenderPass2 = NULL;
@@ -1305,7 +1306,8 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         gm_eds3_set_rasterization_samples(&_eds3, (VkSampleCountFlagBits)(rp->_pc.samples ? rp->_pc.samples : 1u));
         gm_eds3_set_alpha_to_coverage(&_eds3, rp->_pc.alphaToCoverage ? true : false);
     }
-    if (rp->_useShaderObj) {
+    const BOOL wantDyn = (_useDynamicRendering && ![rp fetch]) ? YES : NO;
+    if (wantDyn && rp->_useShaderObj && gm_so_is_enabled(&RDNA4R.coreDev)) {
         gm_draw_dirty_on_pipeline_switch(&_dd, VK_NULL_HANDLE, [rp vkLayout]);
         _dynDirty = GARNET_DYN_ALL;
         return;
@@ -1319,7 +1321,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         rdna4dc_enc_reset_bound(&_encCache.dc);
         gm_draw_dirty_on_subcb_rollover(&_dd);
     }
-    VkPipeline vkp = [rp vkPipeline];
+    VkPipeline vkp = [rp rdna4VkPipelineForDynamicRendering:wantDyn sampleLocations:_hasSamplePos];
     VkPipelineLayout vkl = [rp vkLayout];
     RDNA4RenderEncCache *sc = &_encCache;
     if (!rdna4dc_enc_pipe_same(&sc->dc, (uint64_t)(uintptr_t)vkp)) {
@@ -2127,6 +2129,11 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
         _fetch = psoFetch;
         if (_fetch) _useDynamicRendering = NO;
         if (_inPass) [self rdna4EndPass];
+        gm_draw_cache_reset(&_dc);
+        rdna4dc_enc_reset_bound(&_encCache.dc);
+        _boundShaderObj = NO;
+        _boundVsSo = VK_NULL_HANDLE;
+        _boundFsSo = VK_NULL_HANDLE;
         const VkImageLayout targetLay = (_fetch || RDNA4R.unifiedLayouts)
             ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         for (uint32_t i = 0u; i < _colorCount && i < 8u; ++i) {
@@ -2151,10 +2158,11 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
     [self rdna4EnsurePass];
     VkCommandBuffer cmd = _vkCmd;
 
-    /* Bind VK_EXT_shader_object + mandatory VUID-vkCmdDraw-None-086xx state + EDS3 when active;
-     * cleanly unbind VkShaderEXT when switching back to a legacy VkPipeline PSO. */
+    /* Bind VK_EXT_shader_object + mandatory VUID-vkCmdDraw-None-086xx state + EDS3 ONLY inside
+     * dynamic rendering (VUID-vkCmdDraw-None-08635 forbids VkShaderEXT in legacy VkRenderPass);
+     * cleanly unbind VkShaderEXT and materialize a compatible fallback VkPipeline otherwise. */
     if (_pso) {
-        if (_pso->_useShaderObj && gm_so_is_enabled(&RDNA4R.coreDev)) {
+        if (_useDynamicRendering && _pso->_useShaderObj && gm_so_is_enabled(&RDNA4R.coreDev)) {
             if (!_boundShaderObj || _boundVsSo != _pso->_vsShaderObj || _boundFsSo != _pso->_fsShaderObj) {
                 if (!_boundShaderObj) {
                     /* Invalidate cached VkPipeline so switching back later re-binds cleanly. */
@@ -2208,7 +2216,11 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
                 gm_draw_dirty_on_subcb_rollover(&_dd);
                 _dynDirty = GARNET_DYN_ALL;
             }
-            VkPipeline vkp = [_pso vkPipelineForSampleLocations:_hasSamplePos];
+            VkPipeline vkp = [_pso rdna4VkPipelineForDynamicRendering:_useDynamicRendering
+                                                    sampleLocations:_hasSamplePos];
+            if (RDNA4R.ok && ![_pso rdna4IsMeshPipeline] && vkp == VK_NULL_HANDLE) {
+                return NO;
+            }
             if (vkp != VK_NULL_HANDLE && gm_draw_cache_bind_pipeline(&_dc, vkp) &&
                 RDNA4R.ok && RDNA4R.coreDev.vk.cmd_bind_pipeline) {
                 RDNA4R.coreDev.vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vkp);
@@ -2240,28 +2252,33 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
         _dsStateEmitted = _dd.ds_emitted ? YES : NO;
         _dynDirty = 0u;
     }
-    if (_boundShaderObj && _hasSamplePos && RDNA4R.coreDev.feats.sample_locations &&
+    /* VUID-vkCmdDraw-None-08667: only enable sampleLocationsEnable when the exact same
+     * sample-count and extension/proc checks allow vkCmdSetSampleLocationsEXT to emit. */
+    const uint32_t slSamples = (_pso && _pso->_pc.samples) ? _pso->_pc.samples : (_encSamples ?: 1u);
+    const BOOL canEmitSampleLoc = (_hasSamplePos && RDNA4R.sampleLocationsExt &&
+                                   rdna4_vkCmdSetSampleLocationsEXT &&
+                                   (RDNA4R.sampleLocationCounts & slSamples)) ? YES : NO;
+    if (_boundShaderObj && canEmitSampleLoc && RDNA4R.coreDev.feats.sample_locations &&
         RDNA4R.coreDev.cmd_set_sample_locations_enable) {
         RDNA4R.coreDev.cmd_set_sample_locations_enable(cmd, VK_TRUE);
     }
-    if (_hasSamplePos && RDNA4R.sampleLocationsExt && rdna4_vkCmdSetSampleLocationsEXT) {
-        const uint32_t samples = _encSamples ?: 1u;
-        if ((RDNA4R.sampleLocationCounts & samples) && !_sampleLocEmitted) {
-            VkSampleLocationEXT vkSL[8];
-            uint32_t cnt = (_samplePosCount > 0u && _samplePosCount < 8u) ? _samplePosCount : (_samplePosCount >= 8u ? 8u : samples);
-            for (uint32_t s = 0u; s < cnt; ++s) {
-                vkSL[s] = (VkSampleLocationEXT){ _samplePos[s].x, _samplePos[s].y };
-            }
-            VkSampleLocationsInfoEXT slInfo = {
-                .sType = VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT,
-                .sampleLocationsPerPixel = (VkSampleCountFlagBits)samples,
-                .sampleLocationGridSize = { 1u, 1u },
-                .sampleLocationsCount = cnt,
-                .pSampleLocations = vkSL,
-            };
-            rdna4_vkCmdSetSampleLocationsEXT(cmd, &slInfo);
-            _sampleLocEmitted = YES;
+    if (canEmitSampleLoc && !_sampleLocEmitted) {
+        VkSampleLocationEXT vkSL[8];
+        uint32_t cnt = (slSamples <= 8u) ? slSamples : 8u;
+        for (uint32_t s = 0u; s < cnt; ++s) {
+            vkSL[s] = (s < _samplePosCount)
+                ? (VkSampleLocationEXT){ _samplePos[s].x, _samplePos[s].y }
+                : (VkSampleLocationEXT){ 0.5f, 0.5f };
         }
+        VkSampleLocationsInfoEXT slInfo = {
+            .sType = VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT,
+            .sampleLocationsPerPixel = (VkSampleCountFlagBits)slSamples,
+            .sampleLocationGridSize = { 1u, 1u },
+            .sampleLocationsCount = cnt,
+            .pSampleLocations = vkSL,
+        };
+        rdna4_vkCmdSetSampleLocationsEXT(cmd, &slInfo);
+        _sampleLocEmitted = YES;
     }
 
     uint32_t vWriteMask = _pso ? gm_render_stage_write_mask(_pso->_vbind, RDNA4X_V4_STAGE_VERTEX) : 0u;

@@ -47,6 +47,11 @@ bool gm_so_is_enabled(const gm_vk_device_t *vkd) {
         !vkd->vk.cmd_set_vertex_input ||
         !vkd->vk.cmd_set_rasterizer_discard_enable ||
         !vkd->vk.cmd_set_depth_bias_enable ||
+        !vkd->vk.cmd_set_depth_bias ||
+        !vkd->vk.cmd_set_blend_constants ||
+        !vkd->vk.cmd_set_stencil_compare_mask ||
+        !vkd->vk.cmd_set_stencil_write_mask ||
+        !vkd->vk.cmd_set_stencil_reference ||
         !vkd->vk.cmd_set_cull_mode ||
         !vkd->vk.cmd_set_front_face ||
         !vkd->vk.cmd_set_sample_mask ||

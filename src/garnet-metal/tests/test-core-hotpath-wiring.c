@@ -227,8 +227,9 @@ static void test_modern_radv_and_serial_retirement(void) {
 }
 
 static void test_kill_switches_disable_modern_paths(void) {
-    /* Default env (unset) on non-WS: dynamic rendering & unified layout stay opt-in OFF,
-     * while shader-object (+ EDS3) and desc-buffer are enabled by default! */
+    /* Default env (unset) on non-WS: unified layout stays opt-in OFF, while dynamic
+     * rendering (+ local read), shader-object (+ EDS3), desc-buffer, and HIC are
+     * enabled by default! */
     {
         mock_vk_state_t dmock;
         mock_vk_init(&dmock);
@@ -238,7 +239,8 @@ static void test_kill_switches_disable_modern_paths(void) {
         mock_vk_fill_platform(&dmock, &dplat);
         gm_vk_device_t ddev;
         assert(gm_vk_device_open(&ddev, &dvk, &dplat, false) == VK_SUCCESS);
-        assert(!gm_dr_is_enabled(&ddev));
+        assert(gm_dr_is_enabled(&ddev));
+        assert(gm_dr_local_read_enabled(&ddev));
         assert(!gm_dr_unified_layouts_enabled(&ddev));
         assert(gm_so_is_enabled(&ddev));
         assert(gm_eds3_is_enabled(&ddev));
@@ -487,12 +489,12 @@ static void test_pm4_ws2d_modes_and_kgq_reemit_barrier(void) {
     mock_pm4_transport_t tr = { 0 };
     gm_hotpath_submit_ops_t sops = { .ctx = &tr, .submit_ib_fn = mock_submit_ib, .wait_seq_fn = mock_wait_seq };
 
-    /* 1. Default OFF (GARNET_NATIVE_PM4 unset) -> routes to Modern RADV. */
+    /* 1. Default OFF (GARNET_NATIVE_PM4 unset) -> WindowServer stays isolated on Legacy RADV. */
     gm_hotpath_router_t router;
     gm_hotpath_router_init(&router, &dev, NULL, NULL, &cache, 0u, &sops);
     assert(!router.pm4_compute_enabled && !router.pm4_ws_enabled);
     gm_pm4_fallback_reason_t reason = GM_PM4_FB_NONE;
-    assert(gm_hotpath_select_render_route(&router, true, &pass, &reason) == GM_ROUTE_MODERN_RADV);
+    assert(gm_hotpath_select_render_route(&router, true, &pass, &reason) == GM_ROUTE_LEGACY_RADV);
     assert(reason == GM_PM4_FB_KILL_SWITCH);
 
     /* 1b. GARNET_NATIVE_PM4=1 alone still leaves WS2D OFF until GARNET_NATIVE_PM4_WS=1. */
@@ -500,7 +502,7 @@ static void test_pm4_ws2d_modes_and_kgq_reemit_barrier(void) {
     mock_vk_set_env(&mock, "GARNET_NATIVE_PM4", "1");
     gm_hotpath_router_init(&router, &dev, NULL, NULL, &cache, 0u, &sops);
     assert(router.pm4_compute_enabled && !router.pm4_ws_enabled);
-    assert(gm_hotpath_select_render_route(&router, true, &pass, &reason) == GM_ROUTE_MODERN_RADV);
+    assert(gm_hotpath_select_render_route(&router, true, &pass, &reason) == GM_ROUTE_LEGACY_RADV);
     assert(reason == GM_PM4_FB_WS2D_OPT_IN_REQUIRED);
 
     /* 2. Opt-in Compute-2D mode: runs on COMPUTE IP, does NOT set KGQ reemit flag. */
@@ -539,9 +541,9 @@ static void test_pm4_ws2d_modes_and_kgq_reemit_barrier(void) {
     assert(atomic_load(&router.radv_state_reemits) == 1ull);
     assert(gm_hotpath_consume_radv_reemit(&router) == false);
 
-    /* 4. Unsupported WS2D pass (Gaussian blur) auto-falls back to Modern RADV. */
+    /* 4. Unsupported WS2D pass (Gaussian blur) auto-falls back to Legacy RADV on WindowServer. */
     layer.filter = GM_PM4_WS2D_FILTER_GAUSSIAN_BLUR;
-    assert(gm_hotpath_select_render_route(&router, true, &pass, &reason) == GM_ROUTE_MODERN_RADV);
+    assert(gm_hotpath_select_render_route(&router, true, &pass, &reason) == GM_ROUTE_LEGACY_RADV);
     assert(reason == GM_PM4_FB_WS2D_COMPLEX_FILTER);
 
     gm_hotpath_router_destroy(&router);
@@ -720,6 +722,31 @@ static void test_shader_object_mandatory_procs_and_unbind(void) {
     dev.vk.cmd_set_cull_mode = NULL;
     assert(!gm_so_is_enabled(&dev));
     dev.vk.cmd_set_cull_mode = saved_cm;
+
+    PFN_vkCmdSetDepthBias saved_dbv = dev.vk.cmd_set_depth_bias;
+    dev.vk.cmd_set_depth_bias = NULL;
+    assert(!gm_so_is_enabled(&dev));
+    dev.vk.cmd_set_depth_bias = saved_dbv;
+
+    PFN_vkCmdSetBlendConstants saved_bc = dev.vk.cmd_set_blend_constants;
+    dev.vk.cmd_set_blend_constants = NULL;
+    assert(!gm_so_is_enabled(&dev));
+    dev.vk.cmd_set_blend_constants = saved_bc;
+
+    PFN_vkCmdSetStencilCompareMask saved_scm = dev.vk.cmd_set_stencil_compare_mask;
+    dev.vk.cmd_set_stencil_compare_mask = NULL;
+    assert(!gm_so_is_enabled(&dev));
+    dev.vk.cmd_set_stencil_compare_mask = saved_scm;
+
+    PFN_vkCmdSetStencilWriteMask saved_swm = dev.vk.cmd_set_stencil_write_mask;
+    dev.vk.cmd_set_stencil_write_mask = NULL;
+    assert(!gm_so_is_enabled(&dev));
+    dev.vk.cmd_set_stencil_write_mask = saved_swm;
+
+    PFN_vkCmdSetStencilReference saved_sref = dev.vk.cmd_set_stencil_reference;
+    dev.vk.cmd_set_stencil_reference = NULL;
+    assert(!gm_so_is_enabled(&dev));
+    dev.vk.cmd_set_stencil_reference = saved_sref;
     assert(gm_so_is_enabled(&dev));
 
     /* (b2) Emit all mandatory VUID-vkCmdDraw-None-086xx states and verify unbind on pipeline switch. */

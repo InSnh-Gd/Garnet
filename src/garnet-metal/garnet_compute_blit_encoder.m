@@ -821,9 +821,10 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
             ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         const VkImageLayout wantLay = root ? rdna4_use_layout(root, semLay) : semLay;
         /* Read-after-read fast-path only: never bypass transitions or _writtenDirty/_gpuDirty
-         * tracking for writable storage textures or textures whose last use was a write. */
+         * or _hicHostDirty tracking for writable storage textures or host/GPU-written textures. */
         if (!isStorage && root && ![root rdna4IsTexel] && root->_img != VK_NULL_HANDLE &&
             root->_layout == wantLay && !root->_writtenDirty &&
+            !atomic_load_explicit(&root->_hicHostDirty, memory_order_acquire) &&
             root->_layoutTracker.last_use == GM_LAYOUT_USE_SHADER_READ) {
             t->_layout = wantLay;
         } else if (isCompQ) {

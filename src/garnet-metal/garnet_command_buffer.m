@@ -3127,6 +3127,14 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
     for (id intent in _argumentIntents) {
         rdna4_argument_sampler_submit(intent, epoch);
     }
+    if (RDNA4R.ok) {
+        if (!_pser) _pser = gm_memory_pool_next_serial(&RDNA4P.core);
+        if (_dbRecToken != 0ull) {
+            (void)gm_db_commit_recording(&RDNA4R.descBufMgr, _dbRecToken, _pser);
+            _dbRecToken = 0ull;
+        }
+        gm_hotpath_note_submit_serial(&RDNA4R.hotpathRouter, _pser);
+    }
 }
 
 - (NSArray *)rdna4Metal4FenceUpdates {
@@ -3187,6 +3195,10 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
     _core.vk_cmd = VK_NULL_HANDLE;
     _core.linear_init_cmd = VK_NULL_HANDLE;
     [self rdna4PoolDone];
+    if (RDNA4R.ok) {
+        uint64_t globalDoneSer = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
+        (void)gm_hotpath_reap_completed_serial(&RDNA4R.hotpathRouter, globalDoneSer);
+    }
 }
 
 - (BOOL)rdna4HasResidency { return _residencySnaps.count > 0; }

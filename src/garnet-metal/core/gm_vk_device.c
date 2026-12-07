@@ -1077,13 +1077,14 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
 
     const bool gpl_killed = gm_vk_env_eq(&d->plat, "GARNET_GPL", "0") ||
                             (access("/private/tmp/garnet-nogpl", F_OK) == 0);
-    const bool dr_optin   = gm_vk_env_eq(&d->plat, "GARNET_DYNAMIC_RENDERING", "1") &&
-                            !gm_vk_env_eq(&d->plat, "GARNET_DYNAMIC_RENDERING", "0");
+    const bool dr_killed  = gm_vk_env_eq(&d->plat, "GARNET_DYNAMIC_RENDERING", "0");
+    const bool dr_want    = !is_ws && !dr_killed;
     const bool uil_optin  = gm_vk_env_eq(&d->plat, "GARNET_UNIFIED_LAYOUT", "1") &&
                             !gm_vk_env_eq(&d->plat, "GARNET_NO_UNIFIED_LAYOUT", "1");
-    /* Non-WindowServer clients enable HIC (on Full-BAR), descriptor buffers,
-     * shader objects, and full EDS3 by default; WindowServer stays isolated on
-     * legacy paths, and explicit =0 / GARNET_NO_* kill-switches remain available. */
+    /* Non-WindowServer clients enable dynamic rendering, HIC (on Full-BAR),
+     * descriptor buffers, shader objects, and full EDS3 by default; WindowServer
+     * stays isolated on legacy paths, and explicit =0 / GARNET_NO_* kill-switches
+     * remain available. */
     const bool hic_killed = gm_vk_env_eq(&d->plat, "GARNET_HIC", "0") ||
                             gm_vk_env_eq(&d->plat, "GARNET_NO_HIC", "1");
     const bool so_killed  = gm_vk_env_eq(&d->plat, "GARNET_SHADER_OBJECT", "0");
@@ -1140,7 +1141,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
                uil_optin &&
                uil_avail.unifiedImageLayouts != VK_FALSE);
     GM_TRY_EXT(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME, ext_dr_lr,
-               dr_optin && vk13_avail.dynamicRendering != VK_FALSE &&
+               dr_want && vk13_avail.dynamicRendering != VK_FALSE &&
                dr_lr_avail.dynamicRenderingLocalRead != VK_FALSE);
     GM_TRY_EXT(VK_EXT_SHADER_OBJECT_EXTENSION_NAME, ext_so,
                so_want && so_avail.shaderObject != VK_FALSE);
@@ -1253,7 +1254,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         .computeFullSubgroups               = vk13_avail.computeFullSubgroups,
         .synchronization2                   = vk13_avail.synchronization2,
         .shaderZeroInitializeWorkgroupMemory = vk13_avail.shaderZeroInitializeWorkgroupMemory,
-        .dynamicRendering                   = (dr_optin && vk13_avail.dynamicRendering) ? VK_TRUE : VK_FALSE,
+        .dynamicRendering                   = (dr_want && vk13_avail.dynamicRendering) ? VK_TRUE : VK_FALSE,
         .shaderIntegerDotProduct            = vk13_avail.shaderIntegerDotProduct,
         .maintenance4                       = vk13_avail.maintenance4,
     };

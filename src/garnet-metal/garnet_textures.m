@@ -2377,7 +2377,16 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
                         self->_layout = curLay;
                         rootTex->_writtenDirty = YES;
                         atomic_store_explicit(&rootTex->_hicHostDirty, true, memory_order_release);
-                        atomic_store_explicit(&rootTex->_gpuDirty, false, memory_order_release);
+                        /* Only clear _gpuDirty when the HIC write overwrites the entire texture;
+                         * partial/sub-mip/sub-slice writes leave untouched GPU-written regions
+                         * that must still drain via the staging path before subsequent getBytes:. */
+                        const BOOL fullTextureOverwrite =
+                            (fullLevel0Overwrite && region.origin.z == 0u &&
+                             depth == (rootTex->_d ?: 1u) &&
+                             rootTex->_mips <= 1u && rootTex->_arr <= 1u);
+                        if (fullTextureOverwrite) {
+                            atomic_store_explicit(&rootTex->_gpuDirty, false, memory_order_release);
+                        }
                         rootTex->_iosInitialDirty = NO;
                         rootTex->_lastWriterWasGfxAttachment = NO;
                     }

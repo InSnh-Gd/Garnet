@@ -460,12 +460,71 @@ static void test_multicb_concurrent_recording_pin_safety(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_pipelined_multiframe_metal4_commit_reclaim(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+
+    /* Small 1024B ring: triple-buffered pipelined Metal 4 frames (each allocating 256B)
+     * MUST commit serials on publish and reclaim on GPU retirement without exhausting ring
+     * even though Frame N+1 and N+2 begin recording before Frame N retires! */
+    gm_desc_buf_mgr_t mgr;
+    assert(gm_db_mgr_init(&mgr, &dev, 1024u, 512u) == VK_SUCCESS);
+    assert(mgr.mode == GM_DB_MODE_DESCRIPTOR_BUFFER);
+
+    uint64_t pending_ser[3] = { 0ull, 0ull, 0ull };
+    uint32_t inflight = 0u;
+    uint64_t next_ser = 1ull;
+
+    for (uint32_t frame = 0u; frame < 48u; ++frame) {
+        /* If 2 frames already in-flight, retire oldest only AFTER Frame N begins recording
+         * (simulates double/triple-buffered Metal 4 where another recorder is ALWAYS active). */
+        uint64_t tok = gm_db_begin_recording(&mgr);
+        assert(tok != 0ull);
+
+        if (inflight == 2u) {
+            gm_db_reclaim(&mgr, pending_ser[0]);
+            pending_ser[0] = pending_ser[1];
+            inflight = 1u;
+        }
+
+        gm_db_slice_t sl;
+        assert(gm_db_alloc_resource_slice(&mgr, 256u, &sl));
+        memset(sl.cpu_ptr, (int)(frame & 0xFFu), 256u);
+
+        uint64_t ser = next_ser++;
+        assert(gm_db_commit_recording(&mgr, tok, ser));
+        pending_ser[inflight++] = ser;
+    }
+
+    for (uint32_t i = 0u; i < inflight; ++i) {
+        gm_db_reclaim(&mgr, pending_ser[i]);
+    }
+    assert(mgr.active_recorder_count == 0u);
+    assert(mgr.res_ring.in_use == 0u);
+    assert(mgr.res_ring.mark_count == 0u);
+    assert(mgr.res_ring.total_allocated == 48ull * 256ull);
+    assert(mgr.res_ring.total_reclaimed == 48ull * 256ull);
+
+    gm_db_mgr_destroy(&mgr);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_desc_buffer_alloc_write_and_bind();
     test_ring_wraparound_protection_and_stress();
     test_automatic_legacy_fallbacks();
     test_smp_ring_classification_combined_and_addr32_hi();
     test_multicb_concurrent_recording_pin_safety();
+    test_pipelined_multiframe_metal4_commit_reclaim();
     puts("PASS test-core-desc-buffer");
     return 0;
 }

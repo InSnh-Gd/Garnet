@@ -1027,6 +1027,26 @@ static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_depth_bias_en(VkCommandBuffer c, Vk
     (void)c; (void)e;
     g_mock->so_depth_bias_enable_calls++;
 }
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_depth_bias(
+    VkCommandBuffer c, float cfac, float clamp, float sfac) {
+    (void)c; (void)cfac; (void)clamp; (void)sfac;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_blend_constants(
+    VkCommandBuffer c, const float bc[4]) {
+    (void)c; (void)bc;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_stencil_compare_mask(
+    VkCommandBuffer c, VkStencilFaceFlags f, uint32_t m) {
+    (void)c; (void)f; (void)m;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_stencil_write_mask(
+    VkCommandBuffer c, VkStencilFaceFlags f, uint32_t m) {
+    (void)c; (void)f; (void)m;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_stencil_reference(
+    VkCommandBuffer c, VkStencilFaceFlags f, uint32_t r) {
+    (void)c; (void)f; (void)r;
+}
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_alpha_to_one(VkCommandBuffer c, VkBool32 e) {
     (void)c; (void)e;
     g_mock->so_alpha_to_one_calls++;
@@ -1066,6 +1086,16 @@ static PFN_vkVoidFunction VKAPI_CALL mv_get_dev_proc_addr(VkDevice d, const char
         return (PFN_vkVoidFunction)mv_cmd_set_line_width;
     if (strcmp(name, "vkCmdSetSampleLocationsEnableEXT") == 0)
         return (PFN_vkVoidFunction)mv_cmd_set_sample_locations_en;
+    if (strcmp(name, "vkCmdSetDepthBias") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_depth_bias;
+    if (strcmp(name, "vkCmdSetBlendConstants") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_blend_constants;
+    if (strcmp(name, "vkCmdSetStencilCompareMask") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_stencil_compare_mask;
+    if (strcmp(name, "vkCmdSetStencilWriteMask") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_stencil_write_mask;
+    if (strcmp(name, "vkCmdSetStencilReference") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_stencil_reference;
     if (strcmp(name, "vkCmdSetCullMode") == 0)
         return (PFN_vkVoidFunction)mv_cmd_set_cull_mode;
     if (strcmp(name, "vkCmdSetFrontFace") == 0)
@@ -1310,6 +1340,11 @@ void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
     vk->get_device_proc_addr           = mv_get_dev_proc_addr;
     vk->cmd_set_rasterizer_discard_enable = mv_cmd_set_rast_discard;
     vk->cmd_set_depth_bias_enable      = mv_cmd_set_depth_bias_en;
+    vk->cmd_set_depth_bias             = mv_cmd_set_depth_bias;
+    vk->cmd_set_blend_constants        = mv_cmd_set_blend_constants;
+    vk->cmd_set_stencil_compare_mask   = mv_cmd_set_stencil_compare_mask;
+    vk->cmd_set_stencil_write_mask     = mv_cmd_set_stencil_write_mask;
+    vk->cmd_set_stencil_reference      = mv_cmd_set_stencil_reference;
     vk->cmd_set_polygon_mode           = mv_cmd_set_polygon_mode;
     vk->cmd_set_depth_clamp_enable     = mv_cmd_set_depth_clamp;
     vk->cmd_set_color_blend_enable     = mv_cmd_set_blend_en;
