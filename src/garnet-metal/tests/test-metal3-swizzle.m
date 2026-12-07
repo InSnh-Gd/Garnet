@@ -535,24 +535,39 @@ int main(int argc, char **argv) {
             require([tbBuf newTextureWithDescriptor:dTexel offset:0 bytesPerRow:0] == nil,
                     @"bad swizzle enum accepted on buffer-backed texture buffer");
 
-            // Writable parent -> swizzled view must be refused.
+            // ShaderRead|ShaderWrite parent -> sampled swizzle view must succeed and strip ShaderWrite;
+            // ShaderWrite-only parent (no ShaderRead) and bad swizzle enum must be refused.
             MTLTextureDescriptor *dSt = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                                                            width:4 height:4 mipmapped:NO];
             dSt.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
             id<MTLTexture> stTex = [dev newTextureWithDescriptor:dSt];
             require(stTex != nil, @"storage parent nil");
-            require([stTex newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                             textureType:MTLTextureType2D
-                                                  levels:NSMakeRange(0, 1)
-                                                  slices:NSMakeRange(0, 1)
-                                                 swizzle:swapRB] == nil,
-                    @"non-identity swizzle view accepted on ShaderWrite parent");
+            id<MTLTexture> stSwzView = [stTex newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                textureType:MTLTextureType2D
+                                                                     levels:NSMakeRange(0, 1)
+                                                                     slices:NSMakeRange(0, 1)
+                                                                    swizzle:swapRB];
+            require(stSwzView != nil, @"non-identity swizzle view refused on ShaderRead|ShaderWrite parent");
+            require((stSwzView.usage & MTLTextureUsageShaderWrite) == 0,
+                    @"non-identity swizzle view retained ShaderWrite usage");
             require([stTex newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                              textureType:MTLTextureType2D
                                                   levels:NSMakeRange(0, 1)
                                                   slices:NSMakeRange(0, 1)
                                                  swizzle:badCh] == nil,
                     @"bad swizzle enum accepted on view");
+
+            MTLTextureDescriptor *dWriteOnly = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                                  width:4 height:4 mipmapped:NO];
+            dWriteOnly.usage = MTLTextureUsageShaderWrite;
+            id<MTLTexture> writeOnly = [dev newTextureWithDescriptor:dWriteOnly];
+            require(writeOnly != nil, @"write-only parent nil");
+            require([writeOnly newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                 textureType:MTLTextureType2D
+                                                      levels:NSMakeRange(0, 1)
+                                                      slices:NSMakeRange(0, 1)
+                                                     swizzle:swapRB] == nil,
+                    @"non-identity swizzle view accepted on ShaderWrite-only parent without ShaderRead");
 
             // RenderTarget-only parent (no ShaderRead) -> swizzled view must be refused.
             MTLTextureDescriptor *dRtOnly = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm

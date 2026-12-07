@@ -15,7 +15,7 @@ extern "C" {
 #endif
 
 #define GM_DB_DEFAULT_RES_RING_BYTES (4u * 1024u * 1024u)
-#define GM_DB_DEFAULT_SMP_RING_BYTES (512u * 1024u)
+#define GM_DB_DEFAULT_SMP_RING_BYTES (4u * 1024u * 1024u)
 #define GM_DB_MAX_FRAMES_IN_FLIGHT   64u
 #define GM_DB_MAX_ACTIVE_RECORDERS   64u
 

@@ -1850,6 +1850,150 @@ static void gm_init_v030_hotpaths(void) {
                            pm4CachePtr, gcVer, &submitOps);
 }
 
+/* ---- Stack-safe Vulkan compiler trampolines ----
+ * RADV's vkCreateShadersEXT / vkCreateGraphicsPipelines / vkCreateComputePipelines
+ * (NIR + ACO + ShaderObj) can consume >235 KiB of stack, overflowing small-stack
+ * render threads (e.g. Firefox GPU Helper Renderer 264 KiB, GCD workers 512 KiB).
+ * Offload those calls onto RDNA4R.xlateCtx.pool (64 MiB stack) when caller headroom is tight. */
+static PFN_vkCreateGraphicsPipelines g_rawVkCreateGraphicsPipelines = NULL;
+static PFN_vkCreateComputePipelines  g_rawVkCreateComputePipelines  = NULL;
+static PFN_vkCreateShadersEXT        g_rawVkCreateShadersEXT        = NULL;
+
+static inline BOOL gm_vk_compiler_needs_worker_stack(void) {
+    if (!RDNA4R.xlateCtx.pool_ready) return NO;
+#ifdef __APPLE__
+    pthread_t self = pthread_self();
+    const size_t total = pthread_get_stacksize_np(self);
+    if (total < (2u * 1024u * 1024u)) return YES;
+    const uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(self);
+    const uintptr_t lo = (top >= total) ? (top - total) : 0u;
+    volatile uintptr_t spAnchor = 0u;
+    const uintptr_t sp = (uintptr_t)&spAnchor;
+    return (sp >= lo && sp <= top && (sp - lo) < (1024u * 1024u)) ? YES : NO;
+#else
+    return NO;
+#endif
+}
+
+typedef struct {
+    VkDevice device;
+    VkPipelineCache pipelineCache;
+    uint32_t createInfoCount;
+    const VkGraphicsPipelineCreateInfo *pCreateInfos;
+    const VkAllocationCallbacks *pAllocator;
+    VkPipeline *pPipelines;
+    VkResult result;
+} GMVkCreateGfxPipeJob;
+
+static void *gm_vk_create_gfx_pipe_job_fn(void *opaque) {
+    GMVkCreateGfxPipeJob *j = (GMVkCreateGfxPipeJob *)opaque;
+    j->result = g_rawVkCreateGraphicsPipelines(
+        j->device, j->pipelineCache, j->createInfoCount, j->pCreateInfos, j->pAllocator, j->pPipelines);
+    return NULL;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL gm_vk_create_graphics_pipelines_safe(
+    VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
+    const VkGraphicsPipelineCreateInfo *pCreateInfos, const VkAllocationCallbacks *pAllocator,
+    VkPipeline *pPipelines) {
+    if (!g_rawVkCreateGraphicsPipelines) return VK_ERROR_INITIALIZATION_FAILED;
+    if (gm_vk_compiler_needs_worker_stack()) {
+        GMVkCreateGfxPipeJob job = {
+            device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines,
+            VK_ERROR_INITIALIZATION_FAILED,
+        };
+        if (garnet_xlate_pool_run(&RDNA4R.xlateCtx.pool, gm_vk_create_gfx_pipe_job_fn, &job) == 0) {
+            return job.result;
+        }
+    }
+    return g_rawVkCreateGraphicsPipelines(
+        device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
+}
+
+typedef struct {
+    VkDevice device;
+    VkPipelineCache pipelineCache;
+    uint32_t createInfoCount;
+    const VkComputePipelineCreateInfo *pCreateInfos;
+    const VkAllocationCallbacks *pAllocator;
+    VkPipeline *pPipelines;
+    VkResult result;
+} GMVkCreateCompPipeJob;
+
+static void *gm_vk_create_comp_pipe_job_fn(void *opaque) {
+    GMVkCreateCompPipeJob *j = (GMVkCreateCompPipeJob *)opaque;
+    j->result = g_rawVkCreateComputePipelines(
+        j->device, j->pipelineCache, j->createInfoCount, j->pCreateInfos, j->pAllocator, j->pPipelines);
+    return NULL;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL gm_vk_create_compute_pipelines_safe(
+    VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
+    const VkComputePipelineCreateInfo *pCreateInfos, const VkAllocationCallbacks *pAllocator,
+    VkPipeline *pPipelines) {
+    if (!g_rawVkCreateComputePipelines) return VK_ERROR_INITIALIZATION_FAILED;
+    if (gm_vk_compiler_needs_worker_stack()) {
+        GMVkCreateCompPipeJob job = {
+            device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines,
+            VK_ERROR_INITIALIZATION_FAILED,
+        };
+        if (garnet_xlate_pool_run(&RDNA4R.xlateCtx.pool, gm_vk_create_comp_pipe_job_fn, &job) == 0) {
+            return job.result;
+        }
+    }
+    return g_rawVkCreateComputePipelines(
+        device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
+}
+
+typedef struct {
+    VkDevice device;
+    uint32_t createInfoCount;
+    const VkShaderCreateInfoEXT *pCreateInfos;
+    const VkAllocationCallbacks *pAllocator;
+    VkShaderEXT *pShaders;
+    VkResult result;
+} GMVkCreateShadersJob;
+
+static void *gm_vk_create_shaders_job_fn(void *opaque) {
+    GMVkCreateShadersJob *j = (GMVkCreateShadersJob *)opaque;
+    j->result = g_rawVkCreateShadersEXT(
+        j->device, j->createInfoCount, j->pCreateInfos, j->pAllocator, j->pShaders);
+    return NULL;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL gm_vk_create_shaders_ext_safe(
+    VkDevice device, uint32_t createInfoCount, const VkShaderCreateInfoEXT *pCreateInfos,
+    const VkAllocationCallbacks *pAllocator, VkShaderEXT *pShaders) {
+    if (!g_rawVkCreateShadersEXT) return VK_ERROR_INITIALIZATION_FAILED;
+    if (gm_vk_compiler_needs_worker_stack()) {
+        GMVkCreateShadersJob job = {
+            device, createInfoCount, pCreateInfos, pAllocator, pShaders,
+            VK_ERROR_INITIALIZATION_FAILED,
+        };
+        if (garnet_xlate_pool_run(&RDNA4R.xlateCtx.pool, gm_vk_create_shaders_job_fn, &job) == 0) {
+            return job.result;
+        }
+    }
+    return g_rawVkCreateShadersEXT(device, createInfoCount, pCreateInfos, pAllocator, pShaders);
+}
+
+static void gm_install_vk_compiler_stack_guards(void) {
+    if (RDNA4R.coreDev.vk.create_graphics_pipelines) {
+        g_rawVkCreateGraphicsPipelines = RDNA4R.coreDev.vk.create_graphics_pipelines;
+        RDNA4R.coreDev.vk.create_graphics_pipelines = gm_vk_create_graphics_pipelines_safe;
+        if (vkCreateGraphicsPipelines) vkCreateGraphicsPipelines = gm_vk_create_graphics_pipelines_safe;
+    }
+    if (RDNA4R.coreDev.vk.create_compute_pipelines) {
+        g_rawVkCreateComputePipelines = RDNA4R.coreDev.vk.create_compute_pipelines;
+        RDNA4R.coreDev.vk.create_compute_pipelines = gm_vk_create_compute_pipelines_safe;
+        if (vkCreateComputePipelines) vkCreateComputePipelines = gm_vk_create_compute_pipelines_safe;
+    }
+    if (RDNA4R.coreDev.vk.create_shaders) {
+        g_rawVkCreateShadersEXT = RDNA4R.coreDev.vk.create_shaders;
+        RDNA4R.coreDev.vk.create_shaders = gm_vk_create_shaders_ext_safe;
+    }
+}
+
 static void gm_open_radv_once(void) {
     pthread_once(&g_gateOnce, gm_init_gate_once);
 
@@ -2044,6 +2188,7 @@ static void gm_open_radv_once(void) {
     (void)gm_shader_xlate_ctx_init(&RDNA4R.xlateCtx, sysconf(_SC_NPROCESSORS_ONLN),
                                    GARNET_XLATE_POOL_STACK_BYTES,
                                    RDNA4R.cachePlan.xlate_dir, NULL, false);
+    gm_install_vk_compiler_stack_guards();
     gm_init_v030_hotpaths();
 
     /* Async background cache hygiene: stale-key UUID pruning + inactive RADV dir pruning + 90%->70% trim. */

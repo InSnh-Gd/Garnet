@@ -502,8 +502,18 @@ static VkResult finish_transfers(struct garnet_vt_import_device *device, struct 
             if (device->release) device->release(batch->stagingSurface.owner);
             batch->stagingRetained = false;
         }
-    } else if (batch->memory) {
-        garnet_vt_release_memory(device, batch->memory);
+    } else {
+        if (batch->memory) garnet_vt_release_memory(device, batch->memory);
+        if (batch->directOwner) {
+            /* Bump IOSurface seed after zero-copy GPU DMA write so CoreAnimation and GarnetMetal
+             * observe fresh frames on reused pooled surfaces across AppleGVA, VT, and MediaExt. */
+            if (completed && toSurface && device->lockSurface && device->unlockSurface) {
+                if (device->lockSurface(batch->directOwner, false))
+                    device->unlockSurface(batch->directOwner, false);
+            }
+            if (batch->directRetained && device->release)
+                device->release(batch->directOwner);
+        }
     }
 
     destroy_evicted_list(device, batch->evicted, &batch->evictedCount);
@@ -534,6 +544,13 @@ VkResult garnet_vt_record_transfer(struct garnet_vt_import_device *device, const
         if (importResult == VK_SUCCESS) {
             if (download) download(commands, image, layout, batch->buffer, copyCount, copies);
             else upload(commands, batch->buffer, image, layout, copyCount, copies);
+            if (toSurface && surface->owner && device->lockSurface && device->unlockSurface) {
+                if (device->retain) {
+                    device->retain(surface->owner);
+                    batch->directRetained = true;
+                }
+                batch->directOwner = surface->owner;
+            }
             batch->copies[0] = copies[0];
             batch->copies[1] = copies[1];
             batch->count = copyCount;
@@ -609,7 +626,8 @@ VkResult garnet_vt_retire_frame(struct garnet_vt_import_device *device, struct g
     }
     const bool completed = frame->transferSubmitted;
     frame->transferSubmitted = false;
-    if (frame->transfers.count || frame->transfers.evictedCount || frame->transfers.stagingRetained || frame->transfers.memory)
+    if (frame->transfers.count || frame->transfers.evictedCount || frame->transfers.stagingRetained ||
+        frame->transfers.directOwner || frame->transfers.memory)
         return finish_transfers(device, &frame->transfers, frame->toSurface, completed);
     return VK_SUCCESS;
 }

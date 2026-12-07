@@ -689,8 +689,16 @@ static void mock_release(const void *owner) {
     const int prev = atomic_fetch_sub(&mockOwnerRefs, 1);
     assert(prev > 0);
 }
-static void *mock_lock(const void *owner, bool ro) { (void)ro; return (void *)owner; }
-static void mock_unlock(const void *owner, bool ro) { (void)owner; (void)ro; }
+static _Atomic int mockWriteLocks;
+static _Atomic int mockWriteUnlocks;
+static void *mock_lock(const void *owner, bool ro) {
+    if (!ro) atomic_fetch_add(&mockWriteLocks, 1);
+    return (void *)owner;
+}
+static void mock_unlock(const void *owner, bool ro) {
+    (void)owner;
+    if (!ro) atomic_fetch_add(&mockWriteUnlocks, 1);
+}
 
 static struct garnet_vt_surface_ops make_surface_ops(void) {
     return (struct garnet_vt_surface_ops){
@@ -1390,11 +1398,23 @@ static void test_edge_cases_and_telemetry(void) {
                copies[1].imageExtent.width == (cases[i].width + 1u) / 2u &&
                copies[1].imageExtent.height == uvHeight);
 
+        /* Unsubmitted (aborted) direct transfer must NOT bump surface seed, only release ref. */
+        atomic_store(&mockWriteLocks, 0);
+        atomic_store(&mockWriteUnlocks, 0);
         struct garnet_vt_frame frame = {0};
         assert(garnet_vt_prepare_frame(&imports, &surf, (VkImage)(uintptr_t)33,
                                        (VkCommandBuffer)(uintptr_t)44, true, &frame) == VK_SUCCESS);
         assert(!frame.transfers.usesStaging && imports.stagingFallbacks == 0);
         assert(garnet_vt_retire_frame(&imports, &frame, 0) == VK_SUCCESS);
+        assert(atomic_load(&mockWriteLocks) == 0 && atomic_load(&mockWriteUnlocks) == 0);
+
+        /* Completed direct transfer (transferSubmitted=true) must lock/unlock writable once to bump IOSurface seed. */
+        assert(garnet_vt_prepare_frame(&imports, &surf, (VkImage)(uintptr_t)33,
+                                       (VkCommandBuffer)(uintptr_t)44, true, &frame) == VK_SUCCESS);
+        assert(!frame.transfers.usesStaging && imports.stagingFallbacks == 0);
+        frame.transferSubmitted = true;
+        assert(garnet_vt_retire_frame(&imports, &frame, 0) == VK_SUCCESS);
+        assert(atomic_load(&mockWriteLocks) == 1 && atomic_load(&mockWriteUnlocks) == 1);
         assert(garnet_vt_import_purge(&imports));
         free(backing);
     }

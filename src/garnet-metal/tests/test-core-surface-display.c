@@ -1287,12 +1287,13 @@ static void test_class2_storage_barrier_leak_fix_and_pressure_caps(void) {
     gm_vs_cache_clear_read_barrier(&vc, vs_id, write_gen);
     gm_vs_cache_put(&vc, vs_id);
 
-    /* Reset cache cleanly for exact Class 2 byte-ceiling verification (256 / 96 / 0 MiB). */
+    /* Reset cache cleanly for exact Class 2 byte-ceiling verification (512 / 96 / 0 MiB). */
     gm_vs_cache_destroy(&vc);
     assert(admit_owner.release_calls == 1u);
 
     gm_vs_cache_init(&vc, &vkd, &pool, true, false);
-    assert(gm_vs_cache_class2_active_cap(&vc) == (256ull << 20));
+    assert(gm_vs_cache_class2_active_cap(&vc) == GM_VS_CLASS2_CAP_NORMAL_BYTES);
+    assert(GM_VS_CLASS2_CAP_NORMAL_BYTES == (512ull << 20));
     gm_vs_cache_set_vram_pressure(&vc, 1u);
     assert(gm_vs_cache_class2_active_cap(&vc) == (96ull << 20));
     gm_vs_cache_set_vram_pressure(&vc, 2u);
@@ -1307,9 +1308,9 @@ static void test_class2_storage_barrier_leak_fix_and_pressure_caps(void) {
     assert(vc.class2_vram_bytes == 0ull);
     gm_vs_cache_put(&vc, c1_id);
 
-    /* Fill Class 2 to exact 256 MiB ceiling: 4 x 64 MiB (4096x2048 RGBA16Float), all dirty. */
-    uint64_t c2_ids[4] = { 0 };
-    for (uint32_t i = 0u; i < 4u; ++i) {
+    /* Fill Class 2 to exact 512 MiB ceiling: 8 x 64 MiB (4096x2048 RGBA16Float), all dirty. */
+    uint64_t c2_ids[8] = { 0 };
+    for (uint32_t i = 0u; i < 8u; ++i) {
         const uint32_t sid = 4100u + i;
         assert(gm_vs_cache_observe_and_bind(&vc, sid, 4096u, 2048u, GM_PF_RGBA16Float,
                                             "HDRProcessor", 2000ull + i * 100ull, &img, &vs_id) == VK_INCOMPLETE);
@@ -1319,27 +1320,27 @@ static void test_class2_storage_barrier_leak_fix_and_pressure_caps(void) {
         gm_vs_cache_mark_dirty(&vc, vs_id, 2020ull + i * 100ull);
         gm_vs_cache_put(&vc, vs_id);
     }
-    assert(vc.class2_vram_bytes == (256ull << 20));
+    assert(vc.class2_vram_bytes == (512ull << 20));
 
-    /* 5th 64 MiB Class 2 surface fails closed (OOM -> Path 3) because all 4 resident entries are dirty
+    /* 9th 64 MiB Class 2 surface fails closed (OOM -> Path 3) because all 8 resident entries are dirty
      * and sync admission NEVER flushes dirty entries on ws_main_thread! */
-    assert(gm_vs_cache_observe_and_bind(&vc, 4104u, 4096u, 2048u, GM_PF_RGBA16Float,
+    assert(gm_vs_cache_observe_and_bind(&vc, 4108u, 4096u, 2048u, GM_PF_RGBA16Float,
                                         "HDRProcessor", 3000ull, &img, &vs_id) == VK_INCOMPLETE);
-    assert(gm_vs_cache_observe_and_bind(&vc, 4104u, 4096u, 2048u, GM_PF_RGBA16Float,
+    assert(gm_vs_cache_observe_and_bind(&vc, 4108u, 4096u, 2048u, GM_PF_RGBA16Float,
                                         "HDRProcessor", 3010ull, &img, &vs_id) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
-    assert(vc.class2_vram_bytes == (256ull << 20));
+    assert(vc.class2_vram_bytes == (512ull << 20));
 
     /* Mark oldest Class 2 entry clean -> next Class 2 admission evicts ONLY the clean LRU entry. */
     uint32_t dummy_flush = 0u;
     assert(gm_vs_cache_flush_one(&vc, c2_ids[0], count_flush_one_cb, &dummy_flush));
     assert(dummy_flush == 1u);
-    assert(gm_vs_cache_observe_and_bind(&vc, 4105u, 4096u, 2048u, GM_PF_RGBA16Float,
+    assert(gm_vs_cache_observe_and_bind(&vc, 4109u, 4096u, 2048u, GM_PF_RGBA16Float,
                                         "HDRProcessor", 4000ull, &img, &vs_id) == VK_INCOMPLETE);
-    assert(gm_vs_cache_observe_and_bind(&vc, 4105u, 4096u, 2048u, GM_PF_RGBA16Float,
+    assert(gm_vs_cache_observe_and_bind(&vc, 4109u, 4096u, 2048u, GM_PF_RGBA16Float,
                                         "HDRProcessor", 4010ull, &img, &vs_id) == VK_SUCCESS);
     gm_vs_cache_mark_dirty(&vc, vs_id, 4020ull);
     gm_vs_cache_put(&vc, vs_id);
-    assert(vc.class2_vram_bytes == (256ull << 20));
+    assert(vc.class2_vram_bytes == (512ull << 20));
 
     /* 5. WARN pressure (96 MiB cap): first prove failed readback fails closed (zero eviction,
      *    dirty_for_ios preserved, refcnt restored to 0, flushes_completed unchanged). */
@@ -1349,9 +1350,9 @@ static void test_class2_storage_barrier_leak_fix_and_pressure_caps(void) {
     vs_flush_rank_ctx_t fail_ctx = { .vkd = &vkd, .calls = 0u, .fail_flush = true };
     uint32_t evicted_fail = gm_vs_cache_evict_class2_for_pressure(
         &vc, vs_pressure_flush_acquires_queue_mu_cb, &fail_ctx);
-    assert(evicted_fail == 0u && fail_ctx.calls == 4u);
+    assert(evicted_fail == 0u && fail_ctx.calls == 8u);
     assert(vc.flushes_completed == flushes_before_fail);
-    assert(vc.class2_vram_bytes == (256ull << 20));
+    assert(vc.class2_vram_bytes == (512ull << 20));
     uint32_t dirty_c2_remaining = 0u;
     for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
         if (vc.entries[i].occupied && vc.entries[i].admitted && vc.entries[i].is_class2) {
@@ -1359,15 +1360,15 @@ static void test_class2_storage_barrier_leak_fix_and_pressure_caps(void) {
             dirty_c2_remaining++;
         }
     }
-    assert(dirty_c2_remaining == 4u);
+    assert(dirty_c2_remaining == 8u);
 
     /* Succeeding pressure eviction flushes dirty entries outside surface_mu (acquires Rank 2
      * queue_mu inside callback) until class2_vram_bytes <= 96 MiB. */
     vs_flush_rank_ctx_t pctx = { .vkd = &vkd, .calls = 0u, .fail_flush = false };
     uint32_t evicted_warn = gm_vs_cache_evict_class2_for_pressure(
         &vc, vs_pressure_flush_acquires_queue_mu_cb, &pctx);
-    assert(evicted_warn == 3u && pctx.calls == 3u);
-    assert(vc.flushes_completed == flushes_before_fail + 3u);
+    assert(evicted_warn == 7u && pctx.calls == 7u);
+    assert(vc.flushes_completed == flushes_before_fail + 7u);
     assert(vc.class2_vram_bytes == (64ull << 20));
     assert(!gm_vs_cache_class2_over_cap(&vc));
 
@@ -1379,7 +1380,7 @@ static void test_class2_storage_barrier_leak_fix_and_pressure_caps(void) {
                                         "HDRProcessor", 5000ull, &img, &vs_id) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
     uint32_t evicted_crit = gm_vs_cache_evict_class2_for_pressure(
         &vc, vs_pressure_flush_acquires_queue_mu_cb, &pctx);
-    assert(evicted_crit == 1u && pctx.calls == 4u);
+    assert(evicted_crit == 1u && pctx.calls == 8u);
     assert(vc.class2_vram_bytes == 0ull);
     assert(!gm_vs_cache_class2_over_cap(&vc));
 

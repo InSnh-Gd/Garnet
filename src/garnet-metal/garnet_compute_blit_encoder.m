@@ -803,20 +803,8 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
             if (![self rdna4EnsureGfxForCompute]) return;
         }
         const BOOL isCompQ = [_cb rdna4CurrentSegmentIsCompute];
-        rdna4_cb_sync_texture_upload(_cb, _vkCmd, t, isCompQ, 0ull);
+        rdna4_cb_sync_texture_upload(_cb, _vkCmd, t, isCompQ, _cb ? _cb->_core.cb_id : 0ull);
         const BOOL isStorage = rdna4_texture_shader_writable(t);
-        if (isStorage) {
-            [_cb rdna4IOWritten:t];
-            if ([t rdna4IsDisp]) [_cb rdna4DispNote:t bits:RDNA4DF_W_COMPUTE pso:nil];
-            if (root && root->_parentBuf && ![root rdna4IsTexel] && !root->_hostReadOnly) {
-                if (gm_tex_is_buf_linear(root)) {
-                    [root->_parentBuf rdna4NotePreEncodeWrite:YES optimalTex:NO];
-                } else {
-                    if (!_bufTexDirty) _bufTexDirty = [NSMutableArray array];
-                    if (![_bufTexDirty containsObject:root]) [_bufTexDirty addObject:root];
-                }
-            }
-        }
         const VkImageLayout semLay = isStorage
             ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         const VkImageLayout wantLay = root ? rdna4_use_layout(root, semLay) : semLay;
@@ -831,9 +819,6 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
             rdna4_tex_to_compute(_vkCmd, t, semLay);
         } else {
             rdna4_tex_to(_vkCmd, t, semLay);
-        }
-        if (isStorage) {
-            rdna4_cb_mark_texture_written(_cb, t);
         }
     }
     uint64_t rid = t ? rdna4_v4_texture_resource_id(t) : 0ull;
@@ -1214,6 +1199,48 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
             }
         }
         _set0Dirty = YES;
+    }
+
+    /* Mark only textures bound to actual storage-image/texel slots (or all writable slots when
+     * the kernel uses indirect storage images) so sampled-only ShaderWrite IOSurfaces never trigger writeback. */
+    if (_st.texMaskLo || _st.texMaskHi) {
+        uint64_t storageMask[2] = { realPso->_storageSlots[0], realPso->_storageSlots[1] };
+        if (realPso->_indirectStorageImages) {
+            storageMask[0] = _st.texMaskLo;
+            storageMask[1] = _st.texMaskHi;
+        } else {
+            for (uint32_t i = 0u; i < plan->nset0; ++i) {
+                const VkDescriptorType ty = (VkDescriptorType)plan->set0[i].vk_type;
+                const uint32_t idx = plan->set0[i].slot_index;
+                if ((ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                     ty == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) &&
+                    idx < GM_STAGE_MAX_TEXS) {
+                    storageMask[idx / 64u] |= (UINT64_C(1) << (idx % 64u));
+                }
+            }
+            storageMask[0] &= _st.texMaskLo;
+            storageMask[1] &= _st.texMaskHi;
+        }
+        for (uint32_t w = 0u; w < 2u; ++w) {
+            for (uint64_t m = storageMask[w]; m; m &= m - 1ull) {
+                const uint32_t idx = w * 64u + (uint32_t)__builtin_ctzll(m);
+                RDNA4Texture *t = _st.tex[idx];
+                if (!t || !rdna4_texture_shader_writable(t)) continue;
+                [_cb rdna4IOWritten:t];
+                if ([t rdna4IsDisp]) [_cb rdna4DispNote:t bits:RDNA4DF_W_COMPUTE pso:realPso];
+                RDNA4Texture *root = t;
+                while (root && root->_parentTex) root = root->_parentTex;
+                if (root && root->_parentBuf && ![root rdna4IsTexel] && !root->_hostReadOnly) {
+                    if (gm_tex_is_buf_linear(root)) {
+                        [root->_parentBuf rdna4NotePreEncodeWrite:YES optimalTex:NO];
+                    } else {
+                        if (!_bufTexDirty) _bufTexDirty = [NSMutableArray array];
+                        if (![_bufTexDirty containsObject:root]) [_bufTexDirty addObject:root];
+                    }
+                }
+                rdna4_cb_mark_texture_written(_cb, t);
+            }
+        }
     }
 
     /* 0. Try native GFX12 compute PM4 fast path using Mesa 27 ACO ISA export on dedicated
@@ -1880,12 +1907,6 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         (void)[self rdna4FlushNativePM4Compute];
     }
     if (_dispatchedAny) {
-        for (uint32_t i = 0u; i < GM_STAGE_MAX_TEXS; ++i) {
-            RDNA4Texture *t = _st.tex[i];
-            if (t && rdna4_texture_shader_writable(t)) {
-                rdna4_cb_mark_texture_written(_cb, t);
-            }
-        }
         if (_bufTexDirty.count && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok) {
             BOOL needPre = YES;
             BOOL wroteBack = NO;

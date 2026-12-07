@@ -518,6 +518,34 @@ static void test_pipelined_multiframe_metal4_commit_reclaim(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_default_smp_ring_sizing_and_clamp(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+
+    gm_desc_buf_mgr_t mgr;
+    assert(gm_db_mgr_init(&mgr, &dev, 0u, 0u) == VK_SUCCESS);
+    assert(GM_DB_DEFAULT_SMP_RING_BYTES >= (4u * 1024u * 1024u));
+    const VkDeviceSize want_smp =
+        (dev.desc_buf_props.maxSamplerDescriptorBufferRange > 0u &&
+         dev.desc_buf_props.maxSamplerDescriptorBufferRange < GM_DB_DEFAULT_SMP_RING_BYTES)
+            ? dev.desc_buf_props.maxSamplerDescriptorBufferRange
+            : GM_DB_DEFAULT_SMP_RING_BYTES;
+    assert(mgr.smp_ring.capacity <= want_smp && mgr.smp_ring.capacity > 0u);
+    assert(mgr.res_ring.capacity == GM_DB_DEFAULT_RES_RING_BYTES);
+
+    gm_db_mgr_destroy(&mgr);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_desc_buffer_alloc_write_and_bind();
     test_ring_wraparound_protection_and_stress();
@@ -525,6 +553,7 @@ int main(void) {
     test_smp_ring_classification_combined_and_addr32_hi();
     test_multicb_concurrent_recording_pin_safety();
     test_pipelined_multiframe_metal4_commit_reclaim();
+    test_default_smp_ring_sizing_and_clamp();
     puts("PASS test-core-desc-buffer");
     return 0;
 }

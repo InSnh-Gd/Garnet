@@ -146,10 +146,11 @@ static void test_swizzle(void) {
           !rdna4swz_check(bgra, 0, 0, 0, &why) &&
           !rdna4swz_check(bgra, RDNA4SWZ_USE_READ, RDNA4SWZ_FMT_TEXEL, 0, &why),
           "refused");
-    CHECK("swz view non-id allowed on RT|ShaderRead parent, refused on ShaderWrite or RT-only",
+    CHECK("swz view non-id allowed on RT|ShaderRead and ShaderWrite|ShaderRead parent, refused without ShaderRead",
           rdna4swz_check(bgra, RDNA4SWZ_USE_READ | RDNA4SWZ_USE_RT | RDNA4SWZ_USE_PFV, 0, 1, &why) &&
+          rdna4swz_check(bgra, RDNA4SWZ_USE_READ | RDNA4SWZ_USE_WRITE, 0, 1, &why) &&
+          rdna4swz_check(bgra, RDNA4SWZ_USE_READ | RDNA4SWZ_USE_WRITE | RDNA4SWZ_USE_RT, 0, 1, &why) &&
           !rdna4swz_check(bgra, RDNA4SWZ_USE_RT, 0, 1, &why) &&
-          !rdna4swz_check(bgra, RDNA4SWZ_USE_READ | RDNA4SWZ_USE_WRITE, 0, 1, &why) &&
           !rdna4swz_check(bgra, RDNA4SWZ_USE_WRITE, 0, 1, &why) &&
           !rdna4swz_check(bgra, 0, 0, 1, &why),
           "view rules enforced");

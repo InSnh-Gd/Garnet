@@ -690,13 +690,17 @@ static void test_gpu_transfer(void) {
     };
 
     /* Whole-surface decode transfer caches 1 VkBuffer for both planes and retries until semaphore completes. */
+    uint8_t dummyDirectSurf[16] = {0};
+    mockSurfacePtr = dummyDirectSurf;
+    surfaceLocks = 0;
+    surfaceUnlocks = 0;
     transferUsage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     copiedRegions = 0;
     destroyedBuffers = 0;
     freeCount = 0;
     struct garnet_vt_frame prepared;
     assert(garnet_vt_prepare_frame(&device, &surface, image, commands, true, &prepared) == VK_SUCCESS);
-    assert(copiedRegions == 2 && prepared.transfers.count == 2 && !prepared.transfers.usesStaging && retainedOwners == 1);
+    assert(copiedRegions == 2 && prepared.transfers.count == 2 && !prepared.transfers.usesStaging && retainedOwners == 2);
     submitDownload = true;
     submitVideoOnly = false;
     submitTransferOnly = false;
@@ -710,7 +714,7 @@ static void test_gpu_transfer(void) {
     assert(!garnet_vt_import_purge(&device));
     completedTransfer = 6;
     assert(garnet_vt_retire_frame(&device, &prepared, 0) == VK_SUCCESS);
-    assert(!destroyedBuffers && !freeCount); /* cached entry stays live until evicted or purged */
+    assert(!destroyedBuffers && !freeCount && retainedOwners == 1 && surfaceLocks == 0 && surfaceUnlocks == 0); /* transfer never submitted: no seed bump */
     assert(garnet_vt_import_purge(&device) && destroyedBuffers == 1 && freeCount == 1 && !retainedOwners);
 
     /* Deferred eviction: fill all 24 slots, unref, then import 25th; victim must stay alive until retire_frame(). */
@@ -739,7 +743,7 @@ static void test_gpu_transfer(void) {
     assert(freeCount == freedBefore && destroyedBuffers == destroyedBefore); /* STILL not destroyed while in flight */
     completedTransfer = 7;
     assert(garnet_vt_retire_frame(&device, &prepared, 0) == VK_SUCCESS);
-    assert(freeCount == freedBefore + 1 && destroyedBuffers == destroyedBefore + 1); /* destroyed outside lock at retire */
+    assert(freeCount == freedBefore + 1 && destroyedBuffers == destroyedBefore + 1 && surfaceLocks == 1 && surfaceUnlocks == 1); /* destroyed outside lock at retire + direct seed bump */
     assert(garnet_vt_import_purge(&device) && !retainedOwners);
 
     /* GTT staging fallback when BoImportHost fails (decode download with non-coherent invalidate + row-strided memcpy). */
@@ -819,8 +823,9 @@ static void test_import_cache(void) {
     struct garnet_vt_import_device device = { .lock = PTHREAD_MUTEX_INITIALIZER, .alignment = 4096 };
     const uint64_t frameSize = 24883200; /* 4K P010 ~23.7 MiB */
     const uint64_t imported = garnet_vt_import_size(frameSize, device.alignment);
-    const uint32_t maxFrames = (uint32_t)(GARNET_VT_IMPORT_BUDGET / imported);
-    assert(maxFrames >= 10 && GARNET_VT_IMPORT_SLOTS == 24u);
+    uint32_t maxFrames = (uint32_t)(GARNET_VT_IMPORT_BUDGET / imported);
+    assert(maxFrames >= GARNET_VT_IMPORT_SLOTS && GARNET_VT_IMPORT_SLOTS == 24u);
+    maxFrames = GARNET_VT_IMPORT_SLOTS;
     const struct garnet_vt_import_key surface = { .id = 17, .base = 0x100000, .bytes = imported };
     struct garnet_vt_import_entry evicted = {0};
     for (uint32_t index = 0; index < maxFrames; ++index) {
@@ -840,6 +845,20 @@ static void test_import_cache(void) {
     garnet_vt_cache_unref(&device, (VkDeviceMemory)(uintptr_t)1);
     assert(garnet_vt_cache_reserve(&device, imported, &evicted) && evicted.memory == (VkDeviceMemory)(uintptr_t)2);
     assert(!garnet_vt_cache_reserve(&device, GARNET_VT_IMPORT_BUDGET + 4096u, &evicted) && !evicted.memory);
+
+    /* Also exercise byte-budget exhaustion independently of the 24-slot cap. */
+    struct garnet_vt_import_device budgetDev = { .lock = PTHREAD_MUTEX_INITIALIZER, .alignment = 4096 };
+    const uint64_t largeImported = garnet_vt_import_size(96ull << 20, budgetDev.alignment);
+    const uint32_t budgetFrames = (uint32_t)(GARNET_VT_IMPORT_BUDGET / largeImported);
+    assert(budgetFrames > 0u && budgetFrames < GARNET_VT_IMPORT_SLOTS);
+    for (uint32_t index = 0; index < budgetFrames; ++index) {
+        struct garnet_vt_import_entry *slot = garnet_vt_cache_reserve(&budgetDev, largeImported, &evicted);
+        assert(slot && !evicted.memory);
+        *slot = (struct garnet_vt_import_entry){
+            .key = { .id = 100u + index, .base = 0x100000ull + index * largeImported, .bytes = largeImported },
+            .memory = (VkDeviceMemory)(uintptr_t)(index + 1), .type = 2, .refs = 1, .age = ++budgetDev.age };
+    }
+    assert(!garnet_vt_cache_reserve(&budgetDev, largeImported, &evicted));
 }
 
 static void test_surface_layout(void) {

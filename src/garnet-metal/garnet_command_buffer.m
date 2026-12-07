@@ -909,8 +909,10 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
         return rdna4_ios_writeback_for_queue(cmd, t, forceSync, _core.uses_compute_queue);
     }
     if (t->_hostReadOnly || root->_hostReadOnly) return NO;
-    RDNA4Buffer *staging = rdna4_ios_new_writeback(root);
+    RDNA4Buffer *staging = (root->_iosStaging && root->_iosStaging->_isImported)
+        ? root->_iosStaging : rdna4_ios_new_writeback(root);
     if (!staging || !rdna4_ios_record_writeback(cmd, root, staging, _core.uses_compute_queue)) return NO;
+    if (staging == root->_iosStaging) [self rdna4RetainEncoded:staging];
     _hasIOSWritebacks = YES;
 
     if (_curSegment) {

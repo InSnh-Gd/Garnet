@@ -23,7 +23,7 @@ extern "C" {
 #define GM_VS_CLASS2_MIN_DIM            256u
 #define GM_VS_CLASS2_WRITES_ADMIT       2u
 #define GM_VS_IDLE_FLUSH_NS             UINT64_C(50000000)   /* 50 ms idle writeback */
-#define GM_VS_CLASS2_CAP_NORMAL_BYTES   (256ull << 20)       /* 256 MiB normal pressure ceiling */
+#define GM_VS_CLASS2_CAP_NORMAL_BYTES   (512ull << 20)       /* 512 MiB normal pressure ceiling (fits 4K FP16 HDRProcessor + SkyLight surfaces) */
 #define GM_VS_CLASS2_CAP_WARN_BYTES     (96ull << 20)        /* 96 MiB warn pressure ceiling */
 #define GM_VS_CLASS2_CAP_CRITICAL_BYTES UINT64_C(0)          /* 0 MiB critical pressure ceiling */
 

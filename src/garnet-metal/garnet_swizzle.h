@@ -92,8 +92,8 @@ static inline int rdna4swz_check(rdna4swz_t swz, unsigned long usage, uint32_t f
         if (why) *why = "non-identity swizzle is not supported on texture buffers";
         return 0;
     }
-    if (usage & RDNA4SWZ_USE_WRITE) {
-        if (why) *why = "non-identity swizzle is incompatible with MTLTextureUsageShaderWrite";
+    if (!is_view && (usage & RDNA4SWZ_USE_WRITE)) {
+        if (why) *why = "non-identity descriptor swizzle is incompatible with MTLTextureUsageShaderWrite";
         return 0;
     }
     if (!is_view && (usage & RDNA4SWZ_USE_RT)) {

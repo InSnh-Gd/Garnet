@@ -44,7 +44,7 @@
 #define RDNA4X_V4_HEAP_BINDING_STORAGE_TEXEL_BUFS 6u
 #define RDNA4X_V4_HEAP_BINDING_COUNT              7u
 
-/* Feature flags matching GARNETX_V4_FEAT_* (0..38). */
+/* Feature flags matching GARNETX_V4_FEAT_* (0..41). */
 #define RDNA4X_V4_FEAT_BUFFER_DEVICE_ADDRESS         (UINT64_C(1) << 0)
 #define RDNA4X_V4_FEAT_SHADER_INT64                  (UINT64_C(1) << 1)
 #define RDNA4X_V4_FEAT_SHADER_FLOAT16                (UINT64_C(1) << 2)
@@ -85,6 +85,9 @@
 #define RDNA4X_V4_FEAT_SHADER_SPLIT_BARRIER          (UINT64_C(1) << 37)
 #define RDNA4X_V4_FEAT_GARNET_SWMMAC                 (UINT64_C(1) << 38)
 #define RDNA4X_V4_FEAT_INT_DOT_PRODUCT               (UINT64_C(1) << 39)
+/* Bit 40 uses inverted opt-out polarity (0 = StorageImageMultisample enabled, default on RDNA4). */
+#define RDNA4X_V4_FEAT_NO_STORAGE_IMAGE_MULTISAMPLE  (UINT64_C(1) << 40)
+#define RDNA4X_V4_FEAT_DYNAMIC_RENDERING_LOCAL_READ  (UINT64_C(1) << 41)
 
 /* Compile option flags. */
 #define RDNA4X_V4_OPT_OPENCL_MODE        (1u << 0)

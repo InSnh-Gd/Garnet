@@ -761,20 +761,9 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         _visAccumulate = ([d respondsToSelector:@selector(visibilityResultType)] &&
                           (NSInteger)[(id)d visibilityResultType] == 1) ? YES : NO;
         [cb rdna4Retain:_visBuf];
+        /* Defer VkQueryPool creation until setVisibilityResultMode: enables a query so
+         * callers that attach a default visibilityResultBuffer per pass (e.g. OpenGL) avoid per-pass BO alloc/map. */
         gm_occ_init(&_occ, (uint64_t)_visBuf->_len);
-        if (RDNA4R.ok && RDNA4R.coreDev.vk.create_query_pool) {
-            VkQueryPoolCreateInfo qci = {
-                .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-                .queryType = VK_QUERY_TYPE_OCCLUSION,
-                .queryCount = GM_OCC_MAX_QUERIES,
-            };
-            if (RDNA4R.coreDev.vk.create_query_pool(RDNA4R.dev, &qci, NULL, &_occPool) == VK_SUCCESS) {
-                [cb rdna4DeferQueryPool:_occPool];
-                if (RDNA4R.coreDev.vk.cmd_reset_query_pool) {
-                    RDNA4R.coreDev.vk.cmd_reset_query_pool(_vkCmd, _occPool, 0u, GM_OCC_MAX_QUERIES);
-                }
-            }
-        }
     }
 
     if (!_rtW) _rtW = 1u;
@@ -1337,7 +1326,6 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         _ws2dCandidate = NO;
     }
     const BOOL writable = rdna4_texture_shader_writable(t);
-    if (writable) _hasStorageWrite = YES;
     const VkImageLayout semWant = writable
         ? VK_IMAGE_LAYOUT_GENERAL
         : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1367,7 +1355,6 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
      * Explicit intra-pass ordering comes from memoryBarrierWithScope: / textureBarrier. */
     if ([_passBoundTexs containsObject:trk] && !needUpload && !hicDirty &&
         (curLay == want || (unified && curLay == VK_IMAGE_LAYOUT_GENERAL))) {
-        if (writable) [_passWrittenTexs addObject:trk];
         return;
     }
 
@@ -1382,26 +1369,22 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         }
         if (!needUpload && !dirty && !gm_dr_needs_memory_barrier(&trk->_layoutTracker, nextUse)) {
             [_passBoundTexs addObject:trk];
-            if (writable) [_passWrittenTexs addObject:trk];
             return;
         }
         if (_inPass) [self rdna4EndPass];
         if (needUpload) rdna4_cb_sync_texture_upload(_cb, _vkCmd, t, NO, cbId);
         rdna4_tex_to(_vkCmd, t, semWant);
         [_passBoundTexs addObject:trk];
-        if (writable) [_passWrittenTexs addObject:trk];
         return;
     }
     if (!needUpload && curLay == want && !dirty) {
         [_passBoundTexs addObject:trk];
-        if (writable) [_passWrittenTexs addObject:trk];
         return;
     }
     if (_inPass) [self rdna4EndPass];
     if (needUpload) rdna4_cb_sync_texture_upload(_cb, _vkCmd, t, NO, cbId);
     rdna4_tex_to(_vkCmd, t, semWant);
     [_passBoundTexs addObject:trk];
-    if (writable) [_passWrittenTexs addObject:trk];
 }
 
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pso {
@@ -1580,13 +1563,31 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 }
 
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
+    if (!_visBuf) return;
+    gm_vis_mode_t m = (mode == MTLVisibilityResultModeBoolean) ? GM_VIS_MODE_BOOLEAN :
+                      (mode == MTLVisibilityResultModeCounting) ? GM_VIS_MODE_COUNTING : GM_VIS_MODE_DISABLED;
+    if (m != GM_VIS_MODE_DISABLED && _occPool == VK_NULL_HANDLE) {
+        if (!RDNA4R.ok || !RDNA4R.coreDev.vk.create_query_pool) return;
+        VkQueryPoolCreateInfo qci = {
+            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType = VK_QUERY_TYPE_OCCLUSION,
+            .queryCount = GM_OCC_MAX_QUERIES,
+        };
+        if (RDNA4R.coreDev.vk.create_query_pool(RDNA4R.dev, &qci, NULL, &_occPool) != VK_SUCCESS) {
+            _occPool = VK_NULL_HANDLE;
+            return;
+        }
+        [_cb rdna4DeferQueryPool:_occPool];
+        if (_inPass) [self rdna4EndPass];
+        if (RDNA4R.coreDev.vk.cmd_reset_query_pool && _vkCmd != VK_NULL_HANDLE) {
+            RDNA4R.coreDev.vk.cmd_reset_query_pool(_vkCmd, _occPool, 0u, GM_OCC_MAX_QUERIES);
+        }
+    }
     if (_occPool == VK_NULL_HANDLE) return;
     uint32_t endIdx = 0u;
     if (gm_occ_end(&_occ, &endIdx) && RDNA4R.coreDev.vk.cmd_end_query) {
         RDNA4R.coreDev.vk.cmd_end_query(_vkCmd, _occPool, endIdx);
     }
-    gm_vis_mode_t m = (mode == MTLVisibilityResultModeBoolean) ? GM_VIS_MODE_BOOLEAN :
-                      (mode == MTLVisibilityResultModeCounting) ? GM_VIS_MODE_COUNTING : GM_VIS_MODE_DISABLED;
     (void)gm_occ_set(&_occ, m, (uint64_t)offset);
 }
 
@@ -1868,7 +1869,6 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     if (t) {
         [_cb rdna4Retain:t];
         [_cb rdna4TouchLinearTexture:t];
-        if (rdna4_texture_shader_writable(t)) [_cb rdna4IOWritten:t];
         [self rdna4TransitionBoundTexture:t];
     }
     uint64_t rid = t ? rdna4_v4_texture_resource_id(t) : 0ull;
@@ -2050,7 +2050,6 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     if (t) {
         [_cb rdna4Retain:t];
         [_cb rdna4TouchLinearTexture:t];
-        if (rdna4_texture_shader_writable(t)) [_cb rdna4IOWritten:t];
         [self rdna4TransitionBoundTexture:t];
     }
     uint64_t rid = t ? rdna4_v4_texture_resource_id(t) : 0ull;
@@ -2425,6 +2424,27 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
     if (_pso && [_pso vkLayout] != VK_NULL_HANDLE) {
         const rdna4x_v4_bind_plan_t *plan = [_pso rdna4V4Plan];
         if (plan) {
+            /* Mark only textures actually bound to storage-image/texel write descriptors as GPU-written,
+             * avoiding false writebacks on sampled-only ShaderWrite-capable IOSurfaces (e.g. OpenGL NV12). */
+            for (uint32_t i = 0u; i < plan->nset0; ++i) {
+                const rdna4x_v4_set0_binding_t *b = &plan->set0[i];
+                const VkDescriptorType ty = (VkDescriptorType)b->vk_type;
+                if (ty != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+                    ty != VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) continue;
+                const gm_stage_slots_t *slots =
+                    (b->slot_stage == RDNA4X_V4_STAGE_VERTEX) ? &_vslots :
+                    (b->slot_stage == RDNA4X_V4_STAGE_FRAGMENT) ? &_fslots : NULL;
+                if (!slots || b->slot_index >= GM_STAGE_MAX_TEXS) continue;
+                const uint64_t rid = slots->tex_res_ids[b->slot_index];
+                if (!rid) continue;
+                RDNA4Texture *wt = rdna4_v4_lookup_texture(rid, _dev);
+                if (!wt || !rdna4_texture_shader_writable(wt)) continue;
+                [_cb rdna4IOWritten:wt];
+                RDNA4Texture *wroot = wt;
+                while (wroot && wroot->_parentTex) wroot = wroot->_parentTex;
+                [_passWrittenTexs addObject:(wroot ? wroot : wt)];
+                _hasStorageWrite = YES;
+            }
             /* Bind Vulkan vertex buffers when ABI v4 SPIR-V consumes vertex input attributes. */
             if (plan->nvtx_bindings > 0u &&
                 (RDNA4R.coreDev.vk.cmd_bind_vertex_buffers || g_vkCmdBindVertexBuffers2)) {
@@ -2877,7 +2897,13 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
     [_cb rdna4UseResource:resource usage:usage];
     if ([resource isKindOfClass:RDNA4Texture.class]) {
         RDNA4Texture *t = (RDNA4Texture *)resource;
-        if (usage & MTLResourceUsageWrite) [_cb rdna4IOWritten:t];
+        if (usage & MTLResourceUsageWrite) {
+            [_cb rdna4IOWritten:t];
+            RDNA4Texture *root = t;
+            while (root && root->_parentTex) root = root->_parentTex;
+            [_passWrittenTexs addObject:(root ? root : t)];
+            _hasStorageWrite = YES;
+        }
         [self rdna4TransitionBoundTexture:t];
     }
 }

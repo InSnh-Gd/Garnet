@@ -36,6 +36,8 @@ static void test_unconditional_v4_and_meta_compat(void) {
     assert(RDNA4X_V4_FEAT_FRAGMENT_SHADER_PIXEL_INTERLOCK == (UINT64_C(1) << 36));
     assert(RDNA4X_V4_FEAT_SHADER_SPLIT_BARRIER == (UINT64_C(1) << 37));
     assert(RDNA4X_V4_FEAT_INT_DOT_PRODUCT == (UINT64_C(1) << 39));
+    assert(RDNA4X_V4_FEAT_NO_STORAGE_IMAGE_MULTISAMPLE == (UINT64_C(1) << 40));
+    assert(RDNA4X_V4_FEAT_DYNAMIC_RENDERING_LOCAL_READ == (UINT64_C(1) << 41));
     assert(RDNA4X_V4_OPT_NATIVE_FASTPATH == (1u << 7));
     /* Default OFF when unset; explicit "1" opts in; explicit "0" clears opt-in bit. */
     assert(rdna4x_v4_apply_fastpath_env(RDNA4X_V4_OPT_RT_CURVES, NULL) == RDNA4X_V4_OPT_RT_CURVES);

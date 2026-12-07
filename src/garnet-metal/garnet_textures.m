@@ -956,7 +956,9 @@ GARNET_INTERNAL BOOL rdna4_ios_publish_staging(RDNA4Texture *tex, RDNA4Buffer *s
     if (IOSurfaceLock(tex->_ios, 0, NULL) != kIOReturnSuccess) return NO;
     void *plane = NULL;
     gm_ios_plane_geometry(tex->_ios, tex->_iosPlane, NULL, NULL, NULL, NULL, &plane);
-    if (plane) gm_plane_copy_rows(plane, staging->_ptr, tex->_w * tex->_fmt->bpp, tex->_iosBpr, tex->_h);
+    if (plane && (!staging->_isImported || plane != staging->_ptr)) {
+        gm_plane_copy_rows(plane, staging->_ptr, tex->_w * tex->_fmt->bpp, tex->_iosBpr, tex->_h);
+    }
     uint32_t seed = 0u;
     if (IOSurfaceUnlock(tex->_ios, 0, &seed) != kIOReturnSuccess || !plane) return NO;
     tex->_iosLastSeed = seed;
@@ -1050,7 +1052,10 @@ GARNET_INTERNAL void rdna4_cb_sync_texture_upload(RDNA4CommandBuffer *cb, VkComm
         rdna4_ios_wait_pending_publish(root->_iosId);
         @synchronized (root) {
             GarnetSurfaceUpload *upload = root->_encodedUpload;
-            if (!upload || IOSurfaceGetSeed(root->_ios) != upload->seed) {
+            const uint32_t curSeed = IOSurfaceGetSeed(root->_ios);
+            const BOOL needCapture = (!upload || curSeed != upload->seed ||
+                                      (curSeed == 0u && !upload->buffer->_isImported && root->_bufLastUploadCbId != cb->_core.cb_id));
+            if (needCapture) {
                 upload = [GarnetSurfaceUpload new];
                 upload->buffer = root->_iosStaging->_isImported ? root->_iosStaging : rdna4_ios_new_writeback(root);
                 if (!upload->buffer || !gm_capture_surface(root, upload)) {
@@ -1093,7 +1098,7 @@ static BOOL gm_capture_surface(RDNA4Texture *tex, GarnetSurfaceUpload *upload) {
     uint32_t seed;
     if (IOSurfaceLock(tex->_ios, kIOSurfaceLockReadOnly, &seed) != kIOReturnSuccess) return NO;
     BOOL ok = YES;
-    if (!upload->buffer->_isImported && (!upload->valid || seed != upload->seed)) {
+    if (!upload->buffer->_isImported) {
         void *plane = NULL;
         gm_ios_plane_geometry(tex->_ios, tex->_iosPlane, NULL, NULL, NULL, NULL, &plane);
         ok = plane != NULL;
@@ -1139,7 +1144,11 @@ GARNET_INTERNAL BOOL rdna4_tex_needs_host_upload_for_cb(RDNA4Texture *tex, uint6
     }
     if (tex->_ios && !tex->_iosLinear && !tex->_vsOwned &&
         tex->_iosStaging && tex->_iosStaging->_ptr && tex->_iosStaging->_buf != VK_NULL_HANDLE) {
-        return tex->_iosInitialDirty || IOSurfaceGetSeed(tex->_ios) != tex->_iosLastSeed;
+        const uint32_t curSeed = IOSurfaceGetSeed(tex->_ios);
+        if (tex->_iosInitialDirty || curSeed != tex->_iosLastSeed) return YES;
+        /* Only unseeded (seed==0) IOSurfaces (e.g. HW decoders skipping IOSurfaceLock(0)) need per-CB refresh;
+         * seeded surfaces track updates via IOSurfaceGetSeed so static layers avoid 160 Hz uploads/pass splits. */
+        return (curSeed == 0u && (cbId == 0ull || tex->_bufLastUploadCbId != cbId)) ? YES : NO;
     }
     if (tex->_parentBuf && ![tex rdna4IsTexel] && [tex->_parentBuf vkBuffer] != VK_NULL_HANDLE &&
         tex->_bufOff < tex->_parentBuf->_len) {
@@ -1243,7 +1252,8 @@ GARNET_INTERNAL void rdna4_tex_sync_host_upload_for_cb(VkCommandBuffer cmd, RDNA
     if (tex->_ios && !tex->_iosLinear && !tex->_vsOwned &&
         tex->_iosStaging && tex->_iosStaging->_ptr && tex->_iosStaging->_buf != VK_NULL_HANDLE) {
         uint32_t curSeed = IOSurfaceGetSeed(tex->_ios);
-        if (tex->_iosInitialDirty || curSeed != tex->_iosLastSeed) {
+        if (tex->_iosInitialDirty || curSeed != tex->_iosLastSeed ||
+            (curSeed == 0u && (cbId == 0ull || tex->_bufLastUploadCbId != cbId))) {
             if (IOSurfaceLock(tex->_ios, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
                 void *src = NULL;
                 gm_ios_plane_geometry(tex->_ios, tex->_iosPlane, NULL, NULL, NULL, NULL, &src);
@@ -1255,6 +1265,7 @@ GARNET_INTERNAL void rdna4_tex_sync_host_upload_for_cb(VkCommandBuffer cmd, RDNA
                                                    tex->_iosBpr, isComputeQueue);
                     tex->_iosLastSeed = curSeed;
                     tex->_iosInitialDirty = NO;
+                    tex->_bufLastUploadCbId = cbId;
                 }
             }
         }
@@ -2253,13 +2264,19 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
             storageOk = YES;
         }
     }
+    rdna4swz_t composed;
+    if (!rdna4swz_compose(gm_texture_swizzle(_swz), gm_texture_swizzle(swizzle), &composed) ||
+        !rdna4swz_check(composed, root->_usage, 0, true, NULL)) return nil;
+    const BOOL nonIdentitySwizzle = !rdna4swz_is_identity(composed);
+    if (nonIdentitySwizzle) {
+        /* Swizzled views are sampled-only; strip storage/RT usage so ShaderWrite parents (e.g. GL) stay valid. */
+        storageOk = NO;
+        viewUsage &= ~(MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget);
+    }
     if (!storageOk) {
         viewUsage &= ~MTLTextureUsageShaderWrite;
     }
 
-    rdna4swz_t composed;
-    if (!rdna4swz_compose(gm_texture_swizzle(_swz), gm_texture_swizzle(swizzle), &composed) ||
-        !rdna4swz_check(composed, root->_usage, 0, true, NULL)) return nil;
     MTLTextureSwizzleChannels effSwz = MTLTextureSwizzleChannelsMake(composed.r, composed.g, composed.b, composed.a);
     RDNA4Texture *v = [[RDNA4Texture alloc] init];
     if (!v) return nil;
@@ -2277,7 +2294,17 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
     v->_depth = v->_d;
     v->_samples = _samples;
     v->_usage = viewUsage;
-    v->_vkUsage = storageOk ? root->_vkUsage : (root->_vkUsage & ~(VkImageUsageFlags)VK_IMAGE_USAGE_STORAGE_BIT);
+    VkImageUsageFlags viewVkUsage = storageOk
+        ? root->_vkUsage
+        : (root->_vkUsage & ~(VkImageUsageFlags)VK_IMAGE_USAGE_STORAGE_BIT);
+    if (nonIdentitySwizzle) {
+        viewVkUsage &= ~(VkImageUsageFlags)(VK_IMAGE_USAGE_STORAGE_BIT |
+                                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+        if (!viewVkUsage) viewVkUsage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    }
+    v->_vkUsage = viewVkUsage;
     v->_imageFlags = root->_imageFlags;
     v->_hasStorageUsage = storageOk;
     v->_sm = _sm;
@@ -2308,6 +2335,17 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
                 .layerCount = (uint32_t)sliceRange.length,
             },
         };
+        VkImageViewUsageCreateInfo swzUci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+            .usage = v->_vkUsage,
+        };
+#ifdef VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME
+        swzUci.usage &= ~(VkImageUsageFlags)VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
+#endif
+        if (nonIdentitySwizzle) {
+            if (!swzUci.usage) swzUci.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+            ci.pNext = &swzUci;
+        }
         if (rdna4_create_image_view(&ci, v->_vkUsage, v->_imageFlags, f, &v->_view) != VK_SUCCESS ||
             v->_view == VK_NULL_HANDLE) {
             return nil;

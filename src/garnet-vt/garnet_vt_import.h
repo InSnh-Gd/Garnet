@@ -5,7 +5,9 @@
 #include "garnet_vt_surface_layout.h"
 
 #define GARNET_VT_IMPORT_SLOTS  24u
-#define GARNET_VT_IMPORT_BUDGET (256ull << 20)
+/* Fits a full 24-surface 4K 10-bit P010 ('x420', ~25-26 MiB/surface) reorder + display pool
+ * without per-frame LRU eviction / n1c_bo_free own_wait thrashing. */
+#define GARNET_VT_IMPORT_BUDGET (768ull << 20)
 
 struct garnet_vt_import_key {
     uint32_t id;
@@ -66,6 +68,8 @@ struct garnet_vt_transfer_batch {
     uint32_t evictedCount;
     bool usesStaging;
     bool stagingRetained;
+    bool directRetained;
+    const void *directOwner;
     struct garnet_vt_surface stagingSurface;
     uint64_t stagingOffsets[2];
     uint32_t stagingPitches[2];
