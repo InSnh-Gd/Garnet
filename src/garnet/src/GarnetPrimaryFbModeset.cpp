@@ -224,7 +224,8 @@ void query_max_display_clocks(GarnetDriver *drv, uint32_t *maxDispKhz, uint32_t 
 using namespace garnet_primary_fb_internal;
 
 void AMDGarnetPrimaryFramebuffer::syncAudioAndVrrLocked(GarnetDriver *driver,
-                                                        const rdna4edidmodes::DetailedTiming &timing) {
+                                                        const rdna4edidmodes::DetailedTiming &timing,
+                                                        bool auxAlreadyHeld) {
     if (!driver || !fActiveOutput.found) return;
     if (rdna4dcn::bind(driver) != 0u) return;
 
@@ -235,14 +236,34 @@ void AMDGarnetPrimaryFramebuffer::syncAudioAndVrrLocked(GarnetDriver *driver,
     const rdna4modeset::Hw msHw = make_modeset_hw(&cookie);
     const rdna4audio::AudioHw audHw = make_audio_hw(&cookie);
 
-    rdna4dcn::vrrRefreshCapabilities(this, fVrr, fEdid, fEdidLen, fDpcdCaps, &timing);
-    (void)rdna4dcn::vrrApply(this, fVrr, msHw, fActiveOutput, timing);
+    rdna4dcn::vrrRefreshCapabilities(this, fVrr, fEdid, fEdidLen, fDpcdCaps, &timing, fActiveOutput.isDp);
+    if (fVrr.gateEnabled && fVrr.caps.supported && fActiveOutput.isDp && fActiveOutput.auxValid) {
+        const uint8_t auxIdx = static_cast<uint8_t>(fActiveOutput.aux);
+        if (!auxAlreadyHeld) {
+            rdna4dcn::ScopedAuxExclusive auxTxn(auxIdx);
+            if (auxTxn.held()) {
+                rdna4dcn::ddc_aux_set_modeset_active(auxIdx, true);
+                (void)rdna4dcn::vrrApply(this, fVrr, msHw, fActiveOutput, timing);
+                rdna4dcn::ddc_aux_set_modeset_active(auxIdx, false);
+            } else {
+                RDNA4LOG("primary-fb: VRR apply skipped (AUX%u busy)", auxIdx);
+            }
+        } else {
+            rdna4dcn::ddc_aux_set_modeset_active(auxIdx, true);
+            (void)rdna4dcn::vrrApply(this, fVrr, msHw, fActiveOutput, timing);
+            rdna4dcn::ddc_aux_set_modeset_active(auxIdx, false);
+        }
+    } else {
+        (void)rdna4dcn::vrrApply(this, fVrr, msHw, fActiveOutput, timing);
+    }
 
     rdna4dcn::audioRefreshCapabilities(this, fAudio, fEdid, fEdidLen, fActiveOutput);
     (void)rdna4dcn::audioApply(this, fAudio, audHw, fActiveOutput, timing.pixelClockHz, fTrainedLinkRate);
 }
 
-void AMDGarnetPrimaryFramebuffer::teardownAudioAndVrrLocked(GarnetDriver *driver, const char *reason) {
+void AMDGarnetPrimaryFramebuffer::teardownAudioAndVrrLocked(GarnetDriver *driver,
+                                                            const char *reason,
+                                                            bool auxAlreadyHeld) {
     if (!driver || !fActiveOutput.found) return;
     if (!fAudio.active && !fVrr.active) return;
     if (rdna4dcn::bind(driver) != 0u) return;
@@ -262,7 +283,28 @@ void AMDGarnetPrimaryFramebuffer::teardownAudioAndVrrLocked(GarnetDriver *driver
         const uint32_t vTot = rdna4fbprimary::modeForId(fModes, fCurrentMode, &cur)
                                   ? static_cast<uint32_t>(cur.vTotal())
                                   : 0u;
-        rdna4dcn::vrrTeardown(this, fVrr, msHw, fActiveOutput, vTot, reason);
+        if (fActiveOutput.isDp && fActiveOutput.auxValid) {
+            const uint8_t auxIdx = static_cast<uint8_t>(fActiveOutput.aux);
+            if (!auxAlreadyHeld) {
+                rdna4dcn::ScopedAuxExclusive auxTxn(auxIdx);
+                if (auxTxn.held()) {
+                    rdna4dcn::ddc_aux_set_modeset_active(auxIdx, true);
+                    rdna4dcn::vrrTeardown(this, fVrr, msHw, fActiveOutput, vTot, reason);
+                    rdna4dcn::ddc_aux_set_modeset_active(auxIdx, false);
+                } else {
+                    // Always disable OTG DRR and SDPs even if AUX lock is busy.
+                    rdna4aux::ActiveOutput noAuxOut = fActiveOutput;
+                    noAuxOut.auxValid = false;
+                    rdna4dcn::vrrTeardown(this, fVrr, msHw, noAuxOut, vTot, reason);
+                }
+            } else {
+                rdna4dcn::ddc_aux_set_modeset_active(auxIdx, true);
+                rdna4dcn::vrrTeardown(this, fVrr, msHw, fActiveOutput, vTot, reason);
+                rdna4dcn::ddc_aux_set_modeset_active(auxIdx, false);
+            }
+        } else {
+            rdna4dcn::vrrTeardown(this, fVrr, msHw, fActiveOutput, vTot, reason);
+        }
     }
 }
 
@@ -429,6 +471,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         drv->release();
         return kIOReturnBusy;
     }
+    const bool vrrAuxHeld = fActiveOutput.isDp && fActiveOutput.auxValid &&
+                            (static_cast<uint8_t>(fActiveOutput.aux) == lockedAux);
 
     const bool allow30 = allow30BitLocked();
     const uint8_t effectiveLinkBpcCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap);
@@ -572,7 +616,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     }
 
     rdna4dcn::scanEscapeModeChange("modeset");
-    teardownAudioAndVrrLocked(drv, "modeset");
+    teardownAudioAndVrrLocked(drv, "modeset", vrrAuxHeld);
 
     const bool needConsoleClear = (depth != fCurrentDepth) ||
                                   (targetPx.activeWidth != fConsoleW ||
@@ -750,7 +794,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     transGuard.release();
 
     if (rc == kIOReturnSuccess) {
-        syncAudioAndVrrLocked(drv, timing);
+        syncAudioAndVrrLocked(drv, timing, vrrAuxHeld);
         if (!deferPostModePolicy) {
             configureDmlFams2AndDetLocked(drv, &timing, fDscOn);
             updateUclkPolicyLocked(drv, &timing, fDscOn);

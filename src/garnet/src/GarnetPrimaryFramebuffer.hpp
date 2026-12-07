@@ -207,8 +207,10 @@ private:
                                      bool deferPostModePolicy = false);
     IOReturn applyPlaneDepthOnlyLocked(IOIndex depth);
     void     syncHdr10SignalingLocked(bool *outHdrChanged, bool *outHdrActive);
-    void     syncAudioAndVrrLocked(GarnetDriver *driver, const rdna4edidmodes::DetailedTiming &timing);
-    void     teardownAudioAndVrrLocked(GarnetDriver *driver, const char *reason);
+    void     syncAudioAndVrrLocked(GarnetDriver *driver, const rdna4edidmodes::DetailedTiming &timing,
+                                   bool auxAlreadyHeld = false);
+    void     teardownAudioAndVrrLocked(GarnetDriver *driver, const char *reason,
+                                       bool auxAlreadyHeld = false);
     bool     applyAudioRateLocked(uint32_t rate_hz, uint32_t channels, uint32_t endpoint);
 
     // FAMS2, DET, UCLK pin/watchdog, DPMS, idle sleep (GarnetPrimaryFbFams2Pm.cpp)

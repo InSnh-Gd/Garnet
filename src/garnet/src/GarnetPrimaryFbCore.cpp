@@ -860,7 +860,8 @@ void AMDGarnetPrimaryFramebuffer::onDriverReady(GarnetDriver *driver) {
     rdna4edidmodes::DetailedTiming activeTiming {};
     const bool haveTiming = rdna4fbprimary::modeForId(fModes, fCurrentMode, &activeTiming);
     rdna4dcn::vrrRefreshCapabilities(this, fVrr, fEdid, fEdidLen, fDpcdCaps,
-                                     haveTiming ? &activeTiming : nullptr);
+                                     haveTiming ? &activeTiming : nullptr,
+                                     fActiveOutput.found ? fActiveOutput.isDp : fIsDp);
     rdna4dcn::audioRefreshCapabilities(this, fAudio, fEdid, fEdidLen, fActiveOutput);
     if (haveTiming && connected) {
         syncAudioAndVrrLocked(driver, activeTiming);

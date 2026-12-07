@@ -63,7 +63,8 @@ void AMDGarnetPrimaryFramebuffer::publishSubvpStatusLocked(GarnetDriver *driver,
 }
 
 rdna4pwr::Fams2ModeProof AMDGarnetPrimaryFramebuffer::currentFams2ProofLocked() const {
-    return rdna4fams2rt::kernel_build_proof(fFams2, fFams2Allowed, fModeGeneration, fUclkUnpinTripped);
+    return rdna4fams2rt::kernel_build_proof(fFams2, fFams2Allowed && !fVrr.active,
+                                            fModeGeneration, fUclkUnpinTripped);
 }
 
 uint32_t AMDGarnetPrimaryFramebuffer::currentDetBytesLocked() const {
@@ -217,7 +218,7 @@ void AMDGarnetPrimaryFramebuffer::configureDmlFams2AndDetLocked(
     params.dscBppX16      = dscEnabled ? fDscBppX16 : 0u;
     params.dscEnabled     = dscEnabled;
     params.det0Allowed    = fDet0Allowed;
-    params.fams2Allowed   = fFams2Allowed;
+    params.fams2Allowed   = fFams2Allowed && !fVrr.active;
     params.mallAllowed    = fMallAllowed;
     params.subvpStage     = fSubvpStage;
     params.cursor         = cursorSnap;
@@ -342,7 +343,7 @@ void AMDGarnetPrimaryFramebuffer::updateUclkPolicyLocked(GarnetDriver *driver,
     const rdna4pwr::Fams2ModeProof fams2Proof = currentFams2ProofLocked();
     const uint32_t otg = activeOtg();
 
-    const bool safe = !fUclkUnpinTripped && otg < rdna4det::kNumPipes &&
+    const bool safe = !fUclkUnpinTripped && !fVrr.active && otg < rdna4det::kNumPipes &&
                       rdna4pwr::uclk_unpin_safe_for_mode(
                           fUclkForcePin, fDet0Expanded, dscEnabled, detBufUs, vbUs, fams2Proof);
 

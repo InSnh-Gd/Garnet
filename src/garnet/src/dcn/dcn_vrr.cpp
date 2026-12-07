@@ -25,9 +25,11 @@ void vrrPublishProperties(IOService *fb, const VrrRuntimeState &st) {
 void vrrRefreshCapabilities(IOService *fb, VrrRuntimeState &st,
                             const uint8_t *edid, size_t edidLen,
                             const rdna4aux::DpcdCaps &dpcd,
-                            const rdna4edidmodes::DetailedTiming *activeTiming) {
+                            const rdna4edidmodes::DetailedTiming *activeTiming,
+                            bool isDpOutput) {
 	const bool dpAdaptive = dpcd.valid && dpcd.msaTimingParIgnore;
-	(void)rdna4vrr::parseEdidVrrCaps(edid, edidLen, &st.caps, dpAdaptive);
+	const bool dpAsSdp = dpAdaptive && dpcd.adaptiveSyncSdpSupported;
+	(void)rdna4vrr::parseEdidVrrCaps(edid, edidLen, &st.caps, dpAdaptive, dpAsSdp, isDpOutput);
 	if (st.caps.supported) {
 		snprintf(st.rangeText, sizeof(st.rangeText), "%u-%u", st.caps.vMinHz, st.caps.vMaxHz);
 		if (activeTiming) {
@@ -46,7 +48,11 @@ void vrrRefreshCapabilities(IOService *fb, VrrRuntimeState &st,
 			         "off (garnet-vrr=0; range=%s src=%s)",
 			         st.rangeText, rdna4vrr::sourceName(st.caps.source));
 		} else if (!st.caps.supported) {
-			strlcpy(st.stateText, "unsupported (no EDID VRR range)", sizeof(st.stateText));
+			strlcpy(st.stateText,
+			        (isDpOutput && !dpAdaptive)
+			            ? "unsupported (DP sink lacks MSA_TIMING_PAR_IGNORE)"
+			            : "unsupported (no EDID VRR range)",
+			        sizeof(st.stateText));
 		} else if (!st.bounds.valid) {
 			snprintf(st.stateText, sizeof(st.stateText),
 			         "standby (range=%s outside active mode)", st.rangeText);
@@ -70,7 +76,7 @@ bool vrrApply(IOService *fb, VrrRuntimeState &st,
 	}
 	if (!out.found || !st.caps.supported) {
 		st.active = false;
-	vrrPacingDisable();
+		vrrPacingDisable();
 		strlcpy(st.stateText, "unsupported", sizeof(st.stateText));
 		vrrPublishProperties(fb, st);
 		return false;
@@ -79,18 +85,29 @@ bool vrrApply(IOService *fb, VrrRuntimeState &st,
 	st.bounds = rdna4vrr::computeVrrTimingBounds(activeTiming, st.caps);
 	if (!st.bounds.valid) {
 		st.active = false;
-	vrrPacingDisable();
+		vrrPacingDisable();
 		snprintf(st.stateText, sizeof(st.stateText),
 		         "standby (range=%s outside active mode)", st.rangeText);
 		vrrPublishProperties(fb, st);
 		return false;
 	}
 
+	// Refuse to arm VRR if live OTG_V_TOTAL does not match activeTiming (e.g. boot firmware timing).
+	if (!rdna4vrr::liveOtgVTotalMatches(hw, out.otg, st.bounds.nominalVTotal)) {
+		st.active = false;
+		vrrPacingDisable();
+		snprintf(st.stateText, sizeof(st.stateText),
+		         "standby (live timing mismatch; expected vtotal=%u)", st.bounds.nominalVTotal);
+		::amdgpu::rdna4_logf("primaryfb: VRR %s (OTG%u)", st.stateText, out.otg);
+		vrrPublishProperties(fb, st);
+		return false;
+	}
+
 	const rdna4vrr::VrrHwResult r =
-	    rdna4vrr::configureVrrHardware(hw, out, st.bounds, /*forceLockOnEvent=*/false);
+	    rdna4vrr::configureVrrHardware(hw, out, st.caps, st.bounds, /*forceLockOnEvent=*/false);
 	if (!r.ok) {
 		st.active = false;
-	vrrPacingDisable();
+		vrrPacingDisable();
 		snprintf(st.stateText, sizeof(st.stateText),
 		         "error (OTG%u DIG%u)", out.otg, out.dig);
 		vrrPublishProperties(fb, st);
@@ -104,11 +121,12 @@ bool vrrApply(IOService *fb, VrrRuntimeState &st,
 	                   st.bounds.vTotalMin, st.bounds.vTotalMax, st.bounds.nominalVTotal,
 	                   activeTiming.pixelClockHz, activeTiming.hTotal());
 	snprintf(st.stateText, sizeof(st.stateText),
-	         "active (%s OTG%u DIG%u %u-%uHz vtotal=%u..%u lfc=%u)",
+	         "active (%s OTG%u DIG%u %u-%uHz vtotal=%u..%u lfc=%u asSdp=%u)",
 	         out.isDp ? "DP" : "HDMI", r.otg, r.dig,
 	         st.bounds.effectiveMinHz, st.bounds.effectiveMaxHz,
 	         st.bounds.vTotalMin, st.bounds.vTotalMax,
-	         st.bounds.lfcEligible ? 1u : 0u);
+	         st.bounds.lfcEligible ? 1u : 0u,
+	         (out.isDp && st.caps.dpAdaptiveSyncSdpSupported) ? 1u : 0u);
 	::amdgpu::rdna4_logf("primaryfb: VRR %s", st.stateText);
 	vrrPublishProperties(fb, st);
 	return true;
@@ -118,13 +136,13 @@ void vrrTeardown(IOService *fb, VrrRuntimeState &st,
                  const rdna4modeset::Hw &hw, const rdna4aux::ActiveOutput &out,
                  uint32_t nominalVTotal, const char *reason) {
 	const bool wasActive = st.active;
+	vrrPacingDisable();
 	if (wasActive && out.found) {
 		(void)rdna4vrr::disableVrrHardware(hw, out, nominalVTotal);
 		::amdgpu::rdna4_logf("primaryfb: VRR disabled (%s, OTG%u DIG%u)",
 		                     reason ? reason : "teardown", st.otg, st.dig);
 	}
 	st.active = false;
-	vrrPacingDisable();
 	if (!st.gateEnabled) {
 		snprintf(st.stateText, sizeof(st.stateText), "off (garnet-vrr=0; range=%s)", st.rangeText);
 	} else {

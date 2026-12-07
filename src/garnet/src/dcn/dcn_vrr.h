@@ -26,7 +26,8 @@ struct VrrRuntimeState {
 void vrrRefreshCapabilities(IOService *fb, VrrRuntimeState &st,
                             const uint8_t *edid, size_t edidLen,
                             const rdna4aux::DpcdCaps &dpcd,
-                            const rdna4edidmodes::DetailedTiming *activeTiming);
+                            const rdna4edidmodes::DetailedTiming *activeTiming,
+                            bool isDpOutput = false);
 
 // Program DCN 4.01 OTG + VPG VRR hardware when `garnet-vrr=1` is opted in.
 bool vrrApply(IOService *fb, VrrRuntimeState &st,

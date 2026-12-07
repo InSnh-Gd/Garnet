@@ -168,6 +168,8 @@ struct ScanState {
     uint64_t lastActivityNs { 0ULL };
     rdna4vrrpace::PacerState vrrPacer {};
     rdna4vrrpace::PresentPlan lastVrrPlan {};
+    bool vrrPacerRegDirty { false };
+    uint32_t vrrPacerAppliedReg { 0u };
 };
 
 extern DcnState gDcnInstances[garnet_inst::kMaxGarnetGpus];

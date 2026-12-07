@@ -3,6 +3,7 @@
 
 #include "dcn_scanout_mt.h"
 #include "dcn_internal.hpp"
+#include "dcn_vrr_pure.h"
 #include "dcn41_fams2_pure.h"
 #include "dcn41_regs.h"
 #include "GarnetPrimaryFramebuffer.hpp"
@@ -65,6 +66,45 @@ bool scan_fams2_passthrough_flip(uint32_t activeOtg, uint64_t targetMc) {
 		return false;
 	}
 	return true;
+}
+
+void scan_write_vrr_vtotal_locked(uint32_t otg, uint32_t prevReg, uint32_t targetReg) {
+	if (!gDcn.armed || otg >= rdna4vrr::kMaxOtgInstances || targetReg == 0u) return;
+	rdna4modeset::Hw hw {};
+	hw.cookie = &gDcn;
+	hw.rdSeg = [](void *c, uint32_t segIdx, uint32_t off) -> uint32_t {
+		auto *d = static_cast<DcnState *>(c);
+		if (!d || segIdx >= DCN41_NUM_SEGS) return 0xFFFFFFFFu;
+		return dcn_rreg(d, d->seg[segIdx] + off);
+	};
+	hw.wrSeg = [](void *c, uint32_t segIdx, uint32_t off, uint32_t val) -> bool {
+		auto *d = static_cast<DcnState *>(c);
+		if (!d || segIdx >= DCN41_NUM_SEGS) return false;
+		dcn_wreg(d, d->seg[segIdx] + off, val);
+		return true;
+	};
+	hw.delayUs = &dcn_udelay;
+	(void)rdna4vrr::updateVrrFixedTargetVTotal(hw, otg, prevReg, targetReg);
+}
+
+void scan_restore_vrr_nominal_locked() {
+	if (!gScan.vrrPacer.configured || !gScan.vrrPacerRegDirty || !gDcn.armed ||
+	    !rdna4displaytxn::held()) {
+		return;
+	}
+	const uint32_t nomLines = gScan.vrrPacer.cfg.nominalVTotal
+	                              ? gScan.vrrPacer.cfg.nominalVTotal
+	                              : gScan.vrrPacer.cfg.vTotalMin;
+	const uint32_t nomReg = (nomLines >= 2u)
+	                            ? ((nomLines - 1u) & rdna4vrr::kOtgVTotalRegMask)
+	                            : 0u;
+	if (nomReg != 0u) {
+		const uint32_t prevReg = gScan.vrrPacerAppliedReg ? gScan.vrrPacerAppliedReg : nomReg;
+		gDcn.tag = "vrrrest";
+		scan_write_vrr_vtotal_locked(gScan.vrrPacer.cfg.otg, prevReg, nomReg);
+		gScan.vrrPacerAppliedReg = nomReg;
+	}
+	gScan.vrrPacerRegDirty = false;
 }
 
 } // namespace
@@ -237,6 +277,7 @@ static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, ui
 	const bool primaryReadable = gDcn.armed && (dcn41_hubp_read_primary_addr(&gDcn.d, hubpIdx, &livePrimary) == DCN41_OK);
 	const bool mustRestore = gScan.acquired || (force && gScan.haveConsole && primaryReadable && livePrimary != gScan.consoleMc);
 	if (!mustRestore) {
+		scan_restore_vrr_nominal_locked();
 		const bool alreadyClean = !gScan.haveConsole ||
 		                          (primaryReadable && livePrimary == gScan.consoleMc &&
 		                           dcn41_hubp_require_linear(&gDcn.d, hubpIdx) == DCN41_OK);
@@ -336,6 +377,7 @@ static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, ui
 		gDcn.srcEnabled = false;
 	}
 
+	scan_restore_vrr_nominal_locked();
 	table_init(gScan.tbl, savedConsoleMc, gScan.consoleBytes);
 	const bool priorWantRestore = gScan.wantRestore;
 	gScan.acquired = false;
@@ -1114,6 +1156,10 @@ void vrrPacingConfigure(uint32_t otg,
 	IOLockLock(mtx);
 	(void)rdna4vrrpace::init(gScan.vrrPacer, cfg);
 	gScan.lastVrrPlan = rdna4vrrpace::PresentPlan{};
+	gScan.vrrPacerRegDirty = false;
+	gScan.vrrPacerAppliedReg = (vTotalMin >= 2u)
+	                               ? ((vTotalMin - 1u) & rdna4vrr::kOtgVTotalRegMask)
+	                               : 0u;
 	IOLockUnlock(mtx);
 }
 
@@ -1121,8 +1167,11 @@ void vrrPacingDisable() {
 	IOLock *mtx = gScan.lock;
 	if (mtx == nullptr) return;
 	IOLockLock(mtx);
+	scan_restore_vrr_nominal_locked();
 	rdna4vrrpace::reset(gScan.vrrPacer);
 	gScan.lastVrrPlan = rdna4vrrpace::PresentPlan{};
+	gScan.vrrPacerRegDirty = false;
+	gScan.vrrPacerAppliedReg = 0u;
 	IOLockUnlock(mtx);
 }
 
@@ -1240,9 +1289,20 @@ uint32_t scanPresentAt(uint64_t slotIn, uint64_t flags, uint64_t targetPresentNs
 			    rdna4vrrpace::schedule_present(gScan.vrrPacer, presentNowNs, targetPresentNs);
 			gScan.lastVrrPlan = plan;
 			if (plan.valid && !plan.hysteresisHeld) {
-				constexpr uint32_t kSeg2Otg0VTotalMin = 0x1b30u;
-				gDcn.tag = "vrrpace";
-				dcn_wreg(&gDcn, otg_reg(kSeg2Otg0VTotalMin, gScan.otg), plan.targetVTotalReg & 0x7FFFu);
+				const uint32_t nomLines = gScan.vrrPacer.cfg.nominalVTotal
+				                              ? gScan.vrrPacer.cfg.nominalVTotal
+				                              : gScan.vrrPacer.cfg.vTotalMin;
+				const uint32_t nomReg = (nomLines >= 2u)
+				                            ? ((nomLines - 1u) & rdna4vrr::kOtgVTotalRegMask)
+				                            : 0u;
+				const uint32_t tgtReg = plan.targetVTotalReg & rdna4vrr::kOtgVTotalRegMask;
+				const uint32_t prevReg = gScan.vrrPacerAppliedReg ? gScan.vrrPacerAppliedReg : nomReg;
+				if (tgtReg != 0u && tgtReg != prevReg) {
+					gDcn.tag = "vrrpace";
+					scan_write_vrr_vtotal_locked(gScan.otg, prevReg, tgtReg);
+					gScan.vrrPacerAppliedReg = tgtReg;
+					gScan.vrrPacerRegDirty = (tgtReg != nomReg);
+				}
 			}
 		}
 		gDcn.tag = "scanflip";
