@@ -6,6 +6,7 @@
 
 #include "amdgpu_doorbell.h"
 #include "amdgpu_log.h"
+#include "mes_umq_pure.h"
 
 namespace amdgpu {
 
@@ -78,6 +79,11 @@ kern_return_t doorbell_init(DeviceContext &dev, DoorbellState &db) {
                      static_cast<unsigned long long>(requiredBytes));
         return kIOReturnNoSpace;
     }
+
+    // Extend userqueue upper bounds across BAR2 pages 1..maxUmqPages (clamped to bar2Size
+    // and the GFX12 CP doorbell register mask) while keeping kernel doorbells inside Page 0.
+    idx.userqueue_end     = garnet_umq_cp_doorbell_upper_qword(dev.bar2Size, idx.userqueue_end);
+    idx.gfx_userqueue_end = garnet_umq_cp_doorbell_upper_qword(dev.bar2Size, idx.gfx_userqueue_end);
 
     db.index = idx;
     const uint64_t maxBar2Dwords = dev.bar2Size / 4ull;

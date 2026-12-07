@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
 //
-// MES 12.1 User-Mode Queue (UMQ) manager with per-session exclusive 4 KiB
-// BAR2 doorbell pages (pageIdx >= 1; BAR2 Page 0 strictly forbidden).
+// MES 12.1 User-Mode Queue (UMQ) manager supporting up to two queues per
+// session on a shared exclusive 4 KiB BAR2 doorbell page (pageIdx >= 1; BAR2
+// Page 0 strictly forbidden), shared session process_context_addr, VMID-0 GART
+// wptr/rptr mappings, and zero-MMIO sysmem ring-activity tracking.
 
 #pragma once
 
@@ -30,35 +32,78 @@ inline constexpr kern_return_t kUmqKrBusy         = static_cast<kern_return_t>(G
 inline constexpr kern_return_t kUmqKrAborted      = static_cast<kern_return_t>(GARNET_UMQ_ERR_ABORTED);
 #endif
 
-// Optional hardware/test hooks (kernel uses mes_add_hw_queue / mes_remove_hw_queue_flags
-// and VRAM MQD/context allocation; host tests inject mocks to verify MES packets & teardown).
+// Optional hardware/test hooks (kernel submits MES_AddQueue / MES_RemoveQueue
+// directly; host tests inject mocks to verify MES packets & teardown).
 struct MesUmqHwOps {
     kern_return_t (*addQueue)(void *ctx, const MESAddQueueInput &in) { nullptr };
     kern_return_t (*removeQueue)(void *ctx, uint32_t queueType, uint32_t pipeId,
                                  uint32_t queueId, uint32_t doorbellOffset,
-                                 uint32_t flags) { nullptr };
+                                 uint64_t gangContextAddr, uint32_t flags) { nullptr };
     kern_return_t (*gfxOffCtrl)(void *ctx, bool allow) { nullptr };
     void *ctx { nullptr };
 };
 
-// Optional VRAM lock hooks (lock order: MesUmqManager::lock_ -> vramLock).
+// Optional VRAM lock hooks (never invoked while holding MesUmqManager::lock_).
 struct MesUmqVramHooks {
     void (*lock)(void *ctx) { nullptr };
     void (*unlock)(void *ctx) { nullptr };
     void *ctx { nullptr };
 };
 
-struct UmqSlotBacking {
-    VRAMAllocation mqd {};       // 4 KiB MQD + 4 KiB process_ctx + 4 KiB gang_ctx = 12 KiB
-    bool           allocated { false };
+// VMID-0 GART hooks for per-queue wptr/rptr page mappings (2 pages per global
+// queue slot starting at baseMc; never invoked while holding MesUmqManager::lock_).
+struct MesUmqGartHooks {
+    kern_return_t (*mapPage)(void *ctx, uint64_t gartPageMc, uint64_t physPage) { nullptr };
+    void          (*unmapPage)(void *ctx, uint64_t gartPageMc) { nullptr };
+    void          *ctx { nullptr };
+    uint64_t       baseMc { 0ull };
+};
+
+// Resolved, pinned sysmem backing for a queue's rptr/wptr writeback slots.
+struct UmqControlBacking {
+    uint64_t                 wptrPhysPage { 0ull };
+    uint32_t                 wptrPageOff  { 0u };
+    uint64_t                 rptrPhysPage { 0ull };
+    uint32_t                 rptrPageOff  { 0u };
+    const volatile uint32_t *rptrCpu      { nullptr };
+    const volatile uint64_t *wptrCpu      { nullptr };
+};
+
+struct UmqSessionBacking {
+    VRAMAllocation procCtx {};
+    uint64_t       sessionToken    { 0ull };
+    uint32_t       refCount        { 0u };
+    bool           allocated       { false };
+    bool           retainOnRelease { false };
+};
+
+struct UmqQueueBacking {
+    VRAMAllocation           mqdGang {};          // 4 KiB MQD + 4 KiB gang_ctx = 8 KiB
+    bool                     allocated { false };
+    uint64_t                 wptrPhysPage   { 0ull };
+    uint32_t                 wptrPageOff    { 0u };
+    uint64_t                 rptrPhysPage   { 0ull };
+    uint32_t                 rptrPageOff    { 0u };
+    uint64_t                 wptrGartPageMc { 0ull };
+    uint64_t                 rptrGartPageMc { 0ull };
+    bool                     gartMapped     { false };
+    const volatile uint32_t *rptrCpu        { nullptr };
+    const volatile uint64_t *wptrCpu        { nullptr };
+    uint64_t                 lastObservedWptr { 0ull };
 };
 
 class MesUmqManager {
 public:
+    static constexpr uint32_t kGartPagesPerQueue = 2u;
+    static constexpr uint64_t kTotalGartPages    =
+        static_cast<uint64_t>(GARNET_UMQ_MAX_QUEUES) * kGartPagesPerQueue;
+    static constexpr uint64_t kTotalGartBytes    = kTotalGartPages * GARNET_UMQ_PAGE_BYTES;
+
     MesUmqManager() = default;
 
     void setHwOps(const MesUmqHwOps &ops) { hwOps_ = ops; }
     void setVramHooks(const MesUmqVramHooks &hooks) { vramHooks_ = hooks; }
+    void setGartHooks(const MesUmqGartHooks &hooks) { gartHooks_ = hooks; }
 
     kern_return_t init(const DeviceContext &dev, const MESContext &mes);
     void shutdown(const DeviceContext &dev, GMCContext &gmc, MESContext &mes);
@@ -66,6 +111,13 @@ public:
     bool isReady() const;
     bool isQuarantined() const;
     uint32_t activeCount() const;
+    bool hasQueue(uint64_t sessionToken, uint32_t queueId) const;
+    bool sessionHasLeakedQueue(uint64_t sessionToken) const;
+
+    // Zero-MMIO sysmem check for IdleDpmGovernor / telemetry: returns true only
+    // when an active mapped UMQ has unconsumed ring dwords or wptr movement.
+    // Pass consumeProgress=false to peek without consuming wptr advancement.
+    bool anyQueueBusy(bool consumeProgress = true);
 
     kern_return_t createQueue(const DeviceContext &dev,
                               GMCContext &gmc,
@@ -75,6 +127,7 @@ public:
                               uint32_t processId,
                               uint64_t rootPa,
                               const rdna4n_umq_create_in &in,
+                              const UmqControlBacking &ctrl,
                               rdna4n_umq_create_out *out);
 
     kern_return_t destroyQueue(const DeviceContext &dev,
@@ -84,14 +137,15 @@ public:
                                uint32_t queueId);
 
     // Resolves THIS session's exclusive 4 KiB BAR2 doorbell page (>= Page 1) for clientMemoryForType.
-    // Fails closed if the session has no active UMQ or if offset/len fail BAR2 Page 0 guard.
+    // Fails closed if the session has no mapped UMQ or if offset/len fail BAR2 Page 0 guard.
     kern_return_t lookupSessionDoorbellPage(uint64_t sessionToken,
                                             uint64_t *outBar2ByteOffset,
                                             uint64_t *outBytes) const;
 
-    // Called from n1c_close(): unmaps any active UMQ via MES_REMOVE_QUEUE and frees backing.
-    // Returns true if all active queues were cleanly unmapped from MES/CP; false if MES_REMOVE_QUEUE
-    // failed (caller MUST set mustLeak = true and retain session page tables / BOs!).
+    // Called from n1c_close(): unmaps every active UMQ of `sessionToken` via MES_REMOVE_QUEUE,
+    // unmaps VMID-0 GART slots, and frees backing (including shared procCtx on last queue).
+    // Returns true if all active queues were cleanly unmapped from MES/CP; false if any
+    // MES_REMOVE_QUEUE failed (caller MUST set mustLeak = true and retain PT/BOs).
     bool releaseSession(const DeviceContext &dev,
                         GMCContext &gmc,
                         MESContext &mes,
@@ -105,30 +159,44 @@ public:
     const GarnetUmqTable &tableState() const { return table_; }
 
 private:
-    static constexpr uint64_t kUmqBackingBytes = 3ull * 4096ull; // MQD + proc_ctx + gang_ctx
+    static constexpr uint64_t kQueueVramBytes   = 2ull * GARNET_UMQ_PAGE_BYTES; // MQD + gang_ctx
+    static constexpr uint64_t kProcCtxVramBytes = GARNET_UMQ_PAGE_BYTES;        // shared process_ctx
 
     kern_return_t callAddQueue(const DeviceContext &dev, MESContext &mes,
                                const MESAddQueueInput &in);
     kern_return_t callRemoveQueue(const DeviceContext &dev, MESContext &mes,
-                                  uint32_t queueType, uint32_t doorbellOffset);
+                                  uint32_t queueType, uint32_t doorbellOffset,
+                                  uint64_t gangContextAddr);
     kern_return_t callGfxOffCtrl(const DeviceContext &dev, bool allow, bool *didAct);
+    kern_return_t mapQueueGartPages(uint32_t globalSlot, uint64_t wptrPhys, uint64_t rptrPhys,
+                                    uint64_t *outWptrPageMc, uint64_t *outRptrPageMc);
+    void unmapQueueGartPages(uint64_t wptrPageMc, uint64_t rptrPageMc, bool retain);
     void syncActiveCountLocked();
-    bool allocBacking(const DeviceContext &dev, GMCContext &gmc, UmqSlotBacking &b);
+    bool allocVramZeroed(const DeviceContext &dev, GMCContext &gmc, uint64_t bytes,
+                         VRAMAllocation *outAlloc);
+    void zeroVramRange(const DeviceContext &dev, const GMCContext &gmc,
+                       const VRAMAllocation &a, uint64_t bytes);
     void populateMqdVramLocked(const DeviceContext &dev, const GMCContext &gmc,
-                               const GarnetUmqEntry &entry, const UmqSlotBacking &b);
-    void freeBacking(GMCContext &gmc, UmqSlotBacking &b, bool retain);
+                               const GarnetUmqEntry &entry, const UmqQueueBacking &b);
+    void freeVram(GMCContext &gmc, const VRAMAllocation &a, bool retain);
+    void releaseSessionProcCtxLocked(uint32_t sessionSlot, bool retain,
+                                     VRAMAllocation *outFreeAlloc, bool *outRetain);
 
-    IOLock          *lock_ { nullptr };
-    bool             inited_ { false };
-    uint64_t         bar2Size_ { 0ull };
+    IOLock           *opLock_ { nullptr }; // Control-plane serializer (create/destroy/release/S3/shutdown)
+    IOLock           *lock_   { nullptr }; // Leaf state lock (never held across HW/VRAM/GART calls)
+    bool              inited_ { false };
+    uint64_t          bar2Size_ { 0ull };
     volatile uint32_t activeCountAtomic_ { 0u };
-    MesUmqHwOps      hwOps_ {};
-    MesUmqVramHooks  vramHooks_ {};
-    GarnetUmqTable   table_ {};
-    UmqSlotBacking   backing_[GARNET_UMQ_MAX_SLOTS] {};
-    MESAddQueueInput savedMesIn_[GARNET_UMQ_MAX_SLOTS] {};
-    bool             gfxOffHeld_[GARNET_UMQ_MAX_SLOTS] {};
-    uint32_t         mqdScratch_[1024] {};
+    MesUmqHwOps       hwOps_ {};
+    MesUmqVramHooks   vramHooks_ {};
+    MesUmqGartHooks   gartHooks_ {};
+    GarnetUmqTable    table_ {};
+    UmqSessionBacking sessionBacking_[GARNET_UMQ_MAX_SESSIONS] {};
+    uint64_t          leakedSessionToken_[GARNET_UMQ_MAX_SESSIONS] {};
+    UmqQueueBacking   queueBacking_[GARNET_UMQ_MAX_QUEUES] {};
+    MESAddQueueInput  savedMesIn_[GARNET_UMQ_MAX_QUEUES] {};
+    bool              gfxOffHeld_[GARNET_UMQ_MAX_QUEUES] {};
+    uint32_t          mqdScratch_[1024] {};
 };
 
 } // namespace mes_umq

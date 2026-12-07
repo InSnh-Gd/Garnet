@@ -1,7 +1,9 @@
 #include "amdgpu_cp.h"
+#include "amdgpu_doorbell.h"
 #include "amdgpu_mes.h"
 #include "amdgpu_smu.h"
 #include "garnet_native_boot_pure.h"
+#include "mes_umq_pure.h"
 #include "rdna4_vmid_pool.h"
 #include <array>
 #include <cstddef>
@@ -278,10 +280,81 @@ static unsigned verify_mes_enable_startup_hardening() {
     return fail;
 }
 
+static unsigned verify_cp_doorbell_ranges_cover_umq_pages() {
+    using namespace amdgpu;
+    unsigned fail = 0;
+
+    std::array<uint32_t, 0x4000> regs {};
+    uint8_t dummyBar2[4096] {};
+    CPContext cp {};
+    cp.doorbell_index = 0x116u;
+
+    auto runCase = [&](uint64_t bar2Size, bool legacy,
+                       uint32_t wantRbLo, uint32_t wantRbHi,
+                       uint32_t wantMecLo, uint32_t wantMecHi,
+                       const char *label) {
+        regs.fill(0u);
+        DeviceContext dev {};
+        dev.ip.setBase(IPBlock::GC, 0, 0x0100u);
+        dev.rmmio = regs.data();
+        dev.rmmioSize = regs.size() * sizeof(uint32_t);
+        dev.bar2 = dummyBar2;
+        dev.bar2Phys = 0x100000000ull;
+        dev.bar2Size = bar2Size;
+
+        DoorbellState db {};
+        db.index.legacy_map = legacy;
+        if (doorbell_init(dev, db) != kIOReturnSuccess) {
+            ++fail;
+            std::printf("FAIL %s: doorbell_init failed\n", label);
+            return;
+        }
+        // Kernel doorbells must always remain bounded inside BAR2 Page 0 (max_assignment + 1).
+        if (db.num_kernel_doorbells != ((0x190u << 1) + 1u)) {
+            ++fail;
+            std::printf("FAIL %s: num_kernel_doorbells=%u drifted out of Page 0\n",
+                        label, db.num_kernel_doorbells);
+        }
+        if (cp_set_doorbell_range(dev, cp, dev.doorbell.index.kiq, dev.doorbell.index.userqueue_end) != kIOReturnSuccess) {
+            ++fail;
+            std::printf("FAIL %s: cp_set_doorbell_range failed\n", label);
+            return;
+        }
+        const uint32_t rbLo  = regs[0x0100u + CPRegs::CP_RB_DOORBELL_RANGE_LOWER.offset];
+        const uint32_t rbHi  = regs[0x0100u + CPRegs::CP_RB_DOORBELL_RANGE_UPPER.offset];
+        const uint32_t mecLo = regs[0x0100u + CPRegs::CP_MEC_DOORBELL_RANGE_LOWER.offset];
+        const uint32_t mecHi = regs[0x0100u + CPRegs::CP_MEC_DOORBELL_RANGE_UPPER.offset];
+        if (rbLo != wantRbLo || rbHi != wantRbHi || mecLo != wantMecLo || mecHi != wantMecHi) {
+            ++fail;
+            std::printf("FAIL %s: rb=[%#x..%#x] want=[%#x..%#x], mec=[%#x..%#x] want=[%#x..%#x]\n",
+                        label, rbLo, rbHi, wantRbLo, wantRbHi, mecLo, mecHi, wantMecLo, wantMecHi);
+        }
+    };
+
+    // 2 MiB BAR2 (soc24): covers all 64 UMQ pages (Pages 1..64 -> byte offsets 0x1000..0x40FF8).
+    runCase(2ull << 20, false, 0x458u, 0x40FF8u, 0x000u, 0x40FF8u, "2MiB soc24");
+    // 2 MiB BAR2 (legacy): covers all 64 UMQ pages cleanly.
+    runCase(2ull << 20, true, cp.doorbell_index << 2, 0x40FF8u, 0x000u, 0x40FF8u, "2MiB legacy");
+    // 16 KiB BAR2 (Page 0 + 3 UMQ pages 1..3 -> upper 0x3FF8, never past bar2Size).
+    runCase(16ull * 1024ull, false, 0x458u, 0x3FF8u, 0x000u, 0x3FF8u, "16KiB soc24");
+    // 4 KiB BAR2 (Page 0 only -> preserves Page 0 baselines without overflowing BAR2).
+    runCase(4096ull, false, 0x458u, 0x7F8u, 0x000u, 0x450u, "4KiB page0-only");
+    // Huge BAR2 (1 GiB): covers Pages 1..64 without 32-bit overflow.
+    runCase(1ull << 30, false, 0x458u, 0x40FF8u, 0x000u, 0x40FF8u, "1GiB clamp");
+
+    // Direct register-mask clamp check for extreme baseline values.
+    if (garnet_umq_cp_doorbell_upper_byte(1ull << 30, 0xFFFFFFFFu) != GARNET_UMQ_CP_DOORBELL_QWORD_MASK) {
+        ++fail;
+        std::printf("FAIL: CP doorbell upper byte must clamp to GFX12 28-bit qword mask\n");
+    }
+    return fail;
+}
+
 int main() {
     const auto resources = amdgpu::queue_resources();
     unsigned failures = verify_wire_layouts() + verify_mes_init_order() +
-                        verify_kcq_add_queue_mqd_mc() + verify_mes_enable_startup_hardening();
+                        verify_kcq_add_queue_mqd_mc() + verify_mes_enable_startup_hardening() +
+                        verify_cp_doorbell_ranges_cover_umq_pages();
     // GC 12.0.0 and 12.0.1: two MEC pipes, four queues per pipe.
     // Reserve queues 0/1 for kernel queues, including our pipe0/queue0.
     for (unsigned pipe = 0; pipe < 8; ++pipe) {
