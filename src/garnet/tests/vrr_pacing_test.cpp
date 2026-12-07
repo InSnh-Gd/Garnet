@@ -222,6 +222,23 @@ void test_invalid_bounds_fail_closed() {
     expect(satPlan.valid && satPlan.deadlineClamped && satPlan.scheduledFlipNs <= UINT64_MAX &&
                satPlan.scheduledFlipNs >= nearMax - 300000000ull,
            "near-UINT64_MAX targetPresentNs clamps without wraparound");
+
+    // Unpaced desktop presents (targetPresentNs == 0) must not drive VRR stretch and
+    // reset_to_nominal restores nominal vTotalMin and clears LFC/lastPresentNs.
+    expect(!rdna4vrrpace::should_drive_vrr_for_present(0ull) &&
+               rdna4vrrpace::should_drive_vrr_for_present(1ull),
+           "should_drive_vrr_for_present requires non-zero targetPresentNs");
+    rdna4vrrpace::PacerState deskSt {};
+    const auto deskCfg = make_generic_48_144_cfg();
+    expect(rdna4vrrpace::init(deskSt, deskCfg), "desktop nominal-reset pacer initializes");
+    (void)rdna4vrrpace::schedule_present(deskSt, 1000000000ull, 1033333333ull);
+    expect(deskSt.activeLfcMult > 1u && deskSt.activeVTotal > deskCfg.vTotalMin,
+           "paced 30 fps frame enters LFC and stretches activeVTotal");
+    rdna4vrrpace::reset_to_nominal(deskSt);
+    expect(deskSt.configured && deskSt.activeLfcMult == 1u && deskSt.lfcBelowCount == 0u &&
+               deskSt.activeVTotal == deskCfg.vTotalMin && deskSt.activePeriodNs == deskSt.minPeriodNs &&
+               deskSt.lastPresentNs == 0ull,
+           "reset_to_nominal restores max-refresh vTotalMin and clears LFC state");
 }
 
 } // namespace

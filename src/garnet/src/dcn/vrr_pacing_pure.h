@@ -130,6 +130,21 @@ inline void reset(PacerState &st) {
     st = PacerState{};
 }
 
+// Only explicit presentAtTime deadlines drive VRR V_TOTAL stretch; unpaced
+// desktop flips (targetPresentNs == 0) stay at nominal max-refresh timing.
+constexpr bool should_drive_vrr_for_present(uint64_t targetPresentNs) {
+    return targetPresentNs != 0ull;
+}
+
+inline void reset_to_nominal(PacerState &st) {
+    if (!st.configured) return;
+    st.lastPresentNs  = 0ull;
+    st.activePeriodNs = st.minPeriodNs;
+    st.activeVTotal   = st.cfg.vTotalMin;
+    st.activeLfcMult  = 1u;
+    st.lfcBelowCount  = 0u;
+}
+
 inline bool init(PacerState &st, const PacerConfig &cfg) {
     reset(st);
     if (!config_valid(cfg)) return false;

@@ -92,17 +92,25 @@ void test_open_and_selector_policy(Suite &s) {
         s.check(selector_permitted(kRouteAccelerator, false, true, sel, false),
                 "app allowed ABI 2.0 selector on accelerator route");
     }
-    // MES 12.1 UMQ selectors: allowed for Admin and regular Apps; strictly denied for WindowServer and VideoHelpers
+    // MES 12.1 UMQ selectors: allowed for Admin and regular Apps (both routes); strictly denied for WindowServer and VideoHelpers
     for (uint32_t sel = RDNA4N_SEL_UMQ_CREATE; sel <= RDNA4N_SEL_UMQ_DESTROY; ++sel) {
         s.check(selector_permitted(kRouteBringup, true, false, sel, false),
                 "admin allowed MES UMQ selector on bringup route");
         s.check(!selector_permitted(kRouteBringup, false, false, sel, false),
                 "WindowServer strictly denied MES UMQ selector on bringup route");
+        s.check(selector_permitted(kRouteBringup, false, true, sel, false),
+                "app allowed MES UMQ selector on bringup route");
+        s.check(!selector_permitted(kRouteBringup, false, true, sel, true),
+                "video helper blocked from MES UMQ on bringup route");
         s.check(selector_permitted(kRouteAccelerator, false, true, sel, false),
                 "app allowed MES UMQ selector on accelerator route");
         s.check(!selector_permitted(kRouteAccelerator, false, true, sel, true),
                 "video helper blocked from MES UMQ creation/destruction");
     }
+    s.check(!selector_permitted(kRouteBringup, false, true, RDNA4N_SEL_READREGS, false) &&
+            !selector_permitted(kRouteBringup, false, true, RDNA4N_SEL_SCAN_QUERY, false) &&
+            !selector_permitted(kRouteBringup, false, true, RDNA4N_SEL_TRACE_CTRL, false),
+            "app on bringup route remains blocked from privileged/display/trace selectors");
     s.check(selector_permitted(kRouteBringup, false, false, RDNA4N_SEL_READREGS, false),
             "WS allowed ReadRegs on bringup route");
     s.check(!selector_permitted(kRouteBringup, false, false, RDNA4N_SEL_DAL_STEP, false),

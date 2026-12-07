@@ -4,6 +4,7 @@
 // Host ASan+UBSan regression suite for User-Space SDMA Transfer Rings & Cross-Queue Async DMA.
 
 #include "sdma_user_ring.hpp"
+#include "amdgpu_smu.h"
 #include "nbif_v6_3_1.h"
 
 #include <cstdio>
@@ -17,6 +18,16 @@ using namespace amdgpu::sdma_user;
 namespace amdgpu {
 void rdna4_logf(const char *, ...) {}
 void smu_idle_dpm_note_activity(bool, bool) {}
+static uint32_t gGfxOffGuardEnterCount = 0u;
+static uint32_t gGfxOffGuardExitCount  = 0u;
+ScopedGfxOffGuard::ScopedGfxOffGuard(const DeviceContext &dev, bool active)
+    : dev_(active ? &dev : nullptr), acquired_(active), status_(kIOReturnSuccess) {
+    if (active) ++gGfxOffGuardEnterCount;
+}
+ScopedGfxOffGuard::~ScopedGfxOffGuard() {
+    (void)dev_;
+    if (acquired_) ++gGfxOffGuardExitCount;
+}
 
 static uint64_t gFakeSysmemBus = 0x200000000ull;
 
@@ -850,6 +861,8 @@ int main() {
     test_cross_queue_poll_regmem_wraparound_and_cycles();
     test_s3_quiesce_resume_and_hang_quarantine();
     test_fixed_gart_slot_reuse_and_dummy_unbind();
+    check(gGfxOffGuardEnterCount > 0u && gGfxOffGuardEnterCount == gGfxOffGuardExitCount,
+          "sdma_ext_queue_program/quiesce symmetrically acquire and release ScopedGfxOffGuard");
 
     std::printf("sdma_user_ring_test: %d/%d checks passed\n", gChecks - gFailures, gChecks);
     return gFailures ? 1 : 0;

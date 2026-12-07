@@ -126,7 +126,7 @@ constexpr bool route_selector_ok(Route route, uint32_t sel, bool videoHelper = f
 constexpr bool selector_permitted(Route route, bool admin, bool app, uint32_t sel, bool videoHelper = false) {
     if (!route_selector_ok(route, sel, videoHelper)) return false;
     if (route == kRouteAccelerator) return true;
-    return selector_allowed(admin, sel) && (!app || selector_allowed_for_app(sel, videoHelper));
+    return app ? selector_allowed_for_app(sel, videoHelper) : selector_allowed(admin, sel);
 }
 
 constexpr bool str_eq(const char *a, const char *b) {

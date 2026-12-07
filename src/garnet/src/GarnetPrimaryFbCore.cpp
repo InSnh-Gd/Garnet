@@ -916,6 +916,7 @@ void AMDGarnetPrimaryFramebuffer::onAccelUnavailable(GarnetDriver *driver) {
     bool shouldPublish = false;
     bool controllerUp = false;
     bool connected = false;
+    bool clearDdcHdr = false;
     const bool runtimeHung = amdgpu::n1c_hung();
     __atomic_fetch_add(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
     IOLockLock(fFbLock);
@@ -924,7 +925,11 @@ void AMDGarnetPrimaryFramebuffer::onAccelUnavailable(GarnetDriver *driver) {
         fAccelUnavailNotified = true;
         fAccelUnavailable = true;
         if (bootAllowed) {
-            if (runtimeHung || !fHdrMetaValid) {
+            if (runtimeHung) {
+                fHdrRequested = false;
+                fHdrMetaValid = false;
+                clearDdcHdr = true;
+            } else if (!fHdrMetaValid) {
                 fHdrRequested = false;
             }
             rebuildModeTableLocked();
@@ -936,7 +941,8 @@ void AMDGarnetPrimaryFramebuffer::onAccelUnavailable(GarnetDriver *driver) {
             // Runtime GPU HUNG drops WindowServer onto 8-bit software IOFramebuffer writes;
             // restore a 10-bit ARGB2101010 plane to 8-bit ARGB8888 immediately to avoid tinting.
             if (runtimeHung && fCurrentDepth != 0 && fControllerUp && fDisplayConnected &&
-                !fDpmsBlanked && __atomic_load_n(&gSystemTransitionsBlocked, __ATOMIC_ACQUIRE) == 0u) {
+                !fDpmsBlanked && __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u &&
+                __atomic_load_n(&gSystemTransitionsBlocked, __ATOMIC_ACQUIRE) == 0u) {
                 if (applyPlaneDepthOnlyLocked(0) == kIOReturnSuccess) {
                     fCurrentDepth = 0;
                 }
@@ -949,6 +955,9 @@ void AMDGarnetPrimaryFramebuffer::onAccelUnavailable(GarnetDriver *driver) {
     IOLockUnlock(fFbLock);
     __atomic_fetch_sub(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
 
+    if (clearDdcHdr) {
+        garnet_ddc_set_hdr_active(0u, false);
+    }
     if (shouldPublish) {
         publishTimingRangeProperty();
         reprogramCursorAfterModeset();

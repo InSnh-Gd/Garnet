@@ -775,6 +775,10 @@ kern_return_t sdma_ext_queue_program(const DeviceContext &dev, uint32_t instance
         return kIOReturnNotReady;
     }
 
+    // Wake GC/SDMA out of GFXOFF before programming runtime QUEUE1/2 MMIO registers.
+    ScopedGfxOffGuard gfxGuard(dev);
+    if (!gfxGuard.ok()) return gfxGuard.status();
+
     const uint32_t qStride  = queue_idx * kSDMA_QUEUE_STRIDE;
     const SDMARegOffsets &t = sdma_regs(dev);
     auto qreg = [&](uint32_t r) { return sdma_reg_offset(dev, instance, r + qStride); };
@@ -802,6 +806,8 @@ kern_return_t sdma_ext_queue_program(const DeviceContext &dev, uint32_t instance
     uint32_t dbOff = 0u;
     dbOff = REG_SET_FIELD(dbOff, SDMA0_SDMA_QUEUE0_DOORBELL_OFFSET, OFFSET, cfg.doorbell_dword);
     WREG32(dev, qreg(t.QUEUE0_MINOR_PTR_UPDATE), 1u);
+    WREG32(dev, qreg(t.QUEUE0_RB_WPTR), 0u);
+    WREG32(dev, qreg(t.QUEUE0_RB_WPTR_HI), 0u);
     WREG32(dev, qreg(t.QUEUE0_DOORBELL), db);
     WREG32(dev, qreg(t.QUEUE0_DOORBELL_OFFSET), dbOff);
     WREG32(dev, qreg(t.QUEUE0_MINOR_PTR_UPDATE), 0u);
@@ -819,6 +825,7 @@ kern_return_t sdma_ext_queue_program(const DeviceContext &dev, uint32_t instance
     uint32_t ibCntl = 0u;
     ibCntl = REG_SET_FIELD(ibCntl, SDMA0_SDMA_QUEUE0_IB_CNTL, IB_ENABLE, cfg.enable_ib ? 1u : 0u);
     WREG32(dev, qreg(t.QUEUE0_IB_CNTL), ibCntl);
+    (void)RREG32(dev, qreg(t.QUEUE0_IB_CNTL)); // Flush posted MMIO before releasing GFXOFF
     return kIOReturnSuccess;
 }
 
@@ -828,6 +835,9 @@ kern_return_t sdma_ext_queue_quiesce(const DeviceContext &dev, uint32_t instance
     if (instance >= kSDMAInstanceCount || queue_idx == 0u || queue_idx > 2u) {
         return kIOReturnBadArgument;
     }
+
+    ScopedGfxOffGuard gfxGuard(dev);
+    if (!gfxGuard.ok()) return gfxGuard.status();
 
     const uint32_t qStride  = queue_idx * kSDMA_QUEUE_STRIDE;
     const SDMARegOffsets &t = sdma_regs(dev);
@@ -840,11 +850,12 @@ kern_return_t sdma_ext_queue_quiesce(const DeviceContext &dev, uint32_t instance
 
     bool drained = false;
     uint64_t elapsed = 0;
+    uint32_t rptrLo = 0u, rptrHi = 0u, wptrLo = 0u, wptrHi = 0u;
     while (true) {
-        const uint32_t rptrLo = RREG32(dev, qreg(t.QUEUE0_RB_RPTR));
-        const uint32_t rptrHi = RREG32(dev, qreg(t.QUEUE0_RB_RPTR_HI));
-        const uint32_t wptrLo = RREG32(dev, qreg(t.QUEUE0_RB_WPTR));
-        const uint32_t wptrHi = RREG32(dev, qreg(t.QUEUE0_RB_WPTR_HI));
+        rptrLo = RREG32(dev, qreg(t.QUEUE0_RB_RPTR));
+        rptrHi = RREG32(dev, qreg(t.QUEUE0_RB_RPTR_HI));
+        wptrLo = RREG32(dev, qreg(t.QUEUE0_RB_WPTR));
+        wptrHi = RREG32(dev, qreg(t.QUEUE0_RB_WPTR_HI));
         if (rptrLo == UINT32_MAX || wptrLo == UINT32_MAX) return kIOReturnIOError;
         if (rptrLo == wptrLo && rptrHi == wptrHi) {
             drained = true;
@@ -855,8 +866,19 @@ kern_return_t sdma_ext_queue_quiesce(const DeviceContext &dev, uint32_t instance
         else                 { IOSleep(1);  elapsed += 1000u; }
     }
 
+    if (!drained) {
+        SDMA_LOG("SDMA%u Q%u quiesce timeout: status=%#010x rb_cntl=%#010x ib_cntl=%#010x db_off=%#010x rptr=%#x:%#x wptr=%#x:%#x",
+                 instance, queue_idx,
+                 RREG32(dev, sdma_reg_offset(dev, instance, t.STATUS_REG)),
+                 RREG32(dev, qreg(t.QUEUE0_RB_CNTL)),
+                 RREG32(dev, qreg(t.QUEUE0_IB_CNTL)),
+                 RREG32(dev, qreg(t.QUEUE0_DOORBELL_OFFSET)),
+                 rptrHi, rptrLo, wptrHi, wptrLo);
+    }
+
     WREG32(dev, qreg(t.QUEUE0_IB_CNTL), 0u);
     WREG32(dev, qreg(t.QUEUE0_RB_CNTL), 0u);
+    (void)RREG32(dev, qreg(t.QUEUE0_RB_CNTL)); // Flush posted MMIO before releasing GFXOFF
     return drained ? kIOReturnSuccess : kIOReturnTimeout;
 }
 

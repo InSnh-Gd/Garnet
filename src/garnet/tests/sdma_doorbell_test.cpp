@@ -1,6 +1,7 @@
 #include "amdgpu_ih.h"
 #include "amdgpu_sdma.h"
 #include "amdgpu_gmc.h"
+#include "amdgpu_smu.h"
 #include "nbif_v6_3_1.h"
 
 #include <array>
@@ -12,6 +13,12 @@ namespace amdgpu {
 void rdna4_logf(const char *, ...) {}
 void sysmem_free(SysMem &) {}
 void smu_idle_dpm_note_activity(bool, bool) {}
+ScopedGfxOffGuard::ScopedGfxOffGuard(const DeviceContext &dev, bool active)
+    : dev_(active ? &dev : nullptr), acquired_(active), status_(kIOReturnSuccess) {}
+ScopedGfxOffGuard::~ScopedGfxOffGuard() {
+    (void)dev_;
+    (void)acquired_;
+}
 }
 
 static int failures;
