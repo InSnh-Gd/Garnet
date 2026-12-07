@@ -339,6 +339,18 @@ static void test_fence_batch_dependency_plan(void) {
         assert(!rdna4mtl4_fence_batch_plan(self_cycle, 1, tok, tok, ext, 4, &ext_count));
         assert(!rdna4mtl4_fence_batch_plan(self_cycle, 1, zero, tok, ext, 4, &ext_count));
     }
+    {
+        // Checkpoint wait decision: same-CB pending and already-ready checkpoints elide;
+        // cross-CB pending enqueues; failed checkpoint fails closed.
+        enum { kPending = 0, kReady = 1, kFailed = 2 };
+        assert(rdna4mtl4_fence_wait_action(kReady, kPending, kFailed, 0, 10) == RDNA4MTL4_FENCE_WAIT_ELIDE);
+        assert(rdna4mtl4_fence_wait_action(kReady, kPending, kFailed, 10, 11) == RDNA4MTL4_FENCE_WAIT_ELIDE);
+        assert(rdna4mtl4_fence_wait_action(kPending, kPending, kFailed, 10, 10) == RDNA4MTL4_FENCE_WAIT_ELIDE);
+        assert(rdna4mtl4_fence_wait_action(kPending, kPending, kFailed, 10, 11) == RDNA4MTL4_FENCE_WAIT_ENQUEUE);
+        assert(rdna4mtl4_fence_wait_action(kPending, kPending, kFailed, 0, 11) == RDNA4MTL4_FENCE_WAIT_ENQUEUE);
+        assert(rdna4mtl4_fence_wait_action(kFailed, kPending, kFailed, 10, 10) == RDNA4MTL4_FENCE_WAIT_FAIL);
+        assert(rdna4mtl4_fence_wait_action(kFailed, kPending, kFailed, 10, 11) == RDNA4MTL4_FENCE_WAIT_FAIL);
+    }
 }
 
 static void test_surface_inflight_tracker(void) {

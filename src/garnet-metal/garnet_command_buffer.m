@@ -2794,14 +2794,8 @@ static BOOL gm_cb_vs_async_sched_allowed(void) {
 - (void)rdna4UpdateFence:(id<MTLFence>)fence {
     if ([fence isKindOfClass:RDNA4Fence.class]) {
         RDNA4Fence *f = (RDNA4Fence *)fence;
-        uint64_t ser = atomic_fetch_add_explicit(&f->_serial, 1ull, memory_order_acq_rel) + 1ull;
-        RDNA4FenceCheckpoint *cp = [RDNA4FenceCheckpoint new];
-        if (cp) {
-            cp->_serial = ser;
-            atomic_init(&cp->state, RDNA4FenceCheckpointPending);
-            atomic_init(&cp->fault, 0);
-            [_fenceUpdates addObject:cp];
-        }
+        RDNA4FenceCheckpoint *cp = [f rdna4UpdateCheckpointForCB:_core.cb_id];
+        if (cp) [_fenceUpdates addObject:cp];
         [self rdna4RetainEncoded:f];
     }
     if (_vk != VK_NULL_HANDLE) rdna4_full_barrier(_vk);
@@ -2811,7 +2805,17 @@ static BOOL gm_cb_vs_async_sched_allowed(void) {
     if ([fence isKindOfClass:RDNA4Fence.class]) {
         RDNA4Fence *f = (RDNA4Fence *)fence;
         RDNA4FenceCheckpoint *cp = [f rdna4WaitCheckpoint];
-        if (cp) [_fenceWaits addObject:cp];
+        if (cp) {
+            int st = atomic_load_explicit(&cp->state, memory_order_acquire);
+            rdna4mtl4_fence_wait_decision act = rdna4mtl4_fence_wait_action(
+                st, RDNA4FenceCheckpointPending, RDNA4FenceCheckpointFailed,
+                cp->_producerCBId, _core.cb_id);
+            if (act == RDNA4MTL4_FENCE_WAIT_FAIL) {
+                [self rdna4Fail:@"Wait on failed MTLFence checkpoint"];
+            } else if (act == RDNA4MTL4_FENCE_WAIT_ENQUEUE) {
+                [_fenceWaits addObject:cp];
+            }
+        }
         [self rdna4RetainEncoded:f];
     }
     if (_vk != VK_NULL_HANDLE) rdna4_full_barrier(_vk);

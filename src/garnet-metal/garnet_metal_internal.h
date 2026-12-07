@@ -1321,14 +1321,18 @@ typedef RDNA4SamplerState RDNA4SamplerBinding;
     id _dev;
     NSString *_lbl;
     _Atomic uint64_t _serial;
+    pthread_mutex_t _mu;
+    RDNA4FenceCheckpoint *_latestCheckpoint;
 }
 - (instancetype)initWithDevice:(id)dev;
+- (RDNA4FenceCheckpoint *)rdna4UpdateCheckpointForCB:(uint64_t)cbId;
 - (RDNA4FenceCheckpoint *)rdna4WaitCheckpoint;
 @end
 
 @interface RDNA4FenceCheckpoint : NSObject {
 @public
     uint64_t _serial;
+    uint64_t _producerCBId;
     BOOL _ready;
     BOOL _failed;
     _Atomic int state;

@@ -406,15 +406,46 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
     if (!self) return nil;
     _dev = dev;
     atomic_init(&_serial, 0ull);
+    pthread_mutex_init(&_mu, NULL);
+    /* Start with a pre-signaled checkpoint so waiting on an un-updated fence never deadlocks. */
+    RDNA4FenceCheckpoint *initCp = [RDNA4FenceCheckpoint new];
+    if (initCp) {
+        initCp->_serial = 0ull;
+        initCp->_producerCBId = 0ull;
+        atomic_init(&initCp->state, RDNA4FenceCheckpointReady);
+        atomic_init(&initCp->fault, 0);
+        _latestCheckpoint = initCp;
+    }
     return self;
+}
+
+- (void)dealloc {
+    pthread_mutex_destroy(&_mu);
 }
 
 - (id)device { return _dev; }
 - (NSString *)label { return _lbl; }
 - (void)setLabel:(NSString *)l { _lbl = [l copy]; }
-- (RDNA4FenceCheckpoint *)rdna4WaitCheckpoint {
+
+- (RDNA4FenceCheckpoint *)rdna4UpdateCheckpointForCB:(uint64_t)cbId {
+    pthread_mutex_lock(&_mu);
+    uint64_t ser = atomic_fetch_add_explicit(&_serial, 1ull, memory_order_acq_rel) + 1ull;
     RDNA4FenceCheckpoint *cp = [RDNA4FenceCheckpoint new];
-    if (cp) cp->_serial = atomic_load_explicit(&_serial, memory_order_acquire);
+    if (cp) {
+        cp->_serial = ser;
+        cp->_producerCBId = cbId;
+        atomic_init(&cp->state, RDNA4FenceCheckpointPending);
+        atomic_init(&cp->fault, 0);
+        _latestCheckpoint = cp;
+    }
+    pthread_mutex_unlock(&_mu);
+    return cp;
+}
+
+- (RDNA4FenceCheckpoint *)rdna4WaitCheckpoint {
+    pthread_mutex_lock(&_mu);
+    RDNA4FenceCheckpoint *cp = _latestCheckpoint;
+    pthread_mutex_unlock(&_mu);
     return cp;
 }
 
