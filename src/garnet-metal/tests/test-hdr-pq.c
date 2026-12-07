@@ -373,6 +373,37 @@ static void test_embedded_spv_sanity(void) {
     CHECK("spv instruction stream intact", stream_ok == 1 && i == nwords);
     CHECK("spv declares GLCompute entry and LocalSize 8x8x1", saw_entry_glcompute == 1 && saw_local_8x8x1 == 1);
     CHECK("spv drops NonWritable/NonReadable for in-place src==dst", saw_alias_qual == 0);
+
+    // Also validate single-pass sampled-image Compute-PQ SPIR-V module.
+    const size_t img_bytes = sizeof garnet_hdr_pq_img_comp_spv;
+    const size_t img_words = img_bytes / sizeof(uint32_t);
+    CHECK("img spv 4-byte aligned and non-trivial", (img_bytes & 3u) == 0u && img_words >= 20u);
+    CHECK("img spv header magic/version/bound/schema",
+          garnet_hdr_pq_img_comp_spv[0] == 0x07230203u &&
+          garnet_hdr_pq_img_comp_spv[1] >= 0x00010000u && garnet_hdr_pq_img_comp_spv[1] <= 0x00010600u &&
+          garnet_hdr_pq_img_comp_spv[3] > 0u && garnet_hdr_pq_img_comp_spv[4] == 0u);
+    size_t j = 5u;
+    int img_glcompute = 0, img_local_8x8x1 = 0, img_sampled_2d = 0, img_stream_ok = 1;
+    while (j < img_words) {
+        uint32_t insn = garnet_hdr_pq_img_comp_spv[j];
+        uint32_t wc = insn >> 16;
+        uint32_t op = insn & 0xFFFFu;
+        if (wc == 0u || j + wc > img_words) { img_stream_ok = 0; break; }
+        if (op == 15u && wc >= 4u && garnet_hdr_pq_img_comp_spv[j + 1u] == 5u) img_glcompute = 1;
+        if (op == 16u && wc == 6u && garnet_hdr_pq_img_comp_spv[j + 2u] == 17u &&
+            garnet_hdr_pq_img_comp_spv[j + 3u] == 8u && garnet_hdr_pq_img_comp_spv[j + 4u] == 8u &&
+            garnet_hdr_pq_img_comp_spv[j + 5u] == 1u)
+            img_local_8x8x1 = 1;
+        // OpTypeImage (op=25): Dim=1 (2D) at word 3, Sampled=1 at word 7.
+        if (op == 25u && wc >= 9u &&
+            garnet_hdr_pq_img_comp_spv[j + 3u] == 1u &&
+            garnet_hdr_pq_img_comp_spv[j + 7u] == 1u)
+            img_sampled_2d = 1;
+        j += wc;
+    }
+    CHECK("img spv instruction stream intact", img_stream_ok == 1 && j == img_words);
+    CHECK("img spv declares GLCompute 8x8x1 and sampled 2D image",
+          img_glcompute == 1 && img_local_8x8x1 == 1 && img_sampled_2d == 1);
 }
 
 static void put_be32(uint8_t *p, uint32_t v) {

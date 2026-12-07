@@ -703,7 +703,10 @@ static dispatch_queue_t gm_tl_waiter_dispatch_queue(void) {
     static dispatch_queue_t g_tlWaitQ = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        g_tlWaitQ = dispatch_queue_create("org.garnet.metal.tl-waiter", DISPATCH_QUEUE_CONCURRENT);
+        dispatch_queue_attr_t attr = rdna4_is_ws()
+            ? dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INTERACTIVE, 0)
+            : DISPATCH_QUEUE_CONCURRENT;
+        g_tlWaitQ = dispatch_queue_create("org.garnet.metal.tl-waiter", attr);
     });
     return g_tlWaitQ;
 }
@@ -712,7 +715,10 @@ GARNET_INTERNAL dispatch_queue_t gm_cb_retire_dispatch_queue(void) {
     static dispatch_queue_t g_tlRetireQ = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        g_tlRetireQ = dispatch_queue_create("org.garnet.metal.cb-retire", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_attr_t attr = rdna4_is_ws()
+            ? dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)
+            : DISPATCH_QUEUE_SERIAL;
+        g_tlRetireQ = dispatch_queue_create("org.garnet.metal.cb-retire", attr);
     });
     return g_tlRetireQ;
 }

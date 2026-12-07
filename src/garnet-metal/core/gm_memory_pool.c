@@ -600,10 +600,13 @@ static void gm_pool_reap_locked(gm_memory_pool_t *p, uint64_t completed, uint64_
     }
     p->nslab_deferred = keep_sd;
 
-    /* 1. Drain completed deferred buffer/image/view/memory/callback retirements. */
+    /* 1. Drain completed deferred buffer/image/view/memory/callback retirements.
+     * When cbs == NULL (caller holds an outer ranked lock), defer callback-bearing
+     * items to the next top-level reap so arbitrary callbacks never invert lock order. */
     size_t keep = 0u;
     for (size_t i = 0u; i < p->nretired; ++i) {
-        if (p->retired[i].retire_serial <= completed) {
+        if (p->retired[i].retire_serial <= completed &&
+            (cbs != NULL || p->retired[i].cb == NULL)) {
             gm_pool_collect_retire_item(p, &p->retired[i], dl, cbs);
             if (p->retire_backlog_bytes >= p->retired[i].size)
                 p->retire_backlog_bytes -= p->retired[i].size;
@@ -667,7 +670,8 @@ static bool gm_pool_flush_ready_locked(gm_memory_pool_t *p, uint64_t completed,
 
     size_t keep = 0u;
     for (size_t i = 0u; i < p->nretired; ++i) {
-        if (p->retired[i].retire_serial <= completed) {
+        if (p->retired[i].retire_serial <= completed &&
+            (cbs != NULL || p->retired[i].cb == NULL)) {
             gm_pool_collect_retire_item(p, &p->retired[i], dl, cbs);
             if (p->retire_backlog_bytes >= p->retired[i].size)
                 p->retire_backlog_bytes -= p->retired[i].size;
@@ -710,11 +714,12 @@ static bool gm_pool_flush_ready_locked(gm_memory_pool_t *p, uint64_t completed,
 void gm_memory_pool_reap(gm_memory_pool_t *p, uint64_t completed_serial, uint64_t now_ns) {
     if (!p) return;
     gm_memory_pool_complete_serial(p, completed_serial);
+    const bool can_run_cbs = (gm_lock_tls()->depth == 0u);
     gm_vk_destroy_list_t dlist = { 0 };
     gm_retire_cb_list_t cbs = { 0 };
     gm_mutex_lock(&p->pool_mu);
     gm_pool_reap_locked(p, atomic_load_explicit(&p->completed_serial, memory_order_acquire),
-                        now_ns, &dlist, &cbs);
+                        now_ns, &dlist, can_run_cbs ? &cbs : NULL);
     gm_mutex_unlock(&p->pool_mu);
     gm_vk_destroy_list_run(p->vkd, &dlist);
     gm_retire_cb_list_run(&cbs);
@@ -734,6 +739,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
     if (!gm_is_pow2_u64(align)) align = 256ull;
 
     const bool is_dev_local = gm_mem_type_is_device_local(p->vkd, mem_type);
+    const bool can_run_cbs = (gm_lock_tls()->depth == 0u);
     const uint64_t completed = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
     const uint64_t now_ns = p->vkd->plat.now_ns_fn
         ? p->vkd->plat.now_ns_fn(p->vkd->plat.ctx) : gm_posix_now_ns(NULL);
@@ -741,7 +747,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
     gm_vk_destroy_list_t dlist = { 0 };
     gm_retire_cb_list_t cbs = { 0 };
     gm_mutex_lock(&p->pool_mu);
-    gm_pool_reap_locked(p, completed, now_ns, &dlist, &cbs);
+    gm_pool_reap_locked(p, completed, now_ns, &dlist, can_run_cbs ? &cbs : NULL);
 
     /* 1. Try slab sub-allocation for small allocations (<= 256 KiB). */
     if (allow_suballoc && size <= GM_POOL_SUBALLOC_MAX_BYTES) {
@@ -927,7 +933,8 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
         gm_retire_cb_list_t oom_cbs = { 0 };
         uint64_t cur_comp = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
         gm_mutex_lock(&p->pool_mu);
-        bool freed_ready = gm_pool_flush_ready_locked(p, cur_comp, &oom_dl, &oom_cbs);
+        bool freed_ready = gm_pool_flush_ready_locked(p, cur_comp, &oom_dl,
+                                                      can_run_cbs ? &oom_cbs : NULL);
         gm_mutex_unlock(&p->pool_mu);
         gm_vk_destroy_list_run(p->vkd, &oom_dl);
         gm_retire_cb_list_run(&oom_cbs);
@@ -935,7 +942,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
             r = p->vkd->vk.allocate_memory(p->vkd->dev, &mai, NULL, &mem);
         }
         if (r != VK_SUCCESS && p->vkd->vk.device_wait_idle && !gm_vk_is_quarantined(p->vkd) &&
-            gm_lock_tls()->depth == 0u) {
+            can_run_cbs) {
             gm_mutex_lock(&p->pool_mu);
             bool has_pending = (p->nretired > 0u || p->nrecycled > 0u || p->nslab_deferred > 0u);
             gm_mutex_unlock(&p->pool_mu);
@@ -1022,6 +1029,7 @@ void gm_memory_pool_free(gm_memory_pool_t *p, gm_mem_alloc_t *alloc, uint64_t re
     const uint64_t now_ns = (p->vkd && p->vkd->plat.now_ns_fn)
         ? p->vkd->plat.now_ns_fn(p->vkd->plat.ctx) : gm_posix_now_ns(NULL);
 
+    const bool can_run_cbs = (gm_lock_tls()->depth == 0u);
     gm_memory_pool_account_logical(p, -(int64_t)alloc->size);
     gm_mutex_lock(&p->pool_mu);
     if (alloc->pooled && alloc->slab_idx < p->nslabs && p->slabs[alloc->slab_idx].active) {
@@ -1112,7 +1120,7 @@ void gm_memory_pool_free(gm_memory_pool_t *p, gm_mem_alloc_t *alloc, uint64_t re
         gm_retire_cb_list_t cbs = { 0 };
         uint64_t cur_comp = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
         if (p->nretired >= 64u || p->retire_backlog_bytes >= GM_POOL_RETIRE_BACKLOG_CAP) {
-            gm_pool_reap_locked(p, cur_comp, now_ns, &dlist, &cbs);
+            gm_pool_reap_locked(p, cur_comp, now_ns, &dlist, can_run_cbs ? &cbs : NULL);
         }
         gm_mutex_unlock(&p->pool_mu);
         gm_vk_destroy_list_run(p->vkd, &dlist);
@@ -1174,6 +1182,7 @@ void gm_memory_pool_defer_callback(gm_memory_pool_t *p, gm_retire_cb_fn cb, void
         .cb = cb,
         .cb_ctx = ctx,
     };
+    const bool can_run_cbs = (gm_lock_tls()->depth == 0u);
     gm_vk_destroy_list_t dlist = { 0 };
     gm_retire_cb_list_t cbs = { 0 };
     gm_mutex_lock(&p->pool_mu);
@@ -1184,7 +1193,7 @@ void gm_memory_pool_defer_callback(gm_memory_pool_t *p, gm_retire_cb_fn cb, void
     if (retire_serial <= completed) {
         const uint64_t now_ns = (p->vkd && p->vkd->plat.now_ns_fn)
             ? p->vkd->plat.now_ns_fn(p->vkd->plat.ctx) : gm_posix_now_ns(NULL);
-        gm_pool_reap_locked(p, completed, now_ns, &dlist, &cbs);
+        gm_pool_reap_locked(p, completed, now_ns, &dlist, can_run_cbs ? &cbs : NULL);
     }
     gm_mutex_unlock(&p->pool_mu);
     gm_vk_destroy_list_run(p->vkd, &dlist);

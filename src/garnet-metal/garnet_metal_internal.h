@@ -849,6 +849,7 @@ GARNET_INTERNAL_EXTERN void rdna4_tex_mark_written(RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN BOOL rdna4_tex_needs_host_upload_for_cb(RDNA4Texture *tex, uint64_t cbId);
 GARNET_INTERNAL_EXTERN BOOL rdna4_tex_needs_host_upload(RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN void rdna4_tex_sync_host_upload_for_cb(VkCommandBuffer cmd, RDNA4Texture *tex, BOOL isComputeQueue, uint64_t cbId);
+GARNET_INTERNAL_EXTERN void rdna4_tex_sync_linear_in_pass_for_cb(RDNA4Texture *tex, uint64_t cbId);
 GARNET_INTERNAL_EXTERN void rdna4_tex_sync_host_upload_for_queue(VkCommandBuffer cmd, RDNA4Texture *tex, BOOL isComputeQueue);
 GARNET_INTERNAL_EXTERN void rdna4_tex_sync_host_upload(VkCommandBuffer cmd, RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN MTLAccelerationStructureSizes rdna4_rt_device_sizes(id dev, MTLAccelerationStructureDescriptor *descriptor);

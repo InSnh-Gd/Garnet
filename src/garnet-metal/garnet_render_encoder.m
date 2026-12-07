@@ -114,6 +114,124 @@ static inline NSNumber *gm_render_own_key(uint32_t kind, BOOL fragment, NSUInteg
     return @(((uint64_t)kind << 24) | ((uint64_t)(fragment ? 1u : 0u) << 16) | (uint64_t)(index & 0xFFFFu));
 }
 
+#define GM_RP_CACHE_CAP 64u
+
+typedef struct {
+    VkDevice                  dev;
+    uint32_t                  attCount;
+    VkAttachmentDescription   atts[18];
+    VkSubpassDescriptionFlags subFlags;
+    uint32_t                  colorCount;
+    VkAttachmentReference     colorRefs[8];
+    bool                      hasResolve;
+    VkAttachmentReference     resolveRefs[8];
+    bool                      hasInput;
+    VkAttachmentReference     inputRefs[8];
+    bool                      hasDs;
+    VkAttachmentReference     dsRef;
+    uint32_t                  nDeps;
+    VkSubpassDependency       deps[3];
+} gm_rp_cache_key_t;
+
+typedef struct {
+    gm_rp_cache_key_t key;
+    VkRenderPass      rp;
+} gm_rp_cache_entry_t;
+
+static pthread_mutex_t     g_rpCacheMu = PTHREAD_MUTEX_INITIALIZER;
+static gm_rp_cache_entry_t g_rpCache[GM_RP_CACHE_CAP];
+static uint32_t            g_rpCacheCount = 0u;
+
+static VkResult gm_rp_cache_get_or_create(const VkRenderPassCreateInfo *rpci,
+                                          VkRenderPass *outRp,
+                                          bool *outCached) {
+    *outRp = VK_NULL_HANDLE;
+    *outCached = false;
+    if (!rpci || !RDNA4R.ok || !RDNA4R.coreDev.vk.create_render_pass) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const bool cacheable = (rpci->pNext == NULL && rpci->flags == 0u &&
+                            rpci->subpassCount == 1u && rpci->pSubpasses != NULL &&
+                            rpci->attachmentCount <= 18u && rpci->dependencyCount <= 3u &&
+                            rpci->pSubpasses[0].colorAttachmentCount <= 8u &&
+                            rpci->pSubpasses[0].preserveAttachmentCount == 0u &&
+                            (rpci->pSubpasses[0].inputAttachmentCount == 0u ||
+                             rpci->pSubpasses[0].inputAttachmentCount == rpci->pSubpasses[0].colorAttachmentCount));
+    if (!cacheable) {
+        return RDNA4R.coreDev.vk.create_render_pass(RDNA4R.dev, rpci, NULL, outRp);
+    }
+
+    gm_rp_cache_key_t key;
+    memset(&key, 0, sizeof(key));
+    key.dev = RDNA4R.dev;
+    key.attCount = rpci->attachmentCount;
+    if (key.attCount > 0u) {
+        memcpy(key.atts, rpci->pAttachments, key.attCount * sizeof(VkAttachmentDescription));
+    }
+    const VkSubpassDescription *sub = &rpci->pSubpasses[0];
+    key.subFlags = sub->flags;
+    key.colorCount = sub->colorAttachmentCount;
+    if (key.colorCount > 0u && sub->pColorAttachments) {
+        memcpy(key.colorRefs, sub->pColorAttachments, key.colorCount * sizeof(VkAttachmentReference));
+    }
+    if (key.colorCount > 0u && sub->pResolveAttachments) {
+        key.hasResolve = true;
+        memcpy(key.resolveRefs, sub->pResolveAttachments, key.colorCount * sizeof(VkAttachmentReference));
+    }
+    if (sub->inputAttachmentCount > 0u && sub->pInputAttachments) {
+        key.hasInput = true;
+        memcpy(key.inputRefs, sub->pInputAttachments, sub->inputAttachmentCount * sizeof(VkAttachmentReference));
+    }
+    if (sub->pDepthStencilAttachment) {
+        key.hasDs = true;
+        key.dsRef = *sub->pDepthStencilAttachment;
+    }
+    key.nDeps = rpci->dependencyCount;
+    if (key.nDeps > 0u && rpci->pDependencies) {
+        memcpy(key.deps, rpci->pDependencies, key.nDeps * sizeof(VkSubpassDependency));
+    }
+
+    pthread_mutex_lock(&g_rpCacheMu);
+    for (uint32_t i = 0u; i < g_rpCacheCount; ++i) {
+        if (memcmp(&g_rpCache[i].key, &key, sizeof(key)) == 0) {
+            *outRp = g_rpCache[i].rp;
+            *outCached = true;
+            pthread_mutex_unlock(&g_rpCacheMu);
+            return VK_SUCCESS;
+        }
+    }
+    pthread_mutex_unlock(&g_rpCacheMu);
+
+    VkRenderPass created = VK_NULL_HANDLE;
+    VkResult r = RDNA4R.coreDev.vk.create_render_pass(RDNA4R.dev, rpci, NULL, &created);
+    if (r != VK_SUCCESS || created == VK_NULL_HANDLE) return r;
+
+    pthread_mutex_lock(&g_rpCacheMu);
+    for (uint32_t i = 0u; i < g_rpCacheCount; ++i) {
+        if (memcmp(&g_rpCache[i].key, &key, sizeof(key)) == 0) {
+            *outRp = g_rpCache[i].rp;
+            *outCached = true;
+            pthread_mutex_unlock(&g_rpCacheMu);
+            if (RDNA4R.coreDev.vk.destroy_render_pass) {
+                RDNA4R.coreDev.vk.destroy_render_pass(RDNA4R.dev, created, NULL);
+            }
+            return VK_SUCCESS;
+        }
+    }
+    if (g_rpCacheCount < GM_RP_CACHE_CAP) {
+        g_rpCache[g_rpCacheCount].key = key;
+        g_rpCache[g_rpCacheCount].rp = created;
+        g_rpCacheCount++;
+        *outRp = created;
+        *outCached = true;
+    } else {
+        *outRp = created;
+        *outCached = false;
+    }
+    pthread_mutex_unlock(&g_rpCacheMu);
+    return VK_SUCCESS;
+}
+
 static VkAttachmentLoadOp gm_mtl_load_op(MTLLoadAction a) {
     switch (a) {
     case MTLLoadActionLoad:  return VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -807,6 +925,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             };
             rpRes = g_vkCreateRenderPass2(RDNA4R.dev, &rpci2, NULL, &_rp);
         }
+        bool rpCached = false;
         if (rpRes != VK_SUCCESS) {
             uint32_t legacyAttCount = (_hasDsResolve && _dsResolveRef.attachment == nAtts - 1u) ? (nAtts - 1u) : nAtts;
             VkSubpassDescription sub = {
@@ -827,7 +946,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                 .dependencyCount = nDeps,
                 .pDependencies = deps,
             };
-            rpRes = RDNA4R.coreDev.vk.create_render_pass(RDNA4R.dev, &rpci, NULL, &_rp);
+            rpRes = gm_rp_cache_get_or_create(&rpci, &_rp, &rpCached);
             if (rpRes == VK_SUCCESS) nAtts = legacyAttCount;
         }
         if (rpRes == VK_SUCCESS) {
@@ -840,10 +959,11 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                 .height = _rtH,
                 .layers = _rtLayers ? _rtLayers : 1u,
             };
+            VkRenderPass deferRp = rpCached ? VK_NULL_HANDLE : _rp;
             if (RDNA4R.coreDev.vk.create_framebuffer(RDNA4R.dev, &fbci, NULL, &_fb) == VK_SUCCESS) {
-                [cb rdna4DeferFramebuffer:_fb renderPass:_rp];
+                [cb rdna4DeferFramebuffer:_fb renderPass:deferRp];
             } else {
-                [cb rdna4DeferFramebuffer:VK_NULL_HANDLE renderPass:_rp];
+                [cb rdna4DeferFramebuffer:VK_NULL_HANDLE renderPass:deferRp];
             }
         }
     }
@@ -1159,7 +1279,8 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             .dependencyCount = nDeps,
             .pDependencies = deps,
         };
-        if (RDNA4R.coreDev.vk.create_render_pass(RDNA4R.dev, &rpci, NULL, &_contRp) == VK_SUCCESS) {
+        bool contRpCached = false;
+        if (gm_rp_cache_get_or_create(&rpci, &_contRp, &contRpCached) == VK_SUCCESS) {
             VkFramebuffer contFb = VK_NULL_HANDLE;
             if (RDNA4R.coreDev.vk.create_framebuffer) {
                 VkFramebufferCreateInfo fbci = {
@@ -1176,7 +1297,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                     _fb = contFb;
                 }
             }
-            [_cb rdna4DeferFramebuffer:contFb renderPass:_contRp];
+            [_cb rdna4DeferFramebuffer:contFb renderPass:contRpCached ? VK_NULL_HANDLE : _contRp];
         }
     }
     VkRenderPass useRp = (_contRp != VK_NULL_HANDLE) ? _contRp : _rp;
@@ -1222,7 +1343,14 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     const VkImageLayout want = rdna4_use_layout(t, semWant);
     const uint64_t cbId = _cb ? _cb->_core.cb_id : 0ull;
-    const BOOL needUpload = rdna4_cb_needs_texture_upload(_cb, t, cbId);
+    BOOL needUpload = rdna4_cb_needs_texture_upload(_cb, t, cbId);
+    /* Host-coherent linear textures (_iosLinear / _bufLinear) do not record GPU copies;
+     * kernel GFX submit preamble ACQUIRE_MEM provides Vulkan §6.9 submit-time host visibility,
+     * so sync CPU seed state in-place without splitting an active render pass. */
+    if (needUpload && (trk->_iosLinear || trk->_bufLinear)) {
+        rdna4_tex_sync_linear_in_pass_for_cb(t, cbId);
+        needUpload = NO;
+    }
     if (trk->_vsOwned && trk->_vsId) {
         const VkImageLayout liveLay = rdna4_vs_get_layout(trk->_vsId);
         if (liveLay != VK_IMAGE_LAYOUT_UNDEFINED) {
@@ -1488,7 +1616,8 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         .pDependencies = deps,
     };
     VkRenderPass fresh = VK_NULL_HANDLE;
-    if (RDNA4R.coreDev.vk.create_render_pass(RDNA4R.dev, &rpci, NULL, &fresh) == VK_SUCCESS && fresh != VK_NULL_HANDLE) {
+    bool freshCached = false;
+    if (gm_rp_cache_get_or_create(&rpci, &fresh, &freshCached) == VK_SUCCESS && fresh != VK_NULL_HANDLE) {
         _rp = fresh;
         VkFramebuffer freshFb = VK_NULL_HANDLE;
         if (RDNA4R.coreDev.vk.create_framebuffer) {
@@ -1506,7 +1635,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                 _fb = freshFb;
             }
         }
-        [_cb rdna4DeferFramebuffer:freshFb renderPass:fresh];
+        [_cb rdna4DeferFramebuffer:freshFb renderPass:freshCached ? VK_NULL_HANDLE : fresh];
     }
 }
 

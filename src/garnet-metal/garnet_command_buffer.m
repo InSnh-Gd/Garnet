@@ -1594,6 +1594,8 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
     if (group) dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
 }
 
+static BOOL gm_cb_vs_async_sched_allowed(void);
+
 - (BOOL)rdna4Finish:(NSError **)err {
     if (RDNA4R.ok && RDNA4R.coreDev.bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF) gm_wc_sfence();
     RDNA4CommandQueue *queue = _q;
@@ -2153,6 +2155,17 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
             _kernelEnd = (double)rdna4_now() * 1e-9;
             if (_kernelEnd < _kernelStart) _kernelEnd = _kernelStart;
             _gpuStart = (_kernelEnd > 0.0) ? _kernelEnd : 1e-6;
+
+            /* Pure WindowServer VRAM-resident GFX frames with active scanout do not publish
+             * CPU-visible IOSurface writebacks; fire scheduledHandlers and satisfy
+             * commitAndWaitUntilSubmitted upon GPU submit instead of blocking for completion. */
+            if (_scheduleAfterPublish && rdna4_is_ws() && rdna4_scanout_is_active() &&
+                !_hasNonVsIOSWrite && !_hasIOSWritebacks &&
+                _eventSegments.count == 0u && !_core.uses_compute_queue &&
+                !_hasPm4Submit && !_segQueue.has_pm4 &&
+                gm_cb_vs_async_sched_allowed()) {
+                _scheduleAfterPublish = NO;
+            }
 
             NSArray *schedH = nil;
             if (!_scheduleAfterPublish && _scheduledHandlers.count > 0u) {

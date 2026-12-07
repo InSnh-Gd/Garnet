@@ -1396,6 +1396,69 @@ static void test_class2_storage_barrier_leak_fix_and_pressure_caps(void) {
     mock_vk_destroy(&mock);
 }
 
+typedef struct {
+    gm_mutex_t *mu;
+    uint32_t    calls;
+} nested_cb_ctx_t;
+
+static void nested_retire_locks_surface_cb(void *ctx) {
+    nested_cb_ctx_t *c = (nested_cb_ctx_t *)ctx;
+    gm_mutex_lock(c->mu);
+    c->calls++;
+    gm_mutex_unlock(c->mu);
+}
+
+static void test_lock_order_nested_pool_alloc_and_capture_syms(void) {
+    /* Verify capture symbol matching covers WindowServer CaptureSurface/CGXCapture paths. */
+    assert(gm_vs_caller_is_capture("CaptureSurfaceMetal::Populate"));
+    assert(gm_vs_caller_is_capture("WS::Capture::Readback"));
+    assert(gm_vs_caller_is_capture("CGXCaptureWindowList"));
+
+    mock_vk_state_t mock;
+    mock_vk_init(&mock);
+    mock_vk_bind_current(&mock);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mock, &plat);
+
+    gm_vk_device_t vkd;
+    assert(gm_vk_device_open(&vkd, &vk, &plat, true) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &vkd, 64ull << 20);
+    gm_impcache_t ic;
+    gm_impcache_init(&ic, &vkd, true, 0u);
+    assert(ic.mu.rank == GM_LOCK_RANK_CACHE);
+
+    /* Enqueue a completed retire callback that acquires a Rank-3 SURFACE mutex. */
+    gm_mutex_t surf_mu;
+    gm_mutex_init(&surf_mu, GM_LOCK_RANK_SURFACE, "test_surface_mu");
+    nested_cb_ctx_t cb_ctx = { .mu = &surf_mu, .calls = 0u };
+    uint64_t ser = gm_memory_pool_next_serial(&pool);
+    gm_memory_pool_defer_callback(&pool, nested_retire_locks_surface_cb, &cb_ctx, ser);
+    gm_memory_pool_complete_serial(&pool, ser);
+
+    /* Calling gm_memory_pool_alloc while holding a Rank-3 lock MUST defer the callback
+     * rather than running it inline and aborting in gm_lock_order_abort. */
+    gm_mutex_lock(&surf_mu);
+    gm_mem_alloc_t alloc;
+    assert(gm_memory_pool_alloc(&pool, 0u, 4096ull, 256ull, false, false, true, &alloc) == VK_SUCCESS);
+    assert(cb_ctx.calls == 0u);
+    gm_memory_pool_free(&pool, &alloc, 0ull);
+    gm_mutex_unlock(&surf_mu);
+
+    /* Next top-level reap (lock depth 0) drains the deferred callback cleanly. */
+    gm_memory_pool_reap(&pool, ser, 1000000ull);
+    assert(cb_ctx.calls == 1u);
+
+    gm_mutex_destroy(&surf_mu);
+    gm_impcache_destroy(&ic);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&vkd);
+    assert(mock_vk_assert_no_leaks(&mock));
+    mock_vk_destroy(&mock);
+}
+
 int main(void) {
     test_ws_vram_surface_cache_and_dcc();
     test_present_hold_condvar_wakeups();
@@ -1408,6 +1471,7 @@ int main(void) {
     test_shadow_refcnt_deferred_retire_fence_lru_and_nonws_gates();
     test_vs_cache_ios_owner_retain_evict_and_destroy();
     test_class2_storage_barrier_leak_fix_and_pressure_caps();
+    test_lock_order_nested_pool_alloc_and_capture_syms();
     printf("PASS test-core-surface-display\n");
     return 0;
 }

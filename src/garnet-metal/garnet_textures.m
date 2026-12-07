@@ -1140,8 +1140,7 @@ GARNET_INTERNAL BOOL rdna4_tex_needs_host_upload_for_cb(RDNA4Texture *tex, uint6
     }
     if (tex->_ios && !tex->_iosLinear && !tex->_vsOwned &&
         tex->_iosStaging && tex->_iosStaging->_ptr && tex->_iosStaging->_buf != VK_NULL_HANDLE) {
-        return tex->_iosInitialDirty || IOSurfaceGetSeed(tex->_ios) != tex->_iosLastSeed ||
-            (cbId && cbId != tex->_bufLastUploadCbId);
+        return tex->_iosInitialDirty || IOSurfaceGetSeed(tex->_ios) != tex->_iosLastSeed;
     }
     if (tex->_parentBuf && ![tex rdna4IsTexel] && [tex->_parentBuf vkBuffer] != VK_NULL_HANDLE &&
         tex->_bufOff < tex->_parentBuf->_len) {
@@ -1158,6 +1157,31 @@ GARNET_INTERNAL BOOL rdna4_tex_needs_host_upload_for_cb(RDNA4Texture *tex, uint6
 
 GARNET_INTERNAL BOOL rdna4_tex_needs_host_upload(RDNA4Texture *tex) {
     return rdna4_tex_needs_host_upload_for_cb(tex, 0ull);
+}
+
+GARNET_INTERNAL void rdna4_tex_sync_linear_in_pass_for_cb(RDNA4Texture *tex, uint64_t cbId) {
+    if (!tex || !RDNA4R.ok) return;
+    tex = gm_tex_root(tex);
+    if (!tex || tex->_img == VK_NULL_HANDLE || tex->_gpuDirty) return;
+    if (tex->_ios && !tex->_vsOwned && tex->_iosId) {
+        rdna4_ios_wait_pending_publish(tex->_iosId);
+    }
+    if (tex->_iosLinear) {
+        uint32_t curSeed = tex->_ios ? IOSurfaceGetSeed(tex->_ios) : tex->_iosLastSeed;
+        const BOOL seedChanged = (tex->_ios != NULL && curSeed != tex->_iosLastSeed);
+        if (seedChanged) {
+            uint32_t lockedSeed = curSeed;
+            if (IOSurfaceLock(tex->_ios, kIOSurfaceLockReadOnly, &lockedSeed) == kIOReturnSuccess) {
+                IOSurfaceUnlock(tex->_ios, kIOSurfaceLockReadOnly, NULL);
+                tex->_iosLastSeed = lockedSeed;
+            }
+        }
+        tex->_bufLastUploadCbId = cbId;
+        return;
+    }
+    if (tex->_bufLinear && !tex->_hostReadOnly) {
+        tex->_bufLastUploadCbId = cbId;
+    }
 }
 
 GARNET_INTERNAL void rdna4_tex_sync_host_upload_for_cb(VkCommandBuffer cmd, RDNA4Texture *tex, BOOL isComputeQueue, uint64_t cbId) {

@@ -80,10 +80,8 @@ typedef struct {
     uint32_t       depth;
 } gm_lock_tls_t;
 
-static inline gm_lock_tls_t *gm_lock_tls(void) {
-    static _Thread_local gm_lock_tls_t tls;
-    return &tls;
-}
+/* Single per-thread lock-rank stack defined in gm_vk_device.c so all TUs share one stack. */
+gm_lock_tls_t *gm_lock_tls(void);
 
 static inline void gm_mutex_init(gm_mutex_t *m, gm_lock_rank_t rank, const char *name) {
     pthread_mutex_init(&m->mu, NULL);

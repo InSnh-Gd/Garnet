@@ -56,7 +56,8 @@ void gm_impcache_init(gm_impcache_t *c, gm_vk_device_t *vkd, bool is_ws, uint32_
     c->cap = is_ws ? GM_IMPCACHE_WS_CAP : GM_IMPCACHE_APP_CAP;
     c->fault_inject_every = fault_every;
     c->entries = (gm_imp_entry_t *)calloc(c->cap, sizeof(*c->entries));
-    gm_mutex_init(&c->mu, GM_LOCK_RANK_SURFACE, "impcache_mu");
+    /* Rank 4 (CACHE) strictly follows surface_mu (Rank 3) and precedes pool_mu (Rank 5). */
+    gm_mutex_init(&c->mu, GM_LOCK_RANK_CACHE, "impcache_mu");
 }
 
 static void gm_imp_release_entry(gm_impcache_t *c, gm_imp_entry_t *e) {
@@ -302,7 +303,10 @@ bool gm_vs_caller_is_capture(const char *caller_sym) {
            strstr(caller_sym, "CGWindowListCreateImage") != NULL ||
            strstr(caller_sym, "CGDisplayCreateImage") != NULL ||
            strstr(caller_sym, "SLDisplayStream") != NULL ||
-           strstr(caller_sym, "CaptureReadback") != NULL;
+           strstr(caller_sym, "CaptureReadback") != NULL ||
+           strstr(caller_sym, "CaptureSurface") != NULL ||
+           strstr(caller_sym, "WS::Capture") != NULL ||
+           strstr(caller_sym, "CGXCapture") != NULL;
 }
 
 bool gm_vs_force_dram_sync_active(const char *force_dram_sync_env) {

@@ -24,6 +24,11 @@ typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT {
 } VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT;
 #endif
 
+gm_lock_tls_t *gm_lock_tls(void) {
+    static _Thread_local gm_lock_tls_t tls;
+    return &tls;
+}
+
 static bool gm_vk_env_eq(const gm_platform_ops_t *p, const char *key, const char *val) {
     const char *v = (p && p->getenv_fn) ? p->getenv_fn(p->ctx, key) : getenv(key);
     return v && strcmp(v, val) == 0;
